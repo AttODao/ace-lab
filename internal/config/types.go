@@ -43,26 +43,39 @@ var DefaultDenyGlobs = []string{
 
 // DaemonConfig is the root schema of config.toml.
 type DaemonConfig struct {
-	ListenAddr               string              `toml:"listen_addr"`
-	CompatStatusListen       string              `toml:"compat_status_listen"`
-	DataDir                  string              `toml:"data_dir"`
-	ArchiveDBPath            string              `toml:"archive_db_path"`
-	KnowledgeDir             string              `toml:"knowledge_dir"`
-	VendorSkillsDir          string              `toml:"vendor_skills_dir"`
-	RuntimeDir               string              `toml:"runtime_dir"`
-	MaxWarmWorkers           int                 `toml:"max_warm_workers"`
-	IdleTTLSec               int                 `toml:"idle_ttl_sec"`
-	GraceSeconds             int                 `toml:"grace_seconds"`
-	ForgejoWebhookSecretFile string              `toml:"forgejo_webhook_secret_file"`
-	StaleTerms               []string            `toml:"stale_terms"`
-	GrandfatheredSkills      []string            `toml:"grandfathered_skills"`
-	Approvals                ApprovalsConfig     `toml:"approvals"`
-	Execution                ExecutionConfig     `toml:"execution"`
-	Quota                    QuotaConfig         `toml:"quota"`
-	Ship                     ShipConfig          `toml:"ship"`
-	Notifications            NotificationsConfig `toml:"notifications"`
-	Middleware               []MiddlewareSpec    `toml:"middleware"`
-	Projects                 []ProjectConfig     `toml:"projects"`
+	ListenAddr               string               `toml:"listen_addr"`
+	CompatStatusListen       string               `toml:"compat_status_listen"`
+	DataDir                  string               `toml:"data_dir"`
+	ArchiveDBPath            string               `toml:"archive_db_path"`
+	KnowledgeDir             string               `toml:"knowledge_dir"`
+	VendorSkillsDir          string               `toml:"vendor_skills_dir"`
+	RuntimeDir               string               `toml:"runtime_dir"`
+	MaxWarmWorkers           int                  `toml:"max_warm_workers"`
+	IdleTTLSec               int                  `toml:"idle_ttl_sec"`
+	GraceSeconds             int                  `toml:"grace_seconds"`
+	ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"`
+	StaleTerms               []string             `toml:"stale_terms"`
+	GrandfatheredSkills      []string             `toml:"grandfathered_skills"`
+	Approvals                ApprovalsConfig      `toml:"approvals"`
+	Execution                ExecutionConfig      `toml:"execution"`
+	Quota                    QuotaConfig          `toml:"quota"`
+	Ship                     ShipConfig           `toml:"ship"`
+	Notifications            NotificationsConfig  `toml:"notifications"`
+	Middleware               []MiddlewareSpec     `toml:"middleware"`
+	Projects                 []ProjectConfig      `toml:"projects"`
+	ScheduledJobs            []ScheduledJobConfig `toml:"scheduled_jobs"`
+}
+
+// ScheduledJobConfig declares an optional scheduled or event-triggered job in config.toml.
+type ScheduledJobConfig struct {
+	ID          string   `toml:"id"`
+	Kind        string   `toml:"kind"`
+	Schedule    string   `toml:"schedule"`
+	Trigger     string   `toml:"trigger"`
+	Role        RoleID   `toml:"role"`
+	Command     []string `toml:"command"`
+	Description string   `toml:"description"`
+	Enabled     bool     `toml:"enabled"`
 }
 
 // ProjectConfig declares a managed project repository in config.toml.

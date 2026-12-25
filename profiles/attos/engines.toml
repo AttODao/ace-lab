@@ -14,7 +14,20 @@ supports_native_tool_disable = false
 [engines.opencode-acp]
 command = "opencode"
 args = ["acp"]
-unlimited_quota = false
+unlimited_quota = true
+request_permission = true
+native_shell_deny_fatal = false
+supports_mid_turn_steer = false
+supports_session_load = false
+supports_session_fork = false
+supports_system_prompt_append = false
+supports_pre_tool_use_hook = false
+supports_native_tool_disable = true
+
+[engines.strata-acp]
+command = "opencode"
+args = ["acp"]
+unlimited_quota = true
 request_permission = true
 native_shell_deny_fatal = false
 supports_mid_turn_steer = false

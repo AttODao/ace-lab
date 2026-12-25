@@ -499,7 +499,11 @@ func TestCLIBasenameDispatch(t *testing.T) {
 		t.Fatalf("mcp-stdio round-trip failed: exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
-	// 10. ace-migrate symlink dispatch (--help exits 0).
+	// 10. ace-migrate symlink dispatch (0 args exits 1; --help exits 0).
+	_, errout, code = runSub(aceMigLink, nil, "")
+	if code != 1 || !strings.Contains(errout, "import-hermes") {
+		t.Fatalf("ace-migrate (0 args) exit=%d stderr=%s, want exit=1", code, errout)
+	}
 	out, errout, code = runSub(aceMigLink, []string{"import-hermes", "--help"}, "")
 	if code != 0 || !strings.Contains(out, "import-hermes") {
 		t.Fatalf("ace-migrate import-hermes --help exit=%d stdout=%s stderr=%s", code, out, errout)
@@ -1558,10 +1562,36 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		t.Fatalf("check-config examples exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
-	// 2. Valid profiles/attos/ inheriting from examples/models/.
-	out, errout, code = runCheck("--config-dir", attosDir, "--base-models-dir", examplesModelsDir)
+	// 2. Valid temp copy of profiles/attos/ with isolated knowledge_dir inheriting from examples/models/.
+	attosCopy := filepath.Join(tmp, "attos-copy")
+	copyDirRecursive(t, attosDir, attosCopy)
+	attosKnowDir := filepath.Join(tmp, "attos-knowledge")
+	if err := os.MkdirAll(attosKnowDir, 0o700); err != nil {
+		t.Fatalf("mkdir attosKnowDir: %v", err)
+	}
+	rewriteKnowledgeDir := func(cfgFile, kdir string) {
+		t.Helper()
+		raw, rerr := os.ReadFile(cfgFile)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", cfgFile, rerr)
+		}
+		var kept []string
+		for _, line := range strings.Split(string(raw), "\n") {
+			if strings.HasPrefix(strings.TrimSpace(line), "knowledge_dir") {
+				continue
+			}
+			kept = append(kept, line)
+		}
+		updated := "knowledge_dir = \"" + kdir + "\"\n" + strings.Join(kept, "\n")
+		if werr := os.WriteFile(cfgFile, []byte(updated), 0o600); werr != nil {
+			t.Fatalf("write %s: %v", cfgFile, werr)
+		}
+	}
+	rewriteKnowledgeDir(filepath.Join(attosCopy, "config.toml"), attosKnowDir)
+
+	out, errout, code = runCheck("--config-dir", attosCopy, "--base-models-dir", examplesModelsDir)
 	if code != 0 || !strings.Contains(out, "OK:") {
-		t.Fatalf("check-config profiles/attos exit=%d stdout=%s stderr=%s", code, out, errout)
+		t.Fatalf("check-config profiles/attos copy exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
 	// Verify OWNER_PROFILE.md token budget and absence of stale terms directly.
@@ -1587,7 +1617,29 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		t.Fatalf("LintKnowledgeDir(profiles/attos) failed: err=%v report=%v", err, report.Err())
 	}
 
-	// 3. Every fixture in tests/config-invalid/* must exit 1 with diagnostic on stderr.
+	// Negative CLI checks on temp copy of profiles/attos: stale terms & >800 token OWNER_PROFILE.md MUST exit 1.
+	for _, stale := range []string{"kanban", "hermes-flow", "/var/lib/hermes"} {
+		staleCopy := filepath.Join(tmp, "attos-stale-"+strings.ReplaceAll(stale, "/", "_"))
+		copyDirRecursive(t, attosCopy, staleCopy)
+		if werr := os.WriteFile(filepath.Join(staleCopy, "OWNER_PROFILE.md"), []byte("# Owner\nLegacy "+stale+" reference.\n"), 0o600); werr != nil {
+			t.Fatalf("write stale OWNER_PROFILE.md: %v", werr)
+		}
+		_, errout, code = runCheck("--config-dir", staleCopy, "--base-models-dir", examplesModelsDir)
+		if code != 1 || !strings.Contains(errout, "OWNER_PROFILE.md") {
+			t.Fatalf("check-config stale term %q exit=%d want 1 stderr=%s", stale, code, errout)
+		}
+	}
+	overBudgetCopy := filepath.Join(tmp, "attos-overbudget")
+	copyDirRecursive(t, attosCopy, overBudgetCopy)
+	if werr := os.WriteFile(filepath.Join(overBudgetCopy, "OWNER_PROFILE.md"), []byte(strings.Repeat("alpha beta gamma delta ", 400)), 0o600); werr != nil {
+		t.Fatalf("write overbudget OWNER_PROFILE.md: %v", werr)
+	}
+	_, errout, code = runCheck("--config-dir", overBudgetCopy, "--base-models-dir", examplesModelsDir)
+	if code != 1 || !strings.Contains(errout, "OWNER_PROFILE.md") {
+		t.Fatalf("check-config >800 token OWNER_PROFILE.md exit=%d want 1 stderr=%s", code, errout)
+	}
+
+	// 3. Every fixture in tests/config-invalid/* must exit 1 with non-path-tautological sentinel diagnostic on stderr.
 	entries, err := os.ReadDir(invalidDir)
 	if err != nil {
 		t.Fatalf("readdir %s: %v", invalidDir, err)
@@ -1596,19 +1648,25 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		t.Fatal("expected at least 1 fixture in tests/config-invalid")
 	}
 	wantDiag := map[string]string{
-		"unknown-key-config.toml":       "unknown_top_level_key",
-		"hard-banned-probe-config.toml": "bash",
-		"reserved-monogram-config.toml": "GN",
-		"disallowed-model-routing.toml": "restricted-v1",
-		"cycle-model.toml":              "cycle",
-		"invalid-enum-model.toml":       "regex",
-		"depth3-model":                  "depth",
-		"invalid-viewport-project.toml": "1280x0",
+		"unknown-key-config.toml":       "unknown TOML keys",
+		"hard-banned-probe-config.toml": "hard-banned",
+		"reserved-monogram-config.toml": "reserved for Projectless General",
+		"disallowed-model-routing.toml": "disallowed model",
+		"cycle-model.toml":              "profile inheritance cycle",
+		"invalid-enum-model.toml":       "edit_strategy.mode",
+		"depth3-model":                  "profile inheritance depth exceeded",
+		"invalid-viewport-project.toml": "dimensions must be positive integers",
 	}
-	for _, ent := range entries {
+	seen := make(map[string]bool, len(wantDiag))
+	for idx, ent := range entries {
 		name := ent.Name()
+		needle, ok := wantDiag[name]
+		if !ok {
+			t.Fatalf("unmapped fixture %s in tests/config-invalid", name)
+		}
+		seen[name] = true
 		fixturePath := filepath.Join(invalidDir, name)
-		work := filepath.Join(tmp, "bad-"+name)
+		work := filepath.Join(tmp, fmt.Sprintf("work-%d", idx))
 		copyDirRecursive(t, examplesDir, work)
 
 		var args []string
@@ -1632,13 +1690,21 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 			}
 			args = []string{"--config-dir", work}
 		case strings.HasSuffix(name, "-project.toml"):
-			args = []string{"--config-dir", examplesDir, "--project-toml", fixturePath}
+			projCopy := filepath.Join(work, "project.toml")
+			b, rerr := os.ReadFile(fixturePath)
+			if rerr != nil {
+				t.Fatalf("read %s: %v", fixturePath, rerr)
+			}
+			if werr := os.WriteFile(projCopy, b, 0o600); werr != nil {
+				t.Fatalf("write project.toml: %v", werr)
+			}
+			args = []string{"--config-dir", examplesDir, "--project-toml", projCopy}
 		case strings.HasSuffix(name, "-model.toml"):
 			b, rerr := os.ReadFile(fixturePath)
 			if rerr != nil {
 				t.Fatalf("read %s: %v", fixturePath, rerr)
 			}
-			if werr := os.WriteFile(filepath.Join(work, "models", name), b, 0o600); werr != nil {
+			if werr := os.WriteFile(filepath.Join(work, "models", "fixture.toml"), b, 0o600); werr != nil {
 				t.Fatalf("copy model fixture: %v", werr)
 			}
 			args = []string{"--config-dir", work}
@@ -1665,8 +1731,11 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		if code != 1 {
 			t.Fatalf("fixture %s exit=%d want 1 stderr=%s", name, code, errout)
 		}
-		if needle, ok := wantDiag[name]; ok && !strings.Contains(errout, needle) {
-			t.Fatalf("fixture %s stderr %q missing expected %q", name, errout, needle)
+		if !strings.Contains(errout, needle) {
+			t.Fatalf("fixture %s stderr %q missing expected sentinel %q", name, errout, needle)
 		}
+	}
+	if len(seen) != len(wantDiag) {
+		t.Fatalf("seen %d invalid fixtures, want %d", len(seen), len(wantDiag))
 	}
 }

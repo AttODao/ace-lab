@@ -12,10 +12,12 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/oklog/ulid/v2"
 	_ "modernc.org/sqlite"
@@ -59,6 +61,7 @@ type ImportReport struct {
 	FlowEdgesArchived   int
 	FlowEventsArchived  int
 	KanbanTasksArchived int
+	CorruptRanges       []string
 }
 
 type unrecoveredRecord struct {
@@ -267,6 +270,7 @@ CREATE TABLE archived_kanban_tasks (
 func RunCLI(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("import-hermes", flag.ContinueOnError)
 	fs.SetOutput(stderr)
+	fs.Usage = func() {}
 	stateDB := fs.String("hermes-state-db", "", "path to legacy state.db (read-only)")
 	runsDB := fs.String("hermes-runs-db", "", "optional path to legacy runs.db (read-only)")
 	kanbanDB := fs.String("hermes-kanban-db", "", "optional path to legacy kanban.db (read-only)")
@@ -324,68 +328,165 @@ func sqliteFileURI(absPath, query string) string {
 	return "file:" + esc + "?" + query
 }
 
-func isReadOnlyOpenError(err error) bool {
+func isCorruptSQLiteError(err error) bool {
 	if err == nil {
 		return false
 	}
 	lower := strings.ToLower(err.Error())
-	return strings.Contains(lower, "readonly") ||
-		strings.Contains(lower, "read-only") ||
-		strings.Contains(lower, "cantopen") ||
-		strings.Contains(lower, "unable to open")
+	return strings.Contains(lower, "corrupt") ||
+		strings.Contains(lower, "malformed") ||
+		strings.Contains(lower, "database disk image")
 }
 
-func openReadOnlySQLite(ctx context.Context, srcPath string) (*sql.DB, error) {
+func copyFileReadOnly(srcPath, dstPath string) (retErr error) {
+	in, err := os.Open(srcPath)
+	if err != nil {
+		return fmt.Errorf("migrate: open %s: %w", srcPath, err)
+	}
+	defer func() {
+		if cerr := in.Close(); cerr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("migrate: close %s: %w", srcPath, cerr))
+		}
+	}()
+	out, err := os.OpenFile(dstPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return fmt.Errorf("migrate: create staged copy %s: %w", dstPath, err)
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		cerr := out.Close()
+		return errors.Join(fmt.Errorf("migrate: copy %s -> %s: %w", srcPath, dstPath, err), cerr)
+	}
+	if err := out.Close(); err != nil {
+		return fmt.Errorf("migrate: close staged copy %s: %w", dstPath, err)
+	}
+	return nil
+}
+
+func nonEmptyFileExists(path string) (bool, error) {
+	info, err := os.Stat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, err
+	}
+	return !info.IsDir() && info.Size() > 0, nil
+}
+
+func openReadOnlySQLite(ctx context.Context, srcPath string) (*sql.DB, func() error, error) {
 	absPath, err := filepath.Abs(srcPath)
 	if err != nil {
-		return nil, fmt.Errorf("migrate: abs %s: %w", srcPath, err)
+		return nil, nil, fmt.Errorf("migrate: abs %s: %w", srcPath, err)
 	}
 	info, err := os.Stat(absPath)
 	if err != nil {
-		return nil, fmt.Errorf("migrate: stat source DB %s: %w", absPath, err)
+		return nil, nil, fmt.Errorf("migrate: stat source DB %s: %w", absPath, err)
 	}
 	if info.IsDir() {
-		return nil, fmt.Errorf("migrate: source DB %s is a directory", absPath)
+		return nil, nil, fmt.Errorf("migrate: source DB %s is a directory", absPath)
+	}
+	realPath, err := filepath.EvalSymlinks(absPath)
+	if err != nil {
+		return nil, nil, fmt.Errorf("migrate: resolve symlinks %s: %w", absPath, err)
 	}
 
-	probe := func(dsn string) (*sql.DB, error) {
+	hasWAL, err := nonEmptyFileExists(realPath + "-wal")
+	if err != nil {
+		return nil, nil, fmt.Errorf("migrate: stat wal %s-wal: %w", realPath, err)
+	}
+	hasJournal, err := nonEmptyFileExists(realPath + "-journal")
+	if err != nil {
+		return nil, nil, fmt.Errorf("migrate: stat journal %s-journal: %w", realPath, err)
+	}
+
+	if hasWAL || hasJournal {
+		stagingDir, merr := os.MkdirTemp("", "ace-migrate-src-*")
+		if merr != nil {
+			return nil, nil, fmt.Errorf("migrate: create staging dir: %w", merr)
+		}
+		if cerr := os.Chmod(stagingDir, 0o700); cerr != nil {
+			rerr := os.RemoveAll(stagingDir)
+			return nil, nil, errors.Join(fmt.Errorf("migrate: chmod staging dir: %w", cerr), rerr)
+		}
+		stagedDB := filepath.Join(stagingDir, "source.db")
+		if cerr := copyFileReadOnly(realPath, stagedDB); cerr != nil {
+			rerr := os.RemoveAll(stagingDir)
+			return nil, nil, errors.Join(cerr, rerr)
+		}
+		if hasWAL {
+			if cerr := copyFileReadOnly(realPath+"-wal", stagedDB+"-wal"); cerr != nil {
+				rerr := os.RemoveAll(stagingDir)
+				return nil, nil, errors.Join(cerr, rerr)
+			}
+		}
+		if hasJournal {
+			if cerr := copyFileReadOnly(realPath+"-journal", stagedDB+"-journal"); cerr != nil {
+				rerr := os.RemoveAll(stagingDir)
+				return nil, nil, errors.Join(cerr, rerr)
+			}
+		}
+		// Open staged copy with write access first so SQLite replays/recovers uncheckpointed
+		// WAL or rollback-journal frames, then lock the single connection to query_only = 1.
+		dsn := sqliteFileURI(stagedDB, "_pragma=busy_timeout(5000)")
 		pool, oerr := sql.Open(DriverName, dsn)
 		if oerr != nil {
-			return nil, oerr
+			rerr := os.RemoveAll(stagingDir)
+			return nil, nil, errors.Join(fmt.Errorf("migrate: open staged DB %s: %w", stagedDB, oerr), rerr)
 		}
 		pool.SetMaxOpenConns(1)
 		pool.SetMaxIdleConns(1)
-		var qo int
-		if qerr := pool.QueryRowContext(ctx, "PRAGMA query_only;").Scan(&qo); qerr != nil {
-			cerr := pool.Close()
-			return nil, errors.Join(qerr, cerr)
-		}
-		if qo != 1 {
-			cerr := pool.Close()
-			return nil, errors.Join(fmt.Errorf("migrate: source %s query_only = %d, want 1", absPath, qo), cerr)
-		}
 		var name sql.NullString
 		if serr := pool.QueryRowContext(ctx, "SELECT name FROM sqlite_master LIMIT 1;").Scan(&name); serr != nil && !errors.Is(serr, sql.ErrNoRows) {
 			cerr := pool.Close()
-			return nil, errors.Join(serr, cerr)
+			rerr := os.RemoveAll(stagingDir)
+			return nil, nil, errors.Join(fmt.Errorf("migrate: recover staged DB %s: %w", absPath, serr), cerr, rerr)
 		}
-		return pool, nil
+		if _, perr := pool.ExecContext(ctx, "PRAGMA query_only = 1;"); perr != nil {
+			cerr := pool.Close()
+			rerr := os.RemoveAll(stagingDir)
+			return nil, nil, errors.Join(fmt.Errorf("migrate: set query_only on staged DB %s: %w", absPath, perr), cerr, rerr)
+		}
+		var qo int
+		if qerr := pool.QueryRowContext(ctx, "PRAGMA query_only;").Scan(&qo); qerr != nil || qo != 1 {
+			cerr := pool.Close()
+			rerr := os.RemoveAll(stagingDir)
+			if qerr != nil {
+				return nil, nil, errors.Join(fmt.Errorf("migrate: verify query_only on staged DB %s: %w", absPath, qerr), cerr, rerr)
+			}
+			return nil, nil, errors.Join(fmt.Errorf("migrate: staged source %s query_only = %d, want 1", absPath, qo), cerr, rerr)
+		}
+		closer := func() error {
+			cerr := pool.Close()
+			rerr := os.RemoveAll(stagingDir)
+			return errors.Join(cerr, rerr)
+		}
+		return pool, closer, nil
 	}
 
-	primaryDSN := sqliteFileURI(absPath, "mode=ro&_pragma=query_only(1)&_pragma=busy_timeout(5000)")
-	pool, err := probe(primaryDSN)
-	if err == nil {
-		return pool, nil
+	// No non-empty companion -wal or -journal: open directly with immutable=1 so SQLite
+	// never creates -shm or -wal in the source directory (whether 0555 or 0755).
+	immDSN := sqliteFileURI(realPath, "mode=ro&immutable=1&_pragma=query_only(1)")
+	pool, oerr := sql.Open(DriverName, immDSN)
+	if oerr != nil {
+		return nil, nil, fmt.Errorf("migrate: open read-only %s: %w", absPath, oerr)
 	}
-	if !isReadOnlyOpenError(err) {
-		return nil, fmt.Errorf("migrate: open read-only %s: %w", absPath, err)
+	pool.SetMaxOpenConns(1)
+	pool.SetMaxIdleConns(1)
+	var qo int
+	if qerr := pool.QueryRowContext(ctx, "PRAGMA query_only;").Scan(&qo); qerr != nil {
+		cerr := pool.Close()
+		return nil, nil, errors.Join(fmt.Errorf("migrate: verify query_only %s: %w", absPath, qerr), cerr)
 	}
-	immDSN := sqliteFileURI(absPath, "mode=ro&immutable=1&_pragma=query_only(1)")
-	pool, immErr := probe(immDSN)
-	if immErr != nil {
-		return nil, fmt.Errorf("migrate: open read-only %s (immutable fallback failed after %v): %w", absPath, err, immErr)
+	if qo != 1 {
+		cerr := pool.Close()
+		return nil, nil, errors.Join(fmt.Errorf("migrate: source %s query_only = %d, want 1", absPath, qo), cerr)
 	}
-	return pool, nil
+	var name sql.NullString
+	if serr := pool.QueryRowContext(ctx, "SELECT name FROM sqlite_master LIMIT 1;").Scan(&name); serr != nil && !errors.Is(serr, sql.ErrNoRows) {
+		cerr := pool.Close()
+		return nil, nil, errors.Join(fmt.Errorf("migrate: probe source %s: %w", absPath, serr), cerr)
+	}
+	return pool, pool.Close, nil
 }
 
 func tableExists(ctx context.Context, db *sql.DB, name string) (bool, error) {
@@ -462,33 +563,39 @@ func ImportHermes(ctx context.Context, opts ImportOptions) (report ImportReport,
 	report.ArchiveDBPath = archivePath
 	report.UnrecoveredPath = unrecoveredPath
 
+	// Guard against overwriting any source database via --out-archive-db.
+	if err := checkOutputSourceCollision(archivePath, opts.StateDBPath, opts.RunsDBPath, opts.KanbanDBPath); err != nil {
+		return report, err
+	}
+
 	// Open all source DBs read-only and read their contents before writing any output files.
-	stateDB, err := openReadOnlySQLite(ctx, opts.StateDBPath)
+	stateDB, closeState, err := openReadOnlySQLite(ctx, opts.StateDBPath)
 	if err != nil {
 		return report, err
 	}
 	defer func() {
-		if cerr := stateDB.Close(); cerr != nil {
+		if cerr := closeState(); cerr != nil {
 			retErr = errors.Join(retErr, fmt.Errorf("migrate: close state.db: %w", cerr))
 		}
 	}()
 
-	sessions, msgsBySession, err := readStateDB(ctx, stateDB)
+	sessions, msgsBySession, corruptRanges, err := readStateDB(ctx, stateDB)
 	if err != nil {
 		return report, err
 	}
+	report.CorruptRanges = corruptRanges
 
 	var runs []flowRunRow
 	var nodes []flowNodeRow
 	var edges []flowEdgeRow
 	var flowEvents []flowEventRow
 	if strings.TrimSpace(opts.RunsDBPath) != "" {
-		runsDB, rerr := openReadOnlySQLite(ctx, opts.RunsDBPath)
+		runsDB, closeRuns, rerr := openReadOnlySQLite(ctx, opts.RunsDBPath)
 		if rerr != nil {
 			return report, rerr
 		}
 		runs, nodes, edges, flowEvents, err = readRunsDB(ctx, runsDB)
-		cerr := runsDB.Close()
+		cerr := closeRuns()
 		if cerr != nil {
 			err = errors.Join(err, fmt.Errorf("migrate: close runs.db: %w", cerr))
 		}
@@ -499,12 +606,12 @@ func ImportHermes(ctx context.Context, opts ImportOptions) (report ImportReport,
 
 	var kanbanTasks []kanbanTaskRow
 	if strings.TrimSpace(opts.KanbanDBPath) != "" {
-		kanbanDB, kerr := openReadOnlySQLite(ctx, opts.KanbanDBPath)
+		kanbanDB, closeKanban, kerr := openReadOnlySQLite(ctx, opts.KanbanDBPath)
 		if kerr != nil {
 			return report, kerr
 		}
 		kanbanTasks, err = readKanbanDB(ctx, kanbanDB)
-		cerr := kanbanDB.Close()
+		cerr := closeKanban()
 		if cerr != nil {
 			err = errors.Join(err, fmt.Errorf("migrate: close kanban.db: %w", cerr))
 		}
@@ -521,6 +628,7 @@ func ImportHermes(ctx context.Context, opts ImportOptions) (report ImportReport,
 
 	for _, s := range sessions {
 		rawMsgs := msgsBySession[s.id]
+		delete(msgsBySession, s.id)
 		if len(rawMsgs) == 0 {
 			report.SessionsExcluded++
 			continue
@@ -627,6 +735,9 @@ func ImportHermes(ctx context.Context, opts ImportOptions) (report ImportReport,
 		return report, err
 	}
 
+	if err := os.Chmod(tmpJSONL, 0o600); err != nil {
+		return report, fmt.Errorf("migrate: chmod 0600 %s: %w", tmpJSONL, err)
+	}
 	if err := os.Rename(tmpJSONL, unrecoveredPath); err != nil {
 		return report, fmt.Errorf("migrate: rename jsonl %s -> %s: %w", tmpJSONL, unrecoveredPath, err)
 	}
@@ -666,6 +777,43 @@ func wrapIfErr(err error, format string, args ...any) error {
 	return fmt.Errorf(format+": %w", append(args, err)...)
 }
 
+func checkOutputSourceCollision(archivePath string, sourcePaths ...string) error {
+	outInfo, err := os.Stat(archivePath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("migrate: stat out-archive-db %s: %w", archivePath, err)
+	}
+	for _, src := range sourcePaths {
+		if strings.TrimSpace(src) == "" {
+			continue
+		}
+		srcInfo, serr := os.Stat(src)
+		if serr != nil {
+			continue
+		}
+		if os.SameFile(outInfo, srcInfo) {
+			return fmt.Errorf("migrate: --out-archive-db (%s) must not overwrite source DB (%s)", archivePath, src)
+		}
+	}
+	return nil
+}
+
+func sanitizeNullFloat(nf sql.NullFloat64) sql.NullFloat64 {
+	if !nf.Valid || math.IsNaN(nf.Float64) || math.IsInf(nf.Float64, 0) {
+		return sql.NullFloat64{}
+	}
+	return nf
+}
+
+func sanitizeRequiredFloat(nf sql.NullFloat64) float64 {
+	if !nf.Valid || math.IsNaN(nf.Float64) || math.IsInf(nf.Float64, 0) {
+		return 0.0
+	}
+	return nf.Float64
+}
+
 func rescueMessage(m sourceMessage) (content string, tier int, rec *unrecoveredRecord) {
 	if !m.content.Valid {
 		return "", 0, nil
@@ -675,17 +823,20 @@ func rescueMessage(m sourceMessage) (content string, tier int, rec *unrecoveredR
 		return raw, 0, nil
 	}
 
-	var meta struct {
-		WithheldPrompt *string `json:"withheld_prompt"`
-		DisplayText    *string `json:"display_text"`
-	}
 	if m.displayMetadata.Valid && strings.TrimSpace(m.displayMetadata.String) != "" {
-		if err := json.Unmarshal([]byte(m.displayMetadata.String), &meta); err == nil {
-			if meta.WithheldPrompt != nil && strings.TrimSpace(*meta.WithheldPrompt) != "" {
-				return *meta.WithheldPrompt, 1, nil
+		var rawMap map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(m.displayMetadata.String), &rawMap); err == nil {
+			if rawWP, ok := rawMap["withheld_prompt"]; ok {
+				var wp string
+				if uerr := json.Unmarshal(rawWP, &wp); uerr == nil && strings.TrimSpace(wp) != "" {
+					return wp, 1, nil
+				}
 			}
-			if meta.DisplayText != nil && strings.TrimSpace(*meta.DisplayText) != "" {
-				return *meta.DisplayText, 2, nil
+			if rawDT, ok := rawMap["display_text"]; ok {
+				var dt string
+				if uerr := json.Unmarshal(rawDT, &dt); uerr == nil && strings.TrimSpace(dt) != "" {
+					return dt, 2, nil
+				}
 			}
 		}
 	}
@@ -706,31 +857,31 @@ func rescueMessage(m sourceMessage) (content string, tier int, rec *unrecoveredR
 	return placeholder, 3, rec
 }
 
-func readStateDB(ctx context.Context, stateDB *sql.DB) ([]sourceSession, map[string][]sourceMessage, error) {
+func readStateDB(ctx context.Context, stateDB *sql.DB) ([]sourceSession, map[string][]sourceMessage, []string, error) {
 	hasSessions, err := tableExists(ctx, stateDB, "sessions")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if !hasSessions {
-		return nil, nil, errors.New("migrate: state.db missing required sessions table")
+		return nil, nil, nil, errors.New("migrate: state.db missing required sessions table")
 	}
 	hasMessages, err := tableExists(ctx, stateDB, "messages")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	if !hasMessages {
-		return nil, nil, errors.New("migrate: state.db missing required messages table")
+		return nil, nil, nil, errors.New("migrate: state.db missing required messages table")
 	}
 
 	sessCols, err := tableColumns(ctx, stateDB, "sessions")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
 	sessSQL := fmt.Sprintf(`
 		SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s
 		FROM sessions
-		ORDER BY id ASC;`,
-		colExpr(sessCols, "id", "''"),
+		ORDER BY %s ASC;`,
+		colExpr(sessCols, "id", "NULL"),
 		colExpr(sessCols, "source", "NULL"),
 		colExpr(sessCols, "model", "NULL"),
 		colExpr(sessCols, "title", "NULL"),
@@ -739,39 +890,47 @@ func readStateDB(ctx context.Context, stateDB *sql.DB) ([]sourceSession, map[str
 		colExpr(sessCols, "end_reason", "NULL"),
 		colExpr(sessCols, "last_activity_at", "NULL"),
 		colExpr(sessCols, "message_count", "NULL"),
+		colExpr(sessCols, "id", "rowid"),
 	)
 	sRows, err := stateDB.QueryContext(ctx, sessSQL)
 	if err != nil {
-		return nil, nil, fmt.Errorf("migrate: query state.db sessions: %w", err)
+		return nil, nil, nil, fmt.Errorf("migrate: query state.db sessions: %w", err)
 	}
 	var sessions []sourceSession
 	for sRows.Next() {
 		var s sourceSession
-		if serr := sRows.Scan(&s.id, &s.source, &s.model, &s.title, &s.startedAt, &s.endedAt, &s.endReason, &s.lastActivityAt, &s.messageCount); serr != nil {
+		var id sql.NullString
+		if serr := sRows.Scan(&id, &s.source, &s.model, &s.title, &s.startedAt, &s.endedAt, &s.endReason, &s.lastActivityAt, &s.messageCount); serr != nil {
 			cerr := sRows.Close()
-			return nil, nil, errors.Join(fmt.Errorf("migrate: scan session: %w", serr), cerr)
+			return nil, nil, nil, errors.Join(fmt.Errorf("migrate: scan session: %w", serr), cerr)
 		}
+		if !id.Valid || strings.TrimSpace(id.String) == "" {
+			continue
+		}
+		s.id = id.String
+		s.startedAt = sanitizeNullFloat(s.startedAt)
+		s.endedAt = sanitizeNullFloat(s.endedAt)
+		s.lastActivityAt = sanitizeNullFloat(s.lastActivityAt)
 		sessions = append(sessions, s)
 	}
 	if rerr := sRows.Err(); rerr != nil {
 		cerr := sRows.Close()
-		return nil, nil, errors.Join(fmt.Errorf("migrate: iterate sessions: %w", rerr), cerr)
+		return nil, nil, nil, errors.Join(fmt.Errorf("migrate: iterate sessions: %w", rerr), cerr)
 	}
 	if cerr := sRows.Close(); cerr != nil {
-		return nil, nil, fmt.Errorf("migrate: close sessions rows: %w", cerr)
+		return nil, nil, nil, fmt.Errorf("migrate: close sessions rows: %w", cerr)
 	}
 
 	msgCols, err := tableColumns(ctx, stateDB, "messages")
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, nil, err
 	}
-	msgSQL := fmt.Sprintf(`
-		SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
-		FROM messages
-		ORDER BY session_id ASC, id ASC;`,
+	orderCol := colExpr(msgCols, "id", "rowid")
+	selectList := fmt.Sprintf(
+		"%s, %s, %s, %s, %s, %s, %s, %s, %s, %s",
 		colExpr(msgCols, "id", "rowid"),
-		colExpr(msgCols, "session_id", "''"),
-		colExpr(msgCols, "role", "''"),
+		colExpr(msgCols, "session_id", "NULL"),
+		colExpr(msgCols, "role", "NULL"),
 		colExpr(msgCols, "content", "NULL"),
 		colExpr(msgCols, "tool_calls", "NULL"),
 		colExpr(msgCols, "tool_call_id", "NULL"),
@@ -780,45 +939,173 @@ func readStateDB(ctx context.Context, stateDB *sql.DB) ([]sourceSession, map[str
 		colExpr(msgCols, "active", "1"),
 		colExpr(msgCols, "compacted", "0"),
 	)
-	mRows, err := stateDB.QueryContext(ctx, msgSQL)
+	msgSQL := fmt.Sprintf("SELECT %s FROM messages ORDER BY %s ASC;", selectList, orderCol)
+	msgsBySession, err := scanMessagesQuery(ctx, stateDB, msgSQL)
+	var corruptRanges []string
 	if err != nil {
-		return nil, nil, fmt.Errorf("migrate: query state.db messages: %w", err)
+		if !isCorruptSQLiteError(err) {
+			return nil, nil, nil, err
+		}
+		msgsBySession, corruptRanges, err = salvageMessagesByRowID(ctx, stateDB, selectList)
+		if err != nil {
+			return nil, nil, nil, err
+		}
+	}
+	return sessions, msgsBySession, corruptRanges, nil
+}
+
+func scanMessageRow(rows *sql.Rows) (sourceMessage, bool, error) {
+	var m sourceMessage
+	var id sql.NullInt64
+	var sessionID sql.NullString
+	var role sql.NullString
+	var ts sql.NullFloat64
+	var active sql.NullInt64
+	var compacted sql.NullInt64
+	if serr := rows.Scan(&id, &sessionID, &role, &m.content, &m.toolCalls, &m.toolCallID, &ts, &m.displayMetadata, &active, &compacted); serr != nil {
+		return m, false, serr
+	}
+	if !id.Valid || !sessionID.Valid || strings.TrimSpace(sessionID.String) == "" {
+		return m, false, nil
+	}
+	m.id = id.Int64
+	m.sessionID = sessionID.String
+	if role.Valid {
+		m.role = role.String
+	}
+	m.timestamp = sanitizeRequiredFloat(ts)
+	if active.Valid {
+		m.active = active.Int64
+	} else {
+		m.active = 1
+	}
+	if compacted.Valid {
+		m.compacted = compacted.Int64
+	}
+	return m, true, nil
+}
+
+func scanMessagesQuery(ctx context.Context, stateDB *sql.DB, query string) (map[string][]sourceMessage, error) {
+	mRows, err := stateDB.QueryContext(ctx, query)
+	if err != nil {
+		return nil, fmt.Errorf("migrate: query state.db messages: %w", err)
 	}
 	msgsBySession := make(map[string][]sourceMessage)
 	for mRows.Next() {
-		var m sourceMessage
-		var role sql.NullString
-		var ts sql.NullFloat64
-		var active sql.NullInt64
-		var compacted sql.NullInt64
-		if serr := mRows.Scan(&m.id, &m.sessionID, &role, &m.content, &m.toolCalls, &m.toolCallID, &ts, &m.displayMetadata, &active, &compacted); serr != nil {
+		m, ok, serr := scanMessageRow(mRows)
+		if serr != nil {
 			cerr := mRows.Close()
-			return nil, nil, errors.Join(fmt.Errorf("migrate: scan message: %w", serr), cerr)
+			return nil, errors.Join(fmt.Errorf("migrate: scan message: %w", serr), cerr)
 		}
-		if role.Valid {
-			m.role = role.String
-		}
-		if ts.Valid {
-			m.timestamp = ts.Float64
-		}
-		if active.Valid {
-			m.active = active.Int64
-		} else {
-			m.active = 1
-		}
-		if compacted.Valid {
-			m.compacted = compacted.Int64
+		if !ok {
+			continue
 		}
 		msgsBySession[m.sessionID] = append(msgsBySession[m.sessionID], m)
 	}
 	if rerr := mRows.Err(); rerr != nil {
 		cerr := mRows.Close()
-		return nil, nil, errors.Join(fmt.Errorf("migrate: iterate messages: %w", rerr), cerr)
+		return nil, errors.Join(fmt.Errorf("migrate: iterate messages: %w", rerr), cerr)
 	}
 	if cerr := mRows.Close(); cerr != nil {
-		return nil, nil, fmt.Errorf("migrate: close messages rows: %w", cerr)
+		return nil, fmt.Errorf("migrate: close messages rows: %w", cerr)
 	}
-	return sessions, msgsBySession, nil
+	return msgsBySession, nil
+}
+
+func salvageMessagesByRowID(ctx context.Context, stateDB *sql.DB, selectList string) (map[string][]sourceMessage, []string, error) {
+	msgsBySession := make(map[string][]sourceMessage)
+	seenRowIDs := make(map[int64]bool)
+	var maxFwdRowID int64
+	var minRevRowID int64
+	hasFwd := false
+
+	scanDirection := func(query string, args ...any) (int64, bool, error) {
+		rows, err := stateDB.QueryContext(ctx, query, args...)
+		if err != nil {
+			return 0, false, err
+		}
+		var lastRID int64
+		var gotAny bool
+		for rows.Next() {
+			var rid int64
+			var id sql.NullInt64
+			var sessionID sql.NullString
+			var role sql.NullString
+			var content sql.NullString
+			var toolCalls sql.NullString
+			var toolCallID sql.NullString
+			var ts sql.NullFloat64
+			var displayMeta sql.NullString
+			var active sql.NullInt64
+			var compacted sql.NullInt64
+			if serr := rows.Scan(&rid, &id, &sessionID, &role, &content, &toolCalls, &toolCallID, &ts, &displayMeta, &active, &compacted); serr != nil {
+				cerr := rows.Close()
+				return lastRID, gotAny, errors.Join(serr, cerr)
+			}
+			lastRID = rid
+			gotAny = true
+			if seenRowIDs[rid] {
+				continue
+			}
+			seenRowIDs[rid] = true
+			if !id.Valid || !sessionID.Valid || strings.TrimSpace(sessionID.String) == "" {
+				continue
+			}
+			m := sourceMessage{
+				id:              id.Int64,
+				sessionID:       sessionID.String,
+				content:         content,
+				toolCalls:       toolCalls,
+				toolCallID:      toolCallID,
+				timestamp:       sanitizeRequiredFloat(ts),
+				displayMetadata: displayMeta,
+				active:          1,
+			}
+			if role.Valid {
+				m.role = role.String
+			}
+			if active.Valid {
+				m.active = active.Int64
+			}
+			if compacted.Valid {
+				m.compacted = compacted.Int64
+			}
+			msgsBySession[m.sessionID] = append(msgsBySession[m.sessionID], m)
+		}
+		rerr := rows.Err()
+		cerr := rows.Close()
+		return lastRID, gotAny, errors.Join(rerr, cerr)
+	}
+
+	fwdQ := fmt.Sprintf("SELECT rowid, %s FROM messages ORDER BY rowid ASC;", selectList)
+	var fwdErr error
+	maxFwdRowID, hasFwd, fwdErr = scanDirection(fwdQ)
+	if fwdErr != nil && !isCorruptSQLiteError(fwdErr) {
+		return nil, nil, fmt.Errorf("migrate: salvage forward messages: %w", fwdErr)
+	}
+
+	var revErr error
+	if hasFwd {
+		revQ := fmt.Sprintf("SELECT rowid, %s FROM messages WHERE rowid > ? ORDER BY rowid DESC;", selectList)
+		minRevRowID, _, revErr = scanDirection(revQ, maxFwdRowID)
+	} else {
+		revQ := fmt.Sprintf("SELECT rowid, %s FROM messages ORDER BY rowid DESC;", selectList)
+		minRevRowID, _, revErr = scanDirection(revQ)
+	}
+	if revErr != nil && !isCorruptSQLiteError(revErr) {
+		return nil, nil, fmt.Errorf("migrate: salvage reverse messages: %w", revErr)
+	}
+
+	for sid := range msgsBySession {
+		sort.Slice(msgsBySession[sid], func(i, j int) bool {
+			return msgsBySession[sid][i].id < msgsBySession[sid][j].id
+		})
+	}
+	var ranges []string
+	if fwdErr != nil || revErr != nil {
+		ranges = append(ranges, fmt.Sprintf("messages:rowid(%d..%d)", maxFwdRowID, minRevRowID))
+	}
+	return msgsBySession, ranges, nil
 }
 
 func readRunsDB(ctx context.Context, runsDB *sql.DB) ([]flowRunRow, []flowNodeRow, []flowEdgeRow, []flowEventRow, error) {
@@ -834,7 +1121,7 @@ func readRunsDB(ctx context.Context, runsDB *sql.DB) ([]flowRunRow, []flowNodeRo
 			SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
 			FROM runs
 			ORDER BY %s ASC;`,
-			colExpr(cols, "run_id", "''"),
+			colExpr(cols, "run_id", "NULL"),
 			colExpr(cols, "session_id", "NULL"),
 			colExpr(cols, "project", "NULL"),
 			colExpr(cols, "title", "NULL"),
@@ -852,10 +1139,18 @@ func readRunsDB(ctx context.Context, runsDB *sql.DB) ([]flowRunRow, []flowNodeRo
 		}
 		for rows.Next() {
 			var r flowRunRow
-			if serr := rows.Scan(&r.runID, &r.sessionID, &r.project, &r.title, &r.repoPath, &r.baseRef, &r.status, &r.createdAt, &r.updatedAt, &r.finishedAt); serr != nil {
+			var runID sql.NullString
+			if serr := rows.Scan(&runID, &r.sessionID, &r.project, &r.title, &r.repoPath, &r.baseRef, &r.status, &r.createdAt, &r.updatedAt, &r.finishedAt); serr != nil {
 				cerr2 := rows.Close()
 				return nil, nil, nil, nil, errors.Join(fmt.Errorf("migrate: scan flow run: %w", serr), cerr2)
 			}
+			if !runID.Valid || strings.TrimSpace(runID.String) == "" {
+				continue
+			}
+			r.runID = runID.String
+			r.createdAt = sanitizeNullFloat(r.createdAt)
+			r.updatedAt = sanitizeNullFloat(r.updatedAt)
+			r.finishedAt = sanitizeNullFloat(r.finishedAt)
 			runs = append(runs, r)
 		}
 		if rerr := rows.Err(); rerr != nil {
@@ -879,7 +1174,7 @@ func readRunsDB(ctx context.Context, runsDB *sql.DB) ([]flowRunRow, []flowNodeRo
 			SELECT %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s
 			FROM nodes
 			ORDER BY %s ASC;`,
-			colExpr(cols, "node_id", "''"),
+			colExpr(cols, "node_id", "NULL"),
 			colExpr(cols, "run_id", "NULL"),
 			colExpr(cols, "project", "NULL"),
 			colExpr(cols, "title", "NULL"),
@@ -899,10 +1194,18 @@ func readRunsDB(ctx context.Context, runsDB *sql.DB) ([]flowRunRow, []flowNodeRo
 		}
 		for rows.Next() {
 			var n flowNodeRow
-			if serr := rows.Scan(&n.nodeID, &n.runID, &n.project, &n.title, &n.kind, &n.adapter, &n.modelHint, &n.status, &n.startedAt, &n.finishedAt, &n.updatedAt, &n.metaJSON); serr != nil {
+			var nodeID sql.NullString
+			if serr := rows.Scan(&nodeID, &n.runID, &n.project, &n.title, &n.kind, &n.adapter, &n.modelHint, &n.status, &n.startedAt, &n.finishedAt, &n.updatedAt, &n.metaJSON); serr != nil {
 				cerr2 := rows.Close()
 				return nil, nil, nil, nil, errors.Join(fmt.Errorf("migrate: scan flow node: %w", serr), cerr2)
 			}
+			if !nodeID.Valid || strings.TrimSpace(nodeID.String) == "" {
+				continue
+			}
+			n.nodeID = nodeID.String
+			n.startedAt = sanitizeNullFloat(n.startedAt)
+			n.finishedAt = sanitizeNullFloat(n.finishedAt)
+			n.updatedAt = sanitizeNullFloat(n.updatedAt)
 			nodes = append(nodes, n)
 		}
 		if rerr := rows.Err(); rerr != nil {
@@ -926,9 +1229,9 @@ func readRunsDB(ctx context.Context, runsDB *sql.DB) ([]flowRunRow, []flowNodeRo
 			SELECT %s, %s, %s, %s
 			FROM edges
 			ORDER BY %s ASC, %s ASC, %s ASC;`,
-			colExpr(cols, "src_node_id", "''"),
-			colExpr(cols, "dst_node_id", "''"),
-			colExpr(cols, "run_id", "''"),
+			colExpr(cols, "src_node_id", "NULL"),
+			colExpr(cols, "dst_node_id", "NULL"),
+			colExpr(cols, "run_id", "NULL"),
 			colExpr(cols, "edge_kind", "NULL"),
 			colExpr(cols, "run_id", "rowid"),
 			colExpr(cols, "src_node_id", "rowid"),
@@ -940,10 +1243,19 @@ func readRunsDB(ctx context.Context, runsDB *sql.DB) ([]flowRunRow, []flowNodeRo
 		}
 		for rows.Next() {
 			var e flowEdgeRow
-			if serr := rows.Scan(&e.srcNodeID, &e.dstNodeID, &e.runID, &e.edgeKind); serr != nil {
+			var srcNodeID, dstNodeID, runID sql.NullString
+			if serr := rows.Scan(&srcNodeID, &dstNodeID, &runID, &e.edgeKind); serr != nil {
 				cerr2 := rows.Close()
 				return nil, nil, nil, nil, errors.Join(fmt.Errorf("migrate: scan flow edge: %w", serr), cerr2)
 			}
+			if !srcNodeID.Valid || strings.TrimSpace(srcNodeID.String) == "" ||
+				!dstNodeID.Valid || strings.TrimSpace(dstNodeID.String) == "" ||
+				!runID.Valid || strings.TrimSpace(runID.String) == "" {
+				continue
+			}
+			e.srcNodeID = srcNodeID.String
+			e.dstNodeID = dstNodeID.String
+			e.runID = runID.String
 			edges = append(edges, e)
 		}
 		if rerr := rows.Err(); rerr != nil {
@@ -963,10 +1275,25 @@ func readRunsDB(ctx context.Context, runsDB *sql.DB) ([]flowRunRow, []flowNodeRo
 		if rerr != nil {
 			return nil, nil, nil, nil, rerr
 		}
-		for idx, m := range rawRows {
-			evID := anyToString(m["event_id"])
+		seenEventIDs := make(map[string]bool, len(rawRows))
+		for _, m := range rawRows {
+			if id := strings.TrimSpace(anyToString(m["event_id"])); id != "" {
+				seenEventIDs[id] = true
+			}
+		}
+		synthCounter := 1
+		for _, m := range rawRows {
+			evID := strings.TrimSpace(anyToString(m["event_id"]))
 			if evID == "" {
-				evID = fmt.Sprintf("evt-%d", idx+1)
+				for {
+					cand := fmt.Sprintf("evt-%d", synthCounter)
+					synthCounter++
+					if !seenEventIDs[cand] {
+						evID = cand
+						seenEventIDs[evID] = true
+						break
+					}
+				}
 			}
 			encoded, merr := json.Marshal(m)
 			if merr != nil {
@@ -1033,7 +1360,16 @@ func readKanbanDB(ctx context.Context, kanbanDB *sql.DB) ([]kanbanTaskRow, error
 		}
 		title := anyToNullString(m["title"])
 		body := anyToNullString(m["body"])
-		if strings.TrimSpace(title.String) == "" && strings.TrimSpace(body.String) == "" {
+		description := anyToNullString(m["description"])
+		hasRelated := len(related["task_runs"][id]) > 0 ||
+			len(related["task_comments"][id]) > 0 ||
+			len(related["task_events"][id]) > 0 ||
+			len(related["task_links"][id]) > 0 ||
+			len(related["task_attachments"][id]) > 0
+		if strings.TrimSpace(title.String) == "" &&
+			strings.TrimSpace(body.String) == "" &&
+			strings.TrimSpace(description.String) == "" &&
+			!hasRelated {
 			continue
 		}
 		rawJSON, merr := json.Marshal(m)
@@ -1105,10 +1441,27 @@ func readTableAsMaps(ctx context.Context, db *sql.DB, table string) ([]map[strin
 		}
 		rec := make(map[string]any, len(cols))
 		for i, c := range cols {
-			if b, ok := vals[i].([]byte); ok {
-				rec[c] = string(b)
-			} else {
-				rec[c] = vals[i]
+			switch v := vals[i].(type) {
+			case []byte:
+				if utf8.Valid(v) {
+					rec[c] = string(v)
+				} else {
+					rec[c] = append([]byte(nil), v...)
+				}
+			case float64:
+				if math.IsNaN(v) || math.IsInf(v, 0) {
+					rec[c] = nil
+				} else {
+					rec[c] = v
+				}
+			case float32:
+				if math.IsNaN(float64(v)) || math.IsInf(float64(v), 0) {
+					rec[c] = nil
+				} else {
+					rec[c] = v
+				}
+			default:
+				rec[c] = v
 			}
 		}
 		out = append(out, rec)
@@ -1157,9 +1510,16 @@ func anyToNullString(v any) sql.NullString {
 func anyToNullFloat(v any) sql.NullFloat64 {
 	switch x := v.(type) {
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return sql.NullFloat64{}
+		}
 		return sql.NullFloat64{Float64: x, Valid: true}
 	case float32:
-		return sql.NullFloat64{Float64: float64(x), Valid: true}
+		f := float64(x)
+		if math.IsNaN(f) || math.IsInf(f, 0) {
+			return sql.NullFloat64{}
+		}
+		return sql.NullFloat64{Float64: f, Valid: true}
 	case int64:
 		return sql.NullFloat64{Float64: float64(x), Valid: true}
 	case int:
@@ -1176,13 +1536,16 @@ func anyToNullInt(v any) sql.NullInt64 {
 	case int:
 		return sql.NullInt64{Int64: int64(x), Valid: true}
 	case float64:
+		if math.IsNaN(x) || math.IsInf(x, 0) {
+			return sql.NullInt64{}
+		}
 		return sql.NullInt64{Int64: int64(x), Valid: true}
 	default:
 		return sql.NullInt64{}
 	}
 }
 
-func sessionUpdatedAt(s sourceSession) int64 {
+func sessionUpdatedAt(s sourceSession, maxMsgTS float64) int64 {
 	if s.lastActivityAt.Valid && s.lastActivityAt.Float64 > 0 {
 		return int64(s.lastActivityAt.Float64)
 	}
@@ -1191,6 +1554,9 @@ func sessionUpdatedAt(s sourceSession) int64 {
 	}
 	if s.startedAt.Valid && s.startedAt.Float64 > 0 {
 		return int64(s.startedAt.Float64)
+	}
+	if !math.IsNaN(maxMsgTS) && !math.IsInf(maxMsgTS, 0) && maxMsgTS > 0 {
+		return int64(maxMsgTS)
 	}
 	return 0
 }
@@ -1246,8 +1612,12 @@ func writeArchiveDB(
 
 	titleBySession := make(map[string]string, len(sessions))
 	msgCountBySession := make(map[string]int, len(sessions))
+	maxMsgTSBySession := make(map[string]float64, len(sessions))
 	for _, m := range messages {
 		msgCountBySession[m.sessionID]++
+		if !math.IsNaN(m.timestamp) && !math.IsInf(m.timestamp, 0) && m.timestamp > maxMsgTSBySession[m.sessionID] {
+			maxMsgTSBySession[m.sessionID] = m.timestamp
+		}
 	}
 
 	for _, s := range sessions {
@@ -1257,22 +1627,32 @@ func writeArchiveDB(
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_sessions(
 				id, source, model, title, project_tokens, started_at, ended_at, end_reason, message_count, updated_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO NOTHING;`,
 			s.id, s.source, s.model, s.title, DefaultProjectTokens,
-			s.startedAt, s.endedAt, s.endReason, msgCountBySession[s.id], sessionUpdatedAt(s),
+			s.startedAt, s.endedAt, s.endReason, msgCountBySession[s.id], sessionUpdatedAt(s, maxMsgTSBySession[s.id]),
 		); err != nil {
 			return fmt.Errorf("migrate: insert archived_session %s: %w", s.id, err)
 		}
 	}
 
 	for _, m := range messages {
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_messages(
 				id, session_id, role, content, tool_calls, timestamp, active, compacted, rescued_tier
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO NOTHING;`,
 			m.id, m.sessionID, m.role, m.content, m.toolCalls, m.timestamp, m.active, m.compacted, m.rescuedTier,
-		); err != nil {
+		)
+		if err != nil {
 			return fmt.Errorf("migrate: insert archived_message %d: %w", m.id, err)
+		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return fmt.Errorf("migrate: rows affected archived_message %d: %w", m.id, aerr)
+		}
+		if affected == 0 {
+			continue
 		}
 		excerpt := ""
 		if m.toolCalls.Valid {
@@ -1292,7 +1672,8 @@ func writeArchiveDB(
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_flow_runs(
 				run_id, session_id, project, title, repo_path, base_ref, status, created_at, updated_at, finished_at
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(run_id) DO NOTHING;`,
 			r.runID, r.sessionID, r.project, r.title, r.repoPath, r.baseRef, r.status, r.createdAt, r.updatedAt, r.finishedAt,
 		); err != nil {
 			return fmt.Errorf("migrate: insert archived_flow_run %s: %w", r.runID, err)
@@ -1303,7 +1684,8 @@ func writeArchiveDB(
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_flow_nodes(
 				node_id, run_id, project, title, kind, adapter, model_hint, status, started_at, finished_at, updated_at, meta_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(node_id) DO NOTHING;`,
 			n.nodeID, n.runID, n.project, n.title, n.kind, n.adapter, n.modelHint, n.status, n.startedAt, n.finishedAt, n.updatedAt, n.metaJSON,
 		); err != nil {
 			return fmt.Errorf("migrate: insert archived_flow_node %s: %w", n.nodeID, err)
@@ -1313,7 +1695,8 @@ func writeArchiveDB(
 	for _, e := range edges {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_flow_edges(src_node_id, dst_node_id, run_id, edge_kind)
-			VALUES (?, ?, ?, ?);`,
+			VALUES (?, ?, ?, ?)
+			ON CONFLICT(run_id, src_node_id, dst_node_id) DO NOTHING;`,
 			e.srcNodeID, e.dstNodeID, e.runID, e.edgeKind,
 		); err != nil {
 			return fmt.Errorf("migrate: insert archived_flow_edge %s->%s: %w", e.srcNodeID, e.dstNodeID, err)
@@ -1323,7 +1706,8 @@ func writeArchiveDB(
 	for _, ev := range events {
 		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_flow_events(event_id, run_id, node_id, ts, kind, payload_json)
-			VALUES (?, ?, ?, ?, ?, ?);`,
+			VALUES (?, ?, ?, ?, ?, ?)
+			ON CONFLICT(event_id) DO NOTHING;`,
 			ev.eventID, ev.runID, ev.nodeID, ev.ts, ev.kind, ev.payloadJSON,
 		); err != nil {
 			return fmt.Errorf("migrate: insert archived_flow_event %s: %w", ev.eventID, err)
@@ -1335,7 +1719,8 @@ func writeArchiveDB(
 			INSERT INTO archived_kanban_tasks(
 				id, title, body, assignee, status, created_at, raw_json,
 				runs_json, comments_json, events_json, links_json, attachments_json
-			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			ON CONFLICT(id) DO NOTHING;`,
 			t.id, t.title, t.body, t.assignee, t.status, t.createdAt, t.rawJSON,
 			t.runsJSON, t.commentsJSON, t.eventsJSON, t.linksJSON, t.attachmentsJSON,
 		); err != nil {
@@ -1371,7 +1756,7 @@ func writeUnrecoveredJSONL(tmpPath string, recs []unrecoveredRecord) (retErr err
 			return fmt.Errorf("migrate: buffer newline msg %d: %w", rec.MessageID, err)
 		}
 	}
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
 	if err != nil {
 		return fmt.Errorf("migrate: create temp jsonl %s: %w", tmpPath, err)
 	}

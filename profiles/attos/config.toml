@@ -8,6 +8,7 @@ runtime_dir = "/run/ace-lab"
 max_warm_workers = 3
 idle_ttl_sec = 600
 grace_seconds = 30
+forgejo_webhook_secret_file = "/run/secrets/ace-lab-forgejo-hmac"
 stale_terms = ["kanban", "hermes-flow", "/var/lib/hermes"]
 grandfathered_skills = []
 
@@ -49,6 +50,7 @@ probe_cache_ttl_s = 30
 
 [ship]
 policy = "auto_merge"
+merge_command = ["python3", "/var/lib/ace-lab/scripts/pr-merge-push.py"]
 self_host_handoff_projects = ["ace-lab"]
 checkpoint_max_turns = 20
 checkpoint_retention_days = 7
@@ -56,6 +58,13 @@ checkpoint_retention_days = 7
 [notifications]
 desktop_enabled = false
 desktop_command = "notify-send"
+
+[[notifications.webhooks]]
+name = "hypermonitor-bridge"
+url = "http://127.0.0.1:9120/api/v1/alerts"
+hmac_secret_file = "/run/secrets/ace-lab-hypermonitor-hmac"
+upsert_capable = true
+timeout_s = 10
 
 [[middleware]]
 id = "plamo-bridge"
@@ -189,3 +198,152 @@ display_name = "futaba"
 root_path = "/var/lib/ace-lab/workspace/repos/futaba"
 capability_tags = ["wayland", "osk"]
 accent_token = "neutral"
+
+# 16 scheduled/triggered jobs (spec.md §10.2 1:1 migration matrix)
+[[scheduled_jobs]]
+id = "morning-brief-ai"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief AI digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-tech"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief tech digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-articles"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief articles digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-nhk"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief NHK digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-games"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief games digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-collect"
+kind = "script"
+schedule = "30 7 * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/morning-brief-collect.py"]
+description = "Zero-token morning brief aggregation and HyperMonitor API delivery"
+enabled = true
+
+[[scheduled_jobs]]
+id = "gate-nix-updates"
+kind = "script"
+schedule = "0 4 * * 1"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/gate-nix-updates.py"]
+description = "Zero-token weekly gate checking for Nix flake updates"
+enabled = true
+
+[[scheduled_jobs]]
+id = "nix-updates"
+kind = "agent"
+schedule = "15 4 * * 1"
+trigger = "gate:gate-nix-updates"
+role = "implementer"
+command = ["ace-ctl", "flow", "run"]
+description = "Weekly Nix updates flow (agent update -> offload verify -> PR)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "gate-host-report"
+kind = "script"
+schedule = "*/15 * * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/host-report-problems.py"]
+description = "15-minute host health gate check"
+enabled = true
+
+[[scheduled_jobs]]
+id = "host-report-alert"
+kind = "script"
+schedule = "*/15 * * * *"
+trigger = "gate:gate-host-report"
+command = ["python3", "/var/lib/ace-lab/scripts/host-report-alert.py"]
+description = "Ingest host incidents to POST /api/v1/incidents/ingest with 4h cooldown"
+enabled = true
+
+[[scheduled_jobs]]
+id = "housekeeping"
+kind = "script"
+schedule = "0 3 * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/housekeeping.py"]
+description = "Zero-token green PR auto-merge and stale worktree/Renovate cleanup"
+enabled = true
+
+[[scheduled_jobs]]
+id = "wishlist"
+kind = "script"
+schedule = "0 9 * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/wishlist.py"]
+description = "Zero-token wishlist price drop watcher (Tier 2 alert on drop)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "sessions-maint"
+kind = "script"
+schedule = "30 3 * * *"
+trigger = "timer"
+command = ["ace-ctl", "fts", "rebuild"]
+description = "Checkpoint GC, CAS blob 14d GC, FTS5 optimize, and stale-term lint"
+enabled = true
+
+[[scheduled_jobs]]
+id = "errors-watch"
+kind = "script"
+schedule = "*/15 * * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/errors-watch.py"]
+description = "15-minute error log fingerprint aggregation and incident ingestion"
+enabled = true
+
+[[scheduled_jobs]]
+id = "quota-governor"
+kind = "script"
+schedule = "*/15 * * * *"
+trigger = "pre-run"
+command = ["agy", "usage", "--json"]
+description = "AgyQuotaGuard pre-run and periodic quota probe (hard stop <= 5%)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "forgejo-action-failure"
+kind = "webhook"
+trigger = "POST /api/v1/webhooks/forgejo"
+description = "Forgejo CI failure webhook dedup -> offload repro -> Rolling CI thread"
+enabled = true

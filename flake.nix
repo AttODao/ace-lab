@@ -106,17 +106,24 @@
             chmod 0700 "$XDG_RUNTIME_DIR"
 
             ${aceLab}/bin/ace-lab check-config --config-dir ${self}/examples
-            ${aceLab}/bin/ace-lab check-config --config-dir ${self}/profiles/attos --base-models-dir ${self}/examples/models
+            for p in ${self}/profiles/*; do
+              if [ -d "$p" ]; then
+                ${aceLab}/bin/ace-lab check-config --config-dir "$p" --base-models-dir ${self}/examples/models
+              fi
+            done
 
             fail_fixture() {
               local label="$1"
               shift
-              if ${aceLab}/bin/ace-lab check-config "$@" >"$HOME/out" 2>"$HOME/err"; then
-                echo "ERROR: expected invalid fixture $label to fail, but check-config exited 0" >&2
+              local rc=0
+              ${aceLab}/bin/ace-lab check-config "$@" >"$HOME/out" 2>"$HOME/err" || rc=$?
+              if [ "$rc" -ne 1 ] || [ ! -s "$HOME/err" ]; then
+                echo "ERROR: expected invalid fixture $label to fail with exit 1 and non-empty stderr, got rc=$rc" >&2
                 cat "$HOME/out" >&2
+                cat "$HOME/err" >&2
                 exit 1
               fi
-              echo "OK invalid fixture rejected: $label"
+              echo "OK invalid fixture rejected (rc=1): $label"
             }
 
             for f in ${self}/tests/config-invalid/*; do
@@ -160,6 +167,7 @@
             };
             nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
               pkgs.nodejs
+              pkgs.binutils-unwrapped
             ];
             buildPhase = "true";
             doCheck = true;
@@ -168,6 +176,10 @@
               export HOME="$(mktemp -d)" GOCACHE="$(mktemp -d)"
               export GOFLAGS="''${GOFLAGS//-trimpath/}"
               export GOROOT="$(go env GOROOT)"
+              ! readelf -l ${aceLab}/bin/ace-lab | grep -q 'INTERP'
+              ! readelf -d ${aceLab}/bin/ace-lab 2>/dev/null | grep -q 'NEEDED'
+              test ! -e ${aceLab}/bin/ace-fake-acp
+              test -L ${aceLab}/bin/ace-ctl && test -L ${aceLab}/bin/ace-migrate
               node --check internal/web/static/app.js
               go test -count=1 -run 'TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage|TestPartIZeroPartIILeakageASTAndTextScan|TestNoSwallowedErrorsAST' ./internal/web ./internal/config
               runHook postCheck

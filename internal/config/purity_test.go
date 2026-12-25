@@ -1,13 +1,15 @@
 package config
 
 import (
-	"errors"
 	"fmt"
+	"go/ast"
 	"go/parser"
 	"go/token"
 	"io/fs"
 	"os"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -18,31 +20,120 @@ var partIIBannedTokens = []string{
 	"attodesk",
 	"attofort",
 	"attodao",
+	"attobox",
+	"attolap",
+	"attotube",
+	"erumaru",
+	"headscale",
+	"strata",
+	"plamo-bridge",
 	"pale-flint",
 	"hypermonitor",
 	"/var/lib/hermes",
 	"hermes",
 	"1600x1068",
+	"1600×1068",
 	"gemini-4-",
+	"gemini-helium-",
 	"claude-opus-",
+	"10.250.0.",
+	"10.88.0.",
+}
+
+var importHermesBoundaryRe = regexp.MustCompile(`(^|[^a-z0-9_-])import-hermes($|[^a-z0-9_-])`)
+
+func scrubImportHermes(s string) string {
+	for {
+		next := importHermesBoundaryRe.ReplaceAllString(s, "${1}${2}")
+		if next == s {
+			return next
+		}
+		s = next
+	}
+}
+
+func isHermesAllowedInContext(relSlash, lower string, isASTLiteral bool) bool {
+	// /var/lib/hermes is forbidden everywhere including internal/migrate/.
+	if strings.Contains(lower, "/var/lib/hermes") {
+		return false
+	}
+	if strings.HasPrefix(relSlash, "internal/migrate/") {
+		return true
+	}
+	if relSlash == "cmd/ace-lab/main.go" {
+		scrubbed := scrubImportHermes(lower)
+		if !strings.Contains(scrubbed, "hermes") {
+			return true
+		}
+	}
+	if relSlash == "internal/server/server.go" {
+		var scrubbed string
+		if isASTLiteral {
+			scrubbed = strings.ReplaceAll(lower, `json:"can_update_hermes"`, "")
+		} else {
+			scrubbed = strings.ReplaceAll(lower, "`json:\"can_update_hermes\"`", "")
+		}
+		if !strings.Contains(scrubbed, "hermes") {
+			return true
+		}
+	}
+	return false
 }
 
 func scanPartIContent(relSlash, content string) []string {
 	var findings []string
+
+	// Scan relative path (directory and file names) against Part II banned tokens.
+	lowerPath := strings.ToLower(relSlash)
+	for _, tok := range partIIBannedTokens {
+		if !strings.Contains(lowerPath, tok) {
+			continue
+		}
+		if tok == "hermes" && strings.HasPrefix(relSlash, "internal/migrate/") && !strings.Contains(lowerPath, "/var/lib/hermes") {
+			continue
+		}
+		findings = append(findings, fmt.Sprintf("%s:0: forbidden Part II token %q in path", relSlash, tok))
+	}
+
 	lines := strings.Split(content, "\n")
 	// For Go files, blank out only our exact Go module import prefix inside import
-	// statements so `github.com/AttODao/ace-lab/internal/...` does not trip `attodao`.
+	// statements so `github.com/AttODao/ace-lab/internal/...` does not trip `attodao`,
+	// and walk *ast.BasicLit (token.STRING) nodes to catch escaped string literals.
 	isGo := strings.HasSuffix(relSlash, ".go")
 	importLines := make(map[int]bool)
 	if isGo {
 		fset := token.NewFileSet()
 		file, err := parser.ParseFile(fset, relSlash, content, 0)
 		if err == nil {
+			exemptImportLits := make(map[*ast.BasicLit]bool)
 			for _, imp := range file.Imports {
 				if imp.Path != nil && strings.HasPrefix(imp.Path.Value, `"github.com/AttODao/ace-lab/`) {
 					importLines[fset.Position(imp.Path.Pos()).Line] = true
+					exemptImportLits[imp.Path] = true
 				}
 			}
+			ast.Inspect(file, func(n ast.Node) bool {
+				lit, ok := n.(*ast.BasicLit)
+				if !ok || lit.Kind != token.STRING || exemptImportLits[lit] {
+					return true
+				}
+				unquoted, uerr := strconv.Unquote(lit.Value)
+				if uerr != nil {
+					return true
+				}
+				lower := strings.ToLower(unquoted)
+				lineNo := fset.Position(lit.Pos()).Line
+				for _, tok := range partIIBannedTokens {
+					if !strings.Contains(lower, tok) {
+						continue
+					}
+					if tok == "hermes" && isHermesAllowedInContext(relSlash, lower, true) {
+						continue
+					}
+					findings = append(findings, fmt.Sprintf("%s:%d: forbidden Part II token %q in AST string literal", relSlash, lineNo, tok))
+				}
+				return true
+			})
 		}
 	}
 
@@ -58,26 +149,8 @@ func scanPartIContent(relSlash, content string) []string {
 				continue
 			}
 			if tok == "hermes" {
-				// Narrow 3-point whitelist per design.md §1.3 & test-plan.md §2.7.
-				// /var/lib/hermes is forbidden everywhere including internal/migrate/.
-				if strings.Contains(lower, "/var/lib/hermes") {
-					findings = append(findings, fmt.Sprintf("%s:%d: forbidden token %q", relSlash, lineNo, "/var/lib/hermes"))
+				if isHermesAllowedInContext(relSlash, lower, false) {
 					continue
-				}
-				if strings.HasPrefix(relSlash, "internal/migrate/") {
-					continue
-				}
-				if strings.HasPrefix(relSlash, "cmd/ace-lab/") {
-					scrubbed := strings.ReplaceAll(lower, "import-hermes", "")
-					if !strings.Contains(scrubbed, "hermes") {
-						continue
-					}
-				}
-				if strings.HasPrefix(relSlash, "internal/server/") {
-					scrubbed := strings.ReplaceAll(lower, `"can_update_hermes"`, "")
-					if !strings.Contains(scrubbed, "hermes") {
-						continue
-					}
 				}
 			}
 			findings = append(findings, fmt.Sprintf("%s:%d: forbidden Part II token %q", relSlash, lineNo, tok))
@@ -95,14 +168,31 @@ func TestPartIZeroPartIILeakageASTAndTextScan(t *testing.T) {
 	}{
 		{"attos", "internal/config/sample.go", "package config\nvar x = \"attos\"\n"},
 		{"attopad", "examples/config.toml", "listen_addr = \"attopad\"\n"},
-		{"viewport", "internal/web/static/app.css", ".x { width: 1600x1068; }\n"},
+		{"attobox", "internal/config/sample.go", "package config\nvar h = \"attobox\"\n"},
+		{"attolap", "internal/config/sample.go", "package config\nvar h = \"attolap\"\n"},
+		{"attotube", "internal/config/sample.go", "package config\nvar h = \"attotube\"\n"},
+		{"erumaru", "README.md", "Maintained by EruMaru\n"},
+		{"headscale", "nix/module.nix", "# headscale endpoint\n"},
+		{"strata", "internal/gate/exec.go", "package gate\n// strata-wake\n"},
+		{"plamo-bridge", "examples/engines.toml", "command = \"plamo-bridge\"\n"},
+		{"gemini-helium", "examples/routing.toml", "model = \"gemini-helium-pro\"\n"},
+		{"tailnet ip 10.250.0", "examples/config.toml", "url = \"http://10.250.0.1:8080\"\n"},
+		{"lan ip 10.88.0", "examples/config.toml", "url = \"http://10.88.0.5:8080\"\n"},
+		{"viewport ascii x", "internal/web/static/app.css", ".x { width: 1600x1068; }\n"},
+		{"viewport unicode times", "internal/web/static/app.css", "/* 1600×1068 */\n"},
 		{"model pin", "internal/acp/x.go", "package acp\nvar m = \"gemini-4-neon\"\n"},
 		{"opus pin", "examples/routing.toml", "model = \"claude-opus-5-5\"\n"},
-		{"generic hermes in server", "internal/server/status.go", "package server\nvar k = \"hermes\"\n"},
-		{"stray hermes beside can_update_hermes", "internal/server/status.go", "package server\ntype S struct { CanUpdate bool `json:\"can_update_hermes\"` } // hermes\n"},
+		{"generic hermes in server", "internal/server/server.go", "package server\nvar k = \"hermes\"\n"},
+		{"can_update_hermes in wrong server file", "internal/server/status.go", "package server\ntype S struct { CanUpdate bool `json:\"can_update_hermes\"` }\n"},
+		{"stray hermes beside can_update_hermes", "internal/server/server.go", "package server\ntype S struct { CanUpdate bool `json:\"can_update_hermes\"` } // hermes\n"},
 		{"stray hermes beside import-hermes", "cmd/ace-lab/main.go", "package main\n// import-hermes and hermes-flow\n"},
+		{"import-hermes-flow boundary evasion", "cmd/ace-lab/main.go", "package main\nconst c = \"import-hermes-flow\"\n"},
+		{"import-hermes in templates.go", "cmd/ace-lab/templates.go", "package main\nconst c = \"import-hermes\"\n"},
 		{"var lib hermes in migrate", "internal/migrate/import.go", "package migrate\nconst p = \"/var/lib/hermes\"\n"},
 		{"attodao in comment", "internal/config/x.go", "package config\n// AttODao\n"},
+		{"escaped hex literal attos", "internal/config/x.go", "package config\nconst s = \"\\x61ttos\"\n"},
+		{"escaped unicode literal hermes", "internal/config/x.go", "package config\nconst s = \"\\u0068ermes\"\n"},
+		{"banned token in filename", "internal/config/attos_helper.go", "package config\nconst ok = true\n"},
 	}
 	for _, tc := range mustFlag {
 		if hits := scanPartIContent(tc.rel, tc.content); len(hits) == 0 {
@@ -115,8 +205,8 @@ func TestPartIZeroPartIILeakageASTAndTextScan(t *testing.T) {
 		rel     string
 		content string
 	}{
-		{"can_update_hermes", "internal/server/status.go", "package server\ntype S struct { CanUpdate bool `json:\"can_update_hermes\"` }\n"},
-		{"import-hermes dispatch", "cmd/ace-lab/main.go", "package main\nconst c = \"import-hermes\"\n"},
+		{"can_update_hermes in server.go", "internal/server/server.go", "package server\ntype S struct { CanUpdate bool `json:\"can_update_hermes\"` }\n"},
+		{"import-hermes dispatch in main.go", "cmd/ace-lab/main.go", "package main\nconst c = \"import-hermes\"\n"},
 		{"legacy hermes in migrate", "internal/migrate/import.go", "package migrate\nconst a = \"hermes-archive.db\"\n"},
 		{"module import prefix", "internal/config/x.go", "package config\nimport \"github.com/AttODao/ace-lab/internal/glob\"\n"},
 	}
@@ -128,13 +218,10 @@ func TestPartIZeroPartIILeakageASTAndTextScan(t *testing.T) {
 
 	root := repoRootDir(t)
 	var allFindings []string
-	for _, sub := range []string{"cmd", "internal", "examples"} {
+	for _, sub := range []string{"cmd", "internal", "examples", "nix"} {
 		dir := filepath.Join(root, sub)
 		if _, err := os.Stat(dir); err != nil {
-			if sub == "cmd" && errors.Is(err, os.ErrNotExist) {
-				continue
-			}
-			t.Fatalf("stat %s: %v", dir, err)
+			t.Fatalf("stat required Part I dir %s: %v", dir, err)
 		}
 		err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
 			if walkErr != nil {
@@ -160,6 +247,14 @@ func TestPartIZeroPartIILeakageASTAndTextScan(t *testing.T) {
 		if err != nil {
 			t.Fatalf("walk %s: %v", dir, err)
 		}
+	}
+	for _, singleFile := range []string{"flake.nix", "package.nix", "README.md"} {
+		fp := filepath.Join(root, singleFile)
+		data, err := os.ReadFile(fp)
+		if err != nil {
+			t.Fatalf("read required Part I file %s: %v", fp, err)
+		}
+		allFindings = append(allFindings, scanPartIContent(singleFile, string(data))...)
 	}
 	if len(allFindings) > 0 {
 		t.Fatalf("Part II leakage detected in Part I:\n%s", strings.Join(allFindings, "\n"))

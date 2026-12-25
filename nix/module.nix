@@ -6,15 +6,31 @@
 }:
 let
   cfg = config.services.ace-lab;
-  daemonArgs = [
-    "daemon"
+  dataDirStr = toString cfg.dataDir;
+  configDirStr = toString cfg.configDir;
+  baseModelsDirStrs = map toString cfg.baseModelsDirs;
+  checkConfigArgs = [
+    "check-config"
     "--config-dir"
-    cfg.configDir
+    configDirStr
   ]
   ++ lib.concatMap (dir: [
     "--base-models-dir"
     dir
-  ]) cfg.baseModelsDirs
+  ]) baseModelsDirStrs;
+  daemonArgs = [
+    "daemon"
+    "--config-dir"
+    configDirStr
+    "--data-dir"
+    dataDirStr
+    "--runtime-dir"
+    "/run/${cfg.runtimeDir}"
+  ]
+  ++ lib.concatMap (dir: [
+    "--base-models-dir"
+    dir
+  ]) baseModelsDirStrs
   ++ lib.optionals (cfg.listenAddr != null) [
     "--listen"
     cfg.listenAddr
@@ -48,25 +64,25 @@ in
     };
 
     configDir = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.path;
       default = "/etc/ace-lab";
       description = "Directory containing config.toml, engines.toml, routing.toml, and models/*.toml.";
     };
 
     dataDir = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.path;
       default = "/var/lib/ace-lab";
       description = "Writable state directory containing db/, blobs/, worktrees/, and scratch/.";
     };
 
     runtimeDir = lib.mkOption {
-      type = lib.types.str;
+      type = lib.types.strMatching "[a-zA-Z0-9._-]+(/[a-zA-Z0-9._-]+)*";
       default = "ace-lab";
       description = "Subdirectory name under /run created with mode 0700 for leader.lock, ipc.sock, and steer queues.";
     };
 
     baseModelsDirs = lib.mkOption {
-      type = lib.types.listOf lib.types.str;
+      type = lib.types.listOf lib.types.path;
       default = [ ];
       description = "Additional base models directories passed via repeatable --base-models-dir.";
     };
@@ -84,15 +100,33 @@ in
     };
 
     memoryHigh = lib.mkOption {
-      type = lib.types.str;
-      default = "256M";
-      description = "systemd MemoryHigh cgroup limit for ace-labd.";
+      type = lib.types.nullOr lib.types.str;
+      default = "3584M";
+      description = "systemd MemoryHigh cgroup limit for ace-labd (daemon + warm ACP workers).";
     };
 
     memoryMax = lib.mkOption {
-      type = lib.types.str;
-      default = "512M";
-      description = "systemd MemoryMax cgroup limit for ace-labd.";
+      type = lib.types.nullOr lib.types.str;
+      default = "4096M";
+      description = "systemd MemoryMax cgroup limit for ace-labd (daemon + warm ACP workers).";
+    };
+
+    extraPackages = lib.mkOption {
+      type = lib.types.listOf lib.types.package;
+      default = [ ];
+      description = "Extra runtime packages added to ace-labd PATH (e.g. ACP engines, offload CLI).";
+    };
+
+    extraReadWritePaths = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      description = "Additional writable paths granted to ace-labd under ProtectSystem=strict.";
+    };
+
+    environmentFiles = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      description = "EnvironmentFile paths loaded by ace-labd for secrets/runtime env.";
     };
 
     extraArgs = lib.mkOption {
@@ -106,12 +140,16 @@ in
     users.users.${cfg.user} = lib.mkIf (cfg.user == "ace-lab") {
       isSystemUser = true;
       group = cfg.group;
-      home = cfg.dataDir;
+      home = dataDirStr;
     };
 
     users.groups.${cfg.group} = lib.mkIf (cfg.group == "ace-lab") { };
 
     environment.systemPackages = [ cfg.package ];
+
+    systemd.tmpfiles.rules = lib.mkIf (dataDirStr != "/var/lib/ace-lab") [
+      "d ${dataDirStr} 0700 ${cfg.user} ${cfg.group} -"
+    ];
 
     systemd.services.ace-labd = {
       description = "ace-lab headless multi-project ACP orchestrator";
@@ -119,9 +157,17 @@ in
       wants = [ "network-online.target" ];
       wantedBy = [ "multi-user.target" ];
 
+      path = [
+        cfg.package
+        pkgs.git
+        pkgs.openssh
+      ]
+      ++ cfg.extraPackages;
+
       environment = {
-        HOME = cfg.dataDir;
-        XDG_DATA_HOME = cfg.dataDir;
+        HOME = dataDirStr;
+        XDG_DATA_HOME = "${dataDirStr}/.local/share";
+        XDG_CONFIG_HOME = "${dataDirStr}/.config";
         XDG_RUNTIME_DIR = "/run/${cfg.runtimeDir}";
       };
 
@@ -129,24 +175,37 @@ in
         Type = "simple";
         User = cfg.user;
         Group = cfg.group;
+        ExecStartPre = "${lib.getExe cfg.package} ${lib.escapeShellArgs checkConfigArgs}";
         ExecStart = "${lib.getExe cfg.package} ${lib.escapeShellArgs daemonArgs}";
-        StateDirectory = lib.mkIf (cfg.dataDir == "/var/lib/ace-lab") "ace-lab";
+        EnvironmentFile = lib.mkIf (cfg.environmentFiles != [ ]) (map toString cfg.environmentFiles);
+        StateDirectory = lib.mkIf (dataDirStr == "/var/lib/ace-lab") "ace-lab";
+        StateDirectoryMode = "0700";
+        UMask = "0077";
         RuntimeDirectory = cfg.runtimeDir;
         RuntimeDirectoryMode = "0700";
         ReadWritePaths = [
-          cfg.dataDir
+          dataDirStr
           "/run/${cfg.runtimeDir}"
-        ];
+        ]
+        ++ map toString cfg.extraReadWritePaths;
         KillMode = "mixed";
         TimeoutStopSec = "40s";
-        MemoryHigh = cfg.memoryHigh;
-        MemoryMax = cfg.memoryMax;
+        MemoryHigh = lib.mkIf (cfg.memoryHigh != null) cfg.memoryHigh;
+        MemoryMax = lib.mkIf (cfg.memoryMax != null) cfg.memoryMax;
         Restart = "on-failure";
         RestartSec = "5s";
         NoNewPrivileges = true;
         PrivateTmp = true;
         ProtectSystem = "strict";
         ProtectHome = "read-only";
+        ProtectKernelTunables = true;
+        ProtectKernelModules = true;
+        ProtectKernelLogs = true;
+        ProtectControlGroups = true;
+        ProtectClock = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+        CapabilityBoundingSet = "";
       };
     };
   };

@@ -298,6 +298,8 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	configDir := fs.String("config-dir", defaultConfigDir(), "configuration directory")
 	var baseModelsDirs stringSliceFlag
 	fs.Var(&baseModelsDirs, "base-models-dir", "additional base models directory (repeatable)")
+	dataDirOverride := fs.String("data-dir", "", "override data_dir")
+	runtimeDirOverride := fs.String("runtime-dir", "", "override runtime_dir")
 	listenOverride := fs.String("listen", "", "override listen_addr")
 	compatOverride := fs.String("compat-listen", "", "override compat_status_listen")
 	if err := fs.Parse(args); err != nil {
@@ -307,6 +309,26 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	bundle, err := config.LoadConfigBundle(*configDir, baseModelsDirs...)
 	if err != nil {
 		return err
+	}
+	if newDataDir := strings.TrimSpace(*dataDirOverride); newDataDir != "" {
+		prevDataDir := bundle.Daemon.DataDir
+		prevKnowDir := bundle.Daemon.KnowledgeDir
+		bundle.Daemon.DataDir = newDataDir
+		if prevKnowDir == "" || (prevDataDir != "" && prevKnowDir == filepath.Join(prevDataDir, "knowledge")) {
+			bundle.Daemon.KnowledgeDir = filepath.Join(newDataDir, "knowledge")
+			if bundle.Daemon.VendorSkillsDir == "" ||
+				(prevKnowDir != "" && bundle.Daemon.VendorSkillsDir == filepath.Join(prevKnowDir, "vendor-skills")) ||
+				(prevDataDir != "" && bundle.Daemon.VendorSkillsDir == filepath.Join(prevDataDir, "knowledge", "vendor-skills")) {
+				bundle.Daemon.VendorSkillsDir = filepath.Join(bundle.Daemon.KnowledgeDir, "vendor-skills")
+			}
+		}
+		if bundle.Daemon.ArchiveDBPath != "" && prevDataDir != "" &&
+			bundle.Daemon.ArchiveDBPath == filepath.Join(prevDataDir, "db", filepath.Base(bundle.Daemon.ArchiveDBPath)) {
+			bundle.Daemon.ArchiveDBPath = filepath.Join(newDataDir, "db", filepath.Base(bundle.Daemon.ArchiveDBPath))
+		}
+	}
+	if newRuntimeDir := strings.TrimSpace(*runtimeDirOverride); newRuntimeDir != "" {
+		bundle.Daemon.RuntimeDir = newRuntimeDir
 	}
 	if strings.TrimSpace(*listenOverride) != "" {
 		bundle.Daemon.ListenAddr = strings.TrimSpace(*listenOverride)
@@ -1514,7 +1536,13 @@ func ctlMCPStdio(args []string, stdin io.Reader, stdout io.Writer) error {
 }
 
 func cmdMigrate(args []string, stdout, stderr io.Writer) error {
-	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+	if len(args) == 0 {
+		if _, err := fmt.Fprintln(stderr, "Usage: ace-migrate import-hermes [flags]"); err != nil {
+			return err
+		}
+		return errors.New("migrate requires a subcommand: import-hermes")
+	}
+	if args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		if _, err := fmt.Fprintln(stdout, "Usage: ace-migrate import-hermes [flags]"); err != nil {
 			return err
 		}

@@ -1,4 +1,4 @@
-disallow_models = ["claude-opus-5-5-*"]
+disallow_models = ["claude-opus-*"]
 
 [roles.architect]
 engine = "agy-acp"
@@ -12,7 +12,7 @@ behavior_profile = "attos-gemini-4"
 
 [roles.reviewer]
 engine = "agy-acp"
-model = "gemini-4-neon-xhigh"
+model = "gemini-4-carbon-high"
 behavior_profile = "attos-gemini-4-reviewer"
 vision = true
 
@@ -32,6 +32,6 @@ model = "anthropic/claude-sonnet-4-6"
 behavior_profile = "attos-claude"
 
 [optional_profiles.strata_local]
-engine = "opencode-acp"
+engine = "strata-acp"
 model = "strata/qwen3-coder-32b"
 behavior_profile = "attos-strata-local"

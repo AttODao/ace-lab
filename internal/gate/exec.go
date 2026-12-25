@@ -1,5 +1,5 @@
 // Package gate implements LocalExecutor (3-class semaphores with clock-driven auto-detach),
-// HttpOffloadBroker (strata-wake lease API + offload CLI exit-code classification),
+// HttpOffloadBroker (HTTP offload lease broker API + offload CLI exit-code classification),
 // and the Tier 4 GateRunner (pre-policy, gates, visual checks, 2-stage reviewer, post_apply_probes).
 package gate
 
@@ -482,7 +482,7 @@ func (e *LocalExecutor) publishCompletion(sessionID string, out ExecOutcome) {
 	})
 }
 
-// HttpOffloadBroker implements the exact strata-wake lease API (GET /v1/status, POST /v1/leases,
+// HttpOffloadBroker implements the HTTP offload lease broker API (GET /v1/status, POST /v1/leases,
 // ttl_sec/3 POST /v1/leases/{id}/heartbeat, DELETE /v1/leases/{id}) and offload CLI execution.
 type HttpOffloadBroker struct {
 	cfg          config.ExecutionConfig
@@ -618,7 +618,7 @@ func (b *HttpOffloadBroker) Shutdown(ctx context.Context) error {
 	return b.StopAll(ctx)
 }
 
-// SubmitOrRun acquires a strata-wake lease (handling 423/503/WoL), heartbeats at ttl_sec/3,
+// SubmitOrRun acquires an HTTP offload lease (handling 423/503/WoL), heartbeats at ttl_sec/3,
 // executes offload_command -- sh -lc <cmd>, classifies exit codes 75/78/255 as infra_error,
 // and synchronously releases the lease before returning.
 func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecOutcome, error) {

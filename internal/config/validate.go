@@ -227,6 +227,29 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 			return fmt.Errorf("%w: projects[%d].accent_token %q invalid", ErrInvalidConfig, i, p.AccentToken)
 		}
 	}
+
+	jobIDs := make(map[string]bool, len(cfg.ScheduledJobs))
+	for i, j := range cfg.ScheduledJobs {
+		if strings.TrimSpace(j.ID) == "" {
+			return fmt.Errorf("%w: scheduled_jobs[%d].id is empty", ErrInvalidConfig, i)
+		}
+		if jobIDs[j.ID] {
+			return fmt.Errorf("%w: duplicate scheduled_jobs id %q", ErrInvalidConfig, j.ID)
+		}
+		jobIDs[j.ID] = true
+		switch j.Kind {
+		case "script", "agent", "webhook":
+		default:
+			return fmt.Errorf("%w: scheduled_jobs[%d].kind %q must be script, agent, or webhook", ErrInvalidConfig, i, j.Kind)
+		}
+		if j.Role != "" {
+			switch j.Role {
+			case RoleArchitect, RoleImplementer, RoleReviewer, RoleFast:
+			default:
+				return fmt.Errorf("%w: scheduled_jobs[%d].role %q invalid", ErrInvalidConfig, i, j.Role)
+			}
+		}
+	}
 	return nil
 }
 

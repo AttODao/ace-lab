@@ -171,26 +171,27 @@ func LoadConfigBundle(configDir string, baseModelsDirs ...string) (Bundle, error
 
 // rawDaemonConfig preserves presence of booleans/defaults inside slices like webhooks and middleware.
 type rawDaemonConfig struct {
-	ListenAddr               string              `toml:"listen_addr"`
-	CompatStatusListen       string              `toml:"compat_status_listen"`
-	DataDir                  string              `toml:"data_dir"`
-	ArchiveDBPath            string              `toml:"archive_db_path"`
-	KnowledgeDir             string              `toml:"knowledge_dir"`
-	VendorSkillsDir          string              `toml:"vendor_skills_dir"`
-	RuntimeDir               string              `toml:"runtime_dir"`
-	MaxWarmWorkers           *int                `toml:"max_warm_workers"`
-	IdleTTLSec               *int                `toml:"idle_ttl_sec"`
-	GraceSeconds             *int                `toml:"grace_seconds"`
-	ForgejoWebhookSecretFile string              `toml:"forgejo_webhook_secret_file"`
-	StaleTerms               []string            `toml:"stale_terms"`
-	GrandfatheredSkills      []string            `toml:"grandfathered_skills"`
-	Approvals                ApprovalsConfig     `toml:"approvals"`
-	Execution                rawExecutionConfig  `toml:"execution"`
-	Quota                    rawQuotaConfig      `toml:"quota"`
-	Ship                     rawShipConfig       `toml:"ship"`
-	Notifications            rawNotifConfig      `toml:"notifications"`
-	Middleware               []rawMiddlewareSpec `toml:"middleware"`
-	Projects                 []ProjectConfig     `toml:"projects"`
+	ListenAddr               string               `toml:"listen_addr"`
+	CompatStatusListen       string               `toml:"compat_status_listen"`
+	DataDir                  string               `toml:"data_dir"`
+	ArchiveDBPath            string               `toml:"archive_db_path"`
+	KnowledgeDir             string               `toml:"knowledge_dir"`
+	VendorSkillsDir          string               `toml:"vendor_skills_dir"`
+	RuntimeDir               string               `toml:"runtime_dir"`
+	MaxWarmWorkers           *int                 `toml:"max_warm_workers"`
+	IdleTTLSec               *int                 `toml:"idle_ttl_sec"`
+	GraceSeconds             *int                 `toml:"grace_seconds"`
+	ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"`
+	StaleTerms               []string             `toml:"stale_terms"`
+	GrandfatheredSkills      []string             `toml:"grandfathered_skills"`
+	Approvals                ApprovalsConfig      `toml:"approvals"`
+	Execution                rawExecutionConfig   `toml:"execution"`
+	Quota                    rawQuotaConfig       `toml:"quota"`
+	Ship                     rawShipConfig        `toml:"ship"`
+	Notifications            rawNotifConfig       `toml:"notifications"`
+	Middleware               []rawMiddlewareSpec  `toml:"middleware"`
+	Projects                 []ProjectConfig      `toml:"projects"`
+	ScheduledJobs            []ScheduledJobConfig `toml:"scheduled_jobs"`
 }
 
 type rawExecutionConfig struct {
@@ -433,8 +434,9 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData) DaemonConfig {
 			WebPushSubject:             r.Notifications.WebPushSubject,
 			Webhooks:                   webhooks,
 		},
-		Middleware: middlewares,
-		Projects:   append([]ProjectConfig(nil), r.Projects...),
+		Middleware:    middlewares,
+		Projects:      append([]ProjectConfig(nil), r.Projects...),
+		ScheduledJobs: append([]ScheduledJobConfig(nil), r.ScheduledJobs...),
 	}
 }
 

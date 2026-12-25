@@ -141,6 +141,10 @@ func TestEventBusSlowSubscriberNonBlockingAndEviction(t *testing.T) {
 	if bus.SubscriberCount() != 0 {
 		t.Fatalf("SubscriberCount after close = %d, want 0", bus.SubscriberCount())
 	}
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for runtime.NumGoroutine() > goroutinesBefore && time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
 	goroutinesAfter := runtime.NumGoroutine()
 	if goroutinesAfter > goroutinesBefore {
 		t.Fatalf("goroutine leak: before=%d after=%d", goroutinesBefore, goroutinesAfter)
