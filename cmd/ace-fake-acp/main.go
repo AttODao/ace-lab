@@ -747,7 +747,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		})
 	}
 
-	if rest, ok := extractDirectiveArg(fullText, "CALL_MCP"); ok {
+	if rest, ok := extractCallMCPDirective(fullText); ok {
 		toolName, rawArgs, found := strings.Cut(rest, ":")
 		if !found {
 			return s.replyError(id, -32602, "CALL_MCP requires tool:json_args")
@@ -1098,6 +1098,52 @@ func (s *fakeServer) callMCPTool(sid, toolName string, args any) (string, error)
 		return "", fmt.Errorf("MCP tool %s error: %s", toolName, out)
 	}
 	return out, nil
+}
+
+func extractCallMCPDirective(text string) (string, bool) {
+	const prefix = "[FAKE:CALL_MCP:"
+	idx := strings.Index(text, prefix)
+	if idx < 0 {
+		return "", false
+	}
+	rest := text[idx+len(prefix):]
+	toolName, afterColon, found := strings.Cut(rest, ":")
+	if !found || toolName == "" || !strings.HasPrefix(afterColon, "{") {
+		return extractDirectiveArg(text, "CALL_MCP")
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := 0; i < len(afterColon); i++ {
+		c := afterColon[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			if c == '\\' {
+				escaped = true
+			} else if c == '"' {
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case '{':
+			depth++
+		case '}':
+			depth--
+			if depth == 0 {
+				if i+1 < len(afterColon) && afterColon[i+1] == ']' {
+					return toolName + ":" + afterColon[:i+1], true
+				}
+				return "", false
+			}
+		}
+	}
+	return "", false
 }
 
 func extractDirectiveArg(text, name string) (string, bool) {
