@@ -376,6 +376,61 @@ func (m *WorkerManager) SetSessionMode(sessionID, mode string) error {
 	return nil
 }
 
+// UnlockSession clears 3-Strike lock counters and replan state on sessionID's managed
+// context, resets its ReplanTracker, and queues the unlock <system-state-delta> for the next turn.
+func (m *WorkerManager) UnlockSession(sessionID, stateDelta string) error {
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return err
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	ms.cfg.PolicyContext.ConsecutiveGateFailures = 0
+	ms.cfg.PolicyContext.ReplanRequired = false
+	if ms.replanTracker != nil {
+		ms.replanTracker.Reset()
+	}
+	if strings.TrimSpace(stateDelta) != "" {
+		ms.pendingDeltas = append(ms.pendingDeltas, stateDelta)
+	}
+	return nil
+}
+
+// UpdateSessionPolicyContext mutates sessionID's PolicyContext under lock.
+func (m *WorkerManager) UpdateSessionPolicyContext(sessionID string, fn func(*policy.SessionContext)) bool {
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return false
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if fn != nil {
+		fn(&ms.cfg.PolicyContext)
+	}
+	return true
+}
+
+// ResetSessionForReplay detaches any live worker for sessionID, replaces its replay history,
+// and queues optional state delta text for the next fresh session/new turn.
+func (m *WorkerManager) ResetSessionForReplay(ctx context.Context, sessionID string, history []TurnRecord, stateDelta string) error {
+	if err := m.StopSession(ctx, sessionID); err != nil && !errors.Is(err, ErrSessionNotFound) {
+		return err
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return err
+	}
+	ms.mu.Lock()
+	ms.history = append([]TurnRecord(nil), history...)
+	if strings.TrimSpace(stateDelta) != "" {
+		ms.pendingDeltas = append(ms.pendingDeltas, stateDelta)
+	}
+	ms.acpSessionID = ""
+	ms.frozenPrefixSHA256 = ""
+	ms.mu.Unlock()
+	return nil
+}
+
 // SetUnattendedMode toggles unattended mode without rebuilding the frozen session prefix.
 func (m *WorkerManager) SetUnattendedMode(sessionID string, enabled bool) error {
 	ms, err := m.getSession(sessionID)
@@ -1434,10 +1489,22 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 	return errors.Join(cancelErr, cleanupErr)
 }
 
+// StopAll stops all unique warm workers in parallel via KillWorkerGroup and removes runtime dirs
+// without marking the WorkerManager as permanently shutting down.
+func (m *WorkerManager) StopAll(ctx context.Context) {
+	m.stopAll(ctx, false)
+}
+
 // Shutdown stops all unique warm workers in parallel via KillWorkerGroup and removes runtime dirs.
 func (m *WorkerManager) Shutdown(ctx context.Context) {
+	m.stopAll(ctx, true)
+}
+
+func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 	m.mu.Lock()
-	m.shuttingDown = true
+	if markShutdown {
+		m.shuttingDown = true
+	}
 	seen := make(map[*Worker]struct{})
 	var workers []*Worker
 	var cancels []context.CancelFunc

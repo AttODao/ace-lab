@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -21,6 +22,8 @@ import (
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
@@ -562,6 +565,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 
 	results := []sessionView{}
 	for _, row := range allRows {
+		if !includeArchive && row.AttentionState == "archived" {
+			continue
+		}
 		sv := toSessionView(row, projMap)
 		if matchedIDs != nil {
 			if !matchedIDs[row.ID] {
@@ -630,7 +636,7 @@ func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQu
 			args = append(args, " proj:"+projectFilter+" ")
 		}
 		for _, st := range shortTerms {
-			where = append(where, "instr(lower(a.title || ' ' || f.summary_text || ' ' || f.error_or_cmd_excerpt || ' ' || f.changed_files_text), lower(?)) > 0")
+			where = append(where, "instr(lower(COALESCE(a.title, '') || ' ' || COALESCE(f.summary_text, '') || ' ' || COALESCE(f.error_or_cmd_excerpt, '') || ' ' || COALESCE(f.changed_files_text, '')), lower(?)) > 0")
 			args = append(args, st)
 		}
 		sqlText = `
@@ -763,8 +769,14 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	hasInitMsg := req.InitialMessage != nil && strings.TrimSpace(*req.InitialMessage) != ""
+	if hasInitMsg && s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new turn dispatch")
+		return
+	}
+
 	// Validate quota BEFORE creating any DB rows or scratch directories (S9 hygiene).
-	if req.InitialMessage != nil && strings.TrimSpace(*req.InitialMessage) != "" && s.quota != nil {
+	if hasInitMsg && s.quota != nil {
 		if _, qerr := s.quota.CheckBeforeTurn(ctx, binding.Engine, binding.Model); qerr != nil {
 			writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
 			return
@@ -818,12 +830,20 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 
 	var worktreePath string
 	var gitBranch sql.NullString
+	committed := false
 	if primaryPtr == nil {
 		worktreePath = s.scratchDirForSession(sessionID)
 		if err := os.MkdirAll(worktreePath, 0o700); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "io_error", "failed to create scratch directory: "+err.Error())
 			return
 		}
+		defer func() {
+			if !committed {
+				if remErr := os.RemoveAll(worktreePath); remErr != nil {
+					s.reportErr(remErr)
+				}
+			}
+		}()
 	} else {
 		pv := projMap[*primaryPtr]
 		worktreePath = pv.RootPath
@@ -840,8 +860,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		primarySQL = sql.NullString{String: *primaryPtr, Valid: true}
 	}
 	attnState := "idle"
-	if req.InitialMessage != nil && strings.TrimSpace(*req.InitialMessage) != "" && !s.fixtureMode && s.acp != nil {
-		attnState = "running"
+	turnCount := 0
+	if hasInitMsg {
+		turnCount = 1
+		if !s.fixtureMode && s.acp != nil {
+			attnState = "running"
+		}
 	}
 
 	tx, err := s.store.Writer().BeginTx(ctx, nil)
@@ -849,16 +873,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	committed := false
 	defer func() {
 		if !committed {
 			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
 				s.reportErr(rerr)
-			}
-			if primaryPtr == nil {
-				if remErr := os.RemoveAll(worktreePath); remErr != nil {
-					s.reportErr(remErr)
-				}
 			}
 		}
 	}()
@@ -868,27 +886,28 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 			id, primary_project_id, linked_project_ids, title, source, task_kind, mode, unattended_mode,
 			worktree_path, git_branch, role_id, engine_id, model_id, behavior_profile_id,
 			attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
-		) VALUES (?, ?, ?, ?, 'web', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, 0, ?);`,
+		) VALUES (?, ?, ?, ?, 'web', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, 0, ?);`,
 		sessionID, primarySQL, string(linkedJSONBytes), title, taskKind, mode, unattendedInt,
 		worktreePath, gitBranch, roleID, binding.Engine, binding.Model, binding.BehaviorProfile,
-		attnState, nowUnix,
+		attnState, turnCount, nowUnix,
 	); err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to create session: "+err.Error())
 		return
 	}
 
 	summary := "Session created"
-	if req.InitialMessage != nil && strings.TrimSpace(*req.InitialMessage) != "" {
-		summary = strings.TrimSpace(*req.InitialMessage)
-		if len(summary) > db.MaxEventSummaryBytes {
-			summary = summary[:db.MaxEventSummaryBytes]
-		}
+	evTurnSeq := 0
+	evKind := "state_delta"
+	if hasInitMsg {
+		summary = truncateUTF8Bytes(strings.TrimSpace(*req.InitialMessage), db.MaxEventSummaryBytes)
+		evTurnSeq = 1
+		evKind = "user_message"
 	}
 	seq, err := s.store.InsertEventTx(ctx, tx, db.EventRecord{
 		SessionID:   sessionID,
-		TurnSeq:     0,
+		TurnSeq:     evTurnSeq,
 		Layer:       1,
-		Kind:        "state_delta",
+		Kind:        evKind,
 		SummaryText: summary,
 		CreatedAt:   nowUnix,
 	})
@@ -907,9 +926,9 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	s.bus.Publish(notifyEventFromRecord(seq, sessionID, 0, 1, "state_delta", summary, "", nowUnix))
+	s.bus.Publish(notifyEventFromRecord(seq, sessionID, evTurnSeq, 1, evKind, summary, "", nowUnix))
 
-	if req.InitialMessage != nil && strings.TrimSpace(*req.InitialMessage) != "" && !s.fixtureMode && s.acp != nil {
+	if hasInitMsg && !s.fixtureMode && s.acp != nil {
 		s.dispatchTurnAsync(row, strings.TrimSpace(*req.InitialMessage))
 	}
 
@@ -1172,9 +1191,19 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_mode", "mode must be act or ask_plan")
 		return
 	}
-	if req.AttentionState != nil && *req.AttentionState != "archived" && *req.AttentionState != "idle" {
-		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_attention_state", "attention_state must be archived or idle")
-		return
+	if req.AttentionState != nil {
+		if *req.AttentionState != "archived" && *req.AttentionState != "idle" {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_attention_state", "attention_state must be archived or idle")
+			return
+		}
+		if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
+			writeJSONError(w, http.StatusConflict, "session_busy", "cannot change attention_state while session is "+row.AttentionState)
+			return
+		}
+		if row.AttentionState == "blocked" && *req.AttentionState == "idle" {
+			writeJSONError(w, http.StatusConflict, "session_locked", "blocked session requires POST /api/v1/sessions/{id}/unlock")
+			return
+		}
 	}
 	if req.Title != nil {
 		title := strings.TrimSpace(*req.Title)
@@ -1267,7 +1296,9 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.stopSessionResources(ctx, id)
+	stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	s.stopSessionResources(stopCtx, id)
 	if err := s.store.DeleteSession(ctx, id); err != nil {
 		if errors.Is(err, db.ErrSessionNotFound) {
 			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
@@ -1293,15 +1324,12 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		cleanWT := filepath.Clean(row.WorktreePath)
 		cleanRoot := filepath.Clean(wtRoot)
 		if strings.HasPrefix(cleanWT, cleanRoot+string(filepath.Separator)) {
+			branch := ""
+			if row.GitBranch != nil {
+				branch = *row.GitBranch
+			}
 			if pc, ok := s.projectConfigByID(*row.PrimaryProjectID); ok && pc.RootPath != "" {
-				cmd := exec.CommandContext(ctx, "git", "worktree", "remove", "--force", cleanWT)
-				cmd.Dir = pc.RootPath
-				if out, rerr := cmd.CombinedOutput(); rerr != nil {
-					s.reportErr(fmt.Errorf("server: git worktree remove %s: %v: %s", cleanWT, rerr, strings.TrimSpace(string(out))))
-					if rmErr := os.RemoveAll(cleanWT); rmErr != nil {
-						s.reportErr(rmErr)
-					}
-				}
+				s.removeManagedWorktree(ctx, pc.RootPath, cleanWT, branch)
 			} else if rmErr := os.RemoveAll(cleanWT); rmErr != nil {
 				s.reportErr(rmErr)
 			}
@@ -1314,6 +1342,52 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) removeManagedWorktree(ctx context.Context, repoPath, worktreePath, branch string) {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	gitCommonDir := filepath.Join(repoPath, ".git")
+	revCmd := exec.CommandContext(cleanCtx, "git", "rev-parse", "--git-common-dir")
+	revCmd.Dir = repoPath
+	if out, err := revCmd.Output(); err == nil {
+		raw := strings.TrimSpace(string(out))
+		if raw != "" {
+			if filepath.IsAbs(raw) {
+				gitCommonDir = raw
+			} else {
+				gitCommonDir = filepath.Join(repoPath, raw)
+			}
+		}
+	}
+
+	lerr := gitlock.WithRepoRefLock(cleanCtx, gitCommonDir, func() error {
+		rmCmd := exec.CommandContext(cleanCtx, "git", "worktree", "remove", "--force", "--", worktreePath)
+		rmCmd.Dir = repoPath
+		if out, rerr := rmCmd.CombinedOutput(); rerr != nil {
+			s.reportErr(fmt.Errorf("server: git worktree remove %s: %v: %s", worktreePath, rerr, strings.TrimSpace(string(out))))
+			if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
+				s.reportErr(rmErr)
+			}
+			pruneCmd := exec.CommandContext(cleanCtx, "git", "worktree", "prune")
+			pruneCmd.Dir = repoPath
+			if pout, perr := pruneCmd.CombinedOutput(); perr != nil {
+				s.reportErr(fmt.Errorf("server: git worktree prune: %v: %s", perr, strings.TrimSpace(string(pout))))
+			}
+		}
+		if strings.TrimSpace(branch) != "" {
+			bcmd := exec.CommandContext(cleanCtx, "git", "branch", "-D", "--", branch)
+			bcmd.Dir = repoPath
+			if out, berr := bcmd.CombinedOutput(); berr != nil {
+				s.reportErr(fmt.Errorf("server: git branch -D %s: %v: %s", branch, berr, strings.TrimSpace(string(out))))
+			}
+		}
+		return nil
+	})
+	if lerr != nil {
+		s.reportErr(fmt.Errorf("server: worktree cleanup lock: %w", lerr))
+	}
+}
+
 func (s *Server) removeSessionScratchDir(sessionID string) error {
 	if strings.TrimSpace(sessionID) == "" || sessionID == "." || sessionID == ".." || strings.ContainsAny(sessionID, `/\`) {
 		return nil
@@ -1324,6 +1398,37 @@ func (s *Server) removeSessionScratchDir(sessionID string) error {
 		return fmt.Errorf("server: refusing to remove scratch path outside root: %s", target)
 	}
 	return os.RemoveAll(target)
+}
+
+func (s *Server) getOrCreateIPCToken(sessionID string) (token string, created bool, err error) {
+	s.ipcTokenMu.Lock()
+	defer s.ipcTokenMu.Unlock()
+	if tok, ok := s.ipcTokens[sessionID]; ok && tok != "" {
+		return tok, false, nil
+	}
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		return "", false, err
+	}
+	s.ipcTokens[sessionID] = tok
+	return tok, true, nil
+}
+
+func (s *Server) clearIPCToken(sessionID string) {
+	s.ipcTokenMu.Lock()
+	delete(s.ipcTokens, sessionID)
+	s.ipcTokenMu.Unlock()
+}
+
+func (s *Server) clearAllIPCTokens() []string {
+	s.ipcTokenMu.Lock()
+	ids := make([]string, 0, len(s.ipcTokens))
+	for id := range s.ipcTokens {
+		ids = append(ids, id)
+		delete(s.ipcTokens, id)
+	}
+	s.ipcTokenMu.Unlock()
+	return ids
 }
 
 func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
@@ -1340,6 +1445,7 @@ func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
 	if s.mcp != nil {
 		s.mcp.UnregisterSession(sessionID)
 	}
+	s.clearIPCToken(sessionID)
 }
 
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
@@ -1394,6 +1500,10 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Enforce QuotaGuard before accepting any turn/steer/send.
+	if delivery == "send" && s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new turn dispatch")
+		return
+	}
 	if s.quota != nil {
 		if _, qerr := s.quota.CheckBeforeTurn(ctx, row.EngineID, row.ModelID); qerr != nil {
 			writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
@@ -1411,6 +1521,11 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			if serr := s.acp.SetSessionMode(id, *req.Mode); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
 				s.reportErr(serr)
 			}
+		}
+		if s.mcp != nil {
+			s.mcp.UpdateSessionPolicy(id, func(pc *policy.SessionContext) {
+				pc.Mode = *req.Mode
+			})
 		}
 		row.Mode = *req.Mode
 	}
@@ -1466,6 +1581,18 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 					})
 					return
 				}
+				if len(normHashes) > 0 && dr.QueueID != "" {
+					if hb, herr := json.Marshal(normHashes); herr == nil {
+						if _, uerr := s.store.Writer().ExecContext(ctx,
+							`UPDATE prompt_queue SET attachment_hashes = ? WHERE id = ?;`,
+							string(hb), dr.QueueID,
+						); uerr != nil {
+							s.reportErr(uerr)
+						}
+					} else {
+						s.reportErr(herr)
+					}
+				}
 				s.writeJSON(w, http.StatusAccepted, map[string]any{
 					"delivery":        "queue",
 					"downgraded_from": "steer",
@@ -1494,7 +1621,66 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		return
 
 	default: // "send"
-		if row.AttentionState == "running" {
+		if !s.fixtureMode && s.acp != nil {
+			// Acquire the turn slot atomically via writer CAS so concurrent POST /messages
+			// serialize cleanly and fall back to prompt_queue when busy.
+			res, uerr := s.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET attention_state = 'running', turn_count = turn_count + 1, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
+				nowUnix, id,
+			)
+			if uerr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
+				return
+			}
+			affected, aerr := res.RowsAffected()
+			if aerr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
+				return
+			}
+			if affected == 0 {
+				qid, qerr := s.enqueuePrompt(ctx, id, "queue", content, normHashes, nowUnix)
+				if qerr != nil {
+					writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
+					return
+				}
+				s.writeJSON(w, http.StatusAccepted, map[string]any{
+					"delivery": "queue",
+					"queue_id": qid,
+					"status":   "queued",
+				})
+				return
+			}
+			newTurn := row.TurnCount + 1
+			seq, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+				SessionID:   id,
+				TurnSeq:     newTurn,
+				Layer:       1,
+				Kind:        "user_message",
+				SummaryText: content,
+				CreatedAt:   nowUnix,
+			})
+			if eerr != nil {
+				if _, rerr := s.store.Writer().ExecContext(ctx,
+					`UPDATE sessions SET attention_state = ?, turn_count = ?, updated_at = ? WHERE id = ?;`,
+					row.AttentionState, row.TurnCount, nowUnix, id,
+				); rerr != nil {
+					s.reportErr(rerr)
+				}
+				writeJSONError(w, http.StatusInternalServerError, "db_error", eerr.Error())
+				return
+			}
+			row.TurnCount = newTurn
+			row.AttentionState = "running"
+			s.dispatchTurnAsync(row, content)
+			s.writeJSON(w, http.StatusAccepted, map[string]any{
+				"delivery":  "send",
+				"event_seq": seq,
+				"status":    "accepted",
+			})
+			return
+		}
+
+		if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
 			qid, qerr := s.enqueuePrompt(ctx, id, "queue", content, normHashes, nowUnix)
 			if qerr != nil {
 				writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
@@ -1526,16 +1712,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
 			return
 		}
-		if !s.fixtureMode && s.acp != nil {
-			if _, uerr := s.store.Writer().ExecContext(ctx,
-				`UPDATE sessions SET attention_state = 'running', updated_at = ? WHERE id = ?;`,
-				nowUnix, id,
-			); uerr != nil {
-				s.reportErr(uerr)
-			}
-			row.TurnCount++
-			s.dispatchTurnAsync(row, content)
-		} else if s.fixtureMode {
+		if s.fixtureMode {
 			if _, aerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 				SessionID:   id,
 				TurnSeq:     row.TurnCount + 1,
@@ -1578,34 +1755,79 @@ func (s *Server) enqueuePrompt(ctx context.Context, sessionID, mode, content str
 	return qid, nil
 }
 
+func (s *Server) markSessionErrored(sessionID, summary string) {
+	summary = truncateUTF8Bytes(summary, 512)
+	if _, uerr := s.store.Writer().ExecContext(context.Background(),
+		`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+		summary, s.clock.Now().Unix(), sessionID,
+	); uerr != nil {
+		s.reportErr(uerr)
+	}
+}
+
 func (s *Server) dispatchTurnAsync(row sessionRow, prompt string) {
 	engSpec, ok := s.bundle.Engines.Engines[row.EngineID]
 	if !ok {
-		s.reportErr(fmt.Errorf("server: unknown engine %q for session %s", row.EngineID, row.ID))
+		err := fmt.Errorf("server: unknown engine %q for session %s", row.EngineID, row.ID)
+		s.reportErr(err)
+		s.markSessionErrored(row.ID, err.Error())
 		return
 	}
 	prof := s.bundle.Profiles[row.BehaviorProfileID]
 	pctx := s.buildPolicyContext(s.bgCtx, row)
-	ipcToken, err := mcp.GenerateIPCToken()
+	ipcToken, created, err := s.getOrCreateIPCToken(row.ID)
 	if err != nil {
 		s.reportErr(err)
+		s.markSessionErrored(row.ID, err.Error())
 		return
 	}
 	if s.mcp != nil {
-		if rerr := s.mcp.RegisterSession(row.ID, ipcToken, &mcp.SessionState{
-			Policy:  pctx,
-			Profile: prof,
-			TurnSeq: row.TurnCount,
-		}); rerr != nil {
-			s.reportErr(rerr)
-			return
+		if created {
+			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, &mcp.SessionState{
+				Policy:  pctx,
+				Profile: prof,
+				TurnSeq: row.TurnCount,
+			}); rerr != nil {
+				s.clearIPCToken(row.ID)
+				s.reportErr(rerr)
+				s.markSessionErrored(row.ID, rerr.Error())
+				return
+			}
+		} else {
+			if !s.mcp.AdvanceTurn(row.ID, row.TurnCount) {
+				if rerr := s.mcp.RegisterSession(row.ID, ipcToken, &mcp.SessionState{
+					Policy:  pctx,
+					Profile: prof,
+					TurnSeq: row.TurnCount,
+				}); rerr != nil {
+					s.reportErr(rerr)
+					s.markSessionErrored(row.ID, rerr.Error())
+					return
+				}
+			} else {
+				s.mcp.UpdateSessionPolicy(row.ID, func(pc *policy.SessionContext) {
+					*pc = pctx
+				})
+			}
 		}
 	}
-	aceBin, err := os.Executable()
-	if err != nil {
-		aceBin = "ace-lab"
+	aceBin := s.aceBinary
+	if aceBin == "" {
+		if exe, xerr := os.Executable(); xerr == nil {
+			aceBin = exe
+		} else {
+			aceBin = "ace-lab"
+		}
 	}
 	ipcSock := filepath.Join(s.cfg.RuntimeDir, "ipc.sock")
+	var callbacks acp.WorkerCallbacks
+	if s.onACPUpdate != nil {
+		sid := row.ID
+		fn := s.onACPUpdate
+		callbacks.OnUpdate = func(ev acp.UpdateEvent) {
+			fn(sid, ev)
+		}
+	}
 	if rerr := s.acp.RegisterSession(acp.SessionConfig{
 		SessionID:      row.ID,
 		EngineID:       row.EngineID,
@@ -1623,48 +1845,119 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string) {
 		Mode:           row.Mode,
 		UnattendedMode: row.UnattendedMode,
 		PolicyContext:  pctx,
+		Callbacks:      callbacks,
 	}); rerr != nil {
+		if created {
+			if s.mcp != nil {
+				s.mcp.UnregisterSession(row.ID)
+			}
+			s.clearIPCToken(row.ID)
+		}
 		s.reportErr(rerr)
+		s.markSessionErrored(row.ID, rerr.Error())
 		return
 	}
 
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
-		res, terr := s.acp.RunTurn(s.bgCtx, acp.TurnRequest{
-			SessionID:  row.ID,
-			TurnSeq:    row.TurnCount,
-			UserPrompt: prompt,
-		})
-		nowUnix := s.clock.Now().Unix()
-		if terr != nil {
-			if s.bgCtx.Err() == nil && !errors.Is(terr, context.Canceled) {
-				if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
-					SessionID:   row.ID,
-					TurnSeq:     row.TurnCount,
-					Layer:       1,
-					Kind:        "error",
-					SummaryText: terr.Error(),
-					CreatedAt:   nowUnix,
-				}); eerr != nil {
-					s.reportErr(eerr)
+		curTurn := row.TurnCount
+		curPrompt := prompt
+		for {
+			res, terr := s.acp.RunTurn(s.bgCtx, acp.TurnRequest{
+				SessionID:  row.ID,
+				TurnSeq:    curTurn,
+				UserPrompt: curPrompt,
+			})
+			nowUnix := s.clock.Now().Unix()
+			if terr != nil {
+				if s.bgCtx.Err() == nil && !errors.Is(terr, context.Canceled) {
+					if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+						SessionID:   row.ID,
+						TurnSeq:     curTurn,
+						Layer:       1,
+						Kind:        "error",
+						SummaryText: terr.Error(),
+						CreatedAt:   nowUnix,
+					}); eerr != nil {
+						s.reportErr(eerr)
+					}
+					s.markSessionErrored(row.ID, terr.Error())
+				}
+				return
+			}
+			if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+				SessionID:   row.ID,
+				TurnSeq:     curTurn,
+				Layer:       1,
+				Kind:        "assistant_message",
+				SummaryText: res.AssistantText,
+				CreatedAt:   nowUnix,
+			}); eerr != nil {
+				s.reportErr(eerr)
+			}
+
+			// Stop draining when shutting down or when session transitioned away from running.
+			if s.IsDraining() || s.bgCtx.Err() != nil {
+				return
+			}
+			var attnState string
+			if qerr := s.store.Reader().QueryRowContext(context.Background(),
+				`SELECT attention_state FROM sessions WHERE id = ?;`, row.ID,
+			).Scan(&attnState); qerr != nil {
+				s.reportErr(qerr)
+				return
+			}
+			if attnState != "running" {
+				return
+			}
+
+			nextPrompt, ok, derr := s.acp.DequeueNextPrompt(s.bgCtx, row.ID)
+			if derr != nil {
+				s.reportErr(derr)
+				break
+			}
+			if !ok {
+				break
+			}
+			if s.quota != nil {
+				if _, qerr := s.quota.CheckBeforeTurn(s.bgCtx, row.EngineID, row.ModelID); qerr != nil {
+					if _, uerr := s.store.Writer().ExecContext(context.Background(),
+						`UPDATE sessions SET attention_state = 'blocked', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+						qerr.Error(), s.clock.Now().Unix(), row.ID,
+					); uerr != nil {
+						s.reportErr(uerr)
+					}
+					return
 				}
 			}
-			return
-		}
-		if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
-			SessionID:   row.ID,
-			TurnSeq:     row.TurnCount,
-			Layer:       1,
-			Kind:        "assistant_message",
-			SummaryText: res.AssistantText,
-			CreatedAt:   nowUnix,
-		}); eerr != nil {
-			s.reportErr(eerr)
+			curTurn++
+			nextNow := s.clock.Now().Unix()
+			if _, uerr := s.store.Writer().ExecContext(context.Background(),
+				`UPDATE sessions SET turn_count = ?, updated_at = ? WHERE id = ?;`,
+				curTurn, nextNow, row.ID,
+			); uerr != nil {
+				s.reportErr(uerr)
+				break
+			}
+			if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+				SessionID:   row.ID,
+				TurnSeq:     curTurn,
+				Layer:       1,
+				Kind:        "user_message",
+				SummaryText: nextPrompt,
+				CreatedAt:   nextNow,
+			}); eerr != nil {
+				s.reportErr(eerr)
+			}
+			if s.mcp != nil {
+				s.mcp.AdvanceTurn(row.ID, curTurn)
+			}
+			curPrompt = nextPrompt
 		}
 		if _, uerr := s.store.Writer().ExecContext(context.Background(),
 			`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running';`,
-			nowUnix, row.ID,
+			s.clock.Now().Unix(), row.ID,
 		); uerr != nil {
 			s.reportErr(uerr)
 		}
@@ -1739,6 +2032,10 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		}
 		if matched == nil {
 			writeJSONError(w, http.StatusBadRequest, "invalid_reply_id", fmt.Sprintf("reply_id %q not found on handoff card", req.ReplyID))
+			return
+		}
+		if matched.RunVerifyProbe && (matched.Intent != "confirm" || matched.ActionMode != "send") {
+			writeJSONError(w, http.StatusUnprocessableEntity, "policy_denied", "stored quick reply improperly requests verify_probe")
 			return
 		}
 		if req.RunVerifyProbe != nil {
@@ -1821,6 +2118,12 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		"probe_ran":  shouldRunProbe,
 	}
 	if !shouldRunProbe {
+		if _, uerr := s.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff';`,
+			nowUnix, sessionID,
+		); uerr != nil {
+			s.reportErr(uerr)
+		}
 		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 			SessionID:   sessionID,
 			TurnSeq:     row.TurnCount,
@@ -1896,6 +2199,16 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 			SessionID:   sessionID,
 			TurnSeq:     row.TurnCount,
 			Layer:       1,
+			Kind:        "handoff_reply",
+			SummaryText: replyText,
+			CreatedAt:   nowUnix,
+		}); eerr != nil {
+			s.reportErr(eerr)
+		}
+		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+			SessionID:   sessionID,
+			TurnSeq:     row.TurnCount,
+			Layer:       1,
 			Kind:        "probe_result",
 			SummaryText: "verify_probe passed: " + strings.TrimSpace(stdoutStr),
 			CreatedAt:   nowUnix,
@@ -1921,6 +2234,17 @@ func execDirectProbe(ctx context.Context, worktreePath string, argv []string, ti
 		proc.Dir = worktreePath
 	}
 	proc.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	proc.Cancel = func() error {
+		if proc.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-proc.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	proc.WaitDelay = 500 * time.Millisecond
 	var stdoutBuf, stderrBuf bytes.Buffer
 	proc.Stdout = &stdoutBuf
 	proc.Stderr = &stderrBuf
@@ -1946,6 +2270,10 @@ func execDirectProbe(ctx context.Context, worktreePath string, argv []string, ti
 func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
 	row, err := s.loadSessionRow(ctx, id)
 	if err != nil {
 		if errors.Is(err, db.ErrSessionNotFound) {
@@ -1962,7 +2290,7 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 
 	nowUnix := s.clock.Now().Unix()
 	if _, uerr := s.store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE id = ?;`,
+		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
 		nowUnix, id,
 	); uerr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
@@ -2061,9 +2389,54 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 	}
 	stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
 	defer cancel()
+	var stopWG sync.WaitGroup
 	for _, row := range rows {
 		if row.AttentionState == "running" || row.AttentionState == "waiting_exec" || (row.ExecutionLeaseID != nil && *row.ExecutionLeaseID != "") {
-			s.stopSessionResources(stopCtx, row.ID)
+			stopWG.Add(1)
+			go func(sid string) {
+				defer stopWG.Done()
+				s.stopSessionResources(stopCtx, sid)
+			}(row.ID)
+		}
+	}
+	if s.flow != nil {
+		frows, ferr := s.store.Reader().QueryContext(ctx, `SELECT id FROM flow_runs WHERE status IN ('queued', 'running');`)
+		if ferr != nil {
+			s.reportErr(ferr)
+		} else {
+			var runIDs []string
+			for frows.Next() {
+				var rid string
+				if serr := frows.Scan(&rid); serr != nil {
+					s.reportErr(serr)
+					break
+				}
+				runIDs = append(runIDs, rid)
+			}
+			if rerr := frows.Err(); rerr != nil {
+				s.reportErr(rerr)
+			}
+			if cerr := frows.Close(); cerr != nil {
+				s.reportErr(cerr)
+			}
+			for _, rid := range runIDs {
+				stopWG.Add(1)
+				go func(runID string) {
+					defer stopWG.Done()
+					if cerr := s.flow.CancelRun(stopCtx, runID); cerr != nil && !errors.Is(cerr, flow.ErrInvalidNodeState) && !errors.Is(cerr, flow.ErrFlowRunNotFound) {
+						s.reportErr(cerr)
+					}
+				}(rid)
+			}
+		}
+	}
+	stopWG.Wait()
+	if s.acp != nil {
+		s.acp.StopAll(stopCtx)
+	}
+	for _, sid := range s.clearAllIPCTokens() {
+		if s.mcp != nil {
+			s.mcp.UnregisterSession(sid)
 		}
 	}
 	if _, uerr := s.store.Writer().ExecContext(ctx,
@@ -2117,10 +2490,15 @@ func (s *Server) handleUnlockSession(w http.ResponseWriter, r *http.Request) {
 			pc.ReplanRequired = false
 		})
 	}
+	delta := acp.FormatSystemStateDelta("3-Strike lock cleared by user. Guidance: " + guidance)
+	if s.acp != nil {
+		if uerr := s.acp.UnlockSession(id, delta); uerr != nil && !errors.Is(uerr, acp.ErrSessionNotFound) {
+			s.reportErr(uerr)
+		}
+	}
 	if _, rerr := s.resolveOutbox(ctx, "session:"+id); rerr != nil {
 		s.reportErr(rerr)
 	}
-	delta := acp.FormatSystemStateDelta("3-Strike lock cleared by user. Guidance: " + guidance)
 	if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 		SessionID:   id,
 		TurnSeq:     row.TurnCount,
@@ -2201,6 +2579,10 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 			"model_id":            modelID,
 			"behavior_profile_id": profID,
 		})
+		return
+	}
+	if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
+		writeJSONError(w, http.StatusConflict, "session_busy", "cannot switch model while session is "+row.AttentionState)
 		return
 	}
 
@@ -2332,6 +2714,7 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 		skippedSymlinks = wtRes.SkippedSymlinks
 	}
 
+	beforeSeq := s.latestEventSeq(ctx, id)
 	nowUnix := s.clock.Now().Unix()
 	if err := s.store.PromoteSessionProjectTx(ctx, db.PromoteSessionParams{
 		SessionID:        id,
@@ -2344,18 +2727,11 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 		// Roll back created worktree and branch best-effort if DB transaction failed.
 		if promoted && newWorktree != "" {
 			if pv, ok := projMap[*newPrimary]; ok {
-				cmd := exec.CommandContext(ctx, "git", "worktree", "remove", "--force", newWorktree)
-				cmd.Dir = pv.RootPath
-				if out, rerr := cmd.CombinedOutput(); rerr != nil {
-					s.reportErr(fmt.Errorf("server: rollback worktree remove: %v: %s", rerr, strings.TrimSpace(string(out))))
+				branch := ""
+				if newBranch != nil {
+					branch = *newBranch
 				}
-				if newBranch != nil && *newBranch != "" {
-					bcmd := exec.CommandContext(ctx, "git", "branch", "-D", *newBranch)
-					bcmd.Dir = pv.RootPath
-					if out, berr := bcmd.CombinedOutput(); berr != nil {
-						s.reportErr(fmt.Errorf("server: rollback branch delete: %v: %s", berr, strings.TrimSpace(string(out))))
-					}
-				}
+				s.removeManagedWorktree(ctx, pv.RootPath, newWorktree, branch)
 			}
 		}
 		switch {
@@ -2369,6 +2745,8 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 		return
 	}
 
+	s.publishEventsAfter(ctx, id, beforeSeq)
+
 	if promoted {
 		if rerr := s.removeSessionScratchDir(id); rerr != nil {
 			s.reportErr(rerr)
@@ -2380,12 +2758,71 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	if !promoted {
+		pctx := s.buildPolicyContext(ctx, updated)
+		if s.mcp != nil {
+			s.mcp.UpdateSessionPolicy(id, func(pc *policy.SessionContext) {
+				pc.LinkedProjectPaths = pctx.LinkedProjectPaths
+			})
+		}
+		if s.acp != nil {
+			s.acp.UpdateSessionPolicyContext(id, func(pc *policy.SessionContext) {
+				pc.LinkedProjectPaths = pctx.LinkedProjectPaths
+			})
+		}
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"session":          toSessionView(updated, projMap),
 		"imported_files":   importedFiles,
 		"skipped_symlinks": skippedSymlinks,
 		"git_branch":       updated.GitBranch,
 	})
+}
+
+func (s *Server) latestEventSeq(ctx context.Context, sessionID string) int64 {
+	var seq int64
+	if err := s.store.Reader().QueryRowContext(ctx,
+		`SELECT COALESCE(MAX(seq), 0) FROM events WHERE session_id = ?;`,
+		sessionID,
+	).Scan(&seq); err != nil {
+		s.reportErr(err)
+		return 0
+	}
+	return seq
+}
+
+func (s *Server) publishEventsAfter(ctx context.Context, sessionID string, afterSeq int64) {
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT seq, session_id, turn_seq, layer, kind, summary_text, COALESCE(payload_json, ''), created_at
+		FROM events
+		WHERE session_id = ? AND seq > ?
+		ORDER BY seq ASC;`,
+		sessionID, afterSeq,
+	)
+	if err != nil {
+		s.reportErr(err)
+		return
+	}
+	var events []notifyEventAlias
+	for rows.Next() {
+		var ev notifyEventAlias
+		if serr := rows.Scan(&ev.Seq, &ev.SessionID, &ev.TurnSeq, &ev.Layer, &ev.Kind, &ev.Summary, &ev.Payload, &ev.CreatedAt); serr != nil {
+			s.reportErr(errors.Join(serr, rows.Close()))
+			return
+		}
+		events = append(events, ev)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		s.reportErr(errors.Join(rerr, rows.Close()))
+		return
+	}
+	if cerr := rows.Close(); cerr != nil {
+		s.reportErr(cerr)
+		return
+	}
+	for _, ev := range events {
+		s.bus.Publish(ev)
+	}
 }
 
 func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
@@ -2407,10 +2844,21 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	if ship.RewindMode(req.Mode) != ship.RewindPreview && (row.AttentionState == "running" || row.AttentionState == "waiting_exec") {
+		writeJSONError(w, http.StatusConflict, "session_busy", "cannot rewind while session is "+row.AttentionState)
+		return
+	}
 	cpMgr := s.checkpoints
 	if cpMgr == nil {
-		cpMgr = ship.NewCheckpointManager(s.store, s.cfg.RuntimeDir, ship.WithClock(s.clock))
+		cpMgr = ship.NewCheckpointManager(
+			s.store,
+			s.cfg.RuntimeDir,
+			ship.WithClock(s.clock),
+			ship.WithWorkerController(s.NewRewindWorkerController()),
+			ship.WithContextHandoffRunner(s.NewRewindHandoffRunner()),
+		)
 	}
+	beforeSeq := s.latestEventSeq(ctx, id)
 	res, rerr := cpMgr.Rewind(ctx, ship.RewindRequest{
 		SessionID:        id,
 		PrimaryProjectID: row.PrimaryProjectID,
@@ -2429,36 +2877,160 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.publishEventsAfter(ctx, id, beforeSeq)
 	s.writeJSON(w, http.StatusOK, res)
 }
 
-func (s *Server) handleHandoffSession(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
-	id := r.PathValue("id")
-	var req struct{}
-	if !decodeStrictJSON(w, r, &req, true) {
-		return
+type serverRewindWorkerController struct {
+	srv *Server
+}
+
+func (c serverRewindWorkerController) KillWorker(ctx context.Context, sessionID string) error {
+	c.srv.stopSessionResources(ctx, sessionID)
+	return nil
+}
+
+func (c serverRewindWorkerController) ReplaySession(ctx context.Context, sessionID string, uptoTurn int) error {
+	return c.srv.replaySessionForRewind(ctx, sessionID, uptoTurn)
+}
+
+type serverRewindHandoffRunner struct {
+	srv *Server
+}
+
+func (r serverRewindHandoffRunner) RunStage2Handoff(ctx context.Context, sessionID string) (string, string, error) {
+	res, err := r.srv.performHandoff(ctx, sessionID)
+	if err != nil {
+		return "", "", err
 	}
+	return res.SuccessorSessionID, res.Summary, nil
+}
+
+// NewRewindWorkerController returns a ship.WorkerController backed by this Server.
+func (s *Server) NewRewindWorkerController() ship.WorkerController {
+	return serverRewindWorkerController{srv: s}
+}
+
+// NewRewindHandoffRunner returns a ship.ContextHandoffRunner backed by this Server.
+func (s *Server) NewRewindHandoffRunner() ship.ContextHandoffRunner {
+	return serverRewindHandoffRunner{srv: s}
+}
+
+func (s *Server) buildTurnRecordsFromEvents(ctx context.Context, sessionID string, maxTurn int, hasMaxTurn bool) ([]acp.TurnRecord, error) {
+	events, err := s.querySessionEvents(ctx, sessionID, 0, 500)
+	if err != nil {
+		return nil, err
+	}
+	byTurn := make(map[int]*acp.TurnRecord)
+	var order []int
+	get := func(turnSeq int) *acp.TurnRecord {
+		tr, ok := byTurn[turnSeq]
+		if !ok {
+			tr = &acp.TurnRecord{TurnSeq: turnSeq}
+			byTurn[turnSeq] = tr
+			order = append(order, turnSeq)
+		}
+		return tr
+	}
+	for _, ev := range events {
+		if hasMaxTurn && ev.TurnSeq > maxTurn {
+			continue
+		}
+		tr := get(ev.TurnSeq)
+		switch ev.Kind {
+		case "user_message":
+			if tr.UserPrompt == "" {
+				tr.UserPrompt = ev.SummaryText
+			} else {
+				tr.UserPrompt += "\n" + ev.SummaryText
+			}
+		case "assistant_message":
+			if tr.Assistant == "" {
+				tr.Assistant = ev.SummaryText
+			} else {
+				tr.Assistant += "\n" + ev.SummaryText
+			}
+		case "tool_group", "tool_result", "tool_output":
+			text := ev.SummaryText
+			if ev.PayloadBlobSHA256 != "" && s.blobs != nil {
+				var relPath, comp string
+				if qerr := s.store.Reader().QueryRowContext(ctx,
+					`SELECT storage_rel_path, compression FROM attachments WHERE sha256 = ?;`,
+					ev.PayloadBlobSHA256,
+				).Scan(&relPath, &comp); qerr == nil {
+					if raw, gerr := s.blobs.Get(relPath, comp); gerr == nil {
+						text = string(raw)
+					}
+				}
+			} else if ev.PayloadJSON != "" {
+				text = ev.PayloadJSON
+			}
+			tr.ToolOutputs = append(tr.ToolOutputs, acp.ToolOutput{
+				ToolName:  ev.Kind,
+				Content:   text,
+				CASSHA256: ev.PayloadBlobSHA256,
+			})
+		default:
+			if tr.UserPrompt == "" && ev.TurnSeq == 0 {
+				tr.UserPrompt = ev.SummaryText
+			}
+		}
+	}
+	sort.Ints(order)
+	turns := make([]acp.TurnRecord, 0, len(order))
+	for _, ts := range order {
+		turns = append(turns, *byTurn[ts])
+	}
+	return turns, nil
+}
+
+func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, uptoTurn int) error {
+	row, err := s.loadSessionRow(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	turns, err := s.buildTurnRecordsFromEvents(ctx, sessionID, uptoTurn, true)
+	if err != nil {
+		return err
+	}
+	pruneAfter := 4
+	if prof, ok := s.bundle.Profiles[row.BehaviorProfileID]; ok && prof.ContextPolicy.PruneAfterTurns > 0 {
+		pruneAfter = prof.ContextPolicy.PruneAfterTurns
+	}
+	pruned, perr := acp.PruneHistoryStage1(ctx, turns, uptoTurn+1, pruneAfter, s.blobs, s.store, s.clock.Now().Unix())
+	if perr != nil {
+		return perr
+	}
+	replayDelta := acp.FormatReplayContext(pruned, "", "")
+	if _, uerr := s.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, turn_count = ?, updated_at = ? WHERE id = ?;`,
+		uptoTurn, s.clock.Now().Unix(), sessionID,
+	); uerr != nil {
+		return uerr
+	}
+	if s.acp != nil {
+		if rerr := s.acp.ResetSessionForReplay(ctx, sessionID, pruned, replayDelta); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
+			return rerr
+		}
+	}
+	return nil
+}
+
+type handoffResult struct {
+	ParentSessionID    string `json:"parent_session_id"`
+	SuccessorSessionID string `json:"successor_session_id"`
+	PrunedTurns        int    `json:"pruned_turns"`
+	Summary            string `json:"summary"`
+}
+
+func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, error) {
 	row, err := s.loadSessionRow(ctx, id)
 	if err != nil {
-		if errors.Is(err, db.ErrSessionNotFound) {
-			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
-			return
-		}
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-		return
+		return handoffResult{}, err
 	}
-	events, err := s.querySessionEvents(ctx, id, 0, 500)
+	turns, err := s.buildTurnRecordsFromEvents(ctx, id, 0, false)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-		return
-	}
-	var turns []acp.TurnRecord
-	for _, ev := range events {
-		turns = append(turns, acp.TurnRecord{
-			TurnSeq:    ev.TurnSeq,
-			UserPrompt: ev.SummaryText,
-		})
+		return handoffResult{}, err
 	}
 	pruneAfter := 4
 	if prof, ok := s.bundle.Profiles[row.BehaviorProfileID]; ok && prof.ContextPolicy.PruneAfterTurns > 0 {
@@ -2467,24 +3039,103 @@ func (s *Server) handleHandoffSession(w http.ResponseWriter, r *http.Request) {
 	nowUnix := s.clock.Now().Unix()
 	pruned, perr := acp.PruneHistoryStage1(ctx, turns, row.TurnCount+1, pruneAfter, s.blobs, s.store, nowUnix)
 	if perr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "handoff_error", perr.Error())
-		return
+		return handoffResult{}, perr
 	}
-	summary := acp.FormatReplayContext(pruned, "", "")
-	if len(summary) > db.MaxEventSummaryBytes {
-		summary = summary[:db.MaxEventSummaryBytes]
+	stage1 := acp.FormatReplayContext(pruned, "", "")
+	summary := stage1
+
+	if !s.fixtureMode && s.acp != nil {
+		archBinding, ok := s.findRoleBinding(string(config.RoleArchitect))
+		if ok {
+			if engSpec, eok := s.bundle.Engines.Engines[archBinding.Engine]; eok {
+				archProf := s.bundle.Profiles[archBinding.BehaviorProfile]
+				archSID := "handoff-arch-" + ulid.Make().String()
+				tok, terr := mcp.GenerateIPCToken()
+				if terr != nil {
+					return handoffResult{}, terr
+				}
+				archPolicy := s.buildPolicyContext(ctx, row)
+				archPolicy.SessionID = archSID
+				archPolicy.EditStrategyMode = "read_only"
+				if s.mcp != nil {
+					if rerr := s.mcp.RegisterSession(archSID, tok, &mcp.SessionState{
+						Policy:  archPolicy,
+						Profile: archProf,
+						TurnSeq: 1,
+					}); rerr != nil {
+						return handoffResult{}, rerr
+					}
+					defer s.mcp.UnregisterSession(archSID)
+				}
+				aceBin := s.aceBinary
+				if aceBin == "" {
+					if exe, xerr := os.Executable(); xerr == nil {
+						aceBin = exe
+					} else {
+						aceBin = "ace-lab"
+					}
+				}
+				if rerr := s.acp.RegisterSession(acp.SessionConfig{
+					SessionID:      archSID,
+					EngineID:       archBinding.Engine,
+					EngineSpec:     engSpec,
+					ModelID:        archBinding.Model,
+					RoleID:         config.RoleArchitect,
+					Profile:        archProf,
+					WorktreePath:   row.WorktreePath,
+					StaticPrefix:   archProf.PromptOverlay.StaticPrefixAddendum,
+					ACECommand:     aceBin,
+					HookBinary:     aceBin,
+					IPCSock:        filepath.Join(s.cfg.RuntimeDir, "ipc.sock"),
+					IPCToken:       tok,
+					RuntimeDir:     s.cfg.RuntimeDir,
+					Mode:           "ask_plan",
+					UnattendedMode: false,
+					PolicyContext:  archPolicy,
+				}); rerr != nil {
+					return handoffResult{}, rerr
+				}
+				defer func() {
+					stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2500*time.Millisecond)
+					defer cancel()
+					if serr := s.acp.StopSession(stopCtx, archSID); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
+						s.reportErr(serr)
+					}
+				}()
+				handoffPrompt := "Produce a concise structured /handoff summary preserving active goals, decisions, modified files, and next actions:\n\n" + stage1
+				tr, aerr := s.acp.RunTurn(ctx, acp.TurnRequest{
+					SessionID:  archSID,
+					TurnSeq:    1,
+					UserPrompt: handoffPrompt,
+				})
+				if aerr != nil {
+					return handoffResult{}, aerr
+				}
+				if strings.TrimSpace(tr.AssistantText) != "" {
+					summary = tr.AssistantText + "\n\n" + stage1
+				}
+			}
+		}
 	}
+	summary = truncateUTF8Bytes(summary, db.MaxEventSummaryBytes)
 
 	succID := ulid.Make().String()
 	worktree := row.WorktreePath
 	var gitBranch sql.NullString
 	var primarySQL sql.NullString
+	committed := false
 	if row.PrimaryProjectID == nil || *row.PrimaryProjectID == "" {
 		worktree = s.scratchDirForSession(succID)
 		if merr := os.MkdirAll(worktree, 0o700); merr != nil {
-			writeJSONError(w, http.StatusInternalServerError, "io_error", merr.Error())
-			return
+			return handoffResult{}, merr
 		}
+		defer func() {
+			if !committed {
+				if remErr := os.RemoveAll(worktree); remErr != nil {
+					s.reportErr(remErr)
+				}
+			}
+		}()
 	} else {
 		primarySQL = sql.NullString{String: *row.PrimaryProjectID, Valid: true}
 		if row.GitBranch != nil {
@@ -2498,10 +3149,8 @@ func (s *Server) handleHandoffSession(w http.ResponseWriter, r *http.Request) {
 
 	tx, err := s.store.Writer().BeginTx(ctx, nil)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-		return
+		return handoffResult{}, err
 	}
-	committed := false
 	defer func() {
 		if !committed {
 			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
@@ -2518,32 +3167,50 @@ func (s *Server) handleHandoffSession(w http.ResponseWriter, r *http.Request) {
 		succID, primarySQL, row.LinkedProjectIDs, id, row.Title+" (handoff)", row.TaskKind, row.Mode, unattended,
 		worktree, gitBranch, row.RoleID, row.EngineID, row.ModelID, row.BehaviorProfileID, nowUnix,
 	); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-		return
+		return handoffResult{}, err
 	}
-	if _, err := s.store.InsertEventTx(ctx, tx, db.EventRecord{
+	seq, err := s.store.InsertEventTx(ctx, tx, db.EventRecord{
 		SessionID:   succID,
 		TurnSeq:     0,
 		Layer:       1,
 		Kind:        "state_delta",
 		SummaryText: summary,
 		CreatedAt:   nowUnix,
-	}); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-		return
+	})
+	if err != nil {
+		return handoffResult{}, err
 	}
 	if err := tx.Commit(); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-		return
+		return handoffResult{}, err
 	}
 	committed = true
+	s.bus.Publish(notifyEventFromRecord(seq, succID, 0, 1, "state_delta", summary, "", nowUnix))
 
-	s.writeJSON(w, http.StatusOK, map[string]any{
-		"parent_session_id":    id,
-		"successor_session_id": succID,
-		"pruned_turns":         len(pruned),
-		"summary":              summary,
-	})
+	return handoffResult{
+		ParentSessionID:    id,
+		SuccessorSessionID: succID,
+		PrunedTurns:        len(pruned),
+		Summary:            summary,
+	}, nil
+}
+
+func (s *Server) handleHandoffSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	res, err := s.performHandoff(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrSessionNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "handoff_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, res)
 }
 
 func (s *Server) handleGetEvidence(w http.ResponseWriter, r *http.Request) {
@@ -2626,6 +3293,9 @@ func (s *Server) handleGetEvidence(w http.ResponseWriter, r *http.Request) {
 	}
 	var blobHashes []string
 	if jerr := json.Unmarshal([]byte(hashesJSON), &blobHashes); jerr != nil {
+		blobHashes = []string{}
+	}
+	if blobHashes == nil {
 		blobHashes = []string{}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{

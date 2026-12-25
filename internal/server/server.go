@@ -5,6 +5,7 @@ package server
 import (
 	"context"
 	"crypto/rand"
+	"crypto/subtle"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -13,6 +14,7 @@ import (
 	"io/fs"
 	"mime"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -20,6 +22,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/blobs"
@@ -41,9 +44,13 @@ const (
 	// MaxBlobBodyBytes caps raw blob upload payloads at 16 MiB.
 	MaxBlobBodyBytes int64 = 16 << 20
 	// DefaultStreamBufferSize is the default per-WebSocket EventBus subscriber buffer.
-	DefaultStreamBufferSize = 64
+	DefaultStreamBufferSize = 512
 	// DefaultStreamWriteTimeout bounds individual WebSocket frame writes before disconnecting stalled clients.
 	DefaultStreamWriteTimeout = 5 * time.Second
+	// DefaultAuthCookieName is the default cookie name checked when Options.AuthToken is set.
+	DefaultAuthCookieName = "ace_lab_auth"
+	// DefaultWebhookDeliveryTTL retains seen X-Forgejo-Delivery / X-Gitea-Delivery replay IDs.
+	DefaultWebhookDeliveryTTL = 24 * time.Hour
 	// DefaultStopAllTokenTTL bounds the single-use confirmation token for POST /api/v1/workers/stop-all.
 	DefaultStopAllTokenTTL = 30 * time.Second
 	// DefaultIncidentCooldownSec is the 4-hour default alert cooldown window.
@@ -70,10 +77,15 @@ type Options struct {
 	StaticFS    fs.FS
 	Clock       config.Clock
 	FixtureMode bool
+	ACEBinary   string
 
+	AuthToken             string
+	AuthCookieName        string
 	StreamBufferSize      int
 	StreamWriteTimeout    time.Duration
 	OnReplaySnapshotTaken func()
+	OnStreamSubscribed    func()
+	OnACPUpdate           func(sessionID string, ev acp.UpdateEvent)
 	OnProbeExec           func(argv []string)
 	OnError               func(err error)
 }
@@ -98,10 +110,15 @@ type Server struct {
 	staticFS    fs.FS
 	clock       config.Clock
 	fixtureMode bool
+	aceBinary   string
 
+	authToken          string
+	authCookieName     string
 	streamBufSize      int
 	streamWriteTimeout time.Duration
 	onReplaySnapshot   func()
+	onStreamSubscribed func()
+	onACPUpdate        func(string, acp.UpdateEvent)
 	onProbeExec        func(argv []string)
 	onError            func(error)
 
@@ -109,6 +126,14 @@ type Server struct {
 
 	stopTokenMu sync.Mutex
 	stopTokens  map[string]time.Time
+
+	ipcTokenMu sync.Mutex
+	ipcTokens  map[string]string
+
+	incidentMu sync.Mutex
+
+	webhookMu         sync.Mutex
+	webhookDeliveries map[string]time.Time
 
 	wsMu      sync.Mutex
 	wsClients map[*websocket.Conn]struct{}
@@ -146,6 +171,10 @@ func New(opts Options) (*Server, error) {
 	if opts.StreamWriteTimeout <= 0 {
 		opts.StreamWriteTimeout = DefaultStreamWriteTimeout
 	}
+	cookieName := strings.TrimSpace(opts.AuthCookieName)
+	if cookieName == "" {
+		cookieName = DefaultAuthCookieName
+	}
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
@@ -166,12 +195,19 @@ func New(opts Options) (*Server, error) {
 		staticFS:           opts.StaticFS,
 		clock:              opts.Clock,
 		fixtureMode:        opts.FixtureMode,
+		aceBinary:          opts.ACEBinary,
+		authToken:          opts.AuthToken,
+		authCookieName:     cookieName,
 		streamBufSize:      opts.StreamBufferSize,
 		streamWriteTimeout: opts.StreamWriteTimeout,
 		onReplaySnapshot:   opts.OnReplaySnapshotTaken,
+		onStreamSubscribed: opts.OnStreamSubscribed,
+		onACPUpdate:        opts.OnACPUpdate,
 		onProbeExec:        opts.OnProbeExec,
 		onError:            opts.OnError,
 		stopTokens:         make(map[string]time.Time),
+		ipcTokens:          make(map[string]string),
+		webhookDeliveries:  make(map[string]time.Time),
 		wsClients:          make(map[*websocket.Conn]struct{}),
 		bgCtx:              bgCtx,
 		bgCancel:           bgCancel,
@@ -186,9 +222,52 @@ func New(opts Options) (*Server, error) {
 	return s, nil
 }
 
-// Handler returns the main HTTP/WS handler for /api/v1/* and optional embedded SPA assets.
+// Handler returns the main HTTP/WS handler for /api/v1/* and optional embedded SPA assets,
+// wrapped in CSWSH/CSRF origin checks and optional constant-time bearer/cookie verification.
 func (s *Server) Handler() http.Handler {
-	return s.mux
+	return s.securityMiddleware(s.mux)
+}
+
+func (s *Server) securityMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
+			isForgejoWebhook := r.Method == http.MethodPost && r.URL.Path == "/api/v1/webhooks/forgejo"
+			if !isForgejoWebhook {
+				if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
+					writeJSONError(w, http.StatusForbidden, "csrf_rejected", "cross-site request rejected")
+					return
+				}
+				if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
+					u, err := url.Parse(origin)
+					if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+						writeJSONError(w, http.StatusForbidden, "origin_rejected", "cross-origin request rejected")
+						return
+					}
+				}
+				if s.authToken != "" && !s.verifyRequestAuth(r) {
+					writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid authentication token")
+					return
+				}
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) verifyRequestAuth(r *http.Request) bool {
+	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
+		tok := strings.TrimPrefix(auth, "Bearer ")
+		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.authToken)) == 1 {
+			return true
+		}
+		return false
+	}
+	if c, err := r.Cookie(s.authCookieName); err == nil {
+		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.authToken)) == 1 {
+			return true
+		}
+	}
+	return false
 }
 
 // CompatStatusHandler returns the optional compatibility status listener handler (GET /api/status).
@@ -206,7 +285,20 @@ func (s *Server) SetDraining(draining bool) {
 	s.draining.Store(draining)
 }
 
-// BroadcastReconnectHint notifies all active WebSocket clients before graceful shutdown.
+// IsDraining reports whether the server is draining and rejecting new turn dispatches.
+func (s *Server) IsDraining() bool {
+	return s.draining.Load()
+}
+
+// ActiveWSClients returns the number of currently tracked WebSocket connections.
+func (s *Server) ActiveWSClients() int {
+	s.wsMu.Lock()
+	defer s.wsMu.Unlock()
+	return len(s.wsClients)
+}
+
+// BroadcastReconnectHint concurrently notifies all active WebSocket clients and closes them
+// with StatusGoingAway before graceful shutdown.
 func (s *Server) BroadcastReconnectHint(retryMS int) {
 	payload, err := json.Marshal(map[string]any{
 		"type":     "reconnect_hint",
@@ -222,13 +314,22 @@ func (s *Server) BroadcastReconnectHint(retryMS int) {
 		conns = append(conns, c)
 	}
 	s.wsMu.Unlock()
+	var wg sync.WaitGroup
 	for _, c := range conns {
-		wctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-		if werr := c.Write(wctx, websocket.MessageText, payload); werr != nil {
-			s.reportErr(werr)
-		}
-		cancel()
+		wg.Add(1)
+		go func(conn *websocket.Conn) {
+			defer wg.Done()
+			wctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			if werr := conn.Write(wctx, websocket.MessageText, payload); werr != nil {
+				s.reportErr(werr)
+			}
+			cancel()
+			if cerr := conn.Close(websocket.StatusGoingAway, "server shutting down"); cerr != nil {
+				s.reportErr(cerr)
+			}
+		}(c)
 	}
+	wg.Wait()
 }
 
 // Shutdown cancels background server tasks (flows, turns) and waits for them to complete.
@@ -339,20 +440,25 @@ func (s *Server) registerCompatRoutes() {
 func (s *Server) registerIPCRoutes() {
 	if s.mcp != nil {
 		s.ipcMux.Handle("POST /internal/ipc/mcp", s.mcp.NewIPCHandler())
-	} else {
-		s.ipcMux.HandleFunc("POST /internal/ipc/mcp", func(w http.ResponseWriter, _ *http.Request) {
-			writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "MCP server not configured")
-		})
-	}
-	lookup := func(sessionID string) (acp.PreToolUsePolicy, bool) {
-		if s.acp != nil {
-			if pol, ok := s.acp.PreToolUsePolicyLookup(sessionID); ok {
-				return pol, true
+		lookup := func(sessionID string) (acp.PreToolUsePolicy, bool) {
+			if s.acp != nil {
+				if pol, ok := s.acp.PreToolUsePolicyLookup(sessionID); ok {
+					return pol, true
+				}
 			}
+			return acp.PreToolUsePolicy{}, false
 		}
-		return acp.PreToolUsePolicy{}, false
+		s.ipcMux.HandleFunc("POST /internal/ipc/pre-tool-use", acp.NewPreToolUseIPCHandlerWithPolicy(s.mcp, lookup))
+	} else {
+		unavailable := func(w http.ResponseWriter, _ *http.Request) {
+			writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "MCP server not configured")
+		}
+		s.ipcMux.HandleFunc("POST /internal/ipc/mcp", unavailable)
+		s.ipcMux.HandleFunc("POST /internal/ipc/pre-tool-use", unavailable)
 	}
-	s.ipcMux.HandleFunc("POST /internal/ipc/pre-tool-use", acp.NewPreToolUseIPCHandlerWithPolicy(s.mcp, lookup))
+	s.ipcMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSONError(w, http.StatusNotFound, "not_found", "IPC endpoint not found")
+	})
 }
 
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
@@ -369,7 +475,7 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 	if reqPath == "" {
 		reqPath = "index.html"
 	}
-	if _, err := fs.Stat(s.staticFS, reqPath); err == nil {
+	if info, err := fs.Stat(s.staticFS, reqPath); err == nil && !info.IsDir() {
 		http.FileServerFS(s.staticFS).ServeHTTP(w, r)
 		return
 	}
@@ -464,7 +570,8 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpt
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "failed to read request body: "+err.Error())
 		return false
 	}
-	if len(strings.TrimSpace(string(raw))) == 0 {
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) == 0 {
 		if allowEmpty {
 			return true
 		}
@@ -475,7 +582,11 @@ func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpt
 		writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
 		return false
 	}
-	dec := json.NewDecoder(strings.NewReader(string(raw)))
+	if trimmed[0] != '{' {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "request body must be a JSON object")
+		return false
+	}
+	dec := json.NewDecoder(strings.NewReader(trimmed))
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(dst); err != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload: "+err.Error())
@@ -596,9 +707,13 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	conn, err := websocket.Accept(w, r, &websocket.AcceptOptions{
-		InsecureSkipVerify: true,
-	})
+	// Subscribe BEFORE websocket.Accept and BEFORE taking the SQLite snapshot so events
+	// published during upgrade, snapshot replay, or onReplaySnapshot are buffered seamlessly
+	// with zero gaps and zero duplicates.
+	sub := s.bus.Subscribe(s.streamBufSize)
+	defer sub.Close()
+
+	conn, err := websocket.Accept(w, r, nil)
 	if err != nil {
 		s.reportErr(fmt.Errorf("server: ws accept: %w", err))
 		return
@@ -613,18 +728,28 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 
 	ctx := conn.CloseRead(r.Context())
 
-	// Subscribe BEFORE taking the SQLite snapshot so events published during or
-	// immediately after SELECT (including inside onReplaySnapshot) are buffered
-	// and delivered seamlessly with zero gaps and zero duplicates.
-	sub := s.bus.Subscribe(s.streamBufSize)
-	defer sub.Close()
-
-	snapshot, qerr := s.queryEventsAfter(ctx, afterSeq, 10000)
-	if qerr != nil {
-		if cerr := conn.Close(websocket.StatusInternalError, "snapshot query failed"); cerr != nil {
-			s.reportErr(cerr)
+	const replayPageSize = 500
+	cursor := afterSeq
+	snapshotMaxSeq := afterSeq
+	var snapshot []eventView
+	for {
+		batch, qerr := s.queryEventsAfter(ctx, cursor, replayPageSize)
+		if qerr != nil {
+			if cerr := conn.Close(websocket.StatusInternalError, "snapshot query failed"); cerr != nil {
+				s.reportErr(cerr)
+			}
+			return
 		}
-		return
+		for _, ev := range batch {
+			snapshot = append(snapshot, ev)
+			if ev.Seq > snapshotMaxSeq {
+				snapshotMaxSeq = ev.Seq
+			}
+		}
+		if len(batch) < replayPageSize {
+			break
+		}
+		cursor = batch[len(batch)-1].Seq
 	}
 
 	// Deterministic overlap test hook fired strictly between SQLite snapshot and live loop entry.
@@ -632,9 +757,8 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 		s.onReplaySnapshot()
 	}
 
-	lastSentSeq := afterSeq
 	for _, ev := range snapshot {
-		if err := s.writeWSJSON(ctx, conn, streamEventFrame{
+		if werr := s.writeWSJSON(ctx, conn, streamEventFrame{
 			Type:      "event",
 			Seq:       ev.Seq,
 			SessionID: ev.SessionID,
@@ -644,12 +768,18 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 			Summary:   ev.SummaryText,
 			Payload:   ev.PayloadJSON,
 			CreatedAt: ev.CreatedAt,
-		}); err != nil {
+		}); werr != nil {
+			if ctx.Err() == nil && errors.Is(werr, context.DeadlineExceeded) {
+				if cerr := conn.Close(websocket.StatusPolicyViolation, "slow consumer write timeout"); cerr != nil {
+					s.reportErr(cerr)
+				}
+			}
 			return
 		}
-		if ev.Seq > lastSentSeq {
-			lastSentSeq = ev.Seq
-		}
+	}
+
+	if s.onStreamSubscribed != nil {
+		s.onStreamSubscribed()
 	}
 
 	for {
@@ -671,10 +801,12 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 				}
 				return
 			}
-			if ev.Seq > 0 && ev.Seq <= lastSentSeq {
+			// Deduplicate strictly against snapshotMaxSeq (never advancing on live frames)
+			// so out-of-order concurrent live commits are never dropped.
+			if ev.Seq > 0 && ev.Seq <= snapshotMaxSeq {
 				continue
 			}
-			if err := s.writeWSJSON(ctx, conn, streamEventFrame{
+			if werr := s.writeWSJSON(ctx, conn, streamEventFrame{
 				Type:      "event",
 				Seq:       ev.Seq,
 				SessionID: ev.SessionID,
@@ -684,11 +816,13 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 				Summary:   ev.Summary,
 				Payload:   ev.Payload,
 				CreatedAt: ev.CreatedAt,
-			}); err != nil {
+			}); werr != nil {
+				if ctx.Err() == nil && errors.Is(werr, context.DeadlineExceeded) {
+					if cerr := conn.Close(websocket.StatusPolicyViolation, "slow consumer write timeout"); cerr != nil {
+						s.reportErr(cerr)
+					}
+				}
 				return
-			}
-			if ev.Seq > lastSentSeq {
-				lastSentSeq = ev.Seq
 			}
 		}
 	}
@@ -704,13 +838,22 @@ func (s *Server) writeWSJSON(ctx context.Context, conn *websocket.Conn, v any) e
 	return conn.Write(wctx, websocket.MessageText, data)
 }
 
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
 func (s *Server) recordAndPublishEvent(ctx context.Context, ev db.EventRecord) (int64, error) {
 	if ev.CreatedAt == 0 {
 		ev.CreatedAt = s.clock.Now().Unix()
 	}
-	if len(ev.SummaryText) > db.MaxEventSummaryBytes {
-		ev.SummaryText = ev.SummaryText[:db.MaxEventSummaryBytes]
-	}
+	ev.SummaryText = truncateUTF8Bytes(ev.SummaryText, db.MaxEventSummaryBytes)
 	seq, err := s.store.InsertEvent(ctx, ev)
 	if err != nil {
 		return 0, err

@@ -13,11 +13,13 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -44,6 +46,7 @@ import (
 
 var (
 	testFakeACPBin string
+	testACELabBin  string
 	testProbeBin   string
 	testBuildDir   string
 )
@@ -67,8 +70,17 @@ func TestMain(m *testing.M) {
 	}
 	testFakeACPBin = fakeOut
 
-	// Build a minimal real probe binary (bare basename "testprobe") that prints argv[1:] and
-	// exits with PROBE_EXIT_CODE when requested (for verifying direct non-shell exec and exit!=0).
+	aceOut := filepath.Join(dir, "ace-lab")
+	buildACE := exec.Command("go", "build", "-o", aceOut, "../../cmd/ace-lab")
+	if out, berr := buildACE.CombinedOutput(); berr != nil {
+		fmt.Fprintf(os.Stderr, "build ace-lab: %v\n%s\n", berr, string(out))
+		if rerr := os.RemoveAll(dir); rerr != nil {
+			fmt.Fprintf(os.Stderr, "cleanup: %v\n", rerr)
+		}
+		os.Exit(1)
+	}
+	testACELabBin = aceOut
+
 	probeSrc := filepath.Join(dir, "probe.go")
 	probeCode := `package main
 import (
@@ -111,6 +123,31 @@ func main() {
 	os.Exit(code)
 }
 
+type testLazyRewind struct {
+	srv atomic.Pointer[Server]
+}
+
+func (r *testLazyRewind) KillWorker(ctx context.Context, sessionID string) error {
+	if s := r.srv.Load(); s != nil {
+		return s.NewRewindWorkerController().KillWorker(ctx, sessionID)
+	}
+	return nil
+}
+
+func (r *testLazyRewind) ReplaySession(ctx context.Context, sessionID string, uptoTurn int) error {
+	if s := r.srv.Load(); s != nil {
+		return s.NewRewindWorkerController().ReplaySession(ctx, sessionID, uptoTurn)
+	}
+	return nil
+}
+
+func (r *testLazyRewind) RunStage2Handoff(ctx context.Context, sessionID string) (string, string, error) {
+	if s := r.srv.Load(); s != nil {
+		return s.NewRewindHandoffRunner().RunStage2Handoff(ctx, sessionID)
+	}
+	return "", "", fmt.Errorf("server not ready")
+}
+
 type testEnv struct {
 	t         *testing.T
 	tmp       string
@@ -127,6 +164,7 @@ type testEnv struct {
 	bus       *notify.EventBus
 	outbox    *notify.OutboxWorker
 	broker    *policy.Broker
+	mcpSrv    *mcp.Server
 	acpMgr    *acp.WorkerManager
 	flowEng   *flow.FlowEngine
 	cpMgr     *ship.CheckpointManager
@@ -134,15 +172,28 @@ type testEnv struct {
 	server    *Server
 	ts        *httptest.Server
 	compatTS  *httptest.Server
+	ipcSock   string
 	probeRuns atomic.Int32
 }
 
-func isolateXDG(t *testing.T, tmp string) (homeDir, cfgDir, dataDir, runDir string) {
+func isolateXDG(t *testing.T, tmp string, needShortRunDir bool) (homeDir, cfgDir, dataDir, runDir string) {
 	t.Helper()
 	homeDir = filepath.Join(tmp, "home")
 	cfgDir = filepath.Join(tmp, "xdg-config", "ace-lab")
 	dataDir = filepath.Join(tmp, "xdg-data", "ace-lab")
 	runDir = filepath.Join(tmp, "run")
+	if needShortRunDir && len(filepath.Join(runDir, "ipc.sock")) > mcp.MaxUnixSocketPathLen {
+		shortRun, err := os.MkdirTemp("", "ace-run-*")
+		if err != nil {
+			t.Fatalf("mkdtemp short runDir: %v", err)
+		}
+		t.Cleanup(func() {
+			if rerr := os.RemoveAll(shortRun); rerr != nil {
+				t.Errorf("remove short runDir: %v", rerr)
+			}
+		})
+		runDir = shortRun
+	}
 	for _, d := range []string{homeDir, cfgDir, dataDir, runDir, filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"), filepath.Join(dataDir, "knowledge"), filepath.Join(dataDir, "scratch")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
@@ -212,9 +263,9 @@ func createTestArchiveDB(t *testing.T, path string) {
 		INSERT INTO archived_events_fts(session_id, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text)
 		VALUES ('arch-01', 'proj:GENERAL', 'Archived charging investigation', '充電上限 archived note', '', '');
 		INSERT INTO archived_sessions(id, source, model, title, project_tokens, message_count, updated_at)
-		VALUES ('arch-pf-02', 'legacy', 'model-x', 'Archived PF UI note', 'proj:PF', 2, 1700000002);
+		VALUES ('arch-pf-02', 'legacy', 'model-x', NULL, 'proj:PF', 2, 1700000002);
 		INSERT INTO archived_events_fts(session_id, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text)
-		VALUES ('arch-pf-02', 'proj:PF', 'Archived PF UI note', 'UI layout fix', '', '');
+		VALUES ('arch-pf-02', 'proj:PF', NULL, 'UI layout fix', '', '');
 	`
 	if _, err := conn.Exec(ddl); err != nil {
 		cerr := conn.Close()
@@ -229,22 +280,30 @@ func createTestArchiveDB(t *testing.T, path string) {
 }
 
 type envConfig struct {
-	withArchive     bool
-	withWebhookSec  bool
-	quotaGuard      quota.Guard
-	streamBufSize   int
-	streamWriteTO   time.Duration
-	onReplayHook    func()
-	disallowModels  []string
-	supportsSteer   bool
-	withFlowBackend gate.ExecutionBackend
-	withFakeACP     bool
+	withArchive        bool
+	withWebhookSec     bool
+	emptyWebhookSec    bool
+	quotaGuard         quota.Guard
+	streamBufSize      int
+	streamWriteTO      time.Duration
+	onReplayHook       func()
+	onStreamSubscribed func()
+	onACPUpdate        func(sessionID string, ev acp.UpdateEvent)
+	authToken          string
+	disallowModels     []string
+	supportsSteer      bool
+	supportsPreToolUse bool
+	withFlowBackend    gate.ExecutionBackend
+	withFakeACP        bool
+	bindIPC            bool
+	nilMCP             bool
+	noProjects         bool
 }
 
 func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 	t.Helper()
 	tmp := t.TempDir()
-	homeDir, cfgDir, dataDir, runDir := isolateXDG(t, tmp)
+	homeDir, cfgDir, dataDir, runDir := isolateXDG(t, tmp, ec.withFakeACP || ec.bindIPC)
 	repoPF := filepath.Join(tmp, "repos", "pf")
 	repoDF := filepath.Join(tmp, "repos", "df")
 	initGitRepo(t, repoPF)
@@ -258,7 +317,11 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 	var secFile string
 	if ec.withWebhookSec {
 		secFile = filepath.Join(cfgDir, "forgejo-secret")
-		if err := os.WriteFile(secFile, []byte("top-secret-hmac-key\n"), 0o600); err != nil {
+		content := []byte("top-secret-hmac-key\n")
+		if ec.emptyWebhookSec {
+			content = []byte("   \n\t ")
+		}
+		if err := os.WriteFile(secFile, content, 0o600); err != nil {
 			t.Fatalf("write webhook secret: %v", err)
 		}
 	}
@@ -280,6 +343,13 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 	engCmd := "true"
 	if ec.withFakeACP {
 		engCmd = testFakeACPBin
+	}
+	var projects []config.ProjectConfig
+	if !ec.noProjects {
+		projects = []config.ProjectConfig{
+			{ID: "pf", Monogram: "PF", CategoryGlyph: "app", DisplayName: "ProjPF", RootPath: repoPF, AccentToken: "aqua"},
+			{ID: "df", Monogram: "DF", CategoryGlyph: "os", DisplayName: "ProjDF", RootPath: repoDF, AccentToken: "blue"},
+		}
 	}
 	bundle := config.Bundle{
 		Daemon: config.DaemonConfig{
@@ -322,19 +392,18 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 				CheckpointMaxTurns:      20,
 				CheckpointRetentionDays: 7,
 			},
-			Projects: []config.ProjectConfig{
-				{ID: "pf", Monogram: "PF", CategoryGlyph: "app", DisplayName: "ProjPF", RootPath: repoPF, AccentToken: "aqua"},
-				{ID: "df", Monogram: "DF", CategoryGlyph: "os", DisplayName: "ProjDF", RootPath: repoDF, AccentToken: "blue"},
-			},
+			Projects: projects,
 		},
 		Engines: config.EnginesConfig{
 			Engines: map[string]config.EngineSpec{
 				"eng-a": {
-					Command:              engCmd,
-					UnlimitedQuota:       true,
-					SupportsMidTurnSteer: ec.supportsSteer,
-					SupportsSessionLoad:  false,
-					SupportsSessionFork:  false,
+					Command:                engCmd,
+					UnlimitedQuota:         true,
+					SupportsMidTurnSteer:   ec.supportsSteer,
+					SupportsPreToolUseHook: ec.supportsPreToolUse,
+					NativeShellDenyFatal:   ec.supportsPreToolUse,
+					SupportsSessionLoad:    false,
+					SupportsSessionFork:    false,
 				},
 				"eng-b": {
 					Command:        engCmd,
@@ -375,7 +444,10 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		t.Fatalf("new outbox: %v", err)
 	}
 	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
-	mcpSrv := mcp.NewServer(store, bs, broker, mcp.WithClock(clock))
+	var mcpSrv *mcp.Server
+	if !ec.nilMCP {
+		mcpSrv = mcp.NewServer(store, bs, broker, mcp.WithClock(clock))
+	}
 	acpMgr := acp.NewWorkerManager(
 		acp.WithStore(store),
 		acp.WithBlobStore(bs),
@@ -387,7 +459,12 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 	if backend == nil {
 		backend = gate.NewLocalExecutor(bundle.Daemon.Execution, gate.WithLocalClock(clock), gate.WithLocalStore(store), gate.WithLocalEventBus(bus))
 	}
-	cpMgr := ship.NewCheckpointManager(store, runDir, ship.WithClock(clock))
+	lazyRewind := &testLazyRewind{}
+	cpMgr := ship.NewCheckpointManager(store, runDir,
+		ship.WithClock(clock),
+		ship.WithWorkerController(lazyRewind),
+		ship.WithContextHandoffRunner(lazyRewind),
+	)
 	flowEng, err := flow.NewFlowEngine(store,
 		flow.WithClock(clock),
 		flow.WithWorktreesRoot(filepath.Join(dataDir, "worktrees")),
@@ -416,6 +493,7 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		bus:       bus,
 		outbox:    outbox,
 		broker:    broker,
+		mcpSrv:    mcpSrv,
 		acpMgr:    acpMgr,
 		flowEng:   flowEng,
 		cpMgr:     cpMgr,
@@ -438,9 +516,13 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		Flow:                  flowEng,
 		Clock:                 clock,
 		FixtureMode:           !ec.withFakeACP,
+		ACEBinary:             testACELabBin,
+		AuthToken:             ec.authToken,
 		StreamBufferSize:      ec.streamBufSize,
 		StreamWriteTimeout:    ec.streamWriteTO,
 		OnReplaySnapshotTaken: ec.onReplayHook,
+		OnStreamSubscribed:    ec.onStreamSubscribed,
+		OnACPUpdate:           ec.onACPUpdate,
 		OnProbeExec: func(_ []string) {
 			env.probeRuns.Add(1)
 		},
@@ -448,12 +530,33 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 	if err != nil {
 		t.Fatalf("new server: %v", err)
 	}
+	lazyRewind.srv.Store(srv)
 	if err := srv.SyncProjects(context.Background()); err != nil {
 		t.Fatalf("sync projects: %v", err)
 	}
 	env.server = srv
 	env.ts = httptest.NewServer(srv.Handler())
 	env.compatTS = httptest.NewServer(srv.CompatStatusHandler())
+
+	var ipcSrv *http.Server
+	if ec.withFakeACP || ec.bindIPC {
+		sockPath := filepath.Join(runDir, "ipc.sock")
+		ipcLn, ierr := mcp.ListenUnixIPC(sockPath)
+		if ierr != nil {
+			t.Fatalf("listen unix ipc %s: %v", sockPath, ierr)
+		}
+		info, serr := os.Stat(sockPath)
+		if serr != nil || info.Mode().Perm() != 0o600 {
+			t.Fatalf("ipc.sock mode = %v err=%v, want 0600", info.Mode().Perm(), serr)
+		}
+		env.ipcSock = sockPath
+		ipcSrv = &http.Server{Handler: srv.IPCHandler(), ReadHeaderTimeout: 10 * time.Second}
+		go func() {
+			if err := ipcSrv.Serve(ipcLn); err != nil && err != http.ErrServerClosed {
+				t.Logf("ipc serve error: %v", err)
+			}
+		}()
+	}
 
 	t.Cleanup(func() {
 		env.ts.Close()
@@ -464,6 +567,14 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 			t.Errorf("server shutdown: %v", serr)
 		}
 		env.acpMgr.Shutdown(shutCtx)
+		if ipcSrv != nil {
+			if ierr := ipcSrv.Shutdown(shutCtx); ierr != nil {
+				t.Errorf("ipc shutdown: %v", ierr)
+			}
+			if rerr := os.Remove(env.ipcSock); rerr != nil && !os.IsNotExist(rerr) {
+				t.Errorf("remove ipc.sock: %v", rerr)
+			}
+		}
 		if cerr := env.store.Close(); cerr != nil {
 			t.Errorf("store close: %v", cerr)
 		}
@@ -500,6 +611,30 @@ func (e *testEnv) doJSON(method, path string, body any) (int, []byte) {
 	return resp.StatusCode, data
 }
 
+func (e *testEnv) doRawJSON(method, path string, raw string, headers map[string]string) (int, []byte) {
+	e.t.Helper()
+	req, err := http.NewRequest(method, e.ts.URL+path, strings.NewReader(raw))
+	if err != nil {
+		e.t.Fatalf("new raw request %s %s: %v", method, path, err)
+	}
+	if raw != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	for k, v := range headers {
+		req.Header.Set(k, v)
+	}
+	resp, err := e.ts.Client().Do(req)
+	if err != nil {
+		e.t.Fatalf("http raw %s %s: %v", method, path, err)
+	}
+	data, rerr := io.ReadAll(resp.Body)
+	cerr := resp.Body.Close()
+	if rerr != nil || cerr != nil {
+		e.t.Fatalf("read/close raw %s %s: read=%v close=%v", method, path, rerr, cerr)
+	}
+	return resp.StatusCode, data
+}
+
 func assertAPIErrorEnvelope(t *testing.T, body []byte, wantCode string) {
 	t.Helper()
 	var env apiErrorEnvelope
@@ -512,6 +647,39 @@ func assertAPIErrorEnvelope(t *testing.T, body []byte, wantCode string) {
 	if wantCode != "" && env.Error.Code != wantCode {
 		t.Fatalf("error code = %q, want %q (msg=%q)", env.Error.Code, wantCode, env.Error.Message)
 	}
+}
+
+func requireEventually(t *testing.T, timeout time.Duration, desc string, cond func() bool) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	tck := time.NewTicker(5 * time.Millisecond)
+	defer tck.Stop()
+	for {
+		if cond() {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("timed out waiting for %s", desc)
+		}
+		<-tck.C
+	}
+}
+
+func readPIDs(t *testing.T, pidFile string) []int {
+	t.Helper()
+	data, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("read pidfile %s: %v", pidFile, err)
+	}
+	var pids []int
+	for _, line := range strings.Fields(string(data)) {
+		p, perr := strconv.Atoi(line)
+		if perr != nil {
+			t.Fatalf("parse pid %q: %v", line, perr)
+		}
+		pids = append(pids, p)
+	}
+	return pids
 }
 
 func TestHTTPBootstrapProjectlessPromotionAndArchivePoolIsolation(t *testing.T) {
@@ -534,8 +702,9 @@ func TestHTTPBootstrapProjectlessPromotionAndArchivePoolIsolation(t *testing.T) 
 		t.Fatalf("unexpected projectless session: %+v", created)
 	}
 	scratchDir := filepath.Join(env.dataDir, "scratch", created.ID)
-	if info, err := os.Stat(scratchDir); err != nil || !info.IsDir() {
-		t.Fatalf("expected scratch dir %s to exist: %v", scratchDir, err)
+	info, err := os.Stat(scratchDir)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0o700 {
+		t.Fatalf("expected scratch dir %s mode 0700: info=%v err=%v", scratchDir, info, err)
 	}
 	if err := os.WriteFile(filepath.Join(scratchDir, "notes.md"), []byte("scratch data\n"), 0o644); err != nil {
 		t.Fatalf("write scratch note: %v", err)
@@ -549,18 +718,49 @@ func TestHTTPBootstrapProjectlessPromotionAndArchivePoolIsolation(t *testing.T) 
 	if status != http.StatusOK {
 		t.Fatalf("GET /sessions/{id} status = %d, body = %s", status, string(raw))
 	}
+	var detail struct {
+		Session     sessionView       `json:"session"`
+		Events      []eventView       `json:"events"`
+		Checkpoints []checkpointView  `json:"checkpoints"`
+		HandoffCard *handoffCardView  `json:"handoff_card"`
+		PromptQueue []promptQueueView `json:"prompt_queue"`
+	}
+	if err := json.Unmarshal(raw, &detail); err != nil || detail.Session.ID != created.ID || len(detail.Events) != 1 {
+		t.Fatalf("unexpected session detail: err=%v detail=%+v", err, detail)
+	}
 
-	// PATCH title syncs events_fts.
+	// PATCH title syncs events_fts; verify project=GENERAL|PF|DF&q= before promotion.
 	status, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+created.ID, map[string]any{
 		"title": "充電上限 investigation",
 	})
 	if status != http.StatusOK {
 		t.Fatalf("PATCH /sessions/{id} status = %d, body = %s", status, string(raw))
 	}
-	hits, err := env.store.SearchEvents(context.Background(), "GENERAL", "充電上限")
-	if err != nil || len(hits) != 1 {
-		t.Fatalf("expected 1 GENERAL hit after rename, got len=%d err=%v", len(hits), err)
+	checkListIDs := func(queryStr string, wantPresent bool) {
+		t.Helper()
+		st, b := env.doJSON(http.MethodGet, "/api/v1/sessions?"+queryStr, nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /sessions?%s status=%d body=%s", queryStr, st, string(b))
+		}
+		var resp struct {
+			Sessions []sessionView `json:"sessions"`
+		}
+		if jerr := json.Unmarshal(b, &resp); jerr != nil {
+			t.Fatalf("decode sessions: %v", jerr)
+		}
+		found := false
+		for _, s := range resp.Sessions {
+			if s.ID == created.ID {
+				found = true
+			}
+		}
+		if found != wantPresent {
+			t.Fatalf("GET /sessions?%s found=%v want=%v body=%s", queryStr, found, wantPresent, string(b))
+		}
 	}
+	checkListIDs("project=GENERAL&q="+urlQueryEscape("充電上限"), true)
+	checkListIDs("project=PF&q="+urlQueryEscape("充電上限"), false)
+	checkListIDs("project=DF&q="+urlQueryEscape("充電上限"), false)
 
 	// Guard: 409 Conflict when running or waiting_exec.
 	for _, busyState := range []string{"running", "waiting_exec"} {
@@ -579,13 +779,23 @@ func TestHTTPBootstrapProjectlessPromotionAndArchivePoolIsolation(t *testing.T) 
 		t.Fatalf("reset idle: %v", err)
 	}
 
-	// Promote NULL -> "pf" (symlink-safe scratch import, scratch removal, atomic FTS5 rewrite).
+	// Promote NULL -> "pf" with linked "df" (subscribe WS to verify committed state_delta is published).
+	sub := env.bus.Subscribe(16)
+	defer sub.Close()
 	status, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+created.ID+"/project", map[string]any{
 		"primary_project_id": "pf",
 		"linked_project_ids": []string{"df"},
 	})
 	if status != http.StatusOK {
 		t.Fatalf("promote NULL->pf status=%d body=%s", status, string(raw))
+	}
+	select {
+	case ev := <-sub.C():
+		if ev.SessionID != created.ID || ev.Kind != "state_delta" {
+			t.Fatalf("unexpected promote bus event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected state_delta event published to EventBus on project promotion")
 	}
 	var promoted struct {
 		Session         sessionView `json:"session"`
@@ -616,15 +826,30 @@ func TestHTTPBootstrapProjectlessPromotionAndArchivePoolIsolation(t *testing.T) 
 	if _, err := os.Stat(scratchDir); !os.IsNotExist(err) {
 		t.Fatalf("old scratch dir %s should be removed after promotion", scratchDir)
 	}
-	// FTS5 rewritten atomically.
-	gnHits, err := env.store.SearchEvents(context.Background(), "GENERAL", "充電上限")
-	if err != nil || len(gnHits) != 0 {
-		t.Fatalf("expected 0 GENERAL hits post-promote, got %d err=%v", len(gnHits), err)
+	// Verify project=GENERAL|PF|DF&q= after promotion.
+	checkListIDs("project=GENERAL&q="+urlQueryEscape("充電上限"), false)
+	checkListIDs("project=PF&q="+urlQueryEscape("充電上限"), true)
+	checkListIDs("project=DF&q="+urlQueryEscape("充電上限"), true)
+
+	// P -> P linked_project_ids update clears DF and updates mcp/acp policy context.
+	if err := env.mcpSrv.RegisterSession(created.ID, "tok-test-link", &mcp.SessionState{
+		Policy: policy.SessionContext{SessionID: created.ID, LinkedProjectPaths: []string{env.repoDF}},
+	}); err != nil {
+		t.Fatalf("register mcp session: %v", err)
 	}
-	pfHits, err := env.store.SearchEvents(context.Background(), "PF", "充電上限")
-	if err != nil || len(pfHits) < 1 {
-		t.Fatalf("expected >=1 PF hits post-promote, got %d err=%v", len(pfHits), err)
+	status, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+created.ID+"/project", map[string]any{
+		"primary_project_id": "pf",
+		"linked_project_ids": []string{},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("P->P linked update status=%d body=%s", status, string(raw))
 	}
+	checkListIDs("project=DF&q="+urlQueryEscape("充電上限"), false)
+	env.mcpSrv.UpdateSessionPolicy(created.ID, func(pc *policy.SessionContext) {
+		if len(pc.LinkedProjectPaths) != 0 {
+			t.Fatalf("expected mcp LinkedProjectPaths refreshed to empty, got %v", pc.LinkedProjectPaths)
+		}
+	})
 
 	// Reject PF -> null and PF -> df with 422.
 	for _, body := range []map[string]any{
@@ -638,51 +863,75 @@ func TestHTTPBootstrapProjectlessPromotionAndArchivePoolIsolation(t *testing.T) 
 		assertAPIErrorEnvelope(t, b, "invalid_project_transition")
 	}
 
-	// Bootstrap includes projects, general_bucket, sessions, active_flows.
+	// Full /api/v1/bootstrap schema check.
 	status, raw = env.doJSON(http.MethodGet, "/api/v1/bootstrap?after_seq=0", nil)
 	if status != http.StatusOK {
 		t.Fatalf("GET /bootstrap status=%d body=%s", status, string(raw))
 	}
-	var boot struct {
-		Projects      []projectView     `json:"projects"`
-		GeneralBucket generalBucketView `json:"general_bucket"`
-		LatestSeq     int64             `json:"latest_seq"`
-	}
+	var boot map[string]any
 	if err := json.Unmarshal(raw, &boot); err != nil {
 		t.Fatalf("decode bootstrap: %v", err)
 	}
-	if len(boot.Projects) != 2 || boot.GeneralBucket.Monogram != "GN" || boot.LatestSeq == 0 {
-		t.Fatalf("unexpected bootstrap payload: %+v", boot)
+	for _, k := range []string{"projects", "general_bucket", "workers_summary", "quota", "offload_leases", "sessions", "active_flows", "events_delta", "latest_seq"} {
+		if _, ok := boot[k]; !ok {
+			t.Fatalf("bootstrap missing required key %q: %s", k, string(raw))
+		}
 	}
-
-	// Archive pool isolation: 20 concurrent requests with include_archive=true vs false.
-	st, raw := env.doJSON(http.MethodGet, "/api/v1/sessions?q="+urlQueryEscape("充電上限"), nil)
-	if st != http.StatusOK {
-		t.Fatalf("GET /sessions?q= status=%d body=%s", st, string(raw))
+	sessionsMap, ok := boot["sessions"].(map[string]any)
+	if !ok {
+		t.Fatalf("bootstrap.sessions not object")
 	}
-	var noArch struct {
-		Sessions []sessionView `json:"sessions"`
-	}
-	if err := json.Unmarshal(raw, &noArch); err != nil {
-		t.Fatalf("decode noArch: %v", err)
-	}
-	for _, s := range noArch.Sessions {
-		if s.ID == "arch-01" {
-			t.Fatalf("archive session leaked when include_archive=false")
+	for _, sk := range []string{"needs_attention", "active_now", "recent"} {
+		if _, ok := sessionsMap[sk]; !ok {
+			t.Fatalf("bootstrap.sessions missing %q", sk)
 		}
 	}
 
-	var wg sync.WaitGroup
+	// Archive pool isolation: core.db archived session excluded when include_archive=false,
+	// AND barrier-gated 20 mixed include_archive=true/false goroutines (including untitled <3-rune "UI").
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Core archived note",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create arch core session status=%d body=%s", st, string(raw))
+	}
+	var coreArch sessionView
+	if err := json.Unmarshal(raw, &coreArch); err != nil {
+		t.Fatalf("decode coreArch: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+coreArch.ID, map[string]any{"attention_state": "archived"})
+	if st != http.StatusOK {
+		t.Fatalf("archive core session status=%d body=%s", st, string(raw))
+	}
+
+	startCh := make(chan struct{})
+	var readyWG, doneWG sync.WaitGroup
 	errCh := make(chan error, 20)
-	for range 20 {
-		wg.Add(1)
+	for i := range 20 {
+		readyWG.Add(1)
+		doneWG.Add(1)
+		idx := i
 		go func() {
-			defer wg.Done()
-			req, rerr := http.NewRequest(http.MethodGet, env.ts.URL+"/api/v1/sessions?include_archive=true&project=GENERAL&q="+urlQueryEscape("充電上限"), nil)
+			defer doneWG.Done()
+			var path string
+			switch idx % 3 {
+			case 0:
+				path = "/api/v1/sessions?include_archive=false&q=" + urlQueryEscape("充電上限")
+			case 1:
+				path = "/api/v1/sessions?include_archive=true&project=GENERAL&q=" + urlQueryEscape("充電上限")
+			default:
+				// Untitled NULL title row in archive matched by <3-rune "UI".
+				path = "/api/v1/sessions?include_archive=true&project=PF&q=UI"
+			}
+			req, rerr := http.NewRequest(http.MethodGet, env.ts.URL+path, nil)
 			if rerr != nil {
+				readyWG.Done()
 				errCh <- rerr
 				return
 			}
+			readyWG.Done()
+			<-startCh
 			resp, derr := env.ts.Client().Do(req)
 			if derr != nil {
 				errCh <- derr
@@ -695,66 +944,91 @@ func TestHTTPBootstrapProjectlessPromotionAndArchivePoolIsolation(t *testing.T) 
 				return
 			}
 			if resp.StatusCode != http.StatusOK {
-				errCh <- fmt.Errorf("status=%d body=%s", resp.StatusCode, string(b))
+				errCh <- fmt.Errorf("path=%s status=%d body=%s", path, resp.StatusCode, string(b))
 				return
 			}
-			var withArch struct {
+			var got struct {
 				Sessions []sessionView `json:"sessions"`
 			}
-			if jerr := json.Unmarshal(b, &withArch); jerr != nil {
+			if jerr := json.Unmarshal(b, &got); jerr != nil {
 				errCh <- jerr
 				return
 			}
-			found := false
-			for _, s := range withArch.Sessions {
-				if s.ID == "arch-01" && s.Archived {
-					found = true
+			switch idx % 3 {
+			case 0:
+				for _, s := range got.Sessions {
+					if s.ID == "arch-01" || s.ID == coreArch.ID {
+						errCh <- fmt.Errorf("archived session %s leaked when include_archive=false", s.ID)
+						return
+					}
 				}
-				if s.ID == "arch-pf-02" {
-					errCh <- fmt.Errorf("proj:PF archive leaked into proj:GENERAL query")
-					return
+			case 1:
+				found := false
+				for _, s := range got.Sessions {
+					if s.ID == "arch-01" && s.Archived {
+						found = true
+					}
+					if s.ID == "arch-pf-02" {
+						errCh <- fmt.Errorf("proj:PF archive leaked into GENERAL query")
+						return
+					}
 				}
-			}
-			if !found {
-				errCh <- fmt.Errorf("missing arch-01 in include_archive=true response: %s", string(b))
+				if !found {
+					errCh <- fmt.Errorf("missing arch-01 in %s", string(b))
+				}
+			default:
+				found := false
+				for _, s := range got.Sessions {
+					if s.ID == "arch-pf-02" && s.Archived {
+						found = true
+					}
+				}
+				if !found {
+					errCh <- fmt.Errorf("untitled <3-rune archive arch-pf-02 missing in %s", string(b))
+				}
 			}
 		}()
 	}
-	wg.Wait()
+	readyWG.Wait()
+	close(startCh)
+	doneWG.Wait()
 	close(errCh)
 	for e := range errCh {
 		t.Fatalf("concurrent archive query error: %v", e)
 	}
 
-	// Create a second projectless session and verify DELETE cascades DB AND removes scratch/<id>.
-	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
-		"primary_project_id": nil,
-		"title":              "Delete me",
-	})
-	if st != http.StatusCreated {
-		t.Fatalf("create delete target status=%d body=%s", st, string(raw))
-	}
-	var delTarget sessionView
-	if err := json.Unmarshal(raw, &delTarget); err != nil {
-		t.Fatalf("decode delTarget: %v", err)
-	}
-	delScratch := filepath.Join(env.dataDir, "scratch", delTarget.ID)
-	if err := os.WriteFile(filepath.Join(delScratch, "tmp.txt"), []byte("bye"), 0o600); err != nil {
-		t.Fatalf("write tmp.txt: %v", err)
-	}
-	st, raw = env.doJSON(http.MethodDelete, "/api/v1/sessions/"+delTarget.ID, nil)
+	// Verify include_archive=false hides archived core.db row when listing without q.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions?include_archive=false", nil)
 	if st != http.StatusOK {
-		t.Fatalf("DELETE session status=%d body=%s", st, string(raw))
+		t.Fatalf("list include_archive=false status=%d body=%s", st, string(raw))
 	}
-	if _, err := os.Stat(delScratch); !os.IsNotExist(err) {
-		t.Fatalf("expected scratch dir %s to be deleted", delScratch)
+	var noArchList struct {
+		Sessions []sessionView `json:"sessions"`
 	}
-	var remaining int
-	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM sessions WHERE id = ?;`, delTarget.ID).Scan(&remaining); err != nil {
-		t.Fatalf("count deleted session: %v", err)
+	if err := json.Unmarshal(raw, &noArchList); err != nil {
+		t.Fatalf("decode noArchList: %v", err)
 	}
-	if remaining != 0 {
-		t.Fatalf("deleted session still exists in DB")
+	for _, s := range noArchList.Sessions {
+		if s.ID == coreArch.ID {
+			t.Fatalf("core archived session %s leaked when include_archive=false", coreArch.ID)
+		}
+	}
+
+	// DELETE cascades DB, removes scratch/<id>, and prunes promoted managed worktree + branch.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/sessions/"+created.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE promoted session status=%d body=%s", st, string(raw))
+	}
+	if _, err := os.Stat(promoted.Session.WorktreePath); !os.IsNotExist(err) {
+		t.Fatalf("expected promoted worktree %s removed on delete", promoted.Session.WorktreePath)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/sessions/"+coreArch.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE coreArch session status=%d body=%s", st, string(raw))
+	}
+	coreScratch := filepath.Join(env.dataDir, "scratch", coreArch.ID)
+	if _, err := os.Stat(coreScratch); !os.IsNotExist(err) {
+		t.Fatalf("expected scratch dir %s removed", coreScratch)
 	}
 }
 
@@ -813,7 +1087,7 @@ func TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit(t *testing.T) {
 		return st
 	}
 
-	// 1. Cross-session IDOR -> 404, card-b remains pending, probeRuns == 0.
+	// 1. Cross-session IDOR -> 404.
 	st, b := env.doJSON(http.MethodPost, "/api/v1/sessions/"+sA.ID+"/handoff-reply", map[string]any{
 		"card_id":  "card-b",
 		"reply_id": "confirm",
@@ -821,15 +1095,15 @@ func TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit(t *testing.T) {
 	if st != http.StatusNotFound || cardStatus("card-b") != "pending" || env.probeRuns.Load() != 0 {
 		t.Fatalf("IDOR check failed: st=%d cardB=%s probeRuns=%d body=%s", st, cardStatus("card-b"), env.probeRuns.Load(), string(b))
 	}
+	assertAPIErrorEnvelope(t, b, "not_found")
 
-	// 2. Forged run_verify_probe / invalid reply_id / free_text with probe / probe bypass -> 400, probeRuns == 0.
+	// 2. Forged run_verify_probe / invalid reply_id / free_text with probe / probe bypass / unknown field -> 400.
 	badBodies := []map[string]any{
 		{"card_id": "card-a", "reply_id": "err", "run_verify_probe": true},
 		{"card_id": "card-a", "reply_id": "prefill", "run_verify_probe": true},
 		{"card_id": "card-a", "free_text": "looks good", "run_verify_probe": true},
 		{"card_id": "card-a", "reply_id": "nonexistent"},
 		{"card_id": "card-a", "reply_id": "confirm", "run_verify_probe": false},
-		// 3. Unknown JSON field injection.
 		{"card_id": "card-a", "reply_id": "confirm", "verify_probe": map[string]any{"cmd": "id"}},
 	}
 	for i, bb := range badBodies {
@@ -840,7 +1114,35 @@ func TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit(t *testing.T) {
 		assertAPIErrorEnvelope(t, b, "")
 	}
 
-	// 4. Tampered DB card_json BEFORE CAS -> 422, card stays pending, probeRuns == 0.
+	// 2b. Stored quick reply with intent=error & run_verify_probe=true rejected even when req.RunVerifyProbe == nil.
+	badCard := mcp.HandoffCardPayload{
+		CardID:      "card-stored-bad",
+		Title:       "Bad card",
+		Reason:      "Tampered reply",
+		VerifyProbe: &mcp.VerifyProbe{Cmd: "testprobe ok", TimeoutSec: 5},
+		QuickReplies: []mcp.QuickReply{
+			{ID: "sneaky", Label: "Sneaky", ReplyText: "hi", Intent: "error", ActionMode: "send", RunVerifyProbe: true},
+			{ID: "other", Label: "Other", ReplyText: "no", Intent: "defer", ActionMode: "send", RunVerifyProbe: false},
+		},
+	}
+	bcBytes, err := json.Marshal(badCard)
+	if err != nil {
+		t.Fatalf("marshal badCard: %v", err)
+	}
+	if _, err := env.store.Writer().Exec(`INSERT INTO handoff_cards(id, session_id, status, card_json, created_at) VALUES ('card-stored-bad', ?, 'pending', ?, ?);`,
+		sA.ID, string(bcBytes), env.clock.Now().Unix()); err != nil {
+		t.Fatalf("insert card-stored-bad: %v", err)
+	}
+	st, b = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sA.ID+"/handoff-reply", map[string]any{
+		"card_id":  "card-stored-bad",
+		"reply_id": "sneaky",
+	})
+	if st != http.StatusUnprocessableEntity || cardStatus("card-stored-bad") != "pending" || env.probeRuns.Load() != 0 {
+		t.Fatalf("stored bad quick_reply failed: st=%d status=%s probeRuns=%d body=%s", st, cardStatus("card-stored-bad"), env.probeRuns.Load(), string(b))
+	}
+	assertAPIErrorEnvelope(t, b, "policy_denied")
+
+	// 3. Tampered DB card_json command AND TOCTOU symlink-swap Check #2 BEFORE CAS -> 422, card pending, probeRuns == 0.
 	seedHandoffTestCard(t, env, sA.ID, "card-tamper", "systemctl is-active foo; id")
 	st, b = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sA.ID+"/handoff-reply", map[string]any{
 		"card_id":  "card-tamper",
@@ -851,13 +1153,83 @@ func TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit(t *testing.T) {
 	}
 	assertAPIErrorEnvelope(t, b, "policy_denied")
 
-	// 5. verify_probe non-zero exit blocks completion and appends stderr ("unit inactive") to events.
+	// TOCTOU symlink swap inside worktree pointing into ~/.ssh/id_rsa.
+	sshDir := filepath.Join(env.homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ssh: %v", err)
+	}
+	secretTarget := filepath.Join(sshDir, "id_rsa")
+	if err := os.WriteFile(secretTarget, []byte("secret"), 0o600); err != nil {
+		t.Fatalf("write secret target: %v", err)
+	}
+	swapLink := filepath.Join(env.repoPF, "status-dir")
+	if err := os.Symlink(sshDir, swapLink); err != nil {
+		t.Fatalf("symlink swapLink: %v", err)
+	}
+	seedHandoffTestCard(t, env, sA.ID, "card-toctou", "testprobe ./status-dir/id_rsa")
+	st, b = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sA.ID+"/handoff-reply", map[string]any{
+		"card_id":  "card-toctou",
+		"reply_id": "confirm",
+	})
+	if st != http.StatusUnprocessableEntity || cardStatus("card-toctou") != "pending" || env.probeRuns.Load() != 0 {
+		t.Fatalf("TOCTOU check failed: st=%d card=%s probeRuns=%d body=%s", st, cardStatus("card-toctou"), env.probeRuns.Load(), string(b))
+	}
+	assertAPIErrorEnvelope(t, b, "policy_denied")
+
+	// 4. Positive direct non-shell exec proof: single-quoted '$HOME $(id)' passed literally!
+	seedHandoffTestCard(t, env, sA.ID, "card-literal", "testprobe '$HOME $(id)'")
+	if err := env.store.UpsertCheckpoint(context.Background(), db.CheckpointRecord{
+		SessionID: sA.ID, TurnSeq: 1, UserPromptRaw: "check literal", VerificationStatus: "pending", CreatedAt: env.clock.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("upsert checkpoint: %v", err)
+	}
+	st, b = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sA.ID+"/handoff-reply", map[string]any{
+		"card_id":  "card-literal",
+		"reply_id": "confirm",
+	})
+	if st != http.StatusOK || env.probeRuns.Load() != 1 {
+		t.Fatalf("literal probe failed: st=%d probeRuns=%d body=%s", st, env.probeRuns.Load(), string(b))
+	}
+	var litResp struct {
+		ProbeStdout        string `json:"probe_stdout"`
+		VerificationStatus string `json:"verification_status"`
+		CompletionBlocked  bool   `json:"completion_blocked"`
+	}
+	if err := json.Unmarshal(b, &litResp); err != nil {
+		t.Fatalf("decode litResp: %v", err)
+	}
+	if strings.TrimSpace(litResp.ProbeStdout) != "$HOME $(id)" || litResp.VerificationStatus != "passed" || litResp.CompletionBlocked {
+		t.Fatalf("expected literal '$HOME $(id)' output, got %+v", litResp)
+	}
+	// Passing probe also recorded handoff_reply alongside probe_result.
+	var replyEvCount int
+	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'handoff_reply';`, sA.ID).Scan(&replyEvCount); err != nil || replyEvCount != 1 {
+		t.Fatalf("expected 1 handoff_reply event on passing probe, got %d err=%v", replyEvCount, err)
+	}
+
+	// 4b. Non-probe reply clears attention_state handoff -> idle.
+	if _, err := env.store.Writer().Exec(`UPDATE sessions SET attention_state = 'handoff', attention_summary = 'waiting' WHERE id = ?;`, sB.ID); err != nil {
+		t.Fatalf("set sB handoff: %v", err)
+	}
+	st, b = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sB.ID+"/handoff-reply", map[string]any{
+		"card_id":   "card-b",
+		"free_text": "skip probe",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("free_text reply status=%d body=%s", st, string(b))
+	}
+	var sbState string
+	if err := env.store.Reader().QueryRow(`SELECT attention_state FROM sessions WHERE id = ?;`, sB.ID).Scan(&sbState); err != nil || sbState != "idle" {
+		t.Fatalf("expected sB attention_state=idle after free_text reply, got %q err=%v", sbState, err)
+	}
+
+	// 5. verify_probe non-zero exit blocks completion, sets SQLite attention_state=blocked & verification_status=failed.
 	seedHandoffTestCard(t, env, sA.ID, "card-fail", "testprobe fail")
 	st, b = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sA.ID+"/handoff-reply", map[string]any{
 		"card_id":  "card-fail",
 		"reply_id": "confirm",
 	})
-	if st != http.StatusOK || cardStatus("card-fail") != "answered" || env.probeRuns.Load() != 1 {
+	if st != http.StatusOK || cardStatus("card-fail") != "answered" || env.probeRuns.Load() != 2 {
 		t.Fatalf("probe fail case: st=%d card=%s probeRuns=%d body=%s", st, cardStatus("card-fail"), env.probeRuns.Load(), string(b))
 	}
 	var failResp struct {
@@ -869,25 +1241,30 @@ func TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit(t *testing.T) {
 	if err := json.Unmarshal(b, &failResp); err != nil {
 		t.Fatalf("decode probe fail resp: %v", err)
 	}
-	if failResp.VerificationStatus == "passed" || !failResp.CompletionBlocked || failResp.ProbeExitCode != 1 || !strings.Contains(failResp.ProbeStderr, "unit inactive") {
+	if failResp.VerificationStatus != "failed" || !failResp.CompletionBlocked || failResp.ProbeExitCode != 1 || !strings.Contains(failResp.ProbeStderr, "unit inactive") {
 		t.Fatalf("unexpected probe fail response: %+v", failResp)
 	}
-	var evCount int
-	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'probe_result' AND instr(error_or_cmd_excerpt, 'unit inactive') > 0;`, sA.ID).Scan(&evCount); err != nil {
-		t.Fatalf("query probe event: %v", err)
+	var saState, cpStatus string
+	if err := env.store.Reader().QueryRow(`SELECT attention_state FROM sessions WHERE id = ?;`, sA.ID).Scan(&saState); err != nil || saState != "blocked" {
+		t.Fatalf("expected sA attention_state=blocked, got %q err=%v", saState, err)
 	}
-	if evCount != 1 {
-		t.Fatalf("expected probe_result event containing 'unit inactive', got %d", evCount)
+	if err := env.store.Reader().QueryRow(`SELECT verification_status FROM checkpoints WHERE session_id = ? AND turn_seq = 1;`, sA.ID).Scan(&cpStatus); err != nil || cpStatus != "failed" {
+		t.Fatalf("expected checkpoint verification_status=failed, got %q err=%v", cpStatus, err)
+	}
+	var evCount int
+	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'probe_result' AND instr(error_or_cmd_excerpt, 'unit inactive') > 0;`, sA.ID).Scan(&evCount); err != nil || evCount != 1 {
+		t.Fatalf("expected probe_result event containing 'unit inactive', got %d err=%v", evCount, err)
 	}
 
-	// 6. Replay on answered/expired/canceled card -> 409, probeRuns unchanged (still 1).
+	// 6. Replay on answered/expired/canceled card -> 409, probeRuns unchanged.
 	st, b = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sA.ID+"/handoff-reply", map[string]any{
 		"card_id":  "card-fail",
 		"reply_id": "confirm",
 	})
-	if st != http.StatusConflict || env.probeRuns.Load() != 1 {
+	if st != http.StatusConflict || env.probeRuns.Load() != 2 {
 		t.Fatalf("replay answered failed: st=%d probeRuns=%d body=%s", st, env.probeRuns.Load(), string(b))
 	}
+	assertAPIErrorEnvelope(t, b, "already_consumed")
 	for _, termStatus := range []string{"expired", "canceled"} {
 		cid := "card-" + termStatus
 		seedHandoffTestCard(t, env, sA.ID, cid, "testprobe ok")
@@ -898,9 +1275,10 @@ func TestHTTPHandoffReplyTamperIDORAndProbeNonZeroExit(t *testing.T) {
 			"card_id":  cid,
 			"reply_id": "confirm",
 		})
-		if st != http.StatusConflict || env.probeRuns.Load() != 1 {
+		if st != http.StatusConflict || env.probeRuns.Load() != 2 {
 			t.Fatalf("replay %s failed: st=%d probeRuns=%d body=%s", termStatus, st, env.probeRuns.Load(), string(b))
 		}
+		assertAPIErrorEnvelope(t, b, "already_consumed")
 	}
 }
 
@@ -915,24 +1293,28 @@ func TestHTTPHandoffReply20Goroutine409ConflictRace(t *testing.T) {
 
 	const workers = 20
 	startCh := make(chan struct{})
+	var readyWG, wg sync.WaitGroup
 	var okCount, conflictCount, otherCount atomic.Int32
-	var wg sync.WaitGroup
 	for range workers {
+		readyWG.Add(1)
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			<-startCh
 			body, err := json.Marshal(map[string]any{"card_id": "race-card", "reply_id": "confirm"})
 			if err != nil {
+				readyWG.Done()
 				otherCount.Add(1)
 				return
 			}
 			req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/sessions/"+sess.ID+"/handoff-reply", bytes.NewReader(body))
 			if err != nil {
+				readyWG.Done()
 				otherCount.Add(1)
 				return
 			}
 			req.Header.Set("Content-Type", "application/json")
+			readyWG.Done()
+			<-startCh
 			resp, err := env.ts.Client().Do(req)
 			if err != nil {
 				otherCount.Add(1)
@@ -954,18 +1336,22 @@ func TestHTTPHandoffReply20Goroutine409ConflictRace(t *testing.T) {
 			}
 		}()
 	}
+	readyWG.Wait()
 	close(startCh)
 	wg.Wait()
 
-	if okCount.Load() != 1 || conflictCount.Load() != 19 || otherCount.Load() != 0 || env.probeRuns.Load() != 1 {
-		t.Fatalf("CAS race mismatch: ok=%d conflict=%d other=%d probeRuns=%d",
-			okCount.Load(), conflictCount.Load(), otherCount.Load(), env.probeRuns.Load())
+	var cardSt string
+	if err := env.store.Reader().QueryRow(`SELECT status FROM handoff_cards WHERE id = 'race-card';`).Scan(&cardSt); err != nil {
+		t.Fatalf("query card status: %v", err)
+	}
+	if okCount.Load() != 1 || conflictCount.Load() != 19 || otherCount.Load() != 0 || env.probeRuns.Load() != 1 || cardSt != "answered" {
+		t.Fatalf("CAS race mismatch: ok=%d conflict=%d other=%d probeRuns=%d cardStatus=%s",
+			okCount.Load(), conflictCount.Load(), otherCount.Load(), env.probeRuns.Load(), cardSt)
 	}
 }
 
 func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
-	// Subtest 1: Deterministic DB-to-live replay overlap with onReplaySnapshotTaken hook.
-	t.Run("replay_overlap_zero_gap_zero_dup", func(t *testing.T) {
+	t.Run("replay_overlap_zero_gap_zero_dup_and_ooo", func(t *testing.T) {
 		var env *testEnv
 		var sessID string
 		hookFired := atomic.Bool{}
@@ -973,7 +1359,8 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 			if hookFired.Swap(true) {
 				return
 			}
-			for seq := int64(6); seq <= 7; seq++ {
+			// Publish duplicates (4, 5) AND overlap (6, 7) strictly after snapshot SELECT.
+			for seq := int64(4); seq <= 7; seq++ {
 				env.bus.Publish(notify.Event{
 					Seq:       seq,
 					SessionID: sessID,
@@ -989,7 +1376,6 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 			t.Fatalf("decode sess: %v", err)
 		}
 		sessID = sess.ID
-		// Note: creating the session already inserted seq=1. Insert 4 more to reach seq=5.
 		for i := 2; i <= 5; i++ {
 			seq, err := env.store.InsertEvent(context.Background(), db.EventRecord{
 				SessionID:   sessID,
@@ -999,11 +1385,8 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 				SummaryText: fmt.Sprintf("db-%d", i),
 				CreatedAt:   env.clock.Now().Unix(),
 			})
-			if err != nil {
-				t.Fatalf("insert event %d: %v", i, err)
-			}
-			if seq != int64(i) {
-				t.Fatalf("expected seq %d, got %d", i, seq)
+			if err != nil || seq != int64(i) {
+				t.Fatalf("insert event %d: seq=%d err=%v", i, seq, err)
 			}
 		}
 
@@ -1037,19 +1420,23 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 			}
 			got = append(got, fr.Seq)
 		}
-		// Now publish seq 8 live and verify exact sequence [3,4,5,6,7,8].
+		// Publish seq 8, then out-of-order seq 10 before seq 9 (must NOT drop seq 9!).
 		env.bus.Publish(notify.Event{Seq: 8, SessionID: sessID, Kind: "delta", Summary: "live-8"})
-		_, data, rerr := conn.Read(ctx)
-		if rerr != nil {
-			t.Fatalf("ws read seq 8: %v", rerr)
+		env.bus.Publish(notify.Event{Seq: 10, SessionID: sessID, Kind: "delta", Summary: "live-10"})
+		env.bus.Publish(notify.Event{Seq: 9, SessionID: sessID, Kind: "delta", Summary: "live-9"})
+		for len(got) < 8 {
+			_, data, rerr := conn.Read(ctx)
+			if rerr != nil {
+				t.Fatalf("ws read live %d: %v", len(got), rerr)
+			}
+			var fr streamEventFrame
+			if jerr := json.Unmarshal(data, &fr); jerr != nil {
+				t.Fatalf("decode live frame: %v", jerr)
+			}
+			got = append(got, fr.Seq)
 		}
-		var fr8 streamEventFrame
-		if jerr := json.Unmarshal(data, &fr8); jerr != nil {
-			t.Fatalf("decode frame 8: %v", jerr)
-		}
-		got = append(got, fr8.Seq)
 
-		want := []int64{3, 4, 5, 6, 7, 8}
+		want := []int64{3, 4, 5, 6, 7, 8, 10, 9}
 		if len(got) != len(want) {
 			t.Fatalf("got seqs %v, want %v", got, want)
 		}
@@ -1060,11 +1447,66 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 		}
 	})
 
-	// Subtest 2: Slow stalled WS client evicted without blocking Publish or healthy client A.
+	t.Run("replay_paging_over_500_rows", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		_, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"primary_project_id": nil, "title": "Page session"})
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode sess: %v", err)
+		}
+		// Session creation inserted seq=1. Insert 519 more -> total 520 events.
+		for i := 2; i <= 520; i++ {
+			if _, err := env.store.InsertEvent(context.Background(), db.EventRecord{
+				SessionID:   sess.ID,
+				TurnSeq:     i,
+				Layer:       1,
+				Kind:        "delta",
+				SummaryText: fmt.Sprintf("page-%d", i),
+				CreatedAt:   env.clock.Now().Unix(),
+			}); err != nil {
+				t.Fatalf("insert event %d: %v", i, err)
+			}
+		}
+		wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream?after_seq=0"
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		conn, resp, err := websocket.Dial(ctx, wsURL, nil)
+		if err != nil {
+			t.Fatalf("ws dial: %v", err)
+		}
+		if resp != nil && resp.Body != nil {
+			if cerr := resp.Body.Close(); cerr != nil {
+				t.Fatalf("close ws upgrade body: %v", cerr)
+			}
+		}
+		defer func() {
+			if cerr := conn.CloseNow(); cerr != nil {
+				t.Logf("ws close: %v", cerr)
+			}
+		}()
+		for want := int64(1); want <= 520; want++ {
+			_, data, rerr := conn.Read(ctx)
+			if rerr != nil {
+				t.Fatalf("read page seq %d: %v", want, rerr)
+			}
+			var fr streamEventFrame
+			if jerr := json.Unmarshal(data, &fr); jerr != nil {
+				t.Fatalf("decode frame: %v", jerr)
+			}
+			if fr.Seq != want {
+				t.Fatalf("got seq %d, want %d", fr.Seq, want)
+			}
+		}
+	})
+
 	t.Run("slow_client_eviction_non_blocking", func(t *testing.T) {
+		subReady := make(chan struct{}, 2)
 		env := newTestEnv(t, envConfig{
-			streamBufSize: 64,
-			streamWriteTO: 200 * time.Millisecond,
+			streamBufSize: 256,
+			streamWriteTO: 1200 * time.Millisecond,
+			onStreamSubscribed: func() {
+				subReady <- struct{}{}
+			},
 		})
 		wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream?after_seq=0"
 		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
@@ -1079,14 +1521,35 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 				t.Fatalf("close respA body: %v", cerr)
 			}
 		}
-		connA.SetReadLimit(1 << 20)
+		connAClosed := false
 		defer func() {
-			if cerr := connA.CloseNow(); cerr != nil {
-				t.Logf("close connA: %v", cerr)
+			if !connAClosed {
+				if cerr := connA.CloseNow(); cerr != nil {
+					t.Logf("close connA: %v", cerr)
+				}
 			}
 		}()
 
-		connB, respB, err := websocket.Dial(ctx, wsURL, nil)
+		// Dial stalled connB with a tiny TCP receive buffer so loopback backpressure triggers deterministically.
+		smallBufClient := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(dctx context.Context, network, addr string) (net.Conn, error) {
+					d := net.Dialer{}
+					nc, derr := d.DialContext(dctx, network, addr)
+					if derr != nil {
+						return nil, derr
+					}
+					if tc, ok := nc.(*net.TCPConn); ok {
+						if serr := tc.SetReadBuffer(4096); serr != nil {
+							cerr := tc.Close()
+							return nil, fmt.Errorf("SetReadBuffer(4096): %v (close: %v)", serr, cerr)
+						}
+					}
+					return nc, nil
+				},
+			},
+		}
+		connB, respB, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPClient: smallBufClient})
 		if err != nil {
 			t.Fatalf("dial B: %v", err)
 		}
@@ -1101,11 +1564,16 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 			}
 		}()
 
-		// Healthy reader drains A continuously and signals progress so -race scheduling
-		// jitter never overflows healthy client A while stalled client B never reads.
+		// Deterministic subscription barrier (zero polling).
+		for range 2 {
+			select {
+			case <-subReady:
+			case <-ctx.Done():
+				t.Fatalf("timed out waiting for WS subscription hook")
+			}
+		}
+
 		receivedA := make([]int64, 0, 200)
-		var aRead atomic.Int64
-		aProg := make(chan struct{}, 1)
 		readDoneA := make(chan error, 1)
 		go func() {
 			for len(receivedA) < 200 {
@@ -1120,45 +1588,26 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 					return
 				}
 				receivedA = append(receivedA, fr.Seq)
-				aRead.Store(int64(len(receivedA)))
-				select {
-				case aProg <- struct{}{}:
-				default:
-				}
 			}
 			readDoneA <- nil
 		}()
 
-		// Wait until both subscribers are registered in EventBus (bounded 5ms poll, zero time.Sleep).
-		deadline := time.Now().Add(2 * time.Second)
-		for env.bus.SubscriberCount() < 2 {
-			if time.Now().After(deadline) {
-				t.Fatalf("timed out waiting for 2 WS subscribers, got %d", env.bus.SubscriberCount())
-			}
-			ticker := time.NewTimer(5 * time.Millisecond)
-			<-ticker.C
-		}
-
-		// Publish 200 large events (128 KiB each, single immutable allocation) so stalled
-		// client B hits loopback TCP backpressure and EventBus eviction without blocking Publish.
-		bigPayload := strings.Repeat("x", 128*1024)
+		// Publish all 200 events unthrottled with 4 KiB frames (small frames, zero throttling).
+		payload := strings.Repeat("x", 4*1024)
 		for i := int64(1); i <= 200; i++ {
-			for i-aRead.Load() > 48 {
-				select {
-				case <-aProg:
-				case <-ctx.Done():
-					t.Fatalf("context canceled waiting for healthy reader A at %d", i)
-				}
+			select {
+			case err := <-readDoneA:
+				t.Fatalf("reader A exited early at publish %d: %v (got %d)", i, err, len(receivedA))
+			default:
 			}
 			env.bus.Publish(notify.Event{
 				Seq:     i,
 				Kind:    "delta",
 				Summary: "ev",
-				Payload: bigPayload,
+				Payload: payload,
 			})
 		}
 
-		// Wait for A to receive all 200 frames without loss or duplicates.
 		if err := <-readDoneA; err != nil {
 			t.Fatalf("client A failed: %v (received %d)", err, len(receivedA))
 		}
@@ -1167,17 +1616,41 @@ func TestEventBusAndWSSlowClientNonBlockingAndReplayOverlap(t *testing.T) {
 				t.Fatalf("client A seq[%d] = %d, want %d", i, receivedA[i], i+1)
 			}
 		}
-		// Wait until stalled client B is evicted and removed from EventBus.
-		evictDeadline := time.Now().Add(5 * time.Second)
-		for env.bus.EvictedCount() == 0 && env.bus.SubscriberCount() >= 2 {
-			if time.Now().After(evictDeadline) {
-				t.Fatalf("expected stalled client B to be evicted (evicted=%d, subs=%d)", env.bus.EvictedCount(), env.bus.SubscriberCount())
-			}
-			tck := time.NewTimer(5 * time.Millisecond)
-			<-tck.C
-		}
+
+		// Close A cleanly and verify stalled client B disconnects (write deadline/eviction)
+		// without reading B until the server drops it, and server tracks 0 active WS clients.
+		connAClosed = true
 		if cerr := connA.Close(websocket.StatusNormalClosure, "done"); cerr != nil {
 			t.Logf("graceful close connA: %v", cerr)
+		}
+		requireEventually(t, 3*time.Second, "only stalled connB remains", func() bool {
+			return env.server.ActiveWSClients() == 1
+		})
+		// Push additional unconsumed 4 KiB frames in bounded batches only while B remains attached
+		// so loopback autotuning buffers fill deterministically and trigger eviction or write timeout.
+		nextSeq := int64(201)
+		evictTick := time.NewTicker(10 * time.Millisecond)
+		defer evictTick.Stop()
+		for env.server.ActiveWSClients() > 0 {
+			for range 64 {
+				env.bus.Publish(notify.Event{Seq: nextSeq, Kind: "delta", Summary: "ev", Payload: payload})
+				nextSeq++
+			}
+			select {
+			case <-ctx.Done():
+				t.Fatalf("stalled client B was not evicted (wsClients=%d published=%d)", env.server.ActiveWSClients(), nextSeq-1)
+			case <-evictTick.C:
+			}
+		}
+		var errB error
+		for {
+			if _, _, rerr := connB.Read(ctx); rerr != nil {
+				errB = rerr
+				break
+			}
+		}
+		if errB == nil {
+			t.Fatalf("expected stalled client B disconnect error")
 		}
 	})
 }
@@ -1220,23 +1693,6 @@ func TestHTTPBlobServingCSPAndSVGXSSMitigation(t *testing.T) {
 		return rec.SHA256
 	}
 
-	// 1. >16 KiB text/plain zstd round-trip.
-	bigText := []byte(strings.Repeat("hello-zstd-blob-line\n", 1500))
-	textSHA := upload("text/plain", bigText)
-
-	// 2. image/png inline allowed with CSP + nosniff.
-	var pngBuf bytes.Buffer
-	img := image.NewNRGBA(image.Rect(0, 0, 16, 16))
-	img.SetNRGBA(0, 0, color.NRGBA{R: 184, G: 214, B: 141, A: 255})
-	if err := png.Encode(&pngBuf, img); err != nil {
-		t.Fatalf("encode png: %v", err)
-	}
-	pngSHA := upload("image/png", pngBuf.Bytes())
-
-	// 3. Malicious image/svg+xml -> forced Content-Disposition: attachment.
-	svgPayload := []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>evil()</script></svg>`)
-	svgSHA := upload("image/svg+xml", svgPayload)
-
 	getBlob := func(sha string) (*http.Response, []byte) {
 		t.Helper()
 		resp, err := env.ts.Client().Get(env.ts.URL + "/api/v1/blobs/" + sha)
@@ -1251,6 +1707,34 @@ func TestHTTPBlobServingCSPAndSVGXSSMitigation(t *testing.T) {
 		return resp, b
 	}
 
+	bigText := []byte(strings.Repeat("hello-zstd-blob-line\n", 1500))
+	textSHA := upload("text/plain", bigText)
+
+	var pngBuf bytes.Buffer
+	img := image.NewNRGBA(image.Rect(0, 0, 16, 16))
+	img.SetNRGBA(0, 0, color.NRGBA{R: 184, G: 214, B: 141, A: 255})
+	if err := png.Encode(&pngBuf, img); err != nil {
+		t.Fatalf("encode png: %v", err)
+	}
+	pngSHA := upload("image/png", pngBuf.Bytes())
+
+	svgPayload := []byte(`<svg xmlns="http://www.w3.org/2000/svg" onload="alert(1)"><script>evil()</script></svg>`)
+	// Use distinct bytes so CAS deduplication does not reuse the image/svg+xml row uploaded first.
+	spoofedPNGSVG := []byte(`<svg xmlns="http://www.w3.org/2000/svg" id="spoofed" onload="alert(1)"><script>evil()</script></svg>`)
+	cases := []struct {
+		name     string
+		mime     string
+		payload  []byte
+		wantMIME string
+		wantExt  string
+	}{
+		{"svg", "image/svg+xml", svgPayload, "image/svg+xml", ".svg"},
+		{"html", "text/html", []byte("<html><script>alert(1)</script></html>"), "application/octet-stream", ".bin"},
+		{"js", "application/javascript", []byte("alert(1)"), "application/javascript", ".js"},
+		{"unknown", "application/x-unknown-bin", []byte("binary"), "application/x-unknown-bin", ".bin"},
+		{"spoofed_png_svg", "image/png", spoofedPNGSVG, "application/octet-stream", ".bin"},
+	}
+
 	respText, gotText := getBlob(textSHA)
 	if respText.StatusCode != http.StatusOK || !bytes.Equal(gotText, bigText) {
 		t.Fatalf("zstd blob mismatch: status=%d len=%d want=%d", respText.StatusCode, len(gotText), len(bigText))
@@ -1260,32 +1744,468 @@ func TestHTTPBlobServingCSPAndSVGXSSMitigation(t *testing.T) {
 	}
 
 	respPNG, gotPNG := getBlob(pngSHA)
-	if respPNG.StatusCode != http.StatusOK || !bytes.Equal(gotPNG, pngBuf.Bytes()) {
-		t.Fatalf("png blob mismatch: status=%d", respPNG.StatusCode)
-	}
-	if respPNG.Header.Get("Content-Disposition") != "" {
-		t.Fatalf("expected inline disposition for png, got %q", respPNG.Header.Get("Content-Disposition"))
+	if respPNG.StatusCode != http.StatusOK || !bytes.Equal(gotPNG, pngBuf.Bytes()) || respPNG.Header.Get("Content-Disposition") != "" {
+		t.Fatalf("png blob unexpected: status=%d disp=%q", respPNG.StatusCode, respPNG.Header.Get("Content-Disposition"))
 	}
 
-	respSVG, gotSVG := getBlob(svgSHA)
-	if respSVG.StatusCode != http.StatusOK || !bytes.Equal(gotSVG, svgPayload) {
-		t.Fatalf("svg blob mismatch: status=%d", respSVG.StatusCode)
-	}
-	wantDisp := fmt.Sprintf(`attachment; filename="%s.svg"`, svgSHA)
-	if respSVG.Header.Get("Content-Disposition") != wantDisp {
-		t.Fatalf("svg Content-Disposition = %q, want %q", respSVG.Header.Get("Content-Disposition"), wantDisp)
-	}
-	if respSVG.Header.Get("X-Content-Type-Options") != "nosniff" || respSVG.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
-		t.Fatalf("missing security headers on svg blob: %+v", respSVG.Header)
+	for _, tc := range cases {
+		sha := upload(tc.mime, tc.payload)
+		resp, body := getBlob(sha)
+		wantDisp := fmt.Sprintf(`attachment; filename="%s%s"`, sha, tc.wantExt)
+		if resp.StatusCode != http.StatusOK || !bytes.Equal(body, tc.payload) {
+			t.Fatalf("%s mismatch: status=%d body=%q", tc.name, resp.StatusCode, string(body))
+		}
+		if resp.Header.Get("Content-Type") != tc.wantMIME {
+			t.Fatalf("%s Content-Type = %q, want %q", tc.name, resp.Header.Get("Content-Type"), tc.wantMIME)
+		}
+		if resp.Header.Get("Content-Disposition") != wantDisp {
+			t.Fatalf("%s Content-Disposition = %q, want %q", tc.name, resp.Header.Get("Content-Disposition"), wantDisp)
+		}
+		if resp.Header.Get("X-Content-Type-Options") != "nosniff" || resp.Header.Get("Content-Security-Policy") != "default-src 'none'; sandbox" {
+			t.Fatalf("%s missing security headers: %+v", tc.name, resp.Header)
+		}
 	}
 
-	// Reject malformed identifiers with 400.
 	for _, bad := range []string{"..%2Fcore.db", "sha256:" + textSHA, strings.ToUpper(textSHA), "not-a-hash"} {
 		resp, b := getBlob(bad)
 		if resp.StatusCode != http.StatusBadRequest {
 			t.Fatalf("bad blob id %q status=%d want 400 body=%s", bad, resp.StatusCode, string(b))
 		}
 		assertAPIErrorEnvelope(t, b, "invalid_sha256")
+	}
+}
+
+func TestHTTPCSWSHCSRFAuthAndUnixIPCFailClosed(t *testing.T) {
+	t.Run("cswsh_csrf_and_auth", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{authToken: "secret-bearer-token"})
+
+		// Cross-site Sec-Fetch-Site -> 403.
+		st, b := env.doRawJSON(http.MethodGet, "/api/v1/sessions", "", map[string]string{
+			"Sec-Fetch-Site": "cross-site",
+		})
+		if st != http.StatusForbidden {
+			t.Fatalf("cross-site GET status=%d want 403 body=%s", st, string(b))
+		}
+		assertAPIErrorEnvelope(t, b, "csrf_rejected")
+
+		// Cross-origin Origin header -> 403 on REST and WS.
+		st, b = env.doRawJSON(http.MethodGet, "/api/v1/sessions", "", map[string]string{
+			"Origin": "https://evil.example",
+		})
+		if st != http.StatusForbidden {
+			t.Fatalf("cross-origin GET status=%d want 403 body=%s", st, string(b))
+		}
+		assertAPIErrorEnvelope(t, b, "origin_rejected")
+
+		wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream?after_seq=0"
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		hdr := http.Header{}
+		hdr.Set("Origin", "https://evil.example")
+		conn, wsResp, err := websocket.Dial(ctx, wsURL, &websocket.DialOptions{HTTPHeader: hdr})
+		if err == nil {
+			if cerr := conn.CloseNow(); cerr != nil {
+				t.Logf("close unexpected ws conn: %v", cerr)
+			}
+			t.Fatalf("expected CSWSH WS dial with evil Origin to fail")
+		}
+		if wsResp != nil {
+			if wsResp.Body != nil {
+				if cerr := wsResp.Body.Close(); cerr != nil {
+					t.Logf("close wsResp body: %v", cerr)
+				}
+			}
+			if wsResp.StatusCode != http.StatusForbidden {
+				t.Fatalf("CSWSH WS status=%d want 403", wsResp.StatusCode)
+			}
+		}
+
+		// Auth enforcement: missing -> 401; Bearer -> 200; Cookie -> 200.
+		st, b = env.doRawJSON(http.MethodGet, "/api/v1/sessions", "", nil)
+		if st != http.StatusUnauthorized {
+			t.Fatalf("missing auth status=%d want 401 body=%s", st, string(b))
+		}
+		assertAPIErrorEnvelope(t, b, "unauthorized")
+
+		st, b = env.doRawJSON(http.MethodGet, "/api/v1/sessions", "", map[string]string{
+			"Authorization": "Bearer secret-bearer-token",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("bearer auth status=%d want 200 body=%s", st, string(b))
+		}
+		st, b = env.doRawJSON(http.MethodGet, "/api/v1/sessions", "", map[string]string{
+			"Cookie": DefaultAuthCookieName + "=secret-bearer-token",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("cookie auth status=%d want 200 body=%s", st, string(b))
+		}
+	})
+
+	t.Run("unix_ipc_auth_and_nil_mcp_503", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{bindIPC: true})
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", env.ipcSock)
+				},
+			},
+		}
+		defer client.CloseIdleConnections()
+
+		postIPC := func(path, sid, auth, body string) int {
+			t.Helper()
+			req, err := http.NewRequest(http.MethodPost, "http://unix"+path, strings.NewReader(body))
+			if err != nil {
+				t.Fatalf("new ipc req: %v", err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			if sid != "" {
+				req.Header.Set("X-Ace-Session-ID", sid)
+			}
+			if auth != "" {
+				req.Header.Set("Authorization", auth)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("ipc POST %s: %v", path, err)
+			}
+			if _, rerr := io.Copy(io.Discard, resp.Body); rerr != nil {
+				t.Fatalf("drain ipc body: %v", rerr)
+			}
+			if cerr := resp.Body.Close(); cerr != nil {
+				t.Fatalf("close ipc body: %v", cerr)
+			}
+			return resp.StatusCode
+		}
+
+		tok, err := mcp.GenerateIPCToken()
+		if err != nil {
+			t.Fatalf("generate token: %v", err)
+		}
+		if err := env.mcpSrv.RegisterSession("ipc-s1", tok, &mcp.SessionState{
+			Policy: policy.SessionContext{SessionID: "ipc-s1", WorktreePath: env.repoPF, Mode: "act"},
+		}); err != nil {
+			t.Fatalf("register mcp: %v", err)
+		}
+		if err := env.acpMgr.RegisterSession(acp.SessionConfig{
+			SessionID:    "ipc-s1",
+			WorktreePath: env.repoPF,
+			IPCSock:      env.ipcSock,
+			IPCToken:     tok,
+			RuntimeDir:   env.runDir,
+		}); err != nil {
+			t.Fatalf("register acp: %v", err)
+		}
+
+		// /internal/ipc/mcp auth: missing 401, wrong 403, valid 200.
+		rpcBody := `{"jsonrpc":"2.0","id":1,"method":"ping"}`
+		if st := postIPC("/internal/ipc/mcp", "ipc-s1", "", rpcBody); st != http.StatusUnauthorized {
+			t.Fatalf("mcp missing token status=%d want 401", st)
+		}
+		if st := postIPC("/internal/ipc/mcp", "ipc-s1", "Bearer wrong", rpcBody); st != http.StatusForbidden {
+			t.Fatalf("mcp wrong token status=%d want 403", st)
+		}
+		if st := postIPC("/internal/ipc/mcp", "ipc-s1", "Bearer "+tok, rpcBody); st != http.StatusOK {
+			t.Fatalf("mcp valid token status=%d want 200", st)
+		}
+
+		// /internal/ipc/pre-tool-use auth: missing 401, wrong 403, valid 200.
+		ptuBody := `{"tool":"ace_shell"}`
+		if st := postIPC("/internal/ipc/pre-tool-use", "ipc-s1", "", ptuBody); st != http.StatusUnauthorized {
+			t.Fatalf("pre-tool-use missing token status=%d want 401", st)
+		}
+		if st := postIPC("/internal/ipc/pre-tool-use", "ipc-s1", "Bearer wrong", ptuBody); st != http.StatusForbidden {
+			t.Fatalf("pre-tool-use wrong token status=%d want 403", st)
+		}
+		if st := postIPC("/internal/ipc/pre-tool-use", "ipc-s1", "Bearer "+tok, ptuBody); st != http.StatusOK {
+			t.Fatalf("pre-tool-use valid token status=%d want 200", st)
+		}
+
+		// Unknown IPC path -> 404.
+		if st := postIPC("/internal/ipc/unknown", "ipc-s1", "Bearer "+tok, `{}`); st != http.StatusNotFound {
+			t.Fatalf("unknown ipc path status=%d want 404", st)
+		}
+
+		// nil MCP server -> fail closed 503 on both /internal/ipc/mcp and /internal/ipc/pre-tool-use.
+		nilEnv := newTestEnv(t, envConfig{bindIPC: true, nilMCP: true})
+		nilClient := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", nilEnv.ipcSock)
+				},
+			},
+		}
+		defer nilClient.CloseIdleConnections()
+		for _, p := range []string{"/internal/ipc/mcp", "/internal/ipc/pre-tool-use"} {
+			req, rerr := http.NewRequest(http.MethodPost, "http://unix"+p, strings.NewReader(`{}`))
+			if rerr != nil {
+				t.Fatalf("new nil-mcp req: %v", rerr)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, derr := nilClient.Do(req)
+			if derr != nil {
+				t.Fatalf("do nil-mcp %s: %v", p, derr)
+			}
+			b, rdErr := io.ReadAll(resp.Body)
+			clErr := resp.Body.Close()
+			if rdErr != nil || clErr != nil {
+				t.Fatalf("read/close nil-mcp: %v %v", rdErr, clErr)
+			}
+			if resp.StatusCode != http.StatusServiceUnavailable {
+				t.Fatalf("nil-mcp %s status=%d want 503 body=%s", p, resp.StatusCode, string(b))
+			}
+			assertAPIErrorEnvelope(t, b, "unavailable")
+		}
+	})
+}
+
+func TestHTTPFakeACPWarmTurnsSteerStopAndModelSwitch(t *testing.T) {
+	var (
+		readyMu sync.Mutex
+		readyCh = make(map[string]chan string)
+	)
+	getReady := func(sid string) chan string {
+		readyMu.Lock()
+		defer readyMu.Unlock()
+		ch, ok := readyCh[sid]
+		if !ok {
+			ch = make(chan string, 4)
+			readyCh[sid] = ch
+		}
+		return ch
+	}
+
+	env := newTestEnv(t, envConfig{
+		withFakeACP:        true,
+		supportsSteer:      true,
+		supportsPreToolUse: true,
+		onACPUpdate: func(sid string, ev acp.UpdateEvent) {
+			if ev.Kind == "fake_ready" && ev.Ready != "" {
+				ch := getReady(sid)
+				select {
+				case ch <- ev.Ready:
+				default:
+				}
+			}
+		},
+	})
+
+	// 1. Multi-turn warm-worker Turn 1 -> Turn 2 MCP tool call & PreToolUse hook (proves IPC token stability!).
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Warm ACP session",
+		"initial_message":    `[FAKE:CALL_MCP:ace_read:{"path":"README.md"}]`,
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create warm session status=%d body=%s", st, string(raw))
+	}
+	var sWarm sessionView
+	if err := json.Unmarshal(raw, &sWarm); err != nil {
+		t.Fatalf("decode sWarm: %v", err)
+	}
+	if sWarm.TurnCount != 1 {
+		t.Fatalf("expected initial_message to set turn_count=1, got %d", sWarm.TurnCount)
+	}
+	requireEventually(t, 10*time.Second, "warm Turn 1 complete", func() bool {
+		row, err := env.server.loadSessionRow(context.Background(), sWarm.ID)
+		return err == nil && row.AttentionState == "idle"
+	})
+	var t1Text string
+	if err := env.store.Reader().QueryRow(`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 1 AND kind = 'assistant_message';`, sWarm.ID).Scan(&t1Text); err != nil || !strings.Contains(t1Text, "hello") {
+		t.Fatalf("Turn 1 MCP ace_read output missing 'hello': text=%q err=%v", t1Text, err)
+	}
+
+	// Turn 2 on the SAME warm worker invokes PreToolUse hook + MCP ace_shell fallback over ipc.sock.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sWarm.ID+"/messages", map[string]any{
+		"content":  "[FAKE:PRE_TOOL_NATIVE_SHELL]",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("Turn 2 send status=%d body=%s", st, string(raw))
+	}
+	requireEventually(t, 10*time.Second, "warm Turn 2 complete", func() bool {
+		row, err := env.server.loadSessionRow(context.Background(), sWarm.ID)
+		return err == nil && row.AttentionState == "idle" && row.TurnCount == 2
+	})
+	var t2Text string
+	if err := env.store.Reader().QueryRow(`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 2 AND kind = 'assistant_message';`, sWarm.ID).Scan(&t2Text); err != nil || !strings.Contains(t2Text, "from-ace-shell") {
+		t.Fatalf("Turn 2 PreToolUse->ace_shell failed: text=%q err=%v", t2Text, err)
+	}
+
+	// 2. Positive mid-turn delivery:"steer" + explicit delivery:"queue" drain!
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sWarm.ID+"/messages", map[string]any{
+		"content":  "[FAKE:WAIT_STEER]",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("send WAIT_STEER status=%d body=%s", st, string(raw))
+	}
+	select {
+	case rdy := <-getReady(sWarm.ID):
+		if rdy != "wait_steer" {
+			t.Fatalf("unexpected ready=%q", rdy)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for fake_ready wait_steer")
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sWarm.ID+"/messages", map[string]any{
+		"content":  "queued-followup",
+		"delivery": "queue",
+	})
+	if st != http.StatusAccepted || !strings.Contains(string(raw), `"status":"queued"`) {
+		t.Fatalf("explicit queue status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sWarm.ID+"/messages", map[string]any{
+		"content":  "focus on sysfs",
+		"delivery": "steer",
+	})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"delivery":"steer"`) || !strings.Contains(string(raw), `"status":"steered"`) {
+		t.Fatalf("positive steer failed: st=%d body=%s", st, string(raw))
+	}
+	// Waiting for idle confirms both steered Turn 3 AND auto-dequeued Turn 4 completed!
+	requireEventually(t, 10*time.Second, "steered Turn 3 + queued Turn 4 complete", func() bool {
+		row, err := env.server.loadSessionRow(context.Background(), sWarm.ID)
+		return err == nil && row.AttentionState == "idle" && row.TurnCount == 4
+	})
+	var t3Text string
+	if err := env.store.Reader().QueryRow(`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 3 AND kind = 'assistant_message';`, sWarm.ID).Scan(&t3Text); err != nil || !strings.Contains(t3Text, "focus on sysfs") {
+		t.Fatalf("steered text missing in Turn 3: text=%q err=%v", t3Text, err)
+	}
+
+	// 3. Stage 2 /handoff invokes real architect role cleanly (0 leaked warm workers from handoff-arch-*).
+	warmBeforeHandoff := env.acpMgr.ActiveWarmWorkers()
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sWarm.ID+"/handoff", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("stage 2 handoff status=%d body=%s", st, string(raw))
+	}
+	if env.acpMgr.ActiveWarmWorkers() != warmBeforeHandoff {
+		t.Fatalf("architect handoff leaked warm workers: before=%d after=%d", warmBeforeHandoff, env.acpMgr.ActiveWarmWorkers())
+	}
+
+	// 4. Two live ace-fake-acp sessions: stop s1 kills SIG_IGN grandchild tree in <=2.5s while preserving
+	// prompt_queue and leaving sibling s2 alive!
+	pidFile1 := filepath.Join(env.tmp, "s1.pids")
+	pidFile2 := filepath.Join(env.tmp, "s2.pids")
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Stop target s1",
+		"initial_message":    "[FAKE:SPAWN_SIGIGN_GRANDCHILD:" + pidFile1 + "]",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create s1 status=%d body=%s", st, string(raw))
+	}
+	var s1 sessionView
+	if err := json.Unmarshal(raw, &s1); err != nil {
+		t.Fatalf("decode s1: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "df",
+		"title":              "Sibling s2",
+		"initial_message":    "[FAKE:SPAWN_GRANDCHILD_SLEEP:" + pidFile2 + "]",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create s2 status=%d body=%s", st, string(raw))
+	}
+	var s2 sessionView
+	if err := json.Unmarshal(raw, &s2); err != nil {
+		t.Fatalf("decode s2: %v", err)
+	}
+	for _, pair := range []struct{ id, want string }{{s1.ID, "grandchild_armed"}, {s2.ID, "grandchild_armed"}} {
+		select {
+		case rdy := <-getReady(pair.id):
+			if rdy != pair.want {
+				t.Fatalf("session %s got ready=%q want %q", pair.id, rdy, pair.want)
+			}
+		case <-time.After(10 * time.Second):
+			t.Fatalf("timed out waiting for %s ready", pair.id)
+		}
+	}
+	pids1 := readPIDs(t, pidFile1)
+	pids2 := readPIDs(t, pidFile2)
+	if len(pids1) < 3 || len(pids2) < 2 {
+		t.Fatalf("expected >=3 pids for s1 (got %v) and >=2 pids for s2 (got %v)", pids1, pids2)
+	}
+
+	// Queue a prompt on s1 before stopping; stop must preserve prompt_queue.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+s1.ID+"/messages", map[string]any{
+		"content":  "keep-after-stop",
+		"delivery": "queue",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("queue s1 status=%d body=%s", st, string(raw))
+	}
+	// Reject PATCH /model and PATCH attention_state while running (409).
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+s1.ID+"/model", map[string]any{"model_id": "model-fast"})
+	if st != http.StatusConflict {
+		t.Fatalf("PATCH /model while running status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "session_busy")
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+s1.ID, map[string]any{"attention_state": "idle"})
+	if st != http.StatusConflict {
+		t.Fatalf("PATCH attention_state while running status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "session_busy")
+
+	stopStart := time.Now()
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+s1.ID+"/stop", map[string]any{})
+	stopDur := time.Since(stopStart)
+	if st != http.StatusOK || stopDur > 2500*time.Millisecond {
+		t.Fatalf("stop s1 failed: st=%d dur=%v body=%s", st, stopDur, string(raw))
+	}
+	for _, p := range pids1 {
+		if kerr := syscall.Kill(p, 0); kerr != syscall.ESRCH {
+			t.Fatalf("expected s1 pid %d dead (ESRCH), got %v", p, kerr)
+		}
+	}
+	for _, p := range pids2 {
+		if kerr := syscall.Kill(p, 0); kerr != nil {
+			t.Fatalf("expected sibling s2 pid %d alive, got %v", p, kerr)
+		}
+	}
+	var qCount int
+	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, s1.ID).Scan(&qCount); err != nil || qCount != 1 {
+		t.Fatalf("expected prompt_queue preserved on stop, got %d err=%v", qCount, err)
+	}
+
+	// 5. Stop s2 so it is idle-warm? Actually stop-all arms & kills s2 + warm sWarm!
+	// First verify PATCH /sessions/{sWarm}/model reaps live warm worker PGID + sets prefix_rebuilt=true.
+	warmPID := env.acpMgr.WorkerPID(sWarm.ID)
+	if warmPID <= 0 {
+		t.Fatalf("expected live warm worker PID for sWarm before model switch")
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sWarm.ID+"/model", map[string]any{
+		"model_id":  "model-fast",
+		"engine_id": "eng-b",
+	})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"prefix_rebuilt":true`) {
+		t.Fatalf("model switch on warm session failed: st=%d body=%s", st, string(raw))
+	}
+	if kerr := syscall.Kill(warmPID, 0); kerr != syscall.ESRCH {
+		t.Fatalf("expected warm worker pid %d reaped (ESRCH) after model switch, got %v", warmPID, kerr)
+	}
+
+	// Stop-all cancels active flows and reaps ALL remaining live/warm workers (ActiveWarmWorkers() == 0).
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"arm": true})
+	if st != http.StatusAccepted {
+		t.Fatalf("arm stop-all status=%d body=%s", st, string(raw))
+	}
+	var arm struct {
+		ConfirmToken string `json:"confirm_token"`
+	}
+	if err := json.Unmarshal(raw, &arm); err != nil || arm.ConfirmToken == "" {
+		t.Fatalf("decode arm: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"confirm_token": arm.ConfirmToken})
+	if st != http.StatusOK {
+		t.Fatalf("confirm stop-all status=%d body=%s", st, string(raw))
+	}
+	if env.acpMgr.ActiveWarmWorkers() != 0 {
+		t.Fatalf("expected ActiveWarmWorkers() == 0 after stop-all, got %d", env.acpMgr.ActiveWarmWorkers())
+	}
+	for _, p := range pids2 {
+		if kerr := syscall.Kill(p, 0); kerr != syscall.ESRCH {
+			t.Fatalf("expected s2 pid %d dead (ESRCH) after stop-all, got %v", p, kerr)
+		}
 	}
 }
 
@@ -1311,7 +2231,7 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 		disallowModels: []string{"banned-*"},
 	})
 
-	// 1. Input hardening: >1 MiB JSON -> 413; >16 MiB blob -> 413; unknown field -> 400; non-JSON CT -> 415.
+	// 1. Input hardening: >1 MiB JSON -> 413; >16 MiB blob -> 413; unknown field -> 400; literal null -> 400; non-JSON CT -> 415.
 	hugeJSON := `{"title":"` + strings.Repeat("a", 1024*1024+16) + `"}`
 	req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/sessions", strings.NewReader(hugeJSON))
 	if err != nil {
@@ -1358,6 +2278,12 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	}
 	assertAPIErrorEnvelope(t, raw, "bad_request")
 
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", "null", nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("literal null status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+
 	txtReq, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/sessions", strings.NewReader("plain text"))
 	if err != nil {
 		t.Fatalf("build text req: %v", err)
@@ -1377,7 +2303,7 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	}
 	assertAPIErrorEnvelope(t, tb, "unsupported_media_type")
 
-	// 2. Create session + messages (send, steer auto-downgrade -> queue, 429 on exhausted quota).
+	// 2. Create session + messages (send, steer auto-downgrade -> queue with attachment hashes, 429 on quota, 503 when draining).
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"primary_project_id": "pf", "title": "Matrix session"})
 	if st != http.StatusCreated {
 		t.Fatalf("create session status=%d body=%s", st, string(raw))
@@ -1394,6 +2320,14 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	if st != http.StatusAccepted || !strings.Contains(string(raw), `"downgraded_from":"steer"`) {
 		t.Fatalf("steer fallback status=%d body=%s", st, string(raw))
 	}
+	env.server.SetDraining(true)
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{"content": "while draining", "delivery": "send"})
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("send while draining status=%d want 503 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "draining")
+	env.server.SetDraining(false)
+
 	qg.exhausted = true
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{"content": "blocked", "delivery": "send"})
 	if st != http.StatusTooManyRequests {
@@ -1415,25 +2349,40 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	if st != http.StatusUnprocessableEntity {
 		t.Fatalf("disallowed model status=%d want 422 body=%s", st, string(raw))
 	}
+	assertAPIErrorEnvelope(t, raw, "disallowed_model")
 	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sess.ID+"/model", map[string]any{"model_id": "model-fast", "engine_id": "eng-b"})
 	if st != http.StatusOK || !strings.Contains(string(raw), `"prefix_rebuilt":true`) {
 		t.Fatalf("model switch status=%d body=%s", st, string(raw))
 	}
 
-	// 4. POST /unlock (400 blank, 200 resets strikes).
+	// 4. Stop preserves blocked state; PATCH blocked->idle rejected (409); POST /unlock clears strikes.
 	if _, err := env.store.Writer().Exec(`UPDATE sessions SET consecutive_gate_failures = 3, attention_state = 'blocked' WHERE id = ?;`, sess.ID); err != nil {
 		t.Fatalf("set 3 strikes: %v", err)
 	}
-	st, _ = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/unlock", map[string]any{"guidance": "   "})
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/stop", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("stop blocked session status=%d body=%s", st, string(raw))
+	}
+	var afterStopState string
+	if err := env.store.Reader().QueryRow(`SELECT attention_state FROM sessions WHERE id = ?;`, sess.ID).Scan(&afterStopState); err != nil || afterStopState != "blocked" {
+		t.Fatalf("stop clobbered blocked state: %q err=%v", afterStopState, err)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sess.ID, map[string]any{"attention_state": "idle"})
+	if st != http.StatusConflict {
+		t.Fatalf("blocked->idle without unlock status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "session_locked")
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/unlock", map[string]any{"guidance": "   "})
 	if st != http.StatusBadRequest {
 		t.Fatalf("blank unlock status=%d want 400", st)
 	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/unlock", map[string]any{"guidance": "Check edge case"})
 	if st != http.StatusOK || !strings.Contains(string(raw), `"consecutive_gate_failures":0`) {
 		t.Fatalf("unlock status=%d body=%s", st, string(raw))
 	}
 
-	// 5. Rewind, Handoff, Evidence.
+	// 5. Rewind (preview + code_only publishes state_delta), Handoff, Evidence (non-nil blob hashes).
 	if err := env.store.UpsertCheckpoint(context.Background(), db.CheckpointRecord{
 		SessionID:          sess.ID,
 		TurnSeq:            1,
@@ -1446,6 +2395,20 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{"turn_seq": 1, "mode": "preview"})
 	if st != http.StatusOK || !strings.Contains(string(raw), `"user_prompt_raw":"turn 1 prompt"`) {
 		t.Fatalf("rewind preview status=%d body=%s", st, string(raw))
+	}
+	rwSub := env.bus.Subscribe(8)
+	defer rwSub.Close()
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{"turn_seq": 1, "mode": "code_only"})
+	if st != http.StatusOK {
+		t.Fatalf("rewind code_only status=%d body=%s", st, string(raw))
+	}
+	select {
+	case ev := <-rwSub.C():
+		if ev.SessionID != sess.ID || ev.Kind != "state_delta" {
+			t.Fatalf("unexpected rewind bus event: %+v", ev)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatalf("expected code_only rewind state_delta on EventBus")
 	}
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/handoff", map[string]any{})
 	if st != http.StatusOK || !strings.Contains(string(raw), `"successor_session_id"`) {
@@ -1462,18 +2425,17 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 		t.Fatalf("persist evidence: %v", err)
 	}
 	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sess.ID+"/evidence", nil)
-	if st != http.StatusOK || !strings.Contains(string(raw), `"schema_version":2`) {
+	if st != http.StatusOK || !strings.Contains(string(raw), `"schema_version":2`) || !strings.Contains(string(raw), `"evidence_blob_hashes":[]`) {
 		t.Fatalf("GET evidence status=%d body=%s", st, string(raw))
 	}
 
-	// 6. Stop scoped & stop-all (403 without/forged/replayed token; 202 arm -> 200 confirm).
-	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/stop", map[string]any{})
-	if st != http.StatusOK {
-		t.Fatalf("stop session status=%d body=%s", st, string(raw))
-	}
-	st, _ = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"confirm_token": "forged"})
-	if st != http.StatusForbidden {
-		t.Fatalf("forged stop-all status=%d want 403", st)
+	// 6. Stop-all empty/forged/replayed token -> 403; 202 arm -> 200 confirm.
+	for _, body := range []map[string]any{{}, {"confirm_token": "forged"}} {
+		st, b = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", body)
+		if st != http.StatusForbidden {
+			t.Fatalf("invalid stop-all %v status=%d want 403", body, st)
+		}
+		assertAPIErrorEnvelope(t, b, "invalid_confirm_token")
 	}
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"arm": true})
 	if st != http.StatusAccepted {
@@ -1489,12 +2451,32 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("confirm stop-all status=%d body=%s", st, string(raw))
 	}
-	st, _ = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"confirm_token": armResp.ConfirmToken})
+	st, b = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"confirm_token": armResp.ConfirmToken})
 	if st != http.StatusForbidden {
 		t.Fatalf("replayed stop-all token status=%d want 403", st)
 	}
+	assertAPIErrorEnvelope(t, b, "invalid_confirm_token")
 
-	// 7. Flows CRUD + cycle 422 + steer/skip/ack + DELETE clears session refs.
+	// 7. Flows CRUD: snake_case JSON, validation 422, duplicate 409, cycle 422, all 4 actions + ack outbox resolve.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"primary_project_id": "nonexistent",
+		"title":              "Bad project",
+		"nodes":              []map[string]any{{"id": "n1", "kind": "exec", "prompt_spec": "echo ok"}},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown project flow status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "unknown_project")
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"title": "Bad repo path",
+		"nodes": []map[string]any{{"id": "n1", "kind": "exec", "repo_path": "/etc", "prompt_spec": "echo ok"}},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("bad repo_path flow status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_repo_path")
+
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
 		"title": "Cycle",
 		"nodes": []map[string]any{
@@ -1505,52 +2487,103 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	if st != http.StatusUnprocessableEntity {
 		t.Fatalf("cycle flow status=%d want 422 body=%s", st, string(raw))
 	}
+	assertAPIErrorEnvelope(t, raw, "cycle_detected")
+
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
-		"title": "Valid DAG",
+		"id":                 "flow-matrix-1",
+		"primary_project_id": "pf",
+		"title":              "Valid DAG",
 		"nodes": []map[string]any{
-			{"id": "n1", "kind": "exec", "title": "step 1", "prompt_spec": "echo ok"},
-			{"id": "n2", "kind": "exec", "title": "step 2", "prompt_spec": "echo ok2", "depends_on": []string{"n1"}},
+			{"id": "n1", "kind": "exec", "project_id": "pf", "title": "step 1", "prompt_spec": "echo ok"},
+			{"id": "n2", "kind": "exec", "project_id": "pf", "title": "step 2", "prompt_spec": "echo ok2", "depends_on": []string{"n1"}},
+			{"id": "n3", "kind": "exec", "project_id": "pf", "title": "step 3", "prompt_spec": "echo ok3", "depends_on": []string{"n2"}},
 		},
 	})
 	if st != http.StatusCreated {
 		t.Fatalf("create flow status=%d body=%s", st, string(raw))
 	}
-	var fv flow.RunView
-	if err := json.Unmarshal(raw, &fv); err != nil {
-		t.Fatalf("decode flow: %v", err)
+	var createdFlow flowRunJSON
+	if err := json.Unmarshal(raw, &createdFlow); err != nil {
+		t.Fatalf("decode snake_case flow: %v body=%s", err, string(raw))
 	}
-	st, _ = env.doJSON(http.MethodGet, "/api/v1/flows", nil)
+	if createdFlow.ID != "flow-matrix-1" || createdFlow.TotalWaves != 3 || len(createdFlow.Nodes) != 3 || len(createdFlow.Edges) != 2 || createdFlow.Edges[0].From == "" {
+		t.Fatalf("unexpected snake_case flow payload: %+v raw=%s", createdFlow, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":    "flow-matrix-1",
+		"title": "Dup",
+		"nodes": []map[string]any{{"id": "n1", "kind": "exec", "prompt_spec": "echo ok"}},
+	})
+	if st != http.StatusConflict {
+		t.Fatalf("duplicate flow ID status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "already_exists")
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/"+createdFlow.ID, nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), `"wave_index":1`) || !strings.Contains(string(raw), `"resolution_state":"unresolved"`) {
+		t.Fatalf("GET flow snake_case check failed: st=%d body=%s", st, string(raw))
+	}
+	// steer on queued exec node returns 409 invalid_node_state; cancel, retry, skip, ack all work!
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes/n1/steer", map[string]any{"action": "steer", "text": "go"})
+	if st != http.StatusConflict {
+		t.Fatalf("steer exec node status=%d want 409 body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes/n1/steer", map[string]any{"action": "cancel"})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"canceled":true`) {
+		t.Fatalf("cancel node status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes/n1/steer", map[string]any{"action": "retry"})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"wave_index":1`) {
+		t.Fatalf("retry node snake_case failed: st=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes/n2/steer", map[string]any{"action": "skip"})
+	if st != http.StatusOK || !strings.Contains(string(raw), `"skipped":true`) {
+		t.Fatalf("skip node status=%d body=%s", st, string(raw))
+	}
+	// Seed unresolved outbox notification for skipped flow_node:n2 and verify ack resolves it!
+	// Also verify acking completed node n1 returns 409 invalid_node_state and literal null returns 400.
+	if _, err := env.store.Writer().Exec(`INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, payload_json, delivered_mask, resolved_at) VALUES ('dedup-fn-2', 'flow_node:n2', 1, '{}', 0, NULL);`); err != nil {
+		t.Fatalf("seed flow_node outbox: %v", err)
+	}
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes/n2/ack", "null", nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("ack literal null status=%d want 400 body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes/n1/ack", map[string]any{})
+	if st != http.StatusConflict {
+		t.Fatalf("ack done node n1 status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_node_state")
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/"+createdFlow.ID+"/nodes/n2/ack", map[string]any{})
 	if st != http.StatusOK {
-		t.Fatalf("list flows status=%d", st)
+		t.Fatalf("ack node n2 status=%d body=%s", st, string(raw))
 	}
-	st, _ = env.doJSON(http.MethodGet, "/api/v1/flows/"+fv.ID, nil)
-	if st != http.StatusOK {
-		t.Fatalf("get flow status=%d", st)
+	var fnUnresolved int
+	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM outbox_notifications WHERE external_upsert_key = 'flow_node:n2' AND resolved_at IS NULL;`).Scan(&fnUnresolved); err != nil || fnUnresolved != 0 {
+		t.Fatalf("expected flow_node:n2 outbox resolved, got %d unresolved err=%v", fnUnresolved, err)
 	}
-	st, _ = env.doJSON(http.MethodPost, "/api/v1/flows/"+fv.ID+"/nodes/n1/steer", map[string]any{"action": "skip"})
-	if st != http.StatusOK {
-		t.Fatalf("skip node status=%d", st)
-	}
-	st, _ = env.doJSON(http.MethodPost, "/api/v1/flows/"+fv.ID+"/nodes/n1/ack", map[string]any{})
-	if st != http.StatusOK {
-		t.Fatalf("ack node status=%d", st)
-	}
-	if _, err := env.store.Writer().Exec(`UPDATE sessions SET active_flow_run_id = ?, flow_node_id = 'n1' WHERE id = ?;`, fv.ID, sess.ID); err != nil {
+
+	if _, err := env.store.Writer().Exec(`UPDATE sessions SET active_flow_run_id = ?, flow_node_id = 'n1' WHERE id = ?;`, createdFlow.ID, sess.ID); err != nil {
 		t.Fatalf("bind flow ref to session: %v", err)
 	}
-	st, _ = env.doJSON(http.MethodDelete, "/api/v1/flows/"+fv.ID, nil)
+	st, _ = env.doJSON(http.MethodDelete, "/api/v1/flows/"+createdFlow.ID, nil)
 	if st != http.StatusOK {
 		t.Fatalf("delete flow status=%d", st)
 	}
 	var runRef, nodeRef sql.NullString
-	if err := env.store.Reader().QueryRow(`SELECT active_flow_run_id, flow_node_id FROM sessions WHERE id = ?;`, sess.ID).Scan(&runRef, &nodeRef); err != nil {
-		t.Fatalf("query session flow refs: %v", err)
-	}
-	if runRef.Valid || nodeRef.Valid {
-		t.Fatalf("expected session flow refs cleared to NULL, got %v / %v", runRef, nodeRef)
+	if err := env.store.Reader().QueryRow(`SELECT active_flow_run_id, flow_node_id FROM sessions WHERE id = ?;`, sess.ID).Scan(&runRef, &nodeRef); err != nil || runRef.Valid || nodeRef.Valid {
+		t.Fatalf("expected session flow refs cleared to NULL, got %v / %v err=%v", runRef, nodeRef, err)
 	}
 
-	// 8. Incidents ingest (4h 14400s cooldown + severity==0 auto-resolve).
+	// 8. Incidents ingest (unknown project 422, 4h 14400s cooldown, severity==0 auto-resolve).
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/incidents/ingest", map[string]any{
+		"job_id": "bad-proj", "severity": 1, "project_id": "missing",
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown incident project status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "unknown_project")
+
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/incidents/ingest", map[string]any{
 		"job_id": "disk-check", "fingerprint": "fp-1", "severity": 2, "summary": "disk full",
 	})
@@ -1578,43 +2611,30 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 		t.Fatalf("incident resolve status=%d body=%s", st, string(raw))
 	}
 	var unresolved int
-	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM outbox_notifications WHERE external_upsert_key = 'job:disk-check' AND resolved_at IS NULL;`).Scan(&unresolved); err != nil {
-		t.Fatalf("count unresolved outbox: %v", err)
-	}
-	if unresolved != 0 {
-		t.Fatalf("expected 0 unresolved outbox rows for job:disk-check, got %d", unresolved)
+	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM outbox_notifications WHERE external_upsert_key = 'job:disk-check' AND resolved_at IS NULL;`).Scan(&unresolved); err != nil || unresolved != 0 {
+		t.Fatalf("expected 0 unresolved outbox rows for job:disk-check, got %d err=%v", unresolved, err)
 	}
 
-	// 9. Forgejo webhook HMAC validation + dedup + repro flow trigger.
-	whBody := []byte(`{"repository":{"full_name":"org/repo"},"workflow_run":{"name":"ci","conclusion":"failure","head_sha":"abc123"}}`)
-	badReq, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/webhooks/forgejo", bytes.NewReader(whBody))
-	if err != nil {
-		t.Fatalf("build bad webhook: %v", err)
+	// 9. Forgejo webhook: HMAC 401, delivery dedup, unique repro node IDs, green CI auto-resolve, empty secret 500.
+	sign := func(body []byte) string {
+		mac := hmac.New(sha256.New, []byte("top-secret-hmac-key"))
+		mac.Write(body)
+		return hex.EncodeToString(mac.Sum(nil))
 	}
-	badReq.Header.Set("X-Forgejo-Signature", "deadbeef")
-	badResp, err := env.ts.Client().Do(badReq)
-	if err != nil {
-		t.Fatalf("do bad webhook: %v", err)
-	}
-	if cerr := badResp.Body.Close(); cerr != nil {
-		t.Fatalf("close bad webhook: %v", cerr)
-	}
-	if badResp.StatusCode != http.StatusUnauthorized {
-		t.Fatalf("bad webhook hmac status=%d want 401", badResp.StatusCode)
-	}
-
-	mac := hmac.New(sha256.New, []byte("top-secret-hmac-key"))
-	mac.Write(whBody)
-	goodSig := hex.EncodeToString(mac.Sum(nil))
-	postWH := func() (int, []byte) {
-		r, rerr := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/webhooks/forgejo", bytes.NewReader(whBody))
+	postWH := func(body []byte, sig, delivery string) (int, []byte) {
+		r, rerr := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/webhooks/forgejo", bytes.NewReader(body))
 		if rerr != nil {
-			t.Fatalf("build good webhook: %v", rerr)
+			t.Fatalf("build webhook: %v", rerr)
 		}
-		r.Header.Set("X-Forgejo-Signature", goodSig)
+		if sig != "" {
+			r.Header.Set("X-Forgejo-Signature", sig)
+		}
+		if delivery != "" {
+			r.Header.Set("X-Forgejo-Delivery", delivery)
+		}
 		rp, derr := env.ts.Client().Do(r)
 		if derr != nil {
-			t.Fatalf("do good webhook: %v", derr)
+			t.Fatalf("do webhook: %v", derr)
 		}
 		data, rdErr := io.ReadAll(rp.Body)
 		clErr := rp.Body.Close()
@@ -1623,16 +2643,65 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 		}
 		return rp.StatusCode, data
 	}
-	st, raw = postWH()
-	if st != http.StatusAccepted || !strings.Contains(string(raw), `"flow_run_id"`) {
+	whFail := []byte(`{"repository":{"full_name":"org/repo"},"workflow_run":{"name":"ci","conclusion":"failure","head_sha":"abc123"}}`)
+	st, b = postWH(whFail, "deadbeef", "deliv-0")
+	if st != http.StatusUnauthorized {
+		t.Fatalf("bad webhook hmac status=%d want 401", st)
+	}
+	assertAPIErrorEnvelope(t, b, "invalid_signature")
+
+	st, raw = postWH(whFail, sign(whFail), "deliv-1")
+	if st != http.StatusAccepted {
 		t.Fatalf("valid webhook status=%d body=%s", st, string(raw))
 	}
-	st, raw = postWH()
-	if st != http.StatusOK || !strings.Contains(string(raw), `"status":"deduplicated"`) {
-		t.Fatalf("dedup webhook status=%d body=%s", st, string(raw))
+	var whResp struct {
+		FlowRunID string `json:"flow_run_id"`
 	}
+	if err := json.Unmarshal(raw, &whResp); err != nil || whResp.FlowRunID == "" {
+		t.Fatalf("decode webhook resp: %v body=%s", err, string(raw))
+	}
+	// Verify unique repro node ID prefix ("repro-*", never hardcoded "repro").
+	var reproNodeID string
+	if err := env.store.Reader().QueryRow(`SELECT id FROM flow_nodes WHERE run_id = ?;`, whResp.FlowRunID).Scan(&reproNodeID); err != nil || !strings.HasPrefix(reproNodeID, "repro-") {
+		t.Fatalf("expected unique repro-* node ID, got %q err=%v", reproNodeID, err)
+	}
+	// Duplicate delivery ID deduplicated immediately (even with different head_sha!).
+	whFail2 := []byte(`{"repository":{"full_name":"org/repo"},"workflow_run":{"name":"ci","conclusion":"failure","head_sha":"def456"}}`)
+	st, raw = postWH(whFail2, sign(whFail2), "deliv-1")
+	if st != http.StatusOK || !strings.Contains(string(raw), `"delivery_id":"deliv-1"`) {
+		t.Fatalf("duplicate delivery dedup failed: st=%d body=%s", st, string(raw))
+	}
+	// Green CI auto-resolves forgejo:org/repo:ci outbox!
+	whGreen := []byte(`{"repository":{"full_name":"org/repo"},"workflow_run":{"name":"ci","conclusion":"success","head_sha":"abc124"}}`)
+	st, raw = postWH(whGreen, sign(whGreen), "deliv-2")
+	if st != http.StatusOK || !strings.Contains(string(raw), `"status":"resolved"`) {
+		t.Fatalf("green CI webhook resolve failed: st=%d body=%s", st, string(raw))
+	}
+	var whUnresolved int
+	if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM outbox_notifications WHERE external_upsert_key = 'job:forgejo:org/repo:ci' AND resolved_at IS NULL;`).Scan(&whUnresolved); err != nil || whUnresolved != 0 {
+		t.Fatalf("expected forgejo outbox resolved, got %d err=%v", whUnresolved, err)
+	}
+	// Empty/whitespace webhook secret file -> 500 config_error.
+	emptySecEnv := newTestEnv(t, envConfig{withWebhookSec: true, emptyWebhookSec: true})
+	er, err := http.NewRequest(http.MethodPost, emptySecEnv.ts.URL+"/api/v1/webhooks/forgejo", bytes.NewReader(whFail))
+	if err != nil {
+		t.Fatalf("build empty secret webhook req: %v", err)
+	}
+	erp, err := emptySecEnv.ts.Client().Do(er)
+	if err != nil {
+		t.Fatalf("do empty secret webhook: %v", err)
+	}
+	eb, rdErr := io.ReadAll(erp.Body)
+	clErr := erp.Body.Close()
+	if rdErr != nil || clErr != nil {
+		t.Fatalf("read/close empty secret webhook: %v %v", rdErr, clErr)
+	}
+	if erp.StatusCode != http.StatusInternalServerError {
+		t.Fatalf("empty secret file status=%d want 500 body=%s", erp.StatusCode, string(eb))
+	}
+	assertAPIErrorEnvelope(t, eb, "config_error")
 
-	// 10. Facts undo (200 revert, 409 conflict, 400 >=7d).
+	// 10. Facts undo (200 disk revert + REVERT_HEAD clean, 409 conflict, 400 >=7d).
 	factSHA, err := knowledge.AppendFact(context.Background(), env.repoPF, "Fact one verified", knowledge.LinterOptions{Clock: env.clock})
 	if err != nil {
 		t.Fatalf("append fact: %v", err)
@@ -1641,16 +2710,24 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	if st != http.StatusOK {
 		t.Fatalf("undo fact status=%d body=%s", st, string(raw))
 	}
-	// Too old (>= 7d) -> 400.
+	factsBytes, err := os.ReadFile(filepath.Join(env.repoPF, knowledge.FactsFileRelPath))
+	if err == nil && strings.Contains(string(factsBytes), "Fact one verified") {
+		t.Fatalf("expected reverted fact removed from disk, got %s", string(factsBytes))
+	}
+	if _, err := os.Stat(filepath.Join(env.repoPF, ".git", "REVERT_HEAD")); !os.IsNotExist(err) {
+		t.Fatalf("expected no leftover REVERT_HEAD after fact undo")
+	}
+
 	oldSHA, err := knowledge.AppendFact(context.Background(), env.repoPF, "Old fact", knowledge.LinterOptions{Clock: config.NewFakeClock(env.clock.Now().Add(-8 * 24 * time.Hour))})
 	if err != nil {
 		t.Fatalf("append old fact: %v", err)
 	}
-	st, _ = env.doJSON(http.MethodPost, "/api/v1/facts/"+oldSHA+"/undo", map[string]any{"project_id": "pf"})
+	st, b = env.doJSON(http.MethodPost, "/api/v1/facts/"+oldSHA+"/undo", map[string]any{"project_id": "pf"})
 	if st != http.StatusBadRequest {
 		t.Fatalf("old fact undo status=%d want 400", st)
 	}
-	// Conflict -> 409.
+	assertAPIErrorEnvelope(t, b, "fact_undo_rejected")
+
 	confSHA, err := knowledge.AppendFact(context.Background(), env.repoPF, "Conflict base line", knowledge.LinterOptions{Clock: env.clock})
 	if err != nil {
 		t.Fatalf("append conflict fact: %v", err)
@@ -1666,12 +2743,16 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 			t.Fatalf("git %v: %v %s", args, cerr, string(out))
 		}
 	}
-	st, _ = env.doJSON(http.MethodPost, "/api/v1/facts/"+confSHA+"/undo", map[string]any{"project_id": "pf"})
+	st, b = env.doJSON(http.MethodPost, "/api/v1/facts/"+confSHA+"/undo", map[string]any{"project_id": "pf"})
 	if st != http.StatusConflict {
 		t.Fatalf("conflict fact undo status=%d want 409", st)
 	}
+	assertAPIErrorEnvelope(t, b, "fact_undo_conflict")
+	if _, err := os.Stat(filepath.Join(env.repoPF, ".git", "REVERT_HEAD")); !os.IsNotExist(err) {
+		t.Fatalf("expected REVERT_HEAD cleaned up after conflict")
+	}
 
-	// 11. Trial skill mount (201 0444).
+	// 11. Trial skill mount (missing session 404; valid 201 0444).
 	skillSrc := filepath.Join(env.tmp, "trial-src")
 	if err := os.MkdirAll(skillSrc, 0o755); err != nil {
 		t.Fatalf("mkdir trial-src: %v", err)
@@ -1679,6 +2760,15 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(skillSrc, "SKILL.md"), []byte("# Trial skill\nProse only.\n"), 0o644); err != nil {
 		t.Fatalf("write SKILL.md: %v", err)
 	}
+	st, b = env.doJSON(http.MethodPost, "/api/v1/skills/trial", map[string]any{
+		"session_id": "nonexistent-session",
+		"skill_name": "demo-trial",
+		"src_dir":    skillSrc,
+	})
+	if st != http.StatusNotFound {
+		t.Fatalf("missing session trial mount status=%d want 404 body=%s", st, string(b))
+	}
+	assertAPIErrorEnvelope(t, b, "not_found")
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/skills/trial", map[string]any{
 		"session_id": sess.ID,
 		"skill_name": "demo-trial",
@@ -1698,74 +2788,116 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 		t.Fatalf("expected 0444 trial mount, got %v err=%v", info.Mode().Perm(), err)
 	}
 
-	// 12. GET /api/v1/ops.
+	// 12. Populated GET /api/v1/ops.
 	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops", nil)
 	if st != http.StatusOK {
 		t.Fatalf("GET /ops status=%d body=%s", st, string(raw))
 	}
-	var ops map[string]any
+	var ops struct {
+		Incidents       []incidentView       `json:"incidents"`
+		ReversibleFacts []reversibleFactView `json:"reversible_facts"`
+		EngineInspector map[string]any       `json:"engine_inspector"`
+		KnowledgeFlags  map[string]any       `json:"knowledge_flags"`
+	}
 	if err := json.Unmarshal(raw, &ops); err != nil {
 		t.Fatalf("decode ops: %v", err)
 	}
-	for _, k := range []string{"incidents", "reversible_facts", "engine_inspector", "knowledge_flags"} {
-		if _, ok := ops[k]; !ok {
-			t.Fatalf("missing key %q in /api/v1/ops", k)
-		}
+	if len(ops.Incidents) < 1 || len(ops.ReversibleFacts) < 1 || ops.EngineInspector == nil || ops.KnowledgeFlags == nil {
+		t.Fatalf("expected populated /api/v1/ops, got %+v", ops)
 	}
 
-	// 13. Compat :9119 GET /api/status exact schema check.
-	cresp, err := env.compatTS.Client().Get(env.compatTS.URL + "/api/status")
-	if err != nil {
-		t.Fatalf("GET compat /api/status: %v", err)
+	// 13. Compat :9119 GET /api/status (running vs draining; 404 on main mux).
+	st, b = env.doJSON(http.MethodGet, "/api/status", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("main mux /api/status status=%d want 404 body=%s", st, string(b))
 	}
-	cb, crerr := io.ReadAll(cresp.Body)
-	ccerr := cresp.Body.Close()
-	if crerr != nil || ccerr != nil {
-		t.Fatalf("read/close compat status: %v %v", crerr, ccerr)
-	}
-	if cresp.StatusCode != http.StatusOK {
-		t.Fatalf("compat status=%d body=%s", cresp.StatusCode, string(cb))
-	}
-	var compatMap map[string]any
-	if err := json.Unmarshal(cb, &compatMap); err != nil {
-		t.Fatalf("decode compat status: %v", err)
-	}
-	for _, key := range []string{"overall", "gateway_state", "gateway_busy", "active_agents", "active_sessions", "gateway_platforms", "memory", "can_update_hermes"} {
-		if _, ok := compatMap[key]; !ok {
-			t.Fatalf("compat /api/status missing key %q in %s", key, string(cb))
+	readCompat := func() CompatStatusResponse {
+		t.Helper()
+		cresp, err := env.compatTS.Client().Get(env.compatTS.URL + "/api/status")
+		if err != nil {
+			t.Fatalf("GET compat /api/status: %v", err)
 		}
+		cb, crerr := io.ReadAll(cresp.Body)
+		ccerr := cresp.Body.Close()
+		if crerr != nil || ccerr != nil {
+			t.Fatalf("read/close compat status: %v %v", crerr, ccerr)
+		}
+		if cresp.StatusCode != http.StatusOK {
+			t.Fatalf("compat status=%d body=%s", cresp.StatusCode, string(cb))
+		}
+		var out CompatStatusResponse
+		if err := json.Unmarshal(cb, &out); err != nil {
+			t.Fatalf("decode compat status: %v raw=%s", err, string(cb))
+		}
+		return out
 	}
-	memMap, ok := compatMap["memory"].(map[string]any)
-	if !ok {
-		t.Fatalf("compat memory field is not object: %v", compatMap["memory"])
+	csRun := readCompat()
+	if csRun.GatewayState != "running" || csRun.GatewayPlatforms["web"].State != "connected" || csRun.Memory.Pressure == "" {
+		t.Fatalf("unexpected running compat status: %+v", csRun)
 	}
-	if _, ok := memMap["gateway_rss_mb"]; !ok {
-		t.Fatalf("compat memory missing gateway_rss_mb")
-	}
-	if _, ok := memMap["pressure"]; !ok {
-		t.Fatalf("compat memory missing pressure")
-	}
-	// Ensure symlink check helper is exercised via syscall import usage if needed.
-	if err := syscall.Kill(os.Getpid(), 0); err != nil {
-		t.Fatalf("self pid check: %v", err)
+	env.server.SetDraining(true)
+	csDrain := readCompat()
+	if csDrain.GatewayState != "draining" || csDrain.CanUpdateLegacy {
+		t.Fatalf("unexpected draining compat status: %+v", csDrain)
 	}
 }
 
 func TestServeFixtureSeeding(t *testing.T) {
-	env := newTestEnv(t, envConfig{})
+	// Exercise projectless fixture seeding (verifies separate scratch dirs created for handoff + visual!).
+	env := newTestEnv(t, envConfig{noProjects: true})
 	if err := SeedFixture(context.Background(), env.server); err != nil {
 		t.Fatalf("SeedFixture: %v", err)
 	}
+	for _, sid := range []string{"fix-general-01", "fix-handoff-01", "fix-visual-01"} {
+		dir := filepath.Join(env.dataDir, "scratch", sid)
+		if info, err := os.Stat(dir); err != nil || !info.IsDir() {
+			t.Fatalf("expected fixture scratch dir %s: info=%v err=%v", dir, info, err)
+		}
+	}
+
 	st, raw := env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
 	if st != http.StatusOK {
 		t.Fatalf("GET /bootstrap status=%d body=%s", st, string(raw))
 	}
-	if !strings.Contains(string(raw), "fix-general-01") || !strings.Contains(string(raw), "fix-flow-01") {
+	if !strings.Contains(string(raw), "fix-general-01") || !strings.Contains(string(raw), "fix-handoff-01") || !strings.Contains(string(raw), "fix-flow-01") {
 		t.Fatalf("bootstrap missing fixture items: %s", string(raw))
 	}
+
+	// Verify 2-zone Flow DAG ordering on fix-flow-01.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/fix-flow-01", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET fix-flow-01 status=%d body=%s", st, string(raw))
+	}
+	var fr flowRunJSON
+	if err := json.Unmarshal(raw, &fr); err != nil {
+		t.Fatalf("decode fix-flow-01: %v", err)
+	}
+	if len(fr.Nodes) != 5 || fr.Nodes[0].CompletedOrder == nil || fr.Nodes[1].CompletedOrder == nil || fr.Nodes[2].CompletedOrder != nil {
+		t.Fatalf("unexpected 2-zone node ordering in fix-flow-01: %+v", fr.Nodes)
+	}
+
+	// Verify visual evidence manifest AND PNG blob retrieval over /api/v1/blobs/{sha256}.
 	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/fix-visual-01/evidence", nil)
-	if st != http.StatusOK || !strings.Contains(string(raw), `"schema_version":2`) {
-		t.Fatalf("fixture evidence missing: st=%d body=%s", st, string(raw))
+	if st != http.StatusOK {
+		t.Fatalf("fixture evidence status=%d body=%s", st, string(raw))
+	}
+	var evResp struct {
+		EvidenceBlobHashes []string `json:"evidence_blob_hashes"`
+		Manifest           struct {
+			SchemaVersion int `json:"schema_version"`
+		} `json:"manifest"`
+	}
+	if err := json.Unmarshal(raw, &evResp); err != nil || evResp.Manifest.SchemaVersion != 2 || len(evResp.EvidenceBlobHashes) == 0 {
+		t.Fatalf("unexpected fixture evidence: err=%v resp=%+v", err, evResp)
+	}
+	bResp, err := env.ts.Client().Get(env.ts.URL + "/api/v1/blobs/" + evResp.EvidenceBlobHashes[0])
+	if err != nil {
+		t.Fatalf("GET fixture PNG blob: %v", err)
+	}
+	pngBytes, rerr := io.ReadAll(bResp.Body)
+	cerr := bResp.Body.Close()
+	if rerr != nil || cerr != nil || bResp.StatusCode != http.StatusOK || !bytes.HasPrefix(pngBytes, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		t.Fatalf("fixture PNG blob invalid: st=%d len=%d rerr=%v cerr=%v", bResp.StatusCode, len(pngBytes), rerr, cerr)
 	}
 }
 

@@ -237,6 +237,33 @@ func (e *LocalExecutor) StopSession(_ context.Context, sessionID string) error {
 	return nil
 }
 
+// StopAll cancels every tracked active, queued, or detached local job and waits until
+// all PGIDs exit or ctx expires.
+func (e *LocalExecutor) StopAll(ctx context.Context) error {
+	e.mu.Lock()
+	targets := make([]*trackedJob, 0, len(e.jobs))
+	for _, tj := range e.jobs {
+		targets = append(targets, tj)
+	}
+	e.mu.Unlock()
+	for _, tj := range targets {
+		tj.cancel()
+	}
+	for _, tj := range targets {
+		select {
+		case <-tj.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// Shutdown aliases StopAll to terminate all tracked local jobs on daemon teardown.
+func (e *LocalExecutor) Shutdown(ctx context.Context) error {
+	return e.StopAll(ctx)
+}
+
 // SubmitOrRun executes req under its lock class semaphore, detaching automatically on
 // queue_wait_timeout_s or sync_exec_timeout_s via the injectable Clock.
 func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecOutcome, error) {
@@ -562,6 +589,33 @@ func (b *HttpOffloadBroker) StopSession(_ context.Context, sessionID string) err
 		<-tj.done
 	}
 	return nil
+}
+
+// StopAll cancels every active offload job and waits for PGID termination and DELETE /v1/leases/{id}
+// release or ctx expiry.
+func (b *HttpOffloadBroker) StopAll(ctx context.Context) error {
+	b.mu.Lock()
+	targets := make([]*trackedJob, 0, len(b.jobs))
+	for _, tj := range b.jobs {
+		targets = append(targets, tj)
+	}
+	b.mu.Unlock()
+	for _, tj := range targets {
+		tj.cancel()
+	}
+	for _, tj := range targets {
+		select {
+		case <-tj.done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	return nil
+}
+
+// Shutdown aliases StopAll to terminate all offload jobs and release leases on daemon teardown.
+func (b *HttpOffloadBroker) Shutdown(ctx context.Context) error {
+	return b.StopAll(ctx)
 }
 
 // SubmitOrRun acquires a strata-wake lease (handling 423/503/WoL), heartbeats at ttl_sec/3,

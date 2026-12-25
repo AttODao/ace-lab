@@ -54,10 +54,11 @@ const (
 
 // ExecRequest describes an ace_exec command dispatched to ExecSubmitter.
 type ExecRequest struct {
-	SessionID string
-	Cmd       string
-	Backend   string
-	LockClass string
+	SessionID    string
+	WorktreePath string
+	Cmd          string
+	Backend      string
+	LockClass    string
 }
 
 // ExecResult captures the outcome of an ace_exec submission.
@@ -1144,10 +1145,11 @@ func (s *Server) toolExec(ctx context.Context, state *SessionState, rawArgs json
 	}
 
 	res, err := s.exec.SubmitOrRun(ctx, ExecRequest{
-		SessionID: pctx.SessionID,
-		Cmd:       args.Cmd,
-		Backend:   backend,
-		LockClass: lockClass,
+		SessionID:    pctx.SessionID,
+		WorktreePath: pctx.WorktreePath,
+		Cmd:          args.Cmd,
+		Backend:      backend,
+		LockClass:    lockClass,
 	})
 	if err != nil {
 		return fmt.Sprintf("ace_exec: %v", err), true

@@ -548,6 +548,15 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 	}
 	fullText := strings.Join(textParts, "\n")
 
+	if strings.HasPrefix(fullText, "Produce a concise structured /handoff summary") {
+		s.mu.Lock()
+		if sess, ok := s.sessions[params.SessionID]; ok {
+			sess.history = append(sess.history, fullText)
+		}
+		s.mu.Unlock()
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "handoff summary: preserved context"})
+	}
+
 	if strings.Contains(fullText, "[FAKE:MID_JSON_EXIT_137_ALWAYS]") {
 		s.dirtyWorktreeFile(params.SessionID, "dirty.txt", "partial crash work\n")
 		s.outMu.Lock()

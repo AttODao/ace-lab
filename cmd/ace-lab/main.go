@@ -19,6 +19,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -84,7 +85,7 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer) int {
 	case "migrate":
 		err = cmdMigrate(rest, stdout, stderr)
 	case "check-config":
-		err = cmdCheckConfig(rest, stdout)
+		err = cmdCheckConfig(rest, stdout, stderr)
 	case "serve":
 		err = cmdServe(rest, stdout, stderr)
 	case "help", "-h", "--help":
@@ -199,7 +200,27 @@ func cmdInit(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func cmdCheckConfig(args []string, stdout io.Writer) error {
+func hasKnowledgeEntries(dir string) bool {
+	for _, name := range []string{"OWNER_PROFILE.md", "rules", "skills", "vendor-skills"} {
+		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func canonicalDirKey(dir string) string {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		abs = filepath.Clean(dir)
+	}
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		return resolved
+	}
+	return abs
+}
+
+func cmdCheckConfig(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("check-config", flag.ContinueOnError)
 	configDir := fs.String("config-dir", defaultConfigDir(), "configuration directory")
 	var baseModelsDirs stringSliceFlag
@@ -220,14 +241,42 @@ func cmdCheckConfig(args []string, stdout io.Writer) error {
 		}
 	}
 
-	ownerPath := filepath.Join(*configDir, "OWNER_PROFILE.md")
-	if _, serr := os.Stat(ownerPath); serr == nil {
-		report, lerr := knowledge.LintKnowledgeDir(*configDir, knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil))
+	lintOpts := knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)
+	linted := make(map[string]bool)
+	lintDir := func(dir string) error {
+		key := canonicalDirKey(dir)
+		if linted[key] {
+			return nil
+		}
+		linted[key] = true
+		report, lerr := knowledge.LintKnowledgeDir(dir, lintOpts)
 		if lerr != nil {
 			return lerr
 		}
-		if err := report.Err(); err != nil {
-			return err
+		for _, w := range report.Warnings {
+			if _, werr := fmt.Fprintf(stderr, "knowledge warning: %s [%s]: %s\n", w.Path, w.Rule, w.Message); werr != nil {
+				return werr
+			}
+		}
+		return report.Err()
+	}
+
+	if bundle.Daemon.KnowledgeDir != "" {
+		info, serr := os.Stat(bundle.Daemon.KnowledgeDir)
+		if serr == nil {
+			if !info.IsDir() {
+				return fmt.Errorf("check-config: knowledge_dir %s is not a directory", bundle.Daemon.KnowledgeDir)
+			}
+			if lerr := lintDir(bundle.Daemon.KnowledgeDir); lerr != nil {
+				return lerr
+			}
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return fmt.Errorf("check-config: stat knowledge_dir %s: %w", bundle.Daemon.KnowledgeDir, serr)
+		}
+	}
+	if hasKnowledgeEntries(*configDir) {
+		if lerr := lintDir(*configDir); lerr != nil {
+			return lerr
 		}
 	}
 	if _, err := fmt.Fprintf(stdout, "OK: %d engine(s), %d profile(s), %d project(s), %d project.toml(s)\n",
@@ -333,7 +382,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		offload: gate.NewHttpOffloadBroker(bundle.Daemon.Execution),
 	}
 	mcpSrv := mcp.NewServer(store, blobStore, broker,
-		mcp.WithExecSubmitter(&mcpExecAdapter{backend: execRouter}),
+		mcp.WithExecSubmitter(&mcpExecAdapter{backend: execRouter, store: store}),
 		mcp.WithEventPublisher(&mcpEventAdapter{bus: bus}),
 		mcp.WithKnowledgeOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
 	)
@@ -360,12 +409,23 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		),
 	)
 
+	sockPath := filepath.Join(bundle.Daemon.RuntimeDir, "ipc.sock")
+	aceBin, xerr := os.Executable()
+	if xerr != nil {
+		aceBin = "ace-lab"
+	}
+	rewindCtrl := &lazyRewindController{}
 	cpMgr := ship.NewCheckpointManager(store, bundle.Daemon.RuntimeDir,
 		ship.WithRetention(bundle.Daemon.Ship.CheckpointMaxTurns, bundle.Daemon.Ship.CheckpointRetentionDays),
+		ship.WithWorkerController(rewindCtrl),
+		ship.WithContextHandoffRunner(rewindCtrl),
 	)
+	flowAgentRunner := newDaemonFlowAgentRunner(acpMgr, mcpSrv, bundle, sockPath, aceBin)
 	flowEngine, err := flow.NewFlowEngine(store,
 		flow.WithWorktreesRoot(filepath.Join(bundle.Daemon.DataDir, "worktrees")),
 		flow.WithBackend(execRouter),
+		flow.WithAgentRunner(flowAgentRunner),
+		flow.WithAutoRepair(true),
 		flow.WithEventBus(bus),
 		flow.WithOutbox(outbox),
 		flow.WithCheckpoints(cpMgr),
@@ -408,11 +468,11 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	rewindCtrl.srv.Store(srv)
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}
 
-	sockPath := filepath.Join(bundle.Daemon.RuntimeDir, "ipc.sock")
 	ipcLn, err := mcp.ListenUnixIPC(sockPath)
 	if err != nil {
 		return err
@@ -520,7 +580,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	srv.SetDraining(true)
 	srv.BroadcastReconnectHint(1500)
 	grace := time.Duration(bundle.Daemon.GraceSeconds) * time.Second
-	if grace <= 0 || grace > 30*time.Second {
+	if grace <= 0 {
 		grace = 30 * time.Second
 	}
 	phase1Ctx, phase1Cancel := context.WithTimeout(context.Background(), grace)
@@ -529,12 +589,28 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 	phase1Cancel()
 
-	// Phase 2: stop active turns/workers/background loops while preserving prompt_queue.
+	// Phase 2: stop active turns, capture shadow git checkpoints for active git-backed sessions,
+	// and shut down warm ACP workers + local/offload executors in parallel while preserving prompt_queue.
 	phase2Ctx, phase2Cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	if serr := srv.Shutdown(phase2Ctx); serr != nil {
 		serveErr = errors.Join(serveErr, serr)
 	}
-	acpMgr.Shutdown(phase2Ctx)
+	captureActiveSessionCheckpoints(phase2Ctx, store, cpMgr, stderr)
+	var shutWG sync.WaitGroup
+	var execShutErr error
+	shutWG.Add(2)
+	go func() {
+		defer shutWG.Done()
+		acpMgr.Shutdown(phase2Ctx)
+	}()
+	go func() {
+		defer shutWG.Done()
+		execShutErr = execRouter.Shutdown(phase2Ctx)
+	}()
+	shutWG.Wait()
+	if execShutErr != nil {
+		serveErr = errors.Join(serveErr, execShutErr)
+	}
 	bgCancel()
 	bgWG.Wait()
 
@@ -577,8 +653,15 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	}()
 
 	var bundle config.Bundle
-	if strings.TrimSpace(*configDir) != "" {
-		cfgPath := filepath.Join(*configDir, "config.toml")
+	cfgDir := strings.TrimSpace(*configDir)
+	if cfgDir == "" {
+		candDir := defaultConfigDir()
+		if _, serr := os.Stat(filepath.Join(candDir, "config.toml")); serr == nil {
+			cfgDir = candDir
+		}
+	}
+	if cfgDir != "" {
+		cfgPath := filepath.Join(cfgDir, "config.toml")
 		if _, serr := os.Stat(cfgPath); serr == nil {
 			dcfg, derr := config.LoadDaemonConfig(cfgPath)
 			if derr != nil {
@@ -675,7 +758,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	}
 	srv, err := server.New(server.Options{
 		Bundle:      bundle,
-		ConfigDir:   *configDir,
+		ConfigDir:   cfgDir,
 		Store:       store,
 		Blobs:       blobStore,
 		Bus:         bus,
@@ -811,7 +894,7 @@ func ctlStatus(args []string, stdout io.Writer) error {
 	return nil
 }
 
-func ctlACPRun(args []string, stdout io.Writer) error {
+func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("ctl acp-run", flag.ContinueOnError)
 	role := fs.String("role", "fast", "role id (architect|implementer|reviewer|fast)")
 	prompt := fs.String("prompt", "", "prompt text")
@@ -825,12 +908,13 @@ func ctlACPRun(args []string, stdout io.Writer) error {
 		return errors.New("ctl acp-run requires --prompt")
 	}
 	if strings.TrimSpace(*addr) != "" {
+		baseURL := strings.TrimRight(*addr, "/")
 		payload := map[string]any{
 			"role_id":         *role,
 			"title":           "acp-run:" + *role,
 			"initial_message": *prompt,
 		}
-		raw, err := doJSONRequest(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/sessions", payload)
+		raw, err := doJSONRequest(http.MethodPost, baseURL+"/api/v1/sessions", payload)
 		if err != nil {
 			return err
 		}
@@ -838,8 +922,14 @@ func ctlACPRun(args []string, stdout io.Writer) error {
 			var created struct {
 				ID string `json:"id"`
 			}
-			if jerr := json.Unmarshal(raw, &created); jerr == nil && created.ID != "" {
-				if _, perr := doJSONRequest(http.MethodPatch, strings.TrimRight(*addr, "/")+"/api/v1/sessions/"+created.ID, map[string]any{
+			if jerr := json.Unmarshal(raw, &created); jerr != nil {
+				return jerr
+			}
+			if created.ID != "" {
+				if werr := awaitSessionIdle(baseURL, created.ID, 5*time.Minute); werr != nil {
+					return werr
+				}
+				if _, perr := doJSONRequest(http.MethodPatch, baseURL+"/api/v1/sessions/"+url.PathEscape(created.ID), map[string]any{
 					"attention_state": "archived",
 				}); perr != nil {
 					return perr
@@ -865,34 +955,228 @@ func ctlACPRun(args []string, stdout io.Writer) error {
 	if err != nil {
 		return err
 	}
-	mgr := acp.NewWorkerManager()
+
+	var store *db.Store
+	var blobStore *blobs.Store
+	if *archive || bundle.Daemon.DataDir != "" {
+		dataDir := bundle.Daemon.DataDir
+		if dataDir == "" {
+			dataDir = defaultDataDir()
+		}
+		if *archive {
+			for _, sub := range []string{"db", "blobs"} {
+				if merr := os.MkdirAll(filepath.Join(dataDir, sub), 0o700); merr != nil {
+					return merr
+				}
+			}
+		}
+		if info, serr := os.Stat(filepath.Join(dataDir, "blobs")); serr == nil && info.IsDir() {
+			blobStore, err = blobs.NewStore(filepath.Join(dataDir, "blobs"))
+			if err != nil {
+				return err
+			}
+		}
+		coreDBPath := filepath.Join(dataDir, "db", "core.db")
+		if *archive || fileExists(coreDBPath) {
+			store, err = db.Open(context.Background(), coreDBPath, blobStore)
+			if err != nil {
+				return err
+			}
+			defer func() {
+				if cerr := store.Close(); cerr != nil {
+					retErr = errors.Join(retErr, cerr)
+				}
+			}()
+		}
+	}
+
+	runDir := bundle.Daemon.RuntimeDir
+	if strings.TrimSpace(runDir) == "" {
+		runDir = defaultRuntimeDir()
+	}
+	sockPath := filepath.Join(runDir, "ipc.sock")
+	if len(sockPath) > mcp.MaxUnixSocketPathLen {
+		shortDir, merr := os.MkdirTemp("", "ace-ipc-*")
+		if merr != nil {
+			return merr
+		}
+		defer func() {
+			if rerr := os.RemoveAll(shortDir); rerr != nil {
+				retErr = errors.Join(retErr, rerr)
+			}
+		}()
+		runDir = shortDir
+		sockPath = filepath.Join(shortDir, "ipc.sock")
+	}
+
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(*configDir))
+	qg := quota.NewGuardFromConfig(bundle.Daemon.Quota, bundle.Engines, config.RealClock{})
+	var mws []acp.Middleware
+	for _, spec := range bundle.Daemon.Middleware {
+		mw, merr := acp.NewMiddlewareFromSpec(spec)
+		if merr != nil {
+			return merr
+		}
+		mws = append(mws, mw)
+	}
+	execRouter := &backendRouter{
+		local:   gate.NewLocalExecutor(bundle.Daemon.Execution, gate.WithLocalStore(store)),
+		offload: gate.NewHttpOffloadBroker(bundle.Daemon.Execution),
+	}
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2500*time.Millisecond)
+		defer cancel()
+		if serr := execRouter.Shutdown(shutCtx); serr != nil {
+			retErr = errors.Join(retErr, serr)
+		}
+	}()
+	mcpSrv := mcp.NewServer(store, blobStore, broker,
+		mcp.WithExecSubmitter(&mcpExecAdapter{backend: execRouter, store: store}),
+		mcp.WithKnowledgeOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
+	)
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(blobStore),
+		acp.WithQuotaGuard(qg),
+		acp.WithMiddlewareChain(acp.NewMiddlewareChain(mws...)),
+		acp.WithManagerLimits(
+			bundle.Daemon.MaxWarmWorkers,
+			time.Duration(bundle.Daemon.IdleTTLSec)*time.Second,
+			time.Duration(bundle.Daemon.Execution.ActivityTimeoutS)*time.Second,
+			0, 0,
+		),
+	)
 	defer mgr.Shutdown(context.Background())
-	if err := mgr.RegisterSession(acp.SessionConfig{
-		SessionID:    sid,
-		EngineID:     binding.Engine,
-		EngineSpec:   engSpec,
-		ModelID:      binding.Model,
-		RoleID:       config.RoleID(*role),
-		Profile:      prof,
-		WorktreePath: workDir,
-		RuntimeDir:   bundle.Daemon.RuntimeDir,
-		Mode:         "act",
-		PolicyContext: policy.SessionContext{
-			SessionID:    sid,
-			WorktreePath: workDir,
-			Mode:         "act",
-		},
+
+	ipcLn, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := os.Remove(sockPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			retErr = errors.Join(retErr, rerr)
+		}
+	}()
+	ipcMux := http.NewServeMux()
+	ipcMux.Handle("POST /internal/ipc/mcp", mcpSrv.NewIPCHandler())
+	ipcMux.HandleFunc("POST /internal/ipc/pre-tool-use", acp.NewPreToolUseIPCHandlerWithPolicy(mcpSrv, mgr.PreToolUsePolicyLookup))
+	ipcSrv := &http.Server{Handler: ipcMux, ReadHeaderTimeout: 10 * time.Second}
+	ipcErrCh := make(chan error, 1)
+	go func() {
+		if serr := ipcSrv.Serve(ipcLn); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			ipcErrCh <- serr
+		}
+	}()
+	defer func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		if serr := ipcSrv.Shutdown(shutCtx); serr != nil {
+			retErr = errors.Join(retErr, serr)
+		}
+	}()
+
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		return err
+	}
+	pctx := policy.SessionContext{
+		SessionID:              sid,
+		WorktreePath:           workDir,
+		Mode:                   "act",
+		EditStrategyMode:       prof.EditStrategy.Mode,
+		BlockShellFileMutation: prof.EditStrategy.BlockShellFileMutation,
+	}
+	if err := mcpSrv.RegisterSession(sid, tok, &mcp.SessionState{
+		Policy:  pctx,
+		Profile: prof,
+		TurnSeq: 1,
 	}); err != nil {
 		return err
 	}
+	defer mcpSrv.UnregisterSession(sid)
+
+	aceBin, xerr := os.Executable()
+	if xerr != nil {
+		aceBin = "ace-lab"
+	}
+	if err := mgr.RegisterSession(acp.SessionConfig{
+		SessionID:     sid,
+		EngineID:      binding.Engine,
+		EngineSpec:    engSpec,
+		ModelID:       binding.Model,
+		RoleID:        config.RoleID(*role),
+		Profile:       prof,
+		WorktreePath:  workDir,
+		StaticPrefix:  prof.PromptOverlay.StaticPrefixAddendum,
+		ACECommand:    aceBin,
+		HookBinary:    aceBin,
+		IPCSock:       sockPath,
+		IPCToken:      tok,
+		RuntimeDir:    runDir,
+		Mode:          "act",
+		PolicyContext: pctx,
+	}); err != nil {
+		return err
+	}
+
+	nowUnix := time.Now().Unix()
+	if *archive && store != nil {
+		if _, ierr := store.Writer().ExecContext(context.Background(), `
+			INSERT INTO sessions(
+				id, primary_project_id, linked_project_ids, title, source, task_kind, mode, unattended_mode,
+				worktree_path, role_id, engine_id, model_id, behavior_profile_id,
+				attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
+			) VALUES (?, NULL, '[]', ?, 'cli', 'general', 'act', 0, ?, ?, ?, ?, ?, 'running', 1, 0, 0, ?);`,
+			sid, "acp-run:"+*role, workDir, *role, binding.Engine, binding.Model, binding.BehaviorProfile, nowUnix,
+		); ierr != nil {
+			return ierr
+		}
+		if _, eerr := store.InsertEvent(context.Background(), db.EventRecord{
+			SessionID:   sid,
+			TurnSeq:     1,
+			Layer:       1,
+			Kind:        "user_message",
+			SummaryText: *prompt,
+			CreatedAt:   nowUnix,
+		}); eerr != nil {
+			return eerr
+		}
+	}
+
 	res, err := mgr.RunTurn(context.Background(), acp.TurnRequest{
 		SessionID:  sid,
 		TurnSeq:    1,
 		UserPrompt: *prompt,
 	})
 	if err != nil {
-		return err
+		select {
+		case ierr := <-ipcErrCh:
+			return errors.Join(err, ierr)
+		default:
+			return err
+		}
 	}
+
+	if *archive && store != nil {
+		endUnix := time.Now().Unix()
+		if _, eerr := store.InsertEvent(context.Background(), db.EventRecord{
+			SessionID:   sid,
+			TurnSeq:     1,
+			Layer:       1,
+			Kind:        "assistant_message",
+			SummaryText: res.AssistantText,
+			CreatedAt:   endUnix,
+		}); eerr != nil {
+			return eerr
+		}
+		if _, uerr := store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'archived', updated_at = ? WHERE id = ?;`,
+			endUnix, sid,
+		); uerr != nil {
+			return uerr
+		}
+	}
+
 	out, merr := json.Marshal(map[string]any{
 		"session_id": sid,
 		"role":       *role,
@@ -904,6 +1188,39 @@ func ctlACPRun(args []string, stdout io.Writer) error {
 	}
 	_, werr := stdout.Write(append(out, '\n'))
 	return werr
+}
+
+func fileExists(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && !info.IsDir()
+}
+
+func awaitSessionIdle(baseURL, sessionID string, timeout time.Duration) error {
+	deadline := time.Now().Add(timeout)
+	ticker := time.NewTicker(50 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		raw, err := doJSONRequest(http.MethodGet, baseURL+"/api/v1/sessions/"+url.PathEscape(sessionID), nil)
+		if err != nil {
+			return err
+		}
+		var detail struct {
+			Session struct {
+				AttentionState string `json:"attention_state"`
+			} `json:"session"`
+		}
+		if jerr := json.Unmarshal(raw, &detail); jerr != nil {
+			return jerr
+		}
+		st := detail.Session.AttentionState
+		if st != "running" && st != "waiting_exec" {
+			return nil
+		}
+		if time.Now().After(deadline) {
+			return fmt.Errorf("ctl acp-run: timed out waiting for session %s to finish (state=%s)", sessionID, st)
+		}
+		<-ticker.C
+	}
 }
 
 func ctlFlow(args []string, stdout io.Writer) error {
@@ -942,6 +1259,11 @@ func ctlFlow(args []string, stdout io.Writer) error {
 		var payload any
 		if jerr := json.Unmarshal(data, &payload); jerr != nil {
 			return jerr
+		}
+		if m, ok := payload.(map[string]any); ok {
+			if _, hasStart := m["start"]; !hasStart {
+				m["start"] = true
+			}
 		}
 		raw, err := doJSONRequest(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/flows", payload)
 		if err != nil {
@@ -993,7 +1315,7 @@ func ctlFlow(args []string, stdout io.Writer) error {
 	}
 }
 
-func ctlFTS(args []string, stdout io.Writer) error {
+func ctlFTS(args []string, stdout io.Writer) (retErr error) {
 	if len(args) == 0 || args[0] != "rebuild" {
 		return errors.New("usage: ace-ctl fts rebuild [--data-dir <dir>]")
 	}
@@ -1023,7 +1345,7 @@ func ctlFTS(args []string, stdout io.Writer) error {
 	}
 	defer func() {
 		if cerr := store.Close(); cerr != nil {
-			return
+			retErr = errors.Join(retErr, cerr)
 		}
 	}()
 	if err := store.RebuildFTS(ctx); err != nil {
@@ -1061,8 +1383,20 @@ func ctlEngineAudit(args []string, stdout io.Writer) error {
 	if merr != nil {
 		return merr
 	}
-	_, err = stdout.Write(append(data, '\n'))
-	return err
+	if _, err = stdout.Write(append(data, '\n')); err != nil {
+		return err
+	}
+	var failed []string
+	for name, rep := range reports {
+		if !rep.Passed {
+			failed = append(failed, name)
+		}
+	}
+	if len(failed) > 0 {
+		sort.Strings(failed)
+		return fmt.Errorf("engine-audit failed for: %s", strings.Join(failed, ", "))
+	}
+	return nil
 }
 
 func ctlMCPStdio(args []string, stdin io.Reader, stdout io.Writer) error {
@@ -1193,24 +1527,284 @@ func (r *backendRouter) StopSession(ctx context.Context, sessionID string) error
 	return errors.Join(errs...)
 }
 
+func (r *backendRouter) StopAll(ctx context.Context) error {
+	var errs []error
+	if r.local != nil {
+		if err := r.local.StopAll(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r.offload != nil {
+		if err := r.offload.StopAll(ctx); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (r *backendRouter) Shutdown(ctx context.Context) error {
+	return r.StopAll(ctx)
+}
+
+type lazyRewindController struct {
+	srv atomic.Pointer[server.Server]
+}
+
+func (c *lazyRewindController) KillWorker(ctx context.Context, sessionID string) error {
+	if s := c.srv.Load(); s != nil {
+		return s.NewRewindWorkerController().KillWorker(ctx, sessionID)
+	}
+	return nil
+}
+
+func (c *lazyRewindController) ReplaySession(ctx context.Context, sessionID string, uptoTurn int) error {
+	if s := c.srv.Load(); s != nil {
+		return s.NewRewindWorkerController().ReplaySession(ctx, sessionID, uptoTurn)
+	}
+	return nil
+}
+
+func (c *lazyRewindController) RunStage2Handoff(ctx context.Context, sessionID string) (string, string, error) {
+	if s := c.srv.Load(); s != nil {
+		return s.NewRewindHandoffRunner().RunStage2Handoff(ctx, sessionID)
+	}
+	return "", "", errors.New("server not initialized for handoff")
+}
+
+type daemonFlowAgentRunner struct {
+	inner   *flow.ACPAgentNodeRunner
+	mcpSrv  *mcp.Server
+	bundle  config.Bundle
+	ipcSock string
+	aceBin  string
+
+	mu     sync.Mutex
+	tokens map[string]string
+}
+
+func newDaemonFlowAgentRunner(mgr *acp.WorkerManager, mcpSrv *mcp.Server, bundle config.Bundle, ipcSock, aceBin string) *daemonFlowAgentRunner {
+	r := &daemonFlowAgentRunner{
+		mcpSrv:  mcpSrv,
+		bundle:  bundle,
+		ipcSock: ipcSock,
+		aceBin:  aceBin,
+		tokens:  make(map[string]string),
+	}
+	r.inner = &flow.ACPAgentNodeRunner{
+		Manager: mgr,
+		Build:   r.buildSessionConfig,
+	}
+	return r
+}
+
+func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) acp.SessionConfig {
+	binding := d.bundle.Routing.Roles[config.RoleImplementer]
+	engSpec := d.bundle.Engines.Engines[binding.Engine]
+	prof := d.bundle.Profiles[binding.BehaviorProfile]
+	var projPtr *string
+	if strings.TrimSpace(req.ProjectID) != "" {
+		pid := strings.TrimSpace(req.ProjectID)
+		projPtr = &pid
+	}
+	d.mu.Lock()
+	tok := d.tokens[req.SessionID]
+	d.mu.Unlock()
+	pctx := policy.SessionContext{
+		SessionID:               req.SessionID,
+		PrimaryProjectID:        projPtr,
+		WorktreePath:            req.WorktreePath,
+		Mode:                    "act",
+		EditStrategyMode:        prof.EditStrategy.Mode,
+		BlockShellFileMutation:  prof.EditStrategy.BlockShellFileMutation,
+		ConsecutiveGateFailures: req.Strikes,
+	}
+	return acp.SessionConfig{
+		SessionID:     req.SessionID,
+		EngineID:      binding.Engine,
+		EngineSpec:    engSpec,
+		ModelID:       binding.Model,
+		RoleID:        config.RoleImplementer,
+		Profile:       prof,
+		WorktreePath:  req.WorktreePath,
+		StaticPrefix:  prof.PromptOverlay.StaticPrefixAddendum,
+		ACECommand:    d.aceBin,
+		HookBinary:    d.aceBin,
+		IPCSock:       d.ipcSock,
+		IPCToken:      tok,
+		RuntimeDir:    d.bundle.Daemon.RuntimeDir,
+		Mode:          "act",
+		PolicyContext: pctx,
+	}
+}
+
+func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.AgentNodeRequest) (flow.AgentNodeResult, error) {
+	binding, ok := d.bundle.Routing.Roles[config.RoleImplementer]
+	if !ok {
+		return flow.AgentNodeResult{}, errors.New("daemon: missing implementer role binding for flow agent node")
+	}
+	prof := d.bundle.Profiles[binding.BehaviorProfile]
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		return flow.AgentNodeResult{}, err
+	}
+	var projPtr *string
+	if strings.TrimSpace(req.ProjectID) != "" {
+		pid := strings.TrimSpace(req.ProjectID)
+		projPtr = &pid
+	}
+	if d.mcpSrv != nil {
+		if rerr := d.mcpSrv.RegisterSession(req.SessionID, tok, &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:               req.SessionID,
+				PrimaryProjectID:        projPtr,
+				WorktreePath:            req.WorktreePath,
+				Mode:                    "act",
+				EditStrategyMode:        prof.EditStrategy.Mode,
+				BlockShellFileMutation:  prof.EditStrategy.BlockShellFileMutation,
+				ConsecutiveGateFailures: req.Strikes,
+			},
+			Profile: prof,
+			TurnSeq: req.Attempt + 1,
+		}); rerr != nil {
+			return flow.AgentNodeResult{}, rerr
+		}
+		defer d.mcpSrv.UnregisterSession(req.SessionID)
+	}
+	d.mu.Lock()
+	d.tokens[req.SessionID] = tok
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.tokens, req.SessionID)
+		d.mu.Unlock()
+	}()
+	return d.inner.RunAgentNode(ctx, req)
+}
+
+func (d *daemonFlowAgentRunner) SteerAgentNode(ctx context.Context, sessionID, text string) (acp.DeliveryResult, error) {
+	return d.inner.SteerAgentNode(ctx, sessionID, text)
+}
+
+func (d *daemonFlowAgentRunner) StopAgentNode(ctx context.Context, sessionID string) error {
+	if d.mcpSrv != nil {
+		d.mcpSrv.UnregisterSession(sessionID)
+	}
+	return d.inner.StopAgentNode(ctx, sessionID)
+}
+
+func (d *daemonFlowAgentRunner) ActiveWorkerCount() int {
+	return d.inner.ActiveWorkerCount()
+}
+
+func captureActiveSessionCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.CheckpointManager, stderr io.Writer) {
+	if store == nil || cpMgr == nil {
+		return
+	}
+	type activeSess struct {
+		id        string
+		projectID string
+		worktree  string
+		turnCount int
+	}
+	rows, err := store.Reader().QueryContext(ctx,
+		`SELECT id, primary_project_id, worktree_path, turn_count FROM sessions WHERE attention_state IN ('running', 'waiting_exec') AND primary_project_id IS NOT NULL AND worktree_path != '';`,
+	)
+	if err != nil {
+		if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint query: %v\n", err); werr != nil {
+			return
+		}
+		return
+	}
+	var list []activeSess
+	for rows.Next() {
+		var a activeSess
+		if serr := rows.Scan(&a.id, &a.projectID, &a.worktree, &a.turnCount); serr != nil {
+			cerr := rows.Close()
+			if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint scan: %v\n", errors.Join(serr, cerr)); werr != nil {
+				return
+			}
+			return
+		}
+		list = append(list, a)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint rows: %v\n", rerr); werr != nil {
+			return
+		}
+	}
+	if cerr := rows.Close(); cerr != nil {
+		if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint close: %v\n", cerr); werr != nil {
+			return
+		}
+	}
+	for _, a := range list {
+		pid := a.projectID
+		turn := a.turnCount
+		if turn < 1 {
+			turn = 1
+		}
+		if _, cerr := cpMgr.CaptureCheckpoint(ctx, ship.CaptureCheckpointRequest{
+			SessionID:          a.id,
+			PrimaryProjectID:   &pid,
+			WorktreePath:       a.worktree,
+			TurnSeq:            turn,
+			VerificationStatus: "pending",
+		}); cerr != nil {
+			if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint %s: %v\n", a.id, cerr); werr != nil {
+				return
+			}
+		}
+	}
+}
+
 type mcpExecAdapter struct {
 	backend gate.ExecutionBackend
+	store   *db.Store
 }
 
 func (a *mcpExecAdapter) SubmitOrRun(ctx context.Context, req mcp.ExecRequest) (mcp.ExecResult, error) {
+	wt := strings.TrimSpace(req.WorktreePath)
+	if wt == "" && a.store != nil && strings.TrimSpace(req.SessionID) != "" {
+		var dbWT string
+		if qerr := a.store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, req.SessionID).Scan(&dbWT); qerr == nil {
+			wt = dbWT
+		}
+	}
 	out, err := a.backend.SubmitOrRun(ctx, gate.ExecRequest{
-		SessionID: req.SessionID,
-		Cmd:       req.Cmd,
-		Backend:   req.Backend,
-		LockClass: req.LockClass,
-		Kind:      "offload",
+		SessionID:    req.SessionID,
+		WorktreePath: wt,
+		Cmd:          req.Cmd,
+		Backend:      req.Backend,
+		LockClass:    req.LockClass,
+		Kind:         "offload",
 	})
+	var parts []string
+	if out.Output != "" {
+		parts = append(parts, out.Output)
+	}
+	if out.Stderr != "" {
+		parts = append(parts, out.Stderr)
+	}
+	if out.Status == gate.ExecStatusInfraError && strings.TrimSpace(out.InfraReason) != "" {
+		parts = append(parts, out.InfraReason)
+	}
+	combined := strings.Join(parts, "\n")
+	if out.Output != "" && out.Stderr != "" && strings.HasSuffix(out.Output, "\n") {
+		combined = out.Output + out.Stderr
+		if out.Status == gate.ExecStatusInfraError && strings.TrimSpace(out.InfraReason) != "" {
+			combined += "\n" + out.InfraReason
+		}
+	}
+	var retErr error
+	if out.Status == "" {
+		retErr = err
+	}
 	return mcp.ExecResult{
 		Status:   string(out.Status),
 		ExitCode: out.ExitCode,
-		Output:   out.Output,
+		Output:   combined,
 		JobID:    out.JobID,
-	}, err
+	}, retErr
 }
 
 type mcpEventAdapter struct {

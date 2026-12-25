@@ -47,6 +47,71 @@ func isSafeInlineBlobMIME(mimeType string) bool {
 	}
 }
 
+func containsActiveMarkup(head []byte) bool {
+	lower := strings.ToLower(string(head))
+	return strings.Contains(lower, "<svg") ||
+		strings.Contains(lower, "<html") ||
+		strings.Contains(lower, "<script") ||
+		strings.Contains(lower, "<!doctype html")
+}
+
+func matchesClaimedMagic(claimedMIME string, data []byte) bool {
+	switch claimedMIME {
+	case "image/png":
+		return len(data) >= 8 && bytes.Equal(data[:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+	case "image/jpeg":
+		return len(data) >= 3 && data[0] == 0xff && data[1] == 0xd8 && data[2] == 0xff
+	case "image/webp":
+		return len(data) >= 12 && string(data[:4]) == "RIFF" && string(data[8:12]) == "WEBP"
+	case "application/pdf":
+		return len(data) >= 5 && string(data[:5]) == "%PDF-"
+	default:
+		return true
+	}
+}
+
+func effectiveBlobMIMEAndDisposition(sha, storedMIME string, data []byte) (servedMIME, disposition string) {
+	normMIME := normalizeUploadMIME(storedMIME)
+	if normMIME == "" {
+		normMIME = "application/octet-stream"
+	}
+	head := data
+	if len(head) > 512 {
+		head = head[:512]
+	}
+	detected := normalizeUploadMIME(http.DetectContentType(head))
+	active := containsActiveMarkup(head)
+	forceAttachment := !isSafeInlineBlobMIME(normMIME)
+
+	switch normMIME {
+	case "image/png", "image/jpeg", "image/webp", "application/pdf":
+		if !matchesClaimedMagic(normMIME, data) || active {
+			normMIME = "application/octet-stream"
+			forceAttachment = true
+		}
+	case "image/svg+xml":
+		forceAttachment = true
+	default:
+		if active {
+			if strings.Contains(strings.ToLower(string(head)), "<svg") {
+				normMIME = "image/svg+xml"
+			} else if normMIME == "text/plain" || normMIME == "application/json" || detected == "text/html" {
+				normMIME = "application/octet-stream"
+			}
+			forceAttachment = true
+		} else if detected == "text/html" {
+			normMIME = "application/octet-stream"
+			forceAttachment = true
+		}
+	}
+
+	if forceAttachment {
+		ext := blobs.ExtensionForMIME(normMIME, blobs.CompressionNone)
+		disposition = fmt.Sprintf(`attachment; filename="%s%s"`, sha, ext)
+	}
+	return normMIME, disposition
+}
+
 func (s *Server) handleUploadBlob(w http.ResponseWriter, r *http.Request) {
 	if s.blobs == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "blob store not configured")
@@ -116,16 +181,12 @@ func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	normMIME := normalizeUploadMIME(mimeType)
-	if normMIME == "" {
-		normMIME = "application/octet-stream"
-	}
+	normMIME, disposition := effectiveBlobMIMEAndDisposition(sha, mimeType, data)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Content-Type", normMIME)
-	if !isSafeInlineBlobMIME(normMIME) {
-		ext := blobs.ExtensionForMIME(normMIME, blobs.CompressionNone)
-		w.Header().Set("Content-Disposition", fmt.Sprintf(`attachment; filename="%s%s"`, sha, ext))
+	if disposition != "" {
+		w.Header().Set("Content-Disposition", disposition)
 	}
 	w.WriteHeader(http.StatusOK)
 	if _, werr := w.Write(data); werr != nil {
@@ -189,6 +250,133 @@ func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, map[string]any{"flows": flows})
 }
 
+type flowEdgeJSON struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+type flowNodeJSON struct {
+	ID                      string  `json:"id"`
+	RunID                   string  `json:"run_id"`
+	WaveIndex               int     `json:"wave_index"`
+	Kind                    string  `json:"kind"`
+	ProjectID               *string `json:"project_id"`
+	RepoPath                string  `json:"repo_path,omitempty"`
+	WorktreePath            string  `json:"worktree_path,omitempty"`
+	LockClass               string  `json:"lock_class"`
+	Backend                 string  `json:"backend,omitempty"`
+	ResourceLock            string  `json:"resource_lock,omitempty"`
+	Title                   string  `json:"title"`
+	PromptSpec              string  `json:"prompt_spec"`
+	WorkerSessionID         *string `json:"worker_session_id,omitempty"`
+	Status                  string  `json:"status"`
+	ResolutionState         string  `json:"resolution_state"`
+	ConsecutiveGateFailures int     `json:"consecutive_gate_failures"`
+	CompletedOrder          *int64  `json:"completed_order,omitempty"`
+	ErrorSummary            string  `json:"error_summary,omitempty"`
+	UpdatedAt               int64   `json:"updated_at"`
+}
+
+type flowRunJSON struct {
+	ID          string         `json:"id"`
+	Title       string         `json:"title"`
+	CurrentWave int            `json:"current_wave"`
+	TotalWaves  int            `json:"total_waves"`
+	Status      string         `json:"status"`
+	CreatedAt   int64          `json:"created_at"`
+	FinishedAt  *int64         `json:"finished_at,omitempty"`
+	Nodes       []flowNodeJSON `json:"nodes"`
+	Edges       []flowEdgeJSON `json:"edges"`
+}
+
+func toFlowNodeJSON(n flow.NodeView) flowNodeJSON {
+	return flowNodeJSON{
+		ID:                      n.ID,
+		RunID:                   n.RunID,
+		WaveIndex:               n.WaveIndex,
+		Kind:                    n.Kind,
+		ProjectID:               n.ProjectID,
+		RepoPath:                n.RepoPath,
+		WorktreePath:            n.WorktreePath,
+		LockClass:               n.LockClass,
+		Backend:                 n.Backend,
+		ResourceLock:            n.ResourceLock,
+		Title:                   n.Title,
+		PromptSpec:              n.PromptSpec,
+		WorkerSessionID:         n.WorkerSessionID,
+		Status:                  n.Status,
+		ResolutionState:         n.ResolutionState,
+		ConsecutiveGateFailures: n.ConsecutiveGateFailures,
+		CompletedOrder:          n.CompletedOrder,
+		ErrorSummary:            n.ErrorSummary,
+		UpdatedAt:               n.UpdatedAt,
+	}
+}
+
+func toFlowRunJSON(rv flow.RunView) flowRunJSON {
+	nodes := make([]flowNodeJSON, len(rv.Nodes))
+	for i, n := range rv.Nodes {
+		nodes[i] = toFlowNodeJSON(n)
+	}
+	edges := make([]flowEdgeJSON, len(rv.Edges))
+	for i, e := range rv.Edges {
+		edges[i] = flowEdgeJSON{From: e.From, To: e.To}
+	}
+	return flowRunJSON{
+		ID:          rv.ID,
+		Title:       rv.Title,
+		CurrentWave: rv.CurrentWave,
+		TotalWaves:  rv.TotalWaves,
+		Status:      rv.Status,
+		CreatedAt:   rv.CreatedAt,
+		FinishedAt:  rv.FinishedAt,
+		Nodes:       nodes,
+		Edges:       edges,
+	}
+}
+
+func (s *Server) isAllowedRepoPath(repoPath string) bool {
+	cand := filepath.Clean(repoPath)
+	if !filepath.IsAbs(cand) {
+		return false
+	}
+	for _, pc := range s.cfg.Projects {
+		if pc.RootPath == "" {
+			continue
+		}
+		cleanRoot := filepath.Clean(pc.RootPath)
+		if cand == cleanRoot {
+			return true
+		}
+		if evalCand, err1 := filepath.EvalSymlinks(cand); err1 == nil {
+			if evalRoot, err2 := filepath.EvalSymlinks(cleanRoot); err2 == nil && evalCand == evalRoot {
+				return true
+			}
+		}
+	}
+	wtRoot := filepath.Clean(s.worktreesRoot())
+	if strings.HasPrefix(cand, wtRoot+string(filepath.Separator)) {
+		// Also verify symlink resolution stays strictly inside worktreesRoot when path exists.
+		check := cand
+		for {
+			if evalCheck, err := filepath.EvalSymlinks(check); err == nil {
+				evalWT := wtRoot
+				if er, err2 := filepath.EvalSymlinks(wtRoot); err2 == nil {
+					evalWT = er
+				}
+				return strings.HasPrefix(evalCheck, evalWT+string(filepath.Separator)) || evalCheck == evalWT
+			}
+			parent := filepath.Dir(check)
+			if parent == check {
+				break
+			}
+			check = parent
+		}
+		return true
+	}
+	return false
+}
+
 func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 	if s.flow == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
@@ -221,13 +409,72 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
+	if req.Start && s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new flow start")
+		return
+	}
+	if req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
+		pid := strings.TrimSpace(*req.PrimaryProjectID)
+		if _, ok := s.projectConfigByID(pid); !ok {
+			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown primary_project_id %q", pid))
+			return
+		}
+		req.PrimaryProjectID = &pid
+	}
+	for _, lid := range req.LinkedProjectIDs {
+		lid = strings.TrimSpace(lid)
+		if lid == "" {
+			continue
+		}
+		if _, ok := s.projectConfigByID(lid); !ok {
+			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown linked_project_id %q", lid))
+			return
+		}
+	}
+	if req.OriginSessionID != nil && strings.TrimSpace(*req.OriginSessionID) != "" {
+		osid := strings.TrimSpace(*req.OriginSessionID)
+		if _, serr := s.loadSessionRow(r.Context(), osid); serr != nil {
+			if errors.Is(serr, db.ErrSessionNotFound) {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_origin_session", fmt.Sprintf("origin_session_id %q not found", osid))
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "db_error", serr.Error())
+			return
+		}
+		req.OriginSessionID = &osid
+	}
+	if trimmedID := strings.TrimSpace(req.ID); trimmedID != "" {
+		var exists int
+		if qerr := s.store.Reader().QueryRowContext(r.Context(), `SELECT COUNT(*) FROM flow_runs WHERE id = ?;`, trimmedID).Scan(&exists); qerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
+			return
+		}
+		if exists > 0 {
+			writeJSONError(w, http.StatusConflict, "already_exists", fmt.Sprintf("flow run %q already exists", trimmedID))
+			return
+		}
+		req.ID = trimmedID
+	}
+
 	nodes := make([]flow.NodeSpec, len(req.Nodes))
 	for i, n := range req.Nodes {
+		pid := strings.TrimSpace(n.ProjectID)
+		if pid != "" {
+			if _, ok := s.projectConfigByID(pid); !ok {
+				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("node %q references unknown project_id %q", n.ID, pid))
+				return
+			}
+		}
+		repoPath := strings.TrimSpace(n.RepoPath)
+		if repoPath != "" && !s.isAllowedRepoPath(repoPath) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_repo_path", fmt.Sprintf("node %q repo_path must match a configured project or managed worktree", n.ID))
+			return
+		}
 		nodes[i] = flow.NodeSpec{
 			ID:           n.ID,
 			Kind:         n.Kind,
-			ProjectID:    n.ProjectID,
-			RepoPath:     n.RepoPath,
+			ProjectID:    pid,
+			RepoPath:     repoPath,
 			LockClass:    n.LockClass,
 			Backend:      n.Backend,
 			Title:        n.Title,
@@ -258,6 +505,10 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_node_spec", err.Error())
 			return
 		}
+		if strings.Contains(err.Error(), "UNIQUE constraint failed") {
+			writeJSONError(w, http.StatusConflict, "already_exists", err.Error())
+			return
+		}
 		writeJSONError(w, http.StatusInternalServerError, "flow_error", err.Error())
 		return
 	}
@@ -271,7 +522,7 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 			}
 		}()
 	}
-	s.writeJSON(w, http.StatusCreated, rv)
+	s.writeJSON(w, http.StatusCreated, toFlowRunJSON(rv))
 }
 
 func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
@@ -289,7 +540,7 @@ func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "flow_error", err.Error())
 		return
 	}
-	s.writeJSON(w, http.StatusOK, rv)
+	s.writeJSON(w, http.StatusOK, toFlowRunJSON(rv))
 }
 
 func (s *Server) handleDeleteFlow(w http.ResponseWriter, r *http.Request) {
@@ -365,7 +616,7 @@ func (s *Server) handleSteerFlowNode(w http.ResponseWriter, r *http.Request) {
 		}
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"action": "retry",
-			"node":   nv,
+			"node":   toFlowNodeJSON(nv),
 		})
 	case "skip":
 		if err := s.flow.SkipNode(ctx, runID, nodeID); err != nil {
@@ -395,6 +646,10 @@ func (s *Server) handleSteerFlowNode(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAckFlowNode(w http.ResponseWriter, r *http.Request) {
 	if s.flow == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
+		return
+	}
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
 		return
 	}
 	runID := r.PathValue("run_id")
@@ -557,6 +812,9 @@ func (s *Server) scanReversibleFacts(ctx context.Context) []reversibleFactView {
 }
 
 func (s *Server) ingestIncident(ctx context.Context, jobID, fingerprint, summary string, severity int, projectID *string, cooldownSec int64) (status string, alerted bool, deduplicated bool, rollingSID string, resolvedCount int64, err error) {
+	s.incidentMu.Lock()
+	defer s.incidentMu.Unlock()
+
 	nowUnix := s.clock.Now().Unix()
 	if cooldownSec <= 0 {
 		cooldownSec = DefaultIncidentCooldownSec
@@ -581,7 +839,7 @@ func (s *Server) ingestIncident(ctx context.Context, jobID, fingerprint, summary
 	var prevAlerted sql.NullInt64
 	var prevRoll sql.NullString
 	var prevCooldown int64
-	qerr := s.store.Reader().QueryRowContext(ctx,
+	qerr := s.store.Writer().QueryRowContext(ctx,
 		`SELECT last_fingerprint, last_alerted_at, rolling_session_id, cooldown_sec FROM incident_fingerprints WHERE job_id = ?;`,
 		jobID,
 	).Scan(&prevFP, &prevAlerted, &prevRoll, &prevCooldown)
@@ -600,7 +858,7 @@ func (s *Server) ingestIncident(ctx context.Context, jobID, fingerprint, summary
 
 	if prevRoll.Valid && prevRoll.String != "" {
 		var exists int
-		if eerr := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?;`, prevRoll.String).Scan(&exists); eerr == nil && exists > 0 {
+		if eerr := s.store.Writer().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?;`, prevRoll.String).Scan(&exists); eerr == nil && exists > 0 {
 			rollingSID = prevRoll.String
 		}
 	}
@@ -689,6 +947,10 @@ func (s *Server) createRollingIncidentSession(ctx context.Context, jobID string,
 		if pc, ok := s.projectConfigByID(*projectID); ok && pc.RootPath != "" {
 			wt = pc.RootPath
 		}
+	} else {
+		if merr := os.MkdirAll(wt, 0o700); merr != nil {
+			return "", fmt.Errorf("server: mkdir incident scratch: %w", merr)
+		}
 	}
 	if _, err := s.store.Writer().ExecContext(ctx, `
 		INSERT INTO sessions(
@@ -719,6 +981,14 @@ func (s *Server) handleIngestIncident(w http.ResponseWriter, r *http.Request) {
 	if jobID == "" || req.Severity == nil || *req.Severity < 0 {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "job_id and non-negative severity are required")
 		return
+	}
+	if req.ProjectID != nil && strings.TrimSpace(*req.ProjectID) != "" {
+		pid := strings.TrimSpace(*req.ProjectID)
+		if _, ok := s.projectConfigByID(pid); !ok {
+			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown project_id %q", pid))
+			return
+		}
+		req.ProjectID = &pid
 	}
 	status, alerted, dedup, rollingSID, resolved, err := s.ingestIncident(
 		r.Context(), jobID, strings.TrimSpace(req.Fingerprint), strings.TrimSpace(req.Summary),
@@ -752,10 +1022,20 @@ func (s *Server) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if strings.TrimSpace(s.cfg.ForgejoWebhookSecretFile) != "" {
-		secret, rerr := os.ReadFile(s.cfg.ForgejoWebhookSecretFile)
+	if s.cfg.ForgejoWebhookSecretFile != "" {
+		secPath := strings.TrimSpace(s.cfg.ForgejoWebhookSecretFile)
+		if secPath == "" {
+			writeJSONError(w, http.StatusInternalServerError, "config_error", "webhook secret file path must not be blank")
+			return
+		}
+		secret, rerr := os.ReadFile(secPath)
 		if rerr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "config_error", "failed to read webhook secret file")
+			return
+		}
+		trimmedSecret := bytes.TrimSpace(secret)
+		if len(trimmedSecret) == 0 {
+			writeJSONError(w, http.StatusInternalServerError, "config_error", "webhook secret file is empty")
 			return
 		}
 		sig := strings.TrimSpace(r.Header.Get("X-Forgejo-Signature"))
@@ -768,7 +1048,7 @@ func (s *Server) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 		if sig != "" && !strings.HasPrefix(sig, "sha256=") {
 			sig = "sha256=" + sig
 		}
-		if !notify.VerifyHMACSignature(bytes.TrimSpace(secret), body, sig) {
+		if !notify.VerifyHMACSignature(trimmedSecret, body, sig) {
 			writeJSONError(w, http.StatusUnauthorized, "invalid_signature", "webhook HMAC-SHA256 verification failed")
 			return
 		}
@@ -793,6 +1073,29 @@ func (s *Server) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 	if jerr := json.Unmarshal(body, &payload); jerr != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid webhook JSON: "+jerr.Error())
 		return
+	}
+	deliveryID := strings.TrimSpace(r.Header.Get("X-Forgejo-Delivery"))
+	if deliveryID == "" {
+		deliveryID = strings.TrimSpace(r.Header.Get("X-Gitea-Delivery"))
+	}
+	if deliveryID != "" {
+		now := s.clock.Now()
+		s.webhookMu.Lock()
+		for k, exp := range s.webhookDeliveries {
+			if !now.Before(exp) {
+				delete(s.webhookDeliveries, k)
+			}
+		}
+		if exp, seen := s.webhookDeliveries[deliveryID]; seen && now.Before(exp) {
+			s.webhookMu.Unlock()
+			s.writeJSON(w, http.StatusOK, map[string]any{
+				"status":      "deduplicated",
+				"delivery_id": deliveryID,
+			})
+			return
+		}
+		s.webhookDeliveries[deliveryID] = now.Add(DefaultWebhookDeliveryTTL)
+		s.webhookMu.Unlock()
 	}
 	repo := strings.TrimSpace(payload.Repository.FullName)
 	if repo == "" {
@@ -857,12 +1160,13 @@ func (s *Server) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 		if strings.TrimSpace(s.cfg.Execution.OffloadBrokerURL) != "" {
 			backend = "offload"
 		}
+		reproNodeID := "repro-" + strings.ToLower(ulid.Make().String())
 		rv, ferr := s.flow.CreateRun(ctx, flow.RunSpec{
 			OriginSessionID: &rollingSID,
 			Title:           "CI Repro: " + repo + " / " + wf,
 			Nodes: []flow.NodeSpec{
 				{
-					ID:         "repro",
+					ID:         reproNodeID,
 					Kind:       flow.NodeKindExec,
 					LockClass:  "light",
 					Backend:    backend,
@@ -875,6 +1179,16 @@ func (s *Server) handleForgejoWebhook(w http.ResponseWriter, r *http.Request) {
 			s.reportErr(ferr)
 		} else {
 			flowRunID = rv.ID
+			if !s.fixtureMode {
+				runID := rv.ID
+				s.bgWG.Add(1)
+				go func() {
+					defer s.bgWG.Done()
+					if _, eerr := s.flow.ExecuteRun(s.bgCtx, runID); eerr != nil && !errors.Is(eerr, context.Canceled) {
+						s.reportErr(eerr)
+					}
+				}()
+			}
 		}
 	}
 	s.writeJSON(w, http.StatusAccepted, map[string]any{
@@ -953,6 +1267,14 @@ func (s *Server) handleMountTrialSkill(w http.ResponseWriter, r *http.Request) {
 		SrcDir    string `json:"src_dir"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if _, err := s.loadSessionRow(r.Context(), req.SessionID); err != nil {
+		if errors.Is(err, db.ErrSessionNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
 	mountedPath, err := knowledge.MountTrialSkill(s.cfg.RuntimeDir, req.SessionID, req.SkillName, req.SrcDir)

@@ -75,6 +75,8 @@ func SeedFixture(ctx context.Context, s *Server) error {
 	wtPath := filepath.Join(s.cfg.DataDir, "scratch", handoffSID)
 	if firstProjID != nil {
 		wtPath = s.cfg.Projects[0].RootPath
+	} else if err := os.MkdirAll(wtPath, 0o700); err != nil {
+		return fmt.Errorf("fixture: mkdir handoff scratch: %w", err)
 	}
 	if _, err := s.store.Writer().ExecContext(ctx, `
 		INSERT OR REPLACE INTO sessions(
@@ -132,13 +134,19 @@ func SeedFixture(ctx context.Context, s *Server) error {
 	// 3. Seed Visual Evidence PNG blobs + EvidenceManifestV2.
 	if s.blobs != nil {
 		visSID := "fix-visual-01"
+		visWT := s.scratchDirForSession(visSID)
+		if firstProjID != nil {
+			visWT = s.cfg.Projects[0].RootPath
+		} else if err := os.MkdirAll(visWT, 0o700); err != nil {
+			return fmt.Errorf("fixture: mkdir visual scratch: %w", err)
+		}
 		if _, err := s.store.Writer().ExecContext(ctx, `
 			INSERT OR REPLACE INTO sessions(
 				id, primary_project_id, linked_project_ids, title, source, task_kind, mode, unattended_mode,
 				worktree_path, role_id, engine_id, model_id, behavior_profile_id,
 				attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
 			) VALUES (?, ?, '[]', 'Compact composer visual verification', 'fixture', 'feature', 'act', 0, ?, ?, ?, ?, ?, 'idle', 1, 22, 0, ?);`,
-			visSID, firstProjID, wtPath, roleID, engineID, modelID, profID, nowUnix-60,
+			visSID, firstProjID, visWT, roleID, engineID, modelID, profID, nowUnix-60,
 		); err != nil {
 			return fmt.Errorf("fixture: insert visual session: %w", err)
 		}
