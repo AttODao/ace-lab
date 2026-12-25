@@ -1,0 +1,448 @@
+package acp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"strings"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/knowledge"
+	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/procutil"
+)
+
+// RunTurn checks QuotaGuard, runs Middleware PrePrompt, appends <system-state-delta> / <reanchor>,
+// executes session/prompt with at most 1 retry on crash/empty-SUCCESS/inline-poison/-32603,
+// parses <autonomous-decision> blocks, and runs Middleware PostResponse.
+func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResult, error) {
+	ms, err := m.getSession(req.SessionID)
+	if err != nil {
+		return TurnResult{}, err
+	}
+	ms.mu.Lock()
+	if ms.running {
+		ms.mu.Unlock()
+		return TurnResult{}, ErrAlreadyRunning
+	}
+	cfg := ms.cfg
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	doneCh := make(chan struct{})
+	ms.running = true
+	ms.turnCancel = turnCancel
+	ms.turnDone = doneCh
+	pendingDeltas := append([]string(nil), ms.pendingDeltas...)
+	ms.pendingDeltas = nil
+	ms.mu.Unlock()
+
+	deltasDispatched := false
+	defer func() {
+		turnCancel()
+		ms.mu.Lock()
+		if !deltasDispatched && len(pendingDeltas) > 0 {
+			ms.pendingDeltas = append(pendingDeltas, ms.pendingDeltas...)
+		}
+		ms.running = false
+		ms.turnCancel = nil
+		ms.turnDone = nil
+		ms.mu.Unlock()
+		close(doneCh)
+	}()
+
+	// QuotaGuard hard stop before spawning any engine driver.
+	if m.quota != nil {
+		if _, qerr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID); qerr != nil {
+			return TurnResult{SessionID: req.SessionID}, qerr
+		}
+	}
+
+	// Engine PreTurnCommand fail-closed hook before spawning or prompting the engine driver.
+	if len(cfg.EngineSpec.PreTurnCommand) > 0 {
+		if perr := runEnginePreTurnCommand(turnCtx, cfg.EngineID, cfg.EngineSpec, cfg.WorktreePath, m.clock); perr != nil {
+			return TurnResult{SessionID: req.SessionID}, perr
+		}
+	}
+
+	userText := req.UserPrompt
+	if m.middleware != nil {
+		var merr error
+		userText, merr = m.middleware.RunPrePrompt(turnCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
+			SessionID: cfg.SessionID,
+			TurnSeq:   req.TurnSeq,
+			RoleID:    string(cfg.RoleID),
+			ModelID:   cfg.ModelID,
+		}, userText)
+		if merr != nil {
+			return TurnResult{SessionID: req.SessionID}, merr
+		}
+	}
+
+	// Collect append-only state deltas (mode switches, newly matched paths: rules, unattended mode).
+	var deltaParts []string
+	deltaParts = append(deltaParts, pendingDeltas...)
+	deltaParts = append(deltaParts, req.StateDeltas...)
+
+	if len(req.TouchedPaths) > 0 && ms.knowledgeTracker != nil {
+		newRules, rerr := ms.knowledgeTracker.MatchNewRules(req.TouchedPaths)
+		if rerr != nil {
+			return TurnResult{SessionID: req.SessionID}, rerr
+		}
+		if ruleBlock := knowledge.FormatRuleStateDelta(newRules); ruleBlock != "" {
+			deltaParts = append(deltaParts, ruleBlock)
+		}
+	}
+
+	var sections []string
+	stateDeltaAppended := false
+	if len(deltaParts) > 0 {
+		stateDeltaAppended = true
+		var plain []string
+		for _, dp := range deltaParts {
+			if strings.HasPrefix(strings.TrimSpace(dp), "<system-state-delta") {
+				sections = append(sections, strings.TrimSpace(dp))
+			} else {
+				plain = append(plain, dp)
+			}
+		}
+		if blk := FormatSystemStateDelta(plain...); blk != "" {
+			sections = append(sections, blk)
+		}
+	}
+	if cfg.UnattendedMode {
+		stateDeltaAppended = true
+		sections = append(sections, UnattendedDeltaBlock())
+	}
+	if reanchor := FormatReanchor(cfg.Profile.PromptOverlay.DynamicTailReanchor, req.ReanchorVars); reanchor != "" {
+		sections = append(sections, reanchor)
+	}
+	if stateDeltaAppended && m.store != nil {
+		deltaSummary := strings.Join(deltaParts, "; ")
+		if deltaSummary == "" {
+			deltaSummary = "unattended mode active"
+		}
+		deltaSummary = procutil.TruncateUTF8Bytes(deltaSummary, db.MaxEventSummaryBytes)
+		if _, err := m.store.InsertEvent(turnCtx, db.EventRecord{
+			SessionID:   cfg.SessionID,
+			TurnSeq:     req.TurnSeq,
+			Layer:       1,
+			Kind:        "state_delta",
+			SummaryText: deltaSummary,
+			CreatedAt:   m.clock.Now().Unix(),
+		}); err != nil {
+			return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: record state_delta event: %w", err)
+		}
+	}
+
+	buildPrompt := func(replayPrefix string) string {
+		var parts []string
+		if replayPrefix != "" {
+			parts = append(parts, replayPrefix)
+		}
+		parts = append(parts, sections...)
+		parts = append(parts, userText)
+		return strings.Join(parts, "\n\n")
+	}
+
+	var lastErr error
+	var replayPrefix string
+	retries := 0
+	for attempt := 0; attempt < 2; attempt++ {
+		forceNew := attempt > 0
+		drv, acpSID, prefixSHA, derr := m.ensureDriver(turnCtx, ms, forceNew)
+		if derr != nil {
+			lastErr = derr
+			if turnCtx.Err() != nil {
+				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+			}
+			if attempt == 0 && isRetryableTurnErr(derr) {
+				retries++
+				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+				continue
+			}
+			break
+		}
+		fullPrompt := buildPrompt(replayPrefix)
+		blocks := make([]PromptContentBlock, 0, 1+len(req.Images))
+		blocks = append(blocks, PromptContentBlock{Type: "text", Text: fullPrompt})
+		blocks = append(blocks, req.Images...)
+
+		deltasDispatched = true
+		res, perr := drv.Prompt(turnCtx, acpSID, blocks)
+		if perr == nil {
+			if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 {
+				perr = ErrEmptySuccess
+			} else if tok, poisoned := DetectInlineAPIError(res.Text); poisoned {
+				perr = fmt.Errorf("%w: matched %q", ErrInlineAPIError, tok)
+			}
+		}
+		if perr != nil {
+			if turnCtx.Err() != nil {
+				shouldClose := false
+				m.mu.Lock()
+				ms.mu.Lock()
+				if ms.driver == drv {
+					ms.driver = nil
+					ms.acpSessionID = ""
+				}
+				ms.mu.Unlock()
+				refs, anyRunning := m.driverRefsLocked(drv)
+				shouldClose = refs == 0 && !anyRunning
+				m.mu.Unlock()
+				if shouldClose {
+					drv.Close()
+				} else if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+					return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+				}
+				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+			}
+
+			if isRetryableTurnErr(perr) {
+				// Poisoned/crashed driver: detach all sessions sharing drv and close immediately.
+				var detached []detachedSession
+				m.mu.Lock()
+				for _, other := range m.sessions {
+					other.mu.Lock()
+					if other.driver == drv {
+						if other != ms {
+							detached = append(detached, detachedSession{
+								runtimeDir:   other.cfg.RuntimeDir,
+								steerDir:     other.cfg.SteerDir,
+								sessionID:    other.cfg.SessionID,
+								acpSessionID: other.acpSessionID,
+							})
+						}
+						other.driver = nil
+						other.acpSessionID = ""
+					}
+					other.mu.Unlock()
+				}
+				m.mu.Unlock()
+				drv.Close()
+				m.cleanupDetached(turnCtx, detached)
+				if cerr := CleanupSessionRuntimeDir(turnCtx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID); cerr != nil {
+					if m.bus != nil {
+						m.bus.Publish(notify.Event{
+							SessionID: cfg.SessionID,
+							Kind:      "warning",
+							Summary:   cerr.Error(),
+							CreatedAt: m.clock.Now().Unix(),
+						})
+					}
+				}
+			} else {
+				shouldClose := false
+				m.mu.Lock()
+				ms.mu.Lock()
+				if ms.driver == drv {
+					ms.driver = nil
+					ms.acpSessionID = ""
+				}
+				ms.mu.Unlock()
+				refs, anyRunning := m.driverRefsLocked(drv)
+				shouldClose = refs == 0 && !anyRunning
+				m.mu.Unlock()
+				if shouldClose {
+					drv.Close()
+				} else if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+					perr = errors.Join(perr, serr)
+				}
+			}
+
+			lastErr = perr
+			if attempt == 0 && isRetryableTurnErr(perr) {
+				retries++
+				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+				continue
+			}
+			break
+		}
+
+		assistantText := res.Text
+		var decisions []AutonomousDecision
+		var decErrs []string
+		if cfg.UnattendedMode {
+			decisions, decErrs = ParseAutonomousDecisions(assistantText)
+		}
+		if m.middleware != nil {
+			var merr error
+			assistantText, merr = m.middleware.RunPostResponse(turnCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
+				SessionID: cfg.SessionID,
+				TurnSeq:   req.TurnSeq,
+				RoleID:    string(cfg.RoleID),
+				ModelID:   cfg.ModelID,
+			}, assistantText)
+			if merr != nil {
+				return TurnResult{SessionID: req.SessionID}, merr
+			}
+		}
+		if m.store != nil && len(decisions) > 0 {
+			decJSON, merr := json.Marshal(decisions)
+			if merr != nil {
+				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: marshal autonomous decisions: %w", merr)
+			}
+			if _, uerr := m.store.Writer().ExecContext(turnCtx,
+				`UPDATE checkpoints SET autonomous_decisions_json = ? WHERE session_id = ? AND turn_seq = ?;`,
+				string(decJSON), cfg.SessionID, req.TurnSeq,
+			); uerr != nil {
+				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: persist autonomous decisions: %w", uerr)
+			}
+		}
+		ms.mu.Lock()
+		ms.history = append(ms.history, TurnRecord{
+			TurnSeq:    req.TurnSeq,
+			UserPrompt: req.UserPrompt,
+			Assistant:  assistantText,
+		})
+		ms.mu.Unlock()
+		ms.replanTracker.Reset()
+		return TurnResult{
+			SessionID:           cfg.SessionID,
+			ACPSessionID:        acpSID,
+			FrozenPrefixSHA256:  prefixSHA,
+			AssistantText:       assistantText,
+			ToolCalls:           res.ToolCalls,
+			StopReason:          res.StopReason,
+			Retries:             retries,
+			AutonomousDecisions: decisions,
+			DecisionErrors:      decErrs,
+			PromptSent:          fullPrompt,
+			StateDeltaAppended:  stateDeltaAppended,
+		}, nil
+	}
+
+	if turnCtx.Err() != nil {
+		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+	}
+	// Transition session to errored only on non-canceled failure.
+	if m.store != nil {
+		if _, uerr := m.store.Writer().ExecContext(turnCtx,
+			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ?;`,
+			lastErr.Error(), m.clock.Now().Unix(), cfg.SessionID,
+		); uerr != nil {
+			return TurnResult{SessionID: req.SessionID}, errors.Join(lastErr, fmt.Errorf("acp: mark session errored: %w", uerr))
+		}
+	}
+	if retries > 0 {
+		return TurnResult{SessionID: req.SessionID}, fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
+	}
+	return TurnResult{SessionID: req.SessionID}, lastErr
+}
+
+func isRetryableTurnErr(err error) bool {
+	if errors.Is(err, ErrWorkerCrashed) || errors.Is(err, ErrEmptySuccess) || errors.Is(err, ErrInlineAPIError) {
+		return true
+	}
+	var rpcErr *RPCError
+	if errors.As(err, &rpcErr) && rpcErr.Code == -32603 {
+		return true
+	}
+	return false
+}
+
+func (m *WorkerManager) prepareReplay(ctx context.Context, ms *managedSession, cfg SessionConfig, req TurnRequest) string {
+	history := req.History
+	if len(history) == 0 {
+		ms.mu.Lock()
+		history = append([]TurnRecord(nil), ms.history...)
+		ms.mu.Unlock()
+	}
+	var pruned []TurnRecord
+	if len(history) > 0 {
+		p, err := PruneHistoryStage1(ctx, history, req.TurnSeq, cfg.Profile.ContextPolicy.PruneAfterTurns, m.blobs, m.store, m.clock.Now().Unix())
+		if err == nil {
+			pruned = p
+		} else {
+			pruned = history
+		}
+	}
+	var gitStatus, gitDiffStat string
+	if cfg.WorktreePath != "" {
+		gitStatus = runQuietGit(ctx, cfg.WorktreePath, "status", "--short")
+		gitDiffStat = runQuietGit(ctx, cfg.WorktreePath, "diff", "--stat")
+	}
+	return FormatReplayContext(pruned, gitStatus, gitDiffStat)
+}
+
+func runQuietGit(ctx context.Context, dir string, args ...string) string {
+	gctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(gctx, "git", args...)
+	cmd.Dir = dir
+	var stdout bytes.Buffer
+	cmd.Stdout = &stdout
+	if err := cmd.Run(); err != nil {
+		return ""
+	}
+	return stdout.String()
+}
+
+func runEnginePreTurnCommand(ctx context.Context, engineID string, spec config.EngineSpec, cwd string, clock config.Clock) error {
+	if len(spec.PreTurnCommand) == 0 {
+		return nil
+	}
+	timeoutSec := spec.PreTurnTimeoutS
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	cmd := exec.Command(spec.PreTurnCommand[0], spec.PreTurnCommand[1:]...)
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	cmd.SysProcAttr = procutil.NewSysProcAttr()
+	if len(spec.Env) > 0 {
+		extra := make([]EnvPair, 0, len(spec.Env))
+		for k, v := range spec.Env {
+			extra = append(extra, EnvPair{Name: k, Value: v})
+		}
+		cmd.Env = mergeProcessEnv(os.Environ(), extra)
+	}
+	outBuf := &procutil.Ring64K{}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+	cmd.WaitDelay = 500 * time.Millisecond
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("acp: pre_turn_command for engine %q start failed: %w", engineID, err)
+	}
+	pgid := cmd.Process.Pid
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-waitCh:
+		if err == nil {
+			return nil
+		}
+		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(strings.TrimSpace(outBuf.String()), 512))
+		if excerpt != "" {
+			return fmt.Errorf("acp: pre_turn_command for engine %q failed: %w (output: %s)", engineID, err, excerpt)
+		}
+		return fmt.Errorf("acp: pre_turn_command for engine %q failed: %w", engineID, err)
+	case <-cmdCtx.Done():
+		var after procutil.AfterFunc
+		if clock != nil {
+			after = clock.After
+		}
+		abortErr := cmdCtx.Err()
+		if kerr := procutil.KillProcessGroup(pgid, after, 200*time.Millisecond, 200*time.Millisecond, 250*time.Millisecond, waitCh); kerr != nil {
+			abortErr = errors.Join(abortErr, kerr)
+		}
+		excerpt := strings.TrimSpace(procutil.TruncateUTF8Preview(strings.TrimSpace(outBuf.String()), 512))
+		if excerpt != "" {
+			return fmt.Errorf("acp: pre_turn_command for engine %q aborted: %w (output: %s)", engineID, abortErr, excerpt)
+		}
+		return fmt.Errorf("acp: pre_turn_command for engine %q aborted: %w", engineID, abortErr)
+	}
+}

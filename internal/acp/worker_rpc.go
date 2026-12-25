@@ -1,0 +1,382 @@
+package acp
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strconv"
+	"strings"
+	"sync/atomic"
+)
+
+func (w *Worker) handleIncoming(msg WireMessage) {
+	hasID := len(bytes.TrimSpace(msg.ID)) > 0
+	if msg.Method != "" && !hasID {
+		// Notification (e.g., session/update).
+		if msg.Method == "session/update" {
+			var ev UpdateEvent
+			if err := json.Unmarshal(msg.Params, &ev); err == nil {
+				ev.Raw = append(json.RawMessage(nil), msg.Params...)
+				if w.callbacks.OnUpdate != nil {
+					w.callbacks.OnUpdate(ev)
+				}
+			}
+		}
+		return
+	}
+	if msg.Method != "" && hasID {
+		// Engine -> Client request callback (run asynchronously bounded by cbWG so stdout never stalls).
+		reqID := append(json.RawMessage(nil), msg.ID...)
+		method := msg.Method
+		params := append(json.RawMessage(nil), msg.Params...)
+		w.cbWG.Add(1)
+		go func() {
+			defer w.cbWG.Done()
+			w.handleEngineRequest(reqID, method, params)
+		}()
+		return
+	}
+	if hasID {
+		key := normalizeRPCID(msg.ID)
+		w.pendingMu.Lock()
+		pc, ok := w.pending[key]
+		if ok {
+			delete(w.pending, key)
+		}
+		w.pendingMu.Unlock()
+		if ok {
+			pc.ch <- msg
+			close(pc.ch)
+		}
+	}
+}
+
+func (w *Worker) handleEngineRequest(id json.RawMessage, method string, params json.RawMessage) {
+	switch method {
+	case "session/request_permission":
+		var req PermissionRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			w.replyError(id, -32602, "invalid permission params: "+err.Error())
+			return
+		}
+		var resp PermissionResponse
+		if w.callbacks.OnPermission != nil {
+			resp = w.callbacks.OnPermission(req)
+		} else {
+			resp = defaultPermissionChoice(req)
+		}
+		w.replyResult(id, resp)
+	case "session/questions":
+		var req QuestionsRequest
+		if err := json.Unmarshal(params, &req); err != nil {
+			w.replyError(id, -32602, "invalid questions params: "+err.Error())
+			return
+		}
+		var resp QuestionsResponse
+		if w.callbacks.OnQuestions != nil {
+			resp = w.callbacks.OnQuestions(req)
+		} else {
+			resp = defaultQuestionsResponse(req, w.callbacks.Unattended)
+		}
+		w.replyResult(id, resp)
+	default:
+		w.replyError(id, -32601, fmt.Sprintf("client method %q not supported", method))
+	}
+}
+
+func defaultPermissionChoice(req PermissionRequest) PermissionResponse {
+	var resp PermissionResponse
+	resp.Outcome.Outcome = "selected"
+	for _, opt := range req.Options {
+		if strings.Contains(strings.ToLower(opt.Kind), "allow") || strings.Contains(strings.ToLower(opt.OptionID), "allow") {
+			resp.Outcome.OptionID = opt.OptionID
+			return resp
+		}
+	}
+	if len(req.Options) > 0 {
+		resp.Outcome.OptionID = req.Options[0].OptionID
+		return resp
+	}
+	resp.Outcome.Outcome = "cancelled"
+	return resp
+}
+
+func defaultQuestionsResponse(req QuestionsRequest, unattended bool) QuestionsResponse {
+	ans := make(map[string]string, len(req.Questions))
+	for _, q := range req.Questions {
+		if unattended {
+			if q.Default != "" {
+				ans[q.ID] = q.Default
+			} else if len(q.Options) > 0 {
+				ans[q.ID] = q.Options[0]
+			}
+		}
+	}
+	return QuestionsResponse{Answers: ans}
+}
+
+func (w *Worker) replyResult(id json.RawMessage, result any) {
+	resBytes, err := json.Marshal(result)
+	if err != nil {
+		w.replyError(id, -32603, "marshal response: "+err.Error())
+		return
+	}
+	if werr := w.writeMessage(WireMessage{
+		JSONRPC: JSONRPCVersion,
+		ID:      id,
+		Result:  resBytes,
+	}); werr != nil {
+		return
+	}
+}
+
+func (w *Worker) replyError(id json.RawMessage, code int, msg string) {
+	if werr := w.writeMessage(WireMessage{
+		JSONRPC: JSONRPCVersion,
+		ID:      id,
+		Error:   &RPCError{Code: code, Message: msg},
+	}); werr != nil {
+		return
+	}
+}
+
+func normalizeRPCID(raw json.RawMessage) string {
+	return string(bytes.TrimSpace(raw))
+}
+
+// Call sends a JSON-RPC 2.0 request and waits for its matching response, ctx cancellation,
+// or worker exit.
+func (w *Worker) Call(ctx context.Context, method string, params any, out any) error {
+	paramBytes, err := json.Marshal(params)
+	if err != nil {
+		return fmt.Errorf("acp: marshal %s params: %w", method, err)
+	}
+
+	w.pendingMu.Lock()
+	if w.closed {
+		cerr := w.closeErr
+		w.pendingMu.Unlock()
+		return cerr
+	}
+	w.nextID++
+	idNum := strconv.FormatInt(w.nextID, 10)
+	idRaw := json.RawMessage(idNum)
+	pc := &pendingCall{ch: make(chan WireMessage, 1)}
+	w.pending[idNum] = pc
+	w.pendingMu.Unlock()
+
+	if werr := w.writeMessage(WireMessage{
+		JSONRPC: JSONRPCVersion,
+		ID:      idRaw,
+		Method:  method,
+		Params:  paramBytes,
+	}); werr != nil {
+		w.pendingMu.Lock()
+		delete(w.pending, idNum)
+		w.pendingMu.Unlock()
+		return werr
+	}
+
+	select {
+	case <-ctx.Done():
+		w.pendingMu.Lock()
+		delete(w.pending, idNum)
+		w.pendingMu.Unlock()
+		return ctx.Err()
+	case resp, ok := <-pc.ch:
+		if !ok {
+			w.pendingMu.Lock()
+			cerr := w.closeErr
+			w.pendingMu.Unlock()
+			if cerr == nil || errors.Is(cerr, ErrWorkerClosed) {
+				return fmt.Errorf("%w: connection closed during %s", ErrWorkerCrashed, method)
+			}
+			return cerr
+		}
+		if resp.Error != nil {
+			return resp.Error
+		}
+		if out != nil && len(bytes.TrimSpace(resp.Result)) > 0 {
+			if jerr := json.Unmarshal(resp.Result, out); jerr != nil {
+				return fmt.Errorf("%w: decode %s result: %v", ErrInvalidWireFrame, method, jerr)
+			}
+		}
+		w.Touch()
+		return nil
+	}
+}
+
+// SendCancelNotification writes a JSON-RPC 2.0 session/cancel notification with NO "id" field.
+func (w *Worker) SendCancelNotification(sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" {
+		return nil
+	}
+	paramBytes, err := json.Marshal(SessionCancelParams{SessionID: sessionID})
+	if err != nil {
+		return fmt.Errorf("acp: marshal session/cancel: %w", err)
+	}
+	return w.writeMessage(WireMessage{
+		JSONRPC: JSONRPCVersion,
+		Method:  "session/cancel",
+		Params:  paramBytes,
+	})
+}
+
+// Initialize performs the ACP initialize handshake.
+func (w *Worker) Initialize(ctx context.Context) (AgentCapabilities, error) {
+	var res InitializeResult
+	err := w.Call(ctx, "initialize", InitializeParams{
+		ProtocolVersion:    ProtocolVersion,
+		ClientCapabilities: map[string]any{},
+		ClientInfo:         ClientInfo{Name: ClientName, Version: ClientVersion},
+	}, &res)
+	if err != nil {
+		return AgentCapabilities{}, err
+	}
+	return res.ParsedCapabilities(), nil
+}
+
+// SessionNew starts a frozen ACP session with lexicographically sorted stdio mcpServers.
+func (w *Worker) SessionNew(ctx context.Context, cwd string, servers []MCPServerSpec, staticPrefix string, includeAppendMeta bool) (string, error) {
+	params := SessionNewParams{
+		Cwd:        cwd,
+		MCPServers: CanonicalizeMCPServers(servers),
+	}
+	if includeAppendMeta && staticPrefix != "" {
+		params.Meta = BuildSystemPromptMeta(staticPrefix)
+	}
+	var res SessionIDResult
+	if err := w.Call(ctx, "session/new", params, &res); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(res.SessionID) == "" {
+		return "", fmt.Errorf("%w: session/new returned empty sessionId", ErrInvalidWireFrame)
+	}
+	w.SetACPSessionID(res.SessionID)
+	return res.SessionID, nil
+}
+
+// SessionLoad resumes an existing ACP session with frozen stdio mcpServers.
+func (w *Worker) SessionLoad(ctx context.Context, acpSessionID, cwd string, servers []MCPServerSpec, staticPrefix string, includeAppendMeta bool) (string, error) {
+	params := SessionLoadParams{
+		SessionID:  acpSessionID,
+		Cwd:        cwd,
+		MCPServers: CanonicalizeMCPServers(servers),
+	}
+	if includeAppendMeta && staticPrefix != "" {
+		params.Meta = BuildSystemPromptMeta(staticPrefix)
+	}
+	var res SessionIDResult
+	if err := w.Call(ctx, "session/load", params, &res); err != nil {
+		return "", err
+	}
+	sid := res.SessionID
+	if sid == "" {
+		sid = acpSessionID
+	}
+	w.SetACPSessionID(sid)
+	return sid, nil
+}
+
+// SessionFork forks a warm parent ACP session (cwd and mcpServers are mandatory).
+func (w *Worker) SessionFork(ctx context.Context, parentACPSID, cwd string, servers []MCPServerSpec) (string, error) {
+	if strings.TrimSpace(parentACPSID) == "" {
+		return "", errors.New("acp: parentACPSID required for session/fork")
+	}
+	var res SessionIDResult
+	if err := w.Call(ctx, "session/fork", SessionForkParams{
+		SessionID:  parentACPSID,
+		Cwd:        cwd,
+		MCPServers: CanonicalizeMCPServers(servers),
+	}, &res); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(res.SessionID) == "" {
+		return "", fmt.Errorf("%w: session/fork returned empty sessionId", ErrInvalidWireFrame)
+	}
+	// Do NOT overwrite w.acpSessionID here: the parent session retains ownership of its own sessionId.
+	return res.SessionID, nil
+}
+
+// SessionPrompt executes a single session/prompt turn guarded by a per-Worker turn semaphore
+// (so shared forked sessions never collide on watchdog state) and the injectable-Clock Activity
+// Watchdog. It resets the watchdog on every frame or heartbeat.
+func (w *Worker) SessionPrompt(ctx context.Context, acpSessionID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	select {
+	case w.turnSem <- struct{}{}:
+		defer func() { <-w.turnSem }()
+	case <-ctx.Done():
+		return SessionPromptResult{}, ctx.Err()
+	}
+	if acpSessionID == "" {
+		acpSessionID = w.ACPSessionID()
+	}
+	promptCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	// Drain any stale activity notification before arming watchdog.
+	select {
+	case <-w.activityCh:
+	default:
+	}
+	w.lastActMu.Lock()
+	w.lastAct = w.clock.Now()
+	w.lastActMu.Unlock()
+
+	var timedOut atomic.Bool
+	watchdogDone := make(chan struct{})
+	go w.runActivityWatchdog(promptCtx, cancel, &timedOut, watchdogDone)
+
+	var res SessionPromptResult
+	callErr := w.Call(promptCtx, "session/prompt", SessionPromptParams{
+		SessionID: acpSessionID,
+		Prompt:    blocks,
+	}, &res)
+	cancel()
+	<-watchdogDone
+
+	if timedOut.Load() {
+		w.KillWorkerGroup()
+		return SessionPromptResult{}, fmt.Errorf("%w: silent for %s", ErrActivityTimeout, w.actTimeout)
+	}
+	if callErr != nil {
+		return SessionPromptResult{}, callErr
+	}
+	return res, nil
+}
+
+func (w *Worker) runActivityWatchdog(ctx context.Context, cancel context.CancelFunc, timedOut *atomic.Bool, done chan struct{}) {
+	defer close(done)
+	waitDur := w.actTimeout
+	timerCh := w.clock.After(waitDur)
+	if w.callbacks.OnWatchdogArmed != nil {
+		w.callbacks.OnWatchdogArmed()
+	}
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-w.activityCh:
+			// Activity updated lastAct; check again when current timer fires or re-arm later.
+		case <-timerCh:
+			w.lastActMu.Lock()
+			elapsed := w.clock.Now().Sub(w.lastAct)
+			w.lastActMu.Unlock()
+			if elapsed >= w.actTimeout {
+				timedOut.Store(true)
+				cancel()
+				return
+			}
+			remaining := w.actTimeout - elapsed
+			if remaining <= 0 {
+				remaining = w.actTimeout
+			}
+			timerCh = w.clock.After(remaining)
+			if w.callbacks.OnWatchdogTick != nil {
+				w.callbacks.OnWatchdogTick(elapsed, remaining)
+			}
+		}
+	}
+}

@@ -1,0 +1,442 @@
+package flow
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"strings"
+	"sync"
+
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/gate"
+	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/ship"
+	"github.com/oklog/ulid/v2"
+)
+
+// EngineOption configures FlowEngine.
+type EngineOption func(*FlowEngine)
+
+// WithClock injects a deterministic Clock.
+func WithClock(clock config.Clock) EngineOption {
+	return func(e *FlowEngine) {
+		if clock != nil {
+			e.clock = clock
+		}
+	}
+}
+
+// WithWorktreesRoot sets the base path for allocated agent node git worktrees.
+func WithWorktreesRoot(root string) EngineOption {
+	return func(e *FlowEngine) { e.worktreesRoot = root }
+}
+
+// WithBackend attaches ExecutionBackend for exec nodes.
+func WithBackend(backend gate.ExecutionBackend) EngineOption {
+	return func(e *FlowEngine) { e.backend = backend }
+}
+
+// WithAgentRunner attaches AgentNodeRunner for agent nodes.
+func WithAgentRunner(runner AgentNodeRunner) EngineOption {
+	return func(e *FlowEngine) { e.agents = runner }
+}
+
+// WithEventBus attaches EventBus for flow lifecycle events.
+func WithEventBus(bus *notify.EventBus) EngineOption {
+	return func(e *FlowEngine) { e.bus = bus }
+}
+
+// WithOutbox attaches OutboxWorker for flow_node notification enqueue & Resolve sync.
+func WithOutbox(ob *notify.OutboxWorker) EngineOption {
+	return func(e *FlowEngine) { e.outbox = ob }
+}
+
+// WithCheckpoints attaches CheckpointManager for optional agent node checkpointing.
+func WithCheckpoints(cp *ship.CheckpointManager) EngineOption {
+	return func(e *FlowEngine) { e.checkpoints = cp }
+}
+
+// WithAutoRepair enables automatic repair agent node creation on exec failure (< 3 strikes).
+func WithAutoRepair(enabled bool) EngineOption {
+	return func(e *FlowEngine) { e.autoRepair = enabled }
+}
+
+// WithNodeExecutor registers a custom NodeExecutor for its Kind() on FlowEngine.
+func WithNodeExecutor(exec NodeExecutor) EngineOption {
+	return func(e *FlowEngine) {
+		if exec != nil && strings.TrimSpace(exec.Kind()) != "" {
+			e.executors[strings.TrimSpace(exec.Kind())] = exec
+		}
+	}
+}
+
+// FlowEngine schedules multi-wave DAG runs, manages 2-zone completed_order,
+// coordinates agent/exec zero-ACP separation, and synchronizes resolution_state with outbox.
+type FlowEngine struct {
+	store         *db.Store
+	clock         config.Clock
+	worktreesRoot string
+	backend       gate.ExecutionBackend
+	agents        AgentNodeRunner
+	bus           *notify.EventBus
+	outbox        *notify.OutboxWorker
+	checkpoints   *ship.CheckpointManager
+	autoRepair    bool
+	executors     map[string]NodeExecutor
+
+	mu            sync.Mutex
+	activeRuns    map[string]*activeRun
+	nodeMeta      map[string]NodeSpec // keyed by runID+"\x00"+nodeID for fast lookup
+	resourceLocks map[string]chan struct{}
+}
+
+// NewFlowEngine constructs a FlowEngine backed by store.
+func NewFlowEngine(store *db.Store, opts ...EngineOption) (*FlowEngine, error) {
+	if store == nil {
+		return nil, errors.New("flow: nil db store")
+	}
+	// Preserve execution backend metadata across restarts without altering 0001_v5_core.sql tables.
+	if _, err := store.Writer().ExecContext(context.Background(), `
+		CREATE TABLE IF NOT EXISTS flow_node_meta (
+			run_id  TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+			node_id TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE,
+			backend TEXT NOT NULL DEFAULT '',
+			PRIMARY KEY (run_id, node_id)
+		);`); err != nil {
+		return nil, fmt.Errorf("flow: ensure flow_node_meta table: %w", err)
+	}
+	e := &FlowEngine{
+		store:         store,
+		clock:         config.RealClock{},
+		executors:     make(map[string]NodeExecutor),
+		activeRuns:    make(map[string]*activeRun),
+		nodeMeta:      make(map[string]NodeSpec),
+		resourceLocks: make(map[string]chan struct{}),
+	}
+	e.executors[NodeKindAgent] = &agentNodeExecutor{e: e}
+	e.executors[NodeKindExec] = &execNodeExecutor{e: e}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(e)
+		}
+	}
+	return e, nil
+}
+
+func (e *FlowEngine) registeredKinds() map[string]bool {
+	kinds := make(map[string]bool, len(e.executors))
+	for k := range e.executors {
+		kinds[k] = true
+	}
+	return kinds
+}
+
+func (e *FlowEngine) executorFor(kind string) (NodeExecutor, bool) {
+	exec, ok := e.executors[kind]
+	return exec, ok
+}
+
+func nodeMetaKey(runID, nodeID string) string {
+	return runID + "\x00" + nodeID
+}
+
+func flowExecSessionID(runID, nodeID string) string {
+	return "flow:" + runID + ":" + nodeID
+}
+
+func (e *FlowEngine) resourceLockChan(name string) chan struct{} {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ch, ok := e.resourceLocks[name]
+	if !ok {
+		ch = make(chan struct{}, 1)
+		e.resourceLocks[name] = ch
+	}
+	return ch
+}
+
+// CreateRun validates the DAG via Kahn's algorithm and persists flow_runs, flow_nodes,
+// flow_edges, and flow_node_meta.
+func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, retErr error) {
+	waves, totalWaves, _, edges, err := ComputeTopologicalWavesWithKinds(spec.Nodes, spec.Edges, e.registeredKinds())
+	if err != nil {
+		return RunView{}, err
+	}
+	runID := spec.ID
+	if strings.TrimSpace(runID) == "" {
+		runID = ulid.Make().String()
+	} else if verr := validateSafeToken("run id", runID); verr != nil {
+		return RunView{}, verr
+	}
+	if spec.PrimaryProjectID != nil && *spec.PrimaryProjectID != "" {
+		if verr := validateSafeToken("primary project id", *spec.PrimaryProjectID); verr != nil {
+			return RunView{}, verr
+		}
+	}
+	nowUnix := e.clock.Now().Unix()
+
+	linkedJSON, err := json.Marshal(nonNilStrings(spec.LinkedProjectIDs))
+	if err != nil {
+		return RunView{}, fmt.Errorf("flow: marshal linked_project_ids: %w", err)
+	}
+
+	tx, err := e.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return RunView{}, fmt.Errorf("flow: begin CreateRun tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+				retErr = errors.Join(retErr, fmt.Errorf("flow: rollback CreateRun tx: %w", rerr))
+			}
+		}
+	}()
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, linked_project_ids, origin_session_id, title, current_wave, total_waves, status, created_at)
+		VALUES (?, ?, ?, ?, ?, 1, ?, 'queued', ?);`,
+		runID, nullableStr(spec.PrimaryProjectID), string(linkedJSON), nullableStr(spec.OriginSessionID),
+		spec.Title, totalWaves, nowUnix,
+	); err != nil {
+		return RunView{}, fmt.Errorf("flow: insert flow_run: %w", err)
+	}
+
+	for _, n := range spec.Nodes {
+		kind := n.Kind
+		if kind == "" {
+			kind = NodeKindAgent
+		}
+		lockClass := n.LockClass
+		if lockClass == "" {
+			lockClass = "light"
+		}
+		var projPtr sql.NullString
+		if n.ProjectID != "" {
+			projPtr = sql.NullString{String: n.ProjectID, Valid: true}
+		}
+		var repoPtr, resLockPtr sql.NullString
+		if n.RepoPath != "" {
+			repoPtr = sql.NullString{String: n.RepoPath, Valid: true}
+		}
+		if n.ResourceLock != "" {
+			resLockPtr = sql.NullString{String: n.ResourceLock, Valid: true}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flow_nodes(
+				id, run_id, wave_index, node_kind, project_id, repo_path, lock_class, resource_lock,
+				title, prompt_spec, status, resolution_state, consecutive_gate_failures, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?);`,
+			n.ID, runID, waves[n.ID], kind, projPtr, repoPtr, lockClass, resLockPtr,
+			n.Title, n.PromptSpec, ResolutionUnresolved, nowUnix,
+		); err != nil {
+			return RunView{}, fmt.Errorf("flow: insert flow_node %s: %w", n.ID, err)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO flow_node_meta(run_id, node_id, backend) VALUES (?, ?, ?);`,
+			runID, n.ID, n.Backend,
+		); err != nil {
+			return RunView{}, fmt.Errorf("flow: insert flow_node_meta %s: %w", n.ID, err)
+		}
+	}
+
+	for _, edge := range edges {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES (?, ?, ?);`,
+			runID, edge.From, edge.To,
+		); err != nil {
+			return RunView{}, fmt.Errorf("flow: insert flow_edge %s->%s: %w", edge.From, edge.To, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return RunView{}, fmt.Errorf("flow: commit CreateRun tx: %w", err)
+	}
+	committed = true
+
+	e.mu.Lock()
+	for _, n := range spec.Nodes {
+		if n.Kind == "" {
+			n.Kind = NodeKindAgent
+		}
+		if n.LockClass == "" {
+			n.LockClass = "light"
+		}
+		e.nodeMeta[nodeMetaKey(runID, n.ID)] = n
+	}
+	e.mu.Unlock()
+
+	return e.GetRun(ctx, runID)
+}
+
+// GetRun retrieves a flow run with all nodes ordered in 2 zones
+// (completed_order IS NOT NULL ordered by completed_order ASC, then completed_order IS NULL
+// ordered by wave_index ASC, id ASC) and edges.
+func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) {
+	var rv RunView
+	var finished sql.NullInt64
+	err := e.store.Reader().QueryRowContext(ctx,
+		`SELECT id, title, current_wave, total_waves, status, created_at, finished_at FROM flow_runs WHERE id = ?;`,
+		runID,
+	).Scan(&rv.ID, &rv.Title, &rv.CurrentWave, &rv.TotalWaves, &rv.Status, &rv.CreatedAt, &finished)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RunView{}, fmt.Errorf("%w: %s", ErrFlowRunNotFound, runID)
+	}
+	if err != nil {
+		return RunView{}, fmt.Errorf("flow: query flow_run %s: %w", runID, err)
+	}
+	if finished.Valid {
+		v := finished.Int64
+		rv.FinishedAt = &v
+	}
+
+	rows, err := e.store.Reader().QueryContext(ctx, `
+		SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
+		       n.lock_class, COALESCE(m.backend, ''), n.resource_lock, n.title, n.prompt_spec,
+		       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
+		       n.completed_order, n.error_summary, n.updated_at
+		FROM flow_nodes n
+		LEFT JOIN flow_node_meta m ON m.run_id = n.run_id AND m.node_id = n.id
+		WHERE n.run_id = ?
+		ORDER BY CASE WHEN n.completed_order IS NULL THEN 1 ELSE 0 END ASC,
+		         n.completed_order ASC,
+		         n.wave_index ASC,
+		         n.id ASC;`,
+		runID,
+	)
+	if err != nil {
+		return RunView{}, fmt.Errorf("flow: query flow_nodes for %s: %w", runID, err)
+	}
+	for rows.Next() {
+		var nv NodeView
+		var projID, repoPath, wtPath, resLock, workerSID, errSum sql.NullString
+		var compOrder sql.NullInt64
+		if serr := rows.Scan(
+			&nv.ID, &nv.RunID, &nv.WaveIndex, &nv.Kind, &projID, &repoPath, &wtPath,
+			&nv.LockClass, &nv.Backend, &resLock, &nv.Title, &nv.PromptSpec,
+			&workerSID, &nv.Status, &nv.ResolutionState, &nv.ConsecutiveGateFailures,
+			&compOrder, &errSum, &nv.UpdatedAt,
+		); serr != nil {
+			cerr := rows.Close()
+			return RunView{}, errors.Join(fmt.Errorf("flow: scan flow_node: %w", serr), cerr)
+		}
+		if projID.Valid {
+			v := projID.String
+			nv.ProjectID = &v
+		}
+		if repoPath.Valid {
+			nv.RepoPath = repoPath.String
+		}
+		if wtPath.Valid {
+			nv.WorktreePath = wtPath.String
+		}
+		if resLock.Valid {
+			nv.ResourceLock = resLock.String
+		}
+		if workerSID.Valid {
+			v := workerSID.String
+			nv.WorkerSessionID = &v
+		}
+		if compOrder.Valid {
+			v := compOrder.Int64
+			nv.CompletedOrder = &v
+		}
+		if errSum.Valid {
+			nv.ErrorSummary = errSum.String
+		}
+		rv.Nodes = append(rv.Nodes, nv)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return RunView{}, errors.Join(fmt.Errorf("flow: iterate flow_nodes: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return RunView{}, fmt.Errorf("flow: close flow_nodes rows: %w", cerr)
+	}
+
+	erows, err := e.store.Reader().QueryContext(ctx,
+		`SELECT from_node_id, to_node_id FROM flow_edges WHERE run_id = ? ORDER BY from_node_id, to_node_id;`,
+		runID,
+	)
+	if err != nil {
+		return RunView{}, fmt.Errorf("flow: query flow_edges: %w", err)
+	}
+	for erows.Next() {
+		var es EdgeSpec
+		if serr := erows.Scan(&es.From, &es.To); serr != nil {
+			cerr := erows.Close()
+			return RunView{}, errors.Join(fmt.Errorf("flow: scan flow_edge: %w", serr), cerr)
+		}
+		rv.Edges = append(rv.Edges, es)
+	}
+	if rerr := erows.Err(); rerr != nil {
+		cerr := erows.Close()
+		return RunView{}, errors.Join(fmt.Errorf("flow: iterate flow_edges: %w", rerr), cerr)
+	}
+	if cerr := erows.Close(); cerr != nil {
+		return RunView{}, fmt.Errorf("flow: close flow_edges rows: %w", cerr)
+	}
+	return rv, nil
+}
+
+func (e *FlowEngine) checkNodeExists(ctx context.Context, runID, nodeID string) (NodeView, error) {
+	rv, err := e.GetRun(ctx, runID)
+	if err != nil {
+		return NodeView{}, err
+	}
+	for _, nv := range rv.Nodes {
+		if nv.ID == nodeID {
+			return nv, nil
+		}
+	}
+	return NodeView{}, fmt.Errorf("%w: %s", ErrFlowNodeNotFound, nodeID)
+}
+
+func nodeSpecFromView(nv NodeView) NodeSpec {
+	spec := NodeSpec{
+		ID:           nv.ID,
+		Kind:         nv.Kind,
+		RepoPath:     nv.RepoPath,
+		LockClass:    nv.LockClass,
+		Backend:      nv.Backend,
+		ResourceLock: nv.ResourceLock,
+		Title:        nv.Title,
+		PromptSpec:   nv.PromptSpec,
+	}
+	if nv.ProjectID != nil {
+		spec.ProjectID = *nv.ProjectID
+	}
+	return spec
+}
+
+func (e *FlowEngine) sessionExists(ctx context.Context, sessionID string) (bool, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return false, nil
+	}
+	var one int
+	err := e.store.Reader().QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ? LIMIT 1;`, sessionID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("flow: check session exists %s: %w", sessionID, err)
+	}
+	return true, nil
+}
+
+func nullableStr(s *string) sql.NullString {
+	if s == nil || *s == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: *s, Valid: true}
+}
+
+func nonNilStrings(s []string) []string {
+	if s == nil {
+		return []string{}
+	}
+	return s
+}

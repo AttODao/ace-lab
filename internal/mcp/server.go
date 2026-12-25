@@ -1,0 +1,285 @@
+// Package mcp implements the built-in "ace" MCP server with per-session IPC bearer auth,
+// lexicographically sorted tool presets, Policy Broker enforcement, HandoffCard validation,
+// immediate line truncation, and >16 KiB CAS blob spilling.
+package mcp
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/subtle"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/blobs"
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/knowledge"
+	"github.com/AttODao/ace-lab/internal/policy"
+)
+
+const (
+	// ProtocolVersion is the MCP JSON-RPC protocol version advertised by initialize.
+	ProtocolVersion = "2024-11-05"
+	// MaxIPCBodyBytes caps incoming /internal/ipc/mcp JSON requests.
+	MaxIPCBodyBytes = 1 << 20
+	// DefaultShellTimeout bounds ace_shell execution.
+	DefaultShellTimeout = 30 * time.Second
+	// MaxHandoffTitleRunes caps HandoffCard.title length in UTF-8 runes.
+	MaxHandoffTitleRunes = 120
+	// MaxQuickReplyLabelRunes caps HandoffCard.quick_replies[i].label length in UTF-8 runes.
+	MaxQuickReplyLabelRunes = 18
+	// MaxUnixSocketPathLen bounds IPC Unix socket path length for portable SUN_LEN safety.
+	MaxUnixSocketPathLen = 104
+)
+
+// ExecRequest describes an ace_exec command dispatched to ExecSubmitter.
+type ExecRequest struct {
+	SessionID    string
+	WorktreePath string
+	Cmd          string
+	Backend      string
+	LockClass    string
+}
+
+// ExecResult captures the outcome of an ace_exec submission.
+type ExecResult struct {
+	Status   string // "passed" | "failed" | "infra_error" | "detached_queued" | "detached_running"
+	ExitCode int
+	Output   string
+	JobID    string
+}
+
+// ExecSubmitter is the consumer-defined interface implemented by internal/gate.
+type ExecSubmitter interface {
+	SubmitOrRun(ctx context.Context, req ExecRequest) (ExecResult, error)
+}
+
+// EventNotification carries published session events for subscribers.
+type EventNotification struct {
+	Seq       int64
+	SessionID string
+	TurnSeq   int
+	Kind      string
+	Summary   string
+	Payload   string
+}
+
+// EventPublisher is the consumer-defined interface implemented by internal/notify.EventBus.
+type EventPublisher interface {
+	Publish(ev EventNotification)
+}
+
+// SessionState holds mutable per-session MCP runtime state guarded by a mutex.
+// editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
+// without holding mu across disk I/O or git locks.
+type SessionState struct {
+	mu           sync.Mutex
+	editMu       sync.Mutex
+	Policy       policy.SessionContext
+	Profile      config.ModelBehaviorProfile
+	TurnSeq      int
+	PlanRecorded bool
+	EditedFiles  map[string]bool
+}
+
+type registeredSession struct {
+	token string
+	state *SessionState
+}
+
+// Option configures a Server instance.
+type Option func(*Server)
+
+// WithExecSubmitter wires the ExecutionBackend implementation for ace_exec.
+func WithExecSubmitter(sub ExecSubmitter) Option {
+	return func(s *Server) { s.exec = sub }
+}
+
+// WithEventPublisher wires the EventBus implementation for handoff/tool events.
+func WithEventPublisher(pub EventPublisher) Option {
+	return func(s *Server) { s.events = pub }
+}
+
+// WithKnowledgeOptions sets stale-term/grandfathered lint rules for ace_fact_append.
+func WithKnowledgeOptions(opts knowledge.LinterOptions) Option {
+	return func(s *Server) { s.knowledgeOpts = opts }
+}
+
+// WithClock configures an injectable Clock for event and card timestamps.
+func WithClock(clock config.Clock) Option {
+	return func(s *Server) {
+		if clock != nil {
+			s.clock = clock
+		}
+	}
+}
+
+// WithShellTimeout overrides DefaultShellTimeout for ace_shell.
+func WithShellTimeout(d time.Duration) Option {
+	return func(s *Server) {
+		if d > 0 {
+			s.shellTimeout = d
+		}
+	}
+}
+
+// WithExtraTools registers additional MCP tools onto the server's cloned ToolRegistry.
+func WithExtraTools(specs ...ToolSpec) Option {
+	return func(s *Server) {
+		for _, spec := range specs {
+			if err := s.registry.Register(spec); err != nil {
+				s.extraToolErrs = append(s.extraToolErrs, err)
+			}
+		}
+	}
+}
+
+// Server implements the built-in "ace" MCP tool server and authenticated IPC endpoint.
+type Server struct {
+	db            *db.Store
+	blobs         *blobs.Store
+	policy        *policy.Broker
+	exec          ExecSubmitter
+	events        EventPublisher
+	knowledgeOpts knowledge.LinterOptions
+	clock         config.Clock
+	shellTimeout  time.Duration
+	registry      *ToolRegistry
+	extraToolErrs []error
+
+	mu       sync.RWMutex
+	sessions map[string]*registeredSession
+}
+
+// NewServer constructs a built-in "ace" MCP server.
+func NewServer(store *db.Store, blobStore *blobs.Store, broker *policy.Broker, opts ...Option) *Server {
+	s := &Server{
+		db:           store,
+		blobs:        blobStore,
+		policy:       broker,
+		clock:        config.RealClock{},
+		shellTimeout: DefaultShellTimeout,
+		registry:     DefaultRegistry(),
+		sessions:     make(map[string]*registeredSession),
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(s)
+		}
+	}
+	return s
+}
+
+// RegisterTool registers or replaces a tool on this Server's registry.
+func (s *Server) RegisterTool(spec ToolSpec) error {
+	return s.registry.Register(spec)
+}
+
+// ListTools returns the lexicographically sorted tool schemas registered on this Server
+// for the given profile.
+func (s *Server) ListTools(prof config.ModelBehaviorProfile) []ToolDefinition {
+	return s.registry.ListTools(prof)
+}
+
+// GenerateIPCToken generates a cryptographically random 256-bit lowercase hex bearer token.
+func GenerateIPCToken() (string, error) {
+	var buf [32]byte
+	if _, err := rand.Read(buf[:]); err != nil {
+		return "", fmt.Errorf("mcp: generate ipc token: %w", err)
+	}
+	return hex.EncodeToString(buf[:]), nil
+}
+
+// RegisterSession binds a sessionID to its IPC bearer token and mutable state.
+func (s *Server) RegisterSession(sessionID, token string, state *SessionState) error {
+	if strings.TrimSpace(sessionID) == "" || strings.TrimSpace(token) == "" || state == nil {
+		return errors.New("mcp: sessionID, token, and state are required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if state.EditedFiles == nil {
+		state.EditedFiles = make(map[string]bool)
+	}
+	s.sessions[sessionID] = &registeredSession{token: token, state: state}
+	return nil
+}
+
+// UnregisterSession removes a session's IPC registration.
+func (s *Server) UnregisterSession(sessionID string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	delete(s.sessions, sessionID)
+}
+
+// RecordPlan marks that a <plan> has been emitted for the current turn, lifting
+// require_plan_above_files and clearing ReplanRequired.
+func (s *Server) RecordPlan(sessionID string) bool {
+	rs := s.lookup(sessionID)
+	if rs == nil {
+		return false
+	}
+	rs.state.mu.Lock()
+	defer rs.state.mu.Unlock()
+	rs.state.PlanRecorded = true
+	rs.state.Policy.ReplanRequired = false
+	return true
+}
+
+// UpdateSessionPolicy applies fn to sessionID's Policy context under lock.
+func (s *Server) UpdateSessionPolicy(sessionID string, fn func(*policy.SessionContext)) bool {
+	rs := s.lookup(sessionID)
+	if rs == nil {
+		return false
+	}
+	rs.state.mu.Lock()
+	defer rs.state.mu.Unlock()
+	if fn != nil {
+		fn(&rs.state.Policy)
+	}
+	return true
+}
+
+// AdvanceTurn updates TurnSeq and resets per-turn plan-gate tracking state.
+func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
+	rs := s.lookup(sessionID)
+	if rs == nil {
+		return false
+	}
+	rs.state.mu.Lock()
+	defer rs.state.mu.Unlock()
+	rs.state.TurnSeq = turnSeq
+	rs.state.PlanRecorded = false
+	rs.state.EditedFiles = make(map[string]bool)
+	return true
+}
+
+func (s *Server) lookup(sessionID string) *registeredSession {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.sessions[sessionID]
+}
+
+// Authenticate checks that sessionID is registered and token matches in constant time.
+// Returns HTTP status (0 on success, 401 when missing, 403 when invalid/cross-session).
+func (s *Server) Authenticate(sessionID, authHeader string) int {
+	if strings.TrimSpace(authHeader) == "" {
+		return http.StatusUnauthorized
+	}
+	token, ok := strings.CutPrefix(authHeader, "Bearer ")
+	if !ok || strings.TrimSpace(token) == "" {
+		return http.StatusUnauthorized
+	}
+	rs := s.lookup(sessionID)
+	if rs == nil {
+		return http.StatusForbidden
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(rs.token)) != 1 {
+		return http.StatusForbidden
+	}
+	return 0
+}

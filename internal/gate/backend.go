@@ -1,0 +1,464 @@
+// Package gate implements LocalExecutor (3-class semaphores with clock-driven auto-detach),
+// HttpOffloadBroker (HTTP offload lease broker API + offload CLI exit-code classification),
+// and the Tier 4 GateRunner (pre-policy, gates, visual checks, 2-stage reviewer, post_apply_probes).
+package gate
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os/exec"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/procutil"
+)
+
+const (
+	// DefaultOffloadPollInterval is the default WoL status polling interval.
+	DefaultOffloadPollInterval = 5 * time.Second
+	// DefaultExecCancelGrace bounds SIGTERM wait before SIGKILL escalation.
+	DefaultExecCancelGrace = 500 * time.Millisecond
+	// maxCapturedOutputBytes bounds buffered stdout/stderr per exec invocation.
+	maxCapturedOutputBytes = 1 << 20
+)
+
+// ExecStatus classifies the outcome of an ExecutionBackend command.
+type ExecStatus string
+
+const (
+	ExecStatusPassed          ExecStatus = "passed"
+	ExecStatusFailed          ExecStatus = "failed"
+	ExecStatusInfraError      ExecStatus = "infra_error"
+	ExecStatusDetachedQueued  ExecStatus = "detached_queued"
+	ExecStatusDetachedRunning ExecStatus = "detached_running"
+	ExecStatusCanceled        ExecStatus = "canceled"
+)
+
+// ExecRequest describes a command submitted to LocalExecutor, HttpOffloadBroker, or custom backends.
+type ExecRequest struct {
+	JobID        string
+	SessionID    string
+	Cmd          string
+	WorktreePath string
+	Backend      string            // "default" | "local" | "offload" | custom registered name
+	LockClass    string            // "light" | "heavy" | "device:<name>"
+	Kind         string            // "offload" | "flow"
+	Metadata     map[string]string // optional lease metadata
+}
+
+// ExecOutcome captures the result of an ExecutionBackend invocation.
+type ExecOutcome struct {
+	JobID       string
+	Status      ExecStatus
+	ExitCode    int
+	Output      string
+	Stderr      string
+	InfraReason string
+	Err         error
+}
+
+// ExecutionBackend submits commands without occupying ACP worker slots on detach/exec.
+type ExecutionBackend interface {
+	SubmitOrRun(ctx context.Context, req ExecRequest) (ExecOutcome, error)
+	StopSession(ctx context.Context, sessionID string) error
+}
+
+// ExecutorHooks provides deterministic synchronization callbacks for tests and observability.
+type ExecutorHooks struct {
+	OnQueued           func(jobID, lockClass string)
+	OnStarted          func(jobID, lockClass string, pid int)
+	OnOutput           func(jobID string)
+	OnActivityRearmed  func(jobID string, remaining time.Duration)
+	OnSyncTimerArmed   func(jobID string)
+	OnDetached         func(jobID string, status ExecStatus)
+	OnHeartbeatArmed   func(jobID, leaseID string)
+	OnCompleted        func(jobID string, out ExecOutcome)
+	OnWoLPollTickArmed func(jobID string)
+}
+
+type trackedJob struct {
+	id        string
+	sessionID string
+	cancel    context.CancelFunc
+	done      chan struct{}
+	detached  atomic.Bool
+}
+
+// ExecutionRouter routes "local", "offload", "default", and custom registered backend requests.
+type ExecutionRouter struct {
+	Local   ExecutionBackend
+	Offload ExecutionBackend
+	mu      sync.RWMutex
+	Extra   map[string]ExecutionBackend
+}
+
+// Register attaches a custom ExecutionBackend under name (or updates Local/Offload for those names).
+func (r *ExecutionRouter) Register(name string, b ExecutionBackend) {
+	if r == nil || b == nil {
+		return
+	}
+	k := strings.TrimSpace(name)
+	if k == "" {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	switch k {
+	case "local":
+		r.Local = b
+	case "offload":
+		r.Offload = b
+	default:
+		if r.Extra == nil {
+			r.Extra = make(map[string]ExecutionBackend)
+		}
+		r.Extra[k] = b
+	}
+}
+
+// SubmitOrRun dispatches req to Local, Offload, or a registered Extra backend based on req.Backend.
+func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecOutcome, error) {
+	switch req.Backend {
+	case "offload":
+		if r.Offload == nil {
+			return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "offload backend not configured"}, nil
+		}
+		return r.Offload.SubmitOrRun(ctx, req)
+	case "local":
+		if r.Local == nil {
+			return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "local backend not configured"}, nil
+		}
+		return r.Local.SubmitOrRun(ctx, req)
+	case "", "default":
+		if r.Offload != nil {
+			return r.Offload.SubmitOrRun(ctx, req)
+		}
+		if r.Local != nil {
+			return r.Local.SubmitOrRun(ctx, req)
+		}
+		return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "no execution backend configured"}, nil
+	default:
+		r.mu.RLock()
+		custom := r.Extra[req.Backend]
+		r.mu.RUnlock()
+		if custom != nil {
+			return custom.SubmitOrRun(ctx, req)
+		}
+		return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: fmt.Sprintf("backend %q not configured", req.Backend)}, nil
+	}
+}
+
+// StopSession stops active/queued jobs across Local, Offload, and all registered Extra backends.
+func (r *ExecutionRouter) StopSession(ctx context.Context, sessionID string) error {
+	var errs []error
+	if r.Local != nil {
+		if err := r.Local.StopSession(ctx, sessionID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if r.Offload != nil {
+		if err := r.Offload.StopSession(ctx, sessionID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	r.mu.RLock()
+	extras := make([]ExecutionBackend, 0, len(r.Extra))
+	for _, b := range r.Extra {
+		if b != nil {
+			extras = append(extras, b)
+		}
+	}
+	r.mu.RUnlock()
+	for _, b := range extras {
+		if err := b.StopSession(ctx, sessionID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func runShellProcess(
+	ctx context.Context,
+	jobID, dir string,
+	argv []string,
+	clock config.Clock,
+	activityTimeout, execTimeout, sigtermGrace time.Duration,
+	onStarted func(pid int),
+	onOutput func(jobID string),
+	onActivityRearmed func(jobID string, remaining time.Duration),
+	isOffload bool,
+) ExecOutcome {
+	cmd := exec.Command(argv[0], argv[1:]...)
+	if dir != "" {
+		cmd.Dir = dir
+	}
+	cmd.SysProcAttr = procutil.NewSysProcAttr()
+
+	stdoutPipe, err := cmd.StdoutPipe()
+	if err != nil {
+		return ExecOutcome{JobID: jobID, Status: ExecStatusInfraError, InfraReason: err.Error(), Err: err}
+	}
+	stderrPipe, err := cmd.StderrPipe()
+	if err != nil {
+		cerr := stdoutPipe.Close()
+		return ExecOutcome{JobID: jobID, Status: ExecStatusInfraError, InfraReason: errors.Join(err, cerr).Error(), Err: err}
+	}
+
+	if err := cmd.Start(); err != nil {
+		return ExecOutcome{
+			JobID:       jobID,
+			Status:      ExecStatusInfraError,
+			InfraReason: err.Error(),
+			Err:         err,
+		}
+	}
+	pid := cmd.Process.Pid
+
+	stdoutBuf := procutil.NewCappedBuffer(maxCapturedOutputBytes)
+	stderrBuf := procutil.NewCappedBuffer(maxCapturedOutputBytes)
+	var lastAct atomic.Int64
+	lastAct.Store(clock.Now().UnixNano())
+
+	var pipeWG sync.WaitGroup
+	drain := func(r io.Reader, dst *procutil.CappedBuffer) {
+		defer pipeWG.Done()
+		var tmp [4096]byte
+		for {
+			n, rerr := r.Read(tmp[:])
+			if n > 0 {
+				if _, werr := dst.Write(tmp[:n]); werr != nil {
+					return
+				}
+				lastAct.Store(clock.Now().UnixNano())
+				if onOutput != nil {
+					onOutput(jobID)
+				}
+			}
+			if rerr != nil {
+				return
+			}
+		}
+	}
+	pipeWG.Add(2)
+	go drain(stdoutPipe, stdoutBuf)
+	go drain(stderrPipe, stderrBuf)
+
+	waitDone := make(chan error, 1)
+	go func() {
+		pipeWG.Wait()
+		waitDone <- cmd.Wait()
+	}()
+
+	// Arm activity and absolute execution timers BEFORE calling onStarted(pid) so
+	// FakeClock tests advancing right after OnStarted never race timer registration.
+	var actTimer <-chan time.Time
+	if activityTimeout > 0 {
+		actTimer = clock.After(activityTimeout)
+	}
+	var execTimer <-chan time.Time
+	if execTimeout > 0 {
+		execTimer = clock.After(execTimeout)
+	}
+	if onStarted != nil {
+		onStarted(pid)
+	}
+
+	if sigtermGrace <= 0 {
+		sigtermGrace = DefaultExecCancelGrace
+	}
+
+	timedOut := false
+	execTimedOut := false
+	canceled := false
+	var waitErr error
+
+waitLoop:
+	for {
+		select {
+		case waitErr = <-waitDone:
+			break waitLoop
+		case <-execTimer:
+			timedOut = true
+			execTimedOut = true
+			waitErr = procutil.KillProcessGroup(pid, clock.After, sigtermGrace, sigtermGrace, 2*time.Second, waitDone)
+			break waitLoop
+		case <-actTimer:
+			elapsed := time.Duration(clock.Now().UnixNano() - lastAct.Load())
+			if elapsed < activityTimeout {
+				remaining := activityTimeout - elapsed
+				actTimer = clock.After(remaining)
+				if onActivityRearmed != nil {
+					onActivityRearmed(jobID, remaining)
+				}
+				continue
+			}
+			timedOut = true
+			waitErr = procutil.KillProcessGroup(pid, clock.After, sigtermGrace, sigtermGrace, 2*time.Second, waitDone)
+			break waitLoop
+		case <-ctx.Done():
+			canceled = true
+			waitErr = procutil.KillProcessGroup(pid, clock.After, sigtermGrace, sigtermGrace, 2*time.Second, waitDone)
+			break waitLoop
+		}
+	}
+
+	out := ExecOutcome{
+		JobID:  jobID,
+		Output: stdoutBuf.String(),
+		Stderr: stderrBuf.String(),
+	}
+	if canceled {
+		out.Status = ExecStatusCanceled
+		out.ExitCode = -1
+		out.Err = context.Canceled
+		return out
+	}
+	if timedOut {
+		out.Status = ExecStatusFailed
+		out.ExitCode = -1
+		if execTimedOut {
+			out.InfraReason = "exec timeout"
+			out.Err = context.DeadlineExceeded
+		} else {
+			out.InfraReason = "activity timeout"
+			out.Err = errors.New("gate: activity timeout")
+		}
+		return out
+	}
+	if waitErr == nil {
+		out.Status = ExecStatusPassed
+		out.ExitCode = 0
+		return out
+	}
+
+	var exitErr *exec.ExitError
+	if errors.As(waitErr, &exitErr) {
+		out.ExitCode = exitErr.ExitCode()
+		if isOffload && isOffloadInfraExitCode(out.ExitCode) {
+			out.Status = ExecStatusInfraError
+			out.InfraReason = fmt.Sprintf("offload exit %d", out.ExitCode)
+			return out
+		}
+		out.Status = ExecStatusFailed
+		out.Err = waitErr
+		return out
+	}
+	out.Status = ExecStatusInfraError
+	out.InfraReason = waitErr.Error()
+	out.Err = waitErr
+	return out
+}
+
+func isOffloadInfraExitCode(code int) bool {
+	return code == 75 || code == 78 || code == 255
+}
+
+func (b *HttpOffloadBroker) pollStatus(ctx context.Context, baseURL string) (state string, httpStatus int, reason string) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/status", nil)
+	if err != nil {
+		return "", 0, ""
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return "", 0, ""
+	}
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	cerr := resp.Body.Close()
+	if rerr != nil || cerr != nil {
+		return "", resp.StatusCode, ""
+	}
+	httpStatus = resp.StatusCode
+	if httpStatus == http.StatusLocked {
+		return "paused", httpStatus, "PAUSED_BY_HUMAN"
+	}
+	var body struct {
+		State  string `json:"state"`
+		Code   string `json:"code"`
+		Reason string `json:"reason"`
+	}
+	if jerr := json.Unmarshal(raw, &body); jerr == nil {
+		state = strings.ToLower(strings.TrimSpace(body.State))
+		codeUpper := strings.ToUpper(strings.TrimSpace(body.Code))
+		switch codeUpper {
+		case "PAUSED_BY_HUMAN":
+			return "paused", httpStatus, "PAUSED_BY_HUMAN"
+		case "DRAINING_HUMAN", "DRAINING_AUTO":
+			return "draining", httpStatus, codeUpper
+		}
+		if body.Reason != "" {
+			reason = body.Reason
+		}
+	}
+	upperRaw := strings.ToUpper(string(raw))
+	if state == "" {
+		switch {
+		case strings.Contains(upperRaw, "PAUSED_BY_HUMAN"):
+			return "paused", httpStatus, "PAUSED_BY_HUMAN"
+		case strings.Contains(upperRaw, "DRAINING_HUMAN"):
+			return "draining", httpStatus, "DRAINING_HUMAN"
+		case strings.Contains(upperRaw, "DRAINING_AUTO"):
+			return "draining", httpStatus, "DRAINING_AUTO"
+		}
+	}
+	return state, httpStatus, reason
+}
+
+func (b *HttpOffloadBroker) sendHeartbeat(ctx context.Context, baseURL, leaseID string) {
+	body, err := json.Marshal(struct {
+		TTLSec int `json:"ttl_sec"`
+	}{TTLSec: b.cfg.OffloadLeaseTTLSec})
+	if err != nil {
+		return
+	}
+	endpoint := baseURL + "/v1/leases/" + url.PathEscape(leaseID) + "/heartbeat"
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	if err != nil {
+		return
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return
+	}
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); err != nil {
+		if cerr := resp.Body.Close(); cerr != nil {
+			return
+		}
+		return
+	}
+	if err := resp.Body.Close(); err != nil {
+		return
+	}
+}
+
+func (b *HttpOffloadBroker) releaseLease(baseURL, leaseID string) {
+	relCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	endpoint := baseURL + "/v1/leases/" + url.PathEscape(leaseID)
+	req, err := http.NewRequestWithContext(relCtx, http.MethodDelete, endpoint, nil)
+	if err != nil {
+		return
+	}
+	resp, err := b.client.Do(req)
+	if err != nil {
+		return
+	}
+	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 4096)); err != nil {
+		if cerr := resp.Body.Close(); cerr != nil {
+			return
+		}
+		return
+	}
+	if err := resp.Body.Close(); err != nil {
+		return
+	}
+}

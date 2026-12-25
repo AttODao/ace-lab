@@ -1409,3 +1409,57 @@ func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 	}
 	wg.Wait()
 }
+
+type stubExtraBackend struct {
+	mu      sync.Mutex
+	cmds    []string
+	stopped []string
+}
+
+func (s *stubExtraBackend) SubmitOrRun(_ context.Context, req ExecRequest) (ExecOutcome, error) {
+	s.mu.Lock()
+	s.cmds = append(s.cmds, req.Cmd)
+	s.mu.Unlock()
+	return ExecOutcome{JobID: req.JobID, Status: ExecStatusPassed, Output: "extra:" + req.Cmd}, nil
+}
+
+func (s *stubExtraBackend) StopSession(_ context.Context, sessionID string) error {
+	s.mu.Lock()
+	s.stopped = append(s.stopped, sessionID)
+	s.mu.Unlock()
+	return nil
+}
+
+func TestExecutionRouterExtensibleRegister(t *testing.T) {
+	extra := &stubExtraBackend{}
+	router := &ExecutionRouter{}
+	router.Register("remote_gpu", extra)
+
+	out, err := router.SubmitOrRun(context.Background(), ExecRequest{
+		JobID:   "j1",
+		Backend: "remote_gpu",
+		Cmd:     "echo hi",
+	})
+	if err != nil || out.Status != ExecStatusPassed || out.Output != "extra:echo hi" {
+		t.Fatalf("SubmitOrRun(remote_gpu) = (%+v, %v)", out, err)
+	}
+
+	unknown, err := router.SubmitOrRun(context.Background(), ExecRequest{
+		JobID:   "j2",
+		Backend: "missing_backend",
+		Cmd:     "echo nope",
+	})
+	if err != nil || unknown.Status != ExecStatusInfraError {
+		t.Fatalf("SubmitOrRun(missing_backend) = (%+v, %v), want infra_error", unknown, err)
+	}
+
+	if err := router.StopSession(context.Background(), "sess-extra"); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	extra.mu.Lock()
+	stopped := append([]string(nil), extra.stopped...)
+	extra.mu.Unlock()
+	if len(stopped) != 1 || stopped[0] != "sess-extra" {
+		t.Fatalf("expected StopSession propagated to custom backend, got %v", stopped)
+	}
+}

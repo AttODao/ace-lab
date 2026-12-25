@@ -1,27 +1,19 @@
 package acp
 
 import (
-	"bytes"
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
-	"errors"
 	"fmt"
-	"io"
-	"net/http"
-	"os/exec"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
-	"syscall"
-	"time"
-	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
-	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 // FormatSystemStateDelta wraps one or more append-only state transition entries.
@@ -107,205 +99,6 @@ func ParseAutonomousDecisions(text string) ([]AutonomousDecision, []string) {
 	return decisions, errs
 }
 
-// MiddlewareContext identifies the turn and stage passed to Middleware plugins.
-type MiddlewareContext struct {
-	SessionID string
-	TurnSeq   int
-	Stage     string // "pre_prompt" | "post_response"
-	RoleID    string
-	ModelID   string
-}
-
-// Middleware transforms outgoing user prompt text or final assistant summary text.
-type Middleware interface {
-	ID() string
-	PrePrompt(ctx context.Context, mctx MiddlewareContext, prompt string) (string, error)
-	PostResponse(ctx context.Context, mctx MiddlewareContext, response string) (string, error)
-}
-
-type specMiddleware struct {
-	spec   config.MiddlewareSpec
-	client *http.Client
-}
-
-// NewMiddlewareFromSpec instantiates an http_json or command_stdio Middleware from config.
-func NewMiddlewareFromSpec(spec config.MiddlewareSpec) (Middleware, error) {
-	switch spec.Kind {
-	case "http_json", "command_stdio":
-		return &specMiddleware{
-			spec:   spec,
-			client: &http.Client{},
-		}, nil
-	default:
-		return nil, fmt.Errorf("acp: unsupported middleware kind %q", spec.Kind)
-	}
-}
-
-func (m *specMiddleware) ID() string { return m.spec.ID }
-
-func (m *specMiddleware) enabledFor(stage string) bool {
-	return m.spec.Stage == "" || m.spec.Stage == "both" || m.spec.Stage == stage
-}
-
-func (m *specMiddleware) PrePrompt(ctx context.Context, mctx MiddlewareContext, prompt string) (string, error) {
-	if !m.enabledFor("pre_prompt") {
-		return prompt, nil
-	}
-	return m.invoke(ctx, mctx, "pre_prompt", prompt)
-}
-
-func (m *specMiddleware) PostResponse(ctx context.Context, mctx MiddlewareContext, response string) (string, error) {
-	if !m.enabledFor("post_response") {
-		return response, nil
-	}
-	return m.invoke(ctx, mctx, "post_response", response)
-}
-
-func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, stage, text string) (string, error) {
-	timeout := time.Duration(m.spec.TimeoutS) * time.Second
-	if timeout <= 0 {
-		timeout = 15 * time.Second
-	}
-	runCtx, cancel := context.WithTimeout(ctx, timeout)
-	defer cancel()
-
-	reqBytes, err := json.Marshal(struct {
-		SessionID string `json:"session_id"`
-		TurnSeq   int    `json:"turn_seq"`
-		Stage     string `json:"stage"`
-		Text      string `json:"text"`
-	}{
-		SessionID: mctx.SessionID,
-		TurnSeq:   mctx.TurnSeq,
-		Stage:     stage,
-		Text:      text,
-	})
-	if err != nil {
-		return text, fmt.Errorf("%w: %s marshal: %v", ErrMiddlewareFailed, m.spec.ID, err)
-	}
-
-	var respBytes []byte
-	switch m.spec.Kind {
-	case "http_json":
-		req, rerr := http.NewRequestWithContext(runCtx, http.MethodPost, m.spec.Endpoint, bytes.NewReader(reqBytes))
-		if rerr != nil {
-			return m.handleTransportErr(text, rerr)
-		}
-		req.Header.Set("Content-Type", "application/json")
-		resp, derr := m.client.Do(req)
-		if derr != nil {
-			return m.handleTransportErr(text, derr)
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-		closeErr := resp.Body.Close()
-		if readErr != nil || closeErr != nil {
-			return m.handleTransportErr(text, errors.Join(readErr, closeErr))
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return m.handleTransportErr(text, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
-		}
-		respBytes = body
-	case "command_stdio":
-		if len(m.spec.Command) == 0 {
-			return m.handleTransportErr(text, errors.New("empty middleware command"))
-		}
-		cmd := exec.CommandContext(runCtx, m.spec.Command[0], m.spec.Command[1:]...)
-		cmd.SysProcAttr = newWorkerSysProcAttr()
-		cmd.Cancel = func() error {
-			if cmd.Process == nil {
-				return nil
-			}
-			kerr := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
-			if errors.Is(kerr, syscall.ESRCH) {
-				return nil
-			}
-			return kerr
-		}
-		cmd.WaitDelay = 500 * time.Millisecond
-		cmd.Stdin = bytes.NewReader(reqBytes)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		if rerr := cmd.Run(); rerr != nil {
-			return m.handleTransportErr(text, fmt.Errorf("%v: %s", rerr, strings.TrimSpace(stderr.String())))
-		}
-		respBytes = stdout.Bytes()
-	}
-
-	var out struct {
-		Text string `json:"text"`
-	}
-	if jerr := json.Unmarshal(respBytes, &out); jerr != nil {
-		return m.handleTransportErr(text, fmt.Errorf("decode middleware response: %w", jerr))
-	}
-	return out.Text, nil
-}
-
-func (m *specMiddleware) handleTransportErr(orig string, err error) (string, error) {
-	if m.spec.FailOpen {
-		return orig, nil
-	}
-	return orig, fmt.Errorf("%w: %s: %v", ErrMiddlewareFailed, m.spec.ID, err)
-}
-
-// MiddlewareChain runs only middlewares explicitly listed in profile.WorkflowPolicy.Middleware.
-type MiddlewareChain struct {
-	registry map[string]Middleware
-}
-
-// NewMiddlewareChain constructs a MiddlewareChain from instantiated middlewares.
-func NewMiddlewareChain(middlewares ...Middleware) *MiddlewareChain {
-	reg := make(map[string]Middleware, len(middlewares))
-	for _, mw := range middlewares {
-		if mw != nil {
-			reg[mw.ID()] = mw
-		}
-	}
-	return &MiddlewareChain{registry: reg}
-}
-
-// RunPrePrompt executes each configured middleware ID in order over prompt.
-func (c *MiddlewareChain) RunPrePrompt(ctx context.Context, ids []string, mctx MiddlewareContext, prompt string) (string, error) {
-	if c == nil || len(ids) == 0 {
-		return prompt, nil
-	}
-	mctx.Stage = "pre_prompt"
-	cur := prompt
-	for _, id := range ids {
-		mw, ok := c.registry[id]
-		if !ok {
-			continue
-		}
-		next, err := mw.PrePrompt(ctx, mctx, cur)
-		if err != nil {
-			return cur, err
-		}
-		cur = next
-	}
-	return cur, nil
-}
-
-// RunPostResponse executes each configured middleware ID in order over response.
-func (c *MiddlewareChain) RunPostResponse(ctx context.Context, ids []string, mctx MiddlewareContext, response string) (string, error) {
-	if c == nil || len(ids) == 0 {
-		return response, nil
-	}
-	mctx.Stage = "post_response"
-	cur := response
-	for _, id := range ids {
-		mw, ok := c.registry[id]
-		if !ok {
-			continue
-		}
-		next, err := mw.PostResponse(ctx, mctx, cur)
-		if err != nil {
-			return cur, err
-		}
-		cur = next
-	}
-	return cur, nil
-}
-
 var (
 	ansiRE     = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
 	tempPathRE = regexp.MustCompile(`(?:/tmp|/var/tmp|/var/folders)/[^\s:'"]+`)
@@ -322,13 +115,7 @@ var (
 // hex addresses/hashes, and line/column numbers, returning a deterministic 16-char lowercase hex
 // SHA-256 prefix.
 func NormalizeErrorFingerprint(raw string, pathsToStrip ...string) string {
-	if len(raw) > 4096 {
-		cut := 4096
-		for cut > 0 && !utf8.RuneStart(raw[cut]) {
-			cut--
-		}
-		raw = raw[:cut]
-	}
+	raw = procutil.TruncateUTF8Bytes(raw, 4096)
 	s := ansiRE.ReplaceAllString(raw, "")
 	if len(pathsToStrip) > 0 {
 		sorted := append([]string(nil), pathsToStrip...)

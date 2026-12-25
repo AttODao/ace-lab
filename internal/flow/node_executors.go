@@ -1,0 +1,463 @@
+package flow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/gate"
+	"github.com/AttODao/ace-lab/internal/gitlock"
+	"github.com/AttODao/ace-lab/internal/ship"
+	"github.com/oklog/ulid/v2"
+)
+
+// AgentNodeRequest supplies execution context for an agent node.
+type AgentNodeRequest struct {
+	RunID        string
+	NodeID       string
+	ProjectID    string
+	WorktreePath string
+	SessionID    string
+	Prompt       string
+	Attempt      int
+	ErrorExcerpt string
+	Strikes      int
+	// AfterTurn, when non-nil, is invoked by ACPAgentNodeRunner right after RunTurn
+	// succeeds and BEFORE StopSession releases the ACP worker (for checkpoint capture).
+	AfterTurn func(ctx context.Context, res AgentNodeResult) error
+}
+
+// AgentNodeResult captures the outcome of an agent node turn.
+type AgentNodeResult struct {
+	SessionID string
+	Summary   string
+	Failed    bool
+	Error     string
+}
+
+// AgentNodeRunner executes, steers, and stops agent nodes while releasing ACP worker slots cleanly.
+type AgentNodeRunner interface {
+	RunAgentNode(ctx context.Context, req AgentNodeRequest) (AgentNodeResult, error)
+	SteerAgentNode(ctx context.Context, sessionID, text string) (acp.DeliveryResult, error)
+	StopAgentNode(ctx context.Context, sessionID string) error
+	ActiveWorkerCount() int
+}
+
+// ACPAgentNodeRunner adapts acp.WorkerManager so every agent node captures checkpoints via
+// AfterTurn and immediately releases its ACP worker slot via StopSession before returning.
+type ACPAgentNodeRunner struct {
+	Manager *acp.WorkerManager
+	Build   func(req AgentNodeRequest) acp.SessionConfig
+}
+
+// RunAgentNode executes one ACP turn, runs optional req.AfterTurn before teardown,
+// and releases the worker slot via StopSession (joining any teardown error).
+func (r *ACPAgentNodeRunner) RunAgentNode(ctx context.Context, req AgentNodeRequest) (out AgentNodeResult, retErr error) {
+	if r.Manager == nil || r.Build == nil {
+		return AgentNodeResult{}, errors.New("flow: ACPAgentNodeRunner requires Manager and Build")
+	}
+	scfg := r.Build(req)
+	if scfg.SessionID == "" {
+		scfg.SessionID = req.SessionID
+	}
+	if err := r.Manager.RegisterSession(scfg); err != nil {
+		return AgentNodeResult{}, err
+	}
+	defer func() {
+		if serr := r.Manager.StopSession(context.Background(), scfg.SessionID); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
+			retErr = errors.Join(retErr, fmt.Errorf("flow: stop agent session %s: %w", scfg.SessionID, serr))
+		}
+	}()
+	tr, err := r.Manager.RunTurn(ctx, acp.TurnRequest{
+		SessionID:  scfg.SessionID,
+		TurnSeq:    req.Attempt + 1,
+		UserPrompt: req.Prompt,
+	})
+	if err != nil {
+		return AgentNodeResult{SessionID: scfg.SessionID, Failed: true, Error: err.Error()}, err
+	}
+	out = AgentNodeResult{SessionID: scfg.SessionID, Summary: tr.AssistantText}
+	if req.AfterTurn != nil {
+		if aerr := req.AfterTurn(ctx, out); aerr != nil {
+			out.Failed = true
+			out.Error = aerr.Error()
+			return out, aerr
+		}
+	}
+	return out, nil
+}
+
+// SteerAgentNode delegates mid-turn steering (or prompt_queue fallback) to acp.WorkerManager.Steer.
+func (r *ACPAgentNodeRunner) SteerAgentNode(ctx context.Context, sessionID, text string) (acp.DeliveryResult, error) {
+	if r.Manager == nil {
+		return acp.DeliveryResult{}, errors.New("flow: ACPAgentNodeRunner requires Manager")
+	}
+	return r.Manager.Steer(ctx, sessionID, text)
+}
+
+// StopAgentNode stops an active agent session via acp.WorkerManager.StopSession.
+func (r *ACPAgentNodeRunner) StopAgentNode(ctx context.Context, sessionID string) error {
+	if r.Manager == nil {
+		return errors.New("flow: ACPAgentNodeRunner requires Manager")
+	}
+	return r.Manager.StopSession(ctx, sessionID)
+}
+
+// ActiveWorkerCount returns the number of warm ACP workers currently alive.
+func (r *ACPAgentNodeRunner) ActiveWorkerCount() int {
+	if r.Manager == nil {
+		return 0
+	}
+	return r.Manager.ActiveWarmWorkers()
+}
+
+type agentNodeExecutor struct {
+	e *FlowEngine
+}
+
+func (a *agentNodeExecutor) Kind() string { return NodeKindAgent }
+
+func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) NodeOutcome {
+	e := a.e
+	spec := nctx.Spec
+	runID := nctx.RunID
+
+	wtPath := ""
+	if spec.RepoPath != "" && e.worktreesRoot != "" {
+		proj := spec.ProjectID
+		if proj == "" {
+			proj = "default"
+		}
+		wt, werr := nctx.AllocateNodeWorktree(ctx, spec.RepoPath, proj)
+		if werr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+		}
+		wtPath = wt
+		if err := nctx.RecordWorktree(ctx, wtPath); err != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err, AlreadyRecorded: true}
+		}
+	}
+	if e.agents == nil {
+		return NodeOutcome{Status: "done"}
+	}
+
+	var preSnap *ship.PreTurnSnapshot
+	var projPtr *string
+	if spec.ProjectID != "" {
+		p := spec.ProjectID
+		projPtr = &p
+	}
+	sessID := flowExecSessionID(runID, spec.ID)
+	if e.checkpoints != nil && wtPath != "" {
+		snap, serr := e.checkpoints.CapturePreTurn(ctx, ship.PreTurnRequest{
+			SessionID:        sessID,
+			PrimaryProjectID: projPtr,
+			WorktreePath:     wtPath,
+			TurnSeq:          1,
+		})
+		if serr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: serr.Error(), Err: serr}
+		}
+		preSnap = &snap
+	}
+
+	var afterCalled bool
+	captureNodeCP := func(cbCtx context.Context, res AgentNodeResult) error {
+		afterCalled = true
+		targetSID := res.SessionID
+		if targetSID == "" {
+			targetSID = sessID
+		}
+		exists, eerr := e.sessionExists(cbCtx, targetSID)
+		if eerr != nil {
+			return eerr
+		}
+		if exists {
+			if _, uerr := e.store.Writer().ExecContext(context.Background(),
+				`UPDATE flow_nodes SET worker_session_id = ?, updated_at = ? WHERE id = ? AND run_id = ?;`,
+				targetSID, e.clock.Now().Unix(), spec.ID, runID,
+			); uerr != nil {
+				return fmt.Errorf("flow: persist worker_session_id: %w", uerr)
+			}
+			if e.checkpoints != nil && wtPath != "" {
+				if _, cerr := e.checkpoints.CaptureCheckpoint(cbCtx, ship.CaptureCheckpointRequest{
+					SessionID:        targetSID,
+					PrimaryProjectID: projPtr,
+					WorktreePath:     wtPath,
+					TurnSeq:          1,
+					UserPromptRaw:    spec.PromptSpec,
+					PreSnapshot:      preSnap,
+				}); cerr != nil {
+					return cerr
+				}
+			}
+		}
+		return nil
+	}
+
+	res, aerr := e.agents.RunAgentNode(ctx, AgentNodeRequest{
+		RunID:        runID,
+		NodeID:       spec.ID,
+		ProjectID:    spec.ProjectID,
+		WorktreePath: wtPath,
+		SessionID:    sessID,
+		Prompt:       spec.PromptSpec,
+		AfterTurn:    captureNodeCP,
+	})
+	if aerr != nil || res.Failed {
+		if ctx.Err() != nil {
+			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: ctx.Err()}
+		}
+		msg := res.Error
+		if msg == "" && aerr != nil {
+			msg = aerr.Error()
+		}
+		if aerr == nil {
+			aerr = errors.New(msg)
+		}
+		return NodeOutcome{Status: "failed", ErrSummary: msg, AddStrike: true, Err: aerr}
+	}
+	if !afterCalled {
+		if cerr := captureNodeCP(context.Background(), res); cerr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: cerr.Error(), Err: cerr}
+		}
+	}
+	return NodeOutcome{Status: "done"}
+}
+
+func (a *agentNodeExecutor) Steer(ctx context.Context, runID string, nv NodeView, text string) (acp.DeliveryResult, error) {
+	if nv.Status != "running" {
+		return acp.DeliveryResult{}, fmt.Errorf("%w: node=%s kind=%s status=%s", ErrNodeNotSteerable, nv.ID, nv.Kind, nv.Status)
+	}
+	if a.e.agents == nil {
+		return acp.DeliveryResult{}, errors.New("flow: no AgentNodeRunner configured")
+	}
+	sid := flowExecSessionID(runID, nv.ID)
+	if nv.WorkerSessionID != nil && *nv.WorkerSessionID != "" {
+		sid = *nv.WorkerSessionID
+	}
+	return a.e.agents.SteerAgentNode(ctx, sid, text)
+}
+
+func (a *agentNodeExecutor) Stop(ctx context.Context, runID string, nv NodeView) error {
+	var errs []error
+	if a.e.agents != nil {
+		sid := flowExecSessionID(runID, nv.ID)
+		if nv.WorkerSessionID != nil && *nv.WorkerSessionID != "" {
+			sid = *nv.WorkerSessionID
+		}
+		if serr := a.e.agents.StopAgentNode(ctx, sid); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
+			errs = append(errs, serr)
+		}
+	}
+	if a.e.backend != nil {
+		if serr := a.e.backend.StopSession(ctx, flowExecSessionID(runID, nv.ID)); serr != nil {
+			errs = append(errs, serr)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+type execNodeExecutor struct {
+	e *FlowEngine
+}
+
+func (x *execNodeExecutor) Kind() string { return NodeKindExec }
+
+func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) NodeOutcome {
+	e := x.e
+	spec := nctx.Spec
+	runID := nctx.RunID
+
+	if e.backend == nil {
+		err := errors.New("flow: no ExecutionBackend configured for exec node")
+		return NodeOutcome{Status: "infra_error", ErrSummary: err.Error(), Err: err}
+	}
+	execWT := nctx.ResolveExecWorktree(ctx)
+	hadFailure := false
+	for {
+		out, berr := e.backend.SubmitOrRun(ctx, gate.ExecRequest{
+			JobID:        ulid.Make().String(),
+			SessionID:    flowExecSessionID(runID, spec.ID),
+			Cmd:          spec.PromptSpec,
+			WorktreePath: execWT,
+			Backend:      spec.Backend,
+			LockClass:    spec.LockClass,
+			Kind:         "flow",
+		})
+		if berr != nil && out.Status == "" {
+			return NodeOutcome{Status: "infra_error", ErrSummary: berr.Error(), Err: berr}
+		}
+		switch out.Status {
+		case gate.ExecStatusPassed:
+			if hadFailure {
+				return NodeOutcome{Status: "superseded_done"}
+			}
+			return NodeOutcome{Status: "done"}
+		case gate.ExecStatusInfraError:
+			baseErr := fmt.Errorf("flow: exec node %s infra_error: %s", spec.ID, out.InfraReason)
+			return NodeOutcome{Status: "infra_error", ErrSummary: out.InfraReason, Err: baseErr}
+		case gate.ExecStatusCanceled:
+			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: context.Canceled}
+		default:
+			hadFailure = true
+			msg := strings.TrimSpace(out.Stderr + "\n" + out.Output)
+			if msg == "" {
+				msg = fmt.Sprintf("exit %d", out.ExitCode)
+			}
+			strikes, rerr := e.recordNodeFailure(context.Background(), runID, spec.ID, "failed", msg, true)
+			if rerr != nil {
+				return NodeOutcome{Status: "failed", ErrSummary: msg, Err: rerr, AlreadyRecorded: true}
+			}
+			if !e.autoRepair || strikes >= 3 || e.agents == nil || ctx.Err() != nil {
+				return NodeOutcome{
+					Status:          "failed",
+					ErrSummary:      msg,
+					Err:             fmt.Errorf("flow: exec node %s failed: %s", spec.ID, msg),
+					AlreadyRecorded: true,
+				}
+			}
+			repRes, agentErr := e.agents.RunAgentNode(ctx, AgentNodeRequest{
+				RunID:        runID,
+				NodeID:       spec.ID + "-repair",
+				ProjectID:    spec.ProjectID,
+				WorktreePath: execWT,
+				SessionID:    flowExecSessionID(runID, spec.ID+"-repair"),
+				Prompt:       fmt.Sprintf("Repair failed exec node %s (strike %d/3):\n%s", spec.ID, strikes, msg),
+				Attempt:      strikes,
+				ErrorExcerpt: msg,
+				Strikes:      strikes,
+			})
+			if ctx.Err() != nil {
+				return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: ctx.Err()}
+			}
+			if agentErr != nil || repRes.Failed {
+				return NodeOutcome{
+					Status:          "failed",
+					ErrSummary:      msg,
+					Err:             fmt.Errorf("flow: exec node %s failed (repair error): %s", spec.ID, msg),
+					AlreadyRecorded: true,
+				}
+			}
+		}
+	}
+}
+
+func (x *execNodeExecutor) Steer(_ context.Context, _ string, nv NodeView, _ string) (acp.DeliveryResult, error) {
+	return acp.DeliveryResult{}, fmt.Errorf("%w: node=%s kind=%s status=%s", ErrNodeNotSteerable, nv.ID, nv.Kind, nv.Status)
+}
+
+func (x *execNodeExecutor) Stop(ctx context.Context, runID string, nv NodeView) error {
+	if x.e.backend == nil {
+		return nil
+	}
+	return x.e.backend.StopSession(ctx, flowExecSessionID(runID, nv.ID))
+}
+
+func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, runID string, spec NodeSpec) string {
+	rv, err := e.GetRun(ctx, runID)
+	if err != nil {
+		return spec.RepoPath
+	}
+	byID := make(map[string]NodeView, len(rv.Nodes))
+	parents := make(map[string][]string, len(rv.Edges))
+	for _, nv := range rv.Nodes {
+		byID[nv.ID] = nv
+	}
+	for _, edge := range rv.Edges {
+		parents[edge.To] = append(parents[edge.To], edge.From)
+	}
+	// BFS backwards through ancestors to inherit worktree from nearest same-project/same-repo agent node.
+	visited := make(map[string]bool)
+	queue := append([]string(nil), parents[spec.ID]...)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		nv, ok := byID[cur]
+		if ok && nv.Kind == NodeKindAgent {
+			sameProj := (spec.ProjectID == "" && nv.ProjectID == nil) ||
+				(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID)
+			sameRepo := spec.RepoPath == "" || nv.RepoPath == spec.RepoPath
+			if sameProj && sameRepo {
+				wt := nv.WorktreePath
+				if wt == "" && ar != nil {
+					ar.mu.Lock()
+					wt = ar.nodeWT[cur]
+					ar.mu.Unlock()
+				}
+				if wt != "" {
+					return wt
+				}
+			}
+		}
+		queue = append(queue, parents[cur]...)
+	}
+	return spec.RepoPath
+}
+
+func (e *FlowEngine) allocateNodeWorktree(ctx context.Context, repoPath, projectID, runID, nodeID string) (string, error) {
+	if err := validateSafeToken("project id", projectID); err != nil {
+		return "", err
+	}
+	if err := validateSafeToken("run id", runID); err != nil {
+		return "", err
+	}
+	if err := validateSafeToken("node id", nodeID); err != nil {
+		return "", err
+	}
+	absRoot, err := filepath.Abs(e.worktreesRoot)
+	if err != nil {
+		return "", fmt.Errorf("flow: abs worktreesRoot: %w", err)
+	}
+	wtPath := filepath.Clean(filepath.Join(absRoot, projectID, runID+"-"+nodeID))
+	if !strings.HasPrefix(wtPath, absRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: worktree path %q escapes worktreesRoot", ErrInvalidNodeSpec, wtPath)
+	}
+	if info, serr := os.Stat(wtPath); serr == nil && info.IsDir() {
+		return wtPath, nil
+	}
+	cmd := exec.CommandContext(ctx, "git", "rev-parse", "--git-common-dir")
+	cmd.Dir = repoPath
+	out, err := cmd.Output()
+	if err != nil {
+		if merr := os.MkdirAll(wtPath, 0o700); merr != nil {
+			return "", merr
+		}
+		return wtPath, nil
+	}
+	common := strings.TrimSpace(string(out))
+	if !filepath.IsAbs(common) {
+		common = filepath.Join(repoPath, common)
+	}
+	if err := os.MkdirAll(filepath.Dir(wtPath), 0o700); err != nil {
+		return "", err
+	}
+	branch := "ace/flow-" + runID + "-" + nodeID
+	if err := gitlock.WithRepoRefLock(ctx, filepath.Clean(common), func() error {
+		check := exec.CommandContext(ctx, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+		check.Dir = repoPath
+		var add *exec.Cmd
+		if check.Run() == nil {
+			add = exec.CommandContext(ctx, "git", "worktree", "add", wtPath, branch)
+		} else {
+			add = exec.CommandContext(ctx, "git", "worktree", "add", "-b", branch, wtPath, "HEAD")
+		}
+		add.Dir = repoPath
+		if aout, aerr := add.CombinedOutput(); aerr != nil {
+			return fmt.Errorf("flow: git worktree add %s: %w: %s", wtPath, aerr, strings.TrimSpace(string(aout)))
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	return wtPath, nil
+}

@@ -732,7 +732,7 @@ func TestSessionForkReuseVsCleanReviewerIsolation(t *testing.T) {
 	}
 	// Parent worker's acpSessionID MUST NOT be overwritten by SessionFork.
 	parentMS.mu.Lock()
-	pwACPSID := parentMS.worker.ACPSessionID()
+	pwACPSID := parentMS.driver.(*acpStdioDriver).worker.ACPSessionID()
 	parentMS.mu.Unlock()
 	if pwACPSID != parentRes.ACPSessionID {
 		t.Fatalf("parent worker acpSessionID corrupted by fork: got %q, want %q", pwACPSID, parentRes.ACPSessionID)
@@ -2784,5 +2784,244 @@ func TestEnginePreTurnCommandFailClosedAndPGIDCleanup(t *testing.T) {
 	}
 	if kerr := syscall.Kill(gpid, 0); !errors.Is(kerr, syscall.ESRCH) {
 		t.Fatalf("orphan grandchild PID %d survived PreTurnCommand PGID kill (kill(0)=%v)", gpid, kerr)
+	}
+}
+
+type stubEngineDriver struct {
+	mu          sync.Mutex
+	lastUsed    time.Time
+	clock       config.Clock
+	newCalls    int
+	promptCalls int
+	steerTexts  []string
+	closed      bool
+	promptBlock chan struct{}
+	promptReady chan struct{}
+}
+
+func (d *stubEngineDriver) PID() int { return 0 }
+func (d *stubEngineDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *stubEngineDriver) Touch() {
+	d.mu.Lock()
+	d.lastUsed = d.clock.Now()
+	d.mu.Unlock()
+}
+func (d *stubEngineDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	d.newCalls++
+	d.mu.Unlock()
+	return "stub-sid-" + p.SessionID, nil
+}
+func (d *stubEngineDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *stubEngineDriver) ForkSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return "stub-fork-" + p.SessionID, nil
+}
+func (d *stubEngineDriver) Prompt(ctx context.Context, _ string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	d.promptCalls++
+	ready := d.promptReady
+	block := d.promptBlock
+	d.mu.Unlock()
+	if ready != nil {
+		close(ready)
+	}
+	if block != nil {
+		select {
+		case <-block:
+		case <-ctx.Done():
+			return SessionPromptResult{}, ctx.Err()
+		}
+	}
+	return SessionPromptResult{Text: "stub-reply:" + blocks[0].Text, StopReason: "end_turn"}, nil
+}
+func (d *stubEngineDriver) Steer(_ context.Context, _, text string) (bool, error) {
+	d.mu.Lock()
+	d.steerTexts = append(d.steerTexts, text)
+	d.mu.Unlock()
+	return true, nil
+}
+func (d *stubEngineDriver) CancelSession(_ string) error { return nil }
+func (d *stubEngineDriver) Close() {
+	d.mu.Lock()
+	d.closed = true
+	d.mu.Unlock()
+}
+
+func TestCustomDriverFactoryToolListerPreToolUseAndMiddlewareHardening(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	clk := config.NewFakeClock(time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, clk)
+	bus := notify.NewEventBus(16)
+	ctx := context.Background()
+
+	// 1. Custom HTTP middleware inspecting role_id/model_id and fail-open OnWarning.
+	var receivedRole, receivedModel string
+	mwServer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var payload struct {
+			SessionID string `json:"session_id"`
+			TurnSeq   int    `json:"turn_seq"`
+			Stage     string `json:"stage"`
+			RoleID    string `json:"role_id"`
+			ModelID   string `json:"model_id"`
+			Text      string `json:"text"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		receivedRole = payload.RoleID
+		receivedModel = payload.ModelID
+		if r.URL.Path == "/fail-open" {
+			http.Error(w, "upstream down", http.StatusServiceUnavailable)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]string{"text": "[mw]" + payload.Text}); err != nil {
+			return
+		}
+	}))
+	defer mwServer.Close()
+
+	mwOK, err := NewMiddlewareFromSpec(config.MiddlewareSpec{
+		ID:       "mw-ok",
+		Kind:     "http_json",
+		Stage:    "pre_prompt",
+		Endpoint: mwServer.URL + "/ok",
+		TimeoutS: 5,
+	})
+	if err != nil {
+		t.Fatalf("NewMiddlewareFromSpec ok: %v", err)
+	}
+	mwFailOpen, err := NewMiddlewareFromSpec(config.MiddlewareSpec{
+		ID:       "mw-fo",
+		Kind:     "http_json",
+		Stage:    "pre_prompt",
+		Endpoint: mwServer.URL + "/fail-open",
+		TimeoutS: 5,
+		FailOpen: true,
+	})
+	if err != nil {
+		t.Fatalf("NewMiddlewareFromSpec fail_open: %v", err)
+	}
+	chain := NewMiddlewareChain(mwOK)
+	chain.Register(mwFailOpen)
+
+	evSub := bus.Subscribe(16)
+	defer evSub.Close()
+
+	stubDrv := &stubEngineDriver{
+		clock:       clk,
+		lastUsed:    clk.Now(),
+		promptReady: make(chan struct{}),
+		promptBlock: make(chan struct{}),
+	}
+	customToolLister := func(prof config.ModelBehaviorProfile) []mcp.ToolDefinition {
+		defs := mcp.ListTools(prof)
+		return append(defs, mcp.ToolDefinition{Name: "plugin_custom_tool"})
+	}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(clk),
+		WithMiddlewareChain(chain),
+		WithToolLister(customToolLister),
+		WithDriverFactory("custom_http", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return stubDrv, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	sid := "s-custom-driver"
+	seedSessionRow(t, store, sid, worktree, clk.Now().Unix())
+	prof := defaultProfile()
+	prof.WorkflowPolicy.Middleware = []string{"mw-ok", "mw-fo"}
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:       sid,
+		EngineID:        "custom-eng",
+		EngineSpec:      config.EngineSpec{Kind: "custom_http"},
+		ModelID:         "model-x",
+		RoleID:          config.RoleImplementer,
+		Profile:         prof,
+		WorktreePath:    worktree,
+		RuntimeDir:      runtimeDir,
+		ExtraMCPServers: []MCPServerSpec{{Name: "extsrv", Command: "true"}},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	// Verify PreToolUsePolicyLookup populates AllowedToolNames & AllowedToolPrefixes.
+	pol, ok := mgr.PreToolUsePolicyLookup(sid)
+	if !ok {
+		t.Fatal("PreToolUsePolicyLookup returned false")
+	}
+	if !pol.AllowedToolNames["plugin_custom_tool"] {
+		t.Fatalf("expected plugin_custom_tool in AllowedToolNames, got %+v", pol.AllowedToolNames)
+	}
+	if dec := EvaluatePreToolUseWithPolicy("plugin_custom_tool", pol); dec.Decision != "allow" {
+		t.Fatalf("expected plugin_custom_tool allowed, got %+v", dec)
+	}
+	if dec := EvaluatePreToolUseWithPolicy("extsrv_ping", pol); dec.Decision != "allow" {
+		t.Fatalf("expected extsrv_ping allowed by prefix, got %+v", dec)
+	}
+	if dec := EvaluatePreToolUseWithPolicy("bash", pol); dec.Decision != "deny" {
+		t.Fatalf("expected bash denied, got %+v", dec)
+	}
+
+	// RunTurn in background so we can exercise mid-turn Steer via custom EngineDriver.
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+	turnCh := make(chan turnOut, 1)
+	go func() {
+		r, rerr := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello"})
+		turnCh <- turnOut{res: r, err: rerr}
+	}()
+
+	<-stubDrv.promptReady
+	deliv, serr := mgr.Steer(ctx, sid, "mid-turn-note")
+	if serr != nil || deliv.Mode != "steer" {
+		t.Fatalf("Steer = (%+v, %v), want mode=steer", deliv, serr)
+	}
+	close(stubDrv.promptBlock)
+
+	out := <-turnCh
+	if out.err != nil {
+		t.Fatalf("RunTurn custom driver: %v", out.err)
+	}
+	if out.res.AssistantText != "stub-reply:[mw]hello" {
+		t.Fatalf("unexpected AssistantText: %q", out.res.AssistantText)
+	}
+	if receivedRole != string(config.RoleImplementer) || receivedModel != "model-x" {
+		t.Fatalf("middleware wire payload missing role_id/model_id: role=%q model=%q", receivedRole, receivedModel)
+	}
+	// Verify OnWarning emitted a notify.Event with Kind=="warning" for fail-open middleware.
+	select {
+	case ev := <-evSub.C():
+		if ev.Kind != "warning" || !strings.Contains(ev.Summary, "mw-fo") {
+			t.Fatalf("unexpected warning event: %+v", ev)
+		}
+	default:
+		t.Fatal("expected warning event on EventBus when fail_open middleware failed")
+	}
+
+	if err := mgr.StopSession(ctx, sid); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	stubDrv.mu.Lock()
+	closed := stubDrv.closed
+	steers := append([]string(nil), stubDrv.steerTexts...)
+	stubDrv.mu.Unlock()
+	if !closed || len(steers) != 1 || steers[0] != "mid-turn-note" {
+		t.Fatalf("stub driver state: closed=%v steers=%v", closed, steers)
 	}
 }

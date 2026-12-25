@@ -1689,3 +1689,149 @@ func assertOutboxResolved(t *testing.T, store *db.Store, upsertKey string, wantR
 		t.Fatalf("outbox %s resolved_at.Valid=%v, want %v (val=%d)", upsertKey, resolved.Valid, wantResolved, resolved.Int64)
 	}
 }
+
+type customTestNodeExecutor struct {
+	mu       sync.Mutex
+	kind     string
+	started  chan string
+	release  chan struct{}
+	steered  []string
+	stopped  []string
+	executed []string
+}
+
+func (c *customTestNodeExecutor) Kind() string { return c.kind }
+
+func (c *customTestNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) NodeOutcome {
+	c.mu.Lock()
+	c.executed = append(c.executed, nctx.Spec.ID)
+	c.mu.Unlock()
+	if c.started != nil {
+		c.started <- nctx.Spec.ID
+	}
+	if c.release != nil {
+		select {
+		case <-c.release:
+		case <-ctx.Done():
+			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: ctx.Err()}
+		}
+	}
+	return NodeOutcome{Status: "done"}
+}
+
+func (c *customTestNodeExecutor) Steer(_ context.Context, _ string, nv NodeView, text string) (acp.DeliveryResult, error) {
+	if nv.Status != "running" {
+		return acp.DeliveryResult{}, ErrNodeNotSteerable
+	}
+	c.mu.Lock()
+	c.steered = append(c.steered, nv.ID+":"+text)
+	c.mu.Unlock()
+	return acp.DeliveryResult{Mode: "steer"}, nil
+}
+
+func (c *customTestNodeExecutor) Stop(_ context.Context, _ string, nv NodeView) error {
+	c.mu.Lock()
+	c.stopped = append(c.stopped, nv.ID)
+	c.mu.Unlock()
+	return nil
+}
+
+func TestCustomNodeExecutorExecuteSteerAndStop(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC))
+	_, store, bus, ob, _ := setupFlowEnv(t, clock)
+	ctx := context.Background()
+
+	// 1. ExecuteRun + SteerNode with a custom registered NodeExecutor kind.
+	customExec := &customTestNodeExecutor{
+		kind:    "custom_step",
+		started: make(chan string, 2),
+		release: make(chan struct{}),
+	}
+	eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob), WithNodeExecutor(customExec))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-custom-exec",
+		Title: "custom node executor",
+		Nodes: []NodeSpec{
+			{ID: "c1", Kind: "custom_step", PromptSpec: "step-1"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun custom_step: %v", err)
+	}
+
+	type runOut struct {
+		rv  RunView
+		err error
+	}
+	doneCh := make(chan runOut, 1)
+	go func() {
+		rv, rerr := eng.ExecuteRun(ctx, "run-custom-exec")
+		doneCh <- runOut{rv: rv, err: rerr}
+	}()
+
+	startedID := <-customExec.started
+	if startedID != "c1" {
+		t.Fatalf("startedID = %q, want c1", startedID)
+	}
+	deliv, serr := eng.SteerNode(ctx, "run-custom-exec", "c1", "adjust-target")
+	if serr != nil || deliv.Mode != "steer" {
+		t.Fatalf("SteerNode custom_step = (%+v, %v), want steer", deliv, serr)
+	}
+	close(customExec.release)
+
+	res := <-doneCh
+	if res.err != nil || res.rv.Status != "completed" {
+		t.Fatalf("ExecuteRun custom_step = (%+v, %v), want completed", res.rv, res.err)
+	}
+	assertNodeStatus(t, res.rv, "c1", "done")
+
+	// 2. StopNode dispatches to custom NodeExecutor.Stop and cancels the running node.
+	stopExec := &customTestNodeExecutor{
+		kind:    "custom_stop",
+		started: make(chan string, 1),
+		release: make(chan struct{}),
+	}
+	eng2, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob), WithNodeExecutor(stopExec))
+	if err != nil {
+		t.Fatalf("NewFlowEngine eng2: %v", err)
+	}
+	if _, err := eng2.CreateRun(ctx, RunSpec{
+		ID:    "run-custom-stop",
+		Title: "custom stop",
+		Nodes: []NodeSpec{
+			{ID: "cs1", Kind: "custom_stop", PromptSpec: "wait"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-custom-stop: %v", err)
+	}
+	done2 := make(chan runOut, 1)
+	go func() {
+		rv, rerr := eng2.ExecuteRun(ctx, "run-custom-stop")
+		done2 <- runOut{rv: rv, err: rerr}
+	}()
+	<-stopExec.started
+	if err := eng2.StopNode(ctx, "run-custom-stop", "cs1"); err != nil {
+		t.Fatalf("StopNode cs1: %v", err)
+	}
+	out2 := <-done2
+	if out2.rv.Status != "failed" {
+		t.Fatalf("expected failed run after StopNode, got %+v", out2.rv)
+	}
+	assertNodeStatus(t, out2.rv, "cs1", "canceled")
+
+	customExec.mu.Lock()
+	gotSteered := append([]string(nil), customExec.steered...)
+	customExec.mu.Unlock()
+	if len(gotSteered) != 1 || gotSteered[0] != "c1:adjust-target" {
+		t.Fatalf("unexpected steered list: %v", gotSteered)
+	}
+	stopExec.mu.Lock()
+	gotStopped := append([]string(nil), stopExec.stopped...)
+	stopExec.mu.Unlock()
+	if len(gotStopped) != 1 || gotStopped[0] != "cs1" {
+		t.Fatalf("unexpected stopped list: %v", gotStopped)
+	}
+}

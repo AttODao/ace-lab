@@ -919,3 +919,147 @@ func TestMCPWave2AuditFixesAndTransports(t *testing.T) {
 		t.Fatalf("expected 2 ServeStdio response lines (notifications suppressed), got %d: %q", len(stdioLines), stdioOut.String())
 	}
 }
+
+func TestToolRegistryCustomToolsAndLexicographicalOrder(t *testing.T) {
+	prof := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard", ToolOutputMaxLines: 120},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeHashline, MaxSingleEditLines: 200},
+	}
+	_, store, blobStore, wt, sid, _ := setupMCPFixture(t, prof, false, nil)
+	broker := policy.NewBroker(&config.DaemonConfig{})
+
+	var invoked int
+	alphaSpec := mcp.ToolSpec{
+		Name: "ace_alpha_custom",
+		BuildDefinition: func(profile config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+			return mcp.ToolDefinition{
+				Name:        "ace_alpha_custom",
+				Description: "Custom alpha tool",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"msg": map[string]any{"type": "string"},
+					},
+				},
+			}, true
+		},
+		Handler: func(_ context.Context, _ *mcp.Server, _ *mcp.SessionState, rawArgs json.RawMessage) (string, bool) {
+			invoked++
+			var args struct {
+				Msg string `json:"msg"`
+			}
+			if err := json.Unmarshal(rawArgs, &args); err != nil {
+				return err.Error(), true
+			}
+			return "alpha:" + args.Msg, false
+		},
+	}
+
+	srv := mcp.NewServer(store, blobStore, broker, mcp.WithExtraTools(alphaSpec))
+
+	// Register a second tool via RegisterTool that sorts after all built-in ace_* tools.
+	if err := srv.RegisterTool(mcp.ToolSpec{
+		Name: "zzz_plugin_tool",
+		BuildDefinition: func(profile config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+			return mcp.ToolDefinition{
+				Name:        "zzz_plugin_tool",
+				Description: "Custom trailing tool",
+				InputSchema: map[string]any{"type": "object"},
+			}, profile.ToolPreset.Preset != "minimal"
+		},
+		Handler: func(_ context.Context, _ *mcp.Server, _ *mcp.SessionState, _ json.RawMessage) (string, bool) {
+			return "zzz-ok", false
+		},
+	}); err != nil {
+		t.Fatalf("RegisterTool: %v", err)
+	}
+
+	// Negative controls: invalid ToolSpecs rejected.
+	if err := srv.RegisterTool(mcp.ToolSpec{Name: ""}); err == nil {
+		t.Fatal("expected error for empty tool name")
+	}
+	if err := srv.RegisterTool(mcp.ToolSpec{Name: "bad_no_def"}); err == nil {
+		t.Fatal("expected error for nil BuildDefinition")
+	}
+	if err := srv.RegisterTool(mcp.ToolSpec{
+		Name: "bad_no_handler",
+		BuildDefinition: func(config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+			return mcp.ToolDefinition{Name: "bad_no_handler"}, true
+		},
+	}); err == nil {
+		t.Fatal("expected error for nil Handler")
+	}
+
+	srvTools := srv.ListTools(prof)
+	if len(srvTools) != 8 {
+		t.Fatalf("expected 8 tools (6 built-in + 2 custom), got %d", len(srvTools))
+	}
+	for i := 1; i < len(srvTools); i++ {
+		if srvTools[i-1].Name >= srvTools[i].Name {
+			t.Fatalf("tools not strictly sorted lexicographically: %q >= %q", srvTools[i-1].Name, srvTools[i].Name)
+		}
+	}
+	if srvTools[0].Name != "ace_alpha_custom" || srvTools[len(srvTools)-1].Name != "zzz_plugin_tool" {
+		t.Fatalf("unexpected boundary tools: first=%q last=%q", srvTools[0].Name, srvTools[len(srvTools)-1].Name)
+	}
+
+	// Package-level mcp.ListTools must remain isolated from server-local registrations.
+	pkgTools := mcp.ListTools(prof)
+	if len(pkgTools) != 6 {
+		t.Fatalf("expected package-level ListTools to stay at 6 built-ins, got %d", len(pkgTools))
+	}
+
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	if err := srv.RegisterSession(sid, tok, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:    sid,
+			WorktreePath: wt,
+			Mode:         "code",
+		},
+		Profile: prof,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	// Invoke custom tool via tools/call.
+	resp := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`1`),
+		Method:  "tools/call",
+		Params:  json.RawMessage(`{"name":"ace_alpha_custom","arguments":{"msg":"hello"}}`),
+	})
+	if resp.Error != nil {
+		t.Fatalf("unexpected RPC error: %+v", resp.Error)
+	}
+	res, ok := resp.Result.(mcp.CallToolResult)
+	if !ok {
+		t.Fatalf("unexpected result type: %T", resp.Result)
+	}
+	if res.IsError || len(res.Content) != 1 || res.Content[0].Text != "alpha:hello" {
+		t.Fatalf("unexpected tool result: %+v", res)
+	}
+	if invoked != 1 {
+		t.Fatalf("expected invoked==1, got %d", invoked)
+	}
+
+	// tools/list via RPC returns server-local tools including custom tools.
+	listResp := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage(`2`),
+		Method:  "tools/list",
+	})
+	if listResp.Error != nil {
+		t.Fatalf("tools/list error: %+v", listResp.Error)
+	}
+	listMap, ok := listResp.Result.(map[string]any)
+	if !ok {
+		t.Fatalf("unexpected tools/list result type: %T", listResp.Result)
+	}
+	rpcTools, ok := listMap["tools"].([]mcp.ToolDefinition)
+	if !ok || len(rpcTools) != 8 {
+		t.Fatalf("expected 8 RPC tools, got %T len=%d", listMap["tools"], len(rpcTools))
+	}
+}

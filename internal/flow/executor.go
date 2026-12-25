@@ -1,0 +1,463 @@
+package flow
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strings"
+	"sync"
+	"sync/atomic"
+
+	"github.com/AttODao/ace-lab/internal/acp"
+)
+
+// NodeExecContext supplies runtime callbacks and metadata to a NodeExecutor.
+type NodeExecContext struct {
+	RunID                string
+	Spec                 NodeSpec
+	ResolveExecWorktree  func(ctx context.Context) string
+	AllocateNodeWorktree func(ctx context.Context, repoPath, projectID string) (string, error)
+	RecordWorktree       func(ctx context.Context, wtPath string) error
+}
+
+// NodeOutcome captures the normalized execution outcome returned by a NodeExecutor.
+type NodeOutcome struct {
+	Status          string // "done" | "superseded_done" | "failed" | "infra_error" | "canceled"
+	ErrSummary      string
+	AddStrike       bool
+	Err             error
+	AlreadyRecorded bool
+}
+
+// NodeExecutor implements execution, mid-turn steering, and stopping for a single node kind.
+type NodeExecutor interface {
+	Kind() string
+	Execute(ctx context.Context, nctx NodeExecContext) NodeOutcome
+	Steer(ctx context.Context, runID string, nv NodeView, text string) (acp.DeliveryResult, error)
+	Stop(ctx context.Context, runID string, nv NodeView) error
+}
+
+type activeRun struct {
+	cancel      context.CancelFunc
+	canceled    atomic.Bool
+	done        chan struct{}
+	mu          sync.Mutex
+	nodes       map[string]NodeSpec
+	nodeCancels map[string]context.CancelFunc
+	nodeDone    map[string]chan struct{}
+	stopped     map[string]bool
+	skipped     map[string]bool
+	nodeWT      map[string]string
+	edges       []EdgeSpec
+}
+
+// ExecuteRun schedules all DAG nodes respecting dependency edges, running independent nodes
+// in the same wave concurrently and keeping ACP worker occupancy at 0 during exec nodes.
+func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, error) {
+	rv, err := e.GetRun(ctx, runID)
+	if err != nil {
+		return RunView{}, err
+	}
+
+	runCtx, runCancel := context.WithCancel(ctx)
+	ar := &activeRun{
+		cancel:      runCancel,
+		done:        make(chan struct{}),
+		nodes:       make(map[string]NodeSpec, len(rv.Nodes)),
+		nodeCancels: make(map[string]context.CancelFunc),
+		nodeDone:    make(map[string]chan struct{}),
+		stopped:     make(map[string]bool),
+		skipped:     make(map[string]bool),
+		nodeWT:      make(map[string]string),
+		edges:       append([]EdgeSpec(nil), rv.Edges...),
+	}
+	for _, nv := range rv.Nodes {
+		e.mu.Lock()
+		spec, ok := e.nodeMeta[nodeMetaKey(runID, nv.ID)]
+		e.mu.Unlock()
+		if !ok {
+			spec = nodeSpecFromView(nv)
+		} else {
+			if spec.Backend == "" && nv.Backend != "" {
+				spec.Backend = nv.Backend
+			}
+			if spec.ResourceLock == "" && nv.ResourceLock != "" {
+				spec.ResourceLock = nv.ResourceLock
+			}
+		}
+		ar.nodes[nv.ID] = spec
+		if nv.WorktreePath != "" {
+			ar.nodeWT[nv.ID] = nv.WorktreePath
+		}
+	}
+
+	e.mu.Lock()
+	if _, running := e.activeRuns[runID]; running {
+		e.mu.Unlock()
+		runCancel()
+		return RunView{}, fmt.Errorf("%w: %s", ErrFlowRunAlreadyRunning, runID)
+	}
+	e.activeRuns[runID] = ar
+	e.mu.Unlock()
+	defer func() {
+		runCancel()
+		e.mu.Lock()
+		delete(e.activeRuns, runID)
+		e.mu.Unlock()
+		close(ar.done)
+	}()
+
+	if _, err := e.store.Writer().ExecContext(runCtx,
+		`UPDATE flow_runs SET status = 'running', finished_at = NULL WHERE id = ?;`, runID,
+	); err != nil {
+		return RunView{}, fmt.Errorf("flow: mark run running: %w", err)
+	}
+
+	dependents := make(map[string][]string, len(rv.Nodes))
+	remainingDeps := make(map[string]int, len(rv.Nodes))
+	waveOf := make(map[string]int, len(rv.Nodes))
+	statusOf := make(map[string]string, len(rv.Nodes))
+	for _, nv := range rv.Nodes {
+		remainingDeps[nv.ID] = 0
+		waveOf[nv.ID] = nv.WaveIndex
+		statusOf[nv.ID] = nv.Status
+	}
+	for _, edge := range rv.Edges {
+		dependents[edge.From] = append(dependents[edge.From], edge.To)
+		remainingDeps[edge.To]++
+	}
+
+	type nodeDone struct {
+		id     string
+		status string
+		err    error
+	}
+	doneCh := make(chan nodeDone, len(rv.Nodes))
+	var schedMu sync.Mutex
+	inFlight := 0
+	var anyFailed bool
+	var firstErr error
+	var maxWave atomic.Int64
+	maxWave.Store(1)
+
+	preSatisfied := make(map[string]bool)
+	for _, nv := range rv.Nodes {
+		if nv.Status == "done" || nv.Status == "skipped" {
+			preSatisfied[nv.ID] = true
+		}
+	}
+	changed := true
+	for changed {
+		changed = false
+		for _, nv := range rv.Nodes {
+			if rem, ok := remainingDeps[nv.ID]; ok && preSatisfied[nv.ID] && rem == 0 {
+				delete(remainingDeps, nv.ID)
+				for _, nxt := range dependents[nv.ID] {
+					remainingDeps[nxt]--
+				}
+				changed = true
+			}
+		}
+	}
+
+	launchOrPropagate := func(seeds ...string) {
+		queue := append([]string(nil), seeds...)
+		for len(queue) > 0 {
+			nodeID := queue[0]
+			queue = queue[1:]
+			rem, ok := remainingDeps[nodeID]
+			if !ok || rem != 0 {
+				continue
+			}
+			ar.mu.Lock()
+			isStopped := ar.stopped[nodeID]
+			isSkipped := ar.skipped[nodeID]
+			spec := ar.nodes[nodeID]
+			ar.mu.Unlock()
+
+			st := statusOf[nodeID]
+			if preSatisfied[nodeID] || st == "done" || st == "skipped" || isSkipped {
+				if isSkipped && st != "done" && st != "skipped" {
+					if serr := e.ensureNodeSkippedDB(context.Background(), runID, nodeID); serr != nil {
+						anyFailed = true
+						if firstErr == nil {
+							firstErr = serr
+						}
+						return
+					}
+					statusOf[nodeID] = "skipped"
+				}
+				delete(remainingDeps, nodeID)
+				for _, nxt := range dependents[nodeID] {
+					remainingDeps[nxt]--
+					if remainingDeps[nxt] == 0 && runCtx.Err() == nil && !ar.canceled.Load() {
+						queue = append(queue, nxt)
+					}
+				}
+				continue
+			}
+			if isStopped || st == "canceled" || runCtx.Err() != nil || ar.canceled.Load() {
+				continue
+			}
+			if int64(waveOf[nodeID]) > maxWave.Load() {
+				if _, err := e.store.Writer().ExecContext(context.Background(),
+					`UPDATE flow_runs SET current_wave = ? WHERE id = ?;`, waveOf[nodeID], runID,
+				); err != nil {
+					anyFailed = true
+					if firstErr == nil {
+						firstErr = fmt.Errorf("flow: update current_wave: %w", err)
+					}
+					return
+				}
+				maxWave.Store(int64(waveOf[nodeID]))
+			}
+			nodeCtx, nodeCancel := context.WithCancel(runCtx)
+			ndone := make(chan struct{})
+			ar.mu.Lock()
+			if ar.skipped[nodeID] {
+				ar.mu.Unlock()
+				nodeCancel()
+				close(ndone)
+				queue = append(queue, nodeID)
+				continue
+			}
+			if ar.stopped[nodeID] {
+				ar.mu.Unlock()
+				nodeCancel()
+				close(ndone)
+				continue
+			}
+			ar.nodeCancels[nodeID] = nodeCancel
+			ar.nodeDone[nodeID] = ndone
+			ar.mu.Unlock()
+
+			inFlight++
+			go func(id string, s NodeSpec, nctx context.Context, ncancel context.CancelFunc, nd chan struct{}) {
+				defer func() {
+					ncancel()
+					ar.mu.Lock()
+					delete(ar.nodeCancels, id)
+					delete(ar.nodeDone, id)
+					ar.mu.Unlock()
+					close(nd)
+				}()
+				resStatus, nerr := e.executeNode(nctx, ar, runID, s)
+				doneCh <- nodeDone{id: id, status: resStatus, err: nerr}
+			}(nodeID, spec, nodeCtx, nodeCancel, ndone)
+		}
+	}
+
+	var initialReady []string
+	schedMu.Lock()
+	for _, nv := range rv.Nodes {
+		if preSatisfied[nv.ID] {
+			continue
+		}
+		if rem, ok := remainingDeps[nv.ID]; ok && rem == 0 {
+			initialReady = append(initialReady, nv.ID)
+		}
+	}
+	if len(initialReady) > 0 {
+		launchOrPropagate(initialReady...)
+	}
+	schedMu.Unlock()
+
+	for inFlight > 0 {
+		res := <-doneCh
+		schedMu.Lock()
+		inFlight--
+		ar.mu.Lock()
+		isSkipped := ar.skipped[res.id]
+		ar.mu.Unlock()
+		if res.status != "done" && isSkipped {
+			if serr := e.ensureNodeSkippedDB(context.Background(), runID, res.id); serr != nil {
+				anyFailed = true
+				if firstErr == nil {
+					firstErr = serr
+				}
+				schedMu.Unlock()
+				continue
+			}
+			res.status = "skipped"
+		}
+		statusOf[res.id] = res.status
+		if res.status == "done" || res.status == "skipped" {
+			delete(remainingDeps, res.id)
+			var ready []string
+			for _, nxt := range dependents[res.id] {
+				remainingDeps[nxt]--
+				if remainingDeps[nxt] == 0 && runCtx.Err() == nil && !ar.canceled.Load() {
+					ready = append(ready, nxt)
+				}
+			}
+			if len(ready) > 0 {
+				launchOrPropagate(ready...)
+			}
+		} else {
+			anyFailed = true
+			if firstErr == nil {
+				firstErr = res.err
+			}
+		}
+		schedMu.Unlock()
+	}
+
+	// Ensure unsatisfied nodes (e.g. previously failed/canceled blocking dependents) fail the run cleanly.
+	var unsatisfiedIDs []string
+	for id, st := range statusOf {
+		if st != "done" && st != "skipped" {
+			anyFailed = true
+			unsatisfiedIDs = append(unsatisfiedIDs, id)
+		}
+	}
+
+	nowUnix := e.clock.Now().Unix()
+	finalStatus := "completed"
+	if ar.canceled.Load() {
+		finalStatus = "cancelled"
+		if firstErr == nil {
+			firstErr = context.Canceled
+		}
+	} else if anyFailed || runCtx.Err() != nil {
+		finalStatus = "failed"
+		if firstErr == nil {
+			if runCtx.Err() != nil {
+				firstErr = runCtx.Err()
+			} else if len(unsatisfiedIDs) > 0 {
+				sort.Strings(unsatisfiedIDs)
+				firstErr = fmt.Errorf("flow: run %s failed with unsatisfied nodes: %s", runID, strings.Join(unsatisfiedIDs, ", "))
+			} else {
+				firstErr = fmt.Errorf("flow: run %s failed", runID)
+			}
+		}
+	}
+	if finalStatus == "cancelled" {
+		if _, err := e.store.Writer().ExecContext(context.Background(),
+			`UPDATE flow_nodes SET status = 'canceled', updated_at = ? WHERE run_id = ? AND status IN ('queued', 'running');`,
+			nowUnix, runID,
+		); err != nil {
+			return RunView{}, fmt.Errorf("flow: cancel remaining nodes: %w", err)
+		}
+	}
+	if _, err := e.store.Writer().ExecContext(context.Background(),
+		`UPDATE flow_runs SET status = ?, finished_at = ? WHERE id = ?;`,
+		finalStatus, nowUnix, runID,
+	); err != nil {
+		return RunView{}, fmt.Errorf("flow: finalize flow_run: %w", err)
+	}
+
+	// Spec: when parent run reaches "completed", remaining unresolved failed/skipped nodes
+	// transition to "auto_dismissed" and clear matching outbox_notifications.
+	if finalStatus == "completed" {
+		if err := e.autoDismissRunNodes(context.Background(), runID, nowUnix); err != nil {
+			return RunView{}, err
+		}
+	}
+
+	out, gerr := e.GetRun(context.Background(), runID)
+	if gerr != nil {
+		return RunView{}, gerr
+	}
+	return out, firstErr
+}
+
+func (e *FlowEngine) executeNode(ctx context.Context, ar *activeRun, runID string, spec NodeSpec) (string, error) {
+	if spec.ResourceLock != "" {
+		ch := e.resourceLockChan(spec.ResourceLock)
+		select {
+		case ch <- struct{}{}:
+			defer func() { <-ch }()
+		case <-ctx.Done():
+			if _, rerr := e.recordNodeFailure(context.Background(), runID, spec.ID, "canceled", "canceled", false); rerr != nil {
+				return "canceled", errors.Join(ctx.Err(), rerr)
+			}
+			return "canceled", ctx.Err()
+		}
+	}
+
+	if ctx.Err() != nil {
+		if _, rerr := e.recordNodeFailure(context.Background(), runID, spec.ID, "canceled", "canceled", false); rerr != nil {
+			return "canceled", errors.Join(ctx.Err(), rerr)
+		}
+		return "canceled", ctx.Err()
+	}
+
+	nowUnix := e.clock.Now().Unix()
+	if _, err := e.store.Writer().ExecContext(context.Background(),
+		`UPDATE flow_nodes SET status = 'running', updated_at = ? WHERE id = ? AND run_id = ?;`,
+		nowUnix, spec.ID, runID,
+	); err != nil {
+		return "failed", fmt.Errorf("flow: mark node %s running: %w", spec.ID, err)
+	}
+
+	exec, ok := e.executorFor(spec.Kind)
+	if !ok {
+		err := fmt.Errorf("%w: %q", ErrInvalidNodeSpec, spec.Kind)
+		if _, rerr := e.recordNodeFailure(context.Background(), runID, spec.ID, "failed", err.Error(), false); rerr != nil {
+			return "failed", errors.Join(err, rerr)
+		}
+		return "failed", err
+	}
+
+	nctx := NodeExecContext{
+		RunID: runID,
+		Spec:  spec,
+		ResolveExecWorktree: func(rctx context.Context) string {
+			return e.resolveExecWorktree(rctx, ar, runID, spec)
+		},
+		AllocateNodeWorktree: func(actx context.Context, repoPath, projectID string) (string, error) {
+			return e.allocateNodeWorktree(actx, repoPath, projectID, runID, spec.ID)
+		},
+		RecordWorktree: func(_ context.Context, wtPath string) error {
+			if ar != nil {
+				ar.mu.Lock()
+				ar.nodeWT[spec.ID] = wtPath
+				ar.mu.Unlock()
+			}
+			_, uerr := e.store.Writer().ExecContext(context.Background(),
+				`UPDATE flow_nodes SET worktree_path = ?, updated_at = ? WHERE id = ? AND run_id = ?;`,
+				wtPath, e.clock.Now().Unix(), spec.ID, runID,
+			)
+			return uerr
+		},
+	}
+
+	outcome := exec.Execute(ctx, nctx)
+	switch outcome.Status {
+	case "done":
+		if err := e.markNodeDone(context.Background(), runID, spec.ID); err != nil {
+			return "failed", err
+		}
+		return "done", nil
+	case "superseded_done":
+		if err := e.markNodeSupersededDone(context.Background(), runID, spec.ID); err != nil {
+			return "failed", err
+		}
+		return "done", nil
+	default:
+		status := outcome.Status
+		if status == "" {
+			status = "failed"
+		}
+		errMsg := outcome.ErrSummary
+		if errMsg == "" && outcome.Err != nil {
+			errMsg = outcome.Err.Error()
+		}
+		if !outcome.AlreadyRecorded {
+			if _, rerr := e.recordNodeFailure(context.Background(), runID, spec.ID, status, errMsg, outcome.AddStrike); rerr != nil {
+				if outcome.Err == nil {
+					return status, rerr
+				}
+				return status, errors.Join(outcome.Err, rerr)
+			}
+		}
+		if outcome.Err != nil {
+			return status, outcome.Err
+		}
+		if errMsg != "" {
+			return status, errors.New(errMsg)
+		}
+		return status, nil
+	}
+}
