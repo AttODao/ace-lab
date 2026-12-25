@@ -1,0 +1,906 @@
+// Command ace-fake-acp is a test-only standalone ACP JSON-RPC 2.0 subprocess binary
+// supporting --add-dir .agents/hooks.json execution, --run-hook helper mode,
+// fake_ready readiness frames, and all test directives specified in design.md §5.6.
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/mcp"
+)
+
+type fakeServer struct {
+	addDir      string
+	captureFile string
+	stateDir    string
+
+	outMu sync.Mutex
+	out   io.Writer
+
+	capMu sync.Mutex
+
+	mu         sync.Mutex
+	cwd        string
+	mcpServers []acp.MCPServerSpec
+	nextSID    int
+}
+
+func main() {
+	if err := runMain(os.Args[1:]); err != nil {
+		if _, werr := fmt.Fprintf(os.Stderr, "ace-fake-acp: %v\n", err); werr != nil {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+}
+
+func runMain(args []string) error {
+	// Internal self-reexec modes for process-group / SIG_IGN grandchild tests.
+	if len(args) >= 1 && args[0] == "--fake-sleep" {
+		select {}
+	}
+	if len(args) >= 2 && args[0] == "--sigign-grandchild" {
+		return runSigIgnGrandchild(args[1])
+	}
+	if len(args) >= 2 && args[0] == "--sigign-leaf" {
+		return runSigIgnLeaf(args[1])
+	}
+	if len(args) >= 2 && args[0] == "ctl" && args[1] == "mcp-stdio" {
+		fs := flag.NewFlagSet("mcp-stdio", flag.ContinueOnError)
+		sess := fs.String("session", os.Getenv("ACE_LAB_SESSION_ID"), "session ID")
+		if err := fs.Parse(args[2:]); err != nil {
+			return err
+		}
+		return mcp.ProxyStdioToUnixIPC(
+			context.Background(),
+			os.Getenv("ACE_LAB_IPC_SOCK"),
+			*sess,
+			os.Getenv("ACE_LAB_IPC_TOKEN"),
+			os.Stdin,
+			os.Stdout,
+		)
+	}
+
+	fs := flag.NewFlagSet("ace-fake-acp", flag.ContinueOnError)
+	addDir := fs.String("add-dir", "", "directory containing .agents/hooks.json")
+	runHook := fs.String("run-hook", "", "execute hook helper (pre-invocation-hook or pre-tool-use-hook)")
+	captureFile := fs.String("capture-file", "", "optional JSONL file recording received wire frames")
+	stateDir := fs.String("state-dir", os.Getenv("ACE_FAKE_STATE_DIR"), "optional state directory for *_ONCE directives")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *runHook != "" {
+		ctx := context.Background()
+		switch *runHook {
+		case "pre-invocation-hook":
+			return acp.RunPreInvocationHook(ctx, os.Stdin, os.Stdout, os.Getenv("ACE_LAB_STEER_DIR"))
+		case "pre-tool-use-hook":
+			nativeDeny := os.Getenv("ACE_FAKE_NATIVE_SHELL_DENY_FATAL") == "true"
+			return acp.RunPreToolUseHook(ctx, os.Stdin, os.Stdout,
+				os.Getenv("ACE_LAB_IPC_SOCK"),
+				os.Getenv("ACE_LAB_IPC_TOKEN"),
+				os.Getenv("ACE_LAB_SESSION_ID"),
+				nativeDeny,
+			)
+		default:
+			return fmt.Errorf("unknown --run-hook %q", *runHook)
+		}
+	}
+
+	srv := &fakeServer{
+		addDir:      *addDir,
+		captureFile: *captureFile,
+		stateDir:    *stateDir,
+		out:         os.Stdout,
+	}
+	if srv.captureFile != "" {
+		srv.recordCapture(map[string]any{
+			"kind": "process_start",
+			"args": os.Args,
+			"env":  os.Environ(),
+		})
+	}
+	return srv.serve(os.Stdin)
+}
+
+func runSigIgnGrandchild(pidFile string) error {
+	signal.Ignore(syscall.SIGTERM)
+	if err := appendPIDFsync(pidFile, os.Getpid()); err != nil {
+		return err
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	leaf := exec.Command(exe, "--sigign-leaf", pidFile)
+	readyR, readyW, err := os.Pipe()
+	if err != nil {
+		return err
+	}
+	leaf.ExtraFiles = []*os.File{readyW}
+	if err := leaf.Start(); err != nil {
+		c1 := readyR.Close()
+		c2 := readyW.Close()
+		return errors.Join(err, c1, c2)
+	}
+	if err := readyW.Close(); err != nil {
+		c1 := readyR.Close()
+		return errors.Join(err, c1)
+	}
+	buf := make([]byte, 16)
+	if _, err := io.ReadFull(readyR, buf[:2]); err != nil {
+		c1 := readyR.Close()
+		return errors.Join(fmt.Errorf("wait leaf ready: %w", err), c1)
+	}
+	if err := readyR.Close(); err != nil {
+		return err
+	}
+	// Signal parent (fd 3) that both grandchild and great-grandchild have SIG_IGN installed and PIDs fsynced.
+	parentPipe := os.NewFile(3, "parent-ready")
+	if parentPipe != nil {
+		if _, err := parentPipe.Write([]byte("OK")); err != nil {
+			c1 := parentPipe.Close()
+			return errors.Join(err, c1)
+		}
+		if err := parentPipe.Close(); err != nil {
+			return err
+		}
+	}
+	select {}
+}
+
+func runSigIgnLeaf(pidFile string) error {
+	signal.Ignore(syscall.SIGTERM)
+	if err := appendPIDFsync(pidFile, os.Getpid()); err != nil {
+		return err
+	}
+	parentPipe := os.NewFile(3, "grandchild-ready")
+	if parentPipe != nil {
+		if _, err := parentPipe.Write([]byte("OK")); err != nil {
+			c1 := parentPipe.Close()
+			return errors.Join(err, c1)
+		}
+		if err := parentPipe.Close(); err != nil {
+			return err
+		}
+	}
+	select {}
+}
+
+func appendPIDFsync(path string, pid int) (retErr error) {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return err
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := f.Close(); cerr != nil {
+			retErr = errors.Join(retErr, cerr)
+		}
+	}()
+	if _, err := fmt.Fprintf(f, "%d\n", pid); err != nil {
+		return err
+	}
+	return f.Sync()
+}
+
+func (s *fakeServer) recordCapture(entry any) {
+	if s.captureFile == "" {
+		return
+	}
+	s.capMu.Lock()
+	defer s.capMu.Unlock()
+	if err := os.MkdirAll(filepath.Dir(s.captureFile), 0o700); err != nil {
+		return
+	}
+	data, err := json.Marshal(entry)
+	if err != nil {
+		return
+	}
+	data = append(data, '\n')
+	f, err := os.OpenFile(s.captureFile, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+	if err != nil {
+		return
+	}
+	if _, werr := f.Write(data); werr != nil {
+		if cerr := f.Close(); cerr != nil {
+			return
+		}
+		return
+	}
+	if serr := f.Sync(); serr != nil {
+		if cerr := f.Close(); cerr != nil {
+			return
+		}
+		return
+	}
+	if cerr := f.Close(); cerr != nil {
+		return
+	}
+}
+
+func (s *fakeServer) sendJSON(v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	data = append(data, '\n')
+	s.outMu.Lock()
+	defer s.outMu.Unlock()
+	_, err = s.out.Write(data)
+	return err
+}
+
+func (s *fakeServer) sendUpdate(sid, kind, ready, text string) error {
+	params := map[string]any{"sessionId": sid}
+	if kind != "" {
+		params["kind"] = kind
+	}
+	if ready != "" {
+		params["ready"] = ready
+	}
+	if text != "" {
+		params["text"] = text
+	}
+	raw, err := json.Marshal(params)
+	if err != nil {
+		return err
+	}
+	return s.sendJSON(acp.WireMessage{
+		JSONRPC: acp.JSONRPCVersion,
+		Method:  "session/update",
+		Params:  raw,
+	})
+}
+
+func (s *fakeServer) replyResult(id json.RawMessage, result any) error {
+	raw, err := json.Marshal(result)
+	if err != nil {
+		return err
+	}
+	return s.sendJSON(acp.WireMessage{
+		JSONRPC: acp.JSONRPCVersion,
+		ID:      id,
+		Result:  raw,
+	})
+}
+
+func (s *fakeServer) replyError(id json.RawMessage, code int, msg string) error {
+	return s.sendJSON(acp.WireMessage{
+		JSONRPC: acp.JSONRPCVersion,
+		ID:      id,
+		Error:   &acp.RPCError{Code: code, Message: msg},
+	})
+}
+
+func (s *fakeServer) serve(r io.Reader) error {
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var msg acp.WireMessage
+			if jerr := json.Unmarshal(trimmed, &msg); jerr != nil {
+				return fmt.Errorf("decode wire message: %w", jerr)
+			}
+			s.recordCapture(map[string]any{
+				"kind": "wire_in",
+				"msg":  json.RawMessage(append([]byte(nil), trimmed...)),
+			})
+			if herr := s.handleMessage(msg); herr != nil {
+				return herr
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+	}
+}
+
+func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
+	if msg.Method == "" {
+		return nil
+	}
+	switch msg.Method {
+	case "initialize":
+		var res acp.InitializeResult
+		res.ProtocolVersion = acp.ProtocolVersion
+		res.AgentCapabilities.PromptCapabilities.Image = true
+		res.AgentCapabilities.PromptCapabilities.EmbeddedContext = true
+		res.AgentCapabilities.Meta.Antigravity.SystemPrompt.Append = true
+		return s.replyResult(msg.ID, res)
+
+	case "session/new":
+		var params acp.SessionNewParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return s.replyError(msg.ID, -32602, err.Error())
+		}
+		s.mu.Lock()
+		s.nextSID++
+		sid := fmt.Sprintf("fake-acp-sid-%d", s.nextSID)
+		s.cwd = params.Cwd
+		s.mcpServers = params.MCPServers
+		s.mu.Unlock()
+		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: sid})
+
+	case "session/load":
+		var params acp.SessionLoadParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return s.replyError(msg.ID, -32602, err.Error())
+		}
+		s.mu.Lock()
+		s.cwd = params.Cwd
+		s.mcpServers = params.MCPServers
+		s.mu.Unlock()
+		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: params.SessionID})
+
+	case "session/fork":
+		var params acp.SessionForkParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return s.replyError(msg.ID, -32602, err.Error())
+		}
+		if params.Cwd == "" || len(params.MCPServers) == 0 {
+			return s.replyError(msg.ID, -32602, "cwd and mcpServers required for session/fork")
+		}
+		s.mu.Lock()
+		s.nextSID++
+		sid := fmt.Sprintf("fake-fork-sid-%d", s.nextSID)
+		s.cwd = params.Cwd
+		s.mcpServers = params.MCPServers
+		s.mu.Unlock()
+		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: sid})
+
+	case "session/cancel":
+		// Notification; never send a response.
+		return nil
+
+	case "session/prompt":
+		var params acp.SessionPromptParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return s.replyError(msg.ID, -32602, err.Error())
+		}
+		return s.handlePrompt(msg.ID, params)
+
+	default:
+		if len(bytes.TrimSpace(msg.ID)) > 0 {
+			return s.replyError(msg.ID, -32601, "method not found: "+msg.Method)
+		}
+		return nil
+	}
+}
+
+func (s *fakeServer) onceTriggered(key string) bool {
+	if s.stateDir == "" {
+		return false
+	}
+	if err := os.MkdirAll(s.stateDir, 0o700); err != nil {
+		return false
+	}
+	marker := filepath.Join(s.stateDir, "once-"+acp.SanitizeSessionID(key))
+	f, err := os.OpenFile(marker, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return true
+	}
+	if cerr := f.Close(); cerr != nil {
+		return false
+	}
+	return false
+}
+
+func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptParams) error {
+	var textParts []string
+	for _, b := range params.Prompt {
+		if b.Type == "text" {
+			textParts = append(textParts, b.Text)
+		}
+	}
+	fullText := strings.Join(textParts, "\n")
+
+	if strings.Contains(fullText, "[FAKE:MID_JSON_EXIT_137_ALWAYS]") {
+		s.dirtyWorktreeFile("dirty.txt", "partial crash work\n")
+		if _, err := io.WriteString(s.out, `{"jsonrpc":"2.0","method":"session/up`); err != nil {
+			return err
+		}
+		os.Exit(137)
+	}
+
+	if strings.Contains(fullText, "[FAKE:MID_JSON_EXIT_137]") {
+		if !s.onceTriggered("mid_json_exit_137") {
+			s.dirtyWorktreeFile("dirty.txt", "surviving edit\n")
+			if _, err := io.WriteString(s.out, `{"jsonrpc":"2.0","method":"session/up`); err != nil {
+				return err
+			}
+			os.Exit(137)
+		}
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "recovered after mid-json crash"})
+	}
+
+	if strings.Contains(fullText, "[FAKE:ERROR_-32603_ONCE]") {
+		if !s.onceTriggered("error_32603_once") {
+			return s.replyError(id, -32603, "simulated internal error")
+		}
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "recovered after -32603"})
+	}
+
+	if strings.Contains(fullText, "[FAKE:EMPTY_SUCCESS_ONCE]") {
+		if !s.onceTriggered("empty_success_once") {
+			return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn"})
+		}
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "recovered after empty success"})
+	}
+
+	if strings.Contains(fullText, "[FAKE:INLINE_API_ERROR_ONCE]") {
+		if !s.onceTriggered("inline_api_error_once") {
+			return s.replyResult(id, acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "API Error: upstream overloaded_error (529)",
+			})
+		}
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "recovered after inline api error"})
+	}
+
+	if strings.Contains(fullText, "[FAKE:STDERR_FLOOD_256K]") {
+		const total = 262144
+		buf := make([]byte, total)
+		for i := range buf {
+			buf[i] = byte('A' + (i % 26))
+		}
+		if _, err := os.Stderr.Write(buf); err != nil {
+			return err
+		}
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "stderr flood complete"})
+	}
+
+	if pidFile, ok := extractDirectiveArg(fullText, "SPAWN_GRANDCHILD_SLEEP"); ok {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		child := exec.Command(exe, "--fake-sleep")
+		if err := child.Start(); err != nil {
+			return err
+		}
+		if err := appendPIDFsync(pidFile, os.Getpid()); err != nil {
+			return err
+		}
+		if err := appendPIDFsync(pidFile, child.Process.Pid); err != nil {
+			return err
+		}
+		if err := s.sendUpdate(params.SessionID, "fake_ready", "grandchild_armed", ""); err != nil {
+			return err
+		}
+		select {}
+	}
+
+	if pidFile, ok := extractDirectiveArg(fullText, "SPAWN_SIGIGN_GRANDCHILD"); ok {
+		if err := appendPIDFsync(pidFile, os.Getpid()); err != nil {
+			return err
+		}
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		gc := exec.Command(exe, "--sigign-grandchild", pidFile)
+		readyR, readyW, err := os.Pipe()
+		if err != nil {
+			return err
+		}
+		gc.ExtraFiles = []*os.File{readyW}
+		if err := gc.Start(); err != nil {
+			c1 := readyR.Close()
+			c2 := readyW.Close()
+			return errors.Join(err, c1, c2)
+		}
+		if err := readyW.Close(); err != nil {
+			c1 := readyR.Close()
+			return errors.Join(err, c1)
+		}
+		buf := make([]byte, 16)
+		if _, err := io.ReadFull(readyR, buf[:2]); err != nil {
+			c1 := readyR.Close()
+			return errors.Join(fmt.Errorf("wait grandchild sigign ready: %w", err), c1)
+		}
+		if err := readyR.Close(); err != nil {
+			return err
+		}
+		if err := s.sendUpdate(params.SessionID, "fake_ready", "grandchild_armed", ""); err != nil {
+			return err
+		}
+		select {}
+	}
+
+	if pidFile, ok := extractDirectiveArg(fullText, "HANG_STDOUT"); ok {
+		if err := appendPIDFsync(pidFile, os.Getpid()); err != nil {
+			return err
+		}
+		if err := s.sendUpdate(params.SessionID, "fake_ready", "hang_stdout", ""); err != nil {
+			return err
+		}
+		select {}
+	}
+
+	if ctrlSock, ok := extractDirectiveArg(fullText, "HEARTBEAT_STREAM"); ok {
+		return s.runHeartbeatStream(id, params.SessionID, ctrlSock)
+	}
+
+	if releasePath, ok := extractDirectiveArg(fullText, "WAIT_RELEASE"); ok {
+		if err := s.sendUpdate(params.SessionID, "fake_ready", "wait_release", ""); err != nil {
+			return err
+		}
+		if err := waitForFile(releasePath); err != nil {
+			return err
+		}
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "released: " + fullText})
+	}
+
+	if strings.Contains(fullText, "[FAKE:HOLD_SIBLING]") {
+		if err := s.sendUpdate(params.SessionID, "fake_ready", "sibling_alive", ""); err != nil {
+			return err
+		}
+		select {}
+	}
+
+	if strings.Contains(fullText, "[FAKE:WAIT_STEER]") {
+		if err := s.sendUpdate(params.SessionID, "fake_ready", "wait_steer", ""); err != nil {
+			return err
+		}
+		steered, err := s.pollPreInvocationHook(params.SessionID)
+		if err != nil {
+			return s.replyError(id, -32603, err.Error())
+		}
+		if err := s.sendUpdate(params.SessionID, "delta", "", steered); err != nil {
+			return err
+		}
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "steered: " + steered})
+	}
+
+	if strings.Contains(fullText, "[FAKE:PRE_TOOL_NATIVE_SHELL]") {
+		dec, err := s.runHook("PreToolUse", map[string]any{"tool": "bash", "input": map[string]string{"cmd": "ls"}})
+		if err != nil {
+			return s.replyError(id, -32603, "PreToolUse hook failed: "+err.Error())
+		}
+		var parsed acp.PreToolUseDecision
+		if jerr := json.Unmarshal(dec, &parsed); jerr != nil {
+			return s.replyError(id, -32603, "decode PreToolUse decision: "+jerr.Error())
+		}
+		if parsed.Decision != "deny" {
+			return s.replyError(id, -32603, fmt.Sprintf("expected PreToolUse deny, got %q", parsed.Decision))
+		}
+		mcpOut, merr := s.callMCPTool("ace_shell", map[string]string{"cmd": "echo from-ace-shell"})
+		if merr != nil {
+			return s.replyError(id, -32603, "ace_shell fallback failed: "+merr.Error())
+		}
+		if err := s.sendUpdate(params.SessionID, "delta", "", mcpOut); err != nil {
+			return err
+		}
+		return s.replyResult(id, acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       fmt.Sprintf("denied(%s) -> ace_shell(%s)", parsed.Reason, strings.TrimSpace(mcpOut)),
+			ToolCalls:  1,
+		})
+	}
+
+	if rest, ok := extractDirectiveArg(fullText, "CALL_MCP"); ok {
+		toolName, rawArgs, found := strings.Cut(rest, ":")
+		if !found {
+			return s.replyError(id, -32602, "CALL_MCP requires tool:json_args")
+		}
+		var argObj any
+		if err := json.Unmarshal([]byte(rawArgs), &argObj); err != nil {
+			return s.replyError(id, -32602, "invalid CALL_MCP JSON: "+err.Error())
+		}
+		out, err := s.callMCPTool(toolName, argObj)
+		if err != nil {
+			return s.replyError(id, -32603, err.Error())
+		}
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: out, ToolCalls: 1})
+	}
+
+	if strings.Contains(fullText, "[FAKE:AUTONOMOUS_DECISION]") {
+		reply := "Proceeding unattended.\n" +
+			`<autonomous-decision>{"topic":"logging","decision":"preserve structured json","rationale":"matches existing daemon format","impact":"low"}</autonomous-decision>`
+		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: reply})
+	}
+
+	return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "echo: " + fullText})
+}
+
+func (s *fakeServer) dirtyWorktreeFile(name, content string) {
+	s.mu.Lock()
+	cwd := s.cwd
+	s.mu.Unlock()
+	if cwd == "" {
+		return
+	}
+	if err := os.WriteFile(filepath.Join(cwd, name), []byte(content), 0o600); err != nil {
+		return
+	}
+}
+
+func (s *fakeServer) runHeartbeatStream(id json.RawMessage, sid, ctrlSock string) error {
+	ln, err := net.Listen("unix", ctrlSock)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := ln.Close(); cerr != nil {
+			return
+		}
+		if rerr := os.Remove(ctrlSock); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return
+		}
+	}()
+	if err := s.sendUpdate(sid, "fake_ready", "heartbeat_stream", ""); err != nil {
+		return err
+	}
+	conn, err := ln.Accept()
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := conn.Close(); cerr != nil {
+			return
+		}
+	}()
+	br := bufio.NewReader(conn)
+	hbCount := 0
+	for {
+		line, rerr := br.ReadString('\n')
+		cmd := strings.TrimSpace(line)
+		if cmd == "hb" {
+			hbCount++
+			if uerr := s.sendUpdate(sid, "heartbeat", "", fmt.Sprintf("hb-%d", hbCount)); uerr != nil {
+				return uerr
+			}
+			if _, werr := io.WriteString(conn, "ok\n"); werr != nil {
+				return werr
+			}
+		} else if cmd == "done" {
+			if _, werr := io.WriteString(conn, "ok\n"); werr != nil {
+				return werr
+			}
+			return s.replyResult(id, acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       fmt.Sprintf("completed after %d heartbeats", hbCount),
+			})
+		}
+		if rerr != nil {
+			if errors.Is(rerr, io.EOF) {
+				return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("eof after %d heartbeats", hbCount)})
+			}
+			return rerr
+		}
+	}
+}
+
+func waitForFile(path string) error {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		if _, err := os.Stat(path); err == nil {
+			return nil
+		}
+		<-ticker.C
+	}
+}
+
+func (s *fakeServer) runHook(hookName string, payload any) ([]byte, error) {
+	if s.addDir == "" {
+		return nil, errors.New("--add-dir not set")
+	}
+	hooksPath := filepath.Join(s.addDir, ".agents", "hooks.json")
+	data, err := os.ReadFile(hooksPath)
+	if err != nil {
+		return nil, fmt.Errorf("read %s: %w", hooksPath, err)
+	}
+	var hf acp.HooksFile
+	if err := json.Unmarshal(data, &hf); err != nil {
+		return nil, fmt.Errorf("decode %s: %w", hooksPath, err)
+	}
+	entries := hf.Hooks[hookName]
+	if len(entries) == 0 {
+		return nil, fmt.Errorf("hook %q not configured in %s", hookName, hooksPath)
+	}
+	argv := entries[0].Argv
+	if len(argv) == 0 {
+		argv = strings.Fields(entries[0].Command)
+	}
+	if len(argv) == 0 {
+		return nil, fmt.Errorf("hook %q has empty argv/command", hookName)
+	}
+	inBytes, err := json.Marshal(payload)
+	if err != nil {
+		return nil, err
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Stdin = bytes.NewReader(inBytes)
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("hook %q exited with error: %v: %s", hookName, err, strings.TrimSpace(stderr.String()))
+	}
+	return stdout.Bytes(), nil
+}
+
+func (s *fakeServer) pollPreInvocationHook(acpSID string) (string, error) {
+	ticker := time.NewTicker(5 * time.Millisecond)
+	defer ticker.Stop()
+	for {
+		out, err := s.runHook("PreInvocation", map[string]string{"conversationId": acpSID})
+		if err != nil {
+			return "", err
+		}
+		var resp struct {
+			InjectSteps []struct {
+				SystemMessage struct {
+					SystemMessage string `json:"systemMessage"`
+				} `json:"systemMessage"`
+			} `json:"injectSteps"`
+		}
+		if jerr := json.Unmarshal(bytes.TrimSpace(out), &resp); jerr != nil {
+			return "", fmt.Errorf("decode PreInvocation output %q: %w", string(out), jerr)
+		}
+		if len(resp.InjectSteps) > 0 && resp.InjectSteps[0].SystemMessage.SystemMessage != "" {
+			return resp.InjectSteps[0].SystemMessage.SystemMessage, nil
+		}
+		<-ticker.C
+	}
+}
+
+func (s *fakeServer) callMCPTool(toolName string, args any) (string, error) {
+	s.mu.Lock()
+	servers := append([]acp.MCPServerSpec(nil), s.mcpServers...)
+	s.mu.Unlock()
+	var aceSrv *acp.MCPServerSpec
+	for i := range servers {
+		if servers[i].Name == acp.DefaultMCPServerName {
+			aceSrv = &servers[i]
+			break
+		}
+	}
+	if aceSrv == nil {
+		return "", errors.New("built-in ace MCP server missing from session/new")
+	}
+
+	cmd := exec.Command(aceSrv.Command, aceSrv.Args...)
+	env := append([]string(nil), os.Environ()...)
+	for _, ep := range aceSrv.Env {
+		env = append(env, ep.Name+"="+ep.Value)
+	}
+	cmd.Env = env
+
+	stdin, err := cmd.StdinPipe()
+	if err != nil {
+		return "", err
+	}
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		c1 := stdin.Close()
+		return "", errors.Join(err, c1)
+	}
+	var stderr bytes.Buffer
+	cmd.Stderr = &stderr
+	if err := cmd.Start(); err != nil {
+		c1 := stdin.Close()
+		c2 := stdout.Close()
+		return "", errors.Join(err, c1, c2)
+	}
+
+	br := bufio.NewReader(stdout)
+	sendRPC := func(id int, method string, params any) (json.RawMessage, error) {
+		pBytes, merr := json.Marshal(params)
+		if merr != nil {
+			return nil, merr
+		}
+		req := acp.WireMessage{
+			JSONRPC: acp.JSONRPCVersion,
+			ID:      json.RawMessage(strconv.Itoa(id)),
+			Method:  method,
+			Params:  pBytes,
+		}
+		line, merr := json.Marshal(req)
+		if merr != nil {
+			return nil, merr
+		}
+		line = append(line, '\n')
+		if _, werr := stdin.Write(line); werr != nil {
+			return nil, werr
+		}
+		rline, rerr := br.ReadBytes('\n')
+		if rerr != nil {
+			return nil, rerr
+		}
+		var resp acp.WireMessage
+		if uerr := json.Unmarshal(bytes.TrimSpace(rline), &resp); uerr != nil {
+			return nil, uerr
+		}
+		if resp.Error != nil {
+			return nil, resp.Error
+		}
+		return resp.Result, nil
+	}
+
+	if _, err := sendRPC(1, "initialize", map[string]any{
+		"protocolVersion": "2024-11-05",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]string{"name": "ace-fake-acp", "version": "0.1.0"},
+	}); err != nil {
+		c1 := stdin.Close()
+		c2 := stdout.Close()
+		werr := cmd.Wait()
+		return "", errors.Join(err, c1, c2, werr)
+	}
+
+	resRaw, callErr := sendRPC(2, "tools/call", map[string]any{
+		"name":      toolName,
+		"arguments": args,
+	})
+	c1 := stdin.Close()
+	c2 := stdout.Close()
+	werr := cmd.Wait()
+	if callErr != nil {
+		return "", errors.Join(callErr, c1, c2, werr)
+	}
+	if err := errors.Join(c1, c2, werr); err != nil {
+		return "", err
+	}
+
+	var res struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+		IsError bool `json:"isError"`
+	}
+	if err := json.Unmarshal(resRaw, &res); err != nil {
+		return "", err
+	}
+	var outParts []string
+	for _, c := range res.Content {
+		outParts = append(outParts, c.Text)
+	}
+	out := strings.Join(outParts, "\n")
+	if res.IsError {
+		return "", fmt.Errorf("MCP tool %s error: %s", toolName, out)
+	}
+	return out, nil
+}
+
+func extractDirectiveArg(text, name string) (string, bool) {
+	prefix := "[FAKE:" + name + ":"
+	idx := strings.Index(text, prefix)
+	if idx < 0 {
+		return "", false
+	}
+	rest := text[idx+len(prefix):]
+	end := strings.IndexByte(rest, ']')
+	if end < 0 {
+		return "", false
+	}
+	return rest[:end], true
+}
