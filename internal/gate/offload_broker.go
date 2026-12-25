@@ -258,15 +258,21 @@ func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (E
 	if len(baseArgv) == 0 {
 		baseArgv = []string{"offload", "run"}
 	}
-	argv := make([]string, 0, len(baseArgv)+4)
+	argv := make([]string, 0, len(baseArgv)+4+len(req.Argv))
 	argv = append(argv, baseArgv...)
-	argv = append(argv, "--", "sh", "-lc", req.Cmd)
+	if len(req.Argv) > 0 {
+		argv = append(argv, "--")
+		argv = append(argv, req.Argv...)
+	} else {
+		argv = append(argv, "--", "sh", "-lc", req.Cmd)
+	}
 
-	out := runShellProcess(
+	out := runShellProcessWithEnv(
 		jobCtx,
 		jobID,
 		req.WorktreePath,
 		argv,
+		req.Env,
 		b.clock,
 		time.Duration(b.cfg.ActivityTimeoutS)*time.Second,
 		0,

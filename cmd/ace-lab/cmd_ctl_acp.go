@@ -33,6 +33,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	var bf bundleFlags
 	bf.register(fs, defaultConfigDir())
 	addr := fs.String("addr", "", "optional daemon HTTP URL (otherwise direct one-shot run)")
+	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -40,13 +41,17 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 		return errors.New("ctl acp-run requires --prompt")
 	}
 	if strings.TrimSpace(*addr) != "" {
+		tok, terr := resolveCtlAuthToken(*authTokenFile, bf.configDir, flagWasSet(fs, "config-dir"))
+		if terr != nil {
+			return fmt.Errorf("ctl acp-run: %w", terr)
+		}
 		baseURL := strings.TrimRight(*addr, "/")
 		payload := map[string]any{
 			"role_id":         *role,
 			"title":           "acp-run:" + *role,
 			"initial_message": *prompt,
 		}
-		raw, err := doJSONRequest(http.MethodPost, baseURL+"/api/v1/sessions", payload)
+		raw, err := doJSONRequest(http.MethodPost, baseURL+"/api/v1/sessions", payload, tok)
 		if err != nil {
 			return err
 		}
@@ -58,12 +63,12 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 				return jerr
 			}
 			if created.ID != "" {
-				if werr := awaitSessionIdle(baseURL, created.ID, 5*time.Minute); werr != nil {
+				if werr := awaitSessionIdle(baseURL, created.ID, 5*time.Minute, tok); werr != nil {
 					return werr
 				}
 				patched, perr := doJSONRequest(http.MethodPatch, baseURL+"/api/v1/sessions/"+url.PathEscape(created.ID), map[string]any{
 					"attention_state": "archived",
-				})
+				}, tok)
 				if perr != nil {
 					return perr
 				}
@@ -364,12 +369,12 @@ func spillSummaryIfLarge(ctx context.Context, store *db.Store, blobStore *blobs.
 	return procutil.TruncateUTF8Bytes(text, db.MaxEventSummaryBytes), blobSHA, nil
 }
 
-func awaitSessionIdle(baseURL, sessionID string, timeout time.Duration) error {
+func awaitSessionIdle(baseURL, sessionID string, timeout time.Duration, authToken string) error {
 	deadline := time.Now().Add(timeout)
 	ticker := time.NewTicker(50 * time.Millisecond)
 	defer ticker.Stop()
 	for {
-		raw, err := doJSONRequest(http.MethodGet, baseURL+"/api/v1/sessions/"+url.PathEscape(sessionID), nil)
+		raw, err := doJSONRequest(http.MethodGet, baseURL+"/api/v1/sessions/"+url.PathEscape(sessionID), nil, authToken)
 		if err != nil {
 			return err
 		}

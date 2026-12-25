@@ -53,7 +53,10 @@ type DaemonConfig struct {
 	MaxWarmWorkers           int                  `toml:"max_warm_workers"`
 	IdleTTLSec               int                  `toml:"idle_ttl_sec"`
 	GraceSeconds             int                  `toml:"grace_seconds"`
+	AuthTokenFile            string               `toml:"auth_token_file"`
+	AllowedOrigins           []string             `toml:"allowed_origins"`
 	ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"`
+	ForgejoReproCommand      []string             `toml:"forgejo_repro_command"`
 	PluginsDirs              []string             `toml:"plugins_dirs"`
 	StaleTerms               []string             `toml:"stale_terms"`
 	GrandfatheredSkills      []string             `toml:"grandfathered_skills"`
@@ -426,8 +429,11 @@ type PluginShipOverride struct {
 
 // PluginServerOverride selectively overrides server listener/webhook fields from a plugin.
 type PluginServerOverride struct {
-	CompatStatusListen       *string `toml:"compat_status_listen"`
-	ForgejoWebhookSecretFile *string `toml:"forgejo_webhook_secret_file"`
+	CompatStatusListen       *string   `toml:"compat_status_listen"`
+	AuthTokenFile            *string   `toml:"auth_token_file"`
+	AllowedOrigins           *[]string `toml:"allowed_origins"`
+	ForgejoWebhookSecretFile *string   `toml:"forgejo_webhook_secret_file"`
+	ForgejoReproCommand      *[]string `toml:"forgejo_repro_command"`
 }
 
 // PluginManifest is the strict TOML schema of <plugin-dir>/plugin.toml.

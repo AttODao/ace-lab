@@ -15,10 +15,10 @@ supports_session_fork = false
 supports_system_prompt_append = false
 supports_pre_tool_use_hook = false
 supports_native_tool_disable = true
-health_command = ["curl", "-fsS", "--max-time", "5", "https://strata.attodao.cc/v1/models"]
+health_command = ["${PLUGIN_DIR}/scripts/ensure-strata.sh", "--check"]
 health_timeout_s = 10
-pre_turn_command = ["curl", "-fsS", "--max-time", "5", "https://strata.attodao.cc/v1/models"]
-pre_turn_timeout_s = 10
+pre_turn_command = ["${PLUGIN_DIR}/scripts/ensure-strata.sh"]
+pre_turn_timeout_s = 180
 
 [optional_profiles.strata_local]
 engine = "strata-acp"
@@ -32,8 +32,8 @@ behavior_profile = "strata-local"
 
 [[middleware]]
 id = "plamo-bridge"
-kind = "http_json"
-endpoint = "http://10.250.0.1:11434"
+kind = "command_stdio"
+command = ["${PLUGIN_DIR}/scripts/plamo-bridge.sh"]
 stage = "both"
 timeout_s = 15
 fail_open = true

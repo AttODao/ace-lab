@@ -12,7 +12,9 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -48,6 +50,8 @@ type ExecRequest struct {
 	JobID        string
 	SessionID    string
 	Cmd          string
+	Argv         []string          // optional direct argv executed without sh -lc when non-empty
+	Env          map[string]string // optional extra environment variables
 	WorktreePath string
 	Backend      string            // "default" | "local" | "offload" | custom registered name
 	LockClass    string            // "light" | "heavy" | "device:<name>"
@@ -242,9 +246,36 @@ func runShellProcess(
 	onActivityRearmed func(jobID string, remaining time.Duration),
 	isOffload bool,
 ) ExecOutcome {
+	return runShellProcessWithEnv(ctx, jobID, dir, argv, nil, clock, activityTimeout, execTimeout, sigtermGrace, onStarted, onOutput, onActivityRearmed, isOffload)
+}
+
+func runShellProcessWithEnv(
+	ctx context.Context,
+	jobID, dir string,
+	argv []string,
+	extraEnv map[string]string,
+	clock config.Clock,
+	activityTimeout, execTimeout, sigtermGrace time.Duration,
+	onStarted func(pid int),
+	onOutput func(jobID string),
+	onActivityRearmed func(jobID string, remaining time.Duration),
+	isOffload bool,
+) ExecOutcome {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	if dir != "" {
 		cmd.Dir = dir
+	}
+	if len(extraEnv) > 0 {
+		env := os.Environ()
+		keys := make([]string, 0, len(extraEnv))
+		for k := range extraEnv {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			env = append(env, k+"="+extraEnv[k])
+		}
+		cmd.Env = env
 	}
 	cmd.SysProcAttr = procutil.NewSysProcAttr()
 

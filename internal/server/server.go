@@ -76,6 +76,7 @@ type Options struct {
 
 	AuthToken             string
 	AuthCookieName        string
+	AllowedOrigins        []string
 	StreamBufferSize      int
 	StreamWriteTimeout    time.Duration
 	OnReplaySnapshotTaken func()
@@ -116,6 +117,8 @@ type Server struct {
 
 	authToken          string
 	authCookieName     string
+	allowedOrigins     map[string]struct{}
+	allowedOriginHosts []string
 	streamBufSize      int
 	streamWriteTimeout time.Duration
 	onReplaySnapshot   func()
@@ -181,6 +184,12 @@ func New(opts Options) (*Server, error) {
 		cookieName = DefaultAuthCookieName
 	}
 
+	rawOrigins := opts.AllowedOrigins
+	if len(rawOrigins) == 0 {
+		rawOrigins = opts.Bundle.Daemon.AllowedOrigins
+	}
+	allowedOrigins, allowedOriginHosts := normalizeAllowedOrigins(rawOrigins)
+
 	providers := make(map[string]WebhookProvider, len(opts.WebhookProviders)+1)
 	for name, prov := range opts.WebhookProviders {
 		k := strings.TrimSpace(name)
@@ -211,6 +220,8 @@ func New(opts Options) (*Server, error) {
 		aceBinary:          opts.ACEBinary,
 		authToken:          opts.AuthToken,
 		authCookieName:     cookieName,
+		allowedOrigins:     allowedOrigins,
+		allowedOriginHosts: allowedOriginHosts,
 		streamBufSize:      opts.StreamBufferSize,
 		streamWriteTimeout: opts.StreamWriteTimeout,
 		onReplaySnapshot:   opts.OnReplaySnapshotTaken,
@@ -319,6 +330,8 @@ func (s *Server) SyncProjects(ctx context.Context) error {
 }
 
 func (s *Server) registerRoutes() {
+	s.mux.HandleFunc("GET /api/v1/auth/status", s.handleAuthStatus)
+	s.mux.HandleFunc("POST /api/v1/auth/session", s.handleAuthSession)
 	s.mux.HandleFunc("GET /api/v1/bootstrap", s.handleBootstrap)
 	s.mux.HandleFunc("GET /api/v1/stream", s.handleStreamWS)
 

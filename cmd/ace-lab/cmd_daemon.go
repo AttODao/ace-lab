@@ -35,6 +35,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	runtimeDirOverride := fs.String("runtime-dir", "", "override runtime_dir")
 	listenOverride := fs.String("listen", "", "override listen_addr")
 	compatOverride := fs.String("compat-listen", "", "override compat_status_listen")
+	authTokenFileOverride := fs.String("auth-token-file", "", "override auth_token_file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -44,6 +45,17 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	applyDaemonDirOverrides(&bundle.Daemon, *dataDirOverride, *runtimeDirOverride, *listenOverride, *compatOverride)
+	if strings.TrimSpace(*authTokenFileOverride) != "" {
+		bundle.Daemon.AuthTokenFile = strings.TrimSpace(*authTokenFileOverride)
+	}
+	var authToken string
+	if strings.TrimSpace(bundle.Daemon.AuthTokenFile) != "" {
+		tok, terr := loadAuthTokenFile(bundle.Daemon.AuthTokenFile)
+		if terr != nil {
+			return fmt.Errorf("daemon: load auth_token_file: %w", terr)
+		}
+		authToken = tok
+	}
 
 	if err := lintKnowledgeDirs(&bundle.Daemon, "", false, stderr); err != nil {
 		return err
@@ -136,20 +148,22 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 
 	srv, err := server.New(server.Options{
-		Bundle:      bundle,
-		ConfigDir:   bf.configDir,
-		Store:       store,
-		Blobs:       blobStore,
-		Policy:      stack.broker,
-		Bus:         bus,
-		Outbox:      outbox,
-		Quota:       stack.quotaGuard,
-		MCP:         stack.mcpSrv,
-		ACP:         stack.acpMgr,
-		Backend:     stack.execRouter,
-		Checkpoints: cpMgr,
-		Flow:        flowEngine,
-		StaticFS:    web.StaticFS(),
+		Bundle:         bundle,
+		ConfigDir:      bf.configDir,
+		Store:          store,
+		Blobs:          blobStore,
+		Policy:         stack.broker,
+		Bus:            bus,
+		Outbox:         outbox,
+		Quota:          stack.quotaGuard,
+		MCP:            stack.mcpSrv,
+		ACP:            stack.acpMgr,
+		Backend:        stack.execRouter,
+		Checkpoints:    cpMgr,
+		Flow:           flowEngine,
+		StaticFS:       web.StaticFS(),
+		AuthToken:      authToken,
+		AllowedOrigins: bundle.Daemon.AllowedOrigins,
 		OnError: func(e error) {
 			if _, werr := fmt.Fprintf(stderr, "server error: %v\n", e); werr != nil {
 				return
@@ -202,7 +216,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
 	var bgWG sync.WaitGroup
-	bgWG.Add(3)
+	bgWG.Add(4)
 	go func() {
 		defer bgWG.Done()
 		if oerr := outbox.Run(bgCtx); oerr != nil && !errors.Is(oerr, context.Canceled) {
@@ -229,6 +243,24 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 						return
 					}
 				}
+			}
+		}
+	}()
+	go func() {
+		defer bgWG.Done()
+		gcTicker := time.NewTicker(6 * time.Hour)
+		defer gcTicker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-gcTicker.C:
+				if _, gerr := store.GCUnreferencedBlobs(bgCtx, time.Now().Unix(), db.DefaultBlobGCGraceSec); gerr != nil && !errors.Is(gerr, context.Canceled) {
+					if _, werr := fmt.Fprintf(stderr, "periodic blob gc: %v\n", gerr); werr != nil {
+						return
+					}
+				}
+				pruneDaemonCheckpoints(bgCtx, store, cpMgr, stderr)
 			}
 		}
 	}()
@@ -375,6 +407,65 @@ func captureActiveSessionCheckpoints(ctx context.Context, store *db.Store, cpMgr
 			VerificationStatus: "pending",
 		}); cerr != nil {
 			if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint %s: %v\n", a.id, cerr); werr != nil {
+				return
+			}
+		}
+	}
+}
+
+func pruneDaemonCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.CheckpointManager, stderr io.Writer) {
+	if store == nil || cpMgr == nil {
+		return
+	}
+	rows, err := store.Reader().QueryContext(ctx, `
+		SELECT DISTINCT c.session_id, s.worktree_path
+		FROM checkpoints c
+		JOIN sessions s ON s.id = c.session_id
+		WHERE s.worktree_path != '';`,
+	)
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc query: %v\n", err); werr != nil {
+				return
+			}
+		}
+		return
+	}
+	type target struct {
+		sessionID string
+		worktree  string
+	}
+	var targets []target
+	for rows.Next() {
+		var t target
+		if serr := rows.Scan(&t.sessionID, &t.worktree); serr != nil {
+			cerr := rows.Close()
+			if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc scan: %v\n", errors.Join(serr, cerr)); werr != nil {
+				return
+			}
+			return
+		}
+		targets = append(targets, t)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc rows: %v\n", errors.Join(rerr, cerr)); werr != nil {
+			return
+		}
+		return
+	}
+	if cerr := rows.Close(); cerr != nil {
+		if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc close: %v\n", cerr); werr != nil {
+			return
+		}
+		return
+	}
+	for _, t := range targets {
+		if _, stErr := os.Stat(filepath.Join(t.worktree, ".git")); stErr != nil {
+			continue
+		}
+		if _, gerr := cpMgr.GCRefs(ctx, t.worktree, t.sessionID); gerr != nil && !errors.Is(gerr, context.Canceled) {
+			if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc %s: %v\n", t.sessionID, gerr); werr != nil {
 				return
 			}
 		}

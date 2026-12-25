@@ -8,9 +8,11 @@ runtime_dir = "/run/ace-lab"
 max_warm_workers = 3
 idle_ttl_sec = 600
 grace_seconds = 30
+auth_token_file = "/run/secrets/ace-lab-auth-token"
+allowed_origins = ["https://ace.attodao.cc", "https://home.attodao.cc"]
 forgejo_webhook_secret_file = ""
 plugins_dirs = []
-stale_terms = ["kanban", "hermes-flow", "/var/lib/hermes"]
+stale_terms = ["kanban", "hermes-flow", "/var/lib/hermes", "hermes-agent", "hermes@hermes", "mcp(hermes", "hermes-ops", "guest hermes"]
 grandfathered_skills = []
 
 [approvals]
@@ -180,13 +182,31 @@ root_path = "/var/lib/ace-lab/workspace/repos/futaba"
 capability_tags = ["wayland", "osk"]
 accent_token = "neutral"
 
+[[projects]]
+id = "attos-mouse"
+monogram = "MO"
+category_glyph = "hw"
+display_name = "attos-mouse"
+root_path = "/var/lib/ace-lab/workspace/repos/attos-mouse"
+capability_tags = ["rust", "hw"]
+accent_token = "neutral"
+
+[[projects]]
+id = "attopad-micloop"
+monogram = "AM"
+category_glyph = "hw"
+display_name = "attopad-micloop"
+root_path = "/var/lib/ace-lab/workspace/repos/attopad-micloop"
+capability_tags = ["rust", "hw", "audio"]
+accent_token = "neutral"
+
 # 2 core scheduled jobs (environment-specific jobs live in ext-plugins/*)
 [[scheduled_jobs]]
 id = "sessions-maint"
 kind = "script"
-schedule = "30 3 * * *"
+schedule = "40 4 * * *"
 trigger = "timer"
-command = ["ace-ctl", "fts", "rebuild"]
+command = ["ace-ctl", "gc", "--config-dir", "/etc/ace-lab", "--addr", "http://10.88.0.14:8790"]
 description = "Checkpoint GC, CAS blob 14d GC, FTS5 optimize, and stale-term lint"
 enabled = true
 
@@ -195,6 +215,6 @@ id = "quota-governor"
 kind = "script"
 schedule = "*/15 * * * *"
 trigger = "pre-run"
-command = ["agy", "usage", "--json"]
+command = ["ace-ops-quota-governor"]
 description = "AgyQuotaGuard pre-run and periodic quota probe (hard stop <= 5%)"
 enabled = true

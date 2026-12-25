@@ -54,6 +54,13 @@ func ctlCommands() []cliCommand {
 			},
 		},
 		{
+			Name:    "gc",
+			Summary: "Run CAS blob GC, checkpoint GC, and FTS5 rebuild (online or offline)",
+			Run: func(args []string, _ io.Reader, stdout, _ io.Writer) error {
+				return ctlGC(args, stdout)
+			},
+		},
+		{
 			Name:    "engine-audit",
 			Summary: "Audit engine passthrough capabilities against behavior profiles",
 			Run: func(args []string, _ io.Reader, stdout, _ io.Writer) error {
@@ -86,12 +93,12 @@ func ctlCommands() []cliCommand {
 
 func cmdCtl(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("ctl requires a subcommand: status, acp-run, flow, fts, engine-audit, mcp-stdio, pre-tool-use-hook, pre-invocation-hook")
+		return errors.New("ctl requires a subcommand: status, acp-run, flow, fts, gc, engine-audit, mcp-stdio, pre-tool-use-hook, pre-invocation-hook")
 	}
 	sub := args[0]
 	rest := args[1:]
 	if sub == "-h" || sub == "--help" || sub == "help" {
-		if _, err := fmt.Fprintln(stdout, "Usage: ace-ctl <status|acp-run|flow|fts rebuild|engine-audit|mcp-stdio|pre-tool-use-hook|pre-invocation-hook>"); err != nil {
+		if _, err := fmt.Fprintln(stdout, "Usage: ace-ctl <status|acp-run|flow|fts rebuild|gc|engine-audit|mcp-stdio|pre-tool-use-hook|pre-invocation-hook>"); err != nil {
 			return err
 		}
 		return nil
@@ -103,24 +110,65 @@ func cmdCtl(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	return err
 }
 
+func loadAuthTokenFile(path string) (string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return "", err
+	}
+	tok := strings.TrimSpace(string(data))
+	if tok == "" {
+		return "", fmt.Errorf("auth token file %s is empty", path)
+	}
+	return tok, nil
+}
+
+func flagWasSet(fs *flag.FlagSet, name string) bool {
+	found := false
+	fs.Visit(func(f *flag.Flag) {
+		if f.Name == name {
+			found = true
+		}
+	})
+	return found
+}
+
+func resolveCtlAuthToken(authTokenFile, configDir string, explicitConfigDir bool) (string, error) {
+	if p := strings.TrimSpace(authTokenFile); p != "" {
+		return loadAuthTokenFile(p)
+	}
+	dir := strings.TrimSpace(configDir)
+	if dir == "" {
+		return "", nil
+	}
+	cfgPath := filepath.Join(dir, "config.toml")
+	dcfg, err := config.LoadDaemonConfig(cfgPath)
+	if err != nil {
+		if !explicitConfigDir && errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", err
+	}
+	if p := strings.TrimSpace(dcfg.AuthTokenFile); p != "" {
+		return loadAuthTokenFile(p)
+	}
+	return "", nil
+}
+
 func ctlStatus(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("ctl status", flag.ContinueOnError)
 	addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
+	configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory for automatic auth_token_file resolution")
+	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	client := &http.Client{Timeout: 5 * time.Second}
-	resp, err := client.Get(strings.TrimRight(*addr, "/") + "/api/v1/bootstrap")
+	tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
 	if err != nil {
 		return fmt.Errorf("ctl status: %w", err)
 	}
-	body, rerr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-	cerr := resp.Body.Close()
-	if rerr != nil || cerr != nil {
-		return errors.Join(rerr, cerr)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return fmt.Errorf("ctl status: HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+	body, err := doJSONRequest(http.MethodGet, strings.TrimRight(*addr, "/")+"/api/v1/bootstrap", nil, tok)
+	if err != nil {
+		return fmt.Errorf("ctl status: %w", err)
 	}
 	if _, err := stdout.Write(append(bytes.TrimRight(body, "\n"), '\n')); err != nil {
 		return err
@@ -135,10 +183,16 @@ func ctlFlowCommands() []cliCommand {
 			Run: func(rest []string, _ io.Reader, stdout, _ io.Writer) error {
 				fs := flag.NewFlagSet("ctl flow list", flag.ContinueOnError)
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
+				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
+				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
 				if err := fs.Parse(rest); err != nil {
 					return err
 				}
-				raw, err := doJSONRequest(http.MethodGet, strings.TrimRight(*addr, "/")+"/api/v1/flows", nil)
+				tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+				if err != nil {
+					return err
+				}
+				raw, err := doJSONRequest(http.MethodGet, strings.TrimRight(*addr, "/")+"/api/v1/flows", nil, tok)
 				if err != nil {
 					return err
 				}
@@ -151,12 +205,18 @@ func ctlFlowCommands() []cliCommand {
 			Run: func(rest []string, _ io.Reader, stdout, _ io.Writer) error {
 				fs := flag.NewFlagSet("ctl flow run", flag.ContinueOnError)
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
+				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
+				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
 				specFile := fs.String("file", "", "path to flow run JSON specification")
 				if err := fs.Parse(rest); err != nil {
 					return err
 				}
 				if strings.TrimSpace(*specFile) == "" {
 					return errors.New("ctl flow run requires --file")
+				}
+				tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+				if err != nil {
+					return err
 				}
 				data, err := os.ReadFile(*specFile)
 				if err != nil {
@@ -171,7 +231,7 @@ func ctlFlowCommands() []cliCommand {
 						m["start"] = true
 					}
 				}
-				raw, err := doJSONRequest(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/flows", payload)
+				raw, err := doJSONRequest(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/flows", payload, tok)
 				if err != nil {
 					return err
 				}
@@ -184,6 +244,8 @@ func ctlFlowCommands() []cliCommand {
 			Run: func(rest []string, _ io.Reader, stdout, _ io.Writer) error {
 				fs := flag.NewFlagSet("ctl flow ack", flag.ContinueOnError)
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
+				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
+				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
 				runID := fs.String("run", "", "flow run ID")
 				nodeID := fs.String("node", "", "flow node ID")
 				if err := fs.Parse(rest); err != nil {
@@ -192,7 +254,11 @@ func ctlFlowCommands() []cliCommand {
 				if *runID == "" || *nodeID == "" {
 					return errors.New("ctl flow ack requires --run and --node")
 				}
-				raw, err := doJSONRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/flows/%s/nodes/%s/ack", strings.TrimRight(*addr, "/"), url.PathEscape(*runID), url.PathEscape(*nodeID)), map[string]any{})
+				tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+				if err != nil {
+					return err
+				}
+				raw, err := doJSONRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/flows/%s/nodes/%s/ack", strings.TrimRight(*addr, "/"), url.PathEscape(*runID), url.PathEscape(*nodeID)), map[string]any{}, tok)
 				if err != nil {
 					return err
 				}
@@ -205,6 +271,8 @@ func ctlFlowCommands() []cliCommand {
 			Run: func(rest []string, _ io.Reader, stdout, _ io.Writer) error {
 				fs := flag.NewFlagSet("ctl flow steer", flag.ContinueOnError)
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
+				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
+				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
 				runID := fs.String("run", "", "flow run ID")
 				nodeID := fs.String("node", "", "flow node ID")
 				action := fs.String("action", "steer", "action: steer|retry|skip|cancel")
@@ -215,10 +283,14 @@ func ctlFlowCommands() []cliCommand {
 				if *runID == "" || *nodeID == "" {
 					return errors.New("ctl flow steer requires --run and --node")
 				}
+				tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+				if err != nil {
+					return err
+				}
 				raw, err := doJSONRequest(http.MethodPost, fmt.Sprintf("%s/api/v1/flows/%s/nodes/%s/steer", strings.TrimRight(*addr, "/"), url.PathEscape(*runID), url.PathEscape(*nodeID)), map[string]any{
 					"action": *action,
 					"text":   *text,
-				})
+				}, tok)
 				if err != nil {
 					return err
 				}
@@ -247,8 +319,14 @@ func ctlFTS(args []string, stdout io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("ctl fts rebuild", flag.ContinueOnError)
 	configDir := fs.String("config-dir", "", "optional config directory")
 	dataDir := fs.String("data-dir", "", "optional data directory")
+	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
+	}
+	if strings.TrimSpace(*authTokenFile) != "" {
+		if _, err := loadAuthTokenFile(*authTokenFile); err != nil {
+			return fmt.Errorf("ctl fts rebuild: %w", err)
+		}
 	}
 	resolvedData := strings.TrimSpace(*dataDir)
 	if resolvedData == "" && strings.TrimSpace(*configDir) != "" {
@@ -278,6 +356,77 @@ func ctlFTS(args []string, stdout io.Writer) (retErr error) {
 	}
 	_, err = fmt.Fprintf(stdout, "FTS5 rebuilt at %s\n", filepath.Join(resolvedData, "db", "core.db"))
 	return err
+}
+
+func ctlGC(args []string, stdout io.Writer) (retErr error) {
+	fs := flag.NewFlagSet("ctl gc", flag.ContinueOnError)
+	addr := fs.String("addr", "", "optional running daemon HTTP base URL (calls POST /api/v1/ops/gc)")
+	configDir := fs.String("config-dir", "", "optional config directory")
+	dataDir := fs.String("data-dir", "", "optional data directory (offline mode)")
+	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if strings.TrimSpace(*addr) != "" {
+		cfgDir := strings.TrimSpace(*configDir)
+		explicitCfg := flagWasSet(fs, "config-dir")
+		if cfgDir == "" {
+			cfgDir = defaultConfigDir()
+		}
+		tok, err := resolveCtlAuthToken(*authTokenFile, cfgDir, explicitCfg)
+		if err != nil {
+			return fmt.Errorf("ctl gc: %w", err)
+		}
+		raw, err := doJSONRequest(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/gc", map[string]any{}, tok)
+		if err != nil {
+			return fmt.Errorf("ctl gc: %w", err)
+		}
+		_, werr := stdout.Write(append(bytes.TrimRight(raw, "\n"), '\n'))
+		return werr
+	}
+
+	resolvedData := strings.TrimSpace(*dataDir)
+	if resolvedData == "" && strings.TrimSpace(*configDir) != "" {
+		dcfg, err := config.LoadDaemonConfig(filepath.Join(*configDir, "config.toml"))
+		if err != nil {
+			return fmt.Errorf("ctl gc: %w", err)
+		}
+		resolvedData = dcfg.DataDir
+	}
+	if resolvedData == "" {
+		resolvedData = defaultDataDir()
+	}
+	blobStore, err := blobs.NewStore(filepath.Join(resolvedData, "blobs"))
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	store, err := db.Open(ctx, filepath.Join(resolvedData, "db", "core.db"), blobStore)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			retErr = errors.Join(retErr, cerr)
+		}
+	}()
+	blobsDeleted, err := store.GCUnreferencedBlobs(ctx, time.Now().Unix(), db.DefaultBlobGCGraceSec)
+	if err != nil {
+		return err
+	}
+	if err := store.RebuildFTS(ctx); err != nil {
+		return err
+	}
+	out, merr := json.Marshal(map[string]any{
+		"blobs_deleted":      blobsDeleted,
+		"checkpoints_pruned": 0,
+		"fts_rebuilt":        true,
+	})
+	if merr != nil {
+		return merr
+	}
+	_, werr := stdout.Write(append(out, '\n'))
+	return werr
 }
 
 func ctlEngineAudit(args []string, stdout io.Writer) error {
@@ -337,7 +486,7 @@ func ctlMCPStdio(args []string, stdin io.Reader, stdout io.Writer) error {
 	return mcp.ProxyStdioToUnixIPC(context.Background(), *sockPath, *sessionID, token, stdin, stdout)
 }
 
-func doJSONRequest(method, url string, payload any) ([]byte, error) {
+func doJSONRequest(method, rawURL string, payload any, authToken string) ([]byte, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -346,12 +495,15 @@ func doJSONRequest(method, url string, payload any) ([]byte, error) {
 		}
 		bodyReader = bytes.NewReader(b)
 	}
-	req, err := http.NewRequest(method, url, bodyReader)
+	req, err := http.NewRequest(method, rawURL, bodyReader)
 	if err != nil {
 		return nil, err
 	}
 	if payload != nil {
 		req.Header.Set("Content-Type", "application/json")
+	}
+	if authToken != "" {
+		req.Header.Set("Authorization", "Bearer "+authToken)
 	}
 	client := &http.Client{Timeout: 10 * time.Second}
 	resp, err := client.Do(req)

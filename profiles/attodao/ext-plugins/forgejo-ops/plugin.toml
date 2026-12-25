@@ -5,10 +5,11 @@ description = "Forgejo CI webhook verification, auto-merge ship policy, and hous
 
 [server_override]
 forgejo_webhook_secret_file = "/run/secrets/ace-lab-forgejo-hmac"
+forgejo_repro_command = ["ace-ops-forgejo-action-failure"]
 
 [ship_override]
 policy = "auto_merge"
-merge_command = ["python3", "/var/lib/ace-lab/scripts/pr-merge-push.py"]
+merge_command = ["ace-ops-pr-merge-push"]
 
 [[scheduled_jobs]]
 id = "forgejo-action-failure"
@@ -20,27 +21,27 @@ enabled = true
 [[scheduled_jobs]]
 id = "housekeeping"
 kind = "script"
-schedule = "0 3 * * *"
+schedule = "*/15 * * * *"
 trigger = "timer"
-command = ["python3", "/var/lib/ace-lab/scripts/housekeeping.py"]
+command = ["ace-ops-housekeeping"]
 description = "Zero-token green PR auto-merge and stale worktree/Renovate cleanup"
 enabled = true
 
 [[scheduled_jobs]]
 id = "gate-nix-updates"
 kind = "script"
-schedule = "0 4 * * 1"
+schedule = "*/15 * * * *"
 trigger = "timer"
-command = ["python3", "/var/lib/ace-lab/scripts/gate-nix-updates.py"]
-description = "Zero-token weekly gate checking for Nix flake updates"
+command = ["ace-ops-nix-updates-gate"]
+description = "Zero-token gate checking for Nix flake updates"
 enabled = true
 
 [[scheduled_jobs]]
 id = "nix-updates"
 kind = "agent"
-schedule = "15 4 * * 1"
+schedule = "17 4 * * *"
 trigger = "gate:gate-nix-updates"
 role = "implementer"
-command = ["ace-ctl", "flow", "run"]
-description = "Weekly Nix updates flow (agent update -> offload verify -> PR)"
+command = ["ace-ops-nix-updates"]
+description = "Nix updates flow (agent update -> offload verify -> PR)"
 enabled = true

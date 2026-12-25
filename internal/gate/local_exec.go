@@ -340,11 +340,16 @@ func (e *LocalExecutor) runWithSemaphore(ctx context.Context, req ExecRequest, s
 
 func (e *LocalExecutor) runWithSemaphoreHook(ctx context.Context, req ExecRequest, sem chan struct{}, onStarted func()) ExecOutcome {
 	defer func() { <-sem }()
-	return runShellProcess(
+	argv := req.Argv
+	if len(argv) == 0 {
+		argv = []string{"sh", "-lc", req.Cmd}
+	}
+	return runShellProcessWithEnv(
 		ctx,
 		req.JobID,
 		req.WorktreePath,
-		[]string{"sh", "-lc", req.Cmd},
+		argv,
+		req.Env,
 		e.clock,
 		time.Duration(e.cfg.ActivityTimeoutS)*time.Second,
 		0,

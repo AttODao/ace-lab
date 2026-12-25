@@ -63,6 +63,7 @@
     wsReconnectTimer: null,
     modalKind: null,
     modalLoadSeq: 0,
+    authRequired: false,
     nowObserver: null,
     sessionLoadSeq: 0,
     flowLoadSeq: 0,

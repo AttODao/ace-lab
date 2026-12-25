@@ -661,12 +661,12 @@ Part I の Generic Core を 1 行も改造せず、`profiles/attos/` 配下の�
 ### 9.2 `profiles/attos/routing.toml`・統一 `ModelBehaviorProfile` 6 種・5 Core Interfaces 束縛
 ```toml
 # profiles/attos/routing.toml
-disallow_models = ["claude-opus-5-5-*"]     # 検出力・安定性不足のため全ロールからハード除外
+disallow_models = ["claude-opus-*"]         # 検出力・安定性不足のため全ロールからハード除外
 
 [roles]
 architect   = { engine = "agy-acp", model = "gemini-4-carbon-high", behavior_profile = "attos-gemini-4" }
 implementer = { engine = "agy-acp", model = "gemini-4-neon-high",   behavior_profile = "attos-gemini-4" }
-reviewer    = { engine = "agy-acp", model = "gemini-4-neon-xhigh",  behavior_profile = "attos-gemini-4-reviewer", vision = true }
+reviewer    = { engine = "agy-acp", model = "gemini-4-carbon-high", behavior_profile = "attos-gemini-4-reviewer", vision = true }
 fast        = { engine = "agy-acp", model = "gemini-helium-low",    behavior_profile = "attos-gemini-4-fast" }
 
 [optional_profiles]

@@ -49,6 +49,10 @@ let
     "--compat-listen"
     cfg.compatListenAddr
   ]
+  ++ lib.optionals (cfg.authTokenFile != null) [
+    "--auth-token-file"
+    (toString cfg.authTokenFile)
+  ]
   ++ cfg.extraArgs;
 in
 {
@@ -113,6 +117,12 @@ in
       type = lib.types.nullOr lib.types.str;
       default = null;
       description = "Optional override for compat_status_listen passed via --compat-listen.";
+    };
+
+    authTokenFile = lib.mkOption {
+      type = lib.types.nullOr lib.types.path;
+      default = null;
+      description = "Optional path to a file containing the API authentication token passed via --auth-token-file.";
     };
 
     memoryHigh = lib.mkOption {

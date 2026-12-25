@@ -118,6 +118,14 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if cfg.GraceSeconds < 1 || cfg.GraceSeconds > 300 {
 		return fmt.Errorf("%w: grace_seconds must be in 1..300, got %d", ErrInvalidConfig, cfg.GraceSeconds)
 	}
+	for i, origin := range cfg.AllowedOrigins {
+		if err := validateOriginURL(origin); err != nil {
+			return fmt.Errorf("%w: allowed_origins[%d]: %v", ErrInvalidConfig, i, err)
+		}
+	}
+	if len(cfg.ForgejoReproCommand) > 0 && strings.TrimSpace(cfg.ForgejoReproCommand[0]) == "" {
+		return fmt.Errorf("%w: forgejo_repro_command[0] must be non-empty", ErrInvalidConfig)
+	}
 
 	for _, g := range cfg.Approvals.DenyGlobs {
 		if err := glob.ValidateGlob(g); err != nil {
@@ -380,6 +388,20 @@ func validateHTTPURL(raw string) error {
 	}
 	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
 		return fmt.Errorf("must be http:// or https:// URL with host, got %q", raw)
+	}
+	return nil
+}
+
+func validateOriginURL(raw string) error {
+	if err := validateHTTPURL(raw); err != nil {
+		return err
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+		return fmt.Errorf("origin must not contain userinfo, path, query, or fragment, got %q", raw)
 	}
 	return nil
 }

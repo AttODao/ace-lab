@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/notify"
@@ -21,6 +22,7 @@ import (
 
 func (s *Server) registerOpsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/ops", s.handleGetOps)
+	s.mux.HandleFunc("POST /api/v1/ops/gc", s.handleOpsGC)
 	s.mux.HandleFunc("POST /api/v1/incidents/ingest", s.handleIngestIncident)
 	s.mux.HandleFunc("POST /api/v1/facts/{sha}/undo", s.handleUndoFact)
 	s.mux.HandleFunc("POST /api/v1/skills/trial", s.handleMountTrialSkill)
@@ -99,10 +101,15 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 	if gf == nil {
 		gf = []string{}
 	}
+	jobs := s.cfg.ScheduledJobs
+	if jobs == nil {
+		jobs = []config.ScheduledJobConfig{}
+	}
 
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"incidents":        incidents,
 		"reversible_facts": facts,
+		"scheduled_jobs":   jobs,
 		"engine_inspector": map[string]any{
 			"engines":  s.bundle.Engines.Engines,
 			"routing":  s.bundle.Routing,
@@ -115,6 +122,78 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 			"stale_terms":          stale,
 			"grandfathered_skills": gf,
 		},
+	})
+}
+
+func (s *Server) pruneCheckpoints(ctx context.Context) (int, error) {
+	if s.checkpoints == nil {
+		return 0, nil
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT DISTINCT c.session_id, s.worktree_path
+		FROM checkpoints c
+		JOIN sessions s ON s.id = c.session_id
+		WHERE s.worktree_path != '';`,
+	)
+	if err != nil {
+		return 0, err
+	}
+	type target struct {
+		sessionID string
+		worktree  string
+	}
+	var targets []target
+	for rows.Next() {
+		var t target
+		if serr := rows.Scan(&t.sessionID, &t.worktree); serr != nil {
+			cerr := rows.Close()
+			return 0, errors.Join(serr, cerr)
+		}
+		targets = append(targets, t)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return 0, errors.Join(rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return 0, cerr
+	}
+
+	prunedTotal := 0
+	for _, t := range targets {
+		if _, stErr := os.Stat(filepath.Join(t.worktree, ".git")); stErr != nil {
+			continue
+		}
+		pruned, gerr := s.checkpoints.GCRefs(ctx, t.worktree, t.sessionID)
+		if gerr != nil {
+			s.reportErr(gerr)
+			continue
+		}
+		prunedTotal += len(pruned)
+	}
+	return prunedTotal, nil
+}
+
+func (s *Server) handleOpsGC(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	blobsDeleted, err := s.store.GCUnreferencedBlobs(ctx, s.clock.Now().Unix(), db.DefaultBlobGCGraceSec)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "gc_error", err.Error())
+		return
+	}
+	checkpointsPruned, err := s.pruneCheckpoints(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "gc_error", err.Error())
+		return
+	}
+	if err := s.store.RebuildFTS(ctx); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "gc_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"blobs_deleted":      blobsDeleted,
+		"checkpoints_pruned": checkpointsPruned,
+		"fts_rebuilt":        true,
 	})
 }
 

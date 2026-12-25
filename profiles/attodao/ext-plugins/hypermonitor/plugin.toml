@@ -15,52 +15,47 @@ timeout_s = 10
 
 [[scheduled_jobs]]
 id = "morning-brief-ai"
-kind = "agent"
-schedule = "30 6 * * *"
+kind = "script"
+schedule = "0 7 * * *"
 trigger = "timer"
-role = "fast"
-command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
-description = "Morning brief AI digest (archived, no plamo-bridge)"
+command = ["ace-ops-morning-brief-part-ai"]
+description = "Morning brief AI digest (zero-ACP script)"
 enabled = true
 
 [[scheduled_jobs]]
 id = "morning-brief-tech"
-kind = "agent"
-schedule = "30 6 * * *"
+kind = "script"
+schedule = "4 7 * * *"
 trigger = "timer"
-role = "fast"
-command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
-description = "Morning brief tech digest (archived, no plamo-bridge)"
+command = ["ace-ops-morning-brief-part-tech"]
+description = "Morning brief tech digest (zero-ACP script)"
 enabled = true
 
 [[scheduled_jobs]]
 id = "morning-brief-articles"
-kind = "agent"
-schedule = "30 6 * * *"
+kind = "script"
+schedule = "8 7 * * *"
 trigger = "timer"
-role = "fast"
-command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
-description = "Morning brief articles digest (archived, no plamo-bridge)"
+command = ["ace-ops-morning-brief-part-articles"]
+description = "Morning brief articles digest (zero-ACP script)"
 enabled = true
 
 [[scheduled_jobs]]
 id = "morning-brief-nhk"
-kind = "agent"
-schedule = "30 6 * * *"
+kind = "script"
+schedule = "12 7 * * *"
 trigger = "timer"
-role = "fast"
-command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
-description = "Morning brief NHK digest (archived, no plamo-bridge)"
+command = ["ace-ops-morning-brief-part-nhk"]
+description = "Morning brief NHK digest (zero-ACP script)"
 enabled = true
 
 [[scheduled_jobs]]
 id = "morning-brief-games"
-kind = "agent"
-schedule = "30 6 * * *"
+kind = "script"
+schedule = "16 7 * * *"
 trigger = "timer"
-role = "fast"
-command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
-description = "Morning brief games digest (archived, no plamo-bridge)"
+command = ["ace-ops-morning-brief-part-games"]
+description = "Morning brief games digest (zero-ACP script)"
 enabled = true
 
 [[scheduled_jobs]]
@@ -68,7 +63,7 @@ id = "morning-brief-collect"
 kind = "script"
 schedule = "30 7 * * *"
 trigger = "timer"
-command = ["python3", "/var/lib/ace-lab/scripts/morning-brief-collect.py"]
+command = ["ace-ops-morning-brief-collect"]
 description = "Zero-token morning brief aggregation and HyperMonitor API delivery"
 enabled = true
 
@@ -77,33 +72,33 @@ id = "gate-host-report"
 kind = "script"
 schedule = "*/15 * * * *"
 trigger = "timer"
-command = ["python3", "/var/lib/ace-lab/scripts/host-report-problems.py"]
+command = ["ace-ops-host-report-problems"]
 description = "15-minute host health gate check"
 enabled = true
 
 [[scheduled_jobs]]
 id = "host-report-alert"
 kind = "script"
-schedule = "*/15 * * * *"
+schedule = "17 4 * * *"
 trigger = "gate:gate-host-report"
-command = ["python3", "/var/lib/ace-lab/scripts/host-report-alert.py"]
+command = ["ace-ops-host-report-alert"]
 description = "Ingest host incidents to POST /api/v1/incidents/ingest with 4h cooldown"
 enabled = true
 
 [[scheduled_jobs]]
 id = "errors-watch"
 kind = "script"
-schedule = "*/15 * * * *"
+schedule = "*/30 * * * *"
 trigger = "timer"
-command = ["python3", "/var/lib/ace-lab/scripts/errors-watch.py"]
-description = "15-minute error log fingerprint aggregation and incident ingestion"
+command = ["ace-ops-errors-watch"]
+description = "30-minute error log fingerprint aggregation and incident ingestion"
 enabled = true
 
 [[scheduled_jobs]]
 id = "wishlist"
 kind = "script"
-schedule = "0 9 * * *"
+schedule = "0 8,20 * * *"
 trigger = "timer"
-command = ["python3", "/var/lib/ace-lab/scripts/wishlist.py"]
+command = ["ace-ops-wishlist"]
 description = "Zero-token wishlist price drop watcher (Tier 2 alert on drop)"
 enabled = true

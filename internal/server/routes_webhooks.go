@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"slices"
 	"strings"
 	"time"
 
@@ -185,7 +186,19 @@ func (p forgejoWebhookProvider) VerifySignature(w http.ResponseWriter, r *http.R
 	return true
 }
 
-func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w http.ResponseWriter, _ *http.Request, body []byte) {
+func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w http.ResponseWriter, r *http.Request, body []byte) {
+	event := strings.ToLower(strings.TrimSpace(r.Header.Get("X-Forgejo-Event")))
+	if event == "" {
+		event = strings.ToLower(strings.TrimSpace(r.Header.Get("X-GitHub-Event")))
+	}
+	if event == "ping" {
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"status": "ignored",
+			"reason": "ping",
+		})
+		return
+	}
+
 	var payload struct {
 		Action     string `json:"action"`
 		Conclusion string `json:"conclusion"`
@@ -194,16 +207,30 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 			Name     string `json:"name"`
 		} `json:"repository"`
 		WorkflowRun struct {
-			Name       string `json:"name"`
-			Conclusion string `json:"conclusion"`
-			Status     string `json:"status"`
-			HeadSHA    string `json:"head_sha"`
+			ID         json.RawMessage `json:"id"`
+			Action     string          `json:"action"`
+			Name       string          `json:"name"`
+			Conclusion string          `json:"conclusion"`
+			Status     string          `json:"status"`
+			HeadSHA    string          `json:"head_sha"`
 		} `json:"workflow_run"`
 		Workflow string `json:"workflow"`
 		Summary  string `json:"summary"`
 	}
 	if jerr := json.Unmarshal(body, &payload); jerr != nil {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid webhook JSON: "+jerr.Error())
+		return
+	}
+
+	action := strings.ToLower(strings.TrimSpace(payload.Action))
+	if action == "" {
+		action = strings.ToLower(strings.TrimSpace(payload.WorkflowRun.Action))
+	}
+	if action != "" && action != "completed" {
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"status": "ignored",
+			"reason": "not_completed",
+		})
 		return
 	}
 
@@ -244,6 +271,13 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 		})
 		return
 	}
+	if conclusion == "cancelled" || conclusion == "skipped" || conclusion == "neutral" {
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"status": "ignored",
+			"reason": "non_failure",
+		})
+		return
+	}
 
 	summary := strings.TrimSpace(payload.Summary)
 	if summary == "" {
@@ -264,6 +298,7 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 		return
 	}
 
+	runIDStr := strings.Trim(strings.TrimSpace(string(payload.WorkflowRun.ID)), `"`)
 	var flowRunID string
 	if s.flow != nil {
 		backend := "local"
@@ -271,19 +306,31 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 			backend = "offload"
 		}
 		reproNodeID := "repro-" + strings.ToLower(ulid.Make().String())
+		nodeSpec := flow.NodeSpec{
+			ID:         reproNodeID,
+			Kind:       flow.NodeKindExec,
+			LockClass:  "light",
+			Backend:    backend,
+			Title:      "Reproduce " + wf,
+			PromptSpec: "echo ci-repro-queued",
+		}
+		if len(s.cfg.ForgejoReproCommand) > 0 {
+			nodeSpec.Argv = slices.Clone(s.cfg.ForgejoReproCommand)
+			nodeSpec.PromptSpec = strings.Join(s.cfg.ForgejoReproCommand, " ")
+			nodeSpec.Env = map[string]string{
+				"ACE_FORGEJO_REPO":       repo,
+				"ACE_FORGEJO_WORKFLOW":   wf,
+				"ACE_FORGEJO_HEAD_SHA":   payload.WorkflowRun.HeadSHA,
+				"ACE_FORGEJO_RUN_ID":     runIDStr,
+				"ACE_FORGEJO_CONCLUSION": conclusion,
+				"ACE_FORGEJO_JOB_ID":     jobID,
+				"ACE_FORGEJO_SESSION_ID": rollingSID,
+			}
+		}
 		rv, ferr := s.flow.CreateRun(ctx, flow.RunSpec{
 			OriginSessionID: &rollingSID,
 			Title:           "CI Repro: " + repo + " / " + wf,
-			Nodes: []flow.NodeSpec{
-				{
-					ID:         reproNodeID,
-					Kind:       flow.NodeKindExec,
-					LockClass:  "light",
-					Backend:    backend,
-					Title:      "Reproduce " + wf,
-					PromptSpec: "echo ci-repro-queued",
-				},
-			},
+			Nodes:           []flow.NodeSpec{nodeSpec},
 		})
 		if ferr != nil {
 			s.reportErr(ferr)

@@ -174,9 +174,19 @@ func expandPluginManifest(m *PluginManifest, pluginDir string) {
 			m.ShipOverride.PostShipHook = &expanded
 		}
 	}
-	if m.ServerOverride != nil && m.ServerOverride.ForgejoWebhookSecretFile != nil {
-		expanded := expandPluginDirStr(*m.ServerOverride.ForgejoWebhookSecretFile, pluginDir)
-		m.ServerOverride.ForgejoWebhookSecretFile = &expanded
+	if m.ServerOverride != nil {
+		if m.ServerOverride.AuthTokenFile != nil {
+			expanded := expandPluginDirStr(*m.ServerOverride.AuthTokenFile, pluginDir)
+			m.ServerOverride.AuthTokenFile = &expanded
+		}
+		if m.ServerOverride.ForgejoWebhookSecretFile != nil {
+			expanded := expandPluginDirStr(*m.ServerOverride.ForgejoWebhookSecretFile, pluginDir)
+			m.ServerOverride.ForgejoWebhookSecretFile = &expanded
+		}
+		if m.ServerOverride.ForgejoReproCommand != nil {
+			expanded := expandPluginDirSlice(*m.ServerOverride.ForgejoReproCommand, pluginDir)
+			m.ServerOverride.ForgejoReproCommand = &expanded
+		}
 	}
 }
 
@@ -573,11 +583,29 @@ func loadAndMergePlugins(
 				}
 				daemon.CompatStatusListen = *ov.CompatStatusListen
 			}
+			if ov.AuthTokenFile != nil {
+				if err := claimOverride("server_override.auth_token_file", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.AuthTokenFile = *ov.AuthTokenFile
+			}
+			if ov.AllowedOrigins != nil {
+				if err := claimOverride("server_override.allowed_origins", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.AllowedOrigins = append([]string(nil), (*ov.AllowedOrigins)...)
+			}
 			if ov.ForgejoWebhookSecretFile != nil {
 				if err := claimOverride("server_override.forgejo_webhook_secret_file", m.ID); err != nil {
 					return nil, false, err
 				}
 				daemon.ForgejoWebhookSecretFile = *ov.ForgejoWebhookSecretFile
+			}
+			if ov.ForgejoReproCommand != nil {
+				if err := claimOverride("server_override.forgejo_repro_command", m.ID); err != nil {
+					return nil, false, err
+				}
+				daemon.ForgejoReproCommand = append([]string(nil), (*ov.ForgejoReproCommand)...)
 			}
 		}
 	}

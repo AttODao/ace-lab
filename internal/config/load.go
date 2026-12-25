@@ -234,7 +234,10 @@ type rawDaemonConfig struct {
 	MaxWarmWorkers           *int                 `toml:"max_warm_workers"`
 	IdleTTLSec               *int                 `toml:"idle_ttl_sec"`
 	GraceSeconds             *int                 `toml:"grace_seconds"`
+	AuthTokenFile            string               `toml:"auth_token_file"`
+	AllowedOrigins           []string             `toml:"allowed_origins"`
 	ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"`
+	ForgejoReproCommand      []string             `toml:"forgejo_repro_command"`
 	PluginsDirs              []string             `toml:"plugins_dirs"`
 	StaleTerms               []string             `toml:"stale_terms"`
 	GrandfatheredSkills      []string             `toml:"grandfathered_skills"`
@@ -445,7 +448,10 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		MaxWarmWorkers:           intOr(r.MaxWarmWorkers, 3),
 		IdleTTLSec:               intOr(r.IdleTTLSec, 600),
 		GraceSeconds:             intOr(r.GraceSeconds, 30),
+		AuthTokenFile:            r.AuthTokenFile,
+		AllowedOrigins:           append([]string(nil), r.AllowedOrigins...),
 		ForgejoWebhookSecretFile: r.ForgejoWebhookSecretFile,
+		ForgejoReproCommand:      append([]string(nil), r.ForgejoReproCommand...),
 		PluginsDirs:              append([]string(nil), r.PluginsDirs...),
 		StaleTerms:               append([]string(nil), r.StaleTerms...),
 		GrandfatheredSkills:      append([]string(nil), r.GrandfatheredSkills...),

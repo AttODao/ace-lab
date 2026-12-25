@@ -96,7 +96,16 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 	sub := s.bus.Subscribe(s.streamBufSize)
 	defer sub.Close()
 
-	conn, err := websocket.Accept(w, r, nil)
+	var acceptOpts *websocket.AcceptOptions
+	if len(s.allowedOriginHosts) > 0 {
+		patterns := make([]string, 0, len(s.allowedOriginHosts)+1)
+		if r.Host != "" {
+			patterns = append(patterns, r.Host)
+		}
+		patterns = append(patterns, s.allowedOriginHosts...)
+		acceptOpts = &websocket.AcceptOptions{OriginPatterns: patterns}
+	}
+	conn, err := websocket.Accept(w, r, acceptOpts)
 	if err != nil {
 		s.reportErr(fmt.Errorf("server: ws accept: %w", err))
 		return

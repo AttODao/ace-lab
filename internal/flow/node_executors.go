@@ -285,6 +285,8 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			JobID:        ulid.Make().String(),
 			SessionID:    flowExecSessionID(runID, spec.ID),
 			Cmd:          spec.PromptSpec,
+			Argv:         spec.Argv,
+			Env:          spec.Env,
 			WorktreePath: execWT,
 			Backend:      spec.Backend,
 			LockClass:    spec.LockClass,

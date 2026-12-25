@@ -90,6 +90,13 @@
         }
         return;
       }
+      if (evt.key === 'Enter' && evt.target && evt.target.id === 'auth-token-in') {
+        evt.preventDefault();
+        if (typeof AceLab.actions['submit-auth-token'] === 'function') {
+          AceLab.actions['submit-auth-token']();
+        }
+        return;
+      }
       if (evt.key === 'Enter' || evt.key === ' ') {
         const active = evt.target;
         if (active && (active.classList.contains('sess-row') || active.dataset.action === 'inspect-node' || active.dataset.action === 'open-lightbox' || active.classList.contains('modal-clickable'))) {
@@ -237,6 +244,11 @@
     try {
       await AceLab.loadBootstrap(false);
     } catch (err) {
+      if (err && err.status === 401) {
+        state.authRequired = true;
+        AceLab.openModal('auth').catch((merr) => showToast(merr.message, true));
+        return;
+      }
       showToast(`Failed to hydrate: ${err.message}`, true);
     }
     AceLab.loadOps().catch(() => {});

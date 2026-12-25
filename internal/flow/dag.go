@@ -48,6 +48,8 @@ type NodeSpec struct {
 	Backend      string // "default" | "local" | "offload"
 	Title        string
 	PromptSpec   string
+	Argv         []string          // optional direct argv for exec nodes (no shell interpolation)
+	Env          map[string]string // optional extra environment variables for exec nodes
 	ResourceLock string
 	DependsOn    []string
 }

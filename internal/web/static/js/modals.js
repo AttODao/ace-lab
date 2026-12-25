@@ -218,6 +218,20 @@
     render: () => AceLab.renderLightboxModalHTML()
   });
 
+  AceLab.registerModal('auth', {
+    render: () => `<div class="modal-title" id="modal-title-heading"><span>Sign In Required</span></div>
+      <div class="row-sub">Enter the ace-lab access token to start an authenticated browser session.</div>
+      <input type="password" class="search-in" id="auth-token-in" placeholder="Access token..." aria-label="Access token" autocomplete="current-password" />
+      <div class="row-sub" id="auth-error" role="alert"></div>
+      <div class="btn-row modal-foot"><button type="button" class="btn primary" id="auth-submit-btn" data-action="submit-auth-token">Sign in</button></div>`,
+    onOpen: (box) => {
+      const inp = box.querySelector('#auth-token-in');
+      if (inp && typeof inp.focus === 'function') {
+        inp.focus();
+      }
+    }
+  });
+
   AceLab.registerModal('palette', {
     render: () => {
       const sessions = allSessionsFlat().slice(0, 8);
@@ -267,6 +281,29 @@
   AceLab.registerActions({
     'close-modal': () => {
       closeModal();
+    },
+    'submit-auth-token': () => {
+      const inp = el('auth-token-in');
+      const errNode = el('auth-error');
+      const token = inp ? inp.value.trim() : '';
+      if (!token) {
+        if (errNode) errNode.textContent = 'Access token is required.';
+        return;
+      }
+      if (errNode) errNode.textContent = '';
+      apiFetch('/api/v1/auth/session', {
+        method: 'POST',
+        json: { token }
+      }).then(async () => {
+        state.authRequired = false;
+        closeModal();
+        await AceLab.loadBootstrap(false);
+        AceLab.loadOps().catch(() => {});
+        AceLab.connectWS();
+      }).catch((err) => {
+        if (errNode) errNode.textContent = err.message || 'Authentication failed';
+        showToast(err.message || 'Authentication failed', true);
+      });
     },
     'palette-cmd': (target) => {
       const cmd = target.dataset.cmd;

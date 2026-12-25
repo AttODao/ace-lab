@@ -22,28 +22,126 @@ import (
 	"github.com/AttODao/ace-lab/internal/policy"
 )
 
+func normalizeAllowedOrigins(origins []string) (map[string]struct{}, []string) {
+	if len(origins) == 0 {
+		return nil, nil
+	}
+	allowed := make(map[string]struct{}, len(origins))
+	seenHosts := make(map[string]struct{}, len(origins))
+	hosts := make([]string, 0, len(origins))
+	for _, raw := range origins {
+		trimmed := strings.TrimSpace(raw)
+		if trimmed == "" {
+			continue
+		}
+		u, err := url.Parse(trimmed)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+			continue
+		}
+		key := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+		allowed[key] = struct{}{}
+		h := strings.ToLower(u.Host)
+		if _, exists := seenHosts[h]; !exists {
+			seenHosts[h] = struct{}{}
+			hosts = append(hosts, h)
+		}
+	}
+	return allowed, hosts
+}
+
+func (s *Server) isConfiguredAllowedOrigin(origin string) bool {
+	if len(s.allowedOrigins) == 0 {
+		return false
+	}
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return false
+	}
+	key := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
+	_, ok := s.allowedOrigins[key]
+	return ok
+}
+
+func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
+	u, err := url.Parse(origin)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+		return false
+	}
+	if strings.EqualFold(u.Host, reqHost) {
+		return true
+	}
+	return s.isConfiguredAllowedOrigin(origin)
+}
+
+func isAuthBootstrapRequest(r *http.Request) bool {
+	if r.Method == http.MethodGet && r.URL.Path == "/api/v1/auth/status" {
+		return true
+	}
+	if r.Method == http.MethodPost && r.URL.Path == "/api/v1/auth/session" {
+		return true
+	}
+	return false
+}
+
 func (s *Server) securityMiddleware(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/") {
 			if !s.isRegisteredWebhookRequest(r) {
+				origin := strings.TrimSpace(r.Header.Get("Origin"))
 				if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-					writeJSONError(w, http.StatusForbidden, "csrf_rejected", "cross-site request rejected")
-					return
+					if origin == "" || !s.isConfiguredAllowedOrigin(origin) {
+						writeJSONError(w, http.StatusForbidden, "csrf_rejected", "cross-site request rejected")
+						return
+					}
 				}
-				if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-					u, err := url.Parse(origin)
-					if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
+				if origin != "" {
+					if !s.isAllowedOrigin(origin, r.Host) {
 						writeJSONError(w, http.StatusForbidden, "origin_rejected", "cross-origin request rejected")
 						return
 					}
 				}
-				if s.authToken != "" && !s.verifyRequestAuth(r) {
+				if !isAuthBootstrapRequest(r) && s.authToken != "" && !s.verifyRequestAuth(r) {
 					writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid authentication token")
 					return
 				}
 			}
 		}
 		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleAuthStatus(w http.ResponseWriter, r *http.Request) {
+	required := s.authToken != ""
+	authenticated := !required || s.verifyRequestAuth(r)
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"auth_required": required,
+		"authenticated": authenticated,
+	})
+}
+
+func (s *Server) handleAuthSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Token string `json:"token"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if s.authToken != "" && subtle.ConstantTimeCompare([]byte(req.Token), []byte(s.authToken)) != 1 {
+		writeJSONError(w, http.StatusUnauthorized, "unauthorized", "invalid authentication token")
+		return
+	}
+	if s.authToken != "" {
+		http.SetCookie(w, &http.Cookie{
+			Name:     s.authCookieName,
+			Value:    s.authToken,
+			Path:     "/",
+			HttpOnly: true,
+			SameSite: http.SameSiteLaxMode,
+			Secure:   r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"),
+		})
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"authenticated": true,
 	})
 }
 
