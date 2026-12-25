@@ -1,0 +1,200 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+<title>ace-lab</title>
+<link rel="stylesheet" href="/app.css" />
+</head>
+<body>
+<div id="app" class="app-shell">
+
+  <!-- Calm Single Top Bar (state-gated telemetry: only ● W/M ▾ when healthy) -->
+  <header class="app-top" aria-label="Workspace Status">
+    <div class="top-group">
+      <strong class="brand-wordmark">ACE LAB</strong>
+      <button type="button" class="status-pill-btn" id="top-workers-btn" aria-label="Active Workers and System Status">
+        <i class="sdot aqua" id="top-workers-dot"></i>
+        <span id="top-workers-label">0/0</span>
+        <span aria-hidden="true">▾</span>
+      </button>
+      <span class="top-state-badge" id="top-offload-badge" hidden></span>
+    </div>
+    <div class="top-group" id="top-warn-group"></div>
+  </header>
+
+  <div class="shell-body">
+    <!-- Clean 3-Icon Left Rail -->
+    <nav class="left-rail" aria-label="Primary Navigation">
+      <button type="button" class="rail-btn active" data-view="chat" aria-label="Chat" title="Chat">
+        <span aria-hidden="true">💬</span>
+        <span class="rail-dot" id="rail-chat-dot" hidden></span>
+      </button>
+      <button type="button" class="rail-btn" data-view="flow" aria-label="Flow DAG" title="Flow DAG">
+        <span aria-hidden="true">⎇</span>
+        <span class="rail-dot purple" id="rail-flow-dot" hidden></span>
+      </button>
+      <button type="button" class="rail-btn" data-view="ops" aria-label="Ops and Models" title="Ops and Models">
+        <span aria-hidden="true">⏱</span>
+      </button>
+    </nav>
+
+    <main class="main-area">
+
+      <!-- VIEW 0 (PHONE): SESSIONS & PROJECTS -->
+      <section class="view" id="view-sessions" aria-label="Sessions and Projects">
+        <div class="page-scroll">
+          <div class="page-inner" id="phone-sessions-host"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 1: CHAT + INTEGRATED FLOW -->
+      <section class="view active" id="view-chat" aria-label="Chat Workspace">
+        <aside class="sidebar" id="desktop-sidebar" aria-label="Sessions and Projects">
+          <div class="sb-top-row">
+            <input type="search" class="search-in" id="session-search" placeholder="Search (Ctrl+K)..." aria-label="Search sessions" autocomplete="off" />
+            <button type="button" class="btn primary" id="new-session-btn" aria-label="New session">+ New</button>
+          </div>
+          <select class="proj-select" id="project-filter" aria-label="Filter by project">
+            <option value="ALL">Project: ALL</option>
+            <option value="GENERAL">[GN] General</option>
+          </select>
+          <div class="sb-sections" id="sidebar-sections"></div>
+        </aside>
+
+        <div class="chat-col">
+          <div class="chat-header">
+            <div class="chat-h-left">
+              <button type="button" class="proj-switch-btn" id="hdr-proj-btn" aria-label="Switch Project or Session">
+                <span class="monogram" data-tone="neutral">GN</span>
+                <strong class="hdr-proj-name">General</strong>
+                <span class="hdr-proj-meta" aria-hidden="true">▾</span>
+              </button>
+              <span class="chat-title" id="hdr-title">New draft</span>
+            </div>
+            <div class="btn-row hdr-right">
+              <button type="button" class="btn phone-only-btn" id="phone-workers-btn" aria-label="Workers and Quota">
+                <i class="sdot aqua" id="phone-workers-dot"></i>
+                <span id="phone-workers-label">0/0</span>
+              </button>
+              <button type="button" class="btn" id="session-menu-btn" aria-label="Session menu">⋯</button>
+            </div>
+          </div>
+
+          <div class="chat-scroll" id="chat-scroll">
+            <div class="chat-doc" id="chat-doc">
+              <div class="lock-banner" id="lock-banner" role="alert" hidden>
+                <div class="lock-banner-title">3-STRIKE EDIT HARD LOCK</div>
+                <div class="lock-banner-desc" id="lock-banner-desc">Editing is locked after consecutive gate failures. Provide guidance to unlock.</div>
+                <div class="handoff-free open lock-free-row">
+                  <input type="text" id="unlock-in" placeholder="Guidance to unlock..." aria-label="Unlock guidance" />
+                  <button type="button" class="btn soft-red" id="unlock-btn">Unlock</button>
+                </div>
+              </div>
+
+              <div class="unattended-card" id="unattended-card" hidden></div>
+              <div class="inline-flow-card" id="inline-flow-card" hidden></div>
+              <div id="timeline-host" class="timeline-host"></div>
+              <div class="evidence-card" id="ev-card" hidden></div>
+              <div class="handoff-card" id="handoff-card" hidden></div>
+              <div class="waiting-banner" id="waiting-banner" hidden></div>
+            </div>
+          </div>
+
+          <!-- Input-Gated Calm Composer (1-row ~48px pill on Phone in default state) -->
+          <div class="composer-wrap">
+            <div class="composer-box">
+              <div class="attachment-strip" id="attachment-strip" hidden></div>
+              <div class="comp-input-row">
+                <div class="phone-inline-actions">
+                  <button type="button" class="phone-icon-btn" id="phone-compose-menu-btn" aria-label="Attach, Mode, Model, Unattended">＋</button>
+                </div>
+                <textarea id="chat-in" rows="1" placeholder="Type a message or paste an image..." aria-label="Message input"></textarea>
+                <div class="phone-inline-actions" id="phone-state-btns"></div>
+              </div>
+              <div class="phone-meta-strip" id="phone-meta-strip">
+                <button type="button" class="phone-meta-chip" id="phone-meta-chip" aria-label="Non-default mode or model"></button>
+              </div>
+              <div class="comp-actions">
+                <div class="btn-row">
+                  <input type="file" id="blob-file-input" class="sr-only" accept="image/png,image/jpeg,image/webp,application/pdf,text/plain" multiple />
+                  <button type="button" class="btn" id="attach-btn" aria-label="Attach file">📎</button>
+                  <div class="mode-seg" role="group" aria-label="Execution mode">
+                    <button type="button" class="mode-btn" id="mode-ask" data-mode="ask_plan">Ask</button>
+                    <button type="button" class="mode-btn active-act" id="mode-act" data-mode="act">Act</button>
+                  </div>
+                  <button type="button" class="btn ghost" id="model-btn" aria-label="Switch model profile">model ▾</button>
+                  <button type="button" class="btn soft-purple" id="unatt-pill" hidden aria-label="Turn off Unattended mode">🌙 Auto ×</button>
+                </div>
+                <div class="btn-row" id="state-action-btns"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 2: 2-ZONE INTEGRATED FLOW DAG + STATE-GATED NODE INSPECTOR -->
+      <section class="view" id="view-flow" aria-label="Flow DAG">
+        <div class="flow-shell">
+          <div class="flow-toolbar" id="flow-toolbar">
+            <select class="proj-select flow-run-select" id="flow-run-select" aria-label="Select flow run"></select>
+            <span class="flow-meta-label" id="flow-run-meta"></span>
+          </div>
+          <div class="flow-body">
+            <div class="dag-canvas" id="dag-canvas">
+              <div class="dag-zone" id="dag-done-zone">
+                <div class="dag-zone-head">DONE HISTORY</div>
+                <div class="dag-row" id="dag-done-row"></div>
+              </div>
+              <div class="now-divider" id="now-divider"><span class="now-tag">NOW</span></div>
+              <div class="dag-zone" id="dag-active-zone">
+                <div class="dag-zone-head">ACTIVE · FAILED · QUEUED</div>
+                <div class="dag-waves" id="dag-active-waves"></div>
+              </div>
+            </div>
+            <button type="button" class="now-btn" id="nowBtn" aria-label="Jump to NOW anchor">⌖ NOW</button>
+            <aside class="drawer-panel" id="node-inspector" aria-label="Node Inspector"></aside>
+          </div>
+        </div>
+      </section>
+
+      <!-- VIEW 3: PRACTICAL OPS, INCIDENTS, FACTS UNDO & MODEL PROFILES -->
+      <section class="view" id="view-ops" aria-label="Ops and Models">
+        <div class="page-scroll">
+          <div class="page-inner" id="ops-host"></div>
+        </div>
+      </section>
+
+    </main>
+  </div>
+
+  <!-- Compact Phone Bottom Nav -->
+  <nav class="bottom-nav" aria-label="Mobile Navigation">
+    <button type="button" class="bnav-btn" data-view="sessions" aria-label="Sessions">
+      <span aria-hidden="true">☰</span>
+      <span id="bnav-sessions-label">Sessions</span>
+    </button>
+    <button type="button" class="bnav-btn active" data-view="chat" aria-label="Chat">
+      <span aria-hidden="true">💬</span>
+      <span>Chat</span>
+    </button>
+    <button type="button" class="bnav-btn" data-view="flow" aria-label="Flow">
+      <span aria-hidden="true">⎇</span>
+      <span>Flow</span>
+    </button>
+    <button type="button" class="bnav-btn" data-view="ops" aria-label="Ops">
+      <span aria-hidden="true">⏱</span>
+      <span>Ops</span>
+    </button>
+  </nav>
+
+  <!-- Shared Modal / Lightbox -->
+  <div class="modal-backdrop" id="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="modal-title-heading">
+    <div class="modal-box" id="modal-box"></div>
+  </div>
+
+  <div id="toast" role="status" aria-live="polite"></div>
+</div>
+<script src="/app.js"></script>
+</body>
+</html>

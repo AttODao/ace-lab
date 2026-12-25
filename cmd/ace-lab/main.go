@@ -37,6 +37,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/server"
 	"github.com/AttODao/ace-lab/internal/ship"
+	"github.com/AttODao/ace-lab/internal/web"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -464,6 +465,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		Backend:     execRouter,
 		Checkpoints: cpMgr,
 		Flow:        flowEngine,
+		StaticFS:    web.StaticFS(),
 		OnError: func(e error) {
 			if _, werr := fmt.Fprintf(stderr, "server error: %v\n", e); werr != nil {
 				return
@@ -770,6 +772,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		Blobs:       blobStore,
 		Bus:         bus,
 		Flow:        flowEngine,
+		StaticFS:    web.StaticFS(),
 		FixtureMode: true,
 		Quota:       quota.NewBudgetRateGuard(config.QuotaConfig{Mode: "unlimited", WarnRemainingRatio: 0.30}, bundle.Engines, config.RealClock{}),
 		OnError: func(e error) {

@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -1193,5 +1194,281 @@ func TestDaemonFlowAgentRunnerScratchAndSpill(t *testing.T) {
 	}
 	if _, err := blobStore.Get(spillRel, spillComp); err != nil {
 		t.Fatalf("load spilled blob %s (%s): %v", spillSHA, spillRel, err)
+	}
+}
+
+func TestServeFixtureReflectsConfigProjectRemoval(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-cfg")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := filepath.Join(tmp, "xdg-run")
+	cfgDir := filepath.Join(tmp, "cfg")
+	for _, d := range []string{homeDir, cfgHome, dataHome, runDir, cfgDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	repoAlpha := filepath.Join(tmp, "repos", "alpha")
+	repoBeta := filepath.Join(tmp, "repos", "beta")
+	repoGamma := filepath.Join(tmp, "repos", "gamma")
+	for _, d := range []string{repoAlpha, repoBeta, repoGamma} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	aceLabBin := filepath.Join(tmp, "ace-lab")
+	if out, err := exec.Command("go", "build", "-o", aceLabBin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build ace-lab: %v\n%s", err, string(out))
+	}
+
+	writeCfg := func(includeGamma bool) {
+		t.Helper()
+		var buf bytes.Buffer
+		buf.WriteString(`listen_addr = "127.0.0.1:0"
+max_warm_workers = 3
+idle_ttl_sec = 600
+grace_seconds = 5
+
+[[projects]]
+id = "alpha-proj"
+monogram = "ALP"
+category_glyph = "app"
+display_name = "alpha-proj"
+root_path = ` + `"` + filepath.ToSlash(repoAlpha) + `"` + `
+capability_tags = ["go"]
+accent_token = "aqua"
+pinned_rank = 1
+
+[[projects]]
+id = "beta-proj"
+monogram = "BET"
+category_glyph = "app"
+display_name = "beta-proj"
+root_path = ` + `"` + filepath.ToSlash(repoBeta) + `"` + `
+capability_tags = ["web"]
+accent_token = "blue"
+pinned_rank = 2
+`)
+		if includeGamma {
+			buf.WriteString(`
+[[projects]]
+id = "gamma-unique-rm"
+monogram = "GAM"
+category_glyph = "hw"
+display_name = "gamma-unique-rm"
+root_path = ` + `"` + filepath.ToSlash(repoGamma) + `"` + `
+capability_tags = ["hw"]
+accent_token = "orange"
+pinned_rank = 3
+`)
+		}
+		if err := os.WriteFile(filepath.Join(cfgDir, "config.toml"), buf.Bytes(), 0o600); err != nil {
+			t.Fatalf("write config.toml: %v", err)
+		}
+	}
+
+	freeAddr := func() string {
+		t.Helper()
+		ln, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatalf("listen ephemeral: %v", err)
+		}
+		addr := ln.Addr().String()
+		if cerr := ln.Close(); cerr != nil {
+			t.Fatalf("close ephemeral: %v", cerr)
+		}
+		return addr
+	}
+
+	httpGet := func(url string) (int, []byte) {
+		t.Helper()
+		tr := &http.Transport{DisableKeepAlives: true}
+		defer tr.CloseIdleConnections()
+		client := &http.Client{Timeout: 5 * time.Second, Transport: tr}
+		resp, err := client.Get(url)
+		if err != nil {
+			t.Fatalf("GET %s: %v", url, err)
+		}
+		body, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close %s: rerr=%v cerr=%v", url, rerr, cerr)
+		}
+		return resp.StatusCode, body
+	}
+
+	startFixture := func() (baseURL string, stopFn func()) {
+		t.Helper()
+		addr := freeAddr()
+		baseURL = "http://" + addr
+		cmd := exec.Command(aceLabBin, "serve", "--fixture", "--config-dir", cfgDir, "--listen", addr)
+		cmd.Env = []string{
+			"PATH=" + os.Getenv("PATH"),
+			"HOME=" + homeDir,
+			"XDG_CONFIG_HOME=" + cfgHome,
+			"XDG_DATA_HOME=" + dataHome,
+			"XDG_RUNTIME_DIR=" + runDir,
+		}
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Start(); err != nil {
+			t.Fatalf("start serve --fixture: %v", err)
+		}
+		waitCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		ticker := time.NewTicker(5 * time.Millisecond)
+		defer ticker.Stop()
+		probeTr := &http.Transport{DisableKeepAlives: true}
+		defer probeTr.CloseIdleConnections()
+		client := &http.Client{Timeout: 500 * time.Millisecond, Transport: probeTr}
+		ready := false
+		for !ready {
+			select {
+			case <-waitCtx.Done():
+				if kerr := cmd.Process.Kill(); kerr != nil {
+					t.Errorf("kill timed-out fixture: %v", kerr)
+				}
+				if werr := cmd.Wait(); werr != nil {
+					t.Logf("fixture wait after kill: %v", werr)
+				}
+				t.Fatalf("fixture server did not become ready at %s\nstdout: %s\nstderr: %s", baseURL, stdout.String(), stderr.String())
+			case <-ticker.C:
+				resp, err := client.Get(baseURL + "/api/v1/bootstrap")
+				if err == nil {
+					_, derr := io.Copy(io.Discard, resp.Body)
+					cerr := resp.Body.Close()
+					if derr != nil || cerr != nil {
+						t.Errorf("drain/close readiness body: derr=%v cerr=%v", derr, cerr)
+					}
+					if resp.StatusCode == http.StatusOK {
+						ready = true
+					}
+				}
+			}
+		}
+		stopFn = func() {
+			if serr := cmd.Process.Signal(syscall.SIGTERM); serr != nil {
+				t.Errorf("signal SIGTERM to fixture: %v", serr)
+			}
+			if werr := cmd.Wait(); werr != nil {
+				t.Fatalf("fixture exited with error: %v\nstdout: %s\nstderr: %s", werr, stdout.String(), stderr.String())
+			}
+		}
+		return baseURL, stopFn
+	}
+
+	// Phase 1: 3 projects in config.toml.
+	writeCfg(true)
+	url1, stop1 := startFixture()
+	st, raw := httpGet(url1 + "/api/v1/bootstrap")
+	if st != http.StatusOK {
+		stop1()
+		t.Fatalf("phase1 bootstrap status=%d body=%s", st, string(raw))
+	}
+	var boot1 struct {
+		Projects []struct {
+			ID       string `json:"id"`
+			Monogram string `json:"monogram"`
+		} `json:"projects"`
+		GeneralBucket struct {
+			Monogram    string `json:"monogram"`
+			AccentToken string `json:"accent_token"`
+		} `json:"general_bucket"`
+		ActiveFlows []struct {
+			ID string `json:"id"`
+		} `json:"active_flows"`
+	}
+	if err := json.Unmarshal(raw, &boot1); err != nil {
+		stop1()
+		t.Fatalf("decode phase1 bootstrap: %v", err)
+	}
+	if len(boot1.Projects) != 3 {
+		stop1()
+		t.Fatalf("phase1 got %d projects, want 3: %+v", len(boot1.Projects), boot1.Projects)
+	}
+	if boot1.GeneralBucket.Monogram != "GN" || boot1.GeneralBucket.AccentToken != "neutral" {
+		stop1()
+		t.Fatalf("unexpected general_bucket: %+v", boot1.GeneralBucket)
+	}
+	if !strings.Contains(string(raw), "fix-general-01") || !strings.Contains(string(raw), "fix-handoff-01") || len(boot1.ActiveFlows) == 0 || boot1.ActiveFlows[0].ID != "fix-flow-01" {
+		stop1()
+		t.Fatalf("phase1 bootstrap missing seeded fixture records: %s", string(raw))
+	}
+
+	// Verify 2-zone Flow DAG and real generated PNG visual evidence blob.
+	st, evRaw := httpGet(url1 + "/api/v1/sessions/fix-visual-01/evidence")
+	if st != http.StatusOK {
+		stop1()
+		t.Fatalf("fixture evidence status=%d body=%s", st, string(evRaw))
+	}
+	var evResp struct {
+		EvidenceBlobHashes []string `json:"evidence_blob_hashes"`
+	}
+	if err := json.Unmarshal(evRaw, &evResp); err != nil || len(evResp.EvidenceBlobHashes) == 0 {
+		stop1()
+		t.Fatalf("unexpected evidence response: err=%v body=%s", err, string(evRaw))
+	}
+	st, pngBytes := httpGet(url1 + "/api/v1/blobs/" + evResp.EvidenceBlobHashes[0])
+	if st != http.StatusOK || !bytes.HasPrefix(pngBytes, []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}) {
+		stop1()
+		t.Fatalf("invalid PNG blob: status=%d len=%d", st, len(pngBytes))
+	}
+
+	// Verify embedded SPA assets served cleanly.
+	for _, asset := range []string{"/", "/app.css", "/app.js"} {
+		st, body := httpGet(url1 + asset)
+		if st != http.StatusOK || len(body) == 0 {
+			stop1()
+			t.Fatalf("GET %s status=%d len=%d", asset, st, len(body))
+		}
+		if strings.Contains(string(body), "mock-controls") {
+			stop1()
+			t.Fatalf("served %s contains .mock-controls", asset)
+		}
+	}
+	stop1()
+
+	// Phase 2: remove gamma-unique-rm from config.toml and restart serve --fixture.
+	writeCfg(false)
+	url2, stop2 := startFixture()
+	defer stop2()
+	st, raw2 := httpGet(url2 + "/api/v1/bootstrap")
+	if st != http.StatusOK {
+		t.Fatalf("phase2 bootstrap status=%d body=%s", st, string(raw2))
+	}
+	var boot2 struct {
+		Projects []struct {
+			ID       string `json:"id"`
+			Monogram string `json:"monogram"`
+		} `json:"projects"`
+	}
+	if err := json.Unmarshal(raw2, &boot2); err != nil {
+		t.Fatalf("decode phase2 bootstrap: %v", err)
+	}
+	if len(boot2.Projects) != 2 {
+		t.Fatalf("phase2 got %d projects, want 2: %+v", len(boot2.Projects), boot2.Projects)
+	}
+	for _, needle := range []string{"gamma-unique-rm", `"GAM"`} {
+		if strings.Contains(string(raw2), needle) {
+			t.Fatalf("removed project %s still present in phase2 bootstrap: %s", needle, string(raw2))
+		}
+	}
+	for _, asset := range []string{"/", "/app.css", "/app.js"} {
+		st, body := httpGet(url2 + asset)
+		if st != http.StatusOK {
+			t.Fatalf("phase2 GET %s status=%d", asset, st)
+		}
+		for _, needle := range []string{"gamma-unique-rm", "GAM", "alpha-proj", "beta-proj"} {
+			if strings.Contains(string(body), needle) {
+				t.Fatalf("served %s contains hardcoded project token %q", asset, needle)
+			}
+		}
+	}
+	if got := fmt.Sprintf("%s,%s", boot2.Projects[0].Monogram, boot2.Projects[1].Monogram); got != "ALP,BET" {
+		t.Fatalf("phase2 projects = %s, want ALP,BET", got)
 	}
 }
