@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -98,15 +100,20 @@ func NewFlowEngine(store *db.Store, opts ...EngineOption) (*FlowEngine, error) {
 	if store == nil {
 		return nil, errors.New("flow: nil db store")
 	}
-	// Preserve execution backend metadata across restarts without altering 0001_v5_core.sql tables.
+	// Preserve execution backend, argv, and env metadata across restarts without altering 0001_v5_core.sql tables.
 	if _, err := store.Writer().ExecContext(context.Background(), `
 		CREATE TABLE IF NOT EXISTS flow_node_meta (
-			run_id  TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
-			node_id TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE,
-			backend TEXT NOT NULL DEFAULT '',
+			run_id    TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+			node_id   TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE,
+			backend   TEXT NOT NULL DEFAULT '',
+			argv_json TEXT NOT NULL DEFAULT '',
+			env_json  TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (run_id, node_id)
 		);`); err != nil {
 		return nil, fmt.Errorf("flow: ensure flow_node_meta table: %w", err)
+	}
+	if err := ensureFlowNodeMetaColumns(context.Background(), store); err != nil {
+		return nil, err
 	}
 	e := &FlowEngine{
 		store:         store,
@@ -235,9 +242,24 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 		); err != nil {
 			return RunView{}, fmt.Errorf("flow: insert flow_node %s: %w", n.ID, err)
 		}
+		var argvJSON, envJSON string
+		if len(n.Argv) > 0 {
+			b, merr := json.Marshal(n.Argv)
+			if merr != nil {
+				return RunView{}, fmt.Errorf("flow: marshal argv for %s: %w", n.ID, merr)
+			}
+			argvJSON = string(b)
+		}
+		if len(n.Env) > 0 {
+			b, merr := json.Marshal(n.Env)
+			if merr != nil {
+				return RunView{}, fmt.Errorf("flow: marshal env for %s: %w", n.ID, merr)
+			}
+			envJSON = string(b)
+		}
 		if _, err := tx.ExecContext(ctx, `
-			INSERT OR REPLACE INTO flow_node_meta(run_id, node_id, backend) VALUES (?, ?, ?);`,
-			runID, n.ID, n.Backend,
+			INSERT OR REPLACE INTO flow_node_meta(run_id, node_id, backend, argv_json, env_json) VALUES (?, ?, ?, ?, ?);`,
+			runID, n.ID, n.Backend, argvJSON, envJSON,
 		); err != nil {
 			return RunView{}, fmt.Errorf("flow: insert flow_node_meta %s: %w", n.ID, err)
 		}
@@ -295,7 +317,8 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 
 	rows, err := e.store.Reader().QueryContext(ctx, `
 		SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
-		       n.lock_class, COALESCE(m.backend, ''), n.resource_lock, n.title, n.prompt_spec,
+		       n.lock_class, COALESCE(m.backend, ''), COALESCE(m.argv_json, ''), COALESCE(m.env_json, ''),
+		       n.resource_lock, n.title, n.prompt_spec,
 		       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
 		       n.completed_order, n.error_summary, n.updated_at
 		FROM flow_nodes n
@@ -313,15 +336,29 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 	for rows.Next() {
 		var nv NodeView
 		var projID, repoPath, wtPath, resLock, workerSID, errSum sql.NullString
+		var argvJSON, envJSON string
 		var compOrder sql.NullInt64
 		if serr := rows.Scan(
 			&nv.ID, &nv.RunID, &nv.WaveIndex, &nv.Kind, &projID, &repoPath, &wtPath,
-			&nv.LockClass, &nv.Backend, &resLock, &nv.Title, &nv.PromptSpec,
+			&nv.LockClass, &nv.Backend, &argvJSON, &envJSON,
+			&resLock, &nv.Title, &nv.PromptSpec,
 			&workerSID, &nv.Status, &nv.ResolutionState, &nv.ConsecutiveGateFailures,
 			&compOrder, &errSum, &nv.UpdatedAt,
 		); serr != nil {
 			cerr := rows.Close()
 			return RunView{}, errors.Join(fmt.Errorf("flow: scan flow_node: %w", serr), cerr)
+		}
+		if argvJSON != "" {
+			if jerr := json.Unmarshal([]byte(argvJSON), &nv.Argv); jerr != nil {
+				cerr := rows.Close()
+				return RunView{}, errors.Join(fmt.Errorf("flow: decode argv_json for %s: %w", nv.ID, jerr), cerr)
+			}
+		}
+		if envJSON != "" {
+			if jerr := json.Unmarshal([]byte(envJSON), &nv.Env); jerr != nil {
+				cerr := rows.Close()
+				return RunView{}, errors.Join(fmt.Errorf("flow: decode env_json for %s: %w", nv.ID, jerr), cerr)
+			}
 		}
 		if projID.Valid {
 			v := projID.String
@@ -405,11 +442,50 @@ func nodeSpecFromView(nv NodeView) NodeSpec {
 		ResourceLock: nv.ResourceLock,
 		Title:        nv.Title,
 		PromptSpec:   nv.PromptSpec,
+		Argv:         slices.Clone(nv.Argv),
+		Env:          maps.Clone(nv.Env),
 	}
 	if nv.ProjectID != nil {
 		spec.ProjectID = *nv.ProjectID
 	}
 	return spec
+}
+
+func ensureFlowNodeMetaColumns(ctx context.Context, store *db.Store) error {
+	rows, err := store.Writer().QueryContext(ctx, `PRAGMA table_info(flow_node_meta);`)
+	if err != nil {
+		return fmt.Errorf("flow: inspect flow_node_meta schema: %w", err)
+	}
+	cols := make(map[string]bool)
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if serr := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); serr != nil {
+			cerr := rows.Close()
+			return errors.Join(fmt.Errorf("flow: scan flow_node_meta pragma: %w", serr), cerr)
+		}
+		cols[name] = true
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return errors.Join(fmt.Errorf("flow: iterate flow_node_meta pragma: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return fmt.Errorf("flow: close flow_node_meta pragma: %w", cerr)
+	}
+	if !cols["argv_json"] {
+		if _, err := store.Writer().ExecContext(ctx, `ALTER TABLE flow_node_meta ADD COLUMN argv_json TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("flow: add flow_node_meta.argv_json: %w", err)
+		}
+	}
+	if !cols["env_json"] {
+		if _, err := store.Writer().ExecContext(ctx, `ALTER TABLE flow_node_meta ADD COLUMN env_json TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("flow: add flow_node_meta.env_json: %w", err)
+		}
+	}
+	return nil
 }
 
 func (e *FlowEngine) sessionExists(ctx context.Context, sessionID string) (bool, error) {

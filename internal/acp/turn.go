@@ -229,7 +229,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				m.mu.Unlock()
 				drv.Close()
 				m.cleanupDetached(turnCtx, detached)
-				if cerr := CleanupSessionRuntimeDir(turnCtx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID); cerr != nil {
+				if cerr := CleanupSteerQueueOnly(turnCtx, cfg.RuntimeDir, cfg.SteerDir, acpSID); cerr != nil {
 					if m.bus != nil {
 						m.bus.Publish(notify.Event{
 							SessionID: cfg.SessionID,

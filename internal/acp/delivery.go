@@ -139,19 +139,9 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 	ms.mu.Unlock()
 
 	shouldClose := false
-	var deferred []detachedSession
 	if drv != nil {
 		refs, anyRunning := m.driverRefsLocked(drv)
 		shouldClose = refs == 0 && !anyRunning
-		if shouldClose {
-			deferred = m.takeDeferredCleanupLocked(drv)
-		} else {
-			m.deferCleanupLocked(drv, detachedSession{
-				runtimeDir: cfg.RuntimeDir,
-				steerDir:   cfg.SteerDir,
-				sessionID:  cfg.SessionID,
-			})
-		}
 	}
 	m.mu.Unlock()
 
@@ -169,15 +159,7 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 	if doneCh != nil {
 		<-doneCh
 	}
-	var cleanupErr error
-	if drv == nil || shouldClose {
-		cleanupErr = CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID)
-		for _, d := range deferred {
-			cleanupErr = errors.Join(cleanupErr, CleanupSessionRuntimeDir(ctx, d.runtimeDir, d.steerDir, d.sessionID, d.acpSessionID))
-		}
-	} else {
-		cleanupErr = CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
-	}
+	cleanupErr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
 	return errors.Join(cancelErr, cleanupErr)
 }
 
@@ -226,10 +208,6 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 			ms.acpSessionID = ""
 		}
 		ms.mu.Unlock()
-	}
-	for drv, list := range m.deferredCleanup {
-		detached = append(detached, list...)
-		delete(m.deferredCleanup, drv)
 	}
 	m.mu.Unlock()
 
@@ -282,7 +260,6 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 
 	defer func() {
 		var closeDrv bool
-		var deferred []detachedSession
 		m.mu.Lock()
 		if n := m.driverPins[pd] - 1; n <= 0 {
 			delete(m.driverPins, pd)
@@ -292,12 +269,10 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 		refs, anyRunning := m.driverRefsLocked(pd)
 		if refs == 0 && !anyRunning {
 			closeDrv = true
-			deferred = m.takeDeferredCleanupLocked(pd)
 		}
 		m.mu.Unlock()
 		if closeDrv {
 			pd.Close()
-			m.cleanupDetached(context.Background(), deferred)
 		}
 	}()
 
@@ -342,7 +317,6 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	}
 	var prevDrv EngineDriver
 	var closePrev bool
-	var prevDeferred []detachedSession
 	if existingChild, exists := m.sessions[childSessionID]; exists {
 		existingChild.mu.Lock()
 		if existingChild.running {
@@ -362,7 +336,6 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 			refs, anyRunning := m.driverRefsLocked(prevDrv)
 			if refs == 0 && !anyRunning {
 				closePrev = true
-				prevDeferred = m.takeDeferredCleanupLocked(prevDrv)
 			}
 		}
 	}
@@ -375,7 +348,6 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	m.mu.Unlock()
 	if closePrev && prevDrv != nil {
 		prevDrv.Close()
-		m.cleanupDetached(context.Background(), prevDeferred)
 	}
 
 	if m.store != nil {

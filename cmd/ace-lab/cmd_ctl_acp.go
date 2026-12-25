@@ -41,7 +41,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 		return errors.New("ctl acp-run requires --prompt")
 	}
 	if strings.TrimSpace(*addr) != "" {
-		tok, terr := resolveCtlAuthToken(*authTokenFile, bf.configDir, flagWasSet(fs, "config-dir"))
+		tok, terr := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), bf.configDir, flagWasSet(fs, "config-dir"), bf.pluginDirs)
 		if terr != nil {
 			return fmt.Errorf("ctl acp-run: %w", terr)
 		}

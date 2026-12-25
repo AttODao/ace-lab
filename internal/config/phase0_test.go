@@ -41,13 +41,21 @@ forgejo_repro_command = ["ace-ops-repro", "--strict"]
 		t.Fatalf("ForgejoReproCommand = %v, want %v", cfg.ForgejoReproCommand, wantRepro)
 	}
 
-	// Adversarial negatives for allowed_origins and forgejo_repro_command.
+	// Adversarial negatives for allowed_origins, auth_token_file, allow_probe_commands, and forgejo_repro_command.
 	invalidOrigins := []string{
 		"ftp://example.com",
 		"https://example.com/with/path",
 		"https://example.com?q=1",
+		"https://example.com?",
 		"https://example.com#frag",
 		"https://user:pass@example.com",
+		"https://*.example.com",
+		"https://a?b.example.com",
+		"https://[a].example.com",
+		"https://example.com\\foo",
+		" https://example.com",
+		"https://example.com ",
+		"https://:8080",
 		"example.com",
 		"",
 	}
@@ -56,6 +64,20 @@ forgejo_repro_command = ["ace-ops-repro", "--strict"]
 		badCfg.AllowedOrigins = []string{bad}
 		if verr := ValidateDaemonConfig(&badCfg); !errors.Is(verr, ErrInvalidConfig) {
 			t.Fatalf("expected ErrInvalidConfig for allowed_origins=%q, got %v", bad, verr)
+		}
+	}
+
+	wsAuthCfg := cfg
+	wsAuthCfg.AuthTokenFile = "   \t "
+	if verr := ValidateDaemonConfig(&wsAuthCfg); !errors.Is(verr, ErrInvalidConfig) {
+		t.Fatalf("expected ErrInvalidConfig for whitespace-only auth_token_file, got %v", verr)
+	}
+
+	for _, badBin := range []string{" stat", "stat ", "stat;id", "stat/bin", "stat*"} {
+		badProbeCfg := cfg
+		badProbeCfg.Approvals.AllowProbeCommands = []ProbeCommandRule{{Binary: badBin}}
+		if verr := ValidateDaemonConfig(&badProbeCfg); !errors.Is(verr, ErrInvalidConfig) {
+			t.Fatalf("expected ErrInvalidConfig for allow_probe_commands binary=%q, got %v", badBin, verr)
 		}
 	}
 

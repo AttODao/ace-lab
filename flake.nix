@@ -57,6 +57,8 @@
             nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [
               pkgs.git
               pkgs.nodejs
+              pkgs.python3
+              pkgs.curl
             ];
             buildPhase = "true";
             doCheck = true;

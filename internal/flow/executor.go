@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -84,6 +86,12 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 			}
 			if spec.ResourceLock == "" && nv.ResourceLock != "" {
 				spec.ResourceLock = nv.ResourceLock
+			}
+			if len(spec.Argv) == 0 && len(nv.Argv) > 0 {
+				spec.Argv = slices.Clone(nv.Argv)
+			}
+			if len(spec.Env) == 0 && len(nv.Env) > 0 {
+				spec.Env = maps.Clone(nv.Env)
 			}
 		}
 		ar.nodes[nv.ID] = spec

@@ -130,22 +130,24 @@ func (s *Server) pruneCheckpoints(ctx context.Context) (int, error) {
 		return 0, nil
 	}
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT DISTINCT c.session_id, s.worktree_path
+		SELECT DISTINCT c.session_id, COALESCE(s.worktree_path, ''), COALESCE(p.root_path, '')
 		FROM checkpoints c
 		JOIN sessions s ON s.id = c.session_id
-		WHERE s.worktree_path != '';`,
+		LEFT JOIN projects p ON p.id = s.primary_project_id
+		WHERE s.worktree_path != '' OR p.root_path != '';`,
 	)
 	if err != nil {
 		return 0, err
 	}
 	type target struct {
-		sessionID string
-		worktree  string
+		sessionID   string
+		worktree    string
+		projectRoot string
 	}
 	var targets []target
 	for rows.Next() {
 		var t target
-		if serr := rows.Scan(&t.sessionID, &t.worktree); serr != nil {
+		if serr := rows.Scan(&t.sessionID, &t.worktree, &t.projectRoot); serr != nil {
 			cerr := rows.Close()
 			return 0, errors.Join(serr, cerr)
 		}
@@ -161,10 +163,21 @@ func (s *Server) pruneCheckpoints(ctx context.Context) (int, error) {
 
 	prunedTotal := 0
 	for _, t := range targets {
-		if _, stErr := os.Stat(filepath.Join(t.worktree, ".git")); stErr != nil {
+		repoPath := ""
+		if t.worktree != "" {
+			if _, stErr := os.Stat(filepath.Join(t.worktree, ".git")); stErr == nil {
+				repoPath = t.worktree
+			}
+		}
+		if repoPath == "" && t.projectRoot != "" {
+			if _, stErr := os.Stat(filepath.Join(t.projectRoot, ".git")); stErr == nil {
+				repoPath = t.projectRoot
+			}
+		}
+		if repoPath == "" {
 			continue
 		}
-		pruned, gerr := s.checkpoints.GCRefs(ctx, t.worktree, t.sessionID)
+		pruned, gerr := s.checkpoints.GCRefs(ctx, repoPath, t.sessionID)
 		if gerr != nil {
 			s.reportErr(gerr)
 			continue
@@ -175,6 +188,10 @@ func (s *Server) pruneCheckpoints(ctx context.Context) (int, error) {
 }
 
 func (s *Server) handleOpsGC(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if !decodeStrictJSON(w, r, &body, true) {
+		return
+	}
 	ctx := r.Context()
 	blobsDeleted, err := s.store.GCUnreferencedBlobs(ctx, s.clock.Now().Unix(), db.DefaultBlobGCGraceSec)
 	if err != nil {

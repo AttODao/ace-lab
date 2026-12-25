@@ -1995,11 +1995,33 @@ func runLRUAndIdleTest(t *testing.T, checkLeaderLock bool) {
 	pid2 := mgr.WorkerPID("s2")
 	fc.Advance(10 * time.Second)
 
-	// Confirm add-dirs exist while warm.
-	for _, sid := range []string{"s-active", "s1", "s2"} {
-		addDir := filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID(sid))
-		if _, err := os.Stat(addDir); err != nil {
-			t.Fatalf("expected add-dir %s to exist while warm: %v", addDir, err)
+	// Confirm per-driver runtime directories exist while warm.
+	driversRoot := filepath.Join(runtimeDir, "drivers")
+	driverDirs := func() []string {
+		t.Helper()
+		ents, rerr := os.ReadDir(driversRoot)
+		if errors.Is(rerr, os.ErrNotExist) {
+			return nil
+		}
+		if rerr != nil {
+			t.Fatalf("readdir drivers: %v", rerr)
+		}
+		names := make([]string, 0, len(ents))
+		for _, ent := range ents {
+			names = append(names, ent.Name())
+		}
+		return names
+	}
+	initialDrivers := driverDirs()
+	if len(initialDrivers) != 3 {
+		t.Fatalf("warm driver runtime dirs = %d (%v), want 3", len(initialDrivers), initialDrivers)
+	}
+	for _, name := range initialDrivers {
+		if _, err := os.Stat(filepath.Join(driversRoot, name, ".agents", "hooks.json")); err != nil {
+			t.Fatalf("expected hooks.json in driver dir %s: %v", name, err)
+		}
+		if _, err := os.Stat(filepath.Join(driversRoot, name, "passthrough.json")); err != nil {
+			t.Fatalf("expected passthrough.json in driver dir %s: %v", name, err)
 		}
 	}
 
@@ -2018,11 +2040,9 @@ func runLRUAndIdleTest(t *testing.T, checkLeaderLock bool) {
 	if mgr.WorkerPID("s2") != 0 {
 		t.Fatalf("expected LRU s2 to be evicted, still has pid %d", mgr.WorkerPID("s2"))
 	}
-	if _, err := os.Stat(filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID("s2"))); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected evicted s2 add-dir deleted, stat err=%v", err)
-	}
-	if _, err := os.Stat(filepath.Join(runtimeDir, "passthrough", SanitizeSessionID("s2")+".json")); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected evicted s2 passthrough json deleted, stat err=%v", err)
+	afterEvictDrivers := driverDirs()
+	if len(afterEvictDrivers) != 3 {
+		t.Fatalf("expected 3 live driver dirs after s2 eviction + s3 spawn, got %d (%v)", len(afterEvictDrivers), afterEvictDrivers)
 	}
 	requireEventuallyESRCH(t, pid2, 500*time.Millisecond)
 	for name, pid := range map[string]int{"s-active": activePID, "s1": pid1, "s3": pid3} {
@@ -2061,20 +2081,15 @@ func runLRUAndIdleTest(t *testing.T, checkLeaderLock bool) {
 	}
 	requireEventuallyESRCH(t, pid1, 500*time.Millisecond)
 	requireEventuallyESRCH(t, pid3, 500*time.Millisecond)
-	for _, sid := range []string{"s1", "s3"} {
-		if _, err := os.Stat(filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID(sid))); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("expected reaped %s add-dir deleted, stat err=%v", sid, err)
-		}
+	if got := driverDirs(); len(got) != 1 {
+		t.Fatalf("expected 1 remaining driver dir (s-active) after s1+s3 reaped, got %d (%v)", len(got), got)
 	}
 	// Active running turn MUST survive > idleTTL reaper sweep.
 	if err := syscall.Kill(activePID, 0); err != nil {
 		t.Fatalf("active turn pid %d killed during idle reaper sweep: %v", activePID, err)
 	}
-	if _, err := os.Stat(filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID("s-active"))); err != nil {
-		t.Fatalf("active add-dir should still exist: %v", err)
-	}
 
-	// Finish s-active, advance past idleTTL again -> s-active reaped and its add-dir deleted.
+	// Finish s-active, advance past idleTTL again -> s-active reaped and its driver dir deleted.
 	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
 		t.Fatalf("write active release file: %v", err)
 	}
@@ -2086,8 +2101,8 @@ func runLRUAndIdleTest(t *testing.T, checkLeaderLock bool) {
 		t.Fatalf("StartIdleReaper sweep 2 = (%d, active=%d), want (1, 0)", reaped, mgr.ActiveWarmWorkers())
 	}
 	requireEventuallyESRCH(t, activePID, 500*time.Millisecond)
-	if _, err := os.Stat(filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID("s-active"))); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("expected reaped s-active add-dir deleted, stat err=%v", err)
+	if got := driverDirs(); len(got) != 0 {
+		t.Fatalf("expected 0 driver dirs after s-active reaped, got %d (%v)", len(got), got)
 	}
 
 	cancelReaper()

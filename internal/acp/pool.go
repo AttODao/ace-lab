@@ -73,22 +73,6 @@ func (m *WorkerManager) collectDriverSlotsLocked(excludeID string) map[EngineDri
 	return slots
 }
 
-func (m *WorkerManager) deferCleanupLocked(drv EngineDriver, d detachedSession) {
-	if m.deferredCleanup == nil {
-		m.deferredCleanup = make(map[EngineDriver][]detachedSession)
-	}
-	m.deferredCleanup[drv] = append(m.deferredCleanup[drv], d)
-}
-
-func (m *WorkerManager) takeDeferredCleanupLocked(drv EngineDriver) []detachedSession {
-	if m.deferredCleanup == nil {
-		return nil
-	}
-	out := m.deferredCleanup[drv]
-	delete(m.deferredCleanup, drv)
-	return out
-}
-
 func (m *WorkerManager) clearReviewerPinLocked(ms *managedSession) {
 	if ms.reviewerPinDrv == nil {
 		return
@@ -104,7 +88,7 @@ func (m *WorkerManager) clearReviewerPinLocked(ms *managedSession) {
 
 func (m *WorkerManager) cleanupDetached(ctx context.Context, detached []detachedSession) {
 	for _, d := range detached {
-		if cerr := CleanupSessionRuntimeDir(ctx, d.runtimeDir, d.steerDir, d.sessionID, d.acpSessionID); cerr != nil {
+		if cerr := CleanupSteerQueueOnly(ctx, d.runtimeDir, d.steerDir, d.acpSessionID); cerr != nil {
 			if m.bus != nil {
 				m.bus.Publish(notify.Event{
 					SessionID: d.sessionID,
@@ -225,7 +209,6 @@ func (m *WorkerManager) evictLRUWithLimit(excludeID string, maxAllowed int) {
 			}
 			ms.mu.Unlock()
 		}
-		detached = append(detached, m.takeDeferredCleanupLocked(oldest.d)...)
 		toClose = append(toClose, oldest.d)
 	}
 	m.mu.Unlock()
@@ -260,7 +243,6 @@ func (m *WorkerManager) ReapIdle() int {
 			}
 			ms.mu.Unlock()
 		}
-		detached = append(detached, m.takeDeferredCleanupLocked(slot.d)...)
 		toClose = append(toClose, slot.d)
 	}
 	m.mu.Unlock()
@@ -309,7 +291,6 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	}
 	if existing != nil && forceNew {
 		shouldClose := false
-		var deferred []detachedSession
 		m.mu.Lock()
 		ms.mu.Lock()
 		m.clearReviewerPinLocked(ms)
@@ -320,41 +301,22 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		ms.mu.Unlock()
 		refs, anyRunning := m.driverRefsLocked(existing)
 		shouldClose = refs == 0 && !anyRunning
-		if shouldClose {
-			deferred = m.takeDeferredCleanupLocked(existing)
-		} else {
-			m.deferCleanupLocked(existing, detachedSession{
-				runtimeDir: cfg.RuntimeDir,
-				steerDir:   cfg.SteerDir,
-				sessionID:  cfg.SessionID,
-			})
-		}
 		m.mu.Unlock()
 
 		if shouldClose {
 			existing.Close()
-			if cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, existingSID); cerr != nil {
-				return nil, "", "", cerr
+		} else if serr := existing.CancelSession(existingSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+			if m.bus != nil {
+				m.bus.Publish(notify.Event{
+					SessionID: cfg.SessionID,
+					Kind:      "warning",
+					Summary:   serr.Error(),
+					CreatedAt: m.clock.Now().Unix(),
+				})
 			}
-			for _, d := range deferred {
-				if cerr := CleanupSessionRuntimeDir(ctx, d.runtimeDir, d.steerDir, d.sessionID, d.acpSessionID); cerr != nil {
-					return nil, "", "", cerr
-				}
-			}
-		} else {
-			if serr := existing.CancelSession(existingSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
-				if m.bus != nil {
-					m.bus.Publish(notify.Event{
-						SessionID: cfg.SessionID,
-						Kind:      "warning",
-						Summary:   serr.Error(),
-						CreatedAt: m.clock.Now().Unix(),
-					})
-				}
-			}
-			if cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, existingSID); cerr != nil {
-				return nil, "", "", cerr
-			}
+		}
+		if cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, existingSID); cerr != nil {
+			return nil, "", "", cerr
 		}
 	}
 
@@ -432,7 +394,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	}
 	if nerr != nil {
 		drv.Close()
-		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, existingSID)
+		cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, existingSID)
 		return nil, "", "", errors.Join(nerr, cerr)
 	}
 
@@ -440,7 +402,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	if ctx.Err() != nil || m.shuttingDown {
 		m.mu.Unlock()
 		drv.Close()
-		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID)
+		cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
 		if ctx.Err() != nil {
 			return nil, "", "", errors.Join(ctx.Err(), cerr)
 		}
@@ -469,27 +431,11 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			ms.mu.Unlock()
 			refs, anyRunning := m.driverRefsLocked(drv)
 			shouldClose := refs == 0 && !anyRunning
-			var deferred []detachedSession
-			if shouldClose {
-				deferred = m.takeDeferredCleanupLocked(drv)
-			} else {
-				m.deferCleanupLocked(drv, detachedSession{
-					runtimeDir: cfg.RuntimeDir,
-					steerDir:   cfg.SteerDir,
-					sessionID:  cfg.SessionID,
-				})
-			}
 			m.mu.Unlock()
-			var cerr error
 			if shouldClose {
 				drv.Close()
-				cerr = CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID)
-				for _, d := range deferred {
-					cerr = errors.Join(cerr, CleanupSessionRuntimeDir(ctx, d.runtimeDir, d.steerDir, d.sessionID, d.acpSessionID))
-				}
-			} else {
-				cerr = CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
 			}
+			cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
 			return nil, "", "", errors.Join(fmt.Errorf("acp: persist session acp ref: %w", err), cerr)
 		}
 	}

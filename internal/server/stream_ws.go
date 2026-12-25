@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -97,12 +98,16 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 	defer sub.Close()
 
 	var acceptOpts *websocket.AcceptOptions
-	if len(s.allowedOriginHosts) > 0 {
-		patterns := make([]string, 0, len(s.allowedOriginHosts)+1)
+	if len(s.allowedOriginPatterns) > 0 {
+		patterns := make([]string, 0, len(s.allowedOriginPatterns)+1)
 		if r.Host != "" {
-			patterns = append(patterns, r.Host)
+			scheme := "http"
+			if r.TLS != nil || strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https") {
+				scheme = "https"
+			}
+			patterns = append(patterns, scheme+"://"+strings.ToLower(r.Host))
 		}
-		patterns = append(patterns, s.allowedOriginHosts...)
+		patterns = append(patterns, s.allowedOriginPatterns...)
 		acceptOpts = &websocket.AcceptOptions{OriginPatterns: patterns}
 	}
 	conn, err := websocket.Accept(w, r, acceptOpts)

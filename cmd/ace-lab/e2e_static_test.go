@@ -1086,13 +1086,24 @@ supports_native_tool_disable = true
 	if badDet["handoff_card"] != nil {
 		t.Fatalf("expected 0 handoff_cards after Check #1 rejection, got %#v", badDet["handoff_card"])
 	}
-	badEventsJSON, merr := json.Marshal(badDet["events"])
-	if merr != nil {
-		t.Fatalf("marshal bad handoff events: %v", merr)
-	}
-	if !strings.Contains(string(badEventsJSON), "verify_probe rejected by policy") {
-		t.Fatalf("expected Check #1 policy denial in error events, got %s", string(badEventsJSON))
-	}
+	e2eRequireEventually(t, 15*time.Second, "Check #1 policy denial error event committed", func() bool {
+		st, raw := e2eHTTPJSON(t, client, http.MethodGet, baseURL+"/api/v1/sessions/"+url.PathEscape(sBadHandoff.ID), nil)
+		if st != http.StatusOK {
+			return false
+		}
+		var parsed map[string]any
+		if jerr := json.Unmarshal(raw, &parsed); jerr != nil {
+			return false
+		}
+		if parsed["handoff_card"] != nil {
+			t.Fatalf("expected 0 handoff_cards after Check #1 rejection, got %#v", parsed["handoff_card"])
+		}
+		evBytes, merr := json.Marshal(parsed["events"])
+		if merr != nil {
+			return false
+		}
+		return strings.Contains(string(evBytes), "verify_probe rejected by policy")
+	})
 
 	validHandoffArgs, err := json.Marshal(map[string]any{
 		"title":  "Confirm live stat probe",

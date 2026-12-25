@@ -79,4 +79,23 @@ func TestExecutionRouterDefaultGuardConcurrencyAndShutdown(t *testing.T) {
 		t.Fatalf("Shutdown counts local=%d offload=%d extra=%d, want 1/1/1",
 			local.shutdownCalls.Load(), offload.shutdownCalls.Load(), extra.shutdownCalls.Load())
 	}
+
+	// Shared backend registered under multiple slots must only receive StopSession and Shutdown once.
+	shared := &shutdownStubBackend{name: "shared"}
+	dedupRouter := &gate.ExecutionRouter{}
+	dedupRouter.Register("local", shared)
+	dedupRouter.Register("offload", shared)
+	dedupRouter.Register("alias", shared)
+	if err := dedupRouter.StopSession(context.Background(), "sess-dedup"); err != nil {
+		t.Fatalf("dedup StopSession: %v", err)
+	}
+	if shared.stops.Load() != 1 {
+		t.Fatalf("shared backend StopSession count = %d, want 1", shared.stops.Load())
+	}
+	if err := dedupRouter.Shutdown(context.Background()); err != nil {
+		t.Fatalf("dedup Shutdown: %v", err)
+	}
+	if shared.shutdownCalls.Load() != 1 {
+		t.Fatalf("shared backend Shutdown count = %d, want 1", shared.shutdownCalls.Load())
+	}
 }

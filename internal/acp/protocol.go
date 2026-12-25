@@ -348,6 +348,15 @@ type RenderedPassthrough struct {
 // RenderPassthrough writes Layer B engine_passthrough JSON atomically and returns deterministic
 // child env vars for the ACP subprocess.
 func RenderPassthrough(spec config.EngineSpec, profile config.ModelBehaviorProfile, runtimeDir, sessionID string) (RenderedPassthrough, error) {
+	defaultPath := ""
+	if strings.TrimSpace(runtimeDir) != "" && strings.TrimSpace(sessionID) != "" {
+		safeSID := SanitizeSessionID(sessionID)
+		defaultPath = filepath.Join(runtimeDir, "passthrough", safeSID+".json")
+	}
+	return renderPassthroughWithDefaultPath(spec, profile, defaultPath)
+}
+
+func renderPassthroughWithDefaultPath(spec config.EngineSpec, profile config.ModelBehaviorProfile, defaultCfgPath string) (RenderedPassthrough, error) {
 	payload := PassthroughPayload{
 		ReasoningTraceMode:             profile.EnginePassthrough.ReasoningTraceMode,
 		CacheHintMode:                  profile.EnginePassthrough.CacheHintMode,
@@ -356,13 +365,8 @@ func RenderPassthrough(spec config.EngineSpec, profile config.ModelBehaviorProfi
 		EngineSupportsNativeToolDisabl: spec.SupportsNativeToolDisable,
 	}
 	cfgPath := strings.TrimSpace(spec.PassthroughConfigPath)
-	if cfgPath == "" && strings.TrimSpace(runtimeDir) != "" && strings.TrimSpace(sessionID) != "" {
-		safeSID := SanitizeSessionID(sessionID)
-		dir := filepath.Join(runtimeDir, "passthrough")
-		if err := os.MkdirAll(dir, 0o700); err != nil {
-			return RenderedPassthrough{}, fmt.Errorf("acp: mkdir passthrough dir: %w", err)
-		}
-		cfgPath = filepath.Join(dir, safeSID+".json")
+	if cfgPath == "" {
+		cfgPath = strings.TrimSpace(defaultCfgPath)
 	}
 	if cfgPath != "" {
 		if err := os.MkdirAll(filepath.Dir(cfgPath), 0o700); err != nil {

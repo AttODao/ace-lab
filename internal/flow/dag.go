@@ -85,6 +85,8 @@ type NodeView struct {
 	ResourceLock            string
 	Title                   string
 	PromptSpec              string
+	Argv                    []string
+	Env                     map[string]string
 	WorkerSessionID         *string
 	Status                  string
 	ResolutionState         string

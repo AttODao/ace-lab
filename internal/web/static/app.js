@@ -44,6 +44,7 @@
 
       const backdrop = el('modal-backdrop');
       if (evt.target === backdrop) {
+        if (state.authRequired && state.modalKind === 'auth') return;
         AceLab.closeModal();
         return;
       }
@@ -69,12 +70,14 @@
     document.addEventListener('keydown', (evt) => {
       if ((evt.ctrlKey || evt.metaKey) && evt.key.toLowerCase() === 'k') {
         evt.preventDefault();
+        if (state.authRequired && state.modalKind === 'auth') return;
         AceLab.openModal('palette').catch((err) => showToast(err.message, true));
         return;
       }
       if (evt.key === 'Escape') {
         const pop = el('split-pop');
         if (pop) pop.classList.remove('open');
+        if (state.authRequired && state.modalKind === 'auth') return;
         AceLab.closeModal();
         return;
       }

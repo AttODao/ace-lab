@@ -579,4 +579,244 @@ func TestPhase0OpsGCAndScheduledJobsEndpoint(t *testing.T) {
 	if opsResp.StatusCode != http.StatusOK || len(opsOut.ScheduledJobs) != 1 || opsOut.ScheduledJobs[0].ID != "sessions-maint" {
 		t.Fatalf("unexpected scheduled_jobs in /api/v1/ops: status=%d jobs=%+v", opsResp.StatusCode, opsOut.ScheduledJobs)
 	}
+
+	// 3. POST /api/v1/ops/gc enforces strict JSON (rejects unknown fields with 400).
+	badGCReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/ops/gc", strings.NewReader(`{"unknown":1}`))
+	if err != nil {
+		t.Fatalf("new bad gc req: %v", err)
+	}
+	badGCReq.Header.Set("Content-Type", "application/json")
+	badGCResp, err := ts.Client().Do(badGCReq)
+	if err != nil {
+		t.Fatalf("do bad gc: %v", err)
+	}
+	if cerr := badGCResp.Body.Close(); cerr != nil {
+		t.Fatalf("close bad gc resp: %v", cerr)
+	}
+	if badGCResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("unknown field on /api/v1/ops/gc status = %d, want 400", badGCResp.StatusCode)
+	}
 }
+
+func TestPhase0SecurityOriginsCookiesBodyCapAndWebhookHardening(t *testing.T) {
+	const secretToken = "phase0-sec-tok-999"
+	_, ts, _, _, _ := newPhase0TestServer(t, func(opts *Options) {
+		opts.AuthToken = secretToken
+		// Include wildcard/glob origins to verify normalizeAllowedOrigins drops them completely.
+		opts.AllowedOrigins = []string{
+			"https://allowed.example.com",
+			"https://*.wildcard.example.com",
+			"https://a?b.example.com",
+			"https://[a].example.com",
+		}
+	})
+	client := ts.Client()
+
+	// 1. Plain HTTP POST /api/v1/auth/session sets Secure=false cookie.
+	plainReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/session", strings.NewReader(`{"token":"`+secretToken+`"}`))
+	if err != nil {
+		t.Fatalf("new plain auth req: %v", err)
+	}
+	plainReq.Header.Set("Content-Type", "application/json")
+	plainResp, err := client.Do(plainReq)
+	if err != nil {
+		t.Fatalf("do plain auth req: %v", err)
+	}
+	if cerr := plainResp.Body.Close(); cerr != nil {
+		t.Fatalf("close plain auth resp: %v", cerr)
+	}
+	if plainResp.StatusCode != http.StatusOK {
+		t.Fatalf("plain HTTP auth status = %d, want 200", plainResp.StatusCode)
+	}
+	cookies := plainResp.Cookies()
+	if len(cookies) != 1 || cookies[0].Name != DefaultAuthCookieName || cookies[0].Secure || !cookies[0].HttpOnly {
+		t.Fatalf("expected plain HTTP Secure=false HttpOnly=true cookie, got %+v", cookies)
+	}
+
+	// 2. Oversized (> 1 MiB) POST /api/v1/auth/session returns 413 Request Entity Too Large.
+	bigBody := `{"token":"` + strings.Repeat("a", int(MaxJSONBodyBytes)+128) + `"}`
+	bigReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/auth/session", strings.NewReader(bigBody))
+	if err != nil {
+		t.Fatalf("new big auth req: %v", err)
+	}
+	bigReq.Header.Set("Content-Type", "application/json")
+	bigResp, err := client.Do(bigReq)
+	if err != nil {
+		t.Fatalf("do big auth req: %v", err)
+	}
+	if cerr := bigResp.Body.Close(); cerr != nil {
+		t.Fatalf("close big auth resp: %v", cerr)
+	}
+	if bigResp.StatusCode != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversized auth/session status = %d, want 413", bigResp.StatusCode)
+	}
+
+	// 3. Wildcard origins rejected on HTTP and WebSocket; scheme downgrade (http:// vs https://) rejected on WebSocket!
+	wsURL := "ws" + strings.TrimPrefix(ts.URL, "http") + "/api/v1/stream?after_seq=0"
+	dialCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	for _, badOrigin := range []string{
+		"https://sub.wildcard.example.com",
+		"https://axb.example.com",
+		"https://a.example.com",
+		"http://allowed.example.com",
+	} {
+		hreq, rerr := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/bootstrap", nil)
+		if rerr != nil {
+			t.Fatalf("new req %s: %v", badOrigin, rerr)
+		}
+		hreq.Header.Set("Authorization", "Bearer "+secretToken)
+		hreq.Header.Set("Origin", badOrigin)
+		hresp, derr := client.Do(hreq)
+		if derr != nil {
+			t.Fatalf("do req %s: %v", badOrigin, derr)
+		}
+		if cerr := hresp.Body.Close(); cerr != nil {
+			t.Fatalf("close resp %s: %v", badOrigin, cerr)
+		}
+		if hresp.StatusCode != http.StatusForbidden {
+			t.Fatalf("origin %q HTTP status = %d, want 403", badOrigin, hresp.StatusCode)
+		}
+
+		wsConn, wsResp, werr := websocket.Dial(dialCtx, wsURL, &websocket.DialOptions{
+			HTTPHeader: http.Header{
+				"Authorization": []string{"Bearer " + secretToken},
+				"Origin":        []string{badOrigin},
+			},
+		})
+		if werr == nil {
+			if cerr := wsConn.CloseNow(); cerr != nil {
+				t.Errorf("close unexpected wsConn: %v", cerr)
+			}
+			t.Fatalf("expected WS dial for origin %q to be rejected", badOrigin)
+		}
+		if wsResp != nil && wsResp.StatusCode != http.StatusForbidden {
+			t.Fatalf("origin %q WS status = %d, want 403", badOrigin, wsResp.StatusCode)
+		}
+	}
+
+	// 4. Pre-dedup invalid-HMAC rejection + X-Forgejo-Event: push ignored + local backend even when OffloadBrokerURL != "".
+	tmp := t.TempDir()
+	secFile := filepath.Join(tmp, "webhook.secret")
+	const whSecret = "forgejo-hmac-secret-xyz"
+	if err := os.WriteFile(secFile, []byte(whSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write webhook.secret: %v", err)
+	}
+
+	var gotBackend string
+	reproDone := make(chan struct{}, 1)
+	localStub := &phase0BackendStub{
+		onRun: func(req gate.ExecRequest) {
+			gotBackend = req.Backend
+			select {
+			case reproDone <- struct{}{}:
+			default:
+			}
+		},
+	}
+	_, whTS, _, _, _ := newPhase0TestServer(t, func(opts *Options) {
+		opts.Bundle.Daemon.ForgejoWebhookSecretFile = secFile
+		opts.Bundle.Daemon.ForgejoReproCommand = []string{"/bin/true"}
+		opts.Bundle.Daemon.Execution.OffloadBrokerURL = "http://127.0.0.1:9999"
+		fe, ferr := flow.NewFlowEngine(opts.Store,
+			flow.WithClock(opts.Clock),
+			flow.WithBackend(localStub),
+			flow.WithEventBus(opts.Bus),
+			flow.WithAutoRepair(false),
+		)
+		if ferr != nil {
+			t.Fatalf("NewFlowEngine: %v", ferr)
+		}
+		opts.Backend = localStub
+		opts.Flow = fe
+	})
+	whClient := whTS.Client()
+
+	// 4a. Invalid HMAC with delivery ID "deliv-1" -> 401 and must NOT poison dedup cache.
+	failBody := `{"action":"completed","repository":{"full_name":"org/app"},"workflow_run":{"id":7,"name":"CI","conclusion":"failure","head_sha":"abc123"}}`
+	badHMACReq, err := http.NewRequest(http.MethodPost, whTS.URL+"/api/v1/webhooks/forgejo", strings.NewReader(failBody))
+	if err != nil {
+		t.Fatalf("new bad hmac req: %v", err)
+	}
+	badHMACReq.Header.Set("Content-Type", "application/json")
+	badHMACReq.Header.Set("X-Forgejo-Event", "workflow_run")
+	badHMACReq.Header.Set("X-Forgejo-Delivery", "deliv-1")
+	badHMACReq.Header.Set("X-Forgejo-Signature", "sha256=deadbeef")
+	badHMACResp, err := whClient.Do(badHMACReq)
+	if err != nil {
+		t.Fatalf("do bad hmac req: %v", err)
+	}
+	if cerr := badHMACResp.Body.Close(); cerr != nil {
+		t.Fatalf("close bad hmac resp: %v", cerr)
+	}
+	if badHMACResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("invalid HMAC status = %d, want 401", badHMACResp.StatusCode)
+	}
+
+	// 4b. X-Forgejo-Event: push with valid HMAC is ignored (200 OK, reason=unsupported_event).
+	pushBody := `{"repository":{"full_name":"org/app"}}`
+	pushReq, err := http.NewRequest(http.MethodPost, whTS.URL+"/api/v1/webhooks/forgejo", strings.NewReader(pushBody))
+	if err != nil {
+		t.Fatalf("new push req: %v", err)
+	}
+	pushReq.Header.Set("Content-Type", "application/json")
+	pushReq.Header.Set("X-Forgejo-Event", "push")
+	pushReq.Header.Set("X-Forgejo-Delivery", "deliv-push")
+	pushReq.Header.Set("X-Forgejo-Signature", notify.ComputeHMACSignature([]byte(whSecret), []byte(pushBody)))
+	pushResp, err := whClient.Do(pushReq)
+	if err != nil {
+		t.Fatalf("do push req: %v", err)
+	}
+	var pushOut map[string]any
+	if derr := json.NewDecoder(pushResp.Body).Decode(&pushOut); derr != nil {
+		t.Fatalf("decode push resp: %v", derr)
+	}
+	if cerr := pushResp.Body.Close(); cerr != nil {
+		t.Fatalf("close push resp: %v", cerr)
+	}
+	if pushResp.StatusCode != http.StatusOK || pushOut["status"] != "ignored" || pushOut["reason"] != "unsupported_event" {
+		t.Fatalf("push event resp = status %d %+v, want 200 ignored/unsupported_event", pushResp.StatusCode, pushOut)
+	}
+
+	// 4c. Same delivery ID "deliv-1" with VALID HMAC succeeds (202 Accepted) and executes on backend="local"!
+	goodHMACReq, err := http.NewRequest(http.MethodPost, whTS.URL+"/api/v1/webhooks/forgejo", strings.NewReader(failBody))
+	if err != nil {
+		t.Fatalf("new good hmac req: %v", err)
+	}
+	goodHMACReq.Header.Set("Content-Type", "application/json")
+	goodHMACReq.Header.Set("X-Forgejo-Event", "workflow_run")
+	goodHMACReq.Header.Set("X-Forgejo-Delivery", "deliv-1")
+	goodHMACReq.Header.Set("X-Forgejo-Signature", notify.ComputeHMACSignature([]byte(whSecret), []byte(failBody)))
+	goodHMACResp, err := whClient.Do(goodHMACReq)
+	if err != nil {
+		t.Fatalf("do good hmac req: %v", err)
+	}
+	if cerr := goodHMACResp.Body.Close(); cerr != nil {
+		t.Fatalf("close good hmac resp: %v", cerr)
+	}
+	if goodHMACResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("valid HMAC after rejected delivery status = %d, want 202", goodHMACResp.StatusCode)
+	}
+	select {
+	case <-reproDone:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for Forgejo repro flow execution")
+	}
+	if gotBackend != "local" {
+		t.Fatalf("ForgejoReproCommand backend = %q, want local even when OffloadBrokerURL is set", gotBackend)
+	}
+}
+
+type phase0BackendStub struct {
+	onRun func(req gate.ExecRequest)
+}
+
+func (p *phase0BackendStub) SubmitOrRun(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	if p.onRun != nil {
+		p.onRun(req)
+	}
+	return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed}, nil
+}
+
+func (p *phase0BackendStub) StopSession(context.Context, string) error { return nil }

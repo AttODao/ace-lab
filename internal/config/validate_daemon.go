@@ -1,6 +1,7 @@
 package config
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"net/url"
@@ -10,7 +11,10 @@ import (
 	"github.com/AttODao/ace-lab/internal/glob"
 )
 
-var monogramRE = regexp.MustCompile(`^[A-Z]{2,3}$`)
+var (
+	monogramRE    = regexp.MustCompile(`^[A-Z]{2,3}$`)
+	probeBinaryRE = regexp.MustCompile(`^[a-zA-Z0-9._+-]+$`)
+)
 
 var hardBannedProbeExact = map[string]bool{
 	"sh":            true,
@@ -107,6 +111,25 @@ func IsHardBannedProbeBinary(bin string) bool {
 	return strings.HasPrefix(bin, "python") || strings.HasPrefix(bin, "mkfs")
 }
 
+func validateProbeBinary(bin string) error {
+	if strings.TrimSpace(bin) == "" {
+		return errors.New("binary is empty")
+	}
+	if bin != strings.TrimSpace(bin) {
+		return fmt.Errorf("binary %q must not have leading or trailing whitespace", bin)
+	}
+	if strings.Contains(bin, "/") {
+		return fmt.Errorf("binary %q must be a bare basename without '/'", bin)
+	}
+	if !probeBinaryRE.MatchString(bin) {
+		return fmt.Errorf("binary %q contains invalid characters", bin)
+	}
+	if IsHardBannedProbeBinary(bin) {
+		return fmt.Errorf("binary %q is hard-banned", bin)
+	}
+	return nil
+}
+
 // ValidateDaemonConfig checks all scalar bounds, enums, globs, URLs, probe rules, and project uniqueness.
 func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if cfg.MaxWarmWorkers < 1 {
@@ -117,6 +140,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	}
 	if cfg.GraceSeconds < 1 || cfg.GraceSeconds > 300 {
 		return fmt.Errorf("%w: grace_seconds must be in 1..300, got %d", ErrInvalidConfig, cfg.GraceSeconds)
+	}
+	if cfg.AuthTokenFile != "" && strings.TrimSpace(cfg.AuthTokenFile) == "" {
+		return fmt.Errorf("%w: auth_token_file must not be whitespace-only", ErrInvalidConfig)
 	}
 	for i, origin := range cfg.AllowedOrigins {
 		if err := validateOriginURL(origin); err != nil {
@@ -134,14 +160,8 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	}
 	probeBins := make(map[string]bool, len(cfg.Approvals.AllowProbeCommands))
 	for i, rule := range cfg.Approvals.AllowProbeCommands {
-		if strings.TrimSpace(rule.Binary) == "" {
-			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].binary is empty", ErrInvalidConfig, i)
-		}
-		if strings.Contains(rule.Binary, "/") {
-			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].binary %q must be a bare basename without '/'", ErrInvalidConfig, i, rule.Binary)
-		}
-		if IsHardBannedProbeBinary(rule.Binary) {
-			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].binary %q is hard-banned", ErrInvalidConfig, i, rule.Binary)
+		if err := validateProbeBinary(rule.Binary); err != nil {
+			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].%v", ErrInvalidConfig, i, err)
 		}
 		if probeBins[rule.Binary] {
 			return fmt.Errorf("%w: approvals.allow_probe_commands[%d]: duplicate binary %q", ErrInvalidConfig, i, rule.Binary)
@@ -393,14 +413,22 @@ func validateHTTPURL(raw string) error {
 }
 
 func validateOriginURL(raw string) error {
-	if err := validateHTTPURL(raw); err != nil {
-		return err
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("origin must be non-empty without leading/trailing whitespace, got %q", raw)
+	}
+	if strings.ContainsAny(raw, "*?[]\\#") {
+		return fmt.Errorf("origin must not contain wildcard, backslash, query, or fragment characters, got %q", raw)
 	}
 	u, err := url.Parse(raw)
 	if err != nil {
 		return err
 	}
-	if u.User != nil || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" {
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Hostname() == "" {
+		return fmt.Errorf("must be http:// or https:// origin with host, got %q", raw)
+	}
+	if u.User != nil || u.ForceQuery || u.RawQuery != "" || u.Fragment != "" ||
+		(u.Path != "" && u.Path != "/") || (u.RawPath != "" && u.RawPath != "/") {
 		return fmt.Errorf("origin must not contain userinfo, path, query, or fragment, got %q", raw)
 	}
 	return nil

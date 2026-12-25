@@ -1,14 +1,18 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-exec python3 - "$@" <<'PY'
+exec python3 -c '
 import json
 import os
 import sys
 import urllib.error
 import urllib.request
 
-OLLAMA_URL = os.environ.get("PLAMO_OLLAMA_URL", "http://10.250.0.1:11434/api/generate")
+OLLAMA_URL = (
+    os.environ.get("OLLAMA_URL")
+    or os.environ.get("PLAMO_OLLAMA_URL")
+    or "http://10.250.0.1:11434/api/generate"
+)
 MODEL = os.environ.get("PLAMO_MODEL", "plamo-2-translate:latest")
 TIMEOUT_S = float(os.environ.get("PLAMO_TIMEOUT_S", "14"))
 
@@ -82,4 +86,4 @@ def main() -> int:
 
 if __name__ == "__main__":
     sys.exit(main())
-PY
+' "$@"

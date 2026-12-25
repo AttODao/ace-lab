@@ -198,6 +198,13 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 		})
 		return
 	}
+	if event != "" && event != "workflow_run" && event != "check_run" {
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"status": "ignored",
+			"reason": "unsupported_event",
+		})
+		return
+	}
 
 	var payload struct {
 		Action     string `json:"action"`
@@ -302,7 +309,7 @@ func (forgejoWebhookProvider) VerifyAndHandle(ctx context.Context, s *Server, w 
 	var flowRunID string
 	if s.flow != nil {
 		backend := "local"
-		if strings.TrimSpace(s.cfg.Execution.OffloadBrokerURL) != "" {
+		if len(s.cfg.ForgejoReproCommand) == 0 && strings.TrimSpace(s.cfg.Execution.OffloadBrokerURL) != "" {
 			backend = "offload"
 		}
 		reproNodeID := "repro-" + strings.ToLower(ulid.Make().String())

@@ -70,6 +70,18 @@ func WriteAddDirHooks(runtimeDir, sessionID, hookBin string, hookArgsPrefix []st
 	if strings.TrimSpace(runtimeDir) == "" || strings.TrimSpace(sessionID) == "" {
 		return "", errors.New("acp: runtimeDir and sessionID are required for --add-dir hooks")
 	}
+	safeSID := SanitizeSessionID(sessionID)
+	addDir := filepath.Join(runtimeDir, "add-dirs", safeSID)
+	return writeAddDirHooksInDir(addDir, hookBin, hookArgsPrefix, spec)
+}
+
+func writeAddDirHooksInDir(addDir, hookBin string, hookArgsPrefix []string, spec config.EngineSpec) (string, error) {
+	if !spec.SupportsPreToolUseHook && !spec.SupportsMidTurnSteer {
+		return "", nil
+	}
+	if strings.TrimSpace(addDir) == "" {
+		return "", errors.New("acp: addDir is required for --add-dir hooks")
+	}
 	if strings.TrimSpace(hookBin) == "" {
 		hookBin = "ace-lab"
 	}
@@ -77,8 +89,6 @@ func WriteAddDirHooks(runtimeDir, sessionID, hookBin string, hookArgsPrefix []st
 	if len(prefix) == 0 && filepath.Base(hookBin) != "ace-ctl" {
 		prefix = []string{"ctl"}
 	}
-	safeSID := SanitizeSessionID(sessionID)
-	addDir := filepath.Join(runtimeDir, "add-dirs", safeSID)
 	agentsDir := filepath.Join(addDir, ".agents")
 	if err := os.MkdirAll(agentsDir, 0o700); err != nil {
 		return "", fmt.Errorf("acp: mkdir add-dir .agents: %w", err)

@@ -115,17 +115,17 @@ type Server struct {
 	fixtureMode bool
 	aceBinary   string
 
-	authToken          string
-	authCookieName     string
-	allowedOrigins     map[string]struct{}
-	allowedOriginHosts []string
-	streamBufSize      int
-	streamWriteTimeout time.Duration
-	onReplaySnapshot   func()
-	onStreamSubscribed func()
-	onACPUpdate        func(string, acp.UpdateEvent)
-	onProbeExec        func(argv []string)
-	onError            func(error)
+	authToken             string
+	authCookieName        string
+	allowedOrigins        map[string]struct{}
+	allowedOriginPatterns []string
+	streamBufSize         int
+	streamWriteTimeout    time.Duration
+	onReplaySnapshot      func()
+	onStreamSubscribed    func()
+	onACPUpdate           func(string, acp.UpdateEvent)
+	onProbeExec           func(argv []string)
+	onError               func(error)
 
 	extraRouteGroups []func(*http.ServeMux)
 	webhookProviders map[string]WebhookProvider
@@ -188,7 +188,7 @@ func New(opts Options) (*Server, error) {
 	if len(rawOrigins) == 0 {
 		rawOrigins = opts.Bundle.Daemon.AllowedOrigins
 	}
-	allowedOrigins, allowedOriginHosts := normalizeAllowedOrigins(rawOrigins)
+	allowedOrigins, allowedOriginPatterns := normalizeAllowedOrigins(rawOrigins)
 
 	providers := make(map[string]WebhookProvider, len(opts.WebhookProviders)+1)
 	for name, prov := range opts.WebhookProviders {
@@ -200,46 +200,46 @@ func New(opts Options) (*Server, error) {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
-		bundle:             opts.Bundle,
-		cfg:                opts.Bundle.Daemon,
-		configDir:          opts.ConfigDir,
-		store:              opts.Store,
-		blobs:              opts.Blobs,
-		policy:             opts.Policy,
-		bus:                opts.Bus,
-		outbox:             opts.Outbox,
-		quota:              opts.Quota,
-		mcp:                opts.MCP,
-		acp:                opts.ACP,
-		backend:            opts.Backend,
-		checkpoints:        opts.Checkpoints,
-		flow:               opts.Flow,
-		staticFS:           opts.StaticFS,
-		clock:              opts.Clock,
-		fixtureMode:        opts.FixtureMode,
-		aceBinary:          opts.ACEBinary,
-		authToken:          opts.AuthToken,
-		authCookieName:     cookieName,
-		allowedOrigins:     allowedOrigins,
-		allowedOriginHosts: allowedOriginHosts,
-		streamBufSize:      opts.StreamBufferSize,
-		streamWriteTimeout: opts.StreamWriteTimeout,
-		onReplaySnapshot:   opts.OnReplaySnapshotTaken,
-		onStreamSubscribed: opts.OnStreamSubscribed,
-		onACPUpdate:        opts.OnACPUpdate,
-		onProbeExec:        opts.OnProbeExec,
-		onError:            opts.OnError,
-		extraRouteGroups:   slices.Clone(opts.ExtraRouteGroups),
-		webhookProviders:   providers,
-		stopTokens:         make(map[string]time.Time),
-		ipcTokens:          make(map[string]string),
-		webhookDeliveries:  make(map[string]time.Time),
-		wsClients:          make(map[*websocket.Conn]struct{}),
-		bgCtx:              bgCtx,
-		bgCancel:           bgCancel,
-		mux:                http.NewServeMux(),
-		compatMux:          http.NewServeMux(),
-		ipcMux:             http.NewServeMux(),
+		bundle:                opts.Bundle,
+		cfg:                   opts.Bundle.Daemon,
+		configDir:             opts.ConfigDir,
+		store:                 opts.Store,
+		blobs:                 opts.Blobs,
+		policy:                opts.Policy,
+		bus:                   opts.Bus,
+		outbox:                opts.Outbox,
+		quota:                 opts.Quota,
+		mcp:                   opts.MCP,
+		acp:                   opts.ACP,
+		backend:               opts.Backend,
+		checkpoints:           opts.Checkpoints,
+		flow:                  opts.Flow,
+		staticFS:              opts.StaticFS,
+		clock:                 opts.Clock,
+		fixtureMode:           opts.FixtureMode,
+		aceBinary:             opts.ACEBinary,
+		authToken:             opts.AuthToken,
+		authCookieName:        cookieName,
+		allowedOrigins:        allowedOrigins,
+		allowedOriginPatterns: allowedOriginPatterns,
+		streamBufSize:         opts.StreamBufferSize,
+		streamWriteTimeout:    opts.StreamWriteTimeout,
+		onReplaySnapshot:      opts.OnReplaySnapshotTaken,
+		onStreamSubscribed:    opts.OnStreamSubscribed,
+		onACPUpdate:           opts.OnACPUpdate,
+		onProbeExec:           opts.OnProbeExec,
+		onError:               opts.OnError,
+		extraRouteGroups:      slices.Clone(opts.ExtraRouteGroups),
+		webhookProviders:      providers,
+		stopTokens:            make(map[string]time.Time),
+		ipcTokens:             make(map[string]string),
+		webhookDeliveries:     make(map[string]time.Time),
+		wsClients:             make(map[*websocket.Conn]struct{}),
+		bgCtx:                 bgCtx,
+		bgCancel:              bgCancel,
+		mux:                   http.NewServeMux(),
+		compatMux:             http.NewServeMux(),
+		ipcMux:                http.NewServeMux(),
 	}
 	if _, hasForgejo := s.webhookProviders["forgejo"]; !hasForgejo {
 		s.webhookProviders["forgejo"] = forgejoWebhookProvider{server: s}

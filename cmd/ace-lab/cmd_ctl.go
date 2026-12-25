@@ -119,6 +119,12 @@ func loadAuthTokenFile(path string) (string, error) {
 	if tok == "" {
 		return "", fmt.Errorf("auth token file %s is empty", path)
 	}
+	for i := 0; i < len(tok); i++ {
+		b := tok[i]
+		if b <= 0x20 || b >= 0x7f || b == '"' || b == ',' || b == ';' || b == '\\' {
+			return "", fmt.Errorf("auth token file %s contains invalid RFC 6265 cookie-octet byte 0x%02x", path, b)
+		}
+	}
 	return tok, nil
 }
 
@@ -132,7 +138,14 @@ func flagWasSet(fs *flag.FlagSet, name string) bool {
 	return found
 }
 
-func resolveCtlAuthToken(authTokenFile, configDir string, explicitConfigDir bool) (string, error) {
+func resolveCtlAuthToken(authTokenFile string, explicitAuthToken bool, configDir string, explicitConfigDir bool, pluginDirs []string) (string, error) {
+	if explicitAuthToken {
+		p := strings.TrimSpace(authTokenFile)
+		if p == "" {
+			return "", errors.New("--auth-token-file must not be empty")
+		}
+		return loadAuthTokenFile(p)
+	}
 	if p := strings.TrimSpace(authTokenFile); p != "" {
 		return loadAuthTokenFile(p)
 	}
@@ -140,10 +153,9 @@ func resolveCtlAuthToken(authTokenFile, configDir string, explicitConfigDir bool
 	if dir == "" {
 		return "", nil
 	}
-	cfgPath := filepath.Join(dir, "config.toml")
-	dcfg, err := config.LoadDaemonConfig(cfgPath)
+	dcfg, err := config.ResolveDaemonConfigWithPlugins(dir, pluginDirs)
 	if err != nil {
-		if !explicitConfigDir && errors.Is(err, os.ErrNotExist) {
+		if !explicitConfigDir && len(pluginDirs) == 0 && errors.Is(err, os.ErrNotExist) {
 			return "", nil
 		}
 		return "", err
@@ -159,10 +171,12 @@ func ctlStatus(args []string, stdout io.Writer) error {
 	addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
 	configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory for automatic auth_token_file resolution")
 	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+	var pluginDirs stringSliceFlag
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+	tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
 	if err != nil {
 		return fmt.Errorf("ctl status: %w", err)
 	}
@@ -185,10 +199,12 @@ func ctlFlowCommands() []cliCommand {
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
 				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
 				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+				var pluginDirs stringSliceFlag
+				fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 				if err := fs.Parse(rest); err != nil {
 					return err
 				}
-				tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+				tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
 				if err != nil {
 					return err
 				}
@@ -207,6 +223,8 @@ func ctlFlowCommands() []cliCommand {
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
 				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
 				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+				var pluginDirs stringSliceFlag
+				fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 				specFile := fs.String("file", "", "path to flow run JSON specification")
 				if err := fs.Parse(rest); err != nil {
 					return err
@@ -214,7 +232,7 @@ func ctlFlowCommands() []cliCommand {
 				if strings.TrimSpace(*specFile) == "" {
 					return errors.New("ctl flow run requires --file")
 				}
-				tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+				tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
 				if err != nil {
 					return err
 				}
@@ -246,6 +264,8 @@ func ctlFlowCommands() []cliCommand {
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
 				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
 				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+				var pluginDirs stringSliceFlag
+				fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 				runID := fs.String("run", "", "flow run ID")
 				nodeID := fs.String("node", "", "flow node ID")
 				if err := fs.Parse(rest); err != nil {
@@ -254,7 +274,7 @@ func ctlFlowCommands() []cliCommand {
 				if *runID == "" || *nodeID == "" {
 					return errors.New("ctl flow ack requires --run and --node")
 				}
-				tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+				tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
 				if err != nil {
 					return err
 				}
@@ -273,6 +293,8 @@ func ctlFlowCommands() []cliCommand {
 				addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
 				configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory")
 				authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+				var pluginDirs stringSliceFlag
+				fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 				runID := fs.String("run", "", "flow run ID")
 				nodeID := fs.String("node", "", "flow node ID")
 				action := fs.String("action", "steer", "action: steer|retry|skip|cancel")
@@ -283,7 +305,7 @@ func ctlFlowCommands() []cliCommand {
 				if *runID == "" || *nodeID == "" {
 					return errors.New("ctl flow steer requires --run and --node")
 				}
-				tok, err := resolveCtlAuthToken(*authTokenFile, *configDir, flagWasSet(fs, "config-dir"))
+				tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
 				if err != nil {
 					return err
 				}
@@ -323,8 +345,11 @@ func ctlFTS(args []string, stdout io.Writer) (retErr error) {
 	if err := fs.Parse(args[1:]); err != nil {
 		return err
 	}
-	if strings.TrimSpace(*authTokenFile) != "" {
-		if _, err := loadAuthTokenFile(*authTokenFile); err != nil {
+	if flagWasSet(fs, "auth-token-file") {
+		if strings.TrimSpace(*authTokenFile) == "" {
+			return errors.New("ctl fts rebuild: --auth-token-file must not be empty")
+		}
+		if _, err := loadAuthTokenFile(strings.TrimSpace(*authTokenFile)); err != nil {
 			return fmt.Errorf("ctl fts rebuild: %w", err)
 		}
 	}
@@ -364,6 +389,8 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 	configDir := fs.String("config-dir", "", "optional config directory")
 	dataDir := fs.String("data-dir", "", "optional data directory (offline mode)")
 	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+	var pluginDirs stringSliceFlag
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -373,7 +400,7 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 		if cfgDir == "" {
 			cfgDir = defaultConfigDir()
 		}
-		tok, err := resolveCtlAuthToken(*authTokenFile, cfgDir, explicitCfg)
+		tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), cfgDir, explicitCfg, pluginDirs)
 		if err != nil {
 			return fmt.Errorf("ctl gc: %w", err)
 		}

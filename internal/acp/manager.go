@@ -223,13 +223,12 @@ type WorkerManager struct {
 	onReap          func(reaped int)
 	onReaperArmed   func()
 
-	mu              sync.Mutex
-	shuttingDown    bool
-	sessions        map[string]*managedSession
-	driverPins      map[EngineDriver]int
-	deferredCleanup map[EngineDriver][]detachedSession
-	forkCount       atomic.Int64
-	newCount        atomic.Int64
+	mu           sync.Mutex
+	shuttingDown bool
+	sessions     map[string]*managedSession
+	driverPins   map[EngineDriver]int
+	forkCount    atomic.Int64
+	newCount     atomic.Int64
 }
 
 // NewWorkerManager constructs a WorkerManager.
@@ -245,7 +244,6 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 		sigtermGrace:    DefaultSIGTERMGrace,
 		sessions:        make(map[string]*managedSession),
 		driverPins:      make(map[EngineDriver]int),
-		deferredCleanup: make(map[EngineDriver][]detachedSession),
 	}
 	for _, opt := range opts {
 		if opt != nil {

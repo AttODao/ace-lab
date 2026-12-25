@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
+	"slices"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/notify"
@@ -155,13 +157,14 @@ func (e *FlowEngine) CancelRun(ctx context.Context, runID string) error {
 	if err != nil {
 		return err
 	}
-	if rv.Status == "completed" {
-		return fmt.Errorf("%w: cannot cancel completed run %s", ErrInvalidNodeState, runID)
-	}
 
 	e.mu.Lock()
 	ar := e.activeRuns[runID]
 	e.mu.Unlock()
+
+	if rv.Status == "completed" && ar == nil {
+		return fmt.Errorf("%w: cannot cancel completed run %s", ErrInvalidNodeState, runID)
+	}
 
 	if ar != nil {
 		ar.canceled.Store(true)
@@ -329,6 +332,12 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 		if spec.ResourceLock == "" && target.ResourceLock != "" {
 			spec.ResourceLock = target.ResourceLock
 		}
+		if len(spec.Argv) == 0 && len(target.Argv) > 0 {
+			spec.Argv = slices.Clone(target.Argv)
+		}
+		if len(spec.Env) == 0 && len(target.Env) > 0 {
+			spec.Env = maps.Clone(target.Env)
+		}
 	}
 	ar.mu.Lock()
 	ar.nodes[nodeID] = spec
@@ -354,6 +363,12 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 		return NodeView{}, fmt.Errorf("%w: node %s is no longer retryable", ErrInvalidNodeState, nodeID)
 	}
 
+	if _, uerr := e.store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'running', finished_at = NULL WHERE id = ?;`, runID,
+	); uerr != nil {
+		return NodeView{}, fmt.Errorf("flow: mark run %s running for retry: %w", runID, uerr)
+	}
+
 	st, execErr := e.executeNode(nodeCtx, ar, runID, spec)
 	if st == "done" {
 		doneUnix := e.clock.Now().Unix()
@@ -368,11 +383,47 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 			return NodeView{}, rerr
 		}
 	}
+
+	if ferr := e.finalizeRunAfterRetry(context.Background(), runID, ar.canceled.Load()); ferr != nil {
+		return NodeView{}, errors.Join(execErr, ferr)
+	}
+
 	updated, gerr := e.checkNodeExists(context.Background(), runID, nodeID)
 	if gerr != nil {
 		return NodeView{}, gerr
 	}
 	return updated, execErr
+}
+
+func (e *FlowEngine) finalizeRunAfterRetry(ctx context.Context, runID string, canceled bool) error {
+	nowUnix := e.clock.Now().Unix()
+	finalStatus := "completed"
+	if canceled {
+		finalStatus = "cancelled"
+	} else {
+		rv, err := e.GetRun(ctx, runID)
+		if err != nil {
+			return err
+		}
+		for _, nv := range rv.Nodes {
+			if nv.Status != "done" && nv.Status != "skipped" {
+				finalStatus = "failed"
+				break
+			}
+		}
+	}
+	if _, err := e.store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = ?, finished_at = ? WHERE id = ?;`,
+		finalStatus, nowUnix, runID,
+	); err != nil {
+		return fmt.Errorf("flow: finalize run %s after retry: %w", runID, err)
+	}
+	if finalStatus == "completed" {
+		if err := e.autoDismissRunNodes(ctx, runID, nowUnix); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // AckNode marks a failed/infra_error/skipped node as "acked" and resolves its outbox notification.

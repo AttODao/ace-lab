@@ -45,7 +45,10 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	applyDaemonDirOverrides(&bundle.Daemon, *dataDirOverride, *runtimeDirOverride, *listenOverride, *compatOverride)
-	if strings.TrimSpace(*authTokenFileOverride) != "" {
+	if flagWasSet(fs, "auth-token-file") {
+		if strings.TrimSpace(*authTokenFileOverride) == "" {
+			return errors.New("daemon: --auth-token-file must not be empty")
+		}
 		bundle.Daemon.AuthTokenFile = strings.TrimSpace(*authTokenFileOverride)
 	}
 	var authToken string
@@ -418,10 +421,11 @@ func pruneDaemonCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.Ch
 		return
 	}
 	rows, err := store.Reader().QueryContext(ctx, `
-		SELECT DISTINCT c.session_id, s.worktree_path
+		SELECT DISTINCT c.session_id, COALESCE(s.worktree_path, ''), COALESCE(p.root_path, '')
 		FROM checkpoints c
 		JOIN sessions s ON s.id = c.session_id
-		WHERE s.worktree_path != '';`,
+		LEFT JOIN projects p ON p.id = s.primary_project_id
+		WHERE s.worktree_path != '' OR p.root_path != '';`,
 	)
 	if err != nil {
 		if !errors.Is(err, context.Canceled) {
@@ -432,13 +436,14 @@ func pruneDaemonCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.Ch
 		return
 	}
 	type target struct {
-		sessionID string
-		worktree  string
+		sessionID   string
+		worktree    string
+		projectRoot string
 	}
 	var targets []target
 	for rows.Next() {
 		var t target
-		if serr := rows.Scan(&t.sessionID, &t.worktree); serr != nil {
+		if serr := rows.Scan(&t.sessionID, &t.worktree, &t.projectRoot); serr != nil {
 			cerr := rows.Close()
 			if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc scan: %v\n", errors.Join(serr, cerr)); werr != nil {
 				return
@@ -461,10 +466,21 @@ func pruneDaemonCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.Ch
 		return
 	}
 	for _, t := range targets {
-		if _, stErr := os.Stat(filepath.Join(t.worktree, ".git")); stErr != nil {
+		repoPath := ""
+		if t.worktree != "" {
+			if _, stErr := os.Stat(filepath.Join(t.worktree, ".git")); stErr == nil {
+				repoPath = t.worktree
+			}
+		}
+		if repoPath == "" && t.projectRoot != "" {
+			if _, stErr := os.Stat(filepath.Join(t.projectRoot, ".git")); stErr == nil {
+				repoPath = t.projectRoot
+			}
+		}
+		if repoPath == "" {
 			continue
 		}
-		if _, gerr := cpMgr.GCRefs(ctx, t.worktree, t.sessionID); gerr != nil && !errors.Is(gerr, context.Canceled) {
+		if _, gerr := cpMgr.GCRefs(ctx, repoPath, t.sessionID); gerr != nil && !errors.Is(gerr, context.Canceled) {
 			if _, werr := fmt.Fprintf(stderr, "periodic checkpoint gc %s: %v\n", t.sessionID, gerr); werr != nil {
 				return
 			}

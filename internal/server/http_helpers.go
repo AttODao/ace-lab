@@ -22,55 +22,68 @@ import (
 	"github.com/AttODao/ace-lab/internal/policy"
 )
 
+func normalizeOrigin(raw string) (string, string, bool) {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return "", "", false
+	}
+	if strings.ContainsAny(raw, "*?[]\\#") {
+		return "", "", false
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return "", "", false
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if (scheme != "http" && scheme != "https") || u.Hostname() == "" || u.User != nil ||
+		u.ForceQuery || u.RawQuery != "" || u.Fragment != "" ||
+		(u.Path != "" && u.Path != "/") || (u.RawPath != "" && u.RawPath != "/") {
+		return "", "", false
+	}
+	host := strings.ToLower(u.Host)
+	return scheme + "://" + host, host, true
+}
+
 func normalizeAllowedOrigins(origins []string) (map[string]struct{}, []string) {
 	if len(origins) == 0 {
 		return nil, nil
 	}
 	allowed := make(map[string]struct{}, len(origins))
-	seenHosts := make(map[string]struct{}, len(origins))
-	hosts := make([]string, 0, len(origins))
+	patterns := make([]string, 0, len(origins))
 	for _, raw := range origins {
-		trimmed := strings.TrimSpace(raw)
-		if trimmed == "" {
+		key, _, ok := normalizeOrigin(raw)
+		if !ok {
 			continue
 		}
-		u, err := url.Parse(trimmed)
-		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
-			continue
-		}
-		key := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
-		allowed[key] = struct{}{}
-		h := strings.ToLower(u.Host)
-		if _, exists := seenHosts[h]; !exists {
-			seenHosts[h] = struct{}{}
-			hosts = append(hosts, h)
+		if _, exists := allowed[key]; !exists {
+			allowed[key] = struct{}{}
+			patterns = append(patterns, key)
 		}
 	}
-	return allowed, hosts
+	return allowed, patterns
 }
 
 func (s *Server) isConfiguredAllowedOrigin(origin string) bool {
 	if len(s.allowedOrigins) == 0 {
 		return false
 	}
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+	key, _, ok := normalizeOrigin(origin)
+	if !ok {
 		return false
 	}
-	key := strings.ToLower(u.Scheme) + "://" + strings.ToLower(u.Host)
-	_, ok := s.allowedOrigins[key]
-	return ok
+	_, allowed := s.allowedOrigins[key]
+	return allowed
 }
 
 func (s *Server) isAllowedOrigin(origin, reqHost string) bool {
-	u, err := url.Parse(origin)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.Path != "" || u.RawPath != "" || u.RawQuery != "" || u.Fragment != "" || u.User != nil {
+	key, host, ok := normalizeOrigin(origin)
+	if !ok {
 		return false
 	}
-	if strings.EqualFold(u.Host, reqHost) {
+	if strings.EqualFold(host, reqHost) {
 		return true
 	}
-	return s.isConfiguredAllowedOrigin(origin)
+	_, allowed := s.allowedOrigins[key]
+	return allowed
 }
 
 func isAuthBootstrapRequest(r *http.Request) bool {

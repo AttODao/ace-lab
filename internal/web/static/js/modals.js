@@ -9,6 +9,7 @@
   } = AceLab;
 
   function closeModal() {
+    if (state.authRequired && state.modalKind === 'auth') return;
     state.modalLoadSeq++;
     state.modalKind = null;
     state.stopAllToken = null;

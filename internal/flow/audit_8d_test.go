@@ -32,6 +32,8 @@ func (c *customWTExecutor) Stop(context.Context, string, flow.NodeView) error { 
 type recordingExecBackend struct {
 	mu       sync.Mutex
 	seenWT   string
+	seenArgv []string
+	seenEnv  map[string]string
 	blockCh  chan struct{}
 	started  chan struct{}
 	failOnce bool
@@ -40,6 +42,15 @@ type recordingExecBackend struct {
 func (b *recordingExecBackend) SubmitOrRun(ctx context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
 	b.mu.Lock()
 	b.seenWT = req.WorktreePath
+	b.seenArgv = append([]string(nil), req.Argv...)
+	if len(req.Env) > 0 {
+		b.seenEnv = make(map[string]string, len(req.Env))
+		for k, v := range req.Env {
+			b.seenEnv[k] = v
+		}
+	} else {
+		b.seenEnv = nil
+	}
 	fail := b.failOnce
 	b.failOnce = false
 	started := b.started
@@ -191,5 +202,123 @@ func TestAudit8DFlowCustomAncestorWorktreeRetryCASAndRepairStop(t *testing.T) {
 	}
 	if !foundRepair {
 		t.Fatalf("expected execNodeExecutor.Stop to stop repair session %q, got %v", wantRepairSID, stopped)
+	}
+}
+
+func TestAudit8DCancelRunDuringRetryOnCompletedRunAndRestartArgvEnv(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	// 1. CancelRun during an in-flight RetryNode on a "skipped" node in a previously "completed" run.
+	be := &recordingExecBackend{}
+	eng, err := flow.NewFlowEngine(store, flow.WithBackend(be))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+	rv, err := eng.CreateRun(ctx, flow.RunSpec{
+		Title: "Completed Run Retry Cancel",
+		Nodes: []flow.NodeSpec{
+			{ID: "n-a", Kind: flow.NodeKindExec, Title: "A", PromptSpec: "echo a"},
+			{ID: "n-b", Kind: flow.NodeKindExec, Title: "B", PromptSpec: "echo b", DependsOn: []string{"n-a"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if err := eng.SkipNode(ctx, rv.ID, "n-b"); err != nil {
+		t.Fatalf("SkipNode(n-b): %v", err)
+	}
+	doneRV, err := eng.ExecuteRun(ctx, rv.ID)
+	if err != nil {
+		t.Fatalf("ExecuteRun: %v", err)
+	}
+	if doneRV.Status != "completed" {
+		t.Fatalf("run status = %q, want completed", doneRV.Status)
+	}
+
+	be.mu.Lock()
+	be.started = make(chan struct{}, 1)
+	be.blockCh = make(chan struct{})
+	be.mu.Unlock()
+
+	retryDone := make(chan error, 1)
+	go func() {
+		_, rerr := eng.RetryNode(context.Background(), rv.ID, "n-b")
+		retryDone <- rerr
+	}()
+	<-be.started
+
+	if err := eng.CancelRun(ctx, rv.ID); err != nil {
+		t.Fatalf("CancelRun during in-flight RetryNode on completed run: %v", err)
+	}
+	if rerr := <-retryDone; rerr == nil {
+		t.Fatal("expected canceled error from RetryNode after CancelRun")
+	}
+	finalRV, err := eng.GetRun(ctx, rv.ID)
+	if err != nil {
+		t.Fatalf("GetRun after CancelRun: %v", err)
+	}
+	if finalRV.Status != "cancelled" {
+		t.Fatalf("final run status = %q, want cancelled", finalRV.Status)
+	}
+
+	// 2. Persisted argv_json & env_json in flow_node_meta survive FlowEngine restart on RetryNode.
+	beFail := &recordingExecBackend{failOnce: true}
+	engA, err := flow.NewFlowEngine(store, flow.WithBackend(beFail))
+	if err != nil {
+		t.Fatalf("NewFlowEngine A: %v", err)
+	}
+	rvPersist, err := engA.CreateRun(ctx, flow.RunSpec{
+		Title: "Persist Argv Env",
+		Nodes: []flow.NodeSpec{
+			{
+				ID:         "n-repro",
+				Kind:       flow.NodeKindExec,
+				Backend:    "local",
+				Title:      "Repro",
+				PromptSpec: "fallback-shell-cmd",
+				Argv:       []string{"/usr/bin/env", "repro-arg"},
+				Env:        map[string]string{"ACE_FORGEJO_REPO": "org/repo", "ACE_FORGEJO_RUN_ID": "42"},
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun persist: %v", err)
+	}
+	if _, err := engA.ExecuteRun(ctx, rvPersist.ID); err == nil {
+		t.Fatal("expected initial run to fail")
+	}
+
+	// Simulate daemon restart with a brand new FlowEngine (empty in-memory nodeMeta).
+	beRestart := &recordingExecBackend{}
+	engB, err := flow.NewFlowEngine(store, flow.WithBackend(beRestart))
+	if err != nil {
+		t.Fatalf("NewFlowEngine B: %v", err)
+	}
+	nv, err := engB.RetryNode(ctx, rvPersist.ID, "n-repro")
+	if err != nil {
+		t.Fatalf("RetryNode after restart: %v", err)
+	}
+	if nv.Status != "done" {
+		t.Fatalf("retried node status = %q, want done", nv.Status)
+	}
+	beRestart.mu.Lock()
+	gotArgv := append([]string(nil), beRestart.seenArgv...)
+	gotEnv := beRestart.seenEnv
+	beRestart.mu.Unlock()
+	if len(gotArgv) != 2 || gotArgv[0] != "/usr/bin/env" || gotArgv[1] != "repro-arg" {
+		t.Fatalf("restarted RetryNode Argv = %v, want [/usr/bin/env repro-arg]", gotArgv)
+	}
+	if gotEnv["ACE_FORGEJO_REPO"] != "org/repo" || gotEnv["ACE_FORGEJO_RUN_ID"] != "42" {
+		t.Fatalf("restarted RetryNode Env = %v, want ACE_FORGEJO_REPO & ACE_FORGEJO_RUN_ID preserved", gotEnv)
 	}
 }

@@ -458,8 +458,11 @@ func loadAndMergePlugins(
 			daemon.ScheduledJobs = append(daemon.ScheduledJobs, j)
 		}
 
-		// Merge probe allowlist rules (reject duplicate binary across core/plugins).
+		// Merge probe allowlist rules (validate and reject duplicate binary across core/plugins).
 		for _, rule := range m.AllowProbeCommands {
+			if err := validateProbeBinary(rule.Binary); err != nil {
+				return nil, false, fmt.Errorf("%w: plugin %q allow_probe_commands: %v", ErrInvalidConfig, m.ID, err)
+			}
 			if probeBins[rule.Binary] {
 				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate allow_probe_commands binary %q", ErrInvalidConfig, m.ID, rule.Binary)
 			}
@@ -611,4 +614,24 @@ func loadAndMergePlugins(
 	}
 
 	return loaded, pluginDefinedGroupMap, nil
+}
+
+// ResolveDaemonConfigWithPlugins loads <configDir>/config.toml and merges any discovered
+// plugin overrides (from <configDir>/plugins, daemon.plugins_dirs, and extraPluginDirs)
+// without requiring engines.toml or routing.toml.
+func ResolveDaemonConfigWithPlugins(configDir string, extraPluginDirs []string) (DaemonConfig, error) {
+	dcfg, err := LoadDaemonConfig(filepath.Join(configDir, "config.toml"))
+	if err != nil {
+		return DaemonConfig{}, err
+	}
+	var engines EnginesConfig
+	var routing RoutingConfig
+	var rawProfiles []RawModelBehaviorProfile
+	if _, _, err := loadAndMergePlugins(configDir, &dcfg, &engines, &routing, &rawProfiles, extraPluginDirs); err != nil {
+		return DaemonConfig{}, err
+	}
+	if err := ValidateDaemonConfig(&dcfg); err != nil {
+		return DaemonConfig{}, err
+	}
+	return dcfg, nil
 }

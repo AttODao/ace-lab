@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/oklog/ulid/v2"
 )
 
 // LeaderLock holds the exclusive non-blocking flock on <runtimeDir>/leader.lock.
@@ -94,26 +95,46 @@ type EngineDriver interface {
 type DriverFactory func(ctx context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error)
 
 type acpStdioDriver struct {
-	cfg    SessionConfig
-	worker *Worker
-	caps   AgentCapabilities
+	cfg       SessionConfig
+	worker    *Worker
+	caps      AgentCapabilities
+	driverDir string
 }
 
 func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
 	args := append([]string(nil), cfg.EngineSpec.Args...)
-	addDir, herr := WriteAddDirHooks(cfg.RuntimeDir, cfg.SessionID, cfg.HookBinary, cfg.HookArgsPrefix, cfg.EngineSpec)
+	var driverDir string
+	if strings.TrimSpace(cfg.RuntimeDir) != "" {
+		driverDir = filepath.Join(cfg.RuntimeDir, "drivers", ulid.Make().String())
+		if err := os.MkdirAll(driverDir, 0o700); err != nil {
+			return nil, fmt.Errorf("acp: mkdir driver runtime dir: %w", err)
+		}
+	}
+	cleanupDriverDir := func() error {
+		if driverDir == "" {
+			return nil
+		}
+		if err := os.RemoveAll(driverDir); err != nil {
+			return fmt.Errorf("acp: remove driver runtime dir %s: %w", driverDir, err)
+		}
+		return nil
+	}
+
+	addDir, herr := writeAddDirHooksInDir(driverDir, cfg.HookBinary, cfg.HookArgsPrefix, cfg.EngineSpec)
 	if herr != nil {
-		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, "")
-		return nil, errors.Join(herr, cerr)
+		return nil, errors.Join(herr, cleanupDriverDir())
 	}
 	if addDir != "" {
 		args = append(args, "--add-dir", addDir)
 	}
 
-	pt, perr := RenderPassthrough(cfg.EngineSpec, cfg.Profile, cfg.RuntimeDir, cfg.SessionID)
+	defaultPTPath := ""
+	if driverDir != "" {
+		defaultPTPath = filepath.Join(driverDir, "passthrough.json")
+	}
+	pt, perr := renderPassthroughWithDefaultPath(cfg.EngineSpec, cfg.Profile, defaultPTPath)
 	if perr != nil {
-		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, "")
-		return nil, errors.Join(perr, cerr)
+		return nil, errors.Join(perr, cleanupDriverDir())
 	}
 
 	env := make([]EnvPair, 0, len(cfg.EngineSpec.Env)+len(pt.Env)+len(cfg.ExtraEnv)+4)
@@ -136,28 +157,34 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 		Callbacks:       cfg.Callbacks,
 	})
 	if serr != nil {
-		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, "")
-		return nil, errors.Join(serr, cerr)
+		return nil, errors.Join(serr, cleanupDriverDir())
 	}
 
 	caps, ierr := w.Initialize(ctx)
 	if ierr != nil {
 		w.KillWorkerGroup()
-		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, "")
-		return nil, errors.Join(ierr, cerr)
+		return nil, errors.Join(ierr, cleanupDriverDir())
 	}
 
 	return &acpStdioDriver{
-		cfg:    cfg,
-		worker: w,
-		caps:   caps,
+		cfg:       cfg,
+		worker:    w,
+		caps:      caps,
+		driverDir: driverDir,
 	}, nil
 }
 
 func (d *acpStdioDriver) PID() int            { return d.worker.PID() }
 func (d *acpStdioDriver) LastUsed() time.Time { return d.worker.LastUsed() }
 func (d *acpStdioDriver) Touch()              { d.worker.Touch() }
-func (d *acpStdioDriver) Close()              { d.worker.KillWorkerGroup() }
+func (d *acpStdioDriver) Close() {
+	d.worker.KillWorkerGroup()
+	if d.driverDir != "" {
+		if err := os.RemoveAll(d.driverDir); err != nil {
+			return
+		}
+	}
+}
 
 func (d *acpStdioDriver) includeSystemPromptAppend() bool {
 	return d.cfg.EngineSpec.SupportsSystemPromptAppend || d.caps.SystemPromptAppend

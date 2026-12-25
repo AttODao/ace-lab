@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -169,31 +170,43 @@ func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (Exe
 	}
 }
 
-// StopSession stops active/queued jobs across Local, Offload, and all registered Extra backends.
+func dedupeBackends(in []ExecutionBackend) []ExecutionBackend {
+	out := make([]ExecutionBackend, 0, len(in))
+	seen := make(map[any]struct{}, len(in))
+	for _, b := range in {
+		if b == nil {
+			continue
+		}
+		if reflect.TypeOf(b).Comparable() {
+			if _, ok := seen[b]; ok {
+				continue
+			}
+			seen[b] = struct{}{}
+		}
+		out = append(out, b)
+	}
+	return out
+}
+
+// StopSession stops active/queued jobs across unique Local, Offload, and registered Extra backends.
 func (r *ExecutionRouter) StopSession(ctx context.Context, sessionID string) error {
 	r.mu.RLock()
-	local := r.Local
-	offload := r.Offload
-	extras := make([]ExecutionBackend, 0, len(r.Extra))
+	candidates := make([]ExecutionBackend, 0, 2+len(r.Extra))
+	if r.Local != nil {
+		candidates = append(candidates, r.Local)
+	}
+	if r.Offload != nil {
+		candidates = append(candidates, r.Offload)
+	}
 	for _, b := range r.Extra {
 		if b != nil {
-			extras = append(extras, b)
+			candidates = append(candidates, b)
 		}
 	}
 	r.mu.RUnlock()
 
 	var errs []error
-	if local != nil {
-		if err := local.StopSession(ctx, sessionID); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if offload != nil {
-		if err := offload.StopSession(ctx, sessionID); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	for _, b := range extras {
+	for _, b := range dedupeBackends(candidates) {
 		if err := b.StopSession(ctx, sessionID); err != nil {
 			errs = append(errs, err)
 		}
@@ -201,7 +214,7 @@ func (r *ExecutionRouter) StopSession(ctx context.Context, sessionID string) err
 	return errors.Join(errs...)
 }
 
-// Shutdown forwards Shutdown(ctx) to Local, Offload, and all Extra backends that implement it.
+// Shutdown forwards Shutdown(ctx) to unique Local, Offload, and Extra backends that implement it.
 func (r *ExecutionRouter) Shutdown(ctx context.Context) error {
 	if r == nil {
 		return nil
@@ -225,7 +238,7 @@ func (r *ExecutionRouter) Shutdown(ctx context.Context) error {
 	r.mu.RUnlock()
 
 	var errs []error
-	for _, b := range candidates {
+	for _, b := range dedupeBackends(candidates) {
 		if sb, ok := b.(shutdownBackend); ok {
 			if err := sb.Shutdown(ctx); err != nil {
 				errs = append(errs, err)
