@@ -399,6 +399,7 @@ type activeRun struct {
 	nodeCancels map[string]context.CancelFunc
 	nodeDone    map[string]chan struct{}
 	stopped     map[string]bool
+	skipped     map[string]bool
 	nodeWT      map[string]string
 	edges       []EdgeSpec
 }
@@ -473,7 +474,7 @@ func (e *FlowEngine) resourceLockChan(name string) chan struct{} {
 
 // CreateRun validates the DAG via Kahn's algorithm and persists flow_runs, flow_nodes,
 // flow_edges, and flow_node_meta.
-func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (RunView, error) {
+func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, retErr error) {
 	waves, totalWaves, _, edges, err := ComputeTopologicalWaves(spec.Nodes, spec.Edges)
 	if err != nil {
 		return RunView{}, err
@@ -504,7 +505,7 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (RunView, erro
 	defer func() {
 		if !committed {
 			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
-				return
+				retErr = errors.Join(retErr, fmt.Errorf("flow: rollback CreateRun tx: %w", rerr))
 			}
 		}
 	}()
@@ -585,7 +586,9 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (RunView, erro
 	return e.GetRun(ctx, runID)
 }
 
-// GetRun retrieves a flow run with all nodes (ordered by wave_index, completed_order, id) and edges.
+// GetRun retrieves a flow run with all nodes ordered in 2 zones
+// (completed_order IS NOT NULL ordered by completed_order ASC, then completed_order IS NULL
+// ordered by wave_index ASC, id ASC) and edges.
 func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) {
 	var rv RunView
 	var finished sql.NullInt64
@@ -612,7 +615,10 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 		FROM flow_nodes n
 		LEFT JOIN flow_node_meta m ON m.run_id = n.run_id AND m.node_id = n.id
 		WHERE n.run_id = ?
-		ORDER BY n.wave_index ASC, COALESCE(n.completed_order, 9223372036854775807) ASC, n.id ASC;`,
+		ORDER BY CASE WHEN n.completed_order IS NULL THEN 1 ELSE 0 END ASC,
+		         n.completed_order ASC,
+		         n.wave_index ASC,
+		         n.id ASC;`,
 		runID,
 	)
 	if err != nil {
@@ -846,6 +852,7 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 		nodeCancels: make(map[string]context.CancelFunc),
 		nodeDone:    make(map[string]chan struct{}),
 		stopped:     make(map[string]bool),
+		skipped:     make(map[string]bool),
 		nodeWT:      make(map[string]string),
 		edges:       append([]EdgeSpec(nil), rv.Edges...),
 	}
@@ -938,62 +945,105 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 		}
 	}
 
-	launch := func(nodeID string) {
-		ar.mu.Lock()
-		isStopped := ar.stopped[nodeID]
-		spec := ar.nodes[nodeID]
-		ar.mu.Unlock()
-		if isStopped || statusOf[nodeID] == "canceled" || statusOf[nodeID] == "skipped" || statusOf[nodeID] == "done" {
-			return
-		}
-		if int64(waveOf[nodeID]) > maxWave.Load() {
-			if _, err := e.store.Writer().ExecContext(context.Background(),
-				`UPDATE flow_runs SET current_wave = ? WHERE id = ?;`, waveOf[nodeID], runID,
-			); err != nil {
-				anyFailed = true
-				if firstErr == nil {
-					firstErr = fmt.Errorf("flow: update current_wave: %w", err)
-				}
-				return
+	launchOrPropagate := func(seeds ...string) {
+		queue := append([]string(nil), seeds...)
+		for len(queue) > 0 {
+			nodeID := queue[0]
+			queue = queue[1:]
+			rem, ok := remainingDeps[nodeID]
+			if !ok || rem != 0 {
+				continue
 			}
-			maxWave.Store(int64(waveOf[nodeID]))
-		}
-		nodeCtx, nodeCancel := context.WithCancel(runCtx)
-		ndone := make(chan struct{})
-		ar.mu.Lock()
-		if ar.stopped[nodeID] {
+			ar.mu.Lock()
+			isStopped := ar.stopped[nodeID]
+			isSkipped := ar.skipped[nodeID]
+			spec := ar.nodes[nodeID]
 			ar.mu.Unlock()
-			nodeCancel()
-			close(ndone)
-			return
-		}
-		ar.nodeCancels[nodeID] = nodeCancel
-		ar.nodeDone[nodeID] = ndone
-		ar.mu.Unlock()
 
-		inFlight++
-		go func() {
-			defer func() {
-				nodeCancel()
-				ar.mu.Lock()
-				delete(ar.nodeCancels, nodeID)
-				delete(ar.nodeDone, nodeID)
+			st := statusOf[nodeID]
+			if preSatisfied[nodeID] || st == "done" || st == "skipped" || isSkipped {
+				if isSkipped && st != "done" && st != "skipped" {
+					if serr := e.ensureNodeSkippedDB(context.Background(), runID, nodeID); serr != nil {
+						anyFailed = true
+						if firstErr == nil {
+							firstErr = serr
+						}
+						return
+					}
+					statusOf[nodeID] = "skipped"
+				}
+				delete(remainingDeps, nodeID)
+				for _, nxt := range dependents[nodeID] {
+					remainingDeps[nxt]--
+					if remainingDeps[nxt] == 0 && runCtx.Err() == nil && !ar.canceled.Load() {
+						queue = append(queue, nxt)
+					}
+				}
+				continue
+			}
+			if isStopped || st == "canceled" || runCtx.Err() != nil || ar.canceled.Load() {
+				continue
+			}
+			if int64(waveOf[nodeID]) > maxWave.Load() {
+				if _, err := e.store.Writer().ExecContext(context.Background(),
+					`UPDATE flow_runs SET current_wave = ? WHERE id = ?;`, waveOf[nodeID], runID,
+				); err != nil {
+					anyFailed = true
+					if firstErr == nil {
+						firstErr = fmt.Errorf("flow: update current_wave: %w", err)
+					}
+					return
+				}
+				maxWave.Store(int64(waveOf[nodeID]))
+			}
+			nodeCtx, nodeCancel := context.WithCancel(runCtx)
+			ndone := make(chan struct{})
+			ar.mu.Lock()
+			if ar.skipped[nodeID] {
 				ar.mu.Unlock()
+				nodeCancel()
 				close(ndone)
-			}()
-			st, nerr := e.executeNode(nodeCtx, ar, runID, spec)
-			doneCh <- nodeDone{id: nodeID, status: st, err: nerr}
-		}()
+				queue = append(queue, nodeID)
+				continue
+			}
+			if ar.stopped[nodeID] {
+				ar.mu.Unlock()
+				nodeCancel()
+				close(ndone)
+				continue
+			}
+			ar.nodeCancels[nodeID] = nodeCancel
+			ar.nodeDone[nodeID] = ndone
+			ar.mu.Unlock()
+
+			inFlight++
+			go func(id string, s NodeSpec, nctx context.Context, ncancel context.CancelFunc, nd chan struct{}) {
+				defer func() {
+					ncancel()
+					ar.mu.Lock()
+					delete(ar.nodeCancels, id)
+					delete(ar.nodeDone, id)
+					ar.mu.Unlock()
+					close(nd)
+				}()
+				resStatus, nerr := e.executeNode(nctx, ar, runID, s)
+				doneCh <- nodeDone{id: id, status: resStatus, err: nerr}
+			}(nodeID, spec, nodeCtx, nodeCancel, ndone)
+		}
 	}
 
+	var initialReady []string
 	schedMu.Lock()
 	for _, nv := range rv.Nodes {
 		if preSatisfied[nv.ID] {
 			continue
 		}
 		if rem, ok := remainingDeps[nv.ID]; ok && rem == 0 {
-			launch(nv.ID)
+			initialReady = append(initialReady, nv.ID)
 		}
+	}
+	if len(initialReady) > 0 {
+		launchOrPropagate(initialReady...)
 	}
 	schedMu.Unlock()
 
@@ -1001,14 +1051,32 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 		res := <-doneCh
 		schedMu.Lock()
 		inFlight--
+		ar.mu.Lock()
+		isSkipped := ar.skipped[res.id]
+		ar.mu.Unlock()
+		if res.status != "done" && isSkipped {
+			if serr := e.ensureNodeSkippedDB(context.Background(), runID, res.id); serr != nil {
+				anyFailed = true
+				if firstErr == nil {
+					firstErr = serr
+				}
+				schedMu.Unlock()
+				continue
+			}
+			res.status = "skipped"
+		}
 		statusOf[res.id] = res.status
 		if res.status == "done" || res.status == "skipped" {
 			delete(remainingDeps, res.id)
+			var ready []string
 			for _, nxt := range dependents[res.id] {
 				remainingDeps[nxt]--
 				if remainingDeps[nxt] == 0 && runCtx.Err() == nil && !ar.canceled.Load() {
-					launch(nxt)
+					ready = append(ready, nxt)
 				}
+			}
+			if len(ready) > 0 {
+				launchOrPropagate(ready...)
 			}
 		} else {
 			anyFailed = true
@@ -1020,10 +1088,11 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 	}
 
 	// Ensure unsatisfied nodes (e.g. previously failed/canceled blocking dependents) fail the run cleanly.
-	for _, st := range statusOf {
+	var unsatisfiedIDs []string
+	for id, st := range statusOf {
 		if st != "done" && st != "skipped" {
 			anyFailed = true
-			break
+			unsatisfiedIDs = append(unsatisfiedIDs, id)
 		}
 	}
 
@@ -1036,8 +1105,15 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 		}
 	} else if anyFailed || runCtx.Err() != nil {
 		finalStatus = "failed"
-		if runCtx.Err() != nil && firstErr == nil {
-			firstErr = runCtx.Err()
+		if firstErr == nil {
+			if runCtx.Err() != nil {
+				firstErr = runCtx.Err()
+			} else if len(unsatisfiedIDs) > 0 {
+				sort.Strings(unsatisfiedIDs)
+				firstErr = fmt.Errorf("flow: run %s failed with unsatisfied nodes: %s", runID, strings.Join(unsatisfiedIDs, ", "))
+			} else {
+				firstErr = fmt.Errorf("flow: run %s failed", runID)
+			}
 		}
 	}
 	if finalStatus == "cancelled" {
@@ -1564,6 +1640,9 @@ func (e *FlowEngine) CancelRun(ctx context.Context, runID string) error {
 	if err != nil {
 		return err
 	}
+	if rv.Status == "completed" {
+		return fmt.Errorf("%w: cannot cancel completed run %s", ErrInvalidNodeState, runID)
+	}
 
 	e.mu.Lock()
 	ar := e.activeRuns[runID]
@@ -1602,23 +1681,35 @@ func (e *FlowEngine) CancelRun(ctx context.Context, runID string) error {
 	); uerr != nil {
 		stopErrs = append(stopErrs, fmt.Errorf("flow: mark canceled nodes: %w", uerr))
 	}
-	if _, uerr := e.store.Writer().ExecContext(ctx,
-		`UPDATE flow_runs SET status = 'cancelled', finished_at = ? WHERE id = ?;`,
+	res, uerr := e.store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'cancelled', finished_at = ? WHERE id = ? AND status != 'completed';`,
 		nowUnix, runID,
-	); uerr != nil {
+	)
+	if uerr != nil {
 		stopErrs = append(stopErrs, fmt.Errorf("flow: mark run cancelled: %w", uerr))
+	} else if n, aerr := res.RowsAffected(); aerr != nil {
+		stopErrs = append(stopErrs, fmt.Errorf("flow: cancel run rows affected: %w", aerr))
+	} else if n == 0 {
+		stopErrs = append(stopErrs, fmt.Errorf("%w: cannot cancel completed run %s", ErrInvalidNodeState, runID))
 	}
 	return errors.Join(stopErrs...)
 }
 
 // StopNode cancels one node's context and active agent/ExecutionBackend jobs synchronously
-// and prevents ExecuteRun from launching it if queued.
+// and prevents ExecuteRun from launching it if queued. Completed ('done') nodes are rejected
+// with ErrInvalidNodeState.
 func (e *FlowEngine) StopNode(ctx context.Context, runID, nodeID string) error {
 	nv, err := e.checkNodeExists(ctx, runID, nodeID)
 	if err != nil {
 		return err
 	}
+	if nv.Status == "done" {
+		return fmt.Errorf("%w: cannot stop completed node %s", ErrInvalidNodeState, nodeID)
+	}
+	return e.stopNode(ctx, runID, nodeID, nv, true)
+}
 
+func (e *FlowEngine) stopNode(ctx context.Context, runID, nodeID string, nv NodeView, markCanceled bool) error {
 	e.mu.Lock()
 	ar := e.activeRuns[runID]
 	e.mu.Unlock()
@@ -1655,12 +1746,19 @@ func (e *FlowEngine) StopNode(ctx context.Context, runID, nodeID string) error {
 		<-nodeDone
 	}
 
-	nowUnix := e.clock.Now().Unix()
-	if _, uerr := e.store.Writer().ExecContext(ctx,
-		`UPDATE flow_nodes SET status = 'canceled', updated_at = ? WHERE id = ? AND run_id = ?;`,
-		nowUnix, nodeID, runID,
-	); uerr != nil {
-		stopErrs = append(stopErrs, fmt.Errorf("flow: mark node %s canceled: %w", nodeID, uerr))
+	if markCanceled {
+		nowUnix := e.clock.Now().Unix()
+		res, uerr := e.store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'canceled', updated_at = ? WHERE id = ? AND run_id = ? AND status != 'done';`,
+			nowUnix, nodeID, runID,
+		)
+		if uerr != nil {
+			stopErrs = append(stopErrs, fmt.Errorf("flow: mark node %s canceled: %w", nodeID, uerr))
+		} else if n, aerr := res.RowsAffected(); aerr != nil {
+			stopErrs = append(stopErrs, fmt.Errorf("flow: stop node %s rows affected: %w", nodeID, aerr))
+		} else if n == 0 {
+			stopErrs = append(stopErrs, fmt.Errorf("%w: cannot stop completed node %s", ErrInvalidNodeState, nodeID))
+		}
 	}
 	return errors.Join(stopErrs...)
 }
@@ -1741,6 +1839,21 @@ func (e *FlowEngine) AckNode(ctx context.Context, runID, nodeID string) error {
 	return e.resolveNodeOutbox(ctx, nodeID, nowUnix)
 }
 
+func (e *FlowEngine) ensureNodeSkippedDB(ctx context.Context, runID, nodeID string) error {
+	nowUnix := e.clock.Now().Unix()
+	if _, err := e.store.Writer().ExecContext(ctx, `
+		UPDATE flow_nodes
+		SET status = 'skipped',
+		    completed_order = COALESCE(completed_order, (SELECT COALESCE(MAX(completed_order), 0) + 1 FROM flow_nodes WHERE run_id = ?)),
+		    updated_at = ?
+		WHERE id = ? AND run_id = ? AND status != 'done';`,
+		runID, nowUnix, nodeID, runID,
+	); err != nil {
+		return fmt.Errorf("flow: ensure node %s skipped: %w", nodeID, err)
+	}
+	return nil
+}
+
 // SkipNode marks a non-done node as skipped (stopping it first if running) with an atomic completed_order.
 func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 	nv, err := e.checkNodeExists(ctx, runID, nodeID)
@@ -1750,8 +1863,38 @@ func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 	if nv.Status == "done" {
 		return fmt.Errorf("%w: cannot skip completed node %s", ErrInvalidNodeState, nodeID)
 	}
-	if nv.Status == "running" {
-		if serr := e.StopNode(ctx, runID, nodeID); serr != nil {
+
+	e.mu.Lock()
+	ar := e.activeRuns[runID]
+	e.mu.Unlock()
+
+	var wasSkipped, wasStopped, hasActive bool
+	if ar != nil {
+		ar.mu.Lock()
+		wasSkipped = ar.skipped[nodeID]
+		wasStopped = ar.stopped[nodeID]
+		ar.skipped[nodeID] = true
+		ar.stopped[nodeID] = true
+		hasActive = ar.nodeCancels[nodeID] != nil || ar.nodeDone[nodeID] != nil
+		ar.mu.Unlock()
+	}
+	restoreActive := func() {
+		if ar == nil {
+			return
+		}
+		ar.mu.Lock()
+		if !wasSkipped {
+			delete(ar.skipped, nodeID)
+		}
+		if !wasStopped {
+			delete(ar.stopped, nodeID)
+		}
+		ar.mu.Unlock()
+	}
+
+	if nv.Status == "running" || hasActive {
+		if serr := e.stopNode(ctx, runID, nodeID, nv, false); serr != nil {
+			restoreActive()
 			return serr
 		}
 	}
@@ -1759,19 +1902,22 @@ func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 	res, err := e.store.Writer().ExecContext(ctx, `
 		UPDATE flow_nodes
 		SET status = 'skipped',
-		    completed_order = (SELECT COALESCE(MAX(completed_order), 0) + 1 FROM flow_nodes WHERE run_id = ?),
+		    completed_order = COALESCE(completed_order, (SELECT COALESCE(MAX(completed_order), 0) + 1 FROM flow_nodes WHERE run_id = ?)),
 		    updated_at = ?
 		WHERE id = ? AND run_id = ? AND status != 'done';`,
 		runID, nowUnix, nodeID, runID,
 	)
 	if err != nil {
+		restoreActive()
 		return fmt.Errorf("flow: skip node %s: %w", nodeID, err)
 	}
 	n, err := res.RowsAffected()
 	if err != nil {
+		restoreActive()
 		return err
 	}
 	if n == 0 {
+		restoreActive()
 		return fmt.Errorf("%w: cannot skip node %s", ErrInvalidNodeState, nodeID)
 	}
 	return nil

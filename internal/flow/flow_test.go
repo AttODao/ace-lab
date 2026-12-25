@@ -408,6 +408,111 @@ func TestFlowDAGCycleRejectionAndTopologicalWaves(t *testing.T) {
 		t.Fatalf("completed_order = %v, want [1 2 3 4]", orders)
 	}
 
+	// Strict 2-zone ordering mid-flight: hold Wave 1 'slow' while Wave 1 'fast1' and Wave 2 'fast2'
+	// are already 'done', Wave 3 'fast3' is held 'running', and Wave 4 'tail' is still 'queued'.
+	slowEntered := make(chan struct{})
+	slowRelease := make(chan struct{})
+	fast3Entered := make(chan struct{})
+	fast3Release := make(chan struct{})
+	zoneRunner := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			switch req.NodeID {
+			case "slow":
+				close(slowEntered)
+				<-slowRelease
+			case "fast3":
+				close(fast3Entered)
+				<-fast3Release
+			}
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+		},
+	}
+	engZone, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob), WithAgentRunner(zoneRunner))
+	if err != nil {
+		t.Fatalf("NewFlowEngine zone: %v", err)
+	}
+	if _, err := engZone.CreateRun(ctx, RunSpec{
+		ID:    "run-2zone",
+		Title: "two zone ordering",
+		Nodes: []NodeSpec{
+			{ID: "slow", Kind: NodeKindAgent, Title: "slow"},
+			{ID: "fast1", Kind: NodeKindAgent, Title: "fast1"},
+			{ID: "fast2", Kind: NodeKindAgent, Title: "fast2", DependsOn: []string{"fast1"}},
+			{ID: "fast3", Kind: NodeKindAgent, Title: "fast3", DependsOn: []string{"fast2"}},
+			{ID: "tail", Kind: NodeKindAgent, Title: "tail", DependsOn: []string{"slow", "fast3"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-2zone: %v", err)
+	}
+	zoneDone := make(chan struct {
+		rv  RunView
+		err error
+	}, 1)
+	go func() {
+		rv, rerr := engZone.ExecuteRun(ctx, "run-2zone")
+		zoneDone <- struct {
+			rv  RunView
+			err error
+		}{rv, rerr}
+	}()
+	<-slowEntered
+	<-fast3Entered
+	mid, err := engZone.GetRun(ctx, "run-2zone")
+	if err != nil {
+		t.Fatalf("GetRun mid-flight run-2zone: %v", err)
+	}
+	if len(mid.Nodes) != 5 {
+		t.Fatalf("mid-flight nodes len = %d, want 5", len(mid.Nodes))
+	}
+	sawNil := false
+	var midDoneOrders []int64
+	midIDs := make([]string, 0, len(mid.Nodes))
+	midByID := make(map[string]NodeView, len(mid.Nodes))
+	for _, nv := range mid.Nodes {
+		midIDs = append(midIDs, nv.ID)
+		midByID[nv.ID] = nv
+		if nv.CompletedOrder == nil {
+			sawNil = true
+			continue
+		}
+		if sawNil {
+			t.Fatalf("2-zone violation: node %s (completed_order=%d) appeared after nil completed_order node in %v", nv.ID, *nv.CompletedOrder, midIDs)
+		}
+		midDoneOrders = append(midDoneOrders, *nv.CompletedOrder)
+	}
+	if !slices.Equal(midDoneOrders, []int64{1, 2}) {
+		t.Fatalf("mid-flight completed_order = %v, want [1 2] (ids=%v)", midDoneOrders, midIDs)
+	}
+	wantMidIDs := []string{"fast1", "fast2", "slow", "fast3", "tail"}
+	if !slices.Equal(midIDs, wantMidIDs) {
+		t.Fatalf("mid-flight node order = %v, want %v", midIDs, wantMidIDs)
+	}
+	if midByID["slow"].WaveIndex != 1 || midByID["slow"].Status != "running" || midByID["slow"].CompletedOrder != nil {
+		t.Fatalf("unexpected slow node mid-flight state: %+v", midByID["slow"])
+	}
+	if midByID["fast2"].WaveIndex != 2 || midByID["fast2"].Status != "done" || midByID["fast2"].CompletedOrder == nil {
+		t.Fatalf("unexpected fast2 node mid-flight state: %+v", midByID["fast2"])
+	}
+	if midByID["tail"].WaveIndex != 4 || midByID["tail"].Status != "queued" || midByID["tail"].CompletedOrder != nil {
+		t.Fatalf("unexpected tail node mid-flight state: %+v", midByID["tail"])
+	}
+	close(slowRelease)
+	close(fast3Release)
+	zoneOut := <-zoneDone
+	if zoneOut.err != nil || zoneOut.rv.Status != "completed" {
+		t.Fatalf("run-2zone failed: rv=%+v err=%v", zoneOut.rv, zoneOut.err)
+	}
+	var finalZoneOrders []int64
+	for _, nv := range zoneOut.rv.Nodes {
+		if nv.CompletedOrder == nil {
+			t.Fatalf("final run-2zone node %s missing completed_order", nv.ID)
+		}
+		finalZoneOrders = append(finalZoneOrders, *nv.CompletedOrder)
+	}
+	if !slices.Equal(finalZoneOrders, []int64{1, 2, 3, 4, 5}) {
+		t.Fatalf("final run-2zone completed_order = %v, want [1 2 3 4 5]", finalZoneOrders)
+	}
+
 	// Verify 0 ACP calls on exec nodes AND 0 consecutive_gate_failures on exec infra_error.
 	beforeACPCalls := runner.calls.Load()
 	noBackendEng, err := NewFlowEngine(store, WithClock(clock), WithAgentRunner(runner))
@@ -625,6 +730,7 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 	}
 
 	localStarted := make(chan int, 8)
+	localQueued := make(chan string, 8)
 	local := gate.NewLocalExecutor(config.ExecutionConfig{
 		LightConcurrency:  4,
 		HeavyConcurrency:  1,
@@ -634,6 +740,7 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 	},
 		gate.WithLocalClock(clock),
 		gate.WithLocalHooks(gate.ExecutorHooks{
+			OnQueued:  func(jobID, _ string) { localQueued <- jobID },
 			OnStarted: func(_, _ string, pid int) { localStarted <- pid },
 		}),
 	)
@@ -661,6 +768,68 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 		t.Fatalf("expected ErrFlowRunNotFound on missing CancelRun, got %v", err)
 	}
 
+	// Subtest 1: Cancel a flow node deterministically while queued on heavySem (OnQueued barrier, zero time.Sleep).
+	blockerFIFO := filepath.Join(base, "heavy-blocker.fifo")
+	makeFIFO(t, blockerFIFO)
+	blockerDone := make(chan struct {
+		out gate.ExecOutcome
+		err error
+	}, 1)
+	go func() {
+		out, berr := local.SubmitOrRun(ctx, gate.ExecRequest{
+			JobID:     "heavy-blocker",
+			SessionID: "blocker-sess",
+			Cmd:       "cat " + blockerFIFO,
+			LockClass: "heavy",
+		})
+		blockerDone <- struct {
+			out gate.ExecOutcome
+			err error
+		}{out, berr}
+	}()
+	<-localStarted
+
+	queuedMarker := filepath.Join(base, "queued-heavy-ran.marker")
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-queued-cancel",
+		Title: "cancel queued heavy",
+		Nodes: []NodeSpec{
+			{ID: "q-heavy", Kind: NodeKindExec, Backend: "local", LockClass: "heavy", PromptSpec: "touch " + queuedMarker},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-queued-cancel: %v", err)
+	}
+	qRunDone := make(chan error, 1)
+	go func() {
+		_, rerr := eng.ExecuteRun(ctx, "run-queued-cancel")
+		qRunDone <- rerr
+	}()
+	if qid := <-localQueued; qid == "" {
+		t.Fatal("expected non-empty queued job ID on heavySem")
+	}
+	if err := eng.CancelRun(ctx, "run-queued-cancel"); err != nil {
+		t.Fatalf("eng.CancelRun run-queued-cancel: %v", err)
+	}
+	if qerr := <-qRunDone; !errors.Is(qerr, context.Canceled) {
+		t.Fatalf("expected context.Canceled for queued-cancel run, got %v", qerr)
+	}
+	if _, serr := os.Stat(queuedMarker); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("queued heavy node executed despite cancellation (stat err=%v)", serr)
+	}
+	qRV, err := eng.GetRun(ctx, "run-queued-cancel")
+	if err != nil {
+		t.Fatalf("GetRun run-queued-cancel: %v", err)
+	}
+	if qRV.Status != "cancelled" || qRV.FinishedAt == nil || len(qRV.Nodes) != 1 || qRV.Nodes[0].Status != "canceled" {
+		t.Fatalf("unexpected run-queued-cancel state: %+v", qRV)
+	}
+	releaseFIFO(t, blockerFIFO)
+	blockerOut := <-blockerDone
+	if blockerOut.err != nil || blockerOut.out.Status != gate.ExecStatusPassed {
+		t.Fatalf("heavy blocker failed: out=%+v err=%v", blockerOut.out, blockerOut.err)
+	}
+
+	// Subtest 2: Mid-flight CancelRun/StopSession kills child PGID (ESRCH) and releases lease DELETE synchronously.
 	if _, err := eng.CreateRun(ctx, RunSpec{
 		ID:    "run-cancel",
 		Title: "cancel offload",
@@ -692,6 +861,9 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 	if deleteCount.Load() != acquireCount.Load() {
 		t.Fatalf("lease leak on CancelRun return: delete=%d acquire=%d", deleteCount.Load(), acquireCount.Load())
 	}
+	if acquireCount.Load() == 0 {
+		t.Fatalf("expected at least 1 lease acquisition on offload run, got 0")
+	}
 	if err := <-offDone; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("offload canceled run returned unexpected err: %v", err)
 	}
@@ -708,7 +880,7 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 		}
 	}
 
-	// Verify 5 consecutive mid-flight local cancels leak zero semaphore slots.
+	// Subtest 3: Verify 5 consecutive mid-flight local cancels leak zero semaphore slots -> Job 6 passes.
 	for i := 0; i < 5; i++ {
 		sid := fmt.Sprintf("cancel-%d", i)
 		done := make(chan struct{})
@@ -1209,6 +1381,286 @@ func TestFlowWorktreeCheckpointingSteerStopAutoRepairResourceLockAndRecovery(t *
 	if err != nil || orphRV.Status != "failed" || orphRV.Nodes[0].Status != "infra_error" || orphRV.Nodes[0].ConsecutiveGateFailures != 0 {
 		t.Fatalf("unexpected recovered state: %+v err=%v", orphRV, err)
 	}
+}
+
+func TestFlowPreSkippedCascadeMidRunSkipAndTerminalGuards(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC))
+	base, store, bus, ob, _ := setupFlowEnv(t, clock)
+	ctx := context.Background()
+	local := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+
+	eng, err := NewFlowEngine(store, WithClock(clock), WithBackend(local), WithEventBus(bus), WithOutbox(ob))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	// 1. A (queued) -> B (skipped) -> C (queued) cascades cleanly to execute C.
+	cMarker1 := filepath.Join(base, "c1.ran")
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-preskip-queued",
+		Title: "preskip queued",
+		Nodes: []NodeSpec{
+			{ID: "psq-a", Kind: NodeKindExec, PromptSpec: "echo a"},
+			{ID: "psq-b", Kind: NodeKindExec, PromptSpec: "exit 1", DependsOn: []string{"psq-a"}},
+			{ID: "psq-c", Kind: NodeKindExec, PromptSpec: "touch " + cMarker1, DependsOn: []string{"psq-b"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-preskip-queued: %v", err)
+	}
+	if err := eng.SkipNode(ctx, "run-preskip-queued", "psq-b"); err != nil {
+		t.Fatalf("SkipNode psq-b: %v", err)
+	}
+	rv1, err := eng.ExecuteRun(ctx, "run-preskip-queued")
+	if err != nil || rv1.Status != "completed" {
+		t.Fatalf("run-preskip-queued failed: rv=%+v err=%v", rv1, err)
+	}
+	if _, serr := os.Stat(cMarker1); serr != nil {
+		t.Fatalf("expected psq-c to run through skipped psq-b: %v", serr)
+	}
+	assertNodeStatus(t, rv1, "psq-a", "done")
+	assertNodeStatus(t, rv1, "psq-b", "skipped")
+	assertNodeStatus(t, rv1, "psq-c", "done")
+
+	// 2. A (failed) -> B (skipped) -> C (queued) cascades cleanly to execute C when A succeeds on resume.
+	aFlag := filepath.Join(base, "a2.ok")
+	cMarker2 := filepath.Join(base, "c2.ran")
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-preskip-failed",
+		Title: "preskip failed",
+		Nodes: []NodeSpec{
+			{ID: "psf-a", Kind: NodeKindExec, PromptSpec: "test -f " + aFlag},
+			{ID: "psf-b", Kind: NodeKindExec, PromptSpec: "exit 1", DependsOn: []string{"psf-a"}},
+			{ID: "psf-c", Kind: NodeKindExec, PromptSpec: "touch " + cMarker2, DependsOn: []string{"psf-b"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-preskip-failed: %v", err)
+	}
+	if _, err := eng.ExecuteRun(ctx, "run-preskip-failed"); err == nil {
+		t.Fatal("expected initial run-preskip-failed execution to fail at psf-a")
+	}
+	if err := eng.SkipNode(ctx, "run-preskip-failed", "psf-b"); err != nil {
+		t.Fatalf("SkipNode psf-b: %v", err)
+	}
+	if err := os.WriteFile(aFlag, []byte("ok"), 0o644); err != nil {
+		t.Fatalf("write aFlag: %v", err)
+	}
+	rv2, err := eng.ExecuteRun(ctx, "run-preskip-failed")
+	if err != nil || rv2.Status != "completed" {
+		t.Fatalf("run-preskip-failed resume failed: rv=%+v err=%v", rv2, err)
+	}
+	if _, serr := os.Stat(cMarker2); serr != nil {
+		t.Fatalf("expected psf-c to run through skipped psf-b after psf-a succeeded: %v", serr)
+	}
+	assertNodeStatus(t, rv2, "psf-a", "done")
+	assertNodeStatus(t, rv2, "psf-b", "skipped")
+	assertNodeStatus(t, rv2, "psf-c", "done")
+
+	// 3. Mid-run SkipNode on a 'queued' node advances dependents cleanly.
+	qAEntered := make(chan struct{})
+	qARelease := make(chan struct{})
+	var qCRan atomic.Bool
+	qRunner := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			switch req.NodeID {
+			case "mq-a":
+				close(qAEntered)
+				<-qARelease
+			case "mq-b":
+				return AgentNodeResult{}, errors.New("mq-b should have been skipped")
+			case "mq-c":
+				qCRan.Store(true)
+			}
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+		},
+	}
+	engMQ, err := NewFlowEngine(store, WithClock(clock), WithAgentRunner(qRunner), WithEventBus(bus), WithOutbox(ob))
+	if err != nil {
+		t.Fatalf("NewFlowEngine MQ: %v", err)
+	}
+	if _, err := engMQ.CreateRun(ctx, RunSpec{
+		ID:    "run-skip-queued",
+		Title: "skip queued mid-run",
+		Nodes: []NodeSpec{
+			{ID: "mq-a", Kind: NodeKindAgent},
+			{ID: "mq-b", Kind: NodeKindAgent, DependsOn: []string{"mq-a"}},
+			{ID: "mq-c", Kind: NodeKindAgent, DependsOn: []string{"mq-b"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-skip-queued: %v", err)
+	}
+	mqDone := make(chan struct {
+		rv  RunView
+		err error
+	}, 1)
+	go func() {
+		rv, rerr := engMQ.ExecuteRun(ctx, "run-skip-queued")
+		mqDone <- struct {
+			rv  RunView
+			err error
+		}{rv, rerr}
+	}()
+	<-qAEntered
+	if err := engMQ.SkipNode(ctx, "run-skip-queued", "mq-b"); err != nil {
+		t.Fatalf("SkipNode mq-b mid-run: %v", err)
+	}
+	close(qARelease)
+	mqOut := <-mqDone
+	if mqOut.err != nil || mqOut.rv.Status != "completed" || !qCRan.Load() {
+		t.Fatalf("run-skip-queued unexpected: rv=%+v qCRan=%v err=%v", mqOut.rv, qCRan.Load(), mqOut.err)
+	}
+	mqB := assertNodeStatus(t, mqOut.rv, "mq-b", "skipped")
+	mqC := assertNodeStatus(t, mqOut.rv, "mq-c", "done")
+	if mqB.CompletedOrder == nil || mqC.CompletedOrder == nil || *mqB.CompletedOrder >= *mqC.CompletedOrder {
+		t.Fatalf("expected mq-b completed_order < mq-c completed_order, got %v vs %v", mqB.CompletedOrder, mqC.CompletedOrder)
+	}
+
+	// 4. Mid-run SkipNode on a 'running' node cancels it and immediately advances dependents while sibling runs.
+	rAEntered := make(chan struct{})
+	rARelease := make(chan struct{})
+	rBEntered := make(chan struct{})
+	rCEntered := make(chan struct{})
+	rRunner := &barrierAgentRunner{
+		fn: func(nctx context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			switch req.NodeID {
+			case "mr-a":
+				close(rAEntered)
+				<-rARelease
+			case "mr-b":
+				close(rBEntered)
+				<-nctx.Done()
+				return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: nctx.Err().Error()}, nctx.Err()
+			case "mr-c":
+				close(rCEntered)
+			}
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+		},
+	}
+	engMR, err := NewFlowEngine(store, WithClock(clock), WithAgentRunner(rRunner), WithEventBus(bus), WithOutbox(ob))
+	if err != nil {
+		t.Fatalf("NewFlowEngine MR: %v", err)
+	}
+	if _, err := engMR.CreateRun(ctx, RunSpec{
+		ID:    "run-skip-running",
+		Title: "skip running mid-run",
+		Nodes: []NodeSpec{
+			{ID: "mr-a", Kind: NodeKindAgent},
+			{ID: "mr-b", Kind: NodeKindAgent},
+			{ID: "mr-c", Kind: NodeKindAgent, DependsOn: []string{"mr-b"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-skip-running: %v", err)
+	}
+	mrDone := make(chan struct {
+		rv  RunView
+		err error
+	}, 1)
+	go func() {
+		rv, rerr := engMR.ExecuteRun(ctx, "run-skip-running")
+		mrDone <- struct {
+			rv  RunView
+			err error
+		}{rv, rerr}
+	}()
+	<-rAEntered
+	<-rBEntered
+	if err := engMR.SkipNode(ctx, "run-skip-running", "mr-b"); err != nil {
+		t.Fatalf("SkipNode mr-b while running: %v", err)
+	}
+	// mr-c MUST advance immediately while mr-a is still blocked on rARelease.
+	<-rCEntered
+	close(rARelease)
+	mrOut := <-mrDone
+	if mrOut.err != nil || mrOut.rv.Status != "completed" {
+		t.Fatalf("run-skip-running unexpected: rv=%+v err=%v", mrOut.rv, mrOut.err)
+	}
+	assertNodeStatus(t, mrOut.rv, "mr-a", "done")
+	mrB := assertNodeStatus(t, mrOut.rv, "mr-b", "skipped")
+	mrC := assertNodeStatus(t, mrOut.rv, "mr-c", "done")
+	if mrB.ResolutionState != ResolutionAutoDismissed {
+		t.Fatalf("expected mr-b auto_dismissed after run completed, got %q", mrB.ResolutionState)
+	}
+	if mrB.CompletedOrder == nil || mrC.CompletedOrder == nil || *mrB.CompletedOrder >= *mrC.CompletedOrder {
+		t.Fatalf("expected mr-b completed_order < mr-c completed_order, got %v vs %v", mrB.CompletedOrder, mrC.CompletedOrder)
+	}
+
+	// 5. Terminal-state guards: StopNode rejects 'done' node; CancelRun rejects 'completed' run.
+	if err := engMR.StopNode(ctx, "run-skip-running", "mr-a"); !errors.Is(err, ErrInvalidNodeState) {
+		t.Fatalf("expected ErrInvalidNodeState stopping done node, got %v", err)
+	}
+	if err := engMR.CancelRun(ctx, "run-skip-running"); !errors.Is(err, ErrInvalidNodeState) {
+		t.Fatalf("expected ErrInvalidNodeState canceling completed run, got %v", err)
+	}
+	afterGuard, err := engMR.GetRun(ctx, "run-skip-running")
+	if err != nil {
+		t.Fatalf("GetRun after terminal guards: %v", err)
+	}
+	if afterGuard.Status != "completed" {
+		t.Fatalf("completed run overwritten by CancelRun: %+v", afterGuard)
+	}
+	assertNodeStatus(t, afterGuard, "mr-a", "done")
+	assertNodeStatus(t, afterGuard, "mr-b", "skipped")
+	assertNodeStatus(t, afterGuard, "mr-c", "done")
+
+	// 6. StopNode mid-run on a queued node causes ExecuteRun to fail with a non-nil error.
+	stAEntered := make(chan struct{})
+	stARelease := make(chan struct{})
+	stRunner := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			if req.NodeID == "stq-a" {
+				close(stAEntered)
+				<-stARelease
+			}
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+		},
+	}
+	engSTQ, err := NewFlowEngine(store, WithClock(clock), WithAgentRunner(stRunner), WithEventBus(bus), WithOutbox(ob))
+	if err != nil {
+		t.Fatalf("NewFlowEngine STQ: %v", err)
+	}
+	if _, err := engSTQ.CreateRun(ctx, RunSpec{
+		ID:    "run-stop-queued",
+		Title: "stop queued mid-run",
+		Nodes: []NodeSpec{
+			{ID: "stq-a", Kind: NodeKindAgent},
+			{ID: "stq-b", Kind: NodeKindAgent, DependsOn: []string{"stq-a"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-stop-queued: %v", err)
+	}
+	stqDone := make(chan struct {
+		rv  RunView
+		err error
+	}, 1)
+	go func() {
+		rv, rerr := engSTQ.ExecuteRun(ctx, "run-stop-queued")
+		stqDone <- struct {
+			rv  RunView
+			err error
+		}{rv, rerr}
+	}()
+	<-stAEntered
+	if err := engSTQ.StopNode(ctx, "run-stop-queued", "stq-b"); err != nil {
+		t.Fatalf("StopNode stq-b: %v", err)
+	}
+	close(stARelease)
+	stqOut := <-stqDone
+	if stqOut.rv.Status != "failed" || stqOut.err == nil {
+		t.Fatalf("expected failed status and non-nil error after StopNode(stq-b), got rv=%+v err=%v", stqOut.rv, stqOut.err)
+	}
+}
+
+func assertNodeStatus(t *testing.T, rv RunView, nodeID, wantStatus string) NodeView {
+	t.Helper()
+	for _, nv := range rv.Nodes {
+		if nv.ID == nodeID {
+			if nv.Status != wantStatus {
+				t.Fatalf("run %s node %s status = %q, want %q", rv.ID, nodeID, nv.Status, wantStatus)
+			}
+			return nv
+		}
+	}
+	t.Fatalf("run %s missing node %s", rv.ID, nodeID)
+	return NodeView{}
 }
 
 func assertNodeResolutionDB(t *testing.T, store *db.Store, nodeID, want string) {
