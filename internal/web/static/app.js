@@ -41,6 +41,10 @@
     evSliderPct: 60,
     opsData: null,
     lastSeq: 0,
+    wsSnapshotFloorSeq: 0,
+    seenSeqs: new Set(),
+    hydrated: false,
+    renderedHandoffCardId: null,
     attachments: [],
     draftMode: 'act',
     draftUnattended: false,
@@ -58,7 +62,9 @@
     modalKind: null,
     nowObserver: null,
     sessionLoadSeq: 0,
-    flowLoadSeq: 0
+    flowLoadSeq: 0,
+    searchLoadSeq: 0,
+    paletteLoadSeq: 0
   };
 
   function el(id) {
@@ -227,12 +233,14 @@
   function activeModelID() {
     const s = activeSessionObj();
     if (s && s.model_id) return s.model_id;
+    if (state.draft && state.draft.model_id) return state.draft.model_id;
     return state.defaultRoleModel ? state.defaultRoleModel.model_id : 'default';
   }
 
   function activeEngineID() {
     const s = activeSessionObj();
     if (s && s.engine_id) return s.engine_id;
+    if (state.draft && state.draft.engine_id) return state.draft.engine_id;
     return state.defaultRoleModel ? state.defaultRoleModel.engine_id : '';
   }
 
@@ -526,9 +534,9 @@
       const hasFailed = Boolean(
         state.currentFlow &&
         Array.isArray(state.currentFlow.nodes) &&
-        state.currentFlow.nodes.some((n) => n.status === 'failed' && n.resolution_state === 'unresolved')
+        state.currentFlow.nodes.some((n) => isFlowNodeFailed(n) && n.resolution_state === 'unresolved')
       );
-      const hasActive = (state.activeFlows || []).length > 0;
+      const hasActive = (state.activeFlows || []).some((f) => f.status === 'queued' || f.status === 'running' || f.status === 'failed');
       flowDot.hidden = !hasFailed && !hasActive;
       flowDot.className = 'rail-dot ' + (hasFailed ? 'red' : 'purple');
     }
@@ -610,7 +618,7 @@
       return;
     }
     const nodes = Array.isArray(run.nodes) ? run.nodes : [];
-    const failedNode = nodes.find((n) => n.status === 'failed' && n.resolution_state === 'unresolved');
+    const failedNode = nodes.find((n) => isFlowNodeFailed(n) && n.resolution_state === 'unresolved');
     const doneCount = nodes.filter((n) => n.status === 'done').length;
     card.hidden = false;
     card.classList.toggle('has-fail', Boolean(failedNode));
@@ -618,7 +626,7 @@
     const stepsHTML = nodes.map((n) => {
       if (n.status === 'done') return `<span class="step-done">✓ ${esc(n.title)}</span>`;
       if (n.status === 'running') return `<span class="step-running">● ${esc(n.title)}</span>`;
-      if (n.status === 'failed') return `<span class="step-failed">✕ ${esc(n.title)}</span>`;
+      if (isFlowNodeFailed(n)) return `<span class="step-failed">✕ ${esc(n.title)}</span>`;
       return `<span>○ ${esc(n.title)}</span>`;
     }).join(' → ');
 
@@ -627,8 +635,9 @@
          <button type="button" class="btn soft-ok" data-action="flow-inline-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">✓ Ack</button>`
       : '';
 
+    const failLabel = failedNode && failedNode.status === 'infra_error' ? 'INFRA ERROR' : 'FAILED';
     const titleText = failedNode
-      ? `⎇ FLOW WAVE ${run.current_wave}/${run.total_waves} · FAILED`
+      ? `⎇ FLOW WAVE ${run.current_wave}/${run.total_waves} · ${failLabel}`
       : `⎇ FLOW WAVE ${run.current_wave}/${run.total_waves} · ${doneCount}/${nodes.length}`;
 
     card.innerHTML = `<div class="inline-flow-head">
@@ -829,12 +838,18 @@
     if (state.draft || !state.handoffCard || !state.handoffCard.card) {
       cardEl.hidden = true;
       cardEl.innerHTML = '';
+      state.renderedHandoffCardId = null;
       clearProbeTimer();
       return;
     }
     const hc = state.handoffCard;
     const payload = hc.card;
     const consumed = hc.status !== 'pending' || state.handoffConsumedOverride === hc.id;
+    const prevRow = el('ho-free-row');
+    const prevIn = el('ho-free-in');
+    const sameCard = state.renderedHandoffCardId === hc.id;
+    const preserveFreeOpen = Boolean(sameCard && !consumed && prevRow && prevRow.classList.contains('open'));
+    const preserveFreeValue = (sameCard && !consumed && prevIn) ? prevIn.value : '';
     cardEl.hidden = false;
     cardEl.classList.toggle('consumed', consumed);
 
@@ -889,10 +904,19 @@
       </div>
       ${statusLine}
       ${errLine}
-      <div class="handoff-free" id="ho-free-row">
-        <input type="text" id="ho-free-in" placeholder="Describe status or paste error log (card: ${esc(hc.id)})" aria-label="Handoff free-text reply"${consumed ? ' disabled' : ''} />
+      <div class="handoff-free${preserveFreeOpen ? ' open' : ''}" id="ho-free-row">
+        <input type="text" id="ho-free-in" value="${esc(preserveFreeValue)}" placeholder="Describe status or paste error log (card: ${esc(hc.id)})" aria-label="Handoff free-text reply"${consumed ? ' disabled' : ''} />
         <button type="button" class="btn soft-ok" data-action="ho-send-free"${consumed ? ' disabled' : ''}>Send</button>
       </div>`;
+    state.renderedHandoffCardId = hc.id;
+    const nextRow = el('ho-free-row');
+    const nextIn = el('ho-free-in');
+    if (nextRow) nextRow.classList.toggle('open', preserveFreeOpen);
+    if (nextIn && (!sameCard || consumed)) {
+      nextIn.value = '';
+    } else if (nextIn && preserveFreeValue) {
+      nextIn.value = preserveFreeValue;
+    }
   }
 
   function stopWaitingTimer() {
@@ -1025,25 +1049,32 @@
     renderComposerActions();
   }
 
+  function isFlowNodeFailed(n) {
+    return Boolean(n && (n.status === 'failed' || n.status === 'infra_error'));
+  }
+
   function flowNodeClass(n) {
     if (n.status === 'done') return 'done';
-    if (n.status === 'failed') return n.resolution_state === 'unresolved' ? 'failed' : 'resolved';
+    if (isFlowNodeFailed(n)) return n.resolution_state === 'unresolved' ? 'failed' : 'resolved';
+    if (n.status === 'canceled') return 'resolved';
     if (n.status === 'running') return n.kind === 'exec' ? 'exec' : 'review';
     return 'queued';
   }
 
   function flowNodeStatusLabel(n) {
     if (n.status === 'done') return { text: 'DONE', cls: 'node-st-done' };
-    if (n.status === 'failed') {
+    if (isFlowNodeFailed(n)) {
+      const fallback = n.status === 'infra_error' ? 'INFRA ERROR' : 'FAILED';
       const text = n.resolution_state && n.resolution_state !== 'unresolved'
         ? n.resolution_state.toUpperCase()
-        : 'FAILED';
+        : fallback;
       return { text, cls: n.resolution_state === 'unresolved' ? 'node-st-failed' : '' };
     }
     if (n.status === 'running') return n.kind === 'exec'
       ? { text: 'EXEC', cls: 'node-st-exec' }
       : { text: 'RUNNING', cls: 'node-st-review' };
     if (n.status === 'skipped') return { text: 'SKIPPED', cls: '' };
+    if (n.status === 'canceled') return { text: 'CANCELED', cls: '' };
     return { text: 'QUEUED', cls: '' };
   }
 
@@ -1076,7 +1107,7 @@
 
     const logLines = [];
     logLines.push(`kind: ${n.kind} · wave: ${n.wave_index || 1} · lock: ${n.lock_class || 'light'}`);
-    if (n.resolution_state && n.status === 'failed') logLines.push(`resolution: ${n.resolution_state}`);
+    if (n.resolution_state && (isFlowNodeFailed(n) || n.status === 'skipped')) logLines.push(`resolution: ${n.resolution_state}`);
     if (n.error_summary) logLines.push(`[error] ${n.error_summary}`);
     else if (n.prompt_spec) logLines.push(n.prompt_spec);
 
@@ -1096,7 +1127,7 @@
           <button type="button" class="btn soft-aqua" data-action="flow-node-op" data-op="steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">⚡ Steer</button>
           ${chatBtn}
         </div>`;
-    } else if (n.status === 'failed') {
+    } else if (isFlowNodeFailed(n)) {
       const ackBtn = n.resolution_state === 'unresolved'
         ? `<button type="button" class="btn soft-ok" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">✓ Ack</button>`
         : '';
@@ -1105,6 +1136,11 @@
         ${ackBtn}
         <button type="button" class="btn ghost" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip</button>
       </div>${chatBtn ? `<div class="btn-row">${chatBtn}</div>` : ''}`;
+    } else if (n.status === 'skipped' || n.status === 'canceled') {
+      const ackBtn = n.status === 'skipped' && n.resolution_state === 'unresolved'
+        ? `<button type="button" class="btn soft-ok" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">✓ Ack</button>`
+        : '';
+      controls = (ackBtn || chatBtn) ? `<div class="btn-row">${ackBtn}${chatBtn}</div>` : '';
     } else {
       controls = `<div class="btn-row">
         <button type="button" class="btn ghost" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip / Cancel</button>
@@ -1321,11 +1357,8 @@
     });
     if (v === 'sessions') renderSidebar();
     if (v === 'flow') {
-      if (!state.currentFlow && state.activeFlows.length) {
-        loadFlow(state.activeFlows[0].id).catch((err) => showToast(err.message, true));
-      } else {
-        renderFlowView();
-      }
+      renderFlowView();
+      refreshFlowList().catch((err) => showToast(err.message, true));
     }
     if (v === 'ops') {
       loadOps().catch((err) => showToast(err.message, true));
@@ -1335,8 +1368,36 @@
   function closeModal() {
     state.modalKind = null;
     state.stopAllToken = null;
+    state.paletteLoadSeq++;
     const backdrop = el('modal-backdrop');
     if (backdrop) backdrop.classList.remove('open');
+  }
+
+  function renderPaletteSessionsList(sessions) {
+    const host = el('palette-sessions');
+    if (!host) return;
+    const list = Array.isArray(sessions) ? sessions.slice(0, 8) : [];
+    host.innerHTML = list.length
+      ? list.map((s) => `<div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-select-session" data-sid="${esc(s.id)}"><div class="row-title">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span>${s.archived ? '<span class="row-sub">(archived)</span>' : ''}</div></div>`).join('')
+      : `<div class="sb-empty">No matching sessions.</div>`;
+  }
+
+  async function refreshPaletteSessions() {
+    if (state.modalKind !== 'palette') return;
+    const inp = el('palette-search');
+    const q = inp ? inp.value.trim() : '';
+    const seq = ++state.paletteLoadSeq;
+    if (!q && !state.includeArchive) {
+      renderPaletteSessionsList(allSessionsFlat());
+      return;
+    }
+    const params = new URLSearchParams();
+    params.set('project', 'ALL');
+    if (q) params.set('q', q);
+    if (state.includeArchive) params.set('include_archive', 'true');
+    const data = await apiFetch(`/api/v1/sessions?${params.toString()}`);
+    if (seq !== state.paletteLoadSeq || state.modalKind !== 'palette') return;
+    renderPaletteSessionsList(data && Array.isArray(data.sessions) ? data.sessions : []);
   }
 
   function renderLightboxModalHTML() {
@@ -1551,14 +1612,57 @@
     }
 
     backdrop.classList.add('open');
+    if (kind === 'palette' && state.includeArchive) {
+      refreshPaletteSessions().catch((err) => showToast(err.message, true));
+    }
     const firstFocus = box.querySelector('#palette-search, input, select, button');
     if (firstFocus && typeof firstFocus.focus === 'function' && kind === 'palette') {
       firstFocus.focus();
     }
   }
 
+  function ingestEvent(raw, triggerSideEffects) {
+    if (!raw || typeof raw.seq !== 'number') return false;
+    if (raw.seq <= state.wsSnapshotFloorSeq || state.seenSeqs.has(raw.seq)) return false;
+    state.seenSeqs.add(raw.seq);
+    state.lastSeq = Math.max(state.lastSeq, raw.seq);
+    const sessionID = raw.session_id || '';
+    const kind = raw.kind || '';
+    const summary = raw.summary !== undefined ? raw.summary : (raw.summary_text || '');
+    const payload = raw.payload !== undefined ? raw.payload : (raw.payload_json || '');
+    if (state.currentSessionId && sessionID === state.currentSessionId) {
+      if (!state.events.some((e) => e.seq === raw.seq)) {
+        state.events.push({
+          seq: raw.seq,
+          session_id: sessionID,
+          turn_seq: raw.turn_seq || 0,
+          layer: raw.layer || 1,
+          kind,
+          summary_text: summary,
+          payload_json: payload,
+          created_at: raw.created_at || 0
+        });
+        if (state.events.length > 1 && state.events[state.events.length - 1].seq < state.events[state.events.length - 2].seq) {
+          state.events.sort((a, b) => a.seq - b.seq);
+        }
+        renderTimeline();
+        const sc = el('chat-scroll');
+        if (sc) sc.scrollTop = sc.scrollHeight;
+      }
+      if (triggerSideEffects && (kind === 'handoff_card' || kind === 'visual_evidence' || kind === 'probe_result' || kind === 'state_delta' || kind === 'error')) {
+        selectSession(state.currentSessionId).catch(() => {});
+      }
+    }
+    if (triggerSideEffects && kind === 'flow_progress') {
+      refreshFlowList().catch(() => {});
+    }
+    return true;
+  }
+
   async function loadBootstrap(preserveSelection) {
-    const data = await apiFetch('/api/v1/bootstrap?after_seq=0');
+    const isInitial = !state.hydrated;
+    const afterSeq = isInitial ? 0 : state.lastSeq;
+    const data = await apiFetch(`/api/v1/bootstrap?after_seq=${encodeURIComponent(String(afterSeq))}`);
     state.projects = Array.isArray(data.projects) ? data.projects : [];
     state.generalBucket = data.general_bucket || state.generalBucket;
     state.workersSummary = data.workers_summary || state.workersSummary;
@@ -1566,8 +1670,17 @@
     state.offloadLeases = Array.isArray(data.offload_leases) ? data.offload_leases : [];
     state.sessionsBuckets = data.sessions || { needs_attention: [], active_now: [], recent: [] };
     state.activeFlows = Array.isArray(data.active_flows) ? data.active_flows : [];
-    if (typeof data.latest_seq === 'number' && data.latest_seq > state.lastSeq) {
-      state.lastSeq = data.latest_seq;
+
+    if (isInitial) {
+      const latest = typeof data.latest_seq === 'number' ? data.latest_seq : 0;
+      state.wsSnapshotFloorSeq = latest;
+      state.lastSeq = Math.max(state.lastSeq, latest);
+      state.seenSeqs.clear();
+      state.hydrated = true;
+    } else if (Array.isArray(data.events_delta)) {
+      for (const ev of data.events_delta) {
+        ingestEvent(ev, true);
+      }
     }
 
     renderSidebar();
@@ -1585,6 +1698,14 @@
       if (updated) {
         state.currentSession = updated;
         renderChatView();
+      }
+    }
+
+    if (state.searchQuery.trim() !== '' || state.includeArchive) {
+      try {
+        await runSessionSearch();
+      } catch (err) {
+        showToast(err.message, true);
       }
     }
 
@@ -1636,6 +1757,7 @@
   async function refreshFlowList() {
     const data = await apiFetch('/api/v1/flows');
     state.activeFlows = data && Array.isArray(data.flows) ? data.flows : [];
+    renderTopStatus();
     if (state.currentFlowId && state.activeFlows.some((f) => f.id === state.currentFlowId)) {
       await loadFlow(state.currentFlowId);
     } else if (state.activeFlows.length > 0) {
@@ -1654,7 +1776,9 @@
       title: projectID ? (projectByID(projectID)?.display_name || 'New session') : 'General',
       mode: 'act',
       unattended_mode: false,
-      role_id: 'implementer'
+      role_id: 'implementer',
+      model_id: null,
+      engine_id: null
     };
     state.draftMode = 'act';
     state.draftUnattended = false;
@@ -1742,8 +1866,9 @@
   }
 
   async function runSessionSearch() {
+    const seq = ++state.searchLoadSeq;
     const q = state.searchQuery.trim();
-    if (!q && state.projectFilter === 'ALL' && !state.includeArchive) {
+    if (!q && !state.includeArchive) {
       state.searchResults = null;
       renderSidebar();
       return;
@@ -1753,6 +1878,7 @@
     if (q) params.set('q', q);
     if (state.includeArchive) params.set('include_archive', 'true');
     const data = await apiFetch(`/api/v1/sessions?${params.toString()}`);
+    if (seq !== state.searchLoadSeq) return;
     state.searchResults = Array.isArray(data.sessions) ? data.sessions : [];
     renderSidebar();
   }
@@ -1785,6 +1911,8 @@
             }
           });
           state.draft = null;
+          state.currentSessionId = created.id;
+          state.currentSession = created;
           await loadBootstrap(true);
           await selectSession(created.id);
         } else {
@@ -1800,6 +1928,8 @@
             }
           });
           state.draft = null;
+          state.currentSessionId = created.id;
+          state.currentSession = created;
           await apiFetch(`/api/v1/sessions/${encodeURIComponent(created.id)}/messages`, {
             method: 'POST',
             json: {
@@ -2042,6 +2172,15 @@
       clearTimeout(state.wsReconnectTimer);
       state.wsReconnectTimer = null;
     }
+    if (state.ws) {
+      const prev = state.ws;
+      state.ws = null;
+      try {
+        prev.close();
+      } catch (err) {
+        // Ignore close errors on stale sockets.
+      }
+    }
     const proto = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
     const url = `${proto}//${window.location.host}/api/v1/stream?after_seq=${encodeURIComponent(String(state.lastSeq))}`;
     let ws;
@@ -2069,32 +2208,9 @@
         return;
       }
       if (frame.type === 'event' && typeof frame.seq === 'number') {
-        if (frame.seq <= state.lastSeq) return;
-        state.lastSeq = frame.seq;
-        if (state.currentSessionId && frame.session_id === state.currentSessionId) {
-          if (!state.events.some((e) => e.seq === frame.seq)) {
-            state.events.push({
-              seq: frame.seq,
-              session_id: frame.session_id,
-              turn_seq: frame.turn_seq || 0,
-              layer: frame.layer || 1,
-              kind: frame.kind || '',
-              summary_text: frame.summary || '',
-              payload_json: frame.payload || '',
-              created_at: frame.created_at || 0
-            });
-            renderTimeline();
-            const sc = el('chat-scroll');
-            if (sc) sc.scrollTop = sc.scrollHeight;
-          }
-          if (frame.kind === 'handoff_card' || frame.kind === 'visual_evidence' || frame.kind === 'probe_result' || frame.kind === 'state_delta' || frame.kind === 'error') {
-            selectSession(state.currentSessionId).catch(() => {});
-          }
+        if (ingestEvent(frame, true)) {
+          loadBootstrap(true).catch(() => {});
         }
-        if (frame.kind === 'flow_progress') {
-          refreshFlowList().catch(() => {});
-        }
-        loadBootstrap(true).catch(() => {});
       }
     });
     ws.addEventListener('close', () => {
@@ -2175,7 +2291,9 @@
       const chosen = choices[Number(target.dataset.idx)];
       if (!chosen) return;
       if (state.draft) {
-        state.defaultRoleModel = chosen;
+        state.draft.role_id = chosen.role || 'implementer';
+        state.draft.model_id = chosen.model_id || '';
+        state.draft.engine_id = chosen.engine_id || '';
         renderComposerActions();
         closeModal();
         showToast(`Draft model set to ${chosen.model_id}`);
@@ -2299,6 +2417,7 @@
       submitHandoffReply({ card_id: state.handoffCard.id, free_text: text });
     } else if (action === 'open-flow') {
       const rid = target.dataset.runId;
+      if (rid) state.currentFlowId = rid;
       switchView('flow');
       if (rid) loadFlow(rid).catch((err) => showToast(err.message, true));
     } else if (action === 'flow-inline-retry' || action === 'flow-node-op') {
@@ -2329,7 +2448,7 @@
         method: 'POST',
         json: {}
       }).then(() => {
-        showToast('Failed node acknowledged');
+        showToast('Node acknowledged');
         return loadFlow(runID);
       }).catch((err) => showToast(err.message, true));
     } else if (action === 'inspect-node') {
@@ -2471,12 +2590,7 @@
         return;
       }
       if (evt.target.id === 'palette-search') {
-        const q = evt.target.value.trim().toLowerCase();
-        const host = el('palette-sessions');
-        if (host) {
-          const matches = allSessionsFlat().filter((s) => `${s.monogram} ${s.display_name} ${s.title}`.toLowerCase().includes(q)).slice(0, 8);
-          host.innerHTML = matches.map((s) => `<div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-select-session" data-sid="${esc(s.id)}"><div class="row-title">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></div></div>`).join('');
-        }
+        refreshPaletteSessions().catch((err) => showToast(err.message, true));
         return;
       }
       if (evt.target.id === 'session-search' || evt.target.dataset.phoneSearch === '1') {
@@ -2492,6 +2606,7 @@
       if (evt.target.id === 'palette-archive-cb') {
         state.includeArchive = Boolean(evt.target.checked);
         runSessionSearch().catch((err) => showToast(err.message, true));
+        refreshPaletteSessions().catch((err) => showToast(err.message, true));
         return;
       }
       if (evt.target.id === 'project-filter' || evt.target.dataset.phoneFilter === '1') {
