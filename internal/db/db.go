@@ -540,7 +540,7 @@ func (s *Store) UpdateSessionTitle(ctx context.Context, sessionID, title string,
 	if n == 0 {
 		return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE events_fts SET title = ? WHERE session_id = ?;`, title, sessionID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE events_fts SET title = ? WHERE rowid IN (SELECT seq FROM events WHERE session_id = ?);`, title, sessionID); err != nil {
 		return fmt.Errorf("db: sync events_fts title: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
@@ -589,8 +589,9 @@ type CheckpointRecord struct {
 	CreatedAt            int64
 }
 
-// UpsertCheckpoint inserts or replaces a checkpoint row while normalizing all SHA-256 refs to bare 64-hex.
-func (s *Store) UpsertCheckpoint(ctx context.Context, cp CheckpointRecord) error {
+// UpsertCheckpoint inserts or replaces a checkpoint row while normalizing all SHA-256 refs to bare 64-hex
+// and synchronizing events_fts.changed_files_text in the same transaction.
+func (s *Store) UpsertCheckpoint(ctx context.Context, cp CheckpointRecord) (retErr error) {
 	var visualSHA sql.NullString
 	if cp.VisualManifestSHA256 != nil && *cp.VisualManifestSHA256 != "" {
 		norm, err := blobs.NormalizeSHA256Hex(*cp.VisualManifestSHA256)
@@ -607,7 +608,14 @@ func (s *Store) UpsertCheckpoint(ctx context.Context, cp CheckpointRecord) error
 	if status == "" {
 		status = "none"
 	}
-	if _, err := s.writer.ExecContext(ctx, `
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin UpsertCheckpoint tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO checkpoints(
 			session_id, turn_seq, user_prompt_raw, pre_tree_sha, post_tree_sha,
 			changed_files_text, verification_status, visual_manifest_sha256,
@@ -624,6 +632,15 @@ func (s *Store) UpsertCheckpoint(ctx context.Context, cp CheckpointRecord) error
 		cp.ChangedFilesText, status, visualSHA, evidenceJSON, cp.CreatedAt,
 	); err != nil {
 		return fmt.Errorf("db: upsert checkpoint: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE events_fts SET changed_files_text = ? WHERE rowid IN (SELECT seq FROM events WHERE session_id = ? AND turn_seq = ?);`,
+		cp.ChangedFilesText, cp.SessionID, cp.TurnSeq,
+	); err != nil {
+		return fmt.Errorf("db: sync events_fts changed_files_text: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit UpsertCheckpoint tx: %w", err)
 	}
 	return nil
 }

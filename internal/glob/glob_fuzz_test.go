@@ -2,6 +2,7 @@ package glob
 
 import (
 	"errors"
+	"path"
 	"strings"
 	"testing"
 	"time"
@@ -10,12 +11,14 @@ import (
 
 // FuzzGlobstarMatch implements independent oracle F1 (test-plan.md §1.3).
 // It never calls MatchGlobstar inside the reference matcher, verifies bounded runtime
-// against pathological globstar repetition, and checks exact boolean equivalence.
+// against pathological globstar repetition, checks exact boolean equivalence with an
+// independent abs/rel-aware oracle, and cross-checks stdlib path.Match where semantics match.
 func FuzzGlobstarMatch(f *testing.F) {
 	seeds := []struct{ pat, cand string }{
 		{"/home/u/.ssh/**", "/home/u/.ssh/keys/prod/id_rsa"},
 		{"**/*.age", "secrets.age"},
 		{"**/*.age", "a/b/c/secrets.age"},
+		{"**/*.age", "/run/keys/master.age"},
 		{"**/auth/**", "internal/auth/v2/jwt.go"},
 		{"web/**", "web2/index.html"},
 		{"[a-z]?[!0-9]*", "a充xfoo"},
@@ -25,7 +28,17 @@ func FuzzGlobstarMatch(f *testing.F) {
 		{"trailing\\", "trailing"},
 		{"", ""},
 		{"**", "a/b/c"},
+		{"**", "/"},
+		{"**/*", "/"},
 		{"/**", "/a/b"},
+		{"/**", "/"},
+		{"/*", "/a"},
+		{"/*", "/"},
+		{"*", "/"},
+		{"***", "/"},
+		{"*/a", "/a"},
+		{"*/etc/passwd", "/etc/passwd"},
+		{"/a", "a"},
 		{"a//b/", "a/b"},
 	}
 	for _, s := range seeds {
@@ -58,15 +71,57 @@ func FuzzGlobstarMatch(f *testing.F) {
 		if got != refOK {
 			t.Fatalf("MatchGlobstar(%q, %q) = %v, oracle = %v", pat, cand, got, refOK)
 		}
+
+		// Secondary cross-check against stdlib path.Match for non-globstar patterns
+		// within the subset where slash normalization, escape handling, negation syntax
+		// (path.Match uses [^...] instead of POSIX [!...] ), and empty-segment semantics coincide
+		// (path.Match allows "/*" to match "/", "*" to match "", and "*/a" to match "/a").
+		if shouldCrossCheckPathMatch(pat, cand) {
+			stdOK, stdErr := path.Match(pat, cand)
+			if stdErr == nil && got != stdOK {
+				t.Fatalf("MatchGlobstar(%q, %q) = %v disagrees with path.Match = %v", pat, cand, got, stdOK)
+			}
+		}
 	})
 }
 
+func shouldCrossCheckPathMatch(pat, cand string) bool {
+	if cand == "" || cand == "/" || strings.ContainsRune(pat, 0) || strings.ContainsRune(cand, 0) {
+		return false
+	}
+	if !utf8.ValidString(pat) || !utf8.ValidString(cand) {
+		return false
+	}
+	if strings.Contains(pat, "\\") || strings.Contains(cand, "\\") {
+		return false
+	}
+	if strings.Contains(pat, "[!") || strings.Contains(pat, "[^") {
+		return false
+	}
+	if strings.HasPrefix(cand, "/") && !strings.HasPrefix(pat, "/") {
+		return false
+	}
+	if strings.Contains(pat, "//") || strings.Contains(cand, "//") {
+		return false
+	}
+	if (pat != "/" && strings.HasSuffix(pat, "/")) || strings.HasSuffix(cand, "/") {
+		return false
+	}
+	for _, seg := range strings.Split(pat, "/") {
+		if seg == "**" {
+			return false
+		}
+	}
+	return true
+}
+
 // oracleMatchGlobstar is a completely independent memoized recursive segment/rune matcher.
+// It explicitly tracks patAbs vs candAbs without using an empty-string root sentinel.
 func oracleMatchGlobstar(pattern, candidate string) (matched bool, valid bool) {
 	if pattern == "" || strings.ContainsRune(pattern, 0) {
 		return false, false
 	}
-	pSegs := oracleSplitPath(pattern)
+	patAbs, pSegs := oracleSplitNonEmpty(pattern)
 	for _, seg := range pSegs {
 		if seg == "**" {
 			continue
@@ -78,8 +133,21 @@ func oracleMatchGlobstar(pattern, candidate string) (matched bool, valid bool) {
 	if strings.ContainsRune(candidate, 0) || !utf8.ValidString(candidate) {
 		return false, true
 	}
-	cSegs := oracleSplitPath(candidate)
+	candAbs, cSegs := oracleSplitNonEmpty(candidate)
 
+	if patAbs && !candAbs {
+		return false, true
+	}
+	if candAbs && !patAbs {
+		// Relative patterns may match an absolute path only when leading with "**".
+		if len(pSegs) == 0 || pSegs[0] != "**" {
+			return false, true
+		}
+	}
+	return oracleMatchSegSlices(pSegs, cSegs), true
+}
+
+func oracleMatchSegSlices(pSegs, cSegs []string) bool {
 	type key struct{ pi, ci int }
 	memo := make(map[key]bool)
 	var rec func(pi, ci int) bool
@@ -100,23 +168,17 @@ func oracleMatchGlobstar(pattern, candidate string) (matched bool, valid bool) {
 		memo[k] = res
 		return res
 	}
-	return rec(0, 0), true
+	return rec(0, 0)
 }
 
-func oracleSplitPath(s string) []string {
-	if s == "" {
-		return nil
-	}
-	var out []string
-	if s[0] == '/' {
-		out = append(out, "")
-	}
+func oracleSplitNonEmpty(s string) (abs bool, segs []string) {
+	abs = strings.HasPrefix(s, "/")
 	for _, part := range strings.Split(s, "/") {
 		if part != "" {
-			out = append(out, part)
+			segs = append(segs, part)
 		}
 	}
-	return out
+	return abs, segs
 }
 
 func oracleValidateSeg(seg string) bool {

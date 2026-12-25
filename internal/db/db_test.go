@@ -580,6 +580,50 @@ func TestFTS5QueryBuilderTrigramShortFallbackAndInjectionSafety(t *testing.T) {
 	if err != nil || len(hits) != 2 {
 		t.Fatalf("post-RebuildFTS title hits = %d err=%v, want 2", len(hits), err)
 	}
+
+	// UpsertCheckpoint must sync events_fts.changed_files_text immediately inside the same tx
+	// without calling UpdateCheckpointChangedFiles or RebuildFTS.
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:   "s-pf",
+		TurnSeq:     2,
+		Layer:       1,
+		Kind:        "assistant",
+		SummaryText: "checkpoint sync probe",
+		CreatedAt:   now + 20,
+	}); err != nil {
+		t.Fatalf("insert turn 2 event: %v", err)
+	}
+	if err := store.UpsertCheckpoint(ctx, CheckpointRecord{
+		SessionID:        "s-pf",
+		TurnSeq:          2,
+		UserPromptRaw:    "initial upsert",
+		ChangedFilesText: "internal/upsert/initial.go",
+		CreatedAt:        now + 21,
+	}); err != nil {
+		t.Fatalf("UpsertCheckpoint initial: %v", err)
+	}
+	hits, err = store.SearchEvents(ctx, "PF", "internal/upsert/initial.go")
+	if err != nil || len(hits) != 1 || hits[0].TurnSeq != 2 {
+		t.Fatalf("UpsertCheckpoint initial FTS sync failed: hits=%+v err=%v", hits, err)
+	}
+	// Conflict update must replace the FTS-indexed path immediately as well.
+	if err := store.UpsertCheckpoint(ctx, CheckpointRecord{
+		SessionID:        "s-pf",
+		TurnSeq:          2,
+		UserPromptRaw:    "updated upsert",
+		ChangedFilesText: "internal/upsert/replaced.go",
+		CreatedAt:        now + 22,
+	}); err != nil {
+		t.Fatalf("UpsertCheckpoint replace: %v", err)
+	}
+	hits, err = store.SearchEvents(ctx, "PF", "internal/upsert/initial.go")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("stale path remained in FTS after UpsertCheckpoint replace: hits=%+v err=%v", hits, err)
+	}
+	hits, err = store.SearchEvents(ctx, "PF", "internal/upsert/replaced.go")
+	if err != nil || len(hits) != 1 || hits[0].TurnSeq != 2 {
+		t.Fatalf("UpsertCheckpoint replace FTS sync failed: hits=%+v err=%v", hits, err)
+	}
 }
 
 func TestProjectlessPromotionTxFTS5AndTransitionGuards(t *testing.T) {

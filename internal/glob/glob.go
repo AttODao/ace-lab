@@ -69,14 +69,23 @@ func MatchGlobstar(pattern, candidate string) (bool, error) {
 	for _, ps := range compiled {
 		clear(curr)
 		if ps.globstar {
-			// "**" matches zero segments (prev[j]) or consumes one more segment (curr[j-1]).
+			// "**" matches zero segments (prev[j]) or consumes one more segment (curr[j-1]),
+			// including a candidate's leading root marker.
 			curr[0] = prev[0]
 			for j := 1; j <= cLen; j++ {
 				curr[j] = prev[j] || curr[j-1]
 			}
-		} else {
+		} else if ps.root {
+			// Root marker matches ONLY a candidate's leading root marker.
 			for j := 1; j <= cLen; j++ {
-				if prev[j-1] && matchSegment(ps.tokens, candSegs[j-1]) {
+				if prev[j-1] && candSegs[j-1].root {
+					curr[j] = true
+				}
+			}
+		} else {
+			// Ordinary segments NEVER match a candidate's leading root marker.
+			for j := 1; j <= cLen; j++ {
+				if prev[j-1] && !candSegs[j-1].root && matchSegment(ps.tokens, candSegs[j-1].text) {
 					curr[j] = true
 				}
 			}
@@ -86,7 +95,13 @@ func MatchGlobstar(pattern, candidate string) (bool, error) {
 	return prev[cLen], nil
 }
 
+type pathSegment struct {
+	root bool
+	text string
+}
+
 type compiledSegment struct {
+	root     bool
 	globstar bool
 	tokens   []segToken
 }
@@ -101,7 +116,11 @@ func compilePattern(pattern string) ([]compiledSegment, error) {
 	rawSegs := splitNormalized(pattern)
 	out := make([]compiledSegment, 0, len(rawSegs))
 	for _, seg := range rawSegs {
-		if seg == "**" {
+		if seg.root {
+			out = append(out, compiledSegment{root: true})
+			continue
+		}
+		if seg.text == "**" {
 			// Collapse adjacent "**" segments; mathematically identical and faster.
 			if len(out) > 0 && out[len(out)-1].globstar {
 				continue
@@ -109,7 +128,7 @@ func compilePattern(pattern string) ([]compiledSegment, error) {
 			out = append(out, compiledSegment{globstar: true})
 			continue
 		}
-		toks, err := compileSegment(seg)
+		toks, err := compileSegment(seg.text)
 		if err != nil {
 			return nil, fmt.Errorf("%w: %v", ErrInvalidGlob, err)
 		}
@@ -119,25 +138,24 @@ func compilePattern(pattern string) ([]compiledSegment, error) {
 }
 
 // splitNormalized converts OS path separators to '/', collapses duplicate '/',
-// and strips a trailing '/' (preserving a single root "/" as [""]).
-// Leading '/' produces a leading "" segment so absolute patterns only match absolute paths,
-// while relative "**" patterns can still match leading "" segments.
-func splitNormalized(s string) []string {
+// and strips a trailing '/'. A leading '/' is represented as a dedicated root marker
+// (pathSegment{root: true}) so ordinary wildcards (*, ?, [...]) can never match it.
+func splitNormalized(s string) []pathSegment {
 	s = filepath.ToSlash(s)
 	if s == "" {
 		return nil
 	}
 	isAbs := strings.HasPrefix(s, "/")
 	parts := strings.Split(s, "/")
-	segs := make([]string, 0, len(parts))
+	segs := make([]pathSegment, 0, len(parts))
 	if isAbs {
-		segs = append(segs, "")
+		segs = append(segs, pathSegment{root: true})
 	}
 	for _, p := range parts {
 		if p == "" {
 			continue
 		}
-		segs = append(segs, p)
+		segs = append(segs, pathSegment{text: p})
 	}
 	return segs
 }

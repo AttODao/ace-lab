@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -576,7 +577,7 @@ func TestConfigAndProfileAdversarialBoundaryRejections(t *testing.T) {
 		}
 	})
 
-	t.Run("missing roles and dangling references", func(t *testing.T) {
+	t.Run("missing roles, unknown roles, and dangling references", func(t *testing.T) {
 		for _, role := range AllRequiredRoles {
 			d, e, r := minimalValidBundle(t)
 			delete(r.Roles, role)
@@ -584,7 +585,43 @@ func TestConfigAndProfileAdversarialBoundaryRejections(t *testing.T) {
 				t.Fatalf("missing role %q err = %v, want ErrInvalidConfig", role, err)
 			}
 		}
+		// Unknown role key (e.g. typo [roles.implementor]) must fail with ErrInvalidConfig.
 		d, e, r := minimalValidBundle(t)
+		r.Roles[RoleID("implementor")] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "base"}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "implementor") {
+			t.Fatalf("unknown role implementor err = %v, want ErrInvalidConfig mentioning implementor", err)
+		}
+		badRolePath := writeTempFile(t, t.TempDir(), "routing-unknown-role.toml", `
+[roles.architect]
+engine = "eng"
+model = "m1"
+behavior_profile = "base"
+
+[roles.implementer]
+engine = "eng"
+model = "m1"
+behavior_profile = "base"
+
+[roles.implementor]
+engine = "eng"
+model = "m1"
+behavior_profile = "base"
+
+[roles.reviewer]
+engine = "eng"
+model = "m1"
+behavior_profile = "base"
+
+[roles.fast]
+engine = "eng"
+model = "m1"
+behavior_profile = "base"
+`)
+		if _, err := LoadRoutingConfig(badRolePath); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "implementor") {
+			t.Fatalf("LoadRoutingConfig unknown role err = %v, want ErrInvalidConfig mentioning implementor", err)
+		}
+
+		d, e, r = minimalValidBundle(t)
 		r.Roles[RoleFast] = RoleBinding{Engine: "missing-eng", Model: "m1", BehaviorProfile: "base"}
 		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
 			t.Fatalf("dangling engine err = %v", err)
@@ -813,5 +850,180 @@ func TestFakeClockDeterministicTimersAndTickers(t *testing.T) {
 	}
 	if !fc.Now().Equal(t0.Add(10 * time.Second)) {
 		t.Fatalf("Now = %v", fc.Now())
+	}
+}
+
+func copyFileForTest(t *testing.T, src, dst string) {
+	t.Helper()
+	data, err := os.ReadFile(src)
+	if err != nil {
+		t.Fatalf("read %s: %v", src, err)
+	}
+	if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(dst), err)
+	}
+	if err := os.WriteFile(dst, data, 0o600); err != nil {
+		t.Fatalf("write %s: %v", dst, err)
+	}
+}
+
+func copyExamplesBundle(t *testing.T, examplesDir, dstDir string) {
+	t.Helper()
+	for _, name := range []string{"config.toml", "engines.toml", "routing.toml"} {
+		copyFileForTest(t, filepath.Join(examplesDir, name), filepath.Join(dstDir, name))
+	}
+	if err := os.MkdirAll(filepath.Join(dstDir, "models"), 0o700); err != nil {
+		t.Fatalf("mkdir models: %v", err)
+	}
+}
+
+func TestConfigInvalidFixturesExhaustive(t *testing.T) {
+	isolateXDGEnv(t)
+	root := repoRootDir(t)
+	invalidDir := filepath.Join(root, "tests", "config-invalid")
+	examplesDir := filepath.Join(root, "examples")
+	examplesModelsDir := filepath.Join(examplesDir, "models")
+
+	type fixtureExpect struct {
+		wantErr    error
+		wantSubstr string
+		load       func(t *testing.T, fixturePath string) error
+	}
+
+	loadWithModel := func(t *testing.T, fixturePath string) error {
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		copyFileForTest(t, fixturePath, filepath.Join(cfgDir, "models", filepath.Base(fixturePath)))
+		_, err := LoadConfigBundle(cfgDir, examplesModelsDir)
+		return err
+	}
+	loadWithModelDir := func(t *testing.T, fixtureDir string) error {
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		entries, err := os.ReadDir(fixtureDir)
+		if err != nil {
+			t.Fatalf("readdir %s: %v", fixtureDir, err)
+		}
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".toml") {
+				t.Fatalf("unexpected entry %s in %s", ent.Name(), fixtureDir)
+			}
+			copyFileForTest(t, filepath.Join(fixtureDir, ent.Name()), filepath.Join(cfgDir, "models", ent.Name()))
+		}
+		_, err = LoadConfigBundle(cfgDir, examplesModelsDir)
+		return err
+	}
+	loadWithDaemonConfig := func(t *testing.T, fixturePath string) error {
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		copyFileForTest(t, fixturePath, filepath.Join(cfgDir, "config.toml"))
+		_, err := LoadConfigBundle(cfgDir, examplesModelsDir)
+		return err
+	}
+	loadWithRoutingConfig := func(t *testing.T, fixturePath string) error {
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		copyFileForTest(t, fixturePath, filepath.Join(cfgDir, "routing.toml"))
+		_, err := LoadConfigBundle(cfgDir, examplesModelsDir)
+		return err
+	}
+	loadProject := func(_ *testing.T, fixturePath string) error {
+		_, err := LoadProjectRepoConfig(fixturePath)
+		return err
+	}
+
+	expected := map[string]fixtureExpect{
+		"cycle-model.toml": {
+			wantErr:    ErrProfileInheritanceCycle,
+			wantSubstr: "cycle-a",
+			load:       loadWithModel,
+		},
+		"depth3-model": {
+			wantErr:    ErrProfileInheritanceDepthExceeded,
+			wantSubstr: "depth-3",
+			load:       loadWithModelDir,
+		},
+		"disallowed-model-routing.toml": {
+			wantErr:    ErrDisallowedModel,
+			wantSubstr: "restricted-v1",
+			load:       loadWithRoutingConfig,
+		},
+		"hard-banned-probe-config.toml": {
+			wantErr:    ErrInvalidConfig,
+			wantSubstr: "hard-banned",
+			load:       loadWithDaemonConfig,
+		},
+		"invalid-enum-model.toml": {
+			wantErr:    ErrInvalidConfig,
+			wantSubstr: "edit_strategy.mode",
+			load:       loadWithModel,
+		},
+		"invalid-viewport-project.toml": {
+			wantErr:    ErrInvalidConfig,
+			wantSubstr: "1280x0",
+			load:       loadProject,
+		},
+		"reserved-monogram-config.toml": {
+			wantErr:    ErrInvalidConfig,
+			wantSubstr: "GN",
+			load:       loadWithDaemonConfig,
+		},
+		"unknown-key-config.toml": {
+			wantErr:    ErrUnknownTOMLKeys,
+			wantSubstr: "unknown_top_level_key",
+			load:       loadWithDaemonConfig,
+		},
+	}
+
+	// Track every file on disk under tests/config-invalid/ so no fixture can go untested.
+	covered := make(map[string]bool, len(expected))
+	var walkedFiles []string
+	if err := filepath.WalkDir(invalidDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		rel, err := filepath.Rel(invalidDir, path)
+		if err != nil {
+			return err
+		}
+		relSlash := filepath.ToSlash(rel)
+		walkedFiles = append(walkedFiles, relSlash)
+		top, _, _ := strings.Cut(relSlash, "/")
+		if _, ok := expected[top]; !ok {
+			t.Fatalf("unregistered invalid config fixture on disk: tests/config-invalid/%s", relSlash)
+		}
+		covered[top] = true
+		return nil
+	}); err != nil {
+		t.Fatalf("walk %s: %v", invalidDir, err)
+	}
+	if len(walkedFiles) == 0 {
+		t.Fatalf("no fixtures found under %s", invalidDir)
+	}
+	for name := range expected {
+		if !covered[name] {
+			t.Fatalf("expected invalid config fixture missing on disk: tests/config-invalid/%s", name)
+		}
+	}
+
+	names := make([]string, 0, len(expected))
+	for name := range expected {
+		names = append(names, name)
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		tc := expected[name]
+		t.Run(name, func(t *testing.T) {
+			err := tc.load(t, filepath.Join(invalidDir, name))
+			if !errors.Is(err, tc.wantErr) {
+				t.Fatalf("fixture %s: err = %v, want %v", name, err, tc.wantErr)
+			}
+			if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+				t.Fatalf("fixture %s: err = %q, missing %q", name, err.Error(), tc.wantSubstr)
+			}
+		})
 	}
 }

@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"math"
 	"regexp"
+	"sort"
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/glob"
@@ -364,6 +365,18 @@ func ValidateRoutingStandalone(cfg *RoutingConfig) error {
 	for _, role := range AllRequiredRoles {
 		if _, ok := cfg.Roles[role]; !ok {
 			return fmt.Errorf("%w: routing.roles missing required role %q", ErrInvalidConfig, role)
+		}
+	}
+	roleKeys := make([]string, 0, len(cfg.Roles))
+	for role := range cfg.Roles {
+		roleKeys = append(roleKeys, string(role))
+	}
+	sort.Strings(roleKeys)
+	for _, rk := range roleKeys {
+		switch RoleID(rk) {
+		case RoleArchitect, RoleImplementer, RoleReviewer, RoleFast:
+		default:
+			return fmt.Errorf("%w: routing.roles contains unknown role %q", ErrInvalidConfig, rk)
 		}
 	}
 	checkBinding := func(scope string, b RoleBinding) error {

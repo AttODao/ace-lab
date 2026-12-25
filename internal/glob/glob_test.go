@@ -58,6 +58,22 @@ func TestGlobstarMatchingAndApprovalsDenyCoverage(t *testing.T) {
 			{name: "keystore deep match", pattern: "**/*keystore*", path: "app/android/debug-keystore.jks", want: true},
 			{name: "keystore root match", pattern: "**/*keystore*", path: "mykeystore", want: true},
 
+			// Root-slash / absolute-vs-relative boundary checks (P0-1)
+			{name: "star rejects root slash", pattern: "*", path: "/", want: false},
+			{name: "triple star rejects root slash", pattern: "***", path: "/", want: false},
+			{name: "relative star rejects abs single", pattern: "*/a", path: "/a", want: false},
+			{name: "relative star rejects etc passwd", pattern: "*/etc/passwd", path: "/etc/passwd", want: false},
+			{name: "abs star matches abs child", pattern: "/*", path: "/a", want: true},
+			{name: "abs star rejects bare root", pattern: "/*", path: "/", want: false},
+			{name: "abs globstar matches bare root", pattern: "/**", path: "/", want: true},
+			{name: "rel globstar age matches abs path", pattern: "**/*.age", path: "/run/keys/master.age", want: true},
+			{name: "abs rejects relative", pattern: "/a", path: "a", want: false},
+			{name: "relative globstar matches bare root", pattern: "**", path: "/", want: true},
+			{name: "relative globstar star rejects bare root", pattern: "**/*", path: "/", want: false},
+			{name: "relative globstar star matches abs child", pattern: "**/*", path: "/a", want: true},
+			{name: "relative question rejects root", pattern: "?", path: "/", want: false},
+			{name: "relative class rejects root", pattern: "[!a]", path: "/", want: false},
+
 			// Slash normalization and edge cases
 			{name: "duplicate slashes collapsed", pattern: "a//**/b/", path: "a/x/y/b", want: true},
 			{name: "root only", pattern: "/", path: "/", want: true},
