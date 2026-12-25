@@ -5,6 +5,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -14,8 +16,13 @@ import (
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/blobs"
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
 )
@@ -212,6 +219,58 @@ func TestCLIBasenameDispatch(t *testing.T) {
 	_, errout, code = runSub(aceLabBin, []string{"check-config", "--config-dir", knowCfgDir}, "")
 	if code != 1 || !strings.Contains(errout, "OWNER_PROFILE.md") {
 		t.Fatalf("check-config knowledge violation exit=%d want 1 stderr=%s", code, errout)
+	}
+
+	// Negative test: writable 0644 file inside <configDir>/vendor-skills/ must fail check-config with exit 1
+	// even when knowledge_dir / vendor_skills_dir point to a separate dataDir.
+	vsCfgDir := filepath.Join(tmp, "vs-cfg")
+	vsDataDir := filepath.Join(tmp, "vs-data")
+	_, _, code = runSub(aceLabBin, []string{"init", "--config-dir", vsCfgDir, "--data-dir", vsDataDir}, "")
+	if code != 0 {
+		t.Fatalf("init vsCfgDir exit=%d", code)
+	}
+	vsCfgBytes, err := os.ReadFile(filepath.Join(vsCfgDir, "config.toml"))
+	if err != nil {
+		t.Fatalf("read vs config: %v", err)
+	}
+	var vsFiltered []string
+	for _, line := range strings.Split(string(vsCfgBytes), "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "data_dir") || strings.HasPrefix(trim, "knowledge_dir") || strings.HasPrefix(trim, "vendor_skills_dir") {
+			continue
+		}
+		vsFiltered = append(vsFiltered, line)
+	}
+	vsKnowDir := filepath.Join(vsDataDir, "knowledge")
+	vsOtherVendorDir := filepath.Join(vsKnowDir, "vendor-skills")
+	if err := os.MkdirAll(vsOtherVendorDir, 0o700); err != nil {
+		t.Fatalf("mkdir vsOtherVendorDir: %v", err)
+	}
+	updatedVSCfg := "data_dir = \"" + vsDataDir + "\"\nknowledge_dir = \"" + vsKnowDir + "\"\nvendor_skills_dir = \"" + vsOtherVendorDir + "\"\n" + strings.Join(vsFiltered, "\n")
+	if err := os.WriteFile(filepath.Join(vsCfgDir, "config.toml"), []byte(updatedVSCfg), 0o600); err != nil {
+		t.Fatalf("rewrite vs config: %v", err)
+	}
+	cfgVendorDir := filepath.Join(vsCfgDir, "vendor-skills")
+	if err := os.MkdirAll(cfgVendorDir, 0o700); err != nil {
+		t.Fatalf("mkdir cfgVendorDir: %v", err)
+	}
+	cfgVendorFile := filepath.Join(cfgVendorDir, "leaky.md")
+	if err := os.WriteFile(cfgVendorFile, []byte("# vendor skill\n"), 0o644); err != nil {
+		t.Fatalf("write cfgVendorFile: %v", err)
+	}
+	if err := os.Chmod(cfgVendorFile, 0o644); err != nil {
+		t.Fatalf("chmod cfgVendorFile 0644: %v", err)
+	}
+	_, errout, code = runSub(aceLabBin, []string{"check-config", "--config-dir", vsCfgDir}, "")
+	if code != 1 || !strings.Contains(errout, "vendor-skills") {
+		t.Fatalf("check-config writable <configDir>/vendor-skills exit=%d want 1 stderr=%s", code, errout)
+	}
+	if err := os.Chmod(cfgVendorFile, 0o444); err != nil {
+		t.Fatalf("chmod cfgVendorFile 0444: %v", err)
+	}
+	out, errout, code = runSub(aceLabBin, []string{"check-config", "--config-dir", vsCfgDir}, "")
+	if code != 0 || !strings.Contains(out, "OK:") {
+		t.Fatalf("check-config read-only <configDir>/vendor-skills exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
 	// 3. ace-lab daemon rejects second instance on leader.lock and shuts down cleanly on SIGTERM.
@@ -442,5 +501,697 @@ func TestCLIBasenameDispatch(t *testing.T) {
 	out, errout, code = runSub(aceMigLink, []string{"import-hermes", "--help"}, "")
 	if code != 0 || !strings.Contains(out, "import-hermes") {
 		t.Fatalf("ace-migrate import-hermes --help exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+}
+
+const fakeACPSource = `package main
+
+import (
+	"bufio"
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+)
+
+type rpcMsg struct {
+	JSONRPC string          ` + "`json:\"jsonrpc\"`" + `
+	ID      json.RawMessage ` + "`json:\"id,omitempty\"`" + `
+	Method  string          ` + "`json:\"method,omitempty\"`" + `
+	Params  json.RawMessage ` + "`json:\"params,omitempty\"`" + `
+}
+
+type envPair struct {
+	Name  string ` + "`json:\"name\"`" + `
+	Value string ` + "`json:\"value\"`" + `
+}
+
+type mcpSrv struct {
+	Name    string    ` + "`json:\"name\"`" + `
+	Command string    ` + "`json:\"command\"`" + `
+	Args    []string  ` + "`json:\"args\"`" + `
+	Env     []envPair ` + "`json:\"env\"`" + `
+}
+
+func writeJSON(v any) error {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return err
+	}
+	_, err = os.Stdout.Write(append(b, '\n'))
+	return err
+}
+
+func runMCPRead(srv mcpSrv, target string) error {
+	cmd := exec.Command(srv.Command, srv.Args...)
+	env := append([]string(nil), os.Environ()...)
+	for _, p := range srv.Env {
+		env = append(env, p.Name+"="+p.Value)
+	}
+	cmd.Env = env
+	req1 := ` + "`{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{}}\n`" + `
+	callArgs, err := json.Marshal(map[string]any{
+		"name":      "ace_read",
+		"arguments": map[string]any{"path": target, "mode": "raw"},
+	})
+	if err != nil {
+		return err
+	}
+	req2 := fmt.Sprintf("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"tools/call\",\"params\":%s}\n", string(callArgs))
+	cmd.Stdin = strings.NewReader(req1 + req2)
+	var out, errBuf bytes.Buffer
+	cmd.Stdout = &out
+	cmd.Stderr = &errBuf
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("mcp-stdio run: %w stderr=%s", err, errBuf.String())
+	}
+	lines := strings.Split(strings.TrimSpace(out.String()), "\n")
+	if len(lines) < 2 {
+		return fmt.Errorf("expected 2 MCP responses, got %d: %s", len(lines), out.String())
+	}
+	var resp struct {
+		Result struct {
+			IsError bool ` + "`json:\"isError\"`" + `
+			Content []struct {
+				Text string ` + "`json:\"text\"`" + `
+			} ` + "`json:\"content\"`" + `
+		} ` + "`json:\"result\"`" + `
+		Error *struct {
+			Message string ` + "`json:\"message\"`" + `
+		} ` + "`json:\"error\"`" + `
+	}
+	if err := json.Unmarshal([]byte(lines[1]), &resp); err != nil {
+		return fmt.Errorf("decode MCP response: %w raw=%s", err, lines[1])
+	}
+	if resp.Error != nil {
+		return fmt.Errorf("MCP error: %s", resp.Error.Message)
+	}
+	if resp.Result.IsError || len(resp.Result.Content) == 0 || !strings.Contains(resp.Result.Content[0].Text, "cas:sha256:") {
+		return fmt.Errorf("expected spilled cas:sha256 response, got isError=%v content=%+v", resp.Result.IsError, resp.Result.Content)
+	}
+	return nil
+}
+
+func main() {
+	var aceSrv mcpSrv
+	var cwd string
+	sc := bufio.NewScanner(os.Stdin)
+	sc.Buffer(make([]byte, 0, 64*1024), 4*1024*1024)
+	for sc.Scan() {
+		var msg rpcMsg
+		if err := json.Unmarshal(sc.Bytes(), &msg); err != nil {
+			fmt.Fprintf(os.Stderr, "fake-acp decode: %v\n", err)
+			os.Exit(1)
+		}
+		switch msg.Method {
+		case "initialize":
+			if err := writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"protocolVersion": 1}}); err != nil {
+				os.Exit(1)
+			}
+		case "session/new":
+			var p struct {
+				Cwd        string   ` + "`json:\"cwd\"`" + `
+				MCPServers []mcpSrv ` + "`json:\"mcpServers\"`" + `
+			}
+			if err := json.Unmarshal(msg.Params, &p); err != nil {
+				fmt.Fprintf(os.Stderr, "fake-acp session/new decode: %v\n", err)
+				os.Exit(1)
+			}
+			cwd = p.Cwd
+			for _, s := range p.MCPServers {
+				if s.Name == "ace" {
+					aceSrv = s
+				}
+			}
+			if err := writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"sessionId": "fake-acp-sess-1"}}); err != nil {
+				os.Exit(1)
+			}
+		case "session/prompt":
+			for _, e := range aceSrv.Env {
+				if e.Name == "ACE_LAB_IPC_SOCK" {
+					if rec := os.Getenv("FAKE_ACP_RECORD_SOCK_FILE"); rec != "" {
+						if err := os.WriteFile(rec, []byte(e.Value), 0o600); err != nil {
+							fmt.Fprintf(os.Stderr, "record sock: %v\n", err)
+							os.Exit(1)
+						}
+					}
+				}
+			}
+			if rec := os.Getenv("FAKE_ACP_RECORD_CWD_FILE"); rec != "" {
+				if err := os.WriteFile(rec, []byte(cwd), 0o600); err != nil {
+					fmt.Fprintf(os.Stderr, "record cwd: %v\n", err)
+					os.Exit(1)
+				}
+			}
+			if os.Getenv("FAKE_ACP_CREATE_AND_SPILL") == "1" {
+				bigPath := filepath.Join(cwd, "big.txt")
+				if err := os.WriteFile(bigPath, []byte(strings.Repeat("spill-line-0123456789\n", 1000)), 0o600); err != nil {
+					fmt.Fprintf(os.Stderr, "write big.txt: %v\n", err)
+					os.Exit(1)
+				}
+				if err := runMCPRead(aceSrv, bigPath); err != nil {
+					if werr := writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "error": map[string]any{"code": -32000, "message": err.Error()}}); werr != nil {
+						os.Exit(1)
+					}
+					continue
+				}
+			}
+			replyText := "fake-acp-ok"
+			if rf := os.Getenv("FAKE_ACP_REPLY_FILE"); rf != "" {
+				b, err := os.ReadFile(rf)
+				if err != nil {
+					fmt.Fprintf(os.Stderr, "read reply file: %v\n", err)
+					os.Exit(1)
+				}
+				replyText = string(b)
+			}
+			if err := writeJSON(map[string]any{"jsonrpc": "2.0", "id": msg.ID, "result": map[string]any{"stopReason": "end_turn", "text": replyText}}); err != nil {
+				os.Exit(1)
+			}
+		case "session/cancel":
+		}
+	}
+}
+`
+
+func buildFakeACPBinary(t *testing.T, dir string) string {
+	t.Helper()
+	srcPath := filepath.Join(dir, "fake_acp.go")
+	binPath := filepath.Join(dir, "fake-acp")
+	if err := os.WriteFile(srcPath, []byte(fakeACPSource), 0o600); err != nil {
+		t.Fatalf("write fake_acp.go: %v", err)
+	}
+	cmd := exec.Command("go", "build", "-o", binPath, srcPath)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("build fake-acp: %v\n%s", err, string(out))
+	}
+	return binPath
+}
+
+func makeShortRunDir(t *testing.T) string {
+	t.Helper()
+	d, err := os.MkdirTemp("/tmp", "ace-run-*")
+	if err != nil {
+		t.Fatalf("mkdtemp short runDir: %v", err)
+	}
+	t.Cleanup(func() {
+		if rerr := os.RemoveAll(d); rerr != nil {
+			t.Errorf("remove short runDir: %v", rerr)
+		}
+	})
+	return d
+}
+
+func writeTestACPConfig(t *testing.T, aceLabBin, cfgDir, dataDir, runDir, fakeBin string) {
+	t.Helper()
+	var stdout, stderr bytes.Buffer
+	initCmd := exec.Command(aceLabBin, "init", "--config-dir", cfgDir, "--data-dir", dataDir)
+	initCmd.Stdout = &stdout
+	initCmd.Stderr = &stderr
+	if err := initCmd.Run(); err != nil {
+		t.Fatalf("init config: %v stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+	}
+	cfgPath := filepath.Join(cfgDir, "config.toml")
+	origCfg, err := os.ReadFile(cfgPath)
+	if err != nil {
+		t.Fatalf("read config.toml: %v", err)
+	}
+	var filtered []string
+	inQuota := false
+	for _, line := range strings.Split(string(origCfg), "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "[") {
+			inQuota = (trim == "[quota]")
+		}
+		if strings.HasPrefix(trim, "data_dir") || strings.HasPrefix(trim, "runtime_dir") {
+			continue
+		}
+		if inQuota && strings.HasPrefix(trim, "mode") {
+			filtered = append(filtered, `mode = "unlimited"`)
+			continue
+		}
+		filtered = append(filtered, line)
+	}
+	newCfg := "data_dir = \"" + dataDir + "\"\nruntime_dir = \"" + runDir + "\"\n" + strings.Join(filtered, "\n")
+	if err := os.WriteFile(cfgPath, []byte(newCfg), 0o600); err != nil {
+		t.Fatalf("write config.toml: %v", err)
+	}
+	enginesTOML := `[engines.opencode-acp]
+command = "` + fakeBin + `"
+args = []
+unlimited_quota = true
+request_permission = false
+native_shell_deny_fatal = false
+supports_mid_turn_steer = false
+supports_session_load = false
+supports_session_fork = false
+supports_system_prompt_append = false
+supports_pre_tool_use_hook = false
+supports_native_tool_disable = false
+
+[engines.agy-acp]
+command = "` + fakeBin + `"
+args = []
+unlimited_quota = true
+request_permission = false
+native_shell_deny_fatal = true
+supports_mid_turn_steer = true
+supports_session_load = true
+supports_session_fork = true
+supports_system_prompt_append = true
+supports_pre_tool_use_hook = true
+supports_native_tool_disable = false
+
+[engines.local-acp]
+command = "` + fakeBin + `"
+args = []
+unlimited_quota = true
+request_permission = false
+native_shell_deny_fatal = false
+supports_mid_turn_steer = false
+supports_session_load = false
+supports_session_fork = false
+supports_system_prompt_append = false
+supports_pre_tool_use_hook = false
+supports_native_tool_disable = true
+`
+	if err := os.WriteFile(filepath.Join(cfgDir, "engines.toml"), []byte(enginesTOML), 0o600); err != nil {
+		t.Fatalf("write engines.toml: %v", err)
+	}
+}
+
+func TestCtlACPRunEphemeralIPCAndSpill(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+	aceLabBin := filepath.Join(binDir, "ace-lab")
+	if out, err := exec.Command("go", "build", "-o", aceLabBin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build ace-lab: %v\n%s", err, string(out))
+	}
+	aceCtlLink := filepath.Join(binDir, "ace-ctl")
+	if err := os.Symlink(aceLabBin, aceCtlLink); err != nil {
+		t.Fatalf("symlink ace-ctl: %v", err)
+	}
+	fakeBin := buildFakeACPBinary(t, tmp)
+
+	// 1. Direct mode (--archive=false): uses ephemeral IPC socket (even with long TMPDIR),
+	// leaves an existing <runtime_dir>/ipc.sock untouched, and spills > 16 KiB tool output without blobs dir.
+	t.Run("direct_ephemeral_ipc_preserves_daemon_sock_and_spills", func(t *testing.T) {
+		homeDir := filepath.Join(tmp, "home1")
+		cfgDir := filepath.Join(tmp, "cfg1")
+		dataDir := filepath.Join(tmp, "data1")
+		workDir := filepath.Join(tmp, "work1")
+		longTmp := filepath.Join(tmp, strings.Repeat("t", 110))
+		runDir := makeShortRunDir(t)
+		for _, d := range []string{homeDir, workDir, longTmp} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		writeTestACPConfig(t, aceLabBin, cfgDir, dataDir, runDir, fakeBin)
+		// Remove blobs dir to prove direct mode creates a usable ephemeral blobs store.
+		if err := os.RemoveAll(filepath.Join(dataDir, "blobs")); err != nil {
+			t.Fatalf("remove blobs dir: %v", err)
+		}
+
+		// Simulate a live ace-lab daemon holding <runtime_dir>/ipc.sock.
+		daemonSock := filepath.Join(runDir, "ipc.sock")
+		daemonLn, err := mcp.ListenUnixIPC(daemonSock)
+		if err != nil {
+			t.Fatalf("ListenUnixIPC daemonSock: %v", err)
+		}
+		daemonMux := http.NewServeMux()
+		daemonMux.HandleFunc("/ping", func(w http.ResponseWriter, r *http.Request) {
+			if _, werr := w.Write([]byte("daemon-alive")); werr != nil {
+				t.Errorf("write ping response: %v", werr)
+			}
+		})
+		daemonSrv := &http.Server{Handler: daemonMux, ReadHeaderTimeout: 5 * time.Second}
+		go func() {
+			if serr := daemonSrv.Serve(daemonLn); serr != nil && serr != http.ErrServerClosed {
+				t.Logf("daemonSrv serve: %v", serr)
+			}
+		}()
+		t.Cleanup(func() {
+			if cerr := daemonSrv.Close(); cerr != nil {
+				t.Errorf("close daemonSrv: %v", cerr)
+			}
+		})
+		beforeInfo, err := os.Stat(daemonSock)
+		if err != nil {
+			t.Fatalf("stat daemonSock before: %v", err)
+		}
+		beforeStat, ok := beforeInfo.Sys().(*syscall.Stat_t)
+		if !ok {
+			t.Fatalf("expected *syscall.Stat_t, got %T", beforeInfo.Sys())
+		}
+
+		sockRecord := filepath.Join(tmp, "recorded-sock.txt")
+		cmd := exec.Command(aceCtlLink, "acp-run", "--config-dir", cfgDir, "--role", "fast", "--prompt", "test spill")
+		cmd.Dir = workDir
+		cmd.Env = append(os.Environ(),
+			"HOME="+homeDir,
+			"TMPDIR="+longTmp,
+			"FAKE_ACP_RECORD_SOCK_FILE="+sockRecord,
+			"FAKE_ACP_CREATE_AND_SPILL=1",
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("ctl acp-run failed: %v stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+		}
+		var res struct {
+			Archived bool   `json:"archived"`
+			Text     string `json:"text"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("decode acp-run JSON: %v raw=%s", err, stdout.String())
+		}
+		if res.Archived || res.Text != "fake-acp-ok" {
+			t.Fatalf("unexpected acp-run result: %+v", res)
+		}
+
+		recordedBytes, err := os.ReadFile(sockRecord)
+		if err != nil {
+			t.Fatalf("read recorded sock: %v", err)
+		}
+		recordedSock := strings.TrimSpace(string(recordedBytes))
+		if recordedSock == "" || recordedSock == daemonSock {
+			t.Fatalf("ctl acp-run used %q, must be distinct ephemeral socket != %q", recordedSock, daemonSock)
+		}
+		if len(recordedSock) > mcp.MaxUnixSocketPathLen {
+			t.Fatalf("recorded ephemeral sock %q len=%d > %d", recordedSock, len(recordedSock), mcp.MaxUnixSocketPathLen)
+		}
+		if _, err := os.Stat(filepath.Dir(recordedSock)); !os.IsNotExist(err) {
+			t.Fatalf("ephemeral socket dir %s should be removed on teardown, err=%v", filepath.Dir(recordedSock), err)
+		}
+
+		afterInfo, err := os.Stat(daemonSock)
+		if err != nil {
+			t.Fatalf("daemonSock missing after ctl acp-run: %v", err)
+		}
+		afterStat, ok := afterInfo.Sys().(*syscall.Stat_t)
+		if !ok || afterStat.Dev != beforeStat.Dev || afterStat.Ino != beforeStat.Ino {
+			t.Fatalf("daemonSock inode changed: before=%+v after=%+v", beforeStat, afterInfo.Sys())
+		}
+		unixClient := &http.Client{
+			Timeout: 3 * time.Second,
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", daemonSock)
+				},
+			},
+		}
+		resp, err := unixClient.Get("http://unix/ping")
+		if err != nil {
+			t.Fatalf("daemonSock ping failed after ctl acp-run: %v", err)
+		}
+		body, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close ping body: rerr=%v cerr=%v", rerr, cerr)
+		}
+		if string(body) != "daemon-alive" {
+			t.Fatalf("ping body = %q, want daemon-alive", string(body))
+		}
+	})
+
+	// 2. Direct mode (--archive=true): > 16 KiB UTF-8 prompt + assistant text spill cleanly to CAS
+	// with rune-safe truncation <= db.MaxEventSummaryBytes, and > 16 KiB MCP spill succeeds.
+	t.Run("direct_archive_spills_large_utf8_prompt_and_reply", func(t *testing.T) {
+		homeDir := filepath.Join(tmp, "home2")
+		cfgDir := filepath.Join(tmp, "cfg2")
+		dataDir := filepath.Join(tmp, "data2")
+		workDir := filepath.Join(tmp, "work2")
+		runDir := makeShortRunDir(t)
+		for _, d := range []string{homeDir, workDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		writeTestACPConfig(t, aceLabBin, cfgDir, dataDir, runDir, fakeBin)
+
+		// Each CJK rune is 3 UTF-8 bytes; 6000 runes = 18000 bytes (> 16384 and not aligned to 16384).
+		bigPrompt := strings.Repeat("あ", 6000)
+		bigReply := strings.Repeat("漢", 6100)
+		replyFile := filepath.Join(tmp, "big-reply.txt")
+		if err := os.WriteFile(replyFile, []byte(bigReply), 0o600); err != nil {
+			t.Fatalf("write replyFile: %v", err)
+		}
+		cmd := exec.Command(aceCtlLink, "acp-run", "--config-dir", cfgDir, "--role", "fast", "--archive", "--prompt", bigPrompt)
+		cmd.Dir = workDir
+		cmd.Env = append(os.Environ(),
+			"HOME="+homeDir,
+			"FAKE_ACP_CREATE_AND_SPILL=1",
+			"FAKE_ACP_REPLY_FILE="+replyFile,
+		)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("ctl acp-run --archive failed: %v stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+		}
+		var res struct {
+			SessionID string `json:"session_id"`
+			Archived  bool   `json:"archived"`
+			Text      string `json:"text"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+			t.Fatalf("decode archived acp-run JSON: %v raw=%s", err, stdout.String())
+		}
+		if !res.Archived || res.SessionID == "" || res.Text != bigReply {
+			t.Fatalf("unexpected archived result: id=%q archived=%v textLen=%d", res.SessionID, res.Archived, len(res.Text))
+		}
+
+		blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+		if err != nil {
+			t.Fatalf("open blobs: %v", err)
+		}
+		store, err := db.Open(context.Background(), filepath.Join(dataDir, "db", "core.db"), blobStore)
+		if err != nil {
+			t.Fatalf("open core.db: %v", err)
+		}
+		defer func() {
+			if cerr := store.Close(); cerr != nil {
+				t.Errorf("close core.db: %v", cerr)
+			}
+		}()
+		var attn string
+		if err := store.Reader().QueryRow(`SELECT attention_state FROM sessions WHERE id = ?;`, res.SessionID).Scan(&attn); err != nil {
+			t.Fatalf("query session attention_state: %v", err)
+		}
+		if attn != "archived" {
+			t.Fatalf("attention_state = %q, want archived", attn)
+		}
+		verifyEventBlob := func(kind, wantFull string) {
+			t.Helper()
+			var summary, sha string
+			if err := store.Reader().QueryRow(`SELECT summary_text, COALESCE(payload_blob_sha256, '') FROM events WHERE session_id = ? AND kind = ? ORDER BY seq ASC LIMIT 1;`, res.SessionID, kind).Scan(&summary, &sha); err != nil {
+				t.Fatalf("query %s event: %v", kind, err)
+			}
+			if len(summary) > db.MaxEventSummaryBytes || !utf8.ValidString(summary) {
+				t.Fatalf("%s summary invalid: len=%d validUTF8=%v", kind, len(summary), utf8.ValidString(summary))
+			}
+			if sha == "" {
+				t.Fatalf("%s missing payload_blob_sha256", kind)
+			}
+			var relPath, comp string
+			if err := store.Reader().QueryRow(`SELECT storage_rel_path, compression FROM attachments WHERE sha256 = ?;`, sha).Scan(&relPath, &comp); err != nil {
+				t.Fatalf("query %s attachment %s: %v", kind, sha, err)
+			}
+			gotFull, gerr := blobStore.Get(relPath, comp)
+			if gerr != nil {
+				t.Fatalf("get %s blob %s (%s): %v", kind, sha, relPath, gerr)
+			}
+			if string(gotFull) != wantFull {
+				t.Fatalf("%s blob len=%d, want %d", kind, len(gotFull), len(wantFull))
+			}
+		}
+		verifyEventBlob("user_message", bigPrompt)
+		verifyEventBlob("assistant_message", bigReply)
+		var toolSpillSHA string
+		if err := store.Reader().QueryRow(`SELECT COALESCE(payload_blob_sha256, '') FROM events WHERE session_id = ? AND kind = 'tool_group' LIMIT 1;`, res.SessionID).Scan(&toolSpillSHA); err != nil {
+			t.Fatalf("query tool_group spill event: %v", err)
+		}
+		if toolSpillSHA == "" {
+			t.Fatalf("expected tool_group spill blob SHA")
+		}
+	})
+
+	// 3. Remote mode (--addr --archive): prints final PATCH archived session JSON rather than initial running payload.
+	t.Run("remote_addr_archive_prints_final_json", func(t *testing.T) {
+		var patchSeen bool
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			switch {
+			case r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions":
+				if _, err := w.Write([]byte(`{"id":"sess-remote-1","attention_state":"running"}`)); err != nil {
+					t.Errorf("write POST response: %v", err)
+				}
+			case r.Method == http.MethodGet && r.URL.Path == "/api/v1/sessions/sess-remote-1":
+				if _, err := w.Write([]byte(`{"session":{"id":"sess-remote-1","attention_state":"idle"}}`)); err != nil {
+					t.Errorf("write GET response: %v", err)
+				}
+			case r.Method == http.MethodPatch && r.URL.Path == "/api/v1/sessions/sess-remote-1":
+				patchSeen = true
+				if _, err := w.Write([]byte(`{"id":"sess-remote-1","attention_state":"archived"}`)); err != nil {
+					t.Errorf("write PATCH response: %v", err)
+				}
+			default:
+				http.NotFound(w, r)
+			}
+		}))
+		defer srv.Close()
+
+		cmd := exec.Command(aceCtlLink, "acp-run", "--addr", srv.URL, "--role", "fast", "--archive", "--prompt", "hi")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("ctl acp-run --addr --archive failed: %v stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+		}
+		if !patchSeen {
+			t.Fatalf("expected PATCH /api/v1/sessions/sess-remote-1")
+		}
+		var out struct {
+			ID             string `json:"id"`
+			AttentionState string `json:"attention_state"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &out); err != nil {
+			t.Fatalf("decode remote archive JSON: %v raw=%s", err, stdout.String())
+		}
+		if out.ID != "sess-remote-1" || out.AttentionState != "archived" {
+			t.Fatalf("got %+v, want id=sess-remote-1 attention_state=archived", out)
+		}
+	})
+}
+
+func TestDaemonFlowAgentRunnerScratchAndSpill(t *testing.T) {
+	tmp := t.TempDir()
+	binDir := filepath.Join(tmp, "bin")
+	if err := os.MkdirAll(binDir, 0o755); err != nil {
+		t.Fatalf("mkdir binDir: %v", err)
+	}
+	aceLabBin := filepath.Join(binDir, "ace-lab")
+	if out, err := exec.Command("go", "build", "-o", aceLabBin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build ace-lab: %v\n%s", err, string(out))
+	}
+	fakeBin := buildFakeACPBinary(t, tmp)
+	cfgDir := filepath.Join(tmp, "cfg")
+	dataDir := filepath.Join(tmp, "data")
+	runDir := makeShortRunDir(t)
+	writeTestACPConfig(t, aceLabBin, cfgDir, dataDir, runDir, fakeBin)
+
+	bundle, err := config.LoadConfigBundle(cfgDir)
+	if err != nil {
+		t.Fatalf("LoadConfigBundle: %v", err)
+	}
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	ctx := context.Background()
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close db: %v", cerr)
+		}
+	}()
+
+	sockDir, sockPath, err := makeEphemeralIPCSockDir()
+	if err != nil {
+		t.Fatalf("makeEphemeralIPCSockDir: %v", err)
+	}
+	defer func() {
+		if rerr := os.RemoveAll(sockDir); rerr != nil {
+			t.Errorf("remove sockDir: %v", rerr)
+		}
+	}()
+	ipcLn, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(cfgDir))
+	mcpSrv := mcp.NewServer(store, blobStore, broker)
+	ipcMux := http.NewServeMux()
+	ipcMux.Handle("POST /internal/ipc/mcp", mcpSrv.NewIPCHandler())
+	ipcMux.HandleFunc("POST /internal/ipc/pre-tool-use", acp.NewPreToolUseIPCHandlerWithPolicy(mcpSrv, nil))
+	ipcSrv := &http.Server{Handler: ipcMux, ReadHeaderTimeout: 5 * time.Second}
+	go func() {
+		if serr := ipcSrv.Serve(ipcLn); serr != nil && serr != http.ErrServerClosed {
+			t.Logf("ipcSrv serve: %v", serr)
+		}
+	}()
+	defer func() {
+		if cerr := ipcSrv.Close(); cerr != nil {
+			t.Errorf("close ipcSrv: %v", cerr)
+		}
+	}()
+
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(blobStore),
+	)
+	defer mgr.Shutdown(context.Background())
+
+	cwdRecord := filepath.Join(tmp, "flow-cwd.txt")
+	t.Setenv("FAKE_ACP_RECORD_CWD_FILE", cwdRecord)
+	t.Setenv("FAKE_ACP_CREATE_AND_SPILL", "1")
+
+	runner := newDaemonFlowAgentRunner(store, mgr, mcpSrv, bundle, sockPath, aceLabBin)
+	sessID := "flow:run-1:node-1"
+	res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+		RunID:        "run-1",
+		NodeID:       "node-1",
+		WorktreePath: "",
+		SessionID:    sessID,
+		Prompt:       "run projectless flow node",
+	})
+	if err != nil || res.Failed {
+		t.Fatalf("RunAgentNode failed: res=%+v err=%v", res, err)
+	}
+
+	wantScratch := filepath.Join(dataDir, "scratch", "flow_run-1_node-1")
+	gotCWDB, err := os.ReadFile(cwdRecord)
+	if err != nil {
+		t.Fatalf("read cwdRecord: %v", err)
+	}
+	if strings.TrimSpace(string(gotCWDB)) != wantScratch {
+		t.Fatalf("flow node cwd = %q, want %q", strings.TrimSpace(string(gotCWDB)), wantScratch)
+	}
+	info, err := os.Stat(wantScratch)
+	if err != nil || info.Mode().Perm() != 0o700 {
+		t.Fatalf("scratch dir %s info=%v err=%v, want mode 0700", wantScratch, info, err)
+	}
+
+	var dbWT, attn string
+	if err := store.Reader().QueryRow(`SELECT worktree_path, attention_state FROM sessions WHERE id = ?;`, sessID).Scan(&dbWT, &attn); err != nil {
+		t.Fatalf("query flow session row: %v", err)
+	}
+	if dbWT != wantScratch || attn != "idle" {
+		t.Fatalf("flow session row = (worktree=%q, attention=%q), want (%q, idle)", dbWT, attn, wantScratch)
+	}
+	var spillSHA string
+	if err := store.Reader().QueryRow(`SELECT COALESCE(payload_blob_sha256, '') FROM events WHERE session_id = ? AND kind = 'tool_group' LIMIT 1;`, sessID).Scan(&spillSHA); err != nil {
+		t.Fatalf("query flow tool_group spill event: %v", err)
+	}
+	if spillSHA == "" {
+		t.Fatalf("expected persisted tool_group spill event for flow session")
+	}
+	var spillRel, spillComp string
+	if err := store.Reader().QueryRow(`SELECT storage_rel_path, compression FROM attachments WHERE sha256 = ?;`, spillSHA).Scan(&spillRel, &spillComp); err != nil {
+		t.Fatalf("query flow spill attachment %s: %v", spillSHA, err)
+	}
+	if _, err := blobStore.Get(spillRel, spillComp); err != nil {
+		t.Fatalf("load spilled blob %s (%s): %v", spillSHA, spillRel, err)
 	}
 }
