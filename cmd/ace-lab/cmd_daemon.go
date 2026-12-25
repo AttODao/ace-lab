@@ -1,0 +1,382 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/blobs"
+	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/mcp"
+	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/server"
+	"github.com/AttODao/ace-lab/internal/ship"
+	"github.com/AttODao/ace-lab/internal/web"
+)
+
+func cmdDaemon(args []string, stdout, stderr io.Writer) error {
+	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
+	var bf bundleFlags
+	bf.register(fs, defaultConfigDir())
+	dataDirOverride := fs.String("data-dir", "", "override data_dir")
+	runtimeDirOverride := fs.String("runtime-dir", "", "override runtime_dir")
+	listenOverride := fs.String("listen", "", "override listen_addr")
+	compatOverride := fs.String("compat-listen", "", "override compat_status_listen")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	bundle, err := bf.load()
+	if err != nil {
+		return err
+	}
+	applyDaemonDirOverrides(&bundle.Daemon, *dataDirOverride, *runtimeDirOverride, *listenOverride, *compatOverride)
+
+	if err := lintKnowledgeDirs(&bundle.Daemon, "", false, stderr); err != nil {
+		return err
+	}
+
+	// Acquire single-leader exclusive flock on <runtime_dir>/leader.lock.
+	leader, err := acp.AcquireLeaderLock(bundle.Daemon.RuntimeDir)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := leader.Release(); rerr != nil {
+			if _, werr := fmt.Fprintf(stderr, "release leader.lock: %v\n", rerr); werr != nil {
+				return
+			}
+		}
+	}()
+
+	blobStore, err := blobs.NewStore(filepath.Join(bundle.Daemon.DataDir, "blobs"))
+	if err != nil {
+		return err
+	}
+	var dbOpts []db.Option
+	if bundle.Daemon.ArchiveDBPath != "" {
+		dbOpts = append(dbOpts, db.WithArchiveDBPath(bundle.Daemon.ArchiveDBPath))
+	}
+	ctx := context.Background()
+	coreDBPath := filepath.Join(bundle.Daemon.DataDir, "db", "core.db")
+	store, err := db.Open(ctx, coreDBPath, blobStore, dbOpts...)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			if _, werr := fmt.Fprintf(stderr, "close db: %v\n", cerr); werr != nil {
+				return
+			}
+		}
+	}()
+
+	bus := notify.NewEventBus(server.DefaultStreamBufferSize)
+	sinks, err := buildNotificationSinks(bundle.Daemon.Notifications)
+	if err != nil {
+		return err
+	}
+	outbox, err := notify.NewOutboxWorker(store, sinks)
+	if err != nil {
+		return err
+	}
+
+	stack, err := buildExecutionStack(bundle, bf.configDir, store, blobStore, bus)
+	if err != nil {
+		return err
+	}
+
+	sockPath := filepath.Join(bundle.Daemon.RuntimeDir, "ipc.sock")
+	aceBin, xerr := os.Executable()
+	if xerr != nil {
+		aceBin = "ace-lab"
+	}
+	rewindCtrl := &lazyRewindController{}
+	cpMgr := ship.NewCheckpointManager(store, bundle.Daemon.RuntimeDir,
+		ship.WithRetention(bundle.Daemon.Ship.CheckpointMaxTurns, bundle.Daemon.Ship.CheckpointRetentionDays),
+		ship.WithWorkerController(rewindCtrl),
+		ship.WithContextHandoffRunner(rewindCtrl),
+	)
+	flowAgentRunner := newDaemonFlowAgentRunner(store, stack.acpMgr, stack.mcpSrv, bundle, sockPath, aceBin)
+	flowEngine, err := flow.NewFlowEngine(store,
+		flow.WithWorktreesRoot(filepath.Join(bundle.Daemon.DataDir, "worktrees")),
+		flow.WithBackend(stack.execRouter),
+		flow.WithAgentRunner(flowAgentRunner),
+		flow.WithAutoRepair(true),
+		flow.WithEventBus(bus),
+		flow.WithOutbox(outbox),
+		flow.WithCheckpoints(cpMgr),
+	)
+	if err != nil {
+		return err
+	}
+
+	// Recover interrupted sessions and flow runs left by prior crash.
+	if _, uerr := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE attention_state = 'running';`,
+		time.Now().Unix(),
+	); uerr != nil {
+		return fmt.Errorf("daemon: recover running sessions: %w", uerr)
+	}
+	if _, _, rerr := flowEngine.RecoverInterruptedRuns(ctx); rerr != nil {
+		return fmt.Errorf("daemon: recover interrupted flow runs: %w", rerr)
+	}
+
+	srv, err := server.New(server.Options{
+		Bundle:      bundle,
+		ConfigDir:   bf.configDir,
+		Store:       store,
+		Blobs:       blobStore,
+		Policy:      stack.broker,
+		Bus:         bus,
+		Outbox:      outbox,
+		Quota:       stack.quotaGuard,
+		MCP:         stack.mcpSrv,
+		ACP:         stack.acpMgr,
+		Backend:     stack.execRouter,
+		Checkpoints: cpMgr,
+		Flow:        flowEngine,
+		StaticFS:    web.StaticFS(),
+		OnError: func(e error) {
+			if _, werr := fmt.Fprintf(stderr, "server error: %v\n", e); werr != nil {
+				return
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	rewindCtrl.srv.Store(srv)
+	if err := srv.SyncProjects(ctx); err != nil {
+		return err
+	}
+
+	ipcLn, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if rerr := os.Remove(sockPath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			if _, werr := fmt.Fprintf(stderr, "remove ipc.sock: %v\n", rerr); werr != nil {
+				return
+			}
+		}
+	}()
+
+	httpLn, err := net.Listen("tcp", bundle.Daemon.ListenAddr)
+	if err != nil {
+		if cerr := ipcLn.Close(); cerr != nil {
+			return errors.Join(err, cerr)
+		}
+		return err
+	}
+
+	var compatLn net.Listener
+	var compatSrv *http.Server
+	if strings.TrimSpace(bundle.Daemon.CompatStatusListen) != "" {
+		compatLn, err = net.Listen("tcp", bundle.Daemon.CompatStatusListen)
+		if err != nil {
+			c1 := httpLn.Close()
+			c2 := ipcLn.Close()
+			return errors.Join(err, c1, c2)
+		}
+		compatSrv = &http.Server{Handler: srv.CompatStatusHandler(), ReadHeaderTimeout: 10 * time.Second}
+	}
+
+	ipcSrv := &http.Server{Handler: srv.IPCHandler(), ReadHeaderTimeout: 10 * time.Second}
+	httpSrv := &http.Server{Handler: srv.Handler(), ReadHeaderTimeout: 10 * time.Second}
+
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	defer bgCancel()
+	var bgWG sync.WaitGroup
+	bgWG.Add(3)
+	go func() {
+		defer bgWG.Done()
+		if oerr := outbox.Run(bgCtx); oerr != nil && !errors.Is(oerr, context.Canceled) {
+			if _, werr := fmt.Fprintf(stderr, "outbox worker: %v\n", oerr); werr != nil {
+				return
+			}
+		}
+	}()
+	go func() {
+		defer bgWG.Done()
+		stack.acpMgr.StartIdleReaper(bgCtx, 30*time.Second)
+	}()
+	go func() {
+		defer bgWG.Done()
+		sweepTicker := time.NewTicker(1 * time.Hour)
+		defer sweepTicker.Stop()
+		for {
+			select {
+			case <-bgCtx.Done():
+				return
+			case <-sweepTicker.C:
+				if _, serr := flowEngine.SweepExpiredNodes(bgCtx); serr != nil && !errors.Is(serr, context.Canceled) {
+					if _, werr := fmt.Fprintf(stderr, "flow sweep: %v\n", serr); werr != nil {
+						return
+					}
+				}
+			}
+		}
+	}()
+
+	errCh := make(chan error, 3)
+	go func() {
+		if serr := ipcSrv.Serve(ipcLn); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("ipc server: %w", serr)
+		}
+	}()
+	go func() {
+		if serr := httpSrv.Serve(httpLn); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			errCh <- fmt.Errorf("http server: %w", serr)
+		}
+	}()
+	if compatSrv != nil && compatLn != nil {
+		go func() {
+			if serr := compatSrv.Serve(compatLn); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+				errCh <- fmt.Errorf("compat server: %w", serr)
+			}
+		}()
+	}
+
+	if _, werr := fmt.Fprintf(stdout, "ace-lab daemon listening on http://%s (ipc: %s)\n", httpLn.Addr().String(), sockPath); werr != nil {
+		return werr
+	}
+
+	sigCh := make(chan os.Signal, 2)
+	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
+
+	var serveErr error
+	select {
+	case <-sigCh:
+	case serveErr = <-errCh:
+	}
+
+	// 3-phase graceful shutdown.
+	// Phase 1: enter draining mode, broadcast WS reconnect_hint, stop accepting new HTTP requests.
+	srv.SetDraining(true)
+	srv.BroadcastReconnectHint(1500)
+	grace := time.Duration(bundle.Daemon.GraceSeconds) * time.Second
+	if grace <= 0 {
+		grace = 30 * time.Second
+	}
+	phase1Ctx, phase1Cancel := context.WithTimeout(context.Background(), grace)
+	if herr := httpSrv.Shutdown(phase1Ctx); herr != nil {
+		serveErr = errors.Join(serveErr, herr)
+	}
+	phase1Cancel()
+
+	// Phase 2: stop active turns, capture shadow git checkpoints for active git-backed sessions,
+	// and shut down warm ACP workers + local/offload executors in parallel while preserving prompt_queue.
+	phase2Ctx, phase2Cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	if serr := srv.Shutdown(phase2Ctx); serr != nil {
+		serveErr = errors.Join(serveErr, serr)
+	}
+	captureActiveSessionCheckpoints(phase2Ctx, store, cpMgr, stderr)
+	var shutWG sync.WaitGroup
+	var execShutErr error
+	shutWG.Add(2)
+	go func() {
+		defer shutWG.Done()
+		stack.acpMgr.Shutdown(phase2Ctx)
+	}()
+	go func() {
+		defer shutWG.Done()
+		execShutErr = stack.execRouter.Shutdown(phase2Ctx)
+	}()
+	shutWG.Wait()
+	if execShutErr != nil {
+		serveErr = errors.Join(serveErr, execShutErr)
+	}
+	bgCancel()
+	bgWG.Wait()
+	phase2Cancel()
+
+	// Phase 3: close IPC and compat listeners cleanly with a fresh bounded context.
+	phase3Ctx, phase3Cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer phase3Cancel()
+	if ierr := ipcSrv.Shutdown(phase3Ctx); ierr != nil {
+		serveErr = errors.Join(serveErr, ierr)
+	}
+	if compatSrv != nil {
+		if cerr := compatSrv.Shutdown(phase3Ctx); cerr != nil {
+			serveErr = errors.Join(serveErr, cerr)
+		}
+	}
+	return serveErr
+}
+
+func captureActiveSessionCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.CheckpointManager, stderr io.Writer) {
+	if store == nil || cpMgr == nil {
+		return
+	}
+	type activeSess struct {
+		id        string
+		projectID string
+		worktree  string
+		turnCount int
+	}
+	rows, err := store.Reader().QueryContext(ctx,
+		`SELECT id, primary_project_id, worktree_path, turn_count FROM sessions WHERE attention_state IN ('running', 'waiting_exec') AND primary_project_id IS NOT NULL AND worktree_path != '';`,
+	)
+	if err != nil {
+		if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint query: %v\n", err); werr != nil {
+			return
+		}
+		return
+	}
+	var list []activeSess
+	for rows.Next() {
+		var a activeSess
+		if serr := rows.Scan(&a.id, &a.projectID, &a.worktree, &a.turnCount); serr != nil {
+			cerr := rows.Close()
+			if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint scan: %v\n", errors.Join(serr, cerr)); werr != nil {
+				return
+			}
+			return
+		}
+		list = append(list, a)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint rows: %v\n", rerr); werr != nil {
+			return
+		}
+	}
+	if cerr := rows.Close(); cerr != nil {
+		if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint close: %v\n", cerr); werr != nil {
+			return
+		}
+	}
+	for _, a := range list {
+		pid := a.projectID
+		turn := a.turnCount
+		if turn < 1 {
+			turn = 1
+		}
+		if _, cerr := cpMgr.CaptureCheckpoint(ctx, ship.CaptureCheckpointRequest{
+			SessionID:          a.id,
+			PrimaryProjectID:   &pid,
+			WorktreePath:       a.worktree,
+			TurnSeq:            turn,
+			VerificationStatus: "pending",
+		}); cerr != nil {
+			if _, werr := fmt.Fprintf(stderr, "shutdown checkpoint %s: %v\n", a.id, cerr); werr != nil {
+				return
+			}
+		}
+	}
+}

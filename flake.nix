@@ -203,7 +203,9 @@
               fi
               test ! -e ${aceLab}/bin/ace-fake-acp
               test -L ${aceLab}/bin/ace-ctl && test -L ${aceLab}/bin/ace-migrate
-              node --check internal/web/static/app.js
+              for js in internal/web/static/js/*.js internal/web/static/app.js; do
+                node --check "$js"
+              done
               go test -count=1 -run 'TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage|TestPartIZeroPartIILeakageASTAndTextScan|TestNoSwallowedErrorsAST' ./internal/web ./internal/config
               runHook postCheck
             '';

@@ -1,0 +1,803 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/gitlock"
+	"github.com/AttODao/ace-lab/internal/glob"
+	"github.com/AttODao/ace-lab/internal/knowledge"
+	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/quota"
+	"github.com/oklog/ulid/v2"
+)
+
+func (s *Server) registerSessionRoutes() {
+	s.mux.HandleFunc("GET /api/v1/sessions", s.handleListSessions)
+	s.mux.HandleFunc("POST /api/v1/sessions", s.handleCreateSession)
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSession)
+	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.handlePatchSession)
+	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleDeleteSession)
+
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/messages", s.handlePostMessage)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/handoff-reply", s.handleHandoffReply)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/stop", s.handleStopSession)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/unlock", s.handleUnlockSession)
+	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}/model", s.handlePatchSessionModel)
+	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}/project", s.handlePatchSessionProject)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/rewind", s.handleRewindSession)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/handoff", s.handleHandoffSession)
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/evidence", s.handleGetEvidence)
+
+	s.mux.HandleFunc("POST /api/v1/workers/stop-all", s.handleStopAllWorkers)
+}
+
+func (s *Server) projectConfigByID(id string) (config.ProjectConfig, bool) {
+	for _, p := range s.cfg.Projects {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return config.ProjectConfig{}, false
+}
+
+func (s *Server) findRoleBinding(roleID string) (config.RoleBinding, bool) {
+	if b, ok := s.bundle.Routing.Roles[config.RoleID(roleID)]; ok {
+		return b, true
+	}
+	if b, ok := s.bundle.Routing.OptionalProfiles[roleID]; ok {
+		return b, true
+	}
+	return config.RoleBinding{}, false
+}
+
+func (s *Server) buildPolicyContext(ctx context.Context, row sessionRow) policy.SessionContext {
+	var linkedPaths []string
+	var linkedIDs []string
+	if row.LinkedProjectIDs != "" && row.LinkedProjectIDs != "[]" {
+		if err := json.Unmarshal([]byte(row.LinkedProjectIDs), &linkedIDs); err == nil {
+			for _, lid := range linkedIDs {
+				if pc, ok := s.projectConfigByID(lid); ok && pc.RootPath != "" {
+					linkedPaths = append(linkedPaths, pc.RootPath)
+				} else {
+					var rp string
+					if qerr := s.store.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, lid).Scan(&rp); qerr == nil && rp != "" {
+						linkedPaths = append(linkedPaths, rp)
+					}
+				}
+			}
+		}
+	}
+	editMode := "fuzzy_4stage"
+	blockMut := true
+	if prof, ok := s.bundle.Profiles[row.BehaviorProfileID]; ok {
+		if prof.EditStrategy.Mode != "" {
+			editMode = prof.EditStrategy.Mode
+		}
+		blockMut = prof.EditStrategy.BlockShellFileMutation
+	}
+	return policy.SessionContext{
+		SessionID:               row.ID,
+		PrimaryProjectID:        row.PrimaryProjectID,
+		WorktreePath:            row.WorktreePath,
+		LinkedProjectPaths:      linkedPaths,
+		Mode:                    row.Mode,
+		EditStrategyMode:        editMode,
+		BlockShellFileMutation:  blockMut,
+		ConsecutiveGateFailures: row.ConsecutiveGateFailures,
+	}
+}
+
+func (s *Server) worktreesRoot() string {
+	return filepath.Join(s.cfg.DataDir, "worktrees")
+}
+
+func (s *Server) scratchDirForSession(sessionID string) string {
+	return filepath.Join(s.cfg.DataDir, "scratch", sessionID)
+}
+
+func (s *Server) isModelDisallowed(modelID string) (bool, error) {
+	for _, pat := range s.bundle.Routing.DisallowModels {
+		ok, err := glob.MatchGlobstar(pat, modelID)
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	afterSeq, err := parseAfterSeq(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	projMap, projList, err := s.loadProjectMap(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	rows, err := s.queryAllSessions(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	general := generalBucketView{
+		ID:          nil,
+		Monogram:    "GN",
+		DisplayName: "General",
+		AccentToken: "neutral",
+	}
+	needsAttn := []sessionView{}
+	activeNow := []sessionView{}
+	recent := []sessionView{}
+	offloadLeases := []map[string]string{}
+	runningCount := 0
+
+	projCounts := make(map[string]int)
+	projAttn := make(map[string]int)
+	for _, r := range rows {
+		sv := toSessionView(r, projMap)
+		if r.ExecutionLeaseID != nil && *r.ExecutionLeaseID != "" {
+			offloadLeases = append(offloadLeases, map[string]string{
+				"session_id": r.ID,
+				"lease_id":   *r.ExecutionLeaseID,
+			})
+		}
+		isAttn := r.AttentionState == "handoff" || r.AttentionState == "blocked" || r.AttentionState == "errored"
+		if r.AttentionState == "running" || r.AttentionState == "waiting_exec" {
+			runningCount++
+		}
+		if r.PrimaryProjectID == nil || *r.PrimaryProjectID == "" {
+			general.SessionCount++
+			if isAttn {
+				general.NeedsAttentionCount++
+			}
+		} else {
+			projCounts[*r.PrimaryProjectID]++
+			if isAttn {
+				projAttn[*r.PrimaryProjectID]++
+			}
+		}
+		switch r.AttentionState {
+		case "handoff", "blocked", "errored":
+			needsAttn = append(needsAttn, sv)
+		case "running", "waiting_exec":
+			activeNow = append(activeNow, sv)
+		case "archived":
+			// Excluded from active sidebar hydration.
+		default:
+			recent = append(recent, sv)
+		}
+	}
+	for i := range projList {
+		projList[i].SessionCount = projCounts[projList[i].ID]
+		projList[i].NeedsAttentionCount = projAttn[projList[i].ID]
+	}
+	if projList == nil {
+		projList = []projectView{}
+	}
+
+	eventsDelta, err := s.queryEventsAfter(ctx, afterSeq, 500)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if eventsDelta == nil {
+		eventsDelta = []eventView{}
+	}
+	var latestSeq int64
+	if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&latestSeq); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to query latest seq")
+		return
+	}
+
+	flows, err := s.listFlowSummaries(ctx, true)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	var quotaSnap []quota.Status
+	if s.quota != nil {
+		quotaSnap = s.quota.Snapshot()
+	}
+	if quotaSnap == nil {
+		quotaSnap = []quota.Status{}
+	}
+
+	warmWorkers := 0
+	if s.acp != nil {
+		warmWorkers = s.acp.ActiveWarmWorkers()
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"projects":       projList,
+		"general_bucket": general,
+		"workers_summary": map[string]int{
+			"warm":     warmWorkers,
+			"max_warm": s.cfg.MaxWarmWorkers,
+			"running":  runningCount,
+		},
+		"quota":          quotaSnap,
+		"offload_leases": offloadLeases,
+		"sessions": map[string]any{
+			"needs_attention": needsAttn,
+			"active_now":      activeNow,
+			"recent":          recent,
+		},
+		"active_flows": flows,
+		"events_delta": eventsDelta,
+		"latest_seq":   latestSeq,
+	})
+}
+
+func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	projectFilter := strings.TrimSpace(r.URL.Query().Get("project"))
+	if projectFilter == "" {
+		projectFilter = "ALL"
+	}
+	query := strings.TrimSpace(r.URL.Query().Get("q"))
+	includeArchive := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("include_archive")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "true", "1":
+			includeArchive = true
+		case "false", "0":
+			includeArchive = false
+		default:
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid include_archive value")
+			return
+		}
+	}
+
+	projMap, _, err := s.loadProjectMap(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	allRows, err := s.queryAllSessions(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	var matchedIDs map[string]bool
+	if query != "" {
+		hits, serr := s.store.SearchEvents(ctx, projectFilter, query)
+		if serr != nil {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", serr.Error())
+			return
+		}
+		matchedIDs = make(map[string]bool, len(hits))
+		for _, h := range hits {
+			matchedIDs[h.SessionID] = true
+		}
+	}
+
+	results := []sessionView{}
+	for _, row := range allRows {
+		if !includeArchive && row.AttentionState == "archived" {
+			continue
+		}
+		sv := toSessionView(row, projMap)
+		if matchedIDs != nil {
+			if !matchedIDs[row.ID] {
+				continue
+			}
+		} else if projectFilter != "ALL" {
+			if projectFilter == "GENERAL" {
+				if row.PrimaryProjectID != nil && *row.PrimaryProjectID != "" {
+					continue
+				}
+			} else if !sessionMatchesMonogram(sv, projectFilter, projMap) {
+				continue
+			}
+		}
+		results = append(results, sv)
+	}
+
+	if includeArchive && s.store.Archive() != nil {
+		archViews, aerr := s.queryArchiveSessions(ctx, projectFilter, query)
+		if aerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "archive_error", aerr.Error())
+			return
+		}
+		results = append(results, archViews...)
+	}
+
+	sort.Slice(results, func(i, j int) bool {
+		if results[i].UpdatedAt != results[j].UpdatedAt {
+			return results[i].UpdatedAt > results[j].UpdatedAt
+		}
+		return results[i].ID < results[j].ID
+	})
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"sessions": results,
+	})
+}
+
+func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PrimaryProjectID *string  `json:"primary_project_id"`
+		LinkedProjectIDs []string `json:"linked_project_ids"`
+		Title            string   `json:"title"`
+		Mode             string   `json:"mode"`
+		UnattendedMode   bool     `json:"unattended_mode"`
+		TaskKind         string   `json:"task_kind"`
+		RoleID           string   `json:"role_id"`
+		InitialMessage   *string  `json:"initial_message"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	ctx := r.Context()
+
+	mode := req.Mode
+	if mode == "" {
+		mode = "act"
+	}
+	if mode != "act" && mode != "ask_plan" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_mode", "mode must be act or ask_plan")
+		return
+	}
+	taskKind := req.TaskKind
+	if taskKind == "" {
+		taskKind = "general"
+	}
+	roleID := req.RoleID
+	if roleID == "" {
+		roleID = string(config.RoleImplementer)
+	}
+	binding, ok := s.findRoleBinding(roleID)
+	if !ok {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_role", fmt.Sprintf("unknown role %q", roleID))
+		return
+	}
+	if disallowed, derr := s.isModelDisallowed(binding.Model); derr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "config_error", derr.Error())
+		return
+	} else if disallowed {
+		writeJSONError(w, http.StatusUnprocessableEntity, "disallowed_model", fmt.Sprintf("model %q is disallowed", binding.Model))
+		return
+	}
+
+	hasInitMsg := req.InitialMessage != nil && strings.TrimSpace(*req.InitialMessage) != ""
+	if hasInitMsg && s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new turn dispatch")
+		return
+	}
+
+	// Validate quota BEFORE creating any DB rows or scratch directories (S9 hygiene).
+	if hasInitMsg && s.quota != nil {
+		if _, qerr := s.quota.CheckBeforeTurn(ctx, binding.Engine, binding.Model); qerr != nil {
+			writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
+			return
+		}
+	}
+
+	projMap, _, err := s.loadProjectMap(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	var primaryPtr *string
+	if req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
+		pid := strings.TrimSpace(*req.PrimaryProjectID)
+		if _, exists := projMap[pid]; !exists {
+			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown primary_project_id %q", pid))
+			return
+		}
+		primaryPtr = &pid
+	}
+	dedupLinked := make([]string, 0, len(req.LinkedProjectIDs))
+	seenLinked := make(map[string]bool)
+	for _, lid := range req.LinkedProjectIDs {
+		lid = strings.TrimSpace(lid)
+		if lid == "" || seenLinked[lid] || (primaryPtr != nil && lid == *primaryPtr) {
+			continue
+		}
+		if _, exists := projMap[lid]; !exists {
+			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown linked_project_id %q", lid))
+			return
+		}
+		seenLinked[lid] = true
+		dedupLinked = append(dedupLinked, lid)
+	}
+
+	sessionID := ulid.Make().String()
+	title := strings.TrimSpace(req.Title)
+	if title == "" {
+		if primaryPtr == nil {
+			title = "General"
+		} else {
+			title = projMap[*primaryPtr].DisplayName
+		}
+	}
+
+	var worktreePath string
+	var gitBranch *string
+	committed := false
+	if primaryPtr == nil {
+		worktreePath = s.scratchDirForSession(sessionID)
+		if err := os.MkdirAll(worktreePath, 0o700); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "io_error", "failed to create scratch directory: "+err.Error())
+			return
+		}
+		defer func() {
+			if !committed {
+				if remErr := os.RemoveAll(worktreePath); remErr != nil {
+					s.reportErr(remErr)
+				}
+			}
+		}()
+	} else {
+		pv := projMap[*primaryPtr]
+		worktreePath = pv.RootPath
+		b := "ace/" + sessionID
+		gitBranch = &b
+	}
+
+	nowUnix := s.clock.Now().Unix()
+	attnState := "idle"
+	turnCount := 0
+	if hasInitMsg {
+		turnCount = 1
+		if !s.fixtureMode && s.acp != nil {
+			attnState = "running"
+		}
+	}
+
+	tx, err := s.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	defer func() {
+		if !committed {
+			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+				s.reportErr(rerr)
+			}
+		}
+	}()
+
+	if err := s.store.InsertSessionTx(ctx, tx, db.SessionRecord{
+		ID:                sessionID,
+		PrimaryProjectID:  primaryPtr,
+		LinkedProjectIDs:  dedupLinked,
+		Title:             title,
+		Source:            "web",
+		TaskKind:          taskKind,
+		Mode:              mode,
+		UnattendedMode:    req.UnattendedMode,
+		WorktreePath:      worktreePath,
+		GitBranch:         gitBranch,
+		RoleID:            roleID,
+		EngineID:          binding.Engine,
+		ModelID:           binding.Model,
+		BehaviorProfileID: binding.BehaviorProfile,
+		AttentionState:    attnState,
+		UpdatedAt:         nowUnix,
+	}); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to create session: "+err.Error())
+		return
+	}
+	if turnCount > 0 {
+		if _, err := tx.ExecContext(ctx, `UPDATE sessions SET turn_count = ? WHERE id = ?;`, turnCount, sessionID); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
+
+	summary := "Session created"
+	evTurnSeq := 0
+	evKind := "state_delta"
+	if hasInitMsg {
+		summary = procutil.TruncateUTF8Bytes(strings.TrimSpace(*req.InitialMessage), db.MaxEventSummaryBytes)
+		evTurnSeq = 1
+		evKind = "user_message"
+	}
+	seq, err := s.store.InsertEventTx(ctx, tx, db.EventRecord{
+		SessionID:   sessionID,
+		TurnSeq:     evTurnSeq,
+		Layer:       1,
+		Kind:        evKind,
+		SummaryText: summary,
+		CreatedAt:   nowUnix,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if err := tx.Commit(); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	committed = true
+
+	row, err := s.loadSessionRow(ctx, sessionID)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.bus.Publish(notifyEventFromRecord(seq, sessionID, evTurnSeq, 1, evKind, summary, "", nowUnix))
+
+	if hasInitMsg && !s.fixtureMode && s.acp != nil {
+		s.dispatchTurnAsync(row, strings.TrimSpace(*req.InitialMessage))
+	}
+
+	s.writeJSON(w, http.StatusCreated, toSessionView(row, projMap))
+}
+
+func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	afterSeq, err := parseAfterSeq(r)
+	if err != nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		return
+	}
+	row, ok := s.requireSession(ctx, w, id)
+	if !ok {
+		return
+	}
+	projMap, _, err := s.loadProjectMap(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	events, err := s.querySessionEvents(ctx, id, afterSeq, 200)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	checkpoints, err := s.querySessionCheckpoints(ctx, id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	queue, err := s.queryPromptQueue(ctx, id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	pendingCard, err := s.queryPendingHandoffCard(ctx, id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"session":      toSessionView(row, projMap),
+		"events":       events,
+		"checkpoints":  checkpoints,
+		"handoff_card": pendingCard,
+		"prompt_queue": queue,
+	})
+}
+
+func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	var req struct {
+		Title            *string `json:"title"`
+		Mode             *string `json:"mode"`
+		UnattendedMode   *bool   `json:"unattended_mode"`
+		ReproEvidenceRef *string `json:"repro_evidence_ref"`
+		AttentionState   *string `json:"attention_state"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	row, ok := s.requireSession(ctx, w, id)
+	if !ok {
+		return
+	}
+
+	nowUnix := s.clock.Now().Unix()
+	if req.Mode != nil && *req.Mode != "act" && *req.Mode != "ask_plan" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_mode", "mode must be act or ask_plan")
+		return
+	}
+	if req.AttentionState != nil {
+		if *req.AttentionState != "archived" && *req.AttentionState != "idle" {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_attention_state", "attention_state must be archived or idle")
+			return
+		}
+		if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
+			writeJSONError(w, http.StatusConflict, "session_busy", "cannot change attention_state while session is "+row.AttentionState)
+			return
+		}
+		if row.AttentionState == "blocked" && *req.AttentionState == "idle" {
+			writeJSONError(w, http.StatusConflict, "session_locked", "blocked session requires POST /api/v1/sessions/{id}/unlock")
+			return
+		}
+	}
+	if req.Title != nil {
+		title := strings.TrimSpace(*req.Title)
+		if title == "" {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "title must not be blank")
+			return
+		}
+		if err := s.store.UpdateSessionTitle(ctx, id, title, nowUnix); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
+	if req.Mode != nil {
+		if err := s.syncSessionMode(ctx, id, *req.Mode, nowUnix); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		if _, err := s.recordAndPublishEvent(ctx, db.EventRecord{
+			SessionID:   id,
+			TurnSeq:     row.TurnCount,
+			Layer:       1,
+			Kind:        "state_delta",
+			SummaryText: "Mode switched to " + *req.Mode,
+			CreatedAt:   nowUnix,
+		}); err != nil {
+			s.reportErr(err)
+		}
+	}
+	if req.UnattendedMode != nil {
+		if err := s.syncUnattendedMode(ctx, id, *req.UnattendedMode, nowUnix); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
+	if req.ReproEvidenceRef != nil {
+		if _, err := s.store.Writer().ExecContext(ctx, `UPDATE sessions SET repro_evidence_ref = ?, updated_at = ? WHERE id = ?;`, *req.ReproEvidenceRef, nowUnix, id); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
+	if req.AttentionState != nil {
+		if _, err := s.store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = ?, updated_at = ? WHERE id = ?;`, *req.AttentionState, nowUnix, id); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
+
+	updated, err := s.loadSessionRow(ctx, id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	projMap, _, err := s.loadProjectMap(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, toSessionView(updated, projMap))
+}
+
+func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	row, ok := s.requireSession(ctx, w, id)
+	if !ok {
+		return
+	}
+
+	stopCtx, cancel := context.WithTimeout(ctx, 2500*time.Millisecond)
+	defer cancel()
+	s.stopSessionResources(stopCtx, id)
+	if err := s.store.DeleteSession(ctx, id); err != nil {
+		if errors.Is(err, db.ErrSessionNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	if err := s.removeSessionScratchDir(id); err != nil {
+		s.reportErr(err)
+	}
+	if s.cfg.RuntimeDir != "" && !strings.ContainsAny(id, `/\`) && id != "." && id != ".." {
+		if err := knowledge.CleanupTrialSkills(s.cfg.RuntimeDir, id); err != nil {
+			s.reportErr(err)
+		}
+	}
+	if row.PrimaryProjectID != nil && row.WorktreePath != "" {
+		wtRoot := s.worktreesRoot()
+		cleanWT := filepath.Clean(row.WorktreePath)
+		cleanRoot := filepath.Clean(wtRoot)
+		if strings.HasPrefix(cleanWT, cleanRoot+string(filepath.Separator)) {
+			branch := ""
+			if row.GitBranch != nil {
+				branch = *row.GitBranch
+			}
+			if pc, ok := s.projectConfigByID(*row.PrimaryProjectID); ok && pc.RootPath != "" {
+				s.removeManagedWorktree(ctx, pc.RootPath, cleanWT, branch)
+			} else if rmErr := os.RemoveAll(cleanWT); rmErr != nil {
+				s.reportErr(rmErr)
+			}
+		}
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    true,
+		"session_id": id,
+	})
+}
+
+func (s *Server) removeManagedWorktree(ctx context.Context, repoPath, worktreePath, branch string) {
+	cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+
+	gitCommonDir := filepath.Join(repoPath, ".git")
+	revCmd := exec.CommandContext(cleanCtx, "git", "rev-parse", "--git-common-dir")
+	revCmd.Dir = repoPath
+	if out, err := revCmd.Output(); err == nil {
+		raw := strings.TrimSpace(string(out))
+		if raw != "" {
+			if filepath.IsAbs(raw) {
+				gitCommonDir = raw
+			} else {
+				gitCommonDir = filepath.Join(repoPath, raw)
+			}
+		}
+	}
+
+	lerr := gitlock.WithRepoRefLock(cleanCtx, gitCommonDir, func() error {
+		rmCmd := exec.CommandContext(cleanCtx, "git", "worktree", "remove", "--force", "--", worktreePath)
+		rmCmd.Dir = repoPath
+		if out, rerr := rmCmd.CombinedOutput(); rerr != nil {
+			s.reportErr(fmt.Errorf("server: git worktree remove %s: %v: %s", worktreePath, rerr, strings.TrimSpace(string(out))))
+			if rmErr := os.RemoveAll(worktreePath); rmErr != nil {
+				s.reportErr(rmErr)
+			}
+			pruneCmd := exec.CommandContext(cleanCtx, "git", "worktree", "prune")
+			pruneCmd.Dir = repoPath
+			if pout, perr := pruneCmd.CombinedOutput(); perr != nil {
+				s.reportErr(fmt.Errorf("server: git worktree prune: %v: %s", perr, strings.TrimSpace(string(pout))))
+			}
+		}
+		if strings.TrimSpace(branch) != "" {
+			bcmd := exec.CommandContext(cleanCtx, "git", "branch", "-D", "--", branch)
+			bcmd.Dir = repoPath
+			if out, berr := bcmd.CombinedOutput(); berr != nil {
+				s.reportErr(fmt.Errorf("server: git branch -D %s: %v: %s", branch, berr, strings.TrimSpace(string(out))))
+			}
+		}
+		return nil
+	})
+	if lerr != nil {
+		s.reportErr(fmt.Errorf("server: worktree cleanup lock: %w", lerr))
+	}
+}
+
+func (s *Server) removeSessionScratchDir(sessionID string) error {
+	if strings.TrimSpace(sessionID) == "" || sessionID == "." || sessionID == ".." || strings.ContainsAny(sessionID, `/\`) {
+		return nil
+	}
+	scratchRoot := filepath.Clean(filepath.Join(s.cfg.DataDir, "scratch"))
+	target := filepath.Clean(filepath.Join(scratchRoot, sessionID))
+	if !strings.HasPrefix(target, scratchRoot+string(filepath.Separator)) {
+		return fmt.Errorf("server: refusing to remove scratch path outside root: %s", target)
+	}
+	return os.RemoveAll(target)
+}

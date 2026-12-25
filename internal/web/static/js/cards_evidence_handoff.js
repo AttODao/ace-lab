@@ -1,0 +1,419 @@
+'use strict';
+
+(() => {
+  const AceLab = (window.AceLab = window.AceLab || {});
+  const {
+    state, el, esc, normalizeSHA256, blobURL, shortHash, showToast, apiFetch,
+    PROBE_COUNTDOWN_MS
+  } = AceLab;
+
+  function currentVisualCheck() {
+    const manifest = state.evidence && state.evidence.manifest;
+    if (!manifest || !Array.isArray(manifest.checks) || manifest.checks.length === 0) return null;
+    const idx = Math.min(Math.max(0, state.evCheckIdx), manifest.checks.length - 1);
+    return manifest.checks[idx];
+  }
+
+  function currentVisualCapture(check) {
+    if (!check || !Array.isArray(check.captures) || check.captures.length === 0) return null;
+    const idx = Math.min(Math.max(0, state.evViewportIdx), check.captures.length - 1);
+    return check.captures[idx];
+  }
+
+  function renderEvidenceCard() {
+    const card = el('ev-card');
+    if (!card) return;
+    if (state.draft || !state.evidence || !state.evidence.manifest) {
+      card.hidden = true;
+      card.innerHTML = '';
+      return;
+    }
+    const manifest = state.evidence.manifest;
+    const check = currentVisualCheck();
+    if (!check) {
+      card.hidden = true;
+      card.innerHTML = '';
+      return;
+    }
+    card.hidden = false;
+    const mode = check.presentation_mode || 'gate_summary_only';
+    const hasFail = check.status === 'failed' || check.status === 'infra_error' ||
+      (Array.isArray(check.dom_invariant_violations) && check.dom_invariant_violations.length > 0);
+    card.classList.toggle('has-fail', hasFail);
+
+    if (mode === 'gate_summary_only') {
+      const summary = manifest.gate_summary_line || `${check.check_name}: ${check.status}`;
+      card.innerHTML = `<div class="ev-head"><span>${hasFail ? '✕' : '✓'} GATE EVIDENCE (NO-UI)</span></div>
+        <div class="ev-gate-bar">${esc(summary)}</div>`;
+      return;
+    }
+
+    const captures = Array.isArray(check.captures) ? check.captures : [];
+    const cap = currentVisualCapture(check);
+    const vpTabs = captures.length > 1
+      ? `<div class="ev-tabs">${captures.map((c, i) => `<button type="button" class="ev-tab${i === state.evViewportIdx ? ' active' : ''}" data-action="ev-vp" data-idx="${i}">${esc(c.viewport)}</button>`).join('')}</div>`
+      : '';
+
+    let bodyHTML = '';
+    if (mode === 'before_after' && cap) {
+      const beforeSrc = blobURL(cap.before_blob);
+      const afterSrc = blobURL(cap.after_blob);
+      const diffPct = typeof cap.pixel_diff_ratio === 'number' ? `${(cap.pixel_diff_ratio * 100).toFixed(2)}%` : 'n/a';
+      const beforePane = beforeSrc
+        ? `<img class="ev-img" src="${esc(beforeSrc)}" alt="Before capture ${esc(cap.viewport)}" />`
+        : `<span class="row-sub">${esc(cap.baseline_status || 'new_surface')}</span>`;
+      const afterPane = afterSrc
+        ? `<img class="ev-img" src="${esc(afterSrc)}" alt="After capture ${esc(cap.viewport)}" />`
+        : `<span class="row-sub">No image blob</span>`;
+      bodyHTML = `<div class="ev-stage" tabindex="0" role="button" data-action="open-lightbox" aria-label="Open full-screen comparison lightbox">
+        <div class="ev-pane"><span class="ev-pane-label-before">BEFORE · ${esc(cap.viewport)}</span>${beforePane}</div>
+        <div class="ev-pane"><span class="ev-pane-label-after">AFTER · ${esc(cap.viewport)} (${esc(diffPct)} diff)</span>${afterPane}</div>
+      </div>`;
+    } else if (mode === 'gallery_pages') {
+      const panes = captures.map((c, i) => {
+        const src = blobURL(c.after_blob || c.before_blob);
+        const media = src ? `<img class="ev-img" src="${esc(src)}" alt="Page ${i + 1}" />` : '';
+        return `<div class="ev-pane"><span class="ev-pane-label-page">Page ${i + 1} / ${captures.length}</span>${media}<span class="row-sub">${esc(c.viewport || '')}</span></div>`;
+      }).join('');
+      bodyHTML = `<div class="ev-gallery" tabindex="0" role="button" data-action="open-lightbox" aria-label="Open gallery lightbox">${panes}</div>`;
+    } else {
+      const sorted = captures.slice().sort((a, b) => (b.anomaly_score || b.pixel_diff_ratio || 0) - (a.anomaly_score || a.pixel_diff_ratio || 0));
+      const top = sorted.slice(0, 2);
+      const rest = sorted.slice(2);
+      const topHTML = top.map((c) => `<div>• ${esc(c.viewport)}: diff ${(Number(c.pixel_diff_ratio || 0) * 100).toFixed(2)}% (anomaly ${Number(c.anomaly_score || 0).toFixed(2)})</div>`).join('');
+      const restHTML = rest.length
+        ? `<details class="code-diff-drawer"><summary><span>Show remaining ${rest.length} capture(s)</span><span class="code-diff-accent">Expand</span></summary><div class="diff-body">${rest.map((c) => `<div>• ${esc(c.viewport)}: ${(Number(c.pixel_diff_ratio || 0) * 100).toFixed(2)}%</div>`).join('')}</div></details>`
+        : '';
+      bodyHTML = `<div class="ev-pane" tabindex="0" role="button" data-action="open-lightbox" aria-label="Open sweep lightbox">
+        <span class="ev-sweep-highlight">Top anomaly highlights: ${top.length} / ${captures.length}</span>
+        <div class="ev-sweep-list">${topHTML}</div>
+      </div>${restHTML}`;
+    }
+
+    const violations = Array.isArray(check.dom_invariant_violations) ? check.dom_invariant_violations : [];
+    const vlm = check.vlm_self_inspection;
+    const invParts = [];
+    if (violations.length === 0) {
+      invParts.push(`<span class="ev-inv-ok">✓ DOM invariants PASS</span>`);
+    } else {
+      invParts.push(`<span class="ev-inv-fail">✕ ${violations.length} DOM violation(s)</span>`);
+    }
+    if (vlm) {
+      const cls = vlm.verdict === 'pass' ? 'ev-inv-ok' : (vlm.verdict === 'vlm_skipped_no_vision' ? 'ev-inv-warn' : 'ev-inv-fail');
+      invParts.push(`<span class="${cls}">VLM: ${esc(vlm.verdict)}</span>`);
+    }
+
+    const latestCP = (state.checkpoints || []).find((cp) => cp.turn_seq === state.evidence.turn_seq);
+    const changedText = latestCP && latestCP.changed_files_text ? latestCP.changed_files_text : '';
+    const diffDrawer = changedText
+      ? `<details class="code-diff-drawer"><summary><span>▸ Inspect Changed Files</span><span class="code-diff-accent">Expand</span></summary><div class="diff-body">${esc(changedText)}</div></details>`
+      : '';
+
+    const quoteHash = cap ? normalizeSHA256(cap.after_blob || cap.diff_blob || cap.before_blob) : '';
+    const quoteBtn = quoteHash
+      ? `<button type="button" class="btn soft-aqua" data-action="ev-quote" data-hash="${esc(quoteHash)}" data-vp="${esc(cap ? cap.viewport : '')}">📷 Quote to Composer</button>`
+      : '';
+
+    const statusBadge = hasFail ? '✕ VISUAL EVIDENCE · ACTION NEEDED' : '✓ VISUAL EVIDENCE · ' + check.check_name;
+    const checks = Array.isArray(manifest.checks) ? manifest.checks : [];
+    const checkTabs = checks.length > 1
+      ? `<div class="ev-tabs">${checks.map((ck, i) => `<button type="button" class="ev-tab${i === state.evCheckIdx ? ' active' : ''}" data-action="ev-check" data-idx="${i}">${esc(ck.check_name)}</button>`).join('')}</div>`
+      : '';
+    card.innerHTML = `<div class="ev-head"><span>${esc(statusBadge)}</span><div class="btn-row">${checkTabs}${vpTabs}</div></div>
+      ${bodyHTML}
+      <div class="ev-invariants">${invParts.join('')}</div>
+      ${diffDrawer}
+      ${quoteBtn ? `<div class="btn-row">${quoteBtn}</div>` : ''}`;
+  }
+
+  function clearProbeTimer() {
+    if (state.probeTimer) {
+      clearTimeout(state.probeTimer);
+      state.probeTimer = null;
+    }
+    state.probeTarget = null;
+  }
+
+  function renderHandoffCard() {
+    const cardEl = el('handoff-card');
+    if (!cardEl) return;
+    if (state.draft || !state.handoffCard || !state.handoffCard.card) {
+      cardEl.hidden = true;
+      cardEl.innerHTML = '';
+      state.renderedHandoffCardId = null;
+      clearProbeTimer();
+      return;
+    }
+    const hc = state.handoffCard;
+    const payload = hc.card;
+    const consumed = hc.status !== 'pending' || state.handoffConsumedOverride === hc.id;
+    const prevRow = el('ho-free-row');
+    const prevIn = el('ho-free-in');
+    const sameCard = state.renderedHandoffCardId === hc.id;
+    const preserveFreeOpen = Boolean(sameCard && !consumed && prevRow && prevRow.classList.contains('open'));
+    const preserveFreeValue = (sameCard && !consumed && prevIn) ? prevIn.value : '';
+    cardEl.hidden = false;
+    cardEl.classList.toggle('consumed', consumed);
+
+    const commands = Array.isArray(payload.commands) ? payload.commands : [];
+    const hasPriv = commands.some((c) => c.risk_badge === 'privileged_or_destructive');
+    const warnBadge = hasPriv ? '⚠ Privileged / destructive' : (commands.length ? 'Standard command' : '');
+
+    const cmdHTML = commands.map((c) => {
+      const hint = c.host_hint ? `<span class="row-sub">[${esc(c.host_hint)}]</span> ` : '';
+      const risk = c.risk_badge === 'privileged_or_destructive' ? `<span class="handoff-risk-badge">⚠</span> ` : '';
+      const copyBtn = c.copyable !== false
+        ? `<button type="button" class="btn soft-warn" data-action="ho-copy" data-cmd="${esc(c.cmd)}"${consumed ? ' disabled' : ''}>Copy</button>`
+        : '';
+      return `<div class="cmd-box"><code>${risk}${hint}${esc(c.cmd)}</code>${copyBtn}</div>`;
+    }).join('');
+
+    const probeHTML = payload.verify_probe && payload.verify_probe.cmd
+      ? `<details class="probe-details"><summary><span>▸ ⚡ Probe Details (Read-Only)</span><span class="probe-details-accent">Inspect</span></summary><div class="probe-details-body"><code>${esc(payload.verify_probe.cmd)}</code></div></details>`
+      : '';
+
+    const replies = Array.isArray(payload.quick_replies) ? payload.quick_replies : [];
+    const btnHTML = replies.map((qr) => {
+      const cls = qr.intent === 'confirm'
+        ? 'primary'
+        : (qr.intent === 'error' ? 'soft-red' : (qr.intent === 'branch' ? 'soft-aqua' : ''));
+      const probeTag = qr.run_verify_probe && qr.intent === 'confirm' && qr.action_mode === 'send' ? ' ⚡Probe' : '';
+      return `<button type="button" class="btn ${cls}" data-action="ho-reply" data-reply-id="${esc(qr.id)}"${consumed ? ' disabled' : ''}>${esc(qr.label)}${probeTag}</button>`;
+    }).join('');
+
+    const statusLine = consumed
+      ? `<div class="handoff-countdown show"><span class="handoff-consumed-msg">✓ Answered (single-use CAS consumed)</span></div>`
+      : (state.probeTarget
+        ? `<div class="handoff-countdown show"><span>⚡ Sending &amp; running verify_probe in 2.5s: "${esc(state.probeTarget.replyText)}"</span><button type="button" class="btn soft-red" data-action="ho-cancel-probe">Cancel</button></div>`
+        : `<div class="handoff-countdown" id="ho-countdown"></div>`);
+
+    const errLine = state.handoffError
+      ? `<div class="handoff-error-msg">${esc(state.handoffError)}</div>`
+      : '';
+
+    cardEl.innerHTML = `
+      <div class="handoff-top">
+        <span>⚡ ${esc(payload.title)}</span>
+        <span class="handoff-risk-badge">${esc(warnBadge)}</span>
+      </div>
+      <div class="handoff-reason">${esc(payload.reason)}</div>
+      ${cmdHTML}
+      ${probeHTML}
+      <div id="ho-reply-preview" class="reply-hover-preview"></div>
+      <div class="btn-row">
+        ${btnHTML}
+        <button type="button" class="btn ghost" data-action="ho-open-free"${consumed ? ' disabled' : ''}>Other reply</button>
+      </div>
+      ${statusLine}
+      ${errLine}
+      <div class="handoff-free${preserveFreeOpen ? ' open' : ''}" id="ho-free-row">
+        <input type="text" id="ho-free-in" value="${esc(preserveFreeValue)}" placeholder="Describe status or paste error log (card: ${esc(hc.id)})" aria-label="Handoff free-text reply"${consumed ? ' disabled' : ''} />
+        <button type="button" class="btn soft-ok" data-action="ho-send-free"${consumed ? ' disabled' : ''}>Send</button>
+      </div>`;
+    state.renderedHandoffCardId = hc.id;
+    const nextRow = el('ho-free-row');
+    const nextIn = el('ho-free-in');
+    if (nextRow) nextRow.classList.toggle('open', preserveFreeOpen);
+    if (nextIn && (!sameCard || consumed)) {
+      nextIn.value = '';
+    } else if (nextIn && preserveFreeValue) {
+      nextIn.value = preserveFreeValue;
+    }
+  }
+
+  function renderLightboxModalHTML() {
+    const check = currentVisualCheck();
+    const cap = currentVisualCapture(check);
+    const vp = cap ? cap.viewport : '';
+    const beforeSrc = cap ? blobURL(cap.before_blob) : '';
+    const afterSrc = cap ? blobURL(cap.after_blob) : '';
+    const diffSrc = cap ? blobURL(cap.diff_blob) : '';
+    const diffPct = cap && typeof cap.pixel_diff_ratio === 'number' ? `${(cap.pixel_diff_ratio * 100).toFixed(2)}%` : 'n/a';
+
+    let stageHTML = '';
+    if (state.evCompare === 'side') {
+      stageHTML = `<div class="ev-stage">
+        <div class="ev-pane"><span class="ev-pane-label-before">BEFORE · ${esc(vp)}</span>${beforeSrc ? `<img class="ev-img" src="${esc(beforeSrc)}" alt="Before" />` : '<span class="row-sub">new_surface</span>'}</div>
+        <div class="ev-pane"><span class="ev-pane-label-after">AFTER · ${esc(vp)}</span>${afterSrc ? `<img class="ev-img" src="${esc(afterSrc)}" alt="After" />` : '<span class="row-sub">No image</span>'}</div>
+      </div>`;
+    } else if (state.evCompare === 'slider') {
+      const imgs = (beforeSrc || afterSrc)
+        ? `<div class="lightbox-slider-stage" id="lb-slider-stage" style="--split-pct:${state.evSliderPct}%">
+            ${beforeSrc ? `<img src="${esc(beforeSrc)}" alt="Before layer" />` : ''}
+            ${afterSrc ? `<img class="lightbox-slider-after" src="${esc(afterSrc)}" alt="After layer" />` : ''}
+          </div>`
+        : `<div class="lightbox-diff-note">No raster images available for slider comparison.</div>`;
+      stageHTML = `<div class="ev-pane">${imgs}
+        <input type="range" class="lightbox-range" id="lb-range" min="0" max="100" value="${state.evSliderPct}" aria-label="Before After comparison slider" />
+        <span id="lb-slider-val" class="row-sub">${state.evSliderPct}% After / ${100 - state.evSliderPct}% Before</span>
+      </div>`;
+    } else {
+      stageHTML = `<div class="ev-pane">
+        <div class="lightbox-diff-note">Diff highlight · ${esc(vp)} · ${esc(diffPct)} changed pixels</div>
+        ${diffSrc ? `<img class="ev-img" src="${esc(diffSrc)}" alt="Diff highlight" />` : '<span class="row-sub">No diff heatmap blob persisted.</span>'}
+      </div>`;
+    }
+
+    return `<div class="modal-title" id="modal-title-heading"><span>Visual Evidence (${esc(vp)})</span><button type="button" class="btn" data-action="close-modal" aria-label="Close modal">✕</button></div>
+      <div class="ev-tabs">
+        <button type="button" class="ev-tab${state.evCompare === 'side' ? ' active' : ''}" data-action="lb-mode" data-mode="side">Side-by-Side</button>
+        <button type="button" class="ev-tab${state.evCompare === 'slider' ? ' active' : ''}" data-action="lb-mode" data-mode="slider">⇄ Slider</button>
+        <button type="button" class="ev-tab${state.evCompare === 'diff' ? ' active' : ''}" data-action="lb-mode" data-mode="diff">Diff Highlight</button>
+      </div>
+      ${stageHTML}`;
+  }
+
+  async function submitHandoffReply(bodyObj) {
+    if (!state.currentSessionId || !state.handoffCard) return;
+    clearProbeTimer();
+    state.handoffError = null;
+    try {
+      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/handoff-reply`, {
+        method: 'POST',
+        json: bodyObj
+      });
+      state.handoffConsumedOverride = state.handoffCard.id;
+      if (res && res.probe_ran) {
+        const status = res.verification_status || 'done';
+        showToast(`Probe ${status} (exit ${res.probe_exit_code})`, status !== 'passed');
+      } else {
+        showToast('Handoff reply sent (CAS consumed)');
+      }
+      renderHandoffCard();
+      await AceLab.loadBootstrap(true);
+      await AceLab.selectSession(state.currentSessionId);
+    } catch (err) {
+      if (err.status === 409) {
+        state.handoffConsumedOverride = state.handoffCard.id;
+        showToast('Already consumed (409 CAS conflict)', true);
+      } else {
+        state.handoffError = err.message;
+        showToast(err.message, true);
+      }
+      renderHandoffCard();
+    }
+  }
+
+  function handleHandoffButton(replyID) {
+    if (!state.handoffCard || !state.handoffCard.card) return;
+    if (state.handoffCard.status !== 'pending' || state.handoffConsumedOverride === state.handoffCard.id) return;
+    const qr = (state.handoffCard.card.quick_replies || []).find((x) => x.id === replyID);
+    if (!qr) return;
+
+    if (qr.action_mode === 'prefill_input') {
+      const row = el('ho-free-row');
+      const inp = el('ho-free-in');
+      if (row && inp) {
+        row.classList.add('open');
+        inp.value = qr.reply_text || '';
+        inp.focus();
+      }
+      return;
+    }
+
+    if (qr.run_verify_probe && qr.intent === 'confirm' && qr.action_mode === 'send') {
+      clearProbeTimer();
+      const cardID = state.handoffCard.id;
+      state.probeTarget = { cardID, replyID: qr.id, replyText: qr.reply_text };
+      renderHandoffCard();
+      state.probeTimer = setTimeout(() => {
+        if (!state.probeTarget || state.probeTarget.cardID !== cardID) return;
+        submitHandoffReply({ card_id: cardID, reply_id: qr.id }).catch((err) => showToast(err.message, true));
+      }, PROBE_COUNTDOWN_MS);
+      return;
+    }
+
+    submitHandoffReply({ card_id: state.handoffCard.id, reply_id: qr.id }).catch((err) => showToast(err.message, true));
+  }
+
+  function showHandoffReplyPreview(evt) {
+    const btn = evt.target && evt.target.closest ? evt.target.closest('[data-action="ho-reply"]') : null;
+    if (!btn || !state.handoffCard || !state.handoffCard.card) return;
+    const qr = (state.handoffCard.card.quick_replies || []).find((x) => x.id === btn.dataset.replyId);
+    const preview = el('ho-reply-preview');
+    if (qr && preview) {
+      const prefix = qr.action_mode === 'prefill_input' ? '✎ Draft: "' : '↪ Send: "';
+      preview.textContent = prefix + String(qr.reply_text || '').replace(/\n/g, ' ') + '"';
+      preview.classList.add('show');
+    }
+  }
+
+  function hideHandoffReplyPreview(evt) {
+    const btn = evt.target && evt.target.closest ? evt.target.closest('[data-action="ho-reply"]') : null;
+    if (!btn) return;
+    const preview = el('ho-reply-preview');
+    if (preview) preview.classList.remove('show');
+  }
+
+  AceLab.registerActions({
+    'ev-check': (target) => {
+      state.evCheckIdx = Number(target.dataset.idx || 0);
+      state.evViewportIdx = 0;
+      renderEvidenceCard();
+    },
+    'ev-vp': (target) => {
+      state.evViewportIdx = Number(target.dataset.idx || 0);
+      renderEvidenceCard();
+    },
+    'ev-quote': (target) => {
+      const sha = normalizeSHA256(target.dataset.hash);
+      const vp = target.dataset.vp || '';
+      if (sha) {
+        state.attachments.push({ sha256: sha, label: vp ? `${vp} ${shortHash(sha)}` : shortHash(sha) });
+        AceLab.renderAttachmentStrip();
+        showToast(`Quoted ${shortHash(sha)} into composer`);
+      }
+    },
+    'open-lightbox': () => {
+      AceLab.openModal('lightbox').catch((err) => showToast(err.message, true));
+    },
+    'lb-mode': (target) => {
+      state.evCompare = target.dataset.mode || 'side';
+      const box = el('modal-box');
+      if (box) box.innerHTML = renderLightboxModalHTML();
+    },
+    'ho-copy': (target) => {
+      const cmd = target.dataset.cmd || '';
+      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+        navigator.clipboard.writeText(cmd).then(() => showToast('Copied command')).catch(() => showToast('Copy unavailable', true));
+      } else {
+        showToast('Clipboard unavailable', true);
+      }
+    },
+    'ho-reply': (target) => {
+      handleHandoffButton(target.dataset.replyId);
+    },
+    'ho-cancel-probe': () => {
+      clearProbeTimer();
+      renderHandoffCard();
+      showToast('verify_probe canceled');
+    },
+    'ho-open-free': () => {
+      const row = el('ho-free-row');
+      const inp = el('ho-free-in');
+      if (row && inp) {
+        row.classList.add('open');
+        inp.focus();
+      }
+    },
+    'ho-send-free': () => {
+      const inp = el('ho-free-in');
+      const text = inp ? inp.value.trim() : '';
+      if (!text || !state.handoffCard) return;
+      submitHandoffReply({ card_id: state.handoffCard.id, free_text: text });
+    }
+  });
+
+  Object.assign(AceLab, {
+    currentVisualCheck,
+    currentVisualCapture,
+    renderEvidenceCard,
+    clearProbeTimer,
+    renderHandoffCard,
+    renderLightboxModalHTML,
+    submitHandoffReply,
+    handleHandoffButton,
+    showHandoffReplyPreview,
+    hideHandoffReplyPreview
+  });
+})();

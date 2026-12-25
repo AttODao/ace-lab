@@ -1,0 +1,445 @@
+package server
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/knowledge"
+	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/oklog/ulid/v2"
+)
+
+func (s *Server) registerOpsRoutes() {
+	s.mux.HandleFunc("GET /api/v1/ops", s.handleGetOps)
+	s.mux.HandleFunc("POST /api/v1/incidents/ingest", s.handleIngestIncident)
+	s.mux.HandleFunc("POST /api/v1/facts/{sha}/undo", s.handleUndoFact)
+	s.mux.HandleFunc("POST /api/v1/skills/trial", s.handleMountTrialSkill)
+}
+
+type incidentView struct {
+	JobID            string  `json:"job_id"`
+	LastFingerprint  *string `json:"last_fingerprint,omitempty"`
+	LastSeverity     int     `json:"last_severity"`
+	CooldownSec      int64   `json:"cooldown_sec"`
+	LastAlertedAt    *int64  `json:"last_alerted_at,omitempty"`
+	RollingSessionID *string `json:"rolling_session_id,omitempty"`
+}
+
+type reversibleFactView struct {
+	ProjectID string `json:"project_id"`
+	SHA       string `json:"sha"`
+	Subject   string `json:"subject"`
+	Timestamp int64  `json:"timestamp"`
+}
+
+func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT job_id, last_fingerprint, last_severity, cooldown_sec, last_alerted_at, rolling_session_id
+		FROM incident_fingerprints
+		ORDER BY COALESCE(last_alerted_at, 0) DESC, job_id ASC;`,
+	)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	incidents := []incidentView{}
+	for rows.Next() {
+		var iv incidentView
+		var fp, roll sql.NullString
+		var lastAlert sql.NullInt64
+		if serr := rows.Scan(&iv.JobID, &fp, &iv.LastSeverity, &iv.CooldownSec, &lastAlert, &roll); serr != nil {
+			cerr := rows.Close()
+			writeJSONError(w, http.StatusInternalServerError, "db_error", errors.Join(serr, cerr).Error())
+			return
+		}
+		iv.LastFingerprint = nullStrPtr(fp)
+		iv.RollingSessionID = nullStrPtr(roll)
+		if lastAlert.Valid {
+			v := lastAlert.Int64
+			iv.LastAlertedAt = &v
+		}
+		incidents = append(incidents, iv)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		writeJSONError(w, http.StatusInternalServerError, "db_error", errors.Join(rerr, cerr).Error())
+		return
+	}
+	if cerr := rows.Close(); cerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
+		return
+	}
+
+	facts := s.scanReversibleFacts(ctx)
+	audits := make(map[string]acp.EngineAuditReport)
+	for role, binding := range s.bundle.Routing.Roles {
+		if eng, ok := s.bundle.Engines.Engines[binding.Engine]; ok {
+			if prof, pok := s.bundle.Profiles[binding.BehaviorProfile]; pok {
+				audits[string(role)] = acp.AuditEnginePassthrough(eng, prof)
+			}
+		}
+	}
+
+	stale := s.cfg.StaleTerms
+	if stale == nil {
+		stale = []string{}
+	}
+	gf := s.cfg.GrandfatheredSkills
+	if gf == nil {
+		gf = []string{}
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"incidents":        incidents,
+		"reversible_facts": facts,
+		"engine_inspector": map[string]any{
+			"engines":  s.bundle.Engines.Engines,
+			"routing":  s.bundle.Routing,
+			"profiles": s.bundle.Profiles,
+			"audits":   audits,
+		},
+		"knowledge_flags": map[string]any{
+			"knowledge_dir":        s.cfg.KnowledgeDir,
+			"vendor_skills_dir":    s.cfg.VendorSkillsDir,
+			"stale_terms":          stale,
+			"grandfathered_skills": gf,
+		},
+	})
+}
+
+func (s *Server) scanReversibleFacts(ctx context.Context) []reversibleFactView {
+	out := []reversibleFactView{}
+	cutoff := s.clock.Now().Unix() - knowledge.FactUndoMaxAgeSec
+	for _, p := range s.cfg.Projects {
+		if p.RootPath == "" {
+			continue
+		}
+		if _, err := os.Stat(filepath.Join(p.RootPath, ".git")); err != nil {
+			continue
+		}
+		cmd := exec.CommandContext(ctx, "git", "log", "--since="+fmt.Sprintf("%d", cutoff), "--format=%H\t%ct\t%s", "--", knowledge.FactsFileRelPath)
+		cmd.Dir = p.RootPath
+		raw, err := cmd.Output()
+		if err != nil {
+			continue
+		}
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if line == "" {
+				continue
+			}
+			parts := strings.SplitN(line, "\t", 3)
+			if len(parts) != 3 {
+				continue
+			}
+			var ts int64
+			if _, serr := fmt.Sscanf(parts[1], "%d", &ts); serr != nil {
+				continue
+			}
+			if ts <= cutoff {
+				continue
+			}
+			out = append(out, reversibleFactView{
+				ProjectID: p.ID,
+				SHA:       parts[0],
+				Timestamp: ts,
+				Subject:   parts[2],
+			})
+		}
+	}
+	return out
+}
+
+func (s *Server) ingestIncident(ctx context.Context, jobID, fingerprint, summary string, severity int, projectID *string, cooldownSec int64) (status string, alerted bool, deduplicated bool, rollingSID string, resolvedCount int64, err error) {
+	s.incidentMu.Lock()
+	defer s.incidentMu.Unlock()
+
+	nowUnix := s.clock.Now().Unix()
+	if cooldownSec <= 0 {
+		cooldownSec = DefaultIncidentCooldownSec
+	}
+	if fingerprint == "" {
+		fingerprint = acp.NormalizeErrorFingerprint(summary)
+	}
+	if severity == 0 {
+		if _, uerr := s.store.Writer().ExecContext(ctx, `
+			INSERT INTO incident_fingerprints(job_id, last_fingerprint, last_severity, cooldown_sec)
+			VALUES (?, ?, 0, ?)
+			ON CONFLICT(job_id) DO UPDATE SET last_fingerprint = excluded.last_fingerprint, last_severity = 0, cooldown_sec = excluded.cooldown_sec;`,
+			jobID, fingerprint, cooldownSec,
+		); uerr != nil {
+			return "", false, false, "", 0, uerr
+		}
+		cnt, rerr := s.resolveOutbox(ctx, "job:"+jobID)
+		return "resolved", false, false, "", cnt, rerr
+	}
+
+	var prevFP sql.NullString
+	var prevAlerted sql.NullInt64
+	var prevRoll sql.NullString
+	var prevCooldown int64
+	qerr := s.store.Writer().QueryRowContext(ctx,
+		`SELECT last_fingerprint, last_alerted_at, rolling_session_id, cooldown_sec FROM incident_fingerprints WHERE job_id = ?;`,
+		jobID,
+	).Scan(&prevFP, &prevAlerted, &prevRoll, &prevCooldown)
+	if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		return "", false, false, "", 0, qerr
+	}
+	if qerr == nil && prevFP.Valid && prevFP.String == fingerprint && prevAlerted.Valid {
+		cd := prevCooldown
+		if cd <= 0 {
+			cd = cooldownSec
+		}
+		if nowUnix-prevAlerted.Int64 < cd {
+			return "deduplicated", false, true, prevRoll.String, 0, nil
+		}
+	}
+
+	if prevRoll.Valid && prevRoll.String != "" {
+		var exists int
+		if eerr := s.store.Writer().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?;`, prevRoll.String).Scan(&exists); eerr == nil && exists > 0 {
+			rollingSID = prevRoll.String
+		}
+	}
+	if rollingSID == "" {
+		sid, cerr := s.createRollingIncidentSession(ctx, jobID, projectID, nowUnix)
+		if cerr != nil {
+			return "", false, false, "", 0, cerr
+		}
+		rollingSID = sid
+	}
+	if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+		SessionID:   rollingSID,
+		TurnSeq:     0,
+		Layer:       1,
+		Kind:        "incident",
+		SummaryText: fmt.Sprintf("[%s sev=%d] %s", jobID, severity, summary),
+		CreatedAt:   nowUnix,
+	}); eerr != nil {
+		return "", false, false, "", 0, eerr
+	}
+	if _, uerr := s.store.Writer().ExecContext(ctx, `
+		INSERT INTO incident_fingerprints(job_id, last_fingerprint, last_severity, cooldown_sec, last_alerted_at, rolling_session_id)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(job_id) DO UPDATE SET
+			last_fingerprint = excluded.last_fingerprint,
+			last_severity = excluded.last_severity,
+			cooldown_sec = excluded.cooldown_sec,
+			last_alerted_at = excluded.last_alerted_at,
+			rolling_session_id = excluded.rolling_session_id;`,
+		jobID, fingerprint, severity, cooldownSec, nowUnix, rollingSID,
+	); uerr != nil {
+		return "", false, false, "", 0, uerr
+	}
+	payloadBytes, merr := json.Marshal(map[string]any{
+		"job_id":      jobID,
+		"fingerprint": fingerprint,
+		"severity":    severity,
+		"summary":     summary,
+	})
+	if merr != nil {
+		return "", false, false, "", 0, merr
+	}
+	tier := 2
+	if severity >= 2 {
+		tier = 1
+	}
+	if s.outbox != nil {
+		sidCopy := rollingSID
+		if _, _, oerr := s.outbox.Enqueue(ctx, notify.EnqueueParams{
+			EventDedupKey:     fmt.Sprintf("job:%s:%s:%d", jobID, fingerprint, nowUnix),
+			ExternalUpsertKey: "job:" + jobID,
+			Tier:              tier,
+			SessionID:         &sidCopy,
+			PayloadJSON:       string(payloadBytes),
+		}); oerr != nil {
+			return "", false, false, "", 0, oerr
+		}
+	} else {
+		if _, oerr := s.store.Writer().ExecContext(ctx, `
+			INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, session_id, payload_json, delivered_mask, resolved_at)
+			VALUES (?, ?, ?, ?, ?, 0, NULL)
+			ON CONFLICT(event_dedup_key) DO NOTHING;`,
+			fmt.Sprintf("job:%s:%s:%d", jobID, fingerprint, nowUnix), "job:"+jobID, tier, rollingSID, string(payloadBytes),
+		); oerr != nil {
+			return "", false, false, "", 0, oerr
+		}
+	}
+	return "alerted", true, false, rollingSID, 0, nil
+}
+
+func (s *Server) createRollingIncidentSession(ctx context.Context, jobID string, projectID *string, nowUnix int64) (string, error) {
+	sid := ulid.Make().String()
+	roleID := "implementer"
+	engineID := "default"
+	modelID := "default"
+	profID := "default"
+	if b, ok := s.findRoleBinding(roleID); ok {
+		engineID = b.Engine
+		modelID = b.Model
+		profID = b.BehaviorProfile
+	}
+	var primaryPtr *string
+	wt := s.scratchDirForSession(sid)
+	if projectID != nil && *projectID != "" {
+		v := *projectID
+		primaryPtr = &v
+		if pc, ok := s.projectConfigByID(v); ok && pc.RootPath != "" {
+			wt = pc.RootPath
+		}
+	} else {
+		if merr := os.MkdirAll(wt, 0o700); merr != nil {
+			return "", fmt.Errorf("server: mkdir incident scratch: %w", merr)
+		}
+	}
+	if err := s.store.InsertSession(ctx, db.SessionRecord{
+		ID:                sid,
+		PrimaryProjectID:  primaryPtr,
+		Title:             "Ops: " + jobID,
+		Source:            "incident",
+		TaskKind:          "ops",
+		Mode:              "ask_plan",
+		WorktreePath:      wt,
+		RoleID:            roleID,
+		EngineID:          engineID,
+		ModelID:           modelID,
+		BehaviorProfileID: profID,
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix,
+	}); err != nil {
+		return "", err
+	}
+	return sid, nil
+}
+
+func (s *Server) handleIngestIncident(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		JobID       string  `json:"job_id"`
+		Fingerprint string  `json:"fingerprint"`
+		Severity    *int    `json:"severity"`
+		Summary     string  `json:"summary"`
+		ProjectID   *string `json:"project_id"`
+		CooldownSec int64   `json:"cooldown_sec"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	jobID := strings.TrimSpace(req.JobID)
+	if jobID == "" || req.Severity == nil || *req.Severity < 0 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "job_id and non-negative severity are required")
+		return
+	}
+	if req.ProjectID != nil && strings.TrimSpace(*req.ProjectID) != "" {
+		pid := strings.TrimSpace(*req.ProjectID)
+		if _, ok := s.projectConfigByID(pid); !ok {
+			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown project_id %q", pid))
+			return
+		}
+		req.ProjectID = &pid
+	}
+	status, alerted, dedup, rollingSID, resolved, err := s.ingestIncident(
+		r.Context(), jobID, strings.TrimSpace(req.Fingerprint), strings.TrimSpace(req.Summary),
+		*req.Severity, req.ProjectID, req.CooldownSec,
+	)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"status":             status,
+		"job_id":             jobID,
+		"alerted":            alerted,
+		"deduplicated":       dedup,
+		"rolling_session_id": rollingSID,
+		"resolved_outbox":    resolved,
+	})
+}
+
+func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sha := r.PathValue("sha")
+	var req struct {
+		ProjectID    string `json:"project_id"`
+		WorktreePath string `json:"worktree_path"`
+	}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+
+	wt := ""
+	if strings.TrimSpace(req.ProjectID) != "" {
+		pc, ok := s.projectConfigByID(strings.TrimSpace(req.ProjectID))
+		if !ok {
+			writeJSONError(w, http.StatusNotFound, "not_found", "project not found")
+			return
+		}
+		wt = pc.RootPath
+	} else if strings.TrimSpace(req.WorktreePath) != "" {
+		cand := filepath.Clean(req.WorktreePath)
+		if !s.isAllowedRepoPath(cand) {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "worktree_path must match a configured project or managed worktree")
+			return
+		}
+		wt = cand
+	} else if len(s.cfg.Projects) > 0 {
+		wt = s.cfg.Projects[0].RootPath
+	} else {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "project_id or worktree_path is required")
+		return
+	}
+
+	if err := knowledge.UndoFactCommit(ctx, wt, sha, s.clock); err != nil {
+		switch {
+		case errors.Is(err, knowledge.ErrFactUndoConflict):
+			writeJSONError(w, http.StatusConflict, "fact_undo_conflict", err.Error())
+		case errors.Is(err, knowledge.ErrFactUndoTooOld), errors.Is(err, knowledge.ErrFactUndoScopeViolation):
+			writeJSONError(w, http.StatusBadRequest, "fact_undo_rejected", err.Error())
+		default:
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+		}
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"reverted": true,
+		"sha":      sha,
+	})
+}
+
+func (s *Server) handleMountTrialSkill(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		SessionID string `json:"session_id"`
+		SkillName string `json:"skill_name"`
+		SrcDir    string `json:"src_dir"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if _, ok := s.requireSession(r.Context(), w, req.SessionID); !ok {
+		return
+	}
+	mountedPath, err := knowledge.MountTrialSkill(s.cfg.RuntimeDir, req.SessionID, req.SkillName, req.SrcDir)
+	if err != nil {
+		switch {
+		case errors.Is(err, knowledge.ErrInvalidTrialInput), errors.Is(err, knowledge.ErrSecretMarkerFound):
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_trial_skill", err.Error())
+		default:
+			writeJSONError(w, http.StatusBadRequest, "trial_mount_error", err.Error())
+		}
+		return
+	}
+	s.writeJSON(w, http.StatusCreated, map[string]any{
+		"session_id":   req.SessionID,
+		"skill_name":   req.SkillName,
+		"mounted_path": mountedPath,
+	})
+}

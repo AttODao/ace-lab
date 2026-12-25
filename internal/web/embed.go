@@ -8,6 +8,19 @@ import (
 	"io/fs"
 )
 
+// ScriptLoadOrder defines the exact classic <script> execution order for the
+// embedded zero-build SPA modules sharing window.AceLab.
+var ScriptLoadOrder = []string{
+	"js/core.js",
+	"js/stream_sync.js",
+	"js/sidebar_sessions.js",
+	"js/view_chat.js",
+	"js/cards_evidence_handoff.js",
+	"js/view_flow_ops.js",
+	"js/modals.js",
+	"app.js",
+}
+
 //go:embed static
 var embeddedStatic embed.FS
 

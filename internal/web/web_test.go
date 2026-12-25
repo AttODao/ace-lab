@@ -225,10 +225,26 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 
 	indexHTML := readAsset("index.html")
 	appCSS := readAsset("app.css")
-	appJS := readAsset("app.js")
 	cleanCSS := stripCSSComments(appCSS)
+	jsAssets := make(map[string]string, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsAssets[scriptRel] = readAsset(scriptRel)
+	}
 
-	// 1. Non-skipping node --check on embedded app.js.
+	// Verify index.html <script src="/..."> tags match ScriptLoadOrder verbatim.
+	scriptTagRe := regexp.MustCompile(`<script\s+src="([^"]+)"\s*></script>`)
+	scriptMatches := scriptTagRe.FindAllStringSubmatch(indexHTML, -1)
+	if len(scriptMatches) != len(ScriptLoadOrder) {
+		t.Fatalf("index.html has %d <script src> tags, want %d matching ScriptLoadOrder", len(scriptMatches), len(ScriptLoadOrder))
+	}
+	for i, wantRel := range ScriptLoadOrder {
+		wantSrc := "/" + wantRel
+		if gotSrc := scriptMatches[i][1]; gotSrc != wantSrc {
+			t.Fatalf("index.html <script> #%d src = %q, want %q", i, gotSrc, wantSrc)
+		}
+	}
+
+	// 1. Non-skipping node --check on every embedded JS module in ScriptLoadOrder.
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
 		if os.Getenv("ACE_REQUIRE_NODE") == "1" {
@@ -236,21 +252,31 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		}
 		t.Fatalf("node binary missing from PATH (needed for non-skipping JS syntax check): %v", err)
 	}
-	tmpJS := filepath.Join(t.TempDir(), "app.js")
-	if werr := os.WriteFile(tmpJS, []byte(appJS), 0o600); werr != nil {
-		t.Fatalf("write temp app.js: %v", werr)
+	checkDir := t.TempDir()
+	for _, scriptRel := range ScriptLoadOrder {
+		tmpJS := filepath.Join(checkDir, filepath.FromSlash(scriptRel))
+		if mkErr := os.MkdirAll(filepath.Dir(tmpJS), 0o700); mkErr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, mkErr)
+		}
+		if werr := os.WriteFile(tmpJS, []byte(jsAssets[scriptRel]), 0o600); werr != nil {
+			t.Fatalf("write temp %s: %v", scriptRel, werr)
+		}
+		checkCmd := exec.Command(nodePath, "--check", tmpJS)
+		if out, cerr := checkCmd.CombinedOutput(); cerr != nil {
+			t.Fatalf("node --check failed for %s: %v\n%s", scriptRel, cerr, string(out))
+		}
 	}
-	checkCmd := exec.Command(nodePath, "--check", tmpJS)
-	if out, cerr := checkCmd.CombinedOutput(); cerr != nil {
-		t.Fatalf("node --check failed: %v\n%s", cerr, string(out))
+
+	allAssets := map[string]string{
+		"index.html": indexHTML,
+		"app.css":    appCSS,
+	}
+	for scriptRel, content := range jsAssets {
+		allAssets[scriptRel] = content
 	}
 
 	// 2. Production index.html & selector hygiene.
-	for name, content := range map[string]string{
-		"index.html": indexHTML,
-		"app.css":    appCSS,
-		"app.js":     appJS,
-	} {
+	for name, content := range allAssets {
 		if strings.Contains(content, "mock-controls") {
 			t.Fatalf("%s must not contain .mock-controls in production assets", name)
 		}
@@ -291,7 +317,11 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 	var fsViolations []string
 	fsViolations = append(fsViolations, auditFontSizes("app.css", cleanCSS)...)
 	inlineStyleRe := regexp.MustCompile(`(?i)style\s*=\s*(?:"([^"]*)"|'([^']*)')`)
-	for name, content := range map[string]string{"index.html": indexHTML, "app.js": appJS} {
+	inlineAuditTargets := map[string]string{"index.html": indexHTML}
+	for scriptRel, content := range jsAssets {
+		inlineAuditTargets[scriptRel] = content
+	}
+	for name, content := range inlineAuditTargets {
 		for _, m := range inlineStyleRe.FindAllStringSubmatch(content, -1) {
 			styleStr := m[1]
 			if styleStr == "" {
@@ -420,11 +450,7 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 			t.Fatalf("bannedPartIITokens self-test failed to flag %q", probe)
 		}
 	}
-	for name, content := range map[string]string{
-		"index.html": indexHTML,
-		"app.css":    appCSS,
-		"app.js":     appJS,
-	} {
+	for name, content := range allAssets {
 		lower := strings.ToLower(content)
 		for _, tok := range bannedPartIITokens {
 			if strings.Contains(lower, tok) {
@@ -440,23 +466,31 @@ func TestEmbeddedSPAJSBehaviorSmoke(t *testing.T) {
 		t.Fatalf("node binary missing from PATH: %v", err)
 	}
 	staticFS := StaticFS()
-	jsBytes, err := fs.ReadFile(staticFS, "app.js")
-	if err != nil {
-		t.Fatalf("read embedded app.js: %v", err)
-	}
 	tmpDir := t.TempDir()
-	appJSPath := filepath.Join(tmpDir, "app.js")
-	if err := os.WriteFile(appJSPath, jsBytes, 0o600); err != nil {
-		t.Fatalf("write app.js: %v", err)
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, err := fs.ReadFile(staticFS, scriptRel)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, err)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, err)
+		}
+		if err := os.WriteFile(dst, jsBytes, 0o600); err != nil {
+			t.Fatalf("write %s: %v", scriptRel, err)
+		}
+		scriptPaths = append(scriptPaths, dst)
 	}
-	// Run app.js inside a lightweight Node vm harness checking init hydration, 1-row Phone meta strip,
-	// lazy draft 0-POST guarantee, handoff 2.5s cancel, 409 disable, and XSS escaping.
+	// Run all classic SPA scripts in ScriptLoadOrder inside a lightweight Node vm harness checking
+	// init hydration, 1-row Phone meta strip, lazy draft 0-POST guarantee, handoff 2.5s cancel,
+	// 409 disable, and XSS escaping.
 	harness := `
 const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
 
-const appSrc = fs.readFileSync(process.argv[2], 'utf8');
+const scriptFiles = process.argv.slice(2);
 
 function makeClassList() {
   const s = new Set();
@@ -712,7 +746,9 @@ const ctx = {
 };
 
 vm.createContext(ctx);
-vm.runInContext(appSrc, ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
 
 async function flush(ticks = 12) {
   for (let i = 0; i < ticks; i++) {
@@ -950,7 +986,8 @@ async function flush(ticks = 12) {
 	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
 		t.Fatalf("write harness.js: %v", err)
 	}
-	cmd := exec.Command(nodePath, harnessPath, appJSPath)
+	cmdArgs := append([]string{harnessPath}, scriptPaths...)
+	cmd := exec.Command(nodePath, cmdArgs...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA behavior smoke failed: %v\n%s", cerr, string(out))
 	}

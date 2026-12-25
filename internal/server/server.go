@@ -4,25 +4,20 @@ package server
 
 import (
 	"context"
-	"crypto/rand"
-	"crypto/subtle"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
-	"mime"
 	"net/http"
-	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
-	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/blobs"
@@ -88,6 +83,13 @@ type Options struct {
 	OnACPUpdate           func(sessionID string, ev acp.UpdateEvent)
 	OnProbeExec           func(argv []string)
 	OnError               func(err error)
+
+	// ExtraRouteGroups mounts additional domain routes onto the primary mux
+	// behind securityMiddleware and ahead of the /api/ JSON 404 fallback.
+	ExtraRouteGroups []func(*http.ServeMux)
+	// WebhookProviders registers or overrides named webhook providers mounted
+	// at POST /api/v1/webhooks/{provider} (with "forgejo" pre-registered).
+	WebhookProviders map[string]WebhookProvider
 }
 
 // Server serves /api/v1/*, WebSocket /api/v1/stream, optional static SPA assets,
@@ -121,6 +123,9 @@ type Server struct {
 	onACPUpdate        func(string, acp.UpdateEvent)
 	onProbeExec        func(argv []string)
 	onError            func(error)
+
+	extraRouteGroups []func(*http.ServeMux)
+	webhookProviders map[string]WebhookProvider
 
 	draining atomic.Bool
 
@@ -176,6 +181,16 @@ func New(opts Options) (*Server, error) {
 		cookieName = DefaultAuthCookieName
 	}
 
+	providers := map[string]WebhookProvider{
+		"forgejo": forgejoWebhookProvider{},
+	}
+	for name, prov := range opts.WebhookProviders {
+		k := strings.TrimSpace(name)
+		if k != "" && prov != nil {
+			providers[k] = prov
+		}
+	}
+
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	s := &Server{
 		bundle:             opts.Bundle,
@@ -205,6 +220,8 @@ func New(opts Options) (*Server, error) {
 		onACPUpdate:        opts.OnACPUpdate,
 		onProbeExec:        opts.OnProbeExec,
 		onError:            opts.OnError,
+		extraRouteGroups:   slices.Clone(opts.ExtraRouteGroups),
+		webhookProviders:   providers,
 		stopTokens:         make(map[string]time.Time),
 		ipcTokens:          make(map[string]string),
 		webhookDeliveries:  make(map[string]time.Time),
@@ -228,48 +245,6 @@ func (s *Server) Handler() http.Handler {
 	return s.securityMiddleware(s.mux)
 }
 
-func (s *Server) securityMiddleware(next http.Handler) http.Handler {
-	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if strings.HasPrefix(r.URL.Path, "/api/v1/") {
-			isForgejoWebhook := r.Method == http.MethodPost && r.URL.Path == "/api/v1/webhooks/forgejo"
-			if !isForgejoWebhook {
-				if strings.EqualFold(strings.TrimSpace(r.Header.Get("Sec-Fetch-Site")), "cross-site") {
-					writeJSONError(w, http.StatusForbidden, "csrf_rejected", "cross-site request rejected")
-					return
-				}
-				if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" {
-					u, err := url.Parse(origin)
-					if err != nil || u.Host == "" || !strings.EqualFold(u.Host, r.Host) {
-						writeJSONError(w, http.StatusForbidden, "origin_rejected", "cross-origin request rejected")
-						return
-					}
-				}
-				if s.authToken != "" && !s.verifyRequestAuth(r) {
-					writeJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid authentication token")
-					return
-				}
-			}
-		}
-		next.ServeHTTP(w, r)
-	})
-}
-
-func (s *Server) verifyRequestAuth(r *http.Request) bool {
-	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
-		tok := strings.TrimPrefix(auth, "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.authToken)) == 1 {
-			return true
-		}
-		return false
-	}
-	if c, err := r.Cookie(s.authCookieName); err == nil {
-		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.authToken)) == 1 {
-			return true
-		}
-	}
-	return false
-}
-
 // CompatStatusHandler returns the optional compatibility status listener handler (GET /api/status).
 func (s *Server) CompatStatusHandler() http.Handler {
 	return s.compatMux
@@ -288,48 +263,6 @@ func (s *Server) SetDraining(draining bool) {
 // IsDraining reports whether the server is draining and rejecting new turn dispatches.
 func (s *Server) IsDraining() bool {
 	return s.draining.Load()
-}
-
-// ActiveWSClients returns the number of currently tracked WebSocket connections.
-func (s *Server) ActiveWSClients() int {
-	s.wsMu.Lock()
-	defer s.wsMu.Unlock()
-	return len(s.wsClients)
-}
-
-// BroadcastReconnectHint concurrently notifies all active WebSocket clients and closes them
-// with StatusGoingAway before graceful shutdown.
-func (s *Server) BroadcastReconnectHint(retryMS int) {
-	payload, err := json.Marshal(map[string]any{
-		"type":     "reconnect_hint",
-		"retry_ms": retryMS,
-	})
-	if err != nil {
-		s.reportErr(fmt.Errorf("server: marshal reconnect_hint: %w", err))
-		return
-	}
-	s.wsMu.Lock()
-	conns := make([]*websocket.Conn, 0, len(s.wsClients))
-	for c := range s.wsClients {
-		conns = append(conns, c)
-	}
-	s.wsMu.Unlock()
-	var wg sync.WaitGroup
-	for _, c := range conns {
-		wg.Add(1)
-		go func(conn *websocket.Conn) {
-			defer wg.Done()
-			wctx, cancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			if werr := conn.Write(wctx, websocket.MessageText, payload); werr != nil {
-				s.reportErr(werr)
-			}
-			cancel()
-			if cerr := conn.Close(websocket.StatusGoingAway, "server shutting down"); cerr != nil {
-				s.reportErr(cerr)
-			}
-		}(c)
-	}
-	wg.Wait()
 }
 
 // Shutdown cancels background server tasks (flows, turns) and waits for them to complete.
@@ -388,39 +321,17 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("GET /api/v1/bootstrap", s.handleBootstrap)
 	s.mux.HandleFunc("GET /api/v1/stream", s.handleStreamWS)
 
-	s.mux.HandleFunc("GET /api/v1/sessions", s.handleListSessions)
-	s.mux.HandleFunc("POST /api/v1/sessions", s.handleCreateSession)
-	s.mux.HandleFunc("GET /api/v1/sessions/{id}", s.handleGetSession)
-	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}", s.handlePatchSession)
-	s.mux.HandleFunc("DELETE /api/v1/sessions/{id}", s.handleDeleteSession)
+	s.registerSessionRoutes()
+	s.registerBlobRoutes()
+	s.registerFlowRoutes()
+	s.registerOpsRoutes()
+	s.registerWebhookRoutes()
 
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/messages", s.handlePostMessage)
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/handoff-reply", s.handleHandoffReply)
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/stop", s.handleStopSession)
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/unlock", s.handleUnlockSession)
-	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}/model", s.handlePatchSessionModel)
-	s.mux.HandleFunc("PATCH /api/v1/sessions/{id}/project", s.handlePatchSessionProject)
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/rewind", s.handleRewindSession)
-	s.mux.HandleFunc("POST /api/v1/sessions/{id}/handoff", s.handleHandoffSession)
-	s.mux.HandleFunc("GET /api/v1/sessions/{id}/evidence", s.handleGetEvidence)
-
-	s.mux.HandleFunc("POST /api/v1/workers/stop-all", s.handleStopAllWorkers)
-
-	s.mux.HandleFunc("POST /api/v1/blobs", s.handleUploadBlob)
-	s.mux.HandleFunc("GET /api/v1/blobs/{sha256}", s.handleGetBlob)
-
-	s.mux.HandleFunc("GET /api/v1/flows", s.handleListFlows)
-	s.mux.HandleFunc("POST /api/v1/flows", s.handleCreateFlow)
-	s.mux.HandleFunc("GET /api/v1/flows/{run_id}", s.handleGetFlow)
-	s.mux.HandleFunc("DELETE /api/v1/flows/{run_id}", s.handleDeleteFlow)
-	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/steer", s.handleSteerFlowNode)
-	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/ack", s.handleAckFlowNode)
-
-	s.mux.HandleFunc("GET /api/v1/ops", s.handleGetOps)
-	s.mux.HandleFunc("POST /api/v1/incidents/ingest", s.handleIngestIncident)
-	s.mux.HandleFunc("POST /api/v1/webhooks/forgejo", s.handleForgejoWebhook)
-	s.mux.HandleFunc("POST /api/v1/facts/{sha}/undo", s.handleUndoFact)
-	s.mux.HandleFunc("POST /api/v1/skills/trial", s.handleMountTrialSkill)
+	for _, reg := range s.extraRouteGroups {
+		if reg != nil {
+			reg(s.mux)
+		}
+	}
 
 	// Return uniform JSON 404 for unknown API paths instead of SPA fallback.
 	s.mux.HandleFunc("/api/", func(w http.ResponseWriter, _ *http.Request) {
@@ -438,23 +349,19 @@ func (s *Server) registerCompatRoutes() {
 }
 
 func (s *Server) registerIPCRoutes() {
-	if s.mcp != nil {
+	if s.mcp != nil && s.acp != nil {
+		acp.RegisterIPCRoutes(s.ipcMux, s.mcp, s.acp)
+	} else if s.mcp != nil {
 		s.ipcMux.Handle("POST /internal/ipc/mcp", s.mcp.NewIPCHandler())
-		lookup := func(sessionID string) (acp.PreToolUsePolicy, bool) {
-			if s.acp != nil {
-				if pol, ok := s.acp.PreToolUsePolicyLookup(sessionID); ok {
-					return pol, true
-				}
-			}
+		s.ipcMux.HandleFunc("POST "+acp.PreToolUseIPCPath, acp.NewPreToolUseIPCHandlerWithPolicy(s.mcp, func(string) (acp.PreToolUsePolicy, bool) {
 			return acp.PreToolUsePolicy{}, false
-		}
-		s.ipcMux.HandleFunc("POST /internal/ipc/pre-tool-use", acp.NewPreToolUseIPCHandlerWithPolicy(s.mcp, lookup))
+		}))
 	} else {
 		unavailable := func(w http.ResponseWriter, _ *http.Request) {
 			writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "MCP server not configured")
 		}
 		s.ipcMux.HandleFunc("POST /internal/ipc/mcp", unavailable)
-		s.ipcMux.HandleFunc("POST /internal/ipc/pre-tool-use", unavailable)
+		s.ipcMux.HandleFunc("POST "+acp.PreToolUseIPCPath, unavailable)
 	}
 	s.ipcMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not_found", "IPC endpoint not found")
@@ -494,407 +401,6 @@ func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	writeJSONError(w, http.StatusNotFound, "not_found", "asset not found")
-}
-
-type apiErrorEnvelope struct {
-	Error apiErrorBody `json:"error"`
-}
-
-type apiErrorBody struct {
-	Code    string `json:"code"`
-	Message string `json:"message"`
-}
-
-func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(apiErrorEnvelope{
-		Error: apiErrorBody{
-			Code:    code,
-			Message: msg,
-		},
-	}); err != nil {
-		return
-	}
-}
-
-func (s *Server) writeJSON(w http.ResponseWriter, status int, payload any) {
-	w.Header().Set("Content-Type", "application/json")
-	w.WriteHeader(status)
-	if err := json.NewEncoder(w).Encode(payload); err != nil {
-		s.reportErr(fmt.Errorf("server: encode json response: %w", err))
-	}
-}
-
-func (s *Server) reportErr(err error) {
-	if err != nil && s.onError != nil {
-		s.onError(err)
-	}
-}
-
-func isJSONContentType(header string) bool {
-	if strings.TrimSpace(header) == "" {
-		return false
-	}
-	mediaType, _, err := mime.ParseMediaType(header)
-	if err != nil {
-		return false
-	}
-	return mediaType == "application/json" || strings.HasSuffix(mediaType, "+json")
-}
-
-// decodeStrictJSON enforces Content-Type: application/json (when non-empty or required),
-// http.MaxBytesReader (1 MiB -> 413), DisallowUnknownFields(), and single-object EOF.
-func decodeStrictJSON(w http.ResponseWriter, r *http.Request, dst any, allowEmpty bool) bool {
-	ct := strings.TrimSpace(r.Header.Get("Content-Type"))
-	if ct != "" {
-		if !isJSONContentType(ct) {
-			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
-			return false
-		}
-	} else if !allowEmpty {
-		if r.ContentLength != 0 {
-			writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
-			return false
-		}
-	}
-
-	r.Body = http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes)
-	raw, err := io.ReadAll(r.Body)
-	if err != nil {
-		var maxErr *http.MaxBytesError
-		if errors.As(err, &maxErr) {
-			writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "JSON body exceeds 1 MiB limit")
-			return false
-		}
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "failed to read request body: "+err.Error())
-		return false
-	}
-	trimmed := strings.TrimSpace(string(raw))
-	if len(trimmed) == 0 {
-		if allowEmpty {
-			return true
-		}
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "request body must be non-empty JSON")
-		return false
-	}
-	if !isJSONContentType(ct) {
-		writeJSONError(w, http.StatusUnsupportedMediaType, "unsupported_media_type", "Content-Type must be application/json")
-		return false
-	}
-	if trimmed[0] != '{' {
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "request body must be a JSON object")
-		return false
-	}
-	dec := json.NewDecoder(strings.NewReader(trimmed))
-	dec.DisallowUnknownFields()
-	if err := dec.Decode(dst); err != nil {
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid JSON payload: "+err.Error())
-		return false
-	}
-	var extra any
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "request body must contain a single JSON object")
-		return false
-	}
-	return true
-}
-
-func parseAfterSeq(r *http.Request) (int64, error) {
-	raw := strings.TrimSpace(r.URL.Query().Get("after_seq"))
-	if raw == "" {
-		return 0, nil
-	}
-	n, err := strconv.ParseInt(raw, 10, 64)
-	if err != nil || n < 0 {
-		return 0, fmt.Errorf("invalid after_seq %q (must be non-negative integer)", raw)
-	}
-	return n, nil
-}
-
-func generateHexToken(nBytes int) (string, error) {
-	buf := make([]byte, nBytes)
-	if _, err := rand.Read(buf); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(buf), nil
-}
-
-func (s *Server) projectConfigByID(id string) (config.ProjectConfig, bool) {
-	for _, p := range s.cfg.Projects {
-		if p.ID == id {
-			return p, true
-		}
-	}
-	return config.ProjectConfig{}, false
-}
-
-func (s *Server) findRoleBinding(roleID string) (config.RoleBinding, bool) {
-	if b, ok := s.bundle.Routing.Roles[config.RoleID(roleID)]; ok {
-		return b, true
-	}
-	if b, ok := s.bundle.Routing.OptionalProfiles[roleID]; ok {
-		return b, true
-	}
-	return config.RoleBinding{}, false
-}
-
-func (s *Server) buildPolicyContext(ctx context.Context, row sessionRow) policy.SessionContext {
-	var linkedPaths []string
-	var linkedIDs []string
-	if row.LinkedProjectIDs != "" && row.LinkedProjectIDs != "[]" {
-		if err := json.Unmarshal([]byte(row.LinkedProjectIDs), &linkedIDs); err == nil {
-			for _, lid := range linkedIDs {
-				if pc, ok := s.projectConfigByID(lid); ok && pc.RootPath != "" {
-					linkedPaths = append(linkedPaths, pc.RootPath)
-				} else {
-					var rp string
-					if qerr := s.store.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, lid).Scan(&rp); qerr == nil && rp != "" {
-						linkedPaths = append(linkedPaths, rp)
-					}
-				}
-			}
-		}
-	}
-	editMode := "fuzzy_4stage"
-	blockMut := true
-	if prof, ok := s.bundle.Profiles[row.BehaviorProfileID]; ok {
-		if prof.EditStrategy.Mode != "" {
-			editMode = prof.EditStrategy.Mode
-		}
-		blockMut = prof.EditStrategy.BlockShellFileMutation
-	}
-	return policy.SessionContext{
-		SessionID:               row.ID,
-		PrimaryProjectID:        row.PrimaryProjectID,
-		WorktreePath:            row.WorktreePath,
-		LinkedProjectPaths:      linkedPaths,
-		Mode:                    row.Mode,
-		EditStrategyMode:        editMode,
-		BlockShellFileMutation:  blockMut,
-		ConsecutiveGateFailures: row.ConsecutiveGateFailures,
-	}
-}
-
-func (s *Server) trackWS(c *websocket.Conn) {
-	s.wsMu.Lock()
-	s.wsClients[c] = struct{}{}
-	s.wsMu.Unlock()
-}
-
-func (s *Server) untrackWS(c *websocket.Conn) {
-	s.wsMu.Lock()
-	delete(s.wsClients, c)
-	s.wsMu.Unlock()
-}
-
-type streamEventFrame struct {
-	Type      string `json:"type"`
-	Seq       int64  `json:"seq"`
-	SessionID string `json:"session_id"`
-	TurnSeq   int    `json:"turn_seq"`
-	Layer     int    `json:"layer"`
-	Kind      string `json:"kind"`
-	Summary   string `json:"summary"`
-	Payload   string `json:"payload,omitempty"`
-	CreatedAt int64  `json:"created_at"`
-}
-
-func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
-	afterSeq, err := parseAfterSeq(r)
-	if err != nil {
-		writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
-		return
-	}
-
-	// Subscribe BEFORE websocket.Accept and BEFORE taking the SQLite snapshot so events
-	// published during upgrade, snapshot replay, or onReplaySnapshot are buffered seamlessly
-	// with zero gaps and zero duplicates.
-	sub := s.bus.Subscribe(s.streamBufSize)
-	defer sub.Close()
-
-	conn, err := websocket.Accept(w, r, nil)
-	if err != nil {
-		s.reportErr(fmt.Errorf("server: ws accept: %w", err))
-		return
-	}
-	s.trackWS(conn)
-	defer func() {
-		s.untrackWS(conn)
-		if cerr := conn.CloseNow(); cerr != nil {
-			s.reportErr(cerr)
-		}
-	}()
-
-	ctx := conn.CloseRead(r.Context())
-
-	const replayPageSize = 500
-	cursor := afterSeq
-	snapshotMaxSeq := afterSeq
-	var snapshot []eventView
-	for {
-		batch, qerr := s.queryEventsAfter(ctx, cursor, replayPageSize)
-		if qerr != nil {
-			if cerr := conn.Close(websocket.StatusInternalError, "snapshot query failed"); cerr != nil {
-				s.reportErr(cerr)
-			}
-			return
-		}
-		for _, ev := range batch {
-			snapshot = append(snapshot, ev)
-			if ev.Seq > snapshotMaxSeq {
-				snapshotMaxSeq = ev.Seq
-			}
-		}
-		if len(batch) < replayPageSize {
-			break
-		}
-		cursor = batch[len(batch)-1].Seq
-	}
-
-	// Deterministic overlap test hook fired strictly between SQLite snapshot and live loop entry.
-	if s.onReplaySnapshot != nil {
-		s.onReplaySnapshot()
-	}
-
-	for _, ev := range snapshot {
-		if werr := s.writeWSJSON(ctx, conn, streamEventFrame{
-			Type:      "event",
-			Seq:       ev.Seq,
-			SessionID: ev.SessionID,
-			TurnSeq:   ev.TurnSeq,
-			Layer:     ev.Layer,
-			Kind:      ev.Kind,
-			Summary:   ev.SummaryText,
-			Payload:   ev.PayloadJSON,
-			CreatedAt: ev.CreatedAt,
-		}); werr != nil {
-			if ctx.Err() == nil && errors.Is(werr, context.DeadlineExceeded) {
-				if cerr := conn.Close(websocket.StatusPolicyViolation, "slow consumer write timeout"); cerr != nil {
-					s.reportErr(cerr)
-				}
-			}
-			return
-		}
-	}
-
-	if s.onStreamSubscribed != nil {
-		s.onStreamSubscribed()
-	}
-
-	for {
-		select {
-		case <-ctx.Done():
-			return
-		case <-s.bgCtx.Done():
-			return
-		case ev, ok := <-sub.C():
-			if !ok {
-				status := websocket.StatusNormalClosure
-				reason := "stream closed"
-				if sub.Evicted() {
-					status = websocket.StatusPolicyViolation
-					reason = "slow consumer evicted"
-				}
-				if cerr := conn.Close(status, reason); cerr != nil {
-					s.reportErr(cerr)
-				}
-				return
-			}
-			// Deduplicate strictly against snapshotMaxSeq (never advancing on live frames)
-			// so out-of-order concurrent live commits are never dropped.
-			if ev.Seq > 0 && ev.Seq <= snapshotMaxSeq {
-				continue
-			}
-			if werr := s.writeWSJSON(ctx, conn, streamEventFrame{
-				Type:      "event",
-				Seq:       ev.Seq,
-				SessionID: ev.SessionID,
-				TurnSeq:   ev.TurnSeq,
-				Layer:     ev.Layer,
-				Kind:      ev.Kind,
-				Summary:   ev.Summary,
-				Payload:   ev.Payload,
-				CreatedAt: ev.CreatedAt,
-			}); werr != nil {
-				if ctx.Err() == nil && errors.Is(werr, context.DeadlineExceeded) {
-					if cerr := conn.Close(websocket.StatusPolicyViolation, "slow consumer write timeout"); cerr != nil {
-						s.reportErr(cerr)
-					}
-				}
-				return
-			}
-		}
-	}
-}
-
-func (s *Server) writeWSJSON(ctx context.Context, conn *websocket.Conn, v any) error {
-	data, err := json.Marshal(v)
-	if err != nil {
-		return err
-	}
-	wctx, cancel := context.WithTimeout(ctx, s.streamWriteTimeout)
-	defer cancel()
-	return conn.Write(wctx, websocket.MessageText, data)
-}
-
-func truncateUTF8Bytes(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	n := maxBytes
-	for n > 0 && !utf8.RuneStart(s[n]) {
-		n--
-	}
-	return s[:n]
-}
-
-func (s *Server) recordAndPublishEvent(ctx context.Context, ev db.EventRecord) (int64, error) {
-	if ev.CreatedAt == 0 {
-		ev.CreatedAt = s.clock.Now().Unix()
-	}
-	ev.SummaryText = truncateUTF8Bytes(ev.SummaryText, db.MaxEventSummaryBytes)
-	seq, err := s.store.InsertEvent(ctx, ev)
-	if err != nil {
-		return 0, err
-	}
-	payload := ""
-	if ev.PayloadJSON != nil {
-		payload = *ev.PayloadJSON
-	}
-	s.bus.Publish(notify.Event{
-		Seq:       seq,
-		SessionID: ev.SessionID,
-		TurnSeq:   ev.TurnSeq,
-		Layer:     ev.Layer,
-		Kind:      ev.Kind,
-		Summary:   ev.SummaryText,
-		Payload:   payload,
-		CreatedAt: ev.CreatedAt,
-	})
-	return seq, nil
-}
-
-func (s *Server) resolveOutbox(ctx context.Context, upsertKey string) (int64, error) {
-	if s.outbox != nil {
-		return s.outbox.Resolve(ctx, upsertKey)
-	}
-	res, err := s.store.Writer().ExecContext(ctx,
-		`UPDATE outbox_notifications SET resolved_at = ? WHERE external_upsert_key = ? AND resolved_at IS NULL;`,
-		s.clock.Now().Unix(), upsertKey,
-	)
-	if err != nil {
-		return 0, err
-	}
-	return res.RowsAffected()
-}
-
-func (s *Server) worktreesRoot() string {
-	return filepath.Join(s.cfg.DataDir, "worktrees")
-}
-
-func (s *Server) scratchDirForSession(sessionID string) string {
-	return filepath.Join(s.cfg.DataDir, "scratch", sessionID)
 }
 
 // CompatStatusResponse matches the optional :9119 status deck compatibility schema verbatim.

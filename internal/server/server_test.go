@@ -2913,3 +2913,151 @@ func urlQueryEscape(s string) string {
 	}
 	return b.String()
 }
+
+type testCustomWebhookProvider struct {
+	calls int
+}
+
+func (p *testCustomWebhookProvider) DeliveryID(h http.Header) string {
+	return h.Get("X-Custom-Delivery")
+}
+
+func (p *testCustomWebhookProvider) VerifyAndHandle(_ context.Context, s *Server, w http.ResponseWriter, _ *http.Request, body []byte) {
+	p.calls++
+	s.writeJSON(w, http.StatusAccepted, map[string]any{
+		"ok":    true,
+		"bytes": len(body),
+	})
+}
+
+func TestServerExtensibilitySeamsAndUndoFactSymlinkRejection(t *testing.T) {
+	env := newTestEnv(t, envConfig{authToken: "secret-tok"})
+	customProv := &testCustomWebhookProvider{}
+	srv, err := New(Options{
+		Bundle:    env.server.bundle,
+		ConfigDir: env.configDir,
+		Store:     env.store,
+		Blobs:     env.blobStore,
+		Clock:     env.clock,
+		AuthToken: "secret-tok",
+		ExtraRouteGroups: []func(*http.ServeMux){
+			func(mux *http.ServeMux) {
+				mux.HandleFunc("GET /api/v1/ext/ping", func(w http.ResponseWriter, _ *http.Request) {
+					writeJSONError(w, http.StatusOK, "pong", "ext ok")
+				})
+			},
+		},
+		WebhookProviders: map[string]WebhookProvider{
+			"custom": customProv,
+		},
+	})
+	if err != nil {
+		t.Fatalf("New server with extensibility seams: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	// 1. ExtraRouteGroups is protected by securityMiddleware (401 without token, 200 with token).
+	resp, err := ts.Client().Get(ts.URL + "/api/v1/ext/ping")
+	if err != nil {
+		t.Fatalf("GET ext unauth: %v", err)
+	}
+	if cerr := resp.Body.Close(); cerr != nil {
+		t.Fatalf("close ext unauth body: %v", cerr)
+	}
+	if resp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated ExtraRouteGroups route, got %d", resp.StatusCode)
+	}
+	req, err := http.NewRequest(http.MethodGet, ts.URL+"/api/v1/ext/ping", nil)
+	if err != nil {
+		t.Fatalf("build ext auth req: %v", err)
+	}
+	req.Header.Set("Authorization", "Bearer secret-tok")
+	resp, err = ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("GET ext auth: %v", err)
+	}
+	if cerr := resp.Body.Close(); cerr != nil {
+		t.Fatalf("close ext auth body: %v", cerr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 for authenticated ExtraRouteGroups route, got %d", resp.StatusCode)
+	}
+
+	// 2. Registered custom WebhookProvider bypasses Origin/Bearer checks and deduplicates replays.
+	postCustom := func(delivery string) int {
+		t.Helper()
+		r, rerr := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/webhooks/custom", strings.NewReader(`{"event":"ping"}`))
+		if rerr != nil {
+			t.Fatalf("build webhook req: %v", rerr)
+		}
+		r.Header.Set("Origin", "https://evil.example")
+		if delivery != "" {
+			r.Header.Set("X-Custom-Delivery", delivery)
+		}
+		rp, derr := ts.Client().Do(r)
+		if derr != nil {
+			t.Fatalf("do webhook req: %v", derr)
+		}
+		if cerr := rp.Body.Close(); cerr != nil {
+			t.Fatalf("close webhook body: %v", cerr)
+		}
+		return rp.StatusCode
+	}
+	if st := postCustom("deliv-1"); st != http.StatusAccepted {
+		t.Fatalf("expected 202 for first custom webhook delivery, got %d", st)
+	}
+	if st := postCustom("deliv-1"); st != http.StatusOK {
+		t.Fatalf("expected 200 deduplicated for replayed custom webhook delivery, got %d", st)
+	}
+	if customProv.calls != 1 {
+		t.Fatalf("expected custom webhook provider calls == 1 after replay dedup, got %d", customProv.calls)
+	}
+
+	// Unregistered webhook provider is NOT exempted from securityMiddleware -> 403/401.
+	badReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/webhooks/unknown", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatalf("build unknown webhook req: %v", err)
+	}
+	badResp, err := ts.Client().Do(badReq)
+	if err != nil {
+		t.Fatalf("do unknown webhook req: %v", err)
+	}
+	if cerr := badResp.Body.Close(); cerr != nil {
+		t.Fatalf("close unknown webhook body: %v", cerr)
+	}
+	if badResp.StatusCode != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unregistered webhook provider without auth, got %d", badResp.StatusCode)
+	}
+
+	// 3. handleUndoFact rejects symlink inside worktreesRoot pointing outside allowed roots.
+	outsideDir := t.TempDir()
+	wtRoot := filepath.Join(env.dataDir, "worktrees")
+	if err := os.MkdirAll(wtRoot, 0o700); err != nil {
+		t.Fatalf("mkdir worktreesRoot: %v", err)
+	}
+	escapeLink := filepath.Join(wtRoot, "escape-link")
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatalf("symlink escapeLink: %v", err)
+	}
+	undoBody, err := json.Marshal(map[string]string{"worktree_path": escapeLink})
+	if err != nil {
+		t.Fatalf("marshal undo req: %v", err)
+	}
+	undoReq, err := http.NewRequest(http.MethodPost, ts.URL+"/api/v1/facts/deadbeef/undo", bytes.NewReader(undoBody))
+	if err != nil {
+		t.Fatalf("build undo req: %v", err)
+	}
+	undoReq.Header.Set("Content-Type", "application/json")
+	undoReq.Header.Set("Authorization", "Bearer secret-tok")
+	undoResp, err := ts.Client().Do(undoReq)
+	if err != nil {
+		t.Fatalf("do undo req: %v", err)
+	}
+	if cerr := undoResp.Body.Close(); cerr != nil {
+		t.Fatalf("close undo body: %v", cerr)
+	}
+	if undoResp.StatusCode != http.StatusBadRequest {
+		t.Fatalf("expected 400 rejecting symlink-escaping worktree_path in handleUndoFact, got %d", undoResp.StatusCode)
+	}
+}
