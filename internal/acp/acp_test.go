@@ -16,10 +16,12 @@ import (
 	"reflect"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
@@ -28,6 +30,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/quota"
 )
 
 var fakeACPBinPath string
@@ -417,6 +420,9 @@ func TestFrozenSessionNewWireFormatLexicographicMCPAndLayerBPassthrough(t *testi
 					if err := json.Unmarshal(msg.Params, &p); err != nil {
 						t.Fatalf("decode session/new params: %v", err)
 					}
+					if p.Cwd != worktree {
+						t.Fatalf("session/new cwd = %q, want %q", p.Cwd, worktree)
+					}
 					var names []string
 					for _, srv := range p.MCPServers {
 						names = append(names, srv.Name)
@@ -428,8 +434,26 @@ func TestFrozenSessionNewWireFormatLexicographicMCPAndLayerBPassthrough(t *testi
 					if p.MCPServers[0].Command != "/abs/bin/ace-lab" {
 						t.Fatalf("ace command = %q", p.MCPServers[0].Command)
 					}
-					if p.Meta == nil {
-						t.Fatalf("expected _meta.antigravity.systemPrompt.append on session/new")
+					wantArgs := []string{"ctl", "mcp-stdio", "--session", sid}
+					if !reflect.DeepEqual(p.MCPServers[0].Args, wantArgs) {
+						t.Fatalf("ace args = %v, want %v", p.MCPServers[0].Args, wantArgs)
+					}
+					wantACEEnv := []EnvPair{
+						{Name: "ACE_LAB_IPC_SOCK", Value: filepath.Join(runtimeDir, "ipc.sock")},
+						{Name: "ACE_LAB_IPC_TOKEN", Value: "tok123"},
+						{Name: "ACE_LAB_SESSION_ID", Value: sid},
+						{Name: "ACE_LAB_STEER_DIR", Value: filepath.Join(runtimeDir, "steer")},
+					}
+					if !reflect.DeepEqual(p.MCPServers[0].Env, wantACEEnv) {
+						t.Fatalf("ace env = %+v, want %+v", p.MCPServers[0].Env, wantACEEnv)
+					}
+					agMeta, ok := p.Meta["antigravity"].(map[string]any)
+					if !ok {
+						t.Fatalf("missing _meta.antigravity: %#v", p.Meta)
+					}
+					spMeta, ok := agMeta["systemPrompt"].(map[string]any)
+					if !ok || spMeta["append"] != "FROZEN-SYSTEM-PREFIX" {
+						t.Fatalf("unexpected _meta.antigravity.systemPrompt.append: %#v", agMeta["systemPrompt"])
 					}
 					// Verify env pairs sorted deterministically.
 					if p.MCPServers[1].Env[0].Name != "A_A" || p.MCPServers[1].Env[1].Name != "A_B" {
@@ -634,27 +658,69 @@ func TestSessionForkReuseVsCleanReviewerIsolation(t *testing.T) {
 	store, bs := openACPStore(t, base, config.RealClock{})
 	ctx := context.Background()
 	seedSessionRow(t, store, "parent", worktree, time.Now().Unix())
+	seedSessionRow(t, store, "subtask-ro", worktree, time.Now().Unix())
 	seedSessionRow(t, store, "reviewer", worktree, time.Now().Unix())
+	seedSessionRow(t, store, "no-fork-parent", worktree, time.Now().Unix())
 
+	capFile := filepath.Join(base, "fork-cap.jsonl")
 	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
 	defer mgr.Shutdown(ctx)
 
-	prof := defaultProfile()
-	parentCfg := SessionConfig{
-		SessionID:    "parent",
+	// SubtaskPrefixSharing == false must return ErrForkUnsupported.
+	noShareProf := defaultProfile()
+	noShareProf.ContextPolicy.SubtaskPrefixSharing = false
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    "no-fork-parent",
 		EngineID:     "fake-acp",
 		EngineSpec:   config.EngineSpec{Command: fakeACPBinPath, SupportsSessionFork: true, SupportsSystemPromptAppend: true},
 		ModelID:      "m1",
 		RoleID:       config.RoleImplementer,
-		Profile:      prof,
+		Profile:      noShareProf,
 		WorktreePath: worktree,
 		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession no-fork-parent: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "no-fork-parent", TurnSeq: 1, UserPrompt: "warm no share"}); err != nil {
+		t.Fatalf("no-fork-parent turn: %v", err)
+	}
+	if _, err := mgr.SpawnReadOnlySubtask(ctx, "no-fork-parent", "no-fork-child"); !errors.Is(err, ErrForkUnsupported) {
+		t.Fatalf("SubtaskPrefixSharing=false fork err = %v, want ErrForkUnsupported", err)
+	}
+	if err := mgr.StopSession(ctx, "no-fork-parent"); err != nil {
+		t.Fatalf("StopSession no-fork-parent: %v", err)
+	}
+
+	prof := defaultProfile()
+	prof.ContextPolicy.SubtaskPrefixSharing = true
+	parentCfg := SessionConfig{
+		SessionID:    "parent",
+		EngineID:     "fake-acp",
+		EngineSpec:   config.EngineSpec{Command: fakeACPBinPath, Args: []string{"--capture-file", capFile}, SupportsSessionFork: true, SupportsSystemPromptAppend: true},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      prof,
+		WorktreePath: worktree,
+		StaticPrefix: "IMPLEMENTER-SECRET-PREFIX",
+		RuntimeDir:   runtimeDir,
+		PolicyContext: policy.SessionContext{
+			SessionID:        "parent",
+			WorktreePath:     worktree,
+			Mode:             "act",
+			EditStrategyMode: "fuzzy_4stage",
+		},
 	}
 	if err := mgr.RegisterSession(parentCfg); err != nil {
 		t.Fatalf("RegisterSession parent: %v", err)
 	}
-	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "parent", TurnSeq: 1, UserPrompt: "warm prefix"}); err != nil {
+	parentRes, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "parent", TurnSeq: 1, UserPrompt: "implementer secret context alpha"})
+	if err != nil {
 		t.Fatalf("parent turn: %v", err)
+	}
+	parentPID := mgr.WorkerPID("parent")
+	parentMS, err := mgr.getSession("parent")
+	if err != nil {
+		t.Fatalf("getSession parent: %v", err)
 	}
 	newBeforeFork := mgr.SessionNewCount()
 	forkedSID, err := mgr.SpawnReadOnlySubtask(ctx, "parent", "subtask-ro")
@@ -664,28 +730,131 @@ func TestSessionForkReuseVsCleanReviewerIsolation(t *testing.T) {
 	if !strings.HasPrefix(forkedSID, "fake-fork-sid-") || mgr.ForkCount() != 1 || mgr.SessionNewCount() != newBeforeFork {
 		t.Fatalf("fork result = (%s, forkCount=%d, newCount=%d)", forkedSID, mgr.ForkCount(), mgr.SessionNewCount())
 	}
+	// Parent worker's acpSessionID MUST NOT be overwritten by SessionFork.
+	parentMS.mu.Lock()
+	pwACPSID := parentMS.worker.ACPSessionID()
+	parentMS.mu.Unlock()
+	if pwACPSID != parentRes.ACPSessionID {
+		t.Fatalf("parent worker acpSessionID corrupted by fork: got %q, want %q", pwACPSID, parentRes.ACPSessionID)
+	}
+	// Shared warm worker counts as 1 unique worker in ActiveWarmWorkers.
+	if mgr.ActiveWarmWorkers() != 1 {
+		t.Fatalf("ActiveWarmWorkers with shared fork = %d, want 1", mgr.ActiveWarmWorkers())
+	}
+	// Persisted acp_session_ref & frozen_prefix_sha256 for forked child.
+	var childDBRef, childDBHash string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = 'subtask-ro';`).Scan(&childDBRef, &childDBHash); err != nil {
+		t.Fatalf("query child db ref: %v", err)
+	}
+	if childDBRef != forkedSID || childDBHash != parentRes.FrozenPrefixSHA256 {
+		t.Fatalf("child db (ref=%q, hash=%q), want (%q, %q)", childDBRef, childDBHash, forkedSID, parentRes.FrozenPrefixSHA256)
+	}
+
 	childMS, err := mgr.getSession("subtask-ro")
 	if err != nil {
 		t.Fatalf("getSession subtask-ro: %v", err)
 	}
 	childMS.mu.Lock()
 	childMode := childMS.cfg.Profile.EditStrategy.Mode
-	childPolMode := childMS.cfg.PolicyContext.EditStrategyMode
+	childPolCtx := childMS.cfg.PolicyContext
 	childMS.mu.Unlock()
-	if childMode != "read_only" || childPolMode != "read_only" {
-		t.Fatalf("subtask not enforced read_only: profile=%q policy=%q", childMode, childPolMode)
+	if childMode != "read_only" || childPolCtx.EditStrategyMode != "read_only" {
+		t.Fatalf("subtask not enforced read_only: profile=%q policy=%q", childMode, childPolCtx.EditStrategyMode)
+	}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	if perr := broker.CheckPathAccess(childPolCtx, filepath.Join(worktree, "a.go"), policy.AccessWrite); !errors.Is(perr, policy.ErrReadOnlyMode) {
+		t.Fatalf("subtask write policy err = %v, want ErrReadOnlyMode", perr)
 	}
 
-	// Clean reviewer session MUST call fresh session/new and leave ForkCount unchanged.
+	// Execute real RunTurn on subtask-ro: runs on forkedSID with ZERO extra session/new and inherited parent context.
+	subRes, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "subtask-ro", TurnSeq: 1, UserPrompt: "inspect readonly"})
+	if err != nil {
+		t.Fatalf("subtask-ro RunTurn: %v", err)
+	}
+	if subRes.ACPSessionID != forkedSID || mgr.SessionNewCount() != newBeforeFork {
+		t.Fatalf("subtask-ro used (%q, newCount=%d), want (%q, %d)", subRes.ACPSessionID, mgr.SessionNewCount(), forkedSID, newBeforeFork)
+	}
+	if !strings.Contains(subRes.AssistantText, "IMPLEMENTER-SECRET-PREFIX") || !strings.Contains(subRes.AssistantText, "implementer secret context alpha") {
+		t.Fatalf("subtask-ro did not inherit parent context/prefix: %q", subRes.AssistantText)
+	}
+
+	// Parent continues running cleanly on its own parentACPSID.
+	parentRes2, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "parent", TurnSeq: 2, UserPrompt: "parent follow-up"})
+	if err != nil || parentRes2.ACPSessionID != parentRes.ACPSessionID {
+		t.Fatalf("parent follow-up = (%+v, %v), want acpSID=%q", parentRes2, err, parentRes.ACPSessionID)
+	}
+
+	// StopSession(subtask-ro) detaches child and sends session/cancel for forkedSID while keeping parent worker alive.
+	if err := mgr.StopSession(ctx, "subtask-ro"); err != nil {
+		t.Fatalf("StopSession subtask-ro: %v", err)
+	}
+	if err := syscall.Kill(parentPID, 0); err != nil {
+		t.Fatalf("parent worker pid %d harmed by StopSession(subtask-ro): %v", parentPID, err)
+	}
+	// Run a follow-up turn on parent: because ace-fake-acp reads stdin sequentially and records
+	// session/cancel synchronously before dispatching session/prompt, completion of this turn
+	// deterministically proves both that parent remains healthy and that cancel was already captured.
+	parentRes3, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "parent", TurnSeq: 3, UserPrompt: "parent still alive"})
+	if err != nil || parentRes3.ACPSessionID != parentRes.ACPSessionID {
+		t.Fatalf("parent post-child-stop turn = (%+v, %v), want acpSID=%q", parentRes3, err, parentRes.ACPSessionID)
+	}
+	entries := readCaptureEntries(t, capFile)
+	sawChildCancel := false
+	for _, ent := range entries {
+		var kind string
+		if err := json.Unmarshal(ent["kind"], &kind); err != nil || kind != "wire_in" {
+			continue
+		}
+		var msg WireMessage
+		if err := json.Unmarshal(ent["msg"], &msg); err != nil {
+			t.Fatalf("decode fork capture msg: %v", err)
+		}
+		if msg.Method == "session/cancel" && strings.Contains(string(msg.Params), forkedSID) {
+			sawChildCancel = true
+		}
+	}
+	if !sawChildCancel {
+		t.Fatalf("expected session/cancel notification for forkedSID %q", forkedSID)
+	}
+
+	// Clean reviewer session MUST call fresh session/new, leave ForkCount unchanged, and have ZERO implementer contamination.
 	revCfg := parentCfg
 	revCfg.SessionID = "reviewer"
 	revCfg.RoleID = config.RoleReviewer
+	revCfg.StaticPrefix = "REVIEWER-CLEAN-PREFIX"
+	revCfg.EngineSpec.Args = nil
 	revSID, err := mgr.SpawnReviewerSession(ctx, revCfg)
 	if err != nil {
 		t.Fatalf("SpawnReviewerSession: %v", err)
 	}
 	if !strings.HasPrefix(revSID, "fake-acp-sid-") || mgr.ForkCount() != 1 || mgr.SessionNewCount() != newBeforeFork+1 {
 		t.Fatalf("reviewer isolation failed: revSID=%s forkCount=%d newCount=%d", revSID, mgr.ForkCount(), mgr.SessionNewCount())
+	}
+	if mgr.ActiveWarmWorkers() != 2 {
+		t.Fatalf("ActiveWarmWorkers with parent + reviewer = %d, want 2", mgr.ActiveWarmWorkers())
+	}
+	revMS, err := mgr.getSession("reviewer")
+	if err != nil {
+		t.Fatalf("getSession reviewer: %v", err)
+	}
+	revMS.mu.Lock()
+	revPolCtx := revMS.cfg.PolicyContext
+	revMS.mu.Unlock()
+	if perr := broker.CheckPathAccess(revPolCtx, filepath.Join(worktree, "a.go"), policy.AccessWrite); !errors.Is(perr, policy.ErrReadOnlyMode) {
+		t.Fatalf("reviewer write policy err = %v, want ErrReadOnlyMode", perr)
+	}
+	revRes, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "reviewer", TurnSeq: 1, UserPrompt: "review diff"})
+	if err != nil {
+		t.Fatalf("reviewer RunTurn: %v", err)
+	}
+	if revRes.ACPSessionID != revSID {
+		t.Fatalf("reviewer acpSID = %q, want %q", revRes.ACPSessionID, revSID)
+	}
+	if strings.Contains(revRes.AssistantText, "IMPLEMENTER-SECRET-PREFIX") || strings.Contains(revRes.AssistantText, "implementer secret context alpha") {
+		t.Fatalf("reviewer contaminated by implementer context: %q", revRes.AssistantText)
+	}
+	if !strings.Contains(revRes.AssistantText, "REVIEWER-CLEAN-PREFIX") {
+		t.Fatalf("reviewer missing clean prefix: %q", revRes.AssistantText)
 	}
 }
 
@@ -985,7 +1154,7 @@ func (a busAdapter) Publish(ev mcp.EventNotification) {
 func TestACPCrashMidJSONLineEmptySuccessInlinePoisonStage1PruningAndStderrFlood(t *testing.T) {
 	ctx := context.Background()
 
-	// 1. Mid-JSON line truncation + exit 137 -> dirty file survives, retry #1 succeeds.
+	// 1. Mid-JSON line truncation + exit 137 -> dirty file survives, retry #1 replays Stage 1 pruned history + git status.
 	t.Run("mid_json_exit_137_retry_once", func(t *testing.T) {
 		base, runtimeDir, worktree := newIsolatedEnv(t)
 		initGitRepo(t, worktree)
@@ -1007,12 +1176,30 @@ func TestACPCrashMidJSONLineEmptySuccessInlinePoisonStage1PruningAndStderrFlood(
 		}); err != nil {
 			t.Fatalf("RegisterSession: %v", err)
 		}
-		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "[FAKE:MID_JSON_EXIT_137]"})
+		var lines30 []string
+		for i := 1; i <= 30; i++ {
+			lines30 = append(lines30, fmt.Sprintf("hist-line-%02d", i))
+		}
+		raw30 := strings.Join(lines30, "\n") + "\n"
+		history := []TurnRecord{
+			{TurnSeq: 1, UserPrompt: "turn-1", ToolOutputs: []ToolOutput{{ToolName: "ace_shell", Content: raw30}}},
+			{TurnSeq: 2, UserPrompt: "turn-2", ToolOutputs: []ToolOutput{{ToolName: "ace_shell", Content: raw30}}},
+			{TurnSeq: 5, UserPrompt: "turn-5", ToolOutputs: []ToolOutput{{ToolName: "ace_shell", Content: raw30}}},
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    6,
+			UserPrompt: "[FAKE:MID_JSON_EXIT_137]",
+			History:    history,
+		})
 		if err != nil {
 			t.Fatalf("expected recovery on retry #1, got err: %v", err)
 		}
 		if res.Retries != 1 || !strings.Contains(res.AssistantText, "recovered after mid-json crash") {
 			t.Fatalf("unexpected result: %+v", res)
+		}
+		if !strings.Contains(res.PromptSent, "[Pruned Turn 1: 30 lines, cas:sha256:") || !strings.Contains(res.PromptSent, "[Pruned Turn 2: 30 lines, cas:sha256:") {
+			t.Fatalf("retry prompt missing Stage 1 pruned turns: %q", res.PromptSent)
 		}
 		if !strings.Contains(res.PromptSent, "dirty.txt") {
 			t.Fatalf("retry prompt missing git status --short of dirty.txt: %q", res.PromptSent)
@@ -1020,6 +1207,40 @@ func TestACPCrashMidJSONLineEmptySuccessInlinePoisonStage1PruningAndStderrFlood(
 		dirtyBytes, err := os.ReadFile(filepath.Join(worktree, "dirty.txt"))
 		if err != nil || string(dirtyBytes) != "surviving edit\n" {
 			t.Fatalf("dirty.txt did not survive crash: (%q, %v)", string(dirtyBytes), err)
+		}
+	})
+
+	// 1a. Retained TurnRecord history fallback when req.History is empty.
+	t.Run("retained_history_fallback_on_retry", func(t *testing.T) {
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		initGitRepo(t, worktree)
+		store, bs := openACPStore(t, base, config.RealClock{})
+		sid := "s-crash-hist"
+		seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+		mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "fake",
+			EngineSpec:   config.EngineSpec{Command: fakeACPBinPath, Args: []string{"--state-dir", filepath.Join(base, "state")}},
+			ModelID:      "m1",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "remember-alpha-ctx"}); err != nil {
+			t.Fatalf("turn 1: %v", err)
+		}
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "[FAKE:MID_JSON_EXIT_137]"})
+		if err != nil || res.Retries != 1 {
+			t.Fatalf("turn 2 retry = (%+v, %v)", res, err)
+		}
+		if !strings.Contains(res.PromptSent, "remember-alpha-ctx") || !strings.Contains(res.PromptSent, "dirty.txt") {
+			t.Fatalf("fallback replay missing prior turn or git status: %q", res.PromptSent)
 		}
 	})
 
@@ -1356,6 +1577,77 @@ func TestACPActivityWatchdogKillsHungStdoutAndResetsOnHeartbeat(t *testing.T) {
 			t.Fatalf("heartbeat prompt = (%+v, %v)", out.res, out.err)
 		}
 	})
+
+	// Subtest 3: Watchdog timeout kills a SIG_IGN(SIGTERM) hung process tree under FakeClock without deadlock.
+	t.Run("watchdog_kills_sigign_under_fake_clock", func(t *testing.T) {
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC))
+		pidFile := filepath.Join(base, "sigign-wd.pids")
+		readyCh := make(chan struct{}, 1)
+		armedCh := make(chan struct{}, 1)
+
+		w, err := SpawnWorker(WorkerConfig{
+			Command:         fakeACPBinPath,
+			Cwd:             worktree,
+			Env:             WorkerIPCEnv("", "", "s-wd-sigign", filepath.Join(runtimeDir, "steer")),
+			Clock:           fc,
+			ActivityTimeout: timeout,
+			CancelGrace:     200 * time.Millisecond,
+			SIGTERMGrace:    1800 * time.Millisecond,
+			Callbacks: WorkerCallbacks{
+				OnUpdate: func(ev UpdateEvent) {
+					if ev.Kind == "fake_ready" && ev.Ready == "grandchild_armed" {
+						select {
+						case readyCh <- struct{}{}:
+						default:
+						}
+					}
+				},
+				OnWatchdogArmed: func() {
+					select {
+					case armedCh <- struct{}{}:
+					default:
+					}
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("SpawnWorker: %v", err)
+		}
+		defer w.KillWorkerGroup()
+		if _, err := w.Initialize(ctx); err != nil {
+			t.Fatalf("Initialize: %v", err)
+		}
+		sid, err := w.SessionNew(ctx, worktree, nil, "", false)
+		if err != nil {
+			t.Fatalf("SessionNew: %v", err)
+		}
+		errCh := make(chan error, 1)
+		go func() {
+			_, perr := w.SessionPrompt(ctx, sid, []PromptContentBlock{{Type: "text", Text: "[FAKE:SPAWN_SIGIGN_GRANDCHILD:" + pidFile + "]"}})
+			errCh <- perr
+		}()
+		<-armedCh
+		<-readyCh
+		pids := readPIDFile(t, pidFile)
+		if len(pids) != 3 {
+			t.Fatalf("expected 3 pids, got %v", pids)
+		}
+		killStart := time.Now()
+		// Advance only once to trip ActivityWatchdog; do NOT advance FakeClock during KillWorkerGroup!
+		fc.Advance(timeout)
+		perr := <-errCh
+		elapsed := time.Since(killStart)
+		if !errors.Is(perr, ErrActivityTimeout) {
+			t.Fatalf("expected ErrActivityTimeout, got %v", perr)
+		}
+		if elapsed > 2500*time.Millisecond {
+			t.Fatalf("KillWorkerGroup under FakeClock took %s > 2500ms", elapsed)
+		}
+		for _, pid := range pids {
+			requireEventuallyESRCH(t, pid, 500*time.Millisecond)
+		}
+	})
 }
 
 func TestProcessGroupSetpgidKillZeroOrphansAndZeroFDLeak(t *testing.T) {
@@ -1601,7 +1893,7 @@ func TestWorkerManagerLRUEvictionAndIdleTTLReaper(t *testing.T) {
 
 func runLRUAndIdleTest(t *testing.T, checkLeaderLock bool) {
 	t.Helper()
-	_, runtimeDir, worktree := newIsolatedEnv(t)
+	base, runtimeDir, worktree := newIsolatedEnv(t)
 	ctx := context.Background()
 
 	if checkLeaderLock {
@@ -1626,27 +1918,70 @@ func runLRUAndIdleTest(t *testing.T, checkLeaderLock bool) {
 		}()
 	}
 
+	reapCh := make(chan int, 8)
+	reaperArmedCh := make(chan struct{}, 1)
 	fc := config.NewFakeClock(time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC))
+	// Use activityTimeout > idleTTL so the idle reaper test isolates !ms.running without tripping ActivityWatchdog.
 	mgr := NewWorkerManager(
 		WithClock(fc),
-		WithManagerLimits(2, 600*time.Second, 180*time.Second, 200*time.Millisecond, 1800*time.Millisecond),
+		WithManagerLimits(3, 600*time.Second, 1800*time.Second, 200*time.Millisecond, 1800*time.Millisecond),
+		WithOnReapHook(func(reaped int) {
+			reapCh <- reaped
+		}),
+		WithOnReaperArmedHook(func() {
+			select {
+			case reaperArmedCh <- struct{}{}:
+			default:
+			}
+		}),
 	)
 	defer mgr.Shutdown(ctx)
 
-	for _, sid := range []string{"s1", "s2", "s3"} {
+	hookSpec := config.EngineSpec{
+		Command:                fakeACPBinPath,
+		SupportsPreToolUseHook: true,
+		SupportsMidTurnSteer:   true,
+	}
+	releaseFile := filepath.Join(base, "active-release")
+	activeReady := make(chan struct{}, 1)
+
+	for _, sid := range []string{"s-active", "s1", "s2", "s3"} {
+		cb := WorkerCallbacks{}
+		if sid == "s-active" {
+			cb.OnUpdate = func(ev UpdateEvent) {
+				if ev.Kind == "fake_ready" && ev.Ready == "wait_release" {
+					select {
+					case activeReady <- struct{}{}:
+					default:
+					}
+				}
+			}
+		}
 		if err := mgr.RegisterSession(SessionConfig{
-			SessionID:    sid,
-			EngineID:     "fake",
-			EngineSpec:   config.EngineSpec{Command: fakeACPBinPath},
-			ModelID:      "m1",
-			RoleID:       config.RoleImplementer,
-			Profile:      defaultProfile(),
-			WorktreePath: worktree,
-			RuntimeDir:   runtimeDir,
+			SessionID:      sid,
+			EngineID:       "fake",
+			EngineSpec:     hookSpec,
+			ModelID:        "m1",
+			RoleID:         config.RoleImplementer,
+			Profile:        defaultProfile(),
+			WorktreePath:   worktree,
+			HookBinary:     fakeACPBinPath,
+			HookArgsPrefix: []string{"--run-hook"},
+			RuntimeDir:     runtimeDir,
+			Callbacks:      cb,
 		}); err != nil {
 			t.Fatalf("RegisterSession %s: %v", sid, err)
 		}
 	}
+
+	activeDone := make(chan error, 1)
+	go func() {
+		_, e := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-active", TurnSeq: 1, UserPrompt: "[FAKE:WAIT_RELEASE:" + releaseFile + "]"})
+		activeDone <- e
+	}()
+	<-activeReady
+	activePID := mgr.WorkerPID("s-active")
+	fc.Advance(5 * time.Second)
 
 	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s1", TurnSeq: 1, UserPrompt: "one"}); err != nil {
 		t.Fatalf("s1 turn: %v", err)
@@ -1660,6 +1995,14 @@ func runLRUAndIdleTest(t *testing.T, checkLeaderLock bool) {
 	pid2 := mgr.WorkerPID("s2")
 	fc.Advance(10 * time.Second)
 
+	// Confirm add-dirs exist while warm.
+	for _, sid := range []string{"s-active", "s1", "s2"} {
+		addDir := filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID(sid))
+		if _, err := os.Stat(addDir); err != nil {
+			t.Fatalf("expected add-dir %s to exist while warm: %v", addDir, err)
+		}
+	}
+
 	// Touch s1 so s2 becomes the least-recently-used idle worker.
 	mgr.TouchSession("s1")
 	fc.Advance(10 * time.Second)
@@ -1669,26 +2012,657 @@ func runLRUAndIdleTest(t *testing.T, checkLeaderLock bool) {
 	}
 	pid3 := mgr.WorkerPID("s3")
 
-	if mgr.ActiveWarmWorkers() != 2 {
-		t.Fatalf("ActiveWarmWorkers = %d, want 2", mgr.ActiveWarmWorkers())
+	if mgr.ActiveWarmWorkers() != 3 {
+		t.Fatalf("ActiveWarmWorkers = %d, want 3 (s-active + s1 + s3)", mgr.ActiveWarmWorkers())
 	}
 	if mgr.WorkerPID("s2") != 0 {
 		t.Fatalf("expected LRU s2 to be evicted, still has pid %d", mgr.WorkerPID("s2"))
 	}
-	requireEventuallyESRCH(t, pid2, 500*time.Millisecond)
-	if err := syscall.Kill(pid1, 0); err != nil {
-		t.Fatalf("s1 pid %d should remain alive: %v", pid1, err)
+	if _, err := os.Stat(filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID("s2"))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected evicted s2 add-dir deleted, stat err=%v", err)
 	}
-	if err := syscall.Kill(pid3, 0); err != nil {
-		t.Fatalf("s3 pid %d should remain alive: %v", pid3, err)
+	if _, err := os.Stat(filepath.Join(runtimeDir, "passthrough", SanitizeSessionID("s2")+".json")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected evicted s2 passthrough json deleted, stat err=%v", err)
+	}
+	requireEventuallyESRCH(t, pid2, 500*time.Millisecond)
+	for name, pid := range map[string]int{"s-active": activePID, "s1": pid1, "s3": pid3} {
+		if err := syscall.Kill(pid, 0); err != nil {
+			t.Fatalf("%s pid %d should remain alive: %v", name, pid, err)
+		}
 	}
 
-	// Advance past idle_ttl_sec (600s) -> reap both s1 and s3.
+	// StartIdleReaper ticker sweep past idleTTL (600s) reaps idle s1 and s3 while s-active survives.
+	reaperCtx, cancelReaper := context.WithCancel(ctx)
+	reaperDone := make(chan struct{})
+	go func() {
+		defer close(reaperDone)
+		mgr.StartIdleReaper(reaperCtx, 30*time.Second)
+	}()
+	select {
+	case <-reaperArmedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for StartIdleReaper to arm ticker")
+	}
+
+	awaitReap := func() int {
+		t.Helper()
+		select {
+		case n := <-reapCh:
+			return n
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for StartIdleReaper sweep")
+			return 0
+		}
+	}
+
 	fc.Advance(601 * time.Second)
-	reaped := mgr.ReapIdle()
-	if reaped != 2 || mgr.ActiveWarmWorkers() != 0 {
-		t.Fatalf("ReapIdle = %d, ActiveWarmWorkers = %d, want (2, 0)", reaped, mgr.ActiveWarmWorkers())
+	if reaped := awaitReap(); reaped != 2 || mgr.ActiveWarmWorkers() != 1 {
+		t.Fatalf("StartIdleReaper sweep 1 = (%d, active=%d), want (2, 1)", reaped, mgr.ActiveWarmWorkers())
 	}
 	requireEventuallyESRCH(t, pid1, 500*time.Millisecond)
 	requireEventuallyESRCH(t, pid3, 500*time.Millisecond)
+	for _, sid := range []string{"s1", "s3"} {
+		if _, err := os.Stat(filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID(sid))); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expected reaped %s add-dir deleted, stat err=%v", sid, err)
+		}
+	}
+	// Active running turn MUST survive > idleTTL reaper sweep.
+	if err := syscall.Kill(activePID, 0); err != nil {
+		t.Fatalf("active turn pid %d killed during idle reaper sweep: %v", activePID, err)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID("s-active"))); err != nil {
+		t.Fatalf("active add-dir should still exist: %v", err)
+	}
+
+	// Finish s-active, advance past idleTTL again -> s-active reaped and its add-dir deleted.
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write active release file: %v", err)
+	}
+	if err := <-activeDone; err != nil {
+		t.Fatalf("s-active turn failed: %v", err)
+	}
+	fc.Advance(601 * time.Second)
+	if reaped := awaitReap(); reaped != 1 || mgr.ActiveWarmWorkers() != 0 {
+		t.Fatalf("StartIdleReaper sweep 2 = (%d, active=%d), want (1, 0)", reaped, mgr.ActiveWarmWorkers())
+	}
+	requireEventuallyESRCH(t, activePID, 500*time.Millisecond)
+	if _, err := os.Stat(filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID("s-active"))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected reaped s-active add-dir deleted, stat err=%v", err)
+	}
+
+	cancelReaper()
+	<-reaperDone
+}
+
+type fakeQuotaGuard struct {
+	err error
+}
+
+func (f *fakeQuotaGuard) CheckBeforeTurn(_ context.Context, _, _ string) (quota.Status, error) {
+	if f.err != nil {
+		return quota.Status{Allowed: false, Bucket: "cloud", Reason: f.err.Error()}, f.err
+	}
+	return quota.Status{Allowed: true, Bucket: "cloud", RemainingRatio: 1.0}, nil
+}
+func (f *fakeQuotaGuard) RecordUsage(string, int64, float64) {}
+func (f *fakeQuotaGuard) Record429(string)                   {}
+func (f *fakeQuotaGuard) Snapshot() []quota.Status           { return nil }
+
+func TestPreToolUseFailClosedAndDefaultDeny(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	sid := "s-pt-sec"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	prof := defaultProfile()
+	prof.EnginePassthrough.DisableNativeTools = false
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker)
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	pctx := policy.SessionContext{SessionID: sid, WorktreePath: worktree, Mode: "act"}
+	if err := mcpSrv.RegisterSession(sid, token, &mcp.SessionState{Policy: pctx, Profile: prof}); err != nil {
+		t.Fatalf("mcpSrv.RegisterSession: %v", err)
+	}
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:     sid,
+		EngineID:      "eng",
+		EngineSpec:    config.EngineSpec{Command: fakeACPBinPath, NativeShellDenyFatal: false},
+		ModelID:       "m1",
+		RoleID:        config.RoleImplementer,
+		Profile:       prof,
+		WorktreePath:  worktree,
+		PolicyContext: pctx,
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("mgr.RegisterSession: %v", err)
+	}
+
+	sockPath := filepath.Join(runtimeDir, "pt.sock")
+	ln, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	defer func() {
+		if cerr := ln.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			t.Errorf("close ln: %v", cerr)
+		}
+	}()
+	mux := http.NewServeMux()
+	mux.HandleFunc("POST "+PreToolUseIPCPath, NewPreToolUseIPCHandlerWithPolicy(mcpSrv, mgr.PreToolUsePolicyLookup))
+	srv := &http.Server{Handler: mux}
+	go func() {
+		if serr := srv.Serve(ln); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			t.Errorf("serve: %v", serr)
+		}
+	}()
+	defer func() {
+		if serr := srv.Close(); serr != nil {
+			t.Errorf("srv.Close: %v", serr)
+		}
+	}()
+
+	runHook := func(input, sock, tok string) PreToolUseDecision {
+		t.Helper()
+		var out bytes.Buffer
+		if err := RunPreToolUseHook(ctx, strings.NewReader(input), &out, sock, tok, sid, false); err != nil {
+			t.Fatalf("RunPreToolUseHook(%q) err = %v", input, err)
+		}
+		var d PreToolUseDecision
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &d); err != nil {
+			t.Fatalf("decode hook output %q: %v", out.String(), err)
+		}
+		return d
+	}
+
+	// Fail-closed hook error cases.
+	for name, tc := range map[string]struct {
+		in, sock, tok string
+	}{
+		"empty_stdin":        {"", sockPath, token},
+		"whitespace_stdin":   {"   \n", sockPath, token},
+		"malformed_json":     {"{bad", sockPath, token},
+		"empty_tool_name":    {`{}`, sockPath, token},
+		"missing_ipc_sock":   {`{"tool":"ace_read"}`, "", token},
+		"dead_ipc_sock":      {`{"tool":"ace_read"}`, filepath.Join(runtimeDir, "dead.sock"), token},
+		"wrong_bearer_token": {`{"tool":"ace_read"}`, sockPath, "wrong-token"},
+		"native_write_act":   {`{"tool":"write_file"}`, sockPath, token},
+		"native_shell_act":   {`{"tool":"bash"}`, sockPath, token},
+		"unknown_native":     {`{"tool":"mystery_native_tool"}`, sockPath, token},
+		"nested_toolCall":    {`{"toolCall":{"name":"execute_code"}}`, sockPath, token},
+		"nested_params":      {`{"params":{"tool_name":"str_replace_editor"}}`, sockPath, token},
+		"nested_params_call": {`{"params":{"toolCall":{"toolName":"notebook_edit"}}}`, sockPath, token},
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := runHook(tc.in, tc.sock, tc.tok)
+			if d.Decision != "deny" || strings.TrimSpace(d.Reason) == "" {
+				t.Fatalf("%s: got %+v, want deny with reason", name, d)
+			}
+		})
+	}
+
+	// Positive controls over real IPC: ace_* allowed; read_file allowed when !DisableNativeTools.
+	if d := runHook(`{"tool":"ace_read"}`, sockPath, token); d.Decision != "allow" {
+		t.Fatalf("ace_read got %+v, want allow", d)
+	}
+	if d := runHook(`{"params":{"toolCall":{"name":"read_file"}}}`, sockPath, token); d.Decision != "allow" {
+		t.Fatalf("nested read_file (DisableNativeTools=false) got %+v, want allow", d)
+	}
+
+	// Combined NativeShellDenyFatal || Profile.ToolPreset.NativeShellDenyFatal + DisableNativeTools=true.
+	prof2 := prof
+	prof2.ToolPreset.NativeShellDenyFatal = true
+	prof2.EnginePassthrough.DisableNativeTools = true
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:     sid,
+		EngineID:      "eng",
+		EngineSpec:    config.EngineSpec{Command: fakeACPBinPath, NativeShellDenyFatal: false},
+		ModelID:       "m1",
+		RoleID:        config.RoleImplementer,
+		Profile:       prof2,
+		WorktreePath:  worktree,
+		PolicyContext: pctx,
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("mgr.RegisterSession prof2: %v", err)
+	}
+	pol, ok := mgr.PreToolUsePolicyLookup(sid)
+	if !ok || !pol.NativeShellDenyFatal || !pol.DisableNativeTools {
+		t.Fatalf("PreToolUsePolicyLookup = (%+v, %v), want combined NativeShellDenyFatal=true DisableNativeTools=true", pol, ok)
+	}
+	if d := runHook(`{"tool":"read_file"}`, sockPath, token); d.Decision != "deny" {
+		t.Fatalf("read_file with DisableNativeTools=true got %+v, want deny", d)
+	}
+	if d := runHook(`{"tool":"ace_"}`, sockPath, token); d.Decision != "deny" {
+		t.Fatalf("empty suffix ace_ got %+v, want deny", d)
+	}
+	for _, blocked := range []string{"bash", "sh", "exec", "exec_command", "execute_code", "powershell", "python", "write_file", "edit_file", "patch", "apply_patch", "delete_file", "remove_file", "move_file", "rename_file", "str_replace_editor", "str_replace_based_edit_tool", "notebook_edit"} {
+		if d := EvaluatePreToolUse(blocked, pctx, false, false); d.Decision != "deny" {
+			t.Fatalf("EvaluatePreToolUse(%q) in act mode got %+v, want deny", blocked, d)
+		}
+	}
+}
+
+func TestSanitizeSessionIDDefaultHookCtlFormatReanchorAndFingerprint(t *testing.T) {
+	_, runtimeDir, _ := newIsolatedEnv(t)
+
+	// 1. Adversarial SanitizeSessionID vectors.
+	a := SanitizeSessionID("a:b")
+	b := SanitizeSessionID("a/b")
+	if a == b {
+		t.Fatalf("SanitizeSessionID collision: a:b and a/b both became %q", a)
+	}
+	trav := SanitizeSessionID("../../etc/passwd")
+	dotdot := SanitizeSessionID("..")
+	dot := SanitizeSessionID(".")
+	empty := SanitizeSessionID("")
+	longID := SanitizeSessionID(strings.Repeat("x", 300))
+	clean := SanitizeSessionID("valid-id.01_ok")
+	for label, val := range map[string]string{"a:b": a, "a/b": b, "traversal": trav, "dotdot": dotdot, "dot": dot, "empty": empty, "long": longID} {
+		if val == "" || val == "." || val == ".." || strings.ContainsAny(val, `/\:`) {
+			t.Fatalf("unsafe SanitizeSessionID(%s) = %q", label, val)
+		}
+	}
+	if len(longID) != 96+1+16 {
+		t.Fatalf("long SanitizeSessionID len = %d (%q), want %d", len(longID), longID, 96+1+16)
+	}
+	if clean != "valid-id.01_ok" {
+		t.Fatalf("clean SanitizeSessionID = %q, want valid-id.01_ok", clean)
+	}
+
+	// 2. WriteAddDirHooks defaults prefix to ["ctl"] unless basename is ace-ctl, and shell-quotes Command.
+	spec := config.EngineSpec{SupportsPreToolUseHook: true, SupportsMidTurnSteer: true}
+	addDir, err := WriteAddDirHooks(runtimeDir, "s-def", "/opt/my bin/ace-lab", nil, spec)
+	if err != nil {
+		t.Fatalf("WriteAddDirHooks default: %v", err)
+	}
+	raw, err := os.ReadFile(filepath.Join(addDir, ".agents", "hooks.json"))
+	if err != nil {
+		t.Fatalf("read hooks.json: %v", err)
+	}
+	var hf HooksFile
+	if err := json.Unmarshal(raw, &hf); err != nil {
+		t.Fatalf("unmarshal hooks.json: %v", err)
+	}
+	wantPreTool := []string{"/opt/my bin/ace-lab", "ctl", "pre-tool-use-hook"}
+	wantPreInv := []string{"/opt/my bin/ace-lab", "ctl", "pre-invocation-hook"}
+	if !reflect.DeepEqual(hf.Hooks["PreToolUse"][0].Argv, wantPreTool) {
+		t.Fatalf("default PreToolUse argv = %v, want %v", hf.Hooks["PreToolUse"][0].Argv, wantPreTool)
+	}
+	if !reflect.DeepEqual(hf.Hooks["PreInvocation"][0].Argv, wantPreInv) {
+		t.Fatalf("default PreInvocation argv = %v, want %v", hf.Hooks["PreInvocation"][0].Argv, wantPreInv)
+	}
+	if hf.Hooks["PreToolUse"][0].Command != "'/opt/my bin/ace-lab' ctl pre-tool-use-hook" {
+		t.Fatalf("quoted command = %q", hf.Hooks["PreToolUse"][0].Command)
+	}
+	// ace-ctl basename must NOT prepend "ctl".
+	ctlDir, err := WriteAddDirHooks(runtimeDir, "s-ctl", "/abs/bin/ace-ctl", nil, spec)
+	if err != nil {
+		t.Fatalf("WriteAddDirHooks ace-ctl: %v", err)
+	}
+	ctlRaw, err := os.ReadFile(filepath.Join(ctlDir, ".agents", "hooks.json"))
+	if err != nil {
+		t.Fatalf("read ace-ctl hooks.json: %v", err)
+	}
+	var ctlHF HooksFile
+	if err := json.Unmarshal(ctlRaw, &ctlHF); err != nil {
+		t.Fatalf("unmarshal ace-ctl hooks.json: %v", err)
+	}
+	if !reflect.DeepEqual(ctlHF.Hooks["PreToolUse"][0].Argv, []string{"/abs/bin/ace-ctl", "pre-tool-use-hook"}) {
+		t.Fatalf("ace-ctl argv = %v", ctlHF.Hooks["PreToolUse"][0].Argv)
+	}
+
+	// 3. FormatReanchor avoids double-wrapping.
+	already := "<reanchor>\nworktree=/x\n</reanchor>"
+	if got := FormatReanchor("<reanchor>\nworktree={worktree_path}\n</reanchor>", map[string]string{"worktree_path": "/x"}); got != already {
+		t.Fatalf("FormatReanchor double-wrapped: %q", got)
+	}
+	if got := FormatReanchor("plain {worktree_path}", map[string]string{"worktree_path": "/x"}); got != "<reanchor>\nplain /x\n</reanchor>" {
+		t.Fatalf("FormatReanchor plain = %q", got)
+	}
+
+	// 4. NormalizeErrorFingerprint UTF-8 rune-boundary cap at 4096 bytes & ephemeral temp path stripping.
+	multi := strings.Repeat("a", 4095) + "あ" // 3-byte rune straddling byte 4096
+	fpA := NormalizeErrorFingerprint(multi)
+	fpB := NormalizeErrorFingerprint(strings.Repeat("a", 4095))
+	if !utf8.ValidString(multi[:4095]) || fpA != fpB {
+		t.Fatalf("NormalizeErrorFingerprint did not back off to valid UTF-8 rune boundary: %q vs %q", fpA, fpB)
+	}
+	t1 := NormalizeErrorFingerprint("open /tmp/run-123/file.go:10: failed")
+	t2 := NormalizeErrorFingerprint("open /var/tmp/run-999/file.go:42: failed")
+	t3 := NormalizeErrorFingerprint("open /var/folders/ab/cd/file.go:99: failed")
+	if t1 != t2 || t2 != t3 {
+		t.Fatalf("ephemeral temp paths did not normalize identically: %s %s %s", t1, t2, t3)
+	}
+}
+
+func TestConcurrentEnqueueSteerAndPreInvocationHookZeroDrop(t *testing.T) {
+	_, runtimeDir, _ := newIsolatedEnv(t)
+	steerDir := filepath.Join(runtimeDir, "steer")
+	ctx := context.Background()
+	const acpSID = "acp-race:1"
+
+	const producers = 4
+	const perProducer = 25
+	const total = producers * perProducer
+
+	var mu sync.Mutex
+	seen := make(map[string]int, total)
+	drainOnce := func() {
+		var out bytes.Buffer
+		in := strings.NewReader(`{"conversationId":"` + acpSID + `"}`)
+		if err := RunPreInvocationHook(ctx, in, &out, steerDir); err != nil {
+			t.Errorf("RunPreInvocationHook: %v", err)
+			return
+		}
+		trimmed := bytes.TrimSpace(out.Bytes())
+		if string(trimmed) == "{}" {
+			return
+		}
+		var resp struct {
+			InjectSteps []struct {
+				SystemMessage struct {
+					SystemMessage string `json:"systemMessage"`
+				} `json:"systemMessage"`
+			} `json:"injectSteps"`
+		}
+		if err := json.Unmarshal(trimmed, &resp); err != nil {
+			t.Errorf("decode hook resp %q: %v", string(trimmed), err)
+			return
+		}
+		for _, step := range resp.InjectSteps {
+			msg := strings.TrimPrefix(step.SystemMessage.SystemMessage, "[User mid-turn steer]: ")
+			for _, line := range strings.Split(msg, "\n") {
+				if line != "" {
+					mu.Lock()
+					seen[line]++
+					mu.Unlock()
+				}
+			}
+		}
+	}
+
+	stopDrain := make(chan struct{})
+	drainDone := make(chan struct{})
+	go func() {
+		defer close(drainDone)
+		for {
+			drainOnce()
+			select {
+			case <-stopDrain:
+				drainOnce()
+				return
+			default:
+			}
+		}
+	}()
+
+	var wg sync.WaitGroup
+	for p := 0; p < producers; p++ {
+		wg.Add(1)
+		go func(pid int) {
+			defer wg.Done()
+			for i := 0; i < perProducer; i++ {
+				msg := fmt.Sprintf("p%d-m%d", pid, i)
+				if err := EnqueueSteer(ctx, steerDir, acpSID, msg); err != nil {
+					t.Errorf("EnqueueSteer(%s): %v", msg, err)
+				}
+			}
+		}(p)
+	}
+	wg.Wait()
+	close(stopDrain)
+	<-drainDone
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(seen) != total {
+		t.Fatalf("got %d unique steer messages, want %d", len(seen), total)
+	}
+	for msg, cnt := range seen {
+		if cnt != 1 {
+			t.Fatalf("steer message %q observed %d times, want 1", msg, cnt)
+		}
+	}
+	qPath, lPath := steerPaths(steerDir, acpSID)
+	if _, err := os.Stat(qPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected queue %s unlinked after final drain, err=%v", qPath, err)
+	}
+	if _, err := os.Stat(lPath); err != nil {
+		t.Fatalf("expected sidecar lock %s preserved, err=%v", lPath, err)
+	}
+}
+
+func TestQuotaExhaustedPreservesPendingDeltasAndStopNoErrored(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	sid := "s-quota-delta"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	qg := &fakeQuotaGuard{err: quota.ErrQuotaExhausted}
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithQuotaGuard(qg))
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "fake",
+		EngineSpec:   config.EngineSpec{Command: fakeACPBinPath},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+		t.Fatalf("SetSessionMode: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "blocked"}); !errors.Is(err, quota.ErrQuotaExhausted) {
+		t.Fatalf("expected ErrQuotaExhausted, got %v", err)
+	}
+	if mgr.SessionNewCount() != 0 {
+		t.Fatalf("S9 violation: SessionNewCount = %d, want 0 when quota rejected", mgr.SessionNewCount())
+	}
+	// Recover quota and verify preserved pendingDelta is sent on the next turn.
+	qg.err = nil
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "allowed"})
+	if err != nil {
+		t.Fatalf("RunTurn after quota recovery: %v", err)
+	}
+	if !strings.Contains(res.PromptSent, "Mode switched to ask_plan.") || !res.StateDeltaAppended {
+		t.Fatalf("pending delta lost on quota abort: %q", res.PromptSent)
+	}
+
+	// Verify StopSession mid-turn does NOT mark the session 'errored' in SQLite.
+	releaseFile := filepath.Join(base, "never-written")
+	readyCh := make(chan struct{}, 1)
+	stopSID := "s-stop-clean"
+	seedSessionRow(t, store, stopSID, worktree, time.Now().Unix())
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    stopSID,
+		EngineID:     "fake",
+		EngineSpec:   config.EngineSpec{Command: fakeACPBinPath},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Callbacks: WorkerCallbacks{
+			OnUpdate: func(ev UpdateEvent) {
+				if ev.Kind == "fake_ready" && ev.Ready == "wait_release" {
+					select {
+					case readyCh <- struct{}{}:
+					default:
+					}
+				}
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession stopSID: %v", err)
+	}
+	turnDone := make(chan error, 1)
+	go func() {
+		_, e := mgr.RunTurn(ctx, TurnRequest{SessionID: stopSID, TurnSeq: 1, UserPrompt: "[FAKE:WAIT_RELEASE:" + releaseFile + "]"})
+		turnDone <- e
+	}()
+	<-readyCh
+	if err := mgr.StopSession(ctx, stopSID); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	if terr := <-turnDone; !errors.Is(terr, context.Canceled) {
+		t.Fatalf("stopped turn err = %v, want context.Canceled", terr)
+	}
+	var state string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT attention_state FROM sessions WHERE id = ?;`, stopSID).Scan(&state); err != nil {
+		t.Fatalf("query attention_state: %v", err)
+	}
+	if state == "errored" {
+		t.Fatalf("StopSession erroneously marked session as errored")
+	}
+
+	// Pre-canceled ensureWorker must not publish a worker or leave add-dirs behind.
+	cancelSID := "s-precanceled"
+	seedSessionRow(t, store, cancelSID, worktree, time.Now().Unix())
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    cancelSID,
+		EngineID:     "fake",
+		EngineSpec:   config.EngineSpec{Command: fakeACPBinPath, SupportsPreToolUseHook: true},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession cancelSID: %v", err)
+	}
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := mgr.RunTurn(cctx, TurnRequest{SessionID: cancelSID, TurnSeq: 1, UserPrompt: "nope"}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled RunTurn err = %v, want context.Canceled", err)
+	}
+	if mgr.WorkerPID(cancelSID) != 0 {
+		t.Fatalf("pre-canceled session retained live worker pid")
+	}
+}
+
+func TestSessionLoadPermissionAndQuestionsRoundTrips(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	sid := "s-load-cb"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	capFile := filepath.Join(base, "load-cap.jsonl")
+	fc := config.NewFakeClock(time.Date(2026, 12, 25, 10, 0, 0, 0, time.UTC))
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithClock(fc), WithManagerLimits(3, 60*time.Second, 180*time.Second, 200*time.Millisecond, 1800*time.Millisecond))
+	defer mgr.Shutdown(ctx)
+
+	var permCalled, qCalled atomic.Bool
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "fake",
+		EngineSpec: config.EngineSpec{
+			Command:                    fakeACPBinPath,
+			Args:                       []string{"--capture-file", capFile},
+			SupportsSessionLoad:        true,
+			SupportsSystemPromptAppend: true,
+		},
+		ModelID:        "m1",
+		RoleID:         config.RoleImplementer,
+		Profile:        defaultProfile(),
+		WorktreePath:   worktree,
+		StaticPrefix:   "LOAD-PREFIX",
+		RuntimeDir:     runtimeDir,
+		UnattendedMode: true,
+		Callbacks: WorkerCallbacks{
+			OnPermission: func(req PermissionRequest) PermissionResponse {
+				permCalled.Store(true)
+				var resp PermissionResponse
+				resp.Outcome.Outcome = "selected"
+				resp.Outcome.OptionID = req.Options[1].OptionID
+				return resp
+			},
+			OnQuestions: func(req QuestionsRequest) QuestionsResponse {
+				qCalled.Store(true)
+				return QuestionsResponse{Answers: map[string]string{req.Questions[0].ID: "fast"}}
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	t1, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "[FAKE:REQUEST_PERMISSION]"})
+	if err != nil || !permCalled.Load() || !strings.Contains(t1.AssistantText, "permission=selected:allow-once") {
+		t.Fatalf("permission round-trip = (%+v, called=%v, err=%v)", t1, permCalled.Load(), err)
+	}
+	t2, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "[FAKE:ASK_QUESTIONS]"})
+	if err != nil || !qCalled.Load() || !strings.Contains(t2.AssistantText, `"q1":"fast"`) {
+		t.Fatalf("questions round-trip = (%+v, called=%v, err=%v)", t2, qCalled.Load(), err)
+	}
+
+	// Reap idle worker (preserving acpSessionID) -> next turn MUST invoke session/load, NOT session/new!
+	newBefore := mgr.SessionNewCount()
+	fc.Advance(61 * time.Second)
+	if reaped := mgr.ReapIdle(); reaped != 1 {
+		t.Fatalf("ReapIdle = %d, want 1", reaped)
+	}
+	t3, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 3, UserPrompt: "after reload"})
+	if err != nil || t3.ACPSessionID != t1.ACPSessionID || mgr.SessionNewCount() != newBefore {
+		t.Fatalf("session/load turn = (%+v, newCount=%d vs %d, err=%v)", t3, mgr.SessionNewCount(), newBefore, err)
+	}
+	entries := readCaptureEntries(t, capFile)
+	sawLoad := false
+	for _, ent := range entries {
+		var kind string
+		if err := json.Unmarshal(ent["kind"], &kind); err != nil || kind != "wire_in" {
+			continue
+		}
+		var msg WireMessage
+		if err := json.Unmarshal(ent["msg"], &msg); err != nil {
+			t.Fatalf("decode capture msg: %v", err)
+		}
+		if msg.Method == "session/load" {
+			var lp SessionLoadParams
+			if err := json.Unmarshal(msg.Params, &lp); err != nil {
+				t.Fatalf("decode session/load params: %v", err)
+			}
+			if lp.SessionID == t1.ACPSessionID {
+				sawLoad = true
+			}
+		}
+	}
+	if !sawLoad {
+		t.Fatalf("expected session/load wire frame for %q", t1.ACPSessionID)
+	}
+
+	// Verify default OnPermission and default unattended OnQuestions fallback handlers.
+	defSID := "s-default-cb"
+	seedSessionRow(t, store, defSID, worktree, time.Now().Unix())
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:      defSID,
+		EngineID:       "fake",
+		EngineSpec:     config.EngineSpec{Command: fakeACPBinPath},
+		ModelID:        "m1",
+		RoleID:         config.RoleImplementer,
+		Profile:        defaultProfile(),
+		WorktreePath:   worktree,
+		RuntimeDir:     runtimeDir,
+		UnattendedMode: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession default cb: %v", err)
+	}
+	dp, err := mgr.RunTurn(ctx, TurnRequest{SessionID: defSID, TurnSeq: 1, UserPrompt: "[FAKE:REQUEST_PERMISSION]"})
+	if err != nil || !strings.Contains(dp.AssistantText, "permission=selected:allow-once") {
+		t.Fatalf("default permission = (%+v, %v)", dp, err)
+	}
+	dq, err := mgr.RunTurn(ctx, TurnRequest{SessionID: defSID, TurnSeq: 2, UserPrompt: "[FAKE:ASK_QUESTIONS]"})
+	if err != nil || !strings.Contains(dq.AssistantText, `"q1":"thorough"`) {
+		t.Fatalf("default unattended questions = (%+v, %v)", dq, err)
+	}
 }

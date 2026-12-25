@@ -27,6 +27,13 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 )
 
+type fakeSession struct {
+	cwd          string
+	mcpServers   []acp.MCPServerSpec
+	staticPrefix string
+	history      []string
+}
+
 type fakeServer struct {
 	addDir      string
 	captureFile string
@@ -37,10 +44,16 @@ type fakeServer struct {
 
 	capMu sync.Mutex
 
-	mu         sync.Mutex
-	cwd        string
-	mcpServers []acp.MCPServerSpec
-	nextSID    int
+	pendingMu sync.Mutex
+	nextReqID int64
+	pending   map[string]chan acp.WireMessage
+	eofClosed bool
+
+	wg sync.WaitGroup
+
+	mu       sync.Mutex
+	sessions map[string]*fakeSession
+	nextSID  int
 }
 
 func main() {
@@ -111,6 +124,8 @@ func runMain(args []string) error {
 		captureFile: *captureFile,
 		stateDir:    *stateDir,
 		out:         os.Stdout,
+		pending:     make(map[string]chan acp.WireMessage),
+		sessions:    make(map[string]*fakeSession),
 	}
 	if srv.captureFile != "" {
 		srv.recordCapture(map[string]any{
@@ -308,17 +323,108 @@ func (s *fakeServer) serve(r io.Reader) error {
 				"kind": "wire_in",
 				"msg":  json.RawMessage(append([]byte(nil), trimmed...)),
 			})
-			if herr := s.handleMessage(msg); herr != nil {
+			if msg.Method == "" && len(bytes.TrimSpace(msg.ID)) > 0 {
+				key := string(bytes.TrimSpace(msg.ID))
+				s.pendingMu.Lock()
+				ch, ok := s.pending[key]
+				if ok {
+					delete(s.pending, key)
+				}
+				s.pendingMu.Unlock()
+				if ok {
+					ch <- msg
+					close(ch)
+				}
+			} else if msg.Method == "session/prompt" {
+				// Run prompts concurrently with the stdin reader so engine->client callbacks
+				// (session/request_permission, session/questions) can receive replies.
+				s.wg.Add(1)
+				go func(m acp.WireMessage) {
+					defer s.wg.Done()
+					if herr := s.handleMessage(m); herr != nil {
+						if _, werr := fmt.Fprintf(os.Stderr, "ace-fake-acp: prompt error: %v\n", herr); werr != nil {
+							return
+						}
+					}
+				}(msg)
+			} else if herr := s.handleMessage(msg); herr != nil {
 				return herr
 			}
 		}
 		if errors.Is(err, io.EOF) {
+			s.closeAllPending()
+			s.wg.Wait()
 			return nil
 		}
 		if err != nil {
+			s.closeAllPending()
+			s.wg.Wait()
 			return err
 		}
 	}
+}
+
+func (s *fakeServer) closeAllPending() {
+	s.pendingMu.Lock()
+	s.eofClosed = true
+	for k, ch := range s.pending {
+		delete(s.pending, k)
+		close(ch)
+	}
+	s.pendingMu.Unlock()
+}
+
+func (s *fakeServer) callClient(method string, params any) (json.RawMessage, error) {
+	pBytes, err := json.Marshal(params)
+	if err != nil {
+		return nil, err
+	}
+	s.pendingMu.Lock()
+	if s.eofClosed {
+		s.pendingMu.Unlock()
+		return nil, errors.New("client stdin closed")
+	}
+	s.nextReqID++
+	key := fmt.Sprintf("\"srv-%d\"", s.nextReqID)
+	ch := make(chan acp.WireMessage, 1)
+	s.pending[key] = ch
+	s.pendingMu.Unlock()
+
+	if werr := s.sendJSON(acp.WireMessage{
+		JSONRPC: acp.JSONRPCVersion,
+		ID:      json.RawMessage(key),
+		Method:  method,
+		Params:  pBytes,
+	}); werr != nil {
+		s.pendingMu.Lock()
+		delete(s.pending, key)
+		s.pendingMu.Unlock()
+		return nil, werr
+	}
+	resp, ok := <-ch
+	if !ok {
+		return nil, errors.New("client closed before responding to " + method)
+	}
+	if resp.Error != nil {
+		return nil, resp.Error
+	}
+	return resp.Result, nil
+}
+
+func extractStaticPrefix(meta map[string]any) string {
+	if meta == nil {
+		return ""
+	}
+	ag, ok := meta["antigravity"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	sp, ok := ag["systemPrompt"].(map[string]any)
+	if !ok {
+		return ""
+	}
+	appendText, _ := sp["append"].(string)
+	return appendText
 }
 
 func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
@@ -342,8 +448,11 @@ func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
 		s.mu.Lock()
 		s.nextSID++
 		sid := fmt.Sprintf("fake-acp-sid-%d", s.nextSID)
-		s.cwd = params.Cwd
-		s.mcpServers = params.MCPServers
+		s.sessions[sid] = &fakeSession{
+			cwd:          params.Cwd,
+			mcpServers:   params.MCPServers,
+			staticPrefix: extractStaticPrefix(params.Meta),
+		}
 		s.mu.Unlock()
 		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: sid})
 
@@ -353,8 +462,17 @@ func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
 			return s.replyError(msg.ID, -32602, err.Error())
 		}
 		s.mu.Lock()
-		s.cwd = params.Cwd
-		s.mcpServers = params.MCPServers
+		sess, ok := s.sessions[params.SessionID]
+		if !ok {
+			sess = &fakeSession{
+				staticPrefix: extractStaticPrefix(params.Meta),
+			}
+			s.sessions[params.SessionID] = sess
+		} else if p := extractStaticPrefix(params.Meta); p != "" {
+			sess.staticPrefix = p
+		}
+		sess.cwd = params.Cwd
+		sess.mcpServers = params.MCPServers
 		s.mu.Unlock()
 		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: params.SessionID})
 
@@ -369,8 +487,18 @@ func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
 		s.mu.Lock()
 		s.nextSID++
 		sid := fmt.Sprintf("fake-fork-sid-%d", s.nextSID)
-		s.cwd = params.Cwd
-		s.mcpServers = params.MCPServers
+		var clonedHistory []string
+		var clonedPrefix string
+		if parent, ok := s.sessions[params.SessionID]; ok {
+			clonedHistory = append([]string(nil), parent.history...)
+			clonedPrefix = parent.staticPrefix
+		}
+		s.sessions[sid] = &fakeSession{
+			cwd:          params.Cwd,
+			mcpServers:   params.MCPServers,
+			staticPrefix: clonedPrefix,
+			history:      clonedHistory,
+		}
 		s.mu.Unlock()
 		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: sid})
 
@@ -421,18 +549,24 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 	fullText := strings.Join(textParts, "\n")
 
 	if strings.Contains(fullText, "[FAKE:MID_JSON_EXIT_137_ALWAYS]") {
-		s.dirtyWorktreeFile("dirty.txt", "partial crash work\n")
-		if _, err := io.WriteString(s.out, `{"jsonrpc":"2.0","method":"session/up`); err != nil {
-			return err
+		s.dirtyWorktreeFile(params.SessionID, "dirty.txt", "partial crash work\n")
+		s.outMu.Lock()
+		_, werr := io.WriteString(s.out, `{"jsonrpc":"2.0","method":"session/up`)
+		s.outMu.Unlock()
+		if werr != nil {
+			return werr
 		}
 		os.Exit(137)
 	}
 
 	if strings.Contains(fullText, "[FAKE:MID_JSON_EXIT_137]") {
 		if !s.onceTriggered("mid_json_exit_137") {
-			s.dirtyWorktreeFile("dirty.txt", "surviving edit\n")
-			if _, err := io.WriteString(s.out, `{"jsonrpc":"2.0","method":"session/up`); err != nil {
-				return err
+			s.dirtyWorktreeFile(params.SessionID, "dirty.txt", "surviving edit\n")
+			s.outMu.Lock()
+			_, werr := io.WriteString(s.out, `{"jsonrpc":"2.0","method":"session/up`)
+			s.outMu.Unlock()
+			if werr != nil {
+				return werr
 			}
 			os.Exit(137)
 		}
@@ -590,7 +724,7 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		if parsed.Decision != "deny" {
 			return s.replyError(id, -32603, fmt.Sprintf("expected PreToolUse deny, got %q", parsed.Decision))
 		}
-		mcpOut, merr := s.callMCPTool("ace_shell", map[string]string{"cmd": "echo from-ace-shell"})
+		mcpOut, merr := s.callMCPTool(params.SessionID, "ace_shell", map[string]string{"cmd": "echo from-ace-shell"})
 		if merr != nil {
 			return s.replyError(id, -32603, "ace_shell fallback failed: "+merr.Error())
 		}
@@ -613,11 +747,57 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		if err := json.Unmarshal([]byte(rawArgs), &argObj); err != nil {
 			return s.replyError(id, -32602, "invalid CALL_MCP JSON: "+err.Error())
 		}
-		out, err := s.callMCPTool(toolName, argObj)
+		out, err := s.callMCPTool(params.SessionID, toolName, argObj)
 		if err != nil {
 			return s.replyError(id, -32603, err.Error())
 		}
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: out, ToolCalls: 1})
+	}
+
+	if strings.Contains(fullText, "[FAKE:REQUEST_PERMISSION]") {
+		raw, err := s.callClient("session/request_permission", acp.PermissionRequest{
+			SessionID: params.SessionID,
+			ToolName:  "ace_shell",
+			Options: []acp.PermissionOption{
+				{OptionID: "deny-once", Name: "Deny", Kind: "reject"},
+				{OptionID: "allow-once", Name: "Allow Once", Kind: "allow_once"},
+			},
+		})
+		if err != nil {
+			return s.replyError(id, -32603, "permission callback failed: "+err.Error())
+		}
+		var resp acp.PermissionResponse
+		if jerr := json.Unmarshal(raw, &resp); jerr != nil {
+			return s.replyError(id, -32603, "decode permission response: "+jerr.Error())
+		}
+		return s.replyResult(id, acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       fmt.Sprintf("permission=%s:%s", resp.Outcome.Outcome, resp.Outcome.OptionID),
+		})
+	}
+
+	if strings.Contains(fullText, "[FAKE:ASK_QUESTIONS]") {
+		raw, err := s.callClient("session/questions", acp.QuestionsRequest{
+			SessionID: params.SessionID,
+			Questions: []acp.QuestionItem{
+				{ID: "q1", Prompt: "Pick mode?", Options: []string{"fast", "thorough"}, Default: "thorough"},
+			},
+		})
+		if err != nil {
+			return s.replyError(id, -32603, "questions callback failed: "+err.Error())
+		}
+		var resp acp.QuestionsResponse
+		if jerr := json.Unmarshal(raw, &resp); jerr != nil {
+			return s.replyError(id, -32603, "decode questions response: "+jerr.Error())
+		}
+		ansJSON, merr := json.Marshal(resp.Answers)
+		if merr != nil {
+			return s.replyError(id, -32603, "marshal answers: "+merr.Error())
+		}
+		return s.replyResult(id, acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       "answers=" + string(ansJSON),
+		})
 	}
 
 	if strings.Contains(fullText, "[FAKE:AUTONOMOUS_DECISION]") {
@@ -626,12 +806,29 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: reply})
 	}
 
-	return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "echo: " + fullText})
+	s.mu.Lock()
+	sess, ok := s.sessions[params.SessionID]
+	var prior []string
+	var prefix string
+	if ok {
+		prior = append([]string(nil), sess.history...)
+		prefix = sess.staticPrefix
+		sess.history = append(sess.history, fullText)
+	}
+	s.mu.Unlock()
+	replyText := "echo: " + fullText
+	if prefix != "" || len(prior) > 0 {
+		replyText = fmt.Sprintf("echo: %s [session=%s prefix=%q history=%s]", fullText, params.SessionID, prefix, strings.Join(prior, " | "))
+	}
+	return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: replyText})
 }
 
-func (s *fakeServer) dirtyWorktreeFile(name, content string) {
+func (s *fakeServer) dirtyWorktreeFile(sid, name, content string) {
 	s.mu.Lock()
-	cwd := s.cwd
+	var cwd string
+	if sess, ok := s.sessions[sid]; ok {
+		cwd = sess.cwd
+	}
 	s.mu.Unlock()
 	if cwd == "" {
 		return
@@ -772,9 +969,12 @@ func (s *fakeServer) pollPreInvocationHook(acpSID string) (string, error) {
 	}
 }
 
-func (s *fakeServer) callMCPTool(toolName string, args any) (string, error) {
+func (s *fakeServer) callMCPTool(sid, toolName string, args any) (string, error) {
 	s.mu.Lock()
-	servers := append([]acp.MCPServerSpec(nil), s.mcpServers...)
+	var servers []acp.MCPServerSpec
+	if sess, ok := s.sessions[sid]; ok {
+		servers = append([]acp.MCPServerSpec(nil), sess.mcpServers...)
+	}
 	s.mu.Unlock()
 	var aceSrv *acp.MCPServerSpec
 	for i := range servers {

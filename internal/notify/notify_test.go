@@ -4,20 +4,26 @@ import (
 	"context"
 	"crypto/ecdsa"
 	"crypto/elliptic"
+	"crypto/hmac"
 	"crypto/rand"
+	"crypto/sha256"
 	"crypto/x509"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"encoding/pem"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -141,12 +147,39 @@ func TestEventBusSlowSubscriberNonBlockingAndEviction(t *testing.T) {
 	}
 }
 
+func independentHMAC(secret, body []byte) string {
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(body)
+	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
 func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 	base := isolateEnv(t)
 	start := time.Date(2026, 12, 25, 12, 0, 0, 0, time.UTC)
 	fc := config.NewFakeClock(start)
 	store := openTestStore(t, base, fc)
 	ctx := context.Background()
+
+	// Verify ComputeHMACSignature and VerifyHMACSignature against a fixed known-answer vector.
+	const knownSig = "sha256=f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8"
+	gotKnown := ComputeHMACSignature([]byte("key"), []byte("The quick brown fox jumps over the lazy dog"))
+	if !strings.HasPrefix(gotKnown, "sha256=") || len(gotKnown) != 71 || gotKnown != knownSig {
+		t.Fatalf("known-answer HMAC = %q, want %q", gotKnown, knownSig)
+	}
+	if !VerifyHMACSignature([]byte("key"), []byte("The quick brown fox jumps over the lazy dog"), knownSig) {
+		t.Fatalf("VerifyHMACSignature rejected valid known-answer vector")
+	}
+	for _, bad := range []string{
+		"",
+		"sha1=f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8",
+		"sha256=deadbeef",
+		"sha256=" + strings.Repeat("z", 64),
+		"sha256=0000000000000000000000000000000000000000000000000000000000000000",
+	} {
+		if VerifyHMACSignature([]byte("key"), []byte("The quick brown fox jumps over the lazy dog"), bad) {
+			t.Fatalf("VerifyHMACSignature accepted invalid signature %q", bad)
+		}
+	}
 
 	// Seed a session row so FK session_id is valid.
 	if _, err := store.Writer().ExecContext(ctx, `
@@ -173,8 +206,8 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 	var mu sync.Mutex
 	var deliverReqs []receivedReq
 	var resolveReqs []receivedReq
-	var failNext atomic.Bool
-	failNext.Store(true)
+	var failRemaining atomic.Int32
+	failRemaining.Store(2)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, err := io.ReadAll(r.Body)
@@ -206,7 +239,8 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 			w.WriteHeader(http.StatusOK)
 			return
 		}
-		if failNext.CompareAndSwap(true, false) {
+		if failRemaining.Load() > 0 {
+			failRemaining.Add(-1)
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
@@ -243,10 +277,13 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 		t.Fatalf("write vapid pem: %v", err)
 	}
 	var pushAuth string
+	var pushBody []byte
 	pushSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		pushAuth = r.Header.Get("Authorization")
-		if _, err := io.Copy(io.Discard, r.Body); err != nil {
-			t.Errorf("drain push body: %v", err)
+		var rerr error
+		pushBody, rerr = io.ReadAll(r.Body)
+		if rerr != nil {
+			t.Errorf("read push body: %v", rerr)
 		}
 		if cerr := r.Body.Close(); cerr != nil {
 			t.Errorf("close push body: %v", cerr)
@@ -262,14 +299,41 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 		t.Fatalf("AddSubscription: %v", err)
 	}
 
+	type passResult struct {
+		delivered int
+		failed    int
+		err       error
+	}
+	passCh := make(chan passResult, 16)
 	worker, err := NewOutboxWorker(
 		store,
 		[]NotificationSink{whSink, desktopSink, wpSink},
 		WithClock(fc),
+		WithPollInterval(10*time.Second),
 		WithRetryBackoff(30*time.Second),
+		WithMaxRetryBackoff(90*time.Second),
+		WithOnPassHook(func(delivered, failed int, err error) {
+			passCh <- passResult{delivered: delivered, failed: failed, err: err}
+		}),
 	)
 	if err != nil {
 		t.Fatalf("NewOutboxWorker: %v", err)
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	runDone := make(chan error, 1)
+	go func() {
+		runDone <- worker.Run(runCtx)
+	}()
+	awaitPass := func() passResult {
+		t.Helper()
+		select {
+		case pr := <-passCh:
+			return pr
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for OutboxWorker.Run pass")
+			return passResult{}
+		}
 	}
 
 	sid := "s-notify-1"
@@ -295,13 +359,23 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 		t.Fatalf("duplicate Enqueue = (id=%d, dedup=%v, err=%v), want (id=%d, true, nil)", id2, dedup2, err, id1)
 	}
 
-	// Pass 1: Webhook returns 503 while desktop (bit 1) and webpush (bit 2) succeed.
-	deliv, fail, perr := worker.ProcessOnce(ctx)
-	if perr == nil || fail != 1 || deliv != 2 {
-		t.Fatalf("pass 1 ProcessOnce = (deliv=%d, fail=%d, err=%v), want (2, 1, err!=nil)", deliv, fail, perr)
+	// Pass 1 (driven via worker.Run + FakeClock): Webhook returns 503 (#1 -> 1x=30s backoff),
+	// while desktop (bit 1) and webpush (bit 2) succeed.
+	fc.Advance(10 * time.Second)
+	p1 := awaitPass()
+	if p1.err == nil || p1.failed != 1 || p1.delivered != 2 {
+		t.Fatalf("pass 1 = (%+v), want (delivered=2, failed=1, err!=nil)", p1)
 	}
 	if !strings.HasPrefix(pushAuth, "vapid t=") || !strings.Contains(pushAuth, ", k=BPubKeyTest") {
 		t.Fatalf("unexpected VAPID Authorization header: %q", pushAuth)
+	}
+	var pushParsed map[string]any
+	if err := json.Unmarshal(pushBody, &pushParsed); err != nil {
+		t.Fatalf("unmarshal webpush body: %v", err)
+	}
+	nestedPushPayload, ok := pushParsed["payload"].(map[string]any)
+	if !ok || nestedPushPayload["title"] != "Approval needed" || nestedPushPayload["summary"] != "Check status" {
+		t.Fatalf("webpush payload was double-encoded or wrong: %#v", pushParsed["payload"])
 	}
 	var mask int64
 	if err := store.Reader().QueryRowContext(ctx, `SELECT delivered_mask FROM outbox_notifications WHERE id = ?;`, id1).Scan(&mask); err != nil {
@@ -311,18 +385,36 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 		t.Fatalf("delivered_mask after pass 1 = %b, want %b", mask, (1<<1)|(1<<2))
 	}
 
-	// Before retry backoff elapses (advance 29s < 30s), ProcessOnce must skip retry.
-	fc.Advance(29 * time.Second)
-	deliv, fail, perr = worker.ProcessOnce(ctx)
-	if perr != nil || deliv != 0 || fail != 0 {
-		t.Fatalf("backoff hold ProcessOnce = (%d, %d, %v), want (0, 0, nil)", deliv, fail, perr)
+	// Before 1x retry backoff elapses (advance 20s < 30s -> 2 poll ticks), must skip retry.
+	fc.Advance(10 * time.Second)
+	if pr := awaitPass(); pr.err != nil || pr.delivered != 0 || pr.failed != 0 {
+		t.Fatalf("1x backoff hold +10s = %+v, want (0, 0, nil)", pr)
+	}
+	fc.Advance(10 * time.Second)
+	if pr := awaitPass(); pr.err != nil || pr.delivered != 0 || pr.failed != 0 {
+		t.Fatalf("1x backoff hold +20s = %+v, want (0, 0, nil)", pr)
 	}
 
-	// Advance past backoff (+1s == 30s): webhook retry succeeds, delivered_mask becomes 0b111.
-	fc.Advance(1 * time.Second)
-	deliv, fail, perr = worker.ProcessOnce(ctx)
-	if perr != nil || deliv != 1 || fail != 0 {
-		t.Fatalf("retry ProcessOnce = (%d, %d, %v), want (1, 0, nil)", deliv, fail, perr)
+	// Advance to +30s (1x backoff): Webhook returns 503 (#2 -> 2x=60s backoff).
+	fc.Advance(10 * time.Second)
+	p2 := awaitPass()
+	if p2.err == nil || p2.delivered != 0 || p2.failed != 1 {
+		t.Fatalf("pass 2 (2nd 503) = %+v, want (0, 1, err!=nil)", p2)
+	}
+
+	// Verify 2x backoff (60s): ticks at +10s..+50s MUST skip retry.
+	for step := 1; step <= 5; step++ {
+		fc.Advance(10 * time.Second)
+		if pr := awaitPass(); pr.err != nil || pr.delivered != 0 || pr.failed != 0 {
+			t.Fatalf("2x backoff hold +%ds = %+v, want (0, 0, nil)", step*10, pr)
+		}
+	}
+
+	// Advance to +60s (2x backoff elapsed): webhook returns 200, delivered_mask becomes 0b111.
+	fc.Advance(10 * time.Second)
+	p3 := awaitPass()
+	if p3.err != nil || p3.delivered != 1 || p3.failed != 0 {
+		t.Fatalf("pass 3 (recovery 200) = %+v, want (1, 0, nil)", p3)
 	}
 	if err := store.Reader().QueryRowContext(ctx, `SELECT delivered_mask FROM outbox_notifications WHERE id = ?;`, id1).Scan(&mask); err != nil {
 		t.Fatalf("query delivered_mask after retry: %v", err)
@@ -330,8 +422,20 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 	if mask != 0b111 {
 		t.Fatalf("delivered_mask after retry = %b, want 111", mask)
 	}
+	worker.mu.Lock()
+	_, hasRetryAt := worker.nextRetryAt[id1]
+	_, hasRetryCnt := worker.retryCounts[id1]
+	worker.mu.Unlock()
+	if hasRetryAt || hasRetryCnt {
+		t.Fatalf("expected retry maps cleaned on full delivery: hasRetryAt=%v hasRetryCnt=%v", hasRetryAt, hasRetryCnt)
+	}
 
-	// Verify exact single HTTP delivery and exact X-Ace-Signature-256 HMAC.
+	cancelRun()
+	if rerr := <-runDone; !errors.Is(rerr, context.Canceled) {
+		t.Fatalf("worker.Run exit err = %v, want context.Canceled", rerr)
+	}
+
+	// Verify exact single HTTP delivery and exact X-Ace-Signature-256 HMAC using independent oracle.
 	mu.Lock()
 	if len(deliverReqs) != 1 {
 		mu.Unlock()
@@ -339,9 +443,12 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 	}
 	dreq := deliverReqs[0]
 	mu.Unlock()
-	wantSig := ComputeHMACSignature(secret, dreq.body)
-	if dreq.sig != wantSig {
+	wantSig := independentHMAC(secret, dreq.body)
+	if !strings.HasPrefix(dreq.sig, "sha256=") || len(dreq.sig) != 71 || dreq.sig != wantSig {
 		t.Fatalf("X-Ace-Signature-256 = %q, want %q", dreq.sig, wantSig)
+	}
+	if !VerifyHMACSignature(secret, dreq.body, dreq.sig) {
+		t.Fatalf("VerifyHMACSignature failed on delivered request")
 	}
 	if dreq.dedup != "dedup-handoff-1" || dreq.upsert != "session:s-notify-1" {
 		t.Fatalf("unexpected dedup/upsert headers: %q / %q", dreq.dedup, dreq.upsert)
@@ -367,8 +474,9 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 	}
 	rreq := resolveReqs[0]
 	mu.Unlock()
-	if rreq.sig != ComputeHMACSignature(secret, rreq.body) {
-		t.Fatalf("resolve HMAC mismatch")
+	wantResolveSig := independentHMAC(secret, rreq.body)
+	if !strings.HasPrefix(rreq.sig, "sha256=") || len(rreq.sig) != 71 || rreq.sig != wantResolveSig {
+		t.Fatalf("resolve HMAC = %q, want %q", rreq.sig, wantResolveSig)
 	}
 	if rreq.payload["external_upsert_key"] != "session:s-notify-1" || rreq.payload["resolved"] != true {
 		t.Fatalf("unexpected resolve payload: %v", rreq.payload)
@@ -395,5 +503,153 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 	}
 	if totalRows != 3 {
 		t.Fatalf("outbox row count = %d, want 3 (duplicate suppressed)", totalRows)
+	}
+}
+
+func TestNotificationSinksSafetyAndWebPushJSON(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+
+	// 1. Redirect rejection (3xx must fail as non-2xx without following redirect) for WebhookSink and WebPushSink.
+	var redirectHits atomic.Int32
+	targetSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		redirectHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer targetSrv.Close()
+
+	redirSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Redirect(w, r, targetSrv.URL, http.StatusFound)
+	}))
+	defer redirSrv.Close()
+
+	whSink, err := NewWebhookSink(config.WebhookSinkConfig{
+		Name:     "redir-hook",
+		URL:      redirSrv.URL,
+		TimeoutS: 5,
+	}, redirSrv.Client())
+	if err != nil {
+		t.Fatalf("NewWebhookSink: %v", err)
+	}
+	if derr := whSink.Deliver(ctx, Notification{EventDedupKey: "d1", ExternalUpsertKey: "k1", PayloadJSON: `{"a":1}`}); derr == nil || !strings.Contains(derr.Error(), "302") {
+		t.Fatalf("WebhookSink redirect err = %v, want HTTP 302 error", derr)
+	}
+
+	wpRedir, err := NewWebPushSink("", "", "", nil, redirSrv.Client())
+	if err != nil {
+		t.Fatalf("NewWebPushSink: %v", err)
+	}
+	if err := wpRedir.AddSubscription(WebPushSubscription{Endpoint: redirSrv.URL}); err != nil {
+		t.Fatalf("AddSubscription: %v", err)
+	}
+	if derr := wpRedir.Deliver(ctx, Notification{EventDedupKey: "d1", ExternalUpsertKey: "k1", PayloadJSON: `{"a":1}`}); derr == nil || !strings.Contains(derr.Error(), "302") {
+		t.Fatalf("WebPushSink redirect err = %v, want HTTP 302 error", derr)
+	}
+	if redirectHits.Load() != 0 {
+		t.Fatalf("redirect target was hit %d times, want 0", redirectHits.Load())
+	}
+
+	// 2. WebPushSink rejects non-P256 private key at init.
+	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey P384: %v", err)
+	}
+	der384, err := x509.MarshalECPrivateKey(p384Key)
+	if err != nil {
+		t.Fatalf("MarshalECPrivateKey P384: %v", err)
+	}
+	p384File := filepath.Join(base, "vapid-p384.pem")
+	if err := os.WriteFile(p384File, pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: der384}), 0o600); err != nil {
+		t.Fatalf("write p384 pem: %v", err)
+	}
+	if _, err := NewWebPushSink("pub", p384File, "mailto:ops@example.invalid", nil, nil); err == nil || !strings.Contains(err.Error(), "P-256") {
+		t.Fatalf("NewWebPushSink(P-384) err = %v, want P-256 rejection", err)
+	}
+
+	// 3. WebPushSink defaults empty/whitespace PayloadJSON to {} JSON object (not string).
+	var gotEmptyBody []byte
+	okSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var rerr error
+		gotEmptyBody, rerr = io.ReadAll(r.Body)
+		if rerr != nil {
+			t.Errorf("read body: %v", rerr)
+		}
+		if cerr := r.Body.Close(); cerr != nil {
+			t.Errorf("close body: %v", cerr)
+		}
+		w.WriteHeader(http.StatusCreated)
+	}))
+	defer okSrv.Close()
+	wpOK, err := NewWebPushSink("", "", "", nil, okSrv.Client())
+	if err != nil {
+		t.Fatalf("NewWebPushSink ok: %v", err)
+	}
+	if err := wpOK.AddSubscription(WebPushSubscription{Endpoint: okSrv.URL}); err != nil {
+		t.Fatalf("AddSubscription ok: %v", err)
+	}
+	if err := wpOK.Deliver(ctx, Notification{EventDedupKey: "d2", ExternalUpsertKey: "k2", PayloadJSON: "   "}); err != nil {
+		t.Fatalf("WebPushSink.Deliver empty payload: %v", err)
+	}
+	var parsedEmpty map[string]any
+	if err := json.Unmarshal(gotEmptyBody, &parsedEmpty); err != nil {
+		t.Fatalf("unmarshal empty payload body: %v", err)
+	}
+	obj, ok := parsedEmpty["payload"].(map[string]any)
+	if !ok || len(obj) != 0 {
+		t.Fatalf("empty WebPush payload = %#v, want empty JSON object {}", parsedEmpty["payload"])
+	}
+
+	// 4. DesktopSink passes "--" before title/body and kills process group on timeout/cancel.
+	argsOut := filepath.Join(base, "desktop-args.txt")
+	scriptPath := filepath.Join(base, "fake-notify-send.sh")
+	script := "#!/bin/sh\nprintf '%s\\n' \"$@\" > " + strconv.Quote(argsOut) + "\n"
+	if err := os.WriteFile(scriptPath, []byte(script), 0o700); err != nil {
+		t.Fatalf("write fake-notify-send.sh: %v", err)
+	}
+	ds := NewDesktopSink(true, scriptPath)
+	if err := ds.Deliver(ctx, Notification{
+		Tier:        1,
+		PayloadJSON: `{"title":"--urgency=critical","summary":"hello"}`,
+	}); err != nil {
+		t.Fatalf("DesktopSink.Deliver: %v", err)
+	}
+	rawArgs, err := os.ReadFile(argsOut)
+	if err != nil {
+		t.Fatalf("read desktop args: %v", err)
+	}
+	lines := strings.Split(strings.TrimSuffix(string(rawArgs), "\n"), "\n")
+	if len(lines) != 3 || lines[0] != "--" || lines[1] != "--urgency=critical" || lines[2] != "hello" {
+		t.Fatalf("DesktopSink argv = %q, want [-- --urgency=critical hello]", lines)
+	}
+
+	childPIDFile := filepath.Join(base, "desktop-child.pid")
+	hangScript := filepath.Join(base, "fake-notify-hang.sh")
+	hangBody := "#!/bin/sh\nsleep 60 &\necho $! > " + strconv.Quote(childPIDFile) + "\nwait\n"
+	if err := os.WriteFile(hangScript, []byte(hangBody), 0o700); err != nil {
+		t.Fatalf("write fake-notify-hang.sh: %v", err)
+	}
+	dsHang := NewDesktopSink(true, hangScript)
+	shortCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	defer cancel()
+	if err := dsHang.Deliver(shortCtx, Notification{Tier: 1, PayloadJSON: `{"title":"t","summary":"s"}`}); err == nil {
+		t.Fatalf("expected DesktopSink timeout/cancel error")
+	}
+	if pidBytes, rerr := os.ReadFile(childPIDFile); rerr == nil {
+		if pid, perr := strconv.Atoi(strings.TrimSpace(string(pidBytes))); perr == nil && pid > 0 {
+			checkCtx, checkCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
+			defer checkCancel()
+			tk := time.NewTicker(5 * time.Millisecond)
+			defer tk.Stop()
+			for {
+				if kerr := syscall.Kill(pid, 0); errors.Is(kerr, syscall.ESRCH) {
+					break
+				}
+				select {
+				case <-checkCtx.Done():
+					t.Fatalf("desktop child pid %d survived process-group kill", pid)
+				case <-tk.C:
+				}
+			}
+		}
 	}
 }

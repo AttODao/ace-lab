@@ -149,6 +149,7 @@ type Worker struct {
 	activityCh chan struct{}
 	lastActMu  sync.Mutex
 	lastAct    time.Time
+	turnSem    chan struct{}
 
 	stdoutDone chan struct{}
 	stderrDone chan struct{}
@@ -225,6 +226,7 @@ func SpawnWorker(cfg WorkerConfig) (*Worker, error) {
 		pending:      make(map[string]*pendingCall),
 		activityCh:   make(chan struct{}, 1),
 		lastAct:      now,
+		turnSem:      make(chan struct{}, 1),
 		stdoutDone:   make(chan struct{}),
 		stderrDone:   make(chan struct{}),
 		waitDone:     make(chan struct{}),
@@ -704,13 +706,20 @@ func (w *Worker) SessionFork(ctx context.Context, parentACPSID, cwd string, serv
 	if strings.TrimSpace(res.SessionID) == "" {
 		return "", fmt.Errorf("%w: session/fork returned empty sessionId", ErrInvalidWireFrame)
 	}
-	w.SetACPSessionID(res.SessionID)
+	// Do NOT overwrite w.acpSessionID here: the parent session retains ownership of its own sessionId.
 	return res.SessionID, nil
 }
 
-// SessionPrompt executes a single session/prompt turn guarded by the injectable-Clock
-// Activity Watchdog. It resets the watchdog on every frame or heartbeat.
+// SessionPrompt executes a single session/prompt turn guarded by a per-Worker turn semaphore
+// (so shared forked sessions never collide on watchdog state) and the injectable-Clock Activity
+// Watchdog. It resets the watchdog on every frame or heartbeat.
 func (w *Worker) SessionPrompt(ctx context.Context, acpSessionID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	select {
+	case w.turnSem <- struct{}{}:
+		defer func() { <-w.turnSem }()
+	case <-ctx.Done():
+		return SessionPromptResult{}, ctx.Err()
+	}
 	if acpSessionID == "" {
 		acpSessionID = w.ACPSessionID()
 	}
@@ -790,6 +799,7 @@ func (w *Worker) runActivityWatchdog(ctx context.Context, cancel context.CancelF
 func (w *Worker) KillWorkerGroup() {
 	w.killOnce.Do(func() {
 		w.killed.Store(true)
+		killStart := time.Now()
 		sid := w.ACPSessionID()
 
 		cancelDone := make(chan struct{})
@@ -802,10 +812,12 @@ func (w *Worker) KillWorkerGroup() {
 			}
 		}()
 
+		cancelTimer := time.NewTimer(w.cancelGrace)
+		defer cancelTimer.Stop()
 		select {
 		case <-cancelDone:
 			w.closeStdinOnce()
-		case <-time.After(w.cancelGrace):
+		case <-cancelTimer.C:
 			// Proceed straight to SIGTERM; wait for cancelDone after SIGTERM/SIGKILL breaks the pipe.
 		}
 
@@ -814,6 +826,16 @@ func (w *Worker) KillWorkerGroup() {
 		}
 
 		deadlineCh := w.clock.After(w.sigtermGrace)
+		wallWait := w.sigtermGrace
+		if budget := w.cancelGrace + w.sigtermGrace - time.Since(killStart); budget < wallWait {
+			wallWait = budget
+		}
+		if wallWait < 0 {
+			wallWait = 0
+		}
+		sigtermWallTimer := time.NewTimer(wallWait)
+		defer sigtermWallTimer.Stop()
+
 		waitDoneCh := w.waitDone
 		leaderReaped := false
 		escalated := false
@@ -837,6 +859,8 @@ func (w *Worker) KillWorkerGroup() {
 				leaderReaped = true
 				waitDoneCh = nil
 			case <-deadlineCh:
+				escalated = true
+			case <-sigtermWallTimer.C:
 				escalated = true
 			case <-poll.C:
 			}

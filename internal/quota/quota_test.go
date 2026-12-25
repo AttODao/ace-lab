@@ -4,6 +4,9 @@ import (
 	"context"
 	"errors"
 	"math"
+	"os"
+	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -11,7 +14,22 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 )
 
+func isolateEnv(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	runDir := filepath.Join(base, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatalf("mkdir runDir: %v", err)
+	}
+	t.Setenv("HOME", filepath.Join(base, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+	return base
+}
+
 func TestQuotaGuardExactBoundariesNestedAgyJSONAndMultiBucketIsolation(t *testing.T) {
+	base := isolateEnv(t)
 	// 1. ValidateAndNormalizeRatio exact boundary matrix.
 	invalidCases := []struct {
 		name string
@@ -115,6 +133,16 @@ func TestQuotaGuardExactBoundariesNestedAgyJSONAndMultiBucketIsolation(t *testin
 	if _, err := ParseQuotaProbeJSON([]byte(`{"command":{"data":{"groups":[{"name":"G","buckets":[{"window":"5h"}]}]}}}`), nil, 0.05); !errors.Is(err, ErrInvalidQuotaRatio) {
 		t.Fatalf("missing remaining_fraction err = %v, want ErrInvalidQuotaRatio", err)
 	}
+	// Empty/whitespace keys in Schema 2 and Schema 3 must fail closed with ErrInvalidQuotaRatio.
+	if _, err := ParseQuotaProbeJSON([]byte(`{"buckets":{"   ":0.5}}`), nil, 0.05); !errors.Is(err, ErrInvalidQuotaRatio) {
+		t.Fatalf("schema 2 whitespace key err = %v, want ErrInvalidQuotaRatio", err)
+	}
+	if _, err := ParseQuotaProbeJSON([]byte(`{"":0.5}`), nil, 0.05); !errors.Is(err, ErrInvalidQuotaRatio) {
+		t.Fatalf("schema 3 empty key err = %v, want ErrInvalidQuotaRatio", err)
+	}
+	if _, err := ParseQuotaProbeJSON([]byte(`{"\t ":0.5}`), nil, 0.05); !errors.Is(err, ErrInvalidQuotaRatio) {
+		t.Fatalf("schema 3 whitespace key err = %v, want ErrInvalidQuotaRatio", err)
+	}
 
 	// 3. CommandQuotaGuard multi-bucket isolation & warning flag (<= 0.30).
 	engines := config.EnginesConfig{
@@ -172,11 +200,26 @@ func TestQuotaGuardExactBoundariesNestedAgyJSONAndMultiBucketIsolation(t *testin
 		t.Fatalf("gemini warn check = (%+v, %v), want allowed with QuotaWarning=true at 0.30", stGem, err)
 	}
 
-	// Local unlimited engine bypasses probe entirely.
+	// Local unlimited engine bypasses probe entirely and returns Bucket="unlimited".
 	beforeUnlimited := probeCalls.Load()
 	stLocal, err := cg.CheckBeforeTurn(ctx, "local", "local-small")
-	if err != nil || !stLocal.Allowed || probeCalls.Load() != beforeUnlimited {
-		t.Fatalf("local unlimited check = (%+v, %v, probes=%d), want allowed with 0 extra probes", stLocal, err, probeCalls.Load()-beforeUnlimited)
+	if err != nil || !stLocal.Allowed || stLocal.Bucket != "unlimited" || probeCalls.Load() != beforeUnlimited {
+		t.Fatalf("local unlimited check = (%+v, %v, probes=%d), want allowed unlimited with 0 extra probes", stLocal, err, probeCalls.Load()-beforeUnlimited)
+	}
+
+	// Unknown engine must fail closed.
+	stUnk, unkErr := cg.CheckBeforeTurn(ctx, "nonexistent-engine", "model-gemini-pro")
+	if !errors.Is(unkErr, ErrQuotaProbeFailed) || stUnk.Allowed {
+		t.Fatalf("unknown engine check = (%+v, %v), want Allowed=false & ErrQuotaProbeFailed", stUnk, unkErr)
+	}
+
+	// Record429 on unlimited bucket/engine is a no-op; on real bucket sets QuotaWarning=true.
+	cg.Record429("unlimited")
+	cg.Record429("local")
+	cg.Record429("agy:gemini")
+	st429, err429 := cg.CheckBeforeTurn(ctx, "primary", "model-gemini-pro")
+	if !errors.Is(err429, ErrQuotaExhausted) || !errors.Is(err429, ErrRateLimitCooldown) || st429.Allowed || !st429.QuotaWarning {
+		t.Fatalf("429 cooldown check = (%+v, %v), want Allowed=false QuotaWarning=true cooldown", st429, err429)
 	}
 
 	// 4. Fail-closed on probe exit error, timeout, or invalid JSON.
@@ -197,9 +240,35 @@ func TestQuotaGuardExactBoundariesNestedAgyJSONAndMultiBucketIsolation(t *testin
 			t.Fatalf("fail-closed %s = (%+v, %v), want Allowed=false & %v", tc.name, st, ferr, tc.want)
 		}
 	}
+
+	// 5. Exercise real defaultRunProbe subprocess execution (valid JSON + non-zero exit).
+	okProbe := filepath.Join(base, "probe-ok.sh")
+	if err := os.WriteFile(okProbe, []byte("#!/bin/sh\nprintf '{\"agy:gemini\":0.75}\\n'\n"), 0o700); err != nil {
+		t.Fatalf("write okProbe: %v", err)
+	}
+	realCfg := qcfg
+	realCfg.ProbeCommand = []string{okProbe}
+	realCG := NewCommandQuotaGuard(realCfg, engines, WithCommandClock(fc))
+	stReal, err := realCG.CheckBeforeTurn(ctx, "primary", "model-gemini-pro")
+	if err != nil || !stReal.Allowed || stReal.RemainingRatio != 0.75 || stReal.Bucket != "agy:gemini" {
+		t.Fatalf("defaultRunProbe valid = (%+v, %v), want allowed 0.75", stReal, err)
+	}
+
+	badProbe := filepath.Join(base, "probe-fail.sh")
+	if err := os.WriteFile(badProbe, []byte("#!/bin/sh\necho probe-boom >&2\nexit 2\n"), 0o700); err != nil {
+		t.Fatalf("write badProbe: %v", err)
+	}
+	badCfg := qcfg
+	badCfg.ProbeCommand = []string{badProbe}
+	badCG := NewCommandQuotaGuard(badCfg, engines, WithCommandClock(fc))
+	stBad, berr := badCG.CheckBeforeTurn(ctx, "primary", "model-gemini-pro")
+	if !errors.Is(berr, ErrQuotaProbeFailed) || stBad.Allowed || !strings.Contains(berr.Error(), "probe-boom") {
+		t.Fatalf("defaultRunProbe non-zero = (%+v, %v), want ErrQuotaProbeFailed containing probe-boom", stBad, berr)
+	}
 }
 
 func TestBudgetRateGuardDailyMonthlyAnd429CircuitBreaker(t *testing.T) {
+	isolateEnv(t)
 	start := time.Date(2026, 12, 25, 23, 0, 0, 0, time.UTC)
 	fc := config.NewFakeClock(start)
 	engines := config.EnginesConfig{
@@ -224,6 +293,31 @@ func TestBudgetRateGuardDailyMonthlyAnd429CircuitBreaker(t *testing.T) {
 	}
 	bg := NewBudgetRateGuard(cfg, engines, fc)
 	ctx := context.Background()
+
+	// Unknown engine must fail closed.
+	if stUnk, uerr := bg.CheckBeforeTurn(ctx, "unknown-engine", "model-alpha"); !errors.Is(uerr, ErrQuotaProbeFailed) || stUnk.Allowed {
+		t.Fatalf("BudgetRateGuard unknown engine = (%+v, %v), want Allowed=false ErrQuotaProbeFailed", stUnk, uerr)
+	}
+
+	// Usage and 429 on "unlimited" and unlimited engine "local" must leave "cloud" budget intact.
+	bg.RecordUsage("unlimited", 100000, 0)
+	bg.RecordUsage("local", 100000, 0)
+	bg.Record429("unlimited")
+	bg.Record429("local")
+	if stCloud, cerr := bg.CheckBeforeTurn(ctx, "cloud", "model-alpha"); cerr != nil || !stCloud.Allowed || stCloud.RemainingRatio != 1.0 || stCloud.QuotaWarning {
+		t.Fatalf("unlimited usage leaked into cloud budget: (%+v, %v)", stCloud, cerr)
+	}
+
+	// Mode == "unlimited" Snapshot returns unlimited immediately.
+	unlimCfg := cfg
+	unlimCfg.Mode = "unlimited"
+	unlimBG := NewBudgetRateGuard(unlimCfg, engines, fc)
+	unlimBG.RecordUsage("cloud:a", 999999, 999.0)
+	unlimBG.Record429("cloud:a")
+	snap := unlimBG.Snapshot()
+	if len(snap) != 1 || !snap[0].Allowed || snap[0].Bucket != "unlimited" || snap[0].RemainingRatio != 1.0 || snap[0].QuotaWarning {
+		t.Fatalf("unlimited Snapshot = %+v, want single allowed unlimited entry", snap)
+	}
 
 	// Record valid usage below warning (800/1000 tokens -> 0.20 remaining <= 0.30 warn).
 	bg.RecordUsage("cloud:a", 800, 0.20)

@@ -142,6 +142,23 @@ type managedSession struct {
 	knowledgeTracker   *knowledge.SessionKnowledgeTracker
 	replanTracker      *ReplanTracker
 	pendingDeltas      []string
+	history            []TurnRecord
+}
+
+type detachedSession struct {
+	runtimeDir   string
+	steerDir     string
+	sessionID    string
+	acpSessionID string
+}
+
+type workerSlot struct {
+	w          *Worker
+	lastUsed   time.Time
+	anyRunning bool
+	excluded   bool
+	pinned     bool
+	sessions   []*managedSession
 }
 
 // ManagerOption configures WorkerManager.
@@ -181,6 +198,20 @@ func WithClock(clock config.Clock) ManagerOption {
 	}
 }
 
+// WithOnReapHook registers a callback invoked after each StartIdleReaper sweep.
+func WithOnReapHook(fn func(reaped int)) ManagerOption {
+	return func(m *WorkerManager) {
+		m.onReap = fn
+	}
+}
+
+// WithOnReaperArmedHook registers a callback invoked after StartIdleReaper registers its ticker.
+func WithOnReaperArmedHook(fn func()) ManagerOption {
+	return func(m *WorkerManager) {
+		m.onReaperArmed = fn
+	}
+}
+
 // WithManagerLimits overrides MaxWarmWorkers, IdleTTL, ActivityTimeout, and teardown graces.
 func WithManagerLimits(maxWarm int, idleTTL, activityTimeout, cancelGrace, sigtermGrace time.Duration) ManagerOption {
 	return func(m *WorkerManager) {
@@ -216,11 +247,15 @@ type WorkerManager struct {
 	activityTimeout time.Duration
 	cancelGrace     time.Duration
 	sigtermGrace    time.Duration
+	onReap          func(reaped int)
+	onReaperArmed   func()
 
-	mu        sync.Mutex
-	sessions  map[string]*managedSession
-	forkCount atomic.Int64
-	newCount  atomic.Int64
+	mu           sync.Mutex
+	shuttingDown bool
+	sessions     map[string]*managedSession
+	workerPins   map[*Worker]int
+	forkCount    atomic.Int64
+	newCount     atomic.Int64
 }
 
 // NewWorkerManager constructs a WorkerManager.
@@ -233,6 +268,7 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 		cancelGrace:     DefaultCancelGrace,
 		sigtermGrace:    DefaultSIGTERMGrace,
 		sessions:        make(map[string]*managedSession),
+		workerPins:      make(map[*Worker]int),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -253,6 +289,14 @@ func (m *WorkerManager) RegisterSession(cfg SessionConfig) error {
 	if strings.TrimSpace(cfg.SessionID) == "" {
 		return errors.New("acp: sessionID is required")
 	}
+	cfg = normalizeSessionConfig(cfg)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.registerSessionLocked(cfg)
+	return nil
+}
+
+func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	if cfg.Mode == "" {
 		cfg.Mode = "act"
 	}
@@ -265,22 +309,50 @@ func (m *WorkerManager) RegisterSession(cfg SessionConfig) error {
 	if cfg.HookBinary == "" {
 		cfg.HookBinary = cfg.ACECommand
 	}
-	m.mu.Lock()
-	defer m.mu.Unlock()
+	return cfg
+}
+
+func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession {
 	if existing, ok := m.sessions[cfg.SessionID]; ok {
 		existing.mu.Lock()
 		existing.cfg = cfg
 		existing.mu.Unlock()
-		return nil
+		return existing
 	}
-	m.sessions[cfg.SessionID] = &managedSession{
+	ms := &managedSession{
 		cfg:              cfg,
 		lastMode:         cfg.Mode,
 		lastUnattended:   cfg.UnattendedMode,
 		knowledgeTracker: knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills),
 		replanTracker:    NewReplanTracker(cfg.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan),
 	}
-	return nil
+	m.sessions[cfg.SessionID] = ms
+	return ms
+}
+
+// PreToolUsePolicyLookup returns the effective PreToolUsePolicy for sessionID,
+// combining EngineSpec.NativeShellDenyFatal || Profile.ToolPreset.NativeShellDenyFatal.
+func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePolicy, bool) {
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return PreToolUsePolicy{}, false
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return PreToolUsePolicy{
+		Session:              ms.cfg.PolicyContext,
+		NativeShellDenyFatal: ms.cfg.EngineSpec.NativeShellDenyFatal || ms.cfg.Profile.ToolPreset.NativeShellDenyFatal,
+		DisableNativeTools:   ms.cfg.Profile.EnginePassthrough.DisableNativeTools,
+	}, true
+}
+
+// PreToolUseSessionLookup returns (PolicyContext, nativeShellDenyFatal, ok) for sessionID.
+func (m *WorkerManager) PreToolUseSessionLookup(sessionID string) (policy.SessionContext, bool, bool) {
+	pol, ok := m.PreToolUsePolicyLookup(sessionID)
+	if !ok {
+		return policy.SessionContext{}, false, false
+	}
+	return pol.Session, pol.NativeShellDenyFatal, true
 }
 
 // SetSessionMode switches act <-> ask_plan without rebuilding the frozen session prefix.
@@ -324,19 +396,81 @@ func (m *WorkerManager) SetUnattendedMode(sessionID string, enabled bool) error 
 	return nil
 }
 
-// ActiveWarmWorkers returns the number of currently live warm ACP subprocess workers.
+// ActiveWarmWorkers returns the number of unique currently live warm ACP subprocess workers.
 func (m *WorkerManager) ActiveWarmWorkers() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	count := 0
+	seen := make(map[*Worker]struct{}, len(m.sessions))
 	for _, ms := range m.sessions {
 		ms.mu.Lock()
 		if ms.worker != nil {
-			count++
+			seen[ms.worker] = struct{}{}
 		}
 		ms.mu.Unlock()
 	}
-	return count
+	return len(seen)
+}
+
+// workerRefsLocked counts managed sessions referencing w plus active fork pins. Caller must hold m.mu.
+func (m *WorkerManager) workerRefsLocked(w *Worker) (refs int, anyRunning bool) {
+	refs = m.workerPins[w]
+	for _, ms := range m.sessions {
+		ms.mu.Lock()
+		if ms.worker == w {
+			refs++
+			if ms.running {
+				anyRunning = true
+			}
+		}
+		ms.mu.Unlock()
+	}
+	return refs, anyRunning
+}
+
+// collectWorkerSlotsLocked groups live workers with their attached sessions. Caller must hold m.mu.
+func (m *WorkerManager) collectWorkerSlotsLocked(excludeID string) map[*Worker]*workerSlot {
+	slots := make(map[*Worker]*workerSlot)
+	for id, ms := range m.sessions {
+		ms.mu.Lock()
+		w := ms.worker
+		running := ms.running
+		ms.mu.Unlock()
+		if w == nil {
+			continue
+		}
+		slot, ok := slots[w]
+		if !ok {
+			slot = &workerSlot{
+				w:        w,
+				lastUsed: w.LastUsed(),
+				pinned:   m.workerPins[w] > 0,
+			}
+			slots[w] = slot
+		}
+		if running {
+			slot.anyRunning = true
+		}
+		if id == excludeID {
+			slot.excluded = true
+		}
+		slot.sessions = append(slot.sessions, ms)
+	}
+	return slots
+}
+
+func (m *WorkerManager) cleanupDetached(ctx context.Context, detached []detachedSession) {
+	for _, d := range detached {
+		if cerr := CleanupSessionRuntimeDir(ctx, d.runtimeDir, d.steerDir, d.sessionID, d.acpSessionID); cerr != nil {
+			if m.bus != nil {
+				m.bus.Publish(notify.Event{
+					SessionID: d.sessionID,
+					Kind:      "warning",
+					Summary:   cerr.Error(),
+					CreatedAt: m.clock.Now().Unix(),
+				})
+			}
+		}
+	}
 }
 
 // TouchSession updates the LRU timestamp for sessionID's warm worker.
@@ -398,60 +532,78 @@ func (m *WorkerManager) toolNamesForProfile(prof config.ModelBehaviorProfile) []
 
 func (m *WorkerManager) evictLRUIfNeeded(excludeID string) {
 	var toKill []*Worker
+	var detached []detachedSession
 	m.mu.Lock()
-	for {
-		warmCount := 0
-		var oldestMS *managedSession
-		var oldestTime time.Time
-		for id, ms := range m.sessions {
+	slots := m.collectWorkerSlotsLocked(excludeID)
+	for len(slots) >= m.maxWarm {
+		var oldest *workerSlot
+		for _, slot := range slots {
+			if slot.excluded || slot.anyRunning || slot.pinned {
+				continue
+			}
+			if oldest == nil || slot.lastUsed.Before(oldest.lastUsed) {
+				oldest = slot
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		delete(slots, oldest.w)
+		for _, ms := range oldest.sessions {
 			ms.mu.Lock()
-			if ms.worker != nil {
-				warmCount++
-				if id != excludeID && !ms.running {
-					lu := ms.worker.LastUsed()
-					if oldestMS == nil || lu.Before(oldestTime) {
-						oldestMS = ms
-						oldestTime = lu
-					}
-				}
+			if ms.worker == oldest.w && !ms.running {
+				detached = append(detached, detachedSession{
+					runtimeDir:   ms.cfg.RuntimeDir,
+					steerDir:     ms.cfg.SteerDir,
+					sessionID:    ms.cfg.SessionID,
+					acpSessionID: ms.acpSessionID,
+				})
+				ms.worker = nil
 			}
 			ms.mu.Unlock()
 		}
-		if warmCount < m.maxWarm || oldestMS == nil {
-			break
-		}
-		oldestMS.mu.Lock()
-		if oldestMS.worker != nil && !oldestMS.running {
-			toKill = append(toKill, oldestMS.worker)
-			oldestMS.worker = nil
-		}
-		oldestMS.mu.Unlock()
+		toKill = append(toKill, oldest.w)
 	}
 	m.mu.Unlock()
 
 	for _, w := range toKill {
 		w.KillWorkerGroup()
 	}
+	m.cleanupDetached(context.Background(), detached)
 }
 
-// ReapIdle kills all idle warm workers whose LastUsed age is >= idleTTL according to m.clock.
+// ReapIdle kills all idle unpinned warm workers whose LastUsed age is >= idleTTL according to m.clock.
 func (m *WorkerManager) ReapIdle() int {
 	now := m.clock.Now()
 	var toKill []*Worker
+	var detached []detachedSession
 	m.mu.Lock()
-	for _, ms := range m.sessions {
-		ms.mu.Lock()
-		if ms.worker != nil && !ms.running && now.Sub(ms.worker.LastUsed()) >= m.idleTTL {
-			toKill = append(toKill, ms.worker)
-			ms.worker = nil
+	slots := m.collectWorkerSlotsLocked("")
+	for _, slot := range slots {
+		if slot.anyRunning || slot.pinned || now.Sub(slot.lastUsed) < m.idleTTL {
+			continue
 		}
-		ms.mu.Unlock()
+		for _, ms := range slot.sessions {
+			ms.mu.Lock()
+			if ms.worker == slot.w && !ms.running {
+				detached = append(detached, detachedSession{
+					runtimeDir:   ms.cfg.RuntimeDir,
+					steerDir:     ms.cfg.SteerDir,
+					sessionID:    ms.cfg.SessionID,
+					acpSessionID: ms.acpSessionID,
+				})
+				ms.worker = nil
+			}
+			ms.mu.Unlock()
+		}
+		toKill = append(toKill, slot.w)
 	}
 	m.mu.Unlock()
 
 	for _, w := range toKill {
 		w.KillWorkerGroup()
 	}
+	m.cleanupDetached(context.Background(), detached)
 	return len(toKill)
 }
 
@@ -462,12 +614,18 @@ func (m *WorkerManager) StartIdleReaper(ctx context.Context, interval time.Durat
 	}
 	ticker := m.clock.NewTicker(interval)
 	defer ticker.Stop()
+	if m.onReaperArmed != nil {
+		m.onReaperArmed()
+	}
 	for {
 		select {
 		case <-ctx.Done():
 			return
 		case <-ticker.C():
-			m.ReapIdle()
+			reaped := m.ReapIdle()
+			if m.onReap != nil {
+				m.onReap(reaped)
+			}
 		}
 	}
 }
@@ -485,13 +643,33 @@ func (m *WorkerManager) ensureWorker(ctx context.Context, ms *managedSession, fo
 		return existing, existingSID, existingHash, nil
 	}
 	if existing != nil && forceNew {
+		shouldKill := false
+		m.mu.Lock()
 		ms.mu.Lock()
 		if ms.worker == existing {
 			ms.worker = nil
 			ms.acpSessionID = ""
 		}
 		ms.mu.Unlock()
-		existing.KillWorkerGroup()
+		refs, anyRunning := m.workerRefsLocked(existing)
+		shouldKill = refs == 0 && !anyRunning
+		m.mu.Unlock()
+
+		if shouldKill {
+			existing.KillWorkerGroup()
+		} else if serr := existing.SendCancelNotification(existingSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+			if m.bus != nil {
+				m.bus.Publish(notify.Event{
+					SessionID: cfg.SessionID,
+					Kind:      "warning",
+					Summary:   serr.Error(),
+					CreatedAt: m.clock.Now().Unix(),
+				})
+			}
+		}
+		if cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, existingSID); cerr != nil {
+			return nil, "", "", cerr
+		}
 	}
 
 	m.evictLRUIfNeeded(cfg.SessionID)
@@ -506,7 +684,8 @@ func (m *WorkerManager) ensureWorker(ctx context.Context, ms *managedSession, fo
 	args := append([]string(nil), cfg.EngineSpec.Args...)
 	addDir, herr := WriteAddDirHooks(cfg.RuntimeDir, cfg.SessionID, cfg.HookBinary, cfg.HookArgsPrefix, cfg.EngineSpec)
 	if herr != nil {
-		return nil, "", "", herr
+		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, "")
+		return nil, "", "", errors.Join(herr, cerr)
 	}
 	if addDir != "" {
 		args = append(args, "--add-dir", addDir)
@@ -514,7 +693,8 @@ func (m *WorkerManager) ensureWorker(ctx context.Context, ms *managedSession, fo
 
 	pt, perr := RenderPassthrough(cfg.EngineSpec, cfg.Profile, cfg.RuntimeDir, cfg.SessionID)
 	if perr != nil {
-		return nil, "", "", perr
+		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, "")
+		return nil, "", "", errors.Join(perr, cerr)
 	}
 
 	env := make([]EnvPair, 0, len(cfg.EngineSpec.Env)+len(pt.Env)+len(cfg.ExtraEnv)+4)
@@ -554,13 +734,15 @@ func (m *WorkerManager) ensureWorker(ctx context.Context, ms *managedSession, fo
 		Callbacks:       cb,
 	})
 	if serr != nil {
-		return nil, "", "", serr
+		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, "")
+		return nil, "", "", errors.Join(serr, cerr)
 	}
 
 	caps, ierr := w.Initialize(ctx)
 	if ierr != nil {
 		w.KillWorkerGroup()
-		return nil, "", "", ierr
+		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, "")
+		return nil, "", "", errors.Join(ierr, cerr)
 	}
 
 	includeAppend := cfg.EngineSpec.SupportsSystemPromptAppend || caps.SystemPromptAppend
@@ -576,33 +758,62 @@ func (m *WorkerManager) ensureWorker(ctx context.Context, ms *managedSession, fo
 	}
 	if nerr != nil {
 		w.KillWorkerGroup()
-		return nil, "", "", nerr
+		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, existingSID)
+		return nil, "", "", errors.Join(nerr, cerr)
 	}
 
+	m.mu.Lock()
+	if ctx.Err() != nil || m.shuttingDown {
+		m.mu.Unlock()
+		w.KillWorkerGroup()
+		cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID)
+		if ctx.Err() != nil {
+			return nil, "", "", errors.Join(ctx.Err(), cerr)
+		}
+		return nil, "", "", errors.Join(ErrWorkerClosed, cerr)
+	}
 	ms.mu.Lock()
 	ms.worker = w
 	ms.acpSessionID = acpSID
 	ms.frozenPrefixSHA256 = prefixSHA
 	ms.mu.Unlock()
+	m.mu.Unlock()
 
 	if m.store != nil {
 		if _, err := m.store.Writer().ExecContext(ctx,
 			`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ?, updated_at = ? WHERE id = ?;`,
 			acpSID, prefixSHA, m.clock.Now().Unix(), cfg.SessionID,
 		); err != nil {
+			m.mu.Lock()
+			ms.mu.Lock()
+			if ms.worker == w {
+				ms.worker = nil
+				ms.acpSessionID = ""
+				ms.frozenPrefixSHA256 = ""
+			}
+			ms.mu.Unlock()
+			m.mu.Unlock()
 			w.KillWorkerGroup()
-			return nil, "", "", fmt.Errorf("acp: persist session acp ref: %w", err)
+			cerr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID)
+			return nil, "", "", errors.Join(fmt.Errorf("acp: persist session acp ref: %w", err), cerr)
 		}
 	}
 	return w, acpSID, prefixSHA, nil
 }
 
-// SpawnReadOnlySubtask forks a warm parent session via session/fork when supported
-// (sharing the parent KV prefix) and forces edit_strategy.mode = "read_only" in the Policy Broker.
+// SpawnReadOnlySubtask forks a warm parent session via session/fork when supported and allowed
+// by ContextPolicy.SubtaskPrefixSharing (sharing and refcounting the warm parent Worker),
+// and forces edit_strategy.mode = "read_only" in the Policy Broker.
 func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionID, childSessionID string) (acpSID string, err error) {
-	parent, err := m.getSession(parentSessionID)
-	if err != nil {
-		return "", err
+	m.mu.Lock()
+	if m.shuttingDown {
+		m.mu.Unlock()
+		return "", ErrWorkerClosed
+	}
+	parent, ok := m.sessions[parentSessionID]
+	if !ok {
+		m.mu.Unlock()
+		return "", fmt.Errorf("%w: %s", ErrSessionNotFound, parentSessionID)
 	}
 	parent.mu.Lock()
 	pcfg := parent.cfg
@@ -611,9 +822,31 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	pw := parent.worker
 	parent.mu.Unlock()
 
-	if !pcfg.EngineSpec.SupportsSessionFork || pw == nil || parentACPSID == "" {
+	if !pcfg.EngineSpec.SupportsSessionFork || !pcfg.Profile.ContextPolicy.SubtaskPrefixSharing || pw == nil || parentACPSID == "" {
+		m.mu.Unlock()
 		return "", ErrForkUnsupported
 	}
+	// Pin pw so concurrent LRU eviction / idle reaping cannot kill it mid-fork.
+	m.workerPins[pw]++
+	m.mu.Unlock()
+
+	defer func() {
+		var kill bool
+		m.mu.Lock()
+		if n := m.workerPins[pw] - 1; n <= 0 {
+			delete(m.workerPins, pw)
+		} else {
+			m.workerPins[pw] = n
+		}
+		refs, anyRunning := m.workerRefsLocked(pw)
+		if refs == 0 && !anyRunning {
+			kill = true
+		}
+		m.mu.Unlock()
+		if kill {
+			pw.KillWorkerGroup()
+		}
+	}()
 
 	childCfg := pcfg
 	childCfg.SessionID = childSessionID
@@ -621,6 +854,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	childCfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	childCfg.PolicyContext.SessionID = childSessionID
 	childCfg.PolicyContext.EditStrategyMode = "read_only"
+	childCfg = normalizeSessionConfig(childCfg)
 
 	servers := m.buildCanonicalMCPServers(childCfg)
 	forkedSID, ferr := pw.SessionFork(ctx, parentACPSID, childCfg.WorktreePath, servers)
@@ -629,17 +863,51 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	}
 	m.forkCount.Add(1)
 
-	if err := m.RegisterSession(childCfg); err != nil {
-		return "", err
+	m.mu.Lock()
+	parent.mu.Lock()
+	parentStillBound := parent.worker == pw
+	parent.mu.Unlock()
+	if m.shuttingDown || ctx.Err() != nil || !parentStillBound {
+		m.mu.Unlock()
+		if serr := pw.SendCancelNotification(forkedSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+			if ctx.Err() != nil {
+				return "", errors.Join(ctx.Err(), serr)
+			}
+			return "", errors.Join(ErrWorkerClosed, serr)
+		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		return "", ErrWorkerClosed
 	}
-	childMS, err := m.getSession(childSessionID)
-	if err != nil {
-		return "", err
-	}
+	childMS := m.registerSessionLocked(childCfg)
 	childMS.mu.Lock()
+	childMS.worker = pw
 	childMS.acpSessionID = forkedSID
 	childMS.frozenPrefixSHA256 = parentFrozen
 	childMS.mu.Unlock()
+	m.mu.Unlock()
+
+	if m.store != nil {
+		if _, uerr := m.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ?, updated_at = ? WHERE id = ?;`,
+			forkedSID, parentFrozen, m.clock.Now().Unix(), childSessionID,
+		); uerr != nil {
+			m.mu.Lock()
+			childMS.mu.Lock()
+			if childMS.worker == pw {
+				childMS.worker = nil
+				childMS.acpSessionID = ""
+				childMS.frozenPrefixSHA256 = ""
+			}
+			childMS.mu.Unlock()
+			m.mu.Unlock()
+			if serr := pw.SendCancelNotification(forkedSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+				return "", errors.Join(fmt.Errorf("acp: persist forked session acp ref: %w", uerr), serr)
+			}
+			return "", fmt.Errorf("acp: persist forked session acp ref: %w", uerr)
+		}
+	}
 	return forkedSID, nil
 }
 
@@ -684,9 +952,13 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.pendingDeltas = nil
 	ms.mu.Unlock()
 
+	deltasDispatched := false
 	defer func() {
 		turnCancel()
 		ms.mu.Lock()
+		if !deltasDispatched && len(pendingDeltas) > 0 {
+			ms.pendingDeltas = append(pendingDeltas, ms.pendingDeltas...)
+		}
 		ms.running = false
 		ms.turnCancel = nil
 		ms.turnDone = nil
@@ -785,13 +1057,18 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 
 	var lastErr error
 	var replayPrefix string
+	retries := 0
 	for attempt := 0; attempt < 2; attempt++ {
 		forceNew := attempt > 0
 		w, acpSID, prefixSHA, werr := m.ensureWorker(turnCtx, ms, forceNew)
 		if werr != nil {
 			lastErr = werr
-			if attempt == 0 && isRetryableTurnErr(werr) && turnCtx.Err() == nil {
-				replayPrefix = m.prepareReplay(turnCtx, cfg, req)
+			if turnCtx.Err() != nil {
+				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+			}
+			if attempt == 0 && isRetryableTurnErr(werr) {
+				retries++
+				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 				continue
 			}
 			break
@@ -801,6 +1078,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		blocks = append(blocks, PromptContentBlock{Type: "text", Text: fullPrompt})
 		blocks = append(blocks, req.Images...)
 
+		deltasDispatched = true
 		res, perr := w.SessionPrompt(turnCtx, acpSID, blocks)
 		if perr == nil {
 			if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 {
@@ -810,18 +1088,82 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}
 		}
 		if perr != nil {
-			// Discard and reap the poisoned/crashed worker immediately (never recycle).
-			ms.mu.Lock()
-			if ms.worker == w {
-				ms.worker = nil
-				ms.acpSessionID = ""
+			if turnCtx.Err() != nil {
+				shouldKill := false
+				m.mu.Lock()
+				ms.mu.Lock()
+				if ms.worker == w {
+					ms.worker = nil
+					ms.acpSessionID = ""
+				}
+				ms.mu.Unlock()
+				refs, anyRunning := m.workerRefsLocked(w)
+				shouldKill = refs == 0 && !anyRunning
+				m.mu.Unlock()
+				if shouldKill {
+					w.KillWorkerGroup()
+				} else if serr := w.SendCancelNotification(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+					return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+				}
+				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 			}
-			ms.mu.Unlock()
-			w.KillWorkerGroup()
+
+			if isRetryableTurnErr(perr) {
+				// Poisoned/crashed subprocess: detach all sessions sharing w and reap PGID immediately.
+				var detached []detachedSession
+				m.mu.Lock()
+				for _, other := range m.sessions {
+					other.mu.Lock()
+					if other.worker == w {
+						if other != ms {
+							detached = append(detached, detachedSession{
+								runtimeDir:   other.cfg.RuntimeDir,
+								steerDir:     other.cfg.SteerDir,
+								sessionID:    other.cfg.SessionID,
+								acpSessionID: other.acpSessionID,
+							})
+						}
+						other.worker = nil
+						other.acpSessionID = ""
+					}
+					other.mu.Unlock()
+				}
+				m.mu.Unlock()
+				w.KillWorkerGroup()
+				m.cleanupDetached(turnCtx, detached)
+				if cerr := CleanupSessionRuntimeDir(turnCtx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID); cerr != nil {
+					if m.bus != nil {
+						m.bus.Publish(notify.Event{
+							SessionID: cfg.SessionID,
+							Kind:      "warning",
+							Summary:   cerr.Error(),
+							CreatedAt: m.clock.Now().Unix(),
+						})
+					}
+				}
+			} else {
+				shouldKill := false
+				m.mu.Lock()
+				ms.mu.Lock()
+				if ms.worker == w {
+					ms.worker = nil
+					ms.acpSessionID = ""
+				}
+				ms.mu.Unlock()
+				refs, anyRunning := m.workerRefsLocked(w)
+				shouldKill = refs == 0 && !anyRunning
+				m.mu.Unlock()
+				if shouldKill {
+					w.KillWorkerGroup()
+				} else if serr := w.SendCancelNotification(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+					perr = errors.Join(perr, serr)
+				}
+			}
 
 			lastErr = perr
-			if attempt == 0 && isRetryableTurnErr(perr) && turnCtx.Err() == nil {
-				replayPrefix = m.prepareReplay(turnCtx, cfg, req)
+			if attempt == 0 && isRetryableTurnErr(perr) {
+				retries++
+				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 				continue
 			}
 			break
@@ -857,6 +1199,13 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: persist autonomous decisions: %w", uerr)
 			}
 		}
+		ms.mu.Lock()
+		ms.history = append(ms.history, TurnRecord{
+			TurnSeq:    req.TurnSeq,
+			UserPrompt: req.UserPrompt,
+			Assistant:  assistantText,
+		})
+		ms.mu.Unlock()
 		ms.replanTracker.Reset()
 		return TurnResult{
 			SessionID:           cfg.SessionID,
@@ -865,7 +1214,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			AssistantText:       assistantText,
 			ToolCalls:           res.ToolCalls,
 			StopReason:          res.StopReason,
-			Retries:             attempt,
+			Retries:             retries,
 			AutonomousDecisions: decisions,
 			DecisionErrors:      decErrs,
 			PromptSent:          fullPrompt,
@@ -873,16 +1222,22 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}, nil
 	}
 
-	// 2 consecutive failures -> transition session to errored.
-	if m.store != nil && ctx.Err() == nil {
-		if _, uerr := m.store.Writer().ExecContext(ctx,
+	if turnCtx.Err() != nil {
+		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+	}
+	// Transition session to errored only on non-canceled failure.
+	if m.store != nil {
+		if _, uerr := m.store.Writer().ExecContext(turnCtx,
 			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ?;`,
 			lastErr.Error(), m.clock.Now().Unix(), cfg.SessionID,
 		); uerr != nil {
 			return TurnResult{SessionID: req.SessionID}, errors.Join(lastErr, fmt.Errorf("acp: mark session errored: %w", uerr))
 		}
 	}
-	return TurnResult{SessionID: req.SessionID}, fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
+	if retries > 0 {
+		return TurnResult{SessionID: req.SessionID}, fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
+	}
+	return TurnResult{SessionID: req.SessionID}, lastErr
 }
 
 func isRetryableTurnErr(err error) bool {
@@ -896,14 +1251,20 @@ func isRetryableTurnErr(err error) bool {
 	return false
 }
 
-func (m *WorkerManager) prepareReplay(ctx context.Context, cfg SessionConfig, req TurnRequest) string {
+func (m *WorkerManager) prepareReplay(ctx context.Context, ms *managedSession, cfg SessionConfig, req TurnRequest) string {
+	history := req.History
+	if len(history) == 0 {
+		ms.mu.Lock()
+		history = append([]TurnRecord(nil), ms.history...)
+		ms.mu.Unlock()
+	}
 	var pruned []TurnRecord
-	if len(req.History) > 0 {
-		p, err := PruneHistoryStage1(ctx, req.History, req.TurnSeq, cfg.Profile.ContextPolicy.PruneAfterTurns, m.blobs, m.store, m.clock.Now().Unix())
+	if len(history) > 0 {
+		p, err := PruneHistoryStage1(ctx, history, req.TurnSeq, cfg.Profile.ContextPolicy.PruneAfterTurns, m.blobs, m.store, m.clock.Now().Unix())
 		if err == nil {
 			pruned = p
 		} else {
-			pruned = req.History
+			pruned = history
 		}
 	}
 	var gitStatus, gitDiffStat string
@@ -1028,39 +1389,60 @@ func (m *WorkerManager) RecordTurnError(sessionID, rawErr string, pathsToStrip .
 	return trigger, fp, nil
 }
 
-// StopSession cancels the active turn for sessionID and kills only its worker process group
-// (leaving all sibling sessions unharmed).
-func (m *WorkerManager) StopSession(_ context.Context, sessionID string) error {
-	ms, err := m.getSession(sessionID)
-	if err != nil {
-		return err
+// StopSession cancels the active turn for sessionID, detaches its worker (sending
+// session/cancel if shared with another session, or killing the PGID when the last owner
+// detaches), and cleans up per-session runtime artifacts.
+func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error {
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	if !ok {
+		m.mu.Unlock()
+		return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
 	}
 	ms.mu.Lock()
 	cancel := ms.turnCancel
 	doneCh := ms.turnDone
 	w := ms.worker
+	acpSID := ms.acpSessionID
+	cfg := ms.cfg
 	ms.worker = nil
 	ms.acpSessionID = ""
 	ms.mu.Unlock()
 
+	shouldKill := false
+	if w != nil {
+		refs, anyRunning := m.workerRefsLocked(w)
+		shouldKill = refs == 0 && !anyRunning
+	}
+	m.mu.Unlock()
+
 	if cancel != nil {
 		cancel()
 	}
+	var cancelErr error
 	if w != nil {
-		w.KillWorkerGroup()
+		if shouldKill {
+			w.KillWorkerGroup()
+		} else if serr := w.SendCancelNotification(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+			cancelErr = serr
+		}
 	}
 	if doneCh != nil {
 		<-doneCh
 	}
-	return nil
+	cleanupErr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID)
+	return errors.Join(cancelErr, cleanupErr)
 }
 
-// Shutdown stops all warm workers in parallel via KillWorkerGroup.
-func (m *WorkerManager) Shutdown(_ context.Context) {
+// Shutdown stops all unique warm workers in parallel via KillWorkerGroup and removes runtime dirs.
+func (m *WorkerManager) Shutdown(ctx context.Context) {
 	m.mu.Lock()
+	m.shuttingDown = true
+	seen := make(map[*Worker]struct{})
 	var workers []*Worker
 	var cancels []context.CancelFunc
 	var dones []chan struct{}
+	var detached []detachedSession
 	for _, ms := range m.sessions {
 		ms.mu.Lock()
 		if ms.turnCancel != nil {
@@ -1070,7 +1452,16 @@ func (m *WorkerManager) Shutdown(_ context.Context) {
 			dones = append(dones, ms.turnDone)
 		}
 		if ms.worker != nil {
-			workers = append(workers, ms.worker)
+			if _, exists := seen[ms.worker]; !exists {
+				seen[ms.worker] = struct{}{}
+				workers = append(workers, ms.worker)
+			}
+			detached = append(detached, detachedSession{
+				runtimeDir:   ms.cfg.RuntimeDir,
+				steerDir:     ms.cfg.SteerDir,
+				sessionID:    ms.cfg.SessionID,
+				acpSessionID: ms.acpSessionID,
+			})
 			ms.worker = nil
 			ms.acpSessionID = ""
 		}
@@ -1093,4 +1484,5 @@ func (m *WorkerManager) Shutdown(_ context.Context) {
 	for _, d := range dones {
 		<-d
 	}
+	m.cleanupDetached(ctx, detached)
 }

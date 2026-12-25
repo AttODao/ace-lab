@@ -154,6 +154,9 @@ func ParseQuotaProbeJSON(data []byte, groupMap map[string]string, minRatio float
 		}
 		out := make(map[string]float64, len(env.Buckets))
 		for k, v := range env.Buckets {
+			if strings.TrimSpace(k) == "" {
+				return nil, fmt.Errorf("%w: empty bucket key in buckets map", ErrInvalidQuotaRatio)
+			}
 			if v == nil {
 				return nil, fmt.Errorf("%w: bucket %q is null", ErrInvalidQuotaRatio, k)
 			}
@@ -176,6 +179,9 @@ func ParseQuotaProbeJSON(data []byte, groupMap map[string]string, minRatio float
 	}
 	out := make(map[string]float64, len(flat))
 	for k, v := range flat {
+		if strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("%w: empty bucket key in flat probe JSON", ErrInvalidQuotaRatio)
+		}
 		if v == nil {
 			return nil, fmt.Errorf("%w: bucket %q is null", ErrInvalidQuotaRatio, k)
 		}
@@ -311,12 +317,32 @@ func (g *CommandQuotaGuard) defaultRunProbe(ctx context.Context, argv []string) 
 	return stdout.Bytes(), nil
 }
 
-// CheckBeforeTurn fails closed when the target bucket is exhausted, cooling down after 429,
-// missing from probe output, or when the probe fails or returns invalid data.
+func isUnlimitedBucket(cfg config.QuotaConfig, engines config.EnginesConfig, bucket string) bool {
+	trimmed := strings.TrimSpace(bucket)
+	if cfg.Mode == "unlimited" || trimmed == "unlimited" {
+		return true
+	}
+	if trimmed == "" {
+		return false
+	}
+	for engID, spec := range engines.Engines {
+		if spec.UnlimitedQuota && (engID == trimmed || spec.QuotaBucket == trimmed) {
+			return true
+		}
+	}
+	return false
+}
+
+// CheckBeforeTurn fails closed when the engine is unknown, the target bucket is exhausted,
+// cooling down after 429, missing from probe output, or when the probe fails or returns invalid data.
 func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, modelID string) (Status, error) {
-	spec := g.engines.Engines[engineID]
-	if spec.UnlimitedQuota {
-		return Status{Allowed: true, RemainingRatio: 1.0}, nil
+	spec, ok := g.engines.Engines[engineID]
+	if !ok {
+		err := fmt.Errorf("%w: unknown engine %q", ErrQuotaProbeFailed, engineID)
+		return Status{Allowed: false, Reason: err.Error()}, err
+	}
+	if g.cfg.Mode == "unlimited" || spec.UnlimitedQuota {
+		return Status{Allowed: true, Bucket: "unlimited", RemainingRatio: 1.0}, nil
 	}
 
 	bucket, err := ResolveBucket(spec, g.cfg, modelID)
@@ -330,7 +356,7 @@ func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, model
 		if until, ok := g.cooldowns[bucket]; ok && now.Before(until) {
 			g.mu.Unlock()
 			reason := fmt.Sprintf("bucket %s in 429 cooldown until %s", bucket, until.UTC().Format(time.RFC3339))
-			return Status{Allowed: false, Bucket: bucket, Reason: reason}, fmt.Errorf("%w: %w: %s", ErrQuotaExhausted, ErrRateLimitCooldown, reason)
+			return Status{Allowed: false, Bucket: bucket, QuotaWarning: true, Reason: reason}, fmt.Errorf("%w: %w: %s", ErrQuotaExhausted, ErrRateLimitCooldown, reason)
 		}
 	}
 	useCache := g.hasCache && g.cfg.ProbeCacheTTLS > 0 && now.Sub(g.cachedAt) < time.Duration(g.cfg.ProbeCacheTTLS)*time.Second
@@ -392,8 +418,11 @@ func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, model
 	}, nil
 }
 
-// RecordUsage records positive token/cost usage for telemetry.
-func (g *CommandQuotaGuard) RecordUsage(_ string, tokens int64, costUSD float64) {
+// RecordUsage records positive token/cost usage for telemetry (no-op for unlimited buckets).
+func (g *CommandQuotaGuard) RecordUsage(bucket string, tokens int64, costUSD float64) {
+	if isUnlimitedBucket(g.cfg, g.engines, bucket) {
+		return
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if tokens > 0 {
@@ -404,9 +433,9 @@ func (g *CommandQuotaGuard) RecordUsage(_ string, tokens int64, costUSD float64)
 	}
 }
 
-// Record429 trips the per-bucket cooldown breaker for CircuitBreaker429S.
+// Record429 trips the per-bucket cooldown breaker for CircuitBreaker429S (no-op for unlimited buckets).
 func (g *CommandQuotaGuard) Record429(bucket string) {
-	if strings.TrimSpace(bucket) == "" {
+	if strings.TrimSpace(bucket) == "" || isUnlimitedBucket(g.cfg, g.engines, bucket) {
 		return
 	}
 	ttl := time.Duration(g.cfg.CircuitBreaker429S) * time.Second
@@ -488,9 +517,14 @@ func NewBudgetRateGuard(cfg config.QuotaConfig, engines config.EnginesConfig, cl
 	}
 }
 
-// CheckBeforeTurn checks unlimited flags, per-bucket 429 cooldown, and daily/monthly budgets.
+// CheckBeforeTurn fails closed on unknown engines, checks unlimited flags, per-bucket 429 cooldown,
+// and daily/monthly budgets.
 func (g *BudgetRateGuard) CheckBeforeTurn(_ context.Context, engineID, modelID string) (Status, error) {
-	spec := g.engines.Engines[engineID]
+	spec, ok := g.engines.Engines[engineID]
+	if !ok {
+		err := fmt.Errorf("%w: unknown engine %q", ErrQuotaProbeFailed, engineID)
+		return Status{Allowed: false, Reason: err.Error()}, err
+	}
 	if g.cfg.Mode == "unlimited" || spec.UnlimitedQuota {
 		return Status{Allowed: true, Bucket: "unlimited", RemainingRatio: 1.0}, nil
 	}
@@ -563,8 +597,12 @@ func (g *BudgetRateGuard) CheckBeforeTurn(_ context.Context, engineID, modelID s
 	}, nil
 }
 
-// RecordUsage accumulates token and USD cost usage for the current UTC day and month.
-func (g *BudgetRateGuard) RecordUsage(_ string, tokens int64, costUSD float64) {
+// RecordUsage accumulates token and USD cost usage for the current UTC day and month
+// (no-op for unlimited buckets).
+func (g *BudgetRateGuard) RecordUsage(bucket string, tokens int64, costUSD float64) {
+	if isUnlimitedBucket(g.cfg, g.engines, bucket) {
+		return
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.clock.Now().UTC()
@@ -580,9 +618,10 @@ func (g *BudgetRateGuard) RecordUsage(_ string, tokens int64, costUSD float64) {
 	}
 }
 
-// Record429 trips the per-bucket cooldown circuit breaker for CircuitBreaker429S seconds.
+// Record429 trips the per-bucket cooldown circuit breaker for CircuitBreaker429S seconds
+// (no-op for unlimited buckets).
 func (g *BudgetRateGuard) Record429(bucket string) {
-	if strings.TrimSpace(bucket) == "" {
+	if strings.TrimSpace(bucket) == "" || isUnlimitedBucket(g.cfg, g.engines, bucket) {
 		return
 	}
 	ttl := time.Duration(g.cfg.CircuitBreaker429S) * time.Second
@@ -596,6 +635,13 @@ func (g *BudgetRateGuard) Record429(bucket string) {
 
 // Snapshot returns current budget utilization and any active 429 cooldown buckets.
 func (g *BudgetRateGuard) Snapshot() []Status {
+	if g.cfg.Mode == "unlimited" {
+		return []Status{{
+			Allowed:        true,
+			Bucket:         "unlimited",
+			RemainingRatio: 1.0,
+		}}
+	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	now := g.clock.Now().UTC()

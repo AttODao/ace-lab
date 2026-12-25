@@ -30,7 +30,9 @@ const (
 )
 
 // SanitizeSessionID converts an arbitrary session/conversation ID into a safe single
-// path component containing only [A-Za-z0-9._-] bytes.
+// path component containing only [A-Za-z0-9._-] bytes. Whenever sanitization alters
+// the trimmed ID or exceeds 96 bytes, it truncates the safe prefix to <= 96 bytes and
+// appends "_<16-hex-sha256>" to prevent collisions and ENAMETOOLONG.
 func SanitizeSessionID(raw string) string {
 	trimmed := strings.TrimSpace(raw)
 	if trimmed == "" || trimmed == "." || trimmed == ".." {
@@ -47,12 +49,48 @@ func SanitizeSessionID(raw string) string {
 			b.WriteByte('_')
 		}
 	}
-	s := b.String()
-	if s == "." || s == ".." {
+	sanitized := b.String()
+	if sanitized == "." || sanitized == ".." {
 		sum := sha256.Sum256([]byte(raw))
 		return "sid_" + hex.EncodeToString(sum[:8])
 	}
-	return s
+	if trimmed != sanitized || len(sanitized) > 96 {
+		prefix := sanitized
+		if len(prefix) > 96 {
+			prefix = prefix[:96]
+		}
+		sum := sha256.Sum256([]byte(raw))
+		return prefix + "_" + hex.EncodeToString(sum[:8])
+	}
+	return sanitized
+}
+
+func shellQuoteArg(s string) string {
+	if s == "" {
+		return "''"
+	}
+	safe := true
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		isSafe := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '/' || c == ':' || c == '=' || c == '-'
+		if !isSafe {
+			safe = false
+			break
+		}
+	}
+	if safe {
+		return s
+	}
+	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+}
+
+func formatShellCommand(argv []string) string {
+	quoted := make([]string, len(argv))
+	for i, a := range argv {
+		quoted[i] = shellQuoteArg(a)
+	}
+	return strings.Join(quoted, " ")
 }
 
 // HookEntry describes one hook invocation inside .agents/hooks.json.
@@ -78,6 +116,10 @@ func WriteAddDirHooks(runtimeDir, sessionID, hookBin string, hookArgsPrefix []st
 	if strings.TrimSpace(hookBin) == "" {
 		hookBin = "ace-lab"
 	}
+	prefix := append([]string(nil), hookArgsPrefix...)
+	if len(prefix) == 0 && filepath.Base(hookBin) != "ace-ctl" {
+		prefix = []string{"ctl"}
+	}
 	safeSID := SanitizeSessionID(sessionID)
 	addDir := filepath.Join(runtimeDir, "add-dirs", safeSID)
 	agentsDir := filepath.Join(addDir, ".agents")
@@ -87,12 +129,12 @@ func WriteAddDirHooks(runtimeDir, sessionID, hookBin string, hookArgsPrefix []st
 
 	hooks := make(map[string][]HookEntry)
 	if spec.SupportsPreToolUseHook {
-		argv := append(append([]string{hookBin}, hookArgsPrefix...), "pre-tool-use-hook")
-		hooks["PreToolUse"] = []HookEntry{{Command: strings.Join(argv, " "), Argv: argv}}
+		argv := append(append([]string{hookBin}, prefix...), "pre-tool-use-hook")
+		hooks["PreToolUse"] = []HookEntry{{Command: formatShellCommand(argv), Argv: argv}}
 	}
 	if spec.SupportsMidTurnSteer {
-		argv := append(append([]string{hookBin}, hookArgsPrefix...), "pre-invocation-hook")
-		hooks["PreInvocation"] = []HookEntry{{Command: strings.Join(argv, " "), Argv: argv}}
+		argv := append(append([]string{hookBin}, prefix...), "pre-invocation-hook")
+		hooks["PreInvocation"] = []HookEntry{{Command: formatShellCommand(argv), Argv: argv}}
 	}
 	data, err := json.MarshalIndent(HooksFile{Hooks: hooks}, "", "  ")
 	if err != nil {
@@ -103,6 +145,50 @@ func WriteAddDirHooks(runtimeDir, sessionID, hookBin string, hookArgsPrefix []st
 		return "", fmt.Errorf("acp: write hooks.json: %w", err)
 	}
 	return addDir, nil
+}
+
+// CleanupSessionRuntimeDir removes per-session --add-dir hooks, default passthrough JSON,
+// and any unconsumed steer queue file (under its persistent .queue.lock).
+func CleanupSessionRuntimeDir(ctx context.Context, runtimeDir, steerDir, sessionID, acpSessionID string) error {
+	var errs []error
+	if strings.TrimSpace(runtimeDir) != "" && strings.TrimSpace(sessionID) != "" {
+		safeSID := SanitizeSessionID(sessionID)
+		addDir := filepath.Join(runtimeDir, "add-dirs", safeSID)
+		if err := os.RemoveAll(addDir); err != nil {
+			errs = append(errs, fmt.Errorf("acp: remove add-dir %s: %w", addDir, err))
+		}
+		ptFile := filepath.Join(runtimeDir, "passthrough", safeSID+".json")
+		if err := os.Remove(ptFile); err != nil && !errors.Is(err, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("acp: remove passthrough %s: %w", ptFile, err))
+		}
+	}
+	if strings.TrimSpace(steerDir) == "" && strings.TrimSpace(runtimeDir) != "" {
+		steerDir = filepath.Join(runtimeDir, "steer")
+	}
+	if strings.TrimSpace(steerDir) != "" && strings.TrimSpace(acpSessionID) != "" {
+		queuePath, lockPath := steerPaths(steerDir, acpSessionID)
+		// Only acquire sidecar lock if the queue file exists (avoid creating stray .lock files for unused sessions).
+		if _, serr := os.Stat(queuePath); serr == nil {
+			baseCtx := context.Background()
+			if ctx != nil {
+				baseCtx = context.WithoutCancel(ctx)
+			}
+			lockCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+			lerr := withSidecarLock(lockCtx, lockPath, func() error {
+				if rerr := os.Remove(queuePath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					return fmt.Errorf("acp: remove steer queue %s: %w", queuePath, rerr)
+				}
+				return nil
+			})
+			cancel()
+			if lerr != nil {
+				errs = append(errs, lerr)
+			}
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			errs = append(errs, fmt.Errorf("acp: stat steer queue %s: %w", queuePath, serr))
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // WorkerIPCEnv returns the canonical ACE_LAB_* env pairs injected into both
@@ -314,15 +400,15 @@ func RunPreInvocationHook(ctx context.Context, stdin io.Reader, stdout io.Writer
 	return werr
 }
 
-// PreToolUseRequest is the JSON body accepted by /internal/ipc/pre-tool-use.
-type PreToolUseRequest struct {
+// PreToolUseToolRef holds tool-name aliases within a hook payload or nested object.
+type PreToolUseToolRef struct {
 	Tool     string `json:"tool,omitempty"`
 	ToolName string `json:"toolName,omitempty"`
 	Name     string `json:"name,omitempty"`
 	ToolAlt  string `json:"tool_name,omitempty"`
 }
 
-func (r PreToolUseRequest) effectiveToolName() string {
+func (r PreToolUseToolRef) name() string {
 	for _, s := range []string{r.Tool, r.ToolName, r.Name, r.ToolAlt} {
 		if strings.TrimSpace(s) != "" {
 			return strings.ToLower(strings.TrimSpace(s))
@@ -331,43 +417,111 @@ func (r PreToolUseRequest) effectiveToolName() string {
 	return ""
 }
 
+// PreToolUseRequest is the JSON body accepted by /internal/ipc/pre-tool-use.
+type PreToolUseRequest struct {
+	Tool     string             `json:"tool,omitempty"`
+	ToolName string             `json:"toolName,omitempty"`
+	Name     string             `json:"name,omitempty"`
+	ToolAlt  string             `json:"tool_name,omitempty"`
+	ToolCall *PreToolUseToolRef `json:"toolCall,omitempty"`
+	Params   *struct {
+		Tool     string             `json:"tool,omitempty"`
+		ToolName string             `json:"toolName,omitempty"`
+		Name     string             `json:"name,omitempty"`
+		ToolAlt  string             `json:"tool_name,omitempty"`
+		ToolCall *PreToolUseToolRef `json:"toolCall,omitempty"`
+	} `json:"params,omitempty"`
+}
+
+func (r PreToolUseRequest) effectiveToolName() string {
+	top := PreToolUseToolRef{Tool: r.Tool, ToolName: r.ToolName, Name: r.Name, ToolAlt: r.ToolAlt}
+	if n := top.name(); n != "" {
+		return n
+	}
+	if r.ToolCall != nil {
+		if n := r.ToolCall.name(); n != "" {
+			return n
+		}
+	}
+	if r.Params != nil {
+		p := PreToolUseToolRef{Tool: r.Params.Tool, ToolName: r.Params.ToolName, Name: r.Params.Name, ToolAlt: r.Params.ToolAlt}
+		if n := p.name(); n != "" {
+			return n
+		}
+		if r.Params.ToolCall != nil {
+			if n := r.Params.ToolCall.name(); n != "" {
+				return n
+			}
+		}
+	}
+	return ""
+}
+
+// PreToolUsePolicy holds the effective per-session flags used to evaluate PreToolUse decisions.
+type PreToolUsePolicy struct {
+	Session              policy.SessionContext
+	NativeShellDenyFatal bool
+	DisableNativeTools   bool
+}
+
 // PreToolUseDecision is the JSON response emitted by pre-tool-use-hook.
 type PreToolUseDecision struct {
 	Decision string `json:"decision"`
 	Reason   string `json:"reason,omitempty"`
 }
 
-// EvaluatePreToolUse decides whether a native engine tool call is allowed or redirected to MCP.
-func EvaluatePreToolUse(toolName string, pctx policy.SessionContext, nativeShellDenyFatal bool) PreToolUseDecision {
+// EvaluatePreToolUse enforces a default-deny policy for native engine tools:
+//   - Allows ace_* MCP tools (enforced server-side by Policy Broker).
+//   - Unconditionally denies/redirects all native shell/exec/write/edit/patch/delete tools
+//     even in act mode so Policy Broker is never bypassed.
+//   - Allows explicitly safe read-only native inspection tools ONLY when !disableNativeTools.
+//   - Denies all empty or unrecognized native tools by default.
+func EvaluatePreToolUse(toolName string, _ policy.SessionContext, nativeShellDenyFatal bool, disableNativeTools ...bool) PreToolUseDecision {
 	name := strings.ToLower(strings.TrimSpace(toolName))
-	if strings.HasPrefix(name, "ace_") {
+	if strings.HasPrefix(name, "ace_") && len(name) > len("ace_") {
 		return PreToolUseDecision{Decision: "allow"}
 	}
-	isShell := isNativeShellTool(name)
-	isWrite := isNativeWriteTool(name)
-	mutationBlocked := pctx.Mode == "ask_plan" ||
-		pctx.EditStrategyMode == "read_only" ||
-		pctx.ConsecutiveGateFailures >= 3 ||
-		pctx.ReplanRequired
-
-	if isShell && (nativeShellDenyFatal || mutationBlocked) {
+	disableNative := len(disableNativeTools) > 0 && disableNativeTools[0]
+	if isNativeShellTool(name) {
+		if nativeShellDenyFatal {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "Native shell denied (fatal guard active); use MCP ace_shell / ace_exec / ace_edit.",
+			}
+		}
 		return PreToolUseDecision{
 			Decision: "deny",
 			Reason:   "Use MCP ace_shell / ace_exec / ace_edit.",
 		}
 	}
-	if isWrite && mutationBlocked {
+	if isNativeWriteTool(name) {
 		return PreToolUseDecision{
 			Decision: "deny",
-			Reason:   "Write blocked by Policy Broker; use MCP ace_edit or resolve lock.",
+			Reason:   "Use MCP ace_edit (native write tools bypass Policy Broker).",
 		}
 	}
-	return PreToolUseDecision{Decision: "allow"}
+	if isSafeReadOnlyNativeTool(name) {
+		if disableNative {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "Native tools disabled; use MCP ace_read.",
+			}
+		}
+		return PreToolUseDecision{Decision: "allow"}
+	}
+	return PreToolUseDecision{
+		Decision: "deny",
+		Reason:   "Native tool denied by default; use MCP ace_* tools.",
+	}
 }
 
 func isNativeShellTool(name string) bool {
 	switch name {
-	case "bash", "sh", "zsh", "shell", "run_command", "terminal", "execute_command", "command":
+	case "bash", "sh", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+		"shell", "run_command", "terminal", "execute_command", "exec_command",
+		"execute_code", "exec", "command", "powershell", "pwsh", "cmd",
+		"python", "python3", "node", "deno", "bun", "perl", "ruby", "php", "lua",
+		"sed", "awk", "tee":
 		return true
 	default:
 		return false
@@ -376,7 +530,23 @@ func isNativeShellTool(name string) bool {
 
 func isNativeWriteTool(name string) bool {
 	switch name {
-	case "write_file", "edit_file", "replace_file", "create_file", "delete_file", "apply_patch", "multi_edit":
+	case "write_file", "edit_file", "replace_file", "create_file",
+		"delete_file", "remove_file", "move_file", "rename_file",
+		"patch", "apply_patch", "multi_edit", "write", "edit",
+		"str_replace_editor", "str_replace_based_edit_tool", "notebook_edit":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeReadOnlyNativeTool(name string) bool {
+	switch name {
+	case "read_file", "view_file", "view_file_outline", "view_code_item",
+		"list_dir", "ls", "find_by_name", "glob",
+		"grep_search", "grep", "rg", "ripgrep", "search_files",
+		"get_file", "stat_file", "cat_file", "head_file", "tail_file",
+		"codebase_search", "semantic_search":
 		return true
 	default:
 		return false
@@ -385,6 +555,17 @@ func isNativeWriteTool(name string) bool {
 
 // NewPreToolUseIPCHandler serves POST /internal/ipc/pre-tool-use with constant-time bearer auth.
 func NewPreToolUseIPCHandler(mcpSrv *mcp.Server, lookup func(sessionID string) (policy.SessionContext, bool, bool)) http.HandlerFunc {
+	return NewPreToolUseIPCHandlerWithPolicy(mcpSrv, func(sessionID string) (PreToolUsePolicy, bool) {
+		pctx, nativeDeny, ok := lookup(sessionID)
+		return PreToolUsePolicy{
+			Session:              pctx,
+			NativeShellDenyFatal: nativeDeny,
+		}, ok
+	})
+}
+
+// NewPreToolUseIPCHandlerWithPolicy serves POST /internal/ipc/pre-tool-use using full PreToolUsePolicy flags.
+func NewPreToolUseIPCHandlerWithPolicy(mcpSrv *mcp.Server, lookup func(sessionID string) (PreToolUsePolicy, bool)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
 		if mcpSrv != nil {
@@ -402,7 +583,7 @@ func NewPreToolUseIPCHandler(mcpSrv *mcp.Server, lookup func(sessionID string) (
 				return
 			}
 		}
-		pctx, nativeDeny, ok := lookup(sessionID)
+		pol, ok := lookup(sessionID)
 		if !ok {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusForbidden)
@@ -431,7 +612,7 @@ func NewPreToolUseIPCHandler(mcpSrv *mcp.Server, lookup func(sessionID string) (
 			}
 			return
 		}
-		decision := EvaluatePreToolUse(req.effectiveToolName(), pctx, nativeDeny)
+		decision := EvaluatePreToolUse(req.effectiveToolName(), pol.Session, pol.NativeShellDenyFatal, pol.DisableNativeTools)
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(decision); err != nil {
 			return
@@ -439,10 +620,24 @@ func NewPreToolUseIPCHandler(mcpSrv *mcp.Server, lookup func(sessionID string) (
 	}
 }
 
-// RunPreToolUseHook reads the tool call JSON from stdin, queries <ipcSock>/internal/ipc/pre-tool-use
-// when ipcSock is configured (falling back to local nativeShellDenyFatal denial only when ipcSock is empty),
-// and writes {"decision":"allow"|"deny","reason":"..."} to stdout.
-func RunPreToolUseHook(ctx context.Context, stdin io.Reader, stdout io.Writer, ipcSock, ipcToken, sessionID string, nativeShellDenyFatal bool) error {
+func writePreToolUseDecision(stdout io.Writer, d PreToolUseDecision) error {
+	out, merr := json.Marshal(d)
+	if merr != nil {
+		return fmt.Errorf("acp: marshal pre-tool-use decision: %w", merr)
+	}
+	out = append(out, '\n')
+	_, werr := stdout.Write(out)
+	return werr
+}
+
+// RunPreToolUseHook reads the tool call JSON from stdin, queries <ipcSock>/internal/ipc/pre-tool-use,
+// and writes {"decision":"allow"|"deny","reason":"..."} to stdout. It is strictly fail-closed:
+// empty/malformed stdin, empty/unrecognized tool name, missing ACE_LAB_IPC_SOCK, or any IPC
+// dial/HTTP/decode error ALWAYS emits {"decision":"deny","reason":"..."} to stdout.
+func RunPreToolUseHook(ctx context.Context, stdin io.Reader, stdout io.Writer, ipcSock, ipcToken, sessionID string, _ bool) error {
+	deny := func(reason string) error {
+		return writePreToolUseDecision(stdout, PreToolUseDecision{Decision: "deny", Reason: reason})
+	}
 	if strings.TrimSpace(ipcSock) == "" {
 		ipcSock = os.Getenv("ACE_LAB_IPC_SOCK")
 	}
@@ -454,66 +649,63 @@ func RunPreToolUseHook(ctx context.Context, stdin io.Reader, stdout io.Writer, i
 	}
 	raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
 	if err != nil {
-		return fmt.Errorf("acp: read pre-tool-use stdin: %w", err)
+		return deny("failed to read pre-tool-use stdin: " + err.Error())
+	}
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return deny("empty pre-tool-use input")
 	}
 	var toolReq PreToolUseRequest
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if jerr := json.Unmarshal(raw, &toolReq); jerr != nil {
-			return fmt.Errorf("acp: decode pre-tool-use stdin: %w", jerr)
-		}
+	if jerr := json.Unmarshal(raw, &toolReq); jerr != nil {
+		return deny("malformed pre-tool-use JSON: " + jerr.Error())
+	}
+	toolName := toolReq.effectiveToolName()
+	if toolName == "" {
+		return deny("missing or unrecognized tool name")
+	}
+	if strings.TrimSpace(ipcSock) == "" {
+		return deny("missing ACE_LAB_IPC_SOCK; failing closed")
 	}
 
-	var decision PreToolUseDecision
-	if strings.TrimSpace(ipcSock) != "" {
-		client := &http.Client{
-			Timeout: 5 * time.Second,
-			Transport: &http.Transport{
-				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
-					return (&net.Dialer{}).DialContext(dctx, "unix", ipcSock)
-				},
+	client := &http.Client{
+		Timeout: 5 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dctx, "unix", ipcSock)
 			},
-		}
-		defer client.CloseIdleConnections()
-
-		reqBody, merr := json.Marshal(toolReq)
-		if merr != nil {
-			return fmt.Errorf("acp: marshal pre-tool-use request: %w", merr)
-		}
-		hreq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+PreToolUseIPCPath, bytes.NewReader(reqBody))
-		if rerr != nil {
-			return fmt.Errorf("acp: build pre-tool-use IPC request: %w", rerr)
-		}
-		hreq.Header.Set("Content-Type", "application/json")
-		hreq.Header.Set("Authorization", "Bearer "+ipcToken)
-		hreq.Header.Set("X-Ace-Session-ID", sessionID)
-
-		resp, derr := client.Do(hreq)
-		if derr != nil {
-			return fmt.Errorf("acp: pre-tool-use IPC failed: %w", derr)
-		}
-		body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-		closeErr := resp.Body.Close()
-		if readErr != nil {
-			return errors.Join(fmt.Errorf("acp: read pre-tool-use IPC response: %w", readErr), closeErr)
-		}
-		if closeErr != nil {
-			return fmt.Errorf("acp: close pre-tool-use IPC response: %w", closeErr)
-		}
-		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return fmt.Errorf("acp: pre-tool-use IPC HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-		}
-		if jerr := json.Unmarshal(body, &decision); jerr != nil {
-			return fmt.Errorf("acp: decode pre-tool-use decision: %w", jerr)
-		}
-	} else {
-		decision = EvaluatePreToolUse(toolReq.effectiveToolName(), policy.SessionContext{SessionID: sessionID}, nativeShellDenyFatal)
+		},
 	}
+	defer client.CloseIdleConnections()
 
-	out, merr := json.Marshal(decision)
+	reqBody, merr := json.Marshal(toolReq)
 	if merr != nil {
-		return fmt.Errorf("acp: marshal pre-tool-use decision: %w", merr)
+		return deny("failed to marshal pre-tool-use IPC request: " + merr.Error())
 	}
-	out = append(out, '\n')
-	_, werr := stdout.Write(out)
-	return werr
+	hreq, rerr := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+PreToolUseIPCPath, bytes.NewReader(reqBody))
+	if rerr != nil {
+		return deny("failed to build pre-tool-use IPC request: " + rerr.Error())
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("Authorization", "Bearer "+ipcToken)
+	hreq.Header.Set("X-Ace-Session-ID", sessionID)
+
+	resp, derr := client.Do(hreq)
+	if derr != nil {
+		return deny("pre-tool-use IPC failed: " + derr.Error())
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	closeErr := resp.Body.Close()
+	if readErr != nil || closeErr != nil {
+		return deny("pre-tool-use IPC response read error: " + errors.Join(readErr, closeErr).Error())
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return deny(fmt.Sprintf("pre-tool-use IPC HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+	}
+	var decision PreToolUseDecision
+	if jerr := json.Unmarshal(body, &decision); jerr != nil {
+		return deny("malformed pre-tool-use IPC decision: " + jerr.Error())
+	}
+	if decision.Decision != "allow" && decision.Decision != "deny" {
+		return deny("invalid pre-tool-use IPC decision value")
+	}
+	return writePreToolUseDecision(stdout, decision)
 }

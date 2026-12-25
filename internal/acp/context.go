@@ -17,6 +17,7 @@ import (
 	"sync"
 	"syscall"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
@@ -59,6 +60,10 @@ func FormatReanchor(tmpl string, vars map[string]string) string {
 	sort.Strings(keys)
 	for _, k := range keys {
 		rendered = strings.ReplaceAll(rendered, "{"+k+"}", vars[k])
+	}
+	trimmedRendered := strings.TrimSpace(rendered)
+	if strings.HasPrefix(trimmedRendered, "<reanchor") && strings.HasSuffix(trimmedRendered, "</reanchor>") {
+		return trimmedRendered
 	}
 	return "<reanchor>\n" + rendered + "\n</reanchor>"
 }
@@ -302,21 +307,27 @@ func (c *MiddlewareChain) RunPostResponse(ctx context.Context, ids []string, mct
 }
 
 var (
-	ansiRE    = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
-	isoTSRE   = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
-	hexPrefRE = regexp.MustCompile(`(?i)\b0x[0-9a-f]+\b`)
-	hexHashRE = regexp.MustCompile(`(?i)\b[0-9a-f]{12,64}\b`)
-	lineColRE = regexp.MustCompile(`:\d+(?::\d+)?\b`)
-	lineNumRE = regexp.MustCompile(`(?i)\bline\s+\d+\b`)
-	wsRE      = regexp.MustCompile(`\s+`)
+	ansiRE     = regexp.MustCompile(`\x1b\[[0-9;?]*[ -/]*[@-~]`)
+	tempPathRE = regexp.MustCompile(`(?:/tmp|/var/tmp|/var/folders)/[^\s:'"]+`)
+	isoTSRE    = regexp.MustCompile(`\b\d{4}-\d{2}-\d{2}[T ]\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?\b`)
+	hexPrefRE  = regexp.MustCompile(`(?i)\b0x[0-9a-f]+\b`)
+	hexHashRE  = regexp.MustCompile(`(?i)\b[0-9a-f]{12,64}\b`)
+	lineColRE  = regexp.MustCompile(`:\d+(?::\d+)?\b`)
+	lineNumRE  = regexp.MustCompile(`(?i)\bline\s+\d+\b`)
+	wsRE       = regexp.MustCompile(`\s+`)
 )
 
-// NormalizeErrorFingerprint normalizes raw error text (first 4 KiB) by stripping ANSI escapes,
-// timestamps, hex addresses/hashes, line/column numbers, and configured paths, returning a
-// deterministic 16-char lowercase hex SHA-256 prefix.
+// NormalizeErrorFingerprint normalizes raw error text (first 4 KiB, backed off to a valid UTF-8
+// rune boundary) by stripping ANSI escapes, configured and ephemeral temp paths, timestamps,
+// hex addresses/hashes, and line/column numbers, returning a deterministic 16-char lowercase hex
+// SHA-256 prefix.
 func NormalizeErrorFingerprint(raw string, pathsToStrip ...string) string {
 	if len(raw) > 4096 {
-		raw = raw[:4096]
+		cut := 4096
+		for cut > 0 && !utf8.RuneStart(raw[cut]) {
+			cut--
+		}
+		raw = raw[:cut]
 	}
 	s := ansiRE.ReplaceAllString(raw, "")
 	if len(pathsToStrip) > 0 {
@@ -330,6 +341,7 @@ func NormalizeErrorFingerprint(raw string, pathsToStrip ...string) string {
 			}
 		}
 	}
+	s = tempPathRE.ReplaceAllString(s, "<PATH>")
 	s = isoTSRE.ReplaceAllString(s, "<TS>")
 	s = hexPrefRE.ReplaceAllString(s, "<HEX>")
 	s = hexHashRE.ReplaceAllString(s, "<HEX>")

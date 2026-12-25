@@ -424,8 +424,8 @@ func AuditEnginePassthrough(spec config.EngineSpec, profile config.ModelBehavior
 	if profile.EnginePassthrough.DisableNativeTools && !spec.SupportsNativeToolDisable {
 		rep.Warnings = append(rep.Warnings, "profile requests disable_native_tools but engine supports_native_tool_disable=false; rely on PreToolUse hook and MCP policy broker")
 	}
-	if spec.NativeShellDenyFatal && !spec.SupportsPreToolUseHook {
-		rep.Warnings = append(rep.Warnings, "engine has native_shell_deny_fatal=true without supports_pre_tool_use_hook=true")
+	if (spec.NativeShellDenyFatal || profile.ToolPreset.NativeShellDenyFatal) && !spec.SupportsPreToolUseHook {
+		rep.Warnings = append(rep.Warnings, "engine/profile has native_shell_deny_fatal=true without supports_pre_tool_use_hook=true")
 	}
 	return rep
 }

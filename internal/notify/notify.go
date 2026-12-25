@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
@@ -26,6 +27,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
@@ -37,8 +39,10 @@ const (
 	DefaultSubscriberBuffer = 64
 	// DefaultOutboxPollInterval is the default OutboxWorker polling interval.
 	DefaultOutboxPollInterval = 5 * time.Second
-	// DefaultOutboxRetryBackoff is the default backoff before retrying a failed delivery.
+	// DefaultOutboxRetryBackoff is the default initial backoff before retrying a failed delivery.
 	DefaultOutboxRetryBackoff = 10 * time.Second
+	// DefaultOutboxMaxRetryBackoff is the default cap for exponential retry backoff.
+	DefaultOutboxMaxRetryBackoff = 5 * time.Minute
 	// MaxOutboxSinks bounds sink count so delivered_mask fits in a positive signed 64-bit SQLite integer.
 	MaxOutboxSinks = 62
 	// SignatureHeader is the HTTP header carrying the HMAC-SHA256 webhook signature.
@@ -214,11 +218,20 @@ func WithPollInterval(d time.Duration) OutboxOption {
 	}
 }
 
-// WithRetryBackoff configures the delay before retrying a notification after sink failure.
+// WithRetryBackoff configures the initial delay before retrying a notification after sink failure.
 func WithRetryBackoff(d time.Duration) OutboxOption {
 	return func(w *OutboxWorker) {
 		if d >= 0 {
 			w.retryBackoff = d
+		}
+	}
+}
+
+// WithMaxRetryBackoff configures the maximum cap for exponential retry backoff.
+func WithMaxRetryBackoff(d time.Duration) OutboxOption {
+	return func(w *OutboxWorker) {
+		if d > 0 {
+			w.maxRetryBackoff = d
 		}
 	}
 }
@@ -233,15 +246,17 @@ func WithOnPassHook(fn func(delivered, failed int, err error)) OutboxOption {
 // OutboxWorker delivers unresolved outbox_notifications rows to configured sinks with
 // event_dedup_key deduplication, per-sink delivered_mask bit tracking, and injectable-clock retry.
 type OutboxWorker struct {
-	store        *db.Store
-	sinks        []NotificationSink
-	clock        config.Clock
-	pollInterval time.Duration
-	retryBackoff time.Duration
-	onPass       func(delivered, failed int, err error)
+	store           *db.Store
+	sinks           []NotificationSink
+	clock           config.Clock
+	pollInterval    time.Duration
+	retryBackoff    time.Duration
+	maxRetryBackoff time.Duration
+	onPass          func(delivered, failed int, err error)
 
 	mu          sync.Mutex
 	nextRetryAt map[int64]time.Time
+	retryCounts map[int64]int
 }
 
 // NewOutboxWorker constructs an OutboxWorker bound to store and sinks.
@@ -258,12 +273,14 @@ func NewOutboxWorker(store *db.Store, sinks []NotificationSink, opts ...OutboxOp
 		}
 	}
 	w := &OutboxWorker{
-		store:        store,
-		sinks:        append([]NotificationSink(nil), sinks...),
-		clock:        config.RealClock{},
-		pollInterval: DefaultOutboxPollInterval,
-		retryBackoff: DefaultOutboxRetryBackoff,
-		nextRetryAt:  make(map[int64]time.Time),
+		store:           store,
+		sinks:           append([]NotificationSink(nil), sinks...),
+		clock:           config.RealClock{},
+		pollInterval:    DefaultOutboxPollInterval,
+		retryBackoff:    DefaultOutboxRetryBackoff,
+		maxRetryBackoff: DefaultOutboxMaxRetryBackoff,
+		nextRetryAt:     make(map[int64]time.Time),
+		retryCounts:     make(map[int64]int),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -390,7 +407,6 @@ func (w *OutboxWorker) ProcessOnce(ctx context.Context) (delivered int, failed i
 				errs = append(errs, fmt.Errorf("notify: sink %q deliver id=%d: %w", sink.Name(), n.ID, derr))
 				continue
 			}
-			mask |= bit
 			if _, uerr := w.store.Writer().ExecContext(ctx,
 				`UPDATE outbox_notifications SET delivered_mask = delivered_mask | ? WHERE id = ?;`,
 				bit, n.ID,
@@ -400,18 +416,49 @@ func (w *OutboxWorker) ProcessOnce(ctx context.Context) (delivered int, failed i
 				errs = append(errs, fmt.Errorf("notify: persist delivered_mask id=%d: %w", n.ID, uerr))
 				continue
 			}
+			mask |= bit
 			delivered++
 		}
 
 		w.mu.Lock()
-		if rowFailed && w.retryBackoff > 0 {
-			w.nextRetryAt[n.ID] = w.clock.Now().Add(w.retryBackoff)
-		} else if !rowFailed && (mask&allMask) == allMask {
+		if rowFailed {
+			w.retryCounts[n.ID]++
+			if w.retryBackoff > 0 {
+				delay := w.computeRetryDelay(w.retryCounts[n.ID])
+				w.nextRetryAt[n.ID] = w.clock.Now().Add(delay)
+			}
+		} else if (mask & allMask) == allMask {
 			delete(w.nextRetryAt, n.ID)
+			delete(w.retryCounts, n.ID)
 		}
 		w.mu.Unlock()
 	}
 	return delivered, failed, errors.Join(errs...)
+}
+
+func (w *OutboxWorker) computeRetryDelay(failures int) time.Duration {
+	if w.retryBackoff <= 0 || failures <= 0 {
+		return 0
+	}
+	shift := failures - 1
+	if shift > 8 {
+		shift = 8
+	}
+	maxDelay := w.maxRetryBackoff
+	if maxDelay <= 0 {
+		maxDelay = DefaultOutboxMaxRetryBackoff
+	}
+	delay := w.retryBackoff
+	for i := 0; i < shift; i++ {
+		if delay >= maxDelay || delay > maxDelay/2 {
+			return maxDelay
+		}
+		delay *= 2
+	}
+	if delay > maxDelay {
+		return maxDelay
+	}
+	return delay
 }
 
 // Run polls ProcessOnce on each clock tick until ctx is canceled.
@@ -480,6 +527,7 @@ func (w *OutboxWorker) Resolve(ctx context.Context, externalUpsertKey string) (i
 	w.mu.Lock()
 	for _, id := range resolvedIDs {
 		delete(w.nextRetryAt, id)
+		delete(w.retryCounts, id)
 	}
 	w.mu.Unlock()
 
@@ -497,6 +545,35 @@ func ComputeHMACSignature(secret, body []byte) string {
 	mac := hmac.New(sha256.New, secret)
 	mac.Write(body)
 	return "sha256=" + hex.EncodeToString(mac.Sum(nil))
+}
+
+// VerifyHMACSignature verifies a "sha256=<hex>" HMAC-SHA256 header against body using secret
+// in constant time via hmac.Equal on the decoded digest bytes.
+func VerifyHMACSignature(secret, body []byte, sigHeader string) bool {
+	if !strings.HasPrefix(sigHeader, "sha256=") {
+		return false
+	}
+	gotHex := strings.TrimPrefix(sigHeader, "sha256=")
+	got, err := hex.DecodeString(gotHex)
+	if err != nil || len(got) != sha256.Size {
+		return false
+	}
+	mac := hmac.New(sha256.New, secret)
+	mac.Write(body)
+	return hmac.Equal(got, mac.Sum(nil))
+}
+
+func cloneNoRedirectClient(client *http.Client, defaultTimeout time.Duration) *http.Client {
+	var cloned http.Client
+	if client != nil {
+		cloned = *client
+	} else if defaultTimeout > 0 {
+		cloned.Timeout = defaultTimeout
+	}
+	cloned.CheckRedirect = func(_ *http.Request, _ []*http.Request) error {
+		return http.ErrUseLastResponse
+	}
+	return &cloned
 }
 
 // WebhookSink delivers notifications and upsert resolutions over HTTP POST with optional
@@ -535,16 +612,13 @@ func NewWebhookSink(cfg config.WebhookSinkConfig, client *http.Client) (*Webhook
 	if timeout <= 0 {
 		timeout = 10 * time.Second
 	}
-	if client == nil {
-		client = &http.Client{}
-	}
 	return &WebhookSink{
 		name:          name,
 		url:           cfg.URL,
 		secret:        secret,
 		upsertCapable: cfg.UpsertCapable,
 		timeout:       timeout,
-		client:        client,
+		client:        cloneNoRedirectClient(client, 0),
 	}, nil
 }
 
@@ -651,9 +725,7 @@ func NewWebPushSink(publicKey, privateKeyFile, subject string, clock config.Cloc
 	if clock == nil {
 		clock = config.RealClock{}
 	}
-	if client == nil {
-		client = &http.Client{Timeout: 10 * time.Second}
-	}
+	client = cloneNoRedirectClient(client, 10*time.Second)
 	var priv *ecdsa.PrivateKey
 	if strings.TrimSpace(privateKeyFile) != "" {
 		raw, err := os.ReadFile(privateKeyFile)
@@ -674,6 +746,9 @@ func NewWebPushSink(publicKey, privateKeyFile, subject string, clock config.Cloc
 			priv = ec
 		} else {
 			return nil, fmt.Errorf("notify: parse webpush private key %s: %w", privateKeyFile, errors.Join(eerr, perr))
+		}
+		if priv.Curve != elliptic.P256() {
+			return nil, fmt.Errorf("notify: webpush private key %s must use P-256 curve, got %s", privateKeyFile, priv.Curve.Params().Name)
 		}
 	}
 	return &WebPushSink{
@@ -702,13 +777,17 @@ func (s *WebPushSink) AddSubscription(sub WebPushSubscription) error {
 
 // Deliver posts the notification JSON payload to every registered Web Push endpoint.
 func (s *WebPushSink) Deliver(ctx context.Context, n Notification) error {
+	payload := json.RawMessage(n.PayloadJSON)
+	if len(bytes.TrimSpace(payload)) == 0 {
+		payload = json.RawMessage("{}")
+	}
 	return s.broadcast(ctx, map[string]any{
 		"event_dedup_key":     n.EventDedupKey,
 		"external_upsert_key": n.ExternalUpsertKey,
 		"tier":                n.Tier,
 		"session_id":          n.SessionID,
 		"resolved":            false,
-		"payload":             n.PayloadJSON,
+		"payload":             payload,
 	})
 }
 
@@ -741,7 +820,9 @@ func (s *WebPushSink) broadcast(ctx context.Context, payload map[string]any) err
 }
 
 func (s *WebPushSink) sendOne(ctx context.Context, endpoint string, body []byte) error {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(body))
+	reqCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	req, err := http.NewRequestWithContext(reqCtx, http.MethodPost, endpoint, bytes.NewReader(body))
 	if err != nil {
 		return fmt.Errorf("notify: build webpush request: %w", err)
 	}
@@ -837,7 +918,21 @@ func (s *DesktopSink) Deliver(ctx context.Context, n Notification) error {
 			body = m
 		}
 	}
-	cmd := exec.CommandContext(ctx, s.command, title, body)
+	runCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(runCtx, s.command, "--", title, body)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+		if errors.Is(err, syscall.ESRCH) {
+			return nil
+		}
+		return err
+	}
+	cmd.WaitDelay = 500 * time.Millisecond
 	if out, err := cmd.CombinedOutput(); err != nil {
 		return fmt.Errorf("notify: desktop command %q failed: %w: %s", s.command, err, strings.TrimSpace(string(out)))
 	}
