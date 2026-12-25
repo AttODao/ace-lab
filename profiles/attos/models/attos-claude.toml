@@ -1,0 +1,36 @@
+profile_id = "attos-claude"
+inherits = "claude"
+match_patterns = ["anthropic/claude-*"]
+
+[prompt_overlay]
+static_prefix_addendum = """
+Enforce strict scope lock: modify only requested files and functions; forbid unrequested refactors or extra abstractions.
+"""
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+native_shell_deny_fatal = false
+
+[context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 65
+max_active_skills = 3
+subtask_prefix_sharing = true
+
+[engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "explicit_breakpoints"
+force_tool_choice_auto = false
+disable_native_tools = false
+
+[workflow_policy]
+require_plan_above_files = 4
+max_same_error_before_replan = 3
+review_strictness = "strict"
+middleware = []

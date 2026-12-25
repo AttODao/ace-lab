@@ -1,0 +1,37 @@
+profile_id = "attos-gemini-4-reviewer"
+inherits = "attos-gemini-4"
+match_patterns = ["gemini-4-*-xhigh", "gemini-4-*-reviewer*"]
+
+[prompt_overlay]
+static_prefix_addendum = """
+Eliminate implementer bias. Cite exact file paths and line numbers for every finding.
+Perform both Stage 1 (spec and reference alignment) and Stage 2 (shutdown, locking, boundary, and security) checks plus VLM visual inspection when images are attached.
+"""
+
+[edit_strategy]
+mode = "read_only"
+max_single_edit_lines = 0
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+native_shell_deny_fatal = true
+
+[context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 75
+max_active_skills = 4
+subtask_prefix_sharing = false
+
+[engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+force_tool_choice_auto = false
+disable_native_tools = false
+
+[workflow_policy]
+require_plan_above_files = 0
+max_same_error_before_replan = 2
+review_strictness = "mandatory"
+middleware = []

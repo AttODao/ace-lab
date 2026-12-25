@@ -24,6 +24,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
 )
@@ -1470,5 +1471,202 @@ pinned_rank = 3
 	}
 	if got := fmt.Sprintf("%s,%s", boot2.Projects[0].Monogram, boot2.Projects[1].Monogram); got != "ALP,BET" {
 		t.Fatalf("phase2 projects = %s, want ALP,BET", got)
+	}
+}
+
+func copyDirRecursive(t *testing.T, src, dst string) {
+	t.Helper()
+	entries, err := os.ReadDir(src)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", src, err)
+	}
+	if err := os.MkdirAll(dst, 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", dst, err)
+	}
+	for _, ent := range entries {
+		srcPath := filepath.Join(src, ent.Name())
+		dstPath := filepath.Join(dst, ent.Name())
+		if ent.IsDir() {
+			copyDirRecursive(t, srcPath, dstPath)
+			continue
+		}
+		data, rerr := os.ReadFile(srcPath)
+		if rerr != nil {
+			t.Fatalf("read %s: %v", srcPath, rerr)
+		}
+		if werr := os.WriteFile(dstPath, data, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", dstPath, werr)
+		}
+	}
+}
+
+func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "cfg")
+	dataHome := filepath.Join(tmp, "data")
+	runDir := filepath.Join(tmp, "run")
+	for _, d := range []string{homeDir, cfgHome, dataHome, runDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	binPath := filepath.Join(tmp, "ace-lab")
+	build := exec.Command("go", "build", "-o", binPath, ".")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build cmd/ace-lab: %v\n%s", err, string(out))
+	}
+
+	env := append(os.Environ(),
+		"HOME="+homeDir,
+		"XDG_CONFIG_HOME="+cfgHome,
+		"XDG_DATA_HOME="+dataHome,
+		"XDG_RUNTIME_DIR="+runDir,
+	)
+	runCheck := func(args ...string) (string, string, int) {
+		t.Helper()
+		cmd := exec.Command(binPath, append([]string{"check-config"}, args...)...)
+		cmd.Env = env
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		err := cmd.Run()
+		code := 0
+		if err != nil {
+			if ee, ok := err.(*exec.ExitError); ok {
+				code = ee.ExitCode()
+			} else {
+				t.Fatalf("exec check-config %v: %v", args, err)
+			}
+		}
+		return stdout.String(), stderr.String(), code
+	}
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", ".."))
+	if err != nil {
+		t.Fatalf("abs repoRoot: %v", err)
+	}
+	examplesDir := filepath.Join(repoRoot, "examples")
+	examplesModelsDir := filepath.Join(examplesDir, "models")
+	attosDir := filepath.Join(repoRoot, "profiles", "attos")
+	invalidDir := filepath.Join(repoRoot, "tests", "config-invalid")
+
+	// 1. Valid examples/.
+	out, errout, code := runCheck("--config-dir", examplesDir)
+	if code != 0 || !strings.Contains(out, "OK:") {
+		t.Fatalf("check-config examples exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+
+	// 2. Valid profiles/attos/ inheriting from examples/models/.
+	out, errout, code = runCheck("--config-dir", attosDir, "--base-models-dir", examplesModelsDir)
+	if code != 0 || !strings.Contains(out, "OK:") {
+		t.Fatalf("check-config profiles/attos exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+
+	// Verify OWNER_PROFILE.md token budget and absence of stale terms directly.
+	ownerPath := filepath.Join(attosDir, "OWNER_PROFILE.md")
+	ownerBytes, err := os.ReadFile(ownerPath)
+	if err != nil {
+		t.Fatalf("read OWNER_PROFILE.md: %v", err)
+	}
+	ownerText := string(ownerBytes)
+	if tok := knowledge.EstimateTokens(ownerText); tok > knowledge.MaxOwnerProfileTokens {
+		t.Fatalf("profiles/attos/OWNER_PROFILE.md estimated %d tokens > %d", tok, knowledge.MaxOwnerProfileTokens)
+	}
+	lowerOwner := strings.ToLower(ownerText)
+	for _, banned := range []string{"kanban", "hermes-flow", "/var/lib/hermes"} {
+		if strings.Contains(lowerOwner, banned) {
+			t.Fatalf("profiles/attos/OWNER_PROFILE.md contains stale term %q", banned)
+		}
+	}
+	report, err := knowledge.LintKnowledgeDir(attosDir, knowledge.LinterOptions{
+		StaleTerms: []string{"kanban", "hermes-flow", "/var/lib/hermes"},
+	})
+	if err != nil || report.Err() != nil {
+		t.Fatalf("LintKnowledgeDir(profiles/attos) failed: err=%v report=%v", err, report.Err())
+	}
+
+	// 3. Every fixture in tests/config-invalid/* must exit 1 with diagnostic on stderr.
+	entries, err := os.ReadDir(invalidDir)
+	if err != nil {
+		t.Fatalf("readdir %s: %v", invalidDir, err)
+	}
+	if len(entries) == 0 {
+		t.Fatal("expected at least 1 fixture in tests/config-invalid")
+	}
+	wantDiag := map[string]string{
+		"unknown-key-config.toml":       "unknown_top_level_key",
+		"hard-banned-probe-config.toml": "bash",
+		"reserved-monogram-config.toml": "GN",
+		"disallowed-model-routing.toml": "restricted-v1",
+		"cycle-model.toml":              "cycle",
+		"invalid-enum-model.toml":       "regex",
+		"depth3-model":                  "depth",
+		"invalid-viewport-project.toml": "1280x0",
+	}
+	for _, ent := range entries {
+		name := ent.Name()
+		fixturePath := filepath.Join(invalidDir, name)
+		work := filepath.Join(tmp, "bad-"+name)
+		copyDirRecursive(t, examplesDir, work)
+
+		var args []string
+		switch {
+		case strings.HasSuffix(name, "-config.toml"):
+			b, rerr := os.ReadFile(fixturePath)
+			if rerr != nil {
+				t.Fatalf("read %s: %v", fixturePath, rerr)
+			}
+			if werr := os.WriteFile(filepath.Join(work, "config.toml"), b, 0o600); werr != nil {
+				t.Fatalf("overwrite config.toml: %v", werr)
+			}
+			args = []string{"--config-dir", work}
+		case strings.HasSuffix(name, "-routing.toml"):
+			b, rerr := os.ReadFile(fixturePath)
+			if rerr != nil {
+				t.Fatalf("read %s: %v", fixturePath, rerr)
+			}
+			if werr := os.WriteFile(filepath.Join(work, "routing.toml"), b, 0o600); werr != nil {
+				t.Fatalf("overwrite routing.toml: %v", werr)
+			}
+			args = []string{"--config-dir", work}
+		case strings.HasSuffix(name, "-project.toml"):
+			args = []string{"--config-dir", examplesDir, "--project-toml", fixturePath}
+		case strings.HasSuffix(name, "-model.toml"):
+			b, rerr := os.ReadFile(fixturePath)
+			if rerr != nil {
+				t.Fatalf("read %s: %v", fixturePath, rerr)
+			}
+			if werr := os.WriteFile(filepath.Join(work, "models", name), b, 0o600); werr != nil {
+				t.Fatalf("copy model fixture: %v", werr)
+			}
+			args = []string{"--config-dir", work}
+		case ent.IsDir() && name == "depth3-model":
+			subEnts, rerr := os.ReadDir(fixturePath)
+			if rerr != nil {
+				t.Fatalf("readdir %s: %v", fixturePath, rerr)
+			}
+			for _, se := range subEnts {
+				b, brerr := os.ReadFile(filepath.Join(fixturePath, se.Name()))
+				if brerr != nil {
+					t.Fatalf("read %s: %v", se.Name(), brerr)
+				}
+				if werr := os.WriteFile(filepath.Join(work, "models", se.Name()), b, 0o600); werr != nil {
+					t.Fatalf("copy depth3 fixture %s: %v", se.Name(), werr)
+				}
+			}
+			args = []string{"--config-dir", work}
+		default:
+			t.Fatalf("unhandled invalid fixture %s", name)
+		}
+
+		_, errout, code = runCheck(args...)
+		if code != 1 {
+			t.Fatalf("fixture %s exit=%d want 1 stderr=%s", name, code, errout)
+		}
+		if needle, ok := wantDiag[name]; ok && !strings.Contains(errout, needle) {
+			t.Fatalf("fixture %s stderr %q missing expected %q", name, errout, needle)
+		}
 	}
 }

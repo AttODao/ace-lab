@@ -1,0 +1,37 @@
+profile_id = "attos-gemini-4-fast"
+inherits = "attos-gemini-4"
+match_patterns = ["gemini-helium-*", "*fast*"]
+
+[prompt_overlay]
+static_prefix_addendum = """
+Focus on structured extraction and concise JSON summarization. Avoid speculative commentary.
+"""
+dynamic_tail_reanchor = ""
+
+[edit_strategy]
+mode = "acp_native"
+max_single_edit_lines = 80
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "minimal"
+tool_output_max_lines = 80
+native_shell_deny_fatal = true
+
+[context_policy]
+prune_after_turns = 3
+handoff_threshold_pct = 60
+max_active_skills = 1
+subtask_prefix_sharing = false
+
+[engine_passthrough]
+reasoning_trace_mode = "none"
+cache_hint_mode = "implicit_prefix"
+force_tool_choice_auto = false
+disable_native_tools = false
+
+[workflow_policy]
+require_plan_above_files = 10
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = []

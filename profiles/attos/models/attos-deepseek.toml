@@ -1,0 +1,36 @@
+profile_id = "attos-deepseek"
+inherits = "deepseek"
+match_patterns = ["deepseek/*"]
+
+[prompt_overlay]
+static_prefix_addendum = """
+Never retry the same failing command with the same hypothesis; state a new root-cause hypothesis before re-running.
+"""
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+native_shell_deny_fatal = false
+
+[context_policy]
+prune_after_turns = 5
+handoff_threshold_pct = 70
+max_active_skills = 3
+subtask_prefix_sharing = true
+
+[engine_passthrough]
+reasoning_trace_mode = "purge_on_user_turn"
+cache_hint_mode = "implicit_prefix"
+force_tool_choice_auto = true
+disable_native_tools = false
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "strict"
+middleware = []

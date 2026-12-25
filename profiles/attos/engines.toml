@@ -1,0 +1,25 @@
+[engines.agy-acp]
+command = "agy"
+args = ["acp"]
+unlimited_quota = false
+request_permission = true
+native_shell_deny_fatal = true
+supports_mid_turn_steer = true
+supports_session_load = true
+supports_session_fork = true
+supports_system_prompt_append = true
+supports_pre_tool_use_hook = true
+supports_native_tool_disable = false
+
+[engines.opencode-acp]
+command = "opencode"
+args = ["acp"]
+unlimited_quota = false
+request_permission = true
+native_shell_deny_fatal = false
+supports_mid_turn_steer = false
+supports_session_load = false
+supports_session_fork = false
+supports_system_prompt_append = false
+supports_pre_tool_use_hook = false
+supports_native_tool_disable = true

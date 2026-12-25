@@ -32,6 +32,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
+	"github.com/AttODao/ace-lab/internal/migrate"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/quota"
@@ -1514,32 +1515,14 @@ func ctlMCPStdio(args []string, stdin io.Reader, stdout io.Writer) error {
 
 func cmdMigrate(args []string, stdout, stderr io.Writer) error {
 	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
-		if _, err := fmt.Fprintln(stdout, "Usage: ace-migrate import-hermes [flags]  (full importer wired in Wave 6)"); err != nil {
+		if _, err := fmt.Fprintln(stdout, "Usage: ace-migrate import-hermes [flags]"); err != nil {
 			return err
 		}
 		return nil
 	}
 	switch args[0] {
 	case "import-hermes":
-		fs := flag.NewFlagSet("import-hermes", flag.ContinueOnError)
-		fs.SetOutput(stderr)
-		showHelp := fs.Bool("help", false, "show import-hermes help")
-		if err := fs.Parse(args[1:]); err != nil {
-			if errors.Is(err, flag.ErrHelp) {
-				if _, werr := fmt.Fprintln(stdout, "Usage: ace-migrate import-hermes --out-data-dir <dir> (full importer wired in Wave 6)"); werr != nil {
-					return werr
-				}
-				return nil
-			}
-			return err
-		}
-		if *showHelp {
-			if _, werr := fmt.Fprintln(stdout, "Usage: ace-migrate import-hermes --out-data-dir <dir> (full importer wired in Wave 6)"); werr != nil {
-				return werr
-			}
-			return nil
-		}
-		return errors.New("import-hermes execution engine is wired in Wave 6")
+		return migrate.RunCLI(args[1:], stdout, stderr)
 	default:
 		return fmt.Errorf("unknown migrate subcommand %q", args[0])
 	}

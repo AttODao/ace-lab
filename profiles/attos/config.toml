@@ -1,0 +1,191 @@
+listen_addr = "127.0.0.1:8790"
+compat_status_listen = "127.0.0.1:9119"
+data_dir = "/var/lib/ace-lab"
+archive_db_path = "/var/lib/ace-lab/db/hermes-archive.db"
+knowledge_dir = "/var/lib/ace-lab/knowledge"
+vendor_skills_dir = "/var/lib/ace-lab/knowledge/vendor-skills"
+runtime_dir = "/run/ace-lab"
+max_warm_workers = 3
+idle_ttl_sec = 600
+grace_seconds = 30
+stale_terms = ["kanban", "hermes-flow", "/var/lib/hermes"]
+grandfathered_skills = []
+
+[approvals]
+deny = ["~/.ssh/**", "/run/secrets/**", "**/*.age", "**/*keystore*"]
+readonly_store_paths = ["/nix/store"]
+
+[execution]
+light_concurrency = 4
+heavy_concurrency = 1
+queue_wait_timeout_s = 60
+sync_exec_timeout_s = 180
+activity_timeout_s = 180
+offload_broker_url = "http://10.88.0.1:8781"
+offload_command = "offload run"
+offload_lease_ttl_s = 120
+offload_wol_grace_s = 600
+
+[quota]
+mode = "command"
+min_remaining_ratio = 0.05
+warn_remaining_ratio = 0.30
+daily_token_limit = 0
+monthly_token_limit = 0
+daily_cost_usd_limit = 0.0
+monthly_cost_usd_limit = 0.0
+circuit_breaker_429_s = 120
+probe_command = ["agy", "usage", "--json"]
+probe_timeout_s = 10
+probe_cache_ttl_s = 30
+
+[quota.group_map]
+"Gemini Models" = "agy:gemini"
+"Claude and GPT models" = "agy:claude"
+
+[quota.bucket_model_globs]
+"agy:gemini" = ["*gemini*"]
+"agy:claude" = ["*claude*", "*gpt*"]
+
+[ship]
+policy = "auto_merge"
+self_host_handoff_projects = ["ace-lab"]
+checkpoint_max_turns = 20
+checkpoint_retention_days = 7
+
+[notifications]
+desktop_enabled = false
+desktop_command = "notify-send"
+
+[[middleware]]
+id = "plamo-bridge"
+kind = "http_json"
+endpoint = "http://10.250.0.1:11434"
+stage = "both"
+timeout_s = 15
+fail_open = true
+
+[[projects]]
+id = "pale-flint"
+monogram = "PF"
+category_glyph = "app"
+display_name = "pale-flint"
+root_path = "/var/lib/ace-lab/workspace/repos/pale-flint"
+capability_tags = ["qml", "wayland", "ui"]
+accent_token = "aqua"
+pinned_rank = 1
+
+[[projects]]
+id = "hypermonitor"
+monogram = "HM"
+category_glyph = "app"
+display_name = "HyperMonitor"
+root_path = "/var/lib/ace-lab/workspace/repos/HyperMonitor"
+capability_tags = ["android", "web", "ui"]
+accent_token = "yellow"
+pinned_rank = 2
+
+[[projects]]
+id = "dotfiles"
+monogram = "DF"
+category_glyph = "os"
+display_name = "dotfiles"
+root_path = "/var/lib/ace-lab/workspace/repos/dotfiles"
+capability_tags = ["nix", "nixos"]
+accent_token = "blue"
+pinned_rank = 3
+
+[[projects]]
+id = "attopad"
+monogram = "AP"
+category_glyph = "hw"
+display_name = "attopad"
+root_path = "/var/lib/ace-lab/workspace/repos/attopad"
+capability_tags = ["nix", "aarch64", "hw"]
+accent_token = "orange"
+pinned_rank = 4
+
+[[projects]]
+id = "mob-life"
+monogram = "ML"
+category_glyph = "game"
+display_name = "mob_life"
+root_path = "/var/lib/ace-lab/workspace/repos/mob_life"
+capability_tags = ["java", "gradle", "3d"]
+accent_token = "green"
+pinned_rank = 5
+
+[[projects]]
+id = "attos-hoyo-dashboard"
+monogram = "AD"
+category_glyph = "app"
+display_name = "AttOsHoYoDashboard"
+root_path = "/var/lib/ace-lab/workspace/repos/AttOsHoYoDashboard"
+capability_tags = ["web", "ui"]
+accent_token = "purple"
+pinned_rank = 6
+
+[[projects]]
+id = "attotube"
+monogram = "AT"
+category_glyph = "app"
+display_name = "AttOTube"
+root_path = "/var/lib/ace-lab/workspace/repos/AttOTube"
+capability_tags = ["app", "media"]
+accent_token = "red"
+pinned_rank = 7
+
+[[projects]]
+id = "ace-lab"
+monogram = "AL"
+category_glyph = "app"
+display_name = "ace-lab"
+root_path = "/var/lib/ace-lab/workspace/repos/ace-lab"
+capability_tags = ["go", "orchestrator", "ui"]
+accent_token = "aqua"
+pinned_rank = 8
+
+[[projects]]
+id = "math-sheet"
+monogram = "MA"
+category_glyph = "personal"
+display_name = "math-sheet"
+root_path = "/var/lib/ace-lab/workspace/repos/math-sheet"
+capability_tags = ["pdf", "math"]
+accent_token = "neutral"
+
+[[projects]]
+id = "electone"
+monogram = "EL"
+category_glyph = "personal"
+display_name = "electone"
+root_path = "/var/lib/ace-lab/workspace/repos/electone"
+capability_tags = ["pdf", "music"]
+accent_token = "neutral"
+
+[[projects]]
+id = "attos-deck"
+monogram = "DK"
+category_glyph = "hw"
+display_name = "attos-deck"
+root_path = "/var/lib/ace-lab/workspace/repos/attos-deck"
+capability_tags = ["hw", "ui"]
+accent_token = "neutral"
+
+[[projects]]
+id = "scaelett-driver"
+monogram = "SD"
+category_glyph = "hw"
+display_name = "scaelett-driver"
+root_path = "/var/lib/ace-lab/workspace/repos/scaelett-driver"
+capability_tags = ["rust", "hw", "audio"]
+accent_token = "neutral"
+
+[[projects]]
+id = "futaba"
+monogram = "FT"
+category_glyph = "app"
+display_name = "futaba"
+root_path = "/var/lib/ace-lab/workspace/repos/futaba"
+capability_tags = ["wayland", "osk"]
+accent_token = "neutral"
