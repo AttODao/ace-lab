@@ -1,0 +1,476 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+)
+
+var pluginIDRE = regexp.MustCompile(`^[a-z0-9][a-z0-9._-]*$`)
+
+type rawPluginNotificationsSpec struct {
+	Webhooks []rawWebhookSinkConfig `toml:"webhooks"`
+}
+
+type rawPluginManifest struct {
+	ID                string                     `toml:"id"`
+	Version           string                     `toml:"version"`
+	Enabled           *bool                      `toml:"enabled"`
+	Description       string                     `toml:"description"`
+	Engines           map[string]EngineSpec      `toml:"engines"`
+	OptionalProfiles  map[string]RoleBinding     `toml:"optional_profiles"`
+	Middleware        []rawMiddlewareSpec        `toml:"middleware"`
+	Notifications     rawPluginNotificationsSpec `toml:"notifications"`
+	ScheduledJobs     []ScheduledJobConfig       `toml:"scheduled_jobs"`
+	ExecutionOverride *PluginExecutionOverride   `toml:"execution_override"`
+	ShipOverride      *PluginShipOverride        `toml:"ship_override"`
+	ServerOverride    *PluginServerOverride      `toml:"server_override"`
+}
+
+func (r *rawPluginManifest) toPluginManifest() PluginManifest {
+	webhooks := make([]WebhookSinkConfig, len(r.Notifications.Webhooks))
+	for i, w := range r.Notifications.Webhooks {
+		webhooks[i] = WebhookSinkConfig{
+			Name:           w.Name,
+			URL:            w.URL,
+			HMACSecretFile: w.HMACSecretFile,
+			UpsertCapable:  boolOr(w.UpsertCapable, true),
+			TimeoutS:       intOr(w.TimeoutS, 10),
+		}
+	}
+
+	middlewares := make([]MiddlewareSpec, len(r.Middleware))
+	for i, m := range r.Middleware {
+		stage := m.Stage
+		if stage == "" {
+			stage = "both"
+		}
+		middlewares[i] = MiddlewareSpec{
+			ID:       m.ID,
+			Kind:     m.Kind,
+			Endpoint: m.Endpoint,
+			Command:  append([]string(nil), m.Command...),
+			Stage:    stage,
+			TimeoutS: intOr(m.TimeoutS, 15),
+			FailOpen: boolOr(m.FailOpen, true),
+		}
+	}
+
+	return PluginManifest{
+		ID:                r.ID,
+		Version:           r.Version,
+		Enabled:           r.Enabled,
+		Description:       r.Description,
+		Engines:           r.Engines,
+		OptionalProfiles:  r.OptionalProfiles,
+		Middleware:        middlewares,
+		Notifications:     PluginNotificationsSpec{Webhooks: webhooks},
+		ScheduledJobs:     append([]ScheduledJobConfig(nil), r.ScheduledJobs...),
+		ExecutionOverride: r.ExecutionOverride,
+		ShipOverride:      r.ShipOverride,
+		ServerOverride:    r.ServerOverride,
+	}
+}
+
+// LoadPluginManifest decodes <pluginDir>/plugin.toml strictly and expands ${PLUGIN_DIR} placeholders.
+func LoadPluginManifest(pluginDir string) (PluginManifest, error) {
+	canonDir, err := canonicalPluginDir(pluginDir)
+	if err != nil {
+		return PluginManifest{}, err
+	}
+	manifestPath := filepath.Join(canonDir, "plugin.toml")
+	var raw rawPluginManifest
+	if _, err := DecodeStrictTOML(manifestPath, &raw); err != nil {
+		return PluginManifest{}, err
+	}
+	m := raw.toPluginManifest()
+	if !pluginIDRE.MatchString(m.ID) {
+		return PluginManifest{}, fmt.Errorf("%s: %w: plugin id %q must match ^[a-z0-9][a-z0-9._-]*$", manifestPath, ErrInvalidConfig, m.ID)
+	}
+	expandPluginManifest(&m, canonDir)
+	return m, nil
+}
+
+func canonicalPluginDir(dir string) (string, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("%w: resolve plugin dir %q: %v", ErrInvalidConfig, dir, err)
+	}
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		return resolved, nil
+	}
+	return abs, nil
+}
+
+func expandPluginDirStr(s, pluginDir string) string {
+	return strings.ReplaceAll(s, "${PLUGIN_DIR}", pluginDir)
+}
+
+func expandPluginDirSlice(in []string, pluginDir string) []string {
+	if len(in) == 0 {
+		return in
+	}
+	out := make([]string, len(in))
+	for i, s := range in {
+		out[i] = expandPluginDirStr(s, pluginDir)
+	}
+	return out
+}
+
+func expandPluginManifest(m *PluginManifest, pluginDir string) {
+	for id, spec := range m.Engines {
+		spec.Command = expandPluginDirStr(spec.Command, pluginDir)
+		spec.Args = expandPluginDirSlice(spec.Args, pluginDir)
+		spec.PreTurnCommand = expandPluginDirSlice(spec.PreTurnCommand, pluginDir)
+		spec.HealthCommand = expandPluginDirSlice(spec.HealthCommand, pluginDir)
+		spec.PassthroughConfigPath = expandPluginDirStr(spec.PassthroughConfigPath, pluginDir)
+		if len(spec.Env) > 0 {
+			envCopy := make(map[string]string, len(spec.Env))
+			for k, v := range spec.Env {
+				envCopy[k] = expandPluginDirStr(v, pluginDir)
+			}
+			spec.Env = envCopy
+		}
+		m.Engines[id] = normalizeEngineSpec(spec)
+	}
+	for i := range m.Middleware {
+		m.Middleware[i].Command = expandPluginDirSlice(m.Middleware[i].Command, pluginDir)
+	}
+	for i := range m.ScheduledJobs {
+		m.ScheduledJobs[i].Command = expandPluginDirSlice(m.ScheduledJobs[i].Command, pluginDir)
+	}
+	if m.ShipOverride != nil {
+		if m.ShipOverride.PRCommand != nil {
+			expanded := expandPluginDirSlice(*m.ShipOverride.PRCommand, pluginDir)
+			m.ShipOverride.PRCommand = &expanded
+		}
+		if m.ShipOverride.MergeCommand != nil {
+			expanded := expandPluginDirSlice(*m.ShipOverride.MergeCommand, pluginDir)
+			m.ShipOverride.MergeCommand = &expanded
+		}
+		if m.ShipOverride.PostShipHook != nil {
+			expanded := expandPluginDirSlice(*m.ShipOverride.PostShipHook, pluginDir)
+			m.ShipOverride.PostShipHook = &expanded
+		}
+	}
+}
+
+type pluginSource struct {
+	path     string
+	optional bool
+}
+
+func discoverPluginDirs(configDir string, cfgDirs []string, extraDirs []string) ([]string, error) {
+	var sources []pluginSource
+
+	autoDir := filepath.Join(configDir, "plugins")
+	if info, err := os.Stat(autoDir); err == nil {
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: auto plugin path %s is not a directory", ErrInvalidConfig, autoDir)
+		}
+		sources = append(sources, pluginSource{path: autoDir, optional: true})
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: stat auto plugin dir %s: %v", ErrInvalidConfig, autoDir, err)
+	}
+
+	for _, p := range cfgDirs {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%w: empty entry in plugins_dirs", ErrInvalidConfig)
+		}
+		resolved := trimmed
+		if !filepath.IsAbs(resolved) {
+			resolved = filepath.Join(configDir, resolved)
+		}
+		sources = append(sources, pluginSource{path: resolved, optional: false})
+	}
+
+	for _, p := range extraDirs {
+		trimmed := strings.TrimSpace(p)
+		if trimmed == "" {
+			return nil, fmt.Errorf("%w: empty --plugin-dir path", ErrInvalidConfig)
+		}
+		sources = append(sources, pluginSource{path: trimmed, optional: false})
+	}
+
+	seenPluginDirs := make(map[string]bool)
+	var discovered []string
+
+	for _, src := range sources {
+		info, err := os.Stat(src.path)
+		if err != nil {
+			return nil, fmt.Errorf("%w: plugin dir %s: %v", ErrInvalidConfig, src.path, err)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: plugin path %s is not a directory", ErrInvalidConfig, src.path)
+		}
+		canonSrc, err := canonicalPluginDir(src.path)
+		if err != nil {
+			return nil, err
+		}
+
+		directManifest := filepath.Join(canonSrc, "plugin.toml")
+		if minfo, merr := os.Stat(directManifest); merr == nil && !minfo.IsDir() {
+			if !seenPluginDirs[canonSrc] {
+				seenPluginDirs[canonSrc] = true
+				discovered = append(discovered, canonSrc)
+			}
+			continue
+		}
+
+		entries, err := os.ReadDir(canonSrc)
+		if err != nil {
+			return nil, fmt.Errorf("%w: read plugin dir %s: %v", ErrInvalidConfig, canonSrc, err)
+		}
+		var childNames []string
+		for _, ent := range entries {
+			name := ent.Name()
+			if strings.HasPrefix(name, ".") {
+				continue
+			}
+			childNames = append(childNames, name)
+		}
+		sort.Strings(childNames)
+
+		foundInSource := 0
+		for _, name := range childNames {
+			childPath := filepath.Join(canonSrc, name)
+			cinfo, cerr := os.Stat(childPath)
+			if cerr != nil || !cinfo.IsDir() {
+				continue
+			}
+			mpath := filepath.Join(childPath, "plugin.toml")
+			if minfo, merr := os.Stat(mpath); merr != nil || minfo.IsDir() {
+				continue
+			}
+			canonChild, cerr := canonicalPluginDir(childPath)
+			if cerr != nil {
+				return nil, cerr
+			}
+			foundInSource++
+			if !seenPluginDirs[canonChild] {
+				seenPluginDirs[canonChild] = true
+				discovered = append(discovered, canonChild)
+			}
+		}
+		if !src.optional && foundInSource == 0 {
+			return nil, fmt.Errorf("%w: plugin dir %s contains no plugin.toml or child plugins", ErrInvalidConfig, src.path)
+		}
+	}
+	return discovered, nil
+}
+
+func loadAndMergePlugins(
+	configDir string,
+	daemon *DaemonConfig,
+	engines *EnginesConfig,
+	routing *RoutingConfig,
+	rawProfiles *[]RawModelBehaviorProfile,
+	extraPluginDirs []string,
+) ([]LoadedPlugin, error) {
+	pluginDirs, err := discoverPluginDirs(configDir, daemon.PluginsDirs, extraPluginDirs)
+	if err != nil {
+		return nil, err
+	}
+	if len(pluginDirs) == 0 {
+		return nil, nil
+	}
+
+	if engines.Engines == nil {
+		engines.Engines = make(map[string]EngineSpec)
+	}
+	if routing.OptionalProfiles == nil {
+		routing.OptionalProfiles = make(map[string]RoleBinding)
+	}
+
+	seenPluginIDs := make(map[string]string, len(pluginDirs))
+	mwIDs := make(map[string]bool, len(daemon.Middleware))
+	for _, mw := range daemon.Middleware {
+		mwIDs[mw.ID] = true
+	}
+	whNames := make(map[string]bool, len(daemon.Notifications.Webhooks))
+	for _, wh := range daemon.Notifications.Webhooks {
+		whNames[wh.Name] = true
+	}
+	jobIDs := make(map[string]bool, len(daemon.ScheduledJobs))
+	for _, j := range daemon.ScheduledJobs {
+		jobIDs[j.ID] = true
+	}
+	overrideOwner := make(map[string]string)
+
+	claimOverride := func(field, pluginID string) error {
+		if prev, exists := overrideOwner[field]; exists {
+			return fmt.Errorf("%w: override conflict on %s between plugins %q and %q", ErrInvalidConfig, field, prev, pluginID)
+		}
+		overrideOwner[field] = pluginID
+		return nil
+	}
+
+	loaded := make([]LoadedPlugin, 0, len(pluginDirs))
+	for _, pdir := range pluginDirs {
+		m, err := LoadPluginManifest(pdir)
+		if err != nil {
+			return nil, err
+		}
+		if prevDir, dup := seenPluginIDs[m.ID]; dup {
+			return nil, fmt.Errorf("%w: duplicate plugin id %q (%s and %s)", ErrInvalidConfig, m.ID, prevDir, pdir)
+		}
+		seenPluginIDs[m.ID] = pdir
+
+		enabled := m.Enabled == nil || *m.Enabled
+		loaded = append(loaded, LoadedPlugin{
+			ID:          m.ID,
+			Version:     m.Version,
+			Dir:         pdir,
+			Enabled:     enabled,
+			Description: m.Description,
+		})
+		if !enabled {
+			continue
+		}
+
+		// Merge engines (deterministic key order).
+		engKeys := make([]string, 0, len(m.Engines))
+		for k := range m.Engines {
+			engKeys = append(engKeys, k)
+		}
+		sort.Strings(engKeys)
+		for _, k := range engKeys {
+			if _, exists := engines.Engines[k]; exists {
+				return nil, fmt.Errorf("%w: plugin %q defines duplicate engine %q", ErrInvalidConfig, m.ID, k)
+			}
+			engines.Engines[k] = m.Engines[k]
+		}
+
+		// Merge optional_profiles (deterministic key order).
+		optKeys := make([]string, 0, len(m.OptionalProfiles))
+		for k := range m.OptionalProfiles {
+			optKeys = append(optKeys, k)
+		}
+		sort.Strings(optKeys)
+		for _, k := range optKeys {
+			if _, exists := routing.OptionalProfiles[k]; exists {
+				return nil, fmt.Errorf("%w: plugin %q defines duplicate optional_profile %q", ErrInvalidConfig, m.ID, k)
+			}
+			routing.OptionalProfiles[k] = m.OptionalProfiles[k]
+		}
+
+		// Merge middleware.
+		for _, mw := range m.Middleware {
+			if mwIDs[mw.ID] {
+				return nil, fmt.Errorf("%w: plugin %q defines duplicate middleware id %q", ErrInvalidConfig, m.ID, mw.ID)
+			}
+			mwIDs[mw.ID] = true
+			daemon.Middleware = append(daemon.Middleware, mw)
+		}
+
+		// Merge notification webhooks.
+		for _, wh := range m.Notifications.Webhooks {
+			if whNames[wh.Name] {
+				return nil, fmt.Errorf("%w: plugin %q defines duplicate webhook name %q", ErrInvalidConfig, m.ID, wh.Name)
+			}
+			whNames[wh.Name] = true
+			daemon.Notifications.Webhooks = append(daemon.Notifications.Webhooks, wh)
+		}
+
+		// Merge scheduled jobs.
+		for _, j := range m.ScheduledJobs {
+			if jobIDs[j.ID] {
+				return nil, fmt.Errorf("%w: plugin %q defines duplicate scheduled_job id %q", ErrInvalidConfig, m.ID, j.ID)
+			}
+			jobIDs[j.ID] = true
+			daemon.ScheduledJobs = append(daemon.ScheduledJobs, j)
+		}
+
+		// Merge <pluginDir>/models/*.toml if present.
+		modelsDir := filepath.Join(pdir, "models")
+		if minfo, merr := os.Stat(modelsDir); merr == nil {
+			if !minfo.IsDir() {
+				return nil, fmt.Errorf("%w: plugin %q models path %s is not a directory", ErrInvalidConfig, m.ID, modelsDir)
+			}
+			pModels, lerr := loadRawProfilesFromDir(modelsDir)
+			if lerr != nil {
+				return nil, lerr
+			}
+			*rawProfiles = append(*rawProfiles, pModels...)
+		} else if !errors.Is(merr, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: plugin %q stat models dir: %v", ErrInvalidConfig, m.ID, merr)
+		}
+
+		// Merge overrides with strict cross-plugin conflict detection.
+		if ov := m.ExecutionOverride; ov != nil {
+			if ov.OffloadBrokerURL != nil {
+				if err := claimOverride("execution_override.offload_broker_url", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.Execution.OffloadBrokerURL = *ov.OffloadBrokerURL
+			}
+			if ov.OffloadCommand != nil {
+				if err := claimOverride("execution_override.offload_command", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.Execution.OffloadCommand = *ov.OffloadCommand
+			}
+			if ov.OffloadLeaseTTLSec != nil {
+				if err := claimOverride("execution_override.offload_lease_ttl_s", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.Execution.OffloadLeaseTTLSec = *ov.OffloadLeaseTTLSec
+			}
+			if ov.OffloadWoLGraceSec != nil {
+				if err := claimOverride("execution_override.offload_wol_grace_s", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.Execution.OffloadWoLGraceSec = *ov.OffloadWoLGraceSec
+			}
+		}
+
+		if ov := m.ShipOverride; ov != nil {
+			if ov.Policy != nil {
+				if err := claimOverride("ship_override.policy", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.Ship.Policy = *ov.Policy
+			}
+			if ov.PRCommand != nil {
+				if err := claimOverride("ship_override.pr_command", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.Ship.PRCommand = append([]string(nil), (*ov.PRCommand)...)
+			}
+			if ov.MergeCommand != nil {
+				if err := claimOverride("ship_override.merge_command", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.Ship.MergeCommand = append([]string(nil), (*ov.MergeCommand)...)
+			}
+			if ov.PostShipHook != nil {
+				if err := claimOverride("ship_override.post_ship_hook", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.Ship.PostShipHook = append([]string(nil), (*ov.PostShipHook)...)
+			}
+		}
+
+		if ov := m.ServerOverride; ov != nil {
+			if ov.CompatStatusListen != nil {
+				if err := claimOverride("server_override.compat_status_listen", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.CompatStatusListen = *ov.CompatStatusListen
+			}
+			if ov.ForgejoWebhookSecretFile != nil {
+				if err := claimOverride("server_override.forgejo_webhook_secret_file", m.ID); err != nil {
+					return nil, err
+				}
+				daemon.ForgejoWebhookSecretFile = *ov.ForgejoWebhookSecretFile
+			}
+		}
+	}
+
+	return loaded, nil
+}

@@ -1,0 +1,10 @@
+id = "offload-rig"
+version = "1.0.0"
+enabled = true
+description = "Remote WoL build offload broker configuration"
+
+[execution_override]
+offload_broker_url = "http://10.88.0.1:8781"
+offload_command = "offload run"
+offload_lease_ttl_s = 120
+offload_wol_grace_s = 600

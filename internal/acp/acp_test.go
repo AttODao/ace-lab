@@ -2666,3 +2666,119 @@ func TestSessionLoadPermissionAndQuestionsRoundTrips(t *testing.T) {
 		t.Fatalf("default unattended questions = (%+v, %v)", dq, err)
 	}
 }
+
+func TestEnginePreTurnCommandFailClosedAndPGIDCleanup(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithManagerLimits(3, 60*time.Second, 180*time.Second, 200*time.Millisecond, 1800*time.Millisecond),
+	)
+	defer mgr.Shutdown(ctx)
+
+	// 1. PreTurnCommand succeeds (exit 0) and receives EngineSpec.Env -> turn runs normally.
+	envMarker := filepath.Join(base, "preturn-env.txt")
+	okSID := "s-preturn-ok"
+	seedSessionRow(t, store, okSID, worktree, time.Now().Unix())
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: okSID,
+		EngineID:  "pre-ok",
+		EngineSpec: config.EngineSpec{
+			Command:         fakeACPBinPath,
+			Env:             map[string]string{"PRETURN_TOKEN": "ready-42"},
+			PreTurnCommand:  []string{"sh", "-c", `printf "%s" "$PRETURN_TOKEN" > "$1"`, "sh", envMarker},
+			PreTurnTimeoutS: 5,
+		},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession okSID: %v", err)
+	}
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: okSID, TurnSeq: 1, UserPrompt: "hello"})
+	if err != nil {
+		t.Fatalf("RunTurn with passing PreTurnCommand failed: %v", err)
+	}
+	if res.ACPSessionID == "" || mgr.SessionNewCount() != 1 {
+		t.Fatalf("expected worker turn to execute, got res=%+v newCount=%d", res, mgr.SessionNewCount())
+	}
+	gotEnv, rerr := os.ReadFile(envMarker)
+	if rerr != nil || string(gotEnv) != "ready-42" {
+		t.Fatalf("PreTurnCommand env marker = (%q, %v), want ready-42", string(gotEnv), rerr)
+	}
+
+	// 2. PreTurnCommand fails (non-zero exit) -> fails closed BEFORE worker spawns, with output excerpt.
+	failSID := "s-preturn-fail"
+	seedSessionRow(t, store, failSID, worktree, time.Now().Unix())
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: failSID,
+		EngineID:  "pre-fail",
+		EngineSpec: config.EngineSpec{
+			Command:         fakeACPBinPath,
+			PreTurnCommand:  []string{"sh", "-c", `echo "endpoint unreachable 503" >&2; exit 23`},
+			PreTurnTimeoutS: 5,
+		},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession failSID: %v", err)
+	}
+	newBeforeFail := mgr.SessionNewCount()
+	_, err = mgr.RunTurn(ctx, TurnRequest{SessionID: failSID, TurnSeq: 1, UserPrompt: "must-not-run"})
+	if err == nil {
+		t.Fatalf("expected error from failing PreTurnCommand, got nil")
+	}
+	if !strings.Contains(err.Error(), "endpoint unreachable 503") {
+		t.Fatalf("expected output excerpt in error, got: %v", err)
+	}
+	if mgr.SessionNewCount() != newBeforeFail || mgr.WorkerPID(failSID) != 0 {
+		t.Fatalf("S9 violation: worker spawned despite PreTurnCommand failure (newCount=%d vs %d, pid=%d)",
+			mgr.SessionNewCount(), newBeforeFail, mgr.WorkerPID(failSID))
+	}
+
+	// 3. PreTurnCommand times out -> kills child + grandchild process group cleanly without orphan leak.
+	pidFile := filepath.Join(base, "grandchild.pid")
+	timeoutSID := "s-preturn-timeout"
+	seedSessionRow(t, store, timeoutSID, worktree, time.Now().Unix())
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: timeoutSID,
+		EngineID:  "pre-timeout",
+		EngineSpec: config.EngineSpec{
+			Command:         fakeACPBinPath,
+			PreTurnCommand:  []string{"sh", "-c", `sleep 60 & echo $! > "$1"; wait`, "sh", pidFile},
+			PreTurnTimeoutS: 1,
+		},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession timeoutSID: %v", err)
+	}
+	newBeforeTimeout := mgr.SessionNewCount()
+	_, err = mgr.RunTurn(ctx, TurnRequest{SessionID: timeoutSID, TurnSeq: 1, UserPrompt: "must-not-run-timeout"})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected DeadlineExceeded on PreTurnCommand timeout, got: %v", err)
+	}
+	if mgr.SessionNewCount() != newBeforeTimeout || mgr.WorkerPID(timeoutSID) != 0 {
+		t.Fatalf("S9 violation: worker spawned despite PreTurnCommand timeout (newCount=%d vs %d, pid=%d)",
+			mgr.SessionNewCount(), newBeforeTimeout, mgr.WorkerPID(timeoutSID))
+	}
+	if pidBytes, perr := os.ReadFile(pidFile); perr == nil {
+		pidStr := strings.TrimSpace(string(pidBytes))
+		if gpid, cerr := strconv.Atoi(pidStr); cerr == nil && gpid > 0 {
+			if kerr := syscall.Kill(gpid, 0); !errors.Is(kerr, syscall.ESRCH) {
+				t.Fatalf("orphan grandchild PID %d survived PreTurnCommand PGID kill (kill(0)=%v)", gpid, kerr)
+			}
+		}
+	}
+}

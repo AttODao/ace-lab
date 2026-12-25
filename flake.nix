@@ -109,6 +109,14 @@
             for p in ${self}/profiles/*; do
               if [ -d "$p" ]; then
                 ${aceLab}/bin/ace-lab check-config --config-dir "$p" --base-models-dir ${self}/examples/models
+                if [ -d "$p/ext-plugins" ]; then
+                  ${aceLab}/bin/ace-lab check-config --config-dir "$p" --base-models-dir ${self}/examples/models --plugin-dir "$p/ext-plugins"
+                  for ep in "$p/ext-plugins"/*; do
+                    if [ -f "$ep/plugin.toml" ]; then
+                      ${aceLab}/bin/ace-lab check-config --config-dir "$p" --base-models-dir ${self}/examples/models --plugin-dir "$ep"
+                    fi
+                  done
+                fi
               fi
             done
 

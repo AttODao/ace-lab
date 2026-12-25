@@ -3,35 +3,30 @@ disallow_models = ["claude-opus-*"]
 [roles.architect]
 engine = "agy-acp"
 model = "gemini-4-carbon-high"
-behavior_profile = "attos-gemini-4"
+behavior_profile = "gemini-4"
 
 [roles.implementer]
 engine = "agy-acp"
 model = "gemini-4-neon-high"
-behavior_profile = "attos-gemini-4"
+behavior_profile = "gemini-4"
 
 [roles.reviewer]
 engine = "agy-acp"
 model = "gemini-4-carbon-high"
-behavior_profile = "attos-gemini-4-reviewer"
+behavior_profile = "gemini-4-reviewer"
 vision = true
 
 [roles.fast]
 engine = "agy-acp"
 model = "gemini-helium-low"
-behavior_profile = "attos-gemini-4-fast"
+behavior_profile = "gemini-4-fast"
 
 [optional_profiles.deepseek_v4]
 engine = "opencode-acp"
 model = "deepseek/deepseek-chat"
-behavior_profile = "attos-deepseek"
+behavior_profile = "deepseek-v4"
 
 [optional_profiles.claude_sonnet]
 engine = "opencode-acp"
 model = "anthropic/claude-sonnet-4-6"
-behavior_profile = "attos-claude"
-
-[optional_profiles.strata_local]
-engine = "strata-acp"
-model = "strata/qwen3-coder-32b"
-behavior_profile = "attos-strata-local"
+behavior_profile = "claude-sonnet"

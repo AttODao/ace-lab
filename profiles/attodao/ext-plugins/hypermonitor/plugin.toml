@@ -1,0 +1,109 @@
+id = "hypermonitor"
+version = "1.0.0"
+enabled = true
+description = "HyperMonitor alert webhook bridge, :9119 compat status listener, and morning brief / host monitoring jobs"
+
+[server_override]
+compat_status_listen = "127.0.0.1:9119"
+
+[[notifications.webhooks]]
+name = "hypermonitor-bridge"
+url = "http://127.0.0.1:9120/api/v1/alerts"
+hmac_secret_file = "/run/secrets/ace-lab-hypermonitor-hmac"
+upsert_capable = true
+timeout_s = 10
+
+[[scheduled_jobs]]
+id = "morning-brief-ai"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief AI digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-tech"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief tech digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-articles"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief articles digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-nhk"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief NHK digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-games"
+kind = "agent"
+schedule = "30 6 * * *"
+trigger = "timer"
+role = "fast"
+command = ["ace-ctl", "acp-run", "--role", "fast", "--archive"]
+description = "Morning brief games digest (archived, no plamo-bridge)"
+enabled = true
+
+[[scheduled_jobs]]
+id = "morning-brief-collect"
+kind = "script"
+schedule = "30 7 * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/morning-brief-collect.py"]
+description = "Zero-token morning brief aggregation and HyperMonitor API delivery"
+enabled = true
+
+[[scheduled_jobs]]
+id = "gate-host-report"
+kind = "script"
+schedule = "*/15 * * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/host-report-problems.py"]
+description = "15-minute host health gate check"
+enabled = true
+
+[[scheduled_jobs]]
+id = "host-report-alert"
+kind = "script"
+schedule = "*/15 * * * *"
+trigger = "gate:gate-host-report"
+command = ["python3", "/var/lib/ace-lab/scripts/host-report-alert.py"]
+description = "Ingest host incidents to POST /api/v1/incidents/ingest with 4h cooldown"
+enabled = true
+
+[[scheduled_jobs]]
+id = "errors-watch"
+kind = "script"
+schedule = "*/15 * * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/errors-watch.py"]
+description = "15-minute error log fingerprint aggregation and incident ingestion"
+enabled = true
+
+[[scheduled_jobs]]
+id = "wishlist"
+kind = "script"
+schedule = "0 9 * * *"
+trigger = "timer"
+command = ["python3", "/var/lib/ace-lab/scripts/wishlist.py"]
+description = "Zero-token wishlist price drop watcher (Tier 2 alert on drop)"
+enabled = true

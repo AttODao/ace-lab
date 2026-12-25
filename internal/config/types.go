@@ -54,6 +54,7 @@ type DaemonConfig struct {
 	IdleTTLSec               int                  `toml:"idle_ttl_sec"`
 	GraceSeconds             int                  `toml:"grace_seconds"`
 	ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"`
+	PluginsDirs              []string             `toml:"plugins_dirs"`
 	StaleTerms               []string             `toml:"stale_terms"`
 	GrandfatheredSkills      []string             `toml:"grandfathered_skills"`
 	Approvals                ApprovalsConfig      `toml:"approvals"`
@@ -196,6 +197,10 @@ type EngineSpec struct {
 	SupportsPreToolUseHook     bool              `toml:"supports_pre_tool_use_hook"`
 	SupportsNativeToolDisable  bool              `toml:"supports_native_tool_disable"`
 	PassthroughConfigPath      string            `toml:"passthrough_config_path"`
+	PreTurnCommand             []string          `toml:"pre_turn_command"`
+	PreTurnTimeoutS            int               `toml:"pre_turn_timeout_s"`
+	HealthCommand              []string          `toml:"health_command"`
+	HealthTimeoutS             int               `toml:"health_timeout_s"`
 }
 
 // RoutingConfig is the root schema of routing.toml.
@@ -386,10 +391,63 @@ type PostApplyProbeSpec struct {
 	TimeoutSec    int    `toml:"timeout_sec"`
 }
 
+// LoadedPlugin records metadata about a discovered drop-in plugin.
+type LoadedPlugin struct {
+	ID          string
+	Version     string
+	Dir         string
+	Enabled     bool
+	Description string
+}
+
+// PluginNotificationsSpec declares notification sinks contributed by a plugin.
+type PluginNotificationsSpec struct {
+	Webhooks []WebhookSinkConfig `toml:"webhooks"`
+}
+
+// PluginExecutionOverride selectively overrides DaemonConfig.Execution fields from a plugin.
+type PluginExecutionOverride struct {
+	OffloadBrokerURL   *string `toml:"offload_broker_url"`
+	OffloadCommand     *string `toml:"offload_command"`
+	OffloadLeaseTTLSec *int    `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec *int    `toml:"offload_wol_grace_s"`
+}
+
+// PluginShipOverride selectively overrides DaemonConfig.Ship fields from a plugin.
+type PluginShipOverride struct {
+	Policy       *string   `toml:"policy"`
+	PRCommand    *[]string `toml:"pr_command"`
+	MergeCommand *[]string `toml:"merge_command"`
+	PostShipHook *[]string `toml:"post_ship_hook"`
+}
+
+// PluginServerOverride selectively overrides server listener/webhook fields from a plugin.
+type PluginServerOverride struct {
+	CompatStatusListen       *string `toml:"compat_status_listen"`
+	ForgejoWebhookSecretFile *string `toml:"forgejo_webhook_secret_file"`
+}
+
+// PluginManifest is the strict TOML schema of <plugin-dir>/plugin.toml.
+type PluginManifest struct {
+	ID                string                   `toml:"id"`
+	Version           string                   `toml:"version"`
+	Enabled           *bool                    `toml:"enabled"`
+	Description       string                   `toml:"description"`
+	Engines           map[string]EngineSpec    `toml:"engines"`
+	OptionalProfiles  map[string]RoleBinding   `toml:"optional_profiles"`
+	Middleware        []MiddlewareSpec         `toml:"middleware"`
+	Notifications     PluginNotificationsSpec  `toml:"notifications"`
+	ScheduledJobs     []ScheduledJobConfig     `toml:"scheduled_jobs"`
+	ExecutionOverride *PluginExecutionOverride `toml:"execution_override"`
+	ShipOverride      *PluginShipOverride      `toml:"ship_override"`
+	ServerOverride    *PluginServerOverride    `toml:"server_override"`
+}
+
 // Bundle contains a fully loaded, resolved, and cross-validated configuration set.
 type Bundle struct {
 	Daemon   DaemonConfig
 	Engines  EnginesConfig
 	Routing  RoutingConfig
 	Profiles map[string]ModelBehaviorProfile
+	Plugins  []LoadedPlugin
 }

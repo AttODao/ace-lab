@@ -9,6 +9,7 @@ let
   dataDirStr = toString cfg.dataDir;
   configDirStr = toString cfg.configDir;
   baseModelsDirStrs = map toString cfg.baseModelsDirs;
+  pluginDirStrs = map toString cfg.plugins;
   checkConfigArgs = [
     "check-config"
     "--config-dir"
@@ -17,7 +18,11 @@ let
   ++ lib.concatMap (dir: [
     "--base-models-dir"
     dir
-  ]) baseModelsDirStrs;
+  ]) baseModelsDirStrs
+  ++ lib.concatMap (dir: [
+    "--plugin-dir"
+    dir
+  ]) pluginDirStrs;
   daemonArgs = [
     "daemon"
     "--config-dir"
@@ -31,6 +36,10 @@ let
     "--base-models-dir"
     dir
   ]) baseModelsDirStrs
+  ++ lib.concatMap (dir: [
+    "--plugin-dir"
+    dir
+  ]) pluginDirStrs
   ++ lib.optionals (cfg.listenAddr != null) [
     "--listen"
     cfg.listenAddr
@@ -85,6 +94,12 @@ in
       type = lib.types.listOf lib.types.path;
       default = [ ];
       description = "Additional base models directories passed via repeatable --base-models-dir.";
+    };
+
+    plugins = lib.mkOption {
+      type = lib.types.listOf lib.types.path;
+      default = [ ];
+      description = "External drop-in plugin directories passed to ace-lab via --plugin-dir.";
     };
 
     listenAddr = lib.mkOption {

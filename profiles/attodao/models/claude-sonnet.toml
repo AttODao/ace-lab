@@ -1,4 +1,4 @@
-profile_id = "attos-claude"
+profile_id = "claude-sonnet"
 inherits = "claude"
 match_patterns = ["anthropic/claude-*"]
 

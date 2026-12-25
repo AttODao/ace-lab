@@ -1,4 +1,4 @@
-profile_id = "attos-deepseek"
+profile_id = "deepseek-v4"
 inherits = "deepseek"
 match_patterns = ["deepseek/*"]
 

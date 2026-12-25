@@ -49,10 +49,27 @@ func LoadEnginesConfig(path string) (EnginesConfig, error) {
 	if _, err := DecodeStrictTOML(path, &cfg); err != nil {
 		return EnginesConfig{}, err
 	}
+	normalizeEnginesConfig(&cfg)
 	if err := ValidateEnginesConfig(&cfg); err != nil {
 		return EnginesConfig{}, fmt.Errorf("%s: %w", path, err)
 	}
 	return cfg, nil
+}
+
+func normalizeEngineSpec(spec EngineSpec) EngineSpec {
+	if len(spec.PreTurnCommand) > 0 && spec.PreTurnTimeoutS == 0 {
+		spec.PreTurnTimeoutS = 30
+	}
+	if len(spec.HealthCommand) > 0 && spec.HealthTimeoutS == 0 {
+		spec.HealthTimeoutS = 10
+	}
+	return spec
+}
+
+func normalizeEnginesConfig(cfg *EnginesConfig) {
+	for id, spec := range cfg.Engines {
+		cfg.Engines[id] = normalizeEngineSpec(spec)
+	}
 }
 
 // LoadRoutingConfig decodes routing.toml strictly and validates standalone routing invariants.
@@ -109,18 +126,33 @@ func LoadProjectRepoConfig(path string) (ProjectRepoConfig, error) {
 }
 
 // LoadConfigBundle loads config.toml, engines.toml, routing.toml, models/*.toml (and any *.toml
-// in baseModelsDirs) and runs full inheritance resolution and cross-config validation.
+// in baseModelsDirs), discovers configured plugins, and runs full inheritance resolution and cross-config validation.
 func LoadConfigBundle(configDir string, baseModelsDirs ...string) (Bundle, error) {
-	daemon, err := LoadDaemonConfig(filepath.Join(configDir, "config.toml"))
+	return LoadConfigBundleWithPlugins(configDir, baseModelsDirs, nil)
+}
+
+// LoadConfigBundleWithPlugins loads core configuration plus drop-in plugins discovered from
+// optional <configDir>/plugins, DaemonConfig.PluginsDirs, and extraPluginDirs, then runs full
+// inheritance resolution and post-merge cross-config validation.
+func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extraPluginDirs []string) (Bundle, error) {
+	cfgPath := filepath.Join(configDir, "config.toml")
+	var rawDaemon rawDaemonConfig
+	meta, err := DecodeStrictTOML(cfgPath, &rawDaemon)
 	if err != nil {
 		return Bundle{}, err
 	}
-	engines, err := LoadEnginesConfig(filepath.Join(configDir, "engines.toml"))
-	if err != nil {
+	daemon := rawDaemon.toDaemonConfig(meta)
+
+	engPath := filepath.Join(configDir, "engines.toml")
+	var engines EnginesConfig
+	if _, err := DecodeStrictTOML(engPath, &engines); err != nil {
 		return Bundle{}, err
 	}
-	routing, err := LoadRoutingConfig(filepath.Join(configDir, "routing.toml"))
-	if err != nil {
+	normalizeEnginesConfig(&engines)
+
+	routePath := filepath.Join(configDir, "routing.toml")
+	var routing RoutingConfig
+	if _, err := DecodeStrictTOML(routePath, &routing); err != nil {
 		return Bundle{}, err
 	}
 
@@ -136,25 +168,16 @@ func LoadConfigBundle(configDir string, baseModelsDirs ...string) (Bundle, error
 			continue
 		}
 		seenDirs[absDir] = true
-		entries, err := os.ReadDir(absDir)
+		loaded, err := loadRawProfilesFromDir(absDir)
 		if err != nil {
-			return Bundle{}, fmt.Errorf("config: read models dir %s: %w", absDir, err)
+			return Bundle{}, err
 		}
-		var files []string
-		for _, ent := range entries {
-			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".toml") {
-				continue
-			}
-			files = append(files, filepath.Join(absDir, ent.Name()))
-		}
-		sort.Strings(files)
-		for _, fp := range files {
-			rp, err := LoadRawProfile(fp)
-			if err != nil {
-				return Bundle{}, err
-			}
-			rawProfiles = append(rawProfiles, rp)
-		}
+		rawProfiles = append(rawProfiles, loaded...)
+	}
+
+	plugins, err := loadAndMergePlugins(configDir, &daemon, &engines, &routing, &rawProfiles, extraPluginDirs)
+	if err != nil {
+		return Bundle{}, err
 	}
 
 	profiles, err := ResolveAndValidateAll(&daemon, &engines, &routing, rawProfiles)
@@ -166,7 +189,32 @@ func LoadConfigBundle(configDir string, baseModelsDirs ...string) (Bundle, error
 		Engines:  engines,
 		Routing:  routing,
 		Profiles: profiles,
+		Plugins:  plugins,
 	}, nil
+}
+
+func loadRawProfilesFromDir(absDir string) ([]RawModelBehaviorProfile, error) {
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		return nil, fmt.Errorf("config: read models dir %s: %w", absDir, err)
+	}
+	var files []string
+	for _, ent := range entries {
+		if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".toml") {
+			continue
+		}
+		files = append(files, filepath.Join(absDir, ent.Name()))
+	}
+	sort.Strings(files)
+	rawProfiles := make([]RawModelBehaviorProfile, 0, len(files))
+	for _, fp := range files {
+		rp, err := LoadRawProfile(fp)
+		if err != nil {
+			return nil, err
+		}
+		rawProfiles = append(rawProfiles, rp)
+	}
+	return rawProfiles, nil
 }
 
 // rawDaemonConfig preserves presence of booleans/defaults inside slices like webhooks and middleware.
@@ -182,6 +230,7 @@ type rawDaemonConfig struct {
 	IdleTTLSec               *int                 `toml:"idle_ttl_sec"`
 	GraceSeconds             *int                 `toml:"grace_seconds"`
 	ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"`
+	PluginsDirs              []string             `toml:"plugins_dirs"`
 	StaleTerms               []string             `toml:"stale_terms"`
 	GrandfatheredSkills      []string             `toml:"grandfathered_skills"`
 	Approvals                ApprovalsConfig      `toml:"approvals"`
@@ -388,6 +437,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData) DaemonConfig {
 		IdleTTLSec:               intOr(r.IdleTTLSec, 600),
 		GraceSeconds:             intOr(r.GraceSeconds, 30),
 		ForgejoWebhookSecretFile: r.ForgejoWebhookSecretFile,
+		PluginsDirs:              append([]string(nil), r.PluginsDirs...),
 		StaleTerms:               append([]string(nil), r.StaleTerms...),
 		GrandfatheredSkills:      append([]string(nil), r.GrandfatheredSkills...),
 		Approvals:                approvals,

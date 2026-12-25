@@ -1,4 +1,4 @@
-profile_id = "attos-gemini-4"
+profile_id = "gemini-4"
 inherits = "gemini"
 match_patterns = ["gemini-4-*"]
 

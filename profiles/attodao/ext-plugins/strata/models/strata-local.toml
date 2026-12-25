@@ -1,6 +1,6 @@
-profile_id = "attos-strata-local"
+profile_id = "strata-local"
 inherits = "local-small"
-match_patterns = ["strata/*", "*qwen3-coder*"]
+match_patterns = ["qwen3.8-flash-next-*", "strata/*"]
 
 [prompt_overlay]
 static_prefix_addendum = """

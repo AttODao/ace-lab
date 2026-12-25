@@ -1553,21 +1553,22 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 	}
 	examplesDir := filepath.Join(repoRoot, "examples")
 	examplesModelsDir := filepath.Join(examplesDir, "models")
-	attosDir := filepath.Join(repoRoot, "profiles", "attos")
+	attodaoDir := filepath.Join(repoRoot, "profiles", "attodao")
+	extPluginsDir := filepath.Join(attodaoDir, "ext-plugins")
 	invalidDir := filepath.Join(repoRoot, "tests", "config-invalid")
 
 	// 1. Valid examples/.
 	out, errout, code := runCheck("--config-dir", examplesDir)
-	if code != 0 || !strings.Contains(out, "OK:") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
 		t.Fatalf("check-config examples exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
-	// 2. Valid temp copy of profiles/attos/ with isolated knowledge_dir inheriting from examples/models/.
-	attosCopy := filepath.Join(tmp, "attos-copy")
-	copyDirRecursive(t, attosDir, attosCopy)
-	attosKnowDir := filepath.Join(tmp, "attos-knowledge")
-	if err := os.MkdirAll(attosKnowDir, 0o700); err != nil {
-		t.Fatalf("mkdir attosKnowDir: %v", err)
+	// 2. Valid temp copy of profiles/attodao/ standalone (0 plugins) with isolated knowledge_dir inheriting from examples/models/.
+	attodaoCopy := filepath.Join(tmp, "attodao-copy")
+	copyDirRecursive(t, attodaoDir, attodaoCopy)
+	attodaoKnowDir := filepath.Join(tmp, "attodao-knowledge")
+	if err := os.MkdirAll(attodaoKnowDir, 0o700); err != nil {
+		t.Fatalf("mkdir attodaoKnowDir: %v", err)
 	}
 	rewriteKnowledgeDir := func(cfgFile, kdir string) {
 		t.Helper()
@@ -1587,40 +1588,91 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 			t.Fatalf("write %s: %v", cfgFile, werr)
 		}
 	}
-	rewriteKnowledgeDir(filepath.Join(attosCopy, "config.toml"), attosKnowDir)
+	rewriteKnowledgeDir(filepath.Join(attodaoCopy, "config.toml"), attodaoKnowDir)
 
-	out, errout, code = runCheck("--config-dir", attosCopy, "--base-models-dir", examplesModelsDir)
-	if code != 0 || !strings.Contains(out, "OK:") {
-		t.Fatalf("check-config profiles/attos copy exit=%d stdout=%s stderr=%s", code, out, errout)
+	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir)
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
+		t.Fatalf("check-config profiles/attodao standalone exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+
+	// Verify standalone profiles/attodao has zero external plugin leakage.
+	standaloneBundle, err := config.LoadConfigBundle(attodaoCopy, examplesModelsDir)
+	if err != nil {
+		t.Fatalf("LoadConfigBundle(profiles/attodao standalone): %v", err)
+	}
+	if len(standaloneBundle.Plugins) != 0 {
+		t.Fatalf("standalone plugins = %d, want 0", len(standaloneBundle.Plugins))
+	}
+	if len(standaloneBundle.Daemon.ScheduledJobs) != 2 {
+		t.Fatalf("standalone scheduled_jobs = %d, want 2", len(standaloneBundle.Daemon.ScheduledJobs))
+	}
+	if len(standaloneBundle.Daemon.Middleware) != 0 || len(standaloneBundle.Daemon.Notifications.Webhooks) != 0 {
+		t.Fatalf("standalone must have 0 middleware and 0 webhooks, got mw=%d wh=%d",
+			len(standaloneBundle.Daemon.Middleware), len(standaloneBundle.Daemon.Notifications.Webhooks))
+	}
+	if standaloneBundle.Daemon.CompatStatusListen != "" || standaloneBundle.Daemon.ForgejoWebhookSecretFile != "" || standaloneBundle.Daemon.Execution.OffloadBrokerURL != "" {
+		t.Fatalf("standalone leaked external overrides: compat=%q forgejo=%q offload=%q",
+			standaloneBundle.Daemon.CompatStatusListen, standaloneBundle.Daemon.ForgejoWebhookSecretFile, standaloneBundle.Daemon.Execution.OffloadBrokerURL)
+	}
+	if standaloneBundle.Daemon.Ship.Policy != "local_commit" {
+		t.Fatalf("standalone ship.policy = %q, want local_commit", standaloneBundle.Daemon.Ship.Policy)
+	}
+
+	// 2b. Valid profiles/attodao with all 4 ext-plugins attached.
+	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir, "--plugin-dir", extPluginsDir)
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
+		t.Fatalf("check-config profiles/attodao + all ext-plugins exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+	fullBundle, err := config.LoadConfigBundleWithPlugins(attodaoCopy, []string{examplesModelsDir}, []string{extPluginsDir})
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPlugins(all 4): %v", err)
+	}
+	if len(fullBundle.Plugins) != 4 {
+		t.Fatalf("fullBundle.Plugins = %d, want 4", len(fullBundle.Plugins))
+	}
+	if len(fullBundle.Daemon.ScheduledJobs) != 16 {
+		t.Fatalf("fullBundle.Daemon.ScheduledJobs = %d, want 16", len(fullBundle.Daemon.ScheduledJobs))
+	}
+	if fullBundle.Daemon.CompatStatusListen != "127.0.0.1:9119" ||
+		fullBundle.Daemon.ForgejoWebhookSecretFile != "/run/secrets/ace-lab-forgejo-hmac" ||
+		fullBundle.Daemon.Execution.OffloadBrokerURL != "http://10.88.0.1:8781" ||
+		fullBundle.Daemon.Ship.Policy != "auto_merge" {
+		t.Fatalf("fullBundle overrides mismatch: %+v", fullBundle.Daemon)
+	}
+
+	// 2c. Valid profiles/attodao with individual strata plugin attached.
+	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir, "--plugin-dir", filepath.Join(extPluginsDir, "strata"))
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "1 plugin(s)") {
+		t.Fatalf("check-config profiles/attodao + strata plugin exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
 	// Verify OWNER_PROFILE.md token budget and absence of stale terms directly.
-	ownerPath := filepath.Join(attosDir, "OWNER_PROFILE.md")
+	ownerPath := filepath.Join(attodaoDir, "OWNER_PROFILE.md")
 	ownerBytes, err := os.ReadFile(ownerPath)
 	if err != nil {
 		t.Fatalf("read OWNER_PROFILE.md: %v", err)
 	}
 	ownerText := string(ownerBytes)
 	if tok := knowledge.EstimateTokens(ownerText); tok > knowledge.MaxOwnerProfileTokens {
-		t.Fatalf("profiles/attos/OWNER_PROFILE.md estimated %d tokens > %d", tok, knowledge.MaxOwnerProfileTokens)
+		t.Fatalf("profiles/attodao/OWNER_PROFILE.md estimated %d tokens > %d", tok, knowledge.MaxOwnerProfileTokens)
 	}
 	lowerOwner := strings.ToLower(ownerText)
 	for _, banned := range []string{"kanban", "hermes-flow", "/var/lib/hermes"} {
 		if strings.Contains(lowerOwner, banned) {
-			t.Fatalf("profiles/attos/OWNER_PROFILE.md contains stale term %q", banned)
+			t.Fatalf("profiles/attodao/OWNER_PROFILE.md contains stale term %q", banned)
 		}
 	}
-	report, err := knowledge.LintKnowledgeDir(attosDir, knowledge.LinterOptions{
+	report, err := knowledge.LintKnowledgeDir(attodaoDir, knowledge.LinterOptions{
 		StaleTerms: []string{"kanban", "hermes-flow", "/var/lib/hermes"},
 	})
 	if err != nil || report.Err() != nil {
-		t.Fatalf("LintKnowledgeDir(profiles/attos) failed: err=%v report=%v", err, report.Err())
+		t.Fatalf("LintKnowledgeDir(profiles/attodao) failed: err=%v report=%v", err, report.Err())
 	}
 
-	// Negative CLI checks on temp copy of profiles/attos: stale terms & >800 token OWNER_PROFILE.md MUST exit 1.
+	// Negative CLI checks on temp copy of profiles/attodao: stale terms & >800 token OWNER_PROFILE.md MUST exit 1.
 	for _, stale := range []string{"kanban", "hermes-flow", "/var/lib/hermes"} {
-		staleCopy := filepath.Join(tmp, "attos-stale-"+strings.ReplaceAll(stale, "/", "_"))
-		copyDirRecursive(t, attosCopy, staleCopy)
+		staleCopy := filepath.Join(tmp, "attodao-stale-"+strings.ReplaceAll(stale, "/", "_"))
+		copyDirRecursive(t, attodaoCopy, staleCopy)
 		if werr := os.WriteFile(filepath.Join(staleCopy, "OWNER_PROFILE.md"), []byte("# Owner\nLegacy "+stale+" reference.\n"), 0o600); werr != nil {
 			t.Fatalf("write stale OWNER_PROFILE.md: %v", werr)
 		}
@@ -1629,8 +1681,8 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 			t.Fatalf("check-config stale term %q exit=%d want 1 stderr=%s", stale, code, errout)
 		}
 	}
-	overBudgetCopy := filepath.Join(tmp, "attos-overbudget")
-	copyDirRecursive(t, attosCopy, overBudgetCopy)
+	overBudgetCopy := filepath.Join(tmp, "attodao-overbudget")
+	copyDirRecursive(t, attodaoCopy, overBudgetCopy)
 	if werr := os.WriteFile(filepath.Join(overBudgetCopy, "OWNER_PROFILE.md"), []byte(strings.Repeat("alpha beta gamma delta ", 400)), 0o600); werr != nil {
 		t.Fatalf("write overbudget OWNER_PROFILE.md: %v", werr)
 	}

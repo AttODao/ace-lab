@@ -1,5 +1,5 @@
-profile_id = "attos-gemini-4-fast"
-inherits = "attos-gemini-4"
+profile_id = "gemini-4-fast"
+inherits = "gemini-4"
 match_patterns = ["gemini-helium-*", "*fast*"]
 
 [prompt_overlay]

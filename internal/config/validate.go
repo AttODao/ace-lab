@@ -374,6 +374,18 @@ func ValidateEnginesConfig(cfg *EnginesConfig) error {
 		if strings.TrimSpace(spec.Command) == "" {
 			return fmt.Errorf("%w: engines.%s.command is empty", ErrInvalidConfig, id)
 		}
+		if len(spec.PreTurnCommand) > 0 && strings.TrimSpace(spec.PreTurnCommand[0]) == "" {
+			return fmt.Errorf("%w: engines.%s.pre_turn_command[0] is empty", ErrInvalidConfig, id)
+		}
+		if spec.PreTurnTimeoutS < 0 {
+			return fmt.Errorf("%w: engines.%s.pre_turn_timeout_s must be >= 0, got %d", ErrInvalidConfig, id, spec.PreTurnTimeoutS)
+		}
+		if len(spec.HealthCommand) > 0 && strings.TrimSpace(spec.HealthCommand[0]) == "" {
+			return fmt.Errorf("%w: engines.%s.health_command[0] is empty", ErrInvalidConfig, id)
+		}
+		if spec.HealthTimeoutS < 0 {
+			return fmt.Errorf("%w: engines.%s.health_timeout_s must be >= 0, got %d", ErrInvalidConfig, id, spec.HealthTimeoutS)
+		}
 	}
 	return nil
 }

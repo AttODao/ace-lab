@@ -1,0 +1,39 @@
+id = "strata"
+version = "1.0.0"
+enabled = true
+description = "Strata local LLM ACP engine, Qwen optional profiles, and PLaMo translation middleware"
+
+[engines.strata-acp]
+command = "opencode"
+args = ["acp"]
+unlimited_quota = true
+request_permission = true
+native_shell_deny_fatal = false
+supports_mid_turn_steer = false
+supports_session_load = false
+supports_session_fork = false
+supports_system_prompt_append = false
+supports_pre_tool_use_hook = false
+supports_native_tool_disable = true
+health_command = ["curl", "-fsS", "--max-time", "5", "https://strata.attodao.cc/v1/models"]
+health_timeout_s = 10
+pre_turn_command = ["curl", "-fsS", "--max-time", "5", "https://strata.attodao.cc/v1/models"]
+pre_turn_timeout_s = 10
+
+[optional_profiles.strata_local]
+engine = "strata-acp"
+model = "qwen3.8-flash-next-iq3_s"
+behavior_profile = "strata-local"
+
+[optional_profiles.strata_local_xxs]
+engine = "strata-acp"
+model = "qwen3.8-flash-next-iq3_xxs"
+behavior_profile = "strata-local"
+
+[[middleware]]
+id = "plamo-bridge"
+kind = "http_json"
+endpoint = "http://10.250.0.1:11434"
+stage = "both"
+timeout_s = 15
+fail_open = true

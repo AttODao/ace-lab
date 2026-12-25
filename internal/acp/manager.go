@@ -1028,6 +1028,13 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}
 	}
 
+	// Engine PreTurnCommand fail-closed hook before spawning or prompting the ACP worker.
+	if len(cfg.EngineSpec.PreTurnCommand) > 0 {
+		if perr := runEnginePreTurnCommand(turnCtx, cfg.EngineID, cfg.EngineSpec, cfg.WorktreePath); perr != nil {
+			return TurnResult{SessionID: req.SessionID}, perr
+		}
+	}
+
 	userText := req.UserPrompt
 	if m.middleware != nil {
 		var merr error
@@ -1341,6 +1348,104 @@ func runQuietGit(ctx context.Context, dir string, args ...string) string {
 		return ""
 	}
 	return stdout.String()
+}
+
+func runEnginePreTurnCommand(ctx context.Context, engineID string, spec config.EngineSpec, cwd string) error {
+	if len(spec.PreTurnCommand) == 0 {
+		return nil
+	}
+	timeoutSec := spec.PreTurnTimeoutS
+	if timeoutSec <= 0 {
+		timeoutSec = 30
+	}
+	cmdCtx, cancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
+	defer cancel()
+
+	cmd := exec.Command(spec.PreTurnCommand[0], spec.PreTurnCommand[1:]...)
+	if cwd != "" {
+		cmd.Dir = cwd
+	}
+	cmd.SysProcAttr = newWorkerSysProcAttr()
+	if len(spec.Env) > 0 {
+		extra := make([]EnvPair, 0, len(spec.Env))
+		for k, v := range spec.Env {
+			extra = append(extra, EnvPair{Name: k, Value: v})
+		}
+		cmd.Env = mergeProcessEnv(os.Environ(), extra)
+	}
+	outBuf := &Ring64K{}
+	cmd.Stdout = outBuf
+	cmd.Stderr = outBuf
+
+	if err := cmd.Start(); err != nil {
+		return fmt.Errorf("acp: pre_turn_command for engine %q start failed: %w", engineID, err)
+	}
+	pgid := cmd.Process.Pid
+
+	waitCh := make(chan error, 1)
+	go func() {
+		waitCh <- cmd.Wait()
+	}()
+
+	select {
+	case err := <-waitCh:
+		if err == nil {
+			return nil
+		}
+		excerpt := strings.TrimSpace(truncatePreview(strings.TrimSpace(outBuf.String()), 512))
+		if excerpt != "" {
+			return fmt.Errorf("acp: pre_turn_command for engine %q failed: %w (output: %s)", engineID, err, excerpt)
+		}
+		return fmt.Errorf("acp: pre_turn_command for engine %q failed: %w", engineID, err)
+	case <-cmdCtx.Done():
+		killProcessGroup(pgid, waitCh)
+		excerpt := strings.TrimSpace(truncatePreview(strings.TrimSpace(outBuf.String()), 512))
+		if excerpt != "" {
+			return fmt.Errorf("acp: pre_turn_command for engine %q aborted: %w (output: %s)", engineID, cmdCtx.Err(), excerpt)
+		}
+		return fmt.Errorf("acp: pre_turn_command for engine %q aborted: %w", engineID, cmdCtx.Err())
+	}
+}
+
+func killProcessGroup(pgid int, waitCh <-chan error) {
+	if pgid <= 0 {
+		return
+	}
+	if err := syscall.Kill(-pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		// Escalate to SIGKILL below regardless.
+	}
+	grace := time.NewTimer(200 * time.Millisecond)
+	defer grace.Stop()
+	reaped := false
+	select {
+	case werr := <-waitCh:
+		reaped = true
+		if werr != nil {
+			// Expected non-zero/signaled exit after SIGTERM.
+		}
+	case <-grace.C:
+	}
+	if !reaped || pgidAlive(pgid) {
+		if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+			// Best-effort reap wait below.
+		}
+		if !reaped {
+			if werr := <-waitCh; werr != nil {
+				// Expected non-zero/signaled exit after SIGKILL.
+			}
+		}
+		reapDeadline := time.NewTimer(250 * time.Millisecond)
+		defer reapDeadline.Stop()
+		poll := time.NewTicker(5 * time.Millisecond)
+		defer poll.Stop()
+		for pgidAlive(pgid) {
+			select {
+			case <-reapDeadline.C:
+				return
+			case <-poll.C:
+			}
+		}
+	}
 }
 
 // Steer delivers text via sidecar-locked .queue when the session is actively running with

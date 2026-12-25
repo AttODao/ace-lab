@@ -227,14 +227,16 @@ func cmdCheckConfig(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("check-config", flag.ContinueOnError)
 	configDir := fs.String("config-dir", defaultConfigDir(), "configuration directory")
 	var baseModelsDirs stringSliceFlag
+	var pluginDirs stringSliceFlag
 	var projectTOMLs stringSliceFlag
 	fs.Var(&baseModelsDirs, "base-models-dir", "additional base models directory (repeatable)")
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	fs.Var(&projectTOMLs, "project-toml", "path to .ace/project.toml to validate (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 
-	bundle, err := config.LoadConfigBundle(*configDir, baseModelsDirs...)
+	bundle, err := config.LoadConfigBundleWithPlugins(*configDir, baseModelsDirs, pluginDirs)
 	if err != nil {
 		return err
 	}
@@ -286,8 +288,8 @@ func cmdCheckConfig(args []string, stdout, stderr io.Writer) error {
 			return lerr
 		}
 	}
-	if _, err := fmt.Fprintf(stdout, "OK: %d engine(s), %d profile(s), %d project(s), %d project.toml(s)\n",
-		len(bundle.Engines.Engines), len(bundle.Profiles), len(bundle.Daemon.Projects), len(projectTOMLs)); err != nil {
+	if _, err := fmt.Fprintf(stdout, "OK: %d engine(s), %d profile(s), %d project(s), %d plugin(s), %d project.toml(s)\n",
+		len(bundle.Engines.Engines), len(bundle.Profiles), len(bundle.Daemon.Projects), len(bundle.Plugins), len(projectTOMLs)); err != nil {
 		return err
 	}
 	return nil
@@ -297,7 +299,9 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("daemon", flag.ContinueOnError)
 	configDir := fs.String("config-dir", defaultConfigDir(), "configuration directory")
 	var baseModelsDirs stringSliceFlag
+	var pluginDirs stringSliceFlag
 	fs.Var(&baseModelsDirs, "base-models-dir", "additional base models directory (repeatable)")
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	dataDirOverride := fs.String("data-dir", "", "override data_dir")
 	runtimeDirOverride := fs.String("runtime-dir", "", "override runtime_dir")
 	listenOverride := fs.String("listen", "", "override listen_addr")
@@ -306,7 +310,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 
-	bundle, err := config.LoadConfigBundle(*configDir, baseModelsDirs...)
+	bundle, err := config.LoadConfigBundleWithPlugins(*configDir, baseModelsDirs, pluginDirs)
 	if err != nil {
 		return err
 	}
@@ -663,6 +667,10 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	fs := flag.NewFlagSet("serve", flag.ContinueOnError)
 	fixture := fs.Bool("fixture", false, "run isolated fixture server seeded dynamically from config.toml")
 	configDir := fs.String("config-dir", "", "optional config directory containing config.toml")
+	var baseModelsDirs stringSliceFlag
+	var pluginDirs stringSliceFlag
+	fs.Var(&baseModelsDirs, "base-models-dir", "additional base models directory (repeatable)")
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	listenOverride := fs.String("listen", "", "override listen_addr")
 	compatOverride := fs.String("compat-listen", "", "override compat_status_listen")
 	if err := fs.Parse(args); err != nil {
@@ -694,16 +702,28 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	}
 	if cfgDir != "" {
 		cfgPath := filepath.Join(cfgDir, "config.toml")
-		if _, serr := os.Stat(cfgPath); serr == nil {
+		if _, serr := os.Stat(cfgPath); serr != nil {
+			return fmt.Errorf("fixture config.toml not found at %s", cfgPath)
+		}
+		_, engErr := os.Stat(filepath.Join(cfgDir, "engines.toml"))
+		_, routeErr := os.Stat(filepath.Join(cfgDir, "routing.toml"))
+		if (engErr == nil && routeErr == nil) || len(pluginDirs) > 0 {
+			loadedBundle, berr := config.LoadConfigBundleWithPlugins(cfgDir, baseModelsDirs, pluginDirs)
+			if berr != nil {
+				return berr
+			}
+			bundle = loadedBundle
+		} else {
 			dcfg, derr := config.LoadDaemonConfig(cfgPath)
 			if derr != nil {
 				return derr
 			}
 			bundle.Daemon = dcfg
-		} else {
-			return fmt.Errorf("fixture config.toml not found at %s", cfgPath)
 		}
 	} else {
+		if len(pluginDirs) > 0 {
+			return errors.New("serve --fixture: --plugin-dir requires --config-dir")
+		}
 		bundle.Daemon = config.DaemonConfig{
 			ListenAddr:     "127.0.0.1:8790",
 			MaxWarmWorkers: 3,

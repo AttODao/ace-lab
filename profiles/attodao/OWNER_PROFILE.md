@@ -1,4 +1,4 @@
-# Owner Profile (`attos`)
+# Owner Profile (`AttODao`)
 
 Standing rules for all `ace-lab` sessions (chat, Flow, timer, webhook). Keep under 800 tokens; procedures live in skills.
 
