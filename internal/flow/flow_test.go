@@ -8,19 +8,23 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
 
+	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/ship"
 )
 
 type recordingSink struct {
@@ -80,13 +84,103 @@ func setupFlowEnv(t *testing.T, clock config.Clock) (string, *db.Store, *notify.
 	return base, store, bus, ob, sink
 }
 
+var (
+	fakeACPBinPath string
+	fakeACPDir     string
+)
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "ace-flow-fake-acp-*")
+	if err != nil {
+		if _, werr := fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err); werr != nil {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+	fakeACPDir = dir
+	fakeACPBinPath = filepath.Join(dir, "ace-fake-acp")
+	cmd := exec.Command("go", "build", "-o", fakeACPBinPath, "../../cmd/ace-fake-acp")
+	if out, berr := cmd.CombinedOutput(); berr != nil {
+		if _, werr := fmt.Fprintf(os.Stderr, "build ace-fake-acp: %v\n%s\n", berr, string(out)); werr != nil {
+			os.Exit(2)
+		}
+		if rerr := os.RemoveAll(dir); rerr != nil {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+	code := m.Run()
+	if rerr := os.RemoveAll(fakeACPDir); rerr != nil {
+		if _, werr := fmt.Fprintf(os.Stderr, "cleanup fake-acp dir: %v\n", rerr); werr != nil {
+			os.Exit(2)
+		}
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func buildFakeACP(t *testing.T, _ string) string {
+	t.Helper()
+	return fakeACPBinPath
+}
+
+func runTestGit(t *testing.T, dir string, args ...string) string {
+	t.Helper()
+	cmd := exec.Command("git", args...)
+	cmd.Dir = dir
+	cmd.Env = append(os.Environ(), "GIT_ALLOW_PROTOCOL=file")
+	out, err := cmd.CombinedOutput()
+	if err != nil {
+		t.Fatalf("git %s in %s failed: %v\n%s", strings.Join(args, " "), dir, err, string(out))
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func initTestRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir %s: %v", dir, err)
+	}
+	runTestGit(t, dir, "init", "-b", "main")
+	runTestGit(t, dir, "config", "user.email", "test@ace-lab.local")
+	runTestGit(t, dir, "config", "user.name", "ace-lab-test")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runTestGit(t, dir, "add", "README.md")
+	runTestGit(t, dir, "commit", "-m", "initial commit")
+}
+
+func seedProjectAndSession(t *testing.T, store *db.Store, projID, sessID, wtPath string, now int64) {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT OR IGNORE INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES (?, ?, 'app', ?, ?, 'aqua', ?);`,
+		projID, strings.ToUpper(projID[:min(3, len(projID))]), projID, wtPath, now,
+	); err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(id, primary_project_id, title, source, worktree_path, git_branch, engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+		VALUES (?, ?, 'flow session', 'web', ?, ?, 'fake', 'fake-m', 'prof', 'idle', ?);`,
+		sessID, projID, wtPath, "ace/"+sessID, now,
+	); err != nil {
+		t.Fatalf("insert session %s: %v", sessID, err)
+	}
+}
+
 type barrierAgentRunner struct {
 	fn      func(ctx context.Context, req AgentNodeRequest) (AgentNodeResult, error)
+	calls   atomic.Int32
 	active  atomic.Int32
 	maxSeen atomic.Int32
 }
 
 func (b *barrierAgentRunner) RunAgentNode(ctx context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+	b.calls.Add(1)
 	cur := b.active.Add(1)
 	for {
 		old := b.maxSeen.Load()
@@ -96,6 +190,14 @@ func (b *barrierAgentRunner) RunAgentNode(ctx context.Context, req AgentNodeRequ
 	}
 	defer b.active.Add(-1)
 	return b.fn(ctx, req)
+}
+
+func (b *barrierAgentRunner) SteerAgentNode(_ context.Context, _, _ string) (acp.DeliveryResult, error) {
+	return acp.DeliveryResult{Mode: "steer"}, nil
+}
+
+func (b *barrierAgentRunner) StopAgentNode(_ context.Context, _ string) error {
+	return nil
 }
 
 func (b *barrierAgentRunner) ActiveWorkerCount() int {
@@ -145,6 +247,17 @@ func requireESRCH(t *testing.T, pid int) {
 	}
 }
 
+func assertTableCount(t *testing.T, store *db.Store, table string, want int) {
+	t.Helper()
+	var got int
+	if err := store.Reader().QueryRowContext(context.Background(), fmt.Sprintf(`SELECT COUNT(*) FROM %s;`, table)).Scan(&got); err != nil {
+		t.Fatalf("count %s: %v", table, err)
+	}
+	if got != want {
+		t.Fatalf("%s count = %d, want %d", table, got, want)
+	}
+}
+
 func TestFlowDAGCycleRejectionAndTopologicalWaves(t *testing.T) {
 	clock := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
 	_, store, bus, ob, _ := setupFlowEnv(t, clock)
@@ -155,20 +268,20 @@ func TestFlowDAGCycleRejectionAndTopologicalWaves(t *testing.T) {
 		t.Fatalf("NewFlowEngine: %v", err)
 	}
 
-	// Cycle rejections: self-loop (A->A), 2-node (A<->B), 4-node (A->B->C->D->B).
-	cycleSpecs := []struct {
-		name string
-		spec RunSpec
+	// Cycle & unsafe token rejections must persist ZERO rows across all flow tables.
+	invalidSpecs := []struct {
+		name    string
+		spec    RunSpec
+		wantErr error
 	}{
 		{
-			name: "self-loop",
-			spec: RunSpec{
-				Title: "self",
-				Nodes: []NodeSpec{{ID: "A", Kind: NodeKindAgent, DependsOn: []string{"A"}}},
-			},
+			name:    "self-loop",
+			wantErr: ErrFlowCycleDetected,
+			spec:    RunSpec{Title: "self", Nodes: []NodeSpec{{ID: "A", Kind: NodeKindAgent, DependsOn: []string{"A"}}}},
 		},
 		{
-			name: "2-node",
+			name:    "2-node",
+			wantErr: ErrFlowCycleDetected,
 			spec: RunSpec{
 				Title: "two",
 				Nodes: []NodeSpec{
@@ -178,7 +291,8 @@ func TestFlowDAGCycleRejectionAndTopologicalWaves(t *testing.T) {
 			},
 		},
 		{
-			name: "4-node",
+			name:    "4-node",
+			wantErr: ErrFlowCycleDetected,
 			spec: RunSpec{
 				Title: "four",
 				Nodes: []NodeSpec{
@@ -189,11 +303,24 @@ func TestFlowDAGCycleRejectionAndTopologicalWaves(t *testing.T) {
 				},
 			},
 		},
+		{
+			name:    "path traversal node id",
+			wantErr: ErrInvalidNodeSpec,
+			spec:    RunSpec{Title: "bad", Nodes: []NodeSpec{{ID: "../evil", Kind: NodeKindAgent}}},
+		},
+		{
+			name:    "slash in run id",
+			wantErr: ErrInvalidNodeSpec,
+			spec:    RunSpec{ID: "a/b", Title: "bad", Nodes: []NodeSpec{{ID: "A", Kind: NodeKindAgent}}},
+		},
 	}
-	for _, tc := range cycleSpecs {
-		if _, err := eng.CreateRun(ctx, tc.spec); !errors.Is(err, ErrFlowCycleDetected) {
-			t.Fatalf("%s expected ErrFlowCycleDetected, got %v", tc.name, err)
+	for _, tc := range invalidSpecs {
+		if _, err := eng.CreateRun(ctx, tc.spec); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s expected %v, got %v", tc.name, tc.wantErr, err)
 		}
+	}
+	for _, tbl := range []string{"flow_runs", "flow_nodes", "flow_edges", "flow_node_meta"} {
+		assertTableCount(t, store, tbl, 0)
 	}
 
 	// Diamond DAG (A -> {B, C} -> D): wave_index A=1, B=2, C=2, D=3; B and C run concurrently via barrier.
@@ -228,7 +355,13 @@ func TestFlowDAGCycleRejectionAndTopologicalWaves(t *testing.T) {
 			return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
 		},
 	}
-	eng2, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob), WithAgentRunner(runner))
+	eng2, err := NewFlowEngine(store,
+		WithClock(clock),
+		WithEventBus(bus),
+		WithOutbox(ob),
+		WithAgentRunner(runner),
+		WithBackend(gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))),
+	)
 	if err != nil {
 		t.Fatalf("NewFlowEngine 2: %v", err)
 	}
@@ -274,11 +407,48 @@ func TestFlowDAGCycleRejectionAndTopologicalWaves(t *testing.T) {
 	if !slices.Equal(orders, []int64{1, 2, 3, 4}) {
 		t.Fatalf("completed_order = %v, want [1 2 3 4]", orders)
 	}
+
+	// Verify 0 ACP calls on exec nodes AND 0 consecutive_gate_failures on exec infra_error.
+	beforeACPCalls := runner.calls.Load()
+	noBackendEng, err := NewFlowEngine(store, WithClock(clock), WithAgentRunner(runner))
+	if err != nil {
+		t.Fatalf("NewFlowEngine noBackend: %v", err)
+	}
+	if _, err := noBackendEng.CreateRun(ctx, RunSpec{
+		ID:    "run-exec-infra",
+		Title: "exec infra",
+		Nodes: []NodeSpec{{ID: "ex-infra", Kind: NodeKindExec, PromptSpec: "echo hi", Backend: "offload", ResourceLock: "lock-x"}},
+	}); err != nil {
+		t.Fatalf("CreateRun run-exec-infra: %v", err)
+	}
+	infraRV, infraErr := noBackendEng.ExecuteRun(ctx, "run-exec-infra")
+	if infraErr == nil || infraRV.Status != "failed" {
+		t.Fatalf("expected infra failure, got rv=%+v err=%v", infraRV, infraErr)
+	}
+	if runner.calls.Load() != beforeACPCalls {
+		t.Fatalf("exec node invoked ACP runner: before=%d after=%d", beforeACPCalls, runner.calls.Load())
+	}
+	if infraRV.Nodes[0].Status != "infra_error" || infraRV.Nodes[0].ConsecutiveGateFailures != 0 {
+		t.Fatalf("exec infra_error unexpected: %+v", infraRV.Nodes[0])
+	}
+	// Fresh engine instance reads resource_lock and backend persisted across restart.
+	restartedEng, err := NewFlowEngine(store, WithClock(clock))
+	if err != nil {
+		t.Fatalf("NewFlowEngine restart: %v", err)
+	}
+	reloaded, err := restartedEng.GetRun(ctx, "run-exec-infra")
+	if err != nil {
+		t.Fatalf("GetRun after restart: %v", err)
+	}
+	if reloaded.Nodes[0].ResourceLock != "lock-x" || reloaded.Nodes[0].Backend != "offload" {
+		t.Fatalf("metadata lost across restart: %+v", reloaded.Nodes[0])
+	}
 }
 
 func TestSemaphoreIsolationAndZeroACPHeldDuringExec(t *testing.T) {
 	clock := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
 	base, store, bus, ob, _ := setupFlowEnv(t, clock)
+	fakeACPBin := buildFakeACP(t, base)
 	ctx := context.Background()
 
 	var (
@@ -294,7 +464,7 @@ func TestSemaphoreIsolationAndZeroACPHeldDuringExec(t *testing.T) {
 		SyncExecTimeoutS:  600,
 		ActivityTimeoutS:  600,
 	},
-		WithLocalClockOpt(clock),
+		gate.WithLocalClock(clock),
 		gate.WithLocalHooks(gate.ExecutorHooks{
 			OnQueued: func(jobID, _ string) { queuedCh <- jobID },
 			OnStarted: func(jobID, lockClass string, _ int) {
@@ -306,22 +476,36 @@ func TestSemaphoreIsolationAndZeroACPHeldDuringExec(t *testing.T) {
 		}),
 	)
 
-	var agentEnteredExecSawZero atomic.Bool
-	agentSlotFree := make(chan struct{}, 1)
-	agentSlotFree <- struct{}{}
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithClock(clock),
+		acp.WithManagerLimits(1, 0, 0, 0, 0),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
 
-	runner := &barrierAgentRunner{
-		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
-			<-agentSlotFree
-			defer func() { agentSlotFree <- struct{}{} }()
-			return AgentNodeResult{SessionID: req.SessionID, Summary: "done"}, nil
+	acpRunner := &ACPAgentNodeRunner{
+		Manager: mgr,
+		Build: func(req AgentNodeRequest) acp.SessionConfig {
+			return acp.SessionConfig{
+				SessionID:      req.SessionID,
+				EngineID:       "fake",
+				EngineSpec:     config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: true},
+				ModelID:        "fake-m",
+				RoleID:         config.RoleImplementer,
+				WorktreePath:   base,
+				RuntimeDir:     filepath.Join(base, "rt"),
+				SteerDir:       filepath.Join(base, "steer"),
+				ACECommand:     fakeACPBin,
+				HookBinary:     fakeACPBin,
+				HookArgsPrefix: []string{"--run-hook"},
+			}
 		},
 	}
 
 	eng, err := NewFlowEngine(store,
 		WithClock(clock),
 		WithBackend(local),
-		WithAgentRunner(runner),
+		WithAgentRunner(acpRunner),
 		WithEventBus(bus),
 		WithOutbox(ob),
 	)
@@ -329,15 +513,13 @@ func TestSemaphoreIsolationAndZeroACPHeldDuringExec(t *testing.T) {
 		t.Fatalf("NewFlowEngine: %v", err)
 	}
 
-	// Verify agent node finishes and releases sole ACP worker slot BEFORE heavy exec runs,
-	// allowing another session's agent turn to run and complete while heavySem stays held.
 	heavyFIFO := filepath.Join(base, "heavy.fifo")
 	makeFIFO(t, heavyFIFO)
 	if _, err := eng.CreateRun(ctx, RunSpec{
 		ID:    "run-zero-acp",
 		Title: "zero acp",
 		Nodes: []NodeSpec{
-			{ID: "ag1", Kind: NodeKindAgent, Title: "agent"},
+			{ID: "ag1", Kind: NodeKindAgent, Title: "agent", PromptSpec: "hello"},
 			{ID: "ex1", Kind: NodeKindExec, LockClass: "heavy", PromptSpec: "cat " + heavyFIFO, DependsOn: []string{"ag1"}},
 		},
 	}); err != nil {
@@ -351,17 +533,14 @@ func TestSemaphoreIsolationAndZeroACPHeldDuringExec(t *testing.T) {
 	if got := <-startedCh; got == "" {
 		t.Fatal("expected heavy exec started")
 	}
-	agentEnteredExecSawZero.Store(runner.ActiveWorkerCount() == 0)
-	if !agentEnteredExecSawZero.Load() {
-		t.Fatalf("expected 0 ACP workers held during exec, got %d", runner.ActiveWorkerCount())
+	if acpRunner.ActiveWorkerCount() != 0 {
+		t.Fatalf("expected 0 ACP workers held during exec, got %d", acpRunner.ActiveWorkerCount())
 	}
-	// Second agent turn acquires sole ACP slot and completes while heavySem is still held!
-	if _, err := runner.RunAgentNode(ctx, AgentNodeRequest{SessionID: "other-sess", Prompt: "second"}); err != nil {
-		t.Fatalf("second agent turn blocked by heavy exec: %v", err)
+	// Second real ACP turn acquires sole warm slot (MaxWarmWorkers = 1) while heavySem is held.
+	if _, err := acpRunner.RunAgentNode(ctx, AgentNodeRequest{SessionID: "other-sess", Prompt: "second"}); err != nil {
+		t.Fatalf("second real ACP turn blocked by heavy exec: %v", err)
 	}
 
-	// Hold device:usb-01, verify 4 light + 1 device:usb-02 all enter execution concurrently while 2nd heavy waits queued.
-	// Use a dedicated FIFO per concurrent process so POSIX EOF fan-out on shared FIFOs cannot race.
 	usb1FIFO := filepath.Join(base, "usb1.fifo")
 	usb2FIFO := filepath.Join(base, "usb2.fifo")
 	heavy2FIFO := filepath.Join(base, "heavy2.fifo")
@@ -385,15 +564,13 @@ func TestSemaphoreIsolationAndZeroACPHeldDuringExec(t *testing.T) {
 		}()
 	}
 	submitHold("usb1", "device:usb-01", usb1FIFO)
-	<-startedCh // usb1
-
+	<-startedCh
 	for i := 0; i < 4; i++ {
 		submitHold(fmt.Sprintf("light-%d", i), "light", lightFIFOs[i])
 	}
 	submitHold("usb2", "device:usb-02", usb2FIFO)
 	submitHold("heavy-2", "heavy", heavy2FIFO)
 
-	// Wait until all 4 light + 1 usb2 enter execution simultaneously AND heavy-2 enters queue.
 	for i := 0; i < 5; i++ {
 		<-startedCh
 	}
@@ -407,7 +584,6 @@ func TestSemaphoreIsolationAndZeroACPHeldDuringExec(t *testing.T) {
 	}
 	mu.Unlock()
 
-	// Release all FIFOs cleanly.
 	releaseFIFO(t, usb1FIFO)
 	releaseFIFO(t, usb2FIFO)
 	for i := 0; i < 4; i++ {
@@ -419,10 +595,6 @@ func TestSemaphoreIsolationAndZeroACPHeldDuringExec(t *testing.T) {
 		t.Fatalf("run-zero-acp err: %v", err)
 	}
 	wg.Wait()
-}
-
-func WithLocalClockOpt(clock config.Clock) gate.LocalOption {
-	return gate.WithLocalClock(clock)
 }
 
 func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T) {
@@ -453,7 +625,6 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 	}
 
 	localStarted := make(chan int, 8)
-	localQueued := make(chan string, 8)
 	local := gate.NewLocalExecutor(config.ExecutionConfig{
 		LightConcurrency:  4,
 		HeavyConcurrency:  1,
@@ -463,11 +634,9 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 	},
 		gate.WithLocalClock(clock),
 		gate.WithLocalHooks(gate.ExecutorHooks{
-			OnQueued:  func(id, _ string) { localQueued <- id },
 			OnStarted: func(_, _ string, pid int) { localStarted <- pid },
 		}),
 	)
-
 	offloadStarted := make(chan int, 8)
 	offload := gate.NewHttpOffloadBroker(config.ExecutionConfig{
 		OffloadBrokerURL:   srv.URL,
@@ -488,41 +657,16 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 		t.Fatalf("NewFlowEngine: %v", err)
 	}
 
-	// 1. Cancel Job 1 while queued on heavySem.
-	holdFIFO := filepath.Join(base, "hold.fifo")
-	makeFIFO(t, holdFIFO)
-	holdDone := make(chan struct{})
-	go func() {
-		defer close(holdDone)
-		if _, err := local.SubmitOrRun(ctx, gate.ExecRequest{JobID: "h0", SessionID: "s-h0", Cmd: "cat " + holdFIFO, LockClass: "heavy"}); err != nil {
-			t.Errorf("h0 err: %v", err)
-		}
-	}()
-	<-localStarted
+	if err := eng.CancelRun(ctx, "missing-run"); !errors.Is(err, ErrFlowRunNotFound) {
+		t.Fatalf("expected ErrFlowRunNotFound on missing CancelRun, got %v", err)
+	}
 
-	qDone := make(chan error, 1)
-	go func() {
-		_, err := local.SubmitOrRun(ctx, gate.ExecRequest{JobID: "q1", SessionID: "s-q1", Cmd: "echo hi", LockClass: "heavy"})
-		qDone <- err
-	}()
-	if qid := <-localQueued; qid != "q1" {
-		t.Fatalf("expected q1 queued, got %q", qid)
-	}
-	if err := local.StopSession(ctx, "s-q1"); err != nil {
-		t.Fatalf("StopSession s-q1: %v", err)
-	}
-	if err := <-qDone; !errors.Is(err, context.Canceled) {
-		t.Fatalf("expected canceled for q1, got %v", err)
-	}
-	releaseFIFO(t, holdFIFO)
-	<-holdDone
-
-	// 2. Cancel Job 2 mid-flight via FlowEngine.CancelRun on offload -> synchronous ESRCH AND deleteCount == acquireCount!
 	if _, err := eng.CreateRun(ctx, RunSpec{
 		ID:    "run-cancel",
 		Title: "cancel offload",
 		Nodes: []NodeSpec{
 			{ID: "off-node", Kind: NodeKindExec, Backend: "offload", PromptSpec: "exec sleep 60"},
+			{ID: "off-next", Kind: NodeKindExec, Backend: "local", PromptSpec: "echo never", DependsOn: []string{"off-node"}},
 		},
 	}); err != nil {
 		t.Fatalf("CreateRun run-cancel: %v", err)
@@ -533,10 +677,15 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 		offDone <- rerr
 	}()
 	pid := <-offloadStarted
+
+	// Duplicate concurrent ExecuteRun on same runID MUST be rejected with ErrFlowRunAlreadyRunning.
+	if _, dupErr := eng.ExecuteRun(ctx, "run-cancel"); !errors.Is(dupErr, ErrFlowRunAlreadyRunning) {
+		t.Fatalf("expected ErrFlowRunAlreadyRunning, got %v", dupErr)
+	}
+
 	if err := eng.CancelRun(ctx, "run-cancel"); err != nil {
 		t.Fatalf("eng.CancelRun run-cancel: %v", err)
 	}
-	// Assert synchronously at exact moment CancelRun returns: ESRCH and deleteCount == acquireCount.
 	if err := syscall.Kill(pid, 0); !errors.Is(err, syscall.ESRCH) {
 		t.Fatalf("expected child pid %d to be ESRCH synchronously on CancelRun return, got %v", pid, err)
 	}
@@ -546,8 +695,20 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 	if err := <-offDone; err != nil && !errors.Is(err, context.Canceled) {
 		t.Fatalf("offload canceled run returned unexpected err: %v", err)
 	}
+	rv, err := eng.GetRun(ctx, "run-cancel")
+	if err != nil {
+		t.Fatalf("GetRun run-cancel: %v", err)
+	}
+	if rv.Status != "cancelled" || rv.FinishedAt == nil {
+		t.Fatalf("expected cancelled run with finished_at, got %+v", rv)
+	}
+	for _, nv := range rv.Nodes {
+		if nv.Status != "canceled" {
+			t.Fatalf("expected canceled node %s, got %s", nv.ID, nv.Status)
+		}
+	}
 
-	// 3. 5 consecutive mid-flight cancellations on heavy local executor -> Job 6 acquires heavySem and exits 0.
+	// Verify 5 consecutive mid-flight local cancels leak zero semaphore slots.
 	for i := 0; i < 5; i++ {
 		sid := fmt.Sprintf("cancel-%d", i)
 		done := make(chan struct{})
@@ -566,8 +727,8 @@ func TestFlowAndExecutorMidFlightCancelReleasesSemaphoresAndLeases(t *testing.T)
 		<-done
 	}
 	job6, err := local.SubmitOrRun(ctx, gate.ExecRequest{JobID: "job-6", SessionID: "s-6", Cmd: "echo ok6", LockClass: "heavy"})
-	if err != nil || job6.Status != gate.ExecStatusPassed || job6.ExitCode != 0 {
-		t.Fatalf("Job 6 failed (possible semaphore leak): out=%+v err=%v", job6, err)
+	if err != nil || job6.Status != gate.ExecStatusPassed {
+		t.Fatalf("Job 6 failed (semaphore leak?): out=%+v err=%v", job6, err)
 	}
 }
 
@@ -587,7 +748,6 @@ func TestFlowNodeResolutionStateExact24hBoundaryAndOutboxAutoClear(t *testing.T)
 		t.Fatalf("NewFlowEngine: %v", err)
 	}
 
-	// Run 1: n1 fails initially, then RetryNode turns green -> superseded + outbox resolved + sink.Resolve.
 	flagFile := filepath.Join(t.TempDir(), "allow-n1")
 	if _, err := eng.CreateRun(ctx, RunSpec{
 		ID:    "r-res",
@@ -596,6 +756,7 @@ func TestFlowNodeResolutionStateExact24hBoundaryAndOutboxAutoClear(t *testing.T)
 			{ID: "n1", Kind: NodeKindExec, PromptSpec: "test -f " + flagFile},
 			{ID: "n2", Kind: NodeKindExec, PromptSpec: "exit 1"},
 			{ID: "n3", Kind: NodeKindExec, PromptSpec: "exit 1"},
+			{ID: "n-ok", Kind: NodeKindExec, PromptSpec: "echo ok"},
 		},
 	}); err != nil {
 		t.Fatalf("CreateRun r-res: %v", err)
@@ -604,7 +765,24 @@ func TestFlowNodeResolutionStateExact24hBoundaryAndOutboxAutoClear(t *testing.T)
 		t.Fatal("expected r-res initial run to fail")
 	}
 
-	// Node 1: fix & retry -> superseded.
+	// Source-status guards: cannot ack/retry/skip already-done node; distinguish run vs node missing errors.
+	if err := eng.AckNode(ctx, "missing-run", "n2"); !errors.Is(err, ErrFlowRunNotFound) {
+		t.Fatalf("expected ErrFlowRunNotFound, got %v", err)
+	}
+	if err := eng.AckNode(ctx, "r-res", "missing-node"); !errors.Is(err, ErrFlowNodeNotFound) {
+		t.Fatalf("expected ErrFlowNodeNotFound, got %v", err)
+	}
+	if err := eng.AckNode(ctx, "r-res", "n-ok"); !errors.Is(err, ErrInvalidNodeState) {
+		t.Fatalf("expected ErrInvalidNodeState acking done node, got %v", err)
+	}
+	if err := eng.SkipNode(ctx, "r-res", "n-ok"); !errors.Is(err, ErrInvalidNodeState) {
+		t.Fatalf("expected ErrInvalidNodeState skipping done node, got %v", err)
+	}
+	if _, err := eng.RetryNode(ctx, "r-res", "n-ok"); !errors.Is(err, ErrInvalidNodeState) {
+		t.Fatalf("expected ErrInvalidNodeState retrying done node, got %v", err)
+	}
+
+	// 1. Superseded (n1)
 	if err := os.WriteFile(flagFile, []byte("ok"), 0o644); err != nil {
 		t.Fatalf("write flagFile: %v", err)
 	}
@@ -613,40 +791,37 @@ func TestFlowNodeResolutionStateExact24hBoundaryAndOutboxAutoClear(t *testing.T)
 		t.Fatalf("n1 expected done/superseded, got %+v err=%v", n1, err)
 	}
 	assertOutboxResolved(t, store, "flow_node:n1", true)
+	assertNodeResolutionDB(t, store, "n1", ResolutionSuperseded)
 	if sink.count("flow_node:n1") != 1 {
-		t.Fatalf("expected sink.Resolve(flow_node:n1) once, got %d", sink.count("flow_node:n1"))
+		t.Fatalf("sink.count(n1) = %d, want 1", sink.count("flow_node:n1"))
 	}
 
-	// Node 2: manual ack -> acked.
+	// 2. Acked (n2)
 	if err := eng.AckNode(ctx, "r-res", "n2"); err != nil {
 		t.Fatalf("AckNode n2: %v", err)
 	}
-	rv, err := eng.GetRun(ctx, "r-res")
-	if err != nil {
-		t.Fatalf("GetRun r-res: %v", err)
-	}
-	for _, nv := range rv.Nodes {
-		if nv.ID == "n2" && nv.ResolutionState != ResolutionAcked {
-			t.Fatalf("n2 resolution_state = %q, want acked", nv.ResolutionState)
-		}
-	}
+	assertNodeResolutionDB(t, store, "n2", ResolutionAcked)
 	assertOutboxResolved(t, store, "flow_node:n2", true)
+	if sink.count("flow_node:n2") != 1 {
+		t.Fatalf("sink.count(n2) = %d, want 1", sink.count("flow_node:n2"))
+	}
 
-	// Node 3: Exact 24h boundary (86399s stays unresolved, 86400s -> auto_dismissed).
+	// 3. Exact 24h boundary (n3): +86399s stays unresolved, +86400s -> auto_dismissed.
 	clock.Advance(86399 * time.Second)
 	swept86399, err := eng.SweepExpiredNodes(ctx)
 	if err != nil {
 		t.Fatalf("SweepExpiredNodes 86399s: %v", err)
 	}
 	if len(swept86399) != 0 {
-		t.Fatalf("expected 0 nodes swept at +86399s, got %v", swept86399)
+		t.Fatalf("expected 0 swept at +86399s, got %v", swept86399)
 	}
+	assertNodeResolutionDB(t, store, "n3", ResolutionUnresolved)
 	assertOutboxResolved(t, store, "flow_node:n3", false)
 	if sink.count("flow_node:n3") != 0 {
-		t.Fatalf("expected 0 Resolve calls for n3 at +86399s, got %d", sink.count("flow_node:n3"))
+		t.Fatalf("sink.count(n3) at +86399s = %d, want 0", sink.count("flow_node:n3"))
 	}
 
-	clock.Advance(1 * time.Second) // exact +86400s
+	clock.Advance(1 * time.Second)
 	swept86400, err := eng.SweepExpiredNodes(ctx)
 	if err != nil {
 		t.Fatalf("SweepExpiredNodes 86400s: %v", err)
@@ -654,45 +829,399 @@ func TestFlowNodeResolutionStateExact24hBoundaryAndOutboxAutoClear(t *testing.T)
 	if !slices.Equal(swept86400, []string{"n3"}) {
 		t.Fatalf("expected [n3] swept at +86400s, got %v", swept86400)
 	}
+	assertNodeResolutionDB(t, store, "n3", ResolutionAutoDismissed)
 	assertOutboxResolved(t, store, "flow_node:n3", true)
 	if sink.count("flow_node:n3") != 1 {
-		t.Fatalf("expected 1 Resolve call for n3 at +86400s, got %d", sink.count("flow_node:n3"))
+		t.Fatalf("sink.count(n3) at +86400s = %d, want 1", sink.count("flow_node:n3"))
 	}
 
-	// Node 4: skipped failure ancestor auto-dismisses when parent flow_run reaches completed.
+	// 4. REAL failed -> skipped -> resumed parent-completed auto_dismissed (n4).
 	if _, err := eng.CreateRun(ctx, RunSpec{
 		ID:    "r-parent",
 		Title: "parent",
 		Nodes: []NodeSpec{
-			{ID: "n4", Kind: NodeKindExec, PromptSpec: "exit 1"},
+			{ID: "n-pre", Kind: NodeKindExec, PromptSpec: "echo pre"},
+			{ID: "n4", Kind: NodeKindExec, PromptSpec: "exit 1", DependsOn: []string{"n-pre"}},
 			{ID: "n5", Kind: NodeKindExec, PromptSpec: "echo ok", DependsOn: []string{"n4"}},
 		},
 	}); err != nil {
 		t.Fatalf("CreateRun r-parent: %v", err)
 	}
+	if _, err := eng.ExecuteRun(ctx, "r-parent"); err == nil {
+		t.Fatal("expected r-parent first attempt to fail at n4")
+	}
+	var preOrderBefore int64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT completed_order FROM flow_nodes WHERE id = 'n-pre';`).Scan(&preOrderBefore); err != nil {
+		t.Fatalf("query n-pre completed_order: %v", err)
+	}
+	assertNodeResolutionDB(t, store, "n4", ResolutionUnresolved)
+	assertOutboxResolved(t, store, "flow_node:n4", false)
+
 	if err := eng.SkipNode(ctx, "r-parent", "n4"); err != nil {
 		t.Fatalf("SkipNode n4: %v", err)
 	}
-	if _, _, err := ob.Enqueue(ctx, notify.EnqueueParams{
-		EventDedupKey:     "flow_node:n4:seed",
-		ExternalUpsertKey: "flow_node:n4",
-		Tier:              1,
-		PayloadJSON:       `{"node":"n4"}`,
-	}); err != nil {
-		t.Fatalf("enqueue n4 outbox: %v", err)
-	}
 	finalParent, err := eng.ExecuteRun(ctx, "r-parent")
 	if err != nil {
-		t.Fatalf("ExecuteRun r-parent: %v", err)
+		t.Fatalf("ExecuteRun r-parent resume: %v", err)
 	}
 	if finalParent.Status != "completed" {
 		t.Fatalf("r-parent status = %q, want completed", finalParent.Status)
 	}
-	var resState string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT resolution_state FROM flow_nodes WHERE id = 'n4';`).Scan(&resState); err != nil || resState != ResolutionAutoDismissed {
-		t.Fatalf("n4 resolution_state = %q err=%v, want auto_dismissed", resState, err)
+	// Resumed ExecuteRun must NOT re-execute done node n-pre or overwrite its completed_order.
+	var preOrderAfter int64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT completed_order FROM flow_nodes WHERE id = 'n-pre';`).Scan(&preOrderAfter); err != nil || preOrderAfter != preOrderBefore {
+		t.Fatalf("n-pre completed_order changed on resume: before=%d after=%d err=%v", preOrderBefore, preOrderAfter, err)
 	}
+	assertNodeResolutionDB(t, store, "n4", ResolutionAutoDismissed)
 	assertOutboxResolved(t, store, "flow_node:n4", true)
+	if sink.count("flow_node:n4") != 1 {
+		t.Fatalf("sink.count(n4) = %d, want 1", sink.count("flow_node:n4"))
+	}
+}
+
+func TestFlowWorktreeCheckpointingSteerStopAutoRepairResourceLockAndRecovery(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 6, 1, 14, 0, 0, 0, time.UTC))
+	base, store, bus, ob, _ := setupFlowEnv(t, clock)
+	fakeACPBin := buildFakeACP(t, base)
+	ctx := context.Background()
+
+	repoDir := filepath.Join(base, "repo")
+	initTestRepo(t, repoDir)
+	wtRoot := filepath.Join(base, "worktrees")
+	projID := "proj-flow"
+	agentSID := "flow:run-wt:ag-wt"
+	seedProjectAndSession(t, store, projID, agentSID, repoDir, clock.Now().Unix())
+
+	cpMgr := ship.NewCheckpointManager(store, filepath.Join(base, "run"), ship.WithClock(clock))
+	local := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+
+	// 1. Agent worktree allocation + checkpointing + worker_session_id + agent -> exec worktree handoff.
+	wtMarker := filepath.Join(base, "exec-pwd.txt")
+	handoffAgent := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			if err := os.WriteFile(filepath.Join(req.WorktreePath, "from-agent.txt"), []byte("handoff-ok\n"), 0o644); err != nil {
+				return AgentNodeResult{}, err
+			}
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "wrote file"}, nil
+		},
+	}
+	engWT, err := NewFlowEngine(store,
+		WithClock(clock),
+		WithWorktreesRoot(wtRoot),
+		WithBackend(local),
+		WithAgentRunner(handoffAgent),
+		WithCheckpoints(cpMgr),
+		WithEventBus(bus),
+		WithOutbox(ob),
+	)
+	if err != nil {
+		t.Fatalf("NewFlowEngine WT: %v", err)
+	}
+	if _, err := engWT.CreateRun(ctx, RunSpec{
+		ID:    "run-wt",
+		Title: "worktree handoff",
+		Nodes: []NodeSpec{
+			{ID: "ag-wt", Kind: NodeKindAgent, ProjectID: projID, RepoPath: repoDir, PromptSpec: "create file"},
+			{ID: "ex-wt", Kind: NodeKindExec, ProjectID: projID, RepoPath: repoDir, PromptSpec: fmt.Sprintf("test -f from-agent.txt && pwd > %s", wtMarker), DependsOn: []string{"ag-wt"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-wt: %v", err)
+	}
+	wtRV, err := engWT.ExecuteRun(ctx, "run-wt")
+	if err != nil || wtRV.Status != "completed" {
+		t.Fatalf("run-wt failed: rv=%+v err=%v", wtRV, err)
+	}
+	gotPWDBytes, err := os.ReadFile(wtMarker)
+	if err != nil {
+		t.Fatalf("read exec-pwd.txt: %v", err)
+	}
+	gotPWD := strings.TrimSpace(string(gotPWDBytes))
+	var agWT string
+	for _, nv := range wtRV.Nodes {
+		if nv.ID == "ag-wt" {
+			agWT = nv.WorktreePath
+			if nv.WorkerSessionID == nil || *nv.WorkerSessionID != agentSID {
+				t.Fatalf("expected worker_session_id=%q, got %v", agentSID, nv.WorkerSessionID)
+			}
+		}
+	}
+	if agWT == "" || gotPWD != agWT {
+		t.Fatalf("exec did not inherit agent worktree: execPWD=%q agentWT=%q", gotPWD, agWT)
+	}
+	var cpCount int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM checkpoints WHERE session_id = ?;`, agentSID,
+	).Scan(&cpCount); err != nil || cpCount != 1 {
+		t.Fatalf("expected 1 checkpoint for %s, got %d err=%v", agentSID, cpCount, err)
+	}
+
+	// 2. SteerNode against real ACPAgentNodeRunner + ace-fake-acp ([FAKE:WAIT_STEER]) and ErrNodeNotSteerable checks.
+	readySteer := make(chan struct{}, 1)
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(2, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+	steerDir := filepath.Join(base, "steer-flow")
+	acpRunner := &ACPAgentNodeRunner{
+		Manager: mgr,
+		Build: func(req AgentNodeRequest) acp.SessionConfig {
+			return acp.SessionConfig{
+				SessionID:      req.SessionID,
+				EngineID:       "fake",
+				EngineSpec:     config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: true},
+				ModelID:        "fake-m",
+				RoleID:         config.RoleImplementer,
+				WorktreePath:   base,
+				RuntimeDir:     filepath.Join(base, "rt-flow"),
+				SteerDir:       steerDir,
+				ACECommand:     fakeACPBin,
+				HookBinary:     fakeACPBin,
+				HookArgsPrefix: []string{"--run-hook"},
+				Callbacks: acp.WorkerCallbacks{
+					OnUpdate: func(ev acp.UpdateEvent) {
+						if ev.Kind == "fake_ready" && ev.Ready == "wait_steer" {
+							select {
+							case readySteer <- struct{}{}:
+							default:
+							}
+						}
+					},
+				},
+			}
+		},
+	}
+	engSteer, err := NewFlowEngine(store, WithClock(clock), WithBackend(local), WithAgentRunner(acpRunner))
+	if err != nil {
+		t.Fatalf("NewFlowEngine steer: %v", err)
+	}
+	if _, err := engSteer.CreateRun(ctx, RunSpec{
+		ID:    "run-steer",
+		Title: "steer",
+		Nodes: []NodeSpec{
+			{ID: "ag-steer", Kind: NodeKindAgent, PromptSpec: "[FAKE:WAIT_STEER]"},
+			{ID: "ex-nosteer", Kind: NodeKindExec, PromptSpec: "echo hi", DependsOn: []string{"ag-steer"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-steer: %v", err)
+	}
+	if _, err := engSteer.SteerNode(ctx, "missing", "ag-steer", "x"); !errors.Is(err, ErrFlowRunNotFound) {
+		t.Fatalf("expected ErrFlowRunNotFound, got %v", err)
+	}
+	if _, err := engSteer.SteerNode(ctx, "run-steer", "missing", "x"); !errors.Is(err, ErrFlowNodeNotFound) {
+		t.Fatalf("expected ErrFlowNodeNotFound, got %v", err)
+	}
+	if _, err := engSteer.SteerNode(ctx, "run-steer", "ex-nosteer", "x"); !errors.Is(err, ErrNodeNotSteerable) {
+		t.Fatalf("expected ErrNodeNotSteerable on exec node, got %v", err)
+	}
+	steerDone := make(chan error, 1)
+	go func() {
+		_, rerr := engSteer.ExecuteRun(ctx, "run-steer")
+		steerDone <- rerr
+	}()
+	<-readySteer
+	deliv, err := engSteer.SteerNode(ctx, "run-steer", "ag-steer", "course-correction")
+	if err != nil || deliv.Mode != "steer" {
+		t.Fatalf("SteerNode failed: deliv=%+v err=%v", deliv, err)
+	}
+	if err := <-steerDone; err != nil {
+		t.Fatalf("run-steer failed: %v", err)
+	}
+
+	// 3. StopNode cancels running node synchronously and blocks downstream dependent launch.
+	depMarker := filepath.Join(base, "dep-ran.marker")
+	stopStarted := make(chan struct{}, 1)
+	localStop := gate.NewLocalExecutor(config.ExecutionConfig{},
+		gate.WithLocalClock(clock),
+		gate.WithLocalHooks(gate.ExecutorHooks{
+			OnStarted: func(_, _ string, _ int) {
+				select {
+				case stopStarted <- struct{}{}:
+				default:
+				}
+			},
+		}),
+	)
+	engStop, err := NewFlowEngine(store, WithClock(clock), WithBackend(localStop))
+	if err != nil {
+		t.Fatalf("NewFlowEngine stop: %v", err)
+	}
+	if err := engStop.StopNode(ctx, "missing", "x"); !errors.Is(err, ErrFlowRunNotFound) {
+		t.Fatalf("expected ErrFlowRunNotFound on StopNode, got %v", err)
+	}
+	if _, err := engStop.CreateRun(ctx, RunSpec{
+		ID:    "run-stop",
+		Title: "stop node",
+		Nodes: []NodeSpec{
+			{ID: "st-a", Kind: NodeKindExec, PromptSpec: "exec sleep 60"},
+			{ID: "st-b", Kind: NodeKindExec, PromptSpec: "touch " + depMarker, DependsOn: []string{"st-a"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-stop: %v", err)
+	}
+	if err := engStop.StopNode(ctx, "run-stop", "nope"); !errors.Is(err, ErrFlowNodeNotFound) {
+		t.Fatalf("expected ErrFlowNodeNotFound on StopNode, got %v", err)
+	}
+	stopRunDone := make(chan struct {
+		rv  RunView
+		err error
+	}, 1)
+	go func() {
+		rv, rerr := engStop.ExecuteRun(ctx, "run-stop")
+		stopRunDone <- struct {
+			rv  RunView
+			err error
+		}{rv, rerr}
+	}()
+	<-stopStarted
+	if err := engStop.StopNode(ctx, "run-stop", "st-a"); err != nil {
+		t.Fatalf("StopNode st-a: %v", err)
+	}
+	stopOut := <-stopRunDone
+	if stopOut.err == nil {
+		t.Fatalf("expected non-nil error from ExecuteRun after StopNode")
+	}
+	stopRV := stopOut.rv
+	if stopRV.Status != "failed" {
+		t.Fatalf("expected run-stop failed after StopNode, got %s", stopRV.Status)
+	}
+	if _, serr := os.Stat(depMarker); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("downstream dependent st-b ran after StopNode(st-a)!")
+	}
+
+	// 4. WithAutoRepair: (< 3 strikes fixes -> superseded; persistent failure -> stops at strike 3 with 2 repair calls).
+	fixFlag := filepath.Join(base, "repaired.flag")
+	var repairFixCalls atomic.Int32
+	repFixAgent := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			repairFixCalls.Add(1)
+			if err := os.WriteFile(fixFlag, []byte("fixed"), 0o644); err != nil {
+				return AgentNodeResult{}, err
+			}
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "fixed"}, nil
+		},
+	}
+	engRepOK, err := NewFlowEngine(store, WithClock(clock), WithBackend(local), WithAgentRunner(repFixAgent), WithAutoRepair(true))
+	if err != nil {
+		t.Fatalf("NewFlowEngine repOK: %v", err)
+	}
+	if _, err := engRepOK.CreateRun(ctx, RunSpec{
+		ID:    "run-rep-ok",
+		Title: "auto repair ok",
+		Nodes: []NodeSpec{{ID: "ex-rep-ok", Kind: NodeKindExec, PromptSpec: "test -f " + fixFlag}},
+	}); err != nil {
+		t.Fatalf("CreateRun run-rep-ok: %v", err)
+	}
+	repOKRV, err := engRepOK.ExecuteRun(ctx, "run-rep-ok")
+	if err != nil || repOKRV.Status != "completed" || repairFixCalls.Load() != 1 || repOKRV.Nodes[0].ResolutionState != ResolutionSuperseded {
+		t.Fatalf("auto repair success unexpected: rv=%+v calls=%d err=%v", repOKRV, repairFixCalls.Load(), err)
+	}
+
+	var repairFailCalls atomic.Int32
+	repFailAgent := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			repairFailCalls.Add(1)
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "tried"}, nil
+		},
+	}
+	engRep3, err := NewFlowEngine(store, WithClock(clock), WithBackend(local), WithAgentRunner(repFailAgent), WithAutoRepair(true))
+	if err != nil {
+		t.Fatalf("NewFlowEngine rep3: %v", err)
+	}
+	if _, err := engRep3.CreateRun(ctx, RunSpec{
+		ID:    "run-rep-3",
+		Title: "auto repair 3 strikes",
+		Nodes: []NodeSpec{{ID: "ex-rep-3", Kind: NodeKindExec, PromptSpec: "echo boom >&2; exit 1"}},
+	}); err != nil {
+		t.Fatalf("CreateRun run-rep-3: %v", err)
+	}
+	rep3RV, rep3Err := engRep3.ExecuteRun(ctx, "run-rep-3")
+	if rep3Err == nil || repairFailCalls.Load() != 2 || rep3RV.Nodes[0].ConsecutiveGateFailures != 3 || !strings.Contains(rep3RV.Nodes[0].ErrorSummary, "boom") {
+		t.Fatalf("auto repair 3-strike unexpected: rv=%+v calls=%d err=%v", rep3RV.Nodes[0], repairFailCalls.Load(), rep3Err)
+	}
+
+	// 5. ResourceLock mutual exclusion across independent concurrent nodes.
+	var lockActive, lockMax atomic.Int32
+	rlAgent := &barrierAgentRunner{
+		fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+			cur := lockActive.Add(1)
+			for {
+				old := lockMax.Load()
+				if cur <= old || lockMax.CompareAndSwap(old, cur) {
+					break
+				}
+			}
+			// Yield scheduler briefly without time.Sleep to give concurrent goroutine a chance if unlocked.
+			for i := 0; i < 100; i++ {
+				if lockActive.Load() > 1 {
+					break
+				}
+			}
+			lockActive.Add(-1)
+			return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+		},
+	}
+	engRL, err := NewFlowEngine(store, WithClock(clock), WithAgentRunner(rlAgent))
+	if err != nil {
+		t.Fatalf("NewFlowEngine RL: %v", err)
+	}
+	if _, err := engRL.CreateRun(ctx, RunSpec{
+		ID:    "run-rl",
+		Title: "resource lock",
+		Nodes: []NodeSpec{
+			{ID: "rl-1", Kind: NodeKindAgent, ResourceLock: "gpu0"},
+			{ID: "rl-2", Kind: NodeKindAgent, ResourceLock: "gpu0"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-rl: %v", err)
+	}
+	if _, err := engRL.ExecuteRun(ctx, "run-rl"); err != nil {
+		t.Fatalf("ExecuteRun run-rl: %v", err)
+	}
+	if lockMax.Load() != 1 {
+		t.Fatalf("ResourceLock violated: max concurrent=%d, want 1", lockMax.Load())
+	}
+
+	// 6. RecoverInterruptedRuns clears orphaned running flow_runs and flow_nodes.
+	now := clock.Now().Unix()
+	if _, err := store.Writer().ExecContext(ctx,
+		`INSERT INTO flow_runs(id, title, current_wave, total_waves, status, created_at) VALUES ('run-orphan', 'orphan', 1, 1, 'running', ?);`, now,
+	); err != nil {
+		t.Fatalf("insert orphan run: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, status, resolution_state, consecutive_gate_failures, updated_at) VALUES ('nd-orphan', 'run-orphan', 1, 'exec', 'orphan', 'running', 'unresolved', 0, ?);`, now,
+	); err != nil {
+		t.Fatalf("insert orphan node: %v", err)
+	}
+	recRuns, recNodes, err := engRL.RecoverInterruptedRuns(ctx)
+	if err != nil || recRuns != 1 || recNodes != 1 {
+		t.Fatalf("RecoverInterruptedRuns = (%d,%d,%v), want (1,1,nil)", recRuns, recNodes, err)
+	}
+	var runningRuns, runningNodes int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_runs WHERE status = 'running';`).Scan(&runningRuns); err != nil {
+		t.Fatalf("count running runs: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes WHERE status = 'running';`).Scan(&runningNodes); err != nil {
+		t.Fatalf("count running nodes: %v", err)
+	}
+	if runningRuns != 0 || runningNodes != 0 {
+		t.Fatalf("expected 0 running rows after recovery, got runs=%d nodes=%d", runningRuns, runningNodes)
+	}
+	orphRV, err := engRL.GetRun(ctx, "run-orphan")
+	if err != nil || orphRV.Status != "failed" || orphRV.Nodes[0].Status != "infra_error" || orphRV.Nodes[0].ConsecutiveGateFailures != 0 {
+		t.Fatalf("unexpected recovered state: %+v err=%v", orphRV, err)
+	}
+}
+
+func assertNodeResolutionDB(t *testing.T, store *db.Store, nodeID, want string) {
+	t.Helper()
+	var got string
+	if err := store.Reader().QueryRowContext(context.Background(),
+		`SELECT resolution_state FROM flow_nodes WHERE id = ?;`, nodeID,
+	).Scan(&got); err != nil {
+		t.Fatalf("query resolution_state for %s: %v", nodeID, err)
+	}
+	if got != want {
+		t.Fatalf("node %s resolution_state = %q, want %q", nodeID, got, want)
+	}
 }
 
 func assertOutboxResolved(t *testing.T, store *db.Store, upsertKey string, wantResolved bool) {

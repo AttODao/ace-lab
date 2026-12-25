@@ -136,6 +136,14 @@ func NewCheckpointManager(store *db.Store, runtimeDir string, opts ...Checkpoint
 	return m
 }
 
+// PreTurnRequest describes worktree snapshot capture immediately before a turn executes.
+type PreTurnRequest struct {
+	SessionID        string
+	PrimaryProjectID *string
+	WorktreePath     string
+	TurnSeq          int
+}
+
 // PreTurnSnapshot captures the worktree state immediately before a turn executes.
 type PreTurnSnapshot struct {
 	PreTreeSHA   *string
@@ -199,25 +207,48 @@ func isProjectless(primaryProjectID *string) bool {
 
 // CapturePreTurn records the pre-turn shadow tree SHA and pre-existing untracked files
 // (such as .env) so subsequent checkpoints only mark newly created untracked files as
-// agent-created. Projectless sessions return empty nil-SHA snapshots with zero git calls.
-func (m *CheckpointManager) CapturePreTurn(ctx context.Context, primaryProjectID *string, worktreePath string) (PreTurnSnapshot, error) {
-	if isProjectless(primaryProjectID) {
+// agent-created. Prior turns' agent-created untracked files for req.SessionID are excluded
+// from PreUntracked and preserved in PreTreeSHA so multi-turn rewinds keep earlier turns'
+// files while never capturing or deleting pre-existing .env. Projectless sessions return
+// empty nil-SHA snapshots with zero git calls.
+func (m *CheckpointManager) CapturePreTurn(ctx context.Context, req PreTurnRequest) (PreTurnSnapshot, error) {
+	if isProjectless(req.PrimaryProjectID) {
 		return PreTurnSnapshot{}, nil
 	}
+	priorAgent, err := m.loadPriorAgentCreatedUntracked(ctx, req.SessionID, req.TurnSeq)
+	if err != nil {
+		return PreTurnSnapshot{}, err
+	}
+	priorSet := stringSet(priorAgent)
+
 	var snap PreTurnSnapshot
-	err := gitlock.WithWorktreeLock(ctx, worktreePath, func() error {
-		untracked, uerr := listUntrackedFiles(ctx, worktreePath)
+	err = gitlock.WithWorktreeLock(ctx, req.WorktreePath, func() error {
+		untracked, uerr := listUntrackedFiles(ctx, req.WorktreePath)
 		if uerr != nil {
 			return uerr
 		}
-		preSet := stringSet(untracked)
-		treeSHA, skipped, terr := m.writeShadowTree(ctx, worktreePath, preSet, nil)
+		preUntracked := make([]string, 0, len(untracked))
+		for _, p := range untracked {
+			if !priorSet[p] {
+				preUntracked = append(preUntracked, p)
+			}
+		}
+		submodules, serr := detectSubmodules(ctx, req.WorktreePath)
+		if serr != nil {
+			return serr
+		}
+		includePrior, ierr := existingNonSkippedPaths(req.WorktreePath, priorAgent, submodules)
+		if ierr != nil {
+			return ierr
+		}
+		preSet := stringSet(preUntracked)
+		treeSHA, skipped, terr := m.writeShadowTree(ctx, req.WorktreePath, preSet, includePrior)
 		if terr != nil {
 			return terr
 		}
 		snap = PreTurnSnapshot{
 			PreTreeSHA:   &treeSHA,
-			PreUntracked: untracked,
+			PreUntracked: preUntracked,
 			SkippedPaths: skipped,
 		}
 		return nil
@@ -252,10 +283,22 @@ func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCh
 		return info, nil
 	}
 
+	priorAgent, err := m.loadPriorAgentCreatedUntracked(ctx, req.SessionID, req.TurnSeq)
+	if err != nil {
+		return CheckpointInfo{}, err
+	}
+	priorAgentSet := stringSet(priorAgent)
+
 	var preUntracked map[string]bool
 	var preTreeSHA string
-	if req.PreSnapshot != nil {
-		preUntracked = stringSet(req.PreSnapshot.PreUntracked)
+	hasPreSnapshot := req.PreSnapshot != nil
+	if hasPreSnapshot {
+		preUntracked = make(map[string]bool, len(req.PreSnapshot.PreUntracked))
+		for _, p := range req.PreSnapshot.PreUntracked {
+			if !priorAgentSet[p] {
+				preUntracked[p] = true
+			}
+		}
 		if req.PreSnapshot.PreTreeSHA != nil {
 			preTreeSHA = *req.PreSnapshot.PreTreeSHA
 			p := preTreeSHA
@@ -267,7 +310,7 @@ func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCh
 
 	var postTreeSHA string
 	var gitCommonDir string
-	err := gitlock.WithWorktreeLock(ctx, req.WorktreePath, func() error {
+	err = gitlock.WithWorktreeLock(ctx, req.WorktreePath, func() error {
 		var cerr error
 		gitCommonDir, cerr = resolveGitCommonDir(ctx, req.WorktreePath)
 		if cerr != nil {
@@ -284,6 +327,16 @@ func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCh
 			return uerr
 		}
 
+		// When PreSnapshot is nil, treat all non-session-owned untracked files as
+		// pre-existing so files like .env are never claimed or deleted on rewind.
+		if !hasPreSnapshot {
+			for _, p := range postUntracked {
+				if !priorAgentSet[p] {
+					preUntracked[p] = true
+				}
+			}
+		}
+
 		var skipped []string
 		skippedSet := make(map[string]bool)
 		addSkipped := func(p string) {
@@ -298,10 +351,11 @@ func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCh
 			}
 		}
 
-		// Record only newly created untracked files that are not skipped.
+		// Record only newly created untracked files that are not skipped and not already
+		// owned by prior turns.
 		var agentCreated []string
 		for _, p := range postUntracked {
-			if preUntracked[p] {
+			if preUntracked[p] || priorAgentSet[p] {
 				continue
 			}
 			skip, reasonErr := shouldSkipWorkingPath(req.WorktreePath, p, submodules)
@@ -316,9 +370,18 @@ func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCh
 		}
 		sort.Strings(agentCreated)
 
+		includePrior, ierr := existingNonSkippedPaths(req.WorktreePath, priorAgent, submodules)
+		if ierr != nil {
+			return ierr
+		}
+		includeSet := stringSet(agentCreated)
+		for _, p := range includePrior {
+			includeSet[p] = true
+		}
+
 		var treeSkipped []string
 		var terr error
-		postTreeSHA, treeSkipped, terr = m.writeShadowTree(ctx, req.WorktreePath, preUntracked, agentCreated)
+		postTreeSHA, treeSkipped, terr = m.writeShadowTree(ctx, req.WorktreePath, preUntracked, sortedKeys(includeSet))
 		if terr != nil {
 			return terr
 		}
@@ -484,18 +547,28 @@ func (m *CheckpointManager) Rewind(ctx context.Context, req RewindRequest) (Rewi
 	if err != nil {
 		return RewindResult{}, err
 	}
-	// Aggregate agent-created untracked files for turns >= req.TurnSeq so rewinding across
-	// multiple turns cleans up every agent-created file without touching pre-existing .env.
+	// Aggregate agent-created untracked files and skipped paths for turns >= req.TurnSeq
+	// so rewinding across multiple turns cleans up every agent-created file without touching
+	// pre-existing .env or any skipped artifacts.
 	agentFiles, err := m.loadAgentCreatedUntrackedFrom(ctx, req.SessionID, req.TurnSeq)
 	if err != nil {
 		return RewindResult{}, err
 	}
+	skippedPaths, err := m.loadSkippedPathsFrom(ctx, req.SessionID, req.TurnSeq)
+	if err != nil {
+		return RewindResult{}, err
+	}
+	skippedSet := stringSet(skippedPaths)
+	for _, sp := range cp.SkippedPaths {
+		skippedSet[sp] = true
+	}
+	skippedPaths = sortedKeys(skippedSet)
 
 	res := RewindResult{
 		Mode:                  req.Mode,
 		TurnSeq:               req.TurnSeq,
 		UserPromptRaw:         cp.UserPromptRaw,
-		SkippedPaths:          nonNilSlice(cp.SkippedPaths),
+		SkippedPaths:          nonNilSlice(skippedPaths),
 		AgentCreatedUntracked: nonNilSlice(agentFiles),
 	}
 	if cp.PreTreeSHA != nil {
@@ -520,7 +593,7 @@ func (m *CheckpointManager) Rewind(ctx context.Context, req RewindRequest) (Rewi
 
 	case RewindCodeOnly, RewindBoth:
 		if !isProjectless(req.PrimaryProjectID) && cp.PreTreeSHA != nil && *cp.PreTreeSHA != "" {
-			deleted, rerr := m.restoreTree(ctx, req.WorktreePath, *cp.PreTreeSHA, agentFiles)
+			deleted, rerr := m.restoreTree(ctx, req.WorktreePath, *cp.PreTreeSHA, agentFiles, skippedPaths)
 			if rerr != nil {
 				return RewindResult{}, rerr
 			}
@@ -544,11 +617,32 @@ func (m *CheckpointManager) Rewind(ctx context.Context, req RewindRequest) (Rewi
 			}
 			return res, nil
 		}
-		// RewindBoth: kill active ACP worker PGID and replay Stage 1 history for turns 1..N-1.
+		// RewindBoth: kill active ACP worker PGID, delete superseded refs & DB checkpoints
+		// for turn_seq >= req.TurnSeq, and replay Stage 1 history for turns 1..N-1.
 		if m.workers != nil {
 			if err := m.workers.KillWorker(ctx, req.SessionID); err != nil {
 				return RewindResult{}, fmt.Errorf("ship: kill worker during rewind both: %w", err)
 			}
+		}
+		if !isProjectless(req.PrimaryProjectID) && strings.TrimSpace(req.WorktreePath) != "" {
+			gitCommonDir, gerr := resolveGitCommonDir(ctx, req.WorktreePath)
+			if gerr != nil {
+				return RewindResult{}, gerr
+			}
+			safeSID := sanitizeRefSegment(req.SessionID)
+			if err := gitlock.WithRepoRefLock(ctx, gitCommonDir, func() error {
+				return deleteSessionRefsFromLocked(ctx, req.WorktreePath, safeSID, req.TurnSeq)
+			}); err != nil {
+				return RewindResult{}, err
+			}
+		}
+		if _, err := m.store.Writer().ExecContext(ctx,
+			`DELETE FROM checkpoints WHERE session_id = ? AND turn_seq >= ?;`,
+			req.SessionID, req.TurnSeq,
+		); err != nil {
+			return RewindResult{}, fmt.Errorf("ship: delete abandoned checkpoints: %w", err)
+		}
+		if m.workers != nil {
 			upto := req.TurnSeq - 1
 			if upto < 0 {
 				upto = 0
@@ -562,7 +656,7 @@ func (m *CheckpointManager) Rewind(ctx context.Context, req RewindRequest) (Rewi
 	return res, nil
 }
 
-func (m *CheckpointManager) restoreTree(ctx context.Context, worktreePath, targetTree string, agentCreated []string) ([]string, error) {
+func (m *CheckpointManager) restoreTree(ctx context.Context, worktreePath, targetTree string, agentCreated, skippedPaths []string) ([]string, error) {
 	var deleted []string
 	err := gitlock.WithWorktreeLock(ctx, worktreePath, func() error {
 		targetFiles, terr := listTreePaths(ctx, worktreePath, targetTree)
@@ -583,30 +677,45 @@ func (m *CheckpointManager) restoreTree(ctx context.Context, worktreePath, targe
 		if serr != nil {
 			return serr
 		}
+		skippedSet := stringSet(skippedPaths)
 
-		// Delete agent-created untracked files and tracked files absent from targetTree.
-		// Pre-existing untracked files (like .env) and submodules are never removed.
-		removeSet := make(map[string]bool)
-		for _, p := range agentCreated {
-			if !targetSet[p] && !submodules[p] {
-				removeSet[p] = true
-			}
-		}
-		for _, p := range headFiles {
-			if !targetSet[p] && !submodules[p] {
-				removeSet[p] = true
-			}
-		}
-
-		removeList := sortedKeys(removeSet)
 		absWT, aerr := filepath.Abs(worktreePath)
 		if aerr != nil {
 			return fmt.Errorf("ship: abs worktree: %w", aerr)
 		}
-		for _, rel := range removeList {
+
+		// Delete agent-created untracked files and non-skipped tracked files absent from
+		// targetTree. Pre-existing untracked files (like .env), skipped artifacts, and
+		// submodules are never removed, and symlink parent segments are never traversed.
+		candidateSet := make(map[string]bool)
+		for _, p := range agentCreated {
+			if !targetSet[p] && !submodules[p] {
+				candidateSet[p] = true
+			}
+		}
+		for _, p := range headFiles {
+			if !targetSet[p] && !submodules[p] {
+				candidateSet[p] = true
+			}
+		}
+
+		for _, rel := range sortedKeys(candidateSet) {
+			if isPathInSkippedSet(rel, skippedSet) || isSkippedFile(rel, filepath.Base(rel), 0) {
+				continue
+			}
 			full, ferr := safeJoinWithin(absWT, rel)
 			if ferr != nil {
 				return ferr
+			}
+			if verr := verifyNoSymlinkComponents(absWT, rel); verr != nil {
+				return verr
+			}
+			skip, skerr := shouldSkipWorkingPath(worktreePath, rel, submodules)
+			if skerr != nil {
+				return skerr
+			}
+			if skip {
+				continue
 			}
 			info, lerr := os.Lstat(full)
 			if errors.Is(lerr, os.ErrNotExist) {
@@ -614,6 +723,9 @@ func (m *CheckpointManager) restoreTree(ctx context.Context, worktreePath, targe
 			}
 			if lerr != nil {
 				return fmt.Errorf("ship: lstat %s: %w", rel, lerr)
+			}
+			if isSkippedFile(rel, filepath.Base(rel), info.Mode()) {
+				continue
 			}
 			if info.IsDir() {
 				continue
@@ -844,7 +956,8 @@ func (m *CheckpointManager) persistCheckpoint(ctx context.Context, info Checkpoi
 			agent_created_untracked_json = excluded.agent_created_untracked_json,
 			skipped_paths_json = excluded.skipped_paths_json,
 			changed_files_text = excluded.changed_files_text,
-			verification_status = excluded.verification_status;`,
+			verification_status = excluded.verification_status,
+			created_at = excluded.created_at;`,
 		info.SessionID, info.TurnSeq, info.UserPromptRaw, info.PreTreeSHA, info.PostTreeSHA,
 		string(agentJSON), string(skippedJSON), changedText, verificationStatus, info.CreatedAt,
 	); err != nil {
@@ -897,24 +1010,51 @@ func (m *CheckpointManager) loadCheckpoint(ctx context.Context, sessionID string
 }
 
 func (m *CheckpointManager) loadAgentCreatedUntrackedFrom(ctx context.Context, sessionID string, fromTurn int) ([]string, error) {
-	rows, err := m.store.Reader().QueryContext(ctx,
+	return m.loadJSONStringSet(ctx, "agent_created_untracked_json",
 		`SELECT agent_created_untracked_json FROM checkpoints WHERE session_id = ? AND turn_seq >= ? ORDER BY turn_seq ASC;`,
 		sessionID, fromTurn,
 	)
+}
+
+func (m *CheckpointManager) loadPriorAgentCreatedUntracked(ctx context.Context, sessionID string, beforeTurn int) ([]string, error) {
+	if m.store == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, nil
+	}
+	if beforeTurn > 0 {
+		return m.loadJSONStringSet(ctx, "agent_created_untracked_json",
+			`SELECT agent_created_untracked_json FROM checkpoints WHERE session_id = ? AND turn_seq < ? ORDER BY turn_seq ASC;`,
+			sessionID, beforeTurn,
+		)
+	}
+	return m.loadJSONStringSet(ctx, "agent_created_untracked_json",
+		`SELECT agent_created_untracked_json FROM checkpoints WHERE session_id = ? ORDER BY turn_seq ASC;`,
+		sessionID,
+	)
+}
+
+func (m *CheckpointManager) loadSkippedPathsFrom(ctx context.Context, sessionID string, fromTurn int) ([]string, error) {
+	return m.loadJSONStringSet(ctx, "skipped_paths_json",
+		`SELECT skipped_paths_json FROM checkpoints WHERE session_id = ? AND turn_seq >= ? ORDER BY turn_seq ASC;`,
+		sessionID, fromTurn,
+	)
+}
+
+func (m *CheckpointManager) loadJSONStringSet(ctx context.Context, col, query string, args ...any) ([]string, error) {
+	rows, err := m.store.Reader().QueryContext(ctx, query, args...)
 	if err != nil {
-		return nil, fmt.Errorf("ship: query agent_created_untracked: %w", err)
+		return nil, fmt.Errorf("ship: query %s: %w", col, err)
 	}
 	seen := make(map[string]bool)
 	for rows.Next() {
 		var raw string
 		if serr := rows.Scan(&raw); serr != nil {
 			cerr := rows.Close()
-			return nil, errors.Join(fmt.Errorf("ship: scan agent_created_untracked: %w", serr), cerr)
+			return nil, errors.Join(fmt.Errorf("ship: scan %s: %w", col, serr), cerr)
 		}
 		var list []string
 		if jerr := json.Unmarshal([]byte(raw), &list); jerr != nil {
 			cerr := rows.Close()
-			return nil, errors.Join(fmt.Errorf("ship: decode agent_created_untracked: %w", jerr), cerr)
+			return nil, errors.Join(fmt.Errorf("ship: decode %s: %w", col, jerr), cerr)
 		}
 		for _, p := range list {
 			seen[p] = true
@@ -922,21 +1062,87 @@ func (m *CheckpointManager) loadAgentCreatedUntrackedFrom(ctx context.Context, s
 	}
 	if rerr := rows.Err(); rerr != nil {
 		cerr := rows.Close()
-		return nil, errors.Join(fmt.Errorf("ship: iterate agent_created_untracked: %w", rerr), cerr)
+		return nil, errors.Join(fmt.Errorf("ship: iterate %s: %w", col, rerr), cerr)
 	}
 	if cerr := rows.Close(); cerr != nil {
-		return nil, fmt.Errorf("ship: close agent_created_untracked rows: %w", cerr)
+		return nil, fmt.Errorf("ship: close %s rows: %w", col, cerr)
 	}
 	return sortedKeys(seen), nil
 }
 
+func deleteSessionRefsFromLocked(ctx context.Context, worktreePath, safeSID string, fromTurn int) error {
+	prefix := CheckpointRefPrefix + safeSID + "/"
+	out, err := runGit(ctx, worktreePath, nil, "for-each-ref", "--format=%(refname)", prefix)
+	if err != nil {
+		return err
+	}
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		turnStr := strings.TrimPrefix(line, prefix)
+		turn, convErr := strconv.Atoi(turnStr)
+		if convErr != nil || turn < fromTurn {
+			continue
+		}
+		if _, derr := runGit(ctx, worktreePath, nil, "update-ref", "-d", line); derr != nil {
+			return derr
+		}
+	}
+	return nil
+}
+
+func existingNonSkippedPaths(worktreePath string, paths []string, submodules map[string]bool) ([]string, error) {
+	if len(paths) == 0 {
+		return nil, nil
+	}
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return nil, fmt.Errorf("ship: abs worktree: %w", err)
+	}
+	var out []string
+	for _, rel := range paths {
+		rel = filepath.ToSlash(rel)
+		if _, serr := safeJoinWithin(absWT, rel); serr != nil {
+			continue
+		}
+		if verr := verifyNoSymlinkComponents(absWT, rel); verr != nil {
+			continue
+		}
+		full := filepath.Join(absWT, filepath.FromSlash(rel))
+		info, lerr := os.Lstat(full)
+		if errors.Is(lerr, os.ErrNotExist) {
+			continue
+		}
+		if lerr != nil {
+			return nil, fmt.Errorf("ship: lstat prior path %s: %w", rel, lerr)
+		}
+		if info.IsDir() {
+			continue
+		}
+		skip, skerr := shouldSkipWorkingPath(worktreePath, rel, submodules)
+		if skerr != nil {
+			return nil, skerr
+		}
+		if skip {
+			continue
+		}
+		out = append(out, rel)
+	}
+	sort.Strings(out)
+	return out, nil
+}
+
 // ShipRequest describes a post-gate shipping action.
 type ShipRequest struct {
-	SessionID        string
-	PrimaryProjectID *string
-	WorktreePath     string
-	Branch           string
-	CommitMessage    string
+	SessionID             string
+	PrimaryProjectID      *string
+	WorktreePath          string
+	Branch                string
+	CommitMessage         string
+	AgentCreatedUntracked []string
+	PreUntracked          []string
 }
 
 // ShipResult captures the outcome of ShipPolicy execution.
@@ -1004,24 +1210,100 @@ func (s *ConfiguredShipper) Ship(ctx context.Context, req ShipRequest) (ShipResu
 	}
 
 	if err := gitlock.WithWorktreeLock(ctx, req.WorktreePath, func() error {
-		if _, err := runGit(ctx, req.WorktreePath, nil, "add", "-A"); err != nil {
-			return err
+		gitCommonDir, gerr := resolveGitCommonDir(ctx, req.WorktreePath)
+		if gerr != nil {
+			return gerr
 		}
-		status, err := runGit(ctx, req.WorktreePath, nil, "status", "--porcelain")
+		submodules, serr := detectSubmodules(ctx, req.WorktreePath)
+		if serr != nil {
+			return serr
+		}
+		absWT, aerr := filepath.Abs(req.WorktreePath)
+		if aerr != nil {
+			return fmt.Errorf("ship: abs worktree: %w", aerr)
+		}
+
+		toStageSet := make(map[string]bool)
+		modDelOut, err := runGit(ctx, req.WorktreePath, nil, "ls-files", "-z", "--modified", "--deleted")
 		if err != nil {
 			return err
 		}
-		if strings.TrimSpace(status) != "" {
-			if _, err := runGit(ctx, req.WorktreePath, nil, "commit", "-m", commitMsg); err != nil {
+		for _, rel := range splitNUL(modDelOut) {
+			if isSkippedFile(rel, filepath.Base(rel), 0) || submodules[rel] {
+				continue
+			}
+			if _, serr := safeJoinWithin(absWT, rel); serr != nil {
+				return serr
+			}
+			if verr := verifyNoSymlinkComponents(absWT, rel); verr != nil {
+				return verr
+			}
+			skip, skerr := shouldSkipWorkingPath(req.WorktreePath, rel, submodules)
+			if skerr != nil {
+				return skerr
+			}
+			if skip {
+				continue
+			}
+			toStageSet[rel] = true
+		}
+
+		preSet := stringSet(req.PreUntracked)
+		for _, raw := range req.AgentCreatedUntracked {
+			rel := filepath.ToSlash(raw)
+			if rel == "" || preSet[rel] || submodules[rel] {
+				continue
+			}
+			if isSkippedFile(rel, filepath.Base(rel), 0) {
+				continue
+			}
+			full, serr := safeJoinWithin(absWT, rel)
+			if serr != nil {
+				return serr
+			}
+			if verr := verifyNoSymlinkComponents(absWT, rel); verr != nil {
+				return verr
+			}
+			if _, lerr := os.Lstat(full); errors.Is(lerr, os.ErrNotExist) {
+				continue
+			} else if lerr != nil {
+				return fmt.Errorf("ship: lstat agent-created %s: %w", rel, lerr)
+			}
+			skip, skerr := shouldSkipWorkingPath(req.WorktreePath, rel, submodules)
+			if skerr != nil {
+				return skerr
+			}
+			if skip {
+				continue
+			}
+			toStageSet[rel] = true
+		}
+
+		toStage := sortedKeys(toStageSet)
+		if len(toStage) > 0 {
+			args := append([]string{"add", "-A", "--"}, toStage...)
+			if _, err := runGit(ctx, req.WorktreePath, nil, args...); err != nil {
 				return err
 			}
 		}
-		sha, err := runGit(ctx, req.WorktreePath, nil, "rev-parse", "HEAD")
-		if err != nil {
-			return err
-		}
-		res.CommitSHA = strings.TrimSpace(sha)
-		return nil
+
+		return gitlock.WithRepoRefLock(ctx, gitCommonDir, func() error {
+			staged, serr := runGit(ctx, req.WorktreePath, nil, "diff", "--cached", "--name-only", "-z")
+			if serr != nil {
+				return serr
+			}
+			if strings.TrimSpace(staged) != "" {
+				if _, err := runGit(ctx, req.WorktreePath, nil, "commit", "-m", commitMsg); err != nil {
+					return err
+				}
+			}
+			sha, rerr := runGit(ctx, req.WorktreePath, nil, "rev-parse", "HEAD")
+			if rerr != nil {
+				return rerr
+			}
+			res.CommitSHA = strings.TrimSpace(sha)
+			return nil
+		})
 	}); err != nil {
 		return res, err
 	}
@@ -1040,7 +1322,9 @@ func (s *ConfiguredShipper) Ship(ctx context.Context, req ShipRequest) (ShipResu
 			if err != nil {
 				return res, fmt.Errorf("ship: pr_command failed: %w", err)
 			}
-			outputs = append(outputs, out)
+			if trimmed := strings.TrimSpace(out); trimmed != "" {
+				outputs = append(outputs, trimmed)
+			}
 		}
 	case "auto_merge":
 		if len(s.cfg.MergeCommand) > 0 {
@@ -1048,17 +1332,21 @@ func (s *ConfiguredShipper) Ship(ctx context.Context, req ShipRequest) (ShipResu
 			if err != nil {
 				return res, fmt.Errorf("ship: merge_command failed: %w", err)
 			}
-			outputs = append(outputs, out)
+			if trimmed := strings.TrimSpace(out); trimmed != "" {
+				outputs = append(outputs, trimmed)
+			}
 		}
 		if len(s.cfg.PostShipHook) > 0 {
 			out, err := runDirectCommand(ctx, req.WorktreePath, s.cfg.PostShipHook)
 			if err != nil {
 				return res, fmt.Errorf("ship: post_ship_hook failed: %w", err)
 			}
-			outputs = append(outputs, out)
+			if trimmed := strings.TrimSpace(out); trimmed != "" {
+				outputs = append(outputs, trimmed)
+			}
 		}
 	}
-	res.Output = strings.TrimSpace(strings.Join(outputs, "\n"))
+	res.Output = strings.Join(outputs, "\n")
 	return res, nil
 }
 
@@ -1124,6 +1412,17 @@ func PreparePromotedWorktree(
 	}
 
 	importRoot := filepath.Join(worktreePath, ScratchImportDirName)
+	if irInfo, irErr := os.Lstat(importRoot); irErr == nil {
+		if irInfo.Mode()&os.ModeSymlink != 0 || !irInfo.IsDir() {
+			return PromotedWorktreeResult{}, fmt.Errorf("%w: %s already exists as symlink or non-directory", ErrUnsafePath, ScratchImportDirName)
+		}
+	} else if !errors.Is(irErr, os.ErrNotExist) {
+		return PromotedWorktreeResult{}, fmt.Errorf("ship: lstat import root: %w", irErr)
+	}
+	absImportRoot, airErr := filepath.Abs(importRoot)
+	if airErr != nil {
+		return PromotedWorktreeResult{}, fmt.Errorf("ship: abs import root: %w", airErr)
+	}
 	walkErr := filepath.WalkDir(scratchDir, func(path string, d fs.DirEntry, werr error) error {
 		if werr != nil {
 			return werr
@@ -1143,9 +1442,6 @@ func PreparePromotedWorktree(
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
 			res.SkippedSymlinks = append(res.SkippedSymlinks, relSlash)
-			if info.IsDir() {
-				return filepath.SkipDir
-			}
 			return nil
 		}
 		if info.IsDir() {
@@ -1156,9 +1452,12 @@ func PreparePromotedWorktree(
 			return nil
 		}
 
-		dst, derr := safeJoinWithin(importRoot, relSlash)
+		dst, derr := safeJoinWithin(absImportRoot, relSlash)
 		if derr != nil {
 			return derr
+		}
+		if verr := verifyNoSymlinkComponents(absImportRoot, relSlash); verr != nil {
+			return verr
 		}
 		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
 			return fmt.Errorf("ship: mkdir scratch import parent: %w", err)
@@ -1178,7 +1477,7 @@ func PreparePromotedWorktree(
 }
 
 func copyRegularFileNoFollow(src, dst string, mode fs.FileMode) (retErr error) {
-	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW, 0)
+	in, err := os.OpenFile(src, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		return fmt.Errorf("ship: open regular scratch file %s: %w", src, err)
 	}
@@ -1199,7 +1498,7 @@ func copyRegularFileNoFollow(src, dst string, mode fs.FileMode) (retErr error) {
 	if cleanMode == 0 {
 		cleanMode = 0o644
 	}
-	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY, cleanMode)
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_EXCL|os.O_WRONLY|syscall.O_NOFOLLOW, cleanMode)
 	if err != nil {
 		return fmt.Errorf("ship: create imported file %s: %w", dst, err)
 	}
@@ -1415,6 +1714,64 @@ func safeJoinWithin(root, relSlash string) (string, error) {
 		return "", fmt.Errorf("%w: %q", ErrUnsafePath, relSlash)
 	}
 	return joined, nil
+}
+
+// verifyNoSymlinkComponents checks os.Lstat on every prefix directory strictly inside
+// absRoot down to filepath.Dir(target) so neither os.Remove nor os.MkdirAll ever traverses
+// a symlinked intermediate directory outside absRoot.
+func verifyNoSymlinkComponents(absRoot, relSlash string) error {
+	target, err := safeJoinWithin(absRoot, relSlash)
+	if err != nil {
+		return err
+	}
+	cleanRoot := filepath.Clean(absRoot)
+	parent := filepath.Dir(target)
+	if parent == cleanRoot {
+		return nil
+	}
+	relParent, err := filepath.Rel(cleanRoot, parent)
+	if err != nil {
+		return fmt.Errorf("%w: %q", ErrUnsafePath, relSlash)
+	}
+	if relParent == "." {
+		return nil
+	}
+	cur := cleanRoot
+	for _, seg := range strings.Split(filepath.ToSlash(relParent), "/") {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." {
+			return fmt.Errorf("%w: %q", ErrUnsafePath, relSlash)
+		}
+		cur = filepath.Join(cur, seg)
+		info, lerr := os.Lstat(cur)
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		if lerr != nil {
+			return fmt.Errorf("ship: lstat path component %s: %w", cur, lerr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symlink directory component %s", ErrUnsafePath, cur)
+		}
+		if !info.IsDir() {
+			return fmt.Errorf("%w: non-directory component %s", ErrUnsafePath, cur)
+		}
+	}
+	return nil
+}
+
+func isPathInSkippedSet(relSlash string, skippedSet map[string]bool) bool {
+	if skippedSet[relSlash] {
+		return true
+	}
+	for sp := range skippedSet {
+		if strings.HasSuffix(sp, "/") && strings.HasPrefix(relSlash, sp) {
+			return true
+		}
+	}
+	return false
 }
 
 func pruneEmptyParents(stopDir, dir string) {

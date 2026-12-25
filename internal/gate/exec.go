@@ -79,6 +79,8 @@ type ExecutionBackend interface {
 type ExecutorHooks struct {
 	OnQueued           func(jobID, lockClass string)
 	OnStarted          func(jobID, lockClass string, pid int)
+	OnOutput           func(jobID string)
+	OnActivityRearmed  func(jobID string, remaining time.Duration)
 	OnSyncTimerArmed   func(jobID string)
 	OnDetached         func(jobID string, status ExecStatus)
 	OnHeartbeatArmed   func(jobID, leaseID string)
@@ -269,6 +271,9 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		stopBridge()
 		jobCancel()
 		e.unregisterJob(jobID)
+		if tj.detached.Load() {
+			e.clearSessionWaitingExec(req.SessionID, jobID)
+		}
 		if e.hooks.OnCompleted != nil {
 			e.hooks.OnCompleted(jobID, out)
 		}
@@ -397,6 +402,7 @@ func (e *LocalExecutor) runWithSemaphoreHook(ctx context.Context, req ExecReques
 		[]string{"sh", "-lc", req.Cmd},
 		e.clock,
 		time.Duration(e.cfg.ActivityTimeoutS)*time.Second,
+		0,
 		e.sigtermGrace,
 		func(pid int) {
 			if onStarted != nil {
@@ -406,6 +412,8 @@ func (e *LocalExecutor) runWithSemaphoreHook(ctx context.Context, req ExecReques
 				e.hooks.OnStarted(req.JobID, req.LockClass, pid)
 			}
 		},
+		e.hooks.OnOutput,
+		e.hooks.OnActivityRearmed,
 		false,
 	)
 }
@@ -417,6 +425,18 @@ func (e *LocalExecutor) markSessionWaitingExec(sessionID, jobID string) {
 	if _, err := e.store.Writer().ExecContext(context.Background(),
 		`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = ?, updated_at = ? WHERE id = ?;`,
 		jobID, e.clock.Now().Unix(), sessionID,
+	); err != nil {
+		return
+	}
+}
+
+func (e *LocalExecutor) clearSessionWaitingExec(sessionID, jobID string) {
+	if e.store == nil || sessionID == "" {
+		return
+	}
+	if _, err := e.store.Writer().ExecContext(context.Background(),
+		`UPDATE sessions SET execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ?;`,
+		e.clock.Now().Unix(), sessionID, jobID,
 	); err != nil {
 		return
 	}
@@ -590,7 +610,10 @@ func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (E
 	if kind == "" {
 		kind = "offload"
 	}
-	acquired, infraReason, aerr := b.acquireLeaseWithWoL(jobCtx, baseURL, jobID, leaseID, kind, req)
+	acquired, adoptedLeaseID, infraReason, aerr := b.acquireLeaseWithWoL(jobCtx, baseURL, jobID, leaseID, kind, req)
+	if adoptedLeaseID != "" {
+		leaseID = adoptedLeaseID
+	}
 	if aerr != nil {
 		if jobCtx.Err() != nil {
 			out := ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
@@ -658,12 +681,15 @@ func (b *HttpOffloadBroker) SubmitOrRun(ctx context.Context, req ExecRequest) (E
 		argv,
 		b.clock,
 		time.Duration(b.cfg.ActivityTimeoutS)*time.Second,
+		0,
 		b.sigtermGrace,
 		func(pid int) {
 			if b.hooks.OnStarted != nil {
 				b.hooks.OnStarted(jobID, req.LockClass, pid)
 			}
 		},
+		b.hooks.OnOutput,
+		b.hooks.OnActivityRearmed,
 		true,
 	)
 	if b.hooks.OnCompleted != nil {
@@ -679,7 +705,7 @@ func (b *HttpOffloadBroker) acquireLeaseWithWoL(
 	ctx context.Context,
 	baseURL, jobID, leaseID, kind string,
 	req ExecRequest,
-) (bool, string, error) {
+) (bool, string, string, error) {
 	deadline := b.clock.Now().Add(time.Duration(b.cfg.OffloadWoLGraceSec) * time.Second)
 	meta := req.Metadata
 	if meta == nil {
@@ -702,7 +728,7 @@ func (b *HttpOffloadBroker) acquireLeaseWithWoL(
 	}
 	bodyBytes, err := json.Marshal(payload)
 	if err != nil {
-		return false, "marshal lease request failed", err
+		return false, "", "marshal lease request failed", err
 	}
 
 	var ticker config.Ticker
@@ -715,25 +741,35 @@ func (b *HttpOffloadBroker) acquireLeaseWithWoL(
 	for {
 		statusCode, bodyStr, perr := b.doLeasePost(ctx, baseURL+"/v1/leases", bodyBytes)
 		if perr != nil {
-			return false, "broker lease request failed: " + perr.Error(), perr
+			return false, "", "broker lease request failed: " + perr.Error(), perr
 		}
 		if statusCode >= 200 && statusCode < 300 {
-			return true, "", nil
+			adopted := leaseID
+			var lr struct {
+				LeaseID string `json:"lease_id"`
+			}
+			if strings.TrimSpace(bodyStr) != "" {
+				if jerr := json.Unmarshal([]byte(bodyStr), &lr); jerr == nil && strings.TrimSpace(lr.LeaseID) != "" {
+					adopted = strings.TrimSpace(lr.LeaseID)
+				}
+			}
+			return true, adopted, "", nil
 		}
 		if statusCode == http.StatusLocked {
-			return false, "PAUSED_BY_HUMAN", nil
+			return false, "", "PAUSED_BY_HUMAN", nil
 		}
 		if statusCode == http.StatusServiceUnavailable {
 			upper := strings.ToUpper(bodyStr)
 			if strings.Contains(upper, "DRAINING_HUMAN") {
-				return false, "DRAINING_HUMAN", nil
+				return false, "", "DRAINING_HUMAN", nil
 			}
 			if strings.Contains(upper, "DRAINING_AUTO") {
-				return false, "DRAINING_AUTO", nil
+				return false, "", "DRAINING_AUTO", nil
 			}
-			// HOST_OFFLINE or wake-in-progress: poll GET /v1/status until host wakes or grace expires.
+			// HOST_OFFLINE or wake-in-progress: poll GET /v1/status until host reports ready
+			// WITHOUT re-POSTing /v1/leases on every tick.
 			if !b.clock.Now().Before(deadline) {
-				return false, "HOST_OFFLINE_WOL_TIMEOUT", nil
+				return false, "", "HOST_OFFLINE_WOL_TIMEOUT", nil
 			}
 			if ticker == nil {
 				ticker = b.clock.NewTicker(b.pollInterval)
@@ -741,18 +777,45 @@ func (b *HttpOffloadBroker) acquireLeaseWithWoL(
 					b.hooks.OnWoLPollTickArmed(jobID)
 				}
 			}
-			select {
-			case <-ctx.Done():
-				return false, "canceled", ctx.Err()
-			case <-ticker.C():
-				if !b.clock.Now().Before(deadline) {
-					return false, "HOST_OFFLINE_WOL_TIMEOUT", nil
+			ready := false
+			for !ready {
+				select {
+				case <-ctx.Done():
+					return false, "", "canceled", ctx.Err()
+				case <-ticker.C():
+					if !b.clock.Now().Before(deadline) {
+						return false, "", "HOST_OFFLINE_WOL_TIMEOUT", nil
+					}
+					state, httpCode, reason := b.pollStatus(ctx, baseURL)
+					if httpCode == http.StatusLocked || state == "paused" {
+						if reason == "" {
+							reason = "PAUSED_BY_HUMAN"
+						}
+						return false, "", reason, nil
+					}
+					if state == "draining" || strings.HasPrefix(reason, "DRAINING_") {
+						if reason == "" {
+							reason = "DRAINING_HUMAN"
+						}
+						return false, "", reason, nil
+					}
+					if isOffloadReadyState(state) {
+						ready = true
+					}
 				}
-				b.pollStatus(ctx, baseURL)
-				continue
 			}
+			continue
 		}
-		return false, fmt.Sprintf("broker HTTP %d: %s", statusCode, strings.TrimSpace(bodyStr)), nil
+		return false, "", fmt.Sprintf("broker HTTP %d: %s", statusCode, strings.TrimSpace(bodyStr)), nil
+	}
+}
+
+func isOffloadReadyState(state string) bool {
+	switch state {
+	case "ready", "online", "idle", "active":
+		return true
+	default:
+		return false
 	}
 }
 
@@ -774,24 +837,54 @@ func (b *HttpOffloadBroker) doLeasePost(ctx context.Context, endpoint string, bo
 	return resp.StatusCode, string(raw), nil
 }
 
-func (b *HttpOffloadBroker) pollStatus(ctx context.Context, baseURL string) {
+func (b *HttpOffloadBroker) pollStatus(ctx context.Context, baseURL string) (state string, httpStatus int, reason string) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, baseURL+"/v1/status", nil)
 	if err != nil {
-		return
+		return "", 0, ""
 	}
 	resp, err := b.client.Do(req)
 	if err != nil {
-		return
+		return "", 0, ""
 	}
-	if _, err := io.Copy(io.Discard, io.LimitReader(resp.Body, 16384)); err != nil {
-		if cerr := resp.Body.Close(); cerr != nil {
-			return
+	raw, rerr := io.ReadAll(io.LimitReader(resp.Body, 16384))
+	cerr := resp.Body.Close()
+	if rerr != nil || cerr != nil {
+		return "", resp.StatusCode, ""
+	}
+	httpStatus = resp.StatusCode
+	if httpStatus == http.StatusLocked {
+		return "paused", httpStatus, "PAUSED_BY_HUMAN"
+	}
+	var body struct {
+		State  string `json:"state"`
+		Code   string `json:"code"`
+		Reason string `json:"reason"`
+	}
+	if jerr := json.Unmarshal(raw, &body); jerr == nil {
+		state = strings.ToLower(strings.TrimSpace(body.State))
+		codeUpper := strings.ToUpper(strings.TrimSpace(body.Code))
+		switch codeUpper {
+		case "PAUSED_BY_HUMAN":
+			return "paused", httpStatus, "PAUSED_BY_HUMAN"
+		case "DRAINING_HUMAN", "DRAINING_AUTO":
+			return "draining", httpStatus, codeUpper
 		}
-		return
+		if body.Reason != "" {
+			reason = body.Reason
+		}
 	}
-	if err := resp.Body.Close(); err != nil {
-		return
+	upperRaw := strings.ToUpper(string(raw))
+	if state == "" {
+		switch {
+		case strings.Contains(upperRaw, "PAUSED_BY_HUMAN"):
+			return "paused", httpStatus, "PAUSED_BY_HUMAN"
+		case strings.Contains(upperRaw, "DRAINING_HUMAN"):
+			return "draining", httpStatus, "DRAINING_HUMAN"
+		case strings.Contains(upperRaw, "DRAINING_AUTO"):
+			return "draining", httpStatus, "DRAINING_AUTO"
+		}
 	}
+	return state, httpStatus, reason
 }
 
 func (b *HttpOffloadBroker) sendHeartbeat(ctx context.Context, baseURL, leaseID string) {
@@ -925,8 +1018,10 @@ func runShellProcess(
 	jobID, dir string,
 	argv []string,
 	clock config.Clock,
-	activityTimeout, sigtermGrace time.Duration,
+	activityTimeout, execTimeout, sigtermGrace time.Duration,
 	onStarted func(pid int),
+	onOutput func(jobID string),
+	onActivityRearmed func(jobID string, remaining time.Duration),
 	isOffload bool,
 ) ExecOutcome {
 	cmd := exec.Command(argv[0], argv[1:]...)
@@ -956,13 +1051,8 @@ func runShellProcess(
 	pid := cmd.Process.Pid
 
 	var stdoutBuf, stderrBuf cappedBuffer
-	activityCh := make(chan struct{}, 1)
-	pingActivity := func() {
-		select {
-		case activityCh <- struct{}{}:
-		default:
-		}
-	}
+	var lastAct atomic.Int64
+	lastAct.Store(clock.Now().UnixNano())
 
 	var pipeWG sync.WaitGroup
 	drain := func(r io.Reader, dst *cappedBuffer) {
@@ -974,7 +1064,10 @@ func runShellProcess(
 				if _, werr := dst.Write(tmp[:n]); werr != nil {
 					return
 				}
-				pingActivity()
+				lastAct.Store(clock.Now().UnixNano())
+				if onOutput != nil {
+					onOutput(jobID)
+				}
 			}
 			if rerr != nil {
 				return
@@ -991,34 +1084,51 @@ func runShellProcess(
 		waitDone <- cmd.Wait()
 	}()
 
+	// Arm activity and absolute execution timers BEFORE calling onStarted(pid) so
+	// FakeClock tests advancing right after OnStarted never race timer registration.
+	var actTimer <-chan time.Time
+	if activityTimeout > 0 {
+		actTimer = clock.After(activityTimeout)
+	}
+	var execTimer <-chan time.Time
+	if execTimeout > 0 {
+		execTimer = clock.After(execTimeout)
+	}
 	if onStarted != nil {
 		onStarted(pid)
 	}
 
 	timedOut := false
+	execTimedOut := false
 	canceled := false
 	var waitErr error
-	var actTimer <-chan time.Time
-	if activityTimeout > 0 {
-		actTimer = clock.After(activityTimeout)
-	}
 
 waitLoop:
 	for {
 		select {
 		case waitErr = <-waitDone:
 			break waitLoop
-		case <-activityCh:
-			if activityTimeout > 0 {
-				actTimer = clock.After(activityTimeout)
-			}
-		case <-actTimer:
+		case <-execTimer:
 			timedOut = true
-			waitErr = killProcessGroup(pid, sigtermGrace, waitDone)
+			execTimedOut = true
+			waitErr = killProcessGroup(pid, clock, sigtermGrace, waitDone)
+			break waitLoop
+		case <-actTimer:
+			elapsed := time.Duration(clock.Now().UnixNano() - lastAct.Load())
+			if elapsed < activityTimeout {
+				remaining := activityTimeout - elapsed
+				actTimer = clock.After(remaining)
+				if onActivityRearmed != nil {
+					onActivityRearmed(jobID, remaining)
+				}
+				continue
+			}
+			timedOut = true
+			waitErr = killProcessGroup(pid, clock, sigtermGrace, waitDone)
 			break waitLoop
 		case <-ctx.Done():
 			canceled = true
-			waitErr = killProcessGroup(pid, sigtermGrace, waitDone)
+			waitErr = killProcessGroup(pid, clock, sigtermGrace, waitDone)
 			break waitLoop
 		}
 	}
@@ -1037,8 +1147,13 @@ waitLoop:
 	if timedOut {
 		out.Status = ExecStatusFailed
 		out.ExitCode = -1
-		out.InfraReason = "activity timeout"
-		out.Err = errors.New("gate: activity timeout")
+		if execTimedOut {
+			out.InfraReason = "exec timeout"
+			out.Err = context.DeadlineExceeded
+		} else {
+			out.InfraReason = "activity timeout"
+			out.Err = errors.New("gate: activity timeout")
+		}
 		return out
 	}
 	if waitErr == nil {
@@ -1069,28 +1184,83 @@ func isOffloadInfraExitCode(code int) bool {
 	return code == 75 || code == 78 || code == 255
 }
 
-func killProcessGroup(pid int, sigtermGrace time.Duration, waitDone <-chan error) error {
+func pgidAlive(pgid int) bool {
+	if pgid <= 0 {
+		return false
+	}
+	err := syscall.Kill(-pgid, 0)
+	return !errors.Is(err, syscall.ESRCH)
+}
+
+func killProcessGroup(pid int, clock config.Clock, sigtermGrace time.Duration, waitDone <-chan error) error {
 	if pid <= 0 {
 		return nil
-	}
-	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
-		if kerr := syscall.Kill(-pid, syscall.SIGKILL); kerr != nil && !errors.Is(kerr, syscall.ESRCH) {
-			return errors.Join(err, kerr, <-waitDone)
-		}
-		return errors.Join(err, <-waitDone)
 	}
 	if sigtermGrace <= 0 {
 		sigtermGrace = DefaultExecCancelGrace
 	}
-	timer := time.NewTimer(sigtermGrace)
-	defer timer.Stop()
-	select {
-	case err := <-waitDone:
-		return err
-	case <-timer.C:
-		if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-			return errors.Join(err, <-waitDone)
-		}
-		return <-waitDone
+	var waitErr error
+	leaderReaped := false
+	escalated := false
+
+	if err := syscall.Kill(-pid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
+		escalated = true
+		waitErr = errors.Join(waitErr, err)
 	}
+
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+
+	if !escalated {
+		deadlineCh := clock.After(sigtermGrace)
+		wallTimer := time.NewTimer(sigtermGrace)
+		defer wallTimer.Stop()
+		waitDoneCh := waitDone
+
+		for {
+			if waitDoneCh != nil {
+				select {
+				case waitErr = <-waitDoneCh:
+					leaderReaped = true
+					waitDoneCh = nil
+				default:
+				}
+			}
+			if leaderReaped && !pgidAlive(pid) {
+				return waitErr
+			}
+			select {
+			case waitErr = <-waitDoneCh:
+				leaderReaped = true
+				waitDoneCh = nil
+			case <-deadlineCh:
+				escalated = true
+			case <-wallTimer.C:
+				escalated = true
+			case <-poll.C:
+			}
+			if escalated {
+				break
+			}
+		}
+	}
+
+	if err := syscall.Kill(-pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+		waitErr = errors.Join(waitErr, err)
+	}
+	if !leaderReaped {
+		if werr := <-waitDone; werr != nil {
+			waitErr = errors.Join(waitErr, werr)
+		}
+	}
+	reapTimer := time.NewTimer(2 * time.Second)
+	defer reapTimer.Stop()
+	for pgidAlive(pid) {
+		select {
+		case <-reapTimer.C:
+			return errors.Join(waitErr, fmt.Errorf("gate: process group -%d survived SIGKILL reap window", pid))
+		case <-poll.C:
+		}
+	}
+	return waitErr
 }

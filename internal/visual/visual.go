@@ -985,13 +985,16 @@ func SelectAndDownscaleVLMImages(
 		idx   int
 		score float64
 	}
-	items := make([]scoredItem, len(captures))
+	items := make([]scoredItem, 0, len(captures))
 	for i, c := range captures {
+		if i >= len(imgs) || imgs[i] == nil {
+			continue
+		}
 		score := c.AnomalyScore
 		if score == 0 {
 			score = c.PixelDiffRatio
 		}
-		items[i] = scoredItem{idx: i, score: score}
+		items = append(items, scoredItem{idx: i, score: score})
 	}
 	sort.SliceStable(items, func(i, j int) bool {
 		if items[i].score != items[j].score {
@@ -1006,6 +1009,9 @@ func SelectAndDownscaleVLMImages(
 	selected := make([]VLMImage, 0, len(items))
 	indices := make([]int, 0, len(items))
 	for _, it := range items {
+		if it.idx < 0 || it.idx >= len(imgs) || imgs[it.idx] == nil {
+			continue
+		}
 		scaled := DownscaleLongestEdge(imgs[it.idx], maxDimPx)
 		var buf bytes.Buffer
 		if err := png.Encode(&buf, scaled); err != nil {

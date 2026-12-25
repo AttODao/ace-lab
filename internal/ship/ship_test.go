@@ -3,7 +3,8 @@ package ship
 import (
 	"bytes"
 	"context"
-	"encoding/json"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -163,6 +164,29 @@ func (f *fakeHandoffRunner) RunStage2Handoff(_ context.Context, sid string) (str
 	return sid + "-succ", "Stage 2 structured summary", nil
 }
 
+func sha256File(t *testing.T, path string) string {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read %s for sha256: %v", path, err)
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func requireStateDeltaCount(t *testing.T, store *db.Store, sessID string, want int) {
+	t.Helper()
+	var got int
+	if err := store.Reader().QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta';`, sessID,
+	).Scan(&got); err != nil {
+		t.Fatalf("query state_delta count: %v", err)
+	}
+	if got != want {
+		t.Fatalf("state_delta count = %d, want %d", got, want)
+	}
+}
+
 func requireESRCH(t *testing.T, pid int) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -213,12 +237,23 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 		WithContextHandoffRunner(hr),
 	)
 
-	preSnap, err := cm.CapturePreTurn(ctx, &projID, repoDir)
+	indexPath := filepath.Join(repoDir, ".git", "index")
+	indexSHAInitial := sha256File(t, indexPath)
+
+	preSnap, err := cm.CapturePreTurn(ctx, PreTurnRequest{
+		SessionID:        sessID,
+		PrimaryProjectID: &projID,
+		WorktreePath:     repoDir,
+		TurnSeq:          2,
+	})
 	if err != nil {
 		t.Fatalf("CapturePreTurn: %v", err)
 	}
 	if preSnap.PreTreeSHA == nil || *preSnap.PreTreeSHA == "" {
 		t.Fatal("expected non-empty PreTreeSHA")
+	}
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHAInitial {
+		t.Fatalf(".git/index mutated by CapturePreTurn: got %s want %s", gotIdx, indexSHAInitial)
 	}
 
 	// Turn mutations: modify tracked file, create new.txt, and add all skip categories.
@@ -248,6 +283,9 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 	})
 	if err != nil {
 		t.Fatalf("CaptureCheckpoint: %v", err)
+	}
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHAInitial {
+		t.Fatalf(".git/index mutated by CaptureCheckpoint: got %s want %s", gotIdx, indexSHAInitial)
 	}
 	if !slices.Equal(cpInfo.AgentCreatedUntracked, []string{"new.txt"}) {
 		t.Fatalf("AgentCreatedUntracked = %v, want [new.txt]", cpInfo.AgentCreatedUntracked)
@@ -296,6 +334,13 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 	if got, rerr := os.ReadFile(filepath.Join(repoDir, "app.txt")); rerr != nil || string(got) != "turn 1 edit\n" {
 		t.Fatalf("preview mutated app.txt: %q err=%v", string(got), rerr)
 	}
+	if wc.killCalls.Load() != 0 || hr.calls.Load() != 0 {
+		t.Fatalf("preview caused side effects: kills=%d handoffs=%d", wc.killCalls.Load(), hr.calls.Load())
+	}
+	requireStateDeltaCount(t, store, sessID, 0)
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHAInitial {
+		t.Fatalf(".git/index mutated by preview: got %s want %s", gotIdx, indexSHAInitial)
+	}
 
 	// Verify context_only leaves dirty worktree files 100% untouched.
 	ctxRes, err := cm.Rewind(ctx, RewindRequest{
@@ -308,8 +353,12 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Rewind context_only: %v", err)
 	}
-	if ctxRes.SuccessorSessionID != sessID+"-succ" || hr.calls.Load() != 1 {
-		t.Fatalf("unexpected context_only result: %+v calls=%d", ctxRes, hr.calls.Load())
+	if ctxRes.SuccessorSessionID != sessID+"-succ" || hr.calls.Load() != 1 || wc.killCalls.Load() != 0 {
+		t.Fatalf("unexpected context_only result: %+v calls=%d kills=%d", ctxRes, hr.calls.Load(), wc.killCalls.Load())
+	}
+	requireStateDeltaCount(t, store, sessID, 0)
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHAInitial {
+		t.Fatalf(".git/index mutated by context_only: got %s want %s", gotIdx, indexSHAInitial)
 	}
 	if got, rerr := os.ReadFile(filepath.Join(repoDir, "app.txt")); rerr != nil || string(got) != "turn 1 edit\n" {
 		t.Fatalf("context_only mutated app.txt: %q err=%v", string(got), rerr)
@@ -332,6 +381,12 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 	if !strings.Contains(coRes.StateDelta, "<system-state-delta>") {
 		t.Fatalf("expected <system-state-delta> in code_only result, got %q", coRes.StateDelta)
 	}
+	if wc.killCalls.Load() != 0 || hr.calls.Load() != 1 {
+		t.Fatalf("code_only caused unexpected side effects: kills=%d handoffs=%d", wc.killCalls.Load(), hr.calls.Load())
+	}
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHAInitial {
+		t.Fatalf(".git/index mutated by code_only: got %s want %s", gotIdx, indexSHAInitial)
+	}
 	if got, rerr := os.ReadFile(filepath.Join(repoDir, "app.txt")); rerr != nil || string(got) != "initial line\n" {
 		t.Fatalf("code_only did not restore app.txt: %q err=%v", string(got), rerr)
 	}
@@ -341,12 +396,7 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 	if envData, rerr := os.ReadFile(filepath.Join(repoDir, ".env")); rerr != nil || string(envData) != "SECRET=keep-me\n" {
 		t.Fatalf("code_only corrupted or deleted .env: %q err=%v", string(envData), rerr)
 	}
-	var deltaCount int
-	if qerr := store.Reader().QueryRowContext(ctx,
-		`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta';`, sessID,
-	).Scan(&deltaCount); qerr != nil || deltaCount != 1 {
-		t.Fatalf("state_delta count=%d err=%v, want 1", deltaCount, qerr)
-	}
+	requireStateDeltaCount(t, store, sessID, 1)
 
 	// Re-dirty and verify both mode kills active subprocess (ESRCH), replays 1..N-1, returns Turn N raw prompt.
 	writeFile(t, filepath.Join(repoDir, "app.txt"), "dirty again\n", 0o644)
@@ -356,6 +406,20 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 	if err := sleepCmd.Start(); err != nil {
 		t.Fatalf("start dummy worker: %v", err)
 	}
+	t.Cleanup(func() {
+		if sleepCmd.Process != nil {
+			if err := syscall.Kill(-sleepCmd.Process.Pid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
+				t.Errorf("cleanup kill dummy worker: %v", err)
+			}
+			if err := sleepCmd.Wait(); err != nil {
+				var exitErr *exec.ExitError
+				var errnoErr syscall.Errno
+				if !errors.As(err, &exitErr) && !errors.As(err, &errnoErr) && !strings.Contains(err.Error(), "Wait was already called") {
+					t.Errorf("cleanup wait dummy worker: %v", err)
+				}
+			}
+		}
+	})
 	wc.killCmd = sleepCmd
 
 	bothRes, err := cm.Rewind(ctx, RewindRequest{
@@ -369,8 +433,12 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 		t.Fatalf("Rewind both: %v", err)
 	}
 	requireESRCH(t, wc.killedPID)
-	if wc.killCalls.Load() != 1 || wc.replayUpTo.Load() != 1 || bothRes.UserPromptRaw != "Apply turn 2 changes" {
-		t.Fatalf("unexpected both rewind result: kills=%d replay=%d prompt=%q", wc.killCalls.Load(), wc.replayUpTo.Load(), bothRes.UserPromptRaw)
+	if wc.killCalls.Load() != 1 || wc.replayUpTo.Load() != 1 || hr.calls.Load() != 1 || bothRes.UserPromptRaw != "Apply turn 2 changes" {
+		t.Fatalf("unexpected both rewind result: kills=%d replay=%d handoffs=%d prompt=%q", wc.killCalls.Load(), wc.replayUpTo.Load(), hr.calls.Load(), bothRes.UserPromptRaw)
+	}
+	requireStateDeltaCount(t, store, sessID, 1)
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHAInitial {
+		t.Fatalf(".git/index mutated by both: got %s want %s", gotIdx, indexSHAInitial)
 	}
 	if got, rerr := os.ReadFile(filepath.Join(repoDir, "app.txt")); rerr != nil || string(got) != "initial line\n" {
 		t.Fatalf("both did not restore app.txt: %q err=%v", string(got), rerr)
@@ -435,7 +503,7 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 		}
 	}
 
-	// Verify 7-day age GC prunes refs older than retention window even when count <= 20.
+	// Verify exact 7-day GC boundary: 7*24h - 1s retains turn 1; exact 7*24h prunes turn 1.
 	ageSess := "age-sess"
 	seedProjectAndSession(t, store, projID, "PRA", ageSess, repoDir)
 	if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
@@ -447,7 +515,15 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("age turn 1: %v", err)
 	}
-	clock.Advance(8 * 24 * time.Hour)
+	clock.Advance(7*24*time.Hour - time.Second)
+	if _, err := cm.GCRefs(ctx, repoDir, ageSess); err != nil {
+		t.Fatalf("GCRefs at 7d-1s: %v", err)
+	}
+	keptRefs := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+ageSess+"/"))
+	if !slices.Equal(keptRefs, []string{CheckpointRefPrefix + ageSess + "/1"}) {
+		t.Fatalf("GC at 7d-1s refs = %v, want turn 1 retained", keptRefs)
+	}
+	clock.Advance(time.Second) // exact 7*24h
 	if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
 		SessionID:        ageSess,
 		PrimaryProjectID: &projID,
@@ -492,16 +568,330 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 		t.Fatalf("expected NoopShipper on Projectless, got res=%+v err=%v", shipRes, err)
 	}
 
-	// Sanity check JSON column persisted cleanly.
-	var storedSkipped string
+	// Sanity check JSON column persisted cleanly (note: RewindBoth deleted turn 2 for sessID).
+	var remainingCount int
 	if err := store.Reader().QueryRowContext(ctx,
-		`SELECT skipped_paths_json FROM checkpoints WHERE session_id = ? AND turn_seq = 2;`, sessID,
-	).Scan(&storedSkipped); err != nil {
-		t.Fatalf("query skipped_paths_json: %v", err)
+		`SELECT COUNT(*) FROM checkpoints WHERE session_id = ? AND turn_seq = 2;`, sessID,
+	).Scan(&remainingCount); err != nil || remainingCount != 0 {
+		t.Fatalf("expected turn 2 checkpoint deleted after RewindBoth, got count=%d err=%v", remainingCount, err)
 	}
-	var parsed []string
-	if err := json.Unmarshal([]byte(storedSkipped), &parsed); err != nil || len(parsed) == 0 {
-		t.Fatalf("invalid stored skipped_paths_json %q err=%v", storedSkipped, err)
+	if refs := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+sessID+"/")); len(refs) != 0 {
+		t.Fatalf("expected abandoned turn 2 ref deleted after RewindBoth, got %v", refs)
+	}
+
+	// Verify sentinel errors via errors.Is.
+	if _, err := cm.Rewind(ctx, RewindRequest{SessionID: sessID, TurnSeq: 999, Mode: RewindPreview}); !errors.Is(err, ErrCheckpointNotFound) {
+		t.Fatalf("expected ErrCheckpointNotFound, got %v", err)
+	}
+	if _, err := cm.Rewind(ctx, RewindRequest{SessionID: sessID, TurnSeq: 1, Mode: RewindMode("bogus")}); !errors.Is(err, ErrInvalidRewindMode) {
+		t.Fatalf("expected ErrInvalidRewindMode, got %v", err)
+	}
+	if _, err := NewShipper(config.ShipConfig{Policy: "nope"}, &projID); !errors.Is(err, ErrInvalidShipPolicy) {
+		t.Fatalf("expected ErrInvalidShipPolicy, got %v", err)
+	}
+	nonGitDir := filepath.Join(base, "not-a-repo")
+	if err := os.MkdirAll(nonGitDir, 0o700); err != nil {
+		t.Fatalf("mkdir nonGitDir: %v", err)
+	}
+	if _, err := cm.GCRefs(ctx, nonGitDir, "s"); !errors.Is(err, ErrGitCommandFailed) {
+		t.Fatalf("expected ErrGitCommandFailed, got %v", err)
+	}
+}
+
+func TestShipMultiTurnPreservesPriorFilesTrackedSkippedAndSymlinkGuard(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 7, 1, 10, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(t0)
+	store := openTestStore(t, base, clock)
+
+	repoDir := filepath.Join(base, "mt-repo")
+	initTestRepo(t, repoDir)
+	runtimeDir := filepath.Join(base, "run", "ace-lab")
+	projID := "proj-mt"
+	sessID := "sess-mt"
+	seedProjectAndSession(t, store, projID, "PMT", sessID, repoDir)
+
+	writeFile(t, filepath.Join(repoDir, ".env"), "SECRET=mt-keep\n", 0o600)
+	indexPath := filepath.Join(repoDir, ".git", "index")
+	indexSHA := sha256File(t, indexPath)
+
+	wc := &fakeWorkerCtrl{t: t}
+	cm := NewCheckpointManager(store, runtimeDir, WithClock(clock), WithWorkerController(wc))
+
+	// Turn 1: create t1.txt, edit app.txt -> v1.
+	pre1, err := cm.CapturePreTurn(ctx, PreTurnRequest{SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 1})
+	if err != nil {
+		t.Fatalf("CapturePreTurn 1: %v", err)
+	}
+	writeFile(t, filepath.Join(repoDir, "app.txt"), "v1\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "t1.txt"), "turn1-file\n", 0o644)
+	cp1, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 1, UserPromptRaw: "turn 1", PreSnapshot: &pre1,
+	})
+	if err != nil {
+		t.Fatalf("CaptureCheckpoint 1: %v", err)
+	}
+	if !slices.Equal(cp1.AgentCreatedUntracked, []string{"t1.txt"}) {
+		t.Fatalf("cp1 agentCreated = %v, want [t1.txt]", cp1.AgentCreatedUntracked)
+	}
+
+	// Verify ON CONFLICT updates created_at.
+	clock.Advance(42 * time.Second)
+	cp1Updated, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 1, UserPromptRaw: "turn 1 updated", PreSnapshot: &pre1,
+	})
+	if err != nil {
+		t.Fatalf("CaptureCheckpoint 1 overwrite: %v", err)
+	}
+	var gotCreatedAt int64
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT created_at FROM checkpoints WHERE session_id = ? AND turn_seq = 1;`, sessID,
+	).Scan(&gotCreatedAt); err != nil || gotCreatedAt != cp1Updated.CreatedAt || gotCreatedAt != t0.Unix()+42 {
+		t.Fatalf("ON CONFLICT created_at = %d err=%v, want %d", gotCreatedAt, err, t0.Unix()+42)
+	}
+
+	// Turn 2: t1.txt must be preserved in PreTreeSHA and PostTreeSHA; create t2.txt, edit app.txt -> v2.
+	pre2, err := cm.CapturePreTurn(ctx, PreTurnRequest{SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 2})
+	if err != nil {
+		t.Fatalf("CapturePreTurn 2: %v", err)
+	}
+	if slices.Contains(pre2.PreUntracked, "t1.txt") {
+		t.Fatalf("PreUntracked for turn 2 must exclude prior agent file t1.txt: %v", pre2.PreUntracked)
+	}
+	if !slices.Contains(pre2.PreUntracked, ".env") {
+		t.Fatalf("PreUntracked for turn 2 must retain .env: %v", pre2.PreUntracked)
+	}
+	writeFile(t, filepath.Join(repoDir, "app.txt"), "v2\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "t2.txt"), "turn2-file\n", 0o644)
+	cp2, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 2, UserPromptRaw: "turn 2", PreSnapshot: &pre2,
+	})
+	if err != nil {
+		t.Fatalf("CaptureCheckpoint 2: %v", err)
+	}
+	if !slices.Equal(cp2.AgentCreatedUntracked, []string{"t2.txt"}) {
+		t.Fatalf("cp2 agentCreated = %v, want [t2.txt]", cp2.AgentCreatedUntracked)
+	}
+	if !strings.Contains(runTestGit(t, repoDir, "ls-tree", "-r", "--name-only", *cp2.PreTreeSHA), "t1.txt") {
+		t.Fatalf("cp2 PreTreeSHA missing t1.txt")
+	}
+	if !strings.Contains(runTestGit(t, repoDir, "ls-tree", "-r", "--name-only", *cp2.PostTreeSHA), "t1.txt") {
+		t.Fatalf("cp2 PostTreeSHA missing t1.txt")
+	}
+
+	// Commit tracked skipped files into HEAD (absent from Turn 2 PreTreeSHA) to prove Rewind never deletes them.
+	writeFile(t, filepath.Join(repoDir, "build", "tracked.o"), "tracked-obj\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "tracked.apk"), "tracked-apk\n", 0o644)
+	runTestGit(t, repoDir, "add", "-f", "build/tracked.o", "tracked.apk")
+	runTestGit(t, repoDir, "commit", "-m", "commit tracked skipped artifacts")
+	indexSHA = sha256File(t, indexPath)
+
+	// Turn 3: nil PreSnapshot must never claim .env; also introduce a Turn-3-only skipped file.
+	writeFile(t, filepath.Join(repoDir, "turn3.img"), "img3\n", 0o644)
+	cp3Nil, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 3, UserPromptRaw: "turn 3 nil pre", PreSnapshot: nil,
+	})
+	if err != nil {
+		t.Fatalf("CaptureCheckpoint 3 nil pre: %v", err)
+	}
+	if len(cp3Nil.AgentCreatedUntracked) != 0 {
+		t.Fatalf("nil PreSnapshot must not claim untracked files (including .env), got %v", cp3Nil.AgentCreatedUntracked)
+	}
+	// Now capture Turn 3 with PreSnapshot creating t3.txt and app.txt -> v3.
+	pre3, err := cm.CapturePreTurn(ctx, PreTurnRequest{SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 3})
+	if err != nil {
+		t.Fatalf("CapturePreTurn 3: %v", err)
+	}
+	writeFile(t, filepath.Join(repoDir, "app.txt"), "v3\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "t3.txt"), "turn3-file\n", 0o644)
+	if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 3, UserPromptRaw: "turn 3", PreSnapshot: &pre3,
+	}); err != nil {
+		t.Fatalf("CaptureCheckpoint 3: %v", err)
+	}
+
+	// Preview of Turn 2 must aggregate skipped paths across turns >= 2 (including turn3.img).
+	prev2, err := cm.Rewind(ctx, RewindRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 2, Mode: RewindPreview,
+	})
+	if err != nil {
+		t.Fatalf("Rewind preview turn 2: %v", err)
+	}
+	if !slices.Contains(prev2.SkippedPaths, "turn3.img") {
+		t.Fatalf("preview SkippedPaths missing aggregated turn3.img: %v", prev2.SkippedPaths)
+	}
+
+	// Rewind(Turn 2, code_only): preserves t1.txt, .env, build/tracked.o, tracked.apk; deletes t2.txt, t3.txt; restores app.txt=v1.
+	if _, err := cm.Rewind(ctx, RewindRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 2, Mode: RewindCodeOnly,
+	}); err != nil {
+		t.Fatalf("Rewind code_only turn 2: %v", err)
+	}
+	if got, rerr := os.ReadFile(filepath.Join(repoDir, "app.txt")); rerr != nil || string(got) != "v1\n" {
+		t.Fatalf("app.txt = %q err=%v, want v1", string(got), rerr)
+	}
+	for _, keep := range []string{"t1.txt", ".env", "build/tracked.o", "tracked.apk", "turn3.img"} {
+		if _, serr := os.Stat(filepath.Join(repoDir, keep)); serr != nil {
+			t.Fatalf("expected %s preserved after rewind: %v", keep, serr)
+		}
+	}
+	for _, gone := range []string{"t2.txt", "t3.txt"} {
+		if _, serr := os.Stat(filepath.Join(repoDir, gone)); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected %s deleted after rewind, stat err=%v", gone, serr)
+		}
+	}
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHA {
+		t.Fatalf(".git/index mutated by multi-turn rewind: got %s want %s", gotIdx, indexSHA)
+	}
+
+	// RewindBoth(Turn 2) deletes checkpoints & refs for turns >= 2 while retaining turn 1.
+	writeFile(t, filepath.Join(repoDir, "t2.txt"), "again\n", 0o644)
+	if _, err := cm.Rewind(ctx, RewindRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 2, Mode: RewindBoth,
+	}); err != nil {
+		t.Fatalf("Rewind both turn 2: %v", err)
+	}
+	refs := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+sessID+"/"))
+	if !slices.Equal(refs, []string{CheckpointRefPrefix + sessID + "/1"}) {
+		t.Fatalf("refs after RewindBoth(2) = %v, want only turn 1", refs)
+	}
+	var turns []int
+	rows, err := store.Reader().QueryContext(ctx, `SELECT turn_seq FROM checkpoints WHERE session_id = ? ORDER BY turn_seq ASC;`, sessID)
+	if err != nil {
+		t.Fatalf("query remaining checkpoints: %v", err)
+	}
+	for rows.Next() {
+		var ts int
+		if serr := rows.Scan(&ts); serr != nil {
+			t.Fatalf("scan turn_seq: %v", serr)
+		}
+		turns = append(turns, ts)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("close rows: %v", cerr)
+	}
+	if !slices.Equal(turns, []int{1}) {
+		t.Fatalf("DB checkpoints after RewindBoth(2) = %v, want [1]", turns)
+	}
+
+	// Intermediate symlink escape protection in restoreTree.
+	outsideDir := filepath.Join(base, "outside-escape")
+	outsideVictim := filepath.Join(outsideDir, "victim.txt")
+	writeFile(t, outsideVictim, "MUST_SURVIVE\n", 0o600)
+
+	preEsc, err := cm.CapturePreTurn(ctx, PreTurnRequest{SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 2})
+	if err != nil {
+		t.Fatalf("CapturePreTurn esc: %v", err)
+	}
+	writeFile(t, filepath.Join(repoDir, "esc", "victim.txt"), "agent-nested\n", 0o644)
+	if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 2, UserPromptRaw: "esc turn", PreSnapshot: &preEsc,
+	}); err != nil {
+		t.Fatalf("CaptureCheckpoint esc: %v", err)
+	}
+	if err := os.RemoveAll(filepath.Join(repoDir, "esc")); err != nil {
+		t.Fatalf("remove esc dir: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(repoDir, "esc")); err != nil {
+		t.Fatalf("symlink esc -> outsideDir: %v", err)
+	}
+	if _, err := cm.Rewind(ctx, RewindRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 2, Mode: RewindCodeOnly,
+	}); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("expected ErrUnsafePath on intermediate symlink traversal, got %v", err)
+	}
+	if data, rerr := os.ReadFile(outsideVictim); rerr != nil || string(data) != "MUST_SURVIVE\n" {
+		t.Fatalf("outside victim harmed: %q err=%v", string(data), rerr)
+	}
+}
+
+func TestShipConfiguredPoliciesSelectiveStagingAndHandoff(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	repoDir := filepath.Join(base, "ship-repo")
+	initTestRepo(t, repoDir)
+	projID := "proj-ship"
+
+	// 1. local_commit stages tracked modification + AgentCreatedUntracked while excluding .env & skipped artifacts.
+	writeFile(t, filepath.Join(repoDir, ".env"), "SECRET=never-stage\n", 0o600)
+	writeFile(t, filepath.Join(repoDir, "build", "out.o"), "skip-build\n", 0o644)
+	bigData := bytes.Repeat([]byte("B"), int(MaxCheckpointFileBytes)+1)
+	if err := os.WriteFile(filepath.Join(repoDir, "large.bin"), bigData, 0o644); err != nil {
+		t.Fatalf("write large.bin: %v", err)
+	}
+	writeFile(t, filepath.Join(repoDir, "app.txt"), "shipped edit\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "agent.txt"), "agent file\n", 0o644)
+
+	localShip, err := NewShipper(config.ShipConfig{Policy: "local_commit"}, &projID)
+	if err != nil {
+		t.Fatalf("NewShipper local_commit: %v", err)
+	}
+	localRes, err := localShip.Ship(ctx, ShipRequest{
+		SessionID:             "s-local",
+		PrimaryProjectID:      &projID,
+		WorktreePath:          repoDir,
+		CommitMessage:         "selective ship",
+		AgentCreatedUntracked: []string{"agent.txt", ".env", "build/out.o", "large.bin"},
+		PreUntracked:          []string{".env"},
+	})
+	if err != nil || localRes.CommitSHA == "" || localRes.Policy != "local_commit" {
+		t.Fatalf("local_commit failed: res=%+v err=%v", localRes, err)
+	}
+	committed := runTestGit(t, repoDir, "show", "--pretty=", "--name-only", localRes.CommitSHA)
+	if !strings.Contains(committed, "app.txt") || !strings.Contains(committed, "agent.txt") {
+		t.Fatalf("commit missing expected files: %q", committed)
+	}
+	for _, forbidden := range []string{".env", "build/out.o", "large.bin"} {
+		if strings.Contains(committed, forbidden) {
+			t.Fatalf("commit leaked forbidden file %s: %q", forbidden, committed)
+		}
+	}
+
+	// 2. pr_review runs PRCommand.
+	prShip, err := NewShipper(config.ShipConfig{
+		Policy:    "pr_review",
+		PRCommand: []string{"sh", "-c", "echo pr-created"},
+	}, &projID)
+	if err != nil {
+		t.Fatalf("NewShipper pr_review: %v", err)
+	}
+	prRes, err := prShip.Ship(ctx, ShipRequest{SessionID: "s-pr", PrimaryProjectID: &projID, WorktreePath: repoDir})
+	if err != nil || prRes.Output != "pr-created" {
+		t.Fatalf("pr_review unexpected: res=%+v err=%v", prRes, err)
+	}
+
+	// 3. auto_merge runs MergeCommand + PostShipHook in order.
+	mergeShip, err := NewShipper(config.ShipConfig{
+		Policy:       "auto_merge",
+		MergeCommand: []string{"sh", "-c", "echo merged"},
+		PostShipHook: []string{"sh", "-c", "echo post-hook"},
+	}, &projID)
+	if err != nil {
+		t.Fatalf("NewShipper auto_merge: %v", err)
+	}
+	mergeRes, err := mergeShip.Ship(ctx, ShipRequest{SessionID: "s-merge", PrimaryProjectID: &projID, WorktreePath: repoDir})
+	if err != nil || mergeRes.Output != "merged\npost-hook" {
+		t.Fatalf("auto_merge unexpected: res=%+v err=%v", mergeRes, err)
+	}
+
+	// 4. SelfHostHandoffProjects returns HandoffRequired=true with zero hook execution.
+	hookMarker := filepath.Join(base, "hook-ran.marker")
+	handoffShip, err := NewShipper(config.ShipConfig{
+		Policy:                  "auto_merge",
+		MergeCommand:            []string{"sh", "-c", "touch " + hookMarker},
+		PostShipHook:            []string{"sh", "-c", "touch " + hookMarker},
+		SelfHostHandoffProjects: []string{projID},
+	}, &projID)
+	if err != nil {
+		t.Fatalf("NewShipper handoff: %v", err)
+	}
+	hRes, err := handoffShip.Ship(ctx, ShipRequest{SessionID: "s-ho", PrimaryProjectID: &projID, WorktreePath: repoDir})
+	if err != nil || !hRes.HandoffRequired || hRes.Output != "" {
+		t.Fatalf("SelfHostHandoff unexpected: res=%+v err=%v", hRes, err)
+	}
+	if _, serr := os.Stat(hookMarker); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("SelfHostHandoff executed hook despite handoff requirement: err=%v", serr)
 	}
 }
 
@@ -519,6 +909,8 @@ func TestShipPreparePromotedWorktreeScratchImportAndSymlinkSafety(t *testing.T) 
 
 	secretTarget := filepath.Join(base, "secret-target.txt")
 	writeFile(t, secretTarget, "TOP_SECRET_DO_NOT_COPY\n", 0o600)
+	outsideDir := filepath.Join(base, "outside-dir")
+	writeFile(t, filepath.Join(outsideDir, "leak.txt"), "DIR_LINK_SECRET\n", 0o600)
 	if err := os.Symlink("/etc/hosts", filepath.Join(scratchDir, "evil_link")); err != nil {
 		t.Fatalf("symlink evil_link: %v", err)
 	}
@@ -527,6 +919,12 @@ func TestShipPreparePromotedWorktreeScratchImportAndSymlinkSafety(t *testing.T) 
 	}
 	if err := os.Symlink(secretTarget, filepath.Join(scratchDir, "sub", "local_escape")); err != nil {
 		t.Fatalf("symlink local_escape: %v", err)
+	}
+	if err := os.Symlink(outsideDir, filepath.Join(scratchDir, "dir_link")); err != nil {
+		t.Fatalf("symlink dir_link: %v", err)
+	}
+	if err := syscall.Mkfifo(filepath.Join(scratchDir, "fifo_entry"), 0o600); err != nil {
+		t.Fatalf("mkfifo fifo_entry: %v", err)
 	}
 
 	res, err := PreparePromotedWorktree(ctx, repoDir, worktreesRoot, "pf", "sess-promo", scratchDir)
@@ -543,8 +941,8 @@ func TestShipPreparePromotedWorktreeScratchImportAndSymlinkSafety(t *testing.T) 
 	if !slices.Equal(res.ImportedFiles, []string{"notes.md", "sub/spec.txt"}) {
 		t.Fatalf("ImportedFiles = %v, want [notes.md sub/spec.txt]", res.ImportedFiles)
 	}
-	if !slices.Equal(res.SkippedSymlinks, []string{"dangling_link", "evil_link", "sub/local_escape"}) {
-		t.Fatalf("SkippedSymlinks = %v, want [dangling_link evil_link sub/local_escape]", res.SkippedSymlinks)
+	if !slices.Equal(res.SkippedSymlinks, []string{"dangling_link", "dir_link", "evil_link", "fifo_entry", "sub/local_escape"}) {
+		t.Fatalf("SkippedSymlinks = %v, want [dangling_link dir_link evil_link fifo_entry sub/local_escape]", res.SkippedSymlinks)
 	}
 
 	importRoot := filepath.Join(res.WorktreePath, ScratchImportDirName)
@@ -560,9 +958,21 @@ func TestShipPreparePromotedWorktreeScratchImportAndSymlinkSafety(t *testing.T) 
 			t.Fatalf("imported %s = %q, want %q", rel, string(data), want)
 		}
 	}
-	for _, bad := range []string{"evil_link", "dangling_link", "sub/local_escape"} {
+	for _, bad := range []string{"evil_link", "dangling_link", "dir_link", "fifo_entry", "sub/local_escape"} {
 		if _, lerr := os.Lstat(filepath.Join(importRoot, bad)); !errors.Is(lerr, os.ErrNotExist) {
-			t.Fatalf("forbidden symlink %s appeared inside %s: err=%v", bad, ScratchImportDirName, lerr)
+			t.Fatalf("forbidden entry %s appeared inside %s: err=%v", bad, ScratchImportDirName, lerr)
 		}
+	}
+
+	// Pre-existing symlinked .ace-scratch-imported inside repo HEAD must be rejected with ErrUnsafePath.
+	symRepo := filepath.Join(base, "sym-repo")
+	initTestRepo(t, symRepo)
+	if err := os.Symlink(outsideDir, filepath.Join(symRepo, ScratchImportDirName)); err != nil {
+		t.Fatalf("symlink import root: %v", err)
+	}
+	runTestGit(t, symRepo, "add", ScratchImportDirName)
+	runTestGit(t, symRepo, "commit", "-m", "commit symlink import root")
+	if _, err := PreparePromotedWorktree(ctx, symRepo, worktreesRoot, "pf", "sess-sym-fail", scratchDir); !errors.Is(err, ErrUnsafePath) {
+		t.Fatalf("expected ErrUnsafePath when %s is symlink, got %v", ScratchImportDirName, err)
 	}
 }

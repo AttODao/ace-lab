@@ -1,6 +1,7 @@
 package gate
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -9,7 +10,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -21,8 +24,10 @@ import (
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/visual"
 )
 
 func setupGateEnv(t *testing.T, clock config.Clock) (string, *db.Store, *blobs.Store, *notify.EventBus, *notify.OutboxWorker) {
@@ -65,6 +70,57 @@ func seedSession(t *testing.T, store *db.Store, sid, wt string, now int64) {
 	); err != nil {
 		t.Fatalf("seedSession %s: %v", sid, err)
 	}
+}
+
+var (
+	fakeACPBinPath string
+	fakeACPDir     string
+)
+
+func TestMain(m *testing.M) {
+	dir, err := os.MkdirTemp("", "ace-gate-fake-acp-*")
+	if err != nil {
+		if _, werr := fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err); werr != nil {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+	fakeACPDir = dir
+	fakeACPBinPath = filepath.Join(dir, "ace-fake-acp")
+	cmd := exec.Command("go", "build", "-o", fakeACPBinPath, "../../cmd/ace-fake-acp")
+	if out, berr := cmd.CombinedOutput(); berr != nil {
+		if _, werr := fmt.Fprintf(os.Stderr, "build ace-fake-acp: %v\n%s\n", berr, string(out)); werr != nil {
+			os.Exit(2)
+		}
+		if rerr := os.RemoveAll(dir); rerr != nil {
+			os.Exit(2)
+		}
+		os.Exit(1)
+	}
+	code := m.Run()
+	if rerr := os.RemoveAll(fakeACPDir); rerr != nil {
+		if _, werr := fmt.Fprintf(os.Stderr, "cleanup fake-acp dir: %v\n", rerr); werr != nil {
+			os.Exit(2)
+		}
+		if code == 0 {
+			code = 1
+		}
+	}
+	os.Exit(code)
+}
+
+func buildFakeACP(t *testing.T, _ string) string {
+	t.Helper()
+	return fakeACPBinPath
+}
+
+func countOpenFDs(t *testing.T) int {
+	t.Helper()
+	entries, err := os.ReadDir("/proc/self/fd")
+	if err != nil {
+		t.Fatalf("readdir /proc/self/fd: %v", err)
+	}
+	return len(entries)
 }
 
 func makeFIFO(t *testing.T, path string) {
@@ -110,440 +166,6 @@ func requireESRCH(t *testing.T, pid int) {
 	}
 }
 
-func TestAutoDetachOnQueueWaitAndSyncExecTimeoutDeterministicClock(t *testing.T) {
-	clock := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
-	base, store, _, bus, _ := setupGateEnv(t, clock)
-	seedSession(t, store, "s-queue", base, clock.Now().Unix())
-	seedSession(t, store, "s-sync", base, clock.Now().Unix())
-
-	sub := bus.Subscribe(16)
-	defer sub.Close()
-
-	startedCh := make(chan int, 4)
-	queuedCh := make(chan string, 4)
-	syncArmedCh := make(chan string, 4)
-	completedCh := make(chan ExecOutcome, 4)
-
-	execCfg := config.ExecutionConfig{
-		LightConcurrency:  4,
-		HeavyConcurrency:  1,
-		QueueWaitTimeoutS: 60,
-		SyncExecTimeoutS:  180,
-		ActivityTimeoutS:  600,
-	}
-	ex := NewLocalExecutor(execCfg,
-		WithLocalClock(clock),
-		WithLocalStore(store),
-		WithLocalEventBus(bus),
-		WithLocalHooks(ExecutorHooks{
-			OnQueued: func(jobID, _ string) { queuedCh <- jobID },
-			OnStarted: func(_, _ string, pid int) {
-				startedCh <- pid
-			},
-			OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
-			OnCompleted:      func(_ string, out ExecOutcome) { completedCh <- out },
-		}),
-	)
-
-	// Subtest 1: Hold heavySem with FIFO-gated job, verify detached_queued after 60s fake clock.
-	fifo1 := filepath.Join(base, "hold1.fifo")
-	makeFIFO(t, fifo1)
-	holdDone := make(chan ExecOutcome, 1)
-	go func() {
-		out, err := ex.SubmitOrRun(context.Background(), ExecRequest{
-			JobID:     "job-hold",
-			SessionID: "s-hold",
-			Cmd:       "cat " + fifo1,
-			LockClass: "heavy",
-		})
-		if err != nil {
-			t.Errorf("hold job err: %v", err)
-		}
-		holdDone <- out
-	}()
-	<-startedCh
-	if gotID := <-syncArmedCh; gotID != "job-hold" {
-		t.Fatalf("syncArmed jobID = %q, want job-hold", gotID)
-	}
-
-	detachedQ := make(chan ExecOutcome, 1)
-	go func() {
-		out, err := ex.SubmitOrRun(context.Background(), ExecRequest{
-			JobID:     "job-queued",
-			SessionID: "s-queue",
-			Cmd:       "echo queued-ok",
-			LockClass: "heavy",
-		})
-		if err != nil {
-			t.Errorf("queued job err: %v", err)
-		}
-		detachedQ <- out
-	}()
-	if gotID := <-queuedCh; gotID != "job-queued" {
-		t.Fatalf("queued jobID = %q, want job-queued", gotID)
-	}
-	clock.Advance(60 * time.Second)
-	qOut := <-detachedQ
-	if qOut.Status != ExecStatusDetachedQueued || qOut.JobID != "job-queued" {
-		t.Fatalf("expected detached_queued, got %+v", qOut)
-	}
-	var attState string
-	if err := store.Reader().QueryRowContext(context.Background(),
-		`SELECT attention_state FROM sessions WHERE id = 's-queue';`,
-	).Scan(&attState); err != nil || attState != "waiting_exec" {
-		t.Fatalf("s-queue attention_state = %q err=%v, want waiting_exec", attState, err)
-	}
-
-	releaseFIFO(t, fifo1)
-	if res := <-holdDone; res.Status != ExecStatusPassed {
-		t.Fatalf("hold job status = %s, want passed", res.Status)
-	}
-	// Drain wake event from EventBus for job-queued.
-	ctxWait, cancelWait := context.WithTimeout(context.Background(), 3*time.Second)
-	defer cancelWait()
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != "exec_completed" || ev.SessionID != "s-queue" {
-			t.Fatalf("unexpected wake event: %+v", ev)
-		}
-	case <-ctxWait.Done():
-		t.Fatal("timed out waiting for detached_queued completion event")
-	}
-	<-completedCh // job-hold
-	<-completedCh // job-queued
-	<-startedCh   // job-queued started after hold released
-
-	// Subtest 2: Running job exceeds SyncExecTimeoutS (180s) -> detached_running without killing child.
-	fifo2 := filepath.Join(base, "hold2.fifo")
-	makeFIFO(t, fifo2)
-	syncOutCh := make(chan ExecOutcome, 1)
-	go func() {
-		out, err := ex.SubmitOrRun(context.Background(), ExecRequest{
-			JobID:     "job-sync",
-			SessionID: "s-sync",
-			Cmd:       "cat " + fifo2,
-			LockClass: "heavy",
-		})
-		if err != nil {
-			t.Errorf("sync job err: %v", err)
-		}
-		syncOutCh <- out
-	}()
-	syncPID := <-startedCh
-	if gotID := <-syncArmedCh; gotID != "job-sync" {
-		t.Fatalf("syncArmed jobID = %q, want job-sync", gotID)
-	}
-	clock.Advance(180 * time.Second)
-	sOut := <-syncOutCh
-	if sOut.Status != ExecStatusDetachedRunning {
-		t.Fatalf("expected detached_running, got %+v", sOut)
-	}
-	if err := syscall.Kill(syncPID, 0); err != nil {
-		t.Fatalf("detached_running must NOT kill active child (pid=%d err=%v)", syncPID, err)
-	}
-	if err := store.Reader().QueryRowContext(context.Background(),
-		`SELECT attention_state FROM sessions WHERE id = 's-sync';`,
-	).Scan(&attState); err != nil || attState != "waiting_exec" {
-		t.Fatalf("s-sync attention_state = %q err=%v, want waiting_exec", attState, err)
-	}
-	releaseFIFO(t, fifo2)
-	select {
-	case ev := <-sub.C():
-		if ev.Kind != "exec_completed" || ev.SessionID != "s-sync" {
-			t.Fatalf("unexpected sync wake event: %+v", ev)
-		}
-	case <-ctxWait.Done():
-		t.Fatal("timed out waiting for detached_running completion event")
-	}
-	if done := <-completedCh; done.Status != ExecStatusPassed {
-		t.Fatalf("detached_running completion status = %s, want passed", done.Status)
-	}
-	requireESRCH(t, syncPID)
-}
-
-func TestHttpOffloadBrokerRealStrataWakeProtocolAndExitCodes(t *testing.T) {
-	clock := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
-	base, store, _, _, _ := setupGateEnv(t, clock)
-	seedSession(t, store, "s-offload", base, clock.Now().Unix())
-
-	var (
-		mu              sync.Mutex
-		mode            = "wol"
-		leasePostCount  atomic.Int32
-		statusPollCount atomic.Int32
-		hbCount         atomic.Int32
-		deleteCount     atomic.Int32
-		lastLeaseBody   map[string]any
-		lastHBBodies    []map[string]any
-		lastDeletedPath string
-	)
-	hbDoneCh := make(chan struct{}, 2)
-
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch {
-		case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
-			n := statusPollCount.Add(1)
-			mu.Lock()
-			if mode == "wol" && n >= 2 {
-				mode = "ready"
-			}
-			cur := mode
-			mu.Unlock()
-			w.Header().Set("Content-Type", "application/json")
-			if _, err := fmt.Fprintf(w, `{"state":%q}`, cur); err != nil {
-				return
-			}
-		case r.Method == http.MethodPost && r.URL.Path == "/v1/leases":
-			raw, rerr := io.ReadAll(r.Body)
-			if rerr != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			var parsed map[string]any
-			if jerr := json.Unmarshal(raw, &parsed); jerr != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			mu.Lock()
-			lastLeaseBody = parsed
-			cur := mode
-			mu.Unlock()
-			leasePostCount.Add(1)
-			switch cur {
-			case "wol":
-				w.WriteHeader(http.StatusServiceUnavailable)
-				if _, err := w.Write([]byte(`{"code":"HOST_OFFLINE"}`)); err != nil {
-					return
-				}
-			case "paused":
-				w.WriteHeader(http.StatusLocked)
-				if _, err := w.Write([]byte(`{"code":"PAUSED_BY_HUMAN"}`)); err != nil {
-					return
-				}
-			case "draining":
-				w.WriteHeader(http.StatusServiceUnavailable)
-				if _, err := w.Write([]byte(`{"code":"DRAINING_HUMAN"}`)); err != nil {
-					return
-				}
-			case "offline_forever":
-				w.WriteHeader(http.StatusServiceUnavailable)
-				if _, err := w.Write([]byte(`{"code":"HOST_OFFLINE"}`)); err != nil {
-					return
-				}
-			default:
-				w.WriteHeader(http.StatusOK)
-				if _, err := w.Write([]byte(`{"ok":true}`)); err != nil {
-					return
-				}
-			}
-		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
-			raw, rerr := io.ReadAll(r.Body)
-			if rerr != nil {
-				w.WriteHeader(http.StatusInternalServerError)
-				return
-			}
-			var parsed map[string]any
-			if jerr := json.Unmarshal(raw, &parsed); jerr != nil {
-				w.WriteHeader(http.StatusBadRequest)
-				return
-			}
-			mu.Lock()
-			lastHBBodies = append(lastHBBodies, parsed)
-			mu.Unlock()
-			hbCount.Add(1)
-			select {
-			case hbDoneCh <- struct{}{}:
-			default:
-			}
-			w.WriteHeader(http.StatusOK)
-		case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/leases/"):
-			mu.Lock()
-			lastDeletedPath = r.URL.Path
-			mu.Unlock()
-			deleteCount.Add(1)
-			w.WriteHeader(http.StatusOK)
-		default:
-			w.WriteHeader(http.StatusNotFound)
-		}
-	}))
-	defer srv.Close()
-
-	// Write fake offload CLI binary supporting direct argv: "fake-offload run -- sh -lc <cmd>".
-	fakeOffload := filepath.Join(base, "fake-offload")
-	script := `#!/bin/sh
-if [ "$1" = "run" ]; then shift; fi
-if [ "$1" = "--" ]; then shift; fi
-exec "$@"
-`
-	if err := os.WriteFile(fakeOffload, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake-offload: %v", err)
-	}
-
-	wolArmed := make(chan struct{}, 4)
-	hbArmed := make(chan string, 2)
-	started := make(chan int, 2)
-
-	broker := NewHttpOffloadBroker(config.ExecutionConfig{
-		OffloadBrokerURL:   srv.URL,
-		OffloadCommand:     fakeOffload + " run",
-		OffloadLeaseTTLSec: 120,
-		OffloadWoLGraceSec: 600,
-		ActivityTimeoutS:   600,
-	},
-		WithOffloadClock(clock),
-		WithOffloadPollInterval(5*time.Second),
-		WithOffloadHooks(ExecutorHooks{
-			OnWoLPollTickArmed: func(_ string) {
-				select {
-				case wolArmed <- struct{}{}:
-				default:
-				}
-			},
-			OnHeartbeatArmed: func(_, leaseID string) {
-				select {
-				case hbArmed <- leaseID:
-				default:
-				}
-			},
-			OnStarted: func(_, _ string, pid int) {
-				select {
-				case started <- pid:
-				default:
-				}
-			},
-		}),
-	)
-
-	fifo := filepath.Join(base, "offload.fifo")
-	makeFIFO(t, fifo)
-	outCh := make(chan ExecOutcome, 1)
-	go func() {
-		out, err := broker.SubmitOrRun(context.Background(), ExecRequest{
-			JobID:     "oj-1",
-			SessionID: "s-offload",
-			Cmd:       "cat " + fifo,
-			Backend:   "offload",
-			Kind:      "offload",
-		})
-		if err != nil {
-			t.Errorf("SubmitOrRun err: %v", err)
-		}
-		outCh <- out
-	}()
-
-	// Wait for WoL poll ticker arming, then advance 2 ticks (2x5s) to wake host.
-	<-wolArmed
-	clock.Advance(5 * time.Second)
-	waitPoll(t, &statusPollCount, 1)
-	clock.Advance(5 * time.Second)
-	waitPoll(t, &statusPollCount, 2)
-
-	leaseID := <-hbArmed
-	<-started
-	clock.Advance(40 * time.Second) // ttl_sec / 3
-	<-hbDoneCh
-
-	releaseFIFO(t, fifo)
-	out := <-outCh
-	if out.Status != ExecStatusPassed {
-		t.Fatalf("expected passed, got %+v", out)
-	}
-	if deleteCount.Load() != 1 || hbCount.Load() < 1 {
-		t.Fatalf("expected deleteCount=1 hbCount>=1, got del=%d hb=%d", deleteCount.Load(), hbCount.Load())
-	}
-	mu.Lock()
-	if lastLeaseBody["ttl_sec"] != float64(120) || lastLeaseBody["wake"] != true || lastLeaseBody["kind"] != "offload" {
-		mu.Unlock()
-		t.Fatalf("unexpected lease POST body: %+v", lastLeaseBody)
-	}
-	if lastDeletedPath != "/v1/leases/"+leaseID {
-		mu.Unlock()
-		t.Fatalf("deleted path = %q, want /v1/leases/%s", lastDeletedPath, leaseID)
-	}
-	if len(lastHBBodies) == 0 || lastHBBodies[0]["ttl_sec"] != float64(120) {
-		mu.Unlock()
-		t.Fatalf("unexpected heartbeat bodies: %+v", lastHBBodies)
-	}
-	mu.Unlock()
-
-	// Test 423 PAUSED_BY_HUMAN, 503 DRAINING_HUMAN, and 503 WoL grace timeout -> 0 strikes.
-	gr := NewGateRunner(broker, WithGateStore(store), WithGatePolicy(policy.NewBroker(nil)), WithGateClock(clock))
-	for _, tc := range []struct {
-		name string
-		mode string
-		adv  bool
-	}{
-		{"423 paused", "paused", false},
-		{"503 draining", "draining", false},
-		{"503 wol timeout", "offline_forever", true},
-	} {
-		mu.Lock()
-		mode = tc.mode
-		mu.Unlock()
-		pctx := &policy.SessionContext{SessionID: "s-offload", WorktreePath: base}
-		done := make(chan GateRunResult, 1)
-		go func() {
-			res, gerr := gr.Run(context.Background(), GateRunRequest{
-				SessionID:     "s-offload",
-				WorktreePath:  base,
-				PolicyContext: pctx,
-				RepoConfig:    config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: tc.name, Cmd: "true", Backend: "offload"}}},
-			})
-			if gerr == nil {
-				t.Errorf("%s expected non-nil infra error", tc.name)
-			}
-			done <- res
-		}()
-		if tc.adv {
-			<-wolArmed
-			clock.Advance(601 * time.Second)
-		}
-		res := <-done
-		if res.VerificationStatus != "infra_error" || pctx.ConsecutiveGateFailures != 0 {
-			t.Fatalf("%s expected infra_error & 0 strikes, got status=%s strikes=%d", tc.name, res.VerificationStatus, pctx.ConsecutiveGateFailures)
-		}
-	}
-
-	// Test offload exit codes 75, 78, 255 (infra_error, 0 strikes) vs exit 1 (failed, +1 strike).
-	mu.Lock()
-	mode = "ready"
-	mu.Unlock()
-	for _, code := range []int{75, 78, 255} {
-		pctx := &policy.SessionContext{SessionID: "s-offload", WorktreePath: base}
-		res, gerr := gr.Run(context.Background(), GateRunRequest{
-			SessionID:     "s-offload",
-			WorktreePath:  base,
-			PolicyContext: pctx,
-			RepoConfig:    config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: fmt.Sprintf("exit-%d", code), Cmd: fmt.Sprintf("exit %d", code), Backend: "offload"}}},
-		})
-		if gerr == nil || res.VerificationStatus != "infra_error" || pctx.ConsecutiveGateFailures != 0 {
-			t.Fatalf("offload exit %d expected infra_error/0 strikes, got status=%s strikes=%d err=%v", code, res.VerificationStatus, pctx.ConsecutiveGateFailures, gerr)
-		}
-	}
-	var dbStrikes int
-	if err := store.Reader().QueryRowContext(context.Background(),
-		`SELECT consecutive_gate_failures FROM sessions WHERE id = 's-offload';`,
-	).Scan(&dbStrikes); err != nil || dbStrikes != 0 {
-		t.Fatalf("DB consecutive_gate_failures after infra errors = %d err=%v, want 0", dbStrikes, err)
-	}
-
-	pctx := &policy.SessionContext{SessionID: "s-offload", WorktreePath: base}
-	failRes, failErr := gr.Run(context.Background(), GateRunRequest{
-		SessionID:     "s-offload",
-		WorktreePath:  base,
-		PolicyContext: pctx,
-		RepoConfig:    config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: "real-fail", Cmd: "exit 1", Backend: "offload"}}},
-	})
-	if failErr == nil || failRes.VerificationStatus != "failed" || pctx.ConsecutiveGateFailures != 1 {
-		t.Fatalf("exit 1 expected failed/1 strike, got status=%s strikes=%d err=%v", failRes.VerificationStatus, pctx.ConsecutiveGateFailures, failErr)
-	}
-	if err := store.Reader().QueryRowContext(context.Background(),
-		`SELECT consecutive_gate_failures FROM sessions WHERE id = 's-offload';`,
-	).Scan(&dbStrikes); err != nil || dbStrikes != 1 {
-		t.Fatalf("DB consecutive_gate_failures after exit 1 = %d err=%v, want 1", dbStrikes, err)
-	}
-}
-
 func waitPoll(t *testing.T, cnt *atomic.Int32, want int32) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
@@ -557,6 +179,731 @@ func waitPoll(t *testing.T, cnt *atomic.Int32, want int32) {
 		case <-tk.C:
 		}
 	}
+}
+
+func TestExecutionBackend3ClassSemaphoreIsolationZeroACPHoldAndMidFlightCancel(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+	base, store, _, bus, _ := setupGateEnv(t, clock)
+	fakeACPBin := buildFakeACP(t, base)
+	ctx := context.Background()
+
+	var (
+		mu             sync.Mutex
+		startedByClass = make(map[string]int)
+		startedCh      = make(chan string, 16)
+		queuedCh       = make(chan string, 8)
+		outputCh       = make(chan string, 8)
+	)
+	ex := NewLocalExecutor(config.ExecutionConfig{
+		LightConcurrency:  4,
+		HeavyConcurrency:  1,
+		QueueWaitTimeoutS: 600,
+		SyncExecTimeoutS:  600,
+		ActivityTimeoutS:  600,
+	},
+		WithLocalClock(clock),
+		WithLocalStore(store),
+		WithLocalEventBus(bus),
+		WithLocalSIGTERMGrace(100*time.Millisecond),
+		WithLocalHooks(ExecutorHooks{
+			OnQueued: func(jobID, _ string) { queuedCh <- jobID },
+			OnStarted: func(jobID, lockClass string, _ int) {
+				mu.Lock()
+				startedByClass[lockClass]++
+				mu.Unlock()
+				startedCh <- jobID
+			},
+			OnOutput: func(jobID string) {
+				if !strings.HasPrefix(jobID, "sigign-") {
+					return
+				}
+				select {
+				case outputCh <- jobID:
+				default:
+				}
+			},
+		}),
+	)
+
+	// 1. Hold heavySem while verifying zero ACP worker occupancy and another ACP turn succeeds.
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithClock(clock),
+		acp.WithManagerLimits(1, 0, 0, 0, 0),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	heavyFIFO := filepath.Join(base, "heavy.fifo")
+	makeFIFO(t, heavyFIFO)
+	heavyDone := make(chan ExecOutcome, 1)
+	go func() {
+		out, serr := ex.SubmitOrRun(ctx, ExecRequest{
+			JobID:     "heavy-1",
+			SessionID: "s-heavy",
+			Cmd:       "cat " + heavyFIFO,
+			LockClass: "heavy",
+		})
+		if serr != nil {
+			t.Errorf("heavy-1 err: %v", serr)
+		}
+		heavyDone <- out
+	}()
+	if id := <-startedCh; id != "heavy-1" {
+		t.Fatalf("expected heavy-1 started, got %q", id)
+	}
+	if mgr.ActiveWarmWorkers() != 0 {
+		t.Fatalf("expected 0 ACP warm workers held during exec, got %d", mgr.ActiveWarmWorkers())
+	}
+	seedSession(t, store, "acp-concurrent", base, clock.Now().Unix())
+	if err := mgr.RegisterSession(acp.SessionConfig{
+		SessionID:      "acp-concurrent",
+		EngineID:       "fake",
+		EngineSpec:     config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: true},
+		ModelID:        "fake-m",
+		RoleID:         config.RoleImplementer,
+		WorktreePath:   base,
+		RuntimeDir:     filepath.Join(base, "rt"),
+		SteerDir:       filepath.Join(base, "steer"),
+		ACECommand:     fakeACPBin,
+		HookBinary:     fakeACPBin,
+		HookArgsPrefix: []string{"--run-hook"},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, acp.TurnRequest{SessionID: "acp-concurrent", TurnSeq: 1, UserPrompt: "hello"}); err != nil {
+		t.Fatalf("ACP turn blocked by heavy exec: %v", err)
+	}
+	if err := mgr.StopSession(ctx, "acp-concurrent"); err != nil {
+		t.Fatalf("StopSession acp-concurrent: %v", err)
+	}
+
+	// 2. 3-class semaphore isolation: 4 light + device:usb-01 + device:usb-02 execute concurrently while heavy-2 queues.
+	usb1FIFO := filepath.Join(base, "usb1.fifo")
+	usb2FIFO := filepath.Join(base, "usb2.fifo")
+	heavy2FIFO := filepath.Join(base, "heavy2.fifo")
+	makeFIFO(t, usb1FIFO)
+	makeFIFO(t, usb2FIFO)
+	makeFIFO(t, heavy2FIFO)
+	lightFIFOs := make([]string, 4)
+	for i := 0; i < 4; i++ {
+		lightFIFOs[i] = filepath.Join(base, fmt.Sprintf("light-%d.fifo", i))
+		makeFIFO(t, lightFIFOs[i])
+	}
+	var wg sync.WaitGroup
+	hold := func(id, lc, fifo string) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, serr := ex.SubmitOrRun(ctx, ExecRequest{JobID: id, SessionID: "s-" + id, Cmd: "cat " + fifo, LockClass: lc}); serr != nil {
+				t.Errorf("%s err: %v", id, serr)
+			}
+		}()
+	}
+	hold("usb1", "device:usb-01", usb1FIFO)
+	hold("usb2", "device:usb-02", usb2FIFO)
+	for i := 0; i < 4; i++ {
+		hold(fmt.Sprintf("light-%d", i), "light", lightFIFOs[i])
+	}
+	hold("heavy-2", "heavy", heavy2FIFO)
+	for i := 0; i < 6; i++ {
+		<-startedCh
+	}
+	if qid := <-queuedCh; qid != "heavy-2" {
+		t.Fatalf("expected heavy-2 queued, got %q", qid)
+	}
+	mu.Lock()
+	if startedByClass["light"] != 4 || startedByClass["heavy"] != 1 || startedByClass["device:usb-01"] != 1 || startedByClass["device:usb-02"] != 1 {
+		mu.Unlock()
+		t.Fatalf("unexpected semaphore counts: %+v", startedByClass)
+	}
+	mu.Unlock()
+
+	releaseFIFO(t, usb1FIFO)
+	releaseFIFO(t, usb2FIFO)
+	for i := 0; i < 4; i++ {
+		releaseFIFO(t, lightFIFOs[i])
+	}
+	releaseFIFO(t, heavyFIFO)
+	releaseFIFO(t, heavy2FIFO)
+	if res := <-heavyDone; res.Status != ExecStatusPassed {
+		t.Fatalf("heavy-1 status=%s, want passed", res.Status)
+	}
+	wg.Wait()
+
+	// 3. Mid-flight cancel with SIG_IGN grandchild surviving parent /bin/sh exit + /proc/self/fd delta == 0.
+	fdBefore := countOpenFDs(t)
+	for i := 0; i < 3; i++ {
+		sid := fmt.Sprintf("sigign-%d", i)
+		gcPIDFile := filepath.Join(base, fmt.Sprintf("gc-%d.pid", i))
+		gcCmd := fmt.Sprintf(
+			"trap 'exit 0' TERM; sh -c 'trap \"\" TERM; echo $$ > %s.tmp && mv %s.tmp %s; exec >/dev/null 2>&1; exec sleep 60' & while [ ! -s %s ]; do :; done; echo ARMED; sleep 60",
+			gcPIDFile, gcPIDFile, gcPIDFile, gcPIDFile,
+		)
+		done := make(chan error, 1)
+		go func() {
+			_, serr := ex.SubmitOrRun(ctx, ExecRequest{
+				JobID:     sid,
+				SessionID: sid,
+				Cmd:       gcCmd,
+				LockClass: "heavy",
+			})
+			done <- serr
+		}()
+		for {
+			if got := <-outputCh; got == sid {
+				break
+			}
+		}
+		if err := ex.StopSession(ctx, sid); err != nil {
+			t.Fatalf("StopSession %s: %v", sid, err)
+		}
+		rawPID, rerr := os.ReadFile(gcPIDFile)
+		if rerr != nil {
+			t.Fatalf("read grandchild pidfile: %v", rerr)
+		}
+		gcPID, perr := strconv.Atoi(strings.TrimSpace(string(rawPID)))
+		if perr != nil {
+			t.Fatalf("parse grandchild pid %q: %v", string(rawPID), perr)
+		}
+		// Grandchild ignored SIGTERM and parent shell exited 0; killProcessGroup MUST escalate to SIGKILL.
+		if err := syscall.Kill(gcPID, 0); !errors.Is(err, syscall.ESRCH) {
+			t.Fatalf("SIG_IGN grandchild pid %d survived StopSession (err=%v)", gcPID, err)
+		}
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled job %s unexpected err: %v", sid, err)
+		}
+	}
+	fdAfter := countOpenFDs(t)
+	if fdAfter != fdBefore {
+		t.Fatalf("/proc/self/fd leak across mid-flight cancels: before=%d after=%d", fdBefore, fdAfter)
+	}
+}
+
+func TestExecutionBackendAutoDetachAndRealStrataWakeOffloadBroker(t *testing.T) {
+	t.Run("auto_detach_and_lease_clear", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		base, store, _, bus, _ := setupGateEnv(t, clock)
+		seedSession(t, store, "s-queue", base, clock.Now().Unix())
+		seedSession(t, store, "s-sync", base, clock.Now().Unix())
+
+		sub := bus.Subscribe(16)
+		defer sub.Close()
+
+		startedCh := make(chan int, 4)
+		queuedCh := make(chan string, 4)
+		syncArmedCh := make(chan string, 4)
+		completedCh := make(chan ExecOutcome, 4)
+
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  4,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 60,
+			SyncExecTimeoutS:  180,
+			ActivityTimeoutS:  600,
+		},
+			WithLocalClock(clock),
+			WithLocalStore(store),
+			WithLocalEventBus(bus),
+			WithLocalHooks(ExecutorHooks{
+				OnQueued:         func(jobID, _ string) { queuedCh <- jobID },
+				OnStarted:        func(_, _ string, pid int) { startedCh <- pid },
+				OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+				OnCompleted:      func(_ string, out ExecOutcome) { completedCh <- out },
+			}),
+		)
+
+		fifo1 := filepath.Join(base, "hold1.fifo")
+		makeFIFO(t, fifo1)
+		holdDone := make(chan ExecOutcome, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(context.Background(), ExecRequest{
+				JobID: "job-hold", SessionID: "s-hold", Cmd: "cat " + fifo1, LockClass: "heavy",
+			})
+			if err != nil {
+				t.Errorf("hold job err: %v", err)
+			}
+			holdDone <- out
+		}()
+		<-startedCh
+		if gotID := <-syncArmedCh; gotID != "job-hold" {
+			t.Fatalf("syncArmed jobID = %q, want job-hold", gotID)
+		}
+
+		detachedQ := make(chan ExecOutcome, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(context.Background(), ExecRequest{
+				JobID: "job-queued", SessionID: "s-queue", Cmd: "echo queued-ok", LockClass: "heavy",
+			})
+			if err != nil {
+				t.Errorf("queued job err: %v", err)
+			}
+			detachedQ <- out
+		}()
+		if gotID := <-queuedCh; gotID != "job-queued" {
+			t.Fatalf("queued jobID = %q, want job-queued", gotID)
+		}
+		clock.Advance(60 * time.Second)
+		qOut := <-detachedQ
+		if qOut.Status != ExecStatusDetachedQueued || qOut.JobID != "job-queued" {
+			t.Fatalf("expected detached_queued, got %+v", qOut)
+		}
+		var attState string
+		var leaseVal *string
+		if err := store.Reader().QueryRowContext(context.Background(),
+			`SELECT attention_state, execution_lease_id FROM sessions WHERE id = 's-queue';`,
+		).Scan(&attState, &leaseVal); err != nil || attState != "waiting_exec" || leaseVal == nil || *leaseVal != "job-queued" {
+			t.Fatalf("s-queue waiting_exec/lease unexpected: state=%q lease=%v err=%v", attState, leaseVal, err)
+		}
+
+		releaseFIFO(t, fifo1)
+		if res := <-holdDone; res.Status != ExecStatusPassed {
+			t.Fatalf("hold job status = %s, want passed", res.Status)
+		}
+		ctxWait, cancelWait := context.WithTimeout(context.Background(), 3*time.Second)
+		defer cancelWait()
+		select {
+		case ev := <-sub.C():
+			if ev.Kind != "exec_completed" || ev.SessionID != "s-queue" {
+				t.Fatalf("unexpected wake event: %+v", ev)
+			}
+		case <-ctxWait.Done():
+			t.Fatal("timed out waiting for detached_queued completion event")
+		}
+		<-completedCh
+		<-completedCh
+		<-startedCh
+
+		leaseVal = nil
+		if err := store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id FROM sessions WHERE id = 's-queue';`,
+		).Scan(&leaseVal); err != nil || leaseVal != nil {
+			t.Fatalf("expected s-queue execution_lease_id cleared to NULL on completion, got %v err=%v", leaseVal, err)
+		}
+
+		fifo2 := filepath.Join(base, "hold2.fifo")
+		makeFIFO(t, fifo2)
+		syncOutCh := make(chan ExecOutcome, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(context.Background(), ExecRequest{
+				JobID: "job-sync", SessionID: "s-sync", Cmd: "cat " + fifo2, LockClass: "heavy",
+			})
+			if err != nil {
+				t.Errorf("sync job err: %v", err)
+			}
+			syncOutCh <- out
+		}()
+		syncPID := <-startedCh
+		if gotID := <-syncArmedCh; gotID != "job-sync" {
+			t.Fatalf("syncArmed jobID = %q, want job-sync", gotID)
+		}
+		clock.Advance(180 * time.Second)
+		sOut := <-syncOutCh
+		if sOut.Status != ExecStatusDetachedRunning {
+			t.Fatalf("expected detached_running, got %+v", sOut)
+		}
+		if err := syscall.Kill(syncPID, 0); err != nil {
+			t.Fatalf("detached_running must NOT kill active child (pid=%d err=%v)", syncPID, err)
+		}
+		releaseFIFO(t, fifo2)
+		select {
+		case ev := <-sub.C():
+			if ev.Kind != "exec_completed" || ev.SessionID != "s-sync" {
+				t.Fatalf("unexpected sync wake event: %+v", ev)
+			}
+		case <-ctxWait.Done():
+			t.Fatal("timed out waiting for detached_running completion event")
+		}
+		if done := <-completedCh; done.Status != ExecStatusPassed {
+			t.Fatalf("detached_running completion status = %s, want passed", done.Status)
+		}
+		requireESRCH(t, syncPID)
+		if err := store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id FROM sessions WHERE id = 's-sync';`,
+		).Scan(&leaseVal); err != nil || leaseVal != nil {
+			t.Fatalf("expected s-sync execution_lease_id cleared to NULL on completion, got %v err=%v", leaseVal, err)
+		}
+	})
+
+	t.Run("activity_timeout_silent_hang_and_output_reset", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 1, 13, 0, 0, 0, time.UTC))
+		base, _, _, _, _ := setupGateEnv(t, clock)
+		started := make(chan int, 2)
+		output := make(chan string, 4)
+		rearmed := make(chan time.Duration, 4)
+
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  2,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 60,
+			SyncExecTimeoutS:  600,
+			ActivityTimeoutS:  10,
+		},
+			WithLocalClock(clock),
+			WithLocalSIGTERMGrace(100*time.Millisecond),
+			WithLocalHooks(ExecutorHooks{
+				OnStarted:         func(_, _ string, pid int) { started <- pid },
+				OnOutput:          func(jobID string) { output <- jobID },
+				OnActivityRearmed: func(_ string, rem time.Duration) { rearmed <- rem },
+			}),
+		)
+
+		// Case A: silent hang killed at exact ActivityTimeoutS via FakeClock.
+		silentDone := make(chan ExecOutcome, 1)
+		go func() {
+			out, serr := ex.SubmitOrRun(context.Background(), ExecRequest{JobID: "silent", SessionID: "s-act", Cmd: "exec sleep 60"})
+			if serr == nil {
+				t.Errorf("silent hang expected activity timeout error")
+			}
+			silentDone <- out
+		}()
+		silentPID := <-started
+		clock.Advance(10 * time.Second)
+		silentOut := <-silentDone
+		if silentOut.Status != ExecStatusFailed || silentOut.InfraReason != "activity timeout" {
+			t.Fatalf("silent hang unexpected outcome: %+v", silentOut)
+		}
+		requireESRCH(t, silentPID)
+
+		// Case B: output at t=6s resets activity timer lazily for remaining 6s (survives t=10s, killed at t=16s).
+		fifo2 := filepath.Join(base, "act2.fifo")
+		makeFIFO(t, fifo2)
+		resetDone2 := make(chan ExecOutcome, 1)
+		go func() {
+			out, serr := ex.SubmitOrRun(context.Background(), ExecRequest{JobID: "reset2", SessionID: "s-act", Cmd: fmt.Sprintf("cat %s; exec sleep 60", fifo2)})
+			if serr == nil {
+				t.Errorf("reset2 expected activity timeout error")
+			}
+			resetDone2 <- out
+		}()
+		resetPID := <-started
+		clock.Advance(6 * time.Second)
+		f, err := os.OpenFile(fifo2, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open fifo2: %v", err)
+		}
+		if _, werr := f.WriteString("heartbeat\n"); werr != nil {
+			if cerr := f.Close(); cerr != nil {
+				t.Fatalf("write/close fifo2: %v / %v", werr, cerr)
+			}
+			t.Fatalf("write fifo2: %v", werr)
+		}
+		if cerr := f.Close(); cerr != nil {
+			t.Fatalf("close fifo2: %v", cerr)
+		}
+		if got := <-output; got != "reset2" {
+			t.Fatalf("expected output from reset2, got %q", got)
+		}
+		clock.Advance(4 * time.Second)
+		if rem := <-rearmed; rem != 6*time.Second {
+			t.Fatalf("rearmed remaining = %s, want 6s", rem)
+		}
+		if err := syscall.Kill(resetPID, 0); err != nil {
+			t.Fatalf("process should remain alive after activity reset (pid=%d err=%v)", resetPID, err)
+		}
+		clock.Advance(6 * time.Second)
+		rOut := <-resetDone2
+		if rOut.Status != ExecStatusFailed || rOut.InfraReason != "activity timeout" {
+			t.Fatalf("expected activity timeout at t+16s, got %+v", rOut)
+		}
+		requireESRCH(t, resetPID)
+	})
+
+	t.Run("real_strata_wake_protocol_and_exit_codes", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
+		base, store, _, _, _ := setupGateEnv(t, clock)
+		seedSession(t, store, "s-offload", base, clock.Now().Unix())
+
+		var (
+			mu              sync.Mutex
+			mode            = "wol"
+			brokerLeaseID   = "broker-lease-99"
+			leasePostCount  atomic.Int32
+			statusPollCount atomic.Int32
+			hbCount         atomic.Int32
+			deleteCount     atomic.Int32
+			lastLeaseBody   map[string]any
+			lastHBBodies    []map[string]any
+			lastDeletedPath string
+			lastHBPath      string
+		)
+		hbDoneCh := make(chan struct{}, 2)
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			switch {
+			case r.Method == http.MethodGet && r.URL.Path == "/v1/status":
+				n := statusPollCount.Add(1)
+				mu.Lock()
+				if mode == "wol" && n >= 2 {
+					mode = "ready"
+				}
+				cur := mode
+				mu.Unlock()
+				w.Header().Set("Content-Type", "application/json")
+				if cur == "status_paused" {
+					w.WriteHeader(http.StatusLocked)
+					if _, err := w.Write([]byte(`{"code":"PAUSED_BY_HUMAN"}`)); err != nil {
+						return
+					}
+					return
+				}
+				state := cur
+				if cur == "wol" {
+					state = "waking"
+				}
+				if _, err := fmt.Fprintf(w, `{"state":%q}`, state); err != nil {
+					return
+				}
+			case r.Method == http.MethodPost && r.URL.Path == "/v1/leases":
+				raw, rerr := io.ReadAll(r.Body)
+				if rerr != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				var parsed map[string]any
+				if jerr := json.Unmarshal(raw, &parsed); jerr != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				lastLeaseBody = parsed
+				cur := mode
+				assigned := brokerLeaseID
+				mu.Unlock()
+				leasePostCount.Add(1)
+				switch cur {
+				case "wol", "status_paused":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					if _, err := w.Write([]byte(`{"code":"HOST_OFFLINE"}`)); err != nil {
+						return
+					}
+				case "paused":
+					w.WriteHeader(http.StatusLocked)
+					if _, err := w.Write([]byte(`{"code":"PAUSED_BY_HUMAN"}`)); err != nil {
+						return
+					}
+				case "draining":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					if _, err := w.Write([]byte(`{"code":"DRAINING_HUMAN"}`)); err != nil {
+						return
+					}
+				case "offline_forever":
+					w.WriteHeader(http.StatusServiceUnavailable)
+					if _, err := w.Write([]byte(`{"code":"HOST_OFFLINE"}`)); err != nil {
+						return
+					}
+				default:
+					w.Header().Set("Content-Type", "application/json")
+					w.WriteHeader(http.StatusOK)
+					if _, err := fmt.Fprintf(w, `{"ok":true,"lease_id":%q}`, assigned); err != nil {
+						return
+					}
+				}
+			case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/heartbeat"):
+				raw, rerr := io.ReadAll(r.Body)
+				if rerr != nil {
+					w.WriteHeader(http.StatusInternalServerError)
+					return
+				}
+				var parsed map[string]any
+				if jerr := json.Unmarshal(raw, &parsed); jerr != nil {
+					w.WriteHeader(http.StatusBadRequest)
+					return
+				}
+				mu.Lock()
+				lastHBBodies = append(lastHBBodies, parsed)
+				lastHBPath = r.URL.Path
+				mu.Unlock()
+				hbCount.Add(1)
+				select {
+				case hbDoneCh <- struct{}{}:
+				default:
+				}
+				w.WriteHeader(http.StatusOK)
+			case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/v1/leases/"):
+				mu.Lock()
+				lastDeletedPath = r.URL.Path
+				mu.Unlock()
+				deleteCount.Add(1)
+				w.WriteHeader(http.StatusOK)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		fakeOffload := filepath.Join(base, "fake-offload")
+		script := "#!/bin/sh\nif [ \"$1\" = \"run\" ]; then shift; fi\nif [ \"$1\" = \"--\" ]; then shift; fi\nexec \"$@\"\n"
+		if err := os.WriteFile(fakeOffload, []byte(script), 0o755); err != nil {
+			t.Fatalf("write fake-offload: %v", err)
+		}
+
+		wolArmed := make(chan struct{}, 4)
+		hbArmed := make(chan string, 2)
+		started := make(chan int, 2)
+
+		broker := NewHttpOffloadBroker(config.ExecutionConfig{
+			OffloadBrokerURL:   srv.URL,
+			OffloadCommand:     fakeOffload + " run",
+			OffloadLeaseTTLSec: 120,
+			OffloadWoLGraceSec: 600,
+			ActivityTimeoutS:   600,
+		},
+			WithOffloadClock(clock),
+			WithOffloadPollInterval(5*time.Second),
+			WithOffloadHooks(ExecutorHooks{
+				OnWoLPollTickArmed: func(_ string) {
+					select {
+					case wolArmed <- struct{}{}:
+					default:
+					}
+				},
+				OnHeartbeatArmed: func(_, leaseID string) {
+					select {
+					case hbArmed <- leaseID:
+					default:
+					}
+				},
+				OnStarted: func(_, _ string, pid int) {
+					select {
+					case started <- pid:
+					default:
+					}
+				},
+			}),
+		)
+
+		fifo := filepath.Join(base, "offload.fifo")
+		makeFIFO(t, fifo)
+		outCh := make(chan ExecOutcome, 1)
+		go func() {
+			out, err := broker.SubmitOrRun(context.Background(), ExecRequest{
+				JobID: "oj-1", SessionID: "s-offload", Cmd: "cat " + fifo, Backend: "offload", Kind: "offload",
+			})
+			if err != nil {
+				t.Errorf("SubmitOrRun err: %v", err)
+			}
+			outCh <- out
+		}()
+
+		<-wolArmed
+		clock.Advance(5 * time.Second)
+		waitPoll(t, &statusPollCount, 1)
+		// Must NOT re-POST /v1/leases while /v1/status reports waking!
+		if gotPosts := leasePostCount.Load(); gotPosts != 1 {
+			t.Fatalf("expected exactly 1 lease POST while waking, got %d", gotPosts)
+		}
+		clock.Advance(5 * time.Second)
+		waitPoll(t, &statusPollCount, 2)
+
+		leaseID := <-hbArmed
+		if leaseID != brokerLeaseID {
+			t.Fatalf("adopted leaseID = %q, want %q", leaseID, brokerLeaseID)
+		}
+		if gotPosts := leasePostCount.Load(); gotPosts != 2 {
+			t.Fatalf("expected exactly 2 lease POSTs (initial + after ready), got %d", gotPosts)
+		}
+		<-started
+		clock.Advance(40 * time.Second)
+		<-hbDoneCh
+
+		releaseFIFO(t, fifo)
+		out := <-outCh
+		if out.Status != ExecStatusPassed || deleteCount.Load() != 1 || hbCount.Load() < 1 {
+			t.Fatalf("unexpected offload outcome: out=%+v del=%d hb=%d", out, deleteCount.Load(), hbCount.Load())
+		}
+		mu.Lock()
+		if lastLeaseBody["ttl_sec"] != float64(120) || lastLeaseBody["wake"] != true || lastLeaseBody["kind"] != "offload" {
+			mu.Unlock()
+			t.Fatalf("unexpected lease POST body: %+v", lastLeaseBody)
+		}
+		if lastHBPath != "/v1/leases/"+brokerLeaseID+"/heartbeat" || lastDeletedPath != "/v1/leases/"+brokerLeaseID {
+			mu.Unlock()
+			t.Fatalf("broker lease_id not adopted: hbPath=%q delPath=%q", lastHBPath, lastDeletedPath)
+		}
+		if len(lastHBBodies) == 0 || lastHBBodies[0]["ttl_sec"] != float64(120) {
+			mu.Unlock()
+			t.Fatalf("unexpected heartbeat bodies: %+v", lastHBBodies)
+		}
+		mu.Unlock()
+
+		// Test 423 during /v1/status poll, direct 423, 503 draining, and WoL grace timeout -> 0 strikes.
+		gr := NewGateRunner(broker, WithGateStore(store), WithGatePolicy(policy.NewBroker(nil)), WithGateClock(clock))
+		for _, tc := range []struct {
+			name string
+			mode string
+			adv  time.Duration
+		}{
+			{"status 423 paused", "status_paused", 5 * time.Second},
+			{"423 paused", "paused", 0},
+			{"503 draining", "draining", 0},
+			{"503 wol timeout", "offline_forever", 601 * time.Second},
+		} {
+			mu.Lock()
+			mode = tc.mode
+			mu.Unlock()
+			pctx := &policy.SessionContext{SessionID: "s-offload", WorktreePath: base}
+			done := make(chan GateRunResult, 1)
+			go func() {
+				res, gerr := gr.Run(context.Background(), GateRunRequest{
+					SessionID:     "s-offload",
+					WorktreePath:  base,
+					PolicyContext: pctx,
+					RepoConfig:    config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: tc.name, Cmd: "true", Backend: "offload"}}},
+				})
+				if gerr == nil {
+					t.Errorf("%s expected non-nil infra error", tc.name)
+				}
+				done <- res
+			}()
+			if tc.adv > 0 {
+				<-wolArmed
+				clock.Advance(tc.adv)
+			}
+			res := <-done
+			if res.VerificationStatus != "infra_error" || pctx.ConsecutiveGateFailures != 0 {
+				t.Fatalf("%s expected infra_error & 0 strikes, got status=%s strikes=%d", tc.name, res.VerificationStatus, pctx.ConsecutiveGateFailures)
+			}
+		}
+
+		// Test exit codes 75, 78, 255 (infra_error, 0 strikes) vs exit 1 (failed, +1 strike).
+		mu.Lock()
+		mode = "ready"
+		mu.Unlock()
+		for _, code := range []int{75, 78, 255} {
+			pctx := &policy.SessionContext{SessionID: "s-offload", WorktreePath: base}
+			res, gerr := gr.Run(context.Background(), GateRunRequest{
+				SessionID:     "s-offload",
+				WorktreePath:  base,
+				PolicyContext: pctx,
+				RepoConfig:    config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: fmt.Sprintf("exit-%d", code), Cmd: fmt.Sprintf("exit %d", code), Backend: "offload"}}},
+			})
+			if gerr == nil || res.VerificationStatus != "infra_error" || pctx.ConsecutiveGateFailures != 0 {
+				t.Fatalf("offload exit %d expected infra_error/0 strikes, got status=%s strikes=%d err=%v", code, res.VerificationStatus, pctx.ConsecutiveGateFailures, gerr)
+			}
+		}
+		var dbStrikes int
+		if err := store.Reader().QueryRowContext(context.Background(),
+			`SELECT consecutive_gate_failures FROM sessions WHERE id = 's-offload';`,
+		).Scan(&dbStrikes); err != nil || dbStrikes != 0 {
+			t.Fatalf("DB consecutive_gate_failures after infra errors = %d err=%v, want 0", dbStrikes, err)
+		}
+
+		pctx := &policy.SessionContext{SessionID: "s-offload", WorktreePath: base}
+		failRes, failErr := gr.Run(context.Background(), GateRunRequest{
+			SessionID:     "s-offload",
+			WorktreePath:  base,
+			PolicyContext: pctx,
+			RepoConfig:    config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: "real-fail", Cmd: "exit 1", Backend: "offload"}}},
+		})
+		if failErr == nil || failRes.VerificationStatus != "failed" || pctx.ConsecutiveGateFailures != 1 {
+			t.Fatalf("exit 1 expected failed/1 strike, got status=%s strikes=%d err=%v", failRes.VerificationStatus, pctx.ConsecutiveGateFailures, failErr)
+		}
+		if err := store.Reader().QueryRowContext(context.Background(),
+			`SELECT consecutive_gate_failures FROM sessions WHERE id = 's-offload';`,
+		).Scan(&dbStrikes); err != nil || dbStrikes != 1 {
+			t.Fatalf("DB consecutive_gate_failures after exit 1 = %d err=%v, want 1", dbStrikes, err)
+		}
+	})
 }
 
 func TestPostApplyProbesPreApplyRefInjectionAndTimeoutRollback(t *testing.T) {
@@ -597,13 +944,15 @@ func TestPostApplyProbesPreApplyRefInjectionAndTimeoutRollback(t *testing.T) {
 		t.Fatalf("Subtest A rollback ref = %q err=%v, want ref-v411", string(data), rerr)
 	}
 
-	// Subtest B: probe & rollback both fail -> failed, handoff, pending HandoffCard containing ref-v411.
+	// Subtest B: probe & rollback both fail -> strict mcp.HandoffCardPayload parity + handoff_card event + tier 1 outbox.
+	longProbeName := strings.Repeat("p", 140)
 	resB, errB := gr.Run(context.Background(), GateRunRequest{
 		SessionID:    "s-probe",
+		TurnSeq:      3,
 		WorktreePath: base,
 		RepoConfig: config.ProjectRepoConfig{
 			PostApplyProbes: []config.PostApplyProbeSpec{{
-				Name:          "probe-b",
+				Name:          longProbeName,
 				PreCaptureCmd: "echo ref-v411",
 				ApplyCmd:      "true",
 				ProbeCmd:      "exit 1",
@@ -615,15 +964,12 @@ func TestPostApplyProbesPreApplyRefInjectionAndTimeoutRollback(t *testing.T) {
 	if errB == nil || resB.VerificationStatus != "failed" || resB.AttentionState != "handoff" || len(resB.HandoffCardIDs) != 1 {
 		t.Fatalf("Subtest B unexpected: %+v err=%v", resB, errB)
 	}
-	var cardJSON string
-	if err := store.Reader().QueryRowContext(context.Background(),
-		`SELECT card_json FROM handoff_cards WHERE id = ? AND status = 'pending';`, resB.HandoffCardIDs[0],
-	).Scan(&cardJSON); err != nil || !strings.Contains(cardJSON, "ref-v411") {
-		t.Fatalf("Subtest B handoff card missing ref-v411: %q err=%v", cardJSON, err)
-	}
+	assertStrictHandoffCard(t, store, resB.HandoffCardIDs[0], "ref-v411")
 
-	// Subtest C: {pre_apply_ref} shell injection defense (0 files created, escalates to Tier 1 HandoffCard).
+	// Subtest C: unconditional ValidatePreApplyRef(preRef) blocks injection BEFORE apply/probe/rollback!
 	pwnFile := filepath.Join(base, "pwn")
+	applyMarker := filepath.Join(base, "apply-ran.marker")
+	probeMarker := filepath.Join(base, "probe-ran.marker")
 	injectCmds := []string{
 		fmt.Sprintf("printf 'v1; touch %s'", pwnFile),
 		fmt.Sprintf("printf 'v1\\ntouch %s'", pwnFile),
@@ -633,52 +979,117 @@ func TestPostApplyProbesPreApplyRefInjectionAndTimeoutRollback(t *testing.T) {
 		po, cardID, ierr := gr.RunPostApplyProbe(context.Background(), "s-probe", base, config.PostApplyProbeSpec{
 			Name:          fmt.Sprintf("inj-%d", i),
 			PreCaptureCmd: capCmd,
-			ApplyCmd:      "true",
-			ProbeCmd:      "exit 1",
-			RollbackCmd:   "echo {pre_apply_ref}",
+			ApplyCmd:      "touch " + applyMarker,
+			ProbeCmd:      "touch " + probeMarker,
+			RollbackCmd:   "echo safe-no-token",
 			TimeoutSec:    5,
 		})
 		if !errors.Is(ierr, ErrUnsafePreApplyRef) || po.VerificationStatus != "failed" || cardID == "" {
 			t.Fatalf("Subtest C[%d] expected ErrUnsafePreApplyRef + handoff card, got po=%+v card=%q err=%v", i, po, cardID, ierr)
 		}
-		if _, serr := os.Stat(pwnFile); !errors.Is(serr, os.ErrNotExist) {
-			t.Fatalf("Subtest C[%d] shell injection created %s!", i, pwnFile)
+		for _, forbidden := range []string{pwnFile, applyMarker, probeMarker} {
+			if _, serr := os.Stat(forbidden); !errors.Is(serr, os.ErrNotExist) {
+				t.Fatalf("Subtest C[%d] side effect created %s!", i, forbidden)
+			}
 		}
+		assertStrictHandoffCard(t, store, cardID, "")
 	}
 
-	// Subtest D: probe_cmd blocks past timeout_sec -> probe PGID killed (ESRCH), rollback restores ref-v411.
+	// Subtest D: clock-driven timeout on probe_cmd + bounded timeout on hanging rollback_cmd.
 	pidFile := filepath.Join(base, "probe.pid")
 	rbTimeoutFile := filepath.Join(base, "rb-timeout.txt")
-	poD, _, errD := gr.RunPostApplyProbe(context.Background(), "s-probe", base, config.PostApplyProbeSpec{
-		Name:          "probe-timeout",
-		PreCaptureCmd: "echo ref-v411",
-		ApplyCmd:      "true",
-		ProbeCmd:      fmt.Sprintf("echo $$ > %s; exec sleep 60", pidFile),
-		RollbackCmd:   "printf '%s' {pre_apply_ref} > " + rbTimeoutFile,
-		TimeoutSec:    1,
-	})
-	if errD == nil || poD.VerificationStatus != "rolled_back" {
-		t.Fatalf("Subtest D expected rolled_back on timeout, got po=%+v err=%v", poD, errD)
+	probeStarted := make(chan int, 1)
+	resDCh := make(chan struct {
+		res GateRunResult
+		err error
+	}, 1)
+	go func() {
+		res, err := gr.Run(context.Background(), GateRunRequest{
+			SessionID:    "s-probe",
+			WorktreePath: base,
+			OnProbeStarted: func(_ string, pid int) {
+				probeStarted <- pid
+			},
+			RepoConfig: config.ProjectRepoConfig{
+				PostApplyProbes: []config.PostApplyProbeSpec{{
+					Name:          "probe-timeout",
+					PreCaptureCmd: "echo ref-v411",
+					ApplyCmd:      "true",
+					ProbeCmd:      fmt.Sprintf("echo $$ > %s; exec sleep 60", pidFile),
+					RollbackCmd:   "printf '%s' {pre_apply_ref} > " + rbTimeoutFile,
+					TimeoutSec:    5,
+				}},
+			},
+		})
+		resDCh <- struct {
+			res GateRunResult
+			err error
+		}{res, err}
+	}()
+	pPID := <-probeStarted
+	clock.Advance(5 * time.Second)
+	dOut := <-resDCh
+	if dOut.err == nil || dOut.res.VerificationStatus != "rolled_back" {
+		t.Fatalf("Subtest D expected rolled_back on clock timeout, got res=%+v err=%v", dOut.res, dOut.err)
 	}
-	pidBytes, err := os.ReadFile(pidFile)
-	if err != nil {
-		t.Fatalf("Subtest D read pidfile: %v", err)
-	}
-	var pid int
-	if _, serr := fmt.Sscanf(strings.TrimSpace(string(pidBytes)), "%d", &pid); serr != nil {
-		t.Fatalf("Subtest D parse pid: %v", serr)
-	}
-	requireESRCH(t, pid)
+	requireESRCH(t, pPID)
 	if data, rerr := os.ReadFile(rbTimeoutFile); rerr != nil || string(data) != "ref-v411" {
 		t.Fatalf("Subtest D rollback file = %q err=%v, want ref-v411", string(data), rerr)
+	}
+
+	// Bounded rollback_cmd timeout (TimeoutSec: 1) stops hanging rollback and emits handoff card.
+	poRB, rbCardID, rbErr := gr.RunPostApplyProbe(context.Background(), "s-probe", base, config.PostApplyProbeSpec{
+		Name:          "rb-hang",
+		PreCaptureCmd: "echo ref-v411",
+		ApplyCmd:      "true",
+		ProbeCmd:      "exit 1",
+		RollbackCmd:   "exec sleep 60",
+		TimeoutSec:    1,
+	})
+	if rbErr == nil || poRB.VerificationStatus != "failed" || rbCardID == "" {
+		t.Fatalf("expected bounded rollback timeout failure + handoff card, got po=%+v card=%q err=%v", poRB, rbCardID, rbErr)
+	}
+	assertStrictHandoffCard(t, store, rbCardID, "ref-v411")
+}
+
+func assertStrictHandoffCard(t *testing.T, store *db.Store, cardID, wantSubstr string) {
+	t.Helper()
+	var cardJSON string
+	if err := store.Reader().QueryRowContext(context.Background(),
+		`SELECT card_json FROM handoff_cards WHERE id = ? AND status = 'pending';`, cardID,
+	).Scan(&cardJSON); err != nil {
+		t.Fatalf("missing pending handoff card %s: %v", cardID, err)
+	}
+	var strict mcp.HandoffCardPayload
+	dec := json.NewDecoder(bytes.NewBufferString(cardJSON))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&strict); err != nil {
+		t.Fatalf("card_json %q failed strict HandoffCardPayload decode: %v", cardJSON, err)
+	}
+	if len([]rune(strict.Title)) > 120 {
+		t.Fatalf("card title exceeds 120 runes (%d): %q", len([]rune(strict.Title)), strict.Title)
+	}
+	if wantSubstr != "" && !strings.Contains(cardJSON, wantSubstr) {
+		t.Fatalf("card_json missing %q: %s", wantSubstr, cardJSON)
+	}
+	var evCount int
+	if err := store.Reader().QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM events WHERE kind = 'handoff_card' AND payload_json LIKE ?;`, "%"+cardID+"%",
+	).Scan(&evCount); err != nil || evCount != 1 {
+		t.Fatalf("expected 1 handoff_card event for %s, got %d err=%v", cardID, evCount, err)
+	}
+	var tier int
+	if err := store.Reader().QueryRowContext(context.Background(),
+		`SELECT tier FROM outbox_notifications WHERE event_dedup_key = ?;`, "handoff:"+cardID,
+	).Scan(&tier); err != nil || tier != 1 {
+		t.Fatalf("expected tier 1 outbox notification for %s, got tier=%d err=%v", cardID, tier, err)
 	}
 }
 
 type fakeReviewer struct {
-	mu       sync.Mutex
-	calls    []ReviewerRequest
-	failAll  bool
-	passOnce bool
+	mu      sync.Mutex
+	calls   []ReviewerRequest
+	failAll bool
 }
 
 func (f *fakeReviewer) Review(_ context.Context, req ReviewerRequest) (ReviewerResponse, error) {
@@ -688,18 +1099,29 @@ func (f *fakeReviewer) Review(_ context.Context, req ReviewerRequest) (ReviewerR
 	if f.failAll {
 		return ReviewerResponse{Verdict: "fail", Findings: []string{fmt.Sprintf("stage %d issue r%d", req.Stage, req.Round)}}, nil
 	}
-	if f.passOnce {
-		return ReviewerResponse{Verdict: "pass"}, nil
-	}
 	return ReviewerResponse{Verdict: "pass"}, nil
 }
 
+type stubDetachedBackend struct {
+	status ExecStatus
+}
+
+func (s stubDetachedBackend) SubmitOrRun(_ context.Context, req ExecRequest) (ExecOutcome, error) {
+	return ExecOutcome{JobID: req.JobID, Status: s.status}, nil
+}
+
+func (s stubDetachedBackend) StopSession(_ context.Context, _ string) error { return nil }
+
 func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 	clock := config.NewFakeClock(time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC))
-	base, store, _, _, _ := setupGateEnv(t, clock)
+	base, store, bs, _, _ := setupGateEnv(t, clock)
 	seedSession(t, store, "s-gate", base, clock.Now().Unix())
+	fakeACPBin := buildFakeACP(t, base)
 
-	var mwCalls []string
+	var (
+		mwMu    sync.Mutex
+		mwCalls []string
+	)
 	mwSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		var body struct {
 			Stage string `json:"stage"`
@@ -709,7 +1131,9 @@ func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 			w.WriteHeader(http.StatusBadRequest)
 			return
 		}
+		mwMu.Lock()
 		mwCalls = append(mwCalls, body.Stage)
+		mwMu.Unlock()
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(map[string]string{"text": body.Stage + ":" + body.Text}); err != nil {
 			return
@@ -724,9 +1148,10 @@ func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 		t.Fatalf("NewMiddlewareFromSpec: %v", err)
 	}
 
-	rev := &fakeReviewer{passOnce: true}
+	rev := &fakeReviewer{}
 	gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}),
 		WithGateStore(store),
+		WithGateBlobs(bs),
 		WithGatePolicy(policy.NewBroker(nil)),
 		WithGateMiddleware(acp.NewMiddlewareChain(mw)),
 		WithGateReviewer(rev),
@@ -745,25 +1170,84 @@ func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 		},
 	}
 
-	// max_subsystems_per_wave = 1 rejects multi-subsystem diff.
+	// Pre-policy rejections.
 	if _, err := gr.Run(context.Background(), GateRunRequest{
-		SessionID:    "s-gate",
-		WorktreePath: base,
-		ChangedFiles: []string{"pkg/audio/a.go", "pkg/input/b.go"},
-		RepoConfig:   repoCfg,
+		SessionID: "s-gate", WorktreePath: base,
+		ChangedFiles: []string{"pkg/audio/a.go", "pkg/input/b.go"}, RepoConfig: repoCfg,
 	}); !errors.Is(err, ErrTooManySubsystems) {
 		t.Fatalf("expected ErrTooManySubsystems, got %v", err)
 	}
-
-	// reproduce_before_fix = true blocks bugfix without repro_evidence_ref.
 	if _, err := gr.Run(context.Background(), GateRunRequest{
-		SessionID:    "s-gate",
-		TaskKind:     "bugfix",
-		WorktreePath: base,
-		ChangedFiles: []string{"pkg/audio/a.go"},
-		RepoConfig:   repoCfg,
+		SessionID: "s-gate", TaskKind: "bugfix", WorktreePath: base,
+		ChangedFiles: []string{"pkg/audio/a.go"}, RepoConfig: repoCfg,
 	}); !errors.Is(err, ErrMissingReproProof) {
 		t.Fatalf("expected ErrMissingReproProof, got %v", err)
+	}
+
+	// Detached [[gates]] returns waiting_exec with 0 strikes.
+	for _, st := range []ExecStatus{ExecStatusDetachedQueued, ExecStatusDetachedRunning} {
+		seedSession(t, store, "s-det-"+string(st), base, clock.Now().Unix())
+		pctx := &policy.SessionContext{SessionID: "s-det-" + string(st), WorktreePath: base}
+		grDet := NewGateRunner(stubDetachedBackend{status: st}, WithGateStore(store), WithGatePolicy(policy.NewBroker(nil)), WithGateClock(clock))
+		dRes, dErr := grDet.Run(context.Background(), GateRunRequest{
+			SessionID:     "s-det-" + string(st),
+			WorktreePath:  base,
+			PolicyContext: pctx,
+			RepoConfig:    config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: "long-gate", Cmd: "sleep 10"}}},
+		})
+		if dErr != nil || dRes.VerificationStatus != "waiting_exec" || dRes.AttentionState != "waiting_exec" || pctx.ConsecutiveGateFailures != 0 {
+			t.Fatalf("detached %s unexpected: res=%+v strikes=%d err=%v", st, dRes, pctx.ConsecutiveGateFailures, dErr)
+		}
+	}
+
+	// [[visual_checks]] reconciled directly through GateRunner.Run:
+	// (a) non-matching trigger_globs -> skipped/not_applicable/gate_summary_only.
+	vcSkipCfg := config.ProjectRepoConfig{
+		VisualChecks: []config.VisualCheckSpec{{
+			Name:         "ui-snap",
+			CaptureKind:  "web_playwright",
+			TriggerGlobs: []string{"web/**"},
+			OnInfraError: "fail_with_strike",
+		}},
+	}
+	pctxVis := &policy.SessionContext{SessionID: "s-gate", WorktreePath: base}
+	vSkipRes, vSkipErr := gr.Run(context.Background(), GateRunRequest{
+		SessionID: "s-gate", WorktreePath: base, ChangedFiles: []string{"internal/core.go"},
+		PolicyContext: pctxVis, RepoConfig: vcSkipCfg,
+	})
+	if vSkipErr != nil || vSkipRes.VisualResult == nil || len(vSkipRes.VisualResult.Manifest.Checks) != 1 {
+		t.Fatalf("visual skip failed: res=%+v err=%v", vSkipRes, vSkipErr)
+	}
+	chk := vSkipRes.VisualResult.Manifest.Checks[0]
+	if chk.Status != visual.StatusSkipped || chk.SkipReason != "not_applicable" || chk.PresentationMode != "gate_summary_only" {
+		t.Fatalf("unexpected skipped visual check: %+v", chk)
+	}
+	// (b) matching trigger_globs with missing capture inputs fails closed per on_infra_error.
+	for _, onInfra := range []struct {
+		policy     string
+		wantStrike int
+	}{
+		{"block_no_strike", 0},
+		{"fail_with_strike", 1},
+	} {
+		sid := "s-vis-" + onInfra.policy
+		seedSession(t, store, sid, base, clock.Now().Unix())
+		pc := &policy.SessionContext{SessionID: sid, WorktreePath: base}
+		vcRes, vcErr := gr.Run(context.Background(), GateRunRequest{
+			SessionID: sid, WorktreePath: base, ChangedFiles: []string{"web/index.html"},
+			PolicyContext: pc,
+			RepoConfig: config.ProjectRepoConfig{
+				VisualChecks: []config.VisualCheckSpec{{
+					Name:         "ui-snap",
+					CaptureKind:  "web_playwright",
+					TriggerGlobs: []string{"web/**"},
+					OnInfraError: onInfra.policy,
+				}},
+			},
+		})
+		if vcErr == nil || vcRes.VerificationStatus != "infra_error" || pc.ConsecutiveGateFailures != onInfra.wantStrike {
+			t.Fatalf("visual %s unexpected: status=%s strikes=%d want=%d err=%v", onInfra.policy, vcRes.VerificationStatus, pc.ConsecutiveGateFailures, onInfra.wantStrike, vcErr)
+		}
 	}
 
 	// Valid bugfix + mandatory/sensitive/150-line triggers run 2-stage reviewer + middleware chain.
@@ -777,8 +1261,12 @@ func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 		{"sensitive_globs hit", []string{"internal/auth/jwt.go"}, 10, "standard"},
 		{"mandatory strictness", []string{"pkg/audio/a.go"}, 5, "mandatory"},
 	} {
+		rev.mu.Lock()
 		rev.calls = nil
+		rev.mu.Unlock()
+		mwMu.Lock()
 		mwCalls = nil
+		mwMu.Unlock()
 		prof := config.ModelBehaviorProfile{}
 		prof.WorkflowPolicy.ReviewStrictness = tc.strictness
 		prof.WorkflowPolicy.Middleware = []string{"mw-test"}
@@ -793,29 +1281,70 @@ func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 			Profile:          prof,
 			MiddlewareText:   "hello",
 		})
-		if rerr != nil || res.VerificationStatus != "passed" || !res.ReviewVerdict.Triggered || len(rev.calls) != 2 {
-			t.Fatalf("%s failed: res=%+v calls=%d err=%v", tc.name, res, len(rev.calls), rerr)
+		rev.mu.Lock()
+		callCount := len(rev.calls)
+		rev.mu.Unlock()
+		mwMu.Lock()
+		gotMW := strings.Join(mwCalls, ",")
+		mwMu.Unlock()
+		if rerr != nil || res.VerificationStatus != "passed" || !res.ReviewVerdict.Triggered || callCount != 2 {
+			t.Fatalf("%s failed: res=%+v calls=%d err=%v", tc.name, res, callCount, rerr)
 		}
-		if strings.Join(mwCalls, ",") != "pre_prompt,post_response" || res.MiddlewareOutput != "post_response:pre_prompt:hello" {
-			t.Fatalf("%s middleware unexpected: calls=%v out=%q", tc.name, mwCalls, res.MiddlewareOutput)
+		if gotMW != "pre_prompt,post_response" || res.MiddlewareOutput != "post_response:pre_prompt:hello" {
+			t.Fatalf("%s middleware unexpected: calls=%q out=%q", tc.name, gotMW, res.MiddlewareOutput)
 		}
+	}
+
+	// Real ACPReviewer + ACPVLMInspector against compiled ace-fake-acp with UnattendedMode=true
+	// must force UnattendedMode=false (0 SQLite FK errors), read_only, and fresh session/new (forkCount == 0).
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithClock(clock),
+		acp.WithManagerLimits(2, 0, 0, 0, 0),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+	baseACPCfg := acp.SessionConfig{
+		EngineID:       "fake",
+		EngineSpec:     config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: true},
+		ModelID:        "fake-m",
+		RoleID:         config.RoleImplementer,
+		WorktreePath:   base,
+		StaticPrefix:   "IMPLEMENTER-SECRET",
+		RuntimeDir:     filepath.Join(base, "rev-rt"),
+		SteerDir:       filepath.Join(base, "rev-steer"),
+		ACECommand:     fakeACPBin,
+		HookBinary:     fakeACPBin,
+		HookArgsPrefix: []string{"--run-hook"},
+		UnattendedMode: true,
+	}
+	realRev := &ACPReviewer{Manager: mgr, BaseCfg: baseACPCfg}
+	rvResp, rvErr := realRev.Review(context.Background(), ReviewerRequest{
+		SessionID: "s-gate", Stage: 1, Round: 0, ChangedFiles: []string{"a.go"}, ChangedLines: 10, Prompt: "check code",
+	})
+	if rvErr != nil {
+		t.Fatalf("real ACPReviewer.Review error (UnattendedMode FK?): %v", rvErr)
+	}
+	if rvResp.Verdict != "fail" || mgr.ForkCount() != 0 || mgr.SessionNewCount() != 1 {
+		t.Fatalf("real ACPReviewer isolation unexpected: resp=%+v fork=%d new=%d", rvResp, mgr.ForkCount(), mgr.SessionNewCount())
+	}
+	realVLM := &ACPVLMInspector{Manager: mgr, BaseCfg: baseACPCfg}
+	if _, verr := realVLM.Inspect(context.Background(), visual.VLMRequest{CheckName: "ui", Round: 0}); verr != nil {
+		t.Fatalf("real ACPVLMInspector.Inspect error (UnattendedMode FK?): %v", verr)
+	}
+	if mgr.ForkCount() != 0 || mgr.SessionNewCount() != 2 {
+		t.Fatalf("real ACPVLMInspector isolation unexpected: fork=%d new=%d", mgr.ForkCount(), mgr.SessionNewCount())
 	}
 
 	// 2-stage reviewer unresolved after 2 auto-return rounds -> blocked.
 	revFail := &fakeReviewer{failAll: true}
 	grFailRev := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}),
-		WithGateStore(store),
-		WithGatePolicy(policy.NewBroker(nil)),
-		WithGateReviewer(revFail),
-		WithGateClock(clock),
+		WithGateStore(store), WithGatePolicy(policy.NewBroker(nil)), WithGateReviewer(revFail), WithGateClock(clock),
 	)
 	var revRounds []int
 	profMand := config.ModelBehaviorProfile{}
 	profMand.WorkflowPolicy.ReviewStrictness = "mandatory"
 	blkRes, blkErr := grFailRev.Run(context.Background(), GateRunRequest{
-		SessionID:    "s-gate",
-		WorktreePath: base,
-		Profile:      profMand,
+		SessionID: "s-gate", WorktreePath: base, Profile: profMand,
 		AutoReturnFn: func(_ context.Context, _ string, round int, _ []string) error {
 			revRounds = append(revRounds, round)
 			return nil
@@ -825,13 +1354,28 @@ func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 		t.Fatalf("expected ErrReviewerBlocked after 2 rounds, got res=%+v rounds=%v err=%v", blkRes, revRounds, blkErr)
 	}
 
-	// max_same_error_before_replan = 2: timestamps & line numbers normalize to same fingerprint.
+	// GatePassed on unseen session must NOT allocate a replan tracker.
+	if _, err := gr.Run(context.Background(), GateRunRequest{SessionID: "s-unseen", WorktreePath: base}); err != nil {
+		t.Fatalf("unseen pass err: %v", err)
+	}
+	gr.mu.Lock()
+	if _, exists := gr.replans["s-unseen"]; exists {
+		gr.mu.Unlock()
+		t.Fatal("GatePassed allocated replan tracker for unseen session")
+	}
+	gr.mu.Unlock()
+
+	// max_same_error_before_replan: 0 first must NOT poison subsequent threshold = 2!
 	seedSession(t, store, "s-replan", base, clock.Now().Unix())
 	pctxR := &policy.SessionContext{SessionID: "s-replan", WorktreePath: base}
-	profRep := config.ModelBehaviorProfile{}
-	profRep.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
 	cfg1 := config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: "g", Cmd: "echo '2026-06-01T12:00:01Z foo.go:10:2: boom' >&2; exit 1"}}}
 	cfg2 := config.ProjectRepoConfig{Gates: []config.GateSpec{{Name: "g", Cmd: "echo '2026-06-01T12:05:99Z foo.go:99:8: boom' >&2; exit 1"}}}
+	profZero := config.ModelBehaviorProfile{}
+	if _, zErr := gr.Run(context.Background(), GateRunRequest{SessionID: "s-replan", TurnSeq: 0, WorktreePath: base, PolicyContext: pctxR, RepoConfig: cfg1, Profile: profZero}); zErr == nil {
+		t.Fatal("expected failure with maxSame=0")
+	}
+	profRep := config.ModelBehaviorProfile{}
+	profRep.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
 	r1, r1Err := gr.Run(context.Background(), GateRunRequest{SessionID: "s-replan", TurnSeq: 1, WorktreePath: base, PolicyContext: pctxR, RepoConfig: cfg1, Profile: profRep})
 	if r1Err == nil || r1.ReplanTriggered {
 		t.Fatalf("first failure must fail without triggering replan: err=%v trig=%v", r1Err, r1.ReplanTriggered)
@@ -846,4 +1390,22 @@ func TestGatePrePolicyTwoStageReviewerAndSameErrorReplan(t *testing.T) {
 	).Scan(&deltaCnt); err != nil || deltaCnt != 1 {
 		t.Fatalf("expected 1 state_delta event for replan, got %d err=%v", deltaCnt, err)
 	}
+
+	// Concurrent -race GateRunner.Run stress across independent sessions.
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			sid := fmt.Sprintf("s-race-%d", idx)
+			seedSession(t, store, sid, base, clock.Now().Unix())
+			pc := &policy.SessionContext{SessionID: sid, WorktreePath: base}
+			if _, rerr := gr.Run(context.Background(), GateRunRequest{
+				SessionID: sid, WorktreePath: base, PolicyContext: pc, RepoConfig: cfg1, Profile: profRep,
+			}); rerr == nil {
+				t.Errorf("concurrent run %d unexpectedly passed", idx)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

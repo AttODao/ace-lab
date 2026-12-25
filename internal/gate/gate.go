@@ -9,6 +9,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/acp"
@@ -96,6 +97,7 @@ type GateRunRequest struct {
 	VLMInspector     visual.VLMInspector
 	AutoReturnFn     func(ctx context.Context, source string, round int, findings []string) error
 	MiddlewareText   string
+	OnProbeStarted   func(probeName string, pid int)
 }
 
 // ProbeOutcome records the execution result of one [[post_apply_probes]] entry.
@@ -181,6 +183,11 @@ func WithGateClock(clock config.Clock) GateOption {
 	}
 }
 
+type replanEntry struct {
+	maxSame int
+	tracker *acp.ReplanTracker
+}
+
 // GateRunner orchestrates pre-gate policy, [[gates]], [[visual_checks]],
 // 2-stage adversarial reviewer, workflow_policy.middleware, replan tracking, and [[post_apply_probes]].
 type GateRunner struct {
@@ -193,7 +200,9 @@ type GateRunner struct {
 	reviewer   Reviewer
 	middleware *acp.MiddlewareChain
 	clock      config.Clock
-	replans    map[string]*acp.ReplanTracker
+
+	mu      sync.Mutex
+	replans map[string]replanEntry
 }
 
 // NewGateRunner constructs a Tier 4 GateRunner.
@@ -204,7 +213,7 @@ func NewGateRunner(backend ExecutionBackend, opts ...GateOption) *GateRunner {
 	g := &GateRunner{
 		backend: backend,
 		clock:   config.RealClock{},
-		replans: make(map[string]*acp.ReplanTracker),
+		replans: make(map[string]replanEntry),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -214,13 +223,27 @@ func NewGateRunner(backend ExecutionBackend, opts ...GateOption) *GateRunner {
 	return g
 }
 
-func (g *GateRunner) replanTrackerFor(sessionID string, maxSame int) *acp.ReplanTracker {
-	t, ok := g.replans[sessionID]
-	if !ok {
-		t = acp.NewReplanTracker(maxSame)
-		g.replans[sessionID] = t
+func (g *GateRunner) resetReplanTracker(sessionID string) {
+	g.mu.Lock()
+	entry, ok := g.replans[sessionID]
+	g.mu.Unlock()
+	if ok {
+		entry.tracker.Reset()
 	}
-	return t
+}
+
+func (g *GateRunner) replanTrackerFor(sessionID string, maxSame int) *acp.ReplanTracker {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	entry, ok := g.replans[sessionID]
+	if !ok || entry.maxSame != maxSame {
+		entry = replanEntry{
+			maxSame: maxSame,
+			tracker: acp.NewReplanTracker(maxSame),
+		}
+		g.replans[sessionID] = entry
+	}
+	return entry.tracker
 }
 
 // EvaluatePrePolicy enforces max_subsystems_per_wave and reproduce_before_fix.
@@ -307,6 +330,10 @@ func (g *GateRunner) Run(ctx context.Context, req GateRunRequest) (GateRunResult
 		switch out.Status {
 		case ExecStatusPassed:
 			gateSummaryParts = append(gateSummaryParts, gs.Name+" pass")
+		case ExecStatusDetachedQueued, ExecStatusDetachedRunning:
+			res.VerificationStatus = "waiting_exec"
+			res.AttentionState = "waiting_exec"
+			return res, nil
 		case ExecStatusInfraError:
 			res.VerificationStatus = "infra_error"
 			res.Err = fmt.Errorf("gate %s infra_error: %s", gs.Name, out.InfraReason)
@@ -328,20 +355,12 @@ func (g *GateRunner) Run(ctx context.Context, req GateRunRequest) (GateRunResult
 		}
 	}
 
-	// Execute [[visual_checks]] via internal/visual (Stage B1 -> B2 -> short-circuit -> B3 VLM).
-	if len(req.VisualInputs) > 0 {
+	// Reconcile [[visual_checks]] from req.RepoConfig.VisualChecks with req.VisualInputs so
+	// non-matching trigger_globs skip cleanly and triggered missing artifacts fail closed.
+	visualInputs := reconcileVisualInputs(req)
+	if len(visualInputs) > 0 {
 		eval := visual.NewEvaluator(g.blobs, g.store, g.clock)
-		inputs := make([]visual.CheckInput, len(req.VisualInputs))
-		for i, vi := range req.VisualInputs {
-			if vi.Inspector == nil && req.VLMInspector != nil {
-				vi.Inspector = req.VLMInspector
-			}
-			if !vi.ReviewerVision && req.ReviewerVision {
-				vi.ReviewerVision = true
-			}
-			inputs[i] = vi
-		}
-		vRes, verr := eval.RunChecks(ctx, req.BaseSHA, req.HeadSHA, strings.Join(gateSummaryParts, " · "), inputs)
+		vRes, verr := eval.RunChecks(ctx, req.BaseSHA, req.HeadSHA, strings.Join(gateSummaryParts, " · "), visualInputs)
 		if verr != nil {
 			res.VerificationStatus = "infra_error"
 			res.Err = verr
@@ -403,7 +422,7 @@ func (g *GateRunner) Run(ctx context.Context, req GateRunRequest) (GateRunResult
 
 	// Execute [[post_apply_probes]] with strict {pre_apply_ref} token validation and timeout rollback.
 	for _, probe := range req.RepoConfig.PostApplyProbes {
-		po, cardID, perr := g.RunPostApplyProbe(ctx, req.SessionID, req.WorktreePath, probe)
+		po, cardID, perr := g.runPostApplyProbe(ctx, req.SessionID, req.TurnSeq, req.WorktreePath, probe, req.OnProbeStarted)
 		res.ProbeOutcomes = append(res.ProbeOutcomes, po)
 		if cardID != "" {
 			res.HandoffCardIDs = append(res.HandoffCardIDs, cardID)
@@ -522,6 +541,76 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 	}
 }
 
+func reconcileVisualInputs(req GateRunRequest) []visual.CheckInput {
+	byName := make(map[string]visual.CheckInput, len(req.VisualInputs))
+	order := make([]string, 0, len(req.VisualInputs))
+	for _, vi := range req.VisualInputs {
+		name := vi.Spec.Name
+		if _, exists := byName[name]; !exists {
+			order = append(order, name)
+		}
+		byName[name] = vi
+	}
+	prepare := func(vi visual.CheckInput) visual.CheckInput {
+		if len(vi.ChangedFiles) == 0 && len(req.ChangedFiles) > 0 {
+			vi.ChangedFiles = req.ChangedFiles
+		}
+		if vi.Inspector == nil && req.VLMInspector != nil {
+			vi.Inspector = req.VLMInspector
+		}
+		if !vi.ReviewerVision && req.ReviewerVision {
+			vi.ReviewerVision = true
+		}
+		if vi.AutoReturnFn == nil && req.AutoReturnFn != nil {
+			fn := req.AutoReturnFn
+			src := "visual:" + vi.Spec.Name
+			vi.AutoReturnFn = func(ctx context.Context, round int, findings []string) ([]visual.CaptureInput, error) {
+				return nil, fn(ctx, src, round, findings)
+			}
+		}
+		return vi
+	}
+
+	out := make([]visual.CheckInput, 0, len(req.RepoConfig.VisualChecks)+len(req.VisualInputs))
+	matched := make(map[string]bool, len(req.RepoConfig.VisualChecks))
+	for _, vc := range req.RepoConfig.VisualChecks {
+		if vi, ok := byName[vc.Name]; ok {
+			if vi.Spec.Name == "" {
+				vi.Spec = vc
+			} else {
+				if len(vi.Spec.TriggerGlobs) == 0 && len(vc.TriggerGlobs) > 0 {
+					vi.Spec.TriggerGlobs = vc.TriggerGlobs
+				}
+				if vi.Spec.OnInfraError == "" && vc.OnInfraError != "" {
+					vi.Spec.OnInfraError = vc.OnInfraError
+				}
+				if vi.Spec.CaptureKind == "" && vc.CaptureKind != "" {
+					vi.Spec.CaptureKind = vc.CaptureKind
+				}
+				if vi.Spec.PresentationMode == "" && vc.PresentationMode != "" {
+					vi.Spec.PresentationMode = vc.PresentationMode
+				}
+			}
+			out = append(out, prepare(vi))
+			matched[vc.Name] = true
+			continue
+		}
+		out = append(out, prepare(visual.CheckInput{
+			Spec:         vc,
+			ChangedFiles: req.ChangedFiles,
+			MissingJSON:  true,
+		}))
+		matched[vc.Name] = true
+	}
+	for _, name := range order {
+		if matched[name] {
+			continue
+		}
+		out = append(out, prepare(byName[name]))
+	}
+	return out
+}
+
 // RunPostApplyProbe executes pre_capture_cmd -> apply_cmd -> probe_cmd (bounded by timeout_sec)
 // and safely validates {pre_apply_ref} before invoking rollback_cmd.
 func (g *GateRunner) RunPostApplyProbe(
@@ -529,15 +618,26 @@ func (g *GateRunner) RunPostApplyProbe(
 	sessionID, worktreePath string,
 	probe config.PostApplyProbeSpec,
 ) (ProbeOutcome, string, error) {
+	return g.runPostApplyProbe(ctx, sessionID, 0, worktreePath, probe, nil)
+}
+
+func (g *GateRunner) runPostApplyProbe(
+	ctx context.Context,
+	sessionID string,
+	turnSeq int,
+	worktreePath string,
+	probe config.PostApplyProbeSpec,
+	onProbeStarted func(probeName string, pid int),
+) (ProbeOutcome, string, error) {
 	po := ProbeOutcome{Name: probe.Name}
 
 	// Step 1: capture pre_apply_ref. Strip at most a single trailing CRLF/LF so embedded
 	// newline injection attempts ("v1\ntouch /tmp/pwn") remain intact and are rejected.
-	preOut := runShellProcess(ctx, ulid.Make().String(), worktreePath, []string{"sh", "-lc", probe.PreCaptureCmd}, g.clock, 0, DefaultExecCancelGrace, nil, false)
+	preOut := runShellProcess(ctx, ulid.Make().String(), worktreePath, []string{"sh", "-lc", probe.PreCaptureCmd}, g.clock, 0, 0, DefaultExecCancelGrace, nil, nil, nil, false)
 	if preOut.Status != ExecStatusPassed {
 		po.VerificationStatus = "failed"
 		po.Error = fmt.Sprintf("pre_capture_cmd failed (exit %d): %s", preOut.ExitCode, strings.TrimSpace(preOut.Stderr))
-		cardID := g.emitProbeHandoffCard(ctx, sessionID, probe.Name, "", po.Error)
+		cardID := g.emitProbeHandoffCard(ctx, sessionID, turnSeq, probe.Name, "", po.Error)
 		po.HandoffCardID = cardID
 		return po, cardID, errors.New(po.Error)
 	}
@@ -545,50 +645,65 @@ func (g *GateRunner) RunPostApplyProbe(
 	preRef = strings.TrimSuffix(preRef, "\r")
 	po.PreApplyRef = preRef
 
-	// Validate {pre_apply_ref} strictly before any apply/rollback interpolation.
-	if strings.Contains(probe.RollbackCmd, "{pre_apply_ref}") {
-		if verr := ValidatePreApplyRef(preRef); verr != nil {
-			po.VerificationStatus = "failed"
-			po.Error = verr.Error()
-			cardID := g.emitProbeHandoffCard(ctx, sessionID, probe.Name, preRef, "unsafe pre_apply_ref rejected before rollback execution: "+verr.Error())
-			po.HandoffCardID = cardID
-			return po, cardID, verr
-		}
+	// Validate {pre_apply_ref} unconditionally before any apply/probe/rollback execution.
+	if verr := ValidatePreApplyRef(preRef); verr != nil {
+		po.VerificationStatus = "failed"
+		po.Error = verr.Error()
+		cardID := g.emitProbeHandoffCard(ctx, sessionID, turnSeq, probe.Name, preRef, "unsafe pre_apply_ref rejected before rollback execution: "+verr.Error())
+		po.HandoffCardID = cardID
+		return po, cardID, verr
 	}
 
 	// Step 2: apply_cmd.
 	if strings.TrimSpace(probe.ApplyCmd) != "" {
-		appOut := runShellProcess(ctx, ulid.Make().String(), worktreePath, []string{"sh", "-lc", probe.ApplyCmd}, g.clock, 0, DefaultExecCancelGrace, nil, false)
+		appOut := runShellProcess(ctx, ulid.Make().String(), worktreePath, []string{"sh", "-lc", probe.ApplyCmd}, g.clock, 0, 0, DefaultExecCancelGrace, nil, nil, nil, false)
 		if appOut.Status != ExecStatusPassed {
 			po.VerificationStatus = "failed"
 			po.Error = fmt.Sprintf("apply_cmd failed (exit %d): %s", appOut.ExitCode, strings.TrimSpace(appOut.Stderr))
-			cardID := g.emitProbeHandoffCard(ctx, sessionID, probe.Name, preRef, po.Error)
+			cardID := g.emitProbeHandoffCard(ctx, sessionID, turnSeq, probe.Name, preRef, po.Error)
 			po.HandoffCardID = cardID
 			return po, cardID, errors.New(po.Error)
 		}
 	}
 
-	// Step 3: probe_cmd with timeout_sec PGID enforcement.
+	// Step 3: probe_cmd with clock-driven timeout_sec and PGID enforcement.
 	timeoutSec := probe.TimeoutSec
 	if timeoutSec <= 0 {
 		timeoutSec = 30
 	}
-	probeCtx, probeCancel := context.WithTimeout(ctx, time.Duration(timeoutSec)*time.Second)
-	defer probeCancel()
-	pOut := runShellProcess(probeCtx, ulid.Make().String(), worktreePath, []string{"sh", "-lc", probe.ProbeCmd}, g.clock, 0, DefaultExecCancelGrace, nil, false)
+	var startedCB func(int)
+	if onProbeStarted != nil {
+		startedCB = func(pid int) { onProbeStarted(probe.Name, pid) }
+	}
+	pOut := runShellProcess(
+		ctx,
+		ulid.Make().String(),
+		worktreePath,
+		[]string{"sh", "-lc", probe.ProbeCmd},
+		g.clock,
+		0,
+		time.Duration(timeoutSec)*time.Second,
+		DefaultExecCancelGrace,
+		startedCB,
+		nil,
+		nil,
+		false,
+	)
 	if pOut.Status == ExecStatusPassed {
 		po.VerificationStatus = "passed"
 		return po, "", nil
 	}
 
 	probeReason := fmt.Sprintf("probe_cmd failed (status=%s exit=%d)", pOut.Status, pOut.ExitCode)
-	if errors.Is(probeCtx.Err(), context.DeadlineExceeded) {
+	if errors.Is(pOut.Err, context.DeadlineExceeded) {
 		probeReason = fmt.Sprintf("probe_cmd timed out after %ds", timeoutSec)
 	}
 
-	// Step 4: rollback_cmd using strictly validated single-token {pre_apply_ref}.
+	// Step 4: rollback_cmd using strictly validated single-token {pre_apply_ref} with bounded timeout.
 	rollbackCmd := strings.ReplaceAll(probe.RollbackCmd, "{pre_apply_ref}", preRef)
-	rbOut := runShellProcess(context.Background(), ulid.Make().String(), worktreePath, []string{"sh", "-lc", rollbackCmd}, g.clock, 0, DefaultExecCancelGrace, nil, false)
+	rbCtx, rbCancel := context.WithTimeout(context.Background(), time.Duration(timeoutSec)*time.Second)
+	defer rbCancel()
+	rbOut := runShellProcess(rbCtx, ulid.Make().String(), worktreePath, []string{"sh", "-lc", rollbackCmd}, config.RealClock{}, 0, 0, DefaultExecCancelGrace, nil, nil, nil, false)
 	if rbOut.Status == ExecStatusPassed {
 		po.VerificationStatus = "rolled_back"
 		po.Error = probeReason + "; rolled back to " + preRef
@@ -597,7 +712,7 @@ func (g *GateRunner) RunPostApplyProbe(
 
 	po.VerificationStatus = "failed"
 	po.Error = fmt.Sprintf("%s; rollback_cmd failed (exit %d) for ref %s", probeReason, rbOut.ExitCode, preRef)
-	cardID := g.emitProbeHandoffCard(ctx, sessionID, probe.Name, preRef, po.Error)
+	cardID := g.emitProbeHandoffCard(ctx, sessionID, turnSeq, probe.Name, preRef, po.Error)
 	po.HandoffCardID = cardID
 	return po, cardID, errors.New(po.Error)
 }
@@ -641,7 +756,7 @@ func (g *GateRunner) applyStrikeAndReplan(
 		}
 	}
 	if outcome == policy.GatePassed {
-		g.replanTrackerFor(req.SessionID, req.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan).Reset()
+		g.resetReplanTracker(req.SessionID)
 		return
 	}
 	if outcome == policy.GateCodeFailure && rawErr != "" && req.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan > 0 {
@@ -698,30 +813,57 @@ func (g *GateRunner) persistReviewVerdict(ctx context.Context, sessionID string,
 	}
 }
 
-func (g *GateRunner) emitProbeHandoffCard(ctx context.Context, sessionID, probeName, preApplyRef, reason string) string {
+type probeQuickReply struct {
+	ID             string `json:"id"`
+	Label          string `json:"label"`
+	ReplyText      string `json:"reply_text"`
+	Intent         string `json:"intent"`
+	ActionMode     string `json:"action_mode"`
+	RunVerifyProbe bool   `json:"run_verify_probe"`
+}
+
+type probeHandoffCardPayload struct {
+	CardID       string            `json:"card_id"`
+	Title        string            `json:"title"`
+	Reason       string            `json:"reason"`
+	QuickReplies []probeQuickReply `json:"quick_replies"`
+}
+
+func truncateRunes(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	r := []rune(s)
+	if len(r) <= maxRunes {
+		return s
+	}
+	return string(r[:maxRunes])
+}
+
+func (g *GateRunner) emitProbeHandoffCard(ctx context.Context, sessionID string, turnSeq int, probeName, preApplyRef, reason string) string {
 	cardID := ulid.Make().String()
 	nowUnix := g.clock.Now().Unix()
-	payload := map[string]any{
-		"card_id":       cardID,
-		"title":         fmt.Sprintf("Post-apply probe %s requires manual recovery", probeName),
-		"reason":        reason,
-		"pre_apply_ref": preApplyRef,
-		"quick_replies": []map[string]any{
+	title := truncateRunes(fmt.Sprintf("Post-apply probe %s requires manual recovery", probeName), 120)
+	payload := probeHandoffCardPayload{
+		CardID: cardID,
+		Title:  title,
+		Reason: reason,
+		QuickReplies: []probeQuickReply{
 			{
-				"id":               "recovered",
-				"label":            "Recovered",
-				"reply_text":       "Manual recovery completed for ref " + preApplyRef,
-				"intent":           "confirm",
-				"action_mode":      "send",
-				"run_verify_probe": false,
+				ID:             "recovered",
+				Label:          "Recovered",
+				ReplyText:      "Manual recovery completed for ref " + preApplyRef,
+				Intent:         "confirm",
+				ActionMode:     "send",
+				RunVerifyProbe: false,
 			},
 			{
-				"id":               "hold",
-				"label":            "Hold",
-				"reply_text":       "Pause session for manual inspection.",
-				"intent":           "defer",
-				"action_mode":      "send",
-				"run_verify_probe": false,
+				ID:             "hold",
+				Label:          "Hold",
+				ReplyText:      "Pause session for manual inspection.",
+				Intent:         "defer",
+				ActionMode:     "send",
+				RunVerifyProbe: false,
 			},
 		},
 	}
@@ -735,6 +877,18 @@ func (g *GateRunner) emitProbeHandoffCard(ctx context.Context, sessionID, probeN
 			cardID, sessionID, string(raw), nowUnix,
 		); err != nil {
 			return ""
+		}
+		payloadStr := string(raw)
+		if _, err := g.store.InsertEvent(ctx, db.EventRecord{
+			SessionID:   sessionID,
+			TurnSeq:     turnSeq,
+			Layer:       1,
+			Kind:        "handoff_card",
+			SummaryText: title,
+			PayloadJSON: &payloadStr,
+			CreatedAt:   nowUnix,
+		}); err != nil {
+			return cardID
 		}
 		g.setSessionAttention(ctx, sessionID, "handoff", reason)
 	}
@@ -766,6 +920,58 @@ func (g *GateRunner) emitProbeHandoffCard(ctx context.Context, sessionID, probeN
 	return cardID
 }
 
+// ACPReviewer implements Reviewer using a fresh clean-context read_only session/new in internal/acp.
+type ACPReviewer struct {
+	Manager *acp.WorkerManager
+	BaseCfg acp.SessionConfig
+}
+
+// Review starts a fresh clean-context read_only reviewer session (never session/fork,
+// UnattendedMode=false) and parses a JSON verdict response.
+func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp ReviewerResponse, retErr error) {
+	if a.Manager == nil {
+		return ReviewerResponse{}, errors.New("gate: nil acp worker manager")
+	}
+	cfg := a.BaseCfg
+	cfg.SessionID = fmt.Sprintf("rev-%s-s%d-r%d-%s", req.SessionID, req.Stage, req.Round, ulid.Make().String())
+	cfg.RoleID = config.RoleReviewer
+	cfg.UnattendedMode = false
+	cfg.Profile.EditStrategy.Mode = "read_only"
+	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
+	cfg.PolicyContext.EditStrategyMode = "read_only"
+	cfg.PolicyContext.SessionID = cfg.SessionID
+	if _, err := a.Manager.SpawnReviewerSession(ctx, cfg); err != nil {
+		return ReviewerResponse{}, err
+	}
+	defer func() {
+		if serr := a.Manager.StopSession(context.Background(), cfg.SessionID); serr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("gate: stop reviewer session: %w", serr))
+		}
+	}()
+
+	prompt := fmt.Sprintf(
+		"%s\nStage: %d Round: %d ChangedFiles: %s ChangedLines: %d\nReply JSON {\"verdict\":\"pass\"|\"fail\",\"findings\":[...]}.",
+		req.Prompt, req.Stage, req.Round, strings.Join(req.ChangedFiles, ","), req.ChangedLines,
+	)
+	turnRes, err := a.Manager.RunTurn(ctx, acp.TurnRequest{
+		SessionID:  cfg.SessionID,
+		TurnSeq:    1,
+		UserPrompt: prompt,
+	})
+	if err != nil {
+		return ReviewerResponse{}, err
+	}
+	text := strings.TrimSpace(turnRes.AssistantText)
+	var parsed ReviewerResponse
+	if jerr := json.Unmarshal([]byte(text), &parsed); jerr != nil {
+		return ReviewerResponse{Verdict: "fail", Findings: []string{text}}, nil
+	}
+	if parsed.Verdict != "pass" && parsed.Verdict != "fail" {
+		return ReviewerResponse{Verdict: "fail", Findings: parsed.Findings}, nil
+	}
+	return parsed, nil
+}
+
 // ACPVLMInspector implements visual.VLMInspector using a clean-context reviewer session in internal/acp.
 type ACPVLMInspector struct {
 	Manager *acp.WorkerManager
@@ -773,18 +979,24 @@ type ACPVLMInspector struct {
 }
 
 // Inspect starts a fresh clean-context reviewer session/new and submits image blocks.
-func (a *ACPVLMInspector) Inspect(ctx context.Context, req visual.VLMRequest) (visual.VLMResponse, error) {
+func (a *ACPVLMInspector) Inspect(ctx context.Context, req visual.VLMRequest) (resp visual.VLMResponse, retErr error) {
 	if a.Manager == nil {
 		return visual.VLMResponse{}, errors.New("gate: nil acp worker manager")
 	}
 	cfg := a.BaseCfg
 	cfg.SessionID = fmt.Sprintf("vlm-%s-r%d-%s", req.CheckName, req.Round, ulid.Make().String())
+	cfg.RoleID = config.RoleReviewer
+	cfg.UnattendedMode = false
+	cfg.Profile.EditStrategy.Mode = "read_only"
+	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
+	cfg.PolicyContext.EditStrategyMode = "read_only"
+	cfg.PolicyContext.SessionID = cfg.SessionID
 	if _, err := a.Manager.SpawnReviewerSession(ctx, cfg); err != nil {
 		return visual.VLMResponse{}, err
 	}
 	defer func() {
-		if err := a.Manager.StopSession(context.Background(), cfg.SessionID); err != nil {
-			return
+		if serr := a.Manager.StopSession(context.Background(), cfg.SessionID); serr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("gate: stop vlm session: %w", serr))
 		}
 	}()
 
