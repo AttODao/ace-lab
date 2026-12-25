@@ -371,29 +371,11 @@ func independentOracleF3(raw string) (ok bool, reason string) {
 				break
 			}
 			idx++
-			for idx < len(seg) {
-				if seg[idx].hasExp {
-					return false, "expansion in wrapper command position"
-				}
-				cw := seg[idx].text
-				if isF3EnvAssign(cw) {
-					idx++
-					continue
-				}
-				if strings.HasPrefix(cw, "-") {
-					idx++
-					if ((w == "xargs" && (cw == "-I" || cw == "-d" || cw == "-n" || cw == "-P" || cw == "-L" || cw == "-E" || cw == "-s")) ||
-						(w == "env" && (cw == "-u" || cw == "-C" || cw == "-S"))) && idx < len(seg) {
-						idx++
-					}
-					continue
-				}
-				if w == "timeout" && cw != "" && strings.Trim(cw, "0123456789.smhd") == "" {
-					idx++
-					continue
-				}
-				break
+			nextIdx, werr := f3ScanWrapperArgs(w, seg, idx, wrappers, banned)
+			if werr != "" {
+				return false, werr
 			}
+			idx = nextIdx
 		}
 		if idx >= len(seg) {
 			continue
@@ -464,6 +446,204 @@ func independentOracleF3(raw string) (ok bool, reason string) {
 	return true, ""
 }
 
+func f3EnvSplitString(flag string) bool {
+	if flag == "--split-string" || strings.HasPrefix(flag, "--split-string=") {
+		return true
+	}
+	if len(flag) >= 2 && flag[0] == '-' && flag[1] != '-' {
+		for i := 1; i < len(flag); i++ {
+			b := flag[i]
+			if b == 'S' {
+				return true
+			}
+			if b == 'u' || b == 'C' || b == 'P' || b == 'a' {
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func f3FlagTakesSeparateOperand(flag string, shortOpts string, longOpts ...string) bool {
+	for _, lo := range longOpts {
+		if flag == lo {
+			return true
+		}
+		if strings.HasPrefix(flag, lo+"=") {
+			return false
+		}
+	}
+	if len(flag) >= 2 && flag[0] == '-' && flag[1] != '-' {
+		for i := 1; i < len(flag); i++ {
+			if strings.IndexByte(shortOpts, flag[i]) >= 0 {
+				return i == len(flag)-1
+			}
+		}
+	}
+	return false
+}
+
+func f3ValidDuration(s string) bool {
+	if s == "infinity" {
+		return true
+	}
+	if s == "" {
+		return false
+	}
+	last := s[len(s)-1]
+	if last == 's' || last == 'm' || last == 'h' || last == 'd' {
+		s = s[:len(s)-1]
+	}
+	seenDigit := false
+	seenDot := false
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		switch {
+		case c >= '0' && c <= '9':
+			seenDigit = true
+		case c == '.' && !seenDot:
+			seenDot = true
+		default:
+			return false
+		}
+	}
+	return seenDigit
+}
+
+func f3ValidHex(s string) bool {
+	s = strings.TrimPrefix(strings.TrimPrefix(s, "0x"), "0X")
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')) {
+			return false
+		}
+	}
+	return true
+}
+
+func f3IsPotentialCommand(name string, wrappers, banned map[string]bool) bool {
+	base := filepath.Base(name)
+	if wrappers[base] || banned[base] || strings.HasPrefix(base, "mkfs") || strings.HasPrefix(base, "python") {
+		return true
+	}
+	switch base {
+	case "sh", "bash", "zsh", "dash", "fish", "ksh", "csh", "tcsh",
+		"git", "sed", "perl", "awk", "gawk", "mawk", "nawk", "find",
+		"node", "deno", "bun", "ruby", "php", "lua",
+		"su", "pkexec", "doas", "run0", "reboot", "shutdown", "poweroff", "fdisk", "mount", "umount",
+		"rmdir", "unlink", "install", "ln", "fallocate", "chmod", "chown", "chgrp", "touch", "mkdir":
+		return true
+	}
+	return false
+}
+
+// f3ScanWrapperArgs independently advances past wrapper options and positional operands
+// according to POSIX/GNU/util-linux command syntax without reusing policy.go's skip table.
+func f3ScanWrapperArgs(w string, seg []f3Word, idx int, wrappers, banned map[string]bool) (int, string) {
+	posConsumed := false
+	for idx < len(seg) {
+		if seg[idx].hasExp {
+			return idx, "expansion in wrapper command position"
+		}
+		tok := seg[idx].text
+		if isF3EnvAssign(tok) {
+			idx++
+			continue
+		}
+		if tok == "--" {
+			return idx + 1, ""
+		}
+		if strings.HasPrefix(tok, "-") {
+			idx++
+			switch w {
+			case "env":
+				if f3EnvSplitString(tok) {
+					return idx, "env split-string flag forbidden: " + tok
+				}
+				if f3FlagTakesSeparateOperand(tok, "uCPa", "--unset", "--chdir", "--altpath", "--argv0", "--env0-from") && idx < len(seg) {
+					idx++
+				}
+			case "nice":
+				if f3FlagTakesSeparateOperand(tok, "n", "--adjustment") && idx < len(seg) {
+					idx++
+				}
+			case "ionice":
+				if f3FlagTakesSeparateOperand(tok, "cnpPu", "--class", "--classdata", "--pid", "--pgid", "--uid") && idx < len(seg) {
+					idx++
+				}
+			case "stdbuf":
+				if f3FlagTakesSeparateOperand(tok, "ioe", "--input", "--output", "--error") && idx < len(seg) {
+					idx++
+				}
+			case "timeout":
+				if f3FlagTakesSeparateOperand(tok, "sk", "--signal", "--kill-after") && idx < len(seg) {
+					idx++
+				}
+			case "chrt":
+				if f3FlagTakesSeparateOperand(tok, "TPD", "--sched-runtime", "--sched-period", "--sched-deadline") && idx < len(seg) {
+					idx++
+				}
+			case "taskset":
+				if strings.HasPrefix(tok, "--cpu-list") && (tok == "--cpu-list" || strings.HasPrefix(tok, "--cpu-list=")) {
+					posConsumed = true
+					if tok == "--cpu-list" && idx < len(seg) {
+						idx++
+					}
+				} else if len(tok) >= 2 && tok[0] == '-' && tok[1] != '-' && strings.ContainsRune(tok[1:], 'c') {
+					posConsumed = true
+					if tok[len(tok)-1] == 'c' && idx < len(seg) {
+						idx++
+					}
+				}
+			case "exec":
+				if f3FlagTakesSeparateOperand(tok, "a") && idx < len(seg) {
+					idx++
+				}
+			case "xargs":
+				if f3FlagTakesSeparateOperand(tok, "aIdnPLEs", "--arg-file", "--max-args", "--max-procs", "--delimiter", "--max-chars", "--process-slot-var") && idx < len(seg) {
+					idx++
+				} else if (tok == "--max-lines" || tok == "--replace" || tok == "--eof") && idx < len(seg) {
+					if !seg[idx].hasExp && !strings.HasPrefix(seg[idx].text, "-") && !f3IsPotentialCommand(seg[idx].text, wrappers, banned) {
+						idx++
+					}
+				}
+			case "time":
+				if f3FlagTakesSeparateOperand(tok, "fo", "--format", "--output") && idx < len(seg) {
+					idx++
+				}
+			}
+			continue
+		}
+		if !posConsumed {
+			switch w {
+			case "timeout":
+				if f3ValidDuration(tok) {
+					posConsumed = true
+					idx++
+					continue
+				}
+			case "chrt":
+				if tok != "" && strings.Trim(tok, "0123456789") == "" {
+					posConsumed = true
+					idx++
+					continue
+				}
+			case "taskset":
+				if f3ValidHex(tok) {
+					posConsumed = true
+					idx++
+					continue
+				}
+			}
+		}
+		break
+	}
+	return idx, ""
+}
+
 // FuzzCheckShellCommand implements independent Oracle F3.
 func FuzzCheckShellCommand(f *testing.F) {
 	positives := []string{
@@ -494,6 +674,18 @@ func FuzzCheckShellCommand(f *testing.F) {
 	f.Add("find . -delete")
 	f.Add("git checkout main")
 	f.Add(`perl -e "unlink 'f.go'"`)
+	wrapperSeeds := []string{
+		`env -S "rm f.go"`,
+		"nice -n 10 rm f.go",
+		"timeout -s TERM 5 sudo id",
+	}
+	for _, ws := range wrapperSeeds {
+		f.Add(ws)
+		if ok, reason := independentOracleF3(ws); ok {
+			f.Fatalf("F3 oracle unexpectedly accepted wrapper attack seed %q (reason=%q)", ws, reason)
+		}
+	}
+	f.Add(`timeout sh -c "sudo id"`)
 
 	base := f.TempDir()
 	wt := filepath.Join(base, "wt")

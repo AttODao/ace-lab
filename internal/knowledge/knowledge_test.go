@@ -581,3 +581,33 @@ func TestKnowledgeAuditRegressionsAndConcurrency(t *testing.T) {
 		t.Fatalf("activatedOK=%d, want 2 (max_active_skills)", activatedOK.Load())
 	}
 }
+
+func TestUndoFactCommitHeadlessWithoutGitIdentity(t *testing.T) {
+	t.Setenv("GIT_CONFIG_NOSYSTEM", "1")
+	repo := initTestRepo(t)
+	for _, key := range []string{"user.name", "user.email"} {
+		cmd := exec.Command("git", "config", "--unset", key)
+		cmd.Dir = repo
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git config --unset %s failed: %v\n%s", key, err, out)
+		}
+	}
+
+	ctx := context.Background()
+	baseTime := time.Unix(1700000000, 0).UTC()
+	opts := knowledge.LinterOptions{Clock: config.NewFakeClock(baseTime)}
+	sha, err := knowledge.AppendFact(ctx, repo, "Headless fact append without git identity.", opts)
+	if err != nil {
+		t.Fatalf("AppendFact without git identity failed: %v", err)
+	}
+	if err := knowledge.UndoFactCommit(ctx, repo, sha, config.NewFakeClock(baseTime.Add(time.Minute))); err != nil {
+		t.Fatalf("UndoFactCommit without git identity failed: %v", err)
+	}
+	identRaw, err := exec.Command("git", "-C", repo, "log", "-1", "--format=%an:%ae").Output()
+	if err != nil {
+		t.Fatalf("git log revert identity failed: %v", err)
+	}
+	if got := strings.TrimSpace(string(identRaw)); got != "ace-lab:ace-lab@local" {
+		t.Fatalf("revert commit identity=%q, want %q", got, "ace-lab:ace-lab@local")
+	}
+}

@@ -789,7 +789,11 @@ func UndoFactCommit(ctx context.Context, worktreePath, commitSHA string, clock c
 		}
 
 		return gitlock.WithRepoRefLock(ctx, commonDir, func() error {
-			revertOut, rerr := runGit(ctx, absWT, "revert", "--no-edit", commitSHA)
+			revertArgs := []string{"revert", "--no-edit", commitSHA}
+			if !hasGitIdentity(ctx, absWT) {
+				revertArgs = append([]string{"-c", "user.name=ace-lab", "-c", "user.email=ace-lab@local"}, revertArgs...)
+			}
+			revertOut, rerr := runGit(ctx, absWT, revertArgs...)
 			if rerr != nil {
 				primaryErr := fmt.Errorf("%w: commit %s: %s", ErrFactUndoConflict, commitSHA, strings.TrimSpace(revertOut))
 				if revHeadOut, pErr := runGit(ctx, absWT, "rev-parse", "--git-path", "REVERT_HEAD"); pErr == nil {
