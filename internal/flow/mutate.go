@@ -267,20 +267,59 @@ func (e *FlowEngine) stopNode(ctx context.Context, runID, nodeID string, nv Node
 	return errors.Join(stopErrs...)
 }
 
-// RetryNode retries a non-running, non-done node and transitions resolution_state to
-// "superseded" (clearing outbox_notifications and calling NotificationSink.Resolve) on success.
+// RetryNode retries a failed, infra_error, canceled, or skipped node (never queued/running/done
+// and never while the run is active) using an atomic SQLite CAS, and transitions resolution_state
+// to "superseded" (clearing outbox_notifications and calling NotificationSink.Resolve) on success.
 func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeView, error) {
 	target, err := e.checkNodeExists(ctx, runID, nodeID)
 	if err != nil {
 		return NodeView{}, err
 	}
-	if target.Status == "running" || target.Status == "done" {
+	switch target.Status {
+	case "failed", "infra_error", "canceled", "skipped":
+	default:
 		return NodeView{}, fmt.Errorf("%w: cannot retry node %s in status %q", ErrInvalidNodeState, nodeID, target.Status)
 	}
 
+	retryCtx, retryCancel := context.WithCancel(ctx)
+	nodeCtx, nodeCancel := context.WithCancel(retryCtx)
+	ndone := make(chan struct{})
+	ar := &activeRun{
+		cancel:      retryCancel,
+		done:        make(chan struct{}),
+		nodes:       make(map[string]NodeSpec),
+		nodeCancels: map[string]context.CancelFunc{nodeID: nodeCancel},
+		nodeDone:    map[string]chan struct{}{nodeID: ndone},
+		stopped:     make(map[string]bool),
+		skipped:     make(map[string]bool),
+		nodeWT:      make(map[string]string),
+	}
+
 	e.mu.Lock()
+	if _, active := e.activeRuns[runID]; active {
+		e.mu.Unlock()
+		nodeCancel()
+		retryCancel()
+		return NodeView{}, fmt.Errorf("%w: cannot retry node %s while run %s is active", ErrFlowRunAlreadyRunning, nodeID, runID)
+	}
 	spec, ok := e.nodeMeta[nodeMetaKey(runID, nodeID)]
+	e.activeRuns[runID] = ar
 	e.mu.Unlock()
+
+	defer func() {
+		nodeCancel()
+		retryCancel()
+		ar.mu.Lock()
+		delete(ar.nodeCancels, nodeID)
+		delete(ar.nodeDone, nodeID)
+		ar.mu.Unlock()
+		close(ndone)
+		e.mu.Lock()
+		delete(e.activeRuns, runID)
+		e.mu.Unlock()
+		close(ar.done)
+	}()
+
 	if !ok {
 		spec = nodeSpecFromView(target)
 	} else {
@@ -291,22 +330,45 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 			spec.ResourceLock = target.ResourceLock
 		}
 	}
+	ar.mu.Lock()
+	ar.nodes[nodeID] = spec
+	if target.WorktreePath != "" {
+		ar.nodeWT[nodeID] = target.WorktreePath
+	}
+	ar.mu.Unlock()
 
-	st, execErr := e.executeNode(ctx, nil, runID, spec)
+	nowUnix := e.clock.Now().Unix()
+	res, cerr := e.store.Writer().ExecContext(ctx, `
+		UPDATE flow_nodes SET status = 'running', updated_at = ?
+		WHERE id = ? AND run_id = ? AND status IN ('failed', 'infra_error', 'canceled', 'skipped');`,
+		nowUnix, nodeID, runID,
+	)
+	if cerr != nil {
+		return NodeView{}, fmt.Errorf("flow: cas retry node %s: %w", nodeID, cerr)
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil {
+		return NodeView{}, fmt.Errorf("flow: cas retry node %s rows affected: %w", nodeID, aerr)
+	}
+	if affected != 1 {
+		return NodeView{}, fmt.Errorf("%w: node %s is no longer retryable", ErrInvalidNodeState, nodeID)
+	}
+
+	st, execErr := e.executeNode(nodeCtx, ar, runID, spec)
 	if st == "done" {
-		nowUnix := e.clock.Now().Unix()
-		if _, uerr := e.store.Writer().ExecContext(ctx, `
+		doneUnix := e.clock.Now().Unix()
+		if _, uerr := e.store.Writer().ExecContext(context.Background(), `
 			UPDATE flow_nodes SET resolution_state = ?, updated_at = ?
 			WHERE id = ? AND run_id = ?;`,
-			ResolutionSuperseded, nowUnix, nodeID, runID,
+			ResolutionSuperseded, doneUnix, nodeID, runID,
 		); uerr != nil {
 			return NodeView{}, uerr
 		}
-		if rerr := e.resolveNodeOutbox(ctx, nodeID, nowUnix); rerr != nil {
+		if rerr := e.resolveNodeOutbox(context.Background(), nodeID, doneUnix); rerr != nil {
 			return NodeView{}, rerr
 		}
 	}
-	updated, gerr := e.checkNodeExists(ctx, runID, nodeID)
+	updated, gerr := e.checkNodeExists(context.Background(), runID, nodeID)
 	if gerr != nil {
 		return NodeView{}, gerr
 	}

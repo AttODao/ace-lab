@@ -124,6 +124,7 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 			return fmt.Errorf("%w: approvals.deny %q: %v", ErrInvalidConfig, g, err)
 		}
 	}
+	probeBins := make(map[string]bool, len(cfg.Approvals.AllowProbeCommands))
 	for i, rule := range cfg.Approvals.AllowProbeCommands {
 		if strings.TrimSpace(rule.Binary) == "" {
 			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].binary is empty", ErrInvalidConfig, i)
@@ -134,6 +135,10 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 		if IsHardBannedProbeBinary(rule.Binary) {
 			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].binary %q is hard-banned", ErrInvalidConfig, i, rule.Binary)
 		}
+		if probeBins[rule.Binary] {
+			return fmt.Errorf("%w: approvals.allow_probe_commands[%d]: duplicate binary %q", ErrInvalidConfig, i, rule.Binary)
+		}
+		probeBins[rule.Binary] = true
 	}
 
 	if err := validateExecutionConfig(cfg.Execution); err != nil {
@@ -309,8 +314,22 @@ func validateQuotaConfig(q QuotaConfig) error {
 	if q.Mode == "command" && (len(q.ProbeCommand) == 0 || strings.TrimSpace(q.ProbeCommand[0]) == "") {
 		return fmt.Errorf("%w: quota.probe_command required when quota.mode == \"command\"", ErrInvalidConfig)
 	}
+	for k, v := range q.GroupMap {
+		if strings.TrimSpace(k) == "" {
+			return fmt.Errorf("%w: quota.group_map contains blank key", ErrInvalidConfig)
+		}
+		if strings.TrimSpace(v) == "" {
+			return fmt.Errorf("%w: quota.group_map[%q] value is blank", ErrInvalidConfig, k)
+		}
+	}
 	for bucket, globs := range q.BucketModelGlobs {
+		if strings.TrimSpace(bucket) == "" {
+			return fmt.Errorf("%w: quota.bucket_model_globs contains blank bucket key", ErrInvalidConfig)
+		}
 		for _, g := range globs {
+			if strings.TrimSpace(g) == "" {
+				return fmt.Errorf("%w: quota.bucket_model_globs[%q] contains blank glob", ErrInvalidConfig, bucket)
+			}
 			if err := glob.ValidateGlob(g); err != nil {
 				return fmt.Errorf("%w: quota.bucket_model_globs[%q] %q: %v", ErrInvalidConfig, bucket, g, err)
 			}

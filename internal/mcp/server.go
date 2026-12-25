@@ -175,9 +175,17 @@ func NewServer(store *db.Store, blobStore *blobs.Store, broker *policy.Broker, o
 	return s
 }
 
-// RegisterTool registers or replaces a tool on this Server's registry.
+// RegisterTool registers a tool on this Server's registry (rejecting duplicates).
 func (s *Server) RegisterTool(spec ToolSpec) error {
 	return s.registry.Register(spec)
+}
+
+// ExtraToolErrors returns a copy of any registration errors accumulated by WithExtraTools.
+func (s *Server) ExtraToolErrors() []error {
+	if s == nil || len(s.extraToolErrs) == 0 {
+		return nil
+	}
+	return append([]error(nil), s.extraToolErrs...)
 }
 
 // ListTools returns the lexicographically sorted tool schemas registered on this Server

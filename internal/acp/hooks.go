@@ -180,10 +180,11 @@ type PreToolUseDecision struct {
 // allowing built-in ace_* tools and explicitly allowlisted custom/plugin MCP tool names/prefixes.
 func EvaluatePreToolUseWithPolicy(toolName string, pol PreToolUsePolicy) PreToolUseDecision {
 	name := strings.ToLower(strings.TrimSpace(toolName))
-	if strings.HasPrefix(name, "ace_") && len(name) > len("ace_") {
-		return PreToolUseDecision{Decision: "allow"}
-	}
-	if name != "" && pol.AllowedToolNames[name] {
+	if len(pol.AllowedToolNames) > 0 {
+		if name != "" && pol.AllowedToolNames[name] {
+			return PreToolUseDecision{Decision: "allow"}
+		}
+	} else if strings.HasPrefix(name, "ace_") && len(name) > len("ace_") {
 		return PreToolUseDecision{Decision: "allow"}
 	}
 	for _, pfx := range pol.AllowedToolPrefixes {

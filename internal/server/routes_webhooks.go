@@ -10,11 +10,14 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/oklog/ulid/v2"
 )
+
+const maxWebhookDeliveries = 4096
 
 // WebhookProvider handles inbound webhook payloads for a named provider mounted
 // at POST /api/v1/webhooks/{provider}.
@@ -23,8 +26,32 @@ type WebhookProvider interface {
 	VerifyAndHandle(ctx context.Context, s *Server, w http.ResponseWriter, r *http.Request, body []byte)
 }
 
-type preVerifierWebhookProvider interface {
-	verifySignature(s *Server, w http.ResponseWriter, r *http.Request, body []byte) bool
+// WebhookSignatureVerifier is an optional interface implemented by WebhookProvider
+// instances that verify request signatures before delivery deduplication.
+type WebhookSignatureVerifier interface {
+	VerifySignature(w http.ResponseWriter, r *http.Request, body []byte) bool
+}
+
+type statusCapturingResponseWriter struct {
+	http.ResponseWriter
+	status      int
+	wroteHeader bool
+}
+
+func (w *statusCapturingResponseWriter) WriteHeader(code int) {
+	if !w.wroteHeader {
+		w.status = code
+		w.wroteHeader = true
+	}
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func (w *statusCapturingResponseWriter) Write(p []byte) (int, error) {
+	if !w.wroteHeader {
+		w.status = http.StatusOK
+		w.wroteHeader = true
+	}
+	return w.ResponseWriter.Write(p)
 }
 
 func (s *Server) registerWebhookRoutes() {
@@ -51,15 +78,16 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if pv, hasPre := provider.(preVerifierWebhookProvider); hasPre {
-		if !pv.verifySignature(s, w, r, body) {
+	if sv, hasVerifier := provider.(WebhookSignatureVerifier); hasVerifier {
+		if !sv.VerifySignature(w, r, body) {
 			return
 		}
 	}
 
 	deliveryID := strings.TrimSpace(provider.DeliveryID(r.Header))
+	dedupKey := ""
 	if deliveryID != "" {
-		dedupKey := providerName + ":" + deliveryID
+		dedupKey = providerName + ":" + deliveryID
 		now := s.clock.Now()
 		s.webhookMu.Lock()
 		for k, exp := range s.webhookDeliveries {
@@ -75,14 +103,44 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 			})
 			return
 		}
-		s.webhookDeliveries[dedupKey] = now.Add(DefaultWebhookDeliveryTTL)
 		s.webhookMu.Unlock()
 	}
 
-	provider.VerifyAndHandle(r.Context(), s, w, r, body)
+	sw := &statusCapturingResponseWriter{ResponseWriter: w, status: http.StatusOK}
+	provider.VerifyAndHandle(r.Context(), s, sw, r, body)
+
+	if dedupKey != "" && sw.status < http.StatusBadRequest {
+		now := s.clock.Now()
+		s.webhookMu.Lock()
+		for k, exp := range s.webhookDeliveries {
+			if !now.Before(exp) {
+				delete(s.webhookDeliveries, k)
+			}
+		}
+		for len(s.webhookDeliveries) >= maxWebhookDeliveries {
+			var oldestKey string
+			var oldestExp time.Time
+			first := true
+			for k, exp := range s.webhookDeliveries {
+				if first || exp.Before(oldestExp) {
+					oldestKey = k
+					oldestExp = exp
+					first = false
+				}
+			}
+			if first {
+				break
+			}
+			delete(s.webhookDeliveries, oldestKey)
+		}
+		s.webhookDeliveries[dedupKey] = now.Add(DefaultWebhookDeliveryTTL)
+		s.webhookMu.Unlock()
+	}
 }
 
-type forgejoWebhookProvider struct{}
+type forgejoWebhookProvider struct {
+	server *Server
+}
 
 func (forgejoWebhookProvider) DeliveryID(h http.Header) string {
 	if id := strings.TrimSpace(h.Get("X-Forgejo-Delivery")); id != "" {
@@ -91,11 +149,11 @@ func (forgejoWebhookProvider) DeliveryID(h http.Header) string {
 	return strings.TrimSpace(h.Get("X-Gitea-Delivery"))
 }
 
-func (forgejoWebhookProvider) verifySignature(s *Server, w http.ResponseWriter, r *http.Request, body []byte) bool {
-	if s.cfg.ForgejoWebhookSecretFile == "" {
+func (p forgejoWebhookProvider) VerifySignature(w http.ResponseWriter, r *http.Request, body []byte) bool {
+	if p.server == nil || p.server.cfg.ForgejoWebhookSecretFile == "" {
 		return true
 	}
-	secPath := strings.TrimSpace(s.cfg.ForgejoWebhookSecretFile)
+	secPath := strings.TrimSpace(p.server.cfg.ForgejoWebhookSecretFile)
 	if secPath == "" {
 		writeJSONError(w, http.StatusInternalServerError, "config_error", "webhook secret file path must not be blank")
 		return false

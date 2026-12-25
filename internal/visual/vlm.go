@@ -13,7 +13,9 @@ import (
 
 func (e *Evaluator) runStageB3Loop(
 	ctx context.Context,
+	baseSHA, headSHA string,
 	inp CheckInput,
+	backend CaptureBackend,
 	presMode string,
 	ev CheckEvidence,
 	hashes []string,
@@ -74,6 +76,22 @@ func (e *Evaluator) runStageB3Loop(
 		nextCaptures, rerr := inp.AutoReturnFn(ctx, autoReturnRounds, findings)
 		if rerr != nil {
 			return makeInfraErr("vlm auto-return failed: " + rerr.Error()), hashes, autoReturnRounds, false, nil
+		}
+		if len(nextCaptures) == 0 && backend != nil {
+			recaptured, cerr := backend.Capture(ctx, CaptureRequest{
+				WorktreePath: inp.WorktreePath,
+				BaseSHA:      baseSHA,
+				HeadSHA:      headSHA,
+				Round:        autoReturnRounds,
+				Spec:         inp.Spec,
+			})
+			if cerr != nil {
+				return makeInfraErr("vlm auto-return recapture failed: " + cerr.Error()), hashes, autoReturnRounds, false, nil
+			}
+			if len(recaptured) == 0 {
+				return makeInfraErr("vlm auto-return recapture returned no captures"), hashes, autoReturnRounds, false, nil
+			}
+			nextCaptures = recaptured
 		}
 		if len(nextCaptures) > 0 {
 			nextEV, nextHashes, nextOK, nextDecoded, nextInfra, nerr := e.runStageB1AndB2(ctx, inp.Spec, presMode, nextCaptures)

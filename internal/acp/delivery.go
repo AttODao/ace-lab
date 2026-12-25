@@ -133,14 +133,25 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 	drv := ms.driver
 	acpSID := ms.acpSessionID
 	cfg := ms.cfg
+	m.clearReviewerPinLocked(ms)
 	ms.driver = nil
 	ms.acpSessionID = ""
 	ms.mu.Unlock()
 
 	shouldClose := false
+	var deferred []detachedSession
 	if drv != nil {
 		refs, anyRunning := m.driverRefsLocked(drv)
 		shouldClose = refs == 0 && !anyRunning
+		if shouldClose {
+			deferred = m.takeDeferredCleanupLocked(drv)
+		} else {
+			m.deferCleanupLocked(drv, detachedSession{
+				runtimeDir: cfg.RuntimeDir,
+				steerDir:   cfg.SteerDir,
+				sessionID:  cfg.SessionID,
+			})
+		}
 	}
 	m.mu.Unlock()
 
@@ -158,7 +169,15 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 	if doneCh != nil {
 		<-doneCh
 	}
-	cleanupErr := CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID)
+	var cleanupErr error
+	if drv == nil || shouldClose {
+		cleanupErr = CleanupSessionRuntimeDir(ctx, cfg.RuntimeDir, cfg.SteerDir, cfg.SessionID, acpSID)
+		for _, d := range deferred {
+			cleanupErr = errors.Join(cleanupErr, CleanupSessionRuntimeDir(ctx, d.runtimeDir, d.steerDir, d.sessionID, d.acpSessionID))
+		}
+	} else {
+		cleanupErr = CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
+	}
 	return errors.Join(cancelErr, cleanupErr)
 }
 
@@ -185,6 +204,7 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 	var detached []detachedSession
 	for _, ms := range m.sessions {
 		ms.mu.Lock()
+		m.clearReviewerPinLocked(ms)
 		if ms.turnCancel != nil {
 			cancels = append(cancels, ms.turnCancel)
 		}
@@ -206,6 +226,10 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 			ms.acpSessionID = ""
 		}
 		ms.mu.Unlock()
+	}
+	for drv, list := range m.deferredCleanup {
+		detached = append(detached, list...)
+		delete(m.deferredCleanup, drv)
 	}
 	m.mu.Unlock()
 
@@ -258,6 +282,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 
 	defer func() {
 		var closeDrv bool
+		var deferred []detachedSession
 		m.mu.Lock()
 		if n := m.driverPins[pd] - 1; n <= 0 {
 			delete(m.driverPins, pd)
@@ -267,10 +292,12 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 		refs, anyRunning := m.driverRefsLocked(pd)
 		if refs == 0 && !anyRunning {
 			closeDrv = true
+			deferred = m.takeDeferredCleanupLocked(pd)
 		}
 		m.mu.Unlock()
 		if closeDrv {
 			pd.Close()
+			m.cleanupDetached(context.Background(), deferred)
 		}
 	}()
 
@@ -313,6 +340,32 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 		}
 		return "", ErrWorkerClosed
 	}
+	var prevDrv EngineDriver
+	var closePrev bool
+	var prevDeferred []detachedSession
+	if existingChild, exists := m.sessions[childSessionID]; exists {
+		existingChild.mu.Lock()
+		if existingChild.running {
+			existingChild.mu.Unlock()
+			m.mu.Unlock()
+			if serr := pd.CancelSession(forkedSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+				return "", errors.Join(ErrAlreadyRunning, serr)
+			}
+			return "", ErrAlreadyRunning
+		}
+		m.clearReviewerPinLocked(existingChild)
+		prevDrv = existingChild.driver
+		existingChild.driver = nil
+		existingChild.acpSessionID = ""
+		existingChild.mu.Unlock()
+		if prevDrv != nil && prevDrv != pd {
+			refs, anyRunning := m.driverRefsLocked(prevDrv)
+			if refs == 0 && !anyRunning {
+				closePrev = true
+				prevDeferred = m.takeDeferredCleanupLocked(prevDrv)
+			}
+		}
+	}
 	childMS := m.registerSessionLocked(childCfg)
 	childMS.mu.Lock()
 	childMS.driver = pd
@@ -320,6 +373,10 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	childMS.frozenPrefixSHA256 = parentFrozen
 	childMS.mu.Unlock()
 	m.mu.Unlock()
+	if closePrev && prevDrv != nil {
+		prevDrv.Close()
+		m.cleanupDetached(context.Background(), prevDeferred)
+	}
 
 	if m.store != nil {
 		if _, uerr := m.store.Writer().ExecContext(ctx,
@@ -358,6 +415,18 @@ func (m *WorkerManager) SpawnReviewerSession(ctx context.Context, cfg SessionCon
 	if err != nil {
 		return "", err
 	}
-	_, acpSID, _, err = m.ensureDriver(ctx, ms, true)
-	return acpSID, err
+	drv, acpSID, _, err := m.ensureDriver(ctx, ms, true)
+	if err != nil {
+		return "", err
+	}
+	m.mu.Lock()
+	ms.mu.Lock()
+	if ms.driver == drv && !ms.running && ms.reviewerPinDrv != drv {
+		m.clearReviewerPinLocked(ms)
+		m.driverPins[drv]++
+		ms.reviewerPinDrv = drv
+	}
+	ms.mu.Unlock()
+	m.mu.Unlock()
+	return acpSID, nil
 }

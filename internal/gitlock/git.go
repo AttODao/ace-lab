@@ -41,13 +41,20 @@ func RunGit(ctx context.Context, dir string, extraEnv []string, args ...string) 
 // ResolveGitCommonDir returns the cleaned absolute path to the shared git
 // common directory for dir via `git rev-parse --git-common-dir`.
 func ResolveGitCommonDir(ctx context.Context, dir string) (string, error) {
-	out, err := RunGit(ctx, dir, nil, "rev-parse", "--git-common-dir")
+	absDir, err := filepath.Abs(dir)
+	if err != nil {
+		return "", fmt.Errorf("gitlock: resolve abs dir %q: %w", dir, err)
+	}
+	out, err := RunGit(ctx, absDir, nil, "rev-parse", "--git-common-dir")
 	if err != nil {
 		return "", fmt.Errorf("gitlock: resolve git common dir: %w", err)
 	}
 	commonDir := strings.TrimSpace(string(out))
+	if commonDir == "" {
+		return "", fmt.Errorf("gitlock: resolve git common dir: empty output for %q", absDir)
+	}
 	if !filepath.IsAbs(commonDir) {
-		commonDir = filepath.Join(dir, commonDir)
+		commonDir = filepath.Join(absDir, commonDir)
 	}
 	return filepath.Clean(commonDir), nil
 }

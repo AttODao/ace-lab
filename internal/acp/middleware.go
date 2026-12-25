@@ -167,7 +167,8 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 			return m.handleTransportErr(ctx, mctx, stage, text, errors.Join(readErr, closeErr))
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body))))
+			excerpt := procutil.TruncateUTF8Bytes(strings.TrimSpace(string(body)), 512)
+			return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("HTTP %d: %s", resp.StatusCode, excerpt))
 		}
 		respBytes = body
 	case "command_stdio":
@@ -177,11 +178,13 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 		cmd := exec.CommandContext(runCtx, m.spec.Command[0], m.spec.Command[1:]...)
 		procutil.ConfigureCmdPGID(cmd, 500*time.Millisecond)
 		cmd.Stdin = bytes.NewReader(reqBytes)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
+		stdout := procutil.NewCappedBuffer(4 << 20)
+		stderr := procutil.NewCappedBuffer(4096)
+		cmd.Stdout = stdout
+		cmd.Stderr = stderr
 		if rerr := cmd.Run(); rerr != nil {
-			return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("%v: %s", rerr, strings.TrimSpace(stderr.String())))
+			excerpt := procutil.TruncateUTF8Bytes(strings.TrimSpace(stderr.String()), 512)
+			return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("%v: %s", rerr, excerpt))
 		}
 		respBytes = stdout.Bytes()
 	}
@@ -234,6 +237,34 @@ func (c *MiddlewareChain) Register(mw Middleware) {
 	c.mu.Unlock()
 }
 
+// SetOnWarning safely updates the fail-open warning callback under lock.
+func (c *MiddlewareChain) SetOnWarning(fn func(mwID, stage string, mctx MiddlewareContext, err error)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	c.OnWarning = fn
+	c.mu.Unlock()
+}
+
+func (c *MiddlewareChain) setOnWarningIfNil(fn func(mwID, stage string, mctx MiddlewareContext, err error)) {
+	if c == nil {
+		return
+	}
+	c.mu.Lock()
+	if c.OnWarning == nil {
+		c.OnWarning = fn
+	}
+	c.mu.Unlock()
+}
+
+func (c *MiddlewareChain) getOnWarning() func(mwID, stage string, mctx MiddlewareContext, err error) {
+	c.mu.RLock()
+	fn := c.OnWarning
+	c.mu.RUnlock()
+	return fn
+}
+
 func (c *MiddlewareChain) lookup(id string) (Middleware, bool) {
 	c.mu.RLock()
 	mw, ok := c.registry[id]
@@ -247,7 +278,7 @@ func (c *MiddlewareChain) RunPrePrompt(ctx context.Context, ids []string, mctx M
 		return prompt, nil
 	}
 	mctx.Stage = "pre_prompt"
-	runCtx := withMiddlewareWarning(ctx, c.OnWarning)
+	runCtx := withMiddlewareWarning(ctx, c.getOnWarning())
 	cur := prompt
 	for _, id := range ids {
 		mw, ok := c.lookup(id)
@@ -269,7 +300,7 @@ func (c *MiddlewareChain) RunPostResponse(ctx context.Context, ids []string, mct
 		return response, nil
 	}
 	mctx.Stage = "post_response"
-	runCtx := withMiddlewareWarning(ctx, c.OnWarning)
+	runCtx := withMiddlewareWarning(ctx, c.getOnWarning())
 	cur := response
 	for _, id := range ids {
 		mw, ok := c.lookup(id)

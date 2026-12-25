@@ -328,13 +328,13 @@ func loadAndMergePlugins(
 	routing *RoutingConfig,
 	rawProfiles *[]RawModelBehaviorProfile,
 	extraPluginDirs []string,
-) ([]LoadedPlugin, error) {
+) ([]LoadedPlugin, bool, error) {
 	pluginDirs, err := discoverPluginDirs(configDir, daemon.PluginsDirs, extraPluginDirs)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	if len(pluginDirs) == 0 {
-		return nil, nil
+		return nil, false, nil
 	}
 
 	if engines.Engines == nil {
@@ -357,7 +357,12 @@ func loadAndMergePlugins(
 	for _, j := range daemon.ScheduledJobs {
 		jobIDs[j.ID] = true
 	}
+	probeBins := make(map[string]bool, len(daemon.Approvals.AllowProbeCommands))
+	for _, rule := range daemon.Approvals.AllowProbeCommands {
+		probeBins[rule.Binary] = true
+	}
 	overrideOwner := make(map[string]string)
+	pluginDefinedGroupMap := false
 
 	claimOverride := func(field, pluginID string) error {
 		if prev, exists := overrideOwner[field]; exists {
@@ -371,10 +376,10 @@ func loadAndMergePlugins(
 	for _, pdir := range pluginDirs {
 		m, err := LoadPluginManifest(pdir)
 		if err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		if prevDir, dup := seenPluginIDs[m.ID]; dup {
-			return nil, fmt.Errorf("%w: duplicate plugin id %q (%s and %s)", ErrInvalidConfig, m.ID, prevDir, pdir)
+			return nil, false, fmt.Errorf("%w: duplicate plugin id %q (%s and %s)", ErrInvalidConfig, m.ID, prevDir, pdir)
 		}
 		seenPluginIDs[m.ID] = pdir
 
@@ -398,7 +403,7 @@ func loadAndMergePlugins(
 		sort.Strings(engKeys)
 		for _, k := range engKeys {
 			if _, exists := engines.Engines[k]; exists {
-				return nil, fmt.Errorf("%w: plugin %q defines duplicate engine %q", ErrInvalidConfig, m.ID, k)
+				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate engine %q", ErrInvalidConfig, m.ID, k)
 			}
 			engines.Engines[k] = m.Engines[k]
 		}
@@ -411,7 +416,7 @@ func loadAndMergePlugins(
 		sort.Strings(optKeys)
 		for _, k := range optKeys {
 			if _, exists := routing.OptionalProfiles[k]; exists {
-				return nil, fmt.Errorf("%w: plugin %q defines duplicate optional_profile %q", ErrInvalidConfig, m.ID, k)
+				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate optional_profile %q", ErrInvalidConfig, m.ID, k)
 			}
 			routing.OptionalProfiles[k] = m.OptionalProfiles[k]
 		}
@@ -419,7 +424,7 @@ func loadAndMergePlugins(
 		// Merge middleware.
 		for _, mw := range m.Middleware {
 			if mwIDs[mw.ID] {
-				return nil, fmt.Errorf("%w: plugin %q defines duplicate middleware id %q", ErrInvalidConfig, m.ID, mw.ID)
+				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate middleware id %q", ErrInvalidConfig, m.ID, mw.ID)
 			}
 			mwIDs[mw.ID] = true
 			daemon.Middleware = append(daemon.Middleware, mw)
@@ -428,7 +433,7 @@ func loadAndMergePlugins(
 		// Merge notification webhooks.
 		for _, wh := range m.Notifications.Webhooks {
 			if whNames[wh.Name] {
-				return nil, fmt.Errorf("%w: plugin %q defines duplicate webhook name %q", ErrInvalidConfig, m.ID, wh.Name)
+				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate webhook name %q", ErrInvalidConfig, m.ID, wh.Name)
 			}
 			whNames[wh.Name] = true
 			daemon.Notifications.Webhooks = append(daemon.Notifications.Webhooks, wh)
@@ -437,18 +442,25 @@ func loadAndMergePlugins(
 		// Merge scheduled jobs.
 		for _, j := range m.ScheduledJobs {
 			if jobIDs[j.ID] {
-				return nil, fmt.Errorf("%w: plugin %q defines duplicate scheduled_job id %q", ErrInvalidConfig, m.ID, j.ID)
+				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate scheduled_job id %q", ErrInvalidConfig, m.ID, j.ID)
 			}
 			jobIDs[j.ID] = true
 			daemon.ScheduledJobs = append(daemon.ScheduledJobs, j)
 		}
 
-		// Merge probe allowlist rules.
-		if len(m.AllowProbeCommands) > 0 {
-			daemon.Approvals.AllowProbeCommands = append(daemon.Approvals.AllowProbeCommands, m.AllowProbeCommands...)
+		// Merge probe allowlist rules (reject duplicate binary across core/plugins).
+		for _, rule := range m.AllowProbeCommands {
+			if probeBins[rule.Binary] {
+				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate allow_probe_commands binary %q", ErrInvalidConfig, m.ID, rule.Binary)
+			}
+			probeBins[rule.Binary] = true
+			daemon.Approvals.AllowProbeCommands = append(daemon.Approvals.AllowProbeCommands, rule)
 		}
 
 		// Merge quota group_map (deterministic key order, duplicate-key rejection).
+		if m.QuotaGroupMap != nil {
+			pluginDefinedGroupMap = true
+		}
 		if len(m.QuotaGroupMap) > 0 {
 			if daemon.Quota.GroupMap == nil {
 				daemon.Quota.GroupMap = make(map[string]string, len(m.QuotaGroupMap))
@@ -460,7 +472,7 @@ func loadAndMergePlugins(
 			sort.Strings(gmKeys)
 			for _, k := range gmKeys {
 				if _, exists := daemon.Quota.GroupMap[k]; exists {
-					return nil, fmt.Errorf("%w: plugin %q defines duplicate quota_group_map key %q", ErrInvalidConfig, m.ID, k)
+					return nil, false, fmt.Errorf("%w: plugin %q defines duplicate quota_group_map key %q", ErrInvalidConfig, m.ID, k)
 				}
 				daemon.Quota.GroupMap[k] = m.QuotaGroupMap[k]
 			}
@@ -478,7 +490,7 @@ func loadAndMergePlugins(
 			sort.Strings(bgKeys)
 			for _, k := range bgKeys {
 				if _, exists := daemon.Quota.BucketModelGlobs[k]; exists {
-					return nil, fmt.Errorf("%w: plugin %q defines duplicate quota_bucket_model_globs key %q", ErrInvalidConfig, m.ID, k)
+					return nil, false, fmt.Errorf("%w: plugin %q defines duplicate quota_bucket_model_globs key %q", ErrInvalidConfig, m.ID, k)
 				}
 				daemon.Quota.BucketModelGlobs[k] = append([]string(nil), m.QuotaBucketModelGlobs[k]...)
 			}
@@ -488,40 +500,40 @@ func loadAndMergePlugins(
 		modelsDir := filepath.Join(pdir, "models")
 		if minfo, merr := os.Stat(modelsDir); merr == nil {
 			if !minfo.IsDir() {
-				return nil, fmt.Errorf("%w: plugin %q models path %s is not a directory", ErrInvalidConfig, m.ID, modelsDir)
+				return nil, false, fmt.Errorf("%w: plugin %q models path %s is not a directory", ErrInvalidConfig, m.ID, modelsDir)
 			}
 			pModels, lerr := loadRawProfilesFromDir(modelsDir)
 			if lerr != nil {
-				return nil, lerr
+				return nil, false, lerr
 			}
 			*rawProfiles = append(*rawProfiles, pModels...)
 		} else if !errors.Is(merr, os.ErrNotExist) {
-			return nil, fmt.Errorf("%w: plugin %q stat models dir: %v", ErrInvalidConfig, m.ID, merr)
+			return nil, false, fmt.Errorf("%w: plugin %q stat models dir: %v", ErrInvalidConfig, m.ID, merr)
 		}
 
 		// Merge overrides with strict cross-plugin conflict detection.
 		if ov := m.ExecutionOverride; ov != nil {
 			if ov.OffloadBrokerURL != nil {
 				if err := claimOverride("execution_override.offload_broker_url", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.Execution.OffloadBrokerURL = *ov.OffloadBrokerURL
 			}
 			if ov.OffloadCommand != nil {
 				if err := claimOverride("execution_override.offload_command", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.Execution.OffloadCommand = *ov.OffloadCommand
 			}
 			if ov.OffloadLeaseTTLSec != nil {
 				if err := claimOverride("execution_override.offload_lease_ttl_s", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.Execution.OffloadLeaseTTLSec = *ov.OffloadLeaseTTLSec
 			}
 			if ov.OffloadWoLGraceSec != nil {
 				if err := claimOverride("execution_override.offload_wol_grace_s", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.Execution.OffloadWoLGraceSec = *ov.OffloadWoLGraceSec
 			}
@@ -530,25 +542,25 @@ func loadAndMergePlugins(
 		if ov := m.ShipOverride; ov != nil {
 			if ov.Policy != nil {
 				if err := claimOverride("ship_override.policy", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.Ship.Policy = *ov.Policy
 			}
 			if ov.PRCommand != nil {
 				if err := claimOverride("ship_override.pr_command", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.Ship.PRCommand = append([]string(nil), (*ov.PRCommand)...)
 			}
 			if ov.MergeCommand != nil {
 				if err := claimOverride("ship_override.merge_command", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.Ship.MergeCommand = append([]string(nil), (*ov.MergeCommand)...)
 			}
 			if ov.PostShipHook != nil {
 				if err := claimOverride("ship_override.post_ship_hook", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.Ship.PostShipHook = append([]string(nil), (*ov.PostShipHook)...)
 			}
@@ -557,18 +569,18 @@ func loadAndMergePlugins(
 		if ov := m.ServerOverride; ov != nil {
 			if ov.CompatStatusListen != nil {
 				if err := claimOverride("server_override.compat_status_listen", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.CompatStatusListen = *ov.CompatStatusListen
 			}
 			if ov.ForgejoWebhookSecretFile != nil {
 				if err := claimOverride("server_override.forgejo_webhook_secret_file", m.ID); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 				daemon.ForgejoWebhookSecretFile = *ov.ForgejoWebhookSecretFile
 			}
 		}
 	}
 
-	return loaded, nil
+	return loaded, pluginDefinedGroupMap, nil
 }

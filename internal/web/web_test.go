@@ -231,6 +231,28 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		jsAssets[scriptRel] = readAsset(scriptRel)
 	}
 
+	// Verify 1:1 parity between all embedded .js files in StaticFS() and ScriptLoadOrder.
+	embeddedJS := make(map[string]bool)
+	if werr := fs.WalkDir(staticFS, ".", func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !d.IsDir() && strings.HasSuffix(p, ".js") {
+			embeddedJS[p] = true
+		}
+		return nil
+	}); werr != nil {
+		t.Fatalf("walk StaticFS: %v", werr)
+	}
+	if len(embeddedJS) != len(ScriptLoadOrder) {
+		t.Fatalf("StaticFS has %d .js files (%v), want %d matching ScriptLoadOrder (%v)", len(embeddedJS), embeddedJS, len(ScriptLoadOrder), ScriptLoadOrder)
+	}
+	for _, scriptRel := range ScriptLoadOrder {
+		if !embeddedJS[scriptRel] {
+			t.Fatalf("ScriptLoadOrder entry %q missing from StaticFS walk", scriptRel)
+		}
+	}
+
 	// Verify index.html <script src="/..."> tags match ScriptLoadOrder verbatim.
 	scriptTagRe := regexp.MustCompile(`<script\s+src="([^"]+)"\s*></script>`)
 	scriptMatches := scriptTagRe.FindAllStringSubmatch(indexHTML, -1)

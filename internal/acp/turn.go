@@ -26,9 +26,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	if err != nil {
 		return TurnResult{}, err
 	}
+	m.mu.Lock()
 	ms.mu.Lock()
 	if ms.running {
 		ms.mu.Unlock()
+		m.mu.Unlock()
 		return TurnResult{}, ErrAlreadyRunning
 	}
 	cfg := ms.cfg
@@ -37,9 +39,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.running = true
 	ms.turnCancel = turnCancel
 	ms.turnDone = doneCh
+	m.clearReviewerPinLocked(ms)
 	pendingDeltas := append([]string(nil), ms.pendingDeltas...)
 	ms.pendingDeltas = nil
 	ms.mu.Unlock()
+	m.mu.Unlock()
 
 	deltasDispatched := false
 	defer func() {

@@ -102,12 +102,13 @@ type ExecutionRouter struct {
 }
 
 // Register attaches a custom ExecutionBackend under name (or updates Local/Offload for those names).
+// The reserved name "default" is rejected to prevent shadowing default routing.
 func (r *ExecutionRouter) Register(name string, b ExecutionBackend) {
 	if r == nil || b == nil {
 		return
 	}
 	k := strings.TrimSpace(name)
-	if k == "" {
+	if k == "" || k == "default" {
 		return
 	}
 	r.mu.Lock()
@@ -127,29 +128,36 @@ func (r *ExecutionRouter) Register(name string, b ExecutionBackend) {
 
 // SubmitOrRun dispatches req to Local, Offload, or a registered Extra backend based on req.Backend.
 func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecOutcome, error) {
-	switch req.Backend {
+	backendName := strings.TrimSpace(req.Backend)
+	r.mu.RLock()
+	local := r.Local
+	offload := r.Offload
+	var custom ExecutionBackend
+	if backendName != "" && backendName != "default" && backendName != "local" && backendName != "offload" {
+		custom = r.Extra[backendName]
+	}
+	r.mu.RUnlock()
+
+	switch backendName {
 	case "offload":
-		if r.Offload == nil {
+		if offload == nil {
 			return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "offload backend not configured"}, nil
 		}
-		return r.Offload.SubmitOrRun(ctx, req)
+		return offload.SubmitOrRun(ctx, req)
 	case "local":
-		if r.Local == nil {
+		if local == nil {
 			return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "local backend not configured"}, nil
 		}
-		return r.Local.SubmitOrRun(ctx, req)
+		return local.SubmitOrRun(ctx, req)
 	case "", "default":
-		if r.Offload != nil {
-			return r.Offload.SubmitOrRun(ctx, req)
+		if offload != nil {
+			return offload.SubmitOrRun(ctx, req)
 		}
-		if r.Local != nil {
-			return r.Local.SubmitOrRun(ctx, req)
+		if local != nil {
+			return local.SubmitOrRun(ctx, req)
 		}
 		return ExecOutcome{JobID: req.JobID, Status: ExecStatusInfraError, InfraReason: "no execution backend configured"}, nil
 	default:
-		r.mu.RLock()
-		custom := r.Extra[req.Backend]
-		r.mu.RUnlock()
 		if custom != nil {
 			return custom.SubmitOrRun(ctx, req)
 		}
@@ -159,18 +167,9 @@ func (r *ExecutionRouter) SubmitOrRun(ctx context.Context, req ExecRequest) (Exe
 
 // StopSession stops active/queued jobs across Local, Offload, and all registered Extra backends.
 func (r *ExecutionRouter) StopSession(ctx context.Context, sessionID string) error {
-	var errs []error
-	if r.Local != nil {
-		if err := r.Local.StopSession(ctx, sessionID); err != nil {
-			errs = append(errs, err)
-		}
-	}
-	if r.Offload != nil {
-		if err := r.Offload.StopSession(ctx, sessionID); err != nil {
-			errs = append(errs, err)
-		}
-	}
 	r.mu.RLock()
+	local := r.Local
+	offload := r.Offload
 	extras := make([]ExecutionBackend, 0, len(r.Extra))
 	for _, b := range r.Extra {
 		if b != nil {
@@ -178,9 +177,55 @@ func (r *ExecutionRouter) StopSession(ctx context.Context, sessionID string) err
 		}
 	}
 	r.mu.RUnlock()
+
+	var errs []error
+	if local != nil {
+		if err := local.StopSession(ctx, sessionID); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	if offload != nil {
+		if err := offload.StopSession(ctx, sessionID); err != nil {
+			errs = append(errs, err)
+		}
+	}
 	for _, b := range extras {
 		if err := b.StopSession(ctx, sessionID); err != nil {
 			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+// Shutdown forwards Shutdown(ctx) to Local, Offload, and all Extra backends that implement it.
+func (r *ExecutionRouter) Shutdown(ctx context.Context) error {
+	if r == nil {
+		return nil
+	}
+	type shutdownBackend interface {
+		Shutdown(context.Context) error
+	}
+	r.mu.RLock()
+	candidates := make([]ExecutionBackend, 0, 2+len(r.Extra))
+	if r.Local != nil {
+		candidates = append(candidates, r.Local)
+	}
+	if r.Offload != nil {
+		candidates = append(candidates, r.Offload)
+	}
+	for _, b := range r.Extra {
+		if b != nil {
+			candidates = append(candidates, b)
+		}
+	}
+	r.mu.RUnlock()
+
+	var errs []error
+	for _, b := range candidates {
+		if sb, ok := b.(shutdownBackend); ok {
+			if err := sb.Shutdown(ctx); err != nil {
+				errs = append(errs, err)
+			}
 		}
 	}
 	return errors.Join(errs...)

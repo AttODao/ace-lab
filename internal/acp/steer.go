@@ -69,33 +69,43 @@ func CleanupSessionRuntimeDir(ctx context.Context, runtimeDir, steerDir, session
 			errs = append(errs, fmt.Errorf("acp: remove passthrough %s: %w", ptFile, err))
 		}
 	}
+	if serr := CleanupSteerQueueOnly(ctx, runtimeDir, steerDir, acpSessionID); serr != nil {
+		errs = append(errs, serr)
+	}
+	return errors.Join(errs...)
+}
+
+// CleanupSteerQueueOnly removes only the session's unconsumed steer .queue file under its
+// sidecar lock, leaving shared --add-dir hooks and passthrough files intact.
+func CleanupSteerQueueOnly(ctx context.Context, runtimeDir, steerDir, acpSessionID string) error {
 	if strings.TrimSpace(steerDir) == "" && strings.TrimSpace(runtimeDir) != "" {
 		steerDir = filepath.Join(runtimeDir, "steer")
 	}
-	if strings.TrimSpace(steerDir) != "" && strings.TrimSpace(acpSessionID) != "" {
-		queuePath, lockPath := steerPaths(steerDir, acpSessionID)
-		// Only acquire sidecar lock if the queue file exists (avoid creating stray .lock files for unused sessions).
-		if _, serr := os.Stat(queuePath); serr == nil {
-			baseCtx := context.Background()
-			if ctx != nil {
-				baseCtx = context.WithoutCancel(ctx)
-			}
-			lockCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
-			lerr := gitlock.WithFileLock(lockCtx, lockPath, func() error {
-				if rerr := os.Remove(queuePath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-					return fmt.Errorf("acp: remove steer queue %s: %w", queuePath, rerr)
-				}
-				return nil
-			})
-			cancel()
-			if lerr != nil {
-				errs = append(errs, lerr)
-			}
-		} else if !errors.Is(serr, os.ErrNotExist) {
-			errs = append(errs, fmt.Errorf("acp: stat steer queue %s: %w", queuePath, serr))
-		}
+	if strings.TrimSpace(steerDir) == "" || strings.TrimSpace(acpSessionID) == "" {
+		return nil
 	}
-	return errors.Join(errs...)
+	queuePath, lockPath := steerPaths(steerDir, acpSessionID)
+	// Only acquire sidecar lock if the queue file exists (avoid creating stray .lock files for unused sessions).
+	if _, serr := os.Stat(queuePath); serr == nil {
+		baseCtx := context.Background()
+		if ctx != nil {
+			baseCtx = context.WithoutCancel(ctx)
+		}
+		lockCtx, cancel := context.WithTimeout(baseCtx, 2*time.Second)
+		lerr := gitlock.WithFileLock(lockCtx, lockPath, func() error {
+			if rerr := os.Remove(queuePath); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("acp: remove steer queue %s: %w", queuePath, rerr)
+			}
+			return nil
+		})
+		cancel()
+		if lerr != nil {
+			return lerr
+		}
+	} else if !errors.Is(serr, os.ErrNotExist) {
+		return fmt.Errorf("acp: stat steer queue %s: %w", queuePath, serr)
+	}
+	return nil
 }
 
 // WorkerIPCEnv returns the canonical ACE_LAB_* env pairs injected into both

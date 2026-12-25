@@ -1,7 +1,6 @@
 package policy
 
 import (
-	"bytes"
 	"context"
 	"errors"
 	"fmt"
@@ -233,15 +232,19 @@ func (b *Broker) RunVerifiedProbe(ctx context.Context, sessionCtx SessionContext
 		proc.Dir = sessionCtx.WorktreePath
 	}
 	procutil.ConfigureCmdPGID(proc, 500*time.Millisecond)
-	var stdoutBuf, stderrBuf bytes.Buffer
-	proc.Stdout = &stdoutBuf
-	proc.Stderr = &stderrBuf
+	stdoutBuf := procutil.NewCappedBuffer(1 << 20)
+	stderrBuf := procutil.NewCappedBuffer(256 << 10)
+	proc.Stdout = stdoutBuf
+	proc.Stderr = stderrBuf
 
 	runErr := proc.Run()
 	res := ProbeResult{
 		Argv:   resolvedArgv,
 		Stdout: stdoutBuf.Bytes(),
 		Stderr: stderrBuf.Bytes(),
+	}
+	if err := runCtx.Err(); err != nil {
+		return res, fmt.Errorf("policy: verified probe %q: %w", resolvedArgv[0], err)
 	}
 	if runErr != nil {
 		var exitErr *exec.ExitError

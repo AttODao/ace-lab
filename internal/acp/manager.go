@@ -18,6 +18,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
 )
 
@@ -91,6 +92,7 @@ type managedSession struct {
 	lastMode           string
 	lastUnattended     bool
 	running            bool
+	reviewerPinDrv     EngineDriver
 	turnCancel         context.CancelFunc
 	turnDone           chan struct{}
 	knowledgeTracker   *knowledge.SessionKnowledgeTracker
@@ -221,12 +223,13 @@ type WorkerManager struct {
 	onReap          func(reaped int)
 	onReaperArmed   func()
 
-	mu           sync.Mutex
-	shuttingDown bool
-	sessions     map[string]*managedSession
-	driverPins   map[EngineDriver]int
-	forkCount    atomic.Int64
-	newCount     atomic.Int64
+	mu              sync.Mutex
+	shuttingDown    bool
+	sessions        map[string]*managedSession
+	driverPins      map[EngineDriver]int
+	deferredCleanup map[EngineDriver][]detachedSession
+	forkCount       atomic.Int64
+	newCount        atomic.Int64
 }
 
 // NewWorkerManager constructs a WorkerManager.
@@ -242,22 +245,24 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 		sigtermGrace:    DefaultSIGTERMGrace,
 		sessions:        make(map[string]*managedSession),
 		driverPins:      make(map[EngineDriver]int),
+		deferredCleanup: make(map[EngineDriver][]detachedSession),
 	}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(m)
 		}
 	}
-	if m.middleware != nil && m.middleware.OnWarning == nil && m.bus != nil {
-		m.middleware.OnWarning = func(mwID, stage string, mctx MiddlewareContext, err error) {
+	if m.middleware != nil && m.bus != nil {
+		m.middleware.setOnWarningIfNil(func(mwID, stage string, mctx MiddlewareContext, err error) {
+			summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("middleware %s (%s) failed open: %v", mwID, stage, err), db.MaxEventSummaryBytes)
 			m.bus.Publish(notify.Event{
 				SessionID: mctx.SessionID,
 				TurnSeq:   mctx.TurnSeq,
 				Kind:      "warning",
-				Summary:   fmt.Sprintf("middleware %s (%s) failed open: %v", mwID, stage, err),
+				Summary:   summary,
 				CreatedAt: m.clock.Now().Unix(),
 			})
-		}
+		})
 	}
 	return m
 }
@@ -282,14 +287,41 @@ func (m *WorkerManager) RegisterSession(cfg SessionConfig) error {
 
 // BindSessionWithMCP registers cfg on WorkerManager and binds its session state on mcpSrv.
 func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig) error {
-	if err := m.RegisterSession(cfg); err != nil {
-		return err
+	if strings.TrimSpace(cfg.SessionID) == "" {
+		return errors.New("acp: sessionID is required")
 	}
-	if mcpSrv != nil && strings.TrimSpace(cfg.IPCToken) != "" {
+	if mcpSrv != nil && strings.TrimSpace(cfg.IPCToken) == "" {
+		return errors.New("acp: IPCToken is required when binding MCP server")
+	}
+	cfg = normalizeSessionConfig(cfg)
+	cfg.PolicyContext.SessionID = cfg.SessionID
+	cfg.PolicyContext.Mode = cfg.Mode
+
+	m.mu.Lock()
+	prev, existed := m.sessions[cfg.SessionID]
+	var prevCfg SessionConfig
+	if existed {
+		prev.mu.Lock()
+		prevCfg = prev.cfg
+		prev.mu.Unlock()
+	}
+	m.registerSessionLocked(cfg)
+	m.mu.Unlock()
+
+	if mcpSrv != nil {
 		if err := mcpSrv.RegisterSession(cfg.SessionID, cfg.IPCToken, &mcp.SessionState{
 			Policy:  cfg.PolicyContext,
 			Profile: cfg.Profile,
 		}); err != nil {
+			m.mu.Lock()
+			if existed {
+				prev.mu.Lock()
+				prev.cfg = prevCfg
+				prev.mu.Unlock()
+			} else {
+				delete(m.sessions, cfg.SessionID)
+			}
+			m.mu.Unlock()
 			return err
 		}
 	}

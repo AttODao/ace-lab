@@ -139,7 +139,7 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 		}
 		wtPath = wt
 		if err := nctx.RecordWorktree(ctx, wtPath); err != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err, AlreadyRecorded: true}
+			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
 		}
 	}
 	if e.agents == nil {
@@ -353,10 +353,18 @@ func (x *execNodeExecutor) Steer(_ context.Context, _ string, nv NodeView, _ str
 }
 
 func (x *execNodeExecutor) Stop(ctx context.Context, runID string, nv NodeView) error {
-	if x.e.backend == nil {
-		return nil
+	var errs []error
+	if x.e.backend != nil {
+		if serr := x.e.backend.StopSession(ctx, flowExecSessionID(runID, nv.ID)); serr != nil {
+			errs = append(errs, serr)
+		}
 	}
-	return x.e.backend.StopSession(ctx, flowExecSessionID(runID, nv.ID))
+	if x.e.agents != nil {
+		if serr := x.e.agents.StopAgentNode(ctx, flowExecSessionID(runID, nv.ID+"-repair")); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
+			errs = append(errs, serr)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, runID string, spec NodeSpec) string {
@@ -372,7 +380,7 @@ func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, run
 	for _, edge := range rv.Edges {
 		parents[edge.To] = append(parents[edge.To], edge.From)
 	}
-	// BFS backwards through ancestors to inherit worktree from nearest same-project/same-repo agent node.
+	// BFS backwards through ancestors to inherit worktree from nearest same-project/same-repo node.
 	visited := make(map[string]bool)
 	queue := append([]string(nil), parents[spec.ID]...)
 	for len(queue) > 0 {
@@ -383,7 +391,7 @@ func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, run
 		}
 		visited[cur] = true
 		nv, ok := byID[cur]
-		if ok && nv.Kind == NodeKindAgent {
+		if ok {
 			sameProj := (spec.ProjectID == "" && nv.ProjectID == nil) ||
 				(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID)
 			sameRepo := spec.RepoPath == "" || nv.RepoPath == spec.RepoPath

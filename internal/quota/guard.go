@@ -2,6 +2,7 @@ package quota
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"math"
 	"sort"
@@ -51,6 +52,7 @@ func (cb *cooldownBreaker) active(bucket string, now time.Time) (time.Time, bool
 		return time.Time{}, false
 	}
 	if !now.UTC().Before(u) {
+		delete(cb.until, bucket)
 		return time.Time{}, false
 	}
 	return u, true
@@ -189,11 +191,21 @@ func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, model
 	if !useCache {
 		parsed, ferr := g.adapter.FetchBuckets(ctx)
 		if ferr != nil {
+			if !errors.Is(ferr, ErrQuotaProbeFailed) &&
+				!errors.Is(ferr, ErrInvalidQuotaRatio) &&
+				!errors.Is(ferr, ErrQuotaExhausted) &&
+				!errors.Is(ferr, ErrRateLimitCooldown) {
+				ferr = fmt.Errorf("%w: %w", ErrQuotaProbeFailed, ferr)
+			}
 			return Status{Allowed: false, Bucket: bucket, Reason: ferr.Error()}, ferr
 		}
-		buckets = parsed
+		normalized, nerr := normalizeProbeBuckets(parsed)
+		if nerr != nil {
+			return Status{Allowed: false, Bucket: bucket, Reason: nerr.Error()}, nerr
+		}
+		buckets = normalized
 		g.mu.Lock()
-		g.cached = cloneFloatMap(parsed)
+		g.cached = cloneFloatMap(normalized)
 		g.cachedAt = g.clock.Now()
 		g.hasCache = true
 		g.mu.Unlock()
@@ -506,6 +518,24 @@ func NewGuardFromConfig(cfg config.QuotaConfig, engines config.EnginesConfig, cl
 		return fn(cfg, engines, clock)
 	}
 	return NewBudgetRateGuard(cfg, engines, clock)
+}
+
+func normalizeProbeBuckets(raw map[string]float64) (map[string]float64, error) {
+	if len(raw) == 0 {
+		return nil, fmt.Errorf("%w: empty buckets map from probe adapter", ErrInvalidQuotaRatio)
+	}
+	out := make(map[string]float64, len(raw))
+	for k, v := range raw {
+		if strings.TrimSpace(k) == "" {
+			return nil, fmt.Errorf("%w: empty bucket key from probe adapter", ErrInvalidQuotaRatio)
+		}
+		norm, err := normalizeRatioNoThreshold(v)
+		if err != nil {
+			return nil, fmt.Errorf("bucket %q: %w", k, err)
+		}
+		out[k] = norm
+	}
+	return out, nil
 }
 
 func cloneFloatMap(src map[string]float64) map[string]float64 {

@@ -9,6 +9,7 @@
   } = AceLab;
 
   function closeModal() {
+    state.modalLoadSeq++;
     state.modalKind = null;
     state.stopAllToken = null;
     state.paletteLoadSeq++;
@@ -245,6 +246,7 @@
   });
 
   async function openModal(kind) {
+    const seq = ++state.modalLoadSeq;
     state.modalKind = kind;
     state.stopAllToken = null;
     const box = el('modal-box');
@@ -252,8 +254,10 @@
     if (!box || !backdrop) return;
     const spec = AceLab.modals[kind] || AceLab.modals.palette;
     if (!spec) return;
+    const html = await spec.render();
+    if (seq !== state.modalLoadSeq || state.modalKind !== kind) return;
     box.classList.toggle('wide', Boolean(spec.wide));
-    box.innerHTML = await spec.render();
+    box.innerHTML = html;
     backdrop.classList.add('open');
     if (typeof spec.onOpen === 'function') {
       spec.onOpen(box);

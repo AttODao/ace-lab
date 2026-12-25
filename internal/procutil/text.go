@@ -37,6 +37,9 @@ func SuffixUTF8Bytes(s string, maxBytes int) string {
 // TruncateUTF8Preview truncates s to at most maxBytes bytes on a UTF-8 rune
 // boundary and appends "..." if truncation occurred.
 func TruncateUTF8Preview(s string, maxBytes int) string {
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
 	if len(s) <= maxBytes {
 		return s
 	}

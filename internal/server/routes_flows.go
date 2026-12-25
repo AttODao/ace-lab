@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 
@@ -193,13 +194,16 @@ func (s *Server) isAllowedRepoPath(repoPath string) bool {
 				}
 				return strings.HasPrefix(evalCheck, evalWT+string(filepath.Separator)) || evalCheck == evalWT
 			}
+			if _, lerr := os.Lstat(check); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+				return false
+			}
 			parent := filepath.Dir(check)
 			if parent == check {
 				break
 			}
 			check = parent
 		}
-		return true
+		return false
 	}
 	return false
 }

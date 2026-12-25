@@ -12,7 +12,7 @@ type AfterFunc func(time.Duration) <-chan time.Time
 
 // PGIDAlive reports whether any process in the given process group still exists.
 func PGIDAlive(pgid int) bool {
-	if pgid <= 0 {
+	if pgid <= 1 {
 		return false
 	}
 	err := syscall.Kill(-pgid, 0)
@@ -30,6 +30,9 @@ func KillProcessGroup(
 ) error {
 	if pgid <= 0 {
 		return nil
+	}
+	if pgid == 1 {
+		return fmt.Errorf("procutil: invalid process group %d", pgid)
 	}
 	if after == nil {
 		after = time.After
@@ -93,13 +96,19 @@ func KillProcessGroup(
 	if err := syscall.Kill(-pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
 		waitErr = errors.Join(waitErr, err)
 	}
-	if !leaderReaped && waitDone != nil {
-		if werr := <-waitDone; werr != nil {
-			waitErr = errors.Join(waitErr, werr)
-		}
-	}
 	reapTimer := time.NewTimer(reapWindow)
 	defer reapTimer.Stop()
+	if !leaderReaped && waitDone != nil {
+		select {
+		case werr := <-waitDone:
+			leaderReaped = true
+			if werr != nil {
+				waitErr = errors.Join(waitErr, werr)
+			}
+		case <-reapTimer.C:
+			return errors.Join(waitErr, fmt.Errorf("procutil: process group -%d survived SIGKILL reap window", pgid))
+		}
+	}
 	for PGIDAlive(pgid) {
 		select {
 		case <-reapTimer.C:

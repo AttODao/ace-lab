@@ -45,10 +45,13 @@ func (s *Store) RecordAttachment(ctx context.Context, rec blobs.Record, createdA
 	return nil
 }
 
+// ErrNilBlobStore is returned by PutAndRecordBlob when the Store was opened without a blob store.
+var ErrNilBlobStore = errors.New("db: blob store is nil")
+
 // PutAndRecordBlob writes data to the CAS blob store and records its attachment row.
 func (s *Store) PutAndRecordBlob(ctx context.Context, data []byte, mimeType string) (blobs.Record, error) {
 	if s.blobs == nil {
-		return blobs.Record{}, errors.New("db: blob store is nil")
+		return blobs.Record{}, ErrNilBlobStore
 	}
 	rec, err := s.blobs.PutBytes(ctx, data, mimeType)
 	if err != nil {
@@ -173,9 +176,32 @@ func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (
 	if agentJSON == "" {
 		agentJSON = "[]"
 	}
+	if !json.Valid([]byte(agentJSON)) {
+		return fmt.Errorf("db: invalid agent_created_untracked_json")
+	}
 	skippedJSON := cp.SkippedPathsJSON
 	if skippedJSON == "" {
 		skippedJSON = "[]"
+	}
+	if !json.Valid([]byte(skippedJSON)) {
+		return fmt.Errorf("db: invalid skipped_paths_json")
+	}
+	var visualSHA sql.NullString
+	if cp.VisualManifestSHA256 != nil && *cp.VisualManifestSHA256 != "" {
+		norm, err := blobs.NormalizeSHA256Hex(*cp.VisualManifestSHA256)
+		if err != nil {
+			return err
+		}
+		visualSHA = sql.NullString{String: norm, Valid: true}
+	}
+	hasEvidence := len(cp.EvidenceBlobHashes) > 0
+	evidenceJSON := "[]"
+	if hasEvidence {
+		var err error
+		evidenceJSON, err = NormalizeHashListJSON(cp.EvidenceBlobHashes)
+		if err != nil {
+			return err
+		}
 	}
 
 	tx, err := s.writer.BeginTx(ctx, nil)
@@ -188,8 +214,8 @@ func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (
 		INSERT INTO checkpoints(
 			session_id, turn_seq, user_prompt_raw, pre_tree_sha, post_tree_sha,
 			agent_created_untracked_json, skipped_paths_json, changed_files_text,
-			verification_status, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			verification_status, visual_manifest_sha256, evidence_blob_hashes_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_id, turn_seq) DO UPDATE SET
 			user_prompt_raw = excluded.user_prompt_raw,
 			pre_tree_sha = excluded.pre_tree_sha,
@@ -198,9 +224,12 @@ func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (
 			skipped_paths_json = excluded.skipped_paths_json,
 			changed_files_text = excluded.changed_files_text,
 			verification_status = excluded.verification_status,
+			visual_manifest_sha256 = COALESCE(excluded.visual_manifest_sha256, checkpoints.visual_manifest_sha256),
+			evidence_blob_hashes_json = CASE WHEN ? THEN excluded.evidence_blob_hashes_json ELSE checkpoints.evidence_blob_hashes_json END,
 			created_at = excluded.created_at;`,
 		cp.SessionID, cp.TurnSeq, cp.UserPromptRaw, cp.PreTreeSHA, cp.PostTreeSHA,
-		agentJSON, skippedJSON, cp.ChangedFilesText, status, cp.CreatedAt,
+		agentJSON, skippedJSON, cp.ChangedFilesText, status, visualSHA, evidenceJSON, cp.CreatedAt,
+		hasEvidence,
 	); err != nil {
 		return fmt.Errorf("db: upsert turn checkpoint: %w", err)
 	}

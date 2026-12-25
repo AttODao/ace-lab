@@ -38,6 +38,11 @@ func ValidateEnginesConfig(cfg *EnginesConfig) error {
 				return fmt.Errorf("%w: engines.%s.endpoint: %v", ErrInvalidConfig, id, err)
 			}
 		}
+		if spec.APIKeyFile != "" {
+			if strings.TrimSpace(spec.APIKeyFile) == "" || strings.ContainsRune(spec.APIKeyFile, 0) {
+				return fmt.Errorf("%w: engines.%s.api_key_file must not be whitespace-only or contain NUL", ErrInvalidConfig, id)
+			}
+		}
 		if len(spec.PreTurnCommand) > 0 && strings.TrimSpace(spec.PreTurnCommand[0]) == "" {
 			return fmt.Errorf("%w: engines.%s.pre_turn_command[0] is empty", ErrInvalidConfig, id)
 		}

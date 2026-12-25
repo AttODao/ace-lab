@@ -27,7 +27,7 @@ func ConfigureCmdPGID(cmd *exec.Cmd, waitDelay time.Duration) {
 	}
 	cmd.SysProcAttr = NewSysProcAttr()
 	cmd.Cancel = func() error {
-		if cmd.Process == nil {
+		if cmd.Process == nil || cmd.Process.Pid <= 1 {
 			return nil
 		}
 		err := syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)

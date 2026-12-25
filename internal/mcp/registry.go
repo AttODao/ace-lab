@@ -57,7 +57,7 @@ func NewToolRegistry() *ToolRegistry {
 	return &ToolRegistry{tools: make(map[string]ToolSpec)}
 }
 
-// Register adds or replaces a ToolSpec in the registry.
+// Register adds a ToolSpec in the registry, rejecting duplicate tool names.
 func (r *ToolRegistry) Register(spec ToolSpec) error {
 	if r == nil {
 		return errors.New("mcp: nil tool registry")
@@ -77,6 +77,9 @@ func (r *ToolRegistry) Register(spec ToolSpec) error {
 	defer r.mu.Unlock()
 	if r.tools == nil {
 		r.tools = make(map[string]ToolSpec)
+	}
+	if _, exists := r.tools[name]; exists {
+		return fmt.Errorf("mcp: duplicate tool %q", name)
 	}
 	r.tools[name] = spec
 	return nil
@@ -284,6 +287,15 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 	var isErr bool
 
 	if spec, ok := s.registry.Lookup(name); ok {
+		state.mu.Lock()
+		prof := rsProfileCopy(state.Profile)
+		state.mu.Unlock()
+		if _, enabled := spec.BuildDefinition(prof); !enabled {
+			return CallToolResult{
+				Content: []ContentBlock{{Type: "text", Text: fmt.Sprintf("tool %q is disabled for this session profile", name)}},
+				IsError: true,
+			}
+		}
 		rawOutput, isErr = spec.Handler(ctx, s, state, rawArgs)
 	} else {
 		rawOutput, isErr = fmt.Sprintf("unknown tool %q", name), true

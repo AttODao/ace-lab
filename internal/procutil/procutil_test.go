@@ -83,6 +83,12 @@ func TestUTF8TextHelpers(t *testing.T) {
 	if got := procutil.TruncateUTF8Preview("short", 10); got != "short" {
 		t.Fatalf("TruncateUTF8Preview(short, 10) = %q", got)
 	}
+	if got := procutil.TruncateUTF8Preview("abc", -5); got != "..." {
+		t.Fatalf("TruncateUTF8Preview(abc, -5) = %q, want %q", got, "...")
+	}
+	if got := procutil.TruncateUTF8Preview("", -5); got != "" {
+		t.Fatalf("TruncateUTF8Preview('', -5) = %q, want empty", got)
+	}
 	if got := procutil.TruncateRunes(s, 2); got != "日本" {
 		t.Fatalf("TruncateRunes(%q, 2) = %q, want %q", s, got, "日本")
 	}
@@ -110,6 +116,24 @@ func TestWriteFileAtomicAndSyncDir(t *testing.T) {
 	}
 	if len(entries) != 1 || entries[0].Name() != "sample.txt" {
 		t.Fatalf("unexpected temp residue in %s: %v", dir, entries)
+	}
+
+	// Failure path: target is an existing directory -> rename fails and leaves 0 temp files.
+	dirTarget := filepath.Join(dir, "existing-dir")
+	if err := os.Mkdir(dirTarget, 0o700); err != nil {
+		t.Fatalf("mkdir existing-dir: %v", err)
+	}
+	if err := procutil.WriteFileAtomic(dirTarget, ".fail-*.tmp", []byte("nope"), 0o600); err == nil {
+		t.Fatal("expected WriteFileAtomic onto directory to fail")
+	}
+	entriesAfter, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatalf("ReadDir after failure: %v", err)
+	}
+	for _, ent := range entriesAfter {
+		if strings.HasPrefix(ent.Name(), ".fail-") {
+			t.Fatalf("leftover temp file after failed WriteFileAtomic: %s", ent.Name())
+		}
 	}
 }
 
@@ -146,11 +170,38 @@ func TestConfigureCmdPGIDAndKillProcessGroup(t *testing.T) {
 	immediate := make(chan time.Time)
 	close(immediate)
 	err = procutil.KillProcessGroup(pgid, func(time.Duration) <-chan time.Time { return immediate }, 100*time.Millisecond, 100*time.Millisecond, 2*time.Second, waitDone)
-	// Process was killed by signal so waitErr is expected to be non-nil, but PGID must be dead.
 	if err == nil {
-		t.Log("process exited cleanly")
+		t.Fatal("expected non-nil error after SIGKILL reap")
 	}
 	if procutil.PGIDAlive(pgid) {
 		t.Fatalf("pgid %d survived KillProcessGroup", pgid)
+	}
+}
+
+func TestPGIDGuardsAndBoundedWaitDone(t *testing.T) {
+	if procutil.PGIDAlive(0) || procutil.PGIDAlive(1) || procutil.PGIDAlive(-1) {
+		t.Fatal("PGIDAlive must return false for pgid <= 1")
+	}
+	if err := procutil.KillProcessGroup(1, nil, 10*time.Millisecond, 10*time.Millisecond, 10*time.Millisecond, nil); err == nil {
+		t.Fatal("KillProcessGroup(1) must return error to prevent kill(-1, SIGKILL)")
+	}
+	cmd := exec.Command("true")
+	procutil.ConfigureCmdPGID(cmd, 100*time.Millisecond)
+	cmd.Process = &os.Process{Pid: 1}
+	if err := cmd.Cancel(); err != nil {
+		t.Fatalf("ConfigureCmdPGID Cancel with Pid=1 returned unexpected err: %v", err)
+	}
+
+	// Verify KillProcessGroup bounds <-waitDone by reapWindow even if waitDone never delivers.
+	stuckWait := make(chan error)
+	immediate := make(chan time.Time)
+	close(immediate)
+	start := time.Now()
+	err := procutil.KillProcessGroup(99999999, func(time.Duration) <-chan time.Time { return immediate }, 5*time.Millisecond, 5*time.Millisecond, 25*time.Millisecond, stuckWait)
+	if err == nil || !strings.Contains(err.Error(), "survived SIGKILL reap window") {
+		t.Fatalf("expected reap window timeout error, got %v", err)
+	}
+	if time.Since(start) > 2*time.Second {
+		t.Fatalf("KillProcessGroup did not bound stuck waitDone")
 	}
 }

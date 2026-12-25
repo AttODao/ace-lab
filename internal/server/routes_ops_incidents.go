@@ -390,7 +390,12 @@ func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "bad_request", "worktree_path must match a configured project or managed worktree")
 			return
 		}
-		wt = cand
+		evalCand, err := filepath.EvalSymlinks(cand)
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "worktree_path does not exist or cannot be resolved")
+			return
+		}
+		wt = evalCand
 	} else if len(s.cfg.Projects) > 0 {
 		wt = s.cfg.Projects[0].RootPath
 	} else {

@@ -34,7 +34,7 @@ func LoadDaemonConfig(path string) (DaemonConfig, error) {
 	if err != nil {
 		return DaemonConfig{}, err
 	}
-	cfg := raw.toDaemonConfig(meta)
+	cfg := raw.toDaemonConfig(meta, true)
 	if err := ValidateDaemonConfig(&cfg); err != nil {
 		return DaemonConfig{}, fmt.Errorf("%s: %w", path, err)
 	}
@@ -55,7 +55,8 @@ func LoadEnginesConfig(path string) (EnginesConfig, error) {
 }
 
 func normalizeEngineSpec(spec EngineSpec) EngineSpec {
-	if strings.TrimSpace(spec.Kind) == "" {
+	spec.Kind = strings.TrimSpace(spec.Kind)
+	if spec.Kind == "" {
 		spec.Kind = "acp_stdio"
 	}
 	if len(spec.PreTurnCommand) > 0 && spec.PreTurnTimeoutS == 0 {
@@ -142,7 +143,7 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 	if err != nil {
 		return Bundle{}, err
 	}
-	daemon := rawDaemon.toDaemonConfig(meta)
+	daemon := rawDaemon.toDaemonConfig(meta, false)
 
 	engPath := filepath.Join(configDir, "engines.toml")
 	var engines EnginesConfig
@@ -176,9 +177,12 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 		rawProfiles = append(rawProfiles, loaded...)
 	}
 
-	plugins, err := loadAndMergePlugins(configDir, &daemon, &engines, &routing, &rawProfiles, extraPluginDirs)
+	plugins, pluginDefinedGroupMap, err := loadAndMergePlugins(configDir, &daemon, &engines, &routing, &rawProfiles, extraPluginDirs)
 	if err != nil {
 		return Bundle{}, err
+	}
+	if !meta.IsDefined("quota", "group_map") && !pluginDefinedGroupMap {
+		daemon.Quota.GroupMap = defaultQuotaGroupMap()
 	}
 
 	profiles, err := ResolveAndValidateAll(&daemon, &engines, &routing, rawProfiles)
@@ -354,7 +358,14 @@ func boolOr(p *bool, def bool) bool {
 	return *p
 }
 
-func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData) DaemonConfig {
+func defaultQuotaGroupMap() map[string]string {
+	return map[string]string{
+		"Gemini Models":         "agy:gemini",
+		"Claude and GPT models": "agy:claude",
+	}
+}
+
+func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMap bool) DaemonConfig {
 	dataDir := r.DataDir
 	if dataDir == "" {
 		dataDir = defaultDataDir()
@@ -386,11 +397,8 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData) DaemonConfig {
 		quotaMode = "budget_rate"
 	}
 	groupMap := r.Quota.GroupMap
-	if !meta.IsDefined("quota", "group_map") {
-		groupMap = map[string]string{
-			"Gemini Models":         "agy:gemini",
-			"Claude and GPT models": "agy:claude",
-		}
+	if applyDefaultGroupMap && !meta.IsDefined("quota", "group_map") {
+		groupMap = defaultQuotaGroupMap()
 	}
 
 	shipPolicy := r.Ship.Policy

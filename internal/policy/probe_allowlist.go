@@ -162,37 +162,48 @@ func validateFastbootProbeArgs(args []string) error {
 
 func (b *Broker) validateProbeAllowlist(bin string, args []string) error {
 	if fn, ok := builtinProbeValidators[bin]; ok {
-		return fn(args)
+		if err := fn(args); err != nil {
+			return err
+		}
+		for _, rule := range b.cfg.Approvals.AllowProbeCommands {
+			if rule.Binary == bin {
+				return validateCustomProbeRule(bin, args, rule)
+			}
+		}
+		return nil
+	}
+	for _, rule := range b.cfg.Approvals.AllowProbeCommands {
+		if rule.Binary == bin {
+			return validateCustomProbeRule(bin, args, rule)
+		}
 	}
 	if simpleAllowlistedProbes[bin] {
 		return nil
 	}
-	for _, rule := range b.cfg.Approvals.AllowProbeCommands {
-		if rule.Binary != bin {
-			continue
-		}
-		if config.IsHardBannedProbeBinary(rule.Binary) {
-			return fmt.Errorf("%w: configured probe binary %q is hard-banned", ErrPolicyDenied, bin)
-		}
-		if len(rule.AllowedSubcommands) > 0 {
-			if len(args) == 0 || !containsStr(rule.AllowedSubcommands, args[0]) {
-				return fmt.Errorf("%w: %s subcommand not in allowed_subcommands", ErrPolicyDenied, bin)
-			}
-		}
-		for _, a := range args {
-			if strings.HasPrefix(a, "--output") ||
-				(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'o')) {
-				return fmt.Errorf("%w: %s output flag %q denied", ErrPolicyDenied, bin, a)
-			}
-			for _, df := range rule.DeniedFlags {
-				if matchesDeniedFlag(a, df) {
-					return fmt.Errorf("%w: %s denied flag %q", ErrPolicyDenied, bin, a)
-				}
-			}
-		}
-		return nil
-	}
 	return fmt.Errorf("%w: binary %q not in read-only probe allowlist", ErrPolicyDenied, bin)
+}
+
+func validateCustomProbeRule(bin string, args []string, rule config.ProbeCommandRule) error {
+	if config.IsHardBannedProbeBinary(rule.Binary) {
+		return fmt.Errorf("%w: configured probe binary %q is hard-banned", ErrPolicyDenied, bin)
+	}
+	if len(rule.AllowedSubcommands) > 0 {
+		if len(args) == 0 || !containsStr(rule.AllowedSubcommands, args[0]) {
+			return fmt.Errorf("%w: %s subcommand not in allowed_subcommands", ErrPolicyDenied, bin)
+		}
+	}
+	for _, a := range args {
+		if strings.HasPrefix(a, "--output") ||
+			(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'o')) {
+			return fmt.Errorf("%w: %s output flag %q denied", ErrPolicyDenied, bin, a)
+		}
+		for _, df := range rule.DeniedFlags {
+			if matchesDeniedFlag(a, df) {
+				return fmt.Errorf("%w: %s denied flag %q", ErrPolicyDenied, bin, a)
+			}
+		}
+	}
+	return nil
 }
 
 func isDeniedShortOrLongFileFlag(a string, stopFlags ...byte) bool {

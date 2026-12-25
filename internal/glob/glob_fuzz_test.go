@@ -92,6 +92,18 @@ func shouldCrossCheckPathMatch(pat, cand string) bool {
 	if !utf8.ValidString(pat) || !utf8.ValidString(cand) {
 		return false
 	}
+	// Go stdlib path.Match steps '*' byte-by-byte across multi-byte UTF-8 runes,
+	// so only cross-check ASCII patterns/candidates against path.Match.
+	for i := 0; i < len(pat); i++ {
+		if pat[i] >= 0x80 {
+			return false
+		}
+	}
+	for i := 0; i < len(cand); i++ {
+		if cand[i] >= 0x80 {
+			return false
+		}
+	}
 	if strings.Contains(pat, "\\") || strings.Contains(cand, "\\") {
 		return false
 	}

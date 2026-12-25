@@ -27,6 +27,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/web"
 )
 
 func TestCLIBasenameDispatch(t *testing.T) {
@@ -1424,7 +1425,12 @@ pinned_rank = 3
 	}
 
 	// Verify embedded SPA assets served cleanly.
-	for _, asset := range []string{"/", "/app.css", "/app.js"} {
+	spaAssets := make([]string, 0, 2+len(web.ScriptLoadOrder))
+	spaAssets = append(spaAssets, "/", "/app.css")
+	for _, scriptRel := range web.ScriptLoadOrder {
+		spaAssets = append(spaAssets, "/"+scriptRel)
+	}
+	for _, asset := range spaAssets {
 		st, body := httpGet(url1 + asset)
 		if st != http.StatusOK || len(body) == 0 {
 			stop1()
@@ -1462,7 +1468,7 @@ pinned_rank = 3
 			t.Fatalf("removed project %s still present in phase2 bootstrap: %s", needle, string(raw2))
 		}
 	}
-	for _, asset := range []string{"/", "/app.css", "/app.js"} {
+	for _, asset := range spaAssets {
 		st, body := httpGet(url2 + asset)
 		if st != http.StatusOK {
 			t.Fatalf("phase2 GET %s status=%d", asset, st)

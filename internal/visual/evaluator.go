@@ -3,6 +3,7 @@ package visual
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"sort"
 
@@ -186,20 +187,21 @@ func mergeOverallStatus(cur, next string) string {
 	return cur
 }
 
-func (e *Evaluator) resolveCheckCaptures(ctx context.Context, baseSHA, headSHA string, inp CheckInput) ([]CaptureInput, error) {
+func (e *Evaluator) resolveCheckCaptures(ctx context.Context, baseSHA, headSHA string, inp CheckInput) ([]CaptureInput, CaptureBackend, error) {
 	if len(inp.Captures) > 0 || inp.MissingJSON || inp.CaptureErr != nil {
-		return inp.Captures, inp.CaptureErr
+		return inp.Captures, nil, inp.CaptureErr
 	}
 	if backend, ok := e.backends[inp.Spec.CaptureKind]; ok && backend != nil {
-		return backend.Capture(ctx, CaptureRequest{
+		caps, err := backend.Capture(ctx, CaptureRequest{
 			WorktreePath: inp.WorktreePath,
 			BaseSHA:      baseSHA,
 			HeadSHA:      headSHA,
 			Round:        0,
 			Spec:         inp.Spec,
 		})
+		return caps, backend, err
 	}
-	return nil, nil
+	return nil, nil, nil
 }
 
 func (e *Evaluator) evaluateCheck(ctx context.Context, baseSHA, headSHA string, inp CheckInput) (CheckEvidence, []string, int, bool, error) {
@@ -238,7 +240,7 @@ func (e *Evaluator) evaluateCheck(ctx context.Context, baseSHA, headSHA string, 
 		}
 	}
 
-	captures, capErr := e.resolveCheckCaptures(ctx, baseSHA, headSHA, inp)
+	captures, usedBackend, capErr := e.resolveCheckCaptures(ctx, baseSHA, headSHA, inp)
 	if capErr != nil {
 		return makeInfraErr(capErr.Error()), nil, 0, false, nil
 	}
@@ -288,7 +290,7 @@ func (e *Evaluator) evaluateCheck(ctx context.Context, baseSHA, headSHA string, 
 		return ev, hashes, 0, false, nil
 	}
 
-	return e.runStageB3Loop(ctx, inp, presMode, ev, hashes, decodedAfter, makeInfraErr)
+	return e.runStageB3Loop(ctx, baseSHA, headSHA, inp, usedBackend, presMode, ev, hashes, decodedAfter, makeInfraErr)
 }
 
 func (e *Evaluator) storeBlob(ctx context.Context, data []byte, mimeType string) (string, error) {
@@ -300,7 +302,10 @@ func (e *Evaluator) storeBlob(ctx context.Context, data []byte, mimeType string)
 		if err == nil {
 			return rec.SHA256, nil
 		}
-		// Fallback if store was opened with a nil blobStore while Evaluator has its own e.blobs.
+		if !errors.Is(err, db.ErrNilBlobStore) {
+			return "", fmt.Errorf("visual: store blob %s: %w", mimeType, err)
+		}
+		// Fallback only when store was opened with a nil blobStore while Evaluator has its own e.blobs.
 		rec, perr := e.blobs.PutBytes(ctx, data, mimeType)
 		if perr != nil {
 			return "", fmt.Errorf("visual: store blob %s: %w", mimeType, perr)

@@ -181,9 +181,7 @@ func New(opts Options) (*Server, error) {
 		cookieName = DefaultAuthCookieName
 	}
 
-	providers := map[string]WebhookProvider{
-		"forgejo": forgejoWebhookProvider{},
-	}
+	providers := make(map[string]WebhookProvider, len(opts.WebhookProviders)+1)
 	for name, prov := range opts.WebhookProviders {
 		k := strings.TrimSpace(name)
 		if k != "" && prov != nil {
@@ -231,6 +229,9 @@ func New(opts Options) (*Server, error) {
 		mux:                http.NewServeMux(),
 		compatMux:          http.NewServeMux(),
 		ipcMux:             http.NewServeMux(),
+	}
+	if _, hasForgejo := s.webhookProviders["forgejo"]; !hasForgejo {
+		s.webhookProviders["forgejo"] = forgejoWebhookProvider{server: s}
 	}
 
 	s.registerRoutes()

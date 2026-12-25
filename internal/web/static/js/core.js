@@ -62,6 +62,7 @@
     wsRetryMs: 1500,
     wsReconnectTimer: null,
     modalKind: null,
+    modalLoadSeq: 0,
     nowObserver: null,
     sessionLoadSeq: 0,
     flowLoadSeq: 0,
