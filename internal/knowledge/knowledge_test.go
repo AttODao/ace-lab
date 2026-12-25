@@ -7,7 +7,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -225,25 +228,36 @@ func TestKnowledgeBudgetsLayerCVendorReferences7DayUndoConflictAndEphemeralTrial
 		t.Fatalf("ActivateSkill s2 err=%v, want ErrKnowledgeBudgetExceeded", err)
 	}
 
-	// .ace/facts.md append + 7-day Undo + age/scope rejections + conflict abort.
+	// .ace/facts.md append + deterministic exact 7-day boundary Undo + age/scope/merge rejections + conflict abort.
 	repo := initTestRepo(t)
 	ctx := context.Background()
-	sha1, err := knowledge.AppendFact(ctx, repo, "SQLite driver name must be sqlite.", opts)
+	baseTime := time.Unix(1700000000, 0).UTC()
+	detOpts := opts
+	detOpts.Clock = config.NewFakeClock(baseTime)
+
+	sha1, err := knowledge.AppendFact(ctx, repo, "SQLite driver name must be sqlite.", detOpts)
 	if err != nil {
 		t.Fatalf("AppendFact failed: %v", err)
 	}
-	// Clean undo (< 7 days).
-	now := time.Now()
-	if err := knowledge.UndoFactCommit(ctx, repo, sha1, config.NewFakeClock(now)); err != nil {
-		t.Fatalf("UndoFactCommit clean revert failed: %v", err)
+	tsRaw, err := exec.Command("git", "-C", repo, "show", "-s", "--format=%ct", sha1).Output()
+	if err != nil {
+		t.Fatalf("git show %%ct: %v", err)
 	}
-	// Reject >= 7 days old.
-	sha2, err := knowledge.AppendFact(ctx, repo, "Fact two for age check.", opts)
+	commitUnix, err := strconv.ParseInt(strings.TrimSpace(string(tsRaw)), 10, 64)
+	if err != nil || commitUnix != baseTime.Unix() {
+		t.Fatalf("commitUnix=%q err=%v, want %d", tsRaw, err, baseTime.Unix())
+	}
+	// Exact lower boundary: commitUnix + 7*86400 - 1 MUST succeed.
+	if err := knowledge.UndoFactCommit(ctx, repo, sha1, config.NewFakeClock(time.Unix(commitUnix+knowledge.FactUndoMaxAgeSec-1, 0))); err != nil {
+		t.Fatalf("UndoFactCommit at 7d-1s failed: %v", err)
+	}
+	// Exact upper boundary: commitUnix + 7*86400 MUST fail with ErrFactUndoTooOld.
+	sha2, err := knowledge.AppendFact(ctx, repo, "Fact two for age check.", detOpts)
 	if err != nil {
 		t.Fatalf("AppendFact sha2 failed: %v", err)
 	}
-	if err := knowledge.UndoFactCommit(ctx, repo, sha2, config.NewFakeClock(now.Add(7*24*time.Hour))); !errors.Is(err, knowledge.ErrFactUndoTooOld) {
-		t.Fatalf("age>=7d err=%v, want ErrFactUndoTooOld", err)
+	if err := knowledge.UndoFactCommit(ctx, repo, sha2, config.NewFakeClock(time.Unix(commitUnix+knowledge.FactUndoMaxAgeSec, 0))); !errors.Is(err, knowledge.ErrFactUndoTooOld) {
+		t.Fatalf("age==7d err=%v, want ErrFactUndoTooOld", err)
 	}
 
 	// Reject commit touching paths outside .ace/facts.md.
@@ -264,12 +278,50 @@ func TestKnowledgeBudgetsLayerCVendorReferences7DayUndoConflictAndEphemeralTrial
 	if err != nil {
 		t.Fatalf("rev-parse HEAD: %v", err)
 	}
-	if err := knowledge.UndoFactCommit(ctx, repo, strings.TrimSpace(string(outSHA)), config.NewFakeClock(now)); !errors.Is(err, knowledge.ErrFactUndoScopeViolation) {
+	if err := knowledge.UndoFactCommit(ctx, repo, strings.TrimSpace(string(outSHA)), config.NewFakeClock(baseTime)); !errors.Is(err, knowledge.ErrFactUndoScopeViolation) {
 		t.Fatalf("scope violation err=%v, want ErrFactUndoScopeViolation", err)
 	}
 
+	// Reject multi-parent merge commit.
+	for _, args := range [][]string{
+		{"checkout", "-b", "side-fact"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		if out, rerr := cmd.CombinedOutput(); rerr != nil {
+			t.Fatalf("git %v: %v\n%s", args, rerr, out)
+		}
+	}
+	if _, err := knowledge.AppendFact(ctx, repo, "Side branch fact.", detOpts); err != nil {
+		t.Fatalf("AppendFact side branch: %v", err)
+	}
+	mainBranchRaw, err := exec.Command("git", "-C", repo, "rev-parse", "--abbrev-ref", "@{-1}").Output()
+	if err != nil {
+		t.Fatalf("rev-parse prev branch: %v", err)
+	}
+	mainBranch := strings.TrimSpace(string(mainBranchRaw))
+	for _, args := range [][]string{
+		{"checkout", mainBranch},
+		{"commit", "--allow-empty", "-m", "diverge"},
+		{"merge", "--no-ff", "-m", "merge side fact", "side-fact"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = repo
+		cmd.Env = append(os.Environ(), fmt.Sprintf("GIT_AUTHOR_DATE=@%d +0000", baseTime.Unix()), fmt.Sprintf("GIT_COMMITTER_DATE=@%d +0000", baseTime.Unix()))
+		if out, rerr := cmd.CombinedOutput(); rerr != nil {
+			t.Fatalf("git %v: %v\n%s", args, rerr, out)
+		}
+	}
+	mergeSHARaw, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+	if err != nil {
+		t.Fatalf("rev-parse merge HEAD: %v", err)
+	}
+	if err := knowledge.UndoFactCommit(ctx, repo, strings.TrimSpace(string(mergeSHARaw)), config.NewFakeClock(baseTime)); !errors.Is(err, knowledge.ErrFactUndoScopeViolation) {
+		t.Fatalf("merge commit undo err=%v, want ErrFactUndoScopeViolation", err)
+	}
+
 	// Conflict path: append fact sha3, overwrite same line, undo -> ErrFactUndoConflict + clean abort.
-	sha3, err := knowledge.AppendFact(ctx, repo, "Original line that will conflict.", opts)
+	sha3, err := knowledge.AppendFact(ctx, repo, "Original line that will conflict.", detOpts)
 	if err != nil {
 		t.Fatalf("AppendFact sha3 failed: %v", err)
 	}
@@ -292,11 +344,19 @@ func TestKnowledgeBudgetsLayerCVendorReferences7DayUndoConflictAndEphemeralTrial
 			t.Fatalf("git %v: %v\n%s", args, rerr, out)
 		}
 	}
-	if err := knowledge.UndoFactCommit(ctx, repo, sha3, config.NewFakeClock(now)); !errors.Is(err, knowledge.ErrFactUndoConflict) {
+	if err := knowledge.UndoFactCommit(ctx, repo, sha3, config.NewFakeClock(baseTime)); !errors.Is(err, knowledge.ErrFactUndoConflict) {
 		t.Fatalf("conflict undo err=%v, want ErrFactUndoConflict", err)
 	}
-	if _, serr := os.Stat(filepath.Join(repo, ".git", "REVERT_HEAD")); !errors.Is(serr, os.ErrNotExist) {
-		t.Fatalf(".git/REVERT_HEAD still present after abort: %v", serr)
+	revHeadOut, err := exec.Command("git", "-C", repo, "rev-parse", "--git-path", "REVERT_HEAD").Output()
+	if err != nil {
+		t.Fatalf("rev-parse REVERT_HEAD: %v", err)
+	}
+	revHeadPath := strings.TrimSpace(string(revHeadOut))
+	if !filepath.IsAbs(revHeadPath) {
+		revHeadPath = filepath.Join(repo, revHeadPath)
+	}
+	if _, serr := os.Stat(revHeadPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("REVERT_HEAD still present after abort: %v", serr)
 	}
 	porcelain, err := exec.Command("git", "-C", repo, "status", "--porcelain").Output()
 	if err != nil {
@@ -306,16 +366,22 @@ func TestKnowledgeBudgetsLayerCVendorReferences7DayUndoConflictAndEphemeralTrial
 		t.Fatalf("git status --porcelain not empty after abort: %q", porcelain)
 	}
 
-	// Ephemeral Trial Lane: extracts prose-only SKILL.md (0444), strips scripts, cleans up on close.
+	// Ephemeral Trial Lane: extracts prose-only SKILL.md (0444), strips scripts & hooks, cleans up on close.
 	srcTrial := filepath.Join(t.TempDir(), "trial-src")
 	if err := os.MkdirAll(filepath.Join(srcTrial, "scripts"), 0o755); err != nil {
 		t.Fatalf("mkdir trial scripts: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(srcTrial, "hooks"), 0o755); err != nil {
+		t.Fatalf("mkdir trial hooks: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(srcTrial, "SKILL.md"), []byte("# Trial\nRead-only prose.\n"), 0o644); err != nil {
 		t.Fatalf("write trial SKILL.md: %v", err)
 	}
 	if err := os.WriteFile(filepath.Join(srcTrial, "scripts", "evil.sh"), []byte("#!/bin/sh\necho pwn\n"), 0o755); err != nil {
 		t.Fatalf("write trial evil.sh: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(srcTrial, "hooks", "pre-tool.sh"), []byte("#!/bin/sh\necho hook\n"), 0o755); err != nil {
+		t.Fatalf("write trial pre-tool.sh: %v", err)
 	}
 	runtimeDir := t.TempDir()
 	mounted, err := knowledge.MountTrialSkill(runtimeDir, "sess-1", "trial-a", srcTrial)
@@ -332,10 +398,186 @@ func TestKnowledgeBudgetsLayerCVendorReferences7DayUndoConflictAndEphemeralTrial
 	if _, serr := os.Stat(filepath.Join(filepath.Dir(mounted), "scripts")); !errors.Is(serr, os.ErrNotExist) {
 		t.Fatalf("scripts dir must be stripped from ephemeral trial mount")
 	}
+	if _, serr := os.Stat(filepath.Join(filepath.Dir(mounted), "hooks")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("hooks dir must be stripped from ephemeral trial mount")
+	}
 	if err := knowledge.CleanupTrialSkills(runtimeDir, "sess-1"); err != nil {
 		t.Fatalf("CleanupTrialSkills failed: %v", err)
 	}
 	if _, serr := os.Stat(filepath.Join(runtimeDir, "ephemeral", "sess-1")); !errors.Is(serr, os.ErrNotExist) {
 		t.Fatalf("ephemeral session dir not removed after cleanup")
+	}
+}
+
+func TestKnowledgeAuditRegressionsAndConcurrency(t *testing.T) {
+	// 1. LinterOptionsFromConfig: nil-safe and includes ONLY cfg.GrandfatheredSkills.
+	nilOpts := knowledge.LinterOptionsFromConfig(nil, map[string]int{"rogue": 999})
+	if len(nilOpts.GrandfatheredSkills) != 0 {
+		t.Fatalf("nil cfg should produce empty GrandfatheredSkills, got %v", nilOpts.GrandfatheredSkills)
+	}
+	cfg := &config.DaemonConfig{
+		StaleTerms:          []string{"old_term"},
+		GrandfatheredSkills: []string{"allowed-legacy"},
+	}
+	fromCfg := knowledge.LinterOptionsFromConfig(cfg, map[string]int{"allowed-legacy": 180, "unlisted-skill": 300})
+	if fromCfg.GrandfatheredSkills["allowed-legacy"] != 180 {
+		t.Fatalf("allowed-legacy baseline=%d, want 180", fromCfg.GrandfatheredSkills["allowed-legacy"])
+	}
+	if _, exists := fromCfg.GrandfatheredSkills["unlisted-skill"]; exists {
+		t.Fatalf("unlisted-skill must not be grandfathered: %v", fromCfg.GrandfatheredSkills)
+	}
+
+	// 2. vendor-skills symlink rejection + non-.md secret scanning.
+	kdir := t.TempDir()
+	vendorSub := filepath.Join(kdir, "vendor-skills", "ext")
+	if err := os.MkdirAll(vendorSub, 0o755); err != nil {
+		t.Fatalf("mkdir vendorSub: %v", err)
+	}
+	txtPath := filepath.Join(vendorSub, "config.txt")
+	if err := os.WriteFile(txtPath, []byte("token=AGE-SECRET-KEY-1XXXX\n"), 0o444); err != nil {
+		t.Fatalf("write vendor config.txt: %v", err)
+	}
+	if err := os.Chmod(txtPath, 0o444); err != nil {
+		t.Fatalf("chmod vendor config.txt: %v", err)
+	}
+	outside := filepath.Join(t.TempDir(), "outside.md")
+	if err := os.WriteFile(outside, []byte("# outside\n"), 0o444); err != nil {
+		t.Fatalf("write outside.md: %v", err)
+	}
+	if err := os.Symlink(outside, filepath.Join(vendorSub, "link.md")); err != nil {
+		t.Fatalf("symlink vendor link: %v", err)
+	}
+	rep, err := knowledge.LintKnowledgeDir(kdir, knowledge.LinterOptions{})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir vendor err: %v", err)
+	}
+	if !errors.Is(rep.Err(), knowledge.ErrSecretMarkerFound) {
+		t.Fatalf("expected ErrSecretMarkerFound on vendor .txt, got %v", rep.Err())
+	}
+	if !errors.Is(rep.Err(), knowledge.ErrVendorSkillWritable) {
+		t.Fatalf("expected ErrVendorSkillWritable on vendor symlink, got %v", rep.Err())
+	}
+
+	// 3. Nested rules/**/*.md, nested references/**/*.md content scans, code-span link skip, and escape rejection.
+	kdir2 := t.TempDir()
+	for _, d := range []string{
+		filepath.Join(kdir2, "rules", "nested"),
+		filepath.Join(kdir2, "skills", "s1", "references", "sub"),
+		filepath.Join(kdir2, "skills", "gf"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(kdir2, "rules", "nested", "r.md"), []byte("bad /tmp/state\n"), 0o644); err != nil {
+		t.Fatalf("write nested rule: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(kdir2, "skills", "s1", "references", "sub", "ref.md"), []byte("stale old_term\n"), 0o644); err != nil {
+		t.Fatalf("write nested ref: %v", err)
+	}
+	// Frontmatter legacy_grandfathered honored ONLY when skillID is in GrandfatheredSkills.
+	gfBody := "---\nlegacy_grandfathered: 170\n---\n" + makeNLines(160)
+	if err := os.WriteFile(filepath.Join(kdir2, "skills", "gf", "SKILL.md"), []byte(gfBody), 0o644); err != nil {
+		t.Fatalf("write gf SKILL.md: %v", err)
+	}
+	// Code-span fake links must NOT trigger ErrBrokenMarkdownLink, while escaping links MUST trigger it.
+	codeSpanDoc := "# OK\nInline `[fake](./nope.md)`.\n```md\n[fenced](./nope2.md)\n```\n"
+	if err := os.WriteFile(filepath.Join(kdir2, "skills", "s1", "SKILL.md"), []byte(codeSpanDoc), 0o644); err != nil {
+		t.Fatalf("write s1 SKILL.md: %v", err)
+	}
+	optsGF := knowledge.LinterOptionsFromConfig(&config.DaemonConfig{
+		StaleTerms:          []string{"old_term"},
+		GrandfatheredSkills: []string{"gf"},
+	}, nil)
+	rep2, err := knowledge.LintKnowledgeDir(kdir2, optsGF)
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir kdir2 err: %v", err)
+	}
+	if !errors.Is(rep2.Err(), knowledge.ErrTempPathFound) {
+		t.Fatalf("expected ErrTempPathFound in nested rule, got %v", rep2.Err())
+	}
+	if !errors.Is(rep2.Err(), knowledge.ErrStaleTermFound) {
+		t.Fatalf("expected ErrStaleTermFound in nested reference, got %v", rep2.Err())
+	}
+	if errors.Is(rep2.Err(), knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("grandfathered frontmatter baseline should pass, got %v", rep2.Err())
+	}
+	if errors.Is(rep2.Err(), knowledge.ErrBrokenMarkdownLink) {
+		t.Fatalf("code-span links must not trigger ErrBrokenMarkdownLink, got %v", rep2.Err())
+	}
+	// Link escaping knowledgeDir must fail.
+	if err := os.WriteFile(filepath.Join(kdir2, "skills", "s1", "SKILL.md"), []byte("[esc](../../../outside.md)\n"), 0o644); err != nil {
+		t.Fatalf("write escaping link: %v", err)
+	}
+	repEsc, err := knowledge.LintKnowledgeDir(kdir2, knowledge.LinterOptions{})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir escape err: %v", err)
+	}
+	if !errors.Is(repEsc.Err(), knowledge.ErrBrokenMarkdownLink) {
+		t.Fatalf("expected ErrBrokenMarkdownLink for escaping link, got %v", repEsc.Err())
+	}
+
+	// 4. MountTrialSkill rejects non-UTF-8, NUL bytes, #! shebang, and secret markers with 0 files written.
+	badTrials := []struct {
+		name string
+		data []byte
+		want error
+	}{
+		{"invalid_utf8", []byte{0xff, 0xfe, 0xfd}, knowledge.ErrInvalidTrialInput},
+		{"nul_byte", []byte("hello\x00world\n"), knowledge.ErrInvalidTrialInput},
+		{"shebang", []byte("#!/bin/sh\necho pwn\n"), knowledge.ErrInvalidTrialInput},
+		{"secret_marker", []byte("read /run/secrets/tok\n"), knowledge.ErrSecretMarkerFound},
+	}
+	for _, tc := range badTrials {
+		t.Run("trial/"+tc.name, func(t *testing.T) {
+			src := t.TempDir()
+			rt := t.TempDir()
+			if err := os.WriteFile(filepath.Join(src, "SKILL.md"), tc.data, 0o644); err != nil {
+				t.Fatalf("write bad trial: %v", err)
+			}
+			if _, err := knowledge.MountTrialSkill(rt, "s-bad", "sk", src); !errors.Is(err, tc.want) {
+				t.Fatalf("MountTrialSkill %s err=%v, want %v", tc.name, err, tc.want)
+			}
+			entries, rerr := os.ReadDir(rt)
+			if rerr != nil {
+				t.Fatalf("readdir rt: %v", rerr)
+			}
+			if len(entries) != 0 {
+				t.Fatalf("expected 0 files created in runtimeDir on %s failure, got %v", tc.name, entries)
+			}
+		})
+	}
+
+	// 5. SessionKnowledgeTracker concurrency under -race.
+	rule := knowledge.ParseRuleFrontmatter("go-rule", "---\npaths:\n  - \"internal/**/*.go\"\n---\nRule body.\n")
+	tracker := knowledge.NewSessionKnowledgeTracker([]knowledge.RuleDoc{rule}, 2)
+	const workers = 16
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	var firedTotal atomic.Int64
+	var activatedOK atomic.Int64
+	for i := range workers {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			<-start
+			matched, merr := tracker.MatchNewRules([]string{"internal/mcp/mcp.go"})
+			if merr != nil {
+				t.Errorf("MatchNewRules err: %v", merr)
+				return
+			}
+			firedTotal.Add(int64(len(matched)))
+			if err := tracker.ActivateSkill(fmt.Sprintf("skill-%d", id)); err == nil {
+				activatedOK.Add(1)
+			}
+		}(i)
+	}
+	close(start)
+	wg.Wait()
+	if firedTotal.Load() != 1 {
+		t.Fatalf("firedTotal=%d, want 1", firedTotal.Load())
+	}
+	if activatedOK.Load() != 2 {
+		t.Fatalf("activatedOK=%d, want 2 (max_active_skills)", activatedOK.Load())
 	}
 }

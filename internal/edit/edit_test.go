@@ -236,6 +236,87 @@ func TestFuzzy4StageAllStagesSuccessAmbiguityAndRejections(t *testing.T) {
 	assertNoTmpFiles(t, dir)
 }
 
+func makeCanonicalWorktreeAuth(t *testing.T, wt string, deniedErr error) edit.PathAuthorizer {
+	t.Helper()
+	canonWT, err := filepath.EvalSymlinks(wt)
+	if err != nil {
+		t.Fatalf("eval worktree %s: %v", wt, err)
+	}
+	resolve := func(raw string) (string, error) {
+		if raw == "" || strings.ContainsRune(raw, 0) {
+			return "", deniedErr
+		}
+		start := raw
+		if !filepath.IsAbs(start) {
+			start = canonWT + string(filepath.Separator) + start
+		}
+		pending := strings.Split(filepath.ToSlash(start), "/")
+		cur := string(filepath.Separator)
+		hops := 0
+		for len(pending) > 0 {
+			seg := pending[0]
+			pending = pending[1:]
+			if seg == "" || seg == "." {
+				continue
+			}
+			if seg == ".." {
+				cur = filepath.Dir(cur)
+				continue
+			}
+			next := filepath.Join(cur, seg)
+			eval, eerr := filepath.EvalSymlinks(next)
+			if eerr == nil {
+				cur = eval
+				continue
+			}
+			if !os.IsNotExist(eerr) {
+				return "", deniedErr
+			}
+			info, lerr := os.Lstat(next)
+			if os.IsNotExist(lerr) {
+				cur = next
+				continue
+			}
+			if lerr != nil {
+				return "", deniedErr
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				hops++
+				if hops > 40 {
+					return "", deniedErr
+				}
+				target, rerr := os.Readlink(next)
+				if rerr != nil {
+					return "", deniedErr
+				}
+				if filepath.IsAbs(target) {
+					cur = string(filepath.Separator)
+				}
+				tSegs := strings.Split(filepath.ToSlash(target), "/")
+				pending = append(append(make([]string, 0, len(tSegs)+len(pending)), tSegs...), pending...)
+				continue
+			}
+			cur = next
+		}
+		return filepath.Clean(cur), nil
+	}
+	return func(p string) error {
+		resolved, rerr := resolve(p)
+		if rerr != nil {
+			return rerr
+		}
+		rel, err := filepath.Rel(canonWT, resolved)
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return deniedErr
+		}
+		slash := filepath.ToSlash(rel)
+		if slash == ".git/config" || slash == ".git/hooks" || strings.HasPrefix(slash, ".git/hooks/") {
+			return deniedErr
+		}
+		return nil
+	}
+}
+
 func TestV4APatchMultiFileAtomicityAndPathEscape(t *testing.T) {
 	dir := t.TempDir()
 	wt := filepath.Join(dir, "wt")
@@ -352,14 +433,9 @@ func TestV4APatchMultiFileAtomicityAndPathEscape(t *testing.T) {
 	}
 	assertNoTmpFiles(t, wt)
 
-	// Path traversal, absolute path, symlink escape, and .git/hooks denial via PathAuthorizer.
+	// Path traversal, absolute path, symlink escape, and .git/hooks denial via real canonicalizing PathAuthorizer.
 	authErr := errors.New("denied by authorizer")
-	auth := func(p string) error {
-		if strings.Contains(p, "..") || filepath.IsAbs(p) || strings.Contains(p, "symlink_to_secret") || strings.Contains(p, ".git/hooks") {
-			return authErr
-		}
-		return nil
-	}
+	auth := makeCanonicalWorktreeAuth(t, wt, authErr)
 	escapePatches := []string{
 		"*** Begin Patch\n*** Update File: ../../escape.txt\n@@\n-a\n+b\n*** End Patch",
 		"*** Begin Patch\n*** Add File: /tmp/pwn\n+x\n*** End Patch",
@@ -371,11 +447,42 @@ func TestV4APatchMultiFileAtomicityAndPathEscape(t *testing.T) {
 			t.Fatalf("escape[%d] err=%v, want authErr", i, err)
 		}
 	}
+	// Even with auth == nil, resolveWorktreeTarget must reject symlink_to_secret/key.
+	if _, err := edit.ApplyV4APatch(wt, escapePatches[2], 50, nil); !errors.Is(err, edit.ErrInvalidEdit) {
+		t.Fatalf("nil auth symlink escape err=%v, want ErrInvalidEdit", err)
+	}
 	if got, err := os.ReadFile(filepath.Join(secretDir, "key")); err != nil || string(got) != "SECRET" {
 		t.Fatalf("secret file mutated: (%q, %v)", got, err)
 	}
 	if _, err := os.Stat(filepath.Join(wt, ".git", "hooks", "pre-commit")); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf(".git/hooks/pre-commit should not exist")
+	}
+
+	// P2-2: conflicting file-vs-directory ancestor path prefixes rejected before Phase 2.
+	conflictPatches := []string{
+		"*** Begin Patch\n*** Add File: conflict\n+a\n*** Add File: conflict/child.txt\n+b\n*** End Patch",
+		"*** Begin Patch\n*** Add File: conflict/child.txt\n+b\n*** Add File: conflict\n+a\n*** End Patch",
+	}
+	for i, cp := range conflictPatches {
+		if _, err := edit.ApplyV4APatch(wt, cp, 50, nil); !errors.Is(err, edit.ErrInvalidEdit) {
+			t.Fatalf("conflict[%d] err=%v, want ErrInvalidEdit", i, err)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(wt, "conflict")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("conflict path created on rejected patch")
+	}
+
+	// P2-3: ParseV4APatch trims blank lines around Begin/End Patch and accepts empty "" context lines in @@ hunks.
+	blankTarget := filepath.Join(wt, "pkg", "blank.txt")
+	if err := os.WriteFile(blankTarget, []byte("top\n\nold\n"), 0o644); err != nil {
+		t.Fatalf("write blank.txt: %v", err)
+	}
+	blankCtxPatch := "\n\n*** Begin Patch\n*** Update File: pkg/blank.txt\n@@\n top\n\n-old\n+new\n*** End Patch\n\n"
+	if _, err := edit.ApplyV4APatch(wt, blankCtxPatch, 50, nil); err != nil {
+		t.Fatalf("blankCtxPatch failed: %v", err)
+	}
+	if got, err := os.ReadFile(blankTarget); err != nil || string(got) != "top\n\nnew\n" {
+		t.Fatalf("blank.txt got (%q, %v), want %q", got, err, "top\n\nnew\n")
 	}
 	assertNoTmpFiles(t, wt)
 }
@@ -505,6 +612,28 @@ func TestEditLineEndingsTrailingNewlineUnicodeAndPermissions(t *testing.T) {
 	}
 	if _, err := edit.ApplyV4APatch(emptyDir, "*** Begin Patch\n*** Delete File: empty.txt\n*** End Patch", 50, nil); err != nil {
 		t.Fatalf("delete empty file via v4a failed: %v", err)
+	}
+
+	// Trailing-blank-line fidelity on non-trailing-newline vs trailing-newline files.
+	noNL := "alpha\nbeta"
+	betaRef := "2:" + edit.Hash4("beta")
+	for _, repl := range []string{"\n", "BETA\n\n"} {
+		if _, err := edit.ApplyHashline(noNL, betaRef, betaRef, repl, 50); !errors.Is(err, edit.ErrInvalidEdit) {
+			t.Fatalf("hashline no-NL final blank repl=%q err=%v, want ErrInvalidEdit", repl, err)
+		}
+		if _, _, err := edit.ApplyFuzzy4Stage(noNL, "beta", repl, 50); !errors.Is(err, edit.ErrInvalidEdit) {
+			t.Fatalf("fuzzy no-NL final blank repl=%q err=%v, want ErrInvalidEdit", repl, err)
+		}
+	}
+	alphaRef := "1:" + edit.Hash4("alpha")
+	gotMidBlank, err := edit.ApplyHashline(noNL, alphaRef, alphaRef, "\n", 50)
+	if err != nil || gotMidBlank != "\nbeta" {
+		t.Fatalf("hashline no-NL non-final blank got (%q, %v), want %q", gotMidBlank, err, "\nbeta")
+	}
+	withNL := "alpha\nbeta\n"
+	gotTrailBlank, err := edit.ApplyHashline(withNL, betaRef, betaRef, "BETA\n\n", 50)
+	if err != nil || gotTrailBlank != "alpha\nBETA\n\n" {
+		t.Fatalf("hashline with-NL final blank got (%q, %v), want %q", gotTrailBlank, err, "alpha\nBETA\n\n")
 	}
 }
 

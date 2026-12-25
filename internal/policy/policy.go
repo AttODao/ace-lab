@@ -51,6 +51,7 @@ type ShellToken struct {
 	Value        string
 	Quoted       bool
 	SingleQuoted bool
+	JoinedPrev   bool
 }
 
 type lexState uint8
@@ -83,6 +84,8 @@ func LexShell(cmd string) ([]ShellToken, error) {
 	hasWord := false
 	wordQuoted := false
 	wordSingleOnly := true
+	wordJoinedPrev := false
+	atWordBoundary := true
 	state := stateNormal
 
 	flushWord := func() {
@@ -92,12 +95,31 @@ func LexShell(cmd string) ([]ShellToken, error) {
 				Value:        cur.String(),
 				Quoted:       wordQuoted,
 				SingleQuoted: wordQuoted && wordSingleOnly,
+				JoinedPrev:   wordJoinedPrev,
 			})
 			cur.Reset()
 			hasWord = false
 			wordQuoted = false
 			wordSingleOnly = true
+			wordJoinedPrev = false
 		}
+	}
+	beginWord := func() {
+		if !hasWord {
+			wordJoinedPrev = !atWordBoundary
+			hasWord = true
+			atWordBoundary = false
+		}
+	}
+	emitExpansion := func(val string, quoted bool) {
+		flushWord()
+		tokens = append(tokens, ShellToken{
+			Kind:       TokExpansion,
+			Value:      val,
+			Quoted:     quoted,
+			JoinedPrev: !atWordBoundary,
+		})
+		atWordBoundary = false
 	}
 
 	for i := 0; i < len(cmd); i++ {
@@ -117,62 +139,60 @@ func LexShell(cmd string) ([]ShellToken, error) {
 			case '\\':
 				state = stateDoubleQuoteEscape
 			case '`':
-				flushWord()
-				tokens = append(tokens, ShellToken{Kind: TokExpansion, Value: "`", Quoted: true})
+				emitExpansion("`", true)
 			case '$':
-				tok, adv, isExp := scanDollarExpansion(cmd, i)
+				tok, adv, isExp := scanDollarExpansion(cmd, i, true)
 				if isExp {
-					flushWord()
-					tokens = append(tokens, ShellToken{Kind: TokExpansion, Value: tok, Quoted: true})
+					emitExpansion(tok, true)
 					i += adv - 1
 				} else {
+					beginWord()
 					cur.WriteByte(b)
-					hasWord = true
 				}
 			case '<':
 				if i+1 < len(cmd) && cmd[i+1] == '(' {
-					flushWord()
-					tokens = append(tokens, ShellToken{Kind: TokExpansion, Value: "<(", Quoted: true})
+					emitExpansion("<(", true)
 					i++
 				} else {
+					beginWord()
 					cur.WriteByte(b)
-					hasWord = true
 				}
 			case '>':
 				if i+1 < len(cmd) && cmd[i+1] == '(' {
-					flushWord()
-					tokens = append(tokens, ShellToken{Kind: TokExpansion, Value: ">(", Quoted: true})
+					emitExpansion(">(", true)
 					i++
 				} else {
+					beginWord()
 					cur.WriteByte(b)
-					hasWord = true
 				}
 			default:
+				beginWord()
 				cur.WriteByte(b)
-				hasWord = true
 			}
 		case stateEscape:
+			beginWord()
 			cur.WriteByte(b)
-			hasWord = true
 			wordSingleOnly = false
 			state = stateNormal
 		case stateDoubleQuoteEscape:
+			beginWord()
 			cur.WriteByte(b)
-			hasWord = true
 			state = stateDoubleQuote
 		case stateNormal:
 			switch b {
 			case ' ', '\t':
 				flushWord()
+				atWordBoundary = true
 			case '\n':
 				flushWord()
 				tokens = append(tokens, ShellToken{Kind: TokOperator, Value: "\n"})
+				atWordBoundary = true
 			case '\'':
-				hasWord = true
+				beginWord()
 				wordQuoted = true
 				state = stateSingleQuote
 			case '"':
-				hasWord = true
+				beginWord()
 				wordQuoted = true
 				wordSingleOnly = false
 				state = stateDoubleQuote
@@ -181,6 +201,7 @@ func LexShell(cmd string) ([]ShellToken, error) {
 			case ';':
 				flushWord()
 				tokens = append(tokens, ShellToken{Kind: TokOperator, Value: ";"})
+				atWordBoundary = true
 			case '&':
 				flushWord()
 				if i+1 < len(cmd) && cmd[i+1] == '&' {
@@ -189,6 +210,7 @@ func LexShell(cmd string) ([]ShellToken, error) {
 				} else {
 					tokens = append(tokens, ShellToken{Kind: TokOperator, Value: "&"})
 				}
+				atWordBoundary = true
 			case '|':
 				flushWord()
 				if i+1 < len(cmd) && cmd[i+1] == '|' {
@@ -197,54 +219,69 @@ func LexShell(cmd string) ([]ShellToken, error) {
 				} else {
 					tokens = append(tokens, ShellToken{Kind: TokOperator, Value: "|"})
 				}
+				atWordBoundary = true
 			case '<':
 				flushWord()
 				if i+1 < len(cmd) && cmd[i+1] == '(' {
-					tokens = append(tokens, ShellToken{Kind: TokExpansion, Value: "<("})
+					emitExpansion("<(", false)
 					i++
 				} else if i+2 < len(cmd) && cmd[i+1] == '<' && cmd[i+2] == '<' {
 					tokens = append(tokens, ShellToken{Kind: TokOperator, Value: "<<<"})
 					i += 2
+					atWordBoundary = true
 				} else if i+1 < len(cmd) && cmd[i+1] == '<' {
 					tokens = append(tokens, ShellToken{Kind: TokOperator, Value: "<<"})
 					i++
+					atWordBoundary = true
 				} else {
 					tokens = append(tokens, ShellToken{Kind: TokOperator, Value: "<"})
+					atWordBoundary = true
 				}
 			case '>':
 				flushWord()
 				if i+1 < len(cmd) && cmd[i+1] == '(' {
-					tokens = append(tokens, ShellToken{Kind: TokExpansion, Value: ">("})
+					emitExpansion(">(", false)
 					i++
 				} else if i+1 < len(cmd) && cmd[i+1] == '>' {
 					tokens = append(tokens, ShellToken{Kind: TokOperator, Value: ">>"})
 					i++
+					atWordBoundary = true
 				} else {
 					tokens = append(tokens, ShellToken{Kind: TokOperator, Value: ">"})
+					atWordBoundary = true
 				}
 			case '(':
 				flushWord()
 				tokens = append(tokens, ShellToken{Kind: TokSubshell, Value: "("})
+				atWordBoundary = true
 			case ')':
 				flushWord()
 				tokens = append(tokens, ShellToken{Kind: TokSubshell, Value: ")"})
+				atWordBoundary = true
 			case '`':
-				flushWord()
-				tokens = append(tokens, ShellToken{Kind: TokExpansion, Value: "`"})
+				emitExpansion("`", false)
 			case '$':
-				tok, adv, isExp := scanDollarExpansion(cmd, i)
-				if isExp {
-					flushWord()
-					tokens = append(tokens, ShellToken{Kind: TokExpansion, Value: tok})
+				if i+1 < len(cmd) && cmd[i+1] == '\'' {
+					tok, adv, aerr := scanANSICQuote(cmd, i)
+					if aerr != nil {
+						return nil, aerr
+					}
+					emitExpansion(tok, false)
 					i += adv - 1
 				} else {
-					cur.WriteByte(b)
-					hasWord = true
-					wordSingleOnly = false
+					tok, adv, isExp := scanDollarExpansion(cmd, i, false)
+					if isExp {
+						emitExpansion(tok, false)
+						i += adv - 1
+					} else {
+						beginWord()
+						cur.WriteByte(b)
+						wordSingleOnly = false
+					}
 				}
 			default:
+				beginWord()
 				cur.WriteByte(b)
-				hasWord = true
 				wordSingleOnly = false
 			}
 		}
@@ -262,7 +299,23 @@ func LexShell(cmd string) ([]ShellToken, error) {
 	return tokens, nil
 }
 
-func scanDollarExpansion(s string, i int) (tok string, advance int, ok bool) {
+func scanANSICQuote(s string, i int) (tok string, advance int, err error) {
+	for j := i + 2; j < len(s); j++ {
+		if s[j] == '\\' {
+			if j+1 >= len(s) {
+				return "", 0, fmt.Errorf("%w: unclosed ANSI-C quote", ErrPolicyDenied)
+			}
+			j++
+			continue
+		}
+		if s[j] == '\'' {
+			return s[i : j+1], j + 1 - i, nil
+		}
+	}
+	return "", 0, fmt.Errorf("%w: unclosed ANSI-C quote", ErrPolicyDenied)
+}
+
+func scanDollarExpansion(s string, i int, inDoubleQuote bool) (tok string, advance int, ok bool) {
 	if i+1 >= len(s) {
 		return "", 0, false
 	}
@@ -272,10 +325,14 @@ func scanDollarExpansion(s string, i int) (tok string, advance int, ok bool) {
 		return "$(", 2, true
 	case '{':
 		return "${", 2, true
-	case '\'':
-		return "$'", 2, true
 	case '"':
-		return `$"`, 2, true
+		if inDoubleQuote {
+			return "", 0, false
+		}
+		// Emit "$" with advance=1 so the following '"' enters stateDoubleQuote cleanly.
+		return "$", 1, true
+	case '\'':
+		return "", 0, false
 	}
 	if isVarStart(next) {
 		return s[i : i+2], 2, true
@@ -588,6 +645,41 @@ func (b *Broker) isDaemonProtectedDir(canonPath string, includeKnowledge bool) (
 	return false, ""
 }
 
+func (b *Broker) isAllowedReadRoot(sessionCtx SessionContext, canonPath string) bool {
+	if sessionCtx.WorktreePath != "" {
+		if canonWT, err := b.ResolveCanonicalPath("", sessionCtx.WorktreePath); err == nil && isWithinDir(canonPath, canonWT) {
+			return true
+		}
+	}
+	for _, lp := range sessionCtx.LinkedProjectPaths {
+		if lp == "" {
+			continue
+		}
+		if canonLP, err := b.ResolveCanonicalPath("", lp); err == nil && isWithinDir(canonPath, canonLP) {
+			return true
+		}
+	}
+	for _, sp := range b.cfg.Approvals.ReadOnlyStorePaths {
+		if sp == "" {
+			continue
+		}
+		if canonSP, err := b.ResolveCanonicalPath("", sp); err == nil && isWithinDir(canonPath, canonSP) {
+			return true
+		}
+	}
+	if b.cfg.KnowledgeDir != "" {
+		if canonK, err := b.ResolveCanonicalPath("", b.cfg.KnowledgeDir); err == nil && isWithinDir(canonPath, canonK) {
+			return true
+		}
+	}
+	if b.cfg.VendorSkillsDir != "" {
+		if canonV, err := b.ResolveCanonicalPath("", b.cfg.VendorSkillsDir); err == nil && isWithinDir(canonPath, canonV) {
+			return true
+		}
+	}
+	return false
+}
+
 // CheckPathAccess authorizes reading or writing rawPath under sessionCtx invariants.
 func (b *Broker) CheckPathAccess(sessionCtx SessionContext, rawPath string, access AccessKind) error {
 	canonPath, err := b.ResolveCanonicalPath(sessionCtx.WorktreePath, rawPath)
@@ -602,22 +694,21 @@ func (b *Broker) CheckPathAccess(sessionCtx SessionContext, rawPath string, acce
 	if protected, label := b.isDaemonProtectedDir(canonPath, access == AccessWrite); protected {
 		return fmt.Errorf("%w: path %q is inside protected %s", ErrPolicyDenied, canonPath, label)
 	}
+	if isGitSensitivePath(canonPath) {
+		return fmt.Errorf("%w: access to git config/hooks path %q forbidden", ErrPolicyDenied, canonPath)
+	}
 
 	if access == AccessRead {
-		if sessionCtx.PrimaryProjectID == nil || *sessionCtx.PrimaryProjectID == "" {
-			canonScratch, serr := b.ResolveCanonicalPath("", sessionCtx.WorktreePath)
-			if serr != nil {
-				return serr
+		if !b.isAllowedReadRoot(sessionCtx, canonPath) {
+			if sessionCtx.PrimaryProjectID == nil || *sessionCtx.PrimaryProjectID == "" {
+				return fmt.Errorf("%w: %w: read path %q outside allowed scratch/read roots", ErrPolicyDenied, ErrOutsideScratchBoundary, canonPath)
 			}
-			scratchRoot := filepath.Dir(canonScratch)
-			if isWithinDir(canonPath, scratchRoot) && !isWithinDir(canonPath, canonScratch) {
-				return fmt.Errorf("%w: %w: read of sibling scratch path %q denied", ErrPolicyDenied, ErrOutsideScratchBoundary, canonPath)
-			}
+			return fmt.Errorf("%w: read path %q outside allowed read roots", ErrPolicyDenied, canonPath)
 		}
 		return nil
 	}
 
-	// Write checks: mode, 3-strike hard lock, replan gate, readonly stores, git sensitive files, boundaries.
+	// Write checks: mode, 3-strike hard lock, replan gate, readonly stores, boundaries.
 	if sessionCtx.Mode == "ask_plan" || sessionCtx.EditStrategyMode == "read_only" {
 		return fmt.Errorf("%w: %w: mode=%q edit_strategy=%q", ErrPolicyDenied, ErrReadOnlyMode, sessionCtx.Mode, sessionCtx.EditStrategyMode)
 	}
@@ -632,9 +723,6 @@ func (b *Broker) CheckPathAccess(sessionCtx SessionContext, rawPath string, acce
 		if serr == nil && isWithinDir(canonPath, canonStore) {
 			return fmt.Errorf("%w: path %q is inside readonly store %q", ErrPolicyDenied, canonPath, storePath)
 		}
-	}
-	if isGitSensitivePath(canonPath) {
-		return fmt.Errorf("%w: write to git config/hooks path %q forbidden", ErrPolicyDenied, canonPath)
 	}
 
 	canonWT, werr := b.ResolveCanonicalPath("", sessionCtx.WorktreePath)
@@ -717,43 +805,79 @@ var findDeniedFlags = map[string]bool{
 	"-fprintf": true,
 }
 
-// hasForbiddenRawProbeBytes enforces that raw bytes outside single quotes '...' contain zero
-// metacharacters or backslash-escaped quotes/metacharacters, eliminating parser differentials.
+// hasForbiddenRawProbeBytes enforces that raw bytes outside single quotes '...' (including inside
+// double quotes "...", without mis-parsing apostrophes inside double quotes) contain zero
+// metacharacters, expansion sequences, or backslash-escaped quotes/metacharacters.
 func hasForbiddenRawProbeBytes(cmd string) error {
-	inSQ := false
+	state := stateNormal
 	for i := 0; i < len(cmd); i++ {
 		c := cmd[i]
-		if inSQ {
+		switch state {
+		case stateSingleQuote:
 			if c == '\'' {
-				inSQ = false
+				state = stateNormal
 			}
 			continue
-		}
-		switch c {
-		case '\'':
-			inSQ = true
-		case 0, '\r', '\n', ';', '|', '&', '>', '<', '`', '(', ')':
-			return fmt.Errorf("%w: forbidden character %q outside single quotes", ErrPolicyDenied, c)
-		case '$':
-			if i+1 < len(cmd) && (cmd[i+1] == '(' || cmd[i+1] == '{' || cmd[i+1] == '\'') {
-				return fmt.Errorf("%w: forbidden expansion sequence outside single quotes", ErrPolicyDenied)
+		case stateDoubleQuote:
+			switch c {
+			case '"':
+				state = stateNormal
+			case 0, '\r', '\n', ';', '|', '&', '>', '<', '`', '(', ')':
+				return fmt.Errorf("%w: forbidden character %q inside double quotes", ErrPolicyDenied, c)
+			case '$':
+				if i+1 < len(cmd) && isForbiddenProbeDollarNext(cmd[i+1]) {
+					return fmt.Errorf("%w: forbidden expansion sequence inside double quotes", ErrPolicyDenied)
+				}
+			case '\\':
+				if i+1 >= len(cmd) {
+					return fmt.Errorf("%w: trailing backslash", ErrPolicyDenied)
+				}
+				next := cmd[i+1]
+				if isEscapedMeta(next) {
+					return fmt.Errorf("%w: escaped metacharacter inside double quotes forbidden", ErrPolicyDenied)
+				}
+				i++
 			}
-		case '\\':
-			if i+1 >= len(cmd) {
-				return fmt.Errorf("%w: trailing backslash", ErrPolicyDenied)
+		case stateNormal:
+			switch c {
+			case '\'':
+				state = stateSingleQuote
+			case '"':
+				state = stateDoubleQuote
+			case 0, '\r', '\n', ';', '|', '&', '>', '<', '`', '(', ')':
+				return fmt.Errorf("%w: forbidden character %q outside single quotes", ErrPolicyDenied, c)
+			case '$':
+				if i+1 < len(cmd) && isForbiddenProbeDollarNext(cmd[i+1]) {
+					return fmt.Errorf("%w: forbidden expansion sequence outside single quotes", ErrPolicyDenied)
+				}
+			case '\\':
+				if i+1 >= len(cmd) {
+					return fmt.Errorf("%w: trailing backslash", ErrPolicyDenied)
+				}
+				next := cmd[i+1]
+				if isEscapedMeta(next) {
+					return fmt.Errorf("%w: escaped metacharacter outside single quotes forbidden", ErrPolicyDenied)
+				}
+				i++
 			}
-			next := cmd[i+1]
-			if next == '\'' || next == '"' || next == ';' || next == '|' || next == '&' ||
-				next == '>' || next == '<' || next == '`' || next == '(' || next == ')' || next == '$' {
-				return fmt.Errorf("%w: escaped metacharacter outside single quotes forbidden", ErrPolicyDenied)
-			}
-			i++
 		}
 	}
-	if inSQ {
+	if state == stateSingleQuote {
 		return fmt.Errorf("%w: unclosed single quote", ErrPolicyDenied)
 	}
+	if state == stateDoubleQuote {
+		return fmt.Errorf("%w: unclosed double quote", ErrPolicyDenied)
+	}
 	return nil
+}
+
+func isForbiddenProbeDollarNext(next byte) bool {
+	return next == '\'' || next == '"' || next == '(' || next == '{' || isVarStart(next)
+}
+
+func isEscapedMeta(next byte) bool {
+	return next == '\'' || next == '"' || next == ';' || next == '|' || next == '&' ||
+		next == '>' || next == '<' || next == '`' || next == '(' || next == ')' || next == '$'
 }
 
 func isEnvAssignment(word string) bool {
@@ -835,7 +959,7 @@ func (b *Broker) ValidateReadOnlyProbe(sessionCtx SessionContext, cmd string) ([
 		return nil, err
 	}
 
-	// Step D: full argument, --flag=VALUE, and bare-filename canonical path checks.
+	// Step D: full argument, --flag=VALUE, attached short-flag, and bare-filename read-boundary checks.
 	for _, arg := range argv[1:] {
 		candidates := []string{arg}
 		if strings.HasPrefix(arg, "-") {
@@ -843,6 +967,23 @@ func (b *Broker) ValidateReadOnlyProbe(sessionCtx SessionContext, cmd string) ([
 				candidates = append(candidates, val)
 				if strings.HasPrefix(val, "@") && len(val) > 1 {
 					candidates = append(candidates, val[1:])
+				}
+			}
+		}
+		if strings.HasPrefix(arg, "-") && !strings.HasPrefix(arg, "--") && len(arg) > 2 {
+			attached := arg[2:]
+			candidates = append(candidates, attached)
+			if strings.HasPrefix(attached, "@") && len(attached) > 1 {
+				candidates = append(candidates, attached[1:])
+			}
+			for k := 2; k < len(arg); k++ {
+				if arg[k] == '/' || arg[k] == '~' || arg[k] == '@' {
+					sub := arg[k:]
+					candidates = append(candidates, sub)
+					if arg[k] == '@' && len(sub) > 1 {
+						candidates = append(candidates, sub[1:])
+					}
+					break
 				}
 			}
 		} else if strings.HasPrefix(arg, "@") && len(arg) > 1 {
@@ -855,20 +996,8 @@ func (b *Broker) ValidateReadOnlyProbe(sessionCtx SessionContext, cmd string) ([
 			if bin == "curl" && (strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://")) {
 				continue
 			}
-			canon, cerr := b.ResolveCanonicalPath(sessionCtx.WorktreePath, cand)
-			if cerr != nil {
-				return nil, cerr
-			}
-			if denied, pat, merr := b.matchesDenyGlobs(canon); merr != nil {
-				return nil, merr
-			} else if denied {
-				return nil, fmt.Errorf("%w: probe arg %q resolves to denied path %q (%q)", ErrPolicyDenied, cand, canon, pat)
-			}
-			if isGitSensitivePath(canon) {
-				return nil, fmt.Errorf("%w: probe arg %q resolves to protected git path %q", ErrPolicyDenied, cand, canon)
-			}
-			if protected, label := b.isDaemonProtectedDir(canon, false); protected {
-				return nil, fmt.Errorf("%w: probe arg %q resolves to protected %s", ErrPolicyDenied, cand, label)
+			if err := b.CheckPathAccess(sessionCtx, cand, AccessRead); err != nil {
+				return nil, fmt.Errorf("%w: probe arg %q: %v", ErrPolicyDenied, cand, err)
 			}
 		}
 	}
@@ -924,12 +1053,20 @@ func (b *Broker) validateProbeAllowlist(bin string, args []string) error {
 		return nil
 
 	case simpleAllowlistedProbes[bin]:
+		if bin == "file" {
+			for _, a := range args {
+				if isDeniedShortOrLongFileFlag(a, 'm', 'F') {
+					return fmt.Errorf("%w: file flag %q denied", ErrPolicyDenied, a)
+				}
+			}
+		}
 		return nil
 
 	case bin == "grep" || bin == "rg":
 		for _, a := range args {
 			if a == "--pre" || strings.HasPrefix(a, "--pre=") ||
-				a == "--pre-glob" || strings.HasPrefix(a, "--pre-glob=") {
+				a == "--pre-glob" || strings.HasPrefix(a, "--pre-glob=") ||
+				isDeniedShortOrLongFileFlag(a, 'e', 'g') {
 				return fmt.Errorf("%w: %s flag %q denied", ErrPolicyDenied, bin, a)
 			}
 		}
@@ -938,7 +1075,8 @@ func (b *Broker) validateProbeAllowlist(bin string, args []string) error {
 	case bin == "find":
 		for _, a := range args {
 			flag, _, _ := strings.Cut(a, "=")
-			if findDeniedFlags[flag] {
+			if findDeniedFlags[flag] || strings.HasPrefix(flag, "-exec") ||
+				strings.HasPrefix(flag, "-ok") || strings.HasPrefix(flag, "-fprint") {
 				return fmt.Errorf("%w: find flag %q denied", ErrPolicyDenied, a)
 			}
 		}
@@ -967,7 +1105,8 @@ func (b *Broker) validateProbeAllowlist(bin string, args []string) error {
 				}
 			}
 			for _, a := range args {
-				if matchesDeniedFlag(a, "-o") || matchesDeniedFlag(a, "--output") {
+				if strings.HasPrefix(a, "--output") ||
+					(strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'o')) {
 					return fmt.Errorf("%w: %s output flag %q denied", ErrPolicyDenied, bin, a)
 				}
 				for _, df := range rule.DeniedFlags {
@@ -980,6 +1119,27 @@ func (b *Broker) validateProbeAllowlist(bin string, args []string) error {
 		}
 		return fmt.Errorf("%w: binary %q not in read-only probe allowlist", ErrPolicyDenied, bin)
 	}
+}
+
+func isDeniedShortOrLongFileFlag(a string, stopFlags ...byte) bool {
+	if a == "-f" || a == "--file" || strings.HasPrefix(a, "--file=") ||
+		a == "--files-from" || strings.HasPrefix(a, "--files-from=") {
+		return true
+	}
+	if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 1 {
+		for i := 1; i < len(a); i++ {
+			c := a[i]
+			if c == 'f' {
+				return true
+			}
+			for _, sf := range stopFlags {
+				if c == sf {
+					return false
+				}
+			}
+		}
+	}
+	return false
 }
 
 func validateCurlProbeArgs(args []string) error {
@@ -1014,8 +1174,37 @@ func validateCurlProbeArgs(args []string) error {
 			}
 			continue
 		}
+		if a == "-H" || a == "--header" {
+			if i+1 >= len(args) {
+				return fmt.Errorf("%w: curl missing header value after %s", ErrPolicyDenied, a)
+			}
+			if strings.HasPrefix(strings.TrimSpace(args[i+1]), "@") {
+				return fmt.Errorf("%w: curl header @file syntax denied", ErrPolicyDenied)
+			}
+			i++
+			continue
+		}
+		if rest, ok := strings.CutPrefix(a, "--header="); ok {
+			if strings.HasPrefix(strings.TrimSpace(rest), "@") {
+				return fmt.Errorf("%w: curl header @file syntax denied", ErrPolicyDenied)
+			}
+			continue
+		}
 		if matchesCurlDeniedFlag(a) {
 			return fmt.Errorf("%w: curl flag %q denied", ErrPolicyDenied, a)
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 {
+			if hasH, val, consumedNext, herr := checkCurlBundledHeader(a, args, i); herr != nil {
+				return herr
+			} else if hasH {
+				if strings.HasPrefix(strings.TrimSpace(val), "@") {
+					return fmt.Errorf("%w: curl header @file syntax denied", ErrPolicyDenied)
+				}
+				if consumedNext {
+					i++
+				}
+				continue
+			}
 		}
 		if strings.HasPrefix(a, "@") {
 			return fmt.Errorf("%w: curl @file syntax denied", ErrPolicyDenied)
@@ -1033,11 +1222,30 @@ func validateCurlProbeArgs(args []string) error {
 	return nil
 }
 
+func checkCurlBundledHeader(a string, args []string, idx int) (hasH bool, val string, consumedNext bool, err error) {
+	for k := 1; k < len(a); k++ {
+		switch a[k] {
+		case 'H':
+			if k+1 < len(a) {
+				return true, a[k+1:], false, nil
+			}
+			if idx+1 >= len(args) {
+				return true, "", false, fmt.Errorf("%w: curl missing header value after %s", ErrPolicyDenied, a)
+			}
+			return true, args[idx+1], true, nil
+		case 'A', 'e', 'u', 'w', 'm':
+			return false, "", false, nil
+		}
+	}
+	return false, "", false, nil
+}
+
 func matchesCurlDeniedFlag(a string) bool {
 	longDenied := []string{
 		"--unix-socket", "--config", "--output", "--remote-name", "--remote-name-all",
-		"--dump-header", "--cookie-jar", "--upload-file", "--data", "--data-raw",
-		"--data-binary", "--data-urlencode", "--data-ascii", "--form", "--form-string", "--json",
+		"--dump-header", "--cookie", "--cookie-jar", "--netrc", "--netrc-file",
+		"--url-query", "--upload-file", "--data", "--data-raw", "--data-binary",
+		"--data-urlencode", "--data-ascii", "--form", "--form-string", "--json",
 	}
 	for _, lf := range longDenied {
 		if a == lf || strings.HasPrefix(a, lf+"=") {
@@ -1048,7 +1256,7 @@ func matchesCurlDeniedFlag(a string) bool {
 		// Inspect bundled short flags until an option taking a value ends the bundle.
 		for i := 1; i < len(a); i++ {
 			switch a[i] {
-			case 'K', 'o', 'O', 'D', 'c', 'T', 'd', 'F':
+			case 'K', 'o', 'O', 'D', 'c', 'b', 'n', 'T', 'd', 'F':
 				return true
 			case 'H', 'A', 'e', 'u', 'w', 'm':
 				// Option takes remainder of token as argument.
@@ -1132,14 +1340,14 @@ func (b *Broker) RunVerifiedProbe(ctx context.Context, sessionCtx SessionContext
 var (
 	alwaysBannedPrivBins = map[string]bool{
 		"sudo": true, "su": true, "pkexec": true, "doas": true, "run0": true,
-		"reboot": true, "shutdown": true, "poweroff": true,
+		"eval": true, "reboot": true, "shutdown": true, "poweroff": true,
 		"fdisk": true, "mount": true, "umount": true,
 	}
 	shellMutationBins = map[string]bool{
 		"rm": true, "rmdir": true, "unlink": true, "mv": true, "cp": true,
 		"install": true, "ln": true, "tee": true, "truncate": true, "fallocate": true,
 		"dd": true, "patch": true, "chmod": true, "chown": true, "chgrp": true,
-		"touch": true, "mkdir": true,
+		"touch": true, "mkdir": true, "source": true, ".": true,
 	}
 	shellWrappers = map[string]bool{
 		"env": true, "command": true, "builtin": true, "exec": true,
@@ -1153,9 +1361,9 @@ var (
 	}
 	scriptMutationSnippets = []string{
 		"open(", "write(", "writelines(", "writefile", "appendfile", "rmsync", "cpsync",
-		"unlinksync", "renamesync", "mkdirsync", "rmdirsync", "chmodsync", "truncatesync",
+		"unlink", "renamesync", "mkdirsync", "rmdirsync", "chmodsync", "truncatesync",
 		"fs.", "file.write", "file.delete", "file.open", "io.write", "io.open",
-		"pathlib", "shutil.", "os.remove", "os.unlink", "os.rename", "os.replace",
+		"pathlib", "shutil.", "os.remove", "os.rename", "os.replace",
 		"os.mkdir", "os.rmdir", "os.chmod", "os.truncate", "os.symlink", "fileutils",
 	}
 )
@@ -1180,26 +1388,6 @@ func (b *Broker) wrapMutationErr(sessionCtx SessionContext, msg string) error {
 	}
 }
 
-func hasRedirOutsideSingleQuotes(cmd string) bool {
-	inSQ := false
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		if inSQ {
-			if c == '\'' {
-				inSQ = false
-			}
-			continue
-		}
-		switch c {
-		case '\'':
-			inSQ = true
-		case '>', '<':
-			return true
-		}
-	}
-	return false
-}
-
 func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, depth int) error {
 	if depth > 4 {
 		return fmt.Errorf("%w: excessive nested shell invocation depth", ErrPolicyDenied)
@@ -1221,11 +1409,7 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 		sessionCtx.ConsecutiveGateFailures >= 3 ||
 		sessionCtx.ReplanRequired
 
-	if blockMutation && hasRedirOutsideSingleQuotes(cmd) {
-		return b.wrapMutationErr(sessionCtx, "shell redirection forbidden when file mutation is blocked")
-	}
-
-	// Check every raw token for expansions (in mutation-blocked mode) and denied paths.
+	// Check every lexed token for substitutions/redirections (in mutation-blocked mode) and denied paths.
 	for _, tok := range tokens {
 		if tok.Kind == TokExpansion {
 			if blockMutation && (tok.Value == "$(" || tok.Value == "`" || tok.Value == "<(" || tok.Value == ">(") {
@@ -1275,14 +1459,8 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 		}
 	}
 
-	// Defense-in-depth for Oracle F3: inspect unquoted whitespace-split words when mutation is blocked.
-	if blockMutation {
-		if err := b.checkUnquotedWordsMutation(sessionCtx, cmd); err != nil {
-			return err
-		}
-	}
-
-	// Split into command segments on control/pipe operators.
+	// Split into command segments on control/pipe operators, keeping TokExpansion for
+	// command-position expansion rejection.
 	var seg []ShellToken
 	flushSeg := func() error {
 		if len(seg) == 0 {
@@ -1299,119 +1477,89 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 			}
 			continue
 		}
-		if tok.Kind == TokWord {
+		if tok.Kind == TokWord || tok.Kind == TokExpansion {
 			seg = append(seg, tok)
 		}
 	}
 	return flushSeg()
 }
 
-func (b *Broker) checkUnquotedWordsMutation(sessionCtx SessionContext, cmd string) error {
-	// Collect words outside quotes (preserving single-quoted strings as opaque skipped spans).
-	words := strings.Fields(stripSingleQuotedSpans(cmd))
-	for i, w := range words {
-		switch w {
-		case "tee", "rm", "mv", "cp", "truncate", "dd", "patch", "sudo":
-			return b.wrapMutationErr(sessionCtx, fmt.Sprintf("banned mutator word %q", w))
-		case "sed":
-			for _, f := range words[i+1:] {
-				if isStopToken(f) {
-					break
-				}
-				if isSedInPlaceFlag(f) {
-					return b.wrapMutationErr(sessionCtx, "sed in-place mutation forbidden")
-				}
-			}
-		case "perl":
-			for _, f := range words[i+1:] {
-				if isStopToken(f) {
-					break
-				}
-				if isPerlInPlaceFlag(f) {
-					return b.wrapMutationErr(sessionCtx, "perl in-place mutation forbidden")
-				}
-			}
-		case "awk", "gawk", "mawk", "nawk":
-			for _, f := range words[i+1:] {
-				if isStopToken(f) {
-					break
-				}
-				if f == "-i" || strings.HasPrefix(f, "-i") {
-					return b.wrapMutationErr(sessionCtx, "awk in-place mutation forbidden")
-				}
-			}
-		case "git":
-			for j := i + 1; j < len(words); j++ {
-				if isStopToken(words[j]) {
-					break
-				}
-				if words[j] == "apply" {
-					return b.wrapMutationErr(sessionCtx, "git apply mutation forbidden")
-				}
-				if words[j] == "push" {
-					for _, pf := range words[j+1:] {
-						if isStopToken(pf) {
-							break
-						}
-						if isGitForcePushFlag(pf) {
-							return fmt.Errorf("%w: git push --force forbidden", ErrPolicyDenied)
-						}
-					}
-				}
-			}
-		}
-	}
-	return nil
+type shellArg struct {
+	value  string
+	hasExp bool
 }
 
-func stripSingleQuotedSpans(cmd string) string {
-	var b strings.Builder
-	inSQ := false
-	for i := 0; i < len(cmd); i++ {
-		c := cmd[i]
-		if inSQ {
-			if c == '\'' {
-				inSQ = false
-			}
-			continue
+func nextJoinedSpan(seg []ShellToken, start int) (end int, hasExp bool) {
+	hasExp = seg[start].Kind == TokExpansion
+	end = start + 1
+	for end < len(seg) && seg[end].JoinedPrev {
+		if seg[end].Kind == TokExpansion {
+			hasExp = true
 		}
-		if c == '\'' {
-			inSQ = true
-			continue
-		}
-		b.WriteByte(c)
+		end++
 	}
-	return b.String()
+	return end, hasExp
 }
 
-func isStopToken(w string) bool {
-	return w == ";" || w == "&&" || w == "||" || w == "|" || w == "&"
+func collectShellArgs(seg []ShellToken) []shellArg {
+	var out []shellArg
+	for i := 0; i < len(seg); {
+		end, hasExp := nextJoinedSpan(seg, i)
+		var b strings.Builder
+		for _, tok := range seg[i:end] {
+			b.WriteString(tok.Value)
+		}
+		out = append(out, shellArg{value: b.String(), hasExp: hasExp})
+		i = end
+	}
+	return out
 }
 
 func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken, blockMutation bool, depth int) error {
 	idx := 0
-	for idx < len(seg) && isEnvAssignment(seg[idx].Value) {
-		idx++
+	for idx < len(seg) {
+		end, _ := nextJoinedSpan(seg, idx)
+		if seg[idx].Kind != TokWord || !isEnvAssignment(seg[idx].Value) {
+			break
+		}
+		idx = end
 	}
 	if idx >= len(seg) {
 		return nil
 	}
 
-	// Peel wrappers (env, xargs, timeout, nice, etc.).
+	// Peel wrappers (env, xargs, timeout, nice, etc.) and reject any expansion in command position.
 	for idx < len(seg) {
+		end, hasExp := nextJoinedSpan(seg, idx)
+		if hasExp {
+			return fmt.Errorf("%w: shell expansion in command position forbidden", ErrPolicyDenied)
+		}
 		bin := filepath.Base(seg[idx].Value)
 		if !shellWrappers[bin] {
 			break
 		}
-		idx++
+		idx = end
 		for idx < len(seg) {
+			aend, ahasExp := nextJoinedSpan(seg, idx)
+			if ahasExp {
+				return fmt.Errorf("%w: shell expansion in wrapper command position forbidden", ErrPolicyDenied)
+			}
 			cur := seg[idx].Value
-			if isEnvAssignment(cur) || strings.HasPrefix(cur, "-") {
-				idx++
+			if isEnvAssignment(cur) {
+				idx = aend
+				continue
+			}
+			if strings.HasPrefix(cur, "-") {
+				idx = aend
+				if ((bin == "xargs" && (cur == "-I" || cur == "-d" || cur == "-n" || cur == "-P" || cur == "-L" || cur == "-E" || cur == "-s")) ||
+					(bin == "env" && (cur == "-u" || cur == "-C" || cur == "-S"))) && idx < len(seg) {
+					skipEnd, _ := nextJoinedSpan(seg, idx)
+					idx = skipEnd
+				}
 				continue
 			}
 			if bin == "timeout" && isDurationLike(cur) {
-				idx++
+				idx = aend
 				continue
 			}
 			break
@@ -1421,22 +1569,39 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 		return nil
 	}
 
+	cmdEnd, cmdHasExp := nextJoinedSpan(seg, idx)
+	if cmdHasExp {
+		return fmt.Errorf("%w: shell expansion in command position forbidden", ErrPolicyDenied)
+	}
 	bin := filepath.Base(seg[idx].Value)
-	args := make([]string, len(seg)-idx-1)
-	for i := idx + 1; i < len(seg); i++ {
-		args[i-idx-1] = seg[i].Value
+	sargs := collectShellArgs(seg[cmdEnd:])
+	args := make([]string, len(sargs))
+	for i, sa := range sargs {
+		args[i] = sa.value
 	}
 
-	// Always-denied privilege escalation and host-destructive commands.
+	// Always-denied privilege escalation and host-destructive commands (including eval).
 	if alwaysBannedPrivBins[bin] || strings.HasPrefix(bin, "mkfs") {
 		return fmt.Errorf("%w: command %q forbidden", ErrPolicyDenied, bin)
 	}
 
-	// Recursively inspect inline shells (sh -c "...").
+	// Recursively inspect inline shells (sh -c "..." and attached sh -c"...").
 	if shellInterpreters[bin] {
-		for i := 0; i < len(args); i++ {
-			if (args[i] == "-c" || (strings.HasPrefix(args[i], "-") && !strings.HasPrefix(args[i], "--") && strings.ContainsRune(args[i][1:], 'c'))) && i+1 < len(args) {
-				return b.checkShellCommandDepth(sessionCtx, args[i+1], depth+1)
+		for i := 0; i < len(sargs); i++ {
+			a := sargs[i].value
+			if a == "-c" || (strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && strings.ContainsRune(a[1:], 'c')) {
+				if cPos := strings.IndexByte(a, 'c'); strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && cPos >= 1 && cPos+1 < len(a) {
+					if sargs[i].hasExp {
+						return fmt.Errorf("%w: shell expansion in inline %s -c command forbidden", ErrPolicyDenied, bin)
+					}
+					return b.checkShellCommandDepth(sessionCtx, a[cPos+1:], depth+1)
+				}
+				if i+1 < len(sargs) {
+					if sargs[i+1].hasExp {
+						return fmt.Errorf("%w: shell expansion in inline %s -c command forbidden", ErrPolicyDenied, bin)
+					}
+					return b.checkShellCommandDepth(sessionCtx, sargs[i+1].value, depth+1)
+				}
 			}
 		}
 	}
@@ -1467,10 +1632,21 @@ func (b *Broker) checkCommandSegment(sessionCtx SessionContext, seg []ShellToken
 				return b.wrapMutationErr(sessionCtx, "perl -i/-pi forbidden")
 			}
 		}
+		if hasInlineScriptMutation(args) {
+			return b.wrapMutationErr(sessionCtx, "inline perl script file mutation forbidden")
+		}
 	case "awk", "gawk", "mawk", "nawk":
 		for _, a := range args {
 			if a == "-i" || strings.HasPrefix(a, "-i") {
 				return b.wrapMutationErr(sessionCtx, "awk -i inplace forbidden")
+			}
+		}
+	case "find":
+		for _, a := range args {
+			flag, _, _ := strings.Cut(a, "=")
+			if findDeniedFlags[flag] || strings.HasPrefix(flag, "-exec") ||
+				strings.HasPrefix(flag, "-ok") || strings.HasPrefix(flag, "-fprint") {
+				return b.wrapMutationErr(sessionCtx, fmt.Sprintf("find mutating/exec flag %q forbidden", a))
 			}
 		}
 	default:
@@ -1515,20 +1691,9 @@ func (b *Broker) checkGitSegment(sessionCtx SessionContext, args []string, block
 		return nil
 	}
 	switch sub {
-	case "apply", "rm", "mv", "clean", "am", "cherry-pick":
+	case "apply", "rm", "mv", "clean", "am", "cherry-pick",
+		"checkout", "restore", "reset", "switch", "stash", "revert", "merge", "rebase", "pull":
 		return b.wrapMutationErr(sessionCtx, fmt.Sprintf("git %s forbidden when mutation blocked", sub))
-	case "reset":
-		for _, a := range rest {
-			if a == "--hard" {
-				return b.wrapMutationErr(sessionCtx, "git reset --hard forbidden when mutation blocked")
-			}
-		}
-	case "checkout":
-		for _, a := range rest {
-			if a == "--" {
-				return b.wrapMutationErr(sessionCtx, "git checkout -- forbidden when mutation blocked")
-			}
-		}
 	}
 	return nil
 }
@@ -1571,13 +1736,46 @@ func isGitForcePushFlag(a string) bool {
 }
 
 func hasInlineScriptMutation(args []string) bool {
+	containsMutation := func(code string) bool {
+		lower := strings.ToLower(code)
+		for _, snip := range scriptMutationSnippets {
+			if strings.Contains(lower, snip) {
+				return true
+			}
+		}
+		return false
+	}
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if (a == "-c" || a == "-e" || a == "-r") && i+1 < len(args) {
-			lower := strings.ToLower(args[i+1])
-			for _, snip := range scriptMutationSnippets {
-				if strings.Contains(lower, snip) {
+		if a == "-c" || a == "-e" || a == "-r" || a == "--eval" {
+			if i+1 < len(args) {
+				if containsMutation(args[i+1]) {
 					return true
+				}
+				i++
+			}
+			continue
+		}
+		if rest, ok := strings.CutPrefix(a, "--eval="); ok {
+			if containsMutation(rest) {
+				return true
+			}
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.HasPrefix(a, "--") && len(a) > 2 {
+			for k := 1; k < len(a); k++ {
+				if a[k] == 'c' || a[k] == 'e' || a[k] == 'r' {
+					if k+1 < len(a) {
+						if containsMutation(a[k+1:]) {
+							return true
+						}
+					} else if i+1 < len(args) {
+						if containsMutation(args[i+1]) {
+							return true
+						}
+						i++
+					}
+					break
 				}
 			}
 		}

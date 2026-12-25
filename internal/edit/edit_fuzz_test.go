@@ -2,6 +2,7 @@ package edit_test
 
 import (
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -14,6 +15,12 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/edit"
 )
+
+// Independent hash4 computation for Oracle F5 (does not call edit.Hash4).
+func refHash4(line string) string {
+	sum := sha256.Sum256([]byte(strings.TrimSpace(line)))
+	return fmt.Sprintf("%04x", binary.BigEndian.Uint16(sum[:2]))
+}
 
 // Independent line-slice reference splitter for Oracle F5 (does not call internal/edit helpers).
 func refSplitDoc(s string) (lines []string, eol string, trailing bool) {
@@ -57,6 +64,9 @@ func FuzzHashlineEdit(f *testing.F) {
 	f.Add("alpha\nbeta\ngamma\n", 1, 2, "NEW1\nNEW2")
 	f.Add("alpha\r\nbeta\r\ngamma\r\n", 2, 2, "日本語\n🚀")
 	f.Add("single-no-nl", 1, 1, "replaced")
+	f.Add("alpha\nbeta", 2, 2, "\n")
+	f.Add("alpha\nbeta", 2, 2, "BETA\n\n")
+	f.Add("alpha\nbeta\n", 2, 2, "\n")
 	f.Add("", 1, 1, "x")
 	f.Add("a\nb\nc", 3, 1, "bad-range")
 	f.Add("\n\n0", 59, -98, "")
@@ -77,7 +87,7 @@ func FuzzHashlineEdit(f *testing.F) {
 		}
 		if len(refLines) > 0 {
 			badHash := "0000"
-			if edit.Hash4(refLines[0]) == badHash {
+			if refHash4(refLines[0]) == badHash {
 				badHash = "ffff"
 			}
 			staleRef := fmt.Sprintf("1:%s", badHash)
@@ -95,8 +105,8 @@ func FuzzHashlineEdit(f *testing.F) {
 		}
 		s := (absMod(startIdx, len(refLines))) + 1
 		e := (absMod(endIdx, len(refLines))) + 1
-		startRef := fmt.Sprintf("%d:%s", s, edit.Hash4(refLines[s-1]))
-		endRef := fmt.Sprintf("%d:%s", e, edit.Hash4(refLines[e-1]))
+		startRef := fmt.Sprintf("%d:%s", s, refHash4(refLines[s-1]))
+		endRef := fmt.Sprintf("%d:%s", e, refHash4(refLines[e-1]))
 
 		origCopy := strings.Clone(content)
 		got, err := edit.ApplyHashline(content, startRef, endRef, replacement, maxLines)
@@ -118,14 +128,20 @@ func FuzzHashlineEdit(f *testing.F) {
 			}
 			return
 		}
-		if err != nil {
-			t.Fatalf("unexpected error on valid hashline edit: %v", err)
-		}
 
 		var wantLines []string
 		wantLines = append(wantLines, refLines[:s-1]...)
 		wantLines = append(wantLines, replLines...)
 		wantLines = append(wantLines, refLines[e:]...)
+		if !refTrail && len(wantLines) > 0 && wantLines[len(wantLines)-1] == "" {
+			if !errors.Is(err, edit.ErrInvalidEdit) {
+				t.Fatalf("expected ErrInvalidEdit for trailing blank line without trailing newline, got (%q, %v)", got, err)
+			}
+			return
+		}
+		if err != nil {
+			t.Fatalf("unexpected error on valid hashline edit: %v", err)
+		}
 		want := refJoinDoc(wantLines, refEOL, refTrail)
 		if got != want {
 			t.Fatalf("output mismatch vs independent oracle:\ngot:  %q\nwant: %q", got, want)
@@ -141,7 +157,7 @@ func FuzzHashlineEdit(f *testing.F) {
 			if refTrail && !strings.HasSuffix(got, refEOL) {
 				t.Fatalf("trailing newline lost: got=%q eol=%q", got, refEOL)
 			}
-			if !refTrail && wantLines[len(wantLines)-1] != "" && strings.HasSuffix(got, "\n") {
+			if !refTrail && strings.HasSuffix(got, "\n") {
 				t.Fatalf("trailing newline added: got=%q", got)
 			}
 			if refEOL == "\r\n" && strings.Contains(strings.ReplaceAll(got, "\r\n", ""), "\n") {
@@ -171,6 +187,7 @@ func FuzzFuzzy4StageEdit(f *testing.F) {
 	f.Add("0", "0\n0", "0")
 	f.Add("0\n", "\n", "x")
 	f.Add(" \n", "\n", "x")
+	f.Add(" \n\n", "\n ", "x")
 	f.Add("\r", "\n", "x")
 
 	const maxLines = 12
@@ -219,9 +236,21 @@ func FuzzFuzzy4StageEdit(f *testing.F) {
 				t.Fatalf("output missing trimmed newText line %q:\ngot: %q", tr, got)
 			}
 		}
-		// Part 1b: Whenever oldText matched doc (any stage 1..4), duplicating doc must never return err == nil.
+		// Part 1b: Whenever oldText matched doc (any stage 1..4), duplicating doc separated by a
+		// non-matching seam line (preventing cyclic-rotation exact matches across the boundary) must
+		// never return err == nil.
 		if canDup {
-			if _, _, derr := edit.ApplyFuzzy4Stage(makeDupDoc(doc), oldText, newText, maxLines); derr == nil {
+			seam := "__ACE_FUZZ_SEAM__"
+			for strings.Contains(doc, seam) || strings.Contains(oldText, seam) {
+				seam += "X"
+			}
+			var sepDup string
+			if strings.HasSuffix(doc, "\n") {
+				sepDup = doc + seam + "\n" + doc
+			} else {
+				sepDup = doc + "\n" + seam + "\n" + doc
+			}
+			if _, _, derr := edit.ApplyFuzzy4Stage(sepDup, oldText, newText, maxLines); derr == nil {
 				t.Fatalf("ambiguity invariant violated after match: duplicated doc accepted oldText=%q from doc=%q", oldText, doc)
 			}
 		}

@@ -105,6 +105,18 @@ func (d docLines) format(lines []string) string {
 	return out
 }
 
+// formatChecked rejects outputs that cannot preserve trailingNewline and line count on re-read
+// (specifically, a trailing empty line in a file without a trailing newline).
+func (d docLines) formatChecked(lines []string) (string, error) {
+	if len(lines) == 0 {
+		return "", nil
+	}
+	if !d.trailingNewline && lines[len(lines)-1] == "" {
+		return "", fmt.Errorf("%w: cannot represent trailing blank line without trailing newline", ErrInvalidEdit)
+	}
+	return d.format(lines), nil
+}
+
 func splitReplacementLines(repl string) []string {
 	if repl == "" {
 		return nil
@@ -216,7 +228,7 @@ func ApplyHashline(content, startRef, endRef, replacement string, maxSingleEditL
 	out = append(out, doc.lines[:startLine-1]...)
 	out = append(out, replLines...)
 	out = append(out, doc.lines[endLine:]...)
-	return doc.format(out), nil
+	return doc.formatChecked(out)
 }
 
 // ApplyHashlineFile reads path, applies ApplyHashline, and writes atomically preserving permissions.
@@ -269,7 +281,8 @@ func ApplyFuzzy4Stage(content, oldText, newText string, maxSingleEditLines int) 
 	if idx, count := findExactMatches(doc.lines, oldLines); count > 1 {
 		return "", 1, fmt.Errorf("%w: stage 1 exact found %d matches", ErrAmbiguousMatch, count)
 	} else if count == 1 {
-		return doc.format(spliceLines(doc.lines, idx, len(oldLines), newLines)), 1, nil
+		formatted, ferr := doc.formatChecked(spliceLines(doc.lines, idx, len(oldLines), newLines))
+		return formatted, 1, ferr
 	}
 
 	// Stage 3: Relative-indent normalized match (multi-line blocks).
@@ -281,7 +294,8 @@ func ApplyFuzzy4Stage(content, oldText, newText string, maxSingleEditLines int) 
 			return "", 3, fmt.Errorf("%w: stage 3 relative-indent found %d matches", ErrAmbiguousMatch, count)
 		} else if count == 1 {
 			reindented := reindentRelative(doc.lines[idx:idx+len(oldLines)], oldLines, newLines)
-			return doc.format(spliceLines(doc.lines, idx, len(oldLines), reindented)), 3, nil
+			formatted, ferr := doc.formatChecked(spliceLines(doc.lines, idx, len(oldLines), reindented))
+			return formatted, 3, ferr
 		}
 	}
 
@@ -290,7 +304,8 @@ func ApplyFuzzy4Stage(content, oldText, newText string, maxSingleEditLines int) 
 		return "", 2, fmt.Errorf("%w: stage 2 line-trimmed found %d matches", ErrAmbiguousMatch, count)
 	} else if count == 1 {
 		reindented := reindentByFirstNonEmpty(doc.lines[idx:idx+len(oldLines)], oldLines, newLines)
-		return doc.format(spliceLines(doc.lines, idx, len(oldLines), reindented)), 2, nil
+		formatted, ferr := doc.formatChecked(spliceLines(doc.lines, idx, len(oldLines), reindented))
+		return formatted, 2, ferr
 	}
 
 	// Stage 4: Block-anchor + rune-level Levenshtein >= 0.85 (requires >= 2 lines).
@@ -301,7 +316,8 @@ func ApplyFuzzy4Stage(content, oldText, newText string, maxSingleEditLines int) 
 		return "", 4, fmt.Errorf("%w: stage 4 block-anchor found %d matches", ErrAmbiguousMatch, count)
 	} else if count == 1 {
 		reindented := reindentByFirstNonEmpty(doc.lines[idx:idx+len(oldLines)], oldLines, newLines)
-		return doc.format(spliceLines(doc.lines, idx, len(oldLines), reindented)), 4, nil
+		formatted, ferr := doc.formatChecked(spliceLines(doc.lines, idx, len(oldLines), reindented))
+		return formatted, 4, ferr
 	}
 
 	return "", 0, fmt.Errorf("%w: no match across all 4 stages", ErrNoFuzzyMatch)
@@ -629,6 +645,12 @@ func ExtractV4APatchPaths(patch string) ([]string, error) {
 func ParseV4APatch(patch string) ([]V4APatchOp, error) {
 	norm := strings.ReplaceAll(patch, "\r\n", "\n")
 	lines := strings.Split(strings.TrimSuffix(norm, "\n"), "\n")
+	for len(lines) > 0 && strings.TrimSpace(lines[0]) == "" {
+		lines = lines[1:]
+	}
+	for len(lines) > 0 && strings.TrimSpace(lines[len(lines)-1]) == "" {
+		lines = lines[:len(lines)-1]
+	}
 	if len(lines) < 2 || lines[0] != "*** Begin Patch" {
 		return nil, fmt.Errorf("%w: patch must start with '*** Begin Patch'", ErrInvalidEdit)
 	}
@@ -701,7 +723,10 @@ func ParseV4APatch(patch string) ([]V4APatchOp, error) {
 						break
 					}
 					if hline == "" {
-						return nil, fmt.Errorf("%w: Update File %q hunk line missing prefix (' ', '+', '-')", ErrInvalidEdit, rawPath)
+						hunk.OldLines = append(hunk.OldLines, "")
+						hunk.NewLines = append(hunk.NewLines, "")
+						i++
+						continue
 					}
 					switch hline[0] {
 					case ' ':
@@ -786,6 +811,12 @@ func ApplyV4APatch(worktreeDir, patch string, maxSingleEditLines int, auth PathA
 		}
 		if seenAbs[absTarget] {
 			return nil, fmt.Errorf("%w: duplicate resolved target %q", ErrInvalidEdit, op.Path)
+		}
+		sep := string(filepath.Separator)
+		for prev := range seenAbs {
+			if strings.HasPrefix(absTarget, prev+sep) || strings.HasPrefix(prev, absTarget+sep) {
+				return nil, fmt.Errorf("%w: conflicting file/directory paths %q and %q", ErrInvalidEdit, prev, absTarget)
+			}
 		}
 		seenAbs[absTarget] = true
 
@@ -1002,7 +1033,7 @@ func applyV4AHunks(content string, hunks []V4AHunk, maxSingleEditLines int) (str
 		m := matched[i]
 		lines = spliceLines(lines, m.start, m.end-m.start, m.repl)
 	}
-	return doc.format(lines), nil
+	return doc.formatChecked(lines)
 }
 
 func readRegularFile(path string) ([]byte, os.FileMode, error) {

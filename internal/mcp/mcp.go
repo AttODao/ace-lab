@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/rand"
@@ -13,9 +14,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net"
 	"net/http"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -27,6 +31,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/edit"
+	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/oklog/ulid/v2"
@@ -43,6 +48,8 @@ const (
 	MaxHandoffTitleRunes = 120
 	// MaxQuickReplyLabelRunes caps HandoffCard.quick_replies[i].label length in UTF-8 runes.
 	MaxQuickReplyLabelRunes = 18
+	// MaxUnixSocketPathLen bounds IPC Unix socket path length for portable SUN_LEN safety.
+	MaxUnixSocketPathLen = 104
 )
 
 // ExecRequest describes an ace_exec command dispatched to ExecSubmitter.
@@ -82,8 +89,11 @@ type EventPublisher interface {
 }
 
 // SessionState holds mutable per-session MCP runtime state guarded by a mutex.
+// editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
+// without holding mu across disk I/O or git locks.
 type SessionState struct {
 	mu           sync.Mutex
+	editMu       sync.Mutex
 	Policy       policy.SessionContext
 	Profile      config.ModelBehaviorProfile
 	TurnSeq      int
@@ -272,7 +282,8 @@ func (s *Server) UnregisterSession(sessionID string) {
 	delete(s.sessions, sessionID)
 }
 
-// RecordPlan marks that a <plan> has been emitted for the current turn, lifting require_plan_above_files.
+// RecordPlan marks that a <plan> has been emitted for the current turn, lifting
+// require_plan_above_files and clearing ReplanRequired.
 func (s *Server) RecordPlan(sessionID string) bool {
 	rs := s.lookup(sessionID)
 	if rs == nil {
@@ -281,6 +292,35 @@ func (s *Server) RecordPlan(sessionID string) bool {
 	rs.state.mu.Lock()
 	defer rs.state.mu.Unlock()
 	rs.state.PlanRecorded = true
+	rs.state.Policy.ReplanRequired = false
+	return true
+}
+
+// UpdateSessionPolicy applies fn to sessionID's Policy context under lock.
+func (s *Server) UpdateSessionPolicy(sessionID string, fn func(*policy.SessionContext)) bool {
+	rs := s.lookup(sessionID)
+	if rs == nil {
+		return false
+	}
+	rs.state.mu.Lock()
+	defer rs.state.mu.Unlock()
+	if fn != nil {
+		fn(&rs.state.Policy)
+	}
+	return true
+}
+
+// AdvanceTurn updates TurnSeq and resets per-turn plan-gate tracking state.
+func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
+	rs := s.lookup(sessionID)
+	if rs == nil {
+		return false
+	}
+	rs.state.mu.Lock()
+	defer rs.state.mu.Unlock()
+	rs.state.TurnSeq = turnSeq
+	rs.state.PlanRecorded = false
+	rs.state.EditedFiles = make(map[string]bool)
 	return true
 }
 
@@ -329,7 +369,11 @@ func (s *Server) handleIPCMCP(w http.ResponseWriter, r *http.Request) {
 		sessionID = qrySID
 	}
 	if status := s.Authenticate(sessionID, r.Header.Get("Authorization")); status != 0 {
-		writeJSONError(w, status, "unauthorized", "missing or invalid IPC session bearer token")
+		code := "unauthorized"
+		if status == http.StatusForbidden {
+			code = "forbidden"
+		}
+		writeJSONError(w, status, code, "missing or invalid IPC session bearer token")
 		return
 	}
 	if sessionID == "" {
@@ -343,10 +387,160 @@ func (s *Server) handleIPCMCP(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid JSON-RPC request: "+err.Error())
 		return
 	}
-	resp := s.HandleRPC(r.Context(), sessionID, req)
+	resp, hasResp := s.HandleRPCMessage(r.Context(), sessionID, req)
+	if !hasResp {
+		w.WriteHeader(http.StatusNoContent)
+		return
+	}
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(resp); err != nil {
 		return
+	}
+}
+
+// ListenUnixIPC creates a mode-0600 Unix domain socket at sockPath enforcing SUN_LEN <= 104.
+func ListenUnixIPC(sockPath string) (net.Listener, error) {
+	if strings.TrimSpace(sockPath) == "" || strings.ContainsRune(sockPath, 0) {
+		return nil, errors.New("mcp: invalid unix socket path")
+	}
+	if len(sockPath) > MaxUnixSocketPathLen {
+		return nil, fmt.Errorf("mcp: unix socket path length %d exceeds SUN_LEN safety limit %d", len(sockPath), MaxUnixSocketPathLen)
+	}
+	dir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("mcp: mkdir unix socket dir: %w", err)
+	}
+	if info, err := os.Lstat(sockPath); err == nil {
+		if info.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("mcp: refusing to remove non-socket file %q", sockPath)
+		}
+		if rerr := os.Remove(sockPath); rerr != nil {
+			return nil, fmt.Errorf("mcp: remove stale socket %q: %w", sockPath, rerr)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("mcp: stat socket %q: %w", sockPath, err)
+	}
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, fmt.Errorf("mcp: listen unix %q: %w", sockPath, err)
+	}
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		cerr := ln.Close()
+		rerr := os.Remove(sockPath)
+		return nil, errors.Join(fmt.Errorf("mcp: chmod 0600 socket %q: %w", sockPath, err), cerr, rerr)
+	}
+	return ln, nil
+}
+
+// ServeStdio serves newline-delimited JSON-RPC 2.0 frames directly over r/w for sessionID.
+// JSON-RPC notifications produce no output frame.
+func (s *Server) ServeStdio(ctx context.Context, sessionID string, r io.Reader, w io.Writer) error {
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadBytes('\n')
+		if len(bytes.TrimSpace(line)) > 0 {
+			var req RPCRequest
+			if jerr := json.Unmarshal(bytes.TrimSpace(line), &req); jerr != nil {
+				errResp := RPCResponse{
+					JSONRPC: "2.0",
+					Error:   &RPCError{Code: -32700, Message: "parse error: " + jerr.Error()},
+				}
+				if werr := writeJSONLine(w, errResp); werr != nil {
+					return werr
+				}
+			} else {
+				resp, hasResp := s.HandleRPCMessage(ctx, sessionID, req)
+				if hasResp {
+					if werr := writeJSONLine(w, resp); werr != nil {
+						return werr
+					}
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("mcp: read stdio frame: %w", err)
+		}
+	}
+}
+
+func writeJSONLine(w io.Writer, v any) error {
+	data, err := json.Marshal(v)
+	if err != nil {
+		return fmt.Errorf("mcp: marshal frame: %w", err)
+	}
+	data = append(data, '\n')
+	if _, err := w.Write(data); err != nil {
+		return fmt.Errorf("mcp: write stdio frame: %w", err)
+	}
+	return nil
+}
+
+// ProxyStdioToUnixIPC bridges newline-delimited MCP stdio frames to POST /internal/ipc/mcp
+// over the Unix domain socket at sockPath, suppressing output for HTTP 204 notification responses.
+func ProxyStdioToUnixIPC(ctx context.Context, sockPath, sessionID, bearerToken string, r io.Reader, w io.Writer) error {
+	if strings.TrimSpace(sockPath) == "" || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(bearerToken) == "" {
+		return errors.New("mcp: sockPath, sessionID, and bearerToken are required")
+	}
+	if len(sockPath) > MaxUnixSocketPathLen {
+		return fmt.Errorf("mcp: unix socket path length %d exceeds SUN_LEN safety limit %d", len(sockPath), MaxUnixSocketPathLen)
+	}
+	client := &http.Client{
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dctx, "unix", sockPath)
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	br := bufio.NewReader(r)
+	for {
+		line, err := br.ReadBytes('\n')
+		payload := bytes.TrimSpace(line)
+		if len(payload) > 0 {
+			req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/internal/ipc/mcp", bytes.NewReader(payload))
+			if rerr != nil {
+				return fmt.Errorf("mcp: build ipc request: %w", rerr)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Authorization", "Bearer "+bearerToken)
+			req.Header.Set("X-Ace-Session-ID", sessionID)
+
+			resp, derr := client.Do(req)
+			if derr != nil {
+				return fmt.Errorf("mcp: ipc request failed: %w", derr)
+			}
+			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+			closeErr := resp.Body.Close()
+			if readErr != nil {
+				return errors.Join(fmt.Errorf("mcp: read ipc response: %w", readErr), closeErr)
+			}
+			if closeErr != nil {
+				return fmt.Errorf("mcp: close ipc response: %w", closeErr)
+			}
+			if resp.StatusCode == http.StatusNoContent {
+				// JSON-RPC notification acknowledged with no response frame.
+			} else if resp.StatusCode >= 400 {
+				return fmt.Errorf("mcp: ipc HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			} else {
+				trimmed := bytes.TrimRight(body, "\r\n")
+				out := make([]byte, len(trimmed)+1)
+				copy(out, trimmed)
+				out[len(trimmed)] = '\n'
+				if _, werr := w.Write(out); werr != nil {
+					return fmt.Errorf("mcp: write proxied response: %w", werr)
+				}
+			}
+		}
+		if errors.Is(err, io.EOF) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("mcp: read stdio input: %w", err)
+		}
 	}
 }
 
@@ -365,13 +559,31 @@ func writeJSONError(w http.ResponseWriter, status int, code, msg string) {
 
 // HandleRPC processes a single JSON-RPC 2.0 request for an already-authenticated session.
 func (s *Server) HandleRPC(ctx context.Context, sessionID string, req RPCRequest) RPCResponse {
+	resp, _ := s.HandleRPCMessage(ctx, sessionID, req)
+	return resp
+}
+
+// HandleRPCMessage processes a single JSON-RPC 2.0 request or notification.
+// It returns hasResp == false for valid JSON-RPC 2.0 notifications (len(req.ID) == 0).
+func (s *Server) HandleRPCMessage(ctx context.Context, sessionID string, req RPCRequest) (RPCResponse, bool) {
+	if req.JSONRPC != "2.0" {
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Error:   &RPCError{Code: -32600, Message: "invalid jsonrpc version; must be \"2.0\""},
+		}, true
+	}
+	isNotification := len(bytes.TrimSpace(req.ID)) == 0
+	if isNotification {
+		return RPCResponse{}, false
+	}
 	rs := s.lookup(sessionID)
 	if rs == nil {
 		return RPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &RPCError{Code: -32001, Message: "unknown session"},
-		}
+		}, true
 	}
 
 	switch req.Method {
@@ -384,7 +596,13 @@ func (s *Server) HandleRPC(ctx context.Context, sessionID string, req RPCRequest
 				"capabilities":    map[string]any{"tools": map[string]any{}},
 				"serverInfo":      map[string]any{"name": "ace", "version": "0.1.0"},
 			},
-		}
+		}, true
+	case "ping":
+		return RPCResponse{
+			JSONRPC: "2.0",
+			ID:      req.ID,
+			Result:  map[string]any{},
+		}, true
 	case "tools/list":
 		rs.state.mu.Lock()
 		prof := rs.state.Profile
@@ -393,7 +611,7 @@ func (s *Server) HandleRPC(ctx context.Context, sessionID string, req RPCRequest
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result:  map[string]any{"tools": ListTools(prof)},
-		}
+		}, true
 	case "tools/call":
 		var params struct {
 			Name      string          `json:"name"`
@@ -404,20 +622,20 @@ func (s *Server) HandleRPC(ctx context.Context, sessionID string, req RPCRequest
 				JSONRPC: "2.0",
 				ID:      req.ID,
 				Error:   &RPCError{Code: -32602, Message: "invalid tools/call params: " + err.Error()},
-			}
+			}, true
 		}
 		res := s.callTool(ctx, rs.state, params.Name, params.Arguments)
 		return RPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Result:  res,
-		}
+		}, true
 	default:
 		return RPCResponse{
 			JSONRPC: "2.0",
 			ID:      req.ID,
 			Error:   &RPCError{Code: -32601, Message: fmt.Sprintf("method %q not found", req.Method)},
-		}
+		}, true
 	}
 }
 
@@ -461,11 +679,48 @@ func ListTools(profile config.ModelBehaviorProfile) []ToolDefinition {
 			InputSchema: map[string]any{
 				"type": "object",
 				"properties": map[string]any{
-					"title":         map[string]any{"type": "string"},
-					"reason":        map[string]any{"type": "string"},
-					"commands":      map[string]any{"type": "array"},
-					"verify_probe":  map[string]any{"type": "object"},
-					"quick_replies": map[string]any{"type": "array"},
+					"title":  map[string]any{"type": "string", "maxLength": MaxHandoffTitleRunes},
+					"reason": map[string]any{"type": "string"},
+					"commands": map[string]any{
+						"type": "array",
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"cmd":        map[string]any{"type": "string"},
+								"host_hint":  map[string]any{"type": "string"},
+								"copyable":   map[string]any{"type": "boolean"},
+								"risk_badge": map[string]any{"type": "string", "enum": []string{"privileged_or_destructive", "standard"}},
+							},
+							"required": []string{"cmd"},
+						},
+					},
+					"verify_probe": map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"cmd":         map[string]any{"type": "string"},
+							"backend":     map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
+							"lock_class":  map[string]any{"type": "string"},
+							"timeout_sec": map[string]any{"type": "integer", "minimum": 1},
+						},
+						"required": []string{"cmd"},
+					},
+					"quick_replies": map[string]any{
+						"type":     "array",
+						"minItems": 2,
+						"maxItems": 4,
+						"items": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"id":               map[string]any{"type": "string"},
+								"label":            map[string]any{"type": "string", "maxLength": MaxQuickReplyLabelRunes},
+								"reply_text":       map[string]any{"type": "string"},
+								"intent":           map[string]any{"type": "string", "enum": []string{"confirm", "error", "defer", "branch"}},
+								"action_mode":      map[string]any{"type": "string", "enum": []string{"send", "prefill_input"}},
+								"run_verify_probe": map[string]any{"type": "boolean"},
+							},
+							"required": []string{"id", "label", "reply_text", "intent", "action_mode"},
+						},
+					},
 				},
 				"required": []string{"title", "reason", "quick_replies"},
 			},
@@ -484,21 +739,42 @@ func ListTools(profile config.ModelBehaviorProfile) []ToolDefinition {
 	}
 
 	if !readOnly {
-		tools = append(tools, ToolDefinition{
-			Name:        "ace_edit",
-			Description: "Edit file(s) using the profile's configured edit strategy with atomic writes and Policy Broker checks.",
-			InputSchema: map[string]any{
+		var editSchema map[string]any
+		switch profile.EditStrategy.Mode {
+		case edit.ModeHashline:
+			editSchema = map[string]any{
 				"type": "object",
 				"properties": map[string]any{
 					"path":        map[string]any{"type": "string"},
 					"start_ref":   map[string]any{"type": "string"},
 					"end_ref":     map[string]any{"type": "string"},
 					"replacement": map[string]any{"type": "string"},
-					"old_text":    map[string]any{"type": "string"},
-					"new_text":    map[string]any{"type": "string"},
-					"patch":       map[string]any{"type": "string"},
 				},
-			},
+				"required": []string{"path", "start_ref", "end_ref", "replacement"},
+			}
+		case edit.ModeV4AApplyPatch:
+			editSchema = map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"patch": map[string]any{"type": "string"},
+				},
+				"required": []string{"patch"},
+			}
+		default:
+			editSchema = map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"path":     map[string]any{"type": "string"},
+					"old_text": map[string]any{"type": "string"},
+					"new_text": map[string]any{"type": "string"},
+				},
+				"required": []string{"path", "old_text", "new_text"},
+			}
+		}
+		tools = append(tools, ToolDefinition{
+			Name:        "ace_edit",
+			Description: "Edit file(s) using the profile's configured edit strategy with atomic writes and Policy Broker checks.",
+			InputSchema: editSchema,
 		})
 	}
 	if preset == "standard" {
@@ -529,7 +805,7 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 	case "ace_read":
 		rawOutput, isErr = s.toolRead(state, rawArgs)
 	case "ace_edit":
-		rawOutput, isErr = s.toolEdit(state, rawArgs)
+		rawOutput, isErr = s.toolEdit(ctx, state, rawArgs)
 	case "ace_shell":
 		rawOutput, isErr = s.toolShell(ctx, state, rawArgs)
 	case "ace_exec":
@@ -566,6 +842,11 @@ func (s *Server) toolRead(state *SessionState, rawArgs json.RawMessage) (string,
 	if strings.TrimSpace(args.Path) == "" {
 		return "ace_read: path is required", true
 	}
+	switch args.Mode {
+	case "", "raw", "hashline":
+	default:
+		return fmt.Sprintf("ace_read: invalid mode %q (want raw or hashline)", args.Mode), true
+	}
 	state.mu.Lock()
 	pctx := state.Policy
 	editMode := state.Profile.EditStrategy.Mode
@@ -578,9 +859,19 @@ func (s *Server) toolRead(state *SessionState, rawArgs json.RawMessage) (string,
 	if err != nil {
 		return err.Error(), true
 	}
+	info, err := os.Lstat(canon)
+	if err != nil {
+		return fmt.Sprintf("ace_read: %v", err), true
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Sprintf("ace_read: %q is not a regular file", args.Path), true
+	}
 	data, err := os.ReadFile(canon)
 	if err != nil {
 		return fmt.Sprintf("ace_read: %v", err), true
+	}
+	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
+		return fmt.Sprintf("ace_read: binary or invalid UTF-8 file %q rejected", args.Path), true
 	}
 	content := string(data)
 	mode := args.Mode
@@ -593,7 +884,7 @@ func (s *Server) toolRead(state *SessionState, rawArgs json.RawMessage) (string,
 	return content, false
 }
 
-func (s *Server) toolEdit(state *SessionState, rawArgs json.RawMessage) (string, bool) {
+func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
 		Path        string `json:"path"`
 		StartRef    string `json:"start_ref"`
@@ -606,6 +897,10 @@ func (s *Server) toolEdit(state *SessionState, rawArgs json.RawMessage) (string,
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
 	}
+
+	// Serialize plan-gate check, disk mutation, and EditedFiles update per session.
+	state.editMu.Lock()
+	defer state.editMu.Unlock()
 
 	state.mu.Lock()
 	pctx := state.Policy
@@ -673,6 +968,13 @@ func (s *Server) toolEdit(state *SessionState, rawArgs json.RawMessage) (string,
 		}
 	}
 
+	withLock := func(fn func() error) error {
+		if pctx.WorktreePath != "" {
+			return gitlock.WithWorktreeLock(ctx, pctx.WorktreePath, fn)
+		}
+		return fn()
+	}
+
 	switch prof.EditStrategy.Mode {
 	case edit.ModeHashline:
 		if strings.TrimSpace(args.Path) == "" {
@@ -685,7 +987,10 @@ func (s *Server) toolEdit(state *SessionState, rawArgs json.RawMessage) (string,
 		if err != nil {
 			return err.Error(), true
 		}
-		if _, err := edit.ApplyHashlineFile(canon, args.StartRef, args.EndRef, args.Replacement, maxLines, auth); err != nil {
+		if err := withLock(func() error {
+			_, eerr := edit.ApplyHashlineFile(canon, args.StartRef, args.EndRef, args.Replacement, maxLines, auth)
+			return eerr
+		}); err != nil {
 			return err.Error(), true
 		}
 		recordEdited([]string{args.Path})
@@ -702,8 +1007,12 @@ func (s *Server) toolEdit(state *SessionState, rawArgs json.RawMessage) (string,
 		if err := checkPlanGate(targets); err != nil {
 			return err.Error(), true
 		}
-		touched, err := edit.ApplyV4APatch(pctx.WorktreePath, args.Patch, maxLines, auth)
-		if err != nil {
+		var touched []string
+		if err := withLock(func() error {
+			var eerr error
+			touched, eerr = edit.ApplyV4APatch(pctx.WorktreePath, args.Patch, maxLines, auth)
+			return eerr
+		}); err != nil {
 			return err.Error(), true
 		}
 		recordEdited(touched)
@@ -721,8 +1030,12 @@ func (s *Server) toolEdit(state *SessionState, rawArgs json.RawMessage) (string,
 		if err != nil {
 			return err.Error(), true
 		}
-		_, stage, err := edit.ApplyFuzzy4StageFile(canon, args.OldText, args.NewText, maxLines, auth)
-		if err != nil {
+		var stage int
+		if err := withLock(func() error {
+			var eerr error
+			_, stage, eerr = edit.ApplyFuzzy4StageFile(canon, args.OldText, args.NewText, maxLines, auth)
+			return eerr
+		}); err != nil {
 			return err.Error(), true
 		}
 		recordEdited([]string{args.Path})
@@ -778,6 +1091,30 @@ func (s *Server) toolShell(ctx context.Context, state *SessionState, rawArgs jso
 	return out, false
 }
 
+func validateBackendAndLockClass(backend, lockClass string) (string, string, error) {
+	b := backend
+	if b == "" {
+		b = "default"
+	}
+	switch b {
+	case "default", "local", "offload":
+	default:
+		return "", "", fmt.Errorf("invalid backend %q (want default, local, or offload)", backend)
+	}
+	lc := lockClass
+	if lc == "" {
+		lc = "light"
+	}
+	switch lc {
+	case "light", "heavy":
+	default:
+		if dev, ok := strings.CutPrefix(lc, "device:"); !ok || strings.TrimSpace(dev) == "" {
+			return "", "", fmt.Errorf("invalid lock_class %q (want light, heavy, or device:<name>)", lockClass)
+		}
+	}
+	return b, lc, nil
+}
+
 func (s *Server) toolExec(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
 		Cmd       string `json:"cmd"`
@@ -790,23 +1127,24 @@ func (s *Server) toolExec(ctx context.Context, state *SessionState, rawArgs json
 	if strings.TrimSpace(args.Cmd) == "" {
 		return "ace_exec: cmd is required", true
 	}
+	backend, lockClass, verr := validateBackendAndLockClass(args.Backend, args.LockClass)
+	if verr != nil {
+		return "ace_exec: " + verr.Error(), true
+	}
+
+	state.mu.Lock()
+	pctx := state.Policy
+	state.mu.Unlock()
+
+	if err := s.policy.CheckShellCommand(pctx, args.Cmd); err != nil {
+		return err.Error(), true
+	}
 	if s.exec == nil {
 		return "ace_exec: execution backend unavailable", true
 	}
-	backend := args.Backend
-	if backend == "" {
-		backend = "default"
-	}
-	lockClass := args.LockClass
-	if lockClass == "" {
-		lockClass = "light"
-	}
-	state.mu.Lock()
-	sessionID := state.Policy.SessionID
-	state.mu.Unlock()
 
 	res, err := s.exec.SubmitOrRun(ctx, ExecRequest{
-		SessionID: sessionID,
+		SessionID: pctx.SessionID,
 		Cmd:       args.Cmd,
 		Backend:   backend,
 		LockClass: lockClass,
@@ -898,6 +1236,9 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 		}
 		seenReplyID[qr.ID] = true
 
+		if strings.TrimSpace(qr.Label) == "" {
+			return fmt.Sprintf("ace_request_handoff: quick_replies[%d].label must not be blank", i), true
+		}
 		labelLen := utf8.RuneCountInString(qr.Label)
 		if labelLen < 1 || labelLen > MaxQuickReplyLabelRunes {
 			return fmt.Sprintf("ace_request_handoff: quick_replies[%d].label length %d must be 1..%d runes", i, labelLen, MaxQuickReplyLabelRunes), true
@@ -918,11 +1259,17 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 		if qr.RunVerifyProbe && (qr.Intent != "confirm" || qr.ActionMode != "send") {
 			return fmt.Sprintf("ace_request_handoff: quick_replies[%d].run_verify_probe allowed only when intent==\"confirm\" and action_mode==\"send\"", i), true
 		}
+		if qr.RunVerifyProbe && args.VerifyProbe == nil {
+			return fmt.Sprintf("ace_request_handoff: quick_replies[%d].run_verify_probe requires verify_probe", i), true
+		}
 	}
 
-	// Always overwrite risk_badge server-side.
+	// Validate commands non-empty and always overwrite risk_badge server-side.
 	commands := make([]HandoffCommand, len(args.Commands))
 	for i, c := range args.Commands {
+		if strings.TrimSpace(c.Cmd) == "" {
+			return fmt.Sprintf("ace_request_handoff: commands[%d].cmd is required", i), true
+		}
 		c.RiskBadge = ClassifyCommandRisk(c.Cmd)
 		commands[i] = c
 	}
@@ -932,8 +1279,17 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 	turnSeq := state.TurnSeq
 	state.mu.Unlock()
 
-	// Policy Broker Check #1: validate verify_probe.cmd BEFORE inserting any handoff_cards row.
-	if args.VerifyProbe != nil && strings.TrimSpace(args.VerifyProbe.Cmd) != "" {
+	// Policy Broker Check #1: validate verify_probe fields and cmd BEFORE inserting any handoff_cards row.
+	if args.VerifyProbe != nil {
+		if strings.TrimSpace(args.VerifyProbe.Cmd) == "" {
+			return "ace_request_handoff: verify_probe.cmd is required", true
+		}
+		if _, _, verr := validateBackendAndLockClass(args.VerifyProbe.Backend, args.VerifyProbe.LockClass); verr != nil {
+			return "ace_request_handoff: verify_probe " + verr.Error(), true
+		}
+		if args.VerifyProbe.TimeoutSec <= 0 {
+			return "ace_request_handoff: verify_probe.timeout_sec must be > 0", true
+		}
 		if _, err := s.policy.ValidateReadOnlyProbe(pctx, args.VerifyProbe.Cmd); err != nil {
 			return fmt.Sprintf("ace_request_handoff: verify_probe rejected by policy: %v", err), true
 		}
@@ -1027,7 +1383,11 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 	if pctx.PrimaryProjectID == nil || *pctx.PrimaryProjectID == "" {
 		return "ace_fact_append: refused on Projectless General session (no git repository)", true
 	}
-	sha, err := knowledge.AppendFact(ctx, pctx.WorktreePath, args.Entry, s.knowledgeOpts)
+	kopts := s.knowledgeOpts
+	if kopts.Clock == nil {
+		kopts.Clock = s.clock
+	}
+	sha, err := knowledge.AppendFact(ctx, pctx.WorktreePath, args.Entry, kopts)
 	if err != nil {
 		return fmt.Sprintf("ace_fact_append: %v", err), true
 	}
@@ -1050,7 +1410,10 @@ func (s *Server) spillAndTruncate(ctx context.Context, state *SessionState, tool
 
 	var blobSHA string
 	nowUnix := s.clock.Now().Unix()
-	if len(rawOut) > blobs.ZstdThresholdBytes && s.blobs != nil {
+	if len(rawOut) > blobs.ZstdThresholdBytes {
+		if s.blobs == nil {
+			return "", errors.New("mcp: blob store required to spill tool output > 16 KiB")
+		}
 		rec, err := s.blobs.PutBytes(ctx, []byte(rawOut), "text/plain")
 		if err != nil {
 			return "", fmt.Errorf("spill blob: %w", err)
@@ -1091,25 +1454,32 @@ func truncateOutput(rawOut string, maxLines int, blobSHA string) string {
 	if strings.HasSuffix(rawOut, "\n") && len(lines) > 0 {
 		lines = lines[:len(lines)-1]
 	}
+	omitted := 0
+	joined := rawOut
 	if maxLines > 0 && len(lines) > maxLines {
 		headCount := maxLines / 2
 		tailCount := maxLines - headCount
-		omitted := len(lines) - headCount - tailCount
+		omitted = len(lines) - headCount - tailCount
 		banner := formatTruncationBanner(omitted, len(rawOut), blobSHA)
 		out := make([]string, 0, headCount+1+tailCount)
 		out = append(out, lines[:headCount]...)
 		out = append(out, banner)
 		out = append(out, lines[len(lines)-tailCount:]...)
-		return strings.Join(out, "\n")
+		joined = strings.Join(out, "\n")
 	}
-	if blobSHA != "" && len(rawOut) > blobs.ZstdThresholdBytes {
-		banner := formatTruncationBanner(0, len(rawOut), blobSHA)
-		half := (blobs.ZstdThresholdBytes - 256) / 2
-		head := truncateUTF8Bytes(rawOut, half)
-		tail := suffixUTF8Bytes(rawOut, half)
+	if len(joined) > blobs.ZstdThresholdBytes {
+		banner := formatTruncationBanner(omitted, len(rawOut), blobSHA)
+		budget := blobs.ZstdThresholdBytes - len(banner) - 2
+		if budget < 0 {
+			budget = 0
+		}
+		headBudget := budget / 2
+		tailBudget := budget - headBudget
+		head := truncateUTF8Bytes(joined, headBudget)
+		tail := suffixUTF8Bytes(joined, tailBudget)
 		return head + "\n" + banner + "\n" + tail
 	}
-	return rawOut
+	return joined
 }
 
 func formatTruncationBanner(omittedLines, totalBytes int, blobSHA string) string {

@@ -4,15 +4,22 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
@@ -23,10 +30,12 @@ import (
 )
 
 type stubExec struct {
-	out string
+	out   string
+	calls atomic.Int64
 }
 
 func (se *stubExec) SubmitOrRun(_ context.Context, req mcp.ExecRequest) (mcp.ExecResult, error) {
+	se.calls.Add(1)
 	if se.out != "" {
 		return mcp.ExecResult{Status: "passed", ExitCode: 0, Output: se.out}, nil
 	}
@@ -192,8 +201,48 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 		t.Fatalf("read_only standard tools = %v, want %v", got, wantROStd)
 	}
 
-	// 2. Per-session IPC bearer token authentication.
-	srv, store, _, sid, tokA, wt := setupMCPFixture(t, minProf, false, &stubExec{})
+	// 1b. Verify complete JSON schemas on ace_request_handoff and strategy-tailored ace_edit.
+	var v4aProf config.ModelBehaviorProfile
+	v4aProf.ToolPreset.Preset = "minimal"
+	v4aProf.EditStrategy.Mode = edit.ModeV4AApplyPatch
+	findTool := func(defs []mcp.ToolDefinition, name string) mcp.ToolDefinition {
+		t.Helper()
+		for _, d := range defs {
+			if d.Name == name {
+				return d
+			}
+		}
+		t.Fatalf("tool %q missing from %v", name, defs)
+		return mcp.ToolDefinition{}
+	}
+	handoffSchema := findTool(mcp.ListTools(minProf), "ace_request_handoff").InputSchema
+	hProps := handoffSchema["properties"].(map[string]any)
+	qrSchema := hProps["quick_replies"].(map[string]any)
+	if qrSchema["minItems"] != 2 || qrSchema["maxItems"] != 4 || qrSchema["items"] == nil {
+		t.Fatalf("incomplete quick_replies schema: %+v", qrSchema)
+	}
+	if hProps["commands"].(map[string]any)["items"] == nil {
+		t.Fatalf("commands schema missing items: %+v", hProps["commands"])
+	}
+	if hProps["verify_probe"].(map[string]any)["properties"] == nil {
+		t.Fatalf("verify_probe schema missing properties: %+v", hProps["verify_probe"])
+	}
+	hashEditReq := findTool(mcp.ListTools(minProf), "ace_edit").InputSchema["required"].([]string)
+	if !reflect.DeepEqual(hashEditReq, []string{"path", "start_ref", "end_ref", "replacement"}) {
+		t.Fatalf("hashline ace_edit required=%v", hashEditReq)
+	}
+	v4aEditReq := findTool(mcp.ListTools(v4aProf), "ace_edit").InputSchema["required"].([]string)
+	if !reflect.DeepEqual(v4aEditReq, []string{"patch"}) {
+		t.Fatalf("v4a ace_edit required=%v", v4aEditReq)
+	}
+	fuzzyEditReq := findTool(mcp.ListTools(stdProf), "ace_edit").InputSchema["required"].([]string)
+	if !reflect.DeepEqual(fuzzyEditReq, []string{"path", "old_text", "new_text"}) {
+		t.Fatalf("fuzzy ace_edit required=%v", fuzzyEditReq)
+	}
+
+	// 2. Per-session IPC bearer token authentication on tools/call (exact JSON error schema + 0 execs).
+	execStub := &stubExec{}
+	srv, store, _, sid, tokA, wt := setupMCPFixture(t, minProf, false, execStub)
 	tokB, err := mcp.GenerateIPCToken()
 	if err != nil {
 		t.Fatalf("GenerateIPCToken B: %v", err)
@@ -205,21 +254,21 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 		t.Fatalf("register session-B: %v", err)
 	}
 	handler := srv.NewIPCHandler()
-	rpcBody := `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	execBody := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ace_exec","arguments":{"cmd":"echo hi"}}}`
 	authCases := []struct {
-		name   string
-		auth   string
-		sid    string
-		wantSt int
+		name     string
+		auth     string
+		sid      string
+		wantSt   int
+		wantCode string
 	}{
-		{"missing_token", "", sid, http.StatusUnauthorized},
-		{"wrong_token", "Bearer deadbeef", sid, http.StatusForbidden},
-		{"cross_session_token", "Bearer " + tokB, sid, http.StatusForbidden},
-		{"valid_token", "Bearer " + tokA, sid, http.StatusOK},
+		{"missing_token", "", sid, http.StatusUnauthorized, "unauthorized"},
+		{"wrong_token", "Bearer deadbeef", sid, http.StatusForbidden, "forbidden"},
+		{"cross_session_token", "Bearer " + tokB, sid, http.StatusForbidden, "forbidden"},
 	}
 	for _, tc := range authCases {
 		t.Run("auth/"+tc.name, func(t *testing.T) {
-			req := httptest.NewRequest(http.MethodPost, "http://unix/internal/ipc/mcp", bytes.NewBufferString(rpcBody))
+			req := httptest.NewRequest(http.MethodPost, "http://unix/internal/ipc/mcp", bytes.NewBufferString(execBody))
 			req.Header.Set("X-Ace-Session-ID", tc.sid)
 			if tc.auth != "" {
 				req.Header.Set("Authorization", tc.auth)
@@ -229,7 +278,31 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 			if rec.Code != tc.wantSt {
 				t.Fatalf("status=%d, want %d (body=%s)", rec.Code, tc.wantSt, rec.Body.String())
 			}
+			var errEnv struct {
+				Error struct {
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if jerr := json.Unmarshal(rec.Body.Bytes(), &errEnv); jerr != nil {
+				t.Fatalf("decode error JSON %q: %v", rec.Body.String(), jerr)
+			}
+			if errEnv.Error.Code != tc.wantCode || errEnv.Error.Message == "" {
+				t.Fatalf("error envelope = %+v, want code=%q non-empty message", errEnv, tc.wantCode)
+			}
+			if execStub.calls.Load() != 0 {
+				t.Fatalf("execStub.calls=%d on rejected auth %s, want 0", execStub.calls.Load(), tc.name)
+			}
 		})
+	}
+	// Valid token succeeds on tools/call ace_exec; ace_edit auth rejections leave file untouched.
+	validReq := httptest.NewRequest(http.MethodPost, "http://unix/internal/ipc/mcp", bytes.NewBufferString(execBody))
+	validReq.Header.Set("X-Ace-Session-ID", sid)
+	validReq.Header.Set("Authorization", "Bearer "+tokA)
+	validRec := httptest.NewRecorder()
+	handler.ServeHTTP(validRec, validReq)
+	if validRec.Code != http.StatusOK || execStub.calls.Load() != 1 {
+		t.Fatalf("valid ace_exec got status=%d calls=%d body=%s", validRec.Code, execStub.calls.Load(), validRec.Body.String())
 	}
 
 	// 3. ace_read emits line:hash4| prefixes in hashline mode.
@@ -239,6 +312,23 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 	for _, f := range []string{f1, f2, f3} {
 		if err := os.WriteFile(f, []byte("orig\n"), 0o644); err != nil {
 			t.Fatalf("write %s: %v", f, err)
+		}
+	}
+	origRef := "1:" + edit.Hash4("orig")
+	editBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"ace_edit","arguments":{"path":"f1.txt","start_ref":%q,"end_ref":%q,"replacement":"pwn"}}}`, origRef, origRef)
+	for _, tc := range authCases {
+		req := httptest.NewRequest(http.MethodPost, "http://unix/internal/ipc/mcp", bytes.NewBufferString(editBody))
+		req.Header.Set("X-Ace-Session-ID", tc.sid)
+		if tc.auth != "" {
+			req.Header.Set("Authorization", tc.auth)
+		}
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		if rec.Code != tc.wantSt {
+			t.Fatalf("ace_edit auth %s status=%d, want %d", tc.name, rec.Code, tc.wantSt)
+		}
+		if got, err := os.ReadFile(f1); err != nil || string(got) != "orig\n" {
+			t.Fatalf("f1 mutated on rejected ace_edit auth %s: (%q, %v)", tc.name, got, err)
 		}
 	}
 	readRes := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "f1.txt", "mode": "hashline"})
@@ -251,7 +341,6 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 	}
 
 	// 4. require_plan_above_files = 3: File 1 & File 2 ok, File 3 rejected (0 bytes changed) until RecordPlan.
-	origRef := "1:" + edit.Hash4("orig")
 	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "f1.txt", "start_ref": origRef, "end_ref": origRef, "replacement": "edit1"}); r.IsError {
 		t.Fatalf("edit f1 failed: %s", r.Content[0].Text)
 	}
@@ -352,10 +441,28 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 	if r := callMCPTool(t, srv, sid, "ace_request_handoff", map[string]any{
 		"title":         "t",
 		"reason":        "r",
-		"verify_probe":  map[string]any{"cmd": "sudo rm -rf /"},
+		"verify_probe":  map[string]any{"cmd": "sudo rm -rf /", "timeout_sec": 30},
 		"quick_replies": baseReplies,
 	}); !r.IsError {
 		t.Fatal("expected mutating verify_probe rejected by Check #1")
+	}
+	// P2-1 negative handoff validations (verify_probe missing/invalid fields, blank label, empty command).
+	handoffBadCases := []struct {
+		name string
+		args map[string]any
+	}{
+		{"empty_probe_cmd", map[string]any{"title": "t", "reason": "r", "verify_probe": map[string]any{"cmd": "   ", "timeout_sec": 10}, "quick_replies": baseReplies}},
+		{"zero_timeout", map[string]any{"title": "t", "reason": "r", "verify_probe": map[string]any{"cmd": "git status", "timeout_sec": 0}, "quick_replies": baseReplies}},
+		{"bad_backend", map[string]any{"title": "t", "reason": "r", "verify_probe": map[string]any{"cmd": "git status", "backend": "cloud", "timeout_sec": 10}, "quick_replies": baseReplies}},
+		{"bad_lock_class", map[string]any{"title": "t", "reason": "r", "verify_probe": map[string]any{"cmd": "git status", "lock_class": "device:", "timeout_sec": 10}, "quick_replies": baseReplies}},
+		{"run_probe_without_probe", map[string]any{"title": "t", "reason": "r", "quick_replies": baseReplies}},
+		{"whitespace_label", map[string]any{"title": "t", "reason": "r", "quick_replies": []mcp.QuickReply{{ID: "a", Label: "   ", ReplyText: "r", Intent: "confirm", ActionMode: "send"}, {ID: "b", Label: "ok", ReplyText: "r", Intent: "defer", ActionMode: "send"}}}},
+		{"empty_command_cmd", map[string]any{"title": "t", "reason": "r", "commands": []map[string]any{{"cmd": "   "}}, "quick_replies": []mcp.QuickReply{{ID: "a", Label: "ok", ReplyText: "r", Intent: "confirm", ActionMode: "send"}, {ID: "b", Label: "no", ReplyText: "r", Intent: "defer", ActionMode: "send"}}}},
+	}
+	for _, tc := range handoffBadCases {
+		if r := callMCPTool(t, srv, sid, "ace_request_handoff", tc.args); !r.IsError {
+			t.Fatalf("handoff case %s unexpectedly succeeded", tc.name)
+		}
 	}
 	if got := countCards(); got != 0 {
 		t.Fatalf("handoff_cards count=%d after rejections, want 0", got)
@@ -369,7 +476,7 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 			{"cmd": "sudo systemctl restart foo", "copyable": true, "risk_badge": "standard"},
 			{"cmd": "git status --short", "copyable": true, "risk_badge": "privileged_or_destructive"},
 		},
-		"verify_probe":  map[string]any{"cmd": "git status --short"},
+		"verify_probe":  map[string]any{"cmd": "git status --short", "backend": "local", "lock_class": "light", "timeout_sec": 30},
 		"quick_replies": baseReplies,
 	})
 	if okRes.IsError {
@@ -459,5 +566,356 @@ func TestMCPOutputTruncationAnd16KiBCASSpill(t *testing.T) {
 	}
 	if string(gotBlob) != fullOutput {
 		t.Fatalf("CAS blob content mismatch: got %d bytes, want %d bytes", len(gotBlob), len(fullOutput))
+	}
+
+	// Long-line (> 16 KiB within <= maxLines) and line-truncated-still->16KiB cases must stay <= 16 KiB inline.
+	longLine := strings.Repeat("漢", 2000) // 6000 bytes per line (valid UTF-8)
+	longLines := make([]string, 8)
+	for i := range longLines {
+		longLines[i] = fmt.Sprintf("L%d:%s", i, longLine)
+	}
+	longOut := strings.Join(longLines, "\n") + "\n" // ~48 KiB in 8 lines (<= maxLines=40)
+	srvLong, storeLong, blobLong, sidLong, _, _ := setupMCPFixture(t, prof, false, &stubExec{out: longOut})
+	longRes := callMCPTool(t, srvLong, sidLong, "ace_exec", map[string]string{"cmd": "emit-long-lines"})
+	if longRes.IsError {
+		t.Fatalf("ace_exec long lines failed: %s", longRes.Content[0].Text)
+	}
+	longText := longRes.Content[0].Text
+	if len(longText) > blobs.ZstdThresholdBytes {
+		t.Fatalf("long-line inline output=%d bytes > %d", len(longText), blobs.ZstdThresholdBytes)
+	}
+	if !utf8.ValidString(longText) || !strings.Contains(longText, "cas:sha256:") {
+		t.Fatalf("long-line output invalid UTF-8 or missing cas ref")
+	}
+	var longSHA, longRel, longComp string
+	if err := storeLong.Reader().QueryRowContext(context.Background(), `
+		SELECT e.payload_blob_sha256, a.storage_rel_path, a.compression
+		FROM events e JOIN attachments a ON a.sha256 = e.payload_blob_sha256
+		WHERE e.session_id = ? AND e.kind = 'tool_group'
+		ORDER BY e.seq DESC LIMIT 1;`, sidLong).Scan(&longSHA, &longRel, &longComp); err != nil {
+		t.Fatalf("query long-line blob: %v", err)
+	}
+	if gotLongBlob, err := blobLong.Get(longRel, longComp); err != nil || string(gotLongBlob) != longOut {
+		t.Fatalf("long-line blob round-trip failed: err=%v len=%d want=%d", err, len(gotLongBlob), len(longOut))
+	}
+	if !strings.Contains(longText, "cas:sha256:"+longSHA) {
+		t.Fatalf("long-line banner missing sha256 %s", longSHA)
+	}
+
+	// Over-maxLines AND still > 16 KiB after line truncation.
+	bigLines := make([]string, 60)
+	for i := range bigLines {
+		bigLines[i] = fmt.Sprintf("B%02d:%s", i, strings.Repeat("Z", 1024))
+	}
+	bigOut := strings.Join(bigLines, "\n") + "\n"
+	srvBig, _, _, sidBig, _, _ := setupMCPFixture(t, prof, false, &stubExec{out: bigOut})
+	bigRes := callMCPTool(t, srvBig, sidBig, "ace_exec", map[string]string{"cmd": "emit-big-lines"})
+	if bigRes.IsError || len(bigRes.Content[0].Text) > blobs.ZstdThresholdBytes || !strings.Contains(bigRes.Content[0].Text, "cas:sha256:") {
+		t.Fatalf("big-lines truncation failed: err=%v len=%d", bigRes.IsError, len(bigRes.Content[0].Text))
+	}
+
+	// Nil blobs.Store must fail closed when output > 16 KiB.
+	broker := policy.NewBroker(&config.DaemonConfig{DataDir: t.TempDir()})
+	noBlobSrv := mcp.NewServer(nil, nil, broker, mcp.WithExecSubmitter(&stubExec{out: longOut}))
+	if err := noBlobSrv.RegisterSession("nb1", "tok", &mcp.SessionState{
+		Policy:  policy.SessionContext{SessionID: "nb1", WorktreePath: t.TempDir(), Mode: "act"},
+		Profile: prof,
+	}); err != nil {
+		t.Fatalf("register nb1: %v", err)
+	}
+	if r := callMCPTool(t, noBlobSrv, "nb1", "ace_exec", map[string]string{"cmd": "emit"}); !r.IsError {
+		t.Fatal("expected nil blobs.Store to return isError=true for >16KiB output")
+	}
+}
+
+func TestMCPWave2AuditFixesAndTransports(t *testing.T) {
+	// 1. ace_exec validates backend/lock_class and runs Policy Broker BEFORE SubmitOrRun.
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	stdProf.EditStrategy.MaxSingleEditLines = 5
+	stdProf.EditStrategy.BlockShellFileMutation = true
+	stdProf.WorkflowPolicy.RequirePlanAboveFiles = 2
+	execStub := &stubExec{}
+	srv, _, _, sid, tok, wt := setupMCPFixture(t, stdProf, false, execStub)
+
+	badExecs := []map[string]string{
+		{"cmd": "echo ok", "backend": "invalid"},
+		{"cmd": "echo ok", "lock_class": "medium"},
+		{"cmd": "echo ok", "lock_class": "device:"},
+		{"cmd": "rm -rf foo"},
+		{"cmd": "sudo id"},
+	}
+	for _, args := range badExecs {
+		if r := callMCPTool(t, srv, sid, "ace_exec", args); !r.IsError {
+			t.Fatalf("ace_exec %v unexpectedly succeeded", args)
+		}
+	}
+	if execStub.calls.Load() != 0 {
+		t.Fatalf("execStub.calls=%d on rejected ace_exec calls, want 0", execStub.calls.Load())
+	}
+
+	// 2. replanRequired block -> RecordPlan clears it -> AdvanceTurn resets plan tracking.
+	target := filepath.Join(wt, "a.txt")
+	target2 := filepath.Join(wt, "b.txt")
+	for _, p := range []string{target, target2} {
+		if err := os.WriteFile(p, []byte("one\ntwo\n"), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	if !srv.UpdateSessionPolicy(sid, func(pc *policy.SessionContext) { pc.ReplanRequired = true }) {
+		t.Fatal("UpdateSessionPolicy failed")
+	}
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "a.txt", "old_text": "one", "new_text": "ONE"}); !r.IsError {
+		t.Fatal("expected edit blocked while ReplanRequired=true")
+	}
+	if got, err := os.ReadFile(target); err != nil || string(got) != "one\ntwo\n" {
+		t.Fatalf("a.txt mutated while ReplanRequired: (%q, %v)", got, err)
+	}
+	if !srv.RecordPlan(sid) {
+		t.Fatal("RecordPlan failed")
+	}
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "a.txt", "old_text": "one", "new_text": "ONE"}); r.IsError {
+		t.Fatalf("edit after RecordPlan failed: %s", r.Content[0].Text)
+	}
+	// MaxSingleEditLines=5 enforcement.
+	if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": "a.txt", "old_text": "ONE", "new_text": "1\n2\n3\n4\n5\n6"}); !r.IsError {
+		t.Fatal("expected MaxSingleEditLines=5 rejection")
+	}
+	// AdvanceTurn resets PlanRecorded/EditedFiles; concurrent edits serialize safely under -race.
+	if !srv.AdvanceTurn(sid, 2) {
+		t.Fatal("AdvanceTurn failed")
+	}
+	var wg sync.WaitGroup
+	var okEdits atomic.Int64
+	start := make(chan struct{})
+	for _, rel := range []string{"a.txt", "b.txt"} {
+		wg.Add(1)
+		go func(f string) {
+			defer wg.Done()
+			<-start
+			oldLine := "ONE"
+			if f == "b.txt" {
+				oldLine = "one"
+			}
+			r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{"path": f, "old_text": oldLine, "new_text": "CONC"})
+			if !r.IsError {
+				okEdits.Add(1)
+			}
+		}(rel)
+	}
+	close(start)
+	wg.Wait()
+	if okEdits.Load() != 1 {
+		t.Fatalf("concurrent edits with RequirePlanAboveFiles=2: okEdits=%d, want 1", okEdits.Load())
+	}
+
+	// 3. v4a_apply_patch via ace_edit.
+	var v4aProf config.ModelBehaviorProfile
+	v4aProf.ToolPreset.Preset = "standard"
+	v4aProf.EditStrategy.Mode = edit.ModeV4AApplyPatch
+	v4aProf.EditStrategy.MaxSingleEditLines = 20
+	vSrv, _, _, vSID, _, vWT := setupMCPFixture(t, v4aProf, false, &stubExec{})
+	patch := "*** Begin Patch\n*** Add File: created.txt\n+hello\n*** End Patch\n"
+	if r := callMCPTool(t, vSrv, vSID, "ace_edit", map[string]string{"patch": patch}); r.IsError {
+		t.Fatalf("v4a ace_edit failed: %s", r.Content[0].Text)
+	}
+	if got, err := os.ReadFile(filepath.Join(vWT, "created.txt")); err != nil || string(got) != "hello\n" {
+		t.Fatalf("created.txt got (%q, %v)", got, err)
+	}
+
+	// 4. ace_read hardening: invalid mode, directory, FIFO, NUL binary, invalid UTF-8.
+	if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "a.txt", "mode": "bogus"}); !r.IsError {
+		t.Fatal("expected invalid ace_read mode rejected")
+	}
+	subDir := filepath.Join(wt, "adir")
+	if err := os.MkdirAll(subDir, 0o755); err != nil {
+		t.Fatalf("mkdir adir: %v", err)
+	}
+	if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "adir"}); !r.IsError {
+		t.Fatal("expected dir ace_read rejected")
+	}
+	fifoPath := filepath.Join(wt, "pipe.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "pipe.fifo"}); !r.IsError {
+		t.Fatal("expected FIFO ace_read rejected")
+	}
+	if err := os.WriteFile(filepath.Join(wt, "bin.dat"), []byte("a\x00b"), 0o644); err != nil {
+		t.Fatalf("write bin.dat: %v", err)
+	}
+	if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "bin.dat"}); !r.IsError {
+		t.Fatal("expected binary NUL ace_read rejected")
+	}
+	if err := os.WriteFile(filepath.Join(wt, "badutf8.txt"), []byte{0xff, 0xfe}, 0o644); err != nil {
+		t.Fatalf("write badutf8.txt: %v", err)
+	}
+	if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "badutf8.txt"}); !r.IsError {
+		t.Fatal("expected invalid UTF-8 ace_read rejected")
+	}
+
+	// 5. ace_shell: positive, policy-denied, and context-cancel PGID kill.
+	if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "echo shell-ok"}); r.IsError || strings.TrimSpace(r.Content[0].Text) != "shell-ok" {
+		t.Fatalf("ace_shell positive got isErr=%v text=%q", r.IsError, r.Content[0].Text)
+	}
+	if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "rm a.txt"}); !r.IsError {
+		t.Fatal("expected policy-denied ace_shell rejected")
+	}
+	pidFile := filepath.Join(wt, "child.pid")
+	hangScript := filepath.Join(wt, "hang.sh")
+	if err := os.WriteFile(hangScript, []byte("#!/bin/sh\nsleep 60 &\necho $! > \"$1\"\nwait\n"), 0o755); err != nil {
+		t.Fatalf("write hang.sh: %v", err)
+	}
+	cancelCtx, cancel := context.WithCancel(context.Background())
+	shellDone := make(chan mcp.CallToolResult, 1)
+	go func() {
+		params, merr := json.Marshal(map[string]any{
+			"name":      "ace_shell",
+			"arguments": map[string]string{"cmd": fmt.Sprintf("sh %s %s", hangScript, pidFile)},
+		})
+		if merr != nil {
+			t.Errorf("marshal params: %v", merr)
+			return
+		}
+		resp := srv.HandleRPC(cancelCtx, sid, mcp.RPCRequest{JSONRPC: "2.0", ID: json.RawMessage("9"), Method: "tools/call", Params: params})
+		res, _ := resp.Result.(mcp.CallToolResult)
+		shellDone <- res
+	}()
+	// Wait for pidfile using bounded ticker (no time.Sleep).
+	waitDeadline := time.NewTimer(5 * time.Second)
+	defer waitDeadline.Stop()
+	poll := time.NewTicker(5 * time.Millisecond)
+	defer poll.Stop()
+	childPID := 0
+	for childPID == 0 {
+		select {
+		case <-waitDeadline.C:
+			cancel()
+			t.Fatal("timed out waiting for ace_shell child pidfile")
+		case <-poll.C:
+			data, rerr := os.ReadFile(pidFile)
+			if rerr == nil {
+				if p, perr := strconv.Atoi(strings.TrimSpace(string(data))); perr == nil && p > 0 {
+					childPID = p
+				}
+			}
+		}
+	}
+	cancel()
+	resCancel := <-shellDone
+	if !resCancel.IsError {
+		t.Fatalf("expected canceled ace_shell to return isError=true")
+	}
+	reapDeadline := time.NewTimer(5 * time.Second)
+	defer reapDeadline.Stop()
+	for {
+		err := syscall.Kill(childPID, 0)
+		if errors.Is(err, syscall.ESRCH) {
+			break
+		}
+		select {
+		case <-reapDeadline.C:
+			t.Fatalf("ace_shell child pid %d still alive after cancel: %v", childPID, err)
+		case <-poll.C:
+		}
+	}
+
+	// 6. Positive ace_fact_append against a real git repository.
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test User"},
+		{"config", "user.email", "test@example.local"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+	factRes := callMCPTool(t, srv, sid, "ace_fact_append", map[string]string{"entry": "Verify MCP positive fact append."})
+	if factRes.IsError {
+		t.Fatalf("positive ace_fact_append failed: %s", factRes.Content[0].Text)
+	}
+	var factOut struct {
+		CommitSHA string `json:"commit_sha"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(factRes.Content[0].Text), &factOut); err != nil {
+		t.Fatalf("unmarshal factOut: %v", err)
+	}
+	if factOut.CommitSHA == "" || factOut.Path != ".ace/facts.md" {
+		t.Fatalf("unexpected factOut: %+v", factOut)
+	}
+
+	// 7. JSON-RPC 2.0 validation, ping, notifications (204/no frame), ServeStdio, ListenUnixIPC 0600 & SUN_LEN, ProxyStdioToUnixIPC.
+	badVer := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{JSONRPC: "1.0", ID: json.RawMessage("1"), Method: "ping"})
+	if badVer.Error == nil || badVer.Error.Code != -32600 {
+		t.Fatalf("expected -32600 on jsonrpc 1.0, got %+v", badVer)
+	}
+	longSock := filepath.Join(t.TempDir(), strings.Repeat("a", mcp.MaxUnixSocketPathLen)+".sock")
+	if _, err := mcp.ListenUnixIPC(longSock); err == nil {
+		t.Fatal("expected ListenUnixIPC to reject >104-byte socket path")
+	}
+	// Short socket path under /tmp for SUN_LEN <= 104 portability.
+	sockDir, err := os.MkdirTemp("", "acemcp-")
+	if err != nil {
+		t.Fatalf("mkdtemp sockDir: %v", err)
+	}
+	t.Cleanup(func() {
+		if rerr := os.RemoveAll(sockDir); rerr != nil {
+			t.Errorf("remove sockDir: %v", rerr)
+		}
+	})
+	sockPath := filepath.Join(sockDir, "i.sock")
+	ln, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	sinfo, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatalf("stat sock: %v", err)
+	}
+	if sinfo.Mode().Perm() != 0o600 {
+		t.Fatalf("socket mode=%04o, want 0600", sinfo.Mode().Perm())
+	}
+	httpSrv := &http.Server{Handler: srv.NewIPCHandler()}
+	srvDone := make(chan struct{})
+	go func() {
+		defer close(srvDone)
+		if serr := httpSrv.Serve(ln); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			t.Errorf("httpSrv.Serve: %v", serr)
+		}
+	}()
+	t.Cleanup(func() {
+		if cerr := httpSrv.Close(); cerr != nil {
+			t.Errorf("httpSrv.Close: %v", cerr)
+		}
+		<-srvDone
+	})
+
+	inputFrames := strings.Join([]string{
+		`{"jsonrpc":"2.0","method":"notifications/initialized"}`,
+		`{"jsonrpc":"2.0","id":1,"method":"ping"}`,
+		`{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`,
+		`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`,
+	}, "\n") + "\n"
+
+	var proxyOut bytes.Buffer
+	if err := mcp.ProxyStdioToUnixIPC(context.Background(), sockPath, sid, tok, strings.NewReader(inputFrames), &proxyOut); err != nil {
+		t.Fatalf("ProxyStdioToUnixIPC: %v", err)
+	}
+	proxyLines := strings.Split(strings.TrimSuffix(proxyOut.String(), "\n"), "\n")
+	if len(proxyLines) != 2 {
+		t.Fatalf("expected 2 proxied response lines (notifications suppressed), got %d: %q", len(proxyLines), proxyOut.String())
+	}
+
+	var stdioOut bytes.Buffer
+	if err := srv.ServeStdio(context.Background(), sid, strings.NewReader(inputFrames), &stdioOut); err != nil {
+		t.Fatalf("ServeStdio: %v", err)
+	}
+	stdioLines := strings.Split(strings.TrimSuffix(stdioOut.String(), "\n"), "\n")
+	if len(stdioLines) != 2 {
+		t.Fatalf("expected 2 ServeStdio response lines (notifications suppressed), got %d: %q", len(stdioLines), stdioOut.String())
 	}
 }

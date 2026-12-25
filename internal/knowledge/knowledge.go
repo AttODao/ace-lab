@@ -15,6 +15,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -114,21 +115,22 @@ type LinterOptions struct {
 	StaleTerms          []string
 	GrandfatheredSkills map[string]int // skillID -> baseline line count (0 net growth allowed)
 	VendorSkillsDir     string         // defaults to <knowledgeDir>/vendor-skills when empty
+	Clock               config.Clock   // optional clock for deterministic AppendFact commit timestamps
 }
 
 // LinterOptionsFromConfig builds LinterOptions from DaemonConfig.
-// Note: baseline line counts for grandfathered skills may be supplied by the caller.
+// Only skill IDs listed in cfg.GrandfatheredSkills are placed in GrandfatheredSkills.
 func LinterOptionsFromConfig(cfg *config.DaemonConfig, baselines map[string]int) LinterOptions {
+	if cfg == nil {
+		return LinterOptions{GrandfatheredSkills: map[string]int{}}
+	}
 	gf := make(map[string]int, len(cfg.GrandfatheredSkills))
 	for _, id := range cfg.GrandfatheredSkills {
-		if b, ok := baselines[id]; ok {
+		if b, ok := baselines[id]; ok && b > 0 {
 			gf[id] = b
 		} else {
 			gf[id] = MaxLayerASkillLines
 		}
-	}
-	for id, b := range baselines {
-		gf[id] = b
 	}
 	return LinterOptions{
 		StaleTerms:          append([]string(nil), cfg.StaleTerms...),
@@ -196,22 +198,24 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 				Sentinel: ErrKnowledgeBudgetExceeded,
 			})
 		}
-		scanLayerAContent(ownerPath, content, opts, &report)
+		scanLayerAContent(ownerPath, absDir, content, opts, &report)
 	} else if !errors.Is(rerr, os.ErrNotExist) {
 		return report, fmt.Errorf("knowledge: read %s: %w", ownerPath, rerr)
 	}
 
-	// Layer A: rules/*.md (<= 60 lines).
+	// Layer A: rules/**/*.md (<= 60 lines).
 	rulesDir := filepath.Join(absDir, "rules")
-	if entries, rerr := os.ReadDir(rulesDir); rerr == nil {
-		for _, entry := range entries {
-			if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
-				continue
+	if _, rerr := os.Stat(rulesDir); rerr == nil {
+		werr := filepath.WalkDir(rulesDir, func(rulePath string, d fs.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
 			}
-			rulePath := filepath.Join(rulesDir, entry.Name())
+			if d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+				return nil
+			}
 			data, err := os.ReadFile(rulePath)
 			if err != nil {
-				return report, fmt.Errorf("knowledge: read %s: %w", rulePath, err)
+				return fmt.Errorf("knowledge: read %s: %w", rulePath, err)
 			}
 			content := string(data)
 			lines := CountLines(content)
@@ -223,13 +227,17 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 					Sentinel: ErrKnowledgeBudgetExceeded,
 				})
 			}
-			scanLayerAContent(rulePath, content, opts, &report)
+			scanLayerAContent(rulePath, absDir, content, opts, &report)
+			return nil
+		})
+		if werr != nil {
+			return report, fmt.Errorf("knowledge: walk rules %s: %w", rulesDir, werr)
 		}
 	} else if !errors.Is(rerr, os.ErrNotExist) {
-		return report, fmt.Errorf("knowledge: read dir %s: %w", rulesDir, rerr)
+		return report, fmt.Errorf("knowledge: stat %s: %w", rulesDir, rerr)
 	}
 
-	// Layer A skills/*/SKILL.md & Layer B skills/*/references/*.md.
+	// Layer A skills/*/SKILL.md & Layer B skills/*/references/**/*.md.
 	skillsDir := filepath.Join(absDir, "skills")
 	if entries, rerr := os.ReadDir(skillsDir); rerr == nil {
 		for _, entry := range entries {
@@ -244,9 +252,15 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 				lines := CountLines(content)
 				limit := MaxLayerASkillLines
 				rule := "skill_max_lines"
-				if baseline, ok := opts.GrandfatheredSkills[skillID]; ok && baseline > 0 {
-					limit = baseline
+				if baseline, ok := opts.GrandfatheredSkills[skillID]; ok {
 					rule = "grandfathered_skill_no_growth"
+					if baseline > MaxLayerASkillLines {
+						limit = baseline
+					} else if fmBase, fmOK := parseSkillGrandfatheredBaseline(content); fmOK && fmBase > 0 {
+						limit = fmBase
+					} else if baseline > 0 {
+						limit = baseline
+					}
 				}
 				if lines > limit {
 					report.Errors = append(report.Errors, LintError{
@@ -256,25 +270,28 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 						Sentinel: ErrKnowledgeBudgetExceeded,
 					})
 				}
-				scanLayerAContent(skillMD, content, opts, &report)
+				scanLayerAContent(skillMD, absDir, content, opts, &report)
 			} else if !errors.Is(err, os.ErrNotExist) {
 				return report, fmt.Errorf("knowledge: read %s: %w", skillMD, err)
 			}
 
-			// Layer B: references/*.md (warning-only, never blocking).
+			// Layer B: references/**/*.md (line counts are warning-only; content hygiene checks still block).
 			refsDir := filepath.Join(skillDir, "references")
-			if refEntries, rerr := os.ReadDir(refsDir); rerr == nil {
+			if _, rerr := os.Stat(refsDir); rerr == nil {
 				totalRefLines := 0
-				for _, re := range refEntries {
-					if re.IsDir() || !strings.HasSuffix(re.Name(), ".md") {
-						continue
+				werr := filepath.WalkDir(refsDir, func(refPath string, d fs.DirEntry, walkErr error) error {
+					if walkErr != nil {
+						return walkErr
 					}
-					refPath := filepath.Join(refsDir, re.Name())
+					if d.IsDir() || !strings.HasSuffix(d.Name(), ".md") {
+						return nil
+					}
 					data, err := os.ReadFile(refPath)
 					if err != nil {
-						return report, fmt.Errorf("knowledge: read %s: %w", refPath, err)
+						return fmt.Errorf("knowledge: read %s: %w", refPath, err)
 					}
-					lines := CountLines(string(data))
+					content := string(data)
+					lines := CountLines(content)
 					totalRefLines += lines
 					if lines > WarnReferenceFileLines {
 						report.Warnings = append(report.Warnings, LintWarning{
@@ -283,6 +300,11 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 							Message: fmt.Sprintf("reference file has %d lines (> %d warning threshold)", lines, WarnReferenceFileLines),
 						})
 					}
+					scanLayerAContent(refPath, absDir, content, opts, &report)
+					return nil
+				})
+				if werr != nil {
+					return report, fmt.Errorf("knowledge: walk refs %s: %w", refsDir, werr)
 				}
 				if totalRefLines > WarnReferenceDirLines {
 					report.Warnings = append(report.Warnings, LintWarning{
@@ -292,52 +314,76 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 					})
 				}
 			} else if !errors.Is(rerr, os.ErrNotExist) {
-				return report, fmt.Errorf("knowledge: read dir %s: %w", refsDir, rerr)
+				return report, fmt.Errorf("knowledge: stat %s: %w", refsDir, rerr)
 			}
 		}
 	} else if !errors.Is(rerr, os.ErrNotExist) {
 		return report, fmt.Errorf("knowledge: read dir %s: %w", skillsDir, rerr)
 	}
 
-	// Layer C: vendor-skills/ (exempt from 150-line cap; must be 0444 read-only & free of secret markers).
+	// Layer C: vendor-skills/ (exempt from 150-line cap; must be regular 0444 read-only & free of secret markers).
 	vendorDir := opts.VendorSkillsDir
 	if vendorDir == "" {
 		vendorDir = filepath.Join(absDir, "vendor-skills")
 	}
-	if _, serr := os.Stat(vendorDir); serr == nil {
-		werr := filepath.WalkDir(vendorDir, func(path string, d fs.DirEntry, walkErr error) error {
-			if walkErr != nil {
-				return walkErr
-			}
-			if d.IsDir() {
-				return nil
-			}
-			finfo, lerr := os.Lstat(path)
-			if lerr != nil {
-				return lerr
-			}
-			if !finfo.Mode().IsRegular() {
-				return nil
-			}
-			if finfo.Mode().Perm()&0o222 != 0 {
-				report.Errors = append(report.Errors, LintError{
-					Path:     path,
-					Rule:     "vendor_skill_readonly",
-					Message:  fmt.Sprintf("file mode %04o has write bit set; must be read-only (0444)", finfo.Mode().Perm()),
-					Sentinel: ErrVendorSkillWritable,
-				})
-			}
-			if strings.HasSuffix(path, ".md") {
+	if vinfo, serr := os.Lstat(vendorDir); serr == nil {
+		if vinfo.Mode()&os.ModeSymlink != 0 || !vinfo.IsDir() {
+			report.Errors = append(report.Errors, LintError{
+				Path:     vendorDir,
+				Rule:     "vendor_skill_non_regular",
+				Message:  "vendor-skills root must be a real directory (not a symlink)",
+				Sentinel: ErrVendorSkillWritable,
+			})
+		} else {
+			werr := filepath.WalkDir(vendorDir, func(path string, d fs.DirEntry, walkErr error) error {
+				if walkErr != nil {
+					return walkErr
+				}
+				finfo, lerr := os.Lstat(path)
+				if lerr != nil {
+					return lerr
+				}
+				if finfo.Mode()&os.ModeSymlink != 0 {
+					report.Errors = append(report.Errors, LintError{
+						Path:     path,
+						Rule:     "vendor_skill_non_regular",
+						Message:  "symlinks are forbidden inside vendor-skills/",
+						Sentinel: ErrVendorSkillWritable,
+					})
+					return nil
+				}
+				if finfo.IsDir() {
+					return nil
+				}
+				if !finfo.Mode().IsRegular() {
+					report.Errors = append(report.Errors, LintError{
+						Path:     path,
+						Rule:     "vendor_skill_non_regular",
+						Message:  fmt.Sprintf("non-regular entry mode %s is forbidden inside vendor-skills/", finfo.Mode()),
+						Sentinel: ErrVendorSkillWritable,
+					})
+					return nil
+				}
+				if finfo.Mode().Perm()&0o222 != 0 {
+					report.Errors = append(report.Errors, LintError{
+						Path:     path,
+						Rule:     "vendor_skill_readonly",
+						Message:  fmt.Sprintf("file mode %04o has write bit set; must be read-only (0444)", finfo.Mode().Perm()),
+						Sentinel: ErrVendorSkillWritable,
+					})
+				}
 				data, rerr := os.ReadFile(path)
 				if rerr != nil {
 					return rerr
 				}
-				scanSecretMarkers(path, string(data), &report)
+				if utf8.Valid(data) && bytes.IndexByte(data, 0) < 0 {
+					scanSecretMarkers(path, string(data), &report)
+				}
+				return nil
+			})
+			if werr != nil {
+				return report, fmt.Errorf("knowledge: walk vendor-skills %s: %w", vendorDir, werr)
 			}
-			return nil
-		})
-		if werr != nil {
-			return report, fmt.Errorf("knowledge: walk vendor-skills %s: %w", vendorDir, werr)
 		}
 	} else if !errors.Is(serr, os.ErrNotExist) {
 		return report, fmt.Errorf("knowledge: stat vendor-skills %s: %w", vendorDir, serr)
@@ -346,11 +392,36 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 	return report, nil
 }
 
-func scanLayerAContent(filePath, content string, opts LinterOptions, report *LintReport) {
+func parseSkillGrandfatheredBaseline(raw string) (int, bool) {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	if !strings.HasPrefix(norm, "---\n") {
+		return 0, false
+	}
+	rest := norm[len("---\n"):]
+	endIdx := strings.Index(rest, "\n---\n")
+	if endIdx < 0 {
+		return 0, false
+	}
+	for _, line := range strings.Split(rest[:endIdx], "\n") {
+		trimmed := strings.TrimSpace(line)
+		val, ok := strings.CutPrefix(trimmed, "legacy_grandfathered:")
+		if !ok {
+			continue
+		}
+		n, err := strconv.Atoi(strings.Trim(strings.TrimSpace(val), `"'`))
+		if err != nil || n <= 0 {
+			return 0, false
+		}
+		return n, true
+	}
+	return 0, false
+}
+
+func scanLayerAContent(filePath, knowledgeRoot, content string, opts LinterOptions, report *LintReport) {
 	scanStaleTerms(filePath, content, opts.StaleTerms, report)
 	scanTempPaths(filePath, content, report)
 	scanSecretMarkers(filePath, content, report)
-	scanRelativeLinks(filePath, content, report)
+	scanRelativeLinks(filePath, knowledgeRoot, content, report)
 }
 
 func scanStaleTerms(filePath, content string, staleTerms []string, report *LintReport) {
@@ -395,9 +466,95 @@ func scanSecretMarkers(filePath, content string, report *LintReport) {
 	}
 }
 
-func scanRelativeLinks(filePath, content string, report *LintReport) {
+func stripMarkdownCodeSpans(content string) string {
+	norm := strings.ReplaceAll(content, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	var out strings.Builder
+	inFence := false
+	var fenceChar byte
+	fenceLen := 0
+
+	for i, line := range lines {
+		if i > 0 {
+			out.WriteByte('\n')
+		}
+		trimmedLeft := strings.TrimLeft(line, " ")
+		indent := len(line) - len(trimmedLeft)
+		if inFence {
+			if indent <= 3 && len(trimmedLeft) >= fenceLen {
+				n := 0
+				for n < len(trimmedLeft) && trimmedLeft[n] == fenceChar {
+					n++
+				}
+				if n >= fenceLen && strings.TrimSpace(trimmedLeft[n:]) == "" {
+					inFence = false
+				}
+			}
+			continue
+		}
+		if indent <= 3 && len(trimmedLeft) >= 3 && (trimmedLeft[0] == '`' || trimmedLeft[0] == '~') {
+			ch := trimmedLeft[0]
+			n := 0
+			for n < len(trimmedLeft) && trimmedLeft[n] == ch {
+				n++
+			}
+			if n >= 3 && (ch == '~' || !strings.ContainsRune(trimmedLeft[n:], '`')) {
+				inFence = true
+				fenceChar = ch
+				fenceLen = n
+				continue
+			}
+		}
+		out.WriteString(stripInlineCodeSpans(line))
+	}
+	return out.String()
+}
+
+func stripInlineCodeSpans(line string) string {
+	var b strings.Builder
+	for i := 0; i < len(line); {
+		if line[i] != '`' {
+			b.WriteByte(line[i])
+			i++
+			continue
+		}
+		runEnd := i
+		for runEnd < len(line) && line[runEnd] == '`' {
+			runEnd++
+		}
+		runLen := runEnd - i
+		found := -1
+		for j := runEnd; j < len(line); {
+			if line[j] != '`' {
+				j++
+				continue
+			}
+			closeEnd := j
+			for closeEnd < len(line) && line[closeEnd] == '`' {
+				closeEnd++
+			}
+			if closeEnd-j == runLen {
+				found = closeEnd
+				break
+			}
+			j = closeEnd
+		}
+		if found < 0 {
+			b.WriteString(line[i:runEnd])
+			i = runEnd
+			continue
+		}
+		i = found
+	}
+	return b.String()
+}
+
+func scanRelativeLinks(filePath, knowledgeRoot, content string, report *LintReport) {
 	dir := filepath.Dir(filePath)
-	matches := mdLinkRE.FindAllStringSubmatch(content, -1)
+	absRoot := filepath.Clean(knowledgeRoot)
+	evalRoot, rootEvalErr := filepath.EvalSymlinks(absRoot)
+	stripped := stripMarkdownCodeSpans(content)
+	matches := mdLinkRE.FindAllStringSubmatch(stripped, -1)
 	for _, m := range matches {
 		rawTarget := strings.TrimSpace(m[1])
 		// Strip optional markdown link title.
@@ -423,14 +580,46 @@ func scanRelativeLinks(filePath, content string, report *LintReport) {
 		if rawTarget == "" {
 			continue
 		}
-		resolved := filepath.Join(dir, filepath.FromSlash(rawTarget))
-		if _, err := os.Stat(resolved); errors.Is(err, os.ErrNotExist) {
+		resolved := filepath.Clean(filepath.Join(dir, filepath.FromSlash(rawTarget)))
+		rel, rerr := filepath.Rel(absRoot, resolved)
+		if rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			report.Errors = append(report.Errors, LintError{
+				Path:     filePath,
+				Rule:     "link_escape",
+				Message:  fmt.Sprintf("relative link %q escapes knowledge dir", m[1]),
+				Sentinel: ErrBrokenMarkdownLink,
+			})
+			continue
+		}
+		if _, err := os.Stat(resolved); err != nil {
 			report.Errors = append(report.Errors, LintError{
 				Path:     filePath,
 				Rule:     "broken_link",
-				Message:  fmt.Sprintf("broken relative link %q", m[1]),
+				Message:  fmt.Sprintf("broken relative link %q: %v", m[1], err),
 				Sentinel: ErrBrokenMarkdownLink,
 			})
+			continue
+		}
+		if rootEvalErr == nil {
+			evalTarget, eerr := filepath.EvalSymlinks(resolved)
+			if eerr != nil {
+				report.Errors = append(report.Errors, LintError{
+					Path:     filePath,
+					Rule:     "broken_link",
+					Message:  fmt.Sprintf("cannot resolve relative link %q: %v", m[1], eerr),
+					Sentinel: ErrBrokenMarkdownLink,
+				})
+				continue
+			}
+			erel, erelErr := filepath.Rel(evalRoot, evalTarget)
+			if erelErr != nil || erel == ".." || strings.HasPrefix(erel, ".."+string(filepath.Separator)) {
+				report.Errors = append(report.Errors, LintError{
+					Path:     filePath,
+					Rule:     "link_escape",
+					Message:  fmt.Sprintf("relative link %q resolves outside knowledge dir", m[1]),
+					Sentinel: ErrBrokenMarkdownLink,
+				})
+			}
 		}
 	}
 }
@@ -495,7 +684,15 @@ func AppendFact(ctx context.Context, worktreePath, entry string, opts LinterOpti
 			if !hasGitIdentity(ctx, absWT) {
 				commitArgs = append([]string{"-c", "user.name=ace-lab", "-c", "user.email=ace-lab@local"}, commitArgs...)
 			}
-			if _, cerr := runGit(ctx, absWT, commitArgs...); cerr != nil {
+			var commitEnv []string
+			if opts.Clock != nil {
+				ts := fmt.Sprintf("@%d +0000", opts.Clock.Now().Unix())
+				commitEnv = []string{
+					"GIT_AUTHOR_DATE=" + ts,
+					"GIT_COMMITTER_DATE=" + ts,
+				}
+			}
+			if _, cerr := runGitEnv(ctx, absWT, commitEnv, commitArgs...); cerr != nil {
 				return fmt.Errorf("knowledge: git commit facts.md: %w", cerr)
 			}
 			shaOut, serr := runGit(ctx, absWT, "rev-parse", "HEAD")
@@ -561,6 +758,15 @@ func UndoFactCommit(ctx context.Context, worktreePath, commitSHA string, clock c
 			return fmt.Errorf("%w: commit %s age %ds >= %ds", ErrFactUndoTooOld, commitSHA, age, FactUndoMaxAgeSec)
 		}
 
+		// Reject multi-parent merge commits.
+		parentsOut, perr := runGit(ctx, absWT, "rev-list", "--parents", "-n", "1", commitSHA)
+		if perr != nil {
+			return fmt.Errorf("knowledge: inspect parents of %s: %w", commitSHA, perr)
+		}
+		if fields := strings.Fields(parentsOut); len(fields) > 2 {
+			return fmt.Errorf("%w: commit %s is a merge commit (%d parents)", ErrFactUndoScopeViolation, commitSHA, len(fields)-1)
+		}
+
 		// Verify the commit touched strictly .ace/facts.md (and at least one file).
 		filesOut, ferr := runGit(ctx, absWT, "diff-tree", "--no-commit-id", "--name-only", "-r", "--root", commitSHA)
 		if ferr != nil {
@@ -585,14 +791,19 @@ func UndoFactCommit(ctx context.Context, worktreePath, commitSHA string, clock c
 		return gitlock.WithRepoRefLock(ctx, commonDir, func() error {
 			revertOut, rerr := runGit(ctx, absWT, "revert", "--no-edit", commitSHA)
 			if rerr != nil {
-				_, abortErr := runGit(ctx, absWT, "revert", "--abort")
-				if abortErr != nil {
-					return errors.Join(
-						fmt.Errorf("%w: commit %s: %s", ErrFactUndoConflict, commitSHA, strings.TrimSpace(revertOut)),
-						fmt.Errorf("knowledge: git revert --abort failed: %w", abortErr),
-					)
+				primaryErr := fmt.Errorf("%w: commit %s: %s", ErrFactUndoConflict, commitSHA, strings.TrimSpace(revertOut))
+				if revHeadOut, pErr := runGit(ctx, absWT, "rev-parse", "--git-path", "REVERT_HEAD"); pErr == nil {
+					revHeadPath := strings.TrimSpace(revHeadOut)
+					if revHeadPath != "" && !filepath.IsAbs(revHeadPath) {
+						revHeadPath = filepath.Join(absWT, revHeadPath)
+					}
+					if _, serr := os.Stat(revHeadPath); serr == nil {
+						if _, abortErr := runGit(ctx, absWT, "revert", "--abort"); abortErr != nil {
+							return errors.Join(primaryErr, fmt.Errorf("knowledge: git revert --abort failed: %w", abortErr))
+						}
+					}
 				}
-				return fmt.Errorf("%w: commit %s: %s", ErrFactUndoConflict, commitSHA, strings.TrimSpace(revertOut))
+				return primaryErr
 			}
 			return nil
 		})
@@ -618,8 +829,15 @@ func hasGitIdentity(ctx context.Context, worktreePath string) bool {
 }
 
 func runGit(ctx context.Context, dir string, args ...string) (string, error) {
+	return runGitEnv(ctx, dir, nil, args...)
+}
+
+func runGitEnv(ctx context.Context, dir string, extraEnv []string, args ...string) (string, error) {
 	cmd := exec.CommandContext(ctx, "git", args...)
 	cmd.Dir = dir
+	if len(extraEnv) > 0 {
+		cmd.Env = append(os.Environ(), extraEnv...)
+	}
 	var combined bytes.Buffer
 	cmd.Stdout = &combined
 	cmd.Stderr = &combined
@@ -693,6 +911,15 @@ func MountTrialSkill(runtimeDir, sessionID, skillName, srcDir string) (string, e
 	data, err := os.ReadFile(srcSkillMD)
 	if err != nil {
 		return "", fmt.Errorf("knowledge: read trial SKILL.md: %w", err)
+	}
+	if !utf8.Valid(data) {
+		return "", fmt.Errorf("%w: trial SKILL.md is not valid UTF-8", ErrInvalidTrialInput)
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return "", fmt.Errorf("%w: trial SKILL.md contains NUL byte", ErrInvalidTrialInput)
+	}
+	if strings.HasPrefix(strings.TrimLeft(strings.TrimPrefix(string(data), "\xef\xbb\xbf"), " \t\r\n"), "#!") {
+		return "", fmt.Errorf("%w: trial SKILL.md must be prose, not a shebang script", ErrInvalidTrialInput)
 	}
 	var report LintReport
 	scanSecretMarkers(srcSkillMD, string(data), &report)
@@ -805,6 +1032,7 @@ func ParseRuleFrontmatter(name, raw string) RuleDoc {
 // SessionKnowledgeTracker enforces once-per-session Tier 1 paths: rule injection
 // and max_active_skills limits for Tier 2 skills.
 type SessionKnowledgeTracker struct {
+	mu              sync.Mutex
 	rules           []RuleDoc
 	firedRules      map[string]bool
 	activeSkills    map[string]bool
@@ -824,6 +1052,8 @@ func NewSessionKnowledgeTracker(rules []RuleDoc, maxActiveSkills int) *SessionKn
 // MatchNewRules evaluates touchedPaths against path-gated rules and returns only rules
 // that have not yet fired in this session, marking them fired.
 func (t *SessionKnowledgeTracker) MatchNewRules(touchedPaths []string) ([]RuleDoc, error) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	var newlyFired []RuleDoc
 	for _, r := range t.rules {
 		if t.firedRules[r.Name] || len(r.Paths) == 0 {
@@ -869,6 +1099,8 @@ func FormatRuleStateDelta(rules []RuleDoc) string {
 
 // ActivateSkill activates a Tier 2 skill if within max_active_skills (idempotent if already active).
 func (t *SessionKnowledgeTracker) ActivateSkill(skillID string) error {
+	t.mu.Lock()
+	defer t.mu.Unlock()
 	if t.activeSkills[skillID] {
 		return nil
 	}
