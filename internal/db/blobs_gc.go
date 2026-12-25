@@ -1,0 +1,355 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+
+	"github.com/AttODao/ace-lab/internal/blobs"
+)
+
+// NormalizeHashListJSON normalizes each SHA-256 reference to bare 64-char lowercase hex
+// and encodes the result as a JSON string array.
+func NormalizeHashListJSON(raw []string) (string, error) {
+	out := make([]string, 0, len(raw))
+	for _, item := range raw {
+		norm, err := blobs.NormalizeSHA256Hex(item)
+		if err != nil {
+			return "", err
+		}
+		out = append(out, norm)
+	}
+	encoded, err := json.Marshal(out)
+	if err != nil {
+		return "", fmt.Errorf("db: marshal hash list: %w", err)
+	}
+	return string(encoded), nil
+}
+
+// RecordAttachment inserts CAS blob metadata into attachments idempotently.
+func (s *Store) RecordAttachment(ctx context.Context, rec blobs.Record, createdAt int64) error {
+	norm, err := blobs.NormalizeSHA256Hex(rec.SHA256)
+	if err != nil {
+		return err
+	}
+	if _, err := s.writer.ExecContext(ctx, `
+		INSERT INTO attachments(sha256, mime_type, byte_size, compression, storage_rel_path, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+		ON CONFLICT(sha256) DO NOTHING;`,
+		norm, rec.MIMEType, rec.ByteSize, rec.Compression, rec.StorageRelPath, createdAt,
+	); err != nil {
+		return fmt.Errorf("db: insert attachment: %w", err)
+	}
+	return nil
+}
+
+// PutAndRecordBlob writes data to the CAS blob store and records its attachment row.
+func (s *Store) PutAndRecordBlob(ctx context.Context, data []byte, mimeType string) (blobs.Record, error) {
+	if s.blobs == nil {
+		return blobs.Record{}, errors.New("db: blob store is nil")
+	}
+	rec, err := s.blobs.PutBytes(ctx, data, mimeType)
+	if err != nil {
+		return blobs.Record{}, fmt.Errorf("db: put blob: %w", err)
+	}
+	nowUnix := int64(0)
+	if s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+	if err := s.RecordAttachment(ctx, rec, nowUnix); err != nil {
+		return blobs.Record{}, err
+	}
+	return rec, nil
+}
+
+// UpdateCheckpointChangedFiles updates checkpoints.changed_files_text and synchronizes events_fts.
+func (s *Store) UpdateCheckpointChangedFiles(ctx context.Context, sessionID string, turnSeq int, changedFilesText string) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin UpdateCheckpointChangedFiles tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE checkpoints SET changed_files_text = ? WHERE session_id = ? AND turn_seq = ?;`,
+		changedFilesText, sessionID, turnSeq,
+	); err != nil {
+		return fmt.Errorf("db: update checkpoint changed_files_text: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE events_fts SET changed_files_text = ? WHERE rowid IN (SELECT seq FROM events WHERE session_id = ? AND turn_seq = ?);`,
+		changedFilesText, sessionID, turnSeq,
+	); err != nil {
+		return fmt.Errorf("db: sync events_fts changed_files_text: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit UpdateCheckpointChangedFiles tx: %w", err)
+	}
+	return nil
+}
+
+// CheckpointRecord represents a row persisted into checkpoints with normalized bare 64-hex blob refs.
+type CheckpointRecord struct {
+	SessionID                 string
+	TurnSeq                   int
+	UserPromptRaw             string
+	PreTreeSHA                *string
+	PostTreeSHA               *string
+	AgentCreatedUntrackedJSON string
+	SkippedPathsJSON          string
+	ChangedFilesText          string
+	VerificationStatus        string
+	VisualManifestSHA256      *string
+	EvidenceBlobHashes        []string
+	CreatedAt                 int64
+}
+
+// UpsertCheckpoint inserts or replaces a checkpoint row while normalizing all SHA-256 refs to bare 64-hex
+// and synchronizing events_fts.changed_files_text in the same transaction.
+func (s *Store) UpsertCheckpoint(ctx context.Context, cp CheckpointRecord) (retErr error) {
+	var visualSHA sql.NullString
+	if cp.VisualManifestSHA256 != nil && *cp.VisualManifestSHA256 != "" {
+		norm, err := blobs.NormalizeSHA256Hex(*cp.VisualManifestSHA256)
+		if err != nil {
+			return err
+		}
+		visualSHA = sql.NullString{String: norm, Valid: true}
+	}
+	evidenceJSON, err := NormalizeHashListJSON(cp.EvidenceBlobHashes)
+	if err != nil {
+		return err
+	}
+	status := cp.VerificationStatus
+	if status == "" {
+		status = "none"
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin UpsertCheckpoint tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO checkpoints(
+			session_id, turn_seq, user_prompt_raw, pre_tree_sha, post_tree_sha,
+			changed_files_text, verification_status, visual_manifest_sha256,
+			evidence_blob_hashes_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(session_id, turn_seq) DO UPDATE SET
+			pre_tree_sha = excluded.pre_tree_sha,
+			post_tree_sha = excluded.post_tree_sha,
+			changed_files_text = excluded.changed_files_text,
+			verification_status = excluded.verification_status,
+			visual_manifest_sha256 = excluded.visual_manifest_sha256,
+			evidence_blob_hashes_json = excluded.evidence_blob_hashes_json;`,
+		cp.SessionID, cp.TurnSeq, cp.UserPromptRaw, cp.PreTreeSHA, cp.PostTreeSHA,
+		cp.ChangedFilesText, status, visualSHA, evidenceJSON, cp.CreatedAt,
+	); err != nil {
+		return fmt.Errorf("db: upsert checkpoint: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE events_fts SET changed_files_text = ? WHERE rowid IN (SELECT seq FROM events WHERE session_id = ? AND turn_seq = ?);`,
+		cp.ChangedFilesText, cp.SessionID, cp.TurnSeq,
+	); err != nil {
+		return fmt.Errorf("db: sync events_fts changed_files_text: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit UpsertCheckpoint tx: %w", err)
+	}
+	return nil
+}
+
+// UpsertTurnCheckpoint persists a turn checkpoint including agent-created untracked
+// and skipped-path JSON lists while synchronizing events_fts.changed_files_text.
+func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (retErr error) {
+	status := cp.VerificationStatus
+	if status == "" {
+		status = "none"
+	}
+	agentJSON := cp.AgentCreatedUntrackedJSON
+	if agentJSON == "" {
+		agentJSON = "[]"
+	}
+	skippedJSON := cp.SkippedPathsJSON
+	if skippedJSON == "" {
+		skippedJSON = "[]"
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin UpsertTurnCheckpoint tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO checkpoints(
+			session_id, turn_seq, user_prompt_raw, pre_tree_sha, post_tree_sha,
+			agent_created_untracked_json, skipped_paths_json, changed_files_text,
+			verification_status, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(session_id, turn_seq) DO UPDATE SET
+			user_prompt_raw = excluded.user_prompt_raw,
+			pre_tree_sha = excluded.pre_tree_sha,
+			post_tree_sha = excluded.post_tree_sha,
+			agent_created_untracked_json = excluded.agent_created_untracked_json,
+			skipped_paths_json = excluded.skipped_paths_json,
+			changed_files_text = excluded.changed_files_text,
+			verification_status = excluded.verification_status,
+			created_at = excluded.created_at;`,
+		cp.SessionID, cp.TurnSeq, cp.UserPromptRaw, cp.PreTreeSHA, cp.PostTreeSHA,
+		agentJSON, skippedJSON, cp.ChangedFilesText, status, cp.CreatedAt,
+	); err != nil {
+		return fmt.Errorf("db: upsert turn checkpoint: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`UPDATE events_fts SET changed_files_text = ? WHERE rowid IN (SELECT seq FROM events WHERE session_id = ? AND turn_seq = ?);`,
+		cp.ChangedFilesText, cp.SessionID, cp.TurnSeq,
+	); err != nil {
+		return fmt.Errorf("db: sync events_fts changed_files_text: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit UpsertTurnCheckpoint tx: %w", err)
+	}
+	return nil
+}
+
+// UpdateCheckpointVisualEvidence updates checkpoints.visual_manifest_sha256,
+// evidence_blob_hashes_json, and verification_status with canonical bare 64-hex digests.
+func (s *Store) UpdateCheckpointVisualEvidence(
+	ctx context.Context,
+	sessionID string,
+	turnSeq int,
+	manifestSHA256 *string,
+	evidenceBlobHashes []string,
+	verificationStatus string,
+) error {
+	var manifestPtr *string
+	if manifestSHA256 != nil && *manifestSHA256 != "" {
+		norm, err := blobs.NormalizeSHA256Hex(*manifestSHA256)
+		if err != nil {
+			return err
+		}
+		manifestPtr = &norm
+	}
+	hashesJSON, err := NormalizeHashListJSON(evidenceBlobHashes)
+	if err != nil {
+		return err
+	}
+	if _, err := s.writer.ExecContext(ctx, `
+		UPDATE checkpoints
+		SET visual_manifest_sha256 = ?, evidence_blob_hashes_json = ?, verification_status = ?
+		WHERE session_id = ? AND turn_seq = ?;`,
+		manifestPtr, hashesJSON, verificationStatus, sessionID, turnSeq,
+	); err != nil {
+		return fmt.Errorf("db: update checkpoint visual evidence: %w", err)
+	}
+	return nil
+}
+
+// PromptQueueRecord represents a queued or steered prompt item with normalized bare 64-hex attachment hashes.
+type PromptQueueRecord struct {
+	ID               string
+	SessionID        string
+	Mode             string
+	Content          string
+	AttachmentHashes []string
+	Position         int
+	CreatedAt        int64
+}
+
+// InsertPromptQueueItem inserts a prompt_queue row normalizing attachment_hashes to bare 64-hex.
+func (s *Store) InsertPromptQueueItem(ctx context.Context, item PromptQueueRecord) error {
+	hashesJSON, err := NormalizeHashListJSON(item.AttachmentHashes)
+	if err != nil {
+		return err
+	}
+	if _, err := s.writer.ExecContext(ctx, `
+		INSERT INTO prompt_queue(id, session_id, mode, content, attachment_hashes, position, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?);`,
+		item.ID, item.SessionID, item.Mode, item.Content, hashesJSON, item.Position, item.CreatedAt,
+	); err != nil {
+		return fmt.Errorf("db: insert prompt_queue: %w", err)
+	}
+	return nil
+}
+
+// GCUnreferencedBlobs deletes attachments older than graceSec that are absent from all
+// 5 live reference sources (including flow_nodes.visual_manifest_sha256) and removes their files.
+func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64) (deleted int, retErr error) {
+	cutoff := nowUnix - graceSec
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("db: begin GCUnreferencedBlobs tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	type candidate struct {
+		sha     string
+		relPath string
+	}
+	const unrefCond = `
+		a.created_at < ?
+		AND NOT EXISTS (SELECT 1 FROM events e WHERE e.payload_blob_sha256 = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM checkpoints c WHERE c.visual_manifest_sha256 = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM checkpoints c, json_each(c.evidence_blob_hashes_json) j WHERE j.value = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM flow_nodes fn WHERE fn.visual_manifest_sha256 = a.sha256)
+		AND NOT EXISTS (SELECT 1 FROM prompt_queue pq, json_each(pq.attachment_hashes) j WHERE j.value = a.sha256)`
+
+	rows, err := tx.QueryContext(ctx,
+		`SELECT a.sha256, a.storage_rel_path FROM attachments a WHERE `+unrefCond+`;`,
+		cutoff,
+	)
+	if err != nil {
+		return 0, fmt.Errorf("db: query unreferenced blobs: %w", err)
+	}
+	var cands []candidate
+	for rows.Next() {
+		var c candidate
+		if err := rows.Scan(&c.sha, &c.relPath); err != nil {
+			cerr := rows.Close()
+			return 0, errors.Join(fmt.Errorf("db: scan unreferenced blob: %w", err), cerr)
+		}
+		cands = append(cands, c)
+	}
+	if err := rows.Err(); err != nil {
+		cerr := rows.Close()
+		return 0, errors.Join(fmt.Errorf("db: iterate unreferenced blobs: %w", err), cerr)
+	}
+	if err := rows.Close(); err != nil {
+		return 0, fmt.Errorf("db: close GC rows: %w", err)
+	}
+
+	deleted = 0
+	for _, c := range cands {
+		res, err := tx.ExecContext(ctx, `DELETE FROM attachments WHERE sha256 = ?;`, c.sha)
+		if err != nil {
+			return 0, fmt.Errorf("db: delete attachment %s: %w", c.sha, err)
+		}
+		n, err := res.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("db: gc delete rows affected %s: %w", c.sha, err)
+		}
+		if n > 0 {
+			deleted++
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("db: commit GCUnreferencedBlobs tx: %w", err)
+	}
+
+	if s.blobs != nil {
+		var fsErrs []error
+		for _, c := range cands {
+			if err := s.blobs.Delete(c.relPath); err != nil && !errors.Is(err, blobs.ErrBlobNotFound) {
+				fsErrs = append(fsErrs, err)
+			}
+		}
+		if len(fsErrs) > 0 {
+			return deleted, errors.Join(fsErrs...)
+		}
+	}
+	return deleted, nil
+}

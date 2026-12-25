@@ -1,0 +1,488 @@
+// Package ship implements shadow-index git checkpoints (ACE_SHADOW_INDEX + refs/ace/cp/),
+// repo-ref-locked GC, 3-mode Rewind with preview, ShipPolicy adapters (including NoopShipper
+// for Projectless sessions), and symlink-safe promoted worktree scratch imports.
+package ship
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/gitlock"
+)
+
+const (
+	// MaxCheckpointFileBytes skips files strictly larger than 2 MiB from shadow checkpoints.
+	MaxCheckpointFileBytes int64 = 2 * 1024 * 1024
+	// DefaultCheckpointMaxTurns is the default per-session turn retention limit.
+	DefaultCheckpointMaxTurns = 20
+	// DefaultCheckpointRetentionDays is the default checkpoint ref age limit in days.
+	DefaultCheckpointRetentionDays = 7
+	// EmptyTreeSHA is git's canonical empty tree object hash.
+	EmptyTreeSHA = "4b825dc642cb6eb9a060e54bf8d69288fbee4904"
+	// ScratchImportDirName is the target directory inside promoted worktrees for regular scratch files.
+	ScratchImportDirName = ".ace-scratch-imported"
+	// CheckpointRefPrefix prefixes all checkpoint refs under the repo's refs namespace.
+	CheckpointRefPrefix = "refs/ace/cp/"
+)
+
+// Sentinel errors returned by internal/ship.
+var (
+	ErrCheckpointNotFound = errors.New("ship: checkpoint not found")
+	ErrInvalidRewindMode  = errors.New("ship: invalid rewind mode")
+	ErrInvalidShipPolicy  = errors.New("ship: invalid ship policy")
+	ErrGitCommandFailed   = errors.New("ship: git command failed")
+	ErrUnsafePath         = errors.New("ship: unsafe path outside worktree")
+)
+
+// CheckpointOption configures CheckpointManager.
+type CheckpointOption func(*CheckpointManager)
+
+// WithClock sets an injectable Clock for timestamps and GC retention windows.
+func WithClock(clock config.Clock) CheckpointOption {
+	return func(m *CheckpointManager) {
+		if clock != nil {
+			m.clock = clock
+		}
+	}
+}
+
+// WithRetention overrides default 20-turn / 7-day ref GC limits.
+func WithRetention(maxTurns, retentionDays int) CheckpointOption {
+	return func(m *CheckpointManager) {
+		if maxTurns > 0 {
+			m.maxTurns = maxTurns
+		}
+		if retentionDays > 0 {
+			m.retentionDays = retentionDays
+		}
+	}
+}
+
+// WithWorkerController wires worker teardown and replay for RewindBoth.
+func WithWorkerController(wc WorkerController) CheckpointOption {
+	return func(m *CheckpointManager) { m.workers = wc }
+}
+
+// WithContextHandoffRunner wires Stage 2 /handoff for RewindContextOnly.
+func WithContextHandoffRunner(hr ContextHandoffRunner) CheckpointOption {
+	return func(m *CheckpointManager) { m.handoff = hr }
+}
+
+// CheckpointManager creates shadow-index git checkpoints, performs repo-ref-locked GC,
+// and executes preview / code_only / both / context_only rewinds.
+type CheckpointManager struct {
+	store         *db.Store
+	runtimeDir    string
+	clock         config.Clock
+	maxTurns      int
+	retentionDays int
+	workers       WorkerController
+	handoff       ContextHandoffRunner
+}
+
+// NewCheckpointManager constructs a CheckpointManager.
+func NewCheckpointManager(store *db.Store, runtimeDir string, opts ...CheckpointOption) *CheckpointManager {
+	m := &CheckpointManager{
+		store:         store,
+		runtimeDir:    runtimeDir,
+		clock:         config.RealClock{},
+		maxTurns:      DefaultCheckpointMaxTurns,
+		retentionDays: DefaultCheckpointRetentionDays,
+	}
+	for _, opt := range opts {
+		if opt != nil {
+			opt(m)
+		}
+	}
+	return m
+}
+
+// PreTurnRequest describes worktree snapshot capture immediately before a turn executes.
+type PreTurnRequest struct {
+	SessionID        string
+	PrimaryProjectID *string
+	WorktreePath     string
+	TurnSeq          int
+}
+
+// PreTurnSnapshot captures the worktree state immediately before a turn executes.
+type PreTurnSnapshot struct {
+	PreTreeSHA   *string
+	PreUntracked []string
+	SkippedPaths []string
+}
+
+// CaptureCheckpointRequest describes a checkpoint to capture at the end of a turn.
+type CaptureCheckpointRequest struct {
+	SessionID          string
+	PrimaryProjectID   *string
+	WorktreePath       string
+	TurnSeq            int
+	UserPromptRaw      string
+	PreSnapshot        *PreTurnSnapshot
+	VerificationStatus string
+	RunGC              bool
+}
+
+// CheckpointInfo describes a captured checkpoint persisted in SQLite and git refs.
+type CheckpointInfo struct {
+	SessionID             string
+	TurnSeq               int
+	UserPromptRaw         string
+	PreTreeSHA            *string
+	PostTreeSHA           *string
+	RefName               string
+	AgentCreatedUntracked []string
+	SkippedPaths          []string
+	ChangedFiles          []string
+	PrunedRefs            []string
+	CreatedAt             int64
+}
+
+func isProjectless(primaryProjectID *string) bool {
+	return primaryProjectID == nil || strings.TrimSpace(*primaryProjectID) == ""
+}
+
+// CapturePreTurn records the pre-turn shadow tree SHA and pre-existing untracked files
+// (such as .env) so subsequent checkpoints only mark newly created untracked files as
+// agent-created. Prior turns' agent-created untracked files for req.SessionID are excluded
+// from PreUntracked and preserved in PreTreeSHA so multi-turn rewinds keep earlier turns'
+// files while never capturing or deleting pre-existing .env. Projectless sessions return
+// empty nil-SHA snapshots with zero git calls.
+func (m *CheckpointManager) CapturePreTurn(ctx context.Context, req PreTurnRequest) (PreTurnSnapshot, error) {
+	if isProjectless(req.PrimaryProjectID) {
+		return PreTurnSnapshot{}, nil
+	}
+	priorAgent, err := m.loadPriorAgentCreatedUntracked(ctx, req.SessionID, req.TurnSeq)
+	if err != nil {
+		return PreTurnSnapshot{}, err
+	}
+	priorSet := stringSet(priorAgent)
+
+	var snap PreTurnSnapshot
+	err = gitlock.WithWorktreeLock(ctx, req.WorktreePath, func() error {
+		untracked, uerr := listUntrackedFiles(ctx, req.WorktreePath)
+		if uerr != nil {
+			return uerr
+		}
+		preUntracked := make([]string, 0, len(untracked))
+		for _, p := range untracked {
+			if !priorSet[p] {
+				preUntracked = append(preUntracked, p)
+			}
+		}
+		submodules, serr := detectSubmodules(ctx, req.WorktreePath)
+		if serr != nil {
+			return serr
+		}
+		includePrior, ierr := existingNonSkippedPaths(req.WorktreePath, priorAgent, submodules)
+		if ierr != nil {
+			return ierr
+		}
+		preSet := stringSet(preUntracked)
+		treeSHA, skipped, terr := m.writeShadowTree(ctx, req.WorktreePath, preSet, includePrior)
+		if terr != nil {
+			return terr
+		}
+		snap = PreTurnSnapshot{
+			PreTreeSHA:   &treeSHA,
+			PreUntracked: preUntracked,
+			SkippedPaths: skipped,
+		}
+		return nil
+	})
+	return snap, err
+}
+
+func resolvePreSnapshotBaseline(pre *PreTurnSnapshot, priorAgentSet map[string]bool) (preUntracked map[string]bool, preTreeSHA string, preTreePtr *string) {
+	if pre == nil {
+		return map[string]bool{}, "", nil
+	}
+	preUntracked = make(map[string]bool, len(pre.PreUntracked))
+	for _, p := range pre.PreUntracked {
+		if !priorAgentSet[p] {
+			preUntracked[p] = true
+		}
+	}
+	if pre.PreTreeSHA != nil {
+		preTreeSHA = *pre.PreTreeSHA
+		p := preTreeSHA
+		preTreePtr = &p
+	}
+	return preUntracked, preTreeSHA, preTreePtr
+}
+
+func (m *CheckpointManager) captureWorktreeTreesLocked(
+	ctx context.Context,
+	req CaptureCheckpointRequest,
+	priorAgent []string,
+	priorAgentSet map[string]bool,
+	preUntracked map[string]bool,
+	preTreeSHA string,
+	info *CheckpointInfo,
+) (postTreeSHA string, gitCommonDir string, err error) {
+	gitCommonDir, err = resolveGitCommonDir(ctx, req.WorktreePath)
+	if err != nil {
+		return "", "", err
+	}
+	submodules, err := detectSubmodules(ctx, req.WorktreePath)
+	if err != nil {
+		return "", "", err
+	}
+	postUntracked, err := listUntrackedFiles(ctx, req.WorktreePath)
+	if err != nil {
+		return "", "", err
+	}
+
+	// When PreSnapshot is nil, treat all non-session-owned untracked files as
+	// pre-existing so files like .env are never claimed or deleted on rewind.
+	if req.PreSnapshot == nil {
+		for _, p := range postUntracked {
+			if !priorAgentSet[p] {
+				preUntracked[p] = true
+			}
+		}
+	}
+
+	var skipped []string
+	skippedSet := make(map[string]bool)
+	addSkipped := func(p string) {
+		if !skippedSet[p] {
+			skippedSet[p] = true
+			skipped = append(skipped, p)
+		}
+	}
+	if req.PreSnapshot != nil {
+		for _, sp := range req.PreSnapshot.SkippedPaths {
+			addSkipped(sp)
+		}
+	}
+
+	// Record only newly created untracked files that are not skipped and not already
+	// owned by prior turns.
+	var agentCreated []string
+	for _, p := range postUntracked {
+		if preUntracked[p] || priorAgentSet[p] {
+			continue
+		}
+		skip, reasonErr := shouldSkipWorkingPath(req.WorktreePath, p, submodules)
+		if reasonErr != nil {
+			return "", "", reasonErr
+		}
+		if skip {
+			addSkipped(p)
+			continue
+		}
+		agentCreated = append(agentCreated, p)
+	}
+	sort.Strings(agentCreated)
+
+	includePrior, err := existingNonSkippedPaths(req.WorktreePath, priorAgent, submodules)
+	if err != nil {
+		return "", "", err
+	}
+	includeSet := stringSet(agentCreated)
+	for _, p := range includePrior {
+		includeSet[p] = true
+	}
+
+	postTreeSHA, treeSkipped, err := m.writeShadowTree(ctx, req.WorktreePath, preUntracked, sortedKeys(includeSet))
+	if err != nil {
+		return "", "", err
+	}
+	for _, sp := range treeSkipped {
+		addSkipped(sp)
+	}
+	sort.Strings(skipped)
+
+	if preTreeSHA == "" {
+		headTree, herr := resolveHeadTreeSHA(ctx, req.WorktreePath)
+		if herr != nil {
+			return "", "", herr
+		}
+		preTreeSHA = headTree
+		p := preTreeSHA
+		info.PreTreeSHA = &p
+	}
+
+	changed, err := diffTreeNames(ctx, req.WorktreePath, preTreeSHA, postTreeSHA)
+	if err != nil {
+		return "", "", err
+	}
+	info.PostTreeSHA = &postTreeSHA
+	info.AgentCreatedUntracked = agentCreated
+	info.SkippedPaths = skipped
+	info.ChangedFiles = changed
+	return postTreeSHA, gitCommonDir, nil
+}
+
+// CaptureCheckpoint builds a shadow-index snapshot (skipping >2 MiB files, build outputs,
+// result symlinks, and submodules), updates refs/ace/cp/<sid>/<turn_seq> under ace-refs.lock,
+// optionally runs 20-turn / 7-day ref GC, and persists the checkpoint row in SQLite.
+func (m *CheckpointManager) CaptureCheckpoint(ctx context.Context, req CaptureCheckpointRequest) (CheckpointInfo, error) {
+	nowUnix := m.clock.Now().Unix()
+	if strings.TrimSpace(req.SessionID) == "" {
+		return CheckpointInfo{}, errors.New("ship: sessionID is required")
+	}
+	info := CheckpointInfo{
+		SessionID:             req.SessionID,
+		TurnSeq:               req.TurnSeq,
+		UserPromptRaw:         req.UserPromptRaw,
+		AgentCreatedUntracked: []string{},
+		SkippedPaths:          []string{},
+		ChangedFiles:          []string{},
+		CreatedAt:             nowUnix,
+	}
+
+	if isProjectless(req.PrimaryProjectID) {
+		if m.store != nil {
+			if err := m.persistCheckpoint(ctx, info, req.VerificationStatus); err != nil {
+				return CheckpointInfo{}, err
+			}
+		}
+		return info, nil
+	}
+
+	priorAgent, err := m.loadPriorAgentCreatedUntracked(ctx, req.SessionID, req.TurnSeq)
+	if err != nil {
+		return CheckpointInfo{}, err
+	}
+	priorAgentSet := stringSet(priorAgent)
+	preUntracked, preTreeSHA, preTreePtr := resolvePreSnapshotBaseline(req.PreSnapshot, priorAgentSet)
+	info.PreTreeSHA = preTreePtr
+
+	var postTreeSHA string
+	var gitCommonDir string
+	err = gitlock.WithWorktreeLock(ctx, req.WorktreePath, func() error {
+		var cerr error
+		postTreeSHA, gitCommonDir, cerr = m.captureWorktreeTreesLocked(ctx, req, priorAgent, priorAgentSet, preUntracked, preTreeSHA, &info)
+		return cerr
+	})
+	if err != nil {
+		return CheckpointInfo{}, err
+	}
+
+	safeSID := sanitizeRefSegment(req.SessionID)
+	refName := fmt.Sprintf("%s%s/%d", CheckpointRefPrefix, safeSID, req.TurnSeq)
+	info.RefName = refName
+
+	if err := gitlock.WithRepoRefLock(ctx, gitCommonDir, func() error {
+		if _, err := runGit(ctx, req.WorktreePath, nil, "update-ref", refName, postTreeSHA); err != nil {
+			return err
+		}
+		if req.RunGC {
+			pruned, gerr := m.gcSessionRefsLocked(ctx, req.WorktreePath, req.SessionID, safeSID, nowUnix)
+			if gerr != nil {
+				return gerr
+			}
+			info.PrunedRefs = pruned
+		}
+		return nil
+	}); err != nil {
+		return CheckpointInfo{}, err
+	}
+
+	if m.store != nil {
+		if err := m.persistCheckpoint(ctx, info, req.VerificationStatus); err != nil {
+			return CheckpointInfo{}, err
+		}
+	}
+	return info, nil
+}
+
+// GCRefs acquires ace-refs.lock and prunes refs/ace/cp/<session_id>/* exceeding maxTurns
+// or older than retentionDays according to the injectable Clock.
+func (m *CheckpointManager) GCRefs(ctx context.Context, worktreePath, sessionID string) ([]string, error) {
+	gitCommonDir, err := resolveGitCommonDir(ctx, worktreePath)
+	if err != nil {
+		return nil, err
+	}
+	safeSID := sanitizeRefSegment(sessionID)
+	var pruned []string
+	err = gitlock.WithRepoRefLock(ctx, gitCommonDir, func() error {
+		var gerr error
+		pruned, gerr = m.gcSessionRefsLocked(ctx, worktreePath, sessionID, safeSID, m.clock.Now().Unix())
+		return gerr
+	})
+	return pruned, err
+}
+
+func (m *CheckpointManager) gcSessionRefsLocked(ctx context.Context, worktreePath, sessionID, safeSID string, nowUnix int64) ([]string, error) {
+	prefix := CheckpointRefPrefix + safeSID + "/"
+	out, err := runGit(ctx, worktreePath, nil, "for-each-ref", "--format=%(refname)", prefix)
+	if err != nil {
+		return nil, err
+	}
+	type refEntry struct {
+		turn int
+		name string
+	}
+	var entries []refEntry
+	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		turnStr := strings.TrimPrefix(line, prefix)
+		turn, convErr := strconv.Atoi(turnStr)
+		if convErr != nil {
+			continue
+		}
+		entries = append(entries, refEntry{turn: turn, name: line})
+	}
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].turn > entries[j].turn
+	})
+
+	createdByTurn := make(map[int]int64)
+	if m.store != nil {
+		rows, qerr := m.store.Reader().QueryContext(ctx,
+			`SELECT turn_seq, created_at FROM checkpoints WHERE session_id = ?;`,
+			sessionID,
+		)
+		if qerr != nil {
+			return nil, fmt.Errorf("ship: query checkpoint ages for GC: %w", qerr)
+		}
+		for rows.Next() {
+			var tseq int
+			var ts int64
+			if serr := rows.Scan(&tseq, &ts); serr != nil {
+				cerr := rows.Close()
+				return nil, errors.Join(fmt.Errorf("ship: scan checkpoint age: %w", serr), cerr)
+			}
+			createdByTurn[tseq] = ts
+		}
+		if rerr := rows.Err(); rerr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("ship: iterate checkpoint ages: %w", rerr), cerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			return nil, fmt.Errorf("ship: close checkpoint age rows: %w", cerr)
+		}
+	}
+
+	retentionCutoff := nowUnix - int64(m.retentionDays)*86400
+	var pruned []string
+	for idx, entry := range entries {
+		overCount := m.maxTurns > 0 && idx >= m.maxTurns
+		overAge := false
+		if ts, ok := createdByTurn[entry.turn]; ok && m.retentionDays > 0 {
+			overAge = ts <= retentionCutoff
+		}
+		if !overCount && !overAge {
+			continue
+		}
+		if _, derr := runGit(ctx, worktreePath, nil, "update-ref", "-d", entry.name); derr != nil {
+			return pruned, derr
+		}
+		pruned = append(pruned, entry.name)
+	}
+	sort.Strings(pruned)
+	return pruned, nil
+}

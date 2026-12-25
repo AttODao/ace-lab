@@ -17,18 +17,21 @@ type rawPluginNotificationsSpec struct {
 }
 
 type rawPluginManifest struct {
-	ID                string                     `toml:"id"`
-	Version           string                     `toml:"version"`
-	Enabled           *bool                      `toml:"enabled"`
-	Description       string                     `toml:"description"`
-	Engines           map[string]EngineSpec      `toml:"engines"`
-	OptionalProfiles  map[string]RoleBinding     `toml:"optional_profiles"`
-	Middleware        []rawMiddlewareSpec        `toml:"middleware"`
-	Notifications     rawPluginNotificationsSpec `toml:"notifications"`
-	ScheduledJobs     []ScheduledJobConfig       `toml:"scheduled_jobs"`
-	ExecutionOverride *PluginExecutionOverride   `toml:"execution_override"`
-	ShipOverride      *PluginShipOverride        `toml:"ship_override"`
-	ServerOverride    *PluginServerOverride      `toml:"server_override"`
+	ID                    string                     `toml:"id"`
+	Version               string                     `toml:"version"`
+	Enabled               *bool                      `toml:"enabled"`
+	Description           string                     `toml:"description"`
+	Engines               map[string]EngineSpec      `toml:"engines"`
+	OptionalProfiles      map[string]RoleBinding     `toml:"optional_profiles"`
+	Middleware            []rawMiddlewareSpec        `toml:"middleware"`
+	Notifications         rawPluginNotificationsSpec `toml:"notifications"`
+	ScheduledJobs         []ScheduledJobConfig       `toml:"scheduled_jobs"`
+	AllowProbeCommands    []ProbeCommandRule         `toml:"allow_probe_commands"`
+	QuotaGroupMap         map[string]string          `toml:"quota_group_map"`
+	QuotaBucketModelGlobs map[string][]string        `toml:"quota_bucket_model_globs"`
+	ExecutionOverride     *PluginExecutionOverride   `toml:"execution_override"`
+	ShipOverride          *PluginShipOverride        `toml:"ship_override"`
+	ServerOverride        *PluginServerOverride      `toml:"server_override"`
 }
 
 func (r *rawPluginManifest) toPluginManifest() PluginManifest {
@@ -61,18 +64,21 @@ func (r *rawPluginManifest) toPluginManifest() PluginManifest {
 	}
 
 	return PluginManifest{
-		ID:                r.ID,
-		Version:           r.Version,
-		Enabled:           r.Enabled,
-		Description:       r.Description,
-		Engines:           r.Engines,
-		OptionalProfiles:  r.OptionalProfiles,
-		Middleware:        middlewares,
-		Notifications:     PluginNotificationsSpec{Webhooks: webhooks},
-		ScheduledJobs:     append([]ScheduledJobConfig(nil), r.ScheduledJobs...),
-		ExecutionOverride: r.ExecutionOverride,
-		ShipOverride:      r.ShipOverride,
-		ServerOverride:    r.ServerOverride,
+		ID:                    r.ID,
+		Version:               r.Version,
+		Enabled:               r.Enabled,
+		Description:           r.Description,
+		Engines:               r.Engines,
+		OptionalProfiles:      r.OptionalProfiles,
+		Middleware:            middlewares,
+		Notifications:         PluginNotificationsSpec{Webhooks: webhooks},
+		ScheduledJobs:         append([]ScheduledJobConfig(nil), r.ScheduledJobs...),
+		AllowProbeCommands:    append([]ProbeCommandRule(nil), r.AllowProbeCommands...),
+		QuotaGroupMap:         r.QuotaGroupMap,
+		QuotaBucketModelGlobs: r.QuotaBucketModelGlobs,
+		ExecutionOverride:     r.ExecutionOverride,
+		ShipOverride:          r.ShipOverride,
+		ServerOverride:        r.ServerOverride,
 	}
 }
 
@@ -125,6 +131,8 @@ func expandPluginDirSlice(in []string, pluginDir string) []string {
 func expandPluginManifest(m *PluginManifest, pluginDir string) {
 	for id, spec := range m.Engines {
 		spec.Command = expandPluginDirStr(spec.Command, pluginDir)
+		spec.Endpoint = expandPluginDirStr(spec.Endpoint, pluginDir)
+		spec.APIKeyFile = expandPluginDirStr(spec.APIKeyFile, pluginDir)
 		spec.Args = expandPluginDirSlice(spec.Args, pluginDir)
 		spec.PreTurnCommand = expandPluginDirSlice(spec.PreTurnCommand, pluginDir)
 		spec.HealthCommand = expandPluginDirSlice(spec.HealthCommand, pluginDir)
@@ -139,6 +147,7 @@ func expandPluginManifest(m *PluginManifest, pluginDir string) {
 		m.Engines[id] = normalizeEngineSpec(spec)
 	}
 	for i := range m.Middleware {
+		m.Middleware[i].Endpoint = expandPluginDirStr(m.Middleware[i].Endpoint, pluginDir)
 		m.Middleware[i].Command = expandPluginDirSlice(m.Middleware[i].Command, pluginDir)
 	}
 	for i := range m.Notifications.Webhooks {
@@ -432,6 +441,47 @@ func loadAndMergePlugins(
 			}
 			jobIDs[j.ID] = true
 			daemon.ScheduledJobs = append(daemon.ScheduledJobs, j)
+		}
+
+		// Merge probe allowlist rules.
+		if len(m.AllowProbeCommands) > 0 {
+			daemon.Approvals.AllowProbeCommands = append(daemon.Approvals.AllowProbeCommands, m.AllowProbeCommands...)
+		}
+
+		// Merge quota group_map (deterministic key order, duplicate-key rejection).
+		if len(m.QuotaGroupMap) > 0 {
+			if daemon.Quota.GroupMap == nil {
+				daemon.Quota.GroupMap = make(map[string]string, len(m.QuotaGroupMap))
+			}
+			gmKeys := make([]string, 0, len(m.QuotaGroupMap))
+			for k := range m.QuotaGroupMap {
+				gmKeys = append(gmKeys, k)
+			}
+			sort.Strings(gmKeys)
+			for _, k := range gmKeys {
+				if _, exists := daemon.Quota.GroupMap[k]; exists {
+					return nil, fmt.Errorf("%w: plugin %q defines duplicate quota_group_map key %q", ErrInvalidConfig, m.ID, k)
+				}
+				daemon.Quota.GroupMap[k] = m.QuotaGroupMap[k]
+			}
+		}
+
+		// Merge quota bucket_model_globs (deterministic key order, duplicate-key rejection).
+		if len(m.QuotaBucketModelGlobs) > 0 {
+			if daemon.Quota.BucketModelGlobs == nil {
+				daemon.Quota.BucketModelGlobs = make(map[string][]string, len(m.QuotaBucketModelGlobs))
+			}
+			bgKeys := make([]string, 0, len(m.QuotaBucketModelGlobs))
+			for k := range m.QuotaBucketModelGlobs {
+				bgKeys = append(bgKeys, k)
+			}
+			sort.Strings(bgKeys)
+			for _, k := range bgKeys {
+				if _, exists := daemon.Quota.BucketModelGlobs[k]; exists {
+					return nil, fmt.Errorf("%w: plugin %q defines duplicate quota_bucket_model_globs key %q", ErrInvalidConfig, m.ID, k)
+				}
+				daemon.Quota.BucketModelGlobs[k] = append([]string(nil), m.QuotaBucketModelGlobs[k]...)
+			}
 		}
 
 		// Merge <pluginDir>/models/*.toml if present.

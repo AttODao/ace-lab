@@ -61,6 +61,25 @@ func WithRepoRefLock(ctx context.Context, gitCommonDir string, fn func() error) 
 	return withFlock(ctx, filepath.Join(cleanDir, repoRefLockFile), fn)
 }
 
+// WithFileLock acquires an exclusive advisory flock on lockPath and runs fn.
+// The parent directory is created if needed; the lockfile is never unlinked.
+func WithFileLock(ctx context.Context, lockPath string, fn func() error) error {
+	if fn == nil {
+		return ErrNilCallback
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if strings.TrimSpace(lockPath) == "" {
+		return errors.New("gitlock: empty lock path")
+	}
+	cleanPath := filepath.Clean(lockPath)
+	if err := os.MkdirAll(filepath.Dir(cleanPath), 0o700); err != nil {
+		return fmt.Errorf("gitlock: mkdir %s: %w", filepath.Dir(cleanPath), err)
+	}
+	return withFlock(ctx, cleanPath, fn)
+}
+
 func resolveWorktreeLockPath(worktreePath string) (string, error) {
 	if strings.TrimSpace(worktreePath) == "" {
 		return "", errors.New("gitlock: empty worktree path")

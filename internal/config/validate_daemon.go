@@ -1,0 +1,366 @@
+package config
+
+import (
+	"fmt"
+	"math"
+	"net/url"
+	"regexp"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/glob"
+)
+
+var monogramRE = regexp.MustCompile(`^[A-Z]{2,3}$`)
+
+var hardBannedProbeExact = map[string]bool{
+	"sh":            true,
+	"bash":          true,
+	"zsh":           true,
+	"dash":          true,
+	"fish":          true,
+	"ksh":           true,
+	"csh":           true,
+	"tcsh":          true,
+	"eval":          true,
+	"exec":          true,
+	"source":        true,
+	".":             true,
+	"env":           true,
+	"timeout":       true,
+	"nice":          true,
+	"ionice":        true,
+	"nohup":         true,
+	"stdbuf":        true,
+	"setsid":        true,
+	"chrt":          true,
+	"taskset":       true,
+	"xargs":         true,
+	"parallel":      true,
+	"watch":         true,
+	"sudo":          true,
+	"su":            true,
+	"pkexec":        true,
+	"doas":          true,
+	"run0":          true,
+	"nsenter":       true,
+	"unshare":       true,
+	"chroot":        true,
+	"ssh":           true,
+	"scp":           true,
+	"sftp":          true,
+	"rsync":         true,
+	"tar":           true,
+	"zip":           true,
+	"unzip":         true,
+	"gzip":          true,
+	"zstd":          true,
+	"sqlite3":       true,
+	"psql":          true,
+	"mysql":         true,
+	"nix":           true,
+	"nix-shell":     true,
+	"nix-build":     true,
+	"nixos-rebuild": true,
+	"node":          true,
+	"deno":          true,
+	"bun":           true,
+	"perl":          true,
+	"ruby":          true,
+	"php":           true,
+	"lua":           true,
+	"awk":           true,
+	"gawk":          true,
+	"mawk":          true,
+	"nawk":          true,
+	"sed":           true,
+	"patch":         true,
+	"rm":            true,
+	"rmdir":         true,
+	"unlink":        true,
+	"mv":            true,
+	"cp":            true,
+	"install":       true,
+	"ln":            true,
+	"dd":            true,
+	"fdisk":         true,
+	"mount":         true,
+	"umount":        true,
+	"chmod":         true,
+	"chown":         true,
+	"chgrp":         true,
+	"truncate":      true,
+	"fallocate":     true,
+	"tee":           true,
+	"kill":          true,
+	"pkill":         true,
+	"killall":       true,
+	"reboot":        true,
+	"shutdown":      true,
+	"poweroff":      true,
+}
+
+// IsHardBannedProbeBinary reports whether bin matches the unconditionally banned probe binary list.
+func IsHardBannedProbeBinary(bin string) bool {
+	if hardBannedProbeExact[bin] {
+		return true
+	}
+	return strings.HasPrefix(bin, "python") || strings.HasPrefix(bin, "mkfs")
+}
+
+// ValidateDaemonConfig checks all scalar bounds, enums, globs, URLs, probe rules, and project uniqueness.
+func ValidateDaemonConfig(cfg *DaemonConfig) error {
+	if cfg.MaxWarmWorkers < 1 {
+		return fmt.Errorf("%w: max_warm_workers must be >= 1, got %d", ErrInvalidConfig, cfg.MaxWarmWorkers)
+	}
+	if cfg.IdleTTLSec < 10 {
+		return fmt.Errorf("%w: idle_ttl_sec must be >= 10, got %d", ErrInvalidConfig, cfg.IdleTTLSec)
+	}
+	if cfg.GraceSeconds < 1 || cfg.GraceSeconds > 300 {
+		return fmt.Errorf("%w: grace_seconds must be in 1..300, got %d", ErrInvalidConfig, cfg.GraceSeconds)
+	}
+
+	for _, g := range cfg.Approvals.DenyGlobs {
+		if err := glob.ValidateGlob(g); err != nil {
+			return fmt.Errorf("%w: approvals.deny %q: %v", ErrInvalidConfig, g, err)
+		}
+	}
+	for i, rule := range cfg.Approvals.AllowProbeCommands {
+		if strings.TrimSpace(rule.Binary) == "" {
+			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].binary is empty", ErrInvalidConfig, i)
+		}
+		if strings.Contains(rule.Binary, "/") {
+			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].binary %q must be a bare basename without '/'", ErrInvalidConfig, i, rule.Binary)
+		}
+		if IsHardBannedProbeBinary(rule.Binary) {
+			return fmt.Errorf("%w: approvals.allow_probe_commands[%d].binary %q is hard-banned", ErrInvalidConfig, i, rule.Binary)
+		}
+	}
+
+	if err := validateExecutionConfig(cfg.Execution); err != nil {
+		return err
+	}
+	if err := validateQuotaConfig(cfg.Quota); err != nil {
+		return err
+	}
+	if err := validateShipConfig(cfg.Ship); err != nil {
+		return err
+	}
+	if err := validateNotificationsConfig(cfg.Notifications); err != nil {
+		return err
+	}
+
+	mwSeen := make(map[string]bool, len(cfg.Middleware))
+	for i, mw := range cfg.Middleware {
+		if strings.TrimSpace(mw.ID) == "" {
+			return fmt.Errorf("%w: middleware[%d].id is empty", ErrInvalidConfig, i)
+		}
+		if mwSeen[mw.ID] {
+			return fmt.Errorf("%w: duplicate middleware id %q", ErrInvalidConfig, mw.ID)
+		}
+		mwSeen[mw.ID] = true
+		switch mw.Kind {
+		case "http_json":
+			if err := validateHTTPURL(mw.Endpoint); err != nil {
+				return fmt.Errorf("%w: middleware[%d].endpoint: %v", ErrInvalidConfig, i, err)
+			}
+		case "command_stdio":
+			if len(mw.Command) == 0 || strings.TrimSpace(mw.Command[0]) == "" {
+				return fmt.Errorf("%w: middleware[%d].command must be non-empty", ErrInvalidConfig, i)
+			}
+		default:
+			return fmt.Errorf("%w: middleware[%d].kind %q must be http_json or command_stdio", ErrInvalidConfig, i, mw.Kind)
+		}
+		switch mw.Stage {
+		case "pre_prompt", "post_response", "both":
+		default:
+			return fmt.Errorf("%w: middleware[%d].stage %q invalid", ErrInvalidConfig, i, mw.Stage)
+		}
+		if mw.TimeoutS < 1 || mw.TimeoutS > 120 {
+			return fmt.Errorf("%w: middleware[%d].timeout_s must be in 1..120, got %d", ErrInvalidConfig, i, mw.TimeoutS)
+		}
+	}
+
+	projIDs := make(map[string]bool, len(cfg.Projects))
+	projMonos := make(map[string]bool, len(cfg.Projects))
+	for i, p := range cfg.Projects {
+		if strings.TrimSpace(p.ID) == "" {
+			return fmt.Errorf("%w: projects[%d].id is empty", ErrInvalidConfig, i)
+		}
+		if projIDs[p.ID] {
+			return fmt.Errorf("%w: duplicate project id %q", ErrInvalidConfig, p.ID)
+		}
+		projIDs[p.ID] = true
+
+		if !monogramRE.MatchString(p.Monogram) {
+			return fmt.Errorf("%w: projects[%d].monogram %q must match ^[A-Z]{2,3}$", ErrInvalidConfig, i, p.Monogram)
+		}
+		if p.Monogram == "GN" {
+			return fmt.Errorf("%w: projects[%d].monogram \"GN\" is reserved for Projectless General", ErrInvalidConfig, i)
+		}
+		if projMonos[p.Monogram] {
+			return fmt.Errorf("%w: duplicate project monogram %q", ErrInvalidConfig, p.Monogram)
+		}
+		projMonos[p.Monogram] = true
+
+		switch p.CategoryGlyph {
+		case "os", "app", "hw", "game", "personal":
+		default:
+			return fmt.Errorf("%w: projects[%d].category_glyph %q invalid", ErrInvalidConfig, i, p.CategoryGlyph)
+		}
+		if strings.TrimSpace(p.DisplayName) == "" {
+			return fmt.Errorf("%w: projects[%d].display_name is empty", ErrInvalidConfig, i)
+		}
+		if strings.TrimSpace(p.RootPath) == "" {
+			return fmt.Errorf("%w: projects[%d].root_path is empty", ErrInvalidConfig, i)
+		}
+		switch p.AccentToken {
+		case "aqua", "yellow", "blue", "orange", "green", "purple", "red", "neutral":
+		default:
+			return fmt.Errorf("%w: projects[%d].accent_token %q invalid", ErrInvalidConfig, i, p.AccentToken)
+		}
+	}
+
+	jobIDs := make(map[string]bool, len(cfg.ScheduledJobs))
+	for i, j := range cfg.ScheduledJobs {
+		if strings.TrimSpace(j.ID) == "" {
+			return fmt.Errorf("%w: scheduled_jobs[%d].id is empty", ErrInvalidConfig, i)
+		}
+		if jobIDs[j.ID] {
+			return fmt.Errorf("%w: duplicate scheduled_jobs id %q", ErrInvalidConfig, j.ID)
+		}
+		jobIDs[j.ID] = true
+		switch j.Kind {
+		case "script", "agent", "webhook":
+		default:
+			return fmt.Errorf("%w: scheduled_jobs[%d].kind %q must be script, agent, or webhook", ErrInvalidConfig, i, j.Kind)
+		}
+		if j.Role != "" {
+			switch j.Role {
+			case RoleArchitect, RoleImplementer, RoleReviewer, RoleFast:
+			default:
+				return fmt.Errorf("%w: scheduled_jobs[%d].role %q invalid", ErrInvalidConfig, i, j.Role)
+			}
+		}
+	}
+	return nil
+}
+
+func validateExecutionConfig(ex ExecutionConfig) error {
+	if ex.LightConcurrency < 1 {
+		return fmt.Errorf("%w: execution.light_concurrency must be >= 1, got %d", ErrInvalidConfig, ex.LightConcurrency)
+	}
+	if ex.HeavyConcurrency < 1 || ex.HeavyConcurrency > 2 {
+		return fmt.Errorf("%w: execution.heavy_concurrency must be in 1..2, got %d", ErrInvalidConfig, ex.HeavyConcurrency)
+	}
+	if ex.QueueWaitTimeoutS < 1 {
+		return fmt.Errorf("%w: execution.queue_wait_timeout_s must be >= 1, got %d", ErrInvalidConfig, ex.QueueWaitTimeoutS)
+	}
+	if ex.SyncExecTimeoutS < 1 {
+		return fmt.Errorf("%w: execution.sync_exec_timeout_s must be >= 1, got %d", ErrInvalidConfig, ex.SyncExecTimeoutS)
+	}
+	if ex.ActivityTimeoutS < 1 {
+		return fmt.Errorf("%w: execution.activity_timeout_s must be >= 1, got %d", ErrInvalidConfig, ex.ActivityTimeoutS)
+	}
+	if ex.OffloadBrokerURL != "" {
+		if err := validateHTTPURL(ex.OffloadBrokerURL); err != nil {
+			return fmt.Errorf("%w: execution.offload_broker_url: %v", ErrInvalidConfig, err)
+		}
+	}
+	if strings.TrimSpace(ex.OffloadCommand) == "" {
+		return fmt.Errorf("%w: execution.offload_command is empty", ErrInvalidConfig)
+	}
+	if ex.OffloadLeaseTTLSec < 15 {
+		return fmt.Errorf("%w: execution.offload_lease_ttl_s must be >= 15, got %d", ErrInvalidConfig, ex.OffloadLeaseTTLSec)
+	}
+	if ex.OffloadWoLGraceSec < 5 {
+		return fmt.Errorf("%w: execution.offload_wol_grace_s must be >= 5, got %d", ErrInvalidConfig, ex.OffloadWoLGraceSec)
+	}
+	return nil
+}
+
+func validateQuotaConfig(q QuotaConfig) error {
+	switch q.Mode {
+	case "budget_rate", "command", "unlimited":
+	default:
+		return fmt.Errorf("%w: quota.mode %q invalid", ErrInvalidConfig, q.Mode)
+	}
+	if math.IsNaN(q.MinRemainingRatio) || math.IsInf(q.MinRemainingRatio, 0) || q.MinRemainingRatio <= 0.0 || q.MinRemainingRatio > 0.5 {
+		return fmt.Errorf("%w: quota.min_remaining_ratio must be in (0.0, 0.5], got %v", ErrInvalidConfig, q.MinRemainingRatio)
+	}
+	if math.IsNaN(q.WarnRemainingRatio) || math.IsInf(q.WarnRemainingRatio, 0) || q.WarnRemainingRatio < q.MinRemainingRatio || q.WarnRemainingRatio > 1.0 {
+		return fmt.Errorf("%w: quota.warn_remaining_ratio must be in [min_remaining_ratio, 1.0], got %v", ErrInvalidConfig, q.WarnRemainingRatio)
+	}
+	if q.DailyTokenLimit < 0 || q.MonthlyTokenLimit < 0 {
+		return fmt.Errorf("%w: quota token limits must be >= 0", ErrInvalidConfig)
+	}
+	if math.IsNaN(q.DailyCostUSDLimit) || math.IsInf(q.DailyCostUSDLimit, 0) || q.DailyCostUSDLimit < 0 ||
+		math.IsNaN(q.MonthlyCostUSDLimit) || math.IsInf(q.MonthlyCostUSDLimit, 0) || q.MonthlyCostUSDLimit < 0 {
+		return fmt.Errorf("%w: quota cost limits must be finite and >= 0", ErrInvalidConfig)
+	}
+	if q.CircuitBreaker429S < 1 {
+		return fmt.Errorf("%w: quota.circuit_breaker_429_s must be >= 1, got %d", ErrInvalidConfig, q.CircuitBreaker429S)
+	}
+	if q.ProbeTimeoutS < 1 {
+		return fmt.Errorf("%w: quota.probe_timeout_s must be >= 1, got %d", ErrInvalidConfig, q.ProbeTimeoutS)
+	}
+	if q.ProbeCacheTTLS < 0 {
+		return fmt.Errorf("%w: quota.probe_cache_ttl_s must be >= 0, got %d", ErrInvalidConfig, q.ProbeCacheTTLS)
+	}
+	if q.Mode == "command" && (len(q.ProbeCommand) == 0 || strings.TrimSpace(q.ProbeCommand[0]) == "") {
+		return fmt.Errorf("%w: quota.probe_command required when quota.mode == \"command\"", ErrInvalidConfig)
+	}
+	for bucket, globs := range q.BucketModelGlobs {
+		for _, g := range globs {
+			if err := glob.ValidateGlob(g); err != nil {
+				return fmt.Errorf("%w: quota.bucket_model_globs[%q] %q: %v", ErrInvalidConfig, bucket, g, err)
+			}
+		}
+	}
+	return nil
+}
+
+func validateShipConfig(s ShipConfig) error {
+	switch s.Policy {
+	case "local_commit", "pr_review", "auto_merge":
+	default:
+		return fmt.Errorf("%w: ship.policy %q invalid", ErrInvalidConfig, s.Policy)
+	}
+	if s.CheckpointMaxTurns < 1 {
+		return fmt.Errorf("%w: ship.checkpoint_max_turns must be >= 1, got %d", ErrInvalidConfig, s.CheckpointMaxTurns)
+	}
+	if s.CheckpointRetentionDays < 1 {
+		return fmt.Errorf("%w: ship.checkpoint_retention_days must be >= 1, got %d", ErrInvalidConfig, s.CheckpointRetentionDays)
+	}
+	return nil
+}
+
+func validateNotificationsConfig(n NotificationsConfig) error {
+	seen := make(map[string]bool, len(n.Webhooks))
+	for i, w := range n.Webhooks {
+		if strings.TrimSpace(w.Name) == "" {
+			return fmt.Errorf("%w: notifications.webhooks[%d].name is empty", ErrInvalidConfig, i)
+		}
+		if seen[w.Name] {
+			return fmt.Errorf("%w: duplicate webhook name %q", ErrInvalidConfig, w.Name)
+		}
+		seen[w.Name] = true
+		if err := validateHTTPURL(w.URL); err != nil {
+			return fmt.Errorf("%w: notifications.webhooks[%d].url: %v", ErrInvalidConfig, i, err)
+		}
+		if w.TimeoutS < 1 {
+			return fmt.Errorf("%w: notifications.webhooks[%d].timeout_s must be >= 1, got %d", ErrInvalidConfig, i, w.TimeoutS)
+		}
+	}
+	return nil
+}
+
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("must be http:// or https:// URL with host, got %q", raw)
+	}
+	return nil
+}

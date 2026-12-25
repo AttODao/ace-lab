@@ -1,0 +1,388 @@
+package db
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+)
+
+// SessionRecord describes a new row to insert into sessions.
+type SessionRecord struct {
+	ID                string
+	PrimaryProjectID  *string
+	LinkedProjectIDs  []string
+	ParentSessionID   *string
+	ActiveFlowRunID   *string
+	FlowNodeID        *string
+	Title             string
+	Source            string
+	TaskKind          string
+	Mode              string
+	UnattendedMode    bool
+	WorktreePath      string
+	GitBranch         *string
+	RoleID            string
+	EngineID          string
+	ModelID           string
+	BehaviorProfileID string
+	AttentionState    string
+	UpdatedAt         int64
+}
+
+// InsertSessionTx inserts a session row inside tx with schema-consistent defaults.
+func (s *Store) InsertSessionTx(ctx context.Context, tx *sql.Tx, rec SessionRecord) error {
+	linkedJSON := "[]"
+	if len(rec.LinkedProjectIDs) > 0 {
+		raw, err := json.Marshal(dedupLinkedProjects(rec.LinkedProjectIDs, rec.PrimaryProjectID))
+		if err != nil {
+			return fmt.Errorf("db: marshal session linked_project_ids: %w", err)
+		}
+		linkedJSON = string(raw)
+	}
+	taskKind := rec.TaskKind
+	if taskKind == "" {
+		taskKind = "general"
+	}
+	mode := rec.Mode
+	if mode == "" {
+		mode = "act"
+	}
+	roleID := rec.RoleID
+	if roleID == "" {
+		roleID = "implementer"
+	}
+	attention := rec.AttentionState
+	if attention == "" {
+		attention = "running"
+	}
+	unattended := 0
+	if rec.UnattendedMode {
+		unattended = 1
+	}
+	updatedAt := rec.UpdatedAt
+	if updatedAt == 0 && s.clock != nil {
+		updatedAt = s.clock.Now().Unix()
+	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO sessions(
+			id, primary_project_id, linked_project_ids, parent_session_id,
+			active_flow_run_id, flow_node_id, title, source, task_kind, mode,
+			unattended_mode, worktree_path, git_branch, role_id, engine_id,
+			model_id, behavior_profile_id, attention_state, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+		rec.ID, rec.PrimaryProjectID, linkedJSON, rec.ParentSessionID,
+		rec.ActiveFlowRunID, rec.FlowNodeID, rec.Title, rec.Source, taskKind, mode,
+		unattended, rec.WorktreePath, rec.GitBranch, roleID, rec.EngineID,
+		rec.ModelID, rec.BehaviorProfileID, attention, updatedAt,
+	); err != nil {
+		return fmt.Errorf("db: insert session %s: %w", rec.ID, err)
+	}
+	return nil
+}
+
+// InsertSession inserts a session row in its own writer transaction.
+func (s *Store) InsertSession(ctx context.Context, rec SessionRecord) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin InsertSession tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if err := s.InsertSessionTx(ctx, tx, rec); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit InsertSession tx: %w", err)
+	}
+	return nil
+}
+
+// PromoteSessionParams describes a project promotion or linked-project update.
+type PromoteSessionParams struct {
+	SessionID        string
+	PrimaryProjectID *string
+	LinkedProjectIDs []string
+	WorktreePath     string
+	GitBranch        *string
+	SummaryText      string
+	NowUnix          int64
+}
+
+func validateProjectTransition(curPtr, newPtr *string) error {
+	switch {
+	case curPtr == nil && newPtr != nil:
+		// Allowed: NULL -> P promotion.
+		return nil
+	case curPtr == nil && newPtr == nil:
+		// Allowed: update linked_project_ids on General session.
+		return nil
+	case curPtr != nil && newPtr != nil && *curPtr == *newPtr:
+		// Allowed: update linked_project_ids on same project.
+		return nil
+	default:
+		// Forbidden: P -> NULL or P1 -> P2.
+		return fmt.Errorf("%w: cannot transition primary project", ErrInvalidProjectTransition)
+	}
+}
+
+func dedupLinkedProjects(linked []string, primary *string) []string {
+	out := make([]string, 0, len(linked))
+	seen := make(map[string]bool, len(linked))
+	for _, lid := range linked {
+		if lid == "" || seen[lid] || (primary != nil && lid == *primary) {
+			continue
+		}
+		seen[lid] = true
+		out = append(out, lid)
+	}
+	return out
+}
+
+// PromoteSessionProjectTx atomically updates a session's primary_project_id (NULL->P only),
+// linked_project_ids, worktree_path, git_branch, rewrites all historical events_fts project_tokens,
+// and records a state_delta event. Filesystem worktree/scratch handling lives outside Layer 1.
+func (s *Store) PromoteSessionProjectTx(ctx context.Context, p PromoteSessionParams) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin PromoteSessionProjectTx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	var curPrimary sql.NullString
+	var curLinked string
+	var curAttention string
+	var curWorktree string
+	var curBranch sql.NullString
+	var curTurnCount int
+	if err := tx.QueryRowContext(ctx, `
+		SELECT primary_project_id, linked_project_ids, attention_state, worktree_path, git_branch, turn_count
+		FROM sessions WHERE id = ?;`, p.SessionID,
+	).Scan(&curPrimary, &curLinked, &curAttention, &curWorktree, &curBranch, &curTurnCount); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrSessionNotFound, p.SessionID)
+		}
+		return fmt.Errorf("db: query session for promote: %w", err)
+	}
+
+	if curAttention == "running" || curAttention == "waiting_exec" {
+		return fmt.Errorf("%w: state=%s", ErrSessionBusyCannotPromote, curAttention)
+	}
+
+	var curPtr *string
+	if curPrimary.Valid && curPrimary.String != "" {
+		v := curPrimary.String
+		curPtr = &v
+	}
+	var newPtr *string
+	if p.PrimaryProjectID != nil && *p.PrimaryProjectID != "" {
+		v := *p.PrimaryProjectID
+		newPtr = &v
+	}
+
+	if err := validateProjectTransition(curPtr, newPtr); err != nil {
+		return err
+	}
+
+	var newPrimary sql.NullString
+	if newPtr != nil {
+		newPrimary = sql.NullString{String: *newPtr, Valid: true}
+	}
+	dedupLinked := dedupLinkedProjects(p.LinkedProjectIDs, newPtr)
+	linkedBytes, err := json.Marshal(dedupLinked)
+	if err != nil {
+		return fmt.Errorf("db: marshal linked_project_ids: %w", err)
+	}
+	linkedJSON := string(linkedBytes)
+
+	newTokens, err := resolveProjectTokensTx(ctx, tx, newPrimary, linkedJSON)
+	if err != nil {
+		return err
+	}
+
+	newWorktree := curWorktree
+	if p.WorktreePath != "" {
+		newWorktree = p.WorktreePath
+	}
+	newBranch := curBranch
+	if p.GitBranch != nil {
+		newBranch = sql.NullString{String: *p.GitBranch, Valid: *p.GitBranch != ""}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET primary_project_id = ?, linked_project_ids = ?, worktree_path = ?, git_branch = ?, updated_at = ?
+		WHERE id = ?;`,
+		newPrimary, linkedJSON, newWorktree, newBranch, p.NowUnix, p.SessionID,
+	); err != nil {
+		return fmt.Errorf("db: update promoted session: %w", err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE events_fts SET project_tokens = ?
+		WHERE rowid IN (SELECT seq FROM events WHERE session_id = ?);`,
+		newTokens, p.SessionID,
+	); err != nil {
+		return fmt.Errorf("db: rewrite events_fts project_tokens: %w", err)
+	}
+
+	summary := p.SummaryText
+	if summary == "" {
+		summary = "Session project updated: " + newTokens
+	}
+	if _, err := s.InsertEventTx(ctx, tx, EventRecord{
+		SessionID:   p.SessionID,
+		TurnSeq:     curTurnCount,
+		Layer:       1,
+		Kind:        "state_delta",
+		SummaryText: summary,
+		CreatedAt:   p.NowUnix,
+	}); err != nil {
+		return err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit PromoteSessionProjectTx: %w", err)
+	}
+	return nil
+}
+
+// ConsumeHandoffCard performs an atomic CAS transition pending -> answered for (sessionID, cardID)
+// and resolves any matching unresolved outbox_notifications in the same transaction.
+func (s *Store) ConsumeHandoffCard(ctx context.Context, sessionID, cardID string, nowUnix int64) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin ConsumeHandoffCard tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE handoff_cards
+		SET status = 'answered', resolved_at = ?
+		WHERE id = ? AND session_id = ? AND status = 'pending';`,
+		nowUnix, cardID, sessionID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: update handoff_cards CAS: %w", err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: handoff CAS rows affected: %w", err)
+	}
+	if n == 0 {
+		var status string
+		qerr := tx.QueryRowContext(ctx,
+			`SELECT status FROM handoff_cards WHERE id = ? AND session_id = ?;`,
+			cardID, sessionID,
+		).Scan(&status)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrHandoffNotFound, cardID)
+		}
+		if qerr != nil {
+			return fmt.Errorf("db: inspect handoff_cards status: %w", qerr)
+		}
+		return fmt.Errorf("%w: status=%s", ErrHandoffAlreadyConsumed, status)
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE outbox_notifications
+		SET resolved_at = ?
+		WHERE external_upsert_key = ? AND resolved_at IS NULL;`,
+		nowUnix, "session:"+sessionID,
+	); err != nil {
+		return fmt.Errorf("db: resolve session outbox notifications: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit ConsumeHandoffCard tx: %w", err)
+	}
+	return nil
+}
+
+// DeleteSession deletes a session row relying on SQLite FK CASCADE, events_ad trigger, and SET NULL.
+func (s *Store) DeleteSession(ctx context.Context, sessionID string) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin DeleteSession tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `DELETE FROM sessions WHERE id = ?;`, sessionID)
+	if err != nil {
+		return fmt.Errorf("db: delete session %s: %w", sessionID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: delete session rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit DeleteSession tx: %w", err)
+	}
+	return nil
+}
+
+// DeleteFlowNode clears sessions.flow_node_id references transactionally before deleting nodeID.
+func (s *Store) DeleteFlowNode(ctx context.Context, nodeID string) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin DeleteFlowNode tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `UPDATE sessions SET flow_node_id = NULL WHERE flow_node_id = ?;`, nodeID); err != nil {
+		return fmt.Errorf("db: clear sessions.flow_node_id: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM flow_nodes WHERE id = ?;`, nodeID)
+	if err != nil {
+		return fmt.Errorf("db: delete flow_node %s: %w", nodeID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: delete flow_node rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrFlowNodeNotFound, nodeID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit DeleteFlowNode tx: %w", err)
+	}
+	return nil
+}
+
+// DeleteFlowRun clears sessions.active_flow_run_id and sessions.flow_node_id references before deleting runID.
+func (s *Store) DeleteFlowRun(ctx context.Context, runID string) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin DeleteFlowRun tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE sessions
+		SET active_flow_run_id = NULL, flow_node_id = NULL
+		WHERE active_flow_run_id = ?
+		   OR flow_node_id IN (SELECT id FROM flow_nodes WHERE run_id = ?);`,
+		runID, runID,
+	); err != nil {
+		return fmt.Errorf("db: clear sessions flow refs: %w", err)
+	}
+	res, err := tx.ExecContext(ctx, `DELETE FROM flow_runs WHERE id = ?;`, runID)
+	if err != nil {
+		return fmt.Errorf("db: delete flow_run %s: %w", runID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: delete flow_run rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrFlowRunNotFound, runID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit DeleteFlowRun tx: %w", err)
+	}
+	return nil
+}

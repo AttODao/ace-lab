@@ -181,9 +181,12 @@ type EnginesConfig struct {
 	Engines map[string]EngineSpec `toml:"engines"`
 }
 
-// EngineSpec declares an ACP subprocess engine adapter.
+// EngineSpec declares an ACP subprocess or direct HTTP engine adapter.
 type EngineSpec struct {
+	Kind                       string            `toml:"kind"`
 	Command                    string            `toml:"command"`
+	Endpoint                   string            `toml:"endpoint"`
+	APIKeyFile                 string            `toml:"api_key_file"`
 	Args                       []string          `toml:"args"`
 	Env                        map[string]string `toml:"env"`
 	QuotaBucket                string            `toml:"quota_bucket"`
@@ -429,18 +432,21 @@ type PluginServerOverride struct {
 
 // PluginManifest is the strict TOML schema of <plugin-dir>/plugin.toml.
 type PluginManifest struct {
-	ID                string                   `toml:"id"`
-	Version           string                   `toml:"version"`
-	Enabled           *bool                    `toml:"enabled"`
-	Description       string                   `toml:"description"`
-	Engines           map[string]EngineSpec    `toml:"engines"`
-	OptionalProfiles  map[string]RoleBinding   `toml:"optional_profiles"`
-	Middleware        []MiddlewareSpec         `toml:"middleware"`
-	Notifications     PluginNotificationsSpec  `toml:"notifications"`
-	ScheduledJobs     []ScheduledJobConfig     `toml:"scheduled_jobs"`
-	ExecutionOverride *PluginExecutionOverride `toml:"execution_override"`
-	ShipOverride      *PluginShipOverride      `toml:"ship_override"`
-	ServerOverride    *PluginServerOverride    `toml:"server_override"`
+	ID                    string                   `toml:"id"`
+	Version               string                   `toml:"version"`
+	Enabled               *bool                    `toml:"enabled"`
+	Description           string                   `toml:"description"`
+	Engines               map[string]EngineSpec    `toml:"engines"`
+	OptionalProfiles      map[string]RoleBinding   `toml:"optional_profiles"`
+	Middleware            []MiddlewareSpec         `toml:"middleware"`
+	Notifications         PluginNotificationsSpec  `toml:"notifications"`
+	ScheduledJobs         []ScheduledJobConfig     `toml:"scheduled_jobs"`
+	AllowProbeCommands    []ProbeCommandRule       `toml:"allow_probe_commands"`
+	QuotaGroupMap         map[string]string        `toml:"quota_group_map"`
+	QuotaBucketModelGlobs map[string][]string      `toml:"quota_bucket_model_globs"`
+	ExecutionOverride     *PluginExecutionOverride `toml:"execution_override"`
+	ShipOverride          *PluginShipOverride      `toml:"ship_override"`
+	ServerOverride        *PluginServerOverride    `toml:"server_override"`
 }
 
 // Bundle contains a fully loaded, resolved, and cross-validated configuration set.

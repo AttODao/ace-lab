@@ -562,3 +562,125 @@ func TestPluginConflictAndValidationRejections(t *testing.T) {
 		})
 	}
 }
+
+func TestPluginExtensionsAndEngineKind(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeMinimalCoreConfig(t, cfgDir, "")
+
+	pDir := filepath.Join(tmp, "ext-http")
+	writeFileStrict(t, filepath.Join(pDir, "plugin.toml"), `
+id = "ext-http"
+version = "1.0.0"
+
+[engines.direct-http]
+kind = "openai_http"
+endpoint = "http://127.0.0.1:8080/v1"
+api_key_file = "${PLUGIN_DIR}/api.key"
+
+[[middleware]]
+id = "mw-http-expanded"
+kind = "http_json"
+endpoint = "http://127.0.0.1:9090/hook?dir=${PLUGIN_DIR}"
+stage = "pre_prompt"
+
+[[allow_probe_commands]]
+binary = "uname"
+allowed_subcommands = ["-a"]
+
+[quota_group_map]
+"Custom Provider" = "custom:tier1"
+
+[quota_bucket_model_globs]
+"custom:tier1" = ["custom-model-*"]
+`)
+
+	bundle, err := LoadConfigBundleWithPlugins(cfgDir, nil, []string{pDir})
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPlugins: %v", err)
+	}
+	canonPDir, err := filepath.EvalSymlinks(pDir)
+	if err != nil {
+		t.Fatalf("EvalSymlinks: %v", err)
+	}
+
+	coreEng := bundle.Engines.Engines["core-acp"]
+	if coreEng.Kind != "acp_stdio" {
+		t.Fatalf("core-acp kind = %q, want acp_stdio", coreEng.Kind)
+	}
+	httpEng, ok := bundle.Engines.Engines["direct-http"]
+	if !ok {
+		t.Fatal("missing direct-http engine")
+	}
+	if httpEng.Kind != "openai_http" || httpEng.Endpoint != "http://127.0.0.1:8080/v1" {
+		t.Fatalf("direct-http = %+v", httpEng)
+	}
+	wantKeyFile := filepath.Join(canonPDir, "api.key")
+	if httpEng.APIKeyFile != wantKeyFile {
+		t.Fatalf("direct-http.APIKeyFile = %q, want %q", httpEng.APIKeyFile, wantKeyFile)
+	}
+
+	foundMW := false
+	for _, mw := range bundle.Daemon.Middleware {
+		if mw.ID == "mw-http-expanded" {
+			foundMW = true
+			wantEP := "http://127.0.0.1:9090/hook?dir=" + canonPDir
+			if mw.Endpoint != wantEP {
+				t.Fatalf("middleware endpoint = %q, want %q", mw.Endpoint, wantEP)
+			}
+		}
+	}
+	if !foundMW {
+		t.Fatal("missing mw-http-expanded")
+	}
+
+	if got := bundle.Daemon.Quota.GroupMap["Custom Provider"]; got != "custom:tier1" {
+		t.Fatalf("quota.group_map[Custom Provider] = %q, want custom:tier1", got)
+	}
+	if globs := bundle.Daemon.Quota.BucketModelGlobs["custom:tier1"]; len(globs) != 1 || globs[0] != "custom-model-*" {
+		t.Fatalf("quota.bucket_model_globs[custom:tier1] = %v", globs)
+	}
+	foundProbe := false
+	for _, rule := range bundle.Daemon.Approvals.AllowProbeCommands {
+		if rule.Binary == "uname" {
+			foundProbe = true
+		}
+	}
+	if !foundProbe {
+		t.Fatal("missing merged allow_probe_commands rule for uname")
+	}
+
+	// Negative 1: duplicate quota_group_map key rejected.
+	pDupGM := filepath.Join(tmp, "dup-gm")
+	writeFileStrict(t, filepath.Join(pDupGM, "plugin.toml"), `
+id = "dup-gm"
+[quota_group_map]
+"Custom Provider" = "other:tier"
+`)
+	if _, err := LoadConfigBundleWithPlugins(cfgDir, nil, []string{pDir, pDupGM}); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "duplicate quota_group_map") {
+		t.Fatalf("expected duplicate quota_group_map error, got %v", err)
+	}
+
+	// Negative 2: duplicate quota_bucket_model_globs key rejected.
+	pDupBG := filepath.Join(tmp, "dup-bg")
+	writeFileStrict(t, filepath.Join(pDupBG, "plugin.toml"), `
+id = "dup-bg"
+[quota_bucket_model_globs]
+"custom:tier1" = ["other-*"]
+`)
+	if _, err := LoadConfigBundleWithPlugins(cfgDir, nil, []string{pDir, pDupBG}); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "duplicate quota_bucket_model_globs") {
+		t.Fatalf("expected duplicate quota_bucket_model_globs error, got %v", err)
+	}
+
+	// Negative 3: non-stdio engine without valid HTTP(S) endpoint rejected.
+	pBadEP := filepath.Join(tmp, "bad-ep")
+	writeFileStrict(t, filepath.Join(pBadEP, "plugin.toml"), `
+id = "bad-ep"
+[engines.broken-http]
+kind = "openai_http"
+endpoint = "not-a-url"
+`)
+	if _, err := LoadConfigBundleWithPlugins(cfgDir, nil, []string{pBadEP}); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "engines.broken-http.endpoint") {
+		t.Fatalf("expected invalid endpoint error, got %v", err)
+	}
+}

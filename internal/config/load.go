@@ -2,11 +2,9 @@ package config
 
 import (
 	"fmt"
-	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
-	"strconv"
 	"strings"
 
 	"github.com/BurntSushi/toml"
@@ -57,6 +55,9 @@ func LoadEnginesConfig(path string) (EnginesConfig, error) {
 }
 
 func normalizeEngineSpec(spec EngineSpec) EngineSpec {
+	if strings.TrimSpace(spec.Kind) == "" {
+		spec.Kind = "acp_stdio"
+	}
 	if len(spec.PreTurnCommand) > 0 && spec.PreTurnTimeoutS == 0 {
 		spec.PreTurnTimeoutS = 30
 	}
@@ -488,36 +489,4 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData) DaemonConfig {
 		Projects:      append([]ProjectConfig(nil), r.Projects...),
 		ScheduledJobs: append([]ScheduledJobConfig(nil), r.ScheduledJobs...),
 	}
-}
-
-func validateHTTPURL(raw string) error {
-	u, err := url.Parse(raw)
-	if err != nil {
-		return err
-	}
-	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
-		return fmt.Errorf("must be http:// or https:// URL with host, got %q", raw)
-	}
-	return nil
-}
-
-func validateLockClass(lc string) bool {
-	if lc == "light" || lc == "heavy" {
-		return true
-	}
-	rest, ok := strings.CutPrefix(lc, "device:")
-	return ok && strings.TrimSpace(rest) != ""
-}
-
-func validateViewport(vp string) error {
-	parts := strings.Split(vp, "x")
-	if len(parts) != 2 {
-		return fmt.Errorf("invalid viewport %q (want <W>x<H>)", vp)
-	}
-	w, werr := strconv.Atoi(parts[0])
-	h, herr := strconv.Atoi(parts[1])
-	if werr != nil || herr != nil || w <= 0 || h <= 0 || strconv.Itoa(w) != parts[0] || strconv.Itoa(h) != parts[1] {
-		return fmt.Errorf("invalid viewport %q (dimensions must be positive integers)", vp)
-	}
-	return nil
 }

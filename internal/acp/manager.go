@@ -23,6 +23,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/oklog/ulid/v2"
 )
@@ -1100,9 +1101,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		if deltaSummary == "" {
 			deltaSummary = "unattended mode active"
 		}
-		if len(deltaSummary) > db.MaxEventSummaryBytes {
-			deltaSummary = deltaSummary[:db.MaxEventSummaryBytes]
-		}
+		deltaSummary = procutil.TruncateUTF8Bytes(deltaSummary, db.MaxEventSummaryBytes)
 		if _, err := m.store.InsertEvent(turnCtx, db.EventRecord{
 			SessionID:   cfg.SessionID,
 			TurnSeq:     req.TurnSeq,

@@ -1,0 +1,418 @@
+package config
+
+import (
+	"fmt"
+	"sort"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/glob"
+)
+
+var allowedPromptVars = map[string]bool{
+	"project_monograms": true,
+	"worktree_path":     true,
+	"target_paths":      true,
+	"gate_names":        true,
+	"remaining_strikes": true,
+}
+
+// ValidateEnginesConfig validates engines.toml.
+func ValidateEnginesConfig(cfg *EnginesConfig) error {
+	if len(cfg.Engines) == 0 {
+		return fmt.Errorf("%w: engines map must be non-empty", ErrInvalidConfig)
+	}
+	for id, spec := range cfg.Engines {
+		if strings.TrimSpace(id) == "" {
+			return fmt.Errorf("%w: empty engine id", ErrInvalidConfig)
+		}
+		kind := strings.TrimSpace(spec.Kind)
+		if kind == "" {
+			kind = "acp_stdio"
+		}
+		if kind == "acp_stdio" {
+			if strings.TrimSpace(spec.Command) == "" {
+				return fmt.Errorf("%w: engines.%s.command is empty", ErrInvalidConfig, id)
+			}
+		} else {
+			if err := validateHTTPURL(spec.Endpoint); err != nil {
+				return fmt.Errorf("%w: engines.%s.endpoint: %v", ErrInvalidConfig, id, err)
+			}
+		}
+		if len(spec.PreTurnCommand) > 0 && strings.TrimSpace(spec.PreTurnCommand[0]) == "" {
+			return fmt.Errorf("%w: engines.%s.pre_turn_command[0] is empty", ErrInvalidConfig, id)
+		}
+		if spec.PreTurnTimeoutS < 0 {
+			return fmt.Errorf("%w: engines.%s.pre_turn_timeout_s must be >= 0, got %d", ErrInvalidConfig, id, spec.PreTurnTimeoutS)
+		}
+		if len(spec.HealthCommand) > 0 && strings.TrimSpace(spec.HealthCommand[0]) == "" {
+			return fmt.Errorf("%w: engines.%s.health_command[0] is empty", ErrInvalidConfig, id)
+		}
+		if spec.HealthTimeoutS < 0 {
+			return fmt.Errorf("%w: engines.%s.health_timeout_s must be >= 0, got %d", ErrInvalidConfig, id, spec.HealthTimeoutS)
+		}
+	}
+	return nil
+}
+
+// ValidateRoutingStandalone validates routing.toml invariants without requiring engines/profiles maps.
+func ValidateRoutingStandalone(cfg *RoutingConfig) error {
+	for _, pat := range cfg.DisallowModels {
+		if err := glob.ValidateGlob(pat); err != nil {
+			return fmt.Errorf("%w: disallow_models %q: %v", ErrInvalidConfig, pat, err)
+		}
+	}
+	for _, role := range AllRequiredRoles {
+		if _, ok := cfg.Roles[role]; !ok {
+			return fmt.Errorf("%w: routing.roles missing required role %q", ErrInvalidConfig, role)
+		}
+	}
+	roleKeys := make([]string, 0, len(cfg.Roles))
+	for role := range cfg.Roles {
+		roleKeys = append(roleKeys, string(role))
+	}
+	sort.Strings(roleKeys)
+	for _, rk := range roleKeys {
+		switch RoleID(rk) {
+		case RoleArchitect, RoleImplementer, RoleReviewer, RoleFast:
+		default:
+			return fmt.Errorf("%w: routing.roles contains unknown role %q", ErrInvalidConfig, rk)
+		}
+	}
+	checkBinding := func(scope string, b RoleBinding) error {
+		if strings.TrimSpace(b.Engine) == "" {
+			return fmt.Errorf("%w: %s.engine is empty", ErrInvalidConfig, scope)
+		}
+		if strings.TrimSpace(b.Model) == "" {
+			return fmt.Errorf("%w: %s.model is empty", ErrInvalidConfig, scope)
+		}
+		if strings.TrimSpace(b.BehaviorProfile) == "" {
+			return fmt.Errorf("%w: %s.behavior_profile is empty", ErrInvalidConfig, scope)
+		}
+		for _, pat := range cfg.DisallowModels {
+			matched, err := glob.MatchGlobstar(pat, b.Model)
+			if err != nil {
+				return fmt.Errorf("%w: disallow_models %q: %v", ErrInvalidConfig, pat, err)
+			}
+			if matched {
+				return fmt.Errorf("%w: %s model %q matches disallow pattern %q", ErrDisallowedModel, scope, b.Model, pat)
+			}
+		}
+		return nil
+	}
+	for role, b := range cfg.Roles {
+		if err := checkBinding("roles."+string(role), b); err != nil {
+			return err
+		}
+	}
+	for name, b := range cfg.OptionalProfiles {
+		if err := checkBinding("optional_profiles."+name, b); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// ResolveAndValidateAll resolves ModelBehaviorProfile inheritance (max depth 2, cycle/missing rejection,
+// explicit "" clear, explicit [] override, read_only line-cap clamp) and cross-validates all configs.
+func ResolveAndValidateAll(
+	daemon *DaemonConfig,
+	engines *EnginesConfig,
+	routing *RoutingConfig,
+	rawProfiles []RawModelBehaviorProfile,
+) (map[string]ModelBehaviorProfile, error) {
+	if err := ValidateDaemonConfig(daemon); err != nil {
+		return nil, err
+	}
+	if err := ValidateEnginesConfig(engines); err != nil {
+		return nil, err
+	}
+	if err := ValidateRoutingStandalone(routing); err != nil {
+		return nil, err
+	}
+
+	rawByID := make(map[string]RawModelBehaviorProfile, len(rawProfiles))
+	for _, rp := range rawProfiles {
+		if rp.ProfileID == nil || strings.TrimSpace(*rp.ProfileID) == "" {
+			return nil, fmt.Errorf("%w: %s: profile_id is required", ErrInvalidConfig, rp.SourcePath)
+		}
+		id := *rp.ProfileID
+		if prev, exists := rawByID[id]; exists {
+			return nil, fmt.Errorf("%w: duplicate profile_id %q (%s and %s)", ErrInvalidConfig, id, prev.SourcePath, rp.SourcePath)
+		}
+		if rp.PromptOverlay.StaticPrefixAddendum != nil {
+			if err := validatePromptPlaceholders(*rp.PromptOverlay.StaticPrefixAddendum); err != nil {
+				return nil, fmt.Errorf("profile %q static_prefix_addendum: %w", id, err)
+			}
+		}
+		if rp.PromptOverlay.DynamicTailReanchor != nil {
+			if err := validatePromptPlaceholders(*rp.PromptOverlay.DynamicTailReanchor); err != nil {
+				return nil, fmt.Errorf("profile %q dynamic_tail_reanchor: %w", id, err)
+			}
+		}
+		rawByID[id] = rp
+	}
+
+	mwIDs := make(map[string]bool, len(daemon.Middleware))
+	for _, mw := range daemon.Middleware {
+		mwIDs[mw.ID] = true
+	}
+
+	resolved := make(map[string]ModelBehaviorProfile, len(rawByID))
+	for id := range rawByID {
+		chain, err := buildInheritanceChain(id, rawByID)
+		if err != nil {
+			return nil, err
+		}
+		prof := mergeProfileChain(chain)
+		if err := validateResolvedProfile(&prof, mwIDs); err != nil {
+			return nil, err
+		}
+		resolved[id] = prof
+	}
+
+	checkRefs := func(scope string, b RoleBinding) error {
+		if _, ok := engines.Engines[b.Engine]; !ok {
+			return fmt.Errorf("%w: %s references undefined engine %q", ErrInvalidConfig, scope, b.Engine)
+		}
+		if _, ok := resolved[b.BehaviorProfile]; !ok {
+			return fmt.Errorf("%w: %s references undefined behavior_profile %q", ErrInvalidConfig, scope, b.BehaviorProfile)
+		}
+		return nil
+	}
+	for role, b := range routing.Roles {
+		if err := checkRefs("roles."+string(role), b); err != nil {
+			return nil, err
+		}
+	}
+	for name, b := range routing.OptionalProfiles {
+		if err := checkRefs("optional_profiles."+name, b); err != nil {
+			return nil, err
+		}
+	}
+	return resolved, nil
+}
+
+// buildInheritanceChain returns [rootAncestor, ..., leaf] enforcing cycle detection,
+// missing-parent detection, and max inheritance depth of 2 hops.
+func buildInheritanceChain(startID string, rawByID map[string]RawModelBehaviorProfile) ([]RawModelBehaviorProfile, error) {
+	visited := make(map[string]bool)
+	var rev []RawModelBehaviorProfile
+	curID := startID
+	hops := 0
+
+	for {
+		if visited[curID] {
+			return nil, fmt.Errorf("%w: %s -> %s", ErrProfileInheritanceCycle, startID, curID)
+		}
+		rp, ok := rawByID[curID]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s referenced by %s", ErrUnknownParentProfile, curID, startID)
+		}
+		if hops > 2 {
+			return nil, fmt.Errorf("%w: profile %q exceeds max inheritance depth 2", ErrProfileInheritanceDepthExceeded, startID)
+		}
+		visited[curID] = true
+		rev = append(rev, rp)
+
+		if rp.Inherits == nil || *rp.Inherits == "" {
+			break
+		}
+		curID = *rp.Inherits
+		hops++
+	}
+
+	chain := make([]RawModelBehaviorProfile, len(rev))
+	for i := range rev {
+		chain[i] = rev[len(rev)-1-i]
+	}
+	return chain, nil
+}
+
+func mergeOverlayString(parent string, child *string) string {
+	if child == nil {
+		return parent
+	}
+	if *child == "" {
+		return ""
+	}
+	if parent == "" {
+		return *child
+	}
+	return strings.TrimRight(parent, "\n") + "\n" + *child
+}
+
+func mergeProfileChain(chain []RawModelBehaviorProfile) ModelBehaviorProfile {
+	var out ModelBehaviorProfile
+	for _, rp := range chain {
+		if rp.ProfileID != nil {
+			out.ProfileID = *rp.ProfileID
+		}
+		if rp.Inherits != nil {
+			out.Inherits = *rp.Inherits
+		} else {
+			out.Inherits = ""
+		}
+		if rp.MatchPatterns != nil {
+			out.MatchPatterns = append([]string{}, (*rp.MatchPatterns)...)
+		}
+
+		out.PromptOverlay.StaticPrefixAddendum = mergeOverlayString(out.PromptOverlay.StaticPrefixAddendum, rp.PromptOverlay.StaticPrefixAddendum)
+		out.PromptOverlay.DynamicTailReanchor = mergeOverlayString(out.PromptOverlay.DynamicTailReanchor, rp.PromptOverlay.DynamicTailReanchor)
+
+		if rp.EditStrategy.Mode != nil {
+			out.EditStrategy.Mode = *rp.EditStrategy.Mode
+		}
+		if rp.EditStrategy.MaxSingleEditLines != nil {
+			out.EditStrategy.MaxSingleEditLines = *rp.EditStrategy.MaxSingleEditLines
+		}
+		if rp.EditStrategy.BlockShellFileMutation != nil {
+			out.EditStrategy.BlockShellFileMutation = *rp.EditStrategy.BlockShellFileMutation
+		}
+
+		if rp.ToolPreset.Preset != nil {
+			out.ToolPreset.Preset = *rp.ToolPreset.Preset
+		}
+		if rp.ToolPreset.ToolOutputMaxLines != nil {
+			out.ToolPreset.ToolOutputMaxLines = *rp.ToolPreset.ToolOutputMaxLines
+		}
+		if rp.ToolPreset.NativeShellDenyFatal != nil {
+			out.ToolPreset.NativeShellDenyFatal = *rp.ToolPreset.NativeShellDenyFatal
+		}
+
+		if rp.ContextPolicy.PruneAfterTurns != nil {
+			out.ContextPolicy.PruneAfterTurns = *rp.ContextPolicy.PruneAfterTurns
+		}
+		if rp.ContextPolicy.HandoffThresholdPct != nil {
+			out.ContextPolicy.HandoffThresholdPct = *rp.ContextPolicy.HandoffThresholdPct
+		}
+		if rp.ContextPolicy.MaxActiveSkills != nil {
+			out.ContextPolicy.MaxActiveSkills = *rp.ContextPolicy.MaxActiveSkills
+		}
+		if rp.ContextPolicy.SubtaskPrefixSharing != nil {
+			out.ContextPolicy.SubtaskPrefixSharing = *rp.ContextPolicy.SubtaskPrefixSharing
+		}
+
+		if rp.EnginePassthrough.ReasoningTraceMode != nil {
+			out.EnginePassthrough.ReasoningTraceMode = *rp.EnginePassthrough.ReasoningTraceMode
+		}
+		if rp.EnginePassthrough.CacheHintMode != nil {
+			out.EnginePassthrough.CacheHintMode = *rp.EnginePassthrough.CacheHintMode
+		}
+		if rp.EnginePassthrough.ForceToolChoiceAuto != nil {
+			out.EnginePassthrough.ForceToolChoiceAuto = *rp.EnginePassthrough.ForceToolChoiceAuto
+		}
+		if rp.EnginePassthrough.DisableNativeTools != nil {
+			out.EnginePassthrough.DisableNativeTools = *rp.EnginePassthrough.DisableNativeTools
+		}
+
+		if rp.WorkflowPolicy.RequirePlanAboveFiles != nil {
+			out.WorkflowPolicy.RequirePlanAboveFiles = *rp.WorkflowPolicy.RequirePlanAboveFiles
+		}
+		if rp.WorkflowPolicy.MaxSameErrorBeforeReplan != nil {
+			out.WorkflowPolicy.MaxSameErrorBeforeReplan = *rp.WorkflowPolicy.MaxSameErrorBeforeReplan
+		}
+		if rp.WorkflowPolicy.ReviewStrictness != nil {
+			out.WorkflowPolicy.ReviewStrictness = *rp.WorkflowPolicy.ReviewStrictness
+		}
+		if rp.WorkflowPolicy.Middleware != nil {
+			out.WorkflowPolicy.Middleware = append([]string{}, (*rp.WorkflowPolicy.Middleware)...)
+		}
+	}
+
+	if out.EditStrategy.Mode == "read_only" {
+		out.EditStrategy.MaxSingleEditLines = 0
+	}
+	return out
+}
+
+func validatePromptPlaceholders(tmpl string) error {
+	for i := 0; i < len(tmpl); i++ {
+		switch tmpl[i] {
+		case '}':
+			if i+1 < len(tmpl) && tmpl[i+1] == '}' {
+				return fmt.Errorf("%w: double closing brace '}}' forbidden", ErrInvalidPromptPlaceholder)
+			}
+			return fmt.Errorf("%w: unmatched closing brace '}'", ErrInvalidPromptPlaceholder)
+		case '{':
+			if i+1 < len(tmpl) && tmpl[i+1] == '{' {
+				return fmt.Errorf("%w: double opening brace '{{' forbidden", ErrInvalidPromptPlaceholder)
+			}
+			end := strings.IndexByte(tmpl[i+1:], '}')
+			if end < 0 {
+				return fmt.Errorf("%w: unclosed placeholder starting at offset %d", ErrInvalidPromptPlaceholder, i)
+			}
+			name := tmpl[i+1 : i+1+end]
+			if !allowedPromptVars[name] {
+				return fmt.Errorf("%w: unknown placeholder {%s}", ErrInvalidPromptPlaceholder, name)
+			}
+			i += 1 + end
+		}
+	}
+	return nil
+}
+
+func validateResolvedProfile(p *ModelBehaviorProfile, mwIDs map[string]bool) error {
+	for _, pat := range p.MatchPatterns {
+		if err := glob.ValidateGlob(pat); err != nil {
+			return fmt.Errorf("%w: profile %q match_patterns %q: %v", ErrInvalidConfig, p.ProfileID, pat, err)
+		}
+	}
+	if err := validatePromptPlaceholders(p.PromptOverlay.StaticPrefixAddendum); err != nil {
+		return fmt.Errorf("profile %q static_prefix_addendum: %w", p.ProfileID, err)
+	}
+	if err := validatePromptPlaceholders(p.PromptOverlay.DynamicTailReanchor); err != nil {
+		return fmt.Errorf("profile %q dynamic_tail_reanchor: %w", p.ProfileID, err)
+	}
+	switch p.EditStrategy.Mode {
+	case "acp_native", "fuzzy_4stage", "hashline", "v4a_apply_patch", "read_only":
+	default:
+		return fmt.Errorf("%w: profile %q edit_strategy.mode %q invalid", ErrInvalidConfig, p.ProfileID, p.EditStrategy.Mode)
+	}
+	if p.EditStrategy.MaxSingleEditLines < 0 {
+		return fmt.Errorf("%w: profile %q edit_strategy.max_single_edit_lines must be >= 0", ErrInvalidConfig, p.ProfileID)
+	}
+	switch p.ToolPreset.Preset {
+	case "minimal", "standard":
+	default:
+		return fmt.Errorf("%w: profile %q tool_preset.preset %q invalid", ErrInvalidConfig, p.ProfileID, p.ToolPreset.Preset)
+	}
+	if p.ToolPreset.ToolOutputMaxLines < 0 {
+		return fmt.Errorf("%w: profile %q tool_preset.tool_output_max_lines must be >= 0", ErrInvalidConfig, p.ProfileID)
+	}
+	if p.ContextPolicy.PruneAfterTurns < 0 {
+		return fmt.Errorf("%w: profile %q context_policy.prune_after_turns must be >= 0", ErrInvalidConfig, p.ProfileID)
+	}
+	if p.ContextPolicy.HandoffThresholdPct < 1 || p.ContextPolicy.HandoffThresholdPct > 99 {
+		return fmt.Errorf("%w: profile %q context_policy.handoff_threshold_pct must be in 1..99, got %d", ErrInvalidConfig, p.ProfileID, p.ContextPolicy.HandoffThresholdPct)
+	}
+	if p.ContextPolicy.MaxActiveSkills < 0 {
+		return fmt.Errorf("%w: profile %q context_policy.max_active_skills must be >= 0", ErrInvalidConfig, p.ProfileID)
+	}
+	switch p.EnginePassthrough.ReasoningTraceMode {
+	case "preserve_all", "purge_on_user_turn", "none":
+	default:
+		return fmt.Errorf("%w: profile %q engine_passthrough.reasoning_trace_mode %q invalid", ErrInvalidConfig, p.ProfileID, p.EnginePassthrough.ReasoningTraceMode)
+	}
+	switch p.EnginePassthrough.CacheHintMode {
+	case "implicit_prefix", "explicit_breakpoints":
+	default:
+		return fmt.Errorf("%w: profile %q engine_passthrough.cache_hint_mode %q invalid", ErrInvalidConfig, p.ProfileID, p.EnginePassthrough.CacheHintMode)
+	}
+	if p.WorkflowPolicy.RequirePlanAboveFiles < 0 {
+		return fmt.Errorf("%w: profile %q workflow_policy.require_plan_above_files must be >= 0", ErrInvalidConfig, p.ProfileID)
+	}
+	if p.WorkflowPolicy.MaxSameErrorBeforeReplan < 0 {
+		return fmt.Errorf("%w: profile %q workflow_policy.max_same_error_before_replan must be >= 0", ErrInvalidConfig, p.ProfileID)
+	}
+	switch p.WorkflowPolicy.ReviewStrictness {
+	case "standard", "strict", "mandatory":
+	default:
+		return fmt.Errorf("%w: profile %q workflow_policy.review_strictness %q invalid", ErrInvalidConfig, p.ProfileID, p.WorkflowPolicy.ReviewStrictness)
+	}
+	for _, mwID := range p.WorkflowPolicy.Middleware {
+		if !mwIDs[mwID] {
+			return fmt.Errorf("%w: profile %q references undefined middleware %q", ErrInvalidConfig, p.ProfileID, mwID)
+		}
+	}
+	return nil
+}
