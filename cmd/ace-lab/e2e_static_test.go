@@ -55,16 +55,20 @@ func (b *lockedBuffer) String() string {
 }
 
 type e2eStreamFrame struct {
-	Type    string `json:"type"`
-	Seq     int64  `json:"seq"`
-	Kind    string `json:"kind"`
-	RetryMS int    `json:"retry_ms"`
+	Type      string `json:"type"`
+	Seq       int64  `json:"seq"`
+	SessionID string `json:"session_id"`
+	Kind      string `json:"kind"`
+	Summary   string `json:"summary"`
+	RetryMS   int    `json:"retry_ms"`
 }
 
 type e2eWSCollector struct {
 	mu        sync.Mutex
 	seenSeq   map[int64]int
 	events    []e2eStreamFrame
+	fakeReady map[string]bool
+	readyCh   chan struct{}
 	reconnect chan e2eStreamFrame
 	readErr   error
 	done      chan struct{}
@@ -73,6 +77,8 @@ type e2eWSCollector struct {
 func startE2EWSCollector(ctx context.Context, conn *websocket.Conn) *e2eWSCollector {
 	c := &e2eWSCollector{
 		seenSeq:   make(map[int64]int),
+		fakeReady: make(map[string]bool),
+		readyCh:   make(chan struct{}, 1),
 		reconnect: make(chan e2eStreamFrame, 4),
 		done:      make(chan struct{}),
 	}
@@ -105,11 +111,55 @@ func startE2EWSCollector(ctx context.Context, conn *websocket.Conn) *e2eWSCollec
 					c.seenSeq[fr.Seq]++
 					c.events = append(c.events, fr)
 					c.mu.Unlock()
+				} else if fr.Kind == "fake_ready" {
+					c.mu.Lock()
+					c.fakeReady[fr.SessionID+"\x00"+fr.Summary] = true
+					c.mu.Unlock()
+					select {
+					case c.readyCh <- struct{}{}:
+					default:
+					}
 				}
 			}
 		}
 	}()
 	return c
+}
+
+func (c *e2eWSCollector) Err() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.readErr
+}
+
+func (c *e2eWSCollector) hasFakeReady(sessionID, ready string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.fakeReady[sessionID+"\x00"+ready]
+}
+
+func (c *e2eWSCollector) awaitFakeReady(t *testing.T, sessionID, ready string, timeout time.Duration) {
+	t.Helper()
+	if c.hasFakeReady(sessionID, ready) {
+		return
+	}
+	timer := time.NewTimer(timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case <-c.readyCh:
+			if c.hasFakeReady(sessionID, ready) {
+				return
+			}
+		case <-c.done:
+			if c.hasFakeReady(sessionID, ready) {
+				return
+			}
+			t.Fatalf("WS collector closed while waiting for fake_ready(%s, %s): err=%v", sessionID, ready, c.Err())
+		case <-timer.C:
+			t.Fatalf("timed out after %s waiting for fake_ready(%s, %s) (wsErr=%v)", timeout, sessionID, ready, c.Err())
+		}
+	}
 }
 
 func (c *e2eWSCollector) hasSeqRange(maxSeq int64) bool {
@@ -127,6 +177,9 @@ func (c *e2eWSCollector) assertGaplessUnique(t *testing.T, maxSeq int64) {
 	t.Helper()
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if c.readErr != nil {
+		t.Fatalf("WS collector encountered read error before shutdown: %v", c.readErr)
+	}
 	if maxSeq <= 0 {
 		t.Fatalf("expected positive maxSeq for WS check, got %d", maxSeq)
 	}
@@ -454,12 +507,15 @@ func TestCompiledStaticBinaryDaemonLifecycleGracefulShutdownAndRSS(t *testing.T)
 	t.Setenv("XDG_CONFIG_HOME", cfgHome)
 	t.Setenv("XDG_DATA_HOME", dataHome)
 	t.Setenv("XDG_RUNTIME_DIR", runDir)
+	isolatedPath := binDir + string(os.PathListSeparator) + os.Getenv("PATH")
+	t.Setenv("PATH", isolatedPath)
 
 	baseEnv := append(os.Environ(),
 		"HOME="+homeDir,
 		"XDG_CONFIG_HOME="+cfgHome,
 		"XDG_DATA_HOME="+dataHome,
 		"XDG_RUNTIME_DIR="+runDir,
+		"PATH="+isolatedPath,
 	)
 
 	cfgDir := filepath.Join(cfgHome, "ace-lab")
@@ -468,34 +524,76 @@ func TestCompiledStaticBinaryDaemonLifecycleGracefulShutdownAndRSS(t *testing.T)
 	repoPath := filepath.Join(tmp, "repos", "proj-a")
 	e2eInitGitRepo(t, repoPath)
 
-	// 2. ace-lab init -> check-config (template + profiles/attodao standalone & --plugin-dir).
+	// 2. ace-lab init -> check-config (template + hermetic profiles/attodao copy standalone & --plugin-dir).
 	out, errout, code := e2eRunCmd(t, aceLabBin, []string{"init", "--config-dir", cfgDir, "--data-dir", dataDir}, baseEnv)
 	if code != 0 {
 		t.Fatalf("init exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	out, errout, code = e2eRunCmd(t, aceLabBin, []string{"check-config", "--config-dir", cfgDir}, baseEnv)
-	if code != 0 || !strings.Contains(out, "OK:") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
 		t.Fatalf("check-config template exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
 	attodaoDir := filepath.Join(repoRoot, "profiles", "attodao")
 	baseModelsDir := filepath.Join(repoRoot, "examples", "models")
 	attodaoPluginsDir := filepath.Join(attodaoDir, "ext-plugins")
+	attodaoCopy := filepath.Join(tmp, "attodao-copy")
+	copyDirRecursive(t, attodaoDir, attodaoCopy)
+	attodaoDataDir := filepath.Join(tmp, "attodao-data")
+	attodaoArchiveDB := filepath.Join(attodaoDataDir, "db", "hermes-archive.db")
+	attodaoKnowDir := filepath.Join(tmp, "attodao-knowledge")
+	attodaoVendorSkillsDir := filepath.Join(attodaoKnowDir, "vendor-skills")
+	attodaoRunDir := filepath.Join(tmp, "attodao-run")
+	for _, d := range []string{attodaoDataDir, filepath.Dir(attodaoArchiveDB), attodaoKnowDir, attodaoVendorSkillsDir, attodaoRunDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	attodaoCfgFile := filepath.Join(attodaoCopy, "config.toml")
+	rawAttodaoCfg, err := os.ReadFile(attodaoCfgFile)
+	if err != nil {
+		t.Fatalf("read copied attodao config.toml: %v", err)
+	}
+	var keptAttodaoLines []string
+	for _, line := range strings.Split(string(rawAttodaoCfg), "\n") {
+		trim := strings.TrimSpace(line)
+		if strings.HasPrefix(trim, "data_dir") ||
+			strings.HasPrefix(trim, "archive_db_path") ||
+			strings.HasPrefix(trim, "knowledge_dir") ||
+			strings.HasPrefix(trim, "vendor_skills_dir") ||
+			strings.HasPrefix(trim, "runtime_dir") {
+			continue
+		}
+		keptAttodaoLines = append(keptAttodaoLines, line)
+	}
+	rewrittenAttodaoCfg := fmt.Sprintf(
+		"data_dir = %s\narchive_db_path = %s\nknowledge_dir = %s\nvendor_skills_dir = %s\nruntime_dir = %s\n%s",
+		strconv.Quote(attodaoDataDir),
+		strconv.Quote(attodaoArchiveDB),
+		strconv.Quote(attodaoKnowDir),
+		strconv.Quote(attodaoVendorSkillsDir),
+		strconv.Quote(attodaoRunDir),
+		strings.Join(keptAttodaoLines, "\n"),
+	)
+	if err := os.WriteFile(attodaoCfgFile, []byte(rewrittenAttodaoCfg), 0o600); err != nil {
+		t.Fatalf("write rewritten attodao config.toml: %v", err)
+	}
+
 	out, errout, code = e2eRunCmd(t, aceLabBin, []string{
 		"check-config",
-		"--config-dir", attodaoDir,
+		"--config-dir", attodaoCopy,
 		"--base-models-dir", baseModelsDir,
 	}, baseEnv)
-	if code != 0 || !strings.Contains(out, "OK:") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao standalone exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	out, errout, code = e2eRunCmd(t, aceLabBin, []string{
 		"check-config",
-		"--config-dir", attodaoDir,
+		"--config-dir", attodaoCopy,
 		"--base-models-dir", baseModelsDir,
 		"--plugin-dir", attodaoPluginsDir,
 	}, baseEnv)
-	if code != 0 || !strings.Contains(out, "OK:") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + ext-plugins exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
@@ -606,7 +704,7 @@ supports_native_tool_disable = true
 	}
 
 	out, errout, code = e2eRunCmd(t, aceLabBin, []string{"check-config", "--config-dir", cfgDir}, baseEnv)
-	if code != 0 || !strings.Contains(out, "OK:") {
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
 		t.Fatalf("check-config live daemon exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
@@ -662,11 +760,12 @@ supports_native_tool_disable = true
 
 	// Duplicate daemon against the same runtime_dir must fail immediately on leader.lock.
 	dupAddr := e2eFreeTCPAddr(t)
+	dupCompatAddr := e2eFreeTCPAddr(t)
 	_, dupStderr, dupCode := e2eRunCmd(t, aceLabBin, []string{
 		"daemon",
 		"--config-dir", cfgDir,
 		"--listen", dupAddr,
-		"--compat-listen", "",
+		"--compat-listen", dupCompatAddr,
 	}, baseEnv)
 	if dupCode == 0 || !strings.Contains(strings.ToLower(dupStderr), "leader.lock") {
 		t.Fatalf("duplicate daemon exit=%d want non-zero leader.lock error, stderr=%s", dupCode, dupStderr)
@@ -926,6 +1025,7 @@ supports_native_tool_disable = true
 		t.Fatalf("Turn 4 WAIT_STEER send status=%d body=%s", st, string(raw))
 	}
 	awaitSessionState(sMCP.ID, "running", 4, true)
+	wsCollector.awaitFakeReady(t, sMCP.ID, "wait_steer", 10*time.Second)
 	st, raw = e2eHTTPJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions/"+url.PathEscape(sMCP.ID)+"/messages", map[string]any{
 		"content":  "focus on sysfs",
 		"delivery": "steer",
@@ -1066,11 +1166,23 @@ supports_native_tool_disable = true
 			if parsed["probe_ran"] != true || parsed["verification_status"] != "passed" || parsed["completion_blocked"] != false {
 				t.Fatalf("unexpected 200 handoff-reply body: %s", string(rr.body))
 			}
-			if ec, _ := parsed["probe_exit_code"].(float64); ec != 0 {
-				t.Fatalf("expected probe_exit_code=0, got %v body=%s", ec, string(rr.body))
+			if ec, ok := parsed["probe_exit_code"].(float64); !ok || ec != 0 {
+				t.Fatalf("expected numeric probe_exit_code=0, got %#v body=%s", parsed["probe_exit_code"], string(rr.body))
 			}
 		case http.StatusConflict:
 			conflictCount++
+			var errEnv struct {
+				Error struct {
+					Code    string `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if jerr := json.Unmarshal(rr.body, &errEnv); jerr != nil {
+				t.Fatalf("decode 409 handoff-reply error envelope: %v body=%s", jerr, string(rr.body))
+			}
+			if errEnv.Error.Code == "" {
+				t.Fatalf("409 handoff-reply missing error.code: body=%s", string(rr.body))
+			}
 		default:
 			t.Fatalf("unexpected handoff-reply status=%d body=%s", rr.status, string(rr.body))
 		}
@@ -1380,6 +1492,7 @@ supports_native_tool_disable = true
 		armedPIDs = pids
 		return true
 	})
+	wsCollector.awaitFakeReady(t, sShut.ID, "grandchild_armed", 15*time.Second)
 
 	const queuedContent = "survive-sigterm-queue-item"
 	st, raw = e2eHTTPJSON(t, client, http.MethodPost, baseURL+"/api/v1/sessions/"+url.PathEscape(sShut.ID)+"/messages", map[string]any{
@@ -1427,7 +1540,7 @@ supports_native_tool_disable = true
 			t.Fatalf("unexpected reconnect_hint frame: %+v", hint)
 		}
 	case <-time.After(10 * time.Second):
-		t.Fatalf("timed out waiting for WS reconnect_hint on SIGTERM (stderr=%s)", daemonStderr.String())
+		t.Fatalf("timed out waiting for WS reconnect_hint on SIGTERM (wsErr=%v, stderr=%s)", wsCollector.Err(), daemonStderr.String())
 	}
 
 	waitDone := make(chan error, 1)

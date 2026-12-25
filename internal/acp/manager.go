@@ -767,6 +767,14 @@ func (m *WorkerManager) ensureWorker(ctx context.Context, ms *managedSession, fo
 		if origUpdate != nil {
 			origUpdate(ev)
 		}
+		if m.bus != nil && ev.Kind == "fake_ready" {
+			m.bus.Publish(notify.Event{
+				SessionID: cfg.SessionID,
+				Kind:      "fake_ready",
+				Summary:   ev.Ready,
+				CreatedAt: m.clock.Now().Unix(),
+			})
+		}
 		if m.bus != nil && ev.Text != "" {
 			m.bus.Publish(notify.Event{
 				SessionID: cfg.SessionID,
