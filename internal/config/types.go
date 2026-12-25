@@ -1,0 +1,382 @@
+// Package config defines strict TOML schemas, deterministic ModelBehaviorProfile inheritance,
+// validation rules, and the injectable Clock interface.
+package config
+
+import "errors"
+
+// RoleID identifies one of the four abstract capability roles.
+type RoleID string
+
+const (
+	RoleArchitect   RoleID = "architect"
+	RoleImplementer RoleID = "implementer"
+	RoleReviewer    RoleID = "reviewer"
+	RoleFast        RoleID = "fast"
+)
+
+// AllRequiredRoles lists all four roles that routing.toml must define.
+var AllRequiredRoles = []RoleID{
+	RoleArchitect,
+	RoleImplementer,
+	RoleReviewer,
+	RoleFast,
+}
+
+// Sentinel errors returned by config decoding, inheritance resolution, and validation.
+var (
+	ErrUnknownTOMLKeys                 = errors.New("config: unknown TOML keys")
+	ErrUnknownParentProfile            = errors.New("config: unknown parent profile")
+	ErrProfileInheritanceCycle         = errors.New("config: profile inheritance cycle")
+	ErrProfileInheritanceDepthExceeded = errors.New("config: profile inheritance depth exceeded")
+	ErrInvalidPromptPlaceholder        = errors.New("config: invalid prompt placeholder")
+	ErrDisallowedModel                 = errors.New("config: disallowed model")
+	ErrInvalidConfig                   = errors.New("config: invalid configuration")
+)
+
+// DefaultDenyGlobs are the default approvals.deny glob patterns applied when omitted.
+var DefaultDenyGlobs = []string{
+	"~/.ssh/**",
+	"/run/secrets/**",
+	"**/*.age",
+	"**/*keystore*",
+}
+
+// DaemonConfig is the root schema of config.toml.
+type DaemonConfig struct {
+	ListenAddr               string              `toml:"listen_addr"`
+	CompatStatusListen       string              `toml:"compat_status_listen"`
+	DataDir                  string              `toml:"data_dir"`
+	ArchiveDBPath            string              `toml:"archive_db_path"`
+	KnowledgeDir             string              `toml:"knowledge_dir"`
+	VendorSkillsDir          string              `toml:"vendor_skills_dir"`
+	RuntimeDir               string              `toml:"runtime_dir"`
+	MaxWarmWorkers           int                 `toml:"max_warm_workers"`
+	IdleTTLSec               int                 `toml:"idle_ttl_sec"`
+	GraceSeconds             int                 `toml:"grace_seconds"`
+	ForgejoWebhookSecretFile string              `toml:"forgejo_webhook_secret_file"`
+	StaleTerms               []string            `toml:"stale_terms"`
+	GrandfatheredSkills      []string            `toml:"grandfathered_skills"`
+	Approvals                ApprovalsConfig     `toml:"approvals"`
+	Execution                ExecutionConfig     `toml:"execution"`
+	Quota                    QuotaConfig         `toml:"quota"`
+	Ship                     ShipConfig          `toml:"ship"`
+	Notifications            NotificationsConfig `toml:"notifications"`
+	Middleware               []MiddlewareSpec    `toml:"middleware"`
+	Projects                 []ProjectConfig     `toml:"projects"`
+}
+
+// ProjectConfig declares a managed project repository in config.toml.
+type ProjectConfig struct {
+	ID             string   `toml:"id"`
+	Monogram       string   `toml:"monogram"`
+	CategoryGlyph  string   `toml:"category_glyph"`
+	DisplayName    string   `toml:"display_name"`
+	RootPath       string   `toml:"root_path"`
+	CapabilityTags []string `toml:"capability_tags"`
+	AccentToken    string   `toml:"accent_token"`
+	PinnedRank     *int     `toml:"pinned_rank"`
+}
+
+// ApprovalsConfig configures policy broker deny globs and probe allowlist extensions.
+type ApprovalsConfig struct {
+	DenyGlobs          []string           `toml:"deny"`
+	ReadOnlyStorePaths []string           `toml:"readonly_store_paths"`
+	AllowProbeCommands []ProbeCommandRule `toml:"allow_probe_commands"`
+}
+
+// ProbeCommandRule extends ValidateReadOnlyProbe for a bare binary basename (no '/').
+type ProbeCommandRule struct {
+	Binary             string   `toml:"binary"`
+	AllowedSubcommands []string `toml:"allowed_subcommands"`
+	DeniedFlags        []string `toml:"denied_flags"`
+}
+
+// ExecutionConfig configures local semaphores and optional offload broker behavior.
+type ExecutionConfig struct {
+	LightConcurrency   int    `toml:"light_concurrency"`
+	HeavyConcurrency   int    `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS  int    `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS   int    `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS   int    `toml:"activity_timeout_s"`
+	OffloadBrokerURL   string `toml:"offload_broker_url"`
+	OffloadCommand     string `toml:"offload_command"`
+	OffloadLeaseTTLSec int    `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec int    `toml:"offload_wol_grace_s"`
+}
+
+// QuotaConfig configures QuotaGuard enforcement.
+type QuotaConfig struct {
+	Mode                string              `toml:"mode"`
+	MinRemainingRatio   float64             `toml:"min_remaining_ratio"`
+	WarnRemainingRatio  float64             `toml:"warn_remaining_ratio"`
+	DailyTokenLimit     int64               `toml:"daily_token_limit"`
+	MonthlyTokenLimit   int64               `toml:"monthly_token_limit"`
+	DailyCostUSDLimit   float64             `toml:"daily_cost_usd_limit"`
+	MonthlyCostUSDLimit float64             `toml:"monthly_cost_usd_limit"`
+	CircuitBreaker429S  int                 `toml:"circuit_breaker_429_s"`
+	ProbeCommand        []string            `toml:"probe_command"`
+	ProbeTimeoutS       int                 `toml:"probe_timeout_s"`
+	ProbeCacheTTLS      int                 `toml:"probe_cache_ttl_s"`
+	GroupMap            map[string]string   `toml:"group_map"`
+	BucketModelGlobs    map[string][]string `toml:"bucket_model_globs"`
+}
+
+// ShipConfig configures post-gate shipping and checkpoint retention.
+type ShipConfig struct {
+	Policy                  string   `toml:"policy"`
+	PRCommand               []string `toml:"pr_command"`
+	MergeCommand            []string `toml:"merge_command"`
+	PostShipHook            []string `toml:"post_ship_hook"`
+	SelfHostHandoffProjects []string `toml:"self_host_handoff_projects"`
+	CheckpointMaxTurns      int      `toml:"checkpoint_max_turns"`
+	CheckpointRetentionDays int      `toml:"checkpoint_retention_days"`
+}
+
+// NotificationsConfig configures outbound notification sinks.
+type NotificationsConfig struct {
+	DesktopEnabled             bool                `toml:"desktop_enabled"`
+	DesktopCommand             string              `toml:"desktop_command"`
+	WebPushVAPIDPublicKey      string              `toml:"webpush_vapid_public_key"`
+	WebPushVAPIDPrivateKeyFile string              `toml:"webpush_vapid_private_key_file"`
+	WebPushSubject             string              `toml:"webpush_subject"`
+	Webhooks                   []WebhookSinkConfig `toml:"webhooks"`
+}
+
+// WebhookSinkConfig configures a webhook notification target.
+type WebhookSinkConfig struct {
+	Name           string `toml:"name"`
+	URL            string `toml:"url"`
+	HMACSecretFile string `toml:"hmac_secret_file"`
+	UpsertCapable  bool   `toml:"upsert_capable"`
+	TimeoutS       int    `toml:"timeout_s"`
+}
+
+// MiddlewareSpec configures a pre/post prompt middleware plugin.
+type MiddlewareSpec struct {
+	ID       string   `toml:"id"`
+	Kind     string   `toml:"kind"`
+	Endpoint string   `toml:"endpoint"`
+	Command  []string `toml:"command"`
+	Stage    string   `toml:"stage"`
+	TimeoutS int      `toml:"timeout_s"`
+	FailOpen bool     `toml:"fail_open"`
+}
+
+// EnginesConfig is the root schema of engines.toml.
+type EnginesConfig struct {
+	Engines map[string]EngineSpec `toml:"engines"`
+}
+
+// EngineSpec declares an ACP subprocess engine adapter.
+type EngineSpec struct {
+	Command                    string            `toml:"command"`
+	Args                       []string          `toml:"args"`
+	Env                        map[string]string `toml:"env"`
+	QuotaBucket                string            `toml:"quota_bucket"`
+	UnlimitedQuota             bool              `toml:"unlimited_quota"`
+	RequestPermission          bool              `toml:"request_permission"`
+	NativeShellDenyFatal       bool              `toml:"native_shell_deny_fatal"`
+	SupportsMidTurnSteer       bool              `toml:"supports_mid_turn_steer"`
+	SupportsSessionLoad        bool              `toml:"supports_session_load"`
+	SupportsSessionFork        bool              `toml:"supports_session_fork"`
+	SupportsSystemPromptAppend bool              `toml:"supports_system_prompt_append"`
+	SupportsPreToolUseHook     bool              `toml:"supports_pre_tool_use_hook"`
+	SupportsNativeToolDisable  bool              `toml:"supports_native_tool_disable"`
+	PassthroughConfigPath      string            `toml:"passthrough_config_path"`
+}
+
+// RoutingConfig is the root schema of routing.toml.
+type RoutingConfig struct {
+	DisallowModels   []string               `toml:"disallow_models"`
+	Roles            map[RoleID]RoleBinding `toml:"roles"`
+	OptionalProfiles map[string]RoleBinding `toml:"optional_profiles"`
+}
+
+// RoleBinding binds a role or optional profile to an engine, model, and behavior profile.
+type RoleBinding struct {
+	Engine          string `toml:"engine"`
+	Model           string `toml:"model"`
+	BehaviorProfile string `toml:"behavior_profile"`
+	Vision          bool   `toml:"vision"`
+}
+
+// PromptOverlayConfig configures Layer A static prefix and dynamic tail reanchor templates.
+type PromptOverlayConfig struct {
+	StaticPrefixAddendum string `toml:"static_prefix_addendum"`
+	DynamicTailReanchor  string `toml:"dynamic_tail_reanchor"`
+}
+
+// EditStrategyConfig configures Layer A edit pipeline behavior.
+type EditStrategyConfig struct {
+	Mode                   string `toml:"mode"`
+	MaxSingleEditLines     int    `toml:"max_single_edit_lines"`
+	BlockShellFileMutation bool   `toml:"block_shell_file_mutation"`
+}
+
+// ToolPresetConfig configures MCP tool preset, truncation limit, and native shell guard.
+type ToolPresetConfig struct {
+	Preset               string `toml:"preset"`
+	ToolOutputMaxLines   int    `toml:"tool_output_max_lines"`
+	NativeShellDenyFatal bool   `toml:"native_shell_deny_fatal"`
+}
+
+// ContextPolicyConfig configures context pruning, handoff thresholds, and fork sharing.
+type ContextPolicyConfig struct {
+	PruneAfterTurns      int  `toml:"prune_after_turns"`
+	HandoffThresholdPct  int  `toml:"handoff_threshold_pct"`
+	MaxActiveSkills      int  `toml:"max_active_skills"`
+	SubtaskPrefixSharing bool `toml:"subtask_prefix_sharing"`
+}
+
+// EnginePassthroughConfig configures Layer B engine-owned passthrough options.
+type EnginePassthroughConfig struct {
+	ReasoningTraceMode  string `toml:"reasoning_trace_mode"`
+	CacheHintMode       string `toml:"cache_hint_mode"`
+	ForceToolChoiceAuto bool   `toml:"force_tool_choice_auto"`
+	DisableNativeTools  bool   `toml:"disable_native_tools"`
+}
+
+// WorkflowPolicyConfig configures plan gating, replanning, review strictness, and middleware.
+type WorkflowPolicyConfig struct {
+	RequirePlanAboveFiles    int      `toml:"require_plan_above_files"`
+	MaxSameErrorBeforeReplan int      `toml:"max_same_error_before_replan"`
+	ReviewStrictness         string   `toml:"review_strictness"`
+	Middleware               []string `toml:"middleware"`
+}
+
+// ModelBehaviorProfile is the resolved model adaptation profile after inherits merging.
+type ModelBehaviorProfile struct {
+	ProfileID         string                  `toml:"profile_id"`
+	Inherits          string                  `toml:"inherits"`
+	MatchPatterns     []string                `toml:"match_patterns"`
+	PromptOverlay     PromptOverlayConfig     `toml:"prompt_overlay"`
+	EditStrategy      EditStrategyConfig      `toml:"edit_strategy"`
+	ToolPreset        ToolPresetConfig        `toml:"tool_preset"`
+	ContextPolicy     ContextPolicyConfig     `toml:"context_policy"`
+	EnginePassthrough EnginePassthroughConfig `toml:"engine_passthrough"`
+	WorkflowPolicy    WorkflowPolicyConfig    `toml:"workflow_policy"`
+}
+
+// RawModelBehaviorProfile preserves key presence via pointers so inheritance can distinguish
+// omitted fields from explicit zero/empty values.
+type RawModelBehaviorProfile struct {
+	SourcePath        string                     `toml:"-"`
+	ProfileID         *string                    `toml:"profile_id"`
+	Inherits          *string                    `toml:"inherits"`
+	MatchPatterns     *[]string                  `toml:"match_patterns"`
+	PromptOverlay     rawPromptOverlayConfig     `toml:"prompt_overlay"`
+	EditStrategy      rawEditStrategyConfig      `toml:"edit_strategy"`
+	ToolPreset        rawToolPresetConfig        `toml:"tool_preset"`
+	ContextPolicy     rawContextPolicyConfig     `toml:"context_policy"`
+	EnginePassthrough rawEnginePassthroughConfig `toml:"engine_passthrough"`
+	WorkflowPolicy    rawWorkflowPolicyConfig    `toml:"workflow_policy"`
+}
+
+type rawPromptOverlayConfig struct {
+	StaticPrefixAddendum *string `toml:"static_prefix_addendum"`
+	DynamicTailReanchor  *string `toml:"dynamic_tail_reanchor"`
+}
+
+type rawEditStrategyConfig struct {
+	Mode                   *string `toml:"mode"`
+	MaxSingleEditLines     *int    `toml:"max_single_edit_lines"`
+	BlockShellFileMutation *bool   `toml:"block_shell_file_mutation"`
+}
+
+type rawToolPresetConfig struct {
+	Preset               *string `toml:"preset"`
+	ToolOutputMaxLines   *int    `toml:"tool_output_max_lines"`
+	NativeShellDenyFatal *bool   `toml:"native_shell_deny_fatal"`
+}
+
+type rawContextPolicyConfig struct {
+	PruneAfterTurns      *int  `toml:"prune_after_turns"`
+	HandoffThresholdPct  *int  `toml:"handoff_threshold_pct"`
+	MaxActiveSkills      *int  `toml:"max_active_skills"`
+	SubtaskPrefixSharing *bool `toml:"subtask_prefix_sharing"`
+}
+
+type rawEnginePassthroughConfig struct {
+	ReasoningTraceMode  *string `toml:"reasoning_trace_mode"`
+	CacheHintMode       *string `toml:"cache_hint_mode"`
+	ForceToolChoiceAuto *bool   `toml:"force_tool_choice_auto"`
+	DisableNativeTools  *bool   `toml:"disable_native_tools"`
+}
+
+type rawWorkflowPolicyConfig struct {
+	RequirePlanAboveFiles    *int      `toml:"require_plan_above_files"`
+	MaxSameErrorBeforeReplan *int      `toml:"max_same_error_before_replan"`
+	ReviewStrictness         *string   `toml:"review_strictness"`
+	Middleware               *[]string `toml:"middleware"`
+}
+
+// ProjectRepoConfig is the schema of <repo>/.ace/project.toml.
+type ProjectRepoConfig struct {
+	Policy          RepoPolicyConfig     `toml:"policy"`
+	SubsystemGlobs  map[string][]string  `toml:"subsystem_globs"`
+	Gates           []GateSpec           `toml:"gates"`
+	VisualChecks    []VisualCheckSpec    `toml:"visual_checks"`
+	PostApplyProbes []PostApplyProbeSpec `toml:"post_apply_probes"`
+}
+
+// RepoPolicyConfig configures repository-level verification policy.
+type RepoPolicyConfig struct {
+	MaxSubsystemsPerWave int      `toml:"max_subsystems_per_wave"`
+	ReproduceBeforeFix   bool     `toml:"reproduce_before_fix"`
+	SensitiveGlobs       []string `toml:"sensitive_globs"`
+}
+
+// GateSpec defines a mechanical verification gate command.
+type GateSpec struct {
+	Name      string `toml:"name"`
+	Cmd       string `toml:"cmd"`
+	Backend   string `toml:"backend"`
+	LockClass string `toml:"lock_class"`
+}
+
+// VisualCheckSpec defines a visual capture and inspection gate.
+type VisualCheckSpec struct {
+	Name              string            `toml:"name"`
+	CaptureKind       string            `toml:"capture_kind"`
+	Backend           string            `toml:"backend"`
+	LockClass         string            `toml:"lock_class"`
+	Target            string            `toml:"target"`
+	TriggerGlobs      []string          `toml:"trigger_globs"`
+	Viewports         []string          `toml:"viewports"`
+	PresentationMode  string            `toml:"presentation_mode"`
+	BaselinePolicy    string            `toml:"baseline_policy"`
+	MaxPixelDiffRatio float64           `toml:"max_pixel_diff_ratio"`
+	OnInfraError      string            `toml:"on_infra_error"`
+	DOMInvariants     DOMInvariantsSpec `toml:"dom_invariants"`
+	VLMSelfInspect    bool              `toml:"vlm_self_inspect"`
+	MaxVLMImages      int               `toml:"max_vlm_images"`
+	VLMMaxDimensionPx int               `toml:"vlm_max_dimension_px"`
+}
+
+// DOMInvariantsSpec defines Stage B2 DOM and contrast invariant checks.
+type DOMInvariantsSpec struct {
+	NoHorizontalOverflow bool    `toml:"no_horizontal_overflow"`
+	MinTouchTargetPx     int     `toml:"min_touch_target_px"`
+	MinInlineControlPx   int     `toml:"min_inline_control_px"`
+	CheckClippedZeroSize bool    `toml:"check_clipped_zero_size"`
+	OSKNoOcclusion       bool    `toml:"osk_no_occlusion"`
+	MinWCAGContrast      float64 `toml:"min_wcag_contrast"`
+}
+
+// PostApplyProbeSpec defines a post-apply health probe with automatic rollback.
+type PostApplyProbeSpec struct {
+	Name          string `toml:"name"`
+	PreCaptureCmd string `toml:"pre_capture_cmd"`
+	ApplyCmd      string `toml:"apply_cmd"`
+	ProbeCmd      string `toml:"probe_cmd"`
+	RollbackCmd   string `toml:"rollback_cmd"`
+	TimeoutSec    int    `toml:"timeout_sec"`
+}
+
+// Bundle contains a fully loaded, resolved, and cross-validated configuration set.
+type Bundle struct {
+	Daemon   DaemonConfig
+	Engines  EnginesConfig
+	Routing  RoutingConfig
+	Profiles map[string]ModelBehaviorProfile
+}

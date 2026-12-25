@@ -1,0 +1,26 @@
+# Compiled binaries & build artifacts
+/ace-lab
+/ace-ctl
+/ace-migrate
+/ace-fake-acp
+*.exe
+*.out
+*.test
+
+# SQLite databases and WAL/SHM sidecars
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+
+# Nix & direnv
+/result
+/result-*
+.direnv/
+
+# Local runtime scratch & editor files
+/coverage.txt
+/scratch/
+.DS_Store

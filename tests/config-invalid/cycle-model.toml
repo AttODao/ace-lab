@@ -1,0 +1,3 @@
+profile_id = "cycle-a"
+inherits = "cycle-a"
+match_patterns = ["*cycle*"]

@@ -1,0 +1,471 @@
+package config
+
+import (
+	"fmt"
+	"net/url"
+	"os"
+	"path/filepath"
+	"sort"
+	"strconv"
+	"strings"
+
+	"github.com/BurntSushi/toml"
+)
+
+// DecodeStrictTOML decodes path into dst and rejects any unrecognized TOML keys via meta.Undecoded().
+func DecodeStrictTOML[T any](path string, dst *T) (toml.MetaData, error) {
+	meta, err := toml.DecodeFile(path, dst)
+	if err != nil {
+		return meta, fmt.Errorf("%s: toml decode: %w", path, err)
+	}
+	if undecoded := meta.Undecoded(); len(undecoded) > 0 {
+		keys := make([]string, len(undecoded))
+		for i, k := range undecoded {
+			keys[i] = k.String()
+		}
+		sort.Strings(keys)
+		return meta, fmt.Errorf("%s: %w: %s", path, ErrUnknownTOMLKeys, strings.Join(keys, ", "))
+	}
+	return meta, nil
+}
+
+// LoadDaemonConfig decodes config.toml strictly, applies defaults for omitted keys, and validates DaemonConfig.
+func LoadDaemonConfig(path string) (DaemonConfig, error) {
+	var raw rawDaemonConfig
+	meta, err := DecodeStrictTOML(path, &raw)
+	if err != nil {
+		return DaemonConfig{}, err
+	}
+	cfg := raw.toDaemonConfig(meta)
+	if err := ValidateDaemonConfig(&cfg); err != nil {
+		return DaemonConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// LoadEnginesConfig decodes engines.toml strictly and validates EnginesConfig.
+func LoadEnginesConfig(path string) (EnginesConfig, error) {
+	var cfg EnginesConfig
+	if _, err := DecodeStrictTOML(path, &cfg); err != nil {
+		return EnginesConfig{}, err
+	}
+	if err := ValidateEnginesConfig(&cfg); err != nil {
+		return EnginesConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// LoadRoutingConfig decodes routing.toml strictly and validates standalone routing invariants.
+func LoadRoutingConfig(path string) (RoutingConfig, error) {
+	var cfg RoutingConfig
+	if _, err := DecodeStrictTOML(path, &cfg); err != nil {
+		return RoutingConfig{}, err
+	}
+	if err := ValidateRoutingStandalone(&cfg); err != nil {
+		return RoutingConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// LoadRawProfile decodes a single models/*.toml file strictly while preserving key presence.
+func LoadRawProfile(path string) (RawModelBehaviorProfile, error) {
+	var raw RawModelBehaviorProfile
+	if _, err := DecodeStrictTOML(path, &raw); err != nil {
+		return RawModelBehaviorProfile{}, err
+	}
+	raw.SourcePath = path
+	return raw, nil
+}
+
+// LoadProjectRepoConfig decodes .ace/project.toml strictly, applies defaults, and validates it.
+func LoadProjectRepoConfig(path string) (ProjectRepoConfig, error) {
+	var cfg ProjectRepoConfig
+	if _, err := DecodeStrictTOML(path, &cfg); err != nil {
+		return ProjectRepoConfig{}, err
+	}
+	for i := range cfg.Gates {
+		if cfg.Gates[i].Backend == "" {
+			cfg.Gates[i].Backend = "default"
+		}
+		if cfg.Gates[i].LockClass == "" {
+			cfg.Gates[i].LockClass = "light"
+		}
+	}
+	for i := range cfg.VisualChecks {
+		if cfg.VisualChecks[i].Backend == "" {
+			cfg.VisualChecks[i].Backend = "default"
+		}
+		if cfg.VisualChecks[i].LockClass == "" {
+			cfg.VisualChecks[i].LockClass = "heavy"
+		}
+		if cfg.VisualChecks[i].OnInfraError == "" {
+			cfg.VisualChecks[i].OnInfraError = "block_no_strike"
+		}
+	}
+	if err := ValidateProjectRepoConfig(&cfg); err != nil {
+		return ProjectRepoConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
+	return cfg, nil
+}
+
+// LoadConfigBundle loads config.toml, engines.toml, routing.toml, models/*.toml (and any *.toml
+// in baseModelsDirs) and runs full inheritance resolution and cross-config validation.
+func LoadConfigBundle(configDir string, baseModelsDirs ...string) (Bundle, error) {
+	daemon, err := LoadDaemonConfig(filepath.Join(configDir, "config.toml"))
+	if err != nil {
+		return Bundle{}, err
+	}
+	engines, err := LoadEnginesConfig(filepath.Join(configDir, "engines.toml"))
+	if err != nil {
+		return Bundle{}, err
+	}
+	routing, err := LoadRoutingConfig(filepath.Join(configDir, "routing.toml"))
+	if err != nil {
+		return Bundle{}, err
+	}
+
+	var rawProfiles []RawModelBehaviorProfile
+	seenDirs := make(map[string]bool)
+	modelDirs := append(append([]string{}, baseModelsDirs...), filepath.Join(configDir, "models"))
+	for _, dir := range modelDirs {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return Bundle{}, fmt.Errorf("config: abs models dir %s: %w", dir, err)
+		}
+		if seenDirs[absDir] {
+			continue
+		}
+		seenDirs[absDir] = true
+		entries, err := os.ReadDir(absDir)
+		if err != nil {
+			return Bundle{}, fmt.Errorf("config: read models dir %s: %w", absDir, err)
+		}
+		var files []string
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasSuffix(ent.Name(), ".toml") {
+				continue
+			}
+			files = append(files, filepath.Join(absDir, ent.Name()))
+		}
+		sort.Strings(files)
+		for _, fp := range files {
+			rp, err := LoadRawProfile(fp)
+			if err != nil {
+				return Bundle{}, err
+			}
+			rawProfiles = append(rawProfiles, rp)
+		}
+	}
+
+	profiles, err := ResolveAndValidateAll(&daemon, &engines, &routing, rawProfiles)
+	if err != nil {
+		return Bundle{}, err
+	}
+	return Bundle{
+		Daemon:   daemon,
+		Engines:  engines,
+		Routing:  routing,
+		Profiles: profiles,
+	}, nil
+}
+
+// rawDaemonConfig preserves presence of booleans/defaults inside slices like webhooks and middleware.
+type rawDaemonConfig struct {
+	ListenAddr               string              `toml:"listen_addr"`
+	CompatStatusListen       string              `toml:"compat_status_listen"`
+	DataDir                  string              `toml:"data_dir"`
+	ArchiveDBPath            string              `toml:"archive_db_path"`
+	KnowledgeDir             string              `toml:"knowledge_dir"`
+	VendorSkillsDir          string              `toml:"vendor_skills_dir"`
+	RuntimeDir               string              `toml:"runtime_dir"`
+	MaxWarmWorkers           *int                `toml:"max_warm_workers"`
+	IdleTTLSec               *int                `toml:"idle_ttl_sec"`
+	GraceSeconds             *int                `toml:"grace_seconds"`
+	ForgejoWebhookSecretFile string              `toml:"forgejo_webhook_secret_file"`
+	StaleTerms               []string            `toml:"stale_terms"`
+	GrandfatheredSkills      []string            `toml:"grandfathered_skills"`
+	Approvals                ApprovalsConfig     `toml:"approvals"`
+	Execution                rawExecutionConfig  `toml:"execution"`
+	Quota                    rawQuotaConfig      `toml:"quota"`
+	Ship                     rawShipConfig       `toml:"ship"`
+	Notifications            rawNotifConfig      `toml:"notifications"`
+	Middleware               []rawMiddlewareSpec `toml:"middleware"`
+	Projects                 []ProjectConfig     `toml:"projects"`
+}
+
+type rawExecutionConfig struct {
+	LightConcurrency   *int    `toml:"light_concurrency"`
+	HeavyConcurrency   *int    `toml:"heavy_concurrency"`
+	QueueWaitTimeoutS  *int    `toml:"queue_wait_timeout_s"`
+	SyncExecTimeoutS   *int    `toml:"sync_exec_timeout_s"`
+	ActivityTimeoutS   *int    `toml:"activity_timeout_s"`
+	OffloadBrokerURL   string  `toml:"offload_broker_url"`
+	OffloadCommand     *string `toml:"offload_command"`
+	OffloadLeaseTTLSec *int    `toml:"offload_lease_ttl_s"`
+	OffloadWoLGraceSec *int    `toml:"offload_wol_grace_s"`
+}
+
+type rawQuotaConfig struct {
+	Mode                string              `toml:"mode"`
+	MinRemainingRatio   *float64            `toml:"min_remaining_ratio"`
+	WarnRemainingRatio  *float64            `toml:"warn_remaining_ratio"`
+	DailyTokenLimit     int64               `toml:"daily_token_limit"`
+	MonthlyTokenLimit   int64               `toml:"monthly_token_limit"`
+	DailyCostUSDLimit   float64             `toml:"daily_cost_usd_limit"`
+	MonthlyCostUSDLimit float64             `toml:"monthly_cost_usd_limit"`
+	CircuitBreaker429S  *int                `toml:"circuit_breaker_429_s"`
+	ProbeCommand        []string            `toml:"probe_command"`
+	ProbeTimeoutS       *int                `toml:"probe_timeout_s"`
+	ProbeCacheTTLS      *int                `toml:"probe_cache_ttl_s"`
+	GroupMap            map[string]string   `toml:"group_map"`
+	BucketModelGlobs    map[string][]string `toml:"bucket_model_globs"`
+}
+
+type rawShipConfig struct {
+	Policy                  string   `toml:"policy"`
+	PRCommand               []string `toml:"pr_command"`
+	MergeCommand            []string `toml:"merge_command"`
+	PostShipHook            []string `toml:"post_ship_hook"`
+	SelfHostHandoffProjects []string `toml:"self_host_handoff_projects"`
+	CheckpointMaxTurns      *int     `toml:"checkpoint_max_turns"`
+	CheckpointRetentionDays *int     `toml:"checkpoint_retention_days"`
+}
+
+type rawNotifConfig struct {
+	DesktopEnabled             bool                   `toml:"desktop_enabled"`
+	DesktopCommand             *string                `toml:"desktop_command"`
+	WebPushVAPIDPublicKey      string                 `toml:"webpush_vapid_public_key"`
+	WebPushVAPIDPrivateKeyFile string                 `toml:"webpush_vapid_private_key_file"`
+	WebPushSubject             string                 `toml:"webpush_subject"`
+	Webhooks                   []rawWebhookSinkConfig `toml:"webhooks"`
+}
+
+type rawWebhookSinkConfig struct {
+	Name           string `toml:"name"`
+	URL            string `toml:"url"`
+	HMACSecretFile string `toml:"hmac_secret_file"`
+	UpsertCapable  *bool  `toml:"upsert_capable"`
+	TimeoutS       *int   `toml:"timeout_s"`
+}
+
+type rawMiddlewareSpec struct {
+	ID       string   `toml:"id"`
+	Kind     string   `toml:"kind"`
+	Endpoint string   `toml:"endpoint"`
+	Command  []string `toml:"command"`
+	Stage    string   `toml:"stage"`
+	TimeoutS *int     `toml:"timeout_s"`
+	FailOpen *bool    `toml:"fail_open"`
+}
+
+func defaultDataDir() string {
+	if d := os.Getenv("XDG_DATA_HOME"); d != "" {
+		return filepath.Join(d, "ace-lab")
+	}
+	if h := os.Getenv("HOME"); h != "" {
+		return filepath.Join(h, ".local", "share", "ace-lab")
+	}
+	return filepath.Join(os.TempDir(), "ace-lab-data")
+}
+
+func defaultRuntimeDir() string {
+	if d := os.Getenv("XDG_RUNTIME_DIR"); d != "" {
+		return filepath.Join(d, "ace-lab")
+	}
+	return filepath.Join(os.TempDir(), "ace-lab-run")
+}
+
+func intOr(p *int, def int) int {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func floatOr(p *float64, def float64) float64 {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func strOr(p *string, def string) string {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func boolOr(p *bool, def bool) bool {
+	if p == nil {
+		return def
+	}
+	return *p
+}
+
+func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData) DaemonConfig {
+	dataDir := r.DataDir
+	if dataDir == "" {
+		dataDir = defaultDataDir()
+	}
+	knowledgeDir := r.KnowledgeDir
+	if knowledgeDir == "" {
+		knowledgeDir = filepath.Join(dataDir, "knowledge")
+	}
+	vendorSkillsDir := r.VendorSkillsDir
+	if vendorSkillsDir == "" {
+		vendorSkillsDir = filepath.Join(knowledgeDir, "vendor-skills")
+	}
+	runtimeDir := r.RuntimeDir
+	if runtimeDir == "" {
+		runtimeDir = defaultRuntimeDir()
+	}
+	listenAddr := r.ListenAddr
+	if listenAddr == "" {
+		listenAddr = "127.0.0.1:8790"
+	}
+
+	approvals := r.Approvals
+	if !meta.IsDefined("approvals", "deny") {
+		approvals.DenyGlobs = append([]string(nil), DefaultDenyGlobs...)
+	}
+
+	quotaMode := r.Quota.Mode
+	if quotaMode == "" {
+		quotaMode = "budget_rate"
+	}
+	groupMap := r.Quota.GroupMap
+	if !meta.IsDefined("quota", "group_map") {
+		groupMap = map[string]string{
+			"Gemini Models":         "agy:gemini",
+			"Claude and GPT models": "agy:claude",
+		}
+	}
+
+	shipPolicy := r.Ship.Policy
+	if shipPolicy == "" {
+		shipPolicy = "local_commit"
+	}
+
+	webhooks := make([]WebhookSinkConfig, len(r.Notifications.Webhooks))
+	for i, w := range r.Notifications.Webhooks {
+		webhooks[i] = WebhookSinkConfig{
+			Name:           w.Name,
+			URL:            w.URL,
+			HMACSecretFile: w.HMACSecretFile,
+			UpsertCapable:  boolOr(w.UpsertCapable, true),
+			TimeoutS:       intOr(w.TimeoutS, 10),
+		}
+	}
+
+	middlewares := make([]MiddlewareSpec, len(r.Middleware))
+	for i, m := range r.Middleware {
+		stage := m.Stage
+		if stage == "" {
+			stage = "both"
+		}
+		middlewares[i] = MiddlewareSpec{
+			ID:       m.ID,
+			Kind:     m.Kind,
+			Endpoint: m.Endpoint,
+			Command:  append([]string(nil), m.Command...),
+			Stage:    stage,
+			TimeoutS: intOr(m.TimeoutS, 15),
+			FailOpen: boolOr(m.FailOpen, true),
+		}
+	}
+
+	return DaemonConfig{
+		ListenAddr:               listenAddr,
+		CompatStatusListen:       r.CompatStatusListen,
+		DataDir:                  dataDir,
+		ArchiveDBPath:            r.ArchiveDBPath,
+		KnowledgeDir:             knowledgeDir,
+		VendorSkillsDir:          vendorSkillsDir,
+		RuntimeDir:               runtimeDir,
+		MaxWarmWorkers:           intOr(r.MaxWarmWorkers, 3),
+		IdleTTLSec:               intOr(r.IdleTTLSec, 600),
+		GraceSeconds:             intOr(r.GraceSeconds, 30),
+		ForgejoWebhookSecretFile: r.ForgejoWebhookSecretFile,
+		StaleTerms:               append([]string(nil), r.StaleTerms...),
+		GrandfatheredSkills:      append([]string(nil), r.GrandfatheredSkills...),
+		Approvals:                approvals,
+		Execution: ExecutionConfig{
+			LightConcurrency:   intOr(r.Execution.LightConcurrency, 4),
+			HeavyConcurrency:   intOr(r.Execution.HeavyConcurrency, 1),
+			QueueWaitTimeoutS:  intOr(r.Execution.QueueWaitTimeoutS, 60),
+			SyncExecTimeoutS:   intOr(r.Execution.SyncExecTimeoutS, 180),
+			ActivityTimeoutS:   intOr(r.Execution.ActivityTimeoutS, 180),
+			OffloadBrokerURL:   r.Execution.OffloadBrokerURL,
+			OffloadCommand:     strOr(r.Execution.OffloadCommand, "offload run"),
+			OffloadLeaseTTLSec: intOr(r.Execution.OffloadLeaseTTLSec, 120),
+			OffloadWoLGraceSec: intOr(r.Execution.OffloadWoLGraceSec, 600),
+		},
+		Quota: QuotaConfig{
+			Mode:                quotaMode,
+			MinRemainingRatio:   floatOr(r.Quota.MinRemainingRatio, 0.05),
+			WarnRemainingRatio:  floatOr(r.Quota.WarnRemainingRatio, 0.30),
+			DailyTokenLimit:     r.Quota.DailyTokenLimit,
+			MonthlyTokenLimit:   r.Quota.MonthlyTokenLimit,
+			DailyCostUSDLimit:   r.Quota.DailyCostUSDLimit,
+			MonthlyCostUSDLimit: r.Quota.MonthlyCostUSDLimit,
+			CircuitBreaker429S:  intOr(r.Quota.CircuitBreaker429S, 120),
+			ProbeCommand:        append([]string(nil), r.Quota.ProbeCommand...),
+			ProbeTimeoutS:       intOr(r.Quota.ProbeTimeoutS, 10),
+			ProbeCacheTTLS:      intOr(r.Quota.ProbeCacheTTLS, 30),
+			GroupMap:            groupMap,
+			BucketModelGlobs:    r.Quota.BucketModelGlobs,
+		},
+		Ship: ShipConfig{
+			Policy:                  shipPolicy,
+			PRCommand:               append([]string(nil), r.Ship.PRCommand...),
+			MergeCommand:            append([]string(nil), r.Ship.MergeCommand...),
+			PostShipHook:            append([]string(nil), r.Ship.PostShipHook...),
+			SelfHostHandoffProjects: append([]string(nil), r.Ship.SelfHostHandoffProjects...),
+			CheckpointMaxTurns:      intOr(r.Ship.CheckpointMaxTurns, 20),
+			CheckpointRetentionDays: intOr(r.Ship.CheckpointRetentionDays, 7),
+		},
+		Notifications: NotificationsConfig{
+			DesktopEnabled:             r.Notifications.DesktopEnabled,
+			DesktopCommand:             strOr(r.Notifications.DesktopCommand, "notify-send"),
+			WebPushVAPIDPublicKey:      r.Notifications.WebPushVAPIDPublicKey,
+			WebPushVAPIDPrivateKeyFile: r.Notifications.WebPushVAPIDPrivateKeyFile,
+			WebPushSubject:             r.Notifications.WebPushSubject,
+			Webhooks:                   webhooks,
+		},
+		Middleware: middlewares,
+		Projects:   append([]ProjectConfig(nil), r.Projects...),
+	}
+}
+
+func validateHTTPURL(raw string) error {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return err
+	}
+	if (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+		return fmt.Errorf("must be http:// or https:// URL with host, got %q", raw)
+	}
+	return nil
+}
+
+func validateLockClass(lc string) bool {
+	if lc == "light" || lc == "heavy" {
+		return true
+	}
+	rest, ok := strings.CutPrefix(lc, "device:")
+	return ok && strings.TrimSpace(rest) != ""
+}
+
+func validateViewport(vp string) error {
+	parts := strings.Split(vp, "x")
+	if len(parts) != 2 {
+		return fmt.Errorf("invalid viewport %q (want <W>x<H>)", vp)
+	}
+	w, werr := strconv.Atoi(parts[0])
+	h, herr := strconv.Atoi(parts[1])
+	if werr != nil || herr != nil || w <= 0 || h <= 0 || strconv.Itoa(w) != parts[0] || strconv.Itoa(h) != parts[1] {
+		return fmt.Errorf("invalid viewport %q (dimensions must be positive integers)", vp)
+	}
+	return nil
+}

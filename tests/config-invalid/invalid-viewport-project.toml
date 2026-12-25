@@ -1,0 +1,12 @@
+[[visual_checks]]
+name = "bad-vp"
+capture_kind = "playwright"
+backend = "default"
+lock_class = "heavy"
+target = "http://127.0.0.1:4173"
+trigger_globs = ["web/**"]
+viewports = ["1280x0"]
+presentation_mode = "before_after"
+baseline_policy = "base_sha_or_last_green"
+max_pixel_diff_ratio = 0.02
+on_infra_error = "block_no_strike"

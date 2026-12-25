@@ -1,0 +1,183 @@
+package db
+
+// schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
+// events_ad trigger, and all 4 indexes).
+const schemaV1SQL = `
+CREATE TABLE projects (
+    id              TEXT PRIMARY KEY,
+    monogram        TEXT NOT NULL UNIQUE,
+    category_glyph  TEXT NOT NULL,
+    display_name    TEXT NOT NULL,
+    root_path       TEXT NOT NULL,
+    capability_tags TEXT NOT NULL DEFAULT '[]',
+    accent_token    TEXT NOT NULL,
+    pinned_rank     INTEGER,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE TABLE sessions (
+    id                        TEXT PRIMARY KEY,
+    primary_project_id        TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    linked_project_ids        TEXT NOT NULL DEFAULT '[]',
+    parent_session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    active_flow_run_id        TEXT,
+    flow_node_id              TEXT,
+    title                     TEXT NOT NULL,
+    source                    TEXT NOT NULL,
+    task_kind                 TEXT NOT NULL DEFAULT 'general',
+    mode                      TEXT NOT NULL DEFAULT 'act',
+    unattended_mode           INTEGER NOT NULL DEFAULT 0,
+    worktree_path             TEXT NOT NULL,
+    git_branch                TEXT,
+    role_id                   TEXT NOT NULL DEFAULT 'implementer',
+    engine_id                 TEXT NOT NULL,
+    model_id                  TEXT NOT NULL,
+    behavior_profile_id       TEXT NOT NULL,
+    acp_session_ref           TEXT,
+    frozen_prefix_sha256      TEXT,
+    user_turn_epoch           INTEGER NOT NULL DEFAULT 0,
+    pruned_up_to_turn         INTEGER NOT NULL DEFAULT 0,
+    attention_state           TEXT NOT NULL DEFAULT 'running',
+    attention_summary         TEXT,
+    execution_lease_id        TEXT,
+    consecutive_gate_failures INTEGER NOT NULL DEFAULT 0,
+    repro_evidence_ref        TEXT,
+    turn_count                INTEGER NOT NULL DEFAULT 0,
+    context_usage_pct         INTEGER NOT NULL DEFAULT 0,
+    last_event_seq            INTEGER NOT NULL DEFAULT 0,
+    updated_at                INTEGER NOT NULL
+);
+
+CREATE TABLE attachments (
+    sha256              TEXT PRIMARY KEY,
+    mime_type           TEXT NOT NULL,
+    byte_size           INTEGER NOT NULL,
+    compression         TEXT NOT NULL DEFAULT 'none',
+    storage_rel_path    TEXT NOT NULL,
+    created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE checkpoints (
+    session_id                   TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_seq                     INTEGER NOT NULL,
+    user_prompt_raw              TEXT NOT NULL,
+    pre_tree_sha                 TEXT,
+    post_tree_sha                TEXT,
+    agent_created_untracked_json TEXT NOT NULL DEFAULT '[]',
+    skipped_paths_json           TEXT NOT NULL DEFAULT '[]',
+    changed_files_text           TEXT NOT NULL DEFAULT '',
+    verification_status          TEXT NOT NULL DEFAULT 'none',
+    review_verdict_json          TEXT,
+    autonomous_decisions_json    TEXT NOT NULL DEFAULT '[]',
+    visual_manifest_sha256       TEXT REFERENCES attachments(sha256),
+    evidence_blob_hashes_json    TEXT NOT NULL DEFAULT '[]',
+    created_at                   INTEGER NOT NULL,
+    PRIMARY KEY (session_id, turn_seq)
+);
+
+CREATE TABLE handoff_cards (
+    id          TEXT PRIMARY KEY,
+    session_id  TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    status      TEXT NOT NULL CHECK(status IN ('pending','answered','expired','canceled')),
+    card_json   TEXT NOT NULL,
+    created_at  INTEGER NOT NULL,
+    resolved_at INTEGER
+);
+CREATE INDEX idx_handoff_cards_session_status ON handoff_cards(session_id, status);
+
+CREATE TABLE events (
+    seq                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id           TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    turn_seq             INTEGER NOT NULL,
+    layer                INTEGER NOT NULL,
+    kind                 TEXT NOT NULL,
+    summary_text         TEXT NOT NULL,
+    error_or_cmd_excerpt TEXT NOT NULL DEFAULT '',
+    payload_json         TEXT,
+    payload_blob_sha256  TEXT REFERENCES attachments(sha256),
+    created_at           INTEGER NOT NULL
+);
+CREATE INDEX idx_events_session_turn ON events(session_id, turn_seq);
+CREATE VIRTUAL TABLE events_fts USING fts5(
+    session_id UNINDEXED, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text,
+    tokenize = 'trigram'
+);
+CREATE TRIGGER events_ad AFTER DELETE ON events BEGIN
+    DELETE FROM events_fts WHERE rowid = OLD.seq;
+END;
+
+CREATE TABLE prompt_queue (
+    id                  TEXT PRIMARY KEY,
+    session_id          TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+    mode                TEXT NOT NULL,
+    content             TEXT NOT NULL,
+    attachment_hashes   TEXT NOT NULL DEFAULT '[]',
+    position            INTEGER NOT NULL,
+    created_at          INTEGER NOT NULL
+);
+
+CREATE TABLE flow_runs (
+    id                  TEXT PRIMARY KEY,
+    primary_project_id  TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    linked_project_ids  TEXT NOT NULL DEFAULT '[]',
+    origin_session_id   TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    title               TEXT NOT NULL,
+    current_wave        INTEGER NOT NULL DEFAULT 1,
+    total_waves         INTEGER NOT NULL DEFAULT 1,
+    status              TEXT NOT NULL,
+    created_at          INTEGER NOT NULL,
+    finished_at         INTEGER
+);
+
+CREATE TABLE flow_nodes (
+    id                        TEXT PRIMARY KEY,
+    run_id                    TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+    wave_index                INTEGER NOT NULL DEFAULT 1,
+    node_kind                 TEXT NOT NULL DEFAULT 'agent',
+    project_id                TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    repo_path                 TEXT,
+    worktree_path             TEXT,
+    lock_class                TEXT NOT NULL DEFAULT 'light',
+    resource_lock             TEXT,
+    title                     TEXT NOT NULL,
+    prompt_spec               TEXT NOT NULL DEFAULT '',
+    worker_session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    status                    TEXT NOT NULL,
+    resolution_state          TEXT NOT NULL DEFAULT 'unresolved',
+    consecutive_gate_failures INTEGER NOT NULL DEFAULT 0,
+    review_verdict_json       TEXT,
+    visual_manifest_sha256    TEXT REFERENCES attachments(sha256),
+    completed_order           INTEGER,
+    error_summary             TEXT,
+    updated_at                INTEGER NOT NULL
+);
+CREATE INDEX idx_flow_nodes_run_status ON flow_nodes(run_id, status);
+
+CREATE TABLE flow_edges (
+    run_id              TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+    from_node_id        TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE,
+    to_node_id          TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE,
+    PRIMARY KEY (run_id, from_node_id, to_node_id)
+);
+
+CREATE TABLE outbox_notifications (
+    id                  INTEGER PRIMARY KEY AUTOINCREMENT,
+    event_dedup_key     TEXT NOT NULL UNIQUE,
+    external_upsert_key TEXT NOT NULL,
+    tier                INTEGER NOT NULL,
+    session_id          TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    payload_json        TEXT NOT NULL,
+    delivered_mask      INTEGER NOT NULL DEFAULT 0,
+    resolved_at         INTEGER
+);
+CREATE INDEX idx_outbox_upsert_unresolved ON outbox_notifications(external_upsert_key, resolved_at);
+
+CREATE TABLE incident_fingerprints (
+    job_id              TEXT PRIMARY KEY,
+    last_fingerprint    TEXT,
+    last_severity       INTEGER NOT NULL DEFAULT 0,
+    cooldown_sec        INTEGER NOT NULL DEFAULT 14400,
+    last_alerted_at     INTEGER,
+    rolling_session_id  TEXT REFERENCES sessions(id) ON DELETE SET NULL
+);
+`

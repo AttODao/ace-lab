@@ -1,0 +1,959 @@
+package db
+
+import (
+	"bytes"
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/blobs"
+	"github.com/AttODao/ace-lab/internal/config"
+)
+
+func openTestStore(t *testing.T) (*Store, *blobs.Store, *config.FakeClock) {
+	t.Helper()
+	base := t.TempDir()
+	runDir := filepath.Join(base, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatalf("mkdir runDir: %v", err)
+	}
+	t.Setenv("HOME", filepath.Join(base, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	blobStore, err := blobs.NewStore(filepath.Join(base, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	clk := config.NewFakeClock(time.Unix(1700000000, 0))
+	store, err := Open(context.Background(), filepath.Join(base, "db", "core.db"), blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("store.Close: %v", cerr)
+		}
+	})
+	return store, blobStore, clk
+}
+
+func seedProject(t *testing.T, s *Store, id, mono string) {
+	t.Helper()
+	if _, err := s.Writer().ExecContext(context.Background(), `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES (?, ?, 'app', ?, '/tmp/repo', 'blue', 1700000000);`,
+		id, mono, id,
+	); err != nil {
+		t.Fatalf("seedProject %s: %v", id, err)
+	}
+}
+
+func seedSession(t *testing.T, s *Store, id string, primaryProjectID *string, title, attentionState string) {
+	t.Helper()
+	var primary sql.NullString
+	var branch sql.NullString
+	wt := filepath.Join(t.TempDir(), "wt-"+id)
+	if primaryProjectID != nil {
+		primary = sql.NullString{String: *primaryProjectID, Valid: true}
+		branch = sql.NullString{String: "ace/" + id, Valid: true}
+	}
+	if _, err := s.Writer().ExecContext(context.Background(), `
+		INSERT INTO sessions(
+			id, primary_project_id, linked_project_ids, title, source, worktree_path, git_branch,
+			engine_id, model_id, behavior_profile_id, attention_state, updated_at
+		) VALUES (?, ?, '[]', ?, 'interactive', ?, ?, 'eng', 'mod', 'prof', ?, 1700000000);`,
+		id, primary, title, wt, branch, attentionState,
+	); err != nil {
+		t.Fatalf("seedSession %s: %v", id, err)
+	}
+}
+
+func strPtr(s string) *string { return &s }
+
+func TestSQLitePragmasDriverAndEventSummaryCap(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	var jm string
+	if err := store.Writer().QueryRowContext(ctx, "PRAGMA journal_mode;").Scan(&jm); err != nil {
+		t.Fatalf("writer journal_mode: %v", err)
+	}
+	if !strings.EqualFold(jm, "wal") {
+		t.Fatalf("journal_mode = %q, want wal", jm)
+	}
+	var wfk, rfk, rqo int
+	if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&wfk); err != nil {
+		t.Fatalf("writer foreign_keys: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&rfk); err != nil {
+		t.Fatalf("reader foreign_keys: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&rqo); err != nil {
+		t.Fatalf("reader query_only: %v", err)
+	}
+	if wfk != 1 || rfk != 1 || rqo != 1 {
+		t.Fatalf("unexpected pragmas: writerFK=%d readerFK=%d readerQO=%d", wfk, rfk, rqo)
+	}
+
+	// Orphan events.session_id must fail with FK constraint error.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO events(session_id, turn_seq, layer, kind, summary_text, created_at)
+		VALUES ('orphan-session', 1, 1, 'user', 'hi', 1700000000);`); err == nil {
+		t.Fatal("expected FK constraint failure for orphan events.session_id")
+	}
+
+	seedSession(t, store, "s1", nil, "cap-test", "idle")
+	now := clk.Now().Unix()
+
+	// Exactly 16384 bytes succeeds.
+	okSeq, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:   "s1",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "assistant",
+		SummaryText: strings.Repeat("a", MaxEventSummaryBytes),
+		CreatedAt:   now,
+	})
+	if err != nil || okSeq <= 0 {
+		t.Fatalf("16384B InsertEvent failed: seq=%d err=%v", okSeq, err)
+	}
+
+	// 16385 bytes rejected with ErrEventSummaryTooLarge and 0 extra rows committed.
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:   "s1",
+		TurnSeq:     2,
+		Layer:       1,
+		Kind:        "assistant",
+		SummaryText: strings.Repeat("b", MaxEventSummaryBytes+1),
+		CreatedAt:   now + 1,
+	}); !errors.Is(err, ErrEventSummaryTooLarge) {
+		t.Fatalf("16385B err = %v, want ErrEventSummaryTooLarge", err)
+	}
+
+	var evCount, ftsCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&evCount); err != nil {
+		t.Fatalf("count events: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events_fts;`).Scan(&ftsCount); err != nil {
+		t.Fatalf("count events_fts: %v", err)
+	}
+	if evCount != 1 || ftsCount != 1 {
+		t.Fatalf("counts after rejected 16385B insert: events=%d events_fts=%d, want 1 and 1", evCount, ftsCount)
+	}
+
+	// Verify OpenReadOnlyArchive enforces query_only=1 on an independent immutable pool.
+	archivePath := filepath.Join(t.TempDir(), "archive.db")
+	archWriter, err := sql.Open(DriverName, sqliteFileURI(archivePath, "_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("open temp archive writer: %v", err)
+	}
+	if _, err := archWriter.ExecContext(ctx, `CREATE TABLE archived_notes(id INTEGER PRIMARY KEY, body TEXT); INSERT INTO archived_notes VALUES (1, 'frozen');`); err != nil {
+		if cerr := archWriter.Close(); cerr != nil {
+			t.Errorf("close temp archive writer: %v", cerr)
+		}
+		t.Fatalf("seed temp archive: %v", err)
+	}
+	if err := archWriter.Close(); err != nil {
+		t.Fatalf("close temp archive writer: %v", err)
+	}
+	if err := os.Chmod(archivePath, 0o444); err != nil {
+		t.Fatalf("chmod archive 0444: %v", err)
+	}
+	archPool, err := OpenReadOnlyArchive(ctx, archivePath)
+	if err != nil {
+		t.Fatalf("OpenReadOnlyArchive: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := archPool.Close(); cerr != nil {
+			t.Errorf("archPool.Close: %v", cerr)
+		}
+	})
+	var body string
+	if err := archPool.QueryRowContext(ctx, `SELECT body FROM archived_notes WHERE id = 1;`).Scan(&body); err != nil || body != "frozen" {
+		t.Fatalf("archive read = (%q, %v), want frozen", body, err)
+	}
+	if _, err := archPool.ExecContext(ctx, `INSERT INTO archived_notes VALUES (2, 'tamper');`); err == nil {
+		t.Fatal("expected archive pool to reject writes")
+	}
+}
+
+func TestSQLiteConcurrentMixedWritersAndReadersZeroBusy(t *testing.T) {
+	store, blobStore, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	// Reader pool must reject writes via query_only=1.
+	if _, err := store.Reader().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('ro-fail', 'ROF', 'app', 'ro', '/tmp', 'red', 1);`); err == nil {
+		t.Fatal("expected reader pool to reject write under query_only=1")
+	}
+
+	seedProject(t, store, "pf", "PF")
+	seedProject(t, store, "df", "DF")
+	seedSession(t, store, "s-ev", strPtr("pf"), "concurrent events", "idle")
+	for i := range 5 {
+		sid := fmt.Sprintf("s-promo-%d", i)
+		seedSession(t, store, sid, nil, fmt.Sprintf("promo %d", i), "idle")
+	}
+	for i := range 5 {
+		cid := fmt.Sprintf("c-cas-%d", i)
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO handoff_cards(id, session_id, status, card_json, created_at)
+			VALUES (?, 's-ev', 'pending', '{}', ?);`, cid, now); err != nil {
+			t.Fatalf("seed handoff %s: %v", cid, err)
+		}
+	}
+
+	const writers = 20
+	const readers = 20
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, writers+readers)
+
+	for i := range writers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			switch idx % 4 {
+			case 0:
+				_, err := store.InsertEvent(ctx, EventRecord{
+					SessionID:   "s-ev",
+					TurnSeq:     idx,
+					Layer:       1,
+					Kind:        "assistant",
+					SummaryText: fmt.Sprintf("event payload %d 充電上限", idx),
+					CreatedAt:   now + int64(idx),
+				})
+				if err != nil {
+					errCh <- fmt.Errorf("writer insert %d: %w", idx, err)
+				}
+			case 1:
+				sid := fmt.Sprintf("s-promo-%d", (idx/4)%5)
+				err := store.PromoteSessionProjectTx(ctx, PromoteSessionParams{
+					SessionID:        sid,
+					PrimaryProjectID: strPtr("pf"),
+					LinkedProjectIDs: []string{"df"},
+					WorktreePath:     "/wt/" + sid,
+					GitBranch:        strPtr("ace/" + sid),
+					NowUnix:          now + int64(idx),
+				})
+				if err != nil && !errors.Is(err, ErrInvalidProjectTransition) {
+					errCh <- fmt.Errorf("writer promote %d: %w", idx, err)
+				}
+			case 2:
+				cid := fmt.Sprintf("c-cas-%d", (idx/4)%5)
+				err := store.ConsumeHandoffCard(ctx, "s-ev", cid, now+int64(idx))
+				if err != nil && !errors.Is(err, ErrHandoffAlreadyConsumed) {
+					errCh <- fmt.Errorf("writer cas %d: %w", idx, err)
+				}
+			case 3:
+				if _, err := store.GCUnreferencedBlobs(ctx, now, DefaultBlobGCGraceSec); err != nil {
+					errCh <- fmt.Errorf("writer gc %d: %w", idx, err)
+				}
+			}
+		}(i)
+	}
+
+	for i := range readers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			if idx%2 == 0 {
+				if _, err := store.SearchEvents(ctx, "PF", "充電上限"); err != nil {
+					errCh <- fmt.Errorf("reader search %d: %w", idx, err)
+				}
+			} else {
+				var count int
+				if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&count); err != nil {
+					errCh <- fmt.Errorf("reader count %d: %w", idx, err)
+				}
+			}
+		}(i)
+	}
+
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+	for err := range errCh {
+		t.Fatalf("concurrent DB error (must have 0 SQLITE_BUSY): %v", err)
+	}
+
+	// Verify exact post-run insert count (indices 0,4,8,12,16 => 5 events from case 0 + 5 state_delta from 5 promotions).
+	var insertEvents, stateDeltaEvents int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE kind = 'assistant';`).Scan(&insertEvents); err != nil {
+		t.Fatalf("count assistant events: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events WHERE kind = 'state_delta';`).Scan(&stateDeltaEvents); err != nil {
+		t.Fatalf("count state_delta events: %v", err)
+	}
+	if insertEvents != 5 || stateDeltaEvents != 5 {
+		t.Fatalf("post-run counts: assistant=%d state_delta=%d, want 5 and 5", insertEvents, stateDeltaEvents)
+	}
+
+	// 20-goroutine blobs.Put concurrency + inode preservation on pre-existing CAS file + 0 tmp residue.
+	payload := bytes.Repeat([]byte("sqlite-blobs-race-test-payload-!"), 1024)
+	preRec, err := blobStore.PutBytes(ctx, payload, "text/plain")
+	if err != nil {
+		t.Fatalf("pre-seed blob: %v", err)
+	}
+	absBlob, err := blobStore.AbsPath(preRec.StorageRelPath)
+	if err != nil {
+		t.Fatalf("AbsPath: %v", err)
+	}
+	stBefore, err := os.Stat(absBlob)
+	if err != nil {
+		t.Fatalf("stat before: %v", err)
+	}
+	inoBefore := stBefore.Sys().(*syscall.Stat_t).Ino
+
+	blobStartCh := make(chan struct{})
+	var bwg sync.WaitGroup
+	bErrCh := make(chan error, 20)
+	for range 20 {
+		bwg.Add(1)
+		go func() {
+			defer bwg.Done()
+			<-blobStartCh
+			rec, perr := blobStore.PutBytes(ctx, payload, "text/plain")
+			if perr != nil {
+				bErrCh <- perr
+				return
+			}
+			if !rec.Existed || rec.SHA256 != preRec.SHA256 {
+				bErrCh <- fmt.Errorf("unexpected rec: %+v", rec)
+			}
+		}()
+	}
+	close(blobStartCh)
+	bwg.Wait()
+	close(bErrCh)
+	for err := range bErrCh {
+		t.Fatalf("concurrent blob Put error: %v", err)
+	}
+
+	stAfter, err := os.Stat(absBlob)
+	if err != nil {
+		t.Fatalf("stat after: %v", err)
+	}
+	if inoAfter := stAfter.Sys().(*syscall.Stat_t).Ino; inoAfter != inoBefore {
+		t.Fatalf("existing CAS inode changed: before=%d after=%d", inoBefore, inoAfter)
+	}
+	tmpEntries, err := os.ReadDir(filepath.Join(blobStore.Root(), "tmp"))
+	if err != nil {
+		t.Fatalf("readdir blobs/tmp: %v", err)
+	}
+	if len(tmpEntries) != 0 {
+		t.Fatalf("leftover blobs/tmp files: %v", tmpEntries)
+	}
+}
+
+func TestSessionDeleteCascadesAndFlowNullSweep(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "pf", "PF")
+	seedSession(t, store, "parent", strPtr("pf"), "parent session", "idle")
+	seedSession(t, store, "child", strPtr("pf"), "child session", "idle")
+
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET parent_session_id = 'parent' WHERE id = 'child';`); err != nil {
+		t.Fatalf("link child: %v", err)
+	}
+	if err := store.UpsertCheckpoint(ctx, CheckpointRecord{SessionID: "parent", TurnSeq: 1, UserPromptRaw: "hi", CreatedAt: now}); err != nil {
+		t.Fatalf("seed checkpoint: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `INSERT INTO handoff_cards(id, session_id, status, card_json, created_at) VALUES ('h1', 'parent', 'pending', '{}', ?);`, now); err != nil {
+		t.Fatalf("seed handoff: %v", err)
+	}
+	if _, err := store.InsertEvent(ctx, EventRecord{SessionID: "parent", TurnSeq: 1, Layer: 1, Kind: "user", SummaryText: "parent event", CreatedAt: now}); err != nil {
+		t.Fatalf("seed event: %v", err)
+	}
+	if err := store.InsertPromptQueueItem(ctx, PromptQueueRecord{ID: "q1", SessionID: "parent", Mode: "queue", Content: "next", Position: 1, CreatedAt: now}); err != nil {
+		t.Fatalf("seed prompt_queue: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, origin_session_id, title, status, created_at)
+		VALUES ('run1', 'pf', 'parent', 'flow', 'running', ?);`, now); err != nil {
+		t.Fatalf("seed flow_run: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, title, worker_session_id, status, updated_at)
+		VALUES ('node1', 'run1', 'n1', 'parent', 'running', ?);`, now); err != nil {
+		t.Fatalf("seed flow_node: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, session_id, payload_json)
+		VALUES ('dedup1', 'session:parent', 1, 'parent', '{}');`); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO incident_fingerprints(job_id, rolling_session_id) VALUES ('job1', 'parent');`); err != nil {
+		t.Fatalf("seed incident: %v", err)
+	}
+
+	if err := store.DeleteSession(ctx, "parent"); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+
+	// Verify CASCADE deletions including events_ad -> events_fts.
+	for _, tbl := range []string{"checkpoints", "handoff_cards", "events", "events_fts", "prompt_queue"} {
+		var c int
+		if err := store.Reader().QueryRowContext(ctx, "SELECT COUNT(*) FROM "+tbl+" WHERE session_id = 'parent';").Scan(&c); err != nil {
+			t.Fatalf("count %s: %v", tbl, err)
+		}
+		if c != 0 {
+			t.Fatalf("%s still has %d rows for deleted parent", tbl, c)
+		}
+	}
+
+	// Verify SET NULL references.
+	for _, q := range []struct{ name, sql string }{
+		{"child.parent_session_id", "SELECT parent_session_id FROM sessions WHERE id = 'child';"},
+		{"flow_runs.origin_session_id", "SELECT origin_session_id FROM flow_runs WHERE id = 'run1';"},
+		{"flow_nodes.worker_session_id", "SELECT worker_session_id FROM flow_nodes WHERE id = 'node1';"},
+		{"outbox_notifications.session_id", "SELECT session_id FROM outbox_notifications WHERE event_dedup_key = 'dedup1';"},
+		{"incident_fingerprints.rolling_session_id", "SELECT rolling_session_id FROM incident_fingerprints WHERE job_id = 'job1';"},
+	} {
+		var v sql.NullString
+		if err := store.Reader().QueryRowContext(ctx, q.sql).Scan(&v); err != nil {
+			t.Fatalf("query %s: %v", q.name, err)
+		}
+		if v.Valid {
+			t.Fatalf("%s = %q, want NULL", q.name, v.String)
+		}
+	}
+
+	// DeleteFlowNode clears sessions.flow_node_id.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET active_flow_run_id = 'run1', flow_node_id = 'node1' WHERE id = 'child';`); err != nil {
+		t.Fatalf("bind child to node1: %v", err)
+	}
+	if err := store.DeleteFlowNode(ctx, "node1"); err != nil {
+		t.Fatalf("DeleteFlowNode: %v", err)
+	}
+	var fnRef, runRef sql.NullString
+	if err := store.Reader().QueryRowContext(ctx, `SELECT active_flow_run_id, flow_node_id FROM sessions WHERE id = 'child';`).Scan(&runRef, &fnRef); err != nil {
+		t.Fatalf("query child flow refs: %v", err)
+	}
+	if fnRef.Valid {
+		t.Fatalf("child.flow_node_id = %q, want NULL after DeleteFlowNode", fnRef.String)
+	}
+	if !runRef.Valid || runRef.String != "run1" {
+		t.Fatalf("child.active_flow_run_id = %v, want run1", runRef)
+	}
+
+	// DeleteFlowRun clears both active_flow_run_id and flow_node_id.
+	if _, err := store.Writer().ExecContext(ctx, `INSERT INTO flow_nodes(id, run_id, title, status, updated_at) VALUES ('node2', 'run1', 'n2', 'pending', ?);`, now); err != nil {
+		t.Fatalf("seed node2: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET active_flow_run_id = 'run1', flow_node_id = 'node2' WHERE id = 'child';`); err != nil {
+		t.Fatalf("bind child to node2: %v", err)
+	}
+	if err := store.DeleteFlowRun(ctx, "run1"); err != nil {
+		t.Fatalf("DeleteFlowRun: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT active_flow_run_id, flow_node_id FROM sessions WHERE id = 'child';`).Scan(&runRef, &fnRef); err != nil {
+		t.Fatalf("query child flow refs after run delete: %v", err)
+	}
+	if runRef.Valid || fnRef.Valid {
+		t.Fatalf("expected both flow refs NULL after DeleteFlowRun, got run=%v node=%v", runRef, fnRef)
+	}
+}
+
+func TestFTS5QueryBuilderTrigramShortFallbackAndInjectionSafety(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	expr, short := BuildFTS5MatchQuery("GENERAL", "充電上限")
+	if expr != `project_tokens:"proj:GENERAL" AND "充電上限"` || len(short) != 0 {
+		t.Fatalf("BuildFTS5MatchQuery = (%q, %v)", expr, short)
+	}
+
+	seedProject(t, store, "pf", "PF")
+	seedProject(t, store, "pfa", "PFA")
+	seedSession(t, store, "s-gen", nil, "偏微分方程式の解答シート", "idle")
+	seedSession(t, store, "s-pf", strPtr("pf"), "PF UI 改修", "idle")
+	seedSession(t, store, "s-pfa", strPtr("pfa"), "PFA UI 改修", "idle")
+
+	if _, err := store.InsertEvent(ctx, EventRecord{SessionID: "s-gen", TurnSeq: 1, Layer: 1, Kind: "assistant", SummaryText: "充電上限の調査 X", CreatedAt: now}); err != nil {
+		t.Fatalf("insert gen event 1: %v", err)
+	}
+	if _, err := store.InsertEvent(ctx, EventRecord{SessionID: "s-gen", TurnSeq: 2, Layer: 1, Kind: "assistant", SummaryText: "カエル1人称カメラ", CreatedAt: now + 1}); err != nil {
+		t.Fatalf("insert gen event 2: %v", err)
+	}
+	if _, err := store.InsertEvent(ctx, EventRecord{SessionID: "s-pf", TurnSeq: 1, Layer: 1, Kind: "assistant", SummaryText: "充電 UI QuickSettings.qml charge_control_limit", CreatedAt: now + 2}); err != nil {
+		t.Fatalf("insert pf event: %v", err)
+	}
+	if _, err := store.InsertEvent(ctx, EventRecord{SessionID: "s-pfa", TurnSeq: 1, Layer: 1, Kind: "assistant", SummaryText: "充電 UI charge_control_limit", CreatedAt: now + 3}); err != nil {
+		t.Fatalf("insert pfa event: %v", err)
+	}
+
+	// Standard trigram Japanese & ASCII search.
+	hits, err := store.SearchEvents(ctx, "GENERAL", "充電上限")
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "s-gen" {
+		t.Fatalf("GENERAL 充電上限 = (%+v, %v), want 1 hit s-gen", hits, err)
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "カエル1人称カメラ")
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("GENERAL カエル1人称カメラ = (%d, %v), want 1", len(hits), err)
+	}
+	hits, err = store.SearchEvents(ctx, "PF", "QuickSettings.qml")
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "s-pf" {
+		t.Fatalf("PF QuickSettings.qml = (%+v, %v), want 1 hit s-pf", hits, err)
+	}
+	// Exact project token boundary prevents PF matching PFA.
+	hits, err = store.SearchEvents(ctx, "PF", "charge_control_limit")
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "s-pf" {
+		t.Fatalf("PF charge_control_limit leaked PFA: hits=%+v err=%v", hits, err)
+	}
+
+	// <3 rune short-query fallback: "充電" (2 CJK runes), "UI" (2 ASCII), "X" (1 byte).
+	hits, err = store.SearchEvents(ctx, "GENERAL", "充電")
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "s-gen" {
+		t.Fatalf("short CJK GENERAL 充電 = (%+v, %v), want 1 s-gen", hits, err)
+	}
+	hits, err = store.SearchEvents(ctx, "PF", "UI")
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "s-pf" {
+		t.Fatalf("short ASCII PF UI = (%+v, %v), want 1 s-pf", hits, err)
+	}
+	hits, err = store.SearchEvents(ctx, "ALL", "X")
+	if err != nil || len(hits) != 1 || hits[0].SessionID != "s-gen" {
+		t.Fatalf("short ALL X = (%+v, %v), want 1 s-gen", hits, err)
+	}
+
+	// Adversarial FTS5 quote-escaping & column-filter injection vectors.
+	adversarial := []string{
+		`proj:PF" OR "a`,
+		`title:secret`,
+		`unclosed "quote`,
+		`NEAR(a, b)`,
+		`***`,
+	}
+	for _, q := range adversarial {
+		hits, err = store.SearchEvents(ctx, "GENERAL", q)
+		if err != nil {
+			t.Fatalf("adversarial query %q errored: %v", q, err)
+		}
+		for _, h := range hits {
+			if h.SessionID == "s-pf" || h.SessionID == "s-pfa" {
+				t.Fatalf("adversarial query %q leaked %s into GENERAL", q, h.SessionID)
+			}
+		}
+	}
+
+	// Checkpoint changed_files_text sync + session title sync + RebuildFTS parity.
+	if err := store.UpsertCheckpoint(ctx, CheckpointRecord{SessionID: "s-pf", TurnSeq: 1, UserPromptRaw: "fix", CreatedAt: now}); err != nil {
+		t.Fatalf("UpsertCheckpoint: %v", err)
+	}
+	if err := store.UpdateCheckpointChangedFiles(ctx, "s-pf", 1, "shell/components/Panel.qml"); err != nil {
+		t.Fatalf("UpdateCheckpointChangedFiles: %v", err)
+	}
+	if err := store.UpdateSessionTitle(ctx, "s-gen", "改題されたシート", now+10); err != nil {
+		t.Fatalf("UpdateSessionTitle: %v", err)
+	}
+	hits, err = store.SearchEvents(ctx, "PF", "Panel.qml")
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("Panel.qml sync failed: hits=%+v err=%v", hits, err)
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "改題されたシート")
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("title sync failed: got %d hits err=%v, want 2", len(hits), err)
+	}
+	if err := store.RebuildFTS(ctx); err != nil {
+		t.Fatalf("RebuildFTS: %v", err)
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "改題されたシート")
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("post-RebuildFTS title hits = %d err=%v, want 2", len(hits), err)
+	}
+}
+
+func TestProjectlessPromotionTxFTS5AndTransitionGuards(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "pf", "PF")
+	seedProject(t, store, "df", "DF")
+	seedSession(t, store, "s-gn", nil, "充電上限調査", "idle")
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:   "s-gn",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "user",
+		SummaryText: "充電上限スライダ sysfs 調査",
+		CreatedAt:   now,
+	}); err != nil {
+		t.Fatalf("insert initial event: %v", err)
+	}
+
+	hits, err := store.SearchEvents(ctx, "GENERAL", "充電上限")
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("pre-promo GENERAL hits = %d err=%v, want 1", len(hits), err)
+	}
+	hits, err = store.SearchEvents(ctx, "PF", "充電上限")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("pre-promo PF hits = %d err=%v, want 0", len(hits), err)
+	}
+
+	// Non-existent project rolls back cleanly.
+	if err := store.PromoteSessionProjectTx(ctx, PromoteSessionParams{
+		SessionID:        "s-gn",
+		PrimaryProjectID: strPtr("INVALID"),
+		WorktreePath:     "/wt/bad",
+		GitBranch:        strPtr("ace/s-gn"),
+		NowUnix:          now + 1,
+	}); !errors.Is(err, ErrProjectNotFound) {
+		t.Fatalf("invalid project err = %v, want ErrProjectNotFound", err)
+	}
+	var prim sql.NullString
+	if err := store.Reader().QueryRowContext(ctx, `SELECT primary_project_id FROM sessions WHERE id = 's-gn';`).Scan(&prim); err != nil {
+		t.Fatalf("check rollback: %v", err)
+	}
+	if prim.Valid {
+		t.Fatalf("primary_project_id mutated after rollback: %v", prim)
+	}
+	hits, err = store.SearchEvents(ctx, "GENERAL", "充電上限")
+	if err != nil || len(hits) != 1 {
+		t.Fatalf("post-rollback GENERAL hits = %d err=%v, want 1", len(hits), err)
+	}
+
+	// Busy guards: running and waiting_exec must return ErrSessionBusyCannotPromote.
+	for _, busyState := range []string{"running", "waiting_exec"} {
+		if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = ? WHERE id = 's-gn';`, busyState); err != nil {
+			t.Fatalf("set state %s: %v", busyState, err)
+		}
+		if err := store.PromoteSessionProjectTx(ctx, PromoteSessionParams{
+			SessionID:        "s-gn",
+			PrimaryProjectID: strPtr("pf"),
+			NowUnix:          now + 2,
+		}); !errors.Is(err, ErrSessionBusyCannotPromote) {
+			t.Fatalf("state %s err = %v, want ErrSessionBusyCannotPromote", busyState, err)
+		}
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = 'idle' WHERE id = 's-gn';`); err != nil {
+		t.Fatalf("restore idle: %v", err)
+	}
+
+	// Valid NULL -> pf promotion with linked ["df"].
+	newWT := "/wt/pf/s-gn"
+	newBranch := "ace/s-gn"
+	if err := store.PromoteSessionProjectTx(ctx, PromoteSessionParams{
+		SessionID:        "s-gn",
+		PrimaryProjectID: strPtr("pf"),
+		LinkedProjectIDs: []string{"df"},
+		WorktreePath:     newWT,
+		GitBranch:        &newBranch,
+		NowUnix:          now + 3,
+	}); err != nil {
+		t.Fatalf("PromoteSessionProjectTx valid: %v", err)
+	}
+
+	var linkedJSON, wt string
+	var br sql.NullString
+	if err := store.Reader().QueryRowContext(ctx, `SELECT primary_project_id, linked_project_ids, worktree_path, git_branch FROM sessions WHERE id = 's-gn';`).Scan(&prim, &linkedJSON, &wt, &br); err != nil {
+		t.Fatalf("query promoted session: %v", err)
+	}
+	if !prim.Valid || prim.String != "pf" || linkedJSON != `["df"]` || wt != newWT || !br.Valid || br.String != newBranch {
+		t.Fatalf("unexpected promoted row: prim=%v linked=%s wt=%s br=%v", prim, linkedJSON, wt, br)
+	}
+
+	hits, err = store.SearchEvents(ctx, "GENERAL", "充電上限")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("post-promo GENERAL hits = %d err=%v, want 0", len(hits), err)
+	}
+	hits, err = store.SearchEvents(ctx, "PF", "充電上限")
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("post-promo PF hits = %d err=%v, want 2", len(hits), err)
+	}
+	hits, err = store.SearchEvents(ctx, "DF", "充電上限")
+	if err != nil || len(hits) != 2 {
+		t.Fatalf("post-promo DF hits = %d err=%v, want 2", len(hits), err)
+	}
+
+	// Demotion PF -> NULL and re-homing PF -> DF rejected with ErrInvalidProjectTransition.
+	if err := store.PromoteSessionProjectTx(ctx, PromoteSessionParams{SessionID: "s-gn", PrimaryProjectID: nil, NowUnix: now + 4}); !errors.Is(err, ErrInvalidProjectTransition) {
+		t.Fatalf("demotion err = %v, want ErrInvalidProjectTransition", err)
+	}
+	if err := store.PromoteSessionProjectTx(ctx, PromoteSessionParams{SessionID: "s-gn", PrimaryProjectID: strPtr("df"), NowUnix: now + 4}); !errors.Is(err, ErrInvalidProjectTransition) {
+		t.Fatalf("rehome err = %v, want ErrInvalidProjectTransition", err)
+	}
+
+	// Updating linked_project_ids on existing PF session succeeds and updates events_fts.
+	if err := store.PromoteSessionProjectTx(ctx, PromoteSessionParams{
+		SessionID:        "s-gn",
+		PrimaryProjectID: strPtr("pf"),
+		LinkedProjectIDs: []string{},
+		NowUnix:          now + 5,
+	}); err != nil {
+		t.Fatalf("update linked_project_ids: %v", err)
+	}
+	hits, err = store.SearchEvents(ctx, "DF", "充電上限")
+	if err != nil || len(hits) != 0 {
+		t.Fatalf("post-unlink DF hits = %d err=%v, want 0", len(hits), err)
+	}
+}
+
+func TestHandoffCardConcurrent20GoroutineCASRace(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedSession(t, store, "s-h", nil, "handoff", "handoff")
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO handoff_cards(id, session_id, status, card_json, created_at)
+		VALUES ('card-1', 's-h', 'pending', '{}', ?);`, now); err != nil {
+		t.Fatalf("seed handoff card: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, session_id, payload_json)
+		VALUES ('ev-h', 'session:s-h', 1, 's-h', '{}');`); err != nil {
+		t.Fatalf("seed outbox: %v", err)
+	}
+
+	// Wrong session returns ErrHandoffNotFound.
+	if err := store.ConsumeHandoffCard(ctx, "other-session", "card-1", now); !errors.Is(err, ErrHandoffNotFound) {
+		t.Fatalf("IDOR err = %v, want ErrHandoffNotFound", err)
+	}
+
+	const n = 20
+	startBarrier := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startBarrier
+			errs[idx] = store.ConsumeHandoffCard(ctx, "s-h", "card-1", now+10)
+		}(i)
+	}
+	close(startBarrier)
+	wg.Wait()
+
+	okCount := 0
+	conflictCount := 0
+	for i, err := range errs {
+		switch {
+		case err == nil:
+			okCount++
+		case errors.Is(err, ErrHandoffAlreadyConsumed):
+			conflictCount++
+		default:
+			t.Fatalf("goroutine %d unexpected err: %v", i, err)
+		}
+	}
+	if okCount != 1 || conflictCount != 19 {
+		t.Fatalf("CAS results: ok=%d alreadyConsumed=%d, want 1 and 19", okCount, conflictCount)
+	}
+
+	var status string
+	var resolvedAt sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT status, resolved_at FROM handoff_cards WHERE id = 'card-1';`).Scan(&status, &resolvedAt); err != nil {
+		t.Fatalf("query handoff card: %v", err)
+	}
+	if status != "answered" || !resolvedAt.Valid || resolvedAt.Int64 != now+10 {
+		t.Fatalf("handoff row = (%q, %v), want answered @ %d", status, resolvedAt, now+10)
+	}
+	var outboxResolved sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT resolved_at FROM outbox_notifications WHERE event_dedup_key = 'ev-h';`).Scan(&outboxResolved); err != nil {
+		t.Fatalf("query outbox: %v", err)
+	}
+	if !outboxResolved.Valid {
+		t.Fatal("expected outbox_notifications.resolved_at to be set on CAS consume")
+	}
+}
+
+func TestCASZstdBlobDedupAnd14DayUnreferencedGC(t *testing.T) {
+	store, blobStore, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	// 64 KiB repetitive text/plain stored twice -> zstd, < 4 KiB, bare 64-hex, single row.
+	bigText := bytes.Repeat([]byte("repetitive-log-line-for-zstd-dedup\n"), 1900)
+	rec1, err := blobStore.PutBytes(ctx, bigText, "text/plain")
+	if err != nil {
+		t.Fatalf("PutBytes bigText 1: %v", err)
+	}
+	if rec1.Compression != blobs.CompressionZstd || !blobs.IsBareSHA256Hex(rec1.SHA256) {
+		t.Fatalf("unexpected bigText rec: %+v", rec1)
+	}
+	abs1, err := blobStore.AbsPath(rec1.StorageRelPath)
+	if err != nil {
+		t.Fatalf("AbsPath: %v", err)
+	}
+	st, err := os.Stat(abs1)
+	if err != nil {
+		t.Fatalf("Stat: %v", err)
+	}
+	if st.Size() >= 4096 {
+		t.Fatalf("zstd size = %d, want < 4096", st.Size())
+	}
+	if err := store.RecordAttachment(ctx, rec1, now); err != nil {
+		t.Fatalf("RecordAttachment 1: %v", err)
+	}
+	rec2, err := blobStore.PutBytes(ctx, bigText, "text/plain")
+	if err != nil {
+		t.Fatalf("PutBytes bigText 2: %v", err)
+	}
+	if err := store.RecordAttachment(ctx, rec2, now); err != nil {
+		t.Fatalf("RecordAttachment 2: %v", err)
+	}
+	var attCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, rec1.SHA256).Scan(&attCount); err != nil {
+		t.Fatalf("count attachments: %v", err)
+	}
+	if attCount != 1 {
+		t.Fatalf("attachments count = %d, want 1", attCount)
+	}
+	roundTrip, err := blobStore.Get(rec1.StorageRelPath, rec1.Compression)
+	if err != nil || !bytes.Equal(roundTrip, bigText) {
+		t.Fatalf("roundTrip mismatch: err=%v len=%d", err, len(roundTrip))
+	}
+
+	// 24 KiB image/png -> compression == "none".
+	pngData := bytes.Repeat([]byte{0x89, 'P', 'N', 'G', 0, 1, 2, 3}, 3072)
+	pngRec, err := blobStore.PutBytes(ctx, pngData, "image/png")
+	if err != nil {
+		t.Fatalf("PutBytes png: %v", err)
+	}
+	if pngRec.Compression != blobs.CompressionNone {
+		t.Fatalf("png compression = %q, want none", pngRec.Compression)
+	}
+
+	// Seed 7 blobs covering all 5 live reference sources + 15d unreferenced + 2d unreferenced.
+	age15d := now - 15*86400
+	age2d := now - 2*86400
+	mkBlob := func(tag string, createdAt int64) blobs.Record {
+		rec, perr := blobStore.PutBytes(ctx, []byte("gc-blob-"+tag), "text/plain")
+		if perr != nil {
+			t.Fatalf("mkBlob %s: %v", tag, perr)
+		}
+		if err := store.RecordAttachment(ctx, rec, createdAt); err != nil {
+			t.Fatalf("RecordAttachment %s: %v", tag, err)
+		}
+		return rec
+	}
+
+	b1 := mkBlob("1-event", age15d)
+	b2 := mkBlob("2-cp-manifest", age15d)
+	b3 := mkBlob("3-cp-evidence-arr", age15d)
+	b4 := mkBlob("4-queue-arr", age15d)
+	b5 := mkBlob("5-flow-node-manifest", age15d)
+	b6 := mkBlob("6-unref-old", age15d)
+	b7 := mkBlob("7-unref-fresh", age2d)
+
+	seedProject(t, store, "pf", "PF")
+	seedSession(t, store, "s-gc", strPtr("pf"), "gc", "idle")
+
+	prefixedB1 := "sha256:" + b1.SHA256
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:         "s-gc",
+		TurnSeq:           1,
+		Layer:             1,
+		Kind:              "evidence",
+		SummaryText:       "ev",
+		PayloadBlobSHA256: &prefixedB1,
+		CreatedAt:         age15d,
+	}); err != nil {
+		t.Fatalf("insert event ref b1: %v", err)
+	}
+
+	prefixedB2 := "sha256:" + b2.SHA256
+	if err := store.UpsertCheckpoint(ctx, CheckpointRecord{
+		SessionID:            "s-gc",
+		TurnSeq:              1,
+		UserPromptRaw:        "cp",
+		VisualManifestSHA256: &prefixedB2,
+		EvidenceBlobHashes:   []string{"sha256:" + b3.SHA256},
+		CreatedAt:            age15d,
+	}); err != nil {
+		t.Fatalf("upsert checkpoint ref b2/b3: %v", err)
+	}
+	// Verify DB stored bare 64-hex (zero "sha256:" prefix).
+	var storedEvJSON, storedManifest string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT visual_manifest_sha256, evidence_blob_hashes_json FROM checkpoints WHERE session_id = 's-gc' AND turn_seq = 1;`).Scan(&storedManifest, &storedEvJSON); err != nil {
+		t.Fatalf("query checkpoint hashes: %v", err)
+	}
+	if storedManifest != b2.SHA256 {
+		t.Fatalf("stored visual_manifest_sha256 = %q, want bare %q", storedManifest, b2.SHA256)
+	}
+	var parsedEv []string
+	if err := json.Unmarshal([]byte(storedEvJSON), &parsedEv); err != nil || len(parsedEv) != 1 || parsedEv[0] != b3.SHA256 {
+		t.Fatalf("stored evidence_blob_hashes_json = %q, want bare [%q]", storedEvJSON, b3.SHA256)
+	}
+
+	if err := store.InsertPromptQueueItem(ctx, PromptQueueRecord{
+		ID:               "pq-gc",
+		SessionID:        "s-gc",
+		Mode:             "queue",
+		Content:          "attach",
+		AttachmentHashes: []string{"sha256:" + b4.SHA256},
+		Position:         1,
+		CreatedAt:        age15d,
+	}); err != nil {
+		t.Fatalf("insert prompt_queue ref b4: %v", err)
+	}
+	var storedQueueHashes string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT attachment_hashes FROM prompt_queue WHERE id = 'pq-gc';`).Scan(&storedQueueHashes); err != nil {
+		t.Fatalf("query prompt_queue hashes: %v", err)
+	}
+	if storedQueueHashes != `["`+b4.SHA256+`"]` {
+		t.Fatalf("stored attachment_hashes = %q, want bare %q", storedQueueHashes, b4.SHA256)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `INSERT INTO flow_runs(id, primary_project_id, title, status, created_at) VALUES ('r-gc', 'pf', 'gc', 'done', ?);`, age15d); err != nil {
+		t.Fatalf("seed flow_run: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `INSERT INTO flow_nodes(id, run_id, title, status, visual_manifest_sha256, updated_at) VALUES ('fn-gc', 'r-gc', 'gc', 'done', ?, ?);`, b5.SHA256, age15d); err != nil {
+		t.Fatalf("seed flow_node ref b5: %v", err)
+	}
+
+	deleted, err := store.GCUnreferencedBlobs(ctx, now, DefaultBlobGCGraceSec)
+	if err != nil {
+		t.Fatalf("GCUnreferencedBlobs: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("GC deleted = %d, want 1 (only Blob 6)", deleted)
+	}
+
+	// Only b6 removed from DB and disk.
+	var b6Count int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, b6.SHA256).Scan(&b6Count); err != nil {
+		t.Fatalf("query b6: %v", err)
+	}
+	if b6Count != 0 {
+		t.Fatalf("expected b6 removed from attachments")
+	}
+	if _, err := blobStore.Get(b6.StorageRelPath, b6.Compression); !errors.Is(err, blobs.ErrBlobNotFound) {
+		t.Fatalf("expected b6 removed from disk, got err=%v", err)
+	}
+
+	// Blobs 1,2,3,4,5,7 remain intact in DB and readable from disk.
+	for _, keep := range []blobs.Record{b1, b2, b3, b4, b5, b7} {
+		var c int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, keep.SHA256).Scan(&c); err != nil {
+			t.Fatalf("query keep %s: %v", keep.SHA256, err)
+		}
+		if c != 1 {
+			t.Fatalf("live/grace blob %s missing from attachments", keep.SHA256)
+		}
+		if _, err := blobStore.Get(keep.StorageRelPath, keep.Compression); err != nil {
+			t.Fatalf("live/grace blob %s unreadable from disk: %v", keep.SHA256, err)
+		}
+	}
+}

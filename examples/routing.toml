@@ -1,0 +1,42 @@
+disallow_models = []
+
+[roles.architect]
+engine = "agy-acp"
+model = "gemini-2.5-pro"
+behavior_profile = "gemini"
+
+[roles.implementer]
+engine = "agy-acp"
+model = "gemini-2.5-pro"
+behavior_profile = "gemini"
+
+[roles.reviewer]
+engine = "agy-acp"
+model = "gemini-2.5-pro"
+behavior_profile = "gemini"
+vision = true
+
+[roles.fast]
+engine = "agy-acp"
+model = "gemini-2.5-flash"
+behavior_profile = "gemini"
+
+[optional_profiles.deepseek]
+engine = "opencode-acp"
+model = "deepseek/deepseek-chat"
+behavior_profile = "deepseek"
+
+[optional_profiles.claude]
+engine = "opencode-acp"
+model = "anthropic/claude-sonnet-4"
+behavior_profile = "claude"
+
+[optional_profiles.gpt_codex]
+engine = "opencode-acp"
+model = "openai/codex-mini"
+behavior_profile = "gpt-codex"
+
+[optional_profiles.local_small]
+engine = "local-acp"
+model = "local/qwen3-coder-32b"
+behavior_profile = "local-small"

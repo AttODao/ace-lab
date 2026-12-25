@@ -1,0 +1,817 @@
+package config
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+)
+
+func isolateXDGEnv(t *testing.T) string {
+	t.Helper()
+	base := t.TempDir()
+	runDir := filepath.Join(base, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatalf("mkdir runDir: %v", err)
+	}
+	t.Setenv("HOME", filepath.Join(base, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(base, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(base, "data"))
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+	return base
+}
+
+func writeTempFile(t *testing.T, dir, name, content string) string {
+	t.Helper()
+	path := filepath.Join(dir, name)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+	return path
+}
+
+func strPtr(s string) *string { return &s }
+func intPtr(i int) *int       { return &i }
+
+func TestLoadValidExamplesDefaultsAndCompleteSubSchemas(t *testing.T) {
+	base := isolateXDGEnv(t)
+	examplesDir := filepath.Join(repoRootDir(t), "examples")
+
+	bundle, err := LoadConfigBundle(examplesDir)
+	if err != nil {
+		t.Fatalf("LoadConfigBundle(examples): %v", err)
+	}
+	for _, role := range AllRequiredRoles {
+		binding, ok := bundle.Routing.Roles[role]
+		if !ok {
+			t.Fatalf("missing required role %q", role)
+		}
+		if _, ok := bundle.Engines.Engines[binding.Engine]; !ok {
+			t.Fatalf("role %q engine %q not found", role, binding.Engine)
+		}
+		if _, ok := bundle.Profiles[binding.BehaviorProfile]; !ok {
+			t.Fatalf("role %q profile %q not found", role, binding.BehaviorProfile)
+		}
+	}
+	if len(bundle.Profiles) != 5 {
+		t.Fatalf("loaded %d example profiles, want 5", len(bundle.Profiles))
+	}
+
+	// Minimal config.toml verifies exact default values from test-plan.md §2.1.
+	minPath := writeTempFile(t, base, "min-config.toml", "")
+	defCfg, err := LoadDaemonConfig(minPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig minimal: %v", err)
+	}
+	if defCfg.ListenAddr != "127.0.0.1:8790" {
+		t.Fatalf("ListenAddr = %q, want 127.0.0.1:8790", defCfg.ListenAddr)
+	}
+	if defCfg.MaxWarmWorkers != 3 || defCfg.IdleTTLSec != 600 || defCfg.GraceSeconds != 30 {
+		t.Fatalf("worker defaults mismatch: max=%d idle=%d grace=%d", defCfg.MaxWarmWorkers, defCfg.IdleTTLSec, defCfg.GraceSeconds)
+	}
+	if defCfg.Execution.LightConcurrency != 4 || defCfg.Execution.HeavyConcurrency != 1 ||
+		defCfg.Execution.QueueWaitTimeoutS != 60 || defCfg.Execution.SyncExecTimeoutS != 180 ||
+		defCfg.Execution.ActivityTimeoutS != 180 || defCfg.Execution.OffloadCommand != "offload run" ||
+		defCfg.Execution.OffloadLeaseTTLSec != 120 || defCfg.Execution.OffloadWoLGraceSec != 600 {
+		t.Fatalf("execution defaults mismatch: %+v", defCfg.Execution)
+	}
+	if !slices.Equal(defCfg.Approvals.DenyGlobs, DefaultDenyGlobs) {
+		t.Fatalf("default approvals.deny = %v, want %v", defCfg.Approvals.DenyGlobs, DefaultDenyGlobs)
+	}
+	wantDataDir := filepath.Join(base, "data", "ace-lab")
+	if defCfg.DataDir != wantDataDir {
+		t.Fatalf("DataDir = %q, want %q", defCfg.DataDir, wantDataDir)
+	}
+	if defCfg.RuntimeDir != filepath.Join(base, "run", "ace-lab") {
+		t.Fatalf("RuntimeDir = %q", defCfg.RuntimeDir)
+	}
+
+	// Fully populated config round-trip including explicit false booleans.
+	fullPath := writeTempFile(t, base, "full-config.toml", `
+listen_addr = "127.0.0.1:9000"
+compat_status_listen = "127.0.0.1:9119"
+max_warm_workers = 5
+idle_ttl_sec = 300
+grace_seconds = 20
+stale_terms = ["old-term"]
+grandfathered_skills = ["legacy-skill"]
+
+[approvals]
+deny = ["/secret/**"]
+readonly_store_paths = ["/nix/store"]
+
+[[approvals.allow_probe_commands]]
+binary = "ip"
+allowed_subcommands = ["addr", "route"]
+denied_flags = ["-f"]
+
+[execution]
+light_concurrency = 6
+heavy_concurrency = 2
+queue_wait_timeout_s = 30
+sync_exec_timeout_s = 90
+activity_timeout_s = 120
+offload_broker_url = "http://127.0.0.1:8781"
+offload_command = "custom-offload run"
+offload_lease_ttl_s = 60
+offload_wol_grace_s = 120
+
+[quota]
+mode = "command"
+min_remaining_ratio = 0.1
+warn_remaining_ratio = 0.4
+daily_token_limit = 100000
+monthly_token_limit = 3000000
+daily_cost_usd_limit = 5.5
+monthly_cost_usd_limit = 100.0
+circuit_breaker_429_s = 60
+probe_command = ["my-quota", "--json"]
+probe_timeout_s = 15
+probe_cache_ttl_s = 45
+
+[quota.group_map]
+"Group A" = "bucket:a"
+
+[quota.bucket_model_globs]
+"bucket:a" = ["*model-a*"]
+
+[ship]
+policy = "pr_review"
+pr_command = ["gh", "pr", "create"]
+merge_command = ["gh", "pr", "merge"]
+post_ship_hook = ["./scripts/post.sh"]
+self_host_handoff_projects = ["self"]
+checkpoint_max_turns = 10
+checkpoint_retention_days = 14
+
+[notifications]
+desktop_enabled = true
+desktop_command = "notify-send"
+webpush_vapid_public_key = "pub"
+webpush_vapid_private_key_file = "/tmp/vapid.key"
+webpush_subject = "mailto:ops@example.com"
+
+[[notifications.webhooks]]
+name = "alerts"
+url = "https://example.com/hook"
+hmac_secret_file = "/tmp/hmac"
+upsert_capable = false
+timeout_s = 7
+
+[[middleware]]
+id = "bridge-http"
+kind = "http_json"
+endpoint = "http://127.0.0.1:8080/transform"
+stage = "pre_prompt"
+timeout_s = 12
+fail_open = false
+
+[[middleware]]
+id = "bridge-stdio"
+kind = "command_stdio"
+command = ["cat"]
+
+[[projects]]
+id = "self"
+monogram = "SLF"
+category_glyph = "os"
+display_name = "self-proj"
+root_path = "/srv/self"
+capability_tags = ["go"]
+accent_token = "green"
+pinned_rank = 1
+`)
+	fullCfg, err := LoadDaemonConfig(fullPath)
+	if err != nil {
+		t.Fatalf("LoadDaemonConfig full: %v", err)
+	}
+	if fullCfg.Quota.Mode != "command" || fullCfg.Quota.MinRemainingRatio != 0.1 || fullCfg.Quota.WarnRemainingRatio != 0.4 {
+		t.Fatalf("quota round-trip mismatch: %+v", fullCfg.Quota)
+	}
+	if fullCfg.Ship.Policy != "pr_review" || fullCfg.Ship.CheckpointMaxTurns != 10 || fullCfg.Ship.CheckpointRetentionDays != 14 {
+		t.Fatalf("ship round-trip mismatch: %+v", fullCfg.Ship)
+	}
+	if len(fullCfg.Notifications.Webhooks) != 1 || fullCfg.Notifications.Webhooks[0].UpsertCapable {
+		t.Fatalf("expected explicit webhook upsert_capable=false, got %+v", fullCfg.Notifications.Webhooks)
+	}
+	if len(fullCfg.Middleware) != 2 || fullCfg.Middleware[0].FailOpen || !fullCfg.Middleware[1].FailOpen || fullCfg.Middleware[1].Stage != "both" || fullCfg.Middleware[1].TimeoutS != 15 {
+		t.Fatalf("middleware round-trip mismatch: %+v", fullCfg.Middleware)
+	}
+	if fullCfg.Approvals.AllowProbeCommands[0].Binary != "ip" {
+		t.Fatalf("allow_probe_commands mismatch: %+v", fullCfg.Approvals.AllowProbeCommands)
+	}
+}
+
+func TestRejectUnknownTOMLKeysViaUndecoded(t *testing.T) {
+	dir := isolateXDGEnv(t)
+	cases := []struct {
+		name    string
+		content string
+		wantKey string
+		load    func(string) error
+	}{
+		{
+			name:    "config top-level typo",
+			content: "listen_adrr = \"127.0.0.1:8790\"\n",
+			wantKey: "listen_adrr",
+			load:    func(p string) error { _, err := LoadDaemonConfig(p); return err },
+		},
+		{
+			name:    "quota typo",
+			content: "[quota]\nmax_ratio = 1.0\n",
+			wantKey: "quota.max_ratio",
+			load:    func(p string) error { _, err := LoadDaemonConfig(p); return err },
+		},
+		{
+			name:    "ship typo",
+			content: "[ship]\nauto_tag = true\n",
+			wantKey: "ship.auto_tag",
+			load:    func(p string) error { _, err := LoadDaemonConfig(p); return err },
+		},
+		{
+			name:    "notifications typo",
+			content: "[notifications]\nslack_webhook = \"https://example.com\"\n",
+			wantKey: "notifications.slack_webhook",
+			load:    func(p string) error { _, err := LoadDaemonConfig(p); return err },
+		},
+		{
+			name:    "middleware typo",
+			content: "[[middleware]]\nid = \"m\"\nkind = \"http_json\"\nendpoint = \"http://127.0.0.1:1\"\nretry = 2\n",
+			wantKey: "middleware.retry",
+			load:    func(p string) error { _, err := LoadDaemonConfig(p); return err },
+		},
+		{
+			name:    "execution typo",
+			content: "[execution]\nworkers = 4\n",
+			wantKey: "execution.workers",
+			load:    func(p string) error { _, err := LoadDaemonConfig(p); return err },
+		},
+		{
+			name:    "engines typo",
+			content: "[engines.e1]\ncommand = \"acp\"\nfast_mode = true\n",
+			wantKey: "engines.e1.fast_mode",
+			load:    func(p string) error { _, err := LoadEnginesConfig(p); return err },
+		},
+		{
+			name:    "routing typo",
+			content: "disallowed_models = []\n",
+			wantKey: "disallowed_models",
+			load:    func(p string) error { _, err := LoadRoutingConfig(p); return err },
+		},
+		{
+			name:    "model typo",
+			content: "profile_id = \"p\"\n[edit_strategy]\nmax_single_edit_line = 50\n",
+			wantKey: "edit_strategy.max_single_edit_line",
+			load:    func(p string) error { _, err := LoadRawProfile(p); return err },
+		},
+		{
+			name:    "project toml typo",
+			content: "[[visual_checks]]\nname = \"v\"\nmax_diff = 0.1\n",
+			wantKey: "visual_checks.max_diff",
+			load:    func(p string) error { _, err := LoadProjectRepoConfig(p); return err },
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			p := writeTempFile(t, dir, strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+			err := tc.load(p)
+			if !errors.Is(err, ErrUnknownTOMLKeys) {
+				t.Fatalf("err = %v, want ErrUnknownTOMLKeys", err)
+			}
+			if !strings.Contains(err.Error(), tc.wantKey) {
+				t.Fatalf("err = %q, missing offending key %q", err.Error(), tc.wantKey)
+			}
+		})
+	}
+}
+
+func minimalValidBundle(t *testing.T) (DaemonConfig, EnginesConfig, RoutingConfig) {
+	t.Helper()
+	isolateXDGEnv(t)
+	d := DaemonConfig{
+		ListenAddr:     "127.0.0.1:8790",
+		MaxWarmWorkers: 3,
+		IdleTTLSec:     600,
+		GraceSeconds:   30,
+		Execution: ExecutionConfig{
+			LightConcurrency:   4,
+			HeavyConcurrency:   1,
+			QueueWaitTimeoutS:  60,
+			SyncExecTimeoutS:   180,
+			ActivityTimeoutS:   180,
+			OffloadCommand:     "offload run",
+			OffloadLeaseTTLSec: 120,
+			OffloadWoLGraceSec: 600,
+		},
+		Quota: QuotaConfig{
+			Mode:               "budget_rate",
+			MinRemainingRatio:  0.05,
+			WarnRemainingRatio: 0.30,
+			CircuitBreaker429S: 120,
+			ProbeTimeoutS:      10,
+			ProbeCacheTTLS:     30,
+		},
+		Ship: ShipConfig{
+			Policy:                  "local_commit",
+			CheckpointMaxTurns:      20,
+			CheckpointRetentionDays: 7,
+		},
+		Middleware: []MiddlewareSpec{
+			{ID: "bridge-mw", Kind: "command_stdio", Command: []string{"cat"}, Stage: "both", TimeoutS: 10, FailOpen: true},
+		},
+	}
+	e := EnginesConfig{
+		Engines: map[string]EngineSpec{
+			"eng": {Command: "acp"},
+		},
+	}
+	r := RoutingConfig{
+		Roles: map[RoleID]RoleBinding{
+			RoleArchitect:   {Engine: "eng", Model: "m1", BehaviorProfile: "base"},
+			RoleImplementer: {Engine: "eng", Model: "m1", BehaviorProfile: "base"},
+			RoleReviewer:    {Engine: "eng", Model: "m1", BehaviorProfile: "base"},
+			RoleFast:        {Engine: "eng", Model: "m1", BehaviorProfile: "base"},
+		},
+	}
+	return d, e, r
+}
+
+func baseRawProfile(id string) RawModelBehaviorProfile {
+	return RawModelBehaviorProfile{
+		ProfileID:     strPtr(id),
+		MatchPatterns: &[]string{"*parent*"},
+		PromptOverlay: rawPromptOverlayConfig{
+			StaticPrefixAddendum: strPtr("Base prefix."),
+			DynamicTailReanchor:  strPtr("<reanchor>{worktree_path}</reanchor>"),
+		},
+		EditStrategy: rawEditStrategyConfig{
+			Mode:                   strPtr("fuzzy_4stage"),
+			MaxSingleEditLines:     intPtr(200),
+			BlockShellFileMutation: func() *bool { b := true; return &b }(),
+		},
+		ToolPreset: rawToolPresetConfig{
+			Preset:             strPtr("standard"),
+			ToolOutputMaxLines: intPtr(200),
+		},
+		ContextPolicy: rawContextPolicyConfig{
+			PruneAfterTurns:     intPtr(6),
+			HandoffThresholdPct: intPtr(70),
+			MaxActiveSkills:     intPtr(3),
+		},
+		EnginePassthrough: rawEnginePassthroughConfig{
+			ReasoningTraceMode: strPtr("preserve_all"),
+			CacheHintMode:      strPtr("implicit_prefix"),
+		},
+		WorkflowPolicy: rawWorkflowPolicyConfig{
+			RequirePlanAboveFiles:    intPtr(3),
+			MaxSameErrorBeforeReplan: intPtr(2),
+			ReviewStrictness:         strPtr("standard"),
+			Middleware:               &[]string{"bridge-mw"},
+		},
+	}
+}
+
+func TestProfileInheritsResolutionArraysAndExplicitEmptyClear(t *testing.T) {
+	dir := t.TempDir()
+	d, e, r := minimalValidBundle(t)
+
+	// Load raw profiles from actual TOML files to verify BurntSushi/toml slice distinction.
+	basePath := writeTempFile(t, dir, "base.toml", `
+profile_id = "base"
+match_patterns = ["*parent*"]
+
+[prompt_overlay]
+static_prefix_addendum = "Line base."
+dynamic_tail_reanchor = "Reanchor {worktree_path}"
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+
+[context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 75
+max_active_skills = 3
+
+[engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = ["bridge-mw"]
+`)
+	childPath := writeTempFile(t, dir, "child.toml", `
+profile_id = "child"
+inherits = "base"
+
+[prompt_overlay]
+static_prefix_addendum = "Line child."
+
+[context_policy]
+handoff_threshold_pct = 65
+`)
+	grandPath := writeTempFile(t, dir, "grand.toml", `
+profile_id = "grand"
+inherits = "child"
+
+[prompt_overlay]
+dynamic_tail_reanchor = ""
+
+[edit_strategy]
+mode = "read_only"
+max_single_edit_lines = 123
+
+[workflow_policy]
+middleware = []
+`)
+
+	rawBase, err := LoadRawProfile(basePath)
+	if err != nil {
+		t.Fatalf("LoadRawProfile base: %v", err)
+	}
+	rawChild, err := LoadRawProfile(childPath)
+	if err != nil {
+		t.Fatalf("LoadRawProfile child: %v", err)
+	}
+	rawGrand, err := LoadRawProfile(grandPath)
+	if err != nil {
+		t.Fatalf("LoadRawProfile grand: %v", err)
+	}
+
+	resolved, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{rawBase, rawChild, rawGrand})
+	if err != nil {
+		t.Fatalf("ResolveAndValidateAll: %v", err)
+	}
+
+	child := resolved["child"]
+	if child.PromptOverlay.StaticPrefixAddendum != "Line base.\nLine child." {
+		t.Fatalf("child static prefix = %q", child.PromptOverlay.StaticPrefixAddendum)
+	}
+	if child.PromptOverlay.DynamicTailReanchor != "Reanchor {worktree_path}" {
+		t.Fatalf("child dynamic tail = %q", child.PromptOverlay.DynamicTailReanchor)
+	}
+	if child.ContextPolicy.HandoffThresholdPct != 65 {
+		t.Fatalf("child handoff_threshold_pct = %d, want 65", child.ContextPolicy.HandoffThresholdPct)
+	}
+	if !slices.Equal(child.WorkflowPolicy.Middleware, []string{"bridge-mw"}) {
+		t.Fatalf("child omitted middleware did not inherit: %v", child.WorkflowPolicy.Middleware)
+	}
+	if !slices.Equal(child.MatchPatterns, []string{"*parent*"}) {
+		t.Fatalf("child omitted match_patterns did not inherit: %v", child.MatchPatterns)
+	}
+
+	grand := resolved["grand"]
+	if grand.PromptOverlay.StaticPrefixAddendum != "Line base.\nLine child." {
+		t.Fatalf("grand omitted static prefix = %q", grand.PromptOverlay.StaticPrefixAddendum)
+	}
+	if grand.PromptOverlay.DynamicTailReanchor != "" {
+		t.Fatalf("grand explicit empty clear failed: %q", grand.PromptOverlay.DynamicTailReanchor)
+	}
+	if grand.EditStrategy.Mode != "read_only" || grand.EditStrategy.MaxSingleEditLines != 0 {
+		t.Fatalf("read_only must force MaxSingleEditLines=0, got %+v", grand.EditStrategy)
+	}
+	if len(grand.WorkflowPolicy.Middleware) != 0 {
+		t.Fatalf("grand explicit middleware=[] did not clear parent: %v", grand.WorkflowPolicy.Middleware)
+	}
+}
+
+func TestConfigAndProfileAdversarialBoundaryRejections(t *testing.T) {
+	t.Run("inheritance cycles", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			profiles []RawModelBehaviorProfile
+		}{
+			{
+				name:     "self cycle",
+				profiles: []RawModelBehaviorProfile{{ProfileID: strPtr("a"), Inherits: strPtr("a")}},
+			},
+			{
+				name: "2-node cycle",
+				profiles: []RawModelBehaviorProfile{
+					{ProfileID: strPtr("a"), Inherits: strPtr("b")},
+					{ProfileID: strPtr("b"), Inherits: strPtr("a")},
+				},
+			},
+			{
+				name: "3-node cycle",
+				profiles: []RawModelBehaviorProfile{
+					{ProfileID: strPtr("a"), Inherits: strPtr("b")},
+					{ProfileID: strPtr("b"), Inherits: strPtr("c")},
+					{ProfileID: strPtr("c"), Inherits: strPtr("a")},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d, e, r := minimalValidBundle(t)
+				_, err := ResolveAndValidateAll(&d, &e, &r, tc.profiles)
+				if !errors.Is(err, ErrProfileInheritanceCycle) {
+					t.Fatalf("err = %v, want ErrProfileInheritanceCycle", err)
+				}
+			})
+		}
+	})
+
+	t.Run("depth 3 rejected and missing parent rejected", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		pA := baseRawProfile("a")
+		pB := RawModelBehaviorProfile{ProfileID: strPtr("b"), Inherits: strPtr("a")}
+		pC := RawModelBehaviorProfile{ProfileID: strPtr("c"), Inherits: strPtr("b")}
+		pD := RawModelBehaviorProfile{ProfileID: strPtr("d"), Inherits: strPtr("c")}
+		r.Roles[RoleArchitect] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "a"}
+		r.Roles[RoleImplementer] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "a"}
+		r.Roles[RoleReviewer] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "a"}
+		r.Roles[RoleFast] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "a"}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{pA, pB, pC, pD}); !errors.Is(err, ErrProfileInheritanceDepthExceeded) {
+			t.Fatalf("depth 3 err = %v, want ErrProfileInheritanceDepthExceeded", err)
+		}
+
+		missing := RawModelBehaviorProfile{ProfileID: strPtr("x"), Inherits: strPtr("nonexistent")}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{missing}); !errors.Is(err, ErrUnknownParentProfile) {
+			t.Fatalf("missing parent err = %v, want ErrUnknownParentProfile", err)
+		}
+	})
+
+	t.Run("duplicates and invalid monograms", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base"), baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("duplicate profile_id err = %v, want ErrInvalidConfig", err)
+		}
+
+		badMonograms := []string{"A", "ABCD", "pf", "P!", "GN", ""}
+		for _, mono := range badMonograms {
+			dc, ec, rc := minimalValidBundle(t)
+			dc.Projects = []ProjectConfig{{ID: "p1", Monogram: mono, CategoryGlyph: "app", DisplayName: "p1", RootPath: "/p1", AccentToken: "blue"}}
+			if _, err := ResolveAndValidateAll(&dc, &ec, &rc, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("monogram %q err = %v, want ErrInvalidConfig", mono, err)
+			}
+		}
+
+		dc, _, _ := minimalValidBundle(t)
+		dc.Projects = []ProjectConfig{
+			{ID: "dup", Monogram: "AA", CategoryGlyph: "app", DisplayName: "a", RootPath: "/a", AccentToken: "blue"},
+			{ID: "dup", Monogram: "BB", CategoryGlyph: "app", DisplayName: "b", RootPath: "/b", AccentToken: "blue"},
+		}
+		if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("duplicate project id err = %v", err)
+		}
+		dc.Projects[1].ID = "other"
+		dc.Projects[1].Monogram = "AA"
+		if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("duplicate project monogram err = %v", err)
+		}
+	})
+
+	t.Run("missing roles and dangling references", func(t *testing.T) {
+		for _, role := range AllRequiredRoles {
+			d, e, r := minimalValidBundle(t)
+			delete(r.Roles, role)
+			if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("missing role %q err = %v, want ErrInvalidConfig", role, err)
+			}
+		}
+		d, e, r := minimalValidBundle(t)
+		r.Roles[RoleFast] = RoleBinding{Engine: "missing-eng", Model: "m1", BehaviorProfile: "base"}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("dangling engine err = %v", err)
+		}
+		r.Roles[RoleFast] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "missing-prof"}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("dangling profile err = %v", err)
+		}
+		r.Roles[RoleFast] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "base"}
+		p := baseRawProfile("base")
+		p.WorkflowPolicy.Middleware = &[]string{"undefined-mw"}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{p}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("dangling middleware err = %v", err)
+		}
+	})
+
+	t.Run("handoff_threshold_pct exact bounds", func(t *testing.T) {
+		for _, pct := range []int{-5, 0, 100, 150} {
+			d, e, r := minimalValidBundle(t)
+			p := baseRawProfile("base")
+			p.ContextPolicy.HandoffThresholdPct = intPtr(pct)
+			if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{p}); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("handoff_threshold_pct=%d err = %v, want ErrInvalidConfig", pct, err)
+			}
+		}
+		for _, pct := range []int{1, 99} {
+			d, e, r := minimalValidBundle(t)
+			p := baseRawProfile("base")
+			p.ContextPolicy.HandoffThresholdPct = intPtr(pct)
+			if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{p}); err != nil {
+				t.Fatalf("handoff_threshold_pct=%d unexpected err: %v", pct, err)
+			}
+		}
+	})
+
+	t.Run("placeholders, disallowed models, enums, and hard-banned probes", func(t *testing.T) {
+		badPlaceholders := []string{"{secret_env}", "{{worktree_path}}", "{worktree_path", "bad}"}
+		for _, tmpl := range badPlaceholders {
+			d, e, r := minimalValidBundle(t)
+			p := baseRawProfile("base")
+			p.PromptOverlay.DynamicTailReanchor = strPtr(tmpl)
+			if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{p}); !errors.Is(err, ErrInvalidPromptPlaceholder) {
+				t.Fatalf("placeholder %q err = %v, want ErrInvalidPromptPlaceholder", tmpl, err)
+			}
+		}
+
+		// Disallowed model checked on both roles and optional_profiles.
+		d, e, r := minimalValidBundle(t)
+		r.DisallowModels = []string{"claude-opus-5-5-*"}
+		r.Roles[RoleArchitect] = RoleBinding{Engine: "eng", Model: "claude-opus-5-5-preview", BehaviorProfile: "base"}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrDisallowedModel) {
+			t.Fatalf("disallowed role model err = %v, want ErrDisallowedModel", err)
+		}
+		r.Roles[RoleArchitect] = RoleBinding{Engine: "eng", Model: "ok-model", BehaviorProfile: "base"}
+		r.OptionalProfiles = map[string]RoleBinding{
+			"opt": {Engine: "eng", Model: "claude-opus-5-5-x", BehaviorProfile: "base"},
+		}
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")}); !errors.Is(err, ErrDisallowedModel) {
+			t.Fatalf("disallowed optional model err = %v, want ErrDisallowedModel", err)
+		}
+
+		// Invalid enums.
+		d, e, r = minimalValidBundle(t)
+		p := baseRawProfile("base")
+		p.EditStrategy.Mode = strPtr("regex")
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{p}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("invalid edit mode err = %v", err)
+		}
+		p = baseRawProfile("base")
+		p.WorkflowPolicy.ReviewStrictness = strPtr("none")
+		if _, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{p}); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("invalid review_strictness err = %v", err)
+		}
+
+		// Hard-banned binaries and slash-qualified binaries in allow_probe_commands.
+		for _, bin := range []string{"bash", "sudo", "env", "sh", "ssh", "python3", "python3.12", "mkfs.ext4", "/usr/bin/stat", "./stat"} {
+			dc, _, _ := minimalValidBundle(t)
+			dc.Approvals.AllowProbeCommands = []ProbeCommandRule{{Binary: bin}}
+			if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) {
+				t.Fatalf("allow_probe_commands binary=%q err = %v, want ErrInvalidConfig", bin, err)
+			}
+		}
+
+		// Quota mode=command requires probe_command.
+		dc, _, _ := minimalValidBundle(t)
+		dc.Quota.Mode = "command"
+		if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("quota mode=command without probe_command err = %v", err)
+		}
+	})
+}
+
+func TestProjectRepoTOMLCompleteSchema(t *testing.T) {
+	dir := t.TempDir()
+	validPath := writeTempFile(t, dir, "project.toml", `
+[policy]
+max_subsystems_per_wave = 1
+reproduce_before_fix = true
+sensitive_globs = ["**/auth/**", "**/ipc/**"]
+
+[subsystem_globs]
+audio = ["**/audio/**"]
+input = ["**/input/**"]
+
+[[gates]]
+name = "unit"
+cmd = "go test ./..."
+backend = "local"
+lock_class = "light"
+
+[[visual_checks]]
+name = "shell-ui"
+capture_kind = "playwright"
+backend = "default"
+lock_class = "heavy"
+target = "http://127.0.0.1:4173"
+trigger_globs = ["web/**"]
+viewports = ["1280x800", "412x915"]
+presentation_mode = "before_after"
+baseline_policy = "base_sha_or_last_green"
+max_pixel_diff_ratio = 0.02
+on_infra_error = "block_no_strike"
+dom_invariants = { no_horizontal_overflow = true, min_touch_target_px = 40, min_inline_control_px = 30, check_clipped_zero_size = true, osk_no_occlusion = true, min_wcag_contrast = 4.5 }
+vlm_self_inspect = true
+max_vlm_images = 6
+vlm_max_dimension_px = 1280
+
+[[visual_checks]]
+name = "device-check"
+capture_kind = "android_avd"
+backend = "offload"
+lock_class = "device:usb-01"
+target = "app"
+trigger_globs = ["android/**"]
+viewports = ["1080x2400"]
+presentation_mode = "gallery_pages"
+baseline_policy = "none"
+max_pixel_diff_ratio = 0.0
+on_infra_error = "fail_with_strike"
+
+[[post_apply_probes]]
+name = "health"
+pre_capture_cmd = "git rev-parse HEAD~1"
+apply_cmd = "./apply.sh"
+probe_cmd = "./probe.sh"
+rollback_cmd = "./rollback.sh {pre_apply_ref}"
+timeout_sec = 45
+`)
+	cfg, err := LoadProjectRepoConfig(validPath)
+	if err != nil {
+		t.Fatalf("LoadProjectRepoConfig valid: %v", err)
+	}
+	if len(cfg.Gates) != 1 || len(cfg.VisualChecks) != 2 || len(cfg.PostApplyProbes) != 1 {
+		t.Fatalf("unexpected counts: gates=%d visual=%d probes=%d", len(cfg.Gates), len(cfg.VisualChecks), len(cfg.PostApplyProbes))
+	}
+
+	// Malformed viewports.
+	for _, vp := range []string{"1280x0", "0x800", "-100x200", "wide", "1280x800x2"} {
+		bad := cfg
+		bad.VisualChecks = append([]VisualCheckSpec{}, cfg.VisualChecks...)
+		bad.VisualChecks[0].Viewports = []string{vp}
+		if err := ValidateProjectRepoConfig(&bad); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("viewport %q err = %v, want ErrInvalidConfig", vp, err)
+		}
+	}
+	// Pixel diff ratio bounds.
+	for _, ratio := range []float64{-0.01, 1.01} {
+		bad := cfg
+		bad.VisualChecks = append([]VisualCheckSpec{}, cfg.VisualChecks...)
+		bad.VisualChecks[0].MaxPixelDiffRatio = ratio
+		if err := ValidateProjectRepoConfig(&bad); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("max_pixel_diff_ratio=%v err = %v", ratio, err)
+		}
+	}
+	// Invalid on_infra_error enum.
+	badInfra := cfg
+	badInfra.VisualChecks = append([]VisualCheckSpec{}, cfg.VisualChecks...)
+	badInfra.VisualChecks[0].OnInfraError = "ignore"
+	if err := ValidateProjectRepoConfig(&badInfra); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("on_infra_error=ignore err = %v", err)
+	}
+	// Timeout <= 0.
+	badProbe := cfg
+	badProbe.PostApplyProbes = append([]PostApplyProbeSpec{}, cfg.PostApplyProbes...)
+	badProbe.PostApplyProbes[0].TimeoutSec = 0
+	if err := ValidateProjectRepoConfig(&badProbe); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("timeout_sec=0 err = %v", err)
+	}
+}
+
+func TestFakeClockDeterministicTimersAndTickers(t *testing.T) {
+	t0 := time.Unix(1700000000, 0)
+	fc := NewFakeClock(t0)
+
+	afterCh := fc.After(10 * time.Second)
+	tk := fc.NewTicker(5 * time.Second)
+	defer tk.Stop()
+
+	fc.Advance(4 * time.Second)
+	select {
+	case <-afterCh:
+		t.Fatal("after fired early")
+	case <-tk.C():
+		t.Fatal("ticker fired early")
+	default:
+	}
+
+	fc.Advance(1 * time.Second)
+	select {
+	case ts := <-tk.C():
+		if !ts.Equal(t0.Add(5 * time.Second)) {
+			t.Fatalf("ticker ts = %v", ts)
+		}
+	default:
+		t.Fatal("ticker did not fire at 5s")
+	}
+
+	fc.Advance(5 * time.Second)
+	select {
+	case ts := <-afterCh:
+		if !ts.Equal(t0.Add(10 * time.Second)) {
+			t.Fatalf("after ts = %v", ts)
+		}
+	default:
+		t.Fatal("after did not fire at 10s")
+	}
+	if !fc.Now().Equal(t0.Add(10 * time.Second)) {
+		t.Fatalf("Now = %v", fc.Now())
+	}
+}

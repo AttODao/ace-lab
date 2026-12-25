@@ -1,0 +1,4 @@
+[approvals]
+[[approvals.allow_probe_commands]]
+binary = "bash"
+allowed_subcommands = ["-c"]

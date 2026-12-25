@@ -1,0 +1,7 @@
+[[projects]]
+id = "general-clone"
+monogram = "GN"
+category_glyph = "app"
+display_name = "bad-gn"
+root_path = "./workspace/bad"
+accent_token = "neutral"

@@ -1,0 +1,21 @@
+disallow_models = ["restricted-*"]
+
+[roles.architect]
+engine = "opencode-acp"
+model = "restricted-v1"
+behavior_profile = "gemini"
+
+[roles.implementer]
+engine = "opencode-acp"
+model = "ok-model"
+behavior_profile = "gemini"
+
+[roles.reviewer]
+engine = "opencode-acp"
+model = "ok-model"
+behavior_profile = "gemini"
+
+[roles.fast]
+engine = "opencode-acp"
+model = "ok-model"
+behavior_profile = "gemini"

@@ -1,0 +1,3 @@
+profile_id = "depth-3"
+inherits = "depth-2"
+match_patterns = ["*depth*"]

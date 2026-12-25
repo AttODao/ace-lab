@@ -1,0 +1,39 @@
+profile_id = "claude"
+inherits = ""
+match_patterns = ["*claude*"]
+
+[prompt_overlay]
+static_prefix_addendum = """
+Stay strictly scoped to requested files and functions; avoid unrelated refactors or extra abstractions.
+"""
+dynamic_tail_reanchor = """
+<reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
+"""
+
+[edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 200
+block_shell_file_mutation = true
+
+[tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+native_shell_deny_fatal = false
+
+[context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 70
+max_active_skills = 3
+subtask_prefix_sharing = true
+
+[engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "explicit_breakpoints"
+force_tool_choice_auto = false
+disable_native_tools = false
+
+[workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "strict"
+middleware = []
