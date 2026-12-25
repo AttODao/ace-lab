@@ -2,14 +2,15 @@
   config,
   lib,
   pkgs,
+  utils,
   ...
 }:
 let
   cfg = config.services.ace-lab;
   dataDirStr = toString cfg.dataDir;
-  configDirStr = toString cfg.configDir;
-  baseModelsDirStrs = map toString cfg.baseModelsDirs;
-  pluginDirStrs = map toString cfg.plugins;
+  configDirStr = "${cfg.configDir}";
+  baseModelsDirStrs = map (p: "${p}") cfg.baseModelsDirs;
+  pluginDirStrs = map (p: "${p}") cfg.plugins;
   checkConfigArgs = [
     "check-config"
     "--config-dir"
@@ -152,6 +153,13 @@ in
   };
 
   config = lib.mkIf cfg.enable {
+    assertions = [
+      {
+        assertion = !(lib.any (seg: seg == "." || seg == "..") (lib.splitString "/" cfg.runtimeDir));
+        message = "services.ace-lab.runtimeDir must not contain '.' or '..' path segments.";
+      }
+    ];
+
     users.users.${cfg.user} = lib.mkIf (cfg.user == "ace-lab") {
       isSystemUser = true;
       group = cfg.group;
@@ -190,8 +198,8 @@ in
         Type = "simple";
         User = cfg.user;
         Group = cfg.group;
-        ExecStartPre = "${lib.getExe cfg.package} ${lib.escapeShellArgs checkConfigArgs}";
-        ExecStart = "${lib.getExe cfg.package} ${lib.escapeShellArgs daemonArgs}";
+        ExecStartPre = utils.escapeSystemdExecArgs ([ (lib.getExe cfg.package) ] ++ checkConfigArgs);
+        ExecStart = utils.escapeSystemdExecArgs ([ (lib.getExe cfg.package) ] ++ daemonArgs);
         EnvironmentFile = lib.mkIf (cfg.environmentFiles != [ ]) (map toString cfg.environmentFiles);
         StateDirectory = lib.mkIf (dataDirStr == "/var/lib/ace-lab") "ace-lab";
         StateDirectoryMode = "0700";

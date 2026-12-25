@@ -1376,6 +1376,7 @@ func runEnginePreTurnCommand(ctx context.Context, engineID string, spec config.E
 	outBuf := &Ring64K{}
 	cmd.Stdout = outBuf
 	cmd.Stderr = outBuf
+	cmd.WaitDelay = 500 * time.Millisecond
 
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("acp: pre_turn_command for engine %q start failed: %w", engineID, err)
@@ -1430,8 +1431,15 @@ func killProcessGroup(pgid int, waitCh <-chan error) {
 			// Best-effort reap wait below.
 		}
 		if !reaped {
-			if werr := <-waitCh; werr != nil {
-				// Expected non-zero/signaled exit after SIGKILL.
+			waitDeadline := time.NewTimer(2 * time.Second)
+			defer waitDeadline.Stop()
+			select {
+			case werr := <-waitCh:
+				if werr != nil {
+					// Expected non-zero/signaled exit after SIGKILL.
+				}
+			case <-waitDeadline.C:
+				return
 			}
 		}
 		reapDeadline := time.NewTimer(250 * time.Millisecond)

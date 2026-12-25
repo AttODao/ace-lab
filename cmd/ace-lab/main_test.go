@@ -1578,12 +1578,13 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		}
 		var kept []string
 		for _, line := range strings.Split(string(raw), "\n") {
-			if strings.HasPrefix(strings.TrimSpace(line), "knowledge_dir") {
+			trim := strings.TrimSpace(line)
+			if strings.HasPrefix(trim, "knowledge_dir") || strings.HasPrefix(trim, "vendor_skills_dir") {
 				continue
 			}
 			kept = append(kept, line)
 		}
-		updated := "knowledge_dir = \"" + kdir + "\"\n" + strings.Join(kept, "\n")
+		updated := "knowledge_dir = \"" + kdir + "\"\nvendor_skills_dir = \"" + filepath.Join(kdir, "vendor-skills") + "\"\n" + strings.Join(kept, "\n")
 		if werr := os.WriteFile(cfgFile, []byte(updated), 0o600); werr != nil {
 			t.Fatalf("write %s: %v", cfgFile, werr)
 		}

@@ -56,7 +56,8 @@ var bannedPartIITokens = []string{
 	"erumaru",
 	"headscale",
 	"strata",
-	"plamo-bridge",
+	"plamo",
+	"forgejo-ops",
 	"pale-flint",
 	"hypermonitor",
 	"/var/lib/hermes",
@@ -406,7 +407,19 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		t.Fatal("app.css missing :focus-visible rule with 'outline: 1.5px solid var(--ef-aqua)'")
 	}
 
-	// 6. Zero Part II leakage across embedded assets.
+	// 6. Zero Part II leakage across embedded assets (plus self-tests for plamo & forgejo-ops).
+	for _, probe := range []string{"plamo", "forgejo-ops"} {
+		matched := false
+		for _, tok := range bannedPartIITokens {
+			if strings.Contains(probe, tok) {
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			t.Fatalf("bannedPartIITokens self-test failed to flag %q", probe)
+		}
+	}
 	for name, content := range map[string]string{
 		"index.html": indexHTML,
 		"app.css":    appCSS,

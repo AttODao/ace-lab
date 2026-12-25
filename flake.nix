@@ -106,8 +106,10 @@
             chmod 0700 "$XDG_RUNTIME_DIR"
 
             ${aceLab}/bin/ace-lab check-config --config-dir ${self}/examples
+            checked_profiles=0
             for p in ${self}/profiles/*; do
               if [ -d "$p" ]; then
+                checked_profiles=$((checked_profiles + 1))
                 ${aceLab}/bin/ace-lab check-config --config-dir "$p" --base-models-dir ${self}/examples/models
                 if [ -d "$p/ext-plugins" ]; then
                   ${aceLab}/bin/ace-lab check-config --config-dir "$p" --base-models-dir ${self}/examples/models --plugin-dir "$p/ext-plugins"
@@ -119,6 +121,10 @@
                 fi
               fi
             done
+            if [ "$checked_profiles" -lt 1 ]; then
+              echo "ERROR: expected at least 1 profile directory under ${self}/profiles/*" >&2
+              exit 1
+            fi
 
             fail_fixture() {
               local label="$1"
@@ -184,8 +190,17 @@
               export HOME="$(mktemp -d)" GOCACHE="$(mktemp -d)"
               export GOFLAGS="''${GOFLAGS//-trimpath/}"
               export GOROOT="$(go env GOROOT)"
-              ! readelf -l ${aceLab}/bin/ace-lab | grep -q 'INTERP'
-              ! readelf -d ${aceLab}/bin/ace-lab 2>/dev/null | grep -q 'NEEDED'
+              test -x ${aceLab}/bin/ace-lab
+              elf_prog="$(readelf -l ${aceLab}/bin/ace-lab)"
+              if printf '%s\n' "$elf_prog" | grep -q 'INTERP'; then
+                echo "ERROR: ${aceLab}/bin/ace-lab contains ELF INTERP (dynamically linked)" >&2
+                exit 1
+              fi
+              elf_dyn="$(readelf -d ${aceLab}/bin/ace-lab)"
+              if printf '%s\n' "$elf_dyn" | grep -q 'NEEDED'; then
+                echo "ERROR: ${aceLab}/bin/ace-lab contains dynamic NEEDED entries" >&2
+                exit 1
+              fi
               test ! -e ${aceLab}/bin/ace-fake-acp
               test -L ${aceLab}/bin/ace-ctl && test -L ${aceLab}/bin/ace-migrate
               node --check internal/web/static/app.js

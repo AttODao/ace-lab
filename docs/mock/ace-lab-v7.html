@@ -88,11 +88,11 @@
     display: flex; flex-direction: column; transition: width .2s ease, height .2s ease;
   }
   #stage.desktop { width: 1300px; height: 790px; }
-  #stage.attopad { width: 1080px; height: 700px; border-radius: 18px; }
+  #stage.tablet  { width: 1080px; height: 700px; border-radius: 18px; }
   #stage.web     { width: 1300px; height: 770px; }
   #stage.phone   { width: 412px;  height: 830px; border-radius: 28px; }
 
-  /* Calm Single Top Bar (Desktop / attopad / Web — zero telemetry clutter in healthy state) */
+  /* Calm Single Top Bar (Desktop / Tablet / Web — zero telemetry clutter in healthy state) */
   .app-top {
     min-height: 38px;
     background: var(--ef-bg-dim);
@@ -103,7 +103,7 @@
     flex-shrink: 0;
   }
   #stage.desktop .app-top { padding-right: 48px; }
-  #stage.attopad .app-top { min-height: 48px; height: auto; }
+  #stage.tablet .app-top { min-height: 48px; height: auto; }
   #stage.phone .app-top { display: none; }
   .top-group { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
   .status-pill-btn {
@@ -374,10 +374,10 @@
   .split-pop.open { display: flex; }
 
   /* Balanced Touch Sizing (Primary 40-42px; Compact Phone inline 30-32px + 6px gap) */
-  #stage.attopad :is(.btn.primary, .proj-switch-btn, .rail-btn, .status-pill-btn, .search-in, .proj-select, .handoff-free > input, .modal-box .list-row, .sess-row) {
+  #stage.tablet :is(.btn.primary, .proj-switch-btn, .rail-btn, .status-pill-btn, .search-in, .proj-select, .handoff-free > input, .modal-box .list-row, .sess-row) {
     min-height: 42px; min-width: 42px;
   }
-  #stage.attopad :is(.btn, .mode-btn, .ev-tab, .code-diff-drawer summary, .probe-details summary, input[type="range"]) {
+  #stage.tablet :is(.btn, .mode-btn, .ev-tab, .code-diff-drawer summary, .probe-details summary, input[type="range"]) {
     min-height: 36px; min-width: 36px;
   }
   #stage.phone :is(.modal-box .list-row, .sess-row) { min-height: 40px; }
@@ -534,7 +534,7 @@
   <div class="ctrl-group">
     <span class="ctrl-label">DEVICE</span>
     <button class="ctrl-btn active" onclick="setClient('desktop', this)">Desktop</button>
-    <button class="ctrl-btn" onclick="setClient('attopad', this)">attopad</button>
+    <button class="ctrl-btn" onclick="setClient('tablet', this)">Tablet</button>
     <button class="ctrl-btn" onclick="setClient('web', this)">Webapp</button>
     <button class="ctrl-btn" onclick="setClient('phone', this)">Phone 412px</button>
   </div>
@@ -572,7 +572,7 @@
         <button class="status-pill-btn" onclick="openModal('workers')" aria-label="Active Workers and System Status">
           <i class="sdot aqua"></i>2/3 ▾
         </button>
-        <span id="top-offload-badge"><i class="sdot orange"></i> attodesk 42m</span>
+        <span id="top-offload-badge"><i class="sdot orange"></i> build-host 42m</span>
       </div>
       <div class="top-group" id="top-warn-group"></div>
     </div>
@@ -602,24 +602,24 @@
             <select class="proj-select" aria-label="Filter by project" onchange="filterProject(this.value)">
               <option value="ALL">Project: ALL (MRU順 · Alt+1..6)</option>
               <option value="GN">[GN] General (プロジェクト無所属)</option>
-              <option value="AL">[AL] ace-lab / hermes-ops</option>
-              <option value="PF">[PF] pale-flint</option>
-              <option value="AP">[AP] attopad</option>
+              <option value="AL">[AL] ace-lab / core-ops</option>
+              <option value="PF">[PF] alpha-shell</option>
+              <option value="AP">[AP] tablet-ui</option>
               <option value="MA">[MA] math-sheet</option>
               <option value="DF">[DF] dotfiles</option>
-              <option value="HM">[HM] HyperMonitor</option>
+              <option value="HM">[HM] sys-monitor</option>
               <option value="ML">[ML] mob_life</option>
             </select>
 
             <div class="sb-sec">
               <div class="sb-head"><span>NEEDS ATTENTION</span><span style="color:var(--ef-yellow);">2</span></div>
-              <div class="sess-row attn active" tabindex="0" role="button" data-sid="s-pf" data-accent="pf" data-projs="PF,AP,DF" onclick="selectSession('s-pf','PF','pale-flint',['AP','DF'],'充電上限UI＋カーネルsysfs連携')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">
-                <div class="sess-proj-line"><span class="mono m-pf">PF</span><b>pale-flint</b><span style="color:var(--ef-fg-mute);">+2</span></div>
+              <div class="sess-row attn active" tabindex="0" role="button" data-sid="s-pf" data-accent="pf" data-projs="PF,AP,DF" onclick="selectSession('s-pf','PF','alpha-shell',['AP','DF'],'充電上限UI＋カーネルsysfs連携')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">
+                <div class="sess-proj-line"><span class="mono m-pf">PF</span><b>alpha-shell</b><span style="color:var(--ef-fg-mute);">+2</span></div>
                 <div class="sess-title">充電上限UI＋カーネルsysfs連携</div>
                 <div class="sess-sub" style="color:var(--ef-yellow);">⚡ handoff waiting</div>
               </div>
-              <div class="sess-row attn" tabindex="0" role="button" data-sid="s-hm" data-accent="hm" data-projs="HM" onclick="selectSession('s-hm','HM','HyperMonitor',[],'412px 通知カード余白と再接続修正')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">
-                <div class="sess-proj-line"><span class="mono m-hm">HM</span><b>HyperMonitor</b></div>
+              <div class="sess-row attn" tabindex="0" role="button" data-sid="s-hm" data-accent="hm" data-projs="HM" onclick="selectSession('s-hm','HM','sys-monitor',[],'412px 通知カード余白と再接続修正')" onkeydown="if(event.key==='Enter'||event.key===' '){event.preventDefault();this.click();}">
+                <div class="sess-proj-line"><span class="mono m-hm">HM</span><b>sys-monitor</b></div>
                 <div class="sess-title">412px 通知カード余白と再接続修正</div>
                 <div class="sess-sub" style="color:var(--ef-green);">✓ visual evidence ready</div>
               </div>
@@ -654,7 +654,7 @@
             <div class="chat-header">
               <div class="chat-h-left">
                 <button class="proj-switch-btn" id="hdr-proj-btn" onclick="openProjectContext()" aria-label="Switch Project or Session">
-                  <span class="mono m-pf">PF</span><b>pale-flint</b><span style="color:var(--ef-fg-mute);">+2 ▾</span>
+                  <span class="mono m-pf">PF</span><b>alpha-shell</b><span style="color:var(--ef-fg-mute);">+2 ▾</span>
                 </button>
                 <span class="chat-title" id="hdr-title">充電上限UI＋カーネルsysfs連携</span>
               </div>
@@ -685,7 +685,7 @@
                 </div>
 
                 <div class="turn-user">
-                  attopad の充電上限スライダを修正して、実機描画チェックと自動マージまで終わらせて。
+                  tablet の充電上限スライダを修正して、実機描画チェックと自動マージまで終わらせて。
                 </div>
 
                 <div class="turn-ai">
@@ -719,7 +719,7 @@
                   <!-- Waiting Exec Elapsed Banner (pure calm status; no duplicate Flow button) -->
                   <div class="waiting-banner">
                     <i class="sdot orange"></i>
-                    <span><b>attodesk</b> offload 実行中（経過 01:42 · 0 ACP 占有）</span>
+                    <span><b>build-host</b> offload 実行中（経過 01:42 · 0 ACP 占有）</span>
                   </div>
                 </div>
               </div>
@@ -818,7 +818,7 @@
               <div>
                 <div class="sb-head" style="padding-left:0;"><span>SCHEDULED JOBS &amp; INCIDENTS</span><span>16 jobs · 0 ACP idle</span></div>
                 <div class="list-row">
-                  <div class="row-main"><div class="row-title">morning-brief-{ai,tech,articles,nhk,games}</div><div class="row-sub">07:15 · fast role (no plamo) · archived directly</div></div>
+                  <div class="row-main"><div class="row-title">morning-brief-{ai,tech,articles,nhk,games}</div><div class="row-sub">07:15 · fast role (direct) · archived directly</div></div>
                   <button class="btn" onclick="showToast('morning-brief 手動再実行をキュー投入')">▶ Run</button>
                 </div>
                 <div class="list-row">
@@ -826,7 +826,7 @@
                   <button class="btn" onclick="showToast('nix-updates テスト起動')">▶ Run</button>
                 </div>
                 <div class="list-row">
-                  <div class="row-main"><div class="row-title">host-report-problems (incident fingerprint)</div><div class="row-sub">0 unresolved · 4h cooldown · HyperMonitor synced</div></div>
+                  <div class="row-main"><div class="row-title">host-report-problems (incident fingerprint)</div><div class="row-sub">0 unresolved · 4h cooldown · sys-monitor synced</div></div>
                   <button class="btn" onclick="showToast('ヘルスチェック実行中')">▶ Run</button>
                 </div>
               </div>
@@ -834,16 +834,16 @@
               <div>
                 <div class="sb-head" style="padding-left:0;"><span>KNOWLEDGE HYGIENE · .ace/facts.md (7d Undo)</span></div>
                 <div class="list-row">
-                  <div class="row-main"><div class="row-title">attopad sysfs battery charge_control_limit path verified</div><div class="row-sub">auto-commit 2h ago · L14</div></div>
+                  <div class="row-main"><div class="row-title">tablet sysfs battery charge_control_limit path verified</div><div class="row-sub">auto-commit 2h ago · L14</div></div>
                   <button class="btn soft-warn" onclick="showToast('git revert により .ace/facts.md 追記を取消しました')">↺ Undo</button>
                 </div>
               </div>
 
               <div>
                 <div class="sb-head" style="padding-left:0;"><span>ACTIVE ENGINE &amp; MODEL PROFILES (Layer A / B)</span></div>
-                <div class="list-row"><div class="row-main"><div class="row-title">attos-gemini-4 · agy-acp (Layer A + B)</div><div class="row-sub">acp_native · fork:ON · steer:ON · handoff:65% · prune:6T</div></div></div>
-                <div class="list-row"><div class="row-main"><div class="row-title">attos-deepseek · opencode-acp</div><div class="row-sub">fuzzy_4stage · steer:OFF (Queue) · handoff:70% · prune:5T · 2-err</div></div></div>
-                <div class="list-row"><div class="row-main"><div class="row-title">attos-strata-local · strata + plamo-bridge</div><div class="row-sub">hashline (50L) · minimal (40L) · handoff:55% · prune:2T</div></div></div>
+                <div class="list-row"><div class="row-main"><div class="row-title">gemini-4 · agy-acp (Layer A + B)</div><div class="row-sub">acp_native · fork:ON · steer:ON · handoff:65% · prune:6T</div></div></div>
+                <div class="list-row"><div class="row-main"><div class="row-title">deepseek · opencode-acp</div><div class="row-sub">fuzzy_4stage · steer:OFF (Queue) · handoff:70% · prune:5T · 2-err</div></div></div>
+                <div class="list-row"><div class="row-main"><div class="row-title">local-small · local-acp + bridge</div><div class="row-sub">hashline (50L) · minimal (40L) · handoff:55% · prune:2T</div></div></div>
               </div>
             </div>
           </div>
@@ -875,32 +875,32 @@ const MODELS = [
   { id:'neon-xhigh',  label:'neon-xhigh',   role:'reviewer',    engine:'agy-acp',      steer:true,  params:'handoff: 75% · prune: 6T · VLM audit ON' },
   { id:'carbon-high', label:'carbon-high',  role:'architect',   engine:'agy-acp',      steer:true,  params:'handoff: 65% · prune: 6T · deep spec' },
   { id:'deepseek',    label:'deepseek-v4',  role:'alt',         engine:'opencode-acp', steer:false, params:'handoff: 70% · prune: 5T · fuzzy_4stage · 2-err' },
-  { id:'strata',      label:'strata+PLaMo', role:'local',       engine:'opencode-acp', steer:false, params:'handoff: 55% · prune: 2T · hashline · PLaMo ON' }
+  { id:'local-small', label:'local-small',  role:'local',       engine:'opencode-acp', steer:false, params:'handoff: 55% · prune: 2T · hashline · local ON' }
 ];
 
 const HANDOFFS = {
   rebuild: {
     id: 'ho_rebuild_88',
-    title: '⚡ HUMAN HANDOFF · Hermes ゲスト再構築',
-    reason: 'dotfiles PR #88 はマージ済み・attopad 適用完了。hermes ゲストのみ手動適用が必要です。',
-    cmd: 'ssh -t attofort.attodao.cc "sudo guest hermes rebuild"',
+    title: '⚡ HUMAN HANDOFF · Worker ゲスト再構築',
+    reason: 'dotfiles PR #88 はマージ済み・tablet 適用完了。worker ゲストのみ手動適用が必要です。',
+    cmd: 'ssh -t node-01.example.invalid "sudo guest worker rebuild"',
     warn: '⚠ 特権/変更',
-    probeCmd: 'ssh attofort.attodao.cc "systemctl is-active ace-labd"',
+    probeCmd: 'ssh node-01.example.invalid "systemctl is-active ace-labd"',
     buttons: [
-      { label:'rebuild 完了', cls:'primary', mode:'send', probe:true, reply:'hermes ゲストの rebuild が完了しました。疎通確認を進めて。' },
+      { label:'rebuild 完了', cls:'primary', mode:'send', probe:true, reply:'worker ゲストの rebuild が完了しました。疎通確認を進めて。' },
       { label:'失敗（ログ貼付）', cls:'soft-red', mode:'prefill_input', probe:false, reply:'rebuild でエラーが出ました。ログ：\n' },
       { label:'あとで適用', cls:'', mode:'send', probe:false, reply:'ゲスト適用は後で行うので一旦完了扱いにして。' }
     ]
   },
   usb: {
     id: 'ho_usb_89',
-    title: '⚡ HUMAN HANDOFF · attopad 実機 USB 接続',
-    reason: 'カーネル sysfs パッチの実機スモークを行うため attopad を USB 接続してください。',
-    cmd: 'ssh attodesk "adb devices && fastboot devices"',
+    title: '⚡ HUMAN HANDOFF · tablet 実機 USB 接続',
+    reason: 'カーネル sysfs パッチの実機スモークを行うため tablet を USB 接続してください。',
+    cmd: 'ssh build-host "adb devices && fastboot devices"',
     warn: '実機操作',
-    probeCmd: 'ssh attodesk "adb shell cat /sys/class/power_supply/battery/charge_control_limit"',
+    probeCmd: 'ssh build-host "adb shell cat /sys/class/power_supply/battery/charge_control_limit"',
     buttons: [
-      { label:'USB 接続した', cls:'primary', mode:'send', probe:true, reply:'attopad を通常起動で USB 接続しました。' },
+      { label:'USB 接続した', cls:'primary', mode:'send', probe:true, reply:'tablet を通常起動で USB 接続しました。' },
       { label:'fastboot 接続', cls:'soft-aqua', mode:'send', probe:true, reply:'fastboot モードで接続しました。' },
       { label:'認識しない', cls:'soft-warn', mode:'prefill_input', probe:false, reply:'USB 認識しません。状況：' }
     ]
@@ -909,7 +909,7 @@ const HANDOFFS = {
     id: 'ho_auth_90',
     title: '⚡ HUMAN HANDOFF · Bot Screen 2FA 認証',
     reason: '対象サイトが 2FA を要求しました。Bot Screen 上で認証を完了してください。',
-    cmd: 'https://bot-screen.attodao.cc/vnc',
+    cmd: 'https://bot-screen.example.invalid/vnc',
     warn: '対話認証',
     probeCmd: 'ace-ops-mcp check-session-logged-in',
     buttons: [
@@ -922,7 +922,7 @@ const HANDOFFS = {
 const NODES = {
   spec:   { st:'DONE',   kind:'agent', proj:'PF', title:'Charge Limit Spec',    log:'Agreed 1-subsystem scope.\nSaved specs/charge-limit.md.' },
   impl:   { st:'DONE',   kind:'agent', proj:'PF', title:'QML + sysfs Edit',     log:'Edited QuickSettings.qml (+18/-4)\nACP worker released immediately.' },
-  exec:   { st:'EXEC',   kind:'exec',  proj:'AP', title:'offload + Visual Gate',log:'attodesk lock:heavy acquired\nnix flake check PASS (42s)\nseatless sway 1600x1068 OK' },
+  exec:   { st:'EXEC',   kind:'exec',  proj:'AP', title:'offload + Visual Gate',log:'build-host lock:heavy acquired\nnix flake check PASS (42s)\nseatless sway 1280x800 OK' },
   review: { st:'REVIEW', kind:'agent', proj:'PF', title:'neon-xhigh + VLM',     log:'Clean ctx Stage 1 PASS\nStage 2 edge-case audit running...' },
   ship:   { st:'QUEUED', kind:'exec',  proj:'DF', title:'Auto-Ship & Probe',    log:'Waiting on neon-xhigh PASS.\nAuto-rollback ref: gen #411.' },
   fail:   { st:'FAILED', kind:'agent', proj:'ML', title:'40-Form Visual Sweep', log:'[ERR] frog 1st-person camera clipping\nrepro blob: sha256:41bc...9e' }
@@ -934,7 +934,7 @@ let flowHasFailure = false;
 let quotaLow = false;
 let currentModel = MODELS[0];
 let currentSessionId = 's-pf';
-let currentProj = { mono:'PF', name:'pale-flint', cls:'m-pf' };
+let currentProj = { mono:'PF', name:'alpha-shell', cls:'m-pf' };
 let chatMode = 'act';
 let unattended = false;
 let evMode = 'before_after';
@@ -1472,7 +1472,7 @@ function openModal(kind) {
       <div class="probe-preview" style="display:flex;flex-wrap:wrap;gap:10px;align-items:center;justify-content:space-between;">
         <span>KV <b style="color:var(--ef-green);">88%</b></span>
         <span>Quota ${quotaLow ? '18%' : '100%'} <span class="quota-mini"><span class="quota-fill" style="width:${quotaLow?18:100}%;${quotaLow?'background:var(--ef-yellow);':''}"></span><span class="quota-5pct"></span></span></span>
-        <span><i class="sdot orange"></i> attodesk 42m (0 ACP)</span>
+        <span><i class="sdot orange"></i> build-host 42m (0 ACP)</span>
       </div>
       <div class="list-row"><div class="row-main"><div class="row-title">[PF] 充電上限UI＋sysfs</div><div class="row-sub">agy-acp · neon-xhigh review</div></div><button class="btn soft-red" onclick="showToast('PF のみ停止');closeModal()">■ Stop PF</button></div>
       <div class="list-row"><div class="row-main"><div class="row-title">[ML] カエル1人称カメラ</div><div class="row-sub">agy-acp · neon-high</div></div><button class="btn soft-red" onclick="showToast('ML のみ停止');closeModal()">■ Stop ML</button></div>
@@ -1485,7 +1485,7 @@ function openModal(kind) {
   } else if (kind === 'project-link') {
     box.innerHTML = `<div class="modal-title"><span>プロジェクト / Worktree 設定</span><button class="btn" aria-label="Close modal" onclick="closeModal()">✕</button></div>
       <div class="row-sub">主プロジェクト: <b>${currentProj.mono} ${currentProj.name}</b> · Worktree: <code>.worktrees/charge-limit</code></div>
-      <div class="list-row"><div class="row-main"><div class="row-title">横断リンク中プロジェクト</div><div class="row-sub">[AP] attopad · [DF] dotfiles</div></div><button class="btn" onclick="showToast('リンク設定を保存しました');closeModal()">変更</button></div>`;
+      <div class="list-row"><div class="row-main"><div class="row-title">横断リンク中プロジェクト</div><div class="row-sub">[AP] tablet-ui · [DF] dotfiles</div></div><button class="btn" onclick="showToast('リンク設定を保存しました');closeModal()">変更</button></div>`;
   } else if (kind === 'rewind') {
     box.innerHTML = `<div class="modal-title"><span>↺ Rewind チェックポイント確認</span><button class="btn" aria-label="Close modal" onclick="closeModal()">✕</button></div>
       <div class="row-sub">対象: Turn #14 (<code>git write-tree</code>)。Restore Both は新 ACP セッション起動＋履歴再注入になります。</div>

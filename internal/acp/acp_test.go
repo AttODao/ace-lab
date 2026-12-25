@@ -2773,12 +2773,16 @@ func TestEnginePreTurnCommandFailClosedAndPGIDCleanup(t *testing.T) {
 		t.Fatalf("S9 violation: worker spawned despite PreTurnCommand timeout (newCount=%d vs %d, pid=%d)",
 			mgr.SessionNewCount(), newBeforeTimeout, mgr.WorkerPID(timeoutSID))
 	}
-	if pidBytes, perr := os.ReadFile(pidFile); perr == nil {
-		pidStr := strings.TrimSpace(string(pidBytes))
-		if gpid, cerr := strconv.Atoi(pidStr); cerr == nil && gpid > 0 {
-			if kerr := syscall.Kill(gpid, 0); !errors.Is(kerr, syscall.ESRCH) {
-				t.Fatalf("orphan grandchild PID %d survived PreTurnCommand PGID kill (kill(0)=%v)", gpid, kerr)
-			}
-		}
+	pidBytes, perr := os.ReadFile(pidFile)
+	if perr != nil {
+		t.Fatalf("read grandchild pidFile %s: %v", pidFile, perr)
+	}
+	pidStr := strings.TrimSpace(string(pidBytes))
+	gpid, cerr := strconv.Atoi(pidStr)
+	if cerr != nil || gpid <= 0 {
+		t.Fatalf("parse grandchild PID %q: pid=%d err=%v", pidStr, gpid, cerr)
+	}
+	if kerr := syscall.Kill(gpid, 0); !errors.Is(kerr, syscall.ESRCH) {
+		t.Fatalf("orphan grandchild PID %d survived PreTurnCommand PGID kill (kill(0)=%v)", gpid, kerr)
 	}
 }

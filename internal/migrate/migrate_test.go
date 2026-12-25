@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -178,13 +179,14 @@ func seedRealisticLegacyDBs(t *testing.T, dir string, walState bool) (statePath,
 	)
 
 	// Edge case: ws_orphan_reap with content=NULL, tool_calls!="" substantive assistant turn -> MUST be preserved.
+	// Bind real math.NaN() and math.Inf(-1) onto kept session & message to verify archive sanitization.
 	execSQLOrFatal(t, stateDB,
 		`INSERT INTO sessions(id, source, model, title, started_at, ended_at, last_activity_at, message_count, end_reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		"s-orphan-with-work", "kanban", "demo-model-3", "Interrupted after tool call", nil, nil, nil, 2, "ws_orphan_reap",
+		"s-orphan-with-work", "kanban", "demo-model-3", "Interrupted after tool call", math.NaN(), math.Inf(-1), nil, 2, "ws_orphan_reap",
 	)
 	execSQLOrFatal(t, stateDB,
 		`INSERT INTO messages(id, session_id, role, content, tool_calls, tool_call_id, timestamp, display_metadata, active, compacted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		401, "s-orphan-with-work", "user", "start work", nil, nil, 1700000901.0, nil, 1, 0,
+		401, "s-orphan-with-work", "user", "start work", nil, nil, math.NaN(), nil, 1, 0,
 	)
 	execSQLOrFatal(t, stateDB,
 		`INSERT INTO messages(id, session_id, role, content, tool_calls, tool_call_id, timestamp, display_metadata, active, compacted) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -284,11 +286,18 @@ func seedRealisticLegacyDBs(t *testing.T, dir string, walState bool) (statePath,
 			task_id TEXT,
 			payload BLOB
 		);
-		INSERT INTO tasks VALUES ('task-1', 'Fix slider', 'Details here', NULL, 'worker', 'done', 1700002000, 9e999);
 		INSERT INTO tasks VALUES ('task-empty', '   ', '', '', 'worker', 'pending', 1700002001, 0.0);
 		INSERT INTO task_runs VALUES ('tr-1', 'task-1', 'ok');
 		INSERT INTO task_comments VALUES ('tc-1', 'task-1', 'owner', 'verified');
 	`)
+	execSQLOrFatal(t, kanbanDB,
+		`INSERT INTO tasks(id, title, body, description, assignee, status, created_at, score) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"task-1", "Fix slider", "Details here", nil, "worker", "done", 1700002000, math.NaN(),
+	)
+	execSQLOrFatal(t, kanbanDB,
+		`INSERT INTO tasks(id, title, body, description, assignee, status, created_at, score) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+		"task-desc-only", "   ", "", "Recovered from description only", "worker", "open", 1700002002, math.Inf(-1),
+	)
 	execSQLOrFatal(t, kanbanDB,
 		`INSERT INTO task_attachments(id, task_id, payload) VALUES (?, ?, ?)`,
 		"ta-bin-1", "task-1", []byte{0xff, 0xfe, 0x00, 0x80, 0x42},
@@ -332,11 +341,11 @@ func TestMigrateImportHermesRealSchema3TierRescueNonDestructiveKanbanAnd5FieldJS
 	if report.RescuedTier1 != 1 || report.RescuedTier2 != 1 || report.RescuedTier3 != 2 {
 		t.Fatalf("unexpected rescue counts: %+v", report)
 	}
-	if report.FlowRunsArchived != 1 || report.FlowNodesArchived != 2 || report.FlowEdgesArchived < 1 || report.FlowEventsArchived != 1 {
+	if report.FlowRunsArchived != 1 || report.FlowNodesArchived != 2 || report.FlowEdgesArchived != 1 || report.FlowEventsArchived != 1 {
 		t.Fatalf("unexpected flow archive counts: %+v", report)
 	}
-	if report.KanbanTasksArchived != 1 {
-		t.Fatalf("expected 1 non-empty kanban task archived, got %d", report.KanbanTasksArchived)
+	if report.KanbanTasksArchived != 2 {
+		t.Fatalf("expected 2 non-empty kanban tasks archived, got %d", report.KanbanTasksArchived)
 	}
 
 	info, err := os.Stat(report.ArchiveDBPath)
@@ -452,11 +461,35 @@ func TestMigrateImportHermesRealSchema3TierRescueNonDestructiveKanbanAnd5FieldJS
 		t.Fatalf("attachments_json missing base64 binary BLOB %q: %s", wantB64, attachmentsJSON)
 	}
 	var orphanUpdatedAt int64
-	if qerr := arch.QueryRow(`SELECT updated_at FROM archived_sessions WHERE id = 's-orphan-with-work';`).Scan(&orphanUpdatedAt); qerr != nil {
-		t.Fatalf("query s-orphan-with-work updated_at: %v", qerr)
+	var orphanStarted, orphanEnded sql.NullFloat64
+	if qerr := arch.QueryRow(`SELECT started_at, ended_at, updated_at FROM archived_sessions WHERE id = 's-orphan-with-work';`).Scan(&orphanStarted, &orphanEnded, &orphanUpdatedAt); qerr != nil {
+		t.Fatalf("query s-orphan-with-work: %v", qerr)
+	}
+	if orphanStarted.Valid || orphanEnded.Valid {
+		t.Fatalf("expected NaN/Inf started_at/ended_at sanitized to NULL, got started=%+v ended=%+v", orphanStarted, orphanEnded)
 	}
 	if orphanUpdatedAt != 1700000902 {
 		t.Fatalf("s-orphan-with-work updated_at = %d, want 1700000902 (max message timestamp fallback)", orphanUpdatedAt)
+	}
+	var msg401TS float64
+	if qerr := arch.QueryRow(`SELECT timestamp FROM archived_messages WHERE id = 401;`).Scan(&msg401TS); qerr != nil {
+		t.Fatalf("query msg 401 timestamp: %v", qerr)
+	}
+	if msg401TS != 0.0 {
+		t.Fatalf("msg 401 NaN timestamp = %v, want 0.0", msg401TS)
+	}
+	var task1Raw, descOnlyRaw string
+	if qerr := arch.QueryRow(`SELECT raw_json FROM archived_kanban_tasks WHERE id = 'task-1';`).Scan(&task1Raw); qerr != nil {
+		t.Fatalf("query task-1 raw_json: %v", qerr)
+	}
+	if !strings.Contains(task1Raw, `"score":null`) {
+		t.Fatalf("task-1 NaN score not sanitized to null: %s", task1Raw)
+	}
+	if qerr := arch.QueryRow(`SELECT raw_json FROM archived_kanban_tasks WHERE id = 'task-desc-only';`).Scan(&descOnlyRaw); qerr != nil {
+		t.Fatalf("query task-desc-only raw_json: %v", qerr)
+	}
+	if !strings.Contains(descOnlyRaw, `"Recovered from description only"`) || !strings.Contains(descOnlyRaw, `"score":null`) {
+		t.Fatalf("task-desc-only not preserved/sanitized as expected: %s", descOnlyRaw)
 	}
 
 	// Verify FTS5 trigram match succeeds on Tier 2 rescued Japanese text.
@@ -651,7 +684,7 @@ func TestMigrateImportHermesReadOnly0555SourceDirIdempotent2xRerunAndArchiveIsol
 		"archived_flow_nodes":   2,
 		"archived_flow_edges":   1,
 		"archived_flow_events":  1,
-		"archived_kanban_tasks": 1,
+		"archived_kanban_tasks": 2,
 	}
 	for tbl, want := range wantCounts {
 		var got int
@@ -848,9 +881,14 @@ func TestMigrateImportHermesUncheckpointedWALIn0555And0755WithoutMutation(t *tes
 	preHashDB := sha256File(t, roState)
 	preHashWAL := sha256File(t, roWAL)
 
+	linkState := filepath.Join(tmp, "link-state.db")
+	if err := os.Symlink(roState, linkState); err != nil {
+		t.Fatalf("symlink link-state.db: %v", err)
+	}
+
 	outDir := filepath.Join(tmp, "out-wal-0555")
 	rep, err := migrate.ImportHermes(context.Background(), migrate.ImportOptions{
-		StateDBPath: roState,
+		StateDBPath: linkState,
 		OutDataDir:  outDir,
 	})
 	if err != nil {

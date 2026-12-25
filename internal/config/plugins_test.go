@@ -125,10 +125,12 @@ description = "Second lexicographically"
 
 [server_override]
 compat_status_listen = "127.0.0.1:9199"
+forgejo_webhook_secret_file = "${PLUGIN_DIR}/secrets/forgejo.hmac"
 
 [[notifications.webhooks]]
 name = "beta-hook"
 url = "http://127.0.0.1:9200/hook"
+hmac_secret_file = "${PLUGIN_DIR}/secrets/webhook.hmac"
 `)
 
 	writeFileStrict(t, filepath.Join(relContainer, "a-plugin", "plugin.toml"), `id = "alpha-plugin"
@@ -227,7 +229,7 @@ version = "1.2.3"
 
 [execution_override]
 offload_broker_url = "http://127.0.0.1:8781"
-offload_command = "offload run"
+offload_command = "${PLUGIN_DIR}/bin/offload run"
 offload_lease_ttl_s = 90
 offload_wol_grace_s = 300
 `)
@@ -307,13 +309,29 @@ offload_wol_grace_s = 300
 		bundle.Daemon.Ship.PostShipHook[0] != filepath.Join(alphaCanon, "bin", "post.sh") {
 		t.Fatalf("ship override expansion failed: %+v", bundle.Daemon.Ship)
 	}
+	betaCanon, err := canonicalPluginDir(filepath.Join(relContainer, "b-plugin"))
+	if err != nil {
+		t.Fatalf("canonicalPluginDir(b-plugin): %v", err)
+	}
+	offloadCanon, err := canonicalPluginDir(singleDir)
+	if err != nil {
+		t.Fatalf("canonicalPluginDir(ext-offload): %v", err)
+	}
 	if bundle.Daemon.CompatStatusListen != "127.0.0.1:9199" {
 		t.Fatalf("server_override.compat_status_listen = %q", bundle.Daemon.CompatStatusListen)
+	}
+	if bundle.Daemon.ForgejoWebhookSecretFile != filepath.Join(betaCanon, "secrets", "forgejo.hmac") {
+		t.Fatalf("server_override.forgejo_webhook_secret_file = %q, want %q", bundle.Daemon.ForgejoWebhookSecretFile, filepath.Join(betaCanon, "secrets", "forgejo.hmac"))
 	}
 	if len(bundle.Daemon.Notifications.Webhooks) != 1 || bundle.Daemon.Notifications.Webhooks[0].TimeoutS != 10 || !bundle.Daemon.Notifications.Webhooks[0].UpsertCapable {
 		t.Fatalf("webhook defaults failed: %+v", bundle.Daemon.Notifications.Webhooks)
 	}
-	if bundle.Daemon.Execution.OffloadBrokerURL != "http://127.0.0.1:8781" || bundle.Daemon.Execution.OffloadLeaseTTLSec != 90 || bundle.Daemon.Execution.OffloadWoLGraceSec != 300 {
+	if bundle.Daemon.Notifications.Webhooks[0].HMACSecretFile != filepath.Join(betaCanon, "secrets", "webhook.hmac") {
+		t.Fatalf("webhook hmac_secret_file = %q, want %q", bundle.Daemon.Notifications.Webhooks[0].HMACSecretFile, filepath.Join(betaCanon, "secrets", "webhook.hmac"))
+	}
+	if bundle.Daemon.Execution.OffloadBrokerURL != "http://127.0.0.1:8781" ||
+		bundle.Daemon.Execution.OffloadCommand != filepath.Join(offloadCanon, "bin", "offload")+" run" ||
+		bundle.Daemon.Execution.OffloadLeaseTTLSec != 90 || bundle.Daemon.Execution.OffloadWoLGraceSec != 300 {
 		t.Fatalf("execution_override failed: %+v", bundle.Daemon.Execution)
 	}
 }
@@ -479,6 +497,49 @@ func TestPluginConflictAndValidationRejections(t *testing.T) {
 			},
 			wantErr: ErrUnknownTOMLKeys,
 			substr:  "unknown_bogus_field",
+		},
+		{
+			name: "dangling child plugin directory symlink fails closed",
+			setup: func(t *testing.T, tmp, cfgDir string) []string {
+				container := filepath.Join(tmp, "container-dangling")
+				if err := os.MkdirAll(container, 0o700); err != nil {
+					t.Fatalf("mkdir container: %v", err)
+				}
+				writeFileStrict(t, filepath.Join(container, "good", "plugin.toml"), `id = "good-p"`)
+				if err := os.Symlink(filepath.Join(tmp, "nonexistent-target"), filepath.Join(container, "broken-link")); err != nil {
+					t.Fatalf("symlink broken-link: %v", err)
+				}
+				return []string{container}
+			},
+			wantErr: ErrInvalidConfig,
+			substr:  "dangling symlink",
+		},
+		{
+			name: "dangling plugin.toml symlink fails closed",
+			setup: func(t *testing.T, tmp, cfgDir string) []string {
+				p1 := filepath.Join(tmp, "dangling-manifest")
+				if err := os.MkdirAll(p1, 0o700); err != nil {
+					t.Fatalf("mkdir p1: %v", err)
+				}
+				if err := os.Symlink(filepath.Join(tmp, "missing-plugin.toml"), filepath.Join(p1, "plugin.toml")); err != nil {
+					t.Fatalf("symlink plugin.toml: %v", err)
+				}
+				return []string{p1}
+			},
+			wantErr: ErrInvalidConfig,
+			substr:  "dangling symlink",
+		},
+		{
+			name: "directory named plugin.toml fails closed",
+			setup: func(t *testing.T, tmp, cfgDir string) []string {
+				p1 := filepath.Join(tmp, "dir-manifest")
+				if err := os.MkdirAll(filepath.Join(p1, "plugin.toml"), 0o700); err != nil {
+					t.Fatalf("mkdir plugin.toml dir: %v", err)
+				}
+				return []string{p1}
+			},
+			wantErr: ErrInvalidConfig,
+			substr:  "is a directory",
 		},
 	}
 

@@ -315,20 +315,29 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	if newDataDir := strings.TrimSpace(*dataDirOverride); newDataDir != "" {
-		prevDataDir := bundle.Daemon.DataDir
-		prevKnowDir := bundle.Daemon.KnowledgeDir
+		cleanIfSet := func(p string) string {
+			if strings.TrimSpace(p) == "" {
+				return ""
+			}
+			return filepath.Clean(p)
+		}
+		prevDataDir := cleanIfSet(bundle.Daemon.DataDir)
+		prevKnowDir := cleanIfSet(bundle.Daemon.KnowledgeDir)
+		prevVendorDir := cleanIfSet(bundle.Daemon.VendorSkillsDir)
+		prevArchiveDB := cleanIfSet(bundle.Daemon.ArchiveDBPath)
+		newDataDir = filepath.Clean(newDataDir)
 		bundle.Daemon.DataDir = newDataDir
 		if prevKnowDir == "" || (prevDataDir != "" && prevKnowDir == filepath.Join(prevDataDir, "knowledge")) {
 			bundle.Daemon.KnowledgeDir = filepath.Join(newDataDir, "knowledge")
-			if bundle.Daemon.VendorSkillsDir == "" ||
-				(prevKnowDir != "" && bundle.Daemon.VendorSkillsDir == filepath.Join(prevKnowDir, "vendor-skills")) ||
-				(prevDataDir != "" && bundle.Daemon.VendorSkillsDir == filepath.Join(prevDataDir, "knowledge", "vendor-skills")) {
+			if prevVendorDir == "" ||
+				(prevKnowDir != "" && prevVendorDir == filepath.Join(prevKnowDir, "vendor-skills")) ||
+				(prevDataDir != "" && prevVendorDir == filepath.Join(prevDataDir, "knowledge", "vendor-skills")) {
 				bundle.Daemon.VendorSkillsDir = filepath.Join(bundle.Daemon.KnowledgeDir, "vendor-skills")
 			}
 		}
-		if bundle.Daemon.ArchiveDBPath != "" && prevDataDir != "" &&
-			bundle.Daemon.ArchiveDBPath == filepath.Join(prevDataDir, "db", filepath.Base(bundle.Daemon.ArchiveDBPath)) {
-			bundle.Daemon.ArchiveDBPath = filepath.Join(newDataDir, "db", filepath.Base(bundle.Daemon.ArchiveDBPath))
+		if prevArchiveDB != "" && prevDataDir != "" &&
+			prevArchiveDB == filepath.Join(prevDataDir, "db", filepath.Base(prevArchiveDB)) {
+			bundle.Daemon.ArchiveDBPath = filepath.Join(newDataDir, "db", filepath.Base(prevArchiveDB))
 		}
 	}
 	if newRuntimeDir := strings.TrimSpace(*runtimeDirOverride); newRuntimeDir != "" {
@@ -953,6 +962,10 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	prompt := fs.String("prompt", "", "prompt text")
 	archive := fs.Bool("archive", false, "mark created session as archived")
 	configDir := fs.String("config-dir", defaultConfigDir(), "configuration directory")
+	var baseModelsDirs stringSliceFlag
+	var pluginDirs stringSliceFlag
+	fs.Var(&baseModelsDirs, "base-models-dir", "additional base models directory (repeatable)")
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	addr := fs.String("addr", "", "optional daemon HTTP URL (otherwise direct one-shot run)")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -995,7 +1008,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 		return werr
 	}
 
-	bundle, err := config.LoadConfigBundle(*configDir)
+	bundle, err := config.LoadConfigBundleWithPlugins(*configDir, baseModelsDirs, pluginDirs)
 	if err != nil {
 		return err
 	}
@@ -1501,11 +1514,13 @@ func ctlEngineAudit(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("ctl engine-audit", flag.ContinueOnError)
 	configDir := fs.String("config-dir", defaultConfigDir(), "configuration directory")
 	var baseModelsDirs stringSliceFlag
+	var pluginDirs stringSliceFlag
 	fs.Var(&baseModelsDirs, "base-models-dir", "additional base models directory (repeatable)")
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
-	bundle, err := config.LoadConfigBundle(*configDir, baseModelsDirs...)
+	bundle, err := config.LoadConfigBundleWithPlugins(*configDir, baseModelsDirs, pluginDirs)
 	if err != nil {
 		return err
 	}

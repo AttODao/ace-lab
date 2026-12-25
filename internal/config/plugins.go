@@ -100,10 +100,11 @@ func canonicalPluginDir(dir string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("%w: resolve plugin dir %q: %v", ErrInvalidConfig, dir, err)
 	}
-	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
-		return resolved, nil
+	resolved, rerr := filepath.EvalSymlinks(abs)
+	if rerr != nil {
+		return "", fmt.Errorf("%w: eval symlinks %q: %v", ErrInvalidConfig, abs, rerr)
 	}
-	return abs, nil
+	return resolved, nil
 }
 
 func expandPluginDirStr(s, pluginDir string) string {
@@ -140,8 +141,15 @@ func expandPluginManifest(m *PluginManifest, pluginDir string) {
 	for i := range m.Middleware {
 		m.Middleware[i].Command = expandPluginDirSlice(m.Middleware[i].Command, pluginDir)
 	}
+	for i := range m.Notifications.Webhooks {
+		m.Notifications.Webhooks[i].HMACSecretFile = expandPluginDirStr(m.Notifications.Webhooks[i].HMACSecretFile, pluginDir)
+	}
 	for i := range m.ScheduledJobs {
 		m.ScheduledJobs[i].Command = expandPluginDirSlice(m.ScheduledJobs[i].Command, pluginDir)
+	}
+	if m.ExecutionOverride != nil && m.ExecutionOverride.OffloadCommand != nil {
+		expanded := expandPluginDirStr(*m.ExecutionOverride.OffloadCommand, pluginDir)
+		m.ExecutionOverride.OffloadCommand = &expanded
 	}
 	if m.ShipOverride != nil {
 		if m.ShipOverride.PRCommand != nil {
@@ -156,6 +164,10 @@ func expandPluginManifest(m *PluginManifest, pluginDir string) {
 			expanded := expandPluginDirSlice(*m.ShipOverride.PostShipHook, pluginDir)
 			m.ShipOverride.PostShipHook = &expanded
 		}
+	}
+	if m.ServerOverride != nil && m.ServerOverride.ForgejoWebhookSecretFile != nil {
+		expanded := expandPluginDirStr(*m.ServerOverride.ForgejoWebhookSecretFile, pluginDir)
+		m.ServerOverride.ForgejoWebhookSecretFile = &expanded
 	}
 }
 
@@ -175,6 +187,10 @@ func discoverPluginDirs(configDir string, cfgDirs []string, extraDirs []string) 
 		sources = append(sources, pluginSource{path: autoDir, optional: true})
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("%w: stat auto plugin dir %s: %v", ErrInvalidConfig, autoDir, err)
+	} else if _, lerr := os.Lstat(autoDir); lerr == nil {
+		return nil, fmt.Errorf("%w: auto plugin path %s is a dangling symlink", ErrInvalidConfig, autoDir)
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: lstat auto plugin dir %s: %v", ErrInvalidConfig, autoDir, lerr)
 	}
 
 	for _, p := range cfgDirs {
@@ -214,12 +230,21 @@ func discoverPluginDirs(configDir string, cfgDirs []string, extraDirs []string) 
 		}
 
 		directManifest := filepath.Join(canonSrc, "plugin.toml")
-		if minfo, merr := os.Stat(directManifest); merr == nil && !minfo.IsDir() {
+		if minfo, merr := os.Stat(directManifest); merr == nil {
+			if minfo.IsDir() {
+				return nil, fmt.Errorf("%w: plugin manifest %s is a directory", ErrInvalidConfig, directManifest)
+			}
 			if !seenPluginDirs[canonSrc] {
 				seenPluginDirs[canonSrc] = true
 				discovered = append(discovered, canonSrc)
 			}
 			continue
+		} else if !errors.Is(merr, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: stat plugin manifest %s: %v", ErrInvalidConfig, directManifest, merr)
+		} else if _, lerr := os.Lstat(directManifest); lerr == nil {
+			return nil, fmt.Errorf("%w: plugin manifest %s is a dangling symlink", ErrInvalidConfig, directManifest)
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return nil, fmt.Errorf("%w: lstat plugin manifest %s: %v", ErrInvalidConfig, directManifest, lerr)
 		}
 
 		entries, err := os.ReadDir(canonSrc)
@@ -240,12 +265,35 @@ func discoverPluginDirs(configDir string, cfgDirs []string, extraDirs []string) 
 		for _, name := range childNames {
 			childPath := filepath.Join(canonSrc, name)
 			cinfo, cerr := os.Stat(childPath)
-			if cerr != nil || !cinfo.IsDir() {
+			if cerr != nil {
+				if !errors.Is(cerr, os.ErrNotExist) {
+					return nil, fmt.Errorf("%w: stat child plugin path %s: %v", ErrInvalidConfig, childPath, cerr)
+				}
+				if _, lerr := os.Lstat(childPath); lerr == nil {
+					return nil, fmt.Errorf("%w: child plugin path %s is a dangling symlink", ErrInvalidConfig, childPath)
+				} else if !errors.Is(lerr, os.ErrNotExist) {
+					return nil, fmt.Errorf("%w: lstat child plugin path %s: %v", ErrInvalidConfig, childPath, lerr)
+				}
+				continue
+			}
+			if !cinfo.IsDir() {
 				continue
 			}
 			mpath := filepath.Join(childPath, "plugin.toml")
-			if minfo, merr := os.Stat(mpath); merr != nil || minfo.IsDir() {
+			minfo, merr := os.Stat(mpath)
+			if merr != nil {
+				if !errors.Is(merr, os.ErrNotExist) {
+					return nil, fmt.Errorf("%w: stat plugin manifest %s: %v", ErrInvalidConfig, mpath, merr)
+				}
+				if _, lerr := os.Lstat(mpath); lerr == nil {
+					return nil, fmt.Errorf("%w: plugin manifest %s is a dangling symlink", ErrInvalidConfig, mpath)
+				} else if !errors.Is(lerr, os.ErrNotExist) {
+					return nil, fmt.Errorf("%w: lstat plugin manifest %s: %v", ErrInvalidConfig, mpath, lerr)
+				}
 				continue
+			}
+			if minfo.IsDir() {
+				return nil, fmt.Errorf("%w: plugin manifest %s is a directory", ErrInvalidConfig, mpath)
 			}
 			canonChild, cerr := canonicalPluginDir(childPath)
 			if cerr != nil {

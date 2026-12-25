@@ -685,14 +685,6 @@ func ImportHermes(ctx context.Context, opts ImportOptions) (report ImportReport,
 		return unrecovered[i].MessageID < unrecovered[j].MessageID
 	})
 
-	report.SessionsArchived = len(keptSessions)
-	report.MessagesArchived = len(keptMessages)
-	report.FlowRunsArchived = len(runs)
-	report.FlowNodesArchived = len(nodes)
-	report.FlowEdgesArchived = len(edges)
-	report.FlowEventsArchived = len(flowEvents)
-	report.KanbanTasksArchived = len(kanbanTasks)
-
 	// Create output directories before staging atomic temp files.
 	if err := os.MkdirAll(absOutDataDir, 0o700); err != nil {
 		return report, fmt.Errorf("migrate: mkdir out-data-dir %s: %w", absOutDataDir, err)
@@ -718,9 +710,17 @@ func ImportHermes(ctx context.Context, opts ImportOptions) (report ImportReport,
 		}
 	}()
 
-	if err := writeArchiveDB(ctx, tmpArchive, keptSessions, keptMessages, runs, nodes, edges, flowEvents, kanbanTasks); err != nil {
+	counts, err := writeArchiveDB(ctx, tmpArchive, keptSessions, keptMessages, runs, nodes, edges, flowEvents, kanbanTasks)
+	if err != nil {
 		return report, err
 	}
+	report.SessionsArchived = counts.sessions
+	report.MessagesArchived = counts.messages
+	report.FlowRunsArchived = counts.flowRuns
+	report.FlowNodesArchived = counts.flowNodes
+	report.FlowEdgesArchived = counts.flowEdges
+	report.FlowEventsArchived = counts.flowEvents
+	report.KanbanTasksArchived = counts.kanbanTasks
 	if err := writeUnrecoveredJSONL(tmpJSONL, unrecovered); err != nil {
 		return report, err
 	}
@@ -1343,7 +1343,7 @@ func readKanbanDB(ctx context.Context, kanbanDB *sql.DB) ([]kanbanTaskRow, error
 		}
 		grouped := make(map[string][]map[string]any)
 		for _, row := range tblRows {
-			tid := anyToString(row["task_id"])
+			tid := strings.TrimSpace(anyToString(row["task_id"]))
 			if tid == "" {
 				continue
 			}
@@ -1354,7 +1354,7 @@ func readKanbanDB(ctx context.Context, kanbanDB *sql.DB) ([]kanbanTaskRow, error
 
 	var out []kanbanTaskRow
 	for _, m := range taskMaps {
-		id := anyToString(m["id"])
+		id := strings.TrimSpace(anyToString(m["id"]))
 		if id == "" {
 			continue
 		}
@@ -1561,6 +1561,16 @@ func sessionUpdatedAt(s sourceSession, maxMsgTS float64) int64 {
 	return 0
 }
 
+type archiveWriteCounts struct {
+	sessions    int
+	messages    int
+	flowRuns    int
+	flowNodes   int
+	flowEdges   int
+	flowEvents  int
+	kanbanTasks int
+}
+
 func writeArchiveDB(
 	ctx context.Context,
 	tmpPath string,
@@ -1571,11 +1581,11 @@ func writeArchiveDB(
 	edges []flowEdgeRow,
 	events []flowEventRow,
 	kanbanTasks []kanbanTaskRow,
-) (retErr error) {
+) (counts archiveWriteCounts, retErr error) {
 	dsn := sqliteFileURI(tmpPath, "_pragma=journal_mode(DELETE)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)")
 	archDB, err := sql.Open(DriverName, dsn)
 	if err != nil {
-		return fmt.Errorf("migrate: open temp archive %s: %w", tmpPath, err)
+		return counts, fmt.Errorf("migrate: open temp archive %s: %w", tmpPath, err)
 	}
 	archDB.SetMaxOpenConns(1)
 	archDB.SetMaxIdleConns(1)
@@ -1587,19 +1597,19 @@ func writeArchiveDB(
 
 	var fk int
 	if err := archDB.QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&fk); err != nil {
-		return fmt.Errorf("migrate: verify archive foreign_keys: %w", err)
+		return counts, fmt.Errorf("migrate: verify archive foreign_keys: %w", err)
 	}
 	if fk != 1 {
-		return fmt.Errorf("migrate: archive foreign_keys = %d, want 1", fk)
+		return counts, fmt.Errorf("migrate: archive foreign_keys = %d, want 1", fk)
 	}
 
 	if _, err := archDB.ExecContext(ctx, archiveSchemaSQL); err != nil {
-		return fmt.Errorf("migrate: create archive schema: %w", err)
+		return counts, fmt.Errorf("migrate: create archive schema: %w", err)
 	}
 
 	tx, err := archDB.BeginTx(ctx, nil)
 	if err != nil {
-		return fmt.Errorf("migrate: begin archive tx: %w", err)
+		return counts, fmt.Errorf("migrate: begin archive tx: %w", err)
 	}
 	committed := false
 	defer func() {
@@ -1624,16 +1634,22 @@ func writeArchiveDB(
 		if s.title.Valid {
 			titleBySession[s.id] = s.title.String
 		}
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_sessions(
 				id, source, model, title, project_tokens, started_at, ended_at, end_reason, message_count, updated_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(id) DO NOTHING;`,
 			s.id, s.source, s.model, s.title, DefaultProjectTokens,
 			s.startedAt, s.endedAt, s.endReason, msgCountBySession[s.id], sessionUpdatedAt(s, maxMsgTSBySession[s.id]),
-		); err != nil {
-			return fmt.Errorf("migrate: insert archived_session %s: %w", s.id, err)
+		)
+		if err != nil {
+			return counts, fmt.Errorf("migrate: insert archived_session %s: %w", s.id, err)
 		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return counts, fmt.Errorf("migrate: rows affected archived_session %s: %w", s.id, aerr)
+		}
+		counts.sessions += int(affected)
 	}
 
 	for _, m := range messages {
@@ -1645,15 +1661,16 @@ func writeArchiveDB(
 			m.id, m.sessionID, m.role, m.content, m.toolCalls, m.timestamp, m.active, m.compacted, m.rescuedTier,
 		)
 		if err != nil {
-			return fmt.Errorf("migrate: insert archived_message %d: %w", m.id, err)
+			return counts, fmt.Errorf("migrate: insert archived_message %d: %w", m.id, err)
 		}
 		affected, aerr := res.RowsAffected()
 		if aerr != nil {
-			return fmt.Errorf("migrate: rows affected archived_message %d: %w", m.id, aerr)
+			return counts, fmt.Errorf("migrate: rows affected archived_message %d: %w", m.id, aerr)
 		}
 		if affected == 0 {
 			continue
 		}
+		counts.messages += int(affected)
 		excerpt := ""
 		if m.toolCalls.Valid {
 			excerpt = m.toolCalls.String
@@ -1664,58 +1681,82 @@ func writeArchiveDB(
 			) VALUES (?, ?, ?, ?, ?, '');`,
 			m.sessionID, DefaultProjectTokens, titleBySession[m.sessionID], m.content, excerpt,
 		); err != nil {
-			return fmt.Errorf("migrate: insert archived_events_fts msg %d: %w", m.id, err)
+			return counts, fmt.Errorf("migrate: insert archived_events_fts msg %d: %w", m.id, err)
 		}
 	}
 
 	for _, r := range runs {
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_flow_runs(
 				run_id, session_id, project, title, repo_path, base_ref, status, created_at, updated_at, finished_at
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(run_id) DO NOTHING;`,
 			r.runID, r.sessionID, r.project, r.title, r.repoPath, r.baseRef, r.status, r.createdAt, r.updatedAt, r.finishedAt,
-		); err != nil {
-			return fmt.Errorf("migrate: insert archived_flow_run %s: %w", r.runID, err)
+		)
+		if err != nil {
+			return counts, fmt.Errorf("migrate: insert archived_flow_run %s: %w", r.runID, err)
 		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return counts, fmt.Errorf("migrate: rows affected archived_flow_run %s: %w", r.runID, aerr)
+		}
+		counts.flowRuns += int(affected)
 	}
 
 	for _, n := range nodes {
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_flow_nodes(
 				node_id, run_id, project, title, kind, adapter, model_hint, status, started_at, finished_at, updated_at, meta_json
 			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			ON CONFLICT(node_id) DO NOTHING;`,
 			n.nodeID, n.runID, n.project, n.title, n.kind, n.adapter, n.modelHint, n.status, n.startedAt, n.finishedAt, n.updatedAt, n.metaJSON,
-		); err != nil {
-			return fmt.Errorf("migrate: insert archived_flow_node %s: %w", n.nodeID, err)
+		)
+		if err != nil {
+			return counts, fmt.Errorf("migrate: insert archived_flow_node %s: %w", n.nodeID, err)
 		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return counts, fmt.Errorf("migrate: rows affected archived_flow_node %s: %w", n.nodeID, aerr)
+		}
+		counts.flowNodes += int(affected)
 	}
 
 	for _, e := range edges {
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_flow_edges(src_node_id, dst_node_id, run_id, edge_kind)
 			VALUES (?, ?, ?, ?)
 			ON CONFLICT(run_id, src_node_id, dst_node_id) DO NOTHING;`,
 			e.srcNodeID, e.dstNodeID, e.runID, e.edgeKind,
-		); err != nil {
-			return fmt.Errorf("migrate: insert archived_flow_edge %s->%s: %w", e.srcNodeID, e.dstNodeID, err)
+		)
+		if err != nil {
+			return counts, fmt.Errorf("migrate: insert archived_flow_edge %s->%s: %w", e.srcNodeID, e.dstNodeID, err)
 		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return counts, fmt.Errorf("migrate: rows affected archived_flow_edge %s->%s: %w", e.srcNodeID, e.dstNodeID, aerr)
+		}
+		counts.flowEdges += int(affected)
 	}
 
 	for _, ev := range events {
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_flow_events(event_id, run_id, node_id, ts, kind, payload_json)
 			VALUES (?, ?, ?, ?, ?, ?)
 			ON CONFLICT(event_id) DO NOTHING;`,
 			ev.eventID, ev.runID, ev.nodeID, ev.ts, ev.kind, ev.payloadJSON,
-		); err != nil {
-			return fmt.Errorf("migrate: insert archived_flow_event %s: %w", ev.eventID, err)
+		)
+		if err != nil {
+			return counts, fmt.Errorf("migrate: insert archived_flow_event %s: %w", ev.eventID, err)
 		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return counts, fmt.Errorf("migrate: rows affected archived_flow_event %s: %w", ev.eventID, aerr)
+		}
+		counts.flowEvents += int(affected)
 	}
 
 	for _, t := range kanbanTasks {
-		if _, err := tx.ExecContext(ctx, `
+		res, err := tx.ExecContext(ctx, `
 			INSERT INTO archived_kanban_tasks(
 				id, title, body, assignee, status, created_at, raw_json,
 				runs_json, comments_json, events_json, links_json, attachments_json
@@ -1723,23 +1764,29 @@ func writeArchiveDB(
 			ON CONFLICT(id) DO NOTHING;`,
 			t.id, t.title, t.body, t.assignee, t.status, t.createdAt, t.rawJSON,
 			t.runsJSON, t.commentsJSON, t.eventsJSON, t.linksJSON, t.attachmentsJSON,
-		); err != nil {
-			return fmt.Errorf("migrate: insert archived_kanban_task %s: %w", t.id, err)
+		)
+		if err != nil {
+			return counts, fmt.Errorf("migrate: insert archived_kanban_task %s: %w", t.id, err)
 		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			return counts, fmt.Errorf("migrate: rows affected archived_kanban_task %s: %w", t.id, aerr)
+		}
+		counts.kanbanTasks += int(affected)
 	}
 
 	if _, err := tx.ExecContext(ctx, `INSERT INTO archived_events_fts(archived_events_fts) VALUES('optimize');`); err != nil {
-		return fmt.Errorf("migrate: optimize archived_events_fts: %w", err)
+		return counts, fmt.Errorf("migrate: optimize archived_events_fts: %w", err)
 	}
 	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("migrate: commit archive tx: %w", err)
+		return counts, fmt.Errorf("migrate: commit archive tx: %w", err)
 	}
 	committed = true
 
 	if _, err := archDB.ExecContext(ctx, `VACUUM;`); err != nil {
-		return fmt.Errorf("migrate: vacuum archive: %w", err)
+		return counts, fmt.Errorf("migrate: vacuum archive: %w", err)
 	}
-	return nil
+	return counts, nil
 }
 
 func writeUnrecoveredJSONL(tmpPath string, recs []unrecoveredRecord) (retErr error) {

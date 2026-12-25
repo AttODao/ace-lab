@@ -1,7 +1,7 @@
 # `ace-lab` Go Implementation Architecture (`design.md`)
 
 - **Revision**: v2 (Zero-P0 Final — All Round 1 Architecture Review P0/P1/P2 items 100% resolved)
-- **Authoritative Spec**: `spec.md` (v5, Part I Generic Core + Part II `profiles/attos/`) & `mock/ace-lab-v7.html`
+- **Authoritative Spec**: `spec.md` (v5, Part I Generic Core + Part II `profiles/attodao/`) & `mock/ace-lab-v7.html`
 - **Toolchain & Targets**: Go `1.27` (`nixpkgs#go` `1.27.4`), `x86_64-linux` (Incus 8 GiB guest, Pure NixOS `no nix-ld`, resident RSS ~35 MiB / peak ≤ 100 MiB), `aarch64-linux`, and macOS (`!linux` portable build tags)
 - **Production Build**: Single static-friendly binary (`CGO_ENABLED=0`, `subPackages = [ "cmd/ace-lab" ]`) embedding the SPA via `//go:embed`; CI/dev race gate runs `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...`
 
@@ -58,12 +58,13 @@ ace-lab/
 │   ├── routing.toml
 │   └── models/{gemini,deepseek,claude,gpt-codex,local-small}.toml
 ├── profiles/
-│   └── attos/                 # Part II Reference Deployment Profile (declarative TOML + OWNER_PROFILE.md only)
+│   └── attodao/               # Part II Reference Deployment Profile (declarative TOML + OWNER_PROFILE.md + ext-plugins/)
 │       ├── config.toml
 │       ├── engines.toml
 │       ├── routing.toml
 │       ├── OWNER_PROFILE.md
-│       └── models/attos-{gemini-4,gemini-4-reviewer,gemini-4-fast,deepseek,claude,strata-local}.toml
+│       ├── models/{gemini-4,gemini-4-reviewer,gemini-4-fast,deepseek-v4,claude-sonnet}.toml
+│       └── ext-plugins/{forgejo-ops,hypermonitor,offload-rig,strata}/plugin.toml
 └── tests/
     └── config-invalid/        # Negative TOML fixtures verified by `ace-lab check-config` & `nix flake check`
 ```
@@ -887,7 +888,7 @@ ace-lab migrate import-hermes \
        ```
     2. **`vet`**: `aceLab.overrideAttrs (old: { pname = "ace-lab-check-vet"; buildPhase = "true"; doCheck = true; checkPhase = ''export HOME="$(mktemp -d)" GOCACHE="$(mktemp -d)"; go vet ./...''; installPhase = "touch $out"; })`.
     3. **`fmt`**: `pkgs.runCommand "ace-lab-check-fmt" { nativeBuildInputs = [ pkgs.go ]; } ''cd ${self} && test -z "$(gofmt -l .)" && touch $out''`.
-    4. **`check-config`**: runs `${aceLab}/bin/ace-lab check-config` on `examples/` (`exit 0`), on `profiles/attos/` with `--base-models-dir examples/models` (`exit 0`), and verifies every invalid fixture in `tests/config-invalid/*` exits non-zero (`exit 1`).
+    4. **`check-config`**: runs `${aceLab}/bin/ace-lab check-config` on `examples/` (`exit 0`), on `profiles/attodao/` (and its `ext-plugins/`) with `--base-models-dir examples/models` (`exit 0`), and verifies every invalid fixture in `tests/config-invalid/*` exits non-zero (`exit 1`).
     5. **`static`**: `aceLab.overrideAttrs (old: { pname = "ace-lab-check-static"; env = (old.env or { }) // { ACE_REQUIRE_NODE = "1"; }; nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.nodejs ]; buildPhase = "true"; doCheck = true; checkPhase = ''export HOME="$(mktemp -d)" GOCACHE="$(mktemp -d)"; node --check internal/web/static/app.js && go test -count=1 -run 'TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage|TestPartIZeroPartIILeakageASTAndTextScan|TestNoSwallowedErrorsAST' ./internal/web ./internal/config''; installPhase = "touch $out"; })`.
 
 ---
@@ -904,5 +905,5 @@ Every wave MUST compile cleanly in `< 3s`, introduce zero forward-wave imports, 
 | **Wave 4: Ship, Visual Evidence, Tier 4 Gate & Flow DAG** | `internal/ship`, `internal/visual`, `internal/gate`, `internal/flow` | `ACE_SHADOW_INDEX` + `refs/ace/cp/` + `ace-refs.lock` checkpoints, Rewind, `ShipPolicy`, symlink-safe `.ace-scratch-imported/` worktree prep; `evidence.json` v2 (B1 PNG/JPEG multi-VP diff, B2 typed `kind` + `neighbor_gap_px` WCAG, B1/B2 short-circuiting B3 VLM); `LocalExecutor` + real `HttpOffloadBroker` (`/v1/leases` + `heartbeat` + `DELETE` + `offload` exit `75`/`78`/`255` `block_no_strike`); `FlowEngine` waves + `0`-ACP `exec` + outbox auto-clear. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` |
 | **Wave 5A: HTTP/WS/IPC/Compat Server & `ace-lab` CLI** | `internal/server`, `cmd/ace-lab` | Complete `/api/v1/*` (including 5-step `handoff-reply`, `GET/PATCH/DELETE` sessions/flows, `/ops`, `/webhooks/forgejo`, hardened `/blobs/{sha256}`), gapless WS `/api/v1/stream`, `<runtime_dir>/ipc.sock` (`0600`), `:9119` compat `GET /api/status`, `serve --fixture` backend, and `cmd/ace-lab` (`init`, `daemon`, `ctl`, `check-config`, `serve`). | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-lab` |
 | **Wave 5B: Embedded Everforest v7 SPA & WCAG/Fixture UI** | `internal/web` (`embed.go`, `static/{index.html,app.css,app.js}`), static wiring in `cmd/ace-lab` | Zero-npm `//go:embed` v7 SPA: 28 Everforest tokens, `.monogram[data-tone="neutral"]` `[GN] General`, Phone 1-row `~48px` composer, Lightbox, 2.5s `HandoffCard`, 2-Zone Flow Canvas, `[Ops]` view; `node --check` + Go WCAG 2.1 contrast & zero-host-leakage static suite + fixture DOM integration verification. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `node --check internal/web/static/app.js` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-lab` |
-| **Wave 6: `internal/migrate`, `profiles/attos/` & Nix Flake** | `internal/migrate`, `profiles/attos/**`, `package.nix`, `flake.nix` | `import-hermes` over real `state.db`/`runs.db`/`kanban.db` schemas (non-destructive filter, 3-tier withheld rescue + `migration-unrecovered.jsonl`, `0444` `archive.db` + FTS5); complete `profiles/attos/` TOMLs + `OWNER_PROFILE.md`; offline-sandboxed `package.nix` (`subPackages = [ "cmd/ace-lab" ]`) & `flake.nix` (all 5 checks). | `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `nix flake check -L` |
+| **Wave 6: `internal/migrate`, `profiles/attodao/` & Nix Flake** | `internal/migrate`, `profiles/attodao/**`, `package.nix`, `flake.nix` | `import-hermes` over real `state.db`/`runs.db`/`kanban.db` schemas (non-destructive filter, 3-tier withheld rescue + `migration-unrecovered.jsonl`, `0444` `archive.db` + FTS5); complete `profiles/attodao/` TOMLs + `OWNER_PROFILE.md` + `ext-plugins/`; offline-sandboxed `package.nix` (`subPackages = [ "cmd/ace-lab" ]`) & `flake.nix` (all 5 checks). | `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `nix flake check -L` |
 | **Wave 7: Final Static Binary Live E2E & RSS Gate** | Full compiled binary live verification (0 new feature packages) | Boot `nix build` `CGO_ENABLED=0` `ace-lab daemon` wired to `ace-fake-acp`: verify `leader.lock`, full REST + WS + `ipc.sock` MCP + `PreInvocation` steer + Handoff `409`/`422` CAS + Visual Gate + Flow DAG + Projectless promotion + `:9119` `/api/status` + 3-phase `SIGTERM` shutdown, `/proc/<pid>/status` `VmRSS <= 100 MiB`, and `0` leaked child PGIDs. | `nix build -L` && `nix flake check -L` && live E2E binary smoke suite |
