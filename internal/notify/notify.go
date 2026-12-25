@@ -236,6 +236,13 @@ func WithMaxRetryBackoff(d time.Duration) OutboxOption {
 	}
 }
 
+// WithOnStartHook registers a callback invoked in Run immediately after its ticker is armed.
+func WithOnStartHook(fn func()) OutboxOption {
+	return func(w *OutboxWorker) {
+		w.onStart = fn
+	}
+}
+
 // WithOnPassHook registers a callback invoked after each ProcessOnce cycle in Run.
 func WithOnPassHook(fn func(delivered, failed int, err error)) OutboxOption {
 	return func(w *OutboxWorker) {
@@ -252,6 +259,7 @@ type OutboxWorker struct {
 	pollInterval    time.Duration
 	retryBackoff    time.Duration
 	maxRetryBackoff time.Duration
+	onStart         func()
 	onPass          func(delivered, failed int, err error)
 
 	mu          sync.Mutex
@@ -465,6 +473,9 @@ func (w *OutboxWorker) computeRetryDelay(failures int) time.Duration {
 func (w *OutboxWorker) Run(ctx context.Context) error {
 	ticker := w.clock.NewTicker(w.pollInterval)
 	defer ticker.Stop()
+	if w.onStart != nil {
+		w.onStart()
+	}
 	for {
 		select {
 		case <-ctx.Done():

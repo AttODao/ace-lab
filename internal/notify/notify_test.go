@@ -304,6 +304,7 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 		failed    int
 		err       error
 	}
+	startedCh := make(chan struct{})
 	passCh := make(chan passResult, 16)
 	worker, err := NewOutboxWorker(
 		store,
@@ -312,6 +313,9 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 		WithPollInterval(10*time.Second),
 		WithRetryBackoff(30*time.Second),
 		WithMaxRetryBackoff(90*time.Second),
+		WithOnStartHook(func() {
+			close(startedCh)
+		}),
 		WithOnPassHook(func(delivered, failed int, err error) {
 			passCh <- passResult{delivered: delivered, failed: failed, err: err}
 		}),
@@ -325,6 +329,12 @@ func TestOutboxWorkerWebhookHMACDedupAndExternalUpsertResolve(t *testing.T) {
 	go func() {
 		runDone <- worker.Run(runCtx)
 	}()
+	select {
+	case <-startedCh:
+	case <-time.After(5 * time.Second):
+		cancelRun()
+		t.Fatalf("timed out waiting for OutboxWorker.Run ticker to arm")
+	}
 	awaitPass := func() passResult {
 		t.Helper()
 		select {
@@ -623,33 +633,74 @@ func TestNotificationSinksSafetyAndWebPushJSON(t *testing.T) {
 	}
 
 	childPIDFile := filepath.Join(base, "desktop-child.pid")
+	childPIDTmp := childPIDFile + ".tmp"
 	hangScript := filepath.Join(base, "fake-notify-hang.sh")
-	hangBody := "#!/bin/sh\nsleep 60 &\necho $! > " + strconv.Quote(childPIDFile) + "\nwait\n"
+	hangBody := "#!/bin/sh\nsleep 60 &\necho $! > " + strconv.Quote(childPIDTmp) + " && mv " + strconv.Quote(childPIDTmp) + " " + strconv.Quote(childPIDFile) + "\nwait\n"
 	if err := os.WriteFile(hangScript, []byte(hangBody), 0o700); err != nil {
 		t.Fatalf("write fake-notify-hang.sh: %v", err)
 	}
 	dsHang := NewDesktopSink(true, hangScript)
-	shortCtx, cancel := context.WithTimeout(ctx, 150*time.Millisecond)
+	cancelCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	if err := dsHang.Deliver(shortCtx, Notification{Tier: 1, PayloadJSON: `{"title":"t","summary":"s"}`}); err == nil {
-		t.Fatalf("expected DesktopSink timeout/cancel error")
+	deliverErrCh := make(chan error, 1)
+	go func() {
+		deliverErrCh <- dsHang.Deliver(cancelCtx, Notification{Tier: 1, PayloadJSON: `{"title":"t","summary":"s"}`})
+	}()
+
+	waitPIDCtx, waitPIDCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer waitPIDCancel()
+	pidTick := time.NewTicker(5 * time.Millisecond)
+	defer pidTick.Stop()
+	for {
+		if _, serr := os.Stat(childPIDFile); serr == nil {
+			break
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("stat desktop child pid file: %v", serr)
+		}
+		select {
+		case derr := <-deliverErrCh:
+			t.Fatalf("DesktopSink.Deliver exited before writing child pid: %v", derr)
+		case <-waitPIDCtx.Done():
+			t.Fatalf("timed out waiting for %s", childPIDFile)
+		case <-pidTick.C:
+		}
 	}
-	if pidBytes, rerr := os.ReadFile(childPIDFile); rerr == nil {
-		if pid, perr := strconv.Atoi(strings.TrimSpace(string(pidBytes))); perr == nil && pid > 0 {
-			checkCtx, checkCancel := context.WithTimeout(context.Background(), 500*time.Millisecond)
-			defer checkCancel()
-			tk := time.NewTicker(5 * time.Millisecond)
-			defer tk.Stop()
-			for {
-				if kerr := syscall.Kill(pid, 0); errors.Is(kerr, syscall.ESRCH) {
-					break
-				}
-				select {
-				case <-checkCtx.Done():
-					t.Fatalf("desktop child pid %d survived process-group kill", pid)
-				case <-tk.C:
-				}
-			}
+
+	pidBytes, err := os.ReadFile(childPIDFile)
+	if err != nil {
+		t.Fatalf("read desktop child pid file: %v", err)
+	}
+	pid, err := strconv.Atoi(strings.TrimSpace(string(pidBytes)))
+	if err != nil || pid <= 0 {
+		t.Fatalf("invalid desktop child pid %q: err=%v", strings.TrimSpace(string(pidBytes)), err)
+	}
+
+	cancel()
+	select {
+	case derr := <-deliverErrCh:
+		if derr == nil {
+			t.Fatalf("expected DesktopSink cancel error")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for canceled DesktopSink.Deliver to return")
+	}
+
+	checkCtx, checkCancel := context.WithTimeout(ctx, 2*time.Second)
+	defer checkCancel()
+	tk := time.NewTicker(5 * time.Millisecond)
+	defer tk.Stop()
+	for {
+		kerr := syscall.Kill(pid, 0)
+		if errors.Is(kerr, syscall.ESRCH) {
+			break
+		}
+		if kerr != nil {
+			t.Fatalf("unexpected kill(%d, 0) error: %v", pid, kerr)
+		}
+		select {
+		case <-checkCtx.Done():
+			t.Fatalf("desktop child pid %d survived process-group kill", pid)
+		case <-tk.C:
 		}
 	}
 }
