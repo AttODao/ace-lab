@@ -1442,6 +1442,8 @@
   function formatReflectToast(res) {
     if (!res || typeof res !== 'object') return 'Reflect complete: KEEP_BASE';
     const decision = String(res.decision || res.verdict || res.status || '').toUpperCase();
+    const keptBase = Boolean(res.kept_base ?? res.keep_base);
+    const skipped = Number(res.skipped_dedup ?? res.skipped ?? 0);
     const createdNum = typeof res.created === 'number'
       ? res.created
       : (typeof res.created_count === 'number'
@@ -1449,11 +1451,11 @@
         : (Array.isArray(res.proposals)
           ? res.proposals.length
           : (Array.isArray(res.created_proposals) ? res.created_proposals.length : 0)));
-    if (decision === 'KEEP_BASE' || res.keep_base === true || createdNum === 0) {
-      const skipped = typeof res.skipped === 'number' && res.skipped > 0
-        ? ` · ${res.skipped} skipped`
+    if (decision === 'KEEP_BASE' || keptBase || createdNum === 0) {
+      const skippedLabel = Number.isFinite(skipped) && skipped > 0
+        ? ` · ${skipped} skipped`
         : '';
-      return `Reflect complete: KEEP_BASE (0 new proposals${skipped})`;
+      return `Reflect complete: KEEP_BASE (0 new proposals${skippedLabel})`;
     }
     return `Reflect complete: ${createdNum} proposal${createdNum === 1 ? '' : 's'} created`;
   }

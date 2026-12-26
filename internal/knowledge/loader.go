@@ -78,6 +78,7 @@ func LoadSessionKnowledge(knowledgeDir, configDir, worktreePath string) (LoadedK
 
 // ParsePathGatedFacts splits markdown fact lines into static facts (headings, plain facts,
 // and non-path cues) and path-gated RuleDocs for bullet lines whose [cue: ...] contains '*' or '/'.
+// If only headings and blank lines remain after extracting path-gated bullets, staticFacts is "".
 func ParsePathGatedFacts(raw string) (staticFacts string, gated []RuleDoc) {
 	if strings.TrimSpace(raw) == "" {
 		return "", nil
@@ -101,6 +102,17 @@ func ParsePathGatedFacts(raw string) (staticFacts string, gated []RuleDoc) {
 			}
 		}
 		staticLines = append(staticLines, line)
+	}
+	hasStaticContent := false
+	for _, line := range staticLines {
+		trimmed := strings.TrimSpace(line)
+		if trimmed != "" && !strings.HasPrefix(trimmed, "#") {
+			hasStaticContent = true
+			break
+		}
+	}
+	if !hasStaticContent {
+		return "", gated
 	}
 	return strings.TrimSpace(strings.Join(staticLines, "\n")), gated
 }
