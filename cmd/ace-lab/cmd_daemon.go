@@ -18,6 +18,7 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/blobs"
+	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/gate"
@@ -203,6 +204,10 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	rewindCtrl.srv.Store(srv)
+	flowAgentRunner.SetSettingsProvider(func() config.UserSettings {
+		s, _ := srv.CurrentSettings()
+		return s
+	})
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}

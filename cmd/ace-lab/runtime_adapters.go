@@ -327,6 +327,13 @@ func (c *lazyRewindController) RunStage2Handoff(ctx context.Context, sessionID s
 	return "", "", errors.New("server not initialized for handoff")
 }
 
+type flowBindingSnapshot struct {
+	binding config.RoleBinding
+	engSpec config.EngineSpec
+	prof    config.ModelBehaviorProfile
+	effort  string
+}
+
 type daemonFlowAgentRunner struct {
 	inner     *flow.ACPAgentNodeRunner
 	store     *db.Store
@@ -337,26 +344,66 @@ type daemonFlowAgentRunner struct {
 	ipcSock   string
 	aceBin    string
 
-	mu     sync.Mutex
-	tokens map[string]string
+	mu               sync.Mutex
+	settingsProvider func() config.UserSettings
+	tokens           map[string]string
+	activeBindings   map[string]flowBindingSnapshot
 }
 
 func newDaemonFlowAgentRunner(store *db.Store, bus *notify.EventBus, mgr *acp.WorkerManager, mcpSrv *mcp.Server, bundle config.Bundle, configDir, ipcSock, aceBin string) *daemonFlowAgentRunner {
 	r := &daemonFlowAgentRunner{
-		store:     store,
-		bus:       bus,
-		mcpSrv:    mcpSrv,
-		bundle:    bundle,
-		configDir: configDir,
-		ipcSock:   ipcSock,
-		aceBin:    aceBin,
-		tokens:    make(map[string]string),
+		store:          store,
+		bus:            bus,
+		mcpSrv:         mcpSrv,
+		bundle:         bundle,
+		configDir:      configDir,
+		ipcSock:        ipcSock,
+		aceBin:         aceBin,
+		tokens:         make(map[string]string),
+		activeBindings: make(map[string]flowBindingSnapshot),
 	}
 	r.inner = &flow.ACPAgentNodeRunner{
 		Manager: mgr,
 		Build:   r.buildSessionConfig,
 	}
 	return r
+}
+
+func (d *daemonFlowAgentRunner) SetSettingsProvider(fn func() config.UserSettings) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.settingsProvider = fn
+	d.mu.Unlock()
+}
+
+func (d *daemonFlowAgentRunner) resolveFlowBindingSnapshot() (flowBindingSnapshot, bool) {
+	d.mu.Lock()
+	provider := d.settingsProvider
+	d.mu.Unlock()
+
+	var binding config.RoleBinding
+	var ok bool
+	if provider != nil {
+		var eff config.RoleBinding
+		eff, _, _, _, ok = config.ResolveFeatureBinding(&d.bundle, provider(), config.FeatureSlotFlowAgent)
+		if ok {
+			binding = eff
+		}
+	}
+	if !ok {
+		binding, ok = d.bundle.Routing.Roles[config.RoleImplementer]
+		if !ok {
+			return flowBindingSnapshot{}, false
+		}
+	}
+	return flowBindingSnapshot{
+		binding: binding,
+		engSpec: d.bundle.Engines.Engines[binding.Engine],
+		prof:    d.bundle.Profiles[binding.BehaviorProfile],
+		effort:  resolveRoleDefaultEffort(&d.bundle, binding),
+	}, true
 }
 
 func resolveRoleDefaultEffort(bundle *config.Bundle, bind config.RoleBinding) string {
@@ -372,25 +419,27 @@ func resolveRoleDefaultEffort(bundle *config.Bundle, bind config.RoleBinding) st
 }
 
 func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) acp.SessionConfig {
-	binding := d.bundle.Routing.Roles[config.RoleImplementer]
-	engSpec := d.bundle.Engines.Engines[binding.Engine]
-	prof := d.bundle.Profiles[binding.BehaviorProfile]
-	effort := resolveRoleDefaultEffort(&d.bundle, binding)
+	d.mu.Lock()
+	tok := d.tokens[req.SessionID]
+	snap, hasSnap := d.activeBindings[req.SessionID]
+	d.mu.Unlock()
+	if !hasSnap {
+		if resolved, ok := d.resolveFlowBindingSnapshot(); ok {
+			snap = resolved
+		}
+	}
 	var projPtr *string
 	if strings.TrimSpace(req.ProjectID) != "" {
 		pid := strings.TrimSpace(req.ProjectID)
 		projPtr = &pid
 	}
-	d.mu.Lock()
-	tok := d.tokens[req.SessionID]
-	d.mu.Unlock()
 	pctx := policy.SessionContext{
 		SessionID:               req.SessionID,
 		PrimaryProjectID:        projPtr,
 		WorktreePath:            req.WorktreePath,
 		Mode:                    "act",
-		EditStrategyMode:        prof.EditStrategy.Mode,
-		BlockShellFileMutation:  prof.EditStrategy.BlockShellFileMutation,
+		EditStrategyMode:        snap.prof.EditStrategy.Mode,
+		BlockShellFileMutation:  snap.prof.EditStrategy.BlockShellFileMutation,
 		ConsecutiveGateFailures: req.Strikes,
 	}
 	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, req.WorktreePath)
@@ -399,14 +448,14 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 	}
 	return acp.SessionConfig{
 		SessionID:      req.SessionID,
-		EngineID:       binding.Engine,
-		EngineSpec:     engSpec,
-		ModelID:        binding.Model,
-		Effort:         effort,
+		EngineID:       snap.binding.Engine,
+		EngineSpec:     snap.engSpec,
+		ModelID:        snap.binding.Model,
+		Effort:         snap.effort,
 		RoleID:         config.RoleImplementer,
-		Profile:        prof,
+		Profile:        snap.prof,
 		WorktreePath:   req.WorktreePath,
-		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
+		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(snap.prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
 		KnowledgeRules: loaded.PathGatedRules,
 		ACECommand:     d.aceBin,
 		HookBinary:     d.aceBin,
@@ -419,12 +468,21 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 }
 
 func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.AgentNodeRequest) (res flow.AgentNodeResult, retErr error) {
-	binding, ok := d.bundle.Routing.Roles[config.RoleImplementer]
+	snap, ok := d.resolveFlowBindingSnapshot()
 	if !ok {
 		return flow.AgentNodeResult{}, errors.New("daemon: missing implementer role binding for flow agent node")
 	}
-	prof := d.bundle.Profiles[binding.BehaviorProfile]
-	effort := resolveRoleDefaultEffort(&d.bundle, binding)
+	d.mu.Lock()
+	if d.activeBindings == nil {
+		d.activeBindings = make(map[string]flowBindingSnapshot)
+	}
+	d.activeBindings[req.SessionID] = snap
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.activeBindings, req.SessionID)
+		d.mu.Unlock()
+	}()
 	worktree := strings.TrimSpace(req.WorktreePath)
 	if worktree == "" {
 		dataDir := strings.TrimSpace(d.bundle.Daemon.DataDir)
@@ -467,7 +525,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 				attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
 			) VALUES (?, ?, '[]', ?, ?, ?, 'flow', 'general', 'act', 0, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, ?);`,
 			req.SessionID, projPtr, runIDPtr, nodeIDPtr,
-			title, worktree, string(config.RoleImplementer), binding.Engine, binding.Model, effort, binding.BehaviorProfile,
+			title, worktree, string(config.RoleImplementer), snap.binding.Engine, snap.binding.Model, snap.effort, snap.binding.BehaviorProfile,
 			turnSeq, time.Now().Unix(),
 		); ierr != nil {
 			return flow.AgentNodeResult{}, fmt.Errorf("daemon: ensure flow session %s: %w", req.SessionID, ierr)
@@ -494,11 +552,11 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 				PrimaryProjectID:        projPtr,
 				WorktreePath:            worktree,
 				Mode:                    "act",
-				EditStrategyMode:        prof.EditStrategy.Mode,
-				BlockShellFileMutation:  prof.EditStrategy.BlockShellFileMutation,
+				EditStrategyMode:        snap.prof.EditStrategy.Mode,
+				BlockShellFileMutation:  snap.prof.EditStrategy.BlockShellFileMutation,
 				ConsecutiveGateFailures: req.Strikes,
 			},
-			Profile:      prof,
+			Profile:      snap.prof,
 			TurnSeq:      turnSeq,
 			IsFlowWorker: true,
 			Interactive:  false,
