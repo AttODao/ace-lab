@@ -270,7 +270,7 @@
       const t = seg.item;
       const toolKey = `${turnKey}-${t.id}`;
       const isFailed = t.status === 'failed';
-      const open = isFailed
+      const open = (isFailed && isLiveTurn)
         ? !state.collapsedFailedTools.has(toolKey)
         : state.expandedTools.has(toolKey);
       const icoName = t.kind === 'edit' ? 'edit'
@@ -362,6 +362,61 @@
     }
 
     return blocks.length ? `<div class="trace-steps-stack">${blocks.join('')}</div>` : '';
+  }
+
+  function renderCollapsedCompletedTraceHTML(trace, turnKey) {
+    if (!trace) return '';
+    const steps = Array.isArray(trace.steps) ? trace.steps : [];
+    const tools = Array.isArray(trace.tools) ? trace.tools : [];
+    let thinkCount = 0;
+    let stepsThinkSec = 0;
+    for (const st of steps) {
+      if (st && st.kind === 'thinking' && String(st.text || '').trim() !== '') {
+        thinkCount++;
+        if (typeof st.durationSec === 'number' && st.durationSec > 0) {
+          stepsThinkSec += st.durationSec;
+        }
+      }
+    }
+    if (thinkCount === 0 && trace.thinking && String(trace.thinking.text || '').trim() !== '') {
+      thinkCount = 1;
+    }
+    const totalThinkSec = (trace.thinking && typeof trace.thinking.durationSec === 'number' && trace.thinking.durationSec > 0)
+      ? trace.thinking.durationSec
+      : stepsThinkSec;
+    const toolCount = tools.length;
+    const failCount = tools.filter((t) => t && t.status === 'failed').length;
+    if (thinkCount === 0 && toolCount === 0) return '';
+
+    const durText = totalThinkSec > 0 ? formatDurationSec(totalThinkSec) : '';
+    const toolPart = `${toolCount} tool call${toolCount === 1 ? '' : 's'}`;
+    let summaryLabelHTML = '';
+    if (thinkCount > 0 && toolCount > 0) {
+      summaryLabelHTML = totalThinkSec > 0
+        ? `Thought <span class="tabular">${esc(durText)}</span> · ${esc(toolPart)}`
+        : `${thinkCount} thought${thinkCount === 1 ? '' : 's'} · ${esc(toolPart)}`;
+    } else if (thinkCount > 0) {
+      summaryLabelHTML = totalThinkSec > 0
+        ? `Thought for <span class="tabular">${esc(durText)}</span>`
+        : 'Thought';
+    } else {
+      summaryLabelHTML = esc(toolPart);
+    }
+    if (failCount > 0) {
+      summaryLabelHTML += ` <span class="trace-summary-fail">· ${failCount} failed</span>`;
+    }
+
+    const open = state.expandedTraces.has(turnKey);
+    const effectiveSteps = (steps.length === 0 && trace.thinking && trace.thinking.text)
+      ? [{ kind: 'thinking', id: 'th-1', text: trace.thinking.text, durationSec: trace.thinking.durationSec || 0 }]
+      : steps;
+    return `<div class="trace-summary-block${open ? ' is-open' : ''}">
+      <button type="button" class="trace-summary-btn" data-action="toggle-trace" data-trace-key="${esc(turnKey)}" aria-expanded="${open ? 'true' : 'false'}">
+        <span class="trace-summary-left">${ico('sparkles', 13)}<span>${summaryLabelHTML}</span></span>
+        <span class="trace-summary-right">${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
+      </button>
+      ${open ? `<div class="trace-summary-body">${renderInterleavedTraceHTML(effectiveSteps, tools, turnKey, { isLive: false })}</div>` : ''}
+    </div>`;
   }
 
   function renderOptimisticMessageHTML(opt) {
@@ -626,7 +681,7 @@
         const meta = `${sess.role_id || 'agent'} · ${sess.model_id || ''}`;
         const trace = parseTurnTrace(ev.payload_json);
         const durStr = trace && trace.durationSec > 0 ? ` · ${formatDurationSec(trace.durationSec)}` : '';
-        const traceHTML = trace ? renderInterleavedTraceHTML(trace.steps, trace.tools, `ev-${ev.seq}`, { isLive: false }) : '';
+        const traceHTML = trace ? renderCollapsedCompletedTraceHTML(trace, `ev-${ev.seq}`) : '';
         const rendered = typeof AceLab.renderMarkdown === 'function'
           ? AceLab.renderMarkdown(ev.summary_text)
           : esc(ev.summary_text);
@@ -1152,6 +1207,13 @@
       state.optimisticMessages = (state.optimisticMessages || []).filter((m) => m.clientId !== cid);
       renderTimeline();
     },
+    'toggle-trace': (target) => {
+      const key = target.dataset.traceKey;
+      if (!key) return;
+      if (state.expandedTraces.has(key)) state.expandedTraces.delete(key);
+      else state.expandedTraces.add(key);
+      renderTimeline();
+    },
     'toggle-thinking': (target) => {
       const key = target.dataset.thinkKey;
       if (!key) return;
@@ -1182,15 +1244,16 @@
     'toggle-tool': (target) => {
       const tid = target.dataset.tid;
       if (!tid) return;
+      const isLive = target.dataset.live === '1' || tid.startsWith('live-');
       const isFailed = target.dataset.failed === '1';
-      if (isFailed) {
+      if (isFailed && isLive) {
         if (state.collapsedFailedTools.has(tid)) state.collapsedFailedTools.delete(tid);
         else state.collapsedFailedTools.add(tid);
       } else {
         if (state.expandedTools.has(tid)) state.expandedTools.delete(tid);
         else state.expandedTools.add(tid);
       }
-      if (target.dataset.live === '1' || tid.startsWith('live-')) {
+      if (isLive) {
         patchLiveTurnNode();
       } else {
         renderTimeline();
@@ -1364,6 +1427,7 @@
     renderThinkingBlockHTML,
     renderToolTimelineHTML,
     renderInterleavedTraceHTML,
+    renderCollapsedCompletedTraceHTML,
     patchLiveTurnNode,
     updateJumpLiveButton,
     updateScrollPinState,

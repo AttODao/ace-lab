@@ -341,7 +341,7 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 	for _, btnSel := range []string{
 		".btn", ".icon-btn", ".close-btn", ".status-pill-btn",
 		".proj-switch-btn", ".phone-icon-btn", ".filter-dropdown-btn",
-		".menu-item", ".mode-btn", ".ev-tab",
+		".menu-item", ".mode-btn", ".ev-tab", ".trace-summary-btn",
 	} {
 		re := regexp.MustCompile(`(?ms)^` + regexp.QuoteMeta(btnSel) + `\s*\{([^}]*)\}`)
 		m := re.FindStringSubmatch(cleanCSS)
@@ -1512,8 +1512,13 @@ async function flush(ticks = 12) {
   }) });
   await flush(8);
   assert(getEl('live-turn-node').hidden === true, 'finalized assistant_message clears #live-turn-node');
-  assert(getEl('timeline-host').innerHTML.includes('Thought for') && getEl('timeline-host').innerHTML.includes('1.4s'), 'persisted TurnTrace renders Thought duration');
-  assert(getEl('timeline-host').innerHTML.includes('go test'), 'persisted TurnTrace renders tool calls');
+  assert(getEl('timeline-host').innerHTML.includes('data-trace-key="ev-100" aria-expanded="false"'), 'persisted TurnTrace collapses into .trace-summary-btn by default');
+  assert(getEl('timeline-host').innerHTML.includes('Thought') && getEl('timeline-host').innerHTML.includes('1.4s') && getEl('timeline-host').innerHTML.includes('1 tool call'), 'collapsed TurnTrace summary renders Thought duration and tool count');
+  assert(!getEl('timeline-host').innerHTML.includes('go test'), 'collapsed TurnTrace hides tool calls until expanded');
+  clickAction({ action: 'toggle-trace', traceKey: 'ev-100' });
+  assert(getEl('timeline-host').innerHTML.includes('Thought for') && getEl('timeline-host').innerHTML.includes('1.4s'), 'expanded TurnTrace renders Thought duration');
+  assert(getEl('timeline-host').innerHTML.includes('go test'), 'expanded TurnTrace renders tool calls');
+  clickAction({ action: 'toggle-trace', traceKey: 'ev-100' });
 
   // Verify mid-turn reload hydration dedupes update_seq <= snap.update_seq.
   ctx.window.AceLab.hydrateActiveTurn('s-ho', { v: 1, turn_seq: 4, update_seq: 10, phase: 'streaming', text: 'Snap text' });
@@ -1677,6 +1682,8 @@ async function flush(ticks = 12) {
   ctx.window.AceLab.patchLiveTurnNode();
   const liveInterleavedHTML = getEl('live-turn-node').innerHTML;
   assert(liveInterleavedHTML.includes('trace-steps-stack'), 'live interleaved trace wrapped in .trace-steps-stack');
+  assert(liveInterleavedHTML.includes('think-row') && liveInterleavedHTML.includes('tool-row'), 'live DOM renders .think-row and .tool-row directly while streaming');
+  assert(!liveInterleavedHTML.includes('trace-summary-btn'), 'live DOM does not collapse into .trace-summary-btn');
   const lTh1Pos = liveInterleavedHTML.indexOf('data-step-id="th-1"');
   const lTool1Pos = liveInterleavedHTML.indexOf('alpha.go');
   const lTh2Pos = liveInterleavedHTML.indexOf('data-step-id="th-2"');
@@ -1712,7 +1719,16 @@ async function flush(ticks = 12) {
     created_at: 2210
   }) });
   await flush(8);
+  const tlCollapsed = getEl('timeline-host').innerHTML;
+  assert(tlCollapsed.includes('class="trace-summary-btn"') && tlCollapsed.includes('data-trace-key="ev-107"') && tlCollapsed.includes('aria-expanded="false"'), 'completed assistant_message collapses thinking & tools behind .trace-summary-btn with aria-expanded=false');
+  assert(tlCollapsed.includes('2 tool calls'), 'collapsed summary displays tool call count');
+  assert(!tlCollapsed.includes('think-row') && !tlCollapsed.includes('tool-row'), 'completed turn hides .think-row and .tool-row until trace summary is clicked');
+
+  // Clicking .trace-summary-btn (toggle-trace) reveals interleaved th-1 -> tool-1 -> th-2 -> tool-2 in exact order.
+  clickAction({ action: 'toggle-trace', traceKey: 'ev-107' });
   const tlInterleaved = getEl('timeline-host').innerHTML;
+  assert(tlInterleaved.includes('data-trace-key="ev-107" aria-expanded="true"'), 'toggle-trace sets aria-expanded=true');
+  assert(tlInterleaved.includes('think-row') && tlInterleaved.includes('tool-row'), 'expanding trace summary reveals .think-row and .tool-row blocks');
   const pTh1Pos = tlInterleaved.indexOf('data-think-key="ev-107-th-1"');
   const pTool1Pos = tlInterleaved.indexOf('alpha.go', pTh1Pos);
   const pTh2Pos = tlInterleaved.indexOf('data-think-key="ev-107-th-2"');
@@ -1721,6 +1737,31 @@ async function flush(ticks = 12) {
   clickAction({ action: 'toggle-thinking', thinkKey: 'ev-107-th-1', stepId: 'th-1', live: '0' });
   assert(getEl('timeline-host').innerHTML.includes('plan step'), 'toggling persisted ev-107-th-1 reveals plan step');
   assert(!getEl('timeline-host').innerHTML.includes('analyze step'), 'ev-107-th-2 remains collapsed until toggled');
+
+  // Re-clicking toggle-trace collapses the completed trace again.
+  clickAction({ action: 'toggle-trace', traceKey: 'ev-107' });
+  const tlReCollapsed = getEl('timeline-host').innerHTML;
+  assert(tlReCollapsed.includes('data-trace-key="ev-107" aria-expanded="false"'), 'second toggle-trace sets aria-expanded=false');
+  assert(!tlReCollapsed.includes('think-row') && !tlReCollapsed.includes('tool-row'), 're-collapsing hides .think-row and .tool-row again');
+
+  // Summary label variants on renderCollapsedCompletedTraceHTML.
+  assert.strictEqual(ctx.window.AceLab.renderCollapsedCompletedTraceHTML({ steps: [], tools: [], thinking: null }, 'empty-1'), '', 'empty trace renders empty string');
+  const thoughtsOnlyHTML = ctx.window.AceLab.renderCollapsedCompletedTraceHTML({
+    thinking: { text: 'just thinking', durationSec: 2.5 },
+    steps: [{ kind: 'thinking', id: 'th-1', text: 'just thinking', durationSec: 2.5 }],
+    tools: []
+  }, 'th-only-1');
+  assert(thoughtsOnlyHTML.includes('Thought for') && !thoughtsOnlyHTML.includes('tool call'), 'thoughts-only trace renders Thought for <dur>');
+  const noDurBothHTML = ctx.window.AceLab.renderCollapsedCompletedTraceHTML({
+    thinking: null,
+    steps: [
+      { kind: 'thinking', id: 'th-1', text: 'first', durationSec: 0 },
+      { kind: 'thinking', id: 'th-2', text: 'second', durationSec: 0 },
+      { kind: 'tool', id: 't1' }
+    ],
+    tools: [{ id: 't1', kind: 'exec', name: 'ace_exec', target: 'go test', status: 'failed' }]
+  }, 'nodur-1');
+  assert(noDurBothHTML.includes('2 thoughts · 1 tool call') && noDurBothHTML.includes('trace-summary-fail') && noDurBothHTML.includes('1 failed'), 'zero-duration trace with failed tool renders count and failed badge');
 
   // Legacy TurnTrace without steps still renders cleanly via fallback synthesis.
   const legacyParsed = ctx.window.AceLab.parseTurnTrace(JSON.stringify({
@@ -2232,14 +2273,20 @@ async function flush(ticks = 12) {
   assert(tlPaginated.indexOf('Earlier user message') < tlPaginated.indexOf('Latest persisted answer'), 'older messages prepended before newer messages');
   assert(!tlPaginated.includes('data-action="load-older-events"'), 'Load earlier messages button hidden once has_more is false');
 
-  // 6. Failed tool defaults open and can be manually collapsed & re-opened via toggle-tool.
-  assert(getEl('timeline-host').innerHTML.includes('FAIL output'), 'failed tool defaults open');
+  // 6. Completed turn trace & failed tool default collapsed; expanding trace reveals tool row, clicking tool expands/collapses output.
+  assert(getEl('timeline-host').innerHTML.includes('data-trace-key="ev-11" aria-expanded="false"'), 'completed turn ev-11 trace defaults collapsed');
+  assert(getEl('timeline-host').innerHTML.includes('1 tool call') && getEl('timeline-host').innerHTML.includes('1 failed'), 'completed turn ev-11 summary shows tool and failed count');
+  assert(!getEl('timeline-host').innerHTML.includes('FAIL output'), 'completed turn ev-11 hides failed tool output by default');
+  clickAction({ action: 'toggle-trace', traceKey: 'ev-11' });
+  assert(getEl('timeline-host').innerHTML.includes('data-trace-key="ev-11" aria-expanded="true"'), 'toggle-trace expands ev-11 summary');
+  assert(getEl('timeline-host').innerHTML.includes('data-tid="ev-11-fail1"'), 'expanding ev-11 trace reveals failed tool row');
+  assert(!getEl('timeline-host').innerHTML.includes('FAIL output'), 'completed turn failed tool drawer stays collapsed until explicitly clicked');
   clickAction({ action: 'toggle-tool', tid: 'ev-11-fail1', failed: '1', live: '0' });
-  assert(AceLab.state.collapsedFailedTools.has('ev-11-fail1'), 'failed tool key added to collapsedFailedTools');
-  assert(!getEl('timeline-host').innerHTML.includes('FAIL output'), 'failed tool collapsed cleanly');
+  assert(AceLab.state.expandedTools.has('ev-11-fail1'), 'completed failed tool key added to expandedTools');
+  assert(getEl('timeline-host').innerHTML.includes('FAIL output'), 'completed failed tool expanded cleanly');
   clickAction({ action: 'toggle-tool', tid: 'ev-11-fail1', failed: '1', live: '0' });
-  assert(!AceLab.state.collapsedFailedTools.has('ev-11-fail1'), 'failed tool key removed on second click');
-  assert(getEl('timeline-host').innerHTML.includes('FAIL output'), 'failed tool re-opened cleanly');
+  assert(!AceLab.state.expandedTools.has('ev-11-fail1'), 'completed failed tool key removed on second click');
+  assert(!getEl('timeline-host').innerHTML.includes('FAIL output'), 'completed failed tool collapsed cleanly');
 
   // 7. Streaming stability: patchLiveTurnNode updates prose slot independently without replacing trace slot DOM.
   AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
