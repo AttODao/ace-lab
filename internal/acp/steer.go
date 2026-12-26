@@ -250,6 +250,12 @@ func readSteerHookConversationID(stdin io.Reader, hookLabel string) (string, err
 		ConversationIDAlt string `json:"conversation_id"`
 		SessionID         string `json:"sessionId"`
 		SessionIDAlt      string `json:"session_id"`
+		Params            *struct {
+			ConversationID    string `json:"conversationId"`
+			ConversationIDAlt string `json:"conversation_id"`
+			SessionID         string `json:"sessionId"`
+			SessionIDAlt      string `json:"session_id"`
+		} `json:"params"`
 	}
 	if len(bytes.TrimSpace(raw)) > 0 {
 		if jerr := json.Unmarshal(raw, &req); jerr != nil {
@@ -261,19 +267,33 @@ func readSteerHookConversationID(stdin io.Reader, hookLabel string) (string, err
 			return trimmed, nil
 		}
 	}
+	if req.Params != nil {
+		for _, cand := range []string{req.Params.ConversationID, req.Params.ConversationIDAlt, req.Params.SessionID, req.Params.SessionIDAlt} {
+			if trimmed := strings.TrimSpace(cand); trimmed != "" {
+				return trimmed, nil
+			}
+		}
+	}
 	return "", nil
 }
 
-func notifySteerDrainedIPC(ctx context.Context, texts []string) {
+func notifySteerDrainedIPC(ctx context.Context, acpSessionID string, texts []string) {
 	sock := strings.TrimSpace(os.Getenv("ACE_LAB_IPC_SOCK"))
 	token := strings.TrimSpace(os.Getenv("ACE_LAB_IPC_TOKEN"))
 	sid := strings.TrimSpace(os.Getenv("ACE_LAB_SESSION_ID"))
 	if sock == "" || sid == "" || len(texts) == 0 {
 		return
 	}
+	acpSID := strings.TrimSpace(acpSessionID)
 	payload, err := json.Marshal(struct {
-		Texts []string `json:"texts"`
-	}{Texts: texts})
+		Texts          []string `json:"texts"`
+		ConversationID string   `json:"conversationId,omitempty"`
+		SessionID      string   `json:"sessionId,omitempty"`
+	}{
+		Texts:          texts,
+		ConversationID: acpSID,
+		SessionID:      acpSID,
+	})
 	if err != nil {
 		return
 	}
@@ -334,7 +354,7 @@ func runInvocationSteerHook(ctx context.Context, stdin io.Reader, stdout io.Writ
 		_, werr := io.WriteString(stdout, "{}\n")
 		return werr
 	}
-	notifySteerDrainedIPC(ctx, texts)
+	notifySteerDrainedIPC(ctx, convID, texts)
 
 	msg := "[User mid-turn steer]: " + strings.Join(texts, "\n")
 	resp := steerInvocationResponse{
@@ -390,7 +410,7 @@ func RunStopHook(ctx context.Context, stdin io.Reader, stdout io.Writer, steerDi
 		_, werr := io.WriteString(stdout, "{}\n")
 		return werr
 	}
-	notifySteerDrainedIPC(ctx, texts)
+	notifySteerDrainedIPC(ctx, convID, texts)
 
 	resp := steerStopResponse{
 		Decision: "continue",

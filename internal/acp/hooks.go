@@ -174,32 +174,56 @@ func (r PreToolUseToolRef) name() string {
 
 // PreToolUseRequest is the JSON body accepted by /internal/ipc/pre-tool-use.
 type PreToolUseRequest struct {
-	Tool         string             `json:"tool,omitempty"`
-	ToolName     string             `json:"toolName,omitempty"`
-	Name         string             `json:"name,omitempty"`
-	ToolAlt      string             `json:"tool_name,omitempty"`
-	Args         json.RawMessage    `json:"args,omitempty"`
-	Arguments    json.RawMessage    `json:"arguments,omitempty"`
-	Input        json.RawMessage    `json:"input,omitempty"`
-	ToolInput    json.RawMessage    `json:"tool_input,omitempty"`
-	ToolInputAlt json.RawMessage    `json:"toolInput,omitempty"`
-	RawInput     json.RawMessage    `json:"rawInput,omitempty"`
-	RawInputAlt  json.RawMessage    `json:"raw_input,omitempty"`
-	ToolCall     *PreToolUseToolRef `json:"toolCall,omitempty"`
-	Params       *struct {
-		Tool         string             `json:"tool,omitempty"`
-		ToolName     string             `json:"toolName,omitempty"`
-		Name         string             `json:"name,omitempty"`
-		ToolAlt      string             `json:"tool_name,omitempty"`
-		Args         json.RawMessage    `json:"args,omitempty"`
-		Arguments    json.RawMessage    `json:"arguments,omitempty"`
-		Input        json.RawMessage    `json:"input,omitempty"`
-		ToolInput    json.RawMessage    `json:"tool_input,omitempty"`
-		ToolInputAlt json.RawMessage    `json:"toolInput,omitempty"`
-		RawInput     json.RawMessage    `json:"rawInput,omitempty"`
-		RawInputAlt  json.RawMessage    `json:"raw_input,omitempty"`
-		ToolCall     *PreToolUseToolRef `json:"toolCall,omitempty"`
+	ConversationID    string             `json:"conversationId,omitempty"`
+	ConversationIDAlt string             `json:"conversation_id,omitempty"`
+	SessionID         string             `json:"sessionId,omitempty"`
+	SessionIDAlt      string             `json:"session_id,omitempty"`
+	Tool              string             `json:"tool,omitempty"`
+	ToolName          string             `json:"toolName,omitempty"`
+	Name              string             `json:"name,omitempty"`
+	ToolAlt           string             `json:"tool_name,omitempty"`
+	Args              json.RawMessage    `json:"args,omitempty"`
+	Arguments         json.RawMessage    `json:"arguments,omitempty"`
+	Input             json.RawMessage    `json:"input,omitempty"`
+	ToolInput         json.RawMessage    `json:"tool_input,omitempty"`
+	ToolInputAlt      json.RawMessage    `json:"toolInput,omitempty"`
+	RawInput          json.RawMessage    `json:"rawInput,omitempty"`
+	RawInputAlt       json.RawMessage    `json:"raw_input,omitempty"`
+	ToolCall          *PreToolUseToolRef `json:"toolCall,omitempty"`
+	Params            *struct {
+		ConversationID    string             `json:"conversationId,omitempty"`
+		ConversationIDAlt string             `json:"conversation_id,omitempty"`
+		SessionID         string             `json:"sessionId,omitempty"`
+		SessionIDAlt      string             `json:"session_id,omitempty"`
+		Tool              string             `json:"tool,omitempty"`
+		ToolName          string             `json:"toolName,omitempty"`
+		Name              string             `json:"name,omitempty"`
+		ToolAlt           string             `json:"tool_name,omitempty"`
+		Args              json.RawMessage    `json:"args,omitempty"`
+		Arguments         json.RawMessage    `json:"arguments,omitempty"`
+		Input             json.RawMessage    `json:"input,omitempty"`
+		ToolInput         json.RawMessage    `json:"tool_input,omitempty"`
+		ToolInputAlt      json.RawMessage    `json:"toolInput,omitempty"`
+		RawInput          json.RawMessage    `json:"rawInput,omitempty"`
+		RawInputAlt       json.RawMessage    `json:"raw_input,omitempty"`
+		ToolCall          *PreToolUseToolRef `json:"toolCall,omitempty"`
 	} `json:"params,omitempty"`
+}
+
+func (r PreToolUseRequest) effectiveACPSessionID() string {
+	for _, cand := range []string{r.ConversationID, r.ConversationIDAlt, r.SessionID, r.SessionIDAlt} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			return trimmed
+		}
+	}
+	if r.Params != nil {
+		for _, cand := range []string{r.Params.ConversationID, r.Params.ConversationIDAlt, r.Params.SessionID, r.Params.SessionIDAlt} {
+			if trimmed := strings.TrimSpace(cand); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 
 func (r PreToolUseRequest) effectiveToolName() string {
@@ -544,6 +568,17 @@ func isSafeReadOnlyNativeTool(name string) bool {
 	}
 }
 
+func resolveIPCSessionID(headerSessionID, acpSessionID string, resolve func(acpSessionID string) (string, bool)) string {
+	if resolve != nil && acpSessionID != "" {
+		if resolved, ok := resolve(acpSessionID); ok {
+			if trimmed := strings.TrimSpace(resolved); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return headerSessionID
+}
+
 // NewPreToolUseIPCHandler serves POST /internal/ipc/pre-tool-use with constant-time bearer auth.
 func NewPreToolUseIPCHandler(mcpSrv *mcp.Server, lookup func(sessionID string) (policy.SessionContext, bool, bool)) http.HandlerFunc {
 	return NewPreToolUseIPCHandlerWithPolicy(mcpSrv, func(sessionID string) (PreToolUsePolicy, bool) {
@@ -557,6 +592,17 @@ func NewPreToolUseIPCHandler(mcpSrv *mcp.Server, lookup func(sessionID string) (
 
 // NewPreToolUseIPCHandlerWithPolicy serves POST /internal/ipc/pre-tool-use using full PreToolUsePolicy flags.
 func NewPreToolUseIPCHandlerWithPolicy(mcpSrv *mcp.Server, lookup func(sessionID string) (PreToolUsePolicy, bool)) http.HandlerFunc {
+	return NewPreToolUseIPCHandlerWithPolicyAndResolver(mcpSrv, lookup, nil)
+}
+
+// NewPreToolUseIPCHandlerWithPolicyAndResolver serves POST /internal/ipc/pre-tool-use using full
+// PreToolUsePolicy flags, resolving the true ace-lab session ID from the hook payload's
+// conversationId/sessionId via resolve before falling back to X-Ace-Session-ID.
+func NewPreToolUseIPCHandlerWithPolicyAndResolver(
+	mcpSrv *mcp.Server,
+	lookup func(sessionID string) (PreToolUsePolicy, bool),
+	resolve func(acpSessionID string) (string, bool),
+) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
 		if mcpSrv != nil {
@@ -573,20 +619,6 @@ func NewPreToolUseIPCHandlerWithPolicy(mcpSrv *mcp.Server, lookup func(sessionID
 				}
 				return
 			}
-		}
-		pol, ok := lookup(sessionID)
-		if !ok {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			if err := json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]string{
-					"code":    "forbidden",
-					"message": "unknown session",
-				},
-			}); err != nil {
-				return
-			}
-			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req PreToolUseRequest
@@ -603,6 +635,34 @@ func NewPreToolUseIPCHandlerWithPolicy(mcpSrv *mcp.Server, lookup func(sessionID
 			}
 			return
 		}
+		targetSessionID := resolveIPCSessionID(sessionID, req.effectiveACPSessionID(), resolve)
+		if lookup == nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"code":    "forbidden",
+					"message": "unknown session",
+				},
+			}); err != nil {
+				return
+			}
+			return
+		}
+		pol, ok := lookup(targetSessionID)
+		if !ok {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"code":    "forbidden",
+					"message": "unknown session",
+				},
+			}); err != nil {
+				return
+			}
+			return
+		}
 		decision := EvaluatePreToolUseRequestWithPolicy(req, pol)
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(decision); err != nil {
@@ -613,6 +673,17 @@ func NewPreToolUseIPCHandlerWithPolicy(mcpSrv *mcp.Server, lookup func(sessionID
 
 // NewSteerDrainedIPCHandler serves POST /internal/ipc/steer-drained with constant-time bearer auth.
 func NewSteerDrainedIPCHandler(mcpSrv *mcp.Server, mgr *WorkerManager) http.HandlerFunc {
+	return NewSteerDrainedIPCHandlerWithResolver(mcpSrv, mgr, nil)
+}
+
+// NewSteerDrainedIPCHandlerWithResolver serves POST /internal/ipc/steer-drained with constant-time
+// bearer auth, resolving the true ace-lab session ID from the payload's conversationId/sessionId
+// via resolve before falling back to X-Ace-Session-ID.
+func NewSteerDrainedIPCHandlerWithResolver(
+	mcpSrv *mcp.Server,
+	mgr *WorkerManager,
+	resolve func(acpSessionID string) (string, bool),
+) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
 		if mcpSrv != nil {
@@ -630,37 +701,19 @@ func NewSteerDrainedIPCHandler(mcpSrv *mcp.Server, mgr *WorkerManager) http.Hand
 				return
 			}
 		}
-		if sessionID == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			if err := json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]string{
-					"code":    "forbidden",
-					"message": "unknown session",
-				},
-			}); err != nil {
-				return
-			}
-			return
-		}
-		if mgr != nil {
-			if _, err := mgr.getSession(sessionID); err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				if eerr := json.NewEncoder(w).Encode(map[string]any{
-					"error": map[string]string{
-						"code":    "forbidden",
-						"message": "unknown session",
-					},
-				}); eerr != nil {
-					return
-				}
-				return
-			}
-		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		var req struct {
-			Texts []string `json:"texts"`
+			Texts             []string `json:"texts"`
+			ConversationID    string   `json:"conversationId,omitempty"`
+			ConversationIDAlt string   `json:"conversation_id,omitempty"`
+			SessionID         string   `json:"sessionId,omitempty"`
+			SessionIDAlt      string   `json:"session_id,omitempty"`
+			Params            *struct {
+				ConversationID    string `json:"conversationId,omitempty"`
+				ConversationIDAlt string `json:"conversation_id,omitempty"`
+				SessionID         string `json:"sessionId,omitempty"`
+				SessionIDAlt      string `json:"session_id,omitempty"`
+			} `json:"params,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 			w.Header().Set("Content-Type", "application/json")
@@ -675,8 +728,52 @@ func NewSteerDrainedIPCHandler(mcpSrv *mcp.Server, mgr *WorkerManager) http.Hand
 			}
 			return
 		}
+		var acpSID string
+		for _, cand := range []string{req.ConversationID, req.ConversationIDAlt, req.SessionID, req.SessionIDAlt} {
+			if trimmed := strings.TrimSpace(cand); trimmed != "" {
+				acpSID = trimmed
+				break
+			}
+		}
+		if acpSID == "" && req.Params != nil {
+			for _, cand := range []string{req.Params.ConversationID, req.Params.ConversationIDAlt, req.Params.SessionID, req.Params.SessionIDAlt} {
+				if trimmed := strings.TrimSpace(cand); trimmed != "" {
+					acpSID = trimmed
+					break
+				}
+			}
+		}
+		targetSessionID := resolveIPCSessionID(sessionID, acpSID, resolve)
+		if targetSessionID == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"code":    "forbidden",
+					"message": "unknown session",
+				},
+			}); err != nil {
+				return
+			}
+			return
+		}
+		if mgr != nil {
+			if _, err := mgr.getSession(targetSessionID); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				if eerr := json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]string{
+						"code":    "forbidden",
+						"message": "unknown session",
+					},
+				}); eerr != nil {
+					return
+				}
+				return
+			}
+		}
 		if mgr != nil && len(req.Texts) > 0 {
-			mgr.RecordMidTurnSteer(sessionID, req.Texts...)
+			mgr.RecordMidTurnSteer(targetSessionID, req.Texts...)
 		}
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(map[string]bool{"ok": true}); err != nil {
