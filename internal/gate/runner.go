@@ -131,6 +131,11 @@ func WithGateKnowledgeDir(dir string) GateOption {
 	return func(g *GateRunner) { g.knowledgeDir = strings.TrimSpace(dir) }
 }
 
+// WithGateLinterOptions configures knowledge.LinterOptions for pre-linting captured review proposals.
+func WithGateLinterOptions(opts knowledge.LinterOptions) GateOption {
+	return func(g *GateRunner) { g.linterOpts = opts }
+}
+
 type replanEntry struct {
 	maxSame int
 	tracker *acp.ReplanTracker
@@ -149,6 +154,7 @@ type GateRunner struct {
 	middleware   *acp.MiddlewareChain
 	clock        config.Clock
 	knowledgeDir string
+	linterOpts   knowledge.LinterOptions
 
 	mu      sync.Mutex
 	replans map[string]replanEntry
@@ -359,7 +365,7 @@ func (g *GateRunner) Run(ctx context.Context, req GateRunRequest) (GateRunResult
 		g.persistReviewVerdict(ctx, req.SessionID, req.TurnSeq, rv)
 		if g.store != nil && (len(rv.Findings) > 0 || len(rv.ResolvedFindings) > 0) {
 			if _, cerr := CaptureReviewFindingsAsProposals(
-				ctx, g.store, req.SessionID, req.TurnSeq, nil, req.ChangedFiles, rv, g.knowledgeDir,
+				ctx, g.store, req.SessionID, req.TurnSeq, nil, req.ChangedFiles, rv, g.knowledgeDir, g.linterOpts,
 			); cerr != nil {
 				if err != nil {
 					err = errors.Join(err, cerr)
@@ -621,6 +627,7 @@ func CaptureReviewFindingsAsProposals(
 	changedFiles []string,
 	rv ReviewVerdictRecord,
 	knowledgeDir string,
+	linterOpts ...knowledge.LinterOptions,
 ) (int, error) {
 	if store == nil {
 		return 0, errors.New("gate: nil db store")
@@ -628,6 +635,11 @@ func CaptureReviewFindingsAsProposals(
 	tagged := collectTaggedReviewFindings(rv)
 	if len(tagged) == 0 {
 		return 0, nil
+	}
+
+	var opts knowledge.LinterOptions
+	if len(linterOpts) > 0 {
+		opts = linterOpts[0]
 	}
 
 	sessPtr, lookedUpProj, err := lookupSessionContext(ctx, store, sessionID)
@@ -669,7 +681,7 @@ func CaptureReviewFindingsAsProposals(
 			ChangedFiles: changedFiles,
 			Confidence:   conf,
 			FactKind:     "review_lesson",
-		}, knowledgeDir, knowledge.LinterOptions{}, 0)
+		}, knowledgeDir, opts, 0)
 		prop.CriticVerdict = "skipped"
 
 		inserted, _, ierr := store.InsertKnowledgeProposal(ctx, prop)
@@ -954,7 +966,7 @@ func harvestFlowNodeReviews(ctx context.Context, store *db.Store, opts ReflectOp
 	query := `
 		SELECT id, run_id, project_id, worker_session_id, title, COALESCE(review_verdict_json, '')
 		FROM flow_nodes
-		WHERE review_verdict_json IS NOT NULL AND trim(review_verdict_json) != ''`
+		WHERE review_verdict_json IS NOT NULL AND trim(review_verdict_json) != '' AND node_kind != 'select'`
 	var args []any
 	if sid := strings.TrimSpace(opts.SessionID); sid != "" {
 		query += ` AND worker_session_id = ?`

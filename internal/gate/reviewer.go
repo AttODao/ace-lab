@@ -14,6 +14,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/glob"
+	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/visual"
 	"github.com/oklog/ulid/v2"
 )
@@ -217,10 +218,43 @@ func prependEvidenceBoundary(prompt string) string {
 	return EvidenceDataBoundaryPrompt + "\n\n" + trimmed
 }
 
+func prepareCleanSessionMCP(mcpSrv *mcp.Server, cfg *acp.SessionConfig) (func(), error) {
+	if cfg == nil {
+		return func() {}, errors.New("gate: nil session config")
+	}
+	if mcpSrv == nil {
+		cfg.ACECommand = ""
+		cfg.IPCSock = ""
+		cfg.IPCToken = ""
+		return func() {}, nil
+	}
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		return func() {}, fmt.Errorf("gate: mint clean session ipc token: %w", err)
+	}
+	cfg.IPCToken = token
+	if err := mcpSrv.RegisterSession(cfg.SessionID, cfg.IPCToken, &mcp.SessionState{
+		Policy:       cfg.PolicyContext,
+		Profile:      cfg.Profile,
+		IsFlowWorker: false,
+	}); err != nil {
+		return func() {}, fmt.Errorf("gate: register clean session mcp: %w", err)
+	}
+	if !mcpSrv.AdvanceTurn(cfg.SessionID, 1) {
+		mcpSrv.UnregisterSession(cfg.SessionID)
+		return func() {}, fmt.Errorf("gate: advance clean session mcp turn: session %s not found", cfg.SessionID)
+	}
+	sessionID := cfg.SessionID
+	return func() {
+		mcpSrv.UnregisterSession(sessionID)
+	}, nil
+}
+
 // ACPReviewer implements Reviewer using a fresh clean-context read_only session/new in internal/acp.
 type ACPReviewer struct {
 	Manager *acp.WorkerManager
 	BaseCfg acp.SessionConfig
+	MCP     *mcp.Server
 }
 
 // Review starts a fresh clean-context read_only reviewer session (never session/fork,
@@ -237,6 +271,11 @@ func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp Rev
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	cfg.PolicyContext.EditStrategyMode = "read_only"
 	cfg.PolicyContext.SessionID = cfg.SessionID
+	cleanup, merr := prepareCleanSessionMCP(a.MCP, &cfg)
+	if merr != nil {
+		return ReviewerResponse{}, merr
+	}
+	defer cleanup()
 	if _, err := a.Manager.SpawnReviewerSession(ctx, cfg); err != nil {
 		return ReviewerResponse{}, err
 	}
@@ -280,6 +319,7 @@ func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp Rev
 type ACPVLMInspector struct {
 	Manager *acp.WorkerManager
 	BaseCfg acp.SessionConfig
+	MCP     *mcp.Server
 }
 
 // Inspect starts a fresh clean-context reviewer session/new and submits image blocks.
@@ -295,6 +335,11 @@ func (a *ACPVLMInspector) Inspect(ctx context.Context, req visual.VLMRequest) (r
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	cfg.PolicyContext.EditStrategyMode = "read_only"
 	cfg.PolicyContext.SessionID = cfg.SessionID
+	cleanup, merr := prepareCleanSessionMCP(a.MCP, &cfg)
+	if merr != nil {
+		return visual.VLMResponse{}, merr
+	}
+	defer cleanup()
 	if _, err := a.Manager.SpawnReviewerSession(ctx, cfg); err != nil {
 		return visual.VLMResponse{}, err
 	}
@@ -373,6 +418,7 @@ type Selector interface {
 type ACPAnonymousSelector struct {
 	Manager *acp.WorkerManager
 	BaseCfg acp.SessionConfig
+	MCP     *mcp.Server
 }
 
 var _ Selector = (*ACPAnonymousSelector)(nil)
@@ -551,6 +597,11 @@ func (a *ACPAnonymousSelector) Select(ctx context.Context, req SelectionRequest)
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
 	cfg.PolicyContext.EditStrategyMode = "read_only"
 	cfg.PolicyContext.SessionID = cfg.SessionID
+	cleanup, merr := prepareCleanSessionMCP(a.MCP, &cfg)
+	if merr != nil {
+		return SelectionResult{}, merr
+	}
+	defer cleanup()
 	if _, err := a.Manager.SpawnReviewerSession(ctx, cfg); err != nil {
 		return SelectionResult{}, err
 	}

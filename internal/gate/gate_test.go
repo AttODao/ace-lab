@@ -3,6 +3,7 @@ package gate
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -2069,5 +2070,379 @@ func TestEvidenceDataBoundaryPromptsAndACPAnonymousSelector(t *testing.T) {
 		Candidates: cands,
 	}); !errors.Is(serr, ErrInvalidSelectionChoice) {
 		t.Fatalf("expected ErrInvalidSelectionChoice on non-JSON reply, got %v", serr)
+	}
+}
+
+func TestPrepareCleanSessionMCPAndReviewerMCPAuth(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 6, 5, 10, 0, 0, 0, time.UTC))
+	base, store, bs, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	fakeACPBin := buildFakeACP(t, base)
+	mcpSrv := mcp.NewServer(store, bs, policy.NewBroker(nil), mcp.WithClock(clock))
+
+	// 1. MCP != nil mints a 64-char hex (32-byte) token, registers & advances turn, and unregisters on cleanup.
+	cfgAuth := acp.SessionConfig{
+		SessionID:    "rev-mcp-auth-1",
+		WorktreePath: base,
+		ACECommand:   fakeACPBin,
+		IPCSock:      filepath.Join(base, "ipc.sock"),
+		PolicyContext: policy.SessionContext{
+			SessionID:        "rev-mcp-auth-1",
+			WorktreePath:     base,
+			EditStrategyMode: "read_only",
+		},
+	}
+	cfgAuth.Profile.EditStrategy.Mode = "read_only"
+
+	cleanup, err := prepareCleanSessionMCP(mcpSrv, &cfgAuth)
+	if err != nil {
+		t.Fatalf("prepareCleanSessionMCP(mcpSrv): %v", err)
+	}
+	if len(cfgAuth.IPCToken) != 64 {
+		t.Fatalf("expected 64-char hex IPCToken, got len=%d (%q)", len(cfgAuth.IPCToken), cfgAuth.IPCToken)
+	}
+	rawTok, derr := hex.DecodeString(cfgAuth.IPCToken)
+	if derr != nil || len(rawTok) != 32 {
+		t.Fatalf("IPCToken is not valid 32-byte hex: len=%d err=%v", len(rawTok), derr)
+	}
+	if status := mcpSrv.Authenticate(cfgAuth.SessionID, "Bearer "+cfgAuth.IPCToken); status != 0 {
+		t.Fatalf("Authenticate with minted token returned %d, want 0", status)
+	}
+	if status := mcpSrv.Authenticate(cfgAuth.SessionID, "Bearer "+strings.Repeat("0", 64)); status != http.StatusForbidden {
+		t.Fatalf("Authenticate with wrong token returned %d, want %d", status, http.StatusForbidden)
+	}
+	if !mcpSrv.UpdateSessionPolicy(cfgAuth.SessionID, nil) {
+		t.Fatal("expected registered MCP session to be present before cleanup")
+	}
+
+	cleanup()
+	if status := mcpSrv.Authenticate(cfgAuth.SessionID, "Bearer "+cfgAuth.IPCToken); status != http.StatusForbidden {
+		t.Fatalf("Authenticate after cleanup returned %d, want %d", status, http.StatusForbidden)
+	}
+	if mcpSrv.UpdateSessionPolicy(cfgAuth.SessionID, nil) {
+		t.Fatal("expected MCP session to be unregistered after cleanup")
+	}
+
+	// 2. MCP == nil clears ACECommand, IPCSock, and IPCToken and returns a safe no-op cleanup.
+	cfgNoMCP := acp.SessionConfig{
+		SessionID:  "rev-mcp-nil-1",
+		ACECommand: "/usr/bin/ace-lab",
+		IPCSock:    filepath.Join(base, "ipc.sock"),
+		IPCToken:   "stale-token",
+	}
+	cleanupNil, err := prepareCleanSessionMCP(nil, &cfgNoMCP)
+	if err != nil {
+		t.Fatalf("prepareCleanSessionMCP(nil): %v", err)
+	}
+	if cfgNoMCP.ACECommand != "" || cfgNoMCP.IPCSock != "" || cfgNoMCP.IPCToken != "" {
+		t.Fatalf("expected ACECommand/IPCSock/IPCToken cleared when MCP==nil, got cmd=%q sock=%q tok=%q",
+			cfgNoMCP.ACECommand, cfgNoMCP.IPCSock, cfgNoMCP.IPCToken)
+	}
+	cleanupNil()
+
+	// 3. End-to-end ACPReviewer, ACPVLMInspector, and ACPAnonymousSelector with MCP != nil.
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithClock(clock),
+		acp.WithManagerLimits(4, 0, 0, 0, 0),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	baseCfg := acp.SessionConfig{
+		EngineID:       "fake",
+		EngineSpec:     config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: true},
+		ModelID:        "fake-m",
+		RoleID:         config.RoleReviewer,
+		WorktreePath:   base,
+		RuntimeDir:     filepath.Join(base, "rt-mcp"),
+		SteerDir:       filepath.Join(base, "steer-mcp"),
+		ACECommand:     fakeACPBin,
+		HookBinary:     fakeACPBin,
+		HookArgsPrefix: []string{"--run-hook"},
+		IPCSock:        filepath.Join(base, "ipc.sock"),
+	}
+
+	rev := &ACPReviewer{Manager: mgr, BaseCfg: baseCfg, MCP: mcpSrv}
+	if _, rerr := rev.Review(ctx, ReviewerRequest{
+		SessionID: "s-mcp-rev", Stage: 1, Round: 0, ChangedFiles: []string{"a.go"}, ChangedLines: 10, Prompt: "audit",
+	}); rerr != nil {
+		t.Fatalf("ACPReviewer.Review with MCP: %v", rerr)
+	}
+
+	vlm := &ACPVLMInspector{Manager: mgr, BaseCfg: baseCfg, MCP: mcpSrv}
+	if _, verr := vlm.Inspect(ctx, visual.VLMRequest{CheckName: "ui-mcp", Round: 0}); verr != nil {
+		t.Fatalf("ACPVLMInspector.Inspect with MCP: %v", verr)
+	}
+
+	capturePath := filepath.Join(base, "sel-mcp-capture.jsonl")
+	mockSelBin := writeMockSelectorACP(t, base, "mock-sel-mcp.sh", `{"chosen":"A","why":"clean"}`, capturePath)
+	selCfg := baseCfg
+	selCfg.EngineID = "mock-sel-mcp"
+	selCfg.EngineSpec = config.EngineSpec{Command: mockSelBin}
+	sel := &ACPAnonymousSelector{Manager: mgr, BaseCfg: selCfg, MCP: mcpSrv}
+	selRes, serr := sel.Select(ctx, SelectionRequest{
+		TaskKey: "task-mcp",
+		Prompt:  "pick best",
+		Candidates: []SelectionCandidate{
+			{ID: "cand-1", DiffSummary: "small"},
+			{ID: "cand-2", DiffSummary: "large"},
+		},
+	})
+	if serr != nil || selRes.ZeroToken || selRes.ChosenLabel != "A" {
+		t.Fatalf("ACPAnonymousSelector.Select with MCP unexpected: res=%+v err=%v", selRes, serr)
+	}
+	if mgr.ForkCount() != 0 {
+		t.Fatalf("expected 0 forks with MCP reviewer/selector sessions, got %d", mgr.ForkCount())
+	}
+}
+
+func TestReflectFromHistorySkipsSelectFlowNodes(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 6, 5, 12, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('proj-sel', 'SL', 'S', 'Select', ?, 'purple', ?);`, base, now,
+	); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO sessions(id, primary_project_id, title, source, worktree_path, engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+		VALUES ('s-sel', 'proj-sel', 'select session', 'web', ?, 'e', 'm', 'p', 'idle', ?);`, base, now,
+	); err != nil {
+		t.Fatalf("seed session: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, origin_session_id, title, status, created_at)
+		VALUES ('run-sel', 'proj-sel', 's-sel', 'selection wave', 'completed', ?);`, now,
+	); err != nil {
+		t.Fatalf("seed flow_run: %v", err)
+	}
+
+	selJSON, err := json.Marshal(SelectionResult{
+		ChosenID:    "cand-1",
+		ChosenLabel: "A",
+		LabelMap:    map[string]string{"A": "cand-1", "B": "cand-2"},
+		Why:         "clean minimal diff",
+		ZeroToken:   false,
+	})
+	if err != nil {
+		t.Fatalf("marshal SelectionResult: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, node_kind, project_id, title, worker_session_id, status, review_verdict_json, updated_at)
+		VALUES ('node-select-1', 'run-sel', 'select', 'proj-sel', 'pick winner', 's-sel', 'completed', ?, ?),
+		       ('node-select-2', 'run-sel', 'select', 'proj-sel', 'pick winner incompatible shape', 's-sel', 'completed', '{"chosen_id":"cand-2","findings":123}', ?);`,
+		string(selJSON), now+1, now+2,
+	); err != nil {
+		t.Fatalf("seed select flow_nodes: %v", err)
+	}
+
+	// Only select nodes have review_verdict_json -> ScannedFlowNodes MUST be 0 and KeepBase MUST be true.
+	sum, err := ReflectFromHistory(ctx, store, ReflectOptions{
+		ProjectID: "proj-sel",
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatalf("ReflectFromHistory with only select flow_nodes: %v", err)
+	}
+	if !sum.KeepBase || sum.ScannedFlowNodes != 0 || sum.ReviewFindingsSeen != 0 || sum.ProposalsInserted != 0 {
+		t.Fatalf("expected select flow_nodes skipped (KeepBase=true, ScannedFlowNodes=0), got %+v", sum)
+	}
+
+	// Adding a non-select node with a real ReviewVerdictRecord is still harvested while select nodes remain skipped.
+	agentRV, err := json.Marshal(ReviewVerdictRecord{
+		Triggered:        true,
+		Stage1:           "pass",
+		Stage2:           "pass",
+		Rounds:           1,
+		Verdict:          "pass",
+		ResolvedFindings: []string{"Validate flow node kind before decoding review verdicts"},
+	})
+	if err != nil {
+		t.Fatalf("marshal agent ReviewVerdictRecord: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, node_kind, project_id, title, worker_session_id, status, review_verdict_json, updated_at)
+		VALUES ('node-agent-1', 'run-sel', 'agent', 'proj-sel', 'implement fix', 's-sel', 'completed', ?, ?);`,
+		string(agentRV), now+3,
+	); err != nil {
+		t.Fatalf("seed agent flow_node: %v", err)
+	}
+
+	sum2, err := ReflectFromHistory(ctx, store, ReflectOptions{
+		ProjectID: "proj-sel",
+		Clock:     clock,
+	})
+	if err != nil {
+		t.Fatalf("ReflectFromHistory with select + agent flow_nodes: %v", err)
+	}
+	if sum2.KeepBase || sum2.ScannedFlowNodes != 1 || sum2.ReviewFindingsSeen != 1 || sum2.ProposalsInserted != 1 {
+		t.Fatalf("expected exactly 1 agent flow_node scanned and 1 proposal inserted, got %+v", sum2)
+	}
+}
+
+func TestCaptureReviewFindingsAsProposalsLinterOptions(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 6, 5, 11, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('proj-lint', 'LN', 'L', 'Lint', ?, 'green', ?);`, base, now,
+	); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	for _, sid := range []string{"s-lint-default", "s-lint-gf", "s-lint-stale", "s-lint-runner"} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions(id, primary_project_id, title, source, worktree_path, engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+			VALUES (?, 'proj-lint', ?, 'web', ?, 'e', 'm', 'p', 'running', ?);`,
+			sid, sid, base, now,
+		); err != nil {
+			t.Fatalf("seed session %s: %v", sid, err)
+		}
+	}
+
+	// Build a knowledgeDir containing a 180-line skill (> MaxLayerASkillLines = 150).
+	kDir := filepath.Join(base, "knowledge")
+	skillDir := filepath.Join(kDir, "skills", "legacy-big")
+	if err := os.MkdirAll(skillDir, 0o700); err != nil {
+		t.Fatalf("mkdir skillDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(kDir, "OWNER_PROFILE.md"), []byte("# Owner\nKeep code clean.\n"), 0o600); err != nil {
+		t.Fatalf("write OWNER_PROFILE.md: %v", err)
+	}
+	var skillLines strings.Builder
+	for i := 1; i <= 180; i++ {
+		fmt.Fprintf(&skillLines, "line %d of legacy skill\n", i)
+	}
+	if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(skillLines.String()), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	cleanRV := ReviewVerdictRecord{
+		Triggered:        true,
+		Stage1:           "pass",
+		Stage2:           "pass",
+		Rounds:           1,
+		Verdict:          "pass",
+		ResolvedFindings: []string{"Preserve deterministic ordering when serializing gate reports"},
+	}
+
+	// 1. Without GrandfatheredSkills, the >150L skill causes lint_status="failed".
+	ins, err := CaptureReviewFindingsAsProposals(ctx, store, "s-lint-default", 1, nil, []string{"internal/gate/runner.go"}, cleanRV, kDir)
+	if err != nil || ins != 1 {
+		t.Fatalf("CaptureReviewFindingsAsProposals default: ins=%d err=%v", ins, err)
+	}
+
+	// 2. With GrandfatheredSkills baseline >= 180, the grandfathered skill does NOT cause false lint_status="failed".
+	gfOpts := knowledge.LinterOptions{
+		GrandfatheredSkills: map[string]int{"legacy-big": 180},
+		StaleTerms:          []string{"legacy-v1-daemon"},
+	}
+	ins, err = CaptureReviewFindingsAsProposals(ctx, store, "s-lint-gf", 1, nil, []string{"internal/gate/runner.go"}, cleanRV, kDir, gfOpts)
+	if err != nil || ins != 1 {
+		t.Fatalf("CaptureReviewFindingsAsProposals grandfathered: ins=%d err=%v", ins, err)
+	}
+
+	// 3. Configured StaleTerms marks matching finding as lint_status="failed".
+	staleRV := ReviewVerdictRecord{
+		Triggered: true,
+		Stage1:    "fail",
+		Rounds:    1,
+		Verdict:   "fail",
+		Findings:  []string{"Avoid invoking legacy-v1-daemon during startup"},
+	}
+	ins, err = CaptureReviewFindingsAsProposals(ctx, store, "s-lint-stale", 1, nil, []string{"internal/gate/runner.go"}, staleRV, kDir, gfOpts)
+	if err != nil || ins != 1 {
+		t.Fatalf("CaptureReviewFindingsAsProposals stale term: ins=%d err=%v", ins, err)
+	}
+
+	// 4. GateRunner with WithGateKnowledgeDir + WithGateLinterOptions propagates LinterOptions into CaptureReviewFindingsAsProposals.
+	seedCheckpoint(t, store, "s-lint-runner", 1, "check linter opts", "internal/gate/runner.go", "none", nil, now)
+	rev := &scriptedReviewer{
+		handler: func(req ReviewerRequest) (ReviewerResponse, error) {
+			if req.Round == 0 && req.Stage == 1 {
+				return ReviewerResponse{
+					Verdict: "fail",
+					Findings: []string{
+						"Keep reviewer sessions isolated from implementer history",
+						"Do not reference legacy-v1-daemon in gate runner",
+					},
+				}, nil
+			}
+			return ReviewerResponse{Verdict: "pass"}, nil
+		},
+	}
+	gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}),
+		WithGateStore(store),
+		WithGatePolicy(policy.NewBroker(nil)),
+		WithGateReviewer(rev),
+		WithGateKnowledgeDir(kDir),
+		WithGateLinterOptions(gfOpts),
+		WithGateClock(clock),
+	)
+	prof := config.ModelBehaviorProfile{}
+	prof.WorkflowPolicy.ReviewStrictness = "mandatory"
+	runRes, runErr := gr.Run(ctx, GateRunRequest{
+		SessionID:    "s-lint-runner",
+		TurnSeq:      1,
+		WorktreePath: base,
+		ChangedFiles: []string{"internal/gate/runner.go"},
+		Profile:      prof,
+		AutoReturnFn: func(_ context.Context, _ string, _ int, _ []string) error { return nil },
+	})
+	if runErr != nil || runRes.VerificationStatus != "passed" {
+		t.Fatalf("GateRunner with LinterOptions failed: res=%+v err=%v", runRes, runErr)
+	}
+
+	props, err := store.ListKnowledgeProposals(ctx, "pending", 50)
+	if err != nil {
+		t.Fatalf("ListKnowledgeProposals: %v", err)
+	}
+	if len(props) != 5 {
+		t.Fatalf("expected 5 captured proposals, got %d", len(props))
+	}
+	var sawDefaultFail, sawGFPass, sawStaleFail, sawRunnerPass, sawRunnerStaleFail bool
+	for _, p := range props {
+		if p.SessionID == nil {
+			t.Fatalf("proposal missing session_id: %+v", p)
+		}
+		switch *p.SessionID {
+		case "s-lint-default":
+			sawDefaultFail = true
+			if p.LintStatus != "failed" || !strings.Contains(p.LintReport, "skill_max_lines") {
+				t.Fatalf("expected default capture failed due to skill_max_lines, got %+v", p)
+			}
+		case "s-lint-gf":
+			sawGFPass = true
+			if p.LintStatus != "passed" {
+				t.Fatalf("expected grandfathered capture lint_status=passed, got %+v", p)
+			}
+		case "s-lint-stale":
+			sawStaleFail = true
+			if p.LintStatus != "failed" || !strings.Contains(p.LintReport, "stale_term") {
+				t.Fatalf("expected stale-term capture lint_status=failed (stale_term), got %+v", p)
+			}
+		case "s-lint-runner":
+			if strings.Contains(p.Lesson, "legacy-v1-daemon") {
+				sawRunnerStaleFail = true
+				if p.LintStatus != "failed" || !strings.Contains(p.LintReport, "stale_term") {
+					t.Fatalf("expected GateRunner stale-term proposal failed, got %+v", p)
+				}
+			} else {
+				sawRunnerPass = true
+				if p.LintStatus != "passed" {
+					t.Fatalf("expected GateRunner clean proposal passed with grandfathered skill, got %+v", p)
+				}
+			}
+		}
+	}
+	if !sawDefaultFail || !sawGFPass || !sawStaleFail || !sawRunnerPass || !sawRunnerStaleFail {
+		t.Fatalf("missing expected proposal checks: default=%v gf=%v stale=%v runnerPass=%v runnerStale=%v",
+			sawDefaultFail, sawGFPass, sawStaleFail, sawRunnerPass, sawRunnerStaleFail)
 	}
 }
