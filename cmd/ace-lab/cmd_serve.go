@@ -134,12 +134,26 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	if bundle.Routing.Roles == nil {
-		b := config.RoleBinding{Engine: "fixture-engine", Model: "fixture-model", BehaviorProfile: "fixture-profile", Vision: true}
+		b := config.RoleBinding{Engine: "fixture-engine", Model: "fixture-model", DefaultEffort: "medium", BehaviorProfile: "fixture-profile", Vision: true}
 		bundle.Routing.Roles = map[config.RoleID]config.RoleBinding{
 			config.RoleArchitect:   b,
 			config.RoleImplementer: b,
 			config.RoleReviewer:    b,
 			config.RoleFast:        b,
+		}
+		if len(bundle.Routing.Models) == 0 {
+			vis := true
+			bundle.Routing.Models = []config.ModelCatalogEntry{
+				{
+					Model:           "fixture-model",
+					DisplayName:     "Fixture Model",
+					Engine:          "fixture-engine",
+					BehaviorProfile: "fixture-profile",
+					Efforts:         []string{"low", "medium", "high"},
+					DefaultEffort:   "medium",
+					Vision:          &vis,
+				},
+			}
 		}
 	}
 	if bundle.Profiles == nil {

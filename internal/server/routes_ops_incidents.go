@@ -44,6 +44,48 @@ type reversibleFactView struct {
 	Timestamp int64  `json:"timestamp"`
 }
 
+type modelCatalogItemView struct {
+	ModelID              string   `json:"model_id"`
+	DisplayName          string   `json:"display_name"`
+	EngineID             string   `json:"engine_id"`
+	BehaviorProfileID    string   `json:"behavior_profile_id"`
+	Efforts              []string `json:"efforts"`
+	DefaultEffort        string   `json:"default_effort"`
+	SupportsMidTurnSteer bool     `json:"supports_mid_turn_steer"`
+	Vision               bool     `json:"vision"`
+}
+
+func (s *Server) availableModelViews(bundle *config.Bundle) []modelCatalogItemView {
+	if bundle == nil {
+		return []modelCatalogItemView{}
+	}
+	entries := bundle.ResolvedModelCatalog()
+	out := make([]modelCatalogItemView, 0, len(entries))
+	for _, entry := range entries {
+		displayName := strings.TrimSpace(entry.DisplayName)
+		if displayName == "" {
+			displayName = entry.Model
+		}
+		efforts := entry.Efforts
+		if efforts == nil {
+			efforts = []string{}
+		}
+		vision := entry.Vision != nil && *entry.Vision
+		supportsSteer := bundle.Engines.Engines[entry.Engine].SupportsMidTurnSteer
+		out = append(out, modelCatalogItemView{
+			ModelID:              entry.Model,
+			DisplayName:          displayName,
+			EngineID:             entry.Engine,
+			BehaviorProfileID:    entry.BehaviorProfile,
+			Efforts:              efforts,
+			DefaultEffort:        entry.DefaultEffort,
+			SupportsMidTurnSteer: supportsSteer,
+			Vision:               vision,
+		})
+	}
+	return out
+}
+
 func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	rows, err := s.store.Reader().QueryContext(ctx, `
@@ -111,10 +153,11 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 		"reversible_facts": facts,
 		"scheduled_jobs":   jobs,
 		"engine_inspector": map[string]any{
-			"engines":  s.bundle.Engines.Engines,
-			"routing":  s.bundle.Routing,
-			"profiles": s.bundle.Profiles,
-			"audits":   audits,
+			"engines":          s.bundle.Engines.Engines,
+			"routing":          s.bundle.Routing,
+			"profiles":         s.bundle.Profiles,
+			"audits":           audits,
+			"available_models": s.availableModelViews(&s.bundle),
 		},
 		"knowledge_flags": map[string]any{
 			"knowledge_dir":        s.cfg.KnowledgeDir,
@@ -380,10 +423,12 @@ func (s *Server) createRollingIncidentSession(ctx context.Context, jobID string,
 	engineID := "default"
 	modelID := "default"
 	profID := "default"
+	effort := ""
 	if b, ok := s.findRoleBinding(roleID); ok {
 		engineID = b.Engine
 		modelID = b.Model
 		profID = b.BehaviorProfile
+		effort = s.resolveDefaultEffort(engineID, modelID, &b)
 	}
 	var primaryPtr *string
 	wt := s.scratchDirForSession(sid)
@@ -409,6 +454,7 @@ func (s *Server) createRollingIncidentSession(ctx context.Context, jobID string,
 		RoleID:            roleID,
 		EngineID:          engineID,
 		ModelID:           modelID,
+		Effort:            effort,
 		BehaviorProfileID: profID,
 		AttentionState:    "idle",
 		UpdatedAt:         nowUnix,

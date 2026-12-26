@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -67,6 +68,18 @@ func (s *Server) findRoleBinding(roleID string) (config.RoleBinding, bool) {
 		return b, true
 	}
 	return config.RoleBinding{}, false
+}
+
+func (s *Server) resolveDefaultEffort(engineID, modelID string, roleBinding *config.RoleBinding) string {
+	if roleBinding != nil && engineID == roleBinding.Engine && modelID == roleBinding.Model {
+		if eff := strings.TrimSpace(roleBinding.DefaultEffort); eff != "" {
+			return eff
+		}
+	}
+	if cat, ok := s.bundle.FindModelCatalogEntry(engineID, modelID); ok {
+		return strings.TrimSpace(cat.DefaultEffort)
+	}
+	return ""
 }
 
 func (s *Server) buildPolicyContext(ctx context.Context, row sessionRow) policy.SessionContext {
@@ -271,10 +284,11 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"active_now":      activeNow,
 			"recent":          recent,
 		},
-		"active_flows": flows,
-		"events_delta": eventsDelta,
-		"has_more":     hasMore,
-		"latest_seq":   latestSeq,
+		"active_flows":     flows,
+		"available_models": s.availableModelViews(&s.bundle),
+		"events_delta":     eventsDelta,
+		"has_more":         hasMore,
+		"latest_seq":       latestSeq,
 	})
 }
 
@@ -393,6 +407,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		ModelID           string   `json:"model_id"`
 		EngineID          string   `json:"engine_id"`
 		BehaviorProfileID string   `json:"behavior_profile_id"`
+		Effort            string   `json:"effort"`
 		AttachmentHashes  []string `json:"attachment_hashes"`
 		InitialMessage    *string  `json:"initial_message"`
 		ClientID          string   `json:"client_id"`
@@ -424,25 +439,39 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_role", fmt.Sprintf("unknown role %q", roleID))
 		return
 	}
+	reqEngine := strings.TrimSpace(req.EngineID)
+	reqModel := strings.TrimSpace(req.ModelID)
+	reqProfile := strings.TrimSpace(req.BehaviorProfileID)
+
 	engineID := binding.Engine
-	if eng := strings.TrimSpace(req.EngineID); eng != "" {
-		if _, exists := s.bundle.Engines.Engines[eng]; !exists {
-			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_engine", fmt.Sprintf("unknown engine %q", eng))
-			return
-		}
-		engineID = eng
-	}
 	modelID := binding.Model
-	if mod := strings.TrimSpace(req.ModelID); mod != "" {
-		modelID = mod
-	}
 	profileID := binding.BehaviorProfile
-	if prof := strings.TrimSpace(req.BehaviorProfileID); prof != "" {
-		if _, exists := s.bundle.Profiles[prof]; !exists {
-			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile_id %q", prof))
-			return
+	if reqModel != "" {
+		modelID = reqModel
+		if reqEngine == "" || reqProfile == "" {
+			if cat, hasCat := s.bundle.FindModelCatalogEntry(reqEngine, reqModel); hasCat {
+				if reqEngine == "" && strings.TrimSpace(cat.Engine) != "" {
+					engineID = strings.TrimSpace(cat.Engine)
+				}
+				if reqProfile == "" && strings.TrimSpace(cat.BehaviorProfile) != "" {
+					profileID = strings.TrimSpace(cat.BehaviorProfile)
+				}
+			}
 		}
-		profileID = prof
+	}
+	if reqEngine != "" {
+		engineID = reqEngine
+	}
+	if _, exists := s.bundle.Engines.Engines[engineID]; !exists {
+		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_engine", fmt.Sprintf("unknown engine %q", engineID))
+		return
+	}
+	if reqProfile != "" {
+		profileID = reqProfile
+	}
+	if _, exists := s.bundle.Profiles[profileID]; !exists {
+		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile_id %q", profileID))
+		return
 	}
 	if disallowed, derr := s.isModelDisallowed(modelID); derr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "config_error", derr.Error())
@@ -450,6 +479,21 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	} else if disallowed {
 		writeJSONError(w, http.StatusUnprocessableEntity, "disallowed_model", fmt.Sprintf("model %q is disallowed", modelID))
 		return
+	}
+
+	cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID)
+	effort := strings.TrimSpace(req.Effort)
+	if effort != "" {
+		if !config.IsValidEffortLevel(effort) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_effort", fmt.Sprintf("invalid effort %q", effort))
+			return
+		}
+		if hasCat && (len(cat.Efforts) == 0 || !slices.Contains(cat.Efforts, effort)) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_effort", fmt.Sprintf("effort %q is not supported by model %q", effort, modelID))
+			return
+		}
+	} else {
+		effort = s.resolveDefaultEffort(engineID, modelID, &binding)
 	}
 
 	normHashes := make([]string, 0, len(req.AttachmentHashes))
@@ -576,6 +620,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		RoleID:            roleID,
 		EngineID:          engineID,
 		ModelID:           modelID,
+		Effort:            effort,
 		BehaviorProfileID: profileID,
 		AttentionState:    attnState,
 		UpdatedAt:         nowUnix,

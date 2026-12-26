@@ -31,10 +31,14 @@ func SeedFixture(ctx context.Context, s *Server) error {
 	engineID := "fixture-engine"
 	modelID := "fixture-model"
 	profID := "fixture-profile"
+	effort := ""
 	if b, ok := s.findRoleBinding(roleID); ok {
 		engineID = b.Engine
 		modelID = b.Model
 		profID = b.BehaviorProfile
+		effort = s.resolveDefaultEffort(engineID, modelID, &b)
+	} else {
+		effort = s.resolveDefaultEffort(engineID, modelID, nil)
 	}
 
 	// 1. Seed [GN] General projectless session.
@@ -46,10 +50,10 @@ func SeedFixture(ctx context.Context, s *Server) error {
 	if _, err := s.store.Writer().ExecContext(ctx, `
 		INSERT OR REPLACE INTO sessions(
 			id, primary_project_id, linked_project_ids, title, source, task_kind, mode, unattended_mode,
-			worktree_path, role_id, engine_id, model_id, behavior_profile_id,
+			worktree_path, role_id, engine_id, model_id, effort, behavior_profile_id,
 			attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
-		) VALUES (?, NULL, '[]', 'Scratch architecture notes', 'fixture', 'general', 'act', 0, ?, ?, ?, ?, ?, 'idle', 1, 18, 0, ?);`,
-		gnID, gnDir, roleID, engineID, modelID, profID, nowUnix,
+		) VALUES (?, NULL, '[]', 'Scratch architecture notes', 'fixture', 'general', 'act', 0, ?, ?, ?, ?, ?, ?, 'idle', 1, 18, 0, ?);`,
+		gnID, gnDir, roleID, engineID, modelID, effort, profID, nowUnix,
 	); err != nil {
 		return fmt.Errorf("fixture: insert general session: %w", err)
 	}
@@ -81,10 +85,10 @@ func SeedFixture(ctx context.Context, s *Server) error {
 	if _, err := s.store.Writer().ExecContext(ctx, `
 		INSERT OR REPLACE INTO sessions(
 			id, primary_project_id, linked_project_ids, title, source, task_kind, mode, unattended_mode,
-			worktree_path, role_id, engine_id, model_id, behavior_profile_id,
+			worktree_path, role_id, engine_id, model_id, effort, behavior_profile_id,
 			attention_state, attention_summary, turn_count, context_usage_pct, last_event_seq, updated_at
-		) VALUES (?, ?, '[]', 'Verify service health before merge', 'fixture', 'ops', 'act', 0, ?, ?, ?, ?, ?, 'handoff', 'Waiting for operator confirmation', 1, 34, 0, ?);`,
-		handoffSID, firstProjID, wtPath, roleID, engineID, modelID, profID, nowUnix-30,
+		) VALUES (?, ?, '[]', 'Verify service health before merge', 'fixture', 'ops', 'act', 0, ?, ?, ?, ?, ?, ?, 'handoff', 'Waiting for operator confirmation', 1, 34, 0, ?);`,
+		handoffSID, firstProjID, wtPath, roleID, engineID, modelID, effort, profID, nowUnix-30,
 	); err != nil {
 		return fmt.Errorf("fixture: insert handoff session: %w", err)
 	}
@@ -143,10 +147,10 @@ func SeedFixture(ctx context.Context, s *Server) error {
 		if _, err := s.store.Writer().ExecContext(ctx, `
 			INSERT OR REPLACE INTO sessions(
 				id, primary_project_id, linked_project_ids, title, source, task_kind, mode, unattended_mode,
-				worktree_path, role_id, engine_id, model_id, behavior_profile_id,
+				worktree_path, role_id, engine_id, model_id, effort, behavior_profile_id,
 				attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
-			) VALUES (?, ?, '[]', 'Compact composer visual verification', 'fixture', 'feature', 'act', 0, ?, ?, ?, ?, ?, 'idle', 1, 22, 0, ?);`,
-			visSID, firstProjID, visWT, roleID, engineID, modelID, profID, nowUnix-60,
+			) VALUES (?, ?, '[]', 'Compact composer visual verification', 'fixture', 'feature', 'act', 0, ?, ?, ?, ?, ?, ?, 'idle', 1, 22, 0, ?);`,
+			visSID, firstProjID, visWT, roleID, engineID, modelID, effort, profID, nowUnix-60,
 		); err != nil {
 			return fmt.Errorf("fixture: insert visual session: %w", err)
 		}
@@ -231,10 +235,10 @@ func SeedFixture(ctx context.Context, s *Server) error {
 	if _, err := s.store.Writer().ExecContext(ctx, `
 		INSERT OR REPLACE INTO sessions(
 			id, primary_project_id, linked_project_ids, active_flow_run_id, flow_node_id, title, source, task_kind, mode, unattended_mode,
-			worktree_path, role_id, engine_id, model_id, behavior_profile_id,
+			worktree_path, role_id, engine_id, model_id, effort, behavior_profile_id,
 			attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
-		) VALUES (?, ?, '[]', 'fix-flow-01', 'plan', 'Flow worker: Draft implementation plan', 'flow', 'feature', 'act', 0, ?, ?, ?, ?, ?, 'idle', 1, 12, 0, ?);`,
-		workerSID, firstProjID, workerWT, roleID, engineID, modelID, profID, nowUnix-90,
+		) VALUES (?, ?, '[]', 'fix-flow-01', 'plan', 'Flow worker: Draft implementation plan', 'flow', 'feature', 'act', 0, ?, ?, ?, ?, ?, ?, 'idle', 1, 12, 0, ?);`,
+		workerSID, firstProjID, workerWT, roleID, engineID, modelID, effort, profID, nowUnix-90,
 	); err != nil {
 		return fmt.Errorf("fixture: insert flow worker session: %w", err)
 	}

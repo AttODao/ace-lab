@@ -235,10 +235,23 @@ func newDaemonFlowAgentRunner(store *db.Store, bus *notify.EventBus, mgr *acp.Wo
 	return r
 }
 
+func resolveRoleDefaultEffort(bundle *config.Bundle, bind config.RoleBinding) string {
+	if eff := strings.TrimSpace(bind.DefaultEffort); eff != "" {
+		return eff
+	}
+	if bundle != nil {
+		if cat, ok := bundle.FindModelCatalogEntry(bind.Engine, bind.Model); ok {
+			return strings.TrimSpace(cat.DefaultEffort)
+		}
+	}
+	return ""
+}
+
 func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) acp.SessionConfig {
 	binding := d.bundle.Routing.Roles[config.RoleImplementer]
 	engSpec := d.bundle.Engines.Engines[binding.Engine]
 	prof := d.bundle.Profiles[binding.BehaviorProfile]
+	effort := resolveRoleDefaultEffort(&d.bundle, binding)
 	var projPtr *string
 	if strings.TrimSpace(req.ProjectID) != "" {
 		pid := strings.TrimSpace(req.ProjectID)
@@ -261,6 +274,7 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 		EngineID:      binding.Engine,
 		EngineSpec:    engSpec,
 		ModelID:       binding.Model,
+		Effort:        effort,
 		RoleID:        config.RoleImplementer,
 		Profile:       prof,
 		WorktreePath:  req.WorktreePath,
@@ -281,6 +295,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		return flow.AgentNodeResult{}, errors.New("daemon: missing implementer role binding for flow agent node")
 	}
 	prof := d.bundle.Profiles[binding.BehaviorProfile]
+	effort := resolveRoleDefaultEffort(&d.bundle, binding)
 	worktree := strings.TrimSpace(req.WorktreePath)
 	if worktree == "" {
 		dataDir := strings.TrimSpace(d.bundle.Daemon.DataDir)
@@ -319,11 +334,11 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 			INSERT OR IGNORE INTO sessions(
 				id, primary_project_id, linked_project_ids, active_flow_run_id, flow_node_id,
 				title, source, task_kind, mode, unattended_mode,
-				worktree_path, role_id, engine_id, model_id, behavior_profile_id,
+				worktree_path, role_id, engine_id, model_id, effort, behavior_profile_id,
 				attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
-			) VALUES (?, ?, '[]', ?, ?, ?, 'flow', 'general', 'act', 0, ?, ?, ?, ?, ?, 'running', ?, 0, 0, ?);`,
+			) VALUES (?, ?, '[]', ?, ?, ?, 'flow', 'general', 'act', 0, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, ?);`,
 			req.SessionID, projPtr, runIDPtr, nodeIDPtr,
-			title, worktree, string(config.RoleImplementer), binding.Engine, binding.Model, binding.BehaviorProfile,
+			title, worktree, string(config.RoleImplementer), binding.Engine, binding.Model, effort, binding.BehaviorProfile,
 			turnSeq, time.Now().Unix(),
 		); ierr != nil {
 			return flow.AgentNodeResult{}, fmt.Errorf("daemon: ensure flow session %s: %w", req.SessionID, ierr)

@@ -52,6 +52,7 @@ type sessionRow struct {
 	RoleID                  string
 	EngineID                string
 	ModelID                 string
+	Effort                  string
 	BehaviorProfileID       string
 	ACPSessionRef           *string
 	FrozenPrefixSHA256      *string
@@ -88,6 +89,7 @@ type sessionView struct {
 	RoleID                  string   `json:"role_id"`
 	EngineID                string   `json:"engine_id"`
 	ModelID                 string   `json:"model_id"`
+	Effort                  string   `json:"effort"`
 	BehaviorProfileID       string   `json:"behavior_profile_id"`
 	ACPSessionRef           *string  `json:"acp_session_ref,omitempty"`
 	FrozenPrefixSHA256      *string  `json:"frozen_prefix_sha256,omitempty"`
@@ -159,7 +161,7 @@ func (s *Server) scanSessionRow(scanner interface{ Scan(...any) error }) (sessio
 	err := scanner.Scan(
 		&r.ID, &primary, &r.LinkedProjectIDs, &parent, &activeRun, &flowNode,
 		&r.Title, &r.Source, &r.TaskKind, &r.Mode, &unattended,
-		&r.WorktreePath, &gitBranch, &r.RoleID, &r.EngineID, &r.ModelID, &r.BehaviorProfileID,
+		&r.WorktreePath, &gitBranch, &r.RoleID, &r.EngineID, &r.ModelID, &r.Effort, &r.BehaviorProfileID,
 		&acpRef, &frozenSHA, &r.UserTurnEpoch, &r.PrunedUpToTurn,
 		&r.AttentionState, &attnSum, &leaseID, &r.ConsecutiveGateFailures, &reproRef,
 		&r.TurnCount, &r.ContextUsagePct, &r.LastEventSeq, &r.UpdatedAt,
@@ -184,7 +186,7 @@ func (s *Server) scanSessionRow(scanner interface{ Scan(...any) error }) (sessio
 const sessionSelectCols = `
 	id, primary_project_id, linked_project_ids, parent_session_id, active_flow_run_id, flow_node_id,
 	title, source, task_kind, mode, unattended_mode,
-	worktree_path, git_branch, role_id, engine_id, model_id, behavior_profile_id,
+	worktree_path, git_branch, role_id, engine_id, model_id, effort, behavior_profile_id,
 	acp_session_ref, frozen_prefix_sha256, user_turn_epoch, pruned_up_to_turn,
 	attention_state, attention_summary, execution_lease_id, consecutive_gate_failures, repro_evidence_ref,
 	turn_count, context_usage_pct, last_event_seq, updated_at`
@@ -287,6 +289,7 @@ func toSessionView(r sessionRow, projects map[string]projectView) sessionView {
 		RoleID:                  r.RoleID,
 		EngineID:                r.EngineID,
 		ModelID:                 r.ModelID,
+		Effort:                  r.Effort,
 		BehaviorProfileID:       r.BehaviorProfileID,
 		ACPSessionRef:           r.ACPSessionRef,
 		FrozenPrefixSHA256:      r.FrozenPrefixSHA256,

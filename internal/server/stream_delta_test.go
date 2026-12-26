@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"strings"
@@ -81,6 +82,10 @@ func (d *stubStreamDriver) Prompt(ctx context.Context, providerSID string, _ []a
 		ToolTitle:  "Read README.md",
 		Status:     "completed",
 		RawOutput:  json.RawMessage(`"hello"`),
+	})
+	emit(acp.UpdateEvent{
+		Kind:      "agent_thought_chunk",
+		Reasoning: "Synthesizing summary...",
 	})
 	emit(acp.UpdateEvent{
 		Kind: "agent_message_chunk",
@@ -316,11 +321,17 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 	if getResp.ActiveTurn.TurnSeq != 1 || getResp.ActiveTurn.Phase != "streaming" || getResp.ActiveTurn.UpdateSeq < 5 {
 		t.Fatalf("unexpected active_turn header: %+v", getResp.ActiveTurn)
 	}
-	if getResp.ActiveTurn.Reasoning != "Checking repository files..." || getResp.ActiveTurn.Text != "First " {
+	if getResp.ActiveTurn.Reasoning != "Checking repository files...Synthesizing summary..." || getResp.ActiveTurn.Text != "First " {
 		t.Fatalf("unexpected active_turn content: reasoning=%q text=%q", getResp.ActiveTurn.Reasoning, getResp.ActiveTurn.Text)
 	}
 	if len(getResp.ActiveTurn.ToolCalls) != 1 || getResp.ActiveTurn.ToolCalls[0].Name != "read_file" || getResp.ActiveTurn.ToolCalls[0].Status != "completed" {
 		t.Fatalf("unexpected active_turn tool_calls: %+v", getResp.ActiveTurn.ToolCalls)
+	}
+	if len(getResp.ActiveTurn.Steps) != 3 ||
+		getResp.ActiveTurn.Steps[0].Kind != "thinking" || getResp.ActiveTurn.Steps[0].ID != "th-1" || getResp.ActiveTurn.Steps[0].Text != "Checking repository files..." ||
+		getResp.ActiveTurn.Steps[1].Kind != "tool" || getResp.ActiveTurn.Steps[1].ID != "tc-read-1" ||
+		getResp.ActiveTurn.Steps[2].Kind != "thinking" || getResp.ActiveTurn.Steps[2].ID != "th-2" || getResp.ActiveTurn.Steps[2].Text != "Synthesizing summary..." {
+		t.Fatalf("unexpected active_turn.steps: %+v", getResp.ActiveTurn.Steps)
 	}
 
 	// 5. Release turn completion and await assistant_message event over WS.
@@ -341,7 +352,7 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 	framesMu.Lock()
 	gotDeltas := append([]acp.StreamDeltaPayload(nil), deltaFrames...)
 	framesMu.Unlock()
-	wantKinds := []string{"turn_start", "thought_delta", "tool_upsert", "tool_upsert", "text_delta", "text_delta", "usage"}
+	wantKinds := []string{"turn_start", "thought_delta", "tool_upsert", "tool_upsert", "thought_delta", "text_delta", "text_delta", "usage"}
 	if len(gotDeltas) != len(wantKinds) {
 		t.Fatalf("got %d stream_delta frames (%+v), want %d (%v)", len(gotDeltas), gotDeltas, len(wantKinds), wantKinds)
 	}
@@ -350,8 +361,8 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 			t.Fatalf("delta[%d].DeltaKind = %q, want %q (all=%+v)", i, gotDeltas[i].DeltaKind, wk, gotDeltas)
 		}
 	}
-	if gotDeltas[1].Text != "Checking repository files..." {
-		t.Fatalf("thought_delta text = %q", gotDeltas[1].Text)
+	if gotDeltas[1].Text != "Checking repository files..." || gotDeltas[1].StepID != "th-1" {
+		t.Fatalf("thought_delta[0] = (text=%q, step_id=%q)", gotDeltas[1].Text, gotDeltas[1].StepID)
 	}
 	if gotDeltas[2].Tool == nil || gotDeltas[2].Tool.Name != "read_file" || gotDeltas[2].Tool.Status != "in_progress" {
 		t.Fatalf("tool_upsert[0] = %+v", gotDeltas[2].Tool)
@@ -359,8 +370,11 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 	if gotDeltas[3].Tool == nil || gotDeltas[3].Tool.Name != "read_file" || gotDeltas[3].Tool.Status != "completed" {
 		t.Fatalf("tool_upsert[1] = %+v", gotDeltas[3].Tool)
 	}
-	if gotDeltas[6].ContextPct != 24 {
-		t.Fatalf("usage delta context_pct = %d, want 24", gotDeltas[6].ContextPct)
+	if gotDeltas[4].Text != "Synthesizing summary..." || gotDeltas[4].StepID != "th-2" {
+		t.Fatalf("thought_delta[1] = (text=%q, step_id=%q)", gotDeltas[4].Text, gotDeltas[4].StepID)
+	}
+	if gotDeltas[7].ContextPct != 24 {
+		t.Fatalf("usage delta context_pct = %d, want 24", gotDeltas[7].ContextPct)
 	}
 
 	// 7. Verify persisted assistant_message.payload_json contains TurnTrace with Text=="" and context_usage_pct updated!
@@ -384,7 +398,7 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 	if persistedTrace.V != 1 || persistedTrace.Phase != "done" || persistedTrace.Text != "" {
 		t.Fatalf("persistedTrace header/text = %+v (Text must be empty to avoid duplicating summary_text)", persistedTrace)
 	}
-	if persistedTrace.Reasoning != "Checking repository files..." || persistedTrace.ContextPct != 24 {
+	if persistedTrace.Reasoning != "Checking repository files...Synthesizing summary..." || persistedTrace.ContextPct != 24 {
 		t.Fatalf("persistedTrace reasoning/pct = (%q, %d)", persistedTrace.Reasoning, persistedTrace.ContextPct)
 	}
 	if persistedTrace.Usage == nil || persistedTrace.Usage.TotalTokens != 145 {
@@ -392,6 +406,12 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 	}
 	if len(persistedTrace.ToolCalls) != 1 || persistedTrace.ToolCalls[0].ID != "tc-read-1" || persistedTrace.ToolCalls[0].Name != "read_file" {
 		t.Fatalf("persistedTrace tool_calls = %+v", persistedTrace.ToolCalls)
+	}
+	if len(persistedTrace.Steps) != 3 ||
+		persistedTrace.Steps[0].Kind != "thinking" || persistedTrace.Steps[0].ID != "th-1" || persistedTrace.Steps[0].Text != "Checking repository files..." ||
+		persistedTrace.Steps[1].Kind != "tool" || persistedTrace.Steps[1].ID != "tc-read-1" ||
+		persistedTrace.Steps[2].Kind != "thinking" || persistedTrace.Steps[2].ID != "th-2" || persistedTrace.Steps[2].Text != "Synthesizing summary..." {
+		t.Fatalf("persistedTrace.Steps = %+v", persistedTrace.Steps)
 	}
 
 	var ctxPct int
@@ -488,6 +508,92 @@ func TestMarshalCappedTurnTraceEnforces64KiBLimit(t *testing.T) {
 	}
 	if decoded.Text != "" || decoded.ContextPct != 55 || decoded.TurnSeq != 3 {
 		t.Fatalf("decoded trimmed trace = %+v", decoded)
+	}
+
+	// Pass 2 with interleaved Steps: preserves Steps ordering and valid UTF-8 under 64 KiB cap while mutating neither source Reasoning nor source Steps.
+	step1Orig := strings.Repeat("あ", 15000) // 45 KiB UTF-8
+	step2Orig := strings.Repeat("漢", 15000) // 45 KiB UTF-8
+	interleaved := &acp.TurnTrace{
+		V:           1,
+		TurnSeq:     4,
+		UpdateSeq:   100,
+		Phase:       "done",
+		StartedAtMS: 2000,
+		DurationMS:  3000,
+		Reasoning:   step1Orig + step2Orig,
+		Text:        "strip me",
+		ToolCalls: []acp.TurnToolTrace{
+			{ID: "t1", Name: "ace_read", Kind: "read", Status: "completed"},
+		},
+		Steps: []acp.TurnStepTrace{
+			{Kind: "thinking", ID: "th-1", Text: step1Orig, ThinkingMS: 120},
+			{Kind: "tool", ID: "t1"},
+			{Kind: "thinking", ID: "th-2", Text: step2Orig, ThinkingMS: 180},
+		},
+	}
+	outSteps, err := marshalCappedTurnTrace(interleaved, maxPersistedTurnTraceBytes)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace interleaved: %v", err)
+	}
+	if len(*outSteps) > maxPersistedTurnTraceBytes || !utf8.ValidString(*outSteps) {
+		t.Fatalf("interleaved trace len=%d validUTF8=%v", len(*outSteps), utf8.ValidString(*outSteps))
+	}
+	// Verify deep copy did not mutate source Steps.
+	if interleaved.Steps[0].Text != step1Orig || interleaved.Steps[2].Text != step2Orig {
+		t.Fatalf("marshalCappedTurnTrace mutated caller Steps")
+	}
+	var decSteps acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outSteps), &decSteps); err != nil {
+		t.Fatalf("unmarshal interleaved trace: %v", err)
+	}
+	if len(decSteps.Steps) != 3 || decSteps.Steps[0].ID != "th-1" || decSteps.Steps[1].ID != "t1" || decSteps.Steps[2].ID != "th-2" {
+		t.Fatalf("interleaved steps structure lost: %+v", decSteps.Steps)
+	}
+	if decSteps.Steps[0].Text == "" || decSteps.Steps[2].Text == "" {
+		t.Fatalf("expected non-empty trimmed thinking steps: %+v", decSteps.Steps)
+	}
+
+	// Pass 3: when trailing ToolCalls are trimmed, pruned tool IDs are dropped from Steps too.
+	manyTools := make([]acp.TurnToolTrace, 120)
+	manySteps := make([]acp.TurnStepTrace, 0, 121)
+	manySteps = append(manySteps, acp.TurnStepTrace{Kind: "thinking", ID: "th-1", Text: "plan"})
+	for i := range manyTools {
+		id := fmt.Sprintf("tool-%03d", i)
+		manyTools[i] = acp.TurnToolTrace{
+			ID:     id,
+			Name:   "ace_read",
+			Title:  "Read file " + strings.Repeat("a", 40) + id,
+			Kind:   "read",
+			Status: "completed",
+		}
+		manySteps = append(manySteps, acp.TurnStepTrace{Kind: "tool", ID: id})
+	}
+	trimmedToolsTrace := &acp.TurnTrace{
+		V:         1,
+		TurnSeq:   5,
+		Phase:     "done",
+		ToolCalls: manyTools,
+		Steps:     manySteps,
+	}
+	outMany, err := marshalCappedTurnTrace(trimmedToolsTrace, 2048)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace Pass 3: %v", err)
+	}
+	if len(*outMany) > 2048 {
+		t.Fatalf("Pass 3 trace len=%d > 2048", len(*outMany))
+	}
+	var decMany acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outMany), &decMany); err != nil {
+		t.Fatalf("unmarshal Pass 3 trace: %v", err)
+	}
+	keptToolIDs := make(map[string]bool, len(decMany.ToolCalls))
+	for _, tc := range decMany.ToolCalls {
+		keptToolIDs[tc.ID] = true
+	}
+	for _, st := range decMany.Steps {
+		if st.Kind == "tool" && !keptToolIDs[st.ID] {
+			t.Fatalf("Pass 3 left dangling tool step %q not in ToolCalls (kept=%d)", st.ID, len(decMany.ToolCalls))
+		}
 	}
 }
 

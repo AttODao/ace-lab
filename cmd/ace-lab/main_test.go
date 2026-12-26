@@ -1077,6 +1077,121 @@ func TestCtlACPRunEphemeralIPCAndSpill(t *testing.T) {
 			t.Fatalf("got %+v, want id=sess-remote-1 attention_state=archived", out)
 		}
 	})
+
+	// 4. Effort flag: remote --effort forwards effort in POST payload; direct --effort persists and sends set_config_option; invalid --effort fails cleanly.
+	t.Run("effort_flag_remote_direct_and_validation", func(t *testing.T) {
+		var gotEffort string
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			if r.Method == http.MethodPost && r.URL.Path == "/api/v1/sessions" {
+				var body map[string]any
+				if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+					t.Errorf("decode POST body: %v", err)
+				}
+				if v, ok := body["effort"].(string); ok {
+					gotEffort = v
+				}
+				if _, err := w.Write([]byte(`{"id":"sess-eff-1","effort":"medium","attention_state":"idle"}`)); err != nil {
+					t.Errorf("write POST response: %v", err)
+				}
+				return
+			}
+			http.NotFound(w, r)
+		}))
+		defer srv.Close()
+
+		cmd := exec.Command(aceCtlLink, "acp-run", "--addr", srv.URL, "--role", "fast", "--effort", "medium", "--prompt", "hi effort")
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout = &stdout
+		cmd.Stderr = &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("ctl acp-run --addr --effort medium failed: %v stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+		}
+		if gotEffort != "medium" {
+			t.Fatalf("remote POST effort = %q, want medium", gotEffort)
+		}
+
+		// Invalid effort rejected cleanly with non-zero exit.
+		badCmd := exec.Command(aceCtlLink, "acp-run", "--addr", srv.URL, "--role", "fast", "--effort", "bogus", "--prompt", "hi")
+		if err := badCmd.Run(); err == nil {
+			t.Fatalf("expected non-zero exit for invalid --effort bogus")
+		}
+
+		// Direct mode with --effort low + --archive persists effort="low" in SQLite and forwards effort via ACP config.
+		homeDir := filepath.Join(tmp, "home-eff")
+		cfgDir := filepath.Join(tmp, "cfg-eff")
+		dataDir := filepath.Join(tmp, "data-eff")
+		workDir := filepath.Join(tmp, "work-eff")
+		runDir := makeShortRunDir(t)
+		for _, d := range []string{homeDir, workDir} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+		writeTestACPConfig(t, aceLabBin, cfgDir, dataDir, runDir, fakeBin)
+		dirCmd := exec.Command(aceCtlLink, "acp-run", "--config-dir", cfgDir, "--role", "fast", "--effort", "low", "--archive", "--prompt", "check effort")
+		dirCmd.Dir = workDir
+		dirCmd.Env = append(os.Environ(), "HOME="+homeDir)
+		stdout.Reset()
+		stderr.Reset()
+		dirCmd.Stdout = &stdout
+		dirCmd.Stderr = &stderr
+		if err := dirCmd.Run(); err != nil {
+			t.Fatalf("ctl acp-run direct --effort low failed: %v stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+		}
+		var dirRes struct {
+			SessionID string `json:"session_id"`
+		}
+		if err := json.Unmarshal(stdout.Bytes(), &dirRes); err != nil || dirRes.SessionID == "" {
+			t.Fatalf("decode direct acp-run JSON: %v raw=%s", err, stdout.String())
+		}
+		blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+		if err != nil {
+			t.Fatalf("open blobs: %v", err)
+		}
+		store, err := db.Open(context.Background(), filepath.Join(dataDir, "db", "core.db"), blobStore)
+		if err != nil {
+			t.Fatalf("open db: %v", err)
+		}
+		defer func() {
+			if cerr := store.Close(); cerr != nil {
+				t.Errorf("close db: %v", cerr)
+			}
+		}()
+		var dbEffort string
+		if err := store.Reader().QueryRow(`SELECT effort FROM sessions WHERE id = ?;`, dirRes.SessionID).Scan(&dbEffort); err != nil {
+			t.Fatalf("query effort: %v", err)
+		}
+		if dbEffort != "low" {
+			t.Fatalf("archived ctl acp-run sessions.effort = %q, want low", dbEffort)
+		}
+		// Direct mode flow runner default effort resolution (role default vs catalog fallback).
+		bundle := config.Bundle{
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleImplementer: {Engine: "e1", Model: "m1", BehaviorProfile: "p1"},
+				},
+				Models: []config.ModelCatalogEntry{
+					{Engine: "e1", Model: "m1", BehaviorProfile: "p1", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+				},
+			},
+			Engines: config.EnginesConfig{
+				Engines: map[string]config.EngineSpec{"e1": {Command: "true"}},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{"p1": {ProfileID: "p1"}},
+		}
+		runner := newDaemonFlowAgentRunner(store, nil, nil, nil, bundle, "", "ace-lab")
+		cfg := runner.buildSessionConfig(flow.AgentNodeRequest{SessionID: "flow-eff-1", WorktreePath: workDir})
+		if cfg.Effort != "high" {
+			t.Fatalf("daemonFlowAgentRunner.buildSessionConfig effort = %q, want high (from catalog fallback)", cfg.Effort)
+		}
+		bundle.Routing.Roles[config.RoleImplementer] = config.RoleBinding{Engine: "e1", Model: "m1", BehaviorProfile: "p1", DefaultEffort: "low"}
+		runner2 := newDaemonFlowAgentRunner(store, nil, nil, nil, bundle, "", "ace-lab")
+		cfg2 := runner2.buildSessionConfig(flow.AgentNodeRequest{SessionID: "flow-eff-2", WorktreePath: workDir})
+		if cfg2.Effort != "low" {
+			t.Fatalf("daemonFlowAgentRunner.buildSessionConfig effort = %q, want low (from role binding)", cfg2.Effort)
+		}
+	})
 }
 
 func TestDaemonFlowAgentRunnerScratchAndSpill(t *testing.T) {

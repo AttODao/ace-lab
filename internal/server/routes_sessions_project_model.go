@@ -1,36 +1,47 @@
 package server
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 
+	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/ship"
 )
 
+type patchModelRequest struct {
+	ModelID           string  `json:"model_id"`
+	EngineID          string  `json:"engine_id"`
+	BehaviorProfileID string  `json:"behavior_profile_id"`
+	Effort            *string `json:"effort"`
+	DryRun            bool    `json:"dry_run"`
+}
+
 func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
-	var req struct {
-		ModelID           string `json:"model_id"`
-		EngineID          string `json:"engine_id"`
-		BehaviorProfileID string `json:"behavior_profile_id"`
-		DryRun            bool   `json:"dry_run"`
-	}
+	var req patchModelRequest
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
-	modelID := strings.TrimSpace(req.ModelID)
-	if modelID == "" {
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "model_id is required")
+	reqModel := strings.TrimSpace(req.ModelID)
+	if reqModel == "" && req.Effort == nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "model_id or effort is required")
 		return
 	}
 	row, ok := s.requireSession(ctx, w, id)
 	if !ok {
 		return
+	}
+
+	modelID := reqModel
+	if modelID == "" {
+		modelID = row.ModelID
 	}
 	if disallowed, derr := s.isModelDisallowed(modelID); derr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "config_error", derr.Error())
@@ -40,25 +51,77 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	reqEngine := strings.TrimSpace(req.EngineID)
+	reqProf := strings.TrimSpace(req.BehaviorProfileID)
 	engineID := row.EngineID
-	if strings.TrimSpace(req.EngineID) != "" {
-		engineID = strings.TrimSpace(req.EngineID)
+	profID := row.BehaviorProfileID
+	if reqModel != "" {
+		if reqEngine != "" {
+			engineID = reqEngine
+			if reqProf == "" && (reqModel != row.ModelID || engineID != row.EngineID) {
+				if cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID); hasCat && strings.TrimSpace(cat.BehaviorProfile) != "" {
+					profID = strings.TrimSpace(cat.BehaviorProfile)
+				}
+			}
+		} else if reqModel != row.ModelID {
+			if cat, hasCat := s.bundle.FindModelCatalogEntry("", modelID); hasCat {
+				if strings.TrimSpace(cat.Engine) != "" {
+					engineID = strings.TrimSpace(cat.Engine)
+				}
+				if reqProf == "" && strings.TrimSpace(cat.BehaviorProfile) != "" {
+					profID = strings.TrimSpace(cat.BehaviorProfile)
+				}
+			}
+		}
+	} else if reqEngine != "" {
+		engineID = reqEngine
+	}
+	if reqProf != "" {
+		profID = reqProf
 	}
 	if _, ok := s.bundle.Engines.Engines[engineID]; !ok {
 		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_engine", fmt.Sprintf("unknown engine_id %q", engineID))
 		return
-	}
-	profID := row.BehaviorProfileID
-	if strings.TrimSpace(req.BehaviorProfileID) != "" {
-		profID = strings.TrimSpace(req.BehaviorProfileID)
 	}
 	if _, ok := s.bundle.Profiles[profID]; !ok {
 		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile_id %q", profID))
 		return
 	}
 
-	kvPreserved := engineID == row.EngineID && modelID == row.ModelID && profID == row.BehaviorProfileID
-	prefixRebuilt := !kvPreserved
+	cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID)
+	var nextEffort string
+	if req.Effort != nil {
+		val := strings.TrimSpace(*req.Effort)
+		if val != "" {
+			if !config.IsValidEffortLevel(val) {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_effort", fmt.Sprintf("invalid effort %q", val))
+				return
+			}
+			if hasCat && (len(cat.Efforts) == 0 || !slices.Contains(cat.Efforts, val)) {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_effort", fmt.Sprintf("effort %q is not supported by model %q", val, modelID))
+				return
+			}
+			nextEffort = val
+		} else if hasCat && len(cat.Efforts) > 0 {
+			nextEffort = strings.TrimSpace(cat.DefaultEffort)
+		}
+	} else {
+		if hasCat {
+			if len(cat.Efforts) == 0 {
+				nextEffort = ""
+			} else if row.Effort != "" && slices.Contains(cat.Efforts, row.Effort) {
+				nextEffort = row.Effort
+			} else {
+				nextEffort = strings.TrimSpace(cat.DefaultEffort)
+			}
+		} else {
+			nextEffort = row.Effort
+		}
+	}
+
+	modelTupleSame := row.EngineID == engineID && row.ModelID == modelID && row.BehaviorProfileID == profID
+	kvPreserved := modelTupleSame
+	prefixRebuilt := !modelTupleSame
 	if req.DryRun {
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"dry_run":             true,
@@ -67,6 +130,7 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 			"engine_id":           engineID,
 			"model_id":            modelID,
 			"behavior_profile_id": profID,
+			"effort":              nextEffort,
 		})
 		return
 	}
@@ -76,28 +140,60 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 	}
 
 	nowUnix := s.clock.Now().Unix()
-	if prefixRebuilt {
+	publishSessionUpdated := func(summary string) {
+		payloadBytes, merr := json.Marshal(map[string]any{
+			"engine_id":           engineID,
+			"model_id":            modelID,
+			"behavior_profile_id": profID,
+			"effort":              nextEffort,
+		})
+		if merr != nil {
+			s.reportErr(merr)
+			return
+		}
+		s.bus.Publish(notifyEventFromRecord(0, id, row.TurnCount, 1, "session_updated", summary, string(payloadBytes), nowUnix))
+	}
+
+	if modelTupleSame {
+		if row.Effort != nextEffort {
+			if _, uerr := s.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET effort = ?, updated_at = ? WHERE id = ?;`,
+				nextEffort, nowUnix, id,
+			); uerr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
+				return
+			}
+			if s.acp != nil {
+				if uerr := s.acp.UpdateSessionEffort(ctx, id, nextEffort); uerr != nil {
+					s.reportErr(uerr)
+				}
+			}
+			publishSessionUpdated(fmt.Sprintf("Effort updated to %s.", nextEffort))
+		}
+	} else {
 		s.stopSessionResources(ctx, id)
 		if _, uerr := s.store.Writer().ExecContext(ctx, `
 			UPDATE sessions
-			SET engine_id = ?, model_id = ?, behavior_profile_id = ?,
+			SET engine_id = ?, model_id = ?, behavior_profile_id = ?, effort = ?,
 			    acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ?
 			WHERE id = ?;`,
-			engineID, modelID, profID, nowUnix, id,
+			engineID, modelID, profID, nextEffort, nowUnix, id,
 		); uerr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
 			return
 		}
+		summary := fmt.Sprintf("Model switched to %s (%s); prefix rebuilt.", modelID, engineID)
 		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 			SessionID:   id,
 			TurnSeq:     row.TurnCount,
 			Layer:       1,
 			Kind:        "state_delta",
-			SummaryText: fmt.Sprintf("Model switched to %s (%s); prefix rebuilt.", modelID, engineID),
+			SummaryText: summary,
 			CreatedAt:   nowUnix,
 		}); eerr != nil {
 			s.reportErr(eerr)
 		}
+		publishSessionUpdated(summary)
 	}
 
 	s.writeJSON(w, http.StatusOK, map[string]any{
@@ -107,6 +203,7 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		"engine_id":           engineID,
 		"model_id":            modelID,
 		"behavior_profile_id": profID,
+		"effort":              nextEffort,
 	})
 }
 

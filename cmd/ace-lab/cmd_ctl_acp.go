@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -28,6 +29,7 @@ import (
 func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	fs := flag.NewFlagSet("ctl acp-run", flag.ContinueOnError)
 	role := fs.String("role", "fast", "role id (architect|implementer|reviewer|fast)")
+	effort := fs.String("effort", "", "optional effort level (low|medium|high|xhigh)")
 	prompt := fs.String("prompt", "", "prompt text")
 	archive := fs.Bool("archive", false, "mark created session as archived")
 	var bf bundleFlags
@@ -40,6 +42,10 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	if strings.TrimSpace(*prompt) == "" {
 		return errors.New("ctl acp-run requires --prompt")
 	}
+	reqEffort := strings.TrimSpace(*effort)
+	if reqEffort != "" && !config.IsValidEffortLevel(reqEffort) {
+		return fmt.Errorf("ctl acp-run: invalid --effort %q (must be low, medium, high, or xhigh)", reqEffort)
+	}
 	if strings.TrimSpace(*addr) != "" {
 		tok, terr := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), bf.configDir, flagWasSet(fs, "config-dir"), bf.pluginDirs)
 		if terr != nil {
@@ -50,6 +56,9 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 			"role_id":         *role,
 			"title":           "acp-run:" + *role,
 			"initial_message": *prompt,
+		}
+		if reqEffort != "" {
+			payload["effort"] = reqEffort
 		}
 		raw, err := doJSONRequest(http.MethodPost, baseURL+"/api/v1/sessions", payload, tok)
 		if err != nil {
@@ -86,6 +95,18 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	binding, ok := bundle.Routing.Roles[config.RoleID(*role)]
 	if !ok {
 		return fmt.Errorf("unknown role %q", *role)
+	}
+	effectiveEffort := reqEffort
+	if effectiveEffort != "" {
+		if len(bundle.Routing.Models) > 0 {
+			if cat, ok := bundle.FindModelCatalogEntry(binding.Engine, binding.Model); ok {
+				if len(cat.Efforts) == 0 || !slices.Contains(cat.Efforts, effectiveEffort) {
+					return fmt.Errorf("ctl acp-run: effort %q is not supported by model %q", effectiveEffort, binding.Model)
+				}
+			}
+		}
+	} else {
+		effectiveEffort = resolveRoleDefaultEffort(&bundle, binding)
 	}
 	engSpec := bundle.Engines.Engines[binding.Engine]
 	prof := bundle.Profiles[binding.BehaviorProfile]
@@ -213,6 +234,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 		EngineID:      binding.Engine,
 		EngineSpec:    engSpec,
 		ModelID:       binding.Model,
+		Effort:        effectiveEffort,
 		RoleID:        config.RoleID(*role),
 		Profile:       prof,
 		WorktreePath:  workDir,
@@ -242,6 +264,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 			RoleID:            *role,
 			EngineID:          binding.Engine,
 			ModelID:           binding.Model,
+			Effort:            effectiveEffort,
 			BehaviorProfileID: binding.BehaviorProfile,
 			AttentionState:    "running",
 			UpdatedAt:         nowUnix,

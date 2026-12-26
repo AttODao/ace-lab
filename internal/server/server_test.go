@@ -298,6 +298,8 @@ type envConfig struct {
 	bindIPC            bool
 	nilMCP             bool
 	noProjects         bool
+	models             []config.ModelCatalogEntry
+	engAEnv            map[string]string
 }
 
 func newTestEnv(t *testing.T, ec envConfig) *testEnv {
@@ -398,6 +400,7 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 			Engines: map[string]config.EngineSpec{
 				"eng-a": {
 					Command:                engCmd,
+					Env:                    ec.engAEnv,
 					UnlimitedQuota:         true,
 					SupportsMidTurnSteer:   ec.supportsSteer,
 					SupportsPreToolUseHook: ec.supportsPreToolUse,
@@ -413,6 +416,7 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		},
 		Routing: config.RoutingConfig{
 			DisallowModels: ec.disallowModels,
+			Models:         ec.models,
 			Roles: map[config.RoleID]config.RoleBinding{
 				config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
 				config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
@@ -3526,5 +3530,359 @@ func TestListSessionsExcludeFlowFiltering(t *testing.T) {
 	}
 	if !ids["arch-user-01"] || !ids["arch-null-src"] || !ids["arch-flow-01"] {
 		t.Fatalf("archive FTS + exclude_flow=false unexpected ids: %v", ids)
+	}
+}
+
+func TestModelCatalogAndEffortLifecycle(t *testing.T) {
+	captureFile := filepath.Join(t.TempDir(), "fake-acp-wire.jsonl")
+	visTrue := true
+	models := []config.ModelCatalogEntry{
+		{
+			Model:           "model-a",
+			DisplayName:     "Model Alpha",
+			Engine:          "eng-a",
+			BehaviorProfile: "default-prof",
+			Efforts:         []string{"low", "medium", "high", "xhigh"},
+			DefaultEffort:   "high",
+			Vision:          &visTrue,
+		},
+		{
+			Model:           "model-mid",
+			DisplayName:     "",
+			Engine:          "eng-b",
+			BehaviorProfile: "default-prof",
+			Efforts:         []string{"low", "medium"},
+			DefaultEffort:   "medium",
+		},
+		{
+			Model:           "model-effortless",
+			DisplayName:     "Effortless",
+			Engine:          "eng-b",
+			BehaviorProfile: "default-prof",
+			Efforts:         nil,
+			DefaultEffort:   "",
+		},
+	}
+	env := newTestEnv(t, envConfig{
+		withFakeACP:   true,
+		supportsSteer: true,
+		bindIPC:       true,
+		models:        models,
+		engAEnv:       map[string]string{"ACE_FAKE_CAPTURE_FILE": captureFile},
+	})
+
+	// 1. GET /api/v1/bootstrap returns available_models with efforts, default_effort, non-null empty efforts [], and display_name fallback.
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/bootstrap?after_seq=0", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /bootstrap status=%d body=%s", st, string(raw))
+	}
+	if !strings.Contains(string(raw), `"model_id":"model-effortless"`) || strings.Contains(string(raw), `"efforts":null`) {
+		t.Fatalf("GET /bootstrap serialized null efforts or missed effortless model: %s", string(raw))
+	}
+	var bootResp struct {
+		AvailableModels []modelCatalogItemView `json:"available_models"`
+	}
+	if err := json.Unmarshal(raw, &bootResp); err != nil {
+		t.Fatalf("decode bootstrap: %v", err)
+	}
+	if len(bootResp.AvailableModels) != 3 {
+		t.Fatalf("bootstrap available_models len=%d want 3: %+v", len(bootResp.AvailableModels), bootResp.AvailableModels)
+	}
+	m0 := bootResp.AvailableModels[0]
+	if m0.ModelID != "model-a" || m0.DisplayName != "Model Alpha" || m0.EngineID != "eng-a" ||
+		m0.DefaultEffort != "high" || !m0.SupportsMidTurnSteer || !m0.Vision ||
+		strings.Join(m0.Efforts, ",") != "low,medium,high,xhigh" {
+		t.Fatalf("unexpected bootstrap model[0]: %+v", m0)
+	}
+	m1 := bootResp.AvailableModels[1]
+	if m1.ModelID != "model-mid" || m1.DisplayName != "model-mid" || m1.EngineID != "eng-b" ||
+		m1.DefaultEffort != "medium" || m1.SupportsMidTurnSteer || strings.Join(m1.Efforts, ",") != "low,medium" {
+		t.Fatalf("unexpected bootstrap model[1]: %+v", m1)
+	}
+	m2 := bootResp.AvailableModels[2]
+	if m2.ModelID != "model-effortless" || len(m2.Efforts) != 0 || m2.DefaultEffort != "" {
+		t.Fatalf("unexpected bootstrap model[2]: %+v", m2)
+	}
+
+	// 2. GET /api/v1/ops exposes engine_inspector.available_models matching bootstrap.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /ops status=%d body=%s", st, string(raw))
+	}
+	var opsResp struct {
+		EngineInspector struct {
+			AvailableModels []modelCatalogItemView `json:"available_models"`
+		} `json:"engine_inspector"`
+	}
+	if err := json.Unmarshal(raw, &opsResp); err != nil {
+		t.Fatalf("decode ops: %v", err)
+	}
+	if len(opsResp.EngineInspector.AvailableModels) != 3 ||
+		opsResp.EngineInspector.AvailableModels[0].ModelID != "model-a" ||
+		opsResp.EngineInspector.AvailableModels[0].DefaultEffort != "high" ||
+		strings.Join(opsResp.EngineInspector.AvailableModels[1].Efforts, ",") != "low,medium" {
+		t.Fatalf("unexpected ops engine_inspector.available_models: %+v", opsResp.EngineInspector.AvailableModels)
+	}
+
+	countSessions := func() int {
+		t.Helper()
+		var n int
+		if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM sessions;`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	// 3. POST /api/v1/sessions defaults effort, persists valid effort, resolves model_id from catalog, and rejects invalid effort with 422 & 0 rows inserted.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Default Effort Session",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create default effort session status=%d body=%s", st, string(raw))
+	}
+	var sDefault sessionView
+	if err := json.Unmarshal(raw, &sDefault); err != nil {
+		t.Fatalf("decode sDefault: %v", err)
+	}
+	if sDefault.Effort != "high" {
+		t.Fatalf("sDefault.Effort = %q, want high", sDefault.Effort)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Explicit Effort Session",
+		"model_id":           "model-mid",
+		"effort":             "low",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create explicit effort session status=%d body=%s", st, string(raw))
+	}
+	var sMid sessionView
+	if err := json.Unmarshal(raw, &sMid); err != nil {
+		t.Fatalf("decode sMid: %v", err)
+	}
+	if sMid.EngineID != "eng-b" || sMid.ModelID != "model-mid" || sMid.BehaviorProfileID != "default-prof" || sMid.Effort != "low" {
+		t.Fatalf("unexpected sMid: %+v", sMid)
+	}
+
+	// Verify handoff preserves parent's effort in child session.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sMid.ID+"/handoff", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("handoff sMid status=%d body=%s", st, string(raw))
+	}
+	var hoResp handoffResult
+	if err := json.Unmarshal(raw, &hoResp); err != nil {
+		t.Fatalf("decode handoff: %v", err)
+	}
+	succRow, err := env.server.loadSessionRow(context.Background(), hoResp.SuccessorSessionID)
+	if err != nil {
+		t.Fatalf("load handoff successor: %v", err)
+	}
+	if succRow.Effort != "low" {
+		t.Fatalf("handoff successor effort = %q, want low", succRow.Effort)
+	}
+
+	// Reject unsupported efforts with 422 and 0 DB rows inserted.
+	beforeRejectCount := countSessions()
+	for _, bad := range []map[string]any{
+		{"title": "bad-tier", "effort": "ultra"},
+		{"title": "bad-for-mid", "model_id": "model-mid", "effort": "xhigh"},
+		{"title": "bad-for-effortless", "model_id": "model-effortless", "effort": "low"},
+	} {
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", bad)
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("POST /sessions %+v status=%d want 422 body=%s", bad, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "invalid_effort")
+	}
+	if afterRejectCount := countSessions(); afterRejectCount != beforeRejectCount {
+		t.Fatalf("rejected POST /sessions inserted rows: before=%d after=%d", beforeRejectCount, afterRejectCount)
+	}
+
+	// 4. Warm worker session on model-a with initial_message -> verify effort-only PATCH preserves warm worker & emits session_updated.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Warm Effort Session",
+		"effort":             "low",
+		"initial_message":    "hello warm",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create sWarm status=%d body=%s", st, string(raw))
+	}
+	var sWarm sessionView
+	if err := json.Unmarshal(raw, &sWarm); err != nil {
+		t.Fatalf("decode sWarm: %v", err)
+	}
+	if sWarm.Effort != "low" {
+		t.Fatalf("sWarm.Effort = %q, want low", sWarm.Effort)
+	}
+	requireEventually(t, 10*time.Second, "sWarm idle after initial turn", func() bool {
+		row, lerr := env.server.loadSessionRow(context.Background(), sWarm.ID)
+		return lerr == nil && row.AttentionState == "idle" && env.acpMgr.WorkerPID(sWarm.ID) > 0
+	})
+	warmPID := env.acpMgr.WorkerPID(sWarm.ID)
+	if warmPID <= 0 {
+		t.Fatalf("expected live warm worker PID for sWarm")
+	}
+	var preRef sql.NullString
+	if err := env.store.Reader().QueryRow(`SELECT acp_session_ref FROM sessions WHERE id = ?;`, sWarm.ID).Scan(&preRef); err != nil {
+		t.Fatalf("query preRef: %v", err)
+	}
+
+	sub := env.bus.Subscribe(32)
+	defer sub.Close()
+
+	// Empty PATCH (neither model_id nor effort) -> 400 bad_request.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sWarm.ID+"/model", map[string]any{})
+	if st != http.StatusBadRequest {
+		t.Fatalf("empty PATCH /model status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+
+	// Effort-only PATCH on warm session: 200, kv_preserved=true, prefix_rebuilt=false, warm worker NOT evicted!
+	env.clock.Advance(5 * time.Second)
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sWarm.ID+"/model", map[string]any{
+		"effort": "xhigh",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("effort-only PATCH status=%d body=%s", st, string(raw))
+	}
+	var patchResp struct {
+		KVPreserved   bool   `json:"kv_preserved"`
+		PrefixRebuilt bool   `json:"prefix_rebuilt"`
+		EngineID      string `json:"engine_id"`
+		ModelID       string `json:"model_id"`
+		Effort        string `json:"effort"`
+	}
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode effort-only PATCH: %v", err)
+	}
+	if !patchResp.KVPreserved || patchResp.PrefixRebuilt || patchResp.Effort != "xhigh" || patchResp.ModelID != "model-a" {
+		t.Fatalf("unexpected effort-only PATCH response: %+v", patchResp)
+	}
+	if gotPID := env.acpMgr.WorkerPID(sWarm.ID); gotPID != warmPID {
+		t.Fatalf("warm worker PID changed on effort-only PATCH: got %d want %d", gotPID, warmPID)
+	}
+	if kerr := syscall.Kill(warmPID, 0); kerr != nil {
+		t.Fatalf("warm worker pid %d died on effort-only PATCH: %v", warmPID, kerr)
+	}
+	var dbEffort string
+	var dbUpdatedAt int64
+	var postRef sql.NullString
+	if err := env.store.Reader().QueryRow(`SELECT effort, updated_at, acp_session_ref FROM sessions WHERE id = ?;`, sWarm.ID).Scan(&dbEffort, &dbUpdatedAt, &postRef); err != nil {
+		t.Fatalf("query sWarm after effort-only PATCH: %v", err)
+	}
+	if dbEffort != "xhigh" || postRef != preRef {
+		t.Fatalf("after effort-only PATCH dbEffort=%q postRef=%+v (want xhigh, %+v)", dbEffort, postRef, preRef)
+	}
+	// Verify live ACP wire captured session/set_config_option for both initial "low" and live update "xhigh".
+	wireBytes, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("read fake-acp capture file: %v", err)
+	}
+	wireStr := string(wireBytes)
+	if !strings.Contains(wireStr, `"session/set_config_option"`) || !strings.Contains(wireStr, `"value":"low"`) || !strings.Contains(wireStr, `"value":"xhigh"`) {
+		t.Fatalf("expected session/set_config_option for low and xhigh in wire log, got:\n%s", wireStr)
+	}
+	// Verify session_updated emitted on EventBus.
+	gotUpdatedEvent := false
+	for !gotUpdatedEvent {
+		select {
+		case ev := <-sub.C():
+			if ev.SessionID == sWarm.ID && ev.Kind == "session_updated" && strings.Contains(ev.Payload, `"effort":"xhigh"`) {
+				gotUpdatedEvent = true
+			}
+		default:
+			t.Fatalf("expected session_updated event on EventBus after effort-only PATCH")
+		}
+	}
+
+	// Verify GET /api/v1/sessions/{id} reflects updated effort.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sWarm.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET sWarm status=%d body=%s", st, string(raw))
+	}
+	var getWarm struct {
+		Session sessionView `json:"session"`
+	}
+	if err := json.Unmarshal(raw, &getWarm); err != nil {
+		t.Fatalf("decode GET sWarm: %v", err)
+	}
+	if getWarm.Session.Effort != "xhigh" {
+		t.Fatalf("GET sWarm session.effort = %q, want xhigh", getWarm.Session.Effort)
+	}
+
+	// 5. Invalid effort PATCH returns 422 with ZERO DB changes (effort and updated_at untouched).
+	env.clock.Advance(10 * time.Second)
+	for _, badPatch := range []map[string]any{
+		{"effort": "invalid-tier"},
+		{"model_id": "model-mid", "effort": "xhigh"},
+		{"model_id": "model-effortless", "effort": "low"},
+	} {
+		st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sWarm.ID+"/model", badPatch)
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("PATCH /model %+v status=%d want 422 body=%s", badPatch, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "invalid_effort")
+	}
+	var afterBadEffort, afterBadModel string
+	var afterBadUpdatedAt int64
+	if err := env.store.Reader().QueryRow(`SELECT model_id, effort, updated_at FROM sessions WHERE id = ?;`, sWarm.ID).Scan(&afterBadModel, &afterBadEffort, &afterBadUpdatedAt); err != nil {
+		t.Fatalf("query sWarm after rejected PATCH: %v", err)
+	}
+	if afterBadModel != "model-a" || afterBadEffort != "xhigh" || afterBadUpdatedAt != dbUpdatedAt {
+		t.Fatalf("rejected PATCH mutated DB: model=%q effort=%q updated_at=%d (want model-a, xhigh, %d)", afterBadModel, afterBadEffort, afterBadUpdatedAt, dbUpdatedAt)
+	}
+
+	// 6. Model switch PATCH without explicit effort: reaps warm worker, returns kv_preserved=false, prefix_rebuilt=true, clamps incompatible "xhigh" -> target default "medium".
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sWarm.ID+"/model", map[string]any{
+		"model_id": "model-mid",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("model switch PATCH status=%d body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode model switch PATCH: %v", err)
+	}
+	if patchResp.KVPreserved || !patchResp.PrefixRebuilt || patchResp.EngineID != "eng-b" || patchResp.ModelID != "model-mid" || patchResp.Effort != "medium" {
+		t.Fatalf("unexpected model switch response: %+v", patchResp)
+	}
+	if kerr := syscall.Kill(warmPID, 0); kerr != syscall.ESRCH {
+		t.Fatalf("expected warm worker pid %d reaped (ESRCH) on model switch, got %v", warmPID, kerr)
+	}
+	var switchedEffort string
+	var switchedRef sql.NullString
+	if err := env.store.Reader().QueryRow(`SELECT effort, acp_session_ref FROM sessions WHERE id = ?;`, sWarm.ID).Scan(&switchedEffort, &switchedRef); err != nil {
+		t.Fatalf("query sWarm after model switch: %v", err)
+	}
+	if switchedEffort != "medium" || switchedRef.Valid {
+		t.Fatalf("after model switch effort=%q acp_session_ref=%+v (want medium, NULL)", switchedEffort, switchedRef)
+	}
+
+	// 7. Model switch to effortless model clamps effort to "".
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sWarm.ID+"/model", map[string]any{
+		"model_id": "model-effortless",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("switch to effortless status=%d body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode effortless switch: %v", err)
+	}
+	if patchResp.Effort != "" || !patchResp.PrefixRebuilt || patchResp.KVPreserved {
+		t.Fatalf("expected effortless clamp to empty string, got %+v", patchResp)
+	}
+
+	// 8. Fixture mode seeds effort cleanly on fixture sessions.
+	if err := SeedFixture(context.Background(), env.server); err != nil {
+		t.Fatalf("SeedFixture: %v", err)
+	}
+	fixRow, err := env.server.loadSessionRow(context.Background(), "fix-general-01")
+	if err != nil {
+		t.Fatalf("load fix-general-01: %v", err)
+	}
+	if fixRow.Effort != "high" {
+		t.Fatalf("fix-general-01 effort = %q, want high", fixRow.Effort)
 	}
 }

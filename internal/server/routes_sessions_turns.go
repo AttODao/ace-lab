@@ -651,6 +651,44 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 	return records
 }
 
+func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec, prof config.ModelBehaviorProfile, pctx policy.SessionContext, ipcToken string) acp.SessionConfig {
+	aceBin := s.resolveACEBinary()
+	ipcSock := filepath.Join(s.cfg.RuntimeDir, "ipc.sock")
+	var callbacks acp.WorkerCallbacks
+	if s.onACPUpdate != nil {
+		sid := row.ID
+		fn := s.onACPUpdate
+		callbacks.OnUpdate = func(ev acp.UpdateEvent) {
+			fn(sid, ev)
+		}
+	}
+	var acpRef string
+	if row.ACPSessionRef != nil {
+		acpRef = strings.TrimSpace(*row.ACPSessionRef)
+	}
+	return acp.SessionConfig{
+		SessionID:      row.ID,
+		EngineID:       row.EngineID,
+		EngineSpec:     engSpec,
+		ModelID:        row.ModelID,
+		Effort:         row.Effort,
+		RoleID:         config.RoleID(row.RoleID),
+		Profile:        prof,
+		WorktreePath:   row.WorktreePath,
+		ACPSessionRef:  acpRef,
+		StaticPrefix:   prof.PromptOverlay.StaticPrefixAddendum,
+		ACECommand:     aceBin,
+		HookBinary:     aceBin,
+		IPCSock:        ipcSock,
+		IPCToken:       ipcToken,
+		RuntimeDir:     s.cfg.RuntimeDir,
+		Mode:           row.Mode,
+		UnattendedMode: row.UnattendedMode,
+		PolicyContext:  pctx,
+		Callbacks:      callbacks,
+	}
+}
+
 func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHashes []string) {
 	engSpec, ok := s.bundle.Engines.Engines[row.EngineID]
 	if !ok {
@@ -695,40 +733,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			})
 		}
 	}
-	aceBin := s.resolveACEBinary()
-	ipcSock := filepath.Join(s.cfg.RuntimeDir, "ipc.sock")
-	var callbacks acp.WorkerCallbacks
-	if s.onACPUpdate != nil {
-		sid := row.ID
-		fn := s.onACPUpdate
-		callbacks.OnUpdate = func(ev acp.UpdateEvent) {
-			fn(sid, ev)
-		}
-	}
-	var acpRef string
-	if row.ACPSessionRef != nil {
-		acpRef = strings.TrimSpace(*row.ACPSessionRef)
-	}
-	if rerr := s.acp.RegisterSession(acp.SessionConfig{
-		SessionID:      row.ID,
-		EngineID:       row.EngineID,
-		EngineSpec:     engSpec,
-		ModelID:        row.ModelID,
-		RoleID:         config.RoleID(row.RoleID),
-		Profile:        prof,
-		WorktreePath:   row.WorktreePath,
-		ACPSessionRef:  acpRef,
-		StaticPrefix:   prof.PromptOverlay.StaticPrefixAddendum,
-		ACECommand:     aceBin,
-		HookBinary:     aceBin,
-		IPCSock:        ipcSock,
-		IPCToken:       ipcToken,
-		RuntimeDir:     s.cfg.RuntimeDir,
-		Mode:           row.Mode,
-		UnattendedMode: row.UnattendedMode,
-		PolicyContext:  pctx,
-		Callbacks:      callbacks,
-	}); rerr != nil {
+	if rerr := s.acp.RegisterSession(s.buildACPSessionConfig(row, engSpec, prof, pctx, ipcToken)); rerr != nil {
 		if created {
 			if s.mcp != nil {
 				s.mcp.UnregisterSession(row.ID)
@@ -1223,7 +1228,89 @@ func cloneTurnTraceWithoutText(src *acp.TurnTrace) acp.TurnTrace {
 			cp.ToolCalls[i] = tcCopy
 		}
 	}
+	if len(src.Steps) > 0 {
+		cp.Steps = make([]acp.TurnStepTrace, len(src.Steps))
+		copy(cp.Steps, src.Steps)
+	}
 	return cp
+}
+
+func trimThoughtTextToBudget(origReasoning string, origSteps []acp.TurnStepTrace, dstSteps []acp.TurnStepTrace, totalBudget int) string {
+	origReasoningBytes := len(origReasoning)
+	origStepsBytes := 0
+	for _, st := range origSteps {
+		if st.Kind == "thinking" {
+			origStepsBytes += len(st.Text)
+		}
+	}
+	totalOrig := origReasoningBytes + origStepsBytes
+	if totalOrig == 0 || totalBudget <= 0 {
+		for i := range dstSteps {
+			if dstSteps[i].Kind == "thinking" {
+				dstSteps[i].Text = ""
+			}
+		}
+		return ""
+	}
+
+	stepsBudget := 0
+	if origStepsBytes > 0 {
+		stepsBudget = (totalBudget * origStepsBytes) / totalOrig
+	}
+	reasoningBudget := totalBudget - stepsBudget
+	if origReasoningBytes == 0 {
+		stepsBudget = totalBudget
+		reasoningBudget = 0
+	}
+
+	if origStepsBytes > 0 {
+		remSteps := stepsBudget
+		for i := range dstSteps {
+			if dstSteps[i].Kind != "thinking" {
+				continue
+			}
+			srcText := origSteps[i].Text
+			if srcText == "" || remSteps <= 0 {
+				dstSteps[i].Text = ""
+				continue
+			}
+			share := (stepsBudget * len(srcText)) / origStepsBytes
+			if share > remSteps {
+				share = remSteps
+			}
+			if share <= 0 {
+				dstSteps[i].Text = ""
+				continue
+			}
+			dstSteps[i].Text = procutil.TruncateUTF8Bytes(srcText, share)
+			remSteps -= len(dstSteps[i].Text)
+		}
+	}
+
+	if origReasoningBytes == 0 || reasoningBudget <= 0 {
+		return ""
+	}
+	return procutil.TruncateUTF8Bytes(origReasoning, reasoningBudget)
+}
+
+func filterStepsToKeptTools(steps []acp.TurnStepTrace, tools []acp.TurnToolTrace) []acp.TurnStepTrace {
+	if len(steps) == 0 {
+		return steps
+	}
+	kept := make(map[string]struct{}, len(tools))
+	for _, tc := range tools {
+		kept[tc.ID] = struct{}{}
+	}
+	filtered := make([]acp.TurnStepTrace, 0, len(steps))
+	for _, st := range steps {
+		if st.Kind == "tool" {
+			if _, ok := kept[st.ID]; !ok {
+				continue
+			}
+		}
+		filtered = append(filtered, st)
+	}
+	return filtered
 }
 
 func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error) {
@@ -1260,11 +1347,34 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 		}
 	}
 
-	// Pass 2: trim reasoning down to fit budget while preserving tool summaries.
-	if cp.Reasoning != "" {
-		baseNoReasoning := cp
-		baseNoReasoning.Reasoning = ""
-		baseBytes, merr := json.Marshal(baseNoReasoning)
+	// Pass 2: trim reasoning and cumulative thinking step texts together to fit budget while preserving tool summaries.
+	origReasoning := cp.Reasoning
+	var origSteps []acp.TurnStepTrace
+	hasThinkingStepText := false
+	if len(cp.Steps) > 0 {
+		origSteps = make([]acp.TurnStepTrace, len(cp.Steps))
+		copy(origSteps, cp.Steps)
+		for _, st := range cp.Steps {
+			if st.Kind == "thinking" && st.Text != "" {
+				hasThinkingStepText = true
+				break
+			}
+		}
+	}
+	if origReasoning != "" || hasThinkingStepText {
+		baseNoThought := cp
+		baseNoThought.Reasoning = ""
+		if len(cp.Steps) > 0 {
+			baseSteps := make([]acp.TurnStepTrace, len(cp.Steps))
+			copy(baseSteps, cp.Steps)
+			for i := range baseSteps {
+				if baseSteps[i].Kind == "thinking" {
+					baseSteps[i].Text = ""
+				}
+			}
+			baseNoThought.Steps = baseSteps
+		}
+		baseBytes, merr := json.Marshal(baseNoThought)
 		if merr != nil {
 			return nil, merr
 		}
@@ -1272,7 +1382,7 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 			budget := maxBytes - len(baseBytes)
 			// Account for JSON escaping overhead iteratively.
 			for budget > 0 {
-				cp.Reasoning = procutil.TruncateUTF8Bytes(cp.Reasoning, budget)
+				cp.Reasoning = trimThoughtTextToBudget(origReasoning, origSteps, cp.Steps, budget)
 				b, err = json.Marshal(cp)
 				if err != nil {
 					return nil, err
@@ -1281,14 +1391,29 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 					s := string(b)
 					return &s, nil
 				}
+				curThoughtBytes := len(cp.Reasoning)
+				for _, st := range cp.Steps {
+					if st.Kind == "thinking" {
+						curThoughtBytes += len(st.Text)
+					}
+				}
 				excess := len(b) - maxBytes
 				if excess < 64 {
 					excess = 64
 				}
-				budget = len(cp.Reasoning) - excess
+				nextBudget := curThoughtBytes - excess
+				if nextBudget >= budget {
+					nextBudget = budget - excess
+				}
+				budget = nextBudget
 			}
 		}
 		cp.Reasoning = ""
+		for i := range cp.Steps {
+			if cp.Steps[i].Kind == "thinking" {
+				cp.Steps[i].Text = ""
+			}
+		}
 		b, err = json.Marshal(cp)
 		if err != nil {
 			return nil, err
@@ -1299,9 +1424,10 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 		}
 	}
 
-	// Pass 3: trim trailing tool calls if there are still too many.
+	// Pass 3: trim trailing tool calls if there are still too many, dropping pruned tool IDs from Steps.
 	for len(cp.ToolCalls) > 0 {
 		cp.ToolCalls = cp.ToolCalls[:len(cp.ToolCalls)/2]
+		cp.Steps = filterStepsToKeptTools(cp.Steps, cp.ToolCalls)
 		b, err = json.Marshal(cp)
 		if err != nil {
 			return nil, err
