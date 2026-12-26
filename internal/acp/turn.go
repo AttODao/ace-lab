@@ -56,6 +56,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.running = false
 		ms.turnCancel = nil
 		ms.turnDone = nil
+		ms.activeTurn = nil
 		ms.mu.Unlock()
 		close(doneCh)
 	}()
@@ -157,7 +158,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	var lastErr error
 	var replayPrefix string
 	retries := 0
+	m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
 	for attempt := 0; attempt < 2; attempt++ {
+		if attempt > 0 {
+			m.resetTurnTrace(ms, cfg.SessionID)
+		}
 		forceNew := attempt > 0
 		drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew)
 		if derr != nil {
@@ -317,6 +322,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		})
 		ms.mu.Unlock()
 		ms.replanTracker.Reset()
+		trace := m.finalizeTurnTrace(ms, assistantText, res.Usage)
 		return TurnResult{
 			SessionID:           cfg.SessionID,
 			ACPSessionID:        acpSID,
@@ -329,6 +335,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			DecisionErrors:      decErrs,
 			PromptSent:          fullPrompt,
 			StateDeltaAppended:  stateDeltaAppended,
+			Trace:               trace,
 		}, nil
 	}
 

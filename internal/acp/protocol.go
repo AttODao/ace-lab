@@ -327,24 +327,60 @@ type SessionCancelParams struct {
 	SessionID string `json:"sessionId"`
 }
 
+// ToolLocation identifies a file path and optional 1-based line number associated with a tool call.
+type ToolLocation struct {
+	Path string `json:"path,omitempty"`
+	Line int    `json:"line,omitempty"`
+}
+
+// ToolContentBlock represents a structured content block (diff or text) carried by a tool call update.
+type ToolContentBlock struct {
+	Type    string `json:"type,omitempty"`
+	Path    string `json:"path,omitempty"`
+	OldText string `json:"oldText,omitempty"`
+	NewText string `json:"newText,omitempty"`
+	Text    string `json:"text,omitempty"`
+}
+
 // UpdateEvent represents a parsed session/update notification payload.
 type UpdateEvent struct {
-	SessionID  string          `json:"sessionId"`
-	Kind       string          `json:"kind,omitempty"`
-	Ready      string          `json:"ready,omitempty"`
-	Text       string          `json:"text,omitempty"`
-	Reasoning  string          `json:"reasoning,omitempty"`
-	ToolName   string          `json:"toolName,omitempty"`
-	ToolCallID string          `json:"toolCallId,omitempty"`
-	Status     string          `json:"status,omitempty"`
-	UsageUsed  int64           `json:"used,omitempty"`
-	UsageSize  int64           `json:"size,omitempty"`
-	Raw        json.RawMessage `json:"-"`
+	SessionID  string             `json:"sessionId"`
+	Kind       string             `json:"kind,omitempty"`
+	Ready      string             `json:"ready,omitempty"`
+	Text       string             `json:"text,omitempty"`
+	Reasoning  string             `json:"reasoning,omitempty"`
+	ToolName   string             `json:"toolName,omitempty"`
+	ToolTitle  string             `json:"toolTitle,omitempty"`
+	ToolKind   string             `json:"toolKind,omitempty"`
+	ToolCallID string             `json:"toolCallId,omitempty"`
+	Status     string             `json:"status,omitempty"`
+	RawInput   json.RawMessage    `json:"rawInput,omitempty"`
+	RawOutput  json.RawMessage    `json:"rawOutput,omitempty"`
+	Locations  []ToolLocation     `json:"locations,omitempty"`
+	ToolBlocks []ToolContentBlock `json:"toolBlocks,omitempty"`
+	UsageUsed  int64              `json:"used,omitempty"`
+	UsageSize  int64              `json:"size,omitempty"`
+	Raw        json.RawMessage    `json:"-"`
 }
 
 type updateContentWire struct {
 	Type string `json:"type,omitempty"`
 	Text string `json:"text,omitempty"`
+}
+
+type toolContentBlockWire struct {
+	Type    string `json:"type,omitempty"`
+	Path    string `json:"path,omitempty"`
+	OldText string `json:"oldText,omitempty"`
+	NewText string `json:"newText,omitempty"`
+	Text    string `json:"text,omitempty"`
+	Content *struct {
+		Type    string `json:"type,omitempty"`
+		Path    string `json:"path,omitempty"`
+		OldText string `json:"oldText,omitempty"`
+		NewText string `json:"newText,omitempty"`
+		Text    string `json:"text,omitempty"`
+	} `json:"content,omitempty"`
 }
 
 type nestedSessionUpdateWire struct {
@@ -355,9 +391,76 @@ type nestedSessionUpdateWire struct {
 	ToolCallID    string          `json:"toolCallId,omitempty"`
 	Name          string          `json:"name,omitempty"`
 	Title         string          `json:"title,omitempty"`
+	Kind          string          `json:"kind,omitempty"`
 	Status        string          `json:"status,omitempty"`
+	RawInput      json.RawMessage `json:"rawInput,omitempty"`
+	Args          json.RawMessage `json:"args,omitempty"`
+	RawOutput     json.RawMessage `json:"rawOutput,omitempty"`
+	Locations     []ToolLocation  `json:"locations,omitempty"`
 	Used          int64           `json:"used,omitempty"`
 	Size          int64           `json:"size,omitempty"`
+}
+
+func hasJSONValue(raw json.RawMessage) bool {
+	trimmed := bytes.TrimSpace(raw)
+	return len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null"))
+}
+
+func parseToolContentBlocks(trimmed []byte) []ToolContentBlock {
+	var rawBlocks []toolContentBlockWire
+	if err := json.Unmarshal(trimmed, &rawBlocks); err != nil || len(rawBlocks) == 0 {
+		return nil
+	}
+	blocks := make([]ToolContentBlock, 0, len(rawBlocks))
+	for _, rb := range rawBlocks {
+		switch {
+		case rb.Type == "diff":
+			blocks = append(blocks, ToolContentBlock{
+				Type:    "diff",
+				Path:    rb.Path,
+				OldText: rb.OldText,
+				NewText: rb.NewText,
+			})
+		case rb.Type == "content" && rb.Content != nil:
+			if rb.Content.Type == "diff" {
+				blocks = append(blocks, ToolContentBlock{
+					Type:    "diff",
+					Path:    rb.Content.Path,
+					OldText: rb.Content.OldText,
+					NewText: rb.Content.NewText,
+				})
+			} else if rb.Content.Text != "" {
+				typ := rb.Content.Type
+				if typ == "" {
+					typ = "text"
+				}
+				blocks = append(blocks, ToolContentBlock{
+					Type: typ,
+					Text: rb.Content.Text,
+				})
+			}
+		case rb.Text != "":
+			typ := rb.Type
+			if typ == "" {
+				typ = "text"
+			}
+			blocks = append(blocks, ToolContentBlock{
+				Type: typ,
+				Text: rb.Text,
+			})
+		case rb.Type != "":
+			blocks = append(blocks, ToolContentBlock{
+				Type:    rb.Type,
+				Path:    rb.Path,
+				OldText: rb.OldText,
+				NewText: rb.NewText,
+			})
+		}
+	}
+	if len(blocks) == 0 {
+		return nil
+	}
+	return blocks
 }
 
 // UnmarshalJSON decodes both real ACP nested params.update notifications and
@@ -382,12 +485,31 @@ func (e *UpdateEvent) UnmarshalJSON(data []byte) error {
 		if e.Status == "" && u.Status != "" {
 			e.Status = u.Status
 		}
+		if u.Title != "" {
+			e.ToolTitle = u.Title
+		}
+		if e.ToolKind == "" && u.Kind != "" {
+			e.ToolKind = u.Kind
+		}
 		if e.ToolName == "" {
 			if u.Name != "" {
 				e.ToolName = u.Name
 			} else if (e.Kind == "tool_call" || e.Kind == "tool_call_update") && u.Title != "" {
 				e.ToolName = u.Title
 			}
+		}
+		if !hasJSONValue(e.RawInput) {
+			if hasJSONValue(u.RawInput) {
+				e.RawInput = append(json.RawMessage(nil), bytes.TrimSpace(u.RawInput)...)
+			} else if hasJSONValue(u.Args) {
+				e.RawInput = append(json.RawMessage(nil), bytes.TrimSpace(u.Args)...)
+			}
+		}
+		if !hasJSONValue(e.RawOutput) && hasJSONValue(u.RawOutput) {
+			e.RawOutput = append(json.RawMessage(nil), bytes.TrimSpace(u.RawOutput)...)
+		}
+		if len(e.Locations) == 0 && len(u.Locations) > 0 {
+			e.Locations = append([]ToolLocation(nil), u.Locations...)
 		}
 		if e.UsageUsed == 0 && u.Used != 0 {
 			e.UsageUsed = u.Used
@@ -424,8 +546,13 @@ func (e *UpdateEvent) UnmarshalJSON(data []byte) error {
 					e.Text = u.Text
 				}
 			}
-		case "tool_call", "tool_call_update", "usage_update":
-			// Tool call and usage updates carry structured metadata, not assistant text chunks.
+		case "tool_call", "tool_call_update":
+			// Tool call updates carry structured metadata/blocks, not assistant text chunks.
+			if len(e.ToolBlocks) == 0 && len(trimmedContent) > 0 && trimmedContent[0] == '[' {
+				e.ToolBlocks = parseToolContentBlocks(trimmedContent)
+			}
+		case "usage_update":
+			// Usage updates carry structured metadata, not assistant text chunks.
 		default:
 			if e.Text == "" && u.Text != "" {
 				e.Text = u.Text

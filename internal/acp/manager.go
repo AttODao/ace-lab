@@ -1,10 +1,13 @@
 package acp
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -77,6 +80,7 @@ type TurnResult struct {
 	StateDeltaAppended  bool
 	ReplanTriggered     bool
 	ReplanFingerprint   string
+	Trace               *TurnTrace
 }
 
 // DeliveryResult reports whether a mid-turn Steer was delivered immediately or queued in prompt_queue.
@@ -97,6 +101,7 @@ type managedSession struct {
 	reviewerPinDrv     EngineDriver
 	turnCancel         context.CancelFunc
 	turnDone           chan struct{}
+	activeTurn         *liveTurnState
 	knowledgeTracker   *knowledge.SessionKnowledgeTracker
 	replanTracker      *ReplanTracker
 	pendingDeltas      []string
@@ -395,6 +400,103 @@ func (m *WorkerManager) sessionActivityKeepaliveInterval(sessionID string) time.
 	return defaultInterval
 }
 
+type restoredReadCloser struct {
+	io.Reader
+	orig io.Closer
+}
+
+func (r *restoredReadCloser) Close() error {
+	if r.orig == nil {
+		return nil
+	}
+	return r.orig.Close()
+}
+
+type mcpResponseCapture struct {
+	http.ResponseWriter
+	status int
+	buf    []byte
+	limit  int
+}
+
+func (c *mcpResponseCapture) WriteHeader(code int) {
+	c.status = code
+	c.ResponseWriter.WriteHeader(code)
+}
+
+func (c *mcpResponseCapture) Write(p []byte) (int, error) {
+	if c.status == 0 {
+		c.status = http.StatusOK
+	}
+	if rem := c.limit - len(c.buf); rem > 0 {
+		chunk := p
+		if len(chunk) > rem {
+			chunk = chunk[:rem]
+		}
+		c.buf = append(c.buf, chunk...)
+	}
+	return c.ResponseWriter.Write(p)
+}
+
+func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview string) {
+	if r.Body == nil {
+		return "", ""
+	}
+	origBody := r.Body
+	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, mcp.MaxIPCBodyBytes+1))
+	r.Body = &restoredReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
+		orig:   origBody,
+	}
+	if err != nil || len(bodyBytes) == 0 || len(bodyBytes) > mcp.MaxIPCBodyBytes {
+		return "", ""
+	}
+	var rpcReq struct {
+		Method string          `json:"method"`
+		Params json.RawMessage `json:"params"`
+	}
+	if jerr := json.Unmarshal(bodyBytes, &rpcReq); jerr != nil || rpcReq.Method != "tools/call" {
+		return "", ""
+	}
+	var params struct {
+		Name      string          `json:"name"`
+		Arguments json.RawMessage `json:"arguments"`
+	}
+	if jerr := json.Unmarshal(rpcReq.Params, &params); jerr != nil || strings.TrimSpace(params.Name) == "" {
+		return "", ""
+	}
+	return strings.TrimSpace(params.Name), formatRawJSONPreview(params.Arguments, MaxToolPreviewBytes)
+}
+
+func parseMCPToolCallResponse(raw []byte) (outputPreview string, isErr bool) {
+	var rpcResp struct {
+		Error  *RPCError `json:"error,omitempty"`
+		Result *struct {
+			IsError bool `json:"isError,omitempty"`
+			Content []struct {
+				Type string `json:"type,omitempty"`
+				Text string `json:"text,omitempty"`
+			} `json:"content,omitempty"`
+		} `json:"result,omitempty"`
+	}
+	if err := json.Unmarshal(raw, &rpcResp); err != nil {
+		return procutil.TruncateUTF8Bytes(string(bytes.TrimSpace(raw)), MaxToolPreviewBytes), false
+	}
+	if rpcResp.Error != nil {
+		return procutil.TruncateUTF8Bytes(rpcResp.Error.Message, MaxToolPreviewBytes), true
+	}
+	if rpcResp.Result == nil {
+		return "", false
+	}
+	var parts []string
+	for _, c := range rpcResp.Result.Content {
+		if c.Text != "" {
+			parts = append(parts, c.Text)
+		}
+	}
+	return procutil.TruncateUTF8Bytes(strings.Join(parts, "\n"), MaxToolPreviewBytes), rpcResp.Result.IsError
+}
+
 func wrapMCPActivityKeepalive(next http.Handler, mgr *WorkerManager) http.Handler {
 	if mgr == nil {
 		return next
@@ -408,6 +510,9 @@ func wrapMCPActivityKeepalive(next http.Handler, mgr *WorkerManager) http.Handle
 			next.ServeHTTP(w, r)
 			return
 		}
+		toolName, inputPreview := inspectMCPToolCallRequest(r)
+		startMS := mgr.clock.Now().UnixMilli()
+
 		mgr.NotifySessionActivity(sessionID)
 		stopCh := make(chan struct{})
 		doneCh := make(chan struct{})
@@ -432,7 +537,23 @@ func wrapMCPActivityKeepalive(next http.Handler, mgr *WorkerManager) http.Handle
 			<-doneCh
 			mgr.NotifySessionActivity(sessionID)
 		}()
-		next.ServeHTTP(w, r)
+		if toolName == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		capW := &mcpResponseCapture{
+			ResponseWriter: w,
+			limit:          64 * 1024,
+		}
+		next.ServeHTTP(capW, r)
+		if capW.status == http.StatusOK {
+			outPreview, isErr := parseMCPToolCallResponse(capW.buf)
+			durMS := mgr.clock.Now().UnixMilli() - startMS
+			if durMS < 0 {
+				durMS = 0
+			}
+			mgr.RecordMCPToolCall(sessionID, toolName, inputPreview, outPreview, isErr, startMS, durMS)
+		}
 	})
 }
 

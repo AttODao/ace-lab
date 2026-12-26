@@ -173,15 +173,10 @@ func (s *Server) isRegisteredWebhookRequest(r *http.Request) bool {
 func (s *Server) verifyRequestAuth(r *http.Request) bool {
 	if auth := r.Header.Get("Authorization"); strings.HasPrefix(auth, "Bearer ") {
 		tok := strings.TrimPrefix(auth, "Bearer ")
-		if subtle.ConstantTimeCompare([]byte(tok), []byte(s.authToken)) == 1 {
-			return true
-		}
-		return false
+		return subtle.ConstantTimeCompare([]byte(tok), []byte(s.authToken)) == 1
 	}
 	if c, err := r.Cookie(s.authCookieName); err == nil {
-		if subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.authToken)) == 1 {
-			return true
-		}
+		return subtle.ConstantTimeCompare([]byte(c.Value), []byte(s.authToken)) == 1
 	}
 	return false
 }

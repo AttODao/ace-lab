@@ -1,0 +1,492 @@
+package server
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"io"
+	"net/http"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+	"unicode/utf8"
+
+	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/coder/websocket"
+)
+
+type stubStreamDriver struct {
+	mu       sync.Mutex
+	clock    config.Clock
+	lastUsed time.Time
+	onUpdate func(acp.UpdateEvent)
+	midReady chan struct{}
+	release  chan struct{}
+}
+
+func (d *stubStreamDriver) PID() int { return 0 }
+func (d *stubStreamDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *stubStreamDriver) Touch() {
+	d.mu.Lock()
+	d.lastUsed = d.clock.Now()
+	d.mu.Unlock()
+}
+func (d *stubStreamDriver) NewSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "stub-acp-sess-1", nil
+}
+func (d *stubStreamDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *stubStreamDriver) ForkSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "", acp.ErrForkUnsupported
+}
+func (d *stubStreamDriver) Steer(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}
+func (d *stubStreamDriver) CancelSession(_ string) error { return nil }
+func (d *stubStreamDriver) Close()                       {}
+
+func (d *stubStreamDriver) Prompt(ctx context.Context, providerSID string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	emit := func(ev acp.UpdateEvent) {
+		ev.SessionID = providerSID
+		if d.onUpdate != nil {
+			d.onUpdate(ev)
+		}
+	}
+
+	emit(acp.UpdateEvent{
+		Kind:      "agent_thought_chunk",
+		Reasoning: "Checking repository files...",
+	})
+	emit(acp.UpdateEvent{
+		Kind:       "tool_call",
+		ToolCallID: "tc-read-1",
+		ToolName:   "read_file",
+		ToolTitle:  "Read README.md",
+		ToolKind:   "read",
+		Status:     "in_progress",
+		RawInput:   json.RawMessage(`{"path":"README.md"}`),
+		Locations:  []acp.ToolLocation{{Path: "README.md", Line: 1}},
+	})
+	emit(acp.UpdateEvent{
+		Kind:       "tool_call_update",
+		ToolCallID: "tc-read-1",
+		ToolName:   "Read README.md",
+		ToolTitle:  "Read README.md",
+		Status:     "completed",
+		RawOutput:  json.RawMessage(`"hello"`),
+	})
+	emit(acp.UpdateEvent{
+		Kind: "agent_message_chunk",
+		Text: "First ",
+	})
+
+	// Pause mid-turn so test can deterministically inspect GET /api/v1/sessions/{id} active_turn.
+	close(d.midReady)
+	select {
+	case <-d.release:
+	case <-ctx.Done():
+		return acp.SessionPromptResult{}, ctx.Err()
+	}
+
+	emit(acp.UpdateEvent{
+		Kind: "agent_message_chunk",
+		Text: "answer.",
+	})
+	emit(acp.UpdateEvent{
+		Kind:      "usage_update",
+		UsageUsed: 48000,
+		UsageSize: 200000,
+	})
+
+	return acp.SessionPromptResult{
+		StopReason: "end_turn",
+		Text:       "First answer.",
+		ToolCalls:  1,
+		Usage: &acp.SessionPromptUsage{
+			InputTokens:  120,
+			OutputTokens: 25,
+			TotalTokens:  145,
+		},
+	}, nil
+}
+
+func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
+	midReady := make(chan struct{})
+	release := make(chan struct{})
+	subReady := make(chan struct{}, 1)
+
+	env := newTestEnv(t, envConfig{
+		onStreamSubscribed: func() {
+			select {
+			case subReady <- struct{}{}:
+			default:
+			}
+		},
+	})
+	// Re-create ACP WorkerManager with our deterministic streaming driver factory.
+	acpMgr := acp.NewWorkerManager(
+		acp.WithStore(env.store),
+		acp.WithBlobStore(env.blobStore),
+		acp.WithEventBus(env.bus),
+		acp.WithClock(env.clock),
+		acp.WithDriverFactory(acp.DefaultDriverKind, func(_ context.Context, cfg acp.SessionConfig, limits acp.DriverLimits) (acp.EngineDriver, error) {
+			return &stubStreamDriver{
+				clock:    limits.Clock,
+				lastUsed: limits.Clock.Now(),
+				onUpdate: cfg.Callbacks.OnUpdate,
+				midReady: midReady,
+				release:  release,
+			}, nil
+		}),
+	)
+	t.Cleanup(func() {
+		acpMgr.Shutdown(context.Background())
+	})
+	env.server.acp = acpMgr
+	env.server.fixtureMode = false
+
+	// 1. Connect WebSocket subscriber before sending message.
+	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream?after_seq=0"
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer wsCancel()
+	conn, resp, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	if resp != nil && resp.Body != nil {
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Fatalf("close ws upgrade body: %v", cerr)
+		}
+	}
+	defer func() {
+		if cerr := conn.CloseNow(); cerr != nil {
+			t.Logf("ws close: %v", cerr)
+		}
+	}()
+	select {
+	case <-subReady:
+	case <-wsCtx.Done():
+		t.Fatalf("timed out waiting for WS subscription ready")
+	}
+
+	var framesMu sync.Mutex
+	var deltaFrames []acp.StreamDeltaPayload
+	var eventFrames []streamEventFrame
+	assistantPersisted := make(chan streamEventFrame, 1)
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		for {
+			_, data, rerr := conn.Read(wsCtx)
+			if rerr != nil {
+				return
+			}
+			var fr streamEventFrame
+			if jerr := json.Unmarshal(data, &fr); jerr != nil {
+				return
+			}
+			if fr.Type == "stream_delta" {
+				if fr.Seq != 0 || fr.Kind != "stream_delta" {
+					t.Errorf("unexpected stream_delta frame envelope: %+v", fr)
+				}
+				var dp acp.StreamDeltaPayload
+				if jerr := json.Unmarshal([]byte(fr.Payload), &dp); jerr != nil {
+					t.Errorf("unmarshal stream_delta payload: %v", jerr)
+					continue
+				}
+				framesMu.Lock()
+				deltaFrames = append(deltaFrames, dp)
+				framesMu.Unlock()
+			} else if fr.Type == "event" {
+				framesMu.Lock()
+				eventFrames = append(eventFrames, fr)
+				framesMu.Unlock()
+				if fr.Kind == "assistant_message" {
+					select {
+					case assistantPersisted <- fr:
+					default:
+					}
+				}
+			}
+		}
+	}()
+
+	// 2. Create session with initial_message + client_id (test client_id on handleCreateSession too).
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Stream Delta Test",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create session status=%d body=%s", st, string(raw))
+	}
+	var sess sessionView
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+
+	// Upload a tiny blob so we can verify attachment_hashes + client_id merge in user_message payload_json.
+	blobReq, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/blobs", bytes.NewReader([]byte("sample")))
+	if err != nil {
+		t.Fatalf("new blob req: %v", err)
+	}
+	blobReq.Header.Set("Content-Type", "text/plain")
+	blobResp, err := env.ts.Client().Do(blobReq)
+	if err != nil {
+		t.Fatalf("upload blob: %v", err)
+	}
+	blobRaw, rerr := io.ReadAll(blobResp.Body)
+	cerr := blobResp.Body.Close()
+	if rerr != nil || cerr != nil || blobResp.StatusCode != http.StatusCreated {
+		t.Fatalf("upload blob status=%d rerr=%v cerr=%v body=%s", blobResp.StatusCode, rerr, cerr, string(blobRaw))
+	}
+	var blobRec struct {
+		SHA256 string `json:"sha256"`
+	}
+	if err := json.Unmarshal(blobRaw, &blobRec); err != nil || blobRec.SHA256 == "" {
+		t.Fatalf("decode blob upload %q: %v", string(blobRaw), err)
+	}
+	blobHash := blobRec.SHA256
+
+	// 3. POST /api/v1/sessions/{id}/messages with client_id + attachment_hashes.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"content":           "Summarize README.md",
+		"delivery":          "send",
+		"client_id":         "cid-optimistic-1",
+		"attachment_hashes": []string{blobHash},
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("post message status=%d body=%s", st, string(raw))
+	}
+	var postResp map[string]any
+	if err := json.Unmarshal(raw, &postResp); err != nil {
+		t.Fatalf("decode post response: %v", err)
+	}
+	if postResp["client_id"] != "cid-optimistic-1" {
+		t.Fatalf("POST /messages client_id = %v, want cid-optimistic-1", postResp["client_id"])
+	}
+
+	// Verify user_message payload_json persisted BOTH client_id and attachment_hashes.
+	var userPayloadStr string
+	if err := env.store.Reader().QueryRow(
+		`SELECT COALESCE(payload_json, '') FROM events WHERE session_id = ? AND turn_seq = 1 AND kind = 'user_message';`,
+		sess.ID,
+	).Scan(&userPayloadStr); err != nil {
+		t.Fatalf("query user_message payload_json: %v", err)
+	}
+	var userPayload map[string]any
+	if err := json.Unmarshal([]byte(userPayloadStr), &userPayload); err != nil {
+		t.Fatalf("unmarshal user_message payload_json %q: %v", userPayloadStr, err)
+	}
+	if userPayload["client_id"] != "cid-optimistic-1" {
+		t.Fatalf("user_message payload_json client_id = %v, want cid-optimistic-1", userPayload["client_id"])
+	}
+	hashesVal, ok := userPayload["attachment_hashes"].([]any)
+	if !ok || len(hashesVal) != 1 || hashesVal[0] != blobHash {
+		t.Fatalf("user_message payload_json attachment_hashes = %#v, want [%s]", userPayload["attachment_hashes"], blobHash)
+	}
+
+	// 4. Wait deterministically for mid-turn pause, then GET /api/v1/sessions/{id} and verify active_turn snapshot!
+	select {
+	case <-midReady:
+	case <-wsCtx.Done():
+		t.Fatalf("timed out waiting for mid-turn pause")
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sess.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET session mid-turn status=%d body=%s", st, string(raw))
+	}
+	var getResp struct {
+		Session    sessionView    `json:"session"`
+		ActiveTurn *acp.TurnTrace `json:"active_turn"`
+	}
+	if err := json.Unmarshal(raw, &getResp); err != nil {
+		t.Fatalf("decode GET session mid-turn: %v", err)
+	}
+	if getResp.ActiveTurn == nil {
+		t.Fatalf("expected non-nil active_turn mid-turn, body=%s", string(raw))
+	}
+	if getResp.ActiveTurn.TurnSeq != 1 || getResp.ActiveTurn.Phase != "streaming" || getResp.ActiveTurn.UpdateSeq < 5 {
+		t.Fatalf("unexpected active_turn header: %+v", getResp.ActiveTurn)
+	}
+	if getResp.ActiveTurn.Reasoning != "Checking repository files..." || getResp.ActiveTurn.Text != "First " {
+		t.Fatalf("unexpected active_turn content: reasoning=%q text=%q", getResp.ActiveTurn.Reasoning, getResp.ActiveTurn.Text)
+	}
+	if len(getResp.ActiveTurn.ToolCalls) != 1 || getResp.ActiveTurn.ToolCalls[0].Name != "read_file" || getResp.ActiveTurn.ToolCalls[0].Status != "completed" {
+		t.Fatalf("unexpected active_turn tool_calls: %+v", getResp.ActiveTurn.ToolCalls)
+	}
+
+	// 5. Release turn completion and await assistant_message event over WS.
+	close(release)
+	var assistantFrame streamEventFrame
+	select {
+	case assistantFrame = <-assistantPersisted:
+	case <-wsCtx.Done():
+		t.Fatalf("timed out waiting for assistant_message WS event")
+	}
+
+	requireEventually(t, 5*time.Second, "session idle after turn", func() bool {
+		row, lerr := env.server.loadSessionRow(context.Background(), sess.ID)
+		return lerr == nil && row.AttentionState == "idle"
+	})
+
+	// 6. Verify live WS stream_delta sequence arrived cleanly.
+	framesMu.Lock()
+	gotDeltas := append([]acp.StreamDeltaPayload(nil), deltaFrames...)
+	framesMu.Unlock()
+	wantKinds := []string{"turn_start", "thought_delta", "tool_upsert", "tool_upsert", "text_delta", "text_delta", "usage"}
+	if len(gotDeltas) != len(wantKinds) {
+		t.Fatalf("got %d stream_delta frames (%+v), want %d (%v)", len(gotDeltas), gotDeltas, len(wantKinds), wantKinds)
+	}
+	for i, wk := range wantKinds {
+		if gotDeltas[i].DeltaKind != wk {
+			t.Fatalf("delta[%d].DeltaKind = %q, want %q (all=%+v)", i, gotDeltas[i].DeltaKind, wk, gotDeltas)
+		}
+	}
+	if gotDeltas[1].Text != "Checking repository files..." {
+		t.Fatalf("thought_delta text = %q", gotDeltas[1].Text)
+	}
+	if gotDeltas[2].Tool == nil || gotDeltas[2].Tool.Name != "read_file" || gotDeltas[2].Tool.Status != "in_progress" {
+		t.Fatalf("tool_upsert[0] = %+v", gotDeltas[2].Tool)
+	}
+	if gotDeltas[3].Tool == nil || gotDeltas[3].Tool.Name != "read_file" || gotDeltas[3].Tool.Status != "completed" {
+		t.Fatalf("tool_upsert[1] = %+v", gotDeltas[3].Tool)
+	}
+	if gotDeltas[6].ContextPct != 24 {
+		t.Fatalf("usage delta context_pct = %d, want 24", gotDeltas[6].ContextPct)
+	}
+
+	// 7. Verify persisted assistant_message.payload_json contains TurnTrace with Text=="" and context_usage_pct updated!
+	if assistantFrame.Payload == "" {
+		t.Fatalf("expected non-empty payload on assistant_message WS event")
+	}
+	var dbTraceStr string
+	if err := env.store.Reader().QueryRow(
+		`SELECT COALESCE(payload_json, '') FROM events WHERE session_id = ? AND turn_seq = 1 AND kind = 'assistant_message';`,
+		sess.ID,
+	).Scan(&dbTraceStr); err != nil {
+		t.Fatalf("query assistant_message payload_json: %v", err)
+	}
+	if len(dbTraceStr) == 0 || len(dbTraceStr) > maxPersistedTurnTraceBytes {
+		t.Fatalf("persisted trace len = %d, want in (0, %d]", len(dbTraceStr), maxPersistedTurnTraceBytes)
+	}
+	var persistedTrace acp.TurnTrace
+	if err := json.Unmarshal([]byte(dbTraceStr), &persistedTrace); err != nil {
+		t.Fatalf("unmarshal persisted TurnTrace: %v", err)
+	}
+	if persistedTrace.V != 1 || persistedTrace.Phase != "done" || persistedTrace.Text != "" {
+		t.Fatalf("persistedTrace header/text = %+v (Text must be empty to avoid duplicating summary_text)", persistedTrace)
+	}
+	if persistedTrace.Reasoning != "Checking repository files..." || persistedTrace.ContextPct != 24 {
+		t.Fatalf("persistedTrace reasoning/pct = (%q, %d)", persistedTrace.Reasoning, persistedTrace.ContextPct)
+	}
+	if persistedTrace.Usage == nil || persistedTrace.Usage.TotalTokens != 145 {
+		t.Fatalf("persistedTrace usage = %+v, want TotalTokens=145", persistedTrace.Usage)
+	}
+	if len(persistedTrace.ToolCalls) != 1 || persistedTrace.ToolCalls[0].ID != "tc-read-1" || persistedTrace.ToolCalls[0].Name != "read_file" {
+		t.Fatalf("persistedTrace tool_calls = %+v", persistedTrace.ToolCalls)
+	}
+
+	var ctxPct int
+	if err := env.store.Reader().QueryRow(`SELECT context_usage_pct FROM sessions WHERE id = ?;`, sess.ID).Scan(&ctxPct); err != nil {
+		t.Fatalf("query context_usage_pct: %v", err)
+	}
+	if ctxPct != 24 {
+		t.Fatalf("sessions.context_usage_pct = %d, want 24", ctxPct)
+	}
+
+	// After completion, GET /api/v1/sessions/{id} must omit active_turn.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sess.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET session post-turn status=%d", st)
+	}
+	var afterResp map[string]any
+	if err := json.Unmarshal(raw, &afterResp); err != nil {
+		t.Fatalf("decode post-turn GET: %v", err)
+	}
+	if _, hasActive := afterResp["active_turn"]; hasActive {
+		t.Fatalf("expected active_turn omitted after turn completion, got %v", afterResp["active_turn"])
+	}
+
+	// 8. Also verify handleCreateSession persists client_id when initial_message is provided (fixture-free check via nil ACP).
+	env.server.acp = nil
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Init ClientID",
+		"initial_message":    "hello init",
+		"client_id":          "cid-create-1",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create session with initial_message status=%d body=%s", st, string(raw))
+	}
+	var createdInit sessionView
+	if err := json.Unmarshal(raw, &createdInit); err != nil {
+		t.Fatalf("decode createdInit: %v", err)
+	}
+	var initPayloadStr string
+	if err := env.store.Reader().QueryRow(
+		`SELECT COALESCE(payload_json, '') FROM events WHERE session_id = ? AND kind = 'user_message';`,
+		createdInit.ID,
+	).Scan(&initPayloadStr); err != nil {
+		t.Fatalf("query initial user_message payload_json: %v", err)
+	}
+	if !strings.Contains(initPayloadStr, `"client_id":"cid-create-1"`) {
+		t.Fatalf("initial user_message payload_json = %q, want client_id=cid-create-1", initPayloadStr)
+	}
+
+	wsCancel()
+	<-readDone
+}
+
+func TestMarshalCappedTurnTraceEnforces64KiBLimit(t *testing.T) {
+	huge := &acp.TurnTrace{
+		V:           1,
+		TurnSeq:     3,
+		UpdateSeq:   99,
+		Phase:       "done",
+		StartedAtMS: 1000,
+		DurationMS:  2500,
+		Reasoning:   strings.Repeat("あ", 30000), // 90 KiB multibyte UTF-8
+		Text:        "should be stripped",
+		ContextPct:  55,
+		ToolCalls: []acp.TurnToolTrace{
+			{
+				ID:            "t1",
+				Name:          "ace_edit",
+				Kind:          "edit",
+				Status:        "completed",
+				InputPreview:  strings.Repeat("x", 4096),
+				OutputPreview: strings.Repeat("y", 4096),
+				DiffPath:      "main.go",
+				DiffPatch:     strings.Repeat("z", 8192),
+			},
+		},
+	}
+	outPtr, err := marshalCappedTurnTrace(huge, maxPersistedTurnTraceBytes)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace: %v", err)
+	}
+	if outPtr == nil {
+		t.Fatalf("expected non-nil JSON string")
+	}
+	if len(*outPtr) > maxPersistedTurnTraceBytes {
+		t.Fatalf("marshaled trace len = %d > %d", len(*outPtr), maxPersistedTurnTraceBytes)
+	}
+	if !utf8.ValidString(*outPtr) {
+		t.Fatalf("marshaled trace is not valid UTF-8")
+	}
+	var decoded acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outPtr), &decoded); err != nil {
+		t.Fatalf("decoded trimmed trace invalid JSON: %v", err)
+	}
+	if decoded.Text != "" || decoded.ContextPct != 55 || decoded.TurnSeq != 3 {
+		t.Fatalf("decoded trimmed trace = %+v", decoded)
+	}
+}

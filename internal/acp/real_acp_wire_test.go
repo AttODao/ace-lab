@@ -815,4 +815,247 @@ func TestProtocolUnmarshalDualFormatUnit(t *testing.T) {
 	if w.activePrompt.text.String() != "abcdef" {
 		t.Fatalf("accumulated text = %q, want abcdef", w.activePrompt.text.String())
 	}
+
+	// 6. Enriched tool_call / tool_call_update wire decoding preserves ToolName fallback and parses
+	// ToolTitle, ToolKind, RawInput/Args, RawOutput, Locations, and ToolBlocks without touching Text.
+	var enrichedTool UpdateEvent
+	if err := json.Unmarshal([]byte(`{
+		"sessionId": "s1",
+		"update": {
+			"sessionUpdate": "tool_call",
+			"toolCallId": "tc-edit-1",
+			"name": "edit_file",
+			"title": "Edit main.go",
+			"kind": "edit",
+			"status": "completed",
+			"args": {"path": "main.go"},
+			"rawOutput": {"ok": true},
+			"locations": [{"path": "main.go", "line": 42}],
+			"content": [
+				{"type": "diff", "path": "main.go", "oldText": "line1\nold\n", "newText": "line1\nnew1\nnew2\n"},
+				{"type": "content", "content": {"type": "text", "text": "applied patch"}}
+			]
+		}
+	}`), &enrichedTool); err != nil {
+		t.Fatalf("unmarshal enriched tool_call: %v", err)
+	}
+	if enrichedTool.ToolName != "edit_file" || enrichedTool.ToolTitle != "Edit main.go" || enrichedTool.ToolKind != "edit" {
+		t.Fatalf("enriched tool identity = (%q, %q, %q)", enrichedTool.ToolName, enrichedTool.ToolTitle, enrichedTool.ToolKind)
+	}
+	if enrichedTool.Text != "" {
+		t.Fatalf("enriched tool_call must not populate Text, got %q", enrichedTool.Text)
+	}
+	if string(enrichedTool.RawInput) != `{"path": "main.go"}` || string(enrichedTool.RawOutput) != `{"ok": true}` {
+		t.Fatalf("RawInput=%s RawOutput=%s", string(enrichedTool.RawInput), string(enrichedTool.RawOutput))
+	}
+	if len(enrichedTool.Locations) != 1 || enrichedTool.Locations[0].Path != "main.go" || enrichedTool.Locations[0].Line != 42 {
+		t.Fatalf("Locations = %+v", enrichedTool.Locations)
+	}
+	if len(enrichedTool.ToolBlocks) != 2 || enrichedTool.ToolBlocks[0].Type != "diff" || enrichedTool.ToolBlocks[0].Path != "main.go" ||
+		enrichedTool.ToolBlocks[1].Type != "text" || enrichedTool.ToolBlocks[1].Text != "applied patch" {
+		t.Fatalf("ToolBlocks = %+v", enrichedTool.ToolBlocks)
+	}
+}
+
+func TestStreamTraceDeltasRetryResetWarmCallbackAndMCPBridge(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	bus := notify.NewEventBus(128)
+	ctx := context.Background()
+
+	// 1. Streamed turn produces ordered stream_delta payloads + finalized TurnTrace + warm callback update on Turn 2.
+	sid := "s-trace-stream"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	sub := bus.Subscribe(128)
+	defer sub.Close()
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithEventBus(bus))
+	defer mgr.Shutdown(ctx)
+
+	var turn1CBCount, turn2CBCount int
+	var cbMu sync.Mutex
+	var snapDuringTurn *TurnTrace
+
+	baseCfg := SessionConfig{
+		SessionID: sid,
+		EngineID:  "agy-real",
+		EngineSpec: config.EngineSpec{
+			Command: os.Args[0],
+			Env: map[string]string{
+				"ACE_REAL_ACP_WIRE_HELPER": "1",
+				"ACE_REAL_ACP_SCENARIO":    "stream_chunks",
+			},
+		},
+		ModelID:      "default-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+		Callbacks: WorkerCallbacks{
+			OnUpdate: func(ev UpdateEvent) {
+				cbMu.Lock()
+				turn1CBCount++
+				cbMu.Unlock()
+				if ev.Kind == "tool_call_update" {
+					mgr.RecordMCPToolCall(sid, "ace_read", `{"path":"README.md"}`, "hello", false, 0, 5)
+					if snap, ok := mgr.ActiveTurnSnapshot(sid); ok {
+						cbMu.Lock()
+						snapDuringTurn = snap
+						cbMu.Unlock()
+					}
+				}
+			},
+		},
+	}
+	if err := mgr.RegisterSession(baseCfg); err != nil {
+		t.Fatalf("RegisterSession Turn 1: %v", err)
+	}
+
+	res1, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "hello"})
+	if err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	if res1.Trace == nil {
+		t.Fatalf("expected non-nil TurnResult.Trace")
+	}
+	if res1.Trace.V != TurnTraceVersion || res1.Trace.TurnSeq != 1 || res1.Trace.Phase != "done" {
+		t.Fatalf("Trace header = %+v", res1.Trace)
+	}
+	if res1.Trace.Reasoning != "Thinking about greeting..." {
+		t.Fatalf("Trace.Reasoning = %q", res1.Trace.Reasoning)
+	}
+	if res1.Trace.Text != "こんにちは！" {
+		t.Fatalf("Trace.Text = %q, want こんにちは！", res1.Trace.Text)
+	}
+	if res1.Trace.Usage == nil || res1.Trace.Usage.TotalTokens != 82 {
+		t.Fatalf("Trace.Usage = %+v, want TotalTokens=82", res1.Trace.Usage)
+	}
+	if len(res1.Trace.ToolCalls) != 2 {
+		t.Fatalf("Trace.ToolCalls len = %d, want 2 (1 ACP + 1 MCP): %+v", len(res1.Trace.ToolCalls), res1.Trace.ToolCalls)
+	}
+	// ACP tool call must keep original name "read_file" after tool_call_update title fallback.
+	if res1.Trace.ToolCalls[0].ID != "tc-42" || res1.Trace.ToolCalls[0].Name != "read_file" || res1.Trace.ToolCalls[0].Title != "Read README.md" || res1.Trace.ToolCalls[0].Kind != "read" || res1.Trace.ToolCalls[0].Status != "completed" {
+		t.Fatalf("ToolCalls[0] = %+v", res1.Trace.ToolCalls[0])
+	}
+	if res1.Trace.ToolCalls[1].Name != "ace_read" || res1.Trace.ToolCalls[1].Kind != "read" || res1.Trace.ToolCalls[1].Status != "completed" || res1.Trace.ToolCalls[1].OutputPreview != "hello" {
+		t.Fatalf("ToolCalls[1] (MCP) = %+v", res1.Trace.ToolCalls[1])
+	}
+	// After turn finishes, ActiveTurnSnapshot must report false.
+	if snap, ok := mgr.ActiveTurnSnapshot(sid); ok || snap != nil {
+		t.Fatalf("expected no active turn after completion, got %+v", snap)
+	}
+	// Mid-turn snapshot captured during tool_call must have reasoning + tools and be an isolated deep copy.
+	cbMu.Lock()
+	midSnap := snapDuringTurn
+	cbMu.Unlock()
+	if midSnap == nil || midSnap.Reasoning != "Thinking about greeting..." || len(midSnap.ToolCalls) < 1 {
+		t.Fatalf("mid-turn snapshot = %+v", midSnap)
+	}
+
+	// Verify emitted stream_delta kinds in order.
+	var deltaKinds []string
+	var lastUpdateSeq int64
+drainLoop:
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind != "stream_delta" || ev.Seq != 0 || ev.SessionID != sid || ev.TurnSeq != 1 {
+				t.Fatalf("unexpected bus event: %+v", ev)
+			}
+			var dp StreamDeltaPayload
+			if jerr := json.Unmarshal([]byte(ev.Payload), &dp); jerr != nil {
+				t.Fatalf("unmarshal stream_delta payload: %v", jerr)
+			}
+			if dp.UpdateSeq <= lastUpdateSeq {
+				t.Fatalf("non-monotonic update_seq %d <= %d", dp.UpdateSeq, lastUpdateSeq)
+			}
+			lastUpdateSeq = dp.UpdateSeq
+			deltaKinds = append(deltaKinds, dp.DeltaKind)
+		default:
+			break drainLoop
+		}
+	}
+	wantKinds := []string{"turn_start", "thought_delta", "tool_upsert", "tool_upsert", "tool_upsert", "text_delta", "text_delta", "usage"}
+	if !reflect.DeepEqual(deltaKinds, wantKinds) {
+		t.Fatalf("deltaKinds = %v, want %v", deltaKinds, wantKinds)
+	}
+
+	// Re-register session with a new OnUpdate callback on the SAME warm driver and run Turn 2.
+	turn2Cfg := baseCfg
+	turn2Cfg.Callbacks = WorkerCallbacks{
+		OnUpdate: func(UpdateEvent) {
+			cbMu.Lock()
+			turn2CBCount++
+			cbMu.Unlock()
+		},
+	}
+	if err := mgr.RegisterSession(turn2Cfg); err != nil {
+		t.Fatalf("RegisterSession Turn 2: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "second"}); err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+	cbMu.Lock()
+	c1, c2 := turn1CBCount, turn2CBCount
+	cbMu.Unlock()
+	if c1 != 6 || c2 != 6 {
+		t.Fatalf("warm callback routing counts = (turn1=%d, turn2=%d), want (6, 6)", c1, c2)
+	}
+
+	// 2. Retry scenario (empty_once) MUST emit turn_start -> turn_reset -> text_delta.
+	sidRetry := "s-trace-retry"
+	seedSessionRow(t, store, sidRetry, worktree, time.Now().Unix())
+	counterFile := filepath.Join(base, "retry-trace-counter.txt")
+	subRetry := bus.Subscribe(64)
+	defer subRetry.Close()
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sidRetry,
+		EngineID:  "agy-real",
+		EngineSpec: config.EngineSpec{
+			Command: os.Args[0],
+			Env: map[string]string{
+				"ACE_REAL_ACP_WIRE_HELPER": "1",
+				"ACE_REAL_ACP_SCENARIO":    "empty_once",
+				"ACE_REAL_ACP_COUNTER":     counterFile,
+			},
+		},
+		ModelID:      "default-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+	}); err != nil {
+		t.Fatalf("RegisterSession retry: %v", err)
+	}
+	resRetry, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sidRetry, TurnSeq: 1, UserPrompt: "retry me"})
+	if err != nil {
+		t.Fatalf("RunTurn retry failed: %v", err)
+	}
+	if resRetry.Retries != 1 || resRetry.Trace == nil || resRetry.Trace.Text != "recovered via chunks" {
+		t.Fatalf("resRetry = %+v", resRetry)
+	}
+	var retryKinds []string
+drainRetry:
+	for {
+		select {
+		case ev := <-subRetry.C():
+			if ev.SessionID != sidRetry || ev.Kind != "stream_delta" {
+				continue
+			}
+			var dp StreamDeltaPayload
+			if jerr := json.Unmarshal([]byte(ev.Payload), &dp); jerr != nil {
+				t.Fatalf("unmarshal retry delta: %v", jerr)
+			}
+			retryKinds = append(retryKinds, dp.DeltaKind)
+		default:
+			break drainRetry
+		}
+	}
+	wantRetryKinds := []string{"turn_start", "turn_reset", "text_delta"}
+	if !reflect.DeepEqual(retryKinds, wantRetryKinds) {
+		t.Fatalf("retryKinds = %v, want %v", retryKinds, wantRetryKinds)
+	}
 }

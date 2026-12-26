@@ -349,10 +349,12 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		TaskKind         string   `json:"task_kind"`
 		RoleID           string   `json:"role_id"`
 		InitialMessage   *string  `json:"initial_message"`
+		ClientID         string   `json:"client_id"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
+	clientID := strings.TrimSpace(req.ClientID)
 	ctx := r.Context()
 
 	mode := req.Mode
@@ -515,10 +517,19 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	summary := "Session created"
 	evTurnSeq := 0
 	evKind := "state_delta"
+	var evPayloadJSON *string
+	var evPayloadStr string
 	if hasInitMsg {
 		summary = procutil.TruncateUTF8Bytes(strings.TrimSpace(*req.InitialMessage), db.MaxEventSummaryBytes)
 		evTurnSeq = 1
 		evKind = "user_message"
+		if clientID != "" {
+			pj, _ := s.buildUserMessagePayload(nil, clientID)
+			evPayloadJSON = pj
+			if pj != nil {
+				evPayloadStr = *pj
+			}
+		}
 	}
 	seq, err := s.store.InsertEventTx(ctx, tx, db.EventRecord{
 		SessionID:   sessionID,
@@ -526,6 +537,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Layer:       1,
 		Kind:        evKind,
 		SummaryText: summary,
+		PayloadJSON: evPayloadJSON,
 		CreatedAt:   nowUnix,
 	})
 	if err != nil {
@@ -543,7 +555,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	s.bus.Publish(notifyEventFromRecord(seq, sessionID, evTurnSeq, 1, evKind, summary, "", nowUnix))
+	s.bus.Publish(notifyEventFromRecord(seq, sessionID, evTurnSeq, 1, evKind, summary, evPayloadStr, nowUnix))
 
 	if hasInitMsg && !s.fixtureMode && s.acp != nil {
 		s.dispatchTurnAsync(row, strings.TrimSpace(*req.InitialMessage), nil)
@@ -591,13 +603,19 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	s.writeJSON(w, http.StatusOK, map[string]any{
+	resp := map[string]any{
 		"session":      toSessionView(row, projMap),
 		"events":       events,
 		"checkpoints":  checkpoints,
 		"handoff_card": pendingCard,
 		"prompt_queue": queue,
-	})
+	}
+	if s.acp != nil {
+		if snap, ok := s.acp.ActiveTurnSnapshot(id); ok {
+			resp["active_turn"] = snap
+		}
+	}
+	s.writeJSON(w, http.StatusOK, resp)
 }
 
 func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {

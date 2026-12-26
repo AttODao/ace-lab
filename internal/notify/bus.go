@@ -118,6 +118,27 @@ func (b *EventBus) Publish(ev Event) {
 	}
 }
 
+// PublishEphemeral delivers ev to every non-closed subscriber only when its buffer
+// occupancy is strictly below 75% (len(ch) < (cap(ch)*3)/4). When a subscriber is
+// at or above 75% full, ev is dropped silently without evicting or closing the subscriber.
+func (b *EventBus) PublishEphemeral(ev Event) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for id, sub := range b.subs {
+		if sub.closed {
+			delete(b.subs, id)
+			continue
+		}
+		if len(sub.ch) >= (cap(sub.ch)*3)/4 {
+			continue
+		}
+		select {
+		case sub.ch <- ev:
+		default:
+		}
+	}
+}
+
 // SubscriberCount returns the current number of active subscribers.
 func (b *EventBus) SubscriberCount() int {
 	b.mu.Lock()

@@ -151,6 +151,112 @@ func TestEventBusSlowSubscriberNonBlockingAndEviction(t *testing.T) {
 	}
 }
 
+func TestEventBusPublishEphemeralDropsAt75PctWithoutEvicting(t *testing.T) {
+	isolateEnv(t)
+
+	bus := NewEventBus(64)
+	healthy := bus.Subscribe(64)
+	defer healthy.Close()
+	// Buffer capacity 8 => 75% threshold is (8*3)/4 = 6.
+	slow := bus.Subscribe(8)
+	defer slow.Close()
+
+	// Publish 10 ephemeral events: slow must accept first 6 and drop remaining 4 without eviction.
+	for i := 1; i <= 10; i++ {
+		bus.PublishEphemeral(Event{
+			Seq:       0,
+			SessionID: "s-eph",
+			TurnSeq:   1,
+			Layer:     1,
+			Kind:      "stream_delta",
+			Summary:   "eph-" + strconv.Itoa(i),
+		})
+	}
+
+	if slow.Evicted() {
+		t.Fatalf("slow subscriber must not be evicted by PublishEphemeral")
+	}
+	if bus.EvictedCount() != 0 {
+		t.Fatalf("EvictedCount after PublishEphemeral = %d, want 0", bus.EvictedCount())
+	}
+	if bus.SubscriberCount() != 2 {
+		t.Fatalf("SubscriberCount after PublishEphemeral = %d, want 2", bus.SubscriberCount())
+	}
+	if gotLen := len(slow.C()); gotLen != 6 {
+		t.Fatalf("slow subscriber len = %d, want 6 (75%% of 8)", gotLen)
+	}
+
+	// Publish 2 persisted events: fills remaining 2 slots (6 -> 8) without evicting.
+	for i := 1; i <= 2; i++ {
+		bus.Publish(Event{
+			Seq:       int64(i),
+			SessionID: "s-eph",
+			TurnSeq:   1,
+			Layer:     1,
+			Kind:      "assistant_message",
+			Summary:   "crit-" + strconv.Itoa(i),
+		})
+	}
+	if slow.Evicted() || bus.EvictedCount() != 0 {
+		t.Fatalf("slow subscriber evicted prematurely at 100%% fill: evicted=%v count=%d", slow.Evicted(), bus.EvictedCount())
+	}
+
+	// One more persisted event overflows slow (100% full) and MUST evict it.
+	bus.Publish(Event{
+		Seq:       3,
+		SessionID: "s-eph",
+		TurnSeq:   1,
+		Layer:     1,
+		Kind:      "assistant_message",
+		Summary:   "crit-3",
+	})
+	if !slow.Evicted() {
+		t.Fatalf("expected slow subscriber to be evicted by Publish at 100%% fill")
+	}
+	if bus.EvictedCount() != 1 {
+		t.Fatalf("EvictedCount = %d, want 1", bus.EvictedCount())
+	}
+	if bus.SubscriberCount() != 1 {
+		t.Fatalf("SubscriberCount = %d, want 1", bus.SubscriberCount())
+	}
+
+	// Drain slow channel: must contain exact 6 ephemeral + 2 critical events, then closed.
+	var slowEvents []Event
+	for ev := range slow.C() {
+		slowEvents = append(slowEvents, ev)
+	}
+	if len(slowEvents) != 8 {
+		t.Fatalf("slow drained %d events, want 8", len(slowEvents))
+	}
+	for i := 0; i < 6; i++ {
+		want := "eph-" + strconv.Itoa(i+1)
+		if slowEvents[i].Kind != "stream_delta" || slowEvents[i].Summary != want {
+			t.Fatalf("slow[%d] = (%q, %q), want (stream_delta, %q)", i, slowEvents[i].Kind, slowEvents[i].Summary, want)
+		}
+	}
+	if slowEvents[6].Seq != 1 || slowEvents[7].Seq != 2 {
+		t.Fatalf("slow critical tail = (%d, %d), want (1, 2)", slowEvents[6].Seq, slowEvents[7].Seq)
+	}
+
+	// Healthy subscriber must have received all 10 ephemeral + 3 critical events in order.
+	if gotHealthy := len(healthy.C()); gotHealthy != 13 {
+		t.Fatalf("healthy subscriber len = %d, want 13", gotHealthy)
+	}
+	for i := 1; i <= 10; i++ {
+		ev := <-healthy.C()
+		want := "eph-" + strconv.Itoa(i)
+		if ev.Kind != "stream_delta" || ev.Summary != want {
+			t.Fatalf("healthy eph %d = (%q, %q), want (stream_delta, %q)", i, ev.Kind, ev.Summary, want)
+		}
+	}
+	for i := int64(1); i <= 3; i++ {
+		ev := <-healthy.C()
+		if ev.Seq != i {
+			t.Fatalf("healthy crit seq = %d, want %d", ev.Seq, i)
+		}
+	}
+}
+
 func independentHMAC(secret, body []byte) string {
 	mac := hmac.New(sha256.New, secret)
 	mac.Write(body)

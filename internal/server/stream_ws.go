@@ -203,8 +203,12 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 			if ev.Seq > 0 && ev.Seq <= snapshotMaxSeq {
 				continue
 			}
+			frameType := "event"
+			if ev.Seq == 0 && ev.Kind == "stream_delta" {
+				frameType = "stream_delta"
+			}
 			if werr := s.writeWSJSON(ctx, conn, streamEventFrame{
-				Type:      "event",
+				Type:      frameType,
 				Seq:       ev.Seq,
 				SessionID: ev.SessionID,
 				TurnSeq:   ev.TurnSeq,

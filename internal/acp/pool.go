@@ -341,27 +341,9 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 
 	cb := cfg.Callbacks
 	cb.Unattended = cfg.UnattendedMode
-	origUpdate := cb.OnUpdate
+	sessionIDForUpdates := cfg.SessionID
 	cb.OnUpdate = func(ev UpdateEvent) {
-		if origUpdate != nil {
-			origUpdate(ev)
-		}
-		if m.bus != nil && ev.Kind == "fake_ready" {
-			m.bus.Publish(notify.Event{
-				SessionID: cfg.SessionID,
-				Kind:      "fake_ready",
-				Summary:   ev.Ready,
-				CreatedAt: m.clock.Now().Unix(),
-			})
-		}
-		if m.bus != nil && ev.Text != "" {
-			m.bus.Publish(notify.Event{
-				SessionID: cfg.SessionID,
-				Kind:      "delta",
-				Summary:   ev.Text,
-				CreatedAt: m.clock.Now().Unix(),
-			})
-		}
+		m.handleDriverUpdate(sessionIDForUpdates, ev)
 	}
 	driverCfg := cfg
 	driverCfg.Callbacks = cb

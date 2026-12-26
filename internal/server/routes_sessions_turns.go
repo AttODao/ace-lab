@@ -85,10 +85,12 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		Mode             *string  `json:"mode"`
 		UnattendedMode   *bool    `json:"unattended_mode"`
 		AttachmentHashes []string `json:"attachment_hashes"`
+		ClientID         string   `json:"client_id"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
 	}
+	clientID := strings.TrimSpace(req.ClientID)
 	content := strings.TrimSpace(req.Content)
 	if content == "" {
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "content must not be empty")
@@ -157,11 +159,15 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
 			return
 		}
-		s.writeJSON(w, http.StatusAccepted, map[string]any{
+		resp := map[string]any{
 			"delivery": "queue",
 			"queue_id": qid,
 			"status":   "queued",
-		})
+		}
+		if clientID != "" {
+			resp["client_id"] = clientID
+		}
+		s.writeJSON(w, http.StatusAccepted, resp)
 		return
 
 	case "steer":
@@ -169,20 +175,26 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			dr, serr := s.acp.Steer(ctx, id, content)
 			if serr == nil {
 				if dr.Mode == "steer" {
+					steerPayload, _ := s.buildUserMessagePayload(nil, clientID)
 					if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 						SessionID:   id,
 						TurnSeq:     row.TurnCount,
 						Layer:       1,
 						Kind:        "user_steer",
 						SummaryText: content,
+						PayloadJSON: steerPayload,
 						CreatedAt:   nowUnix,
 					}); eerr != nil {
 						s.reportErr(eerr)
 					}
-					s.writeJSON(w, http.StatusOK, map[string]any{
+					resp := map[string]any{
 						"delivery": "steer",
 						"status":   "steered",
-					})
+					}
+					if clientID != "" {
+						resp["client_id"] = clientID
+					}
+					s.writeJSON(w, http.StatusOK, resp)
 					return
 				}
 				if len(normHashes) > 0 && dr.QueueID != "" {
@@ -244,25 +256,19 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 					writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
 					return
 				}
-				s.writeJSON(w, http.StatusAccepted, map[string]any{
+				resp := map[string]any{
 					"delivery": "queue",
 					"queue_id": qid,
 					"status":   "queued",
-				})
+				}
+				if clientID != "" {
+					resp["client_id"] = clientID
+				}
+				s.writeJSON(w, http.StatusAccepted, resp)
 				return
 			}
 			newTurn := row.TurnCount + 1
-			var payloadJSON, payloadBlob *string
-			if len(normHashes) > 0 {
-				pb := normHashes[0]
-				payloadBlob = &pb
-				if b, merr := json.Marshal(map[string]any{"attachment_hashes": normHashes}); merr == nil {
-					pj := string(b)
-					payloadJSON = &pj
-				} else {
-					s.reportErr(merr)
-				}
-			}
+			payloadJSON, payloadBlob := s.buildUserMessagePayload(normHashes, clientID)
 			seq, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 				SessionID:         id,
 				TurnSeq:           newTurn,
@@ -286,11 +292,15 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			row.TurnCount = newTurn
 			row.AttentionState = "running"
 			s.dispatchTurnAsync(row, content, normHashes)
-			s.writeJSON(w, http.StatusAccepted, map[string]any{
+			resp := map[string]any{
 				"delivery":  "send",
 				"event_seq": seq,
 				"status":    "accepted",
-			})
+			}
+			if clientID != "" {
+				resp["client_id"] = clientID
+			}
+			s.writeJSON(w, http.StatusAccepted, resp)
 			return
 		}
 
@@ -300,20 +310,27 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				writeJSONError(w, http.StatusInternalServerError, "db_error", qerr.Error())
 				return
 			}
-			s.writeJSON(w, http.StatusAccepted, map[string]any{
+			resp := map[string]any{
 				"delivery": "queue",
 				"queue_id": qid,
 				"status":   "queued",
-			})
+			}
+			if clientID != "" {
+				resp["client_id"] = clientID
+			}
+			s.writeJSON(w, http.StatusAccepted, resp)
 			return
 		}
+		payloadJSON, payloadBlob := s.buildUserMessagePayload(normHashes, clientID)
 		seq, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
-			SessionID:   id,
-			TurnSeq:     row.TurnCount + 1,
-			Layer:       1,
-			Kind:        "user_message",
-			SummaryText: content,
-			CreatedAt:   nowUnix,
+			SessionID:         id,
+			TurnSeq:           row.TurnCount + 1,
+			Layer:             1,
+			Kind:              "user_message",
+			SummaryText:       content,
+			PayloadJSON:       payloadJSON,
+			PayloadBlobSHA256: payloadBlob,
+			CreatedAt:         nowUnix,
 		})
 		if eerr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", eerr.Error())
@@ -338,11 +355,15 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				s.reportErr(aerr)
 			}
 		}
-		s.writeJSON(w, http.StatusAccepted, map[string]any{
+		resp := map[string]any{
 			"delivery":  "send",
 			"event_seq": seq,
 			"status":    "accepted",
-		})
+		}
+		if clientID != "" {
+			resp["client_id"] = clientID
+		}
+		s.writeJSON(w, http.StatusAccepted, resp)
 	}
 }
 
@@ -717,12 +738,30 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}
 				return
 			}
+			var tracePayloadJSON *string
+			if res.Trace != nil {
+				pj, merr := marshalCappedTurnTrace(res.Trace, maxPersistedTurnTraceBytes)
+				if merr != nil {
+					s.reportErr(merr)
+				} else {
+					tracePayloadJSON = pj
+				}
+				if res.Trace.ContextPct > 0 {
+					if _, uerr := s.store.Writer().ExecContext(context.Background(),
+						`UPDATE sessions SET context_usage_pct = ?, updated_at = ? WHERE id = ?;`,
+						res.Trace.ContextPct, nowUnix, row.ID,
+					); uerr != nil {
+						s.reportErr(uerr)
+					}
+				}
+			}
 			if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
 				SessionID:   row.ID,
 				TurnSeq:     curTurn,
 				Layer:       1,
 				Kind:        "assistant_message",
 				SummaryText: res.AssistantText,
+				PayloadJSON: tracePayloadJSON,
 				CreatedAt:   nowUnix,
 			}); eerr != nil {
 				s.reportErr(eerr)
@@ -1046,4 +1085,154 @@ func (s *Server) handleUnlockSession(w http.ResponseWriter, r *http.Request) {
 		"consecutive_gate_failures": 0,
 		"state_delta":               delta,
 	})
+}
+
+const maxPersistedTurnTraceBytes = 64 * 1024
+
+func (s *Server) buildUserMessagePayload(normHashes []string, clientID string) (payloadJSON *string, payloadBlob *string) {
+	payload := make(map[string]any, 2)
+	if len(normHashes) > 0 {
+		pb := normHashes[0]
+		payloadBlob = &pb
+		payload["attachment_hashes"] = normHashes
+	}
+	if clientID != "" {
+		payload["client_id"] = clientID
+	}
+	if len(payload) == 0 {
+		return nil, nil
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		s.reportErr(err)
+		return nil, payloadBlob
+	}
+	pj := string(b)
+	return &pj, payloadBlob
+}
+
+func cloneTurnTraceWithoutText(src *acp.TurnTrace) acp.TurnTrace {
+	cp := *src
+	cp.Text = ""
+	if src.Usage != nil {
+		u := *src.Usage
+		cp.Usage = &u
+	}
+	if len(src.ToolCalls) > 0 {
+		cp.ToolCalls = make([]acp.TurnToolTrace, len(src.ToolCalls))
+		for i, tc := range src.ToolCalls {
+			tcCopy := tc
+			if len(tc.Locations) > 0 {
+				tcCopy.Locations = append([]acp.ToolLocation(nil), tc.Locations...)
+			}
+			cp.ToolCalls[i] = tcCopy
+		}
+	}
+	return cp
+}
+
+func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error) {
+	if trace == nil {
+		return nil, nil
+	}
+	if maxBytes <= 0 {
+		maxBytes = maxPersistedTurnTraceBytes
+	}
+	cp := cloneTurnTraceWithoutText(trace)
+	b, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+	if len(b) <= maxBytes {
+		s := string(b)
+		return &s, nil
+	}
+
+	// Pass 1: progressively trim tool diff patches and previews.
+	for _, limits := range [][2]int{{1024, 512}, {0, 256}, {0, 0}} {
+		for i := range cp.ToolCalls {
+			cp.ToolCalls[i].DiffPatch = procutil.TruncateUTF8Bytes(cp.ToolCalls[i].DiffPatch, limits[0])
+			cp.ToolCalls[i].InputPreview = procutil.TruncateUTF8Bytes(cp.ToolCalls[i].InputPreview, limits[1])
+			cp.ToolCalls[i].OutputPreview = procutil.TruncateUTF8Bytes(cp.ToolCalls[i].OutputPreview, limits[1])
+		}
+		b, err = json.Marshal(cp)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= maxBytes {
+			s := string(b)
+			return &s, nil
+		}
+	}
+
+	// Pass 2: trim reasoning down to fit budget while preserving tool summaries.
+	if cp.Reasoning != "" {
+		baseNoReasoning := cp
+		baseNoReasoning.Reasoning = ""
+		baseBytes, merr := json.Marshal(baseNoReasoning)
+		if merr != nil {
+			return nil, merr
+		}
+		if len(baseBytes) < maxBytes {
+			budget := maxBytes - len(baseBytes)
+			// Account for JSON escaping overhead iteratively.
+			for budget > 0 {
+				cp.Reasoning = procutil.TruncateUTF8Bytes(cp.Reasoning, budget)
+				b, err = json.Marshal(cp)
+				if err != nil {
+					return nil, err
+				}
+				if len(b) <= maxBytes {
+					s := string(b)
+					return &s, nil
+				}
+				excess := len(b) - maxBytes
+				if excess < 64 {
+					excess = 64
+				}
+				budget = len(cp.Reasoning) - excess
+			}
+		}
+		cp.Reasoning = ""
+		b, err = json.Marshal(cp)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= maxBytes {
+			s := string(b)
+			return &s, nil
+		}
+	}
+
+	// Pass 3: trim trailing tool calls if there are still too many.
+	for len(cp.ToolCalls) > 0 {
+		cp.ToolCalls = cp.ToolCalls[:len(cp.ToolCalls)/2]
+		b, err = json.Marshal(cp)
+		if err != nil {
+			return nil, err
+		}
+		if len(b) <= maxBytes {
+			s := string(b)
+			return &s, nil
+		}
+	}
+
+	// Final minimal fallback.
+	minimal := acp.TurnTrace{
+		V:           cp.V,
+		TurnSeq:     cp.TurnSeq,
+		UpdateSeq:   cp.UpdateSeq,
+		Phase:       cp.Phase,
+		StartedAtMS: cp.StartedAtMS,
+		ThinkingMS:  cp.ThinkingMS,
+		DurationMS:  cp.DurationMS,
+		Usage:       cp.Usage,
+		ContextPct:  cp.ContextPct,
+	}
+	b, err = json.Marshal(minimal)
+	if err != nil {
+		return nil, err
+	}
+	s := string(b)
+	return &s, nil
 }

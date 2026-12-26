@@ -39,7 +39,7 @@ const (
 	// MaxBlobBodyBytes caps raw blob upload payloads at 16 MiB.
 	MaxBlobBodyBytes int64 = 16 << 20
 	// DefaultStreamBufferSize is the default per-WebSocket EventBus subscriber buffer.
-	DefaultStreamBufferSize = 512
+	DefaultStreamBufferSize = 2048
 	// DefaultStreamWriteTimeout bounds individual WebSocket frame writes before disconnecting stalled clients.
 	DefaultStreamWriteTimeout = 5 * time.Second
 	// DefaultAuthCookieName is the default cookie name checked when Options.AuthToken is set.

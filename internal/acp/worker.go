@@ -298,9 +298,7 @@ func (w *Worker) readStdout(r io.ReadCloser) {
 		}
 		if err != nil {
 			if errors.Is(err, io.EOF) {
-				if len(trimmed) > 0 && readErr == nil {
-					// Already parsed a valid complete JSON line without trailing newline.
-				}
+				// Any complete JSON line before EOF was already parsed above.
 				break
 			}
 			readErr = fmt.Errorf("%w: stdout read error: %v", ErrWorkerCrashed, err)
@@ -411,57 +409,61 @@ func (w *Worker) KillWorkerGroup() {
 			// Proceed straight to SIGTERM; wait for cancelDone after SIGTERM/SIGKILL breaks the pipe.
 		}
 
+		escalated := false
+		var killErr error
 		if err := syscall.Kill(-w.pgid, syscall.SIGTERM); err != nil && !errors.Is(err, syscall.ESRCH) {
-			// Continue to wait/SIGKILL escalation regardless.
+			escalated = true
+			killErr = errors.Join(killErr, err)
 		}
-
-		deadlineCh := w.clock.After(w.sigtermGrace)
-		wallWait := w.sigtermGrace
-		if budget := w.cancelGrace + w.sigtermGrace - time.Since(killStart); budget < wallWait {
-			wallWait = budget
-		}
-		if wallWait < 0 {
-			wallWait = 0
-		}
-		sigtermWallTimer := time.NewTimer(wallWait)
-		defer sigtermWallTimer.Stop()
 
 		waitDoneCh := w.waitDone
 		leaderReaped := false
-		escalated := false
 
 		poll := time.NewTicker(5 * time.Millisecond)
 		defer poll.Stop()
-		for {
-			if waitDoneCh != nil {
+		if !escalated {
+			deadlineCh := w.clock.After(w.sigtermGrace)
+			wallWait := w.sigtermGrace
+			if budget := w.cancelGrace + w.sigtermGrace - time.Since(killStart); budget < wallWait {
+				wallWait = budget
+			}
+			if wallWait < 0 {
+				wallWait = 0
+			}
+			sigtermWallTimer := time.NewTimer(wallWait)
+			defer sigtermWallTimer.Stop()
+
+			for {
+				if waitDoneCh != nil {
+					select {
+					case <-waitDoneCh:
+						leaderReaped = true
+						waitDoneCh = nil
+					default:
+					}
+				}
+				if leaderReaped && !procutil.PGIDAlive(w.pgid) {
+					break
+				}
 				select {
 				case <-waitDoneCh:
 					leaderReaped = true
 					waitDoneCh = nil
-				default:
+				case <-deadlineCh:
+					escalated = true
+				case <-sigtermWallTimer.C:
+					escalated = true
+				case <-poll.C:
 				}
-			}
-			if leaderReaped && !procutil.PGIDAlive(w.pgid) {
-				break
-			}
-			select {
-			case <-waitDoneCh:
-				leaderReaped = true
-				waitDoneCh = nil
-			case <-deadlineCh:
-				escalated = true
-			case <-sigtermWallTimer.C:
-				escalated = true
-			case <-poll.C:
-			}
-			if escalated {
-				break
+				if escalated {
+					break
+				}
 			}
 		}
 
 		if escalated {
 			if err := syscall.Kill(-w.pgid, syscall.SIGKILL); err != nil && !errors.Is(err, syscall.ESRCH) {
-				// Proceed to waitDone and reap wait below.
+				killErr = errors.Join(killErr, err)
 			}
 			if !leaderReaped {
 				<-w.waitDone
@@ -481,6 +483,10 @@ func (w *Worker) KillWorkerGroup() {
 
 		<-cancelDone
 		w.closeStdinOnce()
-		w.failAllPending(ErrWorkerClosed)
+		closeErr := ErrWorkerClosed
+		if killErr != nil {
+			closeErr = errors.Join(ErrWorkerClosed, killErr)
+		}
+		w.failAllPending(closeErr)
 	})
 }

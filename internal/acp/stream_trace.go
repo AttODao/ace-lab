@@ -1,0 +1,712 @@
+package acp
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/procutil"
+)
+
+const (
+	// TurnTraceVersion is the schema version stored in TurnTrace.V.
+	TurnTraceVersion = 1
+	// MaxToolPreviewBytes caps TurnToolTrace.InputPreview and OutputPreview at 4 KiB UTF-8.
+	MaxToolPreviewBytes = 4096
+	// MaxToolDiffPatchBytes caps TurnToolTrace.DiffPatch at 8 KiB UTF-8.
+	MaxToolDiffPatchBytes = 8192
+)
+
+// TurnToolTrace records one tool invocation observed during a turn (ACP native or built-in MCP).
+type TurnToolTrace struct {
+	ID            string         `json:"id"`
+	Name          string         `json:"name"`
+	Title         string         `json:"title,omitempty"`
+	Kind          string         `json:"kind"`   // "read"|"search"|"edit"|"execute"|"other"
+	Status        string         `json:"status"` // "in_progress"|"completed"|"failed"
+	StartedAtMS   int64          `json:"started_at_ms"`
+	DurationMS    int64          `json:"duration_ms,omitempty"`
+	Locations     []ToolLocation `json:"locations,omitempty"`
+	InputPreview  string         `json:"input_preview,omitempty"`
+	OutputPreview string         `json:"output_preview,omitempty"`
+	DiffPath      string         `json:"diff_path,omitempty"`
+	DiffAdded     int            `json:"diff_added,omitempty"`
+	DiffRemoved   int            `json:"diff_removed,omitempty"`
+	DiffPatch     string         `json:"diff_patch,omitempty"`
+}
+
+// TurnTrace captures structured reasoning, tool calls, timing, and token usage for a turn.
+type TurnTrace struct {
+	V           int                 `json:"v"`
+	TurnSeq     int                 `json:"turn_seq"`
+	UpdateSeq   int64               `json:"update_seq"`
+	Phase       string              `json:"phase"` // "starting"|"thinking"|"tool"|"streaming"|"done"
+	StartedAtMS int64               `json:"started_at_ms"`
+	ThinkingMS  int64               `json:"thinking_ms,omitempty"`
+	DurationMS  int64               `json:"duration_ms,omitempty"`
+	Reasoning   string              `json:"reasoning,omitempty"`
+	Text        string              `json:"text,omitempty"`
+	ToolCalls   []TurnToolTrace     `json:"tool_calls,omitempty"`
+	Usage       *SessionPromptUsage `json:"usage,omitempty"`
+	ContextPct  int                 `json:"context_pct,omitempty"`
+}
+
+// StreamDeltaPayload is the JSON payload serialized into ephemeral stream_delta EventBus events.
+type StreamDeltaPayload struct {
+	UpdateSeq  int64          `json:"update_seq"`
+	DeltaKind  string         `json:"delta_kind"` // "turn_start"|"turn_reset"|"thought_delta"|"text_delta"|"tool_upsert"|"usage"
+	Phase      string         `json:"phase"`
+	Text       string         `json:"text,omitempty"`
+	Tool       *TurnToolTrace `json:"tool,omitempty"`
+	ThinkingMS int64          `json:"thinking_ms,omitempty"`
+	ContextPct int            `json:"context_pct,omitempty"`
+	TSMS       int64          `json:"ts_ms"`
+}
+
+type liveTurnState struct {
+	turnSeq             int
+	updateSeq           int64
+	phase               string
+	startedAtMS         int64
+	thinkingAccMS       int64
+	thinkingSpanStartMS int64
+	reasoning           strings.Builder
+	text                strings.Builder
+	tools               []TurnToolTrace
+	toolIndex           map[string]int
+	autoToolSeq         int
+	usage               *SessionPromptUsage
+	contextPct          int
+}
+
+func newLiveTurnState(turnSeq int, nowMS int64) *liveTurnState {
+	return &liveTurnState{
+		turnSeq:     turnSeq,
+		updateSeq:   1,
+		phase:       "starting",
+		startedAtMS: nowMS,
+		toolIndex:   make(map[string]int),
+	}
+}
+
+func (s *liveTurnState) reset(nowMS int64) int64 {
+	s.updateSeq++
+	s.phase = "starting"
+	s.startedAtMS = nowMS
+	s.thinkingAccMS = 0
+	s.thinkingSpanStartMS = 0
+	s.reasoning.Reset()
+	s.text.Reset()
+	s.tools = nil
+	s.toolIndex = make(map[string]int)
+	s.autoToolSeq = 0
+	s.usage = nil
+	s.contextPct = 0
+	return s.updateSeq
+}
+
+func (s *liveTurnState) closeThinkingSpan(nowMS int64) {
+	if s.thinkingSpanStartMS > 0 {
+		if delta := nowMS - s.thinkingSpanStartMS; delta > 0 {
+			s.thinkingAccMS += delta
+		}
+		s.thinkingSpanStartMS = 0
+	}
+}
+
+func (s *liveTurnState) currentThinkingMS(nowMS int64) int64 {
+	total := s.thinkingAccMS
+	if s.thinkingSpanStartMS > 0 {
+		if delta := nowMS - s.thinkingSpanStartMS; delta > 0 {
+			total += delta
+		}
+	}
+	return total
+}
+
+func cloneTurnToolTrace(t TurnToolTrace) TurnToolTrace {
+	cp := t
+	if len(t.Locations) > 0 {
+		cp.Locations = append([]ToolLocation(nil), t.Locations...)
+	}
+	return cp
+}
+
+func (s *liveTurnState) snapshot(nowMS int64, includeText bool) *TurnTrace {
+	dur := nowMS - s.startedAtMS
+	if dur < 0 {
+		dur = 0
+	}
+	var tools []TurnToolTrace
+	if len(s.tools) > 0 {
+		tools = make([]TurnToolTrace, len(s.tools))
+		for i, tc := range s.tools {
+			tools[i] = cloneTurnToolTrace(tc)
+		}
+	}
+	var usageCopy *SessionPromptUsage
+	if s.usage != nil {
+		u := *s.usage
+		usageCopy = &u
+	}
+	var text string
+	if includeText {
+		text = s.text.String()
+	}
+	return &TurnTrace{
+		V:           TurnTraceVersion,
+		TurnSeq:     s.turnSeq,
+		UpdateSeq:   s.updateSeq,
+		Phase:       s.phase,
+		StartedAtMS: s.startedAtMS,
+		ThinkingMS:  s.currentThinkingMS(nowMS),
+		DurationMS:  dur,
+		Reasoning:   s.reasoning.String(),
+		Text:        text,
+		ToolCalls:   tools,
+		Usage:       usageCopy,
+		ContextPct:  s.contextPct,
+	}
+}
+
+func normalizeToolKind(kind, name string) string {
+	switch strings.ToLower(strings.TrimSpace(kind)) {
+	case "read":
+		return "read"
+	case "search", "grep", "find", "list":
+		return "search"
+	case "edit", "write", "delete", "move":
+		return "edit"
+	case "execute", "shell", "command", "bash", "terminal":
+		return "execute"
+	}
+	ln := strings.ToLower(strings.TrimSpace(name))
+	switch {
+	case ln == "ace_read" || strings.Contains(ln, "read") || strings.Contains(ln, "view") || strings.Contains(ln, "cat"):
+		return "read"
+	case strings.Contains(ln, "search") || strings.Contains(ln, "grep") || strings.Contains(ln, "find") || strings.Contains(ln, "glob") || strings.Contains(ln, "list"):
+		return "search"
+	case ln == "ace_edit" || strings.Contains(ln, "edit") || strings.Contains(ln, "write") || strings.Contains(ln, "patch") || strings.Contains(ln, "replace") || strings.Contains(ln, "delete"):
+		return "edit"
+	case ln == "ace_shell" || ln == "ace_exec" || strings.Contains(ln, "exec") || strings.Contains(ln, "shell") || strings.Contains(ln, "bash") || strings.Contains(ln, "cmd") || strings.Contains(ln, "terminal") || strings.Contains(ln, "run_command"):
+		return "execute"
+	default:
+		return "other"
+	}
+}
+
+func normalizeToolStatus(status string) string {
+	switch strings.ToLower(strings.TrimSpace(status)) {
+	case "completed", "complete", "success", "succeeded", "done", "ok":
+		return "completed"
+	case "failed", "error", "errored", "denied", "cancelled", "canceled", "rejected":
+		return "failed"
+	default:
+		return "in_progress"
+	}
+}
+
+func formatRawJSONPreview(raw json.RawMessage, maxBytes int) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err == nil {
+			return procutil.TruncateUTF8Bytes(s, maxBytes)
+		}
+	}
+	var compact bytes.Buffer
+	if err := json.Compact(&compact, trimmed); err == nil {
+		return procutil.TruncateUTF8Bytes(compact.String(), maxBytes)
+	}
+	return procutil.TruncateUTF8Bytes(string(trimmed), maxBytes)
+}
+
+func splitDiffLines(s string) []string {
+	if s == "" {
+		return nil
+	}
+	norm := strings.ReplaceAll(s, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines
+}
+
+func buildUnifiedDiffSummary(path, oldText, newText string) (added, removed int, patch string) {
+	oldLines := splitDiffLines(oldText)
+	newLines := splitDiffLines(newText)
+
+	prefix := 0
+	for prefix < len(oldLines) && prefix < len(newLines) && oldLines[prefix] == newLines[prefix] {
+		prefix++
+	}
+	suffix := 0
+	for suffix < len(oldLines)-prefix && suffix < len(newLines)-prefix &&
+		oldLines[len(oldLines)-1-suffix] == newLines[len(newLines)-1-suffix] {
+		suffix++
+	}
+
+	oldMid := oldLines[prefix : len(oldLines)-suffix]
+	newMid := newLines[prefix : len(newLines)-suffix]
+	removed = len(oldMid)
+	added = len(newMid)
+
+	var sb strings.Builder
+	displayPath := path
+	if displayPath == "" {
+		displayPath = "file"
+	}
+	sb.WriteString("--- a/")
+	sb.WriteString(displayPath)
+	sb.WriteString("\n+++ b/")
+	sb.WriteString(displayPath)
+	sb.WriteString("\n")
+	if removed > 0 || added > 0 {
+		fmt.Fprintf(&sb, "@@ -%d,%d +%d,%d @@\n", prefix+1, removed, prefix+1, added)
+		for _, ln := range oldMid {
+			sb.WriteByte('-')
+			sb.WriteString(ln)
+			sb.WriteByte('\n')
+		}
+		for _, ln := range newMid {
+			sb.WriteByte('+')
+			sb.WriteString(ln)
+			sb.WriteByte('\n')
+		}
+	}
+	return added, removed, procutil.TruncateUTF8Bytes(sb.String(), MaxToolDiffPatchBytes)
+}
+
+func applyToolBlocksToTrace(tc *TurnToolTrace, blocks []ToolContentBlock) {
+	var textParts []string
+	for _, blk := range blocks {
+		if blk.Type == "diff" {
+			added, removed, patch := buildUnifiedDiffSummary(blk.Path, blk.OldText, blk.NewText)
+			if blk.Path != "" {
+				tc.DiffPath = blk.Path
+			}
+			tc.DiffAdded = added
+			tc.DiffRemoved = removed
+			tc.DiffPatch = patch
+		} else if blk.Text != "" {
+			textParts = append(textParts, blk.Text)
+		}
+	}
+	if len(textParts) > 0 && tc.OutputPreview == "" {
+		tc.OutputPreview = procutil.TruncateUTF8Bytes(strings.Join(textParts, "\n"), MaxToolPreviewBytes)
+	}
+}
+
+func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPayload, bool) {
+	switch ev.Kind {
+	case "agent_thought_chunk":
+		if ev.Reasoning == "" {
+			return StreamDeltaPayload{}, false
+		}
+		if s.thinkingSpanStartMS == 0 {
+			s.thinkingSpanStartMS = nowMS
+		}
+		s.phase = "thinking"
+		s.reasoning.WriteString(ev.Reasoning)
+		s.updateSeq++
+		return StreamDeltaPayload{
+			UpdateSeq:  s.updateSeq,
+			DeltaKind:  "thought_delta",
+			Phase:      s.phase,
+			Text:       ev.Reasoning,
+			ThinkingMS: s.currentThinkingMS(nowMS),
+			TSMS:       nowMS,
+		}, true
+
+	case "agent_message_chunk", "text_delta", "assistant_delta", "delta":
+		if ev.Text == "" {
+			return StreamDeltaPayload{}, false
+		}
+		s.closeThinkingSpan(nowMS)
+		s.phase = "streaming"
+		s.text.WriteString(ev.Text)
+		s.updateSeq++
+		return StreamDeltaPayload{
+			UpdateSeq:  s.updateSeq,
+			DeltaKind:  "text_delta",
+			Phase:      s.phase,
+			Text:       ev.Text,
+			ThinkingMS: s.currentThinkingMS(nowMS),
+			TSMS:       nowMS,
+		}, true
+
+	case "tool_call", "tool_call_update":
+		s.closeThinkingSpan(nowMS)
+		s.phase = "tool"
+		id := strings.TrimSpace(ev.ToolCallID)
+		idx := -1
+		if id != "" {
+			if existing, ok := s.toolIndex[id]; ok {
+				idx = existing
+			}
+		} else if ev.Kind == "tool_call_update" && len(s.tools) > 0 {
+			idx = len(s.tools) - 1
+			id = s.tools[idx].ID
+		}
+		if idx < 0 {
+			if id == "" {
+				s.autoToolSeq++
+				id = fmt.Sprintf("tc-%d", s.autoToolSeq)
+			}
+			name := ev.ToolName
+			if name == "" {
+				name = ev.ToolTitle
+			}
+			tc := TurnToolTrace{
+				ID:            id,
+				Name:          name,
+				Title:         ev.ToolTitle,
+				Kind:          normalizeToolKind(ev.ToolKind, name),
+				Status:        normalizeToolStatus(ev.Status),
+				StartedAtMS:   nowMS,
+				InputPreview:  formatRawJSONPreview(ev.RawInput, MaxToolPreviewBytes),
+				OutputPreview: formatRawJSONPreview(ev.RawOutput, MaxToolPreviewBytes),
+			}
+			if len(ev.Locations) > 0 {
+				tc.Locations = append([]ToolLocation(nil), ev.Locations...)
+			}
+			if len(ev.ToolBlocks) > 0 {
+				applyToolBlocksToTrace(&tc, ev.ToolBlocks)
+			}
+			idx = len(s.tools)
+			s.tools = append(s.tools, tc)
+			s.toolIndex[id] = idx
+		} else {
+			tc := &s.tools[idx]
+			// Preserve original tool name when a tool_call_update only carries a title fallback.
+			if tc.Name == "" && ev.ToolName != "" {
+				tc.Name = ev.ToolName
+			} else if ev.ToolName != "" && ev.ToolName != ev.ToolTitle {
+				tc.Name = ev.ToolName
+			}
+			if ev.ToolTitle != "" {
+				tc.Title = ev.ToolTitle
+			}
+			if ev.ToolKind != "" {
+				tc.Kind = normalizeToolKind(ev.ToolKind, tc.Name)
+			} else if tc.Kind == "" || tc.Kind == "other" {
+				tc.Kind = normalizeToolKind("", tc.Name)
+			}
+			if ev.Status != "" {
+				tc.Status = normalizeToolStatus(ev.Status)
+			}
+			if (tc.Status == "completed" || tc.Status == "failed") && tc.StartedAtMS > 0 {
+				dur := nowMS - tc.StartedAtMS
+				if dur < 0 {
+					dur = 0
+				}
+				tc.DurationMS = dur
+			}
+			if len(ev.Locations) > 0 {
+				tc.Locations = append([]ToolLocation(nil), ev.Locations...)
+			}
+			if inPrev := formatRawJSONPreview(ev.RawInput, MaxToolPreviewBytes); inPrev != "" {
+				tc.InputPreview = inPrev
+			}
+			if outPrev := formatRawJSONPreview(ev.RawOutput, MaxToolPreviewBytes); outPrev != "" {
+				tc.OutputPreview = outPrev
+			}
+			if len(ev.ToolBlocks) > 0 {
+				applyToolBlocksToTrace(tc, ev.ToolBlocks)
+			}
+		}
+		s.updateSeq++
+		toolCopy := cloneTurnToolTrace(s.tools[idx])
+		return StreamDeltaPayload{
+			UpdateSeq:  s.updateSeq,
+			DeltaKind:  "tool_upsert",
+			Phase:      s.phase,
+			Tool:       &toolCopy,
+			ThinkingMS: s.currentThinkingMS(nowMS),
+			TSMS:       nowMS,
+		}, true
+
+	case "usage_update":
+		pct := 0
+		if ev.UsageSize > 0 && ev.UsageUsed > 0 {
+			pct = int((ev.UsageUsed*100 + ev.UsageSize/2) / ev.UsageSize)
+			if pct > 100 {
+				pct = 100
+			}
+			if pct < 0 {
+				pct = 0
+			}
+		}
+		s.contextPct = pct
+		s.updateSeq++
+		return StreamDeltaPayload{
+			UpdateSeq:  s.updateSeq,
+			DeltaKind:  "usage",
+			Phase:      s.phase,
+			ThinkingMS: s.currentThinkingMS(nowMS),
+			ContextPct: pct,
+			TSMS:       nowMS,
+		}, true
+
+	default:
+		if ev.Reasoning != "" {
+			if s.thinkingSpanStartMS == 0 {
+				s.thinkingSpanStartMS = nowMS
+			}
+			s.phase = "thinking"
+			s.reasoning.WriteString(ev.Reasoning)
+			s.updateSeq++
+			return StreamDeltaPayload{
+				UpdateSeq:  s.updateSeq,
+				DeltaKind:  "thought_delta",
+				Phase:      s.phase,
+				Text:       ev.Reasoning,
+				ThinkingMS: s.currentThinkingMS(nowMS),
+				TSMS:       nowMS,
+			}, true
+		}
+		if ev.Text != "" {
+			s.closeThinkingSpan(nowMS)
+			s.phase = "streaming"
+			s.text.WriteString(ev.Text)
+			s.updateSeq++
+			return StreamDeltaPayload{
+				UpdateSeq:  s.updateSeq,
+				DeltaKind:  "text_delta",
+				Phase:      s.phase,
+				Text:       ev.Text,
+				ThinkingMS: s.currentThinkingMS(nowMS),
+				TSMS:       nowMS,
+			}, true
+		}
+		return StreamDeltaPayload{}, false
+	}
+}
+
+func (m *WorkerManager) publishStreamDelta(sessionID string, turnSeq int, payload StreamDeltaPayload) {
+	if m == nil || m.bus == nil {
+		return
+	}
+	b, err := json.Marshal(payload)
+	if err != nil {
+		return
+	}
+	m.bus.PublishEphemeral(notify.Event{
+		Seq:       0,
+		SessionID: sessionID,
+		TurnSeq:   turnSeq,
+		Layer:     1,
+		Kind:      "stream_delta",
+		Payload:   string(b),
+		CreatedAt: m.clock.Now().Unix(),
+	})
+}
+
+func (m *WorkerManager) beginTurnTrace(ms *managedSession, sessionID string, turnSeq int) {
+	nowMS := m.clock.Now().UnixMilli()
+	ms.mu.Lock()
+	ms.activeTurn = newLiveTurnState(turnSeq, nowMS)
+	updateSeq := ms.activeTurn.updateSeq
+	ms.mu.Unlock()
+	m.publishStreamDelta(sessionID, turnSeq, StreamDeltaPayload{
+		UpdateSeq: updateSeq,
+		DeltaKind: "turn_start",
+		Phase:     "starting",
+		TSMS:      nowMS,
+	})
+}
+
+func (m *WorkerManager) resetTurnTrace(ms *managedSession, sessionID string) {
+	nowMS := m.clock.Now().UnixMilli()
+	ms.mu.Lock()
+	if ms.activeTurn == nil {
+		ms.mu.Unlock()
+		return
+	}
+	turnSeq := ms.activeTurn.turnSeq
+	updateSeq := ms.activeTurn.reset(nowMS)
+	ms.mu.Unlock()
+	m.publishStreamDelta(sessionID, turnSeq, StreamDeltaPayload{
+		UpdateSeq: updateSeq,
+		DeltaKind: "turn_reset",
+		Phase:     "starting",
+		TSMS:      nowMS,
+	})
+}
+
+func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText string, usage *SessionPromptUsage) *TurnTrace {
+	nowMS := m.clock.Now().UnixMilli()
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	st := ms.activeTurn
+	if st == nil {
+		return nil
+	}
+	st.closeThinkingSpan(nowMS)
+	st.phase = "done"
+	if usage != nil {
+		u := *usage
+		st.usage = &u
+	}
+	snap := st.snapshot(nowMS, true)
+	if snap.Text == "" && assistantText != "" {
+		snap.Text = assistantText
+	}
+	ms.activeTurn = nil
+	return snap
+}
+
+func (m *WorkerManager) resolveSessionForUpdate(primarySessionID string, ev UpdateEvent) (*managedSession, string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	ms := m.sessions[primarySessionID]
+	if ev.SessionID != "" && ms != nil {
+		ms.mu.Lock()
+		matchPrimary := ms.acpSessionID == "" || ms.acpSessionID == ev.SessionID
+		ms.mu.Unlock()
+		if !matchPrimary {
+			for sid, cand := range m.sessions {
+				cand.mu.Lock()
+				matched := cand.acpSessionID == ev.SessionID
+				cand.mu.Unlock()
+				if matched {
+					return cand, sid
+				}
+			}
+		}
+	}
+	return ms, primarySessionID
+}
+
+func (m *WorkerManager) handleDriverUpdate(sessionID string, ev UpdateEvent) {
+	ms, targetSID := m.resolveSessionForUpdate(sessionID, ev)
+	var origUpdate func(UpdateEvent)
+	if ms != nil {
+		ms.mu.Lock()
+		origUpdate = ms.cfg.Callbacks.OnUpdate
+		ms.mu.Unlock()
+	}
+	if origUpdate != nil {
+		origUpdate(ev)
+	}
+	if ev.Kind == "fake_ready" {
+		if m.bus != nil {
+			m.bus.Publish(notify.Event{
+				SessionID: targetSID,
+				Kind:      "fake_ready",
+				Summary:   ev.Ready,
+				CreatedAt: m.clock.Now().Unix(),
+			})
+		}
+		return
+	}
+	if ms == nil {
+		return
+	}
+	nowMS := m.clock.Now().UnixMilli()
+	ms.mu.Lock()
+	var (
+		turnSeq  int
+		delta    StreamDeltaPayload
+		hasDelta bool
+	)
+	if ms.activeTurn != nil {
+		turnSeq = ms.activeTurn.turnSeq
+		delta, hasDelta = ms.activeTurn.applyUpdate(ev, nowMS)
+	}
+	ms.mu.Unlock()
+	if hasDelta {
+		m.publishStreamDelta(targetSID, turnSeq, delta)
+	}
+}
+
+// ActiveTurnSnapshot returns a deep copy of the live TurnTrace for sessionID (including
+// accumulated Text and UpdateSeq) when a turn is currently running.
+func (m *WorkerManager) ActiveTurnSnapshot(sessionID string) (*TurnTrace, bool) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return nil, false
+	}
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	m.mu.Unlock()
+	if !ok || ms == nil {
+		return nil, false
+	}
+	nowMS := m.clock.Now().UnixMilli()
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.activeTurn == nil {
+		return nil, false
+	}
+	return ms.activeTurn.snapshot(nowMS, true), true
+}
+
+// RecordMCPToolCall records a built-in MCP tool invocation onto the active turn trace
+// and broadcasts an ephemeral tool_upsert stream_delta frame.
+func (m *WorkerManager) RecordMCPToolCall(sessionID, toolName, inputPreview, outputPreview string, isErr bool, startedAtMS, durationMS int64) {
+	if m == nil || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(toolName) == "" {
+		return
+	}
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	m.mu.Unlock()
+	if !ok || ms == nil {
+		return
+	}
+	nowMS := m.clock.Now().UnixMilli()
+	if startedAtMS <= 0 {
+		startedAtMS = nowMS
+	}
+	if durationMS < 0 {
+		durationMS = 0
+	}
+	status := "completed"
+	if isErr {
+		status = "failed"
+	}
+
+	ms.mu.Lock()
+	st := ms.activeTurn
+	if st == nil {
+		ms.mu.Unlock()
+		return
+	}
+	st.closeThinkingSpan(nowMS)
+	st.phase = "tool"
+	st.autoToolSeq++
+	id := fmt.Sprintf("mcp-%d", st.autoToolSeq)
+	tc := TurnToolTrace{
+		ID:            id,
+		Name:          toolName,
+		Title:         toolName,
+		Kind:          normalizeToolKind("", toolName),
+		Status:        status,
+		StartedAtMS:   startedAtMS,
+		DurationMS:    durationMS,
+		InputPreview:  procutil.TruncateUTF8Bytes(inputPreview, MaxToolPreviewBytes),
+		OutputPreview: procutil.TruncateUTF8Bytes(outputPreview, MaxToolPreviewBytes),
+	}
+	idx := len(st.tools)
+	st.tools = append(st.tools, tc)
+	st.toolIndex[id] = idx
+	st.updateSeq++
+	toolCopy := cloneTurnToolTrace(tc)
+	delta := StreamDeltaPayload{
+		UpdateSeq:  st.updateSeq,
+		DeltaKind:  "tool_upsert",
+		Phase:      st.phase,
+		Tool:       &toolCopy,
+		ThinkingMS: st.currentThinkingMS(nowMS),
+		TSMS:       nowMS,
+	}
+	turnSeq := st.turnSeq
+	ms.mu.Unlock()
+
+	m.publishStreamDelta(sessionID, turnSeq, delta)
+}
