@@ -211,3 +211,12 @@ CREATE TABLE IF NOT EXISTS knowledge_proposals (
 );
 CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_status ON knowledge_proposals(status, created_at DESC);
 `
+
+// schemaV4AppSettingsSQL defines the app_settings key-value table for persisted application settings.
+const schemaV4AppSettingsSQL = `
+CREATE TABLE IF NOT EXISTS app_settings (
+    key        TEXT PRIMARY KEY,
+    value_json TEXT NOT NULL,
+    updated_at INTEGER NOT NULL
+);
+`
