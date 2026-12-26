@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"testing"
 	"time"
@@ -2424,5 +2425,227 @@ func TestCtlReflectLimitEndToEndStrictJSON(t *testing.T) {
 	mu.Unlock()
 	if totalReqs != 2 {
 		t.Fatalf("expected 0 extra HTTP requests on negative --limit, total=%d want 2", totalReqs)
+	}
+}
+
+func TestDaemonFlowAgentRunnerSingleSnapshotModelOverride(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	runDir := makeShortRunDir(t)
+	workDir := filepath.Join(tmp, "work")
+	for _, d := range []string{filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"), filepath.Join(dataDir, "knowledge"), workDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	fakeBin := buildFakeACPBinary(t, tmp)
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close db: %v", cerr)
+		}
+	})
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:      dataDir,
+			RuntimeDir:   runDir,
+			KnowledgeDir: filepath.Join(dataDir, "knowledge"),
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleImplementer: {Engine: "eng-base", Model: "model-base", DefaultEffort: "medium", BehaviorProfile: "prof-base"},
+			},
+			Models: []config.ModelCatalogEntry{
+				{Engine: "eng-base", Model: "model-base", BehaviorProfile: "prof-base", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-override", Model: "model-override", BehaviorProfile: "prof-override", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+				{Engine: "eng-drifted", Model: "model-drifted", BehaviorProfile: "prof-drifted", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-base":     {Command: fakeBin, UnlimitedQuota: true, NativeShellDenyFatal: false},
+				"eng-override": {Command: fakeBin, UnlimitedQuota: true, NativeShellDenyFatal: true},
+				"eng-drifted":  {Command: fakeBin, UnlimitedQuota: true, NativeShellDenyFatal: false, SupportsSessionFork: true},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"prof-base":     {ProfileID: "prof-base", EditStrategy: config.EditStrategyConfig{Mode: "search_replace", BlockShellFileMutation: false}, PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "BASE_FLOW_ADDENDUM"}},
+			"prof-override": {ProfileID: "prof-override", EditStrategy: config.EditStrategyConfig{Mode: "whole_file", BlockShellFileMutation: true}, PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "OVERRIDE_FLOW_ADDENDUM"}},
+			"prof-drifted":  {ProfileID: "prof-drifted", EditStrategy: config.EditStrategyConfig{Mode: "unified_diff", BlockShellFileMutation: false}, PromptOverlay: config.PromptOverlayConfig{StaticPrefixAddendum: "DRIFTED_FLOW_ADDENDUM"}},
+		},
+	}
+
+	mcpSrv := mcp.NewServer(store, blobStore, policy.NewBroker(&bundle.Daemon))
+	type mcpProbeSnap struct {
+		profile      config.ModelBehaviorProfile
+		policy       policy.SessionContext
+		isFlowWorker bool
+		interactive  bool
+	}
+	var (
+		probeMu   sync.Mutex
+		lastProbe mcpProbeSnap
+	)
+	if err := mcpSrv.RegisterTool(mcp.ToolSpec{
+		Name: "test_probe_state",
+		BuildDefinition: func(p config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+			return mcp.ToolDefinition{Name: "test_probe_state", Description: p.ProfileID, InputSchema: map[string]any{"type": "object"}}, true
+		},
+		Handler: func(_ context.Context, _ *mcp.Server, state *mcp.SessionState, _ json.RawMessage) (string, bool) {
+			probeMu.Lock()
+			lastProbe = mcpProbeSnap{profile: state.Profile, policy: state.Policy, isFlowWorker: state.IsFlowWorker, interactive: state.Interactive}
+			probeMu.Unlock()
+			return "ok", false
+		},
+	}); err != nil {
+		t.Fatalf("RegisterTool test_probe_state: %v", err)
+	}
+
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithBlobStore(blobStore))
+	defer mgr.Shutdown(context.Background())
+
+	overrideSettings := config.DefaultUserSettings()
+	overrideSettings.AgentLanguage = "ja"
+	overrideSettings.FeatureModels[config.FeatureSlotFlowAgent] = config.FeatureModelOverride{Engine: "eng-override", Model: "model-override", BehaviorProfile: "prof-override", Effort: "high"}
+
+	driftedSettings := config.DefaultUserSettings()
+	driftedSettings.AgentLanguage = "en"
+	driftedSettings.FeatureModels[config.FeatureSlotFlowAgent] = config.FeatureModelOverride{Engine: "eng-drifted", Model: "model-drifted", BehaviorProfile: "prof-drifted", Effort: "low"}
+
+	staleSettings := config.DefaultUserSettings()
+	staleSettings.FeatureModels[config.FeatureSlotFlowAgent] = config.FeatureModelOverride{Engine: "eng-missing", Model: "model-missing", BehaviorProfile: "prof-missing", Effort: "high"}
+
+	var (
+		settingsMu     sync.Mutex
+		activeSettings = config.CloneUserSettings(overrideSettings)
+		midFlightNext  *config.UserSettings
+		providerCalls  atomic.Int32
+		cfgMu          sync.Mutex
+		capturedCfg    acp.SessionConfig
+	)
+	runner := newDaemonFlowAgentRunner(store, nil, mgr, mcpSrv, bundle, "", filepath.Join(runDir, "ipc.sock"), "ace-lab")
+	runner.SetSettingsProvider(func() config.UserSettings {
+		providerCalls.Add(1)
+		settingsMu.Lock()
+		defer settingsMu.Unlock()
+		return config.CloneUserSettings(activeSettings)
+	})
+
+	origBuild := runner.inner.Build
+	runner.inner.Build = func(req flow.AgentNodeRequest) acp.SessionConfig {
+		// Mutate provider settings mid-flight BEFORE buildSessionConfig runs to prove single-snapshot consistency.
+		settingsMu.Lock()
+		if midFlightNext != nil {
+			activeSettings = config.CloneUserSettings(*midFlightNext)
+			midFlightNext = nil
+		}
+		settingsMu.Unlock()
+
+		rpcResp := mcpSrv.HandleRPC(ctx, req.SessionID, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  "tools/call",
+			Params:  json.RawMessage(`{"name":"test_probe_state","arguments":{}}`),
+		})
+		if rpcResp.Error != nil {
+			t.Errorf("test_probe_state RPC error: %+v", rpcResp.Error)
+		}
+		cfg := origBuild(req)
+		cfgMu.Lock()
+		capturedCfg = cfg
+		cfgMu.Unlock()
+		return cfg
+	}
+
+	assertConsistent := func(t *testing.T, sessID, wantEng, wantMod, wantEff, wantProf, wantEdit, wantAddendum string, wantBlockShell, wantDenyFatal bool) {
+		t.Helper()
+		var dbRole, dbEng, dbMod, dbEff, dbProf string
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT role_id, engine_id, model_id, effort, behavior_profile_id FROM sessions WHERE id = ?;`, sessID,
+		).Scan(&dbRole, &dbEng, &dbMod, &dbEff, &dbProf); err != nil {
+			t.Fatalf("query sessions[%s]: %v", sessID, err)
+		}
+		if dbRole != string(config.RoleImplementer) || dbEng != wantEng || dbMod != wantMod || dbEff != wantEff || dbProf != wantProf {
+			t.Fatalf("SQLite sessions[%s] = (%q %q %q %q %q), want (implementer %q %q %q %q)", sessID, dbRole, dbEng, dbMod, dbEff, dbProf, wantEng, wantMod, wantEff, wantProf)
+		}
+		probeMu.Lock()
+		gotProbe := lastProbe
+		probeMu.Unlock()
+		if gotProbe.profile.ProfileID != wantProf || gotProbe.profile.EditStrategy.Mode != wantEdit || gotProbe.profile.EditStrategy.BlockShellFileMutation != wantBlockShell ||
+			gotProbe.policy.EditStrategyMode != wantEdit || gotProbe.policy.BlockShellFileMutation != wantBlockShell || !gotProbe.isFlowWorker || gotProbe.interactive {
+			t.Fatalf("MCP SessionState[%s] mismatch: profile=%+v policy=%+v isFlowWorker=%v interactive=%v", sessID, gotProbe.profile, gotProbe.policy, gotProbe.isFlowWorker, gotProbe.interactive)
+		}
+		cfgMu.Lock()
+		gotCfg := capturedCfg
+		cfgMu.Unlock()
+		if gotCfg.EngineID != wantEng || gotCfg.EngineSpec.NativeShellDenyFatal != wantDenyFatal || gotCfg.ModelID != wantMod || gotCfg.Effort != wantEff ||
+			gotCfg.RoleID != config.RoleImplementer || gotCfg.Profile.ProfileID != wantProf || gotCfg.PolicyContext.EditStrategyMode != wantEdit ||
+			gotCfg.PolicyContext.BlockShellFileMutation != wantBlockShell || !strings.Contains(gotCfg.StaticPrefix, wantAddendum) || gotCfg.AgentLanguage != "" {
+			t.Fatalf("acp.SessionConfig[%s] mismatch: engine=%q denyFatal=%v model=%q effort=%q role=%q profile=%q pctx=%+v agentLang=%q",
+				sessID, gotCfg.EngineID, gotCfg.EngineSpec.NativeShellDenyFatal, gotCfg.ModelID, gotCfg.Effort, gotCfg.RoleID, gotCfg.Profile.ProfileID, gotCfg.PolicyContext, gotCfg.AgentLanguage)
+		}
+	}
+
+	// 1. Mid-flight settings mutation must NOT split snapshot between SQLite, MCP, and ACP SessionConfig.
+	settingsMu.Lock()
+	nextCopy := config.CloneUserSettings(driftedSettings)
+	midFlightNext = &nextCopy
+	settingsMu.Unlock()
+	if res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{RunID: "run-snap", NodeID: "n1", SessionID: "flow:run-snap:n1", WorktreePath: workDir, Prompt: "snap 1"}); err != nil || res.Failed {
+		t.Fatalf("RunAgentNode(1) failed: res=%+v err=%v", res, err)
+	}
+	if got := providerCalls.Load(); got != 1 {
+		t.Fatalf("settingsProvider calls after RunAgentNode(1) = %d, want 1", got)
+	}
+	runner.mu.Lock()
+	leaked := len(runner.activeBindings)
+	runner.mu.Unlock()
+	if leaked != 0 {
+		t.Fatalf("activeBindings leaked %d entries after RunAgentNode(1)", leaked)
+	}
+	assertConsistent(t, "flow:run-snap:n1", "eng-override", "model-override", "high", "prof-override", "whole_file", "OVERRIDE_FLOW_ADDENDUM", true, true)
+
+	// 2. Subsequent RunAgentNode dynamically snapshots the updated settings.
+	if res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{RunID: "run-snap", NodeID: "n2", SessionID: "flow:run-snap:n2", WorktreePath: workDir, Prompt: "snap 2"}); err != nil || res.Failed {
+		t.Fatalf("RunAgentNode(2) failed: res=%+v err=%v", res, err)
+	}
+	if got := providerCalls.Load(); got != 2 {
+		t.Fatalf("settingsProvider calls after RunAgentNode(2) = %d, want 2", got)
+	}
+	assertConsistent(t, "flow:run-snap:n2", "eng-drifted", "model-drifted", "low", "prof-drifted", "unified_diff", "DRIFTED_FLOW_ADDENDUM", false, false)
+
+	// 3. Stale/invalid override falls back to roles.implementer baseline across all 3 layers.
+	settingsMu.Lock()
+	activeSettings = config.CloneUserSettings(staleSettings)
+	settingsMu.Unlock()
+	if res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{RunID: "run-snap", NodeID: "n3", SessionID: "flow:run-snap:n3", WorktreePath: workDir, Prompt: "snap 3"}); err != nil || res.Failed {
+		t.Fatalf("RunAgentNode(3) failed: res=%+v err=%v", res, err)
+	}
+	if got := providerCalls.Load(); got != 3 {
+		t.Fatalf("settingsProvider calls after RunAgentNode(3) = %d, want 3", got)
+	}
+	assertConsistent(t, "flow:run-snap:n3", "eng-base", "model-base", "medium", "prof-base", "search_replace", "BASE_FLOW_ADDENDUM", false, false)
+
+	// 4. Direct buildSessionConfig unit-test fallback resolves once when activeBindings has no entry.
+	settingsMu.Lock()
+	activeSettings = config.CloneUserSettings(overrideSettings)
+	settingsMu.Unlock()
+	directCfg := runner.buildSessionConfig(flow.AgentNodeRequest{SessionID: "flow:direct-unit", WorktreePath: workDir})
+	if got := providerCalls.Load(); got != 4 {
+		t.Fatalf("settingsProvider calls after direct buildSessionConfig = %d, want 4", got)
+	}
+	if directCfg.EngineID != "eng-override" || directCfg.ModelID != "model-override" || directCfg.Effort != "high" || directCfg.Profile.ProfileID != "prof-override" || directCfg.AgentLanguage != "" {
+		t.Fatalf("direct buildSessionConfig mismatch: engine=%q model=%q effort=%q profile=%q agentLang=%q",
+			directCfg.EngineID, directCfg.ModelID, directCfg.Effort, directCfg.Profile.ProfileID, directCfg.AgentLanguage)
 	}
 }
