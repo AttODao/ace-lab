@@ -235,8 +235,15 @@
       const t = seg.item;
       const toolKey = `${turnKey}-${t.id}`;
       const open = state.expandedTools.has(toolKey) || t.status === 'failed';
-      const icoName = t.kind === 'edit' ? 'edit' : (t.kind === 'exec' ? 'terminal' : (t.kind === 'search' ? 'file-search' : (t.kind === 'mcp' ? 'sparkles' : 'file-text')));
-      const cls = t.kind === 'edit' ? 'edit' : (t.kind === 'exec' ? 'exec' : (t.kind === 'mcp' ? 'mcp' : 'read'));
+      const icoName = t.kind === 'edit' ? 'edit'
+        : (t.kind === 'exec' ? 'terminal'
+          : (t.kind === 'search' ? 'file-search'
+            : (t.kind === 'mcp' ? 'sparkles'
+              : (t.kind === 'read' ? 'file-text' : 'target'))));
+      const cls = t.kind === 'edit' ? 'edit'
+        : (t.kind === 'exec' ? 'exec'
+          : (t.kind === 'mcp' ? 'mcp'
+            : ((t.kind === 'read' || t.kind === 'search') ? 'read' : 'other')));
       const diffStat = (t.added || t.removed)
         ? `<span class="tool-diff-stat tabular"><span class="diff-add">+${t.added || 0}</span><span class="diff-del">-${t.removed || 0}</span></span>`
         : '';
@@ -287,12 +294,63 @@
     </div>`;
   }
 
+  function activeLiveTurn() {
+    if (state.draft) return null;
+    const sid = state.currentSessionId;
+    return sid ? (state.liveTurns[sid] || null) : null;
+  }
+
+  function isActiveLiveSteerEvent(ev, live) {
+    return Boolean(
+      live &&
+      live.turnSeq > 0 &&
+      ev &&
+      ev.kind === 'user_steer' &&
+      Number(ev.turn_seq) === Number(live.turnSeq)
+    );
+  }
+
+  function isPostLiveOptimistic(opt, live) {
+    return Boolean(live && opt && (opt.delivery === 'steer' || opt.delivery === 'queue'));
+  }
+
+  function renderUserEventHTML(ev) {
+    const prefix = ev.kind === 'user_steer' ? '[Steer] ' : '';
+    return `<div class="turn-user-wrap"><div class="turn-user" data-ctx="turn" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}">${esc(prefix + ev.summary_text)}</div></div>`;
+  }
+
+  function renderQueuedPromptHTML(pq) {
+    return `<div class="turn-user-wrap"><div class="turn-user">[Queued] ${esc(pq.content)}</div></div>`;
+  }
+
+  function renderPostLiveItemsHTML(live) {
+    if (!live || state.draft) return '';
+    const sid = state.currentSessionId;
+    const parts = [];
+    for (const ev of state.events || []) {
+      if (isActiveLiveSteerEvent(ev, live)) {
+        parts.push(renderUserEventHTML(ev));
+      }
+    }
+    if (state.promptQueue && state.promptQueue.length > 0) {
+      for (const pq of state.promptQueue) {
+        parts.push(renderQueuedPromptHTML(pq));
+      }
+    }
+    const postOpt = (state.optimisticMessages || []).filter((m) =>
+      m.sessionId === sid && isPostLiveOptimistic(m, live)
+    );
+    for (const opt of postOpt) {
+      parts.push(renderOptimisticMessageHTML(opt));
+    }
+    return parts.join('');
+  }
+
   function patchLiveTurnNode() {
     const node = el('live-turn-node');
     if (!node) return;
-    const sid = state.currentSessionId;
-    const live = sid ? state.liveTurns[sid] : null;
-    if (!live || state.draft) {
+    const live = activeLiveTurn();
+    if (!live) {
       node.hidden = true;
       node.innerHTML = '';
       updateJumpLiveButton();
@@ -311,6 +369,7 @@
     const mdBlock = (live.text || isStreaming)
       ? `<div class="prose md-body">${AceLab.renderMarkdown(live.text || '', { isStreaming })}</div>`
       : '';
+    const postLiveHTML = renderPostLiveItemsHTML(live);
 
     node.hidden = false;
     node.innerHTML = `<div class="turn-ai is-live">
@@ -322,7 +381,7 @@
       ${renderThinkingBlockHTML(live.thinking, live.id, isThinking)}
       ${renderToolTimelineHTML(live.tools, live.id)}
       ${mdBlock}
-    </div>`;
+    </div>${postLiveHTML}`;
 
     if (state.pinnedToBottom) {
       const sc = el('chat-scroll');
@@ -376,14 +435,17 @@
       return;
     }
 
+    const live = activeLiveTurn();
     const parts = [];
     for (const ev of state.events) {
       if (ev.kind === 'handoff_card' && state.handoffCard) {
         continue;
       }
+      if (isActiveLiveSteerEvent(ev, live)) {
+        continue;
+      }
       if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
-        const prefix = ev.kind === 'user_steer' ? '[Steer] ' : '';
-        parts.push(`<div class="turn-user-wrap"><div class="turn-user" data-ctx="turn" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}">${esc(prefix + ev.summary_text)}</div></div>`);
+        parts.push(renderUserEventHTML(ev));
       } else if (ev.kind === 'assistant_message') {
         const sess = state.currentSession || {};
         const meta = `${sess.role_id || 'agent'} · ${sess.model_id || ''}`;
@@ -419,13 +481,14 @@
       }
     }
 
-    if (state.promptQueue && state.promptQueue.length > 0) {
+    if (!live && state.promptQueue && state.promptQueue.length > 0) {
       for (const pq of state.promptQueue) {
-        parts.push(`<div class="turn-user-wrap"><div class="turn-user">[Queued] ${esc(pq.content)}</div></div>`);
+        parts.push(renderQueuedPromptHTML(pq));
       }
     }
 
     for (const opt of activeOpt) {
+      if (isPostLiveOptimistic(opt, live)) continue;
       parts.push(renderOptimisticMessageHTML(opt));
     }
 
@@ -531,10 +594,15 @@
       return;
     }
 
-    const stopLabel = `Stop ${proj.monogram}`;
+    const stopping = Boolean(sess && state.stoppingSessions && state.stoppingSessions.has(sess.id));
+    const stopLabel = stopping ? `Stopping ${proj.monogram}…` : `Stop ${proj.monogram}`;
+    const stopDis = stopping ? ' disabled' : '';
+    const stopIcoDesk = stopping ? ico('spinner', 12, 'ico-spin') : ico('stop', 12);
+    const stopIcoPhone = stopping ? ico('spinner', 14, 'ico-spin') : ico('stop', 14);
+    const stopAria = stopping ? `Stopping ${proj.monogram}` : `Stop ${proj.monogram}`;
     if (!hasText) {
-      deskBtns.innerHTML = `<button type="button" class="btn soft-red sm" data-action="stop-session">${ico('stop', 12)}<span>${esc(stopLabel)}</span></button>`;
-      phoneBtns.innerHTML = `<button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">${ico('stop', 14)}</button>`;
+      deskBtns.innerHTML = `<button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`;
+      phoneBtns.innerHTML = `<button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`;
       return;
     }
 
@@ -544,17 +612,17 @@
           <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="steer">${ico('zap', 13)}<span>Steer</span></button>
           <button type="button" class="btn soft-aqua sm" id="split-more-btn" data-action="open-split-menu" aria-label="More send options" aria-haspopup="menu" aria-expanded="false">${ico('chevron-down', 13)}</button>
         </div>
-        <button type="button" class="btn soft-red sm" data-action="stop-session">${ico('stop', 12)}<span>${esc(stopLabel)}</span></button>`;
+        <button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`;
       phoneBtns.innerHTML = `
         <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="steer" aria-label="Steer">${ico('zap', 15)}</button>
-        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">${ico('stop', 14)}</button>`;
+        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`;
     } else {
       deskBtns.innerHTML = `
         <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="queue">${ico('plus', 13)}<span>Queue next</span></button>
-        <button type="button" class="btn soft-red sm" data-action="stop-session">${ico('stop', 12)}<span>${esc(stopLabel)}</span></button>`;
+        <button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`;
       phoneBtns.innerHTML = `
         <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="queue" aria-label="Queue Next">${ico('plus', 15)}</button>
-        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">${ico('stop', 14)}</button>`;
+        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`;
     }
   }
 

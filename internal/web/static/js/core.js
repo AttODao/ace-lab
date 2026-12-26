@@ -34,6 +34,7 @@
     events: [],
     optimisticMessages: [],
     liveTurns: {},
+    stoppingSessions: new Set(),
     liveRafId: null,
     pinnedToBottom: true,
     expandedThinking: new Set(),

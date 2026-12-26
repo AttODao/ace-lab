@@ -1269,6 +1269,105 @@ async function flush(ticks = 12) {
   assert.strictEqual(getEl('chat-in').value, 'User already typing next message', 'failed send never clobbers new composer typing');
   assert(getEl('timeline-host').innerHTML.includes('is-failed') && getEl('timeline-host').innerHTML.includes('data-action="retry-opt"'), 'failed optimistic bubble offers inline Retry/Dismiss');
 
+  // Verify Bug 1: normalizeToolKind never falls back to 'read' and unknown/plan/subagent tools are not collapsed into Explored N files.
+  assert.strictEqual(ctx.window.AceLab.normalizeToolKind('other', 'update_steps'), 'other', 'kind=other maps to other');
+  assert.strictEqual(ctx.window.AceLab.normalizeToolKind('', 'invoke_subagent'), 'other', 'unknown tool defaults to other, never read');
+  assert.strictEqual(ctx.window.AceLab.normalizeToolKind('other', 'manage_subagents'), 'other', 'manage_subagents maps to other');
+  assert.strictEqual(ctx.window.AceLab.normalizeToolKind('', 'send_message'), 'other', 'send_message defaults to other');
+  assert.strictEqual(ctx.window.AceLab.normalizeToolKind('list', 'dir'), 'search', 'kind=list maps to search');
+  assert.strictEqual(ctx.window.AceLab.normalizeToolKind('terminal', 'sh'), 'exec', 'kind=terminal maps to exec');
+  assert.strictEqual(ctx.window.AceLab.normalizeToolKind('command', 'task'), 'exec', 'kind=command maps to exec');
+  assert.strictEqual(ctx.window.AceLab.normalizeToolKind('', 'run_command'), 'exec', 'run_command maps to exec');
+  const nonReadTools = [
+    ctx.window.AceLab.normalizeToolCall({ id: 'o1', kind: 'other', name: 'update_steps', status: 'completed' }, 0),
+    ctx.window.AceLab.normalizeToolCall({ id: 'o2', kind: '', name: 'invoke_subagent', status: 'completed' }, 1)
+  ];
+  const nonReadHTML = ctx.window.AceLab.renderToolTimelineHTML(nonReadTools, 'turn-other');
+  assert(!nonReadHTML.includes('Explored'), 'consecutive update_steps / invoke_subagent must NOT collapse into Explored N files');
+  assert(nonReadHTML.includes('update_steps') && nonReadHTML.includes('invoke_subagent'), 'individual other tools rendered');
+  assert(nonReadHTML.includes('tool-kind-ico other') && !nonReadHTML.includes('tool-kind-ico read'), 'other tools use .tool-kind-ico.other class');
+
+  // Verify Bug 2: rapid duplicate Stop clicks while /stop fetch is in-flight send only ONE POST and disable Stop button.
+  const prevAttnState = fixtureBootstrap.sessions.needs_attention[0].attention_state;
+  fixtureBootstrap.sessions.needs_attention[0].attention_state = 'running';
+  ctx.window.AceLab.state.currentSession.attention_state = 'running';
+  getEl('chat-in').value = '';
+  ctx.window.AceLab.renderComposerActions();
+  let resolveStopFetch = null;
+  let stopPostCount = 0;
+  const fetchBeforeStop = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (url === '/api/v1/sessions/s-ho/stop' && method === 'POST') {
+      stopPostCount++;
+      calls.push({ kind: 'fetch', method, url, body: opts && opts.body });
+      return new Promise((resolve) => {
+        resolveStopFetch = () => resolve({
+          ok: true, status: 200,
+          headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+          json: async () => ({ stopped: true }),
+          text: async () => '{"stopped":true}'
+        });
+      });
+    }
+    return fetchBeforeStop(url, opts);
+  };
+  clickAction({ action: 'stop-session' });
+  clickAction({ action: 'stop-session' });
+  await flush(4);
+  assert.strictEqual(stopPostCount, 1, 'rapid duplicate Stop clicks send only ONE POST /stop request');
+  assert(getEl('state-action-btns').innerHTML.includes('disabled') && getEl('state-action-btns').innerHTML.includes('Stopping'), 'Stop button shows disabled Stopping state while in-flight');
+  assert(getEl('phone-state-btns').innerHTML.includes('disabled'), 'Phone Stop button disabled while in-flight');
+  fixtureBootstrap.sessions.needs_attention[0].attention_state = prevAttnState;
+  resolveStopFetch();
+  await flush(12);
+  ctx.fetch = fetchBeforeStop;
+  assert(!ctx.window.AceLab.state.stoppingSessions.has('s-ho'), 'stoppingSessions cleared after stop resolves');
+
+  // Verify Bug 3: mid-turn user_steer, promptQueue, and optimistic steer/queue render inside #live-turn-node AFTER .turn-ai.is-live,
+  // and persisted user_steer moves back to #timeline-host in chronological seq order once assistant_message arrives.
+  wsLive.emit('message', { data: JSON.stringify({ type: 'event', seq: 104, session_id: 's-ho', turn_seq: 5, layer: 1, kind: 'user_message', summary: 'Turn 5 prompt', created_at: 2100 }) });
+  await flush(6);
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 5, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'turn_start', phase: 'starting', update_seq: 1, ts_ms: 2101000 }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 5, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'text_delta', phase: 'streaming', update_seq: 2, text: 'Streaming turn 5 body', ts_ms: 2101200 }) }) });
+  const rafTimer2 = pendingTimers.find(t => t.ms === 16);
+  if (rafTimer2) {
+    pendingTimers = pendingTimers.filter(t => t.id !== rafTimer2.id);
+    rafTimer2.fn();
+  }
+  ctx.window.AceLab.state.promptQueue = [{ id: 'pq-1', content: 'Queued follow-up' }];
+  ctx.window.AceLab.state.optimisticMessages.push({
+    clientId: 'opt-steer-5', sessionId: 's-ho', text: 'Pending optimistic steer', delivery: 'steer', attachments: [], status: 'sending', error: '', createdAtMs: 2101500
+  });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'event', seq: 105, session_id: 's-ho', turn_seq: 5, layer: 1, kind: 'user_steer', summary: 'Mid-turn steer note', created_at: 2102 }) });
+  await flush(8);
+  const tlWhileLive = getEl('timeline-host').innerHTML;
+  const liveWhileSteer = getEl('live-turn-node').innerHTML;
+  assert(tlWhileLive.includes('Turn 5 prompt'), 'normal user_message stays in #timeline-host above live turn');
+  assert(!tlWhileLive.includes('Mid-turn steer note'), 'active turn user_steer excluded from #timeline-host while live');
+  assert(!tlWhileLive.includes('Queued follow-up'), 'promptQueue excluded from #timeline-host while live');
+  assert(!tlWhileLive.includes('Pending optimistic steer'), 'optimistic steer excluded from #timeline-host while live');
+  assert(liveWhileSteer.includes('turn-ai is-live') && liveWhileSteer.includes('Streaming turn 5 body'), '#live-turn-node renders live AI turn');
+  const liveBodyPos = liveWhileSteer.indexOf('Streaming turn 5 body');
+  const steerPos = liveWhileSteer.indexOf('[Steer] Mid-turn steer note');
+  const queuePos = liveWhileSteer.indexOf('[Queued] Queued follow-up');
+  const optSteerPos = liveWhileSteer.indexOf('[Steer] Pending optimistic steer');
+  assert(liveBodyPos >= 0 && steerPos > liveBodyPos, 'mid-turn user_steer renders inside #live-turn-node AFTER .turn-ai.is-live');
+  assert(queuePos > liveBodyPos, 'promptQueue renders inside #live-turn-node AFTER .turn-ai.is-live');
+  assert(optSteerPos > liveBodyPos, 'optimistic steer renders inside #live-turn-node AFTER .turn-ai.is-live');
+
+  // Complete turn 5 via assistant_message -> live-turn-node clears and user_steer renders in #timeline-host in seq order.
+  ctx.window.AceLab.state.promptQueue = [];
+  ctx.window.AceLab.state.optimisticMessages = ctx.window.AceLab.state.optimisticMessages.filter(m => m.clientId !== 'opt-steer-5');
+  wsLive.emit('message', { data: JSON.stringify({ type: 'event', seq: 106, session_id: 's-ho', turn_seq: 5, layer: 1, kind: 'assistant_message', summary: 'Turn 5 final answer', created_at: 2105 }) });
+  await flush(8);
+  assert(getEl('live-turn-node').hidden === true && getEl('live-turn-node').innerHTML === '', '#live-turn-node cleared when turn 5 completes');
+  const tlAfterDone = getEl('timeline-host').innerHTML;
+  const pPrompt = tlAfterDone.indexOf('Turn 5 prompt');
+  const pSteer = tlAfterDone.indexOf('[Steer] Mid-turn steer note');
+  const pAnswer = tlAfterDone.indexOf('Turn 5 final answer');
+  assert(pPrompt >= 0 && pSteer > pPrompt && pAnswer > pSteer, 'after assistant_message, user_steer renders in #timeline-host in chronological seq order');
+
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `

@@ -944,6 +944,7 @@ body.is-resizing iframe {
 .tool-kind-ico.edit { color: var(--ef-aqua); }
 .tool-kind-ico.exec { color: var(--ef-orange); }
 .tool-kind-ico.mcp  { color: var(--ef-purple); }
+.tool-kind-ico.other { color: var(--ef-fg-dim); }
 .tool-label { font-weight: 600; color: var(--ef-fg); flex-shrink: 0; }
 .tool-target { color: var(--ef-fg-dim); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .tool-diff-stat { display: inline-flex; gap: 5px; flex-shrink: 0; font-size: 11.5px; }

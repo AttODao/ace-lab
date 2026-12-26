@@ -409,7 +409,11 @@
   }
 
   async function stopSession(sid) {
-    if (!sid) return;
+    if (!sid || state.stoppingSessions.has(sid)) return;
+    state.stoppingSessions.add(sid);
+    if (typeof AceLab.renderComposerActions === 'function') {
+      AceLab.renderComposerActions();
+    }
     try {
       await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/stop`, { method: 'POST', json: {} });
       delete state.liveTurns[sid];
@@ -418,6 +422,11 @@
       if (state.currentSessionId === sid) await selectSession(sid);
     } catch (err) {
       showToast(err.message, true);
+    } finally {
+      state.stoppingSessions.delete(sid);
+      if (typeof AceLab.renderComposerActions === 'function') {
+        AceLab.renderComposerActions();
+      }
     }
   }
 

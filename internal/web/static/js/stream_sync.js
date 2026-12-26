@@ -23,16 +23,17 @@
     const k = String(rawKind || '').toLowerCase();
     const n = String(rawName || '').toLowerCase();
     if (k === 'read' || k === 'view') return 'read';
-    if (k === 'search' || k === 'grep' || k === 'find') return 'search';
+    if (k === 'search' || k === 'grep' || k === 'find' || k === 'list') return 'search';
     if (k === 'edit' || k === 'write' || k === 'delete' || k === 'move') return 'edit';
-    if (k === 'execute' || k === 'exec' || k === 'bash' || k === 'shell') return 'exec';
+    if (k === 'execute' || k === 'exec' || k === 'bash' || k === 'shell' || k === 'command' || k === 'terminal') return 'exec';
     if (k === 'mcp' || k === 'handoff') return 'mcp';
+    if (k === 'other') return 'other';
     if (n.includes('read') || n.includes('view') || n.includes('list_dir')) return 'read';
     if (n.includes('grep') || n.includes('search') || n.includes('find') || n.includes('glob')) return 'search';
     if (n.includes('edit') || n.includes('write') || n.includes('patch') || n.includes('replace')) return 'edit';
-    if (n.includes('exec') || n.includes('shell') || n.includes('command') || n.includes('bash')) return 'exec';
+    if (n.includes('run_command') || n.includes('exec') || n.includes('shell') || n.includes('command') || n.includes('bash')) return 'exec';
     if (n.startsWith('ace_') || n.includes('mcp') || n.includes('handoff')) return 'mcp';
-    return 'read';
+    return 'other';
   }
 
   function formatToolPayload(val) {
@@ -177,7 +178,7 @@
       const prev = live.tools[idx];
       live.tools[idx] = {
         id: prev.id,
-        kind: norm.kind || prev.kind,
+        kind: (rawTool.kind || rawTool.tool_kind || rawTool.name || rawTool.tool_name || rawTool.title) ? norm.kind : prev.kind,
         name: (rawTool.name || rawTool.tool_name || rawTool.title) ? norm.name : prev.name,
         target: norm.target || prev.target,
         status: rawTool.status ? norm.status : prev.status,
@@ -208,6 +209,19 @@
     const kind = String(delta.delta_kind || delta.kind || delta.type || frame.kind || '');
     const turnSeq = Number(frame.turn_seq || delta.turn_seq || 0);
     const updateSeq = Number(delta.update_seq || 0);
+    const prevLive = state.liveTurns[sid] || null;
+    const prevTurnSeq = prevLive ? prevLive.turnSeq : -1;
+
+    const syncTimelineIfMoved = (liveObj) => {
+      if (sid !== state.currentSessionId || state.draft) return;
+      if (prevLive && prevTurnSeq === liveObj.turnSeq) return;
+      const hasPost = (state.promptQueue && state.promptQueue.length > 0) ||
+        (state.optimisticMessages || []).some((m) => m.sessionId === sid && (m.delivery === 'steer' || m.delivery === 'queue')) ||
+        (liveObj.turnSeq > 0 && (state.events || []).some((e) => e.kind === 'user_steer' && Number(e.turn_seq) === Number(liveObj.turnSeq)));
+      if (hasPost && typeof AceLab.renderTimeline === 'function') {
+        AceLab.renderTimeline();
+      }
+    };
 
     if (kind === 'turn_start') {
       const live = {
@@ -223,11 +237,13 @@
         usage: null
       };
       state.liveTurns[sid] = live;
+      syncTimelineIfMoved(live);
       if (sid === state.currentSessionId) scheduleLivePatch();
       return true;
     }
 
     const live = ensureLiveTurn(sid, turnSeq);
+    syncTimelineIfMoved(live);
     if (updateSeq > 0 && live.lastUpdateSeq > 0 && updateSeq <= live.lastUpdateSeq) {
       return false;
     }
