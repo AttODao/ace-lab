@@ -26,16 +26,19 @@
   <div class="shell-body">
     <!-- Borderless SVG Left Rail -->
     <nav class="left-rail" aria-label="Primary Navigation">
-      <button type="button" class="rail-btn active" data-view="chat" aria-label="Chat" title="Chat">
+      <button type="button" class="rail-btn active" data-view="chat" aria-label="Chat" title="Chat" data-i18n-aria="nav.chat" data-i18n-title="nav.chat">
         <span data-ico="chat" data-size="18"></span>
         <span class="rail-dot" id="rail-chat-dot" hidden></span>
       </button>
-      <button type="button" class="rail-btn" data-view="flow" aria-label="Flow DAG" title="Flow DAG">
+      <button type="button" class="rail-btn" data-view="flow" aria-label="Flow DAG" title="Flow DAG" data-i18n-aria="nav.flow_dag" data-i18n-title="nav.flow_dag">
         <span data-ico="flow" data-size="18"></span>
         <span class="rail-dot purple" id="rail-flow-dot" hidden></span>
       </button>
-      <button type="button" class="rail-btn" data-view="ops" aria-label="Ops and Models" title="Ops and Models">
+      <button type="button" class="rail-btn" data-view="ops" aria-label="Operations" title="Operations" data-i18n-aria="nav.operations" data-i18n-title="nav.operations">
         <span data-ico="ops" data-size="18"></span>
+      </button>
+      <button type="button" class="rail-btn rail-btn-bottom" data-view="settings" aria-label="Settings" title="Settings (Ctrl+,)" data-i18n-aria="nav.settings" data-i18n-title="nav.settings_shortcut">
+        <span data-ico="settings" data-size="18"></span>
       </button>
     </nav>
 
@@ -54,25 +57,25 @@
           <div class="sb-top-row">
             <div class="search-field">
               <span data-ico="search" data-size="14"></span>
-              <input type="search" class="search-in" id="session-search" placeholder="Search (Ctrl+K)…" aria-label="Search sessions" autocomplete="off" />
+              <input type="search" class="search-in" id="session-search" placeholder="Search (Ctrl+K)…" aria-label="Search sessions" data-i18n-placeholder="sidebar.search_placeholder" data-i18n-aria="sidebar.search_aria" autocomplete="off" />
               <button type="button" class="close-btn sm" id="search-clear-btn" aria-label="Clear search" hidden><span data-ico="close-sm" data-size="14"></span></button>
             </div>
-            <button type="button" class="btn primary sm" id="new-session-btn" aria-label="New session" aria-haspopup="menu" aria-expanded="false">
+            <button type="button" class="btn primary sm" id="new-session-btn" aria-label="New session" data-i18n-aria="sidebar.new_session" aria-haspopup="menu" aria-expanded="false">
               <span data-ico="plus" data-size="14"></span>
-              <span>New</span>
+              <span data-i18n="sidebar.new">New</span>
               <span data-ico="chevron-down" data-size="12"></span>
             </button>
           </div>
           <div class="sb-filter-row">
             <button type="button" class="filter-dropdown-btn" id="project-filter-btn" aria-label="Filter by project" aria-haspopup="listbox" aria-expanded="false">
-              <span class="filter-dropdown-left" id="project-filter-label">All projects</span>
+              <span class="filter-dropdown-left" id="project-filter-label" data-i18n="sidebar.all_projects">All projects</span>
               <span data-ico="chevron-down" data-size="13"></span>
             </button>
             <button type="button" class="btn ghost sm flow-sess-toggle" id="toggle-flow-sessions-btn" data-action="toggle-flow-sessions" aria-pressed="true" aria-label="Toggle flow worker sessions" title="Show or hide flow-created worker sessions"></button>
           </div>
           <div class="sb-sections" id="sidebar-sections"></div>
           <div class="sb-hint">
-            <span>Right-click items for menu</span>
+            <span data-i18n="sidebar.context_hint">Right-click items for menu</span>
             <span>Ctrl+K</span>
           </div>
         </aside>
@@ -88,16 +91,16 @@
                 <span class="hdr-proj-meta" aria-hidden="true"><span data-ico="chevron-down" data-size="13"></span></span>
               </button>
               <span class="hdr-sep" aria-hidden="true">/</span>
-              <span class="chat-title" id="hdr-title">New draft</span>
+              <span class="chat-title" id="hdr-title" data-i18n="chat.new_draft">New draft</span>
             </div>
             <div class="btn-row hdr-right">
               <button type="button" class="status-pill-btn phone-only-btn tabular" id="phone-workers-btn" aria-label="Workers and Quota" aria-haspopup="dialog" aria-expanded="false">
                 <i class="sdot aqua" id="phone-workers-dot"></i>
                 <span id="phone-workers-label">0/0</span>
               </button>
-              <button type="button" class="btn ghost sm" id="files-toggle-btn" data-action="toggle-files" aria-label="Workspace files" aria-expanded="false">
+              <button type="button" class="btn ghost sm" id="files-toggle-btn" data-action="toggle-files" aria-label="Workspace files" data-i18n-aria="chat.workspace_files" aria-expanded="false">
                 <span data-ico="folder" data-size="15"></span>
-                <span>Files</span>
+                <span data-i18n="chat.files">Files</span>
               </button>
               <button type="button" class="icon-btn" id="session-menu-btn" aria-label="Session menu" aria-haspopup="menu" aria-expanded="false">
                 <span data-ico="more" data-size="18"></span>
@@ -135,7 +138,7 @@
 
           <button type="button" class="jump-live-btn" id="jump-live-btn" hidden>
             <span data-ico="arrow-down" data-size="14"></span>
-            <span>Jump to live output</span>
+            <span data-i18n="chat.jump_live">Jump to live output</span>
           </button>
 
           <!-- Borderless Floating Composer Island (1-row ~48px pill on Phone in default state) -->
@@ -149,7 +152,7 @@
                     <span data-ico="plus" data-size="16"></span>
                   </button>
                 </div>
-                <textarea id="chat-in" rows="1" placeholder="Type a message or paste an image…" aria-label="Message input"></textarea>
+                <textarea id="chat-in" rows="1" placeholder="Type a message or paste an image…" aria-label="Message input" data-i18n-placeholder="composer.placeholder" data-i18n-aria="composer.aria"></textarea>
                 <div class="phone-inline-actions" id="phone-state-btns"></div>
               </div>
               <div class="phone-meta-strip" id="phone-meta-strip">
@@ -158,12 +161,12 @@
               <div class="comp-actions">
                 <div class="btn-row">
                   <input type="file" id="blob-file-input" class="sr-only" accept="image/png,image/jpeg,image/webp,application/pdf,text/plain" multiple />
-                  <button type="button" class="icon-btn" id="attach-btn" aria-label="Attach file" title="Attach file">
+                  <button type="button" class="icon-btn" id="attach-btn" aria-label="Attach file" title="Attach file" data-i18n-aria="composer.attach" data-i18n-title="composer.attach">
                     <span data-ico="paperclip" data-size="16"></span>
                   </button>
                   <button type="button" class="mode-seg" id="mode-toggle" role="switch" aria-checked="true" aria-label="Toggle execution mode (Ask or Act)" title="Click anywhere to switch between Ask and Act">
-                    <span class="mode-btn" id="mode-ask" data-mode="ask_plan">Ask</span>
-                    <span class="mode-btn active-act" id="mode-act" data-mode="act">Act</span>
+                    <span class="mode-btn" id="mode-ask" data-mode="ask_plan" data-i18n="composer.mode_ask">Ask</span>
+                    <span class="mode-btn active-act" id="mode-act" data-mode="act" data-i18n="composer.mode_act">Act</span>
                   </button>
                   <button type="button" class="btn ghost mono sm" id="model-btn" aria-label="Switch model profile" aria-haspopup="menu" aria-expanded="false"><span id="model-btn-label">default</span></button>
                   <button type="button" class="status-pill-btn effort-pill-btn" id="effort-btn" data-action="open-effort-menu" aria-label="Select reasoning effort" aria-haspopup="menu" aria-expanded="false" title="Select reasoning effort" hidden>
@@ -185,19 +188,19 @@
       </section>
 
       <!-- VIEW 2: 2-ZONE INTEGRATED FLOW DAG + COLLAPSIBLE NODE INSPECTOR -->
-      <section class="view" id="view-flow" aria-label="Flow DAG">
+      <section class="view" id="view-flow" aria-label="Flow DAG" data-i18n-aria="nav.flow_dag">
         <div class="flow-shell">
           <div class="flow-toolbar" id="flow-toolbar">
             <div class="flow-toolbar-left">
               <button type="button" class="filter-dropdown-btn flow-run-btn" id="flow-run-btn" aria-label="Select flow run" aria-haspopup="listbox" aria-expanded="false">
-                <span class="filter-dropdown-left" id="flow-run-label">No flow runs</span>
+                <span class="filter-dropdown-left" id="flow-run-label" data-i18n="flow.no_runs">No flow runs</span>
                 <span data-ico="chevron-down" data-size="13"></span>
               </button>
               <span class="flow-meta-label tabular" id="flow-run-meta"></span>
             </div>
-            <button type="button" class="btn primary sm" id="new-flow-btn" data-action="open-flow-create" aria-label="Create new Flow DAG">
+            <button type="button" class="btn primary sm" id="new-flow-btn" data-action="open-flow-create" aria-label="Create new Flow DAG" data-i18n-aria="flow.create_flow">
               <span data-ico="plus" data-size="14"></span>
-              <span>New Flow</span>
+              <span data-i18n="flow.new_flow">New Flow</span>
             </button>
           </div>
           <div class="flow-body">
@@ -205,7 +208,7 @@
               <div class="dag-canvas" id="dag-canvas">
                 <div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>
               </div>
-              <button type="button" class="now-btn" id="nowBtn" data-action="scroll-to-now" aria-label="Jump to NOW">
+              <button type="button" class="now-btn" id="nowBtn" data-action="scroll-to-now" aria-label="Jump to NOW" data-i18n-aria="flow.jump_now">
                 <span data-ico="target" data-size="14"></span>
                 <span id="nowBtnLabel">NOW</span>
               </button>
@@ -217,10 +220,15 @@
       </section>
 
       <!-- VIEW 3: PRACTICAL OPS, INCIDENTS, FACTS UNDO & MODEL PROFILES -->
-      <section class="view" id="view-ops" aria-label="Ops and Models">
+      <section class="view" id="view-ops" aria-label="Operations" data-i18n-aria="nav.operations">
         <div class="page-scroll">
           <div class="page-inner" id="ops-host"></div>
         </div>
+      </section>
+
+      <!-- VIEW 4: SETTINGS & PREFERENCES -->
+      <section class="view" id="view-settings" aria-label="Settings" data-i18n-aria="nav.settings">
+        <div class="settings-host" id="settings-host"></div>
       </section>
 
     </main>
@@ -228,21 +236,26 @@
 
   <!-- Compact Phone Bottom Nav -->
   <nav class="bottom-nav" aria-label="Mobile Navigation">
-    <button type="button" class="bnav-btn" data-view="sessions" aria-label="Sessions">
+    <button type="button" class="bnav-btn" data-view="sessions" aria-label="Sessions" data-i18n-aria="nav.sessions">
       <span data-ico="sessions" data-size="18"></span>
-      <span id="bnav-sessions-label">Sessions</span>
+      <span class="bnav-badge tabular" id="bnav-sessions-badge" hidden></span>
+      <span id="bnav-sessions-label" data-i18n="nav.sessions">Sessions</span>
     </button>
-    <button type="button" class="bnav-btn active" data-view="chat" aria-label="Chat">
+    <button type="button" class="bnav-btn active" data-view="chat" aria-label="Chat" data-i18n-aria="nav.chat">
       <span data-ico="chat" data-size="18"></span>
-      <span>Chat</span>
+      <span data-i18n="nav.chat">Chat</span>
     </button>
-    <button type="button" class="bnav-btn" data-view="flow" aria-label="Flow">
+    <button type="button" class="bnav-btn" data-view="flow" aria-label="Flow" data-i18n-aria="nav.flow">
       <span data-ico="flow" data-size="18"></span>
-      <span>Flow</span>
+      <span data-i18n="nav.flow">Flow</span>
     </button>
-    <button type="button" class="bnav-btn" data-view="ops" aria-label="Ops">
+    <button type="button" class="bnav-btn" data-view="ops" aria-label="Ops" data-i18n-aria="nav.ops">
       <span data-ico="ops" data-size="18"></span>
-      <span>Ops</span>
+      <span data-i18n="nav.ops">Ops</span>
+    </button>
+    <button type="button" class="bnav-btn" data-view="settings" aria-label="Settings" data-i18n-aria="nav.settings">
+      <span data-ico="settings" data-size="18"></span>
+      <span data-i18n="nav.settings">Settings</span>
     </button>
   </nav>
 
