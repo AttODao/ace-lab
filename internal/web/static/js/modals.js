@@ -3,8 +3,8 @@
 (() => {
   const AceLab = (window.AceLab = window.AceLab || {});
   const {
-    state, el, esc, monogramHTML, showToast, apiFetch, orderedProjects, allSessionsFlat,
-    activeSessionObj
+    state, el, esc, monogramHTML, showToast, apiFetch, orderedProjects,
+    visibleSessionsFlat, isSessionVisibleInList, activeSessionObj
   } = AceLab;
 
   function ico(name, size) {
@@ -49,16 +49,18 @@
     const q = inp ? inp.value.trim() : '';
     const seq = ++state.paletteLoadSeq;
     if (!q && !state.includeArchive) {
-      renderPaletteSessionsList(allSessionsFlat());
+      renderPaletteSessionsList(visibleSessionsFlat());
       return;
     }
     const params = new URLSearchParams();
     params.set('project', 'ALL');
     if (q) params.set('q', q);
     if (state.includeArchive) params.set('include_archive', 'true');
+    if (state.hideFlowSessions) params.set('exclude_flow', 'true');
     const data = await apiFetch(`/api/v1/sessions?${params.toString()}`);
     if (seq !== state.paletteLoadSeq || state.modalKind !== 'palette') return;
-    renderPaletteSessionsList(data && Array.isArray(data.sessions) ? data.sessions : []);
+    const raw = data && Array.isArray(data.sessions) ? data.sessions : [];
+    renderPaletteSessionsList(raw.filter(isSessionVisibleInList));
   }
 
   /* Strictly 6 Centered Modals: lightbox, palette, rewind, flow-create, file-preview, auth */
@@ -122,7 +124,7 @@
   AceLab.registerModal('palette', {
     topAligned: true,
     render: () => {
-      const sessions = allSessionsFlat().slice(0, 8);
+      const sessions = visibleSessionsFlat().slice(0, 8);
       const sessHTML = sessions.map((s) => `<button type="button" class="menu-item" data-action="palette-select-session" data-sid="${esc(s.id)}">
         <span class="menu-item-left">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></span>
       </button>`).join('');
@@ -132,6 +134,7 @@
           <input type="search" class="search-in" id="palette-search" placeholder="Filter sessions or commands…" aria-label="Filter quick palette" autocomplete="off" />
         </div>
         <label class="modal-check-row"><input type="checkbox" id="palette-archive-cb"${state.includeArchive ? ' checked' : ''} /><span>Include archive in searches</span></label>
+        <label class="modal-check-row"><input type="checkbox" id="palette-hide-flow-cb"${state.hideFlowSessions ? ' checked' : ''} /><span>Hide flow worker sessions</span></label>
         <div class="menu-section-label">COMMANDS</div>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new"><span class="menu-item-left">${ico('plus', 15)}<span>New Session</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="files"><span class="menu-item-left">${ico('folder', 15)}<span>Browse Workspace Files</span></span></button>
@@ -297,8 +300,11 @@
           if (errNode) errNode.textContent = 'Title and implementation prompt are required.';
           return;
         }
+        const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+        const implID = `impl-${suffix}`;
+        const verifyID = `verify-${suffix}`;
         const nodes = [{
-          id: 'impl',
+          id: implID,
           kind: 'agent',
           project_id: projectID,
           title: 'Implement',
@@ -306,14 +312,14 @@
         }];
         if (verifyCmd) {
           nodes.push({
-            id: 'verify',
+            id: verifyID,
             kind: 'exec',
             project_id: projectID,
             lock_class: (lockEl && lockEl.value) || 'light',
             backend: (backendEl && backendEl.value) || 'default',
             title: 'Verify',
             prompt_spec: verifyCmd,
-            depends_on: ['impl']
+            depends_on: [implID]
           });
         }
         payload = {
@@ -333,6 +339,7 @@
         if (created && created.id) {
           state.flowsByID[created.id] = created;
           state.currentFlowId = created.id;
+          state.focusedRunId = created.id;
         }
         showToast('Flow DAG started');
         await AceLab.loadBootstrap(true);
@@ -340,7 +347,7 @@
           await AceLab.selectSession(sess.id);
         } else if (created && created.id) {
           AceLab.switchView('flow');
-          await AceLab.loadFlow(created.id);
+          await AceLab.refreshFlowList();
         }
       }).catch((err) => {
         if (errNode) errNode.textContent = err.message || 'Failed to start flow';

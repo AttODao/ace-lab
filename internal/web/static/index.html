@@ -63,10 +63,13 @@
               <span data-ico="chevron-down" data-size="12"></span>
             </button>
           </div>
-          <button type="button" class="filter-dropdown-btn" id="project-filter-btn" aria-label="Filter by project" aria-haspopup="listbox" aria-expanded="false">
-            <span class="filter-dropdown-left" id="project-filter-label">All projects</span>
-            <span data-ico="chevron-down" data-size="13"></span>
-          </button>
+          <div class="sb-filter-row">
+            <button type="button" class="filter-dropdown-btn" id="project-filter-btn" aria-label="Filter by project" aria-haspopup="listbox" aria-expanded="false">
+              <span class="filter-dropdown-left" id="project-filter-label">All projects</span>
+              <span data-ico="chevron-down" data-size="13"></span>
+            </button>
+            <button type="button" class="btn ghost sm flow-sess-toggle" id="toggle-flow-sessions-btn" data-action="toggle-flow-sessions" aria-pressed="true" aria-label="Toggle flow worker sessions" title="Show or hide flow-created worker sessions"></button>
+          </div>
           <div class="sb-sections" id="sidebar-sections"></div>
           <div class="sb-hint">
             <span>Right-click items for menu</span>
@@ -195,15 +198,7 @@
           </div>
           <div class="flow-body">
             <div class="dag-canvas" id="dag-canvas">
-              <div class="dag-zone" id="dag-done-zone">
-                <div class="dag-zone-head">DONE HISTORY</div>
-                <div class="dag-row" id="dag-done-row"></div>
-              </div>
-              <div class="now-divider" id="now-divider"><span class="now-tag">NOW</span></div>
-              <div class="dag-zone" id="dag-active-zone">
-                <div class="dag-zone-head">ACTIVE · FAILED · QUEUED</div>
-                <div class="dag-waves" id="dag-active-waves"></div>
-              </div>
+              <div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>
             </div>
             <button type="button" class="now-btn" id="nowBtn" aria-label="Jump to NOW anchor">
               <span data-ico="target" data-size="14"></span>

@@ -2,7 +2,10 @@
 
 (() => {
   const AceLab = (window.AceLab = window.AceLab || {});
-  const { state, el, apiFetch, showToast, allSessionsFlat, normalizeInspector, MAX_WS_BACKOFF_MS } = AceLab;
+  const {
+    state, el, apiFetch, showToast, allSessionsFlat, visibleSessionsFlat,
+    normalizeInspector, MAX_WS_BACKOFF_MS
+  } = AceLab;
 
   function scheduleLivePatch() {
     if (state.liveRafId) return;
@@ -493,18 +496,20 @@
     AceLab.renderTopStatus();
 
     const all = allSessionsFlat();
-    if (!preserveSelection || (!state.draft && !all.some((s) => s.id === state.currentSessionId))) {
-      if (all.length > 0 && !state.draft) {
-        await AceLab.selectSession(all[0].id);
+    const visible = visibleSessionsFlat();
+    const existingSelected = state.currentSessionId
+      ? all.find((s) => s.id === state.currentSessionId)
+      : null;
+
+    if (!preserveSelection || (!state.draft && !existingSelected)) {
+      if (visible.length > 0 && !state.draft) {
+        await AceLab.selectSession(visible[0].id);
       } else if (!state.draft) {
         AceLab.startLazyDraft(null, true);
       }
-    } else if (state.currentSessionId && !state.draft) {
-      const updated = all.find((s) => s.id === state.currentSessionId);
-      if (updated) {
-        state.currentSession = updated;
-        AceLab.renderChatView();
-      }
+    } else if (existingSelected && !state.draft) {
+      state.currentSession = existingSelected;
+      AceLab.renderChatView();
     }
 
     if (state.searchQuery.trim() !== '' || state.includeArchive) {
@@ -515,8 +520,8 @@
       }
     }
 
-    if (state.activeFlows.length > 0 && !state.currentFlowId) {
-      await loadFlow(state.activeFlows[0].id);
+    if (state.activeFlows.length > 0 || state.view === 'flow') {
+      await refreshFlowList();
     }
   }
 
@@ -539,6 +544,51 @@
     AceLab.renderComposerActions();
   }
 
+  function sortFlowsChronological(list) {
+    const rev = (Array.isArray(list) ? list : []).filter((f) => f && f.id).slice().reverse();
+    const withIdx = rev.map((flow, idx) => ({ flow, idx }));
+    withIdx.sort((a, b) => {
+      const ca = Number(a.flow.created_at || 0);
+      const cb = Number(b.flow.created_at || 0);
+      if (ca !== cb) return ca - cb;
+      return a.idx - b.idx;
+    });
+    return withIdx.map((x) => x.flow);
+  }
+
+  function upsertFlowRun(data) {
+    if (!data || !data.id) return;
+    state.flowsByID[data.id] = data;
+    const all = Array.isArray(state.allFlows) ? state.allFlows.slice() : [];
+    const idxAll = all.findIndex((f) => f && f.id === data.id);
+    if (idxAll >= 0) {
+      all[idxAll] = data;
+    } else {
+      all.push(data);
+    }
+    if (all.some((f) => Number(f.created_at || 0) > 0)) {
+      const indexed = all.map((flow, idx) => ({ flow, idx }));
+      indexed.sort((a, b) => {
+        const ca = Number(a.flow.created_at || 0);
+        const cb = Number(b.flow.created_at || 0);
+        if (ca !== cb) return ca - cb;
+        return a.idx - b.idx;
+      });
+      state.allFlows = indexed.map((x) => x.flow);
+    } else {
+      state.allFlows = all;
+    }
+
+    const act = Array.isArray(state.activeFlows) ? state.activeFlows.slice() : [];
+    const idxAct = act.findIndex((f) => f && f.id === data.id);
+    if (idxAct >= 0) {
+      act[idxAct] = data;
+    } else {
+      act.unshift(data);
+    }
+    state.activeFlows = act;
+  }
+
   async function loadFlow(runID) {
     if (!runID) {
       state.currentFlow = null;
@@ -550,26 +600,65 @@
     }
     const seq = ++state.flowLoadSeq;
     const data = await apiFetch(`/api/v1/flows/${encodeURIComponent(runID)}`);
-    state.flowsByID[data.id] = data;
+    upsertFlowRun(data);
     if (seq !== state.flowLoadSeq) return;
-    state.currentFlowId = data.id;
-    state.currentFlow = data;
+    if (data && data.id) {
+      state.currentFlowId = data.id;
+      state.currentFlow = data;
+    }
     AceLab.renderFlowView();
     AceLab.renderInlineFlowCard();
     AceLab.renderTopStatus();
   }
 
   async function refreshFlowList() {
-    const data = await apiFetch('/api/v1/flows');
-    state.activeFlows = data && Array.isArray(data.flows) ? data.flows : [];
-    AceLab.renderTopStatus();
-    if (state.currentFlowId && state.activeFlows.some((f) => f.id === state.currentFlowId)) {
-      await loadFlow(state.currentFlowId);
-    } else if (state.activeFlows.length > 0) {
-      await loadFlow(state.activeFlows[0].id);
-    } else {
-      await loadFlow(null);
+    const data = await apiFetch('/api/v1/flows?include_graph=true');
+    const rawFlows = data && Array.isArray(data.flows) ? data.flows : [];
+    const hydratedByID = new Map();
+    const missing = [];
+    for (const f of rawFlows) {
+      if (!f || !f.id) continue;
+      if (Array.isArray(f.nodes)) {
+        hydratedByID.set(f.id, f);
+      } else {
+        missing.push(f);
+      }
     }
+    if (missing.length > 0) {
+      const fetched = await Promise.all(
+        missing.map((f) => apiFetch(`/api/v1/flows/${encodeURIComponent(f.id)}`).catch(() => f))
+      );
+      for (const full of fetched) {
+        if (full && full.id) hydratedByID.set(full.id, full);
+      }
+    }
+    const mergedRaw = rawFlows
+      .filter((f) => f && f.id)
+      .map((f) => hydratedByID.get(f.id) || f);
+
+    state.activeFlows = mergedRaw;
+    for (const f of mergedRaw) {
+      state.flowsByID[f.id] = f;
+    }
+    state.allFlows = sortFlowsChronological(mergedRaw);
+
+    if (state.focusedRunId && !state.allFlows.some((f) => f.id === state.focusedRunId)) {
+      state.focusedRunId = null;
+    }
+    if (state.currentFlowId && state.flowsByID[state.currentFlowId]) {
+      state.currentFlow = state.flowsByID[state.currentFlowId];
+    } else if (state.allFlows.length > 0) {
+      const latest = state.allFlows[state.allFlows.length - 1];
+      state.currentFlowId = latest.id;
+      state.currentFlow = latest;
+    } else {
+      state.currentFlowId = null;
+      state.currentFlow = null;
+    }
+
+    AceLab.renderFlowView();
+    AceLab.renderInlineFlowCard();
+    AceLab.renderTopStatus();
   }
 
   function scheduleWSReconnect(delayMs) {

@@ -7,8 +7,19 @@
     'aqua', 'yellow', 'blue', 'orange', 'green', 'purple', 'red', 'neutral'
   ]);
   const MRU_STORAGE_KEY = 'ace_lab_project_mru_v1';
+  const HIDE_FLOW_SESSIONS_KEY = 'ace_lab_hide_flow_sessions_v1';
   const PROBE_COUNTDOWN_MS = 2500;
   const MAX_WS_BACKOFF_MS = 10000;
+
+  function readHideFlowSessions() {
+    try {
+      const raw = localStorage.getItem(HIDE_FLOW_SESSIONS_KEY);
+      if (raw === null || raw === undefined) return true;
+      return raw !== '0' && raw !== 'false';
+    } catch (err) {
+      return true;
+    }
+  }
 
   const state = {
     view: 'chat',
@@ -20,13 +31,17 @@
     sessionsBuckets: { needs_attention: [], active_now: [], recent: [] },
     searchResults: null,
     includeArchive: false,
+    hideFlowSessions: readHideFlowSessions(),
     projectFilter: 'ALL',
     searchQuery: '',
     renamingSid: null,
     activeFlows: [],
+    allFlows: [],
     flowsByID: {},
+    focusedRunId: null,
     currentFlowId: null,
     currentFlow: null,
+    selectedRunId: null,
     selectedNodeId: null,
     currentSessionId: null,
     currentSession: null,
@@ -302,6 +317,77 @@
     return out;
   }
 
+  function isFlowCreatedSession(s) {
+    return Boolean(s && (s.source === 'flow' || (s.flow_node_id && String(s.flow_node_id).trim() !== '')));
+  }
+
+  function isSessionVisibleInList(s) {
+    return Boolean(s) && !(state.hideFlowSessions && isFlowCreatedSession(s));
+  }
+
+  function visibleSessionsFlat() {
+    return allSessionsFlat().filter(isSessionVisibleInList);
+  }
+
+  function flowCreatedSessionCount() {
+    return allSessionsFlat().filter(isFlowCreatedSession).length;
+  }
+
+  function visibleProjectSessionCount(projectID) {
+    if (state.hydrated) {
+      const list = visibleSessionsFlat();
+      if (!projectID) {
+        return list.filter((s) => !s.primary_project_id).length;
+      }
+      return list.filter((s) => {
+        if (s.primary_project_id === projectID) return true;
+        return Array.isArray(s.linked_project_ids) && s.linked_project_ids.includes(projectID);
+      }).length;
+    }
+    if (!projectID) {
+      return (state.generalBucket && state.generalBucket.session_count) || 0;
+    }
+    const proj = projectByID(projectID);
+    return (proj && proj.session_count) || 0;
+  }
+
+  function setHideFlowSessions(hidden) {
+    const next = Boolean(hidden);
+    state.hideFlowSessions = next;
+    try {
+      localStorage.setItem(HIDE_FLOW_SESSIONS_KEY, next ? '1' : '0');
+    } catch (err) {
+      // Ignore storage quota or private browsing errors.
+    }
+    return next;
+  }
+
+  function findFlowNode(runId, nodeId) {
+    if (!nodeId) return null;
+    const checkRun = (run) => {
+      if (!run || !Array.isArray(run.nodes)) return null;
+      const node = run.nodes.find((n) => n && n.id === nodeId);
+      return node ? { run, node } : null;
+    };
+    if (runId) {
+      const explicit = state.flowsByID[runId] || (state.allFlows || []).find((f) => f && f.id === runId);
+      const found = checkRun(explicit);
+      if (found) return found;
+    }
+    if (state.selectedRunId) {
+      const selRun = state.flowsByID[state.selectedRunId] || (state.allFlows || []).find((f) => f && f.id === state.selectedRunId);
+      const found = checkRun(selRun);
+      if (found) return found;
+    }
+    const curFound = checkRun(state.currentFlow);
+    if (curFound) return curFound;
+    for (const f of (state.allFlows || [])) {
+      const found = checkRun(f);
+      if (found) return found;
+    }
+    return null;
+  }
+
   function findSessionByID(sid) {
     if (!sid) return null;
     if (state.currentSession && state.currentSession.id === sid) return state.currentSession;
@@ -554,6 +640,7 @@
   Object.assign(AceLab, {
     VALID_TONES,
     MRU_STORAGE_KEY,
+    HIDE_FLOW_SESSIONS_KEY,
     PROBE_COUNTDOWN_MS,
     MAX_WS_BACKOFF_MS,
     state,
@@ -580,6 +667,13 @@
     orderedProjects,
     projectByID,
     allSessionsFlat,
+    isFlowCreatedSession,
+    isSessionVisibleInList,
+    visibleSessionsFlat,
+    flowCreatedSessionCount,
+    visibleProjectSessionCount,
+    setHideFlowSessions,
+    findFlowNode,
     findSessionByID,
     activeSessionObj,
     isSessionBusy,

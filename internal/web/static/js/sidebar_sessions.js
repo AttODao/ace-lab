@@ -5,7 +5,8 @@
   const {
     state, el, esc, safeTone, monogramHTML, showToast, apiFetch,
     touchMRU, orderedProjects, projectByID, findSessionByID, activeSessionObj,
-    lowestQuota, isPhoneViewport
+    lowestQuota, isPhoneViewport, isFlowCreatedSession, isSessionVisibleInList,
+    flowCreatedSessionCount, setHideFlowSessions
   } = AceLab;
 
   function ico(name, size) {
@@ -13,15 +14,28 @@
   }
 
   function sessionSubText(s) {
-    if (s.archived || s.attention_state === 'archived') return 'archived';
-    switch (s.attention_state) {
-      case 'handoff': return 'handoff waiting';
-      case 'blocked': return '3-strike locked';
-      case 'errored': return 'error · action needed';
-      case 'running': return 'running';
-      case 'waiting_exec': return 'exec waiting · 0 ACP';
-      default: return `${s.turn_count || 0} turn${s.turn_count === 1 ? '' : 's'}`;
+    let base;
+    if (s.archived || s.attention_state === 'archived') {
+      base = 'archived';
+    } else {
+      switch (s.attention_state) {
+        case 'handoff': base = 'handoff waiting'; break;
+        case 'blocked': base = '3-strike locked'; break;
+        case 'errored': base = 'error · action needed'; break;
+        case 'running': base = 'running'; break;
+        case 'waiting_exec': base = 'exec waiting · 0 ACP'; break;
+        default: base = `${s.turn_count || 0} turn${s.turn_count === 1 ? '' : 's'}`; break;
+      }
     }
+    return isFlowCreatedSession(s) ? `flow · ${base}` : base;
+  }
+
+  function flowToggleLabel() {
+    const cnt = flowCreatedSessionCount();
+    if (state.hideFlowSessions) {
+      return cnt > 0 ? `Flow +${cnt}` : 'Flow off';
+    }
+    return cnt > 0 ? `Flow (${cnt})` : 'Flow on';
   }
 
   function sessionStatusDotHTML(s) {
@@ -55,6 +69,15 @@
     if (lbl) {
       lbl.innerHTML = projectFilterLabelHTML();
     }
+    const flowBtn = el('toggle-flow-sessions-btn');
+    if (flowBtn) {
+      const label = flowToggleLabel();
+      flowBtn.innerHTML = `${ico('flow', 13)}<span>${esc(label)}</span>`;
+      flowBtn.classList.toggle('is-hiding', Boolean(state.hideFlowSessions));
+      if (typeof flowBtn.setAttribute === 'function') {
+        flowBtn.setAttribute('aria-pressed', state.hideFlowSessions ? 'true' : 'false');
+      }
+    }
     const clr = el('search-clear-btn');
     if (clr) {
       clr.hidden = !state.searchQuery.trim();
@@ -81,7 +104,7 @@
 
   function renderSidebarSectionsHTML() {
     if (state.searchResults !== null) {
-      const rows = state.searchResults;
+      const rows = state.searchResults.filter(isSessionVisibleInList);
       const body = rows.length
         ? rows.map((s) => buildSessionRowHTML(s, s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored')).join('')
         : `<div class="sb-empty">No matching sessions.</div>`;
@@ -89,6 +112,7 @@
     }
 
     const filterFn = (s) => {
+      if (!isSessionVisibleInList(s)) return false;
       if (state.projectFilter === 'ALL') return true;
       if (state.projectFilter === 'GENERAL') return !s.primary_project_id;
       if (s.monogram === state.projectFilter) return true;
@@ -134,14 +158,17 @@
           </div>
           <button type="button" class="btn primary sm" data-action="open-new-menu" aria-label="New session">${ico('plus', 14)}<span>New</span>${ico('chevron-down', 12)}</button>
         </div>
-        <button type="button" class="filter-dropdown-btn phone-sb-filter" data-action="open-filter-menu" aria-label="Filter by project" aria-haspopup="listbox" aria-expanded="false">
-          <span class="filter-dropdown-left">${projectFilterLabelHTML()}</span>
-          ${ico('chevron-down', 13)}
-        </button>
+        <div class="sb-filter-row phone-sb-filter">
+          <button type="button" class="filter-dropdown-btn" data-action="open-filter-menu" aria-label="Filter by project" aria-haspopup="listbox" aria-expanded="false">
+            <span class="filter-dropdown-left">${projectFilterLabelHTML()}</span>
+            ${ico('chevron-down', 13)}
+          </button>
+          <button type="button" class="btn ghost sm flow-sess-toggle${state.hideFlowSessions ? ' is-hiding' : ''}" data-action="toggle-flow-sessions" aria-pressed="${state.hideFlowSessions ? 'true' : 'false'}" aria-label="Toggle flow worker sessions" title="Show or hide flow-created worker sessions">${ico('flow', 13)}<span>${esc(flowToggleLabel())}</span></button>
+        </div>
         <div class="sb-sections">${sectionsHTML}</div>`;
     }
 
-    const attnCount = (state.sessionsBuckets.needs_attention || []).length;
+    const attnCount = (state.sessionsBuckets.needs_attention || []).filter(isSessionVisibleInList).length;
     const bnavLabel = el('bnav-sessions-label');
     if (bnavLabel) bnavLabel.textContent = attnCount > 0 ? `Sessions (${attnCount})` : 'Sessions';
     const chatDot = el('rail-chat-dot');
@@ -211,12 +238,14 @@
 
     const flowDot = el('rail-flow-dot');
     if (flowDot) {
-      const hasFailed = Boolean(
-        state.currentFlow &&
-        Array.isArray(state.currentFlow.nodes) &&
-        state.currentFlow.nodes.some((n) => AceLab.isFlowNodeFailed(n) && n.resolution_state === 'unresolved')
+      const flowsToCheck = [];
+      if (Array.isArray(state.allFlows)) flowsToCheck.push(...state.allFlows);
+      if (state.currentFlow) flowsToCheck.push(state.currentFlow);
+      const hasFailed = flowsToCheck.some((f) =>
+        f && Array.isArray(f.nodes) && f.nodes.some((n) => AceLab.isFlowNodeFailed(n) && n.resolution_state === 'unresolved')
       );
-      const hasActive = (state.activeFlows || []).some((f) => f.status === 'queued' || f.status === 'running' || f.status === 'failed');
+      const hasActive = (state.activeFlows || []).some((f) => f.status === 'queued' || f.status === 'running' || f.status === 'failed') ||
+        (state.allFlows || []).some((f) => f.status === 'queued' || f.status === 'running' || f.status === 'failed');
       flowDot.hidden = !hasFailed && !hasActive;
       flowDot.className = 'rail-dot ' + (hasFailed ? 'red' : 'purple');
     }
@@ -438,6 +467,7 @@
     params.set('project', state.projectFilter || 'ALL');
     if (q) params.set('q', q);
     if (state.includeArchive) params.set('include_archive', 'true');
+    if (state.hideFlowSessions) params.set('exclude_flow', 'true');
     const data = await apiFetch(`/api/v1/sessions?${params.toString()}`);
     if (seq !== state.searchLoadSeq) return;
     state.searchResults = Array.isArray(data.sessions) ? data.sessions : [];
@@ -531,6 +561,19 @@
   AceLab.registerView('sessions', { render: renderSidebar });
 
   AceLab.registerActions({
+    'toggle-flow-sessions': () => {
+      setHideFlowSessions(!state.hideFlowSessions);
+      const cb = el('palette-hide-flow-cb');
+      if (cb) cb.checked = Boolean(state.hideFlowSessions);
+      if (state.searchQuery.trim() !== '' || state.includeArchive) {
+        runSessionSearch().catch((err) => showToast(err.message, true));
+      } else {
+        renderSidebar();
+      }
+      if (state.modalKind === 'palette' && typeof AceLab.refreshPaletteSessions === 'function') {
+        AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
+      }
+    },
     'clear-search': () => {
       state.searchQuery = '';
       const inp = el('session-search');

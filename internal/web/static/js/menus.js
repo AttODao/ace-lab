@@ -6,7 +6,7 @@
     state, el, esc, safeTone, monogramHTML, showToast, apiFetch, copyTextToClipboard,
     orderedProjects, projectByID, findSessionByID, activeSessionObj, isSessionBusy,
     activeMode, activeUnattended, activeModelID, activeEngineID, availableModelChoices,
-    lowestQuota, isPhoneViewport
+    lowestQuota, isPhoneViewport, visibleProjectSessionCount, findFlowNode
   } = AceLab;
 
   const SIDEBAR_W_KEY = 'ace_lab_sidebar_w_v1';
@@ -137,7 +137,7 @@
     const projects = orderedProjects();
     const projRows = projects.map((p) => `<button type="button" class="menu-item" data-action="start-draft" data-project-id="${esc(p.id)}">
       <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)}</span></span>
-      <span class="menu-item-meta tabular">${p.session_count || 0}</span>
+      <span class="menu-item-meta tabular">${visibleProjectSessionCount(p.id)}</span>
     </button>`).join('');
     const html = `
       <div class="menu-section-label">QUICK START (LAZY DRAFT)</div>
@@ -158,13 +158,14 @@
       </button>`;
     const parts = [
       item('ALL', `<span>All projects</span>`, 'Alt+1', state.projectFilter === 'ALL'),
-      item('GENERAL', `${monogramHTML('GN', 'neutral')}<span>General (${state.generalBucket.session_count || 0})</span>`, 'Alt+2', state.projectFilter === 'GENERAL')
+      item('GENERAL', `${monogramHTML('GN', 'neutral')}<span>General (${visibleProjectSessionCount(null)})</span>`, 'Alt+2', state.projectFilter === 'GENERAL')
     ];
     if (projects.length) {
       parts.push('<div class="menu-sep"></div>');
       projects.forEach((p, idx) => {
-        const hint = idx + 3 <= 9 ? `Alt+${idx + 3}` : String(p.session_count || 0);
-        parts.push(item(p.monogram, `${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)} (${p.session_count || 0})</span>`, hint, state.projectFilter === p.monogram));
+        const cnt = visibleProjectSessionCount(p.id);
+        const hint = idx + 3 <= 9 ? `Alt+${idx + 3}` : String(cnt);
+        parts.push(item(p.monogram, `${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)} (${cnt})</span>`, hint, state.projectFilter === p.monogram));
       });
     }
     openPopover('project-filter', parts.join(''), {
@@ -336,21 +337,30 @@
   }
 
   function openFlowRunDropdown(anchorEl) {
-    const flows = state.activeFlows || [];
-    const html = flows.length
-      ? flows.map((f) => {
+    const flows = (Array.isArray(state.allFlows) && state.allFlows.length > 0)
+      ? state.allFlows
+      : (state.activeFlows || []);
+    let html = `<div class="sb-empty">No flow runs yet.</div>`;
+    if (flows.length > 0) {
+      const allSelected = !state.focusedRunId;
+      const topItem = `<button type="button" class="menu-item" role="option" aria-selected="${allSelected ? 'true' : 'false'}" data-action="select-flow-run" data-fid="ALL">
+        <span class="menu-item-left">${ico('flow', 14)}<span>All flows (${flows.length})</span></span>
+        <span class="menu-item-meta tabular">${allSelected ? ico('check', 13) : 'overview'}</span>
+      </button><div class="menu-sep"></div>`;
+      const rows = flows.map((f, idx) => {
         const dotCls = f.status === 'running' ? 'purple pulse' : (f.status === 'failed' ? 'red' : (f.status === 'done' || f.status === 'completed' ? 'green' : 'muted'));
-        const selected = f.id === state.currentFlowId;
+        const selected = f.id === state.focusedRunId;
         return `<button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="select-flow-run" data-fid="${esc(f.id)}">
-          <span class="menu-item-left"><i class="sdot ${dotCls}"></i><span>${esc(f.title)}</span></span>
+          <span class="menu-item-left"><i class="sdot ${dotCls}"></i><span class="menu-item-meta tabular">#${idx + 1}</span><span>${esc(f.title)}</span></span>
           <span class="menu-item-meta tabular">wave ${f.current_wave || 1}/${f.total_waves || 1} · ${esc(f.status)}</span>
         </button>`;
-      }).join('')
-      : `<div class="sb-empty">No flow runs yet.</div>`;
+      }).join('');
+      html = topItem + rows;
+    }
     openPopover('flow-run', html, {
       anchorEl: anchorEl || el('flow-run-btn'),
       placement: 'bottom-start',
-      width: 316,
+      width: 332,
       role: 'listbox'
     });
   }
@@ -465,21 +475,20 @@
     openPopover('ctx-turn', html, { point: pt, width: 248, payload: { codeEl, evSeq: String(evSeq || '') } });
   }
 
-  function openFlowNodeContextMenu(nodeId, pt) {
-    const run = state.currentFlow;
-    if (!run || !Array.isArray(run.nodes)) return;
-    const n = run.nodes.find((x) => x.id === nodeId);
-    if (!n) return;
+  function openFlowNodeContextMenu(nodeId, pt, runId) {
+    const found = findFlowNode(runId, nodeId);
+    if (!found) return;
+    const { run, node: n } = found;
     const isFailed = typeof AceLab.isFlowNodeFailed === 'function' ? AceLab.isFlowNodeFailed(n) : (n.status === 'failed' || n.status === 'infra_error');
     const canSkip = n.status !== 'done' && n.status !== 'skipped' && n.status !== 'canceled';
     const canAck = (isFailed || n.status === 'skipped') && n.resolution_state === 'unresolved';
     const hasChat = n.kind === 'agent' && Boolean(n.worker_session_id);
     const html = `
-      <button type="button" class="menu-item" data-action="inspect-node" data-node-id="${esc(n.id)}">
+      <button type="button" class="menu-item" data-action="inspect-node" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">
         <span class="menu-item-left">${ico('file-text', 15)}<span>Inspect node logs</span></span>
       </button>
       ${hasChat ? `<button type="button" class="menu-item" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}"><span class="menu-item-left">${ico('chat', 15)}<span>Open agent chat</span></span></button>` : ''}
-      ${n.status === 'running' && n.kind !== 'exec' ? `<button type="button" class="menu-item" data-action="ctx-flow-steer" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('zap', 15)}<span>Steer running node…</span></span></button>` : ''}
+      ${n.status === 'running' && n.kind !== 'exec' ? `<button type="button" class="menu-item" data-action="ctx-flow-steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('zap', 15)}<span>Steer running node…</span></span></button>` : ''}
       ${isFailed ? `<button type="button" class="menu-item" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('retry', 15)}<span>Retry node</span></span></button>` : ''}
       ${canAck ? `<button type="button" class="menu-item" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('check', 15)}<span>Acknowledge</span></span></button>` : ''}
       ${canSkip ? `<div class="menu-sep"></div><button type="button" class="menu-item danger" data-action="flow-node-op" data-op="${n.status === 'running' && n.kind === 'exec' ? 'cancel' : 'skip'}" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('stop', 13)}<span>${n.status === 'running' && n.kind === 'exec' ? 'Cancel node' : 'Skip / Cancel'}</span></span></button>` : ''}`;
@@ -517,7 +526,7 @@
       return true;
     }
     if (kind === 'flow-node') {
-      openFlowNodeContextMenu(ctxEl.dataset.nodeId, point);
+      openFlowNodeContextMenu(ctxEl.dataset.nodeId, point, ctxEl.dataset.runId);
       return true;
     }
     return false;
@@ -654,9 +663,28 @@
     'select-flow-run': (target) => {
       const fid = target.dataset.fid || '';
       closePopover(true);
+      if (fid === 'ALL') {
+        state.focusedRunId = null;
+        AceLab.renderFlowView();
+        return;
+      }
       if (fid) {
-        state.selectedNodeId = null;
-        AceLab.loadFlow(fid).catch((err) => showToast(err.message, true));
+        state.focusedRunId = fid;
+        const scrollToCluster = () => {
+          const clusterEl = el(`flow-cluster-${fid}`);
+          if (clusterEl && typeof clusterEl.scrollIntoView === 'function') {
+            clusterEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+          }
+        };
+        const cached = state.flowsByID[fid];
+        if (cached && Array.isArray(cached.nodes)) {
+          state.currentFlowId = fid;
+          state.currentFlow = cached;
+          AceLab.renderFlowView();
+          scrollToCluster();
+        } else {
+          AceLab.loadFlow(fid).then(scrollToCluster).catch((err) => showToast(err.message, true));
+        }
       }
     },
     'open-models-from-phone': () => {
@@ -799,9 +827,12 @@
     },
     'ctx-flow-steer': (target) => {
       const nid = target.dataset.nodeId;
+      const rid = target.dataset.runId || state.selectedRunId || state.currentFlowId || null;
       closePopover(false);
       if (nid) {
+        state.selectedRunId = rid;
         state.selectedNodeId = nid;
+        if (rid) state.focusedRunId = rid;
         AceLab.renderFlowView();
         const inp = el('node-steer-in');
         if (inp && typeof inp.focus === 'function') inp.focus();

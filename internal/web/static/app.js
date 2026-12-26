@@ -140,6 +140,7 @@
         }
         if (state.selectedNodeId) {
           state.selectedNodeId = null;
+          state.selectedRunId = null;
           AceLab.renderFlowView();
           return;
         }
@@ -259,6 +260,16 @@
       if (evt.target.id === 'palette-archive-cb') {
         state.includeArchive = Boolean(evt.target.checked);
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
+        AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
+        return;
+      }
+      if (evt.target.id === 'palette-hide-flow-cb') {
+        AceLab.setHideFlowSessions(Boolean(evt.target.checked));
+        if (state.searchQuery.trim() !== '' || state.includeArchive) {
+          AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
+        } else {
+          AceLab.renderSidebar();
+        }
         AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
         return;
       }

@@ -320,6 +320,7 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 	for _, reqID := range []string{
 		`id="popover-host"`,
 		`id="project-filter-btn"`,
+		`id="toggle-flow-sessions-btn"`,
 		`id="flow-run-btn"`,
 		`id="mode-toggle"`,
 		`id="queued-strip"`,
@@ -328,6 +329,10 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		`id="sidebar-resizer"`,
 		`id="file-drawer-resizer"`,
 		`id="inspector-resizer"`,
+		`id="dag-canvas"`,
+		`id="now-divider"`,
+		`id="nowBtn"`,
+		`id="node-inspector"`,
 	} {
 		if !strings.Contains(indexHTML, reqID) {
 			t.Fatalf("index.html missing required v8 element %s", reqID)
@@ -606,9 +611,23 @@ let deletedSessionIds = new Set();
 let createSessionCounter = 0;
 let failNextMessagesPost = false;
 
+const sessionOrigin = {
+  id: 's-origin', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Flow Origin Chat', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: 'f-1', flow_node_id: null,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 2, updated_at: 950
+};
+
+const sessionFlowWorker = {
+  id: 's-flow-worker', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Flow Worker Node n1', mode: 'act', unattended_mode: false,
+  source: 'flow', active_flow_run_id: 'f-1', flow_node_id: 'n1',
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 1, updated_at: 980
+};
+
 const fixtureBootstrap = {
   projects: [
-    { id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 1 },
+    { id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 3, needs_attention_count: 1 },
     { id: 'proj-b', monogram: 'BET', display_name: 'beta', accent_token: 'blue', pinned_rank: 2, session_count: 0, needs_attention_count: 0 }
   ],
   general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 1, needs_attention_count: 0 },
@@ -619,16 +638,21 @@ const fixtureBootstrap = {
     needs_attention: [{
       id: 's-ho', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
       accent_token: 'aqua', title: '<script>alert(1)</script>', mode: 'act', unattended_mode: false,
+      source: 'web', active_flow_run_id: null, flow_node_id: null,
       role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'handoff', turn_count: 1, updated_at: 1000
     }],
-    active_now: [],
-    recent: [{
-      id: 's-gn', primary_project_id: null, linked_project_ids: [], monogram: 'GN', display_name: 'General',
-      accent_token: 'neutral', title: 'Scratch notes', mode: 'act', unattended_mode: false,
-      role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 1, updated_at: 900
-    }]
+    active_now: [sessionFlowWorker],
+    recent: [
+      {
+        id: 's-gn', primary_project_id: null, linked_project_ids: [], monogram: 'GN', display_name: 'General',
+        accent_token: 'neutral', title: 'Scratch notes', mode: 'act', unattended_mode: false,
+        source: 'web', active_flow_run_id: null, flow_node_id: null,
+        role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 1, updated_at: 900
+      },
+      sessionOrigin
+    ]
   },
-  active_flows: [{ id: 'f-1', title: 'Pipeline', current_wave: 2, total_waves: 3, status: 'running' }],
+  active_flows: [{ id: 'f-1', title: 'Linear Pipeline', current_wave: 2, total_waves: 4, status: 'running', created_at: 100 }],
   events_delta: [],
   latest_seq: 5
 };
@@ -647,22 +671,51 @@ function currentBootstrapPayload() {
 }
 
 const flowF1 = {
-  id: 'f-1', title: 'Pipeline', current_wave: 2, total_waves: 3, status: 'running',
+  id: 'f-1', title: 'Linear Pipeline', primary_project_id: 'proj-a', origin_session_id: 's-origin',
+  current_wave: 2, total_waves: 4, status: 'running', created_at: 100,
   nodes: [
-    { id: 'n1', kind: 'agent', wave_index: 1, title: 'Plan', status: 'done', resolution_state: 'unresolved', completed_order: 1 },
-    { id: 'n2', kind: 'exec', wave_index: 2, title: 'Build', status: 'pending', resolution_state: 'unresolved' }
+    { id: 'n1', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'Plan', status: 'done', resolution_state: 'unresolved', completed_order: 1, worker_session_id: 's-flow-worker' },
+    { id: 'n2', kind: 'exec', project_id: 'proj-a', wave_index: 2, title: 'Build', status: 'running', resolution_state: 'unresolved' },
+    { id: 'n3', kind: 'agent', project_id: 'proj-a', wave_index: 3, title: 'Test', status: 'pending', resolution_state: 'unresolved' },
+    { id: 'n4', kind: 'exec', project_id: 'proj-a', wave_index: 4, title: 'Deploy', status: 'pending', resolution_state: 'unresolved' }
   ],
-  edges: [{ from: 'n1', to: 'n2' }]
+  edges: [
+    { from: 'n1', to: 'n2' },
+    { from: 'n2', to: 'n3' },
+    { from: 'n3', to: 'n4' }
+  ]
 };
 
 const flowF2 = {
-  id: 'f-2', title: 'Cancelled Run', current_wave: 2, total_waves: 2, status: 'cancelled',
+  id: 'f-2', title: 'Cancelled Run', primary_project_id: 'proj-a', origin_session_id: null,
+  current_wave: 2, total_waves: 2, status: 'cancelled', created_at: 200,
   nodes: [
-    { id: 'n-infra', kind: 'exec', wave_index: 1, title: 'InfraStep', status: 'infra_error', resolution_state: 'unresolved' },
-    { id: 'n-cancel', kind: 'agent', wave_index: 2, title: 'CancelStep', status: 'canceled', resolution_state: 'unresolved' },
-    { id: 'n-skip', kind: 'agent', wave_index: 2, title: 'SkipStep', status: 'skipped', resolution_state: 'unresolved' }
+    { id: 'n-infra', kind: 'exec', project_id: 'proj-a', wave_index: 1, title: 'InfraStep', status: 'infra_error', resolution_state: 'unresolved' },
+    { id: 'n-cancel', kind: 'agent', project_id: 'proj-a', wave_index: 2, title: 'CancelStep', status: 'canceled', resolution_state: 'unresolved' },
+    { id: 'n-skip', kind: 'agent', project_id: 'proj-a', wave_index: 2, title: 'SkipStep', status: 'skipped', resolution_state: 'unresolved' }
   ],
-  edges: []
+  edges: [
+    { from: 'n-infra', to: 'n-cancel' },
+    { from: 'n-infra', to: 'n-skip' }
+  ]
+};
+
+const flowF3 = {
+  id: 'f-3', title: 'Branching DAG', primary_project_id: 'proj-b', origin_session_id: null,
+  current_wave: 2, total_waves: 3, status: 'running', created_at: 300,
+  nodes: [
+    { id: 'b1', kind: 'agent', project_id: 'proj-b', wave_index: 1, title: 'Split', status: 'done', resolution_state: 'unresolved', completed_order: 1 },
+    { id: 'b2a', kind: 'agent', project_id: 'proj-b', wave_index: 2, title: 'Branch A', status: 'done', resolution_state: 'unresolved', completed_order: 2 },
+    { id: 'b2b', kind: 'exec', project_id: 'proj-b', wave_index: 2, title: 'Branch B', status: 'running', resolution_state: 'unresolved' },
+    { id: 'b3', kind: 'exec', project_id: 'proj-b', wave_index: 3, title: 'Merge', status: 'pending', resolution_state: 'unresolved' }
+  ],
+  edges: [
+    { from: 'b1', to: 'b2a' },
+    { from: 'b1', to: 'b2b' },
+    { from: 'b2a', to: 'b3' },
+    { from: 'b2b', to: 'b3' },
+    { from: 'b1', to: 'b3' }
+  ]
 };
 
 const storageMap = new Map();
@@ -750,8 +803,18 @@ const ctx = {
       session: fixtureBootstrap.sessions.recent[0],
       events: [], checkpoints: [], prompt_queue: [], handoff_card: null
     });
+    if (url.startsWith('/api/v1/sessions/s-origin?')) return makeResp(200, {
+      session: sessionOrigin,
+      events: [], checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+    if (url.startsWith('/api/v1/sessions/s-flow-worker?')) return makeResp(200, {
+      session: sessionFlowWorker,
+      events: [], checkpoints: [], prompt_queue: [], handoff_card: null
+    });
     if (url === '/api/v1/sessions/s-ho/evidence') return makeResp(404, { error: { code: 'not_found', message: 'none' } });
     if (url === '/api/v1/sessions/s-gn/evidence') return makeResp(404, { error: { code: 'not_found', message: 'none' } });
+    if (url === '/api/v1/sessions/s-origin/evidence') return makeResp(404, { error: { code: 'not_found', message: 'none' } });
+    if (url === '/api/v1/sessions/s-flow-worker/evidence') return makeResp(404, { error: { code: 'not_found', message: 'none' } });
     if (url === '/api/v1/sessions/s-gn' && method === 'DELETE') {
       deletedSessionIds.add('s-gn');
       return makeResp(200, { deleted: true });
@@ -781,9 +844,13 @@ const ctx = {
       if (sessionsListOverride) return makeResp(200, sessionsListOverride(url));
       const allLive = [
         ...fixtureBootstrap.sessions.needs_attention,
+        ...fixtureBootstrap.sessions.active_now,
         ...fixtureBootstrap.sessions.recent
       ].filter(s => !deletedSessionIds.has(s.id));
-      return makeResp(200, { sessions: allLive });
+      const filtered = url.includes('exclude_flow=true')
+        ? allLive.filter(s => s.source !== 'flow' && !s.flow_node_id)
+        : allLive;
+      return makeResp(200, { sessions: filtered });
     }
     if (url === '/api/v1/sessions' && method === 'POST') {
       const parsed = JSON.parse(body || '{}');
@@ -857,14 +924,19 @@ const ctx = {
         preview_url: ''
       });
     }
+    if (url === '/api/v1/flows?include_graph=true') return makeResp(200, {
+      flows: [flowF3, flowF2, flowF1]
+    });
     if (url === '/api/v1/flows') return makeResp(200, {
       flows: [
-        { id: 'f-1', title: 'Pipeline', current_wave: 2, total_waves: 3, status: 'running' },
-        { id: 'f-2', title: 'Cancelled Run', current_wave: 2, total_waves: 2, status: 'cancelled' }
+        { id: 'f-3', title: 'Branching DAG', current_wave: 2, total_waves: 3, status: 'running', created_at: 300 },
+        { id: 'f-2', title: 'Cancelled Run', current_wave: 2, total_waves: 2, status: 'cancelled', created_at: 200 },
+        { id: 'f-1', title: 'Linear Pipeline', current_wave: 2, total_waves: 4, status: 'running', created_at: 100 }
       ]
     });
     if (url === '/api/v1/flows/f-1') return makeResp(200, flowF1);
     if (url === '/api/v1/flows/f-2') return makeResp(200, flowF2);
+    if (url === '/api/v1/flows/f-3') return makeResp(200, flowF3);
     return makeResp(200, {});
   },
   document: {
@@ -905,10 +977,21 @@ async function flush(ticks = 12) {
   // Verify default Phone meta strip is hidden (true 1-row composer).
   assert(!getEl('phone-meta-strip').classList.contains('show'), 'phone-meta-strip must be hidden in default state');
 
-  // Verify 2-zone Flow DAG separates done (left) and queued (right).
-  assert(getEl('dag-done-row').innerHTML.includes('Plan'), 'done node in left zone');
-  assert(!getEl('dag-done-row').innerHTML.includes('Build'), 'pending node excluded from left zone');
-  assert(getEl('dag-active-waves').innerHTML.includes('Build'), 'pending node in right zone');
+  // Verify default flow-session hiding: s-flow-worker hidden in desktop & phone sidebars while s-origin stays visible.
+  assert.strictEqual(ctx.window.AceLab.state.hideFlowSessions, true, 'hideFlowSessions defaults to true');
+  assert(!getEl('sidebar-sections').innerHTML.includes('Flow Worker Node n1'), 's-flow-worker hidden from desktop sidebar by default');
+  assert(getEl('sidebar-sections').innerHTML.includes('Flow Origin Chat'), 's-origin (source=web with active_flow_run_id) stays visible in desktop sidebar');
+  assert(!getEl('phone-sessions-host').innerHTML.includes('Flow Worker Node n1'), 's-flow-worker hidden from phone sidebar by default');
+  assert(getEl('phone-sessions-host').innerHTML.includes('Flow Origin Chat'), 's-origin stays visible in phone sidebar');
+  assert(getEl('toggle-flow-sessions-btn').innerHTML.includes('Flow +1'), 'desktop flow toggle shows hidden flow worker count');
+
+  // Verify unified 2D Flow DAG renders all 3 flows simultaneously with SVG arrows and inter-flow tags.
+  const initialDagHTML = getEl('dag-canvas').innerHTML;
+  assert(initialDagHTML.includes('id="flow-cluster-f-1"') && initialDagHTML.includes('id="flow-cluster-f-2"') && initialDagHTML.includes('id="flow-cluster-f-3"'), 'all 3 flows rendered simultaneously on #dag-canvas');
+  assert(initialDagHTML.includes('<marker') && initialDagHTML.includes('flow-edge-intra') && initialDagHTML.includes('flow-edge-inter'), 'SVG markers, intra-flow edges, and inter-flow edges rendered');
+  assert(initialDagHTML.includes('#1 → #2') && initialDagHTML.includes('#2 → #3'), 'inter-flow sequence pill labels #1 -> #2 and #2 -> #3 rendered');
+  assert(initialDagHTML.includes('Plan') && initialDagHTML.includes('Build') && initialDagHTML.includes('Deploy'), 'linear chain nodes rendered');
+  assert(initialDagHTML.includes('Split') && initialDagHTML.includes('Branch A') && initialDagHTML.includes('Merge'), 'branching DAG nodes rendered');
 
   const clickHandlers = listeners.click || [];
   const inputHandlers = listeners.input || [];
@@ -1038,8 +1121,9 @@ async function flush(ticks = 12) {
   getEl('palette-search').value = 'Memo';
   inputHandlers.forEach(fn => fn({ target: { id: 'palette-search', value: 'Memo', dataset: {} } }));
   await flush(10);
-  assert(calls.some(c => c.kind === 'fetch' && c.url.includes('/api/v1/sessions?') && c.url.includes('include_archive=true') && c.url.includes('q=Memo')), 'palette queries /api/v1/sessions with include_archive=true and q=Memo');
+  assert(calls.some(c => c.kind === 'fetch' && c.url.includes('/api/v1/sessions?') && c.url.includes('include_archive=true') && c.url.includes('exclude_flow=true') && c.url.includes('q=Memo')), 'palette queries /api/v1/sessions with include_archive=true, exclude_flow=true, and q=Memo');
   assert(getEl('palette-sessions').innerHTML.includes('Archived Memo'), 'palette populated with archived session');
+  assert(!getEl('palette-sessions').innerHTML.includes('Flow Worker Node n1'), 's-flow-worker hidden in Ctrl+K palette while hideFlowSessions=true');
   clickAction({ action: 'close-modal' });
 
   // Delete s-gn while includeArchive=true and verify loadBootstrap refreshes searchResults.
@@ -1099,39 +1183,164 @@ async function flush(ticks = 12) {
   assert.deepStrictEqual(attCreateBody.attachment_hashes, ['a'.repeat(64)], 'atomic draft POST includes attachment_hashes');
   assert.strictEqual(ctx.window.AceLab.state.attachments.length, 0, 'attachments cleared after atomic draft create');
 
-  // [P1-4] switchView('flow') calls /api/v1/flows, reaching cancelled/completed runs + infra_error/canceled/skipped states.
+  // [P1-4] switchView('flow') calls /api/v1/flows?include_graph=true, showing all flows simultaneously + 2D geometric oracle.
   clickView('flow');
   await flush(10);
-  assert(calls.some(c => c.kind === 'fetch' && c.url === '/api/v1/flows'), 'switchView(flow) refreshes full flow list');
+  assert(calls.some(c => c.kind === 'fetch' && c.url === '/api/v1/flows?include_graph=true'), 'switchView(flow) refreshes full flow list with include_graph=true');
   assert(getEl('node-inspector').hidden === true, 'node inspector collapsed by default');
   clickAction({ action: 'open-flow-run-menu' });
-  assert(!getEl('popover-host').hidden && getEl('popover-host').innerHTML.includes('Cancelled Run'), 'cancelled flow run reachable in borderless flow run dropdown');
+  assert(!getEl('popover-host').hidden && getEl('popover-host').innerHTML.includes('All flows (3)') && getEl('popover-host').innerHTML.includes('Cancelled Run'), 'flow run dropdown lists All flows (3) and Cancelled Run');
 
+  // Focus f-2 via select-flow-run -> focuses f-2 WITHOUT hiding sibling flows f-1 and f-3.
   clickAction({ action: 'select-flow-run', fid: 'f-2' });
   await flush(10);
-  const wavesHTML = getEl('dag-active-waves').innerHTML;
-  assert(wavesHTML.includes('dag-node failed') && wavesHTML.includes('INFRA ERROR'), 'infra_error node styled as failed with INFRA ERROR label');
-  assert(wavesHTML.includes('dag-node resolved') && wavesHTML.includes('CANCELED'), 'canceled node styled as resolved with CANCELED label');
+  const dagHTML = getEl('dag-canvas').innerHTML;
+  assert(dagHTML.includes('flow-cluster focused" id="flow-cluster-f-2"'), 'select-flow-run focuses f-2 cluster');
+  assert(dagHTML.includes('id="flow-cluster-f-1"') && dagHTML.includes('id="flow-cluster-f-3"'), 'focusing f-2 keeps sibling flows f-1 and f-3 visible');
+  assert(dagHTML.includes('dag-node failed') && dagHTML.includes('INFRA ERROR'), 'infra_error node styled as failed with INFRA ERROR label');
+  assert(dagHTML.includes('dag-node resolved') && dagHTML.includes('CANCELED'), 'canceled node styled as resolved with CANCELED label');
   assert(getEl('rail-flow-dot').className.includes('red') && !getEl('rail-flow-dot').hidden, 'unresolved infra_error highlights rail-flow-dot red');
 
-  // Inspect infra_error node -> inspector opens with .close-btn & Retry, Ack, Skip present.
-  clickAction({ action: 'inspect-node', nodeId: 'n-infra' });
+  // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...)
+  const geoLayout = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: false, viewportWidth: 1280 });
+  assert.strictEqual(geoLayout.clusters.length, 3, '3 flow clusters laid out');
+  const f1Cluster = geoLayout.clusters.find(c => c.id === 'f-1');
+  const f1Xs = new Set(f1Cluster.nodes.map(n => Math.round(n.x)));
+  const f1Ys = new Set(f1Cluster.nodes.map(n => Math.round(n.y)));
+  assert(f1Xs.size >= 2 && f1Ys.size >= 2, '4-node linear chain must be 2D non-collinear (distinct x >= 2 && distinct y >= 2)');
+  const clusterXs = new Set(geoLayout.clusters.map(c => Math.round(c.x)));
+  const clusterYs = new Set(geoLayout.clusters.map(c => Math.round(c.y)));
+  assert(clusterXs.size >= 2 && clusterYs.size >= 2, '3 flows must be laid out in 2D (distinct cluster x >= 2 && distinct cluster y >= 2)');
+
+  const boxesOverlap = (a, b) => a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
+  for (let i = 0; i < geoLayout.clusters.length; i++) {
+    for (let j = i + 1; j < geoLayout.clusters.length; j++) {
+      assert(!boxesOverlap(geoLayout.clusters[i], geoLayout.clusters[j]), 'zero overlapping cluster boxes');
+    }
+  }
+  for (let i = 0; i < geoLayout.nodes.length; i++) {
+    for (let j = i + 1; j < geoLayout.nodes.length; j++) {
+      assert(!boxesOverlap(geoLayout.nodes[i], geoLayout.nodes[j]), 'zero overlapping node boxes');
+    }
+  }
+
+  // Verify skip-edge b1 -> b3 in flowF3 routes strictly outside intermediate node boxes b2a and b2b.
+  const skipEdge = geoLayout.intraEdges.find(e => e.runId === 'f-3' && e.from === 'b1' && e.to === 'b3');
+  assert(skipEdge && Array.isArray(skipEdge.points) && skipEdge.points.length >= 4, 'skip-edge b1->b3 routed via orthogonal gutter');
+  const b2aBox = geoLayout.nodesByKey['f-3:b2a'];
+  const b2bBox = geoLayout.nodesByKey['f-3:b2b'];
+  const segIntersectsBox = (ax, ay, bx, by, box) => {
+    let t0 = 0, t1 = 1;
+    const dx = bx - ax, dy = by - ay;
+    const checks = [[-dx, ax - box.x], [dx, box.right - ax], [-dy, ay - box.y], [dy, box.bottom - ay]];
+    for (const [p, q] of checks) {
+      if (p === 0) { if (q < 0) return false; }
+      else {
+        const r = q / p;
+        if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else { if (r < t0) return false; if (r < t1) t1 = r; }
+      }
+    }
+    return t0 <= t1;
+  };
+  for (let i = 0; i < skipEdge.points.length - 1; i++) {
+    const a = skipEdge.points[i], b = skipEdge.points[i + 1];
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, b2aBox), 'skip-edge b1->b3 must route outside intermediate node b2a');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, b2bBox), 'skip-edge b1->b3 must route outside intermediate node b2b');
+  }
+
+  // Verify 2-node linear chain diagonal step, 2-flow stagger, >3-node wave split, and same-column skip-edge side-gutter.
+  const twoFlowLayout = ctx.window.AceLab.computeUnifiedFlowLayout([
+    { id: 'lin2', title: 'Two Step', nodes: [{ id: 'a', wave_index: 1, title: 'A', status: 'done' }, { id: 'b', wave_index: 2, title: 'B', status: 'pending' }], edges: [{ from: 'a', to: 'b' }] },
+    { id: 'colskip', title: 'Wave Split & Col Skip', nodes: [
+      { id: 'w1', wave_index: 1, title: 'W1', status: 'done' },
+      { id: 'w2', wave_index: 1, title: 'W2', status: 'done' },
+      { id: 'w3', wave_index: 1, title: 'W3', status: 'running' },
+      { id: 'w4', wave_index: 1, title: 'W4', status: 'pending' }
+    ], edges: [{ from: 'w1', to: 'w3' }] }
+  ], { compact: false, viewportWidth: 1280 });
+  assert.strictEqual(new Set(twoFlowLayout.clusters.map(c => Math.round(c.x))).size, 2, '2 flows have distinct cluster X');
+  assert.strictEqual(new Set(twoFlowLayout.clusters.map(c => Math.round(c.y))).size, 2, '2 flows have distinct cluster Y via row-0 stagger');
+  const lin2Cluster = twoFlowLayout.clusters.find(c => c.id === 'lin2');
+  assert.strictEqual(new Set(lin2Cluster.nodes.map(n => Math.round(n.x))).size, 2, '2-node linear chain has 2 distinct X');
+  assert.strictEqual(new Set(lin2Cluster.nodes.map(n => Math.round(n.y))).size, 2, '2-node linear chain has 2 distinct Y via diagonal step');
+  const colSkipCluster = twoFlowLayout.clusters.find(c => c.id === 'colskip');
+  assert.strictEqual(new Set(colSkipCluster.nodes.map(n => Math.round(n.x))).size, 2, 'wave with 4 nodes splits into 2 sub-columns (MAX_NODES_PER_COL=3)');
+  const colSkipEdge = twoFlowLayout.intraEdges.find(e => e.runId === 'colskip' && e.from === 'w1' && e.to === 'w3');
+  const w2Box = twoFlowLayout.nodesByKey['colskip:w2'];
+  assert(colSkipEdge && colSkipEdge.kind === 'ortho-side', 'same-column skip-edge uses side-gutter routing');
+  for (let i = 0; i < colSkipEdge.points.length - 1; i++) {
+    const a = colSkipEdge.points[i], b = colSkipEdge.points[i + 1];
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, w2Box), 'same-column skip-edge w1->w3 must route outside middle node w2');
+  }
+
+  // Inspect nodes across DIFFERENT flows (f-2 and f-1) and right-click context menus across flows.
+  clickAction({ action: 'inspect-node', runId: 'f-2', nodeId: 'n-infra' });
   assert(!getEl('node-inspector').hidden, 'inspect-node reveals collapsible node inspector');
   const infraInsp = getEl('node-inspector').innerHTML;
+  assert(infraInsp.includes('FLOW #2 · Cancelled Run'), 'inspector shows flow sequence subtitle for f-2');
   assert(infraInsp.includes('class="close-btn"') && infraInsp.includes('Retry') && infraInsp.includes('Ack') && infraInsp.includes('Skip'), 'infra_error inspector offers close-btn and Retry/Ack/Skip');
 
-  // Inspect canceled node -> Skip / Cancel omitted.
-  clickAction({ action: 'inspect-node', nodeId: 'n-cancel' });
+  // Inspect canceled node in f-2 -> Skip / Cancel omitted.
+  clickAction({ action: 'inspect-node', runId: 'f-2', nodeId: 'n-cancel' });
   assert(!getEl('node-inspector').innerHTML.includes('Skip / Cancel'), 'canceled node omits Skip / Cancel');
 
-  // Inspect skipped (unresolved) node -> Skip / Cancel omitted, Ack offered.
-  clickAction({ action: 'inspect-node', nodeId: 'n-skip' });
+  // Inspect skipped (unresolved) node in f-2 -> Skip / Cancel omitted, Ack offered.
+  clickAction({ action: 'inspect-node', runId: 'f-2', nodeId: 'n-skip' });
   const skipInsp = getEl('node-inspector').innerHTML;
   assert(!skipInsp.includes('Skip / Cancel') && skipInsp.includes('Ack'), 'unresolved skipped node omits Skip / Cancel and offers Ack');
 
-  // Close node inspector cleanly via close-btn action.
+  // Right-click a node in a DIFFERENT flow (f-1:n1) -> resolves cleanly via runId and offers Open agent chat.
+  const flowCtxHandlers = listeners.contextmenu || [];
+  flowCtxHandlers.forEach(fn => fn({
+    clientX: 160, clientY: 180, preventDefault() {},
+    target: { closest: (sel) => sel === '[data-ctx]' ? { dataset: { ctx: 'flow-node', runId: 'f-1', nodeId: 'n1' } } : null }
+  }));
+  assert(!getEl('popover-host').hidden && getEl('popover-host').innerHTML.includes('Open agent chat') && getEl('popover-host').innerHTML.includes('s-flow-worker'), 'right-click on f-1:n1 opens node context menu with Open agent chat');
+
+  // Inspect f-1:n1 and open hidden flow worker session via Inspector flow-open-session; verify it survives loadBootstrap(true).
+  clickAction({ action: 'inspect-node', runId: 'f-1', nodeId: 'n1' });
+  assert(getEl('node-inspector').innerHTML.includes('FLOW #1 · Linear Pipeline') && getEl('node-inspector').innerHTML.includes('s-flow-worker'), 'inspecting f-1:n1 shows FLOW #1 subtitle and Open Chat button');
+  clickAction({ action: 'flow-open-session', sid: 's-flow-worker' });
+  await flush(10);
+  assert.strictEqual(ctx.window.AceLab.state.currentSessionId, 's-flow-worker', 'Inspector Open Chat opens hidden flow worker session');
+  await ctx.window.AceLab.loadBootstrap(true);
+  await flush(8);
+  assert.strictEqual(ctx.window.AceLab.state.currentSessionId, 's-flow-worker', 'explicitly opened flow worker session survives loadBootstrap(true)');
+
+  // Verify auto-selection NEVER picks a hidden flow worker session when needs_attention is empty and active_now starts with s-flow-worker.
+  bootstrapOverride = (b) => ({
+    ...b,
+    sessions: { needs_attention: [], active_now: [sessionFlowWorker], recent: [sessionOrigin] }
+  });
+  await ctx.window.AceLab.loadBootstrap(false);
+  await flush(10);
+  assert.strictEqual(ctx.window.AceLab.state.currentSessionId, 's-origin', 'auto-select skips hidden flow worker session and picks visible s-origin');
+  bootstrapOverride = null;
+  await ctx.window.AceLab.loadBootstrap(false);
+  await flush(10);
+
+  // Verify sidebar flow-session toggle persists to localStorage, reveals s-flow-worker with "flow · " subtext, and hides it again.
+  clickAction({ action: 'toggle-flow-sessions' });
+  await flush(6);
+  assert.strictEqual(ctx.window.AceLab.state.hideFlowSessions, false, 'toggle-flow-sessions sets hideFlowSessions=false');
+  assert.strictEqual(storageMap.get('ace_lab_hide_flow_sessions_v1'), '0', 'toggle persists 0 to localStorage');
+  assert(getEl('sidebar-sections').innerHTML.includes('Flow Worker Node n1') && getEl('sidebar-sections').innerHTML.includes('flow · running'), 'revealed flow worker shows in sidebar with "flow · " subtext');
+  assert(getEl('phone-sessions-host').innerHTML.includes('Flow Worker Node n1'), 'revealed flow worker shows in phone sidebar');
+  clickAction({ action: 'toggle-flow-sessions' });
+  await flush(6);
+  assert.strictEqual(ctx.window.AceLab.state.hideFlowSessions, true, 'toggling back sets hideFlowSessions=true');
+  assert.strictEqual(storageMap.get('ace_lab_hide_flow_sessions_v1'), '1', 'toggling back persists 1 to localStorage');
+  assert(!getEl('sidebar-sections').innerHTML.includes('Flow Worker Node n1'), 'flow worker hidden again after toggling back');
+
+  // Verify select-flow-run ALL clears focusedRunId and close-inspector hides inspector.
+  clickView('flow');
+  await flush(8);
+  clickAction({ action: 'select-flow-run', fid: 'ALL' });
+  assert.strictEqual(ctx.window.AceLab.state.focusedRunId, null, 'select-flow-run ALL clears focusedRunId');
   clickAction({ action: 'close-inspector' });
   assert(getEl('node-inspector').hidden === true, 'close-inspector hides node inspector');
+  assert.strictEqual(ctx.window.AceLab.state.selectedRunId, null, 'close-inspector clears selectedRunId');
 
   // Verify GFM Markdown rendering (including streaming unclosed fence), XSS escaping, javascript: blocking, and file:// link conversion.
   const bt = String.fromCharCode(96);
@@ -1654,6 +1863,9 @@ const ctx = {
     if (url === '/api/v1/flows/f-1') {
       return makeResp(200, { id: 'f-1', title: 'Build Flow', current_wave: 1, total_waves: 2, status: 'cancelled', nodes: [] });
     }
+    if (url === '/api/v1/flows?include_graph=true') {
+      return makeResp(200, { flows: [{ id: 'f-1', title: 'Build Flow', current_wave: 1, total_waves: 2, status: 'cancelled', nodes: [], edges: [] }] });
+    }
     if (url === '/api/v1/flows') {
       return makeResp(200, { flows: [{ id: 'f-1', title: 'Build Flow', current_wave: 1, total_waves: 2, status: 'cancelled' }] });
     }
@@ -1749,7 +1961,7 @@ async function flush(ticks = 12) {
   await flush(10);
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/flows/f-1/cancel'), 'flow-inline-cancel uses POST /api/v1/flows/{id}/cancel');
   assert(!calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/flows/f-1'), 'flow-inline-cancel must NOT send DELETE');
-  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/flows'), 'flow-inline-cancel refreshes flow list');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/flows?include_graph=true'), 'flow-inline-cancel refreshes flow list with include_graph=true');
 
   clickAction({ action: 'flow-inline-retry', runId: 'f-1', nodeId: 'n1' });
   await flush(10);
