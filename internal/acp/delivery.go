@@ -6,43 +6,60 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/oklog/ulid/v2"
 )
 
-// Steer delivers text via the active EngineDriver when the session is actively running with
-// a non-empty provider session ID and the driver accepts mid-turn steering; otherwise falls
-// back to inserting mode='queue' into prompt_queue.
+// Steer delivers text via the active EngineDriver when the session is actively accepting
+// mid-turn steers with a non-empty provider session ID and the driver accepts mid-turn
+// steering; otherwise falls back to inserting mode='queue' into prompt_queue.
 func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (DeliveryResult, error) {
 	ms, err := m.getSession(sessionID)
 	if err != nil {
 		return DeliveryResult{}, err
 	}
-	ms.mu.Lock()
-	running := ms.running
-	acpSID := ms.acpSessionID
-	drv := ms.driver
-	if acpSID == "" && drv != nil {
-		if sd, ok := drv.(*acpStdioDriver); ok && sd.worker != nil {
-			acpSID = sd.worker.ACPSessionID()
-		}
-	}
-	ms.mu.Unlock()
 
-	if running && acpSID != "" && drv != nil {
+	ms.steerMu.Lock()
+	accepting := ms.acceptingSteer
+	turnSeq := ms.turnSeq
+	var drv EngineDriver
+	var acpSID string
+	if accepting {
+		ms.mu.Lock()
+		acpSID = ms.acpSessionID
+		drv = ms.driver
+		if acpSID == "" && drv != nil {
+			if sd, ok := drv.(*acpStdioDriver); ok && sd.worker != nil {
+				acpSID = sd.worker.ACPSessionID()
+			}
+		}
+		ms.mu.Unlock()
+	}
+
+	if accepting && drv != nil && acpSID != "" {
 		delivered, serr := drv.Steer(ctx, acpSID, text)
 		if serr != nil {
+			ms.steerMu.Unlock()
 			return DeliveryResult{}, serr
 		}
 		if delivered {
-			if _, isStdio := drv.(*acpStdioDriver); !isStdio {
+			_, isStdio := drv.(*acpStdioDriver)
+			if !isStdio {
+				if trimmed := strings.TrimSpace(text); trimmed != "" {
+					ms.attemptSteers = append(ms.attemptSteers, trimmed)
+				}
+			}
+			ms.steerMu.Unlock()
+			if !isStdio {
 				m.RecordMidTurnSteer(sessionID, text)
 			}
-			return DeliveryResult{Mode: "steer"}, nil
+			return DeliveryResult{Mode: "steer", TurnSeq: turnSeq}, nil
 		}
 	}
+	ms.steerMu.Unlock()
 
 	qid := ulid.Make().String()
 	if m.store != nil {
@@ -57,6 +74,27 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 		}
 	}
 	return DeliveryResult{Mode: "queue", QueueID: qid}, nil
+}
+
+// RecordSteerDrained records mid-turn steer texts drained via IPC hooks into the active
+// attempt's steer history so retryable turn failures preserve them across attempts.
+func (m *WorkerManager) RecordSteerDrained(sessionID string, texts ...string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" || len(texts) == 0 {
+		return
+	}
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	m.mu.Unlock()
+	if !ok || ms == nil {
+		return
+	}
+	ms.steerMu.Lock()
+	for _, raw := range texts {
+		if t := strings.TrimSpace(raw); t != "" {
+			ms.attemptSteers = append(ms.attemptSteers, t)
+		}
+	}
+	ms.steerMu.Unlock()
 }
 
 // QueuedPrompt represents one prompt item popped from prompt_queue with its attachment hashes.
@@ -138,6 +176,9 @@ func (m *WorkerManager) RecordTurnError(sessionID, rawErr string, pathsToStrip .
 // CancelSession if shared with another session, or closing the driver when the last owner
 // detaches), and cleans up per-session runtime artifacts.
 func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	ms, ok := m.sessions[sessionID]
 	if !ok {
@@ -157,10 +198,14 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 
 	shouldClose := false
 	if drv != nil {
-		refs, anyRunning := m.driverRefsLocked(drv)
+		refs, anyRunning := m.syncDriverRefsLocked(drv)
 		shouldClose = refs == 0 && !anyRunning
 	}
 	m.mu.Unlock()
+
+	ms.steerMu.Lock()
+	ms.acceptingSteer = false
+	ms.steerMu.Unlock()
 
 	if cancel != nil {
 		cancel()
@@ -173,11 +218,58 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 			cancelErr = serr
 		}
 	}
+	var waitErr error
 	if doneCh != nil {
-		<-doneCh
+		select {
+		case <-doneCh:
+		default:
+			select {
+			case <-doneCh:
+			case <-ctx.Done():
+				waitErr = ctx.Err()
+			}
+		}
 	}
+	ms.steerMu.Lock()
 	cleanupErr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
-	return errors.Join(cancelErr, cleanupErr)
+	ms.steerMu.Unlock()
+	return errors.Join(cancelErr, waitErr, cleanupErr)
+}
+
+// DeleteSession stops any active turn/driver for sessionID and removes sessionID from
+// WorkerManager's session map unless the session was concurrently re-registered or is
+// still running.
+func (m *WorkerManager) DeleteSession(ctx context.Context, sessionID string) error {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	if !ok || ms == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	ms.mu.Lock()
+	gen := ms.regGen
+	ms.mu.Unlock()
+	m.mu.Unlock()
+
+	stopErr := m.StopSession(ctx, sessionID)
+	if errors.Is(stopErr, ErrSessionNotFound) {
+		stopErr = nil
+	}
+
+	m.mu.Lock()
+	if cur, exists := m.sessions[sessionID]; exists && cur == ms {
+		cur.mu.Lock()
+		canDelete := cur.regGen == gen && !cur.running && cur.driver == nil
+		cur.mu.Unlock()
+		if canDelete {
+			delete(m.sessions, sessionID)
+		}
+	}
+	m.mu.Unlock()
+	return stopErr
 }
 
 // StopAll closes all unique warm drivers in parallel and removes runtime dirs
@@ -192,16 +284,21 @@ func (m *WorkerManager) Shutdown(ctx context.Context) {
 }
 
 func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	m.mu.Lock()
 	if markShutdown {
 		m.shuttingDown = true
 	}
 	seen := make(map[EngineDriver]struct{})
 	var drivers []EngineDriver
+	var sessions []*managedSession
 	var cancels []context.CancelFunc
 	var dones []chan struct{}
 	var detached []detachedSession
 	for _, ms := range m.sessions {
+		sessions = append(sessions, ms)
 		ms.mu.Lock()
 		m.clearReviewerPinLocked(ms)
 		if ms.turnCancel != nil {
@@ -210,10 +307,13 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 		if ms.turnDone != nil {
 			dones = append(dones, ms.turnDone)
 		}
-		if ms.driver != nil {
-			if _, exists := seen[ms.driver]; !exists {
-				seen[ms.driver] = struct{}{}
-				drivers = append(drivers, ms.driver)
+		if ms.driver != nil || ms.acpSessionID != "" {
+			if ms.driver != nil {
+				if _, exists := seen[ms.driver]; !exists {
+					seen[ms.driver] = struct{}{}
+					drivers = append(drivers, ms.driver)
+				}
+				delete(m.driverRefs, ms.driver)
 			}
 			detached = append(detached, detachedSession{
 				runtimeDir:   ms.cfg.RuntimeDir,
@@ -228,6 +328,11 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 	}
 	m.mu.Unlock()
 
+	for _, ms := range sessions {
+		ms.steerMu.Lock()
+		ms.acceptingSteer = false
+		ms.steerMu.Unlock()
+	}
 	for _, c := range cancels {
 		c()
 	}
@@ -241,7 +346,17 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 	}
 	wg.Wait()
 	for _, d := range dones {
-		<-d
+		select {
+		case <-d:
+		default:
+			select {
+			case <-d:
+			case <-ctx.Done():
+			}
+		}
+		if ctx.Err() != nil {
+			break
+		}
 	}
 	m.cleanupDetached(ctx, detached)
 }
@@ -283,7 +398,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 		} else {
 			m.driverPins[pd] = n
 		}
-		refs, anyRunning := m.driverRefsLocked(pd)
+		refs, anyRunning := m.syncDriverRefsLocked(pd)
 		if refs == 0 && !anyRunning {
 			closeDrv = true
 		}
@@ -352,7 +467,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 		existingChild.acpSessionID = ""
 		existingChild.mu.Unlock()
 		if prevDrv != nil && prevDrv != pd {
-			refs, anyRunning := m.driverRefsLocked(prevDrv)
+			refs, anyRunning := m.syncDriverRefsLocked(prevDrv)
 			if refs == 0 && !anyRunning {
 				closePrev = true
 			}
@@ -364,6 +479,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	childMS.acpSessionID = forkedSID
 	childMS.frozenPrefixSHA256 = parentFrozen
 	childMS.mu.Unlock()
+	m.syncDriverRefsLocked(pd)
 	m.mu.Unlock()
 	if closePrev && prevDrv != nil {
 		prevDrv.Close()
@@ -382,6 +498,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 				childMS.frozenPrefixSHA256 = ""
 			}
 			childMS.mu.Unlock()
+			m.syncDriverRefsLocked(pd)
 			m.mu.Unlock()
 			if serr := pd.CancelSession(forkedSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
 				return "", errors.Join(fmt.Errorf("acp: persist forked session acp ref: %w", uerr), serr)
