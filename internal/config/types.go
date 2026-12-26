@@ -524,11 +524,17 @@ func roleBindingToCatalogEntry(rb RoleBinding) ModelCatalogEntry {
 		v := true
 		visionPtr = &v
 	}
+	var efforts []string
+	eff := strings.TrimSpace(rb.DefaultEffort)
+	if eff != "" {
+		efforts = []string{eff}
+	}
 	return ModelCatalogEntry{
 		Model:           rb.Model,
 		Engine:          rb.Engine,
 		BehaviorProfile: rb.BehaviorProfile,
-		DefaultEffort:   rb.DefaultEffort,
+		Efforts:         efforts,
+		DefaultEffort:   eff,
 		Vision:          visionPtr,
 	}
 }
@@ -597,8 +603,13 @@ func (b *Bundle) ResolvedModelCatalog() []ModelCatalogEntry {
 	var readOnlyDeferred []RoleBinding
 
 	propagate := func(idx int, rb RoleBinding) {
-		if out[idx].DefaultEffort == "" && rb.DefaultEffort != "" {
-			out[idx].DefaultEffort = rb.DefaultEffort
+		if eff := strings.TrimSpace(rb.DefaultEffort); eff != "" {
+			if out[idx].DefaultEffort == "" {
+				out[idx].DefaultEffort = eff
+			}
+			if !slices.Contains(out[idx].Efforts, eff) {
+				out[idx].Efforts = append(out[idx].Efforts, eff)
+			}
 		}
 		if (out[idx].Vision == nil || !*out[idx].Vision) && rb.Vision {
 			v := true

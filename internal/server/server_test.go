@@ -6314,3 +6314,195 @@ func TestSettingsBootstrapAndSessionCreationDefaults(t *testing.T) {
 			explicit.EngineID, explicit.ModelID, explicit.Effort)
 	}
 }
+
+func TestSettingsSynthesizedCatalogEffortsAndReadOnlyFilter(t *testing.T) {
+	roProf := config.ModelBehaviorProfile{ProfileID: "ro-prof"}
+	roProf.EditStrategy.Mode = "read_only"
+	roProf.EditStrategy.MaxSingleEditLines = 50
+	roProf.EditStrategy.BlockShellFileMutation = true
+	roProf.ToolPreset.Preset = "minimal"
+	roProf.ToolPreset.ToolOutputMaxLines = 80
+	roProf.ContextPolicy.PruneAfterTurns = 2
+	roProf.ContextPolicy.HandoffThresholdPct = 75
+	roProf.ContextPolicy.MaxActiveSkills = 2
+	roProf.WorkflowPolicy.RequirePlanAboveFiles = 3
+	roProf.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
+	roProf.WorkflowPolicy.ReviewStrictness = "standard"
+
+	env := newTestEnv(t, envConfig{
+		extraProfiles: map[string]config.ModelBehaviorProfile{"ro-prof": roProf},
+	})
+
+	bundle := env.server.bundle
+	bundle.Routing.Models = nil
+	bundle.Routing.Roles = map[config.RoleID]config.RoleBinding{
+		config.RoleImplementer: {Engine: "eng-a", Model: "model-impl", DefaultEffort: "medium", BehaviorProfile: "default-prof"},
+		config.RoleArchitect:   {Engine: "eng-a", Model: "model-arch", DefaultEffort: "high", BehaviorProfile: "default-prof"},
+		config.RoleReviewer:    {Engine: "eng-b", Model: "model-ro", DefaultEffort: "high", BehaviorProfile: "ro-prof", Vision: true},
+		config.RoleFast:        {Engine: "eng-a", Model: "model-arch", DefaultEffort: "low", BehaviorProfile: "default-prof"},
+	}
+	bundle.Routing.OptionalProfiles = map[string]config.RoleBinding{
+		"opt_high": {Engine: "eng-b", Model: "model-opt", DefaultEffort: "high", BehaviorProfile: "default-prof"},
+		"opt_ro":   {Engine: "eng-b", Model: "model-opt-ro", DefaultEffort: "medium", BehaviorProfile: "ro-prof"},
+	}
+
+	srv, err := New(Options{
+		Bundle:      bundle,
+		ConfigDir:   env.configDir,
+		Store:       env.store,
+		Blobs:       env.blobStore,
+		Clock:       env.clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("server.New with synthesized catalog: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := srv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("shutdown server: %v", serr)
+		}
+	})
+
+	doReq := func(method, path, body string) (int, []byte) {
+		t.Helper()
+		var reader io.Reader = http.NoBody
+		if body != "" {
+			reader = strings.NewReader(body)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		if body != "" {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
+
+	// Verify read_only entries exist in the underlying synthesized catalog before settings filtering.
+	rawCat := bundle.ResolvedModelCatalog()
+	sawRawRO := false
+	for _, entry := range rawCat {
+		if entry.Model == "model-ro" {
+			sawRawRO = true
+		}
+	}
+	if !sawRawRO {
+		t.Fatalf("expected ResolvedModelCatalog to retain read_only-only model-ro, got %+v", rawCat)
+	}
+
+	// 1. GET /api/v1/settings must exclude read_only models while retaining writable models with synthesized efforts.
+	status, raw := doReq(http.MethodGet, "/api/v1/settings", "")
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings status=%d want 200 body=%s", status, string(raw))
+	}
+	var getResp settingsResponse
+	if err := json.Unmarshal(raw, &getResp); err != nil {
+		t.Fatalf("decode GET /api/v1/settings: %v", err)
+	}
+
+	modelsByID := make(map[string]modelCatalogItemView, len(getResp.AvailableModels))
+	for _, m := range getResp.AvailableModels {
+		modelsByID[m.ModelID] = m
+	}
+	for _, forbidden := range []string{"model-ro", "model-opt-ro"} {
+		if _, found := modelsByID[forbidden]; found {
+			t.Fatalf("GET /api/v1/settings available_models should exclude read_only model %q: %+v", forbidden, getResp.AvailableModels)
+		}
+	}
+	wantEfforts := map[string]struct {
+		defaultEffort string
+		efforts       []string
+	}{
+		"model-impl": {defaultEffort: "medium", efforts: []string{"medium"}},
+		"model-arch": {defaultEffort: "high", efforts: []string{"high", "low"}},
+		"model-opt":  {defaultEffort: "high", efforts: []string{"high"}},
+	}
+	if len(modelsByID) != len(wantEfforts) {
+		t.Fatalf("available_models len = %d (%+v), want %d", len(modelsByID), getResp.AvailableModels, len(wantEfforts))
+	}
+	for id, want := range wantEfforts {
+		got, ok := modelsByID[id]
+		if !ok {
+			t.Fatalf("available_models missing writable model %q: %+v", id, getResp.AvailableModels)
+		}
+		if got.DefaultEffort != want.defaultEffort || len(got.Efforts) != len(want.efforts) {
+			t.Fatalf("model %q efforts mismatch: got default=%q efforts=%v, want default=%q efforts=%v",
+				id, got.DefaultEffort, got.Efforts, want.defaultEffort, want.efforts)
+		}
+		for i := range want.efforts {
+			if got.Efforts[i] != want.efforts[i] {
+				t.Fatalf("model %q efforts[%d] = %q, want %q (all=%v)", id, i, got.Efforts[i], want.efforts[i], got.Efforts)
+			}
+		}
+	}
+
+	// 2. PATCH /api/v1/settings for feature_models.chat succeeds for synthesized role and optional_profiles
+	// models both with effort omitted and with explicit effort="high" (and propagated effort="low").
+	patchCases := []struct {
+		name       string
+		body       string
+		wantModel  string
+		wantEffort string
+	}{
+		{
+			name:       "role_model_effort_omitted",
+			body:       `{"feature_models":{"chat":{"model":"model-arch"}}}`,
+			wantModel:  "model-arch",
+			wantEffort: "high",
+		},
+		{
+			name:       "role_model_effort_high",
+			body:       `{"feature_models":{"chat":{"model":"model-arch","effort":"high"}}}`,
+			wantModel:  "model-arch",
+			wantEffort: "high",
+		},
+		{
+			name:       "role_model_propagated_effort_low",
+			body:       `{"feature_models":{"chat":{"model":"model-arch","effort":"low"}}}`,
+			wantModel:  "model-arch",
+			wantEffort: "low",
+		},
+		{
+			name:       "optional_profile_model_effort_omitted",
+			body:       `{"feature_models":{"chat":{"model":"model-opt"}}}`,
+			wantModel:  "model-opt",
+			wantEffort: "high",
+		},
+		{
+			name:       "optional_profile_model_effort_high",
+			body:       `{"feature_models":{"chat":{"model":"model-opt","effort":"high"}}}`,
+			wantModel:  "model-opt",
+			wantEffort: "high",
+		},
+	}
+
+	for _, tc := range patchCases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, respRaw := doReq(http.MethodPatch, "/api/v1/settings", tc.body)
+			if st != http.StatusOK {
+				t.Fatalf("PATCH /api/v1/settings status=%d want 200 body=%s", st, string(respRaw))
+			}
+			var patchResp settingsResponse
+			if err := json.Unmarshal(respRaw, &patchResp); err != nil {
+				t.Fatalf("decode PATCH response: %v", err)
+			}
+			chatSlot := findFeatureSlot(t, patchResp.FeatureSlots, config.FeatureSlotChat)
+			if !chatSlot.Overridden || chatSlot.StaleReason != "" {
+				t.Fatalf("chat slot expected overridden=true stale_reason=\"\", got %+v", chatSlot)
+			}
+			if chatSlot.Effective.ModelID != tc.wantModel || chatSlot.Effective.Effort != tc.wantEffort {
+				t.Fatalf("chat slot effective = (%q, %q), want (%q, %q)",
+					chatSlot.Effective.ModelID, chatSlot.Effective.Effort, tc.wantModel, tc.wantEffort)
+			}
+		})
+	}
+
+	// Unsupported effort on a synthesized catalog entry is still rejected with 422 invalid_effort.
+	st, errBody := doReq(http.MethodPatch, "/api/v1/settings", `{"feature_models":{"chat":{"model":"model-opt","effort":"xhigh"}}}`)
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("unsupported synthesized effort status=%d want 422 body=%s", st, string(errBody))
+	}
+	assertAPIErrorEnvelope(t, errBody, "invalid_effort")
+}

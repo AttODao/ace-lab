@@ -773,6 +773,14 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 			StaleReason:  staleReason,
 		})
 	}
+	allModels := s.availableModelViews(&s.bundle)
+	writableModels := make([]modelCatalogItemView, 0, len(allModels))
+	for _, m := range allModels {
+		if prof, ok := s.bundle.Profiles[m.BehaviorProfileID]; ok && prof.EditStrategy.Mode == "read_only" {
+			continue
+		}
+		writableModels = append(writableModels, m)
+	}
 	quotaMode := strings.TrimSpace(s.cfg.Quota.Mode)
 	if quotaMode == "" {
 		quotaMode = "budget_rate"
@@ -783,7 +791,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 		Defaults:         config.DefaultUserSettings(),
 		DefaultChatModel: s.defaultChatModelView(cleanCur),
 		FeatureSlots:     slots,
-		AvailableModels:  s.availableModelViews(&s.bundle),
+		AvailableModels:  writableModels,
 		SystemInfo: settingsSystemInfoView{
 			EnginesCount:        len(s.bundle.Engines.Engines),
 			ProjectsCount:       len(s.cfg.Projects),
