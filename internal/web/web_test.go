@@ -2801,7 +2801,7 @@ async function flush(ticks = 12) {
   // 15. Wave 2b: Ephemeral seq=0 flow_progress WS frame triggers live refresh without mutating seq state; persisted flow_progress renders .event-flow-chip.
   const flowsFetchBefore = calls.filter(c => c.url === '/api/v1/flows?include_graph=true').length;
   const flowDetailBefore = calls.filter(c => c.url === '/api/v1/flows/f-1').length;
-  const sessFetchBefore = calls.filter(c => c.url === '/api/v1/sessions/s-1?after_seq=0').length;
+  const sessFetchBefore = calls.filter(c => c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length;
   const lastSeqBefore = AceLab.state.lastSeq;
   const eventsLenBefore = AceLab.state.events.length;
   assert(AceLab.state.wsSnapshotFloorSeq > 0, 'wsSnapshotFloorSeq > 0 before ephemeral seq=0 check');
@@ -2812,7 +2812,7 @@ async function flush(ticks = 12) {
   await flush(10);
   assert(calls.filter(c => c.url === '/api/v1/flows?include_graph=true').length > flowsFetchBefore, 'ephemeral seq=0 flow_progress triggers refreshFlowList despite wsSnapshotFloorSeq');
   assert(calls.filter(c => c.url === '/api/v1/flows/f-1').length > flowDetailBefore, 'ephemeral seq=0 flow_progress triggers loadFlow(f-1)');
-  assert(calls.filter(c => c.url === '/api/v1/sessions/s-1?after_seq=0').length > sessFetchBefore, 'ephemeral seq=0 flow_progress triggers selectSession for matching currentSessionId');
+  assert(calls.filter(c => c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length > sessFetchBefore, 'ephemeral seq=0 flow_progress triggers session sync for matching currentSessionId');
   assert.strictEqual(AceLab.state.lastSeq, lastSeqBefore, 'ephemeral seq=0 flow_progress keeps state.lastSeq unchanged after async refresh');
   assert.strictEqual(AceLab.state.seenSeqs.has(0), false, 'ephemeral seq=0 flow_progress never adds 0 to state.seenSeqs');
   assert(!AceLab.state.events.some(e => e.seq === 0), 'ephemeral seq=0 flow_progress never persists seq=0 in state.events');
