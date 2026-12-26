@@ -2446,3 +2446,287 @@ func TestCaptureReviewFindingsAsProposalsLinterOptions(t *testing.T) {
 			sawDefaultFail, sawGFPass, sawStaleFail, sawRunnerPass, sawRunnerStaleFail)
 	}
 }
+
+func TestLocalExecutorWaitingExecTransitions(t *testing.T) {
+	type clearedCall struct {
+		sessionID string
+		leaseID   string
+	}
+
+	readSessionState := func(t *testing.T, store *db.Store, sessionID string) (string, *string, int64) {
+		t.Helper()
+		var state string
+		var lease *string
+		var updatedAt int64
+		if err := store.Reader().QueryRowContext(context.Background(),
+			`SELECT attention_state, execution_lease_id, updated_at FROM sessions WHERE id = ?;`,
+			sessionID,
+		).Scan(&state, &lease, &updatedAt); err != nil {
+			t.Fatalf("query session %s: %v", sessionID, err)
+		}
+		return state, lease, updatedAt
+	}
+
+	t.Run("mark_waiting_exec_only_transitions_from_running", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 2, 10, 0, 0, 0, time.UTC))
+		base, store, _, _, _ := setupGateEnv(t, clock)
+		initialTS := clock.Now().Unix()
+
+		seedSession(t, store, "s-running", base, initialTS)
+		seedSession(t, store, "s-idle", base, initialTS)
+		seedSession(t, store, "s-blocked", base, initialTS)
+
+		if _, err := store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'idle' WHERE id = 's-idle';`,
+		); err != nil {
+			t.Fatalf("set s-idle: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'blocked' WHERE id = 's-blocked';`,
+		); err != nil {
+			t.Fatalf("set s-blocked: %v", err)
+		}
+
+		ex := NewLocalExecutor(config.ExecutionConfig{},
+			WithLocalClock(clock),
+			WithLocalStore(store),
+		)
+
+		clock.Advance(30 * time.Second)
+		markTS := clock.Now().Unix()
+
+		ex.markSessionWaitingExec("s-running", "lease-run")
+		ex.markSessionWaitingExec("s-idle", "lease-idle")
+		ex.markSessionWaitingExec("s-blocked", "lease-blocked")
+
+		state, lease, updatedAt := readSessionState(t, store, "s-running")
+		if state != "waiting_exec" || lease == nil || *lease != "lease-run" || updatedAt != markTS {
+			t.Fatalf("s-running after mark: state=%q lease=%v updated_at=%d (want waiting_exec, lease-run, %d)", state, lease, updatedAt, markTS)
+		}
+
+		state, lease, updatedAt = readSessionState(t, store, "s-idle")
+		if state != "idle" || lease != nil || updatedAt != initialTS {
+			t.Fatalf("s-idle must not be overwritten: state=%q lease=%v updated_at=%d (want idle, nil, %d)", state, lease, updatedAt, initialTS)
+		}
+
+		state, lease, updatedAt = readSessionState(t, store, "s-blocked")
+		if state != "blocked" || lease != nil || updatedAt != initialTS {
+			t.Fatalf("s-blocked must not be overwritten: state=%q lease=%v updated_at=%d (want blocked, nil, %d)", state, lease, updatedAt, initialTS)
+		}
+	})
+
+	t.Run("clear_waiting_exec_atomically_transitions_to_idle_and_invokes_callback", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 2, 11, 0, 0, 0, time.UTC))
+		base, store, _, _, _ := setupGateEnv(t, clock)
+		initialTS := clock.Now().Unix()
+
+		seedSession(t, store, "s-wait", base, initialTS)
+		ex := NewLocalExecutor(config.ExecutionConfig{},
+			WithLocalClock(clock),
+			WithLocalStore(store),
+		)
+
+		var (
+			cbMu  sync.Mutex
+			calls []clearedCall
+		)
+		ex.SetOnWaitingExecCleared(func(sessionID, leaseID string) {
+			// Re-entering a lock-taking LocalExecutor method proves the callback runs outside e.mu.
+			ex.SetOnWaitingExecCleared(nil)
+			cbMu.Lock()
+			calls = append(calls, clearedCall{sessionID: sessionID, leaseID: leaseID})
+			cbMu.Unlock()
+		})
+
+		ex.markSessionWaitingExec("s-wait", "lease-wait-1")
+
+		// Mismatched lease ID must not transition state, clear lease, or invoke callback.
+		clock.Advance(10 * time.Second)
+		ex.clearSessionWaitingExec("s-wait", "lease-wrong")
+		state, lease, _ := readSessionState(t, store, "s-wait")
+		if state != "waiting_exec" || lease == nil || *lease != "lease-wait-1" {
+			t.Fatalf("mismatched lease modified session: state=%q lease=%v", state, lease)
+		}
+		cbMu.Lock()
+		if len(calls) != 0 {
+			cbMu.Unlock()
+			t.Fatalf("mismatched lease invoked callback %d times, want 0", len(calls))
+		}
+		cbMu.Unlock()
+
+		// Matching lease ID atomically transitions waiting_exec -> idle and invokes callback once.
+		clock.Advance(20 * time.Second)
+		clearTS := clock.Now().Unix()
+		ex.clearSessionWaitingExec("s-wait", "lease-wait-1")
+
+		state, lease, updatedAt := readSessionState(t, store, "s-wait")
+		if state != "idle" || lease != nil || updatedAt != clearTS {
+			t.Fatalf("s-wait after clear: state=%q lease=%v updated_at=%d (want idle, nil, %d)", state, lease, updatedAt, clearTS)
+		}
+		cbMu.Lock()
+		defer cbMu.Unlock()
+		if len(calls) != 1 || calls[0].sessionID != "s-wait" || calls[0].leaseID != "lease-wait-1" {
+			t.Fatalf("callback calls = %+v, want [{s-wait lease-wait-1}]", calls)
+		}
+	})
+
+	t.Run("clear_waiting_exec_preserves_blocked_and_running_without_callback", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 2, 12, 0, 0, 0, time.UTC))
+		base, store, _, _, _ := setupGateEnv(t, clock)
+		initialTS := clock.Now().Unix()
+
+		seedSession(t, store, "s-blocked", base, initialTS)
+		seedSession(t, store, "s-running", base, initialTS)
+
+		if _, err := store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'blocked', execution_lease_id = 'lease-blocked' WHERE id = 's-blocked';`,
+		); err != nil {
+			t.Fatalf("seed s-blocked lease: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'running', execution_lease_id = 'lease-running' WHERE id = 's-running';`,
+		); err != nil {
+			t.Fatalf("seed s-running lease: %v", err)
+		}
+
+		ex := NewLocalExecutor(config.ExecutionConfig{},
+			WithLocalClock(clock),
+			WithLocalStore(store),
+		)
+
+		var callbackCount atomic.Int32
+		ex.SetOnWaitingExecCleared(func(_, _ string) {
+			callbackCount.Add(1)
+		})
+
+		clock.Advance(15 * time.Second)
+		ex.clearSessionWaitingExec("s-blocked", "lease-blocked")
+		ex.clearSessionWaitingExec("s-running", "lease-running")
+
+		state, lease, _ := readSessionState(t, store, "s-blocked")
+		if state != "blocked" || lease != nil {
+			t.Fatalf("s-blocked after clear: state=%q lease=%v (want blocked, nil)", state, lease)
+		}
+
+		state, lease, _ = readSessionState(t, store, "s-running")
+		if state != "running" || lease != nil {
+			t.Fatalf("s-running after clear: state=%q lease=%v (want running, nil)", state, lease)
+		}
+
+		if got := callbackCount.Load(); got != 0 {
+			t.Fatalf("OnWaitingExecCleared invoked %d times for non-waiting_exec states, want 0", got)
+		}
+	})
+
+	t.Run("submit_or_run_detach_respects_stop_and_clears_waiting_exec", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 2, 13, 0, 0, 0, time.UTC))
+		base, store, _, bus, _ := setupGateEnv(t, clock)
+		initialTS := clock.Now().Unix()
+
+		seedSession(t, store, "s-normal", base, initialTS)
+		seedSession(t, store, "s-stopped", base, initialTS)
+
+		syncArmedCh := make(chan string, 4)
+		completedCh := make(chan ExecOutcome, 4)
+		clearedCh := make(chan clearedCall, 4)
+
+		ex := NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  2,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 60,
+			SyncExecTimeoutS:  30,
+			ActivityTimeoutS:  600,
+		},
+			WithLocalClock(clock),
+			WithLocalStore(store),
+			WithLocalEventBus(bus),
+			WithLocalHooks(ExecutorHooks{
+				OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+				OnCompleted:      func(_ string, out ExecOutcome) { completedCh <- out },
+			}),
+		)
+		ex.SetOnWaitingExecCleared(func(sessionID, leaseID string) {
+			clearedCh <- clearedCall{sessionID: sessionID, leaseID: leaseID}
+		})
+
+		// 1. Normal detached job transitions running -> waiting_exec -> idle and fires callback.
+		fifo1 := filepath.Join(base, "normal.fifo")
+		makeFIFO(t, fifo1)
+		out1Ch := make(chan ExecOutcome, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(context.Background(), ExecRequest{
+				JobID: "job-normal", SessionID: "s-normal", Cmd: "cat " + fifo1, LockClass: "heavy",
+			})
+			if err != nil {
+				t.Errorf("job-normal err: %v", err)
+			}
+			out1Ch <- out
+		}()
+		if got := <-syncArmedCh; got != "job-normal" {
+			t.Fatalf("syncArmed = %q, want job-normal", got)
+		}
+		clock.Advance(30 * time.Second)
+		if out := <-out1Ch; out.Status != ExecStatusDetachedRunning {
+			t.Fatalf("job-normal status = %s, want detached_running", out.Status)
+		}
+		state, lease, _ := readSessionState(t, store, "s-normal")
+		if state != "waiting_exec" || lease == nil || *lease != "job-normal" {
+			t.Fatalf("s-normal detached state=%q lease=%v, want waiting_exec/job-normal", state, lease)
+		}
+		releaseFIFO(t, fifo1)
+		if out := <-completedCh; out.Status != ExecStatusPassed {
+			t.Fatalf("job-normal completion status = %s, want passed", out.Status)
+		}
+		gotCleared := <-clearedCh
+		if gotCleared.sessionID != "s-normal" || gotCleared.leaseID != "job-normal" {
+			t.Fatalf("cleared callback = %+v, want {s-normal job-normal}", gotCleared)
+		}
+		state, lease, _ = readSessionState(t, store, "s-normal")
+		if state != "idle" || lease != nil {
+			t.Fatalf("s-normal after completion state=%q lease=%v, want idle/nil", state, lease)
+		}
+
+		// 2. Late auto-detach after Stop already set session to idle must NOT overwrite idle or fire callback.
+		fifo2 := filepath.Join(base, "stopped.fifo")
+		makeFIFO(t, fifo2)
+		out2Ch := make(chan ExecOutcome, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(context.Background(), ExecRequest{
+				JobID: "job-stopped", SessionID: "s-stopped", Cmd: "cat " + fifo2, LockClass: "heavy",
+			})
+			if err != nil {
+				t.Errorf("job-stopped err: %v", err)
+			}
+			out2Ch <- out
+		}()
+		if got := <-syncArmedCh; got != "job-stopped" {
+			t.Fatalf("syncArmed = %q, want job-stopped", got)
+		}
+		if _, err := store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'idle' WHERE id = 's-stopped';`,
+		); err != nil {
+			t.Fatalf("simulate Stop setting idle: %v", err)
+		}
+		clock.Advance(30 * time.Second)
+		if out := <-out2Ch; out.Status != ExecStatusDetachedRunning {
+			t.Fatalf("job-stopped status = %s, want detached_running", out.Status)
+		}
+		state, lease, _ = readSessionState(t, store, "s-stopped")
+		if state != "idle" || lease != nil {
+			t.Fatalf("s-stopped overwritten by late detach: state=%q lease=%v, want idle/nil", state, lease)
+		}
+		releaseFIFO(t, fifo2)
+		if out := <-completedCh; out.Status != ExecStatusPassed {
+			t.Fatalf("job-stopped completion status = %s, want passed", out.Status)
+		}
+		select {
+		case unexpected := <-clearedCh:
+			t.Fatalf("unexpected OnWaitingExecCleared call for stopped session: %+v", unexpected)
+		default:
+		}
+		state, lease, _ = readSessionState(t, store, "s-stopped")
+		if state != "idle" || lease != nil {
+			t.Fatalf("s-stopped after completion state=%q lease=%v, want idle/nil", state, lease)
+		}
+	})
+}

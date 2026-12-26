@@ -24,11 +24,12 @@ type LocalExecutor struct {
 	hooks        ExecutorHooks
 	sigtermGrace time.Duration
 
-	lightSem   chan struct{}
-	heavySem   chan struct{}
-	mu         sync.Mutex
-	deviceSems map[string]chan struct{}
-	jobs       map[string]*trackedJob
+	lightSem             chan struct{}
+	heavySem             chan struct{}
+	mu                   sync.Mutex
+	deviceSems           map[string]chan struct{}
+	jobs                 map[string]*trackedJob
+	onWaitingExecCleared func(sessionID, leaseID string)
 }
 
 // LocalOption configures LocalExecutor.
@@ -368,12 +369,20 @@ func (e *LocalExecutor) runWithSemaphoreHook(ctx context.Context, req ExecReques
 	)
 }
 
+// SetOnWaitingExecCleared registers a thread-safe callback invoked outside the executor
+// lock whenever a detached job atomically clears a session's waiting_exec state to idle.
+func (e *LocalExecutor) SetOnWaitingExecCleared(fn func(sessionID, leaseID string)) {
+	e.mu.Lock()
+	e.onWaitingExecCleared = fn
+	e.mu.Unlock()
+}
+
 func (e *LocalExecutor) markSessionWaitingExec(sessionID, jobID string) {
 	if e.store == nil || sessionID == "" {
 		return
 	}
 	if _, err := e.store.Writer().ExecContext(context.Background(),
-		`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = ?, updated_at = ? WHERE id = ?;`,
+		`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
 		jobID, e.clock.Now().Unix(), sessionID,
 	); err != nil {
 		return
@@ -384,10 +393,30 @@ func (e *LocalExecutor) clearSessionWaitingExec(sessionID, jobID string) {
 	if e.store == nil || sessionID == "" {
 		return
 	}
-	if _, err := e.store.Writer().ExecContext(context.Background(),
-		`UPDATE sessions SET execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ?;`,
+	res, err := e.store.Writer().ExecContext(context.Background(),
+		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec';`,
 		e.clock.Now().Unix(), sessionID, jobID,
-	); err != nil {
+	)
+	if err != nil {
+		return
+	}
+	affected, rerr := res.RowsAffected()
+	if rerr != nil {
+		return
+	}
+	if affected > 0 {
+		e.mu.Lock()
+		cb := e.onWaitingExecCleared
+		e.mu.Unlock()
+		if cb != nil {
+			cb(sessionID, jobID)
+		}
+		return
+	}
+	if _, cerr := e.store.Writer().ExecContext(context.Background(),
+		`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
+		sessionID, jobID,
+	); cerr != nil {
 		return
 	}
 }
