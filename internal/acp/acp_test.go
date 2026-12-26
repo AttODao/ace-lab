@@ -3305,3 +3305,544 @@ func TestSessionLoadRestoresPersistedRefAndFallsBackOnError(t *testing.T) {
 		t.Fatalf("fallback prompt missing Stage 1 replay history:\n%s", res2.PromptSent)
 	}
 }
+
+func TestDetectInlineAPIErrorPrecision(t *testing.T) {
+	prettyJSON := "{\n" +
+		"  \"error\": {\n" +
+		"    \"type\": \"resource_exhausted\",\n" +
+		"    \"message\": \"" + strings.Repeat("quota exceeded ", 35) + "\"\n" +
+		"  }\n" +
+		"}"
+	if len(prettyJSON) <= 512 || len(prettyJSON) > 1024 {
+		t.Fatalf("test setup: prettyJSON len=%d must be in (512, 1024]", len(prettyJSON))
+	}
+	oversizedJSON := "{\"error\":{\"type\":\"overloaded_error\",\"detail\":\"" + strings.Repeat("a", 1024) + "\"}}"
+
+	trueCases := []struct {
+		name    string
+		text    string
+		wantTok string
+	}{
+		{
+			name:    "fake_acp_inline_prefix",
+			text:    "API Error: upstream overloaded_error (529)",
+			wantTok: "api error:",
+		},
+		{
+			name:    "error_prefix_with_whitespace",
+			text:    "  ERROR: rate_limit_error exceeded  \n",
+			wantTok: "rate_limit_error",
+		},
+		{
+			name:    "http_5xx_multiline_prefix",
+			text:    "HTTP 503 Service Unavailable\ninternal_server_error\nplease retry",
+			wantTok: "internal_server_error",
+		},
+		{
+			name:    "status_4xx_prefix",
+			text:    "Status 429: resource_exhausted",
+			wantTok: "resource_exhausted",
+		},
+		{
+			name:    "failed_prefix",
+			text:    "Failed: invalid_request_error",
+			wantTok: "invalid_request_error",
+		},
+		{
+			name:    "short_standalone_without_prefix",
+			text:    "overloaded_error: Overloaded",
+			wantTok: "overloaded_error",
+		},
+		{
+			name:    "json_compact_envelope",
+			text:    `{"type":"error","error":{"type":"api_error","message":"internal failure"}}`,
+			wantTok: `"type":"api_error"`,
+		},
+		{
+			name:    "json_pretty_envelope_over_512_under_1024",
+			text:    prettyJSON,
+			wantTok: "resource_exhausted",
+		},
+	}
+	for _, tc := range trueCases {
+		t.Run("match/"+tc.name, func(t *testing.T) {
+			tok, ok := DetectInlineAPIError(tc.text)
+			if !ok || tok != tc.wantTok {
+				t.Fatalf("DetectInlineAPIError(%q) = (%q, %v), want (%q, true)", tc.text, tok, ok, tc.wantTok)
+			}
+		})
+	}
+
+	falseCases := []struct {
+		name string
+		text string
+	}{
+		{
+			name: "empty",
+			text: "",
+		},
+		{
+			name: "whitespace_only",
+			text: "   \n\t  ",
+		},
+		{
+			name: "oversized_json_over_1024",
+			text: oversizedJSON,
+		},
+		{
+			name: "long_markdown_report",
+			text: "# Investigation Report\n\n" + strings.Repeat("Reviewed handler behavior and token matching rules. ", 25) + "Mentions overloaded_error and rate_limit_error in detail.",
+		},
+		{
+			name: "markdown_heading",
+			text: "# Summary\nFixed overloaded_error detection.",
+		},
+		{
+			name: "markdown_code_fence",
+			text: "```text\nAPI Error: upstream overloaded_error (529)\n```",
+		},
+		{
+			name: "backtick_quoted_token_in_short_prose",
+			text: "The `overloaded_error` token should only match standalone error payloads.",
+		},
+		{
+			name: "prefix_line_with_backtick_token",
+			text: "Error: encountered `rate_limit_error` during unit test setup",
+		},
+		{
+			name: "multi_paragraph_explanation",
+			text: "API Error: summary of the bug.\n\nThis second paragraph explains why overloaded_error false-positived.",
+		},
+		{
+			name: "markdown_bullet_list",
+			text: "- **overloaded_error**: transient 529 response from upstream",
+		},
+		{
+			name: "non_json_over_512_with_prefix",
+			text: "API Error: overloaded_error " + strings.Repeat("detail ", 80),
+		},
+		{
+			name: "non_json_over_240_without_prefix",
+			text: "Observed overloaded_error while replaying " + strings.Repeat("context ", 30),
+		},
+		{
+			name: "non_json_over_6_lines_with_prefix",
+			text: "Error: overloaded_error\nl2\nl3\nl4\nl5\nl6\nl7",
+		},
+		{
+			name: "non_json_3_lines_without_prefix",
+			text: "line one\noverloaded_error\nline three",
+		},
+		{
+			name: "braces_not_valid_json_across_paragraphs",
+			text: "{start}\n\n# Heading\n\noverloaded_error {end}",
+		},
+	}
+	for _, tc := range falseCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if tok, ok := DetectInlineAPIError(tc.text); ok {
+				t.Fatalf("DetectInlineAPIError(%q) = (%q, true), want (\"\", false)", tc.text, tok)
+			}
+		})
+	}
+}
+
+type inlineErrorGuardDriver struct {
+	mu          sync.Mutex
+	promptCalls int
+	results     []SessionPromptResult
+}
+
+func (d *inlineErrorGuardDriver) PID() int            { return 0 }
+func (d *inlineErrorGuardDriver) LastUsed() time.Time { return time.Now() }
+func (d *inlineErrorGuardDriver) Touch()              {}
+func (d *inlineErrorGuardDriver) Close()              {}
+func (d *inlineErrorGuardDriver) NewSession(context.Context, DriverSessionParams) (string, error) {
+	return "guard-sid-1", nil
+}
+func (d *inlineErrorGuardDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *inlineErrorGuardDriver) ForkSession(context.Context, DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *inlineErrorGuardDriver) Prompt(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	idx := d.promptCalls
+	d.promptCalls++
+	if idx < len(d.results) {
+		return d.results[idx], nil
+	}
+	return SessionPromptResult{StopReason: "end_turn", Text: "fallback ok"}, nil
+}
+func (d *inlineErrorGuardDriver) Steer(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (d *inlineErrorGuardDriver) CancelSession(string) error { return nil }
+
+func TestRunTurnDoesNotDiscardToolCallsOnInlineErrorText(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 26, 13, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+
+	// Subtest 1: Completed turn with ToolCalls > 0 must NOT be discarded even if final text matches inline error syntax.
+	drvTools := &inlineErrorGuardDriver{
+		results: []SessionPromptResult{
+			{
+				StopReason: "end_turn",
+				Text:       "API Error: upstream overloaded_error (529)",
+				ToolCalls:  2,
+			},
+		},
+	}
+	mgr1 := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub_guard_tools", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+			return drvTools, nil
+		}),
+	)
+	defer mgr1.Shutdown(ctx)
+	sid1 := "s-guard-tools"
+	seedSessionRow(t, store, sid1, worktree, fc.Now().Unix())
+	if err := mgr1.RegisterSession(SessionConfig{
+		SessionID:    sid1,
+		EngineID:     "eng",
+		EngineSpec:   config.EngineSpec{Kind: "stub_guard_tools"},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession sid1: %v", err)
+	}
+	res1, err := mgr1.RunTurn(ctx, TurnRequest{SessionID: sid1, TurnSeq: 1, UserPrompt: "diagnose error"})
+	if err != nil {
+		t.Fatalf("RunTurn sid1: %v", err)
+	}
+	if res1.Retries != 0 || drvTools.promptCalls != 1 || res1.ToolCalls != 2 || res1.AssistantText != "API Error: upstream overloaded_error (529)" {
+		t.Fatalf("expected 0 retries and preserved tool turn; got retries=%d calls=%d tools=%d text=%q",
+			res1.Retries, drvTools.promptCalls, res1.ToolCalls, res1.AssistantText)
+	}
+
+	// Subtest 2: Turn with ToolCalls == 0 and genuine standalone inline error MUST still retry once and recover.
+	drvZeroTools := &inlineErrorGuardDriver{
+		results: []SessionPromptResult{
+			{
+				StopReason: "end_turn",
+				Text:       "API Error: upstream overloaded_error (529)",
+				ToolCalls:  0,
+			},
+			{
+				StopReason: "end_turn",
+				Text:       "recovered cleanly",
+				ToolCalls:  0,
+			},
+		},
+	}
+	mgr2 := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub_guard_zero", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+			return drvZeroTools, nil
+		}),
+	)
+	defer mgr2.Shutdown(ctx)
+	sid2 := "s-guard-zero"
+	seedSessionRow(t, store, sid2, worktree, fc.Now().Unix())
+	if err := mgr2.RegisterSession(SessionConfig{
+		SessionID:    sid2,
+		EngineID:     "eng",
+		EngineSpec:   config.EngineSpec{Kind: "stub_guard_zero"},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession sid2: %v", err)
+	}
+	res2, err := mgr2.RunTurn(ctx, TurnRequest{SessionID: sid2, TurnSeq: 1, UserPrompt: "trigger inline error"})
+	if err != nil {
+		t.Fatalf("RunTurn sid2: %v", err)
+	}
+	if res2.Retries != 1 || drvZeroTools.promptCalls != 2 || res2.AssistantText != "recovered cleanly" {
+		t.Fatalf("expected 1 retry and clean recovery; got retries=%d calls=%d text=%q",
+			res2.Retries, drvZeroTools.promptCalls, res2.AssistantText)
+	}
+}
+
+type replayLoadDriver struct {
+	onUpdate     func(UpdateEvent)
+	failLoad     bool
+	onLoadEmit   func()
+	midPromptCh  chan struct{}
+	releaseCh    chan struct{}
+}
+
+func (d *replayLoadDriver) PID() int            { return 0 }
+func (d *replayLoadDriver) LastUsed() time.Time { return time.Now() }
+func (d *replayLoadDriver) Touch()              {}
+func (d *replayLoadDriver) Close()              {}
+func (d *replayLoadDriver) NewSession(context.Context, DriverSessionParams) (string, error) {
+	return "fresh-after-load-err", nil
+}
+func (d *replayLoadDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	sid := p.ProviderSessionID
+	emit := func(ev UpdateEvent) {
+		ev.SessionID = sid
+		if d.onUpdate != nil {
+			d.onUpdate(ev)
+		}
+	}
+	emit(UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "PAST_THOUGHT_REPLAY"})
+	emit(UpdateEvent{
+		Kind:       "tool_call",
+		ToolCallID: "past-tc-1",
+		ToolName:   "past_read",
+		ToolTitle:  "Past Read",
+		ToolKind:   "read",
+		Status:     "in_progress",
+	})
+	emit(UpdateEvent{
+		Kind:       "tool_call_update",
+		ToolCallID: "past-tc-1",
+		Status:     "completed",
+	})
+	emit(UpdateEvent{Kind: "agent_message_chunk", Text: "PAST_MESSAGE_REPLAY"})
+	emit(UpdateEvent{Kind: "usage_update", UsageUsed: 90000, UsageSize: 100000})
+	if d.onLoadEmit != nil {
+		d.onLoadEmit()
+	}
+	if d.failLoad {
+		return "", &RPCError{Code: -32004, Message: "load failed after replay"}
+	}
+	return sid, nil
+}
+func (d *replayLoadDriver) ForkSession(context.Context, DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *replayLoadDriver) Prompt(ctx context.Context, providerSID string, _ []PromptContentBlock) (SessionPromptResult, error) {
+	emit := func(ev UpdateEvent) {
+		ev.SessionID = providerSID
+		if d.onUpdate != nil {
+			d.onUpdate(ev)
+		}
+	}
+	emit(UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "LIVE_THOUGHT"})
+	emit(UpdateEvent{
+		Kind:       "tool_call",
+		ToolCallID: "live-tc-1",
+		ToolName:   "live_read",
+		ToolTitle:  "Live Read",
+		ToolKind:   "read",
+		Status:     "in_progress",
+	})
+	emit(UpdateEvent{
+		Kind:       "tool_call_update",
+		ToolCallID: "live-tc-1",
+		Status:     "completed",
+	})
+	emit(UpdateEvent{Kind: "agent_message_chunk", Text: "LIVE_CHUNK_1 "})
+	if d.midPromptCh != nil {
+		close(d.midPromptCh)
+		select {
+		case <-d.releaseCh:
+		case <-ctx.Done():
+			return SessionPromptResult{}, ctx.Err()
+		}
+	}
+	emit(UpdateEvent{Kind: "agent_message_chunk", Text: "LIVE_CHUNK_2"})
+	emit(UpdateEvent{Kind: "usage_update", UsageUsed: 20000, UsageSize: 100000})
+	return SessionPromptResult{
+		StopReason: "end_turn",
+		Text:       "LIVE_CHUNK_1 LIVE_CHUNK_2",
+		ToolCalls:  1,
+	}, nil
+}
+func (d *replayLoadDriver) Steer(context.Context, string, string) (bool, error) { return false, nil }
+func (d *replayLoadDriver) CancelSession(string) error                          { return nil }
+
+func TestSessionLoadReplayDoesNotPolluteTurnTraceOrStreamDelta(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 26, 14, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	bus := notify.NewEventBus(64)
+
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	sid := "s-load-replay-clean"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	midPromptCh := make(chan struct{})
+	releaseCh := make(chan struct{})
+	var snapDuringLoad *TurnTrace
+	var okDuringLoad bool
+
+	var mgr *WorkerManager
+	mgr = NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(fc),
+		WithDriverFactory("stub_replay_load", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return &replayLoadDriver{
+				onUpdate: cfg.Callbacks.OnUpdate,
+				onLoadEmit: func() {
+					snapDuringLoad, okDuringLoad = mgr.ActiveTurnSnapshot(sid)
+				},
+				midPromptCh: midPromptCh,
+				releaseCh:   releaseCh,
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:     sid,
+		EngineID:      "eng",
+		EngineSpec:    config.EngineSpec{Kind: "stub_replay_load", SupportsSessionLoad: true},
+		ModelID:       "m1",
+		RoleID:        config.RoleImplementer,
+		Profile:       defaultProfile(),
+		WorktreePath:  worktree,
+		ACPSessionRef: "persisted-replay-sid",
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	type turnOutcome struct {
+		res TurnResult
+		err error
+	}
+	doneCh := make(chan turnOutcome, 1)
+	go func() {
+		r, rerr := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "new turn"})
+		doneCh <- turnOutcome{res: r, err: rerr}
+	}()
+
+	select {
+	case <-midPromptCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for mid-prompt barrier")
+	}
+
+	// Verify snapshot during LoadSession had zero replay pollution.
+	if !okDuringLoad || snapDuringLoad == nil {
+		t.Fatalf("expected active turn snapshot during LoadSession")
+	}
+	if snapDuringLoad.Phase != "starting" || snapDuringLoad.UpdateSeq != 1 ||
+		snapDuringLoad.Reasoning != "" || snapDuringLoad.Text != "" ||
+		len(snapDuringLoad.ToolCalls) != 0 || snapDuringLoad.ContextPct != 0 {
+		t.Fatalf("LoadSession replay polluted ActiveTurnSnapshot: %+v", snapDuringLoad)
+	}
+
+	// Verify mid-turn ActiveTurnSnapshot has ONLY live Prompt updates.
+	midSnap, midOK := mgr.ActiveTurnSnapshot(sid)
+	if !midOK || midSnap == nil {
+		t.Fatalf("expected active turn snapshot mid-prompt")
+	}
+	if midSnap.Reasoning != "LIVE_THOUGHT" || midSnap.Text != "LIVE_CHUNK_1 " || len(midSnap.ToolCalls) != 1 || midSnap.ToolCalls[0].ID != "live-tc-1" {
+		t.Fatalf("mid-turn snapshot unexpected: %+v", midSnap)
+	}
+
+	close(releaseCh)
+	var out turnOutcome
+	select {
+	case out = <-doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for RunTurn completion")
+	}
+	if out.err != nil {
+		t.Fatalf("RunTurn: %v", out.err)
+	}
+	if out.res.Trace == nil {
+		t.Fatalf("expected non-nil TurnTrace")
+	}
+	if out.res.Trace.Reasoning != "LIVE_THOUGHT" ||
+		out.res.Trace.Text != "LIVE_CHUNK_1 LIVE_CHUNK_2" ||
+		len(out.res.Trace.ToolCalls) != 1 ||
+		out.res.Trace.ToolCalls[0].ID != "live-tc-1" ||
+		out.res.Trace.ContextPct != 20 {
+		t.Fatalf("final TurnTrace polluted or mismatch: %+v", out.res.Trace)
+	}
+
+	// Drain all EventBus stream_delta frames and verify exact live sequence with zero replay frames.
+	var deltas []StreamDeltaPayload
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind != "stream_delta" {
+				continue
+			}
+			var dp StreamDeltaPayload
+			if err := json.Unmarshal([]byte(ev.Payload), &dp); err != nil {
+				t.Fatalf("unmarshal stream_delta %q: %v", ev.Payload, err)
+			}
+			if strings.Contains(ev.Payload, "PAST_") || strings.Contains(ev.Payload, "past-tc-1") {
+				t.Fatalf("stream_delta polluted by session/load replay: %s", ev.Payload)
+			}
+			deltas = append(deltas, dp)
+		default:
+			goto drained
+		}
+	}
+drained:
+	wantKinds := []string{"turn_start", "thought_delta", "tool_upsert", "tool_upsert", "text_delta", "text_delta", "usage"}
+	if len(deltas) != len(wantKinds) {
+		t.Fatalf("got %d stream_delta events (%+v), want %d (%v)", len(deltas), deltas, len(wantKinds), wantKinds)
+	}
+	for i, wk := range wantKinds {
+		if deltas[i].DeltaKind != wk {
+			t.Fatalf("delta[%d].DeltaKind = %q, want %q", i, deltas[i].DeltaKind, wk)
+		}
+	}
+	if deltas[6].ContextPct != 20 {
+		t.Fatalf("usage delta ContextPct = %d, want 20", deltas[6].ContextPct)
+	}
+
+	// Also verify loadingSession resets even when LoadSession fails and falls back to NewSession.
+	sidErr := "s-load-replay-fallback"
+	seedSessionRow(t, store, sidErr, worktree, fc.Now().Unix())
+	mgrErr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(fc),
+		WithDriverFactory("stub_replay_load_err", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return &replayLoadDriver{
+				onUpdate: cfg.Callbacks.OnUpdate,
+				failLoad: true,
+			}, nil
+		}),
+	)
+	defer mgrErr.Shutdown(ctx)
+	if err := mgrErr.RegisterSession(SessionConfig{
+		SessionID:     sidErr,
+		EngineID:      "eng",
+		EngineSpec:    config.EngineSpec{Kind: "stub_replay_load_err", SupportsSessionLoad: true},
+		ModelID:       "m1",
+		RoleID:        config.RoleImplementer,
+		Profile:       defaultProfile(),
+		WorktreePath:  worktree,
+		ACPSessionRef: "stale-replay-sid",
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession sidErr: %v", err)
+	}
+	resErr, err := mgrErr.RunTurn(ctx, TurnRequest{SessionID: sidErr, TurnSeq: 2, UserPrompt: "after fallback"})
+	if err != nil {
+		t.Fatalf("RunTurn sidErr: %v", err)
+	}
+	if resErr.Trace == nil || resErr.Trace.Reasoning != "LIVE_THOUGHT" || len(resErr.Trace.ToolCalls) != 1 || resErr.Trace.ToolCalls[0].ID != "live-tc-1" {
+		t.Fatalf("fallback TurnTrace missing live updates or polluted: %+v", resErr.Trace)
+	}
+}

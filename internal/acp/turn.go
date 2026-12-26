@@ -198,8 +198,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		if perr == nil {
 			if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 {
 				perr = ErrEmptySuccess
-			} else if tok, poisoned := DetectInlineAPIError(res.Text); poisoned {
-				perr = fmt.Errorf("%w: matched %q", ErrInlineAPIError, tok)
+			} else if res.ToolCalls == 0 {
+				if tok, poisoned := DetectInlineAPIError(res.Text); poisoned {
+					perr = fmt.Errorf("%w: matched %q", ErrInlineAPIError, tok)
+				}
 			}
 		}
 		if perr != nil {

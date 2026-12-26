@@ -98,6 +98,7 @@ type managedSession struct {
 	lastMode           string
 	lastUnattended     bool
 	running            bool
+	loadingSession     bool
 	reviewerPinDrv     EngineDriver
 	turnCancel         context.CancelFunc
 	turnDone           chan struct{}

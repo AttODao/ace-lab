@@ -864,22 +864,30 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 	s.stopSessionResources(stopCtx, id)
 
 	nowUnix := s.clock.Now().Unix()
-	if _, uerr := s.store.Writer().ExecContext(ctx,
+	res, uerr := s.store.Writer().ExecContext(ctx,
 		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
 		nowUnix, id,
-	); uerr != nil {
+	)
+	if uerr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
 		return
 	}
-	if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
-		SessionID:   id,
-		TurnSeq:     row.TurnCount,
-		Layer:       1,
-		Kind:        "state_delta",
-		SummaryText: "Session stopped by user; prompt_queue preserved.",
-		CreatedAt:   nowUnix,
-	}); eerr != nil {
-		s.reportErr(eerr)
+	affected, aerr := res.RowsAffected()
+	if aerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
+		return
+	}
+	if affected > 0 {
+		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+			SessionID:   id,
+			TurnSeq:     row.TurnCount,
+			Layer:       1,
+			Kind:        "state_delta",
+			SummaryText: "Session stopped by user; prompt_queue preserved.",
+			CreatedAt:   nowUnix,
+		}); eerr != nil {
+			s.reportErr(eerr)
+		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"stopped":    true,

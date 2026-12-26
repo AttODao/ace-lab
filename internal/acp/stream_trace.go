@@ -616,7 +616,7 @@ func (m *WorkerManager) handleDriverUpdate(sessionID string, ev UpdateEvent) {
 		delta    StreamDeltaPayload
 		hasDelta bool
 	)
-	if ms.activeTurn != nil {
+	if ms.activeTurn != nil && !ms.loadingSession {
 		turnSeq = ms.activeTurn.turnSeq
 		delta, hasDelta = ms.activeTurn.applyUpdate(ev, nowMS)
 	}

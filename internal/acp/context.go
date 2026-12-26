@@ -237,15 +237,106 @@ var inlineAPIErrorTokens = []string{
 	"internal_server_error",
 }
 
-// DetectInlineAPIError checks whether assistant text contains inline upstream API error poison.
-func DetectInlineAPIError(text string) (string, bool) {
-	lower := strings.ToLower(text)
+var inlineAPIErrorPrefixes = []string{
+	"api error:",
+	"error:",
+	"upstream ",
+	"http 4",
+	"http 5",
+	"status 4",
+	"status 5",
+	"failed:",
+}
+
+func matchInlineAPIErrorToken(lower string) (string, bool) {
 	for _, tok := range inlineAPIErrorTokens {
 		if strings.Contains(lower, tok) {
 			return tok, true
 		}
 	}
 	return "", false
+}
+
+func isMarkdownHeadingLine(trimmedLine string) bool {
+	i := 0
+	for i < len(trimmedLine) && trimmedLine[i] == '#' {
+		i++
+	}
+	return i > 0 && i < len(trimmedLine) && trimmedLine[i] == ' '
+}
+
+func hasMarkdownFormatting(lines []string) bool {
+	for _, raw := range lines {
+		ln := strings.TrimSpace(raw)
+		if ln == "" {
+			continue
+		}
+		if isMarkdownHeadingLine(ln) ||
+			strings.HasPrefix(ln, "- ") ||
+			strings.HasPrefix(ln, "* ") ||
+			strings.HasPrefix(ln, "+ ") ||
+			strings.HasPrefix(ln, "> ") ||
+			strings.Contains(ln, "**") ||
+			strings.Contains(ln, "__") ||
+			strings.Contains(ln, "](") {
+			return true
+		}
+		i := 0
+		for i < len(ln) && ln[i] >= '0' && ln[i] <= '9' {
+			i++
+		}
+		if i > 0 && i+1 < len(ln) && (ln[i] == '.' || ln[i] == ')') && ln[i+1] == ' ' {
+			return true
+		}
+	}
+	return false
+}
+
+// DetectInlineAPIError checks whether assistant text is a standalone inline upstream API error payload.
+func DetectInlineAPIError(text string) (string, bool) {
+	trimmed := strings.TrimSpace(text)
+	if trimmed == "" || len(trimmed) > 1024 {
+		return "", false
+	}
+	if strings.HasPrefix(trimmed, "{") && strings.HasSuffix(trimmed, "}") && json.Valid([]byte(trimmed)) {
+		return matchInlineAPIErrorToken(strings.ToLower(trimmed))
+	}
+	if len(trimmed) > 512 {
+		return "", false
+	}
+	norm := strings.ReplaceAll(trimmed, "\r\n", "\n")
+	if strings.Contains(norm, "```") || strings.Contains(norm, "`") {
+		return "", false
+	}
+	rawLines := strings.Split(norm, "\n")
+	nonEmpty := make([]string, 0, len(rawLines))
+	for _, ln := range rawLines {
+		t := strings.TrimSpace(ln)
+		if t == "" {
+			return "", false
+		}
+		if isMarkdownHeadingLine(t) {
+			return "", false
+		}
+		nonEmpty = append(nonEmpty, t)
+	}
+	if len(nonEmpty) == 0 || len(nonEmpty) > 6 {
+		return "", false
+	}
+	firstLower := strings.ToLower(nonEmpty[0])
+	hasPrefix := false
+	for _, p := range inlineAPIErrorPrefixes {
+		if strings.HasPrefix(firstLower, p) {
+			hasPrefix = true
+			break
+		}
+	}
+	if !hasPrefix {
+		if len(trimmed) > 240 || len(nonEmpty) > 2 || hasMarkdownFormatting(nonEmpty) {
+			return "", false
+		}
+	}
+	return matchInlineAPIErrorToken(strings.ToLower(norm))
 }
 
 // ToolOutput represents one historical tool output inside a TurnRecord.

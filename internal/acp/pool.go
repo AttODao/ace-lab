@@ -378,7 +378,17 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	var nerr error
 	startedFresh := false
 	if !forceNew && existingSID != "" && cfg.EngineSpec.SupportsSessionLoad {
-		acpSID, nerr = drv.LoadSession(ctx, sessParams)
+		acpSID, nerr = func() (string, error) {
+			ms.mu.Lock()
+			ms.loadingSession = true
+			ms.mu.Unlock()
+			defer func() {
+				ms.mu.Lock()
+				ms.loadingSession = false
+				ms.mu.Unlock()
+			}()
+			return drv.LoadSession(ctx, sessParams)
+		}()
 		if nerr != nil && ctx.Err() == nil && !errors.Is(nerr, ErrWorkerCrashed) && !errors.Is(nerr, ErrWorkerClosed) {
 			if m.bus != nil {
 				m.bus.Publish(notify.Event{

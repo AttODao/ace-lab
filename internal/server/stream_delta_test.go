@@ -490,3 +490,169 @@ func TestMarshalCappedTurnTraceEnforces64KiBLimit(t *testing.T) {
 		t.Fatalf("decoded trimmed trace = %+v", decoded)
 	}
 }
+
+func TestStopSessionIdempotentStateDelta(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	sub := env.bus.Subscribe(32)
+	defer sub.Close()
+
+	drainBusEvents := func() {
+		for {
+			select {
+			case <-sub.C():
+			default:
+				return
+			}
+		}
+	}
+	drainStateDeltaCount := func(sessionID string) int {
+		count := 0
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.SessionID == sessionID && ev.Kind == "state_delta" {
+					count++
+				}
+			default:
+				return count
+			}
+		}
+	}
+	queryStopEventCount := func(sessionID string) int {
+		var cnt int
+		if err := env.store.Reader().QueryRow(
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Session stopped by user; prompt_queue preserved.';`,
+			sessionID,
+		).Scan(&cnt); err != nil {
+			t.Fatalf("count stop state_delta for %s: %v", sessionID, err)
+		}
+		return cnt
+	}
+
+	// Case 1: Stopping a running session twice records state_delta exactly once.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Stop Running Twice",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create s1 status=%d body=%s", st, string(raw))
+	}
+	var s1 sessionView
+	if err := json.Unmarshal(raw, &s1); err != nil {
+		t.Fatalf("decode s1: %v", err)
+	}
+	if _, err := env.store.Writer().Exec(
+		`UPDATE sessions SET attention_state = 'running', execution_lease_id = 'lease-1' WHERE id = ?;`,
+		s1.ID,
+	); err != nil {
+		t.Fatalf("mark s1 running: %v", err)
+	}
+	drainBusEvents()
+
+	// First stop: running -> idle, 1 state_delta recorded and published.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+s1.ID+"/stop", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("first stop s1 status=%d body=%s", st, string(raw))
+	}
+	var stopResp map[string]any
+	if err := json.Unmarshal(raw, &stopResp); err != nil {
+		t.Fatalf("decode first stop response: %v", err)
+	}
+	if stopResp["stopped"] != true || stopResp["session_id"] != s1.ID {
+		t.Fatalf("first stop response = %+v, want stopped=true session_id=%s", stopResp, s1.ID)
+	}
+	if got := queryStopEventCount(s1.ID); got != 1 {
+		t.Fatalf("after first stop DB state_delta count = %d, want 1", got)
+	}
+	if got := drainStateDeltaCount(s1.ID); got != 1 {
+		t.Fatalf("after first stop EventBus state_delta count = %d, want 1", got)
+	}
+	var state1 string
+	var lease1 *string
+	if err := env.store.Reader().QueryRow(
+		`SELECT attention_state, execution_lease_id FROM sessions WHERE id = ?;`, s1.ID,
+	).Scan(&state1, &lease1); err != nil {
+		t.Fatalf("query s1 after first stop: %v", err)
+	}
+	if state1 != "idle" || lease1 != nil {
+		t.Fatalf("s1 state after first stop = (%q, %v), want (idle, nil)", state1, lease1)
+	}
+
+	// Second stop: already idle -> HTTP 200, 0 additional state_delta events.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+s1.ID+"/stop", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("second stop s1 status=%d body=%s", st, string(raw))
+	}
+	if got := queryStopEventCount(s1.ID); got != 1 {
+		t.Fatalf("after second stop DB state_delta count = %d, want 1", got)
+	}
+	if got := drainStateDeltaCount(s1.ID); got != 0 {
+		t.Fatalf("after second stop EventBus state_delta count = %d, want 0", got)
+	}
+
+	// Case 2: Stopping an already-idle session records 0 state_delta events.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Stop Already Idle",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create s2 status=%d body=%s", st, string(raw))
+	}
+	var s2 sessionView
+	if err := json.Unmarshal(raw, &s2); err != nil {
+		t.Fatalf("decode s2: %v", err)
+	}
+	drainBusEvents()
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+s2.ID+"/stop", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("stop idle s2 status=%d body=%s", st, string(raw))
+	}
+	if got := queryStopEventCount(s2.ID); got != 0 {
+		t.Fatalf("stop already-idle DB state_delta count = %d, want 0", got)
+	}
+	if got := drainStateDeltaCount(s2.ID); got != 0 {
+		t.Fatalf("stop already-idle EventBus state_delta count = %d, want 0", got)
+	}
+
+	// Case 3: Stopping a waiting_exec session records 1 state_delta on first stop, 0 on second.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Stop Waiting Exec",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create s3 status=%d body=%s", st, string(raw))
+	}
+	var s3 sessionView
+	if err := json.Unmarshal(raw, &s3); err != nil {
+		t.Fatalf("decode s3: %v", err)
+	}
+	if _, err := env.store.Writer().Exec(
+		`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'lease-3' WHERE id = ?;`,
+		s3.ID,
+	); err != nil {
+		t.Fatalf("mark s3 waiting_exec: %v", err)
+	}
+	drainBusEvents()
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+s3.ID+"/stop", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("first stop s3 status=%d body=%s", st, string(raw))
+	}
+	if got := queryStopEventCount(s3.ID); got != 1 {
+		t.Fatalf("waiting_exec first stop DB state_delta count = %d, want 1", got)
+	}
+	if got := drainStateDeltaCount(s3.ID); got != 1 {
+		t.Fatalf("waiting_exec first stop EventBus state_delta count = %d, want 1", got)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+s3.ID+"/stop", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("second stop s3 status=%d body=%s", st, string(raw))
+	}
+	if got := queryStopEventCount(s3.ID); got != 1 {
+		t.Fatalf("waiting_exec second stop DB state_delta count = %d, want 1", got)
+	}
+	if got := drainStateDeltaCount(s3.ID); got != 0 {
+		t.Fatalf("waiting_exec second stop EventBus state_delta count = %d, want 0", got)
+	}
+}
