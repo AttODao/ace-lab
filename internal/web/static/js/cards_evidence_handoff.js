@@ -304,21 +304,47 @@
     selectLightboxCapture((state.evViewportIdx || 0) + Number(delta || 0));
   }
 
+  let activeHandoffSubmitKey = null;
+
+  function clearStaleWaitingExecLiveTurn(sid, forceWaitingExec) {
+    if (!sid || !state.liveTurns || !state.liveTurns[sid]) return false;
+    const sess = state.currentSession && state.currentSession.id === sid
+      ? state.currentSession
+      : (typeof AceLab.findSessionByID === 'function' ? AceLab.findSessionByID(sid) : null);
+    if (!forceWaitingExec && (!sess || sess.attention_state !== 'waiting_exec')) return false;
+    delete state.liveTurns[sid];
+    if (!state.draft && state.currentSessionId === sid && typeof AceLab.patchLiveTurnNode === 'function') {
+      AceLab.patchLiveTurnNode();
+    }
+    return true;
+  }
+
   async function submitHandoffReply(bodyObj) {
-    if (!state.currentSessionId || !state.handoffCard || state.handoffSubmitting) return;
+    if (state.draft || !state.currentSessionId || !state.handoffCard || state.handoffSubmitting) return;
     const sid = state.currentSessionId;
     const cardID = state.handoffCard.id;
+    const submitKey = `${sid}:${cardID}`;
     clearProbeTimer();
     state.handoffError = null;
     state.handoffSubmitting = true;
+    activeHandoffSubmitKey = submitKey;
     renderHandoffCard();
+    let postSucceeded = false;
     try {
       const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/handoff-reply`, {
         method: 'POST',
         json: bodyObj
       });
-      state.handoffSubmitting = false;
-      state.handoffConsumedOverride = cardID;
+      postSucceeded = true;
+      if (activeHandoffSubmitKey === submitKey) {
+        state.handoffSubmitting = false;
+        activeHandoffSubmitKey = null;
+      }
+      const onSameSession = !state.draft && state.currentSessionId === sid;
+      const onSameCard = Boolean(onSameSession && state.handoffCard && state.handoffCard.id === cardID);
+      if (onSameCard) {
+        state.handoffConsumedOverride = cardID;
+      }
       if (res && res.probe_ran) {
         const status = res.verification_status || 'done';
         showToast(`Probe ${status} (exit ${res.probe_exit_code})`, status !== 'passed');
@@ -327,61 +353,124 @@
       } else {
         showToast('Handoff reply sent (CAS consumed)');
       }
-      if (res && res.dispatched && res.delivery === 'send' && state.currentSessionId === sid) {
-        const nextTurnSeq = res.turn_seq || (((state.currentSession && state.currentSession.turn_count) || 0) + 1);
-        state.liveTurns[sid] = {
-          id: `live-${sid}-${nextTurnSeq}`,
-          sessionID: sid,
-          turnSeq: nextTurnSeq,
-          phase: 'starting',
-          startedAtMs: Date.now(),
-          lastUpdateSeq: 0,
-          thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
-          steps: [],
-          tools: [],
-          text: '',
-          usage: null,
-          traceVer: 1,
-          proseVer: 1
-        };
+      if (onSameSession && res && res.dispatched && res.delivery === 'send') {
+        const nextTurnSeq = Number(res.turn_seq || 0) || (((state.currentSession && state.currentSession.turn_count) || 0) + 1);
+        if (state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid] && nextTurnSeq > Number(state.stoppedTurnSeqs[sid] || 0)) {
+          delete state.stoppedTurnSeqs[sid];
+        }
+        const existingLive = state.liveTurns ? state.liveTurns[sid] : null;
+        const shouldSeedLive = !existingLive || (nextTurnSeq > 0 && Number(existingLive.turnSeq || 0) < nextTurnSeq);
+        if (shouldSeedLive) {
+          state.liveTurns[sid] = typeof AceLab.createLiveTurnState === 'function'
+            ? AceLab.createLiveTurnState(sid, nextTurnSeq, Date.now(), 0, { hydratedBase: false })
+            : {
+                id: `live-${sid}-${nextTurnSeq}`,
+                sessionID: sid,
+                turnSeq: nextTurnSeq,
+                phase: 'starting',
+                startedAtMs: Date.now(),
+                lastUpdateSeq: 0,
+                hydratedBase: false,
+                pendingDeltas: [],
+                thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
+                steps: [],
+                tools: [],
+                text: '',
+                usage: null,
+                traceVer: 1,
+                proseVer: 1
+              };
+        }
+        if (state.currentSession && state.currentSession.id === sid) {
+          state.currentSession.attention_state = 'running';
+          if (nextTurnSeq > Number(state.currentSession.turn_count || 0)) {
+            state.currentSession.turn_count = nextTurnSeq;
+          }
+        }
         state.pinnedToBottom = true;
         if (typeof AceLab.patchLiveTurnNode === 'function') {
           AceLab.patchLiveTurnNode();
         }
+        if (typeof AceLab.renderComposerActions === 'function') {
+          AceLab.renderComposerActions();
+        }
         const sc = el('chat-scroll');
         if (sc) sc.scrollTop = sc.scrollHeight;
-      } else if (res && res.dispatched && res.delivery === 'queue' && state.currentSessionId === sid) {
-        const qid = res.queue_id || '';
+      } else if (onSameSession && res && res.dispatched && res.delivery === 'queue') {
+        clearStaleWaitingExecLiveTurn(sid, false);
+        const qid = String(res.queue_id || '').trim();
         const content = res.reply_text || '';
-        if (!Array.isArray(state.promptQueue)) state.promptQueue = [];
-        if (!qid || !state.promptQueue.some((pq) => pq.id === qid)) {
-          state.promptQueue.push({ id: qid, content });
+        const alreadyDequeued = Boolean(qid && state.dequeuedQueueIds && state.dequeuedQueueIds.has(qid));
+        if (!alreadyDequeued) {
+          if (!Array.isArray(state.promptQueue)) state.promptQueue = [];
+          if (!qid || !state.promptQueue.some((pq) => pq && pq.id === qid)) {
+            state.promptQueue.push({ id: qid, content });
+          }
         }
         if (typeof AceLab.renderQueuedStrip === 'function') AceLab.renderQueuedStrip();
         if (typeof AceLab.renderTimeline === 'function') AceLab.renderTimeline();
+        if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+      } else if (onSameSession) {
+        clearStaleWaitingExecLiveTurn(sid, false);
+        if (typeof AceLab.renderComposerActions === 'function') {
+          AceLab.renderComposerActions();
+        }
       }
-      renderHandoffCard();
+      if (onSameSession) {
+        renderHandoffCard();
+      }
       await AceLab.loadBootstrap(true);
-      if (state.currentSessionId === sid) {
+      if (!state.draft && state.currentSessionId === sid) {
         await AceLab.selectSession(sid);
       }
     } catch (err) {
-      state.handoffSubmitting = false;
-      if (err.status === 409) {
-        state.handoffConsumedOverride = cardID;
-        showToast('Already consumed (409 CAS conflict)', true);
-      } else {
-        state.handoffError = err.message;
-        showToast(err.message, true);
+      if (activeHandoffSubmitKey === submitKey) {
+        state.handoffSubmitting = false;
+        activeHandoffSubmitKey = null;
       }
-      renderHandoffCard();
+      const onSameSession = !state.draft && state.currentSessionId === sid;
+      const onSameCard = Boolean(onSameSession && state.handoffCard && state.handoffCard.id === cardID);
+      if (postSucceeded) {
+        showToast((err && err.message) ? err.message : 'Failed to refresh session state', true);
+      } else if (err && err.status === 409) {
+        if (err.code === 'session_busy') {
+          const msg = err.message || 'Session is busy';
+          if (onSameCard) {
+            state.handoffError = msg;
+          }
+          if (onSameSession) {
+            clearStaleWaitingExecLiveTurn(sid, String(msg).includes('waiting_exec'));
+          }
+          showToast(msg, true);
+        } else {
+          if (onSameCard) {
+            state.handoffConsumedOverride = cardID;
+          }
+          showToast('Already consumed (409 CAS conflict)', true);
+        }
+      } else {
+        const msg = (err && err.message) ? err.message : 'Handoff reply failed';
+        if (onSameCard) {
+          state.handoffError = msg;
+        }
+        showToast(msg, true);
+      }
+      if (onSameSession) {
+        renderHandoffCard();
+        if (typeof AceLab.renderComposerActions === 'function') {
+          AceLab.renderComposerActions();
+        }
+      }
     } finally {
-      state.handoffSubmitting = false;
+      if (activeHandoffSubmitKey === submitKey) {
+        state.handoffSubmitting = false;
+        activeHandoffSubmitKey = null;
+      }
     }
   }
 
   function handleHandoffButton(replyID) {
-    if (!state.handoffCard || !state.handoffCard.card || state.handoffSubmitting) return;
+    if (state.draft || !state.currentSessionId || !state.handoffCard || !state.handoffCard.card || state.handoffSubmitting) return;
     if (state.handoffCard.status !== 'pending' || state.handoffConsumedOverride === state.handoffCard.id) return;
     const qr = (state.handoffCard.card.quick_replies || []).find((x) => x.id === replyID);
     if (!qr) return;
@@ -399,11 +488,12 @@
 
     if (qr.run_verify_probe && qr.intent === 'confirm' && qr.action_mode === 'send') {
       clearProbeTimer();
+      const sid = state.currentSessionId;
       const cardID = state.handoffCard.id;
       state.probeTarget = { cardID, replyID: qr.id, replyText: qr.reply_text };
       renderHandoffCard();
       state.probeTimer = setTimeout(() => {
-        if (!state.probeTarget || state.probeTarget.cardID !== cardID) return;
+        if (state.draft || state.currentSessionId !== sid || !state.probeTarget || state.probeTarget.cardID !== cardID) return;
         submitHandoffReply({ card_id: cardID, reply_id: qr.id }).catch((err) => showToast(err.message, true));
       }, PROBE_COUNTDOWN_MS);
       return;
