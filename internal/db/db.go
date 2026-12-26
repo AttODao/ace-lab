@@ -28,6 +28,8 @@ const (
 	DefaultBlobGCGraceSec = 14 * 86400
 	// GeneralProjectToken is indexed in events_fts.project_tokens for Projectless sessions.
 	GeneralProjectToken = "proj:GENERAL"
+	// UserSettingsKey is the primary key in app_settings for persisted UserSettings JSON.
+	UserSettingsKey = "user_settings_v1"
 )
 
 // Sentinel errors returned by Store operations.
@@ -256,6 +258,16 @@ var dbMigrations = []dbMigration{
 		apply: func(ctx context.Context, tx *sql.Tx) error {
 			if _, err := tx.ExecContext(ctx, schemaV3KnowledgeProposalsSQL); err != nil {
 				return fmt.Errorf("db: apply migration v3: %w", err)
+			}
+			return nil
+		},
+	},
+	{
+		version: 4,
+		name:    "0004_app_settings",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, schemaV4AppSettingsSQL); err != nil {
+				return fmt.Errorf("db: apply migration v4: %w", err)
 			}
 			return nil
 		},
@@ -852,4 +864,75 @@ func (s *Store) TransitionKnowledgeProposalStatus(ctx context.Context, id, fromS
 		return KnowledgeProposal{}, fmt.Errorf("db: commit TransitionKnowledgeProposalStatus tx: %w", err)
 	}
 	return updated, nil
+}
+
+// LoadUserSettings loads persisted user settings from the read-only pool.
+// When no row exists, it returns (config.DefaultUserSettings(), false, nil).
+func (s *Store) LoadUserSettings(ctx context.Context) (config.UserSettings, bool, error) {
+	var rawJSON string
+	err := s.reader.QueryRowContext(
+		ctx,
+		`SELECT value_json FROM app_settings WHERE key = ?;`,
+		UserSettingsKey,
+	).Scan(&rawJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return config.DefaultUserSettings(), false, nil
+	}
+	if err != nil {
+		return config.DefaultUserSettings(), false, fmt.Errorf("db: load user settings: %w", err)
+	}
+
+	parsed := config.DefaultUserSettings()
+	if err := json.Unmarshal([]byte(rawJSON), &parsed); err != nil {
+		return config.DefaultUserSettings(), false, fmt.Errorf("db: decode user settings: %w", err)
+	}
+	return config.NormalizeUserSettings(parsed), true, nil
+}
+
+// SaveUserSettings normalizes and persists user settings atomically.
+func (s *Store) SaveUserSettings(ctx context.Context, settings config.UserSettings, nowUnix int64) (retErr error) {
+	clean := config.CloneUserSettings(config.NormalizeUserSettings(settings))
+	payload, err := json.Marshal(clean)
+	if err != nil {
+		return fmt.Errorf("db: marshal user settings: %w", err)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin SaveUserSettings tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO app_settings(key, value_json, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;`,
+		UserSettingsKey, string(payload), nowUnix,
+	); err != nil {
+		return fmt.Errorf("db: save user settings: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit SaveUserSettings tx: %w", err)
+	}
+	return nil
+}
+
+// DeleteUserSettings removes persisted user settings so subsequent loads return defaults.
+func (s *Store) DeleteUserSettings(ctx context.Context) (retErr error) {
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin DeleteUserSettings tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?;`, UserSettingsKey); err != nil {
+		return fmt.Errorf("db: delete user settings: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit DeleteUserSettings tx: %w", err)
+	}
+	return nil
 }

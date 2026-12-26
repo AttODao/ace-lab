@@ -4,7 +4,12 @@ package config
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"sort"
+	"strings"
+
+	"github.com/AttODao/ace-lab/internal/glob"
 )
 
 // ValidEffortLevels enumerates the canonical effort levels supported across engines.
@@ -643,4 +648,292 @@ func (b *Bundle) FindModelCatalogEntry(engineID, modelID string) (ModelCatalogEn
 		}
 	}
 	return ModelCatalogEntry{}, false
+}
+
+// Feature slot identifiers for per-feature model overrides.
+const (
+	FeatureSlotChat      = "chat"
+	FeatureSlotFlowAgent = "flow_agent"
+	FeatureSlotArchitect = "architect"
+)
+
+// AllFeatureSlots lists all canonical feature slots in deterministic display order.
+var AllFeatureSlots = []string{
+	FeatureSlotChat,
+	FeatureSlotFlowAgent,
+	FeatureSlotArchitect,
+}
+
+// BaselineRoleForFeatureSlot maps a feature slot to its baseline routing RoleID.
+func BaselineRoleForFeatureSlot(slot string) (RoleID, bool) {
+	switch slot {
+	case FeatureSlotChat, FeatureSlotFlowAgent:
+		return RoleImplementer, true
+	case FeatureSlotArchitect:
+		return RoleArchitect, true
+	default:
+		return "", false
+	}
+}
+
+// FeatureModelOverride defines an optional per-feature model/engine/profile/effort override.
+type FeatureModelOverride struct {
+	Engine          string `json:"engine,omitempty"`
+	Model           string `json:"model,omitempty"`
+	BehaviorProfile string `json:"behavior_profile,omitempty"`
+	Effort          string `json:"effort,omitempty"`
+}
+
+// UserSettings stores persisted user interface and agent preference settings.
+type UserSettings struct {
+	Theme             string                          `json:"theme"`
+	UILanguage        string                          `json:"ui_language"`
+	AgentLanguage     string                          `json:"agent_language"`
+	DefaultMode       string                          `json:"default_mode"`
+	DefaultUnattended bool                            `json:"default_unattended"`
+	SendKey           string                          `json:"send_key"`
+	ThinkingDisplay   string                          `json:"thinking_display"`
+	FontScale         string                          `json:"font_scale"`
+	CodeWrap          bool                            `json:"code_wrap"`
+	HideFlowSessions  bool                            `json:"hide_flow_sessions"`
+	NotifyBrowser     bool                            `json:"notify_browser"`
+	NotifySound       bool                            `json:"notify_sound"`
+	FeatureModels     map[string]FeatureModelOverride `json:"feature_models"`
+}
+
+// DefaultUserSettings returns the canonical default UserSettings.
+func DefaultUserSettings() UserSettings {
+	return UserSettings{
+		Theme:             "everforest-dark",
+		UILanguage:        "auto",
+		AgentLanguage:     "default",
+		DefaultMode:       "act",
+		DefaultUnattended: false,
+		SendKey:           "enter",
+		ThinkingDisplay:   "collapse_on_reply",
+		FontScale:         "default",
+		CodeWrap:          false,
+		HideFlowSessions:  true,
+		NotifyBrowser:     false,
+		NotifySound:       false,
+		FeatureModels:     map[string]FeatureModelOverride{},
+	}
+}
+
+// IsValidTheme reports whether s is a supported UI theme identifier.
+func IsValidTheme(s string) bool {
+	switch s {
+	case "everforest-dark", "everforest-light", "catppuccin-mocha", "tokyo-night", "gruvbox-dark", "system":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidUILanguage reports whether s is a supported UI language setting.
+func IsValidUILanguage(s string) bool {
+	switch s {
+	case "auto", "en", "ja":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidAgentLanguage reports whether s is a supported agent response language setting.
+func IsValidAgentLanguage(s string) bool {
+	switch s {
+	case "default", "en", "ja":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidDefaultMode reports whether s is a supported default session mode.
+func IsValidDefaultMode(s string) bool {
+	switch s {
+	case "act", "ask_plan":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidSendKey reports whether s is a supported composer send keybinding.
+func IsValidSendKey(s string) bool {
+	switch s {
+	case "enter", "ctrl_enter":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidThinkingDisplay reports whether s is a supported reasoning/thinking display mode.
+func IsValidThinkingDisplay(s string) bool {
+	switch s {
+	case "collapse_on_reply", "always_expanded", "always_collapsed":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidFontScale reports whether s is a supported font scale preset.
+func IsValidFontScale(s string) bool {
+	switch s {
+	case "compact", "default", "comfortable":
+		return true
+	default:
+		return false
+	}
+}
+
+// IsValidFeatureSlot reports whether s is a recognized feature model override slot.
+func IsValidFeatureSlot(s string) bool {
+	_, ok := BaselineRoleForFeatureSlot(s)
+	return ok
+}
+
+// CloneUserSettings returns a deep copy of s with a guaranteed non-nil FeatureModels map.
+func CloneUserSettings(s UserSettings) UserSettings {
+	out := s
+	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
+	for k, v := range s.FeatureModels {
+		out.FeatureModels[k] = v
+	}
+	return out
+}
+
+// NormalizeUserSettings fills invalid or empty enum values from defaults and prunes
+// unknown slots or empty-model entries from FeatureModels. It always returns a valid
+// UserSettings with a non-nil FeatureModels map.
+func NormalizeUserSettings(s UserSettings) UserSettings {
+	def := DefaultUserSettings()
+	out := s
+	if !IsValidTheme(out.Theme) {
+		out.Theme = def.Theme
+	}
+	if !IsValidUILanguage(out.UILanguage) {
+		out.UILanguage = def.UILanguage
+	}
+	if !IsValidAgentLanguage(out.AgentLanguage) {
+		out.AgentLanguage = def.AgentLanguage
+	}
+	if !IsValidDefaultMode(out.DefaultMode) {
+		out.DefaultMode = def.DefaultMode
+	}
+	if !IsValidSendKey(out.SendKey) {
+		out.SendKey = def.SendKey
+	}
+	if !IsValidThinkingDisplay(out.ThinkingDisplay) {
+		out.ThinkingDisplay = def.ThinkingDisplay
+	}
+	if !IsValidFontScale(out.FontScale) {
+		out.FontScale = def.FontScale
+	}
+	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
+	for slot, ov := range s.FeatureModels {
+		if !IsValidFeatureSlot(slot) {
+			continue
+		}
+		model := strings.TrimSpace(ov.Model)
+		if model == "" {
+			continue
+		}
+		out.FeatureModels[slot] = FeatureModelOverride{
+			Engine:          strings.TrimSpace(ov.Engine),
+			Model:           model,
+			BehaviorProfile: strings.TrimSpace(ov.BehaviorProfile),
+			Effort:          strings.TrimSpace(ov.Effort),
+		}
+	}
+	return out
+}
+
+// ResolveFeatureBinding resolves the effective RoleBinding for a feature slot given the loaded
+// config bundle and persisted user settings. If an override is stale or invalid against the
+// current bundle, it falls back to the baseline RoleBinding and reports staleReason.
+func ResolveFeatureBinding(bundle *Bundle, settings UserSettings, slot string) (effective RoleBinding, baseline RoleBinding, overridden bool, staleReason string, ok bool) {
+	if bundle == nil {
+		return RoleBinding{}, RoleBinding{}, false, "", false
+	}
+	baselineRole, validSlot := BaselineRoleForFeatureSlot(slot)
+	if !validSlot {
+		return RoleBinding{}, RoleBinding{}, false, "", false
+	}
+	baseline, found := bundle.Routing.Roles[baselineRole]
+	if !found {
+		return RoleBinding{}, RoleBinding{}, false, "", false
+	}
+	effective = baseline
+
+	ov, has := settings.FeatureModels[slot]
+	if !has {
+		return effective, baseline, false, "", true
+	}
+	model := strings.TrimSpace(ov.Model)
+	if model == "" {
+		return effective, baseline, false, "", true
+	}
+
+	for _, pat := range bundle.Routing.DisallowModels {
+		matched, err := glob.MatchGlobstar(pat, model)
+		if err != nil {
+			return baseline, baseline, false, fmt.Sprintf("invalid disallow pattern %q: %v", pat, err), true
+		}
+		if matched {
+			return baseline, baseline, false, "model is disallowed by routing policy", true
+		}
+	}
+
+	eng := strings.TrimSpace(ov.Engine)
+	prof := strings.TrimSpace(ov.BehaviorProfile)
+	cat, hasCat := bundle.FindModelCatalogEntry(eng, model)
+	if eng == "" && hasCat {
+		eng = strings.TrimSpace(cat.Engine)
+	}
+	if prof == "" && hasCat {
+		prof = strings.TrimSpace(cat.BehaviorProfile)
+	}
+
+	if eng == "" {
+		return baseline, baseline, false, fmt.Sprintf("engine could not be resolved for model %q", model), true
+	}
+	if _, exists := bundle.Engines.Engines[eng]; !exists {
+		return baseline, baseline, false, fmt.Sprintf("engine %q is not configured", eng), true
+	}
+	if prof == "" {
+		return baseline, baseline, false, fmt.Sprintf("behavior profile could not be resolved for model %q", model), true
+	}
+	profSpec, exists := bundle.Profiles[prof]
+	if !exists {
+		return baseline, baseline, false, fmt.Sprintf("behavior profile %q is not configured", prof), true
+	}
+	if profSpec.EditStrategy.Mode == "read_only" {
+		return baseline, baseline, false, fmt.Sprintf("behavior profile %q is read_only", prof), true
+	}
+
+	eff := strings.TrimSpace(ov.Effort)
+	if eff != "" {
+		if !IsValidEffortLevel(eff) {
+			return baseline, baseline, false, fmt.Sprintf("effort %q is invalid", eff), true
+		}
+		if hasCat && !slices.Contains(cat.Efforts, eff) {
+			return baseline, baseline, false, fmt.Sprintf("effort %q is not supported by model %q", eff, model), true
+		}
+	} else if hasCat {
+		eff = strings.TrimSpace(cat.DefaultEffort)
+	}
+
+	vision := hasCat && cat.Vision != nil && *cat.Vision
+	effective = RoleBinding{
+		Engine:          eng,
+		Model:           model,
+		DefaultEffort:   eff,
+		BehaviorProfile: prof,
+		Vision:          vision,
+	}
+	return effective, baseline, true, "", true
 }
