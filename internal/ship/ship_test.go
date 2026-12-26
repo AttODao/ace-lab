@@ -679,6 +679,9 @@ func TestShipMultiTurnPreservesPriorFilesTrackedSkippedAndSymlinkGuard(t *testin
 	if !strings.Contains(runTestGit(t, repoDir, "ls-tree", "-r", "--name-only", *cp2.PostTreeSHA), "t1.txt") {
 		t.Fatalf("cp2 PostTreeSHA missing t1.txt")
 	}
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHA {
+		t.Fatalf(".git/index mutated by multi-turn checkpoints: got %s want %s", gotIdx, indexSHA)
+	}
 
 	// Commit tracked skipped files into HEAD (absent from Turn 2 PreTreeSHA) to prove Rewind never deletes them.
 	writeFile(t, filepath.Join(repoDir, "build", "tracked.o"), "tracked-obj\n", 0o644)

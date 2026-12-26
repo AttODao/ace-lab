@@ -101,7 +101,6 @@ func KillProcessGroup(
 	if !leaderReaped && waitDone != nil {
 		select {
 		case werr := <-waitDone:
-			leaderReaped = true
 			if werr != nil {
 				waitErr = errors.Join(waitErr, werr)
 			}

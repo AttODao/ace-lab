@@ -91,8 +91,8 @@ func TestDetectInlineAPIErrorNarrowingAndToolCallsGuard(t *testing.T) {
 	// ToolCalls > 0 must never trigger ErrInlineAPIError even if text matches an error envelope.
 	drv := &stubInlineDriver{
 		promptResult: SessionPromptResult{
-			Text:      "API Error: upstream overloaded_error (529)",
-			ToolCalls: 1,
+			Text:       "API Error: upstream overloaded_error (529)",
+			ToolCalls:  1,
 			StopReason: "end_turn",
 		},
 	}

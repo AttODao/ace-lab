@@ -243,7 +243,7 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		}
 		select {
 		case sem <- struct{}{}:
-			acquired = true
+			// Semaphore acquired.
 		case <-jobCtx.Done():
 			out := ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
 			finishJob(out)

@@ -827,8 +827,8 @@ type responseRecorderStub struct {
 	body   bytes.Buffer
 }
 
-func (r *responseRecorderStub) Header() http.Header         { return r.header }
-func (r *responseRecorderStub) WriteHeader(code int)        { r.status = code }
+func (r *responseRecorderStub) Header() http.Header  { return r.header }
+func (r *responseRecorderStub) WriteHeader(code int) { r.status = code }
 func (r *responseRecorderStub) Write(p []byte) (int, error) {
 	if r.status == 0 {
 		r.status = http.StatusOK

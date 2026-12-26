@@ -3578,11 +3578,11 @@ func TestRunTurnDoesNotDiscardToolCallsOnInlineErrorText(t *testing.T) {
 }
 
 type replayLoadDriver struct {
-	onUpdate     func(UpdateEvent)
-	failLoad     bool
-	onLoadEmit   func()
-	midPromptCh  chan struct{}
-	releaseCh    chan struct{}
+	onUpdate    func(UpdateEvent)
+	failLoad    bool
+	onLoadEmit  func()
+	midPromptCh chan struct{}
+	releaseCh   chan struct{}
 }
 
 func (d *replayLoadDriver) PID() int            { return 0 }

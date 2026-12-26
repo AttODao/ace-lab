@@ -877,7 +877,8 @@ func (s *fakeServer) runHeartbeatStream(id json.RawMessage, sid, ctrlSock string
 	for {
 		line, rerr := br.ReadString('\n')
 		cmd := strings.TrimSpace(line)
-		if cmd == "hb" {
+		switch cmd {
+		case "hb":
 			hbCount++
 			if uerr := s.sendUpdate(sid, "heartbeat", "", fmt.Sprintf("hb-%d", hbCount)); uerr != nil {
 				return uerr
@@ -885,7 +886,7 @@ func (s *fakeServer) runHeartbeatStream(id json.RawMessage, sid, ctrlSock string
 			if _, werr := io.WriteString(conn, "ok\n"); werr != nil {
 				return werr
 			}
-		} else if cmd == "done" {
+		case "done":
 			if _, werr := io.WriteString(conn, "ok\n"); werr != nil {
 				return werr
 			}
@@ -1121,9 +1122,10 @@ func extractCallMCPDirective(text string) (string, bool) {
 				escaped = false
 				continue
 			}
-			if c == '\\' {
+			switch c {
+			case '\\':
 				escaped = true
-			} else if c == '"' {
+			case '"':
 				inStr = false
 			}
 			continue

@@ -15,4 +15,5 @@ Pure-Go, headless, evidence-first multi-project orchestrator for Bring-Your-Own-
 - Respect strict acyclic layering (`L0` -> `L7`); zero upward or cross-wave imports.
 - Keep Part I (`cmd/`, `internal/`, `examples/`) free of deployment-specific hostnames, paths, viewports, project names, and model pins.
 - Follow anti-slop test rules (`S1`-`S9`): exact assertions and independent fuzz oracles, real `modernc.org/sqlite` files, tri-modal coverage, zero swallowed errors (no `_ = fn()`), zero `time.Sleep` in `*_test.go`, no unconditional `t.Skip()`, isolated temp XDG dirs, and side-effect counters asserted equal to `0` on rejection/rollback paths.
+- After verified implementation work, complete apply-ready preparation by default (`gofmt`, tests, `golangci-lint`, commit, push, downstream flake input update if applicable, and a HandoffCard when host apply requires human execution).
 - Keep all code, comments, commit messages, and documentation in English.
