@@ -59,6 +59,10 @@
     if (dict && Object.prototype.hasOwnProperty.call(dict, key) && typeof AceLab.t === 'function') {
       return AceLab.t(key, vars);
     }
+    if (typeof AceLab.t === 'function') {
+      const translated = AceLab.t(key, vars);
+      if (translated && translated !== key) return translated;
+    }
     const base = (loc === 'ja' && jaFallback) ? jaFallback : (enFallback || (typeof AceLab.t === 'function' ? AceLab.t(key, vars) : key));
     if (vars && typeof vars === 'object') {
       return String(base).replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) =>
@@ -68,6 +72,14 @@
       );
     }
     return String(base);
+  }
+
+  function prefersReducedMotion() {
+    if (typeof window === 'undefined' || !window || typeof window.matchMedia !== 'function') {
+      return false;
+    }
+    const mql = window.matchMedia('(prefers-reduced-motion: reduce)');
+    return Boolean(mql && mql.matches);
   }
 
   function ico(name, size) {
@@ -1226,12 +1238,13 @@
     const targetLeft = Math.max(0, Math.min(maxLeft, Math.round(anchor.focusX - cw / 2)));
     const targetTop = Math.max(0, Math.min(maxTop, Math.round(anchor.focusY - ch / 2)));
 
+    const useSmooth = Boolean(smooth) && !prefersReducedMotion();
     state.flowProgrammaticScroll = true;
     try {
       if (typeof canvas.scrollTo === 'function') {
-        canvas.scrollTo({ left: targetLeft, top: targetTop, behavior: smooth ? 'smooth' : 'auto' });
+        canvas.scrollTo({ left: targetLeft, top: targetTop, behavior: useSmooth ? 'smooth' : 'auto' });
       }
-      if (!smooth || typeof canvas.scrollTo !== 'function') {
+      if (!useSmooth || typeof canvas.scrollTo !== 'function') {
         canvas.scrollLeft = targetLeft;
         canvas.scrollTop = targetTop;
       }
@@ -1297,7 +1310,7 @@
 
     if (runLabel) {
       if (flows.length === 0) {
-        runLabel.innerHTML = `<span>No flow runs</span>`;
+        runLabel.innerHTML = `<span>${esc(tr('flow.no_runs', 'No flow runs'))}</span>`;
       } else {
         const focusedIdx = state.focusedRunId
           ? flows.findIndex((f) => f.id === state.focusedRunId)
@@ -1738,21 +1751,24 @@
   }
 
   function settingsAvailableModels() {
+    const isReadOnly = (m) => typeof AceLab.isReadOnlyModelChoice === 'function' && AceLab.isReadOnlyModelChoice(m);
     const rawList = state.settingsPayload && Array.isArray(state.settingsPayload.available_models) && state.settingsPayload.available_models.length > 0
       ? state.settingsPayload.available_models
-      : null;
+      : (Array.isArray(state.availableModels) && state.availableModels.length > 0 ? state.availableModels : null);
     if (rawList && typeof AceLab.normalizeAvailableModel === 'function') {
       const seen = new Set();
       const out = [];
       for (const item of rawList) {
+        if (isReadOnly(item)) continue;
         const norm = AceLab.normalizeAvailableModel(item);
-        if (!norm || seen.has(norm.key)) continue;
+        if (!norm || seen.has(norm.key) || isReadOnly(norm)) continue;
         seen.add(norm.key);
         out.push(norm);
       }
-      if (out.length > 0) return out;
+      return out;
     }
-    return typeof AceLab.availableModelChoices === 'function' ? AceLab.availableModelChoices() : [];
+    const fallback = typeof AceLab.availableModelChoices === 'function' ? AceLab.availableModelChoices() : [];
+    return fallback.filter((m) => !isReadOnly(m));
   }
 
   function findSettingsModelChoice(modelId, engineId) {
@@ -1792,7 +1808,8 @@
   function scrollToSettingsSection(sec) {
     const target = el(`settings-sec-${sec}`);
     if (target && typeof target.scrollIntoView === 'function') {
-      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+      const reduceMotion = prefersReducedMotion();
+      target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
     }
   }
 
@@ -2263,7 +2280,8 @@
         if (rid) {
           const clusterEl = el(`flow-cluster-${rid}`);
           if (clusterEl && typeof clusterEl.scrollIntoView === 'function') {
-            clusterEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
+            const reduceMotion = prefersReducedMotion();
+            clusterEl.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center', inline: 'center' });
           }
         }
       }).catch((err) => showToast(err.message, true));
