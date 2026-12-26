@@ -8,12 +8,421 @@
   ]);
   const MRU_STORAGE_KEY = 'ace_lab_project_mru_v1';
   const HIDE_FLOW_SESSIONS_KEY = 'ace_lab_hide_flow_sessions_v1';
+  const UI_PREFS_STORAGE_KEY = 'ace_lab_ui_prefs_v1';
   const SESSION_INPUTS_KEY = 'ace_lab_session_inputs_v1';
   const NEW_DRAFTS_KEY = 'ace_lab_new_drafts_v1';
   const MAX_SESSION_INPUTS = 100;
   const MAX_NEW_DRAFTS = 50;
   const PROBE_COUNTDOWN_MS = 2500;
   const MAX_WS_BACKOFF_MS = 10000;
+
+  const VALID_THEMES = new Set([
+    'everforest-dark', 'everforest-light', 'catppuccin-mocha', 'tokyo-night', 'gruvbox-dark', 'system'
+  ]);
+  const VALID_UI_LANGUAGES = new Set(['auto', 'en', 'ja']);
+  const VALID_AGENT_LANGUAGES = new Set(['default', 'en', 'ja']);
+  const VALID_DEFAULT_MODES = new Set(['act', 'ask_plan']);
+  const VALID_SEND_KEYS = new Set(['enter', 'ctrl_enter']);
+  const VALID_THINKING_DISPLAYS = new Set(['collapse_on_reply', 'always_expanded', 'always_collapsed']);
+  const VALID_FONT_SCALES = new Set(['compact', 'default', 'comfortable']);
+  const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
+
+  const DEFAULT_USER_SETTINGS = {
+    theme: 'everforest-dark',
+    ui_language: 'auto',
+    agent_language: 'default',
+    default_mode: 'act',
+    default_unattended: false,
+    send_key: 'enter',
+    thinking_display: 'collapse_on_reply',
+    font_scale: 'default',
+    code_wrap: false,
+    hide_flow_sessions: true,
+    notify_browser: false,
+    notify_sound: false,
+    feature_models: {}
+  };
+
+  function cloneSettings(raw) {
+    const src = raw && typeof raw === 'object' ? raw : DEFAULT_USER_SETTINGS;
+    const out = {
+      theme: src.theme !== undefined ? src.theme : DEFAULT_USER_SETTINGS.theme,
+      ui_language: src.ui_language !== undefined ? src.ui_language : DEFAULT_USER_SETTINGS.ui_language,
+      agent_language: src.agent_language !== undefined ? src.agent_language : DEFAULT_USER_SETTINGS.agent_language,
+      default_mode: src.default_mode !== undefined ? src.default_mode : DEFAULT_USER_SETTINGS.default_mode,
+      default_unattended: typeof src.default_unattended === 'boolean' ? src.default_unattended : DEFAULT_USER_SETTINGS.default_unattended,
+      send_key: src.send_key !== undefined ? src.send_key : DEFAULT_USER_SETTINGS.send_key,
+      thinking_display: src.thinking_display !== undefined ? src.thinking_display : DEFAULT_USER_SETTINGS.thinking_display,
+      font_scale: src.font_scale !== undefined ? src.font_scale : DEFAULT_USER_SETTINGS.font_scale,
+      code_wrap: typeof src.code_wrap === 'boolean' ? src.code_wrap : DEFAULT_USER_SETTINGS.code_wrap,
+      hide_flow_sessions: typeof src.hide_flow_sessions === 'boolean' ? src.hide_flow_sessions : DEFAULT_USER_SETTINGS.hide_flow_sessions,
+      notify_browser: typeof src.notify_browser === 'boolean' ? src.notify_browser : DEFAULT_USER_SETTINGS.notify_browser,
+      notify_sound: typeof src.notify_sound === 'boolean' ? src.notify_sound : DEFAULT_USER_SETTINGS.notify_sound,
+      feature_models: {}
+    };
+    if (src.feature_models && typeof src.feature_models === 'object' && !Array.isArray(src.feature_models)) {
+      for (const slot of Object.keys(src.feature_models)) {
+        const ov = src.feature_models[slot];
+        if (!ov || typeof ov !== 'object') continue;
+        out.feature_models[slot] = {
+          engine: String(ov.engine || ''),
+          model: String(ov.model || ''),
+          behavior_profile: String(ov.behavior_profile || ''),
+          effort: String(ov.effort || '')
+        };
+      }
+    }
+    return out;
+  }
+
+  function normalizeUserSettings(raw) {
+    const src = raw && typeof raw === 'object' ? raw : {};
+    const theme = String(src.theme || '').trim();
+    const uiLang = String(src.ui_language || '').trim();
+    const agentLang = String(src.agent_language || '').trim();
+    const defMode = String(src.default_mode || '').trim();
+    const sendKey = String(src.send_key || '').trim();
+    const thinkDisp = String(src.thinking_display || '').trim();
+    const fontScale = String(src.font_scale || '').trim();
+
+    const out = {
+      theme: VALID_THEMES.has(theme) ? theme : DEFAULT_USER_SETTINGS.theme,
+      ui_language: VALID_UI_LANGUAGES.has(uiLang) ? uiLang : DEFAULT_USER_SETTINGS.ui_language,
+      agent_language: VALID_AGENT_LANGUAGES.has(agentLang) ? agentLang : DEFAULT_USER_SETTINGS.agent_language,
+      default_mode: VALID_DEFAULT_MODES.has(defMode) ? defMode : DEFAULT_USER_SETTINGS.default_mode,
+      default_unattended: typeof src.default_unattended === 'boolean' ? src.default_unattended : DEFAULT_USER_SETTINGS.default_unattended,
+      send_key: VALID_SEND_KEYS.has(sendKey) ? sendKey : DEFAULT_USER_SETTINGS.send_key,
+      thinking_display: VALID_THINKING_DISPLAYS.has(thinkDisp) ? thinkDisp : DEFAULT_USER_SETTINGS.thinking_display,
+      font_scale: VALID_FONT_SCALES.has(fontScale) ? fontScale : DEFAULT_USER_SETTINGS.font_scale,
+      code_wrap: typeof src.code_wrap === 'boolean' ? src.code_wrap : DEFAULT_USER_SETTINGS.code_wrap,
+      hide_flow_sessions: typeof src.hide_flow_sessions === 'boolean' ? src.hide_flow_sessions : DEFAULT_USER_SETTINGS.hide_flow_sessions,
+      notify_browser: typeof src.notify_browser === 'boolean' ? src.notify_browser : DEFAULT_USER_SETTINGS.notify_browser,
+      notify_sound: typeof src.notify_sound === 'boolean' ? src.notify_sound : DEFAULT_USER_SETTINGS.notify_sound,
+      feature_models: {}
+    };
+
+    if (src.feature_models && typeof src.feature_models === 'object' && !Array.isArray(src.feature_models)) {
+      for (const slot of Object.keys(src.feature_models)) {
+        if (!VALID_FEATURE_SLOTS.has(slot)) continue;
+        const ov = src.feature_models[slot];
+        if (!ov || typeof ov !== 'object') continue;
+        const model = String(ov.model || '').trim();
+        if (!model) continue;
+        out.feature_models[slot] = {
+          engine: String(ov.engine || '').trim(),
+          model,
+          behavior_profile: String(ov.behavior_profile || '').trim(),
+          effort: String(ov.effort || '').trim().toLowerCase()
+        };
+      }
+    }
+    return out;
+  }
+
+  const I18N = {
+    en: {
+      'nav.chat': 'Chat',
+      'nav.flow': 'Flow',
+      'nav.flow_dag': 'Flow DAG',
+      'nav.ops': 'Ops',
+      'nav.ops_models': 'Ops and Models',
+      'nav.settings': 'Settings',
+      'nav.sessions': 'Sessions',
+      'sidebar.new': 'New',
+      'sidebar.new_session': 'New session',
+      'sidebar.all_projects': 'All projects',
+      'sidebar.general': 'General',
+      'sidebar.search_placeholder': 'Search (Ctrl+K)…',
+      'sidebar.search_sessions_placeholder': 'Search sessions…',
+      'sidebar.clear_search': 'Clear search',
+      'sidebar.filter_project': 'Filter by project',
+      'sidebar.toggle_flow_sessions': 'Toggle flow worker sessions',
+      'sidebar.toggle_flow_sessions_title': 'Show or hide flow-created worker sessions',
+      'sidebar.needs_attention': 'NEEDS ATTENTION',
+      'sidebar.active_now': 'ACTIVE NOW',
+      'sidebar.recent': 'RECENT',
+      'sidebar.drafts': 'DRAFTS',
+      'sidebar.results': 'RESULTS',
+      'sidebar.draft_badge': 'DRAFT',
+      'sidebar.saved_draft': 'saved draft',
+      'sidebar.discard_draft': 'Discard draft',
+      'sidebar.right_click_hint': 'Right-click items for menu',
+      'sidebar.no_recent': 'No recent sessions.',
+      'sidebar.no_matches': 'No matching sessions.',
+      'chat.files': 'Files',
+      'chat.ask': 'Ask',
+      'chat.act': 'Act',
+      'chat.input_placeholder': 'Type a message or paste an image…',
+      'chat.input_placeholder_ctrl': 'Type a message (Ctrl+Enter to send)…',
+      'chat.jump_live': 'Jump to live output',
+      'chat.new_draft': 'New draft',
+      'chat.select_session': 'Select or create a session',
+      'flow.new_flow': 'New Flow',
+      'flow.no_runs': 'No flow runs',
+      'ops.title': 'Ops & System',
+      'palette.open_settings': 'Open Settings',
+      'palette.open_ops': 'Open Ops',
+      'palette.settings_models': 'Settings: Models & Features',
+      'palette.settings_appearance': 'Settings: Appearance',
+      'palette.settings_behavior': 'Settings: Chat & Behavior',
+      'settings.title': 'Settings',
+      'settings.subtitle': 'Customize models, appearance, chat behavior, and notifications.',
+      'settings.section.models': 'Models',
+      'settings.section.models_title': 'Models & Features',
+      'settings.section.models_desc': 'Choose which model handles each workflow slot. Unset slots inherit your routing config.',
+      'settings.section.appearance': 'Appearance',
+      'settings.section.appearance_title': 'Appearance & Language',
+      'settings.section.appearance_desc': 'Adjust color theme, typography scale, code wrapping, and display language.',
+      'settings.section.behavior': 'Behavior',
+      'settings.section.behavior_title': 'Chat & Behavior',
+      'settings.section.behavior_desc': 'Configure new session defaults, send shortcut, reasoning display, and sidebar filtering.',
+      'settings.section.notifications': 'Notifications',
+      'settings.section.notifications_title': 'Notifications & Sound',
+      'settings.section.notifications_desc': 'Get alerted when a session needs attention, finishes a turn, or raises a handoff card.',
+      'settings.section.system': 'System',
+      'settings.section.system_title': 'System & Reset',
+      'settings.section.system_desc': 'Inspect workspace runtime details and reset all saved preferences.',
+      'settings.slot.chat.title': 'Chat',
+      'settings.slot.chat.desc': 'Default model for new interactive chat sessions and drafts.',
+      'settings.slot.flow_agent.title': 'Flow Agent',
+      'settings.slot.flow_agent.desc': 'Model used by agent nodes spawned inside Flow DAG runs.',
+      'settings.slot.architect.title': 'Architect',
+      'settings.slot.architect.desc': 'Model used for planning, architecture design, and spec synthesis.',
+      'settings.slot.model_label': 'Model',
+      'settings.slot.effort_label': 'Reasoning effort',
+      'settings.slot.use_config_default': 'Config default',
+      'settings.slot.default_badge': 'Default',
+      'settings.slot.override_badge': 'Override',
+      'settings.slot.stale_badge': 'Stale override',
+      'settings.slot.reset_slot': 'Reset to default',
+      'settings.slot.baseline_hint': 'Baseline: {model}',
+      'settings.slot.no_models': 'No models available in catalog.',
+      'settings.theme.label': 'Theme',
+      'settings.theme.desc': 'Color palette applied across the entire workspace.',
+      'settings.theme.everforest-dark': 'Everforest Dark',
+      'settings.theme.everforest-light': 'Everforest Light',
+      'settings.theme.catppuccin-mocha': 'Catppuccin Mocha',
+      'settings.theme.tokyo-night': 'Tokyo Night',
+      'settings.theme.gruvbox-dark': 'Gruvbox Dark',
+      'settings.theme.system': 'System',
+      'settings.font_scale.label': 'Font scale',
+      'settings.font_scale.desc': 'Adjust interface text density.',
+      'settings.font_scale.compact': 'Compact',
+      'settings.font_scale.default': 'Default',
+      'settings.font_scale.comfortable': 'Comfortable',
+      'settings.code_wrap.label': 'Wrap long code lines',
+      'settings.code_wrap.desc': 'Soft-wrap long lines in code blocks and diffs instead of horizontal scrolling.',
+      'settings.ui_language.label': 'Interface language',
+      'settings.ui_language.desc': 'Language used for menus, buttons, and labels.',
+      'settings.ui_language.auto': 'Auto (Browser)',
+      'settings.ui_language.en': 'English',
+      'settings.ui_language.ja': '日本語',
+      'settings.agent_language.label': 'Agent response language',
+      'settings.agent_language.desc': 'Preferred language directive appended to agent turns.',
+      'settings.agent_language.default': 'Default (Model / Prompt)',
+      'settings.agent_language.en': 'English',
+      'settings.agent_language.ja': 'Japanese',
+      'settings.default_mode.label': 'Default session mode',
+      'settings.default_mode.desc': 'Initial Ask or Act mode for newly created drafts.',
+      'settings.default_mode.act': 'Act',
+      'settings.default_mode.ask_plan': 'Ask',
+      'settings.default_unattended.label': 'Unattended Auto by default',
+      'settings.default_unattended.desc': 'Enable autonomous reversible decisions on new sessions automatically.',
+      'settings.send_key.label': 'Send shortcut',
+      'settings.send_key.desc': 'Keyboard shortcut to submit messages in the desktop composer.',
+      'settings.send_key.enter': 'Enter to send',
+      'settings.send_key.ctrl_enter': 'Ctrl+Enter to send',
+      'settings.thinking_display.label': 'Reasoning trace display',
+      'settings.thinking_display.desc': 'Control how model thinking blocks expand or collapse.',
+      'settings.thinking_display.collapse_on_reply': 'Collapse on reply',
+      'settings.thinking_display.always_expanded': 'Always expanded',
+      'settings.thinking_display.always_collapsed': 'Always collapsed',
+      'settings.hide_flow_sessions.label': 'Hide flow worker sessions',
+      'settings.hide_flow_sessions.desc': 'Keep Flow-spawned worker sessions out of the main sidebar list.',
+      'settings.notify_browser.label': 'Browser notifications',
+      'settings.notify_browser.desc': 'Show desktop notifications for handoff cards and completed turns.',
+      'settings.notify_sound.label': 'Notification chime',
+      'settings.notify_sound.desc': 'Play a subtle chime when attention is needed.',
+      'settings.notify_permission.label': 'Notification permission',
+      'settings.notify_permission.request': 'Request permission',
+      'settings.notify_permission.test': 'Test notification',
+      'settings.notify_sound.test': 'Test chime',
+      'settings.notify_test.title': 'ace-lab notification test',
+      'settings.notify_test.body': 'Browser notifications are working.',
+      'settings.perm.granted': 'Granted',
+      'settings.perm.default': 'Not requested',
+      'settings.perm.denied': 'Blocked',
+      'settings.perm.unavailable': 'Unavailable',
+      'settings.status.saved': 'Saved',
+      'settings.status.saving': 'Saving…',
+      'settings.status.error': 'Save failed',
+      'settings.status.retry': 'Retry',
+      'settings.system.version': 'Version',
+      'settings.system.revision': 'Settings revision',
+      'settings.system.config_dir': 'Config directory',
+      'settings.system.state_dir': 'State directory',
+      'settings.system.engines': 'Configured engines',
+      'settings.system.models': 'Catalog models',
+      'settings.system.projects': 'Registered projects',
+      'settings.system.open_ops': 'Open Ops & Inspector',
+      'settings.reset.title': 'Reset settings',
+      'settings.reset.desc': 'Restore all UI preferences and model overrides to factory defaults.',
+      'settings.reset.arm': 'Reset all settings',
+      'settings.reset.confirm': 'Confirm reset',
+      'settings.reset.done': 'All settings reset to defaults'
+    },
+    ja: {
+      'nav.chat': 'チャット',
+      'nav.flow': 'フロー',
+      'nav.flow_dag': 'フロー DAG',
+      'nav.ops': '運用',
+      'nav.ops_models': '運用・モデル',
+      'nav.settings': '設定',
+      'nav.sessions': 'セッション',
+      'sidebar.new': '新規',
+      'sidebar.new_session': '新規セッション',
+      'sidebar.all_projects': 'すべてのプロジェクト',
+      'sidebar.general': '全般',
+      'sidebar.search_placeholder': '検索 (Ctrl+K)…',
+      'sidebar.search_sessions_placeholder': 'セッションを検索…',
+      'sidebar.clear_search': '検索をクリア',
+      'sidebar.filter_project': 'プロジェクトで絞り込む',
+      'sidebar.toggle_flow_sessions': 'フローワーカーセッションを表示切替',
+      'sidebar.toggle_flow_sessions_title': 'フローが作成したワーカーセッションの表示・非表示を切り替え',
+      'sidebar.needs_attention': '要対応',
+      'sidebar.active_now': '実行中',
+      'sidebar.recent': '最近',
+      'sidebar.drafts': '下書き',
+      'sidebar.results': '検索結果',
+      'sidebar.draft_badge': '下書き',
+      'sidebar.saved_draft': '保存済みの下書き',
+      'sidebar.discard_draft': '下書きを削除',
+      'sidebar.right_click_hint': '右クリックでメニュー表示',
+      'sidebar.no_recent': '最近のセッションはありません。',
+      'sidebar.no_matches': '一致するセッションがありません。',
+      'chat.files': 'ファイル',
+      'chat.ask': 'Ask',
+      'chat.act': 'Act',
+      'chat.input_placeholder': 'メッセージを入力、または画像を貼り付け…',
+      'chat.input_placeholder_ctrl': 'メッセージを入力 (Ctrl+Enter で送信)…',
+      'chat.jump_live': '最新の出力へ移動',
+      'chat.new_draft': '新しい下書き',
+      'chat.select_session': 'セッションを選択または作成',
+      'flow.new_flow': '新規フロー',
+      'flow.no_runs': 'フロー実行なし',
+      'ops.title': '運用・システム',
+      'palette.open_settings': '設定を開く',
+      'palette.open_ops': '運用を開く',
+      'palette.settings_models': '設定: モデルと機能',
+      'palette.settings_appearance': '設定: 外観',
+      'palette.settings_behavior': '設定: チャットと動作',
+      'settings.title': '設定',
+      'settings.subtitle': 'モデル、外観、チャット動作、通知を設定します。',
+      'settings.section.models': 'モデル',
+      'settings.section.models_title': 'モデルと機能',
+      'settings.section.models_desc': '各機能スロットで使用するモデルを選択します。未設定の場合はルーティング設定を引き継ぎます。',
+      'settings.section.appearance': '外観',
+      'settings.section.appearance_title': '外観と言語',
+      'settings.section.appearance_desc': 'カラーテーマ、文字サイズ、コード折り返し、表示言語を調整します。',
+      'settings.section.behavior': '動作',
+      'settings.section.behavior_title': 'チャットと動作',
+      'settings.section.behavior_desc': '新規セッションの既定値、送信ショートカット、思考表示、サイドバー表示を設定します。',
+      'settings.section.notifications': '通知',
+      'settings.section.notifications_title': '通知とサウンド',
+      'settings.section.notifications_desc': 'セッションが要対応・完了・ハンドオフ待ちになった際に通知します。',
+      'settings.section.system': 'システム',
+      'settings.section.system_title': 'システムとリセット',
+      'settings.section.system_desc': 'ランタイム情報を確認し、保存済み設定を初期化します。',
+      'settings.slot.chat.title': 'チャット',
+      'settings.slot.chat.desc': '新規チャットセッションおよび下書きの既定モデル。',
+      'settings.slot.flow_agent.title': 'フローエージェント',
+      'settings.slot.flow_agent.desc': 'フロー DAG 内のエージェントノードが使用するモデル。',
+      'settings.slot.architect.title': 'アーキテクト',
+      'settings.slot.architect.desc': '設計・計画・仕様整理に使用するモデル。',
+      'settings.slot.model_label': 'モデル',
+      'settings.slot.effort_label': '推論強度',
+      'settings.slot.use_config_default': '設定ファイルの既定値',
+      'settings.slot.default_badge': '既定',
+      'settings.slot.override_badge': '上書き中',
+      'settings.slot.stale_badge': '無効な上書き',
+      'settings.slot.reset_slot': '既定に戻す',
+      'settings.slot.baseline_hint': 'ベースライン: {model}',
+      'settings.slot.no_models': '利用可能なモデルがカタログにありません。',
+      'settings.theme.label': 'テーマ',
+      'settings.theme.desc': 'ワークスペース全体に適用されるカラーパレット。',
+      'settings.theme.everforest-dark': 'Everforest Dark',
+      'settings.theme.everforest-light': 'Everforest Light',
+      'settings.theme.catppuccin-mocha': 'Catppuccin Mocha',
+      'settings.theme.tokyo-night': 'Tokyo Night',
+      'settings.theme.gruvbox-dark': 'Gruvbox Dark',
+      'settings.theme.system': 'システム連動',
+      'settings.font_scale.label': '文字サイズ',
+      'settings.font_scale.desc': 'UI の文字サイズと情報密度を調整します。',
+      'settings.font_scale.compact': 'コンパクト',
+      'settings.font_scale.default': '標準',
+      'settings.font_scale.comfortable': 'ゆったり',
+      'settings.code_wrap.label': '長いコード行を折り返す',
+      'settings.code_wrap.desc': 'コードブロックや差分で横スクロールせずに長い行を折り返します。',
+      'settings.ui_language.label': '表示言語',
+      'settings.ui_language.desc': 'メニューやボタン、ラベルの表示言語。',
+      'settings.ui_language.auto': '自動 (ブラウザ設定)',
+      'settings.ui_language.en': 'English',
+      'settings.ui_language.ja': '日本語',
+      'settings.agent_language.label': 'エージェントの応答言語',
+      'settings.agent_language.desc': 'エージェントの応答時に指示する言語設定。',
+      'settings.agent_language.default': '既定 (モデル・プロンプト任せ)',
+      'settings.agent_language.en': '英語',
+      'settings.agent_language.ja': '日本語',
+      'settings.default_mode.label': '新規セッションの既定モード',
+      'settings.default_mode.desc': '新しい下書き作成時の Ask / Act モード既定値。',
+      'settings.default_mode.act': 'Act',
+      'settings.default_mode.ask_plan': 'Ask',
+      'settings.default_unattended.label': '既定で Unattended Auto を有効化',
+      'settings.default_unattended.desc': '新規セッション作成時に可逆な自律判断を自動で有効にします。',
+      'settings.send_key.label': '送信ショートカット',
+      'settings.send_key.desc': 'デスクトップ入力欄でメッセージを送信するキー操作。',
+      'settings.send_key.enter': 'Enter で送信',
+      'settings.send_key.ctrl_enter': 'Ctrl+Enter で送信',
+      'settings.thinking_display.label': '思考トレースの表示',
+      'settings.thinking_display.desc': 'モデルの思考ブロックの開閉動作を設定します。',
+      'settings.thinking_display.collapse_on_reply': '応答開始で折りたたむ',
+      'settings.thinking_display.always_expanded': '常に展開',
+      'settings.thinking_display.always_collapsed': '常に折りたたむ',
+      'settings.hide_flow_sessions.label': 'フローワーカーセッションを非表示',
+      'settings.hide_flow_sessions.desc': 'フローから起動されたワーカーセッションをサイドバー一覧から隠します。',
+      'settings.notify_browser.label': 'ブラウザ通知',
+      'settings.notify_browser.desc': 'ハンドオフやターン完了時にデスクトップ通知を表示します。',
+      'settings.notify_sound.label': '通知チャイム',
+      'settings.notify_sound.desc': '要対応イベント時に控えめなチャイム音を鳴らします。',
+      'settings.notify_permission.label': '通知の許可状態',
+      'settings.notify_permission.request': '許可をリクエスト',
+      'settings.notify_permission.test': '通知をテスト',
+      'settings.notify_sound.test': 'チャイムをテスト',
+      'settings.notify_test.title': 'ace-lab 通知テスト',
+      'settings.notify_test.body': 'ブラウザ通知は正常に動作しています。',
+      'settings.perm.granted': '許可済み',
+      'settings.perm.default': '未要求',
+      'settings.perm.denied': 'ブロック中',
+      'settings.perm.unavailable': '利用不可',
+      'settings.status.saved': '保存済み',
+      'settings.status.saving': '保存中…',
+      'settings.status.error': '保存に失敗しました',
+      'settings.status.retry': '再試行',
+      'settings.system.version': 'バージョン',
+      'settings.system.revision': '設定リビジョン',
+      'settings.system.config_dir': '設定ディレクトリ',
+      'settings.system.state_dir': '状態ディレクトリ',
+      'settings.system.engines': '設定済みエンジン',
+      'settings.system.models': 'カタログモデル数',
+      'settings.system.projects': '登録プロジェクト数',
+      'settings.system.open_ops': '運用・インスペクタを開く',
+      'settings.reset.title': '設定のリセット',
+      'settings.reset.desc': 'すべてのUI設定とモデル上書きを初期値に戻します。',
+      'settings.reset.arm': 'すべての設定をリセット',
+      'settings.reset.confirm': 'リセットを確定',
+      'settings.reset.done': 'すべての設定を初期値に戻しました'
+    }
+  };
 
   function readHideFlowSessions() {
     try {
@@ -134,7 +543,15 @@
     fileError: '',
     fileLoading: false,
     fileLoadSeq: 0,
-    clientMsgSeq: 0
+    clientMsgSeq: 0,
+    settings: cloneSettings(DEFAULT_USER_SETTINGS),
+    settingsRevision: 0,
+    settingsPayload: null,
+    settingsSaveState: 'idle',
+    settingsError: '',
+    settingsSection: 'models',
+    settingsResetArmedUntil: 0,
+    notifiedEventSeqs: new Set()
   };
 
   const views = Object.create(null);
@@ -388,6 +805,10 @@
   function setHideFlowSessions(hidden) {
     const next = Boolean(hidden);
     state.hideFlowSessions = next;
+    if (state.settings && typeof state.settings === 'object') {
+      state.settings.hide_flow_sessions = next;
+      saveUIPrefsToStorage(state.settings);
+    }
     try {
       localStorage.setItem(HIDE_FLOW_SESSIONS_KEY, next ? '1' : '0');
     } catch (err) {
@@ -884,6 +1305,7 @@
       attachments: cloneAttachments(raw.attachments),
       mode: raw.mode === 'ask_plan' ? 'ask_plan' : 'act',
       unattended_mode: Boolean(raw.unattended_mode),
+      user_overridden_controls: Boolean(raw.user_overridden_controls),
       role_id: String(raw.role_id || 'implementer'),
       model_id: raw.model_id ? String(raw.model_id) : null,
       engine_id: raw.engine_id ? String(raw.engine_id) : null,
@@ -1089,6 +1511,564 @@
     return d.toISOString().slice(0, 16).replace('T', ' ');
   }
 
+  /* ===== i18n, User Settings, Sync & Notifications ===== */
+  function resolveEffectiveLocale(pref) {
+    const raw = String(pref || (state.settings && state.settings.ui_language) || 'auto').trim().toLowerCase();
+    if (raw === 'ja') return 'ja';
+    if (raw === 'en') return 'en';
+    try {
+      if (typeof navigator !== 'undefined' && navigator) {
+        const langs = Array.isArray(navigator.languages) && navigator.languages.length > 0
+          ? navigator.languages
+          : (navigator.language ? [navigator.language] : []);
+        for (const item of langs) {
+          const code = String(item || '').trim().toLowerCase();
+          if (code === 'ja' || code.startsWith('ja-')) return 'ja';
+          if (code === 'en' || code.startsWith('en-')) return 'en';
+        }
+      }
+    } catch (err) {
+      // Ignore restricted navigator environments.
+    }
+    return 'en';
+  }
+
+  function translateForLocale(loc, key, vars) {
+    const k = String(key || '');
+    const dict = I18N[loc] || I18N.en;
+    let str = Object.prototype.hasOwnProperty.call(dict, k)
+      ? dict[k]
+      : (Object.prototype.hasOwnProperty.call(I18N.en, k) ? I18N.en[k] : k);
+    if (vars && typeof vars === 'object') {
+      str = String(str).replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => {
+        if (Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null) {
+          return String(vars[name]);
+        }
+        return match;
+      });
+    }
+    return String(str);
+  }
+
+  function t(key, vars) {
+    return translateForLocale(resolveEffectiveLocale(state.settings && state.settings.ui_language), key, vars);
+  }
+
+  function updateComposerPlaceholder(settings, forcedLocale) {
+    const s = settings || state.settings || DEFAULT_USER_SETTINGS;
+    const inp = el('chat-in');
+    if (!inp) return;
+    const loc = forcedLocale || resolveEffectiveLocale(s.ui_language);
+    const key = s.send_key === 'ctrl_enter' ? 'chat.input_placeholder_ctrl' : 'chat.input_placeholder';
+    const nextPh = translateForLocale(loc, key);
+    inp.placeholder = nextPh;
+    if (typeof inp.setAttribute === 'function') {
+      inp.setAttribute('placeholder', nextPh);
+    }
+  }
+
+  function applyLanguageToDOM(pref) {
+    const loc = resolveEffectiveLocale(pref);
+    try {
+      const root = (typeof document !== 'undefined' && document && document.documentElement) ? document.documentElement : null;
+      if (root) {
+        root.lang = loc;
+        if (typeof root.setAttribute === 'function') {
+          root.setAttribute('lang', loc);
+        }
+      }
+      if (typeof document !== 'undefined' && document && typeof document.querySelectorAll === 'function') {
+        const readAttr = (node, dataKey, attrName) => {
+          if (!node) return '';
+          if (node.dataset && node.dataset[dataKey]) return node.dataset[dataKey];
+          if (typeof node.getAttribute === 'function') return node.getAttribute(attrName) || '';
+          return '';
+        };
+        const textNodes = document.querySelectorAll('[data-i18n]');
+        if (textNodes && typeof textNodes.forEach === 'function') {
+          textNodes.forEach((node) => {
+            const key = readAttr(node, 'i18n', 'data-i18n');
+            if (key) node.textContent = translateForLocale(loc, key);
+          });
+        }
+        const phNodes = document.querySelectorAll('[data-i18n-placeholder]');
+        if (phNodes && typeof phNodes.forEach === 'function') {
+          phNodes.forEach((node) => {
+            const key = readAttr(node, 'i18nPlaceholder', 'data-i18n-placeholder');
+            if (key) {
+              const effectiveKey = (node.id === 'chat-in' && state.settings && state.settings.send_key === 'ctrl_enter')
+                ? 'chat.input_placeholder_ctrl'
+                : key;
+              const val = translateForLocale(loc, effectiveKey);
+              node.placeholder = val;
+              if (typeof node.setAttribute === 'function') node.setAttribute('placeholder', val);
+            }
+          });
+        }
+        const ariaNodes = document.querySelectorAll('[data-i18n-aria]');
+        if (ariaNodes && typeof ariaNodes.forEach === 'function') {
+          ariaNodes.forEach((node) => {
+            const key = readAttr(node, 'i18nAria', 'data-i18n-aria');
+            if (key && typeof node.setAttribute === 'function') {
+              node.setAttribute('aria-label', translateForLocale(loc, key));
+            }
+          });
+        }
+        const titleNodes = document.querySelectorAll('[data-i18n-title]');
+        if (titleNodes && typeof titleNodes.forEach === 'function') {
+          titleNodes.forEach((node) => {
+            const key = readAttr(node, 'i18nTitle', 'data-i18n-title');
+            if (key) {
+              const val = translateForLocale(loc, key);
+              node.title = val;
+              if (typeof node.setAttribute === 'function') node.setAttribute('title', val);
+            }
+          });
+        }
+      }
+    } catch (err) {
+      // Ignore DOM environments without full element APIs.
+    }
+    updateComposerPlaceholder(state.settings, loc);
+    return loc;
+  }
+
+  function resolveEffectiveTheme(themePref) {
+    const raw = String(themePref || (state.settings && state.settings.theme) || DEFAULT_USER_SETTINGS.theme).trim();
+    const theme = VALID_THEMES.has(raw) ? raw : DEFAULT_USER_SETTINGS.theme;
+    if (theme === 'system') {
+      try {
+        if (typeof window !== 'undefined' && window && typeof window.matchMedia === 'function') {
+          const mq = window.matchMedia('(prefers-color-scheme: light)');
+          if (mq && mq.matches) return 'everforest-light';
+        }
+      } catch (err) {
+        // Ignore matchMedia errors in headless environments.
+      }
+      return 'everforest-dark';
+    }
+    return theme;
+  }
+
+  function saveUIPrefsToStorage(settings) {
+    const s = normalizeUserSettings(settings || state.settings);
+    const payload = {
+      theme: s.theme,
+      ui_language: s.ui_language,
+      font_scale: s.font_scale,
+      code_wrap: Boolean(s.code_wrap),
+      hide_flow_sessions: Boolean(s.hide_flow_sessions)
+    };
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.setItem === 'function') {
+        localStorage.setItem(UI_PREFS_STORAGE_KEY, JSON.stringify(payload));
+      }
+    } catch (err) {
+      // Ignore storage quota or private browsing errors.
+    }
+    return payload;
+  }
+
+  function applySettingsToDOM(settings) {
+    const s = normalizeUserSettings(settings || state.settings);
+    const effectiveTheme = resolveEffectiveTheme(s.theme);
+    try {
+      const root = (typeof document !== 'undefined' && document && document.documentElement) ? document.documentElement : null;
+      if (root && typeof root.setAttribute === 'function') {
+        root.setAttribute('data-theme', effectiveTheme);
+        root.setAttribute('data-font-scale', s.font_scale);
+        root.setAttribute('data-code-wrap', s.code_wrap ? 'true' : 'false');
+      }
+    } catch (err) {
+      // Ignore DOM environments without documentElement.
+    }
+    applyLanguageToDOM(s.ui_language);
+    updateComposerPlaceholder(s);
+    return s;
+  }
+
+  function loadUIPrefsFromStorage() {
+    const merged = cloneSettings(state.settings || DEFAULT_USER_SETTINGS);
+    let hasStoredHideFlow = false;
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.getItem === 'function') {
+        const raw = localStorage.getItem(UI_PREFS_STORAGE_KEY);
+        if (raw) {
+          const parsed = JSON.parse(raw);
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+            if (typeof parsed.theme === 'string') merged.theme = parsed.theme;
+            if (typeof parsed.ui_language === 'string') merged.ui_language = parsed.ui_language;
+            if (typeof parsed.font_scale === 'string') merged.font_scale = parsed.font_scale;
+            if (typeof parsed.code_wrap === 'boolean') merged.code_wrap = parsed.code_wrap;
+            if (typeof parsed.hide_flow_sessions === 'boolean') {
+              merged.hide_flow_sessions = parsed.hide_flow_sessions;
+              hasStoredHideFlow = true;
+            }
+          }
+        }
+      }
+    } catch (err) {
+      // Ignore malformed stored UI prefs.
+    }
+    if (!hasStoredHideFlow) {
+      merged.hide_flow_sessions = readHideFlowSessions();
+    }
+    const normalized = normalizeUserSettings(merged);
+    state.settings = normalized;
+    state.hideFlowSessions = Boolean(normalized.hide_flow_sessions);
+    applySettingsToDOM(normalized);
+    return normalized;
+  }
+
+  let settingsPatchChain = Promise.resolve();
+  let pendingSettingsPatches = 0;
+  let lastConfirmedSettings = null;
+
+  function renderSettingsIfOpen() {
+    if (state.view !== 'settings') return;
+    if (typeof AceLab.renderSettingsView === 'function') {
+      AceLab.renderSettingsView();
+    } else if (views.settings && typeof views.settings.render === 'function') {
+      views.settings.render();
+    }
+  }
+
+  function extractDefaultChatModel(resp) {
+    if (!resp || typeof resp !== 'object') return null;
+    if (resp.default_chat_model && typeof resp.default_chat_model === 'object' && resp.default_chat_model.model_id) {
+      return resp.default_chat_model;
+    }
+    if (Array.isArray(resp.feature_slots)) {
+      const chatSlot = resp.feature_slots.find((s) => s && s.slot === 'chat');
+      const eff = chatSlot && chatSlot.effective;
+      if (eff && (eff.model || eff.model_id)) {
+        return {
+          engine_id: eff.engine || eff.engine_id || '',
+          model_id: eff.model || eff.model_id || '',
+          behavior_profile_id: eff.behavior_profile || eff.behavior_profile_id || '',
+          effort: eff.effort || eff.default_effort || ''
+        };
+      }
+    }
+    return null;
+  }
+
+  function mergePartialSettings(base, patch) {
+    const merged = cloneSettings(base || DEFAULT_USER_SETTINGS);
+    if (!patch || typeof patch !== 'object') return normalizeUserSettings(merged);
+    for (const key of Object.keys(patch)) {
+      if (key === 'feature_models') {
+        const fm = patch.feature_models;
+        if (fm === null) {
+          merged.feature_models = {};
+        } else if (fm && typeof fm === 'object' && !Array.isArray(fm)) {
+          for (const slot of Object.keys(fm)) {
+            if (!VALID_FEATURE_SLOTS.has(slot)) continue;
+            const ov = fm[slot];
+            if (!ov || typeof ov !== 'object' || !String(ov.model || '').trim()) {
+              delete merged.feature_models[slot];
+            } else {
+              merged.feature_models[slot] = Object.assign({}, ov);
+            }
+          }
+        }
+      } else {
+        merged[key] = patch[key];
+      }
+    }
+    return normalizeUserSettings(merged);
+  }
+
+  function applyResolvedSettings(rawSettings, revision, defaultChatModel, opts) {
+    const force = Boolean(opts && opts.force);
+    const hasRev = typeof revision === 'number' && Number.isFinite(revision) && revision > 0;
+    if (hasRev && revision < state.settingsRevision && !force) {
+      return false;
+    }
+    const prevHideFlow = Boolean(state.hideFlowSessions);
+    const prevLang = state.settings ? state.settings.ui_language : DEFAULT_USER_SETTINGS.ui_language;
+    const next = normalizeUserSettings(rawSettings);
+    state.settings = next;
+    if (hasRev) {
+      state.settingsRevision = revision;
+    } else if (force && typeof revision === 'number' && Number.isFinite(revision) && revision >= 0) {
+      state.settingsRevision = revision;
+    }
+    state.hideFlowSessions = Boolean(next.hide_flow_sessions);
+    if (!(opts && opts.skipStorage)) {
+      saveUIPrefsToStorage(next);
+    }
+    applySettingsToDOM(next);
+    if (pendingSettingsPatches === 0) {
+      lastConfirmedSettings = cloneSettings(next);
+    }
+
+    if (defaultChatModel && typeof defaultChatModel === 'object' && defaultChatModel.model_id) {
+      const mId = String(defaultChatModel.model_id || '').trim();
+      const eId = String(defaultChatModel.engine_id || '').trim();
+      const matched = findModelChoice(mId, eId);
+      state.defaultRoleModel = {
+        engine_id: eId,
+        model_id: mId,
+        behavior_profile_id: String(defaultChatModel.behavior_profile_id || '').trim(),
+        effort: resolveEffortForModel(matched, defaultChatModel.effort || '')
+      };
+    }
+
+    if (
+      state.draft &&
+      !hasDraftContent(state.draft) &&
+      !state.draft.explicitly_saved &&
+      !state.draft.user_overridden_controls
+    ) {
+      const nextMode = next.default_mode === 'ask_plan' ? 'ask_plan' : 'act';
+      const nextUnatt = Boolean(next.default_unattended);
+      state.draft.mode = nextMode;
+      state.draft.unattended_mode = nextUnatt;
+      state.draftMode = nextMode;
+      state.draftUnattended = nextUnatt;
+
+      const choices = availableModelChoices();
+      const defRef = state.defaultRoleModel || (choices.length > 0 ? choices[0] : null);
+      if (defRef) {
+        const defChoice = findModelChoice(defRef.model_id, defRef.engine_id);
+        state.draft.model_id = defRef.model_id || null;
+        state.draft.engine_id = defRef.engine_id || null;
+        state.draft.behavior_profile_id = defRef.behavior_profile_id || null;
+        state.draft.effort = resolveEffortForModel(defChoice, defRef.effort || '') || '';
+      }
+      if (typeof AceLab.renderComposerActions === 'function') {
+        AceLab.renderComposerActions();
+      }
+      if (typeof AceLab.renderLockAndUnattended === 'function') {
+        AceLab.renderLockAndUnattended();
+      }
+    }
+
+    if (state.hydrated && (prevHideFlow !== state.hideFlowSessions || prevLang !== next.ui_language)) {
+      if (typeof AceLab.renderSidebar === 'function') {
+        AceLab.renderSidebar();
+      }
+    }
+    return true;
+  }
+
+  function removeStorageKeySafe(key) {
+    try {
+      if (typeof localStorage !== 'undefined' && localStorage && typeof localStorage.removeItem === 'function') {
+        localStorage.removeItem(key);
+      }
+    } catch (err) {
+      // Ignore storage errors in restricted environments.
+    }
+  }
+
+  function patchSettings(partialPatch) {
+    if (!partialPatch || typeof partialPatch !== 'object') {
+      return Promise.resolve(state.settings);
+    }
+    if (pendingSettingsPatches === 0) {
+      lastConfirmedSettings = cloneSettings(state.settings);
+    }
+    pendingSettingsPatches++;
+
+    const optimistic = mergePartialSettings(state.settings, partialPatch);
+    state.settings = optimistic;
+    state.hideFlowSessions = Boolean(optimistic.hide_flow_sessions);
+    saveUIPrefsToStorage(optimistic);
+    applySettingsToDOM(optimistic);
+    state.settingsSaveState = 'saving';
+    state.settingsError = '';
+    renderSettingsIfOpen();
+
+    const task = async () => {
+      const rollbackSnapshot = cloneSettings(lastConfirmedSettings || DEFAULT_USER_SETTINGS);
+      try {
+        const resp = await apiFetch('/api/v1/settings', {
+          method: 'PATCH',
+          json: partialPatch
+        });
+        if (resp && typeof resp === 'object') {
+          if (resp.feature_slots || resp.system || resp.available_models) {
+            state.settingsPayload = resp;
+          }
+          if (typeof resp.settings === 'object' && resp.settings !== null) {
+            const rev = typeof resp.revision === 'number' ? resp.revision : state.settingsRevision;
+            const defChat = extractDefaultChatModel(resp);
+            applyResolvedSettings(resp.settings, rev, defChat);
+            lastConfirmedSettings = cloneSettings(state.settings);
+          }
+        }
+        pendingSettingsPatches = Math.max(0, pendingSettingsPatches - 1);
+        if (pendingSettingsPatches === 0) {
+          state.settingsSaveState = 'saved';
+          state.settingsError = '';
+        }
+        renderSettingsIfOpen();
+        return resp;
+      } catch (err) {
+        pendingSettingsPatches = Math.max(0, pendingSettingsPatches - 1);
+        state.settings = cloneSettings(rollbackSnapshot);
+        state.hideFlowSessions = Boolean(state.settings.hide_flow_sessions);
+        saveUIPrefsToStorage(state.settings);
+        applySettingsToDOM(state.settings);
+        state.settingsSaveState = 'error';
+        state.settingsError = (err && err.message) ? String(err.message) : 'Failed to save settings';
+        renderSettingsIfOpen();
+        if (state.hydrated && typeof AceLab.renderSidebar === 'function') {
+          AceLab.renderSidebar();
+        }
+        return null;
+      }
+    };
+
+    settingsPatchChain = settingsPatchChain.then(task, task);
+    return settingsPatchChain;
+  }
+
+  function resetAllSettings() {
+    state.settingsSaveState = 'saving';
+    state.settingsError = '';
+    state.settingsResetArmedUntil = 0;
+    renderSettingsIfOpen();
+
+    const task = async () => {
+      try {
+        const resp = await apiFetch('/api/v1/settings', { method: 'DELETE' });
+        removeStorageKeySafe(UI_PREFS_STORAGE_KEY);
+        removeStorageKeySafe(HIDE_FLOW_SESSIONS_KEY);
+        if (resp && typeof resp === 'object' && (resp.feature_slots || resp.system || resp.available_models)) {
+          state.settingsPayload = resp;
+        }
+        const nextSettings = (resp && typeof resp.settings === 'object' && resp.settings !== null)
+          ? resp.settings
+          : DEFAULT_USER_SETTINGS;
+        const nextRev = (resp && typeof resp.revision === 'number') ? resp.revision : state.settingsRevision;
+        const defChat = extractDefaultChatModel(resp);
+        applyResolvedSettings(nextSettings, nextRev, defChat, { force: true, skipStorage: true });
+        lastConfirmedSettings = cloneSettings(state.settings);
+        state.settingsSaveState = 'saved';
+        state.settingsError = '';
+        renderSettingsIfOpen();
+        if (state.hydrated && typeof AceLab.renderSidebar === 'function') {
+          AceLab.renderSidebar();
+        }
+        return resp;
+      } catch (err) {
+        state.settingsSaveState = 'error';
+        state.settingsError = (err && err.message) ? String(err.message) : 'Failed to reset settings';
+        renderSettingsIfOpen();
+        return null;
+      }
+    };
+
+    settingsPatchChain = settingsPatchChain.then(task, task);
+    return settingsPatchChain;
+  }
+
+  function playNotificationChime() {
+    try {
+      const AudioCtx = (typeof AudioContext !== 'undefined' && AudioContext) ||
+        (typeof window !== 'undefined' && window && (window.AudioContext || window.webkitAudioContext)) ||
+        (typeof webkitAudioContext !== 'undefined' && webkitAudioContext);
+      if (typeof AudioCtx !== 'function') return false;
+      const ctx = new AudioCtx();
+      if (ctx.state === 'suspended' && typeof ctx.resume === 'function') {
+        ctx.resume().catch(() => {});
+      }
+      const now = typeof ctx.currentTime === 'number' ? ctx.currentTime : 0;
+      const notes = [
+        { freq: 587.33, start: now, dur: 0.14 },
+        { freq: 880.0, start: now + 0.12, dur: 0.22 }
+      ];
+      for (const n of notes) {
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = 'sine';
+        osc.frequency.setValueAtTime(n.freq, n.start);
+        gain.gain.setValueAtTime(0.0001, n.start);
+        gain.gain.exponentialRampToValueAtTime(0.08, n.start + 0.02);
+        gain.gain.exponentialRampToValueAtTime(0.0001, n.start + n.dur);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(n.start);
+        osc.stop(n.start + n.dur + 0.02);
+      }
+      if (typeof ctx.close === 'function') {
+        setTimeout(() => {
+          try { ctx.close(); } catch (e) {}
+        }, 500);
+      }
+      return true;
+    } catch (err) {
+      return false;
+    }
+  }
+
+  function triggerBrowserNotification(title, body, opts) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const settings = state.settings || DEFAULT_USER_SETTINGS;
+    const wantBrowser = Boolean(o.forceBrowser || settings.notify_browser);
+    const wantSound = Boolean(o.forceSound || settings.notify_sound);
+    if (!wantBrowser && !wantSound) return false;
+
+    if (o.seq !== undefined && o.seq !== null && o.seq !== '') {
+      const seqKey = String(o.seq);
+      if (!(state.notifiedEventSeqs instanceof Set)) {
+        state.notifiedEventSeqs = new Set();
+      }
+      if (state.notifiedEventSeqs.has(seqKey)) {
+        return false;
+      }
+      state.notifiedEventSeqs.add(seqKey);
+      if (state.notifiedEventSeqs.size > 500) {
+        const first = state.notifiedEventSeqs.values().next().value;
+        if (first !== undefined) state.notifiedEventSeqs.delete(first);
+      }
+    }
+
+    let triggered = false;
+    if (wantSound && playNotificationChime()) {
+      triggered = true;
+    }
+    if (wantBrowser) {
+      try {
+        const NotifCtor = (typeof Notification !== 'undefined' && Notification) ||
+          (typeof window !== 'undefined' && window && window.Notification);
+        if (typeof NotifCtor === 'function' && NotifCtor.permission === 'granted') {
+          const nOpts = { body: String(body || '') };
+          if (o.tag) nOpts.tag = String(o.tag);
+          const notif = new NotifCtor(String(title || 'ace-lab'), nOpts);
+          if (typeof o.onClick === 'function') {
+            notif.onclick = o.onClick;
+          }
+          triggered = true;
+        }
+      } catch (err) {
+        // Ignore Notification errors in restricted environments.
+      }
+    }
+    return triggered;
+  }
+
+  // Listen for OS color-scheme changes when theme is set to 'system'.
+  try {
+    if (typeof window !== 'undefined' && window && typeof window.matchMedia === 'function') {
+      const colorSchemeMQ = window.matchMedia('(prefers-color-scheme: light)');
+      if (colorSchemeMQ && typeof colorSchemeMQ.addEventListener === 'function') {
+        colorSchemeMQ.addEventListener('change', () => {
+          if (state.settings && state.settings.theme === 'system') {
+            applySettingsToDOM(state.settings);
+          }
+        });
+      }
+    }
+  } catch (err) {
+    // Ignore matchMedia listener errors.
+  }
+
+  loadUIPrefsFromStorage();
+
   registerActions({
     'dismiss-toast': () => {
       dismissToast();
@@ -1099,6 +2079,9 @@
     VALID_TONES,
     MRU_STORAGE_KEY,
     HIDE_FLOW_SESSIONS_KEY,
+    UI_PREFS_STORAGE_KEY,
+    DEFAULT_USER_SETTINGS,
+    I18N,
     SESSION_INPUTS_KEY,
     NEW_DRAFTS_KEY,
     PROBE_COUNTDOWN_MS,
@@ -1170,6 +2153,21 @@
     isPhoneViewport,
     formatElapsed,
     formatDurationSec,
-    formatTime
+    formatTime,
+    cloneSettings,
+    normalizeUserSettings,
+    resolveEffectiveLocale,
+    resolveEffectiveTheme,
+    t,
+    updateComposerPlaceholder,
+    applyLanguageToDOM,
+    loadUIPrefsFromStorage,
+    saveUIPrefsToStorage,
+    applySettingsToDOM,
+    applyResolvedSettings,
+    patchSettings,
+    resetAllSettings,
+    playNotificationChime,
+    triggerBrowserNotification
   });
 })();
