@@ -101,6 +101,9 @@
       ? `<button type="button" class="btn soft-warn" data-action="flow-inline-retry" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">↻ Retry</button>
          <button type="button" class="btn soft-ok" data-action="flow-inline-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">✓ Ack</button>`
       : '';
+    const cancelAction = run.status === 'running' || run.status === 'queued'
+      ? `<button type="button" class="btn soft-red" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">■ Cancel</button>`
+      : '';
 
     const failLabel = failedNode && failedNode.status === 'infra_error' ? 'INFRA ERROR' : 'FAILED';
     const titleText = failedNode
@@ -109,7 +112,7 @@
 
     card.innerHTML = `<div class="inline-flow-head">
       <span class="inline-flow-title">${esc(titleText)}</span>
-      <div class="btn-row">${failActions}<button type="button" class="btn" data-action="open-flow" data-run-id="${esc(run.id)}">Canvas ↗</button></div>
+      <div class="btn-row">${failActions}${cancelAction}<button type="button" class="btn" data-action="open-flow" data-run-id="${esc(run.id)}">Canvas ↗</button></div>
     </div><div class="flow-steps">${stepsHTML}</div>`;
   }
 

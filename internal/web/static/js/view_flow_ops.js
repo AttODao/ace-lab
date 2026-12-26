@@ -364,6 +364,14 @@
     'flow-inline-ack': (target) => {
       dispatchFlowNodeAck(target.dataset.runId, target.dataset.nodeId);
     },
+    'flow-inline-cancel': (target) => {
+      const rid = target.dataset.runId;
+      if (!rid) return;
+      apiFetch(`/api/v1/flows/${encodeURIComponent(rid)}`, { method: 'DELETE' }).then(() => {
+        showToast('Flow cancelled');
+        return AceLab.loadFlow(rid);
+      }).catch((err) => showToast(err.message, true));
+    },
     'flow-node-ack': (target) => {
       dispatchFlowNodeAck(target.dataset.runId, target.dataset.nodeId);
     },

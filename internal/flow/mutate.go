@@ -34,6 +34,7 @@ func (e *FlowEngine) markNodeDone(ctx context.Context, runID, nodeID string) err
 			CreatedAt: nowUnix,
 		})
 	}
+	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s done", runID, nodeID))
 	return nil
 }
 
@@ -51,7 +52,11 @@ func (e *FlowEngine) markNodeSupersededDone(ctx context.Context, runID, nodeID s
 	); err != nil {
 		return fmt.Errorf("flow: mark node %s superseded done: %w", nodeID, err)
 	}
-	return e.resolveNodeOutbox(ctx, nodeID, nowUnix)
+	if err := e.resolveNodeOutbox(ctx, nodeID, nowUnix); err != nil {
+		return err
+	}
+	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s superseded_done", runID, nodeID))
+	return nil
 }
 
 func (e *FlowEngine) recordNodeFailure(ctx context.Context, runID, nodeID, status, errMsg string, addStrike bool) (int, error) {
@@ -102,6 +107,7 @@ func (e *FlowEngine) recordNodeFailure(ctx context.Context, runID, nodeID, statu
 			return strikes, fmt.Errorf("flow: enqueue failure outbox: %w", err)
 		}
 	}
+	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s %s", runID, nodeID, status))
 	return strikes, nil
 }
 
@@ -453,7 +459,11 @@ func (e *FlowEngine) AckNode(ctx context.Context, runID, nodeID string) error {
 	if n == 0 {
 		return fmt.Errorf("%w: node %s status changed before ack", ErrInvalidNodeState, nodeID)
 	}
-	return e.resolveNodeOutbox(ctx, nodeID, nowUnix)
+	if err := e.resolveNodeOutbox(ctx, nodeID, nowUnix); err != nil {
+		return err
+	}
+	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s superseded_done", runID, nodeID))
+	return nil
 }
 
 // SkipNode marks a non-done node as skipped (stopping it first if running) with an atomic completed_order.

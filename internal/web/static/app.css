@@ -1161,6 +1161,9 @@ html, body {
 .modal-check-row input[type="checkbox"] { width: 18px; height: 18px; accent-color: var(--ef-aqua); }
 .modal-list-card { border: 1px solid var(--border-ctrl); border-radius: 8px; }
 .modal-foot { justify-content: flex-end; }
+.modal-textarea { width: 100%; min-height: 76px; resize: vertical; font-family: var(--font-mono); font-size: 12px; }
+.modal-details { margin-top: 4px; }
+.modal-details summary { cursor: pointer; margin-bottom: 6px; }
 .modal-clickable { cursor: pointer; }
 .modal-clickable:hover { background: var(--ef-bg2); }
 

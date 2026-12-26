@@ -124,6 +124,7 @@
                     <button type="button" class="mode-btn active-act" id="mode-act" data-mode="act">Act</button>
                   </div>
                   <button type="button" class="btn ghost" id="model-btn" aria-label="Switch model profile">model ▾</button>
+                  <button type="button" class="btn soft-aqua" id="run-flow-btn" data-action="open-flow-create" aria-label="Create and run Flow DAG">⎇ Flow</button>
                   <button type="button" class="btn soft-purple" id="unatt-pill" hidden aria-label="Turn off Unattended mode">🌙 Auto ×</button>
                 </div>
                 <div class="btn-row" id="state-action-btns"></div>
@@ -139,6 +140,7 @@
           <div class="flow-toolbar" id="flow-toolbar">
             <select class="proj-select flow-run-select" id="flow-run-select" aria-label="Select flow run"></select>
             <span class="flow-meta-label" id="flow-run-meta"></span>
+            <button type="button" class="btn primary" id="new-flow-btn" data-action="open-flow-create" aria-label="Create new Flow DAG">+ New Flow</button>
           </div>
           <div class="flow-body">
             <div class="dag-canvas" id="dag-canvas">

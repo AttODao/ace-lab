@@ -274,6 +274,15 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 		}
 	}
 
+	if spec.OriginSessionID != nil && strings.TrimSpace(*spec.OriginSessionID) != "" {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE sessions SET active_flow_run_id = ?, updated_at = ? WHERE id = ?;`,
+			runID, nowUnix, strings.TrimSpace(*spec.OriginSessionID),
+		); err != nil {
+			return RunView{}, fmt.Errorf("flow: bind origin session active_flow_run_id: %w", err)
+		}
+	}
+
 	if err := tx.Commit(); err != nil {
 		return RunView{}, fmt.Errorf("flow: commit CreateRun tx: %w", err)
 	}
@@ -291,7 +300,29 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 	}
 	e.mu.Unlock()
 
+	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s created (%d nodes)", runID, len(spec.Nodes)))
 	return e.GetRun(ctx, runID)
+}
+
+func (e *FlowEngine) publishFlowProgress(ctx context.Context, runID, summary string) {
+	if e == nil || e.bus == nil {
+		return
+	}
+	var originSID sql.NullString
+	if e.store != nil {
+		if err := e.store.Reader().QueryRowContext(ctx,
+			`SELECT origin_session_id FROM flow_runs WHERE id = ?;`, runID,
+		).Scan(&originSID); err != nil {
+			originSID = sql.NullString{}
+		}
+	}
+	e.bus.Publish(notify.Event{
+		SessionID: originSID.String,
+		Kind:      "flow_progress",
+		Summary:   summary,
+		Payload:   runID,
+		CreatedAt: e.clock.Now().Unix(),
+	})
 }
 
 // GetRun retrieves a flow run with all nodes ordered in 2 zones

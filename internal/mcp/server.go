@@ -85,6 +85,7 @@ type SessionState struct {
 	TurnSeq      int
 	PlanRecorded bool
 	EditedFiles  map[string]bool
+	IsFlowWorker bool
 }
 
 type registeredSession struct {
@@ -98,6 +99,19 @@ type Option func(*Server)
 // WithExecSubmitter wires the ExecutionBackend implementation for ace_exec.
 func WithExecSubmitter(sub ExecSubmitter) Option {
 	return func(s *Server) { s.exec = sub }
+}
+
+// WithFlowController wires the FlowController implementation and registers ace_flow_* tools.
+func WithFlowController(fc FlowController) Option {
+	return func(s *Server) {
+		if fc == nil {
+			return
+		}
+		s.flow = fc
+		if err := s.registerFlowTools(); err != nil {
+			s.extraToolErrs = append(s.extraToolErrs, err)
+		}
+	}
 }
 
 // WithEventPublisher wires the EventBus implementation for handoff/tool events.
@@ -145,6 +159,7 @@ type Server struct {
 	blobs         *blobs.Store
 	policy        *policy.Broker
 	exec          ExecSubmitter
+	flow          FlowController
 	events        EventPublisher
 	knowledgeOpts knowledge.LinterOptions
 	clock         config.Clock
@@ -178,6 +193,17 @@ func NewServer(store *db.Store, blobStore *blobs.Store, broker *policy.Broker, o
 // RegisterTool registers a tool on this Server's registry (rejecting duplicates).
 func (s *Server) RegisterTool(spec ToolSpec) error {
 	return s.registry.Register(spec)
+}
+
+// SetFlowController attaches a FlowController after Server construction and registers ace_flow_* tools.
+func (s *Server) SetFlowController(fc FlowController) error {
+	if fc == nil {
+		return errors.New("mcp: flow controller is required")
+	}
+	s.mu.Lock()
+	s.flow = fc
+	s.mu.Unlock()
+	return s.registerFlowTools()
 }
 
 // ExtraToolErrors returns a copy of any registration errors accumulated by WithExtraTools.

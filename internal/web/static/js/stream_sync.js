@@ -36,8 +36,14 @@
         AceLab.selectSession(state.currentSessionId).catch(() => {});
       }
     }
-    if (triggerSideEffects && kind === 'flow_progress') {
+    if (triggerSideEffects && (kind === 'flow_progress' || kind === 'flow_node_done')) {
       refreshFlowList().catch(() => {});
+      if (kind === 'flow_progress' && payload) {
+        loadFlow(payload).catch(() => {});
+      }
+      if (state.currentSessionId && sessionID === state.currentSessionId) {
+        AceLab.selectSession(state.currentSessionId).catch(() => {});
+      }
     }
     return true;
   }

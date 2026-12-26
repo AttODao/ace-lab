@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
 )
@@ -290,13 +291,24 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 	nodes := make([]flow.NodeSpec, len(req.Nodes))
 	for i, n := range req.Nodes {
 		pid := strings.TrimSpace(n.ProjectID)
+		if pid == "" && req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
+			pid = strings.TrimSpace(*req.PrimaryProjectID)
+		}
+		var projCfg config.ProjectConfig
+		hasProjCfg := false
 		if pid != "" {
-			if _, ok := s.projectConfigByID(pid); !ok {
+			pc, ok := s.projectConfigByID(pid)
+			if !ok {
 				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("node %q references unknown project_id %q", n.ID, pid))
 				return
 			}
+			projCfg = pc
+			hasProjCfg = true
 		}
 		repoPath := strings.TrimSpace(n.RepoPath)
+		if repoPath == "" && hasProjCfg && strings.TrimSpace(projCfg.RootPath) != "" {
+			repoPath = strings.TrimSpace(projCfg.RootPath)
+		}
 		if repoPath != "" && !s.isAllowedRepoPath(repoPath) {
 			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_repo_path", fmt.Sprintf("node %q repo_path must match a configured project or managed worktree", n.ID))
 			return

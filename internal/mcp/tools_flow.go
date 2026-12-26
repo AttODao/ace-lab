@@ -1,0 +1,631 @@
+package mcp
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/edit"
+)
+
+const (
+	// DefaultFlowWaitTimeoutSec is the default wait duration for ace_flow_wait.
+	DefaultFlowWaitTimeoutSec = 120
+	// MaxFlowWaitTimeoutSec bounds ace_flow_wait blocking duration per call.
+	MaxFlowWaitTimeoutSec = 300
+)
+
+// FlowNodeSpec describes one node in an ace_flow_create DAG request.
+type FlowNodeSpec struct {
+	ID           string            `json:"id"`
+	Kind         string            `json:"kind,omitempty"`
+	ProjectID    string            `json:"project_id,omitempty"`
+	RepoPath     string            `json:"repo_path,omitempty"`
+	LockClass    string            `json:"lock_class,omitempty"`
+	Backend      string            `json:"backend,omitempty"`
+	Title        string            `json:"title"`
+	PromptSpec   string            `json:"prompt_spec"`
+	Argv         []string          `json:"argv,omitempty"`
+	Env          map[string]string `json:"env,omitempty"`
+	ResourceLock string            `json:"resource_lock,omitempty"`
+	DependsOn    []string          `json:"depends_on,omitempty"`
+}
+
+// FlowEdgeSpec declares a directed dependency edge From -> To.
+type FlowEdgeSpec struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+// FlowCreateRequest carries a validated ace_flow_create request to FlowController.
+type FlowCreateRequest struct {
+	OriginSessionID  string
+	PrimaryProjectID *string
+	LinkedProjectIDs []string
+	Title            string
+	Nodes            []FlowNodeSpec
+	Edges            []FlowEdgeSpec
+	Start            bool
+}
+
+// FlowNodeInfo is the normalized node snapshot returned by ace_flow_* tools.
+type FlowNodeInfo struct {
+	ID                      string  `json:"id"`
+	WaveIndex               int     `json:"wave_index"`
+	Kind                    string  `json:"kind"`
+	ProjectID               *string `json:"project_id,omitempty"`
+	RepoPath                string  `json:"repo_path,omitempty"`
+	WorktreePath            string  `json:"worktree_path,omitempty"`
+	LockClass               string  `json:"lock_class,omitempty"`
+	Backend                 string  `json:"backend,omitempty"`
+	ResourceLock            string  `json:"resource_lock,omitempty"`
+	Title                   string  `json:"title"`
+	WorkerSessionID         *string `json:"worker_session_id,omitempty"`
+	Status                  string  `json:"status"`
+	ResolutionState         string  `json:"resolution_state"`
+	ConsecutiveGateFailures int     `json:"consecutive_gate_failures"`
+	ErrorSummary            string  `json:"error_summary,omitempty"`
+	LastSummary             string  `json:"last_summary,omitempty"`
+}
+
+// FlowRunInfo is the normalized Flow DAG run snapshot returned by ace_flow_* tools.
+type FlowRunInfo struct {
+	ID          string         `json:"id"`
+	Title       string         `json:"title"`
+	CurrentWave int            `json:"current_wave"`
+	TotalWaves  int            `json:"total_waves"`
+	Status      string         `json:"status"`
+	CreatedAt   int64          `json:"created_at"`
+	FinishedAt  *int64         `json:"finished_at,omitempty"`
+	Nodes       []FlowNodeInfo `json:"nodes"`
+	Edges       []FlowEdgeSpec `json:"edges"`
+}
+
+// FlowRunSummary describes a Flow run entry returned by ace_flow_list.
+type FlowRunSummary struct {
+	ID               string  `json:"id"`
+	PrimaryProjectID *string `json:"primary_project_id,omitempty"`
+	OriginSessionID  *string `json:"origin_session_id,omitempty"`
+	Title            string  `json:"title"`
+	CurrentWave      int     `json:"current_wave"`
+	TotalWaves       int     `json:"total_waves"`
+	Status           string  `json:"status"`
+	CreatedAt        int64   `json:"created_at"`
+	FinishedAt       *int64  `json:"finished_at,omitempty"`
+}
+
+// FlowNodeActionRequest carries an ace_flow_node_action request to FlowController.
+type FlowNodeActionRequest struct {
+	RunID  string
+	NodeID string
+	Action string // "steer" | "retry" | "skip" | "cancel" | "ack"
+	Text   string
+}
+
+// FlowNodeActionResult captures the outcome of ace_flow_node_action.
+type FlowNodeActionResult struct {
+	RunID           string `json:"run_id"`
+	NodeID          string `json:"node_id"`
+	Action          string `json:"action"`
+	Delivery        string `json:"delivery,omitempty"`
+	QueueID         string `json:"queue_id,omitempty"`
+	Status          string `json:"status,omitempty"`
+	ResolutionState string `json:"resolution_state,omitempty"`
+}
+
+// FlowController is the consumer-defined interface allowing internal/mcp to orchestrate
+// multi-wave Flow DAG runs without importing internal/flow.
+type FlowController interface {
+	CreateAndStart(ctx context.Context, req FlowCreateRequest) (FlowRunInfo, error)
+	ListRuns(ctx context.Context, activeOnly bool, originSessionID string) ([]FlowRunSummary, error)
+	GetRun(ctx context.Context, runID string) (FlowRunInfo, error)
+	WaitRun(ctx context.Context, runID string, timeout time.Duration, stopOnFailure bool) (FlowRunInfo, error)
+	NodeAction(ctx context.Context, req FlowNodeActionRequest) (FlowNodeActionResult, error)
+	CancelRun(ctx context.Context, runID string) error
+	ActiveRunForSession(ctx context.Context, sessionID string) (string, error)
+}
+
+func isStandardPreset(profile config.ModelBehaviorProfile) bool {
+	preset := profile.ToolPreset.Preset
+	if preset == "" {
+		preset = "standard"
+	}
+	return preset == "standard"
+}
+
+func flowToolSpecs() []ToolSpec {
+	return []ToolSpec{
+		{
+			Name: "ace_flow_create",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_flow_create",
+					Description: "Create and start a multi-wave Flow DAG run linked to this chat session. Split implementation into kind='agent' nodes (each gets an isolated git worktree/branch) and build/test/lint verification into downstream kind='exec' nodes (0 ACP slots, inherits upstream agent worktree via depends_on). Then call ace_flow_wait to monitor completion.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"title":              map[string]any{"type": "string", "description": "Concise title of the flow run."},
+							"primary_project_id": map[string]any{"type": "string", "description": "Optional project ID (defaults to current session project)."},
+							"linked_project_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"start":              map[string]any{"type": "boolean", "description": "Start executing immediately (default true)."},
+							"nodes": map[string]any{
+								"type":     "array",
+								"minItems": 1,
+								"items": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"id":            map[string]any{"type": "string", "description": "Unique safe node identifier (e.g. 'impl', 'test')."},
+										"kind":          map[string]any{"type": "string", "enum": []string{"agent", "exec"}, "description": "Node kind: 'agent' runs an ACP worker in an isolated worktree; 'exec' runs a command with 0 ACP slots."},
+										"project_id":    map[string]any{"type": "string", "description": "Configured project ID (defaults to session primary project)."},
+										"repo_path":     map[string]any{"type": "string", "description": "Optional repository path (defaults to project_id's configured root_path)."},
+										"lock_class":    map[string]any{"type": "string", "description": "Concurrency class for exec nodes: 'light' (default), 'heavy', or 'device:<name>'."},
+										"backend":       map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
+										"title":         map[string]any{"type": "string"},
+										"prompt_spec":   map[string]any{"type": "string", "description": "Task instructions for kind='agent' or shell command for kind='exec'."},
+										"argv":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+										"env":           map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+										"resource_lock": map[string]any{"type": "string"},
+										"depends_on":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+									},
+									"required": []string{"id", "title", "prompt_spec"},
+								},
+							},
+							"edges": map[string]any{
+								"type": "array",
+								"items": map[string]any{
+									"type": "object",
+									"properties": map[string]any{
+										"from": map[string]any{"type": "string"},
+										"to":   map[string]any{"type": "string"},
+									},
+									"required": []string{"from", "to"},
+								},
+							},
+						},
+						"required": []string{"title", "nodes"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolFlowCreate(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_flow_list",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_flow_list",
+					Description: "List Flow DAG runs with wave progress and status (optionally filtered to active runs or current chat session).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"active_only":         map[string]any{"type": "boolean"},
+							"origin_session_only": map[string]any{"type": "boolean"},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolFlowList(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_flow_get",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_flow_get",
+					Description: "Inspect full status, wave progress, node worktree paths, summaries, and errors of a Flow DAG run (defaults to this session's active flow run).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run_id": map[string]any{"type": "string", "description": "Flow run ID (optional; defaults to current session's active_flow_run_id)."},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolFlowGet(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_flow_wait",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_flow_wait",
+					Description: "Wait for a Flow DAG run to finish or encounter a node failure (bounded by timeout_sec, max 300s) and return the updated run snapshot.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run_id":          map[string]any{"type": "string", "description": "Flow run ID (optional; defaults to current session's active_flow_run_id)."},
+							"timeout_sec":     map[string]any{"type": "integer", "minimum": 1, "maximum": MaxFlowWaitTimeoutSec},
+							"stop_on_failure": map[string]any{"type": "boolean", "description": "Return early if any node fails (default true)."},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolFlowWait(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_flow_node_action",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_flow_node_action",
+					Description: "Control a Flow DAG node: steer a running agent node, retry a failed node, skip/cancel a node, or ack a failed/skipped node.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run_id":  map[string]any{"type": "string", "description": "Flow run ID (optional; defaults to current session's active_flow_run_id)."},
+							"node_id": map[string]any{"type": "string"},
+							"action":  map[string]any{"type": "string", "enum": []string{"steer", "retry", "skip", "cancel", "ack"}},
+							"text":    map[string]any{"type": "string", "description": "Guidance text (required when action='steer')."},
+						},
+						"required": []string{"node_id", "action"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolFlowNodeAction(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_flow_cancel",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_flow_cancel",
+					Description: "Cancel a running or failed Flow DAG run, stopping all active node executors.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run_id": map[string]any{"type": "string", "description": "Flow run ID (optional; defaults to current session's active_flow_run_id)."},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolFlowCancel(ctx, state, rawArgs)
+			},
+		},
+	}
+}
+
+func (s *Server) registerFlowTools() error {
+	for _, spec := range flowToolSpecs() {
+		if _, exists := s.registry.Lookup(spec.Name); exists {
+			continue
+		}
+		if err := s.registry.Register(spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) flowController() FlowController {
+	s.mu.RLock()
+	fc := s.flow
+	s.mu.RUnlock()
+	return fc
+}
+
+func decodeOptionalStrictArgs(raw json.RawMessage, dst any) error {
+	if len(strings.TrimSpace(string(raw))) == 0 {
+		return nil
+	}
+	return decodeStrictArgs(raw, dst)
+}
+
+func (s *Server) resolveFlowRunID(ctx context.Context, fc FlowController, sessionID, explicit string) (string, error) {
+	if id := strings.TrimSpace(explicit); id != "" {
+		return id, nil
+	}
+	id, err := fc.ActiveRunForSession(ctx, sessionID)
+	if err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(id) == "" {
+		return "", fmt.Errorf("run_id is required (no active flow run linked to session %s)", sessionID)
+	}
+	return id, nil
+}
+
+func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	fc := s.flowController()
+	if fc == nil {
+		return "ace_flow_create: flow controller not configured", true
+	}
+	state.mu.Lock()
+	pctx := state.Policy
+	isFlowWorker := state.IsFlowWorker
+	state.mu.Unlock()
+
+	if isFlowWorker {
+		return "ace_flow_create: refused inside an active flow worker node; execute this node directly in your assigned worktree", true
+	}
+	if pctx.Mode == "ask_plan" || pctx.EditStrategyMode == edit.ModeReadOnly {
+		return "ace_flow_create: refused in read-only / ask_plan mode; switch to act mode to launch a flow", true
+	}
+	if pctx.ConsecutiveGateFailures >= 3 {
+		return "ace_flow_create: refused while 3-strike edit hard lock is active; unlock session first", true
+	}
+
+	var args struct {
+		Title            string         `json:"title"`
+		PrimaryProjectID string         `json:"primary_project_id"`
+		LinkedProjectIDs []string       `json:"linked_project_ids"`
+		Nodes            []FlowNodeSpec `json:"nodes"`
+		Edges            []FlowEdgeSpec `json:"edges"`
+		Start            *bool          `json:"start"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_flow_create: " + err.Error(), true
+	}
+	title := strings.TrimSpace(args.Title)
+	if title == "" {
+		return "ace_flow_create: title is required", true
+	}
+	if len(args.Nodes) == 0 {
+		return "ace_flow_create: nodes must be non-empty", true
+	}
+
+	var primaryPtr *string
+	if pid := strings.TrimSpace(args.PrimaryProjectID); pid != "" {
+		primaryPtr = &pid
+	} else if pctx.PrimaryProjectID != nil && strings.TrimSpace(*pctx.PrimaryProjectID) != "" {
+		pid := strings.TrimSpace(*pctx.PrimaryProjectID)
+		primaryPtr = &pid
+	}
+
+	nodes := make([]FlowNodeSpec, len(args.Nodes))
+	for i, n := range args.Nodes {
+		if strings.TrimSpace(n.ProjectID) == "" && primaryPtr != nil {
+			n.ProjectID = *primaryPtr
+		}
+		if strings.TrimSpace(n.Kind) == "" {
+			n.Kind = "agent"
+		}
+		nodes[i] = n
+	}
+
+	start := true
+	if args.Start != nil {
+		start = *args.Start
+	}
+
+	info, err := fc.CreateAndStart(ctx, FlowCreateRequest{
+		OriginSessionID:  pctx.SessionID,
+		PrimaryProjectID: primaryPtr,
+		LinkedProjectIDs: args.LinkedProjectIDs,
+		Title:            title,
+		Nodes:            nodes,
+		Edges:            args.Edges,
+		Start:            start,
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_flow_create: %v", err), true
+	}
+	out, merr := json.Marshal(info)
+	if merr != nil {
+		return fmt.Sprintf("ace_flow_create: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolFlowList(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	fc := s.flowController()
+	if fc == nil {
+		return "ace_flow_list: flow controller not configured", true
+	}
+	var args struct {
+		ActiveOnly        bool `json:"active_only"`
+		OriginSessionOnly bool `json:"origin_session_only"`
+	}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_flow_list: " + err.Error(), true
+	}
+	originSID := ""
+	if args.OriginSessionOnly {
+		state.mu.Lock()
+		originSID = state.Policy.SessionID
+		state.mu.Unlock()
+	}
+	runs, err := fc.ListRuns(ctx, args.ActiveOnly, originSID)
+	if err != nil {
+		return fmt.Sprintf("ace_flow_list: %v", err), true
+	}
+	if runs == nil {
+		runs = []FlowRunSummary{}
+	}
+	out, merr := json.Marshal(map[string]any{"flows": runs})
+	if merr != nil {
+		return fmt.Sprintf("ace_flow_list: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolFlowGet(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	fc := s.flowController()
+	if fc == nil {
+		return "ace_flow_get: flow controller not configured", true
+	}
+	var args struct {
+		RunID string `json:"run_id"`
+	}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_flow_get: " + err.Error(), true
+	}
+	state.mu.Lock()
+	sessionID := state.Policy.SessionID
+	state.mu.Unlock()
+
+	runID, err := s.resolveFlowRunID(ctx, fc, sessionID, args.RunID)
+	if err != nil {
+		return fmt.Sprintf("ace_flow_get: %v", err), true
+	}
+	info, err := fc.GetRun(ctx, runID)
+	if err != nil {
+		return fmt.Sprintf("ace_flow_get: %v", err), true
+	}
+	out, merr := json.Marshal(info)
+	if merr != nil {
+		return fmt.Sprintf("ace_flow_get: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolFlowWait(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	fc := s.flowController()
+	if fc == nil {
+		return "ace_flow_wait: flow controller not configured", true
+	}
+	var args struct {
+		RunID         string `json:"run_id"`
+		TimeoutSec    *int   `json:"timeout_sec"`
+		StopOnFailure *bool  `json:"stop_on_failure"`
+	}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_flow_wait: " + err.Error(), true
+	}
+	timeoutSec := DefaultFlowWaitTimeoutSec
+	if args.TimeoutSec != nil {
+		if *args.TimeoutSec < 1 || *args.TimeoutSec > MaxFlowWaitTimeoutSec {
+			return fmt.Sprintf("ace_flow_wait: timeout_sec must be in 1..%d", MaxFlowWaitTimeoutSec), true
+		}
+		timeoutSec = *args.TimeoutSec
+	}
+	stopOnFailure := true
+	if args.StopOnFailure != nil {
+		stopOnFailure = *args.StopOnFailure
+	}
+	state.mu.Lock()
+	sessionID := state.Policy.SessionID
+	state.mu.Unlock()
+
+	runID, err := s.resolveFlowRunID(ctx, fc, sessionID, args.RunID)
+	if err != nil {
+		return fmt.Sprintf("ace_flow_wait: %v", err), true
+	}
+	info, err := fc.WaitRun(ctx, runID, time.Duration(timeoutSec)*time.Second, stopOnFailure)
+	if err != nil {
+		return fmt.Sprintf("ace_flow_wait: %v", err), true
+	}
+	out, merr := json.Marshal(info)
+	if merr != nil {
+		return fmt.Sprintf("ace_flow_wait: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolFlowNodeAction(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	fc := s.flowController()
+	if fc == nil {
+		return "ace_flow_node_action: flow controller not configured", true
+	}
+	state.mu.Lock()
+	pctx := state.Policy
+	state.mu.Unlock()
+	if pctx.Mode == "ask_plan" || pctx.EditStrategyMode == edit.ModeReadOnly {
+		return "ace_flow_node_action: refused in read-only / ask_plan mode", true
+	}
+	if pctx.ConsecutiveGateFailures >= 3 {
+		return "ace_flow_node_action: refused while 3-strike edit hard lock is active", true
+	}
+
+	var args struct {
+		RunID  string `json:"run_id"`
+		NodeID string `json:"node_id"`
+		Action string `json:"action"`
+		Text   string `json:"text"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_flow_node_action: " + err.Error(), true
+	}
+	nodeID := strings.TrimSpace(args.NodeID)
+	if nodeID == "" {
+		return "ace_flow_node_action: node_id is required", true
+	}
+	action := strings.TrimSpace(args.Action)
+	switch action {
+	case "steer", "retry", "skip", "cancel", "ack":
+	default:
+		return fmt.Sprintf("ace_flow_node_action: unsupported action %q", action), true
+	}
+	if action == "steer" && strings.TrimSpace(args.Text) == "" {
+		return "ace_flow_node_action: text is required for steer", true
+	}
+	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
+	if err != nil {
+		return fmt.Sprintf("ace_flow_node_action: %v", err), true
+	}
+	res, err := fc.NodeAction(ctx, FlowNodeActionRequest{
+		RunID:  runID,
+		NodeID: nodeID,
+		Action: action,
+		Text:   args.Text,
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_flow_node_action: %v", err), true
+	}
+	out, merr := json.Marshal(res)
+	if merr != nil {
+		return fmt.Sprintf("ace_flow_node_action: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolFlowCancel(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	fc := s.flowController()
+	if fc == nil {
+		return "ace_flow_cancel: flow controller not configured", true
+	}
+	state.mu.Lock()
+	pctx := state.Policy
+	state.mu.Unlock()
+	if pctx.Mode == "ask_plan" || pctx.EditStrategyMode == edit.ModeReadOnly {
+		return "ace_flow_cancel: refused in read-only / ask_plan mode", true
+	}
+
+	var args struct {
+		RunID string `json:"run_id"`
+	}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_flow_cancel: " + err.Error(), true
+	}
+	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
+	if err != nil {
+		return fmt.Sprintf("ace_flow_cancel: %v", err), true
+	}
+	if err := fc.CancelRun(ctx, runID); err != nil {
+		return fmt.Sprintf("ace_flow_cancel: %v", err), true
+	}
+	out, merr := json.Marshal(map[string]any{
+		"run_id": runID,
+		"status": "cancelled",
+	})
+	if merr != nil {
+		return fmt.Sprintf("ace_flow_cancel: marshal result: %v", merr), true
+	}
+	return string(out), false
+}

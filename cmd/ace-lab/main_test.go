@@ -1154,7 +1154,7 @@ func TestDaemonFlowAgentRunnerScratchAndSpill(t *testing.T) {
 	t.Setenv("FAKE_ACP_RECORD_CWD_FILE", cwdRecord)
 	t.Setenv("FAKE_ACP_CREATE_AND_SPILL", "1")
 
-	runner := newDaemonFlowAgentRunner(store, mgr, mcpSrv, bundle, sockPath, aceLabBin)
+	runner := newDaemonFlowAgentRunner(store, nil, mgr, mcpSrv, bundle, sockPath, aceLabBin)
 	sessID := "flow:run-1:node-1"
 	res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
 		RunID:        "run-1",

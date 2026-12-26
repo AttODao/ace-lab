@@ -121,6 +121,7 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 	); err != nil {
 		return RunView{}, fmt.Errorf("flow: mark run running: %w", err)
 	}
+	e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s running", runID))
 
 	dependents := make(map[string][]string, len(rv.Nodes))
 	remainingDeps := make(map[string]int, len(rv.Nodes))
@@ -362,6 +363,7 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 			return RunView{}, err
 		}
 	}
+	e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s %s", runID, finalStatus))
 
 	out, gerr := e.GetRun(context.Background(), runID)
 	if gerr != nil {
@@ -398,6 +400,7 @@ func (e *FlowEngine) executeNode(ctx context.Context, ar *activeRun, runID strin
 	); err != nil {
 		return "failed", fmt.Errorf("flow: mark node %s running: %w", spec.ID, err)
 	}
+	e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s node %s running", runID, spec.ID))
 
 	exec, ok := e.executorFor(spec.Kind)
 	if !ok {

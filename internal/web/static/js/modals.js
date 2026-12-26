@@ -114,12 +114,13 @@
       const handoffAction = sess
         ? `<div class="list-row"><div class="row-main"><div class="row-title">Context handoff (/handoff)</div><div class="row-sub">Prune and summarize into a successor session</div></div><button type="button" class="btn" data-action="run-handoff">Run</button></div>`
         : '';
+      const flowAction = `<div class="list-row"><div class="row-main"><div class="row-title">⎇ Launch Flow DAG</div><div class="row-sub">Run implementation &amp; verification waves linked to this session</div></div><button type="button" class="btn soft-aqua" data-action="open-flow-create">Create</button></div>`;
       const deleteAction = sess
         ? `<div class="list-row"><div class="row-main"><div class="row-title">Delete session</div><div class="row-sub">Stops workers and deletes session history</div></div><button type="button" class="btn soft-red" data-action="delete-session">Delete</button></div>`
         : '';
       return `<div class="modal-title" id="modal-title-heading"><span>Session Menu (${esc(proj.monogram)} ${esc(proj.display_name)})</span><button type="button" class="btn" data-action="close-modal" aria-label="Close modal">✕</button></div>
         <div class="list-row"><div class="row-main"><div class="row-title">🌙 Unattended mode</div><div class="row-sub">${unatt ? 'ON (logging reversible decisions)' : 'OFF (standard interactive mode)'}</div></div><button type="button" class="btn ${unatt ? 'soft-purple' : ''}" data-action="toggle-unattended">${unatt ? 'Turn OFF' : 'Turn ON'}</button></div>
-        ${projAction}${rewindAction}${handoffAction}${deleteAction}`;
+        ${flowAction}${projAction}${rewindAction}${handoffAction}${deleteAction}`;
     }
   });
 
@@ -193,6 +194,7 @@
         <div class="list-row"><div class="row-main"><div class="row-title">📎 Attach file / screenshot</div><div class="row-sub">Uploads to content-addressed blob storage</div></div><button type="button" class="btn" data-action="trigger-attach">Attach</button></div>
         <div class="list-row"><div class="row-main"><div class="row-title">Mode (KV preserved)</div><div class="row-sub">Current: ${mode === 'ask_plan' ? 'Ask (read-only)' : 'Act (editable)'}</div></div><div class="btn-row"><button type="button" class="btn ${mode === 'ask_plan' ? 'soft-aqua' : ''}" data-action="set-mode" data-mode="ask_plan">Ask</button><button type="button" class="btn ${mode === 'act' ? 'soft-ok' : ''}" data-action="set-mode" data-mode="act">Act</button></div></div>
         <div class="list-row"><div class="row-main"><div class="row-title">◈ Model profile</div><div class="row-sub">${esc(activeModelID())}</div></div><button type="button" class="btn" data-action="open-models">Switch ▾</button></div>
+        <div class="list-row"><div class="row-main"><div class="row-title">⎇ Launch Flow DAG</div><div class="row-sub">Orchestrate implementation (agent) + verification (exec) waves</div></div><button type="button" class="btn soft-aqua" data-action="open-flow-create">Create</button></div>
         <div class="list-row"><div class="row-main"><div class="row-title">🌙 Unattended mode</div><div class="row-sub">${unatt ? 'ON' : 'OFF'}</div></div><button type="button" class="btn ${unatt ? 'soft-purple' : ''}" data-action="toggle-unattended">${unatt ? 'Turn OFF' : 'Turn ON'}</button></div>
         ${queueRow}`;
     }
@@ -243,6 +245,7 @@
         <input type="search" class="search-in" id="palette-search" placeholder="Filter sessions or commands..." aria-label="Filter quick palette" autocomplete="off" />
         <label class="modal-check-row"><input type="checkbox" id="palette-archive-cb"${state.includeArchive ? ' checked' : ''} /><span>Include archive in searches</span></label>
         <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="new"><div class="row-title">+ New Session</div></div>
+        <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="new-flow"><div class="row-title">⎇ Create &amp; Run Flow DAG</div></div>
         <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="flow"><div class="row-title">⎇ Open Flow DAG</div></div>
         <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="ops"><div class="row-title">⏱ Open Ops &amp; Models</div></div>
         <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="models"><div class="row-title">◈ Switch Model Profile</div></div>
@@ -256,6 +259,60 @@
       const firstFocus = box.querySelector('#palette-search, input, select, button');
       if (firstFocus && typeof firstFocus.focus === 'function') {
         firstFocus.focus();
+      }
+    }
+  });
+
+  AceLab.registerModal('flow-create', {
+    wide: true,
+    render: () => {
+      const sess = activeSessionObj();
+      const projects = orderedProjects();
+      const curProjID = (sess && sess.primary_project_id) || (state.draft && state.draft.primary_project_id) || '';
+      const chatInp = el('chat-in');
+      const draftPrompt = chatInp ? chatInp.value.trim() : '';
+      const defaultTitle = draftPrompt ? draftPrompt.slice(0, 60) : (sess ? `Flow: ${sess.title}` : 'Implementation Flow');
+      const projOptions = `<option value="">None (scratch / multi-repo)</option>` + projects.map((p) =>
+        `<option value="${esc(p.id)}"${p.id === curProjID ? ' selected' : ''}>[${esc(p.monogram)}] ${esc(p.display_name)}</option>`
+      ).join('');
+      const originNote = sess
+        ? `<div class="row-sub">Linked to current chat session (<code>${esc(sess.id)}</code>) — progress appears inline in Chat.</div>`
+        : `<div class="row-sub">Standalone Flow run (viewable in the Flow DAG tab).</div>`;
+      return `<div class="modal-title" id="modal-title-heading"><span>⎇ Create &amp; Run Flow DAG</span><button type="button" class="btn" data-action="close-modal" aria-label="Close modal">✕</button></div>
+        ${originNote}
+        <label class="row-sub" for="flow-create-title">Flow Title</label>
+        <input type="text" class="search-in" id="flow-create-title" value="${esc(defaultTitle)}" placeholder="Short flow title..." />
+        <label class="row-sub" for="flow-create-project">Target Project</label>
+        <select class="proj-select" id="flow-create-project">${projOptions}</select>
+        <label class="row-sub" for="flow-create-prompt">Wave 1 · Implementation Node (agent)</label>
+        <textarea class="search-in modal-textarea" id="flow-create-prompt" rows="4" placeholder="Describe implementation task for the isolated worktree agent node...">${esc(draftPrompt)}</textarea>
+        <label class="row-sub" for="flow-create-verify">Wave 2 · Verification Gate Command (0-ACP exec, optional)</label>
+        <input type="text" class="search-in" id="flow-create-verify" placeholder="e.g. go test -race ./..." />
+        <div class="btn-row">
+          <select class="proj-select" id="flow-create-lock" aria-label="Exec lock class">
+            <option value="light" selected>lock: light</option>
+            <option value="heavy">lock: heavy</option>
+          </select>
+          <select class="proj-select" id="flow-create-backend" aria-label="Exec backend">
+            <option value="default" selected>backend: default</option>
+            <option value="local">backend: local</option>
+            <option value="offload">backend: offload</option>
+          </select>
+        </div>
+        <details class="modal-details">
+          <summary class="row-sub">Advanced: Custom Multi-Wave DAG JSON (overrides fields above when non-empty)</summary>
+          <textarea class="search-in modal-textarea" id="flow-create-json" rows="5" placeholder='{"title":"...","nodes":[{"id":"impl","kind":"agent","title":"Implement","prompt_spec":"..."}],"start":true}'></textarea>
+        </details>
+        <div class="row-sub" id="flow-create-error" role="alert"></div>
+        <div class="btn-row modal-foot">
+          <button type="button" class="btn" data-action="close-modal">Cancel</button>
+          <button type="button" class="btn primary" id="flow-create-submit" data-action="submit-flow-create">⎇ Run Flow</button>
+        </div>`;
+    },
+    onOpen: (box) => {
+      const target = box.querySelector('#flow-create-prompt, #flow-create-title');
+      if (target && typeof target.focus === 'function') {
+        target.focus();
       }
     }
   });
@@ -306,9 +363,96 @@
         showToast(err.message || 'Authentication failed', true);
       });
     },
+    'open-flow-create': () => {
+      openModal('flow-create').catch((err) => showToast(err.message, true));
+    },
+    'submit-flow-create': () => {
+      const errNode = el('flow-create-error');
+      if (errNode) errNode.textContent = '';
+      const rawJSONEl = el('flow-create-json');
+      const rawJSON = rawJSONEl ? rawJSONEl.value.trim() : '';
+      const sess = activeSessionObj();
+      let payload = null;
+      if (rawJSON) {
+        try {
+          payload = JSON.parse(rawJSON);
+        } catch (err) {
+          if (errNode) errNode.textContent = `Invalid JSON: ${err.message}`;
+          return;
+        }
+        if (payload && typeof payload === 'object') {
+          if (payload.start === undefined) payload.start = true;
+          if (!payload.origin_session_id && sess && sess.id) payload.origin_session_id = sess.id;
+        }
+      } else {
+        const titleEl = el('flow-create-title');
+        const projEl = el('flow-create-project');
+        const promptEl = el('flow-create-prompt');
+        const verifyEl = el('flow-create-verify');
+        const lockEl = el('flow-create-lock');
+        const backendEl = el('flow-create-backend');
+        const title = titleEl ? titleEl.value.trim() : '';
+        const projectID = projEl ? projEl.value.trim() : '';
+        const promptSpec = promptEl ? promptEl.value.trim() : '';
+        const verifyCmd = verifyEl ? verifyEl.value.trim() : '';
+        if (!title || !promptSpec) {
+          if (errNode) errNode.textContent = 'Title and implementation prompt are required.';
+          return;
+        }
+        const nodes = [{
+          id: 'impl',
+          kind: 'agent',
+          project_id: projectID,
+          title: 'Implement',
+          prompt_spec: promptSpec
+        }];
+        if (verifyCmd) {
+          nodes.push({
+            id: 'verify',
+            kind: 'exec',
+            project_id: projectID,
+            lock_class: (lockEl && lockEl.value) || 'light',
+            backend: (backendEl && backendEl.value) || 'default',
+            title: 'Verify',
+            prompt_spec: verifyCmd,
+            depends_on: ['impl']
+          });
+        }
+        payload = {
+          title,
+          primary_project_id: projectID || null,
+          origin_session_id: sess && sess.id ? sess.id : null,
+          nodes,
+          start: true
+        };
+      }
+      apiFetch('/api/v1/flows', { method: 'POST', json: payload }).then(async (created) => {
+        closeModal();
+        const chatInp = el('chat-in');
+        if (chatInp && !rawJSON && chatInp.value.trim()) {
+          chatInp.value = '';
+        }
+        if (created && created.id) {
+          state.flowsByID[created.id] = created;
+          state.currentFlowId = created.id;
+        }
+        showToast('Flow DAG started');
+        await AceLab.loadBootstrap(true);
+        if (sess && sess.id && state.view === 'chat') {
+          await AceLab.selectSession(sess.id);
+        } else if (created && created.id) {
+          AceLab.switchView('flow');
+          await AceLab.loadFlow(created.id);
+        }
+      }).catch((err) => {
+        if (errNode) errNode.textContent = err.message || 'Failed to start flow';
+        showToast(err.message || 'Failed to start flow', true);
+      });
+    },
     'palette-cmd': (target) => {
       const cmd = target.dataset.cmd;
       if (cmd === 'new') openModal('new-session').catch((err) => showToast(err.message, true));
+      else if (cmd === 'new-flow') openModal('flow-create').catch((err) => showToast(err.message, true));
       else if (cmd === 'flow') { closeModal(); AceLab.switchView('flow'); }
       else if (cmd === 'ops') { closeModal(); AceLab.switchView('ops'); }
       else if (cmd === 'models') openModal('models').catch((err) => showToast(err.message, true));

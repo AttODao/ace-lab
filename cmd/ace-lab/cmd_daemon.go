@@ -125,7 +125,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		ship.WithWorkerController(rewindCtrl),
 		ship.WithContextHandoffRunner(rewindCtrl),
 	)
-	flowAgentRunner := newDaemonFlowAgentRunner(store, stack.acpMgr, stack.mcpSrv, bundle, sockPath, aceBin)
+	flowAgentRunner := newDaemonFlowAgentRunner(store, bus, stack.acpMgr, stack.mcpSrv, bundle, sockPath, aceBin)
 	flowEngine, err := flow.NewFlowEngine(store,
 		flow.WithWorktreesRoot(filepath.Join(bundle.Daemon.DataDir, "worktrees")),
 		flow.WithBackend(stack.execRouter),
@@ -137,6 +137,10 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	)
 	if err != nil {
 		return err
+	}
+	flowCtrl := newDaemonFlowController(flowEngine, bundle, store, bus)
+	if err := stack.mcpSrv.SetFlowController(flowCtrl); err != nil {
+		return fmt.Errorf("daemon: register flow MCP tools: %w", err)
 	}
 
 	// Recover interrupted sessions and flow runs left by prior crash.
@@ -337,6 +341,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if execShutErr != nil {
 		serveErr = errors.Join(serveErr, execShutErr)
 	}
+	flowCtrl.Shutdown()
 	bgCancel()
 	bgWG.Wait()
 	phase2Cancel()

@@ -564,7 +564,11 @@ func (m *WorkerManager) SetSessionMode(sessionID, mode string) error {
 	if ms.cfg.Mode != mode {
 		ms.cfg.Mode = mode
 		ms.cfg.PolicyContext.Mode = mode
-		ms.pendingDeltas = append(ms.pendingDeltas, fmt.Sprintf("Mode switched to %s.", mode))
+		delta := fmt.Sprintf("Mode switched to %s.", mode)
+		if mode == "act" {
+			delta = "Mode switched to act. For implementation, multi-file edits, builds, or test verification (when not inside a flow worker), orchestrate via ace_flow_create (agent + 0-ACP exec nodes) and ace_flow_wait."
+		}
+		ms.pendingDeltas = append(ms.pendingDeltas, delta)
 		ms.lastMode = mode
 	}
 	return nil

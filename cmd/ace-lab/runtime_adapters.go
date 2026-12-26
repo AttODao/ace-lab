@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"os"
@@ -22,6 +23,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/server"
 )
@@ -205,6 +207,7 @@ func (c *lazyRewindController) RunStage2Handoff(ctx context.Context, sessionID s
 type daemonFlowAgentRunner struct {
 	inner   *flow.ACPAgentNodeRunner
 	store   *db.Store
+	bus     *notify.EventBus
 	mcpSrv  *mcp.Server
 	bundle  config.Bundle
 	ipcSock string
@@ -214,9 +217,10 @@ type daemonFlowAgentRunner struct {
 	tokens map[string]string
 }
 
-func newDaemonFlowAgentRunner(store *db.Store, mgr *acp.WorkerManager, mcpSrv *mcp.Server, bundle config.Bundle, ipcSock, aceBin string) *daemonFlowAgentRunner {
+func newDaemonFlowAgentRunner(store *db.Store, bus *notify.EventBus, mgr *acp.WorkerManager, mcpSrv *mcp.Server, bundle config.Bundle, ipcSock, aceBin string) *daemonFlowAgentRunner {
 	r := &daemonFlowAgentRunner{
 		store:   store,
+		bus:     bus,
 		mcpSrv:  mcpSrv,
 		bundle:  bundle,
 		ipcSock: ipcSock,
@@ -349,8 +353,9 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 				BlockShellFileMutation:  prof.EditStrategy.BlockShellFileMutation,
 				ConsecutiveGateFailures: req.Strikes,
 			},
-			Profile: prof,
-			TurnSeq: turnSeq,
+			Profile:      prof,
+			TurnSeq:      turnSeq,
+			IsFlowWorker: true,
 		}); rerr != nil {
 			return flow.AgentNodeResult{}, rerr
 		}
@@ -364,7 +369,52 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		delete(d.tokens, req.SessionID)
 		d.mu.Unlock()
 	}()
-	return d.inner.RunAgentNode(ctx, req)
+	recordFlowEvent := func(evCtx context.Context, kind, summary string, ts int64) error {
+		if d.store == nil {
+			return nil
+		}
+		summary = procutil.TruncateUTF8Bytes(strings.TrimSpace(summary), db.MaxEventSummaryBytes)
+		seq, eerr := d.store.InsertEvent(evCtx, db.EventRecord{
+			SessionID:   req.SessionID,
+			TurnSeq:     turnSeq,
+			Layer:       1,
+			Kind:        kind,
+			SummaryText: summary,
+			CreatedAt:   ts,
+		})
+		if eerr != nil {
+			return eerr
+		}
+		if d.bus != nil {
+			d.bus.Publish(notify.Event{
+				Seq:       seq,
+				SessionID: req.SessionID,
+				TurnSeq:   turnSeq,
+				Layer:     1,
+				Kind:      kind,
+				Summary:   summary,
+				CreatedAt: ts,
+			})
+		}
+		return nil
+	}
+	if strings.TrimSpace(req.Prompt) != "" {
+		if eerr := recordFlowEvent(ctx, "user_message", req.Prompt, time.Now().Unix()); eerr != nil {
+			return flow.AgentNodeResult{}, fmt.Errorf("daemon: record flow prompt event: %w", eerr)
+		}
+	}
+	res, runErr := d.inner.RunAgentNode(ctx, req)
+	nowUnix := time.Now().Unix()
+	if runErr != nil {
+		if eerr := recordFlowEvent(context.Background(), "error", runErr.Error(), nowUnix); eerr != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("daemon: record flow error event: %w", eerr))
+		}
+	} else if strings.TrimSpace(res.Summary) != "" {
+		if eerr := recordFlowEvent(context.Background(), "assistant_message", res.Summary, nowUnix); eerr != nil {
+			runErr = errors.Join(runErr, fmt.Errorf("daemon: record flow assistant event: %w", eerr))
+		}
+	}
+	return res, runErr
 }
 
 func (d *daemonFlowAgentRunner) SteerAgentNode(ctx context.Context, sessionID, text string) (acp.DeliveryResult, error) {
@@ -449,4 +499,446 @@ func (a *mcpEventAdapter) Publish(ev mcp.EventNotification) {
 		Payload:   ev.Payload,
 		CreatedAt: time.Now().Unix(),
 	})
+}
+
+type daemonFlowController struct {
+	engine   *flow.FlowEngine
+	bundle   config.Bundle
+	store    *db.Store
+	bus      *notify.EventBus
+	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	wg       sync.WaitGroup
+}
+
+func newDaemonFlowController(engine *flow.FlowEngine, bundle config.Bundle, store *db.Store, bus *notify.EventBus) *daemonFlowController {
+	bgCtx, bgCancel := context.WithCancel(context.Background())
+	return &daemonFlowController{
+		engine:   engine,
+		bundle:   bundle,
+		store:    store,
+		bus:      bus,
+		bgCtx:    bgCtx,
+		bgCancel: bgCancel,
+	}
+}
+
+func (c *daemonFlowController) Shutdown() {
+	if c == nil {
+		return
+	}
+	c.bgCancel()
+	c.wg.Wait()
+}
+
+func (c *daemonFlowController) projectByID(id string) (config.ProjectConfig, bool) {
+	for _, p := range c.bundle.Daemon.Projects {
+		if p.ID == id {
+			return p, true
+		}
+	}
+	return config.ProjectConfig{}, false
+}
+
+func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
+	abs, err := filepath.Abs(strings.TrimSpace(repoPath))
+	if err != nil {
+		return false
+	}
+	abs = filepath.Clean(abs)
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		abs = filepath.Clean(resolved)
+	}
+	for _, p := range c.bundle.Daemon.Projects {
+		if strings.TrimSpace(p.RootPath) == "" {
+			continue
+		}
+		pAbs, perr := filepath.Abs(p.RootPath)
+		if perr != nil {
+			continue
+		}
+		pAbs = filepath.Clean(pAbs)
+		if resolved, rerr := filepath.EvalSymlinks(pAbs); rerr == nil {
+			pAbs = filepath.Clean(resolved)
+		}
+		if abs == pAbs {
+			return true
+		}
+	}
+	if strings.TrimSpace(c.bundle.Daemon.DataDir) != "" {
+		wtRoot, werr := filepath.Abs(filepath.Join(c.bundle.Daemon.DataDir, "worktrees"))
+		if werr == nil {
+			wtRoot = filepath.Clean(wtRoot)
+			if resolved, rerr := filepath.EvalSymlinks(wtRoot); rerr == nil {
+				wtRoot = filepath.Clean(resolved)
+			}
+			if strings.HasPrefix(abs, wtRoot+string(filepath.Separator)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *daemonFlowController) CreateAndStart(ctx context.Context, req mcp.FlowCreateRequest) (mcp.FlowRunInfo, error) {
+	if c.engine == nil {
+		return mcp.FlowRunInfo{}, errors.New("flow engine not configured")
+	}
+	if req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
+		if _, ok := c.projectByID(strings.TrimSpace(*req.PrimaryProjectID)); !ok {
+			return mcp.FlowRunInfo{}, fmt.Errorf("unknown primary_project_id %q", *req.PrimaryProjectID)
+		}
+	}
+	for _, lid := range req.LinkedProjectIDs {
+		lid = strings.TrimSpace(lid)
+		if lid == "" {
+			continue
+		}
+		if _, ok := c.projectByID(lid); !ok {
+			return mcp.FlowRunInfo{}, fmt.Errorf("unknown linked_project_id %q", lid)
+		}
+	}
+
+	nodes := make([]flow.NodeSpec, len(req.Nodes))
+	for i, n := range req.Nodes {
+		pid := strings.TrimSpace(n.ProjectID)
+		var projCfg config.ProjectConfig
+		hasProj := false
+		if pid != "" {
+			pc, ok := c.projectByID(pid)
+			if !ok {
+				return mcp.FlowRunInfo{}, fmt.Errorf("node %q references unknown project_id %q", n.ID, pid)
+			}
+			projCfg = pc
+			hasProj = true
+		}
+		repoPath := strings.TrimSpace(n.RepoPath)
+		if repoPath == "" && hasProj && strings.TrimSpace(projCfg.RootPath) != "" {
+			repoPath = strings.TrimSpace(projCfg.RootPath)
+		}
+		if repoPath != "" && !c.isAllowedRepoPath(repoPath) {
+			return mcp.FlowRunInfo{}, fmt.Errorf("node %q repo_path must match a configured project or managed worktree", n.ID)
+		}
+		nodes[i] = flow.NodeSpec{
+			ID:           strings.TrimSpace(n.ID),
+			Kind:         strings.TrimSpace(n.Kind),
+			ProjectID:    pid,
+			RepoPath:     repoPath,
+			LockClass:    strings.TrimSpace(n.LockClass),
+			Backend:      strings.TrimSpace(n.Backend),
+			Title:        strings.TrimSpace(n.Title),
+			PromptSpec:   n.PromptSpec,
+			Argv:         append([]string(nil), n.Argv...),
+			Env:          n.Env,
+			ResourceLock: strings.TrimSpace(n.ResourceLock),
+			DependsOn:    append([]string(nil), n.DependsOn...),
+		}
+	}
+	edges := make([]flow.EdgeSpec, len(req.Edges))
+	for i, e := range req.Edges {
+		edges[i] = flow.EdgeSpec{From: strings.TrimSpace(e.From), To: strings.TrimSpace(e.To)}
+	}
+	var originPtr *string
+	if sid := strings.TrimSpace(req.OriginSessionID); sid != "" {
+		originPtr = &sid
+	}
+
+	rv, err := c.engine.CreateRun(ctx, flow.RunSpec{
+		PrimaryProjectID: req.PrimaryProjectID,
+		LinkedProjectIDs: req.LinkedProjectIDs,
+		OriginSessionID:  originPtr,
+		Title:            req.Title,
+		Nodes:            nodes,
+		Edges:            edges,
+	})
+	if err != nil {
+		return mcp.FlowRunInfo{}, err
+	}
+	if req.Start {
+		runID := rv.ID
+		c.wg.Add(1)
+		go func() {
+			defer c.wg.Done()
+			if _, eerr := c.engine.ExecuteRun(c.bgCtx, runID); eerr != nil && !errors.Is(eerr, context.Canceled) {
+				if c.bus != nil {
+					c.bus.Publish(notify.Event{
+						SessionID: req.OriginSessionID,
+						Kind:      "flow_progress",
+						Summary:   fmt.Sprintf("flow %s error: %v", runID, eerr),
+						Payload:   runID,
+						CreatedAt: time.Now().Unix(),
+					})
+				}
+			}
+		}()
+	}
+	return c.toFlowRunInfo(ctx, rv), nil
+}
+
+func (c *daemonFlowController) ListRuns(ctx context.Context, activeOnly bool, originSessionID string) ([]mcp.FlowRunSummary, error) {
+	if c.store == nil {
+		return nil, errors.New("store not configured")
+	}
+	var where []string
+	var args []any
+	if activeOnly {
+		where = append(where, "status IN ('queued', 'running', 'failed')")
+	}
+	if sid := strings.TrimSpace(originSessionID); sid != "" {
+		where = append(where, "origin_session_id = ?")
+		args = append(args, sid)
+	}
+	q := `SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at FROM flow_runs`
+	if len(where) > 0 {
+		q += " WHERE " + strings.Join(where, " AND ")
+	}
+	q += " ORDER BY created_at DESC LIMIT 100;"
+	rows, err := c.store.Reader().QueryContext(ctx, q, args...)
+	if err != nil {
+		return nil, err
+	}
+	var out []mcp.FlowRunSummary
+	for rows.Next() {
+		var s mcp.FlowRunSummary
+		var proj, orig sql.NullString
+		var fin sql.NullInt64
+		if serr := rows.Scan(&s.ID, &proj, &orig, &s.Title, &s.CurrentWave, &s.TotalWaves, &s.Status, &s.CreatedAt, &fin); serr != nil {
+			return nil, errors.Join(serr, rows.Close())
+		}
+		if proj.Valid && proj.String != "" {
+			v := proj.String
+			s.PrimaryProjectID = &v
+		}
+		if orig.Valid && orig.String != "" {
+			v := orig.String
+			s.OriginSessionID = &v
+		}
+		if fin.Valid {
+			v := fin.Int64
+			s.FinishedAt = &v
+		}
+		out = append(out, s)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, errors.Join(rerr, rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, cerr
+	}
+	return out, nil
+}
+
+func (c *daemonFlowController) GetRun(ctx context.Context, runID string) (mcp.FlowRunInfo, error) {
+	if c.engine == nil {
+		return mcp.FlowRunInfo{}, errors.New("flow engine not configured")
+	}
+	rv, err := c.engine.GetRun(ctx, runID)
+	if err != nil {
+		return mcp.FlowRunInfo{}, err
+	}
+	return c.toFlowRunInfo(ctx, rv), nil
+}
+
+func isFlowRunDone(info mcp.FlowRunInfo, stopOnFailure bool) bool {
+	switch info.Status {
+	case "completed", "failed", "cancelled":
+		return true
+	}
+	if stopOnFailure {
+		for _, n := range info.Nodes {
+			if (n.Status == "failed" || n.Status == "infra_error") && n.ResolutionState == flow.ResolutionUnresolved {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (c *daemonFlowController) WaitRun(ctx context.Context, runID string, timeout time.Duration, stopOnFailure bool) (mcp.FlowRunInfo, error) {
+	info, err := c.GetRun(ctx, runID)
+	if err != nil {
+		return mcp.FlowRunInfo{}, err
+	}
+	if isFlowRunDone(info, stopOnFailure) {
+		return info, nil
+	}
+	waitCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	var sub *notify.Subscription
+	var subCh <-chan notify.Event
+	if c.bus != nil {
+		sub = c.bus.Subscribe(64)
+		defer sub.Close()
+		subCh = sub.C()
+	}
+	ticker := time.NewTicker(250 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-waitCtx.Done():
+			latest, gerr := c.GetRun(context.Background(), runID)
+			if gerr != nil {
+				return info, waitCtx.Err()
+			}
+			return latest, nil
+		case ev, ok := <-subCh:
+			if !ok {
+				subCh = nil
+				continue
+			}
+			if ev.Kind != "flow_progress" && ev.Kind != "flow_node_done" {
+				continue
+			}
+		case <-ticker.C:
+		}
+		latest, gerr := c.GetRun(waitCtx, runID)
+		if gerr != nil {
+			if waitCtx.Err() != nil {
+				return info, nil
+			}
+			return mcp.FlowRunInfo{}, gerr
+		}
+		info = latest
+		if isFlowRunDone(info, stopOnFailure) {
+			return info, nil
+		}
+	}
+}
+
+func (c *daemonFlowController) NodeAction(ctx context.Context, req mcp.FlowNodeActionRequest) (mcp.FlowNodeActionResult, error) {
+	if c.engine == nil {
+		return mcp.FlowNodeActionResult{}, errors.New("flow engine not configured")
+	}
+	switch req.Action {
+	case "steer":
+		dr, err := c.engine.SteerNode(ctx, req.RunID, req.NodeID, req.Text)
+		if err != nil {
+			return mcp.FlowNodeActionResult{}, err
+		}
+		return mcp.FlowNodeActionResult{
+			RunID:    req.RunID,
+			NodeID:   req.NodeID,
+			Action:   req.Action,
+			Delivery: dr.Mode,
+			QueueID:  dr.QueueID,
+		}, nil
+	case "retry":
+		nv, err := c.engine.RetryNode(ctx, req.RunID, req.NodeID)
+		if err != nil {
+			return mcp.FlowNodeActionResult{}, err
+		}
+		return mcp.FlowNodeActionResult{
+			RunID:           req.RunID,
+			NodeID:          req.NodeID,
+			Action:          req.Action,
+			Status:          nv.Status,
+			ResolutionState: nv.ResolutionState,
+		}, nil
+	case "skip":
+		if err := c.engine.SkipNode(ctx, req.RunID, req.NodeID); err != nil {
+			return mcp.FlowNodeActionResult{}, err
+		}
+		return mcp.FlowNodeActionResult{
+			RunID:  req.RunID,
+			NodeID: req.NodeID,
+			Action: req.Action,
+			Status: "skipped",
+		}, nil
+	case "cancel":
+		if err := c.engine.StopNode(ctx, req.RunID, req.NodeID); err != nil {
+			return mcp.FlowNodeActionResult{}, err
+		}
+		return mcp.FlowNodeActionResult{
+			RunID:  req.RunID,
+			NodeID: req.NodeID,
+			Action: req.Action,
+			Status: "canceled",
+		}, nil
+	case "ack":
+		if err := c.engine.AckNode(ctx, req.RunID, req.NodeID); err != nil {
+			return mcp.FlowNodeActionResult{}, err
+		}
+		return mcp.FlowNodeActionResult{
+			RunID:           req.RunID,
+			NodeID:          req.NodeID,
+			Action:          req.Action,
+			ResolutionState: flow.ResolutionAcked,
+		}, nil
+	default:
+		return mcp.FlowNodeActionResult{}, fmt.Errorf("unsupported flow node action %q", req.Action)
+	}
+}
+
+func (c *daemonFlowController) CancelRun(ctx context.Context, runID string) error {
+	if c.engine == nil {
+		return errors.New("flow engine not configured")
+	}
+	return c.engine.CancelRun(ctx, runID)
+}
+
+func (c *daemonFlowController) ActiveRunForSession(ctx context.Context, sessionID string) (string, error) {
+	if c.store == nil || strings.TrimSpace(sessionID) == "" {
+		return "", nil
+	}
+	var runID sql.NullString
+	if err := c.store.Reader().QueryRowContext(ctx,
+		`SELECT active_flow_run_id FROM sessions WHERE id = ?;`, sessionID,
+	).Scan(&runID); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return "", nil
+		}
+		return "", err
+	}
+	return strings.TrimSpace(runID.String), nil
+}
+
+func (c *daemonFlowController) toFlowRunInfo(ctx context.Context, rv flow.RunView) mcp.FlowRunInfo {
+	nodes := make([]mcp.FlowNodeInfo, len(rv.Nodes))
+	for i, n := range rv.Nodes {
+		var lastSummary string
+		if c.store != nil && n.WorkerSessionID != nil && strings.TrimSpace(*n.WorkerSessionID) != "" {
+			var txt string
+			if err := c.store.Reader().QueryRowContext(ctx,
+				`SELECT summary_text FROM events WHERE session_id = ? AND kind = 'assistant_message' ORDER BY seq DESC LIMIT 1;`,
+				*n.WorkerSessionID,
+			).Scan(&txt); err == nil {
+				lastSummary = procutil.TruncateUTF8Bytes(strings.TrimSpace(txt), 1024)
+			}
+		}
+		nodes[i] = mcp.FlowNodeInfo{
+			ID:                      n.ID,
+			WaveIndex:               n.WaveIndex,
+			Kind:                    n.Kind,
+			ProjectID:               n.ProjectID,
+			RepoPath:                n.RepoPath,
+			WorktreePath:            n.WorktreePath,
+			LockClass:               n.LockClass,
+			Backend:                 n.Backend,
+			ResourceLock:            n.ResourceLock,
+			Title:                   n.Title,
+			WorkerSessionID:         n.WorkerSessionID,
+			Status:                  n.Status,
+			ResolutionState:         n.ResolutionState,
+			ConsecutiveGateFailures: n.ConsecutiveGateFailures,
+			ErrorSummary:            n.ErrorSummary,
+			LastSummary:             lastSummary,
+		}
+	}
+	edges := make([]mcp.FlowEdgeSpec, len(rv.Edges))
+	for i, e := range rv.Edges {
+		edges[i] = mcp.FlowEdgeSpec{From: e.From, To: e.To}
+	}
+	return mcp.FlowRunInfo{
+		ID:          rv.ID,
+		Title:       rv.Title,
+		CurrentWave: rv.CurrentWave,
+		TotalWaves:  rv.TotalWaves,
+		Status:      rv.Status,
+		CreatedAt:   rv.CreatedAt,
+		FinishedAt:  rv.FinishedAt,
+		Nodes:       nodes,
+		Edges:       edges,
+	}
 }
