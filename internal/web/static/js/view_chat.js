@@ -16,6 +16,20 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
   }
 
+  function tr(key, fallback, vars) {
+    const val = typeof AceLab.t === 'function' ? AceLab.t(key, vars) : key;
+    if (val && val !== key) return val;
+    const base = fallback !== undefined ? String(fallback) : String(key);
+    if (vars && typeof vars === 'object') {
+      return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
+        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+          ? String(vars[name])
+          : match
+      ));
+    }
+    return base;
+  }
+
   function currentThinkingDisplay() {
     const mode = state.settings && state.settings.thinking_display;
     if (mode === 'always_expanded' || mode === 'always_collapsed') return mode;
@@ -1208,7 +1222,7 @@
     if (actBtn) actBtn.className = 'mode-btn' + (mode === 'act' ? ' active-act' : '');
     if (modeToggle && typeof modeToggle.setAttribute === 'function') {
       modeToggle.setAttribute('aria-checked', mode === 'act' ? 'true' : 'false');
-      modeToggle.setAttribute('aria-label', `Execution mode: ${mode === 'ask_plan' ? 'Ask' : 'Act'} (click anywhere to switch)`);
+      modeToggle.setAttribute('aria-label', tr('chat.mode_toggle_aria', 'Toggle execution mode (Ask or Act)'));
     }
     if (modelBtn) {
       setHTMLIfChanged(modelBtn, `<span id="model-btn-label">${esc(modelLabel)}</span>${ico('chevron-down', 12)}`);
@@ -1247,8 +1261,9 @@
     if (!deskBtns || !phoneBtns) return;
 
     if (!running) {
-      setHTMLIfChanged(deskBtns, `<button type="button" class="btn primary sm" data-action="send-msg" data-delivery="send">${ico('send', 14)}<span>Send</span></button>`);
-      setHTMLIfChanged(phoneBtns, `<button type="button" class="phone-icon-btn primary" data-action="send-msg" data-delivery="send" aria-label="Send">${ico('send', 16)}</button>`);
+      const sendLabel = tr('chat.send', 'Send');
+      setHTMLIfChanged(deskBtns, `<button type="button" class="btn primary sm" data-action="send-msg" data-delivery="send">${ico('send', 14)}<span>${esc(sendLabel)}</span></button>`);
+      setHTMLIfChanged(phoneBtns, `<button type="button" class="phone-icon-btn primary" data-action="send-msg" data-delivery="send" aria-label="${esc(sendLabel)}">${ico('send', 16)}</button>`);
       return;
     }
 

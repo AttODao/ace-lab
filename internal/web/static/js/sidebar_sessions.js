@@ -6,11 +6,26 @@
     state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch,
     touchMRU, orderedProjects, projectByID, findSessionByID, activeSessionObj,
     lowestQuota, isPhoneViewport, isFlowCreatedSession, isSessionVisibleInList,
-    flowCreatedSessionCount, setHideFlowSessions, t
+    flowCreatedSessionCount, t
   } = AceLab;
 
   function ico(name, size) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
+  }
+
+  function tr(key, fallback, vars) {
+    const fn = typeof AceLab.t === 'function' ? AceLab.t : t;
+    const val = typeof fn === 'function' ? fn(key, vars) : key;
+    if (val && val !== key) return val;
+    const base = fallback !== undefined ? String(fallback) : String(key);
+    if (vars && typeof vars === 'object') {
+      return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
+        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+          ? String(vars[name])
+          : match
+      ));
+    }
+    return base;
   }
 
   function sessionSubText(s) {
@@ -33,9 +48,13 @@
   function flowToggleLabel() {
     const cnt = flowCreatedSessionCount();
     if (state.hideFlowSessions) {
-      return cnt > 0 ? `Flow +${cnt}` : 'Flow off';
+      return cnt > 0
+        ? tr('sidebar.flow_toggle_hidden_count', 'Flow +{count}', { count: cnt, n: cnt })
+        : tr('sidebar.flow_toggle_off', 'Flow off');
     }
-    return cnt > 0 ? `Flow (${cnt})` : 'Flow on';
+    return cnt > 0
+      ? tr('sidebar.flow_toggle_shown_count', 'Flow ({count})', { count: cnt, n: cnt })
+      : tr('sidebar.flow_toggle_on', 'Flow on');
   }
 
   function sessionStatusDotHTML(s) {
@@ -206,7 +225,7 @@
         <div class="sb-top-row phone-sb-top">
           <div class="search-field">
             ${ico('search', 14)}
-            <input type="search" class="search-in" data-phone-search="1" placeholder="${esc(t('sidebar.search_sessions_placeholder'))}" aria-label="${esc(t('sidebar.search_sessions_placeholder'))}" value="${esc(state.searchQuery)}" autocomplete="off" />
+            <input type="search" class="search-in" data-phone-search="1" placeholder="${esc(t('sidebar.search_sessions_placeholder'))}" aria-label="${esc(tr('sidebar.search_aria', 'Search sessions'))}" value="${esc(state.searchQuery)}" autocomplete="off" />
             ${clearBtn}
           </div>
           <button type="button" class="btn primary sm" data-action="open-new-menu" aria-label="${esc(t('sidebar.new_session'))}">${ico('plus', 14)}<span>${esc(t('sidebar.new'))}</span>${ico('chevron-down', 12)}</button>
@@ -871,19 +890,6 @@
   AceLab.registerView('sessions', { render: renderSidebar });
 
   AceLab.registerActions({
-    'toggle-flow-sessions': () => {
-      setHideFlowSessions(!state.hideFlowSessions);
-      const cb = el('palette-hide-flow-cb');
-      if (cb) cb.checked = Boolean(state.hideFlowSessions);
-      if (state.searchQuery.trim() !== '' || state.includeArchive) {
-        runSessionSearch().catch((err) => showToast(err.message, true));
-      } else {
-        renderSidebar();
-      }
-      if (state.modalKind === 'palette' && typeof AceLab.refreshPaletteSessions === 'function') {
-        AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
-      }
-    },
     'clear-search': () => {
       state.searchQuery = '';
       const inp = el('session-search');
