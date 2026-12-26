@@ -336,6 +336,10 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		`class="dag-canvas-stage"`,
 		`data-action="scroll-to-now"`,
 		`id="node-inspector"`,
+		`id="view-settings"`,
+		`id="settings-host"`,
+		`id="bnav-sessions-badge"`,
+		`data-view="settings"`,
 	} {
 		if !strings.Contains(indexHTML, reqID) {
 			t.Fatalf("index.html missing required v8 element %s", reqID)
@@ -356,6 +360,7 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		".btn", ".icon-btn", ".close-btn", ".status-pill-btn",
 		".proj-switch-btn", ".phone-icon-btn", ".filter-dropdown-btn",
 		".menu-item", ".mode-btn", ".ev-tab", ".trace-summary-btn", ".now-btn",
+		".settings-nav-btn", ".theme-swatch", ".seg-btn", ".switch-btn", ".settings-picker-btn",
 	} {
 		re := regexp.MustCompile(`(?ms)^` + regexp.QuoteMeta(btnSel) + `\s*\{([^}]*)\}`)
 		m := re.FindStringSubmatch(cleanCSS)
@@ -365,6 +370,12 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 	}
 	if !strings.Contains(cleanCSS, "body.is-resizing iframe") || !strings.Contains(cleanCSS, "pointer-events: none") {
 		t.Fatal("app.css must disable iframe pointer-events while resizing splitters")
+	}
+	if m := regexp.MustCompile(`(?i)\btransition(?:-property)?\s*:[^;{}]*\ball\b`).FindString(cleanCSS); m != "" {
+		t.Fatalf("app.css must contain zero 'transition: all' declarations, found %q", m)
+	}
+	if len(extractMediaBlocks(cleanCSS, "(prefers-reduced-motion: reduce)")) == 0 {
+		t.Fatal("app.css missing @media (prefers-reduced-motion: reduce) block")
 	}
 
 	for _, tone := range []string{"aqua", "yellow", "blue", "orange", "green", "purple", "red", "neutral"} {
@@ -376,8 +387,20 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 	if !strings.Contains(indexHTML, `data-tone="neutral"`) {
 		t.Fatal("index.html missing [GN] General neutral monogram data-tone=\"neutral\"")
 	}
-	if !strings.Contains(cleanCSS, "@media (max-width: 640px)") {
+	phoneMediaBlocks := extractMediaBlocks(cleanCSS, "(max-width: 640px)")
+	if len(phoneMediaBlocks) == 0 {
 		t.Fatal("app.css missing Phone @media (max-width: 640px) block")
+	}
+	phoneMediaCSS := strings.Join(phoneMediaBlocks, "\n")
+	bottomNavRe := regexp.MustCompile(`(?m)^\s*\.bottom-nav\s*\{([^}]*)\}`)
+	bnm := bottomNavRe.FindStringSubmatch(phoneMediaCSS)
+	if len(bnm) < 2 || !regexp.MustCompile(`grid-template-columns\s*:\s*repeat\(\s*5\s*,\s*minmax\(\s*0\s*,\s*1fr\s*\)\s*\)\s*;`).MatchString(bnm[1]) {
+		t.Fatal("app.css Phone @media (max-width: 640px) .bottom-nav must use grid-template-columns: repeat(5, minmax(0, 1fr))")
+	}
+	bnavBtnRe := regexp.MustCompile(`(?m)^\s*\.bnav-btn\s*\{([^}]*)\}`)
+	bbm := bnavBtnRe.FindStringSubmatch(phoneMediaCSS)
+	if len(bbm) < 2 || !regexp.MustCompile(`min-height\s*:\s*44px\s*;`).MatchString(bbm[1]) {
+		t.Fatal("app.css Phone @media (max-width: 640px) .bnav-btn must set min-height: 44px")
 	}
 	if !strings.Contains(cleanCSS, "@media (pointer: coarse) and (min-width: 641px)") {
 		t.Fatal("app.css missing Tablet Touch @media (pointer: coarse) and (min-width: 641px) block")
@@ -4083,5 +4106,735 @@ async function flush(ticks = 14) {
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA Ops Knowledge Proposals test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func extractMediaBlocks(cleanCSS, query string) []string {
+	re := regexp.MustCompile(`@media\s*` + regexp.QuoteMeta(query) + `\s*\{`)
+	locs := re.FindAllStringIndex(cleanCSS, -1)
+	var bodies []string
+	for _, loc := range locs {
+		start := loc[1]
+		depth := 1
+		i := start
+		for i < len(cleanCSS) && depth > 0 {
+			switch cleanCSS[i] {
+			case '{':
+				depth++
+			case '}':
+				depth--
+			}
+			i++
+		}
+		if depth == 0 {
+			bodies = append(bodies, cleanCSS[start:i-1])
+		}
+	}
+	return bodies
+}
+
+func parseCSSCustomProps(block string) map[string]string {
+	declRe := regexp.MustCompile(`(--[a-z0-9-]+)\s*:\s*([^;]+);`)
+	tokens := make(map[string]string)
+	for _, dm := range declRe.FindAllStringSubmatch(block, -1) {
+		tokens[strings.TrimSpace(dm[1])] = strings.Join(strings.Fields(dm[2]), " ")
+	}
+	return tokens
+}
+
+func parseThemeBlockTokens(t *testing.T, cssSection, themeName string) map[string]string {
+	t.Helper()
+	re := regexp.MustCompile(`(?ms)(?:^|\n)\s*html\[data-theme="` + regexp.QuoteMeta(themeName) + `"\]\s*\{([^}]*)\}`)
+	m := re.FindStringSubmatch(cssSection)
+	if len(m) < 2 {
+		t.Fatalf("html[data-theme=%q] token block not found", themeName)
+	}
+	return parseCSSCustomProps(m[1])
+}
+
+func TestEmbeddedSPAAdditionalThemesWCAG(t *testing.T) {
+	staticFS := StaticFS()
+	cssBytes, err := fs.ReadFile(staticFS, "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(cssBytes))
+
+	type contrastCheck struct {
+		fg, bg string
+		min    float64
+	}
+	themeChecks := []contrastCheck{
+		// --ef-fg on bg0..bg3
+		{"--ef-fg", "--ef-bg0", 7.0},
+		{"--ef-fg", "--ef-bg1", 4.5},
+		{"--ef-fg", "--ef-bg2", 4.5},
+		{"--ef-fg", "--ef-bg3", 4.5},
+		// --ef-fg-dim on bg0..bg3
+		{"--ef-fg-dim", "--ef-bg0", 4.5},
+		{"--ef-fg-dim", "--ef-bg1", 4.5},
+		{"--ef-fg-dim", "--ef-bg2", 4.5},
+		{"--ef-fg-dim", "--ef-bg3", 4.5},
+		// --ef-fg-mute on bg0..bg2
+		{"--ef-fg-mute", "--ef-bg0", 4.5},
+		{"--ef-fg-mute", "--ef-bg1", 4.5},
+		{"--ef-fg-mute", "--ef-bg2", 3.5},
+		// --ef-fg-on-accent on --ef-green
+		{"--ef-fg-on-accent", "--ef-green", 4.5},
+		// All 7 semantic accents on bg0..bg2
+		{"--ef-green", "--ef-bg0", 4.5}, {"--ef-green", "--ef-bg1", 4.5}, {"--ef-green", "--ef-bg2", 4.5},
+		{"--ef-aqua", "--ef-bg0", 4.5}, {"--ef-aqua", "--ef-bg1", 4.5}, {"--ef-aqua", "--ef-bg2", 4.5},
+		{"--ef-blue", "--ef-bg0", 4.5}, {"--ef-blue", "--ef-bg1", 4.5}, {"--ef-blue", "--ef-bg2", 4.5},
+		{"--ef-yellow", "--ef-bg0", 4.5}, {"--ef-yellow", "--ef-bg1", 4.5}, {"--ef-yellow", "--ef-bg2", 4.5},
+		{"--ef-orange", "--ef-bg0", 4.5}, {"--ef-orange", "--ef-bg1", 4.5}, {"--ef-orange", "--ef-bg2", 4.5},
+		{"--ef-red", "--ef-bg0", 4.5}, {"--ef-red", "--ef-bg1", 4.5}, {"--ef-red", "--ef-bg2", 4.5},
+		{"--ef-purple", "--ef-bg0", 4.5}, {"--ef-purple", "--ef-bg1", 4.5}, {"--ef-purple", "--ef-bg2", 4.5},
+		// All 8 opaque --ef-tint-* pairs
+		{"--ef-green", "--ef-tint-green", 4.5},
+		{"--ef-aqua", "--ef-tint-aqua", 4.5},
+		{"--ef-blue", "--ef-tint-blue", 4.5},
+		{"--ef-yellow", "--ef-tint-yellow", 4.5},
+		{"--ef-fg", "--ef-tint-yellow", 4.5},
+		{"--ef-fg-dim", "--ef-tint-yellow", 4.5},
+		{"--ef-orange", "--ef-tint-orange", 4.5},
+		{"--ef-red", "--ef-tint-red", 4.5},
+		{"--ef-purple", "--ef-tint-purple", 4.5},
+		{"--ef-fg", "--ef-tint-neutral", 4.5},
+		// --border-ctrl on bg0, bg1
+		{"--border-ctrl", "--ef-bg0", 3.0},
+		{"--border-ctrl", "--ef-bg1", 3.0},
+	}
+
+	verifyThemeTokens := func(t *testing.T, label string, tokens map[string]string) {
+		t.Helper()
+		for tokName := range expectedEverforestTokens {
+			val, ok := tokens[tokName]
+			if !ok || strings.TrimSpace(val) == "" {
+				t.Fatalf("theme %s missing required token %s", label, tokName)
+			}
+		}
+		for tokName := range tokens {
+			if _, ok := expectedEverforestTokens[tokName]; !ok {
+				t.Fatalf("theme %s defines unexpected custom property %s", label, tokName)
+			}
+		}
+		for _, c := range themeChecks {
+			ratio := wcagContrast(t, tokens[c.fg], tokens[c.bg])
+			if ratio < c.min {
+				t.Errorf("theme %s WCAG contrast %s (%s) on %s (%s) = %.2f:1, want >= %.2f:1",
+					label, c.fg, tokens[c.fg], c.bg, tokens[c.bg], ratio, c.min)
+			}
+		}
+	}
+
+	additionalThemes := []string{
+		"everforest-light",
+		"catppuccin-mocha",
+		"tokyo-night",
+		"gruvbox-dark",
+	}
+	for _, themeName := range additionalThemes {
+		t.Run(themeName, func(t *testing.T) {
+			tokens := parseThemeBlockTokens(t, cleanCSS, themeName)
+			verifyThemeTokens(t, themeName, tokens)
+		})
+	}
+
+	// Verify @media (prefers-color-scheme: light) defines html[data-theme="system"] with full 28-token WCAG compliance.
+	lightMediaBlocks := extractMediaBlocks(cleanCSS, "(prefers-color-scheme: light)")
+	if len(lightMediaBlocks) == 0 {
+		t.Fatal("app.css missing @media (prefers-color-scheme: light) block")
+	}
+	sysRe := regexp.MustCompile(`(?ms)(?:^|\n)\s*html\[data-theme="system"\]\s*\{([^}]*)\}`)
+	var sysTokens map[string]string
+	for _, blk := range lightMediaBlocks {
+		if m := sysRe.FindStringSubmatch(blk); len(m) >= 2 {
+			sysTokens = parseCSSCustomProps(m[1])
+			break
+		}
+	}
+	if len(sysTokens) == 0 {
+		t.Fatal("app.css @media (prefers-color-scheme: light) must define html[data-theme=\"system\"]")
+	}
+	t.Run("system-prefers-light", func(t *testing.T) {
+		verifyThemeTokens(t, "system(prefers-color-scheme:light)", sysTokens)
+	})
+}
+
+func TestEmbeddedSPASettingsBehaviorSmoke(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', placeholder: '', lang: 'en', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 1280,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'lang') this.lang = String(v); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 276, top: 0, bottom: 100, width: 276, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+const docRoot = makeEl('html-root', 'html');
+
+const listeners = {};
+const calls = [];
+const wsInstances = [];
+const historyCalls = [];
+let pendingTimers = [];
+let nextTimer = 1;
+let prefersLight = false;
+const storageMap = new Map();
+
+const fixtureAvailableModels = [
+  {
+    model_id: 'model-a', display_name: 'Model A', engine_id: 'eng-1', behavior_profile_id: 'prof-a',
+    efforts: ['low', 'medium', 'high', 'xhigh'], default_effort: 'high', supports_mid_turn_steer: true, vision: true
+  },
+  {
+    model_id: 'model-b', display_name: 'Model B', engine_id: 'eng-2', behavior_profile_id: 'prof-a',
+    efforts: [], default_effort: '', supports_mid_turn_steer: false, vision: false
+  }
+];
+
+const baselineSlots = {
+  chat: { engine_id: 'eng-2', model_id: 'model-b', display_name: 'Model B', behavior_profile_id: 'prof-a', effort: '' },
+  flow_agent: { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'high' },
+  architect: { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'xhigh' }
+};
+
+function defaultSettingsObj() {
+  return {
+    theme: 'everforest-dark',
+    ui_language: 'auto',
+    agent_language: 'default',
+    default_mode: 'act',
+    default_unattended: false,
+    send_key: 'enter',
+    thinking_display: 'collapse_on_reply',
+    font_scale: 'default',
+    code_wrap: false,
+    hide_flow_sessions: true,
+    notify_browser: false,
+    notify_sound: false,
+    feature_models: {}
+  };
+}
+
+let fixtureSettings = {
+  theme: 'catppuccin-mocha',
+  ui_language: 'en',
+  agent_language: 'default',
+  default_mode: 'act',
+  default_unattended: false,
+  send_key: 'enter',
+  thinking_display: 'collapse_on_reply',
+  font_scale: 'compact',
+  code_wrap: true,
+  hide_flow_sessions: true,
+  notify_browser: false,
+  notify_sound: false,
+  feature_models: {}
+};
+let settingsRevision = 3;
+
+function cloneObj(o) {
+  return JSON.parse(JSON.stringify(o));
+}
+
+function buildFeatureSlots() {
+  return ['chat', 'flow_agent', 'architect'].map((slot) => {
+    const base = cloneObj(baselineSlots[slot]);
+    const ov = fixtureSettings.feature_models && fixtureSettings.feature_models[slot];
+    if (ov && ov.model) {
+      const m = fixtureAvailableModels.find(x => x.model_id === ov.model) || null;
+      return {
+        slot,
+        overridden: true,
+        baseline: base,
+        effective: {
+          engine_id: ov.engine || (m && m.engine_id) || base.engine_id,
+          model_id: ov.model,
+          display_name: (m && m.display_name) || ov.model,
+          behavior_profile_id: ov.behavior_profile || (m && m.behavior_profile_id) || base.behavior_profile_id,
+          effort: ov.effort || ''
+        },
+        stale_reason: ''
+      };
+    }
+    return { slot, overridden: false, baseline: base, effective: cloneObj(base), stale_reason: '' };
+  });
+}
+
+function currentDefaultChatModel() {
+  const slots = buildFeatureSlots();
+  const chatSlot = slots.find(s => s.slot === 'chat');
+  const eff = chatSlot.effective;
+  return {
+    engine_id: eff.engine_id,
+    model_id: eff.model_id,
+    behavior_profile_id: eff.behavior_profile_id,
+    effort: eff.effort
+  };
+}
+
+function buildSettingsResp() {
+  return {
+    settings: cloneObj(fixtureSettings),
+    revision: settingsRevision,
+    default_chat_model: currentDefaultChatModel(),
+    feature_slots: buildFeatureSlots(),
+    available_models: cloneObj(fixtureAvailableModels),
+    system_info: {
+      engines_count: 2,
+      projects_count: 1,
+      quota_mode: 'local',
+      auth_enabled: false,
+      archive_attached: false,
+      disallow_models_count: 0
+    }
+  };
+}
+
+const sessionIdle = {
+  id: 's-1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Settings Smoke Chat', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: null, flow_node_id: null,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high', attention_state: 'idle', turn_count: 1, updated_at: 1000
+};
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); },
+    removeItem: (k) => { storageMap.delete(k); }
+  },
+  navigator: {
+    language: 'en-US',
+    languages: ['en-US'],
+    clipboard: { writeText: async () => {} }
+  },
+  WebSocket: class FakeWS {
+    constructor(url) {
+      calls.push({ kind: 'ws', url });
+      this.url = url;
+      this.readyState = 1;
+      this.handlers = {};
+      wsInstances.push(this);
+    }
+    addEventListener(ev, fn) {
+      this.handlers[ev] = this.handlers[ev] || [];
+      this.handlers[ev].push(fn);
+    }
+    emit(ev, payload) {
+      (this.handlers[ev] || []).forEach(fn => fn(payload));
+    }
+    close() {
+      this.readyState = 3;
+      this.emit('close', {});
+    }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimer++; pendingTimers.push({ id, fn, ms }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body;
+    calls.push({ kind: 'fetch', method, url, body });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj,
+      text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 3, running: 0 },
+        quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+        offload_leases: [],
+        available_models: cloneObj(fixtureAvailableModels),
+        settings: cloneObj(fixtureSettings),
+        settings_revision: settingsRevision,
+        default_chat_model: currentDefaultChatModel(),
+        sessions: { needs_attention: [], active_now: [], recent: [cloneObj(sessionIdle)] },
+        active_flows: [],
+        events_delta: [],
+        latest_seq: 5
+      });
+    }
+    if (url === '/api/v1/ops' && method === 'GET') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], knowledge_proposals: [],
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: {
+          engines: {
+            'eng-1': { Command: 'fake-acp', SupportsMidTurnSteer: true },
+            'eng-2': { Command: 'fake-acp-2', SupportsMidTurnSteer: false }
+          },
+          routing: {
+            Roles: {
+              implementer: { Engine: 'eng-1', Model: 'model-a', BehaviorProfile: 'prof-a' }
+            }
+          },
+          profiles: { 'prof-a': { EditStrategy: { Mode: 'fuzzy_4stage', MaxSingleEditLines: 80 } } },
+          audits: {},
+          available_models: cloneObj(fixtureAvailableModels)
+        }
+      });
+    }
+    if (url === '/api/v1/settings' && method === 'GET') {
+      return makeResp(200, buildSettingsResp());
+    }
+    if (url === '/api/v1/settings' && method === 'PATCH') {
+      const patch = JSON.parse(body || '{}');
+      for (const k of Object.keys(patch)) {
+        if (k === 'feature_models') {
+          const fm = patch.feature_models;
+          if (fm === null) {
+            fixtureSettings.feature_models = {};
+          } else if (fm && typeof fm === 'object') {
+            for (const slot of Object.keys(fm)) {
+              if (fm[slot] === null) {
+                delete fixtureSettings.feature_models[slot];
+              } else {
+                fixtureSettings.feature_models[slot] = cloneObj(fm[slot]);
+              }
+            }
+          }
+        } else {
+          fixtureSettings[k] = patch[k];
+        }
+      }
+      settingsRevision++;
+      return makeResp(200, buildSettingsResp());
+    }
+    if (url === '/api/v1/settings' && method === 'DELETE') {
+      fixtureSettings = defaultSettingsObj();
+      settingsRevision++;
+      return makeResp(200, buildSettingsResp());
+    }
+    if (url.startsWith('/api/v1/sessions/s-1?')) {
+      return makeResp(200, { session: cloneObj(sessionIdle), events: [], checkpoints: [], prompt_queue: [], handoff_card: null });
+    }
+    if (url === '/api/v1/sessions/s-1/evidence') {
+      return makeResp(404, { error: { code: 'not_found', message: 'none' } });
+    }
+    if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') {
+      return makeResp(202, { delivery: 'send', status: 'accepted', event_seq: 10 });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    documentElement: docRoot,
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: {
+      replaceState: (st, title, url) => { historyCalls.push({ st, title, url }); }
+    },
+    matchMedia: (query) => ({
+      matches: query.includes('light') ? prefersLight : !prefersLight,
+      media: query,
+      addEventListener() {},
+      removeEventListener() {}
+    }),
+    visualViewport: { height: 800, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 16) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+(async () => {
+  await flush(18);
+  const AceLab = ctx.window.AceLab;
+  const clickHandlers = listeners.click || [];
+  const keydownHandlers = listeners.keydown || [];
+  const clickAction = (dataset) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? { dataset } : null }
+  }));
+  const clickView = (view) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
+  }));
+
+  // 1. Boot hydration from bootstrap.settings & bootstrap.default_chat_model,
+  //    verifying state.defaultRoleModel is NOT overwritten by loadOps().
+  assert(calls.some(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')), 'bootstrap fetched on boot');
+  assert(calls.some(c => c.kind === 'fetch' && c.url === '/api/v1/ops'), 'loadOps ran on boot');
+  assert.strictEqual(AceLab.state.settings.theme, 'catppuccin-mocha', 'bootstrap hydrated theme');
+  assert.strictEqual(AceLab.state.settingsRevision, 3, 'bootstrap hydrated settingsRevision=3');
+  assert.strictEqual(docRoot.getAttribute('data-theme'), 'catppuccin-mocha', 'documentElement data-theme hydrated from bootstrap');
+  assert.strictEqual(docRoot.getAttribute('data-font-scale'), 'compact', 'documentElement data-font-scale hydrated from bootstrap');
+  assert.strictEqual(docRoot.getAttribute('data-code-wrap'), 'true', 'documentElement data-code-wrap hydrated from bootstrap');
+  assert(AceLab.state.defaultRoleModel, 'state.defaultRoleModel populated from bootstrap.default_chat_model');
+  assert.strictEqual(AceLab.state.defaultRoleModel.model_id, 'model-b', 'bootstrap default_chat_model (model-b) must NOT be overwritten by loadOps()');
+  assert.strictEqual(AceLab.state.defaultRoleModel.engine_id, 'eng-2', 'bootstrap default_chat_model engine_id preserved across loadOps()');
+
+  // 2. Open Settings and switch theme (everforest-light, tokyo-night):
+  //    updates documentElement data-theme, writes ace_lab_ui_prefs_v1, and calls PATCH /api/v1/settings.
+  clickView('settings');
+  await flush(16);
+  assert.strictEqual(AceLab.state.view, 'settings', 'switched to settings view');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/settings'), 'entering settings view fetches GET /api/v1/settings');
+
+  const patchCountBeforeThemes = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  clickAction({ action: 'settings-set-theme', theme: 'everforest-light' });
+  await flush(16);
+  assert.strictEqual(docRoot.getAttribute('data-theme'), 'everforest-light', 'everforest-light updates data-theme');
+  assert.strictEqual(JSON.parse(storageMap.get('ace_lab_ui_prefs_v1')).theme, 'everforest-light', 'everforest-light written to ace_lab_ui_prefs_v1');
+  let patches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(patches.length, patchCountBeforeThemes + 1, 'everforest-light triggers 1 PATCH /api/v1/settings');
+  assert.deepStrictEqual(JSON.parse(patches[patches.length - 1].body), { theme: 'everforest-light' }, 'PATCH payload carries everforest-light');
+
+  clickAction({ action: 'settings-set-theme', theme: 'tokyo-night' });
+  await flush(16);
+  assert.strictEqual(docRoot.getAttribute('data-theme'), 'tokyo-night', 'tokyo-night updates data-theme');
+  assert.strictEqual(JSON.parse(storageMap.get('ace_lab_ui_prefs_v1')).theme, 'tokyo-night', 'tokyo-night written to ace_lab_ui_prefs_v1');
+  patches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(patches.length, patchCountBeforeThemes + 2, 'tokyo-night triggers second PATCH /api/v1/settings');
+  assert.deepStrictEqual(JSON.parse(patches[patches.length - 1].body), { theme: 'tokyo-night' }, 'PATCH payload carries tokyo-night');
+
+  // 3. Switching ui_language (ja <-> en) updates documentElement.lang and dynamically translates #settings-host.
+  clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'ja' });
+  await flush(16);
+  assert.strictEqual(docRoot.lang, 'ja', 'ui_language=ja updates documentElement.lang to ja');
+  assert.strictEqual(docRoot.getAttribute('lang'), 'ja', 'ui_language=ja updates lang attribute to ja');
+  const jaHTML = getEl('settings-host').innerHTML;
+  assert(jaHTML.includes('モデルと機能') && jaHTML.includes('外観と言語') && jaHTML.includes('すべての設定をリセット'), '#settings-host dynamically translated into Japanese');
+  assert(!jaHTML.includes('Models &amp; Features'), '#settings-host no longer renders English section header when ui_language=ja');
+
+  clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'en' });
+  await flush(16);
+  assert.strictEqual(docRoot.lang, 'en', 'ui_language=en restores documentElement.lang to en');
+  assert.strictEqual(docRoot.getAttribute('lang'), 'en', 'ui_language=en restores lang attribute to en');
+  const enHTML = getEl('settings-host').innerHTML;
+  assert(enHTML.includes('Models &amp; Features') && enHTML.includes('Appearance &amp; Language') && enHTML.includes('Reset all settings'), '#settings-host dynamically translated back into English');
+  assert(!enHTML.includes('モデルと機能'), '#settings-host no longer renders Japanese section header when ui_language=en');
+
+  // 4. Feature model override (chat slot) + per-row Reset.
+  clickAction({
+    action: 'settings-select-model',
+    slot: 'chat',
+    modelId: 'model-a',
+    engineId: 'eng-1',
+    profileId: 'prof-a',
+    defaultEffort: 'high'
+  });
+  await flush(16);
+  patches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  const overridePatch = JSON.parse(patches[patches.length - 1].body);
+  assert.deepStrictEqual(overridePatch, {
+    feature_models: {
+      chat: { engine: 'eng-1', model: 'model-a', behavior_profile: 'prof-a', effort: 'high' }
+    }
+  }, 'chat slot override PATCH sends exact feature_models.chat payload');
+  assert.strictEqual(AceLab.state.defaultRoleModel.model_id, 'model-a', 'chat slot override updates defaultRoleModel to model-a');
+  assert(getEl('settings-host').innerHTML.includes('data-action="settings-reset-slot" data-slot="chat"'), 'overridden chat slot renders per-row Reset button');
+
+  clickAction({ action: 'settings-reset-slot', slot: 'chat' });
+  await flush(16);
+  patches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(JSON.parse(patches[patches.length - 1].body), {
+    feature_models: { chat: null }
+  }, 'per-row Reset sends { feature_models: { chat: null } }');
+  assert.strictEqual(AceLab.state.settings.feature_models.chat, undefined, 'chat slot override cleared from state.settings');
+  assert.strictEqual(AceLab.state.defaultRoleModel.model_id, 'model-b', 'chat slot reset restores baseline defaultRoleModel (model-b)');
+  assert(!getEl('settings-host').innerHTML.includes('data-action="settings-reset-slot" data-slot="chat"'), 'reset chat slot hides per-row Reset button');
+
+  // 5. Ctrl+, opens Settings view and is strictly blocked while auth modal is active.
+  clickView('chat');
+  await flush(10);
+  assert.strictEqual(AceLab.state.view, 'chat', 'returned to chat view before Ctrl+, checks');
+
+  AceLab.state.authRequired = true;
+  AceLab.state.modalKind = 'auth';
+  const settingsGetsWhileAuth = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/settings').length;
+  let authBlockedPrevented = 0;
+  keydownHandlers.forEach(fn => fn({ ctrlKey: true, altKey: false, key: ',', preventDefault() { authBlockedPrevented++; } }));
+  await flush(10);
+  assert.strictEqual(AceLab.state.view, 'chat', 'Ctrl+, must be strictly blocked when authRequired && modalKind===auth');
+  assert.strictEqual(authBlockedPrevented, 0, 'blocked Ctrl+, does not call preventDefault');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/settings').length, settingsGetsWhileAuth, 'blocked Ctrl+, fires 0 GET /api/v1/settings requests');
+
+  AceLab.state.authRequired = false;
+  AceLab.state.modalKind = null;
+  let ctrlCommaPrevented = 0;
+  keydownHandlers.forEach(fn => fn({ ctrlKey: true, altKey: false, key: ',', preventDefault() { ctrlCommaPrevented++; } }));
+  await flush(14);
+  assert.strictEqual(ctrlCommaPrevented, 1, 'Ctrl+, prevents default when not auth-blocked');
+  assert.strictEqual(AceLab.state.view, 'settings', 'Ctrl+, opens Settings view');
+  assert(historyCalls.some(h => h.url === '#settings'), 'Ctrl+, syncs #settings hash via history.replaceState');
+
+  // 6. send_key: 'ctrl_enter' blocks plain Enter (0 POSTs) while Ctrl+Enter dispatches send (1 POST).
+  clickAction({ action: 'settings-set-field', field: 'send_key', val: 'ctrl_enter' });
+  await flush(14);
+  assert.strictEqual(AceLab.state.settings.send_key, 'ctrl_enter', 'send_key updated to ctrl_enter');
+
+  clickView('chat');
+  await flush(10);
+  const chatIn = getEl('chat-in');
+  chatIn.value = 'Hello ctrl enter';
+  const msgPostsBeforeEnter = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions/s-1/messages').length;
+  let plainEnterPrevented = 0;
+  chatIn.dispatch('keydown', { key: 'Enter', ctrlKey: false, metaKey: false, shiftKey: false, altKey: false, isComposing: false, preventDefault() { plainEnterPrevented++; } });
+  await flush(12);
+  assert.strictEqual(plainEnterPrevented, 0, 'plain Enter must not preventDefault under send_key=ctrl_enter');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions/s-1/messages').length, msgPostsBeforeEnter, 'plain Enter dispatches 0 message POSTs under send_key=ctrl_enter');
+
+  let ctrlEnterPrevented = 0;
+  chatIn.dispatch('keydown', { key: 'Enter', ctrlKey: true, metaKey: false, shiftKey: false, altKey: false, isComposing: false, preventDefault() { ctrlEnterPrevented++; } });
+  await flush(14);
+  assert.strictEqual(ctrlEnterPrevented, 1, 'Ctrl+Enter prevents default under send_key=ctrl_enter');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/sessions/s-1/messages').length, msgPostsBeforeEnter + 1, 'Ctrl+Enter dispatches exactly 1 message POST under send_key=ctrl_enter');
+
+  // 7. Incoming WS seq: 0, kind: "settings_updated" updates state, data-theme, and ace_lab_ui_prefs_v1
+  //    WITHOUT calling /api/v1/bootstrap, and stale lower revision frames are ignored.
+  assert.strictEqual(wsInstances.length, 1, 'active WebSocket instance available');
+  const ws0 = wsInstances[0];
+  const bootFetchesBeforeWS = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+  const highRev = AceLab.state.settingsRevision + 5;
+  const wsUpdatedSettings = Object.assign(cloneObj(fixtureSettings), { theme: 'gruvbox-dark', font_scale: 'comfortable' });
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'settings_updated',
+      payload: JSON.stringify({ revision: highRev, settings: wsUpdatedSettings })
+    })
+  });
+  await flush(12);
+  assert.strictEqual(AceLab.state.settingsRevision, highRev, 'WS settings_updated advances settingsRevision');
+  assert.strictEqual(AceLab.state.settings.theme, 'gruvbox-dark', 'WS settings_updated updates state.settings.theme');
+  assert.strictEqual(docRoot.getAttribute('data-theme'), 'gruvbox-dark', 'WS settings_updated updates documentElement data-theme');
+  assert.strictEqual(JSON.parse(storageMap.get('ace_lab_ui_prefs_v1')).theme, 'gruvbox-dark', 'WS settings_updated updates ace_lab_ui_prefs_v1');
+  assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length, bootFetchesBeforeWS, 'WS settings_updated must trigger 0 /api/v1/bootstrap calls');
+
+  const staleRev = highRev - 2;
+  const staleSettings = Object.assign(cloneObj(fixtureSettings), { theme: 'everforest-light' });
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'settings_updated',
+      payload: JSON.stringify({ revision: staleRev, settings: staleSettings })
+    })
+  });
+  await flush(12);
+  assert.strictEqual(AceLab.state.settingsRevision, highRev, 'stale WS settings_updated must not downgrade settingsRevision');
+  assert.strictEqual(AceLab.state.settings.theme, 'gruvbox-dark', 'stale WS settings_updated must not overwrite state.settings.theme');
+  assert.strictEqual(docRoot.getAttribute('data-theme'), 'gruvbox-dark', 'stale WS settings_updated must not overwrite data-theme');
+  assert.strictEqual(JSON.parse(storageMap.get('ace_lab_ui_prefs_v1')).theme, 'gruvbox-dark', 'stale WS settings_updated must not overwrite ace_lab_ui_prefs_v1');
+  assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length, bootFetchesBeforeWS, 'stale WS settings_updated triggers 0 /api/v1/bootstrap calls');
+
+  // 8. 2-step Reset All: first click fires 0 DELETE calls and arms confirmation;
+  //    second click fires 1 DELETE /api/v1/settings call and clears ace_lab_ui_prefs_v1.
+  clickView('settings');
+  await flush(14);
+  assert(storageMap.has('ace_lab_ui_prefs_v1'), 'ace_lab_ui_prefs_v1 present before reset');
+  const deletesBeforeArm = calls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/settings').length;
+  assert.strictEqual(deletesBeforeArm, 0, '0 DELETE /api/v1/settings calls before Reset All');
+
+  clickAction({ action: 'settings-reset-all', armed: '0' });
+  await flush(10);
+  assert.strictEqual(calls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/settings').length, 0, 'first Reset All click fires 0 DELETE /api/v1/settings calls');
+  assert(AceLab.state.settingsResetArmedUntil > Date.now(), 'first Reset All click arms confirmation window');
+  assert(getEl('settings-host').innerHTML.includes('data-action="settings-reset-all" data-armed="1"'), 'armed Reset All button updates data-armed="1"');
+  assert(pendingTimers.some(tm => tm.ms === 3000), '3000ms reset disarm timer armed');
+
+  clickAction({ action: 'settings-reset-all', armed: '1' });
+  await flush(16);
+  assert.strictEqual(calls.filter(c => c.method === 'DELETE' && c.url === '/api/v1/settings').length, 1, 'second Reset All click fires exactly 1 DELETE /api/v1/settings call');
+  assert.strictEqual(storageMap.has('ace_lab_ui_prefs_v1'), false, 'Reset All clears ace_lab_ui_prefs_v1 from localStorage');
+  assert.strictEqual(AceLab.state.settings.theme, 'everforest-dark', 'Reset All restores default theme everforest-dark');
+  assert.strictEqual(docRoot.getAttribute('data-theme'), 'everforest-dark', 'Reset All restores data-theme to everforest-dark');
+  assert.strictEqual(AceLab.state.settingsResetArmedUntil, 0, 'Reset All disarms confirmation state after completion');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "settings_behavior_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write settings_behavior_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA Settings behavior smoke test failed: %v\n%s", cerr, string(out))
 	}
 }
