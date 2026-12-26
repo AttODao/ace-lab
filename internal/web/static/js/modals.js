@@ -3,8 +3,8 @@
 (() => {
   const AceLab = (window.AceLab = window.AceLab || {});
   const {
-    state, el, esc, monogramHTML, showToast, apiFetch, orderedProjects,
-    visibleSessionsFlat, isSessionVisibleInList, activeSessionObj
+    state, el, esc, safeTone, monogramHTML, showToast, apiFetch, orderedProjects, projectByID,
+    visibleSessionsFlat, isSessionVisibleInList, activeSessionObj, deriveDraftTitle
   } = AceLab;
 
   function ico(name, size) {
@@ -31,15 +31,36 @@
     }
   }
 
-  function renderPaletteSessionsList(sessions) {
+  function buildPaletteDraftsHTML(query) {
+    const q = String(query || '').trim().toLowerCase();
+    const drafts = (Array.isArray(state.newDrafts) ? state.newDrafts : []).filter((d) => {
+      if (!d || !d.id) return false;
+      if (!q) return true;
+      return `${d.title || ''} ${d.text || ''}`.toLowerCase().includes(q);
+    }).slice(0, 5);
+    return drafts.map((d) => {
+      const p = d.primary_project_id ? projectByID(d.primary_project_id) : null;
+      const mono = p ? p.monogram : 'GN';
+      const tone = p ? safeTone(p.accent_token) : 'neutral';
+      const title = d.title || deriveDraftTitle(d);
+      return `<button type="button" class="menu-item" data-action="resume-draft" data-draft-id="${esc(d.id)}">
+        <span class="menu-item-left">${monogramHTML(mono, tone)}<span>Draft: ${esc(title)}</span></span>
+        <span class="menu-item-meta">draft</span>
+      </button>`;
+    }).join('');
+  }
+
+  function renderPaletteSessionsList(sessions, query) {
     const host = el('palette-sessions');
     if (!host) return;
+    const draftHTML = buildPaletteDraftsHTML(query);
     const list = Array.isArray(sessions) ? sessions.slice(0, 8) : [];
-    host.innerHTML = list.length
-      ? list.map((s) => `<button type="button" class="menu-item" data-action="palette-select-session" data-sid="${esc(s.id)}">
-          <span class="menu-item-left">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></span>
-          ${s.archived ? '<span class="menu-item-meta">archived</span>' : ''}
-        </button>`).join('')
+    const sessHTML = list.map((s) => `<button type="button" class="menu-item" data-action="palette-select-session" data-sid="${esc(s.id)}">
+        <span class="menu-item-left">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></span>
+        ${s.archived ? '<span class="menu-item-meta">archived</span>' : ''}
+      </button>`).join('');
+    host.innerHTML = (draftHTML || sessHTML)
+      ? `${draftHTML}${sessHTML}`
       : `<div class="sb-empty">No matching sessions.</div>`;
   }
 
@@ -49,7 +70,7 @@
     const q = inp ? inp.value.trim() : '';
     const seq = ++state.paletteLoadSeq;
     if (!q && !state.includeArchive) {
-      renderPaletteSessionsList(visibleSessionsFlat());
+      renderPaletteSessionsList(visibleSessionsFlat(), '');
       return;
     }
     const params = new URLSearchParams();
@@ -60,7 +81,7 @@
     const data = await apiFetch(`/api/v1/sessions?${params.toString()}`);
     if (seq !== state.paletteLoadSeq || state.modalKind !== 'palette') return;
     const raw = data && Array.isArray(data.sessions) ? data.sessions : [];
-    renderPaletteSessionsList(raw.filter(isSessionVisibleInList));
+    renderPaletteSessionsList(raw.filter(isSessionVisibleInList), q);
   }
 
   /* Strictly 6 Centered Modals: lightbox, palette, rewind, flow-create, file-preview, auth */
@@ -124,6 +145,7 @@
   AceLab.registerModal('palette', {
     topAligned: true,
     render: () => {
+      const draftsHTML = buildPaletteDraftsHTML('');
       const sessions = visibleSessionsFlat().slice(0, 8);
       const sessHTML = sessions.map((s) => `<button type="button" class="menu-item" data-action="palette-select-session" data-sid="${esc(s.id)}">
         <span class="menu-item-left">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></span>
@@ -144,8 +166,8 @@
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="models"><span class="menu-item-left">${ico('sparkles', 15)}<span>Switch Model Profile</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="workers"><span class="menu-item-left">${ico('stop', 13)}<span>Manage Active Workers</span></span></button>
         <div class="menu-sep"></div>
-        <div class="menu-section-label">SESSIONS</div>
-        <div id="palette-sessions">${sessHTML}</div>`;
+        <div class="menu-section-label">DRAFTS &amp; SESSIONS</div>
+        <div id="palette-sessions">${draftsHTML}${sessHTML}</div>`;
     },
     onOpen: (box) => {
       if (state.includeArchive) {
@@ -335,6 +357,7 @@
         const chatInp = el('chat-in');
         if (chatInp && !rawJSON && chatInp.value.trim()) {
           chatInp.value = '';
+          AceLab.syncActiveComposerToState();
         }
         if (created && created.id) {
           state.flowsByID[created.id] = created;

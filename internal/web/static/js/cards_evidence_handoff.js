@@ -337,6 +337,7 @@
           startedAtMs: Date.now(),
           lastUpdateSeq: 0,
           thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
+          steps: [],
           tools: [],
           text: '',
           usage: null
@@ -444,6 +445,7 @@
       if (sha) {
         state.attachments.push({ sha256: sha, label: vp ? `${vp} ${shortHash(sha)}` : shortHash(sha) });
         AceLab.renderAttachmentStrip();
+        AceLab.syncActiveComposerToState();
         showToast(`Quoted ${shortHash(sha)} into composer`);
       }
     },

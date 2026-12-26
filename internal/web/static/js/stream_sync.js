@@ -144,36 +144,56 @@
     };
   }
 
+  function createLiveTurnState(sessionID, turnSeq, startedAtMs, updateSeq) {
+    return {
+      id: `live-${sessionID}-${turnSeq || Date.now()}`,
+      sessionID,
+      turnSeq: turnSeq || 0,
+      phase: 'starting',
+      startedAtMs: startedAtMs || Date.now(),
+      lastUpdateSeq: updateSeq || 0,
+      thinking: {
+        text: '',
+        startedAtMs: 0,
+        durationSec: 0,
+        expanded: false,
+        userPinned: false
+      },
+      steps: [],
+      tools: [],
+      text: '',
+      usage: null
+    };
+  }
+
   function ensureLiveTurn(sessionID, turnSeq) {
     let live = state.liveTurns[sessionID];
     if (!live || (turnSeq > 0 && live.turnSeq > 0 && live.turnSeq !== turnSeq)) {
-      live = {
-        id: `live-${sessionID}-${turnSeq || Date.now()}`,
-        sessionID,
-        turnSeq: turnSeq || 0,
-        phase: 'starting',
-        startedAtMs: Date.now(),
-        lastUpdateSeq: 0,
-        thinking: {
-          text: '',
-          startedAtMs: 0,
-          durationSec: 0,
-          expanded: false,
-          userPinned: false
-        },
-        tools: [],
-        text: '',
-        usage: null
-      };
+      live = createLiveTurnState(sessionID, turnSeq, Date.now(), 0);
       state.liveTurns[sessionID] = live;
     }
+    if (!Array.isArray(live.steps)) live.steps = [];
     if (turnSeq > 0 && !live.turnSeq) live.turnSeq = turnSeq;
     return live;
   }
 
+  function collapseUnpinnedThinkingSteps(live) {
+    if (!live) return;
+    if (live.thinking && !live.thinking.userPinned) {
+      live.thinking.expanded = false;
+    }
+    if (Array.isArray(live.steps)) {
+      for (const st of live.steps) {
+        if (st && st.kind === 'thinking' && !st.userPinned) {
+          st.expanded = false;
+        }
+      }
+    }
+  }
+
   function upsertLiveTool(live, rawTool) {
     const norm = normalizeToolCall(rawTool, live.tools.length);
-    if (!norm) return;
+    if (!norm) return null;
     const idx = live.tools.findIndex((t) => t.id === norm.id);
     if (idx < 0) {
       live.tools.push(norm);
@@ -193,6 +213,7 @@
         output: norm.output || prev.output
       };
     }
+    return norm;
   }
 
   function ingestStreamDelta(frame) {
@@ -227,18 +248,12 @@
     };
 
     if (kind === 'turn_start') {
-      const live = {
-        id: `live-${sid}-${turnSeq || Date.now()}`,
-        sessionID: sid,
+      const live = createLiveTurnState(
+        sid,
         turnSeq,
-        phase: 'starting',
-        startedAtMs: Number(delta.started_at_ms || delta.ts_ms) || Date.now(),
-        lastUpdateSeq: updateSeq,
-        thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
-        tools: [],
-        text: '',
-        usage: null
-      };
+        Number(delta.started_at_ms || delta.ts_ms) || Date.now(),
+        updateSeq
+      );
       state.liveTurns[sid] = live;
       syncTimelineIfMoved(live);
       if (sid === state.currentSessionId) scheduleLivePatch();
@@ -258,6 +273,7 @@
       live.phase = 'starting';
       live.startedAtMs = Number(delta.ts_ms) || Date.now();
       live.thinking = { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false };
+      live.steps = [];
       live.tools = [];
       live.text = '';
       live.usage = null;
@@ -273,10 +289,46 @@
       } else {
         live.thinking.durationSec = Math.max(0.1, (Date.now() - live.thinking.startedAtMs) / 1000);
       }
+
+      const reqStepID = String(delta.step_id || '').trim();
+      let step = null;
+      if (reqStepID) {
+        step = live.steps.find((st) => st && st.kind === 'thinking' && st.id === reqStepID) || null;
+      } else if (live.steps.length > 0 && live.steps[live.steps.length - 1].kind === 'thinking') {
+        step = live.steps[live.steps.length - 1];
+      }
+      if (!step) {
+        collapseUnpinnedThinkingSteps(live);
+        const thCount = live.steps.filter((st) => st && st.kind === 'thinking').length;
+        step = {
+          kind: 'thinking',
+          id: reqStepID || `th-${thCount + 1}`,
+          text: '',
+          startedAtMs: Date.now(),
+          durationSec: 0,
+          expanded: true,
+          userPinned: false
+        };
+        live.steps.push(step);
+      }
+      step.text += chunk;
+      if (!step.startedAtMs) step.startedAtMs = Date.now();
+      if (typeof delta.step_thinking_ms === 'number' && delta.step_thinking_ms > 0) {
+        step.durationSec = delta.step_thinking_ms / 1000;
+      } else if (typeof delta.duration_sec === 'number' && delta.duration_sec > 0) {
+        step.durationSec = delta.duration_sec;
+      } else if (typeof delta.thinking_ms === 'number' && delta.thinking_ms > 0 && live.steps.filter((st) => st && st.kind === 'thinking').length === 1) {
+        step.durationSec = delta.thinking_ms / 1000;
+      } else {
+        step.durationSec = Math.max(0.1, (Date.now() - step.startedAtMs) / 1000);
+      }
+      if (!step.userPinned) {
+        step.expanded = true;
+      }
     } else if (kind === 'text_delta' || kind === 'message_delta' || kind === 'delta') {
       const chunk = String(delta.text ?? delta.delta ?? frame.summary ?? '');
+      collapseUnpinnedThinkingSteps(live);
       if (live.phase === 'thinking') {
-        if (!live.thinking.userPinned) live.thinking.expanded = false;
         if (live.thinking.startedAtMs && !live.thinking.durationSec) {
           live.thinking.durationSec = (Date.now() - live.thinking.startedAtMs) / 1000;
         }
@@ -284,12 +336,13 @@
       live.phase = 'streaming';
       live.text += chunk;
     } else if (kind === 'tool_upsert' || kind === 'tool_call' || kind === 'tool_call_update') {
-      if (live.phase === 'thinking' && !live.thinking.userPinned) {
-        live.thinking.expanded = false;
-      }
+      collapseUnpinnedThinkingSteps(live);
       if (live.phase !== 'streaming') live.phase = 'tool';
       const toolObj = (delta.tool && typeof delta.tool === 'object') ? delta.tool : delta;
-      upsertLiveTool(live, toolObj);
+      const norm = upsertLiveTool(live, toolObj);
+      if (norm && !live.steps.some((st) => st && st.kind === 'tool' && st.id === norm.id)) {
+        live.steps.push({ kind: 'tool', id: norm.id });
+      }
     } else if (kind === 'usage' || kind === 'usage_update') {
       live.usage = delta.usage || delta;
       const pct = Number(
@@ -343,6 +396,50 @@
       else phase = 'starting';
     }
 
+    const steps = [];
+    if (Array.isArray(snap.steps) && snap.steps.length > 0) {
+      let thIdx = 0;
+      for (const rawSt of snap.steps) {
+        if (!rawSt || typeof rawSt !== 'object') continue;
+        if (rawSt.kind === 'thinking') {
+          thIdx++;
+          const stMs = Number(rawSt.thinking_ms || 0);
+          const stSec = typeof rawSt.duration_sec === 'number'
+            ? rawSt.duration_sec
+            : (stMs > 0 ? stMs / 1000 : 0);
+          steps.push({
+            kind: 'thinking',
+            id: String(rawSt.id || `th-${thIdx}`),
+            text: String(rawSt.text || ''),
+            startedAtMs,
+            durationSec: stSec,
+            expanded: false,
+            userPinned: false
+          });
+        } else if (rawSt.kind === 'tool' && rawSt.id) {
+          steps.push({ kind: 'tool', id: String(rawSt.id) });
+        }
+      }
+    } else {
+      if (thoughtText) {
+        steps.push({
+          kind: 'thinking',
+          id: 'th-1',
+          text: thoughtText,
+          startedAtMs,
+          durationSec: thinkSec,
+          expanded: false,
+          userPinned: false
+        });
+      }
+      for (const t of tools) {
+        steps.push({ kind: 'tool', id: t.id });
+      }
+    }
+    if (phase === 'thinking' && steps.length > 0 && steps[steps.length - 1].kind === 'thinking') {
+      steps[steps.length - 1].expanded = true;
+    }
+
     state.liveTurns[sessionID] = {
       id: `live-${sessionID}-${snap.turn_seq || 0}`,
       sessionID,
@@ -357,6 +454,7 @@
         expanded: false,
         userPinned: false
       },
+      steps,
       tools,
       text,
       usage: snap.usage || null
@@ -479,6 +577,20 @@
     state.offloadLeases = Array.isArray(data.offload_leases) ? data.offload_leases : [];
     state.sessionsBuckets = data.sessions || { needs_attention: [], active_now: [], recent: [] };
     state.activeFlows = Array.isArray(data.active_flows) ? data.active_flows : [];
+    if (Array.isArray(data.available_models)) {
+      state.availableModels = data.available_models;
+      if (!state.defaultRoleModel && state.availableModels.length > 0 && typeof AceLab.availableModelChoices === 'function') {
+        const firstChoice = AceLab.availableModelChoices()[0];
+        if (firstChoice) {
+          state.defaultRoleModel = {
+            engine_id: firstChoice.engine_id || '',
+            model_id: firstChoice.model_id || '',
+            behavior_profile_id: firstChoice.behavior_profile_id || '',
+            effort: AceLab.resolveEffortForModel(firstChoice, firstChoice.default_effort || '')
+          };
+        }
+      }
+    }
 
     if (isInitial) {
       const latest = typeof data.latest_seq === 'number' ? data.latest_seq : 0;
@@ -530,15 +642,34 @@
     const normalized = Object.assign({}, data || {});
     normalized.engine_inspector = normalizeInspector(normalized.engine_inspector);
     state.opsData = normalized;
+    if (Array.isArray(normalized.engine_inspector.available_models) && normalized.engine_inspector.available_models.length > 0) {
+      state.availableModels = normalized.engine_inspector.available_models;
+    }
 
     const roles = normalized.engine_inspector.routing.roles || {};
     const impl = roles.implementer || roles[Object.keys(roles)[0]];
     if (impl) {
+      const matched = typeof AceLab.findModelChoice === 'function'
+        ? AceLab.findModelChoice(impl.model || '', impl.engine || '')
+        : null;
       state.defaultRoleModel = {
         engine_id: impl.engine || '',
         model_id: impl.model || '',
-        behavior_profile_id: impl.behavior_profile || ''
+        behavior_profile_id: impl.behavior_profile || '',
+        effort: typeof AceLab.resolveEffortForModel === 'function'
+          ? AceLab.resolveEffortForModel(matched, impl.default_effort || '')
+          : (impl.default_effort || '')
       };
+    } else if (!state.defaultRoleModel && typeof AceLab.availableModelChoices === 'function') {
+      const firstChoice = AceLab.availableModelChoices()[0];
+      if (firstChoice) {
+        state.defaultRoleModel = {
+          engine_id: firstChoice.engine_id || '',
+          model_id: firstChoice.model_id || '',
+          behavior_profile_id: firstChoice.behavior_profile_id || '',
+          effort: AceLab.resolveEffortForModel(firstChoice, firstChoice.default_effort || '')
+        };
+      }
     }
     if (state.view === 'ops') AceLab.renderOpsView();
     AceLab.renderComposerActions();
@@ -779,8 +910,11 @@
   Object.assign(AceLab, {
     normalizeToolKind,
     normalizeToolCall,
+    createLiveTurnState,
+    ensureLiveTurn,
     ingestStreamDelta,
     hydrateActiveTurn,
+    hydrateLiveTurnFromSnapshot: hydrateActiveTurn,
     reconcileOptimisticUserEvent,
     ingestEvent,
     loadBootstrap,

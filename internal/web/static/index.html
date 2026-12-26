@@ -165,7 +165,11 @@
                     <span class="mode-btn" id="mode-ask" data-mode="ask_plan">Ask</span>
                     <span class="mode-btn active-act" id="mode-act" data-mode="act">Act</span>
                   </button>
-                  <button type="button" class="btn ghost mono sm" id="model-btn" aria-label="Switch model profile" aria-haspopup="menu" aria-expanded="false">default</button>
+                  <button type="button" class="btn ghost mono sm" id="model-btn" aria-label="Switch model profile" aria-haspopup="menu" aria-expanded="false"><span id="model-btn-label">default</span></button>
+                  <button type="button" class="status-pill-btn effort-pill-btn" id="effort-btn" data-action="open-effort-menu" aria-label="Select reasoning effort" aria-haspopup="menu" aria-expanded="false" title="Select reasoning effort" hidden>
+                    <span id="effort-btn-label">High</span>
+                    <span data-ico="chevron-down" data-size="12"></span>
+                  </button>
                   <button type="button" class="btn soft-purple sm" id="unatt-pill" hidden aria-label="Turn off Unattended mode"></button>
                 </div>
                 <div class="btn-row" id="state-action-btns"></div>

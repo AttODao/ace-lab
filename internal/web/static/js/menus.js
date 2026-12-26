@@ -5,7 +5,8 @@
   const {
     state, el, esc, safeTone, monogramHTML, showToast, apiFetch, copyTextToClipboard,
     orderedProjects, projectByID, findSessionByID, activeSessionObj, isSessionBusy,
-    activeMode, activeUnattended, activeModelID, activeEngineID, availableModelChoices,
+    activeMode, activeUnattended, activeModelID, activeEngineID, activeEffort,
+    formatEffortLabel, findModelChoice, availableModelChoices, deriveDraftTitle,
     lowestQuota, isPhoneViewport, visibleProjectSessionCount, findFlowNode
   } = AceLab;
 
@@ -139,14 +140,26 @@
       <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)}</span></span>
       <span class="menu-item-meta tabular">${visibleProjectSessionCount(p.id)}</span>
     </button>`).join('');
+    const drafts = Array.isArray(state.newDrafts) ? state.newDrafts : [];
+    const draftRows = drafts.slice(0, 6).map((d) => {
+      const p = d.primary_project_id ? projectByID(d.primary_project_id) : null;
+      const mono = p ? p.monogram : 'GN';
+      const tone = p ? safeTone(p.accent_token) : 'neutral';
+      const title = d.title || deriveDraftTitle(d);
+      return `<button type="button" class="menu-item" data-action="resume-draft" data-draft-id="${esc(d.id)}">
+        <span class="menu-item-left">${monogramHTML(mono, tone)}<span>${esc(title)}</span></span>
+        <span class="menu-item-meta">draft</span>
+      </button>`;
+    }).join('');
     const html = `
       <div class="menu-section-label">QUICK START (LAZY DRAFT)</div>
       <button type="button" class="menu-item" data-action="start-draft" data-project-id="">
         <span class="menu-item-left">${monogramHTML('GN', 'neutral')}<span>General · Scratch</span></span>
         <span class="menu-item-meta">1-click</span>
       </button>
-      ${projects.length ? `<div class="menu-sep"></div><div class="menu-section-label">RECENT PROJECTS (MRU)</div>${projRows}` : ''}`;
-    openPopover('new-session', html, { anchorEl: anchorEl || el('new-session-btn'), placement: 'bottom-end', width: 264 });
+      ${projects.length ? `<div class="menu-sep"></div><div class="menu-section-label">RECENT PROJECTS (MRU)</div>${projRows}` : ''}
+      ${drafts.length ? `<div class="menu-sep"></div><div class="menu-section-label">SAVED DRAFTS (${drafts.length})</div>${draftRows}` : ''}`;
+    openPopover('new-session', html, { anchorEl: anchorEl || el('new-session-btn'), placement: 'bottom-end', width: 272 });
   }
 
   function openProjectFilterDropdown(anchorEl) {
@@ -273,7 +286,7 @@
   }
 
   async function openModelDropdown(anchorEl) {
-    if (!state.opsData && typeof AceLab.loadOps === 'function') {
+    if (availableModelChoices().length === 0 && !state.opsData && typeof AceLab.loadOps === 'function') {
       try {
         await AceLab.loadOps();
       } catch (err) {
@@ -285,18 +298,41 @@
     const curEng = activeEngineID();
     const rows = choices.length
       ? choices.map((m, idx) => {
-        const same = m.model_id === curModel && (!curEng || m.engine_id === curEng);
-        return `<button type="button" class="menu-item" data-action="apply-model" data-idx="${idx}">
+        const same = m.model_id === curModel && (!curEng || !m.engine_id || m.engine_id === curEng);
+        const primaryLabel = m.display_name || m.model_id;
+        const metaParts = [];
+        if (m.display_name && m.display_name !== m.model_id) metaParts.push(m.model_id);
+        if (m.engine_id) metaParts.push(m.engine_id);
+        if (m.steer) metaParts.push('steer');
+        const subHTML = metaParts.length
+          ? `<span class="menu-item-sub">${esc(metaParts.join(' · '))}</span>`
+          : '';
+        return `<button type="button" class="menu-item" data-action="apply-model" data-idx="${idx}" data-model-id="${esc(m.model_id)}" data-engine-id="${esc(m.engine_id || '')}">
           <span class="menu-item-col">
-            <span><strong>${esc(m.label)}</strong> <span class="menu-item-meta">(${esc(m.role)})</span></span>
-            <span class="menu-item-sub">${esc(m.engine_id)} · ${m.steer ? 'steer' : 'queue'} · handoff ${m.handoffPct}% · prune ${m.pruneTurns}T</span>
+            <span><strong>${esc(primaryLabel)}</strong></span>
+            ${subHTML}
           </span>
-          ${same ? `<span class="menu-badge-ok">${ico('check', 12)} KV</span>` : `<span class="menu-badge-warn">Rebuild</span>`}
+          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
         </button>`;
       }).join('')
-      : `<div class="sb-empty">No model bindings returned by /api/v1/ops.</div>`;
-    const html = `<div class="menu-section-label">MODEL &amp; BEHAVIOR PROFILE</div>${rows}`;
-    openPopover('models', html, { anchorEl: anchorEl || el('model-btn'), placement: 'top-start', width: 356 });
+      : `<div class="sb-empty">No models configured.</div>`;
+    const html = `<div class="menu-section-label">MODEL</div>${rows}`;
+    openPopover('models', html, { anchorEl: anchorEl || el('model-btn'), placement: 'top-start', width: 320 });
+  }
+
+  function openEffortDropdown(anchorEl) {
+    const choice = findModelChoice(activeModelID(), activeEngineID());
+    if (!choice || !Array.isArray(choice.efforts) || choice.efforts.length === 0) return;
+    const curEffort = activeEffort();
+    const rows = choice.efforts.map((eff) => {
+      const same = eff === curEffort;
+      return `<button type="button" class="menu-item" data-action="select-effort" data-effort="${esc(eff)}">
+        <span class="menu-item-left"><span>${esc(formatEffortLabel(eff))}</span></span>
+        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      </button>`;
+    }).join('');
+    const html = `<div class="menu-section-label">REASONING EFFORT</div>${rows}`;
+    openPopover('effort', html, { anchorEl: anchorEl || el('effort-btn'), placement: 'top-start', width: 204 });
   }
 
   function openWorkersPopover(anchorEl) {
@@ -369,7 +405,18 @@
     const mode = activeMode();
     const unatt = activeUnattended();
     const sess = activeSessionObj();
-    const queueRow = isSessionBusy(sess)
+    const busy = isSessionBusy(sess);
+    const modelChoice = findModelChoice(activeModelID(), activeEngineID());
+    const modelDisplay = (modelChoice && modelChoice.display_name) || activeModelID();
+    const efforts = (modelChoice && Array.isArray(modelChoice.efforts)) ? modelChoice.efforts : [];
+    const curEffort = activeEffort();
+    const effortSection = efforts.length > 0
+      ? `<div class="menu-section-label">EFFORT</div>
+        <div class="phone-effort-row">${efforts.map((eff) =>
+          `<button type="button" class="phone-effort-btn${eff === curEffort ? ' active' : ''}" data-action="select-effort" data-effort="${esc(eff)}"${busy ? ' disabled' : ''}>${esc(formatEffortLabel(eff))}</button>`
+        ).join('')}</div>`
+      : '';
+    const queueRow = busy
       ? `<button type="button" class="menu-item" data-action="compose-queue"><span class="menu-item-left">${ico('plus', 15)}<span>Queue for next turn</span></span></button>`
       : '';
     const html = `
@@ -382,9 +429,10 @@
           <span class="mode-btn${mode === 'act' ? ' active-act' : ''}">Act</span>
         </button>
       </div>
+      ${effortSection}
       <button type="button" class="menu-item" data-action="open-models-from-phone">
-        <span class="menu-item-left">${ico('sparkles', 15)}<span>Model profile</span></span>
-        <span class="menu-item-meta">${esc(activeModelID())}</span>
+        <span class="menu-item-left">${ico('sparkles', 15)}<span>Model</span></span>
+        <span class="menu-item-meta">${esc(modelDisplay)}</span>
       </button>
       <button type="button" class="menu-item" data-action="toggle-unattended">
         <span class="menu-item-left">${ico('moon', 15)}<span>Unattended Auto</span></span>
@@ -799,6 +847,7 @@
         const firstLine = text.split('\n')[0].slice(0, 120);
         inp.value = `> ${firstLine}\n\n${inp.value}`;
         AceLab.resizeTextarea();
+        AceLab.syncActiveComposerToState();
         AceLab.renderComposerActions();
         if (typeof inp.focus === 'function') inp.focus();
       }
@@ -844,10 +893,12 @@
     closePopover,
     openPopover,
     openNewDropdown,
+    openNewSessionMenu: openNewDropdown,
     openProjectFilterDropdown,
     openHeaderProjectPopover,
     openSessionMenuDropdown,
     openModelDropdown,
+    openEffortDropdown,
     openWorkersPopover,
     openFlowRunDropdown,
     openPhoneComposePopover,

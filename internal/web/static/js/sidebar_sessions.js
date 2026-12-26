@@ -102,13 +102,56 @@
     </button>`;
   }
 
+  function filteredNewDrafts() {
+    const q = state.searchQuery.trim().toLowerCase();
+    return (Array.isArray(state.newDrafts) ? state.newDrafts : []).filter((d) => {
+      if (!d || !d.id) return false;
+      if (state.projectFilter !== 'ALL') {
+        if (state.projectFilter === 'GENERAL') {
+          if (d.primary_project_id) return false;
+        } else {
+          const p = d.primary_project_id ? projectByID(d.primary_project_id) : null;
+          if (!p || p.monogram !== state.projectFilter) return false;
+        }
+      }
+      if (q) {
+        const hay = `${d.title || ''} ${d.text || ''}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }
+
+  function buildDraftRowHTML(d) {
+    const proj = d.primary_project_id ? projectByID(d.primary_project_id) : null;
+    const mono = proj ? proj.monogram : 'GN';
+    const tone = proj ? safeTone(proj.accent_token) : 'neutral';
+    const projName = proj ? proj.display_name : 'General';
+    const active = Boolean(!state.currentSessionId && state.draft && state.draft.id === d.id);
+    const title = d.title || AceLab.deriveDraftTitle(d);
+    const preview = String(d.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
+    const sub = preview || (Array.isArray(d.attachments) && d.attachments.length ? `${d.attachments.length} attachment(s)` : 'saved draft');
+    return `<div class="draft-session-item${active ? ' active' : ''}" data-accent="${tone}" data-draft-id="${esc(d.id)}">
+      <button type="button" class="draft-row-main" data-action="resume-draft" data-draft-id="${esc(d.id)}">
+        <div class="sess-line1">${monogramHTML(mono, tone)}<span class="sess-title">${esc(title)}</span><span class="draft-badge">DRAFT</span></div>
+        <div class="sess-line2"><span>${esc(projName)}</span><span>·</span><span>${esc(sub)}</span></div>
+      </button>
+      <button type="button" class="close-btn sm draft-discard-btn" data-action="discard-draft" data-draft-id="${esc(d.id)}" aria-label="Discard draft" title="Discard draft">${ico('close-sm', 13)}</button>
+    </div>`;
+  }
+
   function renderSidebarSectionsHTML() {
+    const drafts = filteredNewDrafts();
+    const draftsSecHTML = drafts.length
+      ? `<div class="sb-sec"><div class="sb-head"><span>DRAFTS</span><span class="tabular">${drafts.length}</span></div>${drafts.map(buildDraftRowHTML).join('')}</div>`
+      : '';
+
     if (state.searchResults !== null) {
       const rows = state.searchResults.filter(isSessionVisibleInList);
       const body = rows.length
         ? rows.map((s) => buildSessionRowHTML(s, s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored')).join('')
         : `<div class="sb-empty">No matching sessions.</div>`;
-      return `<div class="sb-sec"><div class="sb-head"><span>RESULTS</span><span class="tabular">${rows.length}</span></div>${body}</div>`;
+      return `${draftsSecHTML}<div class="sb-sec"><div class="sb-head"><span>RESULTS</span><span class="tabular">${rows.length}</span></div>${body}</div>`;
     }
 
     const filterFn = (s) => {
@@ -128,6 +171,9 @@
     const recent = (state.sessionsBuckets.recent || []).filter(filterFn);
 
     const parts = [];
+    if (draftsSecHTML) {
+      parts.push(draftsSecHTML);
+    }
     if (attn.length) {
       parts.push(`<div class="sb-sec"><div class="sb-head"><span>NEEDS ATTENTION</span><span class="sb-head-attn tabular">${attn.length}</span></div>${attn.map((s) => buildSessionRowHTML(s, true)).join('')}</div>`);
     }
@@ -251,19 +297,35 @@
     }
   }
 
-  function startLazyDraft(projectID, silent) {
+  function startLazyDraft(projectID, opts) {
+    const silent = typeof opts === 'object' && opts !== null ? Boolean(opts.silent) : Boolean(opts);
+    AceLab.syncActiveComposerToState();
     AceLab.clearProbeTimer();
     AceLab.stopWaitingTimer();
+
+    const choices = AceLab.availableModelChoices();
+    const defRef = state.defaultRoleModel || (choices.length > 0 ? choices[0] : null);
+    const defChoice = defRef ? AceLab.findModelChoice(defRef.model_id, defRef.engine_id) : null;
+    const defEffort = AceLab.resolveEffortForModel(defChoice, defRef ? defRef.effort : '');
+    const nowMs = Date.now();
+
     state.draft = {
+      id: `draft-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
       primary_project_id: projectID || null,
       linked_project_ids: [],
       title: projectID ? (projectByID(projectID)?.display_name || 'New session') : 'General',
+      text: '',
+      attachments: [],
       mode: 'act',
       unattended_mode: false,
       role_id: 'implementer',
-      model_id: null,
-      engine_id: null,
-      behavior_profile_id: null
+      model_id: defRef ? (defRef.model_id || null) : null,
+      engine_id: defRef ? (defRef.engine_id || null) : null,
+      behavior_profile_id: defRef ? (defRef.behavior_profile_id || null) : null,
+      effort: defEffort || '',
+      explicitly_saved: false,
+      created_at: nowMs,
+      updated_at: nowMs
     };
     state.draftMode = 'act';
     state.draftUnattended = false;
@@ -284,6 +346,7 @@
     state.waitingSinceMs = null;
     state.pinnedToBottom = true;
 
+    AceLab.restoreComposerFromActiveTarget();
     renderSidebar();
     AceLab.renderChatView();
     if (typeof AceLab.resetFileViewerForSession === 'function') {
@@ -297,8 +360,82 @@
     }
   }
 
+  function resumeNewDraft(draftId) {
+    const saved = AceLab.findNewDraft(draftId);
+    if (!saved) return;
+    if (!state.currentSessionId && state.draft && state.draft.id === saved.id) {
+      AceLab.switchView('chat');
+      const inp = el('chat-in');
+      if (inp && typeof inp.focus === 'function') inp.focus();
+      return;
+    }
+    AceLab.syncActiveComposerToState();
+    AceLab.clearProbeTimer();
+    AceLab.stopWaitingTimer();
+
+    state.draft = Object.assign({}, saved, {
+      linked_project_ids: Array.isArray(saved.linked_project_ids) ? saved.linked_project_ids.slice() : [],
+      attachments: AceLab.cloneAttachments(saved.attachments)
+    });
+    state.draftMode = state.draft.mode || 'act';
+    state.draftUnattended = Boolean(state.draft.unattended_mode);
+    state.currentSessionId = null;
+    state.currentSession = null;
+    state.events = [];
+    state.eventsHasMore = false;
+    state.eventsOldestSeq = 0;
+    state.loadingOlderEvents = false;
+    state.checkpoints = [];
+    state.promptQueue = [];
+    state.handoffCard = null;
+    state.handoffConsumedOverride = null;
+    state.handoffSubmitting = false;
+    state.handoffError = null;
+    state.evidence = null;
+    state.waitingSinceMs = null;
+    state.pinnedToBottom = true;
+
+    AceLab.restoreComposerFromActiveTarget();
+    renderSidebar();
+    AceLab.renderChatView();
+    if (typeof AceLab.resetFileViewerForSession === 'function') {
+      AceLab.resetFileViewerForSession();
+    }
+    AceLab.switchView('chat');
+    const inp = el('chat-in');
+    if (inp && typeof inp.focus === 'function') inp.focus();
+  }
+
+  function discardNewDraft(draftId) {
+    if (!draftId) return;
+    const wasActive = Boolean(!state.currentSessionId && state.draft && state.draft.id === draftId);
+    AceLab.deleteNewDraft(draftId);
+    if (wasActive) {
+      state.draft = null;
+      const inp = el('chat-in');
+      if (inp) inp.value = '';
+      state.attachments = [];
+      startLazyDraft(null, true);
+    } else {
+      renderSidebar();
+      if (typeof AceLab.updateDraftStatusUI === 'function') {
+        AceLab.updateDraftStatusUI();
+      }
+    }
+    showToast('Draft discarded');
+  }
+
+  function saveCurrentDraftExplicitly() {
+    if (!state.draft) return;
+    state.draft.explicitly_saved = true;
+    AceLab.syncActiveComposerToState();
+    AceLab.renderTimeline();
+    showToast('Saved to Drafts');
+  }
+
   async function selectSession(sid) {
     if (!sid) return;
+    AceLab.syncActiveComposerToState();
     AceLab.clearProbeTimer();
     AceLab.stopWaitingTimer();
     if (state.currentSessionId !== sid) {
@@ -306,6 +443,7 @@
     }
     state.draft = null;
     state.currentSessionId = sid;
+    AceLab.restoreComposerFromActiveTarget();
     state.handoffConsumedOverride = null;
     state.handoffError = null;
     state.evCheckIdx = 0;
@@ -549,6 +687,7 @@
         AceLab.closeModal();
         showToast('Session deleted');
         delete state.liveTurns[sid];
+        AceLab.clearSessionComposerInput(sid);
         if (state.currentSessionId === sid) {
           state.currentSessionId = null;
           state.currentSession = null;
@@ -589,6 +728,22 @@
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       AceLab.closeModal();
     },
+    'resume-draft': (target) => {
+      const did = target && target.dataset ? target.dataset.draftId : '';
+      if (!did) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      AceLab.closeModal();
+      resumeNewDraft(did);
+    },
+    'discard-draft': (target) => {
+      const did = target && target.dataset ? target.dataset.draftId : '';
+      if (!did) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      discardNewDraft(did);
+    },
+    'save-draft': () => {
+      saveCurrentDraftExplicitly();
+    },
     'stop-session': () => {
       stopSession(state.currentSessionId);
     },
@@ -620,15 +775,18 @@
       }).then((res) => {
         AceLab.closeModal();
         showToast(`Rewind (${mode}) completed`);
+        const nextID = res && res.successor_session_id ? res.successor_session_id : state.currentSessionId;
         if (res && res.user_prompt_raw && mode === 'both') {
-          const inp = el('chat-in');
-          if (inp) {
-            inp.value = res.user_prompt_raw;
-            AceLab.resizeTextarea();
-            AceLab.renderComposerActions();
+          AceLab.setSessionComposerInput(nextID, { text: res.user_prompt_raw, attachments: [] });
+          if (nextID === state.currentSessionId) {
+            const inp = el('chat-in');
+            if (inp) {
+              inp.value = res.user_prompt_raw;
+              AceLab.resizeTextarea();
+              AceLab.renderComposerActions();
+            }
           }
         }
-        const nextID = res && res.successor_session_id ? res.successor_session_id : state.currentSessionId;
         return AceLab.loadBootstrap(true).then(() => selectSession(nextID));
       }).catch((err) => showToast(err.message, true));
     },
@@ -667,11 +825,17 @@
     sessionSubText,
     projectFilterLabelHTML,
     renderProjectFilterOptions,
+    filteredNewDrafts,
+    buildDraftRowHTML,
     buildSessionRowHTML,
     renderSidebarSectionsHTML,
     renderSidebar,
+    renderSessionLists: renderSidebar,
     renderTopStatus,
     startLazyDraft,
+    resumeNewDraft,
+    discardNewDraft,
+    saveCurrentDraftExplicitly,
     selectSession,
     loadOlderSessionEvents,
     commitInlineRename,

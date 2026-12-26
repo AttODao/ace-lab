@@ -5,7 +5,8 @@
   const {
     state, el, esc, monogramHTML, normalizeSHA256, shortHash, nextClientID, showToast, apiFetch,
     activeSessionObj, isSessionBusy, activeMode, activeUnattended, activeModelID,
-    activeEngineID, activeHeaderProject, engineSupportsSteer, availableModelChoices,
+    activeEngineID, activeEffort, formatEffortLabel, resolveEffortForModel, findModelChoice,
+    activeHeaderProject, engineSupportsSteer, availableModelChoices, hasDraftContent, findNewDraft,
     isPhoneViewport, formatElapsed, formatDurationSec
   } = AceLab;
 
@@ -142,10 +143,41 @@
         : (typeof src.duration_ms === 'number' ? src.duration_ms / 1000 : 0);
       const rawTools = Array.isArray(src.tool_calls) ? src.tool_calls : (Array.isArray(src.tools) ? src.tools : []);
       const tools = rawTools.map((t, i) => AceLab.normalizeToolCall(t, i)).filter(Boolean);
-      if (!thoughtText && tools.length === 0 && !durSec) return null;
+
+      const steps = [];
+      if (Array.isArray(src.steps) && src.steps.length > 0) {
+        let thIdx = 0;
+        for (const rawSt of src.steps) {
+          if (!rawSt || typeof rawSt !== 'object') continue;
+          if (rawSt.kind === 'thinking') {
+            thIdx++;
+            const stSec = typeof rawSt.duration_sec === 'number'
+              ? rawSt.duration_sec
+              : (typeof rawSt.thinking_ms === 'number' ? rawSt.thinking_ms / 1000 : 0);
+            steps.push({
+              kind: 'thinking',
+              id: String(rawSt.id || `th-${thIdx}`),
+              text: String(rawSt.text || ''),
+              durationSec: stSec
+            });
+          } else if (rawSt.kind === 'tool' && rawSt.id) {
+            steps.push({ kind: 'tool', id: String(rawSt.id) });
+          }
+        }
+      } else {
+        if (thoughtText) {
+          steps.push({ kind: 'thinking', id: 'th-1', text: thoughtText, durationSec: thinkSec });
+        }
+        for (const t of tools) {
+          steps.push({ kind: 'tool', id: t.id });
+        }
+      }
+
+      if (!thoughtText && tools.length === 0 && steps.length === 0 && !durSec) return null;
       return {
         thinking: thoughtText ? { text: thoughtText, durationSec: thinkSec } : null,
         tools,
+        steps,
         durationSec: durSec
       };
     } catch (err) {
@@ -153,9 +185,10 @@
     }
   }
 
-  function renderThinkingBlockHTML(th, key, isActive) {
+  function renderThinkingBlockHTML(th, key, isActive, isLive, stepId) {
     if (!th || (!th.text && !isActive)) return '';
-    const expanded = isActive ? Boolean(th.expanded) : state.expandedThinking.has(key);
+    const liveMode = Boolean(isLive || isActive);
+    const expanded = liveMode ? Boolean(th.expanded) : state.expandedThinking.has(key);
     const lastLine = (th.text || '').trim().split('\n').filter(Boolean).pop() || 'Analyzing workspace…';
     const durStr = formatDurationSec(th.durationSec || 0);
     const label = isActive
@@ -165,8 +198,8 @@
     const body = expanded
       ? `<div class="thinking-body">${AceLab.renderMarkdown(th.text || 'Starting reasoning trace…', { isStreaming: isActive })}</div>`
       : '';
-    return `<div class="thinking-block">
-      <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" aria-expanded="${expanded ? 'true' : 'false'}">
+    return `<div class="thinking-block think-row" data-step-id="${esc(stepId || '')}">
+      <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" data-step-id="${esc(stepId || '')}" data-live="${liveMode ? '1' : '0'}" aria-expanded="${expanded ? 'true' : 'false'}">
         <span class="thinking-ico">${ico('sparkles', 14)}</span>
         <span>${label}</span>
         ${preview}
@@ -175,9 +208,10 @@
     </div>`;
   }
 
-  function renderToolTimelineHTML(tools, turnKey) {
+  function renderToolTimelineHTML(tools, turnKey, groupKeyPrefix) {
     if (!Array.isArray(tools) || tools.length === 0) return '';
     const isLiveTurn = String(turnKey || '').startsWith('live-');
+    const grpPrefix = groupKeyPrefix || turnKey;
     const segments = [];
     let i = 0;
     const isReadLike = (t) => (t.kind === 'read' || t.kind === 'search') && t.status !== 'failed';
@@ -190,7 +224,7 @@
           j++;
         }
         if (grp.length >= 2) {
-          segments.push({ type: 'group', id: `${turnKey}-grp-${i}`, items: grp });
+          segments.push({ type: 'group', id: `${grpPrefix}-grp-${i}`, items: grp });
           i = j;
           continue;
         }
@@ -280,6 +314,56 @@
     }).join('')}</div>`;
   }
 
+  function renderInterleavedTraceHTML(steps, tools, turnKey, opts) {
+    const options = opts || {};
+    const isLive = Boolean(options.isLive);
+    const activeThinkingStepId = String(options.activeThinkingStepId || '');
+    const toolList = Array.isArray(tools) ? tools : [];
+    const stepList = Array.isArray(steps) ? steps : [];
+
+    const toolById = new Map();
+    for (const t of toolList) {
+      if (t && t.id) toolById.set(t.id, t);
+    }
+
+    const usedToolIds = new Set();
+    const blocks = [];
+    let batchTools = [];
+    let runIdx = 0;
+
+    const flushBatch = () => {
+      if (batchTools.length > 0) {
+        blocks.push(renderToolTimelineHTML(batchTools, turnKey, `${turnKey}-run-${runIdx++}`));
+        batchTools = [];
+      }
+    };
+
+    for (const st of stepList) {
+      if (!st || typeof st !== 'object') continue;
+      if (st.kind === 'tool') {
+        const tool = toolById.get(st.id);
+        if (tool && !usedToolIds.has(tool.id)) {
+          usedToolIds.add(tool.id);
+          batchTools.push(tool);
+        }
+      } else if (st.kind === 'thinking') {
+        const isStepActive = Boolean(isLive && activeThinkingStepId && st.id === activeThinkingStepId);
+        if (!st.text && !isStepActive) continue;
+        flushBatch();
+        const stepKey = `${turnKey}-${st.id || 'th'}`;
+        blocks.push(renderThinkingBlockHTML(st, stepKey, isStepActive, isLive, st.id || ''));
+      }
+    }
+    flushBatch();
+
+    const remaining = toolList.filter((t) => t && t.id && !usedToolIds.has(t.id));
+    if (remaining.length > 0) {
+      blocks.push(renderToolTimelineHTML(remaining, turnKey, `${turnKey}-run-${runIdx++}`));
+    }
+
+    return blocks.length ? `<div class="trace-steps-stack">${blocks.join('')}</div>` : '';
+  }
+
   function renderOptimisticMessageHTML(opt) {
     const cls = `turn-user${opt.status === 'sending' ? ' is-sending' : ''}${opt.status === 'failed' ? ' is-failed' : ''}`;
     let statusRow = '';
@@ -366,16 +450,39 @@
     const meta = `${sess.role_id || 'agent'} · ${sess.model_id || activeModelID()}`;
     const isThinking = live.phase === 'thinking';
     const isStreaming = live.phase === 'streaming';
-    const isStarting = live.phase === 'starting' && !live.thinking.text && !live.tools.length && !live.text;
+    const hasSteps = Array.isArray(live.steps) && live.steps.length > 0;
+    const isStarting = live.phase === 'starting' && !hasSteps && !live.thinking.text && !live.tools.length && !live.text;
     const elapsedSec = Math.max(0.1, (Date.now() - (live.startedAtMs || Date.now())) / 1000);
+
+    let effectiveSteps = hasSteps ? live.steps : [];
+    if (!hasSteps && (live.thinking.text || live.tools.length > 0)) {
+      effectiveSteps = [];
+      if (live.thinking.text) {
+        effectiveSteps.push(Object.assign({ kind: 'thinking', id: 'th-1' }, live.thinking));
+      }
+      for (const t of live.tools) {
+        effectiveSteps.push({ kind: 'tool', id: t.id });
+      }
+    }
+    let activeThinkingStepId = '';
+    if (isThinking) {
+      for (let i = effectiveSteps.length - 1; i >= 0; i--) {
+        if (effectiveSteps[i] && effectiveSteps[i].kind === 'thinking') {
+          activeThinkingStepId = effectiveSteps[i].id || '';
+          break;
+        }
+      }
+    }
 
     const metaHTML = `<span class="meta-left"><i class="sdot purple pulse"></i><span>${esc(meta)}</span></span>
       <span class="meta-right tabular"><span>turn ${live.turnSeq || (sess.turn_count || 1)} · ${esc(formatDurationSec(elapsedSec))}</span></span>`;
     const startingHTML = isStarting
       ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>Starting turn…</span></div>`
       : '';
-    const thinkingHTML = renderThinkingBlockHTML(live.thinking, live.id, isThinking);
-    const toolsHTML = renderToolTimelineHTML(live.tools, live.id);
+    const traceHTML = renderInterleavedTraceHTML(effectiveSteps, live.tools, live.id, {
+      isLive: true,
+      activeThinkingStepId
+    });
     const proseHTML = (live.text || isStreaming)
       ? `<div class="prose md-body">${AceLab.renderMarkdown(live.text || '', { isStreaming })}</div>`
       : '';
@@ -385,25 +492,22 @@
     const hasQuery = typeof node.querySelector === 'function';
     const metaSlot = hasQuery ? node.querySelector('[data-live-slot="meta"]') : null;
     const startSlot = hasQuery ? node.querySelector('[data-live-slot="starting"]') : null;
-    const thinkSlot = hasQuery ? node.querySelector('[data-live-slot="thinking"]') : null;
-    const toolsSlot = hasQuery ? node.querySelector('[data-live-slot="tools"]') : null;
+    const traceSlot = hasQuery ? node.querySelector('[data-live-slot="trace"]') : null;
     const proseSlot = hasQuery ? node.querySelector('[data-live-slot="prose"]') : null;
     const postSlot = hasQuery ? node.querySelector('[data-live-slot="post"]') : null;
 
-    if (!metaSlot || !toolsSlot || !proseSlot || (node.dataset && node.dataset.liveId !== live.id)) {
+    if (!metaSlot || !traceSlot || !proseSlot || (node.dataset && node.dataset.liveId !== live.id)) {
       node.innerHTML = `<div class="turn-ai is-live">
         <div class="meta-line" data-live-slot="meta">${metaHTML}</div>
         <div class="live-slot" data-live-slot="starting">${startingHTML}</div>
-        <div class="live-slot" data-live-slot="thinking">${thinkingHTML}</div>
-        <div class="live-slot" data-live-slot="tools">${toolsHTML}</div>
+        <div class="live-slot" data-live-slot="trace">${traceHTML}</div>
         <div class="live-slot" data-live-slot="prose">${proseHTML}</div>
       </div><div class="live-slot live-post-slot" data-live-slot="post">${postLiveHTML}</div>`;
       if (node.dataset) node.dataset.liveId = live.id;
       live._renderedSlots = {
         meta: metaHTML,
         starting: startingHTML,
-        thinking: thinkingHTML,
-        tools: toolsHTML,
+        trace: traceHTML,
         prose: proseHTML,
         post: postLiveHTML
       };
@@ -418,8 +522,7 @@
       };
       patchSlot(metaSlot, 'meta', metaHTML);
       patchSlot(startSlot, 'starting', startingHTML);
-      patchSlot(thinkSlot, 'thinking', thinkingHTML);
-      patchSlot(toolsSlot, 'tools', toolsHTML);
+      patchSlot(traceSlot, 'trace', traceHTML);
       patchSlot(proseSlot, 'prose', proseHTML);
       patchSlot(postSlot, 'post', postLiveHTML);
       live._renderedSlots = prev;
@@ -449,6 +552,29 @@
     updateJumpLiveButton();
   }
 
+  function buildDraftComposerBarHTML() {
+    if (!state.draft) return '';
+    const proj = activeHeaderProject();
+    const isSaved = Boolean(findNewDraft(state.draft.id));
+    const statusText = isSaved ? 'Auto-saved to Drafts' : 'New draft';
+    const showDiscard = isSaved || hasDraftContent(state.draft);
+    return `<span class="draft-composer-status" id="draft-composer-status">${esc(statusText)}</span>
+      <div class="btn-row">
+        <button type="button" class="btn ghost sm" data-action="save-draft">Save Draft</button>
+        <button type="button" class="btn ghost sm" data-action="start-draft" data-project-id="${esc(proj.primary_project_id || '')}">+ New Blank</button>
+        ${showDiscard ? `<button type="button" class="btn soft-red sm" data-action="discard-draft" data-draft-id="${esc(state.draft.id)}">Discard</button>` : ''}
+      </div>`;
+  }
+
+  function updateDraftStatusUI() {
+    if (!state.draft || state.currentSessionId) return;
+    renderHeader();
+    const bar = el('draft-composer-bar');
+    if (bar) {
+      bar.innerHTML = buildDraftComposerBarHTML();
+    }
+  }
+
   function renderTimeline() {
     const host = el('timeline-host');
     if (!host) return;
@@ -464,6 +590,7 @@
       host.innerHTML = `<div class="draft-empty">
         <div class="draft-empty-title">${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)} (Lazy draft)</span></div>
         <div class="draft-empty-sub">${esc(note)}</div>
+        <div class="draft-composer-bar" id="draft-composer-bar">${buildDraftComposerBarHTML()}</div>
       </div>`;
       patchLiveTurnNode();
       return;
@@ -499,8 +626,7 @@
         const meta = `${sess.role_id || 'agent'} · ${sess.model_id || ''}`;
         const trace = parseTurnTrace(ev.payload_json);
         const durStr = trace && trace.durationSec > 0 ? ` · ${formatDurationSec(trace.durationSec)}` : '';
-        const thinkHTML = trace && trace.thinking ? renderThinkingBlockHTML(trace.thinking, `ev-${ev.seq}`, false) : '';
-        const toolsHTML = trace && trace.tools.length ? renderToolTimelineHTML(trace.tools, `ev-${ev.seq}`) : '';
+        const traceHTML = trace ? renderInterleavedTraceHTML(trace.steps, trace.tools, `ev-${ev.seq}`, { isLive: false }) : '';
         const rendered = typeof AceLab.renderMarkdown === 'function'
           ? AceLab.renderMarkdown(ev.summary_text)
           : esc(ev.summary_text);
@@ -513,8 +639,7 @@
             <span class="meta-left"><i class="sdot aqua"></i><span>${esc(meta)}</span></span>
             <span class="meta-right tabular"><span>turn ${ev.turn_seq || 0}${esc(durStr)}</span>${hoverActions}</span>
           </div>
-          ${thinkHTML}
-          ${toolsHTML}
+          ${traceHTML}
           <div class="prose md-body">${rendered}</div>
         </div>`);
       } else if (ev.kind === 'error') {
@@ -619,19 +744,31 @@
     const pmChip = el('phone-meta-chip');
     const unattPill = el('unatt-pill');
     const modelBtn = el('model-btn');
+    const modelBtnLabel = el('model-btn-label');
+    const effortBtn = el('effort-btn');
+    const effortBtnLabel = el('effort-btn-label');
     const modeToggle = el('mode-toggle');
     const askBtn = el('mode-ask');
     const actBtn = el('mode-act');
 
     const mode = activeMode();
     const unatt = activeUnattended();
-    const modelLabel = activeModelID();
-    const defaultModel = state.defaultRoleModel ? state.defaultRoleModel.model_id : modelLabel;
-    const isNonDefault = mode !== 'act' || modelLabel !== defaultModel || unatt;
+    const modelId = activeModelID();
+    const engineId = activeEngineID();
+    const modelChoice = findModelChoice(modelId, engineId);
+    const modelLabel = (modelChoice && modelChoice.display_name) || modelId;
+    const efforts = (modelChoice && Array.isArray(modelChoice.efforts)) ? modelChoice.efforts : [];
+    const curEffort = activeEffort();
+
+    const defaultModel = state.defaultRoleModel ? state.defaultRoleModel.model_id : modelId;
+    const defaultChoice = findModelChoice(defaultModel, state.defaultRoleModel ? state.defaultRoleModel.engine_id : engineId);
+    const defaultEffort = resolveEffortForModel(defaultChoice, state.defaultRoleModel ? state.defaultRoleModel.effort : '');
+    const isEffortNonDefault = Boolean(efforts.length > 0 && curEffort && defaultEffort && curEffort !== defaultEffort);
+    const isNonDefault = mode !== 'act' || modelId !== defaultModel || unatt || isEffortNonDefault;
     const sess = activeSessionObj();
     const proj = activeHeaderProject();
     const running = isSessionBusy(sess);
-    const canSteer = engineSupportsSteer(activeEngineID());
+    const canSteer = engineSupportsSteer(engineId);
 
     if (askBtn) askBtn.className = 'mode-btn' + (mode === 'ask_plan' ? ' active-ask' : '');
     if (actBtn) actBtn.className = 'mode-btn' + (mode === 'act' ? ' active-act' : '');
@@ -640,7 +777,22 @@
       modeToggle.setAttribute('aria-label', `Execution mode: ${mode === 'ask_plan' ? 'Ask' : 'Act'} (click anywhere to switch)`);
     }
     if (modelBtn) {
-      modelBtn.innerHTML = `<span>${esc(modelLabel)}</span>${ico('chevron-down', 12)}`;
+      modelBtn.innerHTML = `<span id="model-btn-label">${esc(modelLabel)}</span>${ico('chevron-down', 12)}`;
+    }
+    if (modelBtnLabel) {
+      modelBtnLabel.textContent = modelLabel;
+    }
+    if (effortBtn) {
+      if (efforts.length > 0) {
+        const effLabel = formatEffortLabel(curEffort || efforts[0]);
+        effortBtn.hidden = false;
+        effortBtn.disabled = running;
+        if (effortBtnLabel) {
+          effortBtnLabel.textContent = effLabel;
+        }
+      } else {
+        effortBtn.hidden = true;
+      }
     }
     if (unattPill) {
       unattPill.hidden = !unatt;
@@ -652,7 +804,10 @@
       const dotTone = mode === 'ask_plan' ? 'blue' : (unatt ? 'purple' : 'aqua');
       const modeText = mode === 'ask_plan' ? 'Ask' : 'Act';
       const unattText = unatt ? ' · Auto' : '';
-      pmChip.innerHTML = `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel)}</span>${ico('chevron-down', 12)}`;
+      const effortText = (efforts.length > 0 && curEffort && (isEffortNonDefault || isNonDefault))
+        ? ` · ${formatEffortLabel(curEffort)}`
+        : '';
+      pmChip.innerHTML = `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel + effortText)}</span>${ico('chevron-down', 12)}`;
     }
 
     if (!deskBtns || !phoneBtns) return;
@@ -716,6 +871,8 @@
     const effDelivery = delivery || 'send';
     const attObjs = Array.isArray(explicitAttachments) ? explicitAttachments.slice() : state.attachments.slice();
     const attHashes = attObjs.map((a) => a.sha256).filter(Boolean);
+    const sendingDraftId = state.draft ? state.draft.id : null;
+    const sendingSid = !state.draft ? state.currentSessionId : null;
 
     // Clear composer at T+0ms before any network round-trip.
     if (explicitText === undefined && inp) {
@@ -753,6 +910,7 @@
         startedAtMs: Date.now(),
         lastUpdateSeq: 0,
         thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
+        steps: [],
         tools: [],
         text: '',
         usage: null
@@ -774,6 +932,7 @@
           mode: state.draftMode,
           unattended_mode: state.draftUnattended,
           role_id: draft.role_id || 'implementer',
+          effort: draft.effort || '',
           initial_message: text,
           client_id: clientId
         };
@@ -784,6 +943,9 @@
 
         const created = await apiFetch('/api/v1/sessions', { method: 'POST', json: basePayload });
         state.draft = null;
+        if (sendingDraftId) {
+          AceLab.deleteNewDraft(sendingDraftId);
+        }
         state.currentSessionId = created.id;
         state.currentSession = created;
         optEntry.sessionId = created.id;
@@ -792,13 +954,14 @@
           state.attachments = [];
           renderAttachmentStrip();
         }
+        AceLab.renderSidebar();
         await AceLab.loadBootstrap(true);
         await AceLab.selectSession(created.id);
         return;
       }
 
       if (!state.currentSessionId) return;
-      const targetSid = state.currentSessionId;
+      const targetSid = sendingSid || state.currentSessionId;
       const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/messages`, {
         method: 'POST',
         json: {
@@ -811,6 +974,7 @@
 
       state.attachments = [];
       renderAttachmentStrip();
+      AceLab.clearSessionComposerInput(targetSid);
 
       if (res && res.delivery === 'queue') {
         const qid = res.queue_id || '';
@@ -854,6 +1018,11 @@
         inp.value = text;
         resizeTextarea();
       }
+      if (state.attachments.length === 0 && attObjs.length > 0) {
+        state.attachments = attObjs.slice();
+        renderAttachmentStrip();
+      }
+      AceLab.syncActiveComposerToState();
       renderTimeline();
       renderComposerActions();
       showToast(err.message, true);
@@ -883,11 +1052,14 @@
       }
     }
     renderAttachmentStrip();
+    AceLab.syncActiveComposerToState();
   }
 
   async function setMode(nextMode) {
     if (state.draft) {
       state.draftMode = nextMode;
+      state.draft.mode = nextMode;
+      AceLab.syncActiveComposerToState();
       renderComposerActions();
       showToast(nextMode === 'ask_plan' ? 'Ask mode (read-only · KV preserved)' : 'Act mode (KV preserved)');
       return;
@@ -915,6 +1087,8 @@
     const next = !activeUnattended();
     if (state.draft) {
       state.draftUnattended = next;
+      state.draft.unattended_mode = next;
+      AceLab.syncActiveComposerToState();
       renderLockAndUnattended();
       renderComposerActions();
       showToast(next ? 'Unattended Auto ON' : 'Unattended Auto OFF');
@@ -983,11 +1157,23 @@
       if (!key) return;
       const sid = state.currentSessionId;
       const live = sid ? state.liveTurns[sid] : null;
-      if (live && live.id === key && live.thinking) {
-        live.thinking.expanded = !live.thinking.expanded;
-        live.thinking.userPinned = live.thinking.expanded;
-        patchLiveTurnNode();
-        return;
+      if (live && (target.dataset.live === '1' || key === live.id || key.startsWith(`${live.id}-`))) {
+        const stepId = target.dataset.stepId || (key.startsWith(`${live.id}-`) ? key.slice(live.id.length + 1) : '');
+        const step = Array.isArray(live.steps)
+          ? live.steps.find((st) => st && st.kind === 'thinking' && (st.id === stepId || `${live.id}-${st.id}` === key))
+          : null;
+        if (step) {
+          step.expanded = !step.expanded;
+          step.userPinned = true;
+          patchLiveTurnNode();
+          return;
+        }
+        if (live.thinking) {
+          live.thinking.expanded = !live.thinking.expanded;
+          live.thinking.userPinned = true;
+          patchLiveTurnNode();
+          return;
+        }
       }
       if (state.expandedThinking.has(key)) state.expandedThinking.delete(key);
       else state.expandedThinking.add(key);
@@ -1072,32 +1258,86 @@
       const anchor = (target && typeof target.getBoundingClientRect === 'function') ? target : el('model-btn');
       AceLab.openModelDropdown(anchor).catch((err) => showToast(err.message, true));
     },
+    'open-effort-menu': (target) => {
+      const anchor = (target && typeof target.getBoundingClientRect === 'function') ? target : el('effort-btn');
+      AceLab.openEffortDropdown(anchor);
+    },
+    'select-effort': (target) => {
+      const eff = String((target && target.dataset && target.dataset.effort) || '').trim().toLowerCase();
+      if (!eff) return;
+      if (state.draft) {
+        state.draft.effort = eff;
+        AceLab.syncActiveComposerToState();
+        renderComposerActions();
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+        showToast(`Effort set to ${formatEffortLabel(eff)}`);
+        return;
+      }
+      const s = state.currentSession;
+      if (!state.currentSessionId || !s || isSessionBusy(s)) return;
+      apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/model`, {
+        method: 'PATCH',
+        json: {
+          model_id: s.model_id,
+          engine_id: s.engine_id,
+          behavior_profile_id: s.behavior_profile_id,
+          effort: eff
+        }
+      }).then((res) => {
+        if (state.currentSession && state.currentSession.id === s.id) {
+          state.currentSession.effort = (res && res.effort !== undefined) ? res.effort : eff;
+        }
+        renderComposerActions();
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+        showToast(`Effort set to ${formatEffortLabel(eff)}`);
+      }).catch((err) => showToast(err.message, true));
+    },
     'apply-model': (target) => {
       const choices = availableModelChoices();
-      const chosen = choices[Number(target.dataset.idx)];
+      let chosen = null;
+      if (target && target.dataset && target.dataset.idx !== undefined && target.dataset.idx !== '') {
+        chosen = choices[Number(target.dataset.idx)] || null;
+      }
+      if (!chosen && target && target.dataset && target.dataset.modelId) {
+        chosen = findModelChoice(target.dataset.modelId, target.dataset.engineId || '');
+      }
       if (!chosen) return;
+      const curEffort = state.draft ? state.draft.effort : (state.currentSession ? state.currentSession.effort : '');
+      const nextEffort = resolveEffortForModel(chosen, curEffort);
       if (state.draft) {
-        state.draft.role_id = chosen.role || 'implementer';
+        state.draft.role_id = chosen.role || state.draft.role_id || 'implementer';
         state.draft.model_id = chosen.model_id || '';
         state.draft.engine_id = chosen.engine_id || '';
         state.draft.behavior_profile_id = chosen.behavior_profile_id || '';
+        state.draft.effort = nextEffort;
+        AceLab.syncActiveComposerToState();
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-        showToast(`Draft model set to ${chosen.model_id}`);
+        showToast(`Draft model set to ${chosen.display_name || chosen.model_id}`);
       } else if (state.currentSessionId) {
         apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/model`, {
           method: 'PATCH',
           json: {
             model_id: chosen.model_id,
             engine_id: chosen.engine_id,
-            behavior_profile_id: chosen.behavior_profile_id
+            behavior_profile_id: chosen.behavior_profile_id,
+            effort: nextEffort
           }
         }).then((res) => {
+          if (state.currentSession && res) {
+            if (res.model_id) state.currentSession.model_id = res.model_id;
+            if (res.engine_id) state.currentSession.engine_id = res.engine_id;
+            if (res.behavior_profile_id) state.currentSession.behavior_profile_id = res.behavior_profile_id;
+            if (res.effort !== undefined) state.currentSession.effort = res.effort;
+          }
           if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
-          showToast(res.kv_preserved ? 'Model unchanged (KV preserved)' : `Switched to ${res.model_id} (prefix rebuilt)`);
+          showToast(res.kv_preserved ? 'Model unchanged (KV preserved)' : `Switched to ${chosen.display_name || res.model_id} (prefix rebuilt)`);
           return AceLab.selectSession(state.currentSessionId);
         }).catch((err) => showToast(err.message, true));
       }
+    },
+    'select-model': (target) => {
+      AceLab.actions['apply-model'](target);
     },
     'trigger-attach': () => {
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
@@ -1112,6 +1352,7 @@
       const idx = Number(target.dataset.idx);
       state.attachments.splice(idx, 1);
       renderAttachmentStrip();
+      AceLab.syncActiveComposerToState();
     }
   });
 
@@ -1122,9 +1363,11 @@
     parseTurnTrace,
     renderThinkingBlockHTML,
     renderToolTimelineHTML,
+    renderInterleavedTraceHTML,
     patchLiveTurnNode,
     updateJumpLiveButton,
     updateScrollPinState,
+    updateDraftStatusUI,
     renderTimeline,
     stopWaitingTimer,
     renderWaitingBanner,

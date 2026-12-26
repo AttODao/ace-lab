@@ -8,6 +8,10 @@
   ]);
   const MRU_STORAGE_KEY = 'ace_lab_project_mru_v1';
   const HIDE_FLOW_SESSIONS_KEY = 'ace_lab_hide_flow_sessions_v1';
+  const SESSION_INPUTS_KEY = 'ace_lab_session_inputs_v1';
+  const NEW_DRAFTS_KEY = 'ace_lab_new_drafts_v1';
+  const MAX_SESSION_INPUTS = 100;
+  const MAX_NEW_DRAFTS = 50;
   const PROBE_COUNTDOWN_MS = 2500;
   const MAX_WS_BACKOFF_MS = 10000;
 
@@ -71,6 +75,9 @@
     evCompare: 'side',
     evSliderPct: 60,
     opsData: null,
+    availableModels: [],
+    sessionInputs: {},
+    newDrafts: [],
     lastSeq: 0,
     wsSnapshotFloorSeq: 0,
     seenSeqs: new Set(),
@@ -423,14 +430,67 @@
     const s = activeSessionObj();
     if (s && s.model_id) return s.model_id;
     if (state.draft && state.draft.model_id) return state.draft.model_id;
-    return state.defaultRoleModel ? state.defaultRoleModel.model_id : 'default';
+    if (state.defaultRoleModel && state.defaultRoleModel.model_id) return state.defaultRoleModel.model_id;
+    const choices = availableModelChoices();
+    return choices.length > 0 ? choices[0].model_id : 'default';
   }
 
   function activeEngineID() {
     const s = activeSessionObj();
     if (s && s.engine_id) return s.engine_id;
     if (state.draft && state.draft.engine_id) return state.draft.engine_id;
-    return state.defaultRoleModel ? state.defaultRoleModel.engine_id : '';
+    if (state.defaultRoleModel && state.defaultRoleModel.engine_id) return state.defaultRoleModel.engine_id;
+    const choices = availableModelChoices();
+    return choices.length > 0 ? choices[0].engine_id : '';
+  }
+
+  function formatEffortLabel(effort) {
+    const e = String(effort || '').trim().toLowerCase();
+    if (!e) return '';
+    if (e === 'low') return 'Low';
+    if (e === 'medium') return 'Medium';
+    if (e === 'high') return 'High';
+    if (e === 'xhigh') return 'XHigh';
+    return e.charAt(0).toUpperCase() + e.slice(1);
+  }
+
+  function resolveEffortForModel(modelChoice, preferredEffort) {
+    if (!modelChoice || !Array.isArray(modelChoice.efforts) || modelChoice.efforts.length === 0) {
+      return '';
+    }
+    const pref = String(preferredEffort || '').trim().toLowerCase();
+    if (pref && modelChoice.efforts.includes(pref)) {
+      return pref;
+    }
+    const def = String(modelChoice.default_effort || '').trim().toLowerCase();
+    if (def && modelChoice.efforts.includes(def)) {
+      return def;
+    }
+    return modelChoice.efforts[0] || '';
+  }
+
+  function findModelChoice(modelId, engineId) {
+    const mId = String(modelId || '').trim();
+    const eId = String(engineId || '').trim();
+    if (!mId) return null;
+    const choices = availableModelChoices();
+    if (eId) {
+      const exact = choices.find((c) => c.model_id === mId && c.engine_id === eId);
+      if (exact) return exact;
+    }
+    return choices.find((c) => c.model_id === mId) || null;
+  }
+
+  function activeEffort() {
+    const s = activeSessionObj();
+    const choice = findModelChoice(activeModelID(), activeEngineID());
+    if (s) {
+      return resolveEffortForModel(choice, s.effort || '');
+    }
+    if (state.draft) {
+      return resolveEffortForModel(choice, state.draft.effort || '');
+    }
+    return resolveEffortForModel(choice, state.defaultRoleModel ? state.defaultRoleModel.effort : '');
   }
 
   function activeHeaderProject() {
@@ -471,7 +531,9 @@
     return {
       engine: b.Engine || b.engine || '',
       model: b.Model || b.model || '',
-      behavior_profile: b.BehaviorProfile || b.behavior_profile || ''
+      behavior_profile: b.BehaviorProfile || b.behavior_profile || '',
+      default_effort: String(b.DefaultEffort || b.default_effort || '').trim().toLowerCase(),
+      vision: Boolean(typeof b.Vision === 'boolean' ? b.Vision : b.vision)
     };
   }
 
@@ -548,49 +610,396 @@
       engines,
       routing: { roles, optional_profiles: optionalProfiles },
       profiles,
-      audits: raw.audits || {}
+      audits: raw.audits || {},
+      available_models: Array.isArray(raw.available_models) ? raw.available_models : []
     };
   }
 
   function engineSupportsSteer(engineID) {
-    if (!engineID || !state.opsData || !state.opsData.engine_inspector) return false;
-    const spec = (state.opsData.engine_inspector.engines || {})[engineID];
-    return Boolean(spec && spec.supports_mid_turn_steer);
+    if (!engineID) return false;
+    if (state.opsData && state.opsData.engine_inspector) {
+      const spec = (state.opsData.engine_inspector.engines || {})[engineID];
+      if (spec && typeof spec.supports_mid_turn_steer === 'boolean') {
+        return spec.supports_mid_turn_steer;
+      }
+    }
+    if (Array.isArray(state.availableModels)) {
+      const cat = state.availableModels.find((m) => m && (m.engine_id === engineID || m.engine === engineID));
+      if (cat && typeof cat.supports_mid_turn_steer === 'boolean') {
+        return cat.supports_mid_turn_steer;
+      }
+    }
+    return false;
+  }
+
+  function normalizeAvailableModel(raw) {
+    if (!raw || typeof raw !== 'object') return null;
+    const modelID = String(raw.model_id || raw.model || '').trim();
+    if (!modelID) return null;
+    const engineID = String(raw.engine_id || raw.engine || '').trim();
+    const displayName = String(raw.display_name || modelID).trim() || modelID;
+    const behaviorProfileID = String(raw.behavior_profile_id || raw.behavior_profile || '').trim();
+    const efforts = Array.isArray(raw.efforts)
+      ? raw.efforts.map((e) => String(e || '').trim().toLowerCase()).filter(Boolean)
+      : [];
+    const defaultEffort = String(raw.default_effort || '').trim().toLowerCase();
+    const steer = Boolean(
+      typeof raw.supports_mid_turn_steer === 'boolean'
+        ? raw.supports_mid_turn_steer
+        : (typeof raw.steer === 'boolean' ? raw.steer : engineSupportsSteer(engineID))
+    );
+    const vision = Boolean(raw.vision);
+    return {
+      key: `${engineID}::${modelID}`,
+      model_id: modelID,
+      display_name: displayName,
+      label: displayName,
+      engine_id: engineID,
+      behavior_profile_id: behaviorProfileID,
+      efforts,
+      default_effort: defaultEffort,
+      steer,
+      vision
+    };
   }
 
   function availableModelChoices() {
+    if (Array.isArray(state.availableModels) && state.availableModels.length > 0) {
+      const seen = new Set();
+      const out = [];
+      for (const raw of state.availableModels) {
+        const norm = normalizeAvailableModel(raw);
+        if (!norm || seen.has(norm.key)) continue;
+        seen.add(norm.key);
+        out.push(norm);
+      }
+      return out;
+    }
+
     const out = [];
     const inspector = state.opsData && state.opsData.engine_inspector;
     if (!inspector) return out;
     const routing = inspector.routing || {};
     const engines = inspector.engines || {};
-    const profiles = inspector.profiles || {};
     const roles = routing.roles || {};
     const optProfiles = routing.optional_profiles || {};
+    const seen = new Set();
 
-    function pushBinding(groupLabel, roleKey, b) {
+    function pushBinding(roleKey, b) {
       if (!b || !b.model) return;
+      const key = `${b.engine || ''}::${b.model}`;
+      if (seen.has(key)) return;
+      seen.add(key);
       const eng = engines[b.engine] || {};
-      const prof = profiles[b.behavior_profile] || {};
-      const ctxPol = prof.context_policy || {};
-      const editPol = prof.edit_strategy || {};
       out.push({
+        key,
+        model_id: b.model,
+        display_name: b.model,
         label: b.model,
         role: roleKey,
-        group: groupLabel,
-        engine_id: b.engine,
-        model_id: b.model,
-        behavior_profile_id: b.behavior_profile,
+        engine_id: b.engine || '',
+        behavior_profile_id: b.behavior_profile || '',
+        efforts: [],
+        default_effort: b.default_effort || '',
         steer: Boolean(eng.supports_mid_turn_steer),
-        handoffPct: ctxPol.handoff_threshold_pct || 0,
-        pruneTurns: ctxPol.prune_after_turns || 0,
-        editMode: editPol.mode || ''
+        vision: Boolean(b.vision)
       });
     }
 
-    Object.keys(roles).sort().forEach((k) => pushBinding('role', k, roles[k]));
-    Object.keys(optProfiles).sort().forEach((k) => pushBinding('optional', k, optProfiles[k]));
+    const roleKeys = Object.keys(roles).sort();
+    const hasNonReviewer = roleKeys.some((k) => k !== 'reviewer');
+    const canonicalOrder = ['implementer', 'architect', 'fast'];
+    const orderedRoles = [];
+    for (const rk of canonicalOrder) {
+      if (roles[rk]) orderedRoles.push(rk);
+    }
+    for (const rk of roleKeys) {
+      if (orderedRoles.includes(rk)) continue;
+      if (rk === 'reviewer' && hasNonReviewer) continue;
+      orderedRoles.push(rk);
+    }
+    orderedRoles.forEach((k) => pushBinding(k, roles[k]));
+    Object.keys(optProfiles).sort().forEach((k) => pushBinding(k, optProfiles[k]));
     return out;
+  }
+
+  /* ===== Per-Session Prompt Buffer & Multi-Draft Persistence ===== */
+  function cloneAttachments(atts) {
+    if (!Array.isArray(atts)) return [];
+    return atts
+      .filter((a) => a && typeof a === 'object' && a.sha256)
+      .map((a) => ({ sha256: String(a.sha256), label: String(a.label || '') }));
+  }
+
+  function pruneSessionInputsMap(mapObj) {
+    const keys = Object.keys(mapObj || {});
+    if (keys.length <= MAX_SESSION_INPUTS) return mapObj;
+    keys.sort((a, b) => Number((mapObj[b] && mapObj[b].updated_at) || 0) - Number((mapObj[a] && mapObj[a].updated_at) || 0));
+    const trimmed = {};
+    for (const k of keys.slice(0, MAX_SESSION_INPUTS)) {
+      trimmed[k] = mapObj[k];
+    }
+    return trimmed;
+  }
+
+  function loadSessionInputsFromStorage() {
+    try {
+      const raw = localStorage.getItem(SESSION_INPUTS_KEY);
+      if (!raw) {
+        state.sessionInputs = {};
+        return state.sessionInputs;
+      }
+      const parsed = JSON.parse(raw);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        state.sessionInputs = {};
+        return state.sessionInputs;
+      }
+      const next = {};
+      for (const sid of Object.keys(parsed)) {
+        const entry = parsed[sid];
+        if (!entry || typeof entry !== 'object') continue;
+        const text = String(entry.text || '');
+        const attachments = cloneAttachments(entry.attachments);
+        if (!text.trim() && attachments.length === 0) continue;
+        next[sid] = {
+          text,
+          attachments,
+          updated_at: Number(entry.updated_at || 0)
+        };
+      }
+      state.sessionInputs = pruneSessionInputsMap(next);
+    } catch (err) {
+      state.sessionInputs = {};
+    }
+    return state.sessionInputs;
+  }
+
+  function persistSessionInputsToStorage() {
+    state.sessionInputs = pruneSessionInputsMap(state.sessionInputs || {});
+    try {
+      localStorage.setItem(SESSION_INPUTS_KEY, JSON.stringify(state.sessionInputs));
+    } catch (err) {
+      // Ignore storage quota or private browsing errors.
+    }
+  }
+
+  function getSessionComposerInput(sid) {
+    if (!sid || !state.sessionInputs || !state.sessionInputs[sid]) {
+      return { text: '', attachments: [], updated_at: 0 };
+    }
+    const entry = state.sessionInputs[sid];
+    return {
+      text: String(entry.text || ''),
+      attachments: cloneAttachments(entry.attachments),
+      updated_at: Number(entry.updated_at || 0)
+    };
+  }
+
+  function setSessionComposerInput(sid, payload) {
+    if (!sid) return;
+    if (!state.sessionInputs || typeof state.sessionInputs !== 'object') {
+      state.sessionInputs = {};
+    }
+    const text = String((payload && payload.text) || '');
+    const attachments = cloneAttachments(payload && payload.attachments);
+    if (!text.trim() && attachments.length === 0) {
+      delete state.sessionInputs[sid];
+    } else {
+      state.sessionInputs[sid] = {
+        text,
+        attachments,
+        updated_at: Date.now()
+      };
+    }
+    persistSessionInputsToStorage();
+  }
+
+  function clearSessionComposerInput(sid) {
+    if (!sid || !state.sessionInputs) return;
+    if (Object.prototype.hasOwnProperty.call(state.sessionInputs, sid)) {
+      delete state.sessionInputs[sid];
+      persistSessionInputsToStorage();
+    }
+  }
+
+  function hasDraftContent(draft) {
+    if (!draft) return false;
+    return String(draft.text || '').trim().length > 0 || (Array.isArray(draft.attachments) && draft.attachments.length > 0);
+  }
+
+  function deriveDraftTitle(draft) {
+    if (!draft) return 'New draft';
+    const rawText = String(draft.text || '').trim();
+    if (rawText) {
+      const firstLine = rawText.split('\n').map((l) => l.trim()).find(Boolean) || rawText;
+      const compact = firstLine.replace(/\s+/g, ' ').trim();
+      return compact.length > 48 ? `${compact.slice(0, 47)}…` : compact;
+    }
+    if (Array.isArray(draft.attachments) && draft.attachments.length > 0) {
+      return `${draft.attachments.length} attachment${draft.attachments.length === 1 ? '' : 's'}`;
+    }
+    if (draft.primary_project_id) {
+      const p = projectByID(draft.primary_project_id);
+      return p ? `${p.display_name} draft` : 'New draft';
+    }
+    return 'General draft';
+  }
+
+  function normalizeDraftRecord(raw) {
+    if (!raw || typeof raw !== 'object' || !raw.id) return null;
+    const nowMs = Date.now();
+    const rec = {
+      id: String(raw.id),
+      primary_project_id: raw.primary_project_id || null,
+      linked_project_ids: Array.isArray(raw.linked_project_ids) ? raw.linked_project_ids.slice() : [],
+      title: String(raw.title || ''),
+      text: String(raw.text || ''),
+      attachments: cloneAttachments(raw.attachments),
+      mode: raw.mode === 'ask_plan' ? 'ask_plan' : 'act',
+      unattended_mode: Boolean(raw.unattended_mode),
+      role_id: String(raw.role_id || 'implementer'),
+      model_id: raw.model_id ? String(raw.model_id) : null,
+      engine_id: raw.engine_id ? String(raw.engine_id) : null,
+      behavior_profile_id: raw.behavior_profile_id ? String(raw.behavior_profile_id) : null,
+      effort: String(raw.effort || '').trim().toLowerCase(),
+      explicitly_saved: Boolean(raw.explicitly_saved),
+      created_at: Number(raw.created_at || nowMs),
+      updated_at: Number(raw.updated_at || nowMs)
+    };
+    if (!rec.title) rec.title = deriveDraftTitle(rec);
+    return rec;
+  }
+
+  function loadNewDraftsFromStorage() {
+    try {
+      const raw = localStorage.getItem(NEW_DRAFTS_KEY);
+      if (!raw) {
+        state.newDrafts = [];
+        return state.newDrafts;
+      }
+      const parsed = JSON.parse(raw);
+      if (!Array.isArray(parsed)) {
+        state.newDrafts = [];
+        return state.newDrafts;
+      }
+      const seen = new Set();
+      const list = [];
+      for (const item of parsed) {
+        const norm = normalizeDraftRecord(item);
+        if (!norm || seen.has(norm.id)) continue;
+        seen.add(norm.id);
+        list.push(norm);
+      }
+      list.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+      state.newDrafts = list.slice(0, MAX_NEW_DRAFTS);
+    } catch (err) {
+      state.newDrafts = [];
+    }
+    return state.newDrafts;
+  }
+
+  function persistNewDraftsToStorage() {
+    const list = Array.isArray(state.newDrafts) ? state.newDrafts.slice() : [];
+    list.sort((a, b) => Number(b.updated_at || 0) - Number(a.updated_at || 0));
+    state.newDrafts = list.slice(0, MAX_NEW_DRAFTS);
+    try {
+      localStorage.setItem(NEW_DRAFTS_KEY, JSON.stringify(state.newDrafts));
+    } catch (err) {
+      // Ignore storage quota or private browsing errors.
+    }
+  }
+
+  function findNewDraft(draftId) {
+    if (!draftId || !Array.isArray(state.newDrafts)) return null;
+    return state.newDrafts.find((d) => d && d.id === draftId) || null;
+  }
+
+  function upsertNewDraft(draft) {
+    const norm = normalizeDraftRecord(draft);
+    if (!norm) return null;
+    norm.title = deriveDraftTitle(norm);
+    norm.updated_at = Date.now();
+    if (!Array.isArray(state.newDrafts)) state.newDrafts = [];
+    const idx = state.newDrafts.findIndex((d) => d && d.id === norm.id);
+    if (idx >= 0) {
+      norm.created_at = state.newDrafts[idx].created_at || norm.created_at;
+      state.newDrafts[idx] = norm;
+    } else {
+      state.newDrafts.unshift(norm);
+    }
+    persistNewDraftsToStorage();
+    return norm;
+  }
+
+  function deleteNewDraft(draftId) {
+    if (!draftId || !Array.isArray(state.newDrafts)) return false;
+    const before = state.newDrafts.length;
+    state.newDrafts = state.newDrafts.filter((d) => d && d.id !== draftId);
+    if (state.newDrafts.length !== before) {
+      persistNewDraftsToStorage();
+      return true;
+    }
+    return false;
+  }
+
+  function syncActiveComposerToState() {
+    const inp = el('chat-in');
+    const text = inp ? String(inp.value || '') : '';
+    const atts = cloneAttachments(state.attachments);
+
+    if (state.currentSessionId && !state.draft) {
+      setSessionComposerInput(state.currentSessionId, { text, attachments: atts });
+      return;
+    }
+
+    if (!state.currentSessionId && state.draft) {
+      state.draft.text = text;
+      state.draft.attachments = atts;
+      state.draft.mode = state.draftMode || state.draft.mode || 'act';
+      state.draft.unattended_mode = Boolean(state.draftUnattended);
+      state.draft.updated_at = Date.now();
+      if (hasDraftContent(state.draft) || state.draft.explicitly_saved) {
+        state.draft.title = deriveDraftTitle(state.draft);
+        upsertNewDraft(state.draft);
+      } else {
+        state.draft.title = state.draft.primary_project_id
+          ? (projectByID(state.draft.primary_project_id)?.display_name || 'New session')
+          : 'General';
+        deleteNewDraft(state.draft.id);
+      }
+      if (typeof AceLab.renderSessionLists === 'function') {
+        AceLab.renderSessionLists();
+      }
+      if (typeof AceLab.updateDraftStatusUI === 'function') {
+        AceLab.updateDraftStatusUI();
+      }
+    }
+  }
+
+  function restoreComposerFromActiveTarget() {
+    const inp = el('chat-in');
+    if (state.currentSessionId && !state.draft) {
+      const saved = getSessionComposerInput(state.currentSessionId);
+      if (inp) inp.value = saved.text || '';
+      state.attachments = cloneAttachments(saved.attachments);
+    } else if (!state.currentSessionId && state.draft) {
+      if (inp) inp.value = String(state.draft.text || '');
+      state.attachments = cloneAttachments(state.draft.attachments);
+      state.draftMode = state.draft.mode || 'act';
+      state.draftUnattended = Boolean(state.draft.unattended_mode);
+    } else {
+      if (inp) inp.value = '';
+      state.attachments = [];
+    }
+    if (typeof AceLab.resizeTextarea === 'function') {
+      AceLab.resizeTextarea();
+    }
+    if (typeof AceLab.renderAttachmentStrip === 'function') {
+      AceLab.renderAttachmentStrip();
+    }
+    if (typeof AceLab.renderComposerActions === 'function') {
+      AceLab.renderComposerActions();
+    }
   }
 
   function lowestQuota() {
@@ -641,6 +1050,8 @@
     VALID_TONES,
     MRU_STORAGE_KEY,
     HIDE_FLOW_SESSIONS_KEY,
+    SESSION_INPUTS_KEY,
+    NEW_DRAFTS_KEY,
     PROBE_COUNTDOWN_MS,
     MAX_WS_BACKOFF_MS,
     state,
@@ -681,10 +1092,30 @@
     activeUnattended,
     activeModelID,
     activeEngineID,
+    activeEffort,
+    formatEffortLabel,
+    resolveEffortForModel,
+    findModelChoice,
     activeHeaderProject,
     normalizeInspector,
     engineSupportsSteer,
+    normalizeAvailableModel,
     availableModelChoices,
+    cloneAttachments,
+    loadSessionInputsFromStorage,
+    persistSessionInputsToStorage,
+    getSessionComposerInput,
+    setSessionComposerInput,
+    clearSessionComposerInput,
+    hasDraftContent,
+    deriveDraftTitle,
+    loadNewDraftsFromStorage,
+    persistNewDraftsToStorage,
+    findNewDraft,
+    upsertNewDraft,
+    deleteNewDraft,
+    syncActiveComposerToState,
+    restoreComposerFromActiveTarget,
     lowestQuota,
     isPhoneViewport,
     formatElapsed,

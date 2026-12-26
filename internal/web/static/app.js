@@ -337,6 +337,7 @@
     });
     wireStatic('chat-in', 'input', () => {
       AceLab.resizeTextarea();
+      AceLab.syncActiveComposerToState();
       AceLab.renderComposerActions();
     });
     wireStatic('chat-in', 'paste', (evt) => {
@@ -392,9 +393,20 @@
       window.visualViewport.addEventListener('scroll', AceLab.updateOSKState);
     }
     window.addEventListener('resize', AceLab.updateOSKState);
+    window.addEventListener('beforeunload', () => {
+      if (typeof AceLab.syncActiveComposerToState === 'function') {
+        AceLab.syncActiveComposerToState();
+      }
+    });
   }
 
   async function init() {
+    if (typeof AceLab.loadSessionInputsFromStorage === 'function') {
+      AceLab.loadSessionInputsFromStorage();
+    }
+    if (typeof AceLab.loadNewDraftsFromStorage === 'function') {
+      AceLab.loadNewDraftsFromStorage();
+    }
     if (typeof AceLab.hydrateStaticIcons === 'function') {
       AceLab.hydrateStaticIcons();
     }

@@ -615,15 +615,26 @@ const sessionOrigin = {
   id: 's-origin', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
   accent_token: 'aqua', title: 'Flow Origin Chat', mode: 'act', unattended_mode: false,
   source: 'web', active_flow_run_id: 'f-1', flow_node_id: null,
-  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 2, updated_at: 950
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high', attention_state: 'idle', turn_count: 2, updated_at: 950
 };
 
 const sessionFlowWorker = {
   id: 's-flow-worker', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
   accent_token: 'aqua', title: 'Flow Worker Node n1', mode: 'act', unattended_mode: false,
   source: 'flow', active_flow_run_id: 'f-1', flow_node_id: 'n1',
-  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 1, updated_at: 980
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high', attention_state: 'running', turn_count: 1, updated_at: 980
 };
+
+const fixtureAvailableModels = [
+  {
+    model_id: 'model-a', display_name: 'Model A', engine_id: 'eng-1', behavior_profile_id: 'prof-a',
+    efforts: ['low', 'medium', 'high', 'xhigh'], default_effort: 'high', supports_mid_turn_steer: true, vision: true
+  },
+  {
+    model_id: 'model-b', display_name: 'Model B', engine_id: 'eng-2', behavior_profile_id: 'prof-a',
+    efforts: [], default_effort: '', supports_mid_turn_steer: false, vision: false
+  }
+];
 
 const fixtureBootstrap = {
   projects: [
@@ -634,12 +645,13 @@ const fixtureBootstrap = {
   workers_summary: { warm: 1, max_warm: 3, running: 1 },
   quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
   offload_leases: [],
+  available_models: fixtureAvailableModels,
   sessions: {
     needs_attention: [{
       id: 's-ho', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
       accent_token: 'aqua', title: '<script>alert(1)</script>', mode: 'act', unattended_mode: false,
       source: 'web', active_flow_run_id: null, flow_node_id: null,
-      role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'handoff', turn_count: 1, updated_at: 1000
+      role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high', attention_state: 'handoff', turn_count: 1, updated_at: 1000
     }],
     active_now: [sessionFlowWorker],
     recent: [
@@ -647,7 +659,7 @@ const fixtureBootstrap = {
         id: 's-gn', primary_project_id: null, linked_project_ids: [], monogram: 'GN', display_name: 'General',
         accent_token: 'neutral', title: 'Scratch notes', mode: 'act', unattended_mode: false,
         source: 'web', active_flow_run_id: null, flow_node_id: null,
-        role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 1, updated_at: 900
+        role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high', attention_state: 'idle', turn_count: 1, updated_at: 900
       },
       sessionOrigin
     ]
@@ -779,7 +791,8 @@ const ctx = {
           }
         },
         profiles: { 'prof-a': { EditStrategy: { Mode: 'fuzzy_4stage', MaxSingleEditLines: 80 }, ContextPolicy: { HandoffThresholdPct: 70, PruneAfterTurns: 5 } } },
-        audits: {}
+        audits: {},
+        available_models: fixtureAvailableModels
       }
     });
     if (url.startsWith('/api/v1/sessions/s-ho?')) return makeResp(200, {
@@ -819,6 +832,25 @@ const ctx = {
       deletedSessionIds.add('s-gn');
       return makeResp(200, { deleted: true });
     }
+    if (url.startsWith('/api/v1/sessions/') && url.endsWith('/model') && method === 'PATCH') {
+      const sid = url.split('/')[4];
+      const parsed = JSON.parse(body || '{}');
+      const allS = [...fixtureBootstrap.sessions.needs_attention, ...fixtureBootstrap.sessions.active_now, ...fixtureBootstrap.sessions.recent];
+      const sess = allS.find(s => s.id === sid) || fixtureBootstrap.sessions.needs_attention[0];
+      const kvPreserved = (!parsed.model_id || parsed.model_id === sess.model_id) && (!parsed.engine_id || parsed.engine_id === sess.engine_id);
+      if (parsed.model_id) sess.model_id = parsed.model_id;
+      if (parsed.engine_id) sess.engine_id = parsed.engine_id;
+      if (parsed.behavior_profile_id) sess.behavior_profile_id = parsed.behavior_profile_id;
+      if (parsed.effort !== undefined) sess.effort = parsed.effort;
+      return makeResp(200, {
+        session_id: sess.id,
+        model_id: sess.model_id,
+        engine_id: sess.engine_id,
+        behavior_profile_id: sess.behavior_profile_id || 'prof-a',
+        effort: sess.effort || '',
+        kv_preserved: kvPreserved
+      });
+    }
     if (url.startsWith('/api/v1/sessions/') && method === 'PATCH' && !url.includes('/model') && !url.includes('/project')) {
       const sid = url.split('/').pop();
       const parsed = JSON.parse(body || '{}');
@@ -832,6 +864,9 @@ const ctx = {
         sess.archived = parsed.attention_state === 'archived';
       }
       return makeResp(200, sess);
+    }
+    if (url === '/api/v1/sessions/s-origin/messages' && method === 'POST') {
+      return makeResp(202, { delivery: 'send', status: 'accepted', event_seq: 111 });
     }
     if (url === '/api/v1/sessions/s-ho/messages' && method === 'POST') {
       if (failNextMessagesPost) {
@@ -860,8 +895,12 @@ const ctx = {
         monogram: parsed.primary_project_id ? 'ALP' : 'GN', display_name: parsed.primary_project_id ? 'alpha' : 'General',
         accent_token: parsed.primary_project_id ? 'aqua' : 'neutral', title: parsed.title || 'Created',
         mode: parsed.mode || 'act', unattended_mode: Boolean(parsed.unattended_mode),
-        role_id: parsed.role_id || 'implementer', engine_id: parsed.role_id === 'reviewer' ? 'eng-2' : 'eng-1',
-        model_id: parsed.role_id === 'reviewer' ? 'model-b' : 'model-a', attention_state: 'idle', turn_count: 1, updated_at: 2000
+        role_id: parsed.role_id || 'implementer',
+        engine_id: parsed.engine_id || (parsed.role_id === 'reviewer' ? 'eng-2' : 'eng-1'),
+        model_id: parsed.model_id || (parsed.role_id === 'reviewer' ? 'model-b' : 'model-a'),
+        behavior_profile_id: parsed.behavior_profile_id || 'prof-a',
+        effort: parsed.effort || '',
+        attention_state: 'idle', turn_count: 1, updated_at: 2000
       };
       fixtureBootstrap.sessions.recent.push(created);
       return makeResp(201, created);
@@ -1143,25 +1182,29 @@ async function flush(ticks = 12) {
   assert(getEl('hdr-proj-btn').innerHTML.includes('data-tone="neutral"'), 'General draft uses neutral monogram');
   assert(!getEl('phone-meta-strip').classList.contains('show'), 'default draft hides phone-meta-strip');
 
-  // Choose reviewer binding (idx=1 since sorted keys: implementer, reviewer).
+  // Choose second catalog model (Model B / model-b, idx=1) and verify clean model dropdown (zero role suffixes).
   clickAction({ action: 'open-models' });
   await flush(6);
+  const modelMenuHTML = getEl('popover-host').innerHTML;
+  assert(modelMenuHTML.includes('Model A') && modelMenuHTML.includes('Model B'), 'model dropdown lists clean display names');
+  assert(!modelMenuHTML.includes('(implementer)') && !modelMenuHTML.includes('(reviewer)') && !modelMenuHTML.includes('(architect)') && !modelMenuHTML.includes('(fast)'), 'model dropdown must not contain role suffixes');
   clickAction({ action: 'apply-model', idx: '1' });
   await flush(4);
   assert(getEl('phone-meta-strip').classList.contains('show'), 'non-default draft model reveals phone-meta-strip');
-  assert(getEl('phone-meta-chip').innerHTML.includes('model-b'), 'phone-meta-chip displays chosen model-b');
+  assert(getEl('phone-meta-chip').innerHTML.includes('Model B'), 'phone-meta-chip displays chosen Model B');
+  assert.strictEqual(getEl('effort-btn').hidden, true, 'effort-btn hidden when effortless model-b is selected');
 
-  // Materialize draft with non-default model and verify POST sends role_id, model_id, engine_id, behavior_profile_id.
-  getEl('chat-in').value = 'Hello reviewer';
+  // Materialize draft with non-default model and verify POST sends model_id, engine_id, behavior_profile_id, effort.
+  getEl('chat-in').value = 'Hello model b';
   clickAction({ action: 'send-msg', delivery: 'send' });
   await flush(12);
   const firstCreate = calls.find(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions');
   assert(firstCreate, 'draft materialized on first send');
   const firstCreateBody = JSON.parse(firstCreate.body);
-  assert.strictEqual(firstCreateBody.role_id, 'reviewer', 'POST /api/v1/sessions sends chosen role_id');
   assert.strictEqual(firstCreateBody.model_id, 'model-b', 'POST /api/v1/sessions sends chosen model_id');
   assert.strictEqual(firstCreateBody.engine_id, 'eng-2', 'POST /api/v1/sessions sends chosen engine_id');
   assert.strictEqual(firstCreateBody.behavior_profile_id, 'prof-a', 'POST /api/v1/sessions sends chosen behavior_profile_id');
+  assert.strictEqual(firstCreateBody.effort, '', 'POST /api/v1/sessions sends empty effort for effortless model');
 
   // Starting a fresh draft falls back to immutable defaultRoleModel (model-a), hiding phone-meta-strip.
   clickAction({ action: 'start-draft', projectId: '' });
@@ -1586,6 +1629,186 @@ async function flush(ticks = 12) {
   const pAnswer = tlAfterDone.indexOf('Turn 5 final answer');
   assert(pPrompt >= 0 && pSteer > pPrompt && pAnswer > pSteer, 'after assistant_message, user_steer renders in #timeline-host in chronological seq order');
 
+  // ===== Wave 3 Feature 1 & 2: Clean Model Picker + Chat Effort Selector =====
+  assert.strictEqual(getEl('effort-btn').hidden, false, 'effort-btn visible for effort-capable model-a on s-ho');
+  assert.strictEqual(getEl('effort-btn-label').textContent, 'High', 'effort-btn-label displays formatted High effort');
+  clickAction({ action: 'open-effort-menu' });
+  const effortPopHTML = getEl('popover-host').innerHTML;
+  assert(!getEl('popover-host').hidden, 'effort popover opened');
+  assert(effortPopHTML.includes('Low') && effortPopHTML.includes('Medium') && effortPopHTML.includes('High') && effortPopHTML.includes('XHigh'), 'effort popover lists all supported efforts');
+  clickAction({ action: 'select-effort', effort: 'xhigh' });
+  await flush(10);
+  const effortPatch = calls.find(c => c.kind === 'fetch' && c.method === 'PATCH' && c.url === '/api/v1/sessions/s-ho/model' && c.body && JSON.parse(c.body).effort === 'xhigh');
+  assert(effortPatch, 'select-effort sends PATCH /api/v1/sessions/s-ho/model with effort=xhigh');
+  assert.strictEqual(ctx.window.AceLab.state.currentSession.effort, 'xhigh', 'session effort updated to xhigh');
+  assert.strictEqual(getEl('effort-btn-label').textContent, 'XHigh', 'effort-btn-label updated to XHigh');
+
+  // Phone compose popover includes Effort section when active model supports efforts.
+  ctx.window.AceLab.openPhoneComposePopover(getEl('phone-compose-menu-btn'));
+  assert(getEl('popover-host').innerHTML.includes('EFFORT') && getEl('popover-host').innerHTML.includes('data-effort="xhigh"'), 'phone compose popover renders 1-tap Effort buttons');
+  ctx.window.AceLab.closePopover(false);
+
+  // Switching s-ho to effortless model-b hides effort-btn; switching back to model-a restores it.
+  clickAction({ action: 'select-model', idx: '1' });
+  await flush(10);
+  assert.strictEqual(getEl('effort-btn').hidden, true, 'effort-btn hidden after switching s-ho to effortless model-b');
+  clickAction({ action: 'select-model', idx: '0' });
+  await flush(10);
+  assert.strictEqual(getEl('effort-btn').hidden, false, 'effort-btn visible again after switching s-ho back to model-a');
+
+  // Verify legacy fallback availableModelChoices deduplicates by (engine, model) and skips reviewer when other roles exist.
+  const savedAvail = ctx.window.AceLab.state.availableModels;
+  ctx.window.AceLab.state.availableModels = [];
+  const fallbackChoices = ctx.window.AceLab.availableModelChoices();
+  assert.strictEqual(fallbackChoices.length, 1, 'fallback skips reviewer when implementer exists');
+  assert.strictEqual(fallbackChoices[0].model_id, 'model-a', 'fallback keeps implementer model-a');
+  ctx.window.AceLab.state.availableModels = savedAvail;
+
+  // ===== Wave 3 Feature 3: Interleaved Thinking & Tool Trace (Live + Persisted + Legacy) =====
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 6, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'turn_start', phase: 'starting', update_seq: 1, ts_ms: 2200000 }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 6, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'thought_delta', phase: 'thinking', update_seq: 2, step_id: 'th-1', text: 'plan step', step_thinking_ms: 400, ts_ms: 2200400 }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 6, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'tool_upsert', phase: 'tool', update_seq: 3, tool: { id: 'tool-1', kind: 'read', name: 'ace_read', locations: [{ path: 'alpha.go', line: 1 }], status: 'completed', duration_ms: 100 } }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 6, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'thought_delta', phase: 'thinking', update_seq: 4, step_id: 'th-2', text: 'analyze step', step_thinking_ms: 600, ts_ms: 2201000 }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 6, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'tool_upsert', phase: 'tool', update_seq: 5, tool: { id: 'tool-2', kind: 'edit', name: 'ace_edit', diff_path: 'beta.go', status: 'completed', duration_ms: 120 } }) }) });
+  const liveTurn6 = ctx.window.AceLab.state.liveTurns['s-ho'];
+  assert.strictEqual(liveTurn6.steps.length, 4, 'live turn tracks 4 interleaved steps');
+  assert.strictEqual(liveTurn6.steps[0].expanded, false, 'preceding unpinned th-1 auto-collapsed after tool-1');
+  assert.strictEqual(liveTurn6.steps[2].expanded, false, 'preceding unpinned th-2 auto-collapsed after tool-2');
+  ctx.window.AceLab.patchLiveTurnNode();
+  const liveInterleavedHTML = getEl('live-turn-node').innerHTML;
+  assert(liveInterleavedHTML.includes('trace-steps-stack'), 'live interleaved trace wrapped in .trace-steps-stack');
+  const lTh1Pos = liveInterleavedHTML.indexOf('data-step-id="th-1"');
+  const lTool1Pos = liveInterleavedHTML.indexOf('alpha.go');
+  const lTh2Pos = liveInterleavedHTML.indexOf('data-step-id="th-2"');
+  const lTool2Pos = liveInterleavedHTML.indexOf('beta.go');
+  assert(lTh1Pos >= 0 && lTool1Pos > lTh1Pos && lTh2Pos > lTool1Pos && lTool2Pos > lTh2Pos, 'live DOM renders th-1 < tool-1 < th-2 < tool-2 in exact interleaved order');
+  assert.strictEqual((liveInterleavedHTML.match(/think-row/g) || []).length, 2, 'live DOM renders two separate .think-row blocks');
+
+  // Pin th-1 open via toggle-thinking and verify subsequent text_delta preserves user-pinned disclosure!
+  clickAction({ action: 'toggle-thinking', thinkKey: liveTurn6.id + '-th-1', stepId: 'th-1', live: '1' });
+  assert.strictEqual(liveTurn6.steps[0].expanded, true, 'user toggle opens th-1');
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 6, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'text_delta', phase: 'streaming', update_seq: 6, text: 'Interleaved live text', ts_ms: 2201500 }) }) });
+  ctx.window.AceLab.patchLiveTurnNode();
+  assert(getEl('live-turn-node').innerHTML.includes('plan step'), 'user-pinned th-1 stays open across streaming text_delta');
+
+  // Persisted assistant_message with interleaved steps matches live DOM order 1:1.
+  wsLive.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 107, session_id: 's-ho', turn_seq: 6, layer: 1, kind: 'assistant_message',
+    summary: 'Interleaved persisted answer',
+    payload: JSON.stringify({
+      v: 1, turn_seq: 6, update_seq: 6, phase: 'done',
+      reasoning: 'plan step\n\nanalyze step', thinking_ms: 1000, duration_ms: 1800,
+      tool_calls: [
+        { id: 'tool-1', kind: 'read', name: 'ace_read', locations: [{ path: 'alpha.go', line: 1 }], status: 'completed', duration_ms: 100 },
+        { id: 'tool-2', kind: 'edit', name: 'ace_edit', diff_path: 'beta.go', status: 'completed', duration_ms: 120 }
+      ],
+      steps: [
+        { kind: 'thinking', id: 'th-1', text: 'plan step', thinking_ms: 400 },
+        { kind: 'tool', id: 'tool-1' },
+        { kind: 'thinking', id: 'th-2', text: 'analyze step', thinking_ms: 600 },
+        { kind: 'tool', id: 'tool-2' }
+      ]
+    }),
+    created_at: 2210
+  }) });
+  await flush(8);
+  const tlInterleaved = getEl('timeline-host').innerHTML;
+  const pTh1Pos = tlInterleaved.indexOf('data-think-key="ev-107-th-1"');
+  const pTool1Pos = tlInterleaved.indexOf('alpha.go', pTh1Pos);
+  const pTh2Pos = tlInterleaved.indexOf('data-think-key="ev-107-th-2"');
+  const pTool2Pos = tlInterleaved.indexOf('beta.go', pTh2Pos);
+  assert(pTh1Pos >= 0 && pTool1Pos > pTh1Pos && pTh2Pos > pTool1Pos && pTool2Pos > pTh2Pos, 'persisted DOM renders th-1 < tool-1 < th-2 < tool-2 in exact interleaved order');
+  clickAction({ action: 'toggle-thinking', thinkKey: 'ev-107-th-1', stepId: 'th-1', live: '0' });
+  assert(getEl('timeline-host').innerHTML.includes('plan step'), 'toggling persisted ev-107-th-1 reveals plan step');
+  assert(!getEl('timeline-host').innerHTML.includes('analyze step'), 'ev-107-th-2 remains collapsed until toggled');
+
+  // Legacy TurnTrace without steps still renders cleanly via fallback synthesis.
+  const legacyParsed = ctx.window.AceLab.parseTurnTrace(JSON.stringify({
+    v: 1, reasoning: 'legacy thought', thinking_ms: 500,
+    tool_calls: [{ id: 'lt-1', kind: 'execute', name: 'ace_exec', title: 'legacy cmd', status: 'completed' }]
+  }));
+  assert(legacyParsed && legacyParsed.steps.length === 2 && legacyParsed.steps[0].kind === 'thinking' && legacyParsed.steps[1].kind === 'tool', 'legacy TurnTrace synthesizes fallback steps');
+
+  // ===== Wave 3 Feature 4: Per-Session In-Progress Prompt Buffer =====
+  getEl('chat-in').value = 'unsent A';
+  getEl('chat-in').dispatch('input', {});
+  await ctx.window.AceLab.selectSession('s-origin');
+  await flush(8);
+  assert.strictEqual(getEl('chat-in').value, '', 'switching to s-origin clears composer for empty buffer');
+  getEl('chat-in').value = 'unsent B';
+  getEl('chat-in').dispatch('input', {});
+  await ctx.window.AceLab.selectSession('s-ho');
+  await flush(8);
+  assert.strictEqual(getEl('chat-in').value, 'unsent A', 'switching back to s-ho restores unsent A');
+  const storedSessionInputs = JSON.parse(storageMap.get('ace_lab_session_inputs_v1') || '{}');
+  assert.strictEqual(storedSessionInputs['s-ho'].text, 'unsent A', 'localStorage persists s-ho unsent prompt');
+  assert.strictEqual(storedSessionInputs['s-origin'].text, 'unsent B', 'localStorage persists s-origin unsent prompt');
+
+  // Sending on s-origin clears s-origin buffer from state & localStorage while keeping s-ho intact.
+  await ctx.window.AceLab.selectSession('s-origin');
+  await flush(8);
+  assert.strictEqual(getEl('chat-in').value, 'unsent B', 'switching back to s-origin restores unsent B');
+  clickAction({ action: 'send-msg', delivery: 'send' });
+  await flush(10);
+  const storedInputsAfterSend = JSON.parse(storageMap.get('ace_lab_session_inputs_v1') || '{}');
+  assert(!storedInputsAfterSend['s-origin'], 'sending clears s-origin prompt buffer');
+  assert.strictEqual(storedInputsAfterSend['s-ho'].text, 'unsent A', 'sending on s-origin preserves s-ho prompt buffer');
+
+  // ===== Wave 3 Feature 5: Multi-Draft New-Session Initial Prompt Feature =====
+  const postsBeforeNewDraft = calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions').length;
+  clickAction({ action: 'start-draft', projectId: 'proj-a' });
+  assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions').length, postsBeforeNewDraft, '+ New draft triggers 0 HTTP POSTs');
+  assert(getEl('timeline-host').innerHTML.includes('draft-composer-bar'), 'draft view renders .draft-composer-bar');
+  clickAction({ action: 'select-effort', effort: 'xhigh' });
+  assert.strictEqual(ctx.window.AceLab.state.draft.effort, 'xhigh', 'draft effort updated to xhigh');
+  getEl('chat-in').value = 'initial draft prompt';
+  getEl('chat-in').dispatch('input', {});
+  const savedDraftId = ctx.window.AceLab.state.draft.id;
+
+  // Switch back to s-ho: draft auto-saved in DRAFTS section & localStorage; s-ho buffer restored!
+  await ctx.window.AceLab.selectSession('s-ho');
+  await flush(8);
+  assert.strictEqual(getEl('chat-in').value, 'unsent A', 's-ho unsent prompt restored after leaving draft');
+  const sbWithDraft = getEl('sidebar-sections').innerHTML;
+  assert(sbWithDraft.includes('<span>DRAFTS</span>') && sbWithDraft.includes('draft-session-item') && sbWithDraft.includes('initial draft prompt'), 'sidebar renders DRAFTS section with saved draft');
+  const storedDrafts = JSON.parse(storageMap.get('ace_lab_new_drafts_v1') || '[]');
+  assert(storedDrafts.some(d => d.id === savedDraftId && d.text === 'initial draft prompt' && d.effort === 'xhigh'), 'localStorage persists saved new-session draft with text and effort');
+
+  // Verify + New menu and Ctrl+K palette list the saved draft.
+  ctx.window.AceLab.openNewDropdown(getEl('new-session-btn'));
+  assert(getEl('popover-host').innerHTML.includes('SAVED DRAFTS (1)') && getEl('popover-host').innerHTML.includes('initial draft prompt'), '+ New menu lists saved draft');
+  ctx.window.AceLab.closePopover(false);
+  keydownHandlers.forEach(fn => fn({ ctrlKey: true, key: 'k', preventDefault() {} }));
+  await flush(6);
+  assert(getEl('modal-box').innerHTML.includes('Draft: initial draft prompt'), 'Ctrl+K palette lists saved draft');
+  clickAction({ action: 'close-modal' });
+
+  // Resume saved draft -> restores prompt, model, and effort!
+  clickAction({ action: 'resume-draft', draftId: savedDraftId });
+  await flush(4);
+  assert.strictEqual(ctx.window.AceLab.state.currentSessionId, null, 'resuming draft clears currentSessionId');
+  assert.strictEqual(getEl('chat-in').value, 'initial draft prompt', 'resuming draft restores prompt text');
+  assert.strictEqual(ctx.window.AceLab.state.draft.effort, 'xhigh', 'resuming draft restores effort');
+  assert.strictEqual(getEl('effort-btn-label').textContent, 'XHigh', 'resuming draft restores effort-btn-label');
+
+  // Send resumed draft -> POST /api/v1/sessions sends effort=xhigh and removes draft from DRAFTS!
+  clickAction({ action: 'send-msg', delivery: 'send' });
+  await flush(12);
+  const allCreates = calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions');
+  const draftCreateBody = JSON.parse(allCreates[allCreates.length - 1].body);
+  assert.strictEqual(draftCreateBody.initial_message, 'initial draft prompt', 'sending resumed draft posts initial_message');
+  assert.strictEqual(draftCreateBody.effort, 'xhigh', 'sending resumed draft posts effort=xhigh');
+  assert.strictEqual(ctx.window.AceLab.state.newDrafts.length, 0, 'sent draft removed from state.newDrafts');
+  assert(!getEl('sidebar-sections').innerHTML.includes('<span>DRAFTS</span>'), 'DRAFTS section removed after sending last draft');
+
+  // Explicit Save Draft + Discard Draft flow.
+  clickAction({ action: 'start-draft', projectId: '' });
+  const blankDraftId = ctx.window.AceLab.state.draft.id;
+  clickAction({ action: 'save-draft' });
+  assert.strictEqual(ctx.window.AceLab.state.newDrafts.length, 1, 'save-draft explicitly persists blank draft');
+  clickAction({ action: 'discard-draft', draftId: blankDraftId });
+  assert.strictEqual(ctx.window.AceLab.state.newDrafts.length, 0, 'discard-draft removes saved draft');
+
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
@@ -1679,9 +1902,9 @@ const getEl = (id) => {
 const liveSlots = {
   meta: makeEl('slot-meta'),
   starting: makeEl('slot-starting'),
-  thinking: makeEl('slot-thinking'),
-  tools: makeEl('slot-tools'),
-  prose: makeEl('slot-prose')
+  trace: makeEl('slot-trace'),
+  prose: makeEl('slot-prose'),
+  post: makeEl('slot-post')
 };
 const liveNode = getEl('live-turn-node');
 let liveSlotsMounted = false;
@@ -1690,7 +1913,7 @@ Object.defineProperty(liveNode, 'innerHTML', {
   get() { return origLiveDesc.get.call(liveNode); },
   set(v) {
     origLiveDesc.set.call(liveNode, v);
-    liveSlotsMounted = String(v).includes('data-live-slot="tools"');
+    liveSlotsMounted = String(v).includes('data-live-slot="trace"');
   }
 });
 liveNode.querySelector = (sel) => {
@@ -2018,17 +2241,17 @@ async function flush(ticks = 12) {
   assert(!AceLab.state.collapsedFailedTools.has('ev-11-fail1'), 'failed tool key removed on second click');
   assert(getEl('timeline-host').innerHTML.includes('FAIL output'), 'failed tool re-opened cleanly');
 
-  // 7. Streaming stability: patchLiveTurnNode updates prose slot independently without replacing tools slot DOM.
+  // 7. Streaming stability: patchLiveTurnNode updates prose slot independently without replacing trace slot DOM.
   AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
   AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 2, tool: { id: 'lt1', kind: 'execute', name: 'ace_exec', title: 'go test', status: 'failed', output_preview: 'live fail' } }) });
   AceLab.patchLiveTurnNode();
-  const toolsWritesAfterTool = liveSlots.tools._htmlWrites;
+  const traceWritesAfterTool = liveSlots.trace._htmlWrites;
   const proseWritesBeforeText = liveSlots.prose._htmlWrites;
   AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 3, text: 'Hello ' }) });
   AceLab.patchLiveTurnNode();
   AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 4, text: 'world' }) });
   AceLab.patchLiveTurnNode();
-  assert.strictEqual(liveSlots.tools._htmlWrites, toolsWritesAfterTool, 'streaming text_delta must NEVER overwrite tools slot DOM');
+  assert.strictEqual(liveSlots.trace._htmlWrites, traceWritesAfterTool, 'streaming text_delta must NEVER overwrite trace slot DOM');
   assert(liveSlots.prose._htmlWrites > proseWritesBeforeText, 'streaming text_delta updates prose slot independently');
   assert(liveSlots.prose.innerHTML.includes('Hello world'), 'prose slot contains streamed markdown');
 
@@ -2036,7 +2259,7 @@ async function flush(ticks = 12) {
   const timelineWritesBeforeLiveToggle = getEl('timeline-host')._htmlWrites;
   clickAction({ action: 'toggle-tool', tid: 'live-s-1-3-lt1', failed: '1', live: '1' });
   assert.strictEqual(getEl('timeline-host')._htmlWrites, timelineWritesBeforeLiveToggle, 'toggling live tool does not re-render timeline-host');
-  assert(!liveSlots.tools.innerHTML.includes('live fail'), 'live failed tool collapsed in tools slot');
+  assert(!liveSlots.trace.innerHTML.includes('live fail'), 'live failed tool collapsed in trace slot');
 
   // 8. WS reconnect active-turn hydration (first open does not refetch; reconnect open refetches bootstrap & session after_seq).
   const ws0 = wsInstances[0];
