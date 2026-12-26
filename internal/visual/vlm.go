@@ -9,7 +9,42 @@ import (
 	"image/png"
 	"math"
 	"sort"
+	"strings"
 )
+
+func appendUniqueVLMFindings(dst []string, seen map[string]bool, items []string) []string {
+	for _, raw := range items {
+		s := strings.TrimSpace(raw)
+		if s == "" || seen[s] {
+			continue
+		}
+		seen[s] = true
+		dst = append(dst, s)
+	}
+	return dst
+}
+
+func filterResolvedVLMFindings(allDiscovered, unresolved []string) []string {
+	if len(allDiscovered) == 0 {
+		return nil
+	}
+	if len(unresolved) == 0 {
+		return append([]string(nil), allDiscovered...)
+	}
+	unresSet := make(map[string]bool, len(unresolved))
+	for _, raw := range unresolved {
+		if s := strings.TrimSpace(raw); s != "" {
+			unresSet[s] = true
+		}
+	}
+	var resolved []string
+	for _, f := range allDiscovered {
+		if !unresSet[f] {
+			resolved = append(resolved, f)
+		}
+	}
+	return resolved
+}
 
 func (e *Evaluator) runStageB3Loop(
 	ctx context.Context,
@@ -36,6 +71,8 @@ func (e *Evaluator) runStageB3Loop(
 	curCaptures := ev.Captures
 	curImages := decodedAfter
 	autoReturnRounds := 0
+	var allDiscovered []string
+	discoveredSeen := make(map[string]bool)
 	for round := 0; ; round++ {
 		selected, selIdx, serr := SelectAndDownscaleVLMImages(curCaptures, curImages, maxImages, maxDim)
 		if serr != nil {
@@ -53,7 +90,7 @@ func (e *Evaluator) runStageB3Loop(
 		if findings == nil {
 			findings = []string{}
 		}
-		ev.VLMSelfInspection = &VLMInspectionResult{
+		res := &VLMInspectionResult{
 			Verdict:         vlmResp.Verdict,
 			InspectedByRole: "reviewer",
 			ImagesSent:      len(selected),
@@ -62,9 +99,18 @@ func (e *Evaluator) runStageB3Loop(
 			Findings:        findings,
 		}
 		if vlmResp.Verdict == VerdictPass {
+			res.Findings = nil
+			if len(allDiscovered) > 0 {
+				res.ResolvedFindings = append([]string(nil), allDiscovered...)
+			}
+			ev.VLMSelfInspection = res
 			ev.Status = StatusPassed
 			return ev, hashes, autoReturnRounds, false, nil
 		}
+
+		res.ResolvedFindings = filterResolvedVLMFindings(allDiscovered, findings)
+		allDiscovered = appendUniqueVLMFindings(allDiscovered, discoveredSeen, findings)
+		ev.VLMSelfInspection = res
 
 		// VLM failed: auto-return up to 2 rounds before blocking.
 		if round >= 2 || inp.AutoReturnFn == nil {
@@ -106,10 +152,11 @@ func (e *Evaluator) runStageB3Loop(
 				nextEV.Status = StatusFailed
 				nextEV.ShouldStrike = true
 				nextEV.VLMSelfInspection = &VLMInspectionResult{
-					Verdict:         VerdictFail,
-					InspectedByRole: "reviewer",
-					Rounds:          autoReturnRounds,
-					Findings:        findings,
+					Verdict:          VerdictFail,
+					InspectedByRole:  "reviewer",
+					Rounds:           autoReturnRounds,
+					Findings:         findings,
+					ResolvedFindings: filterResolvedVLMFindings(allDiscovered, findings),
 				}
 				return nextEV, hashes, autoReturnRounds, false, nil
 			}

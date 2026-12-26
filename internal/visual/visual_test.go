@@ -661,3 +661,145 @@ func TestVisualCorruptedPNGDimensionMismatchMultiCheckAndVLM2RoundAutoReturn(t *
 		t.Fatalf("expected 0 Tier 1 notifications during VLM auto-return, got %d", tier1Count)
 	}
 }
+
+func TestVisualVLMResolvedFindingsPreservedAcrossAutoReturnRounds(t *testing.T) {
+	ctx := context.Background()
+	bs, store, clock := openVisualEnv(t)
+	eval := NewEvaluator(bs, store, clock)
+
+	spec := config.VisualCheckSpec{
+		Name:              "ui-vlm-resolved",
+		CaptureKind:       "playwright",
+		TriggerGlobs:      []string{"web/**"},
+		PresentationMode:  "before_after",
+		BaselinePolicy:    "base_sha_or_last_green",
+		MaxPixelDiffRatio: 0.02,
+		OnInfraError:      "block_no_strike",
+		VLMSelfInspect:    true,
+	}
+
+	baseColor := color.NRGBA{R: 30, G: 40, B: 50, A: 255}
+	beforePNG := makeSolidPNG(t, 100, 100, baseColor, 0)
+	afterPNG := makeSolidPNG(t, 100, 100, baseColor, 100) // 0.01 <= 0.02
+
+	readManifestFromCAS := func(t *testing.T, manifestSHA string) (EvidenceManifestV2, []byte) {
+		t.Helper()
+		if !blobs.IsBareSHA256Hex(manifestSHA) {
+			t.Fatalf("expected bare 64-hex ManifestSHA256, got %q", manifestSHA)
+		}
+		var relPath, compression string
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT storage_rel_path, compression FROM attachments WHERE sha256 = ?;`, manifestSHA,
+		).Scan(&relPath, &compression); err != nil {
+			t.Fatalf("query manifest attachment %s: %v", manifestSHA, err)
+		}
+		raw, err := bs.Get(relPath, compression)
+		if err != nil {
+			t.Fatalf("bs.Get manifest %s: %v", manifestSHA, err)
+		}
+		var decoded EvidenceManifestV2
+		if err := json.Unmarshal(raw, &decoded); err != nil {
+			t.Fatalf("unmarshal persisted EvidenceManifestV2: %v", err)
+		}
+		return decoded, raw
+	}
+
+	// Case 1: Round 0 fails with finding, Round 1 passes -> VerdictPass, len(Findings)==0, ResolvedFindings preserved in CAS.
+	passVLM := &countingVLM{responses: []VLMResponse{
+		{Verdict: VerdictFail, Findings: []string{"clipped header button on 412x915"}},
+		{Verdict: VerdictPass},
+	}}
+	var passReturnRounds []int
+	passRes, err := eval.RunChecks(ctx, "base-pass", "head-pass", "unit ok", []CheckInput{{
+		Spec:           spec,
+		ChangedFiles:   []string{"web/header.css"},
+		Captures:       []CaptureInput{{Viewport: "412x915", BeforeBytes: beforePNG, AfterBytes: afterPNG}},
+		ReviewerVision: true,
+		Inspector:      passVLM,
+		AutoReturnFn: func(_ context.Context, round int, _ []string) ([]CaptureInput, error) {
+			passReturnRounds = append(passReturnRounds, round)
+			return nil, nil
+		},
+	}})
+	if err != nil {
+		t.Fatalf("pass-after-fix RunChecks: %v", err)
+	}
+	if passRes.OverallStatus != StatusPassed || passRes.AutoReturnRounds != 1 || passVLM.calls.Load() != 2 || !slices.Equal(passReturnRounds, []int{1}) {
+		t.Fatalf("unexpected pass-after-fix result: status=%s autoRounds=%d calls=%d returnRounds=%v",
+			passRes.OverallStatus, passRes.AutoReturnRounds, passVLM.calls.Load(), passReturnRounds)
+	}
+
+	persistedPass, _ := readManifestFromCAS(t, passRes.ManifestSHA256)
+	if len(persistedPass.Checks) != 1 || persistedPass.Checks[0].VLMSelfInspection == nil {
+		t.Fatalf("expected 1 check with VLMSelfInspection in persisted CAS manifest, got %+v", persistedPass.Checks)
+	}
+	gotPassVLM := persistedPass.Checks[0].VLMSelfInspection
+	wantPassResolved := []string{"clipped header button on 412x915"}
+	if gotPassVLM.Verdict != VerdictPass {
+		t.Fatalf("persisted Verdict = %q, want %q", gotPassVLM.Verdict, VerdictPass)
+	}
+	if len(gotPassVLM.Findings) != 0 {
+		t.Fatalf("persisted Findings = %v, want len 0", gotPassVLM.Findings)
+	}
+	if !slices.Equal(gotPassVLM.ResolvedFindings, wantPassResolved) {
+		t.Fatalf("persisted ResolvedFindings = %v, want %v", gotPassVLM.ResolvedFindings, wantPassResolved)
+	}
+
+	// Case 2: Final round fails -> ResolvedFindings retains only earlier-round findings absent from final Findings (deduped, non-empty).
+	failVLM := &countingVLM{responses: []VLMResponse{
+		{Verdict: VerdictFail, Findings: []string{"clipped header button on 412x915", "", "  ", "low contrast footer badge", "clipped header button on 412x915"}},
+		{Verdict: VerdictFail, Findings: []string{"low contrast footer badge", "misaligned modal action row"}},
+		{Verdict: VerdictFail, Findings: []string{"misaligned modal action row"}},
+	}}
+	failRes, err := eval.RunChecks(ctx, "base-fail", "head-fail", "unit ok", []CheckInput{{
+		Spec:           spec,
+		ChangedFiles:   []string{"web/header.css"},
+		Captures:       []CaptureInput{{Viewport: "412x915", BeforeBytes: beforePNG, AfterBytes: afterPNG}},
+		ReviewerVision: true,
+		Inspector:      failVLM,
+		AutoReturnFn: func(_ context.Context, _ int, _ []string) ([]CaptureInput, error) {
+			return nil, nil
+		},
+	}})
+	if err != nil {
+		t.Fatalf("fail-with-partial-resolution RunChecks: %v", err)
+	}
+	if failRes.OverallStatus != StatusFailed || !failRes.Blocked || failRes.AutoReturnRounds != 2 || failVLM.calls.Load() != 3 {
+		t.Fatalf("unexpected fail result: status=%s blocked=%v autoRounds=%d calls=%d",
+			failRes.OverallStatus, failRes.Blocked, failRes.AutoReturnRounds, failVLM.calls.Load())
+	}
+	persistedFail, _ := readManifestFromCAS(t, failRes.ManifestSHA256)
+	gotFailVLM := persistedFail.Checks[0].VLMSelfInspection
+	wantFailFindings := []string{"misaligned modal action row"}
+	wantFailResolved := []string{"clipped header button on 412x915", "low contrast footer badge"}
+	if gotFailVLM.Verdict != VerdictFail {
+		t.Fatalf("persisted fail Verdict = %q, want %q", gotFailVLM.Verdict, VerdictFail)
+	}
+	if !slices.Equal(gotFailVLM.Findings, wantFailFindings) {
+		t.Fatalf("persisted fail Findings = %v, want %v", gotFailVLM.Findings, wantFailFindings)
+	}
+	if !slices.Equal(gotFailVLM.ResolvedFindings, wantFailResolved) {
+		t.Fatalf("persisted fail ResolvedFindings = %v, want %v", gotFailVLM.ResolvedFindings, wantFailResolved)
+	}
+
+	// Case 3: Immediate Round 0 pass -> Findings empty, ResolvedFindings omitted from JSON.
+	cleanVLM := &countingVLM{responses: []VLMResponse{{Verdict: VerdictPass}}}
+	cleanRes, err := eval.RunChecks(ctx, "base-clean", "head-clean", "unit ok", []CheckInput{{
+		Spec:           spec,
+		ChangedFiles:   []string{"web/header.css"},
+		Captures:       []CaptureInput{{Viewport: "412x915", BeforeBytes: beforePNG, AfterBytes: afterPNG}},
+		ReviewerVision: true,
+		Inspector:      cleanVLM,
+	}})
+	if err != nil {
+		t.Fatalf("clean-pass RunChecks: %v", err)
+	}
+	persistedClean, rawClean := readManifestFromCAS(t, cleanRes.ManifestSHA256)
+	gotCleanVLM := persistedClean.Checks[0].VLMSelfInspection
+	if gotCleanVLM.Verdict != VerdictPass || len(gotCleanVLM.Findings) != 0 || len(gotCleanVLM.ResolvedFindings) != 0 {
+		t.Fatalf("unexpected clean pass VLM result: %+v", gotCleanVLM)
+	}
+	if bytes.Contains(rawClean, []byte(`"resolved_findings"`)) {
+		t.Fatalf("expected resolved_findings omitted on clean round-0 pass, got JSON:\n%s", string(rawClean))
+	}
+}
