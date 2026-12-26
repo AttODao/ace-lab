@@ -1302,3 +1302,332 @@ func TestLintKnowledgeDirSkillLocalScripts(t *testing.T) {
 		}
 	})
 }
+
+func TestStructuredFactFormatParseAndValidation(t *testing.T) {
+	// Plain fact without metadata must produce the exact original string.
+	plain := "SQLite driver name must be sqlite."
+	gotPlain, err := knowledge.FormatStructuredFact(plain, knowledge.FactMetadata{})
+	if err != nil {
+		t.Fatalf("FormatStructuredFact plain err: %v", err)
+	}
+	if gotPlain != plain {
+		t.Fatalf("plain FormatStructuredFact = %q, want %q", gotPlain, plain)
+	}
+	parsedText, parsedMeta := knowledge.ParseStructuredFactLine(gotPlain)
+	if parsedText != plain || parsedMeta != (knowledge.FactMetadata{}) {
+		t.Fatalf("ParseStructuredFactLine(plain) = (%q, %+v), want (%q, empty)", parsedText, parsedMeta, plain)
+	}
+
+	// Deterministic formatting & lossless round-trip across full and partial metadata.
+	roundTripCases := []struct {
+		name  string
+		entry string
+		meta  knowledge.FactMetadata
+		want  string
+	}{
+		{
+			name:  "full_metadata",
+			entry: "Always enforce PRAGMA foreign_keys = ON.",
+			meta: knowledge.FactMetadata{
+				Cue:         "internal/db/**",
+				EvidenceRef: "a1b2c3d",
+				Kind:        "review_lesson",
+				Confidence:  "high",
+			},
+			want: "[cue: internal/db/**] [ev: a1b2c3d] [kind: review_lesson] [conf: high] Always enforce PRAGMA foreign_keys = ON.",
+		},
+		{
+			name:  "glob_char_class_cue",
+			entry: "Keep L0 imports pure.",
+			meta: knowledge.FactMetadata{
+				Cue:  "internal/[a-z]/*.go",
+				Kind: "invariant",
+			},
+			want: "[cue: internal/[a-z]/*.go] [kind: invariant] Keep L0 imports pure.",
+		},
+		{
+			name:  "non_path_cue_hypothesis_low",
+			entry: "Retrying flaky mirror resolves transient EOF.",
+			meta: knowledge.FactMetadata{
+				Cue:        "nix-build",
+				Kind:       "hypothesis",
+				Confidence: "low",
+			},
+			want: "[cue: nix-build] [kind: hypothesis] [conf: low] Retrying flaky mirror resolves transient EOF.",
+		},
+		{
+			name:  "ev_and_conf_only",
+			entry: "Pool reader enforces query_only = 1.",
+			meta: knowledge.FactMetadata{
+				EvidenceRef: "PR#42",
+				Confidence:  "medium",
+			},
+			want: "[ev: PR#42] [conf: medium] Pool reader enforces query_only = 1.",
+		},
+	}
+
+	for _, tc := range roundTripCases {
+		t.Run("roundtrip/"+tc.name, func(t *testing.T) {
+			formatted, ferr := knowledge.FormatStructuredFact(tc.entry, tc.meta)
+			if ferr != nil {
+				t.Fatalf("FormatStructuredFact failed: %v", ferr)
+			}
+			if formatted != tc.want {
+				t.Fatalf("FormatStructuredFact = %q, want %q", formatted, tc.want)
+			}
+			for _, form := range []string{
+				formatted,
+				"- " + formatted,
+				"- <!-- ace-fact:id=01ARZ3NDEKTSV4RRFFQ69G5FAV ts=1700000000 --> " + formatted,
+			} {
+				gotText, gotMeta := knowledge.ParseStructuredFactLine(form)
+				if gotText != tc.entry || gotMeta != tc.meta {
+					t.Fatalf("ParseStructuredFactLine(%q) = (%q, %+v), want (%q, %+v)", form, gotText, gotMeta, tc.entry, tc.meta)
+				}
+			}
+		})
+	}
+
+	// Non-tag bracket prefix in entry text must not be consumed as structured metadata.
+	noteText, noteMeta := knowledge.ParseStructuredFactLine("- [NOTE] Keep literal bracket prefix.")
+	if noteText != "[NOTE] Keep literal bracket prefix." || noteMeta != (knowledge.FactMetadata{}) {
+		t.Fatalf("ParseStructuredFactLine([NOTE]) = (%q, %+v)", noteText, noteMeta)
+	}
+
+	// Validation rejections: all must wrap ErrInvalidFactEntry.
+	badCases := []struct {
+		name  string
+		entry string
+		meta  knowledge.FactMetadata
+	}{
+		{"invalid_kind", "Valid entry.", knowledge.FactMetadata{Kind: "opinion"}},
+		{"invalid_kind_case", "Valid entry.", knowledge.FactMetadata{Kind: "Invariant"}},
+		{"invalid_confidence", "Valid entry.", knowledge.FactMetadata{Confidence: "certain"}},
+		{"cue_newline", "Valid entry.", knowledge.FactMetadata{Cue: "internal/db/**\ninjected"}},
+		{"ev_cr", "Valid entry.", knowledge.FactMetadata{EvidenceRef: "abc\rdef"}},
+		{"kind_control_byte", "Valid entry.", knowledge.FactMetadata{Kind: "invariant\x00"}},
+		{"cue_control_byte", "Valid entry.", knowledge.FactMetadata{Cue: "internal/\x1bdb/**"}},
+		{"ev_control_byte", "Valid entry.", knowledge.FactMetadata{EvidenceRef: "a1b\x07c3d"}},
+		{"entry_control_byte", "Bad\x07entry.", knowledge.FactMetadata{}},
+		{"cue_secret_marker", "Valid entry.", knowledge.FactMetadata{Cue: "/run/secrets/key"}},
+		{"ev_secret_marker", "Valid entry.", knowledge.FactMetadata{EvidenceRef: "AGE-SECRET-KEY-1XXXX"}},
+		{"cue_tmp_path", "Valid entry.", knowledge.FactMetadata{Cue: "/tmp/cache/**"}},
+		{"ev_tmp_path", "Valid entry.", knowledge.FactMetadata{EvidenceRef: "/tmp/log.txt"}},
+		{"cue_invalid_glob_unclosed", "Valid entry.", knowledge.FactMetadata{Cue: "internal/[a-z/*.go"}},
+		{"cue_invalid_glob_reversed", "Valid entry.", knowledge.FactMetadata{Cue: "internal/[z-a]/*.go"}},
+		{"cue_invalid_glob_trailing_escape", "Valid entry.", knowledge.FactMetadata{Cue: `internal/db\`}},
+		{"cue_unbalanced_close_bracket", "Valid entry.", knowledge.FactMetadata{Cue: "foo]bar"}},
+		{"ev_brackets", "Valid entry.", knowledge.FactMetadata{EvidenceRef: "a[1]"}},
+		{"cue_forged_comment", "Valid entry.", knowledge.FactMetadata{Cue: "<!-- ace-fact:id=1 -->"}},
+		{"entry_tmp_path", "Store in /tmp/foo.", knowledge.FactMetadata{Kind: "invariant"}},
+		{"entry_secret_marker", "Copy ~/.ssh/id_ed25519.", knowledge.FactMetadata{Kind: "invariant"}},
+	}
+
+	for _, tc := range badCases {
+		t.Run("reject/"+tc.name, func(t *testing.T) {
+			if _, err := knowledge.FormatStructuredFact(tc.entry, tc.meta); !errors.Is(err, knowledge.ErrInvalidFactEntry) {
+				t.Fatalf("FormatStructuredFact(%q, %+v) err = %v, want ErrInvalidFactEntry", tc.entry, tc.meta, err)
+			}
+		})
+	}
+}
+
+func TestAppendStructuredFactUndoAndGlobal(t *testing.T) {
+	ctx := context.Background()
+	repo := initTestRepo(t)
+	kdir := t.TempDir()
+	baseTime := time.Unix(1700000000, 0).UTC()
+	opts := knowledge.LinterOptions{
+		StaleTerms: []string{"legacy_api"},
+		Clock:      config.NewFakeClock(baseTime),
+	}
+
+	// Rejected structured appends must produce 0 filesystem or git mutations.
+	badMeta := knowledge.FactMetadata{Cue: "internal/[unclosed/*.go", Kind: "review_lesson"}
+	if _, err := knowledge.AppendStructuredFact(ctx, repo, "Good entry.", badMeta, opts); !errors.Is(err, knowledge.ErrInvalidFactEntry) {
+		t.Fatalf("AppendStructuredFact bad glob err = %v, want ErrInvalidFactEntry", err)
+	}
+	if _, err := os.Stat(filepath.Join(repo, ".ace", "facts.md")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected no .ace/facts.md created on rejected structured append, stat err=%v", err)
+	}
+	if _, err := knowledge.AppendStructuredGlobalFact(ctx, kdir, "Good entry.", knowledge.FactMetadata{Kind: "bogus"}, opts); !errors.Is(err, knowledge.ErrInvalidFactEntry) {
+		t.Fatalf("AppendStructuredGlobalFact bad kind err = %v, want ErrInvalidFactEntry", err)
+	}
+	dirEntries, err := os.ReadDir(kdir)
+	if err != nil {
+		t.Fatalf("readdir kdir: %v", err)
+	}
+	if len(dirEntries) != 0 {
+		t.Fatalf("expected 0 files in kdir after rejected structured global append, got %v", dirEntries)
+	}
+
+	// Valid AppendStructuredFact commits formatted structured line and supports 7-day UndoFactCommit.
+	meta := knowledge.FactMetadata{
+		Cue:         "internal/db/**",
+		EvidenceRef: "a1b2c3d",
+		Kind:        "review_lesson",
+		Confidence:  "high",
+	}
+	entry := "Always enforce PRAGMA foreign_keys = ON on both reader and writer pools."
+	sha, err := knowledge.AppendStructuredFact(ctx, repo, entry, meta, opts)
+	if err != nil {
+		t.Fatalf("AppendStructuredFact failed: %v", err)
+	}
+	factsBytes, err := os.ReadFile(filepath.Join(repo, ".ace", "facts.md"))
+	if err != nil {
+		t.Fatalf("read .ace/facts.md: %v", err)
+	}
+	wantLine := "- [cue: internal/db/**] [ev: a1b2c3d] [kind: review_lesson] [conf: high] " + entry
+	if !strings.Contains(string(factsBytes), wantLine+"\n") {
+		t.Fatalf(".ace/facts.md missing expected structured line:\n%s", factsBytes)
+	}
+	if err := knowledge.UndoFactCommit(ctx, repo, sha, config.NewFakeClock(baseTime.Add(time.Hour))); err != nil {
+		t.Fatalf("UndoFactCommit structured fact failed: %v", err)
+	}
+	afterUndoBytes, err := os.ReadFile(filepath.Join(repo, ".ace", "facts.md"))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("read .ace/facts.md after undo: %v", err)
+	}
+	if strings.Contains(string(afterUndoBytes), entry) {
+		t.Fatalf("structured fact still present after UndoFactCommit:\n%s", afterUndoBytes)
+	}
+
+	// Valid AppendStructuredGlobalFact stores ULID-tagged structured fact and supports List + UndoGlobalFact.
+	gMeta := knowledge.FactMetadata{
+		Cue:        "review",
+		Kind:       "review_lesson",
+		Confidence: "medium",
+	}
+	gEntry := "Verify error wrapping sentinels on every rejection branch."
+	ref, err := knowledge.AppendStructuredGlobalFact(ctx, kdir, gEntry, gMeta, opts)
+	if err != nil {
+		t.Fatalf("AppendStructuredGlobalFact failed: %v", err)
+	}
+	listed, err := knowledge.ListReversibleGlobalFacts(kdir, baseTime.Unix()+60)
+	if err != nil || len(listed) != 1 {
+		t.Fatalf("ListReversibleGlobalFacts = (%+v, %v), want 1 entry", listed, err)
+	}
+	gotText, gotMeta := knowledge.ParseStructuredFactLine(listed[0].Entry)
+	if gotText != gEntry || gotMeta != gMeta {
+		t.Fatalf("parsed global structured fact = (%q, %+v), want (%q, %+v)", gotText, gotMeta, gEntry, gMeta)
+	}
+	if err := knowledge.UndoGlobalFact(ctx, kdir, ref, config.NewFakeClock(baseTime.Add(time.Hour))); err != nil {
+		t.Fatalf("UndoGlobalFact structured fact failed: %v", err)
+	}
+	listedAfter, err := knowledge.ListReversibleGlobalFacts(kdir, baseTime.Unix()+3600)
+	if err != nil || len(listedAfter) != 0 {
+		t.Fatalf("ListReversibleGlobalFacts after undo = (%+v, %v), want 0", listedAfter, err)
+	}
+}
+
+func TestHypothesisFramingReviewLessonAndPathGatedFacts(t *testing.T) {
+	// 1. ParsePathGatedFacts splits path-glob cues from headings, plain facts, and non-path cues.
+	rawFacts := strings.Join([]string{
+		"# Repository Facts",
+		"",
+		"## Verified Facts (Auto-Appended)",
+		"",
+		"- Plain repository fact.",
+		"- [cue: sqlite] [kind: invariant] Always use driver name sqlite.",
+		"- [cue: internal/db/**] [ev: a1b2c3d] [kind: review_lesson] [conf: high] Enforce PRAGMA foreign_keys = ON.",
+		"- [cue: cmd/ace-lab/*.go] [kind: invariant] Keep CLI exit codes deterministic.",
+		"- [cue: internal/[unclosed/*.go] Malformed glob falls back to static.",
+		"",
+	}, "\n")
+
+	staticFacts, gated := knowledge.ParsePathGatedFacts(rawFacts)
+	if len(gated) != 2 {
+		t.Fatalf("ParsePathGatedFacts gated len=%d, want 2: %+v", len(gated), gated)
+	}
+	if gated[0].Name != "fact:1" || len(gated[0].Paths) != 1 || gated[0].Paths[0] != "internal/db/**" ||
+		gated[0].Body != "- [cue: internal/db/**] [ev: a1b2c3d] [kind: review_lesson] [conf: high] Enforce PRAGMA foreign_keys = ON." {
+		t.Fatalf("unexpected gated[0]: %+v", gated[0])
+	}
+	if gated[1].Name != "fact:2" || len(gated[1].Paths) != 1 || gated[1].Paths[0] != "cmd/ace-lab/*.go" ||
+		gated[1].Body != "- [cue: cmd/ace-lab/*.go] [kind: invariant] Keep CLI exit codes deterministic." {
+		t.Fatalf("unexpected gated[1]: %+v", gated[1])
+	}
+	for _, wantStatic := range []string{
+		"# Repository Facts",
+		"## Verified Facts (Auto-Appended)",
+		"- Plain repository fact.",
+		"- [cue: sqlite] [kind: invariant] Always use driver name sqlite.",
+		"- [cue: internal/[unclosed/*.go] Malformed glob falls back to static.",
+	} {
+		if !strings.Contains(staticFacts, wantStatic) {
+			t.Fatalf("staticFacts missing %q:\n%s", wantStatic, staticFacts)
+		}
+	}
+	if strings.Contains(staticFacts, "Enforce PRAGMA foreign_keys = ON.") || strings.Contains(staticFacts, "Keep CLI exit codes deterministic.") {
+		t.Fatalf("path-gated facts leaked into staticFacts:\n%s", staticFacts)
+	}
+
+	// 2. LoadSessionKnowledge wires path-gated project facts into PathGatedRules and excludes them from ProjectFacts.
+	kdir := t.TempDir()
+	cfgDir := t.TempDir()
+	wtDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wtDir, ".ace"), 0o755); err != nil {
+		t.Fatalf("mkdir .ace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".ace", "facts.md"), []byte(rawFacts), 0o644); err != nil {
+		t.Fatalf("write .ace/facts.md: %v", err)
+	}
+
+	loaded, err := knowledge.LoadSessionKnowledge(kdir, cfgDir, wtDir)
+	if err != nil {
+		t.Fatalf("LoadSessionKnowledge failed: %v", err)
+	}
+	if !strings.Contains(loaded.ProjectFacts, "- Plain repository fact.") {
+		t.Fatalf("loaded.ProjectFacts missing plain fact:\n%s", loaded.ProjectFacts)
+	}
+	if strings.Contains(loaded.ProjectFacts, "Enforce PRAGMA foreign_keys = ON.") {
+		t.Fatalf("loaded.ProjectFacts should exclude path-gated fact:\n%s", loaded.ProjectFacts)
+	}
+	if len(loaded.PathGatedRules) != 2 {
+		t.Fatalf("loaded.PathGatedRules len=%d, want 2: %+v", len(loaded.PathGatedRules), loaded.PathGatedRules)
+	}
+
+	// 3. BuildKnowledgeStaticPrefix adds hypothesis framing note and review_lesson discipline.
+	interactivePrefix := knowledge.BuildKnowledgeStaticPrefix("Base.", loaded, true)
+	wantFraming := "## Repository Verified Facts\nNote: Treat past repository observations below as hypotheses to re-verify against current code.\n"
+	if !strings.Contains(interactivePrefix, wantFraming) {
+		t.Fatalf("static prefix missing hypothesis framing note:\n%s", interactivePrefix)
+	}
+	if strings.Contains(interactivePrefix, "Enforce PRAGMA foreign_keys = ON.") {
+		t.Fatalf("path-gated fact leaked into static prefix:\n%s", interactivePrefix)
+	}
+	if !strings.Contains(interactivePrefix, `kind="review_lesson"`) || !strings.Contains(interactivePrefix, "adversarial code reviews") {
+		t.Fatalf("interactive prefix missing review_lesson discipline:\n%s", interactivePrefix)
+	}
+	nonInteractivePrefix := knowledge.BuildKnowledgeStaticPrefix("Base.", loaded, false)
+	if !strings.Contains(nonInteractivePrefix, wantFraming) {
+		t.Fatalf("non-interactive prefix missing hypothesis framing note:\n%s", nonInteractivePrefix)
+	}
+	if strings.Contains(nonInteractivePrefix, `kind="review_lesson"`) {
+		t.Fatalf("non-interactive prefix must not include interactive learning discipline")
+	}
+
+	// 4. SessionKnowledgeTracker injects matching path-gated facts on-demand once per session via <system-state-delta>.
+	tracker := knowledge.NewSessionKnowledgeTracker(loaded.PathGatedRules, 3)
+	none, err := tracker.MatchNewRules([]string{"docs/spec.md"})
+	if err != nil || len(none) != 0 {
+		t.Fatalf("unrelated path MatchNewRules = (%+v, %v), want 0", none, err)
+	}
+	dbMatched, err := tracker.MatchNewRules([]string{"internal/db/store.go"})
+	if err != nil || len(dbMatched) != 1 || dbMatched[0].Name != "fact:1" {
+		t.Fatalf("db path MatchNewRules = (%+v, %v), want [fact:1]", dbMatched, err)
+	}
+	delta := knowledge.FormatRuleStateDelta(dbMatched)
+	if !strings.Contains(delta, "<system-state-delta>") || !strings.Contains(delta, "Enforce PRAGMA foreign_keys = ON.") {
+		t.Fatalf("unexpected delta for db fact: %q", delta)
+	}
+	// Fire at most once per session.
+	dbRepeat, err := tracker.MatchNewRules([]string{"internal/db/schema.go"})
+	if err != nil || len(dbRepeat) != 0 {
+		t.Fatalf("repeat db MatchNewRules = (%+v, %v), want 0", dbRepeat, err)
+	}
+	cmdMatched, err := tracker.MatchNewRules([]string{"cmd/ace-lab/main.go"})
+	if err != nil || len(cmdMatched) != 1 || cmdMatched[0].Name != "fact:2" {
+		t.Fatalf("cmd path MatchNewRules = (%+v, %v), want [fact:2]", cmdMatched, err)
+	}
+}
