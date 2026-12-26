@@ -3224,3 +3224,448 @@ func TestFlowSelectMultiHopWorktreeDiffAndPartialFailure(t *testing.T) {
 		}
 	})
 }
+
+type nonSteerableBlockingDriver struct {
+	mu            sync.Mutex
+	lastUsed      time.Time
+	promptStarted chan struct{}
+	releasePrompt chan struct{}
+	steerCalls    atomic.Int32
+}
+
+func (d *nonSteerableBlockingDriver) PID() int { return 0 }
+func (d *nonSteerableBlockingDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *nonSteerableBlockingDriver) Touch() {
+	d.mu.Lock()
+	d.lastUsed = time.Now()
+	d.mu.Unlock()
+}
+func (d *nonSteerableBlockingDriver) NewSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	return "prov-" + p.SessionID, nil
+}
+func (d *nonSteerableBlockingDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *nonSteerableBlockingDriver) ForkSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "", acp.ErrForkUnsupported
+}
+func (d *nonSteerableBlockingDriver) Prompt(ctx context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	close(d.promptStarted)
+	select {
+	case <-d.releasePrompt:
+		return acp.SessionPromptResult{StopReason: "end_turn", Text: "stub-complete"}, nil
+	case <-ctx.Done():
+		return acp.SessionPromptResult{}, ctx.Err()
+	}
+}
+func (d *nonSteerableBlockingDriver) Steer(_ context.Context, _, _ string) (bool, error) {
+	d.steerCalls.Add(1)
+	return false, nil
+}
+func (d *nonSteerableBlockingDriver) CancelSession(string) error { return nil }
+func (d *nonSteerableBlockingDriver) Close()                     {}
+
+func TestACPAgentNodeRunnerSteerRejectsNonSteerableWithoutPromptQueue(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 8, 1, 12, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupFlowEnv(t, clock)
+	fakeACPBin := buildFakeACP(t, base)
+	ctx := context.Background()
+
+	var (
+		drvMu   sync.Mutex
+		nextDrv *nonSteerableBlockingDriver
+	)
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithClock(clock),
+		acp.WithManagerLimits(2, 0, 0, 0, 0),
+		acp.WithDriverFactory("non_steerable_stub", func(context.Context, acp.SessionConfig, acp.DriverLimits) (acp.EngineDriver, error) {
+			drvMu.Lock()
+			d := nextDrv
+			drvMu.Unlock()
+			if d == nil {
+				return nil, errors.New("unexpected non_steerable_stub factory call")
+			}
+			return d, nil
+		}),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	t.Run("unregistered_and_idle_sessions", func(t *testing.T) {
+		runner := &ACPAgentNodeRunner{Manager: mgr}
+
+		if _, err := runner.SteerAgentNode(ctx, "flow:run-ns:unregistered", "ping"); !errors.Is(err, ErrNodeNotSteerable) {
+			t.Fatalf("unregistered SteerAgentNode err = %v, want ErrNodeNotSteerable", err)
+		}
+		assertTableCount(t, store, "prompt_queue", 0)
+
+		idleNoRow := "flow:run-ns:idle-norow"
+		if err := mgr.RegisterSession(acp.SessionConfig{
+			SessionID:    idleNoRow,
+			EngineID:     "fake",
+			EngineSpec:   config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: true},
+			ModelID:      "fake-m",
+			RoleID:       config.RoleImplementer,
+			WorktreePath: base,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", idleNoRow, err)
+		}
+		if _, err := runner.SteerAgentNode(ctx, idleNoRow, "ping"); !errors.Is(err, ErrNodeNotSteerable) {
+			t.Fatalf("idle (no sessions row) SteerAgentNode err = %v, want ErrNodeNotSteerable", err)
+		}
+		assertTableCount(t, store, "prompt_queue", 0)
+
+		idleWithRow := "flow:run-ns:idle-withrow"
+		seedProjectAndSession(t, store, "proj-ns", idleWithRow, base, clock.Now().Unix())
+		if err := mgr.RegisterSession(acp.SessionConfig{
+			SessionID:    idleWithRow,
+			EngineID:     "fake",
+			EngineSpec:   config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: true},
+			ModelID:      "fake-m",
+			RoleID:       config.RoleImplementer,
+			WorktreePath: base,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", idleWithRow, err)
+		}
+		if _, err := runner.SteerAgentNode(ctx, idleWithRow, "ping"); !errors.Is(err, ErrNodeNotSteerable) {
+			t.Fatalf("idle (with sessions row) SteerAgentNode err = %v, want ErrNodeNotSteerable", err)
+		}
+		assertTableCount(t, store, "prompt_queue", 0)
+	})
+
+	t.Run("active_stdio_engine_without_mid_turn_steer", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			sid     string
+			seedRow bool
+		}{
+			{name: "without_sessions_row", sid: "flow:run-ns:stdio-norow", seedRow: false},
+			{name: "with_sessions_row", sid: "flow:run-ns:stdio-withrow", seedRow: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.seedRow {
+					seedProjectAndSession(t, store, "proj-ns", tc.sid, base, clock.Now().Unix())
+				}
+				readySteer := make(chan struct{}, 1)
+				runner := &ACPAgentNodeRunner{
+					Manager: mgr,
+					Build: func(req AgentNodeRequest) acp.SessionConfig {
+						return acp.SessionConfig{
+							SessionID:      req.SessionID,
+							EngineID:       "fake-nosteer",
+							EngineSpec:     config.EngineSpec{Command: fakeACPBin, SupportsMidTurnSteer: false},
+							ModelID:        "fake-m",
+							RoleID:         config.RoleImplementer,
+							WorktreePath:   base,
+							RuntimeDir:     filepath.Join(base, "rt-nosteer"),
+							SteerDir:       filepath.Join(base, "steer-nosteer"),
+							ACECommand:     fakeACPBin,
+							HookBinary:     fakeACPBin,
+							HookArgsPrefix: []string{"--run-hook"},
+							Callbacks: acp.WorkerCallbacks{
+								OnUpdate: func(ev acp.UpdateEvent) {
+									if ev.Kind == "fake_ready" && ev.Ready == "wait_steer" {
+										select {
+										case readySteer <- struct{}{}:
+										default:
+										}
+									}
+								},
+							},
+						}
+					},
+				}
+				runCtx, runCancel := context.WithCancel(ctx)
+				defer runCancel()
+				doneCh := make(chan error, 1)
+				go func() {
+					_, rerr := runner.RunAgentNode(runCtx, AgentNodeRequest{
+						SessionID: tc.sid,
+						Prompt:    "[FAKE:WAIT_STEER]",
+					})
+					doneCh <- rerr
+				}()
+				<-readySteer
+
+				if _, err := runner.SteerAgentNode(ctx, tc.sid, "cannot-steer"); !errors.Is(err, ErrNodeNotSteerable) {
+					runCancel()
+					rerr := <-doneCh
+					t.Fatalf("SteerAgentNode(%s) err = %v, want ErrNodeNotSteerable (runErr=%v)", tc.sid, err, rerr)
+				}
+				assertTableCount(t, store, "prompt_queue", 0)
+
+				runCancel()
+				if rerr := <-doneCh; !errors.Is(rerr, context.Canceled) {
+					t.Fatalf("RunAgentNode cancel err = %v, want context.Canceled", rerr)
+				}
+				assertTableCount(t, store, "prompt_queue", 0)
+			})
+		}
+	})
+
+	t.Run("active_custom_driver_returning_steered_false", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			sid     string
+			seedRow bool
+		}{
+			{name: "without_sessions_row", sid: "flow:run-ns:custom-norow", seedRow: false},
+			{name: "with_sessions_row", sid: "flow:run-ns:custom-withrow", seedRow: true},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				if tc.seedRow {
+					seedProjectAndSession(t, store, "proj-ns", tc.sid, base, clock.Now().Unix())
+				}
+				drv := &nonSteerableBlockingDriver{
+					lastUsed:      clock.Now(),
+					promptStarted: make(chan struct{}),
+					releasePrompt: make(chan struct{}),
+				}
+				drvMu.Lock()
+				nextDrv = drv
+				drvMu.Unlock()
+
+				runner := &ACPAgentNodeRunner{
+					Manager: mgr,
+					Build: func(req AgentNodeRequest) acp.SessionConfig {
+						return acp.SessionConfig{
+							SessionID:    req.SessionID,
+							EngineID:     "custom-nosteer",
+							EngineSpec:   config.EngineSpec{Kind: "non_steerable_stub", SupportsMidTurnSteer: true},
+							ModelID:      "fake-m",
+							RoleID:       config.RoleImplementer,
+							WorktreePath: base,
+						}
+					},
+				}
+
+				doneCh := make(chan error, 1)
+				go func() {
+					_, rerr := runner.RunAgentNode(ctx, AgentNodeRequest{
+						SessionID: tc.sid,
+						Prompt:    "run custom turn",
+					})
+					doneCh <- rerr
+				}()
+				<-drv.promptStarted
+
+				if _, err := runner.SteerAgentNode(ctx, tc.sid, "rejected-steer"); !errors.Is(err, ErrNodeNotSteerable) {
+					close(drv.releasePrompt)
+					rerr := <-doneCh
+					t.Fatalf("SteerAgentNode(%s) err = %v, want ErrNodeNotSteerable (runErr=%v)", tc.sid, err, rerr)
+				}
+				if gotCalls := drv.steerCalls.Load(); gotCalls != 1 {
+					close(drv.releasePrompt)
+					rerr := <-doneCh
+					t.Fatalf("driver Steer calls = %d, want 1 (runErr=%v)", gotCalls, rerr)
+				}
+				assertTableCount(t, store, "prompt_queue", 0)
+
+				close(drv.releasePrompt)
+				if rerr := <-doneCh; rerr != nil {
+					t.Fatalf("RunAgentNode(%s) err = %v, want nil", tc.sid, rerr)
+				}
+				assertTableCount(t, store, "prompt_queue", 0)
+			})
+		}
+	})
+}
+
+type deletedSessionCall struct {
+	sessionID   string
+	ctxErr      error
+	hasDeadline bool
+	remaining   time.Duration
+}
+
+type recordingDeletableManager struct {
+	mu        sync.Mutex
+	events    []string
+	deleted   []deletedSessionCall
+	runTurnFn func(ctx context.Context, req acp.TurnRequest) (acp.TurnResult, error)
+	deleteErr error
+}
+
+func (m *recordingDeletableManager) record(ev string) {
+	m.mu.Lock()
+	m.events = append(m.events, ev)
+	m.mu.Unlock()
+}
+
+func (m *recordingDeletableManager) RegisterSession(_ acp.SessionConfig) error {
+	m.record("register")
+	return nil
+}
+
+func (m *recordingDeletableManager) RunTurn(ctx context.Context, req acp.TurnRequest) (acp.TurnResult, error) {
+	m.record("run_turn")
+	if m.runTurnFn != nil {
+		return m.runTurnFn(ctx, req)
+	}
+	return acp.TurnResult{SessionID: req.SessionID, AssistantText: "completed"}, nil
+}
+
+func (m *recordingDeletableManager) Steer(_ context.Context, _, _ string) (acp.DeliveryResult, error) {
+	return acp.DeliveryResult{Mode: "steer"}, nil
+}
+
+func (m *recordingDeletableManager) StopSession(_ context.Context, _ string) error {
+	m.record("stop")
+	return nil
+}
+
+func (m *recordingDeletableManager) ActiveWarmWorkers() int { return 0 }
+
+func (m *recordingDeletableManager) DeleteSession(ctx context.Context, sessionID string) error {
+	m.record("delete")
+	deadline, hasDeadline := ctx.Deadline()
+	var remaining time.Duration
+	if hasDeadline {
+		remaining = time.Until(deadline)
+	}
+	m.mu.Lock()
+	m.deleted = append(m.deleted, deletedSessionCall{
+		sessionID:   sessionID,
+		ctxErr:      ctx.Err(),
+		hasDeadline: hasDeadline,
+		remaining:   remaining,
+	})
+	derr := m.deleteErr
+	m.mu.Unlock()
+	return derr
+}
+
+func TestACPAgentNodeRunnerDeletesSessionOnCompletionAndCancellation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("normal_completion", func(t *testing.T) {
+		fakeMgr := &recordingDeletableManager{}
+		runner := &ACPAgentNodeRunner{
+			acp: fakeMgr,
+			Build: func(req AgentNodeRequest) acp.SessionConfig {
+				return acp.SessionConfig{SessionID: req.SessionID}
+			},
+		}
+		res, err := runner.RunAgentNode(ctx, AgentNodeRequest{
+			SessionID: "flow:run-del:ok",
+			Prompt:    "hello",
+			AfterTurn: func(_ context.Context, _ AgentNodeResult) error {
+				fakeMgr.record("after_turn")
+				return nil
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunAgentNode normal completion err = %v, want nil", err)
+		}
+		if res.Summary != "completed" || res.SessionID != "flow:run-del:ok" {
+			t.Fatalf("unexpected result: %+v", res)
+		}
+		fakeMgr.mu.Lock()
+		gotEvents := slices.Clone(fakeMgr.events)
+		gotDeleted := slices.Clone(fakeMgr.deleted)
+		fakeMgr.mu.Unlock()
+
+		wantEvents := []string{"register", "run_turn", "after_turn", "stop", "delete"}
+		if !slices.Equal(gotEvents, wantEvents) {
+			t.Fatalf("lifecycle events = %v, want %v", gotEvents, wantEvents)
+		}
+		if len(gotDeleted) != 1 {
+			t.Fatalf("DeleteSession calls = %d, want 1", len(gotDeleted))
+		}
+		call := gotDeleted[0]
+		if call.sessionID != "flow:run-del:ok" {
+			t.Fatalf("DeleteSession sessionID = %q, want %q", call.sessionID, "flow:run-del:ok")
+		}
+		if call.ctxErr != nil || !call.hasDeadline || call.remaining <= 0 || call.remaining > 10*time.Second {
+			t.Fatalf("DeleteSession cleanupCtx invalid: %+v", call)
+		}
+	})
+
+	t.Run("cancellation", func(t *testing.T) {
+		turnEntered := make(chan struct{})
+		fakeMgr := &recordingDeletableManager{
+			runTurnFn: func(turnCtx context.Context, _ acp.TurnRequest) (acp.TurnResult, error) {
+				close(turnEntered)
+				<-turnCtx.Done()
+				return acp.TurnResult{}, turnCtx.Err()
+			},
+		}
+		runner := &ACPAgentNodeRunner{
+			acp: fakeMgr,
+			Build: func(req AgentNodeRequest) acp.SessionConfig {
+				return acp.SessionConfig{SessionID: req.SessionID}
+			},
+		}
+		runCtx, runCancel := context.WithCancel(ctx)
+		defer runCancel()
+
+		type runOut struct {
+			res AgentNodeResult
+			err error
+		}
+		doneCh := make(chan runOut, 1)
+		go func() {
+			r, rerr := runner.RunAgentNode(runCtx, AgentNodeRequest{
+				SessionID: "flow:run-del:cancel",
+				Prompt:    "wait",
+			})
+			doneCh <- runOut{res: r, err: rerr}
+		}()
+
+		<-turnEntered
+		runCancel()
+		out := <-doneCh
+		if !errors.Is(out.err, context.Canceled) || !out.res.Failed {
+			t.Fatalf("RunAgentNode cancel outcome = (%+v, %v), want Failed=true and context.Canceled", out.res, out.err)
+		}
+
+		fakeMgr.mu.Lock()
+		gotEvents := slices.Clone(fakeMgr.events)
+		gotDeleted := slices.Clone(fakeMgr.deleted)
+		fakeMgr.mu.Unlock()
+
+		wantEvents := []string{"register", "run_turn", "stop", "delete"}
+		if !slices.Equal(gotEvents, wantEvents) {
+			t.Fatalf("cancel lifecycle events = %v, want %v", gotEvents, wantEvents)
+		}
+		if len(gotDeleted) != 1 {
+			t.Fatalf("DeleteSession calls on cancel = %d, want 1", len(gotDeleted))
+		}
+		call := gotDeleted[0]
+		if call.sessionID != "flow:run-del:cancel" {
+			t.Fatalf("DeleteSession sessionID = %q, want %q", call.sessionID, "flow:run-del:cancel")
+		}
+		if call.ctxErr != nil || !call.hasDeadline || call.remaining <= 0 || call.remaining > 10*time.Second {
+			t.Fatalf("DeleteSession cleanupCtx after cancel must be non-canceled and bounded: %+v", call)
+		}
+	})
+
+	t.Run("delete_error_propagated_and_not_found_ignored", func(t *testing.T) {
+		sentinelErr := errors.New("delete failed")
+		fakeMgrErr := &recordingDeletableManager{deleteErr: sentinelErr}
+		runnerErr := &ACPAgentNodeRunner{
+			acp: fakeMgrErr,
+			Build: func(req AgentNodeRequest) acp.SessionConfig {
+				return acp.SessionConfig{SessionID: req.SessionID}
+			},
+		}
+		if _, err := runnerErr.RunAgentNode(ctx, AgentNodeRequest{SessionID: "flow:run-del:err", Prompt: "x"}); !errors.Is(err, sentinelErr) {
+			t.Fatalf("RunAgentNode delete error = %v, want %v", err, sentinelErr)
+		}
+
+		fakeMgrNF := &recordingDeletableManager{deleteErr: acp.ErrSessionNotFound}
+		runnerNF := &ACPAgentNodeRunner{
+			acp: fakeMgrNF,
+			Build: func(req AgentNodeRequest) acp.SessionConfig {
+				return acp.SessionConfig{SessionID: req.SessionID}
+			},
+		}
+		if _, err := runnerNF.RunAgentNode(ctx, AgentNodeRequest{SessionID: "flow:run-del:nf", Prompt: "x"}); err != nil {
+			t.Fatalf("RunAgentNode ErrSessionNotFound = %v, want nil", err)
+		}
+	})
+}

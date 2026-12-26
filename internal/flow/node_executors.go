@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/gate"
@@ -52,29 +53,106 @@ type AgentNodeRunner interface {
 	ActiveWorkerCount() int
 }
 
+type activeAgentSession struct {
+	supportsMidTurnSteer bool
+	engineKind           string
+}
+
+type acpWorkerManager interface {
+	RegisterSession(cfg acp.SessionConfig) error
+	RunTurn(ctx context.Context, req acp.TurnRequest) (acp.TurnResult, error)
+	Steer(ctx context.Context, sessionID, text string) (acp.DeliveryResult, error)
+	StopSession(ctx context.Context, sessionID string) error
+	ActiveWarmWorkers() int
+}
+
+type activeTurnChecker interface {
+	ActiveTurnSnapshot(sessionID string) (*acp.TurnTrace, bool)
+}
+
+type promptDequeuer interface {
+	DequeueNextPrompt(ctx context.Context, sessionID string) (string, bool, error)
+}
+
+type sessionDeleter interface {
+	DeleteSession(context.Context, string) error
+}
+
 // ACPAgentNodeRunner adapts acp.WorkerManager so every agent node captures checkpoints via
-// AfterTurn and immediately releases its ACP worker slot via StopSession before returning.
+// AfterTurn, immediately releases its ACP worker slot via StopSession, and deletes finished
+// flow sessions when the manager implements sessionDeleter.
 type ACPAgentNodeRunner struct {
 	Manager *acp.WorkerManager
 	Build   func(req AgentNodeRequest) acp.SessionConfig
+
+	acp acpWorkerManager // optional test override; defaults to Manager when nil
+
+	mu             sync.Mutex
+	activeSessions map[string]activeAgentSession
+}
+
+func (r *ACPAgentNodeRunner) workerManager() acpWorkerManager {
+	if r.acp != nil {
+		return r.acp
+	}
+	if r.Manager != nil {
+		return r.Manager
+	}
+	return nil
+}
+
+func (r *ACPAgentNodeRunner) trackActiveSession(sessionID string, meta activeAgentSession) {
+	r.mu.Lock()
+	if r.activeSessions == nil {
+		r.activeSessions = make(map[string]activeAgentSession)
+	}
+	r.activeSessions[sessionID] = meta
+	r.mu.Unlock()
+}
+
+func (r *ACPAgentNodeRunner) untrackActiveSession(sessionID string) {
+	r.mu.Lock()
+	delete(r.activeSessions, sessionID)
+	r.mu.Unlock()
+}
+
+func (r *ACPAgentNodeRunner) lookupActiveSession(sessionID string) (activeAgentSession, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	meta, ok := r.activeSessions[sessionID]
+	return meta, ok
 }
 
 // RunAgentNode executes one ACP turn, runs optional req.AfterTurn before teardown,
-// and releases the worker slot via StopSession (joining any teardown error).
+// releases the worker slot via StopSession, and deletes the finished session when
+// the manager implements sessionDeleter (joining any teardown error).
 func (r *ACPAgentNodeRunner) RunAgentNode(ctx context.Context, req AgentNodeRequest) (out AgentNodeResult, retErr error) {
-	if r.Manager == nil || r.Build == nil {
+	mgr := r.workerManager()
+	if mgr == nil || r.Build == nil {
 		return AgentNodeResult{}, errors.New("flow: ACPAgentNodeRunner requires Manager and Build")
 	}
 	scfg := r.Build(req)
 	if scfg.SessionID == "" {
 		scfg.SessionID = req.SessionID
 	}
-	if err := r.Manager.RegisterSession(scfg); err != nil {
+	if err := mgr.RegisterSession(scfg); err != nil {
 		return AgentNodeResult{}, err
 	}
+	r.trackActiveSession(scfg.SessionID, activeAgentSession{
+		supportsMidTurnSteer: scfg.EngineSpec.SupportsMidTurnSteer,
+		engineKind:           scfg.EngineSpec.Kind,
+	})
 	defer func() {
-		if serr := r.Manager.StopSession(context.Background(), scfg.SessionID); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
+		r.untrackActiveSession(scfg.SessionID)
+		cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := mgr.StopSession(cleanupCtx, scfg.SessionID); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
 			retErr = errors.Join(retErr, fmt.Errorf("flow: stop agent session %s: %w", scfg.SessionID, serr))
+		}
+		if d, ok := mgr.(sessionDeleter); ok {
+			if derr := d.DeleteSession(cleanupCtx, scfg.SessionID); derr != nil && !errors.Is(derr, acp.ErrSessionNotFound) {
+				retErr = errors.Join(retErr, fmt.Errorf("flow: delete agent session %s: %w", scfg.SessionID, derr))
+			}
 		}
 	}()
 	remStrikes := 3 - req.Strikes
@@ -88,7 +166,7 @@ func (r *ACPAgentNodeRunner) RunAgentNode(ctx context.Context, req AgentNodeRequ
 	if strings.TrimSpace(req.ProjectID) != "" {
 		reanchorVars["project_monograms"] = strings.TrimSpace(req.ProjectID)
 	}
-	tr, err := r.Manager.RunTurn(ctx, acp.TurnRequest{
+	tr, err := mgr.RunTurn(ctx, acp.TurnRequest{
 		SessionID:    scfg.SessionID,
 		TurnSeq:      req.Attempt + 1,
 		UserPrompt:   req.Prompt,
@@ -108,28 +186,74 @@ func (r *ACPAgentNodeRunner) RunAgentNode(ctx context.Context, req AgentNodeRequ
 	return out, nil
 }
 
-// SteerAgentNode delegates mid-turn steering (or prompt_queue fallback) to acp.WorkerManager.Steer.
+// SteerAgentNode delivers mid-turn steering to an actively running agent node without
+// falling back to prompt_queue; if the worker is not actively steerable it returns
+// ErrNodeNotSteerable with zero rows left in prompt_queue.
 func (r *ACPAgentNodeRunner) SteerAgentNode(ctx context.Context, sessionID, text string) (acp.DeliveryResult, error) {
-	if r.Manager == nil {
+	mgr := r.workerManager()
+	if mgr == nil {
 		return acp.DeliveryResult{}, errors.New("flow: ACPAgentNodeRunner requires Manager")
 	}
-	return r.Manager.Steer(ctx, sessionID, text)
+	if atc, ok := mgr.(activeTurnChecker); ok {
+		if _, active := atc.ActiveTurnSnapshot(sessionID); !active {
+			return acp.DeliveryResult{}, fmt.Errorf("%w: session %s has no active turn", ErrNodeNotSteerable, sessionID)
+		}
+	}
+	if meta, tracked := r.lookupActiveSession(sessionID); tracked {
+		isStdio := meta.engineKind == "" || meta.engineKind == acp.DefaultDriverKind
+		if isStdio && !meta.supportsMidTurnSteer {
+			return acp.DeliveryResult{}, fmt.Errorf("%w: session %s engine does not support mid-turn steer", ErrNodeNotSteerable, sessionID)
+		}
+	}
+	deliv, err := mgr.Steer(ctx, sessionID, text)
+	if err != nil {
+		if errors.Is(err, acp.ErrSessionNotFound) {
+			return acp.DeliveryResult{}, fmt.Errorf("%w: %w", ErrNodeNotSteerable, err)
+		}
+		if strings.Contains(err.Error(), "insert prompt_queue") {
+			return acp.DeliveryResult{}, fmt.Errorf("%w: session %s is not actively steerable: %w", ErrNodeNotSteerable, sessionID, err)
+		}
+		if atc, ok := mgr.(activeTurnChecker); ok {
+			if _, stillActive := atc.ActiveTurnSnapshot(sessionID); !stillActive {
+				return acp.DeliveryResult{}, fmt.Errorf("%w: session %s turn ended before steer: %w", ErrNodeNotSteerable, sessionID, err)
+			}
+		}
+		return acp.DeliveryResult{}, err
+	}
+	if deliv.Mode != "steer" {
+		var cleanupErr error
+		if deliv.Mode == "queue" {
+			if dq, ok := mgr.(promptDequeuer); ok {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				_, _, dqErr := dq.DequeueNextPrompt(cleanupCtx, sessionID)
+				cancel()
+				if dqErr != nil {
+					cleanupErr = fmt.Errorf("flow: remove fallback prompt_queue item for %s: %w", sessionID, dqErr)
+				}
+			}
+		}
+		baseErr := fmt.Errorf("%w: session %s not actively steerable (mode=%s)", ErrNodeNotSteerable, sessionID, deliv.Mode)
+		return acp.DeliveryResult{}, errors.Join(baseErr, cleanupErr)
+	}
+	return deliv, nil
 }
 
 // StopAgentNode stops an active agent session via acp.WorkerManager.StopSession.
 func (r *ACPAgentNodeRunner) StopAgentNode(ctx context.Context, sessionID string) error {
-	if r.Manager == nil {
+	mgr := r.workerManager()
+	if mgr == nil {
 		return errors.New("flow: ACPAgentNodeRunner requires Manager")
 	}
-	return r.Manager.StopSession(ctx, sessionID)
+	return mgr.StopSession(ctx, sessionID)
 }
 
 // ActiveWorkerCount returns the number of warm ACP workers currently alive.
 func (r *ACPAgentNodeRunner) ActiveWorkerCount() int {
-	if r.Manager == nil {
+	mgr := r.workerManager()
+	if mgr == nil {
 		return 0
 	}
-	return r.Manager.ActiveWarmWorkers()
+	return mgr.ActiveWarmWorkers()
 }
 
 type agentNodeExecutor struct {
