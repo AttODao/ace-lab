@@ -148,9 +148,12 @@
         parts.push(`<div class="turn-user">${esc(prefix + ev.summary_text)}</div>`);
       } else if (ev.kind === 'assistant_message') {
         const meta = `${state.currentSession.role_id || 'agent'} · ${state.currentSession.model_id || ''}`;
+        const rendered = typeof AceLab.renderMarkdown === 'function'
+          ? AceLab.renderMarkdown(ev.summary_text)
+          : esc(ev.summary_text);
         parts.push(`<div class="turn-ai">
           <div class="meta-line"><span><i class="sdot aqua"></i> ${esc(meta)}</span><span>turn ${ev.turn_seq || 0}</span></div>
-          <div class="prose">${esc(ev.summary_text)}</div>
+          <div class="prose md-body">${rendered}</div>
         </div>`);
       } else if (ev.kind === 'error') {
         parts.push(`<div class="event-error">${esc(ev.summary_text)}</div>`);

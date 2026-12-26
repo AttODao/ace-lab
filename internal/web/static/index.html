@@ -77,6 +77,7 @@
                 <i class="sdot aqua" id="phone-workers-dot"></i>
                 <span id="phone-workers-label">0/0</span>
               </button>
+              <button type="button" class="btn" id="files-toggle-btn" data-action="toggle-files" aria-label="Workspace files" aria-expanded="false">Files</button>
               <button type="button" class="btn" id="session-menu-btn" aria-label="Session menu">⋯</button>
             </div>
           </div>
@@ -132,6 +133,9 @@
             </div>
           </div>
         </div>
+
+        <!-- Workspace File Browser & File Viewer Panel -->
+        <aside class="file-drawer" id="file-drawer" aria-label="Workspace Files" hidden></aside>
       </section>
 
       <!-- VIEW 2: 2-ZONE INTEGRATED FLOW DAG + STATE-GATED NODE INSPECTOR -->
@@ -198,6 +202,8 @@
   <div id="toast" role="status" aria-live="polite"></div>
 </div>
 <script src="/js/core.js"></script>
+<script src="/js/markdown.js"></script>
+<script src="/js/file_viewer.js"></script>
 <script src="/js/stream_sync.js"></script>
 <script src="/js/sidebar_sessions.js"></script>
 <script src="/js/view_chat.js"></script>

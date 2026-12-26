@@ -127,6 +127,21 @@
         AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
         return;
       }
+      if (evt.target.id === 'fv-filter-in') {
+        state.fileFilterQuery = evt.target.value;
+        if (typeof AceLab.renderFileDrawer === 'function') {
+          AceLab.renderFileDrawer();
+          const re = el('fv-filter-in');
+          if (re && typeof re.focus === 'function') {
+            re.focus();
+            if (typeof re.setSelectionRange === 'function') {
+              const len = re.value.length;
+              re.setSelectionRange(len, len);
+            }
+          }
+        }
+        return;
+      }
       if (evt.target.id === 'session-search' || evt.target.dataset.phoneSearch === '1') {
         state.searchQuery = evt.target.value;
         if (state.searchTimer) clearTimeout(state.searchTimer);

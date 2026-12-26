@@ -245,6 +245,7 @@
         <input type="search" class="search-in" id="palette-search" placeholder="Filter sessions or commands..." aria-label="Filter quick palette" autocomplete="off" />
         <label class="modal-check-row"><input type="checkbox" id="palette-archive-cb"${state.includeArchive ? ' checked' : ''} /><span>Include archive in searches</span></label>
         <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="new"><div class="row-title">+ New Session</div></div>
+        <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="files"><div class="row-title">Browse Workspace Files</div></div>
         <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="new-flow"><div class="row-title">⎇ Create &amp; Run Flow DAG</div></div>
         <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="flow"><div class="row-title">⎇ Open Flow DAG</div></div>
         <div class="list-row modal-clickable" tabindex="0" role="button" data-action="palette-cmd" data-cmd="ops"><div class="row-title">⏱ Open Ops &amp; Models</div></div>
@@ -452,6 +453,7 @@
     'palette-cmd': (target) => {
       const cmd = target.dataset.cmd;
       if (cmd === 'new') openModal('new-session').catch((err) => showToast(err.message, true));
+      else if (cmd === 'files') { closeModal(); AceLab.switchView('chat'); if (typeof AceLab.browseSessionDir === 'function') AceLab.browseSessionDir('', state.fileRootId); }
       else if (cmd === 'new-flow') openModal('flow-create').catch((err) => showToast(err.message, true));
       else if (cmd === 'flow') { closeModal(); AceLab.switchView('flow'); }
       else if (cmd === 'ops') { closeModal(); AceLab.switchView('ops'); }

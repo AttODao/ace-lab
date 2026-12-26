@@ -742,6 +742,49 @@ const ctx = {
     if (url.startsWith('/api/v1/sessions/s-created-') && url.endsWith('/evidence')) {
       return makeResp(404, { error: { code: 'not_found', message: 'none' } });
     }
+    if (url.startsWith('/api/v1/sessions/') && url.includes('/files?')) {
+      return makeResp(200, {
+        session_id: 's-ho',
+        root: { id: 'worktree', label: 'alpha', monogram: 'ALP', accent_token: 'aqua', path: '/tmp/alpha', read_only: false },
+        roots: [{ id: 'worktree', label: 'alpha', monogram: 'ALP', accent_token: 'aqua', path: '/tmp/alpha', read_only: false }],
+        path: '/tmp/alpha',
+        rel_path: '',
+        parent_rel: '',
+        entries: [
+          { name: 'docs', path: '/tmp/alpha/docs', rel_path: 'docs', is_dir: true, size: 0, kind: 'dir' },
+          { name: 'README.md', path: '/tmp/alpha/README.md', rel_path: 'README.md', is_dir: false, size: 42, kind: 'markdown' },
+          { name: 'mock.html', path: '/tmp/alpha/mock.html', rel_path: 'mock.html', is_dir: false, size: 120, kind: 'html' }
+        ]
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/') && url.includes('/file?')) {
+      if (url.includes('mock.html')) {
+        return makeResp(200, {
+          session_id: 's-ho',
+          path: '/tmp/alpha/mock.html',
+          rel_path: 'mock.html',
+          name: 'mock.html',
+          size: 120,
+          kind: 'html',
+          mime_type: 'text/html; charset=utf-8',
+          content: '<html><body>ok</body></html>',
+          raw_url: '/api/v1/sessions/s-ho/file/raw?path=%2Ftmp%2Falpha%2Fmock.html&mode=download',
+          preview_url: '/api/v1/sessions/s-ho/file/raw?path=%2Ftmp%2Falpha%2Fmock.html&mode=preview'
+        });
+      }
+      return makeResp(200, {
+        session_id: 's-ho',
+        path: '/tmp/alpha/README.md',
+        rel_path: 'README.md',
+        name: 'README.md',
+        size: 42,
+        kind: 'markdown',
+        mime_type: 'text/markdown; charset=utf-8',
+        content: '# Doc Title\n\nSee [mock](mock.html) and [bad](javascript:alert(1)).\n',
+        raw_url: '/api/v1/sessions/s-ho/file/raw?path=%2Ftmp%2Falpha%2FREADME.md&mode=download',
+        preview_url: ''
+      });
+    }
     if (url === '/api/v1/flows') return makeResp(200, {
       flows: [
         { id: 'f-1', title: 'Pipeline', current_wave: 2, total_waves: 3, status: 'running' },
@@ -1000,6 +1043,36 @@ async function flush(ticks = 12) {
   clickAction({ action: 'inspect-node', nodeId: 'n-skip' });
   const skipInsp = getEl('node-inspector').innerHTML;
   assert(!skipInsp.includes('Skip / Cancel') && skipInsp.includes('Ack'), 'unresolved skipped node omits Skip / Cancel and offers Ack');
+
+  // Verify GFM Markdown rendering, XSS escaping, javascript: blocking, and file:// link conversion.
+  const bt = String.fromCharCode(96);
+  const mdInput = '# Heading\n\n**bold** ' + bt + 'code' + bt + ' <script>alert(1)</script> [evil](javascript:alert(1)) [Mock](file:///tmp/alpha/mock.html#L10-L20)\n\n' + bt + bt + bt + 'go\nfmt.Println("hi")\n' + bt + bt + bt;
+  const mdRendered = ctx.window.AceLab.renderMarkdown(mdInput);
+  assert(mdRendered.includes('<h1 class="md-h1">Heading</h1>'), 'markdown heading rendered');
+  assert(mdRendered.includes('<strong>bold</strong>'), 'markdown bold rendered');
+  assert(mdRendered.includes('<code class="inline-code">code</code>'), 'markdown inline code rendered');
+  assert(!mdRendered.includes('<script>alert(1)</script>'), 'markdown escapes raw script tags');
+  assert(!mdRendered.includes('javascript:alert'), 'markdown blocks javascript: links');
+  assert(mdRendered.includes('data-action="open-file"') && mdRendered.includes('data-file-path="/tmp/alpha/mock.html"') && mdRendered.includes('data-line-start="10"'), 'file:// links open built-in file viewer with line range');
+  assert(mdRendered.includes('class="md-code-copy"'), 'fenced code block includes copy button');
+
+  // Verify Workspace File Browser & File Viewer (Markdown rendered + HTML sandboxed preview).
+  clickView('chat');
+  clickHandlers.forEach(fn => fn({ target: { closest: (sel) => sel === '.sess-row' ? { dataset: { sid: 's-ho' } } : null } }));
+  await flush(10);
+  clickAction({ action: 'toggle-files' });
+  await flush(10);
+  assert(!getEl('file-drawer').hidden, 'file drawer opened');
+  assert(getEl('file-drawer').innerHTML.includes('README.md') && getEl('file-drawer').innerHTML.includes('mock.html'), 'file drawer lists directory entries');
+
+  clickAction({ action: 'open-file', filePath: '/tmp/alpha/README.md' });
+  await flush(10);
+  assert(getEl('file-drawer').innerHTML.includes('<h1 class="md-h1">Doc Title</h1>'), 'markdown file rendered inside file viewer');
+  assert(!getEl('file-drawer').innerHTML.includes('javascript:alert'), 'markdown file viewer blocks javascript links');
+
+  clickAction({ action: 'open-file', filePath: '/tmp/alpha/mock.html' });
+  await flush(10);
+  assert(getEl('file-drawer').innerHTML.includes('sandbox="allow-scripts"') && getEl('file-drawer').innerHTML.includes('mode=preview'), 'HTML file renders inside sandboxed iframe preview');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });

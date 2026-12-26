@@ -41,6 +41,9 @@ func (s *Server) registerSessionRoutes() {
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/rewind", s.handleRewindSession)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/handoff", s.handleHandoffSession)
 	s.mux.HandleFunc("GET /api/v1/sessions/{id}/evidence", s.handleGetEvidence)
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/files", s.handleListSessionFiles)
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/file", s.handleGetSessionFile)
+	s.mux.HandleFunc("GET /api/v1/sessions/{id}/file/raw", s.handleGetSessionFileRaw)
 
 	s.mux.HandleFunc("POST /api/v1/workers/stop-all", s.handleStopAllWorkers)
 }

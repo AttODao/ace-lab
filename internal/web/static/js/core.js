@@ -68,7 +68,22 @@
     sessionLoadSeq: 0,
     flowLoadSeq: 0,
     searchLoadSeq: 0,
-    paletteLoadSeq: 0
+    paletteLoadSeq: 0,
+    filePanelOpen: false,
+    fileViewMode: 'tree',
+    fileRootId: 'worktree',
+    fileRoots: [],
+    fileDirRel: '',
+    fileParentRel: '',
+    fileDirEntries: [],
+    fileFilterQuery: '',
+    fileCurrent: null,
+    fileTab: 'rendered',
+    fileLineStart: 0,
+    fileLineEnd: 0,
+    fileError: '',
+    fileLoading: false,
+    fileLoadSeq: 0
   };
 
   const views = Object.create(null);

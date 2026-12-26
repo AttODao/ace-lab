@@ -220,6 +220,9 @@
 
     renderSidebar();
     AceLab.renderChatView();
+    if (typeof AceLab.resetFileViewerForSession === 'function') {
+      AceLab.resetFileViewerForSession();
+    }
     if (!silent) {
       if (isPhoneViewport()) AceLab.switchView('chat');
       const inp = el('chat-in');
@@ -256,6 +259,9 @@
 
     renderSidebar();
     AceLab.renderChatView();
+    if (typeof AceLab.resetFileViewerForSession === 'function') {
+      AceLab.resetFileViewerForSession();
+    }
     if (isPhoneViewport() && state.view === 'sessions') {
       AceLab.switchView('chat');
     }

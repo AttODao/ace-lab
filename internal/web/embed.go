@@ -12,6 +12,8 @@ import (
 // embedded zero-build SPA modules sharing window.AceLab.
 var ScriptLoadOrder = []string{
 	"js/core.js",
+	"js/markdown.js",
+	"js/file_viewer.js",
 	"js/stream_sync.js",
 	"js/sidebar_sessions.js",
 	"js/view_chat.js",
