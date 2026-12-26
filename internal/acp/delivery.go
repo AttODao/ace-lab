@@ -303,6 +303,8 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 		SessionID:         childSessionID,
 		ProviderSessionID: parentACPSID,
 		ModelID:           childCfg.ModelID,
+		Mode:              childCfg.Mode,
+		Effort:            childCfg.Effort,
 		WorktreePath:      childCfg.WorktreePath,
 		MCPServers:        servers,
 		Profile:           childCfg.Profile,

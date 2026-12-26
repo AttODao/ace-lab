@@ -28,10 +28,44 @@ import (
 )
 
 type fakeSession struct {
-	cwd          string
-	mcpServers   []acp.MCPServerSpec
-	staticPrefix string
-	history      []string
+	cwd           string
+	mcpServers    []acp.MCPServerSpec
+	staticPrefix  string
+	history       []string
+	configOptions []acp.SessionConfigOption
+}
+
+func defaultFakeConfigOptions() []acp.SessionConfigOption {
+	return []acp.SessionConfigOption{
+		{
+			ID:           "thought_level",
+			Name:         "Thought Level",
+			Category:     "thought_level",
+			Type:         "select",
+			CurrentValue: "high",
+			Options: []acp.SessionConfigOptionValue{
+				{Value: "low", Name: "Low"},
+				{Value: "medium", Name: "Medium"},
+				{Value: "high", Name: "High"},
+				{Value: "xhigh", Name: "XHigh"},
+			},
+		},
+	}
+}
+
+func cloneFakeConfigOptions(src []acp.SessionConfigOption) []acp.SessionConfigOption {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]acp.SessionConfigOption, len(src))
+	for i, opt := range src {
+		cp := opt
+		if len(opt.Options) > 0 {
+			cp.Options = append([]acp.SessionConfigOptionValue(nil), opt.Options...)
+		}
+		out[i] = cp
+	}
+	return out
 }
 
 type fakeServer struct {
@@ -95,7 +129,7 @@ func runMain(args []string) error {
 	fs := flag.NewFlagSet("ace-fake-acp", flag.ContinueOnError)
 	addDir := fs.String("add-dir", "", "directory containing .agents/hooks.json")
 	runHook := fs.String("run-hook", "", "execute hook helper (pre-invocation-hook or pre-tool-use-hook)")
-	captureFile := fs.String("capture-file", "", "optional JSONL file recording received wire frames")
+	captureFile := fs.String("capture-file", os.Getenv("ACE_FAKE_CAPTURE_FILE"), "optional JSONL file recording received wire frames")
 	stateDir := fs.String("state-dir", os.Getenv("ACE_FAKE_STATE_DIR"), "optional state directory for *_ONCE directives")
 	if err := fs.Parse(args); err != nil {
 		return err
@@ -445,16 +479,21 @@ func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
 		if err := json.Unmarshal(msg.Params, &params); err != nil {
 			return s.replyError(msg.ID, -32602, err.Error())
 		}
+		opts := defaultFakeConfigOptions()
 		s.mu.Lock()
 		s.nextSID++
 		sid := fmt.Sprintf("fake-acp-sid-%d", s.nextSID)
 		s.sessions[sid] = &fakeSession{
-			cwd:          params.Cwd,
-			mcpServers:   params.MCPServers,
-			staticPrefix: extractStaticPrefix(params.Meta),
+			cwd:           params.Cwd,
+			mcpServers:    params.MCPServers,
+			staticPrefix:  extractStaticPrefix(params.Meta),
+			configOptions: opts,
 		}
 		s.mu.Unlock()
-		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: sid})
+		return s.replyResult(msg.ID, acp.SessionIDResult{
+			SessionID:     sid,
+			ConfigOptions: cloneFakeConfigOptions(opts),
+		})
 
 	case "session/load":
 		var params acp.SessionLoadParams
@@ -465,16 +504,26 @@ func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
 		sess, ok := s.sessions[params.SessionID]
 		if !ok {
 			sess = &fakeSession{
-				staticPrefix: extractStaticPrefix(params.Meta),
+				staticPrefix:  extractStaticPrefix(params.Meta),
+				configOptions: defaultFakeConfigOptions(),
 			}
 			s.sessions[params.SessionID] = sess
-		} else if p := extractStaticPrefix(params.Meta); p != "" {
-			sess.staticPrefix = p
+		} else {
+			if p := extractStaticPrefix(params.Meta); p != "" {
+				sess.staticPrefix = p
+			}
+			if len(sess.configOptions) == 0 {
+				sess.configOptions = defaultFakeConfigOptions()
+			}
 		}
 		sess.cwd = params.Cwd
 		sess.mcpServers = params.MCPServers
+		opts := cloneFakeConfigOptions(sess.configOptions)
 		s.mu.Unlock()
-		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: params.SessionID})
+		return s.replyResult(msg.ID, acp.SessionIDResult{
+			SessionID:     params.SessionID,
+			ConfigOptions: opts,
+		})
 
 	case "session/fork":
 		var params acp.SessionForkParams
@@ -489,18 +538,66 @@ func (s *fakeServer) handleMessage(msg acp.WireMessage) error {
 		sid := fmt.Sprintf("fake-fork-sid-%d", s.nextSID)
 		var clonedHistory []string
 		var clonedPrefix string
+		var clonedOpts []acp.SessionConfigOption
 		if parent, ok := s.sessions[params.SessionID]; ok {
 			clonedHistory = append([]string(nil), parent.history...)
 			clonedPrefix = parent.staticPrefix
+			clonedOpts = cloneFakeConfigOptions(parent.configOptions)
+		}
+		if len(clonedOpts) == 0 {
+			clonedOpts = defaultFakeConfigOptions()
 		}
 		s.sessions[sid] = &fakeSession{
-			cwd:          params.Cwd,
-			mcpServers:   params.MCPServers,
-			staticPrefix: clonedPrefix,
-			history:      clonedHistory,
+			cwd:           params.Cwd,
+			mcpServers:    params.MCPServers,
+			staticPrefix:  clonedPrefix,
+			history:       clonedHistory,
+			configOptions: clonedOpts,
 		}
+		opts := cloneFakeConfigOptions(clonedOpts)
 		s.mu.Unlock()
-		return s.replyResult(msg.ID, acp.SessionIDResult{SessionID: sid})
+		return s.replyResult(msg.ID, acp.SessionIDResult{
+			SessionID:     sid,
+			ConfigOptions: opts,
+		})
+
+	case "session/set_config_option":
+		var params acp.SessionSetConfigOptionParams
+		if err := json.Unmarshal(msg.Params, &params); err != nil {
+			return s.replyError(msg.ID, -32602, err.Error())
+		}
+		s.mu.Lock()
+		sess, ok := s.sessions[params.SessionID]
+		if !ok {
+			s.mu.Unlock()
+			return s.replyError(msg.ID, -32602, "unknown sessionId: "+params.SessionID)
+		}
+		optIdx := -1
+		for i := range sess.configOptions {
+			if sess.configOptions[i].ID == params.ConfigID {
+				optIdx = i
+				break
+			}
+		}
+		if optIdx < 0 {
+			s.mu.Unlock()
+			return s.replyError(msg.ID, -32602, "unknown configId: "+params.ConfigID)
+		}
+		validVal := false
+		for _, v := range sess.configOptions[optIdx].Options {
+			if v.Value == params.Value {
+				validVal = true
+				break
+			}
+		}
+		if !validVal {
+			s.mu.Unlock()
+			return s.replyError(msg.ID, -32602, "unknown value for "+params.ConfigID+": "+params.Value)
+		}
+		sess.configOptions[optIdx].CurrentValue = params.Value
+		updated := cloneFakeConfigOptions(sess.configOptions)
+		s.mu.Unlock()
+		return s.replyResult(msg.ID, acp.SessionSetConfigOptionResult{ConfigOptions: updated})
 
 	case "session/cancel":
 		// Notification; never send a response.

@@ -271,11 +271,70 @@ type SessionModesState struct {
 	AvailableModes []SessionModeInfo `json:"availableModes,omitempty"`
 }
 
+// SessionConfigOptionValue describes one selectable value inside a SessionConfigOption.
+type SessionConfigOptionValue struct {
+	Value       string `json:"value"`
+	Name        string `json:"name,omitempty"`
+	Description string `json:"description,omitempty"`
+}
+
+// SessionConfigOption describes one session configuration option advertised by an ACP engine.
+type SessionConfigOption struct {
+	ID           string                     `json:"id"`
+	Name         string                     `json:"name,omitempty"`
+	Description  string                     `json:"description,omitempty"`
+	Category     string                     `json:"category,omitempty"`
+	Type         string                     `json:"type,omitempty"`
+	CurrentValue string                     `json:"currentValue,omitempty"`
+	Options      []SessionConfigOptionValue `json:"options,omitempty"`
+}
+
+// SessionSetConfigOptionParams is the wire payload of ACP session/set_config_option.
+type SessionSetConfigOptionParams struct {
+	SessionID string `json:"sessionId"`
+	ConfigID  string `json:"configId"`
+	Value     string `json:"value"`
+}
+
+// SessionSetConfigOptionResult captures the response of ACP session/set_config_option.
+type SessionSetConfigOptionResult struct {
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
+}
+
+func cloneSessionConfigOptions(src []SessionConfigOption) []SessionConfigOption {
+	if len(src) == 0 {
+		return nil
+	}
+	out := make([]SessionConfigOption, len(src))
+	for i, opt := range src {
+		cp := opt
+		if len(opt.Options) > 0 {
+			cp.Options = append([]SessionConfigOptionValue(nil), opt.Options...)
+		}
+		out[i] = cp
+	}
+	return out
+}
+
+func cloneSessionModelsState(src *SessionModelsState) *SessionModelsState {
+	if src == nil {
+		return nil
+	}
+	cp := &SessionModelsState{
+		CurrentModelID: src.CurrentModelID,
+	}
+	if len(src.AvailableModels) > 0 {
+		cp.AvailableModels = append([]SessionModelInfo(nil), src.AvailableModels...)
+	}
+	return cp
+}
+
 // SessionIDResult is returned by session/new, session/load, and session/fork.
 type SessionIDResult struct {
-	SessionID string              `json:"sessionId"`
-	Models    *SessionModelsState `json:"models,omitempty"`
-	Modes     *SessionModesState  `json:"modes,omitempty"`
+	SessionID     string                `json:"sessionId"`
+	Models        *SessionModelsState   `json:"models,omitempty"`
+	Modes         *SessionModesState    `json:"modes,omitempty"`
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
 }
 
 // SessionSetModelParams is the wire payload of ACP session/set_model.
@@ -344,23 +403,24 @@ type ToolContentBlock struct {
 
 // UpdateEvent represents a parsed session/update notification payload.
 type UpdateEvent struct {
-	SessionID  string             `json:"sessionId"`
-	Kind       string             `json:"kind,omitempty"`
-	Ready      string             `json:"ready,omitempty"`
-	Text       string             `json:"text,omitempty"`
-	Reasoning  string             `json:"reasoning,omitempty"`
-	ToolName   string             `json:"toolName,omitempty"`
-	ToolTitle  string             `json:"toolTitle,omitempty"`
-	ToolKind   string             `json:"toolKind,omitempty"`
-	ToolCallID string             `json:"toolCallId,omitempty"`
-	Status     string             `json:"status,omitempty"`
-	RawInput   json.RawMessage    `json:"rawInput,omitempty"`
-	RawOutput  json.RawMessage    `json:"rawOutput,omitempty"`
-	Locations  []ToolLocation     `json:"locations,omitempty"`
-	ToolBlocks []ToolContentBlock `json:"toolBlocks,omitempty"`
-	UsageUsed  int64              `json:"used,omitempty"`
-	UsageSize  int64              `json:"size,omitempty"`
-	Raw        json.RawMessage    `json:"-"`
+	SessionID     string                `json:"sessionId"`
+	Kind          string                `json:"kind,omitempty"`
+	Ready         string                `json:"ready,omitempty"`
+	Text          string                `json:"text,omitempty"`
+	Reasoning     string                `json:"reasoning,omitempty"`
+	ToolName      string                `json:"toolName,omitempty"`
+	ToolTitle     string                `json:"toolTitle,omitempty"`
+	ToolKind      string                `json:"toolKind,omitempty"`
+	ToolCallID    string                `json:"toolCallId,omitempty"`
+	Status        string                `json:"status,omitempty"`
+	RawInput      json.RawMessage       `json:"rawInput,omitempty"`
+	RawOutput     json.RawMessage       `json:"rawOutput,omitempty"`
+	Locations     []ToolLocation        `json:"locations,omitempty"`
+	ToolBlocks    []ToolContentBlock    `json:"toolBlocks,omitempty"`
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
+	UsageUsed     int64                 `json:"used,omitempty"`
+	UsageSize     int64                 `json:"size,omitempty"`
+	Raw           json.RawMessage       `json:"-"`
 }
 
 type updateContentWire struct {
@@ -384,21 +444,22 @@ type toolContentBlockWire struct {
 }
 
 type nestedSessionUpdateWire struct {
-	SessionUpdate string          `json:"sessionUpdate,omitempty"`
-	Content       json.RawMessage `json:"content,omitempty"`
-	Text          string          `json:"text,omitempty"`
-	Reasoning     string          `json:"reasoning,omitempty"`
-	ToolCallID    string          `json:"toolCallId,omitempty"`
-	Name          string          `json:"name,omitempty"`
-	Title         string          `json:"title,omitempty"`
-	Kind          string          `json:"kind,omitempty"`
-	Status        string          `json:"status,omitempty"`
-	RawInput      json.RawMessage `json:"rawInput,omitempty"`
-	Args          json.RawMessage `json:"args,omitempty"`
-	RawOutput     json.RawMessage `json:"rawOutput,omitempty"`
-	Locations     []ToolLocation  `json:"locations,omitempty"`
-	Used          int64           `json:"used,omitempty"`
-	Size          int64           `json:"size,omitempty"`
+	SessionUpdate string                `json:"sessionUpdate,omitempty"`
+	Content       json.RawMessage       `json:"content,omitempty"`
+	Text          string                `json:"text,omitempty"`
+	Reasoning     string                `json:"reasoning,omitempty"`
+	ToolCallID    string                `json:"toolCallId,omitempty"`
+	Name          string                `json:"name,omitempty"`
+	Title         string                `json:"title,omitempty"`
+	Kind          string                `json:"kind,omitempty"`
+	Status        string                `json:"status,omitempty"`
+	RawInput      json.RawMessage       `json:"rawInput,omitempty"`
+	Args          json.RawMessage       `json:"args,omitempty"`
+	RawOutput     json.RawMessage       `json:"rawOutput,omitempty"`
+	Locations     []ToolLocation        `json:"locations,omitempty"`
+	ConfigOptions []SessionConfigOption `json:"configOptions,omitempty"`
+	Used          int64                 `json:"used,omitempty"`
+	Size          int64                 `json:"size,omitempty"`
 }
 
 func hasJSONValue(raw json.RawMessage) bool {
@@ -511,6 +572,9 @@ func (e *UpdateEvent) UnmarshalJSON(data []byte) error {
 		if len(e.Locations) == 0 && len(u.Locations) > 0 {
 			e.Locations = append([]ToolLocation(nil), u.Locations...)
 		}
+		if len(e.ConfigOptions) == 0 && len(u.ConfigOptions) > 0 {
+			e.ConfigOptions = cloneSessionConfigOptions(u.ConfigOptions)
+		}
 		if e.UsageUsed == 0 && u.Used != 0 {
 			e.UsageUsed = u.Used
 		}
@@ -551,6 +615,8 @@ func (e *UpdateEvent) UnmarshalJSON(data []byte) error {
 			if len(e.ToolBlocks) == 0 && len(trimmedContent) > 0 && trimmedContent[0] == '[' {
 				e.ToolBlocks = parseToolContentBlocks(trimmedContent)
 			}
+		case "config_option_update":
+			// Config option updates carry structured session config options, not assistant text chunks.
 		case "usage_update":
 			// Usage updates carry structured metadata, not assistant text chunks.
 		default:
@@ -706,6 +772,25 @@ type PassthroughPayload struct {
 	ForceToolChoiceAuto            bool   `json:"force_tool_choice_auto"`
 	DisableNativeTools             bool   `json:"disable_native_tools"`
 	EngineSupportsNativeToolDisabl bool   `json:"engine_supports_native_tool_disable"`
+	Effort                         string `json:"effort,omitempty"`
+}
+
+// BuildPassthroughEnv builds deterministic Layer B engine passthrough environment variables.
+func BuildPassthroughEnv(payload PassthroughPayload, cfgPath string) []EnvPair {
+	env := []EnvPair{
+		{Name: "ACE_PASSTHROUGH_CACHE_HINT_MODE", Value: payload.CacheHintMode},
+		{Name: "ACE_PASSTHROUGH_DISABLE_NATIVE_TOOLS", Value: fmt.Sprintf("%t", payload.DisableNativeTools)},
+		{Name: "ACE_PASSTHROUGH_FORCE_TOOL_CHOICE_AUTO", Value: fmt.Sprintf("%t", payload.ForceToolChoiceAuto)},
+		{Name: "ACE_PASSTHROUGH_REASONING_TRACE_MODE", Value: payload.ReasoningTraceMode},
+	}
+	if effort := strings.TrimSpace(payload.Effort); effort != "" {
+		env = append(env, EnvPair{Name: "ACE_PASSTHROUGH_EFFORT", Value: effort})
+	}
+	if cfgPath != "" {
+		env = append(env, EnvPair{Name: "ACE_LAB_PASSTHROUGH_CONFIG", Value: cfgPath})
+	}
+	sort.Slice(env, func(i, j int) bool { return env[i].Name < env[j].Name })
+	return env
 }
 
 // RenderedPassthrough holds the rendered Layer B env vars, optional config path, and payload.
@@ -723,16 +808,17 @@ func RenderPassthrough(spec config.EngineSpec, profile config.ModelBehaviorProfi
 		safeSID := SanitizeSessionID(sessionID)
 		defaultPath = filepath.Join(runtimeDir, "passthrough", safeSID+".json")
 	}
-	return renderPassthroughWithDefaultPath(spec, profile, defaultPath)
+	return renderPassthroughWithDefaultPath(spec, profile, defaultPath, "")
 }
 
-func renderPassthroughWithDefaultPath(spec config.EngineSpec, profile config.ModelBehaviorProfile, defaultCfgPath string) (RenderedPassthrough, error) {
+func renderPassthroughWithDefaultPath(spec config.EngineSpec, profile config.ModelBehaviorProfile, defaultCfgPath, effort string) (RenderedPassthrough, error) {
 	payload := PassthroughPayload{
 		ReasoningTraceMode:             profile.EnginePassthrough.ReasoningTraceMode,
 		CacheHintMode:                  profile.EnginePassthrough.CacheHintMode,
 		ForceToolChoiceAuto:            profile.EnginePassthrough.ForceToolChoiceAuto,
 		DisableNativeTools:             profile.EnginePassthrough.DisableNativeTools,
 		EngineSupportsNativeToolDisabl: spec.SupportsNativeToolDisable,
+		Effort:                         strings.TrimSpace(effort),
 	}
 	cfgPath := strings.TrimSpace(spec.PassthroughConfigPath)
 	if cfgPath == "" {
@@ -751,16 +837,7 @@ func renderPassthroughWithDefaultPath(spec config.EngineSpec, profile config.Mod
 			return RenderedPassthrough{}, fmt.Errorf("acp: write passthrough config: %w", err)
 		}
 	}
-	env := []EnvPair{
-		{Name: "ACE_PASSTHROUGH_CACHE_HINT_MODE", Value: payload.CacheHintMode},
-		{Name: "ACE_PASSTHROUGH_DISABLE_NATIVE_TOOLS", Value: fmt.Sprintf("%t", payload.DisableNativeTools)},
-		{Name: "ACE_PASSTHROUGH_FORCE_TOOL_CHOICE_AUTO", Value: fmt.Sprintf("%t", payload.ForceToolChoiceAuto)},
-		{Name: "ACE_PASSTHROUGH_REASONING_TRACE_MODE", Value: payload.ReasoningTraceMode},
-	}
-	if cfgPath != "" {
-		env = append(env, EnvPair{Name: "ACE_LAB_PASSTHROUGH_CONFIG", Value: cfgPath})
-	}
-	sort.Slice(env, func(i, j int) bool { return env[i].Name < env[j].Name })
+	env := BuildPassthroughEnv(payload, cfgPath)
 	return RenderedPassthrough{
 		ConfigPath: cfgPath,
 		Env:        env,

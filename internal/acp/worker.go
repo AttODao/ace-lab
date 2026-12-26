@@ -70,9 +70,11 @@ type promptAccumulator struct {
 type acpSessionMeta struct {
 	hasModels      bool
 	currentModelID string
+	models         *SessionModelsState
 	hasModes       bool
 	currentModeID  string
 	availableModes []string
+	configOptions  []SessionConfigOption
 }
 
 // Worker owns one live ACP JSON-RPC 2.0 subprocess running in its own process group.
