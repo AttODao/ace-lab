@@ -154,6 +154,11 @@ type Server struct {
 	staticCacheMu sync.RWMutex
 	staticCache   map[string]cachedStaticAsset
 
+	settingsWriteMu  sync.Mutex
+	settingsMu       sync.RWMutex
+	settings         config.UserSettings
+	settingsRevision int64
+
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
@@ -245,11 +250,17 @@ func New(opts Options) (*Server, error) {
 		webhookDeliveries:     make(map[string]time.Time),
 		wsClients:             make(map[*websocket.Conn]struct{}),
 		staticCache:           make(map[string]cachedStaticAsset),
+		settings:              config.DefaultUserSettings(),
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 		mux:                   http.NewServeMux(),
 		compatMux:             http.NewServeMux(),
 		ipcMux:                http.NewServeMux(),
+	}
+	if loadedSettings, _, loadErr := s.store.LoadUserSettings(context.Background()); loadErr != nil {
+		s.reportErr(loadErr)
+	} else {
+		s.settings = loadedSettings
 	}
 	if _, hasForgejo := s.webhookProviders["forgejo"]; !hasForgejo {
 		s.webhookProviders["forgejo"] = forgejoWebhookProvider{server: s}
@@ -344,6 +355,9 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("POST /api/v1/auth/session", s.handleAuthSession)
 	s.mux.HandleFunc("GET /api/v1/bootstrap", s.handleBootstrap)
 	s.mux.HandleFunc("GET /api/v1/stream", s.handleStreamWS)
+	s.mux.HandleFunc("GET /api/v1/settings", s.handleGetSettings)
+	s.mux.HandleFunc("PATCH /api/v1/settings", s.handlePatchSettings)
+	s.mux.HandleFunc("DELETE /api/v1/settings", s.handleDeleteSettings)
 
 	s.registerSessionRoutes()
 	s.registerBlobRoutes()
@@ -639,4 +653,371 @@ func (s *Server) handleCompatStatus(w http.ResponseWriter, r *http.Request) {
 		},
 		CanUpdateLegacy: !draining && activeAgents == 0 && activeSessions == 0,
 	})
+}
+
+// CurrentSettings returns a deep copy of the current user settings and its monotonic revision.
+func (s *Server) CurrentSettings() (config.UserSettings, int64) {
+	s.settingsMu.RLock()
+	cur := config.CloneUserSettings(s.settings)
+	rev := s.settingsRevision
+	s.settingsMu.RUnlock()
+	return cur, rev
+}
+
+// EffectiveFeatureBinding resolves the effective RoleBinding for a feature slot given the
+// current persisted user settings.
+func (s *Server) EffectiveFeatureBinding(slot string) (effective config.RoleBinding, baseline config.RoleBinding, overridden bool, staleReason string, ok bool) {
+	cur, _ := s.CurrentSettings()
+	return config.ResolveFeatureBinding(&s.bundle, cur, slot)
+}
+
+type chatModelView struct {
+	EngineID          string `json:"engine_id"`
+	ModelID           string `json:"model_id"`
+	DisplayName       string `json:"display_name"`
+	BehaviorProfileID string `json:"behavior_profile_id"`
+	Effort            string `json:"effort"`
+}
+
+type featureBindingView struct {
+	EngineID          string `json:"engine_id"`
+	ModelID           string `json:"model_id"`
+	DisplayName       string `json:"display_name"`
+	BehaviorProfileID string `json:"behavior_profile_id"`
+	Effort            string `json:"effort"`
+	Vision            bool   `json:"vision"`
+}
+
+type featureSlotView struct {
+	Slot         string             `json:"slot"`
+	BaselineRole string             `json:"baseline_role"`
+	Baseline     featureBindingView `json:"baseline"`
+	Effective    featureBindingView `json:"effective"`
+	Overridden   bool               `json:"overridden"`
+	StaleReason  string             `json:"stale_reason"`
+}
+
+type settingsSystemInfoView struct {
+	EnginesCount        int    `json:"engines_count"`
+	ProjectsCount       int    `json:"projects_count"`
+	QuotaMode           string `json:"quota_mode"`
+	AuthEnabled         bool   `json:"auth_enabled"`
+	ArchiveAttached     bool   `json:"archive_attached"`
+	DisallowModelsCount int    `json:"disallow_models_count"`
+}
+
+type settingsResponse struct {
+	Revision         int64                  `json:"revision"`
+	Settings         config.UserSettings    `json:"settings"`
+	Defaults         config.UserSettings    `json:"defaults"`
+	DefaultChatModel chatModelView          `json:"default_chat_model"`
+	FeatureSlots     []featureSlotView      `json:"feature_slots"`
+	AvailableModels  []modelCatalogItemView `json:"available_models"`
+	SystemInfo       settingsSystemInfoView `json:"system_info"`
+}
+
+func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
+	displayName := b.Model
+	vision := b.Vision
+	effort := strings.TrimSpace(b.DefaultEffort)
+	if cat, hasCat := s.bundle.FindModelCatalogEntry(b.Engine, b.Model); hasCat {
+		if dn := strings.TrimSpace(cat.DisplayName); dn != "" {
+			displayName = dn
+		}
+		if effort == "" {
+			effort = strings.TrimSpace(cat.DefaultEffort)
+		}
+		if !vision && cat.Vision != nil && *cat.Vision {
+			vision = true
+		}
+	}
+	return featureBindingView{
+		EngineID:          b.Engine,
+		ModelID:           b.Model,
+		DisplayName:       displayName,
+		BehaviorProfileID: b.BehaviorProfile,
+		Effort:            effort,
+		Vision:            vision,
+	}
+}
+
+func (s *Server) defaultChatModelView(settings config.UserSettings) chatModelView {
+	eff, _, _, _, ok := config.ResolveFeatureBinding(&s.bundle, settings, config.FeatureSlotChat)
+	if !ok {
+		if b, found := s.findRoleBinding(string(config.RoleImplementer)); found {
+			eff = b
+		}
+	}
+	bv := s.toFeatureBindingView(eff)
+	return chatModelView{
+		EngineID:          bv.EngineID,
+		ModelID:           bv.ModelID,
+		DisplayName:       bv.DisplayName,
+		BehaviorProfileID: bv.BehaviorProfileID,
+		Effort:            bv.Effort,
+	}
+}
+
+func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) settingsResponse {
+	cleanCur := config.CloneUserSettings(cur)
+	slots := make([]featureSlotView, 0, len(config.AllFeatureSlots))
+	for _, slot := range config.AllFeatureSlots {
+		baselineRole, _ := config.BaselineRoleForFeatureSlot(slot)
+		eff, base, overridden, staleReason, _ := config.ResolveFeatureBinding(&s.bundle, cleanCur, slot)
+		slots = append(slots, featureSlotView{
+			Slot:         slot,
+			BaselineRole: string(baselineRole),
+			Baseline:     s.toFeatureBindingView(base),
+			Effective:    s.toFeatureBindingView(eff),
+			Overridden:   overridden,
+			StaleReason:  staleReason,
+		})
+	}
+	quotaMode := strings.TrimSpace(s.cfg.Quota.Mode)
+	if quotaMode == "" {
+		quotaMode = "budget_rate"
+	}
+	return settingsResponse{
+		Revision:         rev,
+		Settings:         cleanCur,
+		Defaults:         config.DefaultUserSettings(),
+		DefaultChatModel: s.defaultChatModelView(cleanCur),
+		FeatureSlots:     slots,
+		AvailableModels:  s.availableModelViews(&s.bundle),
+		SystemInfo: settingsSystemInfoView{
+			EnginesCount:        len(s.bundle.Engines.Engines),
+			ProjectsCount:       len(s.cfg.Projects),
+			QuotaMode:           quotaMode,
+			AuthEnabled:         s.authToken != "",
+			ArchiveAttached:     s.store != nil && s.store.Archive() != nil,
+			DisallowModelsCount: len(s.bundle.Routing.DisallowModels),
+		},
+	}
+}
+
+func (s *Server) publishSettingsUpdated(cur config.UserSettings, rev int64, nowUnix int64) {
+	if s.bus == nil {
+		return
+	}
+	payloadBytes, err := json.Marshal(map[string]any{
+		"revision":           rev,
+		"settings":           cur,
+		"default_chat_model": s.defaultChatModelView(cur),
+	})
+	if err != nil {
+		s.reportErr(fmt.Errorf("server: marshal settings_updated payload: %w", err))
+		return
+	}
+	s.bus.Publish(notify.Event{
+		Seq:       0,
+		Kind:      "settings_updated",
+		Summary:   "Settings updated.",
+		Payload:   string(payloadBytes),
+		CreatedAt: nowUnix,
+	})
+}
+
+func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
+	cur, rev := s.CurrentSettings()
+	s.writeJSON(w, http.StatusOK, s.buildSettingsResponse(cur, rev))
+}
+
+type patchSettingsRequest struct {
+	Theme             *string                                 `json:"theme"`
+	UILanguage        *string                                 `json:"ui_language"`
+	AgentLanguage     *string                                 `json:"agent_language"`
+	DefaultMode       *string                                 `json:"default_mode"`
+	DefaultUnattended *bool                                   `json:"default_unattended"`
+	SendKey           *string                                 `json:"send_key"`
+	ThinkingDisplay   *string                                 `json:"thinking_display"`
+	FontScale         *string                                 `json:"font_scale"`
+	CodeWrap          *bool                                   `json:"code_wrap"`
+	HideFlowSessions  *bool                                   `json:"hide_flow_sessions"`
+	NotifyBrowser     *bool                                   `json:"notify_browser"`
+	NotifySound       *bool                                   `json:"notify_sound"`
+	FeatureModels     map[string]*config.FeatureModelOverride `json:"feature_models"`
+}
+
+func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
+	var req patchSettingsRequest
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+
+	next, _ := s.CurrentSettings()
+	if req.Theme != nil {
+		if !config.IsValidTheme(*req.Theme) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid theme %q", *req.Theme))
+			return
+		}
+		next.Theme = *req.Theme
+	}
+	if req.UILanguage != nil {
+		if !config.IsValidUILanguage(*req.UILanguage) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid ui_language %q", *req.UILanguage))
+			return
+		}
+		next.UILanguage = *req.UILanguage
+	}
+	if req.AgentLanguage != nil {
+		if !config.IsValidAgentLanguage(*req.AgentLanguage) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid agent_language %q", *req.AgentLanguage))
+			return
+		}
+		next.AgentLanguage = *req.AgentLanguage
+	}
+	if req.DefaultMode != nil {
+		if !config.IsValidDefaultMode(*req.DefaultMode) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid default_mode %q", *req.DefaultMode))
+			return
+		}
+		next.DefaultMode = *req.DefaultMode
+	}
+	if req.DefaultUnattended != nil {
+		next.DefaultUnattended = *req.DefaultUnattended
+	}
+	if req.SendKey != nil {
+		if !config.IsValidSendKey(*req.SendKey) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid send_key %q", *req.SendKey))
+			return
+		}
+		next.SendKey = *req.SendKey
+	}
+	if req.ThinkingDisplay != nil {
+		if !config.IsValidThinkingDisplay(*req.ThinkingDisplay) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid thinking_display %q", *req.ThinkingDisplay))
+			return
+		}
+		next.ThinkingDisplay = *req.ThinkingDisplay
+	}
+	if req.FontScale != nil {
+		if !config.IsValidFontScale(*req.FontScale) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid font_scale %q", *req.FontScale))
+			return
+		}
+		next.FontScale = *req.FontScale
+	}
+	if req.CodeWrap != nil {
+		next.CodeWrap = *req.CodeWrap
+	}
+	if req.HideFlowSessions != nil {
+		next.HideFlowSessions = *req.HideFlowSessions
+	}
+	if req.NotifyBrowser != nil {
+		next.NotifyBrowser = *req.NotifyBrowser
+	}
+	if req.NotifySound != nil {
+		next.NotifySound = *req.NotifySound
+	}
+
+	if len(req.FeatureModels) > 0 {
+		if next.FeatureModels == nil {
+			next.FeatureModels = make(map[string]config.FeatureModelOverride)
+		}
+		slots := make([]string, 0, len(req.FeatureModels))
+		for slot := range req.FeatureModels {
+			slots = append(slots, slot)
+		}
+		slices.Sort(slots)
+		for _, slot := range slots {
+			if !config.IsValidFeatureSlot(slot) {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_slot", fmt.Sprintf("unknown feature slot %q", slot))
+				return
+			}
+			ovPtr := req.FeatureModels[slot]
+			if ovPtr == nil || strings.TrimSpace(ovPtr.Model) == "" {
+				delete(next.FeatureModels, slot)
+				continue
+			}
+			model := strings.TrimSpace(ovPtr.Model)
+			if disallowed, derr := s.isModelDisallowed(model); derr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "config_error", derr.Error())
+				return
+			} else if disallowed {
+				writeJSONError(w, http.StatusUnprocessableEntity, "disallowed_model", fmt.Sprintf("model %q is disallowed by routing policy", model))
+				return
+			}
+			reqEng := strings.TrimSpace(ovPtr.Engine)
+			reqProf := strings.TrimSpace(ovPtr.BehaviorProfile)
+			eng := reqEng
+			prof := reqProf
+			cat, hasCat := s.bundle.FindModelCatalogEntry(reqEng, model)
+			if eng == "" && hasCat {
+				eng = strings.TrimSpace(cat.Engine)
+			}
+			if prof == "" && hasCat {
+				prof = strings.TrimSpace(cat.BehaviorProfile)
+			}
+			if _, exists := s.bundle.Engines.Engines[eng]; !exists {
+				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_engine", fmt.Sprintf("unknown engine %q for slot %q", eng, slot))
+				return
+			}
+			profSpec, exists := s.bundle.Profiles[prof]
+			if !exists {
+				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile %q for slot %q", prof, slot))
+				return
+			}
+			if profSpec.EditStrategy.Mode == "read_only" {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", fmt.Sprintf("behavior_profile %q is read_only and cannot be assigned to slot %q", prof, slot))
+				return
+			}
+			eff := strings.TrimSpace(ovPtr.Effort)
+			if eff != "" {
+				if !config.IsValidEffortLevel(eff) {
+					writeJSONError(w, http.StatusUnprocessableEntity, "invalid_effort", fmt.Sprintf("invalid effort %q for slot %q", eff, slot))
+					return
+				}
+				if hasCat && (len(cat.Efforts) == 0 || !slices.Contains(cat.Efforts, eff)) {
+					writeJSONError(w, http.StatusUnprocessableEntity, "invalid_effort", fmt.Sprintf("effort %q is not supported by model %q", eff, model))
+					return
+				}
+			} else if hasCat {
+				eff = strings.TrimSpace(cat.DefaultEffort)
+			}
+			next.FeatureModels[slot] = config.FeatureModelOverride{
+				Engine:          eng,
+				Model:           model,
+				BehaviorProfile: prof,
+				Effort:          eff,
+			}
+		}
+	}
+
+	nowUnix := s.clock.Now().Unix()
+	if err := s.store.SaveUserSettings(r.Context(), next, nowUnix); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to save settings: "+err.Error())
+		return
+	}
+	normalized := config.CloneUserSettings(config.NormalizeUserSettings(next))
+	s.settingsMu.Lock()
+	s.settings = normalized
+	s.settingsRevision++
+	rev := s.settingsRevision
+	s.settingsMu.Unlock()
+
+	s.publishSettingsUpdated(normalized, rev, nowUnix)
+	s.writeJSON(w, http.StatusOK, s.buildSettingsResponse(normalized, rev))
+}
+
+func (s *Server) handleDeleteSettings(w http.ResponseWriter, r *http.Request) {
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+
+	if err := s.store.DeleteUserSettings(r.Context()); err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to reset settings: "+err.Error())
+		return
+	}
+	defaults := config.DefaultUserSettings()
+	s.settingsMu.Lock()
+	s.settings = config.CloneUserSettings(defaults)
+	s.settingsRevision++
+	rev := s.settingsRevision
+	s.settingsMu.Unlock()
+
+	nowUnix := s.clock.Now().Unix()
+	s.publishSettingsUpdated(defaults, rev, nowUnix)
+	s.writeJSON(w, http.StatusOK, s.buildSettingsResponse(defaults, rev))
 }
