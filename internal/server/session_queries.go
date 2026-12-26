@@ -464,6 +464,10 @@ func (s *Server) readAttachmentBlob(ctx context.Context, sha string) (mimeType s
 	return mimeType, data, nil
 }
 
+func isFlowWorkerSessionRow(r sessionRow) bool {
+	return r.Source == "flow" || (r.FlowNodeID != nil && strings.TrimSpace(*r.FlowNodeID) != "")
+}
+
 func sessionMatchesMonogram(sv sessionView, mono string, projMap map[string]projectView) bool {
 	if sv.Monogram == mono {
 		return true
@@ -476,7 +480,7 @@ func sessionMatchesMonogram(sv sessionView, mono string, projMap map[string]proj
 	return false
 }
 
-func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQuery string) ([]sessionView, error) {
+func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQuery string, excludeFlow bool) ([]sessionView, error) {
 	archPool := s.store.Archive()
 	if archPool == nil {
 		return nil, nil
@@ -498,6 +502,9 @@ func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQu
 			where = append(where, "instr(lower(COALESCE(a.title, '') || ' ' || COALESCE(f.summary_text, '') || ' ' || COALESCE(f.error_or_cmd_excerpt, '') || ' ' || COALESCE(f.changed_files_text, '')), lower(?)) > 0")
 			args = append(args, st)
 		}
+		if excludeFlow {
+			where = append(where, "COALESCE(a.source, '') != 'flow'")
+		}
 		sqlText = `
 			SELECT DISTINCT a.id, a.source, a.model, a.title, a.project_tokens, a.updated_at
 			FROM archived_sessions a
@@ -506,9 +513,14 @@ func (s *Server) queryArchiveSessions(ctx context.Context, projectFilter, userQu
 			ORDER BY a.updated_at DESC
 			LIMIT 200;`
 	} else {
+		whereClause := ""
+		if excludeFlow {
+			whereClause = "WHERE COALESCE(source, '') != 'flow'"
+		}
 		sqlText = `
 			SELECT id, source, model, title, project_tokens, updated_at
 			FROM archived_sessions
+			` + whereClause + `
 			ORDER BY updated_at DESC
 			LIMIT 200;`
 	}

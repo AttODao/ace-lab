@@ -2876,6 +2876,40 @@ func TestServeFixtureSeeding(t *testing.T) {
 		t.Fatalf("unexpected 2-zone node ordering in fix-flow-01: %+v", fr.Nodes)
 	}
 
+	// Verify include_graph=true returns both fix-flow-01 (active) and fix-flow-02 (completed),
+	// and exclude_flow=true filters out fix-flow-worker-01.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows?include_graph=true", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /flows?include_graph=true status=%d body=%s", st, string(raw))
+	}
+	var flowList struct {
+		Flows []flowRunJSON `json:"flows"`
+	}
+	if err := json.Unmarshal(raw, &flowList); err != nil {
+		t.Fatalf("decode fixture flows graph: %v", err)
+	}
+	if len(flowList.Flows) != 2 || flowList.Flows[0].ID != "fix-flow-01" || flowList.Flows[1].ID != "fix-flow-02" {
+		t.Fatalf("unexpected fixture flows order: %+v", flowList.Flows)
+	}
+	f2 := flowList.Flows[1]
+	if f2.Title != "Preflight Schema & Lint Gate" || f2.Status != "completed" || f2.TotalWaves != 2 || len(f2.Nodes) != 3 || len(f2.Edges) != 2 {
+		t.Fatalf("unexpected fix-flow-02 payload: %+v", f2)
+	}
+	for _, n := range f2.Nodes {
+		if n.CompletedOrder == nil {
+			t.Fatalf("expected completed_order set on fix-flow-02 node %s: %+v", n.ID, n)
+		}
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions", nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), `"fix-flow-worker-01"`) {
+		t.Fatalf("expected fix-flow-worker-01 in unfiltered sessions: st=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions?exclude_flow=true", nil)
+	if st != http.StatusOK || strings.Contains(string(raw), `"fix-flow-worker-01"`) || !strings.Contains(string(raw), `"fix-general-01"`) {
+		t.Fatalf("expected fix-flow-worker-01 excluded with exclude_flow=true: st=%d body=%s", st, string(raw))
+	}
+
 	// Verify visual evidence manifest AND PNG blob retrieval over /api/v1/blobs/{sha256}.
 	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/fix-visual-01/evidence", nil)
 	if st != http.StatusOK {
@@ -3059,5 +3093,438 @@ func TestServerExtensibilitySeamsAndUndoFactSymlinkRejection(t *testing.T) {
 	}
 	if undoResp.StatusCode != http.StatusBadRequest {
 		t.Fatalf("expected 400 rejecting symlink-escaping worktree_path in handleUndoFact, got %d", undoResp.StatusCode)
+	}
+}
+
+func TestListFlowsIncludeGraphAndNilFlowEngine(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	// Empty graph list marshals cleanly as {"flows":[]}.
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/flows?include_graph=true", nil)
+	if st != http.StatusOK || strings.TrimSpace(string(raw)) != `{"flows":[]}` {
+		t.Fatalf("empty GET /flows?include_graph=true status=%d body=%s", st, string(raw))
+	}
+
+	// Invalid include_graph returns 400 bad_request.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows?include_graph=bogus", nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("bogus include_graph status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+
+	// Create origin session for run-first.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Flow origin session",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create origin session status=%d body=%s", st, string(raw))
+	}
+	var origin sessionView
+	if err := json.Unmarshal(raw, &origin); err != nil {
+		t.Fatalf("decode origin session: %v", err)
+	}
+
+	// Create two flow runs at the exact same created_at (FakeClock not advanced) to verify deterministic rowid tie ordering.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "run-first",
+		"primary_project_id": "pf",
+		"origin_session_id":  origin.ID,
+		"title":              "First run with graph",
+		"nodes": []map[string]any{
+			{"id": "n1a", "kind": "exec", "project_id": "pf", "backend": "local", "title": "Root node", "prompt_spec": "echo a"},
+			{"id": "n1b", "kind": "exec", "project_id": "pf", "title": "Branch B", "prompt_spec": "echo b", "depends_on": []string{"n1a"}},
+			{"id": "n1c", "kind": "exec", "project_id": "pf", "title": "Branch C", "prompt_spec": "echo c", "depends_on": []string{"n1a"}},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create run-first status=%d body=%s", st, string(raw))
+	}
+	var createdFirst flowRunJSON
+	if err := json.Unmarshal(raw, &createdFirst); err != nil {
+		t.Fatalf("decode run-first: %v", err)
+	}
+	if createdFirst.PrimaryProjectID == nil || *createdFirst.PrimaryProjectID != "pf" ||
+		createdFirst.OriginSessionID == nil || *createdFirst.OriginSessionID != origin.ID {
+		t.Fatalf("expected primary_project_id & origin_session_id from GetRun/CreateRun, got %+v", createdFirst)
+	}
+
+	if _, err := env.store.Writer().Exec(`UPDATE flow_nodes SET status = 'done', completed_order = 1 WHERE run_id = 'run-first' AND id = 'n1a';`); err != nil {
+		t.Fatalf("mark n1a done: %v", err)
+	}
+	if _, err := env.store.Writer().Exec(`UPDATE flow_nodes SET status = 'failed', error_summary = 'boom' WHERE run_id = 'run-first' AND id = 'n1b';`); err != nil {
+		t.Fatalf("mark n1b failed: %v", err)
+	}
+
+	// Second run with single node and zero edges at identical created_at.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "run-second",
+		"primary_project_id": "df",
+		"title":              "Second run no edges",
+		"nodes": []map[string]any{
+			{"id": "n2a", "kind": "exec", "project_id": "df", "title": "Solo node", "prompt_spec": "echo solo"},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create run-second status=%d body=%s", st, string(raw))
+	}
+
+	// Summary endpoint (default, false, 0) preserves deterministic tie order and origin_session_id.
+	for _, path := range []string{"/api/v1/flows", "/api/v1/flows?include_graph=false", "/api/v1/flows?include_graph=0"} {
+		st, raw = env.doJSON(http.MethodGet, path, nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, st, string(raw))
+		}
+		if strings.Contains(string(raw), `"nodes"`) {
+			t.Fatalf("expected summary view without nodes for %s, got %s", path, string(raw))
+		}
+		var sumResp struct {
+			Flows []flowSummaryView `json:"flows"`
+		}
+		if err := json.Unmarshal(raw, &sumResp); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		if len(sumResp.Flows) != 2 || sumResp.Flows[0].ID != "run-second" || sumResp.Flows[1].ID != "run-first" {
+			t.Fatalf("unexpected deterministic order on %s: %+v", path, sumResp.Flows)
+		}
+		if sumResp.Flows[0].OriginSessionID != nil {
+			t.Fatalf("expected nil origin_session_id on run-second, got %v", *sumResp.Flows[0].OriginSessionID)
+		}
+		if sumResp.Flows[1].OriginSessionID == nil || *sumResp.Flows[1].OriginSessionID != origin.ID {
+			t.Fatalf("expected origin_session_id %q on run-first, got %+v", origin.ID, sumResp.Flows[1].OriginSessionID)
+		}
+	}
+
+	// Graph endpoint (true and 1) returns full nodes, edges, origin_session_id, primary_project_id, and [] for empty edges.
+	for _, path := range []string{"/api/v1/flows?include_graph=true", "/api/v1/flows?include_graph=1"} {
+		st, raw = env.doJSON(http.MethodGet, path, nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, st, string(raw))
+		}
+		// Ensure empty edges slice marshals as [] rather than null.
+		var rawCheck struct {
+			Flows []map[string]json.RawMessage `json:"flows"`
+		}
+		if err := json.Unmarshal(raw, &rawCheck); err != nil {
+			t.Fatalf("decode raw %s: %v", path, err)
+		}
+		if len(rawCheck.Flows) != 2 || string(rawCheck.Flows[0]["edges"]) != "[]" {
+			t.Fatalf("expected run-second edges to marshal as [], got %s (full=%s)", string(rawCheck.Flows[0]["edges"]), string(raw))
+		}
+
+		var graphResp struct {
+			Flows []flowRunJSON `json:"flows"`
+		}
+		if err := json.Unmarshal(raw, &graphResp); err != nil {
+			t.Fatalf("decode graph %s: %v", path, err)
+		}
+		if len(graphResp.Flows) != 2 || graphResp.Flows[0].ID != "run-second" || graphResp.Flows[1].ID != "run-first" {
+			t.Fatalf("unexpected graph order on %s: %+v", path, graphResp.Flows)
+		}
+		r2 := graphResp.Flows[0]
+		if r2.PrimaryProjectID == nil || *r2.PrimaryProjectID != "df" || r2.OriginSessionID != nil || len(r2.Nodes) != 1 || r2.Nodes[0].ID != "n2a" || len(r2.Edges) != 0 {
+			t.Fatalf("unexpected run-second graph: %+v", r2)
+		}
+		r1 := graphResp.Flows[1]
+		if r1.PrimaryProjectID == nil || *r1.PrimaryProjectID != "pf" || r1.OriginSessionID == nil || *r1.OriginSessionID != origin.ID {
+			t.Fatalf("unexpected run-first header: %+v", r1)
+		}
+		if len(r1.Nodes) != 3 || r1.Nodes[0].ID != "n1a" || r1.Nodes[0].CompletedOrder == nil || *r1.Nodes[0].CompletedOrder != 1 || r1.Nodes[0].Backend != "local" {
+			t.Fatalf("unexpected run-first nodes[0]: %+v", r1.Nodes)
+		}
+		if r1.Nodes[1].ID != "n1b" || r1.Nodes[1].ErrorSummary != "boom" || r1.Nodes[2].ID != "n1c" {
+			t.Fatalf("unexpected run-first remaining nodes: %+v", r1.Nodes)
+		}
+		if len(r1.Edges) != 2 || r1.Edges[0] != (flowEdgeJSON{From: "n1a", To: "n1b"}) || r1.Edges[1] != (flowEdgeJSON{From: "n1a", To: "n1c"}) {
+			t.Fatalf("unexpected run-first edges: %+v", r1.Edges)
+		}
+	}
+
+	// Verify include_graph=true succeeds when s.flow == nil and flow_node_meta table does NOT exist.
+	noFlowTmp := t.TempDir()
+	noFlowBlobs, err := blobs.NewStore(filepath.Join(noFlowTmp, "blobs"))
+	if err != nil {
+		t.Fatalf("new blobs store: %v", err)
+	}
+	noFlowStore, err := db.Open(context.Background(), filepath.Join(noFlowTmp, "core.db"), noFlowBlobs, db.WithClock(env.clock))
+	if err != nil {
+		t.Fatalf("open fresh store: %v", err)
+	}
+	defer func() {
+		if cerr := noFlowStore.Close(); cerr != nil {
+			t.Errorf("close fresh store: %v", cerr)
+		}
+	}()
+	var metaTableCount int
+	if err := noFlowStore.Reader().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='flow_node_meta';`).Scan(&metaTableCount); err != nil || metaTableCount != 0 {
+		t.Fatalf("expected no flow_node_meta table, got count=%d err=%v", metaTableCount, err)
+	}
+	nowUnix := env.clock.Now().Unix()
+	if _, err := noFlowStore.Writer().Exec(`
+		INSERT INTO flow_runs(id, primary_project_id, linked_project_ids, origin_session_id, title, current_wave, total_waves, status, created_at)
+		VALUES ('nil-flow-run', NULL, '[]', NULL, 'No engine run', 1, 2, 'running', ?);
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, lock_class, title, prompt_spec, status, resolution_state, completed_order, updated_at)
+		VALUES ('nf-a', 'nil-flow-run', 1, 'exec', 'light', 'Step A', 'echo a', 'done', 'unresolved', 1, ?);
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, lock_class, title, prompt_spec, status, resolution_state, completed_order, updated_at)
+		VALUES ('nf-b', 'nil-flow-run', 2, 'exec', 'light', 'Step B', 'echo b', 'queued', 'unresolved', NULL, ?);
+		INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES ('nil-flow-run', 'nf-a', 'nf-b');`,
+		nowUnix, nowUnix, nowUnix,
+	); err != nil {
+		t.Fatalf("seed nil-flow store: %v", err)
+	}
+
+	nilFlowSrv, err := New(Options{
+		Bundle:    env.server.bundle,
+		ConfigDir: env.configDir,
+		Store:     noFlowStore,
+		Blobs:     noFlowBlobs,
+		Clock:     env.clock,
+		Flow:      nil,
+	})
+	if err != nil {
+		t.Fatalf("new nil-flow server: %v", err)
+	}
+	nilTS := httptest.NewServer(nilFlowSrv.Handler())
+	defer nilTS.Close()
+
+	resp, err := nilTS.Client().Get(nilTS.URL + "/api/v1/flows?include_graph=true")
+	if err != nil {
+		t.Fatalf("GET nil-flow include_graph: %v", err)
+	}
+	body, rerr := io.ReadAll(resp.Body)
+	cerr := resp.Body.Close()
+	if rerr != nil || cerr != nil {
+		t.Fatalf("read/close nil-flow body: read=%v close=%v", rerr, cerr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("nil-flow GET /flows?include_graph=true status=%d body=%s", resp.StatusCode, string(body))
+	}
+	var nilGraph struct {
+		Flows []flowRunJSON `json:"flows"`
+	}
+	if err := json.Unmarshal(body, &nilGraph); err != nil {
+		t.Fatalf("decode nil-flow graph: %v body=%s", err, string(body))
+	}
+	if len(nilGraph.Flows) != 1 || nilGraph.Flows[0].ID != "nil-flow-run" ||
+		len(nilGraph.Flows[0].Nodes) != 2 || nilGraph.Flows[0].Nodes[0].ID != "nf-a" ||
+		nilGraph.Flows[0].Nodes[0].Backend != "" || nilGraph.Flows[0].Nodes[1].ID != "nf-b" ||
+		len(nilGraph.Flows[0].Edges) != 1 || nilGraph.Flows[0].Edges[0] != (flowEdgeJSON{From: "nf-a", To: "nf-b"}) {
+		t.Fatalf("unexpected nil-flow graph payload: %+v", nilGraph.Flows)
+	}
+}
+
+func TestListSessionsExcludeFlowFiltering(t *testing.T) {
+	baseEnv := newTestEnv(t, envConfig{})
+
+	// Build an isolated read-only archive DB containing both non-flow (including NULL source) and flow archived sessions.
+	tmp := t.TempDir()
+	archPath := filepath.Join(tmp, "archive-flow.db")
+	archConn, err := sql.Open("sqlite", "file:"+archPath+"?_pragma=journal_mode(DELETE)&_pragma=foreign_keys(1)")
+	if err != nil {
+		t.Fatalf("open archive db: %v", err)
+	}
+	archDDL := `
+		CREATE TABLE archived_sessions (
+			id TEXT PRIMARY KEY,
+			source TEXT,
+			model TEXT,
+			title TEXT,
+			project_tokens TEXT NOT NULL DEFAULT 'proj:GENERAL',
+			started_at REAL,
+			ended_at REAL,
+			end_reason TEXT,
+			message_count INTEGER,
+			updated_at INTEGER NOT NULL
+		);
+		CREATE VIRTUAL TABLE archived_events_fts USING fts5(
+			session_id UNINDEXED, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text,
+			tokenize = 'trigram'
+		);
+		INSERT INTO archived_sessions(id, source, model, title, project_tokens, message_count, updated_at)
+		VALUES ('arch-user-01', 'legacy', 'model-a', 'Archived user chat', 'proj:GENERAL', 2, 1700000010);
+		INSERT INTO archived_events_fts(session_id, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text)
+		VALUES ('arch-user-01', 'proj:GENERAL', 'Archived user chat', 'flowfiltermarker user archived note', '', '');
+
+		INSERT INTO archived_sessions(id, source, model, title, project_tokens, message_count, updated_at)
+		VALUES ('arch-null-src', NULL, 'model-a', 'Archived null source chat', 'proj:GENERAL', 1, 1700000011);
+		INSERT INTO archived_events_fts(session_id, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text)
+		VALUES ('arch-null-src', 'proj:GENERAL', 'Archived null source chat', 'flowfiltermarker null source note', '', '');
+
+		INSERT INTO archived_sessions(id, source, model, title, project_tokens, message_count, updated_at)
+		VALUES ('arch-flow-01', 'flow', 'model-a', 'Archived flow worker', 'proj:GENERAL', 3, 1700000012);
+		INSERT INTO archived_events_fts(session_id, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text)
+		VALUES ('arch-flow-01', 'proj:GENERAL', 'Archived flow worker', 'flowfiltermarker archived worker note', '', '');
+	`
+	if _, err := archConn.Exec(archDDL); err != nil {
+		cerr := archConn.Close()
+		t.Fatalf("seed archive db: %v (close: %v)", err, cerr)
+	}
+	if err := archConn.Close(); err != nil {
+		t.Fatalf("close archive db: %v", err)
+	}
+	if err := os.Chmod(archPath, 0o444); err != nil {
+		t.Fatalf("chmod archive db: %v", err)
+	}
+
+	bs, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("new blobs store: %v", err)
+	}
+	store, err := db.Open(context.Background(), filepath.Join(tmp, "core.db"), bs,
+		db.WithClock(baseEnv.clock),
+		db.WithArchiveDBPath(archPath),
+	)
+	if err != nil {
+		t.Fatalf("open store with archive: %v", err)
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	}()
+
+	srv, err := New(Options{
+		Bundle:    baseEnv.server.bundle,
+		ConfigDir: baseEnv.configDir,
+		Store:     store,
+		Blobs:     bs,
+		Clock:     baseEnv.clock,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	if err := srv.SyncProjects(context.Background()); err != nil {
+		t.Fatalf("sync projects: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	defer ts.Close()
+
+	nowUnix := baseEnv.clock.Now().Unix()
+	insertSession := func(id, source string, activeRun, flowNode *string, attnState string, updatedAt int64) {
+		t.Helper()
+		if _, err := store.Writer().Exec(`
+			INSERT INTO sessions(
+				id, primary_project_id, linked_project_ids, active_flow_run_id, flow_node_id,
+				title, source, task_kind, mode, unattended_mode, worktree_path,
+				role_id, engine_id, model_id, behavior_profile_id, attention_state, updated_at
+			) VALUES (?, 'pf', '[]', ?, ?, ?, ?, 'general', 'act', 0, ?, 'implementer', 'eng-a', 'model-a', 'default-prof', ?, ?);`,
+			id, activeRun, flowNode, "Session "+id, source, baseEnv.repoPF, attnState, updatedAt,
+		); err != nil {
+			t.Fatalf("insert session %s: %v", id, err)
+		}
+	}
+	runRef := "flow-run-live"
+	nodeRef := "node-build"
+	blankNode := "   "
+	insertSession("web-launcher", "web", &runRef, nil, "idle", nowUnix)
+	insertSession("web-blank-node", "web", &runRef, &blankNode, "idle", nowUnix-1)
+	insertSession("flow-src-worker", "flow", &runRef, nil, "idle", nowUnix-2)
+	insertSession("flow-node-worker", "web", &runRef, &nodeRef, "running", nowUnix-3)
+	insertSession("flow-archived-live", "flow", &runRef, &nodeRef, "archived", nowUnix-4)
+
+	getIDs := func(path string) (int, []byte, map[string]bool) {
+		t.Helper()
+		rp, err := ts.Client().Get(ts.URL + path)
+		if err != nil {
+			t.Fatalf("GET %s: %v", path, err)
+		}
+		b, rerr := io.ReadAll(rp.Body)
+		cerr := rp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close %s: read=%v close=%v", path, rerr, cerr)
+		}
+		ids := make(map[string]bool)
+		if rp.StatusCode == http.StatusOK {
+			var resp struct {
+				Sessions []sessionView `json:"sessions"`
+			}
+			if jerr := json.Unmarshal(b, &resp); jerr != nil {
+				t.Fatalf("decode %s: %v body=%s", path, jerr, string(b))
+			}
+			for _, sv := range resp.Sessions {
+				ids[sv.ID] = true
+			}
+		}
+		return rp.StatusCode, b, ids
+	}
+
+	// Invalid exclude_flow returns 400 bad_request.
+	st, raw, _ := getIDs("/api/v1/sessions?exclude_flow=invalid")
+	if st != http.StatusBadRequest {
+		t.Fatalf("invalid exclude_flow status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+
+	// Default / false / 0 returns all active live sessions including flow workers.
+	for _, path := range []string{"/api/v1/sessions", "/api/v1/sessions?exclude_flow=false", "/api/v1/sessions?exclude_flow=0"} {
+		st, raw, ids := getIDs(path)
+		if st != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, st, string(raw))
+		}
+		for _, want := range []string{"web-launcher", "web-blank-node", "flow-src-worker", "flow-node-worker"} {
+			if !ids[want] {
+				t.Fatalf("GET %s missing %q: ids=%v", path, want, ids)
+			}
+		}
+		if ids["flow-archived-live"] {
+			t.Fatalf("GET %s unexpectedly included archived live row: ids=%v", path, ids)
+		}
+	}
+
+	// exclude_flow=true / 1 excludes source="flow" and non-empty flow_node_id, but KEEPS web launcher with active_flow_run_id set.
+	for _, path := range []string{"/api/v1/sessions?exclude_flow=true", "/api/v1/sessions?exclude_flow=1"} {
+		st, raw, ids := getIDs(path)
+		if st != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, st, string(raw))
+		}
+		if !ids["web-launcher"] || !ids["web-blank-node"] {
+			t.Fatalf("GET %s dropped non-worker web sessions: ids=%v", path, ids)
+		}
+		if ids["flow-src-worker"] || ids["flow-node-worker"] || ids["flow-archived-live"] {
+			t.Fatalf("GET %s leaked flow worker sessions: ids=%v", path, ids)
+		}
+	}
+
+	// include_archive=true & exclude_flow=true (non-FTS archive branch) excludes archived source="flow" and archived live flow worker.
+	st, raw, ids := getIDs("/api/v1/sessions?include_archive=true&exclude_flow=true")
+	if st != http.StatusOK {
+		t.Fatalf("GET include_archive+exclude_flow status=%d body=%s", st, string(raw))
+	}
+	for _, want := range []string{"web-launcher", "web-blank-node", "arch-user-01", "arch-null-src"} {
+		if !ids[want] {
+			t.Fatalf("include_archive+exclude_flow missing %q: ids=%v", want, ids)
+		}
+	}
+	for _, banned := range []string{"flow-src-worker", "flow-node-worker", "flow-archived-live", "arch-flow-01"} {
+		if ids[banned] {
+			t.Fatalf("include_archive+exclude_flow leaked %q: ids=%v", banned, ids)
+		}
+	}
+
+	// include_archive=true & exclude_flow=false includes archived source="flow".
+	st, raw, ids = getIDs("/api/v1/sessions?include_archive=true&exclude_flow=false")
+	if st != http.StatusOK {
+		t.Fatalf("GET include_archive+exclude_flow=false status=%d body=%s", st, string(raw))
+	}
+	if !ids["arch-flow-01"] || !ids["flow-archived-live"] {
+		t.Fatalf("include_archive+exclude_flow=false missing archived flow rows: ids=%v", ids)
+	}
+
+	// FTS branch: include_archive=true&exclude_flow=true&q=flowfiltermarker excludes arch-flow-01 while keeping arch-user-01 & arch-null-src.
+	st, raw, ids = getIDs("/api/v1/sessions?include_archive=true&exclude_flow=true&q=flowfiltermarker")
+	if st != http.StatusOK {
+		t.Fatalf("GET archive FTS + exclude_flow=true status=%d body=%s", st, string(raw))
+	}
+	if !ids["arch-user-01"] || !ids["arch-null-src"] || ids["arch-flow-01"] {
+		t.Fatalf("archive FTS + exclude_flow=true unexpected ids: %v", ids)
+	}
+
+	// FTS branch without exclude_flow returns arch-flow-01 as well.
+	st, raw, ids = getIDs("/api/v1/sessions?include_archive=true&exclude_flow=false&q=flowfiltermarker")
+	if st != http.StatusOK {
+		t.Fatalf("GET archive FTS + exclude_flow=false status=%d body=%s", st, string(raw))
+	}
+	if !ids["arch-user-01"] || !ids["arch-null-src"] || !ids["arch-flow-01"] {
+		t.Fatalf("archive FTS + exclude_flow=false unexpected ids: %v", ids)
 	}
 }

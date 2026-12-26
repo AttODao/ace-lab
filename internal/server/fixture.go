@@ -220,18 +220,37 @@ func SeedFixture(ctx context.Context, s *Server) error {
 		}
 	}
 
-	// 4. Seed 2-zone Flow DAG (done left zone + running/failed/queued right zone).
+	// 4. Seed idle flow worker session and 2-zone Flow DAGs (active + completed).
+	workerSID := "fix-flow-worker-01"
+	workerWT := s.scratchDirForSession(workerSID)
+	if firstProjID != nil {
+		workerWT = s.cfg.Projects[0].RootPath
+	} else if err := os.MkdirAll(workerWT, 0o700); err != nil {
+		return fmt.Errorf("fixture: mkdir flow worker scratch: %w", err)
+	}
+	if _, err := s.store.Writer().ExecContext(ctx, `
+		INSERT OR REPLACE INTO sessions(
+			id, primary_project_id, linked_project_ids, active_flow_run_id, flow_node_id, title, source, task_kind, mode, unattended_mode,
+			worktree_path, role_id, engine_id, model_id, behavior_profile_id,
+			attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
+		) VALUES (?, ?, '[]', 'fix-flow-01', 'plan', 'Flow worker: Draft implementation plan', 'flow', 'feature', 'act', 0, ?, ?, ?, ?, ?, 'idle', 1, 12, 0, ?);`,
+		workerSID, firstProjID, workerWT, roleID, engineID, modelID, profID, nowUnix-90,
+	); err != nil {
+		return fmt.Errorf("fixture: insert flow worker session: %w", err)
+	}
+
 	if s.flow != nil {
+		projStr := ""
+		if firstProjID != nil {
+			projStr = *firstProjID
+		}
+
 		runID := "fix-flow-01"
 		var existing int
 		if qerr := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_runs WHERE id = ?;`, runID).Scan(&existing); qerr != nil {
 			return qerr
 		}
 		if existing == 0 {
-			projStr := ""
-			if firstProjID != nil {
-				projStr = *firstProjID
-			}
 			if _, err := s.flow.CreateRun(ctx, flow.RunSpec{
 				ID:               runID,
 				PrimaryProjectID: firstProjID,
@@ -249,7 +268,7 @@ func SeedFixture(ctx context.Context, s *Server) error {
 			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_runs SET status = 'running', current_wave = 3 WHERE id = ?;`, runID); err != nil {
 				return err
 			}
-			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', completed_order = 1 WHERE run_id = ? AND id = 'plan';`, runID); err != nil {
+			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', completed_order = 1, worker_session_id = ? WHERE run_id = ? AND id = 'plan';`, workerSID, runID); err != nil {
 				return err
 			}
 			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', completed_order = 2 WHERE run_id = ? AND id = 'build';`, runID); err != nil {
@@ -259,6 +278,46 @@ func SeedFixture(ctx context.Context, s *Server) error {
 				return err
 			}
 			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'failed', resolution_state = 'unresolved', error_summary = '1 visual diff exceeded threshold' WHERE run_id = ? AND id = 'test';`, runID); err != nil {
+				return err
+			}
+		} else {
+			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET worker_session_id = ? WHERE run_id = ? AND id = 'plan';`, workerSID, runID); err != nil {
+				return err
+			}
+		}
+
+		// Seed an earlier completed flow run (fix-flow-02) across 2 waves with 3 nodes and edges.
+		run2ID := "fix-flow-02"
+		var existing2 int
+		if qerr := s.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_runs WHERE id = ?;`, run2ID).Scan(&existing2); qerr != nil {
+			return qerr
+		}
+		if existing2 == 0 {
+			if _, err := s.flow.CreateRun(ctx, flow.RunSpec{
+				ID:               run2ID,
+				PrimaryProjectID: firstProjID,
+				Title:            "Preflight Schema & Lint Gate",
+				Nodes: []flow.NodeSpec{
+					{ID: "preflight-schema", Kind: flow.NodeKindExec, ProjectID: projStr, LockClass: "light", Title: "Validate SQLite schema", PromptSpec: "echo schema"},
+					{ID: "preflight-lint", Kind: flow.NodeKindExec, ProjectID: projStr, LockClass: "light", Title: "Run static linter", PromptSpec: "echo lint"},
+					{ID: "preflight-gate", Kind: flow.NodeKindExec, ProjectID: projStr, LockClass: "light", Title: "Verify preflight gate", PromptSpec: "echo gate", DependsOn: []string{"preflight-schema", "preflight-lint"}},
+				},
+			}); err != nil {
+				return fmt.Errorf("fixture: create flow run %s: %w", run2ID, err)
+			}
+			if _, err := s.store.Writer().ExecContext(ctx,
+				`UPDATE flow_runs SET status = 'completed', current_wave = 2, created_at = ?, finished_at = ? WHERE id = ?;`,
+				nowUnix-180, nowUnix-120, run2ID,
+			); err != nil {
+				return err
+			}
+			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', completed_order = 1, updated_at = ? WHERE run_id = ? AND id = 'preflight-schema';`, nowUnix-160, run2ID); err != nil {
+				return err
+			}
+			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', completed_order = 2, updated_at = ? WHERE run_id = ? AND id = 'preflight-lint';`, nowUnix-150, run2ID); err != nil {
+				return err
+			}
+			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', completed_order = 3, updated_at = ? WHERE run_id = ? AND id = 'preflight-gate';`, nowUnix-120, run2ID); err != nil {
 				return err
 			}
 		}

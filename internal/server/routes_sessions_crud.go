@@ -297,6 +297,18 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	excludeFlow := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("exclude_flow")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "true", "1":
+			excludeFlow = true
+		case "false", "0":
+			excludeFlow = false
+		default:
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid exclude_flow value")
+			return
+		}
+	}
 
 	projMap, _, err := s.loadProjectMap(ctx)
 	if err != nil {
@@ -328,6 +340,9 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 		if !includeArchive && row.AttentionState == "archived" {
 			continue
 		}
+		if excludeFlow && isFlowWorkerSessionRow(row) {
+			continue
+		}
 		sv := toSessionView(row, projMap)
 		if projectFilter != "ALL" {
 			if projectFilter == "GENERAL" {
@@ -347,7 +362,7 @@ func (s *Server) handleListSessions(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if includeArchive && s.store.Archive() != nil {
-		archViews, aerr := s.queryArchiveSessions(ctx, projectFilter, query)
+		archViews, aerr := s.queryArchiveSessions(ctx, projectFilter, query, excludeFlow)
 		if aerr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "archive_error", aerr.Error())
 			return

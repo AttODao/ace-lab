@@ -27,6 +27,7 @@ func (s *Server) registerFlowRoutes() {
 type flowSummaryView struct {
 	ID               string  `json:"id"`
 	PrimaryProjectID *string `json:"primary_project_id"`
+	OriginSessionID  *string `json:"origin_session_id,omitempty"`
 	Title            string  `json:"title"`
 	CurrentWave      int     `json:"current_wave"`
 	TotalWaves       int     `json:"total_waves"`
@@ -36,11 +37,11 @@ type flowSummaryView struct {
 }
 
 func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flowSummaryView, error) {
-	q := `SELECT id, primary_project_id, title, current_wave, total_waves, status, created_at, finished_at FROM flow_runs`
+	q := `SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at FROM flow_runs`
 	if activeOnly {
 		q += ` WHERE status IN ('queued', 'running', 'failed')`
 	}
-	q += ` ORDER BY created_at DESC LIMIT 100;`
+	q += ` ORDER BY created_at DESC, rowid DESC LIMIT 100;`
 	rows, err := s.store.Reader().QueryContext(ctx, q)
 	if err != nil {
 		return nil, fmt.Errorf("server: query flow_runs: %w", err)
@@ -48,13 +49,14 @@ func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flow
 	out := []flowSummaryView{}
 	for rows.Next() {
 		var fv flowSummaryView
-		var proj sql.NullString
+		var proj, originSID sql.NullString
 		var fin sql.NullInt64
-		if serr := rows.Scan(&fv.ID, &proj, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &fv.CreatedAt, &fin); serr != nil {
+		if serr := rows.Scan(&fv.ID, &proj, &originSID, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &fv.CreatedAt, &fin); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
 		fv.PrimaryProjectID = nullStrPtr(proj)
+		fv.OriginSessionID = nullStrPtr(originSID)
 		if fin.Valid {
 			v := fin.Int64
 			fv.FinishedAt = &v
@@ -71,7 +73,175 @@ func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flow
 	return out, nil
 }
 
+func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) {
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at
+		FROM flow_runs
+		ORDER BY created_at DESC, rowid DESC
+		LIMIT 100;`)
+	if err != nil {
+		return nil, fmt.Errorf("server: query flow_runs: %w", err)
+	}
+	runs := []flowRunJSON{}
+	idxByID := make(map[string]int)
+	var args []any
+	for rows.Next() {
+		var fr flowRunJSON
+		var proj, originSID sql.NullString
+		var fin sql.NullInt64
+		if serr := rows.Scan(&fr.ID, &proj, &originSID, &fr.Title, &fr.CurrentWave, &fr.TotalWaves, &fr.Status, &fr.CreatedAt, &fin); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(serr, cerr)
+		}
+		fr.PrimaryProjectID = nullStrPtr(proj)
+		fr.OriginSessionID = nullStrPtr(originSID)
+		if fin.Valid {
+			v := fin.Int64
+			fr.FinishedAt = &v
+		}
+		fr.Nodes = []flowNodeJSON{}
+		fr.Edges = []flowEdgeJSON{}
+		idxByID[fr.ID] = len(runs)
+		runs = append(runs, fr)
+		args = append(args, fr.ID)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, cerr
+	}
+	if len(runs) == 0 {
+		return runs, nil
+	}
+
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(runs)), ",")
+	var nodeSQL string
+	if s.flow != nil {
+		nodeSQL = `
+			SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
+			       n.lock_class, COALESCE(m.backend, ''), n.resource_lock, n.title, n.prompt_spec,
+			       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
+			       n.completed_order, n.error_summary, n.updated_at
+			FROM flow_nodes n
+			LEFT JOIN flow_node_meta m ON m.run_id = n.run_id AND m.node_id = n.id
+			WHERE n.run_id IN (` + placeholders + `)
+			ORDER BY CASE WHEN n.completed_order IS NULL THEN 1 ELSE 0 END ASC,
+			         n.completed_order ASC,
+			         n.wave_index ASC,
+			         n.id ASC;`
+	} else {
+		nodeSQL = `
+			SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
+			       n.lock_class, '', n.resource_lock, n.title, n.prompt_spec,
+			       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
+			       n.completed_order, n.error_summary, n.updated_at
+			FROM flow_nodes n
+			WHERE n.run_id IN (` + placeholders + `)
+			ORDER BY CASE WHEN n.completed_order IS NULL THEN 1 ELSE 0 END ASC,
+			         n.completed_order ASC,
+			         n.wave_index ASC,
+			         n.id ASC;`
+	}
+	nrows, err := s.store.Reader().QueryContext(ctx, nodeSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("server: query flow_nodes: %w", err)
+	}
+	for nrows.Next() {
+		var fn flowNodeJSON
+		var projID, repoPath, wtPath, resLock, workerSID, errSum sql.NullString
+		var compOrder sql.NullInt64
+		if serr := nrows.Scan(
+			&fn.ID, &fn.RunID, &fn.WaveIndex, &fn.Kind, &projID, &repoPath, &wtPath,
+			&fn.LockClass, &fn.Backend, &resLock, &fn.Title, &fn.PromptSpec,
+			&workerSID, &fn.Status, &fn.ResolutionState, &fn.ConsecutiveGateFailures,
+			&compOrder, &errSum, &fn.UpdatedAt,
+		); serr != nil {
+			cerr := nrows.Close()
+			return nil, errors.Join(serr, cerr)
+		}
+		fn.ProjectID = nullStrPtr(projID)
+		if repoPath.Valid {
+			fn.RepoPath = repoPath.String
+		}
+		if wtPath.Valid {
+			fn.WorktreePath = wtPath.String
+		}
+		if resLock.Valid {
+			fn.ResourceLock = resLock.String
+		}
+		fn.WorkerSessionID = nullStrPtr(workerSID)
+		if compOrder.Valid {
+			v := compOrder.Int64
+			fn.CompletedOrder = &v
+		}
+		if errSum.Valid {
+			fn.ErrorSummary = errSum.String
+		}
+		if idx, ok := idxByID[fn.RunID]; ok {
+			runs[idx].Nodes = append(runs[idx].Nodes, fn)
+		}
+	}
+	if rerr := nrows.Err(); rerr != nil {
+		cerr := nrows.Close()
+		return nil, errors.Join(rerr, cerr)
+	}
+	if cerr := nrows.Close(); cerr != nil {
+		return nil, cerr
+	}
+
+	edgeSQL := `
+		SELECT run_id, from_node_id, to_node_id
+		FROM flow_edges
+		WHERE run_id IN (` + placeholders + `)
+		ORDER BY run_id, from_node_id, to_node_id;`
+	erows, err := s.store.Reader().QueryContext(ctx, edgeSQL, args...)
+	if err != nil {
+		return nil, fmt.Errorf("server: query flow_edges: %w", err)
+	}
+	for erows.Next() {
+		var runID, fromID, toID string
+		if serr := erows.Scan(&runID, &fromID, &toID); serr != nil {
+			cerr := erows.Close()
+			return nil, errors.Join(serr, cerr)
+		}
+		if idx, ok := idxByID[runID]; ok {
+			runs[idx].Edges = append(runs[idx].Edges, flowEdgeJSON{From: fromID, To: toID})
+		}
+	}
+	if rerr := erows.Err(); rerr != nil {
+		cerr := erows.Close()
+		return nil, errors.Join(rerr, cerr)
+	}
+	if cerr := erows.Close(); cerr != nil {
+		return nil, cerr
+	}
+	return runs, nil
+}
+
 func (s *Server) handleListFlows(w http.ResponseWriter, r *http.Request) {
+	includeGraph := false
+	if raw := strings.TrimSpace(r.URL.Query().Get("include_graph")); raw != "" {
+		switch strings.ToLower(raw) {
+		case "true", "1":
+			includeGraph = true
+		case "false", "0":
+			includeGraph = false
+		default:
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid include_graph value")
+			return
+		}
+	}
+	if includeGraph {
+		flows, err := s.listFlowsWithGraph(r.Context())
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]any{"flows": flows})
+		return
+	}
 	flows, err := s.listFlowSummaries(r.Context(), false)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
@@ -108,15 +278,17 @@ type flowNodeJSON struct {
 }
 
 type flowRunJSON struct {
-	ID          string         `json:"id"`
-	Title       string         `json:"title"`
-	CurrentWave int            `json:"current_wave"`
-	TotalWaves  int            `json:"total_waves"`
-	Status      string         `json:"status"`
-	CreatedAt   int64          `json:"created_at"`
-	FinishedAt  *int64         `json:"finished_at,omitempty"`
-	Nodes       []flowNodeJSON `json:"nodes"`
-	Edges       []flowEdgeJSON `json:"edges"`
+	ID               string         `json:"id"`
+	PrimaryProjectID *string        `json:"primary_project_id"`
+	OriginSessionID  *string        `json:"origin_session_id,omitempty"`
+	Title            string         `json:"title"`
+	CurrentWave      int            `json:"current_wave"`
+	TotalWaves       int            `json:"total_waves"`
+	Status           string         `json:"status"`
+	CreatedAt        int64          `json:"created_at"`
+	FinishedAt       *int64         `json:"finished_at,omitempty"`
+	Nodes            []flowNodeJSON `json:"nodes"`
+	Edges            []flowEdgeJSON `json:"edges"`
 }
 
 func toFlowNodeJSON(n flow.NodeView) flowNodeJSON {
@@ -153,15 +325,17 @@ func toFlowRunJSON(rv flow.RunView) flowRunJSON {
 		edges[i] = flowEdgeJSON{From: e.From, To: e.To}
 	}
 	return flowRunJSON{
-		ID:          rv.ID,
-		Title:       rv.Title,
-		CurrentWave: rv.CurrentWave,
-		TotalWaves:  rv.TotalWaves,
-		Status:      rv.Status,
-		CreatedAt:   rv.CreatedAt,
-		FinishedAt:  rv.FinishedAt,
-		Nodes:       nodes,
-		Edges:       edges,
+		ID:               rv.ID,
+		PrimaryProjectID: rv.PrimaryProjectID,
+		OriginSessionID:  rv.OriginSessionID,
+		Title:            rv.Title,
+		CurrentWave:      rv.CurrentWave,
+		TotalWaves:       rv.TotalWaves,
+		Status:           rv.Status,
+		CreatedAt:        rv.CreatedAt,
+		FinishedAt:       rv.FinishedAt,
+		Nodes:            nodes,
+		Edges:            edges,
 	}
 }
 

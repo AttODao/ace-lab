@@ -330,16 +330,25 @@ func (e *FlowEngine) publishFlowProgress(ctx context.Context, runID, summary str
 // ordered by wave_index ASC, id ASC) and edges.
 func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) {
 	var rv RunView
+	var primaryProj, originSID sql.NullString
 	var finished sql.NullInt64
 	err := e.store.Reader().QueryRowContext(ctx,
-		`SELECT id, title, current_wave, total_waves, status, created_at, finished_at FROM flow_runs WHERE id = ?;`,
+		`SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at FROM flow_runs WHERE id = ?;`,
 		runID,
-	).Scan(&rv.ID, &rv.Title, &rv.CurrentWave, &rv.TotalWaves, &rv.Status, &rv.CreatedAt, &finished)
+	).Scan(&rv.ID, &primaryProj, &originSID, &rv.Title, &rv.CurrentWave, &rv.TotalWaves, &rv.Status, &rv.CreatedAt, &finished)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RunView{}, fmt.Errorf("%w: %s", ErrFlowRunNotFound, runID)
 	}
 	if err != nil {
 		return RunView{}, fmt.Errorf("flow: query flow_run %s: %w", runID, err)
+	}
+	if primaryProj.Valid && primaryProj.String != "" {
+		v := primaryProj.String
+		rv.PrimaryProjectID = &v
+	}
+	if originSID.Valid && originSID.String != "" {
+		v := originSID.String
+		rv.OriginSessionID = &v
 	}
 	if finished.Valid {
 		v := finished.Int64

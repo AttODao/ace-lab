@@ -98,15 +98,17 @@ type NodeView struct {
 
 // RunView describes a persisted flow_runs row plus its nodes and edges.
 type RunView struct {
-	ID          string
-	Title       string
-	CurrentWave int
-	TotalWaves  int
-	Status      string
-	CreatedAt   int64
-	FinishedAt  *int64
-	Nodes       []NodeView
-	Edges       []EdgeSpec
+	ID               string
+	PrimaryProjectID *string
+	OriginSessionID  *string
+	Title            string
+	CurrentWave      int
+	TotalWaves       int
+	Status           string
+	CreatedAt        int64
+	FinishedAt       *int64
+	Nodes            []NodeView
+	Edges            []EdgeSpec
 }
 
 func validateSafeToken(field, val string) error {
