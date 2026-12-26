@@ -75,19 +75,31 @@ func WithNodeExecutor(exec NodeExecutor) EngineOption {
 	}
 }
 
+// WithSelector attaches a gate.Selector used by NodeKindSelect nodes when >= 2 candidates pass.
+func WithSelector(sel gate.Selector) EngineOption {
+	return func(e *FlowEngine) { e.selector = sel }
+}
+
+// WithQuotaRemainingFunc attaches a quota check invoked by NodeKindSelect before spending selector tokens.
+func WithQuotaRemainingFunc(fn func(ctx context.Context) (float64, error)) EngineOption {
+	return func(e *FlowEngine) { e.quotaRemainingFn = fn }
+}
+
 // FlowEngine schedules multi-wave DAG runs, manages 2-zone completed_order,
 // coordinates agent/exec zero-ACP separation, and synchronizes resolution_state with outbox.
 type FlowEngine struct {
-	store         *db.Store
-	clock         config.Clock
-	worktreesRoot string
-	backend       gate.ExecutionBackend
-	agents        AgentNodeRunner
-	bus           *notify.EventBus
-	outbox        *notify.OutboxWorker
-	checkpoints   *ship.CheckpointManager
-	autoRepair    bool
-	executors     map[string]NodeExecutor
+	store            *db.Store
+	clock            config.Clock
+	worktreesRoot    string
+	backend          gate.ExecutionBackend
+	agents           AgentNodeRunner
+	selector         gate.Selector
+	quotaRemainingFn func(ctx context.Context) (float64, error)
+	bus              *notify.EventBus
+	outbox           *notify.OutboxWorker
+	checkpoints      *ship.CheckpointManager
+	autoRepair       bool
+	executors        map[string]NodeExecutor
 
 	mu            sync.Mutex
 	activeRuns    map[string]*activeRun
@@ -125,6 +137,7 @@ func NewFlowEngine(store *db.Store, opts ...EngineOption) (*FlowEngine, error) {
 	}
 	e.executors[NodeKindAgent] = &agentNodeExecutor{e: e}
 	e.executors[NodeKindExec] = &execNodeExecutor{e: e}
+	e.executors[NodeKindSelect] = &selectNodeExecutor{e: e}
 	for _, opt := range opts {
 		if opt != nil {
 			opt(e)
