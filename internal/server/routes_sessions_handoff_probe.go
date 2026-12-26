@@ -460,6 +460,9 @@ func (s *Server) dispatchHandoffReplyTurn(
 			s.reportErr(eerr)
 		}
 	}
+	if !s.fixtureMode && s.acp != nil && !s.IsDraining() {
+		s.tryDrainPromptQueue(ctx, row.ID, false)
+	}
 	resp["dispatched"] = true
 	resp["delivery"] = "queue"
 	resp["queue_id"] = qid

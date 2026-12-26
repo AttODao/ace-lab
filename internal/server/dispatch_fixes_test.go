@@ -4452,3 +4452,960 @@ func TestCarbonP14DirtyACPRefClearedOnErrorExternalCancelAndPostSnapshotStopAll(
 		}
 	})
 }
+
+type hookNowClock struct {
+	*config.FakeClock
+	onNow func()
+}
+
+func (c *hookNowClock) Now() time.Time {
+	if c.onNow != nil {
+		c.onNow()
+	}
+	return c.FakeClock.Now()
+}
+
+// Remaining P1-1:
+// (a) An in-flight turn failing while the session is in 'waiting_exec' transitions SQLite to
+// 'errored' BEFORE publishing the "error" event on EventBus, clears acp_session_ref and
+// frozen_prefix_sha256, and subsequent detached job completion preserves 'errored' without
+// draining prompt_queue.
+// (b) An external cancel (dispatchTurnAsync B4 defer) while 'waiting_exec' clears
+// acp_session_ref and frozen_prefix_sha256 while keeping 'waiting_exec' for the still-running
+// detached job.
+func TestRemainingP11WaitingExecTurnFailureAndExternalCancel(t *testing.T) {
+	t.Run("InFlightTurnFailureDuringWaitingExecTransitionsErroredBeforeBusAndPreservesQueue", func(t *testing.T) {
+		fakeClock := config.NewFakeClock(time.Unix(1_700_000_500, 0))
+		syncArmedCh := make(chan string, 1)
+		detachedCh := make(chan string, 1)
+		completedCh := make(chan gate.ExecOutcome, 1)
+		turn2Entered := make(chan struct{})
+		turn2FailRelease := make(chan struct{})
+		var releaseTurn2Once sync.Once
+		releaseTurn2 := func() { releaseTurn2Once.Do(func() { close(turn2FailRelease) }) }
+		defer releaseTurn2()
+
+		drv := &flexStubDriver{
+			onPrompt: func(_ context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				switch callNum {
+				case 1:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-1-ok"}, nil
+				case 2:
+					close(turn2Entered)
+					<-turn2FailRelease
+					return acp.SessionPromptResult{}, errors.New("provider failure during waiting_exec")
+				default:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("unexpected-%d", callNum)}, nil
+				}
+			},
+		}
+
+		var localExec *gate.LocalExecutor
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver:              drv,
+			clock:               fakeClock,
+			supportsSessionLoad: true,
+			backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+				localExec = gate.NewLocalExecutor(
+					config.ExecutionConfig{
+						LightConcurrency: 2, HeavyConcurrency: 1,
+						QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+					},
+					gate.WithLocalClock(fakeClock),
+					gate.WithLocalStore(store),
+					gate.WithLocalEventBus(bus),
+					gate.WithLocalHooks(gate.ExecutorHooks{
+						OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+						OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+						OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+					}),
+				)
+				return &gate.ExecutionRouter{Local: localExec}
+			},
+		})
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if serr := localExec.Shutdown(shutCtx); serr != nil {
+				t.Errorf("localExec.Shutdown: %v", serr)
+			}
+		})
+
+		sess := h.createSession("Remaining P1-1a waiting_exec turn error", "act", false)
+
+		// Turn 1 establishes persisted acp_session_ref and frozen_prefix_sha256.
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 establish refs", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		var acpRef, prefixSHA, leaseID sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs after Turn 1: %v", err)
+		}
+		if !acpRef.Valid || acpRef.String == "" || !prefixSHA.Valid || prefixSHA.String == "" {
+			t.Fatalf("expected non-NULL acp_session_ref & frozen_prefix_sha256 after Turn 1, got ref=%v sha=%v", acpRef, prefixSHA)
+		}
+
+		sub := h.bus.Subscribe(64)
+		defer sub.Close()
+
+		// Start Turn 2 and wait until it is actively inside driver.Prompt.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 2 fails while waiting_exec", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 2 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn2Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 2 never entered driver.Prompt")
+		}
+
+		// Detach a LocalExecutor job while Turn 2 is in-flight -> session transitions to waiting_exec.
+		fifoPath := filepath.Join(h.baseDir, "p11a-gate.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		type submitRes struct {
+			out gate.ExecOutcome
+			err error
+		}
+		submitCh := make(chan submitRes, 1)
+		go func() {
+			out, serr := localExec.SubmitOrRun(context.Background(), gate.ExecRequest{
+				SessionID: sess.ID, WorktreePath: h.repoDir, LockClass: "light",
+				Cmd: "cat " + fifoPath, Argv: []string{"cat", fifoPath},
+			})
+			submitCh <- submitRes{out: out, err: serr}
+		}()
+		select {
+		case <-syncArmedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for sync timer arm")
+		}
+		fakeClock.Advance(6 * time.Second)
+		select {
+		case <-detachedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for job detach")
+		}
+		select {
+		case sr := <-submitCh:
+			if sr.err != nil || sr.out.Status != gate.ExecStatusDetachedRunning {
+				t.Fatalf("SubmitOrRun = (%+v, %v), want detached_running", sr.out, sr.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("SubmitOrRun did not return on detach")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+			t.Fatalf("attention_state after detach = %q, want waiting_exec", state)
+		}
+
+		// Queue Q1 while waiting_exec; it must NOT be drained after Turn 2 errors.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Q1_PRESERVED_ON_WAITING_EXEC_ERROR", "delivery": "queue",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("queue Q1 status=%d body=%s", st, string(raw))
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 1 || q[0] != "Q1_PRESERVED_ON_WAITING_EXEC_ERROR" {
+			t.Fatalf("prompt_queue = %v, want [Q1_PRESERVED_ON_WAITING_EXEC_ERROR]", q)
+		}
+
+		// Fail Turn 2 while session is in waiting_exec.
+		releaseTurn2()
+		errEv := waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.TurnSeq == 2 && ev.Kind == "error"
+		})
+		if !strings.Contains(errEv.Summary, "provider failure during waiting_exec") {
+			t.Fatalf("error event summary = %q, want provider failure during waiting_exec", errEv.Summary)
+		}
+
+		// B5 ordering: SQLite MUST already be 'errored' with cleared refs when EventBus emits "error".
+		if state := h.queryAttentionState(sess.ID); state != "errored" {
+			t.Fatalf("SQLite attention_state when EventBus emitted error = %q, want errored", state)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs on error event: %v", err)
+		}
+		if acpRef.Valid || prefixSHA.Valid {
+			t.Fatalf("expected NULL acp_session_ref & frozen_prefix_sha256 on waiting_exec turn error, got ref=%v sha=%v", acpRef, prefixSHA)
+		}
+		h.srv.bgWG.Wait()
+
+		// Complete the detached LocalExecutor job; it must preserve 'errored' and NOT drain prompt_queue.
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open fifo writer: %v", err)
+		}
+		if cerr := wf.Close(); cerr != nil {
+			t.Fatalf("close fifo writer: %v", cerr)
+		}
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusPassed {
+				t.Fatalf("detached job status = %q (err=%v), want passed", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job never completed")
+		}
+		h.srv.bgWG.Wait()
+
+		if state := h.queryAttentionState(sess.ID); state != "errored" {
+			t.Fatalf("attention_state after detached job completed = %q, want errored", state)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID, &acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query final refs: %v", err)
+		}
+		if leaseID.Valid || acpRef.Valid || prefixSHA.Valid {
+			t.Fatalf("expected NULL lease/acpRef/prefixSHA after detached completion on errored session, got lease=%v ref=%v sha=%v", leaseID, acpRef, prefixSHA)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 1 || q[0] != "Q1_PRESERVED_ON_WAITING_EXEC_ERROR" {
+			t.Fatalf("prompt_queue after detached completion = %v, want [Q1_PRESERVED_ON_WAITING_EXEC_ERROR]", q)
+		}
+		if got := drv.promptCount(); got != 2 {
+			t.Fatalf("driver promptCount = %d, want 2 (no rogue drain turn)", got)
+		}
+		var bgDoneEvs int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+			sess.ID,
+		).Scan(&bgDoneEvs); err != nil {
+			t.Fatalf("count background completed events: %v", err)
+		}
+		if bgDoneEvs != 0 {
+			t.Fatalf("expected 0 'Background execution completed.' events on errored session, got %d", bgDoneEvs)
+		}
+	})
+
+	t.Run("ExternalCancelB4DeferWhileWaitingExecClearsACPRefsAndKeepsWaitingExec", func(t *testing.T) {
+		fakeClock := config.NewFakeClock(time.Unix(1_700_000_600, 0))
+		syncArmedCh := make(chan string, 1)
+		detachedCh := make(chan string, 1)
+		completedCh := make(chan gate.ExecOutcome, 1)
+		turn2Entered := make(chan struct{})
+
+		drv := &flexStubDriver{
+			onPrompt: func(ctx context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				switch callNum {
+				case 1:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-1-ok"}, nil
+				case 2:
+					close(turn2Entered)
+					<-ctx.Done()
+					return acp.SessionPromptResult{}, ctx.Err()
+				default:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("turn-%d-fresh", callNum)}, nil
+				}
+			},
+		}
+
+		var localExec *gate.LocalExecutor
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver:              drv,
+			clock:               fakeClock,
+			supportsSessionLoad: true,
+			backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+				localExec = gate.NewLocalExecutor(
+					config.ExecutionConfig{
+						LightConcurrency: 2, HeavyConcurrency: 1,
+						QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+					},
+					gate.WithLocalClock(fakeClock),
+					gate.WithLocalStore(store),
+					gate.WithLocalEventBus(bus),
+					gate.WithLocalHooks(gate.ExecutorHooks{
+						OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+						OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+						OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+					}),
+				)
+				return &gate.ExecutionRouter{Local: localExec}
+			},
+		})
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if serr := localExec.Shutdown(shutCtx); serr != nil {
+				t.Errorf("localExec.Shutdown: %v", serr)
+			}
+		})
+
+		sess := h.createSession("Remaining P1-1b external cancel waiting_exec", "act", false)
+
+		// Turn 1 establishes persisted acp_session_ref and frozen_prefix_sha256.
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 establish refs", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		var acpRef, prefixSHA, leaseID sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs after Turn 1: %v", err)
+		}
+		if !acpRef.Valid || acpRef.String == "" || !prefixSHA.Valid || prefixSHA.String == "" {
+			t.Fatalf("expected non-NULL refs after Turn 1, got ref=%v sha=%v", acpRef, prefixSHA)
+		}
+		firstRef := acpRef.String
+
+		// Start Turn 2 and detach a LocalExecutor job while Turn 2 is in-flight.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 2 canceled externally while waiting_exec", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 2 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn2Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 2 never entered driver.Prompt")
+		}
+
+		fifoPath := filepath.Join(h.baseDir, "p11b-gate.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		type submitRes struct {
+			out gate.ExecOutcome
+			err error
+		}
+		submitCh := make(chan submitRes, 1)
+		go func() {
+			out, serr := localExec.SubmitOrRun(context.Background(), gate.ExecRequest{
+				SessionID: sess.ID, WorktreePath: h.repoDir, LockClass: "light",
+				Cmd: "cat " + fifoPath, Argv: []string{"cat", fifoPath},
+			})
+			submitCh <- submitRes{out: out, err: serr}
+		}()
+		select {
+		case <-syncArmedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for sync timer arm")
+		}
+		fakeClock.Advance(6 * time.Second)
+		select {
+		case <-detachedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for job detach")
+		}
+		select {
+		case sr := <-submitCh:
+			if sr.err != nil || sr.out.Status != gate.ExecStatusDetachedRunning {
+				t.Fatalf("SubmitOrRun = (%+v, %v), want detached_running", sr.out, sr.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("SubmitOrRun did not return on detach")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+			t.Fatalf("attention_state after detach = %q, want waiting_exec", state)
+		}
+
+		// Trigger external cancel outside handleStopSession (WorkerManager.StopSession does not
+		// mutate SQLite; only dispatchTurnAsync's B4 defer clears acp_session_ref & frozen_prefix_sha256).
+		if err := h.mgr.StopSession(context.Background(), sess.ID); err != nil {
+			t.Fatalf("mgr.StopSession: %v", err)
+		}
+		h.srv.bgWG.Wait()
+
+		// While the detached job is still running, attention_state MUST remain 'waiting_exec'
+		// with execution_lease_id preserved, while acp_session_ref & frozen_prefix_sha256 are NULL.
+		if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+			t.Fatalf("attention_state after external cancel while waiting_exec = %q, want waiting_exec", state)
+		}
+		if h.srv.hasActiveDispatch(sess.ID) {
+			t.Fatal("expected activeDispatches[sid] == nil after Turn 2 exited")
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID, &acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs after external cancel: %v", err)
+		}
+		if !leaseID.Valid || leaseID.String == "" {
+			t.Fatalf("execution_lease_id = %v, want non-NULL while detached job is still running", leaseID)
+		}
+		if acpRef.Valid || prefixSHA.Valid {
+			t.Fatalf("B4 defer while waiting_exec must clear acp_session_ref & frozen_prefix_sha256, got ref=%v sha=%v", acpRef, prefixSHA)
+		}
+		var cancelEvs, errEvs int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Turn canceled; prompt_queue preserved.';`,
+			sess.ID,
+		).Scan(&cancelEvs); err != nil {
+			t.Fatalf("count cancel state_delta events: %v", err)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'error';`,
+			sess.ID,
+		).Scan(&errEvs); err != nil {
+			t.Fatalf("count error events: %v", err)
+		}
+		if cancelEvs != 0 || errEvs != 0 {
+			t.Fatalf("unexpected events during waiting_exec external cancel: cancelEvs=%d errEvs=%d, want 0/0", cancelEvs, errEvs)
+		}
+
+		// Finish the still-running detached job; session transitions waiting_exec -> idle cleanly.
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open fifo writer: %v", err)
+		}
+		if cerr := wf.Close(); cerr != nil {
+			t.Fatalf("close fifo writer: %v", cerr)
+		}
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusPassed {
+				t.Fatalf("detached job status = %q (err=%v), want passed", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job never completed")
+		}
+		h.srv.bgWG.Wait()
+
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("attention_state after detached job completed = %q, want idle", state)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID, &acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs after detached completion: %v", err)
+		}
+		if leaseID.Valid || acpRef.Valid || prefixSHA.Valid {
+			t.Fatalf("expected NULL lease/acpRef/prefixSHA after detached completion, got lease=%v ref=%v sha=%v", leaseID, acpRef, prefixSHA)
+		}
+
+		// Next turn must start a fresh provider session without calling LoadSession on firstRef.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 3 fresh after waiting_exec cancel", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 3 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if loads := drv.snapshotLoadSessionIDs(); len(loads) != 0 {
+			t.Fatalf("expected 0 LoadSession calls after B4 waiting_exec ref wipe, got %v", loads)
+		}
+		prompts := drv.snapshotPrompts()
+		if len(prompts) != 3 {
+			t.Fatalf("prompt count = %d, want 3", len(prompts))
+		}
+		if prompts[2].ACPSessionID == firstRef {
+			t.Fatalf("Turn 3 resurrected canceled provider session %q", firstRef)
+		}
+	})
+}
+
+func detachLocalExecFIFO(
+	t *testing.T,
+	h *dispatchHarness,
+	localExec *gate.LocalExecutor,
+	fakeClock *config.FakeClock,
+	syncArmedCh, detachedCh <-chan string,
+	sessID, fifoName string,
+) string {
+	t.Helper()
+	fifoPath := filepath.Join(h.baseDir, fifoName)
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo %s: %v", fifoName, err)
+	}
+	type submitRes struct {
+		out gate.ExecOutcome
+		err error
+	}
+	submitCh := make(chan submitRes, 1)
+	go func() {
+		out, serr := localExec.SubmitOrRun(context.Background(), gate.ExecRequest{
+			SessionID: sessID, WorktreePath: h.repoDir, LockClass: "light",
+			Cmd: "cat " + fifoPath, Argv: []string{"cat", fifoPath},
+		})
+		submitCh <- submitRes{out: out, err: serr}
+	}()
+	select {
+	case <-syncArmedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for sync timer arm")
+	}
+	fakeClock.Advance(6 * time.Second)
+	select {
+	case <-detachedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for job detach")
+	}
+	select {
+	case sr := <-submitCh:
+		if sr.err != nil || sr.out.Status != gate.ExecStatusDetachedRunning {
+			t.Fatalf("SubmitOrRun = (%+v, %v), want detached_running", sr.out, sr.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubmitOrRun did not return on detach")
+	}
+	if state := h.queryAttentionState(sessID); state != "waiting_exec" {
+		t.Fatalf("attention_state after detach = %q, want waiting_exec", state)
+	}
+	return fifoPath
+}
+
+// Remaining P1-2:
+// (a) Simulated Dekker TOCTOU where isTurnActive returns true before dispatchTurnAsync exits
+// and false right after the waiting_exec -> running SQL UPDATE: LocalExecutor detects
+// !isTurnActive, transitions running -> idle, fires onWaitingExecCleared, and drains
+// prompt_queue without ever wedging in 'running'.
+// (b) Normal turn completion when waiting_exec restores 'running' before dispatchTurnAsync's
+// post-finishActiveDispatch defer transitions running -> idle and drains prompt_queue WITHOUT
+// emitting a B4 "Turn canceled" state_delta or wiping acp_session_ref / frozen_prefix_sha256.
+func TestRemainingP12WaitingExecIsTurnActiveTOCTOUAndNormalCompletion(t *testing.T) {
+	t.Run("SimulatedTOCTOUIsTurnActiveFalseAfterUpdateTransitionsIdleAndDrainsQueue", func(t *testing.T) {
+		fakeClock := config.NewFakeClock(time.Unix(1_700_000_700, 0))
+		syncArmedCh := make(chan string, 1)
+		detachedCh := make(chan string, 1)
+		completedCh := make(chan gate.ExecOutcome, 1)
+		turn1Entered := make(chan struct{})
+		turn1Release := make(chan struct{})
+		turn2PromptCh := make(chan string, 1)
+		var releaseTurn1Once sync.Once
+		releaseTurn1 := func() { releaseTurn1Once.Do(func() { close(turn1Release) }) }
+		defer releaseTurn1()
+
+		drv := &flexStubDriver{
+			onPrompt: func(_ context.Context, _ string, blocks []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				switch callNum {
+				case 1:
+					close(turn1Entered)
+					<-turn1Release
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-1-completed"}, nil
+				case 2:
+					turn2PromptCh <- blocks[0].Text
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-2-from-toctou-drain"}, nil
+				default:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("unexpected-%d", callNum)}, nil
+				}
+			},
+		}
+
+		var localExec *gate.LocalExecutor
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver: drv,
+			clock:  fakeClock,
+			backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+				localExec = gate.NewLocalExecutor(
+					config.ExecutionConfig{
+						LightConcurrency: 2, HeavyConcurrency: 1,
+						QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+					},
+					gate.WithLocalClock(fakeClock),
+					gate.WithLocalStore(store),
+					gate.WithLocalEventBus(bus),
+					gate.WithLocalHooks(gate.ExecutorHooks{
+						OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+						OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+						OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+					}),
+				)
+				return &gate.ExecutionRouter{Local: localExec}
+			},
+		})
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if serr := localExec.Shutdown(shutCtx); serr != nil {
+				t.Errorf("localExec.Shutdown: %v", serr)
+			}
+		})
+
+		sess := h.createSession("Remaining P1-2a TOCTOU isTurnActive", "act", false)
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 active during detach", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 1 never entered driver.Prompt")
+		}
+
+		fifoPath := detachLocalExecFIFO(t, h, localExec, fakeClock, syncArmedCh, detachedCh, sess.ID, "p12a-gate.fifo")
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Q1_DRAINED_AFTER_TOCTOU", "delivery": "queue",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("queue Q1 status=%d body=%s", st, string(raw))
+		}
+
+		// Wrap LocalExecutor's isTurnActive predicate to pause between observing true (pre-UPDATE)
+		// and running the waiting_exec -> running SQL UPDATE while dispatchTurnAsync exits.
+		var checkCalls atomic.Int32
+		var firstSawActive, secondSawActive atomic.Bool
+		firstCheckEntered := make(chan struct{})
+		firstCheckRelease := make(chan struct{})
+		var releaseFirstCheckOnce sync.Once
+		releaseFirstCheck := func() { releaseFirstCheckOnce.Do(func() { close(firstCheckRelease) }) }
+		defer releaseFirstCheck()
+
+		localExec.SetIsTurnActive(func(sid string) bool {
+			if sid != sess.ID {
+				return h.srv.hasActiveDispatch(sid)
+			}
+			call := checkCalls.Add(1)
+			active := h.srv.hasActiveDispatch(sid)
+			switch call {
+			case 1:
+				firstSawActive.Store(active)
+				close(firstCheckEntered)
+				<-firstCheckRelease
+				return active
+			case 2:
+				secondSawActive.Store(active)
+				return active
+			default:
+				return active
+			}
+		})
+
+		// Complete detached job; LocalExecutor enters check #1 while Turn 1 is still active.
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open fifo writer: %v", err)
+		}
+		if cerr := wf.Close(); cerr != nil {
+			t.Fatalf("close fifo writer: %v", cerr)
+		}
+		select {
+		case <-firstCheckEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("LocalExecutor never reached first isTurnActive check")
+		}
+		if !firstSawActive.Load() {
+			t.Fatal("first isTurnActive check observed false, want true while Turn 1 is active")
+		}
+
+		// Let Turn 1 exit completely while SQLite is still 'waiting_exec'.
+		releaseTurn1()
+		h.srv.bgWG.Wait()
+
+		if h.srv.hasActiveDispatch(sess.ID) {
+			t.Fatal("expected activeDispatches[sid] == nil after Turn 1 exited")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+			t.Fatalf("attention_state after Turn 1 exited before LocalExecutor UPDATE = %q, want waiting_exec", state)
+		}
+
+		// Resume LocalExecutor: it executes waiting_exec -> running, immediately re-checks
+		// !isTurnActive (false), transitions running -> idle, fires onWaitingExecCleared, and drains Q1.
+		releaseFirstCheck()
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusPassed {
+				t.Fatalf("detached job status = %q (err=%v), want passed", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job never completed")
+		}
+		select {
+		case t2Prompt := <-turn2PromptCh:
+			if !strings.Contains(t2Prompt, "Q1_DRAINED_AFTER_TOCTOU") {
+				t.Fatalf("Turn 2 prompt missing Q1_DRAINED_AFTER_TOCTOU:\n%s", t2Prompt)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Q1 was never drained as Turn 2 after TOCTOU recovery")
+		}
+		h.srv.bgWG.Wait()
+
+		if got := checkCalls.Load(); got != 2 {
+			t.Fatalf("isTurnActive check count = %d, want 2", got)
+		}
+		if !firstSawActive.Load() || secondSawActive.Load() {
+			t.Fatalf("isTurnActive observations = (first=%v, second=%v), want (true, false)", firstSawActive.Load(), secondSawActive.Load())
+		}
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("final attention_state = %q, want idle (must not wedge running)", state)
+		}
+		var leaseID sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID); err != nil {
+			t.Fatalf("query execution_lease_id: %v", err)
+		}
+		if leaseID.Valid {
+			t.Fatalf("execution_lease_id = %q, want NULL", leaseID.String)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 0 {
+			t.Fatalf("final prompt_queue = %v, want empty", q)
+		}
+		if got := drv.promptCount(); got != 2 {
+			t.Fatalf("final promptCount = %d, want 2", got)
+		}
+		var bgDoneEvs, cancelEvs int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+			sess.ID,
+		).Scan(&bgDoneEvs); err != nil {
+			t.Fatalf("count background completed events: %v", err)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Turn canceled; prompt_queue preserved.';`,
+			sess.ID,
+		).Scan(&cancelEvs); err != nil {
+			t.Fatalf("count cancel state_delta events: %v", err)
+		}
+		if bgDoneEvs != 1 || cancelEvs != 0 {
+			t.Fatalf("state_delta counts = (bgDone=%d, cancel=%d), want (1, 0)", bgDoneEvs, cancelEvs)
+		}
+	})
+
+	t.Run("NormalTurnCompletionWithWaitingExecRestoringRunningPreservesACPRefAndEmitsNoCancelDelta", func(t *testing.T) {
+		baseClock := config.NewFakeClock(time.Unix(1_700_000_800, 0))
+		syncArmedCh := make(chan string, 1)
+		detachedCh := make(chan string, 1)
+		completedCh := make(chan gate.ExecOutcome, 1)
+		turn1Entered := make(chan struct{})
+		turn1Release := make(chan struct{})
+		turn2PromptCh := make(chan string, 1)
+		outerDeferEntered := make(chan struct{})
+		outerDeferRelease := make(chan struct{})
+
+		var releaseTurn1Once, releaseOuterDeferOnce sync.Once
+		releaseTurn1 := func() { releaseTurn1Once.Do(func() { close(turn1Release) }) }
+		releaseOuterDefer := func() { releaseOuterDeferOnce.Do(func() { close(outerDeferRelease) }) }
+		defer releaseTurn1()
+		defer releaseOuterDefer()
+
+		var turn1Released, outerDeferTripped atomic.Bool
+		var srvRef atomic.Pointer[Server]
+		var sessIDRef atomic.Pointer[string]
+
+		clock := &hookNowClock{
+			FakeClock: baseClock,
+			onNow: func() {
+				srv := srvRef.Load()
+				sidPtr := sessIDRef.Load()
+				if srv == nil || sidPtr == nil || !turn1Released.Load() {
+					return
+				}
+				// Pause inside dispatchTurnAsync's outer post-finishActiveDispatch defer
+				// (where turnCompletedNormally == true and activeDispatches[sid] is already nil)
+				// right before its running -> idle SQL UPDATE.
+				if !srv.hasActiveDispatch(*sidPtr) && outerDeferTripped.CompareAndSwap(false, true) {
+					close(outerDeferEntered)
+					<-outerDeferRelease
+				}
+			},
+		}
+
+		drv := &flexStubDriver{
+			onPrompt: func(_ context.Context, _ string, blocks []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				switch callNum {
+				case 1:
+					close(turn1Entered)
+					<-turn1Release
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-1-normal-ok"}, nil
+				case 2:
+					turn2PromptCh <- blocks[0].Text
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-2-reused-ref-ok"}, nil
+				default:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("unexpected-%d", callNum)}, nil
+				}
+			},
+		}
+
+		var localExec *gate.LocalExecutor
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver:              drv,
+			clock:               clock,
+			supportsSessionLoad: true,
+			backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+				localExec = gate.NewLocalExecutor(
+					config.ExecutionConfig{
+						LightConcurrency: 2, HeavyConcurrency: 1,
+						QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+					},
+					gate.WithLocalClock(baseClock),
+					gate.WithLocalStore(store),
+					gate.WithLocalEventBus(bus),
+					gate.WithLocalHooks(gate.ExecutorHooks{
+						OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+						OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+						OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+					}),
+				)
+				return &gate.ExecutionRouter{Local: localExec}
+			},
+		})
+		srvRef.Store(h.srv)
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if serr := localExec.Shutdown(shutCtx); serr != nil {
+				t.Errorf("localExec.Shutdown: %v", serr)
+			}
+		})
+
+		sess := h.createSession("Remaining P1-2b normal completion waiting_exec->running", "act", false)
+		sid := sess.ID
+		sessIDRef.Store(&sid)
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 normal completion", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 1 never entered driver.Prompt")
+		}
+
+		var acpRef, prefixSHA, leaseID sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs during Turn 1: %v", err)
+		}
+		if !acpRef.Valid || acpRef.String == "" || !prefixSHA.Valid || prefixSHA.String == "" {
+			t.Fatalf("expected non-NULL refs during Turn 1, got ref=%v sha=%v", acpRef, prefixSHA)
+		}
+		firstRef := acpRef.String
+		firstPrefix := prefixSHA.String
+
+		fifoPath := detachLocalExecFIFO(t, h, localExec, baseClock, syncArmedCh, detachedCh, sess.ID, "p12b-gate.fifo")
+
+		// Queue Q1 so we also confirm the normal-completion outer defer drains prompt_queue.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Q1_DRAINED_BY_NORMAL_COMPLETION_DEFER", "delivery": "queue",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("queue Q1 status=%d body=%s", st, string(raw))
+		}
+
+		// Simulate LocalExecutor observing isTurnActive==true right before finishActiveDispatch,
+		// so it restores waiting_exec -> running and leaves 'running' for dispatchTurnAsync's outer defer.
+		localExec.SetIsTurnActive(func(targetSID string) bool {
+			if targetSID == sess.ID {
+				return true
+			}
+			return h.srv.hasActiveDispatch(targetSID)
+		})
+
+		// Let Turn 1 complete normally while SQLite is still 'waiting_exec', pausing in its outer defer.
+		turn1Released.Store(true)
+		releaseTurn1()
+		select {
+		case <-outerDeferEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("dispatchTurnAsync never reached outer post-finishActiveDispatch defer")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+			t.Fatalf("attention_state at outer defer entry = %q, want waiting_exec", state)
+		}
+
+		// Complete detached job now so waiting_exec transitions to 'running' right before the outer defer's UPDATE.
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open fifo writer: %v", err)
+		}
+		if cerr := wf.Close(); cerr != nil {
+			t.Fatalf("close fifo writer: %v", cerr)
+		}
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusPassed {
+				t.Fatalf("detached job status = %q (err=%v), want passed", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job never completed")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "running" {
+			t.Fatalf("attention_state after waiting_exec restored running = %q, want running", state)
+		}
+
+		// Resume outer defer: turnCompletedNormally == true must transition running -> idle
+		// WITHOUT triggering B4 "Turn canceled" state_delta or wiping acp_session_ref, and drain Q1.
+		releaseOuterDefer()
+		select {
+		case t2Prompt := <-turn2PromptCh:
+			if !strings.Contains(t2Prompt, "Q1_DRAINED_BY_NORMAL_COMPLETION_DEFER") {
+				t.Fatalf("Turn 2 prompt missing Q1_DRAINED_BY_NORMAL_COMPLETION_DEFER:\n%s", t2Prompt)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("Q1 was never drained by normal-completion outer defer")
+		}
+		h.srv.bgWG.Wait()
+
+		if !outerDeferTripped.Load() {
+			t.Fatal("expected outer post-finishActiveDispatch defer hook to trigger")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("final attention_state = %q, want idle", state)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID, &acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query final refs: %v", err)
+		}
+		if leaseID.Valid {
+			t.Fatalf("execution_lease_id = %q, want NULL", leaseID.String)
+		}
+		if !acpRef.Valid || acpRef.String != firstRef || !prefixSHA.Valid || prefixSHA.String != firstPrefix {
+			t.Fatalf("normal completion outer defer wiped or altered refs: got (ref=%v, sha=%v), want (%q, %q)", acpRef, prefixSHA, firstRef, firstPrefix)
+		}
+		prompts := drv.snapshotPrompts()
+		if len(prompts) != 2 {
+			t.Fatalf("prompt count = %d, want 2", len(prompts))
+		}
+		if prompts[0].ACPSessionID != firstRef || prompts[1].ACPSessionID != firstRef {
+			t.Fatalf("Turn 2 did not reuse intact acp_session_ref: prompts=[%q, %q], want %q", prompts[0].ACPSessionID, prompts[1].ACPSessionID, firstRef)
+		}
+		if loads := drv.snapshotLoadSessionIDs(); len(loads) != 0 {
+			t.Fatalf("expected 0 LoadSession calls while warm ref remained intact, got %v", loads)
+		}
+		var cancelEvs, bgDoneEvs int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Turn canceled; prompt_queue preserved.';`,
+			sess.ID,
+		).Scan(&cancelEvs); err != nil {
+			t.Fatalf("count cancel state_delta events: %v", err)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+			sess.ID,
+		).Scan(&bgDoneEvs); err != nil {
+			t.Fatalf("count background completed events: %v", err)
+		}
+		if cancelEvs != 0 || bgDoneEvs != 0 {
+			t.Fatalf("unexpected state_delta counts: cancelEvs=%d bgDoneEvs=%d, want 0/0", cancelEvs, bgDoneEvs)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 0 {
+			t.Fatalf("final prompt_queue = %v, want empty", q)
+		}
+		var t1Reply, t2Reply string
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 1 AND kind = 'assistant_message';`, sess.ID,
+		).Scan(&t1Reply); err != nil || t1Reply != "turn-1-normal-ok" {
+			t.Fatalf("Turn 1 assistant_message = (%q, %v), want turn-1-normal-ok", t1Reply, err)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 2 AND kind = 'assistant_message';`, sess.ID,
+		).Scan(&t2Reply); err != nil || t2Reply != "turn-2-reused-ref-ok" {
+			t.Fatalf("Turn 2 assistant_message = (%q, %v), want turn-2-reused-ref-ok", t2Reply, err)
+		}
+	})
+}
