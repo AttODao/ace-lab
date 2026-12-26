@@ -180,7 +180,7 @@ func TestDaemonFlowControllerMCPIntegrationEndToEnd(t *testing.T) {
 		}
 	}()
 
-	flowRunner := newDaemonFlowAgentRunner(store, bus, acpMgr, mcpSrv, bundle, filepath.Join(runDir, "ipc.sock"), "ace-lab")
+	flowRunner := newDaemonFlowAgentRunner(store, bus, acpMgr, mcpSrv, bundle, "", filepath.Join(runDir, "ipc.sock"), "ace-lab")
 	flowEng, err := flow.NewFlowEngine(store,
 		flow.WithWorktreesRoot(filepath.Join(dataDir, "worktrees")),
 		flow.WithBackend(localExec),

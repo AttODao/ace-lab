@@ -15,6 +15,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/ship"
@@ -243,6 +244,11 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 				archPolicy.SessionID = archSID
 				archPolicy.EditStrategyMode = "read_only"
 				aceBin := s.resolveACEBinary()
+				loaded, lerr := knowledge.LoadSessionKnowledge(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath)
+				if lerr != nil {
+					s.reportErr(lerr)
+					loaded = knowledge.LoadedKnowledge{}
+				}
 				if rerr := s.acp.BindSessionWithMCP(s.mcp, acp.SessionConfig{
 					SessionID:      archSID,
 					EngineID:       archBinding.Engine,
@@ -252,7 +258,8 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 					RoleID:         config.RoleArchitect,
 					Profile:        archProf,
 					WorktreePath:   row.WorktreePath,
-					StaticPrefix:   archProf.PromptOverlay.StaticPrefixAddendum,
+					StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(archProf.PromptOverlay.StaticPrefixAddendum, loaded, false),
+					KnowledgeRules: loaded.PathGatedRules,
 					ACECommand:     aceBin,
 					HookBinary:     aceBin,
 					IPCSock:        filepath.Join(s.cfg.RuntimeDir, "ipc.sock"),

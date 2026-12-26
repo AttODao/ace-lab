@@ -186,7 +186,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 				if derr := e.autoDismissRunNodes(context.Background(), runID, nowUnix); derr != nil {
 					return RunView{}, derr
 				}
-				e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s completed", runID))
+				e.persistFlowMilestoneEvent(context.Background(), runID, fmt.Sprintf("flow %s completed", runID))
 				return e.GetRun(context.Background(), runID)
 			}
 			return rv, nil
@@ -408,7 +408,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 			return RunView{}, err
 		}
 	}
-	e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s %s", runID, finalStatus))
+	e.persistFlowMilestoneEvent(context.Background(), runID, fmt.Sprintf("flow %s %s", runID, finalStatus))
 
 	out, gerr := e.GetRun(context.Background(), runID)
 	if gerr != nil {

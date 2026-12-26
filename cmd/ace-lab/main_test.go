@@ -1206,13 +1206,13 @@ func TestCtlACPRunEphemeralIPCAndSpill(t *testing.T) {
 			},
 			Profiles: map[string]config.ModelBehaviorProfile{"p1": {ProfileID: "p1"}},
 		}
-		runner := newDaemonFlowAgentRunner(store, nil, nil, nil, bundle, "", "ace-lab")
+		runner := newDaemonFlowAgentRunner(store, nil, nil, nil, bundle, "", "", "ace-lab")
 		cfg := runner.buildSessionConfig(flow.AgentNodeRequest{SessionID: "flow-eff-1", WorktreePath: workDir})
 		if cfg.Effort != "high" {
 			t.Fatalf("daemonFlowAgentRunner.buildSessionConfig effort = %q, want high (from catalog fallback)", cfg.Effort)
 		}
 		bundle.Routing.Roles[config.RoleImplementer] = config.RoleBinding{Engine: "e1", Model: "m1", BehaviorProfile: "p1", DefaultEffort: "low"}
-		runner2 := newDaemonFlowAgentRunner(store, nil, nil, nil, bundle, "", "ace-lab")
+		runner2 := newDaemonFlowAgentRunner(store, nil, nil, nil, bundle, "", "", "ace-lab")
 		cfg2 := runner2.buildSessionConfig(flow.AgentNodeRequest{SessionID: "flow-eff-2", WorktreePath: workDir})
 		if cfg2.Effort != "low" {
 			t.Fatalf("daemonFlowAgentRunner.buildSessionConfig effort = %q, want low (from role binding)", cfg2.Effort)
@@ -1295,7 +1295,7 @@ func TestDaemonFlowAgentRunnerScratchAndSpill(t *testing.T) {
 	t.Setenv("FAKE_ACP_RECORD_CWD_FILE", cwdRecord)
 	t.Setenv("FAKE_ACP_CREATE_AND_SPILL", "1")
 
-	runner := newDaemonFlowAgentRunner(store, nil, mgr, mcpSrv, bundle, sockPath, aceLabBin)
+	runner := newDaemonFlowAgentRunner(store, nil, mgr, mcpSrv, bundle, cfgDir, sockPath, aceLabBin)
 	sessID := "flow:run-1:node-1"
 	res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
 		RunID:        "run-1",

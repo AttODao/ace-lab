@@ -22,6 +22,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
@@ -651,7 +652,12 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 	return records
 }
 
-func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec, prof config.ModelBehaviorProfile, pctx policy.SessionContext, ipcToken string) acp.SessionConfig {
+func isInteractiveSession(row sessionRow) bool {
+	isFlowWorker := row.Source == "flow" || (row.FlowNodeID != nil && strings.TrimSpace(*row.FlowNodeID) != "")
+	return !isFlowWorker && (row.Source == "web" || row.Source == "handoff")
+}
+
+func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec, prof config.ModelBehaviorProfile, pctx policy.SessionContext, ipcToken string, interactive bool) acp.SessionConfig {
 	aceBin := s.resolveACEBinary()
 	ipcSock := filepath.Join(s.cfg.RuntimeDir, "ipc.sock")
 	var callbacks acp.WorkerCallbacks
@@ -666,6 +672,11 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 	if row.ACPSessionRef != nil {
 		acpRef = strings.TrimSpace(*row.ACPSessionRef)
 	}
+	loaded, err := knowledge.LoadSessionKnowledge(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath)
+	if err != nil {
+		s.reportErr(err)
+		loaded = knowledge.LoadedKnowledge{}
+	}
 	return acp.SessionConfig{
 		SessionID:      row.ID,
 		EngineID:       row.EngineID,
@@ -676,7 +687,8 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		Profile:        prof,
 		WorktreePath:   row.WorktreePath,
 		ACPSessionRef:  acpRef,
-		StaticPrefix:   prof.PromptOverlay.StaticPrefixAddendum,
+		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, interactive),
+		KnowledgeRules: loaded.PathGatedRules,
 		ACECommand:     aceBin,
 		HookBinary:     aceBin,
 		IPCSock:        ipcSock,
@@ -705,12 +717,16 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		s.markSessionErrored(row.ID, err.Error())
 		return
 	}
+	interactive := isInteractiveSession(row)
+	isFlowWorker := row.Source == "flow" || (row.FlowNodeID != nil && strings.TrimSpace(*row.FlowNodeID) != "")
 	if s.mcp != nil {
 		if created {
 			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, &mcp.SessionState{
-				Policy:  pctx,
-				Profile: prof,
-				TurnSeq: row.TurnCount,
+				Policy:       pctx,
+				Profile:      prof,
+				TurnSeq:      row.TurnCount,
+				IsFlowWorker: isFlowWorker,
+				Interactive:  interactive,
 			}); rerr != nil {
 				s.clearIPCToken(row.ID)
 				s.reportErr(rerr)
@@ -719,9 +735,11 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 		} else if !s.mcp.AdvanceTurn(row.ID, row.TurnCount) {
 			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, &mcp.SessionState{
-				Policy:  pctx,
-				Profile: prof,
-				TurnSeq: row.TurnCount,
+				Policy:       pctx,
+				Profile:      prof,
+				TurnSeq:      row.TurnCount,
+				IsFlowWorker: isFlowWorker,
+				Interactive:  interactive,
 			}); rerr != nil {
 				s.reportErr(rerr)
 				s.markSessionErrored(row.ID, rerr.Error())
@@ -733,7 +751,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			})
 		}
 	}
-	if rerr := s.acp.RegisterSession(s.buildACPSessionConfig(row, engSpec, prof, pctx, ipcToken)); rerr != nil {
+	if rerr := s.acp.RegisterSession(s.buildACPSessionConfig(row, engSpec, prof, pctx, ipcToken, interactive)); rerr != nil {
 		if created {
 			if s.mcp != nil {
 				s.mcp.UnregisterSession(row.ID)
@@ -1438,7 +1456,7 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 		}
 	}
 
-	// Final minimal fallback.
+	// Final minimal fallback: preserve steer markers if they still fit within maxBytes.
 	minimal := acp.TurnTrace{
 		V:           cp.V,
 		TurnSeq:     cp.TurnSeq,
@@ -1449,6 +1467,24 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 		DurationMS:  cp.DurationMS,
 		Usage:       cp.Usage,
 		ContextPct:  cp.ContextPct,
+	}
+	var steerSteps []acp.TurnStepTrace
+	for _, st := range cp.Steps {
+		if st.Kind == "steer" {
+			steerSteps = append(steerSteps, st)
+		}
+	}
+	if len(steerSteps) > 0 {
+		withSteers := minimal
+		withSteers.Steps = steerSteps
+		sb, serr := json.Marshal(withSteers)
+		if serr != nil {
+			return nil, serr
+		}
+		if len(sb) <= maxBytes {
+			s := string(sb)
+			return &s, nil
+		}
 	}
 	b, err = json.Marshal(minimal)
 	if err != nil {

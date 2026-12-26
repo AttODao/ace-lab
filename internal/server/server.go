@@ -4,14 +4,17 @@ package server
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"io/fs"
+	"mime"
 	"net/http"
 	"os"
-	"path/filepath"
+	"path"
 	"slices"
 	"strconv"
 	"strings"
@@ -146,6 +149,9 @@ type Server struct {
 	wsMu      sync.Mutex
 	wsClients map[*websocket.Conn]struct{}
 
+	staticCacheMu sync.RWMutex
+	staticCache   map[string]cachedStaticAsset
+
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup
@@ -235,6 +241,7 @@ func New(opts Options) (*Server, error) {
 		ipcTokens:             make(map[string]string),
 		webhookDeliveries:     make(map[string]time.Time),
 		wsClients:             make(map[*websocket.Conn]struct{}),
+		staticCache:           make(map[string]cachedStaticAsset),
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 		mux:                   http.NewServeMux(),
@@ -382,39 +389,160 @@ func (s *Server) registerIPCRoutes() {
 	})
 }
 
+type cachedStaticAsset struct {
+	data        []byte
+	etag        string
+	contentType string
+}
+
+func stripWeakETagPrefix(tag string) string {
+	tag = strings.TrimSpace(tag)
+	if rest, ok := strings.CutPrefix(tag, "W/"); ok {
+		return rest
+	}
+	return tag
+}
+
+// ifNoneMatchMatches evaluates RFC 9110 §8.8.3.2 weak entity-tag comparison
+// against a comma-separated If-None-Match header (respecting quoted strings) or "*".
+func ifNoneMatchMatches(header, etag string) bool {
+	header = strings.TrimSpace(header)
+	if header == "" {
+		return false
+	}
+	target := stripWeakETagPrefix(etag)
+	if target == "" {
+		return false
+	}
+	checkToken := func(raw string) bool {
+		tok := strings.TrimSpace(raw)
+		if tok == "" {
+			return false
+		}
+		if tok == "*" {
+			return true
+		}
+		return stripWeakETagPrefix(tok) == target
+	}
+	inQuotes := false
+	start := 0
+	for i := 0; i < len(header); i++ {
+		switch header[i] {
+		case '"':
+			inQuotes = !inQuotes
+		case ',':
+			if !inQuotes {
+				if checkToken(header[start:i]) {
+					return true
+				}
+				start = i + 1
+			}
+		}
+	}
+	return checkToken(header[start:])
+}
+
+func (s *Server) loadStaticAsset(assetPath string) (cachedStaticAsset, error) {
+	s.staticCacheMu.RLock()
+	asset, ok := s.staticCache[assetPath]
+	s.staticCacheMu.RUnlock()
+	if ok {
+		return asset, nil
+	}
+
+	data, err := fs.ReadFile(s.staticFS, assetPath)
+	if err != nil {
+		return cachedStaticAsset{}, err
+	}
+	sum := sha256.Sum256(data)
+	ct := mime.TypeByExtension(path.Ext(assetPath))
+	if ct == "" {
+		ct = http.DetectContentType(data)
+	}
+	asset = cachedStaticAsset{
+		data:        data,
+		etag:        `"` + hex.EncodeToString(sum[:8]) + `"`,
+		contentType: ct,
+	}
+
+	s.staticCacheMu.Lock()
+	if s.staticCache == nil {
+		s.staticCache = make(map[string]cachedStaticAsset)
+	}
+	s.staticCache[assetPath] = asset
+	s.staticCacheMu.Unlock()
+	return asset, nil
+}
+
 func (s *Server) handleStatic(w http.ResponseWriter, r *http.Request) {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		writeJSONError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+		return
+	}
+
 	if s.staticFS == nil {
+		const fallbackHTML = "<!doctype html><html><head><title>ace-lab</title></head><body><h1>ace-lab server running</h1></body></html>\n"
+		w.Header().Set("Cache-Control", "no-cache")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Length", strconv.Itoa(len(fallbackHTML)))
+			w.WriteHeader(http.StatusOK)
+			return
+		}
 		w.WriteHeader(http.StatusOK)
-		if _, err := io.WriteString(w, "<!doctype html><html><head><title>ace-lab</title></head><body><h1>ace-lab server running</h1></body></html>\n"); err != nil {
+		if _, err := io.WriteString(w, fallbackHTML); err != nil {
 			s.reportErr(err)
 		}
 		return
 	}
 
-	reqPath := strings.TrimPrefix(r.URL.Path, "/")
-	if reqPath == "" {
-		reqPath = "index.html"
+	cleanPath := strings.TrimPrefix(path.Clean("/"+r.URL.Path), "/")
+	if cleanPath == "" {
+		cleanPath = "index.html"
 	}
-	if info, err := fs.Stat(s.staticFS, reqPath); err == nil && !info.IsDir() {
-		http.FileServerFS(s.staticFS).ServeHTTP(w, r)
+	if !fs.ValidPath(cleanPath) {
+		writeJSONError(w, http.StatusNotFound, "not_found", "asset not found")
 		return
 	}
-	// SPA fallback to index.html for extension-less routes.
-	if !strings.Contains(filepath.Base(reqPath), ".") {
-		data, err := fs.ReadFile(s.staticFS, "index.html")
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "internal_error", "failed to load index.html")
+
+	assetPath := cleanPath
+	if info, err := fs.Stat(s.staticFS, cleanPath); err != nil || info.IsDir() {
+		if !strings.Contains(path.Base(cleanPath), ".") {
+			assetPath = "index.html"
+		} else {
+			writeJSONError(w, http.StatusNotFound, "not_found", "asset not found")
 			return
 		}
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.WriteHeader(http.StatusOK)
-		if _, werr := w.Write(data); werr != nil {
-			s.reportErr(werr)
+	}
+
+	asset, err := s.loadStaticAsset(assetPath)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			writeJSONError(w, http.StatusNotFound, "not_found", "asset not found")
+			return
 		}
+		writeJSONError(w, http.StatusInternalServerError, "internal_error", "failed to load static asset")
 		return
 	}
-	writeJSONError(w, http.StatusNotFound, "not_found", "asset not found")
+
+	w.Header().Set("Cache-Control", "no-cache")
+	w.Header().Set("ETag", asset.etag)
+	w.Header().Set("Content-Type", asset.contentType)
+
+	if ifNoneMatchMatches(r.Header.Get("If-None-Match"), asset.etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	if r.Method == http.MethodHead {
+		w.Header().Set("Content-Length", strconv.Itoa(len(asset.data)))
+		w.WriteHeader(http.StatusOK)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+	if _, werr := w.Write(asset.data); werr != nil {
+		s.reportErr(werr)
+	}
 }
 
 // CompatStatusResponse matches the optional :9119 status deck compatibility schema verbatim.

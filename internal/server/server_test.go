@@ -13,6 +13,7 @@ import (
 	"image/color"
 	"image/png"
 	"io"
+	"io/fs"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -25,6 +26,7 @@ import (
 	"sync/atomic"
 	"syscall"
 	"testing"
+	"testing/fstest"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/acp"
@@ -298,6 +300,7 @@ type envConfig struct {
 	bindIPC            bool
 	nilMCP             bool
 	noProjects         bool
+	staticFS           fs.FS
 	models             []config.ModelCatalogEntry
 	engAEnv            map[string]string
 }
@@ -450,7 +453,11 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
 	var mcpSrv *mcp.Server
 	if !ec.nilMCP {
-		mcpSrv = mcp.NewServer(store, bs, broker, mcp.WithClock(clock))
+		mcpSrv = mcp.NewServer(store, bs, broker,
+			mcp.WithClock(clock),
+			mcp.WithKnowledgeDir(bundle.Daemon.KnowledgeDir),
+			mcp.WithKnowledgeOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
+		)
 	}
 	acpMgr := acp.NewWorkerManager(
 		acp.WithStore(store),
@@ -518,6 +525,7 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		Backend:               backend,
 		Checkpoints:           cpMgr,
 		Flow:                  flowEng,
+		StaticFS:              ec.staticFS,
 		Clock:                 clock,
 		FixtureMode:           !ec.withFakeACP,
 		ACEBinary:             testACELabBin,
@@ -3884,5 +3892,576 @@ func TestModelCatalogAndEffortLifecycle(t *testing.T) {
 	}
 	if fixRow.Effort != "high" {
 		t.Fatalf("fix-general-01 effort = %q, want high", fixRow.Effort)
+	}
+}
+
+func TestStaticCachingWeakETagAndMethods(t *testing.T) {
+	indexHTML := []byte("<!doctype html><html><body><h1>SPA Index</h1></body></html>\n")
+	appJS := []byte("console.log('ace-lab-app');\n")
+	fsys := fstest.MapFS{
+		"index.html":     &fstest.MapFile{Data: indexHTML},
+		"js/app.js":      &fstest.MapFile{Data: appJS},
+		"sub/nested.txt": &fstest.MapFile{Data: []byte("nested")},
+	}
+	env := newTestEnv(t, envConfig{staticFS: fsys})
+
+	doRaw := func(method, reqPath string, headers map[string]string) (*http.Response, []byte) {
+		t.Helper()
+		req, err := http.NewRequest(method, env.ts.URL+reqPath, nil)
+		if err != nil {
+			t.Fatalf("NewRequest %s %s: %v", method, reqPath, err)
+		}
+		for k, v := range headers {
+			req.Header.Set(k, v)
+		}
+		resp, err := env.ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("Do %s %s: %v", method, reqPath, err)
+		}
+		body, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close %s %s: rerr=%v cerr=%v", method, reqPath, rerr, cerr)
+		}
+		return resp, body
+	}
+
+	// 1. GET / -> 200, Cache-Control: no-cache, quoted 16-hex ETag, exact body.
+	resp, body := doRaw(http.MethodGet, "/", nil)
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET / status=%d want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Cache-Control"); got != "no-cache" {
+		t.Fatalf("GET / Cache-Control=%q want no-cache", got)
+	}
+	indexSum := sha256.Sum256(indexHTML)
+	wantIndexETag := `"` + hex.EncodeToString(indexSum[:8]) + `"`
+	if got := resp.Header.Get("ETag"); got != wantIndexETag {
+		t.Fatalf("GET / ETag=%q want %q", got, wantIndexETag)
+	}
+	if !strings.Contains(resp.Header.Get("Content-Type"), "text/html") {
+		t.Fatalf("GET / Content-Type=%q want text/html", resp.Header.Get("Content-Type"))
+	}
+	if !bytes.Equal(body, indexHTML) {
+		t.Fatalf("GET / body=%q want %q", string(body), string(indexHTML))
+	}
+
+	// 2. If-None-Match: strong ETag, proxy-weakened W/"...", multi-token with quoted comma, and "*" -> 304 empty body.
+	for _, inm := range []string{
+		wantIndexETag,
+		"W/" + wantIndexETag,
+		`"other,quoted", W/` + wantIndexETag + `, "tail"`,
+		"*",
+	} {
+		r304, b304 := doRaw(http.MethodGet, "/", map[string]string{"If-None-Match": inm})
+		if r304.StatusCode != http.StatusNotModified {
+			t.Fatalf("GET / If-None-Match=%s status=%d want 304", inm, r304.StatusCode)
+		}
+		if len(b304) != 0 {
+			t.Fatalf("GET / If-None-Match=%s returned non-empty body len=%d", inm, len(b304))
+		}
+		if r304.Header.Get("Cache-Control") != "no-cache" || r304.Header.Get("ETag") != wantIndexETag {
+			t.Fatalf("304 headers Cache-Control=%q ETag=%q", r304.Header.Get("Cache-Control"), r304.Header.Get("ETag"))
+		}
+	}
+
+	// 3. Mismatched ETag (and lowercase w/ which is invalid per RFC 9110) -> 200 full body.
+	for _, inm := range []string{`"0000000000000000"`, "w/" + wantIndexETag} {
+		r200, b200 := doRaw(http.MethodGet, "/", map[string]string{"If-None-Match": inm})
+		if r200.StatusCode != http.StatusOK || !bytes.Equal(b200, indexHTML) {
+			t.Fatalf("GET / If-None-Match=%s status=%d len=%d want 200 full body", inm, r200.StatusCode, len(b200))
+		}
+	}
+
+	// 4. HEAD /js/app.js -> 200, Content-Length, ETag, empty body; HEAD with W/ETag -> 304 empty body.
+	jsSum := sha256.Sum256(appJS)
+	wantJSETag := `"` + hex.EncodeToString(jsSum[:8]) + `"`
+	rHead, bHead := doRaw(http.MethodHead, "/js/app.js", nil)
+	if rHead.StatusCode != http.StatusOK {
+		t.Fatalf("HEAD /js/app.js status=%d want 200", rHead.StatusCode)
+	}
+	if len(bHead) != 0 {
+		t.Fatalf("HEAD /js/app.js returned body len=%d want 0", len(bHead))
+	}
+	if rHead.Header.Get("Cache-Control") != "no-cache" || rHead.Header.Get("ETag") != wantJSETag {
+		t.Fatalf("HEAD /js/app.js headers Cache-Control=%q ETag=%q want %q", rHead.Header.Get("Cache-Control"), rHead.Header.Get("ETag"), wantJSETag)
+	}
+	if rHead.Header.Get("Content-Length") != strconv.Itoa(len(appJS)) {
+		t.Fatalf("HEAD /js/app.js Content-Length=%q want %d", rHead.Header.Get("Content-Length"), len(appJS))
+	}
+	rHead304, bHead304 := doRaw(http.MethodHead, "/js/app.js", map[string]string{"If-None-Match": "W/" + wantJSETag})
+	if rHead304.StatusCode != http.StatusNotModified || len(bHead304) != 0 {
+		t.Fatalf("HEAD /js/app.js 304 status=%d bodyLen=%d", rHead304.StatusCode, len(bHead304))
+	}
+
+	// 5. SPA fallback route gets index.html ETag and supports 304; missing dotted asset -> 404.
+	rSPA, bSPA := doRaw(http.MethodGet, "/sessions/01ABC", nil)
+	if rSPA.StatusCode != http.StatusOK || rSPA.Header.Get("ETag") != wantIndexETag || !bytes.Equal(bSPA, indexHTML) {
+		t.Fatalf("SPA fallback status=%d etag=%q body=%q", rSPA.StatusCode, rSPA.Header.Get("ETag"), string(bSPA))
+	}
+	rSPA304, bSPA304 := doRaw(http.MethodGet, "/sessions/01ABC", map[string]string{"If-None-Match": "W/" + wantIndexETag})
+	if rSPA304.StatusCode != http.StatusNotModified || len(bSPA304) != 0 {
+		t.Fatalf("SPA fallback 304 status=%d bodyLen=%d", rSPA304.StatusCode, len(bSPA304))
+	}
+	rDirSPA, bDirSPA := doRaw(http.MethodGet, "/sub", nil)
+	if rDirSPA.StatusCode != http.StatusOK || rDirSPA.Header.Get("ETag") != wantIndexETag || !bytes.Equal(bDirSPA, indexHTML) {
+		t.Fatalf("dir SPA fallback status=%d etag=%q", rDirSPA.StatusCode, rDirSPA.Header.Get("ETag"))
+	}
+	r404, _ := doRaw(http.MethodGet, "/js/missing.js", nil)
+	if r404.StatusCode != http.StatusNotFound {
+		t.Fatalf("missing asset status=%d want 404", r404.StatusCode)
+	}
+
+	// 6. POST / -> 405 Method Not Allowed with Allow: GET, HEAD.
+	r405, _ := doRaw(http.MethodPost, "/", nil)
+	if r405.StatusCode != http.StatusMethodNotAllowed {
+		t.Fatalf("POST / status=%d want 405", r405.StatusCode)
+	}
+	if got := r405.Header.Get("Allow"); got != "GET, HEAD" {
+		t.Fatalf("POST / Allow=%q want %q", got, "GET, HEAD")
+	}
+
+	// 7. Nil staticFS fallback sets Cache-Control: no-cache, omits body on HEAD, and returns 405 on POST.
+	envNil := newTestEnv(t, envConfig{})
+	reqNilHead, err := http.NewRequest(http.MethodHead, envNil.ts.URL+"/", nil)
+	if err != nil {
+		t.Fatalf("NewRequest nil HEAD: %v", err)
+	}
+	respNilHead, err := envNil.ts.Client().Do(reqNilHead)
+	if err != nil {
+		t.Fatalf("Do nil HEAD: %v", err)
+	}
+	bodyNilHead, rerr := io.ReadAll(respNilHead.Body)
+	cerr := respNilHead.Body.Close()
+	if rerr != nil || cerr != nil {
+		t.Fatalf("read/close nil HEAD: %v %v", rerr, cerr)
+	}
+	if respNilHead.StatusCode != http.StatusOK || respNilHead.Header.Get("Cache-Control") != "no-cache" || len(bodyNilHead) != 0 {
+		t.Fatalf("nil staticFS HEAD status=%d cc=%q bodyLen=%d", respNilHead.StatusCode, respNilHead.Header.Get("Cache-Control"), len(bodyNilHead))
+	}
+}
+
+func TestGlobalFactsOpsScanAndUndo(t *testing.T) {
+	// Empty Projects proves global facts ops scan + undo never depend on configured git projects.
+	env := newTestEnv(t, envConfig{noProjects: true})
+	kdir := env.server.cfg.KnowledgeDir
+	ctx := context.Background()
+
+	ref1, err := knowledge.AppendGlobalFact(ctx, kdir, "Always run go test -race before committing.", knowledge.LinterOptions{Clock: env.clock})
+	if err != nil {
+		t.Fatalf("AppendGlobalFact 1: %v", err)
+	}
+	env.clock.Advance(60 * time.Second)
+	ref2, err := knowledge.AppendGlobalFact(ctx, kdir, "Prefer pure-Go sqlite driver without CGO.", knowledge.LinterOptions{Clock: env.clock})
+	if err != nil {
+		t.Fatalf("AppendGlobalFact 2: %v", err)
+	}
+
+	// 1. GET /api/v1/ops lists both global facts newest-first with project_id="global" and sha="global:<ulid>".
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/ops", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/ops status=%d body=%s", st, string(raw))
+	}
+	var ops struct {
+		ReversibleFacts []reversibleFactView `json:"reversible_facts"`
+	}
+	if err := json.Unmarshal(raw, &ops); err != nil {
+		t.Fatalf("decode ops: %v", err)
+	}
+	if len(ops.ReversibleFacts) != 2 {
+		t.Fatalf("reversible_facts len=%d want 2: %+v", len(ops.ReversibleFacts), ops.ReversibleFacts)
+	}
+	if ops.ReversibleFacts[0].ProjectID != "global" || ops.ReversibleFacts[0].SHA != ref2 || ops.ReversibleFacts[0].Subject != "Prefer pure-Go sqlite driver without CGO." {
+		t.Fatalf("reversible_facts[0] = %+v, want ref2=%s", ops.ReversibleFacts[0], ref2)
+	}
+	if ops.ReversibleFacts[1].ProjectID != "global" || ops.ReversibleFacts[1].SHA != ref1 {
+		t.Fatalf("reversible_facts[1] = %+v, want ref1=%s", ops.ReversibleFacts[1], ref1)
+	}
+
+	// 2. Invalid global ref -> 400; unknown valid ULID -> 404.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/facts/global:not-a-ulid/undo", map[string]any{})
+	if st != http.StatusBadRequest {
+		t.Fatalf("invalid global ref status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "fact_undo_rejected")
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/facts/global:01ARZ3NDEKTSV4RRFFQ69G5FAV/undo", map[string]any{})
+	if st != http.StatusNotFound {
+		t.Fatalf("unknown global ref status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	// 3. Undo ref2 with empty body and empty Projects -> 200 {"reverted":true,"sha":ref2,"project_id":"global"}.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/facts/"+ref2+"/undo", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("undo ref2 status=%d want 200 body=%s", st, string(raw))
+	}
+	var undoResp map[string]any
+	if err := json.Unmarshal(raw, &undoResp); err != nil {
+		t.Fatalf("decode undo resp: %v", err)
+	}
+	if undoResp["reverted"] != true || undoResp["sha"] != ref2 || undoResp["project_id"] != "global" {
+		t.Fatalf("unexpected undo resp: %+v", undoResp)
+	}
+
+	// Repeating undo on ref2 -> 404.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/facts/"+ref2+"/undo", map[string]any{"project_id": "global"})
+	if st != http.StatusNotFound {
+		t.Fatalf("repeat undo ref2 status=%d want 404 body=%s", st, string(raw))
+	}
+
+	// 4. Advance clock to 7d boundary -> undo ref1 rejected with 400 too old, facts.md untouched.
+	env.clock.Advance(time.Duration(knowledge.FactUndoMaxAgeSec) * time.Second)
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/facts/"+ref1+"/undo", map[string]any{})
+	if st != http.StatusBadRequest {
+		t.Fatalf("expired undo ref1 status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "fact_undo_rejected")
+
+	factsBytes, err := os.ReadFile(filepath.Join(kdir, knowledge.GlobalFactsFileName))
+	if err != nil {
+		t.Fatalf("read global facts.md: %v", err)
+	}
+	if !strings.Contains(string(factsBytes), "Always run go test -race before committing.") {
+		t.Fatalf("ref1 missing after expired undo rejection:\n%s", string(factsBytes))
+	}
+	if strings.Contains(string(factsBytes), "Prefer pure-Go sqlite driver without CGO.") {
+		t.Fatalf("ref2 still present after undo:\n%s", string(factsBytes))
+	}
+}
+
+type captureKnowledgeDriver struct {
+	mu           sync.Mutex
+	clock        config.Clock
+	lastUsed     time.Time
+	onNewSession func(acp.DriverSessionParams)
+}
+
+func (d *captureKnowledgeDriver) PID() int { return 0 }
+func (d *captureKnowledgeDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *captureKnowledgeDriver) Touch() {
+	d.mu.Lock()
+	d.lastUsed = d.clock.Now()
+	d.mu.Unlock()
+}
+func (d *captureKnowledgeDriver) NewSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	if d.onNewSession != nil {
+		d.onNewSession(p)
+	}
+	return "cap-acp-1", nil
+}
+func (d *captureKnowledgeDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *captureKnowledgeDriver) ForkSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "", acp.ErrForkUnsupported
+}
+func (d *captureKnowledgeDriver) Steer(_ context.Context, _, _ string) (bool, error) {
+	return false, nil
+}
+func (d *captureKnowledgeDriver) CancelSession(_ string) error { return nil }
+func (d *captureKnowledgeDriver) Close()                       {}
+func (d *captureKnowledgeDriver) Prompt(_ context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	return acp.SessionPromptResult{StopReason: "end_turn", Text: "ack"}, nil
+}
+
+func TestInteractiveKnowledgeWiringAndGuard(t *testing.T) {
+	// 1. Verify isInteractiveSession classification matrix.
+	nodeID := "n1"
+	for _, tc := range []struct {
+		name string
+		row  sessionRow
+		want bool
+	}{
+		{name: "web", row: sessionRow{Source: "web"}, want: true},
+		{name: "handoff", row: sessionRow{Source: "handoff"}, want: true},
+		{name: "flow", row: sessionRow{Source: "flow"}, want: false},
+		{name: "web_with_flow_node", row: sessionRow{Source: "web", FlowNodeID: &nodeID}, want: false},
+		{name: "cli", row: sessionRow{Source: "cli"}, want: false},
+		{name: "incident", row: sessionRow{Source: "incident"}, want: false},
+	} {
+		if got := isInteractiveSession(tc.row); got != tc.want {
+			t.Fatalf("isInteractiveSession(%s) = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+
+	env := newTestEnv(t, envConfig{})
+	kdir := env.server.cfg.KnowledgeDir
+	if err := os.MkdirAll(filepath.Join(kdir, "rules"), 0o700); err != nil {
+		t.Fatalf("mkdir knowledge rules: %v", err)
+	}
+	// Place OWNER_PROFILE.md ONLY in configDir to prove configDir fallback works!
+	if err := os.WriteFile(filepath.Join(env.configDir, "OWNER_PROFILE.md"), []byte("Owner prefers concise diffs and strict race tests.\n"), 0o600); err != nil {
+		t.Fatalf("write configDir OWNER_PROFILE.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(kdir, "rules", "always.md"), []byte("Never leave temporary debug prints.\n"), 0o600); err != nil {
+		t.Fatalf("write unconditional rule: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(kdir, "rules", "go_only.md"), []byte("---\npaths:\n  - \"**/*.go\"\n---\nCheck every rows.Err() in Go.\n"), 0o600); err != nil {
+		t.Fatalf("write path-gated rule: %v", err)
+	}
+	if _, err := knowledge.AppendGlobalFact(context.Background(), kdir, "Global fact: run gofmt before commit.", knowledge.LinterOptions{Clock: env.clock}); err != nil {
+		t.Fatalf("AppendGlobalFact seed: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(env.repoPF, ".ace"), 0o755); err != nil {
+		t.Fatalf("mkdir repo .ace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(env.repoPF, ".ace", "facts.md"), []byte("# Repo Facts\n- PF uses nix shell for go test.\n"), 0o644); err != nil {
+		t.Fatalf("write repo .ace/facts.md: %v", err)
+	}
+
+	var capMu sync.Mutex
+	capturedStatic := make(map[string]string)
+	capturedRules := make(map[string][]knowledge.RuleDoc)
+	acpMgr := acp.NewWorkerManager(
+		acp.WithStore(env.store),
+		acp.WithBlobStore(env.blobStore),
+		acp.WithEventBus(env.bus),
+		acp.WithClock(env.clock),
+		acp.WithDriverFactory(acp.DefaultDriverKind, func(_ context.Context, cfg acp.SessionConfig, limits acp.DriverLimits) (acp.EngineDriver, error) {
+			sid := cfg.SessionID
+			capMu.Lock()
+			capturedRules[sid] = append([]knowledge.RuleDoc(nil), cfg.KnowledgeRules...)
+			capMu.Unlock()
+			return &captureKnowledgeDriver{
+				clock:    limits.Clock,
+				lastUsed: limits.Clock.Now(),
+				onNewSession: func(p acp.DriverSessionParams) {
+					capMu.Lock()
+					capturedStatic[sid] = p.StaticPrefix
+					capMu.Unlock()
+				},
+			}, nil
+		}),
+	)
+	t.Cleanup(func() {
+		acpMgr.Shutdown(context.Background())
+	})
+	env.server.acp = acpMgr
+	env.server.fixtureMode = false
+
+	callGlobalFactAppend := func(sessionID, token, entry string) (string, bool) {
+		t.Helper()
+		rpcBody, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name": "ace_fact_append",
+				"arguments": map[string]any{
+					"scope": "global",
+					"entry": entry,
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal rpc: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", bytes.NewReader(rpcBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-ACE-Session-ID", sessionID)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		env.server.IPCHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("IPC mcp status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var rpcResp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &rpcResp); err != nil {
+			t.Fatalf("decode rpc resp: %v", err)
+		}
+		text := ""
+		if len(rpcResp.Result.Content) > 0 {
+			text = rpcResp.Result.Content[0].Text
+		}
+		return text, rpcResp.Result.IsError
+	}
+
+	waitTurnDone := func(sessionID string) {
+		t.Helper()
+		sub := env.bus.Subscribe(64)
+		defer sub.Close()
+		// Check DB first in case turn already finished.
+		var cnt int
+		if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'assistant_message';`, sessionID).Scan(&cnt); err != nil {
+			t.Fatalf("query assistant_message: %v", err)
+		}
+		if cnt > 0 {
+			return
+		}
+		deadline := time.NewTimer(5 * time.Second)
+		defer deadline.Stop()
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.SessionID == sessionID && ev.Kind == "assistant_message" {
+					return
+				}
+			case <-deadline.C:
+				t.Fatalf("timed out waiting for assistant_message on session %s", sessionID)
+			}
+		}
+	}
+
+	// 2. Interactive source="web" session: gets full knowledge prefix + learning discipline + global scope allowed.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Interactive Web",
+		"initial_message":    "hello interactive",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create web session status=%d body=%s", st, string(raw))
+	}
+	var webSess sessionView
+	if err := json.Unmarshal(raw, &webSess); err != nil {
+		t.Fatalf("decode webSess: %v", err)
+	}
+	waitTurnDone(webSess.ID)
+
+	capMu.Lock()
+	webPrefix := capturedStatic[webSess.ID]
+	webRules := capturedRules[webSess.ID]
+	capMu.Unlock()
+	for _, wantSub := range []string{
+		"Owner prefers concise diffs and strict race tests.",
+		"Never leave temporary debug prints.",
+		"Global fact: run gofmt before commit.",
+		"PF uses nix shell for go test.",
+		"## Operational Learning Discipline",
+	} {
+		if !strings.Contains(webPrefix, wantSub) {
+			t.Fatalf("web StaticPrefix missing %q:\n%s", wantSub, webPrefix)
+		}
+	}
+	if strings.Contains(webPrefix, "Check every rows.Err() in Go.") {
+		t.Fatalf("path-gated rule leaked into StaticPrefix:\n%s", webPrefix)
+	}
+	if len(webRules) != 1 || webRules[0].Name != "go_only" {
+		t.Fatalf("web KnowledgeRules = %+v, want [go_only]", webRules)
+	}
+	webTok, _, err := env.server.getOrCreateIPCToken(webSess.ID)
+	if err != nil {
+		t.Fatalf("get web token: %v", err)
+	}
+	outText, isErr := callGlobalFactAppend(webSess.ID, webTok, "Web interactive learned rule.")
+	if isErr || !strings.Contains(outText, `"scope":"global"`) {
+		t.Fatalf("web ace_fact_append global failed: isErr=%v text=%s", isErr, outText)
+	}
+
+	// 3. Perform handoff: archiver archSID must be NON-interactive; resulting successor source="handoff" IS interactive.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+webSess.ID+"/handoff", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("handoff status=%d body=%s", st, string(raw))
+	}
+	var hResp handoffResult
+	if err := json.Unmarshal(raw, &hResp); err != nil {
+		t.Fatalf("decode handoff: %v", err)
+	}
+	capMu.Lock()
+	foundArch := false
+	for sid, pref := range capturedStatic {
+		if strings.HasPrefix(sid, "handoff-arch-") {
+			foundArch = true
+			if !strings.Contains(pref, "Owner prefers concise diffs") {
+				t.Fatalf("archiver missing OWNER_PROFILE:\n%s", pref)
+			}
+			if strings.Contains(pref, "Operational Learning Discipline") {
+				t.Fatalf("archiver must NOT receive Operational Learning Discipline:\n%s", pref)
+			}
+		}
+	}
+	capMu.Unlock()
+	if !foundArch {
+		t.Fatal("expected handoff-arch-* session to run during performHandoff")
+	}
+
+	// Dispatch a turn on the successor (source="handoff") -> interactive=true.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+hResp.SuccessorSessionID+"/messages", map[string]any{
+		"content": "continue after handoff",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("handoff successor message status=%d body=%s", st, string(raw))
+	}
+	waitTurnDone(hResp.SuccessorSessionID)
+	capMu.Lock()
+	handoffPrefix := capturedStatic[hResp.SuccessorSessionID]
+	capMu.Unlock()
+	if !strings.Contains(handoffPrefix, "## Operational Learning Discipline") {
+		t.Fatalf("handoff successor missing Operational Learning Discipline:\n%s", handoffPrefix)
+	}
+	handoffTok, _, err := env.server.getOrCreateIPCToken(hResp.SuccessorSessionID)
+	if err != nil {
+		t.Fatalf("get handoff token: %v", err)
+	}
+	outText, isErr = callGlobalFactAppend(hResp.SuccessorSessionID, handoffTok, "Handoff interactive learned rule.")
+	if isErr || !strings.Contains(outText, `"scope":"global"`) {
+		t.Fatalf("handoff ace_fact_append global failed: isErr=%v text=%s", isErr, outText)
+	}
+
+	// 4. Non-interactive flow session: no Operational Learning Discipline, scope="global" rejected, facts.md untouched.
+	flowSID := "flow-non-interactive-1"
+	pfID := "pf"
+	if err := env.store.InsertSession(context.Background(), db.SessionRecord{
+		ID:                flowSID,
+		PrimaryProjectID:  &pfID,
+		Title:             "Flow Worker",
+		Source:            "flow",
+		TaskKind:          "general",
+		Mode:              "act",
+		WorktreePath:      env.repoPF,
+		RoleID:            "implementer",
+		EngineID:          "eng-a",
+		ModelID:           "model-a",
+		BehaviorProfileID: "default-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         env.clock.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("insert flow session: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+flowSID+"/messages", map[string]any{
+		"content": "execute flow task",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("flow session message status=%d body=%s", st, string(raw))
+	}
+	waitTurnDone(flowSID)
+	capMu.Lock()
+	flowPrefix := capturedStatic[flowSID]
+	capMu.Unlock()
+	if !strings.Contains(flowPrefix, "Owner prefers concise diffs") {
+		t.Fatalf("flow session missing OWNER_PROFILE:\n%s", flowPrefix)
+	}
+	if strings.Contains(flowPrefix, "Operational Learning Discipline") {
+		t.Fatalf("flow session must NOT receive Operational Learning Discipline:\n%s", flowPrefix)
+	}
+	beforeGlobal, err := os.ReadFile(filepath.Join(kdir, knowledge.GlobalFactsFileName))
+	if err != nil {
+		t.Fatalf("read global facts before flow rejection: %v", err)
+	}
+	flowTok, _, err := env.server.getOrCreateIPCToken(flowSID)
+	if err != nil {
+		t.Fatalf("get flow token: %v", err)
+	}
+	outText, isErr = callGlobalFactAppend(flowSID, flowTok, "Flow worker must not write global.")
+	if !isErr || !strings.Contains(outText, "only permitted in interactive sessions") {
+		t.Fatalf("expected flow session global fact rejection, got isErr=%v text=%s", isErr, outText)
+	}
+	afterGlobal, err := os.ReadFile(filepath.Join(kdir, knowledge.GlobalFactsFileName))
+	if err != nil {
+		t.Fatalf("read global facts after flow rejection: %v", err)
+	}
+	if !bytes.Equal(beforeGlobal, afterGlobal) {
+		t.Fatal("global facts.md mutated on rejected non-interactive call")
 	}
 }

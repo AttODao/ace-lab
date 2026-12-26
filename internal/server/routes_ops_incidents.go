@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/acp"
@@ -259,7 +260,27 @@ func (s *Server) handleOpsGC(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) scanReversibleFacts(ctx context.Context) []reversibleFactView {
 	out := []reversibleFactView{}
-	cutoff := s.clock.Now().Unix() - knowledge.FactUndoMaxAgeSec
+	nowUnix := s.clock.Now().Unix()
+	cutoff := nowUnix - knowledge.FactUndoMaxAgeSec
+
+	globalFacts, gerr := knowledge.ListReversibleGlobalFacts(s.cfg.KnowledgeDir, nowUnix)
+	if gerr != nil {
+		s.reportErr(gerr)
+	} else {
+		for _, g := range globalFacts {
+			sha := g.ID
+			if !strings.HasPrefix(sha, "global:") {
+				sha = "global:" + sha
+			}
+			out = append(out, reversibleFactView{
+				ProjectID: "global",
+				SHA:       sha,
+				Subject:   g.Entry,
+				Timestamp: g.CreatedAt,
+			})
+		}
+	}
+
 	for _, p := range s.cfg.Projects {
 		if p.RootPath == "" {
 			continue
@@ -296,6 +317,12 @@ func (s *Server) scanReversibleFacts(ctx context.Context) []reversibleFactView {
 			})
 		}
 	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Timestamp != out[j].Timestamp {
+			return out[i].Timestamp > out[j].Timestamp
+		}
+		return out[i].SHA > out[j].SHA
+	})
 	return out
 }
 
@@ -515,6 +542,26 @@ func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
 		WorktreePath string `json:"worktree_path"`
 	}
 	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+
+	if strings.HasPrefix(sha, "global:") {
+		if err := knowledge.UndoGlobalFact(ctx, s.cfg.KnowledgeDir, sha, s.clock); err != nil {
+			switch {
+			case errors.Is(err, knowledge.ErrFactUndoTooOld), errors.Is(err, knowledge.ErrFactUndoScopeViolation):
+				writeJSONError(w, http.StatusBadRequest, "fact_undo_rejected", err.Error())
+			case errors.Is(err, knowledge.ErrFactUndoNotFound):
+				writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "fact_undo_error", err.Error())
+			}
+			return
+		}
+		s.writeJSON(w, http.StatusOK, map[string]any{
+			"reverted":   true,
+			"sha":        sha,
+			"project_id": "global",
+		})
 		return
 	}
 

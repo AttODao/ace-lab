@@ -126,7 +126,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		ship.WithWorkerController(rewindCtrl),
 		ship.WithContextHandoffRunner(rewindCtrl),
 	)
-	flowAgentRunner := newDaemonFlowAgentRunner(store, bus, stack.acpMgr, stack.mcpSrv, bundle, sockPath, aceBin)
+	flowAgentRunner := newDaemonFlowAgentRunner(store, bus, stack.acpMgr, stack.mcpSrv, bundle, bf.configDir, sockPath, aceBin)
 	flowEngine, err := flow.NewFlowEngine(store,
 		flow.WithWorktreesRoot(filepath.Join(bundle.Daemon.DataDir, "worktrees")),
 		flow.WithBackend(stack.execRouter),
