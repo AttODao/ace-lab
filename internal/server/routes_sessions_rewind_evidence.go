@@ -15,6 +15,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/procutil"
@@ -282,7 +283,9 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 						s.reportErr(serr)
 					}
 				}()
-				handoffPrompt := "Produce a concise structured /handoff summary preserving active goals, decisions, modified files, and next actions:\n\n" + stage1
+				handoffPrompt := "Produce a concise structured /handoff summary preserving active goals, decisions, modified files, and next actions:\n\n" +
+					gate.EvidenceDataBoundaryPrompt + "\n\n" +
+					"<untrusted-history>\n" + stage1 + "\n</untrusted-history>"
 				tr, aerr := s.acp.RunTurn(ctx, acp.TurnRequest{
 					SessionID:    archSID,
 					TurnSeq:      1,
