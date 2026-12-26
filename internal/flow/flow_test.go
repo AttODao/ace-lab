@@ -1835,3 +1835,362 @@ func TestCustomNodeExecutorExecuteSteerAndStop(t *testing.T) {
 		t.Fatalf("unexpected stopped list: %v", gotStopped)
 	}
 }
+
+func initTestGitRepo(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatalf("mkdir repo: %v", err)
+	}
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v (%s)", args, err, string(out))
+		}
+	}
+	runGit("init")
+	if err := os.WriteFile(filepath.Join(dir, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+}
+
+func TestPurgeExpiredNodesExact7DayBoundaryWorktreesAndGhostRunPrune(t *testing.T) {
+	ctx := context.Background()
+	startTime := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(startTime)
+	base, store, bus, ob, sink := setupFlowEnv(t, clock)
+
+	if FlowNodeRetentionSec != 604800 {
+		t.Fatalf("FlowNodeRetentionSec = %d, want 604800", FlowNodeRetentionSec)
+	}
+
+	repoDir := filepath.Join(base, "repo")
+	initTestGitRepo(t, repoDir)
+	wtRoot := filepath.Join(base, "worktrees")
+	if err := os.MkdirAll(wtRoot, 0o700); err != nil {
+		t.Fatalf("mkdir worktreesRoot: %v", err)
+	}
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('p1', 'P1', 'app', 'Proj1', ?, 'blue', ?);`,
+		repoDir, startTime.Unix(),
+	); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+
+	// Seed origin session and worker session referencing nodes/runs.
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                "sess-origin-full",
+		PrimaryProjectID:  strPtrFlow("p1"),
+		Title:             "origin full",
+		Source:            "web",
+		WorktreePath:      repoDir,
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         startTime.Unix(),
+	}); err != nil {
+		t.Fatalf("insert sess-origin-full: %v", err)
+	}
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                "sess-origin-partial",
+		PrimaryProjectID:  strPtrFlow("p1"),
+		Title:             "origin partial",
+		Source:            "web",
+		WorktreePath:      repoDir,
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         startTime.Unix(),
+	}); err != nil {
+		t.Fatalf("insert sess-origin-partial: %v", err)
+	}
+
+	eng, err := NewFlowEngine(store,
+		WithClock(clock),
+		WithWorktreesRoot(wtRoot),
+		WithEventBus(bus),
+		WithOutbox(ob),
+	)
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	// 1. Full expiry run with real allocated git worktree & branch, plus unresolved outbox notification.
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:               "run-full",
+		PrimaryProjectID: strPtrFlow("p1"),
+		OriginSessionID:  strPtrFlow("sess-origin-full"),
+		Title:            "Full expiry run",
+		Nodes: []NodeSpec{
+			{ID: "n-full-git", Kind: NodeKindAgent, ProjectID: "p1", RepoPath: repoDir, Title: "Git node", PromptSpec: "work"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-full: %v", err)
+	}
+	allocatedWT, err := eng.allocateNodeWorktree(ctx, repoDir, "p1", "run-full", "n-full-git")
+	if err != nil {
+		t.Fatalf("allocateNodeWorktree: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_nodes SET status = 'failed', worktree_path = ?, updated_at = ? WHERE id = 'n-full-git';`,
+		allocatedWT, startTime.Unix(),
+	); err != nil {
+		t.Fatalf("update n-full-git: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = 'run-full';`,
+		startTime.Unix(),
+	); err != nil {
+		t.Fatalf("update run-full: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET flow_node_id = 'n-full-git' WHERE id = 'sess-origin-full';`,
+	); err != nil {
+		t.Fatalf("bind flow_node_id on sess-origin-full: %v", err)
+	}
+	if _, _, err := ob.Enqueue(ctx, notify.EnqueueParams{
+		EventDedupKey:     "flow_node:n-full-git:1",
+		ExternalUpsertKey: "flow_node:n-full-git",
+		Tier:              1,
+		PayloadJSON:       `{"node":"n-full-git"}`,
+	}); err != nil {
+		t.Fatalf("enqueue outbox n-full-git: %v", err)
+	}
+
+	// 2. Partial run: n-part-old expires at exact 604800s; n-part-fresh is at 604799s (kept); edge between them deleted.
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:               "run-partial",
+		PrimaryProjectID: strPtrFlow("p1"),
+		OriginSessionID:  strPtrFlow("sess-origin-partial"),
+		Title:            "Partial run",
+		Nodes: []NodeSpec{
+			{ID: "n-part-old", Kind: NodeKindExec, ProjectID: "p1", RepoPath: repoDir, Title: "Old node", PromptSpec: "echo old"},
+			{ID: "n-part-fresh", Kind: NodeKindExec, ProjectID: "p1", RepoPath: repoDir, Title: "Fresh node", PromptSpec: "echo fresh", DependsOn: []string{"n-part-old"}},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-partial: %v", err)
+	}
+	// Put repoDir itself as worktree_path on n-part-old to prove repo root is NEVER removed.
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_nodes SET status = 'done', worktree_path = ?, updated_at = ? WHERE id = 'n-part-old';`,
+		repoDir, startTime.Unix(),
+	); err != nil {
+		t.Fatalf("update n-part-old: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_nodes SET status = 'done', updated_at = ? WHERE id = 'n-part-fresh';`,
+		startTime.Unix()+1, // at T + 604800s, age is 604799s -> MUST be kept!
+	); err != nil {
+		t.Fatalf("update n-part-fresh: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = 'run-partial';`,
+		startTime.Unix(),
+	); err != nil {
+		t.Fatalf("update run-partial: %v", err)
+	}
+
+	// 3. Guarded runs:
+	// (a) Node status = 'running' (even though parent run is failed & old) -> MUST be kept.
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-guard-node",
+		Title: "Guard running node",
+		Nodes: []NodeSpec{
+			{ID: "n-guard-running", Kind: NodeKindExec, Title: "Running node", PromptSpec: "echo r"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-guard-node: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'running', updated_at = ? WHERE id = 'n-guard-running';`, startTime.Unix()); err != nil {
+		t.Fatalf("mark n-guard-running: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = 'run-guard-node';`, startTime.Unix()); err != nil {
+		t.Fatalf("mark run-guard-node: %v", err)
+	}
+
+	// (b) Parent flow_run status = 'running' -> MUST be kept.
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-guard-parent",
+		Title: "Guard running parent",
+		Nodes: []NodeSpec{
+			{ID: "n-guard-parent", Kind: NodeKindExec, Title: "Done under running run", PromptSpec: "echo p"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-guard-parent: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', updated_at = ? WHERE id = 'n-guard-parent';`, startTime.Unix()); err != nil {
+		t.Fatalf("mark n-guard-parent: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_runs SET status = 'running' WHERE id = 'run-guard-parent';`); err != nil {
+		t.Fatalf("mark run-guard-parent running: %v", err)
+	}
+
+	// (c) Run present in e.activeRuns in-memory -> MUST be kept even if DB status is completed & old.
+	if _, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-guard-active",
+		Title: "Guard in-memory active",
+		Nodes: []NodeSpec{
+			{ID: "n-guard-active", Kind: NodeKindExec, Title: "Done under activeRuns", PromptSpec: "echo a"},
+		},
+	}); err != nil {
+		t.Fatalf("CreateRun run-guard-active: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', updated_at = ? WHERE id = 'n-guard-active';`, startTime.Unix()); err != nil {
+		t.Fatalf("mark n-guard-active: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = 'run-guard-active';`, startTime.Unix()); err != nil {
+		t.Fatalf("mark run-guard-active: %v", err)
+	}
+	eng.mu.Lock()
+	eng.activeRuns["run-guard-active"] = &activeRun{}
+	eng.mu.Unlock()
+	t.Cleanup(func() {
+		eng.mu.Lock()
+		delete(eng.activeRuns, "run-guard-active")
+		eng.mu.Unlock()
+	})
+
+	// At T + 604799s (1 second before 7-day boundary): ZERO nodes purged!
+	clock.Advance(time.Duration(FlowNodeRetentionSec-1) * time.Second)
+	earlyPurged, err := eng.PurgeExpiredNodes(ctx)
+	if err != nil {
+		t.Fatalf("early PurgeExpiredNodes: %v", err)
+	}
+	if len(earlyPurged) != 0 {
+		t.Fatalf("earlyPurged at 604799s = %v, want empty", earlyPurged)
+	}
+
+	// Advance 1 second -> exact 7-day boundary (604800s for startTime, 604799s for n-part-fresh).
+	clock.Advance(1 * time.Second)
+	purged, err := eng.PurgeExpiredNodes(ctx)
+	if err != nil {
+		t.Fatalf("PurgeExpiredNodes at 604800s: %v", err)
+	}
+	wantPurged := []string{"n-full-git", "n-part-old"}
+	if !slices.Equal(purged, wantPurged) {
+		t.Fatalf("purged = %v, want %v", purged, wantPurged)
+	}
+
+	// Verify run-full was pruned (0 remaining nodes), and sess-origin-full refs were cleared.
+	if _, err := eng.GetRun(ctx, "run-full"); !errors.Is(err, ErrFlowRunNotFound) {
+		t.Fatalf("GetRun(run-full) err = %v, want ErrFlowRunNotFound", err)
+	}
+	var fullActiveRun, fullNodeRef sql.NullString
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT active_flow_run_id, flow_node_id FROM sessions WHERE id = 'sess-origin-full';`,
+	).Scan(&fullActiveRun, &fullNodeRef); err != nil {
+		t.Fatalf("query sess-origin-full: %v", err)
+	}
+	if fullActiveRun.Valid || fullNodeRef.Valid {
+		t.Fatalf("sess-origin-full refs = (%+v, %+v), want both NULL", fullActiveRun, fullNodeRef)
+	}
+
+	// Verify run-partial survived with only n-part-fresh, 0 edges, and sess-origin-partial still bound.
+	rvPart, err := eng.GetRun(ctx, "run-partial")
+	if err != nil {
+		t.Fatalf("GetRun(run-partial): %v", err)
+	}
+	if len(rvPart.Nodes) != 1 || rvPart.Nodes[0].ID != "n-part-fresh" {
+		t.Fatalf("run-partial nodes = %+v, want [n-part-fresh]", rvPart.Nodes)
+	}
+	if len(rvPart.Edges) != 0 {
+		t.Fatalf("run-partial edges = %+v, want empty", rvPart.Edges)
+	}
+	var partActiveRun sql.NullString
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT active_flow_run_id FROM sessions WHERE id = 'sess-origin-partial';`,
+	).Scan(&partActiveRun); err != nil {
+		t.Fatalf("query sess-origin-partial: %v", err)
+	}
+	if !partActiveRun.Valid || partActiveRun.String != "run-partial" {
+		t.Fatalf("sess-origin-partial.active_flow_run_id = %+v, want run-partial", partActiveRun)
+	}
+
+	// Verify all 3 guarded runs & nodes survived untouched.
+	for _, tc := range []struct{ runID, nodeID string }{
+		{"run-guard-node", "n-guard-running"},
+		{"run-guard-parent", "n-guard-parent"},
+		{"run-guard-active", "n-guard-active"},
+	} {
+		rv, gerr := eng.GetRun(ctx, tc.runID)
+		if gerr != nil {
+			t.Fatalf("guarded GetRun(%s): %v", tc.runID, gerr)
+		}
+		if len(rv.Nodes) != 1 || rv.Nodes[0].ID != tc.nodeID {
+			t.Fatalf("guarded run %s nodes = %+v, want [%s]", tc.runID, rv.Nodes, tc.nodeID)
+		}
+	}
+
+	// Verify e.nodeMeta cleared for purged nodes.
+	eng.mu.Lock()
+	_, hasFullMeta := eng.nodeMeta[nodeMetaKey("run-full", "n-full-git")]
+	_, hasPartOldMeta := eng.nodeMeta[nodeMetaKey("run-partial", "n-part-old")]
+	_, hasPartFreshMeta := eng.nodeMeta[nodeMetaKey("run-partial", "n-part-fresh")]
+	eng.mu.Unlock()
+	if hasFullMeta || hasPartOldMeta || !hasPartFreshMeta {
+		t.Fatalf("nodeMeta presence = (full=%v, old=%v, fresh=%v), want (false, false, true)", hasFullMeta, hasPartOldMeta, hasPartFreshMeta)
+	}
+
+	// Verify outbox_notifications and sink resolved for flow_node:n-full-git.
+	var outboxRes sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT resolved_at FROM outbox_notifications WHERE external_upsert_key = 'flow_node:n-full-git';`,
+	).Scan(&outboxRes); err != nil {
+		t.Fatalf("query outbox flow_node:n-full-git: %v", err)
+	}
+	if !outboxRes.Valid {
+		t.Fatal("expected outbox_notifications resolved_at set for flow_node:n-full-git")
+	}
+	if got := sink.count("flow_node:n-full-git"); got != 1 {
+		t.Fatalf("sink resolve count for flow_node:n-full-git = %d, want 1", got)
+	}
+
+	// Verify managed git worktree and branch ace/flow-run-full-n-full-git were removed, while repoDir is intact.
+	if _, err := os.Stat(allocatedWT); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expected managed worktree %s removed, stat err = %v", allocatedWT, err)
+	}
+	checkBranch := exec.Command("git", "show-ref", "--verify", "--quiet", "refs/heads/ace/flow-run-full-n-full-git")
+	checkBranch.Dir = repoDir
+	if checkBranch.Run() == nil {
+		t.Fatal("expected branch ace/flow-run-full-n-full-git to be deleted")
+	}
+	if data, err := os.ReadFile(filepath.Join(repoDir, "README.md")); err != nil || string(data) != "hello\n" {
+		t.Fatalf("project repo root damaged: data=%q err=%v", string(data), err)
+	}
+
+	// Advance 1 more second -> n-part-fresh expires (age 604800s), pruning run-partial and clearing sess-origin-partial.
+	clock.Advance(1 * time.Second)
+	purged2, err := eng.PurgeExpiredNodes(ctx)
+	if err != nil {
+		t.Fatalf("second PurgeExpiredNodes: %v", err)
+	}
+	if !slices.Equal(purged2, []string{"n-part-fresh"}) {
+		t.Fatalf("purged2 = %v, want [n-part-fresh]", purged2)
+	}
+	if _, err := eng.GetRun(ctx, "run-partial"); !errors.Is(err, ErrFlowRunNotFound) {
+		t.Fatalf("GetRun(run-partial) after full expiry err = %v, want ErrFlowRunNotFound", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT active_flow_run_id FROM sessions WHERE id = 'sess-origin-partial';`,
+	).Scan(&partActiveRun); err != nil {
+		t.Fatalf("re-query sess-origin-partial: %v", err)
+	}
+	if partActiveRun.Valid {
+		t.Fatalf("sess-origin-partial.active_flow_run_id = %q, want NULL", partActiveRun.String)
+	}
+}
+
+func strPtrFlow(s string) *string { return &s }

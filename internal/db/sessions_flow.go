@@ -387,3 +387,99 @@ func (s *Store) DeleteFlowRun(ctx context.Context, runID string) (retErr error) 
 	}
 	return nil
 }
+
+// FlowSessionRetentionSec is the default 3-day TTL (259200s) for inactive flow-created sessions.
+const FlowSessionRetentionSec int64 = 3 * 86400
+
+// ExpiredFlowSession identifies a purged flow-created session for post-commit cleanup.
+type ExpiredFlowSession struct {
+	ID               string
+	PrimaryProjectID *string
+	WorktreePath     string
+}
+
+// PurgeExpiredFlowSessions deletes inactive flow-created sessions (source='flow' or non-empty flow_node_id)
+// whose updated_at <= nowUnix - retentionSec, resolving their outbox_notifications in the same transaction.
+// Normal user sessions (source != 'flow' and empty/NULL flow_node_id) are never matched, even when
+// active_flow_run_id is populated.
+func (s *Store) PurgeExpiredFlowSessions(ctx context.Context, nowUnix, retentionSec int64) (purged []ExpiredFlowSession, retErr error) {
+	if retentionSec <= 0 {
+		retentionSec = FlowSessionRetentionSec
+	}
+	cutoff := nowUnix - retentionSec
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("db: begin PurgeExpiredFlowSessions tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id, primary_project_id, COALESCE(worktree_path, '')
+		FROM sessions
+		WHERE (source = 'flow' OR (flow_node_id IS NOT NULL AND trim(flow_node_id) != ''))
+		  AND attention_state NOT IN ('running', 'waiting_exec')
+		  AND updated_at <= ?
+		ORDER BY id ASC;`,
+		cutoff,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db: query expired flow sessions: %w", err)
+	}
+	var candidates []ExpiredFlowSession
+	for rows.Next() {
+		var cand ExpiredFlowSession
+		var primaryProj sql.NullString
+		if serr := rows.Scan(&cand.ID, &primaryProj, &cand.WorktreePath); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan expired flow session: %w", serr), cerr)
+		}
+		if primaryProj.Valid && primaryProj.String != "" {
+			v := primaryProj.String
+			cand.PrimaryProjectID = &v
+		}
+		candidates = append(candidates, cand)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate expired flow sessions: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close expired flow session rows: %w", cerr)
+	}
+
+	for _, cand := range candidates {
+		res, derr := tx.ExecContext(ctx, `
+			DELETE FROM sessions
+			WHERE id = ?
+			  AND (source = 'flow' OR (flow_node_id IS NOT NULL AND trim(flow_node_id) != ''))
+			  AND attention_state NOT IN ('running', 'waiting_exec')
+			  AND updated_at <= ?;`,
+			cand.ID, cutoff,
+		)
+		if derr != nil {
+			return nil, fmt.Errorf("db: delete expired flow session %s: %w", cand.ID, derr)
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return nil, fmt.Errorf("db: expired flow session rows affected %s: %w", cand.ID, aerr)
+		}
+		if n != 1 {
+			continue
+		}
+		if _, uerr := tx.ExecContext(ctx, `
+			UPDATE outbox_notifications
+			SET resolved_at = ?
+			WHERE external_upsert_key = ? AND resolved_at IS NULL;`,
+			nowUnix, "session:"+cand.ID,
+		); uerr != nil {
+			return nil, fmt.Errorf("db: resolve outbox for expired flow session %s: %w", cand.ID, uerr)
+		}
+		purged = append(purged, cand)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("db: commit PurgeExpiredFlowSessions tx: %w", err)
+	}
+	return purged, nil
+}

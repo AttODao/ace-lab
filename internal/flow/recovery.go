@@ -5,6 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/gitlock"
 )
 
 // RecoverInterruptedRuns reconciles orphaned status='running' flow_nodes and flow_runs
@@ -220,6 +228,318 @@ func (e *FlowEngine) autoDismissRunNodes(ctx context.Context, runID string, nowU
 		if rerr := e.resolveNodeOutbox(ctx, id, nowUnix); rerr != nil {
 			return rerr
 		}
+	}
+	return nil
+}
+
+// PurgeExpiredNodes deletes inactive flow_nodes whose age (clock.Now().Unix() - updated_at) >= FlowNodeRetentionSec
+// (7 days) when neither the node nor its parent flow_run is running or active in-memory, prunes resulting 0-node
+// ghost flow_runs, resolves outbox notifications, and removes orphaned managed git worktrees and branches.
+func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, retErr error) {
+	nowUnix := e.clock.Now().Unix()
+	cutoff := nowUnix - FlowNodeRetentionSec
+
+	e.mu.Lock()
+	activeSet := make(map[string]bool, len(e.activeRuns))
+	for id := range e.activeRuns {
+		activeSet[id] = true
+	}
+	e.mu.Unlock()
+
+	tx, err := e.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("flow: begin PurgeExpiredNodes tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+				retErr = errors.Join(retErr, fmt.Errorf("flow: rollback PurgeExpiredNodes tx: %w", rerr))
+			}
+		}
+	}()
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT n.id, n.run_id, COALESCE(n.repo_path, ''), COALESCE(n.worktree_path, '')
+		FROM flow_nodes n
+		JOIN flow_runs r ON r.id = n.run_id
+		WHERE n.updated_at <= ? AND n.status != 'running' AND r.status != 'running'
+		ORDER BY n.id ASC;`,
+		cutoff,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("flow: query expired flow_nodes: %w", err)
+	}
+	type purgeCandidate struct {
+		id                string
+		runID             string
+		repoPath          string
+		worktreePath      string
+		canRemoveWorktree bool
+	}
+	var candidates []purgeCandidate
+	for rows.Next() {
+		var c purgeCandidate
+		if serr := rows.Scan(&c.id, &c.runID, &c.repoPath, &c.worktreePath); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("flow: scan expired flow_node: %w", serr), cerr)
+		}
+		if activeSet[c.runID] {
+			continue
+		}
+		candidates = append(candidates, c)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("flow: iterate expired flow_nodes: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("flow: close expired flow_node rows: %w", cerr)
+	}
+
+	var deleted []purgeCandidate
+	affectedRuns := make(map[string]bool)
+	for _, c := range candidates {
+		if _, uerr := tx.ExecContext(ctx, `UPDATE sessions SET flow_node_id = NULL WHERE flow_node_id = ?;`, c.id); uerr != nil {
+			return nil, fmt.Errorf("flow: clear sessions.flow_node_id for %s: %w", c.id, uerr)
+		}
+		res, derr := tx.ExecContext(ctx, `
+			DELETE FROM flow_nodes
+			WHERE id = ? AND run_id = ? AND status != 'running' AND updated_at <= ?
+			  AND EXISTS (SELECT 1 FROM flow_runs r WHERE r.id = flow_nodes.run_id AND r.status != 'running');`,
+			c.id, c.runID, cutoff,
+		)
+		if derr != nil {
+			return nil, fmt.Errorf("flow: delete expired flow_node %s: %w", c.id, derr)
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return nil, fmt.Errorf("flow: expired flow_node rows affected %s: %w", c.id, aerr)
+		}
+		if n != 1 {
+			continue
+		}
+		deleted = append(deleted, c)
+		affectedRuns[c.runID] = true
+	}
+
+	// Collect any pre-existing expired 0-node ghost flow_runs alongside affected runs.
+	ghostSet := make(map[string]bool, len(affectedRuns))
+	for rid := range affectedRuns {
+		if !activeSet[rid] {
+			ghostSet[rid] = true
+		}
+	}
+	grows, err := tx.QueryContext(ctx, `
+		SELECT r.id
+		FROM flow_runs r
+		WHERE r.status != 'running'
+		  AND COALESCE(r.finished_at, r.created_at) <= ?
+		  AND NOT EXISTS (SELECT 1 FROM flow_nodes n WHERE n.run_id = r.id)
+		ORDER BY r.id ASC;`,
+		cutoff,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("flow: query ghost flow_runs: %w", err)
+	}
+	for grows.Next() {
+		var rid string
+		if serr := grows.Scan(&rid); serr != nil {
+			cerr := grows.Close()
+			return nil, errors.Join(fmt.Errorf("flow: scan ghost flow_run: %w", serr), cerr)
+		}
+		if !activeSet[rid] {
+			ghostSet[rid] = true
+		}
+	}
+	if rerr := grows.Err(); rerr != nil {
+		cerr := grows.Close()
+		return nil, errors.Join(fmt.Errorf("flow: iterate ghost flow_runs: %w", rerr), cerr)
+	}
+	if cerr := grows.Close(); cerr != nil {
+		return nil, fmt.Errorf("flow: close ghost flow_run rows: %w", cerr)
+	}
+
+	ghostRuns := make([]string, 0, len(ghostSet))
+	for rid := range ghostSet {
+		ghostRuns = append(ghostRuns, rid)
+	}
+	sort.Strings(ghostRuns)
+	for _, rid := range ghostRuns {
+		var remaining int
+		if qerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes WHERE run_id = ?;`, rid).Scan(&remaining); qerr != nil {
+			return nil, fmt.Errorf("flow: count remaining nodes for run %s: %w", rid, qerr)
+		}
+		if remaining > 0 {
+			continue
+		}
+		var runStatus string
+		if qerr := tx.QueryRowContext(ctx, `SELECT status FROM flow_runs WHERE id = ?;`, rid).Scan(&runStatus); qerr != nil {
+			if errors.Is(qerr, sql.ErrNoRows) {
+				continue
+			}
+			return nil, fmt.Errorf("flow: read status for ghost run %s: %w", rid, qerr)
+		}
+		if runStatus == "running" {
+			continue
+		}
+		if _, uerr := tx.ExecContext(ctx, `UPDATE sessions SET active_flow_run_id = NULL WHERE active_flow_run_id = ?;`, rid); uerr != nil {
+			return nil, fmt.Errorf("flow: clear sessions.active_flow_run_id for %s: %w", rid, uerr)
+		}
+		if _, derr := tx.ExecContext(ctx, `
+			DELETE FROM flow_runs
+			WHERE id = ? AND status != 'running'
+			  AND NOT EXISTS (SELECT 1 FROM flow_nodes n WHERE n.run_id = flow_runs.id);`,
+			rid,
+		); derr != nil {
+			return nil, fmt.Errorf("flow: prune ghost flow_run %s: %w", rid, derr)
+		}
+	}
+
+	for i := range deleted {
+		if strings.TrimSpace(deleted[i].worktreePath) == "" {
+			continue
+		}
+		var refCount int
+		if qerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes WHERE worktree_path = ?;`, deleted[i].worktreePath).Scan(&refCount); qerr != nil {
+			return nil, fmt.Errorf("flow: count surviving worktree refs for %s: %w", deleted[i].id, qerr)
+		}
+		deleted[i].canRemoveWorktree = (refCount == 0)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("flow: commit PurgeExpiredNodes tx: %w", err)
+	}
+	committed = true
+
+	e.mu.Lock()
+	for _, d := range deleted {
+		delete(e.nodeMeta, nodeMetaKey(d.runID, d.id))
+	}
+	e.mu.Unlock()
+
+	purged = make([]string, 0, len(deleted))
+	removedWT := make(map[string]bool)
+	var postErrs []error
+	for _, d := range deleted {
+		purged = append(purged, d.id)
+		if rerr := e.resolveNodeOutbox(ctx, d.id, nowUnix); rerr != nil {
+			postErrs = append(postErrs, rerr)
+		}
+		if d.canRemoveWorktree && strings.TrimSpace(d.worktreePath) != "" && strings.TrimSpace(e.worktreesRoot) != "" {
+			if werr := e.removePurgedNodeWorktree(ctx, d.runID, d.id, d.repoPath, d.worktreePath, removedWT); werr != nil {
+				postErrs = append(postErrs, werr)
+			}
+		}
+	}
+	return purged, errors.Join(postErrs...)
+}
+
+func (e *FlowEngine) removePurgedNodeWorktree(
+	ctx context.Context,
+	runID, nodeID, repoPath, worktreePath string,
+	removedWT map[string]bool,
+) error {
+	absRoot, err := filepath.Abs(e.worktreesRoot)
+	if err != nil {
+		return fmt.Errorf("flow: abs worktreesRoot: %w", err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	absWT, err := filepath.Abs(worktreePath)
+	if err != nil {
+		return fmt.Errorf("flow: abs worktree %s: %w", worktreePath, err)
+	}
+	absWT = filepath.Clean(absWT)
+	if absWT == absRoot || !strings.HasPrefix(absWT, absRoot+string(filepath.Separator)) {
+		return nil
+	}
+	var absRepo string
+	if strings.TrimSpace(repoPath) != "" {
+		ar, rerr := filepath.Abs(repoPath)
+		if rerr != nil {
+			return fmt.Errorf("flow: abs repoPath %s: %w", repoPath, rerr)
+		}
+		absRepo = filepath.Clean(ar)
+		if absWT == absRepo {
+			return nil
+		}
+	}
+
+	// Refuse symlink escapes if the target exists on disk.
+	if linfo, lerr := os.Lstat(absWT); lerr == nil {
+		if linfo.Mode()&os.ModeSymlink != 0 {
+			return nil
+		}
+		if realRoot, rrErr := filepath.EvalSymlinks(absRoot); rrErr == nil {
+			realWT, rwErr := filepath.EvalSymlinks(absWT)
+			if rwErr != nil {
+				return fmt.Errorf("flow: resolve worktree symlink %s: %w", absWT, rwErr)
+			}
+			realRoot = filepath.Clean(realRoot)
+			realWT = filepath.Clean(realWT)
+			if realWT == realRoot || !strings.HasPrefix(realWT, realRoot+string(filepath.Separator)) {
+				return nil
+			}
+			if absRepo != "" {
+				if realRepo, rpErr := filepath.EvalSymlinks(absRepo); rpErr == nil && realWT == filepath.Clean(realRepo) {
+					return nil
+				}
+			}
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return fmt.Errorf("flow: lstat worktree %s: %w", absWT, lerr)
+	}
+
+	if absRepo != "" {
+		cleanCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+		defer cancel()
+
+		revCmd := exec.CommandContext(cleanCtx, "git", "rev-parse", "--git-common-dir")
+		revCmd.Dir = absRepo
+		if out, rerr := revCmd.Output(); rerr == nil {
+			common := strings.TrimSpace(string(out))
+			if common != "" {
+				if !filepath.IsAbs(common) {
+					common = filepath.Join(absRepo, common)
+				}
+				branch := "ace/flow-" + runID + "-" + nodeID
+				return gitlock.WithRepoRefLock(cleanCtx, filepath.Clean(common), func() error {
+					var errs []error
+					if !removedWT[absWT] {
+						rmCmd := exec.CommandContext(cleanCtx, "git", "worktree", "remove", "--force", "--", absWT)
+						rmCmd.Dir = absRepo
+						if _, werr := rmCmd.CombinedOutput(); werr != nil {
+							if oerr := os.RemoveAll(absWT); oerr != nil {
+								errs = append(errs, fmt.Errorf("flow: fallback remove worktree %s: %w", absWT, oerr))
+							}
+							pruneCmd := exec.CommandContext(cleanCtx, "git", "worktree", "prune")
+							pruneCmd.Dir = absRepo
+							if pout, perr := pruneCmd.CombinedOutput(); perr != nil {
+								errs = append(errs, fmt.Errorf("flow: git worktree prune %s: %w: %s", absRepo, perr, strings.TrimSpace(string(pout))))
+							}
+						}
+						removedWT[absWT] = true
+					}
+					checkCmd := exec.CommandContext(cleanCtx, "git", "show-ref", "--verify", "--quiet", "refs/heads/"+branch)
+					checkCmd.Dir = absRepo
+					if checkCmd.Run() == nil {
+						bcmd := exec.CommandContext(cleanCtx, "git", "branch", "-D", "--", branch)
+						bcmd.Dir = absRepo
+						if bout, berr := bcmd.CombinedOutput(); berr != nil {
+							errs = append(errs, fmt.Errorf("flow: git branch -D %s: %w: %s", branch, berr, strings.TrimSpace(string(bout))))
+						}
+					}
+					return errors.Join(errs...)
+				})
+			}
+		}
+	}
+
+	if !removedWT[absWT] {
+		if err := os.RemoveAll(absWT); err != nil {
+			return fmt.Errorf("flow: remove non-git worktree %s: %w", absWT, err)
+		}
+		removedWT[absWT] = true
 	}
 	return nil
 }

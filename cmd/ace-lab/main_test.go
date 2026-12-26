@@ -14,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -26,6 +27,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
+	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/web"
 )
@@ -1935,5 +1937,262 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 	}
 	if len(seen) != len(wantDiag) {
 		t.Fatalf("seen %d invalid fixtures, want %d", len(seen), len(wantDiag))
+	}
+}
+
+type daemonTestResolveSink struct {
+	mu       sync.Mutex
+	resolved []string
+}
+
+func (s *daemonTestResolveSink) Name() string                                           { return "daemon-rec" }
+func (s *daemonTestResolveSink) Deliver(_ context.Context, _ notify.Notification) error { return nil }
+func (s *daemonTestResolveSink) Resolve(_ context.Context, key string) error {
+	s.mu.Lock()
+	s.resolved = append(s.resolved, key)
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *daemonTestResolveSink) has(key string) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	for _, k := range s.resolved {
+		if k == key {
+			return true
+		}
+	}
+	return false
+}
+
+func TestSweepExpiredFlowSessionsScratchTrialSkillsAndRepoSafety(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	runtimeDir := filepath.Join(tmp, "run")
+	repoDir := filepath.Join(tmp, "project-repo")
+	outsideDir := filepath.Join(tmp, "outside-secret")
+	wtDir := filepath.Join(dataDir, "worktrees", "p1", "run-1-n1")
+
+	for _, d := range []string{
+		filepath.Join(dataDir, "db"),
+		filepath.Join(dataDir, "blobs"),
+		filepath.Join(dataDir, "scratch"),
+		wtDir,
+		runtimeDir,
+		repoDir,
+		outsideDir,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(repoDir, "keep.txt"), []byte("repo-intact\n"), 0o600); err != nil {
+		t.Fatalf("write repo keep.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, "wt.txt"), []byte("worktree-intact\n"), 0o600); err != nil {
+		t.Fatalf("write wt.txt: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(outsideDir, "secret.txt"), []byte("outside-intact\n"), 0o600); err != nil {
+		t.Fatalf("write outside secret.txt: %v", err)
+	}
+
+	clk := config.NewFakeClock(time.Unix(1700000000, 0))
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore, db.WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	sink := &daemonTestResolveSink{}
+	outbox, err := notify.NewOutboxWorker(store, []notify.NotificationSink{sink}, notify.WithClock(clk))
+	if err != nil {
+		t.Fatalf("NewOutboxWorker: %v", err)
+	}
+
+	baseUnix := clk.Now().Unix()
+	nowUnix := baseUnix + db.FlowSessionRetentionSec
+
+	// 1. Expired flow session with safeScratchSegment dir + trial skill + outbox row.
+	sessScratchID := "flow:run-1:node-scratch"
+	scratchDir := filepath.Join(dataDir, "scratch", safeScratchSegment(sessScratchID))
+	if err := os.MkdirAll(scratchDir, 0o700); err != nil {
+		t.Fatalf("mkdir scratchDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(scratchDir, "tmp.txt"), []byte("ephemeral\n"), 0o600); err != nil {
+		t.Fatalf("write scratch file: %v", err)
+	}
+	skillSrc := filepath.Join(tmp, "skill-src")
+	if err := os.MkdirAll(skillSrc, 0o700); err != nil {
+		t.Fatalf("mkdir skillSrc: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "SKILL.md"), []byte("# Trial\nProse only.\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+	if _, err := knowledge.MountTrialSkill(runtimeDir, sessScratchID, "demo-skill", skillSrc); err != nil {
+		t.Fatalf("MountTrialSkill: %v", err)
+	}
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                sessScratchID,
+		Title:             "expired scratch flow session",
+		Source:            "flow",
+		WorktreePath:      scratchDir,
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - db.FlowSessionRetentionSec,
+	}); err != nil {
+		t.Fatalf("InsertSession %s: %v", sessScratchID, err)
+	}
+	if _, _, err := outbox.Enqueue(ctx, notify.EnqueueParams{
+		EventDedupKey:     "dedup-1",
+		ExternalUpsertKey: "session:" + sessScratchID,
+		Tier:              1,
+		SessionID:         &sessScratchID,
+		PayloadJSON:       `{}`,
+	}); err != nil {
+		t.Fatalf("outbox.Enqueue: %v", err)
+	}
+
+	// 2. Expired flow session pointing at project repo root -> repo MUST NOT be touched!
+	sessRepoID := "flow:run-1:node-repo"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                sessRepoID,
+		Title:             "expired repo flow session",
+		Source:            "flow",
+		WorktreePath:      repoDir,
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - db.FlowSessionRetentionSec - 10,
+	}); err != nil {
+		t.Fatalf("InsertSession %s: %v", sessRepoID, err)
+	}
+
+	// 3. Expired flow session pointing at <dataDir>/worktrees/... -> worktree MUST NOT be touched by session sweep!
+	sessWTID := "flow:run-1:node-wt"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                sessWTID,
+		Title:             "expired wt flow session",
+		Source:            "flow",
+		WorktreePath:      wtDir,
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - db.FlowSessionRetentionSec - 20,
+	}); err != nil {
+		t.Fatalf("InsertSession %s: %v", sessWTID, err)
+	}
+
+	// 4. Expired flow session whose scratch path is a symlink escaping to outsideDir -> outsideDir MUST remain intact!
+	sessSymID := "flow-sym-escape"
+	symPath := filepath.Join(dataDir, "scratch", sessSymID)
+	if err := os.Symlink(outsideDir, symPath); err != nil {
+		t.Fatalf("symlink escape setup: %v", err)
+	}
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                sessSymID,
+		Title:             "expired symlink scratch session",
+		Source:            "flow",
+		WorktreePath:      symPath,
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - db.FlowSessionRetentionSec - 30,
+	}); err != nil {
+		t.Fatalf("InsertSession %s: %v", sessSymID, err)
+	}
+
+	// 5. Expired flow session with unsafe slash ID -> CleanupTrialSkills ErrInvalidTrialInput must be ignored cleanly.
+	sessUnsafeID := "flow/unsafe/id"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                sessUnsafeID,
+		Title:             "unsafe id session",
+		Source:            "flow",
+		WorktreePath:      "",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - db.FlowSessionRetentionSec - 40,
+	}); err != nil {
+		t.Fatalf("InsertSession %s: %v", sessUnsafeID, err)
+	}
+
+	// 6. Normal web session older than 3 days with its own scratch dir -> MUST survive untouched!
+	sessWebID := "web-keep-user"
+	webScratch := filepath.Join(dataDir, "scratch", sessWebID)
+	if err := os.MkdirAll(webScratch, 0o700); err != nil {
+		t.Fatalf("mkdir webScratch: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(webScratch, "notes.md"), []byte("user-notes\n"), 0o600); err != nil {
+		t.Fatalf("write webScratch notes: %v", err)
+	}
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                sessWebID,
+		Title:             "normal user web session",
+		Source:            "web",
+		WorktreePath:      webScratch,
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - db.FlowSessionRetentionSec - 500,
+	}); err != nil {
+		t.Fatalf("InsertSession %s: %v", sessWebID, err)
+	}
+
+	purgedCount, err := sweepExpiredFlowSessions(ctx, store, outbox, dataDir, runtimeDir, nowUnix)
+	if err != nil {
+		t.Fatalf("sweepExpiredFlowSessions: %v", err)
+	}
+	if purgedCount != 5 {
+		t.Fatalf("purgedCount = %d, want 5", purgedCount)
+	}
+
+	// Managed scratch dir and ephemeral trial skill dir MUST be removed.
+	if _, err := os.Stat(scratchDir); !os.IsNotExist(err) {
+		t.Fatalf("expected scratchDir %s removed, stat err = %v", scratchDir, err)
+	}
+	trialDir := filepath.Join(runtimeDir, "ephemeral", sessScratchID)
+	if _, err := os.Stat(trialDir); !os.IsNotExist(err) {
+		t.Fatalf("expected trialDir %s removed, stat err = %v", trialDir, err)
+	}
+	if !sink.has("session:" + sessScratchID) {
+		t.Fatalf("expected outbox sink Resolve called for session:%s", sessScratchID)
+	}
+
+	// Project repo, <dataDir>/worktrees, outside symlink target, and normal web session scratch MUST remain intact!
+	if b, err := os.ReadFile(filepath.Join(repoDir, "keep.txt")); err != nil || string(b) != "repo-intact\n" {
+		t.Fatalf("repoDir damaged: %q err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(filepath.Join(wtDir, "wt.txt")); err != nil || string(b) != "worktree-intact\n" {
+		t.Fatalf("worktree damaged: %q err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(filepath.Join(outsideDir, "secret.txt")); err != nil || string(b) != "outside-intact\n" {
+		t.Fatalf("outsideDir damaged via symlink: %q err=%v", string(b), err)
+	}
+	if b, err := os.ReadFile(filepath.Join(webScratch, "notes.md")); err != nil || string(b) != "user-notes\n" {
+		t.Fatalf("webScratch damaged: %q err=%v", string(b), err)
+	}
+
+	var keptCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?;`, sessWebID).Scan(&keptCount); err != nil {
+		t.Fatalf("check kept web session: %v", err)
+	}
+	if keptCount != 1 {
+		t.Fatalf("kept web session count = %d, want 1", keptCount)
 	}
 }

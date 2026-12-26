@@ -14,6 +14,8 @@ import (
 const (
 	// AutoDismissAfterSec is the exact 24-hour threshold (86400s) for auto-dismissing unresolved nodes.
 	AutoDismissAfterSec int64 = 86400
+	// FlowNodeRetentionSec is the exact 7-day TTL (604800s) for auto-deleting inactive flow nodes.
+	FlowNodeRetentionSec int64 = 7 * 86400
 )
 
 // Flow node kinds and resolution states.

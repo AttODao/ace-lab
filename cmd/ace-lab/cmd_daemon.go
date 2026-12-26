@@ -20,6 +20,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/server"
@@ -150,6 +151,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if _, _, rerr := flowEngine.RecoverInterruptedRuns(ctx); rerr != nil {
 		return fmt.Errorf("daemon: recover interrupted flow runs: %w", rerr)
 	}
+	runDaemonFlowSweeps(ctx, store, outbox, flowEngine, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, stderr)
 
 	srv, err := server.New(server.Options{
 		Bundle:         bundle,
@@ -242,11 +244,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 			case <-bgCtx.Done():
 				return
 			case <-sweepTicker.C:
-				if _, serr := flowEngine.SweepExpiredNodes(bgCtx); serr != nil && !errors.Is(serr, context.Canceled) {
-					if _, werr := fmt.Fprintf(stderr, "flow sweep: %v\n", serr); werr != nil {
-						return
-					}
-				}
+				runDaemonFlowSweeps(bgCtx, store, outbox, flowEngine, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, stderr)
 			}
 		}
 	}()
@@ -363,6 +361,143 @@ func recoverInterruptedSessions(ctx context.Context, store *db.Store, nowUnix in
 		nowUnix,
 	)
 	return err
+}
+
+func runDaemonFlowSweeps(
+	ctx context.Context,
+	store *db.Store,
+	outbox *notify.OutboxWorker,
+	flowEngine *flow.FlowEngine,
+	dataDir, runtimeDir string,
+	stderr io.Writer,
+) {
+	// Purge 3-day expired flow sessions BEFORE 7-day node purge so sessions.flow_node_id is still intact.
+	if _, serr := sweepExpiredFlowSessions(ctx, store, outbox, dataDir, runtimeDir, time.Now().Unix()); serr != nil && !errors.Is(serr, context.Canceled) {
+		if _, werr := fmt.Fprintf(stderr, "flow session sweep: %v\n", serr); werr != nil {
+			return
+		}
+	}
+	if _, serr := flowEngine.SweepExpiredNodes(ctx); serr != nil && !errors.Is(serr, context.Canceled) {
+		if _, werr := fmt.Fprintf(stderr, "flow sweep: %v\n", serr); werr != nil {
+			return
+		}
+	}
+	if _, serr := flowEngine.PurgeExpiredNodes(ctx); serr != nil && !errors.Is(serr, context.Canceled) {
+		if _, werr := fmt.Fprintf(stderr, "flow node purge: %v\n", serr); werr != nil {
+			return
+		}
+	}
+}
+
+func sweepExpiredFlowSessions(
+	ctx context.Context,
+	store *db.Store,
+	outbox *notify.OutboxWorker,
+	dataDir, runtimeDir string,
+	nowUnix int64,
+) (int, error) {
+	if store == nil {
+		return 0, nil
+	}
+	purged, err := store.PurgeExpiredFlowSessions(ctx, nowUnix, db.FlowSessionRetentionSec)
+	if err != nil {
+		return 0, err
+	}
+
+	var absScratchRoot string
+	if strings.TrimSpace(dataDir) != "" {
+		absDataDir, aerr := filepath.Abs(dataDir)
+		if aerr != nil {
+			return len(purged), fmt.Errorf("daemon: abs dataDir %s: %w", dataDir, aerr)
+		}
+		absScratchRoot = filepath.Clean(filepath.Join(absDataDir, "scratch"))
+	}
+
+	var errs []error
+	for _, sess := range purged {
+		if absScratchRoot != "" {
+			seen := make(map[string]bool)
+			tryRemove := func(candidate string) {
+				if strings.TrimSpace(candidate) == "" {
+					return
+				}
+				absCand, aerr := filepath.Abs(candidate)
+				if aerr != nil {
+					errs = append(errs, fmt.Errorf("daemon: abs scratch candidate %s: %w", candidate, aerr))
+					return
+				}
+				absCand = filepath.Clean(absCand)
+				if seen[absCand] {
+					return
+				}
+				seen[absCand] = true
+				if rerr := removeManagedScratchDir(absScratchRoot, absCand); rerr != nil {
+					errs = append(errs, rerr)
+				}
+			}
+
+			tryRemove(sess.WorktreePath)
+			if strings.TrimSpace(sess.ID) != "" && sess.ID != "." && sess.ID != ".." {
+				tryRemove(filepath.Join(absScratchRoot, safeScratchSegment(sess.ID)))
+				if !strings.ContainsAny(sess.ID, `/\`) {
+					tryRemove(filepath.Join(absScratchRoot, sess.ID))
+				}
+			}
+		}
+
+		if strings.TrimSpace(runtimeDir) != "" {
+			if cerr := knowledge.CleanupTrialSkills(runtimeDir, sess.ID); cerr != nil && !errors.Is(cerr, knowledge.ErrInvalidTrialInput) {
+				errs = append(errs, fmt.Errorf("daemon: cleanup trial skills %s: %w", sess.ID, cerr))
+			}
+		}
+
+		if outbox != nil {
+			if _, rerr := outbox.Resolve(ctx, "session:"+sess.ID); rerr != nil {
+				errs = append(errs, fmt.Errorf("daemon: resolve session outbox %s: %w", sess.ID, rerr))
+			}
+		}
+	}
+
+	return len(purged), errors.Join(errs...)
+}
+
+func removeManagedScratchDir(absScratchRoot, absCand string) error {
+	if absCand == absScratchRoot || !strings.HasPrefix(absCand, absScratchRoot+string(filepath.Separator)) {
+		return nil
+	}
+	linfo, lerr := os.Lstat(absCand)
+	if errors.Is(lerr, os.ErrNotExist) {
+		return nil
+	}
+	if lerr != nil {
+		return fmt.Errorf("daemon: lstat scratch %s: %w", absCand, lerr)
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 {
+		return nil
+	}
+	realRoot, err := filepath.EvalSymlinks(absScratchRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("daemon: eval symlinks scratch root %s: %w", absScratchRoot, err)
+	}
+	realCand, err := filepath.EvalSymlinks(absCand)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("daemon: eval symlinks scratch target %s: %w", absCand, err)
+	}
+	realRoot = filepath.Clean(realRoot)
+	realCand = filepath.Clean(realCand)
+	if realCand == realRoot || !strings.HasPrefix(realCand, realRoot+string(filepath.Separator)) {
+		return nil
+	}
+	if err := os.RemoveAll(absCand); err != nil {
+		return fmt.Errorf("daemon: remove scratch dir %s: %w", absCand, err)
+	}
+	return nil
 }
 
 func captureActiveSessionCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.CheckpointManager, stderr io.Writer) {

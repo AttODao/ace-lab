@@ -1352,3 +1352,301 @@ func TestMigrationV1ToV2SessionsEffortAndInsertRoundTrip(t *testing.T) {
 		t.Fatalf("s-effort-high after reopen = %q, want high", gotHigh)
 	}
 }
+
+func TestPurgeExpiredFlowSessionsExactBoundaryAndGuards(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p1", "P1")
+
+	baseUnix := clk.Now().Unix()
+	nowUnix := baseUnix + FlowSessionRetentionSec
+	if FlowSessionRetentionSec != 259200 {
+		t.Fatalf("FlowSessionRetentionSec = %d, want 259200", FlowSessionRetentionSec)
+	}
+
+	// Seed a flow run and nodes to verify worker_session_id ON DELETE SET NULL and active_flow_run_id guard.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, title, current_wave, total_waves, status, created_at)
+		VALUES ('run-1', 'p1', 'Run 1', 1, 1, 'completed', ?);`, baseUnix,
+	); err != nil {
+		t.Fatalf("seed flow_run: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, updated_at)
+		VALUES ('n-src', 'run-1', 1, 'agent', 'p1', 'Node Src', 'done', ?),
+		       ('n-ref', 'run-1', 1, 'agent', 'p1', 'Node Ref', 'done', ?);`,
+		baseUnix, baseUnix,
+	); err != nil {
+		t.Fatalf("seed flow_nodes: %v", err)
+	}
+
+	insertSess := func(rec SessionRecord) {
+		t.Helper()
+		if err := store.InsertSession(ctx, rec); err != nil {
+			t.Fatalf("InsertSession %s: %v", rec.ID, err)
+		}
+	}
+
+	// 1. Age 259199s (1 second below 3-day cutoff) -> MUST be kept.
+	insertSess(SessionRecord{
+		ID:                "s-keep-boundary",
+		PrimaryProjectID:  strPtr("p1"),
+		Title:             "keep at 259199s",
+		Source:            "flow",
+		WorktreePath:      "/tmp/wt-keep",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - (FlowSessionRetentionSec - 1),
+	})
+
+	// 2. Age 259200s (exact 3-day cutoff), source='flow' -> MUST be deleted.
+	insertSess(SessionRecord{
+		ID:                "s-del-boundary",
+		PrimaryProjectID:  strPtr("p1"),
+		FlowNodeID:        strPtr("n-src"),
+		Title:             "delete at 259200s",
+		Source:            "flow",
+		WorktreePath:      "/tmp/wt-del-boundary",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - FlowSessionRetentionSec,
+	})
+
+	// 3. Age > 3d, source != 'flow' but non-empty flow_node_id -> MUST be deleted.
+	insertSess(SessionRecord{
+		ID:                "s-del-nodeid",
+		PrimaryProjectID:  nil,
+		FlowNodeID:        strPtr("n-ref"),
+		Title:             "delete by flow_node_id",
+		Source:            "interactive",
+		WorktreePath:      "/tmp/wt-del-nodeid",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "needs_attention",
+		UpdatedAt:         nowUnix - FlowSessionRetentionSec - 42,
+	})
+
+	// 4. Normal web user session with active_flow_run_id set and flow_node_id NULL, older than 3d -> MUST NEVER be deleted.
+	insertSess(SessionRecord{
+		ID:                "s-keep-web-origin",
+		PrimaryProjectID:  strPtr("p1"),
+		ActiveFlowRunID:   strPtr("run-1"),
+		FlowNodeID:        nil,
+		Title:             "normal web origin session",
+		Source:            "web",
+		WorktreePath:      "/tmp/wt-web",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - FlowSessionRetentionSec - 999,
+	})
+
+	// 5. Normal web session with whitespace-only flow_node_id -> MUST NEVER be deleted.
+	insertSess(SessionRecord{
+		ID:                "s-keep-web-blank-node",
+		PrimaryProjectID:  strPtr("p1"),
+		FlowNodeID:        strPtr("   "),
+		Title:             "web whitespace flow_node_id",
+		Source:            "web",
+		WorktreePath:      "/tmp/wt-web-blank",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix - FlowSessionRetentionSec - 999,
+	})
+
+	// 6. Active flow sessions (running & waiting_exec), older than 3d -> MUST NEVER be deleted.
+	insertSess(SessionRecord{
+		ID:                "s-keep-running",
+		PrimaryProjectID:  strPtr("p1"),
+		FlowNodeID:        strPtr("n-src"),
+		Title:             "running flow session",
+		Source:            "flow",
+		WorktreePath:      "/tmp/wt-running",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "running",
+		UpdatedAt:         nowUnix - FlowSessionRetentionSec - 500,
+	})
+	insertSess(SessionRecord{
+		ID:                "s-keep-waiting",
+		PrimaryProjectID:  strPtr("p1"),
+		FlowNodeID:        strPtr("n-ref"),
+		Title:             "waiting_exec flow session",
+		Source:            "flow",
+		WorktreePath:      "/tmp/wt-waiting",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "prof",
+		AttentionState:    "waiting_exec",
+		UpdatedAt:         nowUnix - FlowSessionRetentionSec - 500,
+	})
+
+	// Attach FK-cascaded child rows + flow_nodes.worker_session_id + outbox_notifications to s-del-boundary & s-del-nodeid.
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:         "s-del-boundary",
+		TurnSeq:           1,
+		Layer:             1,
+		Kind:              "assistant_msg",
+		SummaryText:       "ephemeral flow output xyzunique",
+		ErrorOrCmdExcerpt: "go test ./...",
+		CreatedAt:         baseUnix,
+	}); err != nil {
+		t.Fatalf("InsertEvent: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO checkpoints(session_id, turn_seq, user_prompt_raw, created_at)
+		VALUES ('s-del-boundary', 1, 'prompt', ?);`, baseUnix,
+	); err != nil {
+		t.Fatalf("insert checkpoint: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO handoff_cards(id, session_id, status, card_json, created_at)
+		VALUES ('hc-1', 's-del-boundary', 'pending', '{}', ?);`, baseUnix,
+	); err != nil {
+		t.Fatalf("insert handoff_card: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO prompt_queue(id, session_id, mode, content, position, created_at)
+		VALUES ('pq-1', 's-del-boundary', 'act', 'queued text', 1, ?);`, baseUnix,
+	); err != nil {
+		t.Fatalf("insert prompt_queue: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET worker_session_id = 's-del-boundary' WHERE id = 'n-src';`); err != nil {
+		t.Fatalf("bind n-src worker_session_id: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET worker_session_id = 's-del-nodeid' WHERE id = 'n-ref';`); err != nil {
+		t.Fatalf("bind n-ref worker_session_id: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, session_id, payload_json)
+		VALUES ('d-1', 'session:s-del-boundary', 1, 's-del-boundary', '{}'),
+		       ('d-2', 'session:s-del-nodeid', 1, 's-del-nodeid', '{}'),
+		       ('d-3', 'session:s-keep-web-origin', 1, 's-keep-web-origin', '{}');`,
+	); err != nil {
+		t.Fatalf("insert outbox rows: %v", err)
+	}
+
+	// Verify FTS row exists prior to purge.
+	var ftsBefore int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events_fts WHERE session_id = 's-del-boundary';`).Scan(&ftsBefore); err != nil {
+		t.Fatalf("count events_fts before: %v", err)
+	}
+	if ftsBefore != 1 {
+		t.Fatalf("events_fts count before = %d, want 1", ftsBefore)
+	}
+
+	// retentionSec <= 0 must default to FlowSessionRetentionSec.
+	purged, err := store.PurgeExpiredFlowSessions(ctx, nowUnix, 0)
+	if err != nil {
+		t.Fatalf("PurgeExpiredFlowSessions: %v", err)
+	}
+	if len(purged) != 2 {
+		t.Fatalf("len(purged) = %d (%+v), want 2", len(purged), purged)
+	}
+	if purged[0].ID != "s-del-boundary" || purged[0].PrimaryProjectID == nil || *purged[0].PrimaryProjectID != "p1" || purged[0].WorktreePath != "/tmp/wt-del-boundary" {
+		t.Fatalf("purged[0] = %+v, want s-del-boundary/p1//tmp/wt-del-boundary", purged[0])
+	}
+	if purged[1].ID != "s-del-nodeid" || purged[1].PrimaryProjectID != nil || purged[1].WorktreePath != "/tmp/wt-del-nodeid" {
+		t.Fatalf("purged[1] = %+v, want s-del-nodeid/nil//tmp/wt-del-nodeid", purged[1])
+	}
+
+	// Assert exact surviving session set.
+	rows, err := store.Reader().QueryContext(ctx, `SELECT id FROM sessions ORDER BY id ASC;`)
+	if err != nil {
+		t.Fatalf("query surviving sessions: %v", err)
+	}
+	var surviving []string
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			cerr := rows.Close()
+			t.Fatalf("scan surviving session: %v", errors.Join(serr, cerr))
+		}
+		surviving = append(surviving, id)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		t.Fatalf("iterate surviving sessions: %v", errors.Join(rerr, cerr))
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("close surviving sessions: %v", cerr)
+	}
+	wantSurviving := []string{
+		"s-keep-boundary",
+		"s-keep-running",
+		"s-keep-waiting",
+		"s-keep-web-blank-node",
+		"s-keep-web-origin",
+	}
+	if strings.Join(surviving, ",") != strings.Join(wantSurviving, ",") {
+		t.Fatalf("surviving sessions = %v, want %v", surviving, wantSurviving)
+	}
+
+	// Assert FK cascades + events_ad FTS trigger.
+	for _, tc := range []struct {
+		name string
+		sql  string
+	}{
+		{"events", `SELECT COUNT(*) FROM events WHERE session_id = 's-del-boundary';`},
+		{"events_fts", `SELECT COUNT(*) FROM events_fts WHERE session_id = 's-del-boundary';`},
+		{"checkpoints", `SELECT COUNT(*) FROM checkpoints WHERE session_id = 's-del-boundary';`},
+		{"handoff_cards", `SELECT COUNT(*) FROM handoff_cards WHERE session_id = 's-del-boundary';`},
+		{"prompt_queue", `SELECT COUNT(*) FROM prompt_queue WHERE session_id = 's-del-boundary';`},
+	} {
+		var cnt int
+		if err := store.Reader().QueryRowContext(ctx, tc.sql).Scan(&cnt); err != nil {
+			t.Fatalf("check %s: %v", tc.name, err)
+		}
+		if cnt != 0 {
+			t.Fatalf("%s count for purged session = %d, want 0", tc.name, cnt)
+		}
+	}
+
+	// Assert flow_nodes.worker_session_id cleared via ON DELETE SET NULL.
+	for _, nid := range []string{"n-src", "n-ref"} {
+		var wsid sql.NullString
+		if err := store.Reader().QueryRowContext(ctx, `SELECT worker_session_id FROM flow_nodes WHERE id = ?;`, nid).Scan(&wsid); err != nil {
+			t.Fatalf("query worker_session_id for %s: %v", nid, err)
+		}
+		if wsid.Valid {
+			t.Fatalf("flow_nodes(%s).worker_session_id = %q, want NULL", nid, wsid.String)
+		}
+	}
+
+	// Assert outbox_notifications resolved for purged sessions and untouched for kept session.
+	for _, key := range []string{"session:s-del-boundary", "session:s-del-nodeid"} {
+		var resAt sql.NullInt64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT resolved_at FROM outbox_notifications WHERE external_upsert_key = ?;`, key).Scan(&resAt); err != nil {
+			t.Fatalf("query outbox %s: %v", key, err)
+		}
+		if !resAt.Valid || resAt.Int64 != nowUnix {
+			t.Fatalf("outbox(%s).resolved_at = %+v, want %d", key, resAt, nowUnix)
+		}
+	}
+	var keptResAt sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT resolved_at FROM outbox_notifications WHERE external_upsert_key = 'session:s-keep-web-origin';`).Scan(&keptResAt); err != nil {
+		t.Fatalf("query kept outbox: %v", err)
+	}
+	if keptResAt.Valid {
+		t.Fatalf("kept outbox resolved_at = %d, want NULL", keptResAt.Int64)
+	}
+
+	// Re-running purge at the same timestamp must be a no-op.
+	again, err := store.PurgeExpiredFlowSessions(ctx, nowUnix, FlowSessionRetentionSec)
+	if err != nil {
+		t.Fatalf("second PurgeExpiredFlowSessions: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("second purge returned %d rows, want 0", len(again))
+	}
+}
