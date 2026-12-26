@@ -334,6 +334,7 @@
     AceLab.syncActiveComposerToState();
     AceLab.clearProbeTimer();
     AceLab.stopWaitingTimer();
+    state.sessionLoadSeq++;
 
     const choices = AceLab.availableModelChoices();
     const defRef = state.defaultRoleModel || (choices.length > 0 ? choices[0] : null);
@@ -408,6 +409,7 @@
     AceLab.syncActiveComposerToState();
     AceLab.clearProbeTimer();
     AceLab.stopWaitingTimer();
+    state.sessionLoadSeq++;
 
     state.draft = Object.assign({}, saved, {
       linked_project_ids: Array.isArray(saved.linked_project_ids) ? saved.linked_project_ids.slice() : [],
@@ -472,16 +474,32 @@
 
   async function selectSession(sid) {
     if (!sid) return;
+    const prevSid = state.currentSessionId;
+    const switching = prevSid !== sid || Boolean(state.draft) || Boolean(state.currentSession && state.currentSession.id !== sid);
     AceLab.syncActiveComposerToState();
     AceLab.clearProbeTimer();
     AceLab.stopWaitingTimer();
-    if (state.currentSessionId !== sid) {
+    if (prevSid !== sid) {
       state.handoffSubmitting = false;
     }
     state.draft = null;
     state.currentSessionId = sid;
     for (const k of Object.keys(state.liveTurns)) {
       if (k !== sid) delete state.liveTurns[k];
+    }
+    if (switching) {
+      state.currentSession = findSessionByID(sid);
+      state.events = [];
+      state.checkpoints = [];
+      state.promptQueue = [];
+      state.handoffCard = null;
+      state.evidence = null;
+      if (Array.isArray(state.optimisticMessages)) {
+        state.optimisticMessages = state.optimisticMessages.filter((m) => m && (m.sessionId === sid || m.status === 'sending'));
+      }
+      if (state.seenSeqs && typeof state.seenSeqs.clear === 'function') {
+        state.seenSeqs.clear();
+      }
     }
     AceLab.restoreComposerFromActiveTarget();
     state.handoffConsumedOverride = null;
@@ -496,10 +514,21 @@
 
     const seq = ++state.sessionLoadSeq;
     const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=0`);
-    if (seq !== state.sessionLoadSeq) return;
+    if (seq !== state.sessionLoadSeq || state.draft || state.currentSessionId !== sid) return;
 
     state.currentSession = data.session || null;
-    state.events = Array.isArray(data.events) ? data.events : [];
+    const fetchedEvents = Array.isArray(data.events) ? data.events.slice() : [];
+    const fetchedSeqs = new Set(fetchedEvents.map((e) => e && e.seq));
+    const maxFetchedSeq = fetchedEvents.reduce(
+      (mx, e) => (e && typeof e.seq === 'number' && e.seq > mx ? e.seq : mx),
+      0
+    );
+    const midFlightEvents = (state.events || []).filter((e) =>
+      e && e.session_id === sid && typeof e.seq === 'number' && e.seq > maxFetchedSeq && !fetchedSeqs.has(e.seq)
+    );
+    state.events = midFlightEvents.length > 0
+      ? fetchedEvents.concat(midFlightEvents).sort((a, b) => a.seq - b.seq)
+      : fetchedEvents;
     state.eventsHasMore = Boolean(data.has_more);
     state.eventsOldestSeq = typeof data.oldest_seq === 'number'
       ? data.oldest_seq
@@ -510,8 +539,15 @@
     state.handoffCard = data.handoff_card || null;
     state.evidence = null;
 
-    // Reconcile optimistic messages against persisted session events so there are zero duplicates.
+    // Populate seenSeqs / lastSeq and reconcile optimistic messages against persisted session events.
     for (const ev of state.events) {
+      if (!ev) continue;
+      if (typeof ev.seq === 'number' && ev.seq > 0) {
+        if (state.seenSeqs && typeof state.seenSeqs.add === 'function') {
+          state.seenSeqs.add(ev.seq);
+        }
+        state.lastSeq = Math.max(state.lastSeq || 0, ev.seq);
+      }
       if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
         AceLab.reconcileOptimisticUserEvent(sid, ev.summary_text, ev.payload_json);
       }
@@ -539,7 +575,7 @@
       const fid = state.currentSession.active_flow_run_id;
       apiFetch(`/api/v1/flows/${encodeURIComponent(fid)}`).then((fdata) => {
         state.flowsByID[fdata.id] = fdata;
-        if (seq === state.sessionLoadSeq) {
+        if (seq === state.sessionLoadSeq && !state.draft && state.currentSessionId === sid) {
           AceLab.renderInlineFlowCard();
           renderTopStatus();
         }
@@ -548,16 +584,17 @@
 
     try {
       const ev = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/evidence`);
-      if (seq === state.sessionLoadSeq) {
+      if (seq === state.sessionLoadSeq && !state.draft && state.currentSessionId === sid) {
         state.evidence = ev;
         AceLab.renderEvidenceCard();
       }
     } catch (err) {
-      if (err.status !== 404 && seq === state.sessionLoadSeq) {
+      if (err.status !== 404 && seq === state.sessionLoadSeq && !state.draft && state.currentSessionId === sid) {
         showToast(err.message, true);
       }
     }
 
+    if (seq !== state.sessionLoadSeq || state.draft || state.currentSessionId !== sid) return;
     const scrollEl = el('chat-scroll');
     if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
   }
@@ -826,18 +863,89 @@
     }
   }
 
+  function isInFlightOptimisticLiveTurn(live) {
+    if (!live || !live._optimisticClientId) return false;
+    const opt = (state.optimisticMessages || []).find((m) => m && m.clientId === live._optimisticClientId);
+    if (opt && opt.status && opt.status !== 'sending') return false;
+    return true;
+  }
+
+  function clearSessionRunningState(sid) {
+    const clearOne = (s) => {
+      if (s && s.id === sid && (s.attention_state === 'running' || s.attention_state === 'waiting_exec')) {
+        s.attention_state = 'idle';
+      }
+    };
+    clearOne(state.currentSession);
+    for (const s of AceLab.allSessionsFlat()) {
+      clearOne(s);
+    }
+    if (Array.isArray(state.searchResults)) {
+      for (const s of state.searchResults) {
+        clearOne(s);
+      }
+    }
+  }
+
   async function stopSession(sid) {
+    const draftIdToCancel = !sid
+      ? (state.draft && state.draft.id && state.draftCreatePromises && state.draftCreatePromises[state.draft.id] ? state.draft.id : '')
+      : (state.draftCreatePromises && state.draftCreatePromises[sid] ? sid : '');
+    if (draftIdToCancel) {
+      if (!(state.cancelledDraftIds instanceof Set)) {
+        state.cancelledDraftIds = new Set();
+      }
+      if (!state.cancelledDraftIds.has(draftIdToCancel)) {
+        state.cancelledDraftIds.add(draftIdToCancel);
+        if (typeof AceLab.renderComposerActions === 'function') {
+          AceLab.renderComposerActions();
+        }
+        showToast('Cancelling draft session…');
+      }
+      return;
+    }
+
     if (!sid || state.stoppingSessions.has(sid)) return;
     state.stoppingSessions.add(sid);
+    const liveBefore = state.liveTurns ? state.liveTurns[sid] : null;
+    const sessBefore = findSessionByID(sid);
+    const maxEvTurn = (state.currentSessionId === sid && Array.isArray(state.events))
+      ? state.events.reduce((mx, e) => {
+          const ts = Number((e && e.turn_seq) || 0);
+          return ts > mx ? ts : mx;
+        }, 0)
+      : 0;
+    const curTurnSeq = Math.max(
+      Number((liveBefore && liveBefore.turnSeq) || 0),
+      Number((sessBefore && sessBefore.turn_count) || 0),
+      maxEvTurn
+    );
     if (typeof AceLab.renderComposerActions === 'function') {
       AceLab.renderComposerActions();
     }
     try {
       await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/stop`, { method: 'POST', json: {} });
+      const liveAfter = state.liveTurns ? state.liveTurns[sid] : null;
+      const stoppedSeq = Math.max(curTurnSeq, Number((liveAfter && liveAfter.turnSeq) || 0));
+      if (stoppedSeq > 0) {
+        if (!state.stoppedTurnSeqs || typeof state.stoppedTurnSeqs !== 'object') {
+          state.stoppedTurnSeqs = {};
+        }
+        state.stoppedTurnSeqs[sid] = Math.max(Number(state.stoppedTurnSeqs[sid] || 0), stoppedSeq);
+      }
       delete state.liveTurns[sid];
+      clearSessionRunningState(sid);
+      state.stoppingSessions.delete(sid);
+      if (state.currentSessionId === sid && !state.draft) {
+        if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
+        if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+      }
+      renderSidebar();
       showToast('Session stopped');
       await AceLab.loadBootstrap(true);
-      if (state.currentSessionId === sid) await selectSession(sid);
+      if (state.currentSessionId === sid && !state.draft && typeof AceLab.syncCurrentSessionState === 'function') {
+        await AceLab.syncCurrentSessionState(sid, 'state_delta');
+      }
     } catch (err) {
       showToast(err.message, true);
     } finally {
@@ -859,10 +967,43 @@
       }
       const res = await apiFetch('/api/v1/workers/stop-all', { method: 'POST', json: { confirm_token: state.stopAllToken } });
       state.stopAllToken = null;
-      state.liveTurns = {};
-      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      const inFlightSids = new Set();
+      if (state.liveTurns && typeof state.liveTurns === 'object') {
+        for (const k of Object.keys(state.liveTurns)) {
+          const live = state.liveTurns[k];
+          if (isInFlightOptimisticLiveTurn(live)) {
+            inFlightSids.add(k);
+            continue;
+          }
+          const tSeq = Number((live && live.turnSeq) || 0);
+          if (tSeq > 0) {
+            if (!state.stoppedTurnSeqs || typeof state.stoppedTurnSeqs !== 'object') {
+              state.stoppedTurnSeqs = {};
+            }
+            state.stoppedTurnSeqs[k] = Math.max(Number(state.stoppedTurnSeqs[k] || 0), tSeq);
+          }
+          delete state.liveTurns[k];
+        }
+      }
+      for (const s of AceLab.allSessionsFlat()) {
+        if (s && s.id && !inFlightSids.has(s.id)) {
+          clearSessionRunningState(s.id);
+        }
+      }
+      if (state.currentSession && state.currentSession.id && !inFlightSids.has(state.currentSession.id)) {
+        clearSessionRunningState(state.currentSession.id);
+      }
+      if (state.popover && state.popover.kind === 'workers' && typeof AceLab.closePopover === 'function') {
+        AceLab.closePopover(false);
+      }
+      if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
+      if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+      renderSidebar();
       showToast(`Stopped ${res.stopped_workers} worker(s)`);
       await AceLab.loadBootstrap(true);
+      if (state.currentSessionId && !state.draft && typeof AceLab.syncCurrentSessionState === 'function') {
+        await AceLab.syncCurrentSessionState(state.currentSessionId, 'state_delta');
+      }
     } catch (err) {
       state.stopAllToken = null;
       showToast(err.message, true);
@@ -923,11 +1064,6 @@
     },
     'stop-session': () => {
       stopSession(state.currentSessionId);
-    },
-    'stop-specific': (target) => {
-      stopSession(target.dataset.sid).then(() => {
-        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
-      });
     },
     'stop-all': () => {
       handleStopAll();

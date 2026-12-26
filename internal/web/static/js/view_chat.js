@@ -657,7 +657,7 @@
       m.sessionId === sid && isPostLiveOptimistic(m, live)
     );
     for (const opt of postOpt) {
-      if (opt.delivery === 'steer' && remainingEmbedded > 0) {
+      if (opt.delivery === 'steer' && opt.status !== 'failed' && remainingEmbedded > 0) {
         remainingEmbedded--;
         continue;
       }
@@ -764,6 +764,10 @@
       } else {
         const assignedToolIds = new Set();
         const traceParts = [];
+        const liveTurnSeq = Number(live.turnSeq || (sess.turn_count || 0));
+        const liveSteerEvs = liveTurnSeq > 0
+          ? (state.events || []).filter((e) => e && e.kind === 'user_steer' && Number(e.turn_seq) === liveTurnSeq)
+          : [];
         for (let i = 0; i < lastIdx; i++) {
           const seg = split.segments[i];
           const segTools = toolsForSegment(seg.steps, live.tools, assignedToolIds, false);
@@ -777,7 +781,9 @@
             traceParts.push(`<div class="prose md-body">${AceLab.renderMarkdown(seg.text, { isStreaming: false })}</div>`);
           }
           const st = split.steers[i];
-          traceParts.push(`<div class="turn-user-wrap"><div class="turn-user">[Steer] ${esc(st.text)}</div></div>`);
+          const steerEv = liveSteerEvs[i] || null;
+          const evSeqAttr = steerEv && steerEv.seq ? ` data-ev-seq="${steerEv.seq}"` : '';
+          traceParts.push(`<div class="turn-user-wrap"><div class="turn-user" data-ctx="turn"${evSeqAttr} data-turn-seq="${liveTurnSeq}">[Steer] ${esc(st.text)}</div></div>`);
         }
         const trailingTools = toolsForSegment(trailingSeg.steps, live.tools, assignedToolIds, true);
         const trailingTrace = renderInterleavedTraceHTML(trailingSeg.steps, trailingTools, live.id, {
@@ -905,7 +911,9 @@
     const host = el('timeline-host');
     if (!host) return;
     const activeOpt = (state.optimisticMessages || []).filter((m) =>
-      state.draft ? m.sessionId === '__draft__' : m.sessionId === state.currentSessionId
+      state.draft
+        ? (m.sessionId === '__draft__' && (!m.draftId || m.draftId === state.draft.id))
+        : m.sessionId === state.currentSessionId
     );
 
     if (state.draft && activeOpt.length === 0) {
@@ -1018,6 +1026,10 @@
         } else {
           const assignedToolIds = new Set();
           const lastIdx = split.segments.length - 1;
+          const evTurnSeq = Number(ev.turn_seq || 0);
+          const turnSteerEvs = evTurnSeq > 0
+            ? (state.events || []).filter((e) => e && e.kind === 'user_steer' && Number(e.turn_seq) === evTurnSeq)
+            : [];
           for (let i = 0; i < split.segments.length; i++) {
             const seg = split.segments[i];
             const segTools = toolsForSegment(seg.steps, trace.tools, assignedToolIds, i === lastIdx);
@@ -1049,7 +1061,9 @@
             }
             if (i < split.steers.length) {
               const st = split.steers[i];
-              parts.push(`<div class="turn-user-wrap"><div class="turn-user">[Steer] ${esc(st.text)}</div></div>`);
+              const steerEv = turnSteerEvs[i] || null;
+              const evSeqAttr = steerEv && steerEv.seq ? ` data-ev-seq="${steerEv.seq}"` : '';
+              parts.push(`<div class="turn-user-wrap"><div class="turn-user" data-ctx="turn"${evSeqAttr} data-turn-seq="${evTurnSeq}">[Steer] ${esc(st.text)}</div></div>`);
             }
           }
         }
@@ -1215,7 +1229,10 @@
     const isNonDefault = mode !== 'act' || modelId !== defaultModel || unatt || isEffortNonDefault;
     const sess = activeSessionObj();
     const proj = activeHeaderProject();
-    const running = isSessionBusy(sess);
+    const draftCreating = typeof AceLab.isDraftCreating === 'function'
+      ? AceLab.isDraftCreating(state.draft)
+      : Boolean(state.draft && state.draft.id && state.draftCreatePromises && state.draftCreatePromises[state.draft.id]);
+    const running = isSessionBusy(sess) || draftCreating;
     const canSteer = engineSupportsSteer(engineId);
 
     if (askBtn) askBtn.className = 'mode-btn' + (mode === 'ask_plan' ? ' active-ask' : '');
@@ -1258,6 +1275,10 @@
       setHTMLIfChanged(pmChip, `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel + effortText)}</span>${ico('chevron-down', 12)}`);
     }
 
+    if (!running && state.popover && state.popover.kind === 'split-send' && typeof AceLab.closePopover === 'function') {
+      AceLab.closePopover(false);
+    }
+
     if (!deskBtns || !phoneBtns) return;
 
     if (!running) {
@@ -1267,7 +1288,10 @@
       return;
     }
 
-    const stopping = Boolean(sess && state.stoppingSessions && state.stoppingSessions.has(sess.id));
+    const stopping = Boolean(
+      (sess && state.stoppingSessions && state.stoppingSessions.has(sess.id)) ||
+      (state.draft && state.draft.id && state.cancelledDraftIds && state.cancelledDraftIds.has(state.draft.id))
+    );
     const stopLabel = stopping ? `Stopping ${proj.monogram}…` : `Stop ${proj.monogram}`;
     const stopDis = stopping ? ' disabled' : '';
     const stopIcoDesk = stopping ? ico('spinner', 12, 'ico-spin') : ico('stop', 12);
@@ -1312,127 +1336,37 @@
     renderComposerActions();
   }
 
-  async function sendComposerMessage(delivery, explicitText, explicitAttachments) {
-    const inp = el('chat-in');
-    const text = explicitText !== undefined ? String(explicitText).trim() : (inp ? inp.value.trim() : '');
-    if (!text) return;
+  async function postSessionMessage(targetSid, text, effDelivery, attHashes, clientId, optEntry) {
+    const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/messages`, {
+      method: 'POST',
+      json: {
+        content: text,
+        delivery: effDelivery,
+        attachment_hashes: attHashes,
+        client_id: clientId
+      }
+    });
 
-    const effDelivery = delivery || 'send';
-    const attObjs = Array.isArray(explicitAttachments) ? explicitAttachments.slice() : state.attachments.slice();
-    const attHashes = attObjs.map((a) => a.sha256).filter(Boolean);
-    const sendingDraftId = state.draft ? state.draft.id : null;
-    const sendingSid = !state.draft ? state.currentSessionId : null;
-
-    // Clear composer at T+0ms before any network round-trip.
-    if (explicitText === undefined && inp) {
-      inp.value = '';
-      resizeTextarea();
-    }
-
-    // Remove any previous failed optimistic entry with identical text to avoid duplicates on retry.
-    const curSidKey = state.draft ? '__draft__' : (state.currentSessionId || '__draft__');
-    state.optimisticMessages = (state.optimisticMessages || []).filter((m) =>
-      !(m.status === 'failed' && m.sessionId === curSidKey && m.text === text)
-    );
-
-    const clientId = nextClientID();
-    const optEntry = {
-      clientId,
-      sessionId: curSidKey,
-      text,
-      delivery: effDelivery,
-      attachments: attObjs,
-      status: 'sending',
-      error: '',
-      createdAtMs: Date.now()
-    };
-    state.optimisticMessages.push(optEntry);
-    state.pinnedToBottom = true;
-
-    if (effDelivery === 'send' && !state.draft && state.currentSessionId && !state.liveTurns[state.currentSessionId]) {
-      const nextTurnSeq = ((state.currentSession && state.currentSession.turn_count) || 0) + 1;
-      state.liveTurns[state.currentSessionId] = {
-        id: `live-${state.currentSessionId}-${nextTurnSeq}`,
-        sessionID: state.currentSessionId,
-        turnSeq: nextTurnSeq,
-        phase: 'starting',
-        startedAtMs: Date.now(),
-        lastUpdateSeq: 0,
-        thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
-        steps: [],
-        tools: [],
-        text: '',
-        usage: null,
-        traceVer: 1,
-        proseVer: 1
-      };
-    }
-
-    renderTimeline();
-    renderComposerActions();
-    const sc = el('chat-scroll');
-    if (sc) sc.scrollTop = sc.scrollHeight;
-
-    try {
-      if (state.draft) {
-        const draft = state.draft;
-        const basePayload = {
-          primary_project_id: draft.primary_project_id,
-          linked_project_ids: draft.linked_project_ids || [],
-          title: text.slice(0, 60),
-          mode: state.draftMode,
-          unattended_mode: state.draftUnattended,
-          role_id: draft.role_id || 'implementer',
-          effort: draft.effort || '',
-          initial_message: text,
-          client_id: clientId
-        };
-        if (draft.model_id) basePayload.model_id = draft.model_id;
-        if (draft.engine_id) basePayload.engine_id = draft.engine_id;
-        if (draft.behavior_profile_id) basePayload.behavior_profile_id = draft.behavior_profile_id;
-        if (attHashes.length > 0) basePayload.attachment_hashes = attHashes;
-
-        const created = await apiFetch('/api/v1/sessions', { method: 'POST', json: basePayload });
-        state.draft = null;
-        if (sendingDraftId) {
-          AceLab.deleteNewDraft(sendingDraftId);
+    const curLive = state.liveTurns ? state.liveTurns[targetSid] : null;
+    if (res && res.delivery === 'queue') {
+      if (curLive && curLive._optimisticClientId === clientId && Number(curLive.lastUpdateSeq || 0) === 0) {
+        delete state.liveTurns[targetSid];
+        if (state.currentSessionId === targetSid && !state.draft) {
+          patchLiveTurnNode();
+          renderComposerActions();
         }
-        state.currentSessionId = created.id;
-        state.currentSession = created;
-        optEntry.sessionId = created.id;
-        optEntry.status = 'sent';
-        if (attHashes.length > 0) {
-          state.attachments = [];
-          renderAttachmentStrip();
-        }
-        AceLab.renderSidebar();
-        await AceLab.loadBootstrap(true);
-        await AceLab.selectSession(created.id);
-        return;
+      } else if (curLive && curLive._optimisticClientId === clientId) {
+        delete curLive._optimisticClientId;
       }
 
-      if (!state.currentSessionId) return;
-      const targetSid = sendingSid || state.currentSessionId;
-      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/messages`, {
-        method: 'POST',
-        json: {
-          content: text,
-          delivery: effDelivery,
-          attachment_hashes: attHashes,
-          client_id: clientId
-        }
-      });
-
-      state.attachments = [];
-      renderAttachmentStrip();
-      AceLab.clearSessionComposerInput(targetSid);
-
-      if (res && res.delivery === 'queue') {
-        const qid = res.queue_id || '';
+      const qid = String(res.queue_id || '').trim();
+      const isCurrentTarget = !state.draft && state.currentSessionId === targetSid;
+      const alreadyDequeued = Boolean(qid && state.dequeuedQueueIds && state.dequeuedQueueIds.has(qid));
+      if (isCurrentTarget && !alreadyDequeued) {
         state.promptQueue = Array.isArray(state.promptQueue) ? state.promptQueue : [];
         const exists = qid
-          ? state.promptQueue.some((pq) => pq.id === qid)
-          : state.promptQueue.some((pq) => !pq.id && pq.content === text);
+          ? state.promptQueue.some((pq) => pq && pq.id === qid)
+          : state.promptQueue.some((pq) => pq && !pq.id && pq.content === text);
         if (!exists) {
           state.promptQueue.push({
             id: qid,
@@ -1441,39 +1375,265 @@
           });
         }
       }
+    } else if (curLive && curLive._optimisticClientId === clientId) {
+      delete curLive._optimisticClientId;
+    }
 
-      if (res && res.downgraded_from === 'steer') {
-        showToast('Engine queued prompt for next turn');
-      } else if (res && res.delivery === 'queue') {
-        showToast('Prompt queued for next turn');
-      }
+    if (res && res.downgraded_from === 'steer') {
+      showToast('Engine queued prompt for next turn');
+    } else if (res && res.delivery === 'queue') {
+      showToast('Prompt queued for next turn');
+    }
 
-      if (res && (res.delivery === 'queue' || (res.event_seq && state.events.some((e) => e.seq === res.event_seq)))) {
-        state.optimisticMessages = state.optimisticMessages.filter((m) => m.clientId !== clientId);
-      } else {
-        optEntry.status = 'sent';
-      }
-      renderTimeline();
-      renderComposerActions();
-      AceLab.loadBootstrap(true).catch(() => {});
-    } catch (err) {
-      optEntry.status = 'failed';
-      optEntry.error = err.message || 'Send failed';
-      const sid = state.currentSessionId;
-      const live = sid ? state.liveTurns[sid] : null;
-      if (live && live.phase === 'starting' && !live.thinking.text && !live.tools.length && !live.text) {
-        delete state.liveTurns[sid];
-      }
-      // Restore composer ONLY if currently empty so new typing is never clobbered.
-      if (inp && inp.value.trim() === '') {
-        inp.value = text;
+    const eventAlreadyInTimeline = Boolean(
+      res &&
+      res.event_seq &&
+      !state.draft &&
+      state.currentSessionId === targetSid &&
+      (state.events || []).some((e) => e && e.seq === res.event_seq)
+    );
+    if (res && (res.delivery === 'queue' || eventAlreadyInTimeline)) {
+      state.optimisticMessages = (state.optimisticMessages || []).filter((m) => m.clientId !== clientId);
+    } else {
+      optEntry.status = 'sent';
+    }
+    renderTimeline();
+    renderComposerActions();
+    AceLab.loadBootstrap(true).catch(() => {});
+  }
+
+  async function sendComposerMessage(delivery, explicitText, explicitAttachments) {
+    const inp = el('chat-in');
+    const text = explicitText !== undefined ? String(explicitText).trim() : (inp ? inp.value.trim() : '');
+    if (!text) return;
+
+    const sendingDraft = state.draft ? Object.assign({}, state.draft) : null;
+    const sendingDraftId = sendingDraft ? sendingDraft.id : null;
+    const sendingSid = !sendingDraft ? state.currentSessionId : null;
+    if (!sendingDraftId && !sendingSid) return;
+
+    const existingDraftPromise = Boolean(
+      sendingDraftId &&
+      state.draftCreatePromises &&
+      state.draftCreatePromises[sendingDraftId]
+    ) ? state.draftCreatePromises[sendingDraftId] : null;
+
+    let effDelivery = delivery || 'send';
+    if (sendingDraftId && existingDraftPromise && effDelivery === 'send') {
+      effDelivery = engineSupportsSteer(activeEngineID()) ? 'steer' : 'queue';
+    }
+
+    const attachmentsToSend = Array.isArray(explicitAttachments)
+      ? explicitAttachments.slice()
+      : state.attachments.slice();
+    const attHashes = attachmentsToSend.map((a) => a.sha256).filter(Boolean);
+    const targetKey = sendingSid || '';
+    const draftModeSnap = state.draftMode;
+    const draftUnattSnap = state.draftUnattended;
+
+    // Clear composer text, attachments, and persisted prompt buffer synchronously at T+0ms.
+    if (explicitText === undefined) {
+      if (inp) {
+        inp.value = '';
         resizeTextarea();
       }
-      if (state.attachments.length === 0 && attObjs.length > 0) {
-        state.attachments = attObjs.slice();
-        renderAttachmentStrip();
+      state.attachments = [];
+      renderAttachmentStrip();
+      if (targetKey) {
+        AceLab.clearSessionComposerInput(targetKey);
+      } else if (state.draft && state.draft.id === sendingDraftId) {
+        state.draft.text = '';
+        state.draft.attachments = [];
       }
-      AceLab.syncActiveComposerToState();
+    }
+
+    // Remove any previous failed optimistic entry with identical text to avoid duplicates on retry.
+    const curSidKey = sendingDraftId ? '__draft__' : sendingSid;
+    state.optimisticMessages = (state.optimisticMessages || []).filter((m) =>
+      !(m.status === 'failed' && m.sessionId === curSidKey && (!sendingDraftId || !m.draftId || m.draftId === sendingDraftId) && m.text === text)
+    );
+
+    const clientId = nextClientID();
+    const optEntry = {
+      clientId,
+      sessionId: curSidKey,
+      draftId: sendingDraftId || null,
+      text,
+      delivery: effDelivery,
+      attachments: attachmentsToSend,
+      status: 'sending',
+      error: '',
+      createdAtMs: Date.now()
+    };
+    state.optimisticMessages.push(optEntry);
+    state.pinnedToBottom = true;
+
+    let effectiveSid = sendingSid;
+
+    try {
+      if (sendingDraftId) {
+        if (existingDraftPromise) {
+          renderTimeline();
+          renderComposerActions();
+          const sc = el('chat-scroll');
+          if (sc) sc.scrollTop = sc.scrollHeight;
+
+          const created = await existingDraftPromise;
+          if (!created || !created.id || (state.cancelledDraftIds && state.cancelledDraftIds.has(sendingDraftId))) {
+            state.optimisticMessages = (state.optimisticMessages || []).filter((m) => m.clientId !== clientId);
+            renderTimeline();
+            renderComposerActions();
+            return;
+          }
+          effectiveSid = created.id;
+          optEntry.sessionId = created.id;
+          await postSessionMessage(created.id, text, effDelivery, attHashes, clientId, optEntry);
+          return;
+        }
+
+        const basePayload = {
+          primary_project_id: sendingDraft.primary_project_id,
+          linked_project_ids: sendingDraft.linked_project_ids || [],
+          title: text.slice(0, 60),
+          mode: draftModeSnap,
+          unattended_mode: draftUnattSnap,
+          role_id: sendingDraft.role_id || 'implementer',
+          effort: sendingDraft.effort || '',
+          initial_message: text,
+          client_id: clientId
+        };
+        if (sendingDraft.model_id) basePayload.model_id = sendingDraft.model_id;
+        if (sendingDraft.engine_id) basePayload.engine_id = sendingDraft.engine_id;
+        if (sendingDraft.behavior_profile_id) basePayload.behavior_profile_id = sendingDraft.behavior_profile_id;
+        if (attHashes.length > 0) basePayload.attachment_hashes = attHashes;
+
+        const createPromise = apiFetch('/api/v1/sessions', { method: 'POST', json: basePayload });
+        if (!state.draftCreatePromises || typeof state.draftCreatePromises !== 'object') {
+          state.draftCreatePromises = {};
+        }
+        state.draftCreatePromises[sendingDraftId] = createPromise;
+
+        renderTimeline();
+        renderComposerActions();
+        const sc = el('chat-scroll');
+        if (sc) sc.scrollTop = sc.scrollHeight;
+
+        let created;
+        try {
+          created = await createPromise;
+        } finally {
+          if (state.draftCreatePromises && state.draftCreatePromises[sendingDraftId] === createPromise) {
+            delete state.draftCreatePromises[sendingDraftId];
+          }
+        }
+
+        AceLab.deleteNewDraft(sendingDraftId);
+        optEntry.sessionId = created.id;
+        optEntry.status = 'sent';
+
+        const wasCancelled = Boolean(state.cancelledDraftIds && state.cancelledDraftIds.has(sendingDraftId));
+        if (wasCancelled) {
+          try {
+            await apiFetch(`/api/v1/sessions/${encodeURIComponent(created.id)}/stop`, { method: 'POST', json: {} });
+          } catch (stopErr) {
+            showToast(stopErr.message, true);
+          } finally {
+            if (state.cancelledDraftIds) state.cancelledDraftIds.delete(sendingDraftId);
+          }
+          renderTimeline();
+          renderComposerActions();
+          await AceLab.loadBootstrap(true);
+          return;
+        }
+
+        const stillOnDraft = Boolean(state.draft && state.draft.id === sendingDraftId);
+        if (!stillOnDraft) {
+          renderComposerActions();
+          await AceLab.loadBootstrap(true);
+          return;
+        }
+
+        state.draft = null;
+        state.currentSessionId = created.id;
+        state.currentSession = created;
+        AceLab.renderSidebar();
+        await AceLab.loadBootstrap(true);
+        if (!state.draft && state.currentSessionId === created.id) {
+          await AceLab.selectSession(created.id);
+        }
+        return;
+      }
+
+      if (effDelivery === 'send' && !state.liveTurns[sendingSid] && !isSessionBusy(state.currentSession)) {
+        const maxEventTurnSeq = (state.events || []).reduce((mx, e) => {
+          const ts = Number((e && e.turn_seq) || 0);
+          return ts > mx ? ts : mx;
+        }, 0);
+        const sessTurnCount = Number((state.currentSession && state.currentSession.turn_count) || 0);
+        const nextTurnSeq = Math.max(sessTurnCount, maxEventTurnSeq) + 1;
+        const optLive = typeof AceLab.createLiveTurnState === 'function'
+          ? AceLab.createLiveTurnState(sendingSid, nextTurnSeq, Date.now(), 0, { hydratedBase: false })
+          : {
+              id: `live-${sendingSid}-${nextTurnSeq}`,
+              sessionID: sendingSid,
+              turnSeq: nextTurnSeq,
+              phase: 'starting',
+              startedAtMs: Date.now(),
+              lastUpdateSeq: 0,
+              hydratedBase: false,
+              pendingDeltas: [],
+              thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
+              steps: [],
+              tools: [],
+              text: '',
+              usage: null,
+              traceVer: 1,
+              proseVer: 1
+            };
+        optLive._optimisticClientId = clientId;
+        state.liveTurns[sendingSid] = optLive;
+      }
+
+      renderTimeline();
+      renderComposerActions();
+      const sc = el('chat-scroll');
+      if (sc) sc.scrollTop = sc.scrollHeight;
+
+      await postSessionMessage(sendingSid, text, effDelivery, attHashes, clientId, optEntry);
+    } catch (err) {
+      if (sendingDraftId && state.cancelledDraftIds && state.cancelledDraftIds.has(sendingDraftId)) {
+        state.cancelledDraftIds.delete(sendingDraftId);
+      }
+      optEntry.status = 'failed';
+      optEntry.error = err.message || 'Send failed';
+      const liveSid = effectiveSid;
+      const live = liveSid ? state.liveTurns[liveSid] : null;
+      if (live && live._optimisticClientId === clientId) {
+        if (Number(live.lastUpdateSeq || 0) === 0 && live.phase === 'starting' && !live.thinking.text && !live.tools.length && !live.text) {
+          delete state.liveTurns[liveSid];
+        } else {
+          delete live._optimisticClientId;
+        }
+      }
+      // Restore text/attachments ONLY if still on the exact same target AND composer is still empty.
+      const sameTarget = sendingDraftId && !effectiveSid
+        ? Boolean(state.draft && state.draft.id === sendingDraftId)
+        : Boolean(!state.draft && effectiveSid && state.currentSessionId === effectiveSid);
+      if (sameTarget) {
+        const composerEmpty = !inp || inp.value.trim() === '';
+        const attachmentsEmpty = state.attachments.length === 0;
+        if (composerEmpty && attachmentsEmpty) {
+          if (inp) {
+            inp.value = text;
+            resizeTextarea();
+          }
+          if (attachmentsToSend.length > 0) {
+            state.attachments = attachmentsToSend.slice();
+            renderAttachmentStrip();
+          }
+          AceLab.syncActiveComposerToState();
+        }
+      }
       renderTimeline();
       renderComposerActions();
       showToast(err.message, true);
@@ -1608,6 +1768,7 @@
       const cid = target.dataset.clientId;
       state.optimisticMessages = (state.optimisticMessages || []).filter((m) => m.clientId !== cid);
       renderTimeline();
+      patchLiveTurnNode();
     },
     'toggle-trace': (target) => {
       const key = target.dataset.traceKey;
@@ -1695,14 +1856,20 @@
       }
     },
     'cancel-queued': (target) => {
-      const qid = target.dataset.qid || '';
-      const idx = Number(target.dataset.idx);
+      const qid = (target && target.dataset && target.dataset.qid) ? String(target.dataset.qid) : '';
+      const idx = Number(target && target.dataset ? target.dataset.idx : -1);
       const sid = state.currentSessionId;
-      const prevQueue = (state.promptQueue || []).slice();
+      const queue = Array.isArray(state.promptQueue) ? state.promptQueue : [];
+      let removedIdx = -1;
+      let removedItem = null;
       if (qid) {
-        state.promptQueue = (state.promptQueue || []).filter((pq) => pq.id !== qid);
-      } else if (Number.isInteger(idx) && idx >= 0) {
-        state.promptQueue = (state.promptQueue || []).filter((_, i) => i !== idx);
+        removedIdx = queue.findIndex((pq) => pq && pq.id === qid);
+      } else if (Number.isInteger(idx) && idx >= 0 && idx < queue.length) {
+        removedIdx = idx;
+      }
+      if (removedIdx >= 0) {
+        removedItem = queue[removedIdx];
+        state.promptQueue = queue.filter((_, i) => i !== removedIdx);
       }
       const syncQueueViews = () => {
         renderQueuedStrip();
@@ -1714,11 +1881,35 @@
         apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/queue/${encodeURIComponent(qid)}`, {
           method: 'DELETE'
         }).then(() => {
+          if (state.currentSessionId !== sid || state.draft) return;
           showToast('Queued prompt cancelled');
         }).catch((err) => {
-          state.promptQueue = prevQueue;
-          syncQueueViews();
-          showToast(err.message, true);
+          if (state.currentSessionId !== sid || state.draft) return;
+          if (err && err.status === 404) {
+            if (typeof AceLab.markDequeuedQueueId === 'function') {
+              AceLab.markDequeuedQueueId(qid);
+            }
+            if (typeof AceLab.syncCurrentSessionState === 'function') {
+              AceLab.syncCurrentSessionState(sid, 'queue_updated').catch(() => {});
+            }
+            showToast('Queued prompt already dequeued');
+            return;
+          }
+          if (removedItem) {
+            const cur = Array.isArray(state.promptQueue) ? state.promptQueue : [];
+            const alreadyDequeued = Boolean(qid && state.dequeuedQueueIds && state.dequeuedQueueIds.has(qid));
+            const alreadyPresent = qid
+              ? cur.some((pq) => pq && pq.id === qid)
+              : cur.includes(removedItem);
+            if (!alreadyDequeued && !alreadyPresent) {
+              const next = cur.slice();
+              const insertAt = Math.max(0, Math.min(removedIdx, next.length));
+              next.splice(insertAt, 0, removedItem);
+              state.promptQueue = next;
+              syncQueueViews();
+            }
+          }
+          showToast(err && err.message ? err.message : 'Failed to cancel queued prompt', true);
         });
       } else {
         showToast('Queued prompt removed');

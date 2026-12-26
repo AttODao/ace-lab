@@ -356,13 +356,18 @@
     const qFillCls = worstQ && worstQ.remaining_ratio <= 0.05 ? 'low' : (worstQ && worstQ.remaining_ratio <= 0.30 ? 'warn' : '');
     const running = state.sessionsBuckets.active_now || [];
     const rows = running.length
-      ? running.map((s) => `<div class="list-row popover-worker-row">
+      ? running.map((s) => {
+        const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(s.id));
+        const btnIco = isStopping ? ico('spinner', 11, 'ico-spin') : ico('stop', 11);
+        const btnLabel = isStopping ? `Stopping ${s.monogram}…` : `Stop ${s.monogram}`;
+        return `<div class="list-row popover-worker-row">
         <div class="row-main">
           <div class="row-title">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></div>
           <div class="row-sub">${esc(s.engine_id || '')} · ${esc(s.model_id || '')} · ${esc(s.attention_state)}</div>
         </div>
-        <button type="button" class="btn soft-red sm" data-action="stop-specific" data-sid="${esc(s.id)}">${ico('stop', 11)}<span>Stop ${esc(s.monogram)}</span></button>
-      </div>`).join('')
+        <button type="button" class="btn soft-red sm" data-action="stop-specific" data-sid="${esc(s.id)}"${isStopping ? ' disabled' : ''}>${btnIco}<span>${esc(btnLabel)}</span></button>
+      </div>`;
+      }).join('')
       : `<div class="sb-empty">0 active workers running.</div>`;
     const activeCount = running.length || ws.warm || 0;
     const stopAllBtn = activeCount > 0
@@ -835,6 +840,19 @@
       }
       closePopover(false);
       AceLab.deleteSessionByID(sid);
+    },
+    'stop-specific': (target) => {
+      const sid = target && target.dataset ? target.dataset.sid : '';
+      const openedFrom = state.popover ? state.popover.kind : null;
+      if (openedFrom === 'ctx-session') {
+        closePopover(false);
+      }
+      if (typeof AceLab.stopSession !== 'function') return;
+      Promise.resolve(AceLab.stopSession(sid)).then(() => {
+        if (openedFrom === 'workers' && state.popover && state.popover.kind === 'workers') {
+          closePopover(false);
+        }
+      });
     },
     'ctx-copy-code': () => {
       const codeEl = state.popover && state.popover.payload ? state.popover.payload.codeEl : null;
