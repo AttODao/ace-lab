@@ -1165,7 +1165,7 @@
       `<div class="queued-item" data-qid="${esc(pq.id || '')}">
         <span class="queued-badge">QUEUED</span>
         <span class="queued-text" title="${esc(pq.content)}">${esc(pq.content)}</span>
-        <button type="button" class="close-btn sm" data-action="cancel-queued" data-qid="${esc(pq.id || '')}" data-idx="${idx}" aria-label="Cancel queued prompt" title="Cancel queued prompt">${ico('close-sm', 14)}</button>
+        <button type="button" class="close-btn sm" data-action="cancel-queued" data-sid="${esc(state.currentSessionId || '')}" data-qid="${esc(pq.id || '')}" data-idx="${idx}" aria-label="Cancel queued prompt" title="Cancel queued prompt">${ico('close-sm', 14)}</button>
       </div>`
     ).join(''));
   }
@@ -1337,7 +1337,22 @@
   }
 
   async function postSessionMessage(targetSid, text, effDelivery, attHashes, clientId, optEntry) {
-    const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/messages`, {
+    if (!state.sendStopGen || typeof state.sendStopGen !== 'object') {
+      state.sendStopGen = {};
+    }
+    const stopGenAtStart = Number(state.sendStopGen[targetSid] || 0);
+    const controller = typeof AbortController === 'function' ? new AbortController() : null;
+    if (controller) {
+      if (!state.inFlightSendControllers || typeof state.inFlightSendControllers !== 'object') {
+        state.inFlightSendControllers = {};
+      }
+      if (!(state.inFlightSendControllers[targetSid] instanceof Set)) {
+        state.inFlightSendControllers[targetSid] = new Set();
+      }
+      state.inFlightSendControllers[targetSid].add(controller);
+    }
+
+    const fetchOpts = {
       method: 'POST',
       json: {
         content: text,
@@ -1345,7 +1360,82 @@
         attachment_hashes: attHashes,
         client_id: clientId
       }
-    });
+    };
+    if (controller && controller.signal) {
+      fetchOpts.signal = controller.signal;
+    }
+
+    let res;
+    try {
+      res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/messages`, fetchOpts);
+    } catch (err) {
+      if (
+        (controller && controller.signal && controller.signal.aborted) ||
+        (err && err.name === 'AbortError' && Number((state.sendStopGen && state.sendStopGen[targetSid]) || 0) > stopGenAtStart)
+      ) {
+        if (err && typeof err === 'object') {
+          err._abortedByStop = true;
+        }
+      }
+      throw err;
+    } finally {
+      if (controller && state.inFlightSendControllers && state.inFlightSendControllers[targetSid] instanceof Set) {
+        state.inFlightSendControllers[targetSid].delete(controller);
+        if (state.inFlightSendControllers[targetSid].size === 0) {
+          delete state.inFlightSendControllers[targetSid];
+        }
+      }
+    }
+
+    const stopGenNow = Number((state.sendStopGen && state.sendStopGen[targetSid]) || 0);
+    const stoppedDuringFlight = stopGenNow > stopGenAtStart;
+    if (stoppedDuringFlight && res && res.delivery === 'send') {
+      const liveNow = state.liveTurns ? state.liveTurns[targetSid] : null;
+      const stoppedTurn = Math.max(Number(res.turn_seq || 0), Number((liveNow && liveNow.turnSeq) || 0));
+      if (state.liveTurns) {
+        delete state.liveTurns[targetSid];
+      }
+      state.optimisticMessages = (state.optimisticMessages || []).filter((m) => m.clientId !== clientId);
+      const addedStopping = Boolean(state.stoppingSessions && !state.stoppingSessions.has(targetSid));
+      if (addedStopping) {
+        state.stoppingSessions.add(targetSid);
+      }
+      try {
+        await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/stop`, { method: 'POST', json: {} });
+        if (stoppedTurn > 0) {
+          if (!state.stoppedTurnSeqs || typeof state.stoppedTurnSeqs !== 'object') {
+            state.stoppedTurnSeqs = {};
+          }
+          state.stoppedTurnSeqs[targetSid] = Math.max(Number(state.stoppedTurnSeqs[targetSid] || 0), stoppedTurn);
+          state.stopEpoch = Number(state.stopEpoch || 0) + 1;
+          if (!state.stoppedTurnEpoch || typeof state.stoppedTurnEpoch !== 'object') {
+            state.stoppedTurnEpoch = {};
+          }
+          state.stoppedTurnEpoch[targetSid] = state.stopEpoch;
+        }
+      } catch (stopErr) {
+        showToast(stopErr.message, true);
+      } finally {
+        if (addedStopping && state.stoppingSessions) {
+          state.stoppingSessions.delete(targetSid);
+        }
+      }
+      if (state.liveTurns) {
+        delete state.liveTurns[targetSid];
+      }
+      if (
+        state.currentSession &&
+        state.currentSession.id === targetSid &&
+        (state.currentSession.attention_state === 'running' || state.currentSession.attention_state === 'waiting_exec')
+      ) {
+        state.currentSession.attention_state = 'idle';
+      }
+      renderTimeline();
+      patchLiveTurnNode();
+      renderComposerActions();
+      AceLab.loadBootstrap(true).catch(() => {});
+      return;
+    }
 
     const curLive = state.liveTurns ? state.liveTurns[targetSid] : null;
     if (res && res.delivery === 'queue') {
@@ -1564,6 +1654,11 @@
         return;
       }
 
+      if (effDelivery === 'send' && state.stoppedTurnSeqs && Object.prototype.hasOwnProperty.call(state.stoppedTurnSeqs, sendingSid)) {
+        delete state.stoppedTurnSeqs[sendingSid];
+        if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sendingSid];
+      }
+
       if (effDelivery === 'send' && !state.liveTurns[sendingSid] && !isSessionBusy(state.currentSession)) {
         const maxEventTurnSeq = (state.events || []).reduce((mx, e) => {
           const ts = Number((e && e.turn_seq) || 0);
@@ -1604,6 +1699,18 @@
       if (sendingDraftId && state.cancelledDraftIds && state.cancelledDraftIds.has(sendingDraftId)) {
         state.cancelledDraftIds.delete(sendingDraftId);
       }
+      if (err && err._abortedByStop) {
+        state.optimisticMessages = (state.optimisticMessages || []).filter((m) => m.clientId !== clientId);
+        const liveSid = effectiveSid;
+        const live = liveSid && state.liveTurns ? state.liveTurns[liveSid] : null;
+        if (live && live._optimisticClientId === clientId) {
+          delete state.liveTurns[liveSid];
+        }
+        renderTimeline();
+        patchLiveTurnNode();
+        renderComposerActions();
+        return;
+      }
       optEntry.status = 'failed';
       optEntry.error = err.message || 'Send failed';
       const liveSid = effectiveSid;
@@ -1642,7 +1749,15 @@
 
   async function uploadAttachments(fileList) {
     if (!fileList || !fileList.length) return;
+    const sendingDraftId = state.draft ? state.draft.id : null;
+    const sendingSid = !state.draft ? state.currentSessionId : null;
+    const isSameTarget = () => (
+      sendingDraftId
+        ? Boolean(state.draft && state.draft.id === sendingDraftId && !state.currentSessionId)
+        : Boolean(!state.draft && state.currentSessionId === sendingSid)
+    );
     for (const file of fileList) {
+      if (!isSameTarget()) return;
       try {
         const mime = file.type || 'application/octet-stream';
         const resp = await fetch('/api/v1/blobs', {
@@ -1650,20 +1765,34 @@
           headers: { 'Content-Type': mime },
           body: file
         });
-        const data = await resp.json();
+        if (resp.status === 401) {
+          state.authRequired = true;
+          if (typeof AceLab.openModal === 'function') {
+            AceLab.openModal('auth').catch((merr) => showToast(merr.message, true));
+          }
+          return;
+        }
+        let data = null;
+        try {
+          data = await resp.json();
+        } catch (parseErr) {
+          data = null;
+        }
+        if (!isSameTarget()) return;
         if (!resp.ok) {
           throw new Error(data && data.error ? data.error.message : `Upload failed (${resp.status})`);
         }
-        const sha = normalizeSHA256(data.sha256);
+        const sha = normalizeSHA256(data && data.sha256);
         if (sha) {
           state.attachments.push({ sha256: sha, label: file.name || shortHash(sha) });
+          renderAttachmentStrip();
+          AceLab.syncActiveComposerToState();
         }
       } catch (err) {
+        if (!isSameTarget()) return;
         showToast(err.message, true);
       }
     }
-    renderAttachmentStrip();
-    AceLab.syncActiveComposerToState();
   }
 
   async function setMode(nextMode) {
@@ -1859,6 +1988,7 @@
       const qid = (target && target.dataset && target.dataset.qid) ? String(target.dataset.qid) : '';
       const idx = Number(target && target.dataset ? target.dataset.idx : -1);
       const sid = state.currentSessionId;
+      if (target && target.dataset && target.dataset.sid && target.dataset.sid !== sid) return;
       const queue = Array.isArray(state.promptQueue) ? state.promptQueue : [];
       let removedIdx = -1;
       let removedItem = null;
