@@ -9,12 +9,16 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 var factMetaCommentRE = regexp.MustCompile(`<!-- ace-fact:[^>]*-->[ \t]*`)
 
-const interactiveLearningDiscipline = "## Operational Learning Discipline\nWhen the user states a standing operational rule, corrects a workflow mistake, or establishes a reusable pitfall avoidance, record it automatically as a concise single-line entry via MCP ace_fact_append (use scope=\"global\" for cross-project operator rules and workflow habits, or scope=\"project\" for repository-specific verified facts; never record secrets or temporary /tmp paths)."
+const (
+	repositoryFactsHypothesisNote = "Note: Treat past repository observations below as hypotheses to re-verify against current code."
+	interactiveLearningDiscipline = "## Operational Learning Discipline\nWhen the user states a standing operational rule, corrects a workflow mistake, establishes a reusable pitfall avoidance, or when adversarial code reviews uncover a durable recurring mistake, record it automatically as a concise single-line entry via MCP ace_fact_append (use scope=\"global\" for cross-project operator rules and workflow habits, scope=\"project\" for repository-specific verified facts, and kind=\"review_lesson\" for durable recurring mistakes found in adversarial code reviews; never record secrets or temporary /tmp paths)."
+)
 
 // LoadedKnowledge holds Tier 0, Tier 1, Global Facts, and Repository Facts loaded for a session.
 type LoadedKnowledge struct {
@@ -61,11 +65,44 @@ func LoadSessionKnowledge(knowledgeDir, configDir, worktreePath string) (LoadedK
 			return loaded, fmt.Errorf("knowledge: read project facts: %w", perr)
 		}
 		if rawProj != "" {
-			loaded.ProjectFacts = tailCapFacts(rawProj, MaxInjectedFactsBytes)
+			staticProj, gatedFacts := ParsePathGatedFacts(rawProj)
+			if len(gatedFacts) > 0 {
+				loaded.PathGatedRules = append(loaded.PathGatedRules, gatedFacts...)
+			}
+			loaded.ProjectFacts = tailCapFacts(staticProj, MaxInjectedFactsBytes)
 		}
 	}
 
 	return loaded, nil
+}
+
+// ParsePathGatedFacts splits markdown fact lines into static facts (headings, plain facts,
+// and non-path cues) and path-gated RuleDocs for bullet lines whose [cue: ...] contains '*' or '/'.
+func ParsePathGatedFacts(raw string) (staticFacts string, gated []RuleDoc) {
+	if strings.TrimSpace(raw) == "" {
+		return "", nil
+	}
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	lines := strings.Split(norm, "\n")
+	staticLines := make([]string, 0, len(lines))
+	idx := 0
+	for _, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "- ") {
+			_, meta := ParseStructuredFactLine(trimmed)
+			if strings.ContainsAny(meta.Cue, "*/") && glob.ValidateGlob(meta.Cue) == nil {
+				idx++
+				gated = append(gated, RuleDoc{
+					Name:  fmt.Sprintf("fact:%d", idx),
+					Paths: []string{meta.Cue},
+					Body:  trimmed,
+				})
+				continue
+			}
+		}
+		staticLines = append(staticLines, line)
+	}
+	return strings.TrimSpace(strings.Join(staticLines, "\n")), gated
 }
 
 // BuildKnowledgeStaticPrefix deterministically joins basePrefix, Tier 0 Owner Profile,
@@ -90,7 +127,7 @@ func BuildKnowledgeStaticPrefix(basePrefix string, loaded LoadedKnowledge, inter
 		sections = append(sections, "## Global Operational Facts\n"+s)
 	}
 	if s := strings.TrimSpace(loaded.ProjectFacts); s != "" {
-		sections = append(sections, "## Repository Verified Facts\n"+s)
+		sections = append(sections, "## Repository Verified Facts\n"+repositoryFactsHypothesisNote+"\n"+s)
 	}
 	if interactive {
 		sections = append(sections, interactiveLearningDiscipline)

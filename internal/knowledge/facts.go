@@ -10,9 +10,12 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/gitlock"
+	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/oklog/ulid/v2"
 )
@@ -22,6 +25,14 @@ var (
 	ulidRE           = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 	globalFactLineRE = regexp.MustCompile(`^- <!-- ace-fact:id=([0-9A-HJKMNP-TV-Z]{26}) ts=([0-9]+) --> (.*)$`)
 )
+
+// FactMetadata attaches optional structured <experience> tags to a single-line fact entry.
+type FactMetadata struct {
+	Cue         string
+	EvidenceRef string
+	Kind        string
+	Confidence  string
+}
 
 // GlobalFactEntry represents a tagged operational fact stored in <knowledgeDir>/facts.md.
 type GlobalFactEntry struct {
@@ -62,11 +73,271 @@ func LintFactEntry(entry string, opts LinterOptions) error {
 	return report.Err()
 }
 
+// FormatStructuredFact validates entry and optional FactMetadata, then formats a deterministic
+// single-line fact entry. Empty metadata tags are omitted so plain facts without metadata
+// produce the exact original trimmed string.
+func FormatStructuredFact(entry string, meta FactMetadata) (string, error) {
+	if !utf8.ValidString(entry) {
+		return "", fmt.Errorf("%w: fact entry is not valid UTF-8", ErrInvalidFactEntry)
+	}
+	if strings.ContainsAny(entry, "\r\n") {
+		return "", fmt.Errorf("%w: fact entry must be single-line", ErrInvalidFactEntry)
+	}
+	trimmed := strings.TrimSpace(entry)
+	if trimmed == "" {
+		return "", fmt.Errorf("%w: fact entry must be non-empty", ErrInvalidFactEntry)
+	}
+	if hasControlByte(trimmed) {
+		return "", fmt.Errorf("%w: control byte in fact entry", ErrInvalidFactEntry)
+	}
+	if strings.Contains(trimmed, "<!-- ace-fact:") {
+		return "", fmt.Errorf("%w: fact entry must not contain forged metadata marker", ErrInvalidFactEntry)
+	}
+	if strings.HasPrefix(trimmed, "#") {
+		return "", fmt.Errorf("%w: fact entry must not start with markdown heading", ErrInvalidFactEntry)
+	}
+	var entryReport LintReport
+	scanTempPaths(FactsFileRelPath, trimmed, &entryReport)
+	scanSecretMarkers(FactsFileRelPath, trimmed, &entryReport)
+	if err := entryReport.Err(); err != nil {
+		return "", fmt.Errorf("%w: %w", ErrInvalidFactEntry, err)
+	}
+
+	normMeta, err := validateFactMetadata(meta)
+	if err != nil {
+		return "", err
+	}
+
+	var parts []string
+	if normMeta.Cue != "" {
+		parts = append(parts, "[cue: "+normMeta.Cue+"]")
+	}
+	if normMeta.EvidenceRef != "" {
+		parts = append(parts, "[ev: "+normMeta.EvidenceRef+"]")
+	}
+	if normMeta.Kind != "" {
+		parts = append(parts, "[kind: "+normMeta.Kind+"]")
+	}
+	if normMeta.Confidence != "" {
+		parts = append(parts, "[conf: "+normMeta.Confidence+"]")
+	}
+	if len(parts) == 0 {
+		return trimmed, nil
+	}
+	parts = append(parts, trimmed)
+	return strings.Join(parts, " "), nil
+}
+
+// ParseStructuredFactLine extracts leading structured tags ([cue: ...], [ev: ...], [kind: ...],
+// [conf: ...]) from a fact line (with or without a leading "- " bullet or ace-fact HTML comment)
+// and returns the remaining fact text and parsed FactMetadata.
+func ParseStructuredFactLine(line string) (text string, meta FactMetadata) {
+	s := strings.TrimSpace(line)
+	if after, ok := strings.CutPrefix(s, "- "); ok {
+		s = strings.TrimLeft(after, " \t")
+	}
+	if loc := factMetaCommentRE.FindStringIndex(s); loc != nil && loc[0] == 0 {
+		s = strings.TrimLeft(s[loc[1]:], " \t")
+	}
+
+	for strings.HasPrefix(s, "[") {
+		end := findClosingTagBracket(s)
+		if end < 0 {
+			break
+		}
+		if end+1 < len(s) && s[end+1] != ' ' && s[end+1] != '\t' {
+			break
+		}
+		inner := s[1:end]
+		colon := strings.IndexByte(inner, ':')
+		if colon <= 0 {
+			break
+		}
+		key := strings.TrimSpace(inner[:colon])
+		val := strings.TrimSpace(inner[colon+1:])
+		if val == "" {
+			break
+		}
+		switch key {
+		case "cue":
+			if meta.Cue != "" {
+				return s, meta
+			}
+			meta.Cue = val
+		case "ev":
+			if meta.EvidenceRef != "" {
+				return s, meta
+			}
+			meta.EvidenceRef = val
+		case "kind":
+			if meta.Kind != "" || !isValidFactKind(val) {
+				return s, meta
+			}
+			meta.Kind = val
+		case "conf":
+			if meta.Confidence != "" || !isValidFactConfidence(val) {
+				return s, meta
+			}
+			meta.Confidence = val
+		default:
+			return s, meta
+		}
+		s = strings.TrimLeft(s[end+1:], " \t")
+	}
+	return s, meta
+}
+
+func validateFactMetadata(meta FactMetadata) (FactMetadata, error) {
+	for _, field := range []struct {
+		name string
+		val  string
+	}{
+		{"cue", meta.Cue},
+		{"evidence_ref", meta.EvidenceRef},
+		{"kind", meta.Kind},
+		{"confidence", meta.Confidence},
+	} {
+		if !utf8.ValidString(field.val) {
+			return FactMetadata{}, fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalidFactEntry, field.name)
+		}
+		if strings.ContainsAny(field.val, "\r\n") {
+			return FactMetadata{}, fmt.Errorf("%w: %s must be single-line", ErrInvalidFactEntry, field.name)
+		}
+		if hasControlByte(field.val) {
+			return FactMetadata{}, fmt.Errorf("%w: control byte in %s", ErrInvalidFactEntry, field.name)
+		}
+		if strings.Contains(field.val, "<!-- ace-fact:") {
+			return FactMetadata{}, fmt.Errorf("%w: %s must not contain forged metadata marker", ErrInvalidFactEntry, field.name)
+		}
+		var report LintReport
+		scanTempPaths(FactsFileRelPath, field.val, &report)
+		scanSecretMarkers(FactsFileRelPath, field.val, &report)
+		if err := report.Err(); err != nil {
+			return FactMetadata{}, fmt.Errorf("%w: %w", ErrInvalidFactEntry, err)
+		}
+	}
+
+	if meta.Kind != "" && !isValidFactKind(meta.Kind) {
+		return FactMetadata{}, fmt.Errorf("%w: invalid fact kind %q", ErrInvalidFactEntry, meta.Kind)
+	}
+	if meta.Confidence != "" && !isValidFactConfidence(meta.Confidence) {
+		return FactMetadata{}, fmt.Errorf("%w: invalid fact confidence %q", ErrInvalidFactEntry, meta.Confidence)
+	}
+
+	cue := strings.TrimSpace(meta.Cue)
+	if cue != "" {
+		if !hasBalancedTagBrackets(cue) {
+			return FactMetadata{}, fmt.Errorf("%w: unbalanced brackets or trailing escape in cue %q", ErrInvalidFactEntry, cue)
+		}
+		if strings.ContainsAny(cue, "*/") {
+			if err := glob.ValidateGlob(cue); err != nil {
+				return FactMetadata{}, fmt.Errorf("%w: invalid cue glob %q: %w", ErrInvalidFactEntry, cue, err)
+			}
+		}
+	}
+
+	ev := strings.TrimSpace(meta.EvidenceRef)
+	if ev != "" && strings.ContainsAny(ev, "[]") {
+		return FactMetadata{}, fmt.Errorf("%w: evidence_ref %q must not contain brackets", ErrInvalidFactEntry, ev)
+	}
+
+	return FactMetadata{
+		Cue:         cue,
+		EvidenceRef: ev,
+		Kind:        meta.Kind,
+		Confidence:  meta.Confidence,
+	}, nil
+}
+
+func isValidFactKind(kind string) bool {
+	switch kind {
+	case "invariant", "hypothesis", "review_lesson":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidFactConfidence(conf string) bool {
+	switch conf {
+	case "high", "medium", "low":
+		return true
+	default:
+		return false
+	}
+}
+
+func hasControlByte(s string) bool {
+	for _, r := range s {
+		if unicode.IsControl(r) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasBalancedTagBrackets(s string) bool {
+	depth := 0
+	for i := 0; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if i+1 >= len(s) {
+				return false
+			}
+			i++
+		case '[':
+			depth++
+		case ']':
+			if depth == 0 {
+				return false
+			}
+			depth--
+		}
+	}
+	return depth == 0
+}
+
+func findClosingTagBracket(s string) int {
+	depth := 1
+	for i := 1; i < len(s); i++ {
+		switch s[i] {
+		case '\\':
+			if i+1 < len(s) {
+				i++
+			}
+		case '[':
+			depth++
+		case ']':
+			depth--
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return -1
+}
+
 // AppendFact lints entry, appends it under "## Verified Facts (Auto-Appended)" in <worktree>/.ace/facts.md,
 // and commits strictly .ace/facts.md under WorktreeLock + RepoRefLock.
 func AppendFact(ctx context.Context, worktreePath, entry string, opts LinterOptions) (string, error) {
+	return AppendStructuredFact(ctx, worktreePath, entry, FactMetadata{}, opts)
+}
+
+// AppendStructuredFact validates entry and optional FactMetadata, formats a single-line structured fact,
+// appends it under "## Verified Facts (Auto-Appended)" in <worktree>/.ace/facts.md,
+// and commits strictly .ace/facts.md under WorktreeLock + RepoRefLock.
+func AppendStructuredFact(ctx context.Context, worktreePath, entry string, meta FactMetadata, opts LinterOptions) (string, error) {
 	if err := LintFactEntry(entry, opts); err != nil {
 		return "", err
+	}
+	formatted, err := FormatStructuredFact(entry, meta)
+	if err != nil {
+		return "", err
+	}
+	if formatted != strings.TrimSpace(entry) {
+		if err := LintFactEntry(formatted, opts); err != nil {
+			return "", err
+		}
 	}
 	if strings.TrimSpace(worktreePath) == "" {
 		return "", fmt.Errorf("%w: empty worktree path", ErrInvalidFactEntry)
@@ -93,7 +364,7 @@ func AppendFact(ctx context.Context, worktreePath, entry string, opts LinterOpti
 			return fmt.Errorf("knowledge: read facts.md: %w", rerr)
 		}
 
-		updated := appendFactToContent(existing, strings.TrimSpace(entry))
+		updated := appendFactToContent(existing, formatted)
 		if werr := procutil.WriteFileAtomic(factsPath, ".ace-facts-*.tmp", []byte(updated), 0o644); werr != nil {
 			return fmt.Errorf("knowledge: %w", werr)
 		}
@@ -250,8 +521,24 @@ func hasGitIdentity(ctx context.Context, worktreePath string) bool {
 // to <knowledgeDir>/facts.md under a sidecar flock, enforcing MaxGlobalFactEntries and
 // MaxGlobalFactsBytes strictly before writing to disk. Returns "global:<ulid>".
 func AppendGlobalFact(ctx context.Context, knowledgeDir, entry string, opts LinterOptions) (string, error) {
+	return AppendStructuredGlobalFact(ctx, knowledgeDir, entry, FactMetadata{}, opts)
+}
+
+// AppendStructuredGlobalFact validates entry and optional FactMetadata, formats a single-line structured fact,
+// and atomically appends a ULID-tagged operational fact line to <knowledgeDir>/facts.md under a sidecar flock,
+// enforcing MaxGlobalFactEntries and MaxGlobalFactsBytes strictly before writing to disk. Returns "global:<ulid>".
+func AppendStructuredGlobalFact(ctx context.Context, knowledgeDir, entry string, meta FactMetadata, opts LinterOptions) (string, error) {
 	if err := LintFactEntry(entry, opts); err != nil {
 		return "", err
+	}
+	formatted, err := FormatStructuredFact(entry, meta)
+	if err != nil {
+		return "", err
+	}
+	if formatted != strings.TrimSpace(entry) {
+		if err := LintFactEntry(formatted, opts); err != nil {
+			return "", err
+		}
 	}
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return "", fmt.Errorf("%w: empty knowledge dir", ErrInvalidFactEntry)
@@ -268,7 +555,6 @@ func AppendGlobalFact(ctx context.Context, knowledgeDir, entry string, opts Lint
 	if clock == nil {
 		clock = config.RealClock{}
 	}
-	trimmedEntry := strings.TrimSpace(entry)
 	factsPath := filepath.Join(absDir, GlobalFactsFileName)
 	lockPath := filepath.Join(absDir, GlobalFactsFileName+".lock")
 
@@ -284,7 +570,7 @@ func AppendGlobalFact(ctx context.Context, knowledgeDir, entry string, opts Lint
 		_, existingCount := parseGlobalFactLines(existing)
 		nowUnix := clock.Now().Unix()
 		id := ulid.Make().String()
-		newLine := fmt.Sprintf("- <!-- ace-fact:id=%s ts=%d --> %s\n", id, nowUnix, trimmedEntry)
+		newLine := fmt.Sprintf("- <!-- ace-fact:id=%s ts=%d --> %s\n", id, nowUnix, formatted)
 		updated := appendGlobalFactToContent(existing, newLine)
 
 		if existingCount+1 > MaxGlobalFactEntries || len(updated) > MaxGlobalFactsBytes {
