@@ -8,6 +8,8 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -17,7 +19,9 @@ import (
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/policy"
 )
 
 type realACPCaptureRecord struct {
@@ -1317,5 +1321,197 @@ drainSteps:
 	resetTrace := mgr.finalizeTurnTrace(ms, "done", nil)
 	if len(resetTrace.Steps) != 1 || resetTrace.Steps[0].ID != "th-1" || resetTrace.Steps[0].Text != "after reset" {
 		t.Fatalf("after reset Steps = %+v, want single th-1 'after reset'", resetTrace.Steps)
+	}
+}
+
+func TestSteerDrainedIPCAndUTF16TextOffsets(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Unix(1700001000, 0))
+	store, bs := openACPStore(t, base, fc)
+	ctx := context.Background()
+	sid := "s-steer-ipc-utf16"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	bus := notify.NewEventBus(64)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker)
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithEventBus(bus), WithClock(fc))
+	steerDir := filepath.Join(runtimeDir, "steer")
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID:     sid,
+		EngineID:      "stub",
+		ModelID:       "m1",
+		RoleID:        config.RoleImplementer,
+		Profile:       defaultProfile(),
+		WorktreePath:  worktree,
+		IPCToken:      token,
+		Mode:          "act",
+		PolicyContext: policy.SessionContext{SessionID: sid, WorktreePath: worktree, Mode: "act"},
+		RuntimeDir:    runtimeDir,
+		SteerDir:      steerDir,
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP: %v", err)
+	}
+
+	sockPath := filepath.Join(runtimeDir, "steer-ipc.sock")
+	ln, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	defer func() {
+		if cerr := ln.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			t.Errorf("close ln: %v", cerr)
+		}
+	}()
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+	srv := &http.Server{Handler: mux}
+	go func() {
+		if serr := srv.Serve(ln); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			t.Errorf("serve: %v", serr)
+		}
+	}()
+	defer func() {
+		if serr := srv.Close(); serr != nil {
+			t.Errorf("srv.Close: %v", serr)
+		}
+	}()
+
+	// Verify /internal/ipc/steer-drained enforces constant-time bearer auth.
+	unixClient := &http.Client{
+		Timeout: 2 * time.Second,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dctx, "unix", sockPath)
+			},
+		},
+	}
+	defer unixClient.CloseIdleConnections()
+
+	// Verify /internal/ipc/steer-drained enforces constant-time bearer auth (401 missing, 403 wrong token).
+	for _, tc := range []struct {
+		name       string
+		authHeader string
+		wantStatus int
+	}{
+		{"missing_auth", "", http.StatusUnauthorized},
+		{"wrong_token", "Bearer wrong-token", http.StatusForbidden},
+	} {
+		unauthReq, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+SteerDrainedIPCPath, strings.NewReader(`{"texts":["unauthorized"]}`))
+		if err != nil {
+			t.Fatalf("new %s request: %v", tc.name, err)
+		}
+		unauthReq.Header.Set("Content-Type", "application/json")
+		if tc.authHeader != "" {
+			unauthReq.Header.Set("Authorization", tc.authHeader)
+		}
+		unauthReq.Header.Set("X-Ace-Session-ID", sid)
+		unauthResp, err := unixClient.Do(unauthReq)
+		if err != nil {
+			t.Fatalf("%s request failed: %v", tc.name, err)
+		}
+		if cerr := unauthResp.Body.Close(); cerr != nil {
+			t.Fatalf("close %s resp body: %v", tc.name, cerr)
+		}
+		if unauthResp.StatusCode != tc.wantStatus {
+			t.Fatalf("%s steer-drained status = %d, want %d", tc.name, unauthResp.StatusCode, tc.wantStatus)
+		}
+	}
+
+	// Start active turn trace and stream Japanese + emoji (surrogate pair) text.
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+	mgr.beginTurnTrace(ms, sid, 1)
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "analyzing"})
+	fc.Advance(40 * time.Millisecond)
+
+	// "日本語🚀A": 3 BMP chars (3) + 1 non-BMP emoji (2) + 1 ASCII (1) = 6 UTF-16 code units.
+	chunk1 := "日本語🚀A"
+	if got := utf16Len(chunk1); got != 6 {
+		t.Fatalf("utf16Len(%q) = %d, want 6", chunk1, got)
+	}
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: chunk1})
+
+	// Configure IPC env for RunPreInvocationHook / RunPostInvocationHook / RunStopHook.
+	t.Setenv("ACE_LAB_IPC_SOCK", sockPath)
+	t.Setenv("ACE_LAB_IPC_TOKEN", token)
+	t.Setenv("ACE_LAB_SESSION_ID", sid)
+
+	acpSID := "acp-steer-utf16"
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "steer via pre-invocation"); err != nil {
+		t.Fatalf("EnqueueSteer 1: %v", err)
+	}
+	var preOut bytes.Buffer
+	if err := RunPreInvocationHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &preOut, steerDir); err != nil {
+		t.Fatalf("RunPreInvocationHook: %v", err)
+	}
+
+	// Stream more emoji text: "🎉完了" = 2 + 2 = 4 UTF-16 code units -> cumulative offset 10.
+	chunk2 := "🎉完了"
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: chunk2})
+
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "steer via post-invocation"); err != nil {
+		t.Fatalf("EnqueueSteer 2: %v", err)
+	}
+	var postOut bytes.Buffer
+	if err := RunPostInvocationHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &postOut, steerDir); err != nil {
+		t.Fatalf("RunPostInvocationHook: %v", err)
+	}
+
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "steer via stop-hook"); err != nil {
+		t.Fatalf("EnqueueSteer 3: %v", err)
+	}
+	var stopOut bytes.Buffer
+	if err := RunStopHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &stopOut, steerDir); err != nil {
+		t.Fatalf("RunStopHook: %v", err)
+	}
+
+	trace := mgr.finalizeTurnTrace(ms, chunk1+chunk2, nil)
+	if trace == nil {
+		t.Fatal("expected finalized TurnTrace")
+	}
+	wantSteps := []TurnStepTrace{
+		{Kind: "thinking", ID: "th-1", Text: "analyzing", ThinkingMS: 40},
+		{Kind: "steer", ID: "st-1", Text: "steer via pre-invocation", TextOffset: 6},
+		{Kind: "steer", ID: "st-2", Text: "steer via post-invocation", TextOffset: 10},
+		{Kind: "steer", ID: "st-3", Text: "steer via stop-hook", TextOffset: 10},
+	}
+	if !reflect.DeepEqual(trace.Steps, wantSteps) {
+		t.Fatalf("trace.Steps = %+v, want %+v", trace.Steps, wantSteps)
+	}
+
+	var steerDeltas []StreamDeltaPayload
+drainSteerDeltas:
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind != "stream_delta" {
+				continue
+			}
+			var dp StreamDeltaPayload
+			if err := json.Unmarshal([]byte(ev.Payload), &dp); err != nil {
+				t.Fatalf("unmarshal stream_delta: %v", err)
+			}
+			if dp.DeltaKind == "steer_inject" {
+				steerDeltas = append(steerDeltas, dp)
+			}
+		default:
+			break drainSteerDeltas
+		}
+	}
+	if len(steerDeltas) != 3 ||
+		steerDeltas[0].StepID != "st-1" || steerDeltas[0].TextOffset != 6 || steerDeltas[0].Text != "steer via pre-invocation" ||
+		steerDeltas[1].StepID != "st-2" || steerDeltas[1].TextOffset != 10 || steerDeltas[1].Text != "steer via post-invocation" ||
+		steerDeltas[2].StepID != "st-3" || steerDeltas[2].TextOffset != 10 || steerDeltas[2].Text != "steer via stop-hook" {
+		t.Fatalf("steer_inject deltas = %+v", steerDeltas)
 	}
 }

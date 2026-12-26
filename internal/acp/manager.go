@@ -91,23 +91,24 @@ type DeliveryResult struct {
 }
 
 type managedSession struct {
-	mu                 sync.Mutex
-	cfg                SessionConfig
-	driver             EngineDriver
-	acpSessionID       string
-	frozenPrefixSHA256 string
-	lastMode           string
-	lastUnattended     bool
-	running            bool
-	loadingSession     bool
-	reviewerPinDrv     EngineDriver
-	turnCancel         context.CancelFunc
-	turnDone           chan struct{}
-	activeTurn         *liveTurnState
-	knowledgeTracker   *knowledge.SessionKnowledgeTracker
-	replanTracker      *ReplanTracker
-	pendingDeltas      []string
-	history            []TurnRecord
+	mu                  sync.Mutex
+	cfg                 SessionConfig
+	driver              EngineDriver
+	acpSessionID        string
+	frozenPrefixSHA256  string
+	lastMode            string
+	lastUnattended      bool
+	running             bool
+	loadingSession      bool
+	reviewerPinDrv      EngineDriver
+	turnCancel          context.CancelFunc
+	turnDone            chan struct{}
+	activeTurn          *liveTurnState
+	knowledgeTracker    *knowledge.SessionKnowledgeTracker
+	replanTracker       *ReplanTracker
+	pendingDeltas       []string
+	pendingTouchedPaths map[string]struct{}
+	history             []TurnRecord
 }
 
 type detachedSession struct {
@@ -309,9 +310,11 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	m.mu.Lock()
 	prev, existed := m.sessions[cfg.SessionID]
 	var prevCfg SessionConfig
+	var prevTracker *knowledge.SessionKnowledgeTracker
 	if existed {
 		prev.mu.Lock()
 		prevCfg = prev.cfg
+		prevTracker = prev.knowledgeTracker
 		prev.mu.Unlock()
 	}
 	m.registerSessionLocked(cfg)
@@ -326,6 +329,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 			if existed {
 				prev.mu.Lock()
 				prev.cfg = prevCfg
+				prev.knowledgeTracker = prevTracker
 				prev.mu.Unlock()
 			} else {
 				delete(m.sessions, cfg.SessionID)
@@ -337,7 +341,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	return nil
 }
 
-// RegisterIPCRoutes mounts the built-in MCP and PreToolUse IPC handlers onto mux.
+// RegisterIPCRoutes mounts the built-in MCP, PreToolUse, and steer-drained IPC handlers onto mux.
 func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManager) {
 	if mux == nil {
 		return
@@ -347,6 +351,7 @@ func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManage
 	}
 	if mgr != nil {
 		mux.HandleFunc("POST "+PreToolUseIPCPath, wrapPreToolUseActivity(NewPreToolUseIPCHandlerWithPolicy(mcpSrv, mgr.PreToolUsePolicyLookup), mgr))
+		mux.HandleFunc("POST "+SteerDrainedIPCPath, wrapPreToolUseActivity(NewSteerDrainedIPCHandler(mcpSrv, mgr), mgr))
 	}
 }
 
@@ -423,9 +428,9 @@ func (c *mcpResponseCapture) Write(p []byte) (int, error) {
 	return c.ResponseWriter.Write(p)
 }
 
-func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview string) {
+func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touchedPath string) {
 	if r.Body == nil {
-		return "", ""
+		return "", "", ""
 	}
 	origBody := r.Body
 	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, mcp.MaxIPCBodyBytes+1))
@@ -434,23 +439,32 @@ func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview string) 
 		orig:   origBody,
 	}
 	if err != nil || len(bodyBytes) == 0 || len(bodyBytes) > mcp.MaxIPCBodyBytes {
-		return "", ""
+		return "", "", ""
 	}
 	var rpcReq struct {
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 	}
 	if jerr := json.Unmarshal(bodyBytes, &rpcReq); jerr != nil || rpcReq.Method != "tools/call" {
-		return "", ""
+		return "", "", ""
 	}
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if jerr := json.Unmarshal(rpcReq.Params, &params); jerr != nil || strings.TrimSpace(params.Name) == "" {
-		return "", ""
+		return "", "", ""
 	}
-	return strings.TrimSpace(params.Name), formatRawJSONPreview(params.Arguments, MaxToolPreviewBytes)
+	name := strings.TrimSpace(params.Name)
+	if name == "ace_read" || name == "ace_edit" {
+		var pathArg struct {
+			Path string `json:"path"`
+		}
+		if jerr := json.Unmarshal(params.Arguments, &pathArg); jerr == nil {
+			touchedPath = strings.TrimSpace(pathArg.Path)
+		}
+	}
+	return name, formatRawJSONPreview(params.Arguments, MaxToolPreviewBytes), touchedPath
 }
 
 func parseMCPToolCallResponse(raw []byte) (outputPreview string, isErr bool) {
@@ -495,7 +509,7 @@ func wrapMCPActivityKeepalive(next http.Handler, mgr *WorkerManager) http.Handle
 			next.ServeHTTP(w, r)
 			return
 		}
-		toolName, inputPreview := inspectMCPToolCallRequest(r)
+		toolName, inputPreview, touchedPath := inspectMCPToolCallRequest(r)
 		startMS := mgr.clock.Now().UnixMilli()
 
 		mgr.NotifySessionActivity(sessionID)
@@ -538,6 +552,9 @@ func wrapMCPActivityKeepalive(next http.Handler, mgr *WorkerManager) http.Handle
 				durMS = 0
 			}
 			mgr.RecordMCPToolCall(sessionID, toolName, inputPreview, outPreview, isErr, startMS, durMS)
+			if touchedPath != "" {
+				mgr.RecordTouchedPath(sessionID, touchedPath)
+			}
 		}
 	})
 }
@@ -591,23 +608,81 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	return cfg
 }
 
+func normalizeWorktreeRelPath(worktreePath, rawPath string) (string, bool) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return "", false
+	}
+	var rel string
+	if filepath.IsAbs(trimmed) {
+		wt := strings.TrimSpace(worktreePath)
+		if wt == "" {
+			return "", false
+		}
+		r, err := filepath.Rel(filepath.Clean(wt), filepath.Clean(trimmed))
+		if err != nil {
+			return "", false
+		}
+		rel = filepath.ToSlash(r)
+	} else {
+		rel = filepath.ToSlash(filepath.Clean(trimmed))
+	}
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
+		return "", false
+	}
+	return rel, true
+}
+
+// RecordTouchedPath normalizes rawPath relative to sessionID's worktree and records it
+// for Tier 1 paths:-gated KnowledgeRules evaluation on the next turn.
+func (m *WorkerManager) RecordTouchedPath(sessionID, rawPath string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(rawPath) == "" {
+		return
+	}
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	m.mu.Unlock()
+	if !ok || ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	if rel, ok := normalizeWorktreeRelPath(ms.cfg.WorktreePath, rawPath); ok {
+		if ms.pendingTouchedPaths == nil {
+			ms.pendingTouchedPaths = make(map[string]struct{})
+		}
+		ms.pendingTouchedPaths[rel] = struct{}{}
+	}
+	ms.mu.Unlock()
+}
+
 func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession {
 	if existing, ok := m.sessions[cfg.SessionID]; ok {
 		existing.mu.Lock()
+		preservedPrefix := existing.cfg.StaticPrefix
+		hasActiveOrResumable := existing.acpSessionID != ""
 		existing.cfg = cfg
+		if hasActiveOrResumable {
+			existing.cfg.StaticPrefix = preservedPrefix
+		} else {
+			existing.knowledgeTracker = knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills)
+		}
 		if existing.driver == nil && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
 			existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
+		}
+		if existing.pendingTouchedPaths == nil {
+			existing.pendingTouchedPaths = make(map[string]struct{})
 		}
 		existing.mu.Unlock()
 		return existing
 	}
 	ms := &managedSession{
-		cfg:              cfg,
-		acpSessionID:     strings.TrimSpace(cfg.ACPSessionRef),
-		lastMode:         cfg.Mode,
-		lastUnattended:   cfg.UnattendedMode,
-		knowledgeTracker: knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills),
-		replanTracker:    NewReplanTracker(cfg.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan),
+		cfg:                 cfg,
+		acpSessionID:        strings.TrimSpace(cfg.ACPSessionRef),
+		lastMode:            cfg.Mode,
+		lastUnattended:      cfg.UnattendedMode,
+		knowledgeTracker:    knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills),
+		replanTracker:       NewReplanTracker(cfg.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan),
+		pendingTouchedPaths: make(map[string]struct{}),
 	}
 	m.sessions[cfg.SessionID] = ms
 	return ms
@@ -615,7 +690,7 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 
 // PreToolUsePolicyLookup returns the effective PreToolUsePolicy for sessionID,
 // combining EngineSpec.NativeShellDenyFatal || Profile.ToolPreset.NativeShellDenyFatal
-// and populating registered MCP tool allowlists.
+// and populating registered MCP tool and server allowlists.
 func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePolicy, bool) {
 	ms, err := m.getSession(sessionID)
 	if err != nil {
@@ -630,10 +705,14 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 	for _, n := range toolNames {
 		allowedNames[strings.ToLower(strings.TrimSpace(n))] = true
 	}
+	allowedServers := map[string]bool{
+		strings.ToLower(DefaultMCPServerName): true,
+	}
 	var prefixes []string
 	for _, srv := range cfg.ExtraMCPServers {
 		name := strings.ToLower(strings.TrimSpace(srv.Name))
 		if name != "" {
+			allowedServers[name] = true
 			prefixes = append(prefixes, name+"_", "mcp__"+name+"__")
 		}
 	}
@@ -644,6 +723,7 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 		DisableNativeTools:   cfg.Profile.EnginePassthrough.DisableNativeTools,
 		AllowedToolNames:     allowedNames,
 		AllowedToolPrefixes:  prefixes,
+		AllowedMCPServers:    allowedServers,
 	}, true
 }
 

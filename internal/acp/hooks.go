@@ -22,6 +22,9 @@ import (
 // PreToolUseIPCPath is the Unix socket endpoint queried by pre-tool-use-hook.
 const PreToolUseIPCPath = "/internal/ipc/pre-tool-use"
 
+// SteerDrainedIPCPath is the Unix socket endpoint notified when mid-turn steer hooks drain queued steers.
+const SteerDrainedIPCPath = "/internal/ipc/steer-drained"
+
 func shellQuoteArg(s string) string {
 	if s == "" {
 		return "''"
@@ -147,12 +150,17 @@ func writeAddDirHooksInDir(addDir, hookBin string, hookArgsPrefix []string, spec
 	return addDir, nil
 }
 
-// PreToolUseToolRef holds tool-name aliases within a hook payload or nested object.
+// PreToolUseToolRef holds tool-name and raw argument aliases within a hook payload or nested object.
 type PreToolUseToolRef struct {
-	Tool     string `json:"tool,omitempty"`
-	ToolName string `json:"toolName,omitempty"`
-	Name     string `json:"name,omitempty"`
-	ToolAlt  string `json:"tool_name,omitempty"`
+	Tool        string          `json:"tool,omitempty"`
+	ToolName    string          `json:"toolName,omitempty"`
+	Name        string          `json:"name,omitempty"`
+	ToolAlt     string          `json:"tool_name,omitempty"`
+	Args        json.RawMessage `json:"args,omitempty"`
+	Arguments   json.RawMessage `json:"arguments,omitempty"`
+	Input       json.RawMessage `json:"input,omitempty"`
+	RawInput    json.RawMessage `json:"rawInput,omitempty"`
+	RawInputAlt json.RawMessage `json:"raw_input,omitempty"`
 }
 
 func (r PreToolUseToolRef) name() string {
@@ -166,17 +174,31 @@ func (r PreToolUseToolRef) name() string {
 
 // PreToolUseRequest is the JSON body accepted by /internal/ipc/pre-tool-use.
 type PreToolUseRequest struct {
-	Tool     string             `json:"tool,omitempty"`
-	ToolName string             `json:"toolName,omitempty"`
-	Name     string             `json:"name,omitempty"`
-	ToolAlt  string             `json:"tool_name,omitempty"`
-	ToolCall *PreToolUseToolRef `json:"toolCall,omitempty"`
-	Params   *struct {
-		Tool     string             `json:"tool,omitempty"`
-		ToolName string             `json:"toolName,omitempty"`
-		Name     string             `json:"name,omitempty"`
-		ToolAlt  string             `json:"tool_name,omitempty"`
-		ToolCall *PreToolUseToolRef `json:"toolCall,omitempty"`
+	Tool         string             `json:"tool,omitempty"`
+	ToolName     string             `json:"toolName,omitempty"`
+	Name         string             `json:"name,omitempty"`
+	ToolAlt      string             `json:"tool_name,omitempty"`
+	Args         json.RawMessage    `json:"args,omitempty"`
+	Arguments    json.RawMessage    `json:"arguments,omitempty"`
+	Input        json.RawMessage    `json:"input,omitempty"`
+	ToolInput    json.RawMessage    `json:"tool_input,omitempty"`
+	ToolInputAlt json.RawMessage    `json:"toolInput,omitempty"`
+	RawInput     json.RawMessage    `json:"rawInput,omitempty"`
+	RawInputAlt  json.RawMessage    `json:"raw_input,omitempty"`
+	ToolCall     *PreToolUseToolRef `json:"toolCall,omitempty"`
+	Params       *struct {
+		Tool         string             `json:"tool,omitempty"`
+		ToolName     string             `json:"toolName,omitempty"`
+		Name         string             `json:"name,omitempty"`
+		ToolAlt      string             `json:"tool_name,omitempty"`
+		Args         json.RawMessage    `json:"args,omitempty"`
+		Arguments    json.RawMessage    `json:"arguments,omitempty"`
+		Input        json.RawMessage    `json:"input,omitempty"`
+		ToolInput    json.RawMessage    `json:"tool_input,omitempty"`
+		ToolInputAlt json.RawMessage    `json:"toolInput,omitempty"`
+		RawInput     json.RawMessage    `json:"rawInput,omitempty"`
+		RawInputAlt  json.RawMessage    `json:"raw_input,omitempty"`
+		ToolCall     *PreToolUseToolRef `json:"toolCall,omitempty"`
 	} `json:"params,omitempty"`
 }
 
@@ -204,6 +226,42 @@ func (r PreToolUseRequest) effectiveToolName() string {
 	return ""
 }
 
+func firstNonEmptyJSONObject(cands ...json.RawMessage) json.RawMessage {
+	var emptyObj json.RawMessage
+	for _, raw := range cands {
+		trimmed := bytes.TrimSpace(raw)
+		if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' || !json.Valid(trimmed) {
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+			continue
+		}
+		if len(obj) > 0 {
+			return trimmed
+		}
+		if len(emptyObj) == 0 {
+			emptyObj = trimmed
+		}
+	}
+	return emptyObj
+}
+
+func (r PreToolUseRequest) effectiveToolArgs() json.RawMessage {
+	var cands []json.RawMessage
+	if r.ToolCall != nil {
+		cands = append(cands, r.ToolCall.Args, r.ToolCall.Arguments, r.ToolCall.Input, r.ToolCall.RawInput, r.ToolCall.RawInputAlt)
+	}
+	if r.Params != nil {
+		if r.Params.ToolCall != nil {
+			cands = append(cands, r.Params.ToolCall.Args, r.Params.ToolCall.Arguments, r.Params.ToolCall.Input, r.Params.ToolCall.RawInput, r.Params.ToolCall.RawInputAlt)
+		}
+		cands = append(cands, r.Params.Args, r.Params.Arguments, r.Params.Input, r.Params.ToolInput, r.Params.ToolInputAlt, r.Params.RawInput, r.Params.RawInputAlt)
+	}
+	cands = append(cands, r.Args, r.Arguments, r.Input, r.ToolInput, r.ToolInputAlt, r.RawInput, r.RawInputAlt)
+	return firstNonEmptyJSONObject(cands...)
+}
+
 // PreToolUsePolicy holds the effective per-session flags used to evaluate PreToolUse decisions.
 type PreToolUsePolicy struct {
 	Session              policy.SessionContext
@@ -211,6 +269,7 @@ type PreToolUsePolicy struct {
 	DisableNativeTools   bool
 	AllowedToolNames     map[string]bool
 	AllowedToolPrefixes  []string
+	AllowedMCPServers    map[string]bool
 }
 
 // PreToolUseDecision is the JSON response emitted by pre-tool-use-hook.
@@ -219,10 +278,98 @@ type PreToolUseDecision struct {
 	Reason   string `json:"reason,omitempty"`
 }
 
-// EvaluatePreToolUseWithPolicy enforces a default-deny policy for native engine tools while
-// allowing built-in ace_* tools and explicitly allowlisted custom/plugin MCP tool names/prefixes.
-func EvaluatePreToolUseWithPolicy(toolName string, pol PreToolUsePolicy) PreToolUseDecision {
-	name := strings.ToLower(strings.TrimSpace(toolName))
+func isAllowedMCPServer(serverName string, pol PreToolUsePolicy) bool {
+	sn := strings.ToLower(strings.TrimSpace(serverName))
+	if sn == "" {
+		return false
+	}
+	if len(pol.AllowedMCPServers) > 0 {
+		return pol.AllowedMCPServers[sn]
+	}
+	return sn == strings.ToLower(DefaultMCPServerName)
+}
+
+func parsePreToolUseArgsMap(raw json.RawMessage) (map[string]json.RawMessage, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	var obj map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &obj); err != nil || obj == nil {
+		return nil, false
+	}
+	return obj, true
+}
+
+func extractPreToolUseStringArg(obj map[string]json.RawMessage, keys ...string) string {
+	for _, k := range keys {
+		raw, ok := obj[k]
+		if !ok {
+			continue
+		}
+		var s string
+		if err := json.Unmarshal(raw, &s); err == nil {
+			if trimmed := strings.TrimSpace(s); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+// EvaluatePreToolUseRequestWithPolicy enforces a default-deny policy for native engine tools,
+// unwraps call_mcp_tool/mcp_tool/use_mcp_tool against AllowedMCPServers and built-in ace_* allowlists,
+// gates MCP resource tools and mutating subagents in ask_plan/read_only modes, and permits safe
+// orchestration and read-only native tools when native tools are enabled.
+func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePolicy) PreToolUseDecision {
+	name := req.effectiveToolName()
+
+	// Case A: MCP wrapper tools (call_mcp_tool / mcp_tool / use_mcp_tool) must unwrap and validate server+tool.
+	switch name {
+	case "call_mcp_tool", "mcp_tool", "use_mcp_tool":
+		obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs())
+		if !ok {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "MCP wrapper tool requires valid JSON object arguments.",
+			}
+		}
+		serverName := strings.ToLower(extractPreToolUseStringArg(obj, "ServerName", "serverName", "server_name", "server"))
+		toolName := strings.ToLower(extractPreToolUseStringArg(obj, "ToolName", "toolName", "tool_name", "name"))
+		if serverName == "" || toolName == "" {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "MCP wrapper tool requires non-empty ServerName and ToolName.",
+			}
+		}
+		if !isAllowedMCPServer(serverName, pol) {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "MCP server not allowlisted",
+			}
+		}
+		if serverName == strings.ToLower(DefaultMCPServerName) {
+			if len(pol.AllowedToolNames) > 0 {
+				if pol.AllowedToolNames[toolName] {
+					return PreToolUseDecision{Decision: "allow"}
+				}
+				return PreToolUseDecision{
+					Decision: "deny",
+					Reason:   "MCP tool not allowlisted for built-in ace server.",
+				}
+			}
+			if strings.HasPrefix(toolName, "ace_") && len(toolName) > len("ace_") {
+				return PreToolUseDecision{Decision: "allow"}
+			}
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "MCP tool not allowlisted for built-in ace server.",
+			}
+		}
+		return PreToolUseDecision{Decision: "allow"}
+	}
+
+	// Case B: Direct MCP tool name matching AllowedToolNames / ace_* / AllowedToolPrefixes.
 	if len(pol.AllowedToolNames) > 0 {
 		if name != "" && pol.AllowedToolNames[name] {
 			return PreToolUseDecision{Decision: "allow"}
@@ -236,6 +383,8 @@ func EvaluatePreToolUseWithPolicy(toolName string, pol PreToolUsePolicy) PreTool
 			return PreToolUseDecision{Decision: "allow"}
 		}
 	}
+
+	// Case C: Native shell and native write tools are always denied.
 	if isNativeShellTool(name) {
 		if pol.NativeShellDenyFatal {
 			return PreToolUseDecision{
@@ -254,6 +403,67 @@ func EvaluatePreToolUseWithPolicy(toolName string, pol PreToolUsePolicy) PreTool
 			Reason:   "Use MCP ace_edit (native write tools bypass Policy Broker).",
 		}
 	}
+
+	// Case D: MCP resource inspection tools require an allowlisted ServerName.
+	if name == "list_resources" || name == "read_resource" {
+		if pol.DisableNativeTools {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "Native tools disabled; MCP resource tools denied.",
+			}
+		}
+		obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs())
+		if !ok {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "MCP resource tool requires valid JSON object arguments.",
+			}
+		}
+		serverName := extractPreToolUseStringArg(obj, "ServerName", "serverName", "server_name", "server")
+		if !isAllowedMCPServer(serverName, pol) {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "MCP server not allowlisted",
+			}
+		}
+		return PreToolUseDecision{Decision: "allow"}
+	}
+
+	// Case E: invoke_subagent blocks mutating types/workspaces in ask_plan or read_only mode.
+	if name == "invoke_subagent" {
+		if pol.DisableNativeTools {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "Native tools disabled; invoke_subagent denied.",
+			}
+		}
+		if pol.Session.Mode == "ask_plan" || pol.Session.EditStrategyMode == "read_only" {
+			if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
+				typeName := strings.ToLower(extractPreToolUseStringArg(obj, "TypeName", "typeName", "type_name"))
+				workspace := strings.ToLower(extractPreToolUseStringArg(obj, "Workspace", "workspace"))
+				if typeName == "image-generator" || workspace == "branch" || workspace == "share" {
+					return PreToolUseDecision{
+						Decision: "deny",
+						Reason:   "Mutating subagent type/workspace denied in read-only/ask_plan mode",
+					}
+				}
+			}
+		}
+		return PreToolUseDecision{Decision: "allow"}
+	}
+
+	// Case F: Safe orchestration native tools (explicitly excluding swarm, schedule, run_workflow).
+	if isSafeOrchestrationNativeTool(name) {
+		if pol.DisableNativeTools {
+			return PreToolUseDecision{
+				Decision: "deny",
+				Reason:   "Native tools disabled; orchestration tool denied.",
+			}
+		}
+		return PreToolUseDecision{Decision: "allow"}
+	}
+
+	// Case G: Safe read-only native tools.
 	if isSafeReadOnlyNativeTool(name) {
 		if pol.DisableNativeTools {
 			return PreToolUseDecision{
@@ -263,10 +473,17 @@ func EvaluatePreToolUseWithPolicy(toolName string, pol PreToolUsePolicy) PreTool
 		}
 		return PreToolUseDecision{Decision: "allow"}
 	}
+
 	return PreToolUseDecision{
 		Decision: "deny",
 		Reason:   "Native tool denied by default; use MCP ace_* tools.",
 	}
+}
+
+// EvaluatePreToolUseWithPolicy enforces a default-deny policy for native engine tools while
+// allowing built-in ace_* tools and explicitly allowlisted custom/plugin MCP tool names/prefixes.
+func EvaluatePreToolUseWithPolicy(toolName string, pol PreToolUsePolicy) PreToolUseDecision {
+	return EvaluatePreToolUseRequestWithPolicy(PreToolUseRequest{Tool: toolName}, pol)
 }
 
 // EvaluatePreToolUse enforces a default-deny policy for native engine tools.
@@ -298,6 +515,16 @@ func isNativeWriteTool(name string) bool {
 		"delete_file", "remove_file", "move_file", "rename_file",
 		"patch", "apply_patch", "multi_edit", "write", "edit",
 		"str_replace_editor", "str_replace_based_edit_tool", "notebook_edit":
+		return true
+	default:
+		return false
+	}
+}
+
+func isSafeOrchestrationNativeTool(name string) bool {
+	switch name {
+	case "define_subagent", "manage_subagents", "send_message",
+		"update_steps", "ask_question", "manage_task", "search_web":
 		return true
 	default:
 		return false
@@ -376,9 +603,83 @@ func NewPreToolUseIPCHandlerWithPolicy(mcpSrv *mcp.Server, lookup func(sessionID
 			}
 			return
 		}
-		decision := EvaluatePreToolUseWithPolicy(req.effectiveToolName(), pol)
+		decision := EvaluatePreToolUseRequestWithPolicy(req, pol)
 		w.Header().Set("Content-Type", "application/json")
 		if err := json.NewEncoder(w).Encode(decision); err != nil {
+			return
+		}
+	}
+}
+
+// NewSteerDrainedIPCHandler serves POST /internal/ipc/steer-drained with constant-time bearer auth.
+func NewSteerDrainedIPCHandler(mcpSrv *mcp.Server, mgr *WorkerManager) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+		if mcpSrv != nil {
+			if status := mcpSrv.Authenticate(sessionID, r.Header.Get("Authorization")); status != 0 {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(status)
+				if err := json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]string{
+						"code":    "unauthorized",
+						"message": "missing or invalid IPC session bearer token",
+					},
+				}); err != nil {
+					return
+				}
+				return
+			}
+		}
+		if sessionID == "" {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusForbidden)
+			if err := json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"code":    "forbidden",
+					"message": "unknown session",
+				},
+			}); err != nil {
+				return
+			}
+			return
+		}
+		if mgr != nil {
+			if _, err := mgr.getSession(sessionID); err != nil {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusForbidden)
+				if eerr := json.NewEncoder(w).Encode(map[string]any{
+					"error": map[string]string{
+						"code":    "forbidden",
+						"message": "unknown session",
+					},
+				}); eerr != nil {
+					return
+				}
+				return
+			}
+		}
+		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		var req struct {
+			Texts []string `json:"texts"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusBadRequest)
+			if eerr := json.NewEncoder(w).Encode(map[string]any{
+				"error": map[string]string{
+					"code":    "bad_request",
+					"message": "invalid steer-drained JSON: " + err.Error(),
+				},
+			}); eerr != nil {
+				return
+			}
+			return
+		}
+		if mgr != nil && len(req.Texts) > 0 {
+			mgr.RecordMidTurnSteer(sessionID, req.Texts...)
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(map[string]bool{"ok": true}); err != nil {
 			return
 		}
 	}
