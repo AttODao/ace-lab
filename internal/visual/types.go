@@ -140,12 +140,13 @@ type DOMViolation struct {
 
 // VLMInspectionResult captures Stage B3 VLM self-inspection metadata.
 type VLMInspectionResult struct {
-	Verdict         string   `json:"verdict"`
-	InspectedByRole string   `json:"inspected_by_role,omitempty"`
-	ImagesSent      int      `json:"images_sent"`
-	SelectedIndices []int    `json:"selected_indices,omitempty"`
-	Rounds          int      `json:"rounds,omitempty"`
-	Findings        []string `json:"findings"`
+	Verdict          string   `json:"verdict"`
+	InspectedByRole  string   `json:"inspected_by_role,omitempty"`
+	ImagesSent       int      `json:"images_sent"`
+	SelectedIndices  []int    `json:"selected_indices,omitempty"`
+	Rounds           int      `json:"rounds,omitempty"`
+	Findings         []string `json:"findings"`
+	ResolvedFindings []string `json:"resolved_findings,omitempty"`
 }
 
 // DOMMetrics is the typed dom-metrics.json schema evaluated in Stage B2.
