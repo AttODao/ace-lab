@@ -2,13 +2,16 @@ package flow
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/gate"
@@ -380,6 +383,218 @@ func (x *execNodeExecutor) Stop(ctx context.Context, runID string, nv NodeView) 
 		}
 	}
 	return errors.Join(errs...)
+}
+
+type selectNodeExecutor struct {
+	e       *FlowEngine
+	mu      sync.Mutex
+	cancels map[string]context.CancelFunc
+}
+
+var _ NodeExecutor = (*selectNodeExecutor)(nil)
+
+func (s *selectNodeExecutor) Kind() string { return NodeKindSelect }
+
+func (s *selectNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) NodeOutcome {
+	e := s.e
+	spec := nctx.Spec
+	runID := nctx.RunID
+
+	execCtx, cancel := context.WithCancel(ctx)
+	key := nodeMetaKey(runID, spec.ID)
+	s.mu.Lock()
+	if s.cancels == nil {
+		s.cancels = make(map[string]context.CancelFunc)
+	}
+	s.cancels[key] = cancel
+	s.mu.Unlock()
+	defer func() {
+		cancel()
+		s.mu.Lock()
+		delete(s.cancels, key)
+		s.mu.Unlock()
+	}()
+
+	rv, err := e.GetRun(execCtx, runID)
+	if err != nil {
+		if execCtx.Err() != nil {
+			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: execCtx.Err()}
+		}
+		return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+	}
+
+	byID := make(map[string]NodeView, len(rv.Nodes))
+	for _, nv := range rv.Nodes {
+		byID[nv.ID] = nv
+	}
+	var upstreams []NodeView
+	seen := make(map[string]bool)
+	for _, edge := range rv.Edges {
+		if edge.To != spec.ID || seen[edge.From] {
+			continue
+		}
+		seen[edge.From] = true
+		if nv, ok := byID[edge.From]; ok {
+			upstreams = append(upstreams, nv)
+		}
+	}
+	if len(upstreams) < 2 {
+		err := fmt.Errorf("%w: select node %s requires at least 2 upstream dependencies, got %d", ErrInvalidNodeSpec, spec.ID, len(upstreams))
+		return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+	}
+
+	var passing []NodeView
+	passingByID := make(map[string]NodeView, len(upstreams))
+	for _, nv := range upstreams {
+		if nv.Status == "done" {
+			passing = append(passing, nv)
+			passingByID[nv.ID] = nv
+		}
+	}
+	if len(passing) == 0 {
+		err := fmt.Errorf("%w: select node %s has 0 passing upstream candidates", ErrNoPassingCandidates, spec.ID)
+		return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+	}
+
+	if len(passing) == 1 {
+		winner := passing[0]
+		if winner.WorktreePath != "" && nctx.RecordWorktree != nil {
+			if werr := nctx.RecordWorktree(execCtx, winner.WorktreePath); werr != nil {
+				return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+			}
+		}
+		selRes := gate.SelectionResult{
+			ChosenID:    winner.ID,
+			ChosenLabel: "A",
+			LabelMap:    map[string]string{"A": winner.ID},
+			Why:         "single passing candidate selected with 0 tokens",
+			ZeroToken:   true,
+		}
+		if perr := e.persistSelectionResult(runID, spec.ID, selRes); perr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: perr.Error(), Err: perr}
+		}
+		return NodeOutcome{Status: "done"}
+	}
+
+	if e.quotaRemainingFn != nil {
+		remaining, qerr := e.quotaRemainingFn(execCtx)
+		if qerr != nil {
+			if execCtx.Err() != nil {
+				return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: execCtx.Err()}
+			}
+			err := fmt.Errorf("%w: %w", ErrSelectQuotaBelowThreshold, qerr)
+			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+		}
+		if math.IsNaN(remaining) || remaining < DefaultSelectMinQuotaRatio {
+			err := fmt.Errorf("%w: remaining=%.3f min=%.2f", ErrSelectQuotaBelowThreshold, remaining, DefaultSelectMinQuotaRatio)
+			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+		}
+	}
+	if e.selector == nil {
+		err := fmt.Errorf("%w: select node %s requires a configured selector", ErrSelectorNotConfigured, spec.ID)
+		return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+	}
+
+	candidates := make([]gate.SelectionCandidate, 0, len(passing))
+	for _, nv := range passing {
+		candidates = append(candidates, gate.SelectionCandidate{
+			ID:              nv.ID,
+			DiffSummary:     captureCandidateDiffSummary(execCtx, nv.WorktreePath),
+			GateSummary:     nv.Title + " (" + nv.Status + ")",
+			ArtifactExcerpt: nv.PromptSpec,
+		})
+	}
+	prompt := spec.PromptSpec
+	if strings.TrimSpace(prompt) == "" {
+		prompt = spec.Title
+	}
+	selRes, serr := e.selector.Select(execCtx, gate.SelectionRequest{
+		TaskKey:    flowExecSessionID(runID, spec.ID),
+		Prompt:     prompt,
+		Candidates: candidates,
+	})
+	if serr != nil {
+		if execCtx.Err() != nil {
+			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: execCtx.Err()}
+		}
+		return NodeOutcome{Status: "failed", ErrSummary: serr.Error(), Err: serr}
+	}
+	if execCtx.Err() != nil {
+		return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: execCtx.Err()}
+	}
+
+	winner, ok := passingByID[selRes.ChosenID]
+	if !ok {
+		err := fmt.Errorf("%w: selector returned %q outside passing candidate set", gate.ErrInvalidSelectionChoice, selRes.ChosenID)
+		return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+	}
+	if winner.WorktreePath != "" && nctx.RecordWorktree != nil {
+		if werr := nctx.RecordWorktree(execCtx, winner.WorktreePath); werr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+		}
+	}
+	if perr := e.persistSelectionResult(runID, spec.ID, selRes); perr != nil {
+		return NodeOutcome{Status: "failed", ErrSummary: perr.Error(), Err: perr}
+	}
+	return NodeOutcome{Status: "done"}
+}
+
+func (s *selectNodeExecutor) Steer(_ context.Context, _ string, nv NodeView, _ string) (acp.DeliveryResult, error) {
+	return acp.DeliveryResult{}, fmt.Errorf("%w: node=%s kind=%s status=%s", ErrNodeNotSteerable, nv.ID, nv.Kind, nv.Status)
+}
+
+func (s *selectNodeExecutor) Stop(_ context.Context, runID string, nv NodeView) error {
+	s.mu.Lock()
+	cancel := s.cancels[nodeMetaKey(runID, nv.ID)]
+	s.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+
+	s.e.mu.Lock()
+	ar := s.e.activeRuns[runID]
+	s.e.mu.Unlock()
+	if ar != nil {
+		ar.mu.Lock()
+		nodeCancel := ar.nodeCancels[nv.ID]
+		ar.mu.Unlock()
+		if nodeCancel != nil {
+			nodeCancel()
+		}
+	}
+	return nil
+}
+
+func captureCandidateDiffSummary(ctx context.Context, wtPath string) string {
+	wt := strings.TrimSpace(wtPath)
+	if wt == "" {
+		return ""
+	}
+	cmd := exec.CommandContext(ctx, "git", "-C", wt, "diff", "--stat", "HEAD~1..HEAD")
+	if out, err := cmd.Output(); err == nil {
+		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
+			return trimmed
+		}
+	}
+	fallback := exec.CommandContext(ctx, "git", "-C", wt, "status", "--short")
+	if out, err := fallback.Output(); err == nil {
+		return strings.TrimSpace(string(out))
+	}
+	return ""
+}
+
+func (e *FlowEngine) persistSelectionResult(runID, nodeID string, res gate.SelectionResult) error {
+	raw, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Errorf("flow: marshal selection result for %s: %w", nodeID, err)
+	}
+	if _, err := e.store.Writer().ExecContext(context.Background(),
+		`UPDATE flow_nodes SET review_verdict_json = ?, updated_at = ? WHERE id = ? AND run_id = ?;`,
+		string(raw), e.clock.Now().Unix(), nodeID, runID,
+	); err != nil {
+		return fmt.Errorf("flow: persist review_verdict_json for %s: %w", nodeID, err)
+	}
+	return nil
 }
 
 func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, runID string, spec NodeSpec) string {

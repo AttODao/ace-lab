@@ -16,12 +16,15 @@ const (
 	AutoDismissAfterSec int64 = 86400
 	// FlowNodeRetentionSec is the exact 7-day TTL (604800s) for auto-deleting inactive flow nodes.
 	FlowNodeRetentionSec int64 = 7 * 86400
+	// DefaultSelectMinQuotaRatio is the minimum remaining quota ratio required before invoking a multi-candidate selector.
+	DefaultSelectMinQuotaRatio = 0.30
 )
 
 // Flow node kinds and resolution states.
 const (
-	NodeKindAgent = "agent"
-	NodeKindExec  = "exec"
+	NodeKindAgent  = "agent"
+	NodeKindExec   = "exec"
+	NodeKindSelect = "select"
 
 	ResolutionUnresolved    = "unresolved"
 	ResolutionSuperseded    = "superseded"
@@ -31,19 +34,22 @@ const (
 
 // Sentinel errors returned by FlowEngine.
 var (
-	ErrFlowCycleDetected     = errors.New("flow: cycle detected in DAG")
-	ErrFlowRunNotFound       = errors.New("flow: run not found")
-	ErrFlowNodeNotFound      = errors.New("flow: node not found")
-	ErrInvalidNodeSpec       = errors.New("flow: invalid node specification")
-	ErrNodeNotSteerable      = errors.New("flow: node is not a running agent node")
-	ErrFlowRunAlreadyRunning = errors.New("flow: run already executing")
-	ErrInvalidNodeState      = errors.New("flow: invalid node state transition")
+	ErrFlowCycleDetected         = errors.New("flow: cycle detected in DAG")
+	ErrFlowRunNotFound           = errors.New("flow: run not found")
+	ErrFlowNodeNotFound          = errors.New("flow: node not found")
+	ErrInvalidNodeSpec           = errors.New("flow: invalid node specification")
+	ErrNodeNotSteerable          = errors.New("flow: node is not a running agent node")
+	ErrFlowRunAlreadyRunning     = errors.New("flow: run already executing")
+	ErrInvalidNodeState          = errors.New("flow: invalid node state transition")
+	ErrNoPassingCandidates       = errors.New("flow: no passing candidates for selection")
+	ErrSelectQuotaBelowThreshold = errors.New("flow: remaining quota below select threshold")
+	ErrSelectorNotConfigured     = errors.New("flow: selector not configured")
 )
 
 // NodeSpec declares one node in a Flow DAG submission.
 type NodeSpec struct {
 	ID           string
-	Kind         string // "agent" | "exec" | custom registered NodeExecutor kind
+	Kind         string // "agent" | "exec" | "select" | custom registered NodeExecutor kind
 	ProjectID    string
 	RepoPath     string
 	LockClass    string // "light" | "heavy" | "device:<name>"
@@ -129,12 +135,13 @@ func validateSafeToken(field, val string) error {
 }
 
 // ComputeTopologicalWaves validates the graph using Kahn's algorithm for the built-in
-// "agent" and "exec" node kinds, rejecting cycles with ErrFlowCycleDetected and assigning
-// 1-based wave_index.
+// "agent", "exec", and "select" node kinds, rejecting cycles with ErrFlowCycleDetected and
+// assigning 1-based wave_index.
 func ComputeTopologicalWaves(nodes []NodeSpec, extraEdges []EdgeSpec) (waves map[string]int, totalWaves int, order []string, normalizedEdges []EdgeSpec, err error) {
 	return ComputeTopologicalWavesWithKinds(nodes, extraEdges, map[string]bool{
-		NodeKindAgent: true,
-		NodeKindExec:  true,
+		NodeKindAgent:  true,
+		NodeKindExec:   true,
+		NodeKindSelect: true,
 	})
 }
 
