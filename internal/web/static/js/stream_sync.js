@@ -157,6 +157,7 @@
       lastUpdateSeq: updateSeq || 0,
       hydratedBase,
       pendingDeltas: [],
+      pendingDeltasOverflowed: false,
       thinking: {
         text: '',
         startedAtMs: 0,
@@ -433,6 +434,7 @@
       }
       if (kind === 'turn_start' || turnSeq > stoppedSeq) {
         delete state.stoppedTurnSeqs[sid];
+        if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sid];
       }
     }
 
@@ -498,6 +500,11 @@
       if (!Array.isArray(live.pendingDeltas)) live.pendingDeltas = [];
       if (live.pendingDeltas.length < MAX_PENDING_DELTAS) {
         live.pendingDeltas.push(frame);
+        if (live.pendingDeltas.length >= MAX_PENDING_DELTAS) {
+          live.pendingDeltasOverflowed = true;
+        }
+      } else {
+        live.pendingDeltasOverflowed = true;
       }
     }
 
@@ -526,6 +533,22 @@
     const existing = state.liveTurns[sessionID] || null;
     const snapTurnSeq = Number(snap.turn_seq || 0);
     const snapSeq = Number(snap.update_seq || 0);
+    const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(sessionID));
+    const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sessionID]) || 0);
+    if (isStopping || (stoppedSeq > 0 && snapTurnSeq > 0 && snapTurnSeq <= stoppedSeq)) {
+      if (existing && stoppedSeq > 0 && Number(existing.turnSeq || 0) <= stoppedSeq) {
+        delete state.liveTurns[sessionID];
+        if (sessionID === state.currentSessionId) {
+          if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
+          if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+        }
+      }
+      return;
+    }
+    if (stoppedSeq > 0 && snapTurnSeq > stoppedSeq && state.stoppedTurnSeqs) {
+      delete state.stoppedTurnSeqs[sessionID];
+      if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sessionID];
+    }
     const sameTurn = Boolean(existing && existing.turnSeq === snapTurnSeq);
     if (sameTurn && existing.hydratedBase && existing.lastUpdateSeq >= snapSeq) {
       return;
@@ -628,6 +651,7 @@
       lastUpdateSeq: snapSeq,
       hydratedBase: true,
       pendingDeltas: [],
+      pendingDeltasOverflowed: false,
       thinking: {
         text: thoughtText,
         startedAtMs: thoughtText ? startedAtMs : 0,
@@ -652,6 +676,11 @@
         applyStreamDeltaToLive(live, sessionID, parsed.kind, parsed.delta, bFrame, parsed.updateSeq);
       }
     }
+    if (sameTurn && existing && existing.pendingDeltasOverflowed) {
+      if (sessionID === state.currentSessionId && !state.draft && typeof AceLab.syncCurrentSessionState === 'function') {
+        AceLab.syncCurrentSessionState(sessionID, 'state_delta').catch(() => {});
+      }
+    }
   }
 
   function reconcileOptimisticUserEvent(sessionID, summary, payloadStr) {
@@ -668,13 +697,27 @@
       }
       return;
     }
+    if (!sessionID) return;
     const trimmed = String(summary || '').trim();
-    const idx = state.optimisticMessages.findIndex((m) =>
-      m &&
-      (m.sessionId === sessionID || m.sessionId === '__draft__') &&
-      m.status !== 'failed' &&
-      String(m.text || '').trim() === trimmed
-    );
+    const isQueuedEvent = Boolean(parsed && parsed.queue_id);
+    let idx = -1;
+    if (isQueuedEvent) {
+      idx = state.optimisticMessages.findIndex((m) =>
+        m &&
+        m.sessionId === sessionID &&
+        m.delivery === 'queue' &&
+        m.status !== 'failed' &&
+        String(m.text || '').trim() === trimmed
+      );
+    }
+    if (idx < 0) {
+      idx = state.optimisticMessages.findIndex((m) =>
+        m &&
+        m.sessionId === sessionID &&
+        m.status !== 'failed' &&
+        String(m.text || '').trim() === trimmed
+      );
+    }
     if (idx >= 0) {
       state.optimisticMessages.splice(idx, 1);
     }
@@ -757,6 +800,7 @@
       title = 'ace-lab · Error';
       body = sumText || 'A session encountered an error.';
     } else if (kind === 'state_delta') {
+      if (sumLower.includes('cleared') || sumLower.includes('unlocked')) return;
       if (!sumLower.includes('3-strike') && !sumLower.includes('locked')) return;
       title = 'ace-lab · Session locked';
       body = sumText || 'Editing is locked after consecutive gate failures.';
@@ -954,6 +998,7 @@
   async function runLoadBootstrapOnce(preserveSelection) {
     const isInitial = !state.hydrated;
     const afterSeq = isInitial ? 0 : state.lastSeq;
+    const stopEpochAtStart = Number(state.stopEpoch || 0);
     const prevFlowsSig = state.activeFlowsSig || '';
     const data = await apiFetch(`/api/v1/bootstrap?after_seq=${encodeURIComponent(String(afterSeq))}`);
     state.projects = Array.isArray(data.projects) ? data.projects : [];
@@ -1028,13 +1073,37 @@
     let clearedCurrentLive = false;
     for (const s of all) {
       if (!s || !s.id) continue;
+      const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[s.id]) || 0);
+      const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(s.id));
+      if (s.attention_state === 'running' && !isStopping && stoppedSeq > 0) {
+        const recEpoch = Number((state.stoppedTurnEpoch && state.stoppedTurnEpoch[s.id]) || 0);
+        if (Number(s.turn_count || 0) > stoppedSeq || (recEpoch > 0 && stopEpochAtStart >= recEpoch)) {
+          delete state.stoppedTurnSeqs[s.id];
+          if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[s.id];
+        } else {
+          s.attention_state = 'idle';
+        }
+      }
       if (s.attention_state !== 'running') {
         const live = state.liveTurns[s.id];
         if (!live) continue;
         if (hasInFlightOptimisticLiveTurn(live) && s.attention_state !== 'waiting_exec') {
           continue;
         }
-        if (live.turnSeq > 0 && typeof s.turn_count === 'number' && live.turnSeq > s.turn_count) {
+        const hasConfirmedProgress = Number(live.lastUpdateSeq || 0) > 0 || (
+          !live._optimisticClientId &&
+          state.currentSession &&
+          state.currentSession.id === s.id &&
+          state.currentSession.attention_state === 'running' &&
+          Number(state.currentSession.turn_count || 0) >= live.turnSeq
+        );
+        if (
+          s.attention_state !== 'waiting_exec' &&
+          hasConfirmedProgress &&
+          live.turnSeq > 0 &&
+          typeof s.turn_count === 'number' &&
+          live.turnSeq > s.turn_count
+        ) {
           continue;
         }
         delete state.liveTurns[s.id];

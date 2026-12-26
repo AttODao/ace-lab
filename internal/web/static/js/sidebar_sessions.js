@@ -513,6 +513,10 @@
     state.loadingOlderEvents = false;
 
     const seq = ++state.sessionLoadSeq;
+    if (switching) {
+      renderSidebar();
+      AceLab.renderChatView();
+    }
     const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=0`);
     if (seq !== state.sessionLoadSeq || state.draft || state.currentSessionId !== sid) return;
 
@@ -624,7 +628,16 @@
     const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=${encodeURIComponent(String(latestLocalSeq))}`);
     if (!data || loadSeq !== state.sessionLoadSeq || state.currentSessionId !== sid || state.draft) return;
 
-    if (data.session) state.currentSession = data.session;
+    if (data.session) {
+      const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid]) || 0);
+      if (
+        (state.stoppingSessions && state.stoppingSessions.has(sid)) ||
+        (data.session.attention_state === 'running' && stoppedSeq > 0 && Number(data.session.turn_count || 0) <= stoppedSeq)
+      ) {
+        data.session.attention_state = 'idle';
+      }
+      state.currentSession = data.session;
+    }
     if (Array.isArray(data.checkpoints)) state.checkpoints = data.checkpoints;
     if (Array.isArray(data.prompt_queue)) state.promptQueue = data.prompt_queue;
     if (data.handoff_card !== undefined) state.handoffCard = data.handoff_card || null;
@@ -870,6 +883,10 @@
     return true;
   }
 
+  function isUnconfirmedOptimisticLiveTurn(live) {
+    return Boolean(live && live._optimisticClientId && Number(live.lastUpdateSeq || 0) === 0);
+  }
+
   function clearSessionRunningState(sid) {
     const clearOne = (s) => {
       if (s && s.id === sid && (s.attention_state === 'running' || s.attention_state === 'waiting_exec')) {
@@ -907,6 +924,21 @@
 
     if (!sid || state.stoppingSessions.has(sid)) return;
     state.stoppingSessions.add(sid);
+    if (!state.sendStopGen || typeof state.sendStopGen !== 'object') {
+      state.sendStopGen = {};
+    }
+    state.sendStopGen[sid] = Number(state.sendStopGen[sid] || 0) + 1;
+    if (state.inFlightSendControllers && state.inFlightSendControllers[sid] instanceof Set) {
+      const controllers = Array.from(state.inFlightSendControllers[sid]);
+      state.inFlightSendControllers[sid].clear();
+      for (const ctrl of controllers) {
+        try {
+          if (ctrl && typeof ctrl.abort === 'function') ctrl.abort();
+        } catch (abortErr) {
+          // Ignore controller abort errors.
+        }
+      }
+    }
     const liveBefore = state.liveTurns ? state.liveTurns[sid] : null;
     const sessBefore = findSessionByID(sid);
     const maxEvTurn = (state.currentSessionId === sid && Array.isArray(state.events))
@@ -915,8 +947,11 @@
           return ts > mx ? ts : mx;
         }, 0)
       : 0;
+    const liveBeforeTurnSeq = (liveBefore && !isUnconfirmedOptimisticLiveTurn(liveBefore))
+      ? Number(liveBefore.turnSeq || 0)
+      : 0;
     const curTurnSeq = Math.max(
-      Number((liveBefore && liveBefore.turnSeq) || 0),
+      liveBeforeTurnSeq,
       Number((sessBefore && sessBefore.turn_count) || 0),
       maxEvTurn
     );
@@ -926,12 +961,20 @@
     try {
       await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/stop`, { method: 'POST', json: {} });
       const liveAfter = state.liveTurns ? state.liveTurns[sid] : null;
-      const stoppedSeq = Math.max(curTurnSeq, Number((liveAfter && liveAfter.turnSeq) || 0));
+      const liveAfterTurnSeq = (liveAfter && !isUnconfirmedOptimisticLiveTurn(liveAfter))
+        ? Number(liveAfter.turnSeq || 0)
+        : 0;
+      const stoppedSeq = Math.max(curTurnSeq, liveAfterTurnSeq);
       if (stoppedSeq > 0) {
         if (!state.stoppedTurnSeqs || typeof state.stoppedTurnSeqs !== 'object') {
           state.stoppedTurnSeqs = {};
         }
         state.stoppedTurnSeqs[sid] = Math.max(Number(state.stoppedTurnSeqs[sid] || 0), stoppedSeq);
+        state.stopEpoch = Number(state.stopEpoch || 0) + 1;
+        if (!state.stoppedTurnEpoch || typeof state.stoppedTurnEpoch !== 'object') {
+          state.stoppedTurnEpoch = {};
+        }
+        state.stoppedTurnEpoch[sid] = state.stopEpoch;
       }
       delete state.liveTurns[sid];
       clearSessionRunningState(sid);
@@ -958,6 +1001,7 @@
 
   async function handleStopAll() {
     const btn = el('stop-all-btn');
+    const addedStoppingSids = [];
     try {
       if (!state.stopAllToken) {
         const armed = await apiFetch('/api/v1/workers/stop-all', { method: 'POST', json: { arm: true } });
@@ -965,8 +1009,44 @@
         if (btn) btn.textContent = `Confirm Stop All (${armed.active_workers})`;
         return;
       }
-      const res = await apiFetch('/api/v1/workers/stop-all', { method: 'POST', json: { confirm_token: state.stopAllToken } });
+      const stoppingTargets = [];
+      const stoppingSeen = new Set();
+      const collectStopping = (s) => {
+        if (!s || !s.id || stoppingSeen.has(s.id)) return;
+        if (s.attention_state === 'running' || s.attention_state === 'waiting_exec') {
+          stoppingSeen.add(s.id);
+          stoppingTargets.push(s);
+        }
+      };
+      for (const s of AceLab.allSessionsFlat()) {
+        collectStopping(s);
+      }
+      collectStopping(state.currentSession);
+      if (!(state.stoppingSessions instanceof Set)) {
+        state.stoppingSessions = new Set();
+      }
+      for (const s of stoppingTargets) {
+        if (!state.stoppingSessions.has(s.id)) {
+          state.stoppingSessions.add(s.id);
+          addedStoppingSids.push(s.id);
+        }
+      }
+      if (addedStoppingSids.length > 0 && typeof AceLab.renderComposerActions === 'function') {
+        AceLab.renderComposerActions();
+      }
+      let res;
+      try {
+        res = await apiFetch('/api/v1/workers/stop-all', { method: 'POST', json: { confirm_token: state.stopAllToken } });
+      } finally {
+        for (const sid of addedStoppingSids) {
+          state.stoppingSessions.delete(sid);
+        }
+      }
       state.stopAllToken = null;
+      state.stopEpoch = Number(state.stopEpoch || 0) + 1;
+      if (!state.stoppedTurnEpoch || typeof state.stoppedTurnEpoch !== 'object') {
+        state.stoppedTurnEpoch = {};
+      }
       const inFlightSids = new Set();
       if (state.liveTurns && typeof state.liveTurns === 'object') {
         for (const k of Object.keys(state.liveTurns)) {
@@ -975,14 +1055,26 @@
             inFlightSids.add(k);
             continue;
           }
-          const tSeq = Number((live && live.turnSeq) || 0);
+          const tSeq = !isUnconfirmedOptimisticLiveTurn(live) ? Number((live && live.turnSeq) || 0) : 0;
           if (tSeq > 0) {
             if (!state.stoppedTurnSeqs || typeof state.stoppedTurnSeqs !== 'object') {
               state.stoppedTurnSeqs = {};
             }
             state.stoppedTurnSeqs[k] = Math.max(Number(state.stoppedTurnSeqs[k] || 0), tSeq);
+            state.stoppedTurnEpoch[k] = state.stopEpoch;
           }
           delete state.liveTurns[k];
+        }
+      }
+      for (const s of stoppingTargets) {
+        if (!s || !s.id || inFlightSids.has(s.id)) continue;
+        const tSeq = Number(s.turn_count || 0);
+        if (tSeq > 0) {
+          if (!state.stoppedTurnSeqs || typeof state.stoppedTurnSeqs !== 'object') {
+            state.stoppedTurnSeqs = {};
+          }
+          state.stoppedTurnSeqs[s.id] = Math.max(Number(state.stoppedTurnSeqs[s.id] || 0), tSeq);
+          state.stoppedTurnEpoch[s.id] = state.stopEpoch;
         }
       }
       for (const s of AceLab.allSessionsFlat()) {
@@ -1006,6 +1098,9 @@
       }
     } catch (err) {
       state.stopAllToken = null;
+      if (addedStoppingSids.length > 0 && typeof AceLab.renderComposerActions === 'function') {
+        AceLab.renderComposerActions();
+      }
       showToast(err.message, true);
     }
   }
@@ -1089,6 +1184,15 @@
         AceLab.closeModal();
         showToast(`Rewind (${mode}) completed`);
         const nextID = res && res.successor_session_id ? res.successor_session_id : state.currentSessionId;
+        if (mode === 'both' && state.stoppedTurnSeqs && Object.prototype.hasOwnProperty.call(state.stoppedTurnSeqs, nextID)) {
+          const clamped = Math.min(Number(state.stoppedTurnSeqs[nextID] || 0), Math.max(0, turn - 1));
+          if (clamped <= 0) {
+            delete state.stoppedTurnSeqs[nextID];
+            if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[nextID];
+          } else {
+            state.stoppedTurnSeqs[nextID] = clamped;
+          }
+        }
         if (res && res.user_prompt_raw && mode === 'both') {
           AceLab.setSessionComposerInput(nextID, { text: res.user_prompt_raw, attachments: [] });
           if (nextID === state.currentSessionId) {
