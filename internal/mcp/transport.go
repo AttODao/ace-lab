@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 )
 
 // RPCRequest is a JSON-RPC 2.0 request accepted by the built-in "ace" MCP server.
@@ -165,8 +166,12 @@ func writeJSONLine(w io.Writer, v any) error {
 	return nil
 }
 
+const maxProxyConcurrency = 16
+
 // ProxyStdioToUnixIPC bridges newline-delimited MCP stdio frames to POST /internal/ipc/mcp
-// over the Unix domain socket at sockPath, suppressing output for HTTP 204 notification responses.
+// over the Unix domain socket at sockPath, dispatching requests concurrently (bounded) so slow
+// calls do not head-of-line block other frames, suppressing output for HTTP 204 notifications,
+// and returning JSON-RPC 2.0 error frames (-32000) instead of terminating on HTTP >= 400 responses.
 func ProxyStdioToUnixIPC(ctx context.Context, sockPath, sessionID, bearerToken string, r io.Reader, w io.Writer) error {
 	if strings.TrimSpace(sockPath) == "" || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(bearerToken) == "" {
 		return errors.New("mcp: sockPath, sessionID, and bearerToken are required")
@@ -183,49 +188,138 @@ func ProxyStdioToUnixIPC(ctx context.Context, sockPath, sessionID, bearerToken s
 	}
 	defer client.CloseIdleConnections()
 
+	proxyCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	var writeMu sync.Mutex
+	var errMu sync.Mutex
+	var firstErr error
+	recordErr := func(err error) {
+		if err == nil {
+			return
+		}
+		errMu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		errMu.Unlock()
+	}
+	getErr := func() error {
+		errMu.Lock()
+		defer errMu.Unlock()
+		return firstErr
+	}
+	writeFrame := func(raw []byte) error {
+		trimmed := bytes.TrimRight(raw, "\r\n")
+		out := make([]byte, len(trimmed)+1)
+		copy(out, trimmed)
+		out[len(trimmed)] = '\n'
+		writeMu.Lock()
+		_, werr := w.Write(out)
+		writeMu.Unlock()
+		if werr != nil {
+			return fmt.Errorf("mcp: write proxied response: %w", werr)
+		}
+		return nil
+	}
+	writeRPCError := func(payload []byte, code int, msg string) error {
+		var env struct {
+			ID json.RawMessage `json:"id"`
+		}
+		if jerr := json.Unmarshal(payload, &env); jerr != nil {
+			return nil
+		}
+		if len(bytes.TrimSpace(env.ID)) == 0 {
+			return nil
+		}
+		frame, merr := json.Marshal(RPCResponse{
+			JSONRPC: "2.0",
+			ID:      env.ID,
+			Error:   &RPCError{Code: code, Message: msg},
+		})
+		if merr != nil {
+			return fmt.Errorf("mcp: marshal proxy error response: %w", merr)
+		}
+		return writeFrame(frame)
+	}
+
+	sem := make(chan struct{}, maxProxyConcurrency)
+	var wg sync.WaitGroup
+
 	br := bufio.NewReader(r)
 	for {
 		line, err := br.ReadBytes('\n')
 		payload := bytes.TrimSpace(line)
 		if len(payload) > 0 {
-			req, rerr := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix/internal/ipc/mcp", bytes.NewReader(payload))
-			if rerr != nil {
-				return fmt.Errorf("mcp: build ipc request: %w", rerr)
-			}
-			req.Header.Set("Content-Type", "application/json")
-			req.Header.Set("Authorization", "Bearer "+bearerToken)
-			req.Header.Set("X-Ace-Session-ID", sessionID)
-
-			resp, derr := client.Do(req)
-			if derr != nil {
-				return fmt.Errorf("mcp: ipc request failed: %w", derr)
-			}
-			body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
-			closeErr := resp.Body.Close()
-			if readErr != nil {
-				return errors.Join(fmt.Errorf("mcp: read ipc response: %w", readErr), closeErr)
-			}
-			if closeErr != nil {
-				return fmt.Errorf("mcp: close ipc response: %w", closeErr)
-			}
-			if resp.StatusCode == http.StatusNoContent {
-				// JSON-RPC notification acknowledged with no response frame.
-			} else if resp.StatusCode >= 400 {
-				return fmt.Errorf("mcp: ipc HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
-			} else {
-				trimmed := bytes.TrimRight(body, "\r\n")
-				out := make([]byte, len(trimmed)+1)
-				copy(out, trimmed)
-				out[len(trimmed)] = '\n'
-				if _, werr := w.Write(out); werr != nil {
-					return fmt.Errorf("mcp: write proxied response: %w", werr)
+			select {
+			case sem <- struct{}{}:
+			case <-proxyCtx.Done():
+				wg.Wait()
+				if ferr := getErr(); ferr != nil {
+					return ferr
 				}
+				return proxyCtx.Err()
 			}
+			frameCopy := append([]byte(nil), payload...)
+			wg.Add(1)
+			go func(reqPayload []byte) {
+				defer wg.Done()
+				defer func() { <-sem }()
+
+				req, rerr := http.NewRequestWithContext(proxyCtx, http.MethodPost, "http://unix/internal/ipc/mcp", bytes.NewReader(reqPayload))
+				if rerr != nil {
+					recordErr(fmt.Errorf("mcp: build ipc request: %w", rerr))
+					return
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Authorization", "Bearer "+bearerToken)
+				req.Header.Set("X-Ace-Session-ID", sessionID)
+
+				resp, derr := client.Do(req)
+				if derr != nil {
+					if proxyCtx.Err() != nil {
+						return
+					}
+					recordErr(fmt.Errorf("mcp: ipc request failed: %w", derr))
+					return
+				}
+				body, readErr := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+				closeErr := resp.Body.Close()
+				if readErr != nil {
+					recordErr(errors.Join(fmt.Errorf("mcp: read ipc response: %w", readErr), closeErr))
+					return
+				}
+				if closeErr != nil {
+					recordErr(fmt.Errorf("mcp: close ipc response: %w", closeErr))
+					return
+				}
+				if resp.StatusCode == http.StatusNoContent {
+					// JSON-RPC notification acknowledged with no response frame.
+					return
+				}
+				if resp.StatusCode >= 400 {
+					msg := fmt.Sprintf("ipc HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+					if werr := writeRPCError(reqPayload, -32000, msg); werr != nil {
+						recordErr(werr)
+					}
+					return
+				}
+				if werr := writeFrame(body); werr != nil {
+					recordErr(werr)
+				}
+			}(frameCopy)
 		}
 		if errors.Is(err, io.EOF) {
-			return nil
+			wg.Wait()
+			return getErr()
 		}
 		if err != nil {
+			cancel()
+			wg.Wait()
+			if ferr := getErr(); ferr != nil {
+				return ferr
+			}
 			return fmt.Errorf("mcp: read stdio input: %w", err)
 		}
 	}

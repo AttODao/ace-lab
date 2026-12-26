@@ -353,26 +353,9 @@ type activityNotifier interface {
 	NotifyActivity()
 }
 
-// NotifySessionActivity resets the active worker's inactivity watchdog for sessionID.
+// NotifySessionActivity resets the active worker's inactivity watchdog and LRU timestamp for sessionID.
 func (m *WorkerManager) NotifySessionActivity(sessionID string) {
-	if m == nil || strings.TrimSpace(sessionID) == "" {
-		return
-	}
-	m.mu.Lock()
-	ms, ok := m.sessions[sessionID]
-	m.mu.Unlock()
-	if !ok {
-		return
-	}
-	ms.mu.Lock()
-	drv := ms.driver
-	ms.mu.Unlock()
-	if drv == nil {
-		return
-	}
-	if an, ok := drv.(activityNotifier); ok {
-		an.NotifyActivity()
-	}
+	m.TouchSession(sessionID)
 }
 
 func (m *WorkerManager) sessionActivityKeepaliveInterval(sessionID string) time.Duration {

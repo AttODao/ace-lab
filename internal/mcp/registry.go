@@ -283,6 +283,36 @@ func builtinToolSpecs() []ToolSpec {
 }
 
 func (s *Server) callTool(ctx context.Context, state *SessionState, name string, rawArgs json.RawMessage) CallToolResult {
+	state.mu.Lock()
+	sessionID := state.Policy.SessionID
+	state.mu.Unlock()
+
+	if hook, interval := s.getActivityHook(); hook != nil && strings.TrimSpace(sessionID) != "" {
+		hook(sessionID)
+		ticker := s.clock.NewTicker(interval)
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		go func() {
+			defer close(doneCh)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-ctx.Done():
+					return
+				case <-ticker.C():
+					hook(sessionID)
+				}
+			}
+		}()
+		defer func() {
+			close(stopCh)
+			<-doneCh
+			hook(sessionID)
+		}()
+	}
+
 	var rawOutput string
 	var isErr bool
 

@@ -520,8 +520,11 @@ func (s *Server) handleGetSessionFileRaw(w http.ResponseWriter, r *http.Request)
 		// without same-origin cookies, API calls, or parent DOM access.
 		w.Header().Set("Content-Security-Policy", "sandbox allow-scripts; default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data: blob:; font-src data:; connect-src 'none'; form-action 'none'")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	} else if mode != "download" && (kind == "image" || kind == "pdf") {
+	} else if mode != "download" && kind == "image" {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
+		w.Header().Set("Content-Type", mimeType)
+	} else if mode != "download" && kind == "pdf" {
+		w.Header().Set("Content-Security-Policy", "default-src 'none'; object-src 'self'; frame-ancestors 'self'")
 		w.Header().Set("Content-Type", mimeType)
 	} else {
 		w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")

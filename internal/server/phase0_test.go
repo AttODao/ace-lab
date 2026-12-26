@@ -310,8 +310,15 @@ func TestPhase0ForgejoWebhookHardeningAndSafeReproExecution(t *testing.T) {
 		t.Fatalf("write repro.sh: %v", err)
 	}
 
+	whSecret := "phase0-forgejo-test-secret"
+	whSecretFile := filepath.Join(t.TempDir(), "forgejo.hmac")
+	if err := os.WriteFile(whSecretFile, []byte(whSecret+"\n"), 0o600); err != nil {
+		t.Fatalf("write forgejo.hmac: %v", err)
+	}
+
 	reproDone := make(chan struct{}, 1)
 	_, ts, _, store, _ := newPhase0TestServer(t, func(opts *Options) {
+		opts.Bundle.Daemon.ForgejoWebhookSecretFile = whSecretFile
 		opts.Bundle.Daemon.ForgejoReproCommand = []string{reproScript}
 		localExec := gate.NewLocalExecutor(opts.Bundle.Daemon.Execution,
 			gate.WithLocalClock(opts.Clock),
@@ -345,6 +352,7 @@ func TestPhase0ForgejoWebhookHardeningAndSafeReproExecution(t *testing.T) {
 			t.Fatalf("new webhook req: %v", err)
 		}
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Forgejo-Signature", notify.ComputeHMACSignature([]byte(whSecret), []byte(body)))
 		if event != "" {
 			req.Header.Set("X-Forgejo-Event", event)
 		}

@@ -153,19 +153,38 @@ func WithExtraTools(specs ...ToolSpec) Option {
 	}
 }
 
+// WithActivityHook registers a callback invoked on MCP tool call start, periodic heartbeat ticks
+// while a tool call executes, and completion, keeping ACP worker watchdogs alive.
+func WithActivityHook(fn func(sessionID string)) Option {
+	return func(s *Server) {
+		s.activityHook = fn
+	}
+}
+
+// WithActivityHeartbeatInterval overrides the periodic activity heartbeat interval during tool calls.
+func WithActivityHeartbeatInterval(d time.Duration) Option {
+	return func(s *Server) {
+		if d > 0 {
+			s.activityInterval = d
+		}
+	}
+}
+
 // Server implements the built-in "ace" MCP tool server and authenticated IPC endpoint.
 type Server struct {
-	db            *db.Store
-	blobs         *blobs.Store
-	policy        *policy.Broker
-	exec          ExecSubmitter
-	flow          FlowController
-	events        EventPublisher
-	knowledgeOpts knowledge.LinterOptions
-	clock         config.Clock
-	shellTimeout  time.Duration
-	registry      *ToolRegistry
-	extraToolErrs []error
+	db               *db.Store
+	blobs            *blobs.Store
+	policy           *policy.Broker
+	exec             ExecSubmitter
+	flow             FlowController
+	events           EventPublisher
+	knowledgeOpts    knowledge.LinterOptions
+	clock            config.Clock
+	shellTimeout     time.Duration
+	activityInterval time.Duration
+	activityHook     func(sessionID string)
+	registry         *ToolRegistry
+	extraToolErrs    []error
 
 	mu       sync.RWMutex
 	sessions map[string]*registeredSession
@@ -174,13 +193,14 @@ type Server struct {
 // NewServer constructs a built-in "ace" MCP server.
 func NewServer(store *db.Store, blobStore *blobs.Store, broker *policy.Broker, opts ...Option) *Server {
 	s := &Server{
-		db:           store,
-		blobs:        blobStore,
-		policy:       broker,
-		clock:        config.RealClock{},
-		shellTimeout: DefaultShellTimeout,
-		registry:     DefaultRegistry(),
-		sessions:     make(map[string]*registeredSession),
+		db:               store,
+		blobs:            blobStore,
+		policy:           broker,
+		clock:            config.RealClock{},
+		shellTimeout:     DefaultShellTimeout,
+		activityInterval: 30 * time.Second,
+		registry:         DefaultRegistry(),
+		sessions:         make(map[string]*registeredSession),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -188,6 +208,24 @@ func NewServer(store *db.Store, blobStore *blobs.Store, broker *policy.Broker, o
 		}
 	}
 	return s
+}
+
+// SetActivityHook attaches or updates the tool-call activity callback after Server construction.
+func (s *Server) SetActivityHook(fn func(sessionID string)) {
+	s.mu.Lock()
+	s.activityHook = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) getActivityHook() (func(sessionID string), time.Duration) {
+	s.mu.RLock()
+	fn := s.activityHook
+	iv := s.activityInterval
+	s.mu.RUnlock()
+	if iv <= 0 {
+		iv = 30 * time.Second
+	}
+	return fn, iv
 }
 
 // RegisterTool registers a tool on this Server's registry (rejecting duplicates).

@@ -2495,7 +2495,7 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 		"title":              "Valid DAG",
 		"nodes": []map[string]any{
 			{"id": "n1", "kind": "exec", "project_id": "pf", "title": "step 1", "prompt_spec": "echo ok"},
-			{"id": "n2", "kind": "exec", "project_id": "pf", "title": "step 2", "prompt_spec": "echo ok2", "depends_on": []string{"n1"}},
+			{"id": "n2", "kind": "exec", "project_id": "pf", "title": "step 2", "prompt_spec": "exit 1", "depends_on": []string{"n1"}},
 			{"id": "n3", "kind": "exec", "project_id": "pf", "title": "step 3", "prompt_spec": "echo ok3", "depends_on": []string{"n2"}},
 		},
 	})

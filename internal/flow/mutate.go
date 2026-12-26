@@ -128,6 +128,16 @@ func (e *FlowEngine) ensureNodeSkippedDB(ctx context.Context, runID, nodeID stri
 
 func (e *FlowEngine) resolveNodeOutbox(ctx context.Context, nodeID string, nowUnix int64) error {
 	key := "flow_node:" + nodeID
+	var unresolved int
+	if qerr := e.store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM outbox_notifications WHERE external_upsert_key = ? AND resolved_at IS NULL;`,
+		key,
+	).Scan(&unresolved); qerr != nil {
+		return fmt.Errorf("flow: check unresolved outbox %s: %w", key, qerr)
+	}
+	if unresolved == 0 {
+		return nil
+	}
 	if e.outbox != nil {
 		if _, err := e.outbox.Resolve(ctx, key); err != nil {
 			return fmt.Errorf("flow: resolve outbox %s: %w", key, err)
@@ -210,6 +220,9 @@ func (e *FlowEngine) CancelRun(ctx context.Context, runID string) error {
 		stopErrs = append(stopErrs, fmt.Errorf("flow: cancel run rows affected: %w", aerr))
 	} else if n == 0 {
 		stopErrs = append(stopErrs, fmt.Errorf("%w: cannot cancel completed run %s", ErrInvalidNodeState, runID))
+	}
+	if len(stopErrs) == 0 {
+		e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s cancelled", runID))
 	}
 	return errors.Join(stopErrs...)
 }
@@ -532,5 +545,9 @@ func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 		restoreActive()
 		return fmt.Errorf("%w: cannot skip node %s", ErrInvalidNodeState, nodeID)
 	}
+	if rerr := e.resolveNodeOutbox(ctx, nodeID, nowUnix); rerr != nil {
+		return rerr
+	}
+	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s skipped", runID, nodeID))
 	return nil
 }

@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 	"strings"
 
-	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
 )
@@ -19,6 +18,7 @@ func (s *Server) registerFlowRoutes() {
 	s.mux.HandleFunc("GET /api/v1/flows", s.handleListFlows)
 	s.mux.HandleFunc("POST /api/v1/flows", s.handleCreateFlow)
 	s.mux.HandleFunc("GET /api/v1/flows/{run_id}", s.handleGetFlow)
+	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/cancel", s.handleCancelFlow)
 	s.mux.HandleFunc("DELETE /api/v1/flows/{run_id}", s.handleDeleteFlow)
 	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/steer", s.handleSteerFlowNode)
 	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/ack", s.handleAckFlowNode)
@@ -166,15 +166,19 @@ func toFlowRunJSON(rv flow.RunView) flowRunJSON {
 }
 
 func (s *Server) isAllowedRepoPath(repoPath string) bool {
+	return s.isAllowedRepoPathWithProjects(repoPath, nil)
+}
+
+func (s *Server) isAllowedRepoPathWithProjects(repoPath string, projMap map[string]projectView) bool {
 	cand := filepath.Clean(repoPath)
 	if !filepath.IsAbs(cand) {
 		return false
 	}
-	for _, pc := range s.cfg.Projects {
-		if pc.RootPath == "" {
-			continue
+	matchesRoot := func(root string) bool {
+		if strings.TrimSpace(root) == "" {
+			return false
 		}
-		cleanRoot := filepath.Clean(pc.RootPath)
+		cleanRoot := filepath.Clean(root)
 		if cand == cleanRoot {
 			return true
 		}
@@ -182,6 +186,17 @@ func (s *Server) isAllowedRepoPath(repoPath string) bool {
 			if evalRoot, err2 := filepath.EvalSymlinks(cleanRoot); err2 == nil && evalCand == evalRoot {
 				return true
 			}
+		}
+		return false
+	}
+	for _, pv := range projMap {
+		if matchesRoot(pv.RootPath) {
+			return true
+		}
+	}
+	for _, pc := range s.cfg.Projects {
+		if matchesRoot(pc.RootPath) {
+			return true
 		}
 	}
 	wtRoot := filepath.Clean(s.worktreesRoot())
@@ -207,6 +222,16 @@ func (s *Server) isAllowedRepoPath(repoPath string) bool {
 		return false
 	}
 	return false
+}
+
+func (s *Server) lookupProjectRootPath(pid string, projMap map[string]projectView) (string, bool) {
+	if pv, ok := projMap[pid]; ok {
+		return strings.TrimSpace(pv.RootPath), true
+	}
+	if pc, ok := s.projectConfigByID(pid); ok {
+		return strings.TrimSpace(pc.RootPath), true
+	}
+	return "", false
 }
 
 func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
@@ -245,9 +270,14 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new flow start")
 		return
 	}
+	projMap, _, err := s.loadProjectMap(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
 	if req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
 		pid := strings.TrimSpace(*req.PrimaryProjectID)
-		if _, ok := s.projectConfigByID(pid); !ok {
+		if _, ok := s.lookupProjectRootPath(pid, projMap); !ok {
 			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown primary_project_id %q", pid))
 			return
 		}
@@ -258,7 +288,7 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		if lid == "" {
 			continue
 		}
-		if _, ok := s.projectConfigByID(lid); !ok {
+		if _, ok := s.lookupProjectRootPath(lid, projMap); !ok {
 			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown linked_project_id %q", lid))
 			return
 		}
@@ -294,22 +324,20 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		if pid == "" && req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
 			pid = strings.TrimSpace(*req.PrimaryProjectID)
 		}
-		var projCfg config.ProjectConfig
-		hasProjCfg := false
+		var projRoot string
 		if pid != "" {
-			pc, ok := s.projectConfigByID(pid)
+			rootPath, ok := s.lookupProjectRootPath(pid, projMap)
 			if !ok {
 				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("node %q references unknown project_id %q", n.ID, pid))
 				return
 			}
-			projCfg = pc
-			hasProjCfg = true
+			projRoot = rootPath
 		}
 		repoPath := strings.TrimSpace(n.RepoPath)
-		if repoPath == "" && hasProjCfg && strings.TrimSpace(projCfg.RootPath) != "" {
-			repoPath = strings.TrimSpace(projCfg.RootPath)
+		if repoPath == "" && projRoot != "" {
+			repoPath = projRoot
 		}
-		if repoPath != "" && !s.isAllowedRepoPath(repoPath) {
+		if repoPath != "" && !s.isAllowedRepoPathWithProjects(repoPath, projMap) {
 			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_repo_path", fmt.Sprintf("node %q repo_path must match a configured project or managed worktree", n.ID))
 			return
 		}
@@ -386,10 +414,46 @@ func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusOK, toFlowRunJSON(rv))
 }
 
+func (s *Server) handleCancelFlow(w http.ResponseWriter, r *http.Request) {
+	if s.flow == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
+		return
+	}
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	ctx := r.Context()
+	runID := r.PathValue("run_id")
+	if err := s.flow.CancelRun(ctx, runID); err != nil {
+		s.writeFlowNodeErr(w, err)
+		return
+	}
+	rv, err := s.flow.GetRun(ctx, runID)
+	if err != nil {
+		s.writeFlowNodeErr(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, toFlowRunJSON(rv))
+}
+
 func (s *Server) handleDeleteFlow(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	runID := r.PathValue("run_id")
+	var rv flow.RunView
+	var hasRun bool
 	if s.flow != nil {
+		if fetched, gerr := s.flow.GetRun(ctx, runID); gerr != nil {
+			if errors.Is(gerr, flow.ErrFlowRunNotFound) {
+				writeJSONError(w, http.StatusNotFound, "not_found", gerr.Error())
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "flow_error", gerr.Error())
+			return
+		} else {
+			rv = fetched
+			hasRun = true
+		}
 		if err := s.flow.CancelRun(ctx, runID); err != nil {
 			if errors.Is(err, flow.ErrFlowRunNotFound) {
 				writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
@@ -400,6 +464,14 @@ func (s *Server) handleDeleteFlow(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		if refreshed, gerr := s.flow.GetRun(ctx, runID); gerr == nil {
+			rv = refreshed
+			hasRun = true
+		}
+	}
+	projMap, _, perr := s.loadProjectMap(ctx)
+	if perr != nil {
+		s.reportErr(perr)
 	}
 	if err := s.store.DeleteFlowRun(ctx, runID); err != nil {
 		if errors.Is(err, db.ErrFlowRunNotFound) {
@@ -409,10 +481,80 @@ func (s *Server) handleDeleteFlow(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	if hasRun {
+		s.cleanupFlowNodeWorktrees(ctx, runID, rv.Nodes, projMap)
+	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"deleted": true,
 		"run_id":  runID,
 	})
+}
+
+func (s *Server) cleanupFlowNodeWorktrees(ctx context.Context, runID string, nodes []flow.NodeView, projMap map[string]projectView) {
+	wtRoot := filepath.Clean(s.worktreesRoot())
+	if wtRoot == "" || wtRoot == "." || wtRoot == string(filepath.Separator) {
+		return
+	}
+	prefix := wtRoot + string(filepath.Separator)
+	seen := make(map[string]bool)
+	for _, nv := range nodes {
+		if strings.TrimSpace(nv.WorktreePath) == "" {
+			continue
+		}
+		cleanWT := filepath.Clean(nv.WorktreePath)
+		if !strings.HasPrefix(cleanWT, prefix) || seen[cleanWT] {
+			continue
+		}
+		seen[cleanWT] = true
+		repoPath := strings.TrimSpace(nv.RepoPath)
+		if repoPath == "" && nv.ProjectID != nil && strings.TrimSpace(*nv.ProjectID) != "" {
+			if rp, ok := s.lookupProjectRootPath(strings.TrimSpace(*nv.ProjectID), projMap); ok {
+				repoPath = rp
+			}
+		}
+		branch := "ace/flow-" + runID + "-" + nv.ID
+		if repoPath != "" {
+			if _, serr := os.Stat(filepath.Join(repoPath, ".git")); serr == nil {
+				s.removeManagedWorktree(ctx, repoPath, cleanWT, branch)
+				continue
+			}
+		}
+		if rmErr := os.RemoveAll(cleanWT); rmErr != nil {
+			s.reportErr(rmErr)
+		}
+	}
+}
+
+func (s *Server) hasQueuedFlowNodes(ctx context.Context, runID string) bool {
+	if s.flow == nil {
+		return false
+	}
+	rv, err := s.flow.GetRun(ctx, runID)
+	if err != nil {
+		return false
+	}
+	for _, nv := range rv.Nodes {
+		if nv.Status == "queued" {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) launchResumeFlowAsync(runID string) {
+	if s.flow == nil || s.IsDraining() {
+		return
+	}
+	if !s.hasQueuedFlowNodes(s.bgCtx, runID) {
+		return
+	}
+	s.bgWG.Add(1)
+	go func() {
+		defer s.bgWG.Done()
+		if rerr := s.flow.ResumeRun(s.bgCtx, runID); rerr != nil && !errors.Is(rerr, context.Canceled) && !errors.Is(rerr, flow.ErrFlowRunAlreadyRunning) {
+			s.reportErr(rerr)
+		}
+	}()
 }
 
 func (s *Server) handleSteerFlowNode(w http.ResponseWriter, r *http.Request) {
@@ -451,20 +593,39 @@ func (s *Server) handleSteerFlowNode(w http.ResponseWriter, r *http.Request) {
 			"queue_id": dr.QueueID,
 		})
 	case "retry":
-		nv, err := s.flow.RetryNode(ctx, runID, nodeID)
-		if err != nil {
-			s.writeFlowNodeErr(w, err)
+		type retryResult struct {
+			nv  flow.NodeView
+			err error
+		}
+		resCh := make(chan retryResult, 1)
+		s.bgWG.Add(1)
+		go func() {
+			defer s.bgWG.Done()
+			nv, rerr := s.flow.RetryNode(s.bgCtx, runID, nodeID)
+			if rerr == nil && nv.Status == "done" {
+				s.launchResumeFlowAsync(runID)
+			}
+			resCh <- retryResult{nv: nv, err: rerr}
+		}()
+		select {
+		case res := <-resCh:
+			if res.err != nil {
+				s.writeFlowNodeErr(w, res.err)
+				return
+			}
+			s.writeJSON(w, http.StatusOK, map[string]any{
+				"action": "retry",
+				"node":   toFlowNodeJSON(res.nv),
+			})
+		case <-ctx.Done():
 			return
 		}
-		s.writeJSON(w, http.StatusOK, map[string]any{
-			"action": "retry",
-			"node":   toFlowNodeJSON(nv),
-		})
 	case "skip":
 		if err := s.flow.SkipNode(ctx, runID, nodeID); err != nil {
 			s.writeFlowNodeErr(w, err)
 			return
 		}
+		s.launchResumeFlowAsync(runID)
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"action":  "skip",
 			"skipped": true,
@@ -514,6 +675,8 @@ func (s *Server) writeFlowNodeErr(w http.ResponseWriter, err error) {
 		writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
 	case errors.Is(err, flow.ErrNodeNotSteerable), errors.Is(err, flow.ErrInvalidNodeState):
 		writeJSONError(w, http.StatusConflict, "invalid_node_state", err.Error())
+	case errors.Is(err, flow.ErrFlowRunAlreadyRunning):
+		writeJSONError(w, http.StatusConflict, "flow_already_running", err.Error())
 	default:
 		writeJSONError(w, http.StatusInternalServerError, "flow_error", err.Error())
 	}

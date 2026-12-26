@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/db"
@@ -386,6 +387,63 @@ func (s *Server) querySessionEvents(ctx context.Context, sessionID string, after
 		return nil, err
 	}
 	return scanEventRows(rows)
+}
+
+func (s *Server) querySessionEventsPage(ctx context.Context, sessionID string, afterSeq, beforeSeq int64, limit int) ([]eventView, bool, error) {
+	if limit <= 0 {
+		limit = 200
+	}
+	fetchLimit := limit + 1
+	var rows *sql.Rows
+	var err error
+	reverse := false
+	switch {
+	case afterSeq > 0:
+		rows, err = s.store.Reader().QueryContext(ctx, `
+			SELECT seq, session_id, turn_seq, layer, kind, summary_text, error_or_cmd_excerpt, payload_json, payload_blob_sha256, created_at
+			FROM events
+			WHERE session_id = ? AND seq > ?
+			ORDER BY seq ASC
+			LIMIT ?;`,
+			sessionID, afterSeq, fetchLimit,
+		)
+	case beforeSeq > 0:
+		reverse = true
+		rows, err = s.store.Reader().QueryContext(ctx, `
+			SELECT seq, session_id, turn_seq, layer, kind, summary_text, error_or_cmd_excerpt, payload_json, payload_blob_sha256, created_at
+			FROM events
+			WHERE session_id = ? AND seq < ?
+			ORDER BY seq DESC
+			LIMIT ?;`,
+			sessionID, beforeSeq, fetchLimit,
+		)
+	default:
+		reverse = true
+		rows, err = s.store.Reader().QueryContext(ctx, `
+			SELECT seq, session_id, turn_seq, layer, kind, summary_text, error_or_cmd_excerpt, payload_json, payload_blob_sha256, created_at
+			FROM events
+			WHERE session_id = ?
+			ORDER BY seq DESC
+			LIMIT ?;`,
+			sessionID, fetchLimit,
+		)
+	}
+	if err != nil {
+		return nil, false, err
+	}
+	events, err := scanEventRows(rows)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := false
+	if len(events) > limit {
+		hasMore = true
+		events = events[:limit]
+	}
+	if reverse {
+		slices.Reverse(events)
+	}
+	return events, hasMore, nil
 }
 
 func (s *Server) readAttachmentBlob(ctx context.Context, sha string) (mimeType string, data []byte, err error) {

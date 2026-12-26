@@ -368,13 +368,6 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) enqueuePrompt(ctx context.Context, sessionID, mode, content string, hashes []string, nowUnix int64) (string, error) {
-	var nextPos int
-	if err := s.store.Reader().QueryRowContext(ctx,
-		`SELECT COALESCE(MAX(position), 0) + 1 FROM prompt_queue WHERE session_id = ?;`,
-		sessionID,
-	).Scan(&nextPos); err != nil {
-		return "", err
-	}
 	qid := ulid.Make().String()
 	if err := s.store.InsertPromptQueueItem(ctx, db.PromptQueueRecord{
 		ID:               qid,
@@ -382,12 +375,67 @@ func (s *Server) enqueuePrompt(ctx context.Context, sessionID, mode, content str
 		Mode:             mode,
 		Content:          content,
 		AttachmentHashes: hashes,
-		Position:         nextPos,
 		CreatedAt:        nowUnix,
 	}); err != nil {
 		return "", err
 	}
 	return qid, nil
+}
+
+func (s *Server) handleDeletePromptQueueItem(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := r.PathValue("id")
+	queueID := strings.TrimSpace(r.PathValue("queue_id"))
+	if queueID == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "queue_id is required")
+		return
+	}
+	if _, ok := s.requireSession(ctx, w, id); !ok {
+		return
+	}
+	res, err := s.store.Writer().ExecContext(ctx,
+		`DELETE FROM prompt_queue WHERE id = ? AND session_id = ?;`,
+		queueID, id,
+	)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	n, aerr := res.RowsAffected()
+	if aerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
+		return
+	}
+	if n == 0 {
+		writeJSONError(w, http.StatusNotFound, "not_found", "queued prompt not found")
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":    true,
+		"session_id": id,
+		"queue_id":   queueID,
+	})
+}
+
+func (s *Server) peekNextPromptItem(ctx context.Context, sessionID string) (id string, item acp.QueuedPrompt, ok bool, err error) {
+	var content, hashesJSON string
+	qerr := s.store.Reader().QueryRowContext(ctx,
+		`SELECT id, content, attachment_hashes FROM prompt_queue WHERE session_id = ? ORDER BY position ASC, created_at ASC LIMIT 1;`,
+		sessionID,
+	).Scan(&id, &content, &hashesJSON)
+	if errors.Is(qerr, sql.ErrNoRows) {
+		return "", acp.QueuedPrompt{}, false, nil
+	}
+	if qerr != nil {
+		return "", acp.QueuedPrompt{}, false, qerr
+	}
+	var hashes []string
+	if hashesJSON != "" && hashesJSON != "[]" {
+		if jerr := json.Unmarshal([]byte(hashesJSON), &hashes); jerr != nil {
+			hashes = nil
+		}
+	}
+	return id, acp.QueuedPrompt{Content: content, AttachmentHashes: hashes}, true, nil
 }
 
 func (s *Server) markSessionErrored(sessionID, summary string) {
@@ -555,7 +603,7 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT turn_seq, kind, summary_text
 		FROM events
-		WHERE session_id = ? AND turn_seq > 0 AND turn_seq < ? AND kind IN ('user_message', 'assistant_message')
+		WHERE session_id = ? AND turn_seq > 0 AND turn_seq < ? AND kind IN ('user_message', 'user_steer', 'assistant_message')
 		ORDER BY turn_seq ASC, seq ASC;`,
 		sessionID, beforeTurn,
 	)
@@ -579,7 +627,7 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 			records = append(records, acp.TurnRecord{TurnSeq: tseq})
 		}
 		switch kind {
-		case "user_message":
+		case "user_message", "user_steer":
 			if records[idx].UserPrompt == "" {
 				records[idx].UserPrompt = summary
 			} else {
@@ -781,24 +829,59 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				return
 			}
 
-			nextItem, ok, derr := s.acp.DequeueNextPromptItem(s.bgCtx, row.ID)
-			if derr != nil {
-				s.reportErr(derr)
-				break
+			if freshRow, lerr := s.loadSessionRow(s.bgCtx, row.ID); lerr == nil {
+				curRow = freshRow
 			}
-			if !ok {
-				break
-			}
-			if s.quota != nil {
-				if _, qerr := s.quota.CheckBeforeTurn(s.bgCtx, row.EngineID, row.ModelID); qerr != nil {
-					if _, uerr := s.store.Writer().ExecContext(context.Background(),
-						`UPDATE sessions SET attention_state = 'blocked', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
-						qerr.Error(), s.clock.Now().Unix(), row.ID,
-					); uerr != nil {
-						s.reportErr(uerr)
-					}
-					return
+			var nextItem acp.QueuedPrompt
+			var dequeued bool
+			for {
+				peekID, peeked, hasItem, perr := s.peekNextPromptItem(s.bgCtx, row.ID)
+				if perr != nil {
+					s.reportErr(perr)
+					break
 				}
+				if !hasItem {
+					break
+				}
+				if s.quota != nil {
+					if _, qerr := s.quota.CheckBeforeTurn(s.bgCtx, curRow.EngineID, curRow.ModelID); qerr != nil {
+						if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+							SessionID:   row.ID,
+							TurnSeq:     curTurn,
+							Layer:       1,
+							Kind:        "error",
+							SummaryText: qerr.Error(),
+							CreatedAt:   s.clock.Now().Unix(),
+						}); eerr != nil {
+							s.reportErr(eerr)
+						}
+						s.markSessionErrored(row.ID, qerr.Error())
+						return
+					}
+				}
+				res, derr := s.store.Writer().ExecContext(context.Background(),
+					`DELETE FROM prompt_queue WHERE id = ? AND session_id = ?;`,
+					peekID, row.ID,
+				)
+				if derr != nil {
+					s.reportErr(derr)
+					break
+				}
+				affected, aerr := res.RowsAffected()
+				if aerr != nil {
+					s.reportErr(aerr)
+					break
+				}
+				if affected == 0 {
+					// Queued item was concurrently cancelled before dispatch; inspect next item.
+					continue
+				}
+				nextItem = peeked
+				dequeued = true
+				break
+			}
+			if !dequeued {
+				break
 			}
 			curTurn++
 			nextNow := s.clock.Now().Unix()

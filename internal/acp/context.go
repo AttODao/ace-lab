@@ -241,11 +241,25 @@ var inlineAPIErrorPrefixes = []string{
 	"api error:",
 	"error:",
 	"upstream ",
+	"provider error",
+	"rpc error",
+	"request failed",
 	"http 4",
 	"http 5",
 	"status 4",
 	"status 5",
 	"failed:",
+	"400 ",
+	"429 ",
+	"500 ",
+	"502 ",
+	"503 ",
+	"529 ",
+	"overloaded_error",
+	"rate_limit_error",
+	"resource_exhausted",
+	"invalid_request_error",
+	"internal_server_error",
 }
 
 func matchInlineAPIErrorToken(lower string) (string, bool) {
@@ -331,10 +345,8 @@ func DetectInlineAPIError(text string) (string, bool) {
 			break
 		}
 	}
-	if !hasPrefix {
-		if len(trimmed) > 240 || len(nonEmpty) > 2 || hasMarkdownFormatting(nonEmpty) {
-			return "", false
-		}
+	if !hasPrefix || hasMarkdownFormatting(nonEmpty) {
+		return "", false
 	}
 	return matchInlineAPIErrorToken(strings.ToLower(norm))
 }

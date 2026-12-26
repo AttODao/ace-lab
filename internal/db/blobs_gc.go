@@ -289,7 +289,8 @@ type PromptQueueRecord struct {
 	CreatedAt        int64
 }
 
-// InsertPromptQueueItem inserts a prompt_queue row normalizing attachment_hashes to bare 64-hex.
+// InsertPromptQueueItem inserts a prompt_queue row normalizing attachment_hashes to bare 64-hex
+// and computing position atomically inside the writer SQL statement as COALESCE(MAX(position), 0) + 1.
 func (s *Store) InsertPromptQueueItem(ctx context.Context, item PromptQueueRecord) error {
 	hashesJSON, err := NormalizeHashListJSON(item.AttachmentHashes)
 	if err != nil {
@@ -297,8 +298,8 @@ func (s *Store) InsertPromptQueueItem(ctx context.Context, item PromptQueueRecor
 	}
 	if _, err := s.writer.ExecContext(ctx, `
 		INSERT INTO prompt_queue(id, session_id, mode, content, attachment_hashes, position, created_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?);`,
-		item.ID, item.SessionID, item.Mode, item.Content, hashesJSON, item.Position, item.CreatedAt,
+		VALUES (?, ?, ?, ?, ?, (SELECT COALESCE(MAX(position), 0) + 1 FROM prompt_queue WHERE session_id = ?), ?);`,
+		item.ID, item.SessionID, item.Mode, item.Content, hashesJSON, item.SessionID, item.CreatedAt,
 	); err != nil {
 		return fmt.Errorf("db: insert prompt_queue: %w", err)
 	}
@@ -306,7 +307,8 @@ func (s *Store) InsertPromptQueueItem(ctx context.Context, item PromptQueueRecor
 }
 
 // GCUnreferencedBlobs deletes attachments older than graceSec that are absent from all
-// 5 live reference sources (including flow_nodes.visual_manifest_sha256) and removes their files.
+// live reference sources (including events.payload_json attachment_hashes and flow_nodes.visual_manifest_sha256)
+// and removes their files.
 func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64) (deleted int, retErr error) {
 	cutoff := nowUnix - graceSec
 	tx, err := s.writer.BeginTx(ctx, nil)
@@ -322,6 +324,19 @@ func (s *Store) GCUnreferencedBlobs(ctx context.Context, nowUnix, graceSec int64
 	const unrefCond = `
 		a.created_at < ?
 		AND NOT EXISTS (SELECT 1 FROM events e WHERE e.payload_blob_sha256 = a.sha256)
+		AND NOT EXISTS (
+			SELECT 1 FROM events e
+			WHERE e.payload_json IS NOT NULL
+			  AND json_valid(e.payload_json)
+			  AND json_type(e.payload_json, '$.attachment_hashes') = 'array'
+			  AND EXISTS (
+				SELECT 1 FROM json_each(
+					CASE WHEN json_valid(e.payload_json) AND json_type(e.payload_json, '$.attachment_hashes') = 'array'
+					     THEN e.payload_json ELSE '{}' END,
+					'$.attachment_hashes'
+				) j WHERE j.value = a.sha256
+			  )
+		)
 		AND NOT EXISTS (SELECT 1 FROM checkpoints c WHERE c.visual_manifest_sha256 = a.sha256)
 		AND NOT EXISTS (SELECT 1 FROM checkpoints c, json_each(c.evidence_blob_hashes_json) j WHERE j.value = a.sha256)
 		AND NOT EXISTS (SELECT 1 FROM flow_nodes fn WHERE fn.visual_manifest_sha256 = a.sha256)

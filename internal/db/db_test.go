@@ -1001,3 +1001,177 @@ func TestCASZstdBlobDedupAnd14DayUnreferencedGC(t *testing.T) {
 		}
 	}
 }
+
+func TestGCUnreferencedBlobsProtectsMultiAttachmentPayloadJSONAndAtomicQueuePosition(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := Open(ctx, filepath.Join(tmp, "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	now := int64(2_000_000_000)
+	oldTS := now - DefaultBlobGCGraceSec - 3600
+
+	putOld := func(content string) blobs.Record {
+		t.Helper()
+		rec, perr := blobStore.PutBytes(ctx, []byte(content), "image/png")
+		if perr != nil {
+			t.Fatalf("PutBytes(%s): %v", content, perr)
+		}
+		if rerr := store.RecordAttachment(ctx, rec, oldTS); rerr != nil {
+			t.Fatalf("RecordAttachment(%s): %v", content, rerr)
+		}
+		return rec
+	}
+
+	b1 := putOld("multi-attach-1")
+	b2 := putOld("multi-attach-2")
+	b3 := putOld("multi-attach-3")
+	bOrphan := putOld("multi-attach-orphan")
+
+	if err := store.InsertSession(ctx, SessionRecord{
+		ID:                "s-multi",
+		Title:             "Multi Attach",
+		Source:            "web",
+		TaskKind:          "general",
+		Mode:              "act",
+		WorktreePath:      tmp,
+		RoleID:            "implementer",
+		EngineID:          "eng",
+		ModelID:           "mod",
+		BehaviorProfileID: "default",
+		AttentionState:    "idle",
+		UpdatedAt:         oldTS,
+	}); err != nil {
+		t.Fatalf("InsertSession: %v", err)
+	}
+
+	payloadBytes, merr := json.Marshal(map[string]any{
+		"attachment_hashes": []string{b1.SHA256, b2.SHA256, b3.SHA256},
+	})
+	if merr != nil {
+		t.Fatalf("marshal payload: %v", merr)
+	}
+	payloadStr := string(payloadBytes)
+	b1Copy := b1.SHA256
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:         "s-multi",
+		TurnSeq:           1,
+		Layer:             1,
+		Kind:              "user_message",
+		SummaryText:       "three images",
+		PayloadJSON:       &payloadStr,
+		PayloadBlobSHA256: &b1Copy,
+		CreatedAt:         oldTS,
+	}); err != nil {
+		t.Fatalf("InsertEvent multi: %v", err)
+	}
+
+	// Also seed non-array and malformed payload_json rows to verify SQL json_valid/json_type guards.
+	badJSON := "{not-valid-json"
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:   "s-multi",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "state_delta",
+		SummaryText: "malformed json guard",
+		PayloadJSON: &badJSON,
+		CreatedAt:   oldTS,
+	}); err != nil {
+		t.Fatalf("InsertEvent malformed: %v", err)
+	}
+	scalarJSON := `{"attachment_hashes":"not-an-array"}`
+	if _, err := store.InsertEvent(ctx, EventRecord{
+		SessionID:   "s-multi",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "state_delta",
+		SummaryText: "scalar attachment_hashes guard",
+		PayloadJSON: &scalarJSON,
+		CreatedAt:   oldTS,
+	}); err != nil {
+		t.Fatalf("InsertEvent scalar: %v", err)
+	}
+
+	deleted, err := store.GCUnreferencedBlobs(ctx, now, DefaultBlobGCGraceSec)
+	if err != nil {
+		t.Fatalf("GCUnreferencedBlobs: %v", err)
+	}
+	if deleted != 1 {
+		t.Fatalf("GC deleted = %d, want 1 (only bOrphan)", deleted)
+	}
+	for _, keep := range []blobs.Record{b1, b2, b3} {
+		var c int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, keep.SHA256).Scan(&c); err != nil || c != 1 {
+			t.Fatalf("expected attachment %s to survive GC, count=%d err=%v", keep.SHA256, c, err)
+		}
+		if _, err := blobStore.Get(keep.StorageRelPath, keep.Compression); err != nil {
+			t.Fatalf("expected blob %s readable on disk: %v", keep.SHA256, err)
+		}
+	}
+	var orphanCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments WHERE sha256 = ?;`, bOrphan.SHA256).Scan(&orphanCount); err != nil || orphanCount != 0 {
+		t.Fatalf("expected orphan blob deleted, count=%d err=%v", orphanCount, err)
+	}
+
+	// Verify InsertPromptQueueItem computes position atomically across concurrent inserts.
+	var wg sync.WaitGroup
+	errCh := make(chan error, 5)
+	for i := 0; i < 5; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			errCh <- store.InsertPromptQueueItem(ctx, PromptQueueRecord{
+				ID:        fmt.Sprintf("pq-atomic-%d", idx),
+				SessionID: "s-multi",
+				Mode:      "queue",
+				Content:   fmt.Sprintf("prompt-%d", idx),
+				CreatedAt: now,
+			})
+		}(i)
+	}
+	wg.Wait()
+	close(errCh)
+	for ierr := range errCh {
+		if ierr != nil {
+			t.Fatalf("concurrent InsertPromptQueueItem: %v", ierr)
+		}
+	}
+	rows, err := store.Reader().QueryContext(ctx, `SELECT position FROM prompt_queue WHERE session_id = 's-multi' ORDER BY position ASC;`)
+	if err != nil {
+		t.Fatalf("query prompt_queue positions: %v", err)
+	}
+	var gotPos []int
+	for rows.Next() {
+		var p int
+		if serr := rows.Scan(&p); serr != nil {
+			t.Fatalf("scan pos: %v", serr)
+		}
+		gotPos = append(gotPos, p)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		t.Fatalf("rows err: %v", rerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("close rows: %v", cerr)
+	}
+	wantPos := []int{1, 2, 3, 4, 5}
+	if len(gotPos) != len(wantPos) {
+		t.Fatalf("positions = %v, want %v", gotPos, wantPos)
+	}
+	for i := range wantPos {
+		if gotPos[i] != wantPos[i] {
+			t.Fatalf("positions = %v, want %v", gotPos, wantPos)
+		}
+	}
+}

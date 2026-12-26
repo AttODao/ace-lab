@@ -245,9 +245,11 @@ func (w *Worker) StderrTail() []byte { return w.stderrRing.Bytes() }
 // StderrTotalBytes returns the total byte count drained from subprocess stderr.
 func (w *Worker) StderrTotalBytes() int64 { return w.stderrRing.TotalWritten() }
 
-// Touch updates the worker's LRU last-used timestamp from the injectable Clock.
+// Touch updates the worker's LRU last-used timestamp and resets any active turn's
+// inactivity watchdog deadline from the injectable Clock.
 func (w *Worker) Touch() {
 	w.lastUsedNano.Store(w.clock.Now().UnixNano())
+	w.NotifyActivity()
 }
 
 // LastUsed returns the LRU last-used timestamp.

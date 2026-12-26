@@ -297,6 +297,33 @@ func parseAfterSeq(r *http.Request) (int64, error) {
 	return n, nil
 }
 
+func parseBeforeSeq(r *http.Request) (int64, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("before_seq"))
+	if raw == "" {
+		return 0, nil
+	}
+	n, err := strconv.ParseInt(raw, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("invalid before_seq %q (must be non-negative integer)", raw)
+	}
+	return n, nil
+}
+
+func parseEventLimit(r *http.Request, defaultLimit, maxLimit int) (int, error) {
+	raw := strings.TrimSpace(r.URL.Query().Get("limit"))
+	if raw == "" {
+		return defaultLimit, nil
+	}
+	n, err := strconv.Atoi(raw)
+	if err != nil || n <= 0 {
+		return 0, fmt.Errorf("invalid limit %q (must be positive integer)", raw)
+	}
+	if n > maxLimit {
+		n = maxLimit
+	}
+	return n, nil
+}
+
 func generateHexToken(nBytes int) (string, error) {
 	buf := make([]byte, nBytes)
 	if _, err := rand.Read(buf); err != nil {

@@ -144,10 +144,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// Recover interrupted sessions and flow runs left by prior crash.
-	if _, uerr := store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE attention_state = 'running';`,
-		time.Now().Unix(),
-	); uerr != nil {
+	if uerr := recoverInterruptedSessions(ctx, store, time.Now().Unix()); uerr != nil {
 		return fmt.Errorf("daemon: recover running sessions: %w", uerr)
 	}
 	if _, _, rerr := flowEngine.RecoverInterruptedRuns(ctx); rerr != nil {
@@ -358,6 +355,14 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		}
 	}
 	return serveErr
+}
+
+func recoverInterruptedSessions(ctx context.Context, store *db.Store, nowUnix int64) error {
+	_, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE attention_state IN ('running', 'waiting_exec');`,
+		nowUnix,
+	)
+	return err
 }
 
 func captureActiveSessionCheckpoints(ctx context.Context, store *db.Store, cpMgr *ship.CheckpointManager, stderr io.Writer) {

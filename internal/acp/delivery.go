@@ -43,19 +43,11 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 
 	qid := ulid.Make().String()
 	if m.store != nil {
-		var nextPos int
-		if qerr := m.store.Reader().QueryRowContext(ctx,
-			`SELECT COALESCE(MAX(position), 0) + 1 FROM prompt_queue WHERE session_id = ?;`,
-			sessionID,
-		).Scan(&nextPos); qerr != nil {
-			return DeliveryResult{}, fmt.Errorf("acp: query next queue position: %w", qerr)
-		}
 		if ierr := m.store.InsertPromptQueueItem(ctx, db.PromptQueueRecord{
 			ID:        qid,
 			SessionID: sessionID,
 			Mode:      "queue",
 			Content:   text,
-			Position:  nextPos,
 			CreatedAt: m.clock.Now().Unix(),
 		}); ierr != nil {
 			return DeliveryResult{}, ierr

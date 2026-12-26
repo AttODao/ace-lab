@@ -101,8 +101,11 @@ func (m *WorkerManager) cleanupDetached(ctx context.Context, detached []detached
 	}
 }
 
-// TouchSession updates the LRU timestamp for sessionID's warm driver.
+// TouchSession updates the LRU timestamp and inactivity watchdog for sessionID's warm driver.
 func (m *WorkerManager) TouchSession(sessionID string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
 	m.mu.Lock()
 	ms := m.sessions[sessionID]
 	m.mu.Unlock()
@@ -110,10 +113,15 @@ func (m *WorkerManager) TouchSession(sessionID string) {
 		return
 	}
 	ms.mu.Lock()
-	if ms.driver != nil {
-		ms.driver.Touch()
-	}
+	drv := ms.driver
 	ms.mu.Unlock()
+	if drv == nil {
+		return
+	}
+	drv.Touch()
+	if an, ok := drv.(activityNotifier); ok {
+		an.NotifyActivity()
+	}
 }
 
 // WorkerPID returns the live worker PID (0 if no subprocess driver is running for sessionID).

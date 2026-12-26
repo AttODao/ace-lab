@@ -66,6 +66,10 @@ func (s *Server) handleWebhook(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not_found", "webhook provider not found")
 		return
 	}
+	if s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing webhook delivery")
+		return
+	}
 
 	r.Body = http.MaxBytesReader(w, r.Body, MaxJSONBodyBytes)
 	body, err := io.ReadAll(r.Body)
@@ -151,14 +155,11 @@ func (forgejoWebhookProvider) DeliveryID(h http.Header) string {
 }
 
 func (p forgejoWebhookProvider) VerifySignature(w http.ResponseWriter, r *http.Request, body []byte) bool {
-	if p.server == nil || p.server.cfg.ForgejoWebhookSecretFile == "" {
-		return true
-	}
-	secPath := strings.TrimSpace(p.server.cfg.ForgejoWebhookSecretFile)
-	if secPath == "" {
-		writeJSONError(w, http.StatusInternalServerError, "config_error", "webhook secret file path must not be blank")
+	if p.server == nil || strings.TrimSpace(p.server.cfg.ForgejoWebhookSecretFile) == "" {
+		writeJSONError(w, http.StatusServiceUnavailable, "webhook_not_configured", "webhook secret file is not configured")
 		return false
 	}
+	secPath := strings.TrimSpace(p.server.cfg.ForgejoWebhookSecretFile)
 	secret, rerr := os.ReadFile(secPath)
 	if rerr != nil {
 		writeJSONError(w, http.StatusInternalServerError, "config_error", "failed to read webhook secret file")

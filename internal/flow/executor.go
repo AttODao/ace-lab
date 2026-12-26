@@ -57,6 +57,17 @@ type activeRun struct {
 // ExecuteRun schedules all DAG nodes respecting dependency edges, running independent nodes
 // in the same wave concurrently and keeping ACP worker occupancy at 0 during exec nodes.
 func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, error) {
+	return e.executeRunInternal(ctx, runID, false)
+}
+
+// ResumeRun restarts execution of any remaining queued nodes in a non-active run whose
+// upstream dependencies are satisfied (done/skipped), hydrating node worktrees from SQLite.
+func (e *FlowEngine) ResumeRun(ctx context.Context, runID string) error {
+	_, err := e.executeRunInternal(ctx, runID, true)
+	return err
+}
+
+func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queuedOnly bool) (RunView, error) {
 	rv, err := e.GetRun(ctx, runID)
 	if err != nil {
 		return RunView{}, err
@@ -116,13 +127,6 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 		close(ar.done)
 	}()
 
-	if _, err := e.store.Writer().ExecContext(runCtx,
-		`UPDATE flow_runs SET status = 'running', finished_at = NULL WHERE id = ?;`, runID,
-	); err != nil {
-		return RunView{}, fmt.Errorf("flow: mark run running: %w", err)
-	}
-	e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s running", runID))
-
 	dependents := make(map[string][]string, len(rv.Nodes))
 	remainingDeps := make(map[string]int, len(rv.Nodes))
 	waveOf := make(map[string]int, len(rv.Nodes))
@@ -136,19 +140,6 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 		dependents[edge.From] = append(dependents[edge.From], edge.To)
 		remainingDeps[edge.To]++
 	}
-
-	type nodeDone struct {
-		id     string
-		status string
-		err    error
-	}
-	doneCh := make(chan nodeDone, len(rv.Nodes))
-	var schedMu sync.Mutex
-	inFlight := 0
-	var anyFailed bool
-	var firstErr error
-	var maxWave atomic.Int64
-	maxWave.Store(1)
 
 	preSatisfied := make(map[string]bool)
 	for _, nv := range rv.Nodes {
@@ -169,6 +160,59 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 			}
 		}
 	}
+
+	if queuedOnly {
+		hasReadyQueued := false
+		allSatisfied := true
+		for _, nv := range rv.Nodes {
+			if !preSatisfied[nv.ID] {
+				allSatisfied = false
+			}
+			if nv.Status == "queued" {
+				if rem, ok := remainingDeps[nv.ID]; ok && rem == 0 {
+					hasReadyQueued = true
+				}
+			}
+		}
+		if !hasReadyQueued {
+			if allSatisfied && rv.Status != "completed" {
+				nowUnix := e.clock.Now().Unix()
+				if _, uerr := e.store.Writer().ExecContext(context.Background(),
+					`UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = ?;`,
+					nowUnix, runID,
+				); uerr != nil {
+					return RunView{}, fmt.Errorf("flow: finalize completed flow_run: %w", uerr)
+				}
+				if derr := e.autoDismissRunNodes(context.Background(), runID, nowUnix); derr != nil {
+					return RunView{}, derr
+				}
+				e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s completed", runID))
+				return e.GetRun(context.Background(), runID)
+			}
+			return rv, nil
+		}
+	}
+
+	if _, err := e.store.Writer().ExecContext(runCtx,
+		`UPDATE flow_runs SET status = 'running', finished_at = NULL WHERE id = ?;`, runID,
+	); err != nil {
+		return RunView{}, fmt.Errorf("flow: mark run running: %w", err)
+	}
+	e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s running", runID))
+
+	type nodeDone struct {
+		id     string
+		status string
+		err    error
+	}
+	doneCh := make(chan nodeDone, len(rv.Nodes))
+	var schedMu sync.Mutex
+	inFlight := 0
+	var anyFailed bool
+	var launchedFailed bool
+	var firstErr error
+	var maxWave atomic.Int64
+	maxWave.Store(1)
 
 	launchOrPropagate := func(seeds ...string) {
 		queue := append([]string(nil), seeds...)
@@ -206,7 +250,7 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 				}
 				continue
 			}
-			if isStopped || st == "canceled" || runCtx.Err() != nil || ar.canceled.Load() {
+			if isStopped || st == "canceled" || (queuedOnly && st != "queued") || runCtx.Err() != nil || ar.canceled.Load() {
 				continue
 			}
 			if int64(waveOf[nodeID]) > maxWave.Load() {
@@ -305,6 +349,7 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 			}
 		} else {
 			anyFailed = true
+			launchedFailed = true
 			if firstErr == nil {
 				firstErr = res.err
 			}
@@ -368,6 +413,9 @@ func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, err
 	out, gerr := e.GetRun(context.Background(), runID)
 	if gerr != nil {
 		return RunView{}, gerr
+	}
+	if queuedOnly && !launchedFailed && !ar.canceled.Load() && runCtx.Err() == nil {
+		return out, nil
 	}
 	return out, firstErr
 }

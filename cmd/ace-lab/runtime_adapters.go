@@ -86,6 +86,7 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		acpOpts = append(acpOpts, acp.WithEventBus(bus))
 	}
 	acpMgr := acp.NewWorkerManager(acpOpts...)
+	mcpSrv.SetActivityHook(acpMgr.TouchSession)
 
 	return &executionStack{
 		broker:     broker,
