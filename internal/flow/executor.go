@@ -128,16 +128,22 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	}()
 
 	dependents := make(map[string][]string, len(rv.Nodes))
+	dependencies := make(map[string][]string, len(rv.Nodes))
 	remainingDeps := make(map[string]int, len(rv.Nodes))
 	waveOf := make(map[string]int, len(rv.Nodes))
 	statusOf := make(map[string]string, len(rv.Nodes))
+	supersededFailed := make(map[string]bool)
 	for _, nv := range rv.Nodes {
 		remainingDeps[nv.ID] = 0
 		waveOf[nv.ID] = nv.WaveIndex
 		statusOf[nv.ID] = nv.Status
+		if (nv.Status == "failed" || nv.Status == "infra_error") && nv.ResolutionState == ResolutionSuperseded {
+			supersededFailed[nv.ID] = true
+		}
 	}
 	for _, edge := range rv.Edges {
 		dependents[edge.From] = append(dependents[edge.From], edge.To)
+		dependencies[edge.To] = append(dependencies[edge.To], edge.From)
 		remainingDeps[edge.To]++
 	}
 
@@ -147,6 +153,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 			preSatisfied[nv.ID] = true
 		}
 	}
+	prePropagatedFailed := make(map[string]bool)
 	changed := true
 	for changed {
 		changed = false
@@ -157,6 +164,16 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 					remainingDeps[nxt]--
 				}
 				changed = true
+			} else if queuedOnly && !prePropagatedFailed[nv.ID] && (nv.Status == "failed" || nv.Status == "infra_error") {
+				if rem, ok := remainingDeps[nv.ID]; ok && rem == 0 {
+					prePropagatedFailed[nv.ID] = true
+					for _, nxt := range dependents[nv.ID] {
+						if ar.nodes[nxt].Kind == NodeKindSelect {
+							remainingDeps[nxt]--
+							changed = true
+						}
+					}
+				}
 			}
 		}
 	}
@@ -165,7 +182,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 		hasReadyQueued := false
 		allSatisfied := true
 		for _, nv := range rv.Nodes {
-			if !preSatisfied[nv.ID] {
+			if !preSatisfied[nv.ID] && !supersededFailed[nv.ID] {
 				allSatisfied = false
 			}
 			if nv.Status == "queued" {
@@ -208,9 +225,9 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	doneCh := make(chan nodeDone, len(rv.Nodes))
 	var schedMu sync.Mutex
 	inFlight := 0
-	var anyFailed bool
-	var launchedFailed bool
-	var firstErr error
+	var schedErr error
+	var failedOrder []string
+	failedNodeErrs := make(map[string]error)
 	var maxWave atomic.Int64
 	maxWave.Store(1)
 
@@ -233,10 +250,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 			if preSatisfied[nodeID] || st == "done" || st == "skipped" || isSkipped {
 				if isSkipped && st != "done" && st != "skipped" {
 					if serr := e.ensureNodeSkippedDB(context.Background(), runID, nodeID); serr != nil {
-						anyFailed = true
-						if firstErr == nil {
-							firstErr = serr
-						}
+						schedErr = errors.Join(schedErr, serr)
 						return
 					}
 					statusOf[nodeID] = "skipped"
@@ -257,10 +271,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 				if _, err := e.store.Writer().ExecContext(context.Background(),
 					`UPDATE flow_runs SET current_wave = ? WHERE id = ?;`, waveOf[nodeID], runID,
 				); err != nil {
-					anyFailed = true
-					if firstErr == nil {
-						firstErr = fmt.Errorf("flow: update current_wave: %w", err)
-					}
+					schedErr = errors.Join(schedErr, fmt.Errorf("flow: update current_wave: %w", err))
 					return
 				}
 				maxWave.Store(int64(waveOf[nodeID]))
@@ -322,13 +333,11 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 		inFlight--
 		ar.mu.Lock()
 		isSkipped := ar.skipped[res.id]
+		nodeKind := ar.nodes[res.id].Kind
 		ar.mu.Unlock()
 		if res.status != "done" && isSkipped {
 			if serr := e.ensureNodeSkippedDB(context.Background(), runID, res.id); serr != nil {
-				anyFailed = true
-				if firstErr == nil {
-					firstErr = serr
-				}
+				schedErr = errors.Join(schedErr, serr)
 				schedMu.Unlock()
 				continue
 			}
@@ -336,6 +345,11 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 		}
 		statusOf[res.id] = res.status
 		if res.status == "done" || res.status == "skipped" {
+			if res.status == "done" && nodeKind == NodeKindSelect {
+				if serr := e.supersedeFailedUpstreams(context.Background(), runID, dependencies[res.id], statusOf, supersededFailed); serr != nil {
+					schedErr = errors.Join(schedErr, serr)
+				}
+			}
 			delete(remainingDeps, res.id)
 			var ready []string
 			for _, nxt := range dependents[res.id] {
@@ -348,19 +362,60 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 				launchOrPropagate(ready...)
 			}
 		} else {
-			anyFailed = true
-			launchedFailed = true
-			if firstErr == nil {
-				firstErr = res.err
+			failedOrder = append(failedOrder, res.id)
+			failedNodeErrs[res.id] = res.err
+			if res.status == "failed" || res.status == "infra_error" {
+				delete(remainingDeps, res.id)
+				var ready []string
+				ar.mu.Lock()
+				for _, nxt := range dependents[res.id] {
+					if ar.nodes[nxt].Kind == NodeKindSelect {
+						remainingDeps[nxt]--
+						if remainingDeps[nxt] == 0 && runCtx.Err() == nil && !ar.canceled.Load() {
+							ready = append(ready, nxt)
+						}
+					}
+				}
+				ar.mu.Unlock()
+				if len(ready) > 0 {
+					launchOrPropagate(ready...)
+				}
 			}
 		}
 		schedMu.Unlock()
 	}
 
+	var anyFailed bool
+	var launchedFailed bool
+	var firstErr error
+	if schedErr != nil {
+		anyFailed = true
+		launchedFailed = true
+		firstErr = schedErr
+	}
+	var remainingNodeErrs []error
+	for _, id := range failedOrder {
+		if supersededFailed[id] {
+			continue
+		}
+		anyFailed = true
+		launchedFailed = true
+		if err := failedNodeErrs[id]; err != nil {
+			remainingNodeErrs = append(remainingNodeErrs, err)
+		}
+	}
+	if firstErr == nil && len(remainingNodeErrs) > 0 {
+		if len(remainingNodeErrs) == 1 {
+			firstErr = remainingNodeErrs[0]
+		} else {
+			firstErr = errors.Join(remainingNodeErrs...)
+		}
+	}
+
 	// Ensure unsatisfied nodes (e.g. previously failed/canceled blocking dependents) fail the run cleanly.
 	var unsatisfiedIDs []string
 	for id, st := range statusOf {
-		if st != "done" && st != "skipped" {
+		if st != "done" && st != "skipped" && !supersededFailed[id] {
 			anyFailed = true
 			unsatisfiedIDs = append(unsatisfiedIDs, id)
 		}
@@ -418,6 +473,37 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 		return out, nil
 	}
 	return out, firstErr
+}
+
+func (e *FlowEngine) supersedeFailedUpstreams(
+	ctx context.Context,
+	runID string,
+	upIDs []string,
+	statusOf map[string]string,
+	supersededFailed map[string]bool,
+) error {
+	nowUnix := e.clock.Now().Unix()
+	for _, upID := range upIDs {
+		upStatus := statusOf[upID]
+		if upStatus != "failed" && upStatus != "infra_error" {
+			continue
+		}
+		if _, err := e.store.Writer().ExecContext(ctx, `
+			UPDATE flow_nodes
+			SET resolution_state = ?, updated_at = ?
+			WHERE id = ? AND run_id = ? AND status IN ('failed', 'infra_error');`,
+			ResolutionSuperseded, nowUnix, upID, runID,
+		); err != nil {
+			return fmt.Errorf("flow: supersede upstream node %s: %w", upID, err)
+		}
+		if e.outbox != nil {
+			if err := e.resolveNodeOutbox(ctx, upID, nowUnix); err != nil {
+				return err
+			}
+		}
+		supersededFailed[upID] = true
+	}
+	return nil
 }
 
 func (e *FlowEngine) executeNode(ctx context.Context, ar *activeRun, runID string, spec NodeSpec) (string, error) {
