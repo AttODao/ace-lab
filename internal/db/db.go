@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/oklog/ulid/v2"
 	_ "modernc.org/sqlite"
 )
 
@@ -39,6 +41,9 @@ var (
 	ErrHandoffAlreadyConsumed   = errors.New("db: handoff card already consumed")
 	ErrFlowRunNotFound          = errors.New("db: flow run not found")
 	ErrFlowNodeNotFound         = errors.New("db: flow node not found")
+	ErrProposalNotFound         = errors.New("db: knowledge proposal not found")
+	ErrProposalAlreadyResolved  = errors.New("db: knowledge proposal already resolved")
+	ErrInvalidProposal          = errors.New("db: invalid knowledge proposal")
 )
 
 // Option configures Store opening behavior.
@@ -245,6 +250,16 @@ var dbMigrations = []dbMigration{
 		name:    "0002_sessions_effort",
 		apply:   applyMigrationV2SessionsEffort,
 	},
+	{
+		version: 3,
+		name:    "0003_knowledge_proposals",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, schemaV3KnowledgeProposalsSQL); err != nil {
+				return fmt.Errorf("db: apply migration v3: %w", err)
+			}
+			return nil
+		},
+	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -364,4 +379,477 @@ func rollbackInto(tx *sql.Tx, retErr *error) {
 	if err := tx.Rollback(); err != nil && !errors.Is(err, sql.ErrTxDone) {
 		*retErr = errors.Join(*retErr, fmt.Errorf("db: rollback tx: %w", err))
 	}
+}
+
+const (
+	defaultProposalListLimit = 50
+	maxProposalListLimit     = 200
+)
+
+// KnowledgeProposal represents a Phase 1.5 knowledge_proposals row.
+type KnowledgeProposal struct {
+	ID              string  `json:"id"`
+	ProjectID       *string `json:"project_id"`
+	SessionID       *string `json:"session_id"`
+	SourceKind      string  `json:"source_kind"`
+	SourceDedupKey  string  `json:"source_dedup_key"`
+	Dimension       string  `json:"dimension"`
+	TargetKind      string  `json:"target_kind"`
+	TargetPath      string  `json:"target_path"`
+	Title           string  `json:"title"`
+	Cue             string  `json:"cue"`
+	Lesson          string  `json:"lesson"`
+	EvidenceJSON    string  `json:"evidence_json"`
+	Confidence      string  `json:"confidence"`
+	ProposedContent string  `json:"proposed_content"`
+	LintStatus      string  `json:"lint_status"`
+	LintReport      string  `json:"lint_report"`
+	CriticVerdict   string  `json:"critic_verdict"`
+	CriticNotes     string  `json:"critic_notes"`
+	Status          string  `json:"status"`
+	AppliedRef      *string `json:"applied_ref"`
+	CreatedAt       int64   `json:"created_at"`
+	ResolvedAt      *int64  `json:"resolved_at"`
+}
+
+func isValidProposalSourceKind(v string) bool {
+	switch v {
+	case "gate_recovery", "review_finding", "three_strike", "manual_reflect":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidProposalDimension(v string) bool {
+	return v == "INV" || v == "DOM"
+}
+
+func isValidProposalTargetKind(v string) bool {
+	switch v {
+	case "gate", "model_profile", "rule", "skill", "fact":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidProposalConfidence(v string) bool {
+	switch v {
+	case "high", "medium", "low":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidProposalLintStatus(v string) bool {
+	switch v {
+	case "pending", "passed", "failed":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidProposalCriticVerdict(v string) bool {
+	switch v {
+	case "pending", "pass", "fail", "skipped":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidProposalStatus(v string) bool {
+	switch v {
+	case "pending", "approved", "rejected", "applied":
+		return true
+	default:
+		return false
+	}
+}
+
+func nullableTrimmedString(p *string) sql.NullString {
+	if p == nil {
+		return sql.NullString{}
+	}
+	trimmed := strings.TrimSpace(*p)
+	if trimmed == "" {
+		return sql.NullString{}
+	}
+	return sql.NullString{String: trimmed, Valid: true}
+}
+
+func nullableInt64(p *int64) sql.NullInt64 {
+	if p == nil {
+		return sql.NullInt64{}
+	}
+	return sql.NullInt64{Int64: *p, Valid: true}
+}
+
+type proposalRowScanner interface {
+	Scan(dest ...any) error
+}
+
+const knowledgeProposalSelectColumns = `
+	id, project_id, session_id, source_kind, source_dedup_key,
+	dimension, target_kind, target_path, title, cue, lesson,
+	evidence_json, confidence, proposed_content,
+	lint_status, lint_report, critic_verdict, critic_notes,
+	status, applied_ref, created_at, resolved_at
+`
+
+func scanKnowledgeProposal(sc proposalRowScanner) (KnowledgeProposal, error) {
+	var (
+		p          KnowledgeProposal
+		projectID  sql.NullString
+		sessionID  sql.NullString
+		appliedRef sql.NullString
+		resolvedAt sql.NullInt64
+	)
+	if err := sc.Scan(
+		&p.ID, &projectID, &sessionID, &p.SourceKind, &p.SourceDedupKey,
+		&p.Dimension, &p.TargetKind, &p.TargetPath, &p.Title, &p.Cue, &p.Lesson,
+		&p.EvidenceJSON, &p.Confidence, &p.ProposedContent,
+		&p.LintStatus, &p.LintReport, &p.CriticVerdict, &p.CriticNotes,
+		&p.Status, &appliedRef, &p.CreatedAt, &resolvedAt,
+	); err != nil {
+		return KnowledgeProposal{}, err
+	}
+	if projectID.Valid {
+		v := projectID.String
+		p.ProjectID = &v
+	}
+	if sessionID.Valid {
+		v := sessionID.String
+		p.SessionID = &v
+	}
+	if appliedRef.Valid {
+		v := appliedRef.String
+		p.AppliedRef = &v
+	}
+	if resolvedAt.Valid {
+		v := resolvedAt.Int64
+		p.ResolvedAt = &v
+	}
+	return p, nil
+}
+
+// InsertKnowledgeProposal validates and inserts a knowledge proposal idempotently on source_dedup_key.
+// On a duplicate source_dedup_key, it returns (false, existingID, nil) without error.
+func (s *Store) InsertKnowledgeProposal(ctx context.Context, p KnowledgeProposal) (inserted bool, id string, retErr error) {
+	if !isValidProposalSourceKind(p.SourceKind) {
+		return false, "", fmt.Errorf("%w: invalid source_kind %q", ErrInvalidProposal, p.SourceKind)
+	}
+	if strings.TrimSpace(p.SourceDedupKey) == "" {
+		return false, "", fmt.Errorf("%w: empty source_dedup_key", ErrInvalidProposal)
+	}
+	if !isValidProposalDimension(p.Dimension) {
+		return false, "", fmt.Errorf("%w: invalid dimension %q", ErrInvalidProposal, p.Dimension)
+	}
+	if !isValidProposalTargetKind(p.TargetKind) {
+		return false, "", fmt.Errorf("%w: invalid target_kind %q", ErrInvalidProposal, p.TargetKind)
+	}
+	if strings.TrimSpace(p.TargetPath) == "" {
+		return false, "", fmt.Errorf("%w: empty target_path", ErrInvalidProposal)
+	}
+	if strings.TrimSpace(p.Title) == "" {
+		return false, "", fmt.Errorf("%w: empty title", ErrInvalidProposal)
+	}
+	if strings.TrimSpace(p.Lesson) == "" {
+		return false, "", fmt.Errorf("%w: empty lesson", ErrInvalidProposal)
+	}
+	if strings.TrimSpace(p.ProposedContent) == "" {
+		return false, "", fmt.Errorf("%w: empty proposed_content", ErrInvalidProposal)
+	}
+
+	evidenceJSON := p.EvidenceJSON
+	if strings.TrimSpace(evidenceJSON) == "" {
+		evidenceJSON = "{}"
+	} else if !json.Valid([]byte(evidenceJSON)) {
+		return false, "", fmt.Errorf("%w: invalid evidence_json", ErrInvalidProposal)
+	}
+
+	confidence := p.Confidence
+	if confidence == "" {
+		confidence = "medium"
+	}
+	if !isValidProposalConfidence(confidence) {
+		return false, "", fmt.Errorf("%w: invalid confidence %q", ErrInvalidProposal, confidence)
+	}
+
+	lintStatus := p.LintStatus
+	if lintStatus == "" {
+		lintStatus = "pending"
+	}
+	if !isValidProposalLintStatus(lintStatus) {
+		return false, "", fmt.Errorf("%w: invalid lint_status %q", ErrInvalidProposal, lintStatus)
+	}
+
+	criticVerdict := p.CriticVerdict
+	if criticVerdict == "" {
+		criticVerdict = "pending"
+	}
+	if !isValidProposalCriticVerdict(criticVerdict) {
+		return false, "", fmt.Errorf("%w: invalid critic_verdict %q", ErrInvalidProposal, criticVerdict)
+	}
+
+	status := p.Status
+	if status == "" {
+		status = "pending"
+	}
+	if !isValidProposalStatus(status) {
+		return false, "", fmt.Errorf("%w: invalid status %q", ErrInvalidProposal, status)
+	}
+
+	proposalID := strings.TrimSpace(p.ID)
+	if proposalID == "" {
+		proposalID = ulid.Make().String()
+	}
+
+	createdAt := p.CreatedAt
+	if createdAt == 0 && s.clock != nil {
+		createdAt = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return false, "", fmt.Errorf("db: begin InsertKnowledgeProposal tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		INSERT INTO knowledge_proposals (
+			id, project_id, session_id, source_kind, source_dedup_key,
+			dimension, target_kind, target_path, title, cue, lesson,
+			evidence_json, confidence, proposed_content,
+			lint_status, lint_report, critic_verdict, critic_notes,
+			status, applied_ref, created_at, resolved_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(source_dedup_key) DO NOTHING;`,
+		proposalID,
+		nullableTrimmedString(p.ProjectID),
+		nullableTrimmedString(p.SessionID),
+		p.SourceKind,
+		p.SourceDedupKey,
+		p.Dimension,
+		p.TargetKind,
+		p.TargetPath,
+		p.Title,
+		p.Cue,
+		p.Lesson,
+		evidenceJSON,
+		confidence,
+		p.ProposedContent,
+		lintStatus,
+		p.LintReport,
+		criticVerdict,
+		p.CriticNotes,
+		status,
+		nullableTrimmedString(p.AppliedRef),
+		createdAt,
+		nullableInt64(p.ResolvedAt),
+	)
+	if err != nil {
+		return false, "", fmt.Errorf("db: insert knowledge_proposal: %w", err)
+	}
+
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, "", fmt.Errorf("db: insert knowledge_proposal rows affected: %w", err)
+	}
+	if n == 0 {
+		var existingID string
+		if qerr := tx.QueryRowContext(ctx,
+			`SELECT id FROM knowledge_proposals WHERE source_dedup_key = ?;`,
+			p.SourceDedupKey,
+		).Scan(&existingID); qerr != nil {
+			return false, "", fmt.Errorf("db: lookup deduplicated knowledge_proposal: %w", qerr)
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			return false, "", fmt.Errorf("db: commit InsertKnowledgeProposal dedup tx: %w", cerr)
+		}
+		return false, existingID, nil
+	}
+
+	if err := tx.Commit(); err != nil {
+		return false, "", fmt.Errorf("db: commit InsertKnowledgeProposal tx: %w", err)
+	}
+	return true, proposalID, nil
+}
+
+// GetKnowledgeProposal fetches a single knowledge proposal by ID from the read-only pool.
+func (s *Store) GetKnowledgeProposal(ctx context.Context, id string) (KnowledgeProposal, error) {
+	row := s.reader.QueryRowContext(ctx,
+		`SELECT `+knowledgeProposalSelectColumns+` FROM knowledge_proposals WHERE id = ?;`,
+		id,
+	)
+	p, err := scanKnowledgeProposal(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return KnowledgeProposal{}, fmt.Errorf("%w: %s", ErrProposalNotFound, id)
+	}
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: get knowledge_proposal %s: %w", id, err)
+	}
+	return p, nil
+}
+
+// ListKnowledgeProposals lists knowledge proposals from the read-only pool, optionally filtered by status.
+// limit <= 0 defaults to 50 and is capped at 200; rows are ordered by created_at DESC, id DESC.
+func (s *Store) ListKnowledgeProposals(ctx context.Context, statusFilter string, limit int) ([]KnowledgeProposal, error) {
+	if statusFilter != "" && !isValidProposalStatus(statusFilter) {
+		return nil, fmt.Errorf("%w: invalid status filter %q", ErrInvalidProposal, statusFilter)
+	}
+	if limit <= 0 {
+		limit = defaultProposalListLimit
+	} else if limit > maxProposalListLimit {
+		limit = maxProposalListLimit
+	}
+
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if statusFilter == "" {
+		rows, err = s.reader.QueryContext(ctx,
+			`SELECT `+knowledgeProposalSelectColumns+`
+			 FROM knowledge_proposals
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT ?;`,
+			limit,
+		)
+	} else {
+		rows, err = s.reader.QueryContext(ctx,
+			`SELECT `+knowledgeProposalSelectColumns+`
+			 FROM knowledge_proposals
+			 WHERE status = ?
+			 ORDER BY created_at DESC, id DESC
+			 LIMIT ?;`,
+			statusFilter, limit,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: list knowledge_proposals: %w", err)
+	}
+
+	out := make([]KnowledgeProposal, 0)
+	for rows.Next() {
+		p, serr := scanKnowledgeProposal(rows)
+		if serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan knowledge_proposals: %w", serr), cerr)
+		}
+		out = append(out, p)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate knowledge_proposals: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close knowledge_proposals rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// UpdateKnowledgeProposalReview updates lint and critic review columns for an existing proposal.
+func (s *Store) UpdateKnowledgeProposalReview(ctx context.Context, id, lintStatus, lintReport, criticVerdict, criticNotes string) (retErr error) {
+	if !isValidProposalLintStatus(lintStatus) {
+		return fmt.Errorf("%w: invalid lint_status %q", ErrInvalidProposal, lintStatus)
+	}
+	if !isValidProposalCriticVerdict(criticVerdict) {
+		return fmt.Errorf("%w: invalid critic_verdict %q", ErrInvalidProposal, criticVerdict)
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin UpdateKnowledgeProposalReview tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_proposals
+		SET lint_status = ?, lint_report = ?, critic_verdict = ?, critic_notes = ?
+		WHERE id = ?;`,
+		lintStatus, lintReport, criticVerdict, criticNotes, id,
+	)
+	if err != nil {
+		return fmt.Errorf("db: update knowledge_proposal review %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: update knowledge_proposal review rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrProposalNotFound, id)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit UpdateKnowledgeProposalReview tx: %w", err)
+	}
+	return nil
+}
+
+// TransitionKnowledgeProposalStatus performs an atomic SQLite CAS status transition from fromStatus to toStatus.
+// When toStatus != "pending", resolved_at is populated from the store clock.
+func (s *Store) TransitionKnowledgeProposalStatus(ctx context.Context, id, fromStatus, toStatus string, appliedRef *string) (updated KnowledgeProposal, retErr error) {
+	if !isValidProposalStatus(fromStatus) {
+		return KnowledgeProposal{}, fmt.Errorf("%w: invalid fromStatus %q", ErrInvalidProposal, fromStatus)
+	}
+	if !isValidProposalStatus(toStatus) {
+		return KnowledgeProposal{}, fmt.Errorf("%w: invalid toStatus %q", ErrInvalidProposal, toStatus)
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: begin TransitionKnowledgeProposalStatus tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	var resolvedAt sql.NullInt64
+	if toStatus != "pending" && s.clock != nil {
+		resolvedAt = sql.NullInt64{Int64: s.clock.Now().Unix(), Valid: true}
+	}
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_proposals
+		SET status = ?, applied_ref = ?, resolved_at = ?
+		WHERE id = ? AND status = ?;`,
+		toStatus, nullableTrimmedString(appliedRef), resolvedAt, id, fromStatus,
+	)
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: transition knowledge_proposal %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: transition knowledge_proposal rows affected: %w", err)
+	}
+	if n == 0 {
+		var currentStatus string
+		qerr := tx.QueryRowContext(ctx,
+			`SELECT status FROM knowledge_proposals WHERE id = ?;`,
+			id,
+		).Scan(&currentStatus)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return KnowledgeProposal{}, fmt.Errorf("%w: %s", ErrProposalNotFound, id)
+		}
+		if qerr != nil {
+			return KnowledgeProposal{}, fmt.Errorf("db: inspect knowledge_proposal status %s: %w", id, qerr)
+		}
+		return KnowledgeProposal{}, fmt.Errorf("%w: status=%s expected=%s", ErrProposalAlreadyResolved, currentStatus, fromStatus)
+	}
+
+	row := tx.QueryRowContext(ctx,
+		`SELECT `+knowledgeProposalSelectColumns+` FROM knowledge_proposals WHERE id = ?;`,
+		id,
+	)
+	updated, err = scanKnowledgeProposal(row)
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: reload knowledge_proposal %s: %w", id, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: commit TransitionKnowledgeProposalStatus tx: %w", err)
+	}
+	return updated, nil
 }

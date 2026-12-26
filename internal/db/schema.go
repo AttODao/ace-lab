@@ -182,3 +182,32 @@ CREATE TABLE incident_fingerprints (
     rolling_session_id  TEXT REFERENCES sessions(id) ON DELETE SET NULL
 );
 `
+
+// schemaV3KnowledgeProposalsSQL defines the Phase 1.5 knowledge_proposals table and status index.
+const schemaV3KnowledgeProposalsSQL = `
+CREATE TABLE IF NOT EXISTS knowledge_proposals (
+    id               TEXT PRIMARY KEY,
+    project_id       TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    session_id       TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    source_kind      TEXT NOT NULL CHECK(source_kind IN ('gate_recovery','review_finding','three_strike','manual_reflect')),
+    source_dedup_key TEXT NOT NULL UNIQUE,
+    dimension        TEXT NOT NULL CHECK(dimension IN ('INV','DOM')),
+    target_kind      TEXT NOT NULL CHECK(target_kind IN ('gate','model_profile','rule','skill','fact')),
+    target_path      TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    cue              TEXT NOT NULL DEFAULT '',
+    lesson           TEXT NOT NULL,
+    evidence_json    TEXT NOT NULL DEFAULT '{}',
+    confidence       TEXT NOT NULL DEFAULT 'medium' CHECK(confidence IN ('high','medium','low')),
+    proposed_content TEXT NOT NULL,
+    lint_status      TEXT NOT NULL DEFAULT 'pending' CHECK(lint_status IN ('pending','passed','failed')),
+    lint_report      TEXT NOT NULL DEFAULT '',
+    critic_verdict   TEXT NOT NULL DEFAULT 'pending' CHECK(critic_verdict IN ('pending','pass','fail','skipped')),
+    critic_notes     TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','applied')),
+    applied_ref      TEXT,
+    created_at       INTEGER NOT NULL,
+    resolved_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_status ON knowledge_proposals(status, created_at DESC);
+`
