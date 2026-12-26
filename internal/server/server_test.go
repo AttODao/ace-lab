@@ -304,6 +304,7 @@ type envConfig struct {
 	staticFS           fs.FS
 	models             []config.ModelCatalogEntry
 	engAEnv            map[string]string
+	extraProfiles      map[string]config.ModelBehaviorProfile
 }
 
 func newTestEnv(t *testing.T, ec envConfig) *testEnv {
@@ -431,6 +432,9 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		Profiles: map[string]config.ModelBehaviorProfile{
 			"default-prof": prof,
 		},
+	}
+	for k, v := range ec.extraProfiles {
+		bundle.Profiles[k] = v
 	}
 
 	bs, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
@@ -5552,5 +5556,761 @@ func TestApproveProposalNonCancelableFinalization(t *testing.T) {
 	}
 	if reverted.Status != "pending" || reverted.AppliedRef != nil {
 		t.Fatalf("expected proposal reverted to pending with nil applied_ref, got %+v", reverted)
+	}
+}
+
+func assertUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
+	t.Helper()
+	if got.Theme != want.Theme ||
+		got.UILanguage != want.UILanguage ||
+		got.AgentLanguage != want.AgentLanguage ||
+		got.DefaultMode != want.DefaultMode ||
+		got.DefaultUnattended != want.DefaultUnattended ||
+		got.SendKey != want.SendKey ||
+		got.ThinkingDisplay != want.ThinkingDisplay ||
+		got.FontScale != want.FontScale ||
+		got.CodeWrap != want.CodeWrap ||
+		got.HideFlowSessions != want.HideFlowSessions ||
+		got.NotifyBrowser != want.NotifyBrowser ||
+		got.NotifySound != want.NotifySound {
+		t.Fatalf("UserSettings scalar mismatch:\ngot:  %+v\nwant: %+v", got, want)
+	}
+	if len(got.FeatureModels) != len(want.FeatureModels) {
+		t.Fatalf("FeatureModels len mismatch: got=%+v want=%+v", got.FeatureModels, want.FeatureModels)
+	}
+	for k, wantOv := range want.FeatureModels {
+		gotOv, ok := got.FeatureModels[k]
+		if !ok || gotOv != wantOv {
+			t.Fatalf("FeatureModels[%q] mismatch: got=%+v (ok=%v) want=%+v", k, gotOv, ok, wantOv)
+		}
+	}
+}
+
+func findFeatureSlot(t *testing.T, slots []featureSlotView, name string) featureSlotView {
+	t.Helper()
+	for _, s := range slots {
+		if s.Slot == name {
+			return s
+		}
+	}
+	t.Fatalf("feature slot %q not found in %+v", name, slots)
+	return featureSlotView{}
+}
+
+type settingsUpdatedWSPayload struct {
+	Revision         int64               `json:"revision"`
+	Settings         config.UserSettings `json:"settings"`
+	DefaultChatModel chatModelView       `json:"default_chat_model"`
+}
+
+func readSettingsWSFrame(t *testing.T, ctx context.Context, conn *websocket.Conn) (streamEventFrame, settingsUpdatedWSPayload) {
+	t.Helper()
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read settings_updated frame: %v", err)
+	}
+	var fr streamEventFrame
+	if err := json.Unmarshal(data, &fr); err != nil {
+		t.Fatalf("decode ws frame: %v (raw=%s)", err, string(data))
+	}
+	if fr.Type != "event" || fr.Seq != 0 || fr.Kind != "settings_updated" {
+		t.Fatalf("unexpected settings ws frame: %+v", fr)
+	}
+	var payload settingsUpdatedWSPayload
+	if err := json.Unmarshal([]byte(fr.Payload), &payload); err != nil {
+		t.Fatalf("decode settings_updated payload: %v (raw=%s)", err, fr.Payload)
+	}
+	return fr, payload
+}
+
+func assertSanitizedSettingsSystemInfo(t *testing.T, raw []byte, env *testEnv) {
+	t.Helper()
+	var rawMap map[string]any
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		t.Fatalf("unmarshal raw settings response: %v", err)
+	}
+	sysInfoMap, ok := rawMap["system_info"].(map[string]any)
+	if !ok {
+		t.Fatalf("system_info missing or not an object: %T", rawMap["system_info"])
+	}
+	allowedKeys := map[string]bool{
+		"engines_count":         true,
+		"projects_count":        true,
+		"quota_mode":            true,
+		"auth_enabled":          true,
+		"archive_attached":      true,
+		"disallow_models_count": true,
+	}
+	if len(sysInfoMap) != len(allowedKeys) {
+		t.Fatalf("system_info key count = %d, want %d: %+v", len(sysInfoMap), len(allowedKeys), sysInfoMap)
+	}
+	for k := range sysInfoMap {
+		if !allowedKeys[k] {
+			t.Fatalf("system_info leaked unexpected key %q: %+v", k, sysInfoMap)
+		}
+	}
+	rawStr := string(raw)
+	for _, forbidden := range []string{
+		"config_dir",
+		"data_dir",
+		"knowledge_dir",
+		"runtime_dir",
+		"archive_db_path",
+		"forgejo_webhook_secret_file",
+		"secret",
+		env.configDir,
+		env.dataDir,
+		env.secretFil,
+		env.archiveDB,
+	} {
+		if forbidden != "" && strings.Contains(rawStr, forbidden) {
+			t.Fatalf("GET /api/v1/settings leaked forbidden key/path %q in body: %s", forbidden, rawStr)
+		}
+	}
+}
+
+func TestSettingsStaleOverrideGracefulFallback(t *testing.T) {
+	cases := []struct {
+		name               string
+		override           config.FeatureModelOverride
+		mutateBundle       func(b *config.Bundle)
+		wantReasonContains string
+	}{
+		{
+			name: "disallowed_model",
+			override: config.FeatureModelOverride{
+				Engine:          "eng-a",
+				Model:           "retired-model",
+				BehaviorProfile: "default-prof",
+			},
+			mutateBundle: func(b *config.Bundle) {
+				b.Routing.DisallowModels = []string{"retired-*"}
+			},
+			wantReasonContains: "disallowed",
+		},
+		{
+			name: "removed_engine",
+			override: config.FeatureModelOverride{
+				Engine:          "eng-removed",
+				Model:           "model-x",
+				BehaviorProfile: "default-prof",
+			},
+			mutateBundle:       func(_ *config.Bundle) {},
+			wantReasonContains: "eng-removed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newTestEnv(t, envConfig{})
+			staleSettings := config.DefaultUserSettings()
+			staleSettings.FeatureModels[config.FeatureSlotChat] = tc.override
+			if err := env.store.SaveUserSettings(context.Background(), staleSettings, env.clock.Now().Unix()); err != nil {
+				t.Fatalf("SaveUserSettings stale override: %v", err)
+			}
+
+			bundle := env.server.bundle
+			tc.mutateBundle(&bundle)
+
+			reloadedSrv, err := New(Options{
+				Bundle:      bundle,
+				ConfigDir:   env.configDir,
+				Store:       env.store,
+				Blobs:       env.blobStore,
+				Clock:       env.clock,
+				FixtureMode: true,
+			})
+			if err != nil {
+				t.Fatalf("server.New with stale override failed: %v", err)
+			}
+			t.Cleanup(func() {
+				shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				defer cancel()
+				if serr := reloadedSrv.Shutdown(shutCtx); serr != nil {
+					t.Errorf("shutdown reloaded server: %v", serr)
+				}
+			})
+
+			rec := httptest.NewRecorder()
+			reloadedSrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/settings", http.NoBody))
+			if rec.Code != http.StatusOK {
+				t.Fatalf("GET /api/v1/settings status=%d body=%s", rec.Code, rec.Body.String())
+			}
+			var resp settingsResponse
+			if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+				t.Fatalf("decode GET /api/v1/settings: %v", err)
+			}
+
+			chatSlot := findFeatureSlot(t, resp.FeatureSlots, config.FeatureSlotChat)
+			if chatSlot.Overridden || chatSlot.Effective != chatSlot.Baseline {
+				t.Fatalf("chat slot expected baseline fallback: %+v", chatSlot)
+			}
+			if chatSlot.StaleReason == "" || !strings.Contains(chatSlot.StaleReason, tc.wantReasonContains) {
+				t.Fatalf("chat slot stale_reason = %q, want non-empty containing %q", chatSlot.StaleReason, tc.wantReasonContains)
+			}
+			if resp.DefaultChatModel.EngineID != chatSlot.Baseline.EngineID || resp.DefaultChatModel.ModelID != chatSlot.Baseline.ModelID {
+				t.Fatalf("default_chat_model did not fall back to baseline: got=%+v base=%+v", resp.DefaultChatModel, chatSlot.Baseline)
+			}
+
+			createRec := httptest.NewRecorder()
+			createReq := httptest.NewRequest(http.MethodPost, "/api/v1/sessions", strings.NewReader(`{}`))
+			createReq.Header.Set("Content-Type", "application/json")
+			reloadedSrv.Handler().ServeHTTP(createRec, createReq)
+			if createRec.Code != http.StatusCreated {
+				t.Fatalf("POST /api/v1/sessions with stale override status=%d body=%s", createRec.Code, createRec.Body.String())
+			}
+			var sess sessionView
+			if err := json.Unmarshal(createRec.Body.Bytes(), &sess); err != nil {
+				t.Fatalf("decode fallback session: %v", err)
+			}
+			if sess.EngineID != chatSlot.Baseline.EngineID || sess.ModelID != chatSlot.Baseline.ModelID {
+				t.Fatalf("session did not fall back to baseline: got=(%q,%q) base=(%q,%q)",
+					sess.EngineID, sess.ModelID, chatSlot.Baseline.EngineID, chatSlot.Baseline.ModelID)
+			}
+		})
+	}
+}
+
+func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
+	subscribedCh := make(chan struct{})
+	var subOnce sync.Once
+	visionTrue := true
+	env := newTestEnv(t, envConfig{
+		withArchive:    true,
+		withWebhookSec: true,
+		disallowModels: []string{"denied-*"},
+		onStreamSubscribed: func() {
+			subOnce.Do(func() { close(subscribedCh) })
+		},
+		models: []config.ModelCatalogEntry{
+			{Model: "model-a", DisplayName: "Model A", Engine: "eng-a", BehaviorProfile: "default-prof", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+			{Model: "model-b", DisplayName: "Model B", Engine: "eng-b", BehaviorProfile: "default-prof", Efforts: []string{"low", "high"}, DefaultEffort: "high", Vision: &visionTrue},
+			{Model: "model-c", DisplayName: "Model C", Engine: "eng-a", BehaviorProfile: "default-prof", Efforts: []string{"medium", "high"}, DefaultEffort: "medium"},
+		},
+	})
+
+	// 1. GET /api/v1/settings: defaults, revision 0, 3 feature slots, catalog, sanitized system_info.
+	status, raw := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings status=%d want 200 body=%s", status, string(raw))
+	}
+	var getResp settingsResponse
+	if err := json.Unmarshal(raw, &getResp); err != nil {
+		t.Fatalf("decode GET /api/v1/settings: %v", err)
+	}
+	defaults := config.DefaultUserSettings()
+	if getResp.Revision != 0 {
+		t.Fatalf("initial revision = %d, want 0", getResp.Revision)
+	}
+	assertUserSettingsEqual(t, getResp.Settings, defaults)
+	assertUserSettingsEqual(t, getResp.Defaults, defaults)
+	assertSanitizedSettingsSystemInfo(t, raw, env)
+
+	if len(getResp.FeatureSlots) != 3 {
+		t.Fatalf("feature_slots len = %d, want 3: %+v", len(getResp.FeatureSlots), getResp.FeatureSlots)
+	}
+	wantSlots := [3][2]string{
+		{config.FeatureSlotChat, string(config.RoleImplementer)},
+		{config.FeatureSlotFlowAgent, string(config.RoleImplementer)},
+		{config.FeatureSlotArchitect, string(config.RoleArchitect)},
+	}
+	for i, ws := range wantSlots {
+		sl := getResp.FeatureSlots[i]
+		if sl.Slot != ws[0] || sl.BaselineRole != ws[1] || sl.Overridden || sl.StaleReason != "" || sl.Effective != sl.Baseline {
+			t.Fatalf("feature_slots[%d] unexpected baseline: %+v", i, sl)
+		}
+	}
+	wantBaseChat := chatModelView{EngineID: "eng-a", ModelID: "model-a", DisplayName: "Model A", BehaviorProfileID: "default-prof", Effort: "medium"}
+	if getResp.DefaultChatModel != wantBaseChat {
+		t.Fatalf("default_chat_model = %+v, want %+v", getResp.DefaultChatModel, wantBaseChat)
+	}
+	foundModels := make(map[string]bool, len(getResp.AvailableModels))
+	for _, m := range getResp.AvailableModels {
+		foundModels[m.ModelID] = true
+	}
+	for _, m := range []string{"model-a", "model-b", "model-c"} {
+		if !foundModels[m] {
+			t.Fatalf("available_models missing %q: %+v", m, getResp.AvailableModels)
+		}
+	}
+	wantSysInfo := settingsSystemInfoView{EnginesCount: 2, ProjectsCount: 2, QuotaMode: "unlimited", AuthEnabled: false, ArchiveAttached: true, DisallowModelsCount: 1}
+	if getResp.SystemInfo != wantSysInfo {
+		t.Fatalf("system_info = %+v, want %+v", getResp.SystemInfo, wantSysInfo)
+	}
+
+	// Connect WS subscriber to assert live settings_updated broadcasts.
+	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream?after_seq=0"
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer wsCancel()
+	conn, wsResp, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	if wsResp != nil && wsResp.Body != nil {
+		if cerr := wsResp.Body.Close(); cerr != nil {
+			t.Fatalf("close ws upgrade body: %v", cerr)
+		}
+	}
+	defer func() {
+		if cerr := conn.CloseNow(); cerr != nil {
+			t.Logf("ws close: %v", cerr)
+		}
+	}()
+	select {
+	case <-subscribedCh:
+	case <-wsCtx.Done():
+		t.Fatalf("timed out waiting for ws stream subscription: %v", wsCtx.Err())
+	}
+
+	// 2. PATCH all 12 scalar fields + feature_models.chat + feature_models.flow_agent.
+	status, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"theme": "tokyo-night", "ui_language": "ja", "agent_language": "en",
+		"default_mode": "ask_plan", "default_unattended": true, "send_key": "ctrl_enter",
+		"thinking_display": "always_expanded", "font_scale": "comfortable",
+		"code_wrap": true, "hide_flow_sessions": false, "notify_browser": true, "notify_sound": true,
+		"feature_models": map[string]any{
+			"chat":       map[string]any{"model": "model-b", "effort": "high"},
+			"flow_agent": map[string]any{"model": "model-c", "effort": "medium"},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/settings status=%d want 200 body=%s", status, string(raw))
+	}
+	var patchResp settingsResponse
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode PATCH response: %v", err)
+	}
+	wantPatched := config.UserSettings{
+		Theme: "tokyo-night", UILanguage: "ja", AgentLanguage: "en",
+		DefaultMode: "ask_plan", DefaultUnattended: true, SendKey: "ctrl_enter",
+		ThinkingDisplay: "always_expanded", FontScale: "comfortable",
+		CodeWrap: true, HideFlowSessions: false, NotifyBrowser: true, NotifySound: true,
+		FeatureModels: map[string]config.FeatureModelOverride{
+			config.FeatureSlotChat:      {Engine: "eng-b", Model: "model-b", BehaviorProfile: "default-prof", Effort: "high"},
+			config.FeatureSlotFlowAgent: {Engine: "eng-a", Model: "model-c", BehaviorProfile: "default-prof", Effort: "medium"},
+		},
+	}
+	wantOverriddenChat := chatModelView{EngineID: "eng-b", ModelID: "model-b", DisplayName: "Model B", BehaviorProfileID: "default-prof", Effort: "high"}
+	if patchResp.Revision != 1 || patchResp.DefaultChatModel != wantOverriddenChat {
+		t.Fatalf("PATCH rev=%d chat=%+v, want rev=1 chat=%+v", patchResp.Revision, patchResp.DefaultChatModel, wantOverriddenChat)
+	}
+	assertUserSettingsEqual(t, patchResp.Settings, wantPatched)
+	if sl := findFeatureSlot(t, patchResp.FeatureSlots, config.FeatureSlotChat); !sl.Overridden || sl.Effective.ModelID != "model-b" || !sl.Effective.Vision {
+		t.Fatalf("unexpected chat slot after PATCH: %+v", sl)
+	}
+	if sl := findFeatureSlot(t, patchResp.FeatureSlots, config.FeatureSlotFlowAgent); !sl.Overridden || sl.Effective.ModelID != "model-c" {
+		t.Fatalf("unexpected flow_agent slot after PATCH: %+v", sl)
+	}
+	if sl := findFeatureSlot(t, patchResp.FeatureSlots, config.FeatureSlotArchitect); sl.Overridden {
+		t.Fatalf("architect slot should remain unoverridden: %+v", sl)
+	}
+
+	_, wsPayload1 := readSettingsWSFrame(t, wsCtx, conn)
+	if wsPayload1.Revision != 1 || wsPayload1.DefaultChatModel != wantOverriddenChat {
+		t.Fatalf("ws1 mismatch: rev=%d chat=%+v", wsPayload1.Revision, wsPayload1.DefaultChatModel)
+	}
+	assertUserSettingsEqual(t, wsPayload1.Settings, wantPatched)
+
+	// Persist check in SQLite and survival across fresh server.New on same DB.
+	loadedDB, foundDB, err := env.store.LoadUserSettings(context.Background())
+	if err != nil || !foundDB {
+		t.Fatalf("LoadUserSettings after PATCH: found=%v err=%v", foundDB, err)
+	}
+	assertUserSettingsEqual(t, loadedDB, wantPatched)
+
+	reopenedSrv, err := New(Options{Bundle: env.server.bundle, ConfigDir: env.configDir, Store: env.store, Blobs: env.blobStore, Clock: env.clock, FixtureMode: true})
+	if err != nil {
+		t.Fatalf("reopen server.New: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := reopenedSrv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("shutdown reopened server: %v", serr)
+		}
+	})
+	rec := httptest.NewRecorder()
+	reopenedSrv.Handler().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/settings", http.NoBody))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("reopened GET /api/v1/settings status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	var reopenedResp settingsResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &reopenedResp); err != nil {
+		t.Fatalf("decode reopened GET /api/v1/settings: %v", err)
+	}
+	assertUserSettingsEqual(t, reopenedResp.Settings, wantPatched)
+	if reopenedResp.DefaultChatModel != wantOverriddenChat {
+		t.Fatalf("reopened default_chat_model = %+v, want %+v", reopenedResp.DefaultChatModel, wantOverriddenChat)
+	}
+
+	// 3. Clearing a single slot via {"feature_models": {"chat": null}} removes only chat while keeping flow_agent.
+	status, raw = env.doRawJSON(http.MethodPatch, "/api/v1/settings", `{"feature_models":{"chat":null}}`, nil)
+	if status != http.StatusOK {
+		t.Fatalf("PATCH clear chat status=%d body=%s", status, string(raw))
+	}
+	var clearResp settingsResponse
+	if err := json.Unmarshal(raw, &clearResp); err != nil {
+		t.Fatalf("decode clear chat response: %v", err)
+	}
+	wantAfterClear := config.CloneUserSettings(wantPatched)
+	delete(wantAfterClear.FeatureModels, config.FeatureSlotChat)
+	if clearResp.Revision != 2 || clearResp.DefaultChatModel != wantBaseChat {
+		t.Fatalf("clear chat rev=%d chat=%+v, want rev=2 chat=%+v", clearResp.Revision, clearResp.DefaultChatModel, wantBaseChat)
+	}
+	assertUserSettingsEqual(t, clearResp.Settings, wantAfterClear)
+	if sl := findFeatureSlot(t, clearResp.FeatureSlots, config.FeatureSlotChat); sl.Overridden || sl.Effective != sl.Baseline {
+		t.Fatalf("chat slot should revert to baseline: %+v", sl)
+	}
+	if sl := findFeatureSlot(t, clearResp.FeatureSlots, config.FeatureSlotFlowAgent); !sl.Overridden || sl.Effective.ModelID != "model-c" {
+		t.Fatalf("flow_agent slot should remain overridden: %+v", sl)
+	}
+	_, wsPayload2 := readSettingsWSFrame(t, wsCtx, conn)
+	if wsPayload2.Revision != 2 || wsPayload2.DefaultChatModel != wantBaseChat {
+		t.Fatalf("ws2 mismatch: rev=%d chat=%+v", wsPayload2.Revision, wsPayload2.DefaultChatModel)
+	}
+	assertUserSettingsEqual(t, wsPayload2.Settings, wantAfterClear)
+
+	// 4. DELETE /api/v1/settings resets to defaults, increments revision, broadcasts WS, and persists reset.
+	status, raw = env.doJSON(http.MethodDelete, "/api/v1/settings", nil)
+	if status != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/settings status=%d body=%s", status, string(raw))
+	}
+	var delResp settingsResponse
+	if err := json.Unmarshal(raw, &delResp); err != nil {
+		t.Fatalf("decode DELETE response: %v", err)
+	}
+	if delResp.Revision != 3 || delResp.DefaultChatModel != wantBaseChat {
+		t.Fatalf("DELETE rev=%d chat=%+v, want rev=3 chat=%+v", delResp.Revision, delResp.DefaultChatModel, wantBaseChat)
+	}
+	assertUserSettingsEqual(t, delResp.Settings, defaults)
+	_, wsPayload3 := readSettingsWSFrame(t, wsCtx, conn)
+	if wsPayload3.Revision != 3 || wsPayload3.DefaultChatModel != wantBaseChat {
+		t.Fatalf("ws3 mismatch: rev=%d chat=%+v", wsPayload3.Revision, wsPayload3.DefaultChatModel)
+	}
+	assertUserSettingsEqual(t, wsPayload3.Settings, defaults)
+	if loadedAfterDel, foundAfterDel, err := env.store.LoadUserSettings(context.Background()); err != nil || foundAfterDel {
+		t.Fatalf("LoadUserSettings after DELETE: found=%v err=%v settings=%+v", foundAfterDel, err, loadedAfterDel)
+	}
+}
+
+func TestSettingsPatchRejectionsZeroSideEffects(t *testing.T) {
+	roProf := config.ModelBehaviorProfile{ProfileID: "ro-prof"}
+	roProf.EditStrategy.Mode = "read_only"
+	roProf.EditStrategy.MaxSingleEditLines = 50
+	roProf.EditStrategy.BlockShellFileMutation = true
+	roProf.ToolPreset.Preset = "minimal"
+	roProf.ToolPreset.ToolOutputMaxLines = 80
+	roProf.ContextPolicy.PruneAfterTurns = 2
+	roProf.ContextPolicy.HandoffThresholdPct = 75
+	roProf.ContextPolicy.MaxActiveSkills = 2
+	roProf.WorkflowPolicy.RequirePlanAboveFiles = 3
+	roProf.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
+	roProf.WorkflowPolicy.ReviewStrictness = "standard"
+
+	env := newTestEnv(t, envConfig{
+		disallowModels: []string{"blocked-*"},
+		extraProfiles:  map[string]config.ModelBehaviorProfile{"ro-prof": roProf},
+		models: []config.ModelCatalogEntry{
+			{Model: "model-a", DisplayName: "Model A", Engine: "eng-a", BehaviorProfile: "default-prof", Efforts: []string{"low", "medium"}, DefaultEffort: "medium"},
+		},
+	})
+
+	// Seed a known non-default persisted state and advance clock so any DB write would mutate updated_at too.
+	seedStatus, seedRaw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"theme":     "gruvbox-dark",
+		"code_wrap": true,
+	})
+	if seedStatus != http.StatusOK {
+		t.Fatalf("seed PATCH status=%d body=%s", seedStatus, string(seedRaw))
+	}
+	env.clock.Advance(10 * time.Second)
+
+	type dbSettingsSnap struct {
+		rowCount  int
+		valueJSON string
+		updatedAt int64
+	}
+	readDBSnap := func() dbSettingsSnap {
+		t.Helper()
+		var snap dbSettingsSnap
+		if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM app_settings;`).Scan(&snap.rowCount); err != nil {
+			t.Fatalf("count app_settings: %v", err)
+		}
+		if err := env.store.Reader().QueryRow(
+			`SELECT value_json, updated_at FROM app_settings WHERE key = ?;`,
+			db.UserSettingsKey,
+		).Scan(&snap.valueJSON, &snap.updatedAt); err != nil {
+			t.Fatalf("select app_settings: %v", err)
+		}
+		return snap
+	}
+
+	baseSnap := readDBSnap()
+	baseSettings, baseRev := env.server.CurrentSettings()
+	if baseRev != 1 {
+		t.Fatalf("seed revision = %d, want 1", baseRev)
+	}
+
+	sub := env.bus.Subscribe(64)
+	defer sub.Close()
+	drainWSCount := func() int {
+		count := 0
+		for {
+			select {
+			case <-sub.C():
+				count++
+			default:
+				return count
+			}
+		}
+	}
+
+	cases := []struct {
+		name       string
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{name: "unknown_json_key", body: `{"unknown_key":true}`, wantStatus: http.StatusBadRequest, wantCode: "bad_request"},
+		{name: "malformed_json", body: `{"theme":`, wantStatus: http.StatusBadRequest, wantCode: "bad_request"},
+		{name: "empty_body", body: ``, wantStatus: http.StatusBadRequest, wantCode: "bad_request"},
+		{name: "invalid_theme", body: `{"theme":"neon-pink"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_ui_language", body: `{"ui_language":"fr"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_agent_language", body: `{"agent_language":"de"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_default_mode", body: `{"default_mode":"yolo"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_send_key", body: `{"send_key":"shift_enter"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_thinking_display", body: `{"thinking_display":"hidden"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_font_scale", body: `{"font_scale":"giant"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "unknown_feature_slot_fast", body: `{"feature_models":{"fast":{"model":"model-a"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_slot"},
+		{name: "disallowed_model", body: `{"feature_models":{"chat":{"engine":"eng-a","model":"blocked-v1","behavior_profile":"default-prof"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "disallowed_model"},
+		{name: "unknown_engine", body: `{"feature_models":{"chat":{"engine":"eng-missing","model":"model-a","behavior_profile":"default-prof"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "unknown_engine"},
+		{name: "unknown_profile", body: `{"feature_models":{"chat":{"engine":"eng-a","model":"model-a","behavior_profile":"prof-missing"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "unknown_profile"},
+		{name: "read_only_profile_on_chat", body: `{"feature_models":{"chat":{"engine":"eng-a","model":"model-a","behavior_profile":"ro-prof"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_profile"},
+		{name: "invalid_effort_token", body: `{"feature_models":{"chat":{"model":"model-a","effort":"ultra"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_effort"},
+		{name: "unsupported_catalog_effort", body: `{"feature_models":{"chat":{"model":"model-a","effort":"xhigh"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_effort"},
+		{name: "partial_failure_atomicity", body: `{"theme":"tokyo-night","feature_models":{"fast":{"model":"model-a"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_slot"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			headers := map[string]string{"Content-Type": "application/json"}
+			st, body := env.doRawJSON(http.MethodPatch, "/api/v1/settings", tc.body, headers)
+			if st != tc.wantStatus {
+				t.Fatalf("status=%d want=%d body=%s", st, tc.wantStatus, string(body))
+			}
+			assertAPIErrorEnvelope(t, body, tc.wantCode)
+
+			if wsBroadcasts := drainWSCount(); wsBroadcasts != 0 {
+				t.Fatalf("ws broadcasts = %d, want 0 on rejected PATCH", wsBroadcasts)
+			}
+			afterSnap := readDBSnap()
+			dbMutations := 0
+			if afterSnap != baseSnap {
+				dbMutations = 1
+			}
+			if dbMutations != 0 {
+				t.Fatalf("db mutations = %d, want 0: before=%+v after=%+v", dbMutations, baseSnap, afterSnap)
+			}
+			curSettings, curRev := env.server.CurrentSettings()
+			if curRev != baseRev {
+				t.Fatalf("settings revision mutated from %d to %d on rejected PATCH", baseRev, curRev)
+			}
+			assertUserSettingsEqual(t, curSettings, baseSettings)
+		})
+	}
+}
+
+func TestSettingsConcurrentPatchNoLostUpdates(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	patches := []string{
+		`{"theme":"catppuccin-mocha"}`,
+		`{"send_key":"ctrl_enter"}`,
+		`{"code_wrap":true}`,
+		`{"font_scale":"compact"}`,
+		`{"notify_sound":true}`,
+	}
+	type patchResult struct {
+		status   int
+		revision int64
+		body     string
+		err      error
+	}
+	results := make([]patchResult, len(patches))
+
+	var ready sync.WaitGroup
+	var done sync.WaitGroup
+	start := make(chan struct{})
+	client := env.ts.Client()
+
+	for i, payload := range patches {
+		ready.Add(1)
+		done.Add(1)
+		go func(idx int, rawBody string) {
+			defer done.Done()
+			ready.Done()
+			<-start
+
+			req, err := http.NewRequest(http.MethodPatch, env.ts.URL+"/api/v1/settings", strings.NewReader(rawBody))
+			if err != nil {
+				results[idx] = patchResult{err: err}
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, err := client.Do(req)
+			if err != nil {
+				results[idx] = patchResult{err: err}
+				return
+			}
+			data, rerr := io.ReadAll(resp.Body)
+			cerr := resp.Body.Close()
+			if rerr != nil || cerr != nil {
+				results[idx] = patchResult{err: fmt.Errorf("read=%v close=%v", rerr, cerr)}
+				return
+			}
+			var decoded settingsResponse
+			if jerr := json.Unmarshal(data, &decoded); jerr != nil {
+				results[idx] = patchResult{status: resp.StatusCode, body: string(data), err: jerr}
+				return
+			}
+			results[idx] = patchResult{
+				status:   resp.StatusCode,
+				revision: decoded.Revision,
+				body:     string(data),
+			}
+		}(i, payload)
+	}
+
+	ready.Wait()
+	close(start)
+	done.Wait()
+
+	seenRevs := make(map[int64]bool, len(patches))
+	for i, res := range results {
+		if res.err != nil {
+			t.Fatalf("goroutine %d error: %v (status=%d body=%s)", i, res.err, res.status, res.body)
+		}
+		if res.status != http.StatusOK {
+			t.Fatalf("goroutine %d status=%d want 200 body=%s", i, res.status, res.body)
+		}
+		if res.revision < 1 || res.revision > int64(len(patches)) || seenRevs[res.revision] {
+			t.Fatalf("goroutine %d invalid or duplicate revision=%d (seen=%v)", i, res.revision, seenRevs)
+		}
+		seenRevs[res.revision] = true
+	}
+
+	status, raw := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings status=%d body=%s", status, string(raw))
+	}
+	var finalResp settingsResponse
+	if err := json.Unmarshal(raw, &finalResp); err != nil {
+		t.Fatalf("decode final GET /api/v1/settings: %v", err)
+	}
+	if finalResp.Revision != int64(len(patches)) {
+		t.Fatalf("final revision = %d, want %d", finalResp.Revision, len(patches))
+	}
+
+	wantFinal := config.DefaultUserSettings()
+	wantFinal.Theme = "catppuccin-mocha"
+	wantFinal.SendKey = "ctrl_enter"
+	wantFinal.CodeWrap = true
+	wantFinal.FontScale = "compact"
+	wantFinal.NotifySound = true
+	assertUserSettingsEqual(t, finalResp.Settings, wantFinal)
+
+	memSettings, memRev := env.server.CurrentSettings()
+	if memRev != finalResp.Revision {
+		t.Fatalf("in-memory revision = %d, want %d", memRev, finalResp.Revision)
+	}
+	assertUserSettingsEqual(t, memSettings, wantFinal)
+
+	dbSettings, found, err := env.store.LoadUserSettings(context.Background())
+	if err != nil || !found {
+		t.Fatalf("LoadUserSettings after concurrent PATCH: found=%v err=%v", found, err)
+	}
+	assertUserSettingsEqual(t, dbSettings, memSettings)
+}
+
+func TestSettingsBootstrapAndSessionCreationDefaults(t *testing.T) {
+	env := newTestEnv(t, envConfig{
+		models: []config.ModelCatalogEntry{
+			{Model: "model-a", DisplayName: "Model A", Engine: "eng-a", BehaviorProfile: "default-prof", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+			{Model: "model-alt", DisplayName: "Model Alt", Engine: "eng-b", BehaviorProfile: "default-prof", Efforts: []string{"low", "high"}, DefaultEffort: "high"},
+		},
+	})
+
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"default_mode":       "ask_plan",
+		"default_unattended": true,
+		"feature_models": map[string]any{
+			"chat": map[string]any{"model": "model-alt", "effort": "high"},
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/settings status=%d body=%s", st, string(raw))
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(raw))
+	}
+	var boot struct {
+		Settings         config.UserSettings `json:"settings"`
+		SettingsRevision int64               `json:"settings_revision"`
+		DefaultChatModel chatModelView       `json:"default_chat_model"`
+	}
+	if err := json.Unmarshal(raw, &boot); err != nil {
+		t.Fatalf("decode GET /api/v1/bootstrap: %v", err)
+	}
+	if boot.SettingsRevision != 1 {
+		t.Fatalf("bootstrap settings_revision = %d, want 1", boot.SettingsRevision)
+	}
+	if boot.Settings.DefaultMode != "ask_plan" || !boot.Settings.DefaultUnattended {
+		t.Fatalf("bootstrap settings defaults mismatch: %+v", boot.Settings)
+	}
+	wantChat := chatModelView{
+		EngineID:          "eng-b",
+		ModelID:           "model-alt",
+		DisplayName:       "Model Alt",
+		BehaviorProfileID: "default-prof",
+		Effort:            "high",
+	}
+	if boot.DefaultChatModel != wantChat {
+		t.Fatalf("bootstrap default_chat_model = %+v, want %+v", boot.DefaultChatModel, wantChat)
+	}
+
+	// POST /api/v1/sessions with {} inherits mode="ask_plan", unattended_mode=true, and overridden chat model.
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions {} status=%d want 201 body=%s", st, string(raw))
+	}
+	var inherited sessionView
+	if err := json.Unmarshal(raw, &inherited); err != nil {
+		t.Fatalf("decode inherited session: %v", err)
+	}
+	if inherited.Mode != "ask_plan" || !inherited.UnattendedMode {
+		t.Fatalf("inherited session mode/unattended mismatch: mode=%q unattended=%v", inherited.Mode, inherited.UnattendedMode)
+	}
+	if inherited.EngineID != "eng-b" || inherited.ModelID != "model-alt" || inherited.BehaviorProfileID != "default-prof" || inherited.Effort != "high" {
+		t.Fatalf("inherited session model mismatch: engine=%q model=%q profile=%q effort=%q",
+			inherited.EngineID, inherited.ModelID, inherited.BehaviorProfileID, inherited.Effort)
+	}
+
+	// POST /api/v1/sessions with explicit {"mode":"act","unattended_mode":false} respects explicit false (*bool).
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"mode":"act","unattended_mode":false}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions explicit false status=%d want 201 body=%s", st, string(raw))
+	}
+	var explicit sessionView
+	if err := json.Unmarshal(raw, &explicit); err != nil {
+		t.Fatalf("decode explicit session: %v", err)
+	}
+	if explicit.Mode != "act" || explicit.UnattendedMode {
+		t.Fatalf("explicit override mismatch: mode=%q unattended=%v (want act, false)", explicit.Mode, explicit.UnattendedMode)
+	}
+	if explicit.EngineID != "eng-b" || explicit.ModelID != "model-alt" || explicit.Effort != "high" {
+		t.Fatalf("explicit session should still inherit overridden chat model: engine=%q model=%q effort=%q",
+			explicit.EngineID, explicit.ModelID, explicit.Effort)
 	}
 }
