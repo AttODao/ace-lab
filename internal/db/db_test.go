@@ -2544,3 +2544,487 @@ func TestMigrationV3ToV4AppSettingsIdempotent(t *testing.T) {
 		t.Fatalf("legacy v3 session title = %q, want %q", sessTitle, "Legacy V3 Session")
 	}
 }
+
+const legacyV3KnowledgeProposalsSQL = `
+CREATE TABLE IF NOT EXISTS knowledge_proposals (
+    id               TEXT PRIMARY KEY,
+    project_id       TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    session_id       TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    source_kind      TEXT NOT NULL CHECK(source_kind IN ('gate_recovery','review_finding','three_strike','manual_reflect')),
+    source_dedup_key TEXT NOT NULL UNIQUE,
+    dimension        TEXT NOT NULL CHECK(dimension IN ('INV','DOM')),
+    target_kind      TEXT NOT NULL CHECK(target_kind IN ('gate','model_profile','rule','skill','fact')),
+    target_path      TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    cue              TEXT NOT NULL DEFAULT '',
+    lesson           TEXT NOT NULL,
+    evidence_json    TEXT NOT NULL DEFAULT '{}',
+    confidence       TEXT NOT NULL DEFAULT 'medium' CHECK(confidence IN ('high','medium','low')),
+    proposed_content TEXT NOT NULL,
+    lint_status      TEXT NOT NULL DEFAULT 'pending' CHECK(lint_status IN ('pending','passed','failed')),
+    lint_report      TEXT NOT NULL DEFAULT '',
+    critic_verdict   TEXT NOT NULL DEFAULT 'pending' CHECK(critic_verdict IN ('pending','pass','fail','skipped')),
+    critic_notes     TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','applied')),
+    applied_ref      TEXT,
+    created_at       INTEGER NOT NULL,
+    resolved_at      INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_status ON knowledge_proposals(status, created_at DESC);
+`
+
+func TestMigrationV4ToV5KnowledgeProposalsSourcesAndIdempotency(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v4.db")
+
+	// 1. Build a pre-existing v4 database with the legacy 4-value source_kind CHECK constraint.
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v4 fixture: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, schemaV1SQL); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("apply v1 base schema: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, legacyV3KnowledgeProposalsSQL); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("apply legacy v3 knowledge_proposals schema: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, schemaV4AppSettingsSQL); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("apply v4 app_settings schema: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, 1700000000), (2, 1700000001), (3, 1700000002), (4, 1700000003);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("record v1..v4 migrations: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('p-v4', 'PV4', 'app', 'Legacy V4 Proj', '/tmp/legacy-v4', 'blue', 1700000000);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("seed legacy v4 project: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO sessions(
+			id, primary_project_id, linked_project_ids, title, source, worktree_path,
+			engine_id, model_id, effort, behavior_profile_id, attention_state, updated_at
+		) VALUES ('s-v4', 'p-v4', '[]', 'Legacy V4 Session', 'web', '/tmp/wt-v4', 'eng', 'mod', 'high', 'prof', 'idle', 1700000000);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("seed legacy v4 session: %v", errors.Join(err, cerr))
+	}
+	// Seed existing v4 rows: one with valid project_id/session_id and resolved metadata, one with NULL FKs.
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO knowledge_proposals (
+			id, project_id, session_id, source_kind, source_dedup_key,
+			dimension, target_kind, target_path, title, cue, lesson,
+			evidence_json, confidence, proposed_content,
+			lint_status, lint_report, critic_verdict, critic_notes,
+			status, applied_ref, created_at, resolved_at
+		) VALUES
+		(
+			'kp-legacy-1', 'p-v4', 's-v4', 'gate_recovery', 'dedup:legacy:1',
+			'INV', 'rule', '.ace/rules/legacy.md', 'Legacy Rule', 'legacy cue', 'Legacy lesson',
+			'{"turn":1}', 'high', 'Never regress.',
+			'passed', 'lint ok', 'pass', 'critic ok',
+			'applied', 'commit:abc123', 1700000100, 1700000200
+		),
+		(
+			'kp-legacy-2', NULL, NULL, 'manual_reflect', 'dedup:legacy:2',
+			'DOM', 'fact', '.ace/facts.md', 'Legacy Fact', '', 'Global domain fact',
+			'{}', 'medium', 'Fact body.',
+			'pending', '', 'pending', '',
+			'pending', NULL, 1700000150, NULL
+		);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("seed legacy knowledge_proposals: %v", errors.Join(err, cerr))
+	}
+	// Prove legacy v4 CHECK constraint rejects the new source_kind before migration.
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, created_at)
+		VALUES ('pre-check-fail','tool_failure','dedup:pre:fail','INV','rule','a','t','l','c',1);`); err == nil {
+		cerr := rawDB.Close()
+		t.Fatalf("expected legacy v4 CHECK constraint to reject tool_failure before migration (close err=%v)", cerr)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	// Seed a legacy row with orphaned project_id/session_id (with foreign_keys=0) to prove v5 CASE guard sanitizes dangling refs.
+	orphanDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=foreign_keys(0)"))
+	if err != nil {
+		t.Fatalf("sql.Open orphan seed conn: %v", err)
+	}
+	if _, err := orphanDB.ExecContext(ctx, `
+		INSERT INTO knowledge_proposals (
+			id, project_id, session_id, source_kind, source_dedup_key,
+			dimension, target_kind, target_path, title, cue, lesson,
+			evidence_json, confidence, proposed_content,
+			lint_status, lint_report, critic_verdict, critic_notes,
+			status, applied_ref, created_at, resolved_at
+		) VALUES (
+			'kp-legacy-orphan', 'deleted-proj', 'deleted-sess', 'three_strike', 'dedup:legacy:orphan',
+			'INV', 'gate', '.ace/gates.toml', 'Orphaned Legacy Row', 'cue', 'Lesson preserved',
+			'{"legacy":true}', 'low', 'Gate rule',
+			'pending', '', 'skipped', 'n/a',
+			'pending', NULL, 1700000175, NULL
+		);`); err != nil {
+		cerr := orphanDB.Close()
+		t.Fatalf("seed orphaned legacy proposal: %v", errors.Join(err, cerr))
+	}
+	if err := orphanDB.Close(); err != nil {
+		t.Fatalf("close orphanDB: %v", err)
+	}
+
+	// 2. Open with db.Open -> must apply migration v5 atomically, preserving rows, index, and pragmas.
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	clk := config.NewFakeClock(time.Unix(1700004000, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open (v4 -> v5): %v", err)
+	}
+
+	var migV5Count, idxCount, tmpTableCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 5;`).Scan(&migV5Count); err != nil {
+		cerr := store.Close()
+		t.Fatalf("query migration v5: %v", errors.Join(err, cerr))
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_proposals_status';`).Scan(&idxCount); err != nil {
+		cerr := store.Close()
+		t.Fatalf("query status index: %v", errors.Join(err, cerr))
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_proposals_v5_new';`).Scan(&tmpTableCount); err != nil {
+		cerr := store.Close()
+		t.Fatalf("query staging table: %v", errors.Join(err, cerr))
+	}
+	if migV5Count != 1 || idxCount != 1 || tmpTableCount != 0 {
+		cerr := store.Close()
+		t.Fatalf("post-v5 schema state: migV5=%d idx=%d staging=%d, want 1, 1, 0 (close err=%v)", migV5Count, idxCount, tmpTableCount, cerr)
+	}
+
+	var writerFK, readerFK, readerQO int
+	if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+		cerr := store.Close()
+		t.Fatalf("writer foreign_keys: %v", errors.Join(err, cerr))
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+		cerr := store.Close()
+		t.Fatalf("reader foreign_keys: %v", errors.Join(err, cerr))
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+		cerr := store.Close()
+		t.Fatalf("reader query_only: %v", errors.Join(err, cerr))
+	}
+	if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+		cerr := store.Close()
+		t.Fatalf("pragmas after v5: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1 (close err=%v)", writerFK, readerFK, readerQO, cerr)
+	}
+	if _, err := store.Reader().ExecContext(ctx, `DELETE FROM knowledge_proposals;`); err == nil {
+		cerr := store.Close()
+		t.Fatalf("expected reader query_only=1 to reject writes on knowledge_proposals (close err=%v)", cerr)
+	}
+
+	// Verify all 3 pre-existing rows survived with exact fields.
+	got1, err := store.GetKnowledgeProposal(ctx, "kp-legacy-1")
+	if err != nil {
+		cerr := store.Close()
+		t.Fatalf("GetKnowledgeProposal kp-legacy-1: %v", errors.Join(err, cerr))
+	}
+	if got1.ProjectID == nil || *got1.ProjectID != "p-v4" ||
+		got1.SessionID == nil || *got1.SessionID != "s-v4" ||
+		got1.SourceKind != "gate_recovery" ||
+		got1.AppliedRef == nil || *got1.AppliedRef != "commit:abc123" ||
+		got1.ResolvedAt == nil || *got1.ResolvedAt != 1700000200 ||
+		got1.Status != "applied" || got1.LintStatus != "passed" || got1.CriticVerdict != "pass" {
+		cerr := store.Close()
+		t.Fatalf("kp-legacy-1 fields mismatch after v5 migration: %+v (close err=%v)", got1, cerr)
+	}
+	got2, err := store.GetKnowledgeProposal(ctx, "kp-legacy-2")
+	if err != nil {
+		cerr := store.Close()
+		t.Fatalf("GetKnowledgeProposal kp-legacy-2: %v", errors.Join(err, cerr))
+	}
+	if got2.ProjectID != nil || got2.SessionID != nil || got2.SourceKind != "manual_reflect" || got2.Dimension != "DOM" {
+		cerr := store.Close()
+		t.Fatalf("kp-legacy-2 fields mismatch after v5 migration: %+v (close err=%v)", got2, cerr)
+	}
+	gotOrphan, err := store.GetKnowledgeProposal(ctx, "kp-legacy-orphan")
+	if err != nil {
+		cerr := store.Close()
+		t.Fatalf("GetKnowledgeProposal kp-legacy-orphan: %v", errors.Join(err, cerr))
+	}
+	if gotOrphan.ProjectID != nil || gotOrphan.SessionID != nil || gotOrphan.SourceKind != "three_strike" || gotOrphan.Lesson != "Lesson preserved" {
+		cerr := store.Close()
+		t.Fatalf("kp-legacy-orphan fields mismatch after v5 migration: %+v (close err=%v)", gotOrphan, cerr)
+	}
+
+	// 3. Insert and query all 6 new source_kind values cleanly.
+	newSourceKinds := []string{
+		"tool_failure",
+		"human_unlock",
+		"visual_failure",
+		"handoff_error",
+		"flow_repair",
+		"post_apply_rollback",
+	}
+	newIDs := make(map[string]string, len(newSourceKinds))
+	for i, sk := range newSourceKinds {
+		p := validTestProposal("dedup:v5:" + sk)
+		p.ProjectID = strPtr("p-v4")
+		p.SessionID = strPtr("s-v4")
+		p.SourceKind = sk
+		p.Title = "Signal " + sk
+		p.CreatedAt = clk.Now().Unix() + int64(i)
+		ins, id, ierr := store.InsertKnowledgeProposal(ctx, p)
+		if ierr != nil || !ins || id == "" {
+			cerr := store.Close()
+			t.Fatalf("InsertKnowledgeProposal(%s) = (ins=%v, id=%q, err=%v)", sk, ins, id, errors.Join(ierr, cerr))
+		}
+		fetched, gerr := store.GetKnowledgeProposal(ctx, id)
+		if gerr != nil {
+			cerr := store.Close()
+			t.Fatalf("GetKnowledgeProposal(%s): %v", sk, errors.Join(gerr, cerr))
+		}
+		if fetched.SourceKind != sk || fetched.Title != "Signal "+sk {
+			cerr := store.Close()
+			t.Fatalf("fetched %s mismatch: %+v (close err=%v)", sk, fetched, cerr)
+		}
+		newIDs[sk] = id
+	}
+
+	// 4. Reject invalid source_kind via both Go validation and SQLite CHECK with 0 extra rows committed.
+	var countBeforeInvalid int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_proposals;`).Scan(&countBeforeInvalid); err != nil {
+		cerr := store.Close()
+		t.Fatalf("count before invalid: %v", errors.Join(err, cerr))
+	}
+	if countBeforeInvalid != 9 {
+		cerr := store.Close()
+		t.Fatalf("row count before invalid = %d, want 9 (close err=%v)", countBeforeInvalid, cerr)
+	}
+	badP := validTestProposal("dedup:v5:invalid")
+	badP.SourceKind = "not_a_valid_signal"
+	if ins, id, err := store.InsertKnowledgeProposal(ctx, badP); !errors.Is(err, ErrInvalidProposal) || ins || id != "" {
+		cerr := store.Close()
+		t.Fatalf("Go validation invalid source_kind = (ins=%v, id=%q, err=%v), want ErrInvalidProposal (close err=%v)", ins, id, err, cerr)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, created_at)
+		VALUES ('ck-v5-bad','not_a_valid_signal','dedup:v5:sqlbad','INV','rule','a','t','l','c',1);`); err == nil {
+		cerr := store.Close()
+		t.Fatalf("expected SQLite CHECK constraint to reject invalid source_kind after v5 (close err=%v)", cerr)
+	}
+	var countAfterInvalid int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_proposals;`).Scan(&countAfterInvalid); err != nil {
+		cerr := store.Close()
+		t.Fatalf("count after invalid: %v", errors.Join(err, cerr))
+	}
+	if countAfterInvalid != countBeforeInvalid {
+		cerr := store.Close()
+		t.Fatalf("row count mutated after rejected inserts: got %d want %d (close err=%v)", countAfterInvalid, countBeforeInvalid, cerr)
+	}
+
+	// 5. Remove version 5 marker and reopen to prove migration v5 is idempotent and preserves all rows.
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 5;`); err != nil {
+		cerr := store.Close()
+		t.Fatalf("delete v5 marker: %v", errors.Join(err, cerr))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store before idempotent v5 reopen: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open idempotent v5 reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := reopened.Close(); cerr != nil {
+			t.Errorf("close reopened v5 store: %v", cerr)
+		}
+	})
+
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 5;`).Scan(&migV5Count); err != nil {
+		t.Fatalf("recheck v5 marker: %v", err)
+	}
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_proposals_status';`).Scan(&idxCount); err != nil {
+		t.Fatalf("recheck status index: %v", err)
+	}
+	if migV5Count != 1 || idxCount != 1 {
+		t.Fatalf("after idempotent v5 reopen: migV5=%d idx=%d, want 1, 1", migV5Count, idxCount)
+	}
+	var countAfterReopen int
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_proposals;`).Scan(&countAfterReopen); err != nil {
+		t.Fatalf("count after reopen: %v", err)
+	}
+	if countAfterReopen != 9 {
+		t.Fatalf("row count after idempotent v5 reopen = %d, want 9", countAfterReopen)
+	}
+	for _, sk := range newSourceKinds {
+		got, err := reopened.GetKnowledgeProposal(ctx, newIDs[sk])
+		if err != nil {
+			t.Fatalf("GetKnowledgeProposal(%s) after reopen: %v", sk, err)
+		}
+		if got.SourceKind != sk {
+			t.Fatalf("reopened %s source_kind = %q, want %q", sk, got.SourceKind, sk)
+		}
+	}
+
+	// Verify FK ON DELETE SET NULL still holds on the rebuilt v5 table.
+	if err := reopened.DeleteSession(ctx, "s-v4"); err != nil {
+		t.Fatalf("DeleteSession s-v4: %v", err)
+	}
+	afterSessDel, err := reopened.GetKnowledgeProposal(ctx, "kp-legacy-1")
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal kp-legacy-1 after DeleteSession: %v", err)
+	}
+	if afterSessDel.SessionID != nil || afterSessDel.ProjectID == nil || *afterSessDel.ProjectID != "p-v4" {
+		t.Fatalf("kp-legacy-1 after DeleteSession: project_id=%v session_id=%v, want p-v4, nil", afterSessDel.ProjectID, afterSessDel.SessionID)
+	}
+}
+
+func TestMigrationV3ToV5KnowledgeProposalsSources(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v3-to-v5.db")
+
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v3 fixture: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, schemaV1SQL); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("apply v1 schema: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, legacyV3KnowledgeProposalsSQL); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("apply legacy v3 schema: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, 1700000000), (2, 1700000001), (3, 1700000002);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("record v1..v3 migrations: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, created_at)
+		VALUES ('kp-v3-keep','review_finding','dedup:v3:keep','INV','rule','.ace/rules/v3.md','V3 Rule','V3 lesson','V3 content',1700000050);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("seed v3 proposal: %v", errors.Join(err, cerr))
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	clk := config.NewFakeClock(time.Unix(1700005000, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open (v3 -> v5): %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close v3->v5 store: %v", cerr)
+		}
+	})
+
+	var mig45 int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (4, 5);`).Scan(&mig45); err != nil {
+		t.Fatalf("query v4/v5 markers: %v", err)
+	}
+	if mig45 != 2 {
+		t.Fatalf("v4/v5 migration count = %d, want 2", mig45)
+	}
+	kept, err := store.GetKnowledgeProposal(ctx, "kp-v3-keep")
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal kp-v3-keep: %v", err)
+	}
+	if kept.SourceKind != "review_finding" || kept.Title != "V3 Rule" {
+		t.Fatalf("v3 proposal mismatch after v5 upgrade: %+v", kept)
+	}
+	p := validTestProposal("dedup:v3to5:rollback")
+	p.SourceKind = "post_apply_rollback"
+	ins, id, err := store.InsertKnowledgeProposal(ctx, p)
+	if err != nil || !ins || id == "" {
+		t.Fatalf("insert post_apply_rollback on v3->v5 DB: ins=%v id=%q err=%v", ins, id, err)
+	}
+}
+
+func TestReadAttachmentBlobRoundTripAndNilStore(t *testing.T) {
+	store, _, _ := openTestStore(t)
+	ctx := context.Background()
+
+	// 1. Small uncompressed blob round-trip.
+	smallData := []byte("hello multi-signal attachment payload")
+	smallRec, err := store.PutAndRecordBlob(ctx, smallData, "text/plain")
+	if err != nil {
+		t.Fatalf("PutAndRecordBlob small: %v", err)
+	}
+	gotMIME, gotData, err := store.ReadAttachmentBlob(ctx, smallRec.SHA256)
+	if err != nil {
+		t.Fatalf("ReadAttachmentBlob small: %v", err)
+	}
+	if gotMIME != "text/plain" || !bytes.Equal(gotData, smallData) {
+		t.Fatalf("small ReadAttachmentBlob = (%q, %q), want (%q, %q)", gotMIME, gotData, "text/plain", smallData)
+	}
+
+	// Prefixed digests normalize cleanly.
+	gotMIMEPref, gotDataPref, err := store.ReadAttachmentBlob(ctx, "cas:sha256:"+smallRec.SHA256)
+	if err != nil {
+		t.Fatalf("ReadAttachmentBlob prefixed: %v", err)
+	}
+	if gotMIMEPref != "text/plain" || !bytes.Equal(gotDataPref, smallData) {
+		t.Fatalf("prefixed ReadAttachmentBlob mismatch: mime=%q len=%d", gotMIMEPref, len(gotDataPref))
+	}
+
+	// 2. Large (>16 KiB) zstd-compressed blob round-trip.
+	largeData := bytes.Repeat([]byte(`{"signal":"visual_failure","detail":"overflow"}`), 512)
+	largeRec, err := store.PutAndRecordBlob(ctx, largeData, "application/json")
+	if err != nil {
+		t.Fatalf("PutAndRecordBlob large: %v", err)
+	}
+	if largeRec.Compression != blobs.CompressionZstd {
+		t.Fatalf("largeRec.Compression = %q, want %q", largeRec.Compression, blobs.CompressionZstd)
+	}
+	gotLargeMIME, gotLargeData, err := store.ReadAttachmentBlob(ctx, largeRec.SHA256)
+	if err != nil {
+		t.Fatalf("ReadAttachmentBlob large: %v", err)
+	}
+	if gotLargeMIME != "application/json" || !bytes.Equal(gotLargeData, largeData) {
+		t.Fatalf("large ReadAttachmentBlob mismatch: mime=%q len=%d want len=%d", gotLargeMIME, len(gotLargeData), len(largeData))
+	}
+
+	// 3. Invalid digest and missing attachment errors.
+	if _, _, err := store.ReadAttachmentBlob(ctx, "not-a-sha256"); !errors.Is(err, blobs.ErrInvalidSHA256) {
+		t.Fatalf("invalid sha256 err = %v, want ErrInvalidSHA256", err)
+	}
+	missingSHA := strings.Repeat("a", 64)
+	if _, _, err := store.ReadAttachmentBlob(ctx, missingSHA); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("missing attachment err = %v, want sql.ErrNoRows", err)
+	}
+
+	// 4. Store opened with nil blobStore returns ErrNilBlobStore.
+	nilStore, err := Open(ctx, filepath.Join(t.TempDir(), "nil-blobs.db"), nil)
+	if err != nil {
+		t.Fatalf("Open nil blobStore: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := nilStore.Close(); cerr != nil {
+			t.Errorf("close nilStore: %v", cerr)
+		}
+	})
+	if _, _, err := nilStore.ReadAttachmentBlob(ctx, smallRec.SHA256); !errors.Is(err, ErrNilBlobStore) {
+		t.Fatalf("nil blobStore ReadAttachmentBlob err = %v, want ErrNilBlobStore", err)
+	}
+}
