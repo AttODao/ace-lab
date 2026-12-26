@@ -269,9 +269,6 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 	// 1. Non-skipping node --check on every embedded JS module in ScriptLoadOrder.
 	nodePath, err := exec.LookPath("node")
 	if err != nil {
-		if os.Getenv("ACE_REQUIRE_NODE") == "1" {
-			t.Fatalf("node binary required (ACE_REQUIRE_NODE=1) but missing from PATH: %v", err)
-		}
 		t.Fatalf("node binary missing from PATH (needed for non-skipping JS syntax check): %v", err)
 	}
 	checkDir := t.TempDir()
@@ -287,6 +284,88 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		if out, cerr := checkCmd.CombinedOutput(); cerr != nil {
 			t.Fatalf("node --check failed for %s: %v\n%s", scriptRel, cerr, string(out))
 		}
+	}
+
+	// 1b. Static i18n key parity: every data-i18n* key in index.html must resolve in both I18N.en and I18N.ja.
+	i18nAttrRe := regexp.MustCompile(`data-i18n(?:-(?:placeholder|aria|title))?="([^"]*)"`)
+	i18nAttrMatches := i18nAttrRe.FindAllStringSubmatch(indexHTML, -1)
+	if len(i18nAttrMatches) == 0 {
+		t.Fatal("index.html contains zero data-i18n* attributes")
+	}
+	seenI18nKeys := make(map[string]bool, len(i18nAttrMatches))
+	i18nKeys := make([]string, 0, len(i18nAttrMatches))
+	for _, m := range i18nAttrMatches {
+		k := strings.TrimSpace(m[1])
+		if k == "" {
+			t.Fatalf("index.html contains empty data-i18n* attribute %q", m[0])
+		}
+		if !seenI18nKeys[k] {
+			seenI18nKeys[k] = true
+			i18nKeys = append(i18nKeys, k)
+		}
+	}
+	i18nParityScript := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const corePath = process.argv[2];
+const htmlKeys = process.argv.slice(3);
+assert(htmlKeys.length > 0, 'expected non-empty index.html data-i18n* keys');
+const ctx = {
+  window: {},
+  document: { getElementById: () => null, querySelectorAll: () => [] },
+  navigator: { language: 'en-US', languages: ['en-US'] },
+  localStorage: { getItem: () => null, setItem: () => {} }
+};
+vm.createContext(ctx);
+vm.runInContext(fs.readFileSync(corePath, 'utf8'), ctx, { filename: corePath });
+const AceLab = ctx.window.AceLab;
+assert(AceLab && AceLab.I18N && AceLab.I18N.en && AceLab.I18N.ja, 'AceLab.I18N.en and AceLab.I18N.ja must exist');
+const en = AceLab.I18N.en;
+const ja = AceLab.I18N.ja;
+for (const k of Object.keys(en)) {
+  assert(Object.prototype.hasOwnProperty.call(ja, k), 'I18N.ja missing key present in I18N.en: ' + k);
+  assert.strictEqual(typeof en[k], 'string', 'I18N.en[' + k + '] must be string');
+  assert(en[k].trim().length > 0, 'I18N.en[' + k + '] must be non-empty');
+  assert.notStrictEqual(en[k], k, 'I18N.en[' + k + '] must not equal raw key');
+}
+for (const k of Object.keys(ja)) {
+  assert(Object.prototype.hasOwnProperty.call(en, k), 'I18N.en missing key present in I18N.ja: ' + k);
+  assert.strictEqual(typeof ja[k], 'string', 'I18N.ja[' + k + '] must be string');
+  assert(ja[k].trim().length > 0, 'I18N.ja[' + k + '] must be non-empty');
+  assert.notStrictEqual(ja[k], k, 'I18N.ja[' + k + '] must not equal raw key');
+}
+for (const k of htmlKeys) {
+  assert(Object.prototype.hasOwnProperty.call(en, k), 'index.html data-i18n* key missing in AceLab.I18N.en: ' + k);
+  assert(Object.prototype.hasOwnProperty.call(ja, k), 'index.html data-i18n* key missing in AceLab.I18N.ja: ' + k);
+  assert.strictEqual(typeof en[k], 'string', 'I18N.en[' + k + '] must be string');
+  assert.strictEqual(typeof ja[k], 'string', 'I18N.ja[' + k + '] must be string');
+  assert(en[k].trim().length > 0, 'I18N.en[' + k + '] must be non-empty');
+  assert(ja[k].trim().length > 0, 'I18N.ja[' + k + '] must be non-empty');
+  assert.notStrictEqual(en[k], k, 'I18N.en[' + k + '] must not fall back to raw dotted key');
+  assert.notStrictEqual(ja[k], k, 'I18N.ja[' + k + '] must not fall back to raw dotted key');
+}
+AceLab.state.settings.ui_language = 'en';
+for (const k of htmlKeys) {
+  const tr = AceLab.t(k);
+  assert.strictEqual(tr, en[k], 'AceLab.t(' + k + ') in en must match I18N.en');
+  assert.notStrictEqual(tr, k, 'AceLab.t(' + k + ') in en must not return raw dotted key');
+}
+AceLab.state.settings.ui_language = 'ja';
+for (const k of htmlKeys) {
+  const tr = AceLab.t(k);
+  assert.strictEqual(tr, ja[k], 'AceLab.t(' + k + ') in ja must match I18N.ja');
+  assert.notStrictEqual(tr, k, 'AceLab.t(' + k + ') in ja must not return raw dotted key');
+}
+`
+	i18nCheckPath := filepath.Join(checkDir, "i18n_parity_check.js")
+	if werr := os.WriteFile(i18nCheckPath, []byte(i18nParityScript), 0o600); werr != nil {
+		t.Fatalf("write i18n_parity_check.js: %v", werr)
+	}
+	coreJSPath := filepath.Join(checkDir, filepath.FromSlash("js/core.js"))
+	i18nCmd := exec.Command(nodePath, append([]string{i18nCheckPath, coreJSPath}, i18nKeys...)...)
+	if out, cerr := i18nCmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("static i18n key parity check failed: %v\n%s", cerr, string(out))
 	}
 
 	allAssets := map[string]string{
@@ -4308,11 +4387,17 @@ function makeEl(id, tag = 'div') {
   const attrs = new Map();
   const elListeners = {};
   return {
-    id, tagName: tag.toUpperCase(), value: '', placeholder: '', lang: 'en', innerHTML: '', textContent: '', hidden: false,
+    id, tagName: tag.toUpperCase(), value: '', placeholder: '', title: '', lang: 'en', innerHTML: '', textContent: '', hidden: false,
     disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
     scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 1280,
     classList: makeClassList(), className: '',
-    setAttribute(k, v) { attrs.set(k, String(v)); if (k === 'lang') this.lang = String(v); },
+    setAttribute(k, v) {
+      const s = String(v);
+      attrs.set(k, s);
+      if (k === 'lang') this.lang = s;
+      if (k === 'placeholder') this.placeholder = s;
+      if (k === 'title') this.title = s;
+    },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
     hasAttribute(k) { return attrs.has(k); },
     addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
@@ -4332,6 +4417,57 @@ const getEl = (id) => {
   return elements.get(id);
 };
 const docRoot = makeEl('html-root', 'html');
+
+// Populate real stub elements mirroring index.html data-i18n* attributes so applyLanguageToDOM exercises them.
+const bindI18nEl = (id, tag, bindings) => {
+  const node = getEl(id);
+  node.tagName = tag.toUpperCase();
+  if (bindings.text) {
+    node.dataset.i18n = bindings.text;
+    node.setAttribute('data-i18n', bindings.text);
+  }
+  if (bindings.placeholder) {
+    node.dataset.i18nPlaceholder = bindings.placeholder;
+    node.setAttribute('data-i18n-placeholder', bindings.placeholder);
+  }
+  if (bindings.aria) {
+    node.dataset.i18nAria = bindings.aria;
+    node.setAttribute('data-i18n-aria', bindings.aria);
+  }
+  if (bindings.title) {
+    node.dataset.i18nTitle = bindings.title;
+    node.setAttribute('data-i18n-title', bindings.title);
+  }
+  return node;
+};
+
+const i18nTextEls = [
+  bindI18nEl('mode-ask', 'span', { text: 'chat.ask' }),
+  bindI18nEl('mode-act', 'span', { text: 'chat.act' }),
+  bindI18nEl('sb-hint-text', 'span', { text: 'sidebar.right_click_hint' }),
+  bindI18nEl('sb-new-label', 'span', { text: 'sidebar.new' }),
+  bindI18nEl('flow-run-label', 'span', { text: 'flow.no_runs' }),
+  bindI18nEl('new-flow-label', 'span', { text: 'flow.new_flow' })
+];
+const i18nPlaceholderEls = [
+  bindI18nEl('chat-in', 'textarea', { placeholder: 'chat.input_placeholder', aria: 'composer.aria' }),
+  bindI18nEl('session-search', 'input', { placeholder: 'sidebar.search_placeholder', aria: 'sidebar.search_aria' })
+];
+const i18nAriaEls = [
+  bindI18nEl('attach-btn', 'button', { aria: 'composer.attach', title: 'composer.attach' }),
+  getEl('chat-in'),
+  getEl('session-search'),
+  bindI18nEl('files-toggle-btn', 'button', { aria: 'chat.workspace_files' }),
+  bindI18nEl('new-flow-btn', 'button', { aria: 'flow.create_flow' }),
+  bindI18nEl('nowBtn', 'button', { aria: 'flow.jump_now' }),
+  bindI18nEl('rail-ops-btn', 'button', { aria: 'nav.operations', title: 'nav.operations' }),
+  bindI18nEl('rail-settings-btn', 'button', { aria: 'nav.settings', title: 'nav.settings_shortcut' })
+];
+const i18nTitleEls = [
+  getEl('attach-btn'),
+  getEl('rail-ops-btn'),
+  getEl('rail-settings-btn')
+];
 
 const listeners = {};
 const calls = [];
@@ -4591,7 +4727,13 @@ const ctx = {
     documentElement: docRoot,
     body: { classList: makeClassList() },
     getElementById: getEl,
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => {
+      if (sel === '[data-i18n]') return i18nTextEls;
+      if (sel === '[data-i18n-placeholder]') return i18nPlaceholderEls;
+      if (sel === '[data-i18n-aria]') return i18nAriaEls;
+      if (sel === '[data-i18n-title]') return i18nTitleEls;
+      return [];
+    },
     addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
   },
   window: {
@@ -4634,6 +4776,48 @@ async function flush(ticks = 16) {
     target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
   }));
 
+  const rawDottedKeyRe = /^[a-z0-9_]+(?:\.[a-z0-9_]+)+$/;
+  const assertNoRawI18nKeys = (phase, expectedLoc) => {
+    const dict = AceLab.I18N[expectedLoc];
+    assert(dict, phase + ': missing dictionary for locale ' + expectedLoc);
+    for (const node of i18nTextEls) {
+      const key = node.dataset.i18n;
+      assert(node.textContent && node.textContent.trim().length > 0, phase + ': #' + node.id + ' textContent empty for ' + key);
+      assert.notStrictEqual(node.textContent, key, phase + ': #' + node.id + ' received raw key ' + key);
+      assert(!rawDottedKeyRe.test(node.textContent), phase + ': #' + node.id + ' textContent looks like raw dotted key: ' + node.textContent);
+      assert.strictEqual(node.textContent, dict[key], phase + ': #' + node.id + ' textContent mismatch for ' + key);
+    }
+    for (const node of i18nPlaceholderEls) {
+      const key = node.dataset.i18nPlaceholder;
+      const effectiveKey = (node.id === 'chat-in' && AceLab.state.settings.send_key === 'ctrl_enter')
+        ? 'chat.input_placeholder_ctrl'
+        : key;
+      const ph = node.getAttribute('placeholder');
+      assert(ph && ph.trim().length > 0, phase + ': #' + node.id + ' placeholder empty for ' + effectiveKey);
+      assert.notStrictEqual(ph, key, phase + ': #' + node.id + ' placeholder received raw key ' + key);
+      assert(!rawDottedKeyRe.test(ph), phase + ': #' + node.id + ' placeholder looks like raw dotted key: ' + ph);
+      assert.strictEqual(ph, dict[effectiveKey], phase + ': #' + node.id + ' placeholder mismatch for ' + effectiveKey);
+      assert.strictEqual(node.placeholder, dict[effectiveKey], phase + ': #' + node.id + ' .placeholder property mismatch for ' + effectiveKey);
+    }
+    for (const node of i18nAriaEls) {
+      const key = node.dataset.i18nAria;
+      const aria = node.getAttribute('aria-label');
+      assert(aria && aria.trim().length > 0, phase + ': #' + node.id + ' aria-label empty for ' + key);
+      assert.notStrictEqual(aria, key, phase + ': #' + node.id + ' aria-label received raw key ' + key);
+      assert(!rawDottedKeyRe.test(aria), phase + ': #' + node.id + ' aria-label looks like raw dotted key: ' + aria);
+      assert.strictEqual(aria, dict[key], phase + ': #' + node.id + ' aria-label mismatch for ' + key);
+    }
+    for (const node of i18nTitleEls) {
+      const key = node.dataset.i18nTitle;
+      const title = node.getAttribute('title');
+      assert(title && title.trim().length > 0, phase + ': #' + node.id + ' title empty for ' + key);
+      assert.notStrictEqual(title, key, phase + ': #' + node.id + ' title received raw key ' + key);
+      assert(!rawDottedKeyRe.test(title), phase + ': #' + node.id + ' title looks like raw dotted key: ' + title);
+      assert.strictEqual(title, dict[key], phase + ': #' + node.id + ' title mismatch for ' + key);
+      assert.strictEqual(node.title, dict[key], phase + ': #' + node.id + ' .title property mismatch for ' + key);
+    }
+  };
+
   // 1. Boot hydration from bootstrap.settings & bootstrap.default_chat_model,
   //    verifying state.defaultRoleModel is NOT overwritten by loadOps().
   assert(calls.some(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')), 'bootstrap fetched on boot');
@@ -4646,6 +4830,10 @@ async function flush(ticks = 16) {
   assert(AceLab.state.defaultRoleModel, 'state.defaultRoleModel populated from bootstrap.default_chat_model');
   assert.strictEqual(AceLab.state.defaultRoleModel.model_id, 'model-b', 'bootstrap default_chat_model (model-b) must NOT be overwritten by loadOps()');
   assert.strictEqual(AceLab.state.defaultRoleModel.engine_id, 'eng-2', 'bootstrap default_chat_model engine_id preserved across loadOps()');
+  assertNoRawI18nKeys('boot-en', 'en');
+  assert.strictEqual(getEl('mode-ask').textContent, 'Ask', 'boot en #mode-ask text');
+  assert.strictEqual(getEl('mode-act').textContent, 'Act', 'boot en #mode-act text');
+  assert.strictEqual(getEl('attach-btn').getAttribute('aria-label'), 'Attach file', 'boot en #attach-btn aria-label');
 
   // 2. Open Settings and switch theme (everforest-light, tokyo-night):
   //    updates documentElement data-theme, writes ace_lab_ui_prefs_v1, and calls PATCH /api/v1/settings.
@@ -4671,11 +4859,15 @@ async function flush(ticks = 16) {
   assert.strictEqual(patches.length, patchCountBeforeThemes + 2, 'tokyo-night triggers second PATCH /api/v1/settings');
   assert.deepStrictEqual(JSON.parse(patches[patches.length - 1].body), { theme: 'tokyo-night' }, 'PATCH payload carries tokyo-night');
 
-  // 3. Switching ui_language (ja <-> en) updates documentElement.lang and dynamically translates #settings-host.
+  // 3. Switching ui_language (ja <-> en) updates documentElement.lang and dynamically translates #settings-host and all [data-i18n*] elements.
   clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'ja' });
   await flush(16);
   assert.strictEqual(docRoot.lang, 'ja', 'ui_language=ja updates documentElement.lang to ja');
   assert.strictEqual(docRoot.getAttribute('lang'), 'ja', 'ui_language=ja updates lang attribute to ja');
+  assertNoRawI18nKeys('switch-ja', 'ja');
+  assert.strictEqual(getEl('mode-ask').textContent, 'Ask', 'ja #mode-ask text');
+  assert.strictEqual(getEl('mode-act').textContent, 'Act', 'ja #mode-act text');
+  assert.strictEqual(getEl('attach-btn').getAttribute('aria-label'), 'ファイルを添付', 'ja #attach-btn aria-label');
   const jaHTML = getEl('settings-host').innerHTML;
   assert(jaHTML.includes('モデルと機能') && jaHTML.includes('外観と言語') && jaHTML.includes('すべての設定をリセット'), '#settings-host dynamically translated into Japanese');
   assert(!jaHTML.includes('Models &amp; Features'), '#settings-host no longer renders English section header when ui_language=ja');
@@ -4684,6 +4876,10 @@ async function flush(ticks = 16) {
   await flush(16);
   assert.strictEqual(docRoot.lang, 'en', 'ui_language=en restores documentElement.lang to en');
   assert.strictEqual(docRoot.getAttribute('lang'), 'en', 'ui_language=en restores lang attribute to en');
+  assertNoRawI18nKeys('switch-en', 'en');
+  assert.strictEqual(getEl('mode-ask').textContent, 'Ask', 'en #mode-ask text');
+  assert.strictEqual(getEl('mode-act').textContent, 'Act', 'en #mode-act text');
+  assert.strictEqual(getEl('attach-btn').getAttribute('aria-label'), 'Attach file', 'en #attach-btn aria-label');
   const enHTML = getEl('settings-host').innerHTML;
   assert(enHTML.includes('Models &amp; Features') && enHTML.includes('Appearance &amp; Language') && enHTML.includes('Reset all settings'), '#settings-host dynamically translated back into English');
   assert(!enHTML.includes('モデルと機能'), '#settings-host no longer renders Japanese section header when ui_language=en');
