@@ -295,6 +295,11 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 		return NodeOutcome{Status: "infra_error", ErrSummary: err.Error(), Err: err}
 	}
 	execWT := nctx.ResolveExecWorktree(ctx)
+	if execWT != "" && nctx.RecordWorktree != nil {
+		if err := nctx.RecordWorktree(ctx, execWT); err != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+		}
+	}
 	hadFailure := false
 	for {
 		out, berr := e.backend.SubmitOrRun(ctx, gate.ExecRequest{
@@ -458,8 +463,9 @@ func (s *selectNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) 
 
 	if len(passing) == 1 {
 		winner := passing[0]
-		if winner.WorktreePath != "" && nctx.RecordWorktree != nil {
-			if werr := nctx.RecordWorktree(execCtx, winner.WorktreePath); werr != nil {
+		winnerWT := resolveBranchWorktree(winner.ID, byID, rv.Edges)
+		if winnerWT != "" && nctx.RecordWorktree != nil {
+			if werr := nctx.RecordWorktree(execCtx, winnerWT); werr != nil {
 				return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
 			}
 		}
@@ -497,11 +503,12 @@ func (s *selectNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) 
 
 	candidates := make([]gate.SelectionCandidate, 0, len(passing))
 	for _, nv := range passing {
+		candWT := resolveBranchWorktree(nv.ID, byID, rv.Edges)
 		candidates = append(candidates, gate.SelectionCandidate{
 			ID:              nv.ID,
-			DiffSummary:     captureCandidateDiffSummary(execCtx, nv.WorktreePath),
+			DiffSummary:     captureCandidateDiffSummary(execCtx, candWT),
 			GateSummary:     nv.Title + " (" + nv.Status + ")",
-			ArtifactExcerpt: nv.PromptSpec,
+			ArtifactExcerpt: buildCandidateArtifactExcerpt(execCtx, nv, byID, rv.Edges, candWT),
 		})
 	}
 	prompt := spec.PromptSpec
@@ -528,8 +535,9 @@ func (s *selectNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) 
 		err := fmt.Errorf("%w: selector returned %q outside passing candidate set", gate.ErrInvalidSelectionChoice, selRes.ChosenID)
 		return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
 	}
-	if winner.WorktreePath != "" && nctx.RecordWorktree != nil {
-		if werr := nctx.RecordWorktree(execCtx, winner.WorktreePath); werr != nil {
+	winnerWT := resolveBranchWorktree(winner.ID, byID, rv.Edges)
+	if winnerWT != "" && nctx.RecordWorktree != nil {
+		if werr := nctx.RecordWorktree(execCtx, winnerWT); werr != nil {
 			return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
 		}
 	}
@@ -565,19 +573,146 @@ func (s *selectNodeExecutor) Stop(_ context.Context, runID string, nv NodeView) 
 	return nil
 }
 
+func resolveBranchWorktree(nodeID string, nodesByID map[string]NodeView, edges []EdgeSpec) string {
+	if nv, ok := nodesByID[nodeID]; ok && strings.TrimSpace(nv.WorktreePath) != "" {
+		return nv.WorktreePath
+	}
+	parents := make(map[string][]string, len(edges))
+	for _, edge := range edges {
+		parents[edge.To] = append(parents[edge.To], edge.From)
+	}
+	visited := map[string]bool{nodeID: true}
+	queue := append([]string(nil), parents[nodeID]...)
+	fallbackWT := ""
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		nv, ok := nodesByID[cur]
+		if ok {
+			if strings.TrimSpace(nv.WorktreePath) != "" {
+				if nv.Kind == NodeKindAgent || nv.Kind == NodeKindSelect {
+					return nv.WorktreePath
+				}
+				if fallbackWT == "" {
+					fallbackWT = nv.WorktreePath
+				}
+			}
+			if nv.Kind == NodeKindSelect {
+				continue
+			}
+		}
+		queue = append(queue, parents[cur]...)
+	}
+	return fallbackWT
+}
+
+func findUpstreamAgentNode(nodeID string, nodesByID map[string]NodeView, edges []EdgeSpec) (NodeView, bool) {
+	parents := make(map[string][]string, len(edges))
+	for _, edge := range edges {
+		parents[edge.To] = append(parents[edge.To], edge.From)
+	}
+	visited := map[string]bool{nodeID: true}
+	queue := append([]string(nil), parents[nodeID]...)
+	for len(queue) > 0 {
+		cur := queue[0]
+		queue = queue[1:]
+		if visited[cur] {
+			continue
+		}
+		visited[cur] = true
+		nv, ok := nodesByID[cur]
+		if !ok {
+			continue
+		}
+		if nv.Kind == NodeKindAgent {
+			return nv, true
+		}
+		if nv.Kind == NodeKindSelect {
+			continue
+		}
+		queue = append(queue, parents[cur]...)
+	}
+	return NodeView{}, false
+}
+
+func captureWorktreeBranch(ctx context.Context, wtPath string) string {
+	wt := strings.TrimSpace(wtPath)
+	if wt == "" {
+		return ""
+	}
+	out, err := exec.CommandContext(ctx, "git", "-C", wt, "rev-parse", "--abbrev-ref", "HEAD").Output()
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+func buildCandidateArtifactExcerpt(ctx context.Context, nv NodeView, nodesByID map[string]NodeView, edges []EdgeSpec, wtPath string) string {
+	var parts []string
+	if nv.Kind == NodeKindExec {
+		if agentNode, ok := findUpstreamAgentNode(nv.ID, nodesByID, edges); ok {
+			if t := strings.TrimSpace(agentNode.Title); t != "" {
+				parts = append(parts, "agent: "+t)
+			}
+			if p := strings.TrimSpace(agentNode.PromptSpec); p != "" {
+				parts = append(parts, "summary: "+p)
+			}
+		}
+		if br := captureWorktreeBranch(ctx, wtPath); br != "" {
+			parts = append(parts, "branch: "+br)
+		}
+		if cmd := strings.TrimSpace(nv.PromptSpec); cmd != "" {
+			parts = append(parts, "gate: "+cmd)
+		}
+		return strings.Join(parts, "\n")
+	}
+	if p := strings.TrimSpace(nv.PromptSpec); p != "" {
+		parts = append(parts, p)
+	} else if t := strings.TrimSpace(nv.Title); t != "" {
+		parts = append(parts, t)
+	}
+	if br := captureWorktreeBranch(ctx, wtPath); br != "" {
+		parts = append(parts, "branch: "+br)
+	}
+	return strings.Join(parts, "\n")
+}
+
 func captureCandidateDiffSummary(ctx context.Context, wtPath string) string {
 	wt := strings.TrimSpace(wtPath)
 	if wt == "" {
 		return ""
 	}
-	cmd := exec.CommandContext(ctx, "git", "-C", wt, "diff", "--stat", "HEAD~1..HEAD")
-	if out, err := cmd.Output(); err == nil {
-		if trimmed := strings.TrimSpace(string(out)); trimmed != "" {
-			return trimmed
+	var diffOut string
+	if out, err := exec.CommandContext(ctx, "git", "-C", wt, "diff", "--stat", "HEAD").Output(); err == nil {
+		diffOut = strings.TrimSpace(string(out))
+	}
+	var statusOut string
+	if out, err := exec.CommandContext(ctx, "git", "-C", wt, "status", "--short").Output(); err == nil {
+		raw := string(out)
+		if strings.TrimSpace(raw) != "" {
+			statusOut = strings.TrimRight(raw, "\r\n")
 		}
 	}
-	fallback := exec.CommandContext(ctx, "git", "-C", wt, "status", "--short")
-	if out, err := fallback.Output(); err == nil {
+	if diffOut != "" || statusOut != "" {
+		if diffOut == "" {
+			return statusOut
+		}
+		var untracked []string
+		for _, line := range strings.Split(statusOut, "\n") {
+			if strings.HasPrefix(line, "?? ") {
+				untracked = append(untracked, line)
+			}
+		}
+		if len(untracked) > 0 {
+			return diffOut + "\n" + strings.Join(untracked, "\n")
+		}
+		return diffOut
+	}
+	if out, err := exec.CommandContext(ctx, "git", "-C", wt, "diff", "--stat", "HEAD~1..HEAD").Output(); err == nil {
 		return strings.TrimSpace(string(out))
 	}
 	return ""
@@ -623,8 +758,10 @@ func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, run
 		nv, ok := byID[cur]
 		if ok {
 			sameProj := (spec.ProjectID == "" && nv.ProjectID == nil) ||
-				(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID)
-			sameRepo := spec.RepoPath == "" || nv.RepoPath == spec.RepoPath
+				(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID) ||
+				(nv.Kind == NodeKindSelect && nv.ProjectID == nil)
+			sameRepo := spec.RepoPath == "" || nv.RepoPath == spec.RepoPath ||
+				(nv.Kind == NodeKindSelect && nv.RepoPath == "")
 			if sameProj && sameRepo {
 				wt := nv.WorktreePath
 				if wt == "" && ar != nil {
