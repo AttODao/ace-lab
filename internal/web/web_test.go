@@ -332,6 +332,9 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		`id="dag-canvas"`,
 		`id="now-divider"`,
 		`id="nowBtn"`,
+		`id="nowBtnLabel"`,
+		`class="dag-canvas-stage"`,
+		`data-action="scroll-to-now"`,
 		`id="node-inspector"`,
 	} {
 		if !strings.Contains(indexHTML, reqID) {
@@ -341,7 +344,7 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 	for _, btnSel := range []string{
 		".btn", ".icon-btn", ".close-btn", ".status-pill-btn",
 		".proj-switch-btn", ".phone-icon-btn", ".filter-dropdown-btn",
-		".menu-item", ".mode-btn", ".ev-tab", ".trace-summary-btn",
+		".menu-item", ".mode-btn", ".ev-tab", ".trace-summary-btn", ".now-btn",
 	} {
 		re := regexp.MustCompile(`(?ms)^` + regexp.QuoteMeta(btnSel) + `\s*\{([^}]*)\}`)
 		m := re.FindStringSubmatch(cleanCSS)
@@ -578,8 +581,14 @@ function makeEl(id, tag = 'div') {
   const elListeners = {};
   return {
     id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
-    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 400,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 800,
     classList: makeClassList(), className: '',
+    scrollTo(opts) {
+      if (opts && typeof opts === 'object') {
+        if (typeof opts.left === 'number') this.scrollLeft = opts.left;
+        if (typeof opts.top === 'number') this.scrollTop = opts.top;
+      }
+    },
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
     hasAttribute(k) { return attrs.has(k); },
@@ -1244,32 +1253,50 @@ async function flush(ticks = 12) {
   assert(dagHTML.includes('dag-node resolved') && dagHTML.includes('CANCELED'), 'canceled node styled as resolved with CANCELED label');
   assert(getEl('rail-flow-dot').className.includes('red') && !getEl('rail-flow-dot').hidden, 'unresolved infra_error highlights rail-flow-dot red');
 
-  // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...)
+  // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...) — Desktop (strict L -> R)
   const geoLayout = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: false, viewportWidth: 1280 });
   assert.strictEqual(geoLayout.clusters.length, 3, '3 flow clusters laid out');
   const f1Cluster = geoLayout.clusters.find(c => c.id === 'f-1');
   const f1Xs = new Set(f1Cluster.nodes.map(n => Math.round(n.x)));
   const f1Ys = new Set(f1Cluster.nodes.map(n => Math.round(n.y)));
-  assert(f1Xs.size >= 2 && f1Ys.size >= 2, '4-node linear chain must be 2D non-collinear (distinct x >= 2 && distinct y >= 2)');
+  assert(f1Xs.size >= 4 && f1Ys.size >= 2, 'desktop 4-node linear chain must be 2D non-collinear (distinct x >= 4 && distinct y >= 2)');
   const clusterXs = new Set(geoLayout.clusters.map(c => Math.round(c.x)));
   const clusterYs = new Set(geoLayout.clusters.map(c => Math.round(c.y)));
-  assert(clusterXs.size >= 2 && clusterYs.size >= 2, '3 flows must be laid out in 2D (distinct cluster x >= 2 && distinct cluster y >= 2)');
+  assert(clusterXs.size >= 3 && clusterYs.size >= 2, 'desktop 3 flows must be laid out strictly L->R with 2D stagger (distinct cluster x >= 3 && distinct cluster y >= 2)');
 
   const boxesOverlap = (a, b) => a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
   for (let i = 0; i < geoLayout.clusters.length; i++) {
     for (let j = i + 1; j < geoLayout.clusters.length; j++) {
-      assert(!boxesOverlap(geoLayout.clusters[i], geoLayout.clusters[j]), 'zero overlapping cluster boxes');
+      assert(!boxesOverlap(geoLayout.clusters[i], geoLayout.clusters[j]), 'zero overlapping desktop cluster boxes');
     }
   }
   for (let i = 0; i < geoLayout.nodes.length; i++) {
     for (let j = i + 1; j < geoLayout.nodes.length; j++) {
-      assert(!boxesOverlap(geoLayout.nodes[i], geoLayout.nodes[j]), 'zero overlapping node boxes');
+      assert(!boxesOverlap(geoLayout.nodes[i], geoLayout.nodes[j]), 'zero overlapping desktop node boxes');
     }
   }
+  // Desktop: EVERY intra-flow edge is strictly Left -> Right (src.x < dst.x & src.right < dst.x)
+  for (const e of geoLayout.intraEdges) {
+    const src = geoLayout.nodesByKey[e.runId + ':' + e.from];
+    const dst = geoLayout.nodesByKey[e.runId + ':' + e.to];
+    assert(src.x < dst.x && src.right < dst.x, 'desktop intra-flow edge ' + e.from + '->' + e.to + ' must move strictly L->R');
+  }
+  // Desktop: EVERY inter-flow arrow is strictly Left -> Right (cA.right < cB.x)
+  assert.strictEqual(geoLayout.interEdges.length, 2, 'desktop renders 2 inter-flow arrows for 3 flows');
+  for (let i = 0; i < geoLayout.clusters.length - 1; i++) {
+    assert(geoLayout.clusters[i].right < geoLayout.clusters[i + 1].x, 'desktop inter-flow clusters progress strictly L->R');
+  }
+  // Desktop full-span vertical NOW divider with zero node box intersection
+  assert(geoLayout.nowAnchor && geoLayout.nowAnchor.orientation === 'vertical', 'desktop nowAnchor must be vertical');
+  assert.strictEqual(geoLayout.nowAnchor.y, 0, 'desktop nowAnchor spans from y=0');
+  assert.strictEqual(geoLayout.nowAnchor.h, geoLayout.boardH, 'desktop nowAnchor spans full boardH');
+  for (const pn of geoLayout.nodes) {
+    assert(geoLayout.nowAnchor.x < pn.x || geoLayout.nowAnchor.x > pn.right, 'desktop vertical nowAnchor must not intersect node ' + pn.id);
+  }
 
-  // Verify skip-edge b1 -> b3 in flowF3 routes strictly outside intermediate node boxes b2a and b2b.
+  // Verify skip-edge b1 -> b3 in flowF3 routes strictly rightward & outside intermediate node boxes b2a and b2b.
   const skipEdge = geoLayout.intraEdges.find(e => e.runId === 'f-3' && e.from === 'b1' && e.to === 'b3');
-  assert(skipEdge && Array.isArray(skipEdge.points) && skipEdge.points.length >= 4, 'skip-edge b1->b3 routed via orthogonal gutter');
+  assert(skipEdge && skipEdge.kind === 'ortho-gutter' && Array.isArray(skipEdge.points) && skipEdge.points.length >= 4, 'desktop skip-edge b1->b3 routed via forward orthogonal gutter');
   const b2aBox = geoLayout.nodesByKey['f-3:b2a'];
   const b2bBox = geoLayout.nodesByKey['f-3:b2b'];
   const segIntersectsBox = (ax, ay, bx, by, box) => {
@@ -1288,9 +1315,144 @@ async function flush(ticks = 12) {
   };
   for (let i = 0; i < skipEdge.points.length - 1; i++) {
     const a = skipEdge.points[i], b = skipEdge.points[i + 1];
-    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, b2aBox), 'skip-edge b1->b3 must route outside intermediate node b2a');
-    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, b2bBox), 'skip-edge b1->b3 must route outside intermediate node b2b');
+    assert(b.x >= a.x, 'desktop skip-edge b1->b3 segments must never reverse leftward');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, b2aBox), 'desktop skip-edge b1->b3 must route outside intermediate node b2a');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, b2bBox), 'desktop skip-edge b1->b3 must route outside intermediate node b2b');
   }
+
+  // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...) — Mobile (compact: true, strict T -> B)
+  const mobLayout = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: true, viewportWidth: 412 });
+  assert.strictEqual(mobLayout.clusters.length, 3, 'mobile 3 flow clusters laid out');
+  const mobF1 = mobLayout.clusters.find(c => c.id === 'f-1');
+  const mobF1Xs = new Set(mobF1.nodes.map(n => Math.round(n.x)));
+  const mobF1Ys = new Set(mobF1.nodes.map(n => Math.round(n.y)));
+  assert(mobF1Ys.size >= 4 && mobF1Xs.size >= 2, 'mobile 4-node linear chain must be 2D non-collinear (distinct y >= 4 && distinct x >= 2)');
+  const mobClusterYs = new Set(mobLayout.clusters.map(c => Math.round(c.y)));
+  assert(mobClusterYs.size >= 3, 'mobile 3 flows must stack strictly T->B (distinct cluster y >= 3)');
+  for (let i = 0; i < mobLayout.clusters.length; i++) {
+    for (let j = i + 1; j < mobLayout.clusters.length; j++) {
+      assert(!boxesOverlap(mobLayout.clusters[i], mobLayout.clusters[j]), 'zero overlapping mobile cluster boxes');
+    }
+  }
+  for (let i = 0; i < mobLayout.nodes.length; i++) {
+    for (let j = i + 1; j < mobLayout.nodes.length; j++) {
+      assert(!boxesOverlap(mobLayout.nodes[i], mobLayout.nodes[j]), 'zero overlapping mobile node boxes');
+    }
+  }
+  // Mobile: EVERY intra-flow edge is strictly Top -> Bottom (src.y < dst.y & src.bottom < dst.y)
+  for (const e of mobLayout.intraEdges) {
+    const src = mobLayout.nodesByKey[e.runId + ':' + e.from];
+    const dst = mobLayout.nodesByKey[e.runId + ':' + e.to];
+    assert(src.y < dst.y && src.bottom < dst.y, 'mobile intra-flow edge ' + e.from + '->' + e.to + ' must move strictly T->B');
+  }
+  // Mobile: EVERY inter-flow arrow is strictly Top -> Bottom (cA.bottom < cB.y)
+  assert.strictEqual(mobLayout.interEdges.length, 2, 'mobile renders 2 inter-flow arrows for 3 flows');
+  for (let i = 0; i < mobLayout.clusters.length - 1; i++) {
+    assert(mobLayout.clusters[i].bottom < mobLayout.clusters[i + 1].y, 'mobile inter-flow clusters progress strictly T->B');
+  }
+  // Mobile skip-edge b1 -> b3 routes strictly downward outside b2a and b2b
+  const mobSkipEdge = mobLayout.intraEdges.find(e => e.runId === 'f-3' && e.from === 'b1' && e.to === 'b3');
+  assert(mobSkipEdge && mobSkipEdge.kind === 'ortho-gutter-v' && mobSkipEdge.points.length >= 4, 'mobile skip-edge b1->b3 routed via downward vertical gutter');
+  const mobB2a = mobLayout.nodesByKey['f-3:b2a'];
+  const mobB2b = mobLayout.nodesByKey['f-3:b2b'];
+  for (let i = 0; i < mobSkipEdge.points.length - 1; i++) {
+    const a = mobSkipEdge.points[i], b = mobSkipEdge.points[i + 1];
+    assert(b.y >= a.y, 'mobile skip-edge b1->b3 segments must never reverse upward');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, mobB2a), 'mobile skip-edge b1->b3 must route outside b2a');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, mobB2b), 'mobile skip-edge b1->b3 must route outside b2b');
+  }
+  // Mobile full-span horizontal NOW divider with zero node box intersection
+  assert(mobLayout.nowAnchor && mobLayout.nowAnchor.orientation === 'horizontal', 'mobile nowAnchor must be horizontal');
+  assert.strictEqual(mobLayout.nowAnchor.x, 0, 'mobile nowAnchor spans from x=0');
+  assert.strictEqual(mobLayout.nowAnchor.w, mobLayout.boardW, 'mobile nowAnchor spans full boardW');
+  for (const pn of mobLayout.nodes) {
+    assert(mobLayout.nowAnchor.y < pn.y || mobLayout.nowAnchor.y > pn.bottom, 'mobile horizontal nowAnchor must not intersect node ' + pn.id);
+  }
+
+  // Verify placeAfter (all-done) and col-0/row-0 NOW anchors also have zero node box intersection
+  const allDoneFlow = {
+    id: 'f-done', title: 'All Done', status: 'done',
+    nodes: [
+      { id: 'd1', wave_index: 1, title: 'D1', status: 'done' },
+      { id: 'd2', wave_index: 2, title: 'D2', status: 'done' }
+    ],
+    edges: [{ from: 'd1', to: 'd2' }]
+  };
+  for (const isCompact of [false, true]) {
+    const doneLayout = ctx.window.AceLab.computeUnifiedFlowLayout([allDoneFlow], { compact: isCompact });
+    assert(doneLayout.nowAnchor, 'all-done flow still produces nowAnchor');
+    for (const pn of doneLayout.nodes) {
+      if (!isCompact) {
+        assert(doneLayout.nowAnchor.x > pn.right, 'desktop all-done nowAnchor placed after all nodes');
+      } else {
+        assert(doneLayout.nowAnchor.y > pn.bottom, 'mobile all-done nowAnchor placed after all nodes');
+      }
+    }
+  }
+
+  // Verify Default Scroll-to-NOW, Scroll Preservation, Directional Floating #nowBtn, and 640px Breakpoint Resize
+  const dagCanvas = getEl('dag-canvas');
+  dagCanvas.clientWidth = 800;
+  dagCanvas.clientHeight = 500;
+  // Switch away to chat, switch viewport to Desktop (1280px), then open Flow -> auto-scrolls scrollLeft to NOW!
+  clickView('chat');
+  ctx.window.innerWidth = 1280;
+  clickView('flow');
+  await flush(8);
+  const deskAnchor = ctx.window.AceLab.state.flowNowAnchor;
+  assert(deskAnchor && deskAnchor.orientation === 'vertical', 'desktop flow view sets vertical flowNowAnchor');
+  const expectedDeskScroll = Math.max(0, Math.min(Math.max(0, geoLayout.boardW - 800), Math.round(deskAnchor.focusX - 400)));
+  assert.strictEqual(dagCanvas.scrollLeft, expectedDeskScroll, 'opening desktop Flow view auto-scrolls #dag-canvas.scrollLeft to NOW');
+  assert(!getEl('nowBtn').classList.contains('show'), '#nowBtn hidden while centered on NOW');
+
+  // User scrolls away to the left (scrollLeft = 0) -> background renderFlowView preserves scrollLeft === 0 and shows #nowBtn with 'NOW →'
+  dagCanvas.scrollLeft = 0;
+  dagCanvas.dispatch('scroll', {});
+  assert(getEl('nowBtn').classList.contains('show'), '#nowBtn visible after scrolling left away from NOW');
+  assert.strictEqual(getEl('nowBtnLabel').textContent, 'NOW →', '#nowBtnLabel shows NOW → when NOW is to the right');
+  ctx.window.AceLab.renderFlowView();
+  assert.strictEqual(dagCanvas.scrollLeft, 0, 'background renderFlowView preserves user scrollLeft === 0');
+  assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === 'NOW →', 'background renderFlowView keeps #nowBtn directional label');
+
+  // Scroll past NOW to the right -> #nowBtnLabel updates to '← NOW' (using real geoLayout without mutating nowAnchor)
+  dagCanvas.scrollLeft = Math.max(0, geoLayout.boardW - 800);
+  dagCanvas.dispatch('scroll', {});
+  assert(getEl('nowBtn').classList.contains('show'), '#nowBtn visible after scrolling past NOW to the right');
+  assert.strictEqual(getEl('nowBtnLabel').textContent, '← NOW', '#nowBtnLabel shows ← NOW when NOW is to the left');
+
+  // Clicking #nowBtn jumps #dag-canvas.scrollLeft back to NOW!
+  dagCanvas.scrollLeft = 0;
+  dagCanvas.dispatch('scroll', {});
+  getEl('nowBtn').click();
+  assert.strictEqual(dagCanvas.scrollLeft, expectedDeskScroll, 'clicking #nowBtn jumps #dag-canvas.scrollLeft back to NOW');
+  assert(!getEl('nowBtn').classList.contains('show'), '#nowBtn hides after jumping back to NOW');
+
+  // Crossing 640px breakpoint via handleFlowViewportResize() switches #now-divider between vertical and .horizontal cleanly!
+  assert(getEl('dag-canvas').innerHTML.includes('class="now-divider" id="now-divider"'), 'desktop renders vertical .now-divider');
+  ctx.window.innerWidth = 412;
+  dagCanvas.clientWidth = 390;
+  dagCanvas.clientHeight = 420;
+  ctx.window.AceLab.handleFlowViewportResize();
+  assert(getEl('dag-canvas').innerHTML.includes('class="now-divider horizontal" id="now-divider"'), 'crossing <= 640px switches #now-divider to .horizontal');
+  const mobAnchor = ctx.window.AceLab.state.flowNowAnchor;
+  assert(mobAnchor && mobAnchor.orientation === 'horizontal', 'mobile resize updates flowNowAnchor to horizontal');
+  const expectedMobScrollTop = Math.max(0, Math.min(Math.max(0, mobLayout.boardH - 420), Math.round(mobAnchor.focusY - 210)));
+  assert.strictEqual(dagCanvas.scrollTop, expectedMobScrollTop, 'mobile Flow view centers #dag-canvas.scrollTop on horizontal NOW');
+  // Mobile scroll away -> shows '↓ NOW' when scrolled to top, '↑ NOW' when scrolled past NOW
+  dagCanvas.scrollTop = 0;
+  dagCanvas.dispatch('scroll', {});
+  assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === '↓ NOW', 'mobile #nowBtnLabel shows ↓ NOW when scrolled above NOW');
+  ctx.window.AceLab.state.flowNowAnchor = { ...mobAnchor, y: 120, focusY: 120 };
+  dagCanvas.scrollTop = 600;
+  dagCanvas.dispatch('scroll', {});
+  assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === '↑ NOW', 'mobile #nowBtnLabel shows ↑ NOW when scrolled below NOW');
+  ctx.window.AceLab.state.flowNowAnchor = mobAnchor;
+  // Cross back to desktop (> 640px) and back to 412 for remaining smoke assertions
+  ctx.window.innerWidth = 1280;
+  ctx.window.AceLab.handleFlowViewportResize();
+  assert(getEl('dag-canvas').innerHTML.includes('class="now-divider" id="now-divider"'), 'crossing > 640px switches #now-divider back to vertical');
+  ctx.window.innerWidth = 412;
+  ctx.window.AceLab.handleFlowViewportResize();
 
   // Verify 2-node linear chain diagonal step, 2-flow stagger, >3-node wave split, and same-column skip-edge side-gutter.
   const twoFlowLayout = ctx.window.AceLab.computeUnifiedFlowLayout([

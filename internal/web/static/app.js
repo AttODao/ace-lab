@@ -9,6 +9,20 @@
 
   function switchView(v) {
     if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+    const prevView = state.view;
+    if (prevView === 'flow' && v !== 'flow') {
+      state.flowNeedsInitialNowScroll = true;
+      state.flowUserScrolledVisit = false;
+    } else if (prevView !== 'flow' && v === 'flow') {
+      state.flowUserScrolledVisit = false;
+      if (state.pendingOpenFlowRunId) {
+        state.focusedRunId = state.pendingOpenFlowRunId;
+        state.pendingOpenFlowRunId = null;
+        state.flowNeedsInitialNowScroll = false;
+      } else {
+        state.flowNeedsInitialNowScroll = true;
+      }
+    }
     state.view = v;
     document.querySelectorAll('.view').forEach((node) => {
       node.classList.toggle('active', node.id === `view-${v}`);
@@ -16,6 +30,9 @@
     document.querySelectorAll('.rail-btn, .bnav-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.view === v);
     });
+    if (v !== 'flow' && typeof AceLab.updateNowButtonState === 'function') {
+      AceLab.updateNowButtonState();
+    }
     const spec = AceLab.views[v];
     if (spec) {
       if (typeof spec.render === 'function' && v !== 'chat') {
@@ -378,21 +395,34 @@
         return AceLab.loadBootstrap(true).then(() => AceLab.selectSession(state.currentSessionId));
       }).catch((err) => showToast(err.message, true));
     });
-    wireStatic('nowBtn', 'click', () => {
-      const divider = el('now-divider');
-      if (divider && typeof divider.scrollIntoView === 'function') {
-        divider.scrollIntoView({ behavior: 'smooth', inline: 'center', block: 'center' });
-      }
+    wireStatic('nowBtn', 'click', (evt) => {
+      if (evt && typeof evt.stopPropagation === 'function') evt.stopPropagation();
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      if (typeof AceLab.scrollToNow === 'function') AceLab.scrollToNow(true);
     });
     wireStatic('dag-canvas', 'scroll', () => {
-      if (!state.nowObserver) AceLab.updateNowVisibilityFallback();
+      if (!state.flowProgrammaticScroll && state.view === 'flow') {
+        const isExpected = typeof AceLab.isExpectedFlowScroll === 'function' && AceLab.isExpectedFlowScroll();
+        if (!isExpected) {
+          state.flowUserScrolledVisit = true;
+          state.flowNeedsInitialNowScroll = false;
+        }
+      }
+      if (typeof AceLab.updateNowButtonState === 'function') {
+        AceLab.updateNowButtonState();
+      }
     });
 
     if (window.visualViewport) {
       window.visualViewport.addEventListener('resize', AceLab.updateOSKState);
       window.visualViewport.addEventListener('scroll', AceLab.updateOSKState);
     }
-    window.addEventListener('resize', AceLab.updateOSKState);
+    window.addEventListener('resize', () => {
+      AceLab.updateOSKState();
+      if (typeof AceLab.handleFlowViewportResize === 'function') {
+        AceLab.handleFlowViewportResize();
+      }
+    });
     window.addEventListener('beforeunload', () => {
       if (typeof AceLab.syncActiveComposerToState === 'function') {
         AceLab.syncActiveComposerToState();

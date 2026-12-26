@@ -8,17 +8,29 @@
   } = AceLab;
 
   const MAX_NODES_PER_COL = 3;
+  const MAX_NODES_PER_ROW_COMPACT = 2;
   const CLUSTER_HEAD_H = 44;
   const CLUSTER_PAD_X = 24;
+  const CLUSTER_PAD_X_COMPACT = 18;
   const CLUSTER_PAD_TOP = 24;
+  const CLUSTER_PAD_TOP_COMPACT = 18;
   const CLUSTER_PAD_BOTTOM = 28;
-  const LINEAR_DIAG_STEP = 28;
-  const SINGLETON_STAGGER = 22;
-  const FLOW_ROW0_ODD_STAGGER = 24;
-  const FLOW_GAP_X = 76;
-  const FLOW_GAP_Y = 72;
+  const CLUSTER_PAD_BOTTOM_COMPACT = 22;
+  const LINEAR_Y_WAVE = [0, 28, 52, 20];
+  const LINEAR_X_WAVE_COMPACT = [0, 36, 16, 48];
+  const SINGLETON_PARITY_Y = 12;
+  const SINGLETON_PARITY_X_COMPACT = 14;
+  const FLOW_GAP_X = 64;
+  const FLOW_GAP_Y_COMPACT = 46;
+  const CLUSTER_WAVE_Y = [0, 32, 16, 44];
+  const CLUSTER_WAVE_X_COMPACT = [0, 14, 7];
   const BOARD_PAD_X = 28;
   const BOARD_PAD_Y = 24;
+  const BOARD_PAD_X_COMPACT = 14;
+  const BOARD_PAD_Y_COMPACT = 16;
+
+  let expectedFlowScroll = null;
+  let lastBoardSize = { w: 600, h: 240 };
 
   function ico(name, size) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
@@ -161,28 +173,37 @@
 
   function layoutFlowNodes2D(run, compact) {
     const isCompact = Boolean(compact);
-    const nodeW = isCompact ? 192 : 214;
+    const nodeW = isCompact ? 168 : 214;
     const nodeH = isCompact ? 84 : 86;
-    const colGap = isCompact ? 44 : 58;
-    const rowGap = isCompact ? 20 : 24;
-    const bandGap = isCompact ? 44 : 52;
+    const colGap = isCompact ? 14 : 58;
+    const rowGap = isCompact ? 34 : 24;
+    const padX = isCompact ? CLUSTER_PAD_X_COMPACT : CLUSTER_PAD_X;
+    const padTop = isCompact ? CLUSTER_PAD_TOP_COMPACT : CLUSTER_PAD_TOP;
+    const padBottom = isCompact ? CLUSTER_PAD_BOTTOM_COMPACT : CLUSTER_PAD_BOTTOM;
+    const groupCap = isCompact ? MAX_NODES_PER_ROW_COMPACT : MAX_NODES_PER_COL;
 
     const nodes = run && Array.isArray(run.nodes) ? run.nodes.filter(Boolean) : [];
     const edges = run && Array.isArray(run.edges) ? run.edges.filter(Boolean) : [];
 
     if (nodes.length === 0) {
       return {
-        width: Math.max(300, nodeW + CLUSTER_PAD_X * 2),
+        width: Math.max(isCompact ? 280 : 300, nodeW + padX * 2),
         height: CLUSTER_HEAD_H + 88,
         nodes: [],
-        bands: [],
         colCount: 0,
+        rowCount: 0,
         isLinear: false,
+        contentLeft: padX,
+        contentRight: padX + nodeW,
+        contentTop: CLUSTER_HEAD_H + padTop,
+        contentBottom: CLUSTER_HEAD_H + padTop + nodeH,
         nodeW,
         nodeH,
         colGap,
         rowGap,
-        bandGap
+        padX,
+        padTop,
+        padBottom
       };
     }
 
@@ -203,7 +224,7 @@
     const waveKeys = Array.from(byWave.keys()).sort((a, b) => a - b);
 
     const orderInPrev = new Map();
-    const logicalCols = [];
+    const logicalGroups = [];
     for (const w of waveKeys) {
       const waveNodes = byWave.get(w).slice();
       const baryMap = new Map();
@@ -235,61 +256,32 @@
       waveNodes.forEach((n, idx) => {
         orderInPrev.set(n.id, idx);
       });
-      for (let i = 0; i < waveNodes.length; i += MAX_NODES_PER_COL) {
-        logicalCols.push({
+      for (let i = 0; i < waveNodes.length; i += groupCap) {
+        logicalGroups.push({
           wave: w,
-          subIdx: Math.floor(i / MAX_NODES_PER_COL),
-          nodes: waveNodes.slice(i, i + MAX_NODES_PER_COL)
+          subIdx: Math.floor(i / groupCap),
+          nodes: waveNodes.slice(i, i + groupCap)
         });
       }
     }
 
-    const isLinear = logicalCols.every((c) => c.nodes.length === 1);
-    const K = isLinear ? 2 : (isCompact ? 2 : 3);
-    const bandBuckets = new Map();
-    let maxGridCol = 0;
-
-    logicalCols.forEach((col, colIdx) => {
-      const band = Math.floor(colIdx / K);
-      const posInBand = colIdx % K;
-      const gridCol = (band % 2 === 0) ? posInBand : (K - 1 - posInBand);
-      if (gridCol > maxGridCol) maxGridCol = gridCol;
-      if (!bandBuckets.has(band)) bandBuckets.set(band, []);
-      bandBuckets.get(band).push({
-        band,
-        gridCol,
-        wave: col.wave,
-        nodes: col.nodes
-      });
-    });
-
-    const colCount = maxGridCol + 1;
+    const isLinear = logicalGroups.every((g) => g.nodes.length === 1);
     const placedNodes = [];
-    const bands = [];
-    let curY = CLUSTER_HEAD_H + CLUSTER_PAD_TOP;
-    const bandKeys = Array.from(bandBuckets.keys()).sort((a, b) => a - b);
+    const contentTop = CLUSTER_HEAD_H + padTop;
+    const contentLeft = padX;
 
-    for (const band of bandKeys) {
-      const cols = bandBuckets.get(band);
-      let bandH = 0;
-      const bandTop = curY;
+    if (!isCompact) {
+      // Desktop: strictly Left -> Right (gridCol = colIdx)
+      const colCount = logicalGroups.length;
+      let contentH = 0;
 
-      for (const c of cols) {
-        const x = CLUSTER_PAD_X + c.gridCol * (nodeW + colGap);
-        let staggerY = 0;
-        if (isLinear && c.gridCol % 2 === 1) {
-          staggerY = LINEAR_DIAG_STEP;
-        } else if (!isLinear && c.nodes.length === 1 && c.gridCol % 2 === 1) {
-          const hasAdjSingleton = cols.some(
-            (other) => other.nodes.length === 1 && Math.abs(other.gridCol - c.gridCol) === 1
-          );
-          if (hasAdjSingleton) staggerY = SINGLETON_STAGGER;
-        }
-
-        c.nodes.forEach((node, rowIdx) => {
-          const y = bandTop + staggerY + rowIdx * (nodeH + rowGap);
-          const bottomRel = staggerY + rowIdx * (nodeH + rowGap) + nodeH;
-          if (bottomRel > bandH) bandH = bottomRel;
+      if (isLinear) {
+        logicalGroups.forEach((group, colIdx) => {
+          const node = group.nodes[0];
+          const x = contentLeft + colIdx * (nodeW + colGap);
+          const waveOff = colCount >= 2 ? LINEAR_Y_WAVE[colIdx % LINEAR_Y_WAVE.length] : 0;
+          const y = contentTop + waveOff;
+          if (waveOff + nodeH > contentH) contentH = waveOff + nodeH;
           placedNodes.push({
             node,
             id: node.id,
@@ -297,195 +289,355 @@
             y,
             w: nodeW,
             h: nodeH,
-            band,
-            gridCol: c.gridCol,
-            rowIdx
+            gridCol: colIdx,
+            gridRow: 0,
+            rowIdx: 0,
+            colInRow: 0
+          });
+        });
+      } else {
+        let maxNodesInCol = 1;
+        for (const g of logicalGroups) {
+          if (g.nodes.length > maxNodesInCol) maxNodesInCol = g.nodes.length;
+        }
+        const maxColH = maxNodesInCol * nodeH + Math.max(0, maxNodesInCol - 1) * rowGap;
+        contentH = maxColH;
+
+        logicalGroups.forEach((group, colIdx) => {
+          const x = contentLeft + colIdx * (nodeW + colGap);
+          const colH = group.nodes.length * nodeH + Math.max(0, group.nodes.length - 1) * rowGap;
+          let offsetY = (maxColH - colH) / 2;
+          if (group.nodes.length === 1) {
+            const parity = (colIdx % 2 === 0) ? -SINGLETON_PARITY_Y : SINGLETON_PARITY_Y;
+            offsetY = Math.max(0, Math.min(maxColH - nodeH, offsetY + parity));
+          }
+          group.nodes.forEach((node, rIdx) => {
+            const y = roundCoord(contentTop + offsetY + rIdx * (nodeH + rowGap));
+            placedNodes.push({
+              node,
+              id: node.id,
+              x,
+              y,
+              w: nodeW,
+              h: nodeH,
+              gridCol: colIdx,
+              gridRow: rIdx,
+              rowIdx: rIdx,
+              colInRow: 0
+            });
           });
         });
       }
 
-      bands.push({
-        band,
-        top: bandTop,
-        bottom: bandTop + bandH,
-        height: bandH
-      });
-      curY = bandTop + bandH + bandGap;
+      const contentW = colCount * nodeW + Math.max(0, colCount - 1) * colGap;
+      const width = Math.max(300, padX * 2 + contentW);
+      const height = contentTop + contentH + padBottom;
+
+      return {
+        width,
+        height,
+        nodes: placedNodes,
+        colCount,
+        rowCount: isLinear ? 1 : Math.max(1, ...logicalGroups.map((g) => g.nodes.length)),
+        isLinear,
+        contentLeft,
+        contentRight: contentLeft + contentW,
+        contentTop,
+        contentBottom: contentTop + contentH,
+        nodeW,
+        nodeH,
+        colGap,
+        rowGap,
+        padX,
+        padTop,
+        padBottom
+      };
     }
 
-    const totalContentBottom = bands.length > 0 ? bands[bands.length - 1].bottom : (CLUSTER_HEAD_H + 64);
-    const width = Math.max(
-      300,
-      CLUSTER_PAD_X * 2 + colCount * nodeW + Math.max(0, colCount - 1) * colGap
-    );
-    const height = totalContentBottom + CLUSTER_PAD_BOTTOM;
+    // Mobile (compact): strictly Top -> Bottom (gridRow = rowIdx)
+    const rowCount = logicalGroups.length;
+    let contentW = nodeW;
+
+    if (isLinear) {
+      let maxWaveX = 0;
+      if (rowCount >= 2) {
+        for (let r = 0; r < rowCount; r++) {
+          const wx = LINEAR_X_WAVE_COMPACT[r % LINEAR_X_WAVE_COMPACT.length];
+          if (wx > maxWaveX) maxWaveX = wx;
+        }
+      }
+      contentW = nodeW + maxWaveX;
+      logicalGroups.forEach((group, rowIdx) => {
+        const node = group.nodes[0];
+        const waveOffX = rowCount >= 2 ? LINEAR_X_WAVE_COMPACT[rowIdx % LINEAR_X_WAVE_COMPACT.length] : 0;
+        const x = contentLeft + waveOffX;
+        const y = contentTop + rowIdx * (nodeH + rowGap);
+        placedNodes.push({
+          node,
+          id: node.id,
+          x,
+          y,
+          w: nodeW,
+          h: nodeH,
+          gridCol: 0,
+          gridRow: rowIdx,
+          rowIdx,
+          colInRow: 0
+        });
+      });
+    } else {
+      let maxNodesInRow = 1;
+      for (const g of logicalGroups) {
+        if (g.nodes.length > maxNodesInRow) maxNodesInRow = g.nodes.length;
+      }
+      const maxRowW = maxNodesInRow * nodeW + Math.max(0, maxNodesInRow - 1) * colGap;
+      contentW = maxRowW;
+
+      logicalGroups.forEach((group, rowIdx) => {
+        const y = contentTop + rowIdx * (nodeH + rowGap);
+        const rowW = group.nodes.length * nodeW + Math.max(0, group.nodes.length - 1) * colGap;
+        let offsetX = (maxRowW - rowW) / 2;
+        if (group.nodes.length === 1) {
+          const parity = (rowIdx % 2 === 0) ? -SINGLETON_PARITY_X_COMPACT : SINGLETON_PARITY_X_COMPACT;
+          offsetX = Math.max(0, Math.min(maxRowW - nodeW, offsetX + parity));
+        }
+        group.nodes.forEach((node, cIdx) => {
+          const x = roundCoord(contentLeft + offsetX + cIdx * (nodeW + colGap));
+          placedNodes.push({
+            node,
+            id: node.id,
+            x,
+            y,
+            w: nodeW,
+            h: nodeH,
+            gridCol: cIdx,
+            gridRow: rowIdx,
+            rowIdx,
+            colInRow: cIdx
+          });
+        });
+      });
+    }
+
+    const contentH = rowCount * nodeH + Math.max(0, rowCount - 1) * rowGap;
+    const width = Math.max(280, padX * 2 + contentW);
+    const height = contentTop + contentH + padBottom;
 
     return {
       width,
       height,
       nodes: placedNodes,
-      bands,
-      colCount,
+      colCount: isLinear ? 1 : Math.max(1, ...logicalGroups.map((g) => g.nodes.length)),
+      rowCount,
       isLinear,
+      contentLeft,
+      contentRight: contentLeft + contentW,
+      contentTop,
+      contentBottom: contentTop + contentH,
       nodeW,
       nodeH,
       colGap,
       rowGap,
-      bandGap
+      padX,
+      padTop,
+      padBottom
     };
   }
 
-  function routeIntraFlowEdge(src, dst, cluster, obstacles, edgeIdx) {
+  function routeIntraFlowEdge(src, dst, cluster, obstacles, edgeIdx, compact) {
     const colGap = cluster.colGap;
-    const bandGap = cluster.bandGap;
-    const bands = cluster.bands;
-    const jitter = ((edgeIdx % 3) - 1) * 4;
+    const rowGap = cluster.rowGap;
+    const jitter = ((edgeIdx % 3) - 1) * 3;
 
-    // 1. Adjacent same-band nodes (horizontal cubic Bezier)
-    if (src.band === dst.band && Math.abs(dst.gridCol - src.gridCol) === 1) {
-      const goRight = dst.gridCol > src.gridCol;
-      const sx = goRight ? src.right : src.x;
-      const ex = goRight ? dst.x : dst.right;
-      const sy = src.cy;
-      const ey = dst.cy;
-      const dx = (ex - sx) * 0.45;
-      const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx + dx)} ${roundCoord(sy)}, ${roundCoord(ex - dx)} ${roundCoord(ey)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
+    if (!compact) {
+      // Desktop: strictly Left -> Right
+      // 1. Adjacent columns: forward horizontal cubic Bezier (src.right, src.cy) -> (dst.x, dst.cy)
+      if (dst.gridCol - src.gridCol === 1) {
+        const sx = src.right;
+        const sy = src.cy;
+        const ex = dst.x;
+        const ey = dst.cy;
+        const dx = Math.max(16, (ex - sx) * 0.45);
+        const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx + dx)} ${roundCoord(sy)}, ${roundCoord(ex - dx)} ${roundCoord(ey)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
+        return {
+          kind: 'bezier-h',
+          d,
+          points: [{ x: sx, y: sy }, { x: ex, y: ey }]
+        };
+      }
+
+      // 2. Same-column nodes (same wave): smooth vertical Bezier if clear, else side-gutter orthogonal
+      if (src.gridCol === dst.gridCol) {
+        const goDown = dst.y >= src.y;
+        const sx = src.cx;
+        const sy = goDown ? src.bottom : src.y;
+        const ex = dst.cx;
+        const ey = goDown ? dst.y : dst.bottom;
+        const directHits = obstacles.some((obs) => segmentIntersectsBox(sx, sy, ex, ey, obs, 4));
+        if (!directHits) {
+          const dy = (ey - sy) * 0.45;
+          const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx)} ${roundCoord(sy + dy)}, ${roundCoord(ex)} ${roundCoord(ey - dy)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
+          return {
+            kind: 'bezier-v',
+            d,
+            points: [{ x: sx, y: sy }, { x: ex, y: ey }]
+          };
+        }
+        const gutterOffset = Math.min(colGap * 0.42, 22);
+        const rightGutter = Math.min(cluster.right - 8, src.right + gutterOffset + jitter);
+        const leftGutter = Math.max(cluster.x + 8, src.x - gutterOffset + jitter);
+        const sideCandidates = [
+          [
+            { x: src.right, y: src.cy },
+            { x: rightGutter, y: src.cy },
+            { x: rightGutter, y: dst.cy },
+            { x: dst.right, y: dst.cy }
+          ],
+          [
+            { x: src.x, y: src.cy },
+            { x: leftGutter, y: src.cy },
+            { x: leftGutter, y: dst.cy },
+            { x: dst.x, y: dst.cy }
+          ],
+          [
+            { x: src.right, y: src.cy },
+            { x: cluster.right - 8, y: src.cy },
+            { x: cluster.right - 8, y: dst.cy },
+            { x: dst.right, y: dst.cy }
+          ],
+          [
+            { x: src.x, y: src.cy },
+            { x: cluster.x + 8, y: src.cy },
+            { x: cluster.x + 8, y: dst.cy },
+            { x: dst.x, y: dst.cy }
+          ]
+        ];
+        for (const pts of sideCandidates) {
+          if (!polylineHitsObstacles(pts, obstacles, 3)) {
+            return { kind: 'ortho-side', d: roundedOrthogonalPath(pts, 10), points: simplifyPoints(pts) };
+          }
+        }
+        return { kind: 'ortho-side', d: roundedOrthogonalPath(sideCandidates[0], 10), points: simplifyPoints(sideCandidates[0]) };
+      }
+
+      // 3. Multi-column forward skip edges: obstacle-avoiding orthogonal horizontal gutter (sx < leadX < approachX < dst.x)
+      const leadOff = Math.min(colGap * 0.36, 20);
+      const leadX = roundCoord(src.right + leadOff);
+      const approachX = roundCoord(dst.x - leadOff);
+      const topGutter = roundCoord(Math.max(cluster.y + CLUSTER_HEAD_H + 7, Math.min(cluster.contentTop - 7, cluster.contentTop - 12 + jitter)));
+      const botGutter = roundCoord(Math.min(cluster.bottom - 7, Math.max(cluster.contentBottom + 7, cluster.contentBottom + 14 + jitter)));
+      const midY = (cluster.contentTop + cluster.contentBottom) / 2;
+      const preferTop = (src.cy + dst.cy) / 2 < midY;
+      const candidateYs = preferTop
+        ? [topGutter, botGutter, cluster.y + CLUSTER_HEAD_H + 8, cluster.bottom - 8]
+        : [botGutter, topGutter, cluster.bottom - 8, cluster.y + CLUSTER_HEAD_H + 8];
+
+      const buildForwardHorizontalGutter = (gy) => [
+        { x: src.right, y: src.cy },
+        { x: leadX, y: src.cy },
+        { x: leadX, y: gy },
+        { x: approachX, y: gy },
+        { x: approachX, y: dst.cy },
+        { x: dst.x, y: dst.cy }
+      ];
+
+      for (const gy of candidateYs) {
+        const pts = buildForwardHorizontalGutter(gy);
+        if (!polylineHitsObstacles(pts, obstacles, 3)) {
+          return { kind: 'ortho-gutter', d: roundedOrthogonalPath(pts, 10), points: simplifyPoints(pts) };
+        }
+      }
+      const fallbackPts = buildForwardHorizontalGutter(candidateYs[0]);
+      return { kind: 'ortho-gutter', d: roundedOrthogonalPath(fallbackPts, 10), points: simplifyPoints(fallbackPts) };
+    }
+
+    // Mobile (compact): strictly Top -> Bottom
+    // 1. Adjacent rows: downward vertical cubic Bezier (src.cx, src.bottom) -> (dst.cx, dst.y)
+    if (dst.gridRow - src.gridRow === 1) {
+      const sx = src.cx;
+      const sy = src.bottom;
+      const ex = dst.cx;
+      const ey = dst.y;
+      const dy = Math.max(14, (ey - sy) * 0.45);
+      const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx)} ${roundCoord(sy + dy)}, ${roundCoord(ex)} ${roundCoord(ey - dy)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
       return {
-        kind: 'bezier-h',
+        kind: 'bezier-v',
         d,
         points: [{ x: sx, y: sy }, { x: ex, y: ey }]
       };
     }
 
-    // 2. Same-column nodes: smooth vertical Bezier if clear, otherwise side-gutter rounded orthogonal
-    if (src.gridCol === dst.gridCol) {
-      const goDown = dst.y > src.y;
-      const sx = src.cx;
-      const sy = goDown ? src.bottom : src.y;
-      const ex = dst.cx;
-      const ey = goDown ? dst.y : dst.bottom;
+    // 2. Same-row nodes (same wave side-by-side): horizontal Bezier if clear, else top/bottom gutter
+    if (src.gridRow === dst.gridRow) {
+      const goRight = dst.x >= src.x;
+      const sx = goRight ? src.right : src.x;
+      const sy = src.cy;
+      const ex = goRight ? dst.x : dst.right;
+      const ey = dst.cy;
       const directHits = obstacles.some((obs) => segmentIntersectsBox(sx, sy, ex, ey, obs, 4));
       if (!directHits) {
-        const dy = (ey - sy) * 0.45;
-        const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx)} ${roundCoord(sy + dy)}, ${roundCoord(ex)} ${roundCoord(ey - dy)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
+        const dx = (ex - sx) * 0.45;
+        const d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx + dx)} ${roundCoord(sy)}, ${roundCoord(ex - dx)} ${roundCoord(ey)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
         return {
-          kind: 'bezier-v',
+          kind: 'bezier-h',
           d,
           points: [{ x: sx, y: sy }, { x: ex, y: ey }]
         };
       }
-      const gutterOffset = Math.min(colGap * 0.45, 22);
-      const rightGutter = Math.min(cluster.x + cluster.w - 8, src.right + gutterOffset + jitter);
-      const leftGutter = Math.max(cluster.x + 8, src.x - gutterOffset + jitter);
-      const sideCandidates = [
+      const gOff = Math.min(rowGap * 0.4, 14);
+      const botG = Math.min(cluster.bottom - 7, src.bottom + gOff + jitter);
+      const topG = Math.max(cluster.y + CLUSTER_HEAD_H + 7, src.y - gOff + jitter);
+      const rowCandidates = [
         [
-          { x: src.right, y: src.cy },
-          { x: rightGutter, y: src.cy },
-          { x: rightGutter, y: dst.cy },
-          { x: dst.right, y: dst.cy }
+          { x: src.cx, y: src.bottom },
+          { x: src.cx, y: botG },
+          { x: dst.cx, y: botG },
+          { x: dst.cx, y: dst.bottom }
         ],
         [
-          { x: src.x, y: src.cy },
-          { x: leftGutter, y: src.cy },
-          { x: leftGutter, y: dst.cy },
-          { x: dst.x, y: dst.cy }
-        ],
-        [
-          { x: src.right, y: src.cy },
-          { x: cluster.x + cluster.w - 8, y: src.cy },
-          { x: cluster.x + cluster.w - 8, y: dst.cy },
-          { x: dst.right, y: dst.cy }
-        ],
-        [
-          { x: src.x, y: src.cy },
-          { x: cluster.x + 8, y: src.cy },
-          { x: cluster.x + 8, y: dst.cy },
-          { x: dst.x, y: dst.cy }
+          { x: src.cx, y: src.y },
+          { x: src.cx, y: topG },
+          { x: dst.cx, y: topG },
+          { x: dst.cx, y: dst.y }
         ]
       ];
-      for (const pts of sideCandidates) {
+      for (const pts of rowCandidates) {
         if (!polylineHitsObstacles(pts, obstacles, 3)) {
-          return { kind: 'ortho-side', d: roundedOrthogonalPath(pts, 10), points: simplifyPoints(pts) };
+          return { kind: 'ortho-side', d: roundedOrthogonalPath(pts, 8), points: simplifyPoints(pts) };
         }
       }
-      const fallbackPts = sideCandidates[0];
-      return { kind: 'ortho-side', d: roundedOrthogonalPath(fallbackPts, 10), points: simplifyPoints(fallbackPts) };
+      return { kind: 'ortho-side', d: roundedOrthogonalPath(rowCandidates[0], 8), points: simplifyPoints(rowCandidates[0]) };
     }
 
-    // 3. Cross-band or same-band skip spans: route via clear horizontal gutter
-    const candidateYs = [];
-    if (src.band === dst.band) {
-      const bInfo = bands[src.band];
-      if (bInfo) {
-        candidateYs.push(bInfo.bottom + Math.min(bandGap / 2, 16) + jitter);
-        candidateYs.push(bInfo.top - Math.min(CLUSTER_PAD_TOP / 2, 12) + jitter);
-      }
-    } else {
-      const minB = Math.min(src.band, dst.band);
-      const maxB = Math.max(src.band, dst.band);
-      for (let b = minB; b < maxB; b++) {
-        if (bands[b]) {
-          candidateYs.push(bands[b].bottom + bandGap / 2 + jitter);
-        }
-      }
-      if (bands[maxB]) {
-        candidateYs.push(bands[maxB].bottom + 14);
-      }
-    }
-    // Always include outer top/bottom cluster gutters as guaranteed clear fallbacks
-    candidateYs.push(cluster.y + cluster.h - 10);
-    candidateYs.push(cluster.y + CLUSTER_HEAD_H + 10);
+    // 3. Multi-row downward skip edges: obstacle-avoiding vertical gutter (src.bottom < leadY < approachY < dst.y)
+    const leadOff = Math.min(rowGap * 0.36, 13);
+    const leadY = roundCoord(src.bottom + leadOff);
+    const approachY = roundCoord(dst.y - leadOff);
+    const leftGutter = roundCoord(Math.max(cluster.x + 6, Math.min(cluster.contentLeft - 6, cluster.x + 9 + jitter)));
+    const rightGutter = roundCoord(Math.min(cluster.right - 6, Math.max(cluster.contentRight + 6, cluster.right - 9 + jitter)));
+    const midX = (cluster.contentLeft + cluster.contentRight) / 2;
+    const preferRight = (src.cx + dst.cx) / 2 >= midX;
+    const candidateXs = preferRight
+      ? [rightGutter, leftGutter, cluster.right - 6, cluster.x + 6]
+      : [leftGutter, rightGutter, cluster.x + 6, cluster.right - 6];
 
-    const sideOff = Math.min(colGap * 0.42, 20);
-    const buildGutterPolyline = (gy, useSrcSide, useDstSide) => {
-      const pts = [];
-      if (!useSrcSide) {
-        pts.push({ x: src.cx, y: gy >= src.cy ? src.bottom : src.y });
-        pts.push({ x: src.cx, y: gy });
-      } else {
-        const goRight = useSrcSide === 'right';
-        const gx = goRight
-          ? Math.min(cluster.x + cluster.w - 8, src.right + sideOff)
-          : Math.max(cluster.x + 8, src.x - sideOff);
-        pts.push({ x: goRight ? src.right : src.x, y: src.cy });
-        pts.push({ x: gx, y: src.cy });
-        pts.push({ x: gx, y: gy });
-      }
-      if (!useDstSide) {
-        pts.push({ x: dst.cx, y: gy });
-        pts.push({ x: dst.cx, y: gy >= dst.cy ? dst.bottom : dst.y });
-      } else {
-        const goRight = useDstSide === 'right';
-        const gx = goRight
-          ? Math.min(cluster.x + cluster.w - 8, dst.right + sideOff)
-          : Math.max(cluster.x + 8, dst.x - sideOff);
-        pts.push({ x: gx, y: gy });
-        pts.push({ x: gx, y: dst.cy });
-        pts.push({ x: goRight ? dst.right : dst.x, y: dst.cy });
-      }
-      return pts;
-    };
-
-    const sideCombos = [
-      [null, null],
-      [dst.cx >= src.cx ? 'right' : 'left', null],
-      [null, dst.cx >= src.cx ? 'left' : 'right'],
-      [dst.cx >= src.cx ? 'right' : 'left', dst.cx >= src.cx ? 'left' : 'right'],
-      ['left', 'left'],
-      ['right', 'right']
+    const buildDownwardVerticalGutter = (gx) => [
+      { x: src.cx, y: src.bottom },
+      { x: src.cx, y: leadY },
+      { x: gx, y: leadY },
+      { x: gx, y: approachY },
+      { x: dst.cx, y: approachY },
+      { x: dst.cx, y: dst.y }
     ];
 
-    for (const gy of candidateYs) {
-      for (const combo of sideCombos) {
-        const pts = buildGutterPolyline(gy, combo[0], combo[1]);
-        if (!polylineHitsObstacles(pts, obstacles, 3)) {
-          return { kind: 'ortho-gutter', d: roundedOrthogonalPath(pts, 10), points: simplifyPoints(pts) };
-        }
+    for (const gx of candidateXs) {
+      const pts = buildDownwardVerticalGutter(gx);
+      if (!polylineHitsObstacles(pts, obstacles, 3)) {
+        return { kind: 'ortho-gutter-v', d: roundedOrthogonalPath(pts, 9), points: simplifyPoints(pts) };
       }
     }
-
-    const fallback = buildGutterPolyline(candidateYs[0], null, null);
-    return { kind: 'ortho-gutter', d: roundedOrthogonalPath(fallback, 10), points: simplifyPoints(fallback) };
+    const fallbackPts = buildDownwardVerticalGutter(candidateXs[0]);
+    return { kind: 'ortho-gutter-v', d: roundedOrthogonalPath(fallbackPts, 9), points: simplifyPoints(fallbackPts) };
   }
 
   function intraEdgeVisualClass(srcNode, dstNode, isSelected) {
@@ -510,14 +662,13 @@
   function computeUnifiedFlowLayout(flows, opts) {
     const options = opts || {};
     const compact = Boolean(options.compact);
-    const viewportWidth = Number(options.viewportWidth) || (typeof window !== 'undefined' && window.innerWidth) || 1280;
     const selectedRunId = options.selectedRunId || null;
     const selectedNodeId = options.selectedNodeId || null;
     const list = Array.isArray(flows) ? flows.filter((f) => f && f.id) : [];
 
     if (list.length === 0) {
       return {
-        boardW: 600,
+        boardW: compact ? 320 : 600,
         boardH: 240,
         clusters: [],
         nodes: [],
@@ -528,37 +679,9 @@
       };
     }
 
-    const flowCols = (!compact && viewportWidth >= 1720 && list.length >= 5) ? 3 : 2;
+    const boardPadX = compact ? BOARD_PAD_X_COMPACT : BOARD_PAD_X;
+    const boardPadY = compact ? BOARD_PAD_Y_COMPACT : BOARD_PAD_Y;
     const locals = list.map((run) => layoutFlowNodes2D(run, compact));
-
-    const gridMeta = list.map((run, i) => {
-      const gridRow = Math.floor(i / flowCols);
-      const posInRow = i % flowCols;
-      const gridCol = (gridRow % 2 === 0) ? posInRow : (flowCols - 1 - posInRow);
-      const staggerY = (gridRow === 0 && gridCol % 2 === 1) ? FLOW_ROW0_ODD_STAGGER : 0;
-      return { run, seq: i + 1, gridRow, gridCol, staggerY, local: locals[i] };
-    });
-
-    const colWidths = [];
-    const rowHeights = [];
-    for (const gm of gridMeta) {
-      colWidths[gm.gridCol] = Math.max(colWidths[gm.gridCol] || 0, gm.local.width);
-      rowHeights[gm.gridRow] = Math.max(rowHeights[gm.gridRow] || 0, gm.staggerY + gm.local.height);
-    }
-
-    const colX = [];
-    let accX = BOARD_PAD_X;
-    for (let c = 0; c < colWidths.length; c++) {
-      colX[c] = accX;
-      accX += (colWidths[c] || 300) + FLOW_GAP_X;
-    }
-
-    const rowY = [];
-    let accY = BOARD_PAD_Y;
-    for (let r = 0; r < rowHeights.length; r++) {
-      rowY[r] = accY;
-      accY += (rowHeights[r] || 160) + FLOW_GAP_Y;
-    }
 
     const clusters = [];
     const allPlacedNodes = [];
@@ -566,46 +689,52 @@
     const intraEdges = [];
     let maxBoardX = 0;
     let maxBoardY = 0;
+    let accX = boardPadX;
+    let accY = boardPadY;
 
-    for (const gm of gridMeta) {
-      const cx = colX[gm.gridCol];
-      const cy = rowY[gm.gridRow] + gm.staggerY;
-      const cw = gm.local.width;
-      const ch = gm.local.height;
+    list.forEach((run, i) => {
+      const local = locals[i];
+      let cx;
+      let cy;
+      if (!compact) {
+        cx = accX;
+        cy = boardPadY + CLUSTER_WAVE_Y[i % CLUSTER_WAVE_Y.length];
+        accX += local.width + FLOW_GAP_X;
+      } else {
+        cx = boardPadX + CLUSTER_WAVE_X_COMPACT[i % CLUSTER_WAVE_X_COMPACT.length];
+        cy = accY;
+        accY += local.height + FLOW_GAP_Y_COMPACT;
+      }
+      const cw = local.width;
+      const ch = local.height;
       if (cx + cw > maxBoardX) maxBoardX = cx + cw;
       if (cy + ch > maxBoardY) maxBoardY = cy + ch;
-
-      const globalBands = gm.local.bands.map((b) => ({
-        band: b.band,
-        top: cy + b.top,
-        bottom: cy + b.bottom,
-        height: b.height
-      }));
 
       const clusterNodes = [];
       const clusterNodesById = Object.create(null);
 
-      for (const ln of gm.local.nodes) {
-        const gx = cx + ln.x;
-        const gy = cy + ln.y;
+      for (const ln of local.nodes) {
+        const gx = roundCoord(cx + ln.x);
+        const gy = roundCoord(cy + ln.y);
         const placed = {
-          runId: gm.run.id,
-          seq: gm.seq,
+          runId: run.id,
+          seq: i + 1,
           id: ln.id,
           node: ln.node,
           x: gx,
           y: gy,
           w: ln.w,
           h: ln.h,
-          right: gx + ln.w,
-          bottom: gy + ln.h,
-          cx: gx + ln.w / 2,
-          cy: gy + ln.h / 2,
-          band: ln.band,
+          right: roundCoord(gx + ln.w),
+          bottom: roundCoord(gy + ln.h),
+          cx: roundCoord(gx + ln.w / 2),
+          cy: roundCoord(gy + ln.h / 2),
           gridCol: ln.gridCol,
-          rowIdx: ln.rowIdx
+          gridRow: ln.gridRow,
+          rowIdx: ln.rowIdx,
+          colInRow: ln.colInRow
         };
-        const key = `${gm.run.id}:${ln.id}`;
+        const key = `${run.id}:${ln.id}`;
         nodesByKey[key] = placed;
         clusterNodes.push(placed);
         clusterNodesById[ln.id] = placed;
@@ -613,40 +742,44 @@
       }
 
       const clusterObj = {
-        run: gm.run,
-        id: gm.run.id,
-        seq: gm.seq,
-        gridRow: gm.gridRow,
-        gridCol: gm.gridCol,
+        run,
+        id: run.id,
+        seq: i + 1,
+        clusterIdx: i,
         x: cx,
         y: cy,
         w: cw,
         h: ch,
-        right: cx + cw,
-        bottom: cy + ch,
-        colGap: gm.local.colGap,
-        bandGap: gm.local.bandGap,
-        bands: globalBands,
+        cx: roundCoord(cx + cw / 2),
+        cy: roundCoord(cy + ch / 2),
+        right: roundCoord(cx + cw),
+        bottom: roundCoord(cy + ch),
+        contentLeft: roundCoord(cx + local.contentLeft),
+        contentRight: roundCoord(cx + local.contentRight),
+        contentTop: roundCoord(cy + local.contentTop),
+        contentBottom: roundCoord(cy + local.contentBottom),
+        colGap: local.colGap,
+        rowGap: local.rowGap,
         nodes: clusterNodes
       };
       clusters.push(clusterObj);
 
-      const rawEdges = Array.isArray(gm.run.edges) ? gm.run.edges : [];
+      const rawEdges = Array.isArray(run.edges) ? run.edges : [];
       rawEdges.forEach((edge, edgeIdx) => {
         if (!edge || !edge.from || !edge.to) return;
         const src = clusterNodesById[edge.from];
         const dst = clusterNodesById[edge.to];
         if (!src || !dst || src.id === dst.id) return;
         const obstacles = clusterNodes.filter((other) => other.id !== src.id && other.id !== dst.id);
-        const routed = routeIntraFlowEdge(src, dst, clusterObj, obstacles, edgeIdx);
+        const routed = routeIntraFlowEdge(src, dst, clusterObj, obstacles, edgeIdx, compact);
         const isSel = Boolean(
           selectedNodeId &&
-          (!selectedRunId || selectedRunId === gm.run.id) &&
+          (!selectedRunId || selectedRunId === run.id) &&
           (edge.from === selectedNodeId || edge.to === selectedNodeId)
         );
         const vis = intraEdgeVisualClass(src.node, dst.node, isSel);
         intraEdges.push({
-          runId: gm.run.id,
+          runId: run.id,
           from: edge.from,
           to: edge.to,
           kind: routed.kind,
@@ -656,7 +789,7 @@
           marker: vis.marker
         });
       });
-    }
+    });
 
     const interEdges = [];
     for (let i = 0; i < clusters.length - 1; i++) {
@@ -668,33 +801,46 @@
       let ey;
       let d;
 
-      if (cA.gridRow === cB.gridRow) {
-        const goRight = cB.gridCol > cA.gridCol;
-        sx = goRight ? cA.right : cA.x;
-        ex = goRight ? cB.x : cB.right;
-        sy = cA.y + CLUSTER_HEAD_H / 2 + 24;
-        ey = cB.y + CLUSTER_HEAD_H / 2 + 24;
-        const dx = (ex - sx) * 0.45;
+      if (!compact) {
+        // Desktop: strictly Left -> Right (cA.right < cB.x)
+        sx = cA.right;
+        ex = cB.x;
+        const overlapTop = Math.max(cA.y + CLUSTER_HEAD_H, cB.y + CLUSTER_HEAD_H);
+        const overlapBot = Math.min(cA.bottom, cB.bottom);
+        if (overlapBot > overlapTop) {
+          const portY = roundCoord((overlapTop + overlapBot) / 2);
+          sy = portY;
+          ey = portY;
+        } else {
+          sy = roundCoord(cA.y + cA.h / 2);
+          ey = roundCoord(cB.y + cB.h / 2);
+        }
+        const dx = Math.max(16, (ex - sx) * 0.45);
         d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx + dx)} ${roundCoord(sy)}, ${roundCoord(ex - dx)} ${roundCoord(ey)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
       } else {
-        sx = cA.x + cA.w / 2;
+        // Mobile: strictly Top -> Bottom (cA.bottom < cB.y)
+        sx = cA.cx;
         sy = cA.bottom;
-        ex = cB.x + cB.w / 2;
+        ex = cB.cx;
         ey = cB.y;
-        const dy = (ey - sy) * 0.45;
+        const dy = Math.max(14, (ey - sy) * 0.45);
         d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx)} ${roundCoord(sy + dy)}, ${roundCoord(ex)} ${roundCoord(ey - dy)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
       }
 
       const label = `#${cA.seq} → #${cB.seq}`;
       const labelX = roundCoord((sx + ex) / 2);
       const labelY = roundCoord((sy + ey) / 2);
-      const pillW = Math.max(58, Math.round(label.length * 7.6 + 14));
+      const pillW = Math.max(52, Math.round(label.length * 7 + 12));
       const pillH = 20;
       interEdges.push({
         fromRunId: cA.id,
         toRunId: cB.id,
         fromSeq: cA.seq,
         toSeq: cB.seq,
+        sx,
+        sy,
+        ex,
+        ey,
         d,
         label,
         labelX,
@@ -706,40 +852,115 @@
       });
     }
 
+    let boardW = Math.max(compact ? 320 : 600, Math.round(maxBoardX + boardPadX));
+    let boardH = Math.max(240, Math.round(maxBoardY + boardPadY));
+
     let nowAnchor = null;
     if (allPlacedNodes.length > 0) {
       let target = null;
+      let targetCluster = null;
       let placeAfter = false;
+
+      const pickEarliest = (matches) => {
+        if (!matches || matches.length === 0) return null;
+        return matches.reduce((best, pn) => {
+          const bKey = compact ? best.gridRow : best.gridCol;
+          const pKey = compact ? pn.gridRow : pn.gridCol;
+          return pKey < bKey ? pn : best;
+        }, matches[0]);
+      };
+
+      const pickLatest = (matches) => {
+        if (!matches || matches.length === 0) return null;
+        return matches.reduce((best, pn) => {
+          const bKey = compact ? best.gridRow : best.gridCol;
+          const pKey = compact ? pn.gridRow : pn.gridCol;
+          return pKey > bKey ? pn : best;
+        }, matches[0]);
+      };
+
       const revClusters = clusters.slice().reverse();
       for (const cl of revClusters) {
-        target = cl.nodes.find((pn) => pn.node.status === 'running' || (isFlowNodeFailed(pn.node) && pn.node.resolution_state === 'unresolved'));
-        if (target) break;
+        const activeMatches = cl.nodes.filter(
+          (pn) => pn.node.status === 'running' || (isFlowNodeFailed(pn.node) && pn.node.resolution_state === 'unresolved')
+        );
+        if (activeMatches.length > 0) {
+          target = pickEarliest(activeMatches);
+          targetCluster = cl;
+          break;
+        }
       }
       if (!target) {
         for (const cl of revClusters) {
-          target = cl.nodes.find((pn) => pn.node.status !== 'done');
-          if (target) break;
+          const pendingMatches = cl.nodes.filter((pn) => pn.node.status !== 'done');
+          if (pendingMatches.length > 0) {
+            target = pickEarliest(pendingMatches);
+            targetCluster = cl;
+            break;
+          }
         }
       }
       if (!target) {
-        const newestCluster = clusters[clusters.length - 1];
-        if (newestCluster && newestCluster.nodes.length > 0) {
-          target = newestCluster.nodes[newestCluster.nodes.length - 1];
-          placeAfter = true;
+        for (const cl of revClusters) {
+          if (cl.nodes.length > 0) {
+            target = pickLatest(cl.nodes);
+            targetCluster = cl;
+            placeAfter = true;
+            break;
+          }
         }
       }
-      if (target) {
-        nowAnchor = {
-          x: roundCoord(placeAfter ? target.right + 10 : target.x - 10),
-          y: roundCoord(target.y - 6),
-          h: roundCoord(target.h + 12)
-        };
+
+      if (target && targetCluster) {
+        if (!compact) {
+          let nowX;
+          if (placeAfter) {
+            nowX = roundCoord(targetCluster.right + 18);
+            boardW = Math.max(boardW, Math.round(nowX + boardPadX));
+          } else if (target.gridCol > 0) {
+            nowX = roundCoord(target.x - targetCluster.colGap / 2);
+          } else if (targetCluster.clusterIdx > 0) {
+            nowX = roundCoord(targetCluster.x - FLOW_GAP_X / 2);
+          } else {
+            nowX = roundCoord(Math.max(8, targetCluster.x - Math.min(14, boardPadX / 2)));
+          }
+          nowAnchor = {
+            orientation: 'vertical',
+            x: nowX,
+            y: 0,
+            w: 2,
+            h: boardH,
+            focusX: nowX,
+            focusY: roundCoord(target.cy)
+          };
+        } else {
+          let nowY;
+          if (placeAfter) {
+            nowY = roundCoord(targetCluster.bottom + 16);
+            boardH = Math.max(boardH, Math.round(nowY + boardPadY));
+          } else if (target.gridRow > 0) {
+            nowY = roundCoord(target.y - targetCluster.rowGap / 2);
+          } else if (targetCluster.clusterIdx > 0) {
+            nowY = roundCoord(targetCluster.y - FLOW_GAP_Y_COMPACT / 2);
+          } else {
+            nowY = roundCoord(Math.max(8, targetCluster.y - Math.min(8, boardPadY / 2)));
+          }
+          nowAnchor = {
+            orientation: 'horizontal',
+            x: 0,
+            y: nowY,
+            w: boardW,
+            h: 2,
+            focusX: roundCoord(target.cx),
+            focusY: nowY
+          };
+        }
       }
     }
 
     return {
-      boardW: Math.max(600, Math.round(maxBoardX + BOARD_PAD_X)),
-      boardH: Math.max(240, Math.round(maxBoardY + BOARD_PAD_Y)),
+      boardW,
+      boardH,
       clusters,
       nodes: allPlacedNodes,
       nodesByKey,
@@ -848,41 +1069,161 @@
       ${controls}`;
   }
 
-  function updateNowVisibilityFallback() {
+  function recordExpectedFlowScroll(left, top) {
+    expectedFlowScroll = {
+      left: Math.round(Number(left) || 0),
+      top: Math.round(Number(top) || 0),
+      untilMs: Date.now() + 250
+    };
+  }
+
+  function isExpectedFlowScroll() {
+    if (!expectedFlowScroll) return false;
+    if (Date.now() > expectedFlowScroll.untilMs) {
+      expectedFlowScroll = null;
+      return false;
+    }
     const canvas = el('dag-canvas');
-    const divider = el('now-divider');
+    if (!canvas) return false;
+    const curL = Math.round(Number(canvas.scrollLeft) || 0);
+    const curT = Math.round(Number(canvas.scrollTop) || 0);
+    return Math.abs(curL - expectedFlowScroll.left) <= 2 && Math.abs(curT - expectedFlowScroll.top) <= 2;
+  }
+
+  function getFlowCanvasMetrics(canvas) {
+    let cw = Number(canvas.clientWidth) || 0;
+    let ch = Number(canvas.clientHeight) || 0;
+    if ((cw <= 0 || ch <= 0) && typeof canvas.getBoundingClientRect === 'function') {
+      const rect = canvas.getBoundingClientRect();
+      if (cw <= 0 && rect && rect.width > 0) cw = rect.width;
+      if (ch <= 0 && rect && rect.height > 0) ch = rect.height;
+    }
+    const sw = Math.max(Number(canvas.scrollWidth) || 0, Number(lastBoardSize.w) || 0, cw);
+    const sh = Math.max(Number(canvas.scrollHeight) || 0, Number(lastBoardSize.h) || 0, ch);
+    return { cw, ch, sw, sh };
+  }
+
+  function updateNowButtonState() {
     const btn = el('nowBtn');
-    if (!canvas || !divider || !btn || divider.hidden) return;
-    const cr = canvas.getBoundingClientRect();
-    const dr = divider.getBoundingClientRect();
-    const out = dr.right < cr.left || dr.left > cr.right || dr.bottom < cr.top || dr.top > cr.bottom;
-    btn.classList.toggle('show', out && cr.width > 0);
+    const labelEl = el('nowBtnLabel');
+    const canvas = el('dag-canvas');
+    const anchor = state.flowNowAnchor;
+    if (!btn) return;
+    if (state.view !== 'flow' || !anchor || !canvas) {
+      btn.classList.remove('show');
+      return;
+    }
+
+    const { cw, ch, sw, sh } = getFlowCanvasMetrics(canvas);
+    const scrollLeft = Number(canvas.scrollLeft) || 0;
+    const scrollTop = Number(canvas.scrollTop) || 0;
+
+    if (anchor.orientation === 'horizontal') {
+      if (ch <= 0) {
+        const divider = el('now-divider');
+        if (divider && !divider.hidden && typeof canvas.getBoundingClientRect === 'function' && typeof divider.getBoundingClientRect === 'function') {
+          const cr = canvas.getBoundingClientRect();
+          const dr = divider.getBoundingClientRect();
+          const out = dr.bottom < cr.top || dr.top > cr.bottom;
+          const dy = ((dr.top + dr.bottom) / 2) - ((cr.top + cr.bottom) / 2);
+          if (labelEl) labelEl.textContent = dy < 0 ? '↑ NOW' : '↓ NOW';
+          btn.classList.toggle('show', out && cr.height > 0);
+          return;
+        }
+        btn.classList.remove('show');
+        return;
+      }
+      const viewTop = scrollTop;
+      const viewBottom = viewTop + ch;
+      const viewCenterY = viewTop + ch / 2;
+      const dy = anchor.focusY - viewCenterY;
+      const offscreen = anchor.y < viewTop || anchor.y > viewBottom;
+      const maxTop = Math.max(0, sh - ch);
+      const targetTop = Math.max(0, Math.min(maxTop, Math.round(anchor.focusY - ch / 2)));
+      const atClampedTarget = !offscreen && Math.abs(viewTop - targetTop) <= 4;
+      const show = !atClampedTarget && (offscreen || Math.abs(dy) > Math.max(84, ch * 0.18));
+      if (labelEl) labelEl.textContent = dy < 0 ? '↑ NOW' : '↓ NOW';
+      btn.classList.toggle('show', show);
+      return;
+    }
+
+    // Desktop vertical NOW divider
+    if (cw <= 0) {
+      const divider = el('now-divider');
+      if (divider && !divider.hidden && typeof canvas.getBoundingClientRect === 'function' && typeof divider.getBoundingClientRect === 'function') {
+        const cr = canvas.getBoundingClientRect();
+        const dr = divider.getBoundingClientRect();
+        const out = dr.right < cr.left || dr.left > cr.right;
+        const dx = ((dr.left + dr.right) / 2) - ((cr.left + cr.right) / 2);
+        if (labelEl) labelEl.textContent = dx < 0 ? '← NOW' : 'NOW →';
+        btn.classList.toggle('show', out && cr.width > 0);
+        return;
+      }
+      btn.classList.remove('show');
+      return;
+    }
+    const viewLeft = scrollLeft;
+    const viewRight = viewLeft + cw;
+    const viewCenterX = viewLeft + cw / 2;
+    const dx = anchor.focusX - viewCenterX;
+    const offscreen = anchor.x < viewLeft || anchor.x > viewRight;
+    const maxLeft = Math.max(0, sw - cw);
+    const targetLeft = Math.max(0, Math.min(maxLeft, Math.round(anchor.focusX - cw / 2)));
+    const atClampedTarget = !offscreen && Math.abs(viewLeft - targetLeft) <= 4;
+    const show = !atClampedTarget && (offscreen || Math.abs(dx) > Math.max(96, cw * 0.18));
+    if (labelEl) labelEl.textContent = dx < 0 ? '← NOW' : 'NOW →';
+    btn.classList.toggle('show', show);
+  }
+
+  function scrollToNow(smooth) {
+    const canvas = el('dag-canvas');
+    const anchor = state.flowNowAnchor;
+    if (!canvas || !anchor) {
+      updateNowButtonState();
+      return;
+    }
+    const { cw, ch, sw, sh } = getFlowCanvasMetrics(canvas);
+    const maxLeft = Math.max(0, sw - cw);
+    const maxTop = Math.max(0, sh - ch);
+    const targetLeft = Math.max(0, Math.min(maxLeft, Math.round(anchor.focusX - cw / 2)));
+    const targetTop = Math.max(0, Math.min(maxTop, Math.round(anchor.focusY - ch / 2)));
+
+    state.flowProgrammaticScroll = true;
+    try {
+      if (typeof canvas.scrollTo === 'function') {
+        canvas.scrollTo({ left: targetLeft, top: targetTop, behavior: smooth ? 'smooth' : 'auto' });
+      }
+      if (!smooth || typeof canvas.scrollTo !== 'function') {
+        canvas.scrollLeft = targetLeft;
+        canvas.scrollTop = targetTop;
+      }
+    } finally {
+      state.flowProgrammaticScroll = false;
+    }
+    recordExpectedFlowScroll(targetLeft, targetTop);
+    updateNowButtonState();
+  }
+
+  function handleFlowViewportResize() {
+    if (state.view !== 'flow') return;
+    const compact = isPhoneViewport();
+    if (state.flowCompactMode !== null && state.flowCompactMode !== compact) {
+      renderFlowView({ recenterNow: true });
+    } else {
+      updateNowButtonState();
+    }
+  }
+
+  function updateNowVisibilityFallback() {
+    updateNowButtonState();
   }
 
   function setupNowObserver() {
-    const canvas = el('dag-canvas');
-    const divider = el('now-divider');
-    const btn = el('nowBtn');
-    if (!canvas || !divider || !btn) return;
     if (state.nowObserver) {
       state.nowObserver.disconnect();
       state.nowObserver = null;
     }
-    if (divider.hidden) {
-      btn.classList.remove('show');
-      return;
-    }
-    if (typeof IntersectionObserver === 'function') {
-      state.nowObserver = new IntersectionObserver((entries) => {
-        const entry = entries[0];
-        if (!entry) return;
-        const visibleView = el('view-flow') && el('view-flow').classList.contains('active');
-        btn.classList.toggle('show', visibleView && !entry.isIntersecting);
-      }, { root: canvas, threshold: 0.01 });
-      state.nowObserver.observe(divider);
-    } else {
-      updateNowVisibilityFallback();
-    }
+    updateNowButtonState();
   }
 
   function flowStatusDotClass(status) {
@@ -892,10 +1233,13 @@
     return 'muted';
   }
 
-  function renderFlowView() {
+  function renderFlowView(opts) {
     const runLabel = el('flow-run-label');
     const meta = el('flow-run-meta');
     const canvas = el('dag-canvas');
+
+    const savedScrollLeft = canvas ? (Number(canvas.scrollLeft) || 0) : 0;
+    const savedScrollTop = canvas ? (Number(canvas.scrollTop) || 0) : 0;
 
     const flows = (Array.isArray(state.allFlows) && state.allFlows.length > 0)
       ? state.allFlows
@@ -936,17 +1280,23 @@
         : '';
     }
 
+    const compact = isPhoneViewport();
+    state.flowCompactMode = compact;
+
     if (canvas) {
       if (flows.length === 0) {
+        state.flowNowAnchor = null;
+        lastBoardSize = { w: compact ? 320 : 600, h: 240 };
         canvas.innerHTML = `<div class="flow-empty-state">No flow runs yet. Click New Flow to launch a multi-wave DAG.</div><div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
       } else {
-        const compact = isPhoneViewport();
         const layout = computeUnifiedFlowLayout(flows, {
           compact,
           viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
           selectedRunId: state.selectedRunId,
           selectedNodeId: state.selectedNodeId
         });
+        state.flowNowAnchor = layout.nowAnchor;
+        lastBoardSize = { w: layout.boardW, h: layout.boardH };
 
         const clustersHTML = layout.clusters.map((c) => {
           const run = c.run;
@@ -1006,9 +1356,14 @@
           buildFlowNodeHTML(pn.node, pn.runId, pn, compact)
         ).join('');
 
-        const nowHTML = layout.nowAnchor
-          ? `<div class="now-divider" id="now-divider" style="left:${layout.nowAnchor.x}px;top:${layout.nowAnchor.y}px;height:${layout.nowAnchor.h}px;"><span class="now-tag">NOW</span></div>`
-          : `<div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
+        let nowHTML;
+        if (layout.nowAnchor && layout.nowAnchor.orientation === 'horizontal') {
+          nowHTML = `<div class="now-divider horizontal" id="now-divider" style="left:0px;top:${layout.nowAnchor.y}px;width:${layout.nowAnchor.w}px;"><span class="now-tag">NOW</span></div>`;
+        } else if (layout.nowAnchor) {
+          nowHTML = `<div class="now-divider" id="now-divider" style="left:${layout.nowAnchor.x}px;top:0px;height:${layout.nowAnchor.h}px;"><span class="now-tag">NOW</span></div>`;
+        } else {
+          nowHTML = `<div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
+        }
 
         canvas.innerHTML = `<div class="flow-board" style="width:${layout.boardW}px;height:${layout.boardH}px;">
           ${clustersHTML}
@@ -1016,11 +1371,29 @@
           ${nodesHTML}
           ${nowHTML}
         </div>`;
+
+        const shouldCenterNow = Boolean(
+          (opts && opts.recenterNow) ||
+          (state.flowNeedsInitialNowScroll && !state.flowUserScrolledVisit && state.view === 'flow')
+        );
+        if (shouldCenterNow && layout.nowAnchor) {
+          scrollToNow(false);
+          state.flowNeedsInitialNowScroll = false;
+        } else {
+          state.flowProgrammaticScroll = true;
+          try {
+            canvas.scrollLeft = savedScrollLeft;
+            canvas.scrollTop = savedScrollTop;
+          } finally {
+            state.flowProgrammaticScroll = false;
+          }
+          recordExpectedFlowScroll(savedScrollLeft, savedScrollTop);
+        }
       }
     }
 
     renderNodeInspector();
-    setupNowObserver();
+    updateNowButtonState();
   }
 
   function renderOpsView() {
@@ -1169,9 +1542,13 @@
   });
 
   AceLab.registerActions({
+    'scroll-to-now': () => {
+      scrollToNow(true);
+    },
     'open-flow': (target) => {
       const rid = target.dataset.runId || '';
       if (rid) {
+        state.pendingOpenFlowRunId = rid;
         state.focusedRunId = rid;
         state.currentFlowId = rid;
       }
@@ -1243,6 +1620,10 @@
     computeUnifiedFlowLayout,
     buildFlowNodeHTML,
     renderNodeInspector,
+    scrollToNow,
+    updateNowButtonState,
+    handleFlowViewportResize,
+    isExpectedFlowScroll,
     setupNowObserver,
     updateNowVisibilityFallback,
     renderFlowView,

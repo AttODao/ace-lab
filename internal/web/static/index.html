@@ -201,13 +201,15 @@
             </button>
           </div>
           <div class="flow-body">
-            <div class="dag-canvas" id="dag-canvas">
-              <div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>
+            <div class="dag-canvas-stage">
+              <div class="dag-canvas" id="dag-canvas">
+                <div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>
+              </div>
+              <button type="button" class="now-btn" id="nowBtn" data-action="scroll-to-now" aria-label="Jump to NOW">
+                <span data-ico="target" data-size="14"></span>
+                <span id="nowBtnLabel">NOW</span>
+              </button>
             </div>
-            <button type="button" class="now-btn" id="nowBtn" aria-label="Jump to NOW anchor">
-              <span data-ico="target" data-size="14"></span>
-              <span>NOW</span>
-            </button>
             <div class="split-resizer" id="inspector-resizer" role="separator" aria-orientation="vertical" aria-label="Resize node inspector" title="Drag to resize · Double-click to reset" hidden></div>
             <aside class="drawer-panel" id="node-inspector" aria-label="Node Inspector" hidden></aside>
           </div>
