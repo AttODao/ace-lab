@@ -12,10 +12,12 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/oklog/ulid/v2"
@@ -24,6 +26,9 @@ import (
 func (s *Server) registerOpsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/ops", s.handleGetOps)
 	s.mux.HandleFunc("POST /api/v1/ops/gc", s.handleOpsGC)
+	s.mux.HandleFunc("POST /api/v1/ops/reflect", s.handleOpsReflect)
+	s.mux.HandleFunc("POST /api/v1/proposals/{id}/approve", s.handleApproveProposal)
+	s.mux.HandleFunc("POST /api/v1/proposals/{id}/reject", s.handleRejectProposal)
 	s.mux.HandleFunc("POST /api/v1/incidents/ingest", s.handleIngestIncident)
 	s.mux.HandleFunc("POST /api/v1/facts/{sha}/undo", s.handleUndoFact)
 	s.mux.HandleFunc("POST /api/v1/skills/trial", s.handleMountTrialSkill)
@@ -127,6 +132,14 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 	}
 
 	facts := s.scanReversibleFacts(ctx)
+	proposals, err := s.store.ListKnowledgeProposals(ctx, "", 50)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if proposals == nil {
+		proposals = []db.KnowledgeProposal{}
+	}
 	audits := make(map[string]acp.EngineAuditReport)
 	for role, binding := range s.bundle.Routing.Roles {
 		if eng, ok := s.bundle.Engines.Engines[binding.Engine]; ok {
@@ -150,9 +163,10 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.writeJSON(w, http.StatusOK, map[string]any{
-		"incidents":        incidents,
-		"reversible_facts": facts,
-		"scheduled_jobs":   jobs,
+		"incidents":           incidents,
+		"reversible_facts":    facts,
+		"knowledge_proposals": proposals,
+		"scheduled_jobs":      jobs,
 		"engine_inspector": map[string]any{
 			"engines":          s.bundle.Engines.Engines,
 			"routing":          s.bundle.Routing,
@@ -167,6 +181,189 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 			"grandfathered_skills": gf,
 		},
 	})
+}
+
+func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ProjectID string `json:"project_id"`
+		SessionID string `json:"session_id"`
+		Limit     int    `json:"limit"`
+	}
+	if !decodeStrictJSON(w, r, &body, true) {
+		return
+	}
+	if body.Limit < 0 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "limit must be non-negative")
+		return
+	}
+	ctx := r.Context()
+	kopts := knowledge.LinterOptionsFromConfig(&s.cfg, nil)
+	kopts.Clock = s.clock
+	summary, err := gate.ReflectFromHistory(ctx, s.store, gate.ReflectOptions{
+		ProjectID:     strings.TrimSpace(body.ProjectID),
+		SessionID:     strings.TrimSpace(body.SessionID),
+		MaxProposals:  body.Limit,
+		KnowledgeDir:  s.cfg.KnowledgeDir,
+		LinterOptions: kopts,
+		Clock:         s.clock,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "reflect_error", err.Error())
+		return
+	}
+	createdProposals := make([]db.KnowledgeProposal, 0, len(summary.InsertedProposalIDs))
+	for _, pid := range summary.InsertedProposalIDs {
+		p, gerr := s.store.GetKnowledgeProposal(ctx, pid)
+		if gerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", gerr.Error())
+			return
+		}
+		createdProposals = append(createdProposals, p)
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"created":       summary.ProposalsInserted,
+		"skipped_dedup": summary.ProposalsDeduped,
+		"kept_base":     summary.KeepBase,
+		"lint_failed":   summary.LintFailedCount,
+		"proposals":     createdProposals,
+	})
+}
+
+func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	ctx := r.Context()
+	id := strings.TrimSpace(r.PathValue("id"))
+	p, err := s.store.GetKnowledgeProposal(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrProposalNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if p.Status != "pending" {
+		writeJSONError(w, http.StatusConflict, "proposal_already_resolved", fmt.Sprintf("proposal %s is already %s", id, p.Status))
+		return
+	}
+	if p.LintStatus == "failed" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "proposal_lint_failed", "cannot approve proposal with failed lint status")
+		return
+	}
+
+	switch p.TargetKind {
+	case "fact":
+		factKind := "hypothesis"
+		if p.SourceKind == "review_finding" {
+			factKind = "review_lesson"
+		}
+		meta := knowledge.FactMetadata{
+			Cue:         p.Cue,
+			EvidenceRef: p.ID,
+			Kind:        factKind,
+			Confidence:  p.Confidence,
+		}
+		kopts := knowledge.LinterOptionsFromConfig(&s.cfg, nil)
+		kopts.Clock = s.clock
+
+		projRoot := ""
+		if p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != "" {
+			if pc, ok := s.projectConfigByID(strings.TrimSpace(*p.ProjectID)); ok && pc.RootPath != "" {
+				if _, stErr := os.Stat(filepath.Join(pc.RootPath, ".git")); stErr == nil {
+					projRoot = pc.RootPath
+				}
+			}
+		}
+		knowledgeDir := strings.TrimSpace(s.cfg.KnowledgeDir)
+		if projRoot == "" && knowledgeDir == "" {
+			writeJSONError(w, http.StatusInternalServerError, "proposal_apply_error", "no project git repository or knowledge_dir configured for fact proposal")
+			return
+		}
+
+		// Atomic CAS pending -> approved before any disk mutation to prevent double-apply.
+		if _, cerr := s.store.TransitionKnowledgeProposalStatus(ctx, id, "pending", "approved", nil); cerr != nil {
+			switch {
+			case errors.Is(cerr, db.ErrProposalNotFound):
+				writeJSONError(w, http.StatusNotFound, "not_found", cerr.Error())
+			case errors.Is(cerr, db.ErrProposalAlreadyResolved):
+				writeJSONError(w, http.StatusConflict, "proposal_already_resolved", cerr.Error())
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
+			}
+			return
+		}
+
+		var (
+			appliedRef string
+			applyErr   error
+		)
+		if projRoot != "" {
+			appliedRef, applyErr = knowledge.AppendStructuredFact(ctx, projRoot, p.Lesson, meta, kopts)
+		} else {
+			appliedRef, applyErr = knowledge.AppendStructuredGlobalFact(ctx, knowledgeDir, p.Lesson, meta, kopts)
+		}
+		if applyErr != nil {
+			revCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+			defer cancel()
+			if _, revErr := s.store.TransitionKnowledgeProposalStatus(revCtx, id, "approved", "pending", nil); revErr != nil {
+				applyErr = errors.Join(applyErr, fmt.Errorf("revert proposal status: %w", revErr))
+			}
+			writeJSONError(w, http.StatusInternalServerError, "proposal_apply_error", applyErr.Error())
+			return
+		}
+
+		updated, terr := s.store.TransitionKnowledgeProposalStatus(ctx, id, "approved", "applied", &appliedRef)
+		if terr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", terr.Error())
+			return
+		}
+		s.writeJSON(w, http.StatusOK, updated)
+		return
+
+	case "rule", "skill", "gate", "model_profile":
+		updated, cerr := s.store.TransitionKnowledgeProposalStatus(ctx, id, "pending", "approved", nil)
+		if cerr != nil {
+			switch {
+			case errors.Is(cerr, db.ErrProposalNotFound):
+				writeJSONError(w, http.StatusNotFound, "not_found", cerr.Error())
+			case errors.Is(cerr, db.ErrProposalAlreadyResolved):
+				writeJSONError(w, http.StatusConflict, "proposal_already_resolved", cerr.Error())
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
+			}
+			return
+		}
+		s.writeJSON(w, http.StatusOK, updated)
+		return
+
+	default:
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_proposal", fmt.Sprintf("unsupported target_kind %q", p.TargetKind))
+		return
+	}
+}
+
+func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	updated, err := s.store.TransitionKnowledgeProposalStatus(r.Context(), id, "pending", "rejected", nil)
+	if err != nil {
+		switch {
+		case errors.Is(err, db.ErrProposalNotFound):
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, db.ErrProposalAlreadyResolved):
+			writeJSONError(w, http.StatusConflict, "proposal_already_resolved", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		}
+		return
+	}
+	s.writeJSON(w, http.StatusOK, updated)
 }
 
 func (s *Server) pruneCheckpoints(ctx context.Context) (int, error) {
