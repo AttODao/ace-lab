@@ -410,55 +410,82 @@ func isWhenCueLine(trimmed string) bool {
 	}
 }
 
+type skillScriptRef struct {
+	rel            string
+	isMarkdownLink bool
+}
+
 func scanSkillScriptRefs(skillMD, skillDir, content string, report *LintReport) {
 	refs := extractSkillScriptRefs(content)
 	if len(refs) == 0 {
 		return
 	}
 	scriptsRoot := filepath.Join(skillDir, "scripts")
-	for _, rel := range refs {
-		resolved := filepath.Clean(filepath.Join(scriptsRoot, filepath.FromSlash(rel)))
+	for _, ref := range refs {
+		resolved := filepath.Clean(filepath.Join(scriptsRoot, filepath.FromSlash(ref.rel)))
 		relToScripts, rerr := filepath.Rel(scriptsRoot, resolved)
 		if rerr != nil || relToScripts == "." || relToScripts == ".." || strings.HasPrefix(relToScripts, ".."+string(filepath.Separator)) {
 			report.Errors = append(report.Errors, LintError{
 				Path:     skillMD,
 				Rule:     "missing_skill_script",
-				Message:  fmt.Sprintf("referenced local helper script %q escapes %s", "scripts/"+rel, scriptsRoot),
+				Message:  fmt.Sprintf("referenced local helper script %q escapes %s", "scripts/"+ref.rel, scriptsRoot),
 				Sentinel: ErrBrokenMarkdownLink,
 			})
 			continue
 		}
 		info, serr := os.Stat(resolved)
 		if serr != nil {
-			report.Errors = append(report.Errors, LintError{
-				Path:     skillMD,
-				Rule:     "missing_skill_script",
-				Message:  fmt.Sprintf("referenced local helper script %q does not exist at %s", "scripts/"+rel, resolved),
-				Sentinel: ErrBrokenMarkdownLink,
-			})
+			if ref.isMarkdownLink {
+				report.Errors = append(report.Errors, LintError{
+					Path:     skillMD,
+					Rule:     "missing_skill_script",
+					Message:  fmt.Sprintf("referenced local helper script %q does not exist at %s", "scripts/"+ref.rel, resolved),
+					Sentinel: ErrBrokenMarkdownLink,
+				})
+			} else {
+				report.Warnings = append(report.Warnings, LintWarning{
+					Path:    skillMD,
+					Rule:    "missing_skill_script",
+					Message: fmt.Sprintf("code span references %q which does not exist at %s (ignore if referring to a project repository path)", "scripts/"+ref.rel, resolved),
+				})
+			}
 			continue
 		}
 		if info.IsDir() {
-			report.Errors = append(report.Errors, LintError{
-				Path:     skillMD,
-				Rule:     "missing_skill_script",
-				Message:  fmt.Sprintf("referenced local helper script %q at %s is a directory, not a file", "scripts/"+rel, resolved),
-				Sentinel: ErrBrokenMarkdownLink,
-			})
+			if ref.isMarkdownLink {
+				report.Errors = append(report.Errors, LintError{
+					Path:     skillMD,
+					Rule:     "missing_skill_script",
+					Message:  fmt.Sprintf("referenced local helper script %q at %s is a directory, not a file", "scripts/"+ref.rel, resolved),
+					Sentinel: ErrBrokenMarkdownLink,
+				})
+			} else {
+				report.Warnings = append(report.Warnings, LintWarning{
+					Path:    skillMD,
+					Rule:    "missing_skill_script",
+					Message: fmt.Sprintf("code span references %q at %s which is a directory, not a file", "scripts/"+ref.rel, resolved),
+				})
+			}
 		}
 	}
 }
 
-func extractSkillScriptRefs(content string) []string {
-	var refs []string
-	seen := make(map[string]bool)
-	add := func(rel string) {
+func extractSkillScriptRefs(content string) []skillScriptRef {
+	var refs []skillScriptRef
+	seen := make(map[string]int)
+	add := func(rel string, isMarkdownLink bool) {
 		rel = strings.TrimRight(rel, ".")
-		if !isConcreteScriptRelPath(rel) || seen[rel] {
+		if !isConcreteScriptRelPath(rel) {
 			return
 		}
-		seen[rel] = true
-		refs = append(refs, rel)
+		if idx, ok := seen[rel]; ok {
+			if isMarkdownLink {
+				refs[idx].isMarkdownLink = true
+			}
+			return
+		}
+		seen[rel] = len(refs)
+		refs = append(refs, skillScriptRef{rel: rel, isMarkdownLink: isMarkdownLink})
 	}
 
 	stripped := stripMarkdownCodeSpans(content)
@@ -471,7 +498,7 @@ func extractSkillScriptRefs(content string) []string {
 			rawTarget = rawTarget[:qIdx]
 		}
 		if rel, ok := trimScriptPrefix(rawTarget); ok {
-			add(rel)
+			add(rel, true)
 		}
 	}
 
@@ -483,7 +510,7 @@ func extractSkillScriptRefs(content string) []string {
 			if loc[1] < len(span) && isScriptSuffixBoundaryDisallowed(span[loc[1]]) {
 				continue
 			}
-			add(span[loc[2]:loc[3]])
+			add(span[loc[2]:loc[3]], false)
 		}
 	}
 
