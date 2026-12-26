@@ -190,21 +190,37 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	if reanchor := FormatReanchor(cfg.Profile.PromptOverlay.DynamicTailReanchor, resolveReanchorVars(cfg, req)); reanchor != "" {
 		sections = append(sections, reanchor)
 	}
+	if langBlock := formatResponseLanguageBlock(cfg.AgentLanguage); langBlock != "" {
+		sections = append(sections, langBlock)
+	}
 	if stateDeltaAppended && m.store != nil {
 		deltaSummary := strings.Join(deltaParts, "; ")
 		if deltaSummary == "" {
 			deltaSummary = "unattended mode active"
 		}
 		deltaSummary = procutil.TruncateUTF8Bytes(deltaSummary, db.MaxEventSummaryBytes)
-		if _, err := m.store.InsertEvent(turnCtx, db.EventRecord{
+		nowUnix := m.clock.Now().Unix()
+		deltaSeq, err := m.store.InsertEvent(turnCtx, db.EventRecord{
 			SessionID:   cfg.SessionID,
 			TurnSeq:     req.TurnSeq,
 			Layer:       1,
 			Kind:        "state_delta",
 			SummaryText: deltaSummary,
-			CreatedAt:   m.clock.Now().Unix(),
-		}); err != nil {
+			CreatedAt:   nowUnix,
+		})
+		if err != nil {
 			return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: record state_delta event: %w", err)
+		}
+		if m.bus != nil {
+			m.bus.Publish(notify.Event{
+				Seq:       deltaSeq,
+				SessionID: cfg.SessionID,
+				TurnSeq:   req.TurnSeq,
+				Layer:     1,
+				Kind:      "state_delta",
+				Summary:   deltaSummary,
+				CreatedAt: nowUnix,
+			})
 		}
 	}
 
@@ -527,6 +543,17 @@ func (m *WorkerManager) detachOrCancelDriver(ms *managedSession, drv EngineDrive
 		return serr
 	}
 	return nil
+}
+
+func formatResponseLanguageBlock(lang string) string {
+	switch strings.TrimSpace(lang) {
+	case "ja":
+		return "<response-language>\nWrite final user-facing responses in natural Japanese. Keep code, identifiers, logs, commit messages, and structured JSON in English unless asked otherwise.\n</response-language>"
+	case "en":
+		return "<response-language>\nWrite final user-facing responses in clear, concise English.\n</response-language>"
+	default:
+		return ""
+	}
 }
 
 func resolveReanchorVars(cfg SessionConfig, req TurnRequest) map[string]string {

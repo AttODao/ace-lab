@@ -47,6 +47,7 @@ type SessionConfig struct {
 	SteerDir        string
 	Mode            string // "act" | "ask_plan"
 	Effort          string
+	AgentLanguage   string // "" | "default" | "en" | "ja"
 	UnattendedMode  bool
 	PolicyContext   policy.SessionContext
 	KnowledgeRules  []knowledge.RuleDoc
@@ -98,6 +99,7 @@ type managedSession struct {
 	frozenPrefixSHA256  string
 	lastMode            string
 	lastUnattended      bool
+	lastAgentLanguage   string
 	running             bool
 	loadingSession      bool
 	reviewerPinDrv      EngineDriver
@@ -311,10 +313,14 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	prev, existed := m.sessions[cfg.SessionID]
 	var prevCfg SessionConfig
 	var prevTracker *knowledge.SessionKnowledgeTracker
+	var prevLastAgentLang string
+	var prevPendingDeltas []string
 	if existed {
 		prev.mu.Lock()
 		prevCfg = prev.cfg
 		prevTracker = prev.knowledgeTracker
+		prevLastAgentLang = prev.lastAgentLanguage
+		prevPendingDeltas = append([]string(nil), prev.pendingDeltas...)
 		prev.mu.Unlock()
 	}
 	m.registerSessionLocked(cfg)
@@ -330,6 +336,8 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 				prev.mu.Lock()
 				prev.cfg = prevCfg
 				prev.knowledgeTracker = prevTracker
+				prev.lastAgentLanguage = prevLastAgentLang
+				prev.pendingDeltas = prevPendingDeltas
 				prev.mu.Unlock()
 			} else {
 				delete(m.sessions, cfg.SessionID)
@@ -596,6 +604,7 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 		cfg.Mode = "act"
 	}
 	cfg.Effort = strings.TrimSpace(cfg.Effort)
+	cfg.AgentLanguage = strings.TrimSpace(cfg.AgentLanguage)
 	if cfg.SteerDir == "" && cfg.RuntimeDir != "" {
 		cfg.SteerDir = filepath.Join(cfg.RuntimeDir, "steer")
 	}
@@ -661,11 +670,17 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		preservedPrefix := existing.cfg.StaticPrefix
 		hasActiveOrResumable := existing.acpSessionID != ""
 		existing.cfg = cfg
+		prevLang := strings.TrimSpace(existing.lastAgentLanguage)
+		nextLang := strings.TrimSpace(cfg.AgentLanguage)
 		if hasActiveOrResumable {
 			existing.cfg.StaticPrefix = preservedPrefix
+			if (prevLang == "en" || prevLang == "ja") && (nextLang == "" || nextLang == "default") {
+				existing.pendingDeltas = append(existing.pendingDeltas, "Agent response language preference cleared; follow user prompt context.")
+			}
 		} else {
 			existing.knowledgeTracker = knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills)
 		}
+		existing.lastAgentLanguage = nextLang
 		if existing.driver == nil && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
 			existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
 		}
@@ -680,6 +695,7 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		acpSessionID:        strings.TrimSpace(cfg.ACPSessionRef),
 		lastMode:            cfg.Mode,
 		lastUnattended:      cfg.UnattendedMode,
+		lastAgentLanguage:   strings.TrimSpace(cfg.AgentLanguage),
 		knowledgeTracker:    knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills),
 		replanTracker:       NewReplanTracker(cfg.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan),
 		pendingTouchedPaths: make(map[string]struct{}),
