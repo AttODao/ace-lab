@@ -179,8 +179,15 @@
     return live;
   }
 
+  function currentThinkingDisplay() {
+    const mode = state.settings && state.settings.thinking_display;
+    if (mode === 'always_expanded' || mode === 'always_collapsed') return mode;
+    return 'collapse_on_reply';
+  }
+
   function collapseUnpinnedThinkingSteps(live) {
     if (!live) return false;
+    if (currentThinkingDisplay() === 'always_expanded') return false;
     let changed = false;
     if (live.thinking && !live.thinking.userPinned && live.thinking.expanded) {
       live.thinking.expanded = false;
@@ -303,6 +310,8 @@
       }
 
       const reqStepID = String(delta.step_id || '').trim();
+      const thinkDisp = currentThinkingDisplay();
+      const defaultExpanded = thinkDisp !== 'always_collapsed';
       let step = null;
       if (reqStepID) {
         step = live.steps.find((st) => st && st.kind === 'thinking' && st.id === reqStepID) || null;
@@ -318,7 +327,7 @@
           text: '',
           startedAtMs: Date.now(),
           durationSec: 0,
-          expanded: true,
+          expanded: defaultExpanded,
           userPinned: false
         };
         live.steps.push(step);
@@ -335,7 +344,7 @@
         step.durationSec = Math.max(0.1, (Date.now() - step.startedAtMs) / 1000);
       }
       if (!step.userPinned) {
-        step.expanded = true;
+        step.expanded = defaultExpanded;
       }
       live.traceVer = (live.traceVer || 0) + 1;
     } else if (kind === 'text_delta' || kind === 'message_delta' || kind === 'delta') {
@@ -425,6 +434,8 @@
       else phase = 'starting';
     }
 
+    const thinkDisp = currentThinkingDisplay();
+    const hydratedExpanded = thinkDisp === 'always_expanded';
     const steps = [];
     if (Array.isArray(snap.steps) && snap.steps.length > 0) {
       let thIdx = 0;
@@ -443,7 +454,7 @@
             text: String(rawSt.text || ''),
             startedAtMs,
             durationSec: stSec,
-            expanded: false,
+            expanded: hydratedExpanded,
             userPinned: false
           });
         } else if (rawSt.kind === 'tool' && rawSt.id) {
@@ -466,7 +477,7 @@
           text: thoughtText,
           startedAtMs,
           durationSec: thinkSec,
-          expanded: false,
+          expanded: hydratedExpanded,
           userPinned: false
         });
       }
@@ -474,7 +485,7 @@
         steps.push({ kind: 'tool', id: t.id });
       }
     }
-    if (phase === 'thinking' && steps.length > 0 && steps[steps.length - 1].kind === 'thinking') {
+    if (thinkDisp === 'collapse_on_reply' && phase === 'thinking' && steps.length > 0 && steps[steps.length - 1].kind === 'thinking') {
       steps[steps.length - 1].expanded = true;
     }
 
@@ -489,7 +500,7 @@
         text: thoughtText,
         startedAtMs: thoughtText ? startedAtMs : 0,
         durationSec: thinkSec,
-        expanded: false,
+        expanded: hydratedExpanded,
         userPinned: false
       },
       steps,
@@ -565,6 +576,83 @@
     }
   }
 
+  function isFlowFailureEvent(summary, payload) {
+    const sumLower = String(summary || '').toLowerCase();
+    if (sumLower.includes('fail') || sumLower.includes('error') || sumLower.includes('infra_error')) {
+      return true;
+    }
+    if (payload && typeof payload === 'object') {
+      const st = String(payload.status || payload.state || '').toLowerCase();
+      return st === 'failed' || st === 'infra_error' || st === 'error' || Boolean(payload.failed) || Boolean(payload.error);
+    }
+    const rawStr = String(payload || '').trim();
+    if (!rawStr) return false;
+    if (rawStr.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(rawStr);
+        if (parsed && typeof parsed === 'object') {
+          const st = String(parsed.status || parsed.state || '').toLowerCase();
+          if (st === 'failed' || st === 'infra_error' || st === 'error' || Boolean(parsed.failed) || Boolean(parsed.error)) {
+            return true;
+          }
+        }
+      } catch (err) {
+        // Fall back to substring check.
+      }
+    }
+    const payLower = rawStr.toLowerCase();
+    return payLower.includes('fail') || payLower.includes('infra_error') || payLower.includes('"error"');
+  }
+
+  function maybeNotifyLiveEvent(raw, kind, sessionID, summary, payload) {
+    if (typeof AceLab.triggerBrowserNotification !== 'function') return;
+    const sumText = String(summary || '').trim();
+    const sumLower = sumText.toLowerCase();
+    let title = '';
+    let body = sumText;
+
+    if (kind === 'handoff_card') {
+      title = 'ace-lab · Handoff required';
+      body = sumText || 'A session raised a handoff card and needs your decision.';
+    } else if (kind === 'error') {
+      title = 'ace-lab · Error';
+      body = sumText || 'A session encountered an error.';
+    } else if (kind === 'state_delta') {
+      if (!sumLower.includes('3-strike') && !sumLower.includes('locked')) return;
+      title = 'ace-lab · Session locked';
+      body = sumText || 'Editing is locked after consecutive gate failures.';
+    } else if (kind === 'flow_node_done') {
+      if (!isFlowFailureEvent(summary, payload)) return;
+      title = 'ace-lab · Flow node failed';
+      body = sumText || 'A flow node failed.';
+    } else if (kind === 'assistant_message') {
+      if (typeof document === 'undefined' || !document || document.hidden !== true) return;
+      const sess = typeof AceLab.findSessionByID === 'function' ? AceLab.findSessionByID(sessionID) : null;
+      title = sess && sess.title ? `ace-lab · ${sess.title}` : 'ace-lab · Reply ready';
+      body = sumText ? sumText.slice(0, 140) : 'Assistant finished responding.';
+    } else {
+      return;
+    }
+
+    AceLab.triggerBrowserNotification(title, body, {
+      seq: raw.seq,
+      tag: sessionID ? `ace-lab-${sessionID}` : `ace-lab-${kind}`,
+      onClick: () => {
+        try {
+          if (typeof window !== 'undefined' && window && typeof window.focus === 'function') {
+            window.focus();
+          }
+          if (sessionID && typeof AceLab.switchView === 'function' && typeof AceLab.selectSession === 'function') {
+            AceLab.switchView('chat');
+            AceLab.selectSession(sessionID).catch(() => {});
+          }
+        } catch (err) {
+          // Ignore focus/navigation errors.
+        }
+      }
+    });
+  }
+
   function ingestEvent(raw, triggerSideEffects) {
     if (!raw || typeof raw.seq !== 'number') return false;
     const sessionID = raw.session_id || '';
@@ -572,8 +660,9 @@
     const summary = raw.summary !== undefined ? raw.summary : (raw.summary_text || '');
     const payload = raw.payload !== undefined ? raw.payload : (raw.payload_json || '');
     if (raw.seq === 0 && (kind === 'flow_progress' || kind === 'flow_node_done')) {
-      if (triggerSideEffects) {
+      if (triggerSideEffects === true) {
         triggerFlowProgressSideEffects(kind, sessionID, payload);
+        maybeNotifyLiveEvent(raw, kind, sessionID, summary, payload);
       }
       return false;
     }
@@ -653,6 +742,9 @@
     if (triggerSideEffects && (kind === 'flow_progress' || kind === 'flow_node_done')) {
       triggerFlowProgressSideEffects(kind, sessionID, payload);
     }
+    if (triggerSideEffects === true) {
+      maybeNotifyLiveEvent(raw, kind, sessionID, summary, payload);
+    }
     return true;
   }
 
@@ -683,16 +775,26 @@
     state.activeFlowsSig = nextFlowsSig;
     if (Array.isArray(data.available_models)) {
       state.availableModels = data.available_models;
-      if (!state.defaultRoleModel && state.availableModels.length > 0 && typeof AceLab.availableModelChoices === 'function') {
-        const firstChoice = AceLab.availableModelChoices()[0];
-        if (firstChoice) {
-          state.defaultRoleModel = {
-            engine_id: firstChoice.engine_id || '',
-            model_id: firstChoice.model_id || '',
-            behavior_profile_id: firstChoice.behavior_profile_id || '',
-            effort: AceLab.resolveEffortForModel(firstChoice, firstChoice.default_effort || '')
-          };
-        }
+    }
+    if (data && data.settings && typeof data.settings === 'object' && typeof AceLab.applyResolvedSettings === 'function') {
+      AceLab.applyResolvedSettings(
+        data.settings,
+        Number(data.settings_revision || 0),
+        data.default_chat_model || null,
+        { fromServer: true }
+      );
+    } else if (data && data.default_chat_model && data.default_chat_model.model_id) {
+      state.defaultRoleModel = data.default_chat_model;
+    }
+    if (Array.isArray(data.available_models) && !state.defaultRoleModel && state.availableModels.length > 0 && typeof AceLab.availableModelChoices === 'function') {
+      const firstChoice = AceLab.availableModelChoices()[0];
+      if (firstChoice) {
+        state.defaultRoleModel = {
+          engine_id: firstChoice.engine_id || '',
+          model_id: firstChoice.model_id || '',
+          behavior_profile_id: firstChoice.behavior_profile_id || '',
+          effort: AceLab.resolveEffortForModel(firstChoice, firstChoice.default_effort || '')
+        };
       }
     }
 
@@ -816,21 +918,7 @@
       state.availableModels = normalized.engine_inspector.available_models;
     }
 
-    const roles = normalized.engine_inspector.routing.roles || {};
-    const impl = roles.implementer || roles[Object.keys(roles)[0]];
-    if (impl) {
-      const matched = typeof AceLab.findModelChoice === 'function'
-        ? AceLab.findModelChoice(impl.model || '', impl.engine || '')
-        : null;
-      state.defaultRoleModel = {
-        engine_id: impl.engine || '',
-        model_id: impl.model || '',
-        behavior_profile_id: impl.behavior_profile || '',
-        effort: typeof AceLab.resolveEffortForModel === 'function'
-          ? AceLab.resolveEffortForModel(matched, impl.default_effort || '')
-          : (impl.default_effort || '')
-      };
-    } else if (!state.defaultRoleModel && typeof AceLab.availableModelChoices === 'function') {
+    if (!state.defaultRoleModel && typeof AceLab.availableModelChoices === 'function') {
       const firstChoice = AceLab.availableModelChoices()[0];
       if (firstChoice) {
         state.defaultRoleModel = {
@@ -1102,6 +1190,37 @@
         return;
       }
       if (frame.type === 'event' && typeof frame.seq === 'number') {
+        if (frame.seq === 0 && frame.kind === 'settings_updated') {
+          let parsed = null;
+          if (typeof frame.payload === 'string' && frame.payload.trim() !== '') {
+            try {
+              parsed = JSON.parse(frame.payload);
+            } catch (err) {
+              parsed = null;
+            }
+          } else if (frame.payload && typeof frame.payload === 'object') {
+            parsed = frame.payload;
+          }
+          const prevThinking = currentThinkingDisplay();
+          if (parsed && parsed.settings && typeof parsed.settings === 'object' && typeof AceLab.applyResolvedSettings === 'function') {
+            AceLab.applyResolvedSettings(
+              parsed.settings,
+              Number(parsed.revision || 0),
+              parsed.default_chat_model || null,
+              { fromServer: true }
+            );
+          }
+          if (state.view === 'settings') {
+            if (typeof AceLab.loadSettings === 'function') {
+              AceLab.loadSettings().catch(() => {});
+            } else if (typeof AceLab.renderSettingsView === 'function') {
+              AceLab.renderSettingsView();
+            }
+          } else if (state.view === 'chat' && currentThinkingDisplay() !== prevThinking && typeof AceLab.renderTimeline === 'function') {
+            AceLab.renderTimeline();
+          }
+          return;
+        }
         if (frame.seq === 0 && (frame.kind === 'flow_progress' || frame.kind === 'flow_node_done')) {
           ingestEvent(frame, true);
           return;
