@@ -401,6 +401,23 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 		if rerr := e.resolveNodeOutbox(context.Background(), nodeID, doneUnix); rerr != nil {
 			return NodeView{}, rerr
 		}
+		if spec.Kind == NodeKindSelect {
+			rv, gerr := e.GetRun(context.Background(), runID)
+			if gerr != nil {
+				return NodeView{}, gerr
+			}
+			dependencies := make(map[string][]string, len(rv.Nodes))
+			statusOf := make(map[string]string, len(rv.Nodes))
+			for _, nv := range rv.Nodes {
+				statusOf[nv.ID] = nv.Status
+			}
+			for _, edge := range rv.Edges {
+				dependencies[edge.To] = append(dependencies[edge.To], edge.From)
+			}
+			if serr := e.supersedeFailedUpstreams(context.Background(), runID, nodeID, dependencies, statusOf, make(map[string]bool)); serr != nil {
+				return NodeView{}, serr
+			}
+		}
 	}
 
 	if ferr := e.finalizeRunAfterRetry(context.Background(), runID, ar.canceled.Load()); ferr != nil {
@@ -425,10 +442,14 @@ func (e *FlowEngine) finalizeRunAfterRetry(ctx context.Context, runID string, ca
 			return err
 		}
 		for _, nv := range rv.Nodes {
-			if nv.Status != "done" && nv.Status != "skipped" {
-				finalStatus = "failed"
-				break
+			if nv.Status == "done" || nv.Status == "skipped" {
+				continue
 			}
+			if (nv.Status == "failed" || nv.Status == "infra_error") && nv.ResolutionState == ResolutionSuperseded {
+				continue
+			}
+			finalStatus = "failed"
+			break
 		}
 	}
 	if _, err := e.store.Writer().ExecContext(ctx,

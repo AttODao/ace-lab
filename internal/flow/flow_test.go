@@ -3669,3 +3669,277 @@ func TestACPAgentNodeRunnerDeletesSessionOnCompletionAndCancellation(t *testing.
 		}
 	})
 }
+
+func TestFlowRetrySelectSupersedesFailedProbeAndCompletesRun(t *testing.T) {
+	ctx := context.Background()
+
+	newRetrySelectHarness := func(
+		t *testing.T,
+		agentFn func(ctx context.Context, req AgentNodeRequest) (AgentNodeResult, error),
+		sel gate.Selector,
+		quotaFn func(ctx context.Context) (float64, error),
+	) (string, string, *db.Store, *recordingSink, *FlowEngine) {
+		t.Helper()
+		clock := config.NewFakeClock(time.Date(2026, 7, 3, 12, 0, 0, 0, time.UTC))
+		base, store, bus, ob, sink := setupFlowEnv(t, clock)
+		repoDir := filepath.Join(base, "repo")
+		initTestRepo(t, repoDir)
+		seedProjectAndSession(t, store, "proj-rs", "sess-rs-origin", repoDir, clock.Now().Unix())
+		wtRoot := filepath.Join(base, "worktrees")
+
+		local := gate.NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  4,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 30,
+			SyncExecTimeoutS:  30,
+			ActivityTimeoutS:  30,
+		}, gate.WithLocalClock(clock))
+		t.Cleanup(func() {
+			if serr := local.Shutdown(context.Background()); serr != nil {
+				t.Errorf("local.Shutdown: %v", serr)
+			}
+		})
+		router := &gate.ExecutionRouter{Local: local}
+
+		runner := &barrierAgentRunner{fn: agentFn}
+		opts := []EngineOption{
+			WithClock(clock),
+			WithWorktreesRoot(wtRoot),
+			WithBackend(router),
+			WithAgentRunner(runner),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithSelector(sel),
+		}
+		if quotaFn != nil {
+			opts = append(opts, WithQuotaRemainingFunc(quotaFn))
+		}
+		eng, err := NewFlowEngine(store, opts...)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		return base, repoDir, store, sink, eng
+	}
+
+	t.Run("retry_select_with_failed_probe_supersedes_and_completes", func(t *testing.T) {
+		var allowQuota atomic.Bool
+		sel := &stubSelector{
+			fn: func(_ context.Context, _ gate.SelectionRequest) (gate.SelectionResult, error) {
+				return gate.SelectionResult{
+					ChosenID:    "p-pass-b",
+					ChosenLabel: "B",
+					LabelMap:    map[string]string{"A": "p-pass-a", "B": "p-pass-b"},
+					Why:         "candidate B wins on retry",
+					ZeroToken:   false,
+				}, nil
+			},
+		}
+		_, repoDir, store, sink, eng := newRetrySelectHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				if req.NodeID == "p-fail" {
+					return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: "probe fail"},
+						errors.New("probe fail")
+				}
+				if err := os.WriteFile(filepath.Join(req.WorktreePath, req.NodeID+".txt"), []byte(req.NodeID+"\n"), 0o600); err != nil {
+					return AgentNodeResult{}, err
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "passed " + req.NodeID}, nil
+			},
+			sel,
+			func(context.Context) (float64, error) {
+				if !allowQuota.Load() {
+					return 0.25, nil
+				}
+				return 0.85, nil
+			},
+		)
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-retry-sel-quota",
+			Title: "retry select after failed probe",
+			Nodes: []NodeSpec{
+				{ID: "p-fail", Kind: NodeKindAgent, ProjectID: "proj-rs", RepoPath: repoDir, Title: "failing probe"},
+				{ID: "p-pass-a", Kind: NodeKindAgent, ProjectID: "proj-rs", RepoPath: repoDir, Title: "passing probe A"},
+				{ID: "p-pass-b", Kind: NodeKindAgent, ProjectID: "proj-rs", RepoPath: repoDir, Title: "passing probe B"},
+				{ID: "sel", Kind: NodeKindSelect, ProjectID: "proj-rs", RepoPath: repoDir, Title: "select", DependsOn: []string{"p-fail", "p-pass-a", "p-pass-b"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-retry-sel-quota")
+		if !errors.Is(err, ErrSelectQuotaBelowThreshold) {
+			t.Fatalf("ExecuteRun err = %v, want ErrSelectQuotaBelowThreshold", err)
+		}
+		if rv.Status != "failed" {
+			t.Fatalf("initial rv.Status = %q, want failed", rv.Status)
+		}
+		assertRunStatusDB(t, store, "run-retry-sel-quota", "failed")
+		assertNodeStatus(t, rv, "p-fail", "failed")
+		assertNodeResolutionDB(t, store, "p-fail", ResolutionUnresolved)
+		assertOutboxResolved(t, store, "flow_node:p-fail", false)
+		assertNodeStatus(t, rv, "sel", "failed")
+		assertNodeResolutionDB(t, store, "sel", ResolutionUnresolved)
+		passB := assertNodeStatus(t, rv, "p-pass-b", "done")
+
+		allowQuota.Store(true)
+		retriedSel, rerr := eng.RetryNode(ctx, "run-retry-sel-quota", "sel")
+		if rerr != nil {
+			t.Fatalf("RetryNode(sel): %v", rerr)
+		}
+		if retriedSel.Status != "done" || retriedSel.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("retried sel state = status:%q resolution:%q, want done/%q", retriedSel.Status, retriedSel.ResolutionState, ResolutionSuperseded)
+		}
+		if retriedSel.WorktreePath != passB.WorktreePath {
+			t.Fatalf("retried sel WorktreePath = %q, want %q", retriedSel.WorktreePath, passB.WorktreePath)
+		}
+		if got := sel.callCount(); got != 1 {
+			t.Fatalf("selectorCalls = %d, want 1", got)
+		}
+		selRes := readSelectionResultDB(t, store, "run-retry-sel-quota", "sel")
+		if selRes.ZeroToken || selRes.ChosenID != "p-pass-b" {
+			t.Fatalf("unexpected SelectionResult after retry: %+v", selRes)
+		}
+
+		assertNodeResolutionDB(t, store, "p-fail", ResolutionSuperseded)
+		assertOutboxResolved(t, store, "flow_node:p-fail", true)
+		if got := sink.count("flow_node:p-fail"); got != 1 {
+			t.Fatalf("sink.count(flow_node:p-fail) = %d, want 1", got)
+		}
+		assertOutboxResolved(t, store, "flow_node:sel", true)
+		if got := sink.count("flow_node:sel"); got != 1 {
+			t.Fatalf("sink.count(flow_node:sel) = %d, want 1", got)
+		}
+
+		assertRunStatusDB(t, store, "run-retry-sel-quota", "completed")
+		finalRV, gerr := eng.GetRun(ctx, "run-retry-sel-quota")
+		if gerr != nil {
+			t.Fatalf("GetRun after retry: %v", gerr)
+		}
+		if finalRV.Status != "completed" {
+			t.Fatalf("finalRV.Status = %q, want completed", finalRV.Status)
+		}
+		failedProbe := assertNodeStatus(t, finalRV, "p-fail", "failed")
+		if failedProbe.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("p-fail ResolutionState = %q, want %q", failedProbe.ResolutionState, ResolutionSuperseded)
+		}
+	})
+
+	t.Run("retry_select_zero_token_after_probe_retry_supersedes_and_completes", func(t *testing.T) {
+		var allowProbeB atomic.Bool
+		sel := &stubSelector{}
+		_, repoDir, store, sink, eng := newRetrySelectHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				if req.NodeID == "p-b" && allowProbeB.Load() {
+					return AgentNodeResult{SessionID: req.SessionID, Summary: "p-b recovered"}, nil
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: "probe failed: " + req.NodeID},
+					fmt.Errorf("probe failed: %s", req.NodeID)
+			},
+			sel,
+			func(context.Context) (float64, error) { return 0.10, nil },
+		)
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-retry-sel-0tok",
+			Title: "retry select zero token",
+			Nodes: []NodeSpec{
+				{ID: "p-a", Kind: NodeKindAgent, ProjectID: "proj-rs", RepoPath: repoDir, Title: "probe A"},
+				{ID: "p-b", Kind: NodeKindAgent, ProjectID: "proj-rs", RepoPath: repoDir, Title: "probe B"},
+				{ID: "sel", Kind: NodeKindSelect, ProjectID: "proj-rs", RepoPath: repoDir, Title: "select", DependsOn: []string{"p-a", "p-b"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-retry-sel-0tok")
+		if !errors.Is(err, ErrNoPassingCandidates) {
+			t.Fatalf("ExecuteRun err = %v, want ErrNoPassingCandidates", err)
+		}
+		assertRunStatusDB(t, store, "run-retry-sel-0tok", "failed")
+		assertNodeStatus(t, rv, "p-a", "failed")
+		assertNodeStatus(t, rv, "p-b", "failed")
+		assertNodeStatus(t, rv, "sel", "failed")
+
+		allowProbeB.Store(true)
+		retriedB, berr := eng.RetryNode(ctx, "run-retry-sel-0tok", "p-b")
+		if berr != nil {
+			t.Fatalf("RetryNode(p-b): %v", berr)
+		}
+		if retriedB.Status != "done" || retriedB.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("retried p-b = status:%q resolution:%q, want done/%q", retriedB.Status, retriedB.ResolutionState, ResolutionSuperseded)
+		}
+		assertRunStatusDB(t, store, "run-retry-sel-0tok", "failed")
+
+		retriedSel, serr := eng.RetryNode(ctx, "run-retry-sel-0tok", "sel")
+		if serr != nil {
+			t.Fatalf("RetryNode(sel): %v", serr)
+		}
+		if retriedSel.Status != "done" || retriedSel.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("retried sel = status:%q resolution:%q, want done/%q", retriedSel.Status, retriedSel.ResolutionState, ResolutionSuperseded)
+		}
+		if got := sel.callCount(); got != 0 {
+			t.Fatalf("selectorCalls = %d, want 0", got)
+		}
+		selRes := readSelectionResultDB(t, store, "run-retry-sel-0tok", "sel")
+		if !selRes.ZeroToken || selRes.ChosenID != "p-b" {
+			t.Fatalf("unexpected 0-token SelectionResult: %+v", selRes)
+		}
+		assertNodeResolutionDB(t, store, "p-a", ResolutionSuperseded)
+		assertOutboxResolved(t, store, "flow_node:p-a", true)
+		if got := sink.count("flow_node:p-a"); got != 1 {
+			t.Fatalf("sink.count(flow_node:p-a) = %d, want 1", got)
+		}
+		assertRunStatusDB(t, store, "run-retry-sel-0tok", "completed")
+	})
+
+	t.Run("retry_downstream_exec_with_superseded_infra_error_probe_completes", func(t *testing.T) {
+		sel := &stubSelector{}
+		base, repoDir, store, _, eng := newRetrySelectHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "p-ok passed"}, nil
+			},
+			sel,
+			func(context.Context) (float64, error) { return 0.90, nil },
+		)
+
+		gateReadyFile := filepath.Join(base, "post_ready.marker")
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-retry-downstream-superseded",
+			Title: "retry downstream with superseded infra_error probe",
+			Nodes: []NodeSpec{
+				{ID: "p-infra", Kind: NodeKindExec, ProjectID: "proj-rs", RepoPath: repoDir, Backend: "offload", Title: "infra probe", PromptSpec: "echo offload"},
+				{ID: "p-ok", Kind: NodeKindAgent, ProjectID: "proj-rs", RepoPath: repoDir, Title: "passing probe"},
+				{ID: "sel", Kind: NodeKindSelect, ProjectID: "proj-rs", RepoPath: repoDir, Title: "select", DependsOn: []string{"p-infra", "p-ok"}},
+				{ID: "post", Kind: NodeKindExec, ProjectID: "proj-rs", RepoPath: repoDir, Title: "post verify", PromptSpec: "test -f " + gateReadyFile, DependsOn: []string{"sel"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-retry-downstream-superseded")
+		if err == nil {
+			t.Fatal("expected initial ExecuteRun to fail on post exec node")
+		}
+		assertRunStatusDB(t, store, "run-retry-downstream-superseded", "failed")
+		infraNode := assertNodeStatus(t, rv, "p-infra", "infra_error")
+		if infraNode.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("p-infra ResolutionState = %q, want %q", infraNode.ResolutionState, ResolutionSuperseded)
+		}
+		assertNodeStatus(t, rv, "sel", "done")
+		assertNodeStatus(t, rv, "post", "failed")
+
+		if werr := os.WriteFile(gateReadyFile, []byte("ok\n"), 0o600); werr != nil {
+			t.Fatalf("write gateReadyFile: %v", werr)
+		}
+		retriedPost, perr := eng.RetryNode(ctx, "run-retry-downstream-superseded", "post")
+		if perr != nil {
+			t.Fatalf("RetryNode(post): %v", perr)
+		}
+		if retriedPost.Status != "done" || retriedPost.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("retried post = status:%q resolution:%q, want done/%q", retriedPost.Status, retriedPost.ResolutionState, ResolutionSuperseded)
+		}
+		assertNodeResolutionDB(t, store, "p-infra", ResolutionSuperseded)
+		assertRunStatusDB(t, store, "run-retry-downstream-superseded", "completed")
+	})
+}
