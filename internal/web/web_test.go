@@ -3750,3 +3750,338 @@ process.exit(0);
 		t.Fatalf("Node SPA markdown nested lists test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestEmbeddedSPAOpsKnowledgeProposalsAndReflect(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+
+	// Verify Everforest styling rules for Knowledge Proposals in embedded app.css.
+	appCSSBytes, err := fs.ReadFile(staticFS, "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(appCSSBytes))
+	for _, wantSel := range []string{
+		".ops-proposal-item",
+		".ops-proposal-head",
+		".ops-proposal-badges",
+		".ops-proposal-actions",
+		".ops-proposal-actions .btn",
+		"min-height: 30px",
+		"--ef-tint-green",
+		"--ef-tint-red",
+	} {
+		if !strings.Contains(cleanCSS, wantSel) {
+			t.Fatalf("app.css missing required Knowledge Proposals CSS rule %q", wantSel)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 412,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 412, top: 0, bottom: 100, width: 412, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+const listeners = {};
+const calls = [];
+
+let currentProposals = [];
+let nextReflectResp = { status: 200, body: { decision: 'KEEP_BASE', created: 0 } };
+let approveOverride = null;
+let rejectOverride = null;
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; }
+    addEventListener() {}
+    close() {}
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body;
+    calls.push({ kind: 'fetch', method, url, body });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj,
+      text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: [], events_delta: [], latest_seq: 1
+      });
+    }
+    if (url === '/api/v1/ops' && method === 'GET') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], scheduled_jobs: [],
+        knowledge_proposals: currentProposals.map((p) => Object.assign({}, p)),
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} }
+      });
+    }
+    if (url === '/api/v1/ops/reflect' && method === 'POST') {
+      return makeResp(nextReflectResp.status, nextReflectResp.body);
+    }
+    if (url.startsWith('/api/v1/proposals/') && url.endsWith('/approve') && method === 'POST') {
+      if (approveOverride) return makeResp(approveOverride.status, approveOverride.body);
+      const id = decodeURIComponent(url.slice('/api/v1/proposals/'.length, -'/approve'.length));
+      const found = currentProposals.find((p) => p.id === id);
+      if (found) found.status = 'approved';
+      return makeResp(200, { id, status: 'approved', applied_ref: 'commit-abc123' });
+    }
+    if (url.startsWith('/api/v1/proposals/') && url.endsWith('/reject') && method === 'POST') {
+      if (rejectOverride) return makeResp(rejectOverride.status, rejectOverride.body);
+      const id = decodeURIComponent(url.slice('/api/v1/proposals/'.length, -'/reject'.length));
+      const found = currentProposals.find((p) => p.id === id);
+      if (found) found.status = 'rejected';
+      return makeResp(200, { id, status: 'rejected' });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 412, innerHeight: 915,
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    visualViewport: { height: 915, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 14) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+(async () => {
+  await flush(14);
+  const clickHandlers = listeners.click || [];
+  const clickAction = (dataset, extraTarget) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? Object.assign({ dataset }, extraTarget || {}) : null }
+  }));
+  const clickView = (view) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
+  }));
+
+  // 1. Empty state in [Ops] view renders Knowledge Proposals header, Reflect button, and exact 1-line empty hint.
+  clickView('ops');
+  await flush(12);
+  const emptyOpsHTML = getEl('ops-host').innerHTML;
+  assert(emptyOpsHTML.includes('Knowledge Proposals'), 'Ops view renders Knowledge Proposals section header');
+  assert(emptyOpsHTML.includes('data-action="ops-reflect"'), 'Ops view renders Reflect button');
+  assert(emptyOpsHTML.includes('No pending proposals. Click Reflect to analyze recent review findings and gate recoveries.'), 'Ops view renders exact empty hint');
+
+  // 2. Clicking [↻ Reflect] calls POST /api/v1/ops/reflect, shows KEEP_BASE toast, and re-fetches GET /api/v1/ops.
+  const opsGetsBeforeKeep = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  clickAction({ action: 'ops-reflect' });
+  await flush(14);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/reflect').length, 1, 'Reflect button calls POST /api/v1/ops/reflect');
+  assert(getEl('toast').innerHTML.includes('KEEP_BASE'), 'Reflect KEEP_BASE toast displayed');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBeforeKeep + 1, 'Reflect re-fetches GET /api/v1/ops');
+
+  // 3. Reflect returning new proposals populates [Ops] with review_finding (lint passed), gate_recovery (lint failed), and already-approved items.
+  currentProposals = [
+    {
+      id: 'prop-review-1',
+      dimension: 'INV',
+      source_kind: 'review_finding',
+      target_kind: 'rule',
+      lint_status: 'passed',
+      critic_verdict: 'approved',
+      status: 'pending',
+      title: 'Always check rows.Err <script>alert(1)</script>',
+      cue: 'When scanning SQLite rows <img onerror=alert(1)>',
+      lesson: 'Always close rows and inspect rows.Err() <b>strictly</b>.'
+    },
+    {
+      id: 'prop-lint-fail',
+      dimension: 'DOM',
+      source_kind: 'gate_recovery',
+      target_kind: 'skill',
+      lint_status: 'failed',
+      lint_report: 'stale term detected <script>x</script>',
+      critic_verdict: 'pending',
+      status: 'pending',
+      title: 'Lint failing proposal',
+      cue: '',
+      lesson: 'Do not approve when lint fails.'
+    },
+    {
+      id: 'prop-done-1',
+      dimension: 'DOM',
+      source_kind: 'manual_reflect',
+      target_kind: 'fact',
+      lint_status: 'passed',
+      critic_verdict: 'approved',
+      status: 'approved',
+      title: 'Previously approved proposal',
+      cue: '',
+      lesson: 'Already applied cleanly.'
+    }
+  ];
+  nextReflectResp = { status: 200, body: { decision: 'CREATED', created: 2 } };
+  clickAction({ action: 'ops-reflect' });
+  await flush(14);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/reflect').length, 2, 'second Reflect click calls POST /api/v1/ops/reflect');
+  assert(getEl('toast').innerHTML.includes('2 proposals created'), 'Reflect toast reports created proposals count');
+
+  const opsHTML = getEl('ops-host').innerHTML;
+  assert(opsHTML.includes('ops-proposal-item') && opsHTML.includes('ops-proposal-head') && opsHTML.includes('ops-proposal-badges') && opsHTML.includes('ops-proposal-actions'), 'proposal cards use required CSS classes');
+  assert(opsHTML.includes('review_finding') && opsHTML.includes('gate_recovery'), 'source_kind badges rendered');
+  assert(opsHTML.includes('>INV<') && opsHTML.includes('>DOM<'), 'dimension badges rendered');
+  assert(opsHTML.includes('lint: passed') && opsHTML.includes('lint: failed'), 'lint_status badges rendered');
+  assert(opsHTML.includes('critic: approved') && opsHTML.includes('critic: pending'), 'critic_verdict badges rendered');
+  assert(!opsHTML.includes('<script>alert(1)</script>') && opsHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'proposal title XSS escaped');
+  assert(!opsHTML.includes('<img onerror=alert(1)>') && opsHTML.includes('&lt;img onerror=alert(1)&gt;'), 'proposal cue XSS escaped');
+  assert(!opsHTML.includes('<b>strictly</b>') && opsHTML.includes('&lt;b&gt;strictly&lt;/b&gt;'), 'proposal lesson XSS escaped');
+  assert(!opsHTML.includes('<script>x</script>') && opsHTML.includes('&lt;script&gt;x&lt;/script&gt;'), 'proposal lint_report XSS escaped');
+
+  // Verify Approve button is enabled on lint_status: "passed" and disabled on lint_status: "failed".
+  const approvePassedMatch = opsHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-review-1"[^>]*>/);
+  assert(approvePassedMatch, 'Approve button rendered for pending lint-passed proposal');
+  assert(!/\bdisabled\b/.test(approvePassedMatch[0]), 'Approve button must be enabled when lint_status is passed');
+
+  const approveFailedMatch = opsHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
+  assert(approveFailedMatch, 'Approve button rendered for pending lint-failed proposal');
+  assert(/\bdisabled\b/.test(approveFailedMatch[0]), 'Approve button must be disabled when lint_status is failed');
+
+  const rejectFailedMatch = opsHTML.match(/<button[^>]*data-action="reject-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
+  assert(rejectFailedMatch, 'Reject button rendered for pending lint-failed proposal');
+  assert(!/\bdisabled\b/.test(rejectFailedMatch[0]), 'Reject button remains enabled when lint_status is failed');
+
+  assert(!opsHTML.includes('data-action="approve-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Approve button');
+  assert(!opsHTML.includes('data-action="reject-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Reject button');
+
+  // Clicking a disabled Approve button must perform 0 POSTs.
+  const approvePostsBeforeDisabled = calls.filter(c => c.method === 'POST' && c.url.includes('/approve')).length;
+  clickAction({ action: 'approve-proposal', id: 'prop-lint-fail' }, { disabled: true });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.includes('/approve')).length, approvePostsBeforeDisabled, 'disabled Approve button sends 0 POST requests');
+
+  // 4. Clicking [✓ Approve] calls POST /api/v1/proposals/prop-review-1/approve and updates UI.
+  clickAction({ action: 'approve-proposal', id: 'prop-review-1' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/proposals/prop-review-1/approve'), 'Approve calls POST /api/v1/proposals/prop-review-1/approve');
+  assert(!getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Proposal approved'), 'Approve shows success toast');
+  assert(!getEl('ops-host').innerHTML.includes('data-action="approve-proposal" data-id="prop-review-1"'), 'Approved proposal no longer shows Approve button after reload');
+
+  // 5. Clicking [✕ Reject] calls POST /api/v1/proposals/prop-lint-fail/reject and updates UI.
+  clickAction({ action: 'reject-proposal', id: 'prop-lint-fail' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/proposals/prop-lint-fail/reject'), 'Reject calls POST /api/v1/proposals/prop-lint-fail/reject');
+  assert(!getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Proposal rejected'), 'Reject shows success toast');
+  assert(!getEl('ops-host').innerHTML.includes('data-action="reject-proposal" data-id="prop-lint-fail"'), 'Rejected proposal no longer shows Reject button after reload');
+
+  // 6. Clean 409 / 422 error handling with error toast + Ops resync.
+  const opsGetsBefore409 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  approveOverride = { status: 409, body: { error: { code: 'conflict', message: 'already resolved' } } };
+  clickAction({ action: 'approve-proposal', id: 'prop-conflict' });
+  await flush(14);
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('409') && getEl('toast').innerHTML.includes('already resolved'), '409 conflict displays error toast');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBefore409 + 1, '409 conflict triggers GET /api/v1/ops resync');
+
+  const opsGetsBefore422 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  approveOverride = { status: 422, body: { error: { code: 'lint_failed', message: 'proposal failed linter' } } };
+  clickAction({ action: 'approve-proposal', id: 'prop-unprocessable' });
+  await flush(14);
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('422') && getEl('toast').innerHTML.includes('proposal failed linter'), '422 lint error displays error toast');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBefore422 + 1, '422 error triggers GET /api/v1/ops resync');
+  approveOverride = null;
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "ops_proposals_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write ops_proposals_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA Ops Knowledge Proposals test failed: %v\n%s", cerr, string(out))
+	}
+}

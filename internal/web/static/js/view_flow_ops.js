@@ -31,6 +31,8 @@
 
   let expectedFlowScroll = null;
   let lastBoardSize = { w: 600, h: 240 };
+  let opsReflectRunning = false;
+  const pendingProposalOps = new Set();
 
   function ico(name, size) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
@@ -1398,6 +1400,124 @@
     updateNowButtonState();
   }
 
+  function proposalDimensionTone(dim) {
+    const d = String(dim || '').toUpperCase();
+    if (d === 'INV') return 'aqua';
+    if (d === 'DOM') return 'blue';
+    return 'neutral';
+  }
+
+  function proposalSourceTone(kind) {
+    const k = String(kind || '').toLowerCase();
+    if (k === 'review_finding') return 'purple';
+    if (k === 'gate_recovery') return 'orange';
+    if (k === 'three_strike') return 'red';
+    if (k === 'manual_reflect') return 'aqua';
+    return 'neutral';
+  }
+
+  function proposalLintTone(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'passed') return 'green';
+    if (s === 'failed') return 'red';
+    return 'yellow';
+  }
+
+  function proposalVerdictTone(verdict) {
+    const v = String(verdict || '').toLowerCase();
+    if (v === 'approved' || v === 'pass' || v === 'passed') return 'green';
+    if (v === 'rejected' || v === 'fail' || v === 'failed') return 'red';
+    if (v === 'pending' || v === 'needs_revision' || v === 'warn') return 'yellow';
+    return 'neutral';
+  }
+
+  function proposalStatusTone(status) {
+    const s = String(status || '').toLowerCase();
+    if (s === 'approved' || s === 'applied') return 'green';
+    if (s === 'rejected') return 'red';
+    if (s === 'pending') return 'yellow';
+    return 'neutral';
+  }
+
+  function formatReflectToast(res) {
+    if (!res || typeof res !== 'object') return 'Reflect complete: KEEP_BASE';
+    const decision = String(res.decision || res.verdict || res.status || '').toUpperCase();
+    const createdNum = typeof res.created === 'number'
+      ? res.created
+      : (typeof res.created_count === 'number'
+        ? res.created_count
+        : (Array.isArray(res.proposals)
+          ? res.proposals.length
+          : (Array.isArray(res.created_proposals) ? res.created_proposals.length : 0)));
+    if (decision === 'KEEP_BASE' || res.keep_base === true || createdNum === 0) {
+      const skipped = typeof res.skipped === 'number' && res.skipped > 0
+        ? ` · ${res.skipped} skipped`
+        : '';
+      return `Reflect complete: KEEP_BASE (0 new proposals${skipped})`;
+    }
+    return `Reflect complete: ${createdNum} proposal${createdNum === 1 ? '' : 's'} created`;
+  }
+
+  function formatProposalActionError(label, err) {
+    const msg = (err && err.message) ? String(err.message) : 'Request failed';
+    if (err && err.status === 409) {
+      return `${label} conflict (409): ${msg}`;
+    }
+    if (err && err.status === 422) {
+      return `${label} blocked (422): ${msg}`;
+    }
+    return msg;
+  }
+
+  function renderKnowledgeProposalItem(p) {
+    if (!p || typeof p !== 'object') return '';
+    const id = String(p.id || '');
+    const dim = String(p.dimension || 'DOM');
+    const sourceKind = String(p.source_kind || 'manual_reflect');
+    const targetKind = String(p.target_kind || 'rule');
+    const lintStatus = String(p.lint_status || 'pending');
+    const criticVerdict = String(p.critic_verdict || 'pending');
+    const status = String(p.status || 'pending');
+    const lintFailed = lintStatus === 'failed';
+    const isBusy = Boolean(id && pendingProposalOps.has(id));
+
+    const badgesHTML = [
+      `<span class="ops-badge ops-badge-${proposalDimensionTone(dim)}">${esc(dim)}</span>`,
+      `<span class="ops-badge ops-badge-${proposalSourceTone(sourceKind)}">${esc(sourceKind)}</span>`,
+      `<span class="ops-badge ops-badge-neutral">${esc(targetKind)}</span>`,
+      `<span class="ops-badge ops-badge-${proposalLintTone(lintStatus)}">lint: ${esc(lintStatus)}</span>`,
+      `<span class="ops-badge ops-badge-${proposalVerdictTone(criticVerdict)}">critic: ${esc(criticVerdict)}</span>`,
+      `<span class="ops-badge ops-badge-${proposalStatusTone(status)}">${esc(status)}</span>`
+    ].join('');
+
+    const cueHTML = p.cue
+      ? `<div class="ops-proposal-cue">Cue: ${esc(p.cue)}</div>`
+      : '';
+    const lessonHTML = p.lesson
+      ? `<div class="ops-proposal-lesson">${esc(p.lesson)}</div>`
+      : '';
+    const lintErrHTML = lintFailed && p.lint_report
+      ? `<div class="ops-proposal-lint-err">Lint: ${esc(p.lint_report)}</div>`
+      : '';
+    const actionsHTML = status === 'pending'
+      ? `<div class="ops-proposal-actions">
+          <button type="button" class="btn soft-ok sm" data-action="approve-proposal" data-id="${esc(id)}" title="${esc(lintFailed ? 'Cannot approve: lint failed' : 'Approve proposal')}"${(lintFailed || isBusy) ? ' disabled' : ''}><span>✓ Approve</span></button>
+          <button type="button" class="btn soft-red sm" data-action="reject-proposal" data-id="${esc(id)}" title="Reject proposal"${isBusy ? ' disabled' : ''}><span>✕ Reject</span></button>
+        </div>`
+      : '';
+
+    return `<div class="ops-proposal-item" data-proposal-id="${esc(id)}">
+      <div class="ops-proposal-head">
+        <div class="ops-proposal-title">${esc(p.title || '(untitled proposal)')}</div>
+        <div class="ops-proposal-badges">${badgesHTML}</div>
+      </div>
+      ${cueHTML}
+      ${lessonHTML}
+      ${lintErrHTML}
+      ${actionsHTML}
+    </div>`;
+  }
+
   function renderOpsView() {
     const host = el('ops-host');
     if (!host) return;
@@ -1407,6 +1527,7 @@
     }
     const incidents = Array.isArray(state.opsData.incidents) ? state.opsData.incidents : [];
     const facts = Array.isArray(state.opsData.reversible_facts) ? state.opsData.reversible_facts : [];
+    const proposals = Array.isArray(state.opsData.knowledge_proposals) ? state.opsData.knowledge_proposals : [];
     const inspector = state.opsData.engine_inspector || {};
     const engines = inspector.engines || {};
     const profiles = inspector.profiles || {};
@@ -1485,10 +1606,25 @@
     const staleTerms = Array.isArray(kFlags.stale_terms) ? kFlags.stale_terms.join(', ') : '';
     const grandfathered = Array.isArray(kFlags.grandfathered_skills) ? kFlags.grandfathered_skills.join(', ') : '';
 
+    const pendingProposalsCount = proposals.filter((p) => p && p.status === 'pending').length;
+    const proposalsHTML = proposals.length
+      ? proposals.map((p) => renderKnowledgeProposalItem(p)).join('')
+      : `<div class="sb-empty">No pending proposals. Click Reflect to analyze recent review findings and gate recoveries.</div>`;
+
     host.innerHTML = `
       <div>
         <div class="sb-head"><span>INCIDENTS &amp; SCHEDULED JOBS</span><span class="tabular">${incidents.length} tracked</span></div>
         <div class="ops-group">${incHTML}</div>
+      </div>
+      <div>
+        <div class="sb-head ops-sec-head">
+          <span>Knowledge Proposals</span>
+          <span class="ops-sec-head-actions">
+            <span class="tabular">${pendingProposalsCount} pending</span>
+            <button type="button" class="btn soft-aqua sm ops-reflect-btn" data-action="ops-reflect"${opsReflectRunning ? ' disabled' : ''}><span>${opsReflectRunning ? '↻ Reflecting…' : '↻ Reflect'}</span></button>
+          </span>
+        </div>
+        <div class="ops-group">${proposalsHTML}</div>
       </div>
       <div>
         <div class="sb-head"><span>KNOWLEDGE HYGIENE · Facts (7-day undo window)</span><span class="tabular">${facts.length} reversible</span></div>
@@ -1622,6 +1758,70 @@
         showToast(isGlobal ? 'Reverted global fact' : 'Reverted .ace/facts.md commit');
         return AceLab.loadOps();
       }).catch((err) => showToast(err.message, true));
+    },
+    'ops-reflect': (target) => {
+      if (opsReflectRunning || (target && target.disabled)) return;
+      opsReflectRunning = true;
+      if (state.view === 'ops') renderOpsView();
+      apiFetch('/api/v1/ops/reflect', {
+        method: 'POST',
+        json: {}
+      }).then((res) => {
+        opsReflectRunning = false;
+        showToast(formatReflectToast(res));
+        return AceLab.loadOps();
+      }).catch((err) => {
+        opsReflectRunning = false;
+        showToast(formatProposalActionError('Reflect', err), true);
+        if (state.view === 'ops') renderOpsView();
+      });
+    },
+    'approve-proposal': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || (target && target.disabled) || pendingProposalOps.has(id)) return;
+      pendingProposalOps.add(id);
+      if (state.view === 'ops') renderOpsView();
+      apiFetch(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {
+        method: 'POST',
+        json: {}
+      }).then((res) => {
+        pendingProposalOps.delete(id);
+        const ref = res && res.applied_ref ? ` (${res.applied_ref})` : '';
+        showToast(`Proposal approved${ref}`);
+        return AceLab.loadOps();
+      }).catch((err) => {
+        pendingProposalOps.delete(id);
+        showToast(formatProposalActionError('Approve', err), true);
+        if (err && (err.status === 409 || err.status === 422)) {
+          return AceLab.loadOps().catch(() => {
+            if (state.view === 'ops') renderOpsView();
+          });
+        }
+        if (state.view === 'ops') renderOpsView();
+      });
+    },
+    'reject-proposal': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || (target && target.disabled) || pendingProposalOps.has(id)) return;
+      pendingProposalOps.add(id);
+      if (state.view === 'ops') renderOpsView();
+      apiFetch(`/api/v1/proposals/${encodeURIComponent(id)}/reject`, {
+        method: 'POST',
+        json: {}
+      }).then(() => {
+        pendingProposalOps.delete(id);
+        showToast('Proposal rejected');
+        return AceLab.loadOps();
+      }).catch((err) => {
+        pendingProposalOps.delete(id);
+        showToast(formatProposalActionError('Reject', err), true);
+        if (err && (err.status === 409 || err.status === 422)) {
+          return AceLab.loadOps().catch(() => {
+            if (state.view === 'ops') renderOpsView();
+          });
+        }
+        if (state.view === 'ops') renderOpsView();
+      });
     }
   });
 
