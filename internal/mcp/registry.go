@@ -6,6 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strings"
 	"sync"
@@ -15,6 +18,19 @@ import (
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/procutil"
+)
+
+const (
+	maxToolFailuresPerCategoryPerTurn = 5
+	maxToolErrorPreviewBytes          = 512
+)
+
+var (
+	ansiEscapeRe  = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\))")
+	tmpPathRe     = regexp.MustCompile(`(^|[\s"'` + "`" + `(=:,\[{])(?:/var/tmp|/var/folders|/tmp)/[^\s"'` + "`" + `,:;)\]}]*`)
+	bearerTokenRe = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	skTokenRe     = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{3,}`)
+	ghpTokenRe    = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9_]+`)
 )
 
 // ToolDefinition describes a single MCP tool returned in tools/list.
@@ -345,15 +361,15 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 		prof := rsProfileCopy(state.Profile)
 		state.mu.Unlock()
 		if _, enabled := spec.BuildDefinition(prof); !enabled {
-			return CallToolResult{
-				Content: []ContentBlock{{Type: "text", Text: fmt.Sprintf("tool %q is disabled for this session profile", name)}},
-				IsError: true,
-			}
+			rawOutput, isErr = fmt.Sprintf("tool %q is disabled for this session profile", name), true
+		} else {
+			rawOutput, isErr = spec.Handler(ctx, s, state, rawArgs)
 		}
-		rawOutput, isErr = spec.Handler(ctx, s, state, rawArgs)
 	} else {
 		rawOutput, isErr = fmt.Sprintf("unknown tool %q", name), true
 	}
+
+	s.recordToolOutcome(ctx, state, sessionID, name, rawOutput, isErr)
 
 	finalText, spillErr := s.spillAndTruncate(ctx, state, name, rawOutput)
 	if spillErr != nil {
@@ -365,6 +381,192 @@ func (s *Server) callTool(ctx context.Context, state *SessionState, name string,
 	return CallToolResult{
 		Content: []ContentBlock{{Type: "text", Text: finalText}},
 		IsError: isErr,
+	}
+}
+
+func classifyMCPToolFailure(toolName, rawOut string) string {
+	tool := strings.ToLower(strings.TrimSpace(toolName))
+	lower := strings.ToLower(rawOut)
+
+	switch {
+	case strings.Contains(lower, "policy: denied") ||
+		strings.Contains(lower, "errpolicydenied") ||
+		strings.Contains(lower, "outside scratch") ||
+		strings.Contains(lower, "outside projectless scratch") ||
+		strings.Contains(lower, "read-only mode") ||
+		strings.Contains(lower, "hard locked") ||
+		strings.Contains(lower, "hard lock"):
+		return "policy_denied"
+	case strings.Contains(lower, "stale hashline") ||
+		strings.Contains(lower, "hash mismatch"):
+		return "edit_stale_hashline"
+	case strings.Contains(lower, "ambiguous match") ||
+		strings.Contains(lower, "multiple matches"):
+		return "edit_ambiguous_match"
+	case strings.Contains(lower, "no match") ||
+		strings.Contains(lower, "fuzzy match"):
+		return "edit_no_match"
+	case strings.Contains(lower, "exceeds line limit") ||
+		strings.Contains(lower, "max_single_edit_lines"):
+		return "edit_line_limit"
+	case strings.Contains(lower, "plan required") ||
+		strings.Contains(lower, "<plan>"):
+		return "plan_required"
+	case strings.Contains(lower, "unknown tool"):
+		return "unknown_tool"
+	case tool == "ace_fact_append" && (strings.Contains(lower, "lint") ||
+		strings.Contains(lower, "secret") ||
+		strings.Contains(lower, "/tmp") ||
+		strings.Contains(lower, "tmp") ||
+		strings.Contains(lower, "budget") ||
+		strings.Contains(lower, "stale term") ||
+		strings.Contains(lower, "markdown link")):
+		return "fact_lint_failed"
+	case strings.Contains(lower, "[exit ") ||
+		strings.Contains(lower, "status failed") ||
+		strings.Contains(lower, "exit code"):
+		return "exec_nonzero"
+	case strings.Contains(lower, "disabled") ||
+		strings.Contains(lower, "not enabled"):
+		return "tool_disabled"
+	case strings.Contains(lower, "invalid") ||
+		strings.Contains(lower, "unknown field") ||
+		strings.Contains(lower, "unmarshal") ||
+		strings.Contains(lower, "missing required") ||
+		strings.Contains(lower, "missing tool arguments") ||
+		(tool != "ace_request_handoff" && strings.Contains(lower, "is required")):
+		return "invalid_args"
+	case tool == "ace_request_handoff":
+		return "handoff_invalid"
+	default:
+		return "tool_error"
+	}
+}
+
+func sanitizeToolErrorPreview(rawOut, worktreePath string) string {
+	s := ansiEscapeRe.ReplaceAllString(rawOut, "")
+
+	if trimmedWT := strings.TrimSpace(worktreePath); trimmedWT != "" {
+		cleanWT := strings.TrimRight(filepath.Clean(trimmedWT), "/")
+		if cleanWT != "" && cleanWT != "/" && cleanWT != "." {
+			s = strings.ReplaceAll(s, cleanWT+"/", "./")
+			s = strings.ReplaceAll(s, cleanWT, "./")
+		}
+	}
+
+	s = tmpPathRe.ReplaceAllString(s, "${1}<tmp>")
+	s = bearerTokenRe.ReplaceAllString(s, "Bearer <redacted>")
+	s = skTokenRe.ReplaceAllString(s, "<redacted>")
+	s = ghpTokenRe.ReplaceAllString(s, "<redacted>")
+	s = strings.Join(strings.Fields(s), " ")
+	return procutil.TruncateUTF8Bytes(s, maxToolErrorPreviewBytes)
+}
+
+func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, sessionID, name, rawOutput string, isErr bool) {
+	if s.db == nil || strings.TrimSpace(sessionID) == "" || ctx.Err() != nil {
+		return
+	}
+
+	if isErr {
+		category := classifyMCPToolFailure(name, rawOutput)
+		key := name + "\x00" + category
+
+		state.mu.Lock()
+		if state.toolFailCounts == nil {
+			state.toolFailCounts = make(map[string]int)
+		}
+		if state.failedTools == nil {
+			state.failedTools = make(map[string]bool)
+		}
+		state.toolFailCounts[key]++
+		count := state.toolFailCounts[key]
+		state.failedTools[name] = true
+		turnSeq := state.TurnSeq
+		worktreePath := state.Policy.WorktreePath
+		state.mu.Unlock()
+
+		if count > maxToolFailuresPerCategoryPerTurn {
+			return
+		}
+
+		preview := sanitizeToolErrorPreview(rawOutput, worktreePath)
+		payloadBytes, err := json.Marshal(struct {
+			Source       string `json:"source"`
+			Tool         string `json:"tool"`
+			Category     string `json:"category"`
+			ErrorPreview string `json:"error_preview"`
+			TurnSeq      int    `json:"turn_seq"`
+			WorktreePath string `json:"worktree_path"`
+		}{
+			Source:       "mcp",
+			Tool:         name,
+			Category:     category,
+			ErrorPreview: preview,
+			TurnSeq:      turnSeq,
+			WorktreePath: worktreePath,
+		})
+		if err != nil {
+			log.Printf("mcp: marshal tool_failure payload for session %s tool %s: %v", sessionID, name, err)
+			return
+		}
+		payloadStr := string(payloadBytes)
+		summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("mcp tool %s failed (%s)", name, category), db.MaxEventSummaryBytes)
+		if _, err := s.db.InsertEvent(ctx, db.EventRecord{
+			SessionID:         sessionID,
+			TurnSeq:           turnSeq,
+			Layer:             2,
+			Kind:              "tool_failure",
+			SummaryText:       summary,
+			ErrorOrCmdExcerpt: preview,
+			PayloadJSON:       &payloadStr,
+			CreatedAt:         s.clock.Now().Unix(),
+		}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("mcp: insert tool_failure event for session %s tool %s: %v", sessionID, name, err)
+		}
+		return
+	}
+
+	state.mu.Lock()
+	shouldRecover := state.failedTools[name] && !state.recoveredTools[name]
+	var turnSeq int
+	if shouldRecover {
+		if state.recoveredTools == nil {
+			state.recoveredTools = make(map[string]bool)
+		}
+		state.recoveredTools[name] = true
+		turnSeq = state.TurnSeq
+	}
+	state.mu.Unlock()
+
+	if !shouldRecover {
+		return
+	}
+
+	payloadBytes, err := json.Marshal(struct {
+		Source  string `json:"source"`
+		Tool    string `json:"tool"`
+		TurnSeq int    `json:"turn_seq"`
+	}{
+		Source:  "mcp",
+		Tool:    name,
+		TurnSeq: turnSeq,
+	})
+	if err != nil {
+		log.Printf("mcp: marshal tool_recovery payload for session %s tool %s: %v", sessionID, name, err)
+		return
+	}
+	payloadStr := string(payloadBytes)
+	summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("mcp tool %s recovered", name), db.MaxEventSummaryBytes)
+	if _, err := s.db.InsertEvent(ctx, db.EventRecord{
+		SessionID:   sessionID,
+		TurnSeq:     turnSeq,
+		Layer:       2,
+		Kind:        "tool_recovery",
+		SummaryText: summary,
+		PayloadJSON: &payloadStr,
+		CreatedAt:   s.clock.Now().Unix(),
+	}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("mcp: insert tool_recovery event for session %s tool %s: %v", sessionID, name, err)
 	}
 }
 
