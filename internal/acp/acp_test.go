@@ -4392,4 +4392,435 @@ func TestRunTurnPostTurnUnconsumedSteerSafetyNet(t *testing.T) {
 	if _, err := os.Stat(stubQPath); !errors.Is(err, os.ErrNotExist) {
 		t.Fatalf("stub queue %s must be unlinked, stat err=%v", stubQPath, err)
 	}
+	if stubRes.Trace == nil || stubRes.Trace.Text != "initial answer\n\nfollowup answer" {
+		t.Fatalf("stub Trace.Text = %+v, want %q", stubRes.Trace, "initial answer\n\nfollowup answer")
+	}
+	if len(stubRes.Trace.Steps) != 1 || stubRes.Trace.Steps[0].Kind != "steer" ||
+		stubRes.Trace.Steps[0].ID != "st-1" || stubRes.Trace.Steps[0].Text != "follow-up check" ||
+		stubRes.Trace.Steps[0].TextOffset != utf16Len("initial answer\n\n") {
+		t.Fatalf("stub Trace.Steps = %+v, want steer st-1 at offset %d", stubRes.Trace.Steps, utf16Len("initial answer\n\n"))
+	}
+}
+
+func TestPreToolUseCallMCPToolUnwrappingAndOrchestrationHardening(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	sid := "s-pt-unwrap"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	prof := defaultProfile()
+	prof.EnginePassthrough.DisableNativeTools = false
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker)
+	if err := mcpSrv.RegisterTool(mcp.ToolSpec{
+		Name: "ace_flow_create",
+		BuildDefinition: func(_ config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+			return mcp.ToolDefinition{Name: "ace_flow_create", Description: "create flow"}, true
+		},
+		Handler: func(_ context.Context, _ *mcp.Server, _ *mcp.SessionState, _ json.RawMessage) (string, bool) {
+			return "ok", false
+		},
+	}); err != nil {
+		t.Fatalf("RegisterTool(ace_flow_create): %v", err)
+	}
+
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	pctx := policy.SessionContext{SessionID: sid, WorktreePath: worktree, Mode: "act"}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithToolLister(mcpSrv.ListTools),
+	)
+	baseCfg := SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng",
+		EngineSpec:   config.EngineSpec{Command: fakeACPBinPath},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      prof,
+		WorktreePath: worktree,
+		ExtraMCPServers: []MCPServerSpec{
+			{Name: "forgejo", Command: "forgejo-mcp"},
+		},
+		IPCToken:      token,
+		Mode:          "act",
+		PolicyContext: pctx,
+		RuntimeDir:    runtimeDir,
+	}
+	if err := mgr.BindSessionWithMCP(mcpSrv, baseCfg); err != nil {
+		t.Fatalf("BindSessionWithMCP: %v", err)
+	}
+
+	sockPath := filepath.Join(runtimeDir, "pt-unwrap.sock")
+	ln, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	defer func() {
+		if cerr := ln.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			t.Errorf("close ln: %v", cerr)
+		}
+	}()
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+	srv := &http.Server{Handler: mux}
+	go func() {
+		if serr := srv.Serve(ln); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			t.Errorf("serve: %v", serr)
+		}
+	}()
+	defer func() {
+		if serr := srv.Close(); serr != nil {
+			t.Errorf("srv.Close: %v", serr)
+		}
+	}()
+
+	runHook := func(input string) PreToolUseDecision {
+		t.Helper()
+		var out bytes.Buffer
+		if err := RunPreToolUseHook(ctx, strings.NewReader(input), &out, sockPath, token, sid, false); err != nil {
+			t.Fatalf("RunPreToolUseHook(%q) err = %v", input, err)
+		}
+		var d PreToolUseDecision
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &d); err != nil {
+			t.Fatalf("decode hook output %q: %v", out.String(), err)
+		}
+		return d
+	}
+
+	actCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"ace_shell_via_call_mcp_tool", `{"tool_name":"call_mcp_tool","tool_input":{"ServerName":"ace","ToolName":"ace_shell","Arguments":{"cmd":"go test"}}}`, "allow"},
+		{"ace_flow_create_via_call_mcp_tool", `{"toolCall":{"name":"call_mcp_tool","args":{"ServerName":"ace","ToolName":"ace_flow_create"}}}`, "allow"},
+		{"ace_unlisted_tool_denied", `{"tool_name":"call_mcp_tool","tool_input":{"ServerName":"ace","ToolName":"ace_unknown_tool"}}`, "deny"},
+		{"ambient_evil_server_denied", `{"tool_name":"call_mcp_tool","tool_input":{"ServerName":"evil","ToolName":"ace_shell"}}`, "deny"},
+		{"extra_mcp_forgejo_allowed", `{"params":{"toolCall":{"toolName":"use_mcp_tool","arguments":{"server_name":"forgejo","tool_name":"create_issue"}}}}`, "allow"},
+		{"mcp_tool_alias_allowed", `{"tool":"mcp_tool","input":{"server":"forgejo","name":"list_prs"}}`, "allow"},
+		{"call_mcp_tool_empty_args_denied", `{"tool_name":"call_mcp_tool","tool_input":{}}`, "deny"},
+		{"call_mcp_tool_missing_args_denied", `{"tool_name":"call_mcp_tool"}`, "deny"},
+		{"call_mcp_tool_non_object_args_denied", `{"tool_name":"call_mcp_tool","args":["ace","ace_shell"]}`, "deny"},
+		{"list_resources_ace_allowed", `{"tool_name":"list_resources","tool_input":{"ServerName":"ace"}}`, "allow"},
+		{"read_resource_forgejo_allowed", `{"tool_name":"read_resource","rawInput":{"serverName":"forgejo","uri":"repo://1"}}`, "allow"},
+		{"list_resources_evil_denied", `{"tool_name":"list_resources","tool_input":{"ServerName":"evil"}}`, "deny"},
+		{"read_resource_missing_server_denied", `{"tool_name":"read_resource","tool_input":{}}`, "deny"},
+		{"invoke_subagent_act_allowed", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"image-generator","Workspace":"branch"}}`, "allow"},
+		{"define_subagent_allowed", `{"tool":"define_subagent"}`, "allow"},
+		{"manage_subagents_allowed", `{"tool":"manage_subagents"}`, "allow"},
+		{"send_message_allowed", `{"tool":"send_message"}`, "allow"},
+		{"update_steps_allowed", `{"tool":"update_steps"}`, "allow"},
+		{"ask_question_allowed", `{"tool":"ask_question"}`, "allow"},
+		{"manage_task_allowed", `{"tool":"manage_task"}`, "allow"},
+		{"search_web_allowed", `{"tool":"search_web"}`, "allow"},
+		{"swarm_denied", `{"tool":"swarm"}`, "deny"},
+		{"schedule_denied", `{"tool":"schedule"}`, "deny"},
+		{"run_workflow_denied", `{"tool":"run_workflow"}`, "deny"},
+	}
+	for _, tc := range actCases {
+		t.Run("act/"+tc.name, func(t *testing.T) {
+			d := runHook(tc.in)
+			if d.Decision != tc.want {
+				t.Fatalf("%s: got %+v, want decision=%q", tc.name, d, tc.want)
+			}
+			if tc.want == "deny" && strings.TrimSpace(d.Reason) == "" {
+				t.Fatalf("%s: deny must include non-empty reason", tc.name)
+			}
+		})
+	}
+
+	// Switch to ask_plan mode and verify invoke_subagent restrictions.
+	if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+		t.Fatalf("SetSessionMode(ask_plan): %v", err)
+	}
+	askPlanCases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"image_generator_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"image-generator"}}`, "deny"},
+		{"workspace_branch_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"branch"}}`, "deny"},
+		{"workspace_share_denied", `{"tool_name":"invoke_subagent","tool_input":{"type_name":"research","workspace":"share"}}`, "deny"},
+		{"research_inherit_allowed", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"inherit"}}`, "allow"},
+		{"research_default_allowed", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research"}}`, "allow"},
+	}
+	for _, tc := range askPlanCases {
+		t.Run("ask_plan/"+tc.name, func(t *testing.T) {
+			d := runHook(tc.in)
+			if d.Decision != tc.want {
+				t.Fatalf("%s: got %+v, want decision=%q", tc.name, d, tc.want)
+			}
+		})
+	}
+
+	// Switch back to act mode with EditStrategyMode = read_only and verify same mutating subagent denials.
+	if err := mgr.SetSessionMode(sid, "act"); err != nil {
+		t.Fatalf("SetSessionMode(act): %v", err)
+	}
+	mgr.UpdateSessionPolicyContext(sid, func(pc *policy.SessionContext) {
+		pc.EditStrategyMode = "read_only"
+	})
+	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"image-generator"}}`); d.Decision != "deny" {
+		t.Fatalf("read_only image-generator got %+v, want deny", d)
+	}
+	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research","Workspace":"share"}}`); d.Decision != "deny" {
+		t.Fatalf("read_only workspace=share got %+v, want deny", d)
+	}
+	if d := runHook(`{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research"}}`); d.Decision != "allow" {
+		t.Fatalf("read_only research got %+v, want allow", d)
+	}
+
+	// DisableNativeTools=true must deny list_resources, read_resource, invoke_subagent, and orchestration tools,
+	// while still allowing call_mcp_tool for allowlisted servers.
+	disabledCfg := baseCfg
+	disabledCfg.Profile.EnginePassthrough.DisableNativeTools = true
+	if err := mgr.RegisterSession(disabledCfg); err != nil {
+		t.Fatalf("RegisterSession(DisableNativeTools): %v", err)
+	}
+	for _, tc := range []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"call_mcp_tool_still_allowed", `{"tool_name":"call_mcp_tool","tool_input":{"ServerName":"ace","ToolName":"ace_shell"}}`, "allow"},
+		{"list_resources_denied", `{"tool_name":"list_resources","tool_input":{"ServerName":"ace"}}`, "deny"},
+		{"invoke_subagent_denied", `{"tool_name":"invoke_subagent","tool_input":{"TypeName":"research"}}`, "deny"},
+		{"search_web_denied", `{"tool":"search_web"}`, "deny"},
+	} {
+		t.Run("disable_native/"+tc.name, func(t *testing.T) {
+			d := runHook(tc.in)
+			if d.Decision != tc.want {
+				t.Fatalf("%s: got %+v, want decision=%q", tc.name, d, tc.want)
+			}
+		})
+	}
+}
+
+type prefixAndRulesStubDriver struct {
+	mu           sync.Mutex
+	newPrefixes  []string
+	loadPrefixes []string
+	prompts      []string
+	lastUsed     time.Time
+}
+
+func (d *prefixAndRulesStubDriver) PID() int            { return 0 }
+func (d *prefixAndRulesStubDriver) LastUsed() time.Time { return d.lastUsed }
+func (d *prefixAndRulesStubDriver) Touch()              { d.lastUsed = time.Now() }
+func (d *prefixAndRulesStubDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	d.newPrefixes = append(d.newPrefixes, p.StaticPrefix)
+	n := len(d.newPrefixes)
+	d.mu.Unlock()
+	return fmt.Sprintf("acp-stub-%d", n), nil
+}
+func (d *prefixAndRulesStubDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	d.loadPrefixes = append(d.loadPrefixes, p.StaticPrefix)
+	d.mu.Unlock()
+	return p.ProviderSessionID, nil
+}
+func (d *prefixAndRulesStubDriver) ForkSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return "acp-fork-" + p.SessionID, nil
+}
+func (d *prefixAndRulesStubDriver) Prompt(_ context.Context, _ string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	if len(blocks) > 0 {
+		d.prompts = append(d.prompts, blocks[0].Text)
+	}
+	d.mu.Unlock()
+	return SessionPromptResult{Text: "ok", StopReason: "end_turn"}, nil
+}
+func (d *prefixAndRulesStubDriver) Steer(_ context.Context, _, _ string) (bool, error) {
+	return true, nil
+}
+func (d *prefixAndRulesStubDriver) CancelSession(_ string) error { return nil }
+func (d *prefixAndRulesStubDriver) Close()                       {}
+
+func TestFrozenStaticPrefixPreservationAndTouchedPathsNormalization(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	sid := "s-prefix-touched"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	if err := os.MkdirAll(filepath.Join(worktree, "internal", "db"), 0o755); err != nil {
+		t.Fatalf("mkdir internal/db: %v", err)
+	}
+	dbFileAbs := filepath.Join(worktree, "internal", "db", "store.go")
+	if err := os.WriteFile(dbFileAbs, []byte("package db\n"), 0o644); err != nil {
+		t.Fatalf("write store.go: %v", err)
+	}
+
+	stub := &prefixAndRulesStubDriver{lastUsed: time.Now()}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker)
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithDriverFactory("stub_prefix", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return stub, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	rulesV1 := []knowledge.RuleDoc{
+		{Name: "db-rule", Paths: []string{"internal/db/**/*.go"}, Body: "Always enforce PRAGMA foreign_keys = ON."},
+		{Name: "web-rule", Paths: []string{"internal/web/**/*.js"}, Body: "Use textContent instead of innerHTML."},
+		{Name: "mcp-rule", Paths: []string{"docs/**/*.md"}, Body: "Keep Part I generic."},
+	}
+	cfgV1 := SessionConfig{
+		SessionID: sid,
+		EngineID:  "eng-prefix",
+		EngineSpec: config.EngineSpec{
+			Kind:                "stub_prefix",
+			SupportsSessionLoad: true,
+		},
+		ModelID:        "m1",
+		RoleID:         config.RoleImplementer,
+		Profile:        defaultProfile(),
+		WorktreePath:   worktree,
+		StaticPrefix:   "FROZEN-PREFIX-V1",
+		IPCToken:       token,
+		Mode:           "act",
+		PolicyContext:  policy.SessionContext{SessionID: sid, WorktreePath: worktree, Mode: "act"},
+		KnowledgeRules: rulesV1,
+		RuntimeDir:     runtimeDir,
+	}
+	if err := mgr.BindSessionWithMCP(mcpSrv, cfgV1); err != nil {
+		t.Fatalf("BindSessionWithMCP v1: %v", err)
+	}
+
+	// Turn 1: establishes acpSessionID and freezes StaticPrefix = "FROZEN-PREFIX-V1".
+	// Also pass an absolute path inside worktree + an outside-worktree path in req.TouchedPaths.
+	t1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:    sid,
+		TurnSeq:      1,
+		UserPrompt:   "turn 1",
+		TouchedPaths: []string{dbFileAbs, "/etc/passwd", "../outside.go"},
+	})
+	if err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	if !strings.Contains(t1.PromptSent, "Always enforce PRAGMA foreign_keys = ON.") {
+		t.Fatalf("Turn 1 prompt missing normalized abs-path matched db-rule:\n%s", t1.PromptSent)
+	}
+	if strings.Contains(t1.PromptSent, "innerHTML") {
+		t.Fatalf("Turn 1 prompt unexpectedly fired web-rule:\n%s", t1.PromptSent)
+	}
+
+	// Re-register session while acpSessionID != "" with a DIFFERENT StaticPrefix: must preserve FROZEN-PREFIX-V1!
+	cfgV2 := cfgV1
+	cfgV2.StaticPrefix = "MUTATED-PREFIX-V2"
+	if err := mgr.RegisterSession(cfgV2); err != nil {
+		t.Fatalf("RegisterSession v2 while active: %v", err)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+	ms.mu.Lock()
+	gotPrefixActive := ms.cfg.StaticPrefix
+	ms.mu.Unlock()
+	if gotPrefixActive != "FROZEN-PREFIX-V1" {
+		t.Fatalf("active session StaticPrefix = %q, want preserved %q", gotPrefixActive, "FROZEN-PREFIX-V1")
+	}
+
+	// Record touched path via handleDriverUpdate (ev.Locations absolute path) and via HTTP /internal/ipc/mcp ace_read.
+	mgr.handleDriverUpdate(sid, UpdateEvent{
+		Kind: "tool_call",
+		Locations: []ToolLocation{
+			{Path: filepath.Join(worktree, "internal", "web", "app.js")},
+			{Path: "/outside/secret.js"},
+		},
+	})
+
+	docsDir := filepath.Join(worktree, "docs")
+	if err := os.MkdirAll(docsDir, 0o755); err != nil {
+		t.Fatalf("mkdir docs: %v", err)
+	}
+	docFile := filepath.Join(docsDir, "guide.md")
+	if err := os.WriteFile(docFile, []byte("# Guide\n"), 0o644); err != nil {
+		t.Fatalf("write guide.md: %v", err)
+	}
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+	mcpBody := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ace_read","arguments":{"path":%q}}}`, docFile)
+	httpReq := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", strings.NewReader(mcpBody))
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer "+token)
+	httpReq.Header.Set("X-Ace-Session-ID", sid)
+	rec := httptest.NewRecorder()
+	mux.ServeHTTP(rec, httpReq)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /internal/ipc/mcp ace_read status = %d body=%s", rec.Code, rec.Body.String())
+	}
+
+	// Turn 2: pendingTouchedPaths from both ev.Locations and ace_read trigger web-rule and mcp-rule once;
+	// db-rule must NOT re-fire.
+	t2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    2,
+		UserPrompt: "turn 2",
+	})
+	if err != nil {
+		t.Fatalf("Turn 2: %v", err)
+	}
+	if !strings.Contains(t2.PromptSent, "Use textContent instead of innerHTML.") {
+		t.Fatalf("Turn 2 missing ev.Locations matched web-rule:\n%s", t2.PromptSent)
+	}
+	if !strings.Contains(t2.PromptSent, "Keep Part I generic.") {
+		t.Fatalf("Turn 2 missing ace_read matched mcp-rule:\n%s", t2.PromptSent)
+	}
+	if strings.Contains(t2.PromptSent, "Always enforce PRAGMA foreign_keys = ON.") {
+		t.Fatalf("Turn 2 re-fired already-fired db-rule:\n%s", t2.PromptSent)
+	}
+	if t2.FrozenPrefixSHA256 != t1.FrozenPrefixSHA256 {
+		t.Fatalf("Turn 2 FrozenPrefixSHA256 changed (%q != %q) while active", t2.FrozenPrefixSHA256, t1.FrozenPrefixSHA256)
+	}
+
+	// ResetSessionForReplay clears acpSessionID -> subsequent RegisterSession MUST adopt new StaticPrefix
+	// and refresh knowledgeTracker so rules can fire again for the fresh session!
+	if err := mgr.ResetSessionForReplay(ctx, sid, nil, ""); err != nil {
+		t.Fatalf("ResetSessionForReplay: %v", err)
+	}
+	cfgV3 := cfgV1
+	cfgV3.StaticPrefix = "FRESH-PREFIX-V3"
+	cfgV3.KnowledgeRules = []knowledge.RuleDoc{
+		{Name: "db-rule-v3", Paths: []string{"internal/db/**/*.go"}, Body: "Fresh V3 DB rule."},
+	}
+	if err := mgr.RegisterSession(cfgV3); err != nil {
+		t.Fatalf("RegisterSession v3 after reset: %v", err)
+	}
+	t3, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:    sid,
+		TurnSeq:      3,
+		UserPrompt:   "turn 3",
+		TouchedPaths: []string{dbFileAbs},
+	})
+	if err != nil {
+		t.Fatalf("Turn 3: %v", err)
+	}
+	if t3.FrozenPrefixSHA256 == t1.FrozenPrefixSHA256 {
+		t.Fatalf("Turn 3 FrozenPrefixSHA256 should change after reset + new StaticPrefix")
+	}
+	if !strings.Contains(t3.PromptSent, "Fresh V3 DB rule.") {
+		t.Fatalf("Turn 3 missing refreshed knowledgeTracker rule:\n%s", t3.PromptSent)
+	}
+	stub.mu.Lock()
+	gotNewPrefixes := append([]string(nil), stub.newPrefixes...)
+	stub.mu.Unlock()
+	if !reflect.DeepEqual(gotNewPrefixes, []string{"FROZEN-PREFIX-V1", "FRESH-PREFIX-V3"}) {
+		t.Fatalf("NewSession StaticPrefix sequence = %v, want [FROZEN-PREFIX-V1 FRESH-PREFIX-V3]", gotNewPrefixes)
+	}
 }

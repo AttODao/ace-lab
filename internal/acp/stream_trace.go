@@ -37,12 +37,13 @@ type TurnToolTrace struct {
 	DiffPatch     string         `json:"diff_patch,omitempty"`
 }
 
-// TurnStepTrace records one interleaved thinking or tool step in chronological order.
+// TurnStepTrace records one interleaved thinking, tool, or mid-turn steer step in chronological order.
 type TurnStepTrace struct {
-	Kind       string `json:"kind"`                  // "thinking" | "tool"
-	ID         string `json:"id"`                    // "th-1", "th-2", ... or TurnToolTrace.ID
-	Text       string `json:"text,omitempty"`        // populated when Kind == "thinking"
+	Kind       string `json:"kind"`                  // "thinking" | "tool" | "steer"
+	ID         string `json:"id"`                    // "th-1", "th-2", ..., "st-1", ..., or TurnToolTrace.ID
+	Text       string `json:"text,omitempty"`        // populated when Kind == "thinking" or "steer"
 	ThinkingMS int64  `json:"thinking_ms,omitempty"` // duration of this thinking segment
+	TextOffset int    `json:"text_offset,omitempty"` // UTF-16 code unit offset in accumulated assistant text
 }
 
 // TurnTrace captures structured reasoning, tool calls, timing, and token usage for a turn.
@@ -65,15 +66,28 @@ type TurnTrace struct {
 // StreamDeltaPayload is the JSON payload serialized into ephemeral stream_delta EventBus events.
 type StreamDeltaPayload struct {
 	UpdateSeq      int64          `json:"update_seq"`
-	DeltaKind      string         `json:"delta_kind"` // "turn_start"|"turn_reset"|"thought_delta"|"text_delta"|"tool_upsert"|"usage"
+	DeltaKind      string         `json:"delta_kind"` // "turn_start"|"turn_reset"|"thought_delta"|"text_delta"|"tool_upsert"|"steer_inject"|"usage"
 	Phase          string         `json:"phase"`
 	Text           string         `json:"text,omitempty"`
 	Tool           *TurnToolTrace `json:"tool,omitempty"`
 	ThinkingMS     int64          `json:"thinking_ms,omitempty"`
 	StepID         string         `json:"step_id,omitempty"`
 	StepThinkingMS int64          `json:"step_thinking_ms,omitempty"`
+	TextOffset     int            `json:"text_offset,omitempty"`
 	ContextPct     int            `json:"context_pct,omitempty"`
 	TSMS           int64          `json:"ts_ms"`
+}
+
+func utf16Len(s string) int {
+	n := 0
+	for _, r := range s {
+		if r > 0xFFFF {
+			n += 2
+		} else {
+			n++
+		}
+	}
+	return n
 }
 
 type liveTurnState struct {
@@ -90,6 +104,7 @@ type liveTurnState struct {
 	autoToolSeq          int
 	steps                []TurnStepTrace
 	thoughtStepSeq       int
+	steerStepSeq         int
 	activeThoughtIdx     int
 	activeThoughtStartMS int64
 	usage                *SessionPromptUsage
@@ -120,6 +135,7 @@ func (s *liveTurnState) reset(nowMS int64) int64 {
 	s.autoToolSeq = 0
 	s.steps = nil
 	s.thoughtStepSeq = 0
+	s.steerStepSeq = 0
 	s.activeThoughtIdx = -1
 	s.activeThoughtStartMS = 0
 	s.usage = nil
@@ -665,6 +681,16 @@ func (m *WorkerManager) handleDriverUpdate(sessionID string, ev UpdateEvent) {
 		delta    StreamDeltaPayload
 		hasDelta bool
 	)
+	if !ms.loadingSession && len(ev.Locations) > 0 {
+		for _, loc := range ev.Locations {
+			if rel, ok := normalizeWorktreeRelPath(ms.cfg.WorktreePath, loc.Path); ok {
+				if ms.pendingTouchedPaths == nil {
+					ms.pendingTouchedPaths = make(map[string]struct{})
+				}
+				ms.pendingTouchedPaths[rel] = struct{}{}
+			}
+		}
+	}
 	if ms.activeTurn != nil && !ms.loadingSession {
 		turnSeq = ms.activeTurn.turnSeq
 		delta, hasDelta = ms.activeTurn.applyUpdate(ev, nowMS)
@@ -759,4 +785,62 @@ func (m *WorkerManager) RecordMCPToolCall(sessionID, toolName, inputPreview, out
 	ms.mu.Unlock()
 
 	m.publishStreamDelta(sessionID, turnSeq, delta)
+}
+
+// RecordMidTurnSteer records one or more drained mid-turn steer messages onto the
+// active turn trace and publishes ephemeral steer_inject stream_delta frames.
+func (m *WorkerManager) RecordMidTurnSteer(sessionID string, texts ...string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" || len(texts) == 0 {
+		return
+	}
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	m.mu.Unlock()
+	if !ok || ms == nil {
+		return
+	}
+
+	nowMS := m.clock.Now().UnixMilli()
+	var deltas []StreamDeltaPayload
+	var turnSeq int
+
+	ms.mu.Lock()
+	st := ms.activeTurn
+	if st == nil {
+		ms.mu.Unlock()
+		return
+	}
+	turnSeq = st.turnSeq
+	for _, raw := range texts {
+		t := strings.TrimSpace(raw)
+		if t == "" {
+			continue
+		}
+		st.closeThinkingSpan(nowMS)
+		st.steerStepSeq++
+		stepID := fmt.Sprintf("st-%d", st.steerStepSeq)
+		off := utf16Len(st.text.String())
+		st.steps = append(st.steps, TurnStepTrace{
+			Kind:       "steer",
+			ID:         stepID,
+			Text:       t,
+			TextOffset: off,
+		})
+		st.updateSeq++
+		deltas = append(deltas, StreamDeltaPayload{
+			UpdateSeq:  st.updateSeq,
+			DeltaKind:  "steer_inject",
+			Phase:      st.phase,
+			Text:       t,
+			StepID:     stepID,
+			TextOffset: off,
+			ThinkingMS: st.currentThinkingMS(nowMS),
+			TSMS:       nowMS,
+		})
+	}
+	ms.mu.Unlock()
+
+	for _, d := range deltas {
+		m.publishStreamDelta(sessionID, turnSeq, d)
+	}
 }

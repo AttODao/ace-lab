@@ -37,6 +37,9 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 			return DeliveryResult{}, serr
 		}
 		if delivered {
+			if _, isStdio := drv.(*acpStdioDriver); !isStdio {
+				m.RecordMidTurnSteer(sessionID, text)
+			}
 			return DeliveryResult{Mode: "steer"}, nil
 		}
 	}

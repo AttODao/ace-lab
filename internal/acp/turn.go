@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -69,6 +70,16 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	m.clearReviewerPinLocked(ms)
 	pendingDeltas := append([]string(nil), ms.pendingDeltas...)
 	ms.pendingDeltas = nil
+	var drainedTouched []string
+	if len(ms.pendingTouchedPaths) > 0 {
+		drainedTouched = make([]string, 0, len(ms.pendingTouchedPaths))
+		for p := range ms.pendingTouchedPaths {
+			drainedTouched = append(drainedTouched, p)
+		}
+		sort.Strings(drainedTouched)
+		ms.pendingTouchedPaths = make(map[string]struct{})
+	}
+	tracker := ms.knowledgeTracker
 	ms.mu.Unlock()
 	m.mu.Unlock()
 
@@ -78,6 +89,14 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.mu.Lock()
 		if !deltasDispatched && len(pendingDeltas) > 0 {
 			ms.pendingDeltas = append(pendingDeltas, ms.pendingDeltas...)
+		}
+		if !deltasDispatched && len(drainedTouched) > 0 {
+			if ms.pendingTouchedPaths == nil {
+				ms.pendingTouchedPaths = make(map[string]struct{}, len(drainedTouched))
+			}
+			for _, p := range drainedTouched {
+				ms.pendingTouchedPaths[p] = struct{}{}
+			}
 		}
 		ms.running = false
 		ms.turnCancel = nil
@@ -120,8 +139,26 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	deltaParts = append(deltaParts, pendingDeltas...)
 	deltaParts = append(deltaParts, req.StateDeltas...)
 
-	if len(req.TouchedPaths) > 0 && ms.knowledgeTracker != nil {
-		newRules, rerr := ms.knowledgeTracker.MatchNewRules(req.TouchedPaths)
+	mergedTouched := make([]string, 0, len(drainedTouched)+len(req.TouchedPaths))
+	seenTouched := make(map[string]struct{}, len(drainedTouched)+len(req.TouchedPaths))
+	for _, raw := range drainedTouched {
+		if rel, ok := normalizeWorktreeRelPath(cfg.WorktreePath, raw); ok {
+			if _, exists := seenTouched[rel]; !exists {
+				seenTouched[rel] = struct{}{}
+				mergedTouched = append(mergedTouched, rel)
+			}
+		}
+	}
+	for _, raw := range req.TouchedPaths {
+		if rel, ok := normalizeWorktreeRelPath(cfg.WorktreePath, raw); ok {
+			if _, exists := seenTouched[rel]; !exists {
+				seenTouched[rel] = struct{}{}
+				mergedTouched = append(mergedTouched, rel)
+			}
+		}
+	}
+	if len(mergedTouched) > 0 && tracker != nil {
+		newRules, rerr := tracker.MatchNewRules(mergedTouched)
 		if rerr != nil {
 			return TurnResult{SessionID: req.SessionID}, rerr
 		}
@@ -333,6 +370,45 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				if len(leftover) == 0 {
 					break
 				}
+				var sepDelta StreamDeltaPayload
+				var hasSepDelta bool
+				var sepTurnSeq int
+				nowMS := m.clock.Now().UnixMilli()
+				ms.mu.Lock()
+				if ms.activeTurn != nil {
+					if ms.activeTurn.text.Len() == 0 && res.Text != "" {
+						ms.activeTurn.text.WriteString(res.Text)
+					}
+					if strings.TrimSpace(res.Text) != "" {
+						ms.activeTurn.closeThinkingSpan(nowMS)
+						ms.activeTurn.phase = "streaming"
+						ms.activeTurn.text.WriteString("\n\n")
+						ms.activeTurn.updateSeq++
+						sepTurnSeq = ms.activeTurn.turnSeq
+						sepDelta = StreamDeltaPayload{
+							UpdateSeq:  ms.activeTurn.updateSeq,
+							DeltaKind:  "text_delta",
+							Phase:      ms.activeTurn.phase,
+							Text:       "\n\n",
+							ThinkingMS: ms.activeTurn.currentThinkingMS(nowMS),
+							TSMS:       nowMS,
+						}
+						hasSepDelta = true
+					}
+				}
+				ms.mu.Unlock()
+				if hasSepDelta {
+					m.publishStreamDelta(cfg.SessionID, sepTurnSeq, sepDelta)
+				}
+				m.RecordMidTurnSteer(cfg.SessionID, leftover...)
+
+				ms.mu.Lock()
+				preFollowTextLen := 0
+				if ms.activeTurn != nil {
+					preFollowTextLen = ms.activeTurn.text.Len()
+				}
+				ms.mu.Unlock()
+
 				followBlocks := []PromptContentBlock{{
 					Type: "text",
 					Text: "[User mid-turn steer]: " + strings.Join(leftover, "\n"),
@@ -351,6 +427,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					} else {
 						res.Text = fres.Text
 					}
+					ms.mu.Lock()
+					if ms.activeTurn != nil && ms.activeTurn.text.Len() == preFollowTextLen {
+						ms.activeTurn.text.WriteString(fres.Text)
+					}
+					ms.mu.Unlock()
 				}
 				res.ToolCalls += fres.ToolCalls
 				if fres.Usage != nil {
