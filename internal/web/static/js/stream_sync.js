@@ -359,6 +359,19 @@
         live.steps.push({ kind: 'tool', id: norm.id });
       }
       live.traceVer = (live.traceVer || 0) + 1;
+    } else if (kind === 'steer_inject') {
+      collapseUnpinnedThinkingSteps(live);
+      const stepId = String(delta.step_id || '').trim() || `st-${live.steps.filter((s) => s && s.kind === 'steer').length + 1}`;
+      if (!live.steps.some((st) => st && st.kind === 'steer' && st.id === stepId)) {
+        live.steps.push({
+          kind: 'steer',
+          id: stepId,
+          text: String(delta.text || ''),
+          text_offset: Number(delta.text_offset || 0)
+        });
+      }
+      live.traceVer = (live.traceVer || 0) + 1;
+      live.proseVer = (live.proseVer || 0) + 1;
     } else if (kind === 'usage' || kind === 'usage_update') {
       live.usage = delta.usage || delta;
       const pct = Number(
@@ -415,6 +428,7 @@
     const steps = [];
     if (Array.isArray(snap.steps) && snap.steps.length > 0) {
       let thIdx = 0;
+      let stIdx = 0;
       for (const rawSt of snap.steps) {
         if (!rawSt || typeof rawSt !== 'object') continue;
         if (rawSt.kind === 'thinking') {
@@ -434,6 +448,14 @@
           });
         } else if (rawSt.kind === 'tool' && rawSt.id) {
           steps.push({ kind: 'tool', id: String(rawSt.id) });
+        } else if (rawSt.kind === 'steer') {
+          stIdx++;
+          steps.push({
+            kind: 'steer',
+            id: String(rawSt.id || `st-${stIdx}`),
+            text: String(rawSt.text || ''),
+            text_offset: Number(rawSt.text_offset || 0)
+          });
         }
       }
     } else {
@@ -508,8 +530,53 @@
     }
   }
 
+  function extractFlowRunID(payload) {
+    if (!payload) return '';
+    if (typeof payload === 'object') {
+      return String(payload.run_id || payload.flow_run_id || payload.id || '').trim();
+    }
+    const trimmed = String(payload).trim();
+    if (!trimmed) return '';
+    if (trimmed.startsWith('{')) {
+      try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') {
+          return String(parsed.run_id || parsed.flow_run_id || parsed.id || '').trim();
+        }
+      } catch (err) {
+        // Fall back to trimmed payload string.
+      }
+    }
+    return trimmed;
+  }
+
+  function triggerFlowProgressSideEffects(kind, sessionID, payload) {
+    refreshFlowList().catch(() => {});
+    const runID = extractFlowRunID(payload);
+    if (kind === 'flow_progress' && runID) {
+      loadFlow(runID).catch(() => {});
+    }
+    if (state.currentSessionId && sessionID === state.currentSessionId) {
+      if (typeof AceLab.syncCurrentSessionState === 'function') {
+        AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
+      } else {
+        AceLab.selectSession(state.currentSessionId).catch(() => {});
+      }
+    }
+  }
+
   function ingestEvent(raw, triggerSideEffects) {
     if (!raw || typeof raw.seq !== 'number') return false;
+    const sessionID = raw.session_id || '';
+    const kind = raw.kind || '';
+    const summary = raw.summary !== undefined ? raw.summary : (raw.summary_text || '');
+    const payload = raw.payload !== undefined ? raw.payload : (raw.payload_json || '');
+    if (raw.seq === 0 && (kind === 'flow_progress' || kind === 'flow_node_done')) {
+      if (triggerSideEffects) {
+        triggerFlowProgressSideEffects(kind, sessionID, payload);
+      }
+      return false;
+    }
     if (raw.seq <= state.wsSnapshotFloorSeq || state.seenSeqs.has(raw.seq)) return false;
     state.seenSeqs.add(raw.seq);
     state.lastSeq = Math.max(state.lastSeq, raw.seq);
@@ -524,10 +591,6 @@
         }
       }
     }
-    const sessionID = raw.session_id || '';
-    const kind = raw.kind || '';
-    const summary = raw.summary !== undefined ? raw.summary : (raw.summary_text || '');
-    const payload = raw.payload !== undefined ? raw.payload : (raw.payload_json || '');
 
     if (kind === 'user_message' || kind === 'user_steer') {
       reconcileOptimisticUserEvent(sessionID, summary, payload);
@@ -588,14 +651,7 @@
       }
     }
     if (triggerSideEffects && (kind === 'flow_progress' || kind === 'flow_node_done')) {
-      refreshFlowList().catch(() => {});
-      if (state.currentSessionId && sessionID === state.currentSessionId) {
-        if (typeof AceLab.syncCurrentSessionState === 'function') {
-          AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
-        } else {
-          AceLab.selectSession(state.currentSessionId).catch(() => {});
-        }
-      }
+      triggerFlowProgressSideEffects(kind, sessionID, payload);
     }
     return true;
   }
@@ -1046,6 +1102,10 @@
         return;
       }
       if (frame.type === 'event' && typeof frame.seq === 'number') {
+        if (frame.seq === 0 && (frame.kind === 'flow_progress' || frame.kind === 'flow_node_done')) {
+          ingestEvent(frame, true);
+          return;
+        }
         if (ingestEvent(frame, true)) {
           loadBootstrap(true).catch(() => {});
         }
@@ -1073,6 +1133,7 @@
     hydrateActiveTurn,
     hydrateLiveTurnFromSnapshot: hydrateActiveTurn,
     reconcileOptimisticUserEvent,
+    extractFlowRunID,
     ingestEvent,
     loadBootstrap,
     loadOps,

@@ -1429,14 +1429,24 @@
       : `<div class="sb-empty">0 unresolved incidents.</div>`;
 
     const factsHTML = facts.length
-      ? facts.map((f) => `<div class="list-row">
+      ? facts.map((f) => {
+        const rawSha = String(f.sha || '');
+        const shortRef = rawSha.startsWith('global:')
+          ? `global:${rawSha.slice(7, 15)}`
+          : rawSha.slice(0, 8);
+        const isGlobalScope = !f.project_id || f.project_id === 'global';
+        const scopeHTML = isGlobalScope
+          ? '<span class="menu-badge-purple">GLOBAL</span>'
+          : esc(f.project_id);
+        return `<div class="list-row">
         <div class="row-main">
           <div class="row-title">${esc(f.subject)}</div>
-          <div class="row-sub">${esc(f.project_id)} · ${esc(f.sha.slice(0, 8))} · ${esc(formatTime(f.timestamp))}</div>
+          <div class="row-sub">${scopeHTML} · ${esc(shortRef)} · ${esc(formatTime(f.timestamp))}</div>
         </div>
-        <button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(f.sha)}" data-project-id="${esc(f.project_id)}">${ico('rewind', 13)}<span>Undo</span></button>
-      </div>`).join('')
-      : `<div class="sb-empty">No reversible .ace/facts.md commits in the 7-day window.</div>`;
+        <button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(rawSha)}" data-project-id="${esc(f.project_id || '')}">${ico('rewind', 13)}<span>Undo</span></button>
+      </div>`;
+      }).join('')
+      : `<div class="sb-empty">No reversible facts in the 7-day undo window.</div>`;
 
     const engineRows = Object.keys(engines).sort().map((id) => {
       const e = engines[id] || {};
@@ -1481,7 +1491,7 @@
         <div class="ops-group">${incHTML}</div>
       </div>
       <div>
-        <div class="sb-head"><span>KNOWLEDGE HYGIENE · .ace/facts.md (7d Undo)</span><span class="tabular">${facts.length} reversible</span></div>
+        <div class="sb-head"><span>KNOWLEDGE HYGIENE · Facts (7-day undo window)</span><span class="tabular">${facts.length} reversible</span></div>
         <div class="ops-group">${factsHTML}</div>
       </div>
       <div>
@@ -1602,13 +1612,14 @@
       renderFlowView();
     },
     'undo-fact': (target) => {
-      const sha = target.dataset.sha;
-      const projectID = target.dataset.projectId;
+      const sha = target.dataset.sha || '';
+      const projectID = target.dataset.projectId || '';
+      const isGlobal = sha.startsWith('global:') || !projectID || projectID === 'global';
       apiFetch(`/api/v1/facts/${encodeURIComponent(sha)}/undo`, {
         method: 'POST',
         json: { project_id: projectID }
       }).then(() => {
-        showToast('Reverted .ace/facts.md commit');
+        showToast(isGlobal ? 'Reverted global fact' : 'Reverted .ace/facts.md commit');
         return AceLab.loadOps();
       }).catch((err) => showToast(err.message, true));
     }
