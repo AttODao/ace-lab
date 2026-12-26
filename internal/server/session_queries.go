@@ -359,6 +359,47 @@ func scanEventRows(rows *sql.Rows) ([]eventView, error) {
 	return out, nil
 }
 
+func (s *Server) hydrateAssistantText(ctx context.Context, summaryText string, payloadJSON *string, payloadBlobSHA *string) string {
+	if payloadBlobSHA != nil {
+		if sha := strings.TrimSpace(*payloadBlobSHA); sha != "" && s.blobs != nil {
+			if _, data, err := s.readAttachmentBlob(ctx, sha); err == nil && len(data) > 0 {
+				return string(data)
+			} else if err != nil && !errors.Is(err, context.Canceled) {
+				s.reportErr(err)
+			}
+		}
+	}
+	if payloadJSON != nil {
+		if raw := strings.TrimSpace(*payloadJSON); raw != "" {
+			var parsed struct {
+				FullText string `json:"full_text"`
+			}
+			if jerr := json.Unmarshal([]byte(raw), &parsed); jerr == nil && parsed.FullText != "" {
+				return parsed.FullText
+			}
+		}
+	}
+	return summaryText
+}
+
+func (s *Server) hydrateEventViews(ctx context.Context, events []eventView) {
+	for i := range events {
+		if events[i].Kind != "assistant_message" {
+			continue
+		}
+		var payloadJSON, payloadBlobSHA *string
+		if events[i].PayloadJSON != "" {
+			pj := events[i].PayloadJSON
+			payloadJSON = &pj
+		}
+		if events[i].PayloadBlobSHA256 != "" {
+			sha := events[i].PayloadBlobSHA256
+			payloadBlobSHA = &sha
+		}
+		events[i].SummaryText = s.hydrateAssistantText(ctx, events[i].SummaryText, payloadJSON, payloadBlobSHA)
+	}
+}
+
 func (s *Server) queryEventsAfter(ctx context.Context, afterSeq int64, limit int) ([]eventView, error) {
 	if limit <= 0 {
 		limit = 500
@@ -374,7 +415,12 @@ func (s *Server) queryEventsAfter(ctx context.Context, afterSeq int64, limit int
 	if err != nil {
 		return nil, fmt.Errorf("server: query events after %d: %w", afterSeq, err)
 	}
-	return scanEventRows(rows)
+	events, err := scanEventRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	s.hydrateEventViews(ctx, events)
+	return events, nil
 }
 
 func (s *Server) querySessionEvents(ctx context.Context, sessionID string, afterSeq int64, limit int) ([]eventView, error) {
@@ -389,7 +435,12 @@ func (s *Server) querySessionEvents(ctx context.Context, sessionID string, after
 	if err != nil {
 		return nil, err
 	}
-	return scanEventRows(rows)
+	events, err := scanEventRows(rows)
+	if err != nil {
+		return nil, err
+	}
+	s.hydrateEventViews(ctx, events)
+	return events, nil
 }
 
 func (s *Server) querySessionEventsPage(ctx context.Context, sessionID string, afterSeq, beforeSeq int64, limit int) ([]eventView, bool, error) {
@@ -446,6 +497,7 @@ func (s *Server) querySessionEventsPage(ctx context.Context, sessionID string, a
 	if reverse {
 		slices.Reverse(events)
 	}
+	s.hydrateEventViews(ctx, events)
 	return events, hasMore, nil
 }
 

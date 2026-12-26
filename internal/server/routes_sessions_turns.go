@@ -50,6 +50,8 @@ func (s *Server) clearIPCToken(sessionID string) {
 }
 
 func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
+	s.beginStoppingSession(sessionID)
+	defer s.endStoppingSession(sessionID)
 	active := s.cancelActiveDispatchForStop(sessionID)
 	if s.acp != nil {
 		if err := s.acp.StopSession(ctx, sessionID); err != nil && !errors.Is(err, acp.ErrSessionNotFound) {
@@ -984,7 +986,7 @@ func (s *Server) peekNextPromptItem(ctx context.Context, sessionID string) (id s
 func (s *Server) markSessionErrored(sessionID, summary string) {
 	summary = procutil.TruncateUTF8Bytes(summary, 512)
 	if _, uerr := s.store.Writer().ExecContext(context.Background(),
-		`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+		`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
 		summary, s.clock.Now().Unix(), sessionID,
 	); uerr != nil {
 		s.reportErr(uerr)
@@ -1144,7 +1146,7 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 		return nil
 	}
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT turn_seq, kind, summary_text
+		SELECT turn_seq, kind, summary_text, payload_json, payload_blob_sha256
 		FROM events
 		WHERE session_id = ? AND turn_seq > 0 AND turn_seq < ? AND kind IN ('user_message', 'user_steer', 'handoff_reply', 'probe_result', 'assistant_message')
 		ORDER BY turn_seq ASC, seq ASC;`,
@@ -1154,35 +1156,24 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 		s.reportErr(err)
 		return nil
 	}
-	var records []acp.TurnRecord
-	idxByTurn := make(map[int]int)
+	type replayRow struct {
+		turnSeq        int
+		kind           string
+		summary        string
+		payloadJSON    *string
+		payloadBlobSHA *string
+	}
+	var scanned []replayRow
 	for rows.Next() {
-		var tseq int
-		var kind, summary string
-		if serr := rows.Scan(&tseq, &kind, &summary); serr != nil {
+		var r replayRow
+		var payloadJSON, payloadBlobSHA sql.NullString
+		if serr := rows.Scan(&r.turnSeq, &r.kind, &r.summary, &payloadJSON, &payloadBlobSHA); serr != nil {
 			s.reportErr(errors.Join(serr, rows.Close()))
 			return nil
 		}
-		idx, exists := idxByTurn[tseq]
-		if !exists {
-			idx = len(records)
-			idxByTurn[tseq] = idx
-			records = append(records, acp.TurnRecord{TurnSeq: tseq})
-		}
-		switch kind {
-		case "user_message", "user_steer", "handoff_reply", "probe_result":
-			if records[idx].UserPrompt == "" {
-				records[idx].UserPrompt = summary
-			} else {
-				records[idx].UserPrompt += "\n" + summary
-			}
-		case "assistant_message":
-			if records[idx].Assistant == "" {
-				records[idx].Assistant = summary
-			} else {
-				records[idx].Assistant += "\n" + summary
-			}
-		}
+		r.payloadJSON = nullStrPtr(payloadJSON)
+		r.payloadBlobSHA = nullStrPtr(payloadBlobSHA)
+		scanned = append(scanned, r)
 	}
 	if rerr := rows.Err(); rerr != nil {
 		s.reportErr(errors.Join(rerr, rows.Close()))
@@ -1190,6 +1181,31 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 	}
 	if cerr := rows.Close(); cerr != nil {
 		s.reportErr(cerr)
+	}
+	var records []acp.TurnRecord
+	idxByTurn := make(map[int]int)
+	for _, r := range scanned {
+		idx, exists := idxByTurn[r.turnSeq]
+		if !exists {
+			idx = len(records)
+			idxByTurn[r.turnSeq] = idx
+			records = append(records, acp.TurnRecord{TurnSeq: r.turnSeq})
+		}
+		switch r.kind {
+		case "user_message", "user_steer", "handoff_reply", "probe_result":
+			if records[idx].UserPrompt == "" {
+				records[idx].UserPrompt = r.summary
+			} else {
+				records[idx].UserPrompt += "\n" + r.summary
+			}
+		case "assistant_message":
+			text := s.hydrateAssistantText(ctx, r.summary, r.payloadJSON, r.payloadBlobSHA)
+			if records[idx].Assistant == "" {
+				records[idx].Assistant = text
+			} else {
+				records[idx].Assistant += "\n" + text
+			}
+		}
 	}
 	for i := range records {
 		if strings.TrimSpace(records[i].UserPrompt) != "" && strings.TrimSpace(records[i].Assistant) == "" {
@@ -1536,11 +1552,31 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			// B4 safety net: reset attention_state to 'idle' if exiting unexpectedly while still
 			// owning (attention_state='running', turn_count=curTurn) outside server shutdown/stop.
 			if s.bgCtx.Err() == nil && !dispatch.stoppedByCaller.Load() {
-				if _, uerr := s.store.Writer().ExecContext(context.Background(),
-					`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
-					s.clock.Now().Unix(), row.ID, curTurn,
-				); uerr != nil {
+				nowUnix := s.clock.Now().Unix()
+				res, uerr := s.store.Writer().ExecContext(context.Background(),
+					`UPDATE sessions SET attention_state = 'idle', acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
+					nowUnix, row.ID, curTurn,
+				)
+				if uerr != nil {
 					s.reportErr(uerr)
+					return
+				}
+				affected, aerr := res.RowsAffected()
+				if aerr != nil {
+					s.reportErr(aerr)
+					return
+				}
+				if affected > 0 {
+					if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+						SessionID:   row.ID,
+						TurnSeq:     curTurn,
+						Layer:       1,
+						Kind:        "state_delta",
+						SummaryText: "Turn canceled; prompt_queue preserved.",
+						CreatedAt:   nowUnix,
+					}); eerr != nil {
+						s.reportErr(eerr)
+					}
 				}
 			}
 		}()
@@ -1657,7 +1693,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				if assistantPayloadJSON != nil {
 					payload = *assistantPayloadJSON
 				}
-				s.bus.Publish(notifyEventFromRecord(assistantSeq, row.ID, curTurn, 1, "assistant_message", assistantSummary, payload, nowUnix))
+				s.bus.Publish(notifyEventFromRecord(assistantSeq, row.ID, curTurn, 1, "assistant_message", res.AssistantText, payload, nowUnix))
 				assistantSeq = 0
 			}
 
@@ -2026,23 +2062,28 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 	if s.acp != nil {
 		s.acp.StopAll(stopCtx)
 	}
+	if s.backend != nil {
+		if berr := stopAllBackend(stopCtx, s.backend); berr != nil && !errors.Is(berr, context.Canceled) {
+			s.reportErr(berr)
+		}
+	}
 
 	nowUnix := now.Unix()
 	dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer dbCancel()
-	for _, tgt := range activeSessions {
+	resetStoppedTarget := func(tgt activeStopTarget) bool {
 		res, uerr := s.store.Writer().ExecContext(dbCtx,
 			`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
 			nowUnix, tgt.id,
 		)
 		if uerr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
-			return
+			return false
 		}
 		affected, aerr := res.RowsAffected()
 		if aerr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
-			return
+			return false
 		}
 		if affected > 0 {
 			if _, eerr := s.recordAndPublishEvent(dbCtx, db.EventRecord{
@@ -2056,10 +2097,72 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 				s.reportErr(eerr)
 			}
 		}
+		return true
+	}
+	for _, tgt := range activeSessions {
+		if !resetStoppedTarget(tgt) {
+			return
+		}
+	}
+
+	// Follow-up sweep: catch any sessions that entered running/waiting_exec during the snapshot stop window.
+	remRows, remErr := s.store.Reader().QueryContext(dbCtx,
+		`SELECT id, turn_count FROM sessions WHERE attention_state IN ('running', 'waiting_exec');`,
+	)
+	if remErr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", remErr.Error())
+		return
+	}
+	var remainingSessions []activeStopTarget
+	for remRows.Next() {
+		var tgt activeStopTarget
+		if serr := remRows.Scan(&tgt.id, &tgt.turnCount); serr != nil {
+			if cerr := remRows.Close(); cerr != nil {
+				s.reportErr(cerr)
+			}
+			writeJSONError(w, http.StatusInternalServerError, "db_error", serr.Error())
+			return
+		}
+		remainingSessions = append(remainingSessions, tgt)
+	}
+	if rerr := remRows.Err(); rerr != nil {
+		if cerr := remRows.Close(); cerr != nil {
+			s.reportErr(cerr)
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", rerr.Error())
+		return
+	}
+	if cerr := remRows.Close(); cerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
+		return
+	}
+	if len(remainingSessions) > 0 {
+		var remWG sync.WaitGroup
+		for _, tgt := range remainingSessions {
+			remWG.Add(1)
+			go func(sid string) {
+				defer remWG.Done()
+				s.stopSessionResources(stopCtx, sid)
+			}(tgt.id)
+		}
+		remWG.Wait()
+		if s.acp != nil {
+			s.acp.StopAll(stopCtx)
+		}
+		if s.backend != nil {
+			if berr := stopAllBackend(stopCtx, s.backend); berr != nil && !errors.Is(berr, context.Canceled) {
+				s.reportErr(berr)
+			}
+		}
+		for _, tgt := range remainingSessions {
+			if !resetStoppedTarget(tgt) {
+				return
+			}
+		}
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"stopped":         true,
-		"stopped_workers": max(warmWorkers, len(activeSessions)),
+		"stopped_workers": max(warmWorkers, len(activeSessions)+len(remainingSessions)),
 	})
 }
 

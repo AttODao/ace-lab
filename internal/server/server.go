@@ -146,6 +146,7 @@ type Server struct {
 	dispatchMu       sync.Mutex
 	dispatchGen      uint64
 	activeDispatches map[string]*activeDispatch
+	stoppingSessions map[string]int
 
 	incidentMu sync.Mutex
 
@@ -252,6 +253,7 @@ func New(opts Options) (*Server, error) {
 		stopTokens:            make(map[string]time.Time),
 		ipcTokens:             make(map[string]string),
 		activeDispatches:      make(map[string]*activeDispatch),
+		stoppingSessions:      make(map[string]int),
 		webhookDeliveries:     make(map[string]time.Time),
 		wsClients:             make(map[*websocket.Conn]struct{}),
 		staticCache:           make(map[string]cachedStaticAsset),
@@ -289,13 +291,45 @@ type waitingExecClearNotifier interface {
 	SetOnWaitingExecCleared(fn func(sessionID, leaseID string))
 }
 
+type waitingExecTurnActiveChecker interface {
+	SetIsTurnActive(fn func(string) bool)
+}
+
+func (s *Server) hasActiveDispatch(sessionID string) bool {
+	s.dispatchMu.Lock()
+	active := s.activeDispatches[sessionID] != nil
+	s.dispatchMu.Unlock()
+	return active
+}
+
+func (s *Server) beginStoppingSession(sessionID string) {
+	s.dispatchMu.Lock()
+	if s.stoppingSessions == nil {
+		s.stoppingSessions = make(map[string]int)
+	}
+	s.stoppingSessions[sessionID]++
+	s.dispatchMu.Unlock()
+}
+
+func (s *Server) endStoppingSession(sessionID string) {
+	s.dispatchMu.Lock()
+	if n := s.stoppingSessions[sessionID]; n <= 1 {
+		delete(s.stoppingSessions, sessionID)
+	} else {
+		s.stoppingSessions[sessionID] = n - 1
+	}
+	s.dispatchMu.Unlock()
+}
+
 func (s *Server) wireWaitingExecCallback(b gate.ExecutionBackend) {
 	if b == nil {
 		return
 	}
 	if n, ok := b.(waitingExecClearNotifier); ok {
 		n.SetOnWaitingExecCleared(s.onWaitingExecCleared)
-		return
+	}
+	if t, ok := b.(waitingExecTurnActiveChecker); ok {
+		t.SetIsTurnActive(s.hasActiveDispatch)
 	}
 	if router, ok := b.(*gate.ExecutionRouter); ok && router != nil {
 		s.wireWaitingExecCallback(router.Local)
@@ -306,8 +340,42 @@ func (s *Server) wireWaitingExecCallback(b gate.ExecutionBackend) {
 	}
 }
 
+func stopAllBackend(ctx context.Context, b gate.ExecutionBackend) error {
+	if b == nil {
+		return nil
+	}
+	if sa, ok := b.(interface{ StopAll(context.Context) error }); ok {
+		return sa.StopAll(ctx)
+	}
+	if router, ok := b.(*gate.ExecutionRouter); ok && router != nil {
+		var errs []error
+		if err := stopAllBackend(ctx, router.Local); err != nil {
+			errs = append(errs, err)
+		}
+		if err := stopAllBackend(ctx, router.Offload); err != nil {
+			errs = append(errs, err)
+		}
+		for _, extra := range router.Extra {
+			if err := stopAllBackend(ctx, extra); err != nil {
+				errs = append(errs, err)
+			}
+		}
+		return errors.Join(errs...)
+	}
+	if sd, ok := b.(interface{ Shutdown(context.Context) error }); ok {
+		return sd.Shutdown(ctx)
+	}
+	return nil
+}
+
 func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
 	if s.bgCtx.Err() != nil {
+		return
+	}
+	s.dispatchMu.Lock()
+	skip := s.stoppingSessions[sessionID] > 0 || s.activeDispatches[sessionID] != nil
+	s.dispatchMu.Unlock()
+	if skip {
 		return
 	}
 	row, err := s.loadSessionRow(s.bgCtx, sessionID)
