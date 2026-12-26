@@ -1650,3 +1650,526 @@ func TestPurgeExpiredFlowSessionsExactBoundaryAndGuards(t *testing.T) {
 		t.Fatalf("second purge returned %d rows, want 0", len(again))
 	}
 }
+
+func validTestProposal(dedupKey string) KnowledgeProposal {
+	return KnowledgeProposal{
+		SourceKind:      "gate_recovery",
+		SourceDedupKey:  dedupKey,
+		Dimension:       "INV",
+		TargetKind:      "rule",
+		TargetPath:      "docs/rules/sqlite.md",
+		Title:           "Enforce SQLite foreign keys",
+		Cue:             "When opening a SQLite connection pool",
+		Lesson:          "Always set PRAGMA foreign_keys = ON on both writer and reader pools.",
+		ProposedContent: "- Enforce PRAGMA foreign_keys = ON on every pool.\n",
+	}
+}
+
+func TestKnowledgeProposalsCRUDDedupListAndReview(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	baseNow := clk.Now().Unix()
+
+	// 1. Insert with minimal required fields -> auto ULID, default timestamps/enums/JSON.
+	inserted, id1, err := store.InsertKnowledgeProposal(ctx, validTestProposal("dedup:gate:1"))
+	if err != nil {
+		t.Fatalf("InsertKnowledgeProposal initial: %v", err)
+	}
+	if !inserted || len(id1) != 26 {
+		t.Fatalf("InsertKnowledgeProposal = (inserted=%v, id=%q), want (true, 26-char ULID)", inserted, id1)
+	}
+
+	got, err := store.GetKnowledgeProposal(ctx, id1)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(%s): %v", id1, err)
+	}
+	if got.ID != id1 || got.ProjectID != nil || got.SessionID != nil ||
+		got.SourceKind != "gate_recovery" || got.SourceDedupKey != "dedup:gate:1" ||
+		got.Dimension != "INV" || got.TargetKind != "rule" ||
+		got.TargetPath != "docs/rules/sqlite.md" || got.Title != "Enforce SQLite foreign keys" ||
+		got.EvidenceJSON != "{}" || got.Confidence != "medium" ||
+		got.LintStatus != "pending" || got.LintReport != "" ||
+		got.CriticVerdict != "pending" || got.CriticNotes != "" ||
+		got.Status != "pending" || got.AppliedRef != nil ||
+		got.CreatedAt != baseNow || got.ResolvedAt != nil {
+		t.Fatalf("GetKnowledgeProposal mismatch: %+v", got)
+	}
+
+	// Verify JSON tags match all 22 schema columns verbatim.
+	rawJSON, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal(KnowledgeProposal): %v", err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawJSON, &rawMap); err != nil {
+		t.Fatalf("json.Unmarshal(KnowledgeProposal): %v", err)
+	}
+	wantCols := []string{
+		"id", "project_id", "session_id", "source_kind", "source_dedup_key",
+		"dimension", "target_kind", "target_path", "title", "cue", "lesson",
+		"evidence_json", "confidence", "proposed_content",
+		"lint_status", "lint_report", "critic_verdict", "critic_notes",
+		"status", "applied_ref", "created_at", "resolved_at",
+	}
+	if len(rawMap) != len(wantCols) {
+		t.Fatalf("JSON field count = %d, want %d: %v", len(rawMap), len(wantCols), rawMap)
+	}
+	for _, col := range wantCols {
+		if _, ok := rawMap[col]; !ok {
+			t.Fatalf("missing JSON tag %q in marshaled KnowledgeProposal", col)
+		}
+	}
+
+	// 2. Duplicate source_dedup_key returns (false, existingID, nil) cleanly without mutating DB.
+	dup := validTestProposal("dedup:gate:1")
+	dup.Title = "Duplicate title that must not overwrite"
+	dupInserted, dupID, err := store.InsertKnowledgeProposal(ctx, dup)
+	if err != nil {
+		t.Fatalf("InsertKnowledgeProposal duplicate: %v", err)
+	}
+	if dupInserted || dupID != id1 {
+		t.Fatalf("duplicate insert = (inserted=%v, id=%q), want (false, %q)", dupInserted, dupID, id1)
+	}
+	var totalCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_proposals;`).Scan(&totalCount); err != nil {
+		t.Fatalf("count proposals: %v", err)
+	}
+	if totalCount != 1 {
+		t.Fatalf("row count after dedup = %d, want 1", totalCount)
+	}
+
+	// 3. GetKnowledgeProposal on missing ID returns ErrProposalNotFound.
+	if _, err := store.GetKnowledgeProposal(ctx, "nonexistent-id"); !errors.Is(err, ErrProposalNotFound) {
+		t.Fatalf("GetKnowledgeProposal missing err = %v, want ErrProposalNotFound", err)
+	}
+
+	// 4. UpdateKnowledgeProposalReview updates review fields and guards errors.
+	if err := store.UpdateKnowledgeProposalReview(ctx, id1, "passed", "all checks clean", "pass", "verified invariant"); err != nil {
+		t.Fatalf("UpdateKnowledgeProposalReview: %v", err)
+	}
+	afterRev, err := store.GetKnowledgeProposal(ctx, id1)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal after review: %v", err)
+	}
+	if afterRev.LintStatus != "passed" || afterRev.LintReport != "all checks clean" ||
+		afterRev.CriticVerdict != "pass" || afterRev.CriticNotes != "verified invariant" {
+		t.Fatalf("review fields mismatch: %+v", afterRev)
+	}
+	if err := store.UpdateKnowledgeProposalReview(ctx, "missing-id", "passed", "", "pass", ""); !errors.Is(err, ErrProposalNotFound) {
+		t.Fatalf("UpdateKnowledgeProposalReview missing err = %v, want ErrProposalNotFound", err)
+	}
+	if err := store.UpdateKnowledgeProposalReview(ctx, id1, "bogus", "bad", "pass", "bad"); !errors.Is(err, ErrInvalidProposal) {
+		t.Fatalf("UpdateKnowledgeProposalReview invalid lint_status err = %v, want ErrInvalidProposal", err)
+	}
+	if err := store.UpdateKnowledgeProposalReview(ctx, id1, "passed", "bad", "bogus", "bad"); !errors.Is(err, ErrInvalidProposal) {
+		t.Fatalf("UpdateKnowledgeProposalReview invalid critic_verdict err = %v, want ErrInvalidProposal", err)
+	}
+	stillClean, err := store.GetKnowledgeProposal(ctx, id1)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal post-reject: %v", err)
+	}
+	if stillClean.LintReport != "all checks clean" || stillClean.CriticNotes != "verified invariant" {
+		t.Fatalf("rejected review update mutated row: %+v", stillClean)
+	}
+
+	// 5. ListKnowledgeProposals: ordering (created_at DESC, id DESC), status filter, default/cap limits.
+	pA := validTestProposal("dedup:order:a")
+	pA.ID = "01ORDERAAAAAAAAAAAAAAAAAAA"
+	pA.CreatedAt = baseNow + 10
+	pA.Status = "approved"
+	if ok, _, err := store.InsertKnowledgeProposal(ctx, pA); err != nil || !ok {
+		t.Fatalf("insert pA: ok=%v err=%v", ok, err)
+	}
+	pB := validTestProposal("dedup:order:b")
+	pB.ID = "01ORDERBBBBBBBBBBBBBBBBBBB"
+	pB.CreatedAt = baseNow + 10
+	pB.Status = "approved"
+	if ok, _, err := store.InsertKnowledgeProposal(ctx, pB); err != nil || !ok {
+		t.Fatalf("insert pB: ok=%v err=%v", ok, err)
+	}
+
+	allRows, err := store.ListKnowledgeProposals(ctx, "", 10)
+	if err != nil {
+		t.Fatalf("ListKnowledgeProposals all: %v", err)
+	}
+	if len(allRows) != 3 || allRows[0].ID != pB.ID || allRows[1].ID != pA.ID || allRows[2].ID != id1 {
+		t.Fatalf("unexpected order: got [%s, %s, %s], want [%s, %s, %s]",
+			allRows[0].ID, allRows[1].ID, allRows[2].ID, pB.ID, pA.ID, id1)
+	}
+
+	approvedRows, err := store.ListKnowledgeProposals(ctx, "approved", 10)
+	if err != nil {
+		t.Fatalf("ListKnowledgeProposals approved: %v", err)
+	}
+	if len(approvedRows) != 2 || approvedRows[0].ID != pB.ID || approvedRows[1].ID != pA.ID {
+		t.Fatalf("approvedRows = %+v, want [pB, pA]", approvedRows)
+	}
+	rejectedRows, err := store.ListKnowledgeProposals(ctx, "rejected", 10)
+	if err != nil || len(rejectedRows) != 0 {
+		t.Fatalf("rejectedRows = (%d, %v), want (0, nil)", len(rejectedRows), err)
+	}
+	if _, err := store.ListKnowledgeProposals(ctx, "invalid_status", 10); !errors.Is(err, ErrInvalidProposal) {
+		t.Fatalf("ListKnowledgeProposals invalid filter err = %v, want ErrInvalidProposal", err)
+	}
+
+	for i := range 205 {
+		p := validTestProposal(fmt.Sprintf("dedup:bulk:%03d", i))
+		p.CreatedAt = baseNow + 100 + int64(i)
+		if ok, _, err := store.InsertKnowledgeProposal(ctx, p); err != nil || !ok {
+			t.Fatalf("bulk insert %d: ok=%v err=%v", i, ok, err)
+		}
+	}
+	defList, err := store.ListKnowledgeProposals(ctx, "", 0)
+	if err != nil {
+		t.Fatalf("ListKnowledgeProposals default limit: %v", err)
+	}
+	if len(defList) != 50 {
+		t.Fatalf("default limit len = %d, want 50", len(defList))
+	}
+	capList, err := store.ListKnowledgeProposals(ctx, "", 500)
+	if err != nil {
+		t.Fatalf("ListKnowledgeProposals capped limit: %v", err)
+	}
+	if len(capList) != 200 {
+		t.Fatalf("capped limit len = %d, want 200", len(capList))
+	}
+}
+
+func TestKnowledgeProposalsCASTransitionAndConcurrentRace(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	inserted, id, err := store.InsertKnowledgeProposal(ctx, validTestProposal("dedup:cas:seq"))
+	if err != nil || !inserted {
+		t.Fatalf("InsertKnowledgeProposal: ok=%v err=%v", inserted, err)
+	}
+
+	// Missing ID -> ErrProposalNotFound.
+	if _, err := store.TransitionKnowledgeProposalStatus(ctx, "missing-id", "pending", "approved", nil); !errors.Is(err, ErrProposalNotFound) {
+		t.Fatalf("missing transition err = %v, want ErrProposalNotFound", err)
+	}
+	// Invalid status enum -> ErrInvalidProposal.
+	if _, err := store.TransitionKnowledgeProposalStatus(ctx, id, "bogus", "approved", nil); !errors.Is(err, ErrInvalidProposal) {
+		t.Fatalf("invalid fromStatus err = %v, want ErrInvalidProposal", err)
+	}
+	if _, err := store.TransitionKnowledgeProposalStatus(ctx, id, "pending", "bogus", nil); !errors.Is(err, ErrInvalidProposal) {
+		t.Fatalf("invalid toStatus err = %v, want ErrInvalidProposal", err)
+	}
+
+	// Valid CAS: pending -> approved sets resolved_at from clock.
+	clk.Advance(42 * time.Second)
+	approveTS := clk.Now().Unix()
+	approved, err := store.TransitionKnowledgeProposalStatus(ctx, id, "pending", "approved", nil)
+	if err != nil {
+		t.Fatalf("pending->approved: %v", err)
+	}
+	if approved.Status != "approved" || approved.AppliedRef != nil || approved.ResolvedAt == nil || *approved.ResolvedAt != approveTS {
+		t.Fatalf("approved proposal = %+v, want status=approved resolved_at=%d", approved, approveTS)
+	}
+
+	// Double resolve from pending -> rejected returns ErrProposalAlreadyResolved with 0 mutations.
+	if _, err := store.TransitionKnowledgeProposalStatus(ctx, id, "pending", "rejected", nil); !errors.Is(err, ErrProposalAlreadyResolved) {
+		t.Fatalf("double resolve err = %v, want ErrProposalAlreadyResolved", err)
+	}
+
+	// Valid CAS: approved -> applied sets applied_ref and updates resolved_at.
+	clk.Advance(18 * time.Second)
+	applyTS := clk.Now().Unix()
+	ref := "commit:deadbeef"
+	applied, err := store.TransitionKnowledgeProposalStatus(ctx, id, "approved", "applied", &ref)
+	if err != nil {
+		t.Fatalf("approved->applied: %v", err)
+	}
+	if applied.Status != "applied" || applied.AppliedRef == nil || *applied.AppliedRef != ref ||
+		applied.ResolvedAt == nil || *applied.ResolvedAt != applyTS {
+		t.Fatalf("applied proposal = %+v, want status=applied ref=%q resolved_at=%d", applied, ref, applyTS)
+	}
+
+	// Transitioning back to pending clears resolved_at and applied_ref.
+	reopened, err := store.TransitionKnowledgeProposalStatus(ctx, id, "applied", "pending", nil)
+	if err != nil {
+		t.Fatalf("applied->pending: %v", err)
+	}
+	if reopened.Status != "pending" || reopened.ResolvedAt != nil || reopened.AppliedRef != nil {
+		t.Fatalf("reopened proposal = %+v, want status=pending resolved_at=nil applied_ref=nil", reopened)
+	}
+
+	// 20-goroutine concurrent CAS race: exactly 1 succeeds, 19 return ErrProposalAlreadyResolved.
+	insertedRace, raceID, err := store.InsertKnowledgeProposal(ctx, validTestProposal("dedup:cas:race"))
+	if err != nil || !insertedRace {
+		t.Fatalf("InsertKnowledgeProposal race: ok=%v err=%v", insertedRace, err)
+	}
+	const n = 20
+	startBarrier := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startBarrier
+			target := "approved"
+			if idx%2 == 1 {
+				target = "rejected"
+			}
+			_, errs[idx] = store.TransitionKnowledgeProposalStatus(ctx, raceID, "pending", target, nil)
+		}(i)
+	}
+	close(startBarrier)
+	wg.Wait()
+
+	okCount := 0
+	conflictCount := 0
+	for i, cerr := range errs {
+		switch {
+		case cerr == nil:
+			okCount++
+		case errors.Is(cerr, ErrProposalAlreadyResolved):
+			conflictCount++
+		default:
+			t.Fatalf("goroutine %d unexpected err: %v", i, cerr)
+		}
+	}
+	if okCount != 1 || conflictCount != n-1 {
+		t.Fatalf("CAS race results: ok=%d alreadyResolved=%d, want 1 and %d", okCount, conflictCount, n-1)
+	}
+}
+
+func TestKnowledgeProposalsValidationCheckConstraintsAndFKSetNull(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	// 1. Go-level validation rejects invalid enums, missing required fields, and invalid JSON with 0 rows committed.
+	invalidCases := []struct {
+		name   string
+		mutate func(*KnowledgeProposal)
+	}{
+		{"invalid_source_kind", func(p *KnowledgeProposal) { p.SourceKind = "unknown_source" }},
+		{"empty_dedup_key", func(p *KnowledgeProposal) { p.SourceDedupKey = "   " }},
+		{"invalid_dimension", func(p *KnowledgeProposal) { p.Dimension = "GEN" }},
+		{"invalid_target_kind", func(p *KnowledgeProposal) { p.TargetKind = "binary" }},
+		{"empty_target_path", func(p *KnowledgeProposal) { p.TargetPath = "" }},
+		{"empty_title", func(p *KnowledgeProposal) { p.Title = "" }},
+		{"empty_lesson", func(p *KnowledgeProposal) { p.Lesson = "  " }},
+		{"empty_proposed_content", func(p *KnowledgeProposal) { p.ProposedContent = "\n\t" }},
+		{"invalid_evidence_json", func(p *KnowledgeProposal) { p.EvidenceJSON = "{broken" }},
+		{"invalid_confidence", func(p *KnowledgeProposal) { p.Confidence = "extreme" }},
+		{"invalid_lint_status", func(p *KnowledgeProposal) { p.LintStatus = "warn" }},
+		{"invalid_critic_verdict", func(p *KnowledgeProposal) { p.CriticVerdict = "maybe" }},
+		{"invalid_status", func(p *KnowledgeProposal) { p.Status = "archived" }},
+	}
+	for _, tc := range invalidCases {
+		p := validTestProposal("dedup:invalid:" + tc.name)
+		tc.mutate(&p)
+		if ins, id, err := store.InsertKnowledgeProposal(ctx, p); !errors.Is(err, ErrInvalidProposal) || ins || id != "" {
+			t.Fatalf("%s: got (ins=%v, id=%q, err=%v), want (false, \"\", ErrInvalidProposal)", tc.name, ins, id, err)
+		}
+	}
+
+	// 2. Direct SQL CHECK constraints must also reject every invalid enum at the SQLite layer.
+	sqlInvalidChecks := []struct {
+		name string
+		sql  string
+	}{
+		{"source_kind", `INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, created_at) VALUES ('ck1','bad','k1','INV','rule','a','t','l','c',1);`},
+		{"dimension", `INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, created_at) VALUES ('ck2','gate_recovery','k2','BAD','rule','a','t','l','c',1);`},
+		{"target_kind", `INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, created_at) VALUES ('ck3','gate_recovery','k3','INV','bad','a','t','l','c',1);`},
+		{"confidence", `INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, confidence, proposed_content, created_at) VALUES ('ck4','gate_recovery','k4','INV','rule','a','t','l','bad','c',1);`},
+		{"lint_status", `INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, lint_status, created_at) VALUES ('ck5','gate_recovery','k5','INV','rule','a','t','l','c','bad',1);`},
+		{"critic_verdict", `INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, critic_verdict, created_at) VALUES ('ck6','gate_recovery','k6','INV','rule','a','t','l','c','bad',1);`},
+		{"status", `INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, status, created_at) VALUES ('ck7','gate_recovery','k7','INV','rule','a','t','l','c','bad',1);`},
+	}
+	for _, tc := range sqlInvalidChecks {
+		if _, err := store.Writer().ExecContext(ctx, tc.sql); err == nil {
+			t.Fatalf("expected SQLite CHECK constraint failure for %s", tc.name)
+		}
+	}
+
+	// 3. FK enforcement rejects non-existent project_id and session_id.
+	badProj := validTestProposal("dedup:fk:bad-proj")
+	badProj.ProjectID = strPtr("no-such-project")
+	if _, _, err := store.InsertKnowledgeProposal(ctx, badProj); err == nil {
+		t.Fatal("expected FK failure for nonexistent project_id")
+	}
+	badSess := validTestProposal("dedup:fk:bad-sess")
+	badSess.SessionID = strPtr("no-such-session")
+	if _, _, err := store.InsertKnowledgeProposal(ctx, badSess); err == nil {
+		t.Fatal("expected FK failure for nonexistent session_id")
+	}
+
+	var countAfterRejects int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_proposals;`).Scan(&countAfterRejects); err != nil {
+		t.Fatalf("count after rejects: %v", err)
+	}
+	if countAfterRejects != 0 {
+		t.Fatalf("rows committed after rejected inserts = %d, want 0", countAfterRejects)
+	}
+
+	// 4. FK ON DELETE SET NULL for both session_id and project_id.
+	seedProject(t, store, "proj-kp", "KP")
+	seedSession(t, store, "sess-kp", strPtr("proj-kp"), "kp session", "idle")
+
+	p := validTestProposal("dedup:fk:setnull")
+	p.ProjectID = strPtr("proj-kp")
+	p.SessionID = strPtr("sess-kp")
+	p.EvidenceJSON = `{"turn":1}`
+	p.CreatedAt = now
+	ok, propID, err := store.InsertKnowledgeProposal(ctx, p)
+	if err != nil || !ok {
+		t.Fatalf("insert FK-linked proposal: ok=%v err=%v", ok, err)
+	}
+
+	// Deleting session sets session_id = NULL while preserving project_id and proposal row.
+	if err := store.DeleteSession(ctx, "sess-kp"); err != nil {
+		t.Fatalf("DeleteSession: %v", err)
+	}
+	afterSessDel, err := store.GetKnowledgeProposal(ctx, propID)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal after session delete: %v", err)
+	}
+	if afterSessDel.SessionID != nil {
+		t.Fatalf("session_id after DeleteSession = %q, want nil", *afterSessDel.SessionID)
+	}
+	if afterSessDel.ProjectID == nil || *afterSessDel.ProjectID != "proj-kp" {
+		t.Fatalf("project_id after DeleteSession = %v, want proj-kp", afterSessDel.ProjectID)
+	}
+
+	// Deleting project sets project_id = NULL while preserving proposal row.
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM projects WHERE id = 'proj-kp';`); err != nil {
+		t.Fatalf("delete project: %v", err)
+	}
+	afterProjDel, err := store.GetKnowledgeProposal(ctx, propID)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal after project delete: %v", err)
+	}
+	if afterProjDel.ProjectID != nil || afterProjDel.SessionID != nil {
+		t.Fatalf("after project delete: project_id=%v session_id=%v, want nil, nil", afterProjDel.ProjectID, afterProjDel.SessionID)
+	}
+}
+
+func TestMigrationV2ToV3KnowledgeProposalsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v2.db")
+
+	// 1. Seed a realistic pre-existing v2 database (schema_migrations 1 & 2, NO knowledge_proposals table).
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v2 fixture: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, schemaV1SQL); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("apply v1/v2 base schema: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, 1700000000), (2, 1700000001);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("record v1/v2 migrations: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('p-v2', 'PV2', 'app', 'Legacy Proj', '/tmp/legacy', 'blue', 1700000000);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("seed legacy project: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO sessions(
+			id, primary_project_id, linked_project_ids, title, source, worktree_path,
+			engine_id, model_id, effort, behavior_profile_id, attention_state, updated_at
+		) VALUES ('s-v2', 'p-v2', '[]', 'Legacy V2 Session', 'web', '/tmp/wt', 'eng', 'mod', 'high', 'prof', 'idle', 1700000000);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("seed legacy session: %v", errors.Join(err, cerr))
+	}
+	// Verify knowledge_proposals does not exist yet in the v2 fixture.
+	var preTableCount int
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'knowledge_proposals';`).Scan(&preTableCount); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("check pre-migration table: %v", errors.Join(err, cerr))
+	}
+	if preTableCount != 0 {
+		cerr := rawDB.Close()
+		t.Fatalf("pre-migration knowledge_proposals count = %d, want 0 (close err=%v)", preTableCount, cerr)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	// 2. Open with db.Open -> must apply migration v3, create table & index, enforce pragmas.
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	clk := config.NewFakeClock(time.Unix(1700002000, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open (v2 -> v3): %v", err)
+	}
+
+	var migCount, idxCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3;`).Scan(&migCount); err != nil {
+		cerr := store.Close()
+		t.Fatalf("query migration v3: %v", errors.Join(err, cerr))
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_knowledge_proposals_status';`).Scan(&idxCount); err != nil {
+		cerr := store.Close()
+		t.Fatalf("query index: %v", errors.Join(err, cerr))
+	}
+	if migCount != 1 || idxCount != 1 {
+		cerr := store.Close()
+		t.Fatalf("post-migration counts: migV3=%d idx=%d, want 1 and 1 (close err=%v)", migCount, idxCount, cerr)
+	}
+
+	// Reader pool must remain query_only=1 and foreign_keys=1 on migrated DB.
+	if _, err := store.Reader().ExecContext(ctx, `DELETE FROM knowledge_proposals;`); err == nil {
+		cerr := store.Close()
+		t.Fatalf("expected reader pool to reject writes on knowledge_proposals (close err=%v)", cerr)
+	}
+
+	// Insert a proposal linked to pre-existing project & session.
+	p := validTestProposal("dedup:mig:v3")
+	p.ProjectID = strPtr("p-v2")
+	p.SessionID = strPtr("s-v2")
+	ok, propID, err := store.InsertKnowledgeProposal(ctx, p)
+	if err != nil || !ok {
+		cerr := store.Close()
+		t.Fatalf("insert proposal on migrated DB: ok=%v err=%v", ok, errors.Join(err, cerr))
+	}
+
+	// 3. Remove version 3 marker while keeping knowledge_proposals table/data and reopen to prove idempotency.
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 3;`); err != nil {
+		cerr := store.Close()
+		t.Fatalf("delete v3 marker: %v", errors.Join(err, cerr))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store before idempotent reopen: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open idempotent v3 reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := reopened.Close(); cerr != nil {
+			t.Errorf("close reopened store: %v", cerr)
+		}
+	})
+
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 3;`).Scan(&migCount); err != nil {
+		t.Fatalf("recheck v3 marker: %v", err)
+	}
+	if migCount != 1 {
+		t.Fatalf("v3 marker count after idempotent reopen = %d, want 1", migCount)
+	}
+	preserved, err := reopened.GetKnowledgeProposal(ctx, propID)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal after idempotent reopen: %v", err)
+	}
+	if preserved.ID != propID || preserved.ProjectID == nil || *preserved.ProjectID != "p-v2" ||
+		preserved.SessionID == nil || *preserved.SessionID != "s-v2" {
+		t.Fatalf("preserved proposal mismatch: %+v", preserved)
+	}
+}
