@@ -264,6 +264,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if s.acp != nil {
 		warmWorkers = s.acp.ActiveWarmWorkers()
 	}
+	curSettings, settingsRev := s.CurrentSettings()
 
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"projects":       projList,
@@ -280,11 +281,14 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			"active_now":      activeNow,
 			"recent":          recent,
 		},
-		"active_flows":     flows,
-		"available_models": s.availableModelViews(&s.bundle),
-		"events_delta":     eventsDelta,
-		"has_more":         hasMore,
-		"latest_seq":       latestSeq,
+		"active_flows":       flows,
+		"available_models":   s.availableModelViews(&s.bundle),
+		"settings":           curSettings,
+		"settings_revision":  settingsRev,
+		"default_chat_model": s.defaultChatModelView(curSettings),
+		"events_delta":       eventsDelta,
+		"has_more":           hasMore,
+		"latest_seq":         latestSeq,
 	})
 }
 
@@ -397,7 +401,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		LinkedProjectIDs  []string `json:"linked_project_ids"`
 		Title             string   `json:"title"`
 		Mode              string   `json:"mode"`
-		UnattendedMode    bool     `json:"unattended_mode"`
+		UnattendedMode    *bool    `json:"unattended_mode"`
 		TaskKind          string   `json:"task_kind"`
 		RoleID            string   `json:"role_id"`
 		ModelID           string   `json:"model_id"`
@@ -413,10 +417,19 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	clientID := strings.TrimSpace(req.ClientID)
 	ctx := r.Context()
+	curSettings, _ := s.CurrentSettings()
+
+	unattended := curSettings.DefaultUnattended
+	if req.UnattendedMode != nil {
+		unattended = *req.UnattendedMode
+	}
 
 	mode := req.Mode
 	if mode == "" {
-		mode = "act"
+		mode = curSettings.DefaultMode
+		if mode == "" {
+			mode = "act"
+		}
 	}
 	if mode != "act" && mode != "ask_plan" {
 		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_mode", "mode must be act or ask_plan")
@@ -430,14 +443,31 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if roleID == "" {
 		roleID = string(config.RoleImplementer)
 	}
-	binding, ok := s.findRoleBinding(roleID)
+	reqEngine := strings.TrimSpace(req.EngineID)
+	reqModel := strings.TrimSpace(req.ModelID)
+	reqProfile := strings.TrimSpace(req.BehaviorProfileID)
+
+	var binding config.RoleBinding
+	var ok bool
+	if reqModel == "" {
+		switch roleID {
+		case string(config.RoleImplementer):
+			if eff, _, _, _, effOK := s.EffectiveFeatureBinding(config.FeatureSlotChat); effOK {
+				binding, ok = eff, true
+			}
+		case string(config.RoleArchitect):
+			if eff, _, _, _, effOK := s.EffectiveFeatureBinding(config.FeatureSlotArchitect); effOK {
+				binding, ok = eff, true
+			}
+		}
+	}
+	if !ok {
+		binding, ok = s.findRoleBinding(roleID)
+	}
 	if !ok {
 		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_role", fmt.Sprintf("unknown role %q", roleID))
 		return
 	}
-	reqEngine := strings.TrimSpace(req.EngineID)
-	reqModel := strings.TrimSpace(req.ModelID)
-	reqProfile := strings.TrimSpace(req.BehaviorProfileID)
 
 	engineID := binding.Engine
 	modelID := binding.Model
@@ -610,7 +640,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 		Source:            "web",
 		TaskKind:          taskKind,
 		Mode:              mode,
-		UnattendedMode:    req.UnattendedMode,
+		UnattendedMode:    unattended,
 		WorktreePath:      worktreePath,
 		GitBranch:         gitBranch,
 		RoleID:            roleID,

@@ -654,7 +654,7 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 
 func isInteractiveSession(row sessionRow) bool {
 	isFlowWorker := row.Source == "flow" || (row.FlowNodeID != nil && strings.TrimSpace(*row.FlowNodeID) != "")
-	return !isFlowWorker && (row.Source == "web" || row.Source == "handoff")
+	return !isFlowWorker && (row.Source == "web" || row.Source == "handoff" || row.Source == "incident")
 }
 
 func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec, prof config.ModelBehaviorProfile, pctx policy.SessionContext, ipcToken string, interactive bool) acp.SessionConfig {
@@ -677,6 +677,11 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		s.reportErr(err)
 		loaded = knowledge.LoadedKnowledge{}
 	}
+	var agentLang string
+	if interactive {
+		curSettings, _ := s.CurrentSettings()
+		agentLang = curSettings.AgentLanguage
+	}
 	return acp.SessionConfig{
 		SessionID:      row.ID,
 		EngineID:       row.EngineID,
@@ -689,6 +694,7 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		ACPSessionRef:  acpRef,
 		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, interactive),
 		KnowledgeRules: loaded.PathGatedRules,
+		AgentLanguage:  agentLang,
 		ACECommand:     aceBin,
 		HookBinary:     aceBin,
 		IPCSock:        ipcSock,
