@@ -5034,3 +5034,1272 @@ async function flush(ticks = 16) {
 		t.Fatalf("Node SPA Settings behavior smoke test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestEmbeddedSPAInterruptionBehavior(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  let htmlVal = '';
+  let htmlWrites = 0;
+  return {
+    id, tagName: tag.toUpperCase(), value: '', placeholder: '', title: '', lang: 'en', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 400, scrollWidth: 800, clientHeight: 400, clientWidth: 1280,
+    classList: makeClassList(), className: '',
+    get innerHTML() { return htmlVal; },
+    set innerHTML(v) { htmlVal = String(v); htmlWrites++; },
+    get _htmlWrites() { return htmlWrites; },
+    setAttribute(k, v) {
+      const s = String(v);
+      attrs.set(k, s);
+      if (k === 'placeholder') this.placeholder = s;
+      if (k === 'title') this.title = s;
+      if (k === 'lang') this.lang = s;
+    },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 20, right: 220, top: 20, bottom: 60, width: 200, height: 40 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+const docRoot = makeEl('html-root', 'html');
+
+// Real slot patching support on #live-turn-node to verify patchLiveTurnNode slot updates (e.g. C12 dismiss-opt).
+const liveSlots = {
+  meta: makeEl('slot-meta'),
+  starting: makeEl('slot-starting'),
+  trace: makeEl('slot-trace'),
+  prose: makeEl('slot-prose'),
+  post: makeEl('slot-post')
+};
+const liveNode = getEl('live-turn-node');
+let liveSlotsMounted = false;
+const origLiveDesc = Object.getOwnPropertyDescriptor(liveNode, 'innerHTML');
+Object.defineProperty(liveNode, 'innerHTML', {
+  get() { return origLiveDesc.get.call(liveNode); },
+  set(v) {
+    origLiveDesc.set.call(liveNode, v);
+    liveSlotsMounted = String(v).includes('data-live-slot="post"');
+  }
+});
+liveNode.querySelector = (sel) => {
+  if (!liveSlotsMounted) return null;
+  const m = sel.match(/\[data-live-slot="([^"]+)"\]/);
+  return m ? (liveSlots[m[1]] || null) : null;
+};
+
+const listeners = {};
+const calls = [];
+const wsInstances = [];
+let pendingTimers = [];
+let nextTimer = 1;
+const storageMap = new Map();
+
+function cloneObj(o) { return JSON.parse(JSON.stringify(o)); }
+function makeDeferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+function makeResp(status, obj) {
+  return {
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => obj,
+    text: async () => JSON.stringify(obj)
+  };
+}
+
+const fixtureAvailableModels = [
+  {
+    model_id: 'model-a', display_name: 'Model A', engine_id: 'eng-1', behavior_profile_id: 'prof-a',
+    efforts: ['low', 'medium', 'high'], default_effort: 'high', supports_mid_turn_steer: true, vision: true
+  },
+  {
+    model_id: 'model-b', display_name: 'Model B', engine_id: 'eng-2', behavior_profile_id: 'prof-a',
+    efforts: [], default_effort: '', supports_mid_turn_steer: false, vision: false
+  }
+];
+
+let sessionsById = {
+  's-1': {
+    id: 's-1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Primary Session', mode: 'act', unattended_mode: false,
+    source: 'web', active_flow_run_id: null, flow_node_id: null,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+    attention_state: 'idle', turn_count: 2, updated_at: 1000
+  },
+  's-2': {
+    id: 's-2', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Secondary Session', mode: 'act', unattended_mode: false,
+    source: 'web', active_flow_run_id: null, flow_node_id: null,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+    attention_state: 'idle', turn_count: 1, updated_at: 950
+  },
+  's-mid': {
+    id: 's-mid', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Mid-Stream Session', mode: 'act', unattended_mode: false,
+    source: 'web', active_flow_run_id: null, flow_node_id: null,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+    attention_state: 'running', turn_count: 3, updated_at: 990
+  }
+};
+
+let sessionDetailsById = {
+  's-1': { events: [], checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null },
+  's-2': { events: [], checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null },
+  's-mid': { events: [], checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null }
+};
+
+let fetchHook = null;
+
+function buildBootstrapResp() {
+  const all = Object.values(sessionsById).map(cloneObj);
+  const active_now = all.filter(s => s.attention_state === 'running' || s.attention_state === 'waiting_exec');
+  const needs_attention = all.filter(s => s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored');
+  const recent = all.filter(s => !active_now.some(x => x.id === s.id) && !needs_attention.some(x => x.id === s.id));
+  return {
+    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: all.length, needs_attention_count: needs_attention.length }],
+    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+    workers_summary: { warm: 2, max_warm: 3, running: active_now.length },
+    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+    offload_leases: [],
+    available_models: cloneObj(fixtureAvailableModels),
+    sessions: { needs_attention, active_now, recent },
+    active_flows: [],
+    events_delta: [],
+    latest_seq: 10
+  };
+}
+
+class FakeWS {
+  constructor(url) {
+    calls.push({ kind: 'ws', url });
+    this.url = url;
+    this.readyState = 1;
+    this.closedCount = 0;
+    this.handlers = {};
+    wsInstances.push(this);
+  }
+  addEventListener(ev, fn) {
+    this.handlers[ev] = this.handlers[ev] || [];
+    this.handlers[ev].push(fn);
+  }
+  emit(ev, payload) {
+    (this.handlers[ev] || []).forEach(fn => fn(payload));
+  }
+  close() {
+    this.closedCount++;
+    this.readyState = 3;
+    this.emit('close', {});
+  }
+}
+FakeWS.CONNECTING = 0;
+FakeWS.OPEN = 1;
+FakeWS.CLOSED = 3;
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); },
+    removeItem: (k) => { storageMap.delete(k); }
+  },
+  navigator: {
+    language: 'en-US',
+    languages: ['en-US'],
+    clipboard: { writeText: async () => {} }
+  },
+  WebSocket: FakeWS,
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimer++; pendingTimers.push({ id, fn, ms }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body;
+    calls.push({ kind: 'fetch', method, url, body });
+    if (fetchHook) {
+      const hookRes = fetchHook(url, opts, method, body);
+      if (hookRes !== undefined) {
+        return hookRes;
+      }
+    }
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, buildBootstrapResp());
+    }
+    if (url === '/api/v1/ops' && method === 'GET') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], knowledge_proposals: [],
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: {
+          engines: {
+            'eng-1': { Command: 'fake-acp', SupportsMidTurnSteer: true },
+            'eng-2': { Command: 'fake-acp-2', SupportsMidTurnSteer: false }
+          },
+          routing: { Roles: { implementer: { Engine: 'eng-1', Model: 'model-a', BehaviorProfile: 'prof-a' } } },
+          profiles: { 'prof-a': { EditStrategy: { Mode: 'fuzzy_4stage', MaxSingleEditLines: 80 } } },
+          audits: {},
+          available_models: cloneObj(fixtureAvailableModels)
+        }
+      });
+    }
+    const sessMatch = url.match(/^\/api\/v1\/sessions\/([^/?]+)\?/);
+    if (sessMatch && method === 'GET') {
+      const sid = decodeURIComponent(sessMatch[1]);
+      const sess = sessionsById[sid] || { ...sessionsById['s-1'], id: sid };
+      const det = sessionDetailsById[sid] || { events: [], checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null };
+      return makeResp(200, {
+        session: cloneObj(sess),
+        events: cloneObj(det.events || []),
+        has_more: false,
+        oldest_seq: (det.events && det.events.length > 0) ? det.events[0].seq : 0,
+        checkpoints: cloneObj(det.checkpoints || []),
+        prompt_queue: cloneObj(det.prompt_queue || []),
+        handoff_card: cloneObj(det.handoff_card || null),
+        active_turn: cloneObj(det.active_turn || null)
+      });
+    }
+    if (url.endsWith('/evidence') && method === 'GET') {
+      return makeResp(404, { error: { code: 'not_found', message: 'none' } });
+    }
+    if (url.endsWith('/messages') && method === 'POST') {
+      const parsed = JSON.parse(body || '{}');
+      return makeResp(202, { delivery: parsed.delivery || 'send', status: 'accepted', event_seq: 50 });
+    }
+    if (url.endsWith('/stop') && method === 'POST') {
+      return makeResp(200, { stopped: true });
+    }
+    if (url === '/api/v1/workers/stop-all' && method === 'POST') {
+      const parsed = JSON.parse(body || '{}');
+      if (parsed.arm) return makeResp(200, { confirm_token: 'tok-stop-all-1', active_workers: 2 });
+      return makeResp(200, { stopped_workers: 2 });
+    }
+    if (url === '/api/v1/blobs' && method === 'POST') {
+      return makeResp(200, { sha256: 'b'.repeat(64) });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    documentElement: docRoot,
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 800, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 16) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+(async () => {
+  await flush(18);
+  const AceLab = ctx.window.AceLab;
+  const clickHandlers = listeners.click || [];
+  const clickAction = (dataset) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? { dataset } : null }
+  }));
+  const pressChatEnter = () => {
+    let prevented = false;
+    getEl('chat-in').dispatch('keydown', {
+      key: 'Enter', shiftKey: false, altKey: false, ctrlKey: false, metaKey: false, isComposing: false,
+      preventDefault() { prevented = true; }
+    });
+    return prevented;
+  };
+
+  await AceLab.selectSession('s-1');
+  await flush(8);
+  assert.strictEqual(AceLab.state.currentSessionId, 's-1', 'precondition: s-1 selected');
+  assert.strictEqual(AceLab.isSessionBusy(AceLab.state.currentSession), false, 'precondition: s-1 is idle');
+
+  // C1: Idle send sets isSessionBusy===true at T+0ms, renders Stop/Steer,
+  //     2nd rapid Enter submits as steer (not send), split-send closes when !running.
+  {
+    const post1Def = makeDeferred();
+    const post2Def = makeDeferred();
+    const msgPosts = [];
+    fetchHook = (url, opts, method, body) => {
+      if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') {
+        const parsed = JSON.parse(body || '{}');
+        msgPosts.push(parsed);
+        return msgPosts.length === 1 ? post1Def.promise : post2Def.promise;
+      }
+      return undefined;
+    };
+
+    const chatIn = getEl('chat-in');
+    chatIn.value = 'First turn prompt';
+    assert.strictEqual(pressChatEnter(), true, 'C1: 1st Enter calls preventDefault');
+
+    // Synchronously at T+0ms (before POST #1 resolves):
+    assert.strictEqual(AceLab.isSessionBusy(AceLab.state.currentSession), true, 'C1: isSessionBusy(sess) === true immediately at T+0ms');
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].phase === 'starting', 'C1: optimistic liveTurn seeded at T+0ms');
+    assert(getEl('state-action-btns').innerHTML.includes('data-action="stop-session"'), 'C1: empty input renders Stop action at T+0ms');
+    assert.strictEqual(msgPosts.length, 1, 'C1: 1st POST fired immediately');
+    assert.strictEqual(msgPosts[0].delivery, 'send', 'C1: 1st POST delivery is send');
+
+    chatIn.value = 'Rapid steer message';
+    chatIn.dispatch('input', {});
+    const busyDeskHTML = getEl('state-action-btns').innerHTML;
+    assert(busyDeskHTML.includes('data-delivery="steer"'), 'C1: non-empty input renders Steer action while busy at T+0ms');
+    assert(busyDeskHTML.includes('data-action="open-split-menu"'), 'C1: non-empty input renders split-send menu button');
+    assert(busyDeskHTML.includes('data-action="stop-session"'), 'C1: non-empty input renders Stop action');
+
+    assert.strictEqual(pressChatEnter(), true, 'C1: 2nd Enter calls preventDefault');
+    assert.strictEqual(msgPosts.length, 2, 'C1: 2nd rapid POST fired');
+    assert.strictEqual(msgPosts[1].delivery, 'steer', 'C1: 2nd rapid Enter submits as steer, not send');
+    assert.strictEqual(msgPosts[1].content, 'Rapid steer message', 'C1: 2nd rapid POST carries exact text');
+
+    clickAction({ action: 'open-split-menu' });
+    assert(AceLab.state.popover && AceLab.state.popover.kind === 'split-send', 'C1: split-send popover opened while running');
+    assert.strictEqual(getEl('popover-host').hidden, false, 'C1: popover-host visible for split-send');
+
+    delete AceLab.state.liveTurns['s-1'];
+    AceLab.state.currentSession.attention_state = 'idle';
+    AceLab.renderComposerActions();
+    assert.strictEqual(AceLab.state.popover, null, 'C1: split-send popover closes when !running');
+    assert.strictEqual(getEl('popover-host').hidden, true, 'C1: popover-host hidden when !running');
+    assert(getEl('state-action-btns').innerHTML.includes('data-delivery="send"'), 'C1: composer reverts to Send when !running');
+
+    post1Def.resolve(makeResp(202, { delivery: 'send', status: 'accepted', event_seq: 11 }));
+    post2Def.resolve(makeResp(202, { delivery: 'steer', status: 'accepted', event_seq: 12 }));
+    await flush(12);
+    fetchHook = null;
+    AceLab.state.optimisticMessages = [];
+    delete AceLab.state.liveTurns['s-1'];
+  }
+
+  // C2: Lazy draft double-submit awaits single POST /api/v1/sessions and sends
+  //     2nd message to created.id; switching away mid-flight does NOT hijack
+  //     state.currentSessionId; cancelling in-flight draft triggers POST /stop
+  //     without hijacking UI.
+  {
+    AceLab.startLazyDraft('proj-a', true);
+    const createDef = makeDeferred();
+    let createPosts = 0;
+    const followUpPosts = [];
+    fetchHook = (url, opts, method, body) => {
+      if (url === '/api/v1/sessions' && method === 'POST') {
+        createPosts++;
+        return createDef.promise;
+      }
+      if (url === '/api/v1/sessions/s-draft-1/messages' && method === 'POST') {
+        followUpPosts.push(JSON.parse(body || '{}'));
+        return makeResp(202, { delivery: 'steer', status: 'accepted', event_seq: 21 });
+      }
+      return undefined;
+    };
+
+    const chatIn = getEl('chat-in');
+    chatIn.value = 'Draft message one';
+    pressChatEnter();
+    assert.strictEqual(createPosts, 1, 'C2a: 1st submit fires 1 POST /api/v1/sessions');
+    assert.strictEqual(AceLab.isDraftCreating(AceLab.state.draft), true, 'C2a: draft marked creating');
+
+    chatIn.value = 'Draft message two';
+    pressChatEnter();
+    assert.strictEqual(createPosts, 1, 'C2a: 2nd rapid submit must NOT duplicate POST /api/v1/sessions');
+    assert.strictEqual(followUpPosts.length, 0, 'C2a: 2nd submit waits for POST /api/v1/sessions to resolve');
+
+    const created1 = { ...sessionsById['s-1'], id: 's-draft-1', title: 'Draft message one', attention_state: 'running', turn_count: 1 };
+    sessionsById['s-draft-1'] = created1;
+    sessionDetailsById['s-draft-1'] = { events: [], checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null };
+    createDef.resolve(makeResp(201, created1));
+    await flush(16);
+
+    assert.strictEqual(createPosts, 1, 'C2a: total POST /api/v1/sessions remains strictly 1');
+    assert.strictEqual(followUpPosts.length, 1, 'C2a: 2nd message sent to created.id after creation resolves');
+    assert.strictEqual(followUpPosts[0].content, 'Draft message two', 'C2a: 2nd message text preserved');
+    assert.strictEqual(followUpPosts[0].delivery, 'steer', 'C2a: 2nd message sent as steer');
+
+    // C2b: Switching away from draft mid-flight does NOT hijack state.currentSessionId
+    AceLab.startLazyDraft('proj-a', true);
+    const createDef2 = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions' && method === 'POST') return createDef2.promise;
+      return undefined;
+    };
+    chatIn.value = 'Draft switched away';
+    pressChatEnter();
+    await AceLab.selectSession('s-2');
+    await flush(8);
+    assert.strictEqual(AceLab.state.currentSessionId, 's-2', 'C2b: switched to s-2 mid-flight');
+
+    const created2 = { ...sessionsById['s-1'], id: 's-draft-2', title: 'Draft switched away', attention_state: 'running', turn_count: 1 };
+    sessionsById['s-draft-2'] = created2;
+    createDef2.resolve(makeResp(201, created2));
+    await flush(16);
+    assert.strictEqual(AceLab.state.currentSessionId, 's-2', 'C2b: resolving POST /sessions must NOT hijack state.currentSessionId');
+    assert.strictEqual(AceLab.state.currentSession.id, 's-2', 'C2b: currentSession remains s-2');
+
+    // C2c: Cancelling in-flight draft triggers POST /stop without hijacking UI
+    AceLab.startLazyDraft('proj-a', true);
+    const draft3Id = AceLab.state.draft.id;
+    const createDef3 = makeDeferred();
+    let draft3Stops = 0;
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions' && method === 'POST') return createDef3.promise;
+      if (url === '/api/v1/sessions/s-draft-3/stop' && method === 'POST') {
+        draft3Stops++;
+        return makeResp(200, { stopped: true });
+      }
+      return undefined;
+    };
+    chatIn.value = 'Draft to cancel';
+    pressChatEnter();
+    clickAction({ action: 'stop-session' });
+    assert(AceLab.state.cancelledDraftIds.has(draft3Id), 'C2c: stop-session marks in-flight draftId cancelled');
+    assert(getEl('state-action-btns').innerHTML.includes('Stopping'), 'C2c: composer renders Stopping label while cancelling draft');
+
+    const created3 = { ...sessionsById['s-1'], id: 's-draft-3', title: 'Draft to cancel', attention_state: 'running', turn_count: 1 };
+    sessionsById['s-draft-3'] = created3;
+    createDef3.resolve(makeResp(201, created3));
+    await flush(16);
+    assert.strictEqual(draft3Stops, 1, 'C2c: cancelling in-flight draft triggers exactly 1 POST /api/v1/sessions/s-draft-3/stop');
+    assert.notStrictEqual(AceLab.state.currentSessionId, 's-draft-3', 'C2c: cancelling draft does NOT hijack currentSessionId to created.id');
+    assert(AceLab.state.draft && AceLab.state.draft.id === draft3Id, 'C2c: UI stays on draft without hijacking');
+    assert.strictEqual(AceLab.state.cancelledDraftIds.has(draft3Id), false, 'C2c: cancelledDraftIds cleaned up after stop');
+
+    delete sessionsById['s-draft-1'];
+    delete sessionsById['s-draft-2'];
+    delete sessionsById['s-draft-3'];
+    fetchHook = null;
+  }
+
+  // C3: Clearing attachments & composer input synchronously at T+0ms preserves
+  //     newly typed text/uploads made while POST /messages is in-flight.
+  {
+    await AceLab.selectSession('s-1');
+    await flush(8);
+    AceLab.state.optimisticMessages = [];
+    delete AceLab.state.liveTurns['s-1'];
+
+    const postOkDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') return postOkDef.promise;
+      return undefined;
+    };
+
+    const chatIn = getEl('chat-in');
+    chatIn.value = 'Message with attachment';
+    AceLab.state.attachments = [{ sha256: 'a'.repeat(64), label: 'a.png' }];
+    AceLab.syncActiveComposerToState();
+
+    AceLab.sendComposerMessage('send');
+    assert.strictEqual(chatIn.value, '', 'C3: composer input cleared synchronously at T+0ms');
+    assert.strictEqual(AceLab.state.attachments.length, 0, 'C3: attachments cleared synchronously at T+0ms');
+    assert.strictEqual(getEl('attachment-strip').hidden, true, 'C3: attachment strip hidden at T+0ms');
+    assert.strictEqual(AceLab.getSessionComposerInput('s-1').text, '', 'C3: persisted composer buffer cleared at T+0ms');
+
+    chatIn.value = 'Newly typed while in flight';
+    await AceLab.uploadAttachments([{ name: 'b.png', type: 'image/png' }]);
+    assert.strictEqual(AceLab.state.attachments.length, 1, 'C3: new upload attached mid-flight');
+
+    postOkDef.resolve(makeResp(202, { delivery: 'send', status: 'accepted', event_seq: 31 }));
+    await flush(12);
+    assert.strictEqual(chatIn.value, 'Newly typed while in flight', 'C3: newly typed text preserved after POST succeeds');
+    assert.strictEqual(AceLab.state.attachments.length, 1, 'C3: newly uploaded attachment preserved after POST succeeds');
+    assert.strictEqual(AceLab.state.attachments[0].sha256, 'b'.repeat(64), 'C3: exact new attachment hash preserved');
+
+    delete AceLab.state.liveTurns['s-1'];
+    const postFailDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') return postFailDef.promise;
+      return undefined;
+    };
+    AceLab.sendComposerMessage('send');
+    chatIn.value = 'Draft typed before 500';
+    AceLab.state.attachments = [{ sha256: 'c'.repeat(64), label: 'c.png' }];
+    postFailDef.resolve(makeResp(500, { error: { code: 'internal', message: 'boom' } }));
+    await flush(12);
+    assert.strictEqual(chatIn.value, 'Draft typed before 500', 'C3 fail-case: failed POST does NOT overwrite newly typed text');
+    assert.strictEqual(AceLab.state.attachments.length, 1, 'C3 fail-case: failed POST does NOT overwrite newly uploaded attachments');
+    assert.strictEqual(AceLab.state.attachments[0].sha256, 'c'.repeat(64), 'C3 fail-case: exact new attachment kept');
+
+    chatIn.value = '';
+    AceLab.state.attachments = [];
+    AceLab.state.optimisticMessages = [];
+    delete AceLab.state.liveTurns['s-1'];
+    fetchHook = null;
+  }
+
+  // C4: send -> queue removes fake T+0ms _optimisticClientId liveTurn
+  //     (lastUpdateSeq === 0); hydrateActiveTurn(sid, null) clears liveTurns[sid] on waiting_exec.
+  {
+    await AceLab.selectSession('s-1');
+    await flush(8);
+    AceLab.state.promptQueue = [];
+    AceLab.state.optimisticMessages = [];
+    delete AceLab.state.liveTurns['s-1'];
+
+    const queueDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') return queueDef.promise;
+      return undefined;
+    };
+
+    getEl('chat-in').value = 'Server downgraded to queue';
+    AceLab.sendComposerMessage('send');
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1']._optimisticClientId, 'C4a: T+0ms optimistic liveTurn created');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'].lastUpdateSeq, 0, 'C4a: T+0ms liveTurn has lastUpdateSeq === 0');
+
+    queueDef.resolve(makeResp(202, { delivery: 'queue', queue_id: 'q-c4-1' }));
+    await flush(12);
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'C4a: send -> queue removes fake T+0ms _optimisticClientId liveTurn');
+    assert.strictEqual(getEl('live-turn-node').hidden, true, 'C4a: #live-turn-node hidden after fake liveTurn removal');
+    assert.strictEqual(AceLab.state.promptQueue.length, 1, 'C4a: queued item added to promptQueue');
+    assert.strictEqual(AceLab.state.promptQueue[0].id, 'q-c4-1', 'C4a: queued item id matches');
+    fetchHook = null;
+
+    AceLab.state.currentSession.attention_state = 'waiting_exec';
+    AceLab.state.optimisticMessages = [{ clientId: 'cli-we-1', sessionId: 's-1', text: 'x', delivery: 'send', status: 'sending' }];
+    const weLive = AceLab.createLiveTurnState('s-1', 3, Date.now(), 0, { hydratedBase: false });
+    weLive._optimisticClientId = 'cli-we-1';
+    AceLab.state.liveTurns['s-1'] = weLive;
+    AceLab.patchLiveTurnNode();
+    assert.strictEqual(getEl('live-turn-node').hidden, false, 'C4b: precondition liveTurn visible');
+
+    AceLab.hydrateActiveTurn('s-1', null);
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'C4b: hydrateActiveTurn(sid, null) clears liveTurns[sid] on waiting_exec');
+    assert.strictEqual(getEl('live-turn-node').hidden, true, 'C4b: #live-turn-node hidden on waiting_exec');
+    assert.strictEqual(AceLab.isSessionBusy(AceLab.state.currentSession), true, 'C4b: waiting_exec still reports isSessionBusy === true');
+    assert(getEl('state-action-btns').innerHTML.includes('data-action="stop-session"'), 'C4b: composer keeps Stop button during waiting_exec');
+
+    AceLab.state.currentSession.attention_state = 'idle';
+    AceLab.state.optimisticMessages = [];
+    AceLab.state.promptQueue = [];
+  }
+
+  // C5: Fast-dequeue race prevents ghost [Queued] item via dequeuedQueueIds;
+  //     cross-tab reconcileOptimisticUserEvent with non-empty unknown client_id
+  //     does NOT fall through to text match and delete another tab's bubble.
+  {
+    await AceLab.selectSession('s-1');
+    await flush(8);
+    AceLab.state.promptQueue = [];
+    AceLab.state.optimisticMessages = [];
+    AceLab.state.currentSession.attention_state = 'running';
+
+    const fastDef = makeDeferred();
+    let capturedClientId = '';
+    fetchHook = (url, opts, method, body) => {
+      if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') {
+        capturedClientId = JSON.parse(body || '{}').client_id || '';
+        return fastDef.promise;
+      }
+      return undefined;
+    };
+
+    getEl('chat-in').value = 'Fast dequeue race prompt';
+    AceLab.sendComposerMessage('queue');
+    assert(capturedClientId, 'C5a: client_id sent in POST /messages');
+
+    AceLab.ingestEvent({
+      seq: 201, session_id: 's-1', turn_seq: 3, kind: 'user_message',
+      summary: 'Fast dequeue race prompt',
+      payload: JSON.stringify({ queue_id: 'q-fast-201', client_id: capturedClientId })
+    }, false);
+    assert(AceLab.state.dequeuedQueueIds.has('q-fast-201'), 'C5a: user_message records queue_id in dequeuedQueueIds');
+
+    fastDef.resolve(makeResp(202, { delivery: 'queue', queue_id: 'q-fast-201' }));
+    await flush(12);
+    assert.strictEqual(AceLab.state.promptQueue.length, 0, 'C5a: fast-dequeue race must NOT add ghost [Queued] item to promptQueue');
+    assert(!getEl('queued-strip').innerHTML.includes('Fast dequeue race prompt'), 'C5a: #queued-strip has no ghost item');
+    assert(!getEl('timeline-host').innerHTML.includes('[Queued] Fast dequeue race prompt'), 'C5a: timeline has no ghost [Queued] bubble');
+    fetchHook = null;
+
+    AceLab.state.optimisticMessages = [
+      { clientId: 'cli-tab-A-1', sessionId: 's-1', text: 'Identical prompt', delivery: 'send', status: 'sending' }
+    ];
+    AceLab.reconcileOptimisticUserEvent('s-1', 'Identical prompt', JSON.stringify({ client_id: 'cli-tab-B-999' }));
+    assert.strictEqual(AceLab.state.optimisticMessages.length, 1, 'C5b: unknown non-empty client_id must NOT fall through to text match');
+    assert.strictEqual(AceLab.state.optimisticMessages[0].clientId, 'cli-tab-A-1', 'C5b: tab A optimistic bubble preserved');
+
+    AceLab.reconcileOptimisticUserEvent('s-1', 'Identical prompt', JSON.stringify({ client_id: 'cli-tab-A-1' }));
+    assert.strictEqual(AceLab.state.optimisticMessages.length, 0, 'C5b: matching client_id reconciles optimistic bubble');
+    AceLab.state.currentSession.attention_state = 'idle';
+  }
+
+  // C6: Post-stop in-flight WS stream_delta for turnSeq <= stoppedTurnSeqs[sid]
+  //     or while stoppingSessions.has(sid) is dropped and NEVER resurrects liveTurns[sid].
+  {
+    sessionsById['s-1'].attention_state = 'running';
+    sessionsById['s-1'].turn_count = 5;
+    await AceLab.selectSession('s-1');
+    await flush(8);
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 5, Date.now(), 2, { hydratedBase: true });
+    AceLab.state.liveTurns['s-1'].text = 'Streaming before stop';
+
+    const stopDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/stop' && method === 'POST') return stopDef.promise;
+      return undefined;
+    };
+
+    const stopPromise = AceLab.stopSession('s-1');
+    assert(AceLab.state.stoppingSessions.has('s-1'), 'C6: stoppingSessions contains s-1 while /stop is in-flight');
+
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 5,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 3, text: ' zombie-during-stop' })
+    }), false, 'C6: delta dropped while stoppingSessions.has(sid)');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'].text, 'Streaming before stop', 'C6: liveTurn unmutated while stopping');
+
+    sessionsById['s-1'].attention_state = 'idle';
+    stopDef.resolve(makeResp(200, { stopped: true }));
+    await stopPromise;
+    await flush(8);
+
+    assert.strictEqual(AceLab.state.stoppingSessions.has('s-1'), false, 'C6: stoppingSessions cleared after /stop resolves');
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-1'], 5, 'C6: stoppedTurnSeqs[s-1] recorded as 5');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'C6: liveTurns[s-1] deleted on stop');
+
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 5,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 4, text: 'late zombie' })
+    }), false, 'C6: text_delta for turnSeq === stoppedTurnSeqs dropped');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 4,
+      payload: JSON.stringify({ delta_kind: 'thought_delta', update_seq: 5, text: 'older zombie' })
+    }), false, 'C6: thought_delta for turnSeq < stoppedTurnSeqs dropped');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 5,
+      payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 6 })
+    }), false, 'C6: stale turn_start for turnSeq === stoppedTurnSeqs dropped');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'C6: liveTurns[s-1] NEVER resurrected by post-stop deltas');
+    assert.strictEqual(getEl('live-turn-node').hidden, true, 'C6: #live-turn-node remains hidden');
+
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 6,
+      payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+    }), true, 'C6: newer turn_seq 6 turn_start accepted');
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-1'], undefined, 'C6: stoppedTurnSeqs cleared by newer turn');
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].turnSeq === 6, 'C6: new turn 6 liveTurn created');
+    delete AceLab.state.liveTurns['s-1'];
+    fetchHook = null;
+  }
+
+  // C7: handleStopAll clears liveTurns and triggers sync; runLoadBootstrapOnce
+  //     clears orphaned non-in-flight liveTurns when server reports idle;
+  //     stop-specific closes ctx-session immediately and does NOT clobber a newly opened popover.
+  {
+    sessionsById['s-1'].attention_state = 'running';
+    sessionsById['s-1'].turn_count = 7;
+    sessionsById['s-2'].attention_state = 'running';
+    sessionsById['s-2'].turn_count = 2;
+    await AceLab.selectSession('s-1');
+    await flush(8);
+
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 7, Date.now(), 4, { hydratedBase: true });
+    AceLab.state.liveTurns['s-2'] = AceLab.createLiveTurnState('s-2', 2, Date.now(), 2, { hydratedBase: true });
+    AceLab.patchLiveTurnNode();
+
+    const bootBeforeStopAll = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+    const syncBeforeStopAll = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length;
+
+    await AceLab.handleStopAll();
+    assert.strictEqual(AceLab.state.stopAllToken, 'tok-stop-all-1', 'C7a: 1st handleStopAll arms token');
+
+    sessionsById['s-1'].attention_state = 'idle';
+    sessionsById['s-2'].attention_state = 'idle';
+    await AceLab.handleStopAll();
+    await flush(10);
+
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'C7a: handleStopAll clears liveTurns[s-1]');
+    assert.strictEqual(AceLab.state.liveTurns['s-2'], undefined, 'C7a: handleStopAll clears liveTurns[s-2]');
+    assert(AceLab.state.stoppedTurnSeqs['s-1'] >= 7, 'C7a: handleStopAll records stoppedTurnSeqs[s-1]');
+    assert.strictEqual(getEl('live-turn-node').hidden, true, 'C7a: #live-turn-node hidden after handleStopAll');
+    assert(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length > bootBeforeStopAll, 'C7a: handleStopAll triggers loadBootstrap');
+    assert(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length > syncBeforeStopAll, 'C7a: handleStopAll triggers syncCurrentSessionState');
+
+    sessionsById['s-1'].attention_state = 'idle';
+    sessionsById['s-1'].turn_count = 7;
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 7, Date.now(), 9, { hydratedBase: true });
+    AceLab.state.optimisticMessages = [{ clientId: 'cli-inflight-s2', sessionId: 's-2', text: 'sending', delivery: 'send', status: 'sending' }];
+    const s2OptLive = AceLab.createLiveTurnState('s-2', 2, Date.now(), 0, { hydratedBase: false });
+    s2OptLive._optimisticClientId = 'cli-inflight-s2';
+    AceLab.state.liveTurns['s-2'] = s2OptLive;
+
+    await AceLab.loadBootstrap(true);
+    await flush(8);
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'C7b: runLoadBootstrapOnce clears orphaned non-in-flight liveTurn on idle');
+    assert(AceLab.state.liveTurns['s-2'] && AceLab.state.liveTurns['s-2']._optimisticClientId === 'cli-inflight-s2', 'C7b: in-flight optimistic liveTurn preserved across bootstrap');
+    delete AceLab.state.liveTurns['s-2'];
+    AceLab.state.optimisticMessages = [];
+
+    const stopSpecDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-2/stop' && method === 'POST') return stopSpecDef.promise;
+      return undefined;
+    };
+    AceLab.openSessionContextMenu('s-2', { x: 40, y: 40 });
+    assert(AceLab.state.popover && AceLab.state.popover.kind === 'ctx-session', 'C7c: ctx-session popover open');
+    clickAction({ action: 'stop-specific', sid: 's-2' });
+    assert.strictEqual(AceLab.state.popover, null, 'C7c: stop-specific closes ctx-session immediately');
+
+    AceLab.openPopover('model-picker', '<div>models</div>', { anchorEl: getEl('model-btn') });
+    stopSpecDef.resolve(makeResp(200, { stopped: true }));
+    await flush(12);
+    assert(AceLab.state.popover && AceLab.state.popover.kind === 'model-picker', 'C7c: stop-specific completion does NOT clobber newly opened popover');
+    AceLab.closePopover(false);
+
+    const stopSpecDef2 = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-2/stop' && method === 'POST') return stopSpecDef2.promise;
+      return undefined;
+    };
+    AceLab.openPopover('workers', '<div>workers</div>', { anchorEl: getEl('top-workers-btn') });
+    clickAction({ action: 'stop-specific', sid: 's-2' });
+    AceLab.openPopover('model-picker', '<div>models</div>', { anchorEl: getEl('model-btn') });
+    stopSpecDef2.resolve(makeResp(200, { stopped: true }));
+    await flush(12);
+    assert(AceLab.state.popover && AceLab.state.popover.kind === 'model-picker', 'C7c: workers stop-specific does NOT clobber replacement popover');
+    AceLab.closePopover(false);
+    fetchHook = null;
+  }
+
+  // C8: cancel-queued on 404 syncs without restoring stale prevQueue, and
+  //     guards against cross-session clobber if user switched sessions mid-flight.
+  {
+    await AceLab.selectSession('s-1');
+    await flush(8);
+    AceLab.state.promptQueue = [
+      { id: 'q-c8-404', content: 'Already dequeued on server' },
+      { id: 'q-c8-keep', content: 'Still queued' }
+    ];
+    sessionDetailsById['s-1'].prompt_queue = [{ id: 'q-c8-keep', content: 'Still queued' }];
+
+    const syncBefore404 = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length;
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/queue/q-c8-404' && method === 'DELETE') {
+        return makeResp(404, { error: { code: 'not_found', message: 'already dequeued' } });
+      }
+      return undefined;
+    };
+
+    clickAction({ action: 'cancel-queued', qid: 'q-c8-404', idx: '0' });
+    await flush(14);
+    assert(AceLab.state.dequeuedQueueIds.has('q-c8-404'), 'C8a: 404 records qid in dequeuedQueueIds');
+    assert.strictEqual(AceLab.state.promptQueue.length, 1, 'C8a: 404 does NOT restore stale cancelled item');
+    assert.strictEqual(AceLab.state.promptQueue[0].id, 'q-c8-keep', 'C8a: remaining queue item intact');
+    assert(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length > syncBefore404, 'C8a: 404 triggers syncCurrentSessionState');
+
+    AceLab.state.promptQueue = [{ id: 'q-c8-s1-err', content: 'S1 item failing' }];
+    sessionDetailsById['s-2'].prompt_queue = [{ id: 'q-c8-s2-own', content: 'S2 own item' }];
+    const delFailDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/queue/q-c8-s1-err' && method === 'DELETE') return delFailDef.promise;
+      return undefined;
+    };
+
+    clickAction({ action: 'cancel-queued', qid: 'q-c8-s1-err', idx: '0' });
+    await AceLab.selectSession('s-2');
+    await flush(8);
+    assert.strictEqual(AceLab.state.currentSessionId, 's-2', 'C8b: switched to s-2 mid-flight');
+    assert.strictEqual(AceLab.state.promptQueue.length, 1, 'C8b: s-2 has its own queue item');
+
+    delFailDef.resolve(makeResp(500, { error: { code: 'internal', message: 'delete failed' } }));
+    await flush(12);
+    assert.strictEqual(AceLab.state.currentSessionId, 's-2', 'C8b: still on s-2');
+    assert.strictEqual(AceLab.state.promptQueue.length, 1, 'C8b: s-1 DELETE failure must NOT restore s-1 item onto s-2');
+    assert.strictEqual(AceLab.state.promptQueue[0].id, 'q-c8-s2-own', 'C8b: s-2 queue uncorrupted');
+
+    sessionDetailsById['s-1'].prompt_queue = [];
+    sessionDetailsById['s-2'].prompt_queue = [];
+    fetchHook = null;
+  }
+
+  // C9: Switching/reconnecting to a mid-stream session buffers pendingDeltas
+  //     on !hydratedBase shell, hydrates active_turn snapshot (snapSeq=50),
+  //     replays buffered deltas (51), and >= check preserves userPinned/expanded.
+  {
+    const midDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-mid?after_seq=0' && method === 'GET') return midDef.promise;
+      return undefined;
+    };
+
+    const selMidPromise = AceLab.selectSession('s-mid');
+    assert.strictEqual(AceLab.state.currentSessionId, 's-mid', 'C9: currentSessionId updated synchronously');
+    assert.strictEqual(AceLab.state.liveTurns['s-mid'], undefined, 'C9: no liveTurn before mid-stream delta');
+
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-mid', turn_seq: 3,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 49, text: 'part-49 ' })
+    }), true, 'C9: delta 49 creates !hydratedBase shell');
+    assert.strictEqual(AceLab.state.liveTurns['s-mid'].hydratedBase, false, 'C9: mid-stream shell has hydratedBase === false');
+    assert.strictEqual(AceLab.state.liveTurns['s-mid'].pendingDeltas.length, 1, 'C9: delta 49 buffered in pendingDeltas');
+
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-mid', turn_seq: 3,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 51, text: 'tail-51' })
+    }), true, 'C9: delta 51 buffered in pendingDeltas');
+    assert.strictEqual(AceLab.state.liveTurns['s-mid'].pendingDeltas.length, 2, 'C9: pendingDeltas holds both buffered frames');
+
+    midDef.resolve(makeResp(200, {
+      session: cloneObj(sessionsById['s-mid']),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null,
+      active_turn: {
+        turn_seq: 3, update_seq: 50, phase: 'streaming', thinking: 'Reasoning base',
+        steps: [{ kind: 'thinking', id: 'th-1', text: 'Reasoning base', thinking_ms: 400 }],
+        text: 'Snapshot up to 50 '
+      }
+    }));
+    await selMidPromise;
+    await flush(8);
+
+    const hydratedLive = AceLab.state.liveTurns['s-mid'];
+    assert(hydratedLive, 'C9: liveTurn present after snapshot hydration');
+    assert.strictEqual(hydratedLive.hydratedBase, true, 'C9: hydratedBase flipped to true');
+    assert.strictEqual(hydratedLive.pendingDeltas.length, 0, 'C9: pendingDeltas drained after replay');
+    assert.strictEqual(hydratedLive.lastUpdateSeq, 51, 'C9: replayed delta 51 advances lastUpdateSeq to 51');
+    assert.strictEqual(hydratedLive.text, 'Snapshot up to 50 tail-51', 'C9: exact snapshot + delta 51 replay without duplicating delta 49');
+
+    clickAction({ action: 'toggle-thinking', thinkKey: hydratedLive.id + '-th-1', stepId: 'th-1', live: '1' });
+    const thStep = hydratedLive.steps.find(st => st && st.kind === 'thinking' && st.id === 'th-1');
+    assert(thStep && thStep.userPinned === true && thStep.expanded === true, 'C9: user pinned & expanded thinking step');
+
+    AceLab.hydrateActiveTurn('s-mid', {
+      turn_seq: 3, update_seq: 51, phase: 'streaming',
+      steps: [{ kind: 'thinking', id: 'th-1', text: 'Reasoning base', thinking_ms: 400 }],
+      text: 'Snapshot up to 50 tail-51'
+    });
+    assert.strictEqual(AceLab.state.liveTurns['s-mid'], hydratedLive, 'C9: >= check (51 >= 51) returns early without replacing liveTurn');
+    assert.strictEqual(thStep.userPinned, true, 'C9: userPinned preserved on equal snapSeq');
+    assert.strictEqual(thStep.expanded, true, 'C9: expanded preserved on equal snapSeq');
+
+    AceLab.hydrateActiveTurn('s-mid', {
+      turn_seq: 3, update_seq: 52, phase: 'streaming',
+      steps: [{ kind: 'thinking', id: 'th-1', text: 'Reasoning base', thinking_ms: 400 }],
+      text: 'Snapshot up to 52'
+    });
+    const thStepAfter52 = AceLab.state.liveTurns['s-mid'].steps.find(st => st && st.kind === 'thinking' && st.id === 'th-1');
+    assert(thStepAfter52 && thStepAfter52.userPinned === true && thStepAfter52.expanded === true, 'C9: newer snapshot also preserves userPinned & expanded');
+    fetchHook = null;
+  }
+
+  // C10: selectSession synchronously clears old session state before await,
+  //      populates seenSeqs/lastSeq, aborts stale response when startLazyDraft
+  //      increments sessionLoadSeq++; ingestEvent does NOT delete a newer liveTurns[sid] on older turn_seq.
+  {
+    await AceLab.selectSession('s-1');
+    await flush(8);
+    AceLab.state.events = [{ seq: 15, session_id: 's-1', turn_seq: 1, kind: 'user_message', summary_text: 'old' }];
+    AceLab.state.checkpoints = [{ turn_seq: 1 }];
+    AceLab.state.promptQueue = [{ id: 'q-old', content: 'old q' }];
+    AceLab.state.handoffCard = { id: 'card-old', status: 'pending', card: { title: 'Old', reason: 'Old', quick_replies: [] } };
+    AceLab.state.evidence = { turn_seq: 1, manifest: { checks: [] } };
+    AceLab.state.seenSeqs.add(15);
+
+    const sel2Def = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-2?after_seq=0' && method === 'GET') return sel2Def.promise;
+      return undefined;
+    };
+
+    const sel2Promise = AceLab.selectSession('s-2');
+    assert.strictEqual(AceLab.state.currentSessionId, 's-2', 'C10a: currentSessionId updated synchronously');
+    assert.strictEqual(AceLab.state.events.length, 0, 'C10a: old events cleared synchronously');
+    assert.strictEqual(AceLab.state.checkpoints.length, 0, 'C10a: old checkpoints cleared synchronously');
+    assert.strictEqual(AceLab.state.promptQueue.length, 0, 'C10a: old promptQueue cleared synchronously');
+    assert.strictEqual(AceLab.state.handoffCard, null, 'C10a: old handoffCard cleared synchronously');
+    assert.strictEqual(AceLab.state.evidence, null, 'C10a: old evidence cleared synchronously');
+    assert.strictEqual(AceLab.state.seenSeqs.size, 0, 'C10a: seenSeqs cleared synchronously on session switch');
+
+    sel2Def.resolve(makeResp(200, {
+      session: cloneObj(sessionsById['s-2']),
+      events: [
+        { seq: 310, session_id: 's-2', turn_seq: 1, kind: 'user_message', summary_text: 'hello s2' },
+        { seq: 311, session_id: 's-2', turn_seq: 1, kind: 'assistant_message', summary_text: 'reply s2' }
+      ],
+      has_more: false, oldest_seq: 310, checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null
+    }));
+    await sel2Promise;
+    await flush(6);
+    assert(AceLab.state.seenSeqs.has(310) && AceLab.state.seenSeqs.has(311), 'C10b: selectSession populates seenSeqs');
+    assert(AceLab.state.lastSeq >= 311, 'C10b: selectSession advances lastSeq');
+    assert.strictEqual(AceLab.ingestEvent({ seq: 311, session_id: 's-2', turn_seq: 1, kind: 'assistant_message', summary: 'dup' }, false), false, 'C10b: duplicate seq rejected via populated seenSeqs');
+
+    const staleSelDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1?after_seq=0' && method === 'GET') return staleSelDef.promise;
+      return undefined;
+    };
+    const stalePromise = AceLab.selectSession('s-1');
+    const loadSeqBeforeDraft = AceLab.state.sessionLoadSeq;
+    AceLab.startLazyDraft('proj-a', true);
+    assert.strictEqual(AceLab.state.sessionLoadSeq, loadSeqBeforeDraft + 1, 'C10c: startLazyDraft increments sessionLoadSeq++');
+
+    staleSelDef.resolve(makeResp(200, {
+      session: cloneObj(sessionsById['s-1']),
+      events: [{ seq: 320, session_id: 's-1', turn_seq: 1, kind: 'user_message', summary_text: 'stale' }],
+      has_more: false, oldest_seq: 320, checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null
+    }));
+    await stalePromise;
+    await flush(6);
+    assert(AceLab.state.draft !== null, 'C10c: stale selectSession response aborted; draft preserved');
+    assert.strictEqual(AceLab.state.currentSessionId, null, 'C10c: stale selectSession does NOT overwrite currentSessionId');
+    assert.strictEqual(AceLab.state.events.length, 0, 'C10c: stale events not applied');
+    fetchHook = null;
+
+    await AceLab.selectSession('s-1');
+    await flush(6);
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 6, Date.now(), 10, { hydratedBase: true });
+    AceLab.ingestEvent({ seq: 401, session_id: 's-1', turn_seq: 5, kind: 'assistant_message', summary: 'old turn 5 done' }, false);
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].turnSeq === 6, 'C10d: older turn_seq assistant_message does NOT delete newer liveTurn');
+    AceLab.ingestEvent({ seq: 402, session_id: 's-1', turn_seq: 5, kind: 'error', summary: 'old turn 5 err' }, false);
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].turnSeq === 6, 'C10d: older turn_seq error does NOT delete newer liveTurn');
+    AceLab.ingestEvent({ seq: 403, session_id: 's-1', turn_seq: 5, kind: 'state_delta', summary: 'Session stopped (prompt_queue preserved)', payload: JSON.stringify({ stopped: true }) }, false);
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].turnSeq === 6, 'C10d: older turn_seq stop state_delta does NOT delete newer liveTurn');
+    delete AceLab.state.liveTurns['s-1'];
+  }
+
+  // C11: connectWS ignores open/message on stale sockets (state.ws !== ws);
+  //      handles queue_updated / session_updated events cleanly.
+  {
+    await AceLab.selectSession('s-1');
+    await flush(6);
+    const staleWS = AceLab.state.ws;
+    assert(staleWS, 'C11: existing WS present');
+    AceLab.state.wsHasConnectedOnce = true;
+
+    AceLab.connectWS();
+    const activeWS = AceLab.state.ws;
+    assert(activeWS && activeWS !== staleWS, 'C11: connectWS replaced socket');
+
+    AceLab.state.wsRetryMs = 6000;
+    const bootCountBeforeStale = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+    const timersBeforeStale = pendingTimers.length;
+
+    staleWS.emit('open', {});
+    assert.strictEqual(AceLab.state.wsRetryMs, 6000, 'C11: stale WS open does NOT reset wsRetryMs');
+    assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length, bootCountBeforeStale, 'C11: stale WS open fires 0 bootstrap calls');
+
+    staleWS.emit('message', {
+      data: JSON.stringify({ type: 'event', seq: 501, session_id: 's-1', kind: 'user_message', summary: 'from stale socket' })
+    });
+    await flush(6);
+    assert.strictEqual(AceLab.state.seenSeqs.has(501), false, 'C11: stale WS message ignored (seq not ingested)');
+    assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length, bootCountBeforeStale, 'C11: stale WS message fires 0 bootstrap calls');
+
+    staleWS.emit('close', {});
+    assert.strictEqual(AceLab.state.ws, activeWS, 'C11: stale WS close does NOT clear active state.ws');
+    assert.strictEqual(pendingTimers.length, timersBeforeStale, 'C11: stale WS close schedules 0 reconnect timers');
+
+    activeWS.emit('open', {});
+    await flush(10);
+    assert.strictEqual(AceLab.state.wsRetryMs, 1500, 'C11: active WS open resets wsRetryMs to 1500');
+
+    const bootBeforeQ = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+    const syncBeforeQ = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length;
+
+    activeWS.emit('message', {
+      data: JSON.stringify({ type: 'event', seq: 0, kind: 'queue_updated', session_id: 's-1' })
+    });
+    await flush(10);
+    assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length, bootBeforeQ, 'C11: queue_updated triggers 0 bootstrap calls');
+    assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length, syncBeforeQ + 1, 'C11: queue_updated triggers current session sync');
+
+    activeWS.emit('message', {
+      data: JSON.stringify({ type: 'queue_updated', session_id: 's-2' })
+    });
+    await flush(8);
+    assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length, syncBeforeQ + 1, 'C11: other-session queue_updated fires 0 syncs for s-1');
+
+    const bootBeforeS = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+    const syncBeforeS = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length;
+    activeWS.emit('message', {
+      data: JSON.stringify({ type: 'event', seq: 0, kind: 'session_updated', session_id: 's-1' })
+    });
+    await flush(12);
+    assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length, bootBeforeS + 1, 'C11: session_updated triggers loadBootstrap');
+    assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length, syncBeforeS + 1, 'C11: session_updated triggers current session sync');
+  }
+
+  // C12: Stop state_delta clears liveTurns[sid]; dismiss-opt patches #live-turn-node;
+  //      failed optimistic steer renders even when remainingEmbedded > 0;
+  //      embedded [Steer] carries data-ctx="turn".
+  {
+    await AceLab.selectSession('s-1');
+    await flush(6);
+    AceLab.state.currentSession.attention_state = 'running';
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 8, Date.now(), 5, { hydratedBase: true });
+    AceLab.state.liveTurns['s-1'].text = 'Streaming turn 8';
+    AceLab.patchLiveTurnNode();
+    AceLab.renderComposerActions();
+    assert.strictEqual(getEl('live-turn-node').hidden, false, 'C12a: live turn visible before stop state_delta');
+
+    AceLab.ingestEvent({
+      seq: 601, session_id: 's-1', turn_seq: 8, kind: 'state_delta',
+      summary: 'Session stopped (prompt_queue preserved)',
+      payload: JSON.stringify({ stopped: true, attention_state: 'idle' })
+    }, false);
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'C12a: stop state_delta clears liveTurns[s-1]');
+    assert(AceLab.state.stoppedTurnSeqs['s-1'] >= 8, 'C12a: stop state_delta records stoppedTurnSeqs[s-1]');
+    assert.strictEqual(AceLab.state.currentSession.attention_state, 'idle', 'C12a: stop state_delta sets currentSession attention_state=idle');
+    assert.strictEqual(getEl('live-turn-node').hidden, true, 'C12a: #live-turn-node hidden after stop state_delta');
+    assert(getEl('state-action-btns').innerHTML.includes('data-delivery="send"'), 'C12a: composer restored to Send');
+
+    AceLab.state.currentSession.attention_state = 'running';
+    const live9 = AceLab.createLiveTurnState('s-1', 9, Date.now(), 10, { hydratedBase: true });
+    live9.phase = 'streaming';
+    live9.text = 'Before steer. After steer.';
+    live9.steps = [{ kind: 'steer', id: 'st-1', text: 'Embedded live steer', text_offset: 13 }];
+    AceLab.state.liveTurns['s-1'] = live9;
+    AceLab.state.optimisticMessages = [
+      { clientId: 'cli-fail-steer-9', sessionId: 's-1', text: 'Failed steer msg', delivery: 'steer', status: 'failed', error: 'HTTP 500' }
+    ];
+    AceLab.patchLiveTurnNode();
+
+    const liveMountedHTML = getEl('live-turn-node').innerHTML;
+    assert(liveMountedHTML.includes('data-ctx="turn"') && liveMountedHTML.includes('[Steer] Embedded live steer'), 'C12d: live embedded [Steer] carries data-ctx="turn"');
+    assert(liveMountedHTML.includes('[Steer] Failed steer msg') && liveMountedHTML.includes('data-action="dismiss-opt" data-client-id="cli-fail-steer-9"'), 'C12c: failed optimistic steer renders even when remainingEmbedded > 0');
+
+    liveSlots.post.innerHTML = 'stale-marker';
+    clickAction({ action: 'dismiss-opt', clientId: 'cli-fail-steer-9' });
+    assert.strictEqual(AceLab.state.optimisticMessages.length, 0, 'C12b: dismiss-opt removes failed optimistic steer');
+    assert.strictEqual(liveSlots.post.innerHTML, '', 'C12b: dismiss-opt patches #live-turn-node post slot cleanly');
+
+    delete AceLab.state.liveTurns['s-1'];
+    AceLab.state.currentSession.attention_state = 'idle';
+    AceLab.state.events = [
+      { seq: 610, session_id: 's-1', turn_seq: 9, kind: 'user_steer', summary_text: 'Completed embedded steer' },
+      {
+        seq: 611, session_id: 's-1', turn_seq: 9, kind: 'assistant_message',
+        summary_text: 'Part A. Part B.',
+        payload_json: JSON.stringify({ steps: [{ kind: 'steer', id: 'st-1', text: 'Completed embedded steer', text_offset: 7 }] })
+      }
+    ];
+    AceLab.renderTimeline();
+    const completedTL = getEl('timeline-host').innerHTML;
+    assert(completedTL.includes('class="turn-user" data-ctx="turn" data-ev-seq="610" data-turn-seq="9">[Steer] Completed embedded steer</div>'), 'C12d: completed embedded [Steer] carries data-ctx="turn" and ev/turn seq');
+  }
+
+  // Handoff Card Hardening (cards_evidence_handoff.js):
+  {
+    await AceLab.selectSession('s-1');
+    await flush(6);
+    const makeCard = (id) => ({
+      id, session_id: 's-1', status: 'pending', created_at: 1200,
+      card: {
+        card_id: id, title: 'Verify host step', reason: 'Apply needed',
+        verify_probe: { cmd: 'echo ok', timeout_sec: 10 },
+        quick_replies: [
+          { id: 'confirm', label: 'Done', reply_text: 'Applied', intent: 'confirm', action_mode: 'send', run_verify_probe: true },
+          { id: 'later', label: 'Later', reply_text: 'Hold on', intent: 'defer', action_mode: 'send', run_verify_probe: false }
+        ]
+      }
+    });
+
+    // 1. 409 session_busy while running: card NOT consumed, active liveTurn & local UI preserved, composer stays busy
+    AceLab.state.currentSession.attention_state = 'running';
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 4, Date.now(), 7, { hydratedBase: true });
+    AceLab.state.liveTurns['s-1'].text = 'Active streaming text';
+    AceLab.state.promptQueue = [{ id: 'q-ho-keep', content: 'Keep queued item' }];
+    getEl('chat-in').value = 'Unsent composer draft';
+    AceLab.state.handoffCard = makeCard('card-busy-run');
+    AceLab.state.handoffConsumedOverride = null;
+    AceLab.renderHandoffCard();
+    getEl('ho-free-row').classList.add('open');
+    getEl('ho-free-in').value = 'My free text note';
+
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/handoff-reply' && method === 'POST') {
+        return makeResp(409, { error: { code: 'session_busy', message: 'cannot run verify_probe while session is running' } });
+      }
+      return undefined;
+    };
+
+    await AceLab.submitHandoffReply({ card_id: 'card-busy-run', reply_id: 'confirm' });
+    await flush(8);
+    assert.strictEqual(AceLab.state.handoffSubmitting, false, 'Handoff 409 session_busy: handoffSubmitting reset');
+    assert.notStrictEqual(AceLab.state.handoffConsumedOverride, 'card-busy-run', 'Handoff 409 session_busy: card NOT marked consumed');
+    assert.strictEqual(getEl('handoff-card').classList.contains('consumed'), false, 'Handoff 409 session_busy: DOM card not .consumed');
+    assert.strictEqual(AceLab.state.handoffError, 'cannot run verify_probe while session is running', 'Handoff 409 session_busy: error recorded on card');
+    assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('cannot run verify_probe'), 'Handoff 409 session_busy: error toast displayed');
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].text === 'Active streaming text', 'Handoff 409 session_busy: active liveTurn NOT wiped');
+    assert.strictEqual(AceLab.state.promptQueue.length, 1, 'Handoff 409 session_busy: promptQueue preserved');
+    assert.strictEqual(getEl('chat-in').value, 'Unsent composer draft', 'Handoff 409 session_busy: composer input preserved');
+    assert.strictEqual(getEl('ho-free-in').value, 'My free text note', 'Handoff 409 session_busy: #ho-free-in text preserved');
+    assert(getEl('state-action-btns').innerHTML.includes('data-action="stop-session"'), 'Handoff 409 session_busy: composer keeps busy Stop/Steer controls');
+
+    // 2. 409 session_busy while waiting_exec: card NOT consumed & stale liveTurn cleared
+    AceLab.state.currentSession.attention_state = 'waiting_exec';
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 4, Date.now(), 0, { hydratedBase: false });
+    AceLab.patchLiveTurnNode();
+    AceLab.state.handoffCard = makeCard('card-busy-we');
+    AceLab.state.handoffConsumedOverride = null;
+    AceLab.renderHandoffCard();
+
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/handoff-reply' && method === 'POST') {
+        return makeResp(409, { error: { code: 'session_busy', message: 'cannot run verify_probe while session is waiting_exec' } });
+      }
+      return undefined;
+    };
+
+    await AceLab.submitHandoffReply({ card_id: 'card-busy-we', reply_id: 'confirm' });
+    await flush(8);
+    assert.notStrictEqual(AceLab.state.handoffConsumedOverride, 'card-busy-we', 'Handoff 409 waiting_exec: card NOT marked consumed');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'Handoff 409 waiting_exec: stale liveTurn cleared');
+    assert.strictEqual(getEl('live-turn-node').hidden, true, 'Handoff 409 waiting_exec: #live-turn-node hidden');
+    assert(getEl('state-action-btns').innerHTML.includes('data-action="stop-session"'), 'Handoff 409 waiting_exec: composer stays busy for waiting_exec');
+
+    // 3. 200 delivery=queue during waiting_exec clears stale liveTurn & skips already-dequeued queue_id
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 4, Date.now(), 0, { hydratedBase: false });
+    AceLab.state.promptQueue = [];
+    AceLab.markDequeuedQueueId('q-ho-already-dequeued');
+    AceLab.state.handoffCard = makeCard('card-q-we');
+    AceLab.state.handoffConsumedOverride = null;
+    AceLab.renderHandoffCard();
+    sessionsById['s-1'].attention_state = 'waiting_exec';
+    sessionDetailsById['s-1'].prompt_queue = [];
+
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/handoff-reply' && method === 'POST') {
+        return makeResp(200, { card_id: 'card-q-we', status: 'answered', reply_text: 'Hold on', probe_ran: false, dispatched: true, delivery: 'queue', queue_id: 'q-ho-already-dequeued' });
+      }
+      return undefined;
+    };
+
+    await AceLab.submitHandoffReply({ card_id: 'card-q-we', reply_id: 'later' });
+    await flush(10);
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'Handoff queue on waiting_exec: stale liveTurn cleared');
+    assert.strictEqual(AceLab.state.promptQueue.length, 0, 'Handoff queue: already-dequeued queue_id not re-added');
+
+    // 4. 200 delivery=send preserves already-streaming liveTurn for same turn_seq & updates composer actions
+    sessionsById['s-1'].attention_state = 'running';
+    sessionsById['s-1'].turn_count = 5;
+    AceLab.state.currentSession.attention_state = 'idle';
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 5, Date.now(), 3, { hydratedBase: true });
+    AceLab.state.liveTurns['s-1'].text = 'Already streaming turn 5';
+    AceLab.state.handoffCard = makeCard('card-send-keep');
+    AceLab.state.handoffConsumedOverride = null;
+    AceLab.renderHandoffCard();
+
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/handoff-reply' && method === 'POST') {
+        return makeResp(200, { card_id: 'card-send-keep', status: 'answered', reply_text: 'Hold on', probe_ran: false, dispatched: true, delivery: 'send', turn_seq: 5 });
+      }
+      return undefined;
+    };
+
+    await AceLab.submitHandoffReply({ card_id: 'card-send-keep', reply_id: 'later' });
+    await flush(10);
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].text === 'Already streaming turn 5', 'Handoff send: already-streaming liveTurn for turn_seq 5 NOT wiped');
+    assert(getEl('state-action-btns').innerHTML.includes('data-action="stop-session"'), 'Handoff send: composer shows Stop/Steer');
+
+    // 5. Cross-session switch mid-flight during submitHandoffReply does NOT clobber new session's handoffCard
+    const hoSwitchDef = makeDeferred();
+    AceLab.state.handoffCard = makeCard('card-switch-s1');
+    AceLab.state.handoffConsumedOverride = null;
+    AceLab.renderHandoffCard();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/handoff-reply' && method === 'POST') return hoSwitchDef.promise;
+      return undefined;
+    };
+
+    const s1HoPromise = AceLab.submitHandoffReply({ card_id: 'card-switch-s1', reply_id: 'later' });
+    const s2Card = { ...makeCard('card-s2-active'), session_id: 's-2' };
+    sessionDetailsById['s-2'].handoff_card = s2Card;
+    await AceLab.selectSession('s-2');
+    await flush(8);
+    assert(AceLab.state.handoffCard && AceLab.state.handoffCard.id === 'card-s2-active', 'Handoff switch: s-2 handoff card loaded');
+
+    hoSwitchDef.resolve(makeResp(409, { error: { code: 'session_busy', message: 'busy on s1' } }));
+    await s1HoPromise;
+    await flush(8);
+    assert.strictEqual(AceLab.state.currentSessionId, 's-2', 'Handoff switch: stays on s-2');
+    assert(AceLab.state.handoffCard && AceLab.state.handoffCard.id === 'card-s2-active', 'Handoff switch: s-2 handoff card intact');
+    assert.strictEqual(AceLab.state.handoffError, null, 'Handoff switch: s-1 error does NOT leak onto s-2 handoff card');
+    assert.strictEqual(AceLab.state.handoffConsumedOverride, null, 'Handoff switch: s-1 override does NOT leak onto s-2');
+
+    fetchHook = null;
+  }
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "interruption_behavior_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write interruption_behavior_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA interruption behavior test failed: %v\n%s", cerr, string(out))
+	}
+}
