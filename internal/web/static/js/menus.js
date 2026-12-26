@@ -424,7 +424,7 @@
     const mode = activeMode();
     const unatt = activeUnattended();
     const sess = activeSessionObj();
-    const busy = isSessionBusy(sess);
+    const busy = isSessionBusy(sess) || Boolean(AceLab.isDraftCreating && AceLab.isDraftCreating(state.draft));
     const modelChoice = findModelChoice(activeModelID(), activeEngineID());
     const modelDisplay = (modelChoice && modelChoice.display_name) || activeModelID();
     const efforts = (modelChoice && Array.isArray(modelChoice.efforts)) ? modelChoice.efforts : [];

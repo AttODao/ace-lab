@@ -5254,7 +5254,7 @@ FakeWS.OPEN = 1;
 FakeWS.CLOSED = 3;
 
 const ctx = {
-  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  console, URLSearchParams, AbortController, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
   localStorage: {
     getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
     setItem: (k, v) => { storageMap.set(k, String(v)); },
@@ -5644,14 +5644,18 @@ async function flush(ticks = 16) {
     AceLab.state.promptQueue = [];
   }
 
-  // C5: Fast-dequeue race prevents ghost [Queued] item via dequeuedQueueIds;
+  // C5: Fast-dequeue race prevents ghost [Queued] item via dequeuedQueueIds on
+  //     real server { queue_id } wire payload (without synthetic client_id) and
+  //     never consumes an unrelated __draft__ optimistic bubble;
   //     cross-tab reconcileOptimisticUserEvent with non-empty unknown client_id
   //     does NOT fall through to text match and delete another tab's bubble.
   {
     await AceLab.selectSession('s-1');
     await flush(8);
     AceLab.state.promptQueue = [];
-    AceLab.state.optimisticMessages = [];
+    AceLab.state.optimisticMessages = [
+      { clientId: 'cli-unrelated-draft', sessionId: '__draft__', draftId: 'draft-other', text: 'Fast dequeue race prompt', delivery: 'send', status: 'sending' }
+    ];
     AceLab.state.currentSession.attention_state = 'running';
 
     const fastDef = makeDeferred();
@@ -5667,19 +5671,27 @@ async function flush(ticks = 16) {
     getEl('chat-in').value = 'Fast dequeue race prompt';
     AceLab.sendComposerMessage('queue');
     assert(capturedClientId, 'C5a: client_id sent in POST /messages');
+    assert.strictEqual(AceLab.state.optimisticMessages.length, 2, 'C5a: both unrelated __draft__ and queued s-1 optimistic entries present');
 
+    // Real server dequeued user_message payload carries only { queue_id } (no synthetic client_id).
     AceLab.ingestEvent({
       seq: 201, session_id: 's-1', turn_seq: 3, kind: 'user_message',
       summary: 'Fast dequeue race prompt',
-      payload: JSON.stringify({ queue_id: 'q-fast-201', client_id: capturedClientId })
+      payload: JSON.stringify({ queue_id: 'q-fast-201' })
     }, false);
     assert(AceLab.state.dequeuedQueueIds.has('q-fast-201'), 'C5a: user_message records queue_id in dequeuedQueueIds');
+    assert.strictEqual(AceLab.state.optimisticMessages.length, 1, 'C5a: real {queue_id} frame reconciles only matching s-1 queued bubble');
+    assert.strictEqual(AceLab.state.optimisticMessages[0].clientId, 'cli-unrelated-draft', 'C5a: unrelated __draft__ optimistic bubble is NEVER consumed');
+    assert.strictEqual(AceLab.state.optimisticMessages[0].sessionId, '__draft__', 'C5a: preserved bubble remains __draft__');
 
     fastDef.resolve(makeResp(202, { delivery: 'queue', queue_id: 'q-fast-201' }));
     await flush(12);
     assert.strictEqual(AceLab.state.promptQueue.length, 0, 'C5a: fast-dequeue race must NOT add ghost [Queued] item to promptQueue');
     assert(!getEl('queued-strip').innerHTML.includes('Fast dequeue race prompt'), 'C5a: #queued-strip has no ghost item');
     assert(!getEl('timeline-host').innerHTML.includes('[Queued] Fast dequeue race prompt'), 'C5a: timeline has no ghost [Queued] bubble');
+    assert.strictEqual(AceLab.state.optimisticMessages.length, 1, 'C5a: unrelated __draft__ bubble still intact after POST resolves');
+    assert.strictEqual(AceLab.state.optimisticMessages[0].clientId, 'cli-unrelated-draft', 'C5a: exact __draft__ bubble preserved');
+    AceLab.state.optimisticMessages = [];
     fetchHook = null;
 
     AceLab.state.optimisticMessages = [
@@ -6288,6 +6300,387 @@ async function flush(ticks = 16) {
     assert.strictEqual(AceLab.state.handoffError, null, 'Handoff switch: s-1 error does NOT leak onto s-2 handoff card');
     assert.strictEqual(AceLab.state.handoffConsumedOverride, null, 'Handoff switch: s-1 override does NOT leak onto s-2');
 
+    sessionDetailsById['s-2'].handoff_card = null;
+    fetchHook = null;
+  }
+
+  // Carbon Audit P1-1:
+  //   (a) T+0ms send on idle session + immediate Stop does NOT poison subsequent Turn N+1 stream_delta frames;
+  //       submitHandoffReply clears stoppedTurnSeqs[sid] when nextTurnSeq >= stoppedTurnSeqs[sid].
+  //   (b) do-rewind (mode: "both") clamps/clears stoppedTurnSeqs[sid] so rewound turns stream cleanly.
+  //   (c) Stop during in-flight POST /messages aborts cleanly via AbortController AND issues follow-up POST /stop
+  //       if an accepted POST /messages resolves after Stop incremented sendStopGen[sid].
+  {
+    // P1-1a: T+0ms send on idle session + immediate Stop must not poison Turn N+1
+    sessionsById['s-1'].attention_state = 'idle';
+    sessionsById['s-1'].turn_count = 2;
+    sessionDetailsById['s-1'] = { events: [], checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null };
+    await AceLab.selectSession('s-1');
+    await flush(8);
+    delete AceLab.state.stoppedTurnSeqs['s-1'];
+    if (AceLab.state.stoppedTurnEpoch) delete AceLab.state.stoppedTurnEpoch['s-1'];
+    delete AceLab.state.liveTurns['s-1'];
+    AceLab.state.optimisticMessages = [];
+
+    const p11aSendDef = makeDeferred();
+    let p11aSignal = null;
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') {
+        p11aSignal = opts && opts.signal ? opts.signal : null;
+        if (p11aSignal) {
+          p11aSignal.addEventListener('abort', () => {
+            const abortErr = new Error('The operation was aborted');
+            abortErr.name = 'AbortError';
+            p11aSendDef.reject(abortErr);
+          });
+        }
+        return p11aSendDef.promise;
+      }
+      return undefined;
+    };
+
+    getEl('chat-in').value = 'Aborted idle turn 3';
+    AceLab.sendComposerMessage('send');
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].turnSeq === 3 && AceLab.state.liveTurns['s-1']._optimisticClientId, 'P1-1a: T+0ms optimistic liveTurn seeded for turn 3');
+    assert(p11aSignal && p11aSignal.aborted === false, 'P1-1c(abort): AbortSignal passed to POST /messages');
+
+    await AceLab.stopSession('s-1');
+    await flush(10);
+    assert.strictEqual(p11aSignal.aborted, true, 'P1-1c(abort): stopSession aborts in-flight POST /messages AbortController');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'P1-1a: optimistic liveTurn removed after immediate Stop');
+    assert.strictEqual(AceLab.state.optimisticMessages.length, 0, 'P1-1c(abort): aborted send leaves zero failed optimistic bubbles');
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-1'], 2, 'P1-1a: stoppedTurnSeqs[s-1] stays at confirmed turn 2 (NOT poisoned to 3)');
+
+    // Stale Turn 2 frame is dropped, while legitimate Turn N+1 (turn_seq: 3) streams cleanly
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 2,
+      payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 9 })
+    }), false, 'P1-1a: stale turn 2 turn_start still dropped');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 3,
+      payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+    }), true, 'P1-1a: legitimate subsequent Turn N+1 (turn_seq: 3) turn_start is NOT poisoned');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 3,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'legit-turn-3' })
+    }), true, 'P1-1a: legitimate subsequent Turn N+1 (turn_seq: 3) text_delta streams cleanly');
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].turnSeq === 3 && AceLab.state.liveTurns['s-1'].text === 'legit-turn-3', 'P1-1a: Turn 3 liveTurn active with streamed text');
+    delete AceLab.state.liveTurns['s-1'];
+    fetchHook = null;
+
+    // P1-1 (cards_evidence_handoff.js): submitHandoffReply clears stoppedTurnSeqs when nextTurnSeq >= stoppedTurnSeqs[sid]
+    sessionsById['s-1'].attention_state = 'handoff';
+    sessionsById['s-1'].turn_count = 4;
+    await AceLab.selectSession('s-1');
+    await flush(6);
+    AceLab.state.stoppedTurnSeqs['s-1'] = 5;
+    if (!AceLab.state.stoppedTurnEpoch) AceLab.state.stoppedTurnEpoch = {};
+    AceLab.state.stoppedTurnEpoch['s-1'] = 99;
+    AceLab.state.handoffCard = {
+      id: 'card-p11-eq', session_id: 's-1', status: 'pending', created_at: 1300,
+      card: {
+        card_id: 'card-p11-eq', title: 'Resume turn 5', reason: 'Confirm',
+        quick_replies: [{ id: 'go', label: 'Go', reply_text: 'Go ahead', intent: 'confirm', action_mode: 'send', run_verify_probe: false }]
+      }
+    };
+    AceLab.state.handoffConsumedOverride = null;
+    AceLab.renderHandoffCard();
+    sessionsById['s-1'].attention_state = 'running';
+    sessionsById['s-1'].turn_count = 5;
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/handoff-reply' && method === 'POST') {
+        return makeResp(200, {
+          card_id: 'card-p11-eq', status: 'answered', reply_text: 'Go ahead',
+          probe_ran: false, dispatched: true, delivery: 'send', turn_seq: 5
+        });
+      }
+      return undefined;
+    };
+    await AceLab.submitHandoffReply({ card_id: 'card-p11-eq', reply_id: 'go' });
+    await flush(10);
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-1'], undefined, 'P1-1 handoff: stoppedTurnSeqs[s-1] cleared when nextTurnSeq (5) >= stoppedTurnSeqs (5)');
+    assert.strictEqual(AceLab.state.stoppedTurnEpoch['s-1'], undefined, 'P1-1 handoff: stoppedTurnEpoch[s-1] cleared alongside stoppedTurnSeqs');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 5,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'handoff-turn-5-ok' })
+    }), true, 'P1-1 handoff: Turn 5 stream_delta accepted after handoff reply');
+    delete AceLab.state.liveTurns['s-1'];
+    fetchHook = null;
+
+    // P1-1b: do-rewind (mode: "both") clamps/clears stoppedTurnSeqs[sid] so rewound turns stream cleanly
+    sessionsById['s-1'].attention_state = 'idle';
+    sessionsById['s-1'].turn_count = 5;
+    await AceLab.selectSession('s-1');
+    await flush(6);
+    AceLab.state.stoppedTurnSeqs['s-1'] = 5;
+    AceLab.state.stoppedTurnEpoch['s-1'] = 42;
+    sessionsById['s-1'].turn_count = 2;
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/rewind' && method === 'POST') {
+        const parsed = JSON.parse(opts.body || '{}');
+        return makeResp(200, {
+          successor_session_id: 's-1',
+          mode: parsed.mode,
+          turn_seq: parsed.turn_seq,
+          user_prompt_raw: 'Rewound turn ' + parsed.turn_seq + ' prompt'
+        });
+      }
+      return undefined;
+    };
+
+    clickAction({ action: 'do-rewind', turn: '3', mode: 'both' });
+    await flush(16);
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-1'], 2, 'P1-1b: do-rewind(turn=3, mode=both) clamps stoppedTurnSeqs[s-1] to turn - 1 (2)');
+    assert.strictEqual(getEl('chat-in').value, 'Rewound turn 3 prompt', 'P1-1b: composer prefilled with rewound user prompt');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 2,
+      payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 9 })
+    }), false, 'P1-1b: clamped turn 2 remains blocked before rewound turn 3 starts');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 3,
+      payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+    }), true, 'P1-1b: rewound turn 3 turn_start accepted cleanly');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 3,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'rewound-turn-3-streams' })
+    }), true, 'P1-1b: rewound turn 3 text_delta accepted cleanly');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'].text, 'rewound-turn-3-streams', 'P1-1b: rewound turn 3 streamed text matches');
+    delete AceLab.state.liveTurns['s-1'];
+
+    // Rewind to turn 1 clears stoppedTurnSeqs[s-1] completely
+    AceLab.state.stoppedTurnSeqs['s-1'] = 3;
+    AceLab.state.stoppedTurnEpoch['s-1'] = 43;
+    sessionsById['s-1'].turn_count = 0;
+    clickAction({ action: 'do-rewind', turn: '1', mode: 'both' });
+    await flush(16);
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-1'], undefined, 'P1-1b: do-rewind(turn=1, mode=both) deletes stoppedTurnSeqs[s-1]');
+    assert.strictEqual(AceLab.state.stoppedTurnEpoch['s-1'], undefined, 'P1-1b: do-rewind(turn=1, mode=both) deletes stoppedTurnEpoch[s-1]');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 1,
+      payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+    }), true, 'P1-1b: rewound turn 1 turn_start accepted cleanly');
+    assert.strictEqual(AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 1,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'rewound-turn-1-streams' })
+    }), true, 'P1-1b: rewound turn 1 text_delta accepted cleanly');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'].text, 'rewound-turn-1-streams', 'P1-1b: rewound turn 1 streamed text matches');
+    delete AceLab.state.liveTurns['s-1'];
+    getEl('chat-in').value = '';
+    fetchHook = null;
+
+    // P1-1c (follow-up stop path): POST /messages already reached server and resolves 202 after Stop
+    sessionsById['s-1'].attention_state = 'idle';
+    sessionsById['s-1'].turn_count = 2;
+    await AceLab.selectSession('s-1');
+    await flush(6);
+    delete AceLab.state.stoppedTurnSeqs['s-1'];
+    delete AceLab.state.liveTurns['s-1'];
+    AceLab.state.optimisticMessages = [];
+
+    const p11cPostDef = makeDeferred();
+    let p11cStopCalls = 0;
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') {
+        // Intentionally ignore opts.signal to simulate server having already accepted POST before abort landed.
+        return p11cPostDef.promise;
+      }
+      if (url === '/api/v1/sessions/s-1/stop' && method === 'POST') {
+        p11cStopCalls++;
+        return makeResp(200, { stopped: true });
+      }
+      return undefined;
+    };
+
+    getEl('chat-in').value = 'Server already accepted before stop';
+    AceLab.sendComposerMessage('send');
+    await AceLab.stopSession('s-1');
+    await flush(8);
+    assert.strictEqual(p11cStopCalls, 1, 'P1-1c(follow-up): initial stopSession fires 1st POST /stop');
+
+    p11cPostDef.resolve(makeResp(202, { delivery: 'send', status: 'accepted', turn_seq: 3, event_seq: 701 }));
+    await flush(14);
+    assert.strictEqual(p11cStopCalls, 2, 'P1-1c(follow-up): late 202 response after Stop issues follow-up POST /stop');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'P1-1c(follow-up): liveTurn cleared after follow-up stop');
+    assert.strictEqual(AceLab.state.optimisticMessages.length, 0, 'P1-1c(follow-up): optimistic message cleaned up');
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-1'], 3, 'P1-1c(follow-up): stoppedTurnSeqs records server-confirmed turn 3');
+    assert.strictEqual(AceLab.state.stoppingSessions.has('s-1'), false, 'P1-1c(follow-up): stoppingSessions released after follow-up stop');
+    assert.strictEqual(AceLab.state.currentSession.attention_state, 'idle', 'P1-1c(follow-up): session attention_state stays idle');
+    delete AceLab.state.stoppedTurnSeqs['s-1'];
+    fetchHook = null;
+  }
+
+  // Carbon Audit P1-2:
+  //   hydrateActiveTurn(sid, snap) and runSyncCurrentSessionOnce ignore stale pre-stop
+  //   active_turn / running responses when stoppingSessions.has(sid) or snap.turn_seq <= stoppedTurnSeqs[sid].
+  {
+    sessionsById['s-1'].attention_state = 'idle';
+    sessionsById['s-1'].turn_count = 6;
+    await AceLab.selectSession('s-1');
+    await flush(6);
+    delete AceLab.state.liveTurns['s-1'];
+    delete AceLab.state.stoppedTurnSeqs['s-1'];
+
+    // 1. hydrateActiveTurn ignored while stoppingSessions.has(sid)
+    AceLab.state.stoppingSessions.add('s-1');
+    AceLab.hydrateActiveTurn('s-1', {
+      turn_seq: 7, update_seq: 5, phase: 'streaming', text: 'stale while stopping'
+    });
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'P1-2: hydrateActiveTurn ignores snap while stoppingSessions.has(sid)');
+    AceLab.state.stoppingSessions.delete('s-1');
+
+    // 2. hydrateActiveTurn ignores snap.turn_seq <= stoppedTurnSeqs[sid] and removes existing stale liveTurn
+    AceLab.state.stoppedTurnSeqs['s-1'] = 6;
+    AceLab.state.liveTurns['s-1'] = AceLab.createLiveTurnState('s-1', 6, Date.now(), 2, { hydratedBase: true });
+    AceLab.patchLiveTurnNode();
+    AceLab.hydrateActiveTurn('s-1', {
+      turn_seq: 6, update_seq: 12, phase: 'streaming', text: 'stale equal turn_seq'
+    });
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'P1-2: hydrateActiveTurn ignores & clears stale snap.turn_seq === stoppedTurnSeqs[sid]');
+    assert.strictEqual(getEl('live-turn-node').hidden, true, 'P1-2: #live-turn-node hidden after stale equal turn_seq');
+
+    AceLab.hydrateActiveTurn('s-1', {
+      turn_seq: 5, update_seq: 12, phase: 'streaming', text: 'stale older turn_seq'
+    });
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'P1-2: hydrateActiveTurn ignores snap.turn_seq < stoppedTurnSeqs[sid]');
+
+    // 3. runSyncCurrentSessionOnce ignores stale running + active_turn while stoppingSessions.has(sid)
+    AceLab.state.stoppingSessions.add('s-1');
+    fetchHook = (url, opts, method) => {
+      if (url.startsWith('/api/v1/sessions/s-1?') && method === 'GET') {
+        return makeResp(200, {
+          session: { ...cloneObj(sessionsById['s-1']), attention_state: 'running', turn_count: 8 },
+          events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null,
+          active_turn: { turn_seq: 8, update_seq: 10, phase: 'streaming', text: 'stale pre-stop during stopping' }
+        });
+      }
+      return undefined;
+    };
+    await AceLab.syncCurrentSessionState('s-1', 'state_delta');
+    await flush(6);
+    assert.strictEqual(AceLab.state.currentSession.attention_state, 'idle', 'P1-2: runSyncCurrentSessionOnce coerces stale running to idle while stoppingSessions.has(sid)');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'P1-2: runSyncCurrentSessionOnce does NOT resurrect liveTurn while stoppingSessions.has(sid)');
+    AceLab.state.stoppingSessions.delete('s-1');
+
+    // 4. runSyncCurrentSessionOnce ignores stale running + active_turn when turn_count/turn_seq <= stoppedTurnSeqs[sid]
+    AceLab.state.stoppedTurnSeqs['s-1'] = 8;
+    await AceLab.syncCurrentSessionState('s-1', 'state_delta');
+    await flush(6);
+    assert.strictEqual(AceLab.state.currentSession.attention_state, 'idle', 'P1-2: runSyncCurrentSessionOnce ignores stale running when turn_count <= stoppedTurnSeqs[sid]');
+    assert.strictEqual(AceLab.state.liveTurns['s-1'], undefined, 'P1-2: runSyncCurrentSessionOnce ignores stale active_turn when snap.turn_seq <= stoppedTurnSeqs[sid]');
+    assert.strictEqual(getEl('live-turn-node').hidden, true, 'P1-2: #live-turn-node stays hidden on stale pre-stop sync');
+    assert(getEl('state-action-btns').innerHTML.includes('data-delivery="send"'), 'P1-2: composer stays idle (Send) on stale pre-stop sync');
+
+    // 5. Legitimate newer turn (turn_seq: 9 > stoppedTurnSeqs: 8) hydrates cleanly and clears stoppedTurnSeqs
+    AceLab.hydrateActiveTurn('s-1', {
+      turn_seq: 9, update_seq: 1, phase: 'streaming', text: 'fresh turn 9'
+    });
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-1'], undefined, 'P1-2: newer snap.turn_seq > stoppedTurnSeqs clears stoppedTurnSeqs[sid]');
+    assert(AceLab.state.liveTurns['s-1'] && AceLab.state.liveTurns['s-1'].turnSeq === 9 && AceLab.state.liveTurns['s-1'].text === 'fresh turn 9', 'P1-2: newer turn 9 hydrated cleanly');
+    delete AceLab.state.liveTurns['s-1'];
+    fetchHook = null;
+  }
+
+  // Carbon Audit P1-3:
+  //   selectSession synchronously clears/re-renders DOM (#queued-strip, #timeline-host) before await apiFetch,
+  //   and cancel-queued carries data-sid rejecting mismatched sessions.
+  {
+    sessionsById['s-1'].attention_state = 'idle';
+    sessionDetailsById['s-1'] = {
+      events: [{ seq: 801, session_id: 's-1', turn_seq: 1, kind: 'user_message', summary_text: 'Old s-1 timeline message' }],
+      checkpoints: [],
+      prompt_queue: [{ id: 'q-s1-stale', content: 'Old s-1 queued prompt' }],
+      handoff_card: null,
+      active_turn: null
+    };
+    await AceLab.selectSession('s-1');
+    await flush(8);
+    assert.strictEqual(getEl('queued-strip').hidden, false, 'P1-3 precondition: s-1 #queued-strip visible');
+    assert(getEl('queued-strip').innerHTML.includes('Old s-1 queued prompt'), 'P1-3 precondition: s-1 queued item rendered');
+    assert(getEl('queued-strip').innerHTML.includes('data-action="cancel-queued" data-sid="s-1" data-qid="q-s1-stale"'), 'P1-3: cancel-queued button carries data-sid="s-1"');
+    assert(getEl('timeline-host').innerHTML.includes('Old s-1 timeline message'), 'P1-3 precondition: s-1 timeline rendered');
+
+    const sel2SyncDef = makeDeferred();
+    let p13DeleteCalls = [];
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions/s-2?after_seq=0' && method === 'GET') return sel2SyncDef.promise;
+      if (url.includes('/queue/') && method === 'DELETE') {
+        p13DeleteCalls.push(url);
+        return makeResp(200, { deleted: true });
+      }
+      return undefined;
+    };
+
+    const sel2Promise = AceLab.selectSession('s-2');
+    // Assert SYNCHRONOUSLY before GET /api/v1/sessions/s-2 resolves:
+    assert.strictEqual(AceLab.state.currentSessionId, 's-2', 'P1-3: currentSessionId switched synchronously');
+    assert.strictEqual(getEl('queued-strip').hidden, true, 'P1-3: #queued-strip hidden synchronously before await apiFetch');
+    assert.strictEqual(getEl('queued-strip').innerHTML, '', 'P1-3: #queued-strip DOM cleared synchronously before await apiFetch');
+    assert(!getEl('timeline-host').innerHTML.includes('Old s-1 timeline message'), 'P1-3: #timeline-host DOM cleared synchronously before await apiFetch');
+
+    sel2SyncDef.resolve(makeResp(200, {
+      session: cloneObj(sessionsById['s-2']),
+      events: [{ seq: 810, session_id: 's-2', turn_seq: 1, kind: 'user_message', summary_text: 'Fresh s-2 timeline message' }],
+      has_more: false, oldest_seq: 810, checkpoints: [],
+      prompt_queue: [{ id: 'q-s2-real', content: 'S2 real queued prompt' }],
+      handoff_card: null, active_turn: null
+    }));
+    await sel2Promise;
+    await flush(8);
+    assert(getEl('queued-strip').innerHTML.includes('data-action="cancel-queued" data-sid="s-2" data-qid="q-s2-real"'), 'P1-3: s-2 cancel-queued button carries data-sid="s-2"');
+
+    // Mismatched data-sid="s-1" click while on s-2 MUST be rejected (0 DELETE calls, s-2 queue intact)
+    clickAction({ action: 'cancel-queued', sid: 's-1', qid: 'q-s2-real', idx: '0' });
+    await flush(6);
+    assert.strictEqual(p13DeleteCalls.length, 0, 'P1-3: mismatched data-sid fires 0 DELETE requests');
+    assert.strictEqual(AceLab.state.promptQueue.length, 1, 'P1-3: mismatched data-sid leaves s-2 promptQueue untouched');
+    assert.strictEqual(AceLab.state.promptQueue[0].id, 'q-s2-real', 'P1-3: s-2 queued item preserved');
+
+    // Matching data-sid="s-2" click succeeds cleanly
+    clickAction({ action: 'cancel-queued', sid: 's-2', qid: 'q-s2-real', idx: '0' });
+    await flush(8);
+    assert.strictEqual(p13DeleteCalls.length, 1, 'P1-3: matching data-sid fires exactly 1 DELETE request');
+    assert.strictEqual(p13DeleteCalls[0], '/api/v1/sessions/s-2/queue/q-s2-real', 'P1-3: DELETE targets s-2 queue item');
+    assert.strictEqual(AceLab.state.promptQueue.length, 0, 'P1-3: matching data-sid removes s-2 queued item');
+    sessionDetailsById['s-1'] = { events: [], checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null };
+    fetchHook = null;
+  }
+
+  // Carbon Audit P2-3 (menus.js):
+  //   openPhoneComposePopover disables effort pills and shows "Queue for next turn" while a lazy draft is being created.
+  {
+    AceLab.startLazyDraft('proj-a', true);
+    AceLab.closePopover(false);
+
+    // While draft is idle (not creating): effort pills enabled, no Queue row
+    AceLab.openPhoneComposePopover(getEl('phone-compose-menu-btn'));
+    const idlePopHTML = getEl('popover-host').innerHTML;
+    assert(idlePopHTML.includes('data-action="select-effort" data-effort="high">'), 'P2-3: idle draft effort pill enabled');
+    assert(!idlePopHTML.includes('data-action="compose-queue"'), 'P2-3: idle draft hides Queue for next turn');
+    AceLab.closePopover(false);
+
+    // While POST /api/v1/sessions is in-flight (isDraftCreating === true): effort pills disabled & Queue row visible
+    const p23DraftDef = makeDeferred();
+    fetchHook = (url, opts, method) => {
+      if (url === '/api/v1/sessions' && method === 'POST') return p23DraftDef.promise;
+      return undefined;
+    };
+    getEl('chat-in').value = 'Phone draft in flight';
+    pressChatEnter();
+    assert.strictEqual(AceLab.isDraftCreating(AceLab.state.draft), true, 'P2-3: draft is creating');
+
+    AceLab.openPhoneComposePopover(getEl('phone-compose-menu-btn'));
+    const busyPopHTML = getEl('popover-host').innerHTML;
+    assert(busyPopHTML.includes('data-action="select-effort" data-effort="high" disabled>'), 'P2-3: effort pills disabled while lazy draft is being created');
+    assert(busyPopHTML.includes('data-action="compose-queue"') && busyPopHTML.includes('Queue for next turn'), 'P2-3: Queue for next turn shown while lazy draft is being created');
+    AceLab.closePopover(false);
+
+    const createdP23 = { ...sessionsById['s-1'], id: 's-draft-p23', title: 'Phone draft in flight', attention_state: 'running', turn_count: 1 };
+    sessionsById['s-draft-p23'] = createdP23;
+    sessionDetailsById['s-draft-p23'] = { events: [], checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null };
+    p23DraftDef.resolve(makeResp(201, createdP23));
+    await flush(16);
+    delete sessionsById['s-draft-p23'];
+    delete sessionDetailsById['s-draft-p23'];
     fetchHook = null;
   }
 
