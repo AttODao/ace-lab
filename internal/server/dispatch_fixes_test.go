@@ -26,6 +26,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/gate"
+	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/ship"
@@ -2941,6 +2942,1513 @@ func TestB9QueueIDPayloadQueueUpdatedBroadcastAndLargeAssistantProse(t *testing.
 		}
 		if inlineParsed.FullText != largeProse {
 			t.Fatalf("payload_json.full_text len=%d, want exact %d bytes with tail marker preserved", len(inlineParsed.FullText), len(largeProse))
+		}
+	})
+}
+
+// ---------------------------------------------------------------------------
+// Carbon audit backend P0 & P1 remediation regression tests (P0-1 .. P1-4)
+// ---------------------------------------------------------------------------
+
+func seedCarbonHandoffCard(t *testing.T, store *db.Store, sessionID, cardID, status string, nowUnix int64) {
+	t.Helper()
+	card := mcp.HandoffCardPayload{
+		CardID: cardID,
+		Title:  "Carbon regression card",
+		Reason: "Verify handoff reply state guards",
+		QuickReplies: []mcp.QuickReply{
+			{ID: "ok", Label: "Approve", ReplyText: "Approved by operator", Intent: "confirm", ActionMode: "send"},
+			{ID: "defer", Label: "Defer", ReplyText: "Deferred by operator", Intent: "defer", ActionMode: "send"},
+		},
+	}
+	raw, err := json.Marshal(card)
+	if err != nil {
+		t.Fatalf("marshal handoff card %s: %v", cardID, err)
+	}
+	if _, err := store.Writer().ExecContext(context.Background(),
+		`INSERT INTO handoff_cards(id, session_id, status, card_json, created_at) VALUES (?, ?, ?, ?, ?);`,
+		cardID, sessionID, status, string(raw), nowUnix,
+	); err != nil {
+		t.Fatalf("insert handoff card %s: %v", cardID, err)
+	}
+}
+
+// Carbon P0-1: Stop / Stop All / Delete on waiting_exec session with queued prompt
+// cancels the detached LocalExecutor job WITHOUT firing onWaitingExecCleared,
+// preserves prompt_queue on Stop/Stop All, clears acp_session_ref & execution_lease_id,
+// transitions attention_state='idle', emits the expected state_delta, and spawns 0 rogue turns.
+func TestCarbonP01WaitingExecStopStopAllAndDeletePreserveQueue(t *testing.T) {
+	setupDetachedWaitingExec := func(t *testing.T, title, acpRef, prefixSHA, queuedPrompt string) (
+		*dispatchHarness, sessionView, <-chan gate.ExecOutcome,
+	) {
+		t.Helper()
+		fakeClock := config.NewFakeClock(time.Unix(1_700_000_100, 0))
+		syncArmedCh := make(chan string, 1)
+		detachedCh := make(chan string, 1)
+		completedCh := make(chan gate.ExecOutcome, 1)
+		var localExec *gate.LocalExecutor
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			clock: fakeClock,
+			backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+				localExec = gate.NewLocalExecutor(
+					config.ExecutionConfig{
+						LightConcurrency: 2, HeavyConcurrency: 1,
+						QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+					},
+					gate.WithLocalClock(fakeClock),
+					gate.WithLocalStore(store),
+					gate.WithLocalEventBus(bus),
+					gate.WithLocalHooks(gate.ExecutorHooks{
+						OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+						OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+						OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+					}),
+				)
+				return &gate.ExecutionRouter{Local: localExec}
+			},
+		})
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if serr := localExec.Shutdown(shutCtx); serr != nil {
+				t.Errorf("localExec.Shutdown: %v", serr)
+			}
+		})
+
+		sess := h.createSession(title, "act", false)
+		if _, err := h.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'running', acp_session_ref = ?, frozen_prefix_sha256 = ? WHERE id = ?;`,
+			acpRef, prefixSHA, sess.ID,
+		); err != nil {
+			t.Fatalf("seed running session refs: %v", err)
+		}
+
+		fifoPath := filepath.Join(h.baseDir, "p01-gate.fifo")
+		if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+			t.Fatalf("mkfifo: %v", err)
+		}
+		type submitRes struct {
+			out gate.ExecOutcome
+			err error
+		}
+		submitCh := make(chan submitRes, 1)
+		go func() {
+			out, serr := localExec.SubmitOrRun(context.Background(), gate.ExecRequest{
+				SessionID: sess.ID, WorktreePath: h.repoDir, LockClass: "light",
+				Cmd: "cat " + fifoPath, Argv: []string{"cat", fifoPath},
+			})
+			submitCh <- submitRes{out: out, err: serr}
+		}()
+		select {
+		case <-syncArmedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for LocalExecutor sync timer arm")
+		}
+		fakeClock.Advance(6 * time.Second)
+		select {
+		case <-detachedCh:
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for LocalExecutor detach")
+		}
+		select {
+		case sr := <-submitCh:
+			if sr.err != nil || sr.out.Status != gate.ExecStatusDetachedRunning {
+				t.Fatalf("SubmitOrRun = (%+v, %v), want detached_running", sr.out, sr.err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("SubmitOrRun did not return on detach")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+			t.Fatalf("attention_state after detach = %q, want waiting_exec", state)
+		}
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": queuedPrompt, "delivery": "queue",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("queue Q1 during waiting_exec status=%d body=%s", st, string(raw))
+		}
+		if got := h.drv.promptCount(); got != 0 {
+			t.Fatalf("driver ran %d prompts during waiting_exec, want 0", got)
+		}
+		return h, sess, completedCh
+	}
+
+	assertClearedAndNoBgEvent := func(t *testing.T, h *dispatchHarness, sid string) {
+		t.Helper()
+		var n int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+			sid,
+		).Scan(&n); err != nil {
+			t.Fatalf("count background completed events: %v", err)
+		}
+		if n != 0 {
+			t.Fatalf("found %d 'Background execution completed.' events (onWaitingExecCleared must not fire)", n)
+		}
+	}
+
+	t.Run("StopOnWaitingExecCancelsJobPreservesQueueAndClearsRefs", func(t *testing.T) {
+		h, sess, completedCh := setupDetachedWaitingExec(
+			t, "Carbon P0-1 stop waiting_exec", "acp-p01-stop", "sha-p01-stop", "Q1_PRESERVED_ON_STOP",
+		)
+		sub := h.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/stop", map[string]any{})
+		if st != http.StatusOK {
+			t.Fatalf("POST /stop status=%d body=%s", st, string(raw))
+		}
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusCanceled {
+				t.Fatalf("detached job status after /stop = %q (err=%v), want canceled", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job did not exit after POST /stop")
+		}
+		h.srv.bgWG.Wait()
+
+		waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.Kind == "state_delta" && ev.Summary == "Session stopped by user; prompt_queue preserved."
+		})
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("attention_state after /stop = %q, want idle", state)
+		}
+		var leaseID, acpRef, prefixSHA sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID, &acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query cleared refs: %v", err)
+		}
+		if leaseID.Valid || acpRef.Valid || prefixSHA.Valid {
+			t.Fatalf("expected NULL lease/acpRef/prefixSHA, got lease=%v acpRef=%v prefixSHA=%v", leaseID, acpRef, prefixSHA)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 1 || q[0] != "Q1_PRESERVED_ON_STOP" {
+			t.Fatalf("prompt_queue after /stop = %v, want [Q1_PRESERVED_ON_STOP]", q)
+		}
+		if got := h.drv.promptCount(); got != 0 {
+			t.Fatalf("driver prompt count after /stop = %d, want 0", got)
+		}
+		assertClearedAndNoBgEvent(t, h, sess.ID)
+	})
+
+	t.Run("StopAllOnWaitingExecCancelsJobPreservesQueueAndClearsRefs", func(t *testing.T) {
+		h, sess, completedCh := setupDetachedWaitingExec(
+			t, "Carbon P0-1 stop-all waiting_exec", "acp-p01-stopall", "sha-p01-stopall", "Q1_PRESERVED_ON_STOP_ALL",
+		)
+		sub := h.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"arm": true})
+		if st != http.StatusAccepted {
+			t.Fatalf("stop-all arm status=%d body=%s", st, string(raw))
+		}
+		var armResp struct {
+			ConfirmToken  string `json:"confirm_token"`
+			ActiveWorkers int    `json:"active_workers"`
+		}
+		if err := json.Unmarshal(raw, &armResp); err != nil {
+			t.Fatalf("decode armResp: %v", err)
+		}
+		if armResp.ConfirmToken == "" || armResp.ActiveWorkers != 1 {
+			t.Fatalf("armResp = %+v, want token and active_workers=1", armResp)
+		}
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"confirm_token": armResp.ConfirmToken})
+		if st != http.StatusOK {
+			t.Fatalf("stop-all confirm status=%d body=%s", st, string(raw))
+		}
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusCanceled {
+				t.Fatalf("detached job status after stop-all = %q (err=%v), want canceled", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job did not exit after stop-all")
+		}
+		h.srv.bgWG.Wait()
+
+		waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.Kind == "state_delta" && ev.Summary == "Session stopped by Stop All; prompt_queue preserved."
+		})
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("attention_state after stop-all = %q, want idle", state)
+		}
+		var leaseID, acpRef, prefixSHA sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&leaseID, &acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query cleared refs: %v", err)
+		}
+		if leaseID.Valid || acpRef.Valid || prefixSHA.Valid {
+			t.Fatalf("expected NULL lease/acpRef/prefixSHA, got lease=%v acpRef=%v prefixSHA=%v", leaseID, acpRef, prefixSHA)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 1 || q[0] != "Q1_PRESERVED_ON_STOP_ALL" {
+			t.Fatalf("prompt_queue after stop-all = %v, want [Q1_PRESERVED_ON_STOP_ALL]", q)
+		}
+		if got := h.drv.promptCount(); got != 0 {
+			t.Fatalf("driver prompt count after stop-all = %d, want 0", got)
+		}
+		assertClearedAndNoBgEvent(t, h, sess.ID)
+	})
+
+	t.Run("DeleteOnWaitingExecCancelsJobWithoutSpawningRogueTurn", func(t *testing.T) {
+		h, sess, completedCh := setupDetachedWaitingExec(
+			t, "Carbon P0-1 delete waiting_exec", "acp-p01-delete", "sha-p01-delete", "Q1_ON_DELETE",
+		)
+		st, raw := h.doJSON(http.MethodDelete, "/api/v1/sessions/"+sess.ID, nil)
+		if st != http.StatusOK {
+			t.Fatalf("DELETE session status=%d body=%s", st, string(raw))
+		}
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusCanceled {
+				t.Fatalf("detached job status after DELETE = %q (err=%v), want canceled", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job did not exit after DELETE")
+		}
+		h.srv.bgWG.Wait()
+
+		if got := h.drv.promptCount(); got != 0 {
+			t.Fatalf("driver prompt count after DELETE = %d, want 0", got)
+		}
+		var sessCount int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&sessCount); err != nil {
+			t.Fatalf("count deleted session: %v", err)
+		}
+		if sessCount != 0 {
+			t.Fatalf("deleted session still exists: count=%d", sessCount)
+		}
+		assertClearedAndNoBgEvent(t, h, sess.ID)
+	})
+}
+
+// Carbon P0-2: Detached LocalExecutor job completing while the originating acp.RunTurn
+// is STILL in-flight (activeDispatches[sid] != nil) atomically restores attention_state='running'
+// (never 'idle'), does NOT cancel Turn 1, and lets Turn 1 finish normally before Q1 runs as Turn 2.
+func TestCarbonP02DetachedExecCompletionDuringInFlightTurnRestoresRunning(t *testing.T) {
+	fakeClock := config.NewFakeClock(time.Unix(1_700_000_200, 0))
+	syncArmedCh := make(chan string, 1)
+	detachedCh := make(chan string, 1)
+	completedCh := make(chan gate.ExecOutcome, 1)
+	turn1Entered := make(chan struct{})
+	turn1Release := make(chan struct{})
+	turn2PromptCh := make(chan string, 1)
+	var turn1Canceled atomic.Bool
+
+	drv := &flexStubDriver{
+		onPrompt: func(ctx context.Context, _ string, blocks []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+			switch callNum {
+			case 1:
+				close(turn1Entered)
+				select {
+				case <-turn1Release:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-1-completed-intact"}, nil
+				case <-ctx.Done():
+					turn1Canceled.Store(true)
+					return acp.SessionPromptResult{}, ctx.Err()
+				}
+			case 2:
+				turn2PromptCh <- blocks[0].Text
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-2-from-q1"}, nil
+			default:
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "unexpected"}, nil
+			}
+		},
+	}
+
+	var localExec *gate.LocalExecutor
+	h := newDispatchHarness(t, dispatchHarnessOpts{
+		driver: drv,
+		clock:  fakeClock,
+		backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+			localExec = gate.NewLocalExecutor(
+				config.ExecutionConfig{
+					LightConcurrency: 2, HeavyConcurrency: 1,
+					QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+				},
+				gate.WithLocalClock(fakeClock),
+				gate.WithLocalStore(store),
+				gate.WithLocalEventBus(bus),
+				gate.WithLocalHooks(gate.ExecutorHooks{
+					OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+					OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+					OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+				}),
+			)
+			return &gate.ExecutionRouter{Local: localExec}
+		},
+	})
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := localExec.Shutdown(shutCtx); serr != nil {
+			t.Errorf("localExec.Shutdown: %v", serr)
+		}
+	})
+
+	sess := h.createSession("Carbon P0-2 in-flight turn waiting_exec", "act", false)
+	st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"content": "Turn 1 originating prompt", "delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("send Turn 1 status=%d body=%s", st, string(raw))
+	}
+	select {
+	case <-turn1Entered:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Turn 1 never entered driver.Prompt")
+	}
+	if !h.srv.hasActiveDispatch(sess.ID) {
+		t.Fatal("expected activeDispatches[sid] != nil while Turn 1 is in-flight")
+	}
+
+	fifoPath := filepath.Join(h.baseDir, "p02-gate.fifo")
+	if err := syscall.Mkfifo(fifoPath, 0o600); err != nil {
+		t.Fatalf("mkfifo: %v", err)
+	}
+	type submitRes struct {
+		out gate.ExecOutcome
+		err error
+	}
+	submitCh := make(chan submitRes, 1)
+	go func() {
+		out, serr := localExec.SubmitOrRun(context.Background(), gate.ExecRequest{
+			SessionID: sess.ID, WorktreePath: h.repoDir, LockClass: "light",
+			Cmd: "cat " + fifoPath, Argv: []string{"cat", fifoPath},
+		})
+		submitCh <- submitRes{out: out, err: serr}
+	}()
+	select {
+	case <-syncArmedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for sync timer arm")
+	}
+	fakeClock.Advance(6 * time.Second)
+	select {
+	case <-detachedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for job detach")
+	}
+	select {
+	case sr := <-submitCh:
+		if sr.err != nil || sr.out.Status != gate.ExecStatusDetachedRunning {
+			t.Fatalf("SubmitOrRun = (%+v, %v), want detached_running", sr.out, sr.err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("SubmitOrRun did not return on detach")
+	}
+	if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+		t.Fatalf("attention_state after detach = %q, want waiting_exec", state)
+	}
+
+	st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"content": "Q1_QUEUED_DURING_INFLIGHT_TURN", "delivery": "queue",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("queue Q1 status=%d body=%s", st, string(raw))
+	}
+
+	// Complete the detached LocalExecutor job while Turn 1 is STILL in-flight.
+	wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatalf("open fifo writer: %v", err)
+	}
+	if cerr := wf.Close(); cerr != nil {
+		t.Fatalf("close fifo writer: %v", cerr)
+	}
+	select {
+	case out := <-completedCh:
+		if out.Status != gate.ExecStatusPassed {
+			t.Fatalf("detached job status = %q (err=%v), want passed", out.Status, out.Err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("detached job never completed")
+	}
+
+	if state := h.queryAttentionState(sess.ID); state != "running" {
+		t.Fatalf("attention_state after detached job completed during active Turn 1 = %q, want running", state)
+	}
+	var leaseID sql.NullString
+	if err := h.store.Reader().QueryRowContext(context.Background(),
+		`SELECT execution_lease_id FROM sessions WHERE id = ?;`, sess.ID,
+	).Scan(&leaseID); err != nil {
+		t.Fatalf("query execution_lease_id: %v", err)
+	}
+	if leaseID.Valid {
+		t.Fatalf("execution_lease_id = %q, want NULL", leaseID.String)
+	}
+	if turn1Canceled.Load() {
+		t.Fatal("Turn 1 was unexpectedly canceled when detached job completed")
+	}
+	if got := drv.promptCount(); got != 1 {
+		t.Fatalf("promptCount while Turn 1 still active = %d, want 1", got)
+	}
+	if q := h.queryQueueContents(sess.ID); len(q) != 1 || q[0] != "Q1_QUEUED_DURING_INFLIGHT_TURN" {
+		t.Fatalf("prompt_queue while Turn 1 still active = %v, want [Q1_QUEUED_DURING_INFLIGHT_TURN]", q)
+	}
+	var bgDoneEvs int
+	if err := h.store.Reader().QueryRowContext(context.Background(),
+		`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+		sess.ID,
+	).Scan(&bgDoneEvs); err != nil {
+		t.Fatalf("count background completed events: %v", err)
+	}
+	if bgDoneEvs != 0 {
+		t.Fatalf("expected 0 'Background execution completed.' events while Turn 1 active, got %d", bgDoneEvs)
+	}
+
+	// Release Turn 1; it must complete normally first, then dequeue Q1 as Turn 2.
+	close(turn1Release)
+	select {
+	case t2Prompt := <-turn2PromptCh:
+		if !strings.Contains(t2Prompt, "Q1_QUEUED_DURING_INFLIGHT_TURN") {
+			t.Fatalf("Turn 2 prompt missing Q1 content:\n%s", t2Prompt)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Q1 was never executed as Turn 2 after Turn 1 finished")
+	}
+	h.srv.bgWG.Wait()
+
+	if turn1Canceled.Load() {
+		t.Fatal("Turn 1 should not have been canceled")
+	}
+	if got := drv.promptCount(); got != 2 {
+		t.Fatalf("final promptCount = %d, want 2", got)
+	}
+	var t1Reply, t2Reply string
+	if err := h.store.Reader().QueryRowContext(context.Background(),
+		`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 1 AND kind = 'assistant_message';`, sess.ID,
+	).Scan(&t1Reply); err != nil || t1Reply != "turn-1-completed-intact" {
+		t.Fatalf("Turn 1 assistant_message = (%q, %v), want turn-1-completed-intact", t1Reply, err)
+	}
+	if err := h.store.Reader().QueryRowContext(context.Background(),
+		`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 2 AND kind = 'assistant_message';`, sess.ID,
+	).Scan(&t2Reply); err != nil || t2Reply != "turn-2-from-q1" {
+		t.Fatalf("Turn 2 assistant_message = (%q, %v), want turn-2-from-q1", t2Reply, err)
+	}
+	if q := h.queryQueueContents(sess.ID); len(q) != 0 {
+		t.Fatalf("final prompt_queue = %v, want empty", q)
+	}
+	if state := h.queryAttentionState(sess.ID); state != "idle" {
+		t.Fatalf("final attention_state = %q, want idle", state)
+	}
+}
+
+// Carbon P1-1: With CAS blobs enabled, a >20 KiB assistant_message spills to
+// payload_blob_sha256 with bounded summary_text in SQLite, while live EventBus/WS,
+// GET /api/v1/sessions/{id}, loadReplayHistory, and buildTurnRecordsFromEvents all
+// hydrate the full >20 KiB text intact.
+func TestCarbonP11LargeAssistantMessageFullHydrationAcrossAllPaths(t *testing.T) {
+	const tailMarker = "::CARBON_P1_1_OVER_20KIB_TAIL_INTACT::"
+	largeProse := "BEGIN_CARBON_P1_1::" + strings.Repeat("0123456789abcdef", 1400) + tailMarker
+	if len(largeProse) <= 20*1024 {
+		t.Fatalf("fixture len = %d, want > 20 KiB", len(largeProse))
+	}
+
+	wsSubscribed := make(chan struct{}, 1)
+	drv := &flexStubDriver{
+		onPrompt: func(_ context.Context, _ string, _ []acp.PromptContentBlock, _ int) (acp.SessionPromptResult, error) {
+			return acp.SessionPromptResult{StopReason: "end_turn", Text: largeProse}, nil
+		},
+	}
+	h := newDispatchHarness(t, dispatchHarnessOpts{
+		driver: drv,
+		onStreamSubscribed: func() {
+			wsSubscribed <- struct{}{}
+		},
+	})
+	sess := h.createSession("Carbon P1-1 >20KiB hydration", "act", false)
+
+	sub := h.bus.Subscribe(64)
+	defer sub.Close()
+	wsConn := dialStreamWS(t, h.ts.URL, wsSubscribed)
+
+	st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+		"content":  "emit over 20 KiB prose",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("send status=%d body=%s", st, string(raw))
+	}
+
+	// (a) Live EventBus and WebSocket stream receive full >20 KiB text.
+	busEv := waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+		return ev.SessionID == sess.ID && ev.TurnSeq == 1 && ev.Kind == "assistant_message"
+	})
+	if busEv.Summary != largeProse {
+		t.Fatalf("live EventBus assistant_message len=%d, want exact %d bytes", len(busEv.Summary), len(largeProse))
+	}
+	wsFrame := readWSFrameMatching(t, wsConn, 5*time.Second, func(f streamEventFrame) bool {
+		return f.SessionID == sess.ID && f.TurnSeq == 1 && f.Kind == "assistant_message"
+	})
+	if wsFrame.Summary != largeProse {
+		t.Fatalf("live WS assistant_message len=%d, want exact %d bytes", len(wsFrame.Summary), len(largeProse))
+	}
+	h.srv.bgWG.Wait()
+
+	// Verify SQLite row spilled to CAS with bounded summary_text.
+	var dbSummary string
+	var blobSHA sql.NullString
+	if err := h.store.Reader().QueryRowContext(context.Background(),
+		`SELECT summary_text, payload_blob_sha256 FROM events WHERE session_id = ? AND turn_seq = 1 AND kind = 'assistant_message';`,
+		sess.ID,
+	).Scan(&dbSummary, &blobSHA); err != nil {
+		t.Fatalf("query SQLite assistant_message: %v", err)
+	}
+	if len(dbSummary) > db.MaxEventSummaryBytes {
+		t.Fatalf("SQLite summary_text len=%d exceeds MaxEventSummaryBytes (%d)", len(dbSummary), db.MaxEventSummaryBytes)
+	}
+	if dbSummary == largeProse {
+		t.Fatal("expected SQLite summary_text to be bounded/truncated when spilling >20 KiB prose to CAS")
+	}
+	if !blobSHA.Valid || blobSHA.String == "" {
+		t.Fatal("expected non-empty payload_blob_sha256 in SQLite")
+	}
+
+	// Verify publishEventsAfter also hydrates >20 KiB prose from CAS onto EventBus.
+	subRepub := h.bus.Subscribe(64)
+	defer subRepub.Close()
+	h.srv.publishEventsAfter(context.Background(), sess.ID, 0)
+	repubEv := waitBusEvent(t, subRepub, 5*time.Second, func(ev notify.Event) bool {
+		return ev.SessionID == sess.ID && ev.TurnSeq == 1 && ev.Kind == "assistant_message"
+	})
+	if repubEv.Summary != largeProse {
+		t.Fatalf("publishEventsAfter assistant_message len=%d, want exact %d bytes", len(repubEv.Summary), len(largeProse))
+	}
+
+	// (b) REST GET /api/v1/sessions/{id} hydrates full >20 KiB text.
+	st, raw = h.doJSON(http.MethodGet, "/api/v1/sessions/"+sess.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s status=%d body=%s", sess.ID, st, string(raw))
+	}
+	var detail struct {
+		Events []eventView `json:"events"`
+	}
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		t.Fatalf("decode GET session detail: %v", err)
+	}
+	foundREST := false
+	for _, ev := range detail.Events {
+		if ev.TurnSeq == 1 && ev.Kind == "assistant_message" {
+			foundREST = true
+			if ev.SummaryText != largeProse {
+				t.Fatalf("REST GET /sessions/{id} assistant_message len=%d, want exact %d bytes", len(ev.SummaryText), len(largeProse))
+			}
+		}
+	}
+	if !foundREST {
+		t.Fatal("REST GET /sessions/{id} missing assistant_message event")
+	}
+
+	// (c) loadReplayHistory hydrates full >20 KiB text.
+	hist := h.srv.loadReplayHistory(context.Background(), sess.ID, 2)
+	if len(hist) != 1 || hist[0].TurnSeq != 1 || hist[0].Assistant != largeProse {
+		gotLen := 0
+		if len(hist) > 0 {
+			gotLen = len(hist[0].Assistant)
+		}
+		t.Fatalf("loadReplayHistory len=%d assistantLen=%d, want 1 turn with exact %d bytes", len(hist), gotLen, len(largeProse))
+	}
+
+	// (d) buildTurnRecordsFromEvents hydrates full >20 KiB text.
+	turns, err := h.srv.buildTurnRecordsFromEvents(context.Background(), sess.ID, 1, true)
+	if err != nil {
+		t.Fatalf("buildTurnRecordsFromEvents: %v", err)
+	}
+	if len(turns) != 1 || turns[0].TurnSeq != 1 || turns[0].Assistant != largeProse {
+		gotLen := 0
+		if len(turns) > 0 {
+			gotLen = len(turns[0].Assistant)
+		}
+		t.Fatalf("buildTurnRecordsFromEvents len=%d assistantLen=%d, want 1 turn with exact %d bytes", len(turns), gotLen, len(largeProse))
+	}
+}
+
+// Carbon P1-2: POST /rewind on archived returns 409 session_archived;
+// buildTurnRecordsFromEvents excludes Turn 0 "Session created";
+// RewindBoth clears acp_session_ref, publishes session_updated on EventBus/WS,
+// and injects <system-state-delta kind="replay"> ONCE on the next turn without
+// persisting a raw XML timeline state_delta row.
+func TestCarbonP12RewindBothSingleReplayNoTurn0Archived409AndSessionUpdated(t *testing.T) {
+	t.Run("ArchivedSessionRewindReturns409SessionArchived", func(t *testing.T) {
+		h := newDispatchHarness(t, dispatchHarnessOpts{initGitRepo: true})
+		sess := h.createSession("Carbon P1-2 archived rewind", "act", false)
+		projID := "demo-proj"
+
+		preSnap, err := h.cpMgr.CapturePreTurn(context.Background(), ship.PreTurnRequest{
+			SessionID: sess.ID, PrimaryProjectID: &projID, WorktreePath: sess.WorktreePath, TurnSeq: 1,
+		})
+		if err != nil {
+			t.Fatalf("CapturePreTurn: %v", err)
+		}
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 before archive", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if err := os.WriteFile(filepath.Join(sess.WorktreePath, "app.txt"), []byte("v2-archived\n"), 0o600); err != nil {
+			t.Fatalf("write app.txt: %v", err)
+		}
+		if _, err := h.cpMgr.CaptureCheckpoint(context.Background(), ship.CaptureCheckpointRequest{
+			SessionID: sess.ID, PrimaryProjectID: &projID, WorktreePath: sess.WorktreePath,
+			TurnSeq: 1, UserPromptRaw: "Turn 1 before archive", PreSnapshot: &preSnap, VerificationStatus: "passed",
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint: %v", err)
+		}
+		if _, err := h.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'archived' WHERE id = ?;`, sess.ID,
+		); err != nil {
+			t.Fatalf("mark archived: %v", err)
+		}
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{
+			"turn_seq": 1, "mode": "both",
+		})
+		if st != http.StatusConflict {
+			t.Fatalf("POST /rewind on archived status=%d body=%s, want 409", st, string(raw))
+		}
+		var errBody apiErrorEnvelope
+		if err := json.Unmarshal(raw, &errBody); err != nil {
+			t.Fatalf("decode archived rewind err: %v", err)
+		}
+		if errBody.Error.Code != "session_archived" {
+			t.Fatalf("archived rewind error code = %q, want session_archived", errBody.Error.Code)
+		}
+		gotFile, err := os.ReadFile(filepath.Join(sess.WorktreePath, "app.txt"))
+		if err != nil {
+			t.Fatalf("read app.txt: %v", err)
+		}
+		if string(gotFile) != "v2-archived\n" {
+			t.Fatalf("archived rewind mutated app.txt to %q, want v2-archived\\n", string(gotFile))
+		}
+	})
+
+	t.Run("RewindBothSingleReplayNoTurn0AndSessionUpdated", func(t *testing.T) {
+		wsSubscribed := make(chan struct{}, 1)
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			initGitRepo:         true,
+			supportsSessionLoad: true,
+			onStreamSubscribed: func() {
+				wsSubscribed <- struct{}{}
+			},
+		})
+		sess := h.createSession("Carbon P1-2 rewind_both", "act", false)
+		projID := "demo-proj"
+
+		// Insert an explicit Turn 0 user_message "Session created" in addition to the default Turn 0 state_delta.
+		if _, err := h.store.InsertEvent(context.Background(), db.EventRecord{
+			SessionID: sess.ID, TurnSeq: 0, Layer: 1,
+			Kind: "user_message", SummaryText: "Session created", CreatedAt: time.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("insert turn 0 user_message: %v", err)
+		}
+
+		// Turn 1: app.txt v1 -> v2.
+		pre1, err := h.cpMgr.CapturePreTurn(context.Background(), ship.PreTurnRequest{
+			SessionID: sess.ID, PrimaryProjectID: &projID, WorktreePath: sess.WorktreePath, TurnSeq: 1,
+		})
+		if err != nil {
+			t.Fatalf("CapturePreTurn 1: %v", err)
+		}
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "TURN_1_KEEP_MARKER", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+		if err := os.WriteFile(filepath.Join(sess.WorktreePath, "app.txt"), []byte("v2-keep\n"), 0o600); err != nil {
+			t.Fatalf("write app.txt v2: %v", err)
+		}
+		if _, err := h.cpMgr.CaptureCheckpoint(context.Background(), ship.CaptureCheckpointRequest{
+			SessionID: sess.ID, PrimaryProjectID: &projID, WorktreePath: sess.WorktreePath,
+			TurnSeq: 1, UserPromptRaw: "TURN_1_KEEP_MARKER", PreSnapshot: &pre1, VerificationStatus: "passed",
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint 1: %v", err)
+		}
+
+		// Turn 2: app.txt v2 -> v3 (will be rewound).
+		pre2, err := h.cpMgr.CapturePreTurn(context.Background(), ship.PreTurnRequest{
+			SessionID: sess.ID, PrimaryProjectID: &projID, WorktreePath: sess.WorktreePath, TurnSeq: 2,
+		})
+		if err != nil {
+			t.Fatalf("CapturePreTurn 2: %v", err)
+		}
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "TURN_2_DISCARD_MARKER", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 2 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+		if err := os.WriteFile(filepath.Join(sess.WorktreePath, "app.txt"), []byte("v3-discard\n"), 0o600); err != nil {
+			t.Fatalf("write app.txt v3: %v", err)
+		}
+		if _, err := h.cpMgr.CaptureCheckpoint(context.Background(), ship.CaptureCheckpointRequest{
+			SessionID: sess.ID, PrimaryProjectID: &projID, WorktreePath: sess.WorktreePath,
+			TurnSeq: 2, UserPromptRaw: "TURN_2_DISCARD_MARKER", PreSnapshot: &pre2, VerificationStatus: "passed",
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint 2: %v", err)
+		}
+
+		// Verify buildTurnRecordsFromEvents excludes Turn 0 "Session created".
+		builtTurns, err := h.srv.buildTurnRecordsFromEvents(context.Background(), sess.ID, 2, true)
+		if err != nil {
+			t.Fatalf("buildTurnRecordsFromEvents: %v", err)
+		}
+		if len(builtTurns) != 2 || builtTurns[0].TurnSeq != 1 || builtTurns[1].TurnSeq != 2 {
+			t.Fatalf("buildTurnRecordsFromEvents = %+v, want turns [1, 2]", builtTurns)
+		}
+		for _, tr := range builtTurns {
+			if tr.TurnSeq <= 0 || strings.Contains(tr.UserPrompt, "Session created") || strings.Contains(tr.Assistant, "Session created") {
+				t.Fatalf("Turn 0 leaked into buildTurnRecordsFromEvents: %+v", tr)
+			}
+		}
+
+		var acpRef, prefixSHA sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs before rewind: %v", err)
+		}
+		if !acpRef.Valid || acpRef.String == "" {
+			t.Fatalf("expected non-empty acp_session_ref before rewind, got %v", acpRef)
+		}
+
+		sub := h.bus.Subscribe(64)
+		defer sub.Close()
+		wsConn := dialStreamWS(t, h.ts.URL, wsSubscribed)
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{
+			"turn_seq": 2, "mode": "both",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("POST /rewind both status=%d body=%s", st, string(raw))
+		}
+
+		updEv := waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.Kind == "session_updated"
+		})
+		var updPayload struct {
+			Reason  string `json:"reason"`
+			TurnSeq int    `json:"turn_seq"`
+			Upto    int    `json:"upto"`
+		}
+		if err := json.Unmarshal([]byte(updEv.Payload), &updPayload); err != nil {
+			t.Fatalf("decode session_updated payload %q: %v", updEv.Payload, err)
+		}
+		if updPayload.Reason != "rewind_both" || updPayload.TurnSeq != 2 || updPayload.Upto != 1 {
+			t.Fatalf("session_updated payload = %+v, want {rewind_both, 2, 1}", updPayload)
+		}
+		readWSFrameMatching(t, wsConn, 5*time.Second, func(f streamEventFrame) bool {
+			return f.SessionID == sess.ID && f.Kind == "session_updated"
+		})
+
+		var turnCount int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256, turn_count FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA, &turnCount); err != nil {
+			t.Fatalf("query refs after rewind_both: %v", err)
+		}
+		if acpRef.Valid || prefixSHA.Valid || turnCount != 1 {
+			t.Fatalf("after rewind_both got acpRef=%v prefixSHA=%v turnCount=%d, want NULL/NULL/1", acpRef, prefixSHA, turnCount)
+		}
+		gotFile, err := os.ReadFile(filepath.Join(sess.WorktreePath, "app.txt"))
+		if err != nil {
+			t.Fatalf("read restored app.txt: %v", err)
+		}
+		if string(gotFile) != "v2-keep\n" {
+			t.Fatalf("restored app.txt = %q, want v2-keep\\n", string(gotFile))
+		}
+
+		var rawXMLCount int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text LIKE '%<system-state-delta%';`,
+			sess.ID,
+		).Scan(&rawXMLCount); err != nil {
+			t.Fatalf("count raw xml state_delta: %v", err)
+		}
+		if rawXMLCount != 0 {
+			t.Fatalf("found %d raw XML state_delta rows in timeline, want 0", rawXMLCount)
+		}
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "POST_REWIND_NEXT_TURN", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("post-rewind send status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if loads := h.drv.snapshotLoadSessionIDs(); len(loads) != 0 {
+			t.Fatalf("expected 0 LoadSession calls after RewindBoth cleared acp_session_ref; got %v", loads)
+		}
+		prompts := h.drv.snapshotPrompts()
+		if len(prompts) != 3 {
+			t.Fatalf("prompt count = %d, want 3", len(prompts))
+		}
+		nextPrompt := prompts[2].Blocks[0].Text
+		if got := strings.Count(nextPrompt, `<system-state-delta kind="replay">`); got != 1 {
+			t.Fatalf("replay block count in post-rewind prompt = %d, want 1:\n%s", got, nextPrompt)
+		}
+		if !strings.Contains(nextPrompt, "TURN_1_KEEP_MARKER") {
+			t.Fatalf("post-rewind prompt missing kept Turn 1 context:\n%s", nextPrompt)
+		}
+		if strings.Contains(nextPrompt, "TURN_2_DISCARD_MARKER") || strings.Contains(nextPrompt, "Session created") {
+			t.Fatalf("post-rewind prompt leaked discarded Turn 2 or Turn 0:\n%s", nextPrompt)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text LIKE '%<system-state-delta%';`,
+			sess.ID,
+		).Scan(&rawXMLCount); err != nil {
+			t.Fatalf("re-count raw xml state_delta: %v", err)
+		}
+		if rawXMLCount != 0 {
+			t.Fatalf("found %d raw XML state_delta rows after next turn, want 0", rawXMLCount)
+		}
+	})
+}
+
+// Carbon P1-3: handleHandoffReply blocked/archived guards (without consuming pending cards)
+// while preserving already_consumed precedence on blocked sessions; non-probe reply while
+// running enqueues cleanly without a duplicate handoff_reply event on the running turn;
+// quota exhaustion commits attention_state='errored' BEFORE publishing the error event.
+func TestCarbonP13HandoffReplyGuardsBusyQueueAndQuotaOrdering(t *testing.T) {
+	t.Run("BlockedArchivedGuardsAndAlreadyConsumedPrecedence", func(t *testing.T) {
+		h := newDispatchHarness(t, dispatchHarnessOpts{})
+		blockedSess := h.createSession("Carbon P1-3 blocked", "act", false)
+		archivedSess := h.createSession("Carbon P1-3 archived", "act", false)
+		nowUnix := time.Now().Unix()
+
+		seedCarbonHandoffCard(t, h.store, blockedSess.ID, "card-blocked-pending", "pending", nowUnix)
+		seedCarbonHandoffCard(t, h.store, blockedSess.ID, "card-blocked-answered", "answered", nowUnix)
+		seedCarbonHandoffCard(t, h.store, archivedSess.ID, "card-archived-pending", "pending", nowUnix)
+
+		if _, err := h.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'blocked' WHERE id = ?;`, blockedSess.ID,
+		); err != nil {
+			t.Fatalf("set blocked: %v", err)
+		}
+		if _, err := h.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'archived' WHERE id = ?;`, archivedSess.ID,
+		); err != nil {
+			t.Fatalf("set archived: %v", err)
+		}
+
+		queryCardStatus := func(cardID string) string {
+			t.Helper()
+			var st string
+			if err := h.store.Reader().QueryRowContext(context.Background(),
+				`SELECT status FROM handoff_cards WHERE id = ?;`, cardID,
+			).Scan(&st); err != nil {
+				t.Fatalf("query card %s status: %v", cardID, err)
+			}
+			return st
+		}
+
+		// 1. Pending card on 'blocked' -> 409 session_locked, card remains pending.
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+blockedSess.ID+"/handoff-reply", map[string]any{
+			"card_id": "card-blocked-pending", "reply_id": "ok",
+		})
+		if st != http.StatusConflict {
+			t.Fatalf("blocked pending reply status=%d body=%s, want 409", st, string(raw))
+		}
+		var errBody apiErrorEnvelope
+		if err := json.Unmarshal(raw, &errBody); err != nil {
+			t.Fatalf("decode blocked reply err: %v", err)
+		}
+		if errBody.Error.Code != "session_locked" {
+			t.Fatalf("blocked pending reply code = %q, want session_locked", errBody.Error.Code)
+		}
+		if cs := queryCardStatus("card-blocked-pending"); cs != "pending" {
+			t.Fatalf("blocked card status = %q, want pending", cs)
+		}
+
+		// 2. Pending card on 'archived' -> 409 session_archived, card remains pending.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+archivedSess.ID+"/handoff-reply", map[string]any{
+			"card_id": "card-archived-pending", "reply_id": "ok",
+		})
+		if st != http.StatusConflict {
+			t.Fatalf("archived pending reply status=%d body=%s, want 409", st, string(raw))
+		}
+		if err := json.Unmarshal(raw, &errBody); err != nil {
+			t.Fatalf("decode archived reply err: %v", err)
+		}
+		if errBody.Error.Code != "session_archived" {
+			t.Fatalf("archived pending reply code = %q, want session_archived", errBody.Error.Code)
+		}
+		if cs := queryCardStatus("card-archived-pending"); cs != "pending" {
+			t.Fatalf("archived card status = %q, want pending", cs)
+		}
+
+		// 3. Already-consumed card on 'blocked' still returns 409 already_consumed.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+blockedSess.ID+"/handoff-reply", map[string]any{
+			"card_id": "card-blocked-answered", "reply_id": "ok",
+		})
+		if st != http.StatusConflict {
+			t.Fatalf("blocked answered reply status=%d body=%s, want 409", st, string(raw))
+		}
+		if err := json.Unmarshal(raw, &errBody); err != nil {
+			t.Fatalf("decode already_consumed err: %v", err)
+		}
+		if errBody.Error.Code != "already_consumed" {
+			t.Fatalf("blocked answered reply code = %q, want already_consumed", errBody.Error.Code)
+		}
+
+		if got := h.drv.promptCount(); got != 0 {
+			t.Fatalf("driver promptCount = %d, want 0", got)
+		}
+		if state := h.queryAttentionState(blockedSess.ID); state != "blocked" {
+			t.Fatalf("blocked session state mutated to %q", state)
+		}
+		if state := h.queryAttentionState(archivedSess.ID); state != "archived" {
+			t.Fatalf("archived session state mutated to %q", state)
+		}
+	})
+
+	t.Run("NonProbeReplyWhileRunningEnqueuesWithoutDuplicateEvent", func(t *testing.T) {
+		turn1Entered := make(chan struct{})
+		turn1Release := make(chan struct{})
+		drv := &flexStubDriver{
+			onPrompt: func(_ context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				if callNum == 1 {
+					close(turn1Entered)
+					<-turn1Release
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("reply-%d", callNum)}, nil
+			},
+		}
+		h := newDispatchHarness(t, dispatchHarnessOpts{driver: drv})
+		sess := h.createSession("Carbon P1-3 busy handoff reply", "act", false)
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 in-flight", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 1 never entered Prompt")
+		}
+
+		seedCarbonHandoffCard(t, h.store, sess.ID, "card-busy-running", "pending", time.Now().Unix())
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/handoff-reply", map[string]any{
+			"card_id": "card-busy-running", "free_text": "BUSY_HANDOFF_QUEUED_ONCE",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("busy handoff-reply status=%d body=%s", st, string(raw))
+		}
+		var replyResp struct {
+			Status     string `json:"status"`
+			Dispatched bool   `json:"dispatched"`
+			Delivery   string `json:"delivery"`
+			QueueID    string `json:"queue_id"`
+		}
+		if err := json.Unmarshal(raw, &replyResp); err != nil {
+			t.Fatalf("decode busy handoff-reply resp: %v", err)
+		}
+		if replyResp.Status != "answered" || !replyResp.Dispatched || replyResp.Delivery != "queue" || replyResp.QueueID == "" {
+			t.Fatalf("unexpected busy handoff-reply resp: %+v", replyResp)
+		}
+
+		var handoffEvCount int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'handoff_reply';`, sess.ID,
+		).Scan(&handoffEvCount); err != nil {
+			t.Fatalf("count handoff_reply events: %v", err)
+		}
+		if handoffEvCount != 0 {
+			t.Fatalf("handoff_reply event count while running = %d, want 0", handoffEvCount)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 1 || q[0] != "BUSY_HANDOFF_QUEUED_ONCE" {
+			t.Fatalf("prompt_queue = %v, want [BUSY_HANDOFF_QUEUED_ONCE]", q)
+		}
+
+		close(turn1Release)
+		h.srv.bgWG.Wait()
+
+		prompts := drv.snapshotPrompts()
+		if len(prompts) != 2 {
+			t.Fatalf("prompt count = %d, want 2", len(prompts))
+		}
+		if !strings.Contains(prompts[1].Blocks[0].Text, "BUSY_HANDOFF_QUEUED_ONCE") {
+			t.Fatalf("Turn 2 prompt missing queued handoff reply:\n%s", prompts[1].Blocks[0].Text)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'handoff_reply';`, sess.ID,
+		).Scan(&handoffEvCount); err != nil {
+			t.Fatalf("re-count handoff_reply events: %v", err)
+		}
+		if handoffEvCount != 0 {
+			t.Fatalf("final handoff_reply event count = %d, want 0", handoffEvCount)
+		}
+		var t2Summary string
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 2 AND kind = 'user_message';`, sess.ID,
+		).Scan(&t2Summary); err != nil || t2Summary != "BUSY_HANDOFF_QUEUED_ONCE" {
+			t.Fatalf("Turn 2 user_message = (%q, %v), want BUSY_HANDOFF_QUEUED_ONCE", t2Summary, err)
+		}
+	})
+
+	t.Run("QuotaExhaustionCommitsErroredBeforePublishingErrorEvent", func(t *testing.T) {
+		wsSubscribed := make(chan struct{}, 1)
+		qg := &hookQuotaGuard{
+			onCheck: func(_ context.Context, _, _ string, _ int32) (quota.Status, error) {
+				return quota.Status{Allowed: false}, errors.New("handoff quota exhausted")
+			},
+		}
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			quota: qg,
+			onStreamSubscribed: func() {
+				wsSubscribed <- struct{}{}
+			},
+		})
+		sess := h.createSession("Carbon P1-3 quota B5 ordering", "act", false)
+		seedCarbonHandoffCard(t, h.store, sess.ID, "card-quota-b5", "pending", time.Now().Unix())
+		if _, err := h.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'handoff' WHERE id = ?;`, sess.ID,
+		); err != nil {
+			t.Fatalf("set handoff state: %v", err)
+		}
+
+		sub := h.bus.Subscribe(64)
+		defer sub.Close()
+		wsConn := dialStreamWS(t, h.ts.URL, wsSubscribed)
+
+		type httpRes struct {
+			status int
+			body   []byte
+			err    error
+		}
+		respCh := make(chan httpRes, 1)
+		reqBody, err := json.Marshal(map[string]any{
+			"card_id": "card-quota-b5", "reply_id": "ok",
+		})
+		if err != nil {
+			t.Fatalf("marshal quota handoff-reply: %v", err)
+		}
+		go func() {
+			req, rerr := http.NewRequest(http.MethodPost, h.ts.URL+"/api/v1/sessions/"+sess.ID+"/handoff-reply", bytes.NewReader(reqBody))
+			if rerr != nil {
+				respCh <- httpRes{err: rerr}
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, derr := h.ts.Client().Do(req)
+			if derr != nil {
+				respCh <- httpRes{err: derr}
+				return
+			}
+			raw, readErr := io.ReadAll(resp.Body)
+			closeErr := resp.Body.Close()
+			respCh <- httpRes{status: resp.StatusCode, body: raw, err: errors.Join(readErr, closeErr)}
+		}()
+
+		// B5 ordering: SQLite attention_state MUST already be 'errored' when EventBus/WS receives the error event.
+		waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.Kind == "error"
+		})
+		if state := h.queryAttentionState(sess.ID); state != "errored" {
+			t.Fatalf("SQLite attention_state when EventBus received error = %q, want errored", state)
+		}
+		readWSFrameMatching(t, wsConn, 5*time.Second, func(f streamEventFrame) bool {
+			return f.SessionID == sess.ID && f.Kind == "error"
+		})
+		if state := h.queryAttentionState(sess.ID); state != "errored" {
+			t.Fatalf("SQLite attention_state when WS received error = %q, want errored", state)
+		}
+
+		select {
+		case res := <-respCh:
+			if res.err != nil {
+				t.Fatalf("POST /handoff-reply error: %v", res.err)
+			}
+			if res.status != http.StatusOK {
+				t.Fatalf("POST /handoff-reply status=%d body=%s, want 200", res.status, string(res.body))
+			}
+			var parsed struct {
+				Dispatched    bool   `json:"dispatched"`
+				DispatchError string `json:"dispatch_error"`
+			}
+			if jerr := json.Unmarshal(res.body, &parsed); jerr != nil {
+				t.Fatalf("decode quota reply resp: %v", jerr)
+			}
+			if parsed.Dispatched || !strings.Contains(parsed.DispatchError, "handoff quota exhausted") {
+				t.Fatalf("unexpected quota reply resp: %+v", parsed)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for POST /handoff-reply response")
+		}
+		if got := h.drv.promptCount(); got != 0 {
+			t.Fatalf("driver promptCount on quota failure = %d, want 0", got)
+		}
+	})
+}
+
+// Carbon P1-4: Dirty acp_session_ref is cleared on turn error (markSessionErrored),
+// external cancel (dispatchTurnAsync B4 defer + state_delta), and post-snapshot
+// Stop All follow-up sweep, preventing RegisterSession from resurrecting a dead
+// provider session via LoadSession on the next turn.
+func TestCarbonP14DirtyACPRefClearedOnErrorExternalCancelAndPostSnapshotStopAll(t *testing.T) {
+	t.Run("FailedTurnClearsACPRefAndPreventsDeadSessionLoad", func(t *testing.T) {
+		drv := &flexStubDriver{
+			onPrompt: func(_ context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				if callNum == 2 {
+					return acp.SessionPromptResult{}, errors.New("fatal provider rejection mid-turn")
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("ok-%d", callNum)}, nil
+			},
+		}
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver:              drv,
+			supportsSessionLoad: true,
+		})
+		sess := h.createSession("Carbon P1-4 error clears ref", "act", false)
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 healthy", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		var acpRef, prefixSHA sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs after Turn 1: %v", err)
+		}
+		if !acpRef.Valid || acpRef.String == "" || !prefixSHA.Valid || prefixSHA.String == "" {
+			t.Fatalf("expected non-empty refs after Turn 1, got ref=%v sha=%v", acpRef, prefixSHA)
+		}
+		firstRef := acpRef.String
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 2 triggers provider failure", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 2 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if state := h.queryAttentionState(sess.ID); state != "errored" {
+			t.Fatalf("attention_state after Turn 2 failure = %q, want errored", state)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs after Turn 2 failure: %v", err)
+		}
+		if acpRef.Valid || prefixSHA.Valid {
+			t.Fatalf("markSessionErrored must clear acp_session_ref & frozen_prefix_sha256, got ref=%v sha=%v", acpRef, prefixSHA)
+		}
+
+		// Turn 3 must create a fresh provider session and NEVER call LoadSession on the dead ref.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 3 recovers cleanly", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 3 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if loads := drv.snapshotLoadSessionIDs(); len(loads) != 0 {
+			t.Fatalf("expected 0 LoadSession calls after failed turn cleared acp_session_ref, got %v", loads)
+		}
+		prompts := drv.snapshotPrompts()
+		if len(prompts) != 3 {
+			t.Fatalf("prompt count = %d, want 3", len(prompts))
+		}
+		if prompts[2].ACPSessionID == firstRef {
+			t.Fatalf("Turn 3 resurrected dead provider session %q", firstRef)
+		}
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("final attention_state = %q, want idle", state)
+		}
+	})
+
+	t.Run("ExternalCancelB4DeferClearsACPRefAndEmitsStateDelta", func(t *testing.T) {
+		turn2Entered := make(chan struct{})
+		drv := &flexStubDriver{
+			onPrompt: func(ctx context.Context, _ string, _ []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				if callNum == 2 {
+					close(turn2Entered)
+					<-ctx.Done()
+					return acp.SessionPromptResult{}, ctx.Err()
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("ok-%d", callNum)}, nil
+			},
+		}
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver:              drv,
+			supportsSessionLoad: true,
+		})
+		sess := h.createSession("Carbon P1-4 external cancel clears ref", "act", false)
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 establishes ref", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		var acpRef, prefixSHA sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs after Turn 1: %v", err)
+		}
+		if !acpRef.Valid || acpRef.String == "" {
+			t.Fatalf("expected non-empty acp_session_ref after Turn 1, got %v", acpRef)
+		}
+		firstRef := acpRef.String
+
+		sub := h.bus.Subscribe(64)
+		defer sub.Close()
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 2 canceled externally", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 2 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn2Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 2 never entered Prompt")
+		}
+
+		// Trigger unexpected cancel outside handleStopSession to exercise dispatchTurnAsync B4 defer.
+		if err := h.mgr.StopSession(context.Background(), sess.ID); err != nil {
+			t.Fatalf("mgr.StopSession: %v", err)
+		}
+		h.srv.bgWG.Wait()
+
+		waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+			return ev.SessionID == sess.ID && ev.TurnSeq == 2 && ev.Kind == "state_delta" && ev.Summary == "Turn canceled; prompt_queue preserved."
+		})
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("attention_state after B4 defer = %q, want idle", state)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&acpRef, &prefixSHA); err != nil {
+			t.Fatalf("query refs after B4 defer: %v", err)
+		}
+		if acpRef.Valid || prefixSHA.Valid {
+			t.Fatalf("B4 defer must clear acp_session_ref & frozen_prefix_sha256, got ref=%v sha=%v", acpRef, prefixSHA)
+		}
+
+		// Turn 3 must not resurrect the canceled provider session via LoadSession.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 3 fresh after B4 defer", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 3 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if loads := drv.snapshotLoadSessionIDs(); len(loads) != 0 {
+			t.Fatalf("expected 0 LoadSession calls after B4 defer cleared acp_session_ref, got %v", loads)
+		}
+		prompts := drv.snapshotPrompts()
+		if len(prompts) != 3 {
+			t.Fatalf("prompt count = %d, want 3", len(prompts))
+		}
+		if prompts[2].ACPSessionID == firstRef {
+			t.Fatalf("Turn 3 resurrected canceled provider session %q", firstRef)
+		}
+	})
+
+	t.Run("PostSnapshotStopAllFollowUpSweepClearsACPRef", func(t *testing.T) {
+		s1Entered := make(chan struct{})
+		s1Canceling := make(chan struct{})
+		releaseS1Exit := make(chan struct{})
+		drv := &flexStubDriver{
+			onPrompt: func(ctx context.Context, _ string, blocks []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				if len(blocks) > 0 && strings.Contains(blocks[0].Text, "S1_BLOCKING_FOR_POST_SNAPSHOT") {
+					close(s1Entered)
+					<-ctx.Done()
+					close(s1Canceling)
+					<-releaseS1Exit
+					return acp.SessionPromptResult{}, ctx.Err()
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("ok-%d", callNum)}, nil
+			},
+		}
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver:              drv,
+			supportsSessionLoad: true,
+		})
+		s1 := h.createSession("Carbon P1-4 stop-all s1", "act", false)
+		s2 := h.createSession("Carbon P1-4 stop-all s2 post-snapshot", "act", false)
+
+		// Establish a persisted acp_session_ref on s2 while s2 is idle before Stop All starts.
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+s2.ID+"/messages", map[string]any{
+			"content": "s2 initial turn", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("s2 Turn 1 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		var s2Ref, s2Prefix sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, s2.ID,
+		).Scan(&s2Ref, &s2Prefix); err != nil {
+			t.Fatalf("query s2 refs: %v", err)
+		}
+		if !s2Ref.Valid || s2Ref.String == "" {
+			t.Fatalf("expected non-empty s2 acp_session_ref, got %v", s2Ref)
+		}
+		s2InitialRef := s2Ref.String
+
+		// Start s1 so only s1 is captured by Stop All's initial active-session snapshot.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+s1.ID+"/messages", map[string]any{
+			"content": "S1_BLOCKING_FOR_POST_SNAPSHOT", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("s1 Turn 1 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-s1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("s1 never entered Prompt")
+		}
+
+		sub := h.bus.Subscribe(128)
+		defer sub.Close()
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{"arm": true})
+		if st != http.StatusAccepted {
+			t.Fatalf("stop-all arm status=%d body=%s", st, string(raw))
+		}
+		var armResp struct {
+			ConfirmToken  string `json:"confirm_token"`
+			ActiveWorkers int    `json:"active_workers"`
+		}
+		if err := json.Unmarshal(raw, &armResp); err != nil {
+			t.Fatalf("decode armResp: %v", err)
+		}
+		if armResp.ConfirmToken == "" {
+			t.Fatal("empty confirm_token from stop-all arm")
+		}
+
+		type httpRes struct {
+			status int
+			body   []byte
+			err    error
+		}
+		stopAllCh := make(chan httpRes, 1)
+		confirmBody, err := json.Marshal(map[string]any{"confirm_token": armResp.ConfirmToken})
+		if err != nil {
+			t.Fatalf("marshal stop-all confirm: %v", err)
+		}
+		go func() {
+			req, rerr := http.NewRequest(http.MethodPost, h.ts.URL+"/api/v1/workers/stop-all", bytes.NewReader(confirmBody))
+			if rerr != nil {
+				stopAllCh <- httpRes{err: rerr}
+				return
+			}
+			req.Header.Set("Content-Type", "application/json")
+			resp, derr := h.ts.Client().Do(req)
+			if derr != nil {
+				stopAllCh <- httpRes{err: derr}
+				return
+			}
+			body, readErr := io.ReadAll(resp.Body)
+			closeErr := resp.Body.Close()
+			stopAllCh <- httpRes{status: resp.StatusCode, body: body, err: errors.Join(readErr, closeErr)}
+		}()
+
+		// Wait until Stop All has already taken its initial snapshot and is stopping s1.
+		select {
+		case <-s1Canceling:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Stop All never canceled s1")
+		}
+
+		// Transition s2 into waiting_exec AFTER the initial snapshot so only the follow-up sweep catches it.
+		if _, err := h.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'waiting_exec', execution_lease_id = 'lease-post-snap' WHERE id = ?;`,
+			s2.ID,
+		); err != nil {
+			t.Fatalf("mark s2 waiting_exec post-snapshot: %v", err)
+		}
+		close(releaseS1Exit)
+
+		select {
+		case res := <-stopAllCh:
+			if res.err != nil {
+				t.Fatalf("POST /workers/stop-all confirm error: %v", res.err)
+			}
+			if res.status != http.StatusOK {
+				t.Fatalf("POST /workers/stop-all confirm status=%d body=%s, want 200", res.status, string(res.body))
+			}
+			var confirmResp struct {
+				Stopped        bool `json:"stopped"`
+				StoppedWorkers int  `json:"stopped_workers"`
+			}
+			if jerr := json.Unmarshal(res.body, &confirmResp); jerr != nil {
+				t.Fatalf("decode confirmResp: %v", jerr)
+			}
+			if !confirmResp.Stopped || confirmResp.StoppedWorkers < 2 {
+				t.Fatalf("confirmResp = %+v, want stopped=true stopped_workers>=2", confirmResp)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("timed out waiting for Stop All confirm")
+		}
+		h.srv.bgWG.Wait()
+
+		seenBus := map[string]bool{}
+		for len(seenBus) < 2 {
+			ev := waitBusEvent(t, sub, 5*time.Second, func(ev notify.Event) bool {
+				return ev.Kind == "state_delta" && ev.Summary == "Session stopped by Stop All; prompt_queue preserved."
+			})
+			seenBus[ev.SessionID] = true
+		}
+		if !seenBus[s1.ID] || !seenBus[s2.ID] {
+			t.Fatalf("Stop All state_delta sessions = %v, want both %s and %s", seenBus, s1.ID, s2.ID)
+		}
+
+		var s2Lease sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT execution_lease_id, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, s2.ID,
+		).Scan(&s2Lease, &s2Ref, &s2Prefix); err != nil {
+			t.Fatalf("query s2 refs after post-snapshot Stop All: %v", err)
+		}
+		if s2Lease.Valid || s2Ref.Valid || s2Prefix.Valid {
+			t.Fatalf("post-snapshot Stop All must clear s2 lease/acpRef/prefixSHA, got lease=%v ref=%v sha=%v", s2Lease, s2Ref, s2Prefix)
+		}
+		if state := h.queryAttentionState(s2.ID); state != "idle" {
+			t.Fatalf("s2 attention_state after Stop All = %q, want idle", state)
+		}
+
+		// Subsequent turn on s2 must NOT resurrect s2InitialRef via LoadSession.
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+s2.ID+"/messages", map[string]any{
+			"content": "s2 turn after post-snapshot stop-all", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("s2 Turn 2 status=%d body=%s", st, string(raw))
+		}
+		h.srv.bgWG.Wait()
+
+		if loads := drv.snapshotLoadSessionIDs(); len(loads) != 0 {
+			t.Fatalf("expected 0 LoadSession calls on s2 after post-snapshot Stop All, got %v", loads)
+		}
+		prompts := drv.snapshotPrompts()
+		if prompts[len(prompts)-1].ACPSessionID == s2InitialRef {
+			t.Fatalf("s2 Turn 2 resurrected dead provider session %q", s2InitialRef)
 		}
 	})
 }

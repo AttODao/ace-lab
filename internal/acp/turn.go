@@ -676,7 +676,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	// Transition session to errored only on non-canceled failure while still running.
 	if m.store != nil {
 		if _, uerr := m.store.Writer().ExecContext(turnCtx,
-			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
 			lastErr.Error(), m.clock.Now().Unix(), cfg.SessionID,
 		); uerr != nil {
 			return TurnResult{SessionID: req.SessionID}, errors.Join(lastErr, fmt.Errorf("acp: mark session errored: %w", uerr))

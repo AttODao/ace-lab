@@ -986,7 +986,7 @@ func (s *Server) peekNextPromptItem(ctx context.Context, sessionID string) (id s
 func (s *Server) markSessionErrored(sessionID, summary string) {
 	summary = procutil.TruncateUTF8Bytes(summary, 512)
 	if _, uerr := s.store.Writer().ExecContext(context.Background(),
-		`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+		`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'errored');`,
 		summary, s.clock.Now().Unix(), sessionID,
 	); uerr != nil {
 		s.reportErr(uerr)
