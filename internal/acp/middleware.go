@@ -146,7 +146,7 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 		Text:      text,
 	})
 	if err != nil {
-		return text, fmt.Errorf("%w: %s marshal: %v", ErrMiddlewareFailed, m.spec.ID, err)
+		return text, fmt.Errorf("%w: %s marshal: %w", ErrMiddlewareFailed, m.spec.ID, err)
 	}
 
 	var respBytes []byte
@@ -184,7 +184,10 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 		cmd.Stderr = stderr
 		if rerr := cmd.Run(); rerr != nil {
 			excerpt := procutil.TruncateUTF8Bytes(strings.TrimSpace(stderr.String()), 512)
-			return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("%v: %s", rerr, excerpt))
+			if runCtx.Err() != nil && !errors.Is(rerr, runCtx.Err()) {
+				rerr = errors.Join(runCtx.Err(), rerr)
+			}
+			return m.handleTransportErr(ctx, mctx, stage, text, fmt.Errorf("%w: %s", rerr, excerpt))
 		}
 		respBytes = stdout.Bytes()
 	}
@@ -199,11 +202,14 @@ func (m *specMiddleware) invoke(ctx context.Context, mctx MiddlewareContext, sta
 }
 
 func (m *specMiddleware) handleTransportErr(ctx context.Context, mctx MiddlewareContext, stage, orig string, err error) (string, error) {
+	if ctx != nil && ctx.Err() != nil {
+		return orig, ctx.Err()
+	}
 	if m.spec.FailOpen {
 		emitMiddlewareWarning(ctx, m.spec.ID, stage, mctx, err)
 		return orig, nil
 	}
-	return orig, fmt.Errorf("%w: %s: %v", ErrMiddlewareFailed, m.spec.ID, err)
+	return orig, fmt.Errorf("%w: %s: %w", ErrMiddlewareFailed, m.spec.ID, err)
 }
 
 // MiddlewareChain runs only middlewares explicitly listed in profile.WorkflowPolicy.Middleware.
