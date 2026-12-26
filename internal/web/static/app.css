@@ -991,6 +991,63 @@ body.is-resizing iframe {
 /* Interleaved Reasoning & Tool Steps Stack */
 .trace-steps-stack { display: flex; flex-direction: column; gap: 7px; }
 
+/* Completed-Turn Collapsed Trace Disclosure */
+.trace-summary-block {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+.trace-summary-btn {
+  width: 100%;
+  border: none;
+  background: var(--ef-bg-sub);
+  color: var(--ef-fg-dim);
+  padding: 6px 10px;
+  min-height: 32px;
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  text-align: left;
+  transition: background 0.12s, color 0.12s;
+}
+.trace-summary-btn:hover,
+.trace-summary-block.is-open > .trace-summary-btn {
+  background: var(--ef-bg2);
+  color: var(--ef-fg);
+}
+.trace-summary-left {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  flex: 1;
+}
+.trace-summary-left > .ico {
+  color: var(--ef-purple);
+}
+.trace-summary-right {
+  display: inline-flex;
+  align-items: center;
+  color: var(--ef-fg-mute);
+  flex-shrink: 0;
+}
+.trace-summary-fail {
+  color: var(--ef-red);
+  font-weight: 600;
+}
+.trace-summary-body {
+  padding-left: 10px;
+  border-left: 2px solid var(--hairline);
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
 /* Collapsible Reasoning / Thinking Block */
 .thinking-block { display: flex; flex-direction: column; gap: 6px; }
 .thinking-toggle {

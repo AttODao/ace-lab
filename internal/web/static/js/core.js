@@ -59,6 +59,7 @@
     stoppingSessions: new Set(),
     liveRafId: null,
     pinnedToBottom: true,
+    expandedTraces: new Set(),
     expandedThinking: new Set(),
     expandedTools: new Set(),
     collapsedFailedTools: new Set(),
