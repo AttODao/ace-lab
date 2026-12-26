@@ -25,7 +25,10 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
-var errSessionBusy = errors.New("session is busy")
+var (
+	errSessionBusy     = errors.New("session is busy")
+	errSessionArchived = errors.New("session is archived")
+)
 
 func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -39,6 +42,10 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 	}
 	row, ok := s.requireSession(ctx, w, id)
 	if !ok {
+		return
+	}
+	if row.AttentionState == "archived" {
+		writeJSONError(w, http.StatusConflict, "session_archived", "cannot rewind an archived session")
 		return
 	}
 	if ship.RewindMode(req.Mode) != ship.RewindPreview && (row.AttentionState == "running" || row.AttentionState == "waiting_exec") {
@@ -69,6 +76,8 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusBadRequest, "invalid_rewind_mode", rerr.Error())
 		case errors.Is(rerr, ship.ErrCheckpointNotFound), errors.Is(rerr, db.ErrSessionNotFound):
 			writeJSONError(w, http.StatusNotFound, "not_found", rerr.Error())
+		case errors.Is(rerr, errSessionArchived):
+			writeJSONError(w, http.StatusConflict, "session_archived", rerr.Error())
 		case errors.Is(rerr, errSessionBusy):
 			writeJSONError(w, http.StatusConflict, "session_busy", rerr.Error())
 		default:
@@ -80,6 +89,31 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 		s.acp.QueueStateDelta(id, res.StateDelta)
 	}
 	s.publishEventsAfter(ctx, id, beforeSeq)
+	if ship.RewindMode(req.Mode) == ship.RewindBoth {
+		uptoTurn := req.TurnSeq - 1
+		if uptoTurn < 0 {
+			uptoTurn = 0
+		}
+		payloadBytes, merr := json.Marshal(map[string]any{
+			"reason":   "rewind_both",
+			"turn_seq": req.TurnSeq,
+			"upto":     uptoTurn,
+		})
+		if merr != nil {
+			s.reportErr(merr)
+		} else {
+			s.bus.Publish(notifyEventFromRecord(
+				0,
+				id,
+				uptoTurn,
+				1,
+				"session_updated",
+				fmt.Sprintf("Session rewound to turn %d", req.TurnSeq),
+				string(payloadBytes),
+				s.clock.Now().Unix(),
+			))
+		}
+	}
 	s.writeJSON(w, http.StatusOK, res)
 }
 
@@ -146,24 +180,39 @@ func (s *Server) buildTurnRecordsFromEvents(ctx context.Context, sessionID strin
 			if ev.Seq > lastSeq {
 				lastSeq = ev.Seq
 			}
+			if ev.TurnSeq <= 0 {
+				continue
+			}
 			if hasMaxTurn && ev.TurnSeq > maxTurn {
 				continue
 			}
-			tr := get(ev.TurnSeq)
 			switch ev.Kind {
 			case "user_message", "user_steer", "handoff_reply", "probe_result":
+				tr := get(ev.TurnSeq)
 				if tr.UserPrompt == "" {
 					tr.UserPrompt = ev.SummaryText
 				} else {
 					tr.UserPrompt += "\n" + ev.SummaryText
 				}
 			case "assistant_message":
+				tr := get(ev.TurnSeq)
+				var payloadJSON, payloadBlobSHA *string
+				if ev.PayloadJSON != "" {
+					pj := ev.PayloadJSON
+					payloadJSON = &pj
+				}
+				if ev.PayloadBlobSHA256 != "" {
+					sha := ev.PayloadBlobSHA256
+					payloadBlobSHA = &sha
+				}
+				text := s.hydrateAssistantText(ctx, ev.SummaryText, payloadJSON, payloadBlobSHA)
 				if tr.Assistant == "" {
-					tr.Assistant = ev.SummaryText
+					tr.Assistant = text
 				} else {
-					tr.Assistant += "\n" + ev.SummaryText
+					tr.Assistant += "\n" + text
 				}
 			case "tool_group", "tool_result", "tool_output":
+				tr := get(ev.TurnSeq)
 				text := ev.SummaryText
 				if ev.PayloadBlobSHA256 != "" && s.blobs != nil {
 					if _, raw, rerr := s.readAttachmentBlob(ctx, ev.PayloadBlobSHA256); rerr == nil {
@@ -177,10 +226,6 @@ func (s *Server) buildTurnRecordsFromEvents(ctx context.Context, sessionID strin
 					Content:   text,
 					CASSHA256: ev.PayloadBlobSHA256,
 				})
-			default:
-				if tr.UserPrompt == "" && ev.TurnSeq == 0 {
-					tr.UserPrompt = ev.SummaryText
-				}
 			}
 		}
 		if len(events) < batchSize || lastSeq <= prevSeq {
@@ -200,6 +245,9 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 	if err != nil {
 		return err
 	}
+	if row.AttentionState == "archived" {
+		return fmt.Errorf("%w: cannot rewind an archived session", errSessionArchived)
+	}
 	if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
 		return fmt.Errorf("%w: cannot rewind while session is %s", errSessionBusy, row.AttentionState)
 	}
@@ -215,9 +263,8 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 	if perr != nil {
 		return perr
 	}
-	replayDelta := acp.FormatReplayContext(pruned, "", "")
 	res, uerr := s.store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, turn_count = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
+		`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, turn_count = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`,
 		uptoTurn, s.clock.Now().Unix(), sessionID,
 	)
 	if uerr != nil {
@@ -232,10 +279,14 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 		if lerr != nil {
 			return lerr
 		}
+		if cur.AttentionState == "archived" {
+			return fmt.Errorf("%w: cannot rewind an archived session", errSessionArchived)
+		}
 		return fmt.Errorf("%w: cannot rewind while session is %s", errSessionBusy, cur.AttentionState)
 	}
 	if s.acp != nil {
-		if rerr := s.acp.ResetSessionForReplay(ctx, sessionID, pruned, replayDelta); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
+		// Pass empty stateDelta so RunTurn's prepareReplay injects <system-state-delta kind="replay"> once.
+		if rerr := s.acp.ResetSessionForReplay(ctx, sessionID, pruned, ""); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
 			return rerr
 		}
 	}

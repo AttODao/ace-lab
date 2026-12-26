@@ -284,7 +284,7 @@ func (s *Server) latestEventSeq(ctx context.Context, sessionID string) int64 {
 
 func (s *Server) publishEventsAfter(ctx context.Context, sessionID string, afterSeq int64) {
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT seq, session_id, turn_seq, layer, kind, summary_text, COALESCE(payload_json, ''), created_at
+		SELECT seq, session_id, turn_seq, layer, kind, summary_text, COALESCE(payload_json, ''), COALESCE(payload_blob_sha256, ''), created_at
 		FROM events
 		WHERE session_id = ? AND seq > ?
 		ORDER BY seq ASC;`,
@@ -294,14 +294,18 @@ func (s *Server) publishEventsAfter(ctx context.Context, sessionID string, after
 		s.reportErr(err)
 		return
 	}
-	var events []notifyEventAlias
+	type scannedEvent struct {
+		ev      notifyEventAlias
+		blobSHA string
+	}
+	var events []scannedEvent
 	for rows.Next() {
-		var ev notifyEventAlias
-		if serr := rows.Scan(&ev.Seq, &ev.SessionID, &ev.TurnSeq, &ev.Layer, &ev.Kind, &ev.Summary, &ev.Payload, &ev.CreatedAt); serr != nil {
+		var item scannedEvent
+		if serr := rows.Scan(&item.ev.Seq, &item.ev.SessionID, &item.ev.TurnSeq, &item.ev.Layer, &item.ev.Kind, &item.ev.Summary, &item.ev.Payload, &item.blobSHA, &item.ev.CreatedAt); serr != nil {
 			s.reportErr(errors.Join(serr, rows.Close()))
 			return
 		}
-		events = append(events, ev)
+		events = append(events, item)
 	}
 	if rerr := rows.Err(); rerr != nil {
 		s.reportErr(errors.Join(rerr, rows.Close()))
@@ -311,8 +315,20 @@ func (s *Server) publishEventsAfter(ctx context.Context, sessionID string, after
 		s.reportErr(cerr)
 		return
 	}
-	for _, ev := range events {
-		s.bus.Publish(ev)
+	for _, item := range events {
+		if item.ev.Kind == "assistant_message" {
+			var payloadJSON, payloadBlobSHA *string
+			if item.ev.Payload != "" {
+				pj := item.ev.Payload
+				payloadJSON = &pj
+			}
+			if item.blobSHA != "" {
+				sha := item.blobSHA
+				payloadBlobSHA = &sha
+			}
+			item.ev.Summary = s.hydrateAssistantText(ctx, item.ev.Summary, payloadJSON, payloadBlobSHA)
+		}
+		s.bus.Publish(item.ev)
 	}
 }
 
