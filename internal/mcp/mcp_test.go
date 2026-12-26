@@ -1063,3 +1063,196 @@ func TestToolRegistryCustomToolsAndLexicographicalOrder(t *testing.T) {
 		t.Fatalf("expected 8 RPC tools, got %T len=%d", listMap["tools"], len(rpcTools))
 	}
 }
+
+func TestMCPFactAppendGlobalAndProjectScopes(t *testing.T) {
+	prof := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard", ToolOutputMaxLines: 120},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeHashline, MaxSingleEditLines: 200},
+	}
+
+	// Verify ace_fact_append schema exposes optional scope enum ["project", "global"].
+	var factTool mcp.ToolDefinition
+	for _, td := range mcp.ListTools(prof) {
+		if td.Name == "ace_fact_append" {
+			factTool = td
+			break
+		}
+	}
+	if factTool.Name != "ace_fact_append" {
+		t.Fatal("ace_fact_append missing from standard tool list")
+	}
+	props := factTool.InputSchema["properties"].(map[string]any)
+	scopeProp, ok := props["scope"].(map[string]any)
+	if !ok {
+		t.Fatalf("ace_fact_append schema missing scope property: %+v", props)
+	}
+	if !reflect.DeepEqual(scopeProp["enum"], []string{"project", "global"}) {
+		t.Fatalf("ace_fact_append scope enum = %v, want [project global]", scopeProp["enum"])
+	}
+	if !reflect.DeepEqual(factTool.InputSchema["required"], []string{"entry"}) {
+		t.Fatalf("ace_fact_append required = %v, want [entry]", factTool.InputSchema["required"])
+	}
+
+	root := t.TempDir()
+	kdir := filepath.Join(root, "knowledge")
+	wt := filepath.Join(root, "wt")
+	if err := os.MkdirAll(wt, 0o700); err != nil {
+		t.Fatalf("mkdir wt: %v", err)
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test User"},
+		{"config", "user.email", "test@example.local"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	broker := policy.NewBroker(&config.DaemonConfig{
+		DataDir:   filepath.Join(root, "data"),
+		Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+	})
+	baseClock := config.NewFakeClock(time.Unix(1700001000, 0).UTC())
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithKnowledgeDir(kdir), mcp.WithClock(baseClock))
+
+	pid := "proj-1"
+	sessions := []struct {
+		id          string
+		projectID   *string
+		interactive bool
+	}{
+		{"sess-noninteractive-proj", &pid, false},
+		{"sess-noninteractive-gen", nil, false},
+		{"sess-interactive-gen", nil, true},
+		{"sess-interactive-proj", &pid, true},
+	}
+	for _, sc := range sessions {
+		tok, err := mcp.GenerateIPCToken()
+		if err != nil {
+			t.Fatalf("GenerateIPCToken: %v", err)
+		}
+		if err := srv.RegisterSession(sc.id, tok, &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        sc.id,
+				PrimaryProjectID: sc.projectID,
+				WorktreePath:     wt,
+				Mode:             "act",
+			},
+			Profile:     prof,
+			TurnSeq:     1,
+			Interactive: sc.interactive,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sc.id, err)
+		}
+	}
+
+	// 1. Non-interactive sessions MUST be denied scope="global" with 0 files written.
+	for _, sid := range []string{"sess-noninteractive-proj", "sess-noninteractive-gen"} {
+		res := callMCPTool(t, srv, sid, "ace_fact_append", map[string]string{
+			"entry": "Must not be written by non-interactive session.",
+			"scope": "global",
+		})
+		if !res.IsError {
+			t.Fatalf("expected scope=global rejected on %s", sid)
+		}
+		if !strings.Contains(res.Content[0].Text, "scope=global is only permitted in interactive sessions") {
+			t.Fatalf("unexpected error text on %s: %q", sid, res.Content[0].Text)
+		}
+	}
+	if _, serr := os.Stat(kdir); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected 0 files/dirs written in kdir on non-interactive denials, stat err=%v", serr)
+	}
+
+	// 2. Invalid scope rejected with 0 files written.
+	badScope := callMCPTool(t, srv, "sess-interactive-gen", "ace_fact_append", map[string]string{
+		"entry": "Bad scope fact.",
+		"scope": "workspace",
+	})
+	if !badScope.IsError {
+		t.Fatal("expected invalid scope to fail")
+	}
+	if _, serr := os.Stat(kdir); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected 0 files/dirs written in kdir on invalid scope, stat err=%v", serr)
+	}
+
+	// 3. Interactive Projectless General session CAN append scope="global" (even with PrimaryProjectID == nil).
+	genRes := callMCPTool(t, srv, "sess-interactive-gen", "ace_fact_append", map[string]string{
+		"entry": "Always verify tests with -race.",
+		"scope": "global",
+	})
+	if genRes.IsError {
+		t.Fatalf("interactive projectless scope=global failed: %s", genRes.Content[0].Text)
+	}
+	var globalOut struct {
+		FactID string `json:"fact_id"`
+		Scope  string `json:"scope"`
+		Path   string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(genRes.Content[0].Text), &globalOut); err != nil {
+		t.Fatalf("unmarshal globalOut: %v", err)
+	}
+	if !strings.HasPrefix(globalOut.FactID, "global:") || globalOut.Scope != "global" || globalOut.Path != "facts.md" {
+		t.Fatalf("unexpected globalOut: %+v", globalOut)
+	}
+
+	// 4. Interactive project session CAN append scope="global".
+	projGlobalRes := callMCPTool(t, srv, "sess-interactive-proj", "ace_fact_append", map[string]string{
+		"entry": "Prefer concise commit messages.",
+		"scope": "global",
+	})
+	if projGlobalRes.IsError {
+		t.Fatalf("interactive project scope=global failed: %s", projGlobalRes.Content[0].Text)
+	}
+
+	// 5. scope="project" on Projectless General session still refused (exact existing behavior).
+	genProjRes := callMCPTool(t, srv, "sess-interactive-gen", "ace_fact_append", map[string]string{
+		"entry": "Should fail on projectless.",
+		"scope": "project",
+	})
+	if !genProjRes.IsError {
+		t.Fatal("expected scope=project rejected on Projectless General session")
+	}
+
+	// 6. scope="project" on project session commits .ace/facts.md (exact existing behavior).
+	projRes := callMCPTool(t, srv, "sess-interactive-proj", "ace_fact_append", map[string]string{
+		"entry": "Repository fact via explicit project scope.",
+		"scope": "project",
+	})
+	if projRes.IsError {
+		t.Fatalf("scope=project on project session failed: %s", projRes.Content[0].Text)
+	}
+	var projOut struct {
+		CommitSHA string `json:"commit_sha"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(projRes.Content[0].Text), &projOut); err != nil {
+		t.Fatalf("unmarshal projOut: %v", err)
+	}
+	if projOut.CommitSHA == "" || projOut.Path != ".ace/facts.md" {
+		t.Fatalf("unexpected projOut: %+v", projOut)
+	}
+
+	// 7. Server without WithKnowledgeDir rejects scope="global" cleanly.
+	srvNoDir := mcp.NewServer(nil, nil, broker)
+	tokNoDir, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	if err := srvNoDir.RegisterSession("sess-nodir", tokNoDir, &mcp.SessionState{
+		Policy:      policy.SessionContext{SessionID: "sess-nodir", Mode: "act"},
+		Profile:     prof,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession nodir: %v", err)
+	}
+	noDirRes := callMCPTool(t, srvNoDir, "sess-nodir", "ace_fact_append", map[string]string{
+		"entry": "No knowledge dir configured.",
+		"scope": "global",
+	})
+	if !noDirRes.IsError {
+		t.Fatal("expected error when knowledgeDir is not configured")
+	}
+}

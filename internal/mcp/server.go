@@ -86,6 +86,7 @@ type SessionState struct {
 	PlanRecorded bool
 	EditedFiles  map[string]bool
 	IsFlowWorker bool
+	Interactive  bool
 }
 
 type registeredSession struct {
@@ -122,6 +123,11 @@ func WithEventPublisher(pub EventPublisher) Option {
 // WithKnowledgeOptions sets stale-term/grandfathered lint rules for ace_fact_append.
 func WithKnowledgeOptions(opts knowledge.LinterOptions) Option {
 	return func(s *Server) { s.knowledgeOpts = opts }
+}
+
+// WithKnowledgeDir configures the global knowledge directory for ace_fact_append scope="global".
+func WithKnowledgeDir(dir string) Option {
+	return func(s *Server) { s.knowledgeDir = strings.TrimSpace(dir) }
 }
 
 // WithClock configures an injectable Clock for event and card timestamps.
@@ -179,6 +185,7 @@ type Server struct {
 	flow             FlowController
 	events           EventPublisher
 	knowledgeOpts    knowledge.LinterOptions
+	knowledgeDir     string
 	clock            config.Clock
 	shellTimeout     time.Duration
 	activityInterval time.Duration

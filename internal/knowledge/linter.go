@@ -35,6 +35,14 @@ const (
 	FactsFileRelPath = ".ace/facts.md"
 	// FactsHeading is the section under which auto-appended verified facts are placed.
 	FactsHeading = "## Verified Facts (Auto-Appended)"
+	// GlobalFactsFileName is the filename of the cross-project operational facts ledger inside knowledgeDir.
+	GlobalFactsFileName = "facts.md"
+	// MaxGlobalFactEntries caps the total number of fact lines in global facts.md.
+	MaxGlobalFactEntries = 200
+	// MaxGlobalFactsBytes caps the total byte size of global facts.md on disk.
+	MaxGlobalFactsBytes = 32 * 1024
+	// MaxInjectedFactsBytes caps the tail byte slice injected into session prompts per facts ledger.
+	MaxInjectedFactsBytes = 8 * 1024
 )
 
 // Sentinel errors returned by knowledge linting, facts undo, and trial mounting.
@@ -48,6 +56,7 @@ var (
 	ErrFactUndoConflict        = errors.New("knowledge: fact commit revert conflict")
 	ErrFactUndoTooOld          = errors.New("knowledge: fact commit is older than 7 days")
 	ErrFactUndoScopeViolation  = errors.New("knowledge: commit touches paths outside .ace/facts.md")
+	ErrFactUndoNotFound        = errors.New("knowledge: fact entry not found")
 	ErrInvalidFactEntry        = errors.New("knowledge: invalid fact entry")
 	ErrInvalidTrialInput       = errors.New("knowledge: invalid ephemeral trial input")
 )
@@ -169,6 +178,9 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 	if err := lintOwnerProfile(absDir, opts, &report); err != nil {
 		return report, err
 	}
+	if err := lintGlobalFacts(absDir, opts, &report); err != nil {
+		return report, err
+	}
 	if err := lintRulesDir(absDir, opts, &report); err != nil {
 		return report, err
 	}
@@ -201,6 +213,29 @@ func lintOwnerProfile(absDir string, opts LinterOptions, report *LintReport) err
 		})
 	}
 	scanLayerAContent(ownerPath, absDir, content, opts, report)
+	return nil
+}
+
+func lintGlobalFacts(absDir string, opts LinterOptions, report *LintReport) error {
+	factsPath := filepath.Join(absDir, GlobalFactsFileName)
+	data, rerr := os.ReadFile(factsPath)
+	if rerr != nil {
+		if errors.Is(rerr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("knowledge: read %s: %w", factsPath, rerr)
+	}
+	content := string(data)
+	scanStaleTerms(factsPath, content, opts.StaleTerms, report)
+	scanTempPaths(factsPath, content, report)
+	scanSecretMarkers(factsPath, content, report)
+	if len(data) > MaxGlobalFactsBytes {
+		report.Warnings = append(report.Warnings, LintWarning{
+			Path:    factsPath,
+			Rule:    "global_facts_large",
+			Message: fmt.Sprintf("global %s is %d bytes (> %d warning threshold)", GlobalFactsFileName, len(data), MaxGlobalFactsBytes),
+		})
+	}
 	return nil
 }
 

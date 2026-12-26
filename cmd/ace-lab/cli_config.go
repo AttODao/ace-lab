@@ -107,7 +107,7 @@ func applyDaemonDirOverrides(dcfg *config.DaemonConfig, dataDirOverride, runtime
 }
 
 func hasKnowledgeEntries(dir string) bool {
-	for _, name := range []string{"OWNER_PROFILE.md", "rules", "skills", "vendor-skills"} {
+	for _, name := range []string{"OWNER_PROFILE.md", "facts.md", "rules", "skills", "vendor-skills"} {
 		if _, err := os.Stat(filepath.Join(dir, name)); err == nil {
 			return true
 		}

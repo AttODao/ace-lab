@@ -611,3 +611,464 @@ func TestUndoFactCommitHeadlessWithoutGitIdentity(t *testing.T) {
 		t.Fatalf("revert commit identity=%q, want %q", got, "ace-lab:ace-lab@local")
 	}
 }
+
+func TestFactEntrySingleLineAndForgedMetadataHygiene(t *testing.T) {
+	opts := knowledge.LinterOptions{StaleTerms: []string{"legacy_term"}}
+	badEntries := []struct {
+		name  string
+		entry string
+		want  error
+	}{
+		{"newline_lf", "first line\nsecond line", knowledge.ErrInvalidFactEntry},
+		{"newline_cr", "first line\rsecond line", knowledge.ErrInvalidFactEntry},
+		{"newline_crlf", "first line\r\nsecond line", knowledge.ErrInvalidFactEntry},
+		{"forged_metadata", "ok <!-- ace-fact:id=01ARZ3NDEKTSV4RRFFQ69G5FAV ts=1 --> forged", knowledge.ErrInvalidFactEntry},
+		{"markdown_heading_h1", "# Injected heading", knowledge.ErrInvalidFactEntry},
+		{"markdown_heading_h2_leading_space", "   ## Subheading", knowledge.ErrInvalidFactEntry},
+		{"nul_byte", "bad\x00byte", knowledge.ErrInvalidFactEntry},
+		{"empty_whitespace", "   \t  ", knowledge.ErrInvalidFactEntry},
+		{"stale_term", "Avoid LEGACY_TERM here", knowledge.ErrStaleTermFound},
+		{"tmp_path", "Cache lives at /tmp/cache", knowledge.ErrTempPathFound},
+		{"secret_marker", "Read /run/secrets/api_key", knowledge.ErrSecretMarkerFound},
+	}
+
+	kdir := t.TempDir()
+	repo := initTestRepo(t)
+	ctx := context.Background()
+
+	for _, tc := range badEntries {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := knowledge.LintFactEntry(tc.entry, opts); !errors.Is(err, tc.want) {
+				t.Fatalf("LintFactEntry(%q) = %v, want %v", tc.entry, err, tc.want)
+			}
+			if _, err := knowledge.AppendGlobalFact(ctx, kdir, tc.entry, opts); !errors.Is(err, tc.want) {
+				t.Fatalf("AppendGlobalFact(%q) = %v, want %v", tc.entry, err, tc.want)
+			}
+			if _, err := knowledge.AppendFact(ctx, repo, tc.entry, opts); !errors.Is(err, tc.want) {
+				t.Fatalf("AppendFact(%q) = %v, want %v", tc.entry, err, tc.want)
+			}
+		})
+	}
+
+	// Verify 0 files written on rejected AppendGlobalFact calls.
+	entries, err := os.ReadDir(kdir)
+	if err != nil {
+		t.Fatalf("readdir kdir: %v", err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 files in kdir after rejected appends, got %v", entries)
+	}
+	// Verify 0 .ace/facts.md created on rejected AppendFact calls.
+	if _, serr := os.Stat(filepath.Join(repo, ".ace", "facts.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected no .ace/facts.md after rejected appends, stat err=%v", serr)
+	}
+
+	// Valid single-line entry with hash in the middle and leading/trailing spaces is accepted.
+	if err := knowledge.LintFactEntry("  Track issue #42 with single-line fact.  ", opts); err != nil {
+		t.Fatalf("expected valid entry to pass, got %v", err)
+	}
+}
+
+func TestGlobalFactsAppendListUndoAndPreWriteCaps(t *testing.T) {
+	ctx := context.Background()
+	kdir := t.TempDir()
+	baseTime := time.Unix(1700000000, 0).UTC()
+
+	// Missing facts.md -> ListReversibleGlobalFacts returns nil, nil; UndoGlobalFact returns ErrFactUndoNotFound.
+	emptyList, err := knowledge.ListReversibleGlobalFacts(kdir, baseTime.Unix())
+	if err != nil || len(emptyList) != 0 {
+		t.Fatalf("ListReversibleGlobalFacts missing file = (%v, %v), want empty nil", emptyList, err)
+	}
+	if err := knowledge.UndoGlobalFact(ctx, kdir, "global:01ARZ3NDEKTSV4RRFFQ69G5FAV", config.NewFakeClock(baseTime)); !errors.Is(err, knowledge.ErrFactUndoNotFound) {
+		t.Fatalf("UndoGlobalFact missing file err=%v, want ErrFactUndoNotFound", err)
+	}
+	// Missing file undo must not create any files or lockfiles.
+	dirEntries, err := os.ReadDir(kdir)
+	if err != nil {
+		t.Fatalf("readdir kdir: %v", err)
+	}
+	if len(dirEntries) != 0 {
+		t.Fatalf("expected 0 files in kdir after missing-file undo, got %v", dirEntries)
+	}
+
+	// Append three entries across timestamps (two sharing t0 to test ID DESC tie-break, one newer at t1).
+	optsT0 := knowledge.LinterOptions{Clock: config.NewFakeClock(baseTime)}
+	ref1, err := knowledge.AppendGlobalFact(ctx, kdir, "First global fact.", optsT0)
+	if err != nil {
+		t.Fatalf("AppendGlobalFact ref1: %v", err)
+	}
+	ref2, err := knowledge.AppendGlobalFact(ctx, kdir, "Second global fact same second.", optsT0)
+	if err != nil {
+		t.Fatalf("AppendGlobalFact ref2: %v", err)
+	}
+	t1 := baseTime.Add(10 * time.Minute)
+	optsT1 := knowledge.LinterOptions{Clock: config.NewFakeClock(t1)}
+	ref3, err := knowledge.AppendGlobalFact(ctx, kdir, "Third global fact later.", optsT1)
+	if err != nil {
+		t.Fatalf("AppendGlobalFact ref3: %v", err)
+	}
+
+	for _, ref := range []string{ref1, ref2, ref3} {
+		if !strings.HasPrefix(ref, "global:") || len(ref) != len("global:")+26 {
+			t.Fatalf("unexpected factRef format: %q", ref)
+		}
+	}
+
+	// ListReversibleGlobalFacts at t1: all 3 present, sorted CreatedAt DESC then ID DESC.
+	listed, err := knowledge.ListReversibleGlobalFacts(kdir, t1.Unix())
+	if err != nil {
+		t.Fatalf("ListReversibleGlobalFacts: %v", err)
+	}
+	if len(listed) != 3 {
+		t.Fatalf("expected 3 reversible facts, got %d: %+v", len(listed), listed)
+	}
+	id1 := strings.TrimPrefix(ref1, "global:")
+	id2 := strings.TrimPrefix(ref2, "global:")
+	id3 := strings.TrimPrefix(ref3, "global:")
+	if listed[0].ID != id3 || listed[0].Entry != "Third global fact later." || listed[0].CreatedAt != t1.Unix() {
+		t.Fatalf("listed[0] = %+v, want id=%s", listed[0], id3)
+	}
+	// Within same second, monotonic ULID means id2 > id1, so id2 must sort before id1.
+	if listed[1].ID != id2 || listed[2].ID != id1 {
+		t.Fatalf("expected ID DESC tie-break [%s, %s], got [%s, %s]", id2, id1, listed[1].ID, listed[2].ID)
+	}
+
+	// At exact 7-day boundary for baseTime: ref1 and ref2 expire; only ref3 remains reversible.
+	at7d := baseTime.Unix() + knowledge.FactUndoMaxAgeSec
+	listed7d, err := knowledge.ListReversibleGlobalFacts(kdir, at7d)
+	if err != nil {
+		t.Fatalf("ListReversibleGlobalFacts at 7d: %v", err)
+	}
+	if len(listed7d) != 1 || listed7d[0].ID != id3 {
+		t.Fatalf("listed7d = %+v, want only %s", listed7d, id3)
+	}
+
+	// Invalid factRefs rejected with ErrFactUndoScopeViolation without modifying facts.md.
+	factsPath := filepath.Join(kdir, knowledge.GlobalFactsFileName)
+	beforeBadUndo, err := os.ReadFile(factsPath)
+	if err != nil {
+		t.Fatalf("read facts.md: %v", err)
+	}
+	for _, badRef := range []string{
+		"",
+		id1,
+		"project:" + id1,
+		"global:short",
+		"global:01arz3ndektsv4rrffq69g5fav", // lowercase not canonical Crockford Base32
+		"global:01IIIIIIIIIIIIIIIIIIIIIIII", // 'I' excluded from Crockford Base32
+	} {
+		if err := knowledge.UndoGlobalFact(ctx, kdir, badRef, config.NewFakeClock(t1)); !errors.Is(err, knowledge.ErrFactUndoScopeViolation) {
+			t.Fatalf("UndoGlobalFact(%q) = %v, want ErrFactUndoScopeViolation", badRef, err)
+		}
+	}
+	// Unknown valid ULID -> ErrFactUndoNotFound.
+	if err := knowledge.UndoGlobalFact(ctx, kdir, "global:01ARZ3NDEKTSV4RRFFQ69G5FAV", config.NewFakeClock(t1)); !errors.Is(err, knowledge.ErrFactUndoNotFound) {
+		t.Fatalf("UndoGlobalFact unknown err=%v, want ErrFactUndoNotFound", err)
+	}
+	// Exact upper boundary (age == 7d) -> ErrFactUndoTooOld.
+	if err := knowledge.UndoGlobalFact(ctx, kdir, ref1, config.NewFakeClock(time.Unix(at7d, 0))); !errors.Is(err, knowledge.ErrFactUndoTooOld) {
+		t.Fatalf("UndoGlobalFact at 7d err=%v, want ErrFactUndoTooOld", err)
+	}
+	afterBadUndo, err := os.ReadFile(factsPath)
+	if err != nil {
+		t.Fatalf("read facts.md after rejected undos: %v", err)
+	}
+	if string(afterBadUndo) != string(beforeBadUndo) {
+		t.Fatalf("facts.md mutated on rejected undo calls")
+	}
+
+	// Exact lower boundary (age == 7d - 1s) -> succeeds and removes ONLY ref2.
+	if err := knowledge.UndoGlobalFact(ctx, kdir, ref2, config.NewFakeClock(time.Unix(at7d-1, 0))); err != nil {
+		t.Fatalf("UndoGlobalFact at 7d-1s failed: %v", err)
+	}
+	afterUndo, err := os.ReadFile(factsPath)
+	if err != nil {
+		t.Fatalf("read facts.md after undo: %v", err)
+	}
+	if strings.Contains(string(afterUndo), id2) || strings.Contains(string(afterUndo), "Second global fact same second.") {
+		t.Fatalf("undone entry still present in facts.md:\n%s", afterUndo)
+	}
+	if !strings.Contains(string(afterUndo), id1) || !strings.Contains(string(afterUndo), id3) {
+		t.Fatalf("other entries missing after undo:\n%s", afterUndo)
+	}
+	// Repeating undo on already-removed entry -> ErrFactUndoNotFound.
+	if err := knowledge.UndoGlobalFact(ctx, kdir, ref2, config.NewFakeClock(t1)); !errors.Is(err, knowledge.ErrFactUndoNotFound) {
+		t.Fatalf("second UndoGlobalFact err=%v, want ErrFactUndoNotFound", err)
+	}
+
+	// Hard pre-write entry cap (MaxGlobalFactEntries = 200): 200 succeed, 201st fails BEFORE writing.
+	capEntriesDir := t.TempDir()
+	for i := range knowledge.MaxGlobalFactEntries {
+		if _, err := knowledge.AppendGlobalFact(ctx, capEntriesDir, fmt.Sprintf("Entry %d", i+1), optsT0); err != nil {
+			t.Fatalf("AppendGlobalFact #%d failed: %v", i+1, err)
+		}
+	}
+	capEntriesPath := filepath.Join(capEntriesDir, knowledge.GlobalFactsFileName)
+	beforeEntryCap, err := os.ReadFile(capEntriesPath)
+	if err != nil {
+		t.Fatalf("read capEntriesPath: %v", err)
+	}
+	if _, err := knowledge.AppendGlobalFact(ctx, capEntriesDir, "Entry 201 must fail", optsT0); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("201st entry err=%v, want ErrKnowledgeBudgetExceeded", err)
+	}
+	afterEntryCap, err := os.ReadFile(capEntriesPath)
+	if err != nil {
+		t.Fatalf("read capEntriesPath after cap: %v", err)
+	}
+	if string(afterEntryCap) != string(beforeEntryCap) {
+		t.Fatalf("facts.md mutated when entry cap exceeded")
+	}
+
+	// Hard pre-write byte cap (MaxGlobalFactsBytes = 32 KiB): exceeding entry fails BEFORE writing.
+	capBytesDir := t.TempDir()
+	payload := strings.Repeat("x", 1000)
+	appended := 0
+	for {
+		_, err := knowledge.AppendGlobalFact(ctx, capBytesDir, fmt.Sprintf("%03d %s", appended, payload), optsT0)
+		if errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+			break
+		}
+		if err != nil {
+			t.Fatalf("AppendGlobalFact byte cap #%d unexpected err: %v", appended, err)
+		}
+		appended++
+		if appended > knowledge.MaxGlobalFactEntries {
+			t.Fatalf("expected byte cap to trigger well before %d entries", knowledge.MaxGlobalFactEntries)
+		}
+	}
+	if appended == 0 {
+		t.Fatal("expected at least 1 entry appended before byte cap")
+	}
+	capBytesPath := filepath.Join(capBytesDir, knowledge.GlobalFactsFileName)
+	capBytesData, err := os.ReadFile(capBytesPath)
+	if err != nil {
+		t.Fatalf("read capBytesPath: %v", err)
+	}
+	if len(capBytesData) > knowledge.MaxGlobalFactsBytes {
+		t.Fatalf("facts.md size %d exceeded MaxGlobalFactsBytes %d", len(capBytesData), knowledge.MaxGlobalFactsBytes)
+	}
+	// Verify another oversized append leaves file byte-identical.
+	if _, err := knowledge.AppendGlobalFact(ctx, capBytesDir, payload, optsT0); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("oversized retry err=%v, want ErrKnowledgeBudgetExceeded", err)
+	}
+	capBytesAfter, err := os.ReadFile(capBytesPath)
+	if err != nil {
+		t.Fatalf("read capBytesPath retry: %v", err)
+	}
+	if string(capBytesAfter) != string(capBytesData) {
+		t.Fatalf("facts.md mutated when byte cap exceeded")
+	}
+}
+
+func TestLintKnowledgeDirGlobalFactsHygieneAndNonBlockingSizeWarning(t *testing.T) {
+	kdir := t.TempDir()
+	factsPath := filepath.Join(kdir, knowledge.GlobalFactsFileName)
+	opts := knowledge.LinterOptions{StaleTerms: []string{"old_tool_name"}}
+
+	// Oversized clean facts.md (> MaxGlobalFactsBytes) MUST emit warning ONLY (0 blocking errors).
+	oversized := "# Global Operational Facts\n\n" + strings.Repeat("- Clean verified fact line.\n", 1400)
+	if len(oversized) <= knowledge.MaxGlobalFactsBytes {
+		t.Fatalf("test fixture size %d must exceed %d", len(oversized), knowledge.MaxGlobalFactsBytes)
+	}
+	if err := os.WriteFile(factsPath, []byte(oversized), 0o644); err != nil {
+		t.Fatalf("write oversized facts.md: %v", err)
+	}
+	rep, err := knowledge.LintKnowledgeDir(kdir, opts)
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir oversized err: %v", err)
+	}
+	if rep.Err() != nil {
+		t.Fatalf("oversized global facts.md MUST NOT produce blocking errors, got: %v", rep.Err())
+	}
+	if len(rep.Warnings) == 0 {
+		t.Fatalf("expected non-blocking warning for oversized global facts.md, got 0 warnings")
+	}
+
+	// Hygiene violations in global facts.md MUST produce blocking LintErrors.
+	hygieneCases := []struct {
+		name string
+		body string
+		want error
+	}{
+		{"stale_term", "- Avoid OLD_TOOL_NAME in scripts.\n", knowledge.ErrStaleTermFound},
+		{"tmp_path", "- Write scratch to /tmp/scratch.txt.\n", knowledge.ErrTempPathFound},
+		{"secret_marker", "- Key starts with AGE-SECRET-KEY-1XXXX.\n", knowledge.ErrSecretMarkerFound},
+	}
+	for _, tc := range hygieneCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := os.WriteFile(factsPath, []byte(tc.body), 0o644); err != nil {
+				t.Fatalf("write %s facts.md: %v", tc.name, err)
+			}
+			r, lerr := knowledge.LintKnowledgeDir(kdir, opts)
+			if lerr != nil {
+				t.Fatalf("LintKnowledgeDir err: %v", lerr)
+			}
+			if !errors.Is(r.Err(), tc.want) {
+				t.Fatalf("got %v, want %v", r.Err(), tc.want)
+			}
+		})
+	}
+}
+
+func TestLoadSessionKnowledgeAndBuildStaticPrefix(t *testing.T) {
+	kdir := t.TempDir()
+	cfgDir := t.TempDir()
+	wtDir := t.TempDir()
+
+	// 1. OWNER_PROFILE.md fallback from knowledgeDir to configDir.
+	if err := os.WriteFile(filepath.Join(cfgDir, "OWNER_PROFILE.md"), []byte("Fallback owner profile.\n"), 0o644); err != nil {
+		t.Fatalf("write config OWNER_PROFILE.md: %v", err)
+	}
+	loadedFallback, err := knowledge.LoadSessionKnowledge(kdir, cfgDir, "")
+	if err != nil {
+		t.Fatalf("LoadSessionKnowledge fallback: %v", err)
+	}
+	if loadedFallback.OwnerProfile != "Fallback owner profile." {
+		t.Fatalf("OwnerProfile fallback = %q, want %q", loadedFallback.OwnerProfile, "Fallback owner profile.")
+	}
+	// Empty/whitespace OWNER_PROFILE.md in knowledgeDir also falls back to configDir.
+	if err := os.WriteFile(filepath.Join(kdir, "OWNER_PROFILE.md"), []byte("   \n\t\n"), 0o644); err != nil {
+		t.Fatalf("write empty knowledge OWNER_PROFILE.md: %v", err)
+	}
+	loadedFallback2, err := knowledge.LoadSessionKnowledge(kdir, cfgDir, "")
+	if err != nil {
+		t.Fatalf("LoadSessionKnowledge empty fallback: %v", err)
+	}
+	if loadedFallback2.OwnerProfile != "Fallback owner profile." {
+		t.Fatalf("OwnerProfile empty fallback = %q, want %q", loadedFallback2.OwnerProfile, "Fallback owner profile.")
+	}
+	// Non-empty knowledgeDir OWNER_PROFILE.md takes precedence.
+	if err := os.WriteFile(filepath.Join(kdir, "OWNER_PROFILE.md"), []byte("Primary knowledge owner profile.\n"), 0o644); err != nil {
+		t.Fatalf("write primary OWNER_PROFILE.md: %v", err)
+	}
+
+	// 2. rules/*.md: merge knowledgeDir + configDir deduplicated by basename, split unconditional vs path-gated.
+	for _, d := range []string{filepath.Join(kdir, "rules"), filepath.Join(cfgDir, "rules"), filepath.Join(wtDir, ".ace")} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(kdir, "rules", "01-always.md"), []byte("Knowledge unconditional rule.\n"), 0o644); err != nil {
+		t.Fatalf("write 01-always.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(kdir, "rules", "02-go.md"), []byte("---\npaths:\n  - \"**/*.go\"\n---\nUse explicit errors.\n"), 0o644); err != nil {
+		t.Fatalf("write 02-go.md: %v", err)
+	}
+	// Duplicate basename in configDir must be shadowed by knowledgeDir.
+	if err := os.WriteFile(filepath.Join(cfgDir, "rules", "01-always.md"), []byte("Shadowed config rule.\n"), 0o644); err != nil {
+		t.Fatalf("write shadowed rule: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "rules", "03-config-only.md"), []byte("Config fallback unconditional rule.\n"), 0o644); err != nil {
+		t.Fatalf("write 03-config-only.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "rules", "04-nix.md"), []byte("---\npaths: [\"**/*.nix\"]\n---\nKeep flake pure.\n"), 0o644); err != nil {
+		t.Fatalf("write 04-nix.md: %v", err)
+	}
+
+	// 3. Global facts with metadata comments + >8 KiB tail cap, and repo facts with >8 KiB tail cap.
+	var gBuf strings.Builder
+	gBuf.WriteString("# Global Operational Facts\n\n## Verified Facts (Auto-Appended)\n\n")
+	for i := 1; i <= 200; i++ {
+		fmt.Fprintf(&gBuf, "- <!-- ace-fact:id=01ARZ3NDEKTSV4RRFFQ69G5FAV ts=%d --> Global fact #%03d padding %s\n", 1700000000+i, i, strings.Repeat("g", 60))
+	}
+	if err := os.WriteFile(filepath.Join(kdir, knowledge.GlobalFactsFileName), []byte(gBuf.String()), 0o644); err != nil {
+		t.Fatalf("write global facts.md: %v", err)
+	}
+
+	var pBuf strings.Builder
+	pBuf.WriteString("# Repository Facts\n\n## Verified Facts (Auto-Appended)\n\n")
+	for i := 1; i <= 200; i++ {
+		fmt.Fprintf(&pBuf, "- Repo fact #%03d padding %s\n", i, strings.Repeat("p", 60))
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".ace", "facts.md"), []byte(pBuf.String()), 0o644); err != nil {
+		t.Fatalf("write repo facts.md: %v", err)
+	}
+
+	loaded, err := knowledge.LoadSessionKnowledge(kdir, cfgDir, wtDir)
+	if err != nil {
+		t.Fatalf("LoadSessionKnowledge: %v", err)
+	}
+	if loaded.OwnerProfile != "Primary knowledge owner profile." {
+		t.Fatalf("OwnerProfile = %q", loaded.OwnerProfile)
+	}
+	if len(loaded.UnconditionalRules) != 2 {
+		t.Fatalf("UnconditionalRules len=%d, want 2: %+v", len(loaded.UnconditionalRules), loaded.UnconditionalRules)
+	}
+	if loaded.UnconditionalRules[0].Name != "01-always" || !strings.Contains(loaded.UnconditionalRules[0].Body, "Knowledge unconditional rule.") {
+		t.Fatalf("unexpected UnconditionalRules[0]: %+v", loaded.UnconditionalRules[0])
+	}
+	if loaded.UnconditionalRules[1].Name != "03-config-only" {
+		t.Fatalf("unexpected UnconditionalRules[1]: %+v", loaded.UnconditionalRules[1])
+	}
+	if len(loaded.PathGatedRules) != 2 {
+		t.Fatalf("PathGatedRules len=%d, want 2: %+v", len(loaded.PathGatedRules), loaded.PathGatedRules)
+	}
+	if loaded.PathGatedRules[0].Name != "02-go" || loaded.PathGatedRules[1].Name != "04-nix" {
+		t.Fatalf("unexpected PathGatedRules: %+v", loaded.PathGatedRules)
+	}
+
+	// Global facts: metadata stripped, tail-capped <= 8 KiB, keeps newest line #200, drops oldest #001.
+	if len(loaded.GlobalFacts) == 0 || len(loaded.GlobalFacts) > knowledge.MaxInjectedFactsBytes {
+		t.Fatalf("GlobalFacts len=%d, want 1..%d", len(loaded.GlobalFacts), knowledge.MaxInjectedFactsBytes)
+	}
+	if strings.Contains(loaded.GlobalFacts, "<!-- ace-fact:") {
+		t.Fatalf("GlobalFacts still contains metadata comment: %q", loaded.GlobalFacts)
+	}
+	if !strings.Contains(loaded.GlobalFacts, "- Global fact #200") {
+		t.Fatalf("GlobalFacts missing newest entry #200")
+	}
+	if strings.Contains(loaded.GlobalFacts, "- Global fact #001") {
+		t.Fatalf("GlobalFacts should have dropped oldest entry #001")
+	}
+	if !strings.HasPrefix(loaded.GlobalFacts, "- Global fact #") {
+		t.Fatalf("GlobalFacts did not break on clean line boundary: prefix=%q", loaded.GlobalFacts[:min(40, len(loaded.GlobalFacts))])
+	}
+
+	// Repo facts: tail-capped <= 8 KiB, keeps newest line #200, drops oldest #001.
+	if len(loaded.ProjectFacts) == 0 || len(loaded.ProjectFacts) > knowledge.MaxInjectedFactsBytes {
+		t.Fatalf("ProjectFacts len=%d, want 1..%d", len(loaded.ProjectFacts), knowledge.MaxInjectedFactsBytes)
+	}
+	if !strings.Contains(loaded.ProjectFacts, "- Repo fact #200") {
+		t.Fatalf("ProjectFacts missing newest entry #200")
+	}
+	if strings.Contains(loaded.ProjectFacts, "- Repo fact #001") {
+		t.Fatalf("ProjectFacts should have dropped oldest entry #001")
+	}
+
+	// 4. BuildKnowledgeStaticPrefix: interactive vs non-interactive, deterministic ordering, no path-gated rules.
+	interactivePrefix := knowledge.BuildKnowledgeStaticPrefix("Base system prefix.", loaded, true)
+	nonInteractivePrefix := knowledge.BuildKnowledgeStaticPrefix("Base system prefix.", loaded, false)
+
+	wantOrder := []string{
+		"Base system prefix.",
+		"## Owner Profile\nPrimary knowledge owner profile.",
+		"## Rule: 01-always\nKnowledge unconditional rule.",
+		"## Rule: 03-config-only\nConfig fallback unconditional rule.",
+		"## Global Operational Facts\n",
+		"## Repository Verified Facts\n",
+		"## Operational Learning Discipline\n",
+	}
+	prevIdx := -1
+	for _, needle := range wantOrder {
+		idx := strings.Index(interactivePrefix, needle)
+		if idx < 0 {
+			t.Fatalf("interactive prefix missing %q", needle)
+		}
+		if idx <= prevIdx {
+			t.Fatalf("interactive prefix section %q out of order (idx=%d <= prev=%d)", needle, idx, prevIdx)
+		}
+		prevIdx = idx
+	}
+	if strings.Contains(interactivePrefix, "02-go") || strings.Contains(interactivePrefix, "04-nix") {
+		t.Fatalf("path-gated rules must not be included in static prefix")
+	}
+	if strings.Contains(interactivePrefix, "Shadowed config rule.") {
+		t.Fatalf("shadowed config rule leaked into static prefix")
+	}
+	if strings.Contains(nonInteractivePrefix, "## Operational Learning Discipline") {
+		t.Fatalf("non-interactive prefix must not include Operational Learning Discipline")
+	}
+	if !strings.Contains(nonInteractivePrefix, "## Owner Profile\nPrimary knowledge owner profile.") {
+		t.Fatalf("non-interactive prefix missing Owner Profile")
+	}
+}

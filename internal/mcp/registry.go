@@ -265,11 +265,19 @@ func builtinToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_fact_append",
-					Description: "Append a linted verified fact to <worktree>/.ace/facts.md and commit it under repo locks.",
+					Description: "Append a linted single-line verified fact to repository .ace/facts.md (scope=\"project\") or global <knowledge_dir>/facts.md (scope=\"global\", interactive sessions only).",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"entry": map[string]any{"type": "string"},
+							"entry": map[string]any{
+								"type":        "string",
+								"description": "Concise single-line operational fact without newlines, secrets, or /tmp/ paths.",
+							},
+							"scope": map[string]any{
+								"type":        "string",
+								"enum":        []string{"project", "global"},
+								"description": "Target ledger: \"project\" (default) appends to repository .ace/facts.md and commits under repo locks; \"global\" appends to <knowledge_dir>/facts.md (interactive sessions only).",
+							},
 						},
 						"required": []string{"entry"},
 					},

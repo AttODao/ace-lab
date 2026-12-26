@@ -318,20 +318,53 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
 		Entry string `json:"entry"`
+		Scope string `json:"scope,omitempty"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
 	}
+	scope := strings.ToLower(strings.TrimSpace(args.Scope))
+	switch scope {
+	case "", "project", "global":
+	default:
+		return fmt.Sprintf("ace_fact_append: invalid scope %q (must be \"project\" or \"global\")", args.Scope), true
+	}
+
 	state.mu.Lock()
 	pctx := state.Policy
+	interactive := state.Interactive
 	state.mu.Unlock()
 
-	if pctx.PrimaryProjectID == nil || *pctx.PrimaryProjectID == "" {
-		return "ace_fact_append: refused on Projectless General session (no git repository)", true
-	}
 	kopts := s.knowledgeOpts
 	if kopts.Clock == nil {
 		kopts.Clock = s.clock
+	}
+
+	if scope == "global" {
+		if !interactive {
+			return "ace_fact_append: scope=global is only permitted in interactive sessions", true
+		}
+		kdir := strings.TrimSpace(s.knowledgeDir)
+		if kdir == "" {
+			return "ace_fact_append: global knowledge directory is not configured", true
+		}
+		id, err := knowledge.AppendGlobalFact(ctx, kdir, args.Entry, kopts)
+		if err != nil {
+			return fmt.Sprintf("ace_fact_append: %v", err), true
+		}
+		b, merr := json.Marshal(map[string]string{
+			"fact_id": id,
+			"scope":   "global",
+			"path":    knowledge.GlobalFactsFileName,
+		})
+		if merr != nil {
+			return fmt.Sprintf("ace_fact_append: marshal result: %v", merr), true
+		}
+		return string(b), false
+	}
+
+	if pctx.PrimaryProjectID == nil || *pctx.PrimaryProjectID == "" {
+		return "ace_fact_append: refused on Projectless General session (no git repository)", true
 	}
 	sha, err := knowledge.AppendFact(ctx, pctx.WorktreePath, args.Entry, kopts)
 	if err != nil {
