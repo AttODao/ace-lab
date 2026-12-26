@@ -1053,3 +1053,291 @@ activity_timeout_s = -1
 		t.Fatalf("negative activity_timeout_s err = %v, want ErrInvalidConfig", err)
 	}
 }
+
+func boolPtr(b bool) *bool { return &b }
+
+func TestModelCatalogValidationNormalizationAndLookup(t *testing.T) {
+	t.Run("normalization and valid catalog with roles", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		e.Engines["eng2"] = EngineSpec{Command: "acp2"}
+		r.Roles[RoleArchitect] = RoleBinding{Engine: "eng", Model: "m-high", DefaultEffort: "high", BehaviorProfile: "base"}
+		r.Roles[RoleImplementer] = RoleBinding{Engine: "eng", Model: "m-high", DefaultEffort: "medium", BehaviorProfile: "base"}
+		r.Roles[RoleReviewer] = RoleBinding{Engine: "eng", Model: "m-high", DefaultEffort: "high", BehaviorProfile: "rev", Vision: true}
+		r.Roles[RoleFast] = RoleBinding{Engine: "eng", Model: "m-low", DefaultEffort: "low", BehaviorProfile: "base"}
+		r.Models = []ModelCatalogEntry{
+			{
+				Model:           "m-high",
+				DisplayName:     "Model High",
+				Engine:          "eng",
+				BehaviorProfile: "base",
+				Efforts:         []string{"low", "medium", "high", "xhigh"},
+				// Empty DefaultEffort must normalize to "high" when "high" is present.
+				Vision: boolPtr(true),
+			},
+			{
+				Model:           "m-low",
+				DisplayName:     "Model Low",
+				Engine:          "eng",
+				BehaviorProfile: "base",
+				Efforts:         []string{"low", "medium"},
+				// Empty DefaultEffort must normalize to Efforts[0] ("low") when "high" is absent.
+			},
+			{
+				Model:           "m-none",
+				DisplayName:     "Model Effortless",
+				Engine:          "eng2",
+				BehaviorProfile: "base",
+				Efforts:         []string{},
+			},
+		}
+
+		revProf := baseRawProfile("rev")
+		revProf.EditStrategy.Mode = strPtr("read_only")
+
+		profiles, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base"), revProf})
+		if err != nil {
+			t.Fatalf("ResolveAndValidateAll valid catalog: %v", err)
+		}
+		if r.Models[0].DefaultEffort != "high" {
+			t.Fatalf("Models[0].DefaultEffort = %q, want high", r.Models[0].DefaultEffort)
+		}
+		if r.Models[1].DefaultEffort != "low" {
+			t.Fatalf("Models[1].DefaultEffort = %q, want low", r.Models[1].DefaultEffort)
+		}
+		if r.Models[2].DefaultEffort != "" {
+			t.Fatalf("Models[2].DefaultEffort = %q, want empty", r.Models[2].DefaultEffort)
+		}
+
+		// Verify IsValidEffortLevel bounds.
+		for _, okLevel := range []string{"low", "medium", "high", "xhigh"} {
+			if !IsValidEffortLevel(okLevel) {
+				t.Fatalf("IsValidEffortLevel(%q) = false, want true", okLevel)
+			}
+		}
+		for _, badLevel := range []string{"", "LOW", "max", "ultra"} {
+			if IsValidEffortLevel(badLevel) {
+				t.Fatalf("IsValidEffortLevel(%q) = true, want false", badLevel)
+			}
+		}
+
+		// ResolvedModelCatalog with explicit Models + extra OptionalProfiles (sorted, ignoring read_only and duplicates).
+		r.OptionalProfiles = map[string]RoleBinding{
+			"z_opt":   {Engine: "eng2", Model: "m-opt-z", BehaviorProfile: "base"},
+			"a_opt":   {Engine: "eng2", Model: "m-opt-a", DefaultEffort: "medium", BehaviorProfile: "base", Vision: true},
+			"dup_opt": {Engine: "eng2", Model: "m-none", BehaviorProfile: "base"},
+			"ro_opt":  {Engine: "eng2", Model: "m-opt-ro", BehaviorProfile: "rev"},
+		}
+		bundle := Bundle{Daemon: d, Engines: e, Routing: r, Profiles: profiles}
+		cat := bundle.ResolvedModelCatalog()
+		wantOrder := []string{"m-high", "m-low", "m-none", "m-opt-a", "m-opt-z"}
+		if len(cat) != len(wantOrder) {
+			t.Fatalf("catalog len = %d (%+v), want %d", len(cat), cat, len(wantOrder))
+		}
+		for i, wantModel := range wantOrder {
+			if cat[i].Model != wantModel {
+				t.Fatalf("catalog[%d].Model = %q, want %q", i, cat[i].Model, wantModel)
+			}
+		}
+		if cat[3].DefaultEffort != "medium" || cat[3].Vision == nil || !*cat[3].Vision {
+			t.Fatalf("optional profile a_opt did not propagate effort/vision: %+v", cat[3])
+		}
+		// Mutating returned Efforts slice must not affect Bundle.Routing.Models.
+		cat[0].Efforts[0] = "mutated"
+		if bundle.Routing.Models[0].Efforts[0] != "low" {
+			t.Fatalf("ResolvedModelCatalog did not clone Efforts slice: %v", bundle.Routing.Models[0].Efforts)
+		}
+
+		// FindModelCatalogEntry exact engine vs empty engine lookup.
+		if got, ok := bundle.FindModelCatalogEntry("eng2", "m-none"); !ok || got.Engine != "eng2" || got.Model != "m-none" {
+			t.Fatalf("FindModelCatalogEntry(eng2, m-none) = (%+v, %v)", got, ok)
+		}
+		if _, ok := bundle.FindModelCatalogEntry("eng", "m-none"); ok {
+			t.Fatal("FindModelCatalogEntry(eng, m-none) matched wrong engine")
+		}
+		if got, ok := bundle.FindModelCatalogEntry("", "m-none"); !ok || got.Engine != "eng2" {
+			t.Fatalf("FindModelCatalogEntry('', m-none) = (%+v, %v)", got, ok)
+		}
+		if _, ok := bundle.FindModelCatalogEntry("", "nonexistent"); ok {
+			t.Fatal("FindModelCatalogEntry('', nonexistent) unexpectedly matched")
+		}
+	})
+
+	t.Run("validation rejections", func(t *testing.T) {
+		revProf := baseRawProfile("rev")
+		revProf.EditStrategy.Mode = strPtr("read_only")
+
+		cases := []struct {
+			name    string
+			mutate  func(e *EnginesConfig, r *RoutingConfig)
+			wantErr error
+			substr  string
+		}{
+			{
+				name: "invalid effort level",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "m1", BehaviorProfile: "base", Efforts: []string{"low", "turbo"}}}
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "turbo",
+			},
+			{
+				name: "duplicate effort level",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "m1", BehaviorProfile: "base", Efforts: []string{"low", "low"}}}
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "duplicate effort",
+			},
+			{
+				name: "default_effort outside efforts",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "m1", BehaviorProfile: "base", Efforts: []string{"low", "medium"}, DefaultEffort: "xhigh"}}
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "default_effort",
+			},
+			{
+				name: "default_effort on effortless model",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "m1", BehaviorProfile: "base", Efforts: []string{}, DefaultEffort: "high"}}
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "efforts is empty",
+			},
+			{
+				name: "duplicate engine model pair",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{
+						{Engine: "eng", Model: "m1", BehaviorProfile: "base"},
+						{Engine: "eng", Model: "m1", BehaviorProfile: "base"},
+					}
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "duplicate model",
+			},
+			{
+				name: "disallowed model in catalog",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.DisallowModels = []string{"banned-*"}
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "banned-v1", BehaviorProfile: "base"}}
+				},
+				wantErr: ErrDisallowedModel,
+				substr:  "banned-v1",
+			},
+			{
+				name: "read_only profile in interactive catalog",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "m1", BehaviorProfile: "rev"}}
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "read_only",
+			},
+			{
+				name: "undefined engine in catalog",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "ghost", Model: "m1", BehaviorProfile: "base"}}
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "undefined engine",
+			},
+			{
+				name: "undefined behavior_profile in catalog",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "m1", BehaviorProfile: "ghost"}}
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "undefined behavior_profile",
+			},
+			{
+				name: "invalid role default_effort",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					b := r.Roles[RoleFast]
+					b.DefaultEffort = "extreme"
+					r.Roles[RoleFast] = b
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "roles.fast.default_effort",
+			},
+			{
+				name: "role default_effort on effortless catalog model",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "m1", BehaviorProfile: "base", Efforts: []string{}}}
+					b := r.Roles[RoleImplementer]
+					b.DefaultEffort = "high"
+					r.Roles[RoleImplementer] = b
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "effortless catalog model",
+			},
+			{
+				name: "role default_effort outside catalog efforts",
+				mutate: func(_ *EnginesConfig, r *RoutingConfig) {
+					r.Models = []ModelCatalogEntry{{Engine: "eng", Model: "m1", BehaviorProfile: "base", Efforts: []string{"low", "medium"}}}
+					b := r.Roles[RoleArchitect]
+					b.DefaultEffort = "xhigh"
+					r.Roles[RoleArchitect] = b
+				},
+				wantErr: ErrInvalidConfig,
+				substr:  "not in catalog efforts",
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				d, e, r := minimalValidBundle(t)
+				tc.mutate(&e, &r)
+				_, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base"), revProf})
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("err = %v, want %v", err, tc.wantErr)
+				}
+				if tc.substr != "" && !strings.Contains(err.Error(), tc.substr) {
+					t.Fatalf("err = %q, missing %q", err.Error(), tc.substr)
+				}
+			})
+		}
+	})
+
+	t.Run("ResolvedModelCatalog fallback when Models is empty", func(t *testing.T) {
+		d, e, r := minimalValidBundle(t)
+		e.Engines["eng2"] = EngineSpec{Command: "acp2"}
+		r.Roles = map[RoleID]RoleBinding{
+			RoleImplementer: {Engine: "eng", Model: "m-impl", DefaultEffort: "high", BehaviorProfile: "base"},
+			RoleArchitect:   {Engine: "eng", Model: "m-arch", DefaultEffort: "medium", BehaviorProfile: "base"},
+			RoleFast:        {Engine: "eng", Model: "m-fast", DefaultEffort: "low", BehaviorProfile: "base"},
+			RoleReviewer:    {Engine: "eng", Model: "m-arch", DefaultEffort: "high", BehaviorProfile: "rev", Vision: true},
+		}
+		r.OptionalProfiles = map[string]RoleBinding{
+			"opt_b":       {Engine: "eng2", Model: "m-b", BehaviorProfile: "base"},
+			"opt_a":       {Engine: "eng2", Model: "m-a", BehaviorProfile: "base"},
+			"opt_ro_only": {Engine: "eng2", Model: "m-ro-only", BehaviorProfile: "rev", Vision: true},
+		}
+		revProf := baseRawProfile("rev")
+		revProf.EditStrategy.Mode = strPtr("read_only")
+
+		profiles, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base"), revProf})
+		if err != nil {
+			t.Fatalf("ResolveAndValidateAll fallback: %v", err)
+		}
+		bundle := Bundle{Daemon: d, Engines: e, Routing: r, Profiles: profiles}
+		cat := bundle.ResolvedModelCatalog()
+		// Expected order: implementer (m-impl), architect (m-arch, with vision propagated from reviewer while keeping base profile),
+		// fast (m-fast), optional sorted (m-a, m-b), then deferred read_only-only (m-ro-only).
+		wantModels := []string{"m-impl", "m-arch", "m-fast", "m-a", "m-b", "m-ro-only"}
+		if len(cat) != len(wantModels) {
+			t.Fatalf("fallback catalog len = %d (%+v), want %d", len(cat), cat, len(wantModels))
+		}
+		for i, wm := range wantModels {
+			if cat[i].Model != wm {
+				t.Fatalf("fallback[%d].Model = %q, want %q", i, cat[i].Model, wm)
+			}
+		}
+		// m-arch must keep non-read_only profile "base" and propagate Vision=true from reviewer.
+		if cat[1].BehaviorProfile != "base" || cat[1].DefaultEffort != "medium" || cat[1].Vision == nil || !*cat[1].Vision {
+			t.Fatalf("m-arch entry = %+v, want profile=base default_effort=medium vision=true", cat[1])
+		}
+		// m-ro-only has no non-read_only entry so it is preserved.
+		if cat[5].BehaviorProfile != "rev" || cat[5].Vision == nil || !*cat[5].Vision {
+			t.Fatalf("m-ro-only entry = %+v, want profile=rev vision=true", cat[5])
+		}
+	})
+}

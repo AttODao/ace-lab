@@ -1,6 +1,6 @@
 profile_id = "gemini-4-fast"
 inherits = "gemini-4"
-match_patterns = ["gemini-helium-*", "*fast*"]
+match_patterns = ["gemini-helium*"]
 
 [prompt_overlay]
 static_prefix_addendum = """

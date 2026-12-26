@@ -2,7 +2,24 @@
 // validation rules, and the injectable Clock interface.
 package config
 
-import "errors"
+import (
+	"errors"
+	"sort"
+)
+
+// ValidEffortLevels enumerates the canonical effort levels supported across engines.
+var ValidEffortLevels = map[string]struct{}{
+	"low":    {},
+	"medium": {},
+	"high":   {},
+	"xhigh":  {},
+}
+
+// IsValidEffortLevel reports whether s is one of the canonical effort levels.
+func IsValidEffortLevel(s string) bool {
+	_, ok := ValidEffortLevels[s]
+	return ok
+}
 
 // RoleID identifies one of the four abstract capability roles.
 type RoleID string
@@ -215,14 +232,27 @@ type RoutingConfig struct {
 	DisallowModels   []string               `toml:"disallow_models"`
 	Roles            map[RoleID]RoleBinding `toml:"roles"`
 	OptionalProfiles map[string]RoleBinding `toml:"optional_profiles"`
+	Models           []ModelCatalogEntry    `toml:"models" json:"models,omitempty"`
 }
 
 // RoleBinding binds a role or optional profile to an engine, model, and behavior profile.
 type RoleBinding struct {
 	Engine          string `toml:"engine"`
 	Model           string `toml:"model"`
+	DefaultEffort   string `toml:"default_effort" json:"default_effort,omitempty"`
 	BehaviorProfile string `toml:"behavior_profile"`
 	Vision          bool   `toml:"vision"`
+}
+
+// ModelCatalogEntry declares an interactive model selectable in the UI or CLI.
+type ModelCatalogEntry struct {
+	Model           string   `toml:"model" json:"model"`
+	DisplayName     string   `toml:"display_name,omitempty" json:"display_name,omitempty"`
+	Engine          string   `toml:"engine" json:"engine"`
+	BehaviorProfile string   `toml:"behavior_profile" json:"behavior_profile"`
+	Efforts         []string `toml:"efforts,omitempty" json:"efforts,omitempty"`
+	DefaultEffort   string   `toml:"default_effort,omitempty" json:"default_effort,omitempty"`
+	Vision          *bool    `toml:"vision,omitempty" json:"vision,omitempty"`
 }
 
 // PromptOverlayConfig configures Layer A static prefix and dynamic tail reanchor templates.
@@ -445,6 +475,7 @@ type PluginManifest struct {
 	Description           string                   `toml:"description"`
 	Engines               map[string]EngineSpec    `toml:"engines"`
 	OptionalProfiles      map[string]RoleBinding   `toml:"optional_profiles"`
+	Models                []ModelCatalogEntry      `toml:"models"`
 	Middleware            []MiddlewareSpec         `toml:"middleware"`
 	Notifications         PluginNotificationsSpec  `toml:"notifications"`
 	ScheduledJobs         []ScheduledJobConfig     `toml:"scheduled_jobs"`
@@ -463,4 +494,153 @@ type Bundle struct {
 	Routing  RoutingConfig
 	Profiles map[string]ModelBehaviorProfile
 	Plugins  []LoadedPlugin
+}
+
+type engineModelKey struct {
+	engine string
+	model  string
+}
+
+func cloneModelCatalogEntry(e ModelCatalogEntry) ModelCatalogEntry {
+	out := e
+	if e.Efforts != nil {
+		out.Efforts = append([]string(nil), e.Efforts...)
+	}
+	if e.Vision != nil {
+		v := *e.Vision
+		out.Vision = &v
+	}
+	return out
+}
+
+func roleBindingToCatalogEntry(rb RoleBinding) ModelCatalogEntry {
+	var visionPtr *bool
+	if rb.Vision {
+		v := true
+		visionPtr = &v
+	}
+	return ModelCatalogEntry{
+		Model:           rb.Model,
+		Engine:          rb.Engine,
+		BehaviorProfile: rb.BehaviorProfile,
+		DefaultEffort:   rb.DefaultEffort,
+		Vision:          visionPtr,
+	}
+}
+
+func (b *Bundle) isReadOnlyProfile(profileID string) bool {
+	if b == nil || b.Profiles == nil {
+		return false
+	}
+	p, ok := b.Profiles[profileID]
+	return ok && p.EditStrategy.Mode == "read_only"
+}
+
+// ResolvedModelCatalog returns the deterministic interactive model catalog for b.
+// When Routing.Models is non-empty, it returns cloned entries from Routing.Models plus any
+// non-read_only OptionalProfiles (sorted by key) whose (engine, model) pair is not already present.
+// When Routing.Models is empty, it falls back to deduplicating (engine, model) across Roles
+// (in canonical order: implementer, architect, fast, reviewer, skipping read_only profiles unless
+// no other entry uses that pair) plus OptionalProfiles (sorted by key), propagating DefaultEffort
+// and Vision.
+func (b *Bundle) ResolvedModelCatalog() []ModelCatalogEntry {
+	if b == nil {
+		return nil
+	}
+
+	optKeys := make([]string, 0, len(b.Routing.OptionalProfiles))
+	for k := range b.Routing.OptionalProfiles {
+		optKeys = append(optKeys, k)
+	}
+	sort.Strings(optKeys)
+
+	if len(b.Routing.Models) > 0 {
+		out := make([]ModelCatalogEntry, 0, len(b.Routing.Models))
+		seen := make(map[engineModelKey]bool, len(b.Routing.Models))
+		for _, m := range b.Routing.Models {
+			seen[engineModelKey{engine: m.Engine, model: m.Model}] = true
+			out = append(out, cloneModelCatalogEntry(m))
+		}
+		for _, k := range optKeys {
+			rb := b.Routing.OptionalProfiles[k]
+			if b.isReadOnlyProfile(rb.BehaviorProfile) {
+				continue
+			}
+			key := engineModelKey{engine: rb.Engine, model: rb.Model}
+			if seen[key] {
+				continue
+			}
+			seen[key] = true
+			out = append(out, roleBindingToCatalogEntry(rb))
+		}
+		return out
+	}
+
+	canonicalRoles := []RoleID{RoleImplementer, RoleArchitect, RoleFast, RoleReviewer}
+	candidates := make([]RoleBinding, 0, len(canonicalRoles)+len(optKeys))
+	for _, role := range canonicalRoles {
+		if rb, ok := b.Routing.Roles[role]; ok {
+			candidates = append(candidates, rb)
+		}
+	}
+	for _, k := range optKeys {
+		candidates = append(candidates, b.Routing.OptionalProfiles[k])
+	}
+
+	out := make([]ModelCatalogEntry, 0, len(candidates))
+	indexByKey := make(map[engineModelKey]int, len(candidates))
+	var readOnlyDeferred []RoleBinding
+
+	propagate := func(idx int, rb RoleBinding) {
+		if out[idx].DefaultEffort == "" && rb.DefaultEffort != "" {
+			out[idx].DefaultEffort = rb.DefaultEffort
+		}
+		if (out[idx].Vision == nil || !*out[idx].Vision) && rb.Vision {
+			v := true
+			out[idx].Vision = &v
+		}
+	}
+
+	for _, rb := range candidates {
+		if b.isReadOnlyProfile(rb.BehaviorProfile) {
+			readOnlyDeferred = append(readOnlyDeferred, rb)
+			continue
+		}
+		key := engineModelKey{engine: rb.Engine, model: rb.Model}
+		if idx, exists := indexByKey[key]; exists {
+			propagate(idx, rb)
+			continue
+		}
+		indexByKey[key] = len(out)
+		out = append(out, roleBindingToCatalogEntry(rb))
+	}
+
+	for _, rb := range readOnlyDeferred {
+		key := engineModelKey{engine: rb.Engine, model: rb.Model}
+		if idx, exists := indexByKey[key]; exists {
+			propagate(idx, rb)
+			continue
+		}
+		indexByKey[key] = len(out)
+		out = append(out, roleBindingToCatalogEntry(rb))
+	}
+
+	return out
+}
+
+// FindModelCatalogEntry finds a catalog entry matching exact (engineID, modelID) when engineID != "",
+// or the first entry matching modelID when engineID == "".
+func (b *Bundle) FindModelCatalogEntry(engineID, modelID string) (ModelCatalogEntry, bool) {
+	if b == nil || modelID == "" {
+		return ModelCatalogEntry{}, false
+	}
+	for _, entry := range b.ResolvedModelCatalog() {
+		if entry.Model != modelID {
+			continue
+		}
+		if engineID == "" || entry.Engine == engineID {
+			return entry, true
+		}
+	}
+	return ModelCatalogEntry{}, false
 }

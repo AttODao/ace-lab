@@ -684,3 +684,119 @@ endpoint = "not-a-url"
 		t.Fatalf("expected invalid endpoint error, got %v", err)
 	}
 }
+
+func TestPluginModelsCatalogMergeAndCollision(t *testing.T) {
+	tmp := t.TempDir()
+	cfgDir := filepath.Join(tmp, "cfg")
+	writeMinimalCoreConfig(t, cfgDir, "")
+	// Add a base [[models]] entry to routing.toml.
+	routingPath := filepath.Join(cfgDir, "routing.toml")
+	existingRouting, err := os.ReadFile(routingPath)
+	if err != nil {
+		t.Fatalf("read routing.toml: %v", err)
+	}
+	baseWithModels := string(existingRouting) + `
+[[models]]
+model = "base-model"
+display_name = "Base Model"
+engine = "core-acp"
+behavior_profile = "base-prof"
+efforts = ["low", "high"]
+default_effort = "high"
+`
+	writeFileStrict(t, routingPath, baseWithModels)
+
+	// Enabled plugin contributing a new model + omitted default_effort (should normalize to "high").
+	pGood := filepath.Join(tmp, "p-good")
+	writeFileStrict(t, filepath.Join(pGood, "plugin.toml"), `
+id = "good-models"
+version = "1.0.0"
+
+[engines.extra-acp]
+command = "true"
+args = ["acp"]
+
+[[models]]
+model = "extra-model-1"
+display_name = "Extra Model 1"
+engine = "extra-acp"
+behavior_profile = "base-prof"
+efforts = ["low", "medium", "high"]
+
+[[models]]
+model = "extra-model-2"
+display_name = "Extra Model 2"
+engine = "extra-acp"
+behavior_profile = "base-prof"
+efforts = []
+`)
+
+	// Disabled plugin with colliding model must be ignored.
+	pDisabled := filepath.Join(tmp, "p-disabled")
+	writeFileStrict(t, filepath.Join(pDisabled, "plugin.toml"), `
+id = "disabled-models"
+enabled = false
+
+[[models]]
+model = "base-model"
+engine = "core-acp"
+behavior_profile = "base-prof"
+`)
+
+	bundle, err := LoadConfigBundleWithPlugins(cfgDir, nil, []string{pGood, pDisabled})
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPlugins valid models: %v", err)
+	}
+	if len(bundle.Routing.Models) != 3 {
+		t.Fatalf("len(Routing.Models) = %d, want 3 (%+v)", len(bundle.Routing.Models), bundle.Routing.Models)
+	}
+	got, ok := bundle.FindModelCatalogEntry("extra-acp", "extra-model-1")
+	if !ok {
+		t.Fatal("missing merged plugin model extra-model-1")
+	}
+	if got.DefaultEffort != "high" || got.DisplayName != "Extra Model 1" {
+		t.Fatalf("merged model = %+v, want DefaultEffort=high DisplayName='Extra Model 1'", got)
+	}
+
+	// Collision with base routing.toml [[models]] must fail with ErrInvalidConfig.
+	pDupBase := filepath.Join(tmp, "p-dup-base")
+	writeFileStrict(t, filepath.Join(pDupBase, "plugin.toml"), `
+id = "dup-base-model"
+
+[[models]]
+model = "base-model"
+engine = "core-acp"
+behavior_profile = "base-prof"
+`)
+	if _, err := LoadConfigBundleWithPlugins(cfgDir, nil, []string{pDupBase}); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "duplicate model") {
+		t.Fatalf("base collision err = %v, want ErrInvalidConfig with duplicate model", err)
+	}
+
+	// Collision between two enabled plugins must fail with ErrInvalidConfig.
+	pDupPeer := filepath.Join(tmp, "p-dup-peer")
+	writeFileStrict(t, filepath.Join(pDupPeer, "plugin.toml"), `
+id = "dup-peer-model"
+
+[[models]]
+model = "extra-model-1"
+engine = "extra-acp"
+behavior_profile = "base-prof"
+`)
+	if _, err := LoadConfigBundleWithPlugins(cfgDir, nil, []string{pGood, pDupPeer}); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "duplicate model") {
+		t.Fatalf("peer collision err = %v, want ErrInvalidConfig with duplicate model", err)
+	}
+
+	// Disallowed model in plugin [[models]] must fail with ErrDisallowedModel.
+	pDisallowed := filepath.Join(tmp, "p-disallowed")
+	writeFileStrict(t, filepath.Join(pDisallowed, "plugin.toml"), `
+id = "disallowed-model-plugin"
+
+[[models]]
+model = "claude-opus-9"
+engine = "core-acp"
+behavior_profile = "base-prof"
+`)
+	if _, err := LoadConfigBundleWithPlugins(cfgDir, nil, []string{pDisallowed}); !errors.Is(err, ErrDisallowedModel) {
+		t.Fatalf("disallowed plugin model err = %v, want ErrDisallowedModel", err)
+	}
+}

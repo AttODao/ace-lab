@@ -23,6 +23,7 @@ type rawPluginManifest struct {
 	Description           string                     `toml:"description"`
 	Engines               map[string]EngineSpec      `toml:"engines"`
 	OptionalProfiles      map[string]RoleBinding     `toml:"optional_profiles"`
+	Models                []ModelCatalogEntry        `toml:"models"`
 	Middleware            []rawMiddlewareSpec        `toml:"middleware"`
 	Notifications         rawPluginNotificationsSpec `toml:"notifications"`
 	ScheduledJobs         []ScheduledJobConfig       `toml:"scheduled_jobs"`
@@ -63,6 +64,11 @@ func (r *rawPluginManifest) toPluginManifest() PluginManifest {
 		}
 	}
 
+	models := make([]ModelCatalogEntry, len(r.Models))
+	for i, mc := range r.Models {
+		models[i] = cloneModelCatalogEntry(mc)
+	}
+
 	return PluginManifest{
 		ID:                    r.ID,
 		Version:               r.Version,
@@ -70,6 +76,7 @@ func (r *rawPluginManifest) toPluginManifest() PluginManifest {
 		Description:           r.Description,
 		Engines:               r.Engines,
 		OptionalProfiles:      r.OptionalProfiles,
+		Models:                models,
 		Middleware:            middlewares,
 		Notifications:         PluginNotificationsSpec{Webhooks: webhooks},
 		ScheduledJobs:         append([]ScheduledJobConfig(nil), r.ScheduledJobs...),
@@ -371,6 +378,10 @@ func loadAndMergePlugins(
 	for _, rule := range daemon.Approvals.AllowProbeCommands {
 		probeBins[rule.Binary] = true
 	}
+	seenModels := make(map[engineModelKey]bool, len(routing.Models))
+	for _, mc := range routing.Models {
+		seenModels[engineModelKey{engine: mc.Engine, model: mc.Model}] = true
+	}
 	overrideOwner := make(map[string]string)
 	pluginDefinedGroupMap := false
 
@@ -429,6 +440,16 @@ func loadAndMergePlugins(
 				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate optional_profile %q", ErrInvalidConfig, m.ID, k)
 			}
 			routing.OptionalProfiles[k] = m.OptionalProfiles[k]
+		}
+
+		// Merge model catalog entries (reject duplicate (engine, model) collisions).
+		for _, mc := range m.Models {
+			key := engineModelKey{engine: mc.Engine, model: mc.Model}
+			if seenModels[key] {
+				return nil, false, fmt.Errorf("%w: plugin %q defines duplicate model (%q, %q)", ErrInvalidConfig, m.ID, mc.Engine, mc.Model)
+			}
+			seenModels[key] = true
+			routing.Models = append(routing.Models, cloneModelCatalogEntry(mc))
 		}
 
 		// Merge middleware.

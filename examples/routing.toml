@@ -3,22 +3,26 @@ disallow_models = []
 [roles.architect]
 engine = "agy-acp"
 model = "gemini-2.5-pro"
+default_effort = "high"
 behavior_profile = "gemini"
 
 [roles.implementer]
 engine = "agy-acp"
 model = "gemini-2.5-pro"
+default_effort = "high"
 behavior_profile = "gemini"
 
 [roles.reviewer]
 engine = "agy-acp"
 model = "gemini-2.5-pro"
+default_effort = "high"
 behavior_profile = "gemini"
 vision = true
 
 [roles.fast]
 engine = "agy-acp"
 model = "gemini-2.5-flash"
+default_effort = "low"
 behavior_profile = "gemini"
 
 [optional_profiles.deepseek]
@@ -40,3 +44,51 @@ behavior_profile = "gpt-codex"
 engine = "local-acp"
 model = "local/qwen3-coder-32b"
 behavior_profile = "local-small"
+
+[[models]]
+model = "gemini-2.5-pro"
+display_name = "Gemini 2.5 Pro"
+engine = "agy-acp"
+behavior_profile = "gemini"
+efforts = ["low", "medium", "high"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-2.5-flash"
+display_name = "Gemini 2.5 Flash"
+engine = "agy-acp"
+behavior_profile = "gemini"
+efforts = ["low", "medium", "high"]
+default_effort = "low"
+vision = true
+
+[[models]]
+model = "deepseek/deepseek-chat"
+display_name = "DeepSeek Chat"
+engine = "opencode-acp"
+behavior_profile = "deepseek"
+efforts = []
+
+[[models]]
+model = "anthropic/claude-sonnet-4"
+display_name = "Claude Sonnet 4"
+engine = "opencode-acp"
+behavior_profile = "claude"
+efforts = ["low", "medium", "high"]
+default_effort = "high"
+
+[[models]]
+model = "openai/codex-mini"
+display_name = "GPT Codex Mini"
+engine = "opencode-acp"
+behavior_profile = "gpt-codex"
+efforts = ["low", "medium", "high"]
+default_effort = "medium"
+
+[[models]]
+model = "local/qwen3-coder-32b"
+display_name = "Qwen3 Coder 32B (Local)"
+engine = "local-acp"
+behavior_profile = "local-small"
+efforts = []

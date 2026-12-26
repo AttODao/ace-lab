@@ -32,6 +32,7 @@ CREATE TABLE sessions (
     role_id                   TEXT NOT NULL DEFAULT 'implementer',
     engine_id                 TEXT NOT NULL,
     model_id                  TEXT NOT NULL,
+    effort                    TEXT NOT NULL DEFAULT '',
     behavior_profile_id       TEXT NOT NULL,
     acp_session_ref           TEXT,
     frozen_prefix_sha256      TEXT,

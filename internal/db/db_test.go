@@ -1175,3 +1175,180 @@ func TestGCUnreferencedBlobsProtectsMultiAttachmentPayloadJSONAndAtomicQueuePosi
 		}
 	}
 }
+
+func TestMigrationV1ToV2SessionsEffortAndInsertRoundTrip(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v1.db")
+
+	// 1. Seed a realistic v1 SQLite database WITHOUT sessions.effort and with an existing session row.
+	legacySQL := strings.Replace(schemaV1SQL, "    effort                    TEXT NOT NULL DEFAULT '',\n", "", 1)
+	if legacySQL == schemaV1SQL {
+		t.Fatal("failed to strip effort column from schemaV1SQL for v1 fixture")
+	}
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v1 fixture: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		if cerr := rawDB.Close(); cerr != nil {
+			t.Errorf("close rawDB: %v", cerr)
+		}
+		t.Fatalf("create schema_migrations: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, legacySQL); err != nil {
+		if cerr := rawDB.Close(); cerr != nil {
+			t.Errorf("close rawDB: %v", cerr)
+		}
+		t.Fatalf("apply legacy v1 schema: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, 1700000000);`); err != nil {
+		if cerr := rawDB.Close(); cerr != nil {
+			t.Errorf("close rawDB: %v", cerr)
+		}
+		t.Fatalf("record v1 migration: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO sessions(
+			id, linked_project_ids, title, source, worktree_path,
+			engine_id, model_id, behavior_profile_id, attention_state, updated_at
+		) VALUES ('s-legacy', '[]', 'Legacy Session', 'web', '/tmp/wt', 'eng', 'mod-v1', 'prof', 'idle', 1700000000);`); err != nil {
+		if cerr := rawDB.Close(); cerr != nil {
+			t.Errorf("close rawDB: %v", cerr)
+		}
+		t.Fatalf("seed legacy session: %v", err)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	// 2. Open with db.Open -> must apply migration v2, preserve existing row with effort='', and record version 2.
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	clk := config.NewFakeClock(time.Unix(1700001000, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open (v1 -> v2): %v", err)
+	}
+
+	var migCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version IN (1, 2);`).Scan(&migCount); err != nil {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("query schema_migrations: %v", err)
+	}
+	if migCount != 2 {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("schema_migrations count for versions 1,2 = %d, want 2", migCount)
+	}
+
+	var legacyTitle, legacyEffort string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT title, effort FROM sessions WHERE id = 's-legacy';`).Scan(&legacyTitle, &legacyEffort); err != nil {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("query migrated legacy session: %v", err)
+	}
+	if legacyTitle != "Legacy Session" || legacyEffort != "" {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("legacy session = (%q, %q), want ('Legacy Session', '')", legacyTitle, legacyEffort)
+	}
+
+	// 3. Verify InsertSessionTx / InsertSession round-trips Effort accurately.
+	if err := store.InsertSession(ctx, SessionRecord{
+		ID:                "s-effort-high",
+		Title:             "High Effort Session",
+		Source:            "web",
+		WorktreePath:      "/tmp/wt-high",
+		RoleID:            "implementer",
+		EngineID:          "eng",
+		ModelID:           "mod-v2",
+		Effort:            "high",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         1700001001,
+	}); err != nil {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("InsertSession high effort: %v", err)
+	}
+	if err := store.InsertSession(ctx, SessionRecord{
+		ID:                "s-effort-empty",
+		Title:             "Effortless Session",
+		Source:            "web",
+		WorktreePath:      "/tmp/wt-empty",
+		RoleID:            "fast",
+		EngineID:          "eng",
+		ModelID:           "mod-v2-none",
+		Effort:            "",
+		BehaviorProfileID: "prof",
+		AttentionState:    "idle",
+		UpdatedAt:         1700001002,
+	}); err != nil {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("InsertSession empty effort: %v", err)
+	}
+
+	var gotHigh, gotEmpty string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT effort FROM sessions WHERE id = 's-effort-high';`).Scan(&gotHigh); err != nil {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("read s-effort-high: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT effort FROM sessions WHERE id = 's-effort-empty';`).Scan(&gotEmpty); err != nil {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("read s-effort-empty: %v", err)
+	}
+	if gotHigh != "high" || gotEmpty != "" {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("round-trip efforts = (%q, %q), want ('high', '')", gotHigh, gotEmpty)
+	}
+
+	// 4. Delete migration v2 record (keeping sessions.effort column) and reopen to prove idempotent table_info check.
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 2;`); err != nil {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+		t.Fatalf("delete v2 marker: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store before reopen: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open idempotent v2 reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := reopened.Close(); cerr != nil {
+			t.Errorf("close reopened store: %v", cerr)
+		}
+	})
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 2;`).Scan(&migCount); err != nil {
+		t.Fatalf("recheck v2 marker: %v", err)
+	}
+	if migCount != 1 {
+		t.Fatalf("v2 marker count after idempotent reopen = %d, want 1", migCount)
+	}
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT effort FROM sessions WHERE id = 's-effort-high';`).Scan(&gotHigh); err != nil {
+		t.Fatalf("recheck s-effort-high after reopen: %v", err)
+	}
+	if gotHigh != "high" {
+		t.Fatalf("s-effort-high after reopen = %q, want high", gotHigh)
+	}
+}

@@ -26,6 +26,7 @@ type SessionRecord struct {
 	RoleID            string
 	EngineID          string
 	ModelID           string
+	Effort            string
 	BehaviorProfileID string
 	AttentionState    string
 	UpdatedAt         int64
@@ -70,12 +71,12 @@ func (s *Store) InsertSessionTx(ctx context.Context, tx *sql.Tx, rec SessionReco
 			id, primary_project_id, linked_project_ids, parent_session_id,
 			active_flow_run_id, flow_node_id, title, source, task_kind, mode,
 			unattended_mode, worktree_path, git_branch, role_id, engine_id,
-			model_id, behavior_profile_id, attention_state, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+			model_id, effort, behavior_profile_id, attention_state, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?);`,
 		rec.ID, rec.PrimaryProjectID, linkedJSON, rec.ParentSessionID,
 		rec.ActiveFlowRunID, rec.FlowNodeID, rec.Title, rec.Source, taskKind, mode,
 		unattended, rec.WorktreePath, rec.GitBranch, roleID, rec.EngineID,
-		rec.ModelID, rec.BehaviorProfileID, attention, updatedAt,
+		rec.ModelID, rec.Effort, rec.BehaviorProfileID, attention, updatedAt,
 	); err != nil {
 		return fmt.Errorf("db: insert session %s: %w", rec.ID, err)
 	}

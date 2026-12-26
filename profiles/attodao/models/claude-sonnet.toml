@@ -1,6 +1,6 @@
 profile_id = "claude-sonnet"
 inherits = "claude"
-match_patterns = ["anthropic/claude-*"]
+match_patterns = ["claude-sonnet-*", "anthropic/claude-*"]
 
 [prompt_overlay]
 static_prefix_addendum = """

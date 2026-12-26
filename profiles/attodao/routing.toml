@@ -2,23 +2,27 @@ disallow_models = ["claude-opus-*"]
 
 [roles.architect]
 engine = "agy-acp"
-model = "gemini-4-carbon-high"
+model = "gemini-4-carbon"
+default_effort = "high"
 behavior_profile = "gemini-4"
 
 [roles.implementer]
 engine = "agy-acp"
-model = "gemini-4-neon-high"
+model = "gemini-4-neon"
+default_effort = "high"
 behavior_profile = "gemini-4"
 
 [roles.reviewer]
 engine = "agy-acp"
-model = "gemini-4-carbon-high"
+model = "gemini-4-carbon"
+default_effort = "high"
 behavior_profile = "gemini-4-reviewer"
 vision = true
 
 [roles.fast]
 engine = "agy-acp"
-model = "gemini-helium-low"
+model = "gemini-helium"
+default_effort = "low"
 behavior_profile = "gemini-4-fast"
 
 [optional_profiles.deepseek_v4]
@@ -30,3 +34,76 @@ behavior_profile = "deepseek-v4"
 engine = "opencode-acp"
 model = "anthropic/claude-sonnet-4-6"
 behavior_profile = "claude-sonnet"
+
+[[models]]
+model = "gemini-4-neon"
+display_name = "Gemini Neon"
+engine = "agy-acp"
+behavior_profile = "gemini-4"
+efforts = ["low", "medium", "high", "xhigh"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-4-carbon"
+display_name = "Gemini Carbon"
+engine = "agy-acp"
+behavior_profile = "gemini-4"
+efforts = ["low", "medium", "high"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-4-hydrogen"
+display_name = "Gemini Hydrogen"
+engine = "agy-acp"
+behavior_profile = "gemini-4"
+efforts = ["low", "medium", "high", "xhigh"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-helium"
+display_name = "Gemini Helium"
+engine = "agy-acp"
+behavior_profile = "gemini-4-fast"
+efforts = ["low", "medium", "high", "xhigh"]
+default_effort = "low"
+vision = true
+
+[[models]]
+model = "claude-sonnet-5-5"
+display_name = "Claude Sonnet 5.5"
+engine = "agy-acp"
+behavior_profile = "claude-sonnet"
+efforts = ["low", "medium", "high"]
+default_effort = "high"
+vision = true
+
+[[models]]
+model = "gemini-pro-orchestrator-neon"
+display_name = "Orchestrator (Neon)"
+engine = "agy-acp"
+behavior_profile = "gemini-4"
+efforts = []
+
+[[models]]
+model = "gemini-pro-orchestrator"
+display_name = "Orchestrator (Carbon)"
+engine = "agy-acp"
+behavior_profile = "gemini-4"
+efforts = []
+
+[[models]]
+model = "deepseek/deepseek-chat"
+display_name = "DeepSeek V4"
+engine = "opencode-acp"
+behavior_profile = "deepseek-v4"
+efforts = []
+
+[[models]]
+model = "anthropic/claude-sonnet-4-6"
+display_name = "Claude Sonnet 4.6 (OpenCode)"
+engine = "opencode-acp"
+behavior_profile = "claude-sonnet"
+efforts = []

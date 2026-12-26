@@ -223,6 +223,80 @@ func OpenReadOnlyArchive(ctx context.Context, archivePath string) (*sql.DB, erro
 	return pool, nil
 }
 
+type dbMigration struct {
+	version int
+	name    string
+	apply   func(ctx context.Context, tx *sql.Tx) error
+}
+
+var dbMigrations = []dbMigration{
+	{
+		version: 1,
+		name:    "0001_v5_core",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, schemaV1SQL); err != nil {
+				return fmt.Errorf("db: apply migration v1: %w", err)
+			}
+			return nil
+		},
+	},
+	{
+		version: 2,
+		name:    "0002_sessions_effort",
+		apply:   applyMigrationV2SessionsEffort,
+	},
+}
+
+func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
+	rows, err := tx.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return false, fmt.Errorf("db: pragma table_info(%s): %w", table, err)
+	}
+	found := false
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if serr := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); serr != nil {
+			if cerr := rows.Close(); cerr != nil {
+				return false, errors.Join(fmt.Errorf("db: scan pragma table_info(%s): %w", table, serr), cerr)
+			}
+			return false, fmt.Errorf("db: scan pragma table_info(%s): %w", table, serr)
+		}
+		if name == column {
+			found = true
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		if cerr := rows.Close(); cerr != nil {
+			return false, errors.Join(fmt.Errorf("db: rows pragma table_info(%s): %w", table, rerr), cerr)
+		}
+		return false, fmt.Errorf("db: rows pragma table_info(%s): %w", table, rerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return false, fmt.Errorf("db: close pragma table_info(%s): %w", table, cerr)
+	}
+	return found, nil
+}
+
+func applyMigrationV2SessionsEffort(ctx context.Context, tx *sql.Tx) error {
+	hasEffort, err := hasTableColumnTx(ctx, tx, "sessions", "effort")
+	if err != nil {
+		return err
+	}
+	if !hasEffort {
+		if _, err := tx.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("db: add sessions.effort column: %w", err)
+		}
+	}
+	return nil
+}
+
 func applyMigrations(ctx context.Context, writer *sql.DB, nowUnix int64) (retErr error) {
 	tx, err := writer.BeginTx(ctx, nil)
 	if err != nil {
@@ -236,16 +310,18 @@ func applyMigrations(ctx context.Context, writer *sql.DB, nowUnix int64) (retErr
 	);`); err != nil {
 		return fmt.Errorf("db: create schema_migrations: %w", err)
 	}
-	var count int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 1;`).Scan(&count); err != nil {
-		return fmt.Errorf("db: check migration v1: %w", err)
-	}
-	if count == 0 {
-		if _, err := tx.ExecContext(ctx, schemaV1SQL); err != nil {
-			return fmt.Errorf("db: apply migration v1: %w", err)
+	for _, m := range dbMigrations {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = ?;`, m.version).Scan(&count); err != nil {
+			return fmt.Errorf("db: check migration v%d (%s): %w", m.version, m.name, err)
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, ?);`, nowUnix); err != nil {
-			return fmt.Errorf("db: record migration v1: %w", err)
+		if count == 0 {
+			if err := m.apply(ctx, tx); err != nil {
+				return fmt.Errorf("db: migration v%d (%s): %w", m.version, m.name, err)
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (?, ?);`, m.version, nowUnix); err != nil {
+				return fmt.Errorf("db: record migration v%d (%s): %w", m.version, m.name, err)
+			}
 		}
 	}
 	if err := tx.Commit(); err != nil {

@@ -96,6 +96,9 @@ func ValidateRoutingStandalone(cfg *RoutingConfig) error {
 		if strings.TrimSpace(b.BehaviorProfile) == "" {
 			return fmt.Errorf("%w: %s.behavior_profile is empty", ErrInvalidConfig, scope)
 		}
+		if b.DefaultEffort != "" && !IsValidEffortLevel(b.DefaultEffort) {
+			return fmt.Errorf("%w: %s.default_effort %q invalid", ErrInvalidConfig, scope, b.DefaultEffort)
+		}
 		for _, pat := range cfg.DisallowModels {
 			matched, err := glob.MatchGlobstar(pat, b.Model)
 			if err != nil {
@@ -107,13 +110,111 @@ func ValidateRoutingStandalone(cfg *RoutingConfig) error {
 		}
 		return nil
 	}
-	for role, b := range cfg.Roles {
-		if err := checkBinding("roles."+string(role), b); err != nil {
+
+	catalogByKey := make(map[engineModelKey]ModelCatalogEntry, len(cfg.Models))
+	for i := range cfg.Models {
+		m := &cfg.Models[i]
+		scope := fmt.Sprintf("models[%d]", i)
+		if strings.TrimSpace(m.Engine) == "" {
+			return fmt.Errorf("%w: %s.engine is empty", ErrInvalidConfig, scope)
+		}
+		if strings.TrimSpace(m.Model) == "" {
+			return fmt.Errorf("%w: %s.model is empty", ErrInvalidConfig, scope)
+		}
+		if strings.TrimSpace(m.BehaviorProfile) == "" {
+			return fmt.Errorf("%w: %s.behavior_profile is empty", ErrInvalidConfig, scope)
+		}
+		for _, pat := range cfg.DisallowModels {
+			matched, err := glob.MatchGlobstar(pat, m.Model)
+			if err != nil {
+				return fmt.Errorf("%w: disallow_models %q: %v", ErrInvalidConfig, pat, err)
+			}
+			if matched {
+				return fmt.Errorf("%w: %s model %q matches disallow pattern %q", ErrDisallowedModel, scope, m.Model, pat)
+			}
+		}
+		key := engineModelKey{engine: m.Engine, model: m.Model}
+		if _, dup := catalogByKey[key]; dup {
+			return fmt.Errorf("%w: %s defines duplicate model (%q, %q)", ErrInvalidConfig, scope, m.Engine, m.Model)
+		}
+		seenEfforts := make(map[string]bool, len(m.Efforts))
+		for _, eff := range m.Efforts {
+			if !IsValidEffortLevel(eff) {
+				return fmt.Errorf("%w: %s.efforts contains invalid effort %q", ErrInvalidConfig, scope, eff)
+			}
+			if seenEfforts[eff] {
+				return fmt.Errorf("%w: %s.efforts contains duplicate effort %q", ErrInvalidConfig, scope, eff)
+			}
+			seenEfforts[eff] = true
+		}
+		if len(m.Efforts) == 0 {
+			if m.DefaultEffort != "" {
+				return fmt.Errorf("%w: %s.default_effort %q not allowed when efforts is empty", ErrInvalidConfig, scope, m.DefaultEffort)
+			}
+		} else {
+			if m.DefaultEffort != "" {
+				if !seenEfforts[m.DefaultEffort] {
+					return fmt.Errorf("%w: %s.default_effort %q is not in efforts %v", ErrInvalidConfig, scope, m.DefaultEffort, m.Efforts)
+				}
+			} else {
+				if seenEfforts["high"] {
+					m.DefaultEffort = "high"
+				} else {
+					m.DefaultEffort = m.Efforts[0]
+				}
+			}
+		}
+		catalogByKey[key] = *m
+	}
+
+	checkBindingEffortAgainstCatalog := func(scope string, b RoleBinding) error {
+		entry, ok := catalogByKey[engineModelKey{engine: b.Engine, model: b.Model}]
+		if !ok {
+			return nil
+		}
+		if len(entry.Efforts) == 0 {
+			if b.DefaultEffort != "" {
+				return fmt.Errorf("%w: %s.default_effort %q not allowed for effortless catalog model (%q, %q)", ErrInvalidConfig, scope, b.DefaultEffort, b.Engine, b.Model)
+			}
+			return nil
+		}
+		if b.DefaultEffort != "" {
+			found := false
+			for _, eff := range entry.Efforts {
+				if eff == b.DefaultEffort {
+					found = true
+					break
+				}
+			}
+			if !found {
+				return fmt.Errorf("%w: %s.default_effort %q not in catalog efforts %v for (%q, %q)", ErrInvalidConfig, scope, b.DefaultEffort, entry.Efforts, b.Engine, b.Model)
+			}
+		}
+		return nil
+	}
+
+	for _, rk := range roleKeys {
+		b := cfg.Roles[RoleID(rk)]
+		scope := "roles." + rk
+		if err := checkBinding(scope, b); err != nil {
+			return err
+		}
+		if err := checkBindingEffortAgainstCatalog(scope, b); err != nil {
 			return err
 		}
 	}
-	for name, b := range cfg.OptionalProfiles {
-		if err := checkBinding("optional_profiles."+name, b); err != nil {
+	optKeys := make([]string, 0, len(cfg.OptionalProfiles))
+	for name := range cfg.OptionalProfiles {
+		optKeys = append(optKeys, name)
+	}
+	sort.Strings(optKeys)
+	for _, name := range optKeys {
+		b := cfg.OptionalProfiles[name]
+		scope := "optional_profiles." + name
+		if err := checkBinding(scope, b); err != nil {
+			return err
+		}
+		if err := checkBindingEffortAgainstCatalog(scope, b); err != nil {
 			return err
 		}
 	}
@@ -195,6 +296,19 @@ func ResolveAndValidateAll(
 	for name, b := range routing.OptionalProfiles {
 		if err := checkRefs("optional_profiles."+name, b); err != nil {
 			return nil, err
+		}
+	}
+	for i, m := range routing.Models {
+		scope := fmt.Sprintf("models[%d]", i)
+		if _, ok := engines.Engines[m.Engine]; !ok {
+			return nil, fmt.Errorf("%w: %s references undefined engine %q", ErrInvalidConfig, scope, m.Engine)
+		}
+		prof, ok := resolved[m.BehaviorProfile]
+		if !ok {
+			return nil, fmt.Errorf("%w: %s references undefined behavior_profile %q", ErrInvalidConfig, scope, m.BehaviorProfile)
+		}
+		if prof.EditStrategy.Mode == "read_only" {
+			return nil, fmt.Errorf("%w: %s (%s/%s) cannot reference read_only behavior_profile %q", ErrInvalidConfig, scope, m.Engine, m.Model, m.BehaviorProfile)
 		}
 	}
 	return resolved, nil

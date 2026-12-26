@@ -1,6 +1,6 @@
 profile_id = "gemini-4-reviewer"
 inherits = "gemini-4"
-match_patterns = ["gemini-4-carbon-*", "gemini-4-*-xhigh", "gemini-4-*-reviewer*"]
+match_patterns = []
 
 [prompt_overlay]
 static_prefix_addendum = """

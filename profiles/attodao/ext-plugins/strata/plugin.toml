@@ -30,6 +30,20 @@ engine = "strata-acp"
 model = "qwen3.8-flash-next-iq3_xxs"
 behavior_profile = "strata-local"
 
+[[models]]
+model = "qwen3.8-flash-next-iq3_s"
+display_name = "Qwen 3.8 Flash Next (IQ3_S)"
+engine = "strata-acp"
+behavior_profile = "strata-local"
+efforts = []
+
+[[models]]
+model = "qwen3.8-flash-next-iq3_xxs"
+display_name = "Qwen 3.8 Flash Next (IQ3_XXS)"
+engine = "strata-acp"
+behavior_profile = "strata-local"
+efforts = []
+
 [[middleware]]
 id = "plamo-bridge"
 kind = "command_stdio"
