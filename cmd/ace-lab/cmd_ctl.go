@@ -61,6 +61,13 @@ func ctlCommands() []cliCommand {
 			},
 		},
 		{
+			Name:    "reflect",
+			Summary: "Run contrastive reflection over core.db history via POST /api/v1/ops/reflect",
+			Run: func(args []string, _ io.Reader, stdout, _ io.Writer) error {
+				return ctlReflect(args, stdout)
+			},
+		},
+		{
 			Name:    "engine-audit",
 			Summary: "Audit engine passthrough capabilities against behavior profiles",
 			Run: func(args []string, _ io.Reader, stdout, _ io.Writer) error {
@@ -107,12 +114,12 @@ func ctlCommands() []cliCommand {
 
 func cmdCtl(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("ctl requires a subcommand: status, acp-run, flow, fts, gc, engine-audit, mcp-stdio, pre-tool-use-hook, pre-invocation-hook, post-invocation-hook, stop-hook")
+		return errors.New("ctl requires a subcommand: status, acp-run, flow, fts, gc, reflect, engine-audit, mcp-stdio, pre-tool-use-hook, pre-invocation-hook, post-invocation-hook, stop-hook")
 	}
 	sub := args[0]
 	rest := args[1:]
 	if sub == "-h" || sub == "--help" || sub == "help" {
-		if _, err := fmt.Fprintln(stdout, "Usage: ace-ctl <status|acp-run|flow|fts rebuild|gc|engine-audit|mcp-stdio|pre-tool-use-hook|pre-invocation-hook|post-invocation-hook|stop-hook>"); err != nil {
+		if _, err := fmt.Fprintln(stdout, "Usage: ace-ctl <status|acp-run|flow|fts rebuild|gc|reflect|engine-audit|mcp-stdio|pre-tool-use-hook|pre-invocation-hook|post-invocation-hook|stop-hook>"); err != nil {
 			return err
 		}
 		return nil
@@ -470,6 +477,50 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 	return werr
 }
 
+func ctlReflect(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("ctl reflect", flag.ContinueOnError)
+	addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
+	configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory for automatic auth_token_file resolution")
+	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+	var pluginDirs stringSliceFlag
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
+	projectID := fs.String("project", "", "optional project ID filter")
+	sessionID := fs.String("session", "", "optional session ID filter")
+	limit := fs.Int("limit", 0, "optional maximum number of proposals to capture")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if *limit < 0 {
+		return errors.New("ctl reflect: --limit must be >= 0")
+	}
+	tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
+	if err != nil {
+		return fmt.Errorf("ctl reflect: %w", err)
+	}
+	payload := map[string]any{}
+	if pid := strings.TrimSpace(*projectID); pid != "" {
+		payload["project_id"] = pid
+	}
+	if sid := strings.TrimSpace(*sessionID); sid != "" {
+		payload["session_id"] = sid
+	}
+	if *limit > 0 {
+		payload["max_proposals"] = *limit
+	}
+	raw, err := doJSONRequestWithTimeout(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/reflect", payload, tok, 120*time.Second)
+	if err != nil {
+		return fmt.Errorf("ctl reflect: %w", err)
+	}
+	var pretty bytes.Buffer
+	if ierr := json.Indent(&pretty, bytes.TrimSpace(raw), "", "  "); ierr == nil {
+		pretty.WriteByte('\n')
+		_, werr := stdout.Write(pretty.Bytes())
+		return werr
+	}
+	_, werr := stdout.Write(append(bytes.TrimRight(raw, "\n"), '\n'))
+	return werr
+}
+
 func ctlEngineAudit(args []string, stdout io.Writer) error {
 	fs := flag.NewFlagSet("ctl engine-audit", flag.ContinueOnError)
 	var bf bundleFlags
@@ -528,6 +579,10 @@ func ctlMCPStdio(args []string, stdin io.Reader, stdout io.Writer) error {
 }
 
 func doJSONRequest(method, rawURL string, payload any, authToken string) ([]byte, error) {
+	return doJSONRequestWithTimeout(method, rawURL, payload, authToken, 10*time.Second)
+}
+
+func doJSONRequestWithTimeout(method, rawURL string, payload any, authToken string, timeout time.Duration) ([]byte, error) {
 	var bodyReader io.Reader
 	if payload != nil {
 		b, err := json.Marshal(payload)
@@ -546,7 +601,7 @@ func doJSONRequest(method, rawURL string, payload any, authToken string) ([]byte
 	if authToken != "" {
 		req.Header.Set("Authorization", "Bearer "+authToken)
 	}
-	client := &http.Client{Timeout: 10 * time.Second}
+	client := &http.Client{Timeout: timeout}
 	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err

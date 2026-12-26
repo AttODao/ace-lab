@@ -146,7 +146,7 @@ func flowToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_flow_create",
-					Description: "Create and start a multi-wave Flow DAG run linked to this chat session. Split implementation into kind='agent' nodes (each gets an isolated git worktree/branch) and build/test/lint verification into downstream kind='exec' nodes (0 ACP slots, inherits upstream agent worktree via depends_on). Then call ace_flow_wait to monitor completion.",
+					Description: "Create and start a multi-wave Flow DAG run linked to this chat session. Split implementation into kind='agent' nodes (each gets an isolated git worktree/branch), build/test/lint verification into downstream kind='exec' nodes (0 ACP slots, inherits upstream agent worktree via depends_on), and optional kind='select' nodes joining >= 2 probe branches (0-token single winner or quota-guarded anonymous selection). Then call ace_flow_wait to monitor completion.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -161,13 +161,13 @@ func flowToolSpecs() []ToolSpec {
 									"type": "object",
 									"properties": map[string]any{
 										"id":            map[string]any{"type": "string", "description": "Unique safe node identifier (e.g. 'impl', 'test')."},
-										"kind":          map[string]any{"type": "string", "enum": []string{"agent", "exec"}, "description": "Node kind: 'agent' runs an ACP worker in an isolated worktree; 'exec' runs a command with 0 ACP slots."},
+										"kind":          map[string]any{"type": "string", "enum": []string{"agent", "exec", "select"}, "description": "Node kind: 'agent' runs an ACP worker in an isolated worktree; 'exec' runs a command with 0 ACP slots; 'select' joins >= 2 probe branches (0-token single winner or quota-guarded anonymous selection)."},
 										"project_id":    map[string]any{"type": "string", "description": "Configured project ID (defaults to session primary project)."},
 										"repo_path":     map[string]any{"type": "string", "description": "Optional repository path (defaults to project_id's configured root_path)."},
 										"lock_class":    map[string]any{"type": "string", "description": "Concurrency class for exec nodes: 'light' (default), 'heavy', or 'device:<name>'."},
 										"backend":       map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
 										"title":         map[string]any{"type": "string"},
-										"prompt_spec":   map[string]any{"type": "string", "description": "Task instructions for kind='agent' or shell command for kind='exec'."},
+										"prompt_spec":   map[string]any{"type": "string", "description": "Task instructions for kind='agent', shell command for kind='exec', or selection criteria for kind='select'."},
 										"argv":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 										"env":           map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 										"resource_lock": map[string]any{"type": "string"},
@@ -403,9 +403,16 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 		if strings.TrimSpace(n.ProjectID) == "" && primaryPtr != nil {
 			n.ProjectID = *primaryPtr
 		}
-		if strings.TrimSpace(n.Kind) == "" {
-			n.Kind = "agent"
+		kind := strings.TrimSpace(n.Kind)
+		if kind == "" {
+			kind = "agent"
 		}
+		switch kind {
+		case "agent", "exec", "select":
+		default:
+			return fmt.Sprintf("ace_flow_create: node %q unsupported kind %q (must be agent, exec, or select)", strings.TrimSpace(n.ID), kind), true
+		}
+		n.Kind = kind
 		nodes[i] = n
 	}
 
