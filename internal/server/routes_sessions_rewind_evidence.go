@@ -211,6 +211,53 @@ type handoffResult struct {
 	Summary            string `json:"summary"`
 }
 
+func neutralizeUntrustedHistoryTag(s string) string {
+	const tag = "</untrusted-history>"
+	const replacement = `<\/untrusted-history>`
+	if len(s) < len(tag) {
+		return s
+	}
+	var b strings.Builder
+	last := 0
+	for i := 0; i <= len(s)-len(tag); {
+		if s[i] == '<' && asciiEqualFold(s[i:i+len(tag)], tag) {
+			if b.Len() == 0 {
+				b.Grow(len(s) + 8)
+			}
+			b.WriteString(s[last:i])
+			b.WriteString(replacement)
+			i += len(tag)
+			last = i
+			continue
+		}
+		i++
+	}
+	if last == 0 {
+		return s
+	}
+	b.WriteString(s[last:])
+	return b.String()
+}
+
+func asciiEqualFold(a, b string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := 0; i < len(a); i++ {
+		ca, cb := a[i], b[i]
+		if ca >= 'A' && ca <= 'Z' {
+			ca += 'a' - 'A'
+		}
+		if cb >= 'A' && cb <= 'Z' {
+			cb += 'a' - 'A'
+		}
+		if ca != cb {
+			return false
+		}
+	}
+	return true
+}
+
 func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, error) {
 	row, err := s.loadSessionRow(ctx, id)
 	if err != nil {
@@ -285,7 +332,7 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 				}()
 				handoffPrompt := "Produce a concise structured /handoff summary preserving active goals, decisions, modified files, and next actions:\n\n" +
 					gate.EvidenceDataBoundaryPrompt + "\n\n" +
-					"<untrusted-history>\n" + stage1 + "\n</untrusted-history>"
+					"<untrusted-history>\n" + neutralizeUntrustedHistoryTag(stage1) + "\n</untrusted-history>"
 				tr, aerr := s.acp.RunTurn(ctx, acp.TurnRequest{
 					SessionID:    archSID,
 					TurnSeq:      1,
