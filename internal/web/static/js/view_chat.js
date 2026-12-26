@@ -177,6 +177,7 @@
 
   function renderToolTimelineHTML(tools, turnKey) {
     if (!Array.isArray(tools) || tools.length === 0) return '';
+    const isLiveTurn = String(turnKey || '').startsWith('live-');
     const segments = [];
     let i = 0;
     const isReadLike = (t) => (t.kind === 'read' || t.kind === 'search') && t.status !== 'failed';
@@ -221,7 +222,7 @@
             <span class="tool-st-ok tabular">${x.status === 'in_progress' ? ico('spinner', 12, 'ico-spin') : ico('check', 12)} ${esc(x.duration || '')}</span>
           </div>`).join('')}</div></div>` : '';
         return `<div class="tool-row">
-          <button type="button" class="tool-head" data-action="toggle-tool-group" data-gid="${esc(seg.id)}" aria-expanded="${open ? 'true' : 'false'}">
+          <button type="button" class="tool-head" data-action="toggle-tool-group" data-gid="${esc(seg.id)}" data-live="${isLiveTurn ? '1' : '0'}" aria-expanded="${open ? 'true' : 'false'}">
             <span class="tool-head-left">
               <span class="tool-kind-ico read">${ico('file-search', 14)}</span>
               <span class="tool-label">Explored ${esc(labelParts.join(' & '))}</span>
@@ -234,7 +235,10 @@
 
       const t = seg.item;
       const toolKey = `${turnKey}-${t.id}`;
-      const open = state.expandedTools.has(toolKey) || t.status === 'failed';
+      const isFailed = t.status === 'failed';
+      const open = isFailed
+        ? !state.collapsedFailedTools.has(toolKey)
+        : state.expandedTools.has(toolKey);
       const icoName = t.kind === 'edit' ? 'edit'
         : (t.kind === 'exec' ? 'terminal'
           : (t.kind === 'search' ? 'file-search'
@@ -263,7 +267,7 @@
       }
 
       return `<div class="tool-row">
-        <button type="button" class="tool-head" data-action="toggle-tool" data-tid="${esc(toolKey)}" aria-expanded="${open ? 'true' : 'false'}">
+        <button type="button" class="tool-head" data-action="toggle-tool" data-tid="${esc(toolKey)}" data-failed="${isFailed ? '1' : '0'}" data-live="${isLiveTurn ? '1' : '0'}" aria-expanded="${open ? 'true' : 'false'}">
           <span class="tool-head-left">
             <span class="tool-kind-ico ${cls}">${ico(icoName, 14)}</span>
             <span class="tool-label">${esc(t.name)}</span>
@@ -353,6 +357,7 @@
     if (!live) {
       node.hidden = true;
       node.innerHTML = '';
+      if (node.dataset) delete node.dataset.liveId;
       updateJumpLiveButton();
       return;
     }
@@ -363,25 +368,62 @@
     const isStreaming = live.phase === 'streaming';
     const isStarting = live.phase === 'starting' && !live.thinking.text && !live.tools.length && !live.text;
     const elapsedSec = Math.max(0.1, (Date.now() - (live.startedAtMs || Date.now())) / 1000);
+
+    const metaHTML = `<span class="meta-left"><i class="sdot purple pulse"></i><span>${esc(meta)}</span></span>
+      <span class="meta-right tabular"><span>turn ${live.turnSeq || (sess.turn_count || 1)} · ${esc(formatDurationSec(elapsedSec))}</span></span>`;
     const startingHTML = isStarting
       ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>Starting turn…</span></div>`
       : '';
-    const mdBlock = (live.text || isStreaming)
+    const thinkingHTML = renderThinkingBlockHTML(live.thinking, live.id, isThinking);
+    const toolsHTML = renderToolTimelineHTML(live.tools, live.id);
+    const proseHTML = (live.text || isStreaming)
       ? `<div class="prose md-body">${AceLab.renderMarkdown(live.text || '', { isStreaming })}</div>`
       : '';
     const postLiveHTML = renderPostLiveItemsHTML(live);
 
     node.hidden = false;
-    node.innerHTML = `<div class="turn-ai is-live">
-      <div class="meta-line">
-        <span class="meta-left"><i class="sdot purple pulse"></i><span>${esc(meta)}</span></span>
-        <span class="meta-right tabular"><span>turn ${live.turnSeq || (sess.turn_count || 1)} · ${esc(formatDurationSec(elapsedSec))}</span></span>
-      </div>
-      ${startingHTML}
-      ${renderThinkingBlockHTML(live.thinking, live.id, isThinking)}
-      ${renderToolTimelineHTML(live.tools, live.id)}
-      ${mdBlock}
-    </div>${postLiveHTML}`;
+    const hasQuery = typeof node.querySelector === 'function';
+    const metaSlot = hasQuery ? node.querySelector('[data-live-slot="meta"]') : null;
+    const startSlot = hasQuery ? node.querySelector('[data-live-slot="starting"]') : null;
+    const thinkSlot = hasQuery ? node.querySelector('[data-live-slot="thinking"]') : null;
+    const toolsSlot = hasQuery ? node.querySelector('[data-live-slot="tools"]') : null;
+    const proseSlot = hasQuery ? node.querySelector('[data-live-slot="prose"]') : null;
+    const postSlot = hasQuery ? node.querySelector('[data-live-slot="post"]') : null;
+
+    if (!metaSlot || !toolsSlot || !proseSlot || (node.dataset && node.dataset.liveId !== live.id)) {
+      node.innerHTML = `<div class="turn-ai is-live">
+        <div class="meta-line" data-live-slot="meta">${metaHTML}</div>
+        <div class="live-slot" data-live-slot="starting">${startingHTML}</div>
+        <div class="live-slot" data-live-slot="thinking">${thinkingHTML}</div>
+        <div class="live-slot" data-live-slot="tools">${toolsHTML}</div>
+        <div class="live-slot" data-live-slot="prose">${proseHTML}</div>
+      </div><div class="live-slot live-post-slot" data-live-slot="post">${postLiveHTML}</div>`;
+      if (node.dataset) node.dataset.liveId = live.id;
+      live._renderedSlots = {
+        meta: metaHTML,
+        starting: startingHTML,
+        thinking: thinkingHTML,
+        tools: toolsHTML,
+        prose: proseHTML,
+        post: postLiveHTML
+      };
+    } else {
+      const prev = live._renderedSlots || {};
+      const patchSlot = (slotEl, key, html) => {
+        if (!slotEl) return;
+        if (prev[key] !== html) {
+          slotEl.innerHTML = html;
+          prev[key] = html;
+        }
+      };
+      patchSlot(metaSlot, 'meta', metaHTML);
+      patchSlot(startSlot, 'starting', startingHTML);
+      patchSlot(thinkSlot, 'thinking', thinkingHTML);
+      patchSlot(toolsSlot, 'tools', toolsHTML);
+      patchSlot(proseSlot, 'prose', proseHTML);
+      patchSlot(postSlot, 'post', postLiveHTML);
+      live._renderedSlots = prev;
+    }
 
     if (state.pinnedToBottom) {
       const sc = el('chat-scroll');
@@ -437,6 +479,12 @@
 
     const live = activeLiveTurn();
     const parts = [];
+    if (state.eventsHasMore && !state.draft) {
+      const olderLabel = state.loadingOlderEvents
+        ? `${ico('spinner', 13, 'ico-spin')}<span>Loading earlier messages…</span>`
+        : '<span>Load earlier messages</span>';
+      parts.push(`<div class="load-older-wrap"><button type="button" class="btn ghost sm" data-action="load-older-events"${state.loadingOlderEvents ? ' disabled' : ''}>${olderLabel}</button></div>`);
+    }
     for (const ev of state.events) {
       if (ev.kind === 'handoff_card' && state.handoffCard) {
         continue;
@@ -487,12 +535,14 @@
       }
     }
 
+
     for (const opt of activeOpt) {
       if (isPostLiveOptimistic(opt, live)) continue;
       parts.push(renderOptimisticMessageHTML(opt));
     }
 
     host.innerHTML = parts.join('');
+    renderQueuedStrip();
     patchLiveTurnNode();
   }
 
@@ -525,6 +575,25 @@
     if (!state.waitingTimer) {
       state.waitingTimer = setInterval(draw, 1000);
     }
+  }
+
+  function renderQueuedStrip() {
+    const strip = el('queued-strip');
+    if (!strip) return;
+    const items = (!state.draft && Array.isArray(state.promptQueue)) ? state.promptQueue : [];
+    if (!items.length) {
+      strip.hidden = true;
+      strip.innerHTML = '';
+      return;
+    }
+    strip.hidden = false;
+    strip.innerHTML = items.map((pq, idx) =>
+      `<div class="queued-item" data-qid="${esc(pq.id || '')}">
+        <span class="queued-badge">QUEUED</span>
+        <span class="queued-text" title="${esc(pq.content)}">${esc(pq.content)}</span>
+        <button type="button" class="close-btn sm" data-action="cancel-queued" data-qid="${esc(pq.id || '')}" data-idx="${idx}" aria-label="Cancel queued prompt" title="Cancel queued prompt">${ico('close-sm', 14)}</button>
+      </div>`
+    ).join('');
   }
 
   function renderAttachmentStrip() {
@@ -634,6 +703,7 @@
     AceLab.renderEvidenceCard();
     AceLab.renderHandoffCard();
     renderWaitingBanner();
+    renderQueuedStrip();
     renderAttachmentStrip();
     renderComposerActions();
   }
@@ -703,42 +773,27 @@
           title: text.slice(0, 60),
           mode: state.draftMode,
           unattended_mode: state.draftUnattended,
-          role_id: draft.role_id || 'implementer'
+          role_id: draft.role_id || 'implementer',
+          initial_message: text,
+          client_id: clientId
         };
-        if (attHashes.length === 0) {
-          basePayload.initial_message = text;
-          basePayload.client_id = clientId;
-          const created = await apiFetch('/api/v1/sessions', { method: 'POST', json: basePayload });
-          state.draft = null;
-          state.currentSessionId = created.id;
-          state.currentSession = created;
-          optEntry.sessionId = created.id;
-          optEntry.status = 'sent';
-          await AceLab.loadBootstrap(true);
-          await AceLab.selectSession(created.id);
-        } else {
-          const created = await apiFetch('/api/v1/sessions', { method: 'POST', json: basePayload });
-          state.draft = null;
-          state.currentSessionId = created.id;
-          state.currentSession = created;
-          optEntry.sessionId = created.id;
-          await apiFetch(`/api/v1/sessions/${encodeURIComponent(created.id)}/messages`, {
-            method: 'POST',
-            json: {
-              content: text,
-              delivery: 'send',
-              mode: state.draftMode,
-              unattended_mode: state.draftUnattended,
-              attachment_hashes: attHashes,
-              client_id: clientId
-            }
-          });
-          optEntry.status = 'sent';
+        if (draft.model_id) basePayload.model_id = draft.model_id;
+        if (draft.engine_id) basePayload.engine_id = draft.engine_id;
+        if (draft.behavior_profile_id) basePayload.behavior_profile_id = draft.behavior_profile_id;
+        if (attHashes.length > 0) basePayload.attachment_hashes = attHashes;
+
+        const created = await apiFetch('/api/v1/sessions', { method: 'POST', json: basePayload });
+        state.draft = null;
+        state.currentSessionId = created.id;
+        state.currentSession = created;
+        optEntry.sessionId = created.id;
+        optEntry.status = 'sent';
+        if (attHashes.length > 0) {
           state.attachments = [];
           renderAttachmentStrip();
-          await AceLab.loadBootstrap(true);
-          await AceLab.selectSession(created.id);
         }
+        await AceLab.loadBootstrap(true);
+        await AceLab.selectSession(created.id);
         return;
       }
 
@@ -756,6 +811,21 @@
 
       state.attachments = [];
       renderAttachmentStrip();
+
+      if (res && res.delivery === 'queue') {
+        const qid = res.queue_id || '';
+        state.promptQueue = Array.isArray(state.promptQueue) ? state.promptQueue : [];
+        const exists = qid
+          ? state.promptQueue.some((pq) => pq.id === qid)
+          : state.promptQueue.some((pq) => !pq.id && pq.content === text);
+        if (!exists) {
+          state.promptQueue.push({
+            id: qid,
+            content: text,
+            attachment_hashes: attHashes
+          });
+        }
+      }
 
       if (res && res.downgraded_from === 'steer') {
         showToast('Engine queued prompt for next turn');
@@ -926,16 +996,60 @@
     'toggle-tool': (target) => {
       const tid = target.dataset.tid;
       if (!tid) return;
-      if (state.expandedTools.has(tid)) state.expandedTools.delete(tid);
-      else state.expandedTools.add(tid);
-      renderTimeline();
+      const isFailed = target.dataset.failed === '1';
+      if (isFailed) {
+        if (state.collapsedFailedTools.has(tid)) state.collapsedFailedTools.delete(tid);
+        else state.collapsedFailedTools.add(tid);
+      } else {
+        if (state.expandedTools.has(tid)) state.expandedTools.delete(tid);
+        else state.expandedTools.add(tid);
+      }
+      if (target.dataset.live === '1' || tid.startsWith('live-')) {
+        patchLiveTurnNode();
+      } else {
+        renderTimeline();
+      }
     },
     'toggle-tool-group': (target) => {
       const gid = target.dataset.gid;
       if (!gid) return;
       if (state.expandedGroups.has(gid)) state.expandedGroups.delete(gid);
       else state.expandedGroups.add(gid);
-      renderTimeline();
+      if (target.dataset.live === '1' || gid.startsWith('live-')) {
+        patchLiveTurnNode();
+      } else {
+        renderTimeline();
+      }
+    },
+    'cancel-queued': (target) => {
+      const qid = target.dataset.qid || '';
+      const idx = Number(target.dataset.idx);
+      const sid = state.currentSessionId;
+      const prevQueue = (state.promptQueue || []).slice();
+      if (qid) {
+        state.promptQueue = (state.promptQueue || []).filter((pq) => pq.id !== qid);
+      } else if (Number.isInteger(idx) && idx >= 0) {
+        state.promptQueue = (state.promptQueue || []).filter((_, i) => i !== idx);
+      }
+      const syncQueueViews = () => {
+        renderQueuedStrip();
+        if (activeLiveTurn()) patchLiveTurnNode();
+        else renderTimeline();
+      };
+      syncQueueViews();
+      if (sid && qid) {
+        apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/queue/${encodeURIComponent(qid)}`, {
+          method: 'DELETE'
+        }).then(() => {
+          showToast('Queued prompt cancelled');
+        }).catch((err) => {
+          state.promptQueue = prevQueue;
+          syncQueueViews();
+          showToast(err.message, true);
+        });
+      } else {
+        showToast('Queued prompt removed');
+      }
     },
     'toggle-mode': () => {
       toggleMode().then(() => {
@@ -966,6 +1080,7 @@
         state.draft.role_id = chosen.role || 'implementer';
         state.draft.model_id = chosen.model_id || '';
         state.draft.engine_id = chosen.engine_id || '';
+        state.draft.behavior_profile_id = chosen.behavior_profile_id || '';
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
         showToast(`Draft model set to ${chosen.model_id}`);
@@ -1013,6 +1128,7 @@
     renderTimeline,
     stopWaitingTimer,
     renderWaitingBanner,
+    renderQueuedStrip,
     renderAttachmentStrip,
     renderComposerActions,
     renderChatView,

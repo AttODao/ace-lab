@@ -233,13 +233,17 @@
       unattended_mode: false,
       role_id: 'implementer',
       model_id: null,
-      engine_id: null
+      engine_id: null,
+      behavior_profile_id: null
     };
     state.draftMode = 'act';
     state.draftUnattended = false;
     state.currentSessionId = null;
     state.currentSession = null;
     state.events = [];
+    state.eventsHasMore = false;
+    state.eventsOldestSeq = 0;
+    state.loadingOlderEvents = false;
     state.checkpoints = [];
     state.promptQueue = [];
     state.handoffCard = null;
@@ -275,6 +279,9 @@
     state.evViewportIdx = 0;
     state.waitingSinceMs = null;
     state.pinnedToBottom = true;
+    state.eventsHasMore = false;
+    state.eventsOldestSeq = 0;
+    state.loadingOlderEvents = false;
 
     const seq = ++state.sessionLoadSeq;
     const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=0`);
@@ -282,6 +289,11 @@
 
     state.currentSession = data.session || null;
     state.events = Array.isArray(data.events) ? data.events : [];
+    state.eventsHasMore = Boolean(data.has_more);
+    state.eventsOldestSeq = typeof data.oldest_seq === 'number'
+      ? data.oldest_seq
+      : (state.events.length > 0 ? state.events[0].seq : 0);
+    state.loadingOlderEvents = false;
     state.checkpoints = Array.isArray(data.checkpoints) ? data.checkpoints : [];
     state.promptQueue = Array.isArray(data.prompt_queue) ? data.prompt_queue : [];
     state.handoffCard = data.handoff_card || null;
@@ -337,6 +349,50 @@
 
     const scrollEl = el('chat-scroll');
     if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+  }
+
+  async function loadOlderSessionEvents() {
+    const sid = state.currentSessionId;
+    if (!sid || state.draft || state.loadingOlderEvents || !state.eventsHasMore || !state.eventsOldestSeq) {
+      return;
+    }
+    const seq = state.sessionLoadSeq;
+    const sc = el('chat-scroll');
+    const prevScrollHeight = sc ? sc.scrollHeight : 0;
+    const prevScrollTop = sc ? sc.scrollTop : 0;
+    state.pinnedToBottom = false;
+    state.loadingOlderEvents = true;
+    AceLab.renderTimeline();
+
+    try {
+      const data = await apiFetch(
+        `/api/v1/sessions/${encodeURIComponent(sid)}?before_seq=${encodeURIComponent(String(state.eventsOldestSeq))}&limit=200`
+      );
+      if (seq !== state.sessionLoadSeq || state.currentSessionId !== sid) return;
+      const older = Array.isArray(data.events) ? data.events : [];
+      const existingSeqs = new Set((state.events || []).map((e) => e.seq));
+      const toPrepend = older.filter((e) => !existingSeqs.has(e.seq));
+      state.events = toPrepend.concat(state.events || []);
+      state.events.sort((a, b) => a.seq - b.seq);
+      state.eventsHasMore = Boolean(data.has_more);
+      if (typeof data.oldest_seq === 'number' && data.oldest_seq > 0) {
+        state.eventsOldestSeq = data.oldest_seq;
+      } else if (state.events.length > 0) {
+        state.eventsOldestSeq = state.events[0].seq;
+      }
+      state.loadingOlderEvents = false;
+      state.pinnedToBottom = false;
+      AceLab.renderTimeline();
+      if (sc) {
+        const nextScrollHeight = sc.scrollHeight;
+        sc.scrollTop = prevScrollTop + Math.max(0, nextScrollHeight - prevScrollHeight);
+      }
+    } catch (err) {
+      if (seq !== state.sessionLoadSeq) return;
+      state.loadingOlderEvents = false;
+      AceLab.renderTimeline();
+      showToast(err.message, true);
+    }
   }
 
   async function commitInlineRename(inp) {
@@ -554,6 +610,9 @@
       AceLab.closeModal();
       AceLab.switchView('chat');
       selectSession(target.dataset.sid).catch((err) => showToast(err.message, true));
+    },
+    'load-older-events': () => {
+      loadOlderSessionEvents();
     }
   });
 
@@ -567,6 +626,7 @@
     renderTopStatus,
     startLazyDraft,
     selectSession,
+    loadOlderSessionEvents,
     commitInlineRename,
     runSessionSearch,
     saveProjectLink,

@@ -89,6 +89,7 @@
 
     document.addEventListener('keydown', (evt) => {
       if (evt.target && evt.target.id === 'inline-rename-in') {
+        if (evt.isComposing || evt.keyCode === 229) return;
         if (evt.key === 'Enter') {
           evt.preventDefault();
           AceLab.commitInlineRename(evt.target);
@@ -129,8 +130,25 @@
         if (state.selectedNodeId) {
           state.selectedNodeId = null;
           AceLab.renderFlowView();
+          return;
+        }
+        if (state.filePanelOpen) {
+          state.filePanelOpen = false;
+          if (typeof AceLab.renderFileDrawer === 'function') {
+            AceLab.renderFileDrawer();
+          }
         }
         return;
+      }
+
+      if (state.modalKind === 'lightbox' && (evt.key === 'ArrowLeft' || evt.key === 'ArrowRight')) {
+        if (!evt.target || evt.target.id !== 'lb-range') {
+          evt.preventDefault();
+          if (typeof AceLab.stepLightboxCapture === 'function') {
+            AceLab.stepLightboxCapture(evt.key === 'ArrowRight' ? 1 : -1);
+          }
+          return;
+        }
       }
 
       if (state.popover && (evt.key === 'ArrowDown' || evt.key === 'ArrowUp')) {
@@ -208,16 +226,8 @@
       }
       if (evt.target.id === 'fv-filter-in') {
         state.fileFilterQuery = evt.target.value;
-        if (typeof AceLab.renderFileDrawer === 'function') {
-          AceLab.renderFileDrawer();
-          const re = el('fv-filter-in');
-          if (re && typeof re.focus === 'function') {
-            re.focus();
-            if (typeof re.setSelectionRange === 'function') {
-              const len = re.value.length;
-              re.setSelectionRange(len, len);
-            }
-          }
+        if (typeof AceLab.renderFileFilterList === 'function') {
+          AceLab.renderFileFilterList();
         }
         return;
       }
@@ -315,7 +325,9 @@
       }
     });
     wireStatic('chat-in', 'keydown', (evt) => {
+      if (evt.isComposing || evt.keyCode === 229) return;
       if (evt.key === 'Enter' && !evt.shiftKey) {
+        if (isPhoneViewport()) return;
         evt.preventDefault();
         const sess = activeSessionObj();
         if (!isSessionBusy(sess)) {

@@ -322,6 +322,7 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		`id="project-filter-btn"`,
 		`id="flow-run-btn"`,
 		`id="mode-toggle"`,
+		`id="queued-strip"`,
 		`id="live-turn-node"`,
 		`id="jump-live-btn"`,
 		`id="sidebar-resizer"`,
@@ -1066,29 +1067,37 @@ async function flush(ticks = 12) {
   assert(getEl('phone-meta-strip').classList.contains('show'), 'non-default draft model reveals phone-meta-strip');
   assert(getEl('phone-meta-chip').innerHTML.includes('model-b'), 'phone-meta-chip displays chosen model-b');
 
-  // Materialize draft with non-default model and verify POST sends role_id: reviewer.
+  // Materialize draft with non-default model and verify POST sends role_id, model_id, engine_id, behavior_profile_id.
   getEl('chat-in').value = 'Hello reviewer';
   clickAction({ action: 'send-msg', delivery: 'send' });
   await flush(12);
   const firstCreate = calls.find(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions');
   assert(firstCreate, 'draft materialized on first send');
-  assert(JSON.parse(firstCreate.body).role_id === 'reviewer', 'POST /api/v1/sessions sends chosen role_id');
+  const firstCreateBody = JSON.parse(firstCreate.body);
+  assert.strictEqual(firstCreateBody.role_id, 'reviewer', 'POST /api/v1/sessions sends chosen role_id');
+  assert.strictEqual(firstCreateBody.model_id, 'model-b', 'POST /api/v1/sessions sends chosen model_id');
+  assert.strictEqual(firstCreateBody.engine_id, 'eng-2', 'POST /api/v1/sessions sends chosen engine_id');
+  assert.strictEqual(firstCreateBody.behavior_profile_id, 'prof-a', 'POST /api/v1/sessions sends chosen behavior_profile_id');
 
   // Starting a fresh draft falls back to immutable defaultRoleModel (model-a), hiding phone-meta-strip.
   clickAction({ action: 'start-draft', projectId: '' });
   assert(!getEl('phone-meta-strip').classList.contains('show'), 'fresh draft resets to immutable defaultRoleModel and hides phone-meta-strip');
 
-  // [P2-2] Materializing draft with attachments sets currentSessionId immediately so retry does not duplicate session.
+  // [P2-2] Materializing draft with attachments sends attachment_hashes + initial_message + client_id in one atomic POST /api/v1/sessions.
   const createsBeforeAtt = calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions').length;
+  const msgsBeforeAtt = calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url.endsWith('/messages')).length;
   clickAction({ action: 'ev-quote', hash: 'a'.repeat(64), vp: 'desktop' });
-  failNextMessagesPost = true;
-  getEl('chat-in').value = 'Attach retry test';
-  clickAction({ action: 'send-msg', delivery: 'send' });
-  await flush(10);
-  assert(calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions').length === createsBeforeAtt + 1, 'session created once with attachment');
+  getEl('chat-in').value = 'Attach atomic test';
   clickAction({ action: 'send-msg', delivery: 'send' });
   await flush(12);
-  assert(calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions').length === createsBeforeAtt + 1, 'retry after failed message POST reuses created session without duplicate POST');
+  const createsAfterAtt = calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions');
+  assert.strictEqual(createsAfterAtt.length, createsBeforeAtt + 1, 'session created once with attachment');
+  assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.method === 'POST' && c.url.endsWith('/messages')).length, msgsBeforeAtt, 'zero separate POST /messages for draft with attachments');
+  const attCreateBody = JSON.parse(createsAfterAtt[createsAfterAtt.length - 1].body);
+  assert.strictEqual(attCreateBody.initial_message, 'Attach atomic test', 'atomic draft POST includes initial_message');
+  assert(attCreateBody.client_id, 'atomic draft POST includes client_id');
+  assert.deepStrictEqual(attCreateBody.attachment_hashes, ['a'.repeat(64)], 'atomic draft POST includes attachment_hashes');
+  assert.strictEqual(ctx.window.AceLab.state.attachments.length, 0, 'attachments cleared after atomic draft create');
 
   // [P1-4] switchView('flow') calls /api/v1/flows, reaching cancelled/completed runs + infra_error/canceled/skipped states.
   clickView('flow');
@@ -1379,5 +1388,498 @@ async function flush(ticks = 12) {
 	cmd := exec.Command(nodePath, cmdArgs...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA behavior smoke failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPAFrontendUXFixes(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  let htmlVal = '';
+  let htmlWrites = 0;
+  return {
+    id, tagName: tag.toUpperCase(), value: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 400, clientHeight: 400,
+    classList: makeClassList(), className: '',
+    get innerHTML() { return htmlVal; },
+    set innerHTML(v) { htmlVal = String(v); htmlWrites++; },
+    get _htmlWrites() { return htmlWrites; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 276, top: 0, bottom: 100, width: 276, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+// Give #live-turn-node real slot querySelector support so we can verify independent slot patching!
+const liveSlots = {
+  meta: makeEl('slot-meta'),
+  starting: makeEl('slot-starting'),
+  thinking: makeEl('slot-thinking'),
+  tools: makeEl('slot-tools'),
+  prose: makeEl('slot-prose')
+};
+const liveNode = getEl('live-turn-node');
+let liveSlotsMounted = false;
+const origLiveDesc = Object.getOwnPropertyDescriptor(liveNode, 'innerHTML');
+Object.defineProperty(liveNode, 'innerHTML', {
+  get() { return origLiveDesc.get.call(liveNode); },
+  set(v) {
+    origLiveDesc.set.call(liveNode, v);
+    liveSlotsMounted = String(v).includes('data-live-slot="tools"');
+  }
+});
+liveNode.querySelector = (sel) => {
+  if (!liveSlotsMounted) return null;
+  const m = sel.match(/\[data-live-slot="([^"]+)"\]/);
+  return m ? (liveSlots[m[1]] || null) : null;
+};
+
+const listeners = {};
+const calls = [];
+const wsInstances = [];
+let pendingTimers = [];
+let nextTimer = 1;
+
+const sessionMain = {
+  id: 's-1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Main Session', mode: 'act', unattended_mode: false,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 2, updated_at: 1000
+};
+
+let reconnectSessionResp = null;
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS {
+    constructor(url) {
+      calls.push({ kind: 'ws', url });
+      this.url = url;
+      this.readyState = 1;
+      this.handlers = {};
+      wsInstances.push(this);
+    }
+    addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+    emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+    close() { this.readyState = 3; this.emit('close', {}); }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimer++; pendingTimers.push({ id, fn, ms }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body;
+    calls.push({ kind: 'fetch', method, url, body });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj,
+      text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 2, running: 0 },
+        quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+        offload_leases: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessionMain] },
+        active_flows: [{ id: 'f-1', title: 'Build Flow', current_wave: 1, total_waves: 2, status: 'running' }],
+        events_delta: [],
+        latest_seq: 20
+      });
+    }
+    if (url === '/api/v1/ops') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], knowledge_flags: {},
+        engine_inspector: {
+          engines: {
+            'eng-1': { Command: 'fake-1', SupportsMidTurnSteer: true },
+            'eng-2': { Command: 'fake-2', SupportsMidTurnSteer: false }
+          },
+          routing: {
+            Roles: {
+              implementer: { Engine: 'eng-1', Model: 'model-a', BehaviorProfile: 'prof-a' },
+              reviewer: { Engine: 'eng-2', Model: 'model-b', BehaviorProfile: 'prof-b' }
+            }
+          },
+          profiles: { 'prof-a': {}, 'prof-b': {} },
+          audits: {}
+        }
+      });
+    }
+    if (url === '/api/v1/sessions/s-1?after_seq=0') {
+      return makeResp(200, {
+        session: sessionMain,
+        events: [
+          {
+            seq: 11, session_id: 's-1', turn_seq: 2, layer: 1, kind: 'assistant_message',
+            summary_text: 'Latest persisted answer',
+            payload_json: JSON.stringify({
+              v: 1, turn_seq: 2, duration_ms: 1200,
+              tool_calls: [{ id: 'fail1', kind: 'execute', name: 'ace_exec', title: 'go test', status: 'failed', output_preview: 'FAIL output' }]
+            }),
+            created_at: 1010
+          }
+        ],
+        has_more: true,
+        oldest_seq: 11,
+        checkpoints: [],
+        prompt_queue: [],
+        handoff_card: null
+      });
+    }
+    if (url === '/api/v1/sessions/s-1?before_seq=11&limit=200') {
+      return makeResp(200, {
+        session: sessionMain,
+        events: [
+          { seq: 5, session_id: 's-1', turn_seq: 1, layer: 1, kind: 'user_message', summary_text: 'Earlier user message', created_at: 900 },
+          { seq: 6, session_id: 's-1', turn_seq: 1, layer: 1, kind: 'assistant_message', summary_text: 'Earlier assistant reply', created_at: 910 }
+        ],
+        has_more: false,
+        oldest_seq: 5,
+        checkpoints: [],
+        prompt_queue: []
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/s-1?after_seq=') && reconnectSessionResp) {
+      return makeResp(200, reconnectSessionResp);
+    }
+    if (url === '/api/v1/sessions/s-1/evidence') {
+      return makeResp(200, {
+        turn_seq: 2,
+        manifest: {
+          checks: [{
+            check_name: 'ui-diff',
+            status: 'passed',
+            presentation_mode: 'before_after',
+            dom_invariant_violations: [],
+            captures: [
+              { viewport: 'desktop', before_blob: '1'.repeat(64), after_blob: '2'.repeat(64), diff_blob: '3'.repeat(64), pixel_diff_ratio: 0.01 },
+              { viewport: 'tablet', before_blob: '4'.repeat(64), after_blob: '5'.repeat(64), diff_blob: '6'.repeat(64), pixel_diff_ratio: 0.02 },
+              { viewport: 'phone', before_blob: '7'.repeat(64), after_blob: '8'.repeat(64), diff_blob: '9'.repeat(64), pixel_diff_ratio: 0.03 }
+            ]
+          }]
+        }
+      });
+    }
+    if (url === '/api/v1/sessions/s-1/messages' && method === 'POST') {
+      const parsed = JSON.parse(body || '{}');
+      if (parsed.delivery === 'queue') {
+        return makeResp(202, { delivery: 'queue', queue_id: 'q-42' });
+      }
+      return makeResp(202, { delivery: 'send', event_seq: 21 });
+    }
+    if (url === '/api/v1/sessions/s-1/queue/q-42' && method === 'DELETE') {
+      return makeResp(200, { cancelled: true });
+    }
+    if (url.startsWith('/api/v1/sessions/s-1/files?')) {
+      return makeResp(200, {
+        session_id: 's-1',
+        root: { id: 'worktree', label: 'alpha', monogram: 'ALP', accent_token: 'aqua', path: '/tmp/alpha', read_only: false },
+        roots: [{ id: 'worktree', label: 'alpha', monogram: 'ALP', accent_token: 'aqua', path: '/tmp/alpha', read_only: false }],
+        path: '/tmp/alpha', rel_path: '', parent_rel: '',
+        entries: [
+          { name: 'README.md', path: '/tmp/alpha/README.md', rel_path: 'README.md', is_dir: false, size: 42, kind: 'markdown' },
+          { name: 'main.go', path: '/tmp/alpha/main.go', rel_path: 'main.go', is_dir: false, size: 120, kind: 'code' }
+        ]
+      });
+    }
+    if (url === '/api/v1/flows/f-1/cancel' && method === 'POST') {
+      return makeResp(200, { id: 'f-1', status: 'cancelled' });
+    }
+    if (url === '/api/v1/flows/f-1/nodes/n1/steer' && method === 'POST') {
+      return makeResp(202, { status: 'retrying' });
+    }
+    if (url === '/api/v1/flows/f-1') {
+      return makeResp(200, { id: 'f-1', title: 'Build Flow', current_wave: 1, total_waves: 2, status: 'cancelled', nodes: [] });
+    }
+    if (url === '/api/v1/flows') {
+      return makeResp(200, { flows: [{ id: 'f-1', title: 'Build Flow', current_wave: 1, total_waves: 2, status: 'cancelled' }] });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    visualViewport: { height: 800, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 12) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+(async () => {
+  await flush(12);
+  const AceLab = ctx.window.AceLab;
+  const keydownHandlers = listeners.keydown || [];
+  const inputHandlers = listeners.input || [];
+  const clickHandlers = listeners.click || [];
+  const clickAction = (dataset) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? { dataset } : null }
+  }));
+
+  // 1. IME isComposing / keyCode=229 guard on chat-in & inline-rename-in, plus Phone Enter newline behavior.
+  const postsBeforeIME = calls.filter(c => c.method === 'POST' && c.url.endsWith('/messages')).length;
+  getEl('chat-in').value = '日本語変換中';
+  let prevented = false;
+  getEl('chat-in').dispatch('keydown', { key: 'Enter', isComposing: true, preventDefault() { prevented = true; } });
+  getEl('chat-in').dispatch('keydown', { key: 'Enter', keyCode: 229, preventDefault() { prevented = true; } });
+  await flush(6);
+  assert.strictEqual(prevented, false, 'IME composition Enter must not call preventDefault on chat-in');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('/messages')).length, postsBeforeIME, 'IME Enter must not send message');
+
+  // Phone viewport plain Enter does NOT send (allows newline).
+  ctx.window.innerWidth = 412;
+  getEl('chat-in').dispatch('keydown', { key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13, preventDefault() { prevented = true; } });
+  await flush(6);
+  assert.strictEqual(prevented, false, 'Phone viewport plain Enter must allow newline');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('/messages')).length, postsBeforeIME, 'Phone Enter must not send message');
+
+  // Desktop viewport plain Enter DOES send.
+  ctx.window.innerWidth = 1280;
+  getEl('chat-in').dispatch('keydown', { key: 'Enter', shiftKey: false, isComposing: false, keyCode: 13, preventDefault() { prevented = true; } });
+  await flush(8);
+  assert.strictEqual(prevented, true, 'Desktop Enter calls preventDefault and sends');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('/messages')).length, postsBeforeIME + 1, 'Desktop Enter sends message');
+
+  // inline-rename-in IME guard: isComposing and keyCode===229 must not commit rename.
+  AceLab.state.renamingSid = 's-1';
+  const patchesBeforeIME = calls.filter(c => c.method === 'PATCH').length;
+  keydownHandlers.forEach(fn => fn({ target: { id: 'inline-rename-in', value: '変換中' }, key: 'Enter', isComposing: true, preventDefault() {} }));
+  keydownHandlers.forEach(fn => fn({ target: { id: 'inline-rename-in', value: '変換中' }, key: 'Enter', keyCode: 229, preventDefault() {} }));
+  await flush(6);
+  assert.strictEqual(AceLab.state.renamingSid, 's-1', 'inline-rename-in IME Enter keeps renaming active');
+  assert.strictEqual(calls.filter(c => c.method === 'PATCH').length, patchesBeforeIME, 'inline-rename-in IME Enter triggers zero PATCHes');
+  AceLab.state.renamingSid = null;
+
+  // 2. #fv-filter-in updates #fv-list-body ONLY without replacing #file-drawer.innerHTML, and Escape closes file drawer.
+  clickAction({ action: 'toggle-files' });
+  await flush(10);
+  assert(!getEl('file-drawer').hidden, 'file drawer opened');
+  assert(getEl('file-drawer').innerHTML.includes('id="fv-list-body"'), 'file drawer splits list into #fv-list-body');
+  const drawerWritesBeforeFilter = getEl('file-drawer')._htmlWrites;
+  inputHandlers.forEach(fn => fn({ target: { id: 'fv-filter-in', value: 'main' } }));
+  assert.strictEqual(getEl('file-drawer')._htmlWrites, drawerWritesBeforeFilter, 'fv-filter-in must NEVER overwrite #file-drawer.innerHTML');
+  assert(getEl('fv-list-body').innerHTML.includes('main.go') && !getEl('fv-list-body').innerHTML.includes('README.md'), 'fv-list-body filtered to matching entry');
+
+  // Escape closes file drawer when no popover/modal/selectedNode is open.
+  keydownHandlers.forEach(fn => fn({ key: 'Escape', preventDefault() {} }));
+  assert.strictEqual(AceLab.state.filePanelOpen, false, 'Escape closes file drawer');
+  assert.strictEqual(getEl('file-drawer').hidden, true, 'file drawer hidden after Escape');
+
+  // 3. Non-destructive flow-inline-cancel uses POST .../cancel (zero DELETE) & flow-inline-retry shows clear toast.
+  clickAction({ action: 'flow-inline-cancel', runId: 'f-1' });
+  await flush(10);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/flows/f-1/cancel'), 'flow-inline-cancel uses POST /api/v1/flows/{id}/cancel');
+  assert(!calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/flows/f-1'), 'flow-inline-cancel must NOT send DELETE');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/flows'), 'flow-inline-cancel refreshes flow list');
+
+  clickAction({ action: 'flow-inline-retry', runId: 'f-1', nodeId: 'n1' });
+  await flush(10);
+  assert(getEl('toast').innerHTML.includes('Retry &amp; downstream resume started'), 'flow-inline-retry shows async resume feedback');
+
+  // 4. Queued prompt immediate display in #queued-strip & cancel action (DELETE /queue/{qid}).
+  getEl('chat-in').value = 'Follow-up queued task';
+  clickAction({ action: 'send-msg', delivery: 'queue' });
+  await flush(10);
+  assert.strictEqual(AceLab.state.promptQueue.length, 1, 'queued prompt pushed into state.promptQueue immediately');
+  assert.strictEqual(AceLab.state.promptQueue[0].id, 'q-42', 'queue_id captured');
+  assert(!getEl('queued-strip').hidden && getEl('queued-strip').innerHTML.includes('Follow-up queued task') && getEl('queued-strip').innerHTML.includes('data-action="cancel-queued"'), 'queued prompt rendered immediately with cancel button');
+
+  clickAction({ action: 'cancel-queued', qid: 'q-42', idx: '0' });
+  assert.strictEqual(AceLab.state.promptQueue.length, 0, 'cancel-queued updates state.promptQueue immediately');
+  assert.strictEqual(getEl('queued-strip').hidden, true, 'queued-strip hidden immediately after cancel');
+  await flush(8);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/sessions/s-1/queue/q-42'), 'cancel-queued calls DELETE /api/v1/sessions/{sid}/queue/{qid}');
+
+  // 5. Session history pagination ("Load earlier messages") prepends older events and preserves scroll offset.
+  assert(getEl('timeline-host').innerHTML.includes('data-action="load-older-events"'), 'Load earlier messages button rendered when has_more is true');
+  const chatScroll = getEl('chat-scroll');
+  chatScroll.scrollTop = 20;
+  chatScroll.scrollHeight = 500;
+  // Simulate scrollHeight growing when older messages are prepended.
+  const origTimelineDesc = Object.getOwnPropertyDescriptor(getEl('timeline-host'), 'innerHTML');
+  let simulateGrowth = true;
+  Object.defineProperty(getEl('timeline-host'), 'innerHTML', {
+    get() { return origTimelineDesc.get.call(getEl('timeline-host')); },
+    set(v) {
+      origTimelineDesc.set.call(getEl('timeline-host'), v);
+      if (simulateGrowth && String(v).includes('Earlier user message')) {
+        chatScroll.scrollHeight = 820;
+        simulateGrowth = false;
+      }
+    }
+  });
+  clickAction({ action: 'load-older-events' });
+  await flush(10);
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/sessions/s-1?before_seq=11&limit=200'), 'load-older-events fetches before_seq=11&limit=200');
+  assert.strictEqual(AceLab.state.eventsHasMore, false, 'eventsHasMore updated to false');
+  assert.strictEqual(AceLab.state.eventsOldestSeq, 5, 'eventsOldestSeq updated to 5');
+  assert.strictEqual(chatScroll.scrollTop, 340, 'scrollTop preserved (20 + (820 - 500) = 340)');
+  const tlPaginated = getEl('timeline-host').innerHTML;
+  assert(tlPaginated.indexOf('Earlier user message') < tlPaginated.indexOf('Latest persisted answer'), 'older messages prepended before newer messages');
+  assert(!tlPaginated.includes('data-action="load-older-events"'), 'Load earlier messages button hidden once has_more is false');
+
+  // 6. Failed tool defaults open and can be manually collapsed & re-opened via toggle-tool.
+  assert(getEl('timeline-host').innerHTML.includes('FAIL output'), 'failed tool defaults open');
+  clickAction({ action: 'toggle-tool', tid: 'ev-11-fail1', failed: '1', live: '0' });
+  assert(AceLab.state.collapsedFailedTools.has('ev-11-fail1'), 'failed tool key added to collapsedFailedTools');
+  assert(!getEl('timeline-host').innerHTML.includes('FAIL output'), 'failed tool collapsed cleanly');
+  clickAction({ action: 'toggle-tool', tid: 'ev-11-fail1', failed: '1', live: '0' });
+  assert(!AceLab.state.collapsedFailedTools.has('ev-11-fail1'), 'failed tool key removed on second click');
+  assert(getEl('timeline-host').innerHTML.includes('FAIL output'), 'failed tool re-opened cleanly');
+
+  // 7. Streaming stability: patchLiveTurnNode updates prose slot independently without replacing tools slot DOM.
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 2, tool: { id: 'lt1', kind: 'execute', name: 'ace_exec', title: 'go test', status: 'failed', output_preview: 'live fail' } }) });
+  AceLab.patchLiveTurnNode();
+  const toolsWritesAfterTool = liveSlots.tools._htmlWrites;
+  const proseWritesBeforeText = liveSlots.prose._htmlWrites;
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 3, text: 'Hello ' }) });
+  AceLab.patchLiveTurnNode();
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 3, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 4, text: 'world' }) });
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(liveSlots.tools._htmlWrites, toolsWritesAfterTool, 'streaming text_delta must NEVER overwrite tools slot DOM');
+  assert(liveSlots.prose._htmlWrites > proseWritesBeforeText, 'streaming text_delta updates prose slot independently');
+  assert(liveSlots.prose.innerHTML.includes('Hello world'), 'prose slot contains streamed markdown');
+
+  // Toggling a live tool patches only live turn node, not full timeline-host.
+  const timelineWritesBeforeLiveToggle = getEl('timeline-host')._htmlWrites;
+  clickAction({ action: 'toggle-tool', tid: 'live-s-1-3-lt1', failed: '1', live: '1' });
+  assert.strictEqual(getEl('timeline-host')._htmlWrites, timelineWritesBeforeLiveToggle, 'toggling live tool does not re-render timeline-host');
+  assert(!liveSlots.tools.innerHTML.includes('live fail'), 'live failed tool collapsed in tools slot');
+
+  // 8. WS reconnect active-turn hydration (first open does not refetch; reconnect open refetches bootstrap & session after_seq).
+  const ws0 = wsInstances[0];
+  const fetchesBeforeFirstOpen = calls.length;
+  ws0.emit('open', {});
+  await flush(6);
+  assert.strictEqual(calls.length, fetchesBeforeFirstOpen, 'initial WS open does not redundantly refetch');
+
+  reconnectSessionResp = {
+    session: { ...sessionMain, attention_state: 'running' },
+    events: [{ seq: 15, session_id: 's-1', turn_seq: 4, layer: 1, kind: 'user_message', summary_text: 'Missed during disconnect', created_at: 1100 }],
+    active_turn: { v: 1, turn_seq: 4, update_seq: 20, phase: 'streaming', text: 'Hydrated live output' },
+    checkpoints: [], prompt_queue: [], handoff_card: null
+  };
+  await AceLab.connectWS();
+  const ws1 = wsInstances[wsInstances.length - 1];
+  ws1.emit('open', {});
+  await flush(12);
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/sessions/s-1?after_seq=11'), 'WS reconnect fetches session catch-up with after_seq=11');
+  assert(getEl('timeline-host').innerHTML.includes('Missed during disconnect'), 'WS reconnect appends missed events');
+  assert.strictEqual(AceLab.state.liveTurns['s-1'].text, 'Hydrated live output', 'WS reconnect hydrates active_turn');
+
+  // 9. markdown.js link protection (* and ~ in URLs/paths) + balanced single-level parentheses in URLs.
+  const mdStarURL = AceLab.renderMarkdown('[Star](https://example.com/a*b*c~d~e) and [Glob](internal/web/*_test.go) and [Wiki](https://en.wikipedia.org/wiki/Foo_(bar)) and bare https://en.wikipedia.org/wiki/Baz_(qux)*x*');
+  assert(mdStarURL.includes('href="https://example.com/a*b*c~d~e"'), 'markdown protects * and ~ inside link href');
+  assert(!mdStarURL.includes('href="https://example.com/a<em>'), 'emphasis must not corrupt href attribute');
+  assert(mdStarURL.includes('data-file-path="internal/web/*_test.go"'), 'markdown protects * inside file path link');
+  assert(mdStarURL.includes('href="https://en.wikipedia.org/wiki/Foo_(bar)"'), 'markdown link supports balanced single-level parentheses');
+  assert(mdStarURL.includes('href="https://en.wikipedia.org/wiki/Baz_(qux)*x*"'), 'bare autolink supports balanced parentheses and protects *');
+
+  // 10. Visual Evidence Lightbox filmstrip + ArrowLeft/ArrowRight keyboard navigation.
+  clickAction({ action: 'open-lightbox' });
+  await flush(8);
+  assert.strictEqual(AceLab.state.modalKind, 'lightbox', 'lightbox modal opened');
+  assert(getEl('modal-box').innerHTML.includes('class="lb-filmstrip"'), 'lightbox renders filmstrip when captures.length > 1');
+  assert(getEl('modal-box').innerHTML.includes('Visual Evidence (desktop · 1/3)'), 'lightbox shows initial viewport and count');
+  keydownHandlers.forEach(fn => fn({ key: 'ArrowRight', target: { id: 'modal-box' }, preventDefault() {} }));
+  assert.strictEqual(AceLab.state.evViewportIdx, 1, 'ArrowRight advances capture index to 1');
+  assert(getEl('modal-box').innerHTML.includes('Visual Evidence (tablet · 2/3)'), 'lightbox re-rendered for tablet capture');
+  keydownHandlers.forEach(fn => fn({ key: 'ArrowLeft', target: { id: 'lb-range' }, preventDefault() {} }));
+  assert.strictEqual(AceLab.state.evViewportIdx, 1, 'ArrowLeft on #lb-range does not hijack slider');
+  keydownHandlers.forEach(fn => fn({ key: 'ArrowLeft', target: { id: 'modal-box' }, preventDefault() {} }));
+  assert.strictEqual(AceLab.state.evViewportIdx, 0, 'ArrowLeft steps back to desktop capture');
+  keydownHandlers.forEach(fn => fn({ key: 'ArrowLeft', target: { id: 'modal-box' }, preventDefault() {} }));
+  assert.strictEqual(AceLab.state.evViewportIdx, 2, 'ArrowLeft wraps around to last capture (phone)');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "ux_fixes_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write ux_fixes_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA UX fixes test failed: %v\n%s", cerr, string(out))
 	}
 }

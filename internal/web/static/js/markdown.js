@@ -89,9 +89,19 @@
     return esc(codeText);
   }
 
+  function applyInlineEmphasis(str) {
+    let out = String(str || '');
+    out = out.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
+    out = out.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
+    out = out.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
+    out = out.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+    return out;
+  }
+
   function renderInlineMarkdown(raw, opts) {
     const baseDir = opts && opts.baseDir ? opts.baseDir : '';
     const codeTokens = [];
+    const linkTokens = [];
     let s = String(raw || '').replace(/`([^`\n]+)`/g, (_, code) => {
       const idx = codeTokens.length;
       codeTokens.push(`<code class="inline-code">${esc(code)}</code>`);
@@ -100,35 +110,39 @@
 
     s = esc(s);
 
-    // Markdown links: [label](target)
-    s = s.replace(/\[([^\]]+)\]\(([^)\s]+)\)/g, (_, label, rawHref) => {
+    // Markdown links: [label](target) supporting balanced single-level parens in URLs.
+    s = s.replace(/\[([^\]]+)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)/g, (_, label, rawHref) => {
       const unescapedHref = rawHref.replace(/&amp;/g, '&');
+      const renderedLabel = applyInlineEmphasis(label);
       const fileRef = parseFileLinkTarget(unescapedHref, baseDir);
       if (fileRef) {
         const lineAttrs = fileRef.lineStart > 0
           ? ` data-line-start="${fileRef.lineStart}" data-line-end="${fileRef.lineEnd || fileRef.lineStart}"`
           : '';
-        return `<button type="button" class="md-file-link" data-action="open-file" data-file-path="${esc(fileRef.path)}"${lineAttrs} title="Open ${esc(fileRef.path)}">${label}</button>`;
+        const idx = linkTokens.length;
+        linkTokens.push(`<button type="button" class="md-file-link" data-action="open-file" data-file-path="${esc(fileRef.path)}"${lineAttrs} title="Open ${esc(fileRef.path)}">${renderedLabel}</button>`);
+        return `\u0000LINK${idx}\u0000`;
       }
       const safeExt = sanitizeExternalHref(unescapedHref);
       if (safeExt) {
-        return `<a href="${esc(safeExt)}" target="_blank" rel="noopener noreferrer">${label}</a>`;
+        const idx = linkTokens.length;
+        linkTokens.push(`<a href="${esc(safeExt)}" target="_blank" rel="noopener noreferrer">${renderedLabel}</a>`);
+        return `\u0000LINK${idx}\u0000`;
       }
-      return label;
+      return renderedLabel;
     });
 
-    // Bare https:// autolinks (avoid touching already-rendered href="...")
-    s = s.replace(/(^|[\s(])(https?:\/\/[^\s<)"]+)/g, (match, pre, url) => {
+    // Bare https:// autolinks (protected before emphasis regexes so * or ~ in URLs stay intact).
+    s = s.replace(/(^|[\s(])(https?:\/\/(?:[^\s<()"']|\([^\s<()"']*\))+)/g, (match, pre, url) => {
       const safe = sanitizeExternalHref(url.replace(/&amp;/g, '&'));
       if (!safe) return match;
-      return `${pre}<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${url}</a>`;
+      const idx = linkTokens.length;
+      linkTokens.push(`<a href="${esc(safe)}" target="_blank" rel="noopener noreferrer">${url}</a>`);
+      return `${pre}\u0000LINK${idx}\u0000`;
     });
 
-    s = s.replace(/\*\*\*([^*]+)\*\*\*/g, '<strong><em>$1</em></strong>');
-    s = s.replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>');
-    s = s.replace(/\*([^*\n]+)\*/g, '<em>$1</em>');
-    s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
-
+    s = applyInlineEmphasis(s);
+    s = s.replace(/\u0000LINK(\d+)\u0000/g, (_, idx) => linkTokens[Number(idx)] || '');
     return s.replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => codeTokens[Number(idx)] || '');
   }
 

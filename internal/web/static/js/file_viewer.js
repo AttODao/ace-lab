@@ -80,6 +80,35 @@
     </div>`;
   }
 
+  function buildFileListRowsHTML() {
+    const q = (state.fileFilterQuery || '').trim().toLowerCase();
+    const entries = (state.fileDirEntries || []).filter((e) => !q || e.name.toLowerCase().includes(q));
+    const upRow = state.fileDirRel
+      ? `<button type="button" class="fv-entry" data-action="fv-browse" data-rel="${esc(state.fileParentRel || '')}"><span class="fv-entry-left"><span class="fv-kind dir">..</span><span>Parent directory</span></span></button>`
+      : '';
+    const rowsHTML = entries.map((entry) => {
+      const act = entry.is_dir ? 'fv-browse' : 'open-file';
+      const attr = entry.is_dir
+        ? `data-rel="${esc(entry.rel_path)}"`
+        : `data-file-path="${esc(entry.path)}"`;
+      const sizeStr = entry.is_dir ? '' : `<span class="fv-entry-size tabular">${esc(formatBytes(entry.size))}</span>`;
+      return `<button type="button" class="fv-entry" data-action="${act}" ${attr}>
+        <span class="fv-entry-left">${fileKindBadge(entry)}<span class="fv-entry-name">${esc(entry.name)}</span></span>
+        ${sizeStr}
+      </button>`;
+    }).join('');
+    return `${upRow}${rowsHTML || '<div class="sb-empty">Empty directory.</div>'}`;
+  }
+
+  function renderFileFilterList() {
+    const listBody = el('fv-list-body');
+    if (listBody) {
+      listBody.innerHTML = buildFileListRowsHTML();
+      return;
+    }
+    renderFileDrawer();
+  }
+
   function renderFileDrawer() {
     const drawer = el('file-drawer');
     const resizer = el('file-drawer-resizer');
@@ -192,23 +221,6 @@
       crumbs.push(`<span class="fv-crumb-sep">/</span><button type="button" class="fv-crumb" data-action="fv-browse" data-rel="${esc(acc)}">${esc(seg)}</button>`);
     });
 
-    const q = (state.fileFilterQuery || '').trim().toLowerCase();
-    const entries = (state.fileDirEntries || []).filter((e) => !q || e.name.toLowerCase().includes(q));
-    const upRow = state.fileDirRel
-      ? `<button type="button" class="fv-entry" data-action="fv-browse" data-rel="${esc(state.fileParentRel || '')}"><span class="fv-entry-left"><span class="fv-kind dir">..</span><span>Parent directory</span></span></button>`
-      : '';
-    const rowsHTML = entries.map((entry) => {
-      const act = entry.is_dir ? 'fv-browse' : 'open-file';
-      const attr = entry.is_dir
-        ? `data-rel="${esc(entry.rel_path)}"`
-        : `data-file-path="${esc(entry.path)}"`;
-      const sizeStr = entry.is_dir ? '' : `<span class="fv-entry-size tabular">${esc(formatBytes(entry.size))}</span>`;
-      return `<button type="button" class="fv-entry" data-action="${act}" ${attr}>
-        <span class="fv-entry-left">${fileKindBadge(entry)}<span class="fv-entry-name">${esc(entry.name)}</span></span>
-        ${sizeStr}
-      </button>`;
-    }).join('');
-
     drawer.innerHTML = `<div class="fv-head">
       <span class="fv-head-title">WORKSPACE FILES</span>
       <div class="btn-row">
@@ -226,7 +238,7 @@
         <input type="search" class="search-in" id="fv-filter-in" value="${esc(state.fileFilterQuery)}" placeholder="Filter current directory…" aria-label="Filter files" autocomplete="off" />
       </div>
     </div>
-    <div class="fv-body fv-list">${upRow}${rowsHTML || '<div class="sb-empty">Empty directory.</div>'}</div>`;
+    <div class="fv-body fv-list" id="fv-list-body">${buildFileListRowsHTML()}</div>`;
   }
 
   async function browseSessionDir(relPath, rootID) {
@@ -411,6 +423,7 @@
   });
 
   Object.assign(AceLab, {
+    renderFileFilterList,
     renderFileDrawer,
     browseSessionDir,
     openSessionFile,

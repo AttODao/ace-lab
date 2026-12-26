@@ -401,6 +401,25 @@
 
     if (kind === 'user_message' || kind === 'user_steer') {
       reconcileOptimisticUserEvent(sessionID, summary, payload);
+      if (kind === 'user_message' && state.currentSessionId && sessionID === state.currentSessionId && Array.isArray(state.promptQueue) && state.promptQueue.length > 0) {
+        let queueID = '';
+        if (payload && typeof payload === 'string') {
+          try {
+            const parsed = JSON.parse(payload);
+            if (parsed && parsed.queue_id) queueID = String(parsed.queue_id);
+          } catch (err) {
+            // Ignore non-JSON payload.
+          }
+        }
+        const trimmed = String(summary || '').trim();
+        const qIdx = queueID
+          ? state.promptQueue.findIndex((pq) => pq.id === queueID)
+          : state.promptQueue.findIndex((pq) => String(pq.content || '').trim() === trimmed);
+        if (qIdx >= 0) {
+          state.promptQueue.splice(qIdx, 1);
+          if (typeof AceLab.renderQueuedStrip === 'function') AceLab.renderQueuedStrip();
+        }
+      }
     }
     if (kind === 'assistant_message' || kind === 'error') {
       delete state.liveTurns[sessionID];
@@ -589,6 +608,48 @@
     state.ws = ws;
     ws.addEventListener('open', () => {
       state.wsRetryMs = 1500;
+      const isReconnect = Boolean(state.wsHasConnectedOnce);
+      state.wsHasConnectedOnce = true;
+      if (isReconnect) {
+        loadBootstrap(true).catch(() => {});
+        const sid = state.currentSessionId;
+        if (sid && !state.draft) {
+          const latestLocalSeq = (state.events || []).reduce(
+            (mx, e) => (e && typeof e.seq === 'number' && e.seq > mx ? e.seq : mx),
+            0
+          );
+          apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=${encodeURIComponent(String(latestLocalSeq))}`)
+            .then((data) => {
+              if (!data || state.currentSessionId !== sid || state.draft) return;
+              if (data.session) state.currentSession = data.session;
+              if (Array.isArray(data.prompt_queue)) state.promptQueue = data.prompt_queue;
+              if (Array.isArray(data.checkpoints)) state.checkpoints = data.checkpoints;
+              if (data.handoff_card !== undefined) state.handoffCard = data.handoff_card || null;
+              let addedEvents = false;
+              if (Array.isArray(data.events)) {
+                for (const ev of data.events) {
+                  if (!state.events.some((e) => e.seq === ev.seq)) {
+                    state.events.push(ev);
+                    addedEvents = true;
+                    if (typeof ev.seq === 'number') {
+                      state.seenSeqs.add(ev.seq);
+                      state.lastSeq = Math.max(state.lastSeq, ev.seq);
+                    }
+                    if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
+                      reconcileOptimisticUserEvent(sid, ev.summary_text, ev.payload_json);
+                    }
+                  }
+                }
+                if (addedEvents) {
+                  state.events.sort((a, b) => a.seq - b.seq);
+                }
+              }
+              hydrateActiveTurn(sid, data.active_turn || null);
+              AceLab.renderChatView();
+            })
+            .catch(() => {});
+        }
+      }
     });
     ws.addEventListener('message', (evt) => {
       let frame;

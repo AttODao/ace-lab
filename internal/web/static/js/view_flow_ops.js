@@ -332,7 +332,7 @@
       method: 'POST',
       json: payload
     }).then(() => {
-      showToast(`Node ${op} dispatched`);
+      showToast(op === 'retry' ? 'Retry & downstream resume started' : `Node ${op} dispatched`);
       return AceLab.loadFlow(runID);
     }).catch((err) => showToast(err.message, true));
   }
@@ -381,9 +381,12 @@
     'flow-inline-cancel': (target) => {
       const rid = target.dataset.runId;
       if (!rid) return;
-      apiFetch(`/api/v1/flows/${encodeURIComponent(rid)}`, { method: 'DELETE' }).then(() => {
+      apiFetch(`/api/v1/flows/${encodeURIComponent(rid)}/cancel`, {
+        method: 'POST',
+        json: {}
+      }).then(() => {
         showToast('Flow cancelled');
-        return AceLab.loadFlow(rid);
+        return AceLab.loadFlow(rid).then(() => AceLab.refreshFlowList());
       }).catch((err) => showToast(err.message, true));
     },
     'flow-node-ack': (target) => {

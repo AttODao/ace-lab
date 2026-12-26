@@ -227,6 +227,8 @@
 
   function renderLightboxModalHTML() {
     const check = currentVisualCheck();
+    const captures = (check && Array.isArray(check.captures)) ? check.captures : [];
+    const curIdx = captures.length ? Math.min(Math.max(0, state.evViewportIdx), captures.length - 1) : 0;
     const cap = currentVisualCapture(check);
     const vp = cap ? cap.viewport : '';
     const beforeSrc = cap ? blobURL(cap.before_blob) : '';
@@ -258,13 +260,44 @@
       </div>`;
     }
 
-    return `<div class="modal-title" id="modal-title-heading"><span>Visual Evidence (${esc(vp)})</span><button type="button" class="close-btn" data-action="close-modal" aria-label="Close modal">${ico('close', 18)}</button></div>
+    const filmstripHTML = captures.length > 1
+      ? `<div class="lb-filmstrip" role="tablist" aria-label="Evidence captures">${captures.map((c, i) => {
+          const thumbSrc = blobURL(c.after_blob || c.before_blob || c.diff_blob);
+          const thumbImg = thumbSrc ? `<img class="lb-thumb-img" src="${esc(thumbSrc)}" alt="${esc(c.viewport || `Capture ${i + 1}`)}" />` : '';
+          const diffStr = typeof c.pixel_diff_ratio === 'number' ? `${(c.pixel_diff_ratio * 100).toFixed(1)}%` : '';
+          return `<button type="button" class="lb-thumb${i === curIdx ? ' active' : ''}" role="tab" aria-selected="${i === curIdx ? 'true' : 'false'}" data-action="lb-vp" data-idx="${i}">
+            ${thumbImg}
+            <span class="lb-thumb-label">${esc(c.viewport || `#${i + 1}`)}${diffStr ? ` · ${esc(diffStr)}` : ''}</span>
+          </button>`;
+        }).join('')}</div>`
+      : '';
+
+    const titleCount = captures.length > 1 ? ` · ${curIdx + 1}/${captures.length}` : '';
+    return `<div class="modal-title" id="modal-title-heading"><span>Visual Evidence (${esc(vp)}${titleCount})</span><button type="button" class="close-btn" data-action="close-modal" aria-label="Close modal">${ico('close', 18)}</button></div>
       <div class="ev-tabs">
         <button type="button" class="ev-tab${state.evCompare === 'side' ? ' active' : ''}" data-action="lb-mode" data-mode="side">Side-by-Side</button>
         <button type="button" class="ev-tab${state.evCompare === 'slider' ? ' active' : ''}" data-action="lb-mode" data-mode="slider">Slider</button>
         <button type="button" class="ev-tab${state.evCompare === 'diff' ? ' active' : ''}" data-action="lb-mode" data-mode="diff">Diff Highlight</button>
       </div>
-      ${stageHTML}`;
+      ${stageHTML}
+      ${filmstripHTML}`;
+  }
+
+  function selectLightboxCapture(idx) {
+    const check = currentVisualCheck();
+    const captures = (check && Array.isArray(check.captures)) ? check.captures : [];
+    if (captures.length === 0) return;
+    const wrapped = ((Number(idx || 0) % captures.length) + captures.length) % captures.length;
+    state.evViewportIdx = wrapped;
+    renderEvidenceCard();
+    if (state.modalKind === 'lightbox') {
+      const box = el('modal-box');
+      if (box) box.innerHTML = renderLightboxModalHTML();
+    }
+  }
+
+  function stepLightboxCapture(delta) {
+    selectLightboxCapture((state.evViewportIdx || 0) + Number(delta || 0));
   }
 
   async function submitHandoffReply(bodyObj) {
@@ -376,6 +409,9 @@
       const box = el('modal-box');
       if (box) box.innerHTML = renderLightboxModalHTML();
     },
+    'lb-vp': (target) => {
+      selectLightboxCapture(Number(target.dataset.idx || 0));
+    },
     'ho-copy': (target) => {
       AceLab.copyTextToClipboard(target.dataset.cmd || '', 'Copied command');
     },
@@ -410,6 +446,8 @@
     clearProbeTimer,
     renderHandoffCard,
     renderLightboxModalHTML,
+    selectLightboxCapture,
+    stepLightboxCapture,
     submitHandoffReply,
     handleHandoffButton,
     showHandoffReplyPreview,
