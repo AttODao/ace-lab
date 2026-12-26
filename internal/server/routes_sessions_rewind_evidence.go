@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,8 @@ import (
 	"github.com/AttODao/ace-lab/internal/visual"
 	"github.com/oklog/ulid/v2"
 )
+
+var errSessionBusy = errors.New("session is busy")
 
 func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
@@ -64,12 +67,17 @@ func (s *Server) handleRewindSession(w http.ResponseWriter, r *http.Request) {
 		switch {
 		case errors.Is(rerr, ship.ErrInvalidRewindMode):
 			writeJSONError(w, http.StatusBadRequest, "invalid_rewind_mode", rerr.Error())
-		case errors.Is(rerr, ship.ErrCheckpointNotFound):
+		case errors.Is(rerr, ship.ErrCheckpointNotFound), errors.Is(rerr, db.ErrSessionNotFound):
 			writeJSONError(w, http.StatusNotFound, "not_found", rerr.Error())
+		case errors.Is(rerr, errSessionBusy):
+			writeJSONError(w, http.StatusConflict, "session_busy", rerr.Error())
 		default:
 			writeJSONError(w, http.StatusInternalServerError, "rewind_error", rerr.Error())
 		}
 		return
+	}
+	if ship.RewindMode(req.Mode) == ship.RewindCodeOnly && s.acp != nil && strings.TrimSpace(res.StateDelta) != "" {
+		s.acp.QueueStateDelta(id, res.StateDelta)
 	}
 	s.publishEventsAfter(ctx, id, beforeSeq)
 	s.writeJSON(w, http.StatusOK, res)
@@ -111,10 +119,7 @@ func (s *Server) NewRewindHandoffRunner() ship.ContextHandoffRunner {
 }
 
 func (s *Server) buildTurnRecordsFromEvents(ctx context.Context, sessionID string, maxTurn int, hasMaxTurn bool) ([]acp.TurnRecord, error) {
-	events, err := s.querySessionEvents(ctx, sessionID, 0, 500)
-	if err != nil {
-		return nil, err
-	}
+	const batchSize = 500
 	byTurn := make(map[int]*acp.TurnRecord)
 	var order []int
 	get := func(turnSeq int) *acp.TurnRecord {
@@ -126,42 +131,60 @@ func (s *Server) buildTurnRecordsFromEvents(ctx context.Context, sessionID strin
 		}
 		return tr
 	}
-	for _, ev := range events {
-		if hasMaxTurn && ev.TurnSeq > maxTurn {
-			continue
+
+	var lastSeq int64
+	for {
+		events, err := s.querySessionEvents(ctx, sessionID, lastSeq, batchSize)
+		if err != nil {
+			return nil, err
 		}
-		tr := get(ev.TurnSeq)
-		switch ev.Kind {
-		case "user_message", "user_steer", "handoff_reply", "probe_result":
-			if tr.UserPrompt == "" {
-				tr.UserPrompt = ev.SummaryText
-			} else {
-				tr.UserPrompt += "\n" + ev.SummaryText
+		if len(events) == 0 {
+			break
+		}
+		prevSeq := lastSeq
+		for _, ev := range events {
+			if ev.Seq > lastSeq {
+				lastSeq = ev.Seq
 			}
-		case "assistant_message":
-			if tr.Assistant == "" {
-				tr.Assistant = ev.SummaryText
-			} else {
-				tr.Assistant += "\n" + ev.SummaryText
+			if hasMaxTurn && ev.TurnSeq > maxTurn {
+				continue
 			}
-		case "tool_group", "tool_result", "tool_output":
-			text := ev.SummaryText
-			if ev.PayloadBlobSHA256 != "" && s.blobs != nil {
-				if _, raw, rerr := s.readAttachmentBlob(ctx, ev.PayloadBlobSHA256); rerr == nil {
-					text = string(raw)
+			tr := get(ev.TurnSeq)
+			switch ev.Kind {
+			case "user_message", "user_steer", "handoff_reply", "probe_result":
+				if tr.UserPrompt == "" {
+					tr.UserPrompt = ev.SummaryText
+				} else {
+					tr.UserPrompt += "\n" + ev.SummaryText
 				}
-			} else if ev.PayloadJSON != "" {
-				text = ev.PayloadJSON
+			case "assistant_message":
+				if tr.Assistant == "" {
+					tr.Assistant = ev.SummaryText
+				} else {
+					tr.Assistant += "\n" + ev.SummaryText
+				}
+			case "tool_group", "tool_result", "tool_output":
+				text := ev.SummaryText
+				if ev.PayloadBlobSHA256 != "" && s.blobs != nil {
+					if _, raw, rerr := s.readAttachmentBlob(ctx, ev.PayloadBlobSHA256); rerr == nil {
+						text = string(raw)
+					}
+				} else if ev.PayloadJSON != "" {
+					text = ev.PayloadJSON
+				}
+				tr.ToolOutputs = append(tr.ToolOutputs, acp.ToolOutput{
+					ToolName:  ev.Kind,
+					Content:   text,
+					CASSHA256: ev.PayloadBlobSHA256,
+				})
+			default:
+				if tr.UserPrompt == "" && ev.TurnSeq == 0 {
+					tr.UserPrompt = ev.SummaryText
+				}
 			}
-			tr.ToolOutputs = append(tr.ToolOutputs, acp.ToolOutput{
-				ToolName:  ev.Kind,
-				Content:   text,
-				CASSHA256: ev.PayloadBlobSHA256,
-			})
-		default:
-			if tr.UserPrompt == "" && ev.TurnSeq == 0 {
-				tr.UserPrompt = ev.SummaryText
-			}
+		}
+		if len(events) < batchSize || lastSeq <= prevSeq {
+			break
 		}
 	}
 	sort.Ints(order)
@@ -177,6 +200,9 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 	if err != nil {
 		return err
 	}
+	if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
+		return fmt.Errorf("%w: cannot rewind while session is %s", errSessionBusy, row.AttentionState)
+	}
 	turns, err := s.buildTurnRecordsFromEvents(ctx, sessionID, uptoTurn, true)
 	if err != nil {
 		return err
@@ -190,11 +216,23 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 		return perr
 	}
 	replayDelta := acp.FormatReplayContext(pruned, "", "")
-	if _, uerr := s.store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, turn_count = ?, updated_at = ? WHERE id = ?;`,
+	res, uerr := s.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, turn_count = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
 		uptoTurn, s.clock.Now().Unix(), sessionID,
-	); uerr != nil {
+	)
+	if uerr != nil {
 		return uerr
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil {
+		return aerr
+	}
+	if affected == 0 {
+		cur, lerr := s.loadSessionRow(ctx, sessionID)
+		if lerr != nil {
+			return lerr
+		}
+		return fmt.Errorf("%w: cannot rewind while session is %s", errSessionBusy, cur.AttentionState)
 	}
 	if s.acp != nil {
 		if rerr := s.acp.ResetSessionForReplay(ctx, sessionID, pruned, replayDelta); rerr != nil && !errors.Is(rerr, acp.ErrSessionNotFound) {
@@ -262,6 +300,9 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 	row, err := s.loadSessionRow(ctx, id)
 	if err != nil {
 		return handoffResult{}, err
+	}
+	if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
+		return handoffResult{}, fmt.Errorf("%w: cannot handoff while session is %s", errSessionBusy, row.AttentionState)
 	}
 	turns, err := s.buildTurnRecordsFromEvents(ctx, id, 0, false)
 	if err != nil {
@@ -332,10 +373,10 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 					defer s.mcp.UnregisterSession(archSID)
 				}
 				defer func() {
-					stopCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 2500*time.Millisecond)
+					cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 					defer cancel()
-					if serr := s.acp.StopSession(stopCtx, archSID); serr != nil && !errors.Is(serr, acp.ErrSessionNotFound) {
-						s.reportErr(serr)
+					if derr := s.acp.DeleteSession(cleanupCtx, archSID); derr != nil && !errors.Is(derr, acp.ErrSessionNotFound) {
+						s.reportErr(derr)
 					}
 				}()
 				handoffPrompt := "Produce a concise structured /handoff summary preserving active goals, decisions, modified files, and next actions:\n\n" +
@@ -394,6 +435,16 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 			}
 		}
 	}()
+	var curState string
+	if serr := tx.QueryRowContext(ctx, `SELECT attention_state FROM sessions WHERE id = ?;`, id).Scan(&curState); serr != nil {
+		if errors.Is(serr, sql.ErrNoRows) {
+			return handoffResult{}, fmt.Errorf("%w: %s", db.ErrSessionNotFound, id)
+		}
+		return handoffResult{}, serr
+	}
+	if curState == "running" || curState == "waiting_exec" {
+		return handoffResult{}, fmt.Errorf("%w: cannot handoff while session is %s", errSessionBusy, curState)
+	}
 	if err := s.store.InsertSessionTx(ctx, tx, db.SessionRecord{
 		ID:                succID,
 		PrimaryProjectID:  row.PrimaryProjectID,
@@ -450,11 +501,14 @@ func (s *Server) handleHandoffSession(w http.ResponseWriter, r *http.Request) {
 	}
 	res, err := s.performHandoff(ctx, id)
 	if err != nil {
-		if errors.Is(err, db.ErrSessionNotFound) {
+		switch {
+		case errors.Is(err, db.ErrSessionNotFound):
 			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
-			return
+		case errors.Is(err, errSessionBusy):
+			writeJSONError(w, http.StatusConflict, "session_busy", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "handoff_error", err.Error())
 		}
-		writeJSONError(w, http.StatusInternalServerError, "handoff_error", err.Error())
 		return
 	}
 	s.writeJSON(w, http.StatusOK, res)
