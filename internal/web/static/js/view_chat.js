@@ -98,6 +98,15 @@
     }
     const nodes = Array.isArray(run.nodes) ? run.nodes : [];
     const failedNode = nodes.find((n) => AceLab.isFlowNodeFailed(n) && n.resolution_state === 'unresolved');
+    const status = String(run.status || '').toLowerCase();
+    const isCanceled = status === 'cancelled' || status === 'canceled';
+    const isCompleted = status === 'completed' || status === 'done';
+    const isActive = status === 'running' || status === 'queued';
+    if (isCanceled || isCompleted || (!isActive && !failedNode)) {
+      card.hidden = true;
+      card.innerHTML = '';
+      return;
+    }
     const doneCount = nodes.filter((n) => n.status === 'done').length;
     card.hidden = false;
     card.classList.toggle('has-fail', Boolean(failedNode));
@@ -147,6 +156,7 @@
       const steps = [];
       if (Array.isArray(src.steps) && src.steps.length > 0) {
         let thIdx = 0;
+        let stIdx = 0;
         for (const rawSt of src.steps) {
           if (!rawSt || typeof rawSt !== 'object') continue;
           if (rawSt.kind === 'thinking') {
@@ -162,6 +172,14 @@
             });
           } else if (rawSt.kind === 'tool' && rawSt.id) {
             steps.push({ kind: 'tool', id: String(rawSt.id) });
+          } else if (rawSt.kind === 'steer') {
+            stIdx++;
+            steps.push({
+              kind: 'steer',
+              id: String(rawSt.id || `st-${stIdx}`),
+              text: String(rawSt.text || ''),
+              text_offset: Number(rawSt.text_offset || 0)
+            });
           }
         }
       } else {
@@ -183,6 +201,81 @@
     } catch (err) {
       return null;
     }
+  }
+
+  function clampUTF16Offset(str, minOff, rawOff) {
+    const s = String(str || '');
+    const lo = Math.max(0, Math.min(s.length, Number.isFinite(minOff) ? Math.floor(minOff) : 0));
+    const raw = Number.isFinite(rawOff) ? Math.floor(rawOff) : lo;
+    let off = Math.max(lo, Math.min(s.length, raw));
+    if (off > lo && off < s.length) {
+      const code = s.charCodeAt(off - 1);
+      if (code >= 0xD800 && code <= 0xDBFF && off + 1 <= s.length) {
+        off += 1;
+      }
+    }
+    return off;
+  }
+
+  function splitTurnBySteers(steps, fullText) {
+    if (!Array.isArray(steps) || !steps.some((st) => st && st.kind === 'steer')) {
+      return null;
+    }
+    const textStr = String(fullText || '');
+    const segments = [];
+    const steers = [];
+    let curSteps = [];
+    let prevOff = 0;
+    for (const st of steps) {
+      if (!st || typeof st !== 'object') continue;
+      if (st.kind === 'steer') {
+        const off = clampUTF16Offset(textStr, prevOff, Number(st.text_offset || 0));
+        segments.push({
+          steps: curSteps,
+          text: textStr.slice(prevOff, off)
+        });
+        steers.push({
+          id: String(st.id || `st-${steers.length + 1}`),
+          text: String(st.text || '')
+        });
+        curSteps = [];
+        prevOff = off;
+      } else {
+        curSteps.push(st);
+      }
+    }
+    segments.push({
+      steps: curSteps,
+      text: textStr.slice(prevOff)
+    });
+    return { segments, steers };
+  }
+
+  function toolsForSegment(segSteps, allTools, assignedToolIds, includeUnassigned) {
+    const list = Array.isArray(allTools) ? allTools : [];
+    const byId = new Map();
+    for (const t of list) {
+      if (t && t.id) byId.set(t.id, t);
+    }
+    const out = [];
+    const localSeen = new Set();
+    for (const st of (Array.isArray(segSteps) ? segSteps : [])) {
+      if (st && st.kind === 'tool' && st.id && byId.has(st.id) && !localSeen.has(st.id)) {
+        localSeen.add(st.id);
+        if (assignedToolIds) assignedToolIds.add(st.id);
+        out.push(byId.get(st.id));
+      }
+    }
+    if (includeUnassigned) {
+      for (const t of list) {
+        if (t && t.id && !localSeen.has(t.id) && (!assignedToolIds || !assignedToolIds.has(t.id))) {
+          localSeen.add(t.id);
+          if (assignedToolIds) assignedToolIds.add(t.id);
+          out.push(t);
+        }
+      }
+    }
+    return out;
   }
 
   function renderThinkingBlockHTML(th, key, isActive, isLive, stepId) {
@@ -318,6 +411,7 @@
     const options = opts || {};
     const isLive = Boolean(options.isLive);
     const activeThinkingStepId = String(options.activeThinkingStepId || '');
+    const grpBase = String(options.groupPrefix || turnKey || '');
     const toolList = Array.isArray(tools) ? tools : [];
     const stepList = Array.isArray(steps) ? steps : [];
 
@@ -333,7 +427,7 @@
 
     const flushBatch = () => {
       if (batchTools.length > 0) {
-        blocks.push(renderToolTimelineHTML(batchTools, turnKey, `${turnKey}-run-${runIdx++}`));
+        blocks.push(renderToolTimelineHTML(batchTools, turnKey, `${grpBase}-run-${runIdx++}`));
         batchTools = [];
       }
     };
@@ -358,7 +452,7 @@
 
     const remaining = toolList.filter((t) => t && t.id && !usedToolIds.has(t.id));
     if (remaining.length > 0) {
-      blocks.push(renderToolTimelineHTML(remaining, turnKey, `${turnKey}-run-${runIdx++}`));
+      blocks.push(renderToolTimelineHTML(remaining, turnKey, `${grpBase}-run-${runIdx++}`));
     }
 
     return blocks.length ? `<div class="trace-steps-stack">${blocks.join('')}</div>` : '';
@@ -469,9 +563,16 @@
   function renderPostLiveItemsHTML(live) {
     if (!live || state.draft) return '';
     const sid = state.currentSessionId;
+    let remainingEmbedded = Array.isArray(live.steps)
+      ? live.steps.filter((st) => st && st.kind === 'steer').length
+      : 0;
     const parts = [];
     for (const ev of state.events || []) {
       if (isActiveLiveSteerEvent(ev, live)) {
+        if (remainingEmbedded > 0) {
+          remainingEmbedded--;
+          continue;
+        }
         parts.push(renderUserEventHTML(ev));
       }
     }
@@ -484,6 +585,10 @@
       m.sessionId === sid && isPostLiveOptimistic(m, live)
     );
     for (const opt of postOpt) {
+      if (opt.delivery === 'steer' && remainingEmbedded > 0) {
+        remainingEmbedded--;
+        continue;
+      }
       parts.push(renderOptimisticMessageHTML(opt));
     }
     return parts.join('');
@@ -522,6 +627,9 @@
     let activeThinkingStepId = '';
     if (isThinking) {
       for (let i = effectiveSteps.length - 1; i >= 0; i--) {
+        if (effectiveSteps[i] && effectiveSteps[i].kind === 'steer') {
+          break;
+        }
         if (effectiveSteps[i] && effectiveSteps[i].kind === 'thinking') {
           activeThinkingStepId = effectiveSteps[i].id || '';
           break;
@@ -534,13 +642,49 @@
     const startingHTML = isStarting
       ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>Starting turn…</span></div>`
       : '';
-    const traceHTML = renderInterleavedTraceHTML(effectiveSteps, live.tools, live.id, {
-      isLive: true,
-      activeThinkingStepId
-    });
-    const proseHTML = (live.text || isStreaming)
-      ? `<div class="prose md-body">${AceLab.renderMarkdown(live.text || '', { isStreaming })}</div>`
-      : '';
+    const split = splitTurnBySteers(effectiveSteps, live.text || '');
+    let traceHTML = '';
+    let proseHTML = '';
+    if (!split) {
+      traceHTML = renderInterleavedTraceHTML(effectiveSteps, live.tools, live.id, {
+        isLive: true,
+        activeThinkingStepId
+      });
+      proseHTML = (live.text || isStreaming)
+        ? `<div class="prose md-body">${AceLab.renderMarkdown(live.text || '', { isStreaming })}</div>`
+        : '';
+    } else {
+      const assignedToolIds = new Set();
+      const traceParts = [];
+      const lastIdx = split.segments.length - 1;
+      for (let i = 0; i < lastIdx; i++) {
+        const seg = split.segments[i];
+        const segTools = toolsForSegment(seg.steps, live.tools, assignedToolIds, false);
+        const segTrace = renderInterleavedTraceHTML(seg.steps, segTools, live.id, {
+          isLive: true,
+          activeThinkingStepId,
+          groupPrefix: `${live.id}-seg-${i}`
+        });
+        if (segTrace) traceParts.push(segTrace);
+        if (seg.text) {
+          traceParts.push(`<div class="prose md-body">${AceLab.renderMarkdown(seg.text, { isStreaming: false })}</div>`);
+        }
+        const st = split.steers[i];
+        traceParts.push(`<div class="turn-user-wrap"><div class="turn-user">[Steer] ${esc(st.text)}</div></div>`);
+      }
+      const trailingSeg = split.segments[lastIdx];
+      const trailingTools = toolsForSegment(trailingSeg.steps, live.tools, assignedToolIds, true);
+      const trailingTrace = renderInterleavedTraceHTML(trailingSeg.steps, trailingTools, live.id, {
+        isLive: true,
+        activeThinkingStepId,
+        groupPrefix: `${live.id}-seg-${lastIdx}`
+      });
+      if (trailingTrace) traceParts.push(trailingTrace);
+      traceHTML = traceParts.join('');
+      proseHTML = (trailingSeg.text || isStreaming)
+        ? `<div class="prose md-body">${AceLab.renderMarkdown(trailingSeg.text || '', { isStreaming })}</div>`
+        : '';
+    }
     const postLiveHTML = renderPostLiveItemsHTML(live);
 
     node.hidden = false;
@@ -667,6 +811,22 @@
         : '<span>Load earlier messages</span>';
       parts.push(`<div class="load-older-wrap"><button type="button" class="btn ghost sm" data-action="load-older-events"${state.loadingOlderEvents ? ' disabled' : ''}>${olderLabel}</button></div>`);
     }
+    const parsedTraceBySeq = new Map();
+    const embeddedSteerBudgetByTurn = new Map();
+    for (const ev of state.events) {
+      if (ev && ev.kind === 'assistant_message') {
+        const trace = parseTurnTrace(ev.payload_json);
+        parsedTraceBySeq.set(ev.seq, trace);
+        if (trace && Array.isArray(trace.steps)) {
+          const steerCount = trace.steps.filter((st) => st && st.kind === 'steer').length;
+          const tSeq = Number(ev.turn_seq || 0);
+          if (steerCount > 0 && tSeq > 0) {
+            embeddedSteerBudgetByTurn.set(tSeq, (embeddedSteerBudgetByTurn.get(tSeq) || 0) + steerCount);
+          }
+        }
+      }
+    }
+
     for (const ev of state.events) {
       if (ev.kind === 'handoff_card' && state.handoffCard) {
         continue;
@@ -674,28 +834,100 @@
       if (isActiveLiveSteerEvent(ev, live)) {
         continue;
       }
-      if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
+      if (ev.kind === 'user_steer') {
+        const tSeq = Number(ev.turn_seq || 0);
+        const budget = tSeq > 0 ? (embeddedSteerBudgetByTurn.get(tSeq) || 0) : 0;
+        if (budget > 0) {
+          embeddedSteerBudgetByTurn.set(tSeq, budget - 1);
+          continue;
+        }
+        parts.push(renderUserEventHTML(ev));
+      } else if (ev.kind === 'user_message') {
         parts.push(renderUserEventHTML(ev));
       } else if (ev.kind === 'assistant_message') {
         const sess = state.currentSession || {};
         const meta = `${sess.role_id || 'agent'} · ${sess.model_id || ''}`;
-        const trace = parseTurnTrace(ev.payload_json);
+        const trace = parsedTraceBySeq.has(ev.seq) ? parsedTraceBySeq.get(ev.seq) : parseTurnTrace(ev.payload_json);
         const durStr = trace && trace.durationSec > 0 ? ` · ${formatDurationSec(trace.durationSec)}` : '';
-        const traceHTML = trace ? renderCollapsedCompletedTraceHTML(trace, `ev-${ev.seq}`) : '';
-        const rendered = typeof AceLab.renderMarkdown === 'function'
-          ? AceLab.renderMarkdown(ev.summary_text)
-          : esc(ev.summary_text);
         const hoverActions = `<span class="turn-hover-actions">
           <button type="button" class="icon-btn" data-action="copy-turn-md" data-ev-seq="${ev.seq}" title="Copy Markdown" aria-label="Copy Markdown">${ico('copy', 14)}</button>
           <button type="button" class="icon-btn" data-action="open-turn-menu" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}" title="More turn actions" aria-label="More turn actions">${ico('more', 15)}</button>
         </span>`;
-        parts.push(`<div class="turn-ai" data-ctx="turn" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}">
-          <div class="meta-line">
-            <span class="meta-left"><i class="sdot aqua"></i><span>${esc(meta)}</span></span>
-            <span class="meta-right tabular"><span>turn ${ev.turn_seq || 0}${esc(durStr)}</span>${hoverActions}</span>
-          </div>
-          ${traceHTML}
-          <div class="prose md-body">${rendered}</div>
+        const split = trace ? splitTurnBySteers(trace.steps, ev.summary_text || '') : null;
+        if (!split) {
+          const traceHTML = trace ? renderCollapsedCompletedTraceHTML(trace, `ev-${ev.seq}`) : '';
+          const rendered = typeof AceLab.renderMarkdown === 'function'
+            ? AceLab.renderMarkdown(ev.summary_text)
+            : esc(ev.summary_text);
+          parts.push(`<div class="turn-ai" data-ctx="turn" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}">
+            <div class="meta-line">
+              <span class="meta-left"><i class="sdot aqua"></i><span>${esc(meta)}</span></span>
+              <span class="meta-right tabular"><span>turn ${ev.turn_seq || 0}${esc(durStr)}</span>${hoverActions}</span>
+            </div>
+            ${traceHTML}
+            <div class="prose md-body">${rendered}</div>
+          </div>`);
+        } else {
+          const assignedToolIds = new Set();
+          const lastIdx = split.segments.length - 1;
+          for (let i = 0; i < split.segments.length; i++) {
+            const seg = split.segments[i];
+            const segTools = toolsForSegment(seg.steps, trace.tools, assignedToolIds, i === lastIdx);
+            const segTraceKey = i === 0 ? `ev-${ev.seq}` : `ev-${ev.seq}-seg-${i}`;
+            const segTraceHTML = renderCollapsedCompletedTraceHTML({
+              thinking: null,
+              steps: seg.steps,
+              tools: segTools,
+              durationSec: 0
+            }, segTraceKey);
+            const segRendered = seg.text
+              ? (typeof AceLab.renderMarkdown === 'function' ? AceLab.renderMarkdown(seg.text) : esc(seg.text))
+              : '';
+            const segProseHTML = segRendered ? `<div class="prose md-body">${segRendered}</div>` : '';
+            if (i === 0) {
+              parts.push(`<div class="turn-ai" data-ctx="turn" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}">
+                <div class="meta-line">
+                  <span class="meta-left"><i class="sdot aqua"></i><span>${esc(meta)}</span></span>
+                  <span class="meta-right tabular"><span>turn ${ev.turn_seq || 0}${esc(durStr)}</span>${hoverActions}</span>
+                </div>
+                ${segTraceHTML}
+                ${segProseHTML}
+              </div>`);
+            } else if (segTraceHTML || segProseHTML) {
+              parts.push(`<div class="turn-ai" data-ctx="turn" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}">
+                ${segTraceHTML}
+                ${segProseHTML}
+              </div>`);
+            }
+            if (i < split.steers.length) {
+              const st = split.steers[i];
+              parts.push(`<div class="turn-user-wrap"><div class="turn-user">[Steer] ${esc(st.text)}</div></div>`);
+            }
+          }
+        }
+      } else if (ev.kind === 'flow_progress') {
+        const runID = typeof AceLab.extractFlowRunID === 'function'
+          ? AceLab.extractFlowRunID(ev.payload_json)
+          : String(ev.payload_json || '').trim();
+        const lowerSum = String(ev.summary_text || '').toLowerCase();
+        let chipMod = '';
+        let chipIco = ico('flow', 13);
+        if (lowerSum.includes('failed') || lowerSum.includes('error')) {
+          chipMod = ' is-fail';
+          chipIco = ico('alert', 13);
+        } else if (lowerSum.includes('completed') || lowerSum.includes('done') || lowerSum.includes('passed')) {
+          chipMod = ' is-done';
+          chipIco = ico('check', 13);
+        } else if (lowerSum.includes('cancelled') || lowerSum.includes('canceled')) {
+          chipMod = ' is-cancel';
+          chipIco = ico('close-sm', 13);
+        }
+        const openBtn = runID
+          ? `<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(runID)}">${ico('external', 13)}<span>Canvas</span></button>`
+          : '';
+        parts.push(`<div class="event-flow-chip${chipMod}">
+          <span class="event-flow-chip-main"><span class="event-flow-chip-ico">${chipIco}</span><span class="event-flow-chip-text">${esc(ev.summary_text || 'Flow progress updated')}</span></span>
+          ${openBtn}
         </div>`);
       } else if (ev.kind === 'error') {
         parts.push(`<div class="event-error">${esc(ev.summary_text)}</div>`);
@@ -1424,6 +1656,8 @@
     renderLockAndUnattended,
     renderInlineFlowCard,
     parseTurnTrace,
+    clampUTF16Offset,
+    splitTurnBySteers,
     renderThinkingBlockHTML,
     renderToolTimelineHTML,
     renderInterleavedTraceHTML,
