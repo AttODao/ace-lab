@@ -436,7 +436,8 @@ func TestShipCheckpointsConcurrentRepoRefLockGCAnd3ModeRewind(t *testing.T) {
 	if wc.killCalls.Load() != 1 || wc.replayUpTo.Load() != 1 || hr.calls.Load() != 1 || bothRes.UserPromptRaw != "Apply turn 2 changes" {
 		t.Fatalf("unexpected both rewind result: kills=%d replay=%d handoffs=%d prompt=%q", wc.killCalls.Load(), wc.replayUpTo.Load(), hr.calls.Load(), bothRes.UserPromptRaw)
 	}
-	requireStateDeltaCount(t, store, sessID, 1)
+	// RewindBoth(turn 2) deletes abandoned turn_seq >= 2 events, including the turn 2 code_only state_delta.
+	requireStateDeltaCount(t, store, sessID, 0)
 	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHAInitial {
 		t.Fatalf(".git/index mutated by both: got %s want %s", gotIdx, indexSHAInitial)
 	}
@@ -977,5 +978,230 @@ func TestShipPreparePromotedWorktreeScratchImportAndSymlinkSafety(t *testing.T) 
 	runTestGit(t, symRepo, "commit", "-m", "commit symlink import root")
 	if _, err := PreparePromotedWorktree(ctx, symRepo, worktreesRoot, "pf", "sess-sym-fail", scratchDir); !errors.Is(err, ErrUnsafePath) {
 		t.Fatalf("expected ErrUnsafePath when %s is symlink, got %v", ScratchImportDirName, err)
+	}
+}
+
+func TestShipRewindBothDeletesAbandonedEventsAndCodeOnlyRetainsAll(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 8, 1, 9, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(t0)
+	store := openTestStore(t, base, clock)
+
+	repoDir := filepath.Join(base, "ev-repo")
+	initTestRepo(t, repoDir)
+	runtimeDir := filepath.Join(base, "run", "ace-lab")
+	projID := "proj-ev"
+	sessID := "sess-ev"
+	otherSessID := "sess-ev-other"
+	seedProjectAndSession(t, store, projID, "PEV", sessID, repoDir)
+	seedProjectAndSession(t, store, projID, "PEV", otherSessID, repoDir)
+
+	wc := &fakeWorkerCtrl{t: t}
+	cm := NewCheckpointManager(store, runtimeDir, WithClock(clock), WithWorkerController(wc))
+
+	for turn := 1; turn <= 3; turn++ {
+		pre, err := cm.CapturePreTurn(ctx, PreTurnRequest{
+			SessionID:        sessID,
+			PrimaryProjectID: &projID,
+			WorktreePath:     repoDir,
+			TurnSeq:          turn,
+		})
+		if err != nil {
+			t.Fatalf("CapturePreTurn %d: %v", turn, err)
+		}
+		writeFile(t, filepath.Join(repoDir, "app.txt"), fmt.Sprintf("turn %d content\n", turn), 0o644)
+		if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+			SessionID:        sessID,
+			PrimaryProjectID: &projID,
+			WorktreePath:     repoDir,
+			TurnSeq:          turn,
+			UserPromptRaw:    fmt.Sprintf("prompt turn %d", turn),
+			PreSnapshot:      &pre,
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint %d: %v", turn, err)
+		}
+		clock.Advance(time.Second)
+	}
+
+	type eventRow struct {
+		turnSeq int
+		kind    string
+		summary string
+	}
+	seedEvents := func(sid string, rows []eventRow) {
+		t.Helper()
+		for _, r := range rows {
+			if _, err := store.InsertEvent(ctx, db.EventRecord{
+				SessionID:   sid,
+				TurnSeq:     r.turnSeq,
+				Layer:       1,
+				Kind:        r.kind,
+				SummaryText: r.summary,
+				CreatedAt:   clock.Now().Unix(),
+			}); err != nil {
+				t.Fatalf("InsertEvent(%s, turn=%d, kind=%s): %v", sid, r.turnSeq, r.kind, err)
+			}
+			clock.Advance(time.Second)
+		}
+	}
+	queryEvents := func(sid string) []eventRow {
+		t.Helper()
+		rows, err := store.Reader().QueryContext(ctx,
+			`SELECT turn_seq, kind, summary_text FROM events WHERE session_id = ? ORDER BY seq ASC;`,
+			sid,
+		)
+		if err != nil {
+			t.Fatalf("query events for %s: %v", sid, err)
+		}
+		var out []eventRow
+		for rows.Next() {
+			var er eventRow
+			if serr := rows.Scan(&er.turnSeq, &er.kind, &er.summary); serr != nil {
+				if cerr := rows.Close(); cerr != nil {
+					t.Errorf("close rows after scan error: %v", cerr)
+				}
+				t.Fatalf("scan event for %s: %v", sid, serr)
+			}
+			out = append(out, er)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			if cerr := rows.Close(); cerr != nil {
+				t.Errorf("close rows after iter error: %v", cerr)
+			}
+			t.Fatalf("iterate events for %s: %v", sid, rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close event rows for %s: %v", sid, cerr)
+		}
+		return out
+	}
+
+	initialTarget := []eventRow{
+		{turnSeq: 0, kind: "state_delta", summary: "session_init_token"},
+		{turnSeq: 1, kind: "user_message", summary: "turn1_user_retained"},
+		{turnSeq: 1, kind: "assistant_message", summary: "turn1_assistant_retained"},
+		{turnSeq: 2, kind: "user_message", summary: "turn2_user_abandoned"},
+		{turnSeq: 2, kind: "assistant_message", summary: "turn2_assistant_abandoned"},
+		{turnSeq: 3, kind: "user_message", summary: "turn3_user_abandoned"},
+		{turnSeq: 3, kind: "assistant_message", summary: "turn3_assistant_abandoned"},
+	}
+	initialOther := []eventRow{
+		{turnSeq: 1, kind: "user_message", summary: "other_turn1_untouched"},
+		{turnSeq: 2, kind: "user_message", summary: "other_turn2_untouched"},
+		{turnSeq: 3, kind: "user_message", summary: "other_turn3_untouched"},
+	}
+	seedEvents(sessID, initialTarget)
+	seedEvents(otherSessID, initialOther)
+
+	// RewindCodeOnly(turnSeq=2) must retain all existing events across turns 0..3 and append its state_delta.
+	if _, err := cm.Rewind(ctx, RewindRequest{
+		SessionID:        sessID,
+		PrimaryProjectID: &projID,
+		WorktreePath:     repoDir,
+		TurnSeq:          2,
+		Mode:             RewindCodeOnly,
+	}); err != nil {
+		t.Fatalf("RewindCodeOnly(2): %v", err)
+	}
+	wantAfterCodeOnly := append(slices.Clone(initialTarget), eventRow{
+		turnSeq: 2,
+		kind:    "state_delta",
+		summary: "code_only rewind to turn 2",
+	})
+	if got := queryEvents(sessID); !slices.Equal(got, wantAfterCodeOnly) {
+		t.Fatalf("events after RewindCodeOnly(2) = %+v, want %+v", got, wantAfterCodeOnly)
+	}
+	if wc.killCalls.Load() != 0 {
+		t.Fatalf("RewindCodeOnly killed worker %d times, want 0", wc.killCalls.Load())
+	}
+
+	// RewindBoth(turnSeq=2) must atomically delete checkpoints and events with turn_seq >= 2
+	// while retaining turn_seq < 2 and leaving other sessions untouched.
+	if _, err := cm.Rewind(ctx, RewindRequest{
+		SessionID:        sessID,
+		PrimaryProjectID: &projID,
+		WorktreePath:     repoDir,
+		TurnSeq:          2,
+		Mode:             RewindBoth,
+	}); err != nil {
+		t.Fatalf("RewindBoth(2): %v", err)
+	}
+	if wc.killCalls.Load() != 1 || wc.replayUpTo.Load() != 1 {
+		t.Fatalf("RewindBoth(2) worker state: kills=%d replayUpTo=%d, want 1 and 1", wc.killCalls.Load(), wc.replayUpTo.Load())
+	}
+	wantAfterBoth := initialTarget[:3]
+	if got := queryEvents(sessID); !slices.Equal(got, wantAfterBoth) {
+		t.Fatalf("events after RewindBoth(2) = %+v, want %+v", got, wantAfterBoth)
+	}
+	if gotOther := queryEvents(otherSessID); !slices.Equal(gotOther, initialOther) {
+		t.Fatalf("other session events mutated by RewindBoth(2) = %+v, want %+v", gotOther, initialOther)
+	}
+
+	// Verify FTS5 index cleaned up abandoned turn >= 2 events via events_ad trigger while retaining turn < 2.
+	for _, abandonedTerm := range []string{"turn2_user_abandoned", "turn3_assistant_abandoned"} {
+		hits, err := store.SearchEvents(ctx, "PEV", abandonedTerm)
+		if err != nil {
+			t.Fatalf("SearchEvents(%q): %v", abandonedTerm, err)
+		}
+		if len(hits) != 0 {
+			t.Fatalf("FTS5 returned %d hits for abandoned term %q, want 0", len(hits), abandonedTerm)
+		}
+	}
+	retainedHits, err := store.SearchEvents(ctx, "PEV", "turn1_user_retained")
+	if err != nil {
+		t.Fatalf("SearchEvents(turn1_user_retained): %v", err)
+	}
+	if len(retainedHits) != 1 || retainedHits[0].SessionID != sessID || retainedHits[0].TurnSeq != 1 {
+		t.Fatalf("FTS5 retained hits = %+v, want 1 hit for %s turn 1", retainedHits, sessID)
+	}
+
+	// Verify checkpoints with turn_seq >= 2 were deleted in the same transaction.
+	var remainingCPTurns []int
+	cpRows, err := store.Reader().QueryContext(ctx,
+		`SELECT turn_seq FROM checkpoints WHERE session_id = ? ORDER BY turn_seq ASC;`,
+		sessID,
+	)
+	if err != nil {
+		t.Fatalf("query checkpoints: %v", err)
+	}
+	for cpRows.Next() {
+		var ts int
+		if serr := cpRows.Scan(&ts); serr != nil {
+			if cerr := cpRows.Close(); cerr != nil {
+				t.Errorf("close cpRows after scan error: %v", cerr)
+			}
+			t.Fatalf("scan checkpoint turn_seq: %v", serr)
+		}
+		remainingCPTurns = append(remainingCPTurns, ts)
+	}
+	if rerr := cpRows.Err(); rerr != nil {
+		if cerr := cpRows.Close(); cerr != nil {
+			t.Errorf("close cpRows after iter error: %v", cerr)
+		}
+		t.Fatalf("iterate cpRows: %v", rerr)
+	}
+	if cerr := cpRows.Close(); cerr != nil {
+		t.Fatalf("close cpRows: %v", cerr)
+	}
+	if !slices.Equal(remainingCPTurns, []int{1}) {
+		t.Fatalf("remaining checkpoints after RewindBoth(2) = %v, want [1]", remainingCPTurns)
+	}
+
+	// Rejection path: nonexistent turn returns ErrCheckpointNotFound with zero additional side effects.
+	if _, err := cm.Rewind(ctx, RewindRequest{
+		SessionID:        sessID,
+		PrimaryProjectID: &projID,
+		WorktreePath:     repoDir,
+		TurnSeq:          99,
+		Mode:             RewindBoth,
+	}); !errors.Is(err, ErrCheckpointNotFound) {
+		t.Fatalf("RewindBoth(99) err = %v, want ErrCheckpointNotFound", err)
+	}
+	if wc.killCalls.Load() != 1 {
+		t.Fatalf("RewindBoth(99) caused worker kill side effect: kills=%d, want 1", wc.killCalls.Load())
+	}
+	if got := queryEvents(sessID); !slices.Equal(got, wantAfterBoth) {
+		t.Fatalf("events changed after rejected RewindBoth(99): %+v, want %+v", got, wantAfterBoth)
 	}
 }
