@@ -1648,3 +1648,76 @@ func TestHypothesisFramingReviewLessonAndPathGatedFacts(t *testing.T) {
 		t.Fatalf("cmd path MatchNewRules = (%+v, %v), want [fact:2]", cmdMatched, err)
 	}
 }
+
+func TestPathGatedOnlyFactsOmitEmptyStaticSection(t *testing.T) {
+	const (
+		dbBullet  = "- [cue: internal/db/**] [ev: a1b2c3d] [kind: review_lesson] [conf: high] Enforce PRAGMA foreign_keys = ON."
+		cmdBullet = "- [cue: cmd/ace-lab/*.go] [kind: invariant] Keep CLI exit codes deterministic."
+	)
+	rawOnlyGated := strings.Join([]string{
+		"# Repository Facts",
+		"",
+		"## Verified Facts (Auto-Appended)",
+		"",
+		dbBullet,
+		cmdBullet,
+		"",
+	}, "\n")
+
+	staticFacts, gated := knowledge.ParsePathGatedFacts(rawOnlyGated)
+	if staticFacts != "" {
+		t.Fatalf("ParsePathGatedFacts staticFacts = %q, want empty string", staticFacts)
+	}
+	if len(gated) != 2 {
+		t.Fatalf("ParsePathGatedFacts gated len = %d, want 2: %+v", len(gated), gated)
+	}
+	if gated[0].Name != "fact:1" || len(gated[0].Paths) != 1 || gated[0].Paths[0] != "internal/db/**" || gated[0].Body != dbBullet {
+		t.Fatalf("unexpected gated[0]: %+v", gated[0])
+	}
+	if gated[1].Name != "fact:2" || len(gated[1].Paths) != 1 || gated[1].Paths[0] != "cmd/ace-lab/*.go" || gated[1].Body != cmdBullet {
+		t.Fatalf("unexpected gated[1]: %+v", gated[1])
+	}
+
+	kdir := t.TempDir()
+	cfgDir := t.TempDir()
+	wtDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(wtDir, ".ace"), 0o755); err != nil {
+		t.Fatalf("mkdir .ace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wtDir, ".ace", "facts.md"), []byte(rawOnlyGated), 0o644); err != nil {
+		t.Fatalf("write .ace/facts.md: %v", err)
+	}
+
+	loaded, err := knowledge.LoadSessionKnowledge(kdir, cfgDir, wtDir)
+	if err != nil {
+		t.Fatalf("LoadSessionKnowledge failed: %v", err)
+	}
+	if loaded.ProjectFacts != "" {
+		t.Fatalf("loaded.ProjectFacts = %q, want empty string", loaded.ProjectFacts)
+	}
+	if len(loaded.PathGatedRules) != 2 {
+		t.Fatalf("loaded.PathGatedRules len = %d, want 2: %+v", len(loaded.PathGatedRules), loaded.PathGatedRules)
+	}
+	if loaded.PathGatedRules[0].Body != dbBullet || loaded.PathGatedRules[1].Body != cmdBullet {
+		t.Fatalf("unexpected loaded.PathGatedRules: %+v", loaded.PathGatedRules)
+	}
+
+	nonInteractive := knowledge.BuildKnowledgeStaticPrefix("Base.", loaded, false)
+	if nonInteractive != "Base." {
+		t.Fatalf("non-interactive static prefix = %q, want %q", nonInteractive, "Base.")
+	}
+	if strings.Contains(nonInteractive, "## Repository Verified Facts") {
+		t.Fatalf("non-interactive static prefix unexpectedly emitted Repository Verified Facts:\n%s", nonInteractive)
+	}
+
+	interactive := knowledge.BuildKnowledgeStaticPrefix("Base.", loaded, true)
+	if strings.Contains(interactive, "## Repository Verified Facts") {
+		t.Fatalf("interactive static prefix unexpectedly emitted Repository Verified Facts:\n%s", interactive)
+	}
+	if strings.Contains(interactive, "# Repository Facts") || strings.Contains(interactive, "## Verified Facts (Auto-Appended)") {
+		t.Fatalf("interactive static prefix leaked empty headings:\n%s", interactive)
+	}
+	if !strings.Contains(interactive, "## Operational Learning Discipline") {
+		t.Fatalf("interactive static prefix missing Operational Learning Discipline:\n%s", interactive)
+	}
+}
