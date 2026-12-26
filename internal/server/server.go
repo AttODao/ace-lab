@@ -143,6 +143,10 @@ type Server struct {
 	ipcTokenMu sync.Mutex
 	ipcTokens  map[string]string
 
+	dispatchMu       sync.Mutex
+	dispatchGen      uint64
+	activeDispatches map[string]*activeDispatch
+
 	incidentMu sync.Mutex
 
 	webhookMu         sync.Mutex
@@ -247,6 +251,7 @@ func New(opts Options) (*Server, error) {
 		webhookProviders:      providers,
 		stopTokens:            make(map[string]time.Time),
 		ipcTokens:             make(map[string]string),
+		activeDispatches:      make(map[string]*activeDispatch),
 		webhookDeliveries:     make(map[string]time.Time),
 		wsClients:             make(map[*websocket.Conn]struct{}),
 		staticCache:           make(map[string]cachedStaticAsset),
@@ -266,10 +271,122 @@ func New(opts Options) (*Server, error) {
 		s.webhookProviders["forgejo"] = forgejoWebhookProvider{server: s}
 	}
 
+	s.wireWaitingExecCallback(s.backend)
 	s.registerRoutes()
 	s.registerCompatRoutes()
 	s.registerIPCRoutes()
 	return s, nil
+}
+
+type activeDispatch struct {
+	cancel          context.CancelFunc
+	done            chan struct{}
+	gen             uint64
+	stoppedByCaller atomic.Bool
+}
+
+type waitingExecClearNotifier interface {
+	SetOnWaitingExecCleared(fn func(sessionID, leaseID string))
+}
+
+func (s *Server) wireWaitingExecCallback(b gate.ExecutionBackend) {
+	if b == nil {
+		return
+	}
+	if n, ok := b.(waitingExecClearNotifier); ok {
+		n.SetOnWaitingExecCleared(s.onWaitingExecCleared)
+		return
+	}
+	if router, ok := b.(*gate.ExecutionRouter); ok && router != nil {
+		s.wireWaitingExecCallback(router.Local)
+		s.wireWaitingExecCallback(router.Offload)
+		for _, extra := range router.Extra {
+			s.wireWaitingExecCallback(extra)
+		}
+	}
+}
+
+func (s *Server) onWaitingExecCleared(sessionID, leaseID string) {
+	if s.bgCtx.Err() != nil {
+		return
+	}
+	row, err := s.loadSessionRow(s.bgCtx, sessionID)
+	if err != nil {
+		if !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) {
+			s.reportErr(err)
+		}
+		return
+	}
+	nowUnix := s.clock.Now().Unix()
+	var payloadJSON *string
+	if trimmedLease := strings.TrimSpace(leaseID); trimmedLease != "" {
+		if b, merr := json.Marshal(map[string]any{"lease_id": trimmedLease}); merr == nil {
+			pj := string(b)
+			payloadJSON = &pj
+		} else {
+			s.reportErr(merr)
+		}
+	}
+	if _, eerr := s.recordAndPublishEvent(s.bgCtx, db.EventRecord{
+		SessionID:   sessionID,
+		TurnSeq:     row.TurnCount,
+		Layer:       1,
+		Kind:        "state_delta",
+		SummaryText: "Background execution completed.",
+		PayloadJSON: payloadJSON,
+		CreatedAt:   nowUnix,
+	}); eerr != nil && !errors.Is(eerr, context.Canceled) {
+		s.reportErr(eerr)
+	}
+	if !s.fixtureMode && s.acp != nil && !s.IsDraining() {
+		s.tryDrainPromptQueue(s.bgCtx, sessionID, false)
+	}
+}
+
+func (s *Server) registerActiveDispatch(sessionID string) (context.Context, *activeDispatch) {
+	turnCtx, cancel := context.WithCancel(s.bgCtx)
+	s.dispatchMu.Lock()
+	if s.activeDispatches == nil {
+		s.activeDispatches = make(map[string]*activeDispatch)
+	}
+	prev := s.activeDispatches[sessionID]
+	s.dispatchGen++
+	d := &activeDispatch{
+		cancel: cancel,
+		done:   make(chan struct{}),
+		gen:    s.dispatchGen,
+	}
+	s.activeDispatches[sessionID] = d
+	s.dispatchMu.Unlock()
+	if prev != nil {
+		prev.cancel()
+	}
+	return turnCtx, d
+}
+
+func (s *Server) finishActiveDispatch(sessionID string, d *activeDispatch) {
+	if d == nil {
+		return
+	}
+	d.cancel()
+	s.dispatchMu.Lock()
+	if cur, ok := s.activeDispatches[sessionID]; ok && cur == d && cur.gen == d.gen {
+		delete(s.activeDispatches, sessionID)
+	}
+	s.dispatchMu.Unlock()
+	close(d.done)
+}
+
+func (s *Server) cancelActiveDispatchForStop(sessionID string) *activeDispatch {
+	s.dispatchMu.Lock()
+	d := s.activeDispatches[sessionID]
+	s.dispatchMu.Unlock()
+	if d == nil {
+		return nil
+	}
+	d.stoppedByCaller.Store(true)
+	d.cancel()
+	return d
 }
 
 // Handler returns the main HTTP/WS handler for /api/v1/* and optional embedded SPA assets,

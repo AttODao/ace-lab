@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
@@ -811,6 +812,10 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_mode", "mode must be act or ask_plan")
 		return
 	}
+	if req.Title != nil && strings.TrimSpace(*req.Title) == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "title must not be blank")
+		return
+	}
 	if req.AttentionState != nil {
 		if *req.AttentionState != "archived" && *req.AttentionState != "idle" {
 			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_attention_state", "attention_state must be archived or idle")
@@ -824,19 +829,46 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 			writeJSONError(w, http.StatusConflict, "session_locked", "blocked session requires POST /api/v1/sessions/{id}/unlock")
 			return
 		}
+		updateSQL := `UPDATE sessions SET attention_state = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`
+		if *req.AttentionState == "idle" {
+			updateSQL = `UPDATE sessions SET attention_state = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'blocked');`
+		}
+		res, err := s.store.Writer().ExecContext(ctx, updateSQL, *req.AttentionState, nowUnix, id)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
+			return
+		}
+		if affected == 0 {
+			cur, lerr := s.loadSessionRow(ctx, id)
+			if errors.Is(lerr, db.ErrSessionNotFound) {
+				writeJSONError(w, http.StatusNotFound, "not_found", "session not found")
+				return
+			}
+			if lerr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+				return
+			}
+			if cur.AttentionState == "blocked" && *req.AttentionState == "idle" {
+				writeJSONError(w, http.StatusConflict, "session_locked", "blocked session requires POST /api/v1/sessions/{id}/unlock")
+				return
+			}
+			writeJSONError(w, http.StatusConflict, "session_busy", "cannot change attention_state while session is "+cur.AttentionState)
+			return
+		}
 	}
 	if req.Title != nil {
 		title := strings.TrimSpace(*req.Title)
-		if title == "" {
-			writeJSONError(w, http.StatusBadRequest, "bad_request", "title must not be blank")
-			return
-		}
 		if err := s.store.UpdateSessionTitle(ctx, id, title, nowUnix); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 			return
 		}
 	}
-	if req.Mode != nil {
+	if req.Mode != nil && *req.Mode != row.Mode {
 		if err := s.syncSessionMode(ctx, id, *req.Mode, nowUnix); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 			return
@@ -852,7 +884,7 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 			s.reportErr(err)
 		}
 	}
-	if req.UnattendedMode != nil {
+	if req.UnattendedMode != nil && *req.UnattendedMode != row.UnattendedMode {
 		if err := s.syncUnattendedMode(ctx, id, *req.UnattendedMode, nowUnix); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 			return
@@ -860,12 +892,6 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.ReproEvidenceRef != nil {
 		if _, err := s.store.Writer().ExecContext(ctx, `UPDATE sessions SET repro_evidence_ref = ?, updated_at = ? WHERE id = ?;`, *req.ReproEvidenceRef, nowUnix, id); err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-			return
-		}
-	}
-	if req.AttentionState != nil {
-		if _, err := s.store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = ?, updated_at = ? WHERE id = ?;`, *req.AttentionState, nowUnix, id); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 			return
 		}
@@ -902,6 +928,13 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		}
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
+	}
+	if s.acp != nil {
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if derr := s.acp.DeleteSession(cleanupCtx, id); derr != nil && !errors.Is(derr, acp.ErrSessionNotFound) {
+			s.reportErr(derr)
+		}
+		cleanupCancel()
 	}
 
 	if err := s.removeSessionScratchDir(id); err != nil {
