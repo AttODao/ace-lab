@@ -280,9 +280,17 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 	summary := stage1
 
 	if !s.fixtureMode && s.acp != nil {
-		if archBinding, ok := s.findRoleBinding(string(config.RoleArchitect)); ok {
+		archBinding, _, _, _, ok := s.EffectiveFeatureBinding(config.FeatureSlotArchitect)
+		if !ok {
+			archBinding, ok = s.findRoleBinding(string(config.RoleArchitect))
+		}
+		if ok {
 			if engSpec, eok := s.bundle.Engines.Engines[archBinding.Engine]; eok {
 				archProf := s.bundle.Profiles[archBinding.BehaviorProfile]
+				archEffort := strings.TrimSpace(archBinding.DefaultEffort)
+				if archEffort == "" {
+					archEffort = s.resolveDefaultEffort(archBinding.Engine, archBinding.Model, &archBinding)
+				}
 				archSID := "handoff-arch-" + ulid.Make().String()
 				tok, terr := mcp.GenerateIPCToken()
 				if terr != nil {
@@ -302,7 +310,7 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 					EngineID:       archBinding.Engine,
 					EngineSpec:     engSpec,
 					ModelID:        archBinding.Model,
-					Effort:         s.resolveDefaultEffort(archBinding.Engine, archBinding.Model, &archBinding),
+					Effort:         archEffort,
 					RoleID:         config.RoleArchitect,
 					Profile:        archProf,
 					WorktreePath:   row.WorktreePath,

@@ -652,9 +652,16 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 	return records
 }
 
+func isFlowWorkerSession(row sessionRow) bool {
+	return row.Source == "flow" || (row.FlowNodeID != nil && strings.TrimSpace(*row.FlowNodeID) != "")
+}
+
 func isInteractiveSession(row sessionRow) bool {
-	isFlowWorker := row.Source == "flow" || (row.FlowNodeID != nil && strings.TrimSpace(*row.FlowNodeID) != "")
-	return !isFlowWorker && (row.Source == "web" || row.Source == "handoff" || row.Source == "incident")
+	return !isFlowWorkerSession(row) && (row.Source == "web" || row.Source == "handoff")
+}
+
+func shouldApplyAgentLanguage(row sessionRow) bool {
+	return isInteractiveSession(row) || (!isFlowWorkerSession(row) && row.Source == "incident")
 }
 
 func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec, prof config.ModelBehaviorProfile, pctx policy.SessionContext, ipcToken string, interactive bool) acp.SessionConfig {
@@ -678,7 +685,7 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		loaded = knowledge.LoadedKnowledge{}
 	}
 	var agentLang string
-	if interactive {
+	if shouldApplyAgentLanguage(row) {
 		curSettings, _ := s.CurrentSettings()
 		agentLang = curSettings.AgentLanguage
 	}

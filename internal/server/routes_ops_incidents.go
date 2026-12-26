@@ -64,6 +64,14 @@ type modelCatalogItemView struct {
 	Vision               bool     `json:"vision"`
 }
 
+type effectiveOverrideView struct {
+	EngineID          string `json:"engine_id"`
+	ModelID           string `json:"model_id"`
+	BehaviorProfileID string `json:"behavior_profile_id"`
+	Effort            string `json:"effort"`
+	BaselineRole      string `json:"baseline_role"`
+}
+
 func (s *Server) availableModelViews(bundle *config.Bundle) []modelCatalogItemView {
 	if bundle == nil {
 		return []modelCatalogItemView{}
@@ -152,6 +160,27 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	curSettings, _ := s.CurrentSettings()
+	effectiveOverrides := make(map[string]effectiveOverrideView)
+	for _, slot := range config.AllFeatureSlots {
+		eff, _, overridden, _, ok := config.ResolveFeatureBinding(&s.bundle, curSettings, slot)
+		if !ok || !overridden {
+			continue
+		}
+		baselineRole, _ := config.BaselineRoleForFeatureSlot(slot)
+		effort := strings.TrimSpace(eff.DefaultEffort)
+		if effort == "" {
+			effort = s.resolveDefaultEffort(eff.Engine, eff.Model, &eff)
+		}
+		effectiveOverrides[slot] = effectiveOverrideView{
+			EngineID:          eff.Engine,
+			ModelID:           eff.Model,
+			BehaviorProfileID: eff.BehaviorProfile,
+			Effort:            effort,
+			BaselineRole:      string(baselineRole),
+		}
+	}
+
 	stale := s.cfg.StaleTerms
 	if stale == nil {
 		stale = []string{}
@@ -171,11 +200,12 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 		"knowledge_proposals": proposals,
 		"scheduled_jobs":      jobs,
 		"engine_inspector": map[string]any{
-			"engines":          s.bundle.Engines.Engines,
-			"routing":          s.bundle.Routing,
-			"profiles":         s.bundle.Profiles,
-			"audits":           audits,
-			"available_models": s.availableModelViews(&s.bundle),
+			"engines":             s.bundle.Engines.Engines,
+			"routing":             s.bundle.Routing,
+			"profiles":            s.bundle.Profiles,
+			"audits":              audits,
+			"available_models":    s.availableModelViews(&s.bundle),
+			"effective_overrides": effectiveOverrides,
 		},
 		"knowledge_flags": map[string]any{
 			"knowledge_dir":        s.cfg.KnowledgeDir,
@@ -761,9 +791,28 @@ func (s *Server) ingestIncident(ctx context.Context, jobID, fingerprint, summary
 	}
 
 	if prevRoll.Valid && prevRoll.String != "" {
-		var exists int
-		if eerr := s.store.Writer().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?;`, prevRoll.String).Scan(&exists); eerr == nil && exists > 0 {
+		var turnCount int
+		var acpRef sql.NullString
+		eerr := s.store.Writer().QueryRowContext(ctx,
+			`SELECT turn_count, acp_session_ref FROM sessions WHERE id = ?;`,
+			prevRoll.String,
+		).Scan(&turnCount, &acpRef)
+		if eerr == nil {
 			rollingSID = prevRoll.String
+			if turnCount == 0 && !acpRef.Valid {
+				if eng, mod, prof, eff, ok := s.resolveIncidentChatBinding(); ok {
+					if _, uerr := s.store.Writer().ExecContext(ctx, `
+						UPDATE sessions
+						SET engine_id = ?, model_id = ?, effort = ?, behavior_profile_id = ?, updated_at = ?
+						WHERE id = ? AND turn_count = 0 AND acp_session_ref IS NULL;`,
+						eng, mod, eff, prof, nowUnix, rollingSID,
+					); uerr != nil {
+						return "", false, false, "", 0, uerr
+					}
+				}
+			}
+		} else if !errors.Is(eerr, sql.ErrNoRows) {
+			return "", false, false, "", 0, eerr
 		}
 	}
 	if rollingSID == "" {
@@ -833,18 +882,36 @@ func (s *Server) ingestIncident(ctx context.Context, jobID, fingerprint, summary
 	return "alerted", true, false, rollingSID, 0, nil
 }
 
+func (s *Server) resolveIncidentChatBinding() (engineID, modelID, profID, effort string, ok bool) {
+	b, _, _, _, effOK := s.EffectiveFeatureBinding(config.FeatureSlotChat)
+	if !effOK {
+		b, effOK = s.findRoleBinding(string(config.RoleImplementer))
+	}
+	if !effOK {
+		return "", "", "", "", false
+	}
+	engineID = b.Engine
+	modelID = b.Model
+	profID = b.BehaviorProfile
+	effort = strings.TrimSpace(b.DefaultEffort)
+	if effort == "" {
+		effort = s.resolveDefaultEffort(engineID, modelID, &b)
+	}
+	return engineID, modelID, profID, effort, true
+}
+
 func (s *Server) createRollingIncidentSession(ctx context.Context, jobID string, projectID *string, nowUnix int64) (string, error) {
 	sid := ulid.Make().String()
-	roleID := "implementer"
+	roleID := string(config.RoleImplementer)
 	engineID := "default"
 	modelID := "default"
 	profID := "default"
 	effort := ""
-	if b, ok := s.findRoleBinding(roleID); ok {
-		engineID = b.Engine
-		modelID = b.Model
-		profID = b.BehaviorProfile
-		effort = s.resolveDefaultEffort(engineID, modelID, &b)
+	if eng, mod, prof, eff, ok := s.resolveIncidentChatBinding(); ok {
+		engineID = eng
+		modelID = mod
+		profID = prof
+		effort = eff
 	}
 	var primaryPtr *string
 	wt := s.scratchDirForSession(sid)
