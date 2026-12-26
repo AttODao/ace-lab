@@ -130,7 +130,7 @@ func (s *Server) buildTurnRecordsFromEvents(ctx context.Context, sessionID strin
 		}
 		tr := get(ev.TurnSeq)
 		switch ev.Kind {
-		case "user_message":
+		case "user_message", "user_steer", "handoff_reply", "probe_result":
 			if tr.UserPrompt == "" {
 				tr.UserPrompt = ev.SummaryText
 			} else {

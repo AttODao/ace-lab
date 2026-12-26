@@ -16,6 +16,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 // handleHandoffReply enforces the exact 5-step security sequence:
@@ -167,22 +168,28 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		"probe_ran":  shouldRunProbe,
 	}
 	if !shouldRunProbe {
-		if _, uerr := s.store.Writer().ExecContext(ctx,
-			`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff';`,
-			nowUnix, sessionID,
-		); uerr != nil {
-			s.reportErr(uerr)
+		if s.acp == nil || s.fixtureMode {
+			if _, uerr := s.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff';`,
+				nowUnix, sessionID,
+			); uerr != nil {
+				s.reportErr(uerr)
+			}
+			if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+				SessionID:   sessionID,
+				TurnSeq:     row.TurnCount,
+				Layer:       1,
+				Kind:        "handoff_reply",
+				SummaryText: replyText,
+				CreatedAt:   nowUnix,
+			}); eerr != nil {
+				s.reportErr(eerr)
+			}
+			resp["dispatched"] = false
+			s.writeJSON(w, http.StatusOK, resp)
+			return
 		}
-		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
-			SessionID:   sessionID,
-			TurnSeq:     row.TurnCount,
-			Layer:       1,
-			Kind:        "handoff_reply",
-			SummaryText: replyText,
-			CreatedAt:   nowUnix,
-		}); eerr != nil {
-			s.reportErr(eerr)
-		}
+		s.dispatchHandoffReplyTurn(ctx, row, replyText, replyText, false, "", nowUnix, resp)
 		s.writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -210,6 +217,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		}
 		resp["verification_status"] = "failed"
 		resp["completion_blocked"] = true
+		resp["dispatched"] = false
 		if _, uerr := s.store.Writer().ExecContext(ctx,
 			`UPDATE sessions SET attention_state = 'blocked', attention_summary = ?, updated_at = ? WHERE id = ?;`,
 			fmt.Sprintf("verify_probe failed (exit %d)", probeRes.ExitCode), nowUnix, sessionID,
@@ -238,15 +246,59 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 	} else {
 		resp["verification_status"] = "passed"
 		resp["completion_blocked"] = false
-		if _, uerr := s.store.Writer().ExecContext(ctx,
-			`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ?;`,
-			nowUnix, sessionID,
-		); uerr != nil {
-			s.reportErr(uerr)
+		trimmedStdout := strings.TrimSpace(stdoutStr)
+		if s.acp == nil || s.fixtureMode {
+			if _, uerr := s.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ?;`,
+				nowUnix, sessionID,
+			); uerr != nil {
+				s.reportErr(uerr)
+			}
+			if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+				SessionID:   sessionID,
+				TurnSeq:     row.TurnCount,
+				Layer:       1,
+				Kind:        "handoff_reply",
+				SummaryText: replyText,
+				CreatedAt:   nowUnix,
+			}); eerr != nil {
+				s.reportErr(eerr)
+			}
+			if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+				SessionID:   sessionID,
+				TurnSeq:     row.TurnCount,
+				Layer:       1,
+				Kind:        "probe_result",
+				SummaryText: "verify_probe passed: " + trimmedStdout,
+				CreatedAt:   nowUnix,
+			}); eerr != nil {
+				s.reportErr(eerr)
+			}
+			resp["dispatched"] = false
+		} else {
+			dispatchPrompt := fmt.Sprintf("%s\n\n[verify_probe passed (exit 0)]", replyText)
+			if trimmedStdout != "" {
+				dispatchPrompt = fmt.Sprintf("%s\n\n[verify_probe passed (exit 0)]: %s", replyText, trimmedStdout)
+			}
+			s.dispatchHandoffReplyTurn(ctx, row, dispatchPrompt, replyText, true, trimmedStdout, nowUnix, resp)
 		}
+	}
+	s.writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) dispatchHandoffReplyTurn(
+	ctx context.Context,
+	row sessionRow,
+	dispatchPrompt, replyText string,
+	probeRan bool,
+	probeStdout string,
+	nowUnix int64,
+	resp map[string]any,
+) {
+	recordReplyEvents := func(turnSeq int) {
 		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
-			SessionID:   sessionID,
-			TurnSeq:     row.TurnCount,
+			SessionID:   row.ID,
+			TurnSeq:     turnSeq,
 			Layer:       1,
 			Kind:        "handoff_reply",
 			SummaryText: replyText,
@@ -254,18 +306,104 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		}); eerr != nil {
 			s.reportErr(eerr)
 		}
-		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
-			SessionID:   sessionID,
-			TurnSeq:     row.TurnCount,
-			Layer:       1,
-			Kind:        "probe_result",
-			SummaryText: "verify_probe passed: " + strings.TrimSpace(stdoutStr),
-			CreatedAt:   nowUnix,
-		}); eerr != nil {
-			s.reportErr(eerr)
+		if probeRan {
+			if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+				SessionID:   row.ID,
+				TurnSeq:     turnSeq,
+				Layer:       1,
+				Kind:        "probe_result",
+				SummaryText: "verify_probe passed: " + probeStdout,
+				CreatedAt:   nowUnix,
+			}); eerr != nil {
+				s.reportErr(eerr)
+			}
 		}
 	}
-	s.writeJSON(w, http.StatusOK, resp)
+
+	if s.IsDraining() {
+		updateSQL := `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff';`
+		if probeRan {
+			updateSQL = `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`
+		}
+		if _, uerr := s.store.Writer().ExecContext(ctx, updateSQL, nowUnix, row.ID); uerr != nil {
+			s.reportErr(uerr)
+		}
+		recordReplyEvents(row.TurnCount)
+		resp["dispatched"] = false
+		resp["draining"] = true
+		return
+	}
+
+	if s.quota != nil {
+		if _, qerr := s.quota.CheckBeforeTurn(ctx, row.EngineID, row.ModelID); qerr != nil {
+			recordReplyEvents(row.TurnCount)
+			if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+				SessionID:   row.ID,
+				TurnSeq:     row.TurnCount,
+				Layer:       1,
+				Kind:        "error",
+				SummaryText: qerr.Error(),
+				CreatedAt:   nowUnix,
+			}); eerr != nil {
+				s.reportErr(eerr)
+			}
+			if _, uerr := s.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ?;`,
+				procutil.TruncateUTF8Bytes(qerr.Error(), 512), nowUnix, row.ID,
+			); uerr != nil {
+				s.reportErr(uerr)
+			}
+			resp["dispatched"] = false
+			resp["dispatch_error"] = qerr.Error()
+			return
+		}
+	}
+
+	res, uerr := s.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'running', attention_summary = NULL, turn_count = turn_count + 1, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
+		nowUnix, row.ID,
+	)
+	if uerr != nil {
+		s.reportErr(uerr)
+		recordReplyEvents(row.TurnCount)
+		resp["dispatched"] = false
+		resp["dispatch_error"] = uerr.Error()
+		return
+	}
+	affected, aerr := res.RowsAffected()
+	if aerr != nil {
+		s.reportErr(aerr)
+		recordReplyEvents(row.TurnCount)
+		resp["dispatched"] = false
+		resp["dispatch_error"] = aerr.Error()
+		return
+	}
+	if affected == 1 {
+		row.TurnCount++
+		row.AttentionState = "running"
+		row.AttentionSummary = nil
+		recordReplyEvents(row.TurnCount)
+		if s.mcp != nil {
+			s.mcp.AdvanceTurn(row.ID, row.TurnCount)
+		}
+		s.dispatchTurnAsync(row, dispatchPrompt, nil)
+		resp["dispatched"] = true
+		resp["delivery"] = "send"
+		resp["turn_seq"] = row.TurnCount
+		return
+	}
+
+	recordReplyEvents(row.TurnCount)
+	qid, qerr := s.enqueuePrompt(ctx, row.ID, "queue", dispatchPrompt, nil, nowUnix)
+	if qerr != nil {
+		s.reportErr(qerr)
+		resp["dispatched"] = false
+		resp["dispatch_error"] = qerr.Error()
+		return
+	}
+	resp["dispatched"] = true
+	resp["delivery"] = "queue"
+	resp["queue_id"] = qid
 }
 
 func execDirectProbe(ctx context.Context, worktreePath string, argv []string, timeout time.Duration) (policy.ProbeResult, error) {

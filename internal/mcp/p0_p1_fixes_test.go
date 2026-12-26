@@ -3,6 +3,7 @@ package mcp_test
 import (
 	"bufio"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"io"
@@ -14,6 +15,7 @@ import (
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
 )
@@ -247,5 +249,102 @@ func TestMCPServerActivityHookStartAndPeriodicTicker(t *testing.T) {
 		if sid != "sess-hb" {
 			t.Fatalf("unexpected sessionID in activity hook: %q", sid)
 		}
+	}
+}
+
+func TestMCPRequestHandoffSetsSessionStateAndExpiresPriorPending(t *testing.T) {
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	srv, store, _, sid, _, _ := setupMCPFixture(t, prof, false, &stubExec{})
+	ctx := context.Background()
+
+	replies := []mcp.QuickReply{
+		{ID: "ok", Label: "Done", ReplyText: "Completed", Intent: "confirm", ActionMode: "send"},
+		{ID: "defer", Label: "Later", ReplyText: "Deferred", Intent: "defer", ActionMode: "send"},
+	}
+
+	// 1. First ace_request_handoff transitions session attention_state -> 'handoff' with attention_summary = title.
+	res1 := callMCPTool(t, srv, sid, "ace_request_handoff", map[string]any{
+		"title":         "First handoff title",
+		"reason":        "Need human action #1",
+		"quick_replies": replies,
+	})
+	if res1.IsError {
+		t.Fatalf("first ace_request_handoff failed: %s", res1.Content[0].Text)
+	}
+	var out1 struct {
+		CardID string `json:"card_id"`
+	}
+	if err := json.Unmarshal([]byte(res1.Content[0].Text), &out1); err != nil || out1.CardID == "" {
+		t.Fatalf("decode first card resp: err=%v raw=%s", err, res1.Content[0].Text)
+	}
+
+	var attnState string
+	var attnSummary sql.NullString
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT attention_state, attention_summary FROM sessions WHERE id = ?;`, sid,
+	).Scan(&attnState, &attnSummary); err != nil {
+		t.Fatalf("query session after first handoff: %v", err)
+	}
+	if attnState != "handoff" || !attnSummary.Valid || attnSummary.String != "First handoff title" {
+		t.Fatalf("session state after first handoff = (%q, %v), want ('handoff', 'First handoff title')", attnState, attnSummary)
+	}
+
+	// 2. Second ace_request_handoff expires prior pending card (with resolved_at set) and updates attention_summary.
+	res2 := callMCPTool(t, srv, sid, "ace_request_handoff", map[string]any{
+		"title":         "Second handoff title",
+		"reason":        "Need human action #2",
+		"quick_replies": replies,
+	})
+	if res2.IsError {
+		t.Fatalf("second ace_request_handoff failed: %s", res2.Content[0].Text)
+	}
+	var out2 struct {
+		CardID string `json:"card_id"`
+	}
+	if err := json.Unmarshal([]byte(res2.Content[0].Text), &out2); err != nil || out2.CardID == "" || out2.CardID == out1.CardID {
+		t.Fatalf("decode second card resp: err=%v raw=%s", err, res2.Content[0].Text)
+	}
+
+	var c1Status, c2Status string
+	var c1Resolved, c2Resolved sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT status, resolved_at FROM handoff_cards WHERE id = ?;`, out1.CardID).Scan(&c1Status, &c1Resolved); err != nil {
+		t.Fatalf("query card1: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT status, resolved_at FROM handoff_cards WHERE id = ?;`, out2.CardID).Scan(&c2Status, &c2Resolved); err != nil {
+		t.Fatalf("query card2: %v", err)
+	}
+	if c1Status != "expired" || !c1Resolved.Valid {
+		t.Fatalf("card1 after superseding = (status=%q, resolved_at=%v), want ('expired', non-null)", c1Status, c1Resolved)
+	}
+	if c2Status != "pending" || c2Resolved.Valid {
+		t.Fatalf("card2 = (status=%q, resolved_at=%v), want ('pending', null)", c2Status, c2Resolved)
+	}
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT attention_state, attention_summary FROM sessions WHERE id = ?;`, sid,
+	).Scan(&attnState, &attnSummary); err != nil {
+		t.Fatalf("query session after second handoff: %v", err)
+	}
+	if attnState != "handoff" || !attnSummary.Valid || attnSummary.String != "Second handoff title" {
+		t.Fatalf("session state after second handoff = (%q, %v), want ('handoff', 'Second handoff title')", attnState, attnSummary)
+	}
+
+	// 3. Rejected ace_request_handoff must leave card2 pending and session summary untouched (0 side effects).
+	badRes := callMCPTool(t, srv, sid, "ace_request_handoff", map[string]any{
+		"title":         "Rejected handoff",
+		"reason":        "Bad probe",
+		"verify_probe":  map[string]any{"cmd": "sudo rm -rf /", "timeout_sec": 10},
+		"quick_replies": replies,
+	})
+	if !badRes.IsError {
+		t.Fatal("expected invalid ace_request_handoff to fail")
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT status FROM handoff_cards WHERE id = ?;`, out2.CardID).Scan(&c2Status); err != nil || c2Status != "pending" {
+		t.Fatalf("card2 status changed after rejected handoff: %q err=%v", c2Status, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT attention_summary FROM sessions WHERE id = ?;`, sid).Scan(&attnSummary); err != nil || !attnSummary.Valid || attnSummary.String != "Second handoff title" {
+		t.Fatalf("session summary changed after rejected handoff: %v err=%v", attnSummary, err)
 	}
 }

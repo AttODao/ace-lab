@@ -678,7 +678,7 @@ func (s *Server) queryPendingHandoffCard(ctx context.Context, sessionID string) 
 		SELECT id, status, card_json, created_at, resolved_at
 		FROM handoff_cards
 		WHERE session_id = ? AND status = 'pending'
-		ORDER BY created_at DESC
+		ORDER BY created_at DESC, id DESC
 		LIMIT 1;`,
 		sessionID,
 	).Scan(&id, &status, &cardJSON, &createdAt, &resolved)

@@ -19,6 +19,32 @@ import (
 	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
+// WaitTurnDone blocks until any currently running turn for sessionID completes
+// or ctx is canceled. Returns nil immediately if no turn is active.
+func (m *WorkerManager) WaitTurnDone(ctx context.Context, sessionID string) error {
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		if errors.Is(err, ErrSessionNotFound) {
+			return nil
+		}
+		return err
+	}
+	for {
+		ms.mu.Lock()
+		running := ms.running
+		done := ms.turnDone
+		ms.mu.Unlock()
+		if !running || done == nil {
+			return nil
+		}
+		select {
+		case <-done:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+}
+
 // RunTurn checks QuotaGuard, runs Middleware PrePrompt, appends <system-state-delta> / <reanchor>,
 // executes session/prompt with at most 1 retry on crash/empty-SUCCESS/inline-poison/-32603,
 // parses <autonomous-decision> blocks, and runs Middleware PostResponse.

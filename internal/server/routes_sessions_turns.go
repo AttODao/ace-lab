@@ -603,7 +603,7 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT turn_seq, kind, summary_text
 		FROM events
-		WHERE session_id = ? AND turn_seq > 0 AND turn_seq < ? AND kind IN ('user_message', 'user_steer', 'assistant_message')
+		WHERE session_id = ? AND turn_seq > 0 AND turn_seq < ? AND kind IN ('user_message', 'user_steer', 'handoff_reply', 'probe_result', 'assistant_message')
 		ORDER BY turn_seq ASC, seq ASC;`,
 		sessionID, beforeTurn,
 	)
@@ -627,7 +627,7 @@ func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, before
 			records = append(records, acp.TurnRecord{TurnSeq: tseq})
 		}
 		switch kind {
-		case "user_message", "user_steer":
+		case "user_message", "user_steer", "handoff_reply", "probe_result":
 			if records[idx].UserPrompt == "" {
 				records[idx].UserPrompt = summary
 			} else {
@@ -748,6 +748,9 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		curPrompt := prompt
 		curHashes := append([]string(nil), attachmentHashes...)
 		for {
+			if werr := s.acp.WaitTurnDone(s.bgCtx, row.ID); werr != nil {
+				return
+			}
 			if freshRow, lerr := s.loadSessionRow(s.bgCtx, row.ID); lerr == nil {
 				curRow = freshRow
 			}
@@ -819,13 +822,14 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				return
 			}
 			var attnState string
+			var dbTurnCount int
 			if qerr := s.store.Reader().QueryRowContext(context.Background(),
-				`SELECT attention_state FROM sessions WHERE id = ?;`, row.ID,
-			).Scan(&attnState); qerr != nil {
+				`SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, row.ID,
+			).Scan(&attnState, &dbTurnCount); qerr != nil {
 				s.reportErr(qerr)
 				return
 			}
-			if attnState != "running" {
+			if attnState != "running" || dbTurnCount != curTurn {
 				return
 			}
 
@@ -922,8 +926,8 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			curHashes = nextItem.AttachmentHashes
 		}
 		if _, uerr := s.store.Writer().ExecContext(context.Background(),
-			`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running';`,
-			s.clock.Now().Unix(), row.ID,
+			`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
+			s.clock.Now().Unix(), row.ID, curTurn,
 		); uerr != nil {
 			s.reportErr(uerr)
 		}

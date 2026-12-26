@@ -101,6 +101,17 @@
         return;
       }
 
+      if (evt.target && evt.target.id === 'ho-free-in') {
+        if (evt.isComposing || evt.keyCode === 229) return;
+        if (evt.key === 'Enter') {
+          evt.preventDefault();
+          if (typeof AceLab.actions['ho-send-free'] === 'function') {
+            AceLab.actions['ho-send-free']();
+          }
+          return;
+        }
+      }
+
       if (evt.shiftKey && evt.key === 'F10') {
         if (typeof AceLab.triggerContextMenuForElement === 'function' && document.activeElement) {
           if (AceLab.triggerContextMenuForElement(document.activeElement, null)) {

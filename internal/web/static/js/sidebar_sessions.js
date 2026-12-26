@@ -248,6 +248,7 @@
     state.promptQueue = [];
     state.handoffCard = null;
     state.handoffConsumedOverride = null;
+    state.handoffSubmitting = false;
     state.handoffError = null;
     state.evidence = null;
     state.attachments = [];
@@ -271,6 +272,9 @@
     if (!sid) return;
     AceLab.clearProbeTimer();
     AceLab.stopWaitingTimer();
+    if (state.currentSessionId !== sid) {
+      state.handoffSubmitting = false;
+    }
     state.draft = null;
     state.currentSessionId = sid;
     state.handoffConsumedOverride = null;

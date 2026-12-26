@@ -151,6 +151,8 @@
     const hc = state.handoffCard;
     const payload = hc.card;
     const consumed = hc.status !== 'pending' || state.handoffConsumedOverride === hc.id;
+    const submitting = Boolean(state.handoffSubmitting && !consumed);
+    const controlsDisabled = consumed || submitting;
     const prevRow = el('ho-free-row');
     const prevIn = el('ho-free-in');
     const sameCard = state.renderedHandoffCardId === hc.id;
@@ -167,7 +169,7 @@
       const hint = c.host_hint ? `<span class="row-sub">[${esc(c.host_hint)}]</span> ` : '';
       const risk = c.risk_badge === 'privileged_or_destructive' ? `<span class="handoff-risk-badge">${ico('alert', 13)}</span> ` : '';
       const copyBtn = c.copyable !== false
-        ? `<button type="button" class="btn soft-warn sm" data-action="ho-copy" data-cmd="${esc(c.cmd)}"${consumed ? ' disabled' : ''}>${ico('copy', 13)}<span>Copy</span></button>`
+        ? `<button type="button" class="btn soft-warn sm" data-action="ho-copy" data-cmd="${esc(c.cmd)}"${controlsDisabled ? ' disabled' : ''}>${ico('copy', 13)}<span>Copy</span></button>`
         : '';
       return `<div class="cmd-box"><code>${risk}${hint}${esc(c.cmd)}</code>${copyBtn}</div>`;
     }).join('');
@@ -182,14 +184,16 @@
         ? 'primary'
         : (qr.intent === 'error' ? 'soft-red' : (qr.intent === 'branch' ? 'soft-aqua' : ''));
       const probeTag = qr.run_verify_probe && qr.intent === 'confirm' && qr.action_mode === 'send' ? ' · Probe' : '';
-      return `<button type="button" class="btn ${cls} sm" data-action="ho-reply" data-reply-id="${esc(qr.id)}"${consumed ? ' disabled' : ''}>${esc(qr.label)}${probeTag}</button>`;
+      return `<button type="button" class="btn ${cls} sm" data-action="ho-reply" data-reply-id="${esc(qr.id)}"${controlsDisabled ? ' disabled' : ''}>${esc(qr.label)}${probeTag}</button>`;
     }).join('');
 
     const statusLine = consumed
       ? `<div class="handoff-countdown show"><span class="handoff-consumed-msg">${ico('check', 13)} Answered (single-use CAS consumed)</span></div>`
-      : (state.probeTarget
-        ? `<div class="handoff-countdown show"><span>Sending &amp; running verify_probe in 2.5s: "${esc(state.probeTarget.replyText)}"</span><button type="button" class="btn soft-red sm" data-action="ho-cancel-probe">Cancel</button></div>`
-        : `<div class="handoff-countdown" id="ho-countdown"></div>`);
+      : (submitting
+        ? `<div class="handoff-countdown show"><span>${ico('spinner', 13, 'ico-spin')} Submitting reply / running probe…</span></div>`
+        : (state.probeTarget
+          ? `<div class="handoff-countdown show"><span>Sending &amp; running verify_probe in 2.5s: "${esc(state.probeTarget.replyText)}"</span><button type="button" class="btn soft-red sm" data-action="ho-cancel-probe">Cancel</button></div>`
+          : `<div class="handoff-countdown" id="ho-countdown"></div>`));
 
     const errLine = state.handoffError
       ? `<div class="handoff-error-msg">${esc(state.handoffError)}</div>`
@@ -206,13 +210,13 @@
       <div id="ho-reply-preview" class="reply-hover-preview"></div>
       <div class="btn-row">
         ${btnHTML}
-        <button type="button" class="btn ghost sm" data-action="ho-open-free"${consumed ? ' disabled' : ''}>Other reply</button>
+        <button type="button" class="btn ghost sm" data-action="ho-open-free"${controlsDisabled ? ' disabled' : ''}>Other reply</button>
       </div>
       ${statusLine}
       ${errLine}
       <div class="handoff-free${preserveFreeOpen ? ' open' : ''}" id="ho-free-row">
-        <input type="text" id="ho-free-in" value="${esc(preserveFreeValue)}" placeholder="Describe status or paste error log (card: ${esc(hc.id)})" aria-label="Handoff free-text reply"${consumed ? ' disabled' : ''} />
-        <button type="button" class="btn soft-ok sm" data-action="ho-send-free"${consumed ? ' disabled' : ''}>Send</button>
+        <input type="text" id="ho-free-in" value="${esc(preserveFreeValue)}" placeholder="Describe status or paste error log (card: ${esc(hc.id)})" aria-label="Handoff free-text reply"${controlsDisabled ? ' disabled' : ''} />
+        <button type="button" class="btn soft-ok sm" data-action="ho-send-free"${controlsDisabled ? ' disabled' : ''}>Send</button>
       </div>`;
     state.renderedHandoffCardId = hc.id;
     const nextRow = el('ho-free-row');
@@ -301,38 +305,80 @@
   }
 
   async function submitHandoffReply(bodyObj) {
-    if (!state.currentSessionId || !state.handoffCard) return;
+    if (!state.currentSessionId || !state.handoffCard || state.handoffSubmitting) return;
+    const sid = state.currentSessionId;
+    const cardID = state.handoffCard.id;
     clearProbeTimer();
     state.handoffError = null;
+    state.handoffSubmitting = true;
+    renderHandoffCard();
     try {
-      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/handoff-reply`, {
+      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/handoff-reply`, {
         method: 'POST',
         json: bodyObj
       });
-      state.handoffConsumedOverride = state.handoffCard.id;
+      state.handoffSubmitting = false;
+      state.handoffConsumedOverride = cardID;
       if (res && res.probe_ran) {
         const status = res.verification_status || 'done';
         showToast(`Probe ${status} (exit ${res.probe_exit_code})`, status !== 'passed');
+      } else if (res && res.dispatch_error) {
+        showToast(`Handoff reply saved; dispatch failed: ${res.dispatch_error}`, true);
       } else {
         showToast('Handoff reply sent (CAS consumed)');
       }
+      if (res && res.dispatched && res.delivery === 'send' && state.currentSessionId === sid) {
+        const nextTurnSeq = res.turn_seq || (((state.currentSession && state.currentSession.turn_count) || 0) + 1);
+        state.liveTurns[sid] = {
+          id: `live-${sid}-${nextTurnSeq}`,
+          sessionID: sid,
+          turnSeq: nextTurnSeq,
+          phase: 'starting',
+          startedAtMs: Date.now(),
+          lastUpdateSeq: 0,
+          thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
+          tools: [],
+          text: '',
+          usage: null
+        };
+        state.pinnedToBottom = true;
+        if (typeof AceLab.patchLiveTurnNode === 'function') {
+          AceLab.patchLiveTurnNode();
+        }
+        const sc = el('chat-scroll');
+        if (sc) sc.scrollTop = sc.scrollHeight;
+      } else if (res && res.dispatched && res.delivery === 'queue' && state.currentSessionId === sid) {
+        const qid = res.queue_id || '';
+        const content = res.reply_text || '';
+        if (!Array.isArray(state.promptQueue)) state.promptQueue = [];
+        if (!qid || !state.promptQueue.some((pq) => pq.id === qid)) {
+          state.promptQueue.push({ id: qid, content });
+        }
+        if (typeof AceLab.renderQueuedStrip === 'function') AceLab.renderQueuedStrip();
+        if (typeof AceLab.renderTimeline === 'function') AceLab.renderTimeline();
+      }
       renderHandoffCard();
       await AceLab.loadBootstrap(true);
-      await AceLab.selectSession(state.currentSessionId);
+      if (state.currentSessionId === sid) {
+        await AceLab.selectSession(sid);
+      }
     } catch (err) {
+      state.handoffSubmitting = false;
       if (err.status === 409) {
-        state.handoffConsumedOverride = state.handoffCard.id;
+        state.handoffConsumedOverride = cardID;
         showToast('Already consumed (409 CAS conflict)', true);
       } else {
         state.handoffError = err.message;
         showToast(err.message, true);
       }
       renderHandoffCard();
+    } finally {
+      state.handoffSubmitting = false;
     }
   }
 
   function handleHandoffButton(replyID) {
-    if (!state.handoffCard || !state.handoffCard.card) return;
+    if (!state.handoffCard || !state.handoffCard.card || state.handoffSubmitting) return;
     if (state.handoffCard.status !== 'pending' || state.handoffConsumedOverride === state.handoffCard.id) return;
     const qr = (state.handoffCard.card.quick_replies || []).find((x) => x.id === replyID);
     if (!qr) return;
@@ -434,7 +480,7 @@
     'ho-send-free': () => {
       const inp = el('ho-free-in');
       const text = inp ? inp.value.trim() : '';
-      if (!text || !state.handoffCard) return;
+      if (!text || !state.handoffCard || state.handoffSubmitting) return;
       submitHandoffReply({ card_id: state.handoffCard.id, free_text: text });
     }
   });

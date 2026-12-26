@@ -48,6 +48,7 @@
     promptQueue: [],
     handoffCard: null,
     handoffConsumedOverride: null,
+    handoffSubmitting: false,
     handoffError: null,
     evidence: null,
     evCheckIdx: 0,

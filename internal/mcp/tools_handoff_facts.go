@@ -254,11 +254,27 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 			return fmt.Sprintf("ace_request_handoff: %v", primary), true
 		}
 		if _, err := tx.ExecContext(ctx, `
+			UPDATE handoff_cards
+			SET status = 'expired', resolved_at = ?
+			WHERE session_id = ? AND status = 'pending';`,
+			nowUnix, pctx.SessionID,
+		); err != nil {
+			return rollback(fmt.Errorf("expire prior handoff_cards: %w", err))
+		}
+		if _, err := tx.ExecContext(ctx, `
 			INSERT INTO handoff_cards(id, session_id, status, card_json, created_at)
 			VALUES (?, ?, 'pending', ?, ?);`,
 			cardID, pctx.SessionID, cardJSON, nowUnix,
 		); err != nil {
 			return rollback(fmt.Errorf("insert handoff_card: %w", err))
+		}
+		if _, err := tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET attention_state = 'handoff', attention_summary = ?, updated_at = ?
+			WHERE id = ?;`,
+			title, nowUnix, pctx.SessionID,
+		); err != nil {
+			return rollback(fmt.Errorf("update session attention_state: %w", err))
 		}
 		seq, err = s.db.InsertEventTx(ctx, tx, db.EventRecord{
 			SessionID:   pctx.SessionID,

@@ -1870,6 +1870,144 @@ async function flush(ticks = 12) {
   assert.strictEqual(AceLab.state.evViewportIdx, 0, 'ArrowLeft steps back to desktop capture');
   keydownHandlers.forEach(fn => fn({ key: 'ArrowLeft', target: { id: 'modal-box' }, preventDefault() {} }));
   assert.strictEqual(AceLab.state.evViewportIdx, 2, 'ArrowLeft wraps around to last capture (phone)');
+  clickAction({ action: 'close-modal' });
+
+  // 11. HandoffCard polish: #ho-free-in Enter + IME guard, handoffSubmitting in-flight disabled state,
+  //     dispatched delivery='send' seeding state.liveTurns[sid], and delivery='queue' pushing into state.promptQueue.
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.state.handoffConsumedOverride = null;
+  AceLab.state.handoffSubmitting = false;
+  AceLab.state.handoffCard = {
+    id: 'card-ux-1', session_id: 's-1', status: 'pending', created_at: 1200,
+    card: {
+      card_id: 'card-ux-1', title: 'Confirm rollout', reason: 'Apply host config',
+      commands: [{ cmd: 'systemctl status demo', copyable: true, risk_badge: 'standard' }],
+      quick_replies: [
+        { id: 'done', label: 'Done', reply_text: 'Applied manually', intent: 'confirm', action_mode: 'send', run_verify_probe: false },
+        { id: 'later', label: 'Later', reply_text: 'Deferred', intent: 'defer', action_mode: 'send', run_verify_probe: false }
+      ]
+    }
+  };
+  AceLab.renderHandoffCard();
+  clickAction({ action: 'ho-open-free' });
+  getEl('ho-free-in').value = 'Free text handoff reply';
+
+  // IME Enter on #ho-free-in must NOT call preventDefault or trigger POST /handoff-reply.
+  const hoPostsBefore = calls.filter(c => c.url && c.url.includes('/handoff-reply')).length;
+  let hoPrevented = false;
+  keydownHandlers.forEach(fn => fn({ target: { id: 'ho-free-in' }, key: 'Enter', isComposing: true, preventDefault() { hoPrevented = true; } }));
+  keydownHandlers.forEach(fn => fn({ target: { id: 'ho-free-in' }, key: 'Enter', keyCode: 229, preventDefault() { hoPrevented = true; } }));
+  await flush(4);
+  assert.strictEqual(hoPrevented, false, 'IME Enter on #ho-free-in must not call preventDefault');
+  assert.strictEqual(calls.filter(c => c.url && c.url.includes('/handoff-reply')).length, hoPostsBefore, 'IME Enter on #ho-free-in sends zero POSTs');
+
+  // Intercept /handoff-reply with controllable deferred promise to verify in-flight handoffSubmitting UI & duplicate-submit guard.
+  let resolveHandoffPost = null;
+  let handoffPostCount = 0;
+  let nextHandoffResp = { card_id: 'card-ux-1', status: 'answered', reply_text: 'Free text handoff reply', probe_ran: false, dispatched: true, delivery: 'send', turn_seq: 3 };
+  const fetchBeforeHandoff = ctx.fetch;
+  ctx.fetch = async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (url === '/api/v1/sessions/s-1/handoff-reply' && method === 'POST') {
+      handoffPostCount++;
+      calls.push({ kind: 'fetch', method, url, body: opts && opts.body });
+      return new Promise((resolve) => {
+        resolveHandoffPost = () => resolve({
+          ok: true, status: 200,
+          headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+          json: async () => nextHandoffResp,
+          text: async () => JSON.stringify(nextHandoffResp)
+        });
+      });
+    }
+    if (url === '/api/v1/sessions/s-1?after_seq=0' && nextHandoffResp.delivery === 'send') {
+      return {
+        ok: true, status: 200,
+        headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+        json: async () => ({
+          session: { ...sessionMain, attention_state: 'running', turn_count: 3 },
+          events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null
+        }),
+        text: async () => '{}'
+      };
+    }
+    return fetchBeforeHandoff(url, opts);
+  };
+
+  // Normal Enter on #ho-free-in triggers ho-send-free.
+  keydownHandlers.forEach(fn => fn({ target: { id: 'ho-free-in' }, key: 'Enter', isComposing: false, keyCode: 13, preventDefault() { hoPrevented = true; } }));
+  await flush(4);
+  assert.strictEqual(hoPrevented, true, 'Enter on #ho-free-in calls preventDefault');
+  assert.strictEqual(handoffPostCount, 1, 'Enter on #ho-free-in fires POST /handoff-reply');
+  assert.strictEqual(AceLab.state.handoffSubmitting, true, 'handoffSubmitting is true while POST is in flight');
+  const hoInFlightHTML = getEl('handoff-card').innerHTML;
+  assert(hoInFlightHTML.includes('Submitting reply / running probe…'), 'in-flight HandoffCard shows submitting indicator');
+  assert(hoInFlightHTML.includes('data-reply-id="done" disabled'), 'in-flight HandoffCard disables quick reply buttons');
+  assert(hoInFlightHTML.includes('data-action="ho-send-free" disabled'), 'in-flight HandoffCard disables free-text send button');
+
+  // Duplicate clicks while submitting must send zero extra POSTs.
+  clickAction({ action: 'ho-reply', replyId: 'done' });
+  clickAction({ action: 'ho-send-free' });
+  assert.strictEqual(handoffPostCount, 1, 'duplicate HandoffCard clicks ignored while handoffSubmitting is true');
+
+  // Resolve POST with dispatched=true, delivery='send', turn_seq=3 -> seeds state.liveTurns['s-1'] immediately.
+  chatScroll.scrollTop = 0;
+  chatScroll.scrollHeight = 999;
+  resolveHandoffPost();
+  await flush(12);
+  assert.strictEqual(AceLab.state.handoffSubmitting, false, 'handoffSubmitting reset to false after POST resolves');
+  assert(AceLab.state.liveTurns['s-1'], 'dispatched delivery=send seeds state.liveTurns[sid]');
+  assert.strictEqual(AceLab.state.liveTurns['s-1'].phase, 'starting', 'seeded liveTurn phase is starting');
+  assert.strictEqual(AceLab.state.liveTurns['s-1'].turnSeq, 3, 'seeded liveTurn turnSeq matches res.turn_seq');
+  assert.strictEqual(chatScroll.scrollTop, 999, 'chat-scroll scrolled to bottom on dispatched handoff reply');
+
+  // Verify dispatched delivery='queue' pushes immediately into state.promptQueue.
+  AceLab.state.handoffConsumedOverride = null;
+  AceLab.state.promptQueue = [];
+  AceLab.state.handoffCard = {
+    id: 'card-ux-2', session_id: 's-1', status: 'pending', created_at: 1205,
+    card: {
+      card_id: 'card-ux-2', title: 'Queued reply card', reason: 'Session busy',
+      quick_replies: [
+        { id: 'done', label: 'Done', reply_text: 'Queued handoff reply', intent: 'confirm', action_mode: 'send', run_verify_probe: false },
+        { id: 'later', label: 'Later', reply_text: 'Deferred', intent: 'defer', action_mode: 'send', run_verify_probe: false }
+      ]
+    }
+  };
+  nextHandoffResp = { card_id: 'card-ux-2', status: 'answered', reply_text: 'Queued handoff reply', probe_ran: false, dispatched: true, delivery: 'queue', queue_id: 'q-ho-9' };
+  ctx.fetch = async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    if (url === '/api/v1/sessions/s-1/handoff-reply' && method === 'POST') {
+      return {
+        ok: true, status: 200,
+        headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+        json: async () => nextHandoffResp,
+        text: async () => JSON.stringify(nextHandoffResp)
+      };
+    }
+    if (url === '/api/v1/sessions/s-1?after_seq=0') {
+      return {
+        ok: true, status: 200,
+        headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+        json: async () => ({
+          session: { ...sessionMain, attention_state: 'running' },
+          events: [], has_more: false, oldest_seq: 0, checkpoints: [],
+          prompt_queue: [{ id: 'q-ho-9', content: 'Queued handoff reply' }],
+          handoff_card: null, active_turn: null
+        }),
+        text: async () => '{}'
+      };
+    }
+    return fetchBeforeHandoff(url, opts);
+  };
+  AceLab.renderHandoffCard();
+  clickAction({ action: 'ho-reply', replyId: 'done' });
+  await flush(12);
+  assert.strictEqual(AceLab.state.promptQueue.length, 1, 'dispatched delivery=queue populates state.promptQueue');
+  assert.strictEqual(AceLab.state.promptQueue[0].id, 'q-ho-9', 'queued handoff reply id captured');
+  assert.strictEqual(AceLab.state.promptQueue[0].content, 'Queued handoff reply', 'queued handoff reply content captured');
+  assert(getEl('queued-strip').innerHTML.includes('Queued handoff reply'), 'queued handoff reply rendered in #queued-strip');
+  ctx.fetch = fetchBeforeHandoff;
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });

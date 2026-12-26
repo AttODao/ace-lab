@@ -1132,7 +1132,7 @@ supports_native_tool_disable = true
 	if st != http.StatusAccepted {
 		t.Fatalf("Turn 5 valid handoff send status=%d body=%s", st, string(raw))
 	}
-	det = awaitSessionState(sMCP.ID, "idle", 5, true)
+	det = awaitSessionState(sMCP.ID, "handoff", 5, true)
 	hcObj, ok := det["handoff_card"].(map[string]any)
 	if !ok || hcObj["status"] != "pending" {
 		t.Fatalf("expected pending handoff_card after Turn 5, got %#v", det["handoff_card"])
@@ -1174,7 +1174,7 @@ supports_native_tool_disable = true
 			if jerr := json.Unmarshal(rr.body, &parsed); jerr != nil {
 				t.Fatalf("decode 200 handoff-reply: %v", jerr)
 			}
-			if parsed["probe_ran"] != true || parsed["verification_status"] != "passed" || parsed["completion_blocked"] != false {
+			if parsed["probe_ran"] != true || parsed["verification_status"] != "passed" || parsed["completion_blocked"] != false || parsed["dispatched"] != true {
 				t.Fatalf("unexpected 200 handoff-reply body: %s", string(rr.body))
 			}
 			if ec, ok := parsed["probe_exit_code"].(float64); !ok || ec != 0 {
@@ -1201,6 +1201,7 @@ supports_native_tool_disable = true
 	if okCount != 1 || conflictCount != racers-1 {
 		t.Fatalf("handoff-reply CAS race = (%d ok, %d conflict), want (1, %d)", okCount, conflictCount, racers-1)
 	}
+	awaitSessionState(sMCP.ID, "idle", 6, true)
 
 	// 3e. Visual Evidence Gate (B1 PNG diff + B2 typed DOM/WCAG + B3 VLM) persisted to daemon DB/CAS
 	// and served back via GET /api/v1/sessions/{id}/evidence and hardened GET /api/v1/blobs/{sha256}.
