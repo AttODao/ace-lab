@@ -36,6 +36,9 @@ import (
 var fakeACPBinPath string
 
 func TestMain(m *testing.M) {
+	if os.Getenv("ACE_REAL_ACP_WIRE_HELPER") == "1" {
+		os.Exit(runRealACPWireHelperProcess())
+	}
 	tmpDir, err := os.MkdirTemp("", "ace-fake-acp-bin-*")
 	if err != nil {
 		if _, werr := fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err); werr != nil {

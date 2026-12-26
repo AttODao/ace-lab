@@ -1,0 +1,818 @@
+package acp
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/notify"
+)
+
+type realACPCaptureRecord struct {
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
+}
+
+// runRealACPWireHelperProcess emulates a real `agy acp` JSON-RPC 2.0 server over stdio
+// for deterministic unit tests without requiring external binaries or sleeps.
+func runRealACPWireHelperProcess() int {
+	capPath := os.Getenv("ACE_REAL_ACP_CAPTURE")
+	mode := os.Getenv("ACE_REAL_ACP_SCENARIO")
+	counterPath := os.Getenv("ACE_REAL_ACP_COUNTER")
+
+	var outMu sync.Mutex
+	writeFrame := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		b = append(b, '\n')
+		outMu.Lock()
+		defer outMu.Unlock()
+		_, err = os.Stdout.Write(b)
+		return err
+	}
+	recordCall := func(method string, params json.RawMessage) error {
+		if capPath == "" {
+			return nil
+		}
+		rec := realACPCaptureRecord{Method: method, Params: params}
+		b, err := json.Marshal(rec)
+		if err != nil {
+			return err
+		}
+		b = append(b, '\n')
+		f, err := os.OpenFile(capPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		_, werr := f.Write(b)
+		cerr := f.Close()
+		return errors.Join(werr, cerr)
+	}
+	nextPromptAttempt := func() int {
+		if counterPath == "" {
+			return 1
+		}
+		data, err := os.ReadFile(counterPath)
+		n := 0
+		if err == nil {
+			if _, serr := fmt.Sscanf(strings.TrimSpace(string(data)), "%d", &n); serr != nil {
+				n = 0
+			}
+		}
+		n++
+		if werr := os.WriteFile(counterPath, []byte(fmt.Sprintf("%d\n", n)), 0o600); werr != nil {
+			return n
+		}
+		return n
+	}
+
+	br := bufio.NewReader(os.Stdin)
+	var pendingMu sync.Mutex
+	pendingClientCalls := make(map[string]chan WireMessage)
+	var nextClientID int64
+
+	callClient := func(method string, params any) (WireMessage, error) {
+		pBytes, err := json.Marshal(params)
+		if err != nil {
+			return WireMessage{}, err
+		}
+		pendingMu.Lock()
+		nextClientID++
+		idStr := fmt.Sprintf(`"srv-%d"`, nextClientID)
+		ch := make(chan WireMessage, 1)
+		pendingClientCalls[idStr] = ch
+		pendingMu.Unlock()
+
+		if err := writeFrame(WireMessage{
+			JSONRPC: JSONRPCVersion,
+			ID:      json.RawMessage(idStr),
+			Method:  method,
+			Params:  pBytes,
+		}); err != nil {
+			return WireMessage{}, err
+		}
+		resp, ok := <-ch
+		if !ok {
+			return WireMessage{}, io.EOF
+		}
+		return resp, nil
+	}
+
+	replyResult := func(id json.RawMessage, result any) error {
+		resBytes, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		return writeFrame(WireMessage{
+			JSONRPC: JSONRPCVersion,
+			ID:      id,
+			Result:  resBytes,
+		})
+	}
+	sendRawUpdate := func(rawParams string) error {
+		return writeFrame(WireMessage{
+			JSONRPC: JSONRPCVersion,
+			Method:  "session/update",
+			Params:  json.RawMessage(rawParams),
+		})
+	}
+
+	var wg sync.WaitGroup
+	defer wg.Wait()
+
+	for {
+		line, err := br.ReadBytes('\n')
+		trimmed := bytes.TrimSpace(line)
+		if len(trimmed) > 0 {
+			var msg WireMessage
+			if jerr := json.Unmarshal(trimmed, &msg); jerr != nil {
+				return 2
+			}
+			// Response to a server->client callback request.
+			if msg.Method == "" && len(bytes.TrimSpace(msg.ID)) > 0 {
+				key := normalizeRPCID(msg.ID)
+				pendingMu.Lock()
+				ch, ok := pendingClientCalls[key]
+				if ok {
+					delete(pendingClientCalls, key)
+				}
+				pendingMu.Unlock()
+				if ok {
+					ch <- msg
+					close(ch)
+				}
+			} else if msg.Method != "" {
+				if rerr := recordCall(msg.Method, msg.Params); rerr != nil {
+					return 3
+				}
+				switch msg.Method {
+				case "initialize":
+					if rerr := replyResult(msg.ID, map[string]any{
+						"protocolVersion": ProtocolVersion,
+						"agentCapabilities": map[string]any{
+							"promptCapabilities": map[string]any{"image": true},
+						},
+					}); rerr != nil {
+						return 4
+					}
+				case "session/new":
+					modes := []map[string]string{
+						{"id": "default", "name": "Default"},
+						{"id": "accept-edits", "name": "Accept Edits"},
+						{"id": "plan", "name": "Plan"},
+					}
+					if mode == "no_accept_edits" {
+						modes = []map[string]string{
+							{"id": "default", "name": "Default"},
+							{"id": "plan", "name": "Plan"},
+						}
+					}
+					if rerr := replyResult(msg.ID, map[string]any{
+						"sessionId": "agy-sess-1",
+						"models": map[string]any{
+							"currentModelId": "default-model",
+							"availableModels": []map[string]string{
+								{"modelId": "default-model", "name": "Default"},
+								{"modelId": "target-model-pro", "name": "Target Pro"},
+							},
+						},
+						"modes": map[string]any{
+							"currentModeId":  "default",
+							"availableModes": modes,
+						},
+					}); rerr != nil {
+						return 5
+					}
+				case "session/load":
+					var lp SessionLoadParams
+					if jerr := json.Unmarshal(msg.Params, &lp); jerr != nil {
+						return 6
+					}
+					modes := []map[string]string{
+						{"id": "default", "name": "Default"},
+						{"id": "plan", "name": "Plan"},
+					}
+					if rerr := replyResult(msg.ID, map[string]any{
+						"sessionId": lp.SessionID,
+						"models": map[string]any{
+							"currentModelId": "default-model",
+							"availableModels": []map[string]string{
+								{"modelId": "default-model", "name": "Default"},
+								{"modelId": "target-model-pro", "name": "Target Pro"},
+							},
+						},
+						"modes": map[string]any{
+							"currentModeId":  "default",
+							"availableModes": modes,
+						},
+					}); rerr != nil {
+						return 7
+					}
+				case "session/set_model", "session/set_mode":
+					if rerr := replyResult(msg.ID, map[string]any{}); rerr != nil {
+						return 8
+					}
+				case "session/cancel":
+					// Notification; no response.
+				case "session/prompt":
+					reqID := append(json.RawMessage(nil), msg.ID...)
+					rawParams := append(json.RawMessage(nil), msg.Params...)
+					wg.Add(1)
+					go func() {
+						defer wg.Done()
+						var pp SessionPromptParams
+						if jerr := json.Unmarshal(rawParams, &pp); jerr != nil {
+							return
+						}
+						sid := pp.SessionID
+						switch mode {
+						case "stream_chunks":
+							updates := []string{
+								fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking about greeting..."},"messageId":"m-0"}}`, sid),
+								fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"tool_call","toolCallId":"tc-42","name":"read_file","title":"Read README.md","status":"in_progress","content":[{"type":"content","content":{"type":"text","text":"ignored tool content"}}]}}`, sid),
+								fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"tool_call_update","toolCallId":"tc-42","title":"Read README.md","status":"completed"}}`, sid),
+								fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"こんに"},"messageId":"m-1"}}`, sid),
+								fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ちは！"},"messageId":"m-1"}}`, sid),
+								fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"usage_update","used":128,"size":200000}}`, sid),
+							}
+							for _, u := range updates {
+								if uerr := sendRawUpdate(u); uerr != nil {
+									return
+								}
+							}
+							if rerr := replyResult(reqID, map[string]any{
+								"stopReason": "end_turn",
+								"usage": map[string]any{
+									"inputTokens":       42,
+									"outputTokens":      18,
+									"cachedReadTokens":  10,
+									"cachedWriteTokens": 5,
+									"thoughtTokens":     7,
+									"totalTokens":       82,
+								},
+							}); rerr != nil {
+								return
+							}
+						case "empty_always":
+							// Send thought + usage updates only (0 text chunks, 0 tool calls) -> MUST still trigger ErrEmptySuccess.
+							if uerr := sendRawUpdate(fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"just thinking"}}}`, sid)); uerr != nil {
+								return
+							}
+							if uerr := sendRawUpdate(fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"usage_update","used":10,"size":200000}}`, sid)); uerr != nil {
+								return
+							}
+							if rerr := replyResult(reqID, map[string]any{
+								"stopReason": "end_turn",
+								"usage":      map[string]any{"inputTokens": 10, "outputTokens": 0, "totalTokens": 10},
+							}); rerr != nil {
+								return
+							}
+						case "empty_once":
+							attempt := nextPromptAttempt()
+							if attempt == 1 {
+								if rerr := replyResult(reqID, map[string]any{
+									"stopReason": "end_turn",
+									"usage":      map[string]any{"inputTokens": 10, "outputTokens": 0, "totalTokens": 10},
+								}); rerr != nil {
+									return
+								}
+								return
+							}
+							if uerr := sendRawUpdate(fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"recovered via chunks"}}}`, sid)); uerr != nil {
+								return
+							}
+							if rerr := replyResult(reqID, map[string]any{"stopReason": "end_turn"}); rerr != nil {
+								return
+							}
+						case "perm_and_questions":
+							permResp, perr := callClient("session/request_permission", map[string]any{
+								"sessionId": sid,
+								"toolCall": map[string]any{
+									"toolCallId": "tc-perm-1",
+									"name":       "ace_shell",
+									"title":      "Run command",
+									"kind":       "execute",
+									"rawInput":   map[string]any{"cmd": "go test"},
+								},
+								"options": []map[string]string{
+									{"optionId": "reject-once", "name": "Reject", "kind": "reject_once"},
+									{"optionId": "allow-once", "name": "Allow Once", "kind": "allow_once"},
+								},
+							})
+							if perr != nil || permResp.Error != nil {
+								return
+							}
+							var pOut PermissionResponse
+							if jerr := json.Unmarshal(permResp.Result, &pOut); jerr != nil {
+								return
+							}
+							qResp, qerr := callClient("session/questions", map[string]any{
+								"sessionId": sid,
+								"questions": []map[string]any{
+									{
+										"id":       "env",
+										"question": "Select deployment target",
+										"options": []map[string]string{
+											{"label": "staging", "description": "Staging environment"},
+											{"label": "production", "description": "Production environment"},
+										},
+									},
+								},
+							})
+							if qerr != nil || qResp.Error != nil {
+								return
+							}
+							var qOut QuestionsResponse
+							if jerr := json.Unmarshal(qResp.Result, &qOut); jerr != nil {
+								return
+							}
+							summary := fmt.Sprintf("perm=%s:%s env=%s", pOut.Outcome.Outcome, pOut.Outcome.OptionID, qOut.Answers["env"])
+							if uerr := sendRawUpdate(fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":%q}}}`, sid, summary)); uerr != nil {
+								return
+							}
+							if rerr := replyResult(reqID, map[string]any{"stopReason": "end_turn"}); rerr != nil {
+								return
+							}
+						case "no_accept_edits":
+							if uerr := sendRawUpdate(fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}`, sid)); uerr != nil {
+								return
+							}
+							if rerr := replyResult(reqID, map[string]any{"stopReason": "end_turn"}); rerr != nil {
+								return
+							}
+						}
+					}()
+				}
+			}
+		}
+		if err != nil {
+			if errors.Is(err, io.EOF) {
+				return 0
+			}
+			return 1
+		}
+	}
+}
+
+func readRealACPCapture(t *testing.T, path string) []realACPCaptureRecord {
+	t.Helper()
+	data, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read capture %s: %v", path, err)
+	}
+	var out []realACPCaptureRecord
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		if strings.TrimSpace(line) == "" {
+			continue
+		}
+		var rec realACPCaptureRecord
+		if err := json.Unmarshal([]byte(line), &rec); err != nil {
+			t.Fatalf("unmarshal capture line %q: %v", line, err)
+		}
+		out = append(out, rec)
+	}
+	return out
+}
+
+func TestRealACPWireFlowStreamedChunksSetModelSetModeAndToolDedup(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	bus := notify.NewEventBus(32)
+	ctx := context.Background()
+
+	sid := "s-real-acp-stream"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	capFile := filepath.Join(base, "real-acp-capture.jsonl")
+
+	var updatesMu sync.Mutex
+	var updates []UpdateEvent
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithEventBus(bus))
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "agy-real",
+		EngineSpec: config.EngineSpec{
+			Command: os.Args[0],
+			Env: map[string]string{
+				"ACE_REAL_ACP_WIRE_HELPER": "1",
+				"ACE_REAL_ACP_SCENARIO":    "stream_chunks",
+				"ACE_REAL_ACP_CAPTURE":     capFile,
+			},
+		},
+		ModelID:      "target-model-pro",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+		Callbacks: WorkerCallbacks{
+			OnUpdate: func(ev UpdateEvent) {
+				updatesMu.Lock()
+				updates = append(updates, ev)
+				updatesMu.Unlock()
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	res, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "こんにちは",
+	})
+	if err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	if res.Retries != 0 {
+		t.Fatalf("Retries = %d, want 0", res.Retries)
+	}
+	if res.AssistantText != "こんにちは！" {
+		t.Fatalf("AssistantText = %q, want %q", res.AssistantText, "こんにちは！")
+	}
+	if res.ToolCalls != 1 {
+		t.Fatalf("ToolCalls = %d, want 1 (tool_call + tool_call_update deduped by toolCallId)", res.ToolCalls)
+	}
+	if res.StopReason != "end_turn" {
+		t.Fatalf("StopReason = %q, want end_turn", res.StopReason)
+	}
+
+	updatesMu.Lock()
+	gotUpdates := append([]UpdateEvent(nil), updates...)
+	updatesMu.Unlock()
+	if len(gotUpdates) != 6 {
+		t.Fatalf("len(updates) = %d, want 6: %+v", len(gotUpdates), gotUpdates)
+	}
+	if gotUpdates[0].Kind != "agent_thought_chunk" || gotUpdates[0].Reasoning != "Thinking about greeting..." || gotUpdates[0].Text != "" {
+		t.Fatalf("update[0] = %+v, want agent_thought_chunk reasoning only", gotUpdates[0])
+	}
+	if gotUpdates[1].Kind != "tool_call" || gotUpdates[1].ToolCallID != "tc-42" || gotUpdates[1].ToolName != "read_file" || gotUpdates[1].Status != "in_progress" || gotUpdates[1].Text != "" {
+		t.Fatalf("update[1] = %+v, want tool_call tc-42 read_file in_progress", gotUpdates[1])
+	}
+	if gotUpdates[2].Kind != "tool_call_update" || gotUpdates[2].ToolCallID != "tc-42" || gotUpdates[2].ToolName != "Read README.md" || gotUpdates[2].Status != "completed" {
+		t.Fatalf("update[2] = %+v, want tool_call_update tc-42 fallback title completed", gotUpdates[2])
+	}
+	if gotUpdates[3].Kind != "agent_message_chunk" || gotUpdates[3].Text != "こんに" {
+		t.Fatalf("update[3] = %+v, want agent_message_chunk こんに", gotUpdates[3])
+	}
+	if gotUpdates[4].Kind != "agent_message_chunk" || gotUpdates[4].Text != "ちは！" {
+		t.Fatalf("update[4] = %+v, want agent_message_chunk ちは！", gotUpdates[4])
+	}
+	if gotUpdates[5].Kind != "usage_update" || gotUpdates[5].UsageUsed != 128 || gotUpdates[5].UsageSize != 200000 {
+		t.Fatalf("update[5] = %+v, want usage_update used=128 size=200000", gotUpdates[5])
+	}
+
+	// Switch mode on warm session to ask_plan and run Turn 2: MUST call session/set_mode("plan") without rebuilding session/new.
+	if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+		t.Fatalf("SetSessionMode: %v", err)
+	}
+	res2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    2,
+		UserPrompt: "plan next step",
+	})
+	if err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+	if res2.AssistantText != "こんにちは！" || res2.ToolCalls != 1 {
+		t.Fatalf("Turn 2 result = %+v, want AssistantText=こんにちは！ ToolCalls=1", res2)
+	}
+	if mgr.SessionNewCount() != 1 {
+		t.Fatalf("SessionNewCount = %d, want 1 (warm session reused on mode switch)", mgr.SessionNewCount())
+	}
+
+	records := readRealACPCapture(t, capFile)
+	var setModels []SessionSetModelParams
+	var setModes []SessionSetModeParams
+	for _, r := range records {
+		switch r.Method {
+		case "session/set_model":
+			var p SessionSetModelParams
+			if err := json.Unmarshal(r.Params, &p); err != nil {
+				t.Fatalf("unmarshal set_model: %v", err)
+			}
+			setModels = append(setModels, p)
+		case "session/set_mode":
+			var p SessionSetModeParams
+			if err := json.Unmarshal(r.Params, &p); err != nil {
+				t.Fatalf("unmarshal set_mode: %v", err)
+			}
+			setModes = append(setModes, p)
+		}
+	}
+	if len(setModels) != 1 || setModels[0].SessionID != "agy-sess-1" || setModels[0].ModelID != "target-model-pro" {
+		t.Fatalf("session/set_model calls = %+v, want exactly 1 call for target-model-pro", setModels)
+	}
+	wantModes := []SessionSetModeParams{
+		{SessionID: "agy-sess-1", ModeID: "accept-edits"},
+		{SessionID: "agy-sess-1", ModeID: "plan"},
+	}
+	if !reflect.DeepEqual(setModes, wantModes) {
+		t.Fatalf("session/set_mode calls = %+v, want %+v", setModes, wantModes)
+	}
+}
+
+func TestRealACPWireLoadSessionAndModeFallbackAndUsage(t *testing.T) {
+	base, _, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+	capFile := filepath.Join(base, "load-capture.jsonl")
+
+	// Direct Worker test verifying SessionPromptResult.Usage decoding.
+	w, err := SpawnWorker(WorkerConfig{
+		Command: os.Args[0],
+		Cwd:     worktree,
+		Env: []EnvPair{
+			{Name: "ACE_REAL_ACP_WIRE_HELPER", Value: "1"},
+			{Name: "ACE_REAL_ACP_SCENARIO", Value: "stream_chunks"},
+			{Name: "ACE_REAL_ACP_CAPTURE", Value: capFile},
+		},
+	})
+	if err != nil {
+		t.Fatalf("SpawnWorker: %v", err)
+	}
+	defer w.KillWorkerGroup()
+
+	if _, err := w.Initialize(ctx); err != nil {
+		t.Fatalf("Initialize: %v", err)
+	}
+	sid, err := w.SessionNew(ctx, worktree, nil, "", false)
+	if err != nil {
+		t.Fatalf("SessionNew: %v", err)
+	}
+	pr, err := w.SessionPrompt(ctx, sid, []PromptContentBlock{{Type: "text", Text: "hi"}})
+	if err != nil {
+		t.Fatalf("SessionPrompt: %v", err)
+	}
+	if pr.Text != "こんにちは！" || pr.ToolCalls != 1 {
+		t.Fatalf("SessionPrompt text/toolCalls = (%q, %d), want (%q, 1)", pr.Text, pr.ToolCalls, "こんにちは！")
+	}
+	if pr.Usage == nil || pr.Usage.InputTokens != 42 || pr.Usage.OutputTokens != 18 ||
+		pr.Usage.CachedReadTokens != 10 || pr.Usage.CachedWriteTokens != 5 ||
+		pr.Usage.ThoughtTokens != 7 || pr.Usage.TotalTokens != 82 {
+		t.Fatalf("SessionPrompt Usage = %+v, want {42 18 10 5 7 82}", pr.Usage)
+	}
+
+	// Test acpStdioDriver.LoadSession when availableModes only has ["default", "plan"]:
+	// mode="act" maps to "default" (already currentModeId -> no session/set_mode),
+	// model="target-model-pro" differs from "default-model" -> calls session/set_model.
+	loadCapFile := filepath.Join(base, "driver-load-capture.jsonl")
+	drv, err := newACPStdioDriver(ctx, SessionConfig{
+		SessionID:    "s-load-mode",
+		WorktreePath: worktree,
+		Mode:         "act",
+		EngineSpec: config.EngineSpec{
+			Command: os.Args[0],
+			Env: map[string]string{
+				"ACE_REAL_ACP_WIRE_HELPER": "1",
+				"ACE_REAL_ACP_SCENARIO":    "no_accept_edits",
+				"ACE_REAL_ACP_CAPTURE":     loadCapFile,
+			},
+		},
+	}, DriverLimits{Clock: config.RealClock{}})
+	if err != nil {
+		t.Fatalf("newACPStdioDriver: %v", err)
+	}
+	defer drv.Close()
+
+	loadedSID, err := drv.LoadSession(ctx, DriverSessionParams{
+		SessionID:         "s-load-mode",
+		ProviderSessionID: "agy-existing-9",
+		ModelID:           "target-model-pro",
+		Mode:              "act",
+		WorktreePath:      worktree,
+	})
+	if err != nil {
+		t.Fatalf("LoadSession: %v", err)
+	}
+	if loadedSID != "agy-existing-9" {
+		t.Fatalf("LoadSession returned %q, want agy-existing-9", loadedSID)
+	}
+	loadRecs := readRealACPCapture(t, loadCapFile)
+	setModelCount := 0
+	setModeCount := 0
+	for _, r := range loadRecs {
+		if r.Method == "session/set_model" {
+			setModelCount++
+		}
+		if r.Method == "session/set_mode" {
+			setModeCount++
+		}
+	}
+	if setModelCount != 1 {
+		t.Fatalf("LoadSession set_model count = %d, want 1", setModelCount)
+	}
+	if setModeCount != 0 {
+		t.Fatalf("LoadSession set_mode count = %d, want 0 (act -> default already active)", setModeCount)
+	}
+}
+
+func TestRealACPWireEmptySuccessStillRetriesAndFails(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	// Case 1: Always empty (even with thought + usage updates) -> retries once then returns ErrRetryLimitReached wrapping ErrEmptySuccess.
+	sidFail := "s-real-empty-fail"
+	seedSessionRow(t, store, sidFail, worktree, time.Now().Unix())
+	mgrFail := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	defer mgrFail.Shutdown(ctx)
+
+	if err := mgrFail.RegisterSession(SessionConfig{
+		SessionID: sidFail,
+		EngineID:  "agy-real",
+		EngineSpec: config.EngineSpec{
+			Command: os.Args[0],
+			Env: map[string]string{
+				"ACE_REAL_ACP_WIRE_HELPER": "1",
+				"ACE_REAL_ACP_SCENARIO":    "empty_always",
+			},
+		},
+		ModelID:      "default-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+	}); err != nil {
+		t.Fatalf("RegisterSession fail: %v", err)
+	}
+	_, err := mgrFail.RunTurn(ctx, TurnRequest{SessionID: sidFail, TurnSeq: 1, UserPrompt: "hello"})
+	if !errors.Is(err, ErrRetryLimitReached) || !errors.Is(err, ErrEmptySuccess) {
+		t.Fatalf("RunTurn empty_always err = %v, want ErrRetryLimitReached wrapping ErrEmptySuccess", err)
+	}
+	if mgrFail.SessionNewCount() != 2 {
+		t.Fatalf("SessionNewCount = %d, want 2 (1 initial + 1 retry)", mgrFail.SessionNewCount())
+	}
+
+	// Case 2: Empty on attempt 1, streams text on retry -> succeeds with Retries == 1.
+	sidRecover := "s-real-empty-recover"
+	seedSessionRow(t, store, sidRecover, worktree, time.Now().Unix())
+	counterFile := filepath.Join(base, "empty-once-counter.txt")
+	mgrRec := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	defer mgrRec.Shutdown(ctx)
+
+	if err := mgrRec.RegisterSession(SessionConfig{
+		SessionID: sidRecover,
+		EngineID:  "agy-real",
+		EngineSpec: config.EngineSpec{
+			Command: os.Args[0],
+			Env: map[string]string{
+				"ACE_REAL_ACP_WIRE_HELPER": "1",
+				"ACE_REAL_ACP_SCENARIO":    "empty_once",
+				"ACE_REAL_ACP_COUNTER":     counterFile,
+			},
+		},
+		ModelID:      "default-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+	}); err != nil {
+		t.Fatalf("RegisterSession recover: %v", err)
+	}
+	res, err := mgrRec.RunTurn(ctx, TurnRequest{SessionID: sidRecover, TurnSeq: 1, UserPrompt: "hello"})
+	if err != nil {
+		t.Fatalf("RunTurn empty_once err = %v, want nil", err)
+	}
+	if res.Retries != 1 || res.AssistantText != "recovered via chunks" {
+		t.Fatalf("RunTurn empty_once res = %+v, want Retries=1 AssistantText=%q", res, "recovered via chunks")
+	}
+}
+
+func TestRealACPWirePermissionAndQuestionsRoundTrip(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	sid := "s-real-perm-q"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	defer mgr.Shutdown(ctx)
+
+	var gotPerm PermissionRequest
+	var gotQuestions QuestionsRequest
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "agy-real",
+		EngineSpec: config.EngineSpec{
+			Command: os.Args[0],
+			Env: map[string]string{
+				"ACE_REAL_ACP_WIRE_HELPER": "1",
+				"ACE_REAL_ACP_SCENARIO":    "perm_and_questions",
+			},
+		},
+		ModelID:      "default-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+		Callbacks: WorkerCallbacks{
+			OnPermission: func(req PermissionRequest) PermissionResponse {
+				gotPerm = req
+				return defaultPermissionChoice(req)
+			},
+			OnQuestions: func(req QuestionsRequest) QuestionsResponse {
+				gotQuestions = req
+				return defaultQuestionsResponse(req, true)
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "deploy"})
+	if err != nil {
+		t.Fatalf("RunTurn perm_and_questions failed: %v", err)
+	}
+	if gotPerm.ToolName != "ace_shell" {
+		t.Fatalf("PermissionRequest.ToolName = %q, want ace_shell", gotPerm.ToolName)
+	}
+	if gotPerm.ToolCall == nil || gotPerm.ToolCall.ToolCallID != "tc-perm-1" || gotPerm.ToolCall.Kind != "execute" {
+		t.Fatalf("PermissionRequest.ToolCall = %+v, want tc-perm-1 execute", gotPerm.ToolCall)
+	}
+	if len(gotQuestions.Questions) != 1 {
+		t.Fatalf("len(Questions) = %d, want 1", len(gotQuestions.Questions))
+	}
+	q := gotQuestions.Questions[0]
+	if q.ID != "env" || q.Prompt != "Select deployment target" || !reflect.DeepEqual(q.Options, []string{"staging", "production"}) {
+		t.Fatalf("QuestionItem = %+v, want id=env prompt='Select deployment target' options=[staging production]", q)
+	}
+	if res.AssistantText != "perm=selected:allow-once env=staging" {
+		t.Fatalf("AssistantText = %q, want %q", res.AssistantText, "perm=selected:allow-once env=staging")
+	}
+}
+
+func TestProtocolUnmarshalDualFormatUnit(t *testing.T) {
+	// 1. PermissionRequest fallback from toolCall.title when toolName and toolCall.name are empty.
+	var perm PermissionRequest
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","toolCall":{"toolCallId":"t1","title":"Write file","args":{"path":"a.go"}},"options":[{"optionId":"ok","kind":"allow_once"}]}`), &perm); err != nil {
+		t.Fatalf("unmarshal nested permission: %v", err)
+	}
+	if perm.ToolName != "Write file" || perm.ToolCall == nil || perm.ToolCall.ToolCallID != "t1" {
+		t.Fatalf("perm = %+v, want ToolName='Write file' ToolCallID=t1", perm)
+	}
+
+	// 2. Legacy flat PermissionRequest stays intact.
+	var flatPerm PermissionRequest
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","toolName":"ace_shell","options":[{"optionId":"ok"}]}`), &flatPerm); err != nil {
+		t.Fatalf("unmarshal flat permission: %v", err)
+	}
+	if flatPerm.ToolName != "ace_shell" || flatPerm.ToolCall != nil {
+		t.Fatalf("flatPerm = %+v, want ToolName=ace_shell ToolCall=nil", flatPerm)
+	}
+
+	// 3. Legacy flat QuestionItem with string options stays intact.
+	var flatQ QuestionItem
+	if err := json.Unmarshal([]byte(`{"id":"q1","prompt":"Pick mode?","options":["fast","thorough"],"default":"thorough"}`), &flatQ); err != nil {
+		t.Fatalf("unmarshal flat question: %v", err)
+	}
+	if flatQ.ID != "q1" || flatQ.Prompt != "Pick mode?" || !reflect.DeepEqual(flatQ.Options, []string{"fast", "thorough"}) || flatQ.Default != "thorough" {
+		t.Fatalf("flatQ = %+v", flatQ)
+	}
+
+	// 4. Legacy flat UpdateEvent stays intact.
+	var flatEv UpdateEvent
+	if err := json.Unmarshal([]byte(`{"sessionId":"s1","kind":"fake_ready","ready":"wait_release","text":"hi"}`), &flatEv); err != nil {
+		t.Fatalf("unmarshal flat update: %v", err)
+	}
+	if flatEv.SessionID != "s1" || flatEv.Kind != "fake_ready" || flatEv.Ready != "wait_release" || flatEv.Text != "hi" {
+		t.Fatalf("flatEv = %+v", flatEv)
+	}
+
+	// 5. Tool-call accumulation without toolCallId counts tool_call only (not tool_call_update).
+	w := &Worker{
+		activePrompt: &promptAccumulator{
+			sessionID:   "s1",
+			seenToolIDs: make(map[string]struct{}),
+		},
+	}
+	w.accumulateUpdate(UpdateEvent{SessionID: "s1", Kind: "tool_call"})
+	w.accumulateUpdate(UpdateEvent{SessionID: "s1", Kind: "tool_call_update"})
+	w.accumulateUpdate(UpdateEvent{SessionID: "other-session", Kind: "tool_call"})
+	w.accumulateUpdate(UpdateEvent{SessionID: "", Kind: "text_delta", Text: "abc"})
+	w.accumulateUpdate(UpdateEvent{SessionID: "s1", Kind: "assistant_delta", Text: "def"})
+	if w.activePrompt.toolCalls != 1 {
+		t.Fatalf("toolCalls = %d, want 1", w.activePrompt.toolCalls)
+	}
+	if w.activePrompt.text.String() != "abcdef" {
+		t.Fatalf("accumulated text = %q, want abcdef", w.activePrompt.text.String())
+	}
+}

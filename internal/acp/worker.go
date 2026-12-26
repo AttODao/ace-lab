@@ -60,6 +60,21 @@ type pendingCall struct {
 	ch chan WireMessage
 }
 
+type promptAccumulator struct {
+	sessionID   string
+	text        strings.Builder
+	toolCalls   int
+	seenToolIDs map[string]struct{}
+}
+
+type acpSessionMeta struct {
+	hasModels      bool
+	currentModelID string
+	hasModes       bool
+	currentModeID  string
+	availableModes []string
+}
+
 // Worker owns one live ACP JSON-RPC 2.0 subprocess running in its own process group.
 type Worker struct {
 	cmd          *exec.Cmd
@@ -83,6 +98,12 @@ type Worker struct {
 
 	acpSessionID atomic.Value // string
 	lastUsedNano atomic.Int64
+
+	promptAccumMu sync.Mutex
+	activePrompt  *promptAccumulator
+
+	sessionMetaMu sync.Mutex
+	sessionMeta   map[string]*acpSessionMeta
 
 	activityCh chan struct{}
 	lastActMu  sync.Mutex
@@ -162,6 +183,7 @@ func SpawnWorker(cfg WorkerConfig) (*Worker, error) {
 		actTimeout:   cfg.ActivityTimeout,
 		callbacks:    cfg.Callbacks,
 		pending:      make(map[string]*pendingCall),
+		sessionMeta:  make(map[string]*acpSessionMeta),
 		activityCh:   make(chan struct{}, 1),
 		lastAct:      now,
 		turnSem:      make(chan struct{}, 1),

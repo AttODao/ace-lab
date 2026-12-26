@@ -19,6 +19,7 @@ func (w *Worker) handleIncoming(msg WireMessage) {
 			var ev UpdateEvent
 			if err := json.Unmarshal(msg.Params, &ev); err == nil {
 				ev.Raw = append(json.RawMessage(nil), msg.Params...)
+				w.accumulateUpdate(ev)
 				if w.callbacks.OnUpdate != nil {
 					w.callbacks.OnUpdate(ev)
 				}
@@ -254,6 +255,7 @@ func (w *Worker) SessionNew(ctx context.Context, cwd string, servers []MCPServer
 	if strings.TrimSpace(res.SessionID) == "" {
 		return "", fmt.Errorf("%w: session/new returned empty sessionId", ErrInvalidWireFrame)
 	}
+	w.recordSessionMeta(res.SessionID, res)
 	w.SetACPSessionID(res.SessionID)
 	return res.SessionID, nil
 }
@@ -276,6 +278,7 @@ func (w *Worker) SessionLoad(ctx context.Context, acpSessionID, cwd string, serv
 	if sid == "" {
 		sid = acpSessionID
 	}
+	w.recordSessionMeta(sid, res)
 	w.SetACPSessionID(sid)
 	return sid, nil
 }
@@ -296,8 +299,142 @@ func (w *Worker) SessionFork(ctx context.Context, parentACPSID, cwd string, serv
 	if strings.TrimSpace(res.SessionID) == "" {
 		return "", fmt.Errorf("%w: session/fork returned empty sessionId", ErrInvalidWireFrame)
 	}
+	w.recordSessionMeta(res.SessionID, res)
 	// Do NOT overwrite w.acpSessionID here: the parent session retains ownership of its own sessionId.
 	return res.SessionID, nil
+}
+
+func (w *Worker) recordSessionMeta(acpSessionID string, res SessionIDResult) {
+	if strings.TrimSpace(acpSessionID) == "" {
+		return
+	}
+	meta := &acpSessionMeta{}
+	if res.Models != nil {
+		meta.hasModels = true
+		meta.currentModelID = res.Models.CurrentModelID
+	}
+	if res.Modes != nil {
+		meta.hasModes = true
+		meta.currentModeID = res.Modes.CurrentModeID
+		if len(res.Modes.AvailableModes) > 0 {
+			meta.availableModes = make([]string, 0, len(res.Modes.AvailableModes))
+			for _, m := range res.Modes.AvailableModes {
+				if strings.TrimSpace(m.ID) != "" {
+					meta.availableModes = append(meta.availableModes, m.ID)
+				}
+			}
+		}
+	}
+	w.sessionMetaMu.Lock()
+	if w.sessionMeta == nil {
+		w.sessionMeta = make(map[string]*acpSessionMeta)
+	}
+	w.sessionMeta[acpSessionID] = meta
+	w.sessionMetaMu.Unlock()
+}
+
+func (w *Worker) sessionMetaSnapshot(acpSessionID string) (acpSessionMeta, bool) {
+	w.sessionMetaMu.Lock()
+	defer w.sessionMetaMu.Unlock()
+	meta, ok := w.sessionMeta[acpSessionID]
+	if !ok || meta == nil {
+		return acpSessionMeta{}, false
+	}
+	cp := *meta
+	if len(meta.availableModes) > 0 {
+		cp.availableModes = append([]string(nil), meta.availableModes...)
+	}
+	return cp, true
+}
+
+// SessionSetModel switches the active model for acpSessionID via ACP session/set_model.
+func (w *Worker) SessionSetModel(ctx context.Context, acpSessionID, modelID string) error {
+	if strings.TrimSpace(acpSessionID) == "" {
+		return errors.New("acp: acpSessionID required for session/set_model")
+	}
+	if strings.TrimSpace(modelID) == "" {
+		return errors.New("acp: modelID required for session/set_model")
+	}
+	if err := w.Call(ctx, "session/set_model", SessionSetModelParams{
+		SessionID: acpSessionID,
+		ModelID:   modelID,
+	}, nil); err != nil {
+		return err
+	}
+	w.sessionMetaMu.Lock()
+	if w.sessionMeta == nil {
+		w.sessionMeta = make(map[string]*acpSessionMeta)
+	}
+	meta, ok := w.sessionMeta[acpSessionID]
+	if !ok || meta == nil {
+		meta = &acpSessionMeta{hasModels: true}
+		w.sessionMeta[acpSessionID] = meta
+	}
+	meta.currentModelID = modelID
+	w.sessionMetaMu.Unlock()
+	return nil
+}
+
+// SessionSetMode switches the active mode for acpSessionID via ACP session/set_mode.
+func (w *Worker) SessionSetMode(ctx context.Context, acpSessionID, modeID string) error {
+	if strings.TrimSpace(acpSessionID) == "" {
+		return errors.New("acp: acpSessionID required for session/set_mode")
+	}
+	if strings.TrimSpace(modeID) == "" {
+		return errors.New("acp: modeID required for session/set_mode")
+	}
+	if err := w.Call(ctx, "session/set_mode", SessionSetModeParams{
+		SessionID: acpSessionID,
+		ModeID:    modeID,
+	}, nil); err != nil {
+		return err
+	}
+	w.sessionMetaMu.Lock()
+	if w.sessionMeta == nil {
+		w.sessionMeta = make(map[string]*acpSessionMeta)
+	}
+	meta, ok := w.sessionMeta[acpSessionID]
+	if !ok || meta == nil {
+		meta = &acpSessionMeta{hasModes: true}
+		w.sessionMeta[acpSessionID] = meta
+	}
+	meta.currentModeID = modeID
+	w.sessionMetaMu.Unlock()
+	return nil
+}
+
+func (w *Worker) accumulateUpdate(ev UpdateEvent) {
+	w.promptAccumMu.Lock()
+	defer w.promptAccumMu.Unlock()
+	acc := w.activePrompt
+	if acc == nil {
+		return
+	}
+	if ev.SessionID != "" && acc.sessionID != "" && ev.SessionID != acc.sessionID {
+		return
+	}
+	switch ev.Kind {
+	case "agent_message_chunk", "text_delta", "assistant_delta":
+		if ev.Text != "" {
+			acc.text.WriteString(ev.Text)
+		}
+	case "tool_call":
+		if ev.ToolCallID != "" {
+			if _, seen := acc.seenToolIDs[ev.ToolCallID]; !seen {
+				acc.seenToolIDs[ev.ToolCallID] = struct{}{}
+				acc.toolCalls++
+			}
+		} else {
+			acc.toolCalls++
+		}
+	case "tool_call_update":
+		if ev.ToolCallID != "" {
+			if _, seen := acc.seenToolIDs[ev.ToolCallID]; !seen {
+				acc.seenToolIDs[ev.ToolCallID] = struct{}{}
+				acc.toolCalls++
+			}
+		}
+	}
 }
 
 // SessionPrompt executes a single session/prompt turn guarded by a per-Worker turn semaphore
@@ -325,6 +462,21 @@ func (w *Worker) SessionPrompt(ctx context.Context, acpSessionID string, blocks 
 	w.lastAct = w.clock.Now()
 	w.lastActMu.Unlock()
 
+	acc := &promptAccumulator{
+		sessionID:   acpSessionID,
+		seenToolIDs: make(map[string]struct{}),
+	}
+	w.promptAccumMu.Lock()
+	w.activePrompt = acc
+	w.promptAccumMu.Unlock()
+	defer func() {
+		w.promptAccumMu.Lock()
+		if w.activePrompt == acc {
+			w.activePrompt = nil
+		}
+		w.promptAccumMu.Unlock()
+	}()
+
 	var timedOut atomic.Bool
 	watchdogDone := make(chan struct{})
 	go w.runActivityWatchdog(promptCtx, cancel, &timedOut, watchdogDone)
@@ -343,6 +495,21 @@ func (w *Worker) SessionPrompt(ctx context.Context, acpSessionID string, blocks 
 	}
 	if callErr != nil {
 		return SessionPromptResult{}, callErr
+	}
+
+	w.promptAccumMu.Lock()
+	accText := acc.text.String()
+	accToolCalls := acc.toolCalls
+	if w.activePrompt == acc {
+		w.activePrompt = nil
+	}
+	w.promptAccumMu.Unlock()
+
+	if strings.TrimSpace(res.Text) == "" && accText != "" {
+		res.Text = accText
+	}
+	if res.ToolCalls == 0 && accToolCalls > 0 {
+		res.ToolCalls = accToolCalls
 	}
 	return res, nil
 }

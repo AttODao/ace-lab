@@ -4,6 +4,7 @@
 package acp
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -246,9 +247,47 @@ type SessionForkParams struct {
 	MCPServers []MCPServerSpec `json:"mcpServers"`
 }
 
+// SessionModelInfo describes one available model advertised by session/new or session/load.
+type SessionModelInfo struct {
+	ModelID string `json:"modelId"`
+	Name    string `json:"name,omitempty"`
+}
+
+// SessionModelsState captures the optional models state returned by session/new or session/load.
+type SessionModelsState struct {
+	CurrentModelID  string             `json:"currentModelId,omitempty"`
+	AvailableModels []SessionModelInfo `json:"availableModels,omitempty"`
+}
+
+// SessionModeInfo describes one available mode advertised by session/new or session/load.
+type SessionModeInfo struct {
+	ID   string `json:"id"`
+	Name string `json:"name,omitempty"`
+}
+
+// SessionModesState captures the optional modes state returned by session/new or session/load.
+type SessionModesState struct {
+	CurrentModeID  string            `json:"currentModeId,omitempty"`
+	AvailableModes []SessionModeInfo `json:"availableModes,omitempty"`
+}
+
 // SessionIDResult is returned by session/new, session/load, and session/fork.
 type SessionIDResult struct {
+	SessionID string              `json:"sessionId"`
+	Models    *SessionModelsState `json:"models,omitempty"`
+	Modes     *SessionModesState  `json:"modes,omitempty"`
+}
+
+// SessionSetModelParams is the wire payload of ACP session/set_model.
+type SessionSetModelParams struct {
 	SessionID string `json:"sessionId"`
+	ModelID   string `json:"modelId"`
+}
+
+// SessionSetModeParams is the wire payload of ACP session/set_mode.
+type SessionSetModeParams struct {
+	SessionID string `json:"sessionId"`
+	ModeID    string `json:"modeId"`
 }
 
 // PromptContentBlock represents one text or base64 image block in session/prompt.
@@ -265,11 +304,22 @@ type SessionPromptParams struct {
 	Prompt    []PromptContentBlock `json:"prompt"`
 }
 
+// SessionPromptUsage captures optional token usage metadata returned by ACP session/prompt.
+type SessionPromptUsage struct {
+	InputTokens       int64 `json:"inputTokens,omitempty"`
+	OutputTokens      int64 `json:"outputTokens,omitempty"`
+	CachedReadTokens  int64 `json:"cachedReadTokens,omitempty"`
+	CachedWriteTokens int64 `json:"cachedWriteTokens,omitempty"`
+	ThoughtTokens     int64 `json:"thoughtTokens,omitempty"`
+	TotalTokens       int64 `json:"totalTokens,omitempty"`
+}
+
 // SessionPromptResult captures the response of ACP session/prompt.
 type SessionPromptResult struct {
-	StopReason string `json:"stopReason,omitempty"`
-	Text       string `json:"text,omitempty"`
-	ToolCalls  int    `json:"toolCalls,omitempty"`
+	StopReason string              `json:"stopReason,omitempty"`
+	Text       string              `json:"text,omitempty"`
+	ToolCalls  int                 `json:"toolCalls,omitempty"`
+	Usage      *SessionPromptUsage `json:"usage,omitempty"`
 }
 
 // SessionCancelParams is the wire payload of the session/cancel notification (no id field).
@@ -279,13 +329,113 @@ type SessionCancelParams struct {
 
 // UpdateEvent represents a parsed session/update notification payload.
 type UpdateEvent struct {
-	SessionID string          `json:"sessionId"`
-	Kind      string          `json:"kind,omitempty"`
-	Ready     string          `json:"ready,omitempty"`
-	Text      string          `json:"text,omitempty"`
-	Reasoning string          `json:"reasoning,omitempty"`
-	ToolName  string          `json:"toolName,omitempty"`
-	Raw       json.RawMessage `json:"-"`
+	SessionID  string          `json:"sessionId"`
+	Kind       string          `json:"kind,omitempty"`
+	Ready      string          `json:"ready,omitempty"`
+	Text       string          `json:"text,omitempty"`
+	Reasoning  string          `json:"reasoning,omitempty"`
+	ToolName   string          `json:"toolName,omitempty"`
+	ToolCallID string          `json:"toolCallId,omitempty"`
+	Status     string          `json:"status,omitempty"`
+	UsageUsed  int64           `json:"used,omitempty"`
+	UsageSize  int64           `json:"size,omitempty"`
+	Raw        json.RawMessage `json:"-"`
+}
+
+type updateContentWire struct {
+	Type string `json:"type,omitempty"`
+	Text string `json:"text,omitempty"`
+}
+
+type nestedSessionUpdateWire struct {
+	SessionUpdate string          `json:"sessionUpdate,omitempty"`
+	Content       json.RawMessage `json:"content,omitempty"`
+	Text          string          `json:"text,omitempty"`
+	Reasoning     string          `json:"reasoning,omitempty"`
+	ToolCallID    string          `json:"toolCallId,omitempty"`
+	Name          string          `json:"name,omitempty"`
+	Title         string          `json:"title,omitempty"`
+	Status        string          `json:"status,omitempty"`
+	Used          int64           `json:"used,omitempty"`
+	Size          int64           `json:"size,omitempty"`
+}
+
+// UnmarshalJSON decodes both real ACP nested params.update notifications and
+// legacy flat ace-fake-acp session/update payloads.
+func (e *UpdateEvent) UnmarshalJSON(data []byte) error {
+	type updateEventAlias UpdateEvent
+	var wire struct {
+		updateEventAlias
+		Update *nestedSessionUpdateWire `json:"update,omitempty"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*e = UpdateEvent(wire.updateEventAlias)
+	if u := wire.Update; u != nil {
+		if e.Kind == "" && u.SessionUpdate != "" {
+			e.Kind = u.SessionUpdate
+		}
+		if e.ToolCallID == "" && u.ToolCallID != "" {
+			e.ToolCallID = u.ToolCallID
+		}
+		if e.Status == "" && u.Status != "" {
+			e.Status = u.Status
+		}
+		if e.ToolName == "" {
+			if u.Name != "" {
+				e.ToolName = u.Name
+			} else if (e.Kind == "tool_call" || e.Kind == "tool_call_update") && u.Title != "" {
+				e.ToolName = u.Title
+			}
+		}
+		if e.UsageUsed == 0 && u.Used != 0 {
+			e.UsageUsed = u.Used
+		}
+		if e.UsageSize == 0 && u.Size != 0 {
+			e.UsageSize = u.Size
+		}
+
+		var contentText string
+		trimmedContent := bytes.TrimSpace(u.Content)
+		if len(trimmedContent) > 0 && trimmedContent[0] == '{' {
+			var cw updateContentWire
+			if err := json.Unmarshal(trimmedContent, &cw); err == nil {
+				contentText = cw.Text
+			}
+		}
+
+		switch e.Kind {
+		case "agent_thought_chunk":
+			if e.Reasoning == "" {
+				if contentText != "" {
+					e.Reasoning = contentText
+				} else if u.Reasoning != "" {
+					e.Reasoning = u.Reasoning
+				} else if u.Text != "" {
+					e.Reasoning = u.Text
+				}
+			}
+		case "agent_message_chunk", "text_delta", "assistant_delta", "delta":
+			if e.Text == "" {
+				if contentText != "" {
+					e.Text = contentText
+				} else if u.Text != "" {
+					e.Text = u.Text
+				}
+			}
+		case "tool_call", "tool_call_update", "usage_update":
+			// Tool call and usage updates carry structured metadata, not assistant text chunks.
+		default:
+			if e.Text == "" && u.Text != "" {
+				e.Text = u.Text
+			}
+			if e.Reasoning == "" && u.Reasoning != "" {
+				e.Reasoning = u.Reasoning
+			}
+		}
+	}
+	return nil
 }
 
 // PermissionOption describes one selectable option inside session/request_permission.
@@ -295,11 +445,42 @@ type PermissionOption struct {
 	Kind     string `json:"kind,omitempty"`
 }
 
+// PermissionToolCall captures the nested toolCall object sent by real ACP engines
+// inside session/request_permission.
+type PermissionToolCall struct {
+	ToolCallID string          `json:"toolCallId,omitempty"`
+	Name       string          `json:"name,omitempty"`
+	Title      string          `json:"title,omitempty"`
+	Kind       string          `json:"kind,omitempty"`
+	Args       json.RawMessage `json:"args,omitempty"`
+	RawInput   json.RawMessage `json:"rawInput,omitempty"`
+}
+
 // PermissionRequest matches session/request_permission params from the ACP engine.
 type PermissionRequest struct {
-	SessionID string             `json:"sessionId"`
-	ToolName  string             `json:"toolName,omitempty"`
-	Options   []PermissionOption `json:"options"`
+	SessionID string              `json:"sessionId"`
+	ToolName  string              `json:"toolName,omitempty"`
+	ToolCall  *PermissionToolCall `json:"toolCall,omitempty"`
+	Options   []PermissionOption  `json:"options"`
+}
+
+// UnmarshalJSON decodes both flat ace-fake-acp permission requests and real ACP
+// requests carrying a nested toolCall object.
+func (r *PermissionRequest) UnmarshalJSON(data []byte) error {
+	type permissionRequestAlias PermissionRequest
+	var wire permissionRequestAlias
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	*r = PermissionRequest(wire)
+	if r.ToolName == "" && r.ToolCall != nil {
+		if r.ToolCall.Name != "" {
+			r.ToolName = r.ToolCall.Name
+		} else if r.ToolCall.Title != "" {
+			r.ToolName = r.ToolCall.Title
+		}
+	}
+	return nil
 }
 
 // PermissionResponse is the wire reply to session/request_permission.
@@ -316,6 +497,68 @@ type QuestionItem struct {
 	Prompt  string   `json:"prompt"`
 	Options []string `json:"options,omitempty"`
 	Default string   `json:"default,omitempty"`
+}
+
+// UnmarshalJSON decodes both legacy ace-fake-acp QuestionItem payloads ("prompt", []string options)
+// and real ACP payloads ("question", [{"label":...,"description":...}] options).
+func (q *QuestionItem) UnmarshalJSON(data []byte) error {
+	var wire struct {
+		ID       string            `json:"id"`
+		Prompt   string            `json:"prompt,omitempty"`
+		Question string            `json:"question,omitempty"`
+		Options  []json.RawMessage `json:"options,omitempty"`
+		Default  string            `json:"default,omitempty"`
+	}
+	if err := json.Unmarshal(data, &wire); err != nil {
+		return err
+	}
+	q.ID = wire.ID
+	q.Prompt = wire.Prompt
+	if q.Prompt == "" {
+		q.Prompt = wire.Question
+	}
+	q.Default = wire.Default
+	if len(wire.Options) > 0 {
+		opts := make([]string, 0, len(wire.Options))
+		for _, rawOpt := range wire.Options {
+			trimmed := bytes.TrimSpace(rawOpt)
+			if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+				continue
+			}
+			if trimmed[0] == '"' {
+				var s string
+				if err := json.Unmarshal(trimmed, &s); err != nil {
+					return err
+				}
+				opts = append(opts, s)
+				continue
+			}
+			var obj struct {
+				Label       string `json:"label,omitempty"`
+				Description string `json:"description,omitempty"`
+				Value       string `json:"value,omitempty"`
+				Name        string `json:"name,omitempty"`
+				ID          string `json:"id,omitempty"`
+			}
+			if err := json.Unmarshal(trimmed, &obj); err != nil {
+				return err
+			}
+			switch {
+			case obj.Label != "":
+				opts = append(opts, obj.Label)
+			case obj.Value != "":
+				opts = append(opts, obj.Value)
+			case obj.Name != "":
+				opts = append(opts, obj.Name)
+			case obj.ID != "":
+				opts = append(opts, obj.ID)
+			}
+		}
+		q.Options = opts
+	} else {
+		q.Options = nil
+	}
+	return nil
 }
 
 // QuestionsRequest matches session/questions params from the ACP engine.

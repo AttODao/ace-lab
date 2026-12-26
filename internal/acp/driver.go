@@ -62,6 +62,7 @@ type DriverSessionParams struct {
 	SessionID         string
 	ProviderSessionID string // populated on LoadSession / ForkSession
 	ModelID           string
+	Mode              string
 	WorktreePath      string
 	StaticPrefix      string
 	MCPServers        []MCPServerSpec
@@ -190,12 +191,82 @@ func (d *acpStdioDriver) includeSystemPromptAppend() bool {
 	return d.cfg.EngineSpec.SupportsSystemPromptAppend || d.caps.SystemPromptAppend
 }
 
+func resolveACPMode(aceMode string, availableModes []string) (string, bool) {
+	hasMode := func(id string) bool {
+		for _, m := range availableModes {
+			if m == id {
+				return true
+			}
+		}
+		return false
+	}
+	switch strings.TrimSpace(aceMode) {
+	case "ask_plan":
+		if hasMode("plan") {
+			return "plan", true
+		}
+		return "", false
+	case "act":
+		if hasMode("accept-edits") {
+			return "accept-edits", true
+		}
+		if hasMode("default") {
+			return "default", true
+		}
+		return "", false
+	default:
+		return "", false
+	}
+}
+
+func (d *acpStdioDriver) syncSessionModelAndMode(ctx context.Context, acpSID, modelID, mode string) error {
+	meta, ok := d.worker.sessionMetaSnapshot(acpSID)
+	if !ok {
+		return nil
+	}
+	if meta.hasModels && strings.TrimSpace(modelID) != "" && meta.currentModelID != modelID {
+		if err := d.worker.SessionSetModel(ctx, acpSID, modelID); err != nil {
+			return err
+		}
+	}
+	if meta.hasModes {
+		if targetMode, supported := resolveACPMode(mode, meta.availableModes); supported && meta.currentModeID != targetMode {
+			if err := d.worker.SessionSetMode(ctx, acpSID, targetMode); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
 func (d *acpStdioDriver) NewSession(ctx context.Context, p DriverSessionParams) (string, error) {
-	return d.worker.SessionNew(ctx, p.WorktreePath, p.MCPServers, p.StaticPrefix, d.includeSystemPromptAppend())
+	sid, err := d.worker.SessionNew(ctx, p.WorktreePath, p.MCPServers, p.StaticPrefix, d.includeSystemPromptAppend())
+	if err != nil {
+		return "", err
+	}
+	mode := p.Mode
+	if mode == "" {
+		mode = d.cfg.Mode
+	}
+	if err := d.syncSessionModelAndMode(ctx, sid, p.ModelID, mode); err != nil {
+		return "", err
+	}
+	return sid, nil
 }
 
 func (d *acpStdioDriver) LoadSession(ctx context.Context, p DriverSessionParams) (string, error) {
-	return d.worker.SessionLoad(ctx, p.ProviderSessionID, p.WorktreePath, p.MCPServers, p.StaticPrefix, d.includeSystemPromptAppend())
+	sid, err := d.worker.SessionLoad(ctx, p.ProviderSessionID, p.WorktreePath, p.MCPServers, p.StaticPrefix, d.includeSystemPromptAppend())
+	if err != nil {
+		return "", err
+	}
+	mode := p.Mode
+	if mode == "" {
+		mode = d.cfg.Mode
+	}
+	if err := d.syncSessionModelAndMode(ctx, sid, p.ModelID, mode); err != nil {
+		return "", err
+	}
+	return sid, nil
 }
 
 func (d *acpStdioDriver) ForkSession(ctx context.Context, p DriverSessionParams) (string, error) {
