@@ -272,6 +272,16 @@ var dbMigrations = []dbMigration{
 			return nil
 		},
 	},
+	{
+		version: 5,
+		name:    "0005_knowledge_proposals_sources",
+		apply: func(ctx context.Context, tx *sql.Tx) error {
+			if _, err := tx.ExecContext(ctx, schemaV5KnowledgeProposalsSourcesSQL); err != nil {
+				return fmt.Errorf("db: apply migration v5: %w", err)
+			}
+			return nil
+		},
+	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -426,7 +436,9 @@ type KnowledgeProposal struct {
 
 func isValidProposalSourceKind(v string) bool {
 	switch v {
-	case "gate_recovery", "review_finding", "three_strike", "manual_reflect":
+	case "gate_recovery", "review_finding", "three_strike", "manual_reflect",
+		"tool_failure", "human_unlock", "visual_failure", "handoff_error",
+		"flow_repair", "post_apply_rollback":
 		return true
 	default:
 		return false
@@ -935,4 +947,31 @@ func (s *Store) DeleteUserSettings(ctx context.Context) (retErr error) {
 		return fmt.Errorf("db: commit DeleteUserSettings tx: %w", err)
 	}
 	return nil
+}
+
+// ReadAttachmentBlob looks up an attachment in the read-only pool and returns its MIME type
+// and decompressed bytes from the configured CAS blob store.
+func (s *Store) ReadAttachmentBlob(ctx context.Context, sha256Hex string) (mimeType string, data []byte, err error) {
+	if s.blobs == nil {
+		return "", nil, ErrNilBlobStore
+	}
+	norm, err := blobs.NormalizeSHA256Hex(sha256Hex)
+	if err != nil {
+		return "", nil, err
+	}
+	var compression, relPath string
+	if err := s.reader.QueryRowContext(ctx,
+		`SELECT mime_type, compression, storage_rel_path FROM attachments WHERE sha256 = ?;`,
+		norm,
+	).Scan(&mimeType, &compression, &relPath); err != nil {
+		return "", nil, fmt.Errorf("db: read attachment %s: %w", norm, err)
+	}
+	if err := ctx.Err(); err != nil {
+		return "", nil, err
+	}
+	data, err = s.blobs.Get(relPath, compression)
+	if err != nil {
+		return "", nil, fmt.Errorf("db: get attachment blob %s: %w", norm, err)
+	}
+	return mimeType, data, nil
 }

@@ -189,7 +189,7 @@ CREATE TABLE IF NOT EXISTS knowledge_proposals (
     id               TEXT PRIMARY KEY,
     project_id       TEXT REFERENCES projects(id) ON DELETE SET NULL,
     session_id       TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-    source_kind      TEXT NOT NULL CHECK(source_kind IN ('gate_recovery','review_finding','three_strike','manual_reflect')),
+    source_kind      TEXT NOT NULL CHECK(source_kind IN ('gate_recovery','review_finding','three_strike','manual_reflect','tool_failure','human_unlock','visual_failure','handoff_error','flow_repair','post_apply_rollback')),
     source_dedup_key TEXT NOT NULL UNIQUE,
     dimension        TEXT NOT NULL CHECK(dimension IN ('INV','DOM')),
     target_kind      TEXT NOT NULL CHECK(target_kind IN ('gate','model_profile','rule','skill','fact')),
@@ -219,4 +219,54 @@ CREATE TABLE IF NOT EXISTS app_settings (
     value_json TEXT NOT NULL,
     updated_at INTEGER NOT NULL
 );
+`
+
+// schemaV5KnowledgeProposalsSourcesSQL atomically rebuilds knowledge_proposals to allow
+// all 10 multi-signal learning source_kind values while preserving PRAGMA foreign_keys = 1.
+const schemaV5KnowledgeProposalsSourcesSQL = `
+DROP TABLE IF EXISTS knowledge_proposals_v5_new;
+CREATE TABLE knowledge_proposals_v5_new (
+    id               TEXT PRIMARY KEY,
+    project_id       TEXT REFERENCES projects(id) ON DELETE SET NULL,
+    session_id       TEXT REFERENCES sessions(id) ON DELETE SET NULL,
+    source_kind      TEXT NOT NULL CHECK(source_kind IN ('gate_recovery','review_finding','three_strike','manual_reflect','tool_failure','human_unlock','visual_failure','handoff_error','flow_repair','post_apply_rollback')),
+    source_dedup_key TEXT NOT NULL UNIQUE,
+    dimension        TEXT NOT NULL CHECK(dimension IN ('INV','DOM')),
+    target_kind      TEXT NOT NULL CHECK(target_kind IN ('gate','model_profile','rule','skill','fact')),
+    target_path      TEXT NOT NULL,
+    title            TEXT NOT NULL,
+    cue              TEXT NOT NULL DEFAULT '',
+    lesson           TEXT NOT NULL,
+    evidence_json    TEXT NOT NULL DEFAULT '{}',
+    confidence       TEXT NOT NULL DEFAULT 'medium' CHECK(confidence IN ('high','medium','low')),
+    proposed_content TEXT NOT NULL,
+    lint_status      TEXT NOT NULL DEFAULT 'pending' CHECK(lint_status IN ('pending','passed','failed')),
+    lint_report      TEXT NOT NULL DEFAULT '',
+    critic_verdict   TEXT NOT NULL DEFAULT 'pending' CHECK(critic_verdict IN ('pending','pass','fail','skipped')),
+    critic_notes     TEXT NOT NULL DEFAULT '',
+    status           TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','approved','rejected','applied')),
+    applied_ref      TEXT,
+    created_at       INTEGER NOT NULL,
+    resolved_at      INTEGER
+);
+INSERT INTO knowledge_proposals_v5_new (
+    id, project_id, session_id, source_kind, source_dedup_key,
+    dimension, target_kind, target_path, title, cue, lesson,
+    evidence_json, confidence, proposed_content,
+    lint_status, lint_report, critic_verdict, critic_notes,
+    status, applied_ref, created_at, resolved_at
+)
+SELECT
+    kp.id,
+    CASE WHEN kp.project_id IS NOT NULL AND EXISTS (SELECT 1 FROM projects p WHERE p.id = kp.project_id) THEN kp.project_id ELSE NULL END,
+    CASE WHEN kp.session_id IS NOT NULL AND EXISTS (SELECT 1 FROM sessions s WHERE s.id = kp.session_id) THEN kp.session_id ELSE NULL END,
+    kp.source_kind, kp.source_dedup_key,
+    kp.dimension, kp.target_kind, kp.target_path, kp.title, kp.cue, kp.lesson,
+    kp.evidence_json, kp.confidence, kp.proposed_content,
+    kp.lint_status, kp.lint_report, kp.critic_verdict, kp.critic_notes,
+    kp.status, kp.applied_ref, kp.created_at, kp.resolved_at
+FROM knowledge_proposals kp;
+DROP TABLE knowledge_proposals;
+ALTER TABLE knowledge_proposals_v5_new RENAME TO knowledge_proposals;
+CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_status ON knowledge_proposals(status, created_at DESC);
 `
