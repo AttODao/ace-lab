@@ -3,6 +3,7 @@ package flow
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
@@ -2465,3 +2466,459 @@ func TestFlowMilestoneProgressPersistenceAndDetachedFallback(t *testing.T) {
 }
 
 func strPtrFlow(s string) *string { return &s }
+
+type stubSelector struct {
+	mu       sync.Mutex
+	calls    int
+	requests []gate.SelectionRequest
+	fn       func(ctx context.Context, req gate.SelectionRequest) (gate.SelectionResult, error)
+}
+
+func (s *stubSelector) Select(ctx context.Context, req gate.SelectionRequest) (gate.SelectionResult, error) {
+	s.mu.Lock()
+	s.calls++
+	copied := req
+	copied.Candidates = slices.Clone(req.Candidates)
+	s.requests = append(s.requests, copied)
+	fn := s.fn
+	s.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, req)
+	}
+	return gate.SelectionResult{}, errors.New("unexpected stubSelector.Select call")
+}
+
+func (s *stubSelector) callCount() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.calls
+}
+
+func readSelectionResultDB(t *testing.T, store *db.Store, runID, nodeID string) gate.SelectionResult {
+	t.Helper()
+	var raw sql.NullString
+	if err := store.Reader().QueryRowContext(context.Background(),
+		`SELECT review_verdict_json FROM flow_nodes WHERE run_id = ? AND id = ?;`, runID, nodeID,
+	).Scan(&raw); err != nil {
+		t.Fatalf("query review_verdict_json for %s/%s: %v", runID, nodeID, err)
+	}
+	if !raw.Valid || strings.TrimSpace(raw.String) == "" {
+		t.Fatalf("node %s/%s has empty review_verdict_json", runID, nodeID)
+	}
+	var got gate.SelectionResult
+	if err := json.Unmarshal([]byte(raw.String), &got); err != nil {
+		t.Fatalf("unmarshal review_verdict_json for %s/%s: %v (raw=%q)", runID, nodeID, err, raw.String)
+	}
+	return got
+}
+
+func assertRunStatusDB(t *testing.T, store *db.Store, runID, want string) {
+	t.Helper()
+	var got string
+	if err := store.Reader().QueryRowContext(context.Background(),
+		`SELECT status FROM flow_runs WHERE id = ?;`, runID,
+	).Scan(&got); err != nil {
+		t.Fatalf("query flow_runs.status for %s: %v", runID, err)
+	}
+	if got != want {
+		t.Fatalf("flow_runs %s status = %q, want %q", runID, got, want)
+	}
+}
+
+func TestFlowSelectNodeJoinPropagationAndAllFourBranches(t *testing.T) {
+	ctx := context.Background()
+
+	newSelectHarness := func(
+		t *testing.T,
+		agentFn func(ctx context.Context, req AgentNodeRequest) (AgentNodeResult, error),
+		sel gate.Selector,
+		quotaFn func(ctx context.Context) (float64, error),
+	) (string, string, *db.Store, *recordingSink, *FlowEngine) {
+		t.Helper()
+		clock := config.NewFakeClock(time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC))
+		base, store, bus, ob, sink := setupFlowEnv(t, clock)
+		repoDir := filepath.Join(base, "repo")
+		initTestRepo(t, repoDir)
+		seedProjectAndSession(t, store, "proj-sel", "sess-sel-origin", repoDir, clock.Now().Unix())
+		wtRoot := filepath.Join(base, "worktrees")
+
+		local := gate.NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  4,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 30,
+			SyncExecTimeoutS:  30,
+			ActivityTimeoutS:  30,
+		}, gate.WithLocalClock(clock))
+		t.Cleanup(func() {
+			if serr := local.Shutdown(context.Background()); serr != nil {
+				t.Errorf("local.Shutdown: %v", serr)
+			}
+		})
+		router := &gate.ExecutionRouter{Local: local}
+
+		runner := &barrierAgentRunner{fn: agentFn}
+		opts := []EngineOption{
+			WithClock(clock),
+			WithWorktreesRoot(wtRoot),
+			WithBackend(router),
+			WithAgentRunner(runner),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithSelector(sel),
+		}
+		if quotaFn != nil {
+			opts = append(opts, WithQuotaRemainingFunc(quotaFn))
+		}
+		eng, err := NewFlowEngine(store, opts...)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		return base, repoDir, store, sink, eng
+	}
+
+	t.Run("a_zero_passing_probes", func(t *testing.T) {
+		sel := &stubSelector{}
+		base, repoDir, store, _, eng := newSelectHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: "probe failed: " + req.NodeID},
+					fmt.Errorf("probe failed: %s", req.NodeID)
+			},
+			sel,
+			func(context.Context) (float64, error) { return 0.90, nil },
+		)
+
+		downstreamMarker := filepath.Join(base, "exec0.ran")
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-sel-0",
+			Title: "0 passing probes",
+			Nodes: []NodeSpec{
+				{ID: "p0-a", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "probe A"},
+				{ID: "p0-b", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "probe B"},
+				{ID: "sel0", Kind: NodeKindSelect, ProjectID: "proj-sel", RepoPath: repoDir, Title: "select", DependsOn: []string{"p0-a", "p0-b"}},
+				{ID: "exec0", Kind: NodeKindExec, ProjectID: "proj-sel", RepoPath: repoDir, Title: "verify", PromptSpec: "touch " + downstreamMarker, DependsOn: []string{"sel0"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-sel-0: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-sel-0")
+		if !errors.Is(err, ErrNoPassingCandidates) {
+			t.Fatalf("ExecuteRun err = %v, want ErrNoPassingCandidates", err)
+		}
+		if rv.Status != "failed" {
+			t.Fatalf("rv.Status = %q, want failed", rv.Status)
+		}
+		assertRunStatusDB(t, store, "run-sel-0", "failed")
+		if got := sel.callCount(); got != 0 {
+			t.Fatalf("selectorCalls = %d, want 0", got)
+		}
+		assertNodeStatus(t, rv, "p0-a", "failed")
+		assertNodeStatus(t, rv, "p0-b", "failed")
+		assertNodeResolutionDB(t, store, "p0-a", ResolutionUnresolved)
+		assertNodeResolutionDB(t, store, "p0-b", ResolutionUnresolved)
+		selNode := assertNodeStatus(t, rv, "sel0", "failed")
+		if !strings.Contains(selNode.ErrorSummary, ErrNoPassingCandidates.Error()) {
+			t.Fatalf("sel0 ErrorSummary = %q, want substring %q", selNode.ErrorSummary, ErrNoPassingCandidates.Error())
+		}
+		assertNodeStatus(t, rv, "exec0", "queued")
+		if _, serr := os.Stat(downstreamMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected downstream exec0 not to run, stat err = %v", serr)
+		}
+	})
+
+	t.Run("b_one_passing_one_failing_probe_zero_token", func(t *testing.T) {
+		sel := &stubSelector{}
+		base, repoDir, store, sink, eng := newSelectHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				if req.NodeID == "p1-a" {
+					return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: "probe A failed"},
+						errors.New("probe A failed")
+				}
+				if err := os.WriteFile(filepath.Join(req.WorktreePath, "winner_b.txt"), []byte("from-p1-b\n"), 0o600); err != nil {
+					return AgentNodeResult{}, err
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "probe B passed"}, nil
+			},
+			sel,
+			func(context.Context) (float64, error) { return 0.10, nil },
+		)
+
+		execWTFile := filepath.Join(base, "exec1_wt.txt")
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-sel-1",
+			Title: "1 passing + 1 failing probe",
+			Nodes: []NodeSpec{
+				{ID: "p1-a", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "probe A"},
+				{ID: "p1-b", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "probe B"},
+				{ID: "sel1", Kind: NodeKindSelect, ProjectID: "proj-sel", RepoPath: repoDir, Title: "select", DependsOn: []string{"p1-a", "p1-b"}},
+				{
+					ID:         "exec1",
+					Kind:       NodeKindExec,
+					ProjectID:  "proj-sel",
+					RepoPath:   repoDir,
+					Title:      "verify winner",
+					PromptSpec: "test -f winner_b.txt && pwd > " + execWTFile,
+					DependsOn:  []string{"sel1"},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-sel-1: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-sel-1")
+		if err != nil {
+			t.Fatalf("ExecuteRun run-sel-1: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		assertRunStatusDB(t, store, "run-sel-1", "completed")
+		if got := sel.callCount(); got != 0 {
+			t.Fatalf("selectorCalls = %d, want 0", got)
+		}
+		failedProbe := assertNodeStatus(t, rv, "p1-a", "failed")
+		if failedProbe.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("p1-a ResolutionState = %q, want %q", failedProbe.ResolutionState, ResolutionSuperseded)
+		}
+		assertNodeResolutionDB(t, store, "p1-a", ResolutionSuperseded)
+		assertOutboxResolved(t, store, "flow_node:p1-a", true)
+		if got := sink.count("flow_node:p1-a"); got != 1 {
+			t.Fatalf("sink.count(flow_node:p1-a) = %d, want 1", got)
+		}
+		winProbe := assertNodeStatus(t, rv, "p1-b", "done")
+		if winProbe.WorktreePath == "" || winProbe.WorktreePath == repoDir {
+			t.Fatalf("p1-b WorktreePath = %q, want isolated worktree", winProbe.WorktreePath)
+		}
+		selNode := assertNodeStatus(t, rv, "sel1", "done")
+		if selNode.WorktreePath != winProbe.WorktreePath {
+			t.Fatalf("sel1 WorktreePath = %q, want %q", selNode.WorktreePath, winProbe.WorktreePath)
+		}
+		selRes := readSelectionResultDB(t, store, "run-sel-1", "sel1")
+		if !selRes.ZeroToken || selRes.ChosenID != "p1-b" || selRes.ChosenLabel != "A" || selRes.LabelMap["A"] != "p1-b" {
+			t.Fatalf("unexpected 0-token SelectionResult: %+v", selRes)
+		}
+		assertNodeStatus(t, rv, "exec1", "done")
+		wtBytes, rerr := os.ReadFile(execWTFile)
+		if rerr != nil {
+			t.Fatalf("read exec1_wt.txt: %v", rerr)
+		}
+		if gotWT := strings.TrimSpace(string(wtBytes)); gotWT != winProbe.WorktreePath {
+			t.Fatalf("downstream exec1 worktree = %q, want winning worktree %q", gotWT, winProbe.WorktreePath)
+		}
+	})
+
+	t.Run("b2_one_passing_one_infra_error_probe_superseded", func(t *testing.T) {
+		sel := &stubSelector{}
+		_, repoDir, store, sink, eng := newSelectHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "probe B passed"}, nil
+			},
+			sel,
+			func(context.Context) (float64, error) { return 0.90, nil },
+		)
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-sel-1-infra",
+			Title: "1 passing + 1 infra_error probe",
+			Nodes: []NodeSpec{
+				{ID: "p1i-a", Kind: NodeKindExec, ProjectID: "proj-sel", RepoPath: repoDir, Backend: "offload", Title: "infra probe", PromptSpec: "echo offload"},
+				{ID: "p1i-b", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "passing probe"},
+				{ID: "sel1i", Kind: NodeKindSelect, ProjectID: "proj-sel", RepoPath: repoDir, Title: "select", DependsOn: []string{"p1i-a", "p1i-b"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-sel-1-infra: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-sel-1-infra")
+		if err != nil {
+			t.Fatalf("ExecuteRun run-sel-1-infra: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		assertRunStatusDB(t, store, "run-sel-1-infra", "completed")
+		if got := sel.callCount(); got != 0 {
+			t.Fatalf("selectorCalls = %d, want 0", got)
+		}
+		infraNode := assertNodeStatus(t, rv, "p1i-a", "infra_error")
+		if infraNode.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("p1i-a ResolutionState = %q, want %q", infraNode.ResolutionState, ResolutionSuperseded)
+		}
+		assertNodeResolutionDB(t, store, "p1i-a", ResolutionSuperseded)
+		assertOutboxResolved(t, store, "flow_node:p1i-a", true)
+		if got := sink.count("flow_node:p1i-a"); got != 1 {
+			t.Fatalf("sink.count(flow_node:p1i-a) = %d, want 1", got)
+		}
+		assertNodeStatus(t, rv, "p1i-b", "done")
+		assertNodeStatus(t, rv, "sel1i", "done")
+		selRes := readSelectionResultDB(t, store, "run-sel-1-infra", "sel1i")
+		if !selRes.ZeroToken || selRes.ChosenID != "p1i-b" {
+			t.Fatalf("unexpected 0-token SelectionResult for infra_error branch: %+v", selRes)
+		}
+	})
+
+	t.Run("c_two_passing_probes_quota_below_threshold", func(t *testing.T) {
+		sel := &stubSelector{}
+		var quotaCalls atomic.Int32
+		base, repoDir, store, _, eng := newSelectHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "ok " + req.NodeID}, nil
+			},
+			sel,
+			func(context.Context) (float64, error) {
+				quotaCalls.Add(1)
+				return 0.25, nil
+			},
+		)
+
+		downstreamMarker := filepath.Join(base, "exec2.ran")
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-sel-2-low-quota",
+			Title: "2 passing probes low quota",
+			Nodes: []NodeSpec{
+				{ID: "p2-a", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "probe A"},
+				{ID: "p2-b", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "probe B"},
+				{ID: "sel2", Kind: NodeKindSelect, ProjectID: "proj-sel", RepoPath: repoDir, Title: "select", DependsOn: []string{"p2-a", "p2-b"}},
+				{ID: "exec2", Kind: NodeKindExec, ProjectID: "proj-sel", RepoPath: repoDir, Title: "verify", PromptSpec: "touch " + downstreamMarker, DependsOn: []string{"sel2"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-sel-2-low-quota: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-sel-2-low-quota")
+		if !errors.Is(err, ErrSelectQuotaBelowThreshold) {
+			t.Fatalf("ExecuteRun err = %v, want ErrSelectQuotaBelowThreshold", err)
+		}
+		if rv.Status != "failed" {
+			t.Fatalf("rv.Status = %q, want failed", rv.Status)
+		}
+		assertRunStatusDB(t, store, "run-sel-2-low-quota", "failed")
+		if got := quotaCalls.Load(); got != 1 {
+			t.Fatalf("quotaCalls = %d, want 1", got)
+		}
+		if got := sel.callCount(); got != 0 {
+			t.Fatalf("selectorCalls = %d, want 0", got)
+		}
+		assertNodeStatus(t, rv, "p2-a", "done")
+		assertNodeStatus(t, rv, "p2-b", "done")
+		selNode := assertNodeStatus(t, rv, "sel2", "failed")
+		if !strings.Contains(selNode.ErrorSummary, ErrSelectQuotaBelowThreshold.Error()) {
+			t.Fatalf("sel2 ErrorSummary = %q, want substring %q", selNode.ErrorSummary, ErrSelectQuotaBelowThreshold.Error())
+		}
+		assertNodeStatus(t, rv, "exec2", "queued")
+		if _, serr := os.Stat(downstreamMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected downstream exec2 not to run, stat err = %v", serr)
+		}
+	})
+
+	t.Run("d_two_passing_probes_quota_above_threshold_selector_wins", func(t *testing.T) {
+		wantSelRes := gate.SelectionResult{
+			ChosenID:    "p3-b",
+			ChosenLabel: "B",
+			LabelMap:    map[string]string{"A": "p3-a", "B": "p3-b"},
+			Why:         "candidate B passes cleanly with minimal diff",
+			ZeroToken:   false,
+		}
+		sel := &stubSelector{
+			fn: func(_ context.Context, _ gate.SelectionRequest) (gate.SelectionResult, error) {
+				return wantSelRes, nil
+			},
+		}
+		var quotaCalls atomic.Int32
+		base, repoDir, store, _, eng := newSelectHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				marker := "cand_a.txt"
+				if req.NodeID == "p3-b" {
+					marker = "cand_b.txt"
+				}
+				if err := os.WriteFile(filepath.Join(req.WorktreePath, marker), []byte(req.NodeID+"\n"), 0o600); err != nil {
+					return AgentNodeResult{}, err
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "passed " + req.NodeID}, nil
+			},
+			sel,
+			func(context.Context) (float64, error) {
+				quotaCalls.Add(1)
+				return 0.80, nil
+			},
+		)
+
+		execWTFile := filepath.Join(base, "exec3_wt.txt")
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-sel-3-ok",
+			Title: "2 passing probes quota 0.80",
+			Nodes: []NodeSpec{
+				{ID: "p3-a", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "probe A", PromptSpec: "attempt A"},
+				{ID: "p3-b", Kind: NodeKindAgent, ProjectID: "proj-sel", RepoPath: repoDir, Title: "probe B", PromptSpec: "attempt B"},
+				{ID: "sel3", Kind: NodeKindSelect, ProjectID: "proj-sel", RepoPath: repoDir, Title: "select", PromptSpec: "choose best probe", DependsOn: []string{"p3-a", "p3-b"}},
+				{
+					ID:         "exec3",
+					Kind:       NodeKindExec,
+					ProjectID:  "proj-sel",
+					RepoPath:   repoDir,
+					Title:      "verify winner",
+					PromptSpec: "test -f cand_b.txt && test ! -f cand_a.txt && pwd > " + execWTFile,
+					DependsOn:  []string{"sel3"},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-sel-3-ok: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-sel-3-ok")
+		if err != nil {
+			t.Fatalf("ExecuteRun run-sel-3-ok: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		assertRunStatusDB(t, store, "run-sel-3-ok", "completed")
+		if got := quotaCalls.Load(); got != 1 {
+			t.Fatalf("quotaCalls = %d, want 1", got)
+		}
+		if got := sel.callCount(); got != 1 {
+			t.Fatalf("selectorCalls = %d, want 1", got)
+		}
+		sel.mu.Lock()
+		req := sel.requests[0]
+		sel.mu.Unlock()
+		if req.Prompt != "choose best probe" {
+			t.Fatalf("selector req.Prompt = %q, want %q", req.Prompt, "choose best probe")
+		}
+		gotCandIDs := make([]string, 0, len(req.Candidates))
+		for _, c := range req.Candidates {
+			gotCandIDs = append(gotCandIDs, c.ID)
+		}
+		slices.Sort(gotCandIDs)
+		if !slices.Equal(gotCandIDs, []string{"p3-a", "p3-b"}) {
+			t.Fatalf("selector candidate IDs = %v, want [p3-a p3-b]", gotCandIDs)
+		}
+
+		probeA := assertNodeStatus(t, rv, "p3-a", "done")
+		probeB := assertNodeStatus(t, rv, "p3-b", "done")
+		if probeA.WorktreePath == "" || probeB.WorktreePath == "" || probeA.WorktreePath == probeB.WorktreePath {
+			t.Fatalf("expected distinct non-empty probe worktrees, got A=%q B=%q", probeA.WorktreePath, probeB.WorktreePath)
+		}
+		selNode := assertNodeStatus(t, rv, "sel3", "done")
+		if selNode.WorktreePath != probeB.WorktreePath {
+			t.Fatalf("sel3 WorktreePath = %q, want winning worktree %q", selNode.WorktreePath, probeB.WorktreePath)
+		}
+		gotSelRes := readSelectionResultDB(t, store, "run-sel-3-ok", "sel3")
+		if gotSelRes.ChosenID != wantSelRes.ChosenID ||
+			gotSelRes.ChosenLabel != wantSelRes.ChosenLabel ||
+			gotSelRes.Why != wantSelRes.Why ||
+			gotSelRes.ZeroToken != wantSelRes.ZeroToken ||
+			gotSelRes.LabelMap["A"] != "p3-a" ||
+			gotSelRes.LabelMap["B"] != "p3-b" {
+			t.Fatalf("stored SelectionResult = %+v, want %+v", gotSelRes, wantSelRes)
+		}
+		assertNodeStatus(t, rv, "exec3", "done")
+		wtBytes, rerr := os.ReadFile(execWTFile)
+		if rerr != nil {
+			t.Fatalf("read exec3_wt.txt: %v", rerr)
+		}
+		if gotWT := strings.TrimSpace(string(wtBytes)); gotWT != probeB.WorktreePath {
+			t.Fatalf("downstream exec3 worktree = %q, want winning worktree %q", gotWT, probeB.WorktreePath)
+		}
+	})
+}
