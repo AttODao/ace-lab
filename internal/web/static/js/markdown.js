@@ -313,6 +313,347 @@
     return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map((c) => c.trim());
   }
 
+  const MAX_LIST_DEPTH = 16;
+
+  function measureIndent(line) {
+    let indent = 0;
+    let pos = 0;
+    const len = line.length;
+    while (pos < len) {
+      const ch = line.charCodeAt(pos);
+      if (ch === 32 /* space */) {
+        indent += 1;
+        pos += 1;
+      } else if (ch === 9 /* tab */) {
+        indent += 4 - (indent % 4);
+        pos += 1;
+      } else {
+        break;
+      }
+    }
+    return { indent, pos };
+  }
+
+  function isHorizontalRule(line) {
+    const { pos } = measureIndent(line);
+    const len = line.length;
+    if (pos >= len) return false;
+    const marker = line.charCodeAt(pos);
+    if (marker !== 45 /* - */ && marker !== 42 /* * */ && marker !== 95 /* _ */) {
+      return false;
+    }
+    let count = 0;
+    for (let i = pos; i < len; i++) {
+      const ch = line.charCodeAt(i);
+      if (ch === marker) {
+        count++;
+      } else if (ch !== 32 && ch !== 9) {
+        return false;
+      }
+    }
+    return count >= 3;
+  }
+
+  function parseFenceLine(line) {
+    const { pos } = measureIndent(line);
+    const len = line.length;
+    if (pos >= len) return null;
+    const ch = line.charCodeAt(pos);
+    if (ch !== 96 /* ` */ && ch !== 126 /* ~ */) return null;
+    let end = pos;
+    while (end < len && line.charCodeAt(end) === ch) end++;
+    const minLen = end - pos;
+    if (minLen < 3) return null;
+    let langEnd = end;
+    while (langEnd < len) {
+      const c = line.charCodeAt(langEnd);
+      const ok = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) ||
+        c === 95 /* _ */ || c === 43 /* + */ || c === 35 /* # */ || c === 46 /* . */ || c === 45 /* - */;
+      if (!ok) break;
+      langEnd++;
+    }
+    if (langEnd - end > 24) return null;
+    for (let k = langEnd; k < len; k++) {
+      const c = line.charCodeAt(k);
+      if (c !== 32 && c !== 9) return null;
+    }
+    const rawLang = line.slice(end, langEnd);
+    return {
+      delimCode: ch,
+      minLen,
+      lang: (rawLang || 'text').toLowerCase()
+    };
+  }
+
+  function isFenceCloseLine(line, delimCode, minLen) {
+    const { pos } = measureIndent(line);
+    const len = line.length;
+    if (pos >= len || line.charCodeAt(pos) !== delimCode) return false;
+    let end = pos;
+    while (end < len && line.charCodeAt(end) === delimCode) end++;
+    if (end - pos < minLen) return false;
+    for (let k = end; k < len; k++) {
+      const c = line.charCodeAt(k);
+      if (c !== 32 && c !== 9) return false;
+    }
+    return true;
+  }
+
+  function parseListMarker(line) {
+    if (isHorizontalRule(line)) return null;
+    const { indent, pos } = measureIndent(line);
+    const len = line.length;
+    if (pos >= len) return null;
+
+    const first = line.charCodeAt(pos);
+
+    // Unordered list marker: -, *, + followed by space or tab.
+    if (first === 45 /* - */ || first === 42 /* * */ || first === 43 /* + */) {
+      if (pos + 1 >= len) return null;
+      const after = line.charCodeAt(pos + 1);
+      if (after !== 32 && after !== 9) return null;
+
+      let j = pos + 1;
+      let contentIndent = indent + 1;
+      while (j < len) {
+        const ch = line.charCodeAt(j);
+        if (ch === 32) {
+          contentIndent += 1;
+          j += 1;
+        } else if (ch === 9) {
+          contentIndent += 4 - (contentIndent % 4);
+          j += 1;
+        } else {
+          break;
+        }
+      }
+      const body = line.slice(j);
+      if (
+        body.length >= 4 &&
+        body.charCodeAt(0) === 91 /* [ */ &&
+        (body.charCodeAt(1) === 32 || body.charCodeAt(1) === 120 || body.charCodeAt(1) === 88) &&
+        body.charCodeAt(2) === 93 /* ] */ &&
+        (body.charCodeAt(3) === 32 || body.charCodeAt(3) === 9)
+      ) {
+        let t = 3;
+        while (t < body.length && (body.charCodeAt(t) === 32 || body.charCodeAt(t) === 9)) t++;
+        return {
+          kind: 'ul',
+          indent,
+          contentIndent,
+          start: 1,
+          task: true,
+          checked: body.charCodeAt(1) !== 32,
+          text: body.slice(t)
+        };
+      }
+      return {
+        kind: 'ul',
+        indent,
+        contentIndent,
+        start: 1,
+        task: false,
+        checked: false,
+        text: body
+      };
+    }
+
+    // Ordered list marker: 1..9 digits + '.' followed by space or tab.
+    if (first >= 48 && first <= 57) {
+      let d = pos;
+      while (d < len && d - pos < 9) {
+        const c = line.charCodeAt(d);
+        if (c < 48 || c > 57) break;
+        d++;
+      }
+      if (d < len && line.charCodeAt(d) === 46 /* . */ && d + 1 < len) {
+        const after = line.charCodeAt(d + 1);
+        if (after === 32 || after === 9) {
+          let j = d + 1;
+          let contentIndent = indent + (d - pos) + 1;
+          while (j < len) {
+            const ch = line.charCodeAt(j);
+            if (ch === 32) {
+              contentIndent += 1;
+              j += 1;
+            } else if (ch === 9) {
+              contentIndent += 4 - (contentIndent % 4);
+              j += 1;
+            } else {
+              break;
+            }
+          }
+          const start = Number(line.slice(pos, d));
+          return {
+            kind: 'ol',
+            indent,
+            contentIndent,
+            start: Number.isFinite(start) ? start : 1,
+            task: false,
+            checked: false,
+            text: line.slice(j)
+          };
+        }
+      }
+    }
+
+    return null;
+  }
+
+  function isBlockInterruptLine(lines, idx) {
+    const line = lines[idx];
+    if (parseFenceLine(line)) return true;
+    if (/^#{1,6}\s+/.test(line)) return true;
+    if (isHorizontalRule(line)) return true;
+    if (/^\s*>\s?/.test(line)) return true;
+    if (line.includes('|') && idx + 1 < lines.length && isTableSepLine(lines[idx + 1])) return true;
+    return false;
+  }
+
+  function makeListItem(marker) {
+    return {
+      task: marker.task,
+      checked: marker.checked,
+      indent: marker.indent,
+      contentIndent: marker.contentIndent,
+      parts: [{ type: 'text', lines: [marker.text] }]
+    };
+  }
+
+  function parseListBlock(lines, startIdx) {
+    const first = parseListMarker(lines[startIdx]);
+    if (!first) return null;
+
+    const rootList = {
+      kind: first.kind,
+      indent: first.indent,
+      start: first.kind === 'ol' ? first.start : 1,
+      hasTask: first.task,
+      items: [makeListItem(first)]
+    };
+    const stack = [rootList];
+    let i = startIdx + 1;
+
+    while (i < lines.length) {
+      let sawBlank = false;
+      let j = i;
+      while (j < lines.length && lines[j].trim() === '') {
+        sawBlank = true;
+        j++;
+      }
+      if (j >= lines.length) {
+        break;
+      }
+
+      const line = lines[j];
+      const marker = parseListMarker(line);
+      if (marker) {
+        if (marker.indent < rootList.indent) {
+          break;
+        }
+        if (marker.indent === rootList.indent && marker.kind !== rootList.kind) {
+          break;
+        }
+
+        i = j;
+
+        while (stack.length > 1 && stack[stack.length - 1].indent > marker.indent) {
+          stack.pop();
+        }
+
+        const top = stack[stack.length - 1];
+        if (marker.indent > top.indent) {
+          if (stack.length >= MAX_LIST_DEPTH) {
+            if (marker.task && top.kind === 'ul') top.hasTask = true;
+            top.items.push(makeListItem(marker));
+          } else {
+            const parentItem = top.items[top.items.length - 1];
+            const childList = {
+              kind: marker.kind,
+              indent: marker.indent,
+              start: marker.kind === 'ol' ? marker.start : 1,
+              hasTask: marker.task,
+              items: [makeListItem(marker)]
+            };
+            parentItem.parts.push({ type: 'list', list: childList });
+            stack.push(childList);
+          }
+        } else if (marker.indent === top.indent && marker.kind === top.kind) {
+          if (marker.task) top.hasTask = true;
+          top.items.push(makeListItem(marker));
+        } else {
+          stack.pop();
+          const parentList = stack[stack.length - 1];
+          const parentItem = parentList.items[parentList.items.length - 1];
+          const childList = {
+            kind: marker.kind,
+            indent: marker.indent,
+            start: marker.kind === 'ol' ? marker.start : 1,
+            hasTask: marker.task,
+            items: [makeListItem(marker)]
+          };
+          parentItem.parts.push({ type: 'list', list: childList });
+          stack.push(childList);
+        }
+
+        i++;
+        continue;
+      }
+
+      if (isBlockInterruptLine(lines, j)) {
+        break;
+      }
+
+      const { indent, pos } = measureIndent(line);
+      if (indent <= rootList.indent) {
+        break;
+      }
+
+      while (stack.length > 1 && stack[stack.length - 1].indent >= indent) {
+        stack.pop();
+      }
+      const targetList = stack[stack.length - 1];
+      const targetItem = targetList.items[targetList.items.length - 1];
+      const contText = line.slice(pos);
+      const lastPart = targetItem.parts[targetItem.parts.length - 1];
+      if (!sawBlank && lastPart && lastPart.type === 'text') {
+        lastPart.lines.push(contText);
+      } else {
+        targetItem.parts.push({ type: 'text', lines: [contText] });
+      }
+      i = j + 1;
+    }
+
+    return { node: rootList, nextIdx: i };
+  }
+
+  function renderListNode(listNode, opts) {
+    const itemsHTML = listNode.items.map((item) => {
+      const partHTML = item.parts.map((part, idx) => {
+        if (part.type === 'list') {
+          return renderListNode(part.list, opts);
+        }
+        const inline = renderInlineMarkdown(part.lines.join(' '), opts);
+        if (idx === 0) {
+          return inline;
+        }
+        return `<div class="md-list-cont">${inline}</div>`;
+      }).join('');
+
+      if (item.task) {
+        const checkMark = item.checked ? (ico('check', 11) || '✓') : '';
+        return `<li class="md-task-item"><span class="md-task-box${item.checked ? ' checked' : ''}" aria-hidden="true">${checkMark}</span><div class="md-task-body">${partHTML}</div></li>`;
+      }
+      return `<li>${partHTML}</li>`;
+    }).join('');
+
+    if (listNode.kind === 'ol') {
+      const startAttr = listNode.start !== 1 ? ` start="${listNode.start}"` : '';
+      return `<ol class="md-list"${startAttr}>${itemsHTML}</ol>`;
+    }
+    return `<ul class="md-list${listNode.hasTask ? ' md-task-list' : ''}">${itemsHTML}</ul>`;
+  }
+
   function renderMarkdown(src, options) {
     const opts = options || {};
     const isStreaming = Boolean(opts.isStreaming);
@@ -356,13 +697,14 @@
 
     let i = 0;
     let lastWasOpenFence = false;
+    let lastBlockKind = '';
     let safeLineIdx = 0;
     let safeOutLen = out.length;
 
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) {
-        if (isStreaming && i > 0 && i < lastNonBlankIdx) {
+        if (isStreaming && i > 0 && i < lastNonBlankIdx && lastBlockKind !== 'list') {
           safeLineIdx = i + 1;
           safeOutLen = out.length;
         }
@@ -371,17 +713,13 @@
       }
 
       // Fenced code blocks (auto-closed when streaming or truncated)
-      const fence = line.match(/^(\s*)(`{3,}|~{3,})([a-zA-Z0-9_+#.-]{0,24})\s*$/);
+      const fence = parseFenceLine(line);
       if (fence) {
-        const delim = fence[2][0];
-        const minLen = fence[2].length;
-        const lang = (fence[3] || 'text').toLowerCase();
         i++;
         const buf = [];
         let closed = false;
-        const closeRe = new RegExp(`^\\s*${delim}{${minLen},}\\s*$`);
         while (i < lines.length) {
-          if (closeRe.test(lines[i])) {
+          if (isFenceCloseLine(lines[i], fence.delimCode, fence.minLen)) {
             closed = true;
             i++;
             break;
@@ -392,8 +730,9 @@
         const rawCode = buf.join('\n');
         const isOpenStream = !closed && Boolean(opts.isStreaming);
         lastWasOpenFence = isOpenStream;
+        lastBlockKind = 'code';
         const streamTag = isOpenStream ? `<span class="md-code-stream-tag">streaming…</span>` : '';
-        out.push(`<div class="md-code" data-ctx="code"><div class="md-code-head"><span class="md-code-lang"><span>${esc(lang)}</span>${streamTag}</span><button type="button" class="md-code-copy" data-action="copy-code">${ico('copy', 13)}<span>Copy</span></button></div><pre><code>${renderCodeLines(lang, rawCode)}</code></pre></div>`);
+        out.push(`<div class="md-code" data-ctx="code"><div class="md-code-head"><span class="md-code-lang"><span>${esc(fence.lang)}</span>${streamTag}</span><button type="button" class="md-code-copy" data-action="copy-code">${ico('copy', 13)}<span>Copy</span></button></div><pre><code>${renderCodeLines(fence.lang, rawCode)}</code></pre></div>`);
         continue;
       }
 
@@ -404,13 +743,15 @@
       if (heading) {
         const level = heading[1].length;
         out.push(`<h${level} class="md-h${level}">${renderInlineMarkdown(heading[2], opts)}</h${level}>`);
+        lastBlockKind = 'heading';
         i++;
         continue;
       }
 
       // Horizontal rule
-      if (/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(line)) {
+      if (isHorizontalRule(line)) {
         out.push('<hr class="md-hr" />');
+        lastBlockKind = 'hr';
         i++;
         continue;
       }
@@ -423,6 +764,7 @@
           i++;
         }
         out.push(`<blockquote class="md-quote">${renderInlineMarkdown(qLines.join(' '), opts)}</blockquote>`);
+        lastBlockKind = 'quote';
         continue;
       }
 
@@ -438,37 +780,16 @@
         const thHTML = headers.map((h) => `<th>${renderInlineMarkdown(h, opts)}</th>`).join('');
         const trHTML = rows.map((r) => `<tr>${headers.map((_, ci) => `<td>${renderInlineMarkdown(r[ci] || '', opts)}</td>`).join('')}</tr>`).join('');
         out.push(`<div class="md-table-wrap"><table class="md-table"><thead><tr>${thHTML}</tr></thead><tbody>${trHTML}</tbody></table></div>`);
+        lastBlockKind = 'table';
         continue;
       }
 
-      // Unordered / GFM Task list
-      if (/^\s*[-*+]\s+/.test(line)) {
-        const items = [];
-        let hasTask = false;
-        while (i < lines.length && /^\s*[-*+]\s+/.test(lines[i])) {
-          const body = lines[i].replace(/^\s*[-*+]\s+/, '');
-          const tm = body.match(/^\[( |x|X)\]\s+(.*)$/);
-          if (tm) {
-            hasTask = true;
-            const checked = tm[1].toLowerCase() === 'x';
-            items.push(`<li class="md-task-item"><span class="md-task-box${checked ? ' checked' : ''}" aria-hidden="true">${checked ? (ico('check', 11) || '✓') : ''}</span><span>${renderInlineMarkdown(tm[2], opts)}</span></li>`);
-          } else {
-            items.push(`<li>${renderInlineMarkdown(body, opts)}</li>`);
-          }
-          i++;
-        }
-        out.push(`<ul class="md-list${hasTask ? ' md-task-list' : ''}">${items.join('')}</ul>`);
-        continue;
-      }
-
-      // Ordered list
-      if (/^\s*\d+\.\s+/.test(line)) {
-        const items = [];
-        while (i < lines.length && /^\s*\d+\.\s+/.test(lines[i])) {
-          items.push(`<li>${renderInlineMarkdown(lines[i].replace(/^\s*\d+\.\s+/, ''), opts)}</li>`);
-          i++;
-        }
-        out.push(`<ol class="md-list">${items.join('')}</ol>`);
+      // Indent-aware nested Ordered / Unordered / GFM Task list
+      const listBlock = parseListBlock(lines, i);
+      if (listBlock) {
+        out.push(renderListNode(listBlock.node, opts));
+        lastBlockKind = 'list';
+        i = listBlock.nextIdx;
         continue;
       }
 
@@ -477,12 +798,11 @@
       while (
         i < lines.length &&
         lines[i].trim() !== '' &&
-        !/^(\s*)(`{3,}|~{3,})/.test(lines[i]) &&
+        !parseFenceLine(lines[i]) &&
         !/^#{1,6}\s/.test(lines[i]) &&
-        !/^\s*[-*+]\s+/.test(lines[i]) &&
-        !/^\s*\d+\.\s+/.test(lines[i]) &&
+        !parseListMarker(lines[i]) &&
         !/^\s*>\s?/.test(lines[i]) &&
-        !/^\s*([-*_])\s*\1\s*\1[\s\-*_]*$/.test(lines[i]) &&
+        !isHorizontalRule(lines[i]) &&
         !(lines[i].includes('|') && i + 1 < lines.length && isTableSepLine(lines[i + 1]))
       ) {
         pLines.push(lines[i]);
@@ -494,6 +814,7 @@
       } else {
         out.push(`<p>${renderInlineMarkdown(pLines.join(' '), opts)}</p>`);
       }
+      lastBlockKind = 'para';
     }
 
     if (isStreaming && safeLineIdx > 0) {

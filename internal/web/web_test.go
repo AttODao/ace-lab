@@ -3217,10 +3217,16 @@ async function flush(ticks = 14) {
     '| L7 | *READY* | https://en.wikipedia.org/wiki/DAG_(graph) |\n',
     '\n',
     '- [x] Completed linear scanner\n',
+    '  - [ ] Nested task check\n',
     '- [ ] Verify 120-chunk fuzz oracle\n',
     '\n',
     '1. First ordered item\n',
+    '   - Nested bullet A\n',
+    '   - Nested bullet B\n',
+    '\n',
     '2. Second ordered item with ~~old~~ new text\n',
+    '   - Nested bullet C\n',
+    '3. Third ordered item\n',
     '\n',
     '> Blockquote line one\r\n',
     '> Blockquote line two\r\n',
@@ -3459,5 +3465,288 @@ async function flush(ticks = 14) {
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA performance & ReDoS regression test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPAMarkdownNestedLists(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+
+	// Verify nested-list and mobile-overflow CSS selectors in embedded app.css.
+	appCSSBytes, err := fs.ReadFile(staticFS, "app.css")
+	if err != nil {
+		t.Fatalf("read embedded app.css: %v", err)
+	}
+	cleanCSS := stripCSSComments(string(appCSSBytes))
+	for _, wantSel := range []string{
+		".md-list .md-list",
+		"ol.md-list > li::marker",
+		"ol.md-list ol.md-list",
+		".md-task-body",
+		"overflow-wrap: anywhere",
+	} {
+		if !strings.Contains(cleanCSS, wantSel) {
+			t.Fatalf("app.css missing required nested list CSS rule %q", wantSel)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	loadScripts := []string{"js/core.js", "js/icons.js", "js/markdown.js"}
+	scriptPaths := make([]string, 0, len(loadScripts))
+	for _, scriptRel := range loadScripts {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+const ctx = {
+  console, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  navigator: { clipboard: { writeText: async () => {} } },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  document: {
+    getElementById: () => null,
+    querySelectorAll: () => [],
+    addEventListener: () => {}
+  },
+  window: {
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    addEventListener: () => {}
+  }
+};
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+const AceLab = ctx.window.AceLab;
+const bt = String.fromCharCode(96);
+const fence = bt + bt + bt;
+
+function countMatches(str, re) {
+  const m = str.match(re);
+  return m ? m.length : 0;
+}
+
+// 1. Ordered list with nested bullet items: single <ol>, NOT three <ol>s starting at 1.
+const nestedOrdered = [
+  '1. Item one',
+  '   - sub a',
+  '   - sub b',
+  '2. Item two',
+  '   - sub c',
+  '3. Item three'
+].join('\n');
+const nestedOrderedHTML = AceLab.renderMarkdown(nestedOrdered);
+assert.strictEqual(countMatches(nestedOrderedHTML, /<ol\b/g), 1, 'ordered list with nested bullets must render inside exactly 1 <ol>');
+assert.strictEqual(countMatches(nestedOrderedHTML, /<\/ol>/g), 1, 'ordered list with nested bullets must close exactly 1 </ol>');
+assert.strictEqual(countMatches(nestedOrderedHTML, /<ul\b/g), 2, 'ordered list must contain 2 nested <ul> sublists');
+assert.strictEqual(
+  nestedOrderedHTML,
+  '<ol class="md-list"><li>Item one<ul class="md-list"><li>sub a</li><li>sub b</li></ul></li><li>Item two<ul class="md-list"><li>sub c</li></ul></li><li>Item three</li></ol>',
+  'exact DOM structure for ordered list with nested bullet items'
+);
+
+// 2-space indented bullets under ordered items must also nest inside the single <ol>.
+const twoSpaceNested = '1. First\n  - child a\n  - child b\n2. Second';
+assert.strictEqual(
+  AceLab.renderMarkdown(twoSpaceNested),
+  '<ol class="md-list"><li>First<ul class="md-list"><li>child a</li><li>child b</li></ul></li><li>Second</li></ol>',
+  '2-space nested bullets stay inside parent <li> of single <ol>'
+);
+
+// 2. Explicit start="3" ordered list after interrupting paragraph, heading, and fenced code block.
+const interruptedByPara = [
+  '1. First',
+  '2. Second',
+  '',
+  'Interrupting paragraph.',
+  '',
+  '3. Third',
+  '4. Fourth'
+].join('\n');
+assert.strictEqual(
+  AceLab.renderMarkdown(interruptedByPara),
+  '<ol class="md-list"><li>First</li><li>Second</li></ol><p>Interrupting paragraph.</p><ol class="md-list" start="3"><li>Third</li><li>Fourth</li></ol>',
+  'ordered list after interrupting paragraph preserves start="3"'
+);
+
+const interruptedByCode = [
+  '## Next Steps',
+  '',
+  fence + 'sh',
+  'echo ok',
+  fence,
+  '',
+  '3. Third after code',
+  '4. Fourth after code'
+].join('\n');
+const interruptedByCodeHTML = AceLab.renderMarkdown(interruptedByCode);
+assert(
+  interruptedByCodeHTML.includes('<ol class="md-list" start="3"><li>Third after code</li><li>Fourth after code</li></ol>'),
+  'ordered list after heading + code block emits start="3"'
+);
+
+// 3. Loose list with blank lines keeps single <ol> and nests sublists cleanly.
+const looseList = [
+  '1. one',
+  '',
+  '   - sub',
+  '',
+  '2. two'
+].join('\n');
+assert.strictEqual(
+  AceLab.renderMarkdown(looseList),
+  '<ol class="md-list"><li>one<ul class="md-list"><li>sub</li></ul></li><li>two</li></ol>',
+  'loose list with blank lines remains a single <ol> without resetting numbering'
+);
+
+// 4. Nested ordered list inside ordered list and inside unordered list.
+const olInOl = [
+  '1. Outer one',
+  '   1. Inner one',
+  '   2. Inner two',
+  '2. Outer two'
+].join('\n');
+assert.strictEqual(
+  AceLab.renderMarkdown(olInOl),
+  '<ol class="md-list"><li>Outer one<ol class="md-list"><li>Inner one</li><li>Inner two</li></ol></li><li>Outer two</li></ol>',
+  'nested ordered list inside ordered list'
+);
+
+const olInUl = [
+  '- Group A',
+  '  1. Step one',
+  '  2. Step two',
+  '- Group B'
+].join('\n');
+assert.strictEqual(
+  AceLab.renderMarkdown(olInUl),
+  '<ul class="md-list"><li>Group A<ol class="md-list"><li>Step one</li><li>Step two</li></ol></li><li>Group B</li></ul>',
+  'nested ordered list inside unordered list'
+);
+
+// 5. Indented continuation lines (tight and loose).
+const contTight = '1. First line\n   continued on line two\n2. Second item';
+assert.strictEqual(
+  AceLab.renderMarkdown(contTight),
+  '<ol class="md-list"><li>First line continued on line two</li><li>Second item</li></ol>',
+  'tight indented continuation line attaches to parent item'
+);
+
+const contLoose = '1. First item\n\n   extra detail paragraph\n\n2. Second item';
+assert.strictEqual(
+  AceLab.renderMarkdown(contLoose),
+  '<ol class="md-list"><li>First item<div class="md-list-cont">extra detail paragraph</div></li><li>Second item</li></ol>',
+  'loose indented continuation paragraph attaches inside parent item without splitting <ol>'
+);
+
+// 6. GFM task list items top-level, nested inside tasks, and nested inside ordered lists.
+const nestedTasks = [
+  '- [x] Parent done',
+  '  - [ ] Child todo',
+  '  - [x] Child done',
+  '- [ ] Sibling todo'
+].join('\n');
+const nestedTasksHTML = AceLab.renderMarkdown(nestedTasks);
+assert.strictEqual(countMatches(nestedTasksHTML, /<ul class="md-list md-task-list">/g), 2, 'top-level and nested task lists both carry md-task-list');
+assert.strictEqual(countMatches(nestedTasksHTML, /class="md-task-box checked"/g), 2, 'checked class on exact 2 checked tasks');
+assert.strictEqual(countMatches(nestedTasksHTML, /class="md-task-box"/g), 2, 'unchecked class on exact 2 unchecked tasks');
+assert(
+  nestedTasksHTML.includes('<div class="md-task-body">Parent done<ul class="md-list md-task-list">'),
+  'nested task list renders inside parent .md-task-body for vertical stacking'
+);
+
+const tasksInOrdered = [
+  '1. Release prep',
+  '   - [x] Run tests',
+  '   - [ ] Tag release',
+  '2. Publish notes'
+].join('\n');
+const tasksInOrderedHTML = AceLab.renderMarkdown(tasksInOrdered);
+assert.strictEqual(countMatches(tasksInOrderedHTML, /<ol class="md-list">/g), 1, 'ordered list with nested tasks renders single <ol>');
+assert(tasksInOrderedHTML.includes('<ul class="md-list md-task-list">'), 'nested task list inside ordered item keeps md-task-list');
+assert(tasksInOrderedHTML.includes('</ul></li><li>Publish notes</li></ol>'), 'item 2 remains inside the same <ol> after nested task list');
+
+// 7. Streaming markdown render of ordered list with nested bullets & loose blank lines:
+//    never flushes prefix cache mid-list and matches uncached oracle at EVERY character.
+const streamListDoc = [
+  '# Checklist',
+  '',
+  '1. Item one',
+  '   - sub a',
+  '   - sub b',
+  '',
+  '2. Item two',
+  '   - sub c',
+  '',
+  '3. Item three',
+  '',
+  'Closing summary paragraph.',
+  '',
+  '4. Follow-up after summary'
+].join('\n');
+
+let acc = '';
+for (let k = 0; k < streamListDoc.length; k++) {
+  acc += streamListDoc[k];
+  const streamed = AceLab.renderMarkdown(acc, { isStreaming: true, streamKey: 'stream-list-char' });
+  const oracle = AceLab.renderMarkdown(acc, { isStreaming: true, streamKey: 'stream-list-oracle-' + k });
+  assert.strictEqual(streamed, oracle, 'streaming cache mismatch at char index ' + k + ' (' + JSON.stringify(acc.slice(-12)) + ')');
+}
+const finalStreamed = AceLab.renderMarkdown(streamListDoc, { isStreaming: true, streamKey: 'stream-list-char' });
+assert.strictEqual(countMatches(finalStreamed, /<ol class="md-list">/g), 1, 'final streamed doc has exactly 1 start=1 <ol> for items 1..3');
+assert.strictEqual(countMatches(finalStreamed, /<ol class="md-list" start="4">/g), 1, 'final streamed doc has start="4" <ol> after interrupting paragraph');
+assert(
+  finalStreamed.includes('<ol class="md-list"><li>Item one<ul class="md-list"><li>sub a</li><li>sub b</li></ul></li><li>Item two<ul class="md-list"><li>sub c</li></ul></li><li>Item three</li></ol>'),
+  'streamed ordered list with nested bullets never splits or resets to 1.'
+);
+
+// 8. Linear-time performance & deep nesting stack-safety budget (< 100ms).
+const wideLines = [];
+for (let n = 1; n <= 500; n++) {
+  wideLines.push(n + '. Top item ' + n);
+  wideLines.push('   - Nested bullet ' + n + 'a');
+  wideLines.push('   - Nested bullet ' + n + 'b');
+}
+const deepLines = [];
+for (let d = 0; d < 120; d++) {
+  deepLines.push('  '.repeat(d) + '- Deep level ' + d);
+}
+const t0 = process.hrtime.bigint();
+const wideHTML = AceLab.renderMarkdown(wideLines.join('\n'));
+const deepHTML = AceLab.renderMarkdown(deepLines.join('\n'));
+const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+assert(elapsedMs < 100, 'nested list stress suite must finish in < 100ms, took ' + elapsedMs.toFixed(2) + 'ms');
+assert.strictEqual(countMatches(wideHTML, /<ol\b/g), 1, '500-item ordered list with 1000 nested bullets renders in 1 <ol>');
+assert(deepHTML.includes('Deep level 119'), '120-level pathological nesting renders without stack overflow');
+
+process.exit(0);
+`
+	harnessPath := filepath.Join(tmpDir, "markdown_lists_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write markdown_lists_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA markdown nested lists test failed: %v\n%s", cerr, string(out))
 	}
 }
