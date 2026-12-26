@@ -986,7 +986,7 @@ func (s *Server) peekNextPromptItem(ctx context.Context, sessionID string) (id s
 func (s *Server) markSessionErrored(sessionID, summary string) {
 	summary = procutil.TruncateUTF8Bytes(summary, 512)
 	if _, uerr := s.store.Writer().ExecContext(context.Background(),
-		`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'errored');`,
+		`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec', 'errored');`,
 		summary, s.clock.Now().Unix(), sessionID,
 	); uerr != nil {
 		s.reportErr(uerr)
@@ -1543,19 +1543,52 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
-		defer s.finishActiveDispatch(row.ID, dispatch)
 		curRow := row
 		curTurn := row.TurnCount
 		curPrompt := prompt
 		curHashes := append([]string(nil), attachmentHashes...)
+		turnCompletedNormally := false
+		wasCanceledBeforeFinish := false
+		resetRunningCanceled := func(nowUnix int64) bool {
+			res, uerr := s.store.Writer().ExecContext(context.Background(),
+				`UPDATE sessions SET attention_state = 'idle', acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
+				nowUnix, row.ID, curTurn,
+			)
+			if uerr != nil {
+				s.reportErr(uerr)
+				return false
+			}
+			affected, aerr := res.RowsAffected()
+			if aerr != nil {
+				s.reportErr(aerr)
+				return false
+			}
+			if affected > 0 {
+				if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+					SessionID:   row.ID,
+					TurnSeq:     curTurn,
+					Layer:       1,
+					Kind:        "state_delta",
+					SummaryText: "Turn canceled; prompt_queue preserved.",
+					CreatedAt:   nowUnix,
+				}); eerr != nil {
+					s.reportErr(eerr)
+				}
+				return true
+			}
+			return false
+		}
 		defer func() {
-			// B4 safety net: reset attention_state to 'idle' if exiting unexpectedly while still
-			// owning (attention_state='running', turn_count=curTurn) outside server shutdown/stop.
-			if s.bgCtx.Err() == nil && !dispatch.stoppedByCaller.Load() {
-				nowUnix := s.clock.Now().Unix()
+			// Runs after finishActiveDispatch (so isTurnActive is false) and before bgWG.Done()
+			// to close the Dekker TOCTOU window where LocalExecutor observed isTurnActive == true
+			// and transitioned waiting_exec -> running just before dispatchTurnAsync exited.
+			if s.bgCtx.Err() != nil || dispatch.stoppedByCaller.Load() {
+				return
+			}
+			if turnCompletedNormally {
 				res, uerr := s.store.Writer().ExecContext(context.Background(),
-					`UPDATE sessions SET attention_state = 'idle', acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
-					nowUnix, row.ID, curTurn,
+					`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ?;`,
+					s.clock.Now().Unix(), row.ID, curTurn,
 				)
 				if uerr != nil {
 					s.reportErr(uerr)
@@ -1566,21 +1599,47 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 					s.reportErr(aerr)
 					return
 				}
-				if affected > 0 {
-					if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
-						SessionID:   row.ID,
-						TurnSeq:     curTurn,
-						Layer:       1,
-						Kind:        "state_delta",
-						SummaryText: "Turn canceled; prompt_queue preserved.",
-						CreatedAt:   nowUnix,
-					}); eerr != nil {
-						s.reportErr(eerr)
-					}
+				if affected > 0 && !wasCanceledBeforeFinish && !s.fixtureMode && s.acp != nil && !s.IsDraining() {
+					s.tryDrainPromptQueue(s.bgCtx, row.ID, false)
+				}
+				return
+			}
+			resetRunningCanceled(s.clock.Now().Unix())
+		}()
+		defer s.finishActiveDispatch(row.ID, dispatch)
+		defer func() {
+			wasCanceledBeforeFinish = turnCtx.Err() != nil
+			// B4 safety net: reset attention_state to 'idle' if exiting unexpectedly while still
+			// owning (attention_state='running', turn_count=curTurn) outside server shutdown/stop.
+			if turnCompletedNormally {
+				return
+			}
+			if s.bgCtx.Err() == nil && !dispatch.stoppedByCaller.Load() {
+				nowUnix := s.clock.Now().Unix()
+				if resetRunningCanceled(nowUnix) {
+					return
+				}
+				wres, werr := s.store.Writer().ExecContext(context.Background(),
+					`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'waiting_exec' AND turn_count = ?;`,
+					nowUnix, row.ID, curTurn,
+				)
+				if werr != nil {
+					s.reportErr(werr)
+					return
+				}
+				wAffected, waerr := wres.RowsAffected()
+				if waerr != nil {
+					s.reportErr(waerr)
+					return
+				}
+				if wAffected == 0 {
+					// Catch a waiting_exec -> running transition that raced between the two UPDATEs.
+					resetRunningCanceled(nowUnix)
 				}
 			}
 		}()
 		for {
+			turnCompletedNormally = false
 			if turnCtx.Err() != nil {
 				return
 			}
@@ -1708,6 +1767,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}
 			}
 
+			turnCompletedNormally = true
 			if s.IsDraining() || turnCtx.Err() != nil {
 				if s.IsDraining() && s.bgCtx.Err() == nil && !dispatch.stoppedByCaller.Load() {
 					if _, uerr := s.store.Writer().ExecContext(context.Background(),

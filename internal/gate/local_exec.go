@@ -233,7 +233,7 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		jobCancel()
 		stoppedByCaller := e.unregisterJob(jobID)
 		if tj.detached.Load() {
-			canceledByStop := out.Status == ExecStatusCanceled || stoppedByCaller
+			canceledByStop := stoppedByCaller
 			e.clearSessionWaitingExecWithOutcome(req.SessionID, jobID, canceledByStop)
 		}
 		if e.hooks.OnCompleted != nil {
@@ -445,7 +445,23 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 			return
 		}
 		affected, rerr := res.RowsAffected()
-		if rerr != nil || affected > 0 {
+		if rerr != nil {
+			return
+		}
+		if affected > 0 {
+			if !isTurnActive(sessionID) {
+				idleRes, ierr := e.store.Writer().ExecContext(context.Background(),
+					`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+					e.clock.Now().Unix(), sessionID,
+				)
+				if ierr != nil {
+					return
+				}
+				idleAffected, irerr := idleRes.RowsAffected()
+				if irerr == nil && idleAffected > 0 && onCleared != nil {
+					onCleared(sessionID, jobID)
+				}
+			}
 			return
 		}
 		if _, cerr := e.store.Writer().ExecContext(context.Background(),

@@ -673,10 +673,16 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	if turnCtx.Err() != nil {
 		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 	}
-	// Transition session to errored only on non-canceled failure while still running.
+	// Transition session to errored only on non-canceled failure while still active.
+	ms.mu.Lock()
+	if ms.driver == nil {
+		ms.acpSessionID = ""
+		ms.frozenPrefixSHA256 = ""
+	}
+	ms.mu.Unlock()
 	if m.store != nil {
 		if _, uerr := m.store.Writer().ExecContext(turnCtx,
-			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
 			lastErr.Error(), m.clock.Now().Unix(), cfg.SessionID,
 		); uerr != nil {
 			return TurnResult{SessionID: req.SessionID}, errors.Join(lastErr, fmt.Errorf("acp: mark session errored: %w", uerr))
