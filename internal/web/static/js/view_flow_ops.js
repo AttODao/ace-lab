@@ -32,7 +32,43 @@
   let expectedFlowScroll = null;
   let lastBoardSize = { w: 600, h: 240 };
   let opsReflectRunning = false;
+  let settingsLoadSeq = 0;
   const pendingProposalOps = new Set();
+
+  const FEATURE_SLOT_ORDER = ['chat', 'flow_agent', 'architect'];
+  const SETTINGS_SECTIONS = [
+    { id: 'models', icon: 'cpu', labelKey: 'settings.section.models' },
+    { id: 'appearance', icon: 'palette', labelKey: 'settings.section.appearance' },
+    { id: 'behavior', icon: 'sliders', labelKey: 'settings.section.behavior' },
+    { id: 'system', icon: 'settings', labelKey: 'settings.section.system' }
+  ];
+  const THEME_SWATCHES = [
+    { id: 'everforest-dark', colors: ['#232a2e', '#2d363b', '#f0e6ce', '#92d6a4', '#b8d68d'] },
+    { id: 'everforest-light', colors: ['#fffbef', '#f2ebd9', '#232a2e', '#186b4b', '#3b6918'] },
+    { id: 'catppuccin-mocha', colors: ['#1e1e2e', '#2a2b3d', '#cdd6f4', '#94e2d5', '#d2b0f8'] },
+    { id: 'tokyo-night', colors: ['#1a1b26', '#24283b', '#dce4ff', '#73daca', '#7dcfff'] },
+    { id: 'gruvbox-dark', colors: ['#1d2021', '#282828', '#fbf1c7', '#9bc88b', '#fabd2f'] },
+    { id: 'system', colors: ['#232a2e', '#fffbef', '#92d6a4', '#186b4b', '#f0d592'] }
+  ];
+
+  function tr(key, enFallback, jaFallback, vars) {
+    const loc = typeof AceLab.resolveEffectiveLocale === 'function'
+      ? AceLab.resolveEffectiveLocale(state.settings && state.settings.ui_language)
+      : 'en';
+    const dict = AceLab.I18N && (AceLab.I18N[loc] || AceLab.I18N.en);
+    if (dict && Object.prototype.hasOwnProperty.call(dict, key) && typeof AceLab.t === 'function') {
+      return AceLab.t(key, vars);
+    }
+    const base = (loc === 'ja' && jaFallback) ? jaFallback : (enFallback || (typeof AceLab.t === 'function' ? AceLab.t(key, vars) : key));
+    if (vars && typeof vars === 'object') {
+      return String(base).replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) =>
+        (Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null)
+          ? String(vars[name])
+          : match
+      );
+    }
+    return String(base);
+  }
 
   function ico(name, size) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
@@ -1605,6 +1641,48 @@
       </div></div>`;
     }).join('');
 
+    const rawOverrides = inspector.effective_overrides;
+    const overrideEntries = [];
+    if (Array.isArray(rawOverrides)) {
+      for (const item of rawOverrides) {
+        if (!item || typeof item !== 'object') continue;
+        const slot = String(item.slot || item.role || '').trim();
+        const model = String(item.model_id || item.model || '').trim();
+        if (!slot && !model) continue;
+        overrideEntries.push({
+          slot: slot || 'slot',
+          engine: String(item.engine_id || item.engine || '').trim(),
+          model: model || '—',
+          effort: String(item.effort || '').trim()
+        });
+      }
+    } else if (rawOverrides && typeof rawOverrides === 'object') {
+      for (const slot of Object.keys(rawOverrides).sort()) {
+        const ov = rawOverrides[slot];
+        if (!ov || typeof ov !== 'object') continue;
+        const model = String(ov.model_id || ov.model || '').trim();
+        if (!model) continue;
+        overrideEntries.push({
+          slot,
+          engine: String(ov.engine_id || ov.engine || '').trim(),
+          model,
+          effort: String(ov.effort || '').trim()
+        });
+      }
+    }
+    const overrideHeadBadge = overrideEntries.length > 0
+      ? `<span class="ops-badge ops-badge-aqua">Override (${overrideEntries.length})</span>`
+      : '';
+    const overrideSummaryRow = overrideEntries.length > 0
+      ? `<div class="list-row"><div class="row-main">
+          <div class="row-title"><span>Settings Model Overrides</span><span class="ops-badge ops-badge-aqua">Override</span></div>
+          <div class="row-sub">${overrideEntries.map((ov) => {
+            const detail = [ov.engine, ov.model, ov.effort].filter(Boolean).join(' · ');
+            return `${esc(ov.slot)}: ${esc(detail)}`;
+          }).join(' | ')}</div>
+        </div></div>`
+      : '';
+
     const staleTerms = Array.isArray(kFlags.stale_terms) ? kFlags.stale_terms.join(', ') : '';
     const grandfathered = Array.isArray(kFlags.grandfathered_skills) ? kFlags.grandfathered_skills.join(', ') : '';
 
@@ -1633,8 +1711,8 @@
         <div class="ops-group">${factsHTML}</div>
       </div>
       <div>
-        <div class="sb-head"><span>ACTIVE ENGINES &amp; MODEL PROFILES (Layer A / B)</span></div>
-        <div class="ops-group">${engineRows || '<div class="sb-empty">No engines configured.</div>'}${profRows}${auditRows}</div>
+        <div class="sb-head"><span>ACTIVE ENGINES &amp; MODEL PROFILES (Layer A / B)</span>${overrideHeadBadge}</div>
+        <div class="ops-group">${overrideSummaryRow}${engineRows || '<div class="sb-empty">No engines configured.</div>'}${profRows}${auditRows}</div>
       </div>
       <div>
         <div class="sb-head"><span>KNOWLEDGE FLAGS</span></div>
@@ -1643,6 +1721,476 @@
           <div class="row-sub">stale: ${esc(staleTerms || 'none')} · grandfathered: ${esc(grandfathered || 'none')}</div>
         </div></div></div>
       </div>`;
+  }
+
+  /* ===== Borderless Operate Settings View (#view-settings) ===== */
+  function browserNotificationPermission() {
+    try {
+      const NotifCtor = (typeof Notification !== 'undefined' && Notification) ||
+        (typeof window !== 'undefined' && window && window.Notification);
+      if (typeof NotifCtor !== 'function') return 'unavailable';
+      const perm = String(NotifCtor.permission || 'default');
+      if (perm === 'granted' || perm === 'denied' || perm === 'default') return perm;
+      return 'default';
+    } catch (err) {
+      return 'unavailable';
+    }
+  }
+
+  function settingsAvailableModels() {
+    const rawList = state.settingsPayload && Array.isArray(state.settingsPayload.available_models) && state.settingsPayload.available_models.length > 0
+      ? state.settingsPayload.available_models
+      : null;
+    if (rawList && typeof AceLab.normalizeAvailableModel === 'function') {
+      const seen = new Set();
+      const out = [];
+      for (const item of rawList) {
+        const norm = AceLab.normalizeAvailableModel(item);
+        if (!norm || seen.has(norm.key)) continue;
+        seen.add(norm.key);
+        out.push(norm);
+      }
+      if (out.length > 0) return out;
+    }
+    return typeof AceLab.availableModelChoices === 'function' ? AceLab.availableModelChoices() : [];
+  }
+
+  function findSettingsModelChoice(modelId, engineId) {
+    const mId = String(modelId || '').trim();
+    const eId = String(engineId || '').trim();
+    if (!mId) return null;
+    const choices = settingsAvailableModels();
+    if (eId) {
+      const exact = choices.find((c) => c.model_id === mId && c.engine_id === eId);
+      if (exact) return exact;
+    }
+    return choices.find((c) => c.model_id === mId) || null;
+  }
+
+  async function loadSettings() {
+    const seq = ++settingsLoadSeq;
+    const data = await apiFetch('/api/v1/settings');
+    if (seq !== settingsLoadSeq) return data;
+    if (data && typeof data === 'object') {
+      state.settingsPayload = data;
+      if (Array.isArray(data.available_models) && data.available_models.length > 0) {
+        state.availableModels = data.available_models;
+      }
+      if (data.settings && typeof AceLab.applyResolvedSettings === 'function') {
+        AceLab.applyResolvedSettings(
+          data.settings,
+          Number(data.revision || 0),
+          data.default_chat_model || null,
+          { fromServer: true }
+        );
+      }
+    }
+    renderSettingsView();
+    return data;
+  }
+
+  function scrollToSettingsSection(sec) {
+    const target = el(`settings-sec-${sec}`);
+    if (target && typeof target.scrollIntoView === 'function') {
+      target.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
+  }
+
+  function renderSegmentedGroup(field, currentVal, options, ariaLabel) {
+    const buttons = options.map((opt) => {
+      const active = currentVal === opt.value;
+      return `<button type="button" class="seg-btn${active ? ' active' : ''}" role="radio" aria-checked="${active ? 'true' : 'false'}" data-action="settings-set-field" data-field="${esc(field)}" data-val="${esc(opt.value)}">${esc(opt.label)}</button>`;
+    }).join('');
+    return `<div class="seg-group" role="radiogroup" aria-label="${esc(ariaLabel)}">${buttons}</div>`;
+  }
+
+  function renderSettingsModelRow(slotName, slotObj) {
+    const titleKey = `settings.slot.${slotName}.title`;
+    const descKey = `settings.slot.${slotName}.desc`;
+    const s = state.settings || {};
+    const localOv = (s.feature_models && s.feature_models[slotName]) || null;
+
+    let base = {};
+    let eff = {};
+    let overridden = false;
+    let staleReason = '';
+
+    if (slotObj && typeof slotObj === 'object') {
+      base = slotObj.baseline || {};
+      eff = slotObj.effective || base;
+      overridden = Boolean(slotObj.overridden);
+      staleReason = String(slotObj.stale_reason || '').trim();
+    } else if (localOv && localOv.model) {
+      eff = {
+        engine_id: localOv.engine || '',
+        model_id: localOv.model || '',
+        display_name: localOv.model || '',
+        effort: localOv.effort || ''
+      };
+      overridden = true;
+    } else {
+      eff = {
+        engine_id: '',
+        model_id: '',
+        display_name: tr('settings.loading', 'Loading…', '読み込み中…'),
+        effort: ''
+      };
+    }
+
+    const choice = findSettingsModelChoice(eff.model_id, eff.engine_id);
+    const effDisplay = eff.display_name || (choice && choice.display_name) || eff.model_id || tr('settings.slot.use_config_default', 'Config default', '設定ファイルの既定値');
+    const efforts = (choice && Array.isArray(choice.efforts)) ? choice.efforts : [];
+    const effEffort = efforts.length > 0
+      ? (typeof AceLab.resolveEffortForModel === 'function' ? AceLab.resolveEffortForModel(choice, eff.effort || '') : (eff.effort || efforts[0]))
+      : '';
+    const effEffortLabel = effEffort
+      ? (typeof AceLab.formatEffortLabel === 'function' ? (AceLab.formatEffortLabel(effEffort) || effEffort) : effEffort)
+      : '';
+
+    const baseName = base.display_name || base.model_id || '—';
+    const baseEffortRaw = base.effort ? String(base.effort).trim() : '';
+    const baseEffortFmt = baseEffortRaw
+      ? (typeof AceLab.formatEffortLabel === 'function' ? (AceLab.formatEffortLabel(baseEffortRaw) || baseEffortRaw) : baseEffortRaw)
+      : '';
+    const baseSummary = baseEffortFmt ? `${baseName} · ${baseEffortFmt}` : baseName;
+    const provenanceText = overridden
+      ? `${tr('settings.slot.override_badge', 'Overridden', '上書き中')} · ${tr('settings.slot.default_prefix', 'Default: {val}', '既定: {val}', { val: baseSummary })}`
+      : tr('settings.slot.default_prefix', 'Default: {val}', '既定: {val}', { val: baseSummary });
+    const stalePillHTML = staleReason
+      ? `<span class="settings-stale-pill" title="${esc(staleReason)}">${esc(tr('settings.slot.stale_badge', 'Stale override', '無効な上書き'))}: ${esc(staleReason)}</span>`
+      : '';
+
+    const effortBtnHTML = efforts.length > 0
+      ? `<button type="button" class="status-pill-btn effort-pill-btn" data-action="settings-open-effort" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.effort_label', 'Reasoning effort', '推論強度'))}"><span>${esc(effEffortLabel)}</span>${ico('chevron-down', 12)}</button>`
+      : '';
+    const resetBtnHTML = overridden
+      ? `<button type="button" class="btn ghost sm" data-action="settings-reset-slot" data-slot="${esc(slotName)}" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
+      : '';
+
+    return `<div class="setting-row" data-slot-row="${esc(slotName)}">
+      <div class="setting-meta">
+        <div class="setting-title"><span>${esc(tr(titleKey, slotName, slotName))}</span>${stalePillHTML}</div>
+        <div class="setting-desc">${esc(tr(descKey, '', ''))}</div>
+        <div class="setting-provenance">${esc(provenanceText)}</div>
+      </div>
+      <div class="setting-ctrl">
+        <button type="button" class="settings-picker-btn" data-action="settings-open-model" data-slot="${esc(slotName)}" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('settings.slot.model_label', 'Model', 'モデル'))}">
+          <span class="settings-picker-btn-label">${esc(effDisplay)}</span>
+          ${ico('chevron-down', 12)}
+        </button>
+        ${effortBtnHTML}
+        ${resetBtnHTML}
+      </div>
+    </div>`;
+  }
+
+  function renderSettingsBehaviorSection(s) {
+    const defaultModeCtrl = renderSegmentedGroup('default_mode', s.default_mode || 'act', [
+      { value: 'ask_plan', label: tr('settings.default_mode.ask_plan', 'Ask', 'Ask') },
+      { value: 'act', label: tr('settings.default_mode.act', 'Act', 'Act') }
+    ], tr('settings.default_mode.label', 'Default session mode', '新規セッションの既定モード'));
+
+    const sendKeyCtrl = renderSegmentedGroup('send_key', s.send_key || 'enter', [
+      { value: 'enter', label: tr('settings.send_key.enter_short', 'Enter', 'Enter') },
+      { value: 'ctrl_enter', label: tr('settings.send_key.ctrl_enter_short', 'Ctrl+Enter', 'Ctrl+Enter') }
+    ], tr('settings.send_key.label', 'Send shortcut', '送信ショートカット'));
+
+    const thinkingCtrl = renderSegmentedGroup('thinking_display', s.thinking_display || 'collapse_on_reply', [
+      { value: 'collapse_on_reply', label: tr('settings.thinking_display.collapse_on_reply', 'Collapse on reply', '応答開始で折りたたむ') },
+      { value: 'always_expanded', label: tr('settings.thinking_display.always_expanded', 'Always expanded', '常に展開') },
+      { value: 'always_collapsed', label: tr('settings.thinking_display.always_collapsed', 'Always collapsed', '常に折りたたむ') }
+    ], tr('settings.thinking_display.label', 'Reasoning trace display', '思考トレースの表示'));
+
+    const notifPerm = browserNotificationPermission();
+    const notifPermTone = notifPerm === 'granted'
+      ? 'green'
+      : (notifPerm === 'denied' ? 'red' : (notifPerm === 'unavailable' ? 'yellow' : 'neutral'));
+    const notifBrowserOn = Boolean(s.notify_browser) && notifPerm === 'granted';
+
+    return `<section class="settings-section" id="settings-sec-behavior" aria-labelledby="settings-sec-behavior-heading">
+      <div class="settings-section-head">
+        <span class="settings-section-head-left">${ico('sliders', 14)}<span id="settings-sec-behavior-heading">${esc(tr('settings.section.behavior_title', 'Behavior & Notifications', 'チャットと動作'))}</span></span>
+      </div>
+      <div class="settings-group">
+        <div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.default_mode.label', 'Default execution mode', '新規セッションの既定モード'))}</div>
+            <div class="setting-desc">${esc(tr('settings.default_mode.desc', 'Initial Ask or Act mode for newly created drafts.', '新しい下書き作成時の Ask / Act モード既定値。'))}</div>
+          </div>
+          <div class="setting-ctrl">${defaultModeCtrl}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.default_unattended.label', 'Default Unattended mode', '既定で Unattended Auto を有効化'))}</div>
+            <div class="setting-desc">${esc(tr('settings.default_unattended.desc', 'Enable autonomous reversible decisions on new sessions automatically.', '新規セッション作成時に可逆な自律判断を自動で有効にします。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <button type="button" class="switch-btn${s.default_unattended ? ' is-on' : ''}" role="switch" aria-checked="${s.default_unattended ? 'true' : 'false'}" aria-label="${esc(tr('settings.default_unattended.label', 'Default Unattended mode', '既定で Unattended Auto を有効化'))}" data-action="settings-toggle-field" data-field="default_unattended"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.send_key.label', 'Send message shortcut', '送信ショートカット'))}</div>
+            <div class="setting-desc">${esc(tr('settings.send_key.desc', 'Keyboard shortcut to submit messages in the desktop composer.', 'デスクトップ入力欄でメッセージを送信するキー操作。'))}</div>
+          </div>
+          <div class="setting-ctrl">${sendKeyCtrl}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.thinking_display.label', 'Thinking trace display', '思考トレースの表示'))}</div>
+            <div class="setting-desc">${esc(tr('settings.thinking_display.desc', 'Control how model thinking blocks expand or collapse.', 'モデルの思考ブロックの開閉動作を設定します。'))}</div>
+          </div>
+          <div class="setting-ctrl">${thinkingCtrl}</div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.hide_flow_sessions.label', 'Hide flow worker sessions', 'フローワーカーセッションを非表示'))}</div>
+            <div class="setting-desc">${esc(tr('settings.hide_flow_sessions.desc', 'Keep Flow-spawned worker sessions out of the main sidebar list.', 'フローから起動されたワーカーセッションをサイドバー一覧から隠します。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <button type="button" class="switch-btn${s.hide_flow_sessions ? ' is-on' : ''}" role="switch" aria-checked="${s.hide_flow_sessions ? 'true' : 'false'}" aria-label="${esc(tr('settings.hide_flow_sessions.label', 'Hide flow worker sessions', 'フローワーカーセッションを非表示'))}" data-action="settings-toggle-field" data-field="hide_flow_sessions"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-title">
+              <span>${esc(tr('settings.notify_browser.label', 'Browser notifications', 'ブラウザ通知'))}</span>
+              <span class="ops-badge ops-badge-${notifPermTone}">${esc(tr(`settings.perm.${notifPerm}`, notifPerm, notifPerm))}</span>
+            </div>
+            <div class="setting-desc">${esc(tr('settings.notify_browser.desc', 'Show desktop notifications for handoff cards and completed turns.', 'ハンドオフやターン完了時にデスクトップ通知を表示します。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <button type="button" class="btn ghost sm" data-action="settings-test-notify">${esc(tr('settings.notify_test_short', 'Test', 'テスト'))}</button>
+            <button type="button" class="switch-btn${notifBrowserOn ? ' is-on' : ''}" role="switch" aria-checked="${notifBrowserOn ? 'true' : 'false'}" aria-label="${esc(tr('settings.notify_browser.label', 'Browser notifications', 'ブラウザ通知'))}" data-action="settings-toggle-notify-browser"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+        <div class="setting-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.notify_sound.label', 'Notification sound', '通知チャイム'))}</div>
+            <div class="setting-desc">${esc(tr('settings.notify_sound.desc', 'Play a subtle chime when attention is needed.', '要対応イベント時に控えめなチャイム音を鳴らします。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <button type="button" class="btn ghost sm" data-action="settings-test-sound">${esc(tr('settings.notify_test_short', 'Test', 'テスト'))}</button>
+            <button type="button" class="switch-btn${s.notify_sound ? ' is-on' : ''}" role="switch" aria-checked="${s.notify_sound ? 'true' : 'false'}" aria-label="${esc(tr('settings.notify_sound.label', 'Notification sound', '通知チャイム'))}" data-action="settings-toggle-field" data-field="notify_sound"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+      </div>
+    </section>`;
+  }
+
+  function renderSettingsView() {
+    const host = el('settings-host');
+    if (!host) return;
+    const s = state.settings || AceLab.DEFAULT_USER_SETTINGS || {};
+    const activeSec = state.settingsSection || 'models';
+
+    let saveCls = '';
+    let saveText = '';
+    if (state.settingsSaveState === 'saving') {
+      saveCls = 'is-saving';
+      saveText = tr('settings.status.saving', 'Saving…', '保存中…');
+    } else if (state.settingsSaveState === 'saved') {
+      saveCls = 'is-saved';
+      saveText = tr('settings.status.saved', 'Saved', '保存済み');
+    } else if (state.settingsSaveState === 'error') {
+      saveCls = 'is-error';
+      saveText = tr('settings.status.error', 'Save failed', '保存に失敗しました');
+    }
+
+    const errorBannerHTML = state.settingsSaveState === 'error'
+      ? `<div class="settings-error-banner" role="alert">
+          <span>${esc(state.settingsError || tr('settings.status.error', 'Save failed', '保存に失敗しました'))}</span>
+          <button type="button" class="btn soft-red sm" data-action="settings-retry-save">${esc(tr('settings.status.retry', 'Retry', '再試行'))}</button>
+        </div>`
+      : '';
+
+    const navHTML = SETTINGS_SECTIONS.map((sec) => {
+      const isActive = activeSec === sec.id;
+      return `<button type="button" class="settings-nav-btn${isActive ? ' active' : ''}" data-action="settings-nav" data-section="${esc(sec.id)}" aria-current="${isActive ? 'true' : 'false'}">
+        ${ico(sec.icon, 16)}
+        <span>${esc(tr(sec.labelKey, sec.id, sec.id))}</span>
+      </button>`;
+    }).join('');
+
+    const payloadSlots = state.settingsPayload && Array.isArray(state.settingsPayload.feature_slots)
+      ? state.settingsPayload.feature_slots
+      : [];
+    const slotMap = Object.create(null);
+    for (const item of payloadSlots) {
+      if (item && item.slot) slotMap[item.slot] = item;
+    }
+    const modelRowsHTML = FEATURE_SLOT_ORDER.map((slotName) =>
+      renderSettingsModelRow(slotName, slotMap[slotName] || null)
+    ).join('');
+
+    const themeSwatchesHTML = THEME_SWATCHES.map((theme) => {
+      const checked = s.theme === theme.id;
+      const dotsHTML = theme.colors.map((hex) =>
+        `<span class="theme-swatch-chip" style="background:${hex};"></span>`
+      ).join('');
+      return `<button type="button" class="theme-swatch${checked ? ' active' : ''}" role="radio" aria-checked="${checked ? 'true' : 'false'}" data-action="settings-set-theme" data-theme="${esc(theme.id)}">
+        <span class="theme-swatch-chips" aria-hidden="true">${dotsHTML}</span>
+        <span class="theme-swatch-label">${esc(tr(`settings.theme.${theme.id}`, theme.id, theme.id))}</span>
+      </button>`;
+    }).join('');
+
+    const fontScaleCtrl = renderSegmentedGroup('font_scale', s.font_scale || 'default', [
+      { value: 'compact', label: tr('settings.font_scale.compact', 'Compact', 'コンパクト') },
+      { value: 'default', label: tr('settings.font_scale.default', 'Default', '標準') },
+      { value: 'comfortable', label: tr('settings.font_scale.comfortable', 'Comfortable', 'ゆったり') }
+    ], tr('settings.font_scale.label', 'Font scale', '文字サイズ'));
+
+    const uiLangCtrl = renderSegmentedGroup('ui_language', s.ui_language || 'auto', [
+      { value: 'auto', label: tr('settings.ui_language.auto', 'Auto (Browser)', '自動 (ブラウザ設定)') },
+      { value: 'en', label: tr('settings.ui_language.en', 'English', 'English') },
+      { value: 'ja', label: tr('settings.ui_language.ja', '日本語', '日本語') }
+    ], tr('settings.ui_language.label', 'Interface language', '表示言語'));
+
+    const agentLangCtrl = renderSegmentedGroup('agent_language', s.agent_language || 'default', [
+      { value: 'default', label: tr('settings.agent_language.default', 'Default (Model / Prompt)', '既定 (モデル・プロンプト任せ)') },
+      { value: 'en', label: tr('settings.agent_language.en', 'English', '英語') },
+      { value: 'ja', label: tr('settings.agent_language.ja', 'Japanese', '日本語') }
+    ], tr('settings.agent_language.label', 'Agent response language', 'エージェントの応答言語'));
+
+    const sys = (state.settingsPayload && state.settingsPayload.system_info) || null;
+    const yesLabel = tr('settings.system.enabled', 'Enabled', '有効');
+    const noLabel = tr('settings.system.disabled', 'Disabled', '無効');
+    const attachedLabel = tr('settings.system.attached', 'Attached', '接続済み');
+    const detachedLabel = tr('settings.system.not_attached', 'Not attached', '未接続');
+
+    const sysItems = [
+      {
+        label: tr('settings.system.engines', 'Configured engines', '設定済みエンジン'),
+        value: sys && typeof sys.engines_count === 'number' ? String(sys.engines_count) : '—'
+      },
+      {
+        label: tr('settings.system.projects', 'Registered projects', '登録プロジェクト数'),
+        value: sys && typeof sys.projects_count === 'number' ? String(sys.projects_count) : '—'
+      },
+      {
+        label: tr('settings.system.quota_mode', 'Quota mode', 'クォータモード'),
+        value: sys && sys.quota_mode ? String(sys.quota_mode) : '—'
+      },
+      {
+        label: tr('settings.system.auth_enabled', 'Access token auth', 'トークン認証'),
+        value: sys && typeof sys.auth_enabled === 'boolean' ? (sys.auth_enabled ? yesLabel : noLabel) : '—'
+      },
+      {
+        label: tr('settings.system.archive_attached', 'Archive database', 'アーカイブ DB'),
+        value: sys && typeof sys.archive_attached === 'boolean' ? (sys.archive_attached ? attachedLabel : detachedLabel) : '—'
+      },
+      {
+        label: tr('settings.system.disallow_models', 'Disallowed model rules', '禁止モデルルール'),
+        value: sys && typeof sys.disallow_models_count === 'number' ? String(sys.disallow_models_count) : '—'
+      }
+    ];
+    const sysGridHTML = sysItems.map((item) => `<div class="settings-sys-item">
+      <span class="settings-sys-label">${esc(item.label)}</span>
+      <span class="settings-sys-val tabular">${esc(item.value)}</span>
+    </div>`).join('');
+
+    const resetArmed = Boolean(state.settingsResetArmedUntil && Date.now() < state.settingsResetArmedUntil);
+    const resetAnnounce = resetArmed
+      ? tr('settings.reset.armed_announce', 'Reset armed. Click Confirm reset within 3 seconds to reset all settings, or press Escape to cancel.', 'リセット確認待ちです。3秒以内に「リセットを確定」を押すと初期化されます。Escape でキャンセルできます。')
+      : '';
+
+    host.innerHTML = `<div class="settings-shell">
+      <nav class="settings-nav" aria-label="${esc(tr('settings.nav_aria', 'Settings sections', '設定セクション'))}">
+        ${navHTML}
+      </nav>
+      <div class="settings-pane">
+        <div class="settings-content">
+          <div class="settings-head">
+            <div class="settings-title">${esc(tr('settings.title', 'Settings', '設定'))}</div>
+            <span class="settings-save-status ${saveCls}" role="status" aria-live="polite">${esc(saveText)}</span>
+          </div>
+          ${errorBannerHTML}
+
+          <section class="settings-section" id="settings-sec-models" aria-labelledby="settings-sec-models-heading">
+            <div class="settings-section-head">
+              <span class="settings-section-head-left">${ico('cpu', 14)}<span id="settings-sec-models-heading">${esc(tr('settings.section.models_title', 'Models & Features', 'モデルと機能'))}</span></span>
+            </div>
+            <div class="setting-desc">${esc(tr('settings.models_scope', 'Applies to new sessions, unsent drafts, and upcoming runs. Active sessions keep their current model.', '新しいセッション、未送信の下書き、次回以降の実行に適用されます。進行中のセッションは現在のモデルを維持します。'))}</div>
+            <div class="settings-group">${modelRowsHTML}</div>
+          </section>
+
+          <section class="settings-section" id="settings-sec-appearance" aria-labelledby="settings-sec-appearance-heading">
+            <div class="settings-section-head">
+              <span class="settings-section-head-left">${ico('palette', 14)}<span id="settings-sec-appearance-heading">${esc(tr('settings.section.appearance_title', 'Appearance & Language', '外観と言語'))}</span></span>
+            </div>
+            <div class="settings-group">
+              <div class="setting-row is-stacked">
+                <div class="setting-meta">
+                  <div class="setting-title">${esc(tr('settings.theme.label', 'Color theme', 'テーマ'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.theme.desc', 'Color palette applied across the entire workspace.', 'ワークスペース全体に適用されるカラーパレット。'))}</div>
+                </div>
+                <div class="theme-grid" role="radiogroup" aria-label="${esc(tr('settings.theme.label', 'Color theme', 'テーマ'))}">${themeSwatchesHTML}</div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-meta">
+                  <div class="setting-title">${esc(tr('settings.font_scale.label', 'Font scale', '文字サイズ'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.font_scale.desc', 'Adjust interface text density.', 'UI の文字サイズと情報密度を調整します。'))}</div>
+                </div>
+                <div class="setting-ctrl">${fontScaleCtrl}</div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-meta">
+                  <div class="setting-title">${esc(tr('settings.code_wrap.label', 'Wrap long code lines', '長いコード行を折り返す'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.code_wrap.desc', 'Soft-wrap long lines in code blocks and diffs instead of horizontal scrolling.', 'コードブロックや差分で横スクロールせずに長い行を折り返します。'))}</div>
+                </div>
+                <div class="setting-ctrl">
+                  <button type="button" class="switch-btn${s.code_wrap ? ' is-on' : ''}" role="switch" aria-checked="${s.code_wrap ? 'true' : 'false'}" aria-label="${esc(tr('settings.code_wrap.label', 'Wrap long code lines', '長いコード行を折り返す'))}" data-action="settings-toggle-field" data-field="code_wrap"><span class="switch-thumb"></span></button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-meta">
+                  <div class="setting-title">${esc(tr('settings.ui_language.label', 'UI Language', '表示言語'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.ui_language.desc', 'Language used for menus, buttons, and labels.', 'メニューやボタン、ラベルの表示言語。'))}</div>
+                </div>
+                <div class="setting-ctrl">${uiLangCtrl}</div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-meta">
+                  <div class="setting-title">${esc(tr('settings.agent_language.label', 'Agent response language', 'エージェントの応答言語'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.agent_language.scope_desc', 'Applies to interactive chat prose; code, commits, and autonomous Flow workers stay unaffected.', '対話チャットの応答本文に適用されます。コード・コミット・自律フローワーカーには影響しません。'))}</div>
+                </div>
+                <div class="setting-ctrl">${agentLangCtrl}</div>
+              </div>
+            </div>
+          </section>
+
+          ${renderSettingsBehaviorSection(s)}
+
+          <section class="settings-section" id="settings-sec-system" aria-labelledby="settings-sec-system-heading">
+            <div class="settings-section-head">
+              <span class="settings-section-head-left">${ico('settings', 14)}<span id="settings-sec-system-heading">${esc(tr('settings.section.system_title', 'System & Reset', 'システムとリセット'))}</span></span>
+            </div>
+            <div class="settings-group">
+              <div class="settings-sys-grid">${sysGridHTML}</div>
+              <div class="setting-row">
+                <div class="setting-meta">
+                  <div class="setting-title">${esc(tr('settings.system.ops_title', 'Operations & Inspector', '運用・インスペクタ'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.section.system_desc', 'Inspect workspace runtime details and reset all saved preferences.', 'ランタイム情報を確認し、保存済み設定を初期化します。'))}</div>
+                </div>
+                <div class="setting-ctrl">
+                  <button type="button" class="btn ghost sm" data-action="settings-open-ops">${esc(tr('settings.system.inspect_ops', 'Inspect engines & profiles → Operations', 'エンジンとプロファイルを確認 → 運用'))}</button>
+                </div>
+              </div>
+              <div class="setting-row">
+                <div class="setting-meta">
+                  <div class="setting-title">${esc(tr('settings.reset.title', 'Reset settings', '設定のリセット'))}</div>
+                  <div class="setting-desc">${esc(tr('settings.reset.desc', 'Restore all UI preferences and model overrides to factory defaults.', 'すべてのUI設定とモデル上書きを初期値に戻します。'))}</div>
+                </div>
+                <div class="setting-ctrl">
+                  <button type="button" class="btn ${resetArmed ? 'soft-red' : 'ghost'} sm" id="settings-reset-all-btn" data-action="settings-reset-all" data-armed="${resetArmed ? '1' : '0'}">${esc(resetArmed ? tr('settings.reset.confirm', 'Confirm reset', 'リセットを確定') : tr('settings.reset.arm', 'Reset all settings', 'すべての設定をリセット'))}</button>
+                  <span class="sr-only" id="settings-reset-live" aria-live="assertive">${esc(resetAnnounce)}</span>
+                </div>
+              </div>
+            </div>
+          </section>
+        </div>
+      </div>
+    </div>`;
   }
 
   function dispatchFlowNodeOp(runID, nodeID, op) {
@@ -1688,6 +2236,14 @@
     render: renderOpsView,
     onActivate: () => {
       AceLab.loadOps().catch((err) => showToast(err.message, true));
+    }
+  });
+
+  AceLab.registerView('settings', {
+    render: renderSettingsView,
+    onActivate: () => {
+      renderSettingsView();
+      loadSettings().catch((err) => showToast(err.message, true));
     }
   });
 
@@ -1842,6 +2398,11 @@
     setupNowObserver,
     updateNowVisibilityFallback,
     renderFlowView,
-    renderOpsView
+    renderOpsView,
+    loadSettings,
+    renderSettingsView,
+    scrollToSettingsSection,
+    settingsAvailableModels,
+    findSettingsModelChoice
   });
 })();

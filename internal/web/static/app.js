@@ -3,13 +3,89 @@
 (() => {
   const AceLab = (window.AceLab = window.AceLab || {});
   const {
-    state, el, showToast, apiFetch, orderedProjects, activeSessionObj,
+    state, el, esc, showToast, apiFetch, orderedProjects, activeSessionObj,
     isSessionBusy, activeEngineID, engineSupportsSteer, isPhoneViewport
   } = AceLab;
 
-  function switchView(v) {
+  const VALID_SETTINGS_SECTIONS = new Set(['models', 'appearance', 'behavior', 'system']);
+  const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
+  const SETTINGS_ENUM_FIELDS = new Set([
+    'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display'
+  ]);
+  const SETTINGS_BOOL_FIELDS = new Set([
+    'code_wrap', 'default_unattended', 'hide_flow_sessions', 'notify_sound'
+  ]);
+  let settingsResetTimer = null;
+  let lastSettingsOp = null;
+
+  function ico(name, size) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
+  }
+
+  function parseBootViewFromHash() {
+    let rawHash = '';
+    try {
+      if (typeof window !== 'undefined' && window && window.location && typeof window.location.hash === 'string') {
+        rawHash = window.location.hash.trim();
+      }
+    } catch (err) {
+      rawHash = '';
+    }
+    const m = /^#(sessions|chat|flow|ops|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
+    if (!m) {
+      return { view: 'chat', section: null, explicit: false };
+    }
+    let view = m[1].startsWith('settings') ? 'settings' : m[1];
+    const section = m[2] || null;
+    if (view === 'sessions' && !isPhoneViewport()) {
+      view = 'chat';
+    }
+    return { view, section, explicit: true };
+  }
+
+  function syncViewHash(v, section) {
+    try {
+      if (typeof window === 'undefined' || !window || !window.history || typeof window.history.replaceState !== 'function') {
+        return;
+      }
+      let nextHash = `#${v}`;
+      if (v === 'settings' && section && VALID_SETTINGS_SECTIONS.has(section)) {
+        nextHash = `#settings/${section}`;
+      }
+      window.history.replaceState(null, '', nextHash);
+    } catch (err) {
+      // Ignore history.replaceState restrictions in headless environments.
+    }
+  }
+
+  function disarmSettingsReset() {
+    if (settingsResetTimer) {
+      clearTimeout(settingsResetTimer);
+      settingsResetTimer = null;
+    }
+    if (state.settingsResetArmedUntil > 0) {
+      state.settingsResetArmedUntil = 0;
+      if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
+        AceLab.renderSettingsView();
+      }
+    }
+  }
+
+  function dispatchSettingsPatch(partialPatch) {
+    lastSettingsOp = { kind: 'patch', patch: partialPatch };
+    if (typeof AceLab.patchSettings === 'function') {
+      return AceLab.patchSettings(partialPatch);
+    }
+    return Promise.resolve(null);
+  }
+
+  function switchView(v, opts) {
+    const options = opts && typeof opts === 'object' ? opts : {};
     if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     const prevView = state.view;
+    if (prevView === 'settings' && v !== 'settings') {
+      disarmSettingsReset();
+    }
     if (prevView === 'flow' && v !== 'flow') {
       state.flowNeedsInitialNowScroll = true;
       state.flowUserScrolledVisit = false;
@@ -23,6 +99,9 @@
         state.flowNeedsInitialNowScroll = true;
       }
     }
+    if (v === 'settings' && options.section && VALID_SETTINGS_SECTIONS.has(options.section)) {
+      state.settingsSection = options.section;
+    }
     state.view = v;
     document.querySelectorAll('.view').forEach((node) => {
       node.classList.toggle('active', node.id === `view-${v}`);
@@ -30,6 +109,9 @@
     document.querySelectorAll('.rail-btn, .bnav-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.view === v);
     });
+    if (!options.skipHash) {
+      syncViewHash(v, v === 'settings' ? (options.section || null) : null);
+    }
     if (v !== 'flow' && typeof AceLab.updateNowButtonState === 'function') {
       AceLab.updateNowButtonState();
     }
@@ -40,6 +122,11 @@
       }
       if (typeof spec.onActivate === 'function') {
         spec.onActivate();
+      }
+    }
+    if (v === 'settings' && options.section && VALID_SETTINGS_SECTIONS.has(options.section)) {
+      if (typeof AceLab.scrollToSettingsSection === 'function') {
+        AceLab.scrollToSettingsSection(options.section);
       }
     }
   }
@@ -145,6 +232,17 @@
         return;
       }
 
+      if ((evt.ctrlKey || evt.metaKey) && !evt.altKey && evt.key === ',') {
+        if (state.authRequired && state.modalKind === 'auth') return;
+        if (typeof evt.preventDefault === 'function') evt.preventDefault();
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+        if (state.modalKind && typeof AceLab.closeModal === 'function') {
+          AceLab.closeModal();
+        }
+        switchView('settings');
+        return;
+      }
+
       if (evt.key === 'Escape') {
         if (state.popover) {
           AceLab.closePopover(true);
@@ -153,6 +251,10 @@
         if (state.authRequired && state.modalKind === 'auth') return;
         if (state.modalKind) {
           AceLab.closeModal();
+          return;
+        }
+        if (state.settingsResetArmedUntil > 0) {
+          disarmSettingsReset();
           return;
         }
         if (state.selectedNodeId) {
@@ -233,6 +335,9 @@
       if (evt.target && evt.target.id === 'inline-rename-in' && state.renamingSid) {
         AceLab.commitInlineRename(evt.target);
       }
+      if (evt.target && evt.target.id === 'settings-reset-all-btn' && state.settingsResetArmedUntil > 0) {
+        disarmSettingsReset();
+      }
       AceLab.hideHandoffReplyPreview(evt);
     });
 
@@ -281,7 +386,9 @@
         return;
       }
       if (evt.target.id === 'palette-hide-flow-cb') {
-        AceLab.setHideFlowSessions(Boolean(evt.target.checked));
+        const next = Boolean(evt.target.checked);
+        AceLab.setHideFlowSessions(next);
+        dispatchSettingsPatch({ hide_flow_sessions: next });
         if (state.searchQuery.trim() !== '' || state.includeArchive) {
           AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
         } else {
@@ -366,17 +473,21 @@
     });
     wireStatic('chat-in', 'keydown', (evt) => {
       if (evt.isComposing || evt.keyCode === 229) return;
-      if (evt.key === 'Enter' && !evt.shiftKey) {
-        if (isPhoneViewport()) return;
-        evt.preventDefault();
-        const sess = activeSessionObj();
-        if (!isSessionBusy(sess)) {
-          AceLab.sendComposerMessage('send');
-        } else if (engineSupportsSteer(activeEngineID())) {
-          AceLab.sendComposerMessage('steer');
-        } else {
-          AceLab.sendComposerMessage('queue');
-        }
+      if (evt.key !== 'Enter') return;
+      if (isPhoneViewport()) return;
+      const sendKey = (state.settings && state.settings.send_key) || 'enter';
+      const shouldSend = sendKey === 'ctrl_enter'
+        ? Boolean((evt.ctrlKey || evt.metaKey) && !evt.altKey)
+        : Boolean(!evt.shiftKey && !evt.altKey);
+      if (!shouldSend) return;
+      evt.preventDefault();
+      const sess = activeSessionObj();
+      if (!isSessionBusy(sess)) {
+        AceLab.sendComposerMessage('send');
+      } else if (engineSupportsSteer(activeEngineID())) {
+        AceLab.sendComposerMessage('steer');
+      } else {
+        AceLab.sendComposerMessage('queue');
       }
     });
     wireStatic('unlock-btn', 'click', () => {
@@ -430,7 +541,357 @@
     });
   }
 
+  function findSettingsSlotView(slotName) {
+    const slots = state.settingsPayload && Array.isArray(state.settingsPayload.feature_slots)
+      ? state.settingsPayload.feature_slots
+      : [];
+    return slots.find((s) => s && s.slot === slotName) || null;
+  }
+
+  function currentSlotBinding(slotName) {
+    const slotView = findSettingsSlotView(slotName);
+    const localOv = state.settings && state.settings.feature_models && state.settings.feature_models[slotName];
+    if (localOv && localOv.model) {
+      return {
+        engine_id: localOv.engine || (slotView && slotView.effective && slotView.effective.engine_id) || '',
+        model_id: localOv.model,
+        behavior_profile_id: localOv.behavior_profile || (slotView && slotView.effective && slotView.effective.behavior_profile_id) || '',
+        effort: localOv.effort || ''
+      };
+    }
+    if (slotView && slotView.effective && slotView.effective.model_id) {
+      return {
+        engine_id: slotView.effective.engine_id || '',
+        model_id: slotView.effective.model_id || '',
+        behavior_profile_id: slotView.effective.behavior_profile_id || '',
+        effort: slotView.effective.effort || ''
+      };
+    }
+    if (slotView && slotView.baseline && slotView.baseline.model_id) {
+      return {
+        engine_id: slotView.baseline.engine_id || '',
+        model_id: slotView.baseline.model_id || '',
+        behavior_profile_id: slotView.baseline.behavior_profile_id || '',
+        effort: slotView.baseline.effort || ''
+      };
+    }
+    return { engine_id: '', model_id: '', behavior_profile_id: '', effort: '' };
+  }
+
+  function openSettingsModelPopover(slotName, anchorEl) {
+    if (!VALID_FEATURE_SLOTS.has(slotName) || typeof AceLab.openPopover !== 'function') return;
+    const slotView = findSettingsSlotView(slotName);
+    const isOverridden = Boolean(
+      (slotView && slotView.overridden) ||
+      (state.settings && state.settings.feature_models && state.settings.feature_models[slotName] && state.settings.feature_models[slotName].model)
+    );
+    const cur = currentSlotBinding(slotName);
+    const base = (slotView && slotView.baseline) || {};
+    const baseLabel = base.display_name || base.model_id || '';
+    const tr = (k) => (typeof AceLab.t === 'function' ? AceLab.t(k) : k);
+    const choices = typeof AceLab.settingsAvailableModels === 'function'
+      ? AceLab.settingsAvailableModels()
+      : (typeof AceLab.availableModelChoices === 'function' ? AceLab.availableModelChoices() : []);
+
+    const defaultRow = `<button type="button" class="menu-item" data-action="settings-reset-slot" data-slot="${esc(slotName)}">
+      <span class="menu-item-col">
+        <span><strong>${esc(tr('settings.slot.use_config_default'))}</strong></span>
+        ${baseLabel ? `<span class="menu-item-sub">${esc(baseLabel)}</span>` : ''}
+      </span>
+      ${!isOverridden ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+    </button>`;
+
+    const modelRows = choices.length
+      ? choices.map((m) => {
+        const same = isOverridden && m.model_id === cur.model_id && (!cur.engine_id || !m.engine_id || m.engine_id === cur.engine_id);
+        const primaryLabel = m.display_name || m.model_id;
+        const metaParts = [];
+        if (m.display_name && m.display_name !== m.model_id) metaParts.push(m.model_id);
+        if (m.engine_id) metaParts.push(m.engine_id);
+        const subHTML = metaParts.length ? `<span class="menu-item-sub">${esc(metaParts.join(' · '))}</span>` : '';
+        return `<button type="button" class="menu-item" data-action="settings-select-model" data-slot="${esc(slotName)}" data-model-id="${esc(m.model_id)}" data-engine-id="${esc(m.engine_id || '')}" data-profile-id="${esc(m.behavior_profile_id || '')}" data-default-effort="${esc(m.default_effort || '')}">
+          <span class="menu-item-col">
+            <span><strong>${esc(primaryLabel)}</strong></span>
+            ${subHTML}
+          </span>
+          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        </button>`;
+      }).join('')
+      : `<div class="sb-empty">${esc(tr('settings.slot.no_models'))}</div>`;
+
+    const html = `<div class="menu-section-label">${esc(tr('settings.slot.model_label'))}</div>${defaultRow}<div class="menu-sep"></div>${modelRows}`;
+    AceLab.openPopover(`settings-model-${slotName}`, html, { anchorEl, placement: 'bottom-end', width: 320 });
+  }
+
+  function openSettingsEffortPopover(slotName, anchorEl) {
+    if (!VALID_FEATURE_SLOTS.has(slotName) || typeof AceLab.openPopover !== 'function') return;
+    const cur = currentSlotBinding(slotName);
+    const choice = typeof AceLab.findSettingsModelChoice === 'function'
+      ? AceLab.findSettingsModelChoice(cur.model_id, cur.engine_id)
+      : (typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(cur.model_id, cur.engine_id) : null);
+    if (!choice || !Array.isArray(choice.efforts) || choice.efforts.length === 0) return;
+    const curEffort = typeof AceLab.resolveEffortForModel === 'function'
+      ? AceLab.resolveEffortForModel(choice, cur.effort || '')
+      : (cur.effort || '');
+    const fmt = typeof AceLab.formatEffortLabel === 'function' ? AceLab.formatEffortLabel : (e) => e;
+    const tr = (k) => (typeof AceLab.t === 'function' ? AceLab.t(k) : k);
+    const rows = choice.efforts.map((eff) => {
+      const same = eff === curEffort;
+      return `<button type="button" class="menu-item" data-action="settings-select-effort" data-slot="${esc(slotName)}" data-effort="${esc(eff)}">
+        <span class="menu-item-left"><span>${esc(fmt(eff) || eff)}</span></span>
+        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      </button>`;
+    }).join('');
+    const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label'))}</div>${rows}`;
+    AceLab.openPopover(`settings-effort-${slotName}`, html, { anchorEl, placement: 'bottom-end', width: 204 });
+  }
+
+  AceLab.registerActions({
+    'toggle-flow-sessions': () => {
+      const next = !Boolean(state.hideFlowSessions);
+      AceLab.setHideFlowSessions(next);
+      dispatchSettingsPatch({ hide_flow_sessions: next });
+      const cb = el('palette-hide-flow-cb');
+      if (cb) cb.checked = next;
+      if (state.searchQuery.trim() !== '' || state.includeArchive) {
+        AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
+      } else {
+        AceLab.renderSidebar();
+      }
+      if (state.modalKind === 'palette' && typeof AceLab.refreshPaletteSessions === 'function') {
+        AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
+      }
+    },
+    'settings-nav': (target) => {
+      const sec = String((target && target.dataset && target.dataset.section) || '').trim();
+      if (!VALID_SETTINGS_SECTIONS.has(sec)) return;
+      state.settingsSection = sec;
+      if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+      syncViewHash('settings', sec);
+      if (typeof AceLab.scrollToSettingsSection === 'function') AceLab.scrollToSettingsSection(sec);
+    },
+    'settings-set-theme': (target) => {
+      const theme = String((target && target.dataset && target.dataset.theme) || '').trim();
+      if (!theme) return;
+      dispatchSettingsPatch({ theme });
+    },
+    'settings-set-field': (target) => {
+      const field = String((target && target.dataset && target.dataset.field) || '').trim();
+      const val = String((target && target.dataset && target.dataset.val) || '').trim();
+      if (!SETTINGS_ENUM_FIELDS.has(field) || !val) return;
+      dispatchSettingsPatch({ [field]: val });
+    },
+    'settings-toggle-field': (target) => {
+      const field = String((target && target.dataset && target.dataset.field) || '').trim();
+      if (!SETTINGS_BOOL_FIELDS.has(field)) return;
+      const next = !(state.settings && state.settings[field]);
+      if (field === 'hide_flow_sessions') {
+        AceLab.setHideFlowSessions(next);
+        const cb = el('palette-hide-flow-cb');
+        if (cb) cb.checked = next;
+        if (state.searchQuery.trim() !== '' || state.includeArchive) {
+          AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
+        } else {
+          AceLab.renderSidebar();
+        }
+      }
+      dispatchSettingsPatch({ [field]: next });
+    },
+    'settings-toggle-notify-browser': () => {
+      const cur = Boolean(state.settings && state.settings.notify_browser);
+      if (cur) {
+        dispatchSettingsPatch({ notify_browser: false });
+        return;
+      }
+      let NotifCtor = null;
+      try {
+        NotifCtor = (typeof Notification !== 'undefined' && Notification) ||
+          (typeof window !== 'undefined' && window && window.Notification) ||
+          null;
+      } catch (err) {
+        NotifCtor = null;
+      }
+      if (typeof NotifCtor !== 'function') {
+        showToast('Browser notifications are unavailable in this browser.', true);
+        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+        return;
+      }
+      if (NotifCtor.permission === 'granted') {
+        dispatchSettingsPatch({ notify_browser: true });
+        return;
+      }
+      if (NotifCtor.permission === 'denied') {
+        showToast('Browser notifications are blocked in browser permissions.', true);
+        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+        return;
+      }
+      if (typeof NotifCtor.requestPermission !== 'function') {
+        showToast('Browser notifications cannot request permission here.', true);
+        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+        return;
+      }
+      let permResult;
+      try {
+        permResult = NotifCtor.requestPermission();
+      } catch (err) {
+        showToast('Failed to request browser notification permission.', true);
+        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+        return;
+      }
+      Promise.resolve(permResult).then((perm) => {
+        if (perm === 'granted') {
+          dispatchSettingsPatch({ notify_browser: true });
+        } else {
+          showToast('Browser notification permission was not granted.', true);
+          if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+        }
+      }).catch(() => {
+        showToast('Failed to request browser notification permission.', true);
+        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+      });
+    },
+    'settings-test-notify': () => {
+      let NotifCtor = null;
+      try {
+        NotifCtor = (typeof Notification !== 'undefined' && Notification) ||
+          (typeof window !== 'undefined' && window && window.Notification) ||
+          null;
+      } catch (err) {
+        NotifCtor = null;
+      }
+      if (typeof NotifCtor !== 'function' || NotifCtor.permission !== 'granted') {
+        showToast('Grant browser notification permission first.', true);
+        return;
+      }
+      const title = typeof AceLab.t === 'function' ? AceLab.t('settings.notify_test.title') : 'ace-lab notification test';
+      const body = typeof AceLab.t === 'function' ? AceLab.t('settings.notify_test.body') : 'Browser notifications are working.';
+      if (typeof AceLab.triggerBrowserNotification === 'function') {
+        AceLab.triggerBrowserNotification(title, body, { forceBrowser: true });
+      }
+      showToast('Test notification sent');
+    },
+    'settings-test-sound': () => {
+      const played = typeof AceLab.playNotificationChime === 'function' && AceLab.playNotificationChime();
+      if (!played) {
+        showToast('Audio playback unavailable in this browser.', true);
+      }
+    },
+    'settings-open-model': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      openSettingsModelPopover(slot, target);
+    },
+    'settings-open-effort': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      openSettingsEffortPopover(slot, target);
+    },
+    'settings-select-model': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      const modelId = String((target && target.dataset && target.dataset.modelId) || '').trim();
+      const engineId = String((target && target.dataset && target.dataset.engineId) || '').trim();
+      const profileId = String((target && target.dataset && target.dataset.profileId) || '').trim();
+      if (!VALID_FEATURE_SLOTS.has(slot) || !modelId) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      const choice = typeof AceLab.findSettingsModelChoice === 'function'
+        ? AceLab.findSettingsModelChoice(modelId, engineId)
+        : (typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(modelId, engineId) : null);
+      const cur = currentSlotBinding(slot);
+      const resolvedEffort = choice && typeof AceLab.resolveEffortForModel === 'function'
+        ? AceLab.resolveEffortForModel(choice, cur.effort || (target.dataset && target.dataset.defaultEffort) || '')
+        : '';
+      dispatchSettingsPatch({
+        feature_models: {
+          [slot]: {
+            engine: engineId || (choice && choice.engine_id) || '',
+            model: modelId,
+            behavior_profile: profileId || (choice && choice.behavior_profile_id) || '',
+            effort: resolvedEffort || ''
+          }
+        }
+      });
+    },
+    'settings-select-effort': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      const effort = String((target && target.dataset && target.dataset.effort) || '').trim().toLowerCase();
+      if (!VALID_FEATURE_SLOTS.has(slot) || !effort) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      const cur = currentSlotBinding(slot);
+      if (!cur.model_id) return;
+      dispatchSettingsPatch({
+        feature_models: {
+          [slot]: {
+            engine: cur.engine_id || '',
+            model: cur.model_id,
+            behavior_profile: cur.behavior_profile_id || '',
+            effort
+          }
+        }
+      });
+    },
+    'settings-reset-slot': (target) => {
+      const slot = String((target && target.dataset && target.dataset.slot) || '').trim();
+      if (!VALID_FEATURE_SLOTS.has(slot)) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      dispatchSettingsPatch({ feature_models: { [slot]: null } });
+    },
+    'settings-reset-all': (target) => {
+      const now = Date.now();
+      const isArmed = Boolean(target && target.dataset && target.dataset.armed === '1' && state.settingsResetArmedUntil > now);
+      if (!isArmed) {
+        if (settingsResetTimer) {
+          clearTimeout(settingsResetTimer);
+          settingsResetTimer = null;
+        }
+        state.settingsResetArmedUntil = now + 3000;
+        settingsResetTimer = setTimeout(() => {
+          settingsResetTimer = null;
+          disarmSettingsReset();
+        }, 3000);
+        if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
+        const btn = el('settings-reset-all-btn');
+        if (btn && typeof btn.focus === 'function') btn.focus();
+        return;
+      }
+      if (settingsResetTimer) {
+        clearTimeout(settingsResetTimer);
+        settingsResetTimer = null;
+      }
+      state.settingsResetArmedUntil = 0;
+      lastSettingsOp = { kind: 'reset' };
+      if (typeof AceLab.resetAllSettings === 'function') {
+        AceLab.resetAllSettings().then((resp) => {
+          if (resp) {
+            const doneMsg = typeof AceLab.t === 'function' ? AceLab.t('settings.reset.done') : 'All settings reset to defaults';
+            showToast(doneMsg);
+          }
+        });
+      }
+    },
+    'settings-retry-save': () => {
+      if (lastSettingsOp && lastSettingsOp.kind === 'reset' && typeof AceLab.resetAllSettings === 'function') {
+        AceLab.resetAllSettings();
+        return;
+      }
+      if (lastSettingsOp && lastSettingsOp.kind === 'patch' && lastSettingsOp.patch) {
+        dispatchSettingsPatch(lastSettingsOp.patch);
+        return;
+      }
+      if (typeof AceLab.loadSettings === 'function') {
+        AceLab.loadSettings().catch((err) => showToast(err.message, true));
+      }
+    },
+    'settings-open-ops': () => {
+      switchView('ops');
+    }
+  });
+
   async function init() {
+    if (typeof AceLab.loadUIPrefsFromStorage === 'function') {
+      AceLab.loadUIPrefsFromStorage();
+    }
+    const bootTarget = parseBootViewFromHash();
+    if (bootTarget.section) {
+      state.settingsSection = bootTarget.section;
+    }
     if (typeof AceLab.loadSessionInputsFromStorage === 'function') {
       AceLab.loadSessionInputsFromStorage();
     }
@@ -454,6 +915,9 @@
         return;
       }
       showToast(`Failed to hydrate: ${err.message}`, true);
+    }
+    if (bootTarget.explicit) {
+      switchView(bootTarget.view, { section: bootTarget.section });
     }
     AceLab.loadOps().catch(() => {});
     AceLab.connectWS();
