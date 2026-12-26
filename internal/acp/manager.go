@@ -1068,11 +1068,23 @@ func (m *WorkerManager) UpdateSessionPolicyContext(sessionID string, fn func(*po
 	return true
 }
 
-// ResetSessionForReplay detaches any live driver for sessionID, replaces its replay history,
-// and queues optional state delta text for the next fresh session/new turn.
+// ResetSessionForReplay detaches any live driver for sessionID, clears any persisted ACP
+// session reference, replaces its replay history, and queues optional state delta text
+// for the next fresh session/new turn.
 func (m *WorkerManager) ResetSessionForReplay(ctx context.Context, sessionID string, history []TurnRecord, stateDelta string) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
 	if err := m.StopSession(ctx, sessionID); err != nil && !errors.Is(err, ErrSessionNotFound) {
 		return err
+	}
+	if m.store != nil {
+		if _, uerr := m.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET acp_session_ref = NULL, frozen_prefix_sha256 = NULL WHERE id = ?;`,
+			sessionID,
+		); uerr != nil {
+			return fmt.Errorf("acp: clear persisted session ref for replay: %w", uerr)
+		}
 	}
 	ms, err := m.getSession(sessionID)
 	if err != nil {
@@ -1083,9 +1095,28 @@ func (m *WorkerManager) ResetSessionForReplay(ctx context.Context, sessionID str
 	if strings.TrimSpace(stateDelta) != "" {
 		ms.pendingDeltas = append(ms.pendingDeltas, stateDelta)
 	}
+	ms.cfg.ACPSessionRef = ""
 	ms.acpSessionID = ""
 	ms.frozenPrefixSHA256 = ""
 	ms.mu.Unlock()
+	return nil
+}
+
+// DeleteQueuedPrompt deletes a single prompt_queue entry matching (sessionID, queueID)
+// without disturbing any other queued prompts for the session.
+func (m *WorkerManager) DeleteQueuedPrompt(ctx context.Context, sessionID, queueID string) error {
+	if m == nil || m.store == nil || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(queueID) == "" {
+		return nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if _, err := m.store.Writer().ExecContext(ctx,
+		`DELETE FROM prompt_queue WHERE session_id = ? AND id = ?;`,
+		sessionID, queueID,
+	); err != nil {
+		return fmt.Errorf("acp: delete prompt_queue item %s: %w", queueID, err)
+	}
 	return nil
 }
 

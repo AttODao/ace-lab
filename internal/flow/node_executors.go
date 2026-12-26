@@ -70,8 +70,8 @@ type activeTurnChecker interface {
 	ActiveTurnSnapshot(sessionID string) (*acp.TurnTrace, bool)
 }
 
-type promptDequeuer interface {
-	DequeueNextPrompt(ctx context.Context, sessionID string) (string, bool, error)
+type promptQueueDeleter interface {
+	DeleteQueuedPrompt(ctx context.Context, sessionID, queueID string) error
 }
 
 type sessionDeleter interface {
@@ -222,13 +222,13 @@ func (r *ACPAgentNodeRunner) SteerAgentNode(ctx context.Context, sessionID, text
 	}
 	if deliv.Mode != "steer" {
 		var cleanupErr error
-		if deliv.Mode == "queue" {
-			if dq, ok := mgr.(promptDequeuer); ok {
+		if deliv.Mode == "queue" && strings.TrimSpace(deliv.QueueID) != "" {
+			if dq, ok := mgr.(promptQueueDeleter); ok {
 				cleanupCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-				_, _, dqErr := dq.DequeueNextPrompt(cleanupCtx, sessionID)
+				dqErr := dq.DeleteQueuedPrompt(cleanupCtx, sessionID, deliv.QueueID)
 				cancel()
 				if dqErr != nil {
-					cleanupErr = fmt.Errorf("flow: remove fallback prompt_queue item for %s: %w", sessionID, dqErr)
+					cleanupErr = fmt.Errorf("flow: remove fallback prompt_queue item %s for %s: %w", deliv.QueueID, sessionID, dqErr)
 				}
 			}
 		}

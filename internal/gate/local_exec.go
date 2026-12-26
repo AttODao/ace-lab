@@ -14,6 +14,11 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
+type localTrackedJob struct {
+	trackedJob
+	stoppedByCaller bool
+}
+
 // LocalExecutor runs commands under 3 isolated semaphore classes (light, heavy, device:<name>)
 // with injectable Clock auto-detach timers and synchronous PGID cleanup on cancellation.
 type LocalExecutor struct {
@@ -28,8 +33,9 @@ type LocalExecutor struct {
 	heavySem             chan struct{}
 	mu                   sync.Mutex
 	deviceSems           map[string]chan struct{}
-	jobs                 map[string]*trackedJob
+	jobs                 map[string]*localTrackedJob
 	onWaitingExecCleared func(sessionID, leaseID string)
+	isTurnActive         func(sessionID string) bool
 }
 
 // LocalOption configures LocalExecutor.
@@ -92,7 +98,7 @@ func NewLocalExecutor(cfg config.ExecutionConfig, opts ...LocalOption) *LocalExe
 		lightSem:     make(chan struct{}, cfg.LightConcurrency),
 		heavySem:     make(chan struct{}, cfg.HeavyConcurrency),
 		deviceSems:   make(map[string]chan struct{}),
-		jobs:         make(map[string]*trackedJob),
+		jobs:         make(map[string]*localTrackedJob),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -123,25 +129,31 @@ func (e *LocalExecutor) semaphoreFor(lockClass string) (chan struct{}, string) {
 	return e.lightSem, "light"
 }
 
-func (e *LocalExecutor) registerJob(tj *trackedJob) {
+func (e *LocalExecutor) registerJob(tj *localTrackedJob) {
 	e.mu.Lock()
 	e.jobs[tj.id] = tj
 	e.mu.Unlock()
 }
 
-func (e *LocalExecutor) unregisterJob(id string) {
+func (e *LocalExecutor) unregisterJob(id string) bool {
 	e.mu.Lock()
-	delete(e.jobs, id)
+	var stopped bool
+	if tj, ok := e.jobs[id]; ok {
+		stopped = tj.stoppedByCaller
+		delete(e.jobs, id)
+	}
 	e.mu.Unlock()
+	return stopped
 }
 
 // StopSession cancels every active or queued job belonging to sessionID and blocks until
 // each child PGID has terminated and its semaphore slot has been released.
 func (e *LocalExecutor) StopSession(_ context.Context, sessionID string) error {
 	e.mu.Lock()
-	var targets []*trackedJob
+	var targets []*localTrackedJob
 	for _, tj := range e.jobs {
 		if tj.sessionID == sessionID {
+			tj.stoppedByCaller = true
 			targets = append(targets, tj)
 		}
 	}
@@ -160,8 +172,9 @@ func (e *LocalExecutor) StopSession(_ context.Context, sessionID string) error {
 // all PGIDs exit or ctx expires.
 func (e *LocalExecutor) StopAll(ctx context.Context) error {
 	e.mu.Lock()
-	targets := make([]*trackedJob, 0, len(e.jobs))
+	targets := make([]*localTrackedJob, 0, len(e.jobs))
 	for _, tj := range e.jobs {
+		tj.stoppedByCaller = true
 		targets = append(targets, tj)
 	}
 	e.mu.Unlock()
@@ -198,11 +211,13 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 	req.LockClass = lockClass
 
 	jobCtx, jobCancel := context.WithCancel(context.Background())
-	tj := &trackedJob{
-		id:        jobID,
-		sessionID: req.SessionID,
-		cancel:    jobCancel,
-		done:      make(chan struct{}),
+	tj := &localTrackedJob{
+		trackedJob: trackedJob{
+			id:        jobID,
+			sessionID: req.SessionID,
+			cancel:    jobCancel,
+			done:      make(chan struct{}),
+		},
 	}
 	e.registerJob(tj)
 
@@ -216,9 +231,10 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 	finishJob := func(out ExecOutcome) {
 		stopBridge()
 		jobCancel()
-		e.unregisterJob(jobID)
+		stoppedByCaller := e.unregisterJob(jobID)
 		if tj.detached.Load() {
-			e.clearSessionWaitingExec(req.SessionID, jobID)
+			canceledByStop := out.Status == ExecStatusCanceled || stoppedByCaller
+			e.clearSessionWaitingExecWithOutcome(req.SessionID, jobID, canceledByStop)
 		}
 		if e.hooks.OnCompleted != nil {
 			e.hooks.OnCompleted(jobID, out)
@@ -377,6 +393,14 @@ func (e *LocalExecutor) SetOnWaitingExecCleared(fn func(sessionID, leaseID strin
 	e.mu.Unlock()
 }
 
+// SetIsTurnActive registers a thread-safe predicate queried outside the executor lock
+// when a detached job finishes to detect whether an originating ACP turn is still active.
+func (e *LocalExecutor) SetIsTurnActive(fn func(sessionID string) bool) {
+	e.mu.Lock()
+	e.isTurnActive = fn
+	e.mu.Unlock()
+}
+
 func (e *LocalExecutor) markSessionWaitingExec(sessionID, jobID string) {
 	if e.store == nil || sessionID == "" {
 		return
@@ -390,9 +414,49 @@ func (e *LocalExecutor) markSessionWaitingExec(sessionID, jobID string) {
 }
 
 func (e *LocalExecutor) clearSessionWaitingExec(sessionID, jobID string) {
+	e.clearSessionWaitingExecWithOutcome(sessionID, jobID, false)
+}
+
+func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID string, canceledByStop bool) {
 	if e.store == nil || sessionID == "" {
 		return
 	}
+	if canceledByStop {
+		if _, err := e.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
+			sessionID, jobID,
+		); err != nil {
+			return
+		}
+		return
+	}
+
+	e.mu.Lock()
+	isTurnActive := e.isTurnActive
+	onCleared := e.onWaitingExecCleared
+	e.mu.Unlock()
+
+	if isTurnActive != nil && isTurnActive(sessionID) {
+		res, err := e.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'running', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec';`,
+			e.clock.Now().Unix(), sessionID, jobID,
+		)
+		if err != nil {
+			return
+		}
+		affected, rerr := res.RowsAffected()
+		if rerr != nil || affected > 0 {
+			return
+		}
+		if _, cerr := e.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET execution_lease_id = NULL WHERE id = ? AND execution_lease_id = ?;`,
+			sessionID, jobID,
+		); cerr != nil {
+			return
+		}
+		return
+	}
+
 	res, err := e.store.Writer().ExecContext(context.Background(),
 		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec';`,
 		e.clock.Now().Unix(), sessionID, jobID,
@@ -405,11 +469,8 @@ func (e *LocalExecutor) clearSessionWaitingExec(sessionID, jobID string) {
 		return
 	}
 	if affected > 0 {
-		e.mu.Lock()
-		cb := e.onWaitingExecCleared
-		e.mu.Unlock()
-		if cb != nil {
-			cb(sessionID, jobID)
+		if onCleared != nil {
+			onCleared(sessionID, jobID)
 		}
 		return
 	}
