@@ -179,8 +179,8 @@ func (m *CheckpointManager) rewindBoth(
 		}
 		res.DeletedFiles = deleted
 	}
-	// RewindBoth: kill active ACP worker PGID, delete superseded refs & DB checkpoints
-	// for turn_seq >= req.TurnSeq, and replay Stage 1 history for turns 1..N-1.
+	// RewindBoth: kill active ACP worker PGID, delete superseded refs, DB checkpoints,
+	// and abandoned turn events for turn_seq >= req.TurnSeq, and replay Stage 1 history for turns 1..N-1.
 	if m.workers != nil {
 		if err := m.workers.KillWorker(ctx, req.SessionID); err != nil {
 			return RewindResult{}, fmt.Errorf("ship: kill worker during rewind both: %w", err)
@@ -198,11 +198,8 @@ func (m *CheckpointManager) rewindBoth(
 			return RewindResult{}, err
 		}
 	}
-	if _, err := m.store.Writer().ExecContext(ctx,
-		`DELETE FROM checkpoints WHERE session_id = ? AND turn_seq >= ?;`,
-		req.SessionID, req.TurnSeq,
-	); err != nil {
-		return RewindResult{}, fmt.Errorf("ship: delete abandoned checkpoints: %w", err)
+	if err := m.deleteAbandonedTurns(ctx, req.SessionID, req.TurnSeq); err != nil {
+		return RewindResult{}, err
 	}
 	if m.workers != nil {
 		upto := req.TurnSeq - 1
@@ -214,6 +211,34 @@ func (m *CheckpointManager) rewindBoth(
 		}
 	}
 	return res, nil
+}
+
+func (m *CheckpointManager) deleteAbandonedTurns(ctx context.Context, sessionID string, fromTurn int) (retErr error) {
+	tx, err := m.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("ship: begin rewind both tx: %w", err)
+	}
+	defer func() {
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			retErr = errors.Join(retErr, fmt.Errorf("ship: rollback rewind both tx: %w", rerr))
+		}
+	}()
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM checkpoints WHERE session_id = ? AND turn_seq >= ?;`,
+		sessionID, fromTurn,
+	); err != nil {
+		return fmt.Errorf("ship: delete abandoned checkpoints: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx,
+		`DELETE FROM events WHERE session_id = ? AND turn_seq >= ?;`,
+		sessionID, fromTurn,
+	); err != nil {
+		return fmt.Errorf("ship: delete abandoned events: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("ship: commit rewind both tx: %w", err)
+	}
+	return nil
 }
 
 func (m *CheckpointManager) restoreTree(ctx context.Context, worktreePath, targetTree string, agentCreated, skippedPaths []string) ([]string, error) {
