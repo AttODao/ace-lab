@@ -221,8 +221,8 @@ func (e *FlowEngine) CancelRun(ctx context.Context, runID string) error {
 	} else if n == 0 {
 		stopErrs = append(stopErrs, fmt.Errorf("%w: cannot cancel completed run %s", ErrInvalidNodeState, runID))
 	}
-	if len(stopErrs) == 0 {
-		e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s cancelled", runID))
+	if len(stopErrs) == 0 && ar == nil {
+		e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s cancelled", runID))
 	}
 	return errors.Join(stopErrs...)
 }
@@ -442,6 +442,7 @@ func (e *FlowEngine) finalizeRunAfterRetry(ctx context.Context, runID string, ca
 			return err
 		}
 	}
+	e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s %s", runID, finalStatus))
 	return nil
 }
 

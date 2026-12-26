@@ -597,6 +597,139 @@ func TestMarshalCappedTurnTraceEnforces64KiBLimit(t *testing.T) {
 	}
 }
 
+func TestMarshalCappedTurnTracePreservesSteerSteps(t *testing.T) {
+	// 1. Pass 2 (thought trimming) preserves Kind=="steer" text untouched.
+	pass2Trace := &acp.TurnTrace{
+		V:         1,
+		TurnSeq:   1,
+		UpdateSeq: 4,
+		Phase:     "done",
+		Reasoning: strings.Repeat("thinking-prose-", 600),
+		Steps: []acp.TurnStepTrace{
+			{Kind: "thinking", Text: strings.Repeat("step-think-", 400)},
+			{Kind: "steer", Text: "Use pure-Go sqlite driver only."},
+		},
+	}
+	out2, err := marshalCappedTurnTrace(pass2Trace, 2048)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace Pass 2 steer: %v", err)
+	}
+	if len(*out2) > 2048 {
+		t.Fatalf("Pass 2 steer len=%d > 2048", len(*out2))
+	}
+	var dec2 acp.TurnTrace
+	if err := json.Unmarshal([]byte(*out2), &dec2); err != nil {
+		t.Fatalf("unmarshal Pass 2 steer: %v", err)
+	}
+	foundSteer := false
+	for _, st := range dec2.Steps {
+		if st.Kind == "steer" && st.Text == "Use pure-Go sqlite driver only." {
+			foundSteer = true
+		}
+	}
+	if !foundSteer {
+		t.Fatalf("Pass 2 dropped or truncated steer step: %+v", dec2.Steps)
+	}
+
+	// 2. Pass 3 (tool pruning) keeps steer steps while dropping pruned tool steps.
+	tools3 := make([]acp.TurnToolTrace, 0, 50)
+	steps3 := []acp.TurnStepTrace{{Kind: "steer", Text: "Keep steer marker across tool prune."}}
+	for i := 0; i < 50; i++ {
+		id := fmt.Sprintf("tc-prune-%02d", i)
+		tools3 = append(tools3, acp.TurnToolTrace{
+			ID:     id,
+			Name:   "read_file",
+			Title:  fmt.Sprintf("Read file %02d", i),
+			Status: "completed",
+		})
+		steps3 = append(steps3, acp.TurnStepTrace{Kind: "tool", ID: id})
+	}
+	out3, err := marshalCappedTurnTrace(&acp.TurnTrace{
+		V:         1,
+		TurnSeq:   2,
+		UpdateSeq: 10,
+		Phase:     "done",
+		ToolCalls: tools3,
+		Steps:     steps3,
+	}, 1024)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace Pass 3 steer: %v", err)
+	}
+	if len(*out3) > 1024 {
+		t.Fatalf("Pass 3 steer len=%d > 1024", len(*out3))
+	}
+	var dec3 acp.TurnTrace
+	if err := json.Unmarshal([]byte(*out3), &dec3); err != nil {
+		t.Fatalf("unmarshal Pass 3 steer: %v", err)
+	}
+	foundSteer = false
+	for _, st := range dec3.Steps {
+		if st.Kind == "steer" && st.Text == "Keep steer marker across tool prune." {
+			foundSteer = true
+		}
+	}
+	if !foundSteer {
+		t.Fatalf("Pass 3 dropped steer step: %+v", dec3.Steps)
+	}
+
+	// 3. Final minimal fallback: hundreds of empty thinking steps force Pass 3 to exhaust ToolCalls
+	// and fall into minimal fallback, which MUST still preserve steer steps when <= maxBytes.
+	fallbackSteps := make([]acp.TurnStepTrace, 0, 120)
+	for i := 0; i < 100; i++ {
+		fallbackSteps = append(fallbackSteps, acp.TurnStepTrace{Kind: "thinking", Text: ""})
+	}
+	fallbackSteps = append(fallbackSteps,
+		acp.TurnStepTrace{Kind: "steer", Text: "First steer survives minimal fallback."},
+		acp.TurnStepTrace{Kind: "steer", Text: "Second steer survives minimal fallback."},
+	)
+	outMin, err := marshalCappedTurnTrace(&acp.TurnTrace{
+		V:         1,
+		TurnSeq:   3,
+		UpdateSeq: 20,
+		Phase:     "done",
+		ToolCalls: []acp.TurnToolTrace{{ID: "tc-only", Name: "bash", Title: "Run", Status: "completed"}},
+		Steps:     fallbackSteps,
+	}, 512)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace minimal fallback steer: %v", err)
+	}
+	if len(*outMin) > 512 {
+		t.Fatalf("minimal fallback steer len=%d > 512", len(*outMin))
+	}
+	var decMin acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outMin), &decMin); err != nil {
+		t.Fatalf("unmarshal minimal fallback steer: %v", err)
+	}
+	if len(decMin.Steps) != 2 ||
+		decMin.Steps[0].Kind != "steer" || decMin.Steps[0].Text != "First steer survives minimal fallback." ||
+		decMin.Steps[1].Kind != "steer" || decMin.Steps[1].Text != "Second steer survives minimal fallback." {
+		t.Fatalf("minimal fallback steps = %+v, want both steer markers preserved", decMin.Steps)
+	}
+
+	// 4. When even steer steps exceed maxBytes, minimal fallback drops them so cap is respected.
+	outTiny, err := marshalCappedTurnTrace(&acp.TurnTrace{
+		V:       1,
+		TurnSeq: 4,
+		Phase:   "done",
+		Steps: []acp.TurnStepTrace{
+			{Kind: "steer", Text: strings.Repeat("huge-steer-", 100)},
+		},
+	}, 200)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace oversized steer fallback: %v", err)
+	}
+	if len(*outTiny) > 200 {
+		t.Fatalf("oversized steer fallback len=%d > 200", len(*outTiny))
+	}
+	var decTiny acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outTiny), &decTiny); err != nil {
+		t.Fatalf("unmarshal oversized steer fallback: %v", err)
+	}
+	if len(decTiny.Steps) != 0 {
+		t.Fatalf("expected oversized steer steps dropped to respect cap, got %+v", decTiny.Steps)
+	}
+}
+
 func TestStopSessionIdempotentStateDelta(t *testing.T) {
 	env := newTestEnv(t, envConfig{})
 	sub := env.bus.Subscribe(32)

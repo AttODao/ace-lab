@@ -2193,4 +2193,275 @@ func TestPurgeExpiredNodesExact7DayBoundaryWorktreesAndGhostRunPrune(t *testing.
 	}
 }
 
+func TestFlowMilestoneProgressPersistenceAndDetachedFallback(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Unix(1750000000, 0).UTC())
+	base, store, bus, _, _ := setupFlowEnv(t, clock)
+
+	backend := gate.NewLocalExecutor(config.ExecutionConfig{
+		LightConcurrency:  2,
+		HeavyConcurrency:  1,
+		QueueWaitTimeoutS: 10,
+		SyncExecTimeoutS:  10,
+		ActivityTimeoutS:  10,
+	}, gate.WithLocalClock(clock), gate.WithLocalStore(store), gate.WithLocalEventBus(bus))
+	t.Cleanup(func() {
+		if serr := backend.Shutdown(context.Background()); serr != nil {
+			t.Errorf("backend.Shutdown: %v", serr)
+		}
+	})
+
+	eng, err := NewFlowEngine(store,
+		WithClock(clock),
+		WithWorktreesRoot(filepath.Join(base, "worktrees")),
+		WithBackend(backend),
+		WithEventBus(bus),
+	)
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	// 1. Valid origin_session_id persists milestone flow_progress events (created, completed, failed, cancelled)
+	// with seq > 0 while intermediate node/running updates remain ephemeral (Seq == 0).
+	originSID := "sess-origin-milestone"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                originSID,
+		Title:             "Origin Milestone Session",
+		Source:            "web",
+		TaskKind:          "general",
+		Mode:              "act",
+		WorktreePath:      base,
+		RoleID:            "implementer",
+		EngineID:          "eng-a",
+		ModelID:           "model-a",
+		BehaviorProfileID: "default-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         clock.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("InsertSession origin: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET turn_count = 3 WHERE id = ?;`, originSID); err != nil {
+		t.Fatalf("set turn_count: %v", err)
+	}
+
+	sub := bus.Subscribe(128)
+	defer sub.Close()
+	drainBus := func() []notify.Event {
+		var evs []notify.Event
+		for {
+			select {
+			case ev := <-sub.C():
+				evs = append(evs, ev)
+			default:
+				return evs
+			}
+		}
+	}
+
+	// 1a. Completed run.
+	runOK, err := eng.CreateRun(ctx, RunSpec{
+		ID:              "run-mile-ok",
+		OriginSessionID: strPtrFlow(originSID),
+		Title:           "Milestone OK",
+		Nodes: []NodeSpec{
+			{ID: "n-ok", Kind: NodeKindExec, RepoPath: base, Title: "echo ok", PromptSpec: "echo ok"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun ok: %v", err)
+	}
+	if _, err := eng.ExecuteRun(ctx, runOK.ID); err != nil {
+		t.Fatalf("ExecuteRun ok: %v", err)
+	}
+	busOK := drainBus()
+
+	// Check DB persisted events for run-mile-ok: strictly created + completed (2 rows, seq > 0, turn_seq == 3, payload == runID).
+	type dbFlowEv struct {
+		seq     int64
+		turnSeq int
+		layer   int
+		summary string
+		payload string
+	}
+	queryFlowEvents := func(sid, runID string) []dbFlowEv {
+		t.Helper()
+		rows, qerr := store.Reader().QueryContext(ctx,
+			`SELECT seq, turn_seq, layer, summary_text, COALESCE(payload_json, '') FROM events WHERE session_id = ? AND kind = 'flow_progress' AND payload_json = ? ORDER BY seq ASC;`,
+			sid, runID,
+		)
+		if qerr != nil {
+			t.Fatalf("query flow_progress events: %v", qerr)
+		}
+		var out []dbFlowEv
+		for rows.Next() {
+			var ev dbFlowEv
+			if serr := rows.Scan(&ev.seq, &ev.turnSeq, &ev.layer, &ev.summary, &ev.payload); serr != nil {
+				cerr := rows.Close()
+				t.Fatalf("scan flow_progress: %v (close: %v)", serr, cerr)
+			}
+			out = append(out, ev)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			cerr := rows.Close()
+			t.Fatalf("rows.Err: %v (close: %v)", rerr, cerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("rows.Close: %v", cerr)
+		}
+		return out
+	}
+
+	persistedOK := queryFlowEvents(originSID, runOK.ID)
+	if len(persistedOK) != 2 {
+		t.Fatalf("persisted flow_progress for run-mile-ok = %+v, want 2 (created, completed)", persistedOK)
+	}
+	if persistedOK[0].seq <= 0 || persistedOK[0].turnSeq != 3 || persistedOK[0].layer != 1 || !strings.Contains(persistedOK[0].summary, "created") {
+		t.Fatalf("unexpected created milestone row: %+v", persistedOK[0])
+	}
+	if persistedOK[1].seq <= persistedOK[0].seq || persistedOK[1].turnSeq != 3 || !strings.Contains(persistedOK[1].summary, "completed") {
+		t.Fatalf("unexpected completed milestone row: %+v", persistedOK[1])
+	}
+	// Verify intermediate flow_progress on bus had Seq == 0 while milestones had Seq > 0.
+	ephemeralCount := 0
+	persistedBusCount := 0
+	for _, ev := range busOK {
+		if ev.Kind == "flow_progress" && ev.Payload == runOK.ID {
+			if ev.Seq == 0 {
+				ephemeralCount++
+			} else {
+				persistedBusCount++
+			}
+		}
+	}
+	if persistedBusCount != 2 || ephemeralCount < 2 {
+		t.Fatalf("bus flow_progress counts for run-mile-ok: persisted=%d ephemeral=%d, want persisted=2 ephemeral>=2", persistedBusCount, ephemeralCount)
+	}
+
+	// 1b. Failed run persists created + failed milestones.
+	runFail, err := eng.CreateRun(ctx, RunSpec{
+		ID:              "run-mile-fail",
+		OriginSessionID: strPtrFlow(originSID),
+		Title:           "Milestone Fail",
+		Nodes: []NodeSpec{
+			{ID: "n-fail", Kind: NodeKindExec, RepoPath: base, Title: "fail cmd", PromptSpec: "exit 1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun fail: %v", err)
+	}
+	if _, err := eng.ExecuteRun(ctx, runFail.ID); err == nil {
+		t.Fatal("expected ExecuteRun fail to return error")
+	}
+	drainBus()
+	persistedFail := queryFlowEvents(originSID, runFail.ID)
+	if len(persistedFail) != 2 || !strings.Contains(persistedFail[0].summary, "created") || !strings.Contains(persistedFail[1].summary, "failed") {
+		t.Fatalf("persisted flow_progress for run-mile-fail = %+v, want [created, failed]", persistedFail)
+	}
+
+	// 1c. Cancelled queued run persists created + cancelled milestones.
+	runCancel, err := eng.CreateRun(ctx, RunSpec{
+		ID:              "run-mile-cancel",
+		OriginSessionID: strPtrFlow(originSID),
+		Title:           "Milestone Cancel",
+		Nodes: []NodeSpec{
+			{ID: "n-cancel", Kind: NodeKindExec, RepoPath: base, Title: "queued cmd", PromptSpec: "echo queued"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun cancel: %v", err)
+	}
+	if err := eng.CancelRun(ctx, runCancel.ID); err != nil {
+		t.Fatalf("CancelRun: %v", err)
+	}
+	drainBus()
+	persistedCancel := queryFlowEvents(originSID, runCancel.ID)
+	if len(persistedCancel) != 2 || !strings.Contains(persistedCancel[0].summary, "created") || !strings.Contains(persistedCancel[1].summary, "cancelled") {
+		t.Fatalf("persisted flow_progress for run-mile-cancel = %+v, want [created, cancelled]", persistedCancel)
+	}
+
+	// 2. Detached/CLI flow (nil OriginSessionID) and deleted-session flow fall back cleanly to ephemeral
+	// with ZERO foreign-key errors and ZERO inserted event rows.
+	runDetached, err := eng.CreateRun(ctx, RunSpec{
+		ID:    "run-mile-detached",
+		Title: "Detached CLI Flow",
+		Nodes: []NodeSpec{
+			{ID: "n-det", Kind: NodeKindExec, RepoPath: base, Title: "detached true", PromptSpec: "echo detached"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun detached: %v", err)
+	}
+	if _, err := eng.ExecuteRun(ctx, runDetached.ID); err != nil {
+		t.Fatalf("ExecuteRun detached: %v", err)
+	}
+	busDet := drainBus()
+	detEphemeral := 0
+	for _, ev := range busDet {
+		if ev.Kind == "flow_progress" && ev.Payload == runDetached.ID {
+			if ev.Seq != 0 {
+				t.Fatalf("detached flow_progress should be ephemeral (Seq=0), got %+v", ev)
+			}
+			detEphemeral++
+		}
+	}
+	if detEphemeral < 2 {
+		t.Fatalf("expected >=2 ephemeral flow_progress events for detached flow, got %d", detEphemeral)
+	}
+	var detDBCount int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM events WHERE kind = 'flow_progress' AND payload_json = ?;`, runDetached.ID,
+	).Scan(&detDBCount); err != nil {
+		t.Fatalf("count detached db events: %v", err)
+	}
+	if detDBCount != 0 {
+		t.Fatalf("detached flow persisted %d rows into events, want 0", detDBCount)
+	}
+
+	// Session deleted after CreateRun (before ExecuteRun finishes) also falls back safely without FK violation.
+	ghostSID := "sess-deleted-mid-flow"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                ghostSID,
+		Title:             "Ephemeral Origin",
+		Source:            "web",
+		TaskKind:          "general",
+		Mode:              "act",
+		WorktreePath:      base,
+		RoleID:            "implementer",
+		EngineID:          "eng-a",
+		ModelID:           "model-a",
+		BehaviorProfileID: "default-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         clock.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("InsertSession ghost: %v", err)
+	}
+	runGhost, err := eng.CreateRun(ctx, RunSpec{
+		ID:              "run-mile-ghost",
+		OriginSessionID: strPtrFlow(ghostSID),
+		Title:           "Ghost Origin Flow",
+		Nodes: []NodeSpec{
+			{ID: "n-ghost", Kind: NodeKindExec, RepoPath: base, Title: "ghost true", PromptSpec: "echo ghost"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun ghost: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM sessions WHERE id = ?;`, ghostSID); err != nil {
+		t.Fatalf("delete ghost session: %v", err)
+	}
+	drainBus()
+	if _, err := eng.ExecuteRun(ctx, runGhost.ID); err != nil {
+		t.Fatalf("ExecuteRun ghost: %v", err)
+	}
+	var ghostDBCount int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM events WHERE session_id = ?;`, ghostSID,
+	).Scan(&ghostDBCount); err != nil {
+		t.Fatalf("count ghost db events: %v", err)
+	}
+	if ghostDBCount != 0 {
+		t.Fatalf("ghost origin flow persisted %d rows, want 0", ghostDBCount)
+	}
+}
+
 func strPtrFlow(s string) *string { return &s }

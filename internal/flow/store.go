@@ -300,8 +300,60 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 	}
 	e.mu.Unlock()
 
-	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s created (%d nodes)", runID, len(spec.Nodes)))
+	e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s created (%d nodes)", runID, len(spec.Nodes)))
 	return e.GetRun(ctx, runID)
+}
+
+func (e *FlowEngine) persistFlowMilestoneEvent(ctx context.Context, runID, summary string) {
+	if e == nil {
+		return
+	}
+	if e.store == nil {
+		e.publishFlowProgress(ctx, runID, summary)
+		return
+	}
+	var originSID sql.NullString
+	if err := e.store.Reader().QueryRowContext(ctx,
+		`SELECT origin_session_id FROM flow_runs WHERE id = ?;`, runID,
+	).Scan(&originSID); err != nil || !originSID.Valid || strings.TrimSpace(originSID.String) == "" {
+		e.publishFlowProgress(ctx, runID, summary)
+		return
+	}
+	sid := strings.TrimSpace(originSID.String)
+	var turnCount int
+	if err := e.store.Reader().QueryRowContext(ctx,
+		`SELECT turn_count FROM sessions WHERE id = ?;`, sid,
+	).Scan(&turnCount); err != nil {
+		e.publishFlowProgress(ctx, runID, summary)
+		return
+	}
+	nowUnix := e.clock.Now().Unix()
+	payload := runID
+	seq, err := e.store.InsertEvent(ctx, db.EventRecord{
+		SessionID:   sid,
+		TurnSeq:     turnCount,
+		Layer:       1,
+		Kind:        "flow_progress",
+		SummaryText: summary,
+		PayloadJSON: &payload,
+		CreatedAt:   nowUnix,
+	})
+	if err != nil {
+		e.publishFlowProgress(ctx, runID, summary)
+		return
+	}
+	if e.bus != nil {
+		e.bus.Publish(notify.Event{
+			Seq:       seq,
+			SessionID: sid,
+			TurnSeq:   turnCount,
+			Layer:     1,
+			Kind:      "flow_progress",
+			Summary:   summary,
+			Payload:   runID,
+			CreatedAt: nowUnix,
+		})
+	}
 }
 
 func (e *FlowEngine) publishFlowProgress(ctx context.Context, runID, summary string) {

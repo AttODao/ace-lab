@@ -20,6 +20,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
@@ -229,23 +230,28 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 	if xerr != nil {
 		aceBin = "ace-lab"
 	}
+	loaded, lerr := knowledge.LoadSessionKnowledge(bundle.Daemon.KnowledgeDir, bf.configDir, workDir)
+	if lerr != nil {
+		return fmt.Errorf("ctl acp-run: load session knowledge: %w", lerr)
+	}
 	if err := stack.acpMgr.BindSessionWithMCP(stack.mcpSrv, acp.SessionConfig{
-		SessionID:     sid,
-		EngineID:      binding.Engine,
-		EngineSpec:    engSpec,
-		ModelID:       binding.Model,
-		Effort:        effectiveEffort,
-		RoleID:        config.RoleID(*role),
-		Profile:       prof,
-		WorktreePath:  workDir,
-		StaticPrefix:  prof.PromptOverlay.StaticPrefixAddendum,
-		ACECommand:    aceBin,
-		HookBinary:    aceBin,
-		IPCSock:       sockPath,
-		IPCToken:      tok,
-		RuntimeDir:    runDir,
-		Mode:          "act",
-		PolicyContext: pctx,
+		SessionID:      sid,
+		EngineID:       binding.Engine,
+		EngineSpec:     engSpec,
+		ModelID:        binding.Model,
+		Effort:         effectiveEffort,
+		RoleID:         config.RoleID(*role),
+		Profile:        prof,
+		WorktreePath:   workDir,
+		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
+		KnowledgeRules: loaded.PathGatedRules,
+		ACECommand:     aceBin,
+		HookBinary:     aceBin,
+		IPCSock:        sockPath,
+		IPCToken:       tok,
+		RuntimeDir:     runDir,
+		Mode:           "act",
+		PolicyContext:  pctx,
 	}); err != nil {
 		return err
 	}

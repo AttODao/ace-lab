@@ -55,6 +55,7 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	mcpOpts := []mcp.Option{
 		mcp.WithExecSubmitter(&mcpExecAdapter{backend: execRouter, store: store}),
 		mcp.WithKnowledgeOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
+		mcp.WithKnowledgeDir(bundle.Daemon.KnowledgeDir),
 	}
 	if bus != nil {
 		mcpOpts = append(mcpOpts, mcp.WithEventPublisher(&mcpEventAdapter{bus: bus}))
@@ -206,27 +207,29 @@ func (c *lazyRewindController) RunStage2Handoff(ctx context.Context, sessionID s
 }
 
 type daemonFlowAgentRunner struct {
-	inner   *flow.ACPAgentNodeRunner
-	store   *db.Store
-	bus     *notify.EventBus
-	mcpSrv  *mcp.Server
-	bundle  config.Bundle
-	ipcSock string
-	aceBin  string
+	inner     *flow.ACPAgentNodeRunner
+	store     *db.Store
+	bus       *notify.EventBus
+	mcpSrv    *mcp.Server
+	bundle    config.Bundle
+	configDir string
+	ipcSock   string
+	aceBin    string
 
 	mu     sync.Mutex
 	tokens map[string]string
 }
 
-func newDaemonFlowAgentRunner(store *db.Store, bus *notify.EventBus, mgr *acp.WorkerManager, mcpSrv *mcp.Server, bundle config.Bundle, ipcSock, aceBin string) *daemonFlowAgentRunner {
+func newDaemonFlowAgentRunner(store *db.Store, bus *notify.EventBus, mgr *acp.WorkerManager, mcpSrv *mcp.Server, bundle config.Bundle, configDir, ipcSock, aceBin string) *daemonFlowAgentRunner {
 	r := &daemonFlowAgentRunner{
-		store:   store,
-		bus:     bus,
-		mcpSrv:  mcpSrv,
-		bundle:  bundle,
-		ipcSock: ipcSock,
-		aceBin:  aceBin,
-		tokens:  make(map[string]string),
+		store:     store,
+		bus:       bus,
+		mcpSrv:    mcpSrv,
+		bundle:    bundle,
+		configDir: configDir,
+		ipcSock:   ipcSock,
+		aceBin:    aceBin,
+		tokens:    make(map[string]string),
 	}
 	r.inner = &flow.ACPAgentNodeRunner{
 		Manager: mgr,
@@ -269,23 +272,28 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 		BlockShellFileMutation:  prof.EditStrategy.BlockShellFileMutation,
 		ConsecutiveGateFailures: req.Strikes,
 	}
+	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, req.WorktreePath)
+	if lerr != nil {
+		loaded = knowledge.LoadedKnowledge{}
+	}
 	return acp.SessionConfig{
-		SessionID:     req.SessionID,
-		EngineID:      binding.Engine,
-		EngineSpec:    engSpec,
-		ModelID:       binding.Model,
-		Effort:        effort,
-		RoleID:        config.RoleImplementer,
-		Profile:       prof,
-		WorktreePath:  req.WorktreePath,
-		StaticPrefix:  prof.PromptOverlay.StaticPrefixAddendum,
-		ACECommand:    d.aceBin,
-		HookBinary:    d.aceBin,
-		IPCSock:       d.ipcSock,
-		IPCToken:      tok,
-		RuntimeDir:    d.bundle.Daemon.RuntimeDir,
-		Mode:          "act",
-		PolicyContext: pctx,
+		SessionID:      req.SessionID,
+		EngineID:       binding.Engine,
+		EngineSpec:     engSpec,
+		ModelID:        binding.Model,
+		Effort:         effort,
+		RoleID:         config.RoleImplementer,
+		Profile:        prof,
+		WorktreePath:   req.WorktreePath,
+		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
+		KnowledgeRules: loaded.PathGatedRules,
+		ACECommand:     d.aceBin,
+		HookBinary:     d.aceBin,
+		IPCSock:        d.ipcSock,
+		IPCToken:       tok,
+		RuntimeDir:     d.bundle.Daemon.RuntimeDir,
+		Mode:           "act",
+		PolicyContext:  pctx,
 	}
 }
 
@@ -372,6 +380,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 			Profile:      prof,
 			TurnSeq:      turnSeq,
 			IsFlowWorker: true,
+			Interactive:  false,
 		}); rerr != nil {
 			return flow.AgentNodeResult{}, rerr
 		}
