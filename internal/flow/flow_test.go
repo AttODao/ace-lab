@@ -2922,3 +2922,305 @@ func TestFlowSelectNodeJoinPropagationAndAllFourBranches(t *testing.T) {
 		}
 	})
 }
+
+func TestFlowSelectMultiHopWorktreeDiffAndPartialFailure(t *testing.T) {
+	ctx := context.Background()
+
+	newMultiHopHarness := func(
+		t *testing.T,
+		agentFn func(ctx context.Context, req AgentNodeRequest) (AgentNodeResult, error),
+		sel gate.Selector,
+		quotaFn func(ctx context.Context) (float64, error),
+	) (string, string, *db.Store, *recordingSink, *FlowEngine) {
+		t.Helper()
+		clock := config.NewFakeClock(time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC))
+		base, store, bus, ob, sink := setupFlowEnv(t, clock)
+		repoDir := filepath.Join(base, "repo")
+		initTestRepo(t, repoDir)
+		// Add a second commit so HEAD~1..HEAD exists and differs from uncommitted worktree edits.
+		if err := os.WriteFile(filepath.Join(repoDir, "base_commit_sentinel.txt"), []byte("base-commit-2\n"), 0o644); err != nil {
+			t.Fatalf("write base_commit_sentinel.txt: %v", err)
+		}
+		runTestGit(t, repoDir, "add", "base_commit_sentinel.txt")
+		runTestGit(t, repoDir, "commit", "-m", "second base commit")
+
+		seedProjectAndSession(t, store, "proj-mh", "sess-mh-origin", repoDir, clock.Now().Unix())
+		wtRoot := filepath.Join(base, "worktrees")
+
+		local := gate.NewLocalExecutor(config.ExecutionConfig{
+			LightConcurrency:  4,
+			HeavyConcurrency:  1,
+			QueueWaitTimeoutS: 30,
+			SyncExecTimeoutS:  30,
+			ActivityTimeoutS:  30,
+		}, gate.WithLocalClock(clock))
+		t.Cleanup(func() {
+			if serr := local.Shutdown(context.Background()); serr != nil {
+				t.Errorf("local.Shutdown: %v", serr)
+			}
+		})
+		router := &gate.ExecutionRouter{Local: local}
+
+		runner := &barrierAgentRunner{fn: agentFn}
+		opts := []EngineOption{
+			WithClock(clock),
+			WithWorktreesRoot(wtRoot),
+			WithBackend(router),
+			WithAgentRunner(runner),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithSelector(sel),
+		}
+		if quotaFn != nil {
+			opts = append(opts, WithQuotaRemainingFunc(quotaFn))
+		}
+		eng, err := NewFlowEngine(store, opts...)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		return base, repoDir, store, sink, eng
+	}
+
+	t.Run("two_stage_uncommitted_diff_and_winner_worktree", func(t *testing.T) {
+		sel := &stubSelector{
+			fn: func(_ context.Context, _ gate.SelectionRequest) (gate.SelectionResult, error) {
+				return gate.SelectionResult{
+					ChosenID:    "gateB",
+					ChosenLabel: "B",
+					LabelMap:    map[string]string{"A": "gateA", "B": "gateB"},
+					Why:         "candidate B uncommitted edits are cleaner",
+					ZeroToken:   false,
+				}, nil
+			},
+		}
+		base, repoDir, store, _, eng := newMultiHopHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				switch req.NodeID {
+				case "candA":
+					if err := os.WriteFile(filepath.Join(req.WorktreePath, "README.md"), []byte("hello\nvariant-a\n"), 0o644); err != nil {
+						return AgentNodeResult{}, err
+					}
+					if err := os.WriteFile(filepath.Join(req.WorktreePath, "alpha_uncommitted.txt"), []byte("alpha\n"), 0o600); err != nil {
+						return AgentNodeResult{}, err
+					}
+				case "candB":
+					if err := os.WriteFile(filepath.Join(req.WorktreePath, "README.md"), []byte("hello\nvariant-b\n"), 0o644); err != nil {
+						return AgentNodeResult{}, err
+					}
+					if err := os.WriteFile(filepath.Join(req.WorktreePath, "beta_uncommitted.txt"), []byte("beta\n"), 0o600); err != nil {
+						return AgentNodeResult{}, err
+					}
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "done " + req.NodeID}, nil
+			},
+			sel,
+			func(context.Context) (float64, error) { return 0.85, nil },
+		)
+
+		shipWTFile := filepath.Join(base, "ship_wt.txt")
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-mh-2stage",
+			Title: "canonical 2-stage select",
+			Nodes: []NodeSpec{
+				{ID: "candA", Kind: NodeKindAgent, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Candidate A impl", PromptSpec: "implement variant A"},
+				{ID: "candB", Kind: NodeKindAgent, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Candidate B impl", PromptSpec: "implement variant B"},
+				{ID: "gateA", Kind: NodeKindExec, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Gate A", PromptSpec: "test -f alpha_uncommitted.txt && grep -q variant-a README.md", DependsOn: []string{"candA"}},
+				{ID: "gateB", Kind: NodeKindExec, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Gate B", PromptSpec: "test -f beta_uncommitted.txt && grep -q variant-b README.md", DependsOn: []string{"candB"}},
+				{ID: "pick", Kind: NodeKindSelect, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Pick winner", PromptSpec: "pick best verified candidate", DependsOn: []string{"gateA", "gateB"}},
+				{ID: "ship", Kind: NodeKindExec, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Ship winner", PromptSpec: "test -f beta_uncommitted.txt && test ! -f alpha_uncommitted.txt && pwd > " + shipWTFile, DependsOn: []string{"pick"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-mh-2stage: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-mh-2stage")
+		if err != nil {
+			t.Fatalf("ExecuteRun run-mh-2stage: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		assertRunStatusDB(t, store, "run-mh-2stage", "completed")
+		if got := sel.callCount(); got != 1 {
+			t.Fatalf("selectorCalls = %d, want 1", got)
+		}
+
+		sel.mu.Lock()
+		req := sel.requests[0]
+		sel.mu.Unlock()
+		candByID := make(map[string]gate.SelectionCandidate, len(req.Candidates))
+		for _, c := range req.Candidates {
+			candByID[c.ID] = c
+		}
+		if len(candByID) != 2 {
+			t.Fatalf("selector candidates count = %d, want 2: %+v", len(candByID), req.Candidates)
+		}
+		diffA := candByID["gateA"].DiffSummary
+		diffB := candByID["gateB"].DiffSummary
+		if diffA == "" || diffB == "" || diffA == diffB {
+			t.Fatalf("expected distinct non-empty DiffSummary, got A=%q B=%q", diffA, diffB)
+		}
+		if !strings.Contains(diffA, "README.md") || !strings.Contains(diffA, "alpha_uncommitted.txt") ||
+			strings.Contains(diffA, "base_commit_sentinel.txt") || strings.Contains(diffA, "beta_uncommitted.txt") {
+			t.Fatalf("gateA DiffSummary did not match candA uncommitted edits: %q", diffA)
+		}
+		if !strings.Contains(diffB, "README.md") || !strings.Contains(diffB, "beta_uncommitted.txt") ||
+			strings.Contains(diffB, "base_commit_sentinel.txt") || strings.Contains(diffB, "alpha_uncommitted.txt") {
+			t.Fatalf("gateB DiffSummary did not match candB uncommitted edits: %q", diffB)
+		}
+		if !strings.Contains(candByID["gateA"].ArtifactExcerpt, "Candidate A impl") ||
+			!strings.Contains(candByID["gateA"].ArtifactExcerpt, "implement variant A") ||
+			!strings.Contains(candByID["gateA"].ArtifactExcerpt, "ace/flow-run-mh-2stage-candA") {
+			t.Fatalf("gateA ArtifactExcerpt missing upstream agent context/branch: %q", candByID["gateA"].ArtifactExcerpt)
+		}
+		if !strings.Contains(candByID["gateB"].ArtifactExcerpt, "Candidate B impl") ||
+			!strings.Contains(candByID["gateB"].ArtifactExcerpt, "implement variant B") ||
+			!strings.Contains(candByID["gateB"].ArtifactExcerpt, "ace/flow-run-mh-2stage-candB") {
+			t.Fatalf("gateB ArtifactExcerpt missing upstream agent context/branch: %q", candByID["gateB"].ArtifactExcerpt)
+		}
+
+		candA := assertNodeStatus(t, rv, "candA", "done")
+		candB := assertNodeStatus(t, rv, "candB", "done")
+		gateA := assertNodeStatus(t, rv, "gateA", "done")
+		gateB := assertNodeStatus(t, rv, "gateB", "done")
+		pick := assertNodeStatus(t, rv, "pick", "done")
+		shipNode := assertNodeStatus(t, rv, "ship", "done")
+		if candA.WorktreePath == "" || candB.WorktreePath == "" || candA.WorktreePath == candB.WorktreePath {
+			t.Fatalf("expected distinct non-empty candidate worktrees, got A=%q B=%q", candA.WorktreePath, candB.WorktreePath)
+		}
+		if gateA.WorktreePath != candA.WorktreePath || gateB.WorktreePath != candB.WorktreePath {
+			t.Fatalf("gate worktrees not persisted: gateA=%q (want %q), gateB=%q (want %q)", gateA.WorktreePath, candA.WorktreePath, gateB.WorktreePath, candB.WorktreePath)
+		}
+		if pick.WorktreePath != candB.WorktreePath {
+			t.Fatalf("pick.WorktreePath = %q, want candB.WorktreePath %q", pick.WorktreePath, candB.WorktreePath)
+		}
+		if shipNode.WorktreePath != candB.WorktreePath {
+			t.Fatalf("ship.WorktreePath = %q, want candB.WorktreePath %q", shipNode.WorktreePath, candB.WorktreePath)
+		}
+		wtBytes, rerr := os.ReadFile(shipWTFile)
+		if rerr != nil {
+			t.Fatalf("read ship_wt.txt: %v", rerr)
+		}
+		if gotWT := strings.TrimSpace(string(wtBytes)); gotWT != candB.WorktreePath {
+			t.Fatalf("ship executed in %q, want candB worktree %q (not candA %q)", gotWT, candB.WorktreePath, candA.WorktreePath)
+		}
+
+		// Clean committed worktree falls back to HEAD~1..HEAD.
+		runTestGit(t, candB.WorktreePath, "add", "README.md", "beta_uncommitted.txt")
+		runTestGit(t, candB.WorktreePath, "commit", "-m", "commit beta")
+		cleanDiff := captureCandidateDiffSummary(ctx, candB.WorktreePath)
+		if !strings.Contains(cleanDiff, "beta_uncommitted.txt") || !strings.Contains(cleanDiff, "README.md") {
+			t.Fatalf("clean committed worktree fallback diff = %q, want committed beta_uncommitted.txt and README.md", cleanDiff)
+		}
+
+		// Verify resolveBranchWorktree falls back via BFS to owning agent worktree when intermediate exec has empty WorktreePath.
+		nodesNoGateWT := map[string]NodeView{
+			"candA": {ID: "candA", Kind: NodeKindAgent, WorktreePath: candA.WorktreePath},
+			"gateA": {ID: "gateA", Kind: NodeKindExec, WorktreePath: ""},
+		}
+		if got := resolveBranchWorktree("gateA", nodesNoGateWT, []EdgeSpec{{From: "candA", To: "gateA"}}); got != candA.WorktreePath {
+			t.Fatalf("resolveBranchWorktree BFS fallback = %q, want %q", got, candA.WorktreePath)
+		}
+	})
+
+	t.Run("multi_hop_partial_failure_skips_gate_and_supersedes_branch", func(t *testing.T) {
+		sel := &stubSelector{}
+		base, repoDir, store, sink, eng := newMultiHopHarness(t,
+			func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				if req.NodeID == "candA" {
+					return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: "candA probe failed"},
+						errors.New("candA probe failed")
+				}
+				if req.NodeID == "candB" {
+					if err := os.WriteFile(filepath.Join(req.WorktreePath, "winner_b.txt"), []byte("from-candB\n"), 0o600); err != nil {
+						return AgentNodeResult{}, err
+					}
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "ok " + req.NodeID}, nil
+			},
+			sel,
+			func(context.Context) (float64, error) { return 0.10, nil },
+		)
+
+		gateAMarker := filepath.Join(base, "gateA.ran")
+		shipWTFile := filepath.Join(base, "ship_partial_wt.txt")
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-mh-partial",
+			Title: "multi-hop partial failure",
+			Nodes: []NodeSpec{
+				{ID: "prep", Kind: NodeKindAgent, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Shared prep"},
+				{ID: "candA", Kind: NodeKindAgent, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Candidate A", DependsOn: []string{"prep"}},
+				{ID: "candB", Kind: NodeKindAgent, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Candidate B", DependsOn: []string{"prep"}},
+				{ID: "gateA", Kind: NodeKindExec, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Gate A", PromptSpec: "touch " + gateAMarker, DependsOn: []string{"candA"}},
+				{ID: "gateB", Kind: NodeKindExec, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Gate B", PromptSpec: "test -f winner_b.txt", DependsOn: []string{"candB"}},
+				{ID: "pick", Kind: NodeKindSelect, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Pick winner", DependsOn: []string{"gateA", "gateB"}},
+				{ID: "ship", Kind: NodeKindExec, ProjectID: "proj-mh", RepoPath: repoDir, Title: "Ship winner", PromptSpec: "test -f winner_b.txt && pwd > " + shipWTFile, DependsOn: []string{"pick"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-mh-partial: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-mh-partial")
+		if err != nil {
+			t.Fatalf("ExecuteRun run-mh-partial: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		assertRunStatusDB(t, store, "run-mh-partial", "completed")
+		if got := sel.callCount(); got != 0 {
+			t.Fatalf("selectorCalls = %d, want 0", got)
+		}
+		if _, serr := os.Stat(gateAMarker); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("expected gateA not to execute after candA failed, stat err = %v", serr)
+		}
+
+		prep := assertNodeStatus(t, rv, "prep", "done")
+		if prep.ResolutionState != ResolutionUnresolved {
+			t.Fatalf("shared ancestor prep ResolutionState = %q, want %q (must not be superseded)", prep.ResolutionState, ResolutionUnresolved)
+		}
+		candA := assertNodeStatus(t, rv, "candA", "failed")
+		if candA.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("candA ResolutionState = %q, want %q", candA.ResolutionState, ResolutionSuperseded)
+		}
+		assertNodeResolutionDB(t, store, "candA", ResolutionSuperseded)
+		assertOutboxResolved(t, store, "flow_node:candA", true)
+		if got := sink.count("flow_node:candA"); got != 1 {
+			t.Fatalf("sink.count(flow_node:candA) = %d, want 1", got)
+		}
+
+		gateA := assertNodeStatus(t, rv, "gateA", "skipped")
+		if gateA.ErrorSummary != "upstream probe failed" {
+			t.Fatalf("gateA.ErrorSummary = %q, want %q", gateA.ErrorSummary, "upstream probe failed")
+		}
+		if gateA.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("gateA ResolutionState = %q, want %q", gateA.ResolutionState, ResolutionSuperseded)
+		}
+		assertNodeResolutionDB(t, store, "gateA", ResolutionSuperseded)
+
+		candB := assertNodeStatus(t, rv, "candB", "done")
+		gateB := assertNodeStatus(t, rv, "gateB", "done")
+		if gateB.WorktreePath != candB.WorktreePath {
+			t.Fatalf("gateB.WorktreePath = %q, want %q", gateB.WorktreePath, candB.WorktreePath)
+		}
+		pick := assertNodeStatus(t, rv, "pick", "done")
+		if pick.WorktreePath != candB.WorktreePath {
+			t.Fatalf("pick.WorktreePath = %q, want %q", pick.WorktreePath, candB.WorktreePath)
+		}
+		selRes := readSelectionResultDB(t, store, "run-mh-partial", "pick")
+		if !selRes.ZeroToken || selRes.ChosenID != "gateB" {
+			t.Fatalf("unexpected 0-token SelectionResult: %+v", selRes)
+		}
+		shipNode := assertNodeStatus(t, rv, "ship", "done")
+		if shipNode.WorktreePath != candB.WorktreePath {
+			t.Fatalf("ship.WorktreePath = %q, want %q", shipNode.WorktreePath, candB.WorktreePath)
+		}
+		wtBytes, rerr := os.ReadFile(shipWTFile)
+		if rerr != nil {
+			t.Fatalf("read ship_partial_wt.txt: %v", rerr)
+		}
+		if gotWT := strings.TrimSpace(string(wtBytes)); gotWT != candB.WorktreePath {
+			t.Fatalf("ship executed in %q, want candB worktree %q", gotWT, candB.WorktreePath)
+		}
+	})
+}
