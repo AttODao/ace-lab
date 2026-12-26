@@ -1341,3 +1341,428 @@ func TestModelCatalogValidationNormalizationAndLookup(t *testing.T) {
 		}
 	})
 }
+
+func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
+	t.Helper()
+	if got.Theme != want.Theme ||
+		got.UILanguage != want.UILanguage ||
+		got.AgentLanguage != want.AgentLanguage ||
+		got.DefaultMode != want.DefaultMode ||
+		got.DefaultUnattended != want.DefaultUnattended ||
+		got.SendKey != want.SendKey ||
+		got.ThinkingDisplay != want.ThinkingDisplay ||
+		got.FontScale != want.FontScale ||
+		got.CodeWrap != want.CodeWrap ||
+		got.HideFlowSessions != want.HideFlowSessions ||
+		got.NotifyBrowser != want.NotifyBrowser ||
+		got.NotifySound != want.NotifySound {
+		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
+	}
+	if got.FeatureModels == nil {
+		t.Fatal("FeatureModels is nil, want non-nil map")
+	}
+	if len(got.FeatureModels) != len(want.FeatureModels) {
+		t.Fatalf("FeatureModels len = %d (%+v), want %d (%+v)", len(got.FeatureModels), got.FeatureModels, len(want.FeatureModels), want.FeatureModels)
+	}
+	for k, wv := range want.FeatureModels {
+		gv, ok := got.FeatureModels[k]
+		if !ok || gv != wv {
+			t.Fatalf("FeatureModels[%q] = (%+v, %v), want (%+v, true)", k, gv, ok, wv)
+		}
+	}
+}
+
+func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
+	t.Run("DefaultUserSettings exact defaults", func(t *testing.T) {
+		got := DefaultUserSettings()
+		want := UserSettings{
+			Theme:             "everforest-dark",
+			UILanguage:        "auto",
+			AgentLanguage:     "default",
+			DefaultMode:       "act",
+			DefaultUnattended: false,
+			SendKey:           "enter",
+			ThinkingDisplay:   "collapse_on_reply",
+			FontScale:         "default",
+			CodeWrap:          false,
+			HideFlowSessions:  true,
+			NotifyBrowser:     false,
+			NotifySound:       false,
+			FeatureModels:     map[string]FeatureModelOverride{},
+		}
+		assertUserSettingsEqual(t, got, want)
+		if !got.HideFlowSessions {
+			t.Fatal("DefaultUserSettings().HideFlowSessions = false, want true")
+		}
+		if !slices.Equal(AllFeatureSlots, []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect}) {
+			t.Fatalf("AllFeatureSlots = %v, want [chat flow_agent architect]", AllFeatureSlots)
+		}
+	})
+
+	t.Run("validators valid and invalid inputs", func(t *testing.T) {
+		boolCases := []struct {
+			name    string
+			fn      func(string) bool
+			valid   []string
+			invalid []string
+		}{
+			{"IsValidTheme", IsValidTheme, []string{"everforest-dark", "everforest-light", "catppuccin-mocha", "tokyo-night", "gruvbox-dark", "system"}, []string{"", "dark", "everforest", "EVERFOREST-DARK", " everforest-dark "}},
+			{"IsValidUILanguage", IsValidUILanguage, []string{"auto", "en", "ja"}, []string{"", "default", "fr", "EN", "ja-JP"}},
+			{"IsValidAgentLanguage", IsValidAgentLanguage, []string{"default", "en", "ja"}, []string{"", "auto", "de", "JA", "en-US"}},
+			{"IsValidDefaultMode", IsValidDefaultMode, []string{"act", "ask_plan"}, []string{"", "plan", "ask", "ACT", "act "}},
+			{"IsValidSendKey", IsValidSendKey, []string{"enter", "ctrl_enter"}, []string{"", "cmd_enter", "shift_enter", "Enter"}},
+			{"IsValidThinkingDisplay", IsValidThinkingDisplay, []string{"collapse_on_reply", "always_expanded", "always_collapsed"}, []string{"", "hidden", "expanded", "collapse"}},
+			{"IsValidFontScale", IsValidFontScale, []string{"compact", "default", "comfortable"}, []string{"", "small", "large", "DEFAULT"}},
+			{"IsValidFeatureSlot", IsValidFeatureSlot, []string{FeatureSlotChat, FeatureSlotFlowAgent, FeatureSlotArchitect}, []string{"", "reviewer", "fast", "implementer", "CHAT"}},
+		}
+		for _, tc := range boolCases {
+			t.Run(tc.name, func(t *testing.T) {
+				for _, v := range tc.valid {
+					if !tc.fn(v) {
+						t.Fatalf("%s(%q) = false, want true", tc.name, v)
+					}
+				}
+				for _, inv := range tc.invalid {
+					if tc.fn(inv) {
+						t.Fatalf("%s(%q) = true, want false", tc.name, inv)
+					}
+				}
+			})
+		}
+
+		roleCases := []struct {
+			slot     string
+			wantRole RoleID
+			wantOK   bool
+		}{
+			{FeatureSlotChat, RoleImplementer, true},
+			{FeatureSlotFlowAgent, RoleImplementer, true},
+			{FeatureSlotArchitect, RoleArchitect, true},
+			{"", "", false},
+			{"reviewer", "", false},
+			{"fast", "", false},
+			{"implementer", "", false},
+			{"unknown", "", false},
+		}
+		for _, tc := range roleCases {
+			role, ok := BaselineRoleForFeatureSlot(tc.slot)
+			if role != tc.wantRole || ok != tc.wantOK {
+				t.Fatalf("BaselineRoleForFeatureSlot(%q) = (%q, %v), want (%q, %v)", tc.slot, role, ok, tc.wantRole, tc.wantOK)
+			}
+		}
+	})
+
+	t.Run("NormalizeUserSettings", func(t *testing.T) {
+		inInvalid := UserSettings{
+			Theme:             "invalid-theme",
+			UILanguage:        "",
+			AgentLanguage:     "auto",
+			DefaultMode:       "plan",
+			DefaultUnattended: true,
+			SendKey:           "cmd_enter",
+			ThinkingDisplay:   "",
+			FontScale:         "huge",
+			CodeWrap:          true,
+			HideFlowSessions:  false,
+			NotifyBrowser:     true,
+			NotifySound:       true,
+			FeatureModels:     nil,
+		}
+		gotInvalid := NormalizeUserSettings(inInvalid)
+		wantInvalid := DefaultUserSettings()
+		wantInvalid.DefaultUnattended = true
+		wantInvalid.CodeWrap = true
+		wantInvalid.HideFlowSessions = false
+		wantInvalid.NotifyBrowser = true
+		wantInvalid.NotifySound = true
+		assertUserSettingsEqual(t, gotInvalid, wantInvalid)
+
+		rawOverrides := map[string]FeatureModelOverride{
+			FeatureSlotChat:      {Engine: " eng-main ", Model: " model-a ", BehaviorProfile: " prof-a ", Effort: " high "},
+			FeatureSlotFlowAgent: {Engine: "eng-main", Model: "   "},
+			FeatureSlotArchitect: {Model: ""},
+			"unknown_slot":       {Engine: "eng-main", Model: "model-b"},
+		}
+		inValid := UserSettings{
+			Theme:           "tokyo-night",
+			UILanguage:      "ja",
+			AgentLanguage:   "en",
+			DefaultMode:     "ask_plan",
+			SendKey:         "ctrl_enter",
+			ThinkingDisplay: "always_expanded",
+			FontScale:       "comfortable",
+			FeatureModels:   rawOverrides,
+		}
+		gotValid := NormalizeUserSettings(inValid)
+		wantValid := UserSettings{
+			Theme:           "tokyo-night",
+			UILanguage:      "ja",
+			AgentLanguage:   "en",
+			DefaultMode:     "ask_plan",
+			SendKey:         "ctrl_enter",
+			ThinkingDisplay: "always_expanded",
+			FontScale:       "comfortable",
+			FeatureModels: map[string]FeatureModelOverride{
+				FeatureSlotChat: {Engine: "eng-main", Model: "model-a", BehaviorProfile: "prof-a", Effort: "high"},
+			},
+		}
+		assertUserSettingsEqual(t, gotValid, wantValid)
+		if _, ok := rawOverrides["unknown_slot"]; !ok {
+			t.Fatal("NormalizeUserSettings mutated caller input map")
+		}
+	})
+
+	t.Run("CloneUserSettings", func(t *testing.T) {
+		orig := DefaultUserSettings()
+		orig.Theme = "gruvbox-dark"
+		orig.HideFlowSessions = false
+		orig.FeatureModels[FeatureSlotChat] = FeatureModelOverride{Engine: "eng", Model: "model-x", BehaviorProfile: "base", Effort: "medium"}
+
+		cloned := CloneUserSettings(orig)
+		assertUserSettingsEqual(t, cloned, orig)
+
+		cloned.Theme = "system"
+		cloned.HideFlowSessions = true
+		cloned.FeatureModels[FeatureSlotChat] = FeatureModelOverride{Model: "mutated"}
+		cloned.FeatureModels[FeatureSlotArchitect] = FeatureModelOverride{Model: "added"}
+		delete(cloned.FeatureModels, FeatureSlotFlowAgent)
+
+		if orig.Theme != "gruvbox-dark" || orig.HideFlowSessions {
+			t.Fatalf("mutating clone affected original scalars: %+v", orig)
+		}
+		if len(orig.FeatureModels) != 1 || orig.FeatureModels[FeatureSlotChat].Model != "model-x" {
+			t.Fatalf("mutating clone affected original FeatureModels: %+v", orig.FeatureModels)
+		}
+
+		nilOrig := UserSettings{Theme: "system", FeatureModels: nil}
+		nilClone := CloneUserSettings(nilOrig)
+		if nilClone.FeatureModels == nil || len(nilClone.FeatureModels) != 0 {
+			t.Fatalf("CloneUserSettings(nil map) = %#v, want non-nil empty map", nilClone.FeatureModels)
+		}
+		nilClone.FeatureModels[FeatureSlotChat] = FeatureModelOverride{Model: "m1"}
+		if nilOrig.FeatureModels != nil {
+			t.Fatalf("mutating nilClone affected nilOrig: %#v", nilOrig.FeatureModels)
+		}
+	})
+}
+
+func newFeatureBindingTestBundle(t *testing.T) *Bundle {
+	t.Helper()
+	d, e, r := minimalValidBundle(t)
+	e.Engines["eng-alt"] = EngineSpec{Command: "acp-alt"}
+	visionTrue := true
+	r.DisallowModels = []string{"banned-*", "vendor/**/legacy-*"}
+	r.Roles = map[RoleID]RoleBinding{
+		RoleImplementer: {Engine: "eng", Model: "m-impl", DefaultEffort: "medium", BehaviorProfile: "base"},
+		RoleArchitect:   {Engine: "eng", Model: "m-arch", DefaultEffort: "high", BehaviorProfile: "base"},
+		RoleReviewer:    {Engine: "eng", Model: "m-rev", DefaultEffort: "high", BehaviorProfile: "ro"},
+		RoleFast:        {Engine: "eng", Model: "m-fast", DefaultEffort: "low", BehaviorProfile: "base"},
+	}
+	r.Models = []ModelCatalogEntry{
+		{Engine: "eng", Model: "m-impl", BehaviorProfile: "base", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+		{Engine: "eng-alt", Model: "m-cat", BehaviorProfile: "alt", Efforts: []string{"low", "medium"}, DefaultEffort: "low", Vision: &visionTrue},
+		{Engine: "eng-alt", Model: "m-effortless", BehaviorProfile: "alt", Efforts: []string{}},
+	}
+	altProf := baseRawProfile("alt")
+	roProf := baseRawProfile("ro")
+	roProf.EditStrategy.Mode = strPtr("read_only")
+	profiles, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base"), altProf, roProf})
+	if err != nil {
+		t.Fatalf("ResolveAndValidateAll: %v", err)
+	}
+	return &Bundle{Daemon: d, Engines: e, Routing: r, Profiles: profiles}
+}
+
+func TestResolveFeatureBinding(t *testing.T) {
+	t.Run("nil bundle, invalid slot, and missing baseline role return ok=false", func(t *testing.T) {
+		eff, base, overridden, stale, ok := ResolveFeatureBinding(nil, DefaultUserSettings(), FeatureSlotChat)
+		if ok || overridden || stale != "" || eff != (RoleBinding{}) || base != (RoleBinding{}) {
+			t.Fatalf("nil bundle = (%+v, %+v, %v, %q, %v), want zero and ok=false", eff, base, overridden, stale, ok)
+		}
+		b := newFeatureBindingTestBundle(t)
+		eff, base, overridden, stale, ok = ResolveFeatureBinding(b, DefaultUserSettings(), "unknown_slot")
+		if ok || overridden || stale != "" || eff != (RoleBinding{}) || base != (RoleBinding{}) {
+			t.Fatalf("invalid slot = (%+v, %+v, %v, %q, %v), want zero and ok=false", eff, base, overridden, stale, ok)
+		}
+		delete(b.Routing.Roles, RoleArchitect)
+		eff, base, overridden, stale, ok = ResolveFeatureBinding(b, DefaultUserSettings(), FeatureSlotArchitect)
+		if ok || overridden || stale != "" || eff != (RoleBinding{}) || base != (RoleBinding{}) {
+			t.Fatalf("missing architect role = (%+v, %+v, %v, %q, %v), want ok=false", eff, base, overridden, stale, ok)
+		}
+		delete(b.Routing.Roles, RoleImplementer)
+		eff, base, overridden, stale, ok = ResolveFeatureBinding(b, DefaultUserSettings(), FeatureSlotChat)
+		if ok || overridden || stale != "" || eff != (RoleBinding{}) || base != (RoleBinding{}) {
+			t.Fatalf("missing implementer role = (%+v, %+v, %v, %q, %v), want ok=false", eff, base, overridden, stale, ok)
+		}
+	})
+
+	t.Run("no override or empty model returns baseline", func(t *testing.T) {
+		b := newFeatureBindingTestBundle(t)
+		settings := DefaultUserSettings()
+		settings.FeatureModels[FeatureSlotFlowAgent] = FeatureModelOverride{Engine: "eng-alt", Model: "   "}
+
+		for _, tc := range []struct {
+			slot     string
+			wantBase RoleBinding
+		}{
+			{FeatureSlotChat, b.Routing.Roles[RoleImplementer]},
+			{FeatureSlotFlowAgent, b.Routing.Roles[RoleImplementer]},
+			{FeatureSlotArchitect, b.Routing.Roles[RoleArchitect]},
+		} {
+			eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, tc.slot)
+			if !ok || overridden || stale != "" || eff != tc.wantBase || base != tc.wantBase {
+				t.Fatalf("slot %s = (%+v, %+v, %v, %q, %v), want baseline %+v", tc.slot, eff, base, overridden, stale, ok, tc.wantBase)
+			}
+		}
+	})
+
+	t.Run("valid explicit override", func(t *testing.T) {
+		b := newFeatureBindingTestBundle(t)
+		settings := DefaultUserSettings()
+		settings.FeatureModels[FeatureSlotChat] = FeatureModelOverride{
+			Engine: "eng-alt", Model: "m-cat", BehaviorProfile: "base", Effort: "medium",
+		}
+		eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, FeatureSlotChat)
+		wantEff := RoleBinding{Engine: "eng-alt", Model: "m-cat", DefaultEffort: "medium", BehaviorProfile: "base", Vision: true}
+		if !ok || !overridden || stale != "" || eff != wantEff || base != b.Routing.Roles[RoleImplementer] {
+			t.Fatalf("explicit catalog override = (%+v, %+v, %v, %q, %v), want eff=%+v", eff, base, overridden, stale, ok, wantEff)
+		}
+
+		// Explicit override for non-catalog model succeeds when engine and profile are configured.
+		settings.FeatureModels[FeatureSlotArchitect] = FeatureModelOverride{
+			Engine: "eng-alt", Model: "m-custom", BehaviorProfile: "alt", Effort: "xhigh",
+		}
+		eff, base, overridden, stale, ok = ResolveFeatureBinding(b, settings, FeatureSlotArchitect)
+		wantArch := RoleBinding{Engine: "eng-alt", Model: "m-custom", DefaultEffort: "xhigh", BehaviorProfile: "alt", Vision: false}
+		if !ok || !overridden || stale != "" || eff != wantArch || base != b.Routing.Roles[RoleArchitect] {
+			t.Fatalf("explicit non-catalog override = (%+v, %+v, %v, %q, %v), want eff=%+v", eff, base, overridden, stale, ok, wantArch)
+		}
+	})
+
+	t.Run("engine and profile inferred from model catalog", func(t *testing.T) {
+		b := newFeatureBindingTestBundle(t)
+		settings := DefaultUserSettings()
+		settings.FeatureModels[FeatureSlotFlowAgent] = FeatureModelOverride{Model: "m-cat"}
+		eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, FeatureSlotFlowAgent)
+		wantEff := RoleBinding{Engine: "eng-alt", Model: "m-cat", DefaultEffort: "low", BehaviorProfile: "alt", Vision: true}
+		if !ok || !overridden || stale != "" || eff != wantEff || base != b.Routing.Roles[RoleImplementer] {
+			t.Fatalf("catalog inference = (%+v, %+v, %v, %q, %v), want eff=%+v", eff, base, overridden, stale, ok, wantEff)
+		}
+	})
+}
+
+func TestResolveFeatureBindingFallbacks(t *testing.T) {
+	t.Run("disallow_models globstar rejection falls back to baseline", func(t *testing.T) {
+		for _, model := range []string{"banned-v1", "vendor/a/b/legacy-v2"} {
+			b := newFeatureBindingTestBundle(t)
+			settings := DefaultUserSettings()
+			settings.FeatureModels[FeatureSlotChat] = FeatureModelOverride{
+				Engine: "eng", Model: model, BehaviorProfile: "base",
+			}
+			eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, FeatureSlotChat)
+			wantBase := b.Routing.Roles[RoleImplementer]
+			if !ok || overridden || eff != wantBase || base != wantBase || !strings.Contains(stale, "disallowed") {
+				t.Fatalf("disallow model %q = (%+v, %+v, %v, %q, %v), want fallback with disallowed staleReason", model, eff, base, overridden, stale, ok)
+			}
+		}
+
+		// Invalid disallow glob pattern fails closed to baseline with non-empty staleReason.
+		b := newFeatureBindingTestBundle(t)
+		b.Routing.DisallowModels = []string{"[unclosed"}
+		settings := DefaultUserSettings()
+		settings.FeatureModels[FeatureSlotChat] = FeatureModelOverride{
+			Engine: "eng", Model: "m-impl", BehaviorProfile: "base",
+		}
+		eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, FeatureSlotChat)
+		wantBase := b.Routing.Roles[RoleImplementer]
+		if !ok || overridden || eff != wantBase || base != wantBase || stale == "" {
+			t.Fatalf("invalid disallow glob = (%+v, %+v, %v, %q, %v), want fallback with staleReason", eff, base, overridden, stale, ok)
+		}
+	})
+
+	t.Run("missing engine, missing profile, read_only profile, and invalid/unsupported effort", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			mutate     func(*Bundle)
+			override   FeatureModelOverride
+			wantSubstr string
+		}{
+			{
+				name:       "unresolvable engine for non-catalog model",
+				override:   FeatureModelOverride{Model: "m-unlisted", BehaviorProfile: "base"},
+				wantSubstr: "engine could not be resolved",
+			},
+			{
+				name:       "unconfigured engine",
+				override:   FeatureModelOverride{Engine: "ghost-engine", Model: "m-unlisted", BehaviorProfile: "base"},
+				wantSubstr: `engine "ghost-engine" is not configured`,
+			},
+			{
+				name:       "unresolvable behavior profile for non-catalog model",
+				override:   FeatureModelOverride{Engine: "eng", Model: "m-unlisted"},
+				wantSubstr: "behavior profile could not be resolved",
+			},
+			{
+				name:       "unconfigured behavior profile",
+				override:   FeatureModelOverride{Engine: "eng", Model: "m-unlisted", BehaviorProfile: "ghost-profile"},
+				wantSubstr: `behavior profile "ghost-profile" is not configured`,
+			},
+			{
+				name:       "read_only explicit profile rejected",
+				override:   FeatureModelOverride{Engine: "eng", Model: "m-impl", BehaviorProfile: "ro"},
+				wantSubstr: "read_only",
+			},
+			{
+				name: "read_only catalog-inferred profile rejected",
+				mutate: func(b *Bundle) {
+					b.Routing.Models = append(b.Routing.Models, ModelCatalogEntry{
+						Engine: "eng", Model: "m-ro-only", BehaviorProfile: "ro",
+					})
+				},
+				override:   FeatureModelOverride{Model: "m-ro-only"},
+				wantSubstr: "read_only",
+			},
+			{
+				name:       "invalid effort enum rejected",
+				override:   FeatureModelOverride{Engine: "eng", Model: "m-impl", BehaviorProfile: "base", Effort: "turbo"},
+				wantSubstr: `effort "turbo" is invalid`,
+			},
+			{
+				name:       "effort unsupported by catalog model",
+				override:   FeatureModelOverride{Engine: "eng-alt", Model: "m-cat", BehaviorProfile: "alt", Effort: "xhigh"},
+				wantSubstr: `effort "xhigh" is not supported`,
+			},
+			{
+				name:       "effort specified on effortless catalog model",
+				override:   FeatureModelOverride{Engine: "eng-alt", Model: "m-effortless", BehaviorProfile: "alt", Effort: "high"},
+				wantSubstr: `effort "high" is not supported`,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				b := newFeatureBindingTestBundle(t)
+				if tc.mutate != nil {
+					tc.mutate(b)
+				}
+				settings := DefaultUserSettings()
+				settings.FeatureModels[FeatureSlotChat] = tc.override
+
+				eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, FeatureSlotChat)
+				wantBase := b.Routing.Roles[RoleImplementer]
+				if !ok {
+					t.Fatalf("ok = false, want true")
+				}
+				if overridden {
+					t.Fatalf("overridden = true, want false (eff=%+v)", eff)
+				}
+				if eff != wantBase || base != wantBase {
+					t.Fatalf("eff=%+v base=%+v, want both equal to baseline %+v", eff, base, wantBase)
+				}
+				if stale == "" || !strings.Contains(stale, tc.wantSubstr) {
+					t.Fatalf("staleReason = %q, want substring %q", stale, tc.wantSubstr)
+				}
+			})
+		}
+	})
+}

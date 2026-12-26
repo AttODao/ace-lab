@@ -2173,3 +2173,374 @@ func TestMigrationV2ToV3KnowledgeProposalsIdempotent(t *testing.T) {
 		t.Fatalf("preserved proposal mismatch: %+v", preserved)
 	}
 }
+
+func assertDBUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
+	t.Helper()
+	if got.Theme != want.Theme ||
+		got.UILanguage != want.UILanguage ||
+		got.AgentLanguage != want.AgentLanguage ||
+		got.DefaultMode != want.DefaultMode ||
+		got.DefaultUnattended != want.DefaultUnattended ||
+		got.SendKey != want.SendKey ||
+		got.ThinkingDisplay != want.ThinkingDisplay ||
+		got.FontScale != want.FontScale ||
+		got.CodeWrap != want.CodeWrap ||
+		got.HideFlowSessions != want.HideFlowSessions ||
+		got.NotifyBrowser != want.NotifyBrowser ||
+		got.NotifySound != want.NotifySound {
+		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
+	}
+	if got.FeatureModels == nil {
+		t.Fatal("FeatureModels is nil, want non-nil map")
+	}
+	if len(got.FeatureModels) != len(want.FeatureModels) {
+		t.Fatalf("FeatureModels len = %d (%+v), want %d (%+v)", len(got.FeatureModels), got.FeatureModels, len(want.FeatureModels), want.FeatureModels)
+	}
+	for k, wv := range want.FeatureModels {
+		gv, ok := got.FeatureModels[k]
+		if !ok || gv != wv {
+			t.Fatalf("FeatureModels[%q] = (%+v, %v), want (%+v, true)", k, gv, ok, wv)
+		}
+	}
+}
+
+func TestAppSettingsMigrationV4AndUserSettingsCRUD(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	// 1. Verify migration v4 applied, app_settings table created, and pragmas enforced.
+	var migV4Count, tblCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 4;`).Scan(&migV4Count); err != nil {
+		t.Fatalf("query migration v4: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'app_settings';`).Scan(&tblCount); err != nil {
+		t.Fatalf("query app_settings table: %v", err)
+	}
+	if migV4Count != 1 || tblCount != 1 {
+		t.Fatalf("fresh Open v4 state: migV4=%d table=%d, want 1 and 1", migV4Count, tblCount)
+	}
+
+	var writerFK, readerFK, readerQO int
+	if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+		t.Fatalf("writer foreign_keys: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+		t.Fatalf("reader foreign_keys: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+		t.Fatalf("reader query_only: %v", err)
+	}
+	if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+		t.Fatalf("pragmas mismatch: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1", writerFK, readerFK, readerQO)
+	}
+
+	// Reader pool must reject writes to app_settings and commit 0 rows.
+	if _, err := store.Reader().ExecContext(ctx, `INSERT INTO app_settings(key, value_json, updated_at) VALUES ('ro_test', '{}', 1);`); err == nil {
+		t.Fatal("expected reader pool to reject write to app_settings under query_only=1")
+	}
+	var rowCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM app_settings;`).Scan(&rowCount); err != nil {
+		t.Fatalf("count app_settings after rejected reader write: %v", err)
+	}
+	if rowCount != 0 {
+		t.Fatalf("app_settings row count = %d, want 0", rowCount)
+	}
+
+	// 2. LoadUserSettings on empty table returns (DefaultUserSettings(), false, nil).
+	gotEmpty, found, err := store.LoadUserSettings(ctx)
+	if err != nil || found {
+		t.Fatalf("LoadUserSettings(empty) = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	assertDBUserSettingsEqual(t, gotEmpty, config.DefaultUserSettings())
+
+	// 3. SaveUserSettings -> LoadUserSettings roundtrip preserving HideFlowSessions:false, CodeWrap:true,
+	// custom Theme, and FeatureModels overrides (while stripping unknown slots / empty-model entries).
+	toSave := config.UserSettings{
+		Theme:             "tokyo-night",
+		UILanguage:        "ja",
+		AgentLanguage:     "en",
+		DefaultMode:       "ask_plan",
+		DefaultUnattended: true,
+		SendKey:           "ctrl_enter",
+		ThinkingDisplay:   "always_expanded",
+		FontScale:         "comfortable",
+		CodeWrap:          true,
+		HideFlowSessions:  false,
+		NotifyBrowser:     true,
+		NotifySound:       true,
+		FeatureModels: map[string]config.FeatureModelOverride{
+			config.FeatureSlotChat:      {Engine: " eng-main ", Model: " model-chat ", BehaviorProfile: " prof-chat ", Effort: " high "},
+			config.FeatureSlotArchitect: {Model: "model-arch"},
+			config.FeatureSlotFlowAgent: {Engine: "eng-main", Model: "   "},
+			"unknown_slot":              {Engine: "eng-main", Model: "model-ignored"},
+		},
+	}
+	if err := store.SaveUserSettings(ctx, toSave, 0); err != nil {
+		t.Fatalf("SaveUserSettings(nowUnix=0): %v", err)
+	}
+	var savedAt int64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT updated_at FROM app_settings WHERE key = ?;`, UserSettingsKey).Scan(&savedAt); err != nil {
+		t.Fatalf("query updated_at: %v", err)
+	}
+	if savedAt != clk.Now().Unix() {
+		t.Fatalf("updated_at = %d, want %d", savedAt, clk.Now().Unix())
+	}
+
+	gotSaved, found, err := store.LoadUserSettings(ctx)
+	if err != nil || !found {
+		t.Fatalf("LoadUserSettings(saved) = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	wantSaved := config.UserSettings{
+		Theme:             "tokyo-night",
+		UILanguage:        "ja",
+		AgentLanguage:     "en",
+		DefaultMode:       "ask_plan",
+		DefaultUnattended: true,
+		SendKey:           "ctrl_enter",
+		ThinkingDisplay:   "always_expanded",
+		FontScale:         "comfortable",
+		CodeWrap:          true,
+		HideFlowSessions:  false,
+		NotifyBrowser:     true,
+		NotifySound:       true,
+		FeatureModels: map[string]config.FeatureModelOverride{
+			config.FeatureSlotChat:      {Engine: "eng-main", Model: "model-chat", BehaviorProfile: "prof-chat", Effort: "high"},
+			config.FeatureSlotArchitect: {Model: "model-arch"},
+		},
+	}
+	assertDBUserSettingsEqual(t, gotSaved, wantSaved)
+
+	// Upsert with explicit nowUnix updates existing row in place.
+	updatedSettings := wantSaved
+	updatedSettings.Theme = "catppuccin-mocha"
+	if err := store.SaveUserSettings(ctx, updatedSettings, clk.Now().Unix()+42); err != nil {
+		t.Fatalf("SaveUserSettings(update): %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT updated_at FROM app_settings WHERE key = ?;`, UserSettingsKey).Scan(&savedAt); err != nil {
+		t.Fatalf("query updated_at after update: %v", err)
+	}
+	if savedAt != clk.Now().Unix()+42 {
+		t.Fatalf("updated_at after update = %d, want %d", savedAt, clk.Now().Unix()+42)
+	}
+	gotUpdated, found, err := store.LoadUserSettings(ctx)
+	if err != nil || !found {
+		t.Fatalf("LoadUserSettings(updated) = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	assertDBUserSettingsEqual(t, gotUpdated, updatedSettings)
+
+	// 4. Partial JSON in DB preserves HideFlowSessions:true default and fills omitted fields from defaults.
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE app_settings SET value_json = ? WHERE key = ?;`,
+		`{"theme":"gruvbox-dark","code_wrap":true}`,
+		UserSettingsKey,
+	); err != nil {
+		t.Fatalf("seed partial JSON: %v", err)
+	}
+	gotPartial, found, err := store.LoadUserSettings(ctx)
+	if err != nil || !found {
+		t.Fatalf("LoadUserSettings(partial) = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	wantPartial := config.DefaultUserSettings()
+	wantPartial.Theme = "gruvbox-dark"
+	wantPartial.CodeWrap = true
+	assertDBUserSettingsEqual(t, gotPartial, wantPartial)
+	if !gotPartial.HideFlowSessions {
+		t.Fatal("partial JSON LoadUserSettings: HideFlowSessions = false, want true default")
+	}
+
+	// Malformed JSON in DB fails cleanly with a decode error.
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE app_settings SET value_json = ? WHERE key = ?;`,
+		`{invalid-json`,
+		UserSettingsKey,
+	); err != nil {
+		t.Fatalf("seed malformed JSON: %v", err)
+	}
+	gotBad, foundBad, errBad := store.LoadUserSettings(ctx)
+	if errBad == nil || foundBad {
+		t.Fatalf("LoadUserSettings(malformed) = (found=%v, err=%v), want (false, non-nil err)", foundBad, errBad)
+	}
+	assertDBUserSettingsEqual(t, gotBad, config.DefaultUserSettings())
+
+	// 5. DeleteUserSettings clears stored settings so next LoadUserSettings returns defaults with found=false.
+	if err := store.SaveUserSettings(ctx, wantSaved, clk.Now().Unix()+100); err != nil {
+		t.Fatalf("SaveUserSettings before delete: %v", err)
+	}
+	if err := store.DeleteUserSettings(ctx); err != nil {
+		t.Fatalf("DeleteUserSettings: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM app_settings WHERE key = ?;`, UserSettingsKey).Scan(&rowCount); err != nil {
+		t.Fatalf("count app_settings after delete: %v", err)
+	}
+	if rowCount != 0 {
+		t.Fatalf("app_settings row count after delete = %d, want 0", rowCount)
+	}
+	gotAfterDelete, found, err := store.LoadUserSettings(ctx)
+	if err != nil || found {
+		t.Fatalf("LoadUserSettings(after delete) = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	assertDBUserSettingsEqual(t, gotAfterDelete, config.DefaultUserSettings())
+
+	// Deleting again when already empty is a clean no-op.
+	if err := store.DeleteUserSettings(ctx); err != nil {
+		t.Fatalf("DeleteUserSettings(idempotent empty): %v", err)
+	}
+}
+
+func TestMigrationV3ToV4AppSettingsIdempotent(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dbPath := filepath.Join(tmp, "legacy-v3.db")
+
+	// 1. Seed a pre-existing v3 database (schema_migrations 1..3, NO app_settings table).
+	rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+	if err != nil {
+		t.Fatalf("sql.Open v3 fixture: %v", err)
+	}
+	if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("create schema_migrations: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, schemaV1SQL); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("apply v1/v2 base schema: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, schemaV3KnowledgeProposalsSQL); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("apply v3 schema: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at) VALUES (1, 1700000000), (2, 1700000001), (3, 1700000002);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("record v1..v3 migrations: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('p-v3', 'PV3', 'app', 'Legacy V3 Proj', '/tmp/legacy-v3', 'blue', 1700000000);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("seed legacy v3 project: %v", errors.Join(err, cerr))
+	}
+	if _, err := rawDB.ExecContext(ctx, `
+		INSERT INTO sessions(
+			id, primary_project_id, linked_project_ids, title, source, worktree_path,
+			engine_id, model_id, effort, behavior_profile_id, attention_state, updated_at
+		) VALUES ('s-v3', 'p-v3', '[]', 'Legacy V3 Session', 'web', '/tmp/wt-v3', 'eng', 'mod', 'high', 'prof', 'idle', 1700000000);`); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("seed legacy v3 session: %v", errors.Join(err, cerr))
+	}
+	var preTableCount int
+	if err := rawDB.QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'app_settings';`).Scan(&preTableCount); err != nil {
+		cerr := rawDB.Close()
+		t.Fatalf("check pre-migration app_settings: %v", errors.Join(err, cerr))
+	}
+	if preTableCount != 0 {
+		cerr := rawDB.Close()
+		t.Fatalf("pre-migration app_settings count = %d, want 0 (close err=%v)", preTableCount, cerr)
+	}
+	if err := rawDB.Close(); err != nil {
+		t.Fatalf("close rawDB: %v", err)
+	}
+
+	// 2. Open with db.Open -> must apply migration v4, create app_settings, and enforce pragmas.
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	clk := config.NewFakeClock(time.Unix(1700003000, 0))
+	store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open (v3 -> v4): %v", err)
+	}
+
+	var migV4Count, tblCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 4;`).Scan(&migV4Count); err != nil {
+		cerr := store.Close()
+		t.Fatalf("query migration v4: %v", errors.Join(err, cerr))
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'app_settings';`).Scan(&tblCount); err != nil {
+		cerr := store.Close()
+		t.Fatalf("query app_settings table: %v", errors.Join(err, cerr))
+	}
+	if migV4Count != 1 || tblCount != 1 {
+		cerr := store.Close()
+		t.Fatalf("post-migration v4 counts: migV4=%d table=%d, want 1 and 1 (close err=%v)", migV4Count, tblCount, cerr)
+	}
+
+	var writerFK, readerFK, readerQO int
+	if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+		cerr := store.Close()
+		t.Fatalf("writer foreign_keys on migrated DB: %v", errors.Join(err, cerr))
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+		cerr := store.Close()
+		t.Fatalf("reader foreign_keys on migrated DB: %v", errors.Join(err, cerr))
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+		cerr := store.Close()
+		t.Fatalf("reader query_only on migrated DB: %v", errors.Join(err, cerr))
+	}
+	if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+		cerr := store.Close()
+		t.Fatalf("migrated pragmas mismatch: writerFK=%d readerFK=%d readerQO=%d (close err=%v)", writerFK, readerFK, readerQO, cerr)
+	}
+
+	// Reader pool must reject writes to app_settings on the migrated DB.
+	if _, err := store.Reader().ExecContext(ctx, `DELETE FROM app_settings;`); err == nil {
+		cerr := store.Close()
+		t.Fatalf("expected reader pool to reject writes on app_settings (close err=%v)", cerr)
+	}
+
+	// Persist custom settings on the upgraded DB.
+	saved := config.DefaultUserSettings()
+	saved.Theme = "catppuccin-mocha"
+	saved.CodeWrap = true
+	saved.HideFlowSessions = false
+	saved.FeatureModels[config.FeatureSlotChat] = config.FeatureModelOverride{
+		Engine: "eng",
+		Model:  "model-v4",
+		Effort: "medium",
+	}
+	if err := store.SaveUserSettings(ctx, saved, clk.Now().Unix()); err != nil {
+		cerr := store.Close()
+		t.Fatalf("SaveUserSettings on v4 DB: %v", errors.Join(err, cerr))
+	}
+
+	// 3. Remove version 4 marker while keeping app_settings table/data, then reopen to prove idempotency.
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 4;`); err != nil {
+		cerr := store.Close()
+		t.Fatalf("delete v4 marker: %v", errors.Join(err, cerr))
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("close store before idempotent reopen: %v", err)
+	}
+
+	reopened, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open idempotent v4 reopen: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := reopened.Close(); cerr != nil {
+			t.Errorf("close reopened store: %v", cerr)
+		}
+	})
+
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 4;`).Scan(&migV4Count); err != nil {
+		t.Fatalf("recheck v4 marker: %v", err)
+	}
+	if migV4Count != 1 {
+		t.Fatalf("v4 marker count after idempotent reopen = %d, want 1", migV4Count)
+	}
+
+	gotReopened, found, err := reopened.LoadUserSettings(ctx)
+	if err != nil || !found {
+		t.Fatalf("LoadUserSettings after idempotent reopen = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	assertDBUserSettingsEqual(t, gotReopened, saved)
+
+	var sessTitle string
+	if err := reopened.Reader().QueryRowContext(ctx, `SELECT title FROM sessions WHERE id = 's-v3';`).Scan(&sessTitle); err != nil {
+		t.Fatalf("query legacy v3 session after v4 reopen: %v", err)
+	}
+	if sessTitle != "Legacy V3 Session" {
+		t.Fatalf("legacy v3 session title = %q, want %q", sessTitle, "Legacy V3 Session")
+	}
+}
