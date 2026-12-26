@@ -84,8 +84,16 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	m.mu.Unlock()
 
 	deltasDispatched := false
+	ms.steerMu.Lock()
+	ms.acceptingSteer = false
+	ms.attemptSteers = nil
+	ms.steerMu.Unlock()
 	defer func() {
 		turnCancel()
+		ms.steerMu.Lock()
+		ms.acceptingSteer = false
+		ms.attemptSteers = nil
+		ms.steerMu.Unlock()
 		ms.mu.Lock()
 		if !deltasDispatched && len(pendingDeltas) > 0 {
 			ms.pendingDeltas = append(pendingDeltas, ms.pendingDeltas...)
@@ -109,15 +117,27 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	// QuotaGuard hard stop before spawning any engine driver.
 	if m.quota != nil {
 		if _, qerr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID); qerr != nil {
+			if turnCtx.Err() != nil {
+				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+			}
 			return TurnResult{SessionID: req.SessionID}, qerr
 		}
+	}
+	if turnCtx.Err() != nil {
+		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 	}
 
 	// Engine PreTurnCommand fail-closed hook before spawning or prompting the engine driver.
 	if len(cfg.EngineSpec.PreTurnCommand) > 0 {
 		if perr := runEnginePreTurnCommand(turnCtx, cfg.EngineID, cfg.EngineSpec, cfg.WorktreePath, m.clock); perr != nil {
+			if turnCtx.Err() != nil {
+				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+			}
 			return TurnResult{SessionID: req.SessionID}, perr
 		}
+	}
+	if turnCtx.Err() != nil {
+		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 	}
 
 	userText := req.UserPrompt
@@ -130,8 +150,14 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			ModelID:   cfg.ModelID,
 		}, userText)
 		if merr != nil {
+			if turnCtx.Err() != nil {
+				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+			}
 			return TurnResult{SessionID: req.SessionID}, merr
 		}
+	}
+	if turnCtx.Err() != nil {
+		return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 	}
 
 	// Collect append-only state deltas (mode switches, newly matched paths: rules, unattended mode).
@@ -183,7 +209,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			sections = append(sections, blk)
 		}
 	}
-	if cfg.UnattendedMode {
+	ms.mu.Lock()
+	unattendedPre := ms.cfg.UnattendedMode
+	ms.mu.Unlock()
+	if unattendedPre {
 		stateDeltaAppended = true
 		sections = append(sections, UnattendedDeltaBlock())
 	}
@@ -224,13 +253,16 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}
 	}
 
-	buildPrompt := func(replayPrefix string) string {
+	buildPrompt := func(replayPrefix string, carriedSteers []string) string {
 		var parts []string
 		if replayPrefix != "" {
 			parts = append(parts, replayPrefix)
 		}
 		parts = append(parts, sections...)
 		parts = append(parts, userText)
+		if len(carriedSteers) > 0 {
+			parts = append(parts, "[User mid-turn steer]: "+strings.Join(carriedSteers, "\n"))
+		}
 		return strings.Join(parts, "\n\n")
 	}
 
@@ -239,8 +271,17 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	retries := 0
 	m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
 	for attempt := 0; attempt < 2; attempt++ {
+		var retrySteers []string
 		if attempt > 0 {
 			m.resetTurnTrace(ms, cfg.SessionID)
+			ms.steerMu.Lock()
+			if len(ms.attemptSteers) > 0 {
+				retrySteers = append([]string(nil), ms.attemptSteers...)
+			}
+			ms.steerMu.Unlock()
+			if len(retrySteers) > 0 {
+				m.RecordMidTurnSteer(cfg.SessionID, retrySteers...)
+			}
 		}
 		forceNew := attempt > 0
 		drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew)
@@ -267,12 +308,22 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 			}
 		}
-		fullPrompt := buildPrompt(replayPrefix)
+		fullPrompt := buildPrompt(replayPrefix, retrySteers)
 		blocks := make([]PromptContentBlock, 0, 1+len(req.Images))
 		blocks = append(blocks, PromptContentBlock{Type: "text", Text: fullPrompt})
 		blocks = append(blocks, req.Images...)
 
+		if turnCtx.Err() != nil {
+			serr := m.detachOrCancelDriver(ms, drv, acpSID)
+			return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+		}
+
 		deltasDispatched = true
+		ms.steerMu.Lock()
+		ms.acceptingSteer = true
+		ms.turnSeq = req.TurnSeq
+		ms.steerMu.Unlock()
+
 		res, perr := drv.Prompt(turnCtx, acpSID, blocks)
 		if perr == nil {
 			if strings.TrimSpace(res.Text) == "" && res.ToolCalls == 0 {
@@ -285,33 +336,84 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		}
 		if perr != nil {
 			if turnCtx.Err() != nil {
-				shouldClose := false
-				m.mu.Lock()
-				ms.mu.Lock()
-				if ms.driver == drv {
-					ms.driver = nil
-					ms.acpSessionID = ""
-				}
-				ms.mu.Unlock()
-				refs, anyRunning := m.driverRefsLocked(drv)
-				shouldClose = refs == 0 && !anyRunning
-				m.mu.Unlock()
-				if shouldClose {
-					drv.Close()
-				} else if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
-					return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
-				}
-				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+				serr := m.detachOrCancelDriver(ms, drv, acpSID)
+				return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
 			}
 
 			if isRetryableTurnErr(perr) {
+				if attempt == 0 {
+					var traceSteers []string
+					ms.mu.Lock()
+					if ms.activeTurn != nil {
+						for _, step := range ms.activeTurn.steps {
+							if step.Kind == "steer" {
+								if t := strings.TrimSpace(step.Text); t != "" {
+									traceSteers = append(traceSteers, t)
+								}
+							}
+						}
+					}
+					ms.mu.Unlock()
+
+					ms.steerMu.Lock()
+					ms.acceptingSteer = false
+					if len(traceSteers) > len(ms.attemptSteers) {
+						prefixMatch := true
+						for i := range ms.attemptSteers {
+							if traceSteers[i] != ms.attemptSteers[i] {
+								prefixMatch = false
+								break
+							}
+						}
+						if prefixMatch {
+							ms.attemptSteers = append(ms.attemptSteers, traceSteers[len(ms.attemptSteers):]...)
+						} else if len(ms.attemptSteers) == 0 {
+							ms.attemptSteers = append(ms.attemptSteers, traceSteers...)
+						}
+					}
+					var drainErr error
+					if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" {
+						var undrained []string
+						undrained, drainErr = DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
+						for _, item := range undrained {
+							if t := strings.TrimSpace(item); t != "" {
+								ms.attemptSteers = append(ms.attemptSteers, t)
+							}
+						}
+					}
+					ms.steerMu.Unlock()
+					if drainErr != nil && m.bus != nil {
+						m.bus.Publish(notify.Event{
+							SessionID: cfg.SessionID,
+							Kind:      "warning",
+							Summary:   drainErr.Error(),
+							CreatedAt: m.clock.Now().Unix(),
+						})
+					}
+				} else {
+					ms.steerMu.Lock()
+					ms.acceptingSteer = false
+					cerr := CleanupSteerQueueOnly(context.WithoutCancel(turnCtx), cfg.RuntimeDir, cfg.SteerDir, acpSID)
+					ms.steerMu.Unlock()
+					if cerr != nil && m.bus != nil {
+						m.bus.Publish(notify.Event{
+							SessionID: cfg.SessionID,
+							Kind:      "warning",
+							Summary:   cerr.Error(),
+							CreatedAt: m.clock.Now().Unix(),
+						})
+					}
+				}
+
 				// Poisoned/crashed driver: detach all sessions sharing drv and close immediately.
 				var detached []detachedSession
+				var otherSessions []*managedSession
 				m.mu.Lock()
 				for _, other := range m.sessions {
 					other.mu.Lock()
 					if other.driver == drv {
 						if other != ms {
+							otherSessions = append(otherSessions, other)
 							detached = append(detached, detachedSession{
 								runtimeDir:   other.cfg.RuntimeDir,
 								steerDir:     other.cfg.SteerDir,
@@ -324,34 +426,17 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					}
 					other.mu.Unlock()
 				}
+				delete(m.driverRefs, drv)
 				m.mu.Unlock()
+				for _, other := range otherSessions {
+					other.steerMu.Lock()
+					other.acceptingSteer = false
+					other.steerMu.Unlock()
+				}
 				drv.Close()
 				m.cleanupDetached(turnCtx, detached)
-				if cerr := CleanupSteerQueueOnly(turnCtx, cfg.RuntimeDir, cfg.SteerDir, acpSID); cerr != nil {
-					if m.bus != nil {
-						m.bus.Publish(notify.Event{
-							SessionID: cfg.SessionID,
-							Kind:      "warning",
-							Summary:   cerr.Error(),
-							CreatedAt: m.clock.Now().Unix(),
-						})
-					}
-				}
 			} else {
-				shouldClose := false
-				m.mu.Lock()
-				ms.mu.Lock()
-				if ms.driver == drv {
-					ms.driver = nil
-					ms.acpSessionID = ""
-				}
-				ms.mu.Unlock()
-				refs, anyRunning := m.driverRefsLocked(drv)
-				shouldClose = refs == 0 && !anyRunning
-				m.mu.Unlock()
-				if shouldClose {
-					drv.Close()
-				} else if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+				if serr := m.detachOrCancelDriver(ms, drv, acpSID); serr != nil {
 					perr = errors.Join(perr, serr)
 				}
 			}
@@ -368,11 +453,26 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		// Post-turn safety net: drain any steer messages that arrived after the last hook
 		// invocation (or on an engine that did not fire PostInvocation/Stop) and deliver them
 		// via an immediate follow-up session/prompt so nothing is stranded on disk.
+		var unconsumedSteers []string
 		const maxSteerFollowups = 5
 		if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" {
-			for i := 0; i < maxSteerFollowups && turnCtx.Err() == nil; i++ {
+			closedSteerWindow := false
+			pendingSep := false
+			for i := 0; i < maxSteerFollowups; i++ {
+				if turnCtx.Err() != nil {
+					serr := m.detachOrCancelDriver(ms, drv, acpSID)
+					return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+				}
+				ms.steerMu.Lock()
 				leftover, derr := DrainSteerQueue(turnCtx, cfg.SteerDir, acpSID)
 				if derr != nil {
+					ms.acceptingSteer = false
+					ms.steerMu.Unlock()
+					closedSteerWindow = true
+					if turnCtx.Err() != nil {
+						serr := m.detachOrCancelDriver(ms, drv, acpSID)
+						return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+					}
 					if m.bus != nil {
 						m.bus.Publish(notify.Event{
 							SessionID: cfg.SessionID,
@@ -384,19 +484,31 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					break
 				}
 				if len(leftover) == 0 {
+					ms.acceptingSteer = false
+					ms.steerMu.Unlock()
+					closedSteerWindow = true
 					break
 				}
+				for _, item := range leftover {
+					if t := strings.TrimSpace(item); t != "" {
+						ms.attemptSteers = append(ms.attemptSteers, t)
+					}
+				}
+				ms.steerMu.Unlock()
+
 				nowMS := m.clock.Now().UnixMilli()
+				needSep := res.Text != "" && !strings.HasSuffix(res.Text, "\n\n")
 				ms.mu.Lock()
 				if ms.activeTurn != nil {
 					if ms.activeTurn.text.Len() == 0 && res.Text != "" {
 						ms.activeTurn.text.WriteString(res.Text)
 					}
-					if strings.TrimSpace(res.Text) != "" && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
+					if needSep && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
 						ms.activeTurn.closeThinkingSpan(nowMS)
 						ms.activeTurn.phase = "streaming"
 						ms.activeTurn.text.WriteString("\n\n")
 						ms.activeTurn.updateSeq++
+						pendingSep = true
 						m.publishStreamDelta(cfg.SessionID, ms.activeTurn.turnSeq, StreamDeltaPayload{
 							UpdateSeq:  ms.activeTurn.updateSeq,
 							DeltaKind:  "text_delta",
@@ -430,14 +542,20 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					return TurnResult{SessionID: req.SessionID}, errors.Join(ferr, serr)
 				}
 				if strings.TrimSpace(fres.Text) != "" {
-					if strings.TrimSpace(res.Text) != "" {
+					if needSep {
 						res.Text = res.Text + "\n\n" + fres.Text
 					} else {
-						res.Text = fres.Text
+						res.Text = res.Text + fres.Text
 					}
+					pendingSep = false
 					ms.mu.Lock()
-					if ms.activeTurn != nil && ms.activeTurn.text.Len() == preFollowTextLen {
-						ms.activeTurn.text.WriteString(fres.Text)
+					if ms.activeTurn != nil {
+						if ms.activeTurn.text.Len() == preFollowTextLen {
+							ms.activeTurn.text.WriteString(fres.Text)
+						} else if ms.activeTurn.text.String() != res.Text {
+							ms.activeTurn.text.Reset()
+							ms.activeTurn.text.WriteString(res.Text)
+						}
 					}
 					ms.mu.Unlock()
 				}
@@ -449,12 +567,51 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					res.StopReason = fres.StopReason
 				}
 			}
+			if pendingSep {
+				ms.mu.Lock()
+				if ms.activeTurn != nil && ms.activeTurn.text.String() != res.Text {
+					ms.activeTurn.text.Reset()
+					ms.activeTurn.text.WriteString(res.Text)
+					maxOff := utf16Len(res.Text)
+					for si := range ms.activeTurn.steps {
+						if ms.activeTurn.steps[si].Kind == "steer" && ms.activeTurn.steps[si].TextOffset > maxOff {
+							ms.activeTurn.steps[si].TextOffset = maxOff
+						}
+					}
+				}
+				ms.mu.Unlock()
+			}
+			if !closedSteerWindow {
+				ms.steerMu.Lock()
+				ms.acceptingSteer = false
+				remaining, derr := DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
+				ms.steerMu.Unlock()
+				if derr != nil {
+					if m.bus != nil {
+						m.bus.Publish(notify.Event{
+							SessionID: cfg.SessionID,
+							Kind:      "warning",
+							Summary:   derr.Error(),
+							CreatedAt: m.clock.Now().Unix(),
+						})
+					}
+				} else if len(remaining) > 0 {
+					unconsumedSteers = remaining
+				}
+			}
+		} else {
+			ms.steerMu.Lock()
+			ms.acceptingSteer = false
+			ms.steerMu.Unlock()
 		}
 
 		assistantText := res.Text
+		ms.mu.Lock()
+		unattendedNow := ms.cfg.UnattendedMode
+		ms.mu.Unlock()
 		var decisions []AutonomousDecision
 		var decErrs []string
-		if cfg.UnattendedMode {
+		if unattendedNow {
 			decisions, decErrs = ParseAutonomousDecisions(assistantText)
 		}
 		if m.middleware != nil {
@@ -466,8 +623,14 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				ModelID:   cfg.ModelID,
 			}, assistantText)
 			if merr != nil {
+				if turnCtx.Err() != nil {
+					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+				}
 				return TurnResult{SessionID: req.SessionID}, merr
 			}
+		}
+		if turnCtx.Err() != nil {
+			return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 		}
 		if m.store != nil && len(decisions) > 0 {
 			decJSON, merr := json.Marshal(decisions)
@@ -503,6 +666,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			PromptSent:          fullPrompt,
 			StateDeltaAppended:  stateDeltaAppended,
 			Trace:               trace,
+			UnconsumedSteers:    unconsumedSteers,
 		}, nil
 	}
 
@@ -527,22 +691,38 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 func (m *WorkerManager) detachOrCancelDriver(ms *managedSession, drv EngineDriver, acpSID string) error {
 	m.mu.Lock()
 	ms.mu.Lock()
+	cfg := ms.cfg
+	if acpSID == "" {
+		acpSID = ms.acpSessionID
+	}
+	detached := false
 	if ms.driver == drv {
 		ms.driver = nil
 		ms.acpSessionID = ""
+		detached = true
 	}
 	ms.mu.Unlock()
-	refs, anyRunning := m.driverRefsLocked(drv)
-	shouldClose := refs == 0 && !anyRunning
+	refs, anyRunning := m.syncDriverRefsLocked(drv)
+	shouldClose := detached && refs == 0 && !anyRunning
 	m.mu.Unlock()
-	if shouldClose {
-		drv.Close()
-		return nil
+
+	var errs []error
+	if detached && drv != nil {
+		if shouldClose {
+			drv.Close()
+		} else if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+			errs = append(errs, serr)
+		}
 	}
-	if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
-		return serr
+	ms.steerMu.Lock()
+	ms.acceptingSteer = false
+	if acpSID != "" {
+		if cerr := CleanupSteerQueueOnly(context.Background(), cfg.RuntimeDir, cfg.SteerDir, acpSID); cerr != nil {
+			errs = append(errs, cerr)
+		}
 	}
-	return nil
+	ms.steerMu.Unlock()
+	return errors.Join(errs...)
 }
 
 func formatResponseLanguageBlock(lang string) string {

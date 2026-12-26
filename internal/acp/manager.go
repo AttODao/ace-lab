@@ -83,16 +83,19 @@ type TurnResult struct {
 	ReplanTriggered     bool
 	ReplanFingerprint   string
 	Trace               *TurnTrace
+	UnconsumedSteers    []string
 }
 
 // DeliveryResult reports whether a mid-turn Steer was delivered immediately or queued in prompt_queue.
 type DeliveryResult struct {
 	Mode    string // "steer" | "queue"
 	QueueID string
+	TurnSeq int
 }
 
 type managedSession struct {
 	mu                  sync.Mutex
+	steerMu             sync.Mutex
 	cfg                 SessionConfig
 	driver              EngineDriver
 	acpSessionID        string
@@ -101,6 +104,10 @@ type managedSession struct {
 	lastUnattended      bool
 	lastAgentLanguage   string
 	running             bool
+	acceptingSteer      bool
+	turnSeq             int
+	attemptSteers       []string
+	regGen              uint64
 	loadingSession      bool
 	reviewerPinDrv      EngineDriver
 	turnCancel          context.CancelFunc
@@ -239,6 +246,8 @@ type WorkerManager struct {
 	shuttingDown bool
 	sessions     map[string]*managedSession
 	driverPins   map[EngineDriver]int
+	driverRefs   map[EngineDriver]int
+	nextRegGen   uint64
 	forkCount    atomic.Int64
 	newCount     atomic.Int64
 }
@@ -256,6 +265,7 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 		sigtermGrace:    DefaultSIGTERMGrace,
 		sessions:        make(map[string]*managedSession),
 		driverPins:      make(map[EngineDriver]int),
+		driverRefs:      make(map[EngineDriver]int),
 	}
 	for _, opt := range opts {
 		if opt != nil {
@@ -313,17 +323,28 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	prev, existed := m.sessions[cfg.SessionID]
 	var prevCfg SessionConfig
 	var prevTracker *knowledge.SessionKnowledgeTracker
+	var prevReplan *ReplanTracker
+	var prevLastMode string
+	var prevLastUnattended bool
 	var prevLastAgentLang string
 	var prevPendingDeltas []string
+	var prevRegGen uint64
 	if existed {
 		prev.mu.Lock()
 		prevCfg = prev.cfg
 		prevTracker = prev.knowledgeTracker
+		prevReplan = prev.replanTracker
+		prevLastMode = prev.lastMode
+		prevLastUnattended = prev.lastUnattended
 		prevLastAgentLang = prev.lastAgentLanguage
 		prevPendingDeltas = append([]string(nil), prev.pendingDeltas...)
+		prevRegGen = prev.regGen
 		prev.mu.Unlock()
 	}
-	m.registerSessionLocked(cfg)
+	registered := m.registerSessionLocked(cfg)
+	registered.mu.Lock()
+	newRegGen := registered.regGen
+	registered.mu.Unlock()
 	m.mu.Unlock()
 
 	if mcpSrv != nil {
@@ -334,13 +355,24 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 			m.mu.Lock()
 			if existed {
 				prev.mu.Lock()
-				prev.cfg = prevCfg
-				prev.knowledgeTracker = prevTracker
-				prev.lastAgentLanguage = prevLastAgentLang
-				prev.pendingDeltas = prevPendingDeltas
+				if prev.regGen == newRegGen {
+					prev.cfg = prevCfg
+					prev.knowledgeTracker = prevTracker
+					prev.replanTracker = prevReplan
+					prev.lastMode = prevLastMode
+					prev.lastUnattended = prevLastUnattended
+					prev.lastAgentLanguage = prevLastAgentLang
+					prev.pendingDeltas = prevPendingDeltas
+					prev.regGen = prevRegGen
+				}
 				prev.mu.Unlock()
-			} else {
-				delete(m.sessions, cfg.SessionID)
+			} else if cur, ok := m.sessions[cfg.SessionID]; ok && cur == registered {
+				cur.mu.Lock()
+				same := cur.regGen == newRegGen && !cur.running && cur.driver == nil
+				cur.mu.Unlock()
+				if same {
+					delete(m.sessions, cfg.SessionID)
+				}
 			}
 			m.mu.Unlock()
 			return err
@@ -358,8 +390,171 @@ func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManage
 		mux.Handle("POST /internal/ipc/mcp", wrapMCPActivityKeepalive(mcpSrv.NewIPCHandler(), mgr))
 	}
 	if mgr != nil {
-		mux.HandleFunc("POST "+PreToolUseIPCPath, wrapPreToolUseActivity(NewPreToolUseIPCHandlerWithPolicy(mcpSrv, mgr.PreToolUsePolicyLookup), mgr))
-		mux.HandleFunc("POST "+SteerDrainedIPCPath, wrapPreToolUseActivity(NewSteerDrainedIPCHandler(mcpSrv, mgr), mgr))
+		mux.HandleFunc("POST "+PreToolUseIPCPath, wrapPreToolUseActivity(
+			NewPreToolUseIPCHandlerWithPolicyAndResolver(mcpSrv, mgr.PreToolUsePolicyLookup, mgr.ResolveACPSessionID),
+			mgr,
+		))
+		mux.HandleFunc("POST "+SteerDrainedIPCPath, wrapPreToolUseActivity(
+			wrapSteerDrainedRecorder(NewSteerDrainedIPCHandlerWithResolver(mcpSrv, mgr, mgr.ResolveACPSessionID), mgr),
+			mgr,
+		))
+	}
+}
+
+// syncDriverRefsLocked refreshes m.driverRefs[d] from active sessions and pins. Caller must hold m.mu.
+func (m *WorkerManager) syncDriverRefsLocked(d EngineDriver) (refs int, anyRunning bool) {
+	if d == nil {
+		return 0, false
+	}
+	refs, anyRunning = m.driverRefsLocked(d)
+	if m.driverRefs == nil {
+		m.driverRefs = make(map[EngineDriver]int)
+	}
+	if refs <= 0 {
+		delete(m.driverRefs, d)
+	} else {
+		m.driverRefs[d] = refs
+	}
+	return refs, anyRunning
+}
+
+// ResolveACPSessionID returns the ace-lab session ID that currently owns acpSessionID
+// for shared-driver IPC routing.
+func (m *WorkerManager) ResolveACPSessionID(acpSessionID string) (string, bool) {
+	if m == nil {
+		return "", false
+	}
+	target := strings.TrimSpace(acpSessionID)
+	if target == "" {
+		return "", false
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var fallback string
+	for sid, ms := range m.sessions {
+		if ms == nil {
+			continue
+		}
+		ms.mu.Lock()
+		match := ms.acpSessionID == target
+		if !match && ms.driver != nil && ms.acpSessionID == "" {
+			if sd, ok := ms.driver.(*acpStdioDriver); ok && sd.worker != nil {
+				match = sd.worker.ACPSessionID() == target
+			}
+		}
+		hasDriver := ms.driver != nil
+		ms.mu.Unlock()
+		if match {
+			if hasDriver {
+				return sid, true
+			}
+			if fallback == "" {
+				fallback = sid
+			}
+		}
+	}
+	if fallback != "" {
+		return fallback, true
+	}
+	return "", false
+}
+
+// QueueStateDelta appends delta to sessionID's pending <system-state-delta> slice for
+// injection on the next turn, creating a placeholder session entry if needed.
+func (m *WorkerManager) QueueStateDelta(sessionID, delta string) {
+	if m == nil {
+		return
+	}
+	sid := strings.TrimSpace(sessionID)
+	d := strings.TrimSpace(delta)
+	if sid == "" || d == "" {
+		return
+	}
+	m.mu.Lock()
+	ms, ok := m.sessions[sid]
+	if !ok || ms == nil {
+		m.nextRegGen++
+		ms = &managedSession{
+			cfg:                 SessionConfig{SessionID: sid},
+			pendingTouchedPaths: make(map[string]struct{}),
+			regGen:              m.nextRegGen,
+		}
+		m.sessions[sid] = ms
+	}
+	ms.mu.Lock()
+	ms.pendingDeltas = append(ms.pendingDeltas, d)
+	ms.mu.Unlock()
+	m.mu.Unlock()
+}
+
+func inspectSteerDrainedRequest(r *http.Request) (acpSID string, texts []string) {
+	if r.Body == nil {
+		return "", nil
+	}
+	origBody := r.Body
+	const maxSteerIPCBody = 1 << 20
+	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, maxSteerIPCBody+1))
+	r.Body = &restoredReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
+		orig:   origBody,
+	}
+	if err != nil || len(bodyBytes) == 0 || len(bodyBytes) > maxSteerIPCBody {
+		return "", nil
+	}
+	var req struct {
+		Texts             []string `json:"texts"`
+		ConversationID    string   `json:"conversationId,omitempty"`
+		ConversationIDAlt string   `json:"conversation_id,omitempty"`
+		SessionID         string   `json:"sessionId,omitempty"`
+		SessionIDAlt      string   `json:"session_id,omitempty"`
+		Params            *struct {
+			ConversationID    string `json:"conversationId,omitempty"`
+			ConversationIDAlt string `json:"conversation_id,omitempty"`
+			SessionID         string `json:"sessionId,omitempty"`
+			SessionIDAlt      string `json:"session_id,omitempty"`
+		} `json:"params,omitempty"`
+	}
+	if jerr := json.Unmarshal(bodyBytes, &req); jerr != nil {
+		return "", nil
+	}
+	for _, cand := range []string{req.ConversationID, req.ConversationIDAlt, req.SessionID, req.SessionIDAlt} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			acpSID = trimmed
+			break
+		}
+	}
+	if acpSID == "" && req.Params != nil {
+		for _, cand := range []string{req.Params.ConversationID, req.Params.ConversationIDAlt, req.Params.SessionID, req.Params.SessionIDAlt} {
+			if trimmed := strings.TrimSpace(cand); trimmed != "" {
+				acpSID = trimmed
+				break
+			}
+		}
+	}
+	return acpSID, req.Texts
+}
+
+func wrapSteerDrainedRecorder(next http.HandlerFunc, mgr *WorkerManager) http.HandlerFunc {
+	if mgr == nil {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		acpSID, texts := inspectSteerDrainedRequest(r)
+		capW := &mcpResponseCapture{
+			ResponseWriter: w,
+			limit:          0,
+		}
+		next(capW, r)
+		if capW.status == http.StatusOK && len(texts) > 0 {
+			headerSID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+			targetSID := resolveIPCSessionID(headerSID, acpSID, mgr.ResolveACPSessionID)
+			if targetSID != "" {
+				if targetSID != headerSID {
+					mgr.NotifySessionActivity(targetSID)
+				}
+				mgr.RecordSteerDrained(targetSID, texts...)
+			}
+		}
 	}
 }
 
@@ -586,7 +781,12 @@ func (m *WorkerManager) populatePersistedACPRef(cfg *SessionConfig) {
 		return
 	}
 	m.mu.Lock()
-	_, alreadyTracked := m.sessions[cfg.SessionID]
+	existing, alreadyTracked := m.sessions[cfg.SessionID]
+	if alreadyTracked && existing != nil {
+		existing.mu.Lock()
+		alreadyTracked = existing.replanTracker != nil
+		existing.mu.Unlock()
+	}
 	m.mu.Unlock()
 	if alreadyTracked {
 		return
@@ -666,9 +866,12 @@ func (m *WorkerManager) RecordTouchedPath(sessionID, rawPath string) {
 
 func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession {
 	if existing, ok := m.sessions[cfg.SessionID]; ok {
+		m.nextRegGen++
 		existing.mu.Lock()
+		existing.regGen = m.nextRegGen
 		preservedPrefix := existing.cfg.StaticPrefix
 		hasActiveOrResumable := existing.acpSessionID != ""
+		wasPlaceholder := existing.replanTracker == nil
 		existing.cfg = cfg
 		prevLang := strings.TrimSpace(existing.lastAgentLanguage)
 		nextLang := strings.TrimSpace(cfg.AgentLanguage)
@@ -680,6 +883,11 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		} else {
 			existing.knowledgeTracker = knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills)
 		}
+		if wasPlaceholder {
+			existing.replanTracker = NewReplanTracker(cfg.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan)
+			existing.lastMode = cfg.Mode
+			existing.lastUnattended = cfg.UnattendedMode
+		}
 		existing.lastAgentLanguage = nextLang
 		if existing.driver == nil && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
 			existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
@@ -690,12 +898,14 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		existing.mu.Unlock()
 		return existing
 	}
+	m.nextRegGen++
 	ms := &managedSession{
 		cfg:                 cfg,
 		acpSessionID:        strings.TrimSpace(cfg.ACPSessionRef),
 		lastMode:            cfg.Mode,
 		lastUnattended:      cfg.UnattendedMode,
 		lastAgentLanguage:   strings.TrimSpace(cfg.AgentLanguage),
+		regGen:              m.nextRegGen,
 		knowledgeTracker:    knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills),
 		replanTracker:       NewReplanTracker(cfg.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan),
 		pendingTouchedPaths: make(map[string]struct{}),
@@ -783,7 +993,7 @@ func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effo
 		} else {
 			m.driverPins[drv] = n
 		}
-		refs, anyRunning := m.driverRefsLocked(drv)
+		refs, anyRunning := m.syncDriverRefsLocked(drv)
 		if refs == 0 && !anyRunning {
 			closeDrv = true
 		}
@@ -879,14 +1089,14 @@ func (m *WorkerManager) ResetSessionForReplay(ctx context.Context, sessionID str
 	return nil
 }
 
-// SetUnattendedMode toggles unattended mode without rebuilding the frozen session prefix.
+// SetUnattendedMode toggles unattended mode without rebuilding the frozen session prefix
+// and propagates the live flag to any active driver implementing UnattendedSetter.
 func (m *WorkerManager) SetUnattendedMode(sessionID string, enabled bool) error {
 	ms, err := m.getSession(sessionID)
 	if err != nil {
 		return err
 	}
 	ms.mu.Lock()
-	defer ms.mu.Unlock()
 	if ms.cfg.UnattendedMode != enabled {
 		ms.cfg.UnattendedMode = enabled
 		ms.lastUnattended = enabled
@@ -894,6 +1104,13 @@ func (m *WorkerManager) SetUnattendedMode(sessionID string, enabled bool) error 
 			ms.pendingDeltas = append(ms.pendingDeltas, "Unattended mode enabled.")
 		} else {
 			ms.pendingDeltas = append(ms.pendingDeltas, "Unattended mode disabled.")
+		}
+	}
+	drv := ms.driver
+	ms.mu.Unlock()
+	if drv != nil {
+		if us, ok := drv.(UnattendedSetter); ok {
+			us.SetUnattended(enabled)
 		}
 	}
 	return nil
