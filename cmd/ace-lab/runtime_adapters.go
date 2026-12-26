@@ -29,6 +29,7 @@ import (
 )
 
 type executionStack struct {
+	configDir  string
 	broker     *policy.Broker
 	quotaGuard quota.Guard
 	execRouter *backendRouter
@@ -88,13 +89,9 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	}
 	acpMgr := acp.NewWorkerManager(acpOpts...)
 	mcpSrv.SetActivityHook(acpMgr.TouchSession)
-	stashDaemonFlowDeps(store, bus, func(d *daemonFlowDeps) {
-		d.quotaGuard = qg
-		d.acpMgr = acpMgr
-		d.configDir = configDir
-	})
 
 	return &executionStack{
+		configDir:  configDir,
 		broker:     broker,
 		quotaGuard: qg,
 		execRouter: execRouter,
@@ -103,54 +100,14 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	}, nil
 }
 
-type daemonFlowDeps struct {
-	quotaGuard quota.Guard
-	acpMgr     *acp.WorkerManager
-	configDir  string
-	ipcSock    string
-	aceBin     string
-}
-
-var (
-	daemonFlowDepsMu sync.Mutex
-	daemonFlowDepsBy = make(map[*db.Store]daemonFlowDeps)
-)
-
-func stashDaemonFlowDeps(store *db.Store, bus *notify.EventBus, update func(*daemonFlowDeps)) {
-	if store == nil || bus == nil || update == nil {
-		return
-	}
-	daemonFlowDepsMu.Lock()
-	d := daemonFlowDepsBy[store]
-	update(&d)
-	daemonFlowDepsBy[store] = d
-	daemonFlowDepsMu.Unlock()
-}
-
-func popDaemonFlowDeps(store *db.Store) (daemonFlowDeps, bool) {
-	if store == nil {
-		return daemonFlowDeps{}, false
-	}
-	daemonFlowDepsMu.Lock()
-	d, ok := daemonFlowDepsBy[store]
-	if ok {
-		delete(daemonFlowDepsBy, store)
-	}
-	daemonFlowDepsMu.Unlock()
-	return d, ok
-}
-
-func newDaemonFlowSelector(mgr *acp.WorkerManager, bundle config.Bundle, configDir, ipcSock, aceBin string) gate.Selector {
-	if mgr == nil {
-		return nil
-	}
+func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBin string) (acp.SessionConfig, bool) {
 	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
 	if !ok || strings.TrimSpace(binding.Engine) == "" {
-		return nil
+		return acp.SessionConfig{}, false
 	}
 	engSpec, ok := bundle.Engines.Engines[binding.Engine]
 	if !ok {
-		return nil
+		return acp.SessionConfig{}, false
 	}
 	prof := bundle.Profiles[binding.BehaviorProfile]
 	prof.EditStrategy.Mode = "read_only"
@@ -173,34 +130,61 @@ func newDaemonFlowSelector(mgr *acp.WorkerManager, bundle config.Bundle, configD
 	if lerr != nil {
 		loaded = knowledge.LoadedKnowledge{}
 	}
+	return acp.SessionConfig{
+		EngineID:       binding.Engine,
+		EngineSpec:     engSpec,
+		ModelID:        binding.Model,
+		Effort:         effort,
+		RoleID:         config.RoleReviewer,
+		Profile:        prof,
+		WorktreePath:   workDir,
+		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
+		KnowledgeRules: loaded.PathGatedRules,
+		ACECommand:     aceBin,
+		HookBinary:     aceBin,
+		IPCSock:        ipcSock,
+		RuntimeDir:     bundle.Daemon.RuntimeDir,
+		Mode:           "ask_plan",
+		PolicyContext: policy.SessionContext{
+			WorktreePath:           workDir,
+			Mode:                   "ask_plan",
+			EditStrategyMode:       "read_only",
+			BlockShellFileMutation: true,
+		},
+	}, true
+}
+
+func newDaemonFlowSelector(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) gate.Selector {
+	if mgr == nil {
+		return nil
+	}
+	baseCfg, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin)
+	if !ok {
+		return nil
+	}
 	return &gate.ACPAnonymousSelector{
 		Manager: mgr,
-		BaseCfg: acp.SessionConfig{
-			EngineID:       binding.Engine,
-			EngineSpec:     engSpec,
-			ModelID:        binding.Model,
-			Effort:         effort,
-			RoleID:         config.RoleReviewer,
-			Profile:        prof,
-			WorktreePath:   workDir,
-			StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
-			KnowledgeRules: loaded.PathGatedRules,
-			ACECommand:     aceBin,
-			HookBinary:     aceBin,
-			IPCSock:        ipcSock,
-			RuntimeDir:     bundle.Daemon.RuntimeDir,
-			Mode:           "ask_plan",
-			PolicyContext: policy.SessionContext{
-				WorktreePath:           workDir,
-				Mode:                   "ask_plan",
-				EditStrategyMode:       "read_only",
-				BlockShellFileMutation: true,
-			},
-		},
+		MCP:     mcpSrv,
+		BaseCfg: baseCfg,
 	}
 }
 
-func newDaemonFlowQuotaRemainingFunc(qg quota.Guard, bundle config.Bundle) func(ctx context.Context) (float64, error) {
+func newDaemonReviewer(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) gate.Reviewer {
+	if mgr == nil {
+		return nil
+	}
+	baseCfg, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin)
+	if !ok {
+		return nil
+	}
+	return &gate.ACPReviewer{
+		Manager: mgr,
+		MCP:     mcpSrv,
+		BaseCfg: baseCfg,
+	}
+}
+
+func newDaemonFlowQuotaFn(bundle config.Bundle, qg quota.Guard) func(ctx context.Context) (float64, error) {
 	return func(ctx context.Context) (float64, error) {
 		if qg == nil || bundle.Daemon.Quota.Mode == "unlimited" {
 			return 1.0, nil
@@ -233,16 +217,6 @@ func newDaemonFlowQuotaRemainingFunc(qg quota.Guard, bundle config.Bundle) func(
 		}
 		return minRem, nil
 	}
-}
-
-func wireDaemonFlowSelectSupport(engine *flow.FlowEngine, bundle config.Bundle, deps daemonFlowDeps) {
-	if engine == nil {
-		return
-	}
-	if sel := newDaemonFlowSelector(deps.acpMgr, bundle, deps.configDir, deps.ipcSock, deps.aceBin); sel != nil {
-		flow.WithSelector(sel)(engine)
-	}
-	flow.WithQuotaRemainingFunc(newDaemonFlowQuotaRemainingFunc(deps.quotaGuard, bundle))(engine)
 }
 
 func safeScratchSegment(sessionID string) string {
@@ -381,14 +355,6 @@ func newDaemonFlowAgentRunner(store *db.Store, bus *notify.EventBus, mgr *acp.Wo
 	r.inner = &flow.ACPAgentNodeRunner{
 		Manager: mgr,
 		Build:   r.buildSessionConfig,
-	}
-	if mgr != nil {
-		stashDaemonFlowDeps(store, bus, func(d *daemonFlowDeps) {
-			d.acpMgr = mgr
-			d.configDir = configDir
-			d.ipcSock = ipcSock
-			d.aceBin = aceBin
-		})
 	}
 	return r
 }
@@ -692,10 +658,6 @@ type daemonFlowController struct {
 }
 
 func newDaemonFlowController(engine *flow.FlowEngine, bundle config.Bundle, store *db.Store, bus *notify.EventBus) *daemonFlowController {
-	if engine != nil {
-		deps, _ := popDaemonFlowDeps(store)
-		wireDaemonFlowSelectSupport(engine, bundle, deps)
-	}
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	return &daemonFlowController{
 		engine:   engine,

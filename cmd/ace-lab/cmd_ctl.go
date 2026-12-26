@@ -505,7 +505,7 @@ func ctlReflect(args []string, stdout io.Writer) error {
 		payload["session_id"] = sid
 	}
 	if *limit > 0 {
-		payload["max_proposals"] = *limit
+		payload["limit"] = *limit
 	}
 	raw, err := doJSONRequestWithTimeout(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/reflect", payload, tok, 120*time.Second)
 	if err != nil {
