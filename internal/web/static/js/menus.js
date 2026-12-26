@@ -335,18 +335,11 @@
     openPopover('effort', html, { anchorEl: anchorEl || el('effort-btn'), placement: 'top-start', width: 204 });
   }
 
-  function findSettingsSlotInfo(slot) {
-    const slots = (state.settingsPayload && Array.isArray(state.settingsPayload.feature_slots))
-      ? state.settingsPayload.feature_slots
-      : [];
-    return slots.find((s) => s && s.slot === slot) || null;
-  }
-
   function isReadOnlyModelChoice(choice) {
     if (!choice || typeof choice !== 'object') return true;
     if (choice.read_only === true || choice.edit_strategy_mode === 'read_only') return true;
     if (choice.role === 'reviewer') return true;
-    const profId = String(choice.behavior_profile_id || '').trim();
+    const profId = String(choice.behavior_profile_id || choice.behavior_profile || '').trim();
     if (profId && state.opsData && state.opsData.engine_inspector && state.opsData.engine_inspector.profiles) {
       const prof = state.opsData.engine_inspector.profiles[profId];
       if (prof && prof.edit_strategy && prof.edit_strategy.mode === 'read_only') {
@@ -354,144 +347,6 @@
       }
     }
     return false;
-  }
-
-  function settingsModelChoices() {
-    let choices = availableModelChoices();
-    if (
-      choices.length === 0 &&
-      state.settingsPayload &&
-      Array.isArray(state.settingsPayload.available_models) &&
-      typeof AceLab.normalizeAvailableModel === 'function'
-    ) {
-      const seen = new Set();
-      choices = [];
-      for (const raw of state.settingsPayload.available_models) {
-        const norm = AceLab.normalizeAvailableModel(raw);
-        if (!norm || seen.has(norm.key)) continue;
-        seen.add(norm.key);
-        choices.push(norm);
-      }
-    }
-    return choices.filter((m) => !isReadOnlyModelChoice(m));
-  }
-
-  function openSettingsModelDropdown(anchorEl, slot) {
-    if (!slot) return;
-    const slotInfo = findSettingsSlotInfo(slot);
-    const savedOverride = state.settings && state.settings.feature_models && state.settings.feature_models[slot];
-    const overridden = slotInfo ? Boolean(slotInfo.overridden) : Boolean(savedOverride && savedOverride.model);
-    const baseline = (slotInfo && slotInfo.baseline) || {};
-    const effective = (slotInfo && slotInfo.effective) || (savedOverride ? {
-      model_id: savedOverride.model || '',
-      engine_id: savedOverride.engine || '',
-      behavior_profile_id: savedOverride.behavior_profile || '',
-      effort: savedOverride.effort || ''
-    } : {});
-
-    const baselineModelLabel = baseline.display_name || baseline.model_id || baseline.model || '';
-    const defaultPrefix = typeof AceLab.t === 'function' ? AceLab.t('settings.slot.use_config_default') : 'Config default';
-    const topLabel = baselineModelLabel ? `${defaultPrefix} (${baselineModelLabel})` : defaultPrefix;
-    const baselineSubParts = [];
-    if (baseline.model_id && baseline.model_id !== baselineModelLabel) baselineSubParts.push(baseline.model_id);
-    if (baseline.engine_id || baseline.engine) baselineSubParts.push(baseline.engine_id || baseline.engine);
-    const topSubHTML = baselineSubParts.length
-      ? `<span class="menu-item-sub">${esc(baselineSubParts.join(' · '))}</span>`
-      : '';
-
-    const topItem = `<button type="button" class="menu-item" role="option" aria-selected="${!overridden ? 'true' : 'false'}" data-action="settings-select-model" data-slot="${esc(slot)}" data-model="" data-engine="">
-      <span class="menu-item-col">
-        <span><strong>${esc(topLabel)}</strong></span>
-        ${topSubHTML}
-      </span>
-      ${!overridden ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
-    </button>`;
-
-    const effModel = effective.model_id || effective.model || '';
-    const effEngine = effective.engine_id || effective.engine || '';
-    const choices = settingsModelChoices();
-    const emptyMsg = typeof AceLab.t === 'function' ? AceLab.t('settings.slot.no_models') : 'No models available in catalog.';
-    const rows = choices.length > 0
-      ? choices.map((m) => {
-        const isActive = Boolean(
-          overridden &&
-          m.model_id === effModel &&
-          (!effEngine || !m.engine_id || m.engine_id === effEngine)
-        );
-        const primaryLabel = m.display_name || m.model_id;
-        const subParts = [];
-        if (m.display_name && m.display_name !== m.model_id) {
-          subParts.push(`<span>${esc(m.model_id)}</span>`);
-        }
-        if (m.engine_id) {
-          subParts.push(`<span class="menu-item-meta">${esc(m.engine_id)}</span>`);
-        }
-        if (m.vision) {
-          subParts.push('<span class="menu-badge-purple">Vision</span>');
-        }
-        if (m.steer) {
-          subParts.push('<span class="menu-badge-warn">Steer</span>');
-        }
-        const subHTML = subParts.length
-          ? `<span class="menu-item-sub">${subParts.join(' ')}</span>`
-          : '';
-        return `<button type="button" class="menu-item" role="option" aria-selected="${isActive ? 'true' : 'false'}" data-action="settings-select-model" data-slot="${esc(slot)}" data-model="${esc(m.model_id)}" data-engine="${esc(m.engine_id || '')}" data-profile="${esc(m.behavior_profile_id || '')}" data-effort="${esc(m.default_effort || '')}">
-          <span class="menu-item-col">
-            <span><strong>${esc(primaryLabel)}</strong></span>
-            ${subHTML}
-          </span>
-          ${isActive ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
-        </button>`;
-      }).join('')
-      : `<div class="sb-empty">${esc(emptyMsg)}</div>`;
-
-    const html = `${topItem}<div class="menu-sep"></div>${rows}`;
-    openPopover(`settings-model-${slot}`, html, {
-      anchorEl,
-      placement: 'bottom-end',
-      width: 320,
-      role: 'listbox'
-    });
-  }
-
-  function openSettingsEffortDropdown(anchorEl, slot) {
-    if (!slot) return;
-    const slotInfo = findSettingsSlotInfo(slot);
-    const savedOverride = state.settings && state.settings.feature_models && state.settings.feature_models[slot];
-    const eff = (slotInfo && slotInfo.effective) || (savedOverride ? {
-      model_id: savedOverride.model || '',
-      engine_id: savedOverride.engine || '',
-      effort: savedOverride.effort || ''
-    } : {});
-    const effModel = eff.model_id || eff.model || '';
-    const effEngine = eff.engine_id || eff.engine || '';
-    let choice = findModelChoice(effModel, effEngine);
-    if (!choice && effModel) {
-      const choices = settingsModelChoices();
-      choice = choices.find((c) => c.model_id === effModel && (!effEngine || c.engine_id === effEngine))
-        || choices.find((c) => c.model_id === effModel)
-        || null;
-    }
-    if (!choice || !Array.isArray(choice.efforts) || choice.efforts.length === 0) return;
-
-    const curEffort = typeof AceLab.resolveEffortForModel === 'function'
-      ? AceLab.resolveEffortForModel(choice, eff.effort || '')
-      : String(eff.effort || '').trim().toLowerCase();
-    const sectionLabel = typeof AceLab.t === 'function' ? AceLab.t('settings.slot.effort_label') : 'Reasoning effort';
-    const rows = choice.efforts.map((e) => {
-      const same = e === curEffort;
-      return `<button type="button" class="menu-item" role="option" aria-selected="${same ? 'true' : 'false'}" data-action="settings-select-effort" data-slot="${esc(slot)}" data-effort="${esc(e)}">
-        <span class="menu-item-left"><span>${esc(formatEffortLabel(e))}</span></span>
-        ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
-      </button>`;
-    }).join('');
-    const html = `<div class="menu-section-label">${esc(sectionLabel.toUpperCase())}</div>${rows}`;
-    openPopover(`settings-effort-${slot}`, html, {
-      anchorEl,
-      placement: 'bottom-end',
-      width: 204,
-      role: 'listbox'
-    });
   }
 
   function openWorkersPopover(anchorEl) {
@@ -1058,8 +913,7 @@
     openSessionMenuDropdown,
     openModelDropdown,
     openEffortDropdown,
-    openSettingsModelDropdown,
-    openSettingsEffortDropdown,
+    isReadOnlyModelChoice,
     openWorkersPopover,
     openFlowRunDropdown,
     openPhoneComposePopover,

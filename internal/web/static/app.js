@@ -22,6 +22,14 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  function tr(key, fallback) {
+    if (typeof AceLab.t === 'function') {
+      const val = AceLab.t(key);
+      if (val && val !== key) return val;
+    }
+    return fallback !== undefined ? fallback : key;
+  }
+
   function parseBootViewFromHash() {
     let rawHash = '';
     try {
@@ -596,14 +604,14 @@
     const cur = currentSlotBinding(slotName);
     const base = (slotView && slotView.baseline) || {};
     const baseLabel = base.display_name || base.model_id || '';
-    const tr = (k) => (typeof AceLab.t === 'function' ? AceLab.t(k) : k);
-    const choices = typeof AceLab.settingsAvailableModels === 'function'
+    const rawChoices = typeof AceLab.settingsAvailableModels === 'function'
       ? AceLab.settingsAvailableModels()
       : (typeof AceLab.availableModelChoices === 'function' ? AceLab.availableModelChoices() : []);
+    const choices = rawChoices.filter((m) => !(typeof AceLab.isReadOnlyModelChoice === 'function' && AceLab.isReadOnlyModelChoice(m)));
 
     const defaultRow = `<button type="button" class="menu-item" data-action="settings-reset-slot" data-slot="${esc(slotName)}">
       <span class="menu-item-col">
-        <span><strong>${esc(tr('settings.slot.use_config_default'))}</strong></span>
+        <span><strong>${esc(tr('settings.slot.use_config_default', 'Config default'))}</strong></span>
         ${baseLabel ? `<span class="menu-item-sub">${esc(baseLabel)}</span>` : ''}
       </span>
       ${!isOverridden ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
@@ -616,7 +624,13 @@
         const metaParts = [];
         if (m.display_name && m.display_name !== m.model_id) metaParts.push(m.model_id);
         if (m.engine_id) metaParts.push(m.engine_id);
-        const subHTML = metaParts.length ? `<span class="menu-item-sub">${esc(metaParts.join(' · '))}</span>` : '';
+        const capParts = [];
+        if (m.vision) capParts.push(`<span class="menu-item-meta">${esc('Vision')}</span>`);
+        if (m.steer) capParts.push(`<span class="menu-item-meta">${esc('Steer')}</span>`);
+        const subChunks = [];
+        if (metaParts.length) subChunks.push(`<span>${esc(metaParts.join(' · '))}</span>`);
+        if (capParts.length) subChunks.push(capParts.join(' · '));
+        const subHTML = subChunks.length ? `<span class="menu-item-sub">${subChunks.join(' · ')}</span>` : '';
         return `<button type="button" class="menu-item" data-action="settings-select-model" data-slot="${esc(slotName)}" data-model-id="${esc(m.model_id)}" data-engine-id="${esc(m.engine_id || '')}" data-profile-id="${esc(m.behavior_profile_id || '')}" data-default-effort="${esc(m.default_effort || '')}">
           <span class="menu-item-col">
             <span><strong>${esc(primaryLabel)}</strong></span>
@@ -625,9 +639,9 @@
           ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
         </button>`;
       }).join('')
-      : `<div class="sb-empty">${esc(tr('settings.slot.no_models'))}</div>`;
+      : `<div class="sb-empty">${esc(tr('settings.slot.no_models', 'No models available in catalog.'))}</div>`;
 
-    const html = `<div class="menu-section-label">${esc(tr('settings.slot.model_label'))}</div>${defaultRow}<div class="menu-sep"></div>${modelRows}`;
+    const html = `<div class="menu-section-label">${esc(tr('settings.slot.model_label', 'Model'))}</div>${defaultRow}<div class="menu-sep"></div>${modelRows}`;
     AceLab.openPopover(`settings-model-${slotName}`, html, { anchorEl, placement: 'bottom-end', width: 320 });
   }
 
@@ -642,7 +656,6 @@
       ? AceLab.resolveEffortForModel(choice, cur.effort || '')
       : (cur.effort || '');
     const fmt = typeof AceLab.formatEffortLabel === 'function' ? AceLab.formatEffortLabel : (e) => e;
-    const tr = (k) => (typeof AceLab.t === 'function' ? AceLab.t(k) : k);
     const rows = choice.efforts.map((eff) => {
       const same = eff === curEffort;
       return `<button type="button" class="menu-item" data-action="settings-select-effort" data-slot="${esc(slotName)}" data-effort="${esc(eff)}">
@@ -650,7 +663,7 @@
         ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
       </button>`;
     }).join('');
-    const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label'))}</div>${rows}`;
+    const html = `<div class="menu-section-label">${esc(tr('settings.slot.effort_label', 'Reasoning effort'))}</div>${rows}`;
     AceLab.openPopover(`settings-effort-${slotName}`, html, { anchorEl, placement: 'bottom-end', width: 204 });
   }
 
@@ -720,21 +733,22 @@
         NotifCtor = null;
       }
       if (typeof NotifCtor !== 'function') {
-        showToast('Browser notifications are unavailable in this browser.', true);
+        showToast(tr('settings.toast.notify_unavailable', 'Browser notifications are unavailable in this browser.'), true);
         if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
         return;
       }
       if (NotifCtor.permission === 'granted') {
         dispatchSettingsPatch({ notify_browser: true });
+        showToast(tr('settings.toast.notify_enabled', 'Browser notifications enabled'));
         return;
       }
       if (NotifCtor.permission === 'denied') {
-        showToast('Browser notifications are blocked in browser permissions.', true);
+        showToast(tr('settings.toast.notify_denied', 'Browser notifications are blocked in browser permissions.'), true);
         if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
         return;
       }
       if (typeof NotifCtor.requestPermission !== 'function') {
-        showToast('Browser notifications cannot request permission here.', true);
+        showToast(tr('settings.toast.notify_unavailable', 'Browser notifications are unavailable in this browser.'), true);
         if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
         return;
       }
@@ -742,19 +756,20 @@
       try {
         permResult = NotifCtor.requestPermission();
       } catch (err) {
-        showToast('Failed to request browser notification permission.', true);
+        showToast(tr('settings.toast.notify_not_granted', 'Browser notification permission was not granted.'), true);
         if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
         return;
       }
       Promise.resolve(permResult).then((perm) => {
         if (perm === 'granted') {
           dispatchSettingsPatch({ notify_browser: true });
+          showToast(tr('settings.toast.notify_enabled', 'Browser notifications enabled'));
         } else {
-          showToast('Browser notification permission was not granted.', true);
+          showToast(tr('settings.toast.notify_not_granted', 'Browser notification permission was not granted.'), true);
           if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
         }
       }).catch(() => {
-        showToast('Failed to request browser notification permission.', true);
+        showToast(tr('settings.toast.notify_not_granted', 'Browser notification permission was not granted.'), true);
         if (typeof AceLab.renderSettingsView === 'function') AceLab.renderSettingsView();
       });
     },
@@ -768,20 +783,22 @@
         NotifCtor = null;
       }
       if (typeof NotifCtor !== 'function' || NotifCtor.permission !== 'granted') {
-        showToast('Grant browser notification permission first.', true);
+        showToast(tr('settings.toast.notify_need_permission', 'Grant browser notification permission first.'), true);
         return;
       }
-      const title = typeof AceLab.t === 'function' ? AceLab.t('settings.notify_test.title') : 'ace-lab notification test';
-      const body = typeof AceLab.t === 'function' ? AceLab.t('settings.notify_test.body') : 'Browser notifications are working.';
+      const title = tr('settings.toast.notify_test_title', tr('settings.notify_test.title', 'ace-lab notification test'));
+      const body = tr('settings.toast.notify_test_body', tr('settings.notify_test.body', 'Browser notifications are working.'));
       if (typeof AceLab.triggerBrowserNotification === 'function') {
         AceLab.triggerBrowserNotification(title, body, { forceBrowser: true });
       }
-      showToast('Test notification sent');
+      showToast(tr('settings.toast.notify_test_sent', 'Test notification sent'));
     },
     'settings-test-sound': () => {
       const played = typeof AceLab.playNotificationChime === 'function' && AceLab.playNotificationChime();
-      if (!played) {
-        showToast('Audio playback unavailable in this browser.', true);
+      if (played) {
+        showToast(tr('settings.toast.sound_played', 'Notification chime played'));
+      } else {
+        showToast(tr('settings.toast.sound_unavailable', 'Audio playback unavailable in this browser.'), true);
       }
     },
     'settings-open-model': (target) => {
@@ -803,8 +820,12 @@
         ? AceLab.findSettingsModelChoice(modelId, engineId)
         : (typeof AceLab.findModelChoice === 'function' ? AceLab.findModelChoice(modelId, engineId) : null);
       const cur = currentSlotBinding(slot);
+      const sameModel = Boolean(cur && cur.model_id === modelId && (!engineId || cur.engine_id === engineId));
+      const preferredEffort = sameModel
+        ? (cur.effort || '')
+        : ((target.dataset && target.dataset.defaultEffort) || (choice && choice.default_effort) || '');
       const resolvedEffort = choice && typeof AceLab.resolveEffortForModel === 'function'
-        ? AceLab.resolveEffortForModel(choice, cur.effort || (target.dataset && target.dataset.defaultEffort) || '')
+        ? AceLab.resolveEffortForModel(choice, preferredEffort)
         : '';
       dispatchSettingsPatch({
         feature_models: {
