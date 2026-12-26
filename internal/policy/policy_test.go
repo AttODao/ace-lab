@@ -816,3 +816,80 @@ func TestBlockShellFileMutationDetectorWithPositiveControls(t *testing.T) {
 		}
 	}
 }
+
+func TestDenyGlobsMatchPreSymlinkAndResolvedPaths(t *testing.T) {
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+	root := t.TempDir()
+	wt := filepath.Join(root, "wt")
+	secretsTarget := filepath.Join(root, "secrets.d", "1")
+	secretsLink := filepath.Join(root, "secrets")
+	for _, d := range []string{wt, secretsTarget} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	if err := os.Symlink(secretsTarget, secretsLink); err != nil {
+		t.Fatalf("symlink %s -> %s: %v", secretsLink, secretsTarget, err)
+	}
+	if err := os.WriteFile(filepath.Join(secretsTarget, "token"), []byte("TOPSECRET"), 0o600); err != nil {
+		t.Fatalf("write token: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "safe.txt"), []byte("ok\n"), 0o644); err != nil {
+		t.Fatalf("write safe.txt: %v", err)
+	}
+	if err := os.Symlink(secretsLink, filepath.Join(wt, "link_to_secrets")); err != nil {
+		t.Fatalf("symlink link_to_secrets: %v", err)
+	}
+
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir: dataDir,
+			Approvals: config.ApprovalsConfig{
+				DenyGlobs: []string{secretsLink + "/**"},
+			},
+		},
+		policy.WithConfigDir(cfgDir),
+		policy.WithHomeDir(homeDir),
+	)
+	projID := "demo"
+	sctx := policy.SessionContext{
+		SessionID:          "s1",
+		PrimaryProjectID:   &projID,
+		WorktreePath:       wt,
+		LinkedProjectPaths: []string{secretsTarget},
+		Mode:               "act",
+	}
+
+	deniedPaths := []string{
+		filepath.Join(secretsLink, "token"),
+		filepath.Join(wt, "link_to_secrets", "token"),
+	}
+	for _, p := range deniedPaths {
+		for _, kind := range []policy.AccessKind{policy.AccessRead, policy.AccessWrite} {
+			err := broker.CheckPathAccess(sctx, p, kind)
+			if !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "deny glob") {
+				t.Fatalf("CheckPathAccess(%q, %v) got err=%v, want ErrPolicyDenied mentioning deny glob", p, kind, err)
+			}
+		}
+	}
+
+	deniedShell := []string{
+		"KEY=" + filepath.Join(secretsLink, "token") + " ls",
+		"cat " + filepath.Join(secretsLink, "token"),
+		"cat ./link_to_secrets/token",
+	}
+	for _, cmd := range deniedShell {
+		err := broker.CheckShellCommand(sctx, cmd)
+		if !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "deny glob") {
+			t.Fatalf("CheckShellCommand(%q) got err=%v, want ErrPolicyDenied mentioning deny glob", cmd, err)
+		}
+	}
+
+	// Positive controls: unaffected files inside worktree remain allowed.
+	if err := broker.CheckPathAccess(sctx, filepath.Join(wt, "safe.txt"), policy.AccessRead); err != nil {
+		t.Fatalf("positive CheckPathAccess safe.txt unexpectedly denied: %v", err)
+	}
+	if err := broker.CheckShellCommand(sctx, "cat ./safe.txt"); err != nil {
+		t.Fatalf("positive CheckShellCommand safe.txt unexpectedly denied: %v", err)
+	}
+}

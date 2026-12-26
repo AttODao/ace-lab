@@ -85,7 +85,7 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 			if cand == "" || strings.HasPrefix(cand, "http://") || strings.HasPrefix(cand, "https://") {
 				continue
 			}
-			canon, cerr := b.ResolveCanonicalPath(sessionCtx.WorktreePath, cand)
+			canon, logicalPaths, cerr := b.resolveCanonicalPathWithLogical(sessionCtx.WorktreePath, cand)
 			if cerr != nil {
 				// Only fail on explicit path-like strings or existing symlink loops.
 				if strings.ContainsRune(cand, '/') || strings.HasPrefix(cand, "~") || strings.Contains(cerr.Error(), "symlink loop") {
@@ -93,7 +93,7 @@ func (b *Broker) checkShellCommandDepth(sessionCtx SessionContext, cmd string, d
 				}
 				continue
 			}
-			if denied, pat, merr := b.matchesDenyGlobs(canon); merr != nil {
+			if denied, pat, merr := b.matchesAnyDenyGlobs(canon, logicalPaths); merr != nil {
 				return merr
 			} else if denied {
 				return fmt.Errorf("%w: shell arg %q matches deny glob %q", ErrPolicyDenied, cand, pat)
