@@ -339,14 +339,20 @@ func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
 		prof.WorkflowPolicy.ReviewStrictness = "mandatory"
 	}
 
+	pctx := s.buildPolicyContext(ctx, row)
+	pctx.Mode = "ask_plan"
+	pctx.EditStrategyMode = "read_only"
+	pctx.BlockShellFileMutation = true
+
 	res, err := s.gateRunner.Run(ctx, gate.GateRunRequest{
-		SessionID:    row.ID,
-		TurnSeq:      max(row.TurnCount, 1),
-		WorktreePath: row.WorktreePath,
-		RepoConfig:   repoCfg,
-		Profile:      prof,
-		ChangedFiles: changedFiles,
-		ChangedLines: changedLines,
+		SessionID:     row.ID,
+		TurnSeq:       max(row.TurnCount, 1),
+		WorktreePath:  row.WorktreePath,
+		RepoConfig:    repoCfg,
+		Profile:       prof,
+		PolicyContext: &pctx,
+		ChangedFiles:  changedFiles,
+		ChangedLines:  changedLines,
 	})
 	if err != nil &&
 		!errors.Is(err, gate.ErrReviewerBlocked) &&
