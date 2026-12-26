@@ -6,7 +6,7 @@
     state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch,
     touchMRU, orderedProjects, projectByID, findSessionByID, activeSessionObj,
     lowestQuota, isPhoneViewport, isFlowCreatedSession, isSessionVisibleInList,
-    flowCreatedSessionCount, setHideFlowSessions
+    flowCreatedSessionCount, setHideFlowSessions, t
   } = AceLab;
 
   function ico(name, size) {
@@ -51,17 +51,17 @@
 
   function projectFilterLabelHTML() {
     if (state.projectFilter === 'ALL') {
-      return `<span>All projects</span>`;
+      return `<span>${esc(t('sidebar.all_projects'))}</span>`;
     }
     if (state.projectFilter === 'GENERAL') {
-      return `${monogramHTML('GN', 'neutral')}<span>General</span>`;
+      return `${monogramHTML('GN', 'neutral')}<span>${esc(t('sidebar.general'))}</span>`;
     }
     const proj = orderedProjects().find((p) => p.monogram === state.projectFilter);
     if (proj) {
       return `${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)}</span>`;
     }
     state.projectFilter = 'ALL';
-    return `<span>All projects</span>`;
+    return `<span>${esc(t('sidebar.all_projects'))}</span>`;
   }
 
   function renderProjectFilterOptions() {
@@ -126,32 +126,32 @@
     const proj = d.primary_project_id ? projectByID(d.primary_project_id) : null;
     const mono = proj ? proj.monogram : 'GN';
     const tone = proj ? safeTone(proj.accent_token) : 'neutral';
-    const projName = proj ? proj.display_name : 'General';
+    const projName = proj ? proj.display_name : t('sidebar.general');
     const active = Boolean(!state.currentSessionId && state.draft && state.draft.id === d.id);
     const title = d.title || AceLab.deriveDraftTitle(d);
     const preview = String(d.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
-    const sub = preview || (Array.isArray(d.attachments) && d.attachments.length ? `${d.attachments.length} attachment(s)` : 'saved draft');
+    const sub = preview || (Array.isArray(d.attachments) && d.attachments.length ? `${d.attachments.length} attachment(s)` : t('sidebar.saved_draft'));
     return `<div class="draft-session-item${active ? ' active' : ''}" data-accent="${tone}" data-draft-id="${esc(d.id)}">
       <button type="button" class="draft-row-main" data-action="resume-draft" data-draft-id="${esc(d.id)}">
-        <div class="sess-line1">${monogramHTML(mono, tone)}<span class="sess-title">${esc(title)}</span><span class="draft-badge">DRAFT</span></div>
+        <div class="sess-line1">${monogramHTML(mono, tone)}<span class="sess-title">${esc(title)}</span><span class="draft-badge">${esc(t('sidebar.draft_badge'))}</span></div>
         <div class="sess-line2"><span>${esc(projName)}</span><span>·</span><span>${esc(sub)}</span></div>
       </button>
-      <button type="button" class="close-btn sm draft-discard-btn" data-action="discard-draft" data-draft-id="${esc(d.id)}" aria-label="Discard draft" title="Discard draft">${ico('close-sm', 13)}</button>
+      <button type="button" class="close-btn sm draft-discard-btn" data-action="discard-draft" data-draft-id="${esc(d.id)}" aria-label="${esc(t('sidebar.discard_draft'))}" title="${esc(t('sidebar.discard_draft'))}">${ico('close-sm', 13)}</button>
     </div>`;
   }
 
   function renderSidebarSectionsHTML() {
     const drafts = filteredNewDrafts();
     const draftsSecHTML = drafts.length
-      ? `<div class="sb-sec"><div class="sb-head"><span>DRAFTS</span><span class="tabular">${drafts.length}</span></div>${drafts.map(buildDraftRowHTML).join('')}</div>`
+      ? `<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.drafts'))}</span><span class="tabular">${drafts.length}</span></div>${drafts.map(buildDraftRowHTML).join('')}</div>`
       : '';
 
     if (state.searchResults !== null) {
       const rows = state.searchResults.filter(isSessionVisibleInList);
       const body = rows.length
         ? rows.map((s) => buildSessionRowHTML(s, s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored')).join('')
-        : `<div class="sb-empty">No matching sessions.</div>`;
-      return `${draftsSecHTML}<div class="sb-sec"><div class="sb-head"><span>RESULTS</span><span class="tabular">${rows.length}</span></div>${body}</div>`;
+        : `<div class="sb-empty">${esc(t('sidebar.no_matches'))}</div>`;
+      return `${draftsSecHTML}<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.results'))}</span><span class="tabular">${rows.length}</span></div>${body}</div>`;
     }
 
     const filterFn = (s) => {
@@ -175,12 +175,12 @@
       parts.push(draftsSecHTML);
     }
     if (attn.length) {
-      parts.push(`<div class="sb-sec"><div class="sb-head"><span>NEEDS ATTENTION</span><span class="sb-head-attn tabular">${attn.length}</span></div>${attn.map((s) => buildSessionRowHTML(s, true)).join('')}</div>`);
+      parts.push(`<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.needs_attention'))}</span><span class="sb-head-attn tabular">${attn.length}</span></div>${attn.map((s) => buildSessionRowHTML(s, true)).join('')}</div>`);
     }
     if (active.length) {
-      parts.push(`<div class="sb-sec"><div class="sb-head"><span>ACTIVE NOW</span><span class="tabular">${active.length}</span></div>${active.map((s) => buildSessionRowHTML(s, false)).join('')}</div>`);
+      parts.push(`<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.active_now'))}</span><span class="tabular">${active.length}</span></div>${active.map((s) => buildSessionRowHTML(s, false)).join('')}</div>`);
     }
-    parts.push(`<div class="sb-sec"><div class="sb-head"><span>RECENT</span><span class="tabular">${recent.length}</span></div>${recent.length ? recent.map((s) => buildSessionRowHTML(s, false)).join('') : '<div class="sb-empty">No recent sessions.</div>'}</div>`);
+    parts.push(`<div class="sb-sec"><div class="sb-head"><span>${esc(t('sidebar.recent'))}</span><span class="tabular">${recent.length}</span></div>${recent.length ? recent.map((s) => buildSessionRowHTML(s, false)).join('') : `<div class="sb-empty">${esc(t('sidebar.no_recent'))}</div>`}</div>`);
     return parts.join('');
   }
 
@@ -200,23 +200,23 @@
     const phoneHost = el('phone-sessions-host');
     if (phoneHost) {
       const clearBtn = state.searchQuery.trim()
-        ? `<button type="button" class="close-btn sm" data-action="clear-search" aria-label="Clear search">${ico('close-sm', 14)}</button>`
+        ? `<button type="button" class="close-btn sm" data-action="clear-search" aria-label="${esc(t('sidebar.clear_search'))}">${ico('close-sm', 14)}</button>`
         : '';
       const phoneHTML = `
         <div class="sb-top-row phone-sb-top">
           <div class="search-field">
             ${ico('search', 14)}
-            <input type="search" class="search-in" data-phone-search="1" placeholder="Search sessions…" aria-label="Search sessions" value="${esc(state.searchQuery)}" autocomplete="off" />
+            <input type="search" class="search-in" data-phone-search="1" placeholder="${esc(t('sidebar.search_sessions_placeholder'))}" aria-label="${esc(t('sidebar.search_sessions_placeholder'))}" value="${esc(state.searchQuery)}" autocomplete="off" />
             ${clearBtn}
           </div>
-          <button type="button" class="btn primary sm" data-action="open-new-menu" aria-label="New session">${ico('plus', 14)}<span>New</span>${ico('chevron-down', 12)}</button>
+          <button type="button" class="btn primary sm" data-action="open-new-menu" aria-label="${esc(t('sidebar.new_session'))}">${ico('plus', 14)}<span>${esc(t('sidebar.new'))}</span>${ico('chevron-down', 12)}</button>
         </div>
         <div class="sb-filter-row phone-sb-filter">
-          <button type="button" class="filter-dropdown-btn" data-action="open-filter-menu" aria-label="Filter by project" aria-haspopup="listbox" aria-expanded="false">
+          <button type="button" class="filter-dropdown-btn" data-action="open-filter-menu" aria-label="${esc(t('sidebar.filter_project'))}" aria-haspopup="listbox" aria-expanded="false">
             <span class="filter-dropdown-left">${projectFilterLabelHTML()}</span>
             ${ico('chevron-down', 13)}
           </button>
-          <button type="button" class="btn ghost sm flow-sess-toggle${state.hideFlowSessions ? ' is-hiding' : ''}" data-action="toggle-flow-sessions" aria-pressed="${state.hideFlowSessions ? 'true' : 'false'}" aria-label="Toggle flow worker sessions" title="Show or hide flow-created worker sessions">${ico('flow', 13)}<span>${esc(flowToggleLabel())}</span></button>
+          <button type="button" class="btn ghost sm flow-sess-toggle${state.hideFlowSessions ? ' is-hiding' : ''}" data-action="toggle-flow-sessions" aria-pressed="${state.hideFlowSessions ? 'true' : 'false'}" aria-label="${esc(t('sidebar.toggle_flow_sessions'))}" title="${esc(t('sidebar.toggle_flow_sessions_title'))}">${ico('flow', 13)}<span>${esc(flowToggleLabel())}</span></button>
         </div>
         <div class="sb-sections">${sectionsHTML}</div>`;
       setHTMLIfChanged(phoneHost, phoneHTML);
@@ -224,7 +224,12 @@
 
     const attnCount = (state.sessionsBuckets.needs_attention || []).filter(isSessionVisibleInList).length;
     const bnavLabel = el('bnav-sessions-label');
-    if (bnavLabel) bnavLabel.textContent = attnCount > 0 ? `Sessions (${attnCount})` : 'Sessions';
+    if (bnavLabel) bnavLabel.textContent = t('nav.sessions');
+    const bnavBadge = el('bnav-sessions-badge');
+    if (bnavBadge) {
+      bnavBadge.hidden = attnCount === 0;
+      bnavBadge.textContent = attnCount > 99 ? '99+' : String(attnCount);
+    }
     const chatDot = el('rail-chat-dot');
     if (chatDot) chatDot.hidden = attnCount === 0;
 
@@ -315,17 +320,20 @@
     const defRef = state.defaultRoleModel || (choices.length > 0 ? choices[0] : null);
     const defChoice = defRef ? AceLab.findModelChoice(defRef.model_id, defRef.engine_id) : null;
     const defEffort = AceLab.resolveEffortForModel(defChoice, defRef ? defRef.effort : '');
+    const defMode = (state.settings && state.settings.default_mode === 'ask_plan') ? 'ask_plan' : 'act';
+    const defUnattended = Boolean(state.settings && state.settings.default_unattended);
     const nowMs = Date.now();
 
     state.draft = {
       id: `draft-${nowMs}-${Math.random().toString(36).slice(2, 7)}`,
       primary_project_id: projectID || null,
       linked_project_ids: [],
-      title: projectID ? (projectByID(projectID)?.display_name || 'New session') : 'General',
+      title: projectID ? (projectByID(projectID)?.display_name || t('sidebar.new_session')) : t('sidebar.general'),
       text: '',
       attachments: [],
-      mode: 'act',
-      unattended_mode: false,
+      mode: defMode,
+      unattended_mode: defUnattended,
+      user_overridden_controls: false,
       role_id: 'implementer',
       model_id: defRef ? (defRef.model_id || null) : null,
       engine_id: defRef ? (defRef.engine_id || null) : null,
@@ -335,8 +343,8 @@
       created_at: nowMs,
       updated_at: nowMs
     };
-    state.draftMode = 'act';
-    state.draftUnattended = false;
+    state.draftMode = defMode;
+    state.draftUnattended = defUnattended;
     state.currentSessionId = null;
     state.currentSession = null;
     state.liveTurns = {};
