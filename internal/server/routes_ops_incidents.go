@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -27,6 +29,7 @@ func (s *Server) registerOpsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/ops", s.handleGetOps)
 	s.mux.HandleFunc("POST /api/v1/ops/gc", s.handleOpsGC)
 	s.mux.HandleFunc("POST /api/v1/ops/reflect", s.handleOpsReflect)
+	s.mux.HandleFunc("POST /api/v1/sessions/{id}/review", s.handleSessionReview)
 	s.mux.HandleFunc("POST /api/v1/proposals/{id}/approve", s.handleApproveProposal)
 	s.mux.HandleFunc("POST /api/v1/proposals/{id}/reject", s.handleRejectProposal)
 	s.mux.HandleFunc("POST /api/v1/incidents/ingest", s.handleIngestIncident)
@@ -183,6 +186,154 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func inspectGitChangedFiles(ctx context.Context, wt string) ([]string, int) {
+	wt = strings.TrimSpace(wt)
+	if wt == "" {
+		return nil, 0
+	}
+	var files []string
+	seen := make(map[string]struct{})
+	addFile := func(p string) {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			return
+		}
+		if _, ok := seen[p]; !ok {
+			seen[p] = struct{}{}
+			files = append(files, p)
+		}
+	}
+
+	if out, err := exec.CommandContext(ctx, "git", "-C", wt, "diff", "--name-only", "HEAD").Output(); err == nil {
+		for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
+			addFile(strings.TrimRight(line, "\r"))
+		}
+	}
+
+	linesChanged := 0
+	if out, err := exec.CommandContext(ctx, "git", "-C", wt, "diff", "--numstat", "HEAD").Output(); err == nil {
+		for _, line := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
+			line = strings.TrimRight(line, "\r")
+			if line == "" {
+				continue
+			}
+			parts := strings.Split(line, "\t")
+			if len(parts) < 3 {
+				continue
+			}
+			if added, aerr := strconv.Atoi(strings.TrimSpace(parts[0])); aerr == nil && added > 0 {
+				linesChanged += added
+			}
+			if deleted, derr := strconv.Atoi(strings.TrimSpace(parts[1])); derr == nil && deleted > 0 {
+				linesChanged += deleted
+			}
+		}
+	}
+
+	if len(files) == 0 {
+		if out, err := exec.CommandContext(ctx, "git", "-C", wt, "status", "--short").Output(); err == nil {
+			for _, rawLine := range strings.Split(strings.TrimRight(string(out), "\r\n"), "\n") {
+				line := strings.TrimRight(rawLine, "\r")
+				if len(line) <= 3 {
+					continue
+				}
+				pathPart := strings.TrimSpace(line[3:])
+				if idx := strings.LastIndex(pathPart, " -> "); idx >= 0 {
+					pathPart = strings.TrimSpace(pathPart[idx+4:])
+				}
+				pathPart = strings.Trim(pathPart, `"`)
+				addFile(pathPart)
+			}
+		}
+	}
+	return files, linesChanged
+}
+
+func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := strings.TrimSpace(r.PathValue("id"))
+	var body struct {
+		ChangedFiles []string `json:"changed_files"`
+		ChangedLines int      `json:"changed_lines"`
+		Force        *bool    `json:"force"`
+	}
+	if !decodeStrictJSON(w, r, &body, true) {
+		return
+	}
+	if body.ChangedLines < 0 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "changed_lines must be non-negative")
+		return
+	}
+	row, ok := s.requireSession(ctx, w, id)
+	if !ok {
+		return
+	}
+	if s.gateRunner == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "reviewer_unavailable", "gate runner not configured")
+		return
+	}
+
+	changedFiles := make([]string, 0, len(body.ChangedFiles))
+	for _, f := range body.ChangedFiles {
+		if trimmed := strings.TrimSpace(f); trimmed != "" {
+			changedFiles = append(changedFiles, trimmed)
+		}
+	}
+	changedLines := body.ChangedLines
+	if len(changedFiles) == 0 && strings.TrimSpace(row.WorktreePath) != "" {
+		inspectedFiles, inspectedLines := inspectGitChangedFiles(ctx, row.WorktreePath)
+		changedFiles = inspectedFiles
+		if changedLines == 0 {
+			changedLines = inspectedLines
+		}
+	}
+
+	var repoCfg config.ProjectRepoConfig
+	if wt := strings.TrimSpace(row.WorktreePath); wt != "" {
+		loadedCfg, lerr := config.LoadProjectRepoConfig(filepath.Join(wt, ".ace", "project.toml"))
+		if lerr != nil && !errors.Is(lerr, os.ErrNotExist) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_project_config", lerr.Error())
+			return
+		}
+		if lerr == nil {
+			repoCfg = loadedCfg
+		}
+	}
+
+	prof := s.bundle.Profiles[row.BehaviorProfileID]
+	force := true
+	if body.Force != nil {
+		force = *body.Force
+	}
+	if force {
+		prof.WorkflowPolicy.ReviewStrictness = "mandatory"
+	}
+
+	res, err := s.gateRunner.Run(ctx, gate.GateRunRequest{
+		SessionID:    row.ID,
+		TurnSeq:      max(row.TurnCount, 1),
+		WorktreePath: row.WorktreePath,
+		RepoConfig:   repoCfg,
+		Profile:      prof,
+		ChangedFiles: changedFiles,
+		ChangedLines: changedLines,
+	})
+	if err != nil &&
+		!errors.Is(err, gate.ErrReviewerBlocked) &&
+		!errors.Is(err, gate.ErrGateFailed) &&
+		!errors.Is(err, gate.ErrVisualCheckBlocked) &&
+		!errors.Is(err, gate.ErrTooManySubsystems) &&
+		!errors.Is(err, gate.ErrMissingReproProof) {
+		writeJSONError(w, http.StatusInternalServerError, "review_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"session_id":          row.ID,
+		"verification_status": res.VerificationStatus,
+		"review_verdict":      res.ReviewVerdict,
+	})
+}
+
 func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		ProjectID string `json:"project_id"`
@@ -199,12 +350,51 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	kopts := knowledge.LinterOptionsFromConfig(&s.cfg, nil)
 	kopts.Clock = s.clock
+	var critic gate.Reviewer
+	if !s.fixtureMode && s.acp != nil {
+		if revBinding, ok := s.bundle.Routing.Roles[config.RoleReviewer]; ok {
+			if engSpec, eok := s.bundle.Engines.Engines[revBinding.Engine]; eok {
+				if revProf, pok := s.bundle.Profiles[revBinding.BehaviorProfile]; pok {
+					aceBin := s.resolveACEBinary()
+					worktreePath := s.cfg.KnowledgeDir
+					if strings.TrimSpace(worktreePath) == "" {
+						worktreePath = s.cfg.DataDir
+					}
+					critic = &gate.ACPReviewer{
+						Manager: s.acp,
+						MCP:     s.mcp,
+						BaseCfg: acp.SessionConfig{
+							EngineID:     revBinding.Engine,
+							EngineSpec:   engSpec,
+							ModelID:      revBinding.Model,
+							Effort:       s.resolveDefaultEffort(revBinding.Engine, revBinding.Model, &revBinding),
+							RoleID:       config.RoleReviewer,
+							Profile:      revProf,
+							WorktreePath: worktreePath,
+							ACECommand:   aceBin,
+							HookBinary:   aceBin,
+							IPCSock:      filepath.Join(s.cfg.RuntimeDir, "ipc.sock"),
+							RuntimeDir:   s.cfg.RuntimeDir,
+							Mode:         "ask_plan",
+							PolicyContext: policy.SessionContext{
+								WorktreePath:           worktreePath,
+								Mode:                   "ask_plan",
+								EditStrategyMode:       "read_only",
+								BlockShellFileMutation: true,
+							},
+						},
+					}
+				}
+			}
+		}
+	}
 	summary, err := gate.ReflectFromHistory(ctx, s.store, gate.ReflectOptions{
 		ProjectID:     strings.TrimSpace(body.ProjectID),
 		SessionID:     strings.TrimSpace(body.SessionID),
 		MaxProposals:  body.Limit,
 		KnowledgeDir:  s.cfg.KnowledgeDir,
 		LinterOptions: kopts,
+		Critic:        critic,
 		Clock:         s.clock,
 	})
 	if err != nil {
@@ -315,7 +505,9 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
-		updated, terr := s.store.TransitionKnowledgeProposalStatus(ctx, id, "approved", "applied", &appliedRef)
+		finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer finalizeCancel()
+		updated, terr := s.store.TransitionKnowledgeProposalStatus(finalizeCtx, id, "approved", "applied", &appliedRef)
 		if terr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", terr.Error())
 			return

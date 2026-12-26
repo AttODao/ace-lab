@@ -70,6 +70,7 @@ type Options struct {
 	MCP         *mcp.Server
 	ACP         *acp.WorkerManager
 	Backend     gate.ExecutionBackend
+	GateRunner  *gate.GateRunner
 	Checkpoints *ship.CheckpointManager
 	Flow        *flow.FlowEngine
 	StaticFS    fs.FS
@@ -111,6 +112,7 @@ type Server struct {
 	mcp         *mcp.Server
 	acp         *acp.WorkerManager
 	backend     gate.ExecutionBackend
+	gateRunner  *gate.GateRunner
 	checkpoints *ship.CheckpointManager
 	flow        *flow.FlowEngine
 	staticFS    fs.FS
@@ -218,6 +220,7 @@ func New(opts Options) (*Server, error) {
 		mcp:                   opts.MCP,
 		acp:                   opts.ACP,
 		backend:               opts.Backend,
+		gateRunner:            opts.GateRunner,
 		checkpoints:           opts.Checkpoints,
 		flow:                  opts.Flow,
 		staticFS:              opts.StaticFS,
