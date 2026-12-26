@@ -317,8 +317,12 @@ func (s *Server) toolRequestHandoff(ctx context.Context, state *SessionState, ra
 
 func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
-		Entry string `json:"entry"`
-		Scope string `json:"scope,omitempty"`
+		Entry       string `json:"entry"`
+		Scope       string `json:"scope,omitempty"`
+		Cue         string `json:"cue,omitempty"`
+		EvidenceRef string `json:"evidence_ref,omitempty"`
+		Kind        string `json:"kind,omitempty"`
+		Confidence  string `json:"confidence,omitempty"`
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return err.Error(), true
@@ -339,6 +343,12 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 	if kopts.Clock == nil {
 		kopts.Clock = s.clock
 	}
+	meta := knowledge.FactMetadata{
+		Cue:         args.Cue,
+		EvidenceRef: args.EvidenceRef,
+		Kind:        args.Kind,
+		Confidence:  args.Confidence,
+	}
 
 	if scope == "global" {
 		if !interactive {
@@ -348,7 +358,7 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 		if kdir == "" {
 			return "ace_fact_append: global knowledge directory is not configured", true
 		}
-		id, err := knowledge.AppendGlobalFact(ctx, kdir, args.Entry, kopts)
+		id, err := knowledge.AppendStructuredGlobalFact(ctx, kdir, args.Entry, meta, kopts)
 		if err != nil {
 			return fmt.Sprintf("ace_fact_append: %v", err), true
 		}
@@ -366,7 +376,7 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 	if pctx.PrimaryProjectID == nil || *pctx.PrimaryProjectID == "" {
 		return "ace_fact_append: refused on Projectless General session (no git repository)", true
 	}
-	sha, err := knowledge.AppendFact(ctx, pctx.WorktreePath, args.Entry, kopts)
+	sha, err := knowledge.AppendStructuredFact(ctx, pctx.WorktreePath, args.Entry, meta, kopts)
 	if err != nil {
 		return fmt.Sprintf("ace_fact_append: %v", err), true
 	}

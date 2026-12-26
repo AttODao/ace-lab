@@ -1256,3 +1256,210 @@ func TestMCPFactAppendGlobalAndProjectScopes(t *testing.T) {
 		t.Fatal("expected error when knowledgeDir is not configured")
 	}
 }
+
+func TestMCPFactAppendStructuredMetadata(t *testing.T) {
+	prof := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard", ToolOutputMaxLines: 120},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeHashline, MaxSingleEditLines: 200},
+	}
+
+	// 1. Verify ace_fact_append InputSchema exposes optional metadata fields and keeps required=["entry"].
+	var factTool mcp.ToolDefinition
+	for _, td := range mcp.ListTools(prof) {
+		if td.Name == "ace_fact_append" {
+			factTool = td
+			break
+		}
+	}
+	if factTool.Name != "ace_fact_append" {
+		t.Fatal("ace_fact_append missing from standard tool list")
+	}
+	if !reflect.DeepEqual(factTool.InputSchema["required"], []string{"entry"}) {
+		t.Fatalf("ace_fact_append required = %v, want [entry]", factTool.InputSchema["required"])
+	}
+	props := factTool.InputSchema["properties"].(map[string]any)
+	cueProp, ok := props["cue"].(map[string]any)
+	if !ok || cueProp["type"] != "string" || cueProp["description"] != "Trigger situation or path glob (e.g. internal/db/**) indicating when this fact applies." {
+		t.Fatalf("unexpected cue schema: %+v", props["cue"])
+	}
+	evProp, ok := props["evidence_ref"].(map[string]any)
+	if !ok || evProp["type"] != "string" || evProp["description"] != "Optional commit SHA, gate name, or review round reference backing this fact." {
+		t.Fatalf("unexpected evidence_ref schema: %+v", props["evidence_ref"])
+	}
+	kindProp, ok := props["kind"].(map[string]any)
+	if !ok || kindProp["type"] != "string" || !reflect.DeepEqual(kindProp["enum"], []string{"invariant", "hypothesis", "review_lesson"}) {
+		t.Fatalf("unexpected kind schema: %+v", props["kind"])
+	}
+	confProp, ok := props["confidence"].(map[string]any)
+	if !ok || confProp["type"] != "string" || !reflect.DeepEqual(confProp["enum"], []string{"high", "medium", "low"}) {
+		t.Fatalf("unexpected confidence schema: %+v", props["confidence"])
+	}
+
+	root := t.TempDir()
+	kdir := filepath.Join(root, "knowledge")
+	wt := filepath.Join(root, "wt")
+	if err := os.MkdirAll(wt, 0o700); err != nil {
+		t.Fatalf("mkdir wt: %v", err)
+	}
+	for _, args := range [][]string{
+		{"init"},
+		{"config", "user.name", "Test User"},
+		{"config", "user.email", "test@example.local"},
+	} {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = wt
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+	}
+
+	broker := policy.NewBroker(&config.DaemonConfig{
+		DataDir:   filepath.Join(root, "data"),
+		Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+	})
+	baseClock := config.NewFakeClock(time.Unix(1700002000, 0).UTC())
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithKnowledgeDir(kdir), mcp.WithClock(baseClock))
+
+	pid := "proj-1"
+	sid := "sess-structured-proj"
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	if err := srv.RegisterSession(sid, tok, &mcp.SessionState{
+		Policy:      policy.SessionContext{SessionID: sid, PrimaryProjectID: &pid, WorktreePath: wt, Mode: "act"},
+		Profile:     prof,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	projectFactsPath := filepath.Join(wt, ".ace", "facts.md")
+	globalFactsPath := filepath.Join(kdir, "facts.md")
+
+	// 2. Invalid metadata/content rejections MUST return IsError: true with 0 disk mutations.
+	badCases := []struct {
+		name string
+		args map[string]string
+	}{
+		{"invalid_kind_project", map[string]string{"entry": "Reject unknown kind.", "kind": "anecdote"}},
+		{"invalid_confidence_project", map[string]string{"entry": "Reject unknown confidence.", "confidence": "certain"}},
+		{"invalid_kind_global", map[string]string{"entry": "Reject unknown kind global.", "scope": "global", "kind": "rumor"}},
+		{"invalid_confidence_global", map[string]string{"entry": "Reject unknown confidence global.", "scope": "global", "confidence": "zero"}},
+		{"invalid_glob_cue_range", map[string]string{"entry": "Reject invalid glob cue.", "cue": "internal/db/[z-a]*.go"}},
+		{"invalid_glob_cue_unbalanced", map[string]string{"entry": "Reject unbalanced cue.", "cue": "internal/db/[unclosed"}},
+		{"secret_marker_in_entry", map[string]string{"entry": "Avoid logging -----BEGIN PRIVATE KEY-----.", "kind": "invariant"}},
+		{"tmp_path_in_cue", map[string]string{"entry": "Avoid temp path cues.", "cue": "/tmp/scratch/**"}},
+	}
+	for _, tc := range badCases {
+		if res := callMCPTool(t, srv, sid, "ace_fact_append", tc.args); !res.IsError {
+			t.Fatalf("case %s unexpectedly succeeded: %s", tc.name, res.Content[0].Text)
+		}
+	}
+	if _, serr := os.Stat(projectFactsPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected 0 disk mutations on project facts after rejections, stat err=%v", serr)
+	}
+	if _, serr := os.Stat(kdir); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected 0 disk mutations on kdir after rejections, stat err=%v", serr)
+	}
+
+	// 3. Structured project fact append writes exact formatted single line to .ace/facts.md and commits cleanly.
+	structProjRes := callMCPTool(t, srv, sid, "ace_fact_append", map[string]string{
+		"entry":        "Always enable foreign_keys on reader and writer pools.",
+		"cue":          "internal/db/**",
+		"evidence_ref": "abc1234",
+		"kind":         "review_lesson",
+		"confidence":   "high",
+	})
+	if structProjRes.IsError {
+		t.Fatalf("structured project ace_fact_append failed: %s", structProjRes.Content[0].Text)
+	}
+	var projOut struct {
+		CommitSHA string `json:"commit_sha"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(structProjRes.Content[0].Text), &projOut); err != nil {
+		t.Fatalf("unmarshal structured projOut: %v", err)
+	}
+	if projOut.CommitSHA == "" || projOut.Path != ".ace/facts.md" {
+		t.Fatalf("unexpected structured projOut: %+v", projOut)
+	}
+	wantProjectContent := "# Repository Facts\n\n## Verified Facts (Auto-Appended)\n\n" +
+		"- [cue: internal/db/**] [ev: abc1234] [kind: review_lesson] [conf: high] Always enable foreign_keys on reader and writer pools.\n"
+	if got, err := os.ReadFile(projectFactsPath); err != nil || string(got) != wantProjectContent {
+		t.Fatalf(".ace/facts.md = (%q, %v), want %q", string(got), err, wantProjectContent)
+	}
+	statusCmd := exec.Command("git", "status", "--porcelain")
+	statusCmd.Dir = wt
+	if out, err := statusCmd.CombinedOutput(); err != nil || strings.TrimSpace(string(out)) != "" {
+		t.Fatalf("expected clean git worktree after structured commit, got (%q, %v)", string(out), err)
+	}
+
+	// 4. Legacy call with only entry (no metadata) remains 100% compatible.
+	legacyRes := callMCPTool(t, srv, sid, "ace_fact_append", map[string]string{
+		"entry": "Plain legacy fact without metadata.",
+	})
+	if legacyRes.IsError {
+		t.Fatalf("legacy ace_fact_append failed: %s", legacyRes.Content[0].Text)
+	}
+	var legacyOut struct {
+		CommitSHA string `json:"commit_sha"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(legacyRes.Content[0].Text), &legacyOut); err != nil {
+		t.Fatalf("unmarshal legacyOut: %v", err)
+	}
+	if legacyOut.CommitSHA == "" || legacyOut.CommitSHA == projOut.CommitSHA || legacyOut.Path != ".ace/facts.md" {
+		t.Fatalf("unexpected legacyOut: %+v", legacyOut)
+	}
+	wantAfterLegacy := wantProjectContent + "- Plain legacy fact without metadata.\n"
+	if got, err := os.ReadFile(projectFactsPath); err != nil || string(got) != wantAfterLegacy {
+		t.Fatalf(".ace/facts.md after legacy = (%q, %v), want %q", string(got), err, wantAfterLegacy)
+	}
+
+	// 5. Structured global fact append writes exact formatted line to global facts.md.
+	structGlobalRes := callMCPTool(t, srv, sid, "ace_fact_append", map[string]string{
+		"entry":        "Return isError true without mutating disk on validation failure.",
+		"scope":        "global",
+		"cue":          "internal/mcp/**",
+		"evidence_ref": "round-2",
+		"kind":         "invariant",
+		"confidence":   "medium",
+	})
+	if structGlobalRes.IsError {
+		t.Fatalf("structured global ace_fact_append failed: %s", structGlobalRes.Content[0].Text)
+	}
+	var globalOut struct {
+		FactID string `json:"fact_id"`
+		Scope  string `json:"scope"`
+		Path   string `json:"path"`
+	}
+	if err := json.Unmarshal([]byte(structGlobalRes.Content[0].Text), &globalOut); err != nil {
+		t.Fatalf("unmarshal structured globalOut: %v", err)
+	}
+	id, ok := strings.CutPrefix(globalOut.FactID, "global:")
+	if !ok || id == "" || globalOut.Scope != "global" || globalOut.Path != "facts.md" {
+		t.Fatalf("unexpected structured globalOut: %+v", globalOut)
+	}
+	wantGlobalContent := fmt.Sprintf("# Global Operational Facts\n\n## Verified Facts (Auto-Appended)\n\n"+
+		"- <!-- ace-fact:id=%s ts=%d --> [cue: internal/mcp/**] [ev: round-2] [kind: invariant] [conf: medium] Return isError true without mutating disk on validation failure.\n",
+		id, baseClock.Now().Unix())
+	if got, err := os.ReadFile(globalFactsPath); err != nil || string(got) != wantGlobalContent {
+		t.Fatalf("global facts.md = (%q, %v), want %q", string(got), err, wantGlobalContent)
+	}
+
+	// 6. Post-write invalid call leaves existing project and global files untouched.
+	if r := callMCPTool(t, srv, sid, "ace_fact_append", map[string]string{"entry": "No mutation.", "confidence": "bogus"}); !r.IsError {
+		t.Fatal("expected post-write invalid confidence rejected")
+	}
+	if r := callMCPTool(t, srv, sid, "ace_fact_append", map[string]string{"entry": "No mutation.", "scope": "global", "kind": "bogus"}); !r.IsError {
+		t.Fatal("expected post-write invalid kind rejected")
+	}
+	if got, err := os.ReadFile(projectFactsPath); err != nil || string(got) != wantAfterLegacy {
+		t.Fatalf(".ace/facts.md mutated after error: (%q, %v)", string(got), err)
+	}
+	if got, err := os.ReadFile(globalFactsPath); err != nil || string(got) != wantGlobalContent {
+		t.Fatalf("global facts.md mutated after error: (%q, %v)", string(got), err)
+	}
+}
