@@ -25,10 +25,12 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/server"
 	"github.com/AttODao/ace-lab/internal/web"
 )
 
@@ -2194,5 +2196,233 @@ func TestSweepExpiredFlowSessionsScratchTrialSkillsAndRepoSafety(t *testing.T) {
 	}
 	if keptCount != 1 {
 		t.Fatalf("kept web session count = %d, want 1", keptCount)
+	}
+}
+
+type statusCapturingResponseWriter struct {
+	http.ResponseWriter
+	status int
+}
+
+func (w *statusCapturingResponseWriter) WriteHeader(code int) {
+	w.status = code
+	w.ResponseWriter.WriteHeader(code)
+}
+
+func TestCtlReflectLimitEndToEndStrictJSON(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := filepath.Join(tmp, "run")
+	cfgDir := filepath.Join(cfgHome, "ace-lab")
+	dataDir := filepath.Join(dataHome, "ace-lab")
+	repoPF := filepath.Join(tmp, "repos", "pf")
+	for _, d := range []string{
+		homeDir, cfgDir, dataDir, runDir, repoPF,
+		filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"),
+		filepath.Join(dataDir, "knowledge"), filepath.Join(dataDir, "scratch"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	ctx := context.Background()
+	clk := config.NewFakeClock(time.Unix(1750000000, 0).UTC())
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore, db.WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			ListenAddr:      "127.0.0.1:0",
+			DataDir:         dataDir,
+			KnowledgeDir:    filepath.Join(dataDir, "knowledge"),
+			VendorSkillsDir: filepath.Join(dataDir, "knowledge", "vendor-skills"),
+			RuntimeDir:      runDir,
+			Projects: []config.ProjectConfig{
+				{ID: "pf", Monogram: "PF", CategoryGlyph: "app", DisplayName: "ProjPF", RootPath: repoPF, AccentToken: "aqua"},
+			},
+		},
+	}
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
+	bus := notify.NewEventBus(server.DefaultStreamBufferSize)
+	srv, err := server.New(server.Options{
+		Bundle:      bundle,
+		ConfigDir:   cfgDir,
+		Store:       store,
+		Blobs:       blobStore,
+		Policy:      broker,
+		Bus:         bus,
+		Clock:       clk,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	if err := srv.SyncProjects(ctx); err != nil {
+		t.Fatalf("SyncProjects: %v", err)
+	}
+
+	pfID := "pf"
+	sessID := "sess-reflect-limit-1"
+	nowUnix := clk.Now().Unix()
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                sessID,
+		PrimaryProjectID:  &pfID,
+		Title:             "Reflect limit test session",
+		Source:            "web",
+		WorktreePath:      repoPF,
+		EngineID:          "eng-a",
+		ModelID:           "model-a",
+		BehaviorProfileID: "default-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         nowUnix,
+	}); err != nil {
+		t.Fatalf("InsertSession: %v", err)
+	}
+
+	verdictJSON, err := json.Marshal(gate.ReviewVerdictRecord{
+		Triggered: true,
+		Stage1:    "pass",
+		Stage2:    "pass",
+		Rounds:    1,
+		Verdict:   "pass",
+		ResolvedFindings: []string{
+			"Always enforce PRAGMA foreign_keys = ON on writer and reader pools.",
+			"Always use strict JSON decoding on ops API handlers.",
+			"Always check rows.Err and rows.Close on SQLite queries.",
+			"Always isolate XDG directories in unit and integration tests.",
+			"Always validate limit flags are non-negative before sending HTTP requests.",
+			"Always deduplicate captured knowledge proposals by source_dedup_key.",
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal review_verdict_json: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO checkpoints(session_id, turn_seq, user_prompt_raw, changed_files_text, verification_status, review_verdict_json, created_at)
+		VALUES (?, 1, 'verify reflect limit', 'cmd/ace-lab/cmd_ctl.go', 'passed', ?, ?);`,
+		sessID, string(verdictJSON), nowUnix,
+	); err != nil {
+		t.Fatalf("insert checkpoint: %v", err)
+	}
+
+	type capturedReq struct {
+		method string
+		path   string
+		body   []byte
+		status int
+	}
+	var (
+		mu       sync.Mutex
+		captured []capturedReq
+	)
+	handler := srv.Handler()
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rawBody, rerr := io.ReadAll(r.Body)
+		if rerr != nil {
+			t.Errorf("read request body: %v", rerr)
+		}
+		if cerr := r.Body.Close(); cerr != nil {
+			t.Errorf("close request body: %v", cerr)
+		}
+		r.Body = io.NopCloser(bytes.NewReader(rawBody))
+		rec := &statusCapturingResponseWriter{ResponseWriter: w, status: http.StatusOK}
+		handler.ServeHTTP(rec, r)
+		mu.Lock()
+		captured = append(captured, capturedReq{method: r.Method, path: r.URL.Path, body: rawBody, status: rec.status})
+		mu.Unlock()
+	}))
+	defer ts.Close()
+
+	// 1. Positive: ace-ctl reflect --limit 5 sends {"limit":5} (never "max_proposals"), gets HTTP 200, exit 0, valid JSON with 5 proposals.
+	var stdout, stderr bytes.Buffer
+	code := run([]string{"ace-ctl", "reflect", "--addr", ts.URL, "--limit", "5"}, nil, &stdout, &stderr)
+	if code != 0 || stderr.Len() != 0 {
+		t.Fatalf("ace-ctl reflect --limit 5 exit=%d want 0; stdout=%s stderr=%s", code, stdout.String(), stderr.String())
+	}
+	mu.Lock()
+	if len(captured) != 1 {
+		mu.Unlock()
+		t.Fatalf("captured requests = %d, want 1", len(captured))
+	}
+	firstReq := captured[0]
+	mu.Unlock()
+	if firstReq.method != http.MethodPost || firstReq.path != "/api/v1/ops/reflect" || firstReq.status != http.StatusOK {
+		t.Fatalf("first request = %s %s status=%d, want POST /api/v1/ops/reflect 200", firstReq.method, firstReq.path, firstReq.status)
+	}
+	var sentPayload map[string]any
+	if err := json.Unmarshal(firstReq.body, &sentPayload); err != nil {
+		t.Fatalf("decode sent request body: %v raw=%s", err, string(firstReq.body))
+	}
+	if gotLimit, ok := sentPayload["limit"]; !ok || gotLimit != float64(5) {
+		t.Fatalf("sent payload limit = %#v (ok=%v), want 5; payload=%s", gotLimit, ok, string(firstReq.body))
+	}
+	if _, hasLegacy := sentPayload["max_proposals"]; hasLegacy {
+		t.Fatalf("sent payload unexpectedly contained unknown field max_proposals: %s", string(firstReq.body))
+	}
+
+	var resp1 struct {
+		Created      int                    `json:"created"`
+		SkippedDedup int                    `json:"skipped_dedup"`
+		KeptBase     bool                   `json:"kept_base"`
+		LintFailed   int                    `json:"lint_failed"`
+		Proposals    []db.KnowledgeProposal `json:"proposals"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &resp1); err != nil {
+		t.Fatalf("stdout is not valid JSON: %v; stdout=%s", err, stdout.String())
+	}
+	if resp1.Created != 5 || resp1.SkippedDedup != 0 || resp1.KeptBase || resp1.LintFailed != 0 || len(resp1.Proposals) != 5 {
+		t.Fatalf("unexpected reflect --limit 5 response: %+v raw=%s", resp1, stdout.String())
+	}
+
+	// 2. Replay captures the remaining 1 finding while deduplicating the first 5.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"ace-ctl", "reflect", "--addr", ts.URL, "--limit", "5"}, nil, &stdout, &stderr)
+	if code != 0 {
+		t.Fatalf("replay ace-ctl reflect --limit 5 exit=%d want 0; stderr=%s", code, stderr.String())
+	}
+	var resp2 struct {
+		Created      int                    `json:"created"`
+		SkippedDedup int                    `json:"skipped_dedup"`
+		KeptBase     bool                   `json:"kept_base"`
+		Proposals    []db.KnowledgeProposal `json:"proposals"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &resp2); err != nil {
+		t.Fatalf("decode replay reflect JSON: %v; stdout=%s", err, stdout.String())
+	}
+	if resp2.Created != 1 || resp2.SkippedDedup != 5 || resp2.KeptBase || len(resp2.Proposals) != 1 {
+		t.Fatalf("unexpected replay reflect response: %+v", resp2)
+	}
+
+	// 3. Negative: negative --limit fails locally with exit 1 and 0 HTTP calls.
+	stdout.Reset()
+	stderr.Reset()
+	code = run([]string{"ace-ctl", "reflect", "--addr", ts.URL, "--limit", "-1"}, nil, &stdout, &stderr)
+	if code != 1 || !strings.Contains(stderr.String(), "--limit must be >= 0") {
+		t.Fatalf("negative --limit exit=%d stderr=%q, want exit=1 with validation error", code, stderr.String())
+	}
+	mu.Lock()
+	totalReqs := len(captured)
+	mu.Unlock()
+	if totalReqs != 2 {
+		t.Fatalf("expected 0 extra HTTP requests on negative --limit, total=%d want 2", totalReqs)
 	}
 }
