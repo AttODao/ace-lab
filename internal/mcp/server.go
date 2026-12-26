@@ -78,15 +78,18 @@ type EventPublisher interface {
 // editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
 // without holding mu across disk I/O or git locks.
 type SessionState struct {
-	mu           sync.Mutex
-	editMu       sync.Mutex
-	Policy       policy.SessionContext
-	Profile      config.ModelBehaviorProfile
-	TurnSeq      int
-	PlanRecorded bool
-	EditedFiles  map[string]bool
-	IsFlowWorker bool
-	Interactive  bool
+	mu             sync.Mutex
+	editMu         sync.Mutex
+	Policy         policy.SessionContext
+	Profile        config.ModelBehaviorProfile
+	TurnSeq        int
+	PlanRecorded   bool
+	EditedFiles    map[string]bool
+	IsFlowWorker   bool
+	Interactive    bool
+	toolFailCounts map[string]int
+	failedTools    map[string]bool
+	recoveredTools map[string]bool
 }
 
 type registeredSession struct {
@@ -281,9 +284,20 @@ func (s *Server) RegisterSession(sessionID, token string, state *SessionState) e
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	state.mu.Lock()
 	if state.EditedFiles == nil {
 		state.EditedFiles = make(map[string]bool)
 	}
+	if state.toolFailCounts == nil {
+		state.toolFailCounts = make(map[string]int)
+	}
+	if state.failedTools == nil {
+		state.failedTools = make(map[string]bool)
+	}
+	if state.recoveredTools == nil {
+		state.recoveredTools = make(map[string]bool)
+	}
+	state.mu.Unlock()
 	s.sessions[sessionID] = &registeredSession{token: token, state: state}
 	return nil
 }
@@ -323,7 +337,7 @@ func (s *Server) UpdateSessionPolicy(sessionID string, fn func(*policy.SessionCo
 	return true
 }
 
-// AdvanceTurn updates TurnSeq and resets per-turn plan-gate tracking state.
+// AdvanceTurn updates TurnSeq and resets per-turn plan-gate and tool-failure tracking state.
 func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
 	rs := s.lookup(sessionID)
 	if rs == nil {
@@ -334,6 +348,8 @@ func (s *Server) AdvanceTurn(sessionID string, turnSeq int) bool {
 	rs.state.TurnSeq = turnSeq
 	rs.state.PlanRecorded = false
 	rs.state.EditedFiles = make(map[string]bool)
+	rs.state.toolFailCounts = make(map[string]int)
+	rs.state.recoveredTools = make(map[string]bool)
 	return true
 }
 

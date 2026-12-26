@@ -1463,3 +1463,421 @@ func TestMCPFactAppendStructuredMetadata(t *testing.T) {
 		t.Fatalf("global facts.md mutated after error: (%q, %v)", string(got), err)
 	}
 }
+
+func TestMCPToolFailureAndRecoveryPersistence(t *testing.T) {
+	type persistedEvent struct {
+		TurnSeq int
+		Layer   int
+		Kind    string
+		Summary string
+		Excerpt string
+		Payload string
+	}
+	queryEvents := func(t *testing.T, store *db.Store, sid, kind string) []persistedEvent {
+		t.Helper()
+		rows, err := store.Reader().QueryContext(context.Background(), `
+			SELECT turn_seq, layer, kind, summary_text, error_or_cmd_excerpt, COALESCE(payload_json, '')
+			FROM events
+			WHERE session_id = ? AND kind = ?
+			ORDER BY seq ASC;`, sid, kind)
+		if err != nil {
+			t.Fatalf("query events (%s): %v", kind, err)
+		}
+		var out []persistedEvent
+		for rows.Next() {
+			var ev persistedEvent
+			if serr := rows.Scan(&ev.TurnSeq, &ev.Layer, &ev.Kind, &ev.Summary, &ev.Excerpt, &ev.Payload); serr != nil {
+				if cerr := rows.Close(); cerr != nil {
+					t.Errorf("close rows: %v", cerr)
+				}
+				t.Fatalf("scan event: %v", serr)
+			}
+			out = append(out, ev)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			if cerr := rows.Close(); cerr != nil {
+				t.Errorf("close rows: %v", cerr)
+			}
+			t.Fatalf("rows.Err: %v", rerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close rows: %v", cerr)
+		}
+		return out
+	}
+
+	callWithCtx := func(t *testing.T, ctx context.Context, srv *mcp.Server, sid, name string, args any) mcp.CallToolResult {
+		t.Helper()
+		rawArgs, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("marshal args: %v", err)
+		}
+		params, err := json.Marshal(map[string]any{
+			"name":      name,
+			"arguments": json.RawMessage(rawArgs),
+		})
+		if err != nil {
+			t.Fatalf("marshal params: %v", err)
+		}
+		resp := srv.HandleRPC(ctx, sid, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  "tools/call",
+			Params:  params,
+		})
+		if resp.Error != nil {
+			t.Fatalf("unexpected RPC error: %+v", resp.Error)
+		}
+		res, ok := resp.Result.(mcp.CallToolResult)
+		if !ok {
+			t.Fatalf("unexpected result type %T", resp.Result)
+		}
+		return res
+	}
+
+	t.Run("categorized_failures_and_sanitized_previews", func(t *testing.T) {
+		var prof config.ModelBehaviorProfile
+		prof.ToolPreset.Preset = "standard"
+		prof.EditStrategy.Mode = edit.ModeHashline
+		prof.EditStrategy.MaxSingleEditLines = 2
+		prof.EditStrategy.BlockShellFileMutation = true
+		prof.WorkflowPolicy.RequirePlanAboveFiles = 10
+
+		srv, store, _, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+		targetFile := filepath.Join(wt, "sample.txt")
+		if err := os.WriteFile(targetFile, []byte("hello world\n"), 0o644); err != nil {
+			t.Fatalf("write sample.txt: %v", err)
+		}
+
+		// Register custom tool to exercise preview sanitization (ANSI, worktree path, /tmp paths, secrets, multiline, >512B UTF-8).
+		if err := srv.RegisterTool(mcp.ToolSpec{
+			Name: "ace_test_sanitize",
+			BuildDefinition: func(config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+				return mcp.ToolDefinition{Name: "ace_test_sanitize", InputSchema: map[string]any{"type": "object"}}, true
+			},
+			Handler: func(_ context.Context, _ *mcp.Server, _ *mcp.SessionState, rawArgs json.RawMessage) (string, bool) {
+				var a struct {
+					Long bool `json:"long"`
+				}
+				if err := json.Unmarshal(rawArgs, &a); err != nil {
+					return err.Error(), true
+				}
+				if a.Long {
+					return strings.Repeat("漢", 250), true // 750 UTF-8 bytes
+				}
+				return "\x1b[31mERR\x1b[0m at " + wt + "/sample.txt\n" +
+					"tmp=/tmp/secret-dir/a.log var=/var/tmp/b.log mac=/var/folders/aa/bb/T/c.log\r\n" +
+					"auth=Bearer mySecretToken.123 key=sk-proj-secretKey999 pat=ghp_SuperSecretToken12345", true
+			},
+		}); err != nil {
+			t.Fatalf("RegisterTool: %v", err)
+		}
+
+		// 1. Failed ace_edit (stale hashline).
+		if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{
+			"path":        "sample.txt",
+			"start_ref":   "1:0000",
+			"end_ref":     "1:0000",
+			"replacement": "changed",
+		}); !r.IsError {
+			t.Fatal("expected stale hashline ace_edit to fail")
+		}
+
+		// 2. Policy-denied ace_shell.
+		if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "rm sample.txt"}); !r.IsError {
+			t.Fatal("expected policy-denied ace_shell to fail")
+		}
+
+		// 3. Invalid ace_read.
+		if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "sample.txt", "mode": "bogus"}); !r.IsError {
+			t.Fatal("expected invalid ace_read mode to fail")
+		}
+
+		// 4. Sanitization checks via custom failing tool.
+		if r := callMCPTool(t, srv, sid, "ace_test_sanitize", map[string]any{"long": false}); !r.IsError {
+			t.Fatal("expected ace_test_sanitize short to fail")
+		}
+		if r := callMCPTool(t, srv, sid, "ace_test_sanitize", map[string]any{"long": true}); !r.IsError {
+			t.Fatal("expected ace_test_sanitize long to fail")
+		}
+
+		// 5. Additional categories: unknown_tool, exec_nonzero, fact_lint_failed, handoff_invalid, edit_line_limit.
+		if r := callMCPTool(t, srv, sid, "ace_nonexistent_tool", map[string]any{}); !r.IsError {
+			t.Fatal("expected unknown tool to fail")
+		}
+		if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "exit 7"}); !r.IsError {
+			t.Fatal("expected non-zero ace_shell to fail")
+		}
+		if r := callMCPTool(t, srv, sid, "ace_fact_append", map[string]string{"entry": "Never commit -----BEGIN PRIVATE KEY-----."}); !r.IsError {
+			t.Fatal("expected secret-marker ace_fact_append to fail")
+		}
+		if r := callMCPTool(t, srv, sid, "ace_request_handoff", map[string]any{
+			"title":         strings.Repeat("漢", 121),
+			"reason":        "too long",
+			"quick_replies": []mcp.QuickReply{{ID: "a", Label: "ok", ReplyText: "ok", Intent: "confirm", ActionMode: "send"}, {ID: "b", Label: "no", ReplyText: "no", Intent: "defer", ActionMode: "send"}},
+		}); !r.IsError {
+			t.Fatal("expected overlong handoff title to fail")
+		}
+		origRef := "1:" + edit.Hash4("hello world")
+		if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{
+			"path":        "sample.txt",
+			"start_ref":   origRef,
+			"end_ref":     origRef,
+			"replacement": "l1\nl2\nl3",
+		}); !r.IsError {
+			t.Fatal("expected line-limit ace_edit to fail")
+		}
+
+		evs := queryEvents(t, store, sid, "tool_failure")
+		if len(evs) != 10 {
+			t.Fatalf("tool_failure count = %d, want 10 (evs=%+v)", len(evs), evs)
+		}
+
+		type failPayload struct {
+			Source       string `json:"source"`
+			Tool         string `json:"tool"`
+			Category     string `json:"category"`
+			ErrorPreview string `json:"error_preview"`
+			TurnSeq      int    `json:"turn_seq"`
+			WorktreePath string `json:"worktree_path"`
+		}
+		wantCats := []struct {
+			tool string
+			cat  string
+		}{
+			{"ace_edit", "edit_stale_hashline"},
+			{"ace_shell", "policy_denied"},
+			{"ace_read", "invalid_args"},
+			{"ace_test_sanitize", "tool_error"},
+			{"ace_test_sanitize", "tool_error"},
+			{"ace_nonexistent_tool", "unknown_tool"},
+			{"ace_shell", "exec_nonzero"},
+			{"ace_fact_append", "fact_lint_failed"},
+			{"ace_request_handoff", "handoff_invalid"},
+			{"ace_edit", "edit_line_limit"},
+		}
+		for i, want := range wantCats {
+			ev := evs[i]
+			if ev.Layer != 2 || ev.Kind != "tool_failure" || ev.TurnSeq != 1 {
+				t.Fatalf("ev[%d] meta = (layer=%d kind=%q turn=%d), want (2, tool_failure, 1)", i, ev.Layer, ev.Kind, ev.TurnSeq)
+			}
+			wantSummary := fmt.Sprintf("mcp tool %s failed (%s)", want.tool, want.cat)
+			if ev.Summary != wantSummary {
+				t.Fatalf("ev[%d] summary = %q, want %q", i, ev.Summary, wantSummary)
+			}
+			var p failPayload
+			if err := json.Unmarshal([]byte(ev.Payload), &p); err != nil {
+				t.Fatalf("ev[%d] unmarshal payload %q: %v", i, ev.Payload, err)
+			}
+			if p.Source != "mcp" || p.Tool != want.tool || p.Category != want.cat || p.TurnSeq != 1 || p.WorktreePath != wt {
+				t.Fatalf("ev[%d] payload = %+v, want source=mcp tool=%q cat=%q turn=1 wt=%q", i, p, want.tool, want.cat, wt)
+			}
+			if ev.Excerpt != p.ErrorPreview {
+				t.Fatalf("ev[%d] excerpt %q != payload error_preview %q", i, ev.Excerpt, p.ErrorPreview)
+			}
+		}
+
+		// Verify exact sanitization of ev[3] (short) and ev[4] (long UTF-8).
+		wantSanitized := "ERR at ./sample.txt tmp=<tmp> var=<tmp> mac=<tmp> auth=Bearer <redacted> key=<redacted> pat=<redacted>"
+		if evs[3].Excerpt != wantSanitized {
+			t.Fatalf("sanitized preview = %q, want %q", evs[3].Excerpt, wantSanitized)
+		}
+		if strings.ContainsAny(evs[3].Excerpt, "\n\r\x1b") || strings.Contains(evs[3].Excerpt, wt) {
+			t.Fatalf("sanitized preview leaked raw chars or worktree: %q", evs[3].Excerpt)
+		}
+		if len(evs[4].Excerpt) > 512 || !utf8.ValidString(evs[4].Excerpt) || len(evs[4].Excerpt) != 510 {
+			t.Fatalf("long UTF-8 preview len=%d valid=%v, want 510 (170*3 <= 512) valid UTF-8", len(evs[4].Excerpt), utf8.ValidString(evs[4].Excerpt))
+		}
+	})
+
+	t.Run("canceled_context_persists_zero_rows", func(t *testing.T) {
+		var prof config.ModelBehaviorProfile
+		prof.ToolPreset.Preset = "minimal"
+		prof.EditStrategy.Mode = edit.ModeHashline
+
+		srv, store, _, sid, _, _ := setupMCPFixture(t, prof, false, &stubExec{})
+		var failNext atomic.Bool
+		failNext.Store(true)
+		if err := srv.RegisterTool(mcp.ToolSpec{
+			Name: "ace_cancel_probe",
+			BuildDefinition: func(config.ModelBehaviorProfile) (mcp.ToolDefinition, bool) {
+				return mcp.ToolDefinition{Name: "ace_cancel_probe", InputSchema: map[string]any{"type": "object"}}, true
+			},
+			Handler: func(ctx context.Context, _ *mcp.Server, _ *mcp.SessionState, _ json.RawMessage) (string, bool) {
+				if failNext.Load() {
+					return fmt.Sprintf("aborted: %v", ctx.Err()), true
+				}
+				return "ok", false
+			},
+		}); err != nil {
+			t.Fatalf("RegisterTool: %v", err)
+		}
+
+		canceledCtx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		res := callWithCtx(t, canceledCtx, srv, sid, "ace_cancel_probe", map[string]any{})
+		if !res.IsError {
+			t.Fatal("expected canceled tool call to return isError=true")
+		}
+		if resShell := callWithCtx(t, canceledCtx, srv, sid, "ace_shell", map[string]string{"cmd": "echo hi"}); !resShell.IsError {
+			t.Fatal("expected canceled ace_shell to return isError=true")
+		}
+		if got := queryEvents(t, store, sid, "tool_failure"); len(got) != 0 {
+			t.Fatalf("tool_failure count after canceled ctx = %d, want 0 (%+v)", len(got), got)
+		}
+
+		// Subsequent green call must also persist 0 tool_recovery rows because canceled call was not recorded as a failure.
+		failNext.Store(false)
+		okRes := callMCPTool(t, srv, sid, "ace_cancel_probe", map[string]any{})
+		if okRes.IsError {
+			t.Fatalf("expected green call to succeed, got %s", okRes.Content[0].Text)
+		}
+		if got := queryEvents(t, store, sid, "tool_recovery"); len(got) != 0 {
+			t.Fatalf("tool_recovery count after canceled-only prior call = %d, want 0", len(got))
+		}
+	})
+
+	t.Run("normal_green_zero_recovery_and_cross_turn_recovery_dedup", func(t *testing.T) {
+		var prof config.ModelBehaviorProfile
+		prof.ToolPreset.Preset = "minimal"
+		prof.EditStrategy.Mode = edit.ModeHashline
+
+		srv, store, _, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+		if err := os.WriteFile(filepath.Join(wt, "ok.txt"), []byte("line1\n"), 0o644); err != nil {
+			t.Fatalf("write ok.txt: %v", err)
+		}
+
+		// Normal green tool calls persist 0 tool_failure and 0 tool_recovery rows.
+		for range 3 {
+			if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "ok.txt", "mode": "raw"}); r.IsError {
+				t.Fatalf("green ace_read failed: %s", r.Content[0].Text)
+			}
+		}
+		if got := queryEvents(t, store, sid, "tool_failure"); len(got) != 0 {
+			t.Fatalf("tool_failure count on green calls = %d, want 0", len(got))
+		}
+		if got := queryEvents(t, store, sid, "tool_recovery"); len(got) != 0 {
+			t.Fatalf("tool_recovery count on green calls = %d, want 0", len(got))
+		}
+
+		// Fail ace_read once, then succeed twice in Turn 1 -> exactly 1 tool_recovery row.
+		if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "ok.txt", "mode": "invalid"}); !r.IsError {
+			t.Fatal("expected invalid ace_read to fail")
+		}
+		if got := queryEvents(t, store, sid, "tool_failure"); len(got) != 1 {
+			t.Fatalf("tool_failure count = %d, want 1", len(got))
+		}
+		if got := queryEvents(t, store, sid, "tool_recovery"); len(got) != 0 {
+			t.Fatalf("tool_recovery count before recovery = %d, want 0", len(got))
+		}
+
+		for range 2 {
+			if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "ok.txt", "mode": "raw"}); r.IsError {
+				t.Fatalf("recovered ace_read failed: %s", r.Content[0].Text)
+			}
+		}
+		recs := queryEvents(t, store, sid, "tool_recovery")
+		if len(recs) != 1 {
+			t.Fatalf("tool_recovery count after 2 green calls in turn 1 = %d, want 1", len(recs))
+		}
+		if recs[0].Layer != 2 || recs[0].TurnSeq != 1 || recs[0].Summary != "mcp tool ace_read recovered" {
+			t.Fatalf("unexpected recovery event: %+v", recs[0])
+		}
+		var recPayload struct {
+			Source  string `json:"source"`
+			Tool    string `json:"tool"`
+			TurnSeq int    `json:"turn_seq"`
+		}
+		if err := json.Unmarshal([]byte(recs[0].Payload), &recPayload); err != nil {
+			t.Fatalf("unmarshal recovery payload: %v", err)
+		}
+		if recPayload.Source != "mcp" || recPayload.Tool != "ace_read" || recPayload.TurnSeq != 1 {
+			t.Fatalf("unexpected recovery payload: %+v", recPayload)
+		}
+
+		// Cross-turn recovery: AdvanceTurn resets recoveredTools while retaining failedTools.
+		if !srv.AdvanceTurn(sid, 2) {
+			t.Fatal("AdvanceTurn(2) returned false")
+		}
+		for range 2 {
+			if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "ok.txt", "mode": "raw"}); r.IsError {
+				t.Fatalf("turn 2 ace_read failed: %s", r.Content[0].Text)
+			}
+		}
+		recsAfter := queryEvents(t, store, sid, "tool_recovery")
+		if len(recsAfter) != 2 {
+			t.Fatalf("tool_recovery count after turn 2 = %d, want 2", len(recsAfter))
+		}
+		if recsAfter[1].TurnSeq != 2 || recsAfter[1].Summary != "mcp tool ace_read recovered" {
+			t.Fatalf("unexpected turn 2 recovery event: %+v", recsAfter[1])
+		}
+	})
+
+	t.Run("burst_cap_5_per_tool_category_per_turn", func(t *testing.T) {
+		var prof config.ModelBehaviorProfile
+		prof.ToolPreset.Preset = "minimal"
+		prof.EditStrategy.Mode = edit.ModeHashline
+
+		srv, store, _, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+		if err := os.WriteFile(filepath.Join(wt, "burst.txt"), []byte("alpha\n"), 0o644); err != nil {
+			t.Fatalf("write burst.txt: %v", err)
+		}
+
+		// 8 identical (ace_edit, edit_stale_hashline) failures in Turn 1 -> capped at 5 persisted rows.
+		for range 8 {
+			if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{
+				"path":        "burst.txt",
+				"start_ref":   "1:dead",
+				"end_ref":     "1:dead",
+				"replacement": "beta",
+			}); !r.IsError {
+				t.Fatal("expected stale hashline edit to fail")
+			}
+		}
+		turn1Evs := queryEvents(t, store, sid, "tool_failure")
+		if len(turn1Evs) != 5 {
+			t.Fatalf("turn 1 burst tool_failure count = %d, want 5", len(turn1Evs))
+		}
+
+		// Different category on the same tool (invalid_args) still persists in Turn 1.
+		if r := callMCPTool(t, srv, sid, "ace_edit", map[string]any{"unknown_field": true}); !r.IsError {
+			t.Fatal("expected unknown_field ace_edit to fail")
+		}
+		turn1PlusOther := queryEvents(t, store, sid, "tool_failure")
+		if len(turn1PlusOther) != 6 {
+			t.Fatalf("turn 1 count after different category = %d, want 6", len(turn1PlusOther))
+		}
+		if turn1PlusOther[5].Summary != "mcp tool ace_edit failed (invalid_args)" {
+			t.Fatalf("6th event summary = %q, want invalid_args", turn1PlusOther[5].Summary)
+		}
+
+		// AdvanceTurn resets per-turn burst cap so Turn 2 persists up to 5 more rows.
+		if !srv.AdvanceTurn(sid, 2) {
+			t.Fatal("AdvanceTurn(2) returned false")
+		}
+		for range 7 {
+			if r := callMCPTool(t, srv, sid, "ace_edit", map[string]string{
+				"path":        "burst.txt",
+				"start_ref":   "1:dead",
+				"end_ref":     "1:dead",
+				"replacement": "beta",
+			}); !r.IsError {
+				t.Fatal("expected turn 2 stale hashline edit to fail")
+			}
+		}
+		allEvs := queryEvents(t, store, sid, "tool_failure")
+		if len(allEvs) != 11 {
+			t.Fatalf("total tool_failure count across turns 1+2 = %d, want 11 (5 + 1 + 5)", len(allEvs))
+		}
+		turn2Count := 0
+		for _, ev := range allEvs {
+			if ev.TurnSeq == 2 {
+				turn2Count++
+			}
+		}
+		if turn2Count != 5 {
+			t.Fatalf("turn 2 burst tool_failure count = %d, want 5", turn2Count)
+		}
+	})
+}
