@@ -21,6 +21,8 @@ import (
 const (
 	// MaxOwnerProfileTokens caps OWNER_PROFILE.md estimated tokens.
 	MaxOwnerProfileTokens = 800
+	// MaxAlwaysOnTokens caps total estimated tokens across OWNER_PROFILE.md and all unconditional rules/*.md.
+	MaxAlwaysOnTokens = 2400
 	// MaxRuleLines caps each rules/*.md file line count.
 	MaxRuleLines = 60
 	// MaxLayerASkillLines caps each non-grandfathered Layer A SKILL.md line count.
@@ -175,14 +177,24 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 		return report, fmt.Errorf("knowledge: %s is not a directory", absDir)
 	}
 
-	if err := lintOwnerProfile(absDir, opts, &report); err != nil {
+	ownerTokens, err := lintOwnerProfile(absDir, opts, &report)
+	if err != nil {
 		return report, err
 	}
 	if err := lintGlobalFacts(absDir, opts, &report); err != nil {
 		return report, err
 	}
-	if err := lintRulesDir(absDir, opts, &report); err != nil {
+	unconditionalRuleTokens, err := lintRulesDir(absDir, opts, &report)
+	if err != nil {
 		return report, err
+	}
+	if totalAlwaysOn := ownerTokens + unconditionalRuleTokens; totalAlwaysOn > MaxAlwaysOnTokens {
+		report.Errors = append(report.Errors, LintError{
+			Path:     absDir,
+			Rule:     "always_on_tokens",
+			Message:  fmt.Sprintf("always-on knowledge (OWNER_PROFILE.md + unconditional rules/*.md) estimates %d tokens, exceeds limit %d (add-means-cut: add paths: frontmatter to scope rules or trim always-on prose)", totalAlwaysOn, MaxAlwaysOnTokens),
+			Sentinel: ErrKnowledgeBudgetExceeded,
+		})
 	}
 	if err := lintSkillsAndReferences(absDir, opts, &report); err != nil {
 		return report, err
@@ -193,14 +205,14 @@ func LintKnowledgeDir(knowledgeDir string, opts LinterOptions) (LintReport, erro
 	return report, nil
 }
 
-func lintOwnerProfile(absDir string, opts LinterOptions, report *LintReport) error {
+func lintOwnerProfile(absDir string, opts LinterOptions, report *LintReport) (int, error) {
 	ownerPath := filepath.Join(absDir, "OWNER_PROFILE.md")
 	data, rerr := os.ReadFile(ownerPath)
 	if rerr != nil {
 		if errors.Is(rerr, os.ErrNotExist) {
-			return nil
+			return 0, nil
 		}
-		return fmt.Errorf("knowledge: read %s: %w", ownerPath, rerr)
+		return 0, fmt.Errorf("knowledge: read %s: %w", ownerPath, rerr)
 	}
 	content := string(data)
 	tokens := EstimateTokens(content)
@@ -213,7 +225,7 @@ func lintOwnerProfile(absDir string, opts LinterOptions, report *LintReport) err
 		})
 	}
 	scanLayerAContent(ownerPath, absDir, content, opts, report)
-	return nil
+	return tokens, nil
 }
 
 func lintGlobalFacts(absDir string, opts LinterOptions, report *LintReport) error {
@@ -239,14 +251,15 @@ func lintGlobalFacts(absDir string, opts LinterOptions, report *LintReport) erro
 	return nil
 }
 
-func lintRulesDir(absDir string, opts LinterOptions, report *LintReport) error {
+func lintRulesDir(absDir string, opts LinterOptions, report *LintReport) (int, error) {
 	rulesDir := filepath.Join(absDir, "rules")
 	if _, rerr := os.Stat(rulesDir); rerr != nil {
 		if errors.Is(rerr, os.ErrNotExist) {
-			return nil
+			return 0, nil
 		}
-		return fmt.Errorf("knowledge: stat %s: %w", rulesDir, rerr)
+		return 0, fmt.Errorf("knowledge: stat %s: %w", rulesDir, rerr)
 	}
+	alwaysOnTokens := 0
 	werr := filepath.WalkDir(rulesDir, func(rulePath string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
@@ -268,13 +281,17 @@ func lintRulesDir(absDir string, opts LinterOptions, report *LintReport) error {
 				Sentinel: ErrKnowledgeBudgetExceeded,
 			})
 		}
+		doc := ParseRuleFrontmatter(strings.TrimSuffix(d.Name(), ".md"), content)
+		if len(doc.Paths) == 0 {
+			alwaysOnTokens += EstimateTokens(content)
+		}
 		scanLayerAContent(rulePath, absDir, content, opts, report)
 		return nil
 	})
 	if werr != nil {
-		return fmt.Errorf("knowledge: walk rules %s: %w", rulesDir, werr)
+		return 0, fmt.Errorf("knowledge: walk rules %s: %w", rulesDir, werr)
 	}
-	return nil
+	return alwaysOnTokens, nil
 }
 
 func lintSkillsAndReferences(absDir string, opts LinterOptions, report *LintReport) error {
@@ -298,7 +315,8 @@ func lintSkillsAndReferences(absDir string, opts LinterOptions, report *LintRepo
 			lines := CountLines(content)
 			limit := MaxLayerASkillLines
 			rule := "skill_max_lines"
-			if baseline, ok := opts.GrandfatheredSkills[skillID]; ok {
+			baseline, grandfathered := opts.GrandfatheredSkills[skillID]
+			if grandfathered {
 				rule = "grandfathered_skill_no_growth"
 				if baseline > MaxLayerASkillLines {
 					limit = baseline
@@ -316,7 +334,10 @@ func lintSkillsAndReferences(absDir string, opts LinterOptions, report *LintRepo
 					Sentinel: ErrKnowledgeBudgetExceeded,
 				})
 			}
-			scanLayerAContent(skillMD, absDir, content, opts, report)
+			if !grandfathered {
+				scanSkillTriggerCue(skillMD, skillID, content, report)
+			}
+			scanLayerASkillContent(skillMD, skillDir, absDir, content, opts, report)
 		} else if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("knowledge: read %s: %w", skillMD, err)
 		}

@@ -1072,3 +1072,233 @@ func TestLoadSessionKnowledgeAndBuildStaticPrefix(t *testing.T) {
 		t.Fatalf("non-interactive prefix missing Owner Profile")
 	}
 }
+
+func TestLintKnowledgeDirAlwaysOnTokenBudget(t *testing.T) {
+	kdir := t.TempDir()
+	absKdir, err := filepath.Abs(kdir)
+	if err != nil {
+		t.Fatalf("abs kdir: %v", err)
+	}
+	rulesDir := filepath.Join(kdir, "rules")
+	if err := os.MkdirAll(rulesDir, 0o755); err != nil {
+		t.Fatalf("mkdir rules: %v", err)
+	}
+
+	// OWNER_PROFILE.md = 800 tokens (3200 ASCII bytes), two unconditional rules = 800 tokens each -> exact 2400 tokens.
+	chunk800 := strings.Repeat("a", 3200)
+	if got := knowledge.EstimateTokens(chunk800); got != 800 {
+		t.Fatalf("EstimateTokens(chunk800)=%d, want 800", got)
+	}
+	if err := os.WriteFile(filepath.Join(kdir, "OWNER_PROFILE.md"), []byte(chunk800), 0o644); err != nil {
+		t.Fatalf("write OWNER_PROFILE.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "r1.md"), []byte(chunk800), 0o644); err != nil {
+		t.Fatalf("write r1.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(rulesDir, "r2.md"), []byte(chunk800), 0o644); err != nil {
+		t.Fatalf("write r2.md: %v", err)
+	}
+	// Large paths:-gated rule (800+ tokens) must NOT count toward the always-on total.
+	gatedRule := "---\npaths:\n  - \"internal/**/*.go\"\n---\n" + chunk800 + "\n"
+	if err := os.WriteFile(filepath.Join(rulesDir, "r-gated.md"), []byte(gatedRule), 0o644); err != nil {
+		t.Fatalf("write r-gated.md: %v", err)
+	}
+
+	rep, err := knowledge.LintKnowledgeDir(kdir, knowledge.LinterOptions{})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir exact-budget err: %v", err)
+	}
+	if rep.Err() != nil {
+		t.Fatalf("expected exact %d always-on tokens (plus paths:-gated rule) to pass, got: %v", knowledge.MaxAlwaysOnTokens, rep.Err())
+	}
+
+	// Add 1 token (4 ASCII bytes) to an unconditional rule -> 2401 > MaxAlwaysOnTokens must block.
+	if err := os.WriteFile(filepath.Join(rulesDir, "r3.md"), []byte("aaaa"), 0o644); err != nil {
+		t.Fatalf("write r3.md: %v", err)
+	}
+	repOver, err := knowledge.LintKnowledgeDir(kdir, knowledge.LinterOptions{})
+	if err != nil {
+		t.Fatalf("LintKnowledgeDir over-budget err: %v", err)
+	}
+	if !errors.Is(repOver.Err(), knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("expected ErrKnowledgeBudgetExceeded, got %v", repOver.Err())
+	}
+	if len(repOver.Errors) != 1 {
+		t.Fatalf("expected exactly 1 always_on_tokens error, got %+v", repOver.Errors)
+	}
+	gotErr := repOver.Errors[0]
+	if gotErr.Path != absKdir || gotErr.Rule != "always_on_tokens" || !errors.Is(gotErr.Sentinel, knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("unexpected LintError: %+v (want Path=%q Rule=%q Sentinel=ErrKnowledgeBudgetExceeded)", gotErr, absKdir, "always_on_tokens")
+	}
+	if !strings.Contains(gotErr.Message, "add-means-cut") || !strings.Contains(gotErr.Message, "paths:") {
+		t.Fatalf("expected actionable add-means-cut message mentioning paths:, got %q", gotErr.Message)
+	}
+}
+
+func TestLintKnowledgeDirSkillTriggerCue(t *testing.T) {
+	cases := []struct {
+		name          string
+		skillID       string
+		content       string
+		grandfathered bool
+		wantWarn      bool
+	}{
+		{
+			name:     "missing_trigger_warns",
+			skillID:  "no-trigger",
+			content:  "# Build Helper\nRun the build steps carefully.\n",
+			wantWarn: true,
+		},
+		{
+			name:     "empty_frontmatter_description_warns",
+			skillID:  "empty-desc",
+			content:  "---\nname: empty-desc\ndescription: \"\"\ntriggers: []\n---\n# Empty\nNo cue here.\n",
+			wantWarn: true,
+		},
+		{
+			name:     "when_cue_past_20_lines_warns",
+			skillID:  "late-when",
+			content:  "---\nname: late-when\n---\n" + makeNLines(20) + "When building late, this is line 21.\n",
+			wantWarn: true,
+		},
+		{
+			name:          "grandfathered_skips_trigger_warning",
+			skillID:       "legacy-no-trigger",
+			content:       "# Legacy Skill\nNo trigger cue here.\n",
+			grandfathered: true,
+			wantWarn:      false,
+		},
+		{
+			name:     "frontmatter_description_passes",
+			skillID:  "fm-desc",
+			content:  "---\nname: fm-desc\ndescription: Run NixOS checks before deploy.\n---\n# Deploy\nDetails.\n",
+			wantWarn: false,
+		},
+		{
+			name:     "frontmatter_triggers_list_passes",
+			skillID:  "fm-triggers",
+			content:  "---\ntriggers:\n  - release\n---\n# Release\nSteps.\n",
+			wantWarn: false,
+		},
+		{
+			name:     "body_trigger_heading_passes",
+			skillID:  "heading-trigger",
+			content:  "# Lint\n\n## Trigger\nUse before committing.\n",
+			wantWarn: false,
+		},
+		{
+			name:     "body_when_cue_line_20_passes",
+			skillID:  "when-line-20",
+			content:  "---\nname: when-line-20\n---\n" + makeNLines(19) + "When editing SQLite migrations, verify foreign keys.\n",
+			wantWarn: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			kdir := t.TempDir()
+			skillDir := filepath.Join(kdir, "skills", tc.skillID)
+			if err := os.MkdirAll(skillDir, 0o755); err != nil {
+				t.Fatalf("mkdir skill dir: %v", err)
+			}
+			skillMD := filepath.Join(skillDir, "SKILL.md")
+			if err := os.WriteFile(skillMD, []byte(tc.content), 0o644); err != nil {
+				t.Fatalf("write SKILL.md: %v", err)
+			}
+			opts := knowledge.LinterOptions{}
+			if tc.grandfathered {
+				opts.GrandfatheredSkills = map[string]int{tc.skillID: 180}
+			}
+			rep, err := knowledge.LintKnowledgeDir(kdir, opts)
+			if err != nil {
+				t.Fatalf("LintKnowledgeDir err: %v", err)
+			}
+			if rep.Err() != nil {
+				t.Fatalf("trigger check must be non-blocking, got errors: %v", rep.Err())
+			}
+			if tc.wantWarn {
+				if len(rep.Warnings) != 1 || rep.Warnings[0].Rule != "skill_missing_trigger" || rep.Warnings[0].Path != skillMD {
+					t.Fatalf("got warnings %+v, want 1 skill_missing_trigger warning for %s", rep.Warnings, skillMD)
+				}
+			} else if len(rep.Warnings) != 0 {
+				t.Fatalf("expected 0 warnings, got %+v", rep.Warnings)
+			}
+		})
+	}
+}
+
+func TestLintKnowledgeDirSkillLocalScripts(t *testing.T) {
+	refForms := []struct {
+		name string
+		body string
+	}{
+		{"backtick_scripts", "---\ndescription: Helper skill.\n---\nRun `scripts/foo.py` to check.\n"},
+		{"backtick_dot_scripts", "---\ndescription: Helper skill.\n---\nRun `python3 ./scripts/foo.py --strict`.\n"},
+		{"fenced_dot_scripts", "---\ndescription: Helper skill.\n---\n```bash\n./scripts/foo.py\n```\n"},
+		{"markdown_link_scripts", "---\ndescription: Helper skill.\n---\nSee [helper](scripts/foo.py).\n"},
+		{"markdown_link_dot_scripts", "---\ndescription: Helper skill.\n---\nSee [helper](./scripts/foo.py).\n"},
+	}
+
+	for _, tc := range refForms {
+		t.Run("missing/"+tc.name, func(t *testing.T) {
+			kdir := t.TempDir()
+			skillDir := filepath.Join(kdir, "skills", "script-skill")
+			if err := os.MkdirAll(skillDir, 0o755); err != nil {
+				t.Fatalf("mkdir skill dir: %v", err)
+			}
+			skillMD := filepath.Join(skillDir, "SKILL.md")
+			if err := os.WriteFile(skillMD, []byte(tc.body), 0o644); err != nil {
+				t.Fatalf("write SKILL.md: %v", err)
+			}
+			rep, err := knowledge.LintKnowledgeDir(kdir, knowledge.LinterOptions{})
+			if err != nil {
+				t.Fatalf("LintKnowledgeDir err: %v", err)
+			}
+			if !errors.Is(rep.Err(), knowledge.ErrBrokenMarkdownLink) {
+				t.Fatalf("expected ErrBrokenMarkdownLink, got %v", rep.Err())
+			}
+			if len(rep.Errors) != 1 || rep.Errors[0].Rule != "missing_skill_script" || rep.Errors[0].Path != skillMD {
+				t.Fatalf("got errors %+v, want 1 missing_skill_script for %s", rep.Errors, skillMD)
+			}
+
+			// Creating <skillDir>/scripts/foo.py makes the exact same SKILL.md pass cleanly.
+			scriptsDir := filepath.Join(skillDir, "scripts")
+			if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
+				t.Fatalf("mkdir scripts dir: %v", err)
+			}
+			if err := os.WriteFile(filepath.Join(scriptsDir, "foo.py"), []byte("print('ok')\n"), 0o644); err != nil {
+				t.Fatalf("write scripts/foo.py: %v", err)
+			}
+			repOK, err := knowledge.LintKnowledgeDir(kdir, knowledge.LinterOptions{})
+			if err != nil {
+				t.Fatalf("LintKnowledgeDir after creating script err: %v", err)
+			}
+			if repOK.Err() != nil {
+				t.Fatalf("expected clean lint once scripts/foo.py exists, got %v", repOK.Err())
+			}
+			if len(repOK.Warnings) != 0 {
+				t.Fatalf("expected 0 warnings, got %+v", repOK.Warnings)
+			}
+		})
+	}
+
+	// Non-local paths inside code spans must NOT trigger missing_skill_script.
+	t.Run("non_local_paths_ignored", func(t *testing.T) {
+		kdir := t.TempDir()
+		skillDir := filepath.Join(kdir, "skills", "non-local")
+		if err := os.MkdirAll(skillDir, 0o755); err != nil {
+			t.Fatalf("mkdir skill dir: %v", err)
+		}
+		doc := "---\ndescription: Ignore external script paths.\n---\nUse `/usr/local/scripts/foo.py`, `https://example.com/scripts/foo.py`, `../scripts/foo.py`, `other/scripts/foo.py`, and `scripts/<name>.py`.\n"
+		if err := os.WriteFile(filepath.Join(skillDir, "SKILL.md"), []byte(doc), 0o644); err != nil {
+			t.Fatalf("write SKILL.md: %v", err)
+		}
+		rep, err := knowledge.LintKnowledgeDir(kdir, knowledge.LinterOptions{})
+		if err != nil {
+			t.Fatalf("LintKnowledgeDir err: %v", err)
+		}
+		if rep.Err() != nil {
+			t.Fatalf("expected 0 errors for non-local script paths, got %v", rep.Err())
+		}
+	})
+}
