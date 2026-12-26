@@ -355,8 +355,9 @@
       }
       if (onSameSession && res && res.dispatched && res.delivery === 'send') {
         const nextTurnSeq = Number(res.turn_seq || 0) || (((state.currentSession && state.currentSession.turn_count) || 0) + 1);
-        if (state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid] && nextTurnSeq > Number(state.stoppedTurnSeqs[sid] || 0)) {
+        if (state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid] && nextTurnSeq >= Number(state.stoppedTurnSeqs[sid] || 0)) {
           delete state.stoppedTurnSeqs[sid];
+          if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sid];
         }
         const existingLive = state.liveTurns ? state.liveTurns[sid] : null;
         const shouldSeedLive = !existingLive || (nextTurnSeq > 0 && Number(existingLive.turnSeq || 0) < nextTurnSeq);
