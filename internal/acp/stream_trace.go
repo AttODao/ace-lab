@@ -578,13 +578,13 @@ func (m *WorkerManager) beginTurnTrace(ms *managedSession, sessionID string, tur
 	ms.mu.Lock()
 	ms.activeTurn = newLiveTurnState(turnSeq, nowMS)
 	updateSeq := ms.activeTurn.updateSeq
-	ms.mu.Unlock()
 	m.publishStreamDelta(sessionID, turnSeq, StreamDeltaPayload{
 		UpdateSeq: updateSeq,
 		DeltaKind: "turn_start",
 		Phase:     "starting",
 		TSMS:      nowMS,
 	})
+	ms.mu.Unlock()
 }
 
 func (m *WorkerManager) resetTurnTrace(ms *managedSession, sessionID string) {
@@ -596,13 +596,13 @@ func (m *WorkerManager) resetTurnTrace(ms *managedSession, sessionID string) {
 	}
 	turnSeq := ms.activeTurn.turnSeq
 	updateSeq := ms.activeTurn.reset(nowMS)
-	ms.mu.Unlock()
 	m.publishStreamDelta(sessionID, turnSeq, StreamDeltaPayload{
 		UpdateSeq: updateSeq,
 		DeltaKind: "turn_reset",
 		Phase:     "starting",
 		TSMS:      nowMS,
 	})
+	ms.mu.Unlock()
 }
 
 func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText string, usage *SessionPromptUsage) *TurnTrace {
@@ -676,11 +676,6 @@ func (m *WorkerManager) handleDriverUpdate(sessionID string, ev UpdateEvent) {
 	}
 	nowMS := m.clock.Now().UnixMilli()
 	ms.mu.Lock()
-	var (
-		turnSeq  int
-		delta    StreamDeltaPayload
-		hasDelta bool
-	)
 	if !ms.loadingSession && len(ev.Locations) > 0 {
 		for _, loc := range ev.Locations {
 			if rel, ok := normalizeWorktreeRelPath(ms.cfg.WorktreePath, loc.Path); ok {
@@ -692,13 +687,12 @@ func (m *WorkerManager) handleDriverUpdate(sessionID string, ev UpdateEvent) {
 		}
 	}
 	if ms.activeTurn != nil && !ms.loadingSession {
-		turnSeq = ms.activeTurn.turnSeq
-		delta, hasDelta = ms.activeTurn.applyUpdate(ev, nowMS)
+		turnSeq := ms.activeTurn.turnSeq
+		if delta, hasDelta := ms.activeTurn.applyUpdate(ev, nowMS); hasDelta {
+			m.publishStreamDelta(targetSID, turnSeq, delta)
+		}
 	}
 	ms.mu.Unlock()
-	if hasDelta {
-		m.publishStreamDelta(targetSID, turnSeq, delta)
-	}
 }
 
 // ActiveTurnSnapshot returns a deep copy of the live TurnTrace for sessionID (including
@@ -782,9 +776,8 @@ func (m *WorkerManager) RecordMCPToolCall(sessionID, toolName, inputPreview, out
 		TSMS:       nowMS,
 	}
 	turnSeq := st.turnSeq
-	ms.mu.Unlock()
-
 	m.publishStreamDelta(sessionID, turnSeq, delta)
+	ms.mu.Unlock()
 }
 
 // RecordMidTurnSteer records one or more drained mid-turn steer messages onto the
@@ -801,8 +794,6 @@ func (m *WorkerManager) RecordMidTurnSteer(sessionID string, texts ...string) {
 	}
 
 	nowMS := m.clock.Now().UnixMilli()
-	var deltas []StreamDeltaPayload
-	var turnSeq int
 
 	ms.mu.Lock()
 	st := ms.activeTurn
@@ -810,7 +801,7 @@ func (m *WorkerManager) RecordMidTurnSteer(sessionID string, texts ...string) {
 		ms.mu.Unlock()
 		return
 	}
-	turnSeq = st.turnSeq
+	turnSeq := st.turnSeq
 	for _, raw := range texts {
 		t := strings.TrimSpace(raw)
 		if t == "" {
@@ -827,7 +818,7 @@ func (m *WorkerManager) RecordMidTurnSteer(sessionID string, texts ...string) {
 			TextOffset: off,
 		})
 		st.updateSeq++
-		deltas = append(deltas, StreamDeltaPayload{
+		m.publishStreamDelta(sessionID, turnSeq, StreamDeltaPayload{
 			UpdateSeq:  st.updateSeq,
 			DeltaKind:  "steer_inject",
 			Phase:      st.phase,
@@ -839,8 +830,4 @@ func (m *WorkerManager) RecordMidTurnSteer(sessionID string, texts ...string) {
 		})
 	}
 	ms.mu.Unlock()
-
-	for _, d := range deltas {
-		m.publishStreamDelta(sessionID, turnSeq, d)
-	}
 }

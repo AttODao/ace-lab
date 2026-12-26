@@ -370,36 +370,28 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				if len(leftover) == 0 {
 					break
 				}
-				var sepDelta StreamDeltaPayload
-				var hasSepDelta bool
-				var sepTurnSeq int
 				nowMS := m.clock.Now().UnixMilli()
 				ms.mu.Lock()
 				if ms.activeTurn != nil {
 					if ms.activeTurn.text.Len() == 0 && res.Text != "" {
 						ms.activeTurn.text.WriteString(res.Text)
 					}
-					if strings.TrimSpace(res.Text) != "" {
+					if strings.TrimSpace(res.Text) != "" && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
 						ms.activeTurn.closeThinkingSpan(nowMS)
 						ms.activeTurn.phase = "streaming"
 						ms.activeTurn.text.WriteString("\n\n")
 						ms.activeTurn.updateSeq++
-						sepTurnSeq = ms.activeTurn.turnSeq
-						sepDelta = StreamDeltaPayload{
+						m.publishStreamDelta(cfg.SessionID, ms.activeTurn.turnSeq, StreamDeltaPayload{
 							UpdateSeq:  ms.activeTurn.updateSeq,
 							DeltaKind:  "text_delta",
 							Phase:      ms.activeTurn.phase,
 							Text:       "\n\n",
 							ThinkingMS: ms.activeTurn.currentThinkingMS(nowMS),
 							TSMS:       nowMS,
-						}
-						hasSepDelta = true
+						})
 					}
 				}
 				ms.mu.Unlock()
-				if hasSepDelta {
-					m.publishStreamDelta(cfg.SessionID, sepTurnSeq, sepDelta)
-				}
 				m.RecordMidTurnSteer(cfg.SessionID, leftover...)
 
 				ms.mu.Lock()

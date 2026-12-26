@@ -104,7 +104,7 @@
     const isActive = status === 'running' || status === 'queued';
     if (isCanceled || isCompleted || (!isActive && !failedNode)) {
       card.hidden = true;
-      card.innerHTML = '';
+      setHTMLIfChanged(card, '');
       return;
     }
     const doneCount = nodes.filter((n) => n.status === 'done').length;
@@ -625,23 +625,6 @@
     const rawElapsedSec = Math.max(0.1, (Date.now() - (live.startedAtMs || Date.now())) / 1000);
     const elapsedSec = rawElapsedSec < 1 ? 0.1 : Math.floor(rawElapsedSec);
 
-    const prevSlots = live._renderedSlots || null;
-    const canReuseTrace = Boolean(
-      prevSlots &&
-      typeof live.traceVer === 'number' &&
-      live._renderedTraceVer === live.traceVer &&
-      live._renderedThinkingActive === isThinking &&
-      live._renderedToolsLen === toolsLen &&
-      live._renderedStepsLen === stepsLen
-    );
-    const canReuseProse = Boolean(
-      prevSlots &&
-      typeof live.proseVer === 'number' &&
-      live._renderedProseVer === live.proseVer &&
-      live._renderedStreaming === isStreaming &&
-      live._renderedTextLen === textLen
-    );
-
     let effectiveSteps = hasSteps ? live.steps : [];
     if (!hasSteps && (live.thinking.text || toolsLen > 0)) {
       effectiveSteps = [];
@@ -652,6 +635,29 @@
         effectiveSteps.push({ kind: 'tool', id: t.id });
       }
     }
+    const split = splitTurnBySteers(effectiveSteps, live.text || '');
+    const preSteerTextLen = split
+      ? (textLen - split.segments[split.segments.length - 1].text.length)
+      : 0;
+
+    const prevSlots = live._renderedSlots || null;
+    const canReuseTrace = Boolean(
+      prevSlots &&
+      typeof live.traceVer === 'number' &&
+      live._renderedTraceVer === live.traceVer &&
+      live._renderedThinkingActive === isThinking &&
+      live._renderedToolsLen === toolsLen &&
+      live._renderedStepsLen === stepsLen &&
+      live._renderedPreSteerTextLen === preSteerTextLen
+    );
+    const canReuseProse = Boolean(
+      prevSlots &&
+      typeof live.proseVer === 'number' &&
+      live._renderedProseVer === live.proseVer &&
+      live._renderedStreaming === isStreaming &&
+      live._renderedTextLen === textLen
+    );
+
     let activeThinkingStepId = '';
     if (isThinking) {
       for (let i = effectiveSteps.length - 1; i >= 0; i--) {
@@ -671,7 +677,6 @@
       ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>Starting turn…</span></div>`
       : '';
 
-    const split = splitTurnBySteers(effectiveSteps, live.text || '');
     let traceHTML = '';
     let proseHTML = '';
     if (!split) {
@@ -779,6 +784,7 @@
     live._renderedThinkingActive = isThinking;
     live._renderedToolsLen = toolsLen;
     live._renderedStepsLen = stepsLen;
+    live._renderedPreSteerTextLen = preSteerTextLen;
     live._renderedProseVer = live.proseVer;
     live._renderedStreaming = isStreaming;
     live._renderedTextLen = textLen;

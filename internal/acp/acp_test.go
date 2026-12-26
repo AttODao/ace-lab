@@ -4824,3 +4824,264 @@ func TestFrozenStaticPrefixPreservationAndTouchedPathsNormalization(t *testing.T
 		t.Fatalf("NewSession StaticPrefix sequence = %v, want [FROZEN-PREFIX-V1 FRESH-PREFIX-V3]", gotNewPrefixes)
 	}
 }
+
+func TestStreamDeltaStrictMonotonicOrderingUnderConcurrency(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	sid := "s-stream-order"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	bus := notify.NewEventBus(2048)
+	sub := bus.Subscribe(2048)
+	defer sub.Close()
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+	)
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "fake-acp",
+		EngineSpec:   config.EngineSpec{Command: fakeACPBinPath},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+
+	mgr.beginTurnTrace(ms, sid, 1)
+
+	const perWorker = 60
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	// 2 goroutines firing handleDriverUpdate(text_delta), 2 firing RecordMCPToolCall, 2 firing RecordMidTurnSteer.
+	for g := 0; g < 2; g++ {
+		workerIdx := g
+		wg.Add(3)
+		go func() {
+			defer wg.Done()
+			<-startCh
+			for i := 0; i < perWorker; i++ {
+				mgr.handleDriverUpdate(sid, UpdateEvent{
+					Kind: "text_delta",
+					Text: fmt.Sprintf("t%d-%d ", workerIdx, i),
+				})
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-startCh
+			for i := 0; i < perWorker; i++ {
+				mgr.RecordMCPToolCall(sid, "ace_read", fmt.Sprintf("in-%d-%d", workerIdx, i), "ok", false, 0, 5)
+			}
+		}()
+		go func() {
+			defer wg.Done()
+			<-startCh
+			for i := 0; i < perWorker; i++ {
+				mgr.RecordMidTurnSteer(sid, fmt.Sprintf("steer-%d-%d", workerIdx, i))
+			}
+		}()
+	}
+	close(startCh)
+	wg.Wait()
+
+	snap, ok := mgr.ActiveTurnSnapshot(sid)
+	if !ok || snap == nil {
+		t.Fatal("ActiveTurnSnapshot returned nil")
+	}
+	const wantTotal = 1 + 6*perWorker // turn_start + 360 concurrent deltas
+	if snap.UpdateSeq != wantTotal {
+		t.Fatalf("final snapshot UpdateSeq = %d, want %d", snap.UpdateSeq, wantTotal)
+	}
+
+	sub.Close()
+	var received []StreamDeltaPayload
+	for ev := range sub.C() {
+		if ev.Kind != "stream_delta" {
+			continue
+		}
+		var p StreamDeltaPayload
+		if uerr := json.Unmarshal([]byte(ev.Payload), &p); uerr != nil {
+			t.Fatalf("unmarshal stream_delta payload %q: %v", ev.Payload, uerr)
+		}
+		received = append(received, p)
+	}
+	if len(received) != wantTotal {
+		t.Fatalf("received %d stream_delta frames, want %d", len(received), wantTotal)
+	}
+	for i, p := range received {
+		wantSeq := int64(i + 1)
+		if p.UpdateSeq != wantSeq {
+			t.Fatalf("out-of-order stream_delta at index %d: got UpdateSeq=%d (kind=%s), want %d", i, p.UpdateSeq, p.DeltaKind, wantSeq)
+		}
+	}
+}
+
+type emptyFollowupSteerStubDriver struct {
+	mu          sync.Mutex
+	steerDir    string
+	promptTexts []string
+	lastUsed    time.Time
+}
+
+func (d *emptyFollowupSteerStubDriver) PID() int            { return 0 }
+func (d *emptyFollowupSteerStubDriver) LastUsed() time.Time { return d.lastUsed }
+func (d *emptyFollowupSteerStubDriver) Touch()              { d.lastUsed = time.Now() }
+func (d *emptyFollowupSteerStubDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return "stub-empty-followup-" + p.SessionID, nil
+}
+func (d *emptyFollowupSteerStubDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *emptyFollowupSteerStubDriver) ForkSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return "stub-fork-" + p.SessionID, nil
+}
+func (d *emptyFollowupSteerStubDriver) Prompt(ctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	idx := len(d.promptTexts)
+	if len(blocks) > 0 {
+		d.promptTexts = append(d.promptTexts, blocks[0].Text)
+	}
+	steerDir := d.steerDir
+	d.mu.Unlock()
+	switch idx {
+	case 0:
+		if err := EnqueueSteer(ctx, steerDir, providerSID, "steer-1 tool only"); err != nil {
+			return SessionPromptResult{}, err
+		}
+		return SessionPromptResult{
+			Text:       "initial answer",
+			ToolCalls:  1,
+			StopReason: "end_turn",
+		}, nil
+	case 1:
+		if err := EnqueueSteer(ctx, steerDir, providerSID, "steer-2 final prose"); err != nil {
+			return SessionPromptResult{}, err
+		}
+		// Tool-only follow-up returning empty prose.
+		return SessionPromptResult{
+			Text:       "",
+			ToolCalls:  2,
+			StopReason: "end_turn",
+		}, nil
+	default:
+		return SessionPromptResult{
+			Text:       "final answer",
+			ToolCalls:  1,
+			StopReason: "end_turn",
+		}, nil
+	}
+}
+func (d *emptyFollowupSteerStubDriver) Steer(_ context.Context, _, _ string) (bool, error) {
+	return true, nil
+}
+func (d *emptyFollowupSteerStubDriver) CancelSession(_ string) error { return nil }
+func (d *emptyFollowupSteerStubDriver) Close()                       {}
+
+func TestPostTurnSteerEmptyIntermediateFollowupNoDoubleSeparator(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	steerDir := filepath.Join(runtimeDir, "steer")
+	sid := "s-empty-followup"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	bus := notify.NewEventBus(128)
+	sub := bus.Subscribe(128)
+	defer sub.Close()
+
+	stub := &emptyFollowupSteerStubDriver{steerDir: steerDir, lastUsed: time.Now()}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithDriverFactory("stub_empty_followup", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return stub, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "stub-empty",
+		EngineSpec: config.EngineSpec{
+			Kind:                 "stub_empty_followup",
+			SupportsMidTurnSteer: true,
+		},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	res, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "start",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	const wantText = "initial answer\n\nfinal answer"
+	if res.AssistantText != wantText {
+		t.Fatalf("AssistantText = %q, want %q", res.AssistantText, wantText)
+	}
+	if res.Trace == nil {
+		t.Fatal("Trace is nil")
+	}
+	if res.Trace.Text != wantText {
+		t.Fatalf("Trace.Text = %q, want %q (double separator drift)", res.Trace.Text, wantText)
+	}
+	if strings.Contains(res.Trace.Text, "\n\n\n\n") {
+		t.Fatalf("Trace.Text contains consecutive double newline separator: %q", res.Trace.Text)
+	}
+	if res.ToolCalls != 4 {
+		t.Fatalf("ToolCalls = %d, want 4", res.ToolCalls)
+	}
+	wantOff := utf16Len("initial answer\n\n")
+	if len(res.Trace.Steps) != 2 ||
+		res.Trace.Steps[0].ID != "st-1" || res.Trace.Steps[0].TextOffset != wantOff ||
+		res.Trace.Steps[1].ID != "st-2" || res.Trace.Steps[1].TextOffset != wantOff {
+		t.Fatalf("Trace.Steps = %+v, want st-1 and st-2 both at offset %d", res.Trace.Steps, wantOff)
+	}
+
+	sub.Close()
+	var prevSeq int64
+	sepCount := 0
+	for ev := range sub.C() {
+		if ev.Kind != "stream_delta" {
+			continue
+		}
+		var p StreamDeltaPayload
+		if uerr := json.Unmarshal([]byte(ev.Payload), &p); uerr != nil {
+			t.Fatalf("unmarshal stream_delta: %v", uerr)
+		}
+		if p.UpdateSeq <= prevSeq {
+			t.Fatalf("non-monotonic UpdateSeq %d after %d", p.UpdateSeq, prevSeq)
+		}
+		prevSeq = p.UpdateSeq
+		if p.DeltaKind == "text_delta" && p.Text == "\n\n" {
+			sepCount++
+		}
+	}
+	if sepCount != 1 {
+		t.Fatalf("emitted %d \"\\n\\n\" separator text_delta frames, want exactly 1", sepCount)
+	}
+}

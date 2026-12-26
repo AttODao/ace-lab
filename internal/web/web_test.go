@@ -2713,6 +2713,42 @@ async function flush(ticks = 12) {
   assert.strictEqual(liveSlots.trace._htmlWrites, traceWritesPostSteer, 'post-steer text_delta keeps zero writes to trace slot');
   assert(liveSlots.prose.innerHTML.includes('Post-steer output continued'), 'post-steer text_delta updates prose slot');
 
+  // Regression (P1.2): steer_inject with text_offset beyond current live.text invalidates canReuseTrace
+  // when subsequent text_delta crosses steer.text_offset, then keeps canReuseTrace === true post-steer.
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  AceLab.patchLiveTurnNode();
+  liveSlots.trace.innerHTML = '';
+  liveSlots.prose.innerHTML = '';
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'Hello' }) });
+  AceLab.patchLiveTurnNode();
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'steer_inject', update_seq: 3, step_id: 'st-ahead', text: 'Ahead steer', text_offset: 10 }) });
+  AceLab.patchLiveTurnNode();
+  assert(liveSlots.trace.innerHTML.includes('Hello') && liveSlots.trace.innerHTML.includes('[Steer] Ahead steer'), 'initial trace shows clamped Hello + [Steer]');
+  assert(!liveSlots.prose.innerHTML.includes('Hello'), 'initial prose does not duplicate clamped Hello');
+
+  const traceWritesBeforeCross = liveSlots.trace._htmlWrites;
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 4, text: 'WorldAfter' }) });
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(liveSlots.trace._htmlWrites, traceWritesBeforeCross + 1, 'crossing steer.text_offset (preSteerTextLen 5 -> 10) invalidates trace cache once');
+  assert(liveSlots.trace.innerHTML.includes('HelloWorld') && liveSlots.trace.innerHTML.includes('[Steer] Ahead steer'), 'trace slot renders full pre-steer HelloWorld + [Steer] with zero swallowed chars');
+  assert(liveSlots.prose.innerHTML.includes('After') && !liveSlots.prose.innerHTML.includes('HelloWorld'), 'prose slot renders only post-steer After');
+
+  const traceWritesAfterCross = liveSlots.trace._htmlWrites;
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 5, text: 'More' }) });
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(liveSlots.trace._htmlWrites, traceWritesAfterCross, 'post-steer text_delta More leaves trace slot untouched (canReuseTrace === true)');
+  assert(liveSlots.prose.innerHTML.includes('AfterMore'), 'post-steer text_delta More updates prose slot');
+
+  // Restore turn 9 live state for subsequent optimistic steer / completed turn assertions.
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 9, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  AceLab.patchLiveTurnNode();
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 9, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'Pre-steer prose. More pre.' }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 9, payload: JSON.stringify({ delta_kind: 'steer_inject', update_seq: 3, step_id: 'st-1', text: 'Redirect now', text_offset: 26 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 9, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 4, text: 'Post-steer output continued' }) });
+  AceLab.patchLiveTurnNode();
+
   // Un-drained optimistic steer STILL renders in .live-post-slot while first steer is embedded.
   AceLab.state.optimisticMessages.push({
     clientId: 'opt-steer-undrained', sessionId: 's-1', text: 'Second un-drained steer', delivery: 'steer', attachments: [], status: 'sending', error: '', createdAtMs: 1305
@@ -2797,6 +2833,13 @@ async function flush(ticks = 12) {
   AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'canceled', current_wave: 1, total_waves: 2, nodes: [failedUnresolvedNode] };
   AceLab.renderInlineFlowCard();
   assert.strictEqual(cardEl.hidden, true, '#inline-flow-card auto-hides when run.status=canceled');
+  assert.strictEqual(cardEl._renderedHTML, '', '#inline-flow-card updates _renderedHTML via setHTMLIfChanged on hide');
+
+  // Re-rendering the exact same failed flow card after hide must restore innerHTML (no stale _renderedHTML skip).
+  AceLab.state.flowsByID['f-card'] = { id: 'f-card', status: 'failed', current_wave: 1, total_waves: 2, nodes: [failedUnresolvedNode] };
+  AceLab.renderInlineFlowCard();
+  assert.strictEqual(cardEl.hidden, false, '#inline-flow-card re-shows after hide');
+  assert(cardEl.innerHTML.includes('StepFail'), '#inline-flow-card restores HTML when re-shown after hide');
 
   // 15. Wave 2b: Ephemeral seq=0 flow_progress WS frame triggers live refresh without mutating seq state; persisted flow_progress renders .event-flow-chip.
   const flowsFetchBefore = calls.filter(c => c.url === '/api/v1/flows?include_graph=true').length;
