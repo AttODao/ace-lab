@@ -145,6 +145,7 @@
   AceLab.registerModal('palette', {
     topAligned: true,
     render: () => {
+      const tr = (k) => (typeof AceLab.t === 'function' ? AceLab.t(k) : k);
       const draftsHTML = buildPaletteDraftsHTML('');
       const sessions = visibleSessionsFlat().slice(0, 8);
       const sessHTML = sessions.map((s) => `<button type="button" class="menu-item" data-action="palette-select-session" data-sid="${esc(s.id)}">
@@ -162,7 +163,11 @@
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="files"><span class="menu-item-left">${ico('folder', 15)}<span>Browse Workspace Files</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new-flow"><span class="menu-item-left">${ico('flow', 15)}<span>Create &amp; Run Flow DAG</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="flow"><span class="menu-item-left">${ico('flow', 15)}<span>Open Flow DAG</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="ops"><span class="menu-item-left">${ico('ops', 15)}<span>Open Ops &amp; Models</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="ops"><span class="menu-item-left">${ico('ops', 15)}<span>${esc(tr('palette.open_ops'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings"><span class="menu-item-left">${ico('settings', 15)}<span>${esc(tr('palette.open_settings'))}</span></span><span class="menu-item-meta">Ctrl+,</span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-models"><span class="menu-item-left">${ico('cpu', 15)}<span>${esc(tr('palette.settings_models'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-appearance"><span class="menu-item-left">${ico('palette', 15)}<span>${esc(tr('palette.settings_appearance'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-behavior"><span class="menu-item-left">${ico('sliders', 15)}<span>${esc(tr('palette.settings_behavior'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="models"><span class="menu-item-left">${ico('sparkles', 15)}<span>Switch Model Profile</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="workers"><span class="menu-item-left">${ico('stop', 13)}<span>Manage Active Workers</span></span></button>
         <div class="menu-sep"></div>
@@ -392,9 +397,17 @@
         closeModal();
         AceLab.switchView('flow');
       } else if (cmd === 'ops') {
-        closeModal();
-        AceLab.switchView('ops');
-      } else if (cmd === 'models') {
+          closeModal();
+          AceLab.switchView('ops');
+        } else if (cmd === 'settings') {
+          closeModal();
+          AceLab.switchView('settings');
+        } else if (cmd === 'settings-models' || cmd === 'settings-appearance' || cmd === 'settings-behavior' || cmd === 'settings-system') {
+          const sec = cmd.slice('settings-'.length);
+          closeModal();
+          state.settingsSection = sec;
+          AceLab.switchView('settings', { section: sec });
+        } else if (cmd === 'models') {
         closeModal();
         AceLab.openModelDropdown(el('model-btn')).catch((err) => showToast(err.message, true));
       } else if (cmd === 'workers') {
