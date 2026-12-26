@@ -10,8 +10,54 @@
     isPhoneViewport, formatElapsed, formatDurationSec
   } = AceLab;
 
+  const ALWAYS_EXPANDED_RECENT_TURNS = 20;
+
   function ico(name, size, extra) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
+  }
+
+  function currentThinkingDisplay() {
+    const mode = state.settings && state.settings.thinking_display;
+    if (mode === 'always_expanded' || mode === 'always_collapsed') return mode;
+    return 'collapse_on_reply';
+  }
+
+  function getCollapsedTracesSet() {
+    if (!(state.collapsedTraces instanceof Set)) {
+      state.collapsedTraces = new Set();
+    }
+    return state.collapsedTraces;
+  }
+
+  function getCollapsedThinkingSet() {
+    if (!(state.collapsedThinking instanceof Set)) {
+      state.collapsedThinking = new Set();
+    }
+    return state.collapsedThinking;
+  }
+
+  function isSeqInRecentAssistantTurns(seq) {
+    if (!Number.isFinite(seq)) return false;
+    const assistantEvs = (state.events || []).filter((e) => e && e.kind === 'assistant_message');
+    const startIdx = Math.max(0, assistantEvs.length - ALWAYS_EXPANDED_RECENT_TURNS);
+    for (let i = startIdx; i < assistantEvs.length; i++) {
+      if (assistantEvs[i].seq === seq) return true;
+    }
+    return false;
+  }
+
+  function isCompletedTraceAutoExpanded(traceKey) {
+    if (currentThinkingDisplay() !== 'always_expanded') return false;
+    const m = /^ev-(\d+)(?:-seg-\d+)?$/.exec(String(traceKey || ''));
+    if (!m) return false;
+    return isSeqInRecentAssistantTurns(Number(m[1]));
+  }
+
+  function isCompletedThinkingAutoExpanded(thinkKey) {
+    if (currentThinkingDisplay() !== 'always_expanded') return false;
+    const m = /^ev-(\d+)(?:-seg-\d+)?-.+$/.exec(String(thinkKey || ''));
+    if (!m) return false;
+    return isSeqInRecentAssistantTurns(Number(m[1]));
   }
 
   function renderHeader() {
@@ -24,11 +70,11 @@
     const hdrTitle = el('hdr-title');
     if (hdrTitle) {
       if (state.draft) {
-        hdrTitle.textContent = state.draft.title || 'New draft';
+        hdrTitle.textContent = state.draft.title || (typeof AceLab.t === 'function' ? AceLab.t('chat.new_draft') : 'New draft');
       } else if (state.currentSession) {
         hdrTitle.textContent = state.currentSession.title;
       } else {
-        hdrTitle.textContent = 'Select or create a session';
+        hdrTitle.textContent = typeof AceLab.t === 'function' ? AceLab.t('chat.select_session') : 'Select or create a session';
       }
     }
   }
@@ -278,10 +324,13 @@
     return out;
   }
 
-  function renderThinkingBlockHTML(th, key, isActive, isLive, stepId) {
+  function renderThinkingBlockHTML(th, key, isActive, isLive, stepId, autoExpand) {
     if (!th || (!th.text && !isActive)) return '';
     const liveMode = Boolean(isLive || isActive);
-    const expanded = liveMode ? Boolean(th.expanded) : state.expandedThinking.has(key);
+    const autoOpen = !liveMode && Boolean(autoExpand && currentThinkingDisplay() === 'always_expanded');
+    const expanded = liveMode
+      ? Boolean(th.expanded)
+      : (state.expandedThinking.has(key) || (autoOpen && !getCollapsedThinkingSet().has(key)));
     let lastLine = 'Analyzing workspace…';
     if (isActive && !expanded && th.text) {
       const trimmed = String(th.text).trim();
@@ -299,7 +348,7 @@
       ? `<div class="thinking-body">${AceLab.renderMarkdown(th.text || 'Starting reasoning trace…', { isStreaming: isActive, streamKey: `think:${key}` })}</div>`
       : '';
     return `<div class="thinking-block think-row" data-step-id="${esc(stepId || '')}">
-      <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" data-step-id="${esc(stepId || '')}" data-live="${liveMode ? '1' : '0'}" aria-expanded="${expanded ? 'true' : 'false'}">
+      <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" data-step-id="${esc(stepId || '')}" data-live="${liveMode ? '1' : '0'}" aria-expanded="${expanded ? 'true' : 'false'}"${autoOpen ? ' data-auto-open="1"' : ''}>
         <span class="thinking-ico">${ico('sparkles', 14)}</span>
         <span>${label}</span>
         ${preview}
@@ -452,7 +501,7 @@
         if (!st.text && !isStepActive) continue;
         flushBatch();
         const stepKey = `${turnKey}-${st.id || 'th'}`;
-        blocks.push(renderThinkingBlockHTML(st, stepKey, isStepActive, isLive, st.id || ''));
+        blocks.push(renderThinkingBlockHTML(st, stepKey, isStepActive, isLive, st.id || '', Boolean(options.autoExpandThinking)));
       }
     }
     flushBatch();
@@ -465,8 +514,9 @@
     return blocks.length ? `<div class="trace-steps-stack">${blocks.join('')}</div>` : '';
   }
 
-  function renderCollapsedCompletedTraceHTML(trace, turnKey) {
+  function renderCollapsedCompletedTraceHTML(trace, turnKey, opts) {
     if (!trace) return '';
+    const options = opts || {};
     const steps = Array.isArray(trace.steps) ? trace.steps : [];
     const tools = Array.isArray(trace.tools) ? trace.tools : [];
     let thinkCount = 0;
@@ -507,16 +557,17 @@
       summaryLabelHTML += ` <span class="trace-summary-fail">· ${failCount} failed</span>`;
     }
 
-    const open = state.expandedTraces.has(turnKey);
+    const autoExpandThinking = Boolean(options.autoExpandThinking && currentThinkingDisplay() === 'always_expanded' && thinkCount > 0);
+    const open = state.expandedTraces.has(turnKey) || (autoExpandThinking && !getCollapsedTracesSet().has(turnKey));
     const effectiveSteps = (steps.length === 0 && trace.thinking && trace.thinking.text)
       ? [{ kind: 'thinking', id: 'th-1', text: trace.thinking.text, durationSec: trace.thinking.durationSec || 0 }]
       : steps;
     return `<div class="trace-summary-block${open ? ' is-open' : ''}">
-      <button type="button" class="trace-summary-btn" data-action="toggle-trace" data-trace-key="${esc(turnKey)}" aria-expanded="${open ? 'true' : 'false'}">
+      <button type="button" class="trace-summary-btn" data-action="toggle-trace" data-trace-key="${esc(turnKey)}" aria-expanded="${open ? 'true' : 'false'}"${autoExpandThinking ? ' data-auto-open="1"' : ''}>
         <span class="trace-summary-left">${ico('sparkles', 13)}<span>${summaryLabelHTML}</span></span>
         <span class="trace-summary-right">${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
       </button>
-      ${open ? `<div class="trace-summary-body">${renderInterleavedTraceHTML(effectiveSteps, tools, turnKey, { isLive: false })}</div>` : ''}
+      ${open ? `<div class="trace-summary-body">${renderInterleavedTraceHTML(effectiveSteps, tools, turnKey, { isLive: false, autoExpandThinking })}</div>` : ''}
     </div>`;
   }
 
@@ -875,6 +926,16 @@
     }
     const parsedTraceBySeq = new Map();
     const embeddedSteerBudgetByTurn = new Map();
+    const recentAssistantSeqs = new Set();
+    const assistantEvsForThinking = currentThinkingDisplay() === 'always_expanded'
+      ? (state.events || []).filter((e) => e && e.kind === 'assistant_message')
+      : [];
+    if (assistantEvsForThinking.length > 0) {
+      const startIdx = Math.max(0, assistantEvsForThinking.length - ALWAYS_EXPANDED_RECENT_TURNS);
+      for (let i = startIdx; i < assistantEvsForThinking.length; i++) {
+        recentAssistantSeqs.add(assistantEvsForThinking[i].seq);
+      }
+    }
     for (const ev of state.events) {
       if (ev && ev.kind === 'assistant_message') {
         const trace = parseTurnTrace(ev.payload_json);
@@ -915,6 +976,7 @@
           ev._trace = parsedTraceBySeq.has(ev.seq) ? parsedTraceBySeq.get(ev.seq) : parseTurnTrace(rawPayload);
         }
         const trace = ev._trace;
+        const autoExpandThinking = recentAssistantSeqs.has(ev.seq);
         const durStr = trace && trace.durationSec > 0 ? ` · ${formatDurationSec(trace.durationSec)}` : '';
         const hoverActions = `<span class="turn-hover-actions">
           <button type="button" class="icon-btn" data-action="copy-turn-md" data-ev-seq="${ev.seq}" title="Copy Markdown" aria-label="Copy Markdown">${ico('copy', 14)}</button>
@@ -923,7 +985,7 @@
         const rawSummary = ev.summary_text || '';
         const split = trace ? splitTurnBySteers(trace.steps, rawSummary) : null;
         if (!split) {
-          const traceHTML = trace ? renderCollapsedCompletedTraceHTML(trace, `ev-${ev.seq}`) : '';
+          const traceHTML = trace ? renderCollapsedCompletedTraceHTML(trace, `ev-${ev.seq}`, { autoExpandThinking }) : '';
           if (ev._renderedSummarySrc !== rawSummary) {
             ev._renderedSummarySrc = rawSummary;
             ev._renderedSummary = typeof AceLab.renderMarkdown === 'function'
@@ -951,7 +1013,7 @@
               steps: seg.steps,
               tools: segTools,
               durationSec: 0
-            }, segTraceKey);
+            }, segTraceKey, { autoExpandThinking });
             const segRendered = seg.text
               ? (typeof AceLab.renderMarkdown === 'function' ? AceLab.renderMarkdown(seg.text) : esc(seg.text))
               : '';
@@ -1096,6 +1158,19 @@
 
   function renderComposerActions() {
     const inp = el('chat-in');
+    if (inp) {
+      const sendKey = state.settings && state.settings.send_key;
+      const phKey = sendKey === 'ctrl_enter' ? 'chat.input_placeholder_ctrl' : 'chat.input_placeholder';
+      const nextPh = typeof AceLab.t === 'function'
+        ? AceLab.t(phKey)
+        : (sendKey === 'ctrl_enter' ? 'Type a message (Ctrl+Enter to send)…' : 'Type a message or paste an image…');
+      if (inp.placeholder !== nextPh) {
+        inp.placeholder = nextPh;
+        if (typeof inp.setAttribute === 'function') {
+          inp.setAttribute('placeholder', nextPh);
+        }
+      }
+    }
     const hasText = Boolean(inp && inp.value.trim().length > 0);
     const deskBtns = el('state-action-btns');
     const phoneBtns = el('phone-state-btns');
@@ -1420,6 +1495,7 @@
     if (state.draft) {
       state.draftMode = nextMode;
       state.draft.mode = nextMode;
+      state.draft.user_overridden_controls = true;
       AceLab.syncActiveComposerToState();
       renderComposerActions();
       showToast(nextMode === 'ask_plan' ? 'Ask mode (read-only · KV preserved)' : 'Act mode (KV preserved)');
@@ -1449,6 +1525,7 @@
     if (state.draft) {
       state.draftUnattended = next;
       state.draft.unattended_mode = next;
+      state.draft.user_overridden_controls = true;
       AceLab.syncActiveComposerToState();
       renderLockAndUnattended();
       renderComposerActions();
@@ -1520,8 +1597,16 @@
     'toggle-trace': (target) => {
       const key = target.dataset.traceKey;
       if (!key) return;
-      if (state.expandedTraces.has(key)) state.expandedTraces.delete(key);
-      else state.expandedTraces.add(key);
+      const collapsed = getCollapsedTracesSet();
+      const autoOpen = target.dataset.autoOpen === '1' || isCompletedTraceAutoExpanded(key);
+      const currentlyOpen = state.expandedTraces.has(key) || (autoOpen && !collapsed.has(key));
+      if (currentlyOpen) {
+        state.expandedTraces.delete(key);
+        if (autoOpen) collapsed.add(key);
+      } else {
+        collapsed.delete(key);
+        state.expandedTraces.add(key);
+      }
       renderTimeline();
     },
     'toggle-thinking': (target) => {
@@ -1549,8 +1634,16 @@
           return;
         }
       }
-      if (state.expandedThinking.has(key)) state.expandedThinking.delete(key);
-      else state.expandedThinking.add(key);
+      const collapsed = getCollapsedThinkingSet();
+      const autoOpen = target.dataset.autoOpen === '1' || isCompletedThinkingAutoExpanded(key);
+      const currentlyOpen = state.expandedThinking.has(key) || (autoOpen && !collapsed.has(key));
+      if (currentlyOpen) {
+        state.expandedThinking.delete(key);
+        if (autoOpen) collapsed.add(key);
+      } else {
+        collapsed.delete(key);
+        state.expandedThinking.add(key);
+      }
       renderTimeline();
     },
     'toggle-tool': (target) => {
@@ -1646,6 +1739,7 @@
       if (!eff) return;
       if (state.draft) {
         state.draft.effort = eff;
+        state.draft.user_overridden_controls = true;
         AceLab.syncActiveComposerToState();
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
@@ -1689,6 +1783,7 @@
         state.draft.engine_id = chosen.engine_id || '';
         state.draft.behavior_profile_id = chosen.behavior_profile_id || '';
         state.draft.effort = nextEffort;
+        state.draft.user_overridden_controls = true;
         AceLab.syncActiveComposerToState();
         renderComposerActions();
         if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
