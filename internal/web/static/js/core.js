@@ -22,6 +22,7 @@
     includeArchive: false,
     projectFilter: 'ALL',
     searchQuery: '',
+    renamingSid: null,
     activeFlows: [],
     flowsByID: {},
     currentFlowId: null,
@@ -31,6 +32,13 @@
     currentSession: null,
     draft: null,
     events: [],
+    optimisticMessages: [],
+    liveTurns: {},
+    liveRafId: null,
+    pinnedToBottom: true,
+    expandedThinking: new Set(),
+    expandedTools: new Set(),
+    expandedGroups: new Set(),
     checkpoints: [],
     promptQueue: [],
     handoffCard: null,
@@ -61,7 +69,10 @@
     ws: null,
     wsRetryMs: 1500,
     wsReconnectTimer: null,
+    popover: null,
     modalKind: null,
+    modalExtra: null,
+    modalPrevFocus: null,
     modalLoadSeq: 0,
     authRequired: false,
     nowObserver: null,
@@ -83,7 +94,8 @@
     fileLineEnd: 0,
     fileError: '',
     fileLoading: false,
-    fileLoadSeq: 0
+    fileLoadSeq: 0,
+    clientMsgSeq: 0
   };
 
   const views = Object.create(null);
@@ -150,16 +162,47 @@
     return `<span class="monogram" data-tone="${safeTone(tone)}">${esc(mono || 'GN')}</span>`;
   }
 
+  function nextClientID() {
+    state.clientMsgSeq = (state.clientMsgSeq || 0) + 1;
+    return `cli-${Date.now()}-${state.clientMsgSeq}`;
+  }
+
   function showToast(msg, isError) {
     const node = el('toast');
     if (!node) return;
-    node.textContent = String(msg || '');
-    node.classList.toggle('err', Boolean(isError));
+    const isErr = Boolean(isError);
+    const closeIco = typeof AceLab.icon === 'function' ? AceLab.icon('close-sm', 14) : '×';
+    node.innerHTML = `<span>${esc(String(msg || ''))}</span>${isErr ? `<button type="button" class="close-btn sm" data-action="dismiss-toast" aria-label="Dismiss error">${closeIco}</button>` : ''}`;
+    node.classList.toggle('err', isErr);
     node.classList.add('show');
-    if (state.toastTimer) clearTimeout(state.toastTimer);
-    state.toastTimer = setTimeout(() => {
-      node.classList.remove('show');
-    }, 2800);
+    if (state.toastTimer) {
+      clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+    if (!isErr) {
+      state.toastTimer = setTimeout(() => {
+        node.classList.remove('show');
+      }, 2800);
+    }
+  }
+
+  function dismissToast() {
+    const node = el('toast');
+    if (node) node.classList.remove('show');
+    if (state.toastTimer) {
+      clearTimeout(state.toastTimer);
+      state.toastTimer = null;
+    }
+  }
+
+  function copyTextToClipboard(text, toastMsg) {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
+      return navigator.clipboard.writeText(String(text || ''))
+        .then(() => { if (toastMsg) showToast(toastMsg); })
+        .catch(() => showToast('Copy unavailable', true));
+    }
+    showToast('Clipboard unavailable', true);
+    return Promise.resolve();
   }
 
   async function apiFetch(path, options) {
@@ -250,6 +293,17 @@
       }
     }
     return out;
+  }
+
+  function findSessionByID(sid) {
+    if (!sid) return null;
+    if (state.currentSession && state.currentSession.id === sid) return state.currentSession;
+    const fromFlat = allSessionsFlat().find((s) => s.id === sid);
+    if (fromFlat) return fromFlat;
+    if (Array.isArray(state.searchResults)) {
+      return state.searchResults.find((s) => s.id === sid) || null;
+    }
+    return null;
   }
 
   function activeSessionObj() {
@@ -469,11 +523,26 @@
     return `${m}:${s}`;
   }
 
+  function formatDurationSec(sec) {
+    const v = Number(sec || 0);
+    if (!Number.isFinite(v) || v <= 0) return '0.0s';
+    if (v < 60) return `${v.toFixed(1)}s`;
+    const m = Math.floor(v / 60);
+    const rem = Math.round(v % 60);
+    return `${m}m ${rem}s`;
+  }
+
   function formatTime(unixSec) {
     if (!unixSec) return '';
     const d = new Date(unixSec * 1000);
     return d.toISOString().slice(0, 16).replace('T', ' ');
   }
+
+  registerActions({
+    'dismiss-toast': () => {
+      dismissToast();
+    }
+  });
 
   Object.assign(AceLab, {
     VALID_TONES,
@@ -494,13 +563,17 @@
     blobURL,
     shortHash,
     monogramHTML,
+    nextClientID,
     showToast,
+    dismissToast,
+    copyTextToClipboard,
     apiFetch,
     readMRU,
     touchMRU,
     orderedProjects,
     projectByID,
     allSessionsFlat,
+    findSessionByID,
     activeSessionObj,
     isSessionBusy,
     activeMode,
@@ -514,6 +587,7 @@
     lowestQuota,
     isPhoneViewport,
     formatElapsed,
+    formatDurationSec,
     formatTime
   });
 })();

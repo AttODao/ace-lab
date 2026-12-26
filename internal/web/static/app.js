@@ -8,6 +8,7 @@
   } = AceLab;
 
   function switchView(v) {
+    if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     state.view = v;
     document.querySelectorAll('.view').forEach((node) => {
       node.classList.toggle('active', node.id === `view-${v}`);
@@ -35,56 +36,126 @@
     }
   }
 
+  function targetInsideAnchor(target, anchorEl) {
+    if (!target || !anchorEl) return false;
+    if (target === anchorEl) return true;
+    return typeof anchorEl.contains === 'function' && anchorEl.contains(target);
+  }
+
   function wireEvents() {
+    document.addEventListener('contextmenu', (evt) => {
+      if (!evt || !evt.target) return;
+      if (typeof AceLab.triggerContextMenuForElement === 'function') {
+        const handled = AceLab.triggerContextMenuForElement(evt.target, { x: evt.clientX || 0, y: evt.clientY || 0 });
+        if (handled && typeof evt.preventDefault === 'function') {
+          evt.preventDefault();
+        }
+      }
+    });
+
     document.addEventListener('click', (evt) => {
-      const pop = el('split-pop');
-      if (pop && !evt.target.closest('.split-wrap')) {
-        pop.classList.remove('open');
+      const target = evt && evt.target;
+      const closest = target && typeof target.closest === 'function' ? (sel) => target.closest(sel) : () => null;
+
+      const popHost = el('popover-host');
+      if (state.popover && popHost && !popHost.hidden && !closest('#popover-host') && !targetInsideAnchor(target, state.popover.anchorEl)) {
+        AceLab.closePopover(false);
       }
 
       const backdrop = el('modal-backdrop');
-      if (evt.target === backdrop) {
+      if (target === backdrop) {
         if (state.authRequired && state.modalKind === 'auth') return;
         AceLab.closeModal();
         return;
       }
 
-      const viewBtn = evt.target.closest('[data-view]');
+      const viewBtn = closest('[data-view]');
       if (viewBtn && (viewBtn.classList.contains('rail-btn') || viewBtn.classList.contains('bnav-btn'))) {
         switchView(viewBtn.dataset.view);
         return;
       }
 
-      const sessRow = evt.target.closest('.sess-row');
-      if (sessRow && sessRow.dataset.sid) {
-        AceLab.selectSession(sessRow.dataset.sid).catch((err) => showToast(err.message, true));
+      const actionTarget = closest('[data-action]');
+      if (actionTarget) {
+        handleActionClick(actionTarget, evt);
         return;
       }
 
-      const actionTarget = evt.target.closest('[data-action]');
-      if (actionTarget) {
-        handleActionClick(actionTarget, evt);
+      const sessRow = closest('.sess-row');
+      if (sessRow && sessRow.dataset && sessRow.dataset.sid && !closest('#inline-rename-in')) {
+        AceLab.selectSession(sessRow.dataset.sid).catch((err) => showToast(err.message, true));
       }
     });
 
     document.addEventListener('keydown', (evt) => {
-      if ((evt.ctrlKey || evt.metaKey) && evt.key.toLowerCase() === 'k') {
+      if (evt.target && evt.target.id === 'inline-rename-in') {
+        if (evt.key === 'Enter') {
+          evt.preventDefault();
+          AceLab.commitInlineRename(evt.target);
+        } else if (evt.key === 'Escape') {
+          evt.preventDefault();
+          state.renamingSid = null;
+          AceLab.renderSidebar();
+        }
+        return;
+      }
+
+      if (evt.shiftKey && evt.key === 'F10') {
+        if (typeof AceLab.triggerContextMenuForElement === 'function' && document.activeElement) {
+          if (AceLab.triggerContextMenuForElement(document.activeElement, null)) {
+            evt.preventDefault();
+            return;
+          }
+        }
+      }
+
+      if ((evt.ctrlKey || evt.metaKey) && evt.key && evt.key.toLowerCase() === 'k') {
         evt.preventDefault();
         if (state.authRequired && state.modalKind === 'auth') return;
         AceLab.openModal('palette').catch((err) => showToast(err.message, true));
         return;
       }
+
       if (evt.key === 'Escape') {
-        const pop = el('split-pop');
-        if (pop) pop.classList.remove('open');
+        if (state.popover) {
+          AceLab.closePopover(true);
+          return;
+        }
         if (state.authRequired && state.modalKind === 'auth') return;
-        AceLab.closeModal();
+        if (state.modalKind) {
+          AceLab.closeModal();
+          return;
+        }
+        if (state.selectedNodeId) {
+          state.selectedNodeId = null;
+          AceLab.renderFlowView();
+        }
         return;
       }
+
+      if (state.popover && (evt.key === 'ArrowDown' || evt.key === 'ArrowUp')) {
+        const popHost = el('popover-host');
+        if (popHost && typeof popHost.querySelectorAll === 'function') {
+          const items = Array.from(popHost.querySelectorAll('button.menu-item:not(:disabled)'));
+          if (items.length > 0) {
+            evt.preventDefault();
+            const cur = items.indexOf(document.activeElement);
+            const next = evt.key === 'ArrowDown'
+              ? (cur + 1) % items.length
+              : (cur - 1 + items.length) % items.length;
+            if (typeof items[next].focus === 'function') items[next].focus();
+            return;
+          }
+        }
+      }
+
       if (evt.altKey && evt.key >= '1' && evt.key <= '9') {
         const idx = parseInt(evt.key, 10) - 1;
         const projects = orderedProjects();
-        const code = idx === 0 ? 'ALL' : (projects[idx - 1] ? projects[idx - 1].monogram : null);
+        let code = null;
+        if (idx === 0) code = 'ALL';
+        else if (idx === 1) code = 'GENERAL';
+        else if (projects[idx - 2]) code = projects[idx - 2].monogram;
         if (code) {
           evt.preventDefault();
           state.projectFilter = code;
@@ -93,6 +164,7 @@
         }
         return;
       }
+
       if (evt.key === 'Enter' && evt.target && evt.target.id === 'auth-token-in') {
         evt.preventDefault();
         if (typeof AceLab.actions['submit-auth-token'] === 'function') {
@@ -100,19 +172,26 @@
         }
         return;
       }
+
       if (evt.key === 'Enter' || evt.key === ' ') {
         const active = evt.target;
-        if (active && (active.classList.contains('sess-row') || active.dataset.action === 'inspect-node' || active.dataset.action === 'open-lightbox' || active.classList.contains('modal-clickable'))) {
+        if (active && active.dataset && (active.dataset.action === 'open-lightbox' || active.classList.contains('modal-clickable'))) {
           evt.preventDefault();
           active.click();
         }
       }
     });
 
+    document.addEventListener('focusout', (evt) => {
+      if (evt.target && evt.target.id === 'inline-rename-in' && state.renamingSid) {
+        AceLab.commitInlineRename(evt.target);
+      }
+      AceLab.hideHandoffReplyPreview(evt);
+    });
+
     document.addEventListener('mouseover', AceLab.showHandoffReplyPreview);
     document.addEventListener('mouseout', AceLab.hideHandoffReplyPreview);
     document.addEventListener('focusin', AceLab.showHandoffReplyPreview);
-    document.addEventListener('focusout', AceLab.hideHandoffReplyPreview);
 
     document.addEventListener('input', (evt) => {
       if (evt.target.id === 'lb-range') {
@@ -142,8 +221,12 @@
         }
         return;
       }
-      if (evt.target.id === 'session-search' || evt.target.dataset.phoneSearch === '1') {
+      if (evt.target.id === 'session-search' || (evt.target.dataset && evt.target.dataset.phoneSearch === '1')) {
         state.searchQuery = evt.target.value;
+        const deskSearch = el('session-search');
+        if (deskSearch && evt.target !== deskSearch) deskSearch.value = state.searchQuery;
+        const clr = el('search-clear-btn');
+        if (clr) clr.hidden = !state.searchQuery.trim();
         if (state.searchTimer) clearTimeout(state.searchTimer);
         state.searchTimer = setTimeout(() => {
           AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
@@ -158,7 +241,11 @@
         AceLab.refreshPaletteSessions().catch((err) => showToast(err.message, true));
         return;
       }
-      if (evt.target.id === 'project-filter' || evt.target.dataset.phoneFilter === '1') {
+      if (evt.target.id === 'rewind-turn-select') {
+        AceLab.openModal('rewind', { turnSeq: Number(evt.target.value || 0) }).catch((err) => showToast(err.message, true));
+        return;
+      }
+      if (evt.target.id === 'project-filter' || (evt.target.dataset && evt.target.dataset.phoneFilter === '1')) {
         state.projectFilter = evt.target.value || 'ALL';
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
         return;
@@ -173,24 +260,32 @@
       if (node) node.addEventListener(event, fn);
     };
 
-    wireStatic('top-workers-btn', 'click', () => AceLab.openModal('workers').catch((err) => showToast(err.message, true)));
-    wireStatic('phone-workers-btn', 'click', () => AceLab.openModal('workers').catch((err) => showToast(err.message, true)));
-    wireStatic('new-session-btn', 'click', () => AceLab.openModal('new-session').catch((err) => showToast(err.message, true)));
-    wireStatic('hdr-proj-btn', 'click', () => {
+    wireStatic('top-workers-btn', 'click', (evt) => AceLab.openWorkersPopover(evt.currentTarget || el('top-workers-btn')));
+    wireStatic('phone-workers-btn', 'click', (evt) => AceLab.openWorkersPopover(evt.currentTarget || el('phone-workers-btn')));
+    wireStatic('new-session-btn', 'click', (evt) => AceLab.openNewDropdown(evt.currentTarget || el('new-session-btn')));
+    wireStatic('project-filter-btn', 'click', (evt) => AceLab.openProjectFilterDropdown(evt.currentTarget || el('project-filter-btn')));
+    wireStatic('search-clear-btn', 'click', () => {
+      state.searchQuery = '';
+      const inp = el('session-search');
+      if (inp) inp.value = '';
+      AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
+      if (inp && typeof inp.focus === 'function') inp.focus();
+    });
+    wireStatic('hdr-proj-btn', 'click', (evt) => {
       const sess = activeSessionObj();
       if (isPhoneViewport() && sess && sess.primary_project_id) {
         switchView('sessions');
       } else {
-        AceLab.openModal('project-link').catch((err) => showToast(err.message, true));
+        AceLab.openHeaderProjectPopover(evt.currentTarget || el('hdr-proj-btn'));
       }
     });
-    wireStatic('session-menu-btn', 'click', () => AceLab.openModal('session-menu').catch((err) => showToast(err.message, true)));
-    wireStatic('phone-compose-menu-btn', 'click', () => AceLab.openModal('compose-menu').catch((err) => showToast(err.message, true)));
-    wireStatic('phone-meta-chip', 'click', () => AceLab.openModal('compose-menu').catch((err) => showToast(err.message, true)));
-    wireStatic('mode-ask', 'click', () => AceLab.setMode('ask_plan'));
-    wireStatic('mode-act', 'click', () => AceLab.setMode('act'));
-    wireStatic('model-btn', 'click', () => AceLab.openModal('models').catch((err) => showToast(err.message, true)));
+    wireStatic('session-menu-btn', 'click', (evt) => AceLab.openSessionMenuDropdown(evt.currentTarget || el('session-menu-btn')));
+    wireStatic('phone-compose-menu-btn', 'click', (evt) => AceLab.openPhoneComposePopover(evt.currentTarget || el('phone-compose-menu-btn')));
+    wireStatic('phone-meta-chip', 'click', (evt) => AceLab.openPhoneComposePopover(evt.currentTarget || el('phone-compose-menu-btn')));
+    wireStatic('mode-toggle', 'click', () => AceLab.toggleMode());
+    wireStatic('model-btn', 'click', (evt) => AceLab.openModelDropdown(evt.currentTarget || el('model-btn')).catch((err) => showToast(err.message, true)));
     wireStatic('unatt-pill', 'click', () => AceLab.toggleUnattended());
+    wireStatic('flow-run-btn', 'click', (evt) => AceLab.openFlowRunDropdown(evt.currentTarget || el('flow-run-btn')));
     wireStatic('attach-btn', 'click', () => {
       const fi = el('blob-file-input');
       if (fi) fi.click();
@@ -198,6 +293,15 @@
     wireStatic('blob-file-input', 'change', (evt) => {
       AceLab.uploadAttachments(evt.target.files);
       evt.target.value = '';
+    });
+    wireStatic('chat-scroll', 'scroll', () => {
+      AceLab.updateScrollPinState();
+    });
+    wireStatic('jump-live-btn', 'click', () => {
+      state.pinnedToBottom = true;
+      const sc = el('chat-scroll');
+      if (sc) sc.scrollTop = sc.scrollHeight;
+      AceLab.updateJumpLiveButton();
     });
     wireStatic('chat-in', 'input', () => {
       AceLab.resizeTextarea();
@@ -257,6 +361,12 @@
   }
 
   async function init() {
+    if (typeof AceLab.hydrateStaticIcons === 'function') {
+      AceLab.hydrateStaticIcons();
+    }
+    if (typeof AceLab.initResizableSidebars === 'function') {
+      AceLab.initResizableSidebars();
+    }
     wireEvents();
     AceLab.renderComposerActions();
     try {

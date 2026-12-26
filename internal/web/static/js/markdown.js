@@ -4,6 +4,10 @@
   const AceLab = (window.AceLab = window.AceLab || {});
   const { esc, showToast } = AceLab;
 
+  function ico(name, size) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
+  }
+
   function parseFileLinkTarget(rawURL, baseDir) {
     const trimmed = String(rawURL || '').replace(/[\u0000-\u001F\u007F]/g, '').trim();
     if (!trimmed) return null;
@@ -69,7 +73,7 @@
 
   function renderCodeLines(lang, codeText) {
     if (lang === 'diff' || lang === 'patch') {
-      return codeText.split('\n').map((ln) => {
+      return String(codeText || '').split('\n').map((ln) => {
         if (ln.startsWith('+') && !ln.startsWith('+++')) {
           return `<span class="md-diff-line add">${esc(ln)}</span>`;
         }
@@ -141,6 +145,7 @@
     const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
     const out = [];
     let i = 0;
+    let lastWasOpenFence = false;
 
     while (i < lines.length) {
       const line = lines[i];
@@ -157,9 +162,11 @@
         const lang = (fence[3] || 'text').toLowerCase();
         i++;
         const buf = [];
+        let closed = false;
         const closeRe = new RegExp(`^\\s*${delim}{${minLen},}\\s*$`);
         while (i < lines.length) {
           if (closeRe.test(lines[i])) {
+            closed = true;
             i++;
             break;
           }
@@ -167,9 +174,14 @@
           i++;
         }
         const rawCode = buf.join('\n');
-        out.push(`<div class="md-code"><div class="md-code-head"><span class="md-code-lang">${esc(lang)}</span><button type="button" class="md-code-copy" data-action="copy-code">Copy</button></div><pre><code>${renderCodeLines(lang, rawCode)}</code></pre></div>`);
+        const isOpenStream = !closed && Boolean(opts.isStreaming);
+        lastWasOpenFence = isOpenStream;
+        const streamTag = isOpenStream ? `<span class="md-code-stream-tag">streaming…</span>` : '';
+        out.push(`<div class="md-code" data-ctx="code"><div class="md-code-head"><span class="md-code-lang"><span>${esc(lang)}</span>${streamTag}</span><button type="button" class="md-code-copy" data-action="copy-code">${ico('copy', 13)}<span>Copy</span></button></div><pre><code>${renderCodeLines(lang, rawCode)}</code></pre></div>`);
         continue;
       }
+
+      lastWasOpenFence = false;
 
       // Headings
       const heading = line.match(/^(#{1,6})\s+(.+)$/);
@@ -223,7 +235,7 @@
           if (tm) {
             hasTask = true;
             const checked = tm[1].toLowerCase() === 'x';
-            items.push(`<li class="md-task-item"><span class="md-task-box${checked ? ' checked' : ''}" aria-hidden="true">${checked ? '✓' : ''}</span><span>${renderInlineMarkdown(tm[2], opts)}</span></li>`);
+            items.push(`<li class="md-task-item"><span class="md-task-box${checked ? ' checked' : ''}" aria-hidden="true">${checked ? (ico('check', 11) || '✓') : ''}</span><span>${renderInlineMarkdown(tm[2], opts)}</span></li>`);
           } else {
             items.push(`<li>${renderInlineMarkdown(body, opts)}</li>`);
           }
@@ -268,6 +280,14 @@
       }
     }
 
+    if (opts.isStreaming) {
+      if (out.length === 0) {
+        out.push('<p><span class="stream-cursor"></span></p>');
+      } else if (!lastWasOpenFence) {
+        out[out.length - 1] = out[out.length - 1].replace(/(<\/(?:p|li|blockquote|h\d)>)$/, '<span class="stream-cursor"></span>$1');
+      }
+    }
+
     return out.join('');
   }
 
@@ -279,10 +299,10 @@
       if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
         navigator.clipboard.writeText(text)
           .then(() => {
-            target.textContent = 'Copied';
+            target.innerHTML = `${ico('check', 13)}<span>Copied</span>`;
             target.classList.add('copied');
             setTimeout(() => {
-              target.textContent = 'Copy';
+              target.innerHTML = `${ico('copy', 13)}<span>Copy</span>`;
               target.classList.remove('copied');
             }, 1400);
           })
@@ -296,6 +316,7 @@
   Object.assign(AceLab, {
     parseFileLinkTarget,
     sanitizeExternalHref,
+    renderCodeLines,
     renderInlineMarkdown,
     renderMarkdown
   });

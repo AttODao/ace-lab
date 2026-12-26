@@ -7,6 +7,10 @@
     PROBE_COUNTDOWN_MS
   } = AceLab;
 
+  function ico(name, size) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
+  }
+
   function currentVisualCheck() {
     const manifest = state.evidence && state.evidence.manifest;
     if (!manifest || !Array.isArray(manifest.checks) || manifest.checks.length === 0) return null;
@@ -43,7 +47,7 @@
 
     if (mode === 'gate_summary_only') {
       const summary = manifest.gate_summary_line || `${check.check_name}: ${check.status}`;
-      card.innerHTML = `<div class="ev-head"><span>${hasFail ? '✕' : '✓'} GATE EVIDENCE (NO-UI)</span></div>
+      card.innerHTML = `<div class="ev-head"><span>${hasFail ? ico('close-sm', 13) : ico('check', 13)} GATE EVIDENCE (NO-UI)</span></div>
         <div class="ev-gate-bar">${esc(summary)}</div>`;
       return;
     }
@@ -94,9 +98,9 @@
     const vlm = check.vlm_self_inspection;
     const invParts = [];
     if (violations.length === 0) {
-      invParts.push(`<span class="ev-inv-ok">✓ DOM invariants PASS</span>`);
+      invParts.push(`<span class="ev-inv-ok">${ico('check', 12)} DOM invariants PASS</span>`);
     } else {
-      invParts.push(`<span class="ev-inv-fail">✕ ${violations.length} DOM violation(s)</span>`);
+      invParts.push(`<span class="ev-inv-fail">${ico('close-sm', 12)} ${violations.length} DOM violation(s)</span>`);
     }
     if (vlm) {
       const cls = vlm.verdict === 'pass' ? 'ev-inv-ok' : (vlm.verdict === 'vlm_skipped_no_vision' ? 'ev-inv-warn' : 'ev-inv-fail');
@@ -106,20 +110,20 @@
     const latestCP = (state.checkpoints || []).find((cp) => cp.turn_seq === state.evidence.turn_seq);
     const changedText = latestCP && latestCP.changed_files_text ? latestCP.changed_files_text : '';
     const diffDrawer = changedText
-      ? `<details class="code-diff-drawer"><summary><span>▸ Inspect Changed Files</span><span class="code-diff-accent">Expand</span></summary><div class="diff-body">${esc(changedText)}</div></details>`
+      ? `<details class="code-diff-drawer"><summary><span>${ico('chevron-right', 13)} Inspect Changed Files</span><span class="code-diff-accent">Expand</span></summary><div class="diff-body">${esc(changedText)}</div></details>`
       : '';
 
     const quoteHash = cap ? normalizeSHA256(cap.after_blob || cap.diff_blob || cap.before_blob) : '';
     const quoteBtn = quoteHash
-      ? `<button type="button" class="btn soft-aqua" data-action="ev-quote" data-hash="${esc(quoteHash)}" data-vp="${esc(cap ? cap.viewport : '')}">📷 Quote to Composer</button>`
+      ? `<button type="button" class="btn soft-aqua sm" data-action="ev-quote" data-hash="${esc(quoteHash)}" data-vp="${esc(cap ? cap.viewport : '')}">${ico('camera', 14)}<span>Quote to Composer</span></button>`
       : '';
 
-    const statusBadge = hasFail ? '✕ VISUAL EVIDENCE · ACTION NEEDED' : '✓ VISUAL EVIDENCE · ' + check.check_name;
+    const statusBadge = hasFail ? `VISUAL EVIDENCE · ACTION NEEDED` : `VISUAL EVIDENCE · ${check.check_name}`;
     const checks = Array.isArray(manifest.checks) ? manifest.checks : [];
     const checkTabs = checks.length > 1
       ? `<div class="ev-tabs">${checks.map((ck, i) => `<button type="button" class="ev-tab${i === state.evCheckIdx ? ' active' : ''}" data-action="ev-check" data-idx="${i}">${esc(ck.check_name)}</button>`).join('')}</div>`
       : '';
-    card.innerHTML = `<div class="ev-head"><span>${esc(statusBadge)}</span><div class="btn-row">${checkTabs}${vpTabs}</div></div>
+    card.innerHTML = `<div class="ev-head"><span>${hasFail ? ico('close-sm', 13) : ico('check', 13)} ${esc(statusBadge)}</span><div class="btn-row">${checkTabs}${vpTabs}</div></div>
       ${bodyHTML}
       <div class="ev-invariants">${invParts.join('')}</div>
       ${diffDrawer}
@@ -157,19 +161,19 @@
 
     const commands = Array.isArray(payload.commands) ? payload.commands : [];
     const hasPriv = commands.some((c) => c.risk_badge === 'privileged_or_destructive');
-    const warnBadge = hasPriv ? '⚠ Privileged / destructive' : (commands.length ? 'Standard command' : '');
+    const warnBadge = hasPriv ? 'Privileged / destructive' : (commands.length ? 'Standard command' : '');
 
     const cmdHTML = commands.map((c) => {
       const hint = c.host_hint ? `<span class="row-sub">[${esc(c.host_hint)}]</span> ` : '';
-      const risk = c.risk_badge === 'privileged_or_destructive' ? `<span class="handoff-risk-badge">⚠</span> ` : '';
+      const risk = c.risk_badge === 'privileged_or_destructive' ? `<span class="handoff-risk-badge">${ico('alert', 13)}</span> ` : '';
       const copyBtn = c.copyable !== false
-        ? `<button type="button" class="btn soft-warn" data-action="ho-copy" data-cmd="${esc(c.cmd)}"${consumed ? ' disabled' : ''}>Copy</button>`
+        ? `<button type="button" class="btn soft-warn sm" data-action="ho-copy" data-cmd="${esc(c.cmd)}"${consumed ? ' disabled' : ''}>${ico('copy', 13)}<span>Copy</span></button>`
         : '';
       return `<div class="cmd-box"><code>${risk}${hint}${esc(c.cmd)}</code>${copyBtn}</div>`;
     }).join('');
 
     const probeHTML = payload.verify_probe && payload.verify_probe.cmd
-      ? `<details class="probe-details"><summary><span>▸ ⚡ Probe Details (Read-Only)</span><span class="probe-details-accent">Inspect</span></summary><div class="probe-details-body"><code>${esc(payload.verify_probe.cmd)}</code></div></details>`
+      ? `<details class="probe-details"><summary><span>${ico('zap', 13)} Probe Details (Read-Only)</span><span class="probe-details-accent">Inspect</span></summary><div class="probe-details-body"><code>${esc(payload.verify_probe.cmd)}</code></div></details>`
       : '';
 
     const replies = Array.isArray(payload.quick_replies) ? payload.quick_replies : [];
@@ -177,14 +181,14 @@
       const cls = qr.intent === 'confirm'
         ? 'primary'
         : (qr.intent === 'error' ? 'soft-red' : (qr.intent === 'branch' ? 'soft-aqua' : ''));
-      const probeTag = qr.run_verify_probe && qr.intent === 'confirm' && qr.action_mode === 'send' ? ' ⚡Probe' : '';
-      return `<button type="button" class="btn ${cls}" data-action="ho-reply" data-reply-id="${esc(qr.id)}"${consumed ? ' disabled' : ''}>${esc(qr.label)}${probeTag}</button>`;
+      const probeTag = qr.run_verify_probe && qr.intent === 'confirm' && qr.action_mode === 'send' ? ' · Probe' : '';
+      return `<button type="button" class="btn ${cls} sm" data-action="ho-reply" data-reply-id="${esc(qr.id)}"${consumed ? ' disabled' : ''}>${esc(qr.label)}${probeTag}</button>`;
     }).join('');
 
     const statusLine = consumed
-      ? `<div class="handoff-countdown show"><span class="handoff-consumed-msg">✓ Answered (single-use CAS consumed)</span></div>`
+      ? `<div class="handoff-countdown show"><span class="handoff-consumed-msg">${ico('check', 13)} Answered (single-use CAS consumed)</span></div>`
       : (state.probeTarget
-        ? `<div class="handoff-countdown show"><span>⚡ Sending &amp; running verify_probe in 2.5s: "${esc(state.probeTarget.replyText)}"</span><button type="button" class="btn soft-red" data-action="ho-cancel-probe">Cancel</button></div>`
+        ? `<div class="handoff-countdown show"><span>Sending &amp; running verify_probe in 2.5s: "${esc(state.probeTarget.replyText)}"</span><button type="button" class="btn soft-red sm" data-action="ho-cancel-probe">Cancel</button></div>`
         : `<div class="handoff-countdown" id="ho-countdown"></div>`);
 
     const errLine = state.handoffError
@@ -193,7 +197,7 @@
 
     cardEl.innerHTML = `
       <div class="handoff-top">
-        <span>⚡ ${esc(payload.title)}</span>
+        <span class="handoff-top-title">${ico('zap', 14)}<span>${esc(payload.title)}</span></span>
         <span class="handoff-risk-badge">${esc(warnBadge)}</span>
       </div>
       <div class="handoff-reason">${esc(payload.reason)}</div>
@@ -202,13 +206,13 @@
       <div id="ho-reply-preview" class="reply-hover-preview"></div>
       <div class="btn-row">
         ${btnHTML}
-        <button type="button" class="btn ghost" data-action="ho-open-free"${consumed ? ' disabled' : ''}>Other reply</button>
+        <button type="button" class="btn ghost sm" data-action="ho-open-free"${consumed ? ' disabled' : ''}>Other reply</button>
       </div>
       ${statusLine}
       ${errLine}
       <div class="handoff-free${preserveFreeOpen ? ' open' : ''}" id="ho-free-row">
         <input type="text" id="ho-free-in" value="${esc(preserveFreeValue)}" placeholder="Describe status or paste error log (card: ${esc(hc.id)})" aria-label="Handoff free-text reply"${consumed ? ' disabled' : ''} />
-        <button type="button" class="btn soft-ok" data-action="ho-send-free"${consumed ? ' disabled' : ''}>Send</button>
+        <button type="button" class="btn soft-ok sm" data-action="ho-send-free"${consumed ? ' disabled' : ''}>Send</button>
       </div>`;
     state.renderedHandoffCardId = hc.id;
     const nextRow = el('ho-free-row');
@@ -245,7 +249,7 @@
         : `<div class="lightbox-diff-note">No raster images available for slider comparison.</div>`;
       stageHTML = `<div class="ev-pane">${imgs}
         <input type="range" class="lightbox-range" id="lb-range" min="0" max="100" value="${state.evSliderPct}" aria-label="Before After comparison slider" />
-        <span id="lb-slider-val" class="row-sub">${state.evSliderPct}% After / ${100 - state.evSliderPct}% Before</span>
+        <span id="lb-slider-val" class="row-sub tabular">${state.evSliderPct}% After / ${100 - state.evSliderPct}% Before</span>
       </div>`;
     } else {
       stageHTML = `<div class="ev-pane">
@@ -254,10 +258,10 @@
       </div>`;
     }
 
-    return `<div class="modal-title" id="modal-title-heading"><span>Visual Evidence (${esc(vp)})</span><button type="button" class="btn" data-action="close-modal" aria-label="Close modal">✕</button></div>
+    return `<div class="modal-title" id="modal-title-heading"><span>Visual Evidence (${esc(vp)})</span><button type="button" class="close-btn" data-action="close-modal" aria-label="Close modal">${ico('close', 18)}</button></div>
       <div class="ev-tabs">
         <button type="button" class="ev-tab${state.evCompare === 'side' ? ' active' : ''}" data-action="lb-mode" data-mode="side">Side-by-Side</button>
-        <button type="button" class="ev-tab${state.evCompare === 'slider' ? ' active' : ''}" data-action="lb-mode" data-mode="slider">⇄ Slider</button>
+        <button type="button" class="ev-tab${state.evCompare === 'slider' ? ' active' : ''}" data-action="lb-mode" data-mode="slider">Slider</button>
         <button type="button" class="ev-tab${state.evCompare === 'diff' ? ' active' : ''}" data-action="lb-mode" data-mode="diff">Diff Highlight</button>
       </div>
       ${stageHTML}`;
@@ -306,7 +310,7 @@
       if (row && inp) {
         row.classList.add('open');
         inp.value = qr.reply_text || '';
-        inp.focus();
+        if (typeof inp.focus === 'function') inp.focus();
       }
       return;
     }
@@ -332,7 +336,7 @@
     const qr = (state.handoffCard.card.quick_replies || []).find((x) => x.id === btn.dataset.replyId);
     const preview = el('ho-reply-preview');
     if (qr && preview) {
-      const prefix = qr.action_mode === 'prefill_input' ? '✎ Draft: "' : '↪ Send: "';
+      const prefix = qr.action_mode === 'prefill_input' ? 'Draft: "' : 'Send: "';
       preview.textContent = prefix + String(qr.reply_text || '').replace(/\n/g, ' ') + '"';
       preview.classList.add('show');
     }
@@ -373,12 +377,7 @@
       if (box) box.innerHTML = renderLightboxModalHTML();
     },
     'ho-copy': (target) => {
-      const cmd = target.dataset.cmd || '';
-      if (navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard.writeText(cmd).then(() => showToast('Copied command')).catch(() => showToast('Copy unavailable', true));
-      } else {
-        showToast('Clipboard unavailable', true);
-      }
+      AceLab.copyTextToClipboard(target.dataset.cmd || '', 'Copied command');
     },
     'ho-reply': (target) => {
       handleHandoffButton(target.dataset.replyId);
@@ -393,7 +392,7 @@
       const inp = el('ho-free-in');
       if (row && inp) {
         row.classList.add('open');
-        inp.focus();
+        if (typeof inp.focus === 'function') inp.focus();
       }
     },
     'ho-send-free': () => {

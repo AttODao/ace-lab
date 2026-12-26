@@ -4,62 +4,79 @@
   const AceLab = (window.AceLab = window.AceLab || {});
   const {
     state, el, esc, safeTone, monogramHTML, showToast, apiFetch,
-    touchMRU, orderedProjects, projectByID, activeSessionObj, lowestQuota, isPhoneViewport
+    touchMRU, orderedProjects, projectByID, findSessionByID, activeSessionObj,
+    lowestQuota, isPhoneViewport
   } = AceLab;
 
+  function ico(name, size) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
+  }
+
   function sessionSubText(s) {
-    if (s.archived) return 'archived';
+    if (s.archived || s.attention_state === 'archived') return 'archived';
     switch (s.attention_state) {
       case 'handoff': return 'handoff waiting';
       case 'blocked': return '3-strike locked';
       case 'errored': return 'error · action needed';
-      case 'running': return `running · ${s.model_id || 'agent'}`;
+      case 'running': return 'running';
       case 'waiting_exec': return 'exec waiting · 0 ACP';
-      default: return `${s.turn_count || 0} turn${s.turn_count === 1 ? '' : 's'} · ${s.model_id || 'idle'}`;
+      default: return `${s.turn_count || 0} turn${s.turn_count === 1 ? '' : 's'}`;
     }
   }
 
-  function sessionSubDot(s) {
+  function sessionStatusDotHTML(s) {
     switch (s.attention_state) {
-      case 'handoff': return 'yellow';
+      case 'running': return '<i class="sdot purple pulse"></i>';
+      case 'waiting_exec': return '<i class="sdot orange pulse"></i>';
+      case 'handoff': return '<i class="sdot yellow"></i>';
       case 'blocked':
-      case 'errored': return 'red';
-      case 'running': return 'purple';
-      case 'waiting_exec': return 'orange';
-      default: return 'muted';
+      case 'errored': return '<i class="sdot red"></i>';
+      default: return '';
     }
+  }
+
+  function projectFilterLabelHTML() {
+    if (state.projectFilter === 'ALL') {
+      return `<span>All projects</span>`;
+    }
+    if (state.projectFilter === 'GENERAL') {
+      return `${monogramHTML('GN', 'neutral')}<span>General</span>`;
+    }
+    const proj = orderedProjects().find((p) => p.monogram === state.projectFilter);
+    if (proj) {
+      return `${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)}</span>`;
+    }
+    state.projectFilter = 'ALL';
+    return `<span>All projects</span>`;
   }
 
   function renderProjectFilterOptions() {
-    const sel = el('project-filter');
-    if (!sel) return;
-    const list = orderedProjects();
-    const opts = [
-      `<option value="ALL">Project: ALL (MRU · Alt+1..9)</option>`,
-      `<option value="GENERAL">[GN] General (${state.generalBucket.session_count || 0})</option>`
-    ];
-    for (const p of list) {
-      opts.push(`<option value="${esc(p.monogram)}">[${esc(p.monogram)}] ${esc(p.display_name)} (${p.session_count || 0})</option>`);
+    const lbl = el('project-filter-label');
+    if (lbl) {
+      lbl.innerHTML = projectFilterLabelHTML();
     }
-    sel.innerHTML = opts.join('');
-    sel.value = state.projectFilter;
-    if (sel.value !== state.projectFilter) {
-      state.projectFilter = 'ALL';
-      sel.value = 'ALL';
+    const clr = el('search-clear-btn');
+    if (clr) {
+      clr.hidden = !state.searchQuery.trim();
     }
   }
 
   function buildSessionRowHTML(s, isAttnSection) {
     const active = !state.draft && s.id === state.currentSessionId;
     const tone = safeTone(s.accent_token);
+    const isArch = Boolean(s.archived || s.attention_state === 'archived');
     const linkedCount = Array.isArray(s.linked_project_ids) ? s.linked_project_ids.length : 0;
-    const extra = linkedCount > 0 ? `<span class="sess-proj-extra">+${linkedCount}</span>` : '';
-    const dot = isAttnSection ? '' : `<i class="sdot ${sessionSubDot(s)}"></i>`;
-    return `<div class="sess-row${isAttnSection ? ' attn' : ''}${active ? ' active' : ''}" tabindex="0" role="button" data-sid="${esc(s.id)}" data-accent="${tone}">
-      <div class="sess-proj-line">${monogramHTML(s.monogram, tone)}<strong>${esc(s.display_name)}</strong>${extra}</div>
-      <div class="sess-title">${esc(s.title)}</div>
-      <div class="sess-sub">${dot}<span>${esc(sessionSubText(s))}</span></div>
-    </div>`;
+    const extra = linkedCount > 0 ? ` +${linkedCount}` : '';
+    const dot = sessionStatusDotHTML(s);
+    const unattIco = s.unattended_mode ? `<span class="sess-unatt-ico" title="Unattended Auto">${ico('moon', 12)}</span>` : '';
+    const titlePart = state.renamingSid === s.id
+      ? `<input type="text" class="sess-rename-in" id="inline-rename-in" value="${esc(s.title)}" aria-label="Rename session" />`
+      : `<span class="sess-title">${esc(s.title)}</span>`;
+
+    return `<button type="button" class="sess-row${isAttnSection ? ' attn' : ''}${active ? ' active' : ''}${isArch ? ' archived' : ''}" data-sid="${esc(s.id)}" data-accent="${tone}" data-ctx="session">
+      <div class="sess-line1">${monogramHTML(s.monogram, tone)}${titlePart}${unattIco}${dot}</div>
+      <div class="sess-line2"><span>${esc(s.display_name)}${esc(extra)}</span><span>·</span><span>${esc(sessionSubText(s))}</span></div>
+    </button>`;
   }
 
   function renderSidebarSectionsHTML() {
@@ -68,7 +85,7 @@
       const body = rows.length
         ? rows.map((s) => buildSessionRowHTML(s, s.attention_state === 'handoff' || s.attention_state === 'blocked' || s.attention_state === 'errored')).join('')
         : `<div class="sb-empty">No matching sessions.</div>`;
-      return `<div class="sb-sec"><div class="sb-head"><span>RESULTS</span><span>${rows.length}</span></div>${body}</div>`;
+      return `<div class="sb-sec"><div class="sb-head"><span>RESULTS</span><span class="tabular">${rows.length}</span></div>${body}</div>`;
     }
 
     const filterFn = (s) => {
@@ -88,12 +105,12 @@
 
     const parts = [];
     if (attn.length) {
-      parts.push(`<div class="sb-sec"><div class="sb-head"><span>NEEDS ATTENTION</span><span class="sb-head-attn">${attn.length}</span></div>${attn.map((s) => buildSessionRowHTML(s, true)).join('')}</div>`);
+      parts.push(`<div class="sb-sec"><div class="sb-head"><span>NEEDS ATTENTION</span><span class="sb-head-attn tabular">${attn.length}</span></div>${attn.map((s) => buildSessionRowHTML(s, true)).join('')}</div>`);
     }
     if (active.length) {
-      parts.push(`<div class="sb-sec"><div class="sb-head"><span>ACTIVE NOW</span><span>${active.length}</span></div>${active.map((s) => buildSessionRowHTML(s, false)).join('')}</div>`);
+      parts.push(`<div class="sb-sec"><div class="sb-head"><span>ACTIVE NOW</span><span class="tabular">${active.length}</span></div>${active.map((s) => buildSessionRowHTML(s, false)).join('')}</div>`);
     }
-    parts.push(`<div class="sb-sec"><div class="sb-head"><span>RECENT</span><span>${recent.length}</span></div>${recent.length ? recent.map((s) => buildSessionRowHTML(s, false)).join('') : '<div class="sb-empty">No recent sessions.</div>'}</div>`);
+    parts.push(`<div class="sb-sec"><div class="sb-head"><span>RECENT</span><span class="tabular">${recent.length}</span></div>${recent.length ? recent.map((s) => buildSessionRowHTML(s, false)).join('') : '<div class="sb-empty">No recent sessions.</div>'}</div>`);
     return parts.join('');
   }
 
@@ -105,17 +122,23 @@
 
     const phoneHost = el('phone-sessions-host');
     if (phoneHost) {
-      const filterSel = el('project-filter');
-      const filterHTML = filterSel ? filterSel.innerHTML : '';
+      const clearBtn = state.searchQuery.trim()
+        ? `<button type="button" class="close-btn sm" data-action="clear-search" aria-label="Clear search">${ico('close-sm', 14)}</button>`
+        : '';
       phoneHost.innerHTML = `
-        <div class="sb-top-row">
-          <input type="search" class="search-in" data-phone-search="1" placeholder="Search sessions..." aria-label="Search sessions" value="${esc(state.searchQuery)}" autocomplete="off" />
-          <button type="button" class="btn primary" data-action="new-session" aria-label="New session">+ New</button>
+        <div class="sb-top-row phone-sb-top">
+          <div class="search-field">
+            ${ico('search', 14)}
+            <input type="search" class="search-in" data-phone-search="1" placeholder="Search sessions…" aria-label="Search sessions" value="${esc(state.searchQuery)}" autocomplete="off" />
+            ${clearBtn}
+          </div>
+          <button type="button" class="btn primary sm" data-action="open-new-menu" aria-label="New session">${ico('plus', 14)}<span>New</span>${ico('chevron-down', 12)}</button>
         </div>
-        <select class="proj-select" data-phone-filter="1" aria-label="Filter by project">${filterHTML}</select>
+        <button type="button" class="filter-dropdown-btn phone-sb-filter" data-action="open-filter-menu" aria-label="Filter by project" aria-haspopup="listbox" aria-expanded="false">
+          <span class="filter-dropdown-left">${projectFilterLabelHTML()}</span>
+          ${ico('chevron-down', 13)}
+        </button>
         <div class="sb-sections">${sectionsHTML}</div>`;
-      const pSel = phoneHost.querySelector('[data-phone-filter="1"]');
-      if (pSel) pSel.value = state.projectFilter;
     }
 
     const attnCount = (state.sessionsBuckets.needs_attention || []).length;
@@ -123,6 +146,14 @@
     if (bnavLabel) bnavLabel.textContent = attnCount > 0 ? `Sessions (${attnCount})` : 'Sessions';
     const chatDot = el('rail-chat-dot');
     if (chatDot) chatDot.hidden = attnCount === 0;
+
+    if (state.renamingSid) {
+      const inp = el('inline-rename-in');
+      if (inp && typeof inp.focus === 'function') {
+        inp.focus();
+        if (typeof inp.select === 'function') inp.select();
+      }
+    }
   }
 
   function renderTopStatus() {
@@ -131,7 +162,7 @@
     const topLabel = el('top-workers-label');
     if (topLabel) topLabel.textContent = ratioLabel;
     const topDot = el('top-workers-dot');
-    if (topDot) topDot.className = 'sdot ' + ((ws.running || 0) > 0 ? 'aqua' : 'green');
+    if (topDot) topDot.className = 'sdot ' + ((ws.running || 0) > 0 ? 'aqua pulse' : 'green');
 
     const offloadBadge = el('top-offload-badge');
     if (offloadBadge) {
@@ -155,10 +186,10 @@
     if (showQuotaWarn) {
       const pct = Math.round(Math.max(0, Math.min(1, worstQ.remaining_ratio)) * 100);
       const fillCls = worstQ.remaining_ratio <= 0.05 ? 'low' : 'warn';
-      warnParts.push(`<span class="quota-warn-text">Quota ${pct}% <span class="quota-mini"><span class="quota-fill ${fillCls}" style="width:${pct}%"></span><span class="quota-5pct"></span></span></span>`);
+      warnParts.push(`<span class="quota-warn-text tabular">Quota ${pct}% <span class="quota-mini"><span class="quota-fill ${fillCls}" style="width:${pct}%"></span><span class="quota-5pct"></span></span></span>`);
     }
     if (showHighCtx) {
-      warnParts.push(`<span>Ctx ${curSess.context_usage_pct}%</span>`);
+      warnParts.push(`<span class="tabular">Ctx ${curSess.context_usage_pct}%</span>`);
     }
     if (warnGroup) warnGroup.innerHTML = warnParts.join('');
 
@@ -217,6 +248,7 @@
     state.evidence = null;
     state.attachments = [];
     state.waitingSinceMs = null;
+    state.pinnedToBottom = true;
 
     renderSidebar();
     AceLab.renderChatView();
@@ -226,7 +258,7 @@
     if (!silent) {
       if (isPhoneViewport()) AceLab.switchView('chat');
       const inp = el('chat-in');
-      if (inp) inp.focus();
+      if (inp && typeof inp.focus === 'function') inp.focus();
       showToast(projectID ? 'Draft scoped to project (lazy)' : 'Draft [GN] General created (lazy)');
     }
   }
@@ -242,6 +274,7 @@
     state.evCheckIdx = 0;
     state.evViewportIdx = 0;
     state.waitingSinceMs = null;
+    state.pinnedToBottom = true;
 
     const seq = ++state.sessionLoadSeq;
     const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=0`);
@@ -253,6 +286,19 @@
     state.promptQueue = Array.isArray(data.prompt_queue) ? data.prompt_queue : [];
     state.handoffCard = data.handoff_card || null;
     state.evidence = null;
+
+    // Reconcile optimistic messages against persisted session events so there are zero duplicates.
+    for (const ev of state.events) {
+      if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
+        AceLab.reconcileOptimisticUserEvent(sid, ev.summary_text, ev.payload_json);
+      }
+    }
+
+    // Hydrate mid-turn active_turn snapshot on reload (deduping update_seq <= snap.update_seq).
+    if (typeof AceLab.hydrateActiveTurn === 'function') {
+      AceLab.hydrateActiveTurn(sid, data.active_turn || null);
+    }
+
     if (state.currentSession && state.currentSession.primary_project_id) {
       touchMRU(state.currentSession.primary_project_id);
     }
@@ -293,6 +339,33 @@
     if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
   }
 
+  async function commitInlineRename(inp) {
+    const sid = state.renamingSid;
+    if (!sid) return;
+    const nextTitle = inp ? inp.value.trim() : '';
+    state.renamingSid = null;
+    const existing = findSessionByID(sid);
+    if (!nextTitle || (existing && existing.title === nextTitle)) {
+      renderSidebar();
+      return;
+    }
+    try {
+      const updated = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}`, {
+        method: 'PATCH',
+        json: { title: nextTitle }
+      });
+      if (state.currentSessionId === sid && updated) {
+        state.currentSession = updated;
+      }
+      showToast(`Renamed to "${nextTitle}"`);
+      await AceLab.loadBootstrap(true);
+      AceLab.renderHeader();
+    } catch (err) {
+      renderSidebar();
+      showToast(err.message, true);
+    }
+  }
+
   async function runSessionSearch() {
     const seq = ++state.searchLoadSeq;
     const q = state.searchQuery.trim();
@@ -311,32 +384,25 @@
     renderSidebar();
   }
 
-  async function saveProjectLink() {
-    const sess = activeSessionObj();
+  async function saveProjectLink(targetSid) {
+    const sid = targetSid || state.currentSessionId;
+    const sess = sid ? findSessionByID(sid) : activeSessionObj();
     if (!sess) return;
-    const isGeneral = !sess.primary_project_id;
-    let nextPrimary = sess.primary_project_id || null;
-    if (isGeneral) {
-      const sel = el('promote-primary-sel');
-      nextPrimary = sel && sel.value ? sel.value : null;
-    }
-    const linked = Array.from(document.querySelectorAll('input[name="linked-proj"]:checked')).map((cb) => cb.value);
+    const nextPrimary = sess.primary_project_id || null;
+    const scope = el('popover-host') || document;
+    const checkedNodes = typeof scope.querySelectorAll === 'function'
+      ? scope.querySelectorAll('input[name="linked-proj"]:checked')
+      : [];
+    const linked = Array.from(checkedNodes).map((cb) => cb.value);
     try {
-      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sess.id)}/project`, {
+      await apiFetch(`/api/v1/sessions/${encodeURIComponent(sess.id)}/project`, {
         method: 'PATCH',
         json: { primary_project_id: nextPrimary, linked_project_ids: linked }
       });
-      AceLab.closeModal();
-      const imported = Array.isArray(res.imported_files) ? res.imported_files.length : 0;
-      const skipped = Array.isArray(res.skipped_symlinks) ? res.skipped_symlinks.length : 0;
-      if (isGeneral && nextPrimary) {
-        touchMRU(nextPrimary);
-        showToast(`Promoted to ${nextPrimary} (${imported} imported, ${skipped} symlinks skipped)`);
-      } else {
-        showToast('Project links updated');
-      }
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      showToast('Project links updated');
       await AceLab.loadBootstrap(true);
-      await selectSession(sess.id);
+      if (state.currentSessionId === sess.id) await selectSession(sess.id);
     } catch (err) {
       showToast(err.message, true);
     }
@@ -346,6 +412,7 @@
     if (!sid) return;
     try {
       await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/stop`, { method: 'POST', json: {} });
+      delete state.liveTurns[sid];
       showToast('Session stopped');
       await AceLab.loadBootstrap(true);
       if (state.currentSessionId === sid) await selectSession(sid);
@@ -360,12 +427,13 @@
       if (!state.stopAllToken) {
         const armed = await apiFetch('/api/v1/workers/stop-all', { method: 'POST', json: { arm: true } });
         state.stopAllToken = armed.confirm_token;
-        if (btn) btn.textContent = `⚠ Confirm Stop All (${armed.active_workers})`;
+        if (btn) btn.textContent = `Confirm Stop All (${armed.active_workers})`;
         return;
       }
       const res = await apiFetch('/api/v1/workers/stop-all', { method: 'POST', json: { confirm_token: state.stopAllToken } });
       state.stopAllToken = null;
-      AceLab.closeModal();
+      state.liveTurns = {};
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       showToast(`Stopped ${res.stopped_workers} worker(s)`);
       await AceLab.loadBootstrap(true);
     } catch (err) {
@@ -374,33 +442,61 @@
     }
   }
 
+  function deleteSessionByID(sid) {
+    if (!sid) return Promise.resolve();
+    return apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}`, { method: 'DELETE' })
+      .then(() => {
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+        AceLab.closeModal();
+        showToast('Session deleted');
+        delete state.liveTurns[sid];
+        if (state.currentSessionId === sid) {
+          state.currentSessionId = null;
+          state.currentSession = null;
+        }
+        return AceLab.loadBootstrap(state.currentSessionId !== null);
+      })
+      .catch((err) => showToast(err.message, true));
+  }
+
   AceLab.registerView('sessions', { render: renderSidebar });
 
   AceLab.registerActions({
-    'new-session': () => {
-      AceLab.openModal('new-session').catch((err) => showToast(err.message, true));
+    'clear-search': () => {
+      state.searchQuery = '';
+      const inp = el('session-search');
+      if (inp) inp.value = '';
+      runSessionSearch().catch((err) => showToast(err.message, true));
+      if (inp && typeof inp.focus === 'function') inp.focus();
+    },
+    'new-session': (target) => {
+      AceLab.openNewDropdown(target || el('new-session-btn'));
     },
     'start-draft': (target) => {
       startLazyDraft(target.dataset.projectId || null, false);
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       AceLab.closeModal();
     },
     'stop-session': () => {
       stopSession(state.currentSessionId);
     },
     'stop-specific': (target) => {
-      stopSession(target.dataset.sid).then(() => AceLab.closeModal());
+      stopSession(target.dataset.sid).then(() => {
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      });
     },
     'stop-all': () => {
       handleStopAll();
     },
-    'open-project-link': () => {
-      AceLab.openModal('project-link').catch((err) => showToast(err.message, true));
+    'open-project-link': (target) => {
+      AceLab.openHeaderProjectPopover(el('hdr-proj-btn'), target && target.dataset ? target.dataset.sid : null);
     },
-    'save-project-link': () => {
-      saveProjectLink();
+    'save-project-link': (target) => {
+      saveProjectLink(target && target.dataset ? target.dataset.sid : null);
     },
-    'open-rewind': () => {
-      AceLab.openModal('rewind').catch((err) => showToast(err.message, true));
+    'open-rewind': (target) => {
+      const ts = target && target.dataset && target.dataset.turnSeq ? Number(target.dataset.turnSeq) : 0;
+      AceLab.openModal('rewind', { turnSeq: ts }).catch((err) => showToast(err.message, true));
     },
     'do-rewind': (target) => {
       const turn = Number(target.dataset.turn || 0);
@@ -424,9 +520,11 @@
         return AceLab.loadBootstrap(true).then(() => selectSession(nextID));
       }).catch((err) => showToast(err.message, true));
     },
-    'run-handoff': () => {
-      if (!state.currentSessionId) return;
-      apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/handoff`, { method: 'POST', json: {} })
+    'run-handoff': (target) => {
+      const sid = (target && target.dataset && target.dataset.sid) || state.currentSessionId;
+      if (!sid) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/handoff`, { method: 'POST', json: {} })
         .then((res) => {
           AceLab.closeModal();
           showToast('Context handoff completed');
@@ -435,18 +533,10 @@
         .catch((err) => showToast(err.message, true));
     },
     'delete-session': () => {
-      if (!state.currentSessionId) return;
-      apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}`, { method: 'DELETE' })
-        .then(() => {
-          AceLab.closeModal();
-          showToast('Session deleted');
-          state.currentSessionId = null;
-          state.currentSession = null;
-          return AceLab.loadBootstrap(false);
-        })
-        .catch((err) => showToast(err.message, true));
+      deleteSessionByID(state.currentSessionId);
     },
     'flow-open-session': (target) => {
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       AceLab.closeModal();
       AceLab.switchView('chat');
       selectSession(target.dataset.sid).catch((err) => showToast(err.message, true));
@@ -460,7 +550,7 @@
 
   Object.assign(AceLab, {
     sessionSubText,
-    sessionSubDot,
+    projectFilterLabelHTML,
     renderProjectFilterOptions,
     buildSessionRowHTML,
     renderSidebarSectionsHTML,
@@ -468,9 +558,11 @@
     renderTopStatus,
     startLazyDraft,
     selectSession,
+    commitInlineRename,
     runSessionSearch,
     saveProjectLink,
     stopSession,
-    handleStopAll
+    handleStopAll,
+    deleteSessionByID
   });
 })();

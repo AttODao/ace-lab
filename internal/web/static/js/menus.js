@@ -1,0 +1,830 @@
+'use strict';
+
+(() => {
+  const AceLab = (window.AceLab = window.AceLab || {});
+  const {
+    state, el, esc, safeTone, monogramHTML, showToast, apiFetch, copyTextToClipboard,
+    orderedProjects, projectByID, findSessionByID, activeSessionObj, isSessionBusy,
+    activeMode, activeUnattended, activeModelID, activeEngineID, availableModelChoices,
+    lowestQuota, isPhoneViewport
+  } = AceLab;
+
+  const SIDEBAR_W_KEY = 'ace_lab_sidebar_w_v1';
+  const FILE_DRAWER_W_KEY = 'ace_lab_file_drawer_w_v1';
+  const INSPECTOR_W_KEY = 'ace_lab_inspector_w_v1';
+
+  const DEFAULT_SIDEBAR_W = 276;
+  const DEFAULT_FILE_DRAWER_W = 440;
+  const DEFAULT_INSPECTOR_W = 320;
+
+  function ico(name, size, extra) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
+  }
+
+  function safeSetAttr(node, name, val) {
+    if (node && typeof node.setAttribute === 'function') {
+      node.setAttribute(name, val);
+    }
+  }
+
+  function safeHasAttr(node, name) {
+    return Boolean(node && typeof node.hasAttribute === 'function' && node.hasAttribute(name));
+  }
+
+  function readStoredWidth(key, fallback, minW, maxW) {
+    try {
+      const raw = localStorage.getItem(key);
+      if (!raw) return fallback;
+      const n = Number(raw);
+      if (!Number.isFinite(n)) return fallback;
+      return Math.max(minW, Math.min(maxW, Math.round(n)));
+    } catch (err) {
+      return fallback;
+    }
+  }
+
+  function writeStoredWidth(key, val) {
+    try {
+      localStorage.setItem(key, String(Math.round(val)));
+    } catch (err) {
+      // Ignore storage failures in private browsing.
+    }
+  }
+
+  function closePopover(restoreFocus) {
+    const host = el('popover-host');
+    const prevAnchor = state.popover && state.popover.anchorEl;
+    if (prevAnchor && safeHasAttr(prevAnchor, 'aria-expanded')) {
+      safeSetAttr(prevAnchor, 'aria-expanded', 'false');
+    }
+    state.popover = null;
+    state.stopAllToken = null;
+    if (host) {
+      host.hidden = true;
+      host.innerHTML = '';
+    }
+    if (restoreFocus && prevAnchor && typeof prevAnchor.focus === 'function') {
+      prevAnchor.focus();
+    }
+  }
+
+  function positionPopover(host, opts) {
+    const vw = window.innerWidth || 1280;
+    const vh = window.innerHeight || 800;
+    host.hidden = false;
+    host.style.left = '0px';
+    host.style.top = '0px';
+    const hr = typeof host.getBoundingClientRect === 'function'
+      ? host.getBoundingClientRect()
+      : { width: opts.width || 240, height: 220 };
+    const pad = 8;
+    const hW = hr.width || opts.width || 240;
+    const hH = hr.height || 220;
+    let x = pad;
+    let y = pad;
+
+    if (opts.point) {
+      x = opts.point.x;
+      y = opts.point.y;
+    } else if (opts.anchorEl && typeof opts.anchorEl.getBoundingClientRect === 'function') {
+      const ar = opts.anchorEl.getBoundingClientRect();
+      const placement = opts.placement || 'bottom-start';
+      const alignEnd = placement.endsWith('end');
+      const preferTop = placement.startsWith('top');
+      x = alignEnd ? (ar.right - hW) : ar.left;
+      y = preferTop ? (ar.top - hH - 6) : (ar.bottom + 6);
+      if (!preferTop && y + hH > vh - pad) {
+        y = ar.top - hH - 6;
+      } else if (preferTop && y < pad) {
+        y = ar.bottom + 6;
+      }
+    }
+
+    x = Math.max(pad, Math.min(x, vw - hW - pad));
+    y = Math.max(pad, Math.min(y, vh - hH - pad));
+    host.style.left = `${Math.round(x)}px`;
+    host.style.top = `${Math.round(y)}px`;
+  }
+
+  function openPopover(kind, html, opts) {
+    const options = opts || {};
+    if (state.popover && state.popover.kind === kind && !options.point && state.popover.anchorEl === options.anchorEl && options.anchorEl) {
+      closePopover(true);
+      return;
+    }
+    closePopover(false);
+    const host = el('popover-host');
+    if (!host) return;
+    host.style.width = options.width ? `${options.width}px` : '';
+    safeSetAttr(host, 'role', options.role || 'menu');
+    host.innerHTML = html;
+    state.popover = {
+      kind,
+      anchorEl: options.anchorEl || null,
+      payload: options.payload || null
+    };
+    if (options.anchorEl && safeHasAttr(options.anchorEl, 'aria-expanded')) {
+      safeSetAttr(options.anchorEl, 'aria-expanded', 'true');
+    }
+    positionPopover(host, options);
+    if (options.focusFirst !== false && typeof host.querySelector === 'function') {
+      const first = host.querySelector('button:not(:disabled), input');
+      if (first && typeof first.focus === 'function') first.focus();
+    }
+  }
+
+  function openNewDropdown(anchorEl) {
+    const projects = orderedProjects();
+    const projRows = projects.map((p) => `<button type="button" class="menu-item" data-action="start-draft" data-project-id="${esc(p.id)}">
+      <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)}</span></span>
+      <span class="menu-item-meta tabular">${p.session_count || 0}</span>
+    </button>`).join('');
+    const html = `
+      <div class="menu-section-label">QUICK START (LAZY DRAFT)</div>
+      <button type="button" class="menu-item" data-action="start-draft" data-project-id="">
+        <span class="menu-item-left">${monogramHTML('GN', 'neutral')}<span>General · Scratch</span></span>
+        <span class="menu-item-meta">1-click</span>
+      </button>
+      ${projects.length ? `<div class="menu-sep"></div><div class="menu-section-label">RECENT PROJECTS (MRU)</div>${projRows}` : ''}`;
+    openPopover('new-session', html, { anchorEl: anchorEl || el('new-session-btn'), placement: 'bottom-end', width: 264 });
+  }
+
+  function openProjectFilterDropdown(anchorEl) {
+    const projects = orderedProjects();
+    const item = (val, leftHTML, meta, selected) => `
+      <button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="set-project-filter" data-filter="${esc(val)}">
+        <span class="menu-item-left">${leftHTML}</span>
+        <span class="menu-item-meta tabular">${selected ? ico('check', 13) : esc(meta)}</span>
+      </button>`;
+    const parts = [
+      item('ALL', `<span>All projects</span>`, 'Alt+1', state.projectFilter === 'ALL'),
+      item('GENERAL', `${monogramHTML('GN', 'neutral')}<span>General (${state.generalBucket.session_count || 0})</span>`, 'Alt+2', state.projectFilter === 'GENERAL')
+    ];
+    if (projects.length) {
+      parts.push('<div class="menu-sep"></div>');
+      projects.forEach((p, idx) => {
+        const hint = idx + 3 <= 9 ? `Alt+${idx + 3}` : String(p.session_count || 0);
+        parts.push(item(p.monogram, `${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)} (${p.session_count || 0})</span>`, hint, state.projectFilter === p.monogram));
+      });
+    }
+    openPopover('project-filter', parts.join(''), {
+      anchorEl: anchorEl || el('project-filter-btn'),
+      placement: 'bottom-start',
+      width: 264,
+      role: 'listbox'
+    });
+  }
+
+  function openHeaderProjectPopover(anchorEl, targetSid) {
+    const sess = targetSid ? findSessionByID(targetSid) : activeSessionObj();
+    const anchor = anchorEl || el('hdr-proj-btn');
+    if (!sess) {
+      const html = `<div class="popover-card-pad">
+        <div class="sb-empty">Send the first message to materialize this draft session before linking or promoting repos.</div>
+      </div>`;
+      openPopover('project-link', html, { anchorEl: anchor, placement: 'bottom-start', width: 292, role: 'dialog', focusFirst: false });
+      return;
+    }
+    const isGeneral = !sess.primary_project_id;
+    const projects = orderedProjects();
+    const linkedSet = new Set(Array.isArray(sess.linked_project_ids) ? sess.linked_project_ids : []);
+    const promoteHTML = isGeneral && projects.length
+      ? `<div class="menu-section-label">PROMOTE GENERAL TO PROJECT</div>
+        ${projects.map((p) => `<button type="button" class="menu-item" data-action="promote-project" data-sid="${esc(sess.id)}" data-project-id="${esc(p.id)}">
+          <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>Promote to ${esc(p.display_name)}</span></span>
+        </button>`).join('')}
+        <div class="menu-sep"></div>`
+      : '';
+    const linkChecks = projects
+      .filter((p) => p.id !== sess.primary_project_id)
+      .map((p) => `<label class="popover-check-row">
+        <input type="checkbox" name="linked-proj" value="${esc(p.id)}"${linkedSet.has(p.id) ? ' checked' : ''} />
+        ${monogramHTML(p.monogram, p.accent_token)}
+        <span>${esc(p.display_name)}</span>
+      </label>`).join('');
+    const html = `<div class="popover-card-pad">
+      <div class="popover-stat-bar">
+        <span>${monogramHTML(sess.monogram, sess.accent_token)} <strong>${esc(sess.display_name)}</strong></span>
+        <span>${esc(sess.git_branch || 'scratch')}</span>
+      </div>
+      ${sess.worktree_path ? `<div class="row-sub">${esc(sess.worktree_path)}</div>` : ''}
+    </div>
+    ${promoteHTML}
+    <div class="menu-section-label">LINKED REPOS (READ-ONLY)</div>
+    <div class="popover-checks-wrap">${linkChecks || '<div class="sb-empty">No other projects configured.</div>'}</div>
+    <div class="popover-card-pad">
+      <button type="button" class="btn primary sm" data-action="save-project-link" data-sid="${esc(sess.id)}">Apply links</button>
+    </div>`;
+    openPopover('project-link', html, { anchorEl: anchor, placement: 'bottom-start', width: 320, role: 'dialog', focusFirst: false });
+  }
+
+  function openSessionMenuDropdown(anchorEl) {
+    const sess = activeSessionObj();
+    const unatt = activeUnattended();
+    const isArch = Boolean(sess && (sess.archived || sess.attention_state === 'archived'));
+    const latestTurn = (state.checkpoints && state.checkpoints.length)
+      ? state.checkpoints[0].turn_seq
+      : (sess ? (sess.turn_count || 0) : 0);
+
+    const renameRow = sess
+      ? `<button type="button" class="menu-item" data-action="ctx-rename" data-sid="${esc(sess.id)}">
+          <span class="menu-item-left">${ico('edit', 15)}<span>Rename session…</span></span>
+        </button>`
+      : '';
+    const rewindRow = sess && state.checkpoints && state.checkpoints.length > 0
+      ? `<button type="button" class="menu-item" data-action="open-rewind" data-turn-seq="${latestTurn}">
+          <span class="menu-item-left">${ico('rewind', 15)}<span>Rewind checkpoint…</span></span>
+          <span class="menu-item-meta tabular">Turn #${latestTurn}</span>
+        </button>`
+      : '';
+    const handoffRow = sess
+      ? `<button type="button" class="menu-item" data-action="run-handoff" data-sid="${esc(sess.id)}">
+          <span class="menu-item-left">${ico('sparkles', 15)}<span>Compact &amp; handoff</span></span>
+          <span class="menu-item-meta">/handoff</span>
+        </button>`
+      : '';
+    const exportRow = sess
+      ? `<button type="button" class="menu-item" data-action="export-md">
+          <span class="menu-item-left">${ico('export', 15)}<span>Export Markdown</span></span>
+        </button>`
+      : '';
+    const archiveDelete = sess
+      ? `<div class="menu-sep"></div>
+        <button type="button" class="menu-item" data-action="ctx-archive" data-sid="${esc(sess.id)}">
+          <span class="menu-item-left">${ico('archive', 15)}<span>${isArch ? 'Unarchive session' : 'Archive session'}</span></span>
+        </button>
+        <button type="button" class="menu-item danger" data-action="ctx-delete" data-sid="${esc(sess.id)}" data-armed="0">
+          <span class="menu-item-left">${ico('trash', 15)}<span>Delete session</span></span>
+        </button>`
+      : '';
+
+    const html = `
+      ${renameRow}
+      <button type="button" class="menu-item" data-action="toggle-unattended">
+        <span class="menu-item-left">${ico('moon', 15)}<span>Unattended Auto</span></span>
+        <span class="${unatt ? 'menu-badge-purple' : 'menu-item-meta'}">${unatt ? 'ON' : 'OFF'}</span>
+      </button>
+      ${rewindRow}
+      ${handoffRow}
+      ${exportRow}
+      ${archiveDelete}`;
+    openPopover('session-menu', html, { anchorEl: anchorEl || el('session-menu-btn'), placement: 'bottom-end', width: 256 });
+  }
+
+  async function openModelDropdown(anchorEl) {
+    if (!state.opsData && typeof AceLab.loadOps === 'function') {
+      try {
+        await AceLab.loadOps();
+      } catch (err) {
+        showToast(err.message, true);
+      }
+    }
+    const choices = availableModelChoices();
+    const curModel = activeModelID();
+    const curEng = activeEngineID();
+    const rows = choices.length
+      ? choices.map((m, idx) => {
+        const same = m.model_id === curModel && (!curEng || m.engine_id === curEng);
+        return `<button type="button" class="menu-item" data-action="apply-model" data-idx="${idx}">
+          <span class="menu-item-col">
+            <span><strong>${esc(m.label)}</strong> <span class="menu-item-meta">(${esc(m.role)})</span></span>
+            <span class="menu-item-sub">${esc(m.engine_id)} · ${m.steer ? 'steer' : 'queue'} · handoff ${m.handoffPct}% · prune ${m.pruneTurns}T</span>
+          </span>
+          ${same ? `<span class="menu-badge-ok">${ico('check', 12)} KV</span>` : `<span class="menu-badge-warn">Rebuild</span>`}
+        </button>`;
+      }).join('')
+      : `<div class="sb-empty">No model bindings returned by /api/v1/ops.</div>`;
+    const html = `<div class="menu-section-label">MODEL &amp; BEHAVIOR PROFILE</div>${rows}`;
+    openPopover('models', html, { anchorEl: anchorEl || el('model-btn'), placement: 'top-start', width: 356 });
+  }
+
+  function openWorkersPopover(anchorEl) {
+    const ws = state.workersSummary || { warm: 0, max_warm: 0, running: 0 };
+    const worstQ = lowestQuota();
+    const qPct = worstQ ? Math.round(Math.max(0, Math.min(1, worstQ.remaining_ratio)) * 100) : 100;
+    const qFillCls = worstQ && worstQ.remaining_ratio <= 0.05 ? 'low' : (worstQ && worstQ.remaining_ratio <= 0.30 ? 'warn' : '');
+    const running = state.sessionsBuckets.active_now || [];
+    const rows = running.length
+      ? running.map((s) => `<div class="list-row popover-worker-row">
+        <div class="row-main">
+          <div class="row-title">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></div>
+          <div class="row-sub">${esc(s.engine_id || '')} · ${esc(s.model_id || '')} · ${esc(s.attention_state)}</div>
+        </div>
+        <button type="button" class="btn soft-red sm" data-action="stop-specific" data-sid="${esc(s.id)}">${ico('stop', 11)}<span>Stop ${esc(s.monogram)}</span></button>
+      </div>`).join('')
+      : `<div class="sb-empty">0 active workers running.</div>`;
+    const activeCount = running.length || ws.warm || 0;
+    const stopAllBtn = activeCount > 0
+      ? `<div class="btn-row modal-foot"><button type="button" class="btn soft-red sm" id="stop-all-btn" data-action="stop-all">Stop All (${activeCount})</button></div>`
+      : '';
+    const html = `<div class="popover-card-pad">
+      <div class="popover-stat-bar tabular">
+        <span>Warm <strong>${ws.warm || 0}/${ws.max_warm || 0}</strong></span>
+        <span>Quota ${qPct}% <span class="quota-mini"><span class="quota-fill ${qFillCls}" style="width:${qPct}%"></span><span class="quota-5pct"></span></span></span>
+        <span>Leases: ${(state.offloadLeases || []).length}</span>
+      </div>
+      ${rows}
+      ${stopAllBtn}
+    </div>`;
+    openPopover('workers', html, {
+      anchorEl: anchorEl || el('top-workers-btn'),
+      placement: isPhoneViewport() ? 'bottom-end' : 'bottom-start',
+      width: 344,
+      role: 'dialog',
+      focusFirst: false
+    });
+  }
+
+  function openFlowRunDropdown(anchorEl) {
+    const flows = state.activeFlows || [];
+    const html = flows.length
+      ? flows.map((f) => {
+        const dotCls = f.status === 'running' ? 'purple pulse' : (f.status === 'failed' ? 'red' : (f.status === 'done' || f.status === 'completed' ? 'green' : 'muted'));
+        const selected = f.id === state.currentFlowId;
+        return `<button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="select-flow-run" data-fid="${esc(f.id)}">
+          <span class="menu-item-left"><i class="sdot ${dotCls}"></i><span>${esc(f.title)}</span></span>
+          <span class="menu-item-meta tabular">wave ${f.current_wave || 1}/${f.total_waves || 1} · ${esc(f.status)}</span>
+        </button>`;
+      }).join('')
+      : `<div class="sb-empty">No flow runs yet.</div>`;
+    openPopover('flow-run', html, {
+      anchorEl: anchorEl || el('flow-run-btn'),
+      placement: 'bottom-start',
+      width: 316,
+      role: 'listbox'
+    });
+  }
+
+  function openPhoneComposePopover(anchorEl) {
+    const mode = activeMode();
+    const unatt = activeUnattended();
+    const sess = activeSessionObj();
+    const queueRow = isSessionBusy(sess)
+      ? `<button type="button" class="menu-item" data-action="compose-queue"><span class="menu-item-left">${ico('plus', 15)}<span>Queue for next turn</span></span></button>`
+      : '';
+    const html = `
+      <button type="button" class="menu-item" data-action="trigger-attach">
+        <span class="menu-item-left">${ico('paperclip', 15)}<span>Attach file / screenshot</span></span>
+      </button>
+      <div class="popover-card-pad popover-mode-pad">
+        <button type="button" class="mode-seg mode-seg-full" role="switch" aria-checked="${mode === 'act' ? 'true' : 'false'}" aria-label="Toggle Ask or Act mode" data-action="toggle-mode">
+          <span class="mode-btn${mode === 'ask_plan' ? ' active-ask' : ''}">Ask</span>
+          <span class="mode-btn${mode === 'act' ? ' active-act' : ''}">Act</span>
+        </button>
+      </div>
+      <button type="button" class="menu-item" data-action="open-models-from-phone">
+        <span class="menu-item-left">${ico('sparkles', 15)}<span>Model profile</span></span>
+        <span class="menu-item-meta">${esc(activeModelID())}</span>
+      </button>
+      <button type="button" class="menu-item" data-action="toggle-unattended">
+        <span class="menu-item-left">${ico('moon', 15)}<span>Unattended Auto</span></span>
+        <span class="${unatt ? 'menu-badge-purple' : 'menu-item-meta'}">${unatt ? 'ON' : 'OFF'}</span>
+      </button>
+      ${queueRow}`;
+    openPopover('phone-compose', html, {
+      anchorEl: anchorEl || el('phone-compose-menu-btn'),
+      placement: 'top-start',
+      width: 276
+    });
+  }
+
+  function openSplitSendPopover(anchorEl) {
+    const html = `<button type="button" class="menu-item" data-action="send-msg" data-delivery="queue">
+      <span class="menu-item-left">${ico('plus', 15)}<span>Queue for next turn</span></span>
+    </button>`;
+    openPopover('split-send', html, {
+      anchorEl: anchorEl || el('split-more-btn'),
+      placement: 'top-end',
+      width: 210
+    });
+  }
+
+  /* ===== Right-Click Context Menus (contextmenu + Shift+F10) ===== */
+  function openSessionContextMenu(sid, pt) {
+    const s = findSessionByID(sid);
+    if (!s) return;
+    const isArch = Boolean(s.archived || s.attention_state === 'archived');
+    const busy = isSessionBusy(s);
+    const html = `
+      <button type="button" class="menu-item" data-action="ctx-open-session" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('chat', 15)}<span>Open session</span></span>
+      </button>
+      <button type="button" class="menu-item" data-action="ctx-rename" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('edit', 15)}<span>Rename session…</span></span>
+      </button>
+      <button type="button" class="menu-item" data-action="ctx-toggle-unatt" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('moon', 15)}<span>Toggle Unattended</span></span>
+        <span class="${s.unattended_mode ? 'menu-badge-purple' : 'menu-item-meta'}">${s.unattended_mode ? 'ON' : 'OFF'}</span>
+      </button>
+      <button type="button" class="menu-item" data-action="ctx-project-link" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('link', 15)}<span>${s.primary_project_id ? 'Linked repos…' : 'Promote to project…'}</span></span>
+      </button>
+      <button type="button" class="menu-item" data-action="run-handoff" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('sparkles', 15)}<span>Compact &amp; handoff</span></span>
+        <span class="menu-item-meta">/handoff</span>
+      </button>
+      ${busy ? `<button type="button" class="menu-item" data-action="stop-specific" data-sid="${esc(sid)}"><span class="menu-item-left">${ico('stop', 13)}<span>Stop worker</span></span></button>` : ''}
+      <div class="menu-sep"></div>
+      <button type="button" class="menu-item" data-action="ctx-archive" data-sid="${esc(sid)}">
+        <span class="menu-item-left">${ico('archive', 15)}<span>${isArch ? 'Unarchive session' : 'Archive session'}</span></span>
+      </button>
+      <button type="button" class="menu-item danger" data-action="ctx-delete" data-sid="${esc(sid)}" data-armed="0">
+        <span class="menu-item-left">${ico('trash', 15)}<span>Delete session</span></span>
+      </button>`;
+    openPopover('ctx-session', html, { point: pt, width: 242 });
+  }
+
+  function openTurnContextMenu(evSeq, turnSeq, codeEl, pt) {
+    const copyCode = codeEl
+      ? `<button type="button" class="menu-item" data-action="ctx-copy-code">
+          <span class="menu-item-left">${ico('copy', 15)}<span>Copy code block</span></span>
+        </button>`
+      : '';
+    const hasRewind = Number(turnSeq) > 0 && state.currentSessionId && Array.isArray(state.checkpoints) && state.checkpoints.length > 0;
+    const rewindRow = hasRewind
+      ? `<button type="button" class="menu-item" data-action="open-rewind" data-turn-seq="${Number(turnSeq)}">
+          <span class="menu-item-left">${ico('rewind', 15)}<span>Rewind to Turn #${Number(turnSeq)}…</span></span>
+        </button>`
+      : '';
+    const html = `
+      ${copyCode}
+      <button type="button" class="menu-item" data-action="copy-turn-md" data-ev-seq="${esc(evSeq)}">
+        <span class="menu-item-left">${ico('copy', 15)}<span>Copy Markdown</span></span>
+      </button>
+      <button type="button" class="menu-item" data-action="copy-turn-plain" data-ev-seq="${esc(evSeq)}">
+        <span class="menu-item-left">${ico('file-text', 15)}<span>Copy plain text</span></span>
+      </button>
+      <button type="button" class="menu-item" data-action="quote-turn" data-ev-seq="${esc(evSeq)}">
+        <span class="menu-item-left">${ico('quote', 15)}<span>Quote to composer</span></span>
+      </button>
+      ${rewindRow}
+      <div class="menu-sep"></div>
+      <button type="button" class="menu-item" data-action="export-md">
+        <span class="menu-item-left">${ico('export', 15)}<span>Export thread as Markdown</span></span>
+      </button>`;
+    openPopover('ctx-turn', html, { point: pt, width: 248, payload: { codeEl, evSeq: String(evSeq || '') } });
+  }
+
+  function openFlowNodeContextMenu(nodeId, pt) {
+    const run = state.currentFlow;
+    if (!run || !Array.isArray(run.nodes)) return;
+    const n = run.nodes.find((x) => x.id === nodeId);
+    if (!n) return;
+    const isFailed = typeof AceLab.isFlowNodeFailed === 'function' ? AceLab.isFlowNodeFailed(n) : (n.status === 'failed' || n.status === 'infra_error');
+    const canSkip = n.status !== 'done' && n.status !== 'skipped' && n.status !== 'canceled';
+    const canAck = (isFailed || n.status === 'skipped') && n.resolution_state === 'unresolved';
+    const hasChat = n.kind === 'agent' && Boolean(n.worker_session_id);
+    const html = `
+      <button type="button" class="menu-item" data-action="inspect-node" data-node-id="${esc(n.id)}">
+        <span class="menu-item-left">${ico('file-text', 15)}<span>Inspect node logs</span></span>
+      </button>
+      ${hasChat ? `<button type="button" class="menu-item" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}"><span class="menu-item-left">${ico('chat', 15)}<span>Open agent chat</span></span></button>` : ''}
+      ${n.status === 'running' && n.kind !== 'exec' ? `<button type="button" class="menu-item" data-action="ctx-flow-steer" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('zap', 15)}<span>Steer running node…</span></span></button>` : ''}
+      ${isFailed ? `<button type="button" class="menu-item" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('retry', 15)}<span>Retry node</span></span></button>` : ''}
+      ${canAck ? `<button type="button" class="menu-item" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('check', 15)}<span>Acknowledge</span></span></button>` : ''}
+      ${canSkip ? `<div class="menu-sep"></div><button type="button" class="menu-item danger" data-action="flow-node-op" data-op="${n.status === 'running' && n.kind === 'exec' ? 'cancel' : 'skip'}" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}"><span class="menu-item-left">${ico('stop', 13)}<span>${n.status === 'running' && n.kind === 'exec' ? 'Cancel node' : 'Skip / Cancel'}</span></span></button>` : ''}`;
+    openPopover('ctx-node', html, { point: pt, width: 228 });
+  }
+
+  function triggerContextMenuForElement(target, pt) {
+    if (!target || typeof target.closest !== 'function') return false;
+    const ctxEl = target.closest('[data-ctx]');
+    if (!ctxEl || !ctxEl.dataset) return false;
+    const kind = ctxEl.dataset.ctx;
+    const point = pt || (() => {
+      const r = typeof ctxEl.getBoundingClientRect === 'function'
+        ? ctxEl.getBoundingClientRect()
+        : { left: 40, top: 40, width: 80, height: 24 };
+      return { x: r.left + Math.min(r.width / 2, 120), y: r.top + Math.min(r.height, 28) };
+    })();
+
+    if (kind === 'session') {
+      openSessionContextMenu(ctxEl.dataset.sid, point);
+      return true;
+    }
+    if (kind === 'code') {
+      const turnEl = ctxEl.closest('[data-ev-seq]');
+      openTurnContextMenu(
+        turnEl ? turnEl.dataset.evSeq : '',
+        turnEl ? Number(turnEl.dataset.turnSeq || 0) : 0,
+        ctxEl,
+        point
+      );
+      return true;
+    }
+    if (kind === 'turn') {
+      openTurnContextMenu(ctxEl.dataset.evSeq, Number(ctxEl.dataset.turnSeq || 0), null, point);
+      return true;
+    }
+    if (kind === 'flow-node') {
+      openFlowNodeContextMenu(ctxEl.dataset.nodeId, point);
+      return true;
+    }
+    return false;
+  }
+
+  /* ===== Draggable Resizable Splitters (Left Sidebar, Right File Drawer, Flow Inspector) ===== */
+  function attachHorizontalResizer(handleID, panelID, opts) {
+    const handle = el(handleID);
+    const panel = el(panelID);
+    if (!handle || !panel) return;
+
+    const getMax = () => (typeof opts.maxW === 'function' ? opts.maxW() : opts.maxW);
+    const applyW = (w, persist) => {
+      const clamped = Math.max(opts.minW, Math.min(getMax(), Math.round(w)));
+      panel.style.width = `${clamped}px`;
+      if (persist) writeStoredWidth(opts.storageKey, clamped);
+    };
+
+    const initialW = readStoredWidth(opts.storageKey, opts.defaultW, opts.minW, getMax());
+    panel.style.width = `${initialW}px`;
+
+    let dragging = false;
+    let startX = 0;
+    let startW = initialW;
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      handle.classList.remove('dragging');
+      if (document.body && document.body.classList) {
+        document.body.classList.remove('is-resizing');
+      }
+      const curW = parseFloat(panel.style.width) || opts.defaultW;
+      writeStoredWidth(opts.storageKey, curW);
+    };
+
+    handle.addEventListener('pointerdown', (evt) => {
+      if (isPhoneViewport()) return;
+      if (evt.button !== undefined && evt.button !== 0) return;
+      if (typeof evt.preventDefault === 'function') evt.preventDefault();
+      dragging = true;
+      startX = evt.clientX || 0;
+      const rect = typeof panel.getBoundingClientRect === 'function' ? panel.getBoundingClientRect() : { width: opts.defaultW };
+      startW = rect.width || parseFloat(panel.style.width) || opts.defaultW;
+      handle.classList.add('dragging');
+      if (document.body && document.body.classList) {
+        document.body.classList.add('is-resizing');
+      }
+      if (typeof handle.setPointerCapture === 'function' && evt.pointerId !== undefined) {
+        try { handle.setPointerCapture(evt.pointerId); } catch (err) { /* ignore */ }
+      }
+    });
+
+    handle.addEventListener('pointermove', (evt) => {
+      if (!dragging) return;
+      const dx = (evt.clientX || 0) - startX;
+      const nextW = opts.edge === 'right' ? (startW + dx) : (startW - dx);
+      applyW(nextW, false);
+    });
+
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+
+    handle.addEventListener('dblclick', () => {
+      applyW(opts.defaultW, true);
+      showToast(`Reset ${opts.label} width to ${opts.defaultW}px`);
+    });
+  }
+
+  function initResizableSidebars() {
+    attachHorizontalResizer('sidebar-resizer', 'desktop-sidebar', {
+      edge: 'right',
+      minW: 200,
+      maxW: 440,
+      defaultW: DEFAULT_SIDEBAR_W,
+      storageKey: SIDEBAR_W_KEY,
+      label: 'sidebar'
+    });
+    attachHorizontalResizer('file-drawer-resizer', 'file-drawer', {
+      edge: 'left',
+      minW: 280,
+      maxW: () => Math.max(320, Math.floor((window.innerWidth || 1280) * 0.70)),
+      defaultW: DEFAULT_FILE_DRAWER_W,
+      storageKey: FILE_DRAWER_W_KEY,
+      label: 'file drawer'
+    });
+    attachHorizontalResizer('inspector-resizer', 'node-inspector', {
+      edge: 'left',
+      minW: 260,
+      maxW: 540,
+      defaultW: DEFAULT_INSPECTOR_W,
+      storageKey: INSPECTOR_W_KEY,
+      label: 'inspector'
+    });
+  }
+
+  function findEventTextBySeq(evSeq) {
+    const seqNum = Number(evSeq);
+    if (Number.isFinite(seqNum) && seqNum > 0) {
+      const ev = (state.events || []).find((e) => e.seq === seqNum);
+      if (ev) return ev.summary_text || '';
+    }
+    const opt = (state.optimisticMessages || []).find((m) => m.clientId === String(evSeq));
+    return opt ? (opt.text || '') : '';
+  }
+
+  function stripMarkdownToPlain(md) {
+    return String(md || '')
+      .replace(/```[a-zA-Z0-9_+#.-]*\n?/g, '')
+      .replace(/`([^`]+)`/g, '$1')
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+      .replace(/\*\*([^*]+)\*\*/g, '$1')
+      .replace(/\*([^*]+)\*/g, '$1')
+      .replace(/^#{1,6}\s+/gm, '')
+      .replace(/^>\s?/gm, '')
+      .trim();
+  }
+
+  AceLab.registerActions({
+    'open-new-menu': (target) => {
+      openNewDropdown(target);
+    },
+    'open-filter-menu': (target) => {
+      openProjectFilterDropdown(target);
+    },
+    'set-project-filter': (target) => {
+      state.projectFilter = target.dataset.filter || 'ALL';
+      closePopover(true);
+      AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
+    },
+    'open-flow-run-menu': (target) => {
+      openFlowRunDropdown(target);
+    },
+    'select-flow-run': (target) => {
+      const fid = target.dataset.fid || '';
+      closePopover(true);
+      if (fid) {
+        state.selectedNodeId = null;
+        AceLab.loadFlow(fid).catch((err) => showToast(err.message, true));
+      }
+    },
+    'open-models-from-phone': () => {
+      openModelDropdown(el('phone-compose-menu-btn')).catch((err) => showToast(err.message, true));
+    },
+    'open-split-menu': (target) => {
+      openSplitSendPopover(target);
+    },
+    'promote-project': (target) => {
+      const sid = target.dataset.sid || state.currentSessionId;
+      const pid = target.dataset.projectId || '';
+      if (!sid || !pid) return;
+      const sess = findSessionByID(sid);
+      const linked = sess && Array.isArray(sess.linked_project_ids) ? sess.linked_project_ids.filter((x) => x !== pid) : [];
+      apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/project`, {
+        method: 'PATCH',
+        json: { primary_project_id: pid, linked_project_ids: linked }
+      }).then(async (res) => {
+        closePopover(true);
+        AceLab.touchMRU(pid);
+        const imported = Array.isArray(res.imported_files) ? res.imported_files.length : 0;
+        const skipped = Array.isArray(res.skipped_symlinks) ? res.skipped_symlinks.length : 0;
+        showToast(`Promoted to ${pid} (${imported} imported, ${skipped} symlinks skipped)`);
+        await AceLab.loadBootstrap(true);
+        if (state.currentSessionId === sid) await AceLab.selectSession(sid);
+      }).catch((err) => showToast(err.message, true));
+    },
+    'ctx-open-session': (target) => {
+      closePopover(false);
+      AceLab.closeModal();
+      AceLab.switchView('chat');
+      AceLab.selectSession(target.dataset.sid).catch((err) => showToast(err.message, true));
+    },
+    'ctx-rename': (target) => {
+      const sid = target.dataset.sid || state.currentSessionId;
+      if (!sid) return;
+      closePopover(false);
+      state.renamingSid = sid;
+      AceLab.renderSidebar();
+    },
+    'ctx-toggle-unatt': (target) => {
+      const sid = target.dataset.sid;
+      const s = findSessionByID(sid);
+      if (!s) return;
+      closePopover(false);
+      const next = !Boolean(s.unattended_mode);
+      apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}`, {
+        method: 'PATCH',
+        json: { unattended_mode: next }
+      }).then(async (updated) => {
+        if (state.currentSessionId === sid) state.currentSession = updated;
+        showToast(next ? 'Unattended Auto ON' : 'Unattended Auto OFF');
+        await AceLab.loadBootstrap(true);
+        if (state.currentSessionId === sid) AceLab.renderChatView();
+      }).catch((err) => showToast(err.message, true));
+    },
+    'ctx-project-link': (target) => {
+      const sid = target.dataset.sid || state.currentSessionId;
+      openHeaderProjectPopover(el('hdr-proj-btn'), sid);
+    },
+    'ctx-archive': (target) => {
+      const sid = target.dataset.sid || state.currentSessionId;
+      const s = findSessionByID(sid);
+      if (!sid || !s) return;
+      const isArch = Boolean(s.archived || s.attention_state === 'archived');
+      const nextState = isArch ? 'idle' : 'archived';
+      closePopover(false);
+      apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}`, {
+        method: 'PATCH',
+        json: { attention_state: nextState }
+      }).then(async () => {
+        showToast(nextState === 'archived' ? 'Session archived' : 'Session restored');
+        await AceLab.loadBootstrap(true);
+        if (state.currentSessionId === sid) {
+          await AceLab.selectSession(sid).catch(() => {});
+        }
+      }).catch((err) => showToast(err.message, true));
+    },
+    'ctx-delete': (target) => {
+      const sid = target.dataset.sid || state.currentSessionId;
+      if (!sid) return;
+      if (target.dataset.armed !== '1') {
+        target.dataset.armed = '1';
+        target.innerHTML = `<span class="menu-item-left">${ico('trash', 15)}<span><strong>Confirm delete</strong></span></span>`;
+        return;
+      }
+      closePopover(false);
+      AceLab.deleteSessionByID(sid);
+    },
+    'ctx-copy-code': () => {
+      const codeEl = state.popover && state.popover.payload ? state.popover.payload.codeEl : null;
+      const codeNode = codeEl && typeof codeEl.querySelector === 'function' ? codeEl.querySelector('code') : null;
+      const text = codeNode ? codeNode.textContent : '';
+      closePopover(false);
+      copyTextToClipboard(text, 'Copied code block');
+    },
+    'copy-turn-md': (target) => {
+      const text = findEventTextBySeq(target.dataset.evSeq);
+      closePopover(false);
+      copyTextToClipboard(text, 'Copied Markdown');
+    },
+    'copy-turn-plain': (target) => {
+      const text = stripMarkdownToPlain(findEventTextBySeq(target.dataset.evSeq));
+      closePopover(false);
+      copyTextToClipboard(text, 'Copied plain text');
+    },
+    'quote-turn': (target) => {
+      const text = findEventTextBySeq(target.dataset.evSeq);
+      closePopover(false);
+      const inp = el('chat-in');
+      if (inp && text) {
+        const firstLine = text.split('\n')[0].slice(0, 120);
+        inp.value = `> ${firstLine}\n\n${inp.value}`;
+        AceLab.resizeTextarea();
+        AceLab.renderComposerActions();
+        if (typeof inp.focus === 'function') inp.focus();
+      }
+    },
+    'open-turn-menu': (target) => {
+      const rect = typeof target.getBoundingClientRect === 'function'
+        ? target.getBoundingClientRect()
+        : { right: 200, bottom: 100 };
+      const turnEl = typeof target.closest === 'function' ? target.closest('[data-ev-seq]') : null;
+      openTurnContextMenu(
+        target.dataset.evSeq || (turnEl ? turnEl.dataset.evSeq : ''),
+        Number(target.dataset.turnSeq || (turnEl ? turnEl.dataset.turnSeq : 0)),
+        null,
+        { x: rect.right, y: rect.bottom + 4 }
+      );
+    },
+    'export-md': () => {
+      closePopover(false);
+      const sess = activeSessionObj();
+      const header = sess ? `# ${sess.title}\n\n` : '';
+      const md = header + (state.events || [])
+        .filter((e) => e.kind === 'user_message' || e.kind === 'user_steer' || e.kind === 'assistant_message')
+        .map((e) => `## ${e.kind === 'assistant_message' ? 'Assistant' : 'User'} (Turn ${e.turn_seq || 0})\n\n${e.summary_text || ''}`)
+        .join('\n\n');
+      copyTextToClipboard(md, 'Exported thread Markdown to clipboard');
+    },
+    'ctx-flow-steer': (target) => {
+      const nid = target.dataset.nodeId;
+      closePopover(false);
+      if (nid) {
+        state.selectedNodeId = nid;
+        AceLab.renderFlowView();
+        const inp = el('node-steer-in');
+        if (inp && typeof inp.focus === 'function') inp.focus();
+      }
+    }
+  });
+
+  Object.assign(AceLab, {
+    closePopover,
+    openPopover,
+    openNewDropdown,
+    openProjectFilterDropdown,
+    openHeaderProjectPopover,
+    openSessionMenuDropdown,
+    openModelDropdown,
+    openWorkersPopover,
+    openFlowRunDropdown,
+    openPhoneComposePopover,
+    openSplitSendPopover,
+    openSessionContextMenu,
+    openTurnContextMenu,
+    openFlowNodeContextMenu,
+    triggerContextMenuForElement,
+    initResizableSidebars
+  });
+})();

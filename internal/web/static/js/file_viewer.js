@@ -6,6 +6,14 @@
     state, el, esc, monogramHTML, showToast, apiFetch, activeSessionObj
   } = AceLab;
 
+  function ico(name, size) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
+  }
+
+  function closeBtnHTML() {
+    return `<button type="button" class="close-btn" data-action="close-files" aria-label="Close workspace files">${ico('close', 18)}</button>`;
+  }
+
   function formatBytes(n) {
     const v = Number(n || 0);
     if (v < 1024) return `${v} B`;
@@ -68,18 +76,22 @@
     return `<div class="fv-binary-box">
       <div class="row-title">${esc(file.name)}</div>
       <div class="row-sub">Binary file (${esc(formatBytes(file.size))} · ${esc(file.mime_type || 'application/octet-stream')})</div>
-      <a class="btn primary" href="${esc(file.raw_url)}" target="_blank" rel="noopener noreferrer">Download</a>
+      <a class="btn primary sm" href="${esc(file.raw_url)}" target="_blank" rel="noopener noreferrer">Download</a>
     </div>`;
   }
 
   function renderFileDrawer() {
     const drawer = el('file-drawer');
+    const resizer = el('file-drawer-resizer');
     const toggleBtn = el('files-toggle-btn');
     if (toggleBtn) {
       toggleBtn.classList.toggle('active', Boolean(state.filePanelOpen));
       if (typeof toggleBtn.setAttribute === 'function') {
         toggleBtn.setAttribute('aria-expanded', state.filePanelOpen ? 'true' : 'false');
       }
+    }
+    if (resizer) {
+      resizer.hidden = !state.filePanelOpen;
     }
     if (!drawer) return;
     drawer.hidden = !state.filePanelOpen;
@@ -89,7 +101,7 @@
     if (!sess) {
       drawer.innerHTML = `<div class="fv-head">
         <span class="fv-head-title">WORKSPACE FILES</span>
-        <button type="button" class="btn ghost" data-action="close-files" aria-label="Close workspace files">✕</button>
+        ${closeBtnHTML()}
       </div>
       <div class="fv-body"><div class="sb-empty">Select or start a session to browse its workspace files.</div></div>`;
       return;
@@ -98,7 +110,7 @@
     if (state.fileLoading) {
       drawer.innerHTML = `<div class="fv-head">
         <span class="fv-head-title">WORKSPACE FILES</span>
-        <button type="button" class="btn ghost" data-action="close-files" aria-label="Close workspace files">✕</button>
+        ${closeBtnHTML()}
       </div>
       <div class="fv-body"><div class="sb-empty">Loading…</div></div>`;
       return;
@@ -108,8 +120,8 @@
       drawer.innerHTML = `<div class="fv-head">
         <span class="fv-head-title">WORKSPACE FILES</span>
         <div class="btn-row">
-          <button type="button" class="btn ghost" data-action="fv-browse" data-rel="">Root</button>
-          <button type="button" class="btn ghost" data-action="close-files" aria-label="Close workspace files">✕</button>
+          <button type="button" class="btn ghost sm" data-action="fv-browse" data-rel="">Root</button>
+          ${closeBtnHTML()}
         </div>
       </div>
       <div class="fv-body"><div class="event-error">${esc(state.fileError)}</div></div>`;
@@ -133,7 +145,7 @@
 
       const openTabURL = f.preview_url || f.raw_url;
       const openTabLink = openTabURL
-        ? `<a class="btn ghost" href="${esc(openTabURL)}" target="_blank" rel="noopener noreferrer" title="Open in new tab">↗ Tab</a>`
+        ? `<a class="btn ghost sm" href="${esc(openTabURL)}" target="_blank" rel="noopener noreferrer" title="Open in new tab">${ico('external', 13)}<span>Tab</span></a>`
         : '';
       const truncNote = f.truncated
         ? `<div class="fv-trunc-note">Showing first 2 MiB of ${esc(formatBytes(f.size))}.</div>`
@@ -141,23 +153,23 @@
 
       drawer.innerHTML = `<div class="fv-head">
         <div class="fv-head-left">
-          <button type="button" class="btn ghost" data-action="fv-back" aria-label="Back to file list">← Files</button>
+          <button type="button" class="btn ghost sm" data-action="fv-back" aria-label="Back to file list">${ico('chevron-left', 14)}<span>Files</span></button>
           <span class="fv-file-name" title="${esc(f.rel_path || f.path)}">${esc(f.name)}</span>
         </div>
         <div class="btn-row">
-          <button type="button" class="btn ghost" data-action="fv-expand" aria-label="Expand file preview">⤢ Wide</button>
+          <button type="button" class="btn ghost sm" data-action="fv-expand" aria-label="Expand file preview">${ico('expand', 13)}<span>Wide</span></button>
           ${openTabLink}
-          <button type="button" class="btn ghost" data-action="close-files" aria-label="Close workspace files">✕</button>
+          ${closeBtnHTML()}
         </div>
       </div>
       <div class="fv-subbar">
         <span class="fv-path-label" title="${esc(f.path)}">${esc(f.rel_path || f.path)}</span>
-        <div class="btn-row">${tabsHTML}<button type="button" class="btn ghost" data-action="fv-copy-path">Copy path</button></div>
+        <div class="btn-row">${tabsHTML}<button type="button" class="btn ghost sm" data-action="fv-copy-path">${ico('copy', 13)}<span>Copy path</span></button></div>
       </div>
       ${truncNote}
       <div class="fv-body">${renderFileContentHTML(f, state.fileTab, state.fileLineStart, state.fileLineEnd)}</div>`;
 
-      if (state.fileLineStart > 0) {
+      if (state.fileLineStart > 0 && typeof drawer.querySelector === 'function') {
         const hiEl = drawer.querySelector(`.fv-code-line[data-line="${state.fileLineStart}"]`);
         if (hiEl && typeof hiEl.scrollIntoView === 'function') {
           hiEl.scrollIntoView({ block: 'center' });
@@ -190,7 +202,7 @@
       const attr = entry.is_dir
         ? `data-rel="${esc(entry.rel_path)}"`
         : `data-file-path="${esc(entry.path)}"`;
-      const sizeStr = entry.is_dir ? '' : `<span class="fv-entry-size">${esc(formatBytes(entry.size))}</span>`;
+      const sizeStr = entry.is_dir ? '' : `<span class="fv-entry-size tabular">${esc(formatBytes(entry.size))}</span>`;
       return `<button type="button" class="fv-entry" data-action="${act}" ${attr}>
         <span class="fv-entry-left">${fileKindBadge(entry)}<span class="fv-entry-name">${esc(entry.name)}</span></span>
         ${sizeStr}
@@ -200,8 +212,8 @@
     drawer.innerHTML = `<div class="fv-head">
       <span class="fv-head-title">WORKSPACE FILES</span>
       <div class="btn-row">
-        <button type="button" class="btn ghost" data-action="fv-refresh" aria-label="Refresh files">↻</button>
-        <button type="button" class="btn ghost" data-action="close-files" aria-label="Close workspace files">✕</button>
+        <button type="button" class="icon-btn" data-action="fv-refresh" aria-label="Refresh files" title="Refresh">${ico('retry', 15)}</button>
+        ${closeBtnHTML()}
       </div>
     </div>
     ${rootTabs}
@@ -209,7 +221,10 @@
       <div class="fv-crumbs">${crumbs.join('')}</div>
     </div>
     <div class="fv-filter-wrap">
-      <input type="search" class="search-in" id="fv-filter-in" value="${esc(state.fileFilterQuery)}" placeholder="Filter current directory…" aria-label="Filter files" autocomplete="off" />
+      <div class="search-field">
+        ${ico('search', 14)}
+        <input type="search" class="search-in" id="fv-filter-in" value="${esc(state.fileFilterQuery)}" placeholder="Filter current directory…" aria-label="Filter files" autocomplete="off" />
+      </div>
     </div>
     <div class="fv-body fv-list">${upRow}${rowsHTML || '<div class="sb-empty">Empty directory.</div>'}</div>`;
   }
@@ -322,8 +337,9 @@
     wide: true,
     render: () => {
       const f = state.fileCurrent;
+      const modalClose = `<button type="button" class="close-btn" data-action="close-modal" aria-label="Close modal">${ico('close', 18)}</button>`;
       if (!f) {
-        return `<div class="modal-title" id="modal-title-heading"><span>File Preview</span><button type="button" class="btn" data-action="close-modal" aria-label="Close modal">✕</button></div><div class="sb-empty">No file selected.</div>`;
+        return `<div class="modal-title" id="modal-title-heading"><span>File Preview</span>${modalClose}</div><div class="sb-empty">No file selected.</div>`;
       }
       let tabsHTML = '';
       if (f.kind === 'markdown') {
@@ -339,11 +355,11 @@
       }
       const openTabURL = f.preview_url || f.raw_url;
       const openTabLink = openTabURL
-        ? `<a class="btn soft-aqua" href="${esc(openTabURL)}" target="_blank" rel="noopener noreferrer">↗ Open in New Tab</a>`
+        ? `<a class="btn soft-aqua sm" href="${esc(openTabURL)}" target="_blank" rel="noopener noreferrer">${ico('external', 13)}<span>Open in New Tab</span></a>`
         : '';
       return `<div class="modal-title" id="modal-title-heading">
         <span>${esc(f.rel_path || f.name)}</span>
-        <div class="btn-row">${tabsHTML}${openTabLink}<button type="button" class="btn" data-action="close-modal" aria-label="Close modal">✕</button></div>
+        <div class="btn-row">${tabsHTML}${openTabLink}${modalClose}</div>
       </div>
       <div class="fv-modal-body">${renderFileContentHTML(f, state.fileTab, state.fileLineStart, state.fileLineEnd)}</div>`;
     }
@@ -390,11 +406,7 @@
     },
     'fv-copy-path': () => {
       const p = state.fileCurrent ? state.fileCurrent.path : '';
-      if (p && navigator.clipboard && typeof navigator.clipboard.writeText === 'function') {
-        navigator.clipboard.writeText(p).then(() => showToast('Copied file path')).catch(() => showToast('Copy unavailable', true));
-      } else {
-        showToast('Clipboard unavailable', true);
-      }
+      if (p) AceLab.copyTextToClipboard(p, 'Copied file path');
     }
   });
 

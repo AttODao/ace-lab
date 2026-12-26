@@ -7,6 +7,10 @@
     projectByID, formatTime
   } = AceLab;
 
+  function ico(name, size) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
+  }
+
   function isFlowNodeFailed(n) {
     return Boolean(n && (n.status === 'failed' || n.status === 'infra_error'));
   }
@@ -45,23 +49,31 @@
     const sub = n.kind === 'exec'
       ? `0 ACP · lock:${n.lock_class || 'light'}`
       : `agent · wave ${n.wave_index || 1}`;
-    return `<div class="dag-node ${flowNodeClass(n)}${sel}" tabindex="0" role="button" data-action="inspect-node" data-node-id="${esc(n.id)}">
+    return `<button type="button" class="dag-node ${flowNodeClass(n)}${sel}" data-action="inspect-node" data-node-id="${esc(n.id)}" data-ctx="flow-node">
       <div class="node-top">${monogramHTML(mono, tone)}<span class="${st.cls}">${esc(st.text)}</span></div>
       <div class="node-title">${esc(n.title)}</div>
       <div class="node-sub">${esc(sub)}</div>
-    </div>`;
+    </button>`;
   }
 
   function renderNodeInspector() {
     const panel = el('node-inspector');
+    const resizer = el('inspector-resizer');
     if (!panel) return;
     const run = state.currentFlow;
-    if (!run || !Array.isArray(run.nodes) || !run.nodes.length) {
-      panel.innerHTML = `<div class="sb-head"><span>NODE INSPECTOR</span><span class="inspector-st">—</span></div><div class="row-sub">No flow run loaded.</div>`;
+    const n = (run && Array.isArray(run.nodes) && state.selectedNodeId)
+      ? run.nodes.find((x) => x.id === state.selectedNodeId)
+      : null;
+
+    if (!n) {
+      panel.hidden = true;
+      panel.innerHTML = '';
+      if (resizer) resizer.hidden = true;
       return;
     }
-    const n = run.nodes.find((x) => x.id === state.selectedNodeId) || run.nodes[0];
-    state.selectedNodeId = n.id;
+
+    panel.hidden = false;
+    if (resizer) resizer.hidden = false;
 
     const logLines = [];
     logLines.push(`kind: ${n.kind} · wave: ${n.wave_index || 1} · lock: ${n.lock_class || 'light'}`);
@@ -72,40 +84,43 @@
     let controls = '';
     const hasChat = n.kind === 'agent' && Boolean(n.worker_session_id);
     const chatBtn = hasChat
-      ? `<button type="button" class="btn primary" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}">💬 Back to Chat</button>`
+      ? `<button type="button" class="btn primary sm" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}">${ico('chat', 13)}<span>Open Chat</span></button>`
       : '';
 
     if (n.status === 'done') {
       controls = chatBtn ? `<div class="btn-row">${chatBtn}</div>` : '';
     } else if (n.status === 'running' && n.kind === 'exec') {
-      controls = `<div class="btn-row"><button type="button" class="btn soft-red" data-action="flow-node-op" data-op="cancel" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">■ Cancel</button></div>`;
+      controls = `<div class="btn-row"><button type="button" class="btn soft-red sm" data-action="flow-node-op" data-op="cancel" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('stop', 12)}<span>Cancel</span></button></div>`;
     } else if (n.status === 'running') {
-      controls = `<input type="text" class="search-in" id="node-steer-in" placeholder="Steer running node..." aria-label="Steer running node" />
+      controls = `<input type="text" class="modal-input" id="node-steer-in" placeholder="Steer running node…" aria-label="Steer running node" />
         <div class="btn-row">
-          <button type="button" class="btn soft-aqua" data-action="flow-node-op" data-op="steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">⚡ Steer</button>
+          <button type="button" class="btn soft-aqua sm" data-action="flow-node-op" data-op="steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('zap', 13)}<span>Steer</span></button>
           ${chatBtn}
         </div>`;
     } else if (isFlowNodeFailed(n)) {
       const ackBtn = n.resolution_state === 'unresolved'
-        ? `<button type="button" class="btn soft-ok" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">✓ Ack</button>`
+        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>Ack</span></button>`
         : '';
       controls = `<div class="btn-row">
-        <button type="button" class="btn soft-warn" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">↻ Retry</button>
+        <button type="button" class="btn soft-warn sm" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('retry', 13)}<span>Retry</span></button>
         ${ackBtn}
-        <button type="button" class="btn ghost" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip</button>
+        <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip</button>
       </div>${chatBtn ? `<div class="btn-row">${chatBtn}</div>` : ''}`;
     } else if (n.status === 'skipped' || n.status === 'canceled') {
       const ackBtn = n.status === 'skipped' && n.resolution_state === 'unresolved'
-        ? `<button type="button" class="btn soft-ok" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">✓ Ack</button>`
+        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>Ack</span></button>`
         : '';
       controls = (ackBtn || chatBtn) ? `<div class="btn-row">${ackBtn}${chatBtn}</div>` : '';
     } else {
       controls = `<div class="btn-row">
-        <button type="button" class="btn ghost" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip / Cancel</button>
+        <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip / Cancel</button>
       </div>`;
     }
 
-    panel.innerHTML = `<div class="sb-head"><span>NODE INSPECTOR</span><span class="inspector-st">${esc(String(n.status || '').toUpperCase())}</span></div>
+    panel.innerHTML = `<div class="drawer-head">
+        <div class="drawer-head-left"><span>NODE INSPECTOR</span><span class="inspector-st">${esc(String(n.status || '').toUpperCase())}</span></div>
+        <button type="button" class="close-btn" data-action="close-inspector" aria-label="Close node inspector">${ico('close', 18)}</button>
+      </div>
       <div class="inspector-title">${esc(n.title)}</div>
       <pre class="inspector-log">${esc(logLines.join('\n'))}</pre>
       ${controls}`;
@@ -145,22 +160,21 @@
   }
 
   function renderFlowView() {
-    const runSel = el('flow-run-select');
+    const runLabel = el('flow-run-label');
     const meta = el('flow-run-meta');
     const doneRow = el('dag-done-row');
     const activeWaves = el('dag-active-waves');
 
-    if (runSel) {
-      const flows = state.activeFlows || [];
-      if (!flows.length) {
-        runSel.innerHTML = `<option value="">No flow runs</option>`;
+    const run = state.currentFlow;
+    if (runLabel) {
+      if (!run) {
+        runLabel.innerHTML = `<span>No flow runs</span>`;
       } else {
-        runSel.innerHTML = flows.map((f) => `<option value="${esc(f.id)}">${esc(f.title)} (${esc(f.status)})</option>`).join('');
-        if (state.currentFlowId) runSel.value = state.currentFlowId;
+        const dotCls = run.status === 'running' ? 'purple pulse' : (run.status === 'failed' ? 'red' : (run.status === 'done' || run.status === 'completed' ? 'green' : 'muted'));
+        runLabel.innerHTML = `<i class="sdot ${dotCls}"></i><span>${esc(run.title)}</span>`;
       }
     }
 
-    const run = state.currentFlow;
     if (!run || !Array.isArray(run.nodes)) {
       if (meta) meta.textContent = '';
       if (doneRow) doneRow.innerHTML = `<div class="sb-empty">No completed nodes.</div>`;
@@ -207,7 +221,7 @@
     const host = el('ops-host');
     if (!host) return;
     if (!state.opsData) {
-      host.innerHTML = `<div class="sb-empty">Loading ops status...</div>`;
+      host.innerHTML = `<div class="sb-empty">Loading ops status…</div>`;
       return;
     }
     const incidents = Array.isArray(state.opsData.incidents) ? state.opsData.incidents : [];
@@ -221,7 +235,7 @@
     const incHTML = incidents.length
       ? incidents.map((iv) => {
         const jumpBtn = iv.rolling_session_id
-          ? `<button type="button" class="btn" data-action="flow-open-session" data-sid="${esc(iv.rolling_session_id)}">Open</button>`
+          ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(iv.rolling_session_id)}">Open</button>`
           : '';
         return `<div class="list-row">
           <div class="row-main">
@@ -239,7 +253,7 @@
           <div class="row-title">${esc(f.subject)}</div>
           <div class="row-sub">${esc(f.project_id)} · ${esc(f.sha.slice(0, 8))} · ${esc(formatTime(f.timestamp))}</div>
         </div>
-        <button type="button" class="btn soft-warn" data-action="undo-fact" data-sha="${esc(f.sha)}" data-project-id="${esc(f.project_id)}">↺ Undo</button>
+        <button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(f.sha)}" data-project-id="${esc(f.project_id)}">${ico('rewind', 13)}<span>Undo</span></button>
       </div>`).join('')
       : `<div class="sb-empty">No reversible .ace/facts.md commits in the 7-day window.</div>`;
 
@@ -282,25 +296,23 @@
 
     host.innerHTML = `
       <div>
-        <div class="sb-head"><span>INCIDENTS &amp; SCHEDULED JOBS</span><span>${incidents.length} tracked</span></div>
-        ${incHTML}
+        <div class="sb-head"><span>INCIDENTS &amp; SCHEDULED JOBS</span><span class="tabular">${incidents.length} tracked</span></div>
+        <div class="ops-group">${incHTML}</div>
       </div>
       <div>
-        <div class="sb-head"><span>KNOWLEDGE HYGIENE · .ace/facts.md (7d Undo)</span><span>${facts.length} reversible</span></div>
-        ${factsHTML}
+        <div class="sb-head"><span>KNOWLEDGE HYGIENE · .ace/facts.md (7d Undo)</span><span class="tabular">${facts.length} reversible</span></div>
+        <div class="ops-group">${factsHTML}</div>
       </div>
       <div>
         <div class="sb-head"><span>ACTIVE ENGINES &amp; MODEL PROFILES (Layer A / B)</span></div>
-        ${engineRows || '<div class="sb-empty">No engines configured.</div>'}
-        ${profRows}
-        ${auditRows}
+        <div class="ops-group">${engineRows || '<div class="sb-empty">No engines configured.</div>'}${profRows}${auditRows}</div>
       </div>
       <div>
         <div class="sb-head"><span>KNOWLEDGE FLAGS</span></div>
-        <div class="list-row"><div class="row-main">
+        <div class="ops-group"><div class="list-row"><div class="row-main">
           <div class="row-title">Stale terms &amp; grandfathered skills</div>
           <div class="row-sub">stale: ${esc(staleTerms || 'none')} · grandfathered: ${esc(grandfathered || 'none')}</div>
-        </div></div>
+        </div></div></div>
       </div>`;
   }
 
@@ -315,6 +327,7 @@
       }
       payload.text = txt;
     }
+    if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     apiFetch(`/api/v1/flows/${encodeURIComponent(runID)}/nodes/${encodeURIComponent(nodeID)}/steer`, {
       method: 'POST',
       json: payload
@@ -325,6 +338,7 @@
   }
 
   function dispatchFlowNodeAck(runID, nodeID) {
+    if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     apiFetch(`/api/v1/flows/${encodeURIComponent(runID)}/nodes/${encodeURIComponent(nodeID)}/ack`, {
       method: 'POST',
       json: {}
@@ -376,7 +390,12 @@
       dispatchFlowNodeAck(target.dataset.runId, target.dataset.nodeId);
     },
     'inspect-node': (target) => {
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       state.selectedNodeId = target.dataset.nodeId;
+      renderFlowView();
+    },
+    'close-inspector': () => {
+      state.selectedNodeId = null;
       renderFlowView();
     },
     'undo-fact': (target) => {

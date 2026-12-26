@@ -1,4 +1,4 @@
-// Package web embeds the zero-build Everforest Dark Hard v7 single-page application
+// Package web embeds the zero-build Everforest Dark Hard v8 single-page application
 // served by ace-lab daemon and serve --fixture.
 package web
 
@@ -12,7 +12,9 @@ import (
 // embedded zero-build SPA modules sharing window.AceLab.
 var ScriptLoadOrder = []string{
 	"js/core.js",
+	"js/icons.js",
 	"js/markdown.js",
+	"js/menus.js",
 	"js/file_viewer.js",
 	"js/stream_sync.js",
 	"js/sidebar_sessions.js",

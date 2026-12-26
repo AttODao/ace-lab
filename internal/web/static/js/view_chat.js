@@ -3,18 +3,22 @@
 (() => {
   const AceLab = (window.AceLab = window.AceLab || {});
   const {
-    state, el, esc, monogramHTML, normalizeSHA256, shortHash, showToast, apiFetch,
+    state, el, esc, monogramHTML, normalizeSHA256, shortHash, nextClientID, showToast, apiFetch,
     activeSessionObj, isSessionBusy, activeMode, activeUnattended, activeModelID,
     activeEngineID, activeHeaderProject, engineSupportsSteer, availableModelChoices,
-    isPhoneViewport, formatElapsed
+    isPhoneViewport, formatElapsed, formatDurationSec
   } = AceLab;
+
+  function ico(name, size, extra) {
+    return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
+  }
 
   function renderHeader() {
     const proj = activeHeaderProject();
     const hdrBtn = el('hdr-proj-btn');
     if (hdrBtn) {
-      const extra = proj.linkedCount > 0 ? `+${proj.linkedCount} ▾` : '▾';
-      hdrBtn.innerHTML = `${monogramHTML(proj.monogram, proj.accent_token)}<strong class="hdr-proj-name">${esc(proj.display_name)}</strong><span class="hdr-proj-meta" aria-hidden="true">${esc(extra)}</span>`;
+      const extra = proj.linkedCount > 0 ? `+${proj.linkedCount}` : '';
+      hdrBtn.innerHTML = `${monogramHTML(proj.monogram, proj.accent_token)}<strong class="hdr-proj-name">${esc(proj.display_name)}</strong><span class="hdr-proj-meta" aria-hidden="true">${esc(extra)}${ico('chevron-down', 13)}</span>`;
     }
     const hdrTitle = el('hdr-title');
     if (hdrTitle) {
@@ -62,13 +66,20 @@
       const show = activeUnattended() || decisions.length > 0;
       unattCard.hidden = !show;
       if (show) {
-        const rowsHTML = decisions.length
-          ? decisions.slice(-5).map((d) => `<div>• <strong>${esc(d.topic || 'Decision')}:</strong> ${esc(d.decision || '')}${d.rationale ? ` (${esc(d.rationale)})` : ''}</div>`).join('')
-          : `<div>Reversible decisions will be logged here automatically.</div>`;
-        const rewindBtn = sess && state.checkpoints.length
-          ? `<button type="button" class="btn" data-action="open-rewind">↺ Rewind</button>`
-          : '';
-        unattCard.innerHTML = `<div class="unattended-head"><span class="unattended-title">🌙 UNATTENDED DECISIONS (${decisions.length})</span>${rewindBtn}</div>${rowsHTML}`;
+        const sumEl = el('unattended-summary-text');
+        const listEl = el('unattended-list');
+        if (sumEl) {
+          sumEl.innerHTML = `<span class="unattended-summary-inner">${ico('moon', 14)}<span>Unattended · ${decisions.length} autonomous decision${decisions.length === 1 ? '' : 's'} logged</span></span>`;
+        }
+        if (listEl) {
+          const rowsHTML = decisions.length
+            ? decisions.slice(-6).map((d, idx) => `<div><strong>${idx + 1}. ${esc(d.topic || 'Decision')}:</strong> ${esc(d.decision || '')}${d.rationale ? ` (${esc(d.rationale)})` : ''}</div>`).join('')
+            : `<div>Reversible autonomous decisions will be logged here automatically.</div>`;
+          const rewindBtn = sess && state.checkpoints.length
+            ? `<div class="btn-row"><button type="button" class="btn ghost sm" data-action="open-rewind" data-turn-seq="${state.checkpoints[0].turn_seq}">${ico('rewind', 13)}<span>Rewind checkpoint</span></button></div>`
+            : '';
+          listEl.innerHTML = `${rowsHTML}${rewindBtn}`;
+        }
       }
     }
   }
@@ -91,35 +102,260 @@
     card.classList.toggle('has-fail', Boolean(failedNode));
 
     const stepsHTML = nodes.map((n) => {
-      if (n.status === 'done') return `<span class="step-done">✓ ${esc(n.title)}</span>`;
+      if (n.status === 'done') return `<span class="step-done">${ico('check', 12)} ${esc(n.title)}</span>`;
       if (n.status === 'running') return `<span class="step-running">● ${esc(n.title)}</span>`;
-      if (AceLab.isFlowNodeFailed(n)) return `<span class="step-failed">✕ ${esc(n.title)}</span>`;
+      if (AceLab.isFlowNodeFailed(n)) return `<span class="step-failed">${ico('close-sm', 12)} ${esc(n.title)}</span>`;
       return `<span>○ ${esc(n.title)}</span>`;
     }).join(' → ');
 
     const failActions = failedNode
-      ? `<button type="button" class="btn soft-warn" data-action="flow-inline-retry" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">↻ Retry</button>
-         <button type="button" class="btn soft-ok" data-action="flow-inline-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">✓ Ack</button>`
+      ? `<button type="button" class="btn soft-warn sm" data-action="flow-inline-retry" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">${ico('retry', 13)}<span>Retry</span></button>
+         <button type="button" class="btn soft-ok sm" data-action="flow-inline-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(failedNode.id)}">${ico('check', 13)}<span>Ack</span></button>`
       : '';
     const cancelAction = run.status === 'running' || run.status === 'queued'
-      ? `<button type="button" class="btn soft-red" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">■ Cancel</button>`
+      ? `<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">${ico('stop', 12)}<span>Cancel</span></button>`
       : '';
 
     const failLabel = failedNode && failedNode.status === 'infra_error' ? 'INFRA ERROR' : 'FAILED';
     const titleText = failedNode
-      ? `⎇ FLOW WAVE ${run.current_wave}/${run.total_waves} · ${failLabel}`
-      : `⎇ FLOW WAVE ${run.current_wave}/${run.total_waves} · ${doneCount}/${nodes.length}`;
+      ? `FLOW WAVE ${run.current_wave}/${run.total_waves} · ${failLabel}`
+      : `FLOW WAVE ${run.current_wave}/${run.total_waves} · ${doneCount}/${nodes.length}`;
 
     card.innerHTML = `<div class="inline-flow-head">
-      <span class="inline-flow-title">${esc(titleText)}</span>
-      <div class="btn-row">${failActions}${cancelAction}<button type="button" class="btn" data-action="open-flow" data-run-id="${esc(run.id)}">Canvas ↗</button></div>
+      <span class="inline-flow-title">${ico('flow', 14)}<span>${esc(titleText)}</span></span>
+      <div class="btn-row">${failActions}${cancelAction}<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(run.id)}">${ico('external', 13)}<span>Canvas</span></button></div>
     </div><div class="flow-steps">${stepsHTML}</div>`;
+  }
+
+  function parseTurnTrace(payloadJSON) {
+    if (!payloadJSON || typeof payloadJSON !== 'string') return null;
+    try {
+      const parsed = JSON.parse(payloadJSON);
+      if (!parsed || typeof parsed !== 'object') return null;
+      const src = (parsed.trace && typeof parsed.trace === 'object') ? parsed.trace : parsed;
+      const thoughtText = String(src.thinking || src.reasoning || src.thought || '');
+      const thinkSec = typeof src.thinking_duration_sec === 'number'
+        ? src.thinking_duration_sec
+        : (typeof src.thinking_ms === 'number' ? src.thinking_ms / 1000 : 0);
+      const durSec = typeof src.duration_sec === 'number'
+        ? src.duration_sec
+        : (typeof src.duration_ms === 'number' ? src.duration_ms / 1000 : 0);
+      const rawTools = Array.isArray(src.tool_calls) ? src.tool_calls : (Array.isArray(src.tools) ? src.tools : []);
+      const tools = rawTools.map((t, i) => AceLab.normalizeToolCall(t, i)).filter(Boolean);
+      if (!thoughtText && tools.length === 0 && !durSec) return null;
+      return {
+        thinking: thoughtText ? { text: thoughtText, durationSec: thinkSec } : null,
+        tools,
+        durationSec: durSec
+      };
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function renderThinkingBlockHTML(th, key, isActive) {
+    if (!th || (!th.text && !isActive)) return '';
+    const expanded = isActive ? Boolean(th.expanded) : state.expandedThinking.has(key);
+    const lastLine = (th.text || '').trim().split('\n').filter(Boolean).pop() || 'Analyzing workspace…';
+    const durStr = formatDurationSec(th.durationSec || 0);
+    const label = isActive
+      ? `Thinking… <span class="tabular">${esc(durStr)}</span>`
+      : `Thought for <span class="tabular">${esc(durStr)}</span>`;
+    const preview = (isActive && !expanded) ? `<span class="thinking-preview">${esc(lastLine)}</span>` : '';
+    const body = expanded
+      ? `<div class="thinking-body">${AceLab.renderMarkdown(th.text || 'Starting reasoning trace…', { isStreaming: isActive })}</div>`
+      : '';
+    return `<div class="thinking-block">
+      <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" aria-expanded="${expanded ? 'true' : 'false'}">
+        <span class="thinking-ico">${ico('sparkles', 14)}</span>
+        <span>${label}</span>
+        ${preview}
+        ${ico(expanded ? 'chevron-down' : 'chevron-right', 13)}
+      </button>${body}
+    </div>`;
+  }
+
+  function renderToolTimelineHTML(tools, turnKey) {
+    if (!Array.isArray(tools) || tools.length === 0) return '';
+    const segments = [];
+    let i = 0;
+    const isReadLike = (t) => (t.kind === 'read' || t.kind === 'search') && t.status !== 'failed';
+    while (i < tools.length) {
+      if (isReadLike(tools[i])) {
+        const grp = [tools[i]];
+        let j = i + 1;
+        while (j < tools.length && isReadLike(tools[j])) {
+          grp.push(tools[j]);
+          j++;
+        }
+        if (grp.length >= 2) {
+          segments.push({ type: 'group', id: `${turnKey}-grp-${i}`, items: grp });
+          i = j;
+          continue;
+        }
+      }
+      segments.push({ type: 'single', item: tools[i] });
+      i++;
+    }
+
+    return `<div class="tool-timeline">${segments.map((seg) => {
+      if (seg.type === 'group') {
+        const open = state.expandedGroups.has(seg.id);
+        const running = seg.items.some((x) => x.status === 'in_progress');
+        const reads = seg.items.filter((x) => x.kind === 'read').length;
+        const searches = seg.items.filter((x) => x.kind === 'search').length;
+        const labelParts = [];
+        if (reads) labelParts.push(`${reads} file${reads === 1 ? '' : 's'}`);
+        if (searches) labelParts.push(`${searches} search${searches === 1 ? '' : 'es'}`);
+        const previewItems = seg.items.slice(0, 2).map((x) => {
+          const base = String(x.target || x.name || '').split('/').pop();
+          return base || x.name;
+        });
+        const preview = previewItems.join(', ') + (seg.items.length > 2 ? `, +${seg.items.length - 2}` : '');
+        const stHTML = running
+          ? `<span class="tool-st-run">${ico('spinner', 13, 'ico-spin')}<span>running</span></span>`
+          : `<span class="tool-st-ok tabular">${ico('check', 13)}<span>done</span></span>`;
+        const drawer = open ? `<div class="tool-drawer"><div class="tool-sub-list">${seg.items.map((x) => `
+          <div class="tool-sub-item">
+            <span class="tool-head-left"><span class="tool-kind-ico read">${ico(x.kind === 'search' ? 'file-search' : 'file-text', 13)}</span><span>${esc(x.name)}</span><span class="tool-target">${esc(x.target)}</span></span>
+            <span class="tool-st-ok tabular">${x.status === 'in_progress' ? ico('spinner', 12, 'ico-spin') : ico('check', 12)} ${esc(x.duration || '')}</span>
+          </div>`).join('')}</div></div>` : '';
+        return `<div class="tool-row">
+          <button type="button" class="tool-head" data-action="toggle-tool-group" data-gid="${esc(seg.id)}" aria-expanded="${open ? 'true' : 'false'}">
+            <span class="tool-head-left">
+              <span class="tool-kind-ico read">${ico('file-search', 14)}</span>
+              <span class="tool-label">Explored ${esc(labelParts.join(' & '))}</span>
+              <span class="tool-target">(${esc(preview)})</span>
+            </span>
+            <span class="tool-head-right">${stHTML}${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
+          </button>${drawer}
+        </div>`;
+      }
+
+      const t = seg.item;
+      const toolKey = `${turnKey}-${t.id}`;
+      const open = state.expandedTools.has(toolKey) || t.status === 'failed';
+      const icoName = t.kind === 'edit' ? 'edit' : (t.kind === 'exec' ? 'terminal' : (t.kind === 'search' ? 'file-search' : (t.kind === 'mcp' ? 'sparkles' : 'file-text')));
+      const cls = t.kind === 'edit' ? 'edit' : (t.kind === 'exec' ? 'exec' : (t.kind === 'mcp' ? 'mcp' : 'read'));
+      const diffStat = (t.added || t.removed)
+        ? `<span class="tool-diff-stat tabular"><span class="diff-add">+${t.added || 0}</span><span class="diff-del">-${t.removed || 0}</span></span>`
+        : '';
+      const stHTML = t.status === 'in_progress'
+        ? `<span class="tool-st-run">${ico('spinner', 13, 'ico-spin')}<span>running</span></span>`
+        : (t.status === 'failed'
+          ? `<span class="tool-st-err">${ico('close-sm', 13)}<span>failed</span></span>`
+          : `<span class="tool-st-ok tabular">${ico('check', 13)}<span>${esc(t.duration || 'done')}</span></span>`);
+
+      let drawer = '';
+      if (open) {
+        const inner = [];
+        if (t.diff) inner.push(`<div><div class="tool-io-label">Unified Diff</div><div class="tool-io-pre">${AceLab.renderCodeLines('diff', t.diff)}</div></div>`);
+        if (t.input) inner.push(`<div><div class="tool-io-label">Command / Input</div><div class="tool-io-pre">${esc(t.input)}</div></div>`);
+        if (t.output) inner.push(`<div><div class="tool-io-label">Output</div><div class="tool-io-pre">${esc(t.output)}</div></div>`);
+        drawer = `<div class="tool-drawer">${inner.join('') || '<div>No payload captured.</div>'}</div>`;
+      }
+
+      return `<div class="tool-row">
+        <button type="button" class="tool-head" data-action="toggle-tool" data-tid="${esc(toolKey)}" aria-expanded="${open ? 'true' : 'false'}">
+          <span class="tool-head-left">
+            <span class="tool-kind-ico ${cls}">${ico(icoName, 14)}</span>
+            <span class="tool-label">${esc(t.name)}</span>
+            <span class="tool-target">${esc(t.target)}</span>
+            ${diffStat}
+          </span>
+          <span class="tool-head-right">${stHTML}${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
+        </button>${drawer}
+      </div>`;
+    }).join('')}</div>`;
+  }
+
+  function renderOptimisticMessageHTML(opt) {
+    const cls = `turn-user${opt.status === 'sending' ? ' is-sending' : ''}${opt.status === 'failed' ? ' is-failed' : ''}`;
+    let statusRow = '';
+    if (opt.status === 'sending') {
+      statusRow = `<div class="turn-status-row">${ico('spinner', 12, 'ico-spin')}<span>Sending…</span></div>`;
+    } else if (opt.status === 'failed') {
+      statusRow = `<div class="turn-status-row err"><span>Failed: ${esc(opt.error || 'Request error')}</span>
+        <button type="button" class="btn soft-aqua sm" data-action="retry-opt" data-client-id="${esc(opt.clientId)}">${ico('retry', 12)}<span>Retry</span></button>
+        <button type="button" class="close-btn sm" data-action="dismiss-opt" data-client-id="${esc(opt.clientId)}" aria-label="Dismiss failed message">${ico('close-sm', 14)}</button>
+      </div>`;
+    }
+    const prefix = opt.delivery === 'steer' ? '[Steer] ' : (opt.delivery === 'queue' ? '[Queued] ' : '');
+    return `<div class="turn-user-wrap">
+      <div class="${cls}" data-ctx="turn" data-ev-seq="${esc(opt.clientId)}" data-turn-seq="0">${esc(prefix + opt.text)}</div>
+      ${statusRow}
+    </div>`;
+  }
+
+  function patchLiveTurnNode() {
+    const node = el('live-turn-node');
+    if (!node) return;
+    const sid = state.currentSessionId;
+    const live = sid ? state.liveTurns[sid] : null;
+    if (!live || state.draft) {
+      node.hidden = true;
+      node.innerHTML = '';
+      updateJumpLiveButton();
+      return;
+    }
+
+    const sess = state.currentSession || {};
+    const meta = `${sess.role_id || 'agent'} · ${sess.model_id || activeModelID()}`;
+    const isThinking = live.phase === 'thinking';
+    const isStreaming = live.phase === 'streaming';
+    const isStarting = live.phase === 'starting' && !live.thinking.text && !live.tools.length && !live.text;
+    const elapsedSec = Math.max(0.1, (Date.now() - (live.startedAtMs || Date.now())) / 1000);
+    const startingHTML = isStarting
+      ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>Starting turn…</span></div>`
+      : '';
+    const mdBlock = (live.text || isStreaming)
+      ? `<div class="prose md-body">${AceLab.renderMarkdown(live.text || '', { isStreaming })}</div>`
+      : '';
+
+    node.hidden = false;
+    node.innerHTML = `<div class="turn-ai is-live">
+      <div class="meta-line">
+        <span class="meta-left"><i class="sdot purple pulse"></i><span>${esc(meta)}</span></span>
+        <span class="meta-right tabular"><span>turn ${live.turnSeq || (sess.turn_count || 1)} · ${esc(formatDurationSec(elapsedSec))}</span></span>
+      </div>
+      ${startingHTML}
+      ${renderThinkingBlockHTML(live.thinking, live.id, isThinking)}
+      ${renderToolTimelineHTML(live.tools, live.id)}
+      ${mdBlock}
+    </div>`;
+
+    if (state.pinnedToBottom) {
+      const sc = el('chat-scroll');
+      if (sc) sc.scrollTop = sc.scrollHeight;
+    }
+    updateJumpLiveButton();
+  }
+
+  function updateJumpLiveButton() {
+    const btn = el('jump-live-btn');
+    if (!btn) return;
+    const sid = state.currentSessionId;
+    const hasLive = Boolean(sid && state.liveTurns[sid]) || isSessionBusy(activeSessionObj());
+    btn.hidden = state.pinnedToBottom || !hasLive;
+  }
+
+  function updateScrollPinState() {
+    const sc = el('chat-scroll');
+    if (!sc) return;
+    const clientH = sc.clientHeight || 0;
+    const nearBottom = clientH === 0 || (sc.scrollHeight - sc.scrollTop - clientH < 48);
+    state.pinnedToBottom = nearBottom;
+    updateJumpLiveButton();
   }
 
   function renderTimeline() {
     const host = el('timeline-host');
     if (!host) return;
-    if (state.draft) {
+    const activeOpt = (state.optimisticMessages || []).filter((m) =>
+      state.draft ? m.sessionId === '__draft__' : m.sessionId === state.currentSessionId
+    );
+
+    if (state.draft && activeOpt.length === 0) {
       const proj = activeHeaderProject();
       const note = proj.primary_project_id
         ? `Draft scoped to ${proj.display_name}. Sending the first message creates the session and allocates its workspace.`
@@ -128,13 +364,15 @@
         <div class="draft-empty-title">${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)} (Lazy draft)</span></div>
         <div class="draft-empty-sub">${esc(note)}</div>
       </div>`;
+      patchLiveTurnNode();
       return;
     }
-    if (!state.currentSession) {
+    if (!state.currentSession && activeOpt.length === 0) {
       host.innerHTML = `<div class="draft-empty">
         <div class="draft-empty-title">No session selected</div>
         <div class="draft-empty-sub">Pick a session from the sidebar or click + New to start a General or project-scoped chat.</div>
       </div>`;
+      patchLiveTurnNode();
       return;
     }
 
@@ -145,14 +383,28 @@
       }
       if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
         const prefix = ev.kind === 'user_steer' ? '[Steer] ' : '';
-        parts.push(`<div class="turn-user">${esc(prefix + ev.summary_text)}</div>`);
+        parts.push(`<div class="turn-user-wrap"><div class="turn-user" data-ctx="turn" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}">${esc(prefix + ev.summary_text)}</div></div>`);
       } else if (ev.kind === 'assistant_message') {
-        const meta = `${state.currentSession.role_id || 'agent'} · ${state.currentSession.model_id || ''}`;
+        const sess = state.currentSession || {};
+        const meta = `${sess.role_id || 'agent'} · ${sess.model_id || ''}`;
+        const trace = parseTurnTrace(ev.payload_json);
+        const durStr = trace && trace.durationSec > 0 ? ` · ${formatDurationSec(trace.durationSec)}` : '';
+        const thinkHTML = trace && trace.thinking ? renderThinkingBlockHTML(trace.thinking, `ev-${ev.seq}`, false) : '';
+        const toolsHTML = trace && trace.tools.length ? renderToolTimelineHTML(trace.tools, `ev-${ev.seq}`) : '';
         const rendered = typeof AceLab.renderMarkdown === 'function'
           ? AceLab.renderMarkdown(ev.summary_text)
           : esc(ev.summary_text);
-        parts.push(`<div class="turn-ai">
-          <div class="meta-line"><span><i class="sdot aqua"></i> ${esc(meta)}</span><span>turn ${ev.turn_seq || 0}</span></div>
+        const hoverActions = `<span class="turn-hover-actions">
+          <button type="button" class="icon-btn" data-action="copy-turn-md" data-ev-seq="${ev.seq}" title="Copy Markdown" aria-label="Copy Markdown">${ico('copy', 14)}</button>
+          <button type="button" class="icon-btn" data-action="open-turn-menu" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}" title="More turn actions" aria-label="More turn actions">${ico('more', 15)}</button>
+        </span>`;
+        parts.push(`<div class="turn-ai" data-ctx="turn" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}">
+          <div class="meta-line">
+            <span class="meta-left"><i class="sdot aqua"></i><span>${esc(meta)}</span></span>
+            <span class="meta-right tabular"><span>turn ${ev.turn_seq || 0}${esc(durStr)}</span>${hoverActions}</span>
+          </div>
+          ${thinkHTML}
+          ${toolsHTML}
           <div class="prose md-body">${rendered}</div>
         </div>`);
       } else if (ev.kind === 'error') {
@@ -161,7 +413,7 @@
         const ok = String(ev.summary_text || '').toLowerCase().includes('passed');
         parts.push(`<div class="${ok ? 'event-probe-ok' : 'event-error'}">${esc(ev.summary_text)}</div>`);
       } else if (ev.kind === 'handoff_reply') {
-        parts.push(`<div class="turn-user">${esc(ev.summary_text)}</div>`);
+        parts.push(`<div class="turn-user-wrap"><div class="turn-user">${esc(ev.summary_text)}</div></div>`);
       } else {
         parts.push(`<div class="event-delta">${esc(ev.summary_text)}</div>`);
       }
@@ -169,11 +421,16 @@
 
     if (state.promptQueue && state.promptQueue.length > 0) {
       for (const pq of state.promptQueue) {
-        parts.push(`<div class="turn-user">[Queued] ${esc(pq.content)}</div>`);
+        parts.push(`<div class="turn-user-wrap"><div class="turn-user">[Queued] ${esc(pq.content)}</div></div>`);
       }
     }
 
+    for (const opt of activeOpt) {
+      parts.push(renderOptimisticMessageHTML(opt));
+    }
+
     host.innerHTML = parts.join('');
+    patchLiveTurnNode();
   }
 
   function stopWaitingTimer() {
@@ -198,7 +455,7 @@
     }
     const draw = () => {
       const elapsed = formatElapsed(Date.now() - state.waitingSinceMs);
-      banner.innerHTML = `<i class="sdot orange"></i><span><strong>exec</strong> running (${elapsed} elapsed · 0 ACP held)</span>`;
+      banner.innerHTML = `<i class="sdot orange pulse"></i><span><strong>exec</strong> running (${elapsed} elapsed · 0 ACP held)</span>`;
     };
     banner.hidden = false;
     draw();
@@ -217,7 +474,7 @@
     }
     strip.hidden = false;
     strip.innerHTML = state.attachments.map((att, idx) =>
-      `<span class="att-chip"><span>${esc(att.label || shortHash(att.sha256))}</span><button type="button" class="att-chip-rm" data-action="rm-att" data-idx="${idx}" aria-label="Remove attachment">×</button></span>`
+      `<span class="att-chip"><span>${esc(att.label || shortHash(att.sha256))}</span><button type="button" class="close-btn sm" data-action="rm-att" data-idx="${idx}" aria-label="Remove attachment">${ico('close-sm', 14)}</button></span>`
     ).join('');
   }
 
@@ -230,6 +487,7 @@
     const pmChip = el('phone-meta-chip');
     const unattPill = el('unatt-pill');
     const modelBtn = el('model-btn');
+    const modeToggle = el('mode-toggle');
     const askBtn = el('mode-ask');
     const actBtn = el('mode-act');
 
@@ -245,52 +503,58 @@
 
     if (askBtn) askBtn.className = 'mode-btn' + (mode === 'ask_plan' ? ' active-ask' : '');
     if (actBtn) actBtn.className = 'mode-btn' + (mode === 'act' ? ' active-act' : '');
-    if (modelBtn) modelBtn.textContent = `${modelLabel} ▾`;
-    if (unattPill) unattPill.hidden = !unatt;
+    if (modeToggle && typeof modeToggle.setAttribute === 'function') {
+      modeToggle.setAttribute('aria-checked', mode === 'act' ? 'true' : 'false');
+      modeToggle.setAttribute('aria-label', `Execution mode: ${mode === 'ask_plan' ? 'Ask' : 'Act'} (click anywhere to switch)`);
+    }
+    if (modelBtn) {
+      modelBtn.innerHTML = `<span>${esc(modelLabel)}</span>${ico('chevron-down', 12)}`;
+    }
+    if (unattPill) {
+      unattPill.hidden = !unatt;
+      unattPill.innerHTML = `${ico('moon', 13)}<span>Auto</span><span class="close-btn sm" aria-hidden="true">${ico('close-sm', 14)}</span>`;
+    }
 
     if (strip && pmChip) {
       strip.classList.toggle('show', isNonDefault);
       const dotTone = mode === 'ask_plan' ? 'blue' : (unatt ? 'purple' : 'aqua');
       const modeText = mode === 'ask_plan' ? 'Ask' : 'Act';
-      const unattText = unatt ? ' · 🌙 Auto' : '';
-      pmChip.innerHTML = `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel + ' ▾')}</span>`;
+      const unattText = unatt ? ' · Auto' : '';
+      pmChip.innerHTML = `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel)}</span>${ico('chevron-down', 12)}`;
     }
 
     if (!deskBtns || !phoneBtns) return;
 
     if (!running) {
-      deskBtns.innerHTML = `<button type="button" class="btn primary" data-action="send-msg" data-delivery="send">Send</button>`;
-      phoneBtns.innerHTML = `<button type="button" class="phone-icon-btn primary" data-action="send-msg" data-delivery="send" aria-label="Send">↑</button>`;
+      deskBtns.innerHTML = `<button type="button" class="btn primary sm" data-action="send-msg" data-delivery="send">${ico('send', 14)}<span>Send</span></button>`;
+      phoneBtns.innerHTML = `<button type="button" class="phone-icon-btn primary" data-action="send-msg" data-delivery="send" aria-label="Send">${ico('send', 16)}</button>`;
       return;
     }
 
-    const stopLabel = `■ Stop ${proj.monogram}`;
+    const stopLabel = `Stop ${proj.monogram}`;
     if (!hasText) {
-      deskBtns.innerHTML = `<button type="button" class="btn soft-red" data-action="stop-session">${esc(stopLabel)}</button>`;
-      phoneBtns.innerHTML = `<button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">■</button>`;
+      deskBtns.innerHTML = `<button type="button" class="btn soft-red sm" data-action="stop-session">${ico('stop', 12)}<span>${esc(stopLabel)}</span></button>`;
+      phoneBtns.innerHTML = `<button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">${ico('stop', 14)}</button>`;
       return;
     }
 
     if (canSteer) {
       deskBtns.innerHTML = `
         <div class="split-wrap">
-          <button type="button" class="btn soft-aqua" data-action="send-msg" data-delivery="steer">⚡ Steer</button>
-          <button type="button" class="btn soft-aqua" data-action="toggle-split" aria-label="More send options">▾</button>
-          <div class="split-pop" id="split-pop">
-            <button type="button" class="btn ghost" data-action="send-msg" data-delivery="queue">+ Queue (Next)</button>
-          </div>
+          <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="steer">${ico('zap', 13)}<span>Steer</span></button>
+          <button type="button" class="btn soft-aqua sm" id="split-more-btn" data-action="open-split-menu" aria-label="More send options" aria-haspopup="menu" aria-expanded="false">${ico('chevron-down', 13)}</button>
         </div>
-        <button type="button" class="btn soft-red" data-action="stop-session">${esc(stopLabel)}</button>`;
+        <button type="button" class="btn soft-red sm" data-action="stop-session">${ico('stop', 12)}<span>${esc(stopLabel)}</span></button>`;
       phoneBtns.innerHTML = `
-        <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="steer" aria-label="Steer">⚡</button>
-        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">■</button>`;
+        <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="steer" aria-label="Steer">${ico('zap', 15)}</button>
+        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">${ico('stop', 14)}</button>`;
     } else {
       deskBtns.innerHTML = `
-        <button type="button" class="btn soft-aqua" data-action="send-msg" data-delivery="queue">+ Queue (Next)</button>
-        <button type="button" class="btn soft-red" data-action="stop-session">${esc(stopLabel)}</button>`;
+        <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="queue">${ico('plus', 13)}<span>Queue next</span></button>
+        <button type="button" class="btn soft-red sm" data-action="stop-session">${ico('stop', 12)}<span>${esc(stopLabel)}</span></button>`;
       phoneBtns.innerHTML = `
-        <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="queue" aria-label="Queue Next">+</button>
-        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">■</button>`;
+        <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="queue" aria-label="Queue Next">${ico('plus', 15)}</button>
+        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session" aria-label="Stop ${esc(proj.monogram)}">${ico('stop', 14)}</button>`;
     }
   }
 
@@ -306,16 +570,61 @@
     renderComposerActions();
   }
 
-  async function sendComposerMessage(delivery) {
+  async function sendComposerMessage(delivery, explicitText, explicitAttachments) {
     const inp = el('chat-in');
-    if (!inp) return;
-    const text = inp.value.trim();
+    const text = explicitText !== undefined ? String(explicitText).trim() : (inp ? inp.value.trim() : '');
     if (!text) return;
 
-    const attHashes = state.attachments.map((a) => a.sha256).filter(Boolean);
-    inp.value = '';
-    resizeTextarea();
+    const effDelivery = delivery || 'send';
+    const attObjs = Array.isArray(explicitAttachments) ? explicitAttachments.slice() : state.attachments.slice();
+    const attHashes = attObjs.map((a) => a.sha256).filter(Boolean);
+
+    // Clear composer at T+0ms before any network round-trip.
+    if (explicitText === undefined && inp) {
+      inp.value = '';
+      resizeTextarea();
+    }
+
+    // Remove any previous failed optimistic entry with identical text to avoid duplicates on retry.
+    const curSidKey = state.draft ? '__draft__' : (state.currentSessionId || '__draft__');
+    state.optimisticMessages = (state.optimisticMessages || []).filter((m) =>
+      !(m.status === 'failed' && m.sessionId === curSidKey && m.text === text)
+    );
+
+    const clientId = nextClientID();
+    const optEntry = {
+      clientId,
+      sessionId: curSidKey,
+      text,
+      delivery: effDelivery,
+      attachments: attObjs,
+      status: 'sending',
+      error: '',
+      createdAtMs: Date.now()
+    };
+    state.optimisticMessages.push(optEntry);
+    state.pinnedToBottom = true;
+
+    if (effDelivery === 'send' && !state.draft && state.currentSessionId && !state.liveTurns[state.currentSessionId]) {
+      const nextTurnSeq = ((state.currentSession && state.currentSession.turn_count) || 0) + 1;
+      state.liveTurns[state.currentSessionId] = {
+        id: `live-${state.currentSessionId}-${nextTurnSeq}`,
+        sessionID: state.currentSessionId,
+        turnSeq: nextTurnSeq,
+        phase: 'starting',
+        startedAtMs: Date.now(),
+        lastUpdateSeq: 0,
+        thinking: { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false },
+        tools: [],
+        text: '',
+        usage: null
+      };
+    }
+
+    renderTimeline();
     renderComposerActions();
+    const sc = el('chat-scroll');
+    if (sc) sc.scrollTop = sc.scrollHeight;
 
     try {
       if (state.draft) {
@@ -330,10 +639,13 @@
         };
         if (attHashes.length === 0) {
           basePayload.initial_message = text;
+          basePayload.client_id = clientId;
           const created = await apiFetch('/api/v1/sessions', { method: 'POST', json: basePayload });
           state.draft = null;
           state.currentSessionId = created.id;
           state.currentSession = created;
+          optEntry.sessionId = created.id;
+          optEntry.status = 'sent';
           await AceLab.loadBootstrap(true);
           await AceLab.selectSession(created.id);
         } else {
@@ -341,6 +653,7 @@
           state.draft = null;
           state.currentSessionId = created.id;
           state.currentSession = created;
+          optEntry.sessionId = created.id;
           await apiFetch(`/api/v1/sessions/${encodeURIComponent(created.id)}/messages`, {
             method: 'POST',
             json: {
@@ -348,10 +661,13 @@
               delivery: 'send',
               mode: state.draftMode,
               unattended_mode: state.draftUnattended,
-              attachment_hashes: attHashes
+              attachment_hashes: attHashes,
+              client_id: clientId
             }
           });
+          optEntry.status = 'sent';
           state.attachments = [];
+          renderAttachmentStrip();
           await AceLab.loadBootstrap(true);
           await AceLab.selectSession(created.id);
         }
@@ -359,26 +675,48 @@
       }
 
       if (!state.currentSessionId) return;
-      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/messages`, {
+      const targetSid = state.currentSessionId;
+      const res = await apiFetch(`/api/v1/sessions/${encodeURIComponent(targetSid)}/messages`, {
         method: 'POST',
         json: {
           content: text,
-          delivery: delivery || 'send',
-          attachment_hashes: attHashes
+          delivery: effDelivery,
+          attachment_hashes: attHashes,
+          client_id: clientId
         }
       });
+
       state.attachments = [];
       renderAttachmentStrip();
+
       if (res && res.downgraded_from === 'steer') {
         showToast('Engine queued prompt for next turn');
       } else if (res && res.delivery === 'queue') {
         showToast('Prompt queued for next turn');
       }
-      await AceLab.loadBootstrap(true);
-      await AceLab.selectSession(state.currentSessionId);
+
+      if (res && (res.delivery === 'queue' || (res.event_seq && state.events.some((e) => e.seq === res.event_seq)))) {
+        state.optimisticMessages = state.optimisticMessages.filter((m) => m.clientId !== clientId);
+      } else {
+        optEntry.status = 'sent';
+      }
+      renderTimeline();
+      renderComposerActions();
+      AceLab.loadBootstrap(true).catch(() => {});
     } catch (err) {
-      inp.value = text;
-      resizeTextarea();
+      optEntry.status = 'failed';
+      optEntry.error = err.message || 'Send failed';
+      const sid = state.currentSessionId;
+      const live = sid ? state.liveTurns[sid] : null;
+      if (live && live.phase === 'starting' && !live.thinking.text && !live.tools.length && !live.text) {
+        delete state.liveTurns[sid];
+      }
+      // Restore composer ONLY if currently empty so new typing is never clobbered.
+      if (inp && inp.value.trim() === '') {
+        inp.value = text;
+        resizeTextarea();
+      }
+      renderTimeline();
       renderComposerActions();
       showToast(err.message, true);
     }
@@ -413,6 +751,7 @@
     if (state.draft) {
       state.draftMode = nextMode;
       renderComposerActions();
+      showToast(nextMode === 'ask_plan' ? 'Ask mode (read-only · KV preserved)' : 'Act mode (KV preserved)');
       return;
     }
     if (!state.currentSessionId) return;
@@ -429,12 +768,18 @@
     }
   }
 
+  function toggleMode() {
+    const next = activeMode() === 'act' ? 'ask_plan' : 'act';
+    return setMode(next);
+  }
+
   async function toggleUnattended() {
     const next = !activeUnattended();
     if (state.draft) {
       state.draftUnattended = next;
       renderLockAndUnattended();
       renderComposerActions();
+      showToast(next ? 'Unattended Auto ON' : 'Unattended Auto OFF');
       return;
     }
     if (!state.currentSessionId) return;
@@ -446,7 +791,7 @@
       state.currentSession = updated;
       renderLockAndUnattended();
       renderComposerActions();
-      showToast(next ? 'Unattended mode ON' : 'Unattended mode OFF');
+      showToast(next ? 'Unattended Auto ON' : 'Unattended Auto OFF');
     } catch (err) {
       showToast(err.message, true);
     }
@@ -464,7 +809,9 @@
     const open = isPhoneViewport() && window.visualViewport.height < window.innerHeight * 0.75;
     document.body.classList.toggle('osk-open', open);
     if (open && document.activeElement && document.activeElement.tagName === 'TEXTAREA') {
-      document.activeElement.scrollIntoView({ block: 'nearest' });
+      if (typeof document.activeElement.scrollIntoView === 'function') {
+        document.activeElement.scrollIntoView({ block: 'nearest' });
+      }
     }
   }
 
@@ -472,26 +819,76 @@
 
   AceLab.registerActions({
     'send-msg': (target) => {
-      const pop = el('split-pop');
-      if (pop) pop.classList.remove('open');
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       sendComposerMessage(target.dataset.delivery || 'send');
     },
-    'toggle-split': () => {
-      const pop = el('split-pop');
-      if (pop) pop.classList.toggle('open');
+    'retry-opt': (target) => {
+      const cid = target.dataset.clientId;
+      const idx = (state.optimisticMessages || []).findIndex((m) => m.clientId === cid);
+      if (idx < 0) return;
+      const item = state.optimisticMessages[idx];
+      state.optimisticMessages.splice(idx, 1);
+      const inp = el('chat-in');
+      if (inp && inp.value.trim() === item.text) {
+        inp.value = '';
+        resizeTextarea();
+      }
+      sendComposerMessage(item.delivery || 'send', item.text, item.attachments);
+    },
+    'dismiss-opt': (target) => {
+      const cid = target.dataset.clientId;
+      state.optimisticMessages = (state.optimisticMessages || []).filter((m) => m.clientId !== cid);
+      renderTimeline();
+    },
+    'toggle-thinking': (target) => {
+      const key = target.dataset.thinkKey;
+      if (!key) return;
+      const sid = state.currentSessionId;
+      const live = sid ? state.liveTurns[sid] : null;
+      if (live && live.id === key && live.thinking) {
+        live.thinking.expanded = !live.thinking.expanded;
+        live.thinking.userPinned = live.thinking.expanded;
+        patchLiveTurnNode();
+        return;
+      }
+      if (state.expandedThinking.has(key)) state.expandedThinking.delete(key);
+      else state.expandedThinking.add(key);
+      renderTimeline();
+    },
+    'toggle-tool': (target) => {
+      const tid = target.dataset.tid;
+      if (!tid) return;
+      if (state.expandedTools.has(tid)) state.expandedTools.delete(tid);
+      else state.expandedTools.add(tid);
+      renderTimeline();
+    },
+    'toggle-tool-group': (target) => {
+      const gid = target.dataset.gid;
+      if (!gid) return;
+      if (state.expandedGroups.has(gid)) state.expandedGroups.delete(gid);
+      else state.expandedGroups.add(gid);
+      renderTimeline();
+    },
+    'toggle-mode': () => {
+      toggleMode().then(() => {
+        if (state.popover && state.popover.kind === 'phone-compose') {
+          AceLab.openPhoneComposePopover(state.popover.anchorEl);
+        }
+      });
     },
     'set-mode': (target) => {
       setMode(target.dataset.mode || 'act').then(() => {
-        if (state.modalKind === 'compose-menu') AceLab.closeModal();
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
       });
     },
     'toggle-unattended': () => {
       toggleUnattended().then(() => {
-        if (state.modalKind === 'session-menu' || state.modalKind === 'compose-menu') AceLab.closeModal();
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
       });
     },
-    'open-models': () => {
-      AceLab.openModal('models').catch((err) => showToast(err.message, true));
+    'open-models': (target) => {
+      const anchor = (target && typeof target.getBoundingClientRect === 'function') ? target : el('model-btn');
+      AceLab.openModelDropdown(anchor).catch((err) => showToast(err.message, true));
     },
     'apply-model': (target) => {
       const choices = availableModelChoices();
@@ -502,7 +899,7 @@
         state.draft.model_id = chosen.model_id || '';
         state.draft.engine_id = chosen.engine_id || '';
         renderComposerActions();
-        AceLab.closeModal();
+        if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
         showToast(`Draft model set to ${chosen.model_id}`);
       } else if (state.currentSessionId) {
         apiFetch(`/api/v1/sessions/${encodeURIComponent(state.currentSessionId)}/model`, {
@@ -513,19 +910,19 @@
             behavior_profile_id: chosen.behavior_profile_id
           }
         }).then((res) => {
-          AceLab.closeModal();
+          if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
           showToast(res.kv_preserved ? 'Model unchanged (KV preserved)' : `Switched to ${res.model_id} (prefix rebuilt)`);
           return AceLab.selectSession(state.currentSessionId);
         }).catch((err) => showToast(err.message, true));
       }
     },
     'trigger-attach': () => {
-      AceLab.closeModal();
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       const fileIn = el('blob-file-input');
       if (fileIn) fileIn.click();
     },
     'compose-queue': () => {
-      AceLab.closeModal();
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       sendComposerMessage('queue');
     },
     'rm-att': (target) => {
@@ -539,6 +936,12 @@
     renderHeader,
     renderLockAndUnattended,
     renderInlineFlowCard,
+    parseTurnTrace,
+    renderThinkingBlockHTML,
+    renderToolTimelineHTML,
+    patchLiveTurnNode,
+    updateJumpLiveButton,
+    updateScrollPinState,
     renderTimeline,
     stopWaitingTimer,
     renderWaitingBanner,
@@ -548,6 +951,7 @@
     sendComposerMessage,
     uploadAttachments,
     setMode,
+    toggleMode,
     toggleUnattended,
     resizeTextarea,
     updateOSKState

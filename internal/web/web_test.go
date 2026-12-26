@@ -307,6 +307,46 @@ func TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage(t *testing.T) {
 		}
 	}
 
+	// v8 structural checks: composer flow button removed, custom dropdowns & resizers present.
+	if strings.Contains(indexHTML, `id="run-flow-btn"`) {
+		t.Fatal("index.html must not contain #run-flow-btn in chat composer")
+	}
+	if !strings.Contains(indexHTML, `id="new-flow-btn"`) {
+		t.Fatal("index.html missing #new-flow-btn in Flow DAG toolbar")
+	}
+	if strings.Contains(indexHTML, `<select`) && (strings.Contains(indexHTML, `id="project-filter"`) || strings.Contains(indexHTML, `id="flow-run-select"`)) {
+		t.Fatal("index.html must replace native project-filter and flow-run-select with custom borderless dropdowns")
+	}
+	for _, reqID := range []string{
+		`id="popover-host"`,
+		`id="project-filter-btn"`,
+		`id="flow-run-btn"`,
+		`id="mode-toggle"`,
+		`id="live-turn-node"`,
+		`id="jump-live-btn"`,
+		`id="sidebar-resizer"`,
+		`id="file-drawer-resizer"`,
+		`id="inspector-resizer"`,
+	} {
+		if !strings.Contains(indexHTML, reqID) {
+			t.Fatalf("index.html missing required v8 element %s", reqID)
+		}
+	}
+	for _, btnSel := range []string{
+		".btn", ".icon-btn", ".close-btn", ".status-pill-btn",
+		".proj-switch-btn", ".phone-icon-btn", ".filter-dropdown-btn",
+		".menu-item", ".mode-btn", ".ev-tab",
+	} {
+		re := regexp.MustCompile(`(?ms)^` + regexp.QuoteMeta(btnSel) + `\s*\{([^}]*)\}`)
+		m := re.FindStringSubmatch(cleanCSS)
+		if len(m) < 2 || !regexp.MustCompile(`border\s*:\s*none\s*;`).MatchString(m[1]) {
+			t.Fatalf("app.css borderless rule %s must explicitly set border: none", btnSel)
+		}
+	}
+	if !strings.Contains(cleanCSS, "body.is-resizing iframe") || !strings.Contains(cleanCSS, "pointer-events: none") {
+		t.Fatal("app.css must disable iframe pointer-events while resizing splitters")
+	}
+
 	for _, tone := range []string{"aqua", "yellow", "blue", "orange", "green", "purple", "red", "neutral"} {
 		sel := fmt.Sprintf(`.monogram[data-tone="%s"]`, tone)
 		if !strings.Contains(cleanCSS, sel) {
@@ -528,13 +568,22 @@ function makeClassList() {
 }
 
 function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
   return {
     id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
-    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 0,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 0, clientHeight: 400,
     classList: makeClassList(), className: '',
-    addEventListener() {}, removeEventListener() {}, focus() {}, click() {},
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    contains(other) { return other === this; },
     closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
-    getBoundingClientRect() { return { left: 0, right: 100, top: 0, bottom: 100, width: 100, height: 100 }; },
+    getBoundingClientRect() { return { left: 0, right: 276, top: 0, bottom: 100, width: 276, height: 100 }; },
     scrollIntoView() {}
   };
 }
@@ -615,9 +664,10 @@ const flowF2 = {
   edges: []
 };
 
+const storageMap = new Map();
 const ctx = {
   console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
-  localStorage: { getItem: () => null, setItem: () => {} },
+  localStorage: { getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null), setItem: (k, v) => { storageMap.set(k, String(v)); } },
   navigator: { clipboard: { writeText: async () => {} } },
   WebSocket: class FakeWS {
     constructor(url) {
@@ -704,6 +754,27 @@ const ctx = {
     if (url === '/api/v1/sessions/s-gn' && method === 'DELETE') {
       deletedSessionIds.add('s-gn');
       return makeResp(200, { deleted: true });
+    }
+    if (url.startsWith('/api/v1/sessions/') && method === 'PATCH' && !url.includes('/model') && !url.includes('/project')) {
+      const sid = url.split('/').pop();
+      const parsed = JSON.parse(body || '{}');
+      const allS = [...fixtureBootstrap.sessions.needs_attention, ...fixtureBootstrap.sessions.recent];
+      const sess = allS.find(s => s.id === sid) || fixtureBootstrap.sessions.needs_attention[0];
+      if (parsed.title) sess.title = parsed.title;
+      if (parsed.mode) sess.mode = parsed.mode;
+      if (parsed.unattended_mode !== undefined) sess.unattended_mode = Boolean(parsed.unattended_mode);
+      if (parsed.attention_state) {
+        sess.attention_state = parsed.attention_state;
+        sess.archived = parsed.attention_state === 'archived';
+      }
+      return makeResp(200, sess);
+    }
+    if (url === '/api/v1/sessions/s-ho/messages' && method === 'POST') {
+      if (failNextMessagesPost) {
+        failNextMessagesPost = false;
+        return makeResp(500, { error: { code: 'temp_fail', message: 'transient send failure' } });
+      }
+      return makeResp(202, { delivery: 'send', status: 'accepted', event_seq: 99 });
     }
     if (url.startsWith('/api/v1/sessions?')) {
       if (sessionsListOverride) return makeResp(200, sessionsListOverride(url));
@@ -931,7 +1002,9 @@ async function flush(ticks = 12) {
 
   // [P1-2] Project filter preserves 3 sidebar buckets without querying /api/v1/sessions.
   const searchFetchesBeforeFilter = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions?')).length;
-  changeHandlers.forEach(fn => fn({ target: { id: 'project-filter', value: 'ALP', dataset: {} } }));
+  clickAction({ action: 'open-filter-menu' });
+  assert(!getEl('popover-host').hidden && getEl('popover-host').innerHTML.includes('alpha'), 'project filter popover lists projects');
+  clickAction({ action: 'set-project-filter', filter: 'ALP' });
   await flush(6);
   const sbFiltered = getEl('sidebar-sections').innerHTML;
   assert(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions?')).length === searchFetchesBeforeFilter, 'project filter without search/archive keeps local buckets');
@@ -941,7 +1014,7 @@ async function flush(ticks = 12) {
   assert(!sbFiltered.includes('Scratch notes'), 'GN session filtered out under ALP project filter');
 
   // Reset filter to ALL, open Ctrl+K Quick Palette, check archive checkbox & type query.
-  changeHandlers.forEach(fn => fn({ target: { id: 'project-filter', value: 'ALL', dataset: {} } }));
+  clickAction({ action: 'set-project-filter', filter: 'ALL' });
   await flush(6);
   sessionsListOverride = (url) => {
     if (url.includes('include_archive=true')) {
@@ -1021,19 +1094,22 @@ async function flush(ticks = 12) {
   clickView('flow');
   await flush(10);
   assert(calls.some(c => c.kind === 'fetch' && c.url === '/api/v1/flows'), 'switchView(flow) refreshes full flow list');
-  assert(getEl('flow-run-select').innerHTML.includes('Cancelled Run'), 'cancelled flow run reachable in select dropdown');
+  assert(getEl('node-inspector').hidden === true, 'node inspector collapsed by default');
+  clickAction({ action: 'open-flow-run-menu' });
+  assert(!getEl('popover-host').hidden && getEl('popover-host').innerHTML.includes('Cancelled Run'), 'cancelled flow run reachable in borderless flow run dropdown');
 
-  changeHandlers.forEach(fn => fn({ target: { id: 'flow-run-select', value: 'f-2', dataset: {} } }));
+  clickAction({ action: 'select-flow-run', fid: 'f-2' });
   await flush(10);
   const wavesHTML = getEl('dag-active-waves').innerHTML;
   assert(wavesHTML.includes('dag-node failed') && wavesHTML.includes('INFRA ERROR'), 'infra_error node styled as failed with INFRA ERROR label');
   assert(wavesHTML.includes('dag-node resolved') && wavesHTML.includes('CANCELED'), 'canceled node styled as resolved with CANCELED label');
   assert(getEl('rail-flow-dot').className.includes('red') && !getEl('rail-flow-dot').hidden, 'unresolved infra_error highlights rail-flow-dot red');
 
-  // Inspect infra_error node -> Retry, Ack, Skip present.
+  // Inspect infra_error node -> inspector opens with .close-btn & Retry, Ack, Skip present.
   clickAction({ action: 'inspect-node', nodeId: 'n-infra' });
+  assert(!getEl('node-inspector').hidden, 'inspect-node reveals collapsible node inspector');
   const infraInsp = getEl('node-inspector').innerHTML;
-  assert(infraInsp.includes('Retry') && infraInsp.includes('Ack') && infraInsp.includes('Skip'), 'infra_error inspector offers Retry/Ack/Skip');
+  assert(infraInsp.includes('class="close-btn"') && infraInsp.includes('Retry') && infraInsp.includes('Ack') && infraInsp.includes('Skip'), 'infra_error inspector offers close-btn and Retry/Ack/Skip');
 
   // Inspect canceled node -> Skip / Cancel omitted.
   clickAction({ action: 'inspect-node', nodeId: 'n-cancel' });
@@ -1044,7 +1120,11 @@ async function flush(ticks = 12) {
   const skipInsp = getEl('node-inspector').innerHTML;
   assert(!skipInsp.includes('Skip / Cancel') && skipInsp.includes('Ack'), 'unresolved skipped node omits Skip / Cancel and offers Ack');
 
-  // Verify GFM Markdown rendering, XSS escaping, javascript: blocking, and file:// link conversion.
+  // Close node inspector cleanly via close-btn action.
+  clickAction({ action: 'close-inspector' });
+  assert(getEl('node-inspector').hidden === true, 'close-inspector hides node inspector');
+
+  // Verify GFM Markdown rendering (including streaming unclosed fence), XSS escaping, javascript: blocking, and file:// link conversion.
   const bt = String.fromCharCode(96);
   const mdInput = '# Heading\n\n**bold** ' + bt + 'code' + bt + ' <script>alert(1)</script> [evil](javascript:alert(1)) [Mock](file:///tmp/alpha/mock.html#L10-L20)\n\n' + bt + bt + bt + 'go\nfmt.Println("hi")\n' + bt + bt + bt;
   const mdRendered = ctx.window.AceLab.renderMarkdown(mdInput);
@@ -1056,13 +1136,20 @@ async function flush(ticks = 12) {
   assert(mdRendered.includes('data-action="open-file"') && mdRendered.includes('data-file-path="/tmp/alpha/mock.html"') && mdRendered.includes('data-line-start="10"'), 'file:// links open built-in file viewer with line range');
   assert(mdRendered.includes('class="md-code-copy"'), 'fenced code block includes copy button');
 
-  // Verify Workspace File Browser & File Viewer (Markdown rendered + HTML sandboxed preview).
+  const mdStreamingFence = ctx.window.AceLab.renderMarkdown(bt + bt + bt + 'js\nconst x = 1;', { isStreaming: true });
+  assert(mdStreamingFence.includes('md-code-stream-tag') && mdStreamingFence.includes('const x = 1;'), 'streaming markdown auto-closes unclosed fence with streaming tag');
+  const mdStreamingPara = ctx.window.AceLab.renderMarkdown('Streaming paragraph', { isStreaming: true });
+  assert(mdStreamingPara.includes('stream-cursor'), 'streaming markdown appends pulsing stream-cursor');
+
+  // Verify Workspace File Browser & File Viewer (Markdown rendered + HTML sandboxed preview + .close-btn).
   clickView('chat');
   clickHandlers.forEach(fn => fn({ target: { closest: (sel) => sel === '.sess-row' ? { dataset: { sid: 's-ho' } } : null } }));
   await flush(10);
   clickAction({ action: 'toggle-files' });
   await flush(10);
   assert(!getEl('file-drawer').hidden, 'file drawer opened');
+  assert(!getEl('file-drawer-resizer').hidden, 'file drawer resizer shown when drawer opens');
+  assert(getEl('file-drawer').innerHTML.includes('class="close-btn"'), 'file drawer header uses dedicated .close-btn');
   assert(getEl('file-drawer').innerHTML.includes('README.md') && getEl('file-drawer').innerHTML.includes('mock.html'), 'file drawer lists directory entries');
 
   clickAction({ action: 'open-file', filePath: '/tmp/alpha/README.md' });
@@ -1073,6 +1160,114 @@ async function flush(ticks = 12) {
   clickAction({ action: 'open-file', filePath: '/tmp/alpha/mock.html' });
   await flush(10);
   assert(getEl('file-drawer').innerHTML.includes('sandbox="allow-scripts"') && getEl('file-drawer').innerHTML.includes('mode=preview'), 'HTML file renders inside sandboxed iframe preview');
+
+  // Verify Whole-Click Ask/Act Toggle switching.
+  assert.strictEqual(ctx.window.AceLab.activeMode(), 'act', 'initial session mode is act');
+  getEl('mode-toggle').click();
+  await flush(8);
+  assert.strictEqual(ctx.window.AceLab.activeMode(), 'ask_plan', 'clicking #mode-toggle switches act -> ask_plan');
+  assert.strictEqual(getEl('mode-toggle').getAttribute('aria-checked'), 'false', 'aria-checked reflects ask_plan');
+  getEl('mode-toggle').click();
+  await flush(8);
+  assert.strictEqual(ctx.window.AceLab.activeMode(), 'act', 'clicking #mode-toggle again switches ask_plan -> act');
+  assert.strictEqual(getEl('mode-toggle').getAttribute('aria-checked'), 'true', 'aria-checked reflects act');
+
+  // Verify Resizable Sidebar drag persistence & double-click reset (desktop width).
+  ctx.window.innerWidth = 1280;
+  const sbResizer = getEl('sidebar-resizer');
+  sbResizer.dispatch('pointerdown', { button: 0, clientX: 276, preventDefault() {} });
+  assert(ctx.document.body.classList.contains('is-resizing'), 'dragging resizer adds body.is-resizing');
+  sbResizer.dispatch('pointermove', { clientX: 340 });
+  sbResizer.dispatch('pointerup', {});
+  assert(!ctx.document.body.classList.contains('is-resizing'), 'pointerup clears body.is-resizing');
+  assert.strictEqual(getEl('desktop-sidebar').style.width, '340px', 'sidebar resized to 340px');
+  assert.strictEqual(storageMap.get('ace_lab_sidebar_w_v1'), '340', 'sidebar width persisted to localStorage');
+  sbResizer.dispatch('dblclick', {});
+  assert.strictEqual(getEl('desktop-sidebar').style.width, '276px', 'double-click resets sidebar width to 276px');
+
+  // Verify Right-Click Context Menus (session, turn/code, flow-node) & inline rename + archive PATCH.
+  const ctxHandlers = listeners.contextmenu || [];
+  ctxHandlers.forEach(fn => fn({
+    clientX: 120, clientY: 140, preventDefault() {},
+    target: { closest: (sel) => sel === '[data-ctx]' ? { dataset: { ctx: 'session', sid: 's-ho' } } : null }
+  }));
+  assert(!getEl('popover-host').hidden && getEl('popover-host').innerHTML.includes('Rename session'), 'session contextmenu opens rename/archive/delete menu');
+  clickAction({ action: 'ctx-rename', sid: 's-ho' });
+  assert(getEl('sidebar-sections').innerHTML.includes('id="inline-rename-in"'), 'inline rename input rendered');
+  keydownHandlers.forEach(fn => fn({ target: { id: 'inline-rename-in', value: 'Renamed Alpha' }, key: 'Enter', preventDefault() {} }));
+  await flush(10);
+  assert(calls.some(c => c.kind === 'fetch' && c.method === 'PATCH' && c.url === '/api/v1/sessions/s-ho' && c.body && c.body.includes('Renamed Alpha')), 'inline rename PATCHes session title');
+
+  ctxHandlers.forEach(fn => fn({
+    clientX: 300, clientY: 220, preventDefault() {},
+    target: { closest: (sel) => sel === '[data-ctx]' ? { dataset: { ctx: 'code' }, closest: (s2) => s2 === '[data-ev-seq]' ? { dataset: { evSeq: '1', turnSeq: '1' } } : null } : null }
+  }));
+  assert(getEl('popover-host').innerHTML.includes('Copy code block') && getEl('popover-host').innerHTML.includes('Copy plain text'), 'code block context menu includes copy code & plain text');
+
+  // Verify T+0ms Optimistic Send + client_id + WS reconciliation (zero duplicates!) + non-clobbering error rollback.
+  getEl('chat-in').value = 'Immediate optimistic hello';
+  clickAction({ action: 'send-msg', delivery: 'send' });
+  assert.strictEqual(getEl('chat-in').value, '', 'composer cleared synchronously at T+0ms');
+  assert(getEl('timeline-host').innerHTML.includes('turn-user is-sending') && getEl('timeline-host').innerHTML.includes('Immediate optimistic hello'), 'optimistic user bubble rendered immediately');
+  await flush(8);
+  const msgPost = calls.find(c => c.kind === 'fetch' && c.method === 'POST' && c.url === '/api/v1/sessions/s-ho/messages');
+  assert(msgPost && JSON.parse(msgPost.body).client_id, 'POST /messages includes client_id');
+  const sentClientId = JSON.parse(msgPost.body).client_id;
+  // Emit WS user_message matching client_id -> optimistic bubble reconciled with zero duplicates.
+  const wsLive = wsInstances[wsInstances.length - 1];
+  wsLive.emit('message', { data: JSON.stringify({ type: 'event', seq: 99, session_id: 's-ho', turn_seq: 3, layer: 1, kind: 'user_message', summary: 'Immediate optimistic hello', payload: JSON.stringify({ client_id: sentClientId }), created_at: 2000 }) });
+  await flush(8);
+  const matchesAfterReconcile = (getEl('timeline-host').innerHTML.match(/Immediate optimistic hello/g) || []).length;
+  assert.strictEqual(matchesAfterReconcile, 1, 'reconciled optimistic message rendered exactly once (zero duplicates)');
+
+  // Verify live WS stream_delta matching exact Go StreamDeltaPayload & TurnToolTrace wire contract (zero bootstrap fetches).
+  const bootBeforeStream = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 3, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'turn_start', phase: 'starting', update_seq: 1, ts_ms: 2001000 }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 3, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'thought_delta', phase: 'thinking', update_seq: 2, text: 'Checking stream path...', thinking_ms: 600, ts_ms: 2001600 }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 3, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'tool_upsert', phase: 'tool', update_seq: 3, tool: { id: 't1', kind: 'read', name: 'ace_read', locations: [{ path: 'a.go', line: 10 }], status: 'completed', duration_ms: 120 } }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 3, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'tool_upsert', phase: 'tool', update_seq: 4, tool: { id: 't2', kind: 'search', name: 'grep', title: 'b.go', status: 'completed', duration_ms: 80 } }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 3, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'tool_upsert', phase: 'tool', update_seq: 5, tool: { id: 't3', kind: 'edit', name: 'ace_edit', diff_path: 'c.go', status: 'completed', diff_added: 1, diff_removed: 1, diff_patch: '--- a/c.go\n+++ b/c.go\n@@ -1,1 +1,1 @@\n-old line\n+added line\n', output_preview: 'edited c.go' } }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 3, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'usage', phase: 'tool', update_seq: 6, context_pct: 42, ts_ms: 2002000 }) }) });
+  wsLive.emit('message', { data: JSON.stringify({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 3, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'text_delta', phase: 'streaming', update_seq: 7, text: 'Live answer:\n\n' + bt + bt + bt + 'go\nfmt.Println(1)', ts_ms: 2002200 }) }) });
+  // Run scheduled RAF fallback timer (16ms).
+  const rafTimer = pendingTimers.find(t => t.ms === 16);
+  assert(rafTimer, 'stream_delta scheduled RAF patch');
+  pendingTimers = pendingTimers.filter(t => t.id !== rafTimer.id);
+  rafTimer.fn();
+  assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length, bootBeforeStream, 'ZERO loadBootstrap calls during token streaming');
+  assert.strictEqual(ctx.window.AceLab.state.currentSession.context_usage_pct, 42, 'usage delta updates session context_usage_pct from context_pct');
+  const liveHTML = getEl('live-turn-node').innerHTML;
+  assert(!getEl('live-turn-node').hidden, 'live-turn-node visible during stream');
+  assert(liveHTML.includes('Explored 1 file &amp; 1 search'), 'consecutive read/search tools grouped in live stream');
+  assert(liveHTML.includes('ace_edit') && liveHTML.includes('c.go') && liveHTML.includes('+1') && liveHTML.includes('-1'), 'edit tool diff stats and diff_path displayed live');
+  assert(liveHTML.includes('md-code-stream-tag'), 'unclosed code fence rendered cleanly mid-stream');
+
+  // Emit finalized assistant_message with exact Go TurnTrace payload_json -> clears live-turn-node & renders persisted trace.
+  wsLive.emit('message', { data: JSON.stringify({
+    type: 'event', seq: 100, session_id: 's-ho', turn_seq: 3, layer: 1, kind: 'assistant_message',
+    summary: 'Final streamed answer.',
+    payload: JSON.stringify({ v: 1, turn_seq: 3, update_seq: 7, phase: 'done', reasoning: 'Persisted reasoning', thinking_ms: 1400, duration_ms: 2500, tool_calls: [{ id: 't1', kind: 'execute', name: 'ace_exec', title: 'go test', status: 'completed', duration_ms: 350, input_preview: 'go test ./...', output_preview: 'PASS' }] }),
+    created_at: 2010
+  }) });
+  await flush(8);
+  assert(getEl('live-turn-node').hidden === true, 'finalized assistant_message clears #live-turn-node');
+  assert(getEl('timeline-host').innerHTML.includes('Thought for') && getEl('timeline-host').innerHTML.includes('1.4s'), 'persisted TurnTrace renders Thought duration');
+  assert(getEl('timeline-host').innerHTML.includes('go test'), 'persisted TurnTrace renders tool calls');
+
+  // Verify mid-turn reload hydration dedupes update_seq <= snap.update_seq.
+  ctx.window.AceLab.hydrateActiveTurn('s-ho', { v: 1, turn_seq: 4, update_seq: 10, phase: 'streaming', text: 'Snap text' });
+  ctx.window.AceLab.ingestStreamDelta({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 4, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 9, text: 'STALE' }) });
+  ctx.window.AceLab.ingestStreamDelta({ type: 'stream_delta', seq: 0, session_id: 's-ho', turn_seq: 4, kind: 'stream_delta', payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 11, text: ' + fresh' }) });
+  assert.strictEqual(ctx.window.AceLab.state.liveTurns['s-ho'].text, 'Snap text + fresh', 'active_turn snapshot dedupes stale update_seq and appends newer delta');
+
+  // Verify failed optimistic send does NOT clobber new typing in #chat-in.
+  failNextMessagesPost = true;
+  getEl('chat-in').value = 'Will fail msg';
+  clickAction({ action: 'send-msg', delivery: 'send' });
+  getEl('chat-in').value = 'User already typing next message';
+  await flush(10);
+  assert.strictEqual(getEl('chat-in').value, 'User already typing next message', 'failed send never clobbers new composer typing');
+  assert(getEl('timeline-host').innerHTML.includes('is-failed') && getEl('timeline-host').innerHTML.includes('data-action="retry-opt"'), 'failed optimistic bubble offers inline Retry/Dismiss');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
