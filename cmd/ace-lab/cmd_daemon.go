@@ -20,6 +20,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
@@ -126,8 +127,10 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		ship.WithWorkerController(rewindCtrl),
 		ship.WithContextHandoffRunner(rewindCtrl),
 	)
-	flowAgentRunner := newDaemonFlowAgentRunner(store, bus, stack.acpMgr, stack.mcpSrv, bundle, bf.configDir, sockPath, aceBin)
-	flowEngine, err := flow.NewFlowEngine(store,
+	flowAgentRunner := newDaemonFlowAgentRunner(store, bus, stack.acpMgr, stack.mcpSrv, bundle, stack.configDir, sockPath, aceBin)
+	flowSelector := newDaemonFlowSelector(bundle, stack.acpMgr, stack.mcpSrv, stack.configDir, sockPath, aceBin)
+	flowQuotaFn := newDaemonFlowQuotaFn(bundle, stack.quotaGuard)
+	flowOpts := []flow.EngineOption{
 		flow.WithWorktreesRoot(filepath.Join(bundle.Daemon.DataDir, "worktrees")),
 		flow.WithBackend(stack.execRouter),
 		flow.WithAgentRunner(flowAgentRunner),
@@ -135,10 +138,29 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		flow.WithEventBus(bus),
 		flow.WithOutbox(outbox),
 		flow.WithCheckpoints(cpMgr),
-	)
+		flow.WithQuotaRemainingFunc(flowQuotaFn),
+	}
+	if flowSelector != nil {
+		flowOpts = append(flowOpts, flow.WithSelector(flowSelector))
+	}
+	flowEngine, err := flow.NewFlowEngine(store, flowOpts...)
 	if err != nil {
 		return err
 	}
+	daemonReviewer := newDaemonReviewer(bundle, stack.acpMgr, stack.mcpSrv, stack.configDir, sockPath, aceBin)
+	gateOpts := []gate.GateOption{
+		gate.WithGateStore(store),
+		gate.WithGateBlobs(blobStore),
+		gate.WithGatePolicy(stack.broker),
+		gate.WithGateEventBus(bus),
+		gate.WithGateOutbox(outbox),
+		gate.WithGateKnowledgeDir(bundle.Daemon.KnowledgeDir),
+		gate.WithGateLinterOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
+	}
+	if daemonReviewer != nil {
+		gateOpts = append(gateOpts, gate.WithGateReviewer(daemonReviewer))
+	}
+	gateRunner := gate.NewGateRunner(stack.execRouter, gateOpts...)
 	flowCtrl := newDaemonFlowController(flowEngine, bundle, store, bus)
 	if err := stack.mcpSrv.SetFlowController(flowCtrl); err != nil {
 		return fmt.Errorf("daemon: register flow MCP tools: %w", err)
@@ -165,6 +187,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		MCP:            stack.mcpSrv,
 		ACP:            stack.acpMgr,
 		Backend:        stack.execRouter,
+		GateRunner:     gateRunner,
 		Checkpoints:    cpMgr,
 		Flow:           flowEngine,
 		StaticFS:       web.StaticFS(),
