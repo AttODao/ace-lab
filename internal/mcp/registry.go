@@ -278,6 +278,22 @@ func builtinToolSpecs() []ToolSpec {
 								"enum":        []string{"project", "global"},
 								"description": "Target ledger: \"project\" (default) appends to repository .ace/facts.md and commits under repo locks; \"global\" appends to <knowledge_dir>/facts.md (interactive sessions only).",
 							},
+							"cue": map[string]any{
+								"type":        "string",
+								"description": "Trigger situation or path glob (e.g. internal/db/**) indicating when this fact applies.",
+							},
+							"evidence_ref": map[string]any{
+								"type":        "string",
+								"description": "Optional commit SHA, gate name, or review round reference backing this fact.",
+							},
+							"kind": map[string]any{
+								"type": "string",
+								"enum": []string{"invariant", "hypothesis", "review_lesson"},
+							},
+							"confidence": map[string]any{
+								"type": "string",
+								"enum": []string{"high", "medium", "low"},
+							},
 						},
 						"required": []string{"entry"},
 					},
