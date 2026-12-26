@@ -156,11 +156,30 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 
 	if modelTupleSame {
 		if row.Effort != nextEffort {
-			if _, uerr := s.store.Writer().ExecContext(ctx,
-				`UPDATE sessions SET effort = ?, updated_at = ? WHERE id = ?;`,
+			res, uerr := s.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET effort = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
 				nextEffort, nowUnix, id,
-			); uerr != nil {
+			)
+			if uerr != nil {
 				writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
+				return
+			}
+			affected, aerr := res.RowsAffected()
+			if aerr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
+				return
+			}
+			if affected == 0 {
+				cur, lerr := s.loadSessionRow(ctx, id)
+				if errors.Is(lerr, db.ErrSessionNotFound) {
+					writeJSONError(w, http.StatusNotFound, "not_found", "session not found")
+					return
+				}
+				if lerr != nil {
+					writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+					return
+				}
+				writeJSONError(w, http.StatusConflict, "session_busy", "cannot switch model while session is "+cur.AttentionState)
 				return
 			}
 			if s.acp != nil {
@@ -171,17 +190,36 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 			publishSessionUpdated(fmt.Sprintf("Effort updated to %s.", nextEffort))
 		}
 	} else {
-		s.stopSessionResources(ctx, id)
-		if _, uerr := s.store.Writer().ExecContext(ctx, `
+		res, uerr := s.store.Writer().ExecContext(ctx, `
 			UPDATE sessions
 			SET engine_id = ?, model_id = ?, behavior_profile_id = ?, effort = ?,
 			    acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ?
-			WHERE id = ?;`,
+			WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
 			engineID, modelID, profID, nextEffort, nowUnix, id,
-		); uerr != nil {
+		)
+		if uerr != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
 			return
 		}
+		affected, aerr := res.RowsAffected()
+		if aerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
+			return
+		}
+		if affected == 0 {
+			cur, lerr := s.loadSessionRow(ctx, id)
+			if errors.Is(lerr, db.ErrSessionNotFound) {
+				writeJSONError(w, http.StatusNotFound, "not_found", "session not found")
+				return
+			}
+			if lerr != nil {
+				writeJSONError(w, http.StatusInternalServerError, "db_error", lerr.Error())
+				return
+			}
+			writeJSONError(w, http.StatusConflict, "session_busy", "cannot switch model while session is "+cur.AttentionState)
+			return
+		}
+		s.stopSessionResources(ctx, id)
 		summary := fmt.Sprintf("Model switched to %s (%s); prefix rebuilt.", modelID, engineID)
 		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 			SessionID:   id,
@@ -276,7 +314,6 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 	promoted := curPrimary == nil && newPrimary != nil
 
 	if promoted {
-		s.stopSessionResources(ctx, id)
 		pv := projMap[*newPrimary]
 		scratchDir := row.WorktreePath
 		if scratchDir == "" {
@@ -314,6 +351,8 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 			}
 		}
 		switch {
+		case errors.Is(err, db.ErrSessionNotFound):
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
 		case errors.Is(err, db.ErrSessionBusyCannotPromote):
 			writeJSONError(w, http.StatusConflict, "session_busy", err.Error())
 		case errors.Is(err, db.ErrInvalidProjectTransition), errors.Is(err, db.ErrProjectNotFound):
@@ -327,6 +366,7 @@ func (s *Server) handlePatchSessionProject(w http.ResponseWriter, r *http.Reques
 	s.publishEventsAfter(ctx, id, beforeSeq)
 
 	if promoted {
+		s.stopSessionResources(ctx, id)
 		if rerr := s.removeSessionScratchDir(id); rerr != nil {
 			s.reportErr(rerr)
 		}

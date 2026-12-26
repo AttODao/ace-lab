@@ -140,6 +140,10 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		} else {
 			probeTimeout = DefaultHandoffProbeTimeout
 		}
+		if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
+			writeJSONError(w, http.StatusConflict, "session_busy", "cannot run verify_probe while session is "+row.AttentionState)
+			return
+		}
 	}
 
 	// Step 4: Atomic SQLite CAS transition pending -> answered.
@@ -170,7 +174,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 	if !shouldRunProbe {
 		if s.acp == nil || s.fixtureMode {
 			if _, uerr := s.store.Writer().ExecContext(ctx,
-				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff';`,
+				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff' AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`,
 				nowUnix, sessionID,
 			); uerr != nil {
 				s.reportErr(uerr)
@@ -219,7 +223,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		resp["completion_blocked"] = true
 		resp["dispatched"] = false
 		if _, uerr := s.store.Writer().ExecContext(ctx,
-			`UPDATE sessions SET attention_state = 'blocked', attention_summary = ?, updated_at = ? WHERE id = ?;`,
+			`UPDATE sessions SET attention_state = 'blocked', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`,
 			fmt.Sprintf("verify_probe failed (exit %d)", probeRes.ExitCode), nowUnix, sessionID,
 		); uerr != nil {
 			s.reportErr(uerr)
@@ -249,7 +253,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		trimmedStdout := strings.TrimSpace(stdoutStr)
 		if s.acp == nil || s.fixtureMode {
 			if _, uerr := s.store.Writer().ExecContext(ctx,
-				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ?;`,
+				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`,
 				nowUnix, sessionID,
 			); uerr != nil {
 				s.reportErr(uerr)
@@ -320,10 +324,23 @@ func (s *Server) dispatchHandoffReplyTurn(
 		}
 	}
 
-	if s.IsDraining() {
-		updateSQL := `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff';`
+	if s.acp == nil || s.fixtureMode {
+		updateSQL := `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff' AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`
 		if probeRan {
-			updateSQL = `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`
+			updateSQL = `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`
+		}
+		if _, uerr := s.store.Writer().ExecContext(ctx, updateSQL, nowUnix, row.ID); uerr != nil {
+			s.reportErr(uerr)
+		}
+		recordReplyEvents(row.TurnCount)
+		resp["dispatched"] = false
+		return
+	}
+
+	if s.IsDraining() {
+		updateSQL := `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'handoff' AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`
+		if probeRan {
+			updateSQL = `UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`
 		}
 		if _, uerr := s.store.Writer().ExecContext(ctx, updateSQL, nowUnix, row.ID); uerr != nil {
 			s.reportErr(uerr)
@@ -348,7 +365,7 @@ func (s *Server) dispatchHandoffReplyTurn(
 				s.reportErr(eerr)
 			}
 			if _, uerr := s.store.Writer().ExecContext(ctx,
-				`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ?;`,
+				`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`,
 				procutil.TruncateUTF8Bytes(qerr.Error(), 512), nowUnix, row.ID,
 			); uerr != nil {
 				s.reportErr(uerr)
@@ -360,7 +377,7 @@ func (s *Server) dispatchHandoffReplyTurn(
 	}
 
 	res, uerr := s.store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = 'running', attention_summary = NULL, turn_count = turn_count + 1, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
+		`UPDATE sessions SET attention_state = 'running', attention_summary = NULL, turn_count = turn_count + 1, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'archived');`,
 		nowUnix, row.ID,
 	)
 	if uerr != nil {
@@ -393,7 +410,21 @@ func (s *Server) dispatchHandoffReplyTurn(
 		return
 	}
 
-	recordReplyEvents(row.TurnCount)
+	curRow, lerr := s.loadSessionRow(ctx, row.ID)
+	if lerr != nil {
+		if !errors.Is(lerr, db.ErrSessionNotFound) {
+			s.reportErr(lerr)
+		}
+		resp["dispatched"] = false
+		resp["dispatch_error"] = lerr.Error()
+		return
+	}
+	recordReplyEvents(curRow.TurnCount)
+	if curRow.AttentionState == "archived" {
+		resp["dispatched"] = false
+		resp["dispatch_error"] = "session is archived"
+		return
+	}
 	qid, qerr := s.enqueuePrompt(ctx, row.ID, "queue", dispatchPrompt, nil, nowUnix)
 	if qerr != nil {
 		s.reportErr(qerr)
