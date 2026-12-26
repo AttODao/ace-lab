@@ -5408,4 +5408,320 @@ func TestRemainingP12WaitingExecIsTurnActiveTOCTOUAndNormalCompletion(t *testing
 			t.Fatalf("Turn 2 assistant_message = (%q, %v), want turn-2-reused-ref-ok", t2Reply, err)
 		}
 	})
+
+	t.Run("DekkerRecoveryScopedByTurnCountEpochDoesNotClobberDrainedTurn2", func(t *testing.T) {
+		baseClock := config.NewFakeClock(time.Unix(1_700_000_900, 0))
+		syncArmedCh := make(chan string, 1)
+		detachedCh := make(chan string, 1)
+		completedCh := make(chan gate.ExecOutcome, 1)
+		turn1Entered := make(chan struct{})
+		turn1Release := make(chan struct{})
+		turn2Entered := make(chan struct{})
+		turn2Release := make(chan struct{})
+		turn2PromptCh := make(chan string, 1)
+		outerDeferEntered := make(chan struct{})
+		outerDeferRelease := make(chan struct{})
+		check1Entered := make(chan struct{})
+		check1Release := make(chan struct{})
+		check2Entered := make(chan struct{})
+		check2Release := make(chan struct{})
+
+		var releaseTurn1Once, releaseTurn2Once, releaseOuterDeferOnce, releaseCheck1Once, releaseCheck2Once sync.Once
+		releaseTurn1 := func() { releaseTurn1Once.Do(func() { close(turn1Release) }) }
+		releaseTurn2 := func() { releaseTurn2Once.Do(func() { close(turn2Release) }) }
+		releaseOuterDefer := func() { releaseOuterDeferOnce.Do(func() { close(outerDeferRelease) }) }
+		releaseCheck1 := func() { releaseCheck1Once.Do(func() { close(check1Release) }) }
+		releaseCheck2 := func() { releaseCheck2Once.Do(func() { close(check2Release) }) }
+		defer releaseTurn1()
+		defer releaseTurn2()
+		defer releaseOuterDefer()
+		defer releaseCheck1()
+		defer releaseCheck2()
+
+		var turn1Released, outerDeferTripped atomic.Bool
+		var srvRef atomic.Pointer[Server]
+		var sessIDRef atomic.Pointer[string]
+
+		clock := &hookNowClock{
+			FakeClock: baseClock,
+			onNow: func() {
+				srv := srvRef.Load()
+				sidPtr := sessIDRef.Load()
+				if srv == nil || sidPtr == nil || !turn1Released.Load() {
+					return
+				}
+				if !srv.hasActiveDispatch(*sidPtr) && outerDeferTripped.CompareAndSwap(false, true) {
+					close(outerDeferEntered)
+					<-outerDeferRelease
+				}
+			},
+		}
+
+		drv := &flexStubDriver{
+			onPrompt: func(_ context.Context, _ string, blocks []acp.PromptContentBlock, callNum int) (acp.SessionPromptResult, error) {
+				switch callNum {
+				case 1:
+					close(turn1Entered)
+					<-turn1Release
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-1-dekker-ok"}, nil
+				case 2:
+					turn2PromptCh <- blocks[0].Text
+					close(turn2Entered)
+					<-turn2Release
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: "turn-2-q1-completed-cleanly"}, nil
+				default:
+					return acp.SessionPromptResult{StopReason: "end_turn", Text: fmt.Sprintf("unexpected-%d", callNum)}, nil
+				}
+			},
+		}
+
+		var localExec *gate.LocalExecutor
+		h := newDispatchHarness(t, dispatchHarnessOpts{
+			driver: drv,
+			clock:  clock,
+			backendFactory: func(store *db.Store, bus *notify.EventBus) gate.ExecutionBackend {
+				localExec = gate.NewLocalExecutor(
+					config.ExecutionConfig{
+						LightConcurrency: 2, HeavyConcurrency: 1,
+						QueueWaitTimeoutS: 10, SyncExecTimeoutS: 5, ActivityTimeoutS: 30,
+					},
+					gate.WithLocalClock(baseClock),
+					gate.WithLocalStore(store),
+					gate.WithLocalEventBus(bus),
+					gate.WithLocalHooks(gate.ExecutorHooks{
+						OnSyncTimerArmed: func(jobID string) { syncArmedCh <- jobID },
+						OnDetached:       func(jobID string, _ gate.ExecStatus) { detachedCh <- jobID },
+						OnCompleted:      func(_ string, out gate.ExecOutcome) { completedCh <- out },
+					}),
+				)
+				return &gate.ExecutionRouter{Local: localExec}
+			},
+		})
+		srvRef.Store(h.srv)
+		t.Cleanup(func() {
+			shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			defer cancel()
+			if serr := localExec.Shutdown(shutCtx); serr != nil {
+				t.Errorf("localExec.Shutdown: %v", serr)
+			}
+		})
+
+		sess := h.createSession("Dekker recovery turn_count/epoch guard", "act", false)
+		sid := sess.ID
+		sessIDRef.Store(&sid)
+
+		st, raw := h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Turn 1 active during detach", "delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("Turn 1 status=%d body=%s", st, string(raw))
+		}
+		select {
+		case <-turn1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Turn 1 never entered driver.Prompt")
+		}
+
+		fifoPath := detachLocalExecFIFO(t, h, localExec, baseClock, syncArmedCh, detachedCh, sess.ID, "p1-1-dekker-guard.fifo")
+
+		st, raw = h.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/messages", map[string]any{
+			"content": "Q1_TURN2_PROTECTED_FROM_DEKKER_CLOBBER", "delivery": "queue",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("queue Q1 status=%d body=%s", st, string(raw))
+		}
+
+		var checkCalls atomic.Int32
+		var firstSawActive, secondSawActive atomic.Bool
+		localExec.SetIsTurnActive(func(targetSID string) bool {
+			if targetSID != sess.ID {
+				return h.srv.hasActiveDispatch(targetSID)
+			}
+			call := checkCalls.Add(1)
+			active := h.srv.hasActiveDispatch(targetSID)
+			switch call {
+			case 1:
+				firstSawActive.Store(active)
+				close(check1Entered)
+				<-check1Release
+				return active
+			case 2:
+				secondSawActive.Store(active)
+				close(check2Entered)
+				<-check2Release
+				return active
+			default:
+				return active
+			}
+		})
+
+		// Complete detached job: Side A observes isTurnActive == true on check #1 and pauses
+		// before running waiting_exec -> running.
+		wf, err := os.OpenFile(fifoPath, os.O_WRONLY, 0)
+		if err != nil {
+			t.Fatalf("open fifo writer: %v", err)
+		}
+		if cerr := wf.Close(); cerr != nil {
+			t.Fatalf("close fifo writer: %v", cerr)
+		}
+		select {
+		case <-check1Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Side A never reached check #1")
+		}
+		if !firstSawActive.Load() {
+			t.Fatal("Side A check #1 observed false, want true while Turn 1 is active")
+		}
+		// Let Turn 1 exit finishOrDequeueNextTurn (seeing waiting_exec), clear activeDispatch,
+		// and pause in Side B's outer defer right before running -> idle.
+		turn1Released.Store(true)
+		releaseTurn1()
+		select {
+		case <-outerDeferEntered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Side B never reached outer post-finishActiveDispatch defer")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "waiting_exec" {
+			t.Fatalf("attention_state at outer defer entry = %q, want waiting_exec", state)
+		}
+
+		// Resume Side A check #1: it transitions waiting_exec -> running (capturing turn_count=1,
+		// user_turn_epoch=0), then observes isTurnActive == false on check #2 and pauses before
+		// its scoped Dekker recovery UPDATE.
+		releaseCheck1()
+		select {
+		case <-check2Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Side A never reached check #2")
+		}
+		if secondSawActive.Load() {
+			t.Fatal("Side A check #2 observed true, want false after Turn 1 finished activeDispatch")
+		}
+		var turnCount int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT turn_count FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&turnCount); err != nil {
+			t.Fatalf("query turn_count before outer defer release: %v", err)
+		}
+		if state := h.queryAttentionState(sess.ID); state != "running" || turnCount != 1 {
+			t.Fatalf("state/turn_count before outer defer release = (%q, %d), want (running, 1)", state, turnCount)
+		}
+
+		// Resume Side B's outer defer: it transitions Turn 1 -> idle and drains Q1 into Turn 2
+		// (attention_state='running', turn_count=2), which blocks inside driver.Prompt.
+		releaseOuterDefer()
+		select {
+		case <-turn2Entered:
+		case <-time.After(5 * time.Second):
+			t.Fatal("Side B outer defer never drained Q1 into Turn 2")
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT turn_count FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&turnCount); err != nil {
+			t.Fatalf("query turn_count during Turn 2: %v", err)
+		}
+		if state := h.queryAttentionState(sess.ID); state != "running" || turnCount != 2 {
+			t.Fatalf("state/turn_count when Turn 2 entered = (%q, %d), want (running, 2)", state, turnCount)
+		}
+
+		// Resume Side A check #2: its scoped Dekker UPDATE (turn_count=1, user_turn_epoch=0)
+		// must match 0 rows and MUST NOT clobber Turn 2 back to 'idle' or fire onWaitingExecCleared.
+		releaseCheck2()
+		select {
+		case out := <-completedCh:
+			if out.Status != gate.ExecStatusPassed {
+				t.Fatalf("detached job status = %q (err=%v), want passed", out.Status, out.Err)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("detached job never completed after check #2 release")
+		}
+
+		if state := h.queryAttentionState(sess.ID); state != "running" {
+			t.Fatalf("attention_state after Side A Dekker recovery while Turn 2 active = %q, want running", state)
+		}
+		var leaseID sql.NullString
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT turn_count, execution_lease_id FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&turnCount, &leaseID); err != nil {
+			t.Fatalf("query session after Side A Dekker recovery: %v", err)
+		}
+		if turnCount != 2 || leaseID.Valid {
+			t.Fatalf("after Side A Dekker recovery got (turn_count=%d, lease=%v), want (2, NULL)", turnCount, leaseID)
+		}
+		var bgDoneEvs, cancelEvs int
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+			sess.ID,
+		).Scan(&bgDoneEvs); err != nil {
+			t.Fatalf("count background completed events during Turn 2: %v", err)
+		}
+		if bgDoneEvs != 0 {
+			t.Fatalf("onWaitingExecCleared fired %d times on 0-row scoped Dekker recovery, want 0", bgDoneEvs)
+		}
+
+		// Let Turn 2 finish and verify clean completion.
+		releaseTurn2()
+		select {
+		case t2Prompt := <-turn2PromptCh:
+			if !strings.Contains(t2Prompt, "Q1_TURN2_PROTECTED_FROM_DEKKER_CLOBBER") {
+				t.Fatalf("Turn 2 prompt missing Q1_TURN2_PROTECTED_FROM_DEKKER_CLOBBER:\n%s", t2Prompt)
+			}
+		case <-time.After(5 * time.Second):
+			t.Fatal("missing Turn 2 prompt")
+		}
+		h.srv.bgWG.Wait()
+
+		if got := checkCalls.Load(); got != 2 {
+			t.Fatalf("isTurnActive check count = %d, want 2", got)
+		}
+		if !firstSawActive.Load() || secondSawActive.Load() {
+			t.Fatalf("isTurnActive observations = (first=%v, second=%v), want (true, false)", firstSawActive.Load(), secondSawActive.Load())
+		}
+		if !outerDeferTripped.Load() {
+			t.Fatal("expected Side B outer defer hook to trigger")
+		}
+		if state := h.queryAttentionState(sess.ID); state != "idle" {
+			t.Fatalf("final attention_state = %q, want idle", state)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT turn_count, execution_lease_id FROM sessions WHERE id = ?;`, sess.ID,
+		).Scan(&turnCount, &leaseID); err != nil {
+			t.Fatalf("query final session state: %v", err)
+		}
+		if turnCount != 2 || leaseID.Valid {
+			t.Fatalf("final (turn_count=%d, lease=%v), want (2, NULL)", turnCount, leaseID)
+		}
+		if q := h.queryQueueContents(sess.ID); len(q) != 0 {
+			t.Fatalf("final prompt_queue = %v, want empty", q)
+		}
+		if got := drv.promptCount(); got != 2 {
+			t.Fatalf("final promptCount = %d, want 2", got)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Background execution completed.';`,
+			sess.ID,
+		).Scan(&bgDoneEvs); err != nil {
+			t.Fatalf("count final background completed events: %v", err)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Turn canceled; prompt_queue preserved.';`,
+			sess.ID,
+		).Scan(&cancelEvs); err != nil {
+			t.Fatalf("count final cancel events: %v", err)
+		}
+		if bgDoneEvs != 0 || cancelEvs != 0 {
+			t.Fatalf("final state_delta counts = (bgDone=%d, cancel=%d), want (0, 0)", bgDoneEvs, cancelEvs)
+		}
+		var t1Reply, t2Reply string
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 1 AND kind = 'assistant_message';`, sess.ID,
+		).Scan(&t1Reply); err != nil || t1Reply != "turn-1-dekker-ok" {
+			t.Fatalf("Turn 1 assistant_message = (%q, %v), want turn-1-dekker-ok", t1Reply, err)
+		}
+		if err := h.store.Reader().QueryRowContext(context.Background(),
+			`SELECT summary_text FROM events WHERE session_id = ? AND turn_seq = 2 AND kind = 'assistant_message';`, sess.ID,
+		).Scan(&t2Reply); err != nil || t2Reply != "turn-2-q1-completed-cleanly" {
+			t.Fatalf("Turn 2 assistant_message = (%q, %v), want turn-2-q1-completed-cleanly", t2Reply, err)
+		}
+	})
 }

@@ -2,6 +2,7 @@ package gate
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"strings"
@@ -245,6 +246,12 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		close(tj.done)
 	}
 
+	detachedReady := make(chan struct{})
+	var detachedReadyOnce sync.Once
+	markDetachedReady := func() {
+		detachedReadyOnce.Do(func() { close(detachedReady) })
+	}
+
 	// Fast non-blocking acquire avoids registering queue wait timer when a slot is free.
 	acquired := false
 	select {
@@ -269,6 +276,7 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 			tj.detached.Store(true)
 			stopBridge()
 			e.markSessionWaitingExec(req.SessionID, jobID)
+			markDetachedReady()
 			if e.hooks.OnDetached != nil {
 				e.hooks.OnDetached(jobID, ExecStatusDetachedQueued)
 			}
@@ -280,6 +288,7 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 				case <-jobCtx.Done():
 					out = ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
 				}
+				<-detachedReady
 				finishJob(out)
 			}()
 			return ExecOutcome{JobID: jobID, Status: ExecStatusDetachedQueued}, nil
@@ -309,6 +318,7 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		handoffMu.Unlock()
 		resultCh <- out
 		if wasDetached {
+			<-detachedReady
 			finishJob(out)
 		}
 	}()
@@ -344,6 +354,7 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 		handoffMu.Unlock()
 		stopBridge()
 		e.markSessionWaitingExec(req.SessionID, jobID)
+		markDetachedReady()
 		if e.hooks.OnDetached != nil {
 			e.hooks.OnDetached(jobID, ExecStatusDetachedRunning)
 		}
@@ -437,22 +448,16 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 	e.mu.Unlock()
 
 	if isTurnActive != nil && isTurnActive(sessionID) {
-		res, err := e.store.Writer().ExecContext(context.Background(),
-			`UPDATE sessions SET attention_state = 'running', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec';`,
+		var turnCount, userTurnEpoch int64
+		err := e.store.Writer().QueryRowContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'running', execution_lease_id = NULL, updated_at = ? WHERE id = ? AND execution_lease_id = ? AND attention_state = 'waiting_exec' RETURNING turn_count, user_turn_epoch;`,
 			e.clock.Now().Unix(), sessionID, jobID,
-		)
-		if err != nil {
-			return
-		}
-		affected, rerr := res.RowsAffected()
-		if rerr != nil {
-			return
-		}
-		if affected > 0 {
+		).Scan(&turnCount, &userTurnEpoch)
+		if err == nil {
 			if !isTurnActive(sessionID) {
 				idleRes, ierr := e.store.Writer().ExecContext(context.Background(),
-					`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running';`,
-					e.clock.Now().Unix(), sessionID,
+					`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running' AND turn_count = ? AND user_turn_epoch = ? AND execution_lease_id IS NULL;`,
+					e.clock.Now().Unix(), sessionID, turnCount, userTurnEpoch,
 				)
 				if ierr != nil {
 					return
@@ -462,6 +467,9 @@ func (e *LocalExecutor) clearSessionWaitingExecWithOutcome(sessionID, jobID stri
 					onCleared(sessionID, jobID)
 				}
 			}
+			return
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
 			return
 		}
 		if _, cerr := e.store.Writer().ExecContext(context.Background(),
