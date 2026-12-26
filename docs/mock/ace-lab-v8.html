@@ -135,9 +135,9 @@
     flex-direction: column;
     transition: width 0.2s ease, height 0.2s ease;
   }
-  #stage.desktop { width: 1320px; height: 820px; }
-  #stage.tablet  { width: 1080px; height: 720px; border-radius: 18px; }
-  #stage.phone   { width: 412px;  height: 844px; border-radius: 28px; }
+  #stage.desktop { width: min(1320px, 100%); height: min(820px, calc(100vh - 84px)); min-height: 540px; }
+  #stage.tablet  { width: min(1080px, 100%); height: min(720px, calc(100vh - 84px)); min-height: 520px; border-radius: 18px; }
+  #stage.phone   { width: min(412px, 100%);  height: min(844px, calc(100vh - 84px)); min-height: 540px; border-radius: 28px; }
 
   /* ===== Borderless Button System (0px borders on EVERY button) ===== */
   .btn-row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
@@ -2200,7 +2200,7 @@ I wired the full **ACP → EventBus → WebSocket → UI** pipeline without touc
 |---|---|---|
 | \`internal/acp\` | Enrich \`UpdateEvent\` & per-turn \`TurnTrace\` | Retry emits \`turn_reset\` |
 | \`internal/notify\` | Add \`PublishEphemeral\` drop-safe publish | Never evicts slow WS clients |
-| \`internal/web\` | Safe GFM parser + RAF \`stream_delta\` patch | \`<script>alert(1)</script>\` & [bad link](javascript:alert(1)) neutralized |
+| \`internal/web\` | Safe GFM parser + RAF \`stream_delta\` patch | \`<script>alert(1)<\/script>\` & [bad link](javascript:alert(1)) neutralized |
 
 > Tip: **Right-click** this message, any code block, or any sidebar session row to test the new context menus.
 
