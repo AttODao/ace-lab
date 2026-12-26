@@ -5085,3 +5085,372 @@ func TestPostTurnSteerEmptyIntermediateFollowupNoDoubleSeparator(t *testing.T) {
 		t.Fatalf("emitted %d \"\\n\\n\" separator text_delta frames, want exactly 1", sepCount)
 	}
 }
+
+func TestFormatResponseLanguageBlock(t *testing.T) {
+	const (
+		wantJA = "<response-language>\nWrite final user-facing responses in natural Japanese. Keep code, identifiers, logs, commit messages, and structured JSON in English unless asked otherwise.\n</response-language>"
+		wantEN = "<response-language>\nWrite final user-facing responses in clear, concise English.\n</response-language>"
+	)
+	cases := []struct {
+		in   string
+		want string
+	}{
+		{in: "ja", want: wantJA},
+		{in: " ja ", want: wantJA},
+		{in: "en", want: wantEN},
+		{in: " en ", want: wantEN},
+		{in: "default", want: ""},
+		{in: "", want: ""},
+		{in: "  ", want: ""},
+		{in: "fr", want: ""},
+	}
+	for _, tc := range cases {
+		if got := formatResponseLanguageBlock(tc.in); got != tc.want {
+			t.Fatalf("formatResponseLanguageBlock(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+}
+
+func TestAgentLanguageTailInjectionAndPrefixImmutability(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	now := time.Now().Unix()
+	const (
+		sidEmpty = "s-lang-empty"
+		sidCycle = "s-lang-cycle"
+	)
+	seedSessionRow(t, store, sidEmpty, worktree, now)
+	seedSessionRow(t, store, sidCycle, worktree, now)
+
+	bus := notify.NewEventBus(128)
+	sub := bus.Subscribe(128)
+	defer sub.Close()
+
+	prof := defaultProfile()
+	prof.PromptOverlay.DynamicTailReanchor = "Reanchor worktree={worktree_path}"
+	engineSpec := config.EngineSpec{
+		Command:                    fakeACPBinPath,
+		SupportsSystemPromptAppend: true,
+	}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+	)
+	defer mgr.Shutdown(ctx)
+
+	newCfg := func(sid, prefix, lang string) SessionConfig {
+		return SessionConfig{
+			SessionID:     sid,
+			EngineID:      "fake-acp",
+			EngineSpec:    engineSpec,
+			ModelID:       "m1",
+			RoleID:        config.RoleImplementer,
+			Profile:       prof,
+			WorktreePath:  worktree,
+			StaticPrefix:  prefix,
+			Mode:          "act",
+			AgentLanguage: lang,
+			RuntimeDir:    runtimeDir,
+		}
+	}
+
+	// (a) AgentLanguage == "" and "default" append 0 <response-language> bytes and emit 0 state_delta events.
+	if err := mgr.RegisterSession(newCfg(sidEmpty, "FROZEN-EMPTY", "")); err != nil {
+		t.Fatalf("RegisterSession %s empty: %v", sidEmpty, err)
+	}
+	emptyT1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:    sidEmpty,
+		TurnSeq:      1,
+		UserPrompt:   "hello empty",
+		ReanchorVars: map[string]string{"worktree_path": worktree},
+	})
+	if err != nil {
+		t.Fatalf("%s turn 1: %v", sidEmpty, err)
+	}
+	if strings.Contains(emptyT1.PromptSent, "<response-language>") || emptyT1.StateDeltaAppended {
+		t.Fatalf("empty AgentLanguage unexpected prompt/delta (delta=%v):\n%s", emptyT1.StateDeltaAppended, emptyT1.PromptSent)
+	}
+
+	if err := mgr.RegisterSession(newCfg(sidEmpty, "FROZEN-EMPTY", "default")); err != nil {
+		t.Fatalf("RegisterSession %s default: %v", sidEmpty, err)
+	}
+	emptyT2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:    sidEmpty,
+		TurnSeq:      2,
+		UserPrompt:   "hello default",
+		ReanchorVars: map[string]string{"worktree_path": worktree},
+	})
+	if err != nil {
+		t.Fatalf("%s turn 2: %v", sidEmpty, err)
+	}
+	if strings.Contains(emptyT2.PromptSent, "<response-language>") || emptyT2.StateDeltaAppended {
+		t.Fatalf("default AgentLanguage unexpected prompt/delta (delta=%v):\n%s", emptyT2.StateDeltaAppended, emptyT2.PromptSent)
+	}
+	if emptyT2.FrozenPrefixSHA256 != emptyT1.FrozenPrefixSHA256 {
+		t.Fatalf("%s frozen_prefix_sha256 drifted: %s -> %s", sidEmpty, emptyT1.FrozenPrefixSHA256, emptyT2.FrozenPrefixSHA256)
+	}
+
+	// (b) AgentLanguage == "ja" and "en" append tail <response-language> without mutating StaticPrefix or frozen_prefix_sha256.
+	if err := mgr.RegisterSession(newCfg(sidCycle, "FROZEN-CYCLE", "ja")); err != nil {
+		t.Fatalf("RegisterSession %s ja: %v", sidCycle, err)
+	}
+	cycleT1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:    sidCycle,
+		TurnSeq:      1,
+		UserPrompt:   "turn one ja",
+		ReanchorVars: map[string]string{"worktree_path": worktree},
+	})
+	if err != nil {
+		t.Fatalf("%s turn 1: %v", sidCycle, err)
+	}
+	if !strings.Contains(cycleT1.PromptSent, formatResponseLanguageBlock("ja")) ||
+		!strings.Contains(cycleT1.PromptSent, "<reanchor>\nReanchor worktree="+worktree) ||
+		cycleT1.StateDeltaAppended {
+		t.Fatalf("%s turn 1 mismatch (delta=%v):\n%s", sidCycle, cycleT1.StateDeltaAppended, cycleT1.PromptSent)
+	}
+	if len(cycleT1.FrozenPrefixSHA256) != 64 {
+		t.Fatalf("%s frozen_prefix_sha256 length = %d, want 64", sidCycle, len(cycleT1.FrozenPrefixSHA256))
+	}
+	var dbHashT1 string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sidCycle).Scan(&dbHashT1); err != nil {
+		t.Fatalf("query %s frozen_prefix_sha256 turn 1: %v", sidCycle, err)
+	}
+	if dbHashT1 != cycleT1.FrozenPrefixSHA256 {
+		t.Fatalf("%s db frozen_prefix_sha256 = %s, want %s", sidCycle, dbHashT1, cycleT1.FrozenPrefixSHA256)
+	}
+
+	// Switch ja -> en on active session with mutated StaticPrefix to verify KV-cache prefix immutability.
+	if err := mgr.RegisterSession(newCfg(sidCycle, "MUTATED-PREFIX-MUST-NOT-APPLY", "en")); err != nil {
+		t.Fatalf("RegisterSession %s en: %v", sidCycle, err)
+	}
+	cycleT2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:    sidCycle,
+		TurnSeq:      2,
+		UserPrompt:   "turn two en",
+		ReanchorVars: map[string]string{"worktree_path": worktree},
+	})
+	if err != nil {
+		t.Fatalf("%s turn 2: %v", sidCycle, err)
+	}
+	if !strings.Contains(cycleT2.PromptSent, formatResponseLanguageBlock("en")) ||
+		strings.Contains(cycleT2.PromptSent, formatResponseLanguageBlock("ja")) ||
+		cycleT2.StateDeltaAppended {
+		t.Fatalf("%s turn 2 mismatch (delta=%v):\n%s", sidCycle, cycleT2.StateDeltaAppended, cycleT2.PromptSent)
+	}
+	if cycleT2.FrozenPrefixSHA256 != cycleT1.FrozenPrefixSHA256 {
+		t.Fatalf("%s frozen_prefix_sha256 changed on turn 2: %s -> %s", sidCycle, cycleT1.FrozenPrefixSHA256, cycleT2.FrozenPrefixSHA256)
+	}
+	var dbHashT2 string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sidCycle).Scan(&dbHashT2); err != nil {
+		t.Fatalf("query %s frozen_prefix_sha256 turn 2: %v", sidCycle, err)
+	}
+	if dbHashT2 != cycleT1.FrozenPrefixSHA256 {
+		t.Fatalf("%s db frozen_prefix_sha256 drifted on turn 2: %s -> %s", sidCycle, cycleT1.FrozenPrefixSHA256, dbHashT2)
+	}
+	if mgr.SessionNewCount() != 2 {
+		t.Fatalf("SessionNewCount = %d, want 2", mgr.SessionNewCount())
+	}
+
+	var deltaCount int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM events WHERE session_id IN (?, ?) AND kind = 'state_delta';`,
+		sidEmpty, sidCycle,
+	).Scan(&deltaCount); err != nil {
+		t.Fatalf("count state_delta events: %v", err)
+	}
+	if deltaCount != 0 {
+		t.Fatalf("state_delta event count = %d, want 0", deltaCount)
+	}
+	sub.Close()
+	for ev := range sub.C() {
+		if ev.Kind == "state_delta" {
+			t.Fatalf("unexpected state_delta event on bus: %+v", ev)
+		}
+	}
+}
+
+func TestAgentLanguageResetEnqueuesStateDeltaAndPublishesBusSeq(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	now := time.Now().Unix()
+	const (
+		sidJaToDefault = "s-lang-ja-default"
+		sidEnToEmpty   = "s-lang-en-empty"
+		resetDelta     = "Agent response language preference cleared; follow user prompt context."
+	)
+	seedSessionRow(t, store, sidJaToDefault, worktree, now)
+	seedSessionRow(t, store, sidEnToEmpty, worktree, now)
+
+	bus := notify.NewEventBus(128)
+	sub := bus.Subscribe(128)
+	defer sub.Close()
+
+	prof := defaultProfile()
+	engineSpec := config.EngineSpec{
+		Command:                    fakeACPBinPath,
+		SupportsSystemPromptAppend: true,
+	}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+	)
+	defer mgr.Shutdown(ctx)
+
+	newCfg := func(sid, lang string) SessionConfig {
+		return SessionConfig{
+			SessionID:     sid,
+			EngineID:      "fake-acp",
+			EngineSpec:    engineSpec,
+			ModelID:       "m1",
+			RoleID:        config.RoleImplementer,
+			Profile:       prof,
+			WorktreePath:  worktree,
+			StaticPrefix:  "FROZEN-RESET-" + sid,
+			Mode:          "act",
+			AgentLanguage: lang,
+			RuntimeDir:    runtimeDir,
+		}
+	}
+
+	// Session 1: active "ja" -> "default" -> "default" (one-time reset delta + exact WS seq publish).
+	if err := mgr.RegisterSession(newCfg(sidJaToDefault, "ja")); err != nil {
+		t.Fatalf("RegisterSession %s ja: %v", sidJaToDefault, err)
+	}
+	jaT1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidJaToDefault,
+		TurnSeq:    1,
+		UserPrompt: "turn 1 ja",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 1: %v", sidJaToDefault, err)
+	}
+	if !strings.Contains(jaT1.PromptSent, formatResponseLanguageBlock("ja")) || jaT1.StateDeltaAppended {
+		t.Fatalf("%s turn 1 unexpected prompt/delta (delta=%v):\n%s", sidJaToDefault, jaT1.StateDeltaAppended, jaT1.PromptSent)
+	}
+
+	if err := mgr.RegisterSession(newCfg(sidJaToDefault, "default")); err != nil {
+		t.Fatalf("RegisterSession %s default: %v", sidJaToDefault, err)
+	}
+	jaT2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidJaToDefault,
+		TurnSeq:    2,
+		UserPrompt: "turn 2 reset to default",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 2: %v", sidJaToDefault, err)
+	}
+	if !jaT2.StateDeltaAppended ||
+		!strings.Contains(jaT2.PromptSent, "<system-state-delta>") ||
+		!strings.Contains(jaT2.PromptSent, resetDelta) ||
+		strings.Contains(jaT2.PromptSent, "<response-language>") {
+		t.Fatalf("%s turn 2 reset mismatch (delta=%v):\n%s", sidJaToDefault, jaT2.StateDeltaAppended, jaT2.PromptSent)
+	}
+	if jaT2.FrozenPrefixSHA256 != jaT1.FrozenPrefixSHA256 {
+		t.Fatalf("%s frozen_prefix_sha256 drifted: %s -> %s", sidJaToDefault, jaT1.FrozenPrefixSHA256, jaT2.FrozenPrefixSHA256)
+	}
+
+	// Follow-up turn still at "default" must NOT re-emit the one-time reset delta.
+	jaT3, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidJaToDefault,
+		TurnSeq:    3,
+		UserPrompt: "turn 3 steady default",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 3: %v", sidJaToDefault, err)
+	}
+	if jaT3.StateDeltaAppended || strings.Contains(jaT3.PromptSent, resetDelta) || strings.Contains(jaT3.PromptSent, "<response-language>") {
+		t.Fatalf("%s turn 3 unexpectedly emitted reset delta or language block (delta=%v):\n%s", sidJaToDefault, jaT3.StateDeltaAppended, jaT3.PromptSent)
+	}
+
+	// Session 2: active "en" -> "" (empty clears preference identically).
+	if err := mgr.RegisterSession(newCfg(sidEnToEmpty, "en")); err != nil {
+		t.Fatalf("RegisterSession %s en: %v", sidEnToEmpty, err)
+	}
+	enT1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidEnToEmpty,
+		TurnSeq:    1,
+		UserPrompt: "turn 1 en",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 1: %v", sidEnToEmpty, err)
+	}
+	if !strings.Contains(enT1.PromptSent, formatResponseLanguageBlock("en")) || enT1.StateDeltaAppended {
+		t.Fatalf("%s turn 1 unexpected prompt/delta (delta=%v):\n%s", sidEnToEmpty, enT1.StateDeltaAppended, enT1.PromptSent)
+	}
+
+	if err := mgr.RegisterSession(newCfg(sidEnToEmpty, "")); err != nil {
+		t.Fatalf("RegisterSession %s empty: %v", sidEnToEmpty, err)
+	}
+	enT2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidEnToEmpty,
+		TurnSeq:    2,
+		UserPrompt: "turn 2 reset to empty",
+	})
+	if err != nil {
+		t.Fatalf("%s turn 2: %v", sidEnToEmpty, err)
+	}
+	if !enT2.StateDeltaAppended ||
+		!strings.Contains(enT2.PromptSent, resetDelta) ||
+		strings.Contains(enT2.PromptSent, "<response-language>") {
+		t.Fatalf("%s turn 2 reset mismatch (delta=%v):\n%s", sidEnToEmpty, enT2.StateDeltaAppended, enT2.PromptSent)
+	}
+	if enT2.FrozenPrefixSHA256 != enT1.FrozenPrefixSHA256 {
+		t.Fatalf("%s frozen_prefix_sha256 drifted: %s -> %s", sidEnToEmpty, enT1.FrozenPrefixSHA256, enT2.FrozenPrefixSHA256)
+	}
+	if mgr.SessionNewCount() != 2 {
+		t.Fatalf("SessionNewCount = %d, want 2", mgr.SessionNewCount())
+	}
+
+	sub.Close()
+	busDeltas := make(map[string][]notify.Event)
+	for ev := range sub.C() {
+		if ev.Kind == "state_delta" {
+			busDeltas[ev.SessionID] = append(busDeltas[ev.SessionID], ev)
+		}
+	}
+
+	for _, sid := range []string{sidJaToDefault, sidEnToEmpty} {
+		var dbSeq, dbCreatedAt int64
+		var dbTurnSeq, dbLayer int
+		var dbSummary string
+		var rowCount int
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta';`, sid,
+		).Scan(&rowCount); err != nil {
+			t.Fatalf("count state_delta for %s: %v", sid, err)
+		}
+		if rowCount != 1 {
+			t.Fatalf("%s db state_delta count = %d, want 1", sid, rowCount)
+		}
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT seq, turn_seq, layer, summary_text, created_at FROM events WHERE session_id = ? AND kind = 'state_delta';`, sid,
+		).Scan(&dbSeq, &dbTurnSeq, &dbLayer, &dbSummary, &dbCreatedAt); err != nil {
+			t.Fatalf("query state_delta row for %s: %v", sid, err)
+		}
+		if dbSeq <= 0 || dbTurnSeq != 2 || dbLayer != 1 || dbSummary != resetDelta {
+			t.Fatalf("%s db row mismatch: seq=%d turn=%d layer=%d summary=%q", sid, dbSeq, dbTurnSeq, dbLayer, dbSummary)
+		}
+		got := busDeltas[sid]
+		if len(got) != 1 {
+			t.Fatalf("%s bus state_delta count = %d, want 1", sid, len(got))
+		}
+		if ev := got[0]; ev.Seq != dbSeq ||
+			ev.SessionID != sid ||
+			ev.TurnSeq != dbTurnSeq ||
+			ev.Layer != dbLayer ||
+			ev.Kind != "state_delta" ||
+			ev.Summary != dbSummary ||
+			ev.CreatedAt != dbCreatedAt {
+			t.Fatalf("%s bus event mismatch: got %+v, want seq=%d turn=%d layer=%d summary=%q created_at=%d",
+				sid, ev, dbSeq, dbTurnSeq, dbLayer, dbSummary, dbCreatedAt)
+		}
+	}
+}
