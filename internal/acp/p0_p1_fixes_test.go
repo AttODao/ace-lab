@@ -1,16 +1,27 @@
 package acp
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/mcp"
+	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/policy"
 )
 
 type stubInlineDriver struct {
@@ -233,5 +244,1516 @@ func TestRunTurnErrorUpdateGuardsNonRunningAttentionState(t *testing.T) {
 	drv2.mu.Unlock()
 	if tc == 0 || nc == 0 || !lu.Equal(fc.Now()) {
 		t.Fatalf("TouchSession did not invoke Touch/NotifyActivity: touch=%d notify=%d lastUsed=%v now=%v (prev=%d/%d)", tc, nc, lu, fc.Now(), beforeTouch, beforeNotify)
+	}
+}
+
+// funcDriver is a deterministic, race-safe EngineDriver + UnattendedSetter test double.
+type funcDriver struct {
+	mu               sync.Mutex
+	clock            config.Clock
+	lastUsed         time.Time
+	acpSIDSeq        int
+	forkSID          string
+	onNewSession     func(ctx context.Context, p DriverSessionParams) (string, error)
+	onForkSession    func(ctx context.Context, p DriverSessionParams) (string, error)
+	onPrompt         func(ctx context.Context, sid string, blocks []PromptContentBlock, call int) (SessionPromptResult, error)
+	onSteer          func(ctx context.Context, sid, text string) (bool, error)
+	onCancel         func(sid string) error
+	onClose          func()
+	promptCalls      int
+	steerCalls       int
+	cancelCalls      int
+	closeCalls       int
+	unattended       atomic.Bool
+	unattendedEvents []bool
+	onUpdate         func(UpdateEvent)
+}
+
+var _ UnattendedSetter = (*funcDriver)(nil)
+
+func (d *funcDriver) PID() int { return 0 }
+func (d *funcDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *funcDriver) Touch() {
+	d.mu.Lock()
+	if d.clock != nil {
+		d.lastUsed = d.clock.Now()
+	}
+	d.mu.Unlock()
+}
+func (d *funcDriver) SetUnattended(v bool) {
+	d.unattended.Store(v)
+	d.mu.Lock()
+	d.unattendedEvents = append(d.unattendedEvents, v)
+	d.mu.Unlock()
+}
+func (d *funcDriver) IsUnattended() bool {
+	return d.unattended.Load()
+}
+func (d *funcDriver) NewSession(ctx context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	d.onUpdate = p.Callbacks.OnUpdate
+	d.acpSIDSeq++
+	seq := d.acpSIDSeq
+	fn := d.onNewSession
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, p)
+	}
+	return fmt.Sprintf("func-acp-sid-%d", seq), nil
+}
+func (d *funcDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	d.onUpdate = p.Callbacks.OnUpdate
+	d.mu.Unlock()
+	return p.ProviderSessionID, nil
+}
+func (d *funcDriver) ForkSession(ctx context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	fn := d.onForkSession
+	forkSID := d.forkSID
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, p)
+	}
+	if forkSID != "" {
+		return forkSID, nil
+	}
+	return "", ErrForkUnsupported
+}
+func (d *funcDriver) Prompt(ctx context.Context, sid string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	d.promptCalls++
+	call := d.promptCalls
+	fn := d.onPrompt
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, sid, blocks, call)
+	}
+	return SessionPromptResult{Text: "ok", StopReason: "end_turn"}, nil
+}
+func (d *funcDriver) Steer(ctx context.Context, sid, text string) (bool, error) {
+	d.mu.Lock()
+	d.steerCalls++
+	fn := d.onSteer
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, sid, text)
+	}
+	return false, nil
+}
+func (d *funcDriver) CancelSession(sid string) error {
+	d.mu.Lock()
+	d.cancelCalls++
+	fn := d.onCancel
+	d.mu.Unlock()
+	if fn != nil {
+		return fn(sid)
+	}
+	return nil
+}
+func (d *funcDriver) Close() {
+	d.mu.Lock()
+	d.closeCalls++
+	fn := d.onClose
+	d.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+func (d *funcDriver) emitUpdate(ev UpdateEvent) {
+	d.mu.Lock()
+	fn := d.onUpdate
+	d.mu.Unlock()
+	if fn != nil {
+		fn(ev)
+	}
+}
+
+type funcMiddleware struct {
+	id           string
+	prePrompt    func(ctx context.Context, mctx MiddlewareContext, prompt string) (string, error)
+	postResponse func(ctx context.Context, mctx MiddlewareContext, response string) (string, error)
+}
+
+func (m *funcMiddleware) ID() string { return m.id }
+func (m *funcMiddleware) PrePrompt(ctx context.Context, mctx MiddlewareContext, prompt string) (string, error) {
+	if m.prePrompt != nil {
+		return m.prePrompt(ctx, mctx, prompt)
+	}
+	return prompt, nil
+}
+func (m *funcMiddleware) PostResponse(ctx context.Context, mctx MiddlewareContext, response string) (string, error) {
+	if m.postResponse != nil {
+		return m.postResponse(ctx, mctx, response)
+	}
+	return response, nil
+}
+
+// A1: Steer arriving during post-turn RunPostResponse / after safety-net drain must fall back
+// to prompt_queue (never stranded in .queue); >5 mid-turn steers return leftover steers in
+// TurnResult.UnconsumedSteers with a clean .queue file.
+func TestA1SteerPostResponseWindowAndUnconsumedSteerCap(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 1, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	steerDir := filepath.Join(runtimeDir, "steer")
+
+	// Subtest 1: steer arriving during RunPostResponse returns Mode="queue" and never creates .queue.
+	sid1 := "s-a1-postresp"
+	seedSessionRow(t, store, sid1, worktree, fc.Now().Unix())
+
+	enteredPostResp := make(chan struct{})
+	releasePostResp := make(chan struct{})
+	drv1 := &funcDriver{
+		clock: fc,
+		onSteer: func(ctx context.Context, acpSID, text string) (bool, error) {
+			if err := EnqueueSteer(ctx, steerDir, acpSID, text); err != nil {
+				return false, err
+			}
+			return true, nil
+		},
+		onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+			return SessionPromptResult{Text: "initial done", StopReason: "end_turn"}, nil
+		},
+	}
+	mw := &funcMiddleware{
+		id: "gate-postresp",
+		postResponse: func(_ context.Context, _ MiddlewareContext, resp string) (string, error) {
+			close(enteredPostResp)
+			<-releasePostResp
+			return resp + " [post]", nil
+		},
+	}
+	prof1 := defaultProfile()
+	prof1.WorkflowPolicy.Middleware = []string{"gate-postresp"}
+
+	mgr1 := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithMiddlewareChain(NewMiddlewareChain(mw)),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv1, nil
+		}),
+	)
+	if err := mgr1.RegisterSession(SessionConfig{
+		SessionID:    sid1,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		Profile:      prof1,
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid1, err)
+	}
+
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+	turnCh := make(chan turnOut, 1)
+	go func() {
+		res, err := mgr1.RunTurn(ctx, TurnRequest{SessionID: sid1, TurnSeq: 1, UserPrompt: "do work"})
+		turnCh <- turnOut{res: res, err: err}
+	}()
+
+	<-enteredPostResp
+	deliv, err := mgr1.Steer(ctx, sid1, "late steer during post-response")
+	if err != nil {
+		t.Fatalf("Steer during RunPostResponse: %v", err)
+	}
+	if deliv.Mode != "queue" || deliv.QueueID == "" || deliv.TurnSeq != 0 {
+		t.Fatalf("Steer during RunPostResponse = %+v, want Mode=queue with QueueID and TurnSeq=0", deliv)
+	}
+	drv1.mu.Lock()
+	steerCalls := drv1.steerCalls
+	drv1.mu.Unlock()
+	if steerCalls != 0 {
+		t.Fatalf("drv1.steerCalls = %d, want 0 (must not steer after safety-net drain)", steerCalls)
+	}
+
+	close(releasePostResp)
+	out1 := <-turnCh
+	if out1.err != nil {
+		t.Fatalf("RunTurn(%s): %v", sid1, out1.err)
+	}
+	if out1.res.AssistantText != "initial done [post]" {
+		t.Fatalf("AssistantText = %q, want %q", out1.res.AssistantText, "initial done [post]")
+	}
+	qPath1, _ := steerPaths(steerDir, out1.res.ACPSessionID)
+	if _, serr := os.Stat(qPath1); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("late steer must never strand .queue file %s (stat err=%v)", qPath1, serr)
+	}
+	queuedPrompt, hasQueued, derr := mgr1.DequeueNextPrompt(ctx, sid1)
+	if derr != nil || !hasQueued || queuedPrompt != "late steer during post-response" {
+		t.Fatalf("DequeueNextPrompt = (%q, %v, %v), want queued late steer", queuedPrompt, hasQueued, derr)
+	}
+
+	// Subtest 2: >5 mid-turn steers return leftover steers in TurnResult.UnconsumedSteers with clean .queue.
+	sid2 := "s-a1-cap"
+	seedSessionRow(t, store, sid2, worktree, fc.Now().Unix())
+	drv2 := &funcDriver{
+		clock: fc,
+		onPrompt: func(pctx context.Context, acpSID string, _ []PromptContentBlock, call int) (SessionPromptResult, error) {
+			switch {
+			case call >= 1 && call <= 5:
+				if err := EnqueueSteer(pctx, steerDir, acpSID, fmt.Sprintf("follow-%d", call)); err != nil {
+					return SessionPromptResult{}, err
+				}
+			case call == 6:
+				if err := EnqueueSteer(pctx, steerDir, acpSID, "leftover-6"); err != nil {
+					return SessionPromptResult{}, err
+				}
+				if err := EnqueueSteer(pctx, steerDir, acpSID, "leftover-7"); err != nil {
+					return SessionPromptResult{}, err
+				}
+			}
+			return SessionPromptResult{Text: fmt.Sprintf("reply-%d", call), StopReason: "end_turn"}, nil
+		},
+	}
+	mgr2 := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv2, nil
+		}),
+	)
+	if err := mgr2.RegisterSession(SessionConfig{
+		SessionID:    sid2,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid2, err)
+	}
+	res2, err := mgr2.RunTurn(ctx, TurnRequest{SessionID: sid2, TurnSeq: 1, UserPrompt: "start"})
+	if err != nil {
+		t.Fatalf("RunTurn(%s): %v", sid2, err)
+	}
+	drv2.mu.Lock()
+	promptCalls2 := drv2.promptCalls
+	drv2.mu.Unlock()
+	if promptCalls2 != 6 {
+		t.Fatalf("promptCalls = %d, want 6 (1 initial + 5 follow-up cap)", promptCalls2)
+	}
+	wantUnconsumed := []string{"leftover-6", "leftover-7"}
+	if !reflect.DeepEqual(res2.UnconsumedSteers, wantUnconsumed) {
+		t.Fatalf("UnconsumedSteers = %v, want %v", res2.UnconsumedSteers, wantUnconsumed)
+	}
+	qPath2, _ := steerPaths(steerDir, res2.ACPSessionID)
+	if _, serr := os.Stat(qPath2); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf(".queue file %s must be unlinked after unconsumed drain (stat err=%v)", qPath2, serr)
+	}
+}
+
+// A2 (part 1): Steers arriving during pre-prompt return Mode="queue"; steers drained/queued
+// during retryable attempt 0 are preserved and injected into attempt 1 prompt.
+func TestA2RetrySteerPreservationAndPrePromptReject(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 2, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	steerDir := filepath.Join(runtimeDir, "steer")
+
+	sidPre := "s-a2-preprompt"
+	seedSessionRow(t, store, sidPre, worktree, fc.Now().Unix())
+	enteredPre := make(chan struct{})
+	releasePre := make(chan struct{})
+	drvPre := &funcDriver{
+		clock:   fc,
+		onSteer: func(_ context.Context, _, _ string) (bool, error) { return true, nil },
+	}
+	mwPre := &funcMiddleware{
+		id: "gate-preprompt",
+		prePrompt: func(_ context.Context, _ MiddlewareContext, p string) (string, error) {
+			close(enteredPre)
+			<-releasePre
+			return p, nil
+		},
+	}
+	profPre := defaultProfile()
+	profPre.WorkflowPolicy.Middleware = []string{"gate-preprompt"}
+	mgrPre := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithMiddlewareChain(NewMiddlewareChain(mwPre)),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drvPre, nil
+		}),
+	)
+	if err := mgrPre.RegisterSession(SessionConfig{
+		SessionID:    sidPre,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		Profile:      profPre,
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sidPre, err)
+	}
+	preDone := make(chan error, 1)
+	go func() {
+		_, err := mgrPre.RunTurn(ctx, TurnRequest{SessionID: sidPre, TurnSeq: 1, UserPrompt: "hello"})
+		preDone <- err
+	}()
+	<-enteredPre
+	preDeliv, err := mgrPre.Steer(ctx, sidPre, "steer during pre-prompt")
+	if err != nil {
+		t.Fatalf("Steer during PrePrompt: %v", err)
+	}
+	if preDeliv.Mode != "queue" || preDeliv.QueueID == "" {
+		t.Fatalf("Steer during PrePrompt = %+v, want Mode=queue", preDeliv)
+	}
+	drvPre.mu.Lock()
+	preSteerCalls := drvPre.steerCalls
+	drvPre.mu.Unlock()
+	if preSteerCalls != 0 {
+		t.Fatalf("drvPre.steerCalls = %d, want 0 during PrePrompt", preSteerCalls)
+	}
+	close(releasePre)
+	if err := <-preDone; err != nil {
+		t.Fatalf("RunTurn(%s): %v", sidPre, err)
+	}
+
+	// Retryable attempt 0 preserves in-memory, hook-drained, and disk-queued steers into attempt 1.
+	sidRetry := "s-a2-retry"
+	seedSessionRow(t, store, sidRetry, worktree, fc.Now().Unix())
+	inAttempt0 := make(chan string, 1)
+	releaseAttempt0 := make(chan struct{})
+	var attempt1Prompt string
+	var factoryCalls atomic.Int32
+	mgrRetry := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			n := factoryCalls.Add(1)
+			return &funcDriver{
+				clock: fc,
+				onNewSession: func(_ context.Context, _ DriverSessionParams) (string, error) {
+					return fmt.Sprintf("retry-acp-%d", n), nil
+				},
+				onSteer: func(_ context.Context, _, _ string) (bool, error) { return true, nil },
+				onPrompt: func(_ context.Context, acpSID string, blocks []PromptContentBlock, _ int) (SessionPromptResult, error) {
+					if n == 1 {
+						inAttempt0 <- acpSID
+						<-releaseAttempt0
+						return SessionPromptResult{}, ErrWorkerCrashed
+					}
+					if len(blocks) > 0 {
+						attempt1Prompt = blocks[0].Text
+					}
+					return SessionPromptResult{Text: "recovered on attempt 1", StopReason: "end_turn"}, nil
+				},
+			}, nil
+		}),
+	)
+	if err := mgrRetry.RegisterSession(SessionConfig{
+		SessionID:    sidRetry,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sidRetry, err)
+	}
+	type retryOut struct {
+		res TurnResult
+		err error
+	}
+	retryCh := make(chan retryOut, 1)
+	go func() {
+		res, rerr := mgrRetry.RunTurn(ctx, TurnRequest{SessionID: sidRetry, TurnSeq: 1, UserPrompt: "primary task"})
+		retryCh <- retryOut{res: res, err: rerr}
+	}()
+
+	acpSID0 := <-inAttempt0
+	dRes, err := mgrRetry.Steer(ctx, sidRetry, "in-memory-steer")
+	if err != nil || dRes.Mode != "steer" || dRes.TurnSeq != 1 {
+		t.Fatalf("Steer attempt 0 = (%+v, %v), want Mode=steer TurnSeq=1", dRes, err)
+	}
+	mgrRetry.RecordSteerDrained(sidRetry, "hook-drained-steer")
+	if err := EnqueueSteer(ctx, steerDir, acpSID0, "disk-queued-steer"); err != nil {
+		t.Fatalf("EnqueueSteer attempt 0: %v", err)
+	}
+	close(releaseAttempt0)
+
+	rOut := <-retryCh
+	if rOut.err != nil {
+		t.Fatalf("RunTurn retry failed: %v", rOut.err)
+	}
+	if rOut.res.Retries != 1 || rOut.res.AssistantText != "recovered on attempt 1" {
+		t.Fatalf("retry result = (retries=%d, text=%q)", rOut.res.Retries, rOut.res.AssistantText)
+	}
+	wantCarried := "[User mid-turn steer]: in-memory-steer\nhook-drained-steer\ndisk-queued-steer"
+	if !strings.Contains(attempt1Prompt, wantCarried) {
+		t.Fatalf("attempt 1 prompt missing carried steers:\ngot:  %q\nwant substring: %q", attempt1Prompt, wantCarried)
+	}
+	oldQPath, _ := steerPaths(steerDir, acpSID0)
+	if _, serr := os.Stat(oldQPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("old attempt 0 .queue %s must be drained/removed (stat err=%v)", oldQPath, serr)
+	}
+	if rOut.res.Trace == nil || len(rOut.res.Trace.Steps) != 3 {
+		t.Fatalf("attempt 1 Trace.Steps = %+v, want 3 preserved steer steps", rOut.res.Trace)
+	}
+}
+
+// A2 (part 2): Cancel and non-retryable errors clean .queue completely.
+func TestA2CancelAndNonRetryableCleanQueue(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 2, 30, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	steerDir := filepath.Join(runtimeDir, "steer")
+
+	sidNonRetry := "s-a2-nonretry"
+	seedSessionRow(t, store, sidNonRetry, worktree, fc.Now().Unix())
+	var nonRetryACPSID string
+	mgrErr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return &funcDriver{
+				clock: fc,
+				onPrompt: func(pctx context.Context, acpSID string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+					nonRetryACPSID = acpSID
+					if err := EnqueueSteer(pctx, steerDir, acpSID, "stranded-on-fatal"); err != nil {
+						return SessionPromptResult{}, err
+					}
+					return SessionPromptResult{}, errors.New("non-retryable fatal error")
+				},
+			}, nil
+		}),
+	)
+	if err := mgrErr.RegisterSession(SessionConfig{
+		SessionID:    sidNonRetry,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sidNonRetry, err)
+	}
+	if _, err := mgrErr.RunTurn(ctx, TurnRequest{SessionID: sidNonRetry, TurnSeq: 1, UserPrompt: "fail"}); err == nil {
+		t.Fatalf("expected non-retryable error from RunTurn(%s)", sidNonRetry)
+	}
+	nrQPath, _ := steerPaths(steerDir, nonRetryACPSID)
+	if _, serr := os.Stat(nrQPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("non-retryable error left .queue %s behind (stat err=%v)", nrQPath, serr)
+	}
+
+	sidCancel := "s-a2-cancel"
+	seedSessionRow(t, store, sidCancel, worktree, fc.Now().Unix())
+	cancelEntered := make(chan string, 1)
+	mgrCancel := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return &funcDriver{
+				clock: fc,
+				onPrompt: func(pctx context.Context, acpSID string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+					if err := EnqueueSteer(pctx, steerDir, acpSID, "stranded-on-cancel"); err != nil {
+						return SessionPromptResult{}, err
+					}
+					cancelEntered <- acpSID
+					<-pctx.Done()
+					return SessionPromptResult{}, pctx.Err()
+				},
+			}, nil
+		}),
+	)
+	if err := mgrCancel.RegisterSession(SessionConfig{
+		SessionID:    sidCancel,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sidCancel, err)
+	}
+	turnCtx, turnCancel := context.WithCancel(ctx)
+	cancelErrCh := make(chan error, 1)
+	go func() {
+		_, cerr := mgrCancel.RunTurn(turnCtx, TurnRequest{SessionID: sidCancel, TurnSeq: 1, UserPrompt: "cancel me"})
+		cancelErrCh <- cerr
+	}()
+	cancelACPSID := <-cancelEntered
+	turnCancel()
+	if cerr := <-cancelErrCh; !errors.Is(cerr, context.Canceled) {
+		t.Fatalf("canceled RunTurn err = %v, want context.Canceled", cerr)
+	}
+	cQPath, _ := steerPaths(steerDir, cancelACPSID)
+	if _, serr := os.Stat(cQPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("canceled turn left .queue %s behind (stat err=%v)", cQPath, serr)
+	}
+}
+
+// A3: StopSession and StopAll respect ctx timeout when a turn/driver hangs on cancel/close,
+// and StopAll clears acpSessionID + cleans .queue when driver == nil.
+func TestA3StopSessionAndStopAllRespectContextTimeoutAndNilDriverCleanup(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 3, 0, 0, 0, time.UTC))
+	steerDir := filepath.Join(runtimeDir, "steer")
+
+	entered1 := make(chan struct{})
+	release1 := make(chan struct{})
+	drv1 := &funcDriver{
+		clock: fc,
+		onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+			close(entered1)
+			<-release1
+			return SessionPromptResult{}, ErrWorkerClosed
+		},
+	}
+	mgr1 := NewWorkerManager(
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv1, nil
+		}),
+	)
+	if err := mgr1.RegisterSession(SessionConfig{
+		SessionID:    "s-a3-stop",
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	turnDone1 := make(chan struct{})
+	go func() {
+		defer close(turnDone1)
+		if _, err := mgr1.RunTurn(ctx, TurnRequest{SessionID: "s-a3-stop", TurnSeq: 1, UserPrompt: "hang"}); err == nil {
+			t.Errorf("expected hanging RunTurn to return error")
+		}
+	}()
+	<-entered1
+
+	expiredCtx, expiredCancel := context.WithDeadline(ctx, time.Now().Add(-time.Millisecond))
+	defer expiredCancel()
+	stopErr := mgr1.StopSession(expiredCtx, "s-a3-stop")
+	if !errors.Is(stopErr, context.DeadlineExceeded) {
+		t.Fatalf("StopSession with expired ctx err = %v, want context.DeadlineExceeded", stopErr)
+	}
+	drv1.mu.Lock()
+	closeCalls1 := drv1.closeCalls
+	drv1.mu.Unlock()
+	if closeCalls1 != 1 {
+		t.Fatalf("drv1.closeCalls = %d, want 1", closeCalls1)
+	}
+	close(release1)
+	<-turnDone1
+
+	entered2 := make(chan struct{})
+	release2 := make(chan struct{})
+	drv2 := &funcDriver{
+		clock: fc,
+		onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+			close(entered2)
+			<-release2
+			return SessionPromptResult{}, ErrWorkerClosed
+		},
+	}
+	mgr2 := NewWorkerManager(
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv2, nil
+		}),
+	)
+	if err := mgr2.RegisterSession(SessionConfig{
+		SessionID:    "s-a3-hang",
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(s-a3-hang): %v", err)
+	}
+	const orphanedACPSID = "acp-orphaned-nil-driver"
+	if err := mgr2.RegisterSession(SessionConfig{
+		SessionID:     "s-a3-nildrv",
+		EngineID:      "eng-stub",
+		EngineSpec:    config.EngineSpec{Kind: "stub"},
+		ModelID:       "m1",
+		ACPSessionRef: orphanedACPSID,
+		WorktreePath:  worktree,
+		RuntimeDir:    runtimeDir,
+		SteerDir:      steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(s-a3-nildrv): %v", err)
+	}
+	if err := EnqueueSteer(ctx, steerDir, orphanedACPSID, "stale steer on nil driver"); err != nil {
+		t.Fatalf("EnqueueSteer(orphaned): %v", err)
+	}
+
+	turnDone2 := make(chan struct{})
+	go func() {
+		defer close(turnDone2)
+		if _, err := mgr2.RunTurn(ctx, TurnRequest{SessionID: "s-a3-hang", TurnSeq: 1, UserPrompt: "hang2"}); err == nil {
+			t.Errorf("expected hanging RunTurn 2 to return error")
+		}
+	}()
+	<-entered2
+
+	stopAllCtx, stopAllCancel := context.WithDeadline(ctx, time.Now().Add(-time.Millisecond))
+	defer stopAllCancel()
+	mgr2.StopAll(stopAllCtx)
+
+	nilMS, err := mgr2.getSession("s-a3-nildrv")
+	if err != nil {
+		t.Fatalf("getSession(s-a3-nildrv): %v", err)
+	}
+	nilMS.mu.Lock()
+	gotACPSID := nilMS.acpSessionID
+	gotDrv := nilMS.driver
+	nilMS.mu.Unlock()
+	if gotACPSID != "" || gotDrv != nil {
+		t.Fatalf("s-a3-nildrv after StopAll = (acpSessionID=%q, driver=%v), want (\"\", nil)", gotACPSID, gotDrv)
+	}
+	orphanQPath, _ := steerPaths(steerDir, orphanedACPSID)
+	if _, serr := os.Stat(orphanQPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("StopAll must clean orphaned .queue %s when driver==nil (stat err=%v)", orphanQPath, serr)
+	}
+
+	close(release2)
+	<-turnDone2
+}
+
+// A4: Middleware FailOpen:true returns context.Canceled (never fails open, 0 warnings),
+// and FailOpen:false wraps underlying errors with %w preserving errors.Is(err, context.Canceled).
+func TestA4MiddlewareCancelNeverFailsOpenAndWrapsWithPercentW(t *testing.T) {
+	reqEntered := make(chan struct{}, 4)
+	releaseHandlers := make(chan struct{})
+	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		reqEntered <- struct{}{}
+		select {
+		case <-r.Context().Done():
+		case <-releaseHandlers:
+		}
+	}))
+	defer func() {
+		close(releaseHandlers)
+		srv.Close()
+	}()
+
+	mwOpen, err := NewMiddlewareFromSpec(config.MiddlewareSpec{
+		ID:       "mw-fail-open",
+		Kind:     "http_json",
+		Endpoint: srv.URL,
+		Stage:    "both",
+		TimeoutS: 10,
+		FailOpen: true,
+	})
+	if err != nil {
+		t.Fatalf("NewMiddlewareFromSpec(open): %v", err)
+	}
+	mwClosed, err := NewMiddlewareFromSpec(config.MiddlewareSpec{
+		ID:       "mw-fail-closed",
+		Kind:     "http_json",
+		Endpoint: srv.URL,
+		Stage:    "both",
+		TimeoutS: 10,
+		FailOpen: false,
+	})
+	if err != nil {
+		t.Fatalf("NewMiddlewareFromSpec(closed): %v", err)
+	}
+
+	var warnCount atomic.Int32
+	chain := NewMiddlewareChain(mwOpen, mwClosed)
+	chain.SetOnWarning(func(_, _ string, _ MiddlewareContext, _ error) {
+		warnCount.Add(1)
+	})
+
+	mctx := MiddlewareContext{SessionID: "s-a4", TurnSeq: 1, RoleID: "implementer", ModelID: "m1"}
+
+	ctx1, cancel1 := context.WithCancel(context.Background())
+	errCh1 := make(chan error, 1)
+	go func() {
+		_, rerr := chain.RunPrePrompt(ctx1, []string{"mw-fail-open"}, mctx, "prompt")
+		errCh1 <- rerr
+	}()
+	<-reqEntered
+	cancel1()
+	if rerr := <-errCh1; !errors.Is(rerr, context.Canceled) {
+		t.Fatalf("FailOpen=true PrePrompt canceled err = %v, want context.Canceled", rerr)
+	}
+
+	ctx2, cancel2 := context.WithCancel(context.Background())
+	errCh2 := make(chan error, 1)
+	go func() {
+		_, rerr := chain.RunPostResponse(ctx2, []string{"mw-fail-open"}, mctx, "response")
+		errCh2 <- rerr
+	}()
+	<-reqEntered
+	cancel2()
+	if rerr := <-errCh2; !errors.Is(rerr, context.Canceled) {
+		t.Fatalf("FailOpen=true PostResponse canceled err = %v, want context.Canceled", rerr)
+	}
+	if got := warnCount.Load(); got != 0 {
+		t.Fatalf("FailOpen=true cancellation emitted %d warnings, want 0", got)
+	}
+
+	ctx3, cancel3 := context.WithCancel(context.Background())
+	errCh3 := make(chan error, 1)
+	go func() {
+		_, rerr := chain.RunPrePrompt(ctx3, []string{"mw-fail-closed"}, mctx, "prompt")
+		errCh3 <- rerr
+	}()
+	<-reqEntered
+	cancel3()
+	if rerr := <-errCh3; !errors.Is(rerr, context.Canceled) {
+		t.Fatalf("FailOpen=false canceled err = %v, want context.Canceled", rerr)
+	}
+
+	sm, ok := mwClosed.(*specMiddleware)
+	if !ok {
+		t.Fatalf("mwClosed type = %T, want *specMiddleware", mwClosed)
+	}
+	_, wrapErr := sm.handleTransportErr(context.Background(), mctx, "pre_prompt", "orig", context.Canceled)
+	if !errors.Is(wrapErr, ErrMiddlewareFailed) || !errors.Is(wrapErr, context.Canceled) {
+		t.Fatalf("FailOpen=false handleTransportErr = %v, want wrapping both ErrMiddlewareFailed and context.Canceled", wrapErr)
+	}
+}
+
+// A5: SetUnattendedMode dynamically updates warm worker IsUnattended(), ensureDriver syncs
+// UnattendedSetter on warm reuse and new driver binding, and RunTurn checks live unattended state.
+func TestA5SetUnattendedModeUpdatesWarmWorkerAndRunTurnLive(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 5, 0, 0, 0, time.UTC))
+
+	w := &Worker{}
+	if w.IsUnattended() {
+		t.Fatal("fresh Worker.IsUnattended() = true, want false")
+	}
+	sd := &acpStdioDriver{worker: w}
+	sd.SetUnattended(true)
+	if !w.IsUnattended() {
+		t.Fatal("after acpStdioDriver.SetUnattended(true), Worker.IsUnattended() = false")
+	}
+	sd.SetUnattended(false)
+	if w.IsUnattended() {
+		t.Fatal("after acpStdioDriver.SetUnattended(false), Worker.IsUnattended() = true")
+	}
+
+	const decisionText = `Done.
+<autonomous-decision>{"topic":"testing","decision":"use barriers","rationale":"deterministic","impact":"low"}</autonomous-decision>`
+
+	inPrompt := make(chan int, 2)
+	releasePrompt := make(chan struct{})
+	var curReleaseMu sync.Mutex
+	curRelease := releasePrompt
+
+	drv := &funcDriver{
+		clock: fc,
+		onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, call int) (SessionPromptResult, error) {
+			inPrompt <- call
+			curReleaseMu.Lock()
+			ch := curRelease
+			curReleaseMu.Unlock()
+			<-ch
+			return SessionPromptResult{Text: decisionText, StopReason: "end_turn"}, nil
+		},
+	}
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	const sid = "s-a5-unattended"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:      sid,
+		EngineID:       "eng-stub",
+		EngineSpec:     config.EngineSpec{Kind: "stub"},
+		ModelID:        "m1",
+		UnattendedMode: false,
+		WorktreePath:   worktree,
+		RuntimeDir:     runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+	outCh := make(chan turnOut, 1)
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "turn 1"})
+		outCh <- turnOut{res: res, err: err}
+	}()
+	if call := <-inPrompt; call != 1 {
+		t.Fatalf("expected prompt call 1, got %d", call)
+	}
+	if drv.IsUnattended() {
+		t.Fatal("driver IsUnattended() = true at start of turn 1, want false")
+	}
+	if err := mgr.SetUnattendedMode(sid, true); err != nil {
+		t.Fatalf("SetUnattendedMode(true): %v", err)
+	}
+	if !drv.IsUnattended() {
+		t.Fatal("SetUnattendedMode(true) did not immediately update warm driver IsUnattended()")
+	}
+	close(releasePrompt)
+	out1 := <-outCh
+	if out1.err != nil {
+		t.Fatalf("RunTurn 1: %v", out1.err)
+	}
+	if len(out1.res.AutonomousDecisions) != 1 || len(out1.res.DecisionErrors) != 0 {
+		t.Fatalf("Turn 1 live unattended parse = (decisions=%+v, errs=%v), want 1 valid decision", out1.res.AutonomousDecisions, out1.res.DecisionErrors)
+	}
+
+	// Simulate warm driver drift before Turn 2; ensureDriver reuse must re-sync UnattendedSetter to true.
+	drv.SetUnattended(false)
+	release2 := make(chan struct{})
+	curReleaseMu.Lock()
+	curRelease = release2
+	curReleaseMu.Unlock()
+	go func() {
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "turn 2"})
+		outCh <- turnOut{res: res, err: err}
+	}()
+	if call := <-inPrompt; call != 2 {
+		t.Fatalf("expected prompt call 2, got %d", call)
+	}
+	if !drv.IsUnattended() {
+		t.Fatal("ensureDriver warm worker reuse did not sync UnattendedSetter to live cfg.UnattendedMode=true")
+	}
+	if err := mgr.SetUnattendedMode(sid, false); err != nil {
+		t.Fatalf("SetUnattendedMode(false): %v", err)
+	}
+	if drv.IsUnattended() {
+		t.Fatal("SetUnattendedMode(false) did not update warm driver IsUnattended() to false")
+	}
+	close(release2)
+	out2 := <-outCh
+	if out2.err != nil {
+		t.Fatalf("RunTurn 2: %v", out2.err)
+	}
+	if len(out2.res.AutonomousDecisions) != 0 {
+		t.Fatalf("Turn 2 live unattended=false parsed %d decisions, want 0", len(out2.res.AutonomousDecisions))
+	}
+}
+
+// A6: DeleteSession stops and removes a session from WorkerManager.sessions without deleting a
+// concurrently re-registered session; ensureDriver rejects RowsAffected()==0 without stale state.
+func TestA6DeleteSessionConcurrentReregisterAndPersistRowGuard(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 6, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+
+	drv1 := &funcDriver{clock: fc}
+	mgr := NewWorkerManager(
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv1, nil
+		}),
+	)
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    "s-a6-del",
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(s-a6-del): %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-a6-del", TurnSeq: 1, UserPrompt: "warm"}); err != nil {
+		t.Fatalf("RunTurn(s-a6-del): %v", err)
+	}
+	if err := mgr.DeleteSession(ctx, "s-a6-del"); err != nil {
+		t.Fatalf("DeleteSession(s-a6-del): %v", err)
+	}
+	if _, err := mgr.getSession("s-a6-del"); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("getSession after DeleteSession err = %v, want ErrSessionNotFound", err)
+	}
+	drv1.mu.Lock()
+	closed1 := drv1.closeCalls
+	drv1.mu.Unlock()
+	if closed1 != 1 || mgr.ActiveWarmWorkers() != 0 {
+		t.Fatalf("after DeleteSession: closeCalls=%d activeWarm=%d, want 1 and 0", closed1, mgr.ActiveWarmWorkers())
+	}
+
+	// Concurrent RegisterSession while DeleteSession is stopping must NOT be deleted.
+	inPrompt := make(chan struct{})
+	releasePrompt := make(chan struct{})
+	inClose := make(chan struct{})
+	releaseClose := make(chan struct{})
+	drv2 := &funcDriver{
+		clock: fc,
+		onPrompt: func(_ context.Context, _ string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+			close(inPrompt)
+			<-releasePrompt
+			return SessionPromptResult{}, ErrWorkerClosed
+		},
+		onClose: func() {
+			close(inClose)
+			<-releaseClose
+		},
+	}
+	mgr2 := NewWorkerManager(
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv2, nil
+		}),
+	)
+	const sidRereg = "s-a6-rereg"
+	if err := mgr2.RegisterSession(SessionConfig{
+		SessionID:    sidRereg,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sidRereg, err)
+	}
+	turnDone := make(chan struct{})
+	go func() {
+		defer close(turnDone)
+		if _, err := mgr2.RunTurn(ctx, TurnRequest{SessionID: sidRereg, TurnSeq: 1, UserPrompt: "run"}); err == nil {
+			t.Errorf("expected stopped RunTurn to return error")
+		}
+	}()
+	<-inPrompt
+
+	delDone := make(chan error, 1)
+	go func() {
+		delDone <- mgr2.DeleteSession(ctx, sidRereg)
+	}()
+	<-inClose
+
+	if err := mgr2.RegisterSession(SessionConfig{
+		SessionID:    sidRereg,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m2-reregistered",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("concurrent RegisterSession(%s): %v", sidRereg, err)
+	}
+	close(releaseClose)
+	close(releasePrompt)
+	<-turnDone
+	if derr := <-delDone; derr != nil {
+		t.Fatalf("DeleteSession(%s): %v", sidRereg, derr)
+	}
+	msRereg, err := mgr2.getSession(sidRereg)
+	if err != nil {
+		t.Fatalf("concurrently re-registered session %s was wrongly deleted: %v", sidRereg, err)
+	}
+	msRereg.mu.Lock()
+	gotModel := msRereg.cfg.ModelID
+	msRereg.mu.Unlock()
+	if gotModel != "m2-reregistered" {
+		t.Fatalf("re-registered session ModelID = %q, want m2-reregistered", gotModel)
+	}
+
+	// ensureDriver checks RowsAffected()==1 when persisting acp_session_ref on a previously persisted
+	// session whose DB row was deleted, rolling back driver + state without leaving stale refs.
+	drv3 := &funcDriver{clock: fc}
+	mgr3 := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv3, nil
+		}),
+	)
+	const sidMissingDB = "s-a6-deleted-db-row"
+	if err := mgr3.RegisterSession(SessionConfig{
+		SessionID:     sidMissingDB,
+		EngineID:      "eng-stub",
+		EngineSpec:    config.EngineSpec{Kind: "stub"},
+		ModelID:       "m1",
+		ACPSessionRef: "prior-persisted-ref",
+		WorktreePath:  worktree,
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sidMissingDB, err)
+	}
+	if _, err := mgr3.RunTurn(ctx, TurnRequest{SessionID: sidMissingDB, TurnSeq: 1, UserPrompt: "hi"}); !errors.Is(err, ErrSessionNotFound) {
+		t.Fatalf("RunTurn with deleted DB session row err = %v, want ErrSessionNotFound", err)
+	}
+	drv3.mu.Lock()
+	closed3 := drv3.closeCalls
+	promptCalls3 := drv3.promptCalls
+	drv3.mu.Unlock()
+	if closed3 != 1 || promptCalls3 != 0 || mgr3.ActiveWarmWorkers() != 0 {
+		t.Fatalf("missing DB row rollback: closeCalls=%d promptCalls=%d activeWarm=%d, want 1/0/0", closed3, promptCalls3, mgr3.ActiveWarmWorkers())
+	}
+	msMissing, err := mgr3.getSession(sidMissingDB)
+	if err != nil {
+		t.Fatalf("getSession(%s): %v", sidMissingDB, err)
+	}
+	msMissing.mu.Lock()
+	staleDrv := msMissing.driver
+	staleSID := msMissing.acpSessionID
+	msMissing.mu.Unlock()
+	if staleDrv != nil || staleSID != "" {
+		t.Fatalf("stale state left after RowsAffected()==0: driver=%v acpSessionID=%q", staleDrv, staleSID)
+	}
+
+	// Ephemeral sessions (e.g. handoff-arch-* / flow:* without a DB row or prior ref) remain runnable.
+	drvEph := &funcDriver{clock: fc}
+	mgrEph := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drvEph, nil
+		}),
+	)
+	if err := mgrEph.RegisterSession(SessionConfig{
+		SessionID:    "handoff-arch-ephemeral",
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(ephemeral): %v", err)
+	}
+	if _, err := mgrEph.RunTurn(ctx, TurnRequest{SessionID: "handoff-arch-ephemeral", TurnSeq: 1, UserPrompt: "summarize"}); err != nil {
+		t.Fatalf("RunTurn(ephemeral) failed: %v", err)
+	}
+}
+
+// A7: Hook-drained steers insert clean separation preventing glued words (word1word2),
+// TextOffset stays exact across \n\n-terminated follow-ups and PostResponse rewrites,
+// and DeliveryResult.TurnSeq is populated accurately.
+func TestA7TextOffsetExactnessSteerSpacingAndDeliveryTurnSeq(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 7, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	steerDir := filepath.Join(runtimeDir, "steer")
+	bus := notify.NewEventBus(64)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	// Subtest 1: Hook-drained steer prevents glued "word1word2" while keeping TextOffset synced.
+	sid1 := "s-a7-spacing"
+	seedSessionRow(t, store, sid1, worktree, fc.Now().Unix())
+	mgr1 := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithEventBus(bus), WithClock(fc))
+	if err := mgr1.RegisterSession(SessionConfig{
+		SessionID:    sid1,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid1, err)
+	}
+	ms1, err := mgr1.getSession(sid1)
+	if err != nil {
+		t.Fatalf("getSession(%s): %v", sid1, err)
+	}
+	mgr1.beginTurnTrace(ms1, sid1, 1)
+	mgr1.handleDriverUpdate(sid1, UpdateEvent{Kind: "agent_message_chunk", Text: "word1"})
+	mgr1.RecordMidTurnSteer(sid1, "redirect now")
+	mgr1.handleDriverUpdate(sid1, UpdateEvent{Kind: "agent_message_chunk", Text: "word2"})
+	mgr1.RecordMidTurnSteer(sid1, "second redirect")
+	mgr1.handleDriverUpdate(sid1, UpdateEvent{Kind: "agent_message_chunk", Text: "word3"})
+	trace1 := mgr1.finalizeTurnTrace(ms1, "word1word2word3", nil)
+	if trace1 == nil {
+		t.Fatal("finalizeTurnTrace returned nil")
+	}
+	const wantSpaced = "word1\n\nword2\n\nword3"
+	if trace1.Text != wantSpaced {
+		t.Fatalf("trace1.Text = %q, want %q (must prevent glued word1word2)", trace1.Text, wantSpaced)
+	}
+	wantSteps1 := []TurnStepTrace{
+		{Kind: "steer", ID: "st-1", Text: "redirect now", TextOffset: utf16Len("word1")},
+		{Kind: "steer", ID: "st-2", Text: "second redirect", TextOffset: utf16Len("word1\n\nword2")},
+	}
+	if !reflect.DeepEqual(trace1.Steps, wantSteps1) {
+		t.Fatalf("trace1.Steps = %+v, want %+v", trace1.Steps, wantSteps1)
+	}
+
+	// Subtest 2: \n\n-terminated follow-up chunks keep exact TextOffset without double separator,
+	// and DeliveryResult.TurnSeq is populated accurately for mid-turn steers vs queued prompts.
+	sid2 := "s-a7-followup"
+	seedSessionRow(t, store, sid2, worktree, fc.Now().Unix())
+	inTurn7 := make(chan struct{})
+	releaseTurn7 := make(chan struct{})
+	var drv2 *funcDriver
+	drv2 = &funcDriver{
+		clock: fc,
+		onSteer: func(sctx context.Context, acpSID, text string) (bool, error) {
+			if err := EnqueueSteer(sctx, steerDir, acpSID, text); err != nil {
+				return false, err
+			}
+			return true, nil
+		},
+		onPrompt: func(_ context.Context, acpSID string, _ []PromptContentBlock, call int) (SessionPromptResult, error) {
+			if call == 1 {
+				chunk := "First part 🚀\n\n"
+				drv2.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: chunk})
+				close(inTurn7)
+				<-releaseTurn7
+				return SessionPromptResult{Text: chunk, StopReason: "end_turn"}, nil
+			}
+			follow := "Second part."
+			drv2.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: follow})
+			return SessionPromptResult{Text: follow, StopReason: "end_turn"}, nil
+		},
+	}
+	mgr2 := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv2, nil
+		}),
+	)
+	if err := mgr2.RegisterSession(SessionConfig{
+		SessionID:    sid2,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid2, err)
+	}
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+	turnCh := make(chan turnOut, 1)
+	go func() {
+		res, rerr := mgr2.RunTurn(ctx, TurnRequest{SessionID: sid2, TurnSeq: 7, UserPrompt: "go"})
+		turnCh <- turnOut{res: res, err: rerr}
+	}()
+	<-inTurn7
+	steerDeliv, err := mgr2.Steer(ctx, sid2, "mid-turn check")
+	if err != nil {
+		t.Fatalf("Steer turn 7: %v", err)
+	}
+	if steerDeliv.Mode != "steer" || steerDeliv.TurnSeq != 7 {
+		t.Fatalf("Steer turn 7 DeliveryResult = %+v, want Mode=steer TurnSeq=7", steerDeliv)
+	}
+	close(releaseTurn7)
+	out2 := <-turnCh
+	if out2.err != nil {
+		t.Fatalf("RunTurn(%s): %v", sid2, out2.err)
+	}
+	const wantMerged = "First part 🚀\n\nSecond part."
+	if out2.res.AssistantText != wantMerged || out2.res.Trace == nil || out2.res.Trace.Text != wantMerged {
+		t.Fatalf("merged text = (assistant=%q, trace=%+v), want %q", out2.res.AssistantText, out2.res.Trace, wantMerged)
+	}
+	if strings.Contains(out2.res.Trace.Text, "\n\n\n\n") {
+		t.Fatalf("Trace.Text has duplicate blank-line separator: %q", out2.res.Trace.Text)
+	}
+	wantOff := utf16Len("First part 🚀\n\n")
+	if len(out2.res.Trace.Steps) == 0 {
+		t.Fatalf("expected recorded steer steps, got none")
+	}
+	for _, st := range out2.res.Trace.Steps {
+		if st.Kind == "steer" && st.TextOffset != wantOff {
+			t.Fatalf("steer step %+v TextOffset = %d, want exact %d", st, st.TextOffset, wantOff)
+		}
+	}
+	afterDeliv, err := mgr2.Steer(ctx, sid2, "after turn queued")
+	if err != nil {
+		t.Fatalf("Steer after turn: %v", err)
+	}
+	if afterDeliv.Mode != "queue" || afterDeliv.TurnSeq != 0 || afterDeliv.QueueID == "" {
+		t.Fatalf("Steer after turn = %+v, want Mode=queue TurnSeq=0", afterDeliv)
+	}
+
+	// Subtest 3: PostResponse shortening synchronizes Trace.Text and clamps TextOffset cleanly.
+	sid3 := "s-a7-postresp-clamp"
+	seedSessionRow(t, store, sid3, worktree, fc.Now().Unix())
+	var drv3 *funcDriver
+	var mgr3 *WorkerManager
+	drv3 = &funcDriver{
+		clock: fc,
+		onPrompt: func(_ context.Context, acpSID string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+			drv3.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "Long streamed prefix"})
+			mgr3.RecordMidTurnSteer(sid3, "steer at 20")
+			drv3.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "tail"})
+			return SessionPromptResult{Text: "Long streamed prefixtail", StopReason: "end_turn"}, nil
+		},
+	}
+	mwShorten := &funcMiddleware{
+		id: "shorten-postresp",
+		postResponse: func(_ context.Context, _ MiddlewareContext, _ string) (string, error) {
+			return "短🚀", nil
+		},
+	}
+	prof3 := defaultProfile()
+	prof3.WorkflowPolicy.Middleware = []string{"shorten-postresp"}
+	mgr3 = NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithMiddlewareChain(NewMiddlewareChain(mwShorten)),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv3, nil
+		}),
+	)
+	if err := mgr3.RegisterSession(SessionConfig{
+		SessionID:    sid3,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		Profile:      prof3,
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid3, err)
+	}
+	res3, err := mgr3.RunTurn(ctx, TurnRequest{SessionID: sid3, TurnSeq: 1, UserPrompt: "shorten"})
+	if err != nil {
+		t.Fatalf("RunTurn(%s): %v", sid3, err)
+	}
+	if res3.Trace == nil || res3.Trace.Text != "短🚀" {
+		t.Fatalf("res3.Trace after PostResponse = %+v, want Text=%q", res3.Trace, "短🚀")
+	}
+	if len(res3.Trace.Steps) != 1 || res3.Trace.Steps[0].TextOffset != utf16Len("短🚀") {
+		t.Fatalf("res3.Trace.Steps = %+v, want TextOffset clamped to %d", res3.Trace.Steps, utf16Len("短🚀"))
+	}
+	if got := clampUTF16Offset("短🚀", 0, 2); got != 3 {
+		t.Fatalf("clampUTF16Offset(\"短🚀\", 0, 2) = %d, want 3", got)
+	}
+}
+
+// A8: QueueStateDelta injects queued deltas into the next turn (even before RegisterSession),
+// and ResolveACPSessionID + shared-driver IPC routing resolves forked child sessions accurately.
+func TestA8QueueStateDeltaAndSharedDriverIPCRouting(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 8, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker)
+
+	const sidDelta = "s-a8-delta"
+	seedSessionRow(t, store, sidDelta, worktree, fc.Now().Unix())
+	drvDelta := &funcDriver{clock: fc}
+	mgrDelta := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drvDelta, nil
+		}),
+	)
+	mgrDelta.QueueStateDelta(sidDelta, "Rewind completed to abc123.")
+	if err := mgrDelta.RegisterSession(SessionConfig{
+		SessionID:    sidDelta,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sidDelta, err)
+	}
+	mgrDelta.QueueStateDelta(sidDelta, "Extra runtime delta.")
+
+	res1, err := mgrDelta.RunTurn(ctx, TurnRequest{SessionID: sidDelta, TurnSeq: 1, UserPrompt: "turn 1"})
+	if err != nil {
+		t.Fatalf("RunTurn 1: %v", err)
+	}
+	if !res1.StateDeltaAppended ||
+		!strings.Contains(res1.PromptSent, "Rewind completed to abc123.") ||
+		!strings.Contains(res1.PromptSent, "Extra runtime delta.") {
+		t.Fatalf("Turn 1 missing queued state deltas: appended=%v prompt=%q", res1.StateDeltaAppended, res1.PromptSent)
+	}
+	res2, err := mgrDelta.RunTurn(ctx, TurnRequest{SessionID: sidDelta, TurnSeq: 2, UserPrompt: "turn 2"})
+	if err != nil {
+		t.Fatalf("RunTurn 2: %v", err)
+	}
+	if res2.StateDeltaAppended || strings.Contains(res2.PromptSent, "Rewind completed to abc123.") {
+		t.Fatalf("Turn 2 unexpectedly re-injected drained delta: appended=%v prompt=%q", res2.StateDeltaAppended, res2.PromptSent)
+	}
+
+	const parentSID = "s-a8-parent"
+	const childSID = "s-a8-child"
+	seedSessionRow(t, store, parentSID, worktree, fc.Now().Unix())
+	seedSessionRow(t, store, childSID, worktree, fc.Now().Unix())
+
+	parentToken, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	sharedDrv := &funcDriver{
+		clock:   fc,
+		forkSID: "acp-shared-child",
+		onNewSession: func(_ context.Context, _ DriverSessionParams) (string, error) {
+			return "acp-shared-parent", nil
+		},
+	}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return sharedDrv, nil
+		}),
+	)
+	parentProf := defaultProfile()
+	parentProf.ContextPolicy.SubtaskPrefixSharing = true
+	parentProf.EnginePassthrough.DisableNativeTools = false
+	parentProf.EditStrategy.Mode = "fuzzy_4stage"
+
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID: parentSID,
+		EngineID:  "eng-stub",
+		EngineSpec: config.EngineSpec{
+			Kind:                "stub",
+			SupportsSessionFork: true,
+		},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      parentProf,
+		WorktreePath: worktree,
+		IPCToken:     parentToken,
+		Mode:         "act",
+		PolicyContext: policy.SessionContext{
+			SessionID:        parentSID,
+			WorktreePath:     worktree,
+			Mode:             "act",
+			EditStrategyMode: "fuzzy_4stage",
+		},
+		RuntimeDir: runtimeDir,
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP(parent): %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: parentSID, TurnSeq: 1, UserPrompt: "warm parent"}); err != nil {
+		t.Fatalf("RunTurn(parent): %v", err)
+	}
+	forkedSID, err := mgr.SpawnReadOnlySubtask(ctx, parentSID, childSID)
+	if err != nil {
+		t.Fatalf("SpawnReadOnlySubtask: %v", err)
+	}
+	if forkedSID != "acp-shared-child" {
+		t.Fatalf("forkedSID = %q, want acp-shared-child", forkedSID)
+	}
+
+	if got, ok := mgr.ResolveACPSessionID("acp-shared-parent"); !ok || got != parentSID {
+		t.Fatalf("ResolveACPSessionID(parent) = (%q, %v), want (%q, true)", got, ok, parentSID)
+	}
+	if got, ok := mgr.ResolveACPSessionID("acp-shared-child"); !ok || got != childSID {
+		t.Fatalf("ResolveACPSessionID(child) = (%q, %v), want (%q, true)", got, ok, childSID)
+	}
+	if got, ok := mgr.ResolveACPSessionID("acp-unknown"); ok || got != "" {
+		t.Fatalf("ResolveACPSessionID(unknown) = (%q, %v), want (\"\", false)", got, ok)
+	}
+
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+
+	callPreToolUse := func(convID string) PreToolUseDecision {
+		t.Helper()
+		body := fmt.Sprintf(`{"tool_name":"invoke_subagent","conversationId":%q,"arguments":{"TypeName":"self","Workspace":"branch"}}`, convID)
+		req := httptest.NewRequest(http.MethodPost, PreToolUseIPCPath, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+parentToken)
+		req.Header.Set("X-Ace-Session-ID", parentSID)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("PreToolUse(%s) status = %d, body = %s", convID, rec.Code, rec.Body.String())
+		}
+		var dec PreToolUseDecision
+		if jerr := json.NewDecoder(rec.Body).Decode(&dec); jerr != nil {
+			t.Fatalf("decode PreToolUse decision: %v", jerr)
+		}
+		return dec
+	}
+	if decParent := callPreToolUse("acp-shared-parent"); decParent.Decision != "allow" {
+		t.Fatalf("PreToolUse(parent) = %+v, want allow", decParent)
+	}
+	if decChild := callPreToolUse("acp-shared-child"); decChild.Decision != "deny" {
+		t.Fatalf("PreToolUse(child) = %+v, want deny (read_only subtask resolved via ResolveACPSessionID)", decChild)
+	}
+
+	parentMS, err := mgr.getSession(parentSID)
+	if err != nil {
+		t.Fatalf("getSession(parent): %v", err)
+	}
+	childMS, err := mgr.getSession(childSID)
+	if err != nil {
+		t.Fatalf("getSession(child): %v", err)
+	}
+	mgr.beginTurnTrace(parentMS, parentSID, 2)
+	mgr.beginTurnTrace(childMS, childSID, 1)
+
+	steerBody := bytes.NewBufferString(`{"conversationId":"acp-shared-child","texts":["focus child only"]}`)
+	steerReq := httptest.NewRequest(http.MethodPost, SteerDrainedIPCPath, steerBody)
+	steerReq.Header.Set("Content-Type", "application/json")
+	steerReq.Header.Set("Authorization", "Bearer "+parentToken)
+	steerReq.Header.Set("X-Ace-Session-ID", parentSID)
+	steerRec := httptest.NewRecorder()
+	mux.ServeHTTP(steerRec, steerReq)
+	if steerRec.Code != http.StatusOK {
+		t.Fatalf("SteerDrained(child) status = %d, body = %s", steerRec.Code, steerRec.Body.String())
+	}
+
+	parentSnap, ok := mgr.ActiveTurnSnapshot(parentSID)
+	if !ok || parentSnap == nil {
+		t.Fatal("expected parent active turn snapshot")
+	}
+	if len(parentSnap.Steps) != 0 {
+		t.Fatalf("parent received child's steer steps: %+v, want 0 steps", parentSnap.Steps)
+	}
+	childSnap, ok := mgr.ActiveTurnSnapshot(childSID)
+	if !ok || childSnap == nil {
+		t.Fatal("expected child active turn snapshot")
+	}
+	if len(childSnap.Steps) != 1 || childSnap.Steps[0].Kind != "steer" || childSnap.Steps[0].Text != "focus child only" {
+		t.Fatalf("childSnap.Steps = %+v, want 1 steer step 'focus child only'", childSnap.Steps)
+	}
+	childMS.steerMu.Lock()
+	childAttemptSteers := append([]string(nil), childMS.attemptSteers...)
+	childMS.steerMu.Unlock()
+	if !reflect.DeepEqual(childAttemptSteers, []string{"focus child only"}) {
+		t.Fatalf("child attemptSteers = %v, want [\"focus child only\"]", childAttemptSteers)
 	}
 }

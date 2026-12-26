@@ -217,6 +217,7 @@ func (m *WorkerManager) evictLRUWithLimit(excludeID string, maxAllowed int) {
 			}
 			ms.mu.Unlock()
 		}
+		m.syncDriverRefsLocked(oldest.d)
 		toClose = append(toClose, oldest.d)
 	}
 	m.mu.Unlock()
@@ -251,6 +252,7 @@ func (m *WorkerManager) ReapIdle() int {
 			}
 			ms.mu.Unlock()
 		}
+		m.syncDriverRefsLocked(slot.d)
 		toClose = append(toClose, slot.d)
 	}
 	m.mu.Unlock()
@@ -295,6 +297,9 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 
 	if existing != nil && !forceNew {
 		existing.Touch()
+		if us, ok := existing.(UnattendedSetter); ok {
+			us.SetUnattended(cfg.UnattendedMode)
+		}
 		if sd, ok := existing.(*acpStdioDriver); ok && existingSID != "" {
 			if serr := sd.syncSessionModelAndMode(ctx, existingSID, cfg.ModelID, cfg.Mode, cfg.Effort); serr != nil {
 				return nil, "", "", false, serr
@@ -312,7 +317,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			ms.acpSessionID = ""
 		}
 		ms.mu.Unlock()
-		refs, anyRunning := m.driverRefsLocked(existing)
+		refs, anyRunning := m.syncDriverRefsLocked(existing)
 		shouldClose = refs == 0 && !anyRunning
 		m.mu.Unlock()
 
@@ -427,12 +432,16 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	}
 
 	m.mu.Lock()
-	if ctx.Err() != nil || m.shuttingDown {
+	stillRegistered := m.sessions[cfg.SessionID] == ms
+	if ctx.Err() != nil || m.shuttingDown || !stillRegistered {
 		m.mu.Unlock()
 		drv.Close()
 		cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
 		if ctx.Err() != nil {
 			return nil, "", "", false, errors.Join(ctx.Err(), cerr)
+		}
+		if !stillRegistered {
+			return nil, "", "", false, errors.Join(fmt.Errorf("%w: %s", ErrSessionNotFound, cfg.SessionID), cerr)
 		}
 		return nil, "", "", false, errors.Join(ErrWorkerClosed, cerr)
 	}
@@ -440,31 +449,59 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	ms.driver = drv
 	ms.acpSessionID = acpSID
 	ms.frozenPrefixSHA256 = prefixSHA
+	liveUnattended := ms.cfg.UnattendedMode
 	ms.mu.Unlock()
+	m.syncDriverRefsLocked(drv)
 	m.mu.Unlock()
+	if us, ok := drv.(UnattendedSetter); ok {
+		us.SetUnattended(liveUnattended)
+	}
 	m.evictLRUWithLimit(cfg.SessionID, m.maxWarm)
 
 	if m.store != nil {
-		if _, err := m.store.Writer().ExecContext(ctx,
-			`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ?, updated_at = ? WHERE id = ?;`,
-			acpSID, prefixSHA, m.clock.Now().Unix(), cfg.SessionID,
-		); err != nil {
+		m.mu.Lock()
+		sameSession := m.sessions[cfg.SessionID] == ms
+		m.mu.Unlock()
+		var persistErr error
+		if !sameSession {
+			persistErr = fmt.Errorf("%w: %s", ErrSessionNotFound, cfg.SessionID)
+		} else {
+			res, err := m.store.Writer().ExecContext(ctx,
+				`UPDATE sessions SET acp_session_ref = ?, frozen_prefix_sha256 = ?, updated_at = ? WHERE id = ?;`,
+				acpSID, prefixSHA, m.clock.Now().Unix(), cfg.SessionID,
+			)
+			if err != nil {
+				persistErr = fmt.Errorf("acp: persist session acp ref: %w", err)
+			} else if rows, rerr := res.RowsAffected(); rerr != nil {
+				persistErr = fmt.Errorf("acp: persist session acp ref rows affected: %w", rerr)
+			} else if rows != 1 {
+				m.mu.Lock()
+				stillSame := m.sessions[cfg.SessionID] == ms
+				m.mu.Unlock()
+				if !stillSame || existingSID != "" {
+					persistErr = fmt.Errorf("%w: %s", ErrSessionNotFound, cfg.SessionID)
+				}
+			}
+		}
+		if persistErr != nil {
 			m.mu.Lock()
 			ms.mu.Lock()
+			detached := false
 			if ms.driver == drv {
 				ms.driver = nil
 				ms.acpSessionID = ""
 				ms.frozenPrefixSHA256 = ""
+				detached = true
 			}
 			ms.mu.Unlock()
-			refs, anyRunning := m.driverRefsLocked(drv)
-			shouldClose := refs == 0 && !anyRunning
+			refs, anyRunning := m.syncDriverRefsLocked(drv)
+			shouldClose := detached && refs == 0 && !anyRunning
 			m.mu.Unlock()
 			if shouldClose {
 				drv.Close()
 			}
 			cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
-			return nil, "", "", false, errors.Join(fmt.Errorf("acp: persist session acp ref: %w", err), cerr)
+			return nil, "", "", false, errors.Join(persistErr, cerr)
 		}
 	}
 	return drv, acpSID, prefixSHA, startedFresh, nil

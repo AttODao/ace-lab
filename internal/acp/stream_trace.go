@@ -5,6 +5,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/procutil"
@@ -90,6 +92,70 @@ func utf16Len(s string) int {
 	return n
 }
 
+func isSteerWordRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r)
+}
+
+func needsSteerTextSeparator(prev, next string) bool {
+	if prev == "" || next == "" {
+		return false
+	}
+	lastR, _ := utf8.DecodeLastRuneInString(prev)
+	firstR, _ := utf8.DecodeRuneInString(next)
+	if lastR == utf8.RuneError || firstR == utf8.RuneError {
+		return false
+	}
+	if unicode.IsSpace(lastR) || unicode.IsSpace(firstR) {
+		return false
+	}
+	return (isSteerWordRune(lastR) || unicode.IsPunct(lastR)) && isSteerWordRune(firstR)
+}
+
+func clampUTF16Offset(s string, minOff, rawOff int) int {
+	total := utf16Len(s)
+	if minOff < 0 {
+		minOff = 0
+	}
+	if minOff > total {
+		minOff = total
+	}
+	off := rawOff
+	if off < minOff {
+		off = minOff
+	}
+	if off > total {
+		off = total
+	}
+	pos := 0
+	for _, r := range s {
+		step := 1
+		if r > 0xFFFF {
+			step = 2
+		}
+		if off > pos && off < pos+step {
+			off = pos + step
+			break
+		}
+		pos += step
+		if pos >= off {
+			break
+		}
+	}
+	return off
+}
+
+func normalizeSteerOffsets(text string, steps []TurnStepTrace) {
+	prev := 0
+	for i := range steps {
+		if steps[i].Kind != "steer" {
+			continue
+		}
+		off := clampUTF16Offset(text, prev, steps[i].TextOffset)
+		steps[i].TextOffset = off
+		prev = off
+	}
+}
+
 type liveTurnState struct {
 	turnSeq              int
 	updateSeq            int64
@@ -99,6 +165,8 @@ type liveTurnState struct {
 	thinkingSpanStartMS  int64
 	reasoning            strings.Builder
 	text                 strings.Builder
+	rawText              strings.Builder
+	needSteerTextSep     bool
 	tools                []TurnToolTrace
 	toolIndex            map[string]int
 	autoToolSeq          int
@@ -130,6 +198,8 @@ func (s *liveTurnState) reset(nowMS int64) int64 {
 	s.thinkingSpanStartMS = 0
 	s.reasoning.Reset()
 	s.text.Reset()
+	s.rawText.Reset()
+	s.needSteerTextSep = false
 	s.tools = nil
 	s.toolIndex = make(map[string]int)
 	s.autoToolSeq = 0
@@ -393,6 +463,29 @@ func (s *liveTurnState) appendThought(reasoning string, nowMS int64) StreamDelta
 	}
 }
 
+func (s *liveTurnState) appendText(text string, nowMS int64) StreamDeltaPayload {
+	s.closeThinkingSpan(nowMS)
+	s.phase = "streaming"
+	s.rawText.WriteString(text)
+	outText := text
+	if s.needSteerTextSep {
+		s.needSteerTextSep = false
+		if needsSteerTextSeparator(s.text.String(), text) {
+			outText = "\n\n" + text
+		}
+	}
+	s.text.WriteString(outText)
+	s.updateSeq++
+	return StreamDeltaPayload{
+		UpdateSeq:  s.updateSeq,
+		DeltaKind:  "text_delta",
+		Phase:      s.phase,
+		Text:       outText,
+		ThinkingMS: s.currentThinkingMS(nowMS),
+		TSMS:       nowMS,
+	}
+}
+
 func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPayload, bool) {
 	switch ev.Kind {
 	case "agent_thought_chunk":
@@ -405,18 +498,7 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 		if ev.Text == "" {
 			return StreamDeltaPayload{}, false
 		}
-		s.closeThinkingSpan(nowMS)
-		s.phase = "streaming"
-		s.text.WriteString(ev.Text)
-		s.updateSeq++
-		return StreamDeltaPayload{
-			UpdateSeq:  s.updateSeq,
-			DeltaKind:  "text_delta",
-			Phase:      s.phase,
-			Text:       ev.Text,
-			ThinkingMS: s.currentThinkingMS(nowMS),
-			TSMS:       nowMS,
-		}, true
+		return s.appendText(ev.Text, nowMS), true
 
 	case "tool_call", "tool_call_update":
 		s.closeThinkingSpan(nowMS)
@@ -537,18 +619,7 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 			return s.appendThought(ev.Reasoning, nowMS), true
 		}
 		if ev.Text != "" {
-			s.closeThinkingSpan(nowMS)
-			s.phase = "streaming"
-			s.text.WriteString(ev.Text)
-			s.updateSeq++
-			return StreamDeltaPayload{
-				UpdateSeq:  s.updateSeq,
-				DeltaKind:  "text_delta",
-				Phase:      s.phase,
-				Text:       ev.Text,
-				ThinkingMS: s.currentThinkingMS(nowMS),
-				TSMS:       nowMS,
-			}, true
+			return s.appendText(ev.Text, nowMS), true
 		}
 		return StreamDeltaPayload{}, false
 	}
@@ -619,10 +690,16 @@ func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText stri
 		u := *usage
 		st.usage = &u
 	}
+	rawStreamText := st.rawText.String()
 	snap := st.snapshot(nowMS, true)
-	if snap.Text == "" && assistantText != "" {
-		snap.Text = assistantText
+	if assistantText != "" {
+		if snap.Text == "" {
+			snap.Text = assistantText
+		} else if assistantText != snap.Text && assistantText != rawStreamText {
+			snap.Text = assistantText
+		}
 	}
+	normalizeSteerOffsets(snap.Text, snap.Steps)
 	ms.activeTurn = nil
 	return snap
 }
@@ -810,7 +887,11 @@ func (m *WorkerManager) RecordMidTurnSteer(sessionID string, texts ...string) {
 		st.closeThinkingSpan(nowMS)
 		st.steerStepSeq++
 		stepID := fmt.Sprintf("st-%d", st.steerStepSeq)
-		off := utf16Len(st.text.String())
+		curText := st.text.String()
+		off := utf16Len(curText)
+		if len(curText) > 0 && !strings.HasSuffix(curText, "\n\n") {
+			st.needSteerTextSep = true
+		}
 		st.steps = append(st.steps, TurnStepTrace{
 			Kind:       "steer",
 			ID:         stepID,
