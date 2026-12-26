@@ -2730,3 +2730,253 @@ func TestLocalExecutorWaitingExecTransitions(t *testing.T) {
 		}
 	})
 }
+
+func TestACPReviewerWorktreeAndReadOnlyPolicyScope(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 6, 6, 10, 0, 0, 0, time.UTC))
+	base, store, bs, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+
+	runtimeDir := filepath.Join(base, "runtime")
+	repoWorktree := filepath.Join(base, "repo-worktree")
+	linkedProject := filepath.Join(base, "linked-project")
+	for _, dir := range []string{runtimeDir, repoWorktree, linkedProject} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	const reviewedContent = "package reviewed\n\nconst Sentinel = \"ok\"\n"
+	const linkedContent = "linked project reference\n"
+	reviewedFile := filepath.Join(repoWorktree, "reviewed.go")
+	linkedFile := filepath.Join(linkedProject, "notes.txt")
+	outsideFile := filepath.Join(runtimeDir, "daemon-runtime.txt")
+	for path, content := range map[string]string{
+		reviewedFile: reviewedContent,
+		linkedFile:   linkedContent,
+		outsideFile:  "runtime secret\n",
+	} {
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	capturePath := filepath.Join(base, "session-new.jsonl")
+	readyFIFO := filepath.Join(base, "rev-ready.fifo")
+	releaseFIFOPath := filepath.Join(base, "rev-release.fifo")
+	makeFIFO(t, readyFIFO)
+	makeFIFO(t, releaseFIFOPath)
+
+	escapedReply, err := json.Marshal(`{"verdict":"pass"}`)
+	if err != nil {
+		t.Fatalf("marshal mock reviewer reply: %v", err)
+	}
+	shReply := "'" + strings.ReplaceAll(string(escapedReply), "'", `'\''`) + "'"
+	mockScript := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%%s\n' "$line" | sed -n 's/.*"id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%%s\n' "$line" > %q.tmp && mv %q.tmp %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"mock-rev-scope-sid"}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf 'armed\n' > %q
+      cat %q >/dev/null
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn","text":%%s}}\n' "$id" %s
+      ;;
+  esac
+done
+`, capturePath, capturePath, capturePath, readyFIFO, releaseFIFOPath, shReply)
+	mockBin := filepath.Join(base, "mock-reviewer-scope.sh")
+	if err := os.WriteFile(mockBin, []byte(mockScript), 0o755); err != nil {
+		t.Fatalf("write mock reviewer bin: %v", err)
+	}
+
+	broker := policy.NewBroker(&config.DaemonConfig{DataDir: filepath.Join(base, "data")})
+	mcpSrv := mcp.NewServer(store, bs, broker, mcp.WithClock(clock))
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(2, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	// Seed BaseCfg with runtimeDir, PrimaryProjectID=nil, and permissive act/fuzzy_4stage
+	// to prove Review overrides worktree/project scope while ALWAYS enforcing read_only/ask_plan.
+	baseCfg := acp.SessionConfig{
+		EngineID: "mock-rev-scope", EngineSpec: config.EngineSpec{Command: mockBin},
+		ModelID: "fake-m", RoleID: config.RoleReviewer,
+		WorktreePath: runtimeDir, RuntimeDir: runtimeDir, SteerDir: filepath.Join(runtimeDir, "steer"),
+		ACECommand: buildFakeACP(t, base), HookBinary: buildFakeACP(t, base),
+		IPCSock: filepath.Join(runtimeDir, "ipc.sock"), Mode: "act",
+		PolicyContext: policy.SessionContext{
+			WorktreePath: runtimeDir, PrimaryProjectID: nil, Mode: "act",
+			EditStrategyMode: "fuzzy_4stage", BlockShellFileMutation: false,
+		},
+	}
+	baseCfg.Profile.EditStrategy.Mode = "fuzzy_4stage"
+	baseCfg.Profile.EditStrategy.MaxSingleEditLines = 500
+
+	rev := &ACPReviewer{Manager: mgr, BaseCfg: baseCfg, MCP: mcpSrv}
+	projID := "proj-reviewed"
+	type reviewOutcome struct {
+		resp ReviewerResponse
+		err  error
+	}
+	reviewCtx, cancelReview := context.WithTimeout(ctx, 10*time.Second)
+	defer cancelReview()
+	revDone := make(chan reviewOutcome, 1)
+	go func() {
+		resp, err := rev.Review(reviewCtx, ReviewerRequest{
+			SessionID: "s-scope-1", Stage: 1, Round: 0,
+			WorktreePath: repoWorktree, PrimaryProjectID: &projID,
+			LinkedProjectPaths: []string{linkedProject},
+			ChangedFiles:       []string{"reviewed.go"}, ChangedLines: 12,
+			Prompt: "Inspect reviewed.go in repoWorktree",
+		})
+		revDone <- reviewOutcome{resp: resp, err: err}
+	}()
+
+	readyCh := make(chan error, 1)
+	go func() { _, rerr := os.ReadFile(readyFIFO); readyCh <- rerr }()
+	released := false
+	defer func() {
+		if !released {
+			cancelReview()
+		}
+	}()
+	select {
+	case rerr := <-readyCh:
+		if rerr != nil {
+			t.Fatalf("wait reviewer readyFIFO: %v", rerr)
+		}
+	case out := <-revDone:
+		releaseFIFO(t, readyFIFO)
+		if rerr := <-readyCh; rerr != nil {
+			t.Errorf("drain readyFIFO after early Review exit: %v", rerr)
+		}
+		t.Fatalf("ACPReviewer.Review exited before prompt: resp=%+v err=%v", out.resp, out.err)
+	case <-reviewCtx.Done():
+		t.Fatalf("timed out waiting for reviewer session/prompt: %v", reviewCtx.Err())
+	}
+
+	rawNew, err := os.ReadFile(capturePath)
+	if err != nil {
+		t.Fatalf("read captured session/new: %v", err)
+	}
+	var rpcNew struct {
+		Method string               `json:"method"`
+		Params acp.SessionNewParams `json:"params"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(rawNew), &rpcNew); err != nil {
+		t.Fatalf("decode session/new frame: %v", err)
+	}
+	if rpcNew.Method != "session/new" || rpcNew.Params.Cwd != repoWorktree {
+		t.Fatalf("session/new method=%q cwd=%q, want session/new cwd=%q", rpcNew.Method, rpcNew.Params.Cwd, repoWorktree)
+	}
+	var revSessionID, revToken string
+	for _, srv := range rpcNew.Params.MCPServers {
+		if srv.Name != "ace" {
+			continue
+		}
+		for _, pair := range srv.Env {
+			switch pair.Name {
+			case "ACE_LAB_SESSION_ID":
+				revSessionID = pair.Value
+			case "ACE_LAB_IPC_TOKEN":
+				revToken = pair.Value
+			}
+		}
+	}
+	if revSessionID == "" || revToken == "" || mcpSrv.Authenticate(revSessionID, "Bearer "+revToken) != 0 {
+		t.Fatalf("invalid reviewer MCP auth: sid=%q tokLen=%d", revSessionID, len(revToken))
+	}
+
+	var livePolicy policy.SessionContext
+	if !mcpSrv.UpdateSessionPolicy(revSessionID, func(pc *policy.SessionContext) { livePolicy = *pc }) {
+		t.Fatalf("reviewer session %q not registered in MCP server", revSessionID)
+	}
+	if livePolicy.WorktreePath != repoWorktree || livePolicy.PrimaryProjectID == nil || *livePolicy.PrimaryProjectID != projID ||
+		len(livePolicy.LinkedProjectPaths) != 1 || livePolicy.LinkedProjectPaths[0] != linkedProject ||
+		livePolicy.Mode != "ask_plan" || livePolicy.EditStrategyMode != "read_only" || !livePolicy.BlockShellFileMutation {
+		t.Fatalf("unexpected live MCP PolicyContext: %+v", livePolicy)
+	}
+
+	callMCPTool := func(id int, name string, args map[string]any) mcp.CallToolResult {
+		t.Helper()
+		rawArgs, merr := json.Marshal(args)
+		if merr != nil {
+			t.Fatalf("marshal args %s: %v", name, merr)
+		}
+		rawParams, perr := json.Marshal(map[string]any{"name": name, "arguments": json.RawMessage(rawArgs)})
+		if perr != nil {
+			t.Fatalf("marshal params %s: %v", name, perr)
+		}
+		resp, hasResp := mcpSrv.HandleRPCMessage(ctx, revSessionID, mcp.RPCRequest{
+			JSONRPC: "2.0", ID: json.RawMessage(strconv.Itoa(id)), Method: "tools/call", Params: rawParams,
+		})
+		if !hasResp || resp.Error != nil {
+			t.Fatalf("HandleRPCMessage %s err: hasResp=%v err=%+v", name, hasResp, resp.Error)
+		}
+		res, ok := resp.Result.(mcp.CallToolResult)
+		if !ok {
+			t.Fatalf("HandleRPCMessage %s result type %T", name, resp.Result)
+		}
+		return res
+	}
+
+	if res := callMCPTool(1, "ace_read", map[string]any{"path": "reviewed.go"}); res.IsError || len(res.Content) == 0 || res.Content[0].Text != reviewedContent {
+		t.Fatalf("ace_read inside repoWorktree failed: %+v", res)
+	}
+	if res := callMCPTool(2, "ace_read", map[string]any{"path": linkedFile}); res.IsError || len(res.Content) == 0 || res.Content[0].Text != linkedContent {
+		t.Fatalf("ace_read inside linkedProject failed: %+v", res)
+	}
+	if res := callMCPTool(3, "ace_read", map[string]any{"path": outsideFile}); !res.IsError {
+		t.Fatalf("ace_read outside allowed roots unexpectedly succeeded: %+v", res)
+	}
+	if res := callMCPTool(4, "ace_edit", map[string]any{"path": "reviewed.go", "old_text": "ok", "new_text": "mutated"}); !res.IsError {
+		t.Fatalf("ace_edit inside read-only reviewer unexpectedly succeeded: %+v", res)
+	}
+	if res := callMCPTool(5, "ace_shell", map[string]any{"cmd": "echo mutated > reviewed.go"}); !res.IsError {
+		t.Fatalf("mutating ace_shell inside read-only reviewer unexpectedly succeeded: %+v", res)
+	}
+	if afterBytes, rerr := os.ReadFile(reviewedFile); rerr != nil || string(afterBytes) != reviewedContent {
+		t.Fatalf("reviewedFile mutated despite read_only/ask_plan: got=%q err=%v", string(afterBytes), rerr)
+	}
+
+	released = true
+	releaseFIFO(t, releaseFIFOPath)
+	out := <-revDone
+	if out.err != nil || out.resp.Verdict != "pass" {
+		t.Fatalf("ACPReviewer.Review unexpected outcome: resp=%+v err=%v", out.resp, out.err)
+	}
+	if status := mcpSrv.Authenticate(revSessionID, "Bearer "+revToken); status != http.StatusForbidden {
+		t.Fatalf("reviewer MCP session not cleaned up: status=%d want 403", status)
+	}
+
+	var capturedReqs []ReviewerRequest
+	capRev := &scriptedReviewer{handler: func(req ReviewerRequest) (ReviewerResponse, error) {
+		capturedReqs = append(capturedReqs, req)
+		return ReviewerResponse{Verdict: "pass"}, nil
+	}}
+	gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}), WithGatePolicy(broker), WithGateReviewer(capRev), WithGateClock(clock))
+	mandatoryProf := config.ModelBehaviorProfile{}
+	mandatoryProf.WorkflowPolicy.ReviewStrictness = "mandatory"
+	pctx := policy.SessionContext{
+		SessionID: "s-runner-scope", PrimaryProjectID: &projID, WorktreePath: repoWorktree,
+		LinkedProjectPaths: []string{linkedProject}, Mode: "ask_plan", EditStrategyMode: "read_only", BlockShellFileMutation: true,
+	}
+	if _, gerr := gr.Run(ctx, GateRunRequest{
+		SessionID: "s-runner-scope", TurnSeq: 1, WorktreePath: repoWorktree,
+		Profile: mandatoryProf, PolicyContext: &pctx, ChangedFiles: []string{"reviewed.go"}, ChangedLines: 10,
+	}); gerr != nil {
+		t.Fatalf("GateRunner.Run scope propagation err: %v", gerr)
+	}
+	if len(capturedReqs) != 2 {
+		t.Fatalf("expected 2 reviewer stages, got %d", len(capturedReqs))
+	}
+	for i, r := range capturedReqs {
+		if r.Stage != i+1 || r.WorktreePath != repoWorktree || r.PrimaryProjectID == nil || *r.PrimaryProjectID != projID ||
+			len(r.LinkedProjectPaths) != 1 || r.LinkedProjectPaths[0] != linkedProject {
+			t.Fatalf("stage %d ReviewerRequest scope mismatch: %+v", i+1, r)
+		}
+	}
+}

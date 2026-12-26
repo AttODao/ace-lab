@@ -30,12 +30,15 @@ var ErrInvalidSelectionChoice = errors.New("gate: invalid or unknown selection c
 
 // ReviewerRequest describes a clean-context 2-stage adversarial review invocation.
 type ReviewerRequest struct {
-	SessionID    string
-	Stage        int // 1 or 2
-	Round        int
-	ChangedFiles []string
-	ChangedLines int
-	Prompt       string
+	SessionID          string
+	Stage              int // 1 or 2
+	Round              int
+	WorktreePath       string
+	PrimaryProjectID   *string
+	LinkedProjectPaths []string
+	ChangedFiles       []string
+	ChangedLines       int
+	Prompt             string
 }
 
 // ReviewerResponse captures one adversarial review stage verdict.
@@ -141,16 +144,35 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 	var allDiscovered []string
 	discoveredSeen := make(map[string]bool)
 
+	worktreePath := req.WorktreePath
+	var primaryProjectID *string
+	var linkedProjectPaths []string
+	if req.PolicyContext != nil {
+		if strings.TrimSpace(worktreePath) == "" {
+			worktreePath = req.PolicyContext.WorktreePath
+		}
+		if req.PolicyContext.PrimaryProjectID != nil {
+			pid := *req.PolicyContext.PrimaryProjectID
+			primaryProjectID = &pid
+		}
+		if len(req.PolicyContext.LinkedProjectPaths) > 0 {
+			linkedProjectPaths = append([]string(nil), req.PolicyContext.LinkedProjectPaths...)
+		}
+	}
+
 	for {
 		rv.Stage1 = ""
 		rv.Stage2 = ""
 		s1, err := g.reviewer.Review(ctx, ReviewerRequest{
-			SessionID:    req.SessionID,
-			Stage:        1,
-			Round:        rounds,
-			ChangedFiles: req.ChangedFiles,
-			ChangedLines: req.ChangedLines,
-			Prompt:       "Stage 1 adversarial review: verify spec consistency, reference integrity, and absence of speculative constants.",
+			SessionID:          req.SessionID,
+			Stage:              1,
+			Round:              rounds,
+			WorktreePath:       worktreePath,
+			PrimaryProjectID:   primaryProjectID,
+			LinkedProjectPaths: append([]string(nil), linkedProjectPaths...),
+			ChangedFiles:       req.ChangedFiles,
+			ChangedLines:       req.ChangedLines,
+			Prompt:             "Stage 1 adversarial review: verify spec consistency, reference integrity, and absence of speculative constants.",
 		})
 		if err != nil {
 			rv.Verdict = "fail"
@@ -164,12 +186,15 @@ func (g *GateRunner) runTwoStageReview(ctx context.Context, req GateRunRequest) 
 			findings = append(findings, s1.Findings...)
 		} else {
 			s2, err2 := g.reviewer.Review(ctx, ReviewerRequest{
-				SessionID:    req.SessionID,
-				Stage:        2,
-				Round:        rounds,
-				ChangedFiles: req.ChangedFiles,
-				ChangedLines: req.ChangedLines,
-				Prompt:       "Stage 2 adversarial review: verify graceful shutdown, locking, UID/CSP/type boundaries.",
+				SessionID:          req.SessionID,
+				Stage:              2,
+				Round:              rounds,
+				WorktreePath:       worktreePath,
+				PrimaryProjectID:   primaryProjectID,
+				LinkedProjectPaths: append([]string(nil), linkedProjectPaths...),
+				ChangedFiles:       req.ChangedFiles,
+				ChangedLines:       req.ChangedLines,
+				Prompt:             "Stage 2 adversarial review: verify graceful shutdown, locking, UID/CSP/type boundaries.",
 			})
 			if err2 != nil {
 				rv.Verdict = "fail"
@@ -267,10 +292,24 @@ func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp Rev
 	cfg.SessionID = fmt.Sprintf("rev-%s-s%d-r%d-%s", req.SessionID, req.Stage, req.Round, ulid.Make().String())
 	cfg.RoleID = config.RoleReviewer
 	cfg.UnattendedMode = false
+	cfg.Mode = "ask_plan"
 	cfg.Profile.EditStrategy.Mode = "read_only"
 	cfg.Profile.EditStrategy.MaxSingleEditLines = 0
-	cfg.PolicyContext.EditStrategyMode = "read_only"
 	cfg.PolicyContext.SessionID = cfg.SessionID
+	cfg.PolicyContext.Mode = "ask_plan"
+	cfg.PolicyContext.EditStrategyMode = "read_only"
+	cfg.PolicyContext.BlockShellFileMutation = true
+	if wt := strings.TrimSpace(req.WorktreePath); wt != "" {
+		cfg.WorktreePath = wt
+		cfg.PolicyContext.WorktreePath = wt
+	}
+	if req.PrimaryProjectID != nil {
+		pid := *req.PrimaryProjectID
+		cfg.PolicyContext.PrimaryProjectID = &pid
+	}
+	if len(req.LinkedProjectPaths) > 0 {
+		cfg.PolicyContext.LinkedProjectPaths = append([]string(nil), req.LinkedProjectPaths...)
+	}
 	cleanup, merr := prepareCleanSessionMCP(a.MCP, &cfg)
 	if merr != nil {
 		return ReviewerResponse{}, merr
