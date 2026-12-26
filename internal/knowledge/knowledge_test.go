@@ -1229,14 +1229,16 @@ func TestLintKnowledgeDirSkillTriggerCue(t *testing.T) {
 
 func TestLintKnowledgeDirSkillLocalScripts(t *testing.T) {
 	refForms := []struct {
-		name string
-		body string
+		name      string
+		body      string
+		wantError bool
 	}{
-		{"backtick_scripts", "---\ndescription: Helper skill.\n---\nRun `scripts/foo.py` to check.\n"},
-		{"backtick_dot_scripts", "---\ndescription: Helper skill.\n---\nRun `python3 ./scripts/foo.py --strict`.\n"},
-		{"fenced_dot_scripts", "---\ndescription: Helper skill.\n---\n```bash\n./scripts/foo.py\n```\n"},
-		{"markdown_link_scripts", "---\ndescription: Helper skill.\n---\nSee [helper](scripts/foo.py).\n"},
-		{"markdown_link_dot_scripts", "---\ndescription: Helper skill.\n---\nSee [helper](./scripts/foo.py).\n"},
+		{"backtick_scripts", "---\ndescription: Helper skill.\n---\nRun `scripts/foo.py` to check.\n", false},
+		{"backtick_dot_scripts", "---\ndescription: Helper skill.\n---\nRun `python3 ./scripts/foo.py --strict`.\n", false},
+		{"fenced_dot_scripts", "---\ndescription: Helper skill.\n---\n```bash\n./scripts/foo.py\n```\n", false},
+		{"markdown_link_scripts", "---\ndescription: Helper skill.\n---\nSee [helper](scripts/foo.py).\n", true},
+		{"markdown_link_dot_scripts", "---\ndescription: Helper skill.\n---\nSee [helper](./scripts/foo.py).\n", true},
+		{"markdown_link_and_backtick", "---\ndescription: Helper skill.\n---\nSee [helper](scripts/foo.py) or run `scripts/foo.py`.\n", true},
 	}
 
 	for _, tc := range refForms {
@@ -1254,14 +1256,26 @@ func TestLintKnowledgeDirSkillLocalScripts(t *testing.T) {
 			if err != nil {
 				t.Fatalf("LintKnowledgeDir err: %v", err)
 			}
-			if !errors.Is(rep.Err(), knowledge.ErrBrokenMarkdownLink) {
-				t.Fatalf("expected ErrBrokenMarkdownLink, got %v", rep.Err())
-			}
-			if len(rep.Errors) != 1 || rep.Errors[0].Rule != "missing_skill_script" || rep.Errors[0].Path != skillMD {
-				t.Fatalf("got errors %+v, want 1 missing_skill_script for %s", rep.Errors, skillMD)
+			if tc.wantError {
+				if !errors.Is(rep.Err(), knowledge.ErrBrokenMarkdownLink) {
+					t.Fatalf("expected ErrBrokenMarkdownLink, got %v", rep.Err())
+				}
+				if len(rep.Errors) != 1 || rep.Errors[0].Rule != "missing_skill_script" || rep.Errors[0].Path != skillMD {
+					t.Fatalf("got errors %+v, want 1 missing_skill_script for %s", rep.Errors, skillMD)
+				}
+				if len(rep.Warnings) != 0 {
+					t.Fatalf("expected 0 warnings when markdown link already errors, got %+v", rep.Warnings)
+				}
+			} else {
+				if rep.Err() != nil {
+					t.Fatalf("code-span scripts/ mention must be non-blocking warning, got error: %v", rep.Err())
+				}
+				if len(rep.Warnings) != 1 || rep.Warnings[0].Rule != "missing_skill_script" || rep.Warnings[0].Path != skillMD {
+					t.Fatalf("got warnings %+v, want 1 missing_skill_script warning for %s", rep.Warnings, skillMD)
+				}
 			}
 
-			// Creating <skillDir>/scripts/foo.py makes the exact same SKILL.md pass cleanly.
+			// Creating <skillDir>/scripts/foo.py makes the exact same SKILL.md pass cleanly with 0 errors and 0 warnings.
 			scriptsDir := filepath.Join(skillDir, "scripts")
 			if err := os.MkdirAll(scriptsDir, 0o755); err != nil {
 				t.Fatalf("mkdir scripts dir: %v", err)
@@ -1299,6 +1313,9 @@ func TestLintKnowledgeDirSkillLocalScripts(t *testing.T) {
 		}
 		if rep.Err() != nil {
 			t.Fatalf("expected 0 errors for non-local script paths, got %v", rep.Err())
+		}
+		if len(rep.Warnings) != 0 {
+			t.Fatalf("expected 0 warnings for non-local script paths, got %+v", rep.Warnings)
 		}
 	})
 }
