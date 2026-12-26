@@ -181,15 +181,27 @@ func runRealACPWireHelperProcess() int {
 							{"id": "plan", "name": "Plan"},
 						}
 					}
+					modelsPayload := map[string]any{
+						"currentModelId": "default-model",
+						"availableModels": []map[string]string{
+							{"modelId": "default-model", "name": "Default"},
+							{"modelId": "target-model-pro", "name": "Target Pro"},
+						},
+					}
+					if mode == "model_effort_fallback" {
+						modelsPayload = map[string]any{
+							"currentModelId": "alpha-model-high",
+							"availableModels": []map[string]string{
+								{"modelId": "alpha-model-low", "name": "Alpha Low"},
+								{"modelId": "alpha-model-medium", "name": "Alpha Medium"},
+								{"modelId": "alpha-model-high", "name": "Alpha High"},
+								{"modelId": "alpha-model-xhigh", "name": "Alpha XHigh"},
+							},
+						}
+					}
 					if rerr := replyResult(msg.ID, map[string]any{
 						"sessionId": "agy-sess-1",
-						"models": map[string]any{
-							"currentModelId": "default-model",
-							"availableModels": []map[string]string{
-								{"modelId": "default-model", "name": "Default"},
-								{"modelId": "target-model-pro", "name": "Target Pro"},
-							},
-						},
+						"models":    modelsPayload,
 						"modes": map[string]any{
 							"currentModeId":  "default",
 							"availableModes": modes,
@@ -347,7 +359,7 @@ func runRealACPWireHelperProcess() int {
 							if rerr := replyResult(reqID, map[string]any{"stopReason": "end_turn"}); rerr != nil {
 								return
 							}
-						case "no_accept_edits":
+						case "no_accept_edits", "model_effort_fallback":
 							if uerr := sendRawUpdate(fmt.Sprintf(`{"sessionId":%q,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"ok"}}}`, sid)); uerr != nil {
 								return
 							}
@@ -1057,5 +1069,253 @@ drainRetry:
 	wantRetryKinds := []string{"turn_start", "turn_reset", "text_delta"}
 	if !reflect.DeepEqual(retryKinds, wantRetryKinds) {
 		t.Fatalf("retryKinds = %v, want %v", retryKinds, wantRetryKinds)
+	}
+}
+
+func TestConfigOptionUpdateDecodeAndModelEffortFallback(t *testing.T) {
+	// 1. UpdateEvent decodes sessionUpdate == "config_option_update" without touching Text/Reasoning.
+	var cfgEv UpdateEvent
+	if err := json.Unmarshal([]byte(`{
+		"sessionId": "s-cfg",
+		"update": {
+			"sessionUpdate": "config_option_update",
+			"configOptions": [
+				{
+					"id": "thought_level",
+					"category": "thought_level",
+					"type": "select",
+					"currentValue": "xhigh",
+					"options": [
+						{"value": "low", "name": "Low"},
+						{"value": "xhigh", "name": "XHigh"}
+					]
+				}
+			]
+		}
+	}`), &cfgEv); err != nil {
+		t.Fatalf("unmarshal config_option_update: %v", err)
+	}
+	if cfgEv.SessionID != "s-cfg" || cfgEv.Kind != "config_option_update" || cfgEv.Text != "" || cfgEv.Reasoning != "" {
+		t.Fatalf("cfgEv header = %+v", cfgEv)
+	}
+	if len(cfgEv.ConfigOptions) != 1 || cfgEv.ConfigOptions[0].ID != "thought_level" || cfgEv.ConfigOptions[0].CurrentValue != "xhigh" || len(cfgEv.ConfigOptions[0].Options) != 2 {
+		t.Fatalf("cfgEv.ConfigOptions = %+v", cfgEv.ConfigOptions)
+	}
+
+	// 2. When engine advertises no configOptions, SetEffort falls back to <baseModel>-<effort> model variant.
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	sid := "s-model-effort-fallback"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	capFile := filepath.Join(base, "model-effort-fallback.jsonl")
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "agy-real",
+		EngineSpec: config.EngineSpec{
+			Command: os.Args[0],
+			Env: map[string]string{
+				"ACE_REAL_ACP_WIRE_HELPER": "1",
+				"ACE_REAL_ACP_SCENARIO":    "model_effort_fallback",
+				"ACE_REAL_ACP_CAPTURE":     capFile,
+			},
+		},
+		ModelID:      "alpha-model-high",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+		Effort:       "xhigh",
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "turn 1"}); err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	pid1 := mgr.WorkerPID(sid)
+	if pid1 <= 0 {
+		t.Fatalf("WorkerPID = %d, want > 0", pid1)
+	}
+
+	if err := mgr.UpdateSessionEffort(ctx, sid, "low"); err != nil {
+		t.Fatalf("UpdateSessionEffort(low): %v", err)
+	}
+	if gotPID := mgr.WorkerPID(sid); gotPID != pid1 {
+		t.Fatalf("WorkerPID changed on model fallback effort update: got %d, want %d", gotPID, pid1)
+	}
+
+	// Turn 2 on the warm worker must NOT revert or emit redundant session/set_model calls.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "turn 2"}); err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+
+	recs := readRealACPCapture(t, capFile)
+	var setModels []string
+	for _, r := range recs {
+		if r.Method == "session/set_model" {
+			var p SessionSetModelParams
+			if err := json.Unmarshal(r.Params, &p); err != nil {
+				t.Fatalf("unmarshal set_model: %v", err)
+			}
+			setModels = append(setModels, p.ModelID)
+		}
+	}
+	wantModels := []string{"alpha-model-xhigh", "alpha-model-low"}
+	if !reflect.DeepEqual(setModels, wantModels) {
+		t.Fatalf("session/set_model sequence = %v, want %v", setModels, wantModels)
+	}
+}
+
+func TestInterleavedTurnTraceStepsAndThoughtDeltaStepID(t *testing.T) {
+	fc := config.NewFakeClock(time.Unix(1700000000, 0))
+	bus := notify.NewEventBus(64)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	mgr := NewWorkerManager(WithEventBus(bus), WithClock(fc))
+	sid := "s-interleaved-steps"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "stub",
+		ModelID:   "m1",
+		RoleID:    config.RoleImplementer,
+		Profile:   defaultProfile(),
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession: %v", err)
+	}
+
+	// Sequence: Thought 1 -> Tool 1 (pending -> completed) -> Thought 2 -> MCP Tool 2 -> Thought 3 -> Text
+	mgr.beginTurnTrace(ms, sid, 1)
+
+	// Thought 1 (2 chunks, 100ms apart)
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "Thought 1a "})
+	fc.Advance(100 * time.Millisecond)
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "Thought 1b"})
+	fc.Advance(50 * time.Millisecond)
+
+	// Tool 1 (auto ID tc-1: pending -> completed; update must NOT append duplicate step)
+	mgr.handleDriverUpdate(sid, UpdateEvent{
+		Kind:     "tool_call",
+		ToolName: "read_file",
+		ToolKind: "read",
+		Status:   "pending",
+	})
+	fc.Advance(200 * time.Millisecond)
+	mgr.handleDriverUpdate(sid, UpdateEvent{
+		Kind:     "tool_call_update",
+		ToolName: "read_file",
+		Status:   "completed",
+	})
+	fc.Advance(50 * time.Millisecond)
+
+	// Thought 2
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "Thought 2"})
+	fc.Advance(120 * time.Millisecond)
+
+	// MCP Tool 2 (auto ID mcp-2)
+	mgr.RecordMCPToolCall(sid, "ace_read", `{"path":"a.go"}`, "package a", false, fc.Now().UnixMilli(), 15)
+	fc.Advance(30 * time.Millisecond)
+
+	// Thought 3
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "Thought 3"})
+	fc.Advance(80 * time.Millisecond)
+
+	// Mid-turn snapshot deep-copy isolation check
+	midSnap, ok := mgr.ActiveTurnSnapshot(sid)
+	if !ok || midSnap == nil {
+		t.Fatalf("expected active turn snapshot")
+	}
+	if len(midSnap.Steps) != 5 || midSnap.Steps[4].ID != "th-3" || midSnap.Steps[4].ThinkingMS != 80 {
+		t.Fatalf("midSnap.Steps = %+v", midSnap.Steps)
+	}
+	midSnap.Steps[0].Text = "MUTATED"
+
+	// Final assistant text
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "Final answer"})
+
+	trace := mgr.finalizeTurnTrace(ms, "Final answer", nil)
+	if trace == nil {
+		t.Fatalf("expected finalized TurnTrace")
+	}
+
+	wantSteps := []TurnStepTrace{
+		{Kind: "thinking", ID: "th-1", Text: "Thought 1a Thought 1b", ThinkingMS: 150},
+		{Kind: "tool", ID: "tc-1"},
+		{Kind: "thinking", ID: "th-2", Text: "Thought 2", ThinkingMS: 120},
+		{Kind: "tool", ID: "mcp-2"},
+		{Kind: "thinking", ID: "th-3", Text: "Thought 3", ThinkingMS: 80},
+	}
+	if !reflect.DeepEqual(trace.Steps, wantSteps) {
+		t.Fatalf("trace.Steps = %+v, want %+v", trace.Steps, wantSteps)
+	}
+	if trace.Reasoning != "Thought 1a Thought 1bThought 2Thought 3" {
+		t.Fatalf("trace.Reasoning = %q, want concatenated reasoning", trace.Reasoning)
+	}
+	if trace.ThinkingMS != 350 {
+		t.Fatalf("trace.ThinkingMS = %d, want 350", trace.ThinkingMS)
+	}
+	if len(trace.ToolCalls) != 2 || trace.ToolCalls[0].ID != "tc-1" || trace.ToolCalls[0].Status != "completed" ||
+		trace.ToolCalls[1].ID != "mcp-2" || trace.ToolCalls[1].Name != "ace_read" {
+		t.Fatalf("trace.ToolCalls = %+v, want [tc-1(completed), mcp-2(ace_read)]", trace.ToolCalls)
+	}
+
+	// Verify emitted stream_delta frames carry step_id and step_thinking_ms on thought_delta.
+	type thoughtMeta struct {
+		stepID         string
+		stepThinkingMS int64
+		text           string
+	}
+	var gotThoughtDeltas []thoughtMeta
+drainSteps:
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind != "stream_delta" {
+				continue
+			}
+			var dp StreamDeltaPayload
+			if err := json.Unmarshal([]byte(ev.Payload), &dp); err != nil {
+				t.Fatalf("unmarshal stream_delta: %v", err)
+			}
+			if dp.DeltaKind == "thought_delta" {
+				gotThoughtDeltas = append(gotThoughtDeltas, thoughtMeta{
+					stepID:         dp.StepID,
+					stepThinkingMS: dp.StepThinkingMS,
+					text:           dp.Text,
+				})
+			}
+		default:
+			break drainSteps
+		}
+	}
+	wantThoughtDeltas := []thoughtMeta{
+		{stepID: "th-1", stepThinkingMS: 0, text: "Thought 1a "},
+		{stepID: "th-1", stepThinkingMS: 100, text: "Thought 1b"},
+		{stepID: "th-2", stepThinkingMS: 0, text: "Thought 2"},
+		{stepID: "th-3", stepThinkingMS: 0, text: "Thought 3"},
+	}
+	if !reflect.DeepEqual(gotThoughtDeltas, wantThoughtDeltas) {
+		t.Fatalf("thought_delta stream metadata = %+v, want %+v", gotThoughtDeltas, wantThoughtDeltas)
+	}
+
+	// Verify reset() clears steps and restarts step numbering at th-1.
+	mgr.beginTurnTrace(ms, sid, 2)
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "before reset"})
+	mgr.resetTurnTrace(ms, sid)
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "after reset"})
+	resetTrace := mgr.finalizeTurnTrace(ms, "done", nil)
+	if len(resetTrace.Steps) != 1 || resetTrace.Steps[0].ID != "th-1" || resetTrace.Steps[0].Text != "after reset" {
+		t.Fatalf("after reset Steps = %+v, want single th-1 'after reset'", resetTrace.Steps)
 	}
 }

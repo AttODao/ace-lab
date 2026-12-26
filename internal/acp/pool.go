@@ -296,7 +296,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	if existing != nil && !forceNew {
 		existing.Touch()
 		if sd, ok := existing.(*acpStdioDriver); ok && existingSID != "" {
-			if serr := sd.syncSessionModelAndMode(ctx, existingSID, cfg.ModelID, cfg.Mode); serr != nil {
+			if serr := sd.syncSessionModelAndMode(ctx, existingSID, cfg.ModelID, cfg.Mode, cfg.Effort); serr != nil {
 				return nil, "", "", false, serr
 			}
 		}
@@ -375,6 +375,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		ProviderSessionID: existingSID,
 		ModelID:           cfg.ModelID,
 		Mode:              cfg.Mode,
+		Effort:            cfg.Effort,
 		WorktreePath:      cfg.WorktreePath,
 		StaticPrefix:      cfg.StaticPrefix,
 		MCPServers:        servers,

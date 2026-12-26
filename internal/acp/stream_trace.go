@@ -37,6 +37,14 @@ type TurnToolTrace struct {
 	DiffPatch     string         `json:"diff_patch,omitempty"`
 }
 
+// TurnStepTrace records one interleaved thinking or tool step in chronological order.
+type TurnStepTrace struct {
+	Kind       string `json:"kind"`                  // "thinking" | "tool"
+	ID         string `json:"id"`                    // "th-1", "th-2", ... or TurnToolTrace.ID
+	Text       string `json:"text,omitempty"`        // populated when Kind == "thinking"
+	ThinkingMS int64  `json:"thinking_ms,omitempty"` // duration of this thinking segment
+}
+
 // TurnTrace captures structured reasoning, tool calls, timing, and token usage for a turn.
 type TurnTrace struct {
 	V           int                 `json:"v"`
@@ -49,45 +57,53 @@ type TurnTrace struct {
 	Reasoning   string              `json:"reasoning,omitempty"`
 	Text        string              `json:"text,omitempty"`
 	ToolCalls   []TurnToolTrace     `json:"tool_calls,omitempty"`
+	Steps       []TurnStepTrace     `json:"steps,omitempty"`
 	Usage       *SessionPromptUsage `json:"usage,omitempty"`
 	ContextPct  int                 `json:"context_pct,omitempty"`
 }
 
 // StreamDeltaPayload is the JSON payload serialized into ephemeral stream_delta EventBus events.
 type StreamDeltaPayload struct {
-	UpdateSeq  int64          `json:"update_seq"`
-	DeltaKind  string         `json:"delta_kind"` // "turn_start"|"turn_reset"|"thought_delta"|"text_delta"|"tool_upsert"|"usage"
-	Phase      string         `json:"phase"`
-	Text       string         `json:"text,omitempty"`
-	Tool       *TurnToolTrace `json:"tool,omitempty"`
-	ThinkingMS int64          `json:"thinking_ms,omitempty"`
-	ContextPct int            `json:"context_pct,omitempty"`
-	TSMS       int64          `json:"ts_ms"`
+	UpdateSeq      int64          `json:"update_seq"`
+	DeltaKind      string         `json:"delta_kind"` // "turn_start"|"turn_reset"|"thought_delta"|"text_delta"|"tool_upsert"|"usage"
+	Phase          string         `json:"phase"`
+	Text           string         `json:"text,omitempty"`
+	Tool           *TurnToolTrace `json:"tool,omitempty"`
+	ThinkingMS     int64          `json:"thinking_ms,omitempty"`
+	StepID         string         `json:"step_id,omitempty"`
+	StepThinkingMS int64          `json:"step_thinking_ms,omitempty"`
+	ContextPct     int            `json:"context_pct,omitempty"`
+	TSMS           int64          `json:"ts_ms"`
 }
 
 type liveTurnState struct {
-	turnSeq             int
-	updateSeq           int64
-	phase               string
-	startedAtMS         int64
-	thinkingAccMS       int64
-	thinkingSpanStartMS int64
-	reasoning           strings.Builder
-	text                strings.Builder
-	tools               []TurnToolTrace
-	toolIndex           map[string]int
-	autoToolSeq         int
-	usage               *SessionPromptUsage
-	contextPct          int
+	turnSeq              int
+	updateSeq            int64
+	phase                string
+	startedAtMS          int64
+	thinkingAccMS        int64
+	thinkingSpanStartMS  int64
+	reasoning            strings.Builder
+	text                 strings.Builder
+	tools                []TurnToolTrace
+	toolIndex            map[string]int
+	autoToolSeq          int
+	steps                []TurnStepTrace
+	thoughtStepSeq       int
+	activeThoughtIdx     int
+	activeThoughtStartMS int64
+	usage                *SessionPromptUsage
+	contextPct           int
 }
 
 func newLiveTurnState(turnSeq int, nowMS int64) *liveTurnState {
 	return &liveTurnState{
-		turnSeq:     turnSeq,
-		updateSeq:   1,
-		phase:       "starting",
-		startedAtMS: nowMS,
-		toolIndex:   make(map[string]int),
+		turnSeq:          turnSeq,
+		updateSeq:        1,
+		phase:            "starting",
+		startedAtMS:      nowMS,
+		toolIndex:        make(map[string]int),
+		activeThoughtIdx: -1,
 	}
 }
 
@@ -102,6 +118,10 @@ func (s *liveTurnState) reset(nowMS int64) int64 {
 	s.tools = nil
 	s.toolIndex = make(map[string]int)
 	s.autoToolSeq = 0
+	s.steps = nil
+	s.thoughtStepSeq = 0
+	s.activeThoughtIdx = -1
+	s.activeThoughtStartMS = 0
 	s.usage = nil
 	s.contextPct = 0
 	return s.updateSeq
@@ -114,6 +134,13 @@ func (s *liveTurnState) closeThinkingSpan(nowMS int64) {
 		}
 		s.thinkingSpanStartMS = 0
 	}
+	if s.activeThoughtIdx >= 0 && s.activeThoughtIdx < len(s.steps) {
+		if delta := nowMS - s.activeThoughtStartMS; delta > s.steps[s.activeThoughtIdx].ThinkingMS {
+			s.steps[s.activeThoughtIdx].ThinkingMS = delta
+		}
+	}
+	s.activeThoughtIdx = -1
+	s.activeThoughtStartMS = 0
 }
 
 func (s *liveTurnState) currentThinkingMS(nowMS int64) int64 {
@@ -146,6 +173,16 @@ func (s *liveTurnState) snapshot(nowMS int64, includeText bool) *TurnTrace {
 			tools[i] = cloneTurnToolTrace(tc)
 		}
 	}
+	var steps []TurnStepTrace
+	if len(s.steps) > 0 {
+		steps = make([]TurnStepTrace, len(s.steps))
+		copy(steps, s.steps)
+		if s.activeThoughtIdx >= 0 && s.activeThoughtIdx < len(steps) {
+			if delta := nowMS - s.activeThoughtStartMS; delta > steps[s.activeThoughtIdx].ThinkingMS {
+				steps[s.activeThoughtIdx].ThinkingMS = delta
+			}
+		}
+	}
 	var usageCopy *SessionPromptUsage
 	if s.usage != nil {
 		u := *s.usage
@@ -166,6 +203,7 @@ func (s *liveTurnState) snapshot(nowMS int64, includeText bool) *TurnTrace {
 		Reasoning:   s.reasoning.String(),
 		Text:        text,
 		ToolCalls:   tools,
+		Steps:       steps,
 		Usage:       usageCopy,
 		ContextPct:  s.contextPct,
 	}
@@ -303,26 +341,49 @@ func applyToolBlocksToTrace(tc *TurnToolTrace, blocks []ToolContentBlock) {
 	}
 }
 
+func (s *liveTurnState) appendThought(reasoning string, nowMS int64) StreamDeltaPayload {
+	if s.thinkingSpanStartMS == 0 {
+		s.thinkingSpanStartMS = nowMS
+	}
+	if s.activeThoughtIdx < 0 {
+		s.thoughtStepSeq++
+		s.steps = append(s.steps, TurnStepTrace{
+			Kind: "thinking",
+			ID:   fmt.Sprintf("th-%d", s.thoughtStepSeq),
+			Text: reasoning,
+		})
+		s.activeThoughtIdx = len(s.steps) - 1
+		s.activeThoughtStartMS = nowMS
+	} else {
+		step := &s.steps[s.activeThoughtIdx]
+		step.Text += reasoning
+		if dur := nowMS - s.activeThoughtStartMS; dur > 0 {
+			step.ThinkingMS = dur
+		}
+	}
+	activeStep := s.steps[s.activeThoughtIdx]
+	s.phase = "thinking"
+	s.reasoning.WriteString(reasoning)
+	s.updateSeq++
+	return StreamDeltaPayload{
+		UpdateSeq:      s.updateSeq,
+		DeltaKind:      "thought_delta",
+		Phase:          s.phase,
+		Text:           reasoning,
+		ThinkingMS:     s.currentThinkingMS(nowMS),
+		StepID:         activeStep.ID,
+		StepThinkingMS: activeStep.ThinkingMS,
+		TSMS:           nowMS,
+	}
+}
+
 func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPayload, bool) {
 	switch ev.Kind {
 	case "agent_thought_chunk":
 		if ev.Reasoning == "" {
 			return StreamDeltaPayload{}, false
 		}
-		if s.thinkingSpanStartMS == 0 {
-			s.thinkingSpanStartMS = nowMS
-		}
-		s.phase = "thinking"
-		s.reasoning.WriteString(ev.Reasoning)
-		s.updateSeq++
-		return StreamDeltaPayload{
-			UpdateSeq:  s.updateSeq,
-			DeltaKind:  "thought_delta",
-			Phase:      s.phase,
-			Text:       ev.Reasoning,
-			ThinkingMS: s.currentThinkingMS(nowMS),
-			TSMS:       nowMS,
-		}, true
+		return s.appendThought(ev.Reasoning, nowMS), true
 
 	case "agent_message_chunk", "text_delta", "assistant_delta", "delta":
 		if ev.Text == "" {
@@ -382,6 +443,7 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 			idx = len(s.tools)
 			s.tools = append(s.tools, tc)
 			s.toolIndex[id] = idx
+			s.steps = append(s.steps, TurnStepTrace{Kind: "tool", ID: tc.ID})
 		} else {
 			tc := &s.tools[idx]
 			// Preserve original tool name when a tool_call_update only carries a title fallback.
@@ -456,20 +518,7 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 
 	default:
 		if ev.Reasoning != "" {
-			if s.thinkingSpanStartMS == 0 {
-				s.thinkingSpanStartMS = nowMS
-			}
-			s.phase = "thinking"
-			s.reasoning.WriteString(ev.Reasoning)
-			s.updateSeq++
-			return StreamDeltaPayload{
-				UpdateSeq:  s.updateSeq,
-				DeltaKind:  "thought_delta",
-				Phase:      s.phase,
-				Text:       ev.Reasoning,
-				ThinkingMS: s.currentThinkingMS(nowMS),
-				TSMS:       nowMS,
-			}, true
+			return s.appendThought(ev.Reasoning, nowMS), true
 		}
 		if ev.Text != "" {
 			s.closeThinkingSpan(nowMS)
@@ -695,6 +744,7 @@ func (m *WorkerManager) RecordMCPToolCall(sessionID, toolName, inputPreview, out
 	idx := len(st.tools)
 	st.tools = append(st.tools, tc)
 	st.toolIndex[id] = idx
+	st.steps = append(st.steps, TurnStepTrace{Kind: "tool", ID: tc.ID})
 	st.updateSeq++
 	toolCopy := cloneTurnToolTrace(tc)
 	delta := StreamDeltaPayload{

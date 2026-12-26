@@ -3846,3 +3846,240 @@ drained:
 		t.Fatalf("fallback TurnTrace missing live updates or polluted: %+v", resErr.Trace)
 	}
 }
+
+func TestEffortConfigOptionsWireSyncAndLiveUpdate(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	sid := "s-effort-wire"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	capFile := filepath.Join(base, "effort-capture.jsonl")
+	ptFile := filepath.Join(runtimeDir, "effort-passthrough.json")
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	defer mgr.Shutdown(ctx)
+
+	// Unregistered session UpdateSessionEffort is a clean no-op.
+	if err := mgr.UpdateSessionEffort(ctx, "s-nonexistent", "xhigh"); err != nil {
+		t.Fatalf("UpdateSessionEffort unregistered: %v", err)
+	}
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "fake-acp",
+		EngineSpec: config.EngineSpec{
+			Command:                    fakeACPBinPath,
+			SupportsSystemPromptAppend: true,
+			PassthroughConfigPath:      ptFile,
+			Env: map[string]string{
+				"ACE_FAKE_CAPTURE_FILE": capFile,
+			},
+		},
+		ModelID:      "fake-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+		Effort:       "xhigh",
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	res1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "initial effort check",
+	})
+	if err != nil {
+		t.Fatalf("Turn 1 failed: %v", err)
+	}
+	if !strings.Contains(res1.AssistantText, "initial effort check") {
+		t.Fatalf("Turn 1 AssistantText = %q", res1.AssistantText)
+	}
+
+	pid1 := mgr.WorkerPID(sid)
+	if pid1 <= 0 {
+		t.Fatalf("WorkerPID = %d, want > 0", pid1)
+	}
+
+	// Verify Layer B passthrough JSON includes effort="xhigh".
+	ptData, err := os.ReadFile(ptFile)
+	if err != nil {
+		t.Fatalf("read passthrough file: %v", err)
+	}
+	var ptPayload PassthroughPayload
+	if err := json.Unmarshal(ptData, &ptPayload); err != nil {
+		t.Fatalf("unmarshal passthrough payload: %v", err)
+	}
+	if ptPayload.Effort != "xhigh" {
+		t.Fatalf("passthrough payload Effort = %q, want xhigh", ptPayload.Effort)
+	}
+
+	// Verify ACE_PASSTHROUGH_EFFORT=xhigh and initial session/set_config_option(thought_level -> xhigh).
+	parseSetConfigCalls := func() ([]SessionSetConfigOptionParams, []string) {
+		entries := readCaptureEntries(t, capFile)
+		var calls []SessionSetConfigOptionParams
+		var procEnv []string
+		for _, entry := range entries {
+			var kind string
+			if err := json.Unmarshal(entry["kind"], &kind); err != nil {
+				t.Fatalf("unmarshal capture kind: %v", err)
+			}
+			switch kind {
+			case "process_start":
+				if err := json.Unmarshal(entry["env"], &procEnv); err != nil {
+					t.Fatalf("unmarshal process_start env: %v", err)
+				}
+			case "wire_in":
+				var wm WireMessage
+				if err := json.Unmarshal(entry["msg"], &wm); err != nil {
+					t.Fatalf("unmarshal wire_in msg: %v", err)
+				}
+				if wm.Method == "session/set_config_option" {
+					var p SessionSetConfigOptionParams
+					if err := json.Unmarshal(wm.Params, &p); err != nil {
+						t.Fatalf("unmarshal set_config_option params: %v", err)
+					}
+					calls = append(calls, p)
+				}
+			}
+		}
+		return calls, procEnv
+	}
+
+	calls1, procEnv := parseSetConfigCalls()
+	foundEffortEnv := false
+	for _, kv := range procEnv {
+		if kv == "ACE_PASSTHROUGH_EFFORT=xhigh" {
+			foundEffortEnv = true
+			break
+		}
+	}
+	if !foundEffortEnv {
+		t.Fatalf("expected ACE_PASSTHROUGH_EFFORT=xhigh in subprocess env, got %v", procEnv)
+	}
+	if len(calls1) != 1 || calls1[0].ConfigID != "thought_level" || calls1[0].Value != "xhigh" || calls1[0].SessionID == "" {
+		t.Fatalf("initial session/set_config_option calls = %+v, want 1 call (thought_level -> xhigh)", calls1)
+	}
+
+	// UpdateSessionEffort updates the live warm worker in-place without changing WorkerPID.
+	if err := mgr.UpdateSessionEffort(ctx, sid, "low"); err != nil {
+		t.Fatalf("UpdateSessionEffort(low): %v", err)
+	}
+	if gotPID := mgr.WorkerPID(sid); gotPID != pid1 {
+		t.Fatalf("WorkerPID changed after UpdateSessionEffort: got %d, want %d", gotPID, pid1)
+	}
+	calls2, _ := parseSetConfigCalls()
+	if len(calls2) != 2 || calls2[1].ConfigID != "thought_level" || calls2[1].Value != "low" || calls2[1].SessionID != calls1[0].SessionID {
+		t.Fatalf("after live update session/set_config_option calls = %+v, want 2nd call (thought_level -> low)", calls2)
+	}
+
+	// Calling UpdateSessionEffort with the already-active value must be a no-op (0 extra RPCs).
+	if err := mgr.UpdateSessionEffort(ctx, sid, "low"); err != nil {
+		t.Fatalf("UpdateSessionEffort(low) idempotent: %v", err)
+	}
+	calls3, _ := parseSetConfigCalls()
+	if len(calls3) != 2 {
+		t.Fatalf("idempotent UpdateSessionEffort issued extra RPC: %+v", calls3)
+	}
+
+	// Unknown effort value must return JSON-RPC -32602 without killing the warm worker.
+	badErr := mgr.UpdateSessionEffort(ctx, sid, "invalid-tier")
+	var rpcErr *RPCError
+	if !errors.As(badErr, &rpcErr) || rpcErr.Code != -32602 {
+		t.Fatalf("UpdateSessionEffort(invalid-tier) err = %v, want RPCError(-32602)", badErr)
+	}
+	if gotPID := mgr.WorkerPID(sid); gotPID != pid1 {
+		t.Fatalf("WorkerPID changed after rejected UpdateSessionEffort: got %d, want %d", gotPID, pid1)
+	}
+
+	// Restore valid effort and run Turn 2 to confirm the warm worker continues serving turns.
+	if err := mgr.UpdateSessionEffort(ctx, sid, "medium"); err != nil {
+		t.Fatalf("UpdateSessionEffort(medium): %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    2,
+		UserPrompt: "after live effort switch",
+	}); err != nil {
+		t.Fatalf("Turn 2 failed: %v", err)
+	}
+	if gotPID := mgr.WorkerPID(sid); gotPID != pid1 {
+		t.Fatalf("WorkerPID changed on Turn 2: got %d, want %d", gotPID, pid1)
+	}
+	if mgr.SessionNewCount() != 1 {
+		t.Fatalf("SessionNewCount = %d, want 1", mgr.SessionNewCount())
+	}
+
+	// Cold session: UpdateSessionEffort before first turn updates SessionConfig.Effort for spawn.
+	sidCold := "s-effort-cold"
+	seedSessionRow(t, store, sidCold, worktree, time.Now().Unix())
+	coldCap := filepath.Join(base, "effort-cold-capture.jsonl")
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sidCold,
+		EngineID:  "fake-acp",
+		EngineSpec: config.EngineSpec{
+			Command: fakeACPBinPath,
+			Env:     map[string]string{"ACE_FAKE_CAPTURE_FILE": coldCap},
+		},
+		ModelID:      "fake-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+		Effort:       "low",
+	}); err != nil {
+		t.Fatalf("RegisterSession cold: %v", err)
+	}
+	if err := mgr.UpdateSessionEffort(ctx, sidCold, "xhigh"); err != nil {
+		t.Fatalf("UpdateSessionEffort cold: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sidCold,
+		TurnSeq:    1,
+		UserPrompt: "cold spawn check",
+	}); err != nil {
+		t.Fatalf("RunTurn cold: %v", err)
+	}
+	coldEntries := readCaptureEntries(t, coldCap)
+	foundColdEnv := false
+	foundColdRPC := false
+	for _, entry := range coldEntries {
+		var kind string
+		if err := json.Unmarshal(entry["kind"], &kind); err != nil {
+			t.Fatalf("unmarshal cold kind: %v", err)
+		}
+		switch kind {
+		case "process_start":
+			var envList []string
+			if err := json.Unmarshal(entry["env"], &envList); err != nil {
+				t.Fatalf("unmarshal cold env: %v", err)
+			}
+			for _, kv := range envList {
+				if kv == "ACE_PASSTHROUGH_EFFORT=xhigh" {
+					foundColdEnv = true
+				}
+			}
+		case "wire_in":
+			var wm WireMessage
+			if err := json.Unmarshal(entry["msg"], &wm); err != nil {
+				t.Fatalf("unmarshal cold wire_in: %v", err)
+			}
+			if wm.Method == "session/set_config_option" {
+				var p SessionSetConfigOptionParams
+				if err := json.Unmarshal(wm.Params, &p); err != nil {
+					t.Fatalf("unmarshal cold set_config_option: %v", err)
+				}
+				if p.ConfigID == "thought_level" && p.Value == "xhigh" {
+					foundColdRPC = true
+				}
+			}
+		}
+	}
+	if !foundColdEnv || !foundColdRPC {
+		t.Fatalf("cold session effort propagation missing: env=%t rpc=%t", foundColdEnv, foundColdRPC)
+	}
+}

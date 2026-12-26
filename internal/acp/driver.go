@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -63,11 +64,18 @@ type DriverSessionParams struct {
 	ProviderSessionID string // populated on LoadSession / ForkSession
 	ModelID           string
 	Mode              string
+	Effort            string
 	WorktreePath      string
 	StaticPrefix      string
 	MCPServers        []MCPServerSpec
 	Profile           config.ModelBehaviorProfile
 	Callbacks         WorkerCallbacks
+}
+
+// EffortUpdater is an optional interface implemented by EngineDrivers that support
+// updating reasoning/thinking effort on a live warm session without restarting it.
+type EffortUpdater interface {
+	SetEffort(ctx context.Context, providerSessionID, effort string) error
 }
 
 // DriverLimits carries clock and teardown/watchdog timing bounds for driver instantiation.
@@ -96,10 +104,14 @@ type EngineDriver interface {
 type DriverFactory func(ctx context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error)
 
 type acpStdioDriver struct {
-	cfg       SessionConfig
-	worker    *Worker
-	caps      AgentCapabilities
-	driverDir string
+	cfg         SessionConfig
+	worker      *Worker
+	caps        AgentCapabilities
+	driverDir   string
+	mu          sync.Mutex
+	effort      string
+	sessConfigs map[string][]SessionConfigOption
+	sessModels  map[string]*SessionModelsState
 }
 
 func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
@@ -133,7 +145,7 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 	if driverDir != "" {
 		defaultPTPath = filepath.Join(driverDir, "passthrough.json")
 	}
-	pt, perr := renderPassthroughWithDefaultPath(cfg.EngineSpec, cfg.Profile, defaultPTPath)
+	pt, perr := renderPassthroughWithDefaultPath(cfg.EngineSpec, cfg.Profile, defaultPTPath, cfg.Effort)
 	if perr != nil {
 		return nil, errors.Join(perr, cleanupDriverDir())
 	}
@@ -146,6 +158,27 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 	env = append(env, pt.Env...)
 	env = append(env, cfg.ExtraEnv...)
 
+	d := &acpStdioDriver{
+		cfg:         cfg,
+		driverDir:   driverDir,
+		effort:      strings.TrimSpace(cfg.Effort),
+		sessConfigs: make(map[string][]SessionConfigOption),
+		sessModels:  make(map[string]*SessionModelsState),
+	}
+
+	origOnUpdate := cfg.Callbacks.OnUpdate
+	workerCallbacks := cfg.Callbacks
+	workerCallbacks.OnUpdate = func(ev UpdateEvent) {
+		if ev.Kind == "config_option_update" && len(ev.ConfigOptions) > 0 && strings.TrimSpace(ev.SessionID) != "" {
+			d.mu.Lock()
+			d.sessConfigs[ev.SessionID] = cloneSessionConfigOptions(ev.ConfigOptions)
+			d.mu.Unlock()
+		}
+		if origOnUpdate != nil {
+			origOnUpdate(ev)
+		}
+	}
+
 	w, serr := SpawnWorker(WorkerConfig{
 		Command:         cfg.EngineSpec.Command,
 		Args:            args,
@@ -155,7 +188,7 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 		CancelGrace:     limits.CancelGrace,
 		SIGTERMGrace:    limits.SIGTERMGrace,
 		ActivityTimeout: limits.ActivityTimeout,
-		Callbacks:       cfg.Callbacks,
+		Callbacks:       workerCallbacks,
 	})
 	if serr != nil {
 		return nil, errors.Join(serr, cleanupDriverDir())
@@ -167,12 +200,9 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 		return nil, errors.Join(ierr, cleanupDriverDir())
 	}
 
-	return &acpStdioDriver{
-		cfg:       cfg,
-		worker:    w,
-		caps:      caps,
-		driverDir: driverDir,
-	}, nil
+	d.worker = w
+	d.caps = caps
+	return d, nil
 }
 
 func (d *acpStdioDriver) PID() int            { return d.worker.PID() }
@@ -220,14 +250,170 @@ func resolveACPMode(aceMode string, availableModes []string) (string, bool) {
 	}
 }
 
-func (d *acpStdioDriver) syncSessionModelAndMode(ctx context.Context, acpSID, modelID, mode string) error {
-	meta, ok := d.worker.sessionMetaSnapshot(acpSID)
+func findThoughtConfigOption(opts []SessionConfigOption) (SessionConfigOption, bool) {
+	for _, opt := range opts {
+		if opt.Category == "thought_level" {
+			return opt, true
+		}
+	}
+	for _, opt := range opts {
+		switch opt.ID {
+		case "thought_level", "reasoning_effort", "effort":
+			return opt, true
+		}
+	}
+	return SessionConfigOption{}, false
+}
+
+func stripModelEffortSuffix(modelID string) string {
+	trimmed := strings.TrimSpace(modelID)
+	for _, suffix := range []string{"-xhigh", "-high", "-medium", "-low"} {
+		if strings.HasSuffix(trimmed, suffix) {
+			return strings.TrimSuffix(trimmed, suffix)
+		}
+	}
+	return trimmed
+}
+
+func hasAvailableModel(models []SessionModelInfo, targetID string) bool {
+	for _, m := range models {
+		if m.ModelID == targetID {
+			return true
+		}
+	}
+	return false
+}
+
+func (d *acpStdioDriver) currentEffort() string {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.effort
+}
+
+func (d *acpStdioDriver) cacheSessionMeta(providerSessionID string) {
+	if strings.TrimSpace(providerSessionID) == "" || d.worker == nil {
+		return
+	}
+	meta, ok := d.worker.sessionMetaSnapshot(providerSessionID)
 	if !ok {
+		return
+	}
+	d.mu.Lock()
+	if d.sessConfigs == nil {
+		d.sessConfigs = make(map[string][]SessionConfigOption)
+	}
+	if d.sessModels == nil {
+		d.sessModels = make(map[string]*SessionModelsState)
+	}
+	if len(meta.configOptions) > 0 {
+		d.sessConfigs[providerSessionID] = cloneSessionConfigOptions(meta.configOptions)
+	} else {
+		delete(d.sessConfigs, providerSessionID)
+	}
+	if meta.models != nil {
+		d.sessModels[providerSessionID] = cloneSessionModelsState(meta.models)
+	} else {
+		delete(d.sessModels, providerSessionID)
+	}
+	d.mu.Unlock()
+}
+
+func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effort string) error {
+	effort = strings.TrimSpace(effort)
+	if effort == "" || strings.TrimSpace(providerSessionID) == "" {
 		return nil
 	}
-	if meta.hasModels && strings.TrimSpace(modelID) != "" && meta.currentModelID != modelID {
-		if err := d.worker.SessionSetModel(ctx, acpSID, modelID); err != nil {
+
+	d.mu.Lock()
+	opts := cloneSessionConfigOptions(d.sessConfigs[providerSessionID])
+	models := cloneSessionModelsState(d.sessModels[providerSessionID])
+	d.mu.Unlock()
+
+	if opt, found := findThoughtConfigOption(opts); found {
+		if opt.CurrentValue == effort {
+			d.mu.Lock()
+			d.effort = effort
+			d.mu.Unlock()
+			return nil
+		}
+		res, err := d.worker.SessionSetConfigOption(ctx, providerSessionID, opt.ID, effort)
+		if err != nil {
 			return err
+		}
+		d.mu.Lock()
+		if d.sessConfigs == nil {
+			d.sessConfigs = make(map[string][]SessionConfigOption)
+		}
+		d.effort = effort
+		if len(res.ConfigOptions) > 0 {
+			d.sessConfigs[providerSessionID] = cloneSessionConfigOptions(res.ConfigOptions)
+		} else {
+			cur := d.sessConfigs[providerSessionID]
+			for i := range cur {
+				if cur[i].ID == opt.ID {
+					cur[i].CurrentValue = effort
+					break
+				}
+			}
+			d.sessConfigs[providerSessionID] = cur
+		}
+		d.mu.Unlock()
+		return nil
+	}
+
+	if models != nil && len(models.AvailableModels) > 0 {
+		curModel := strings.TrimSpace(models.CurrentModelID)
+		baseModel := stripModelEffortSuffix(curModel)
+		if baseModel != "" {
+			variantID := baseModel + "-" + effort
+			if hasAvailableModel(models.AvailableModels, variantID) {
+				if variantID != curModel {
+					if err := d.worker.SessionSetModel(ctx, providerSessionID, variantID); err != nil {
+						return err
+					}
+				}
+				d.mu.Lock()
+				d.effort = effort
+				if d.sessModels[providerSessionID] != nil {
+					d.sessModels[providerSessionID].CurrentModelID = variantID
+				}
+				d.mu.Unlock()
+				return nil
+			}
+		}
+	}
+
+	d.mu.Lock()
+	d.effort = effort
+	d.mu.Unlock()
+	return nil
+}
+
+func (d *acpStdioDriver) syncSessionModelAndMode(ctx context.Context, acpSID, modelID, mode, effort string) error {
+	effort = strings.TrimSpace(effort)
+	meta, ok := d.worker.sessionMetaSnapshot(acpSID)
+	if !ok {
+		return d.SetEffort(ctx, acpSID, effort)
+	}
+	targetModel := strings.TrimSpace(modelID)
+	if meta.hasModels && targetModel != "" {
+		if effort != "" && meta.models != nil {
+			if _, hasThoughtOpt := findThoughtConfigOption(meta.configOptions); !hasThoughtOpt {
+				variantID := stripModelEffortSuffix(targetModel) + "-" + effort
+				if hasAvailableModel(meta.models.AvailableModels, variantID) {
+					targetModel = variantID
+				}
+			}
+		}
+		if meta.currentModelID != targetModel {
+			if err := d.worker.SessionSetModel(ctx, acpSID, targetModel); err != nil {
+				return err
+			}
+			d.mu.Lock()
+			if d.sessModels[acpSID] != nil {
+				d.sessModels[acpSID].CurrentModelID = targetModel
+			}
+			d.mu.Unlock()
 		}
 	}
 	if meta.hasModes {
@@ -237,7 +423,7 @@ func (d *acpStdioDriver) syncSessionModelAndMode(ctx context.Context, acpSID, mo
 			}
 		}
 	}
-	return nil
+	return d.SetEffort(ctx, acpSID, effort)
 }
 
 func (d *acpStdioDriver) NewSession(ctx context.Context, p DriverSessionParams) (string, error) {
@@ -245,11 +431,16 @@ func (d *acpStdioDriver) NewSession(ctx context.Context, p DriverSessionParams) 
 	if err != nil {
 		return "", err
 	}
+	d.cacheSessionMeta(sid)
 	mode := p.Mode
 	if mode == "" {
 		mode = d.cfg.Mode
 	}
-	if err := d.syncSessionModelAndMode(ctx, sid, p.ModelID, mode); err != nil {
+	effort := strings.TrimSpace(p.Effort)
+	if effort == "" {
+		effort = d.currentEffort()
+	}
+	if err := d.syncSessionModelAndMode(ctx, sid, p.ModelID, mode, effort); err != nil {
 		return "", err
 	}
 	return sid, nil
@@ -260,18 +451,39 @@ func (d *acpStdioDriver) LoadSession(ctx context.Context, p DriverSessionParams)
 	if err != nil {
 		return "", err
 	}
+	d.cacheSessionMeta(sid)
 	mode := p.Mode
 	if mode == "" {
 		mode = d.cfg.Mode
 	}
-	if err := d.syncSessionModelAndMode(ctx, sid, p.ModelID, mode); err != nil {
+	effort := strings.TrimSpace(p.Effort)
+	if effort == "" {
+		effort = d.currentEffort()
+	}
+	if err := d.syncSessionModelAndMode(ctx, sid, p.ModelID, mode, effort); err != nil {
 		return "", err
 	}
 	return sid, nil
 }
 
 func (d *acpStdioDriver) ForkSession(ctx context.Context, p DriverSessionParams) (string, error) {
-	return d.worker.SessionFork(ctx, p.ProviderSessionID, p.WorktreePath, p.MCPServers)
+	sid, err := d.worker.SessionFork(ctx, p.ProviderSessionID, p.WorktreePath, p.MCPServers)
+	if err != nil {
+		return "", err
+	}
+	d.cacheSessionMeta(sid)
+	mode := p.Mode
+	if mode == "" {
+		mode = d.cfg.Mode
+	}
+	effort := strings.TrimSpace(p.Effort)
+	if effort == "" {
+		effort = d.currentEffort()
+	}
+	if err := d.syncSessionModelAndMode(ctx, sid, p.ModelID, mode, effort); err != nil {
+		return "", err
+	}
+	return sid, nil
 }
 
 func (d *acpStdioDriver) Prompt(ctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error) {

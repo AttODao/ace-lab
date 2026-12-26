@@ -19,6 +19,9 @@ func (w *Worker) handleIncoming(msg WireMessage) {
 			var ev UpdateEvent
 			if err := json.Unmarshal(msg.Params, &ev); err == nil {
 				ev.Raw = append(json.RawMessage(nil), msg.Params...)
+				if ev.Kind == "config_option_update" && len(ev.ConfigOptions) > 0 {
+					w.recordConfigOptions(ev.SessionID, ev.ConfigOptions)
+				}
 				w.accumulateUpdate(ev)
 				if w.callbacks.OnUpdate != nil {
 					w.callbacks.OnUpdate(ev)
@@ -312,6 +315,7 @@ func (w *Worker) recordSessionMeta(acpSessionID string, res SessionIDResult) {
 	if res.Models != nil {
 		meta.hasModels = true
 		meta.currentModelID = res.Models.CurrentModelID
+		meta.models = cloneSessionModelsState(res.Models)
 	}
 	if res.Modes != nil {
 		meta.hasModes = true
@@ -325,11 +329,32 @@ func (w *Worker) recordSessionMeta(acpSessionID string, res SessionIDResult) {
 			}
 		}
 	}
+	if len(res.ConfigOptions) > 0 {
+		meta.configOptions = cloneSessionConfigOptions(res.ConfigOptions)
+	}
 	w.sessionMetaMu.Lock()
 	if w.sessionMeta == nil {
 		w.sessionMeta = make(map[string]*acpSessionMeta)
 	}
 	w.sessionMeta[acpSessionID] = meta
+	w.sessionMetaMu.Unlock()
+}
+
+func (w *Worker) recordConfigOptions(acpSessionID string, opts []SessionConfigOption) {
+	if strings.TrimSpace(acpSessionID) == "" || len(opts) == 0 {
+		return
+	}
+	cloned := cloneSessionConfigOptions(opts)
+	w.sessionMetaMu.Lock()
+	if w.sessionMeta == nil {
+		w.sessionMeta = make(map[string]*acpSessionMeta)
+	}
+	meta, ok := w.sessionMeta[acpSessionID]
+	if !ok || meta == nil {
+		meta = &acpSessionMeta{}
+		w.sessionMeta[acpSessionID] = meta
+	}
+	meta.configOptions = cloned
 	w.sessionMetaMu.Unlock()
 }
 
@@ -341,8 +366,14 @@ func (w *Worker) sessionMetaSnapshot(acpSessionID string) (acpSessionMeta, bool)
 		return acpSessionMeta{}, false
 	}
 	cp := *meta
+	if meta.models != nil {
+		cp.models = cloneSessionModelsState(meta.models)
+	}
 	if len(meta.availableModes) > 0 {
 		cp.availableModes = append([]string(nil), meta.availableModes...)
+	}
+	if len(meta.configOptions) > 0 {
+		cp.configOptions = cloneSessionConfigOptions(meta.configOptions)
 	}
 	return cp, true
 }
@@ -371,8 +402,53 @@ func (w *Worker) SessionSetModel(ctx context.Context, acpSessionID, modelID stri
 		w.sessionMeta[acpSessionID] = meta
 	}
 	meta.currentModelID = modelID
+	if meta.models != nil {
+		meta.models.CurrentModelID = modelID
+	}
 	w.sessionMetaMu.Unlock()
 	return nil
+}
+
+// SessionSetConfigOption updates a session configuration option via ACP session/set_config_option.
+func (w *Worker) SessionSetConfigOption(ctx context.Context, sessionID, configID, value string) (SessionSetConfigOptionResult, error) {
+	if strings.TrimSpace(sessionID) == "" {
+		return SessionSetConfigOptionResult{}, errors.New("acp: sessionID required for session/set_config_option")
+	}
+	if strings.TrimSpace(configID) == "" {
+		return SessionSetConfigOptionResult{}, errors.New("acp: configID required for session/set_config_option")
+	}
+	if strings.TrimSpace(value) == "" {
+		return SessionSetConfigOptionResult{}, errors.New("acp: value required for session/set_config_option")
+	}
+	var res SessionSetConfigOptionResult
+	if err := w.Call(ctx, "session/set_config_option", SessionSetConfigOptionParams{
+		SessionID: sessionID,
+		ConfigID:  configID,
+		Value:     value,
+	}, &res); err != nil {
+		return SessionSetConfigOptionResult{}, err
+	}
+	w.sessionMetaMu.Lock()
+	if w.sessionMeta == nil {
+		w.sessionMeta = make(map[string]*acpSessionMeta)
+	}
+	meta, ok := w.sessionMeta[sessionID]
+	if !ok || meta == nil {
+		meta = &acpSessionMeta{}
+		w.sessionMeta[sessionID] = meta
+	}
+	if len(res.ConfigOptions) > 0 {
+		meta.configOptions = cloneSessionConfigOptions(res.ConfigOptions)
+	} else {
+		for i := range meta.configOptions {
+			if meta.configOptions[i].ID == configID {
+				meta.configOptions[i].CurrentValue = value
+				break
+			}
+		}
+	}
+	w.sessionMetaMu.Unlock()
+	return res, nil
 }
 
 // SessionSetMode switches the active mode for acpSessionID via ACP session/set_mode.

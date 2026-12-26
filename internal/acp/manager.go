@@ -46,6 +46,7 @@ type SessionConfig struct {
 	RuntimeDir      string
 	SteerDir        string
 	Mode            string // "act" | "ask_plan"
+	Effort          string
 	UnattendedMode  bool
 	PolicyContext   policy.SessionContext
 	KnowledgeRules  []knowledge.RuleDoc
@@ -577,6 +578,7 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	if cfg.Mode == "" {
 		cfg.Mode = "act"
 	}
+	cfg.Effort = strings.TrimSpace(cfg.Effort)
 	if cfg.SteerDir == "" && cfg.RuntimeDir != "" {
 		cfg.SteerDir = filepath.Join(cfg.RuntimeDir, "steer")
 	}
@@ -652,6 +654,53 @@ func (m *WorkerManager) PreToolUseSessionLookup(sessionID string) (policy.Sessio
 		return policy.SessionContext{}, false, false
 	}
 	return pol.Session, pol.NativeShellDenyFatal, true
+}
+
+// UpdateSessionEffort updates the configured effort for sessionID and, if an idle warm
+// worker implementing EffortUpdater is active, applies the change live without restarting it.
+func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effort string) error {
+	effort = strings.TrimSpace(effort)
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	if !ok || ms == nil {
+		m.mu.Unlock()
+		return nil
+	}
+	ms.mu.Lock()
+	ms.cfg.Effort = effort
+	drv := ms.driver
+	providerSID := ms.acpSessionID
+	running := ms.running
+	ms.mu.Unlock()
+	if drv == nil || running || providerSID == "" || effort == "" {
+		m.mu.Unlock()
+		return nil
+	}
+	m.driverPins[drv]++
+	m.mu.Unlock()
+
+	defer func() {
+		var closeDrv bool
+		m.mu.Lock()
+		if n := m.driverPins[drv] - 1; n <= 0 {
+			delete(m.driverPins, drv)
+		} else {
+			m.driverPins[drv] = n
+		}
+		refs, anyRunning := m.driverRefsLocked(drv)
+		if refs == 0 && !anyRunning {
+			closeDrv = true
+		}
+		m.mu.Unlock()
+		if closeDrv {
+			drv.Close()
+		}
+	}()
+
+	if eu, ok := drv.(EffortUpdater); ok {
+		return eu.SetEffort(ctx, providerSID, effort)
+	}
+	return nil
 }
 
 // SetSessionMode switches act <-> ask_plan without rebuilding the frozen session prefix.
