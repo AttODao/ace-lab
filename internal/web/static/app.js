@@ -482,7 +482,15 @@
       if (!shouldSend) return;
       evt.preventDefault();
       const sess = activeSessionObj();
-      if (!isSessionBusy(sess)) {
+      const draftInFlight = Boolean(
+        state.draft &&
+        state.draft.id &&
+        state.draftCreatePromises &&
+        state.draftCreatePromises[state.draft.id]
+      );
+      const busyFn = typeof AceLab.isSessionBusy === 'function' ? AceLab.isSessionBusy : isSessionBusy;
+      const busy = draftInFlight || busyFn(sess);
+      if (!busy) {
         AceLab.sendComposerMessage('send');
       } else if (engineSupportsSteer(activeEngineID())) {
         AceLab.sendComposerMessage('steer');

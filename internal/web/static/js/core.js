@@ -13,8 +13,10 @@
   const NEW_DRAFTS_KEY = 'ace_lab_new_drafts_v1';
   const MAX_SESSION_INPUTS = 100;
   const MAX_NEW_DRAFTS = 50;
+  const MAX_DEQUEUED_QUEUE_IDS = 200;
   const PROBE_COUNTDOWN_MS = 2500;
   const MAX_WS_BACKOFF_MS = 10000;
+  const TERMINAL_LIVE_PHASES = new Set(['done', 'completed', 'error', 'errored', 'stopped', 'cancelled', 'canceled']);
 
   const VALID_THEMES = new Set([
     'everforest-dark', 'everforest-light', 'catppuccin-mocha', 'tokyo-night', 'gruvbox-dark', 'system'
@@ -469,6 +471,10 @@
     optimisticMessages: [],
     liveTurns: {},
     stoppingSessions: new Set(),
+    stoppedTurnSeqs: {},
+    dequeuedQueueIds: new Set(),
+    draftCreatePromises: {},
+    cancelledDraftIds: new Set(),
     liveRafId: null,
     pinnedToBottom: true,
     expandedTraces: new Set(),
@@ -859,9 +865,42 @@
     return state.currentSession;
   }
 
+  function markDequeuedQueueId(qid) {
+    const id = String(qid || '').trim();
+    if (!id) return;
+    if (!(state.dequeuedQueueIds instanceof Set)) {
+      state.dequeuedQueueIds = new Set();
+    }
+    if (state.dequeuedQueueIds.has(id)) {
+      state.dequeuedQueueIds.delete(id);
+    }
+    state.dequeuedQueueIds.add(id);
+    while (state.dequeuedQueueIds.size > MAX_DEQUEUED_QUEUE_IDS) {
+      const oldest = state.dequeuedQueueIds.values().next().value;
+      if (oldest === undefined) break;
+      state.dequeuedQueueIds.delete(oldest);
+    }
+  }
+
+  function isDraftCreating(draft) {
+    const d = draft !== undefined ? draft : state.draft;
+    return Boolean(d && d.id && state.draftCreatePromises && state.draftCreatePromises[d.id]);
+  }
+
   function isSessionBusy(sess) {
     if (!sess) return false;
-    return sess.attention_state === 'running' || sess.attention_state === 'waiting_exec';
+    if (sess.attention_state === 'running' || sess.attention_state === 'waiting_exec') {
+      return true;
+    }
+    const sid = sess.id;
+    if (!sid) return false;
+    if (state.stoppingSessions && state.stoppingSessions.has(sid)) {
+      return false;
+    }
+    const live = state.liveTurns && state.liveTurns[sid];
+    if (!live) return false;
+    const phase = String(live.phase || '').toLowerCase();
+    return !TERMINAL_LIVE_PHASES.has(phase);
   }
 
   function activeMode() {
@@ -2120,6 +2159,8 @@
     findFlowNode,
     findSessionByID,
     activeSessionObj,
+    markDequeuedQueueId,
+    isDraftCreating,
     isSessionBusy,
     activeMode,
     activeUnattended,

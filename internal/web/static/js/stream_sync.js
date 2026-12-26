@@ -144,7 +144,10 @@
     };
   }
 
-  function createLiveTurnState(sessionID, turnSeq, startedAtMs, updateSeq) {
+  const MAX_PENDING_DELTAS = 1000;
+
+  function createLiveTurnState(sessionID, turnSeq, startedAtMs, updateSeq, opts) {
+    const hydratedBase = (opts && typeof opts.hydratedBase === 'boolean') ? opts.hydratedBase : true;
     return {
       id: `live-${sessionID}-${turnSeq || Date.now()}`,
       sessionID,
@@ -152,6 +155,8 @@
       phase: 'starting',
       startedAtMs: startedAtMs || Date.now(),
       lastUpdateSeq: updateSeq || 0,
+      hydratedBase,
+      pendingDeltas: [],
       thinking: {
         text: '',
         startedAtMs: 0,
@@ -166,6 +171,187 @@
       traceVer: 1,
       proseVer: 1
     };
+  }
+
+  function hasInFlightOptimisticLiveTurn(live) {
+    if (!live || !live._optimisticClientId) return false;
+    const opt = (state.optimisticMessages || []).find((m) => m && m.clientId === live._optimisticClientId);
+    if (opt && opt.status && opt.status !== 'sending') return false;
+    return true;
+  }
+
+  function findSessionForSync(sid) {
+    if (!sid) return null;
+    if (state.currentSession && state.currentSession.id === sid) return state.currentSession;
+    return typeof AceLab.findSessionByID === 'function' ? AceLab.findSessionByID(sid) : null;
+  }
+
+  function parseEventPayloadObj(payload) {
+    if (!payload) return null;
+    if (typeof payload === 'object') return payload;
+    if (typeof payload === 'string') {
+      const trimmed = payload.trim();
+      if (!trimmed || trimmed[0] !== '{') return null;
+      try {
+        const parsed = JSON.parse(trimmed);
+        return (parsed && typeof parsed === 'object') ? parsed : null;
+      } catch (err) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function isStopStateDelta(summary, payload) {
+    const obj = parseEventPayloadObj(payload);
+    if (obj) {
+      if (obj.stopped === true) return true;
+      if (obj.attention_state === 'idle') return true;
+    }
+    const lower = String(summary || '').toLowerCase();
+    if (lower.includes('stopped') && (lower.includes('prompt_queue preserved') || lower.includes('stop all'))) {
+      return true;
+    }
+    return false;
+  }
+
+  function parseStreamDeltaFrame(frame) {
+    let delta = {};
+    if (frame && typeof frame.payload === 'string' && frame.payload.trim() !== '') {
+      try {
+        delta = JSON.parse(frame.payload);
+      } catch (err) {
+        delta = { kind: frame.kind || 'text_delta', text: frame.payload };
+      }
+    } else if (frame && frame.payload && typeof frame.payload === 'object') {
+      delta = frame.payload;
+    }
+    const kind = String(delta.delta_kind || delta.kind || delta.type || (frame && frame.kind) || '');
+    const turnSeq = Number((frame && frame.turn_seq) || delta.turn_seq || 0);
+    const updateSeq = Number(delta.update_seq || 0);
+    return { delta, kind, turnSeq, updateSeq };
+  }
+
+  function applyStreamDeltaToLive(live, sid, kind, delta, frame, updateSeq) {
+    if (!live) return false;
+    if (!Array.isArray(live.steps)) live.steps = [];
+    if (updateSeq > 0 && live.lastUpdateSeq > 0 && updateSeq <= live.lastUpdateSeq) {
+      return false;
+    }
+    if (updateSeq > live.lastUpdateSeq) {
+      live.lastUpdateSeq = updateSeq;
+    }
+
+    if (kind === 'turn_reset') {
+      live.phase = 'starting';
+      live.startedAtMs = Number(delta.ts_ms) || Date.now();
+      live.thinking = { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false };
+      live.steps = [];
+      live.tools = [];
+      live.text = '';
+      live.usage = null;
+      live.traceVer = (live.traceVer || 0) + 1;
+      live.proseVer = (live.proseVer || 0) + 1;
+    } else if (kind === 'thought_delta' || kind === 'thinking_delta' || kind === 'reasoning_delta') {
+      const chunk = String(delta.text ?? delta.delta ?? delta.reasoning ?? '');
+      if (!live.thinking.startedAtMs) live.thinking.startedAtMs = Date.now();
+      live.thinking.text += chunk;
+      live.phase = 'thinking';
+      if (typeof delta.duration_sec === 'number') {
+        live.thinking.durationSec = delta.duration_sec;
+      } else if (typeof delta.thinking_ms === 'number') {
+        live.thinking.durationSec = delta.thinking_ms / 1000;
+      } else {
+        live.thinking.durationSec = Math.max(0.1, (Date.now() - live.thinking.startedAtMs) / 1000);
+      }
+
+      const reqStepID = String(delta.step_id || '').trim();
+      const thinkDisp = currentThinkingDisplay();
+      const defaultExpanded = thinkDisp !== 'always_collapsed';
+      let step = null;
+      if (reqStepID) {
+        step = live.steps.find((st) => st && st.kind === 'thinking' && st.id === reqStepID) || null;
+      } else if (live.steps.length > 0 && live.steps[live.steps.length - 1].kind === 'thinking') {
+        step = live.steps[live.steps.length - 1];
+      }
+      if (!step) {
+        collapseUnpinnedThinkingSteps(live);
+        const thCount = live.steps.filter((st) => st && st.kind === 'thinking').length;
+        step = {
+          kind: 'thinking',
+          id: reqStepID || `th-${thCount + 1}`,
+          text: '',
+          startedAtMs: Date.now(),
+          durationSec: 0,
+          expanded: defaultExpanded,
+          userPinned: false
+        };
+        live.steps.push(step);
+      }
+      step.text += chunk;
+      if (!step.startedAtMs) step.startedAtMs = Date.now();
+      if (typeof delta.step_thinking_ms === 'number' && delta.step_thinking_ms > 0) {
+        step.durationSec = delta.step_thinking_ms / 1000;
+      } else if (typeof delta.duration_sec === 'number' && delta.duration_sec > 0) {
+        step.durationSec = delta.duration_sec;
+      } else if (typeof delta.thinking_ms === 'number' && delta.thinking_ms > 0 && live.steps.filter((st) => st && st.kind === 'thinking').length === 1) {
+        step.durationSec = delta.thinking_ms / 1000;
+      } else {
+        step.durationSec = Math.max(0.1, (Date.now() - step.startedAtMs) / 1000);
+      }
+      if (!step.userPinned) {
+        step.expanded = defaultExpanded;
+      }
+      live.traceVer = (live.traceVer || 0) + 1;
+    } else if (kind === 'text_delta' || kind === 'message_delta' || kind === 'delta') {
+      const chunk = String(delta.text ?? delta.delta ?? (frame && frame.summary) ?? '');
+      collapseUnpinnedThinkingSteps(live);
+      if (live.phase === 'thinking') {
+        if (live.thinking.startedAtMs && !live.thinking.durationSec) {
+          live.thinking.durationSec = (Date.now() - live.thinking.startedAtMs) / 1000;
+        }
+        live.traceVer = (live.traceVer || 0) + 1;
+      }
+      live.phase = 'streaming';
+      live.text += chunk;
+      live.proseVer = (live.proseVer || 0) + 1;
+    } else if (kind === 'tool_upsert' || kind === 'tool_call' || kind === 'tool_call_update') {
+      collapseUnpinnedThinkingSteps(live);
+      if (live.phase !== 'streaming') live.phase = 'tool';
+      const toolObj = (delta.tool && typeof delta.tool === 'object') ? delta.tool : delta;
+      const norm = upsertLiveTool(live, toolObj);
+      if (norm && !live.steps.some((st) => st && st.kind === 'tool' && st.id === norm.id)) {
+        live.steps.push({ kind: 'tool', id: norm.id });
+      }
+      live.traceVer = (live.traceVer || 0) + 1;
+    } else if (kind === 'steer_inject') {
+      collapseUnpinnedThinkingSteps(live);
+      const stepId = String(delta.step_id || '').trim() || `st-${live.steps.filter((s) => s && s.kind === 'steer').length + 1}`;
+      if (!live.steps.some((st) => st && st.kind === 'steer' && st.id === stepId)) {
+        live.steps.push({
+          kind: 'steer',
+          id: stepId,
+          text: String(delta.text || ''),
+          text_offset: Number(delta.text_offset || 0)
+        });
+      }
+      live.traceVer = (live.traceVer || 0) + 1;
+      live.proseVer = (live.proseVer || 0) + 1;
+    } else if (kind === 'usage' || kind === 'usage_update') {
+      live.usage = delta.usage || delta;
+      const pct = Number(
+        delta.context_pct ??
+        (live.usage && (live.usage.context_pct ?? live.usage.context_usage_pct ?? live.usage.usage_pct ?? live.usage.percent)) ??
+        NaN
+      );
+      if (Number.isFinite(pct) && state.currentSession && state.currentSession.id === sid) {
+        state.currentSession.context_usage_pct = Math.round(pct);
+        if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+      }
+    } else {
+      return false;
+    }
+    return true;
   }
 
   function ensureLiveTurn(sessionID, turnSeq) {
@@ -236,20 +422,25 @@
     if (!frame || !frame.session_id) return false;
     const sid = frame.session_id;
     if (state.draft || sid !== state.currentSessionId) return false;
-    let delta = {};
-    if (typeof frame.payload === 'string' && frame.payload.trim() !== '') {
-      try {
-        delta = JSON.parse(frame.payload);
-      } catch (err) {
-        delta = { kind: frame.kind || 'text_delta', text: frame.payload };
+    if (state.stoppingSessions && state.stoppingSessions.has(sid)) return false;
+
+    const { delta, kind, turnSeq, updateSeq } = parseStreamDeltaFrame(frame);
+
+    const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid]) || 0);
+    if (stoppedSeq > 0) {
+      if (turnSeq > 0 && turnSeq <= stoppedSeq) {
+        return false;
       }
-    } else if (frame.payload && typeof frame.payload === 'object') {
-      delta = frame.payload;
+      if (kind === 'turn_start' || turnSeq > stoppedSeq) {
+        delete state.stoppedTurnSeqs[sid];
+      }
     }
 
-    const kind = String(delta.delta_kind || delta.kind || delta.type || frame.kind || '');
-    const turnSeq = Number(frame.turn_seq || delta.turn_seq || 0);
-    const updateSeq = Number(delta.update_seq || 0);
+    const sess = findSessionForSync(sid);
+    if (!state.liveTurns[sid] && kind !== 'turn_start' && sess && sess.attention_state !== 'running') {
+      return false;
+    }
+
     const prevLive = state.liveTurns[sid] || null;
     const prevTurnSeq = prevLive ? prevLive.turnSeq : -1;
 
@@ -269,7 +460,8 @@
         sid,
         turnSeq,
         Number(delta.started_at_ms || delta.ts_ms) || Date.now(),
-        updateSeq
+        updateSeq,
+        { hydratedBase: true }
       );
       state.liveTurns[sid] = live;
       syncTimelineIfMoved(live);
@@ -277,123 +469,36 @@
       return true;
     }
 
-    const live = ensureLiveTurn(sid, turnSeq);
+    let live = state.liveTurns[sid];
+    let createdMidStreamShell = false;
+    if (!live || (turnSeq > 0 && live.turnSeq > 0 && live.turnSeq !== turnSeq)) {
+      live = createLiveTurnState(sid, turnSeq, Date.now(), 0, { hydratedBase: false });
+      state.liveTurns[sid] = live;
+      createdMidStreamShell = true;
+    } else {
+      if (!Array.isArray(live.steps)) live.steps = [];
+      if (turnSeq > 0 && !live.turnSeq) live.turnSeq = turnSeq;
+    }
+
     syncTimelineIfMoved(live);
     if (updateSeq > 0 && live.lastUpdateSeq > 0 && updateSeq <= live.lastUpdateSeq) {
       return false;
     }
-    if (updateSeq > live.lastUpdateSeq) {
-      live.lastUpdateSeq = updateSeq;
+
+    const applied = applyStreamDeltaToLive(live, sid, kind, delta, frame, updateSeq);
+    if (!applied) {
+      if (createdMidStreamShell) {
+        if (prevLive) state.liveTurns[sid] = prevLive;
+        else delete state.liveTurns[sid];
+      }
+      return false;
     }
 
-    if (kind === 'turn_reset') {
-      live.phase = 'starting';
-      live.startedAtMs = Number(delta.ts_ms) || Date.now();
-      live.thinking = { text: '', startedAtMs: 0, durationSec: 0, expanded: false, userPinned: false };
-      live.steps = [];
-      live.tools = [];
-      live.text = '';
-      live.usage = null;
-      live.traceVer = (live.traceVer || 0) + 1;
-      live.proseVer = (live.proseVer || 0) + 1;
-    } else if (kind === 'thought_delta' || kind === 'thinking_delta' || kind === 'reasoning_delta') {
-      const chunk = String(delta.text ?? delta.delta ?? delta.reasoning ?? '');
-      if (!live.thinking.startedAtMs) live.thinking.startedAtMs = Date.now();
-      live.thinking.text += chunk;
-      live.phase = 'thinking';
-      if (typeof delta.duration_sec === 'number') {
-        live.thinking.durationSec = delta.duration_sec;
-      } else if (typeof delta.thinking_ms === 'number') {
-        live.thinking.durationSec = delta.thinking_ms / 1000;
-      } else {
-        live.thinking.durationSec = Math.max(0.1, (Date.now() - live.thinking.startedAtMs) / 1000);
+    if (!live.hydratedBase) {
+      if (!Array.isArray(live.pendingDeltas)) live.pendingDeltas = [];
+      if (live.pendingDeltas.length < MAX_PENDING_DELTAS) {
+        live.pendingDeltas.push(frame);
       }
-
-      const reqStepID = String(delta.step_id || '').trim();
-      const thinkDisp = currentThinkingDisplay();
-      const defaultExpanded = thinkDisp !== 'always_collapsed';
-      let step = null;
-      if (reqStepID) {
-        step = live.steps.find((st) => st && st.kind === 'thinking' && st.id === reqStepID) || null;
-      } else if (live.steps.length > 0 && live.steps[live.steps.length - 1].kind === 'thinking') {
-        step = live.steps[live.steps.length - 1];
-      }
-      if (!step) {
-        collapseUnpinnedThinkingSteps(live);
-        const thCount = live.steps.filter((st) => st && st.kind === 'thinking').length;
-        step = {
-          kind: 'thinking',
-          id: reqStepID || `th-${thCount + 1}`,
-          text: '',
-          startedAtMs: Date.now(),
-          durationSec: 0,
-          expanded: defaultExpanded,
-          userPinned: false
-        };
-        live.steps.push(step);
-      }
-      step.text += chunk;
-      if (!step.startedAtMs) step.startedAtMs = Date.now();
-      if (typeof delta.step_thinking_ms === 'number' && delta.step_thinking_ms > 0) {
-        step.durationSec = delta.step_thinking_ms / 1000;
-      } else if (typeof delta.duration_sec === 'number' && delta.duration_sec > 0) {
-        step.durationSec = delta.duration_sec;
-      } else if (typeof delta.thinking_ms === 'number' && delta.thinking_ms > 0 && live.steps.filter((st) => st && st.kind === 'thinking').length === 1) {
-        step.durationSec = delta.thinking_ms / 1000;
-      } else {
-        step.durationSec = Math.max(0.1, (Date.now() - step.startedAtMs) / 1000);
-      }
-      if (!step.userPinned) {
-        step.expanded = defaultExpanded;
-      }
-      live.traceVer = (live.traceVer || 0) + 1;
-    } else if (kind === 'text_delta' || kind === 'message_delta' || kind === 'delta') {
-      const chunk = String(delta.text ?? delta.delta ?? frame.summary ?? '');
-      collapseUnpinnedThinkingSteps(live);
-      if (live.phase === 'thinking') {
-        if (live.thinking.startedAtMs && !live.thinking.durationSec) {
-          live.thinking.durationSec = (Date.now() - live.thinking.startedAtMs) / 1000;
-        }
-        live.traceVer = (live.traceVer || 0) + 1;
-      }
-      live.phase = 'streaming';
-      live.text += chunk;
-      live.proseVer = (live.proseVer || 0) + 1;
-    } else if (kind === 'tool_upsert' || kind === 'tool_call' || kind === 'tool_call_update') {
-      collapseUnpinnedThinkingSteps(live);
-      if (live.phase !== 'streaming') live.phase = 'tool';
-      const toolObj = (delta.tool && typeof delta.tool === 'object') ? delta.tool : delta;
-      const norm = upsertLiveTool(live, toolObj);
-      if (norm && !live.steps.some((st) => st && st.kind === 'tool' && st.id === norm.id)) {
-        live.steps.push({ kind: 'tool', id: norm.id });
-      }
-      live.traceVer = (live.traceVer || 0) + 1;
-    } else if (kind === 'steer_inject') {
-      collapseUnpinnedThinkingSteps(live);
-      const stepId = String(delta.step_id || '').trim() || `st-${live.steps.filter((s) => s && s.kind === 'steer').length + 1}`;
-      if (!live.steps.some((st) => st && st.kind === 'steer' && st.id === stepId)) {
-        live.steps.push({
-          kind: 'steer',
-          id: stepId,
-          text: String(delta.text || ''),
-          text_offset: Number(delta.text_offset || 0)
-        });
-      }
-      live.traceVer = (live.traceVer || 0) + 1;
-      live.proseVer = (live.proseVer || 0) + 1;
-    } else if (kind === 'usage' || kind === 'usage_update') {
-      live.usage = delta.usage || delta;
-      const pct = Number(
-        delta.context_pct ??
-        (live.usage && (live.usage.context_pct ?? live.usage.context_usage_pct ?? live.usage.usage_pct ?? live.usage.percent)) ??
-        NaN
-      );
-      if (Number.isFinite(pct) && state.currentSession && state.currentSession.id === sid) {
-        state.currentSession.context_usage_pct = Math.round(pct);
-        if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
-      }
-    } else {
-      return false;
     }
 
     if (sid === state.currentSessionId) {
@@ -405,17 +510,36 @@
   function hydrateActiveTurn(sessionID, snap) {
     if (!sessionID) return;
     if (!snap || typeof snap !== 'object') {
-      const sess = state.currentSession;
-      if (!sess || sess.id !== sessionID || (sess.attention_state !== 'running' && sess.attention_state !== 'waiting_exec')) {
+      const sess = findSessionForSync(sessionID);
+      const attn = sess ? String(sess.attention_state || '') : '';
+      const existing = state.liveTurns[sessionID];
+      const shouldDelete = attn === 'waiting_exec' || (attn !== 'running' && !hasInFlightOptimisticLiveTurn(existing));
+      if (shouldDelete) {
         delete state.liveTurns[sessionID];
+        if (sessionID === state.currentSessionId) {
+          if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
+          if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+        }
       }
       return;
     }
-    const existing = state.liveTurns[sessionID];
+    const existing = state.liveTurns[sessionID] || null;
+    const snapTurnSeq = Number(snap.turn_seq || 0);
     const snapSeq = Number(snap.update_seq || 0);
-    if (existing && existing.lastUpdateSeq > snapSeq && existing.turnSeq === Number(snap.turn_seq || 0)) {
+    const sameTurn = Boolean(existing && existing.turnSeq === snapTurnSeq);
+    if (sameTurn && existing.hydratedBase && existing.lastUpdateSeq >= snapSeq) {
       return;
     }
+
+    const prevThinkStepsById = new Map();
+    if (sameTurn && Array.isArray(existing.steps)) {
+      for (const prevSt of existing.steps) {
+        if (prevSt && prevSt.kind === 'thinking' && prevSt.id) {
+          prevThinkStepsById.set(prevSt.id, prevSt);
+        }
+      }
+    }
+
     const toolsRaw = Array.isArray(snap.tool_calls) ? snap.tool_calls : (Array.isArray(snap.tools) ? snap.tools : []);
     const tools = toolsRaw.map((t, i) => normalizeToolCall(t, i)).filter(Boolean);
     const thoughtText = String(snap.thinking || snap.reasoning || snap.thought || '');
@@ -436,6 +560,22 @@
 
     const thinkDisp = currentThinkingDisplay();
     const hydratedExpanded = thinkDisp === 'always_expanded';
+
+    const buildThinkingStep = (id, stepText, durationSec) => {
+      const prevSt = prevThinkStepsById.get(id);
+      const userPinned = Boolean(prevSt && prevSt.userPinned);
+      const expanded = prevSt ? Boolean(prevSt.expanded) : hydratedExpanded;
+      return {
+        kind: 'thinking',
+        id,
+        text: stepText,
+        startedAtMs,
+        durationSec,
+        expanded: userPinned ? expanded : hydratedExpanded,
+        userPinned
+      };
+    };
+
     const steps = [];
     if (Array.isArray(snap.steps) && snap.steps.length > 0) {
       let thIdx = 0;
@@ -448,15 +588,7 @@
           const stSec = typeof rawSt.duration_sec === 'number'
             ? rawSt.duration_sec
             : (stMs > 0 ? stMs / 1000 : 0);
-          steps.push({
-            kind: 'thinking',
-            id: String(rawSt.id || `th-${thIdx}`),
-            text: String(rawSt.text || ''),
-            startedAtMs,
-            durationSec: stSec,
-            expanded: hydratedExpanded,
-            userPinned: false
-          });
+          steps.push(buildThinkingStep(String(rawSt.id || `th-${thIdx}`), String(rawSt.text || ''), stSec));
         } else if (rawSt.kind === 'tool' && rawSt.id) {
           steps.push({ kind: 'tool', id: String(rawSt.id) });
         } else if (rawSt.kind === 'steer') {
@@ -471,37 +603,37 @@
       }
     } else {
       if (thoughtText) {
-        steps.push({
-          kind: 'thinking',
-          id: 'th-1',
-          text: thoughtText,
-          startedAtMs,
-          durationSec: thinkSec,
-          expanded: hydratedExpanded,
-          userPinned: false
-        });
+        steps.push(buildThinkingStep('th-1', thoughtText, thinkSec));
       }
       for (const t of tools) {
         steps.push({ kind: 'tool', id: t.id });
       }
     }
     if (thinkDisp === 'collapse_on_reply' && phase === 'thinking' && steps.length > 0 && steps[steps.length - 1].kind === 'thinking') {
-      steps[steps.length - 1].expanded = true;
+      if (!steps[steps.length - 1].userPinned) {
+        steps[steps.length - 1].expanded = true;
+      }
     }
 
-    state.liveTurns[sessionID] = {
-      id: `live-${sessionID}-${snap.turn_seq || 0}`,
+    const prevThinking = sameTurn && existing.thinking ? existing.thinking : null;
+    const thinkingPinned = Boolean(prevThinking && prevThinking.userPinned);
+    const thinkingExpanded = thinkingPinned ? Boolean(prevThinking.expanded) : hydratedExpanded;
+
+    const live = {
+      id: `live-${sessionID}-${snapTurnSeq}`,
       sessionID,
-      turnSeq: Number(snap.turn_seq || 0),
+      turnSeq: snapTurnSeq,
       phase,
       startedAtMs,
       lastUpdateSeq: snapSeq,
+      hydratedBase: true,
+      pendingDeltas: [],
       thinking: {
         text: thoughtText,
         startedAtMs: thoughtText ? startedAtMs : 0,
         durationSec: thinkSec,
-        expanded: hydratedExpanded,
-        userPinned: false
+        expanded: thinkingExpanded,
+        userPinned: thinkingPinned
       },
       steps,
       tools,
@@ -510,28 +642,35 @@
       traceVer: 1,
       proseVer: 1
     };
+    state.liveTurns[sessionID] = live;
+
+    if (sameTurn && Array.isArray(existing.pendingDeltas) && existing.pendingDeltas.length > 0) {
+      for (const bFrame of existing.pendingDeltas) {
+        const parsed = parseStreamDeltaFrame(bFrame);
+        if (parsed.turnSeq > 0 && snapTurnSeq > 0 && parsed.turnSeq !== snapTurnSeq) continue;
+        if (parsed.updateSeq <= snapSeq) continue;
+        applyStreamDeltaToLive(live, sessionID, parsed.kind, parsed.delta, bFrame, parsed.updateSeq);
+      }
+    }
   }
 
   function reconcileOptimisticUserEvent(sessionID, summary, payloadStr) {
     if (!Array.isArray(state.optimisticMessages) || state.optimisticMessages.length === 0) return;
     let clientID = '';
-    if (payloadStr && typeof payloadStr === 'string') {
-      try {
-        const parsed = JSON.parse(payloadStr);
-        if (parsed && parsed.client_id) clientID = String(parsed.client_id);
-      } catch (err) {
-        // Ignore non-JSON payload.
-      }
+    const parsed = parseEventPayloadObj(payloadStr);
+    if (parsed && parsed.client_id) {
+      clientID = String(parsed.client_id).trim();
     }
     if (clientID) {
-      const idx = state.optimisticMessages.findIndex((m) => m.clientId === clientID);
+      const idx = state.optimisticMessages.findIndex((m) => m && m.clientId === clientID);
       if (idx >= 0) {
         state.optimisticMessages.splice(idx, 1);
-        return;
       }
+      return;
     }
     const trimmed = String(summary || '').trim();
     const idx = state.optimisticMessages.findIndex((m) =>
+      m &&
       (m.sessionId === sessionID || m.sessionId === '__draft__') &&
       m.status !== 'failed' &&
       String(m.text || '').trim() === trimmed
@@ -653,6 +792,19 @@
     });
   }
 
+  function handleSessionOrQueueUpdated(kind, sessionID) {
+    if (kind === 'session_updated') {
+      loadBootstrap(true).catch(() => {});
+    }
+    if (state.currentSessionId && !state.draft && (!sessionID || sessionID === state.currentSessionId)) {
+      if (typeof AceLab.syncCurrentSessionState === 'function') {
+        AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
+      } else if (typeof AceLab.selectSession === 'function') {
+        AceLab.selectSession(state.currentSessionId).catch(() => {});
+      }
+    }
+  }
+
   function ingestEvent(raw, triggerSideEffects) {
     if (!raw || typeof raw.seq !== 'number') return false;
     const sessionID = raw.session_id || '';
@@ -663,6 +815,12 @@
       if (triggerSideEffects === true) {
         triggerFlowProgressSideEffects(kind, sessionID, payload);
         maybeNotifyLiveEvent(raw, kind, sessionID, summary, payload);
+      }
+      return false;
+    }
+    if (raw.seq === 0 && (kind === 'queue_updated' || kind === 'session_updated')) {
+      if (triggerSideEffects) {
+        handleSessionOrQueueUpdated(kind, sessionID);
       }
       return false;
     }
@@ -683,28 +841,62 @@
 
     if (kind === 'user_message' || kind === 'user_steer') {
       reconcileOptimisticUserEvent(sessionID, summary, payload);
-      if (kind === 'user_message' && state.currentSessionId && sessionID === state.currentSessionId && Array.isArray(state.promptQueue) && state.promptQueue.length > 0) {
+      if (kind === 'user_message') {
         let queueID = '';
-        if (payload && typeof payload === 'string') {
-          try {
-            const parsed = JSON.parse(payload);
-            if (parsed && parsed.queue_id) queueID = String(parsed.queue_id);
-          } catch (err) {
-            // Ignore non-JSON payload.
-          }
+        const parsedPayload = parseEventPayloadObj(payload);
+        if (parsedPayload && parsedPayload.queue_id) {
+          queueID = String(parsedPayload.queue_id).trim();
         }
-        const trimmed = String(summary || '').trim();
-        const qIdx = queueID
-          ? state.promptQueue.findIndex((pq) => pq.id === queueID)
-          : state.promptQueue.findIndex((pq) => String(pq.content || '').trim() === trimmed);
-        if (qIdx >= 0) {
-          state.promptQueue.splice(qIdx, 1);
-          if (typeof AceLab.renderQueuedStrip === 'function') AceLab.renderQueuedStrip();
+        if (queueID && typeof AceLab.markDequeuedQueueId === 'function') {
+          AceLab.markDequeuedQueueId(queueID);
+        }
+        if (state.currentSessionId && sessionID === state.currentSessionId && Array.isArray(state.promptQueue) && state.promptQueue.length > 0) {
+          const trimmed = String(summary || '').trim();
+          const qIdx = queueID
+            ? state.promptQueue.findIndex((pq) => pq && pq.id === queueID)
+            : state.promptQueue.findIndex((pq) => pq && String(pq.content || '').trim() === trimmed);
+          if (qIdx >= 0) {
+            state.promptQueue.splice(qIdx, 1);
+            if (typeof AceLab.renderQueuedStrip === 'function') AceLab.renderQueuedStrip();
+          }
         }
       }
     }
+
+    const evTurnSeq = Number(raw.turn_seq || 0);
+    const live = state.liveTurns[sessionID];
+    const isStaleTurnEvent = Boolean(live && live.turnSeq > 0 && evTurnSeq > 0 && evTurnSeq < live.turnSeq);
     if (kind === 'assistant_message' || kind === 'error') {
-      delete state.liveTurns[sessionID];
+      if (live && !isStaleTurnEvent) {
+        delete state.liveTurns[sessionID];
+        if (sessionID === state.currentSessionId && typeof AceLab.renderComposerActions === 'function') {
+          AceLab.renderComposerActions();
+        }
+      }
+    } else if (kind === 'state_delta' && isStopStateDelta(summary, payload)) {
+      if (!isStaleTurnEvent) {
+        if (live) {
+          delete state.liveTurns[sessionID];
+        }
+        if (evTurnSeq > 0) {
+          if (!state.stoppedTurnSeqs || typeof state.stoppedTurnSeqs !== 'object') {
+            state.stoppedTurnSeqs = {};
+          }
+          state.stoppedTurnSeqs[sessionID] = Math.max(Number(state.stoppedTurnSeqs[sessionID] || 0), evTurnSeq);
+        }
+        if (state.currentSession && state.currentSession.id === sessionID) {
+          state.currentSession.attention_state = 'idle';
+        }
+        for (const s of allSessionsFlat()) {
+          if (s && s.id === sessionID) {
+            s.attention_state = 'idle';
+          }
+        }
+        if (sessionID === state.currentSessionId) {
+          if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
+          if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+        }
+      }
     }
 
     if (state.currentSessionId && sessionID === state.currentSessionId) {
@@ -731,7 +923,7 @@
           if (sc) sc.scrollTop = sc.scrollHeight;
         }
       }
-      if (triggerSideEffects && (kind === 'handoff_card' || kind === 'visual_evidence' || kind === 'probe_result' || kind === 'state_delta' || kind === 'error')) {
+      if (triggerSideEffects && (kind === 'handoff_card' || kind === 'visual_evidence' || kind === 'probe_result' || kind === 'state_delta' || kind === 'error' || kind === 'queue_updated' || kind === 'session_updated')) {
         if (typeof AceLab.syncCurrentSessionState === 'function') {
           AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
         } else {
@@ -816,7 +1008,7 @@
           if (
             state.currentSessionId &&
             evSid === state.currentSessionId &&
-            (evKind === 'handoff_card' || evKind === 'visual_evidence' || evKind === 'probe_result' || evKind === 'state_delta' || evKind === 'error' || evKind === 'flow_progress' || evKind === 'flow_node_done')
+            (evKind === 'handoff_card' || evKind === 'visual_evidence' || evKind === 'probe_result' || evKind === 'state_delta' || evKind === 'error' || evKind === 'flow_progress' || evKind === 'flow_node_done' || evKind === 'queue_updated' || evKind === 'session_updated')
           ) {
             needSessionSync = true;
             if (evKind === 'visual_evidence' || evKind === 'state_delta') {
@@ -832,10 +1024,29 @@
       }
     }
 
+    const all = allSessionsFlat();
+    let clearedCurrentLive = false;
+    for (const s of all) {
+      if (!s || !s.id) continue;
+      if (s.attention_state !== 'running') {
+        const live = state.liveTurns[s.id];
+        if (!live) continue;
+        if (hasInFlightOptimisticLiveTurn(live) && s.attention_state !== 'waiting_exec') {
+          continue;
+        }
+        if (live.turnSeq > 0 && typeof s.turn_count === 'number' && live.turnSeq > s.turn_count) {
+          continue;
+        }
+        delete state.liveTurns[s.id];
+        if (s.id === state.currentSessionId) {
+          clearedCurrentLive = true;
+        }
+      }
+    }
+
     AceLab.renderSidebar();
     AceLab.renderTopStatus();
 
-    const all = allSessionsFlat();
     const visible = visibleSessionsFlat();
     const existingSelected = state.currentSessionId
       ? all.find((s) => s.id === state.currentSessionId)
@@ -853,6 +1064,11 @@
       if (needSessionSync && typeof AceLab.syncCurrentSessionState === 'function') {
         AceLab.syncCurrentSessionState(state.currentSessionId, needSessionSyncKind).catch(() => {});
       }
+    }
+
+    if (clearedCurrentLive && !state.draft) {
+      if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
+      if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
     }
 
     if (state.searchQuery.trim() !== '' || state.includeArchive) {
@@ -1120,6 +1336,7 @@
     }
     state.ws = ws;
     ws.addEventListener('open', () => {
+      if (state.ws !== ws) return;
       state.wsRetryMs = 1500;
       const isReconnect = Boolean(state.wsHasConnectedOnce);
       state.wsHasConnectedOnce = true;
@@ -1127,44 +1344,16 @@
         loadBootstrap(true).catch(() => {});
         const sid = state.currentSessionId;
         if (sid && !state.draft) {
-          const latestLocalSeq = (state.events || []).reduce(
-            (mx, e) => (e && typeof e.seq === 'number' && e.seq > mx ? e.seq : mx),
-            0
-          );
-          apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=${encodeURIComponent(String(latestLocalSeq))}`)
-            .then((data) => {
-              if (!data || state.currentSessionId !== sid || state.draft) return;
-              if (data.session) state.currentSession = data.session;
-              if (Array.isArray(data.prompt_queue)) state.promptQueue = data.prompt_queue;
-              if (Array.isArray(data.checkpoints)) state.checkpoints = data.checkpoints;
-              if (data.handoff_card !== undefined) state.handoffCard = data.handoff_card || null;
-              let addedEvents = false;
-              if (Array.isArray(data.events)) {
-                for (const ev of data.events) {
-                  if (!state.events.some((e) => e.seq === ev.seq)) {
-                    state.events.push(ev);
-                    addedEvents = true;
-                    if (typeof ev.seq === 'number') {
-                      state.seenSeqs.add(ev.seq);
-                      state.lastSeq = Math.max(state.lastSeq, ev.seq);
-                    }
-                    if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
-                      reconcileOptimisticUserEvent(sid, ev.summary_text, ev.payload_json);
-                    }
-                  }
-                }
-                if (addedEvents) {
-                  state.events.sort((a, b) => a.seq - b.seq);
-                }
-              }
-              hydrateActiveTurn(sid, data.active_turn || null);
-              AceLab.renderChatView();
-            })
-            .catch(() => {});
+          if (typeof AceLab.syncCurrentSessionState === 'function') {
+            AceLab.syncCurrentSessionState(sid, 'state_delta').catch(() => {});
+          } else if (typeof AceLab.selectSession === 'function') {
+            AceLab.selectSession(sid).catch(() => {});
+          }
         }
       }
     });
     ws.addEventListener('message', (evt) => {
+      if (state.ws !== ws) return;
       const rawData = evt && evt.data;
       if (
         typeof rawData === 'string' &&
@@ -1187,6 +1376,14 @@
       }
       if (frame.type === 'stream_delta') {
         ingestStreamDelta(frame);
+        return;
+      }
+      if (frame.type === 'queue_updated' || frame.type === 'session_updated') {
+        handleSessionOrQueueUpdated(frame.type, frame.session_id || '');
+        return;
+      }
+      if (frame.type === 'event' && (frame.kind === 'queue_updated' || frame.kind === 'session_updated') && typeof frame.seq !== 'number') {
+        handleSessionOrQueueUpdated(frame.kind, frame.session_id || '');
         return;
       }
       if (frame.type === 'event' && typeof frame.seq === 'number') {
@@ -1221,7 +1418,7 @@
           }
           return;
         }
-        if (frame.seq === 0 && (frame.kind === 'flow_progress' || frame.kind === 'flow_node_done')) {
+        if (frame.seq === 0 && (frame.kind === 'flow_progress' || frame.kind === 'flow_node_done' || frame.kind === 'queue_updated' || frame.kind === 'session_updated')) {
           ingestEvent(frame, true);
           return;
         }
@@ -1231,12 +1428,12 @@
       }
     });
     ws.addEventListener('close', () => {
-      if (state.ws === ws) {
-        state.ws = null;
-        scheduleWSReconnect(state.wsRetryMs);
-      }
+      if (state.ws !== ws) return;
+      state.ws = null;
+      scheduleWSReconnect(state.wsRetryMs);
     });
     ws.addEventListener('error', () => {
+      if (state.ws !== ws) return;
       if (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) {
         ws.close();
       }
@@ -1249,6 +1446,7 @@
     createLiveTurnState,
     ensureLiveTurn,
     ingestStreamDelta,
+    handleStreamDelta: ingestStreamDelta,
     hydrateActiveTurn,
     hydrateLiveTurnFromSnapshot: hydrateActiveTurn,
     reconcileOptimisticUserEvent,
