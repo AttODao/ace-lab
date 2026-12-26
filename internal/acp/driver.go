@@ -78,6 +78,12 @@ type EffortUpdater interface {
 	SetEffort(ctx context.Context, providerSessionID, effort string) error
 }
 
+// UnattendedSetter is an optional interface implemented by EngineDrivers that support
+// propagating live unattended mode changes to warm workers without restarting them.
+type UnattendedSetter interface {
+	SetUnattended(bool)
+}
+
 // DriverLimits carries clock and teardown/watchdog timing bounds for driver instantiation.
 type DriverLimits struct {
 	Clock           config.Clock
@@ -115,6 +121,9 @@ type acpStdioDriver struct {
 }
 
 func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimits) (EngineDriver, error) {
+	if strings.TrimSpace(cfg.SteerDir) == "" && strings.TrimSpace(cfg.RuntimeDir) != "" {
+		cfg.SteerDir = filepath.Join(cfg.RuntimeDir, "steer")
+	}
 	args := append([]string(nil), cfg.EngineSpec.Args...)
 	var driverDir string
 	if strings.TrimSpace(cfg.RuntimeDir) != "" {
@@ -168,6 +177,9 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 
 	origOnUpdate := cfg.Callbacks.OnUpdate
 	workerCallbacks := cfg.Callbacks
+	if cfg.UnattendedMode {
+		workerCallbacks.Unattended = true
+	}
 	workerCallbacks.OnUpdate = func(ev UpdateEvent) {
 		if ev.Kind == "config_option_update" && len(ev.ConfigOptions) > 0 && strings.TrimSpace(ev.SessionID) != "" {
 			d.mu.Lock()
@@ -205,10 +217,18 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 	return d, nil
 }
 
+var _ UnattendedSetter = (*acpStdioDriver)(nil)
+
 func (d *acpStdioDriver) PID() int            { return d.worker.PID() }
 func (d *acpStdioDriver) LastUsed() time.Time { return d.worker.LastUsed() }
 func (d *acpStdioDriver) Touch()              { d.worker.Touch() }
 func (d *acpStdioDriver) NotifyActivity()     { d.worker.NotifyActivity() }
+func (d *acpStdioDriver) SetUnattended(v bool) {
+	if d == nil || d.worker == nil {
+		return
+	}
+	d.worker.SetUnattended(v)
+}
 func (d *acpStdioDriver) Close() {
 	d.worker.KillWorkerGroup()
 	if d.driverDir != "" {
@@ -491,10 +511,33 @@ func (d *acpStdioDriver) Prompt(ctx context.Context, providerSID string, blocks 
 }
 
 func (d *acpStdioDriver) Steer(ctx context.Context, providerSID, text string) (bool, error) {
-	if !d.cfg.EngineSpec.SupportsMidTurnSteer || providerSID == "" {
+	if d == nil || !d.cfg.EngineSpec.SupportsMidTurnSteer {
 		return false, nil
 	}
-	if err := EnqueueSteer(ctx, d.cfg.SteerDir, providerSID, text); err != nil {
+	sid := strings.TrimSpace(providerSID)
+	if sid == "" && d.worker != nil {
+		sid = strings.TrimSpace(d.worker.ACPSessionID())
+	}
+	if sid == "" {
+		return false, nil
+	}
+	steerDir := strings.TrimSpace(d.cfg.SteerDir)
+	if steerDir == "" && strings.TrimSpace(d.cfg.RuntimeDir) != "" {
+		steerDir = filepath.Join(d.cfg.RuntimeDir, "steer")
+	}
+	if steerDir == "" {
+		return false, nil
+	}
+	if d.worker != nil {
+		if err := d.worker.Steer(ctx, steerDir, sid, text); err != nil {
+			if errors.Is(err, ErrWorkerClosed) {
+				return false, nil
+			}
+			return false, err
+		}
+		return true, nil
+	}
+	if err := EnqueueSteer(ctx, steerDir, sid, text); err != nil {
 		return false, err
 	}
 	return true, nil

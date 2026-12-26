@@ -3,6 +3,7 @@ package acp
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -100,6 +101,7 @@ type Worker struct {
 
 	acpSessionID atomic.Value // string
 	lastUsedNano atomic.Int64
+	unattended   atomic.Bool
 
 	promptAccumMu sync.Mutex
 	activePrompt  *promptAccumulator
@@ -195,6 +197,7 @@ func SpawnWorker(cfg WorkerConfig) (*Worker, error) {
 	}
 	w.acpSessionID.Store("")
 	w.lastUsedNano.Store(now.UnixNano())
+	w.unattended.Store(cfg.Callbacks.Unattended)
 
 	go w.drainStderr(stderrPipe)
 	go w.readStdout(stdoutPipe)
@@ -239,6 +242,51 @@ func (w *Worker) ACPSessionID() string {
 // SetACPSessionID records the engine-assigned sessionId.
 func (w *Worker) SetACPSessionID(sid string) {
 	w.acpSessionID.Store(sid)
+}
+
+// SetUnattended updates the live unattended mode flag on the worker.
+func (w *Worker) SetUnattended(v bool) {
+	if w == nil {
+		return
+	}
+	w.unattended.Store(v)
+}
+
+// IsUnattended reports whether unattended mode is currently enabled on the worker.
+func (w *Worker) IsUnattended() bool {
+	if w == nil {
+		return false
+	}
+	return w.unattended.Load()
+}
+
+func (w *Worker) isClosed() bool {
+	if w == nil {
+		return true
+	}
+	if w.killed.Load() {
+		return true
+	}
+	w.pendingMu.Lock()
+	closed := w.closed
+	w.pendingMu.Unlock()
+	return closed
+}
+
+// Steer enqueues a mid-turn steer entry into steerDir for providerSID (falling back
+// to the worker's active ACP session ID) without waiting for stream chunks or turn locks.
+func (w *Worker) Steer(ctx context.Context, steerDir, providerSID, text string) error {
+	if w != nil && w.isClosed() {
+		return ErrWorkerClosed
+	}
+	sid := strings.TrimSpace(providerSID)
+	if sid == "" && w != nil {
+		sid = strings.TrimSpace(w.ACPSessionID())
+	}
+	if sid == "" {
+		return errors.New("acp: acpSessionID required for steer")
+	}
+	return EnqueueSteer(ctx, steerDir, sid, text)
 }
 
 // StderrTail returns the exact last <= 64 KiB captured from subprocess stderr.

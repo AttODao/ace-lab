@@ -82,7 +82,7 @@ func (w *Worker) handleEngineRequest(id json.RawMessage, method string, params j
 		if w.callbacks.OnQuestions != nil {
 			resp = w.callbacks.OnQuestions(req)
 		} else {
-			resp = defaultQuestionsResponse(req, w.callbacks.Unattended)
+			resp = defaultQuestionsResponse(req, w.IsUnattended())
 		}
 		w.replyResult(id, resp)
 	default:
