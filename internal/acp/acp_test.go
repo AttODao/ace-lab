@@ -2292,7 +2292,8 @@ func TestSanitizeSessionIDDefaultHookCtlFormatReanchorAndFingerprint(t *testing.
 		t.Fatalf("clean SanitizeSessionID = %q, want valid-id.01_ok", clean)
 	}
 
-	// 2. WriteAddDirHooks defaults prefix to ["ctl"] unless basename is ace-ctl, and shell-quotes Command.
+	// 2. WriteAddDirHooks defaults prefix to ["ctl"] unless basename is ace-ctl, emits agy-compliant
+	// grouped PreToolUse + flat PreInvocation/PostInvocation/Stop, omits "argv", and shell-quotes Command.
 	spec := config.EngineSpec{SupportsPreToolUseHook: true, SupportsMidTurnSteer: true}
 	addDir, err := WriteAddDirHooks(runtimeDir, "s-def", "/opt/my bin/ace-lab", nil, spec)
 	if err != nil {
@@ -2302,20 +2303,31 @@ func TestSanitizeSessionIDDefaultHookCtlFormatReanchorAndFingerprint(t *testing.
 	if err != nil {
 		t.Fatalf("read hooks.json: %v", err)
 	}
+	if bytes.Contains(raw, []byte(`"argv"`)) {
+		t.Fatalf("hooks.json must not emit unknown \"argv\" key: %s", string(raw))
+	}
 	var hf HooksFile
 	if err := json.Unmarshal(raw, &hf); err != nil {
 		t.Fatalf("unmarshal hooks.json: %v", err)
 	}
-	wantPreTool := []string{"/opt/my bin/ace-lab", "ctl", "pre-tool-use-hook"}
-	wantPreInv := []string{"/opt/my bin/ace-lab", "ctl", "pre-invocation-hook"}
-	if !reflect.DeepEqual(hf.Hooks["PreToolUse"][0].Argv, wantPreTool) {
-		t.Fatalf("default PreToolUse argv = %v, want %v", hf.Hooks["PreToolUse"][0].Argv, wantPreTool)
+	wantPreToolCmd := "'/opt/my bin/ace-lab' ctl pre-tool-use-hook"
+	wantPreInvCmd := "'/opt/my bin/ace-lab' ctl pre-invocation-hook"
+	wantPostInvCmd := "'/opt/my bin/ace-lab' ctl post-invocation-hook"
+	wantStopCmd := "'/opt/my bin/ace-lab' ctl stop-hook"
+	if len(hf.Hooks.PreToolUse) != 1 || hf.Hooks.PreToolUse[0].Matcher != "*" ||
+		len(hf.Hooks.PreToolUse[0].Hooks) != 1 ||
+		hf.Hooks.PreToolUse[0].Hooks[0].Type != "command" ||
+		hf.Hooks.PreToolUse[0].Hooks[0].Command != wantPreToolCmd {
+		t.Fatalf("unexpected PreToolUse hooks: %+v", hf.Hooks.PreToolUse)
 	}
-	if !reflect.DeepEqual(hf.Hooks["PreInvocation"][0].Argv, wantPreInv) {
-		t.Fatalf("default PreInvocation argv = %v, want %v", hf.Hooks["PreInvocation"][0].Argv, wantPreInv)
+	if len(hf.Hooks.PreInvocation) != 1 || hf.Hooks.PreInvocation[0].Type != "command" || hf.Hooks.PreInvocation[0].Command != wantPreInvCmd {
+		t.Fatalf("unexpected PreInvocation hooks: %+v", hf.Hooks.PreInvocation)
 	}
-	if hf.Hooks["PreToolUse"][0].Command != "'/opt/my bin/ace-lab' ctl pre-tool-use-hook" {
-		t.Fatalf("quoted command = %q", hf.Hooks["PreToolUse"][0].Command)
+	if len(hf.Hooks.PostInvocation) != 1 || hf.Hooks.PostInvocation[0].Type != "command" || hf.Hooks.PostInvocation[0].Command != wantPostInvCmd {
+		t.Fatalf("unexpected PostInvocation hooks: %+v", hf.Hooks.PostInvocation)
+	}
+	if len(hf.Hooks.Stop) != 1 || hf.Hooks.Stop[0].Type != "command" || hf.Hooks.Stop[0].Command != wantStopCmd {
+		t.Fatalf("unexpected Stop hooks: %+v", hf.Hooks.Stop)
 	}
 	// ace-ctl basename must NOT prepend "ctl".
 	ctlDir, err := WriteAddDirHooks(runtimeDir, "s-ctl", "/abs/bin/ace-ctl", nil, spec)
@@ -2326,12 +2338,26 @@ func TestSanitizeSessionIDDefaultHookCtlFormatReanchorAndFingerprint(t *testing.
 	if err != nil {
 		t.Fatalf("read ace-ctl hooks.json: %v", err)
 	}
+	if bytes.Contains(ctlRaw, []byte(`"argv"`)) {
+		t.Fatalf("ace-ctl hooks.json must not emit unknown \"argv\" key: %s", string(ctlRaw))
+	}
 	var ctlHF HooksFile
 	if err := json.Unmarshal(ctlRaw, &ctlHF); err != nil {
 		t.Fatalf("unmarshal ace-ctl hooks.json: %v", err)
 	}
-	if !reflect.DeepEqual(ctlHF.Hooks["PreToolUse"][0].Argv, []string{"/abs/bin/ace-ctl", "pre-tool-use-hook"}) {
-		t.Fatalf("ace-ctl argv = %v", ctlHF.Hooks["PreToolUse"][0].Argv)
+	if len(ctlHF.Hooks.PreToolUse) != 1 || ctlHF.Hooks.PreToolUse[0].Matcher != "*" ||
+		len(ctlHF.Hooks.PreToolUse[0].Hooks) != 1 ||
+		ctlHF.Hooks.PreToolUse[0].Hooks[0].Command != "/abs/bin/ace-ctl pre-tool-use-hook" {
+		t.Fatalf("ace-ctl PreToolUse = %+v", ctlHF.Hooks.PreToolUse)
+	}
+	if len(ctlHF.Hooks.PreInvocation) != 1 || ctlHF.Hooks.PreInvocation[0].Command != "/abs/bin/ace-ctl pre-invocation-hook" {
+		t.Fatalf("ace-ctl PreInvocation = %+v", ctlHF.Hooks.PreInvocation)
+	}
+	if len(ctlHF.Hooks.PostInvocation) != 1 || ctlHF.Hooks.PostInvocation[0].Command != "/abs/bin/ace-ctl post-invocation-hook" {
+		t.Fatalf("ace-ctl PostInvocation = %+v", ctlHF.Hooks.PostInvocation)
+	}
+	if len(ctlHF.Hooks.Stop) != 1 || ctlHF.Hooks.Stop[0].Command != "/abs/bin/ace-ctl stop-hook" {
+		t.Fatalf("ace-ctl Stop = %+v", ctlHF.Hooks.Stop)
 	}
 
 	// 3. FormatReanchor avoids double-wrapping.
@@ -4081,5 +4107,289 @@ func TestEffortConfigOptionsWireSyncAndLiveUpdate(t *testing.T) {
 	}
 	if !foundColdEnv || !foundColdRPC {
 		t.Fatalf("cold session effort propagation missing: env=%t rpc=%t", foundColdEnv, foundColdRPC)
+	}
+}
+
+func TestSteerHooksProtoJSONAndStopCompliance(t *testing.T) {
+	_, runtimeDir, _ := newIsolatedEnv(t)
+	steerDir := filepath.Join(runtimeDir, "steer")
+	ctx := context.Background()
+	const acpSID = "acp-proto-1"
+
+	// Empty queue returns nil, nil from DrainSteerQueue.
+	emptyTexts, err := DrainSteerQueue(ctx, steerDir, acpSID)
+	if err != nil || emptyTexts != nil {
+		t.Fatalf("DrainSteerQueue(empty) = (%v, %v), want (nil, nil)", emptyTexts, err)
+	}
+
+	// 1. RunPreInvocationHook: empty -> "{}", queued -> injectSteps with NO terminationBehavior key.
+	var preEmpty bytes.Buffer
+	if err := RunPreInvocationHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &preEmpty, steerDir); err != nil {
+		t.Fatalf("RunPreInvocationHook(empty): %v", err)
+	}
+	if preEmpty.String() != "{}\n" {
+		t.Fatalf("RunPreInvocationHook(empty) = %q, want %q", preEmpty.String(), "{}\n")
+	}
+
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "first steer"); err != nil {
+		t.Fatalf("EnqueueSteer 1: %v", err)
+	}
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "second steer"); err != nil {
+		t.Fatalf("EnqueueSteer 2: %v", err)
+	}
+	var preOut bytes.Buffer
+	if err := RunPreInvocationHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &preOut, steerDir); err != nil {
+		t.Fatalf("RunPreInvocationHook(queued): %v", err)
+	}
+	if strings.Contains(preOut.String(), "terminationBehavior") {
+		t.Fatalf("RunPreInvocationHook must omit empty terminationBehavior for protojson compliance, got: %s", preOut.String())
+	}
+	wantPre := `{"injectSteps":[{"systemMessage":{"systemMessage":"[User mid-turn steer]: first steer\nsecond steer"}}]}` + "\n"
+	if preOut.String() != wantPre {
+		t.Fatalf("RunPreInvocationHook(queued) = %q, want %q", preOut.String(), wantPre)
+	}
+
+	// 2. RunPostInvocationHook: empty -> "{}", queued -> injectSteps + terminationBehavior="force_continue".
+	var postEmpty bytes.Buffer
+	if err := RunPostInvocationHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &postEmpty, steerDir); err != nil {
+		t.Fatalf("RunPostInvocationHook(empty): %v", err)
+	}
+	if postEmpty.String() != "{}\n" {
+		t.Fatalf("RunPostInvocationHook(empty) = %q, want %q", postEmpty.String(), "{}\n")
+	}
+
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "check lint too"); err != nil {
+		t.Fatalf("EnqueueSteer post: %v", err)
+	}
+	var postOut bytes.Buffer
+	if err := RunPostInvocationHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &postOut, steerDir); err != nil {
+		t.Fatalf("RunPostInvocationHook(queued): %v", err)
+	}
+	wantPost := `{"injectSteps":[{"systemMessage":{"systemMessage":"[User mid-turn steer]: check lint too"}}],"terminationBehavior":"force_continue"}` + "\n"
+	if postOut.String() != wantPost {
+		t.Fatalf("RunPostInvocationHook(queued) = %q, want %q", postOut.String(), wantPost)
+	}
+
+	// 3. RunStopHook: empty -> "{}", queued -> {"decision":"continue","reason":"[User mid-turn steer]: ..."}.
+	var stopEmpty bytes.Buffer
+	if err := RunStopHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &stopEmpty, steerDir); err != nil {
+		t.Fatalf("RunStopHook(empty): %v", err)
+	}
+	if stopEmpty.String() != "{}\n" {
+		t.Fatalf("RunStopHook(empty) = %q, want %q", stopEmpty.String(), "{}\n")
+	}
+
+	if err := EnqueueSteer(ctx, steerDir, acpSID, "do not stop yet"); err != nil {
+		t.Fatalf("EnqueueSteer stop: %v", err)
+	}
+	var stopOut bytes.Buffer
+	if err := RunStopHook(ctx, strings.NewReader(`{"conversationId":"`+acpSID+`"}`), &stopOut, steerDir); err != nil {
+		t.Fatalf("RunStopHook(queued): %v", err)
+	}
+	wantStop := `{"decision":"continue","reason":"[User mid-turn steer]: do not stop yet"}` + "\n"
+	if stopOut.String() != wantStop {
+		t.Fatalf("RunStopHook(queued) = %q, want %q", stopOut.String(), wantStop)
+	}
+	qPath, _ := steerPaths(steerDir, acpSID)
+	if _, err := os.Stat(qPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("queue file %s should be unlinked after Stop hook drain, stat err=%v", qPath, err)
+	}
+}
+
+type leftoverSteerStubDriver struct {
+	mu          sync.Mutex
+	steerDir    string
+	promptTexts []string
+	lastUsed    time.Time
+}
+
+func (d *leftoverSteerStubDriver) PID() int            { return 0 }
+func (d *leftoverSteerStubDriver) LastUsed() time.Time { return d.lastUsed }
+func (d *leftoverSteerStubDriver) Touch()              { d.lastUsed = time.Now() }
+func (d *leftoverSteerStubDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return "stub-leftover-" + p.SessionID, nil
+}
+func (d *leftoverSteerStubDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *leftoverSteerStubDriver) ForkSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return "stub-fork-" + p.SessionID, nil
+}
+func (d *leftoverSteerStubDriver) Prompt(ctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	idx := len(d.promptTexts)
+	if len(blocks) > 0 {
+		d.promptTexts = append(d.promptTexts, blocks[0].Text)
+	}
+	steerDir := d.steerDir
+	d.mu.Unlock()
+	if idx == 0 {
+		if err := EnqueueSteer(ctx, steerDir, providerSID, "follow-up check"); err != nil {
+			return SessionPromptResult{}, err
+		}
+		return SessionPromptResult{
+			Text:       "initial answer",
+			ToolCalls:  2,
+			StopReason: "end_turn",
+			Usage:      &SessionPromptUsage{InputTokens: 100, OutputTokens: 20, TotalTokens: 120},
+		}, nil
+	}
+	return SessionPromptResult{
+		Text:       "followup answer",
+		ToolCalls:  3,
+		StopReason: "max_tokens",
+		Usage:      &SessionPromptUsage{InputTokens: 150, OutputTokens: 35, TotalTokens: 185},
+	}, nil
+}
+func (d *leftoverSteerStubDriver) Steer(_ context.Context, _, _ string) (bool, error) {
+	return true, nil
+}
+func (d *leftoverSteerStubDriver) CancelSession(_ string) error { return nil }
+func (d *leftoverSteerStubDriver) Close()                       {}
+
+func TestRunTurnPostTurnUnconsumedSteerSafetyNet(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	steerDir := filepath.Join(runtimeDir, "steer")
+
+	// 1. Real ace-fake-acp subprocess: WAIT_RELEASE never polls hooks, so steer stays on disk
+	// until RunTurn's post-turn safety net drains it and issues an immediate follow-up Prompt.
+	sid := "s-leftover-fake"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	releaseFile := filepath.Join(base, "release-leftover")
+	readyCh := make(chan struct{}, 1)
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "fake-leftover",
+		EngineSpec: config.EngineSpec{
+			Command:              fakeACPBinPath,
+			SupportsMidTurnSteer: true,
+		},
+		ModelID:        "m1",
+		RoleID:         config.RoleImplementer,
+		Profile:        defaultProfile(),
+		WorktreePath:   worktree,
+		ACECommand:     fakeACPBinPath,
+		HookBinary:     fakeACPBinPath,
+		HookArgsPrefix: []string{"--run-hook"},
+		RuntimeDir:     runtimeDir,
+		SteerDir:       steerDir,
+		Callbacks: WorkerCallbacks{
+			OnUpdate: func(ev UpdateEvent) {
+				if ev.Kind == "fake_ready" && ev.Ready == "wait_release" {
+					select {
+					case readyCh <- struct{}{}:
+					default:
+					}
+				}
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession fake-leftover: %v", err)
+	}
+
+	turnDone := make(chan struct {
+		res TurnResult
+		err error
+	}, 1)
+	go func() {
+		r, e := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "[FAKE:WAIT_RELEASE:" + releaseFile + "]",
+		})
+		turnDone <- struct {
+			res TurnResult
+			err error
+		}{r, e}
+	}()
+
+	<-readyCh
+
+	deliv, err := mgr.Steer(ctx, sid, "late steer missed all hooks")
+	if err != nil || deliv.Mode != "steer" {
+		t.Fatalf("Steer(fake-leftover) = (%+v, %v), want mode=steer", deliv, err)
+	}
+	if err := os.WriteFile(releaseFile, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write release file: %v", err)
+	}
+
+	out := <-turnDone
+	if out.err != nil {
+		t.Fatalf("RunTurn fake-leftover failed: %v", out.err)
+	}
+	if !strings.Contains(out.res.AssistantText, "released:") ||
+		!strings.Contains(out.res.AssistantText, "[User mid-turn steer]: late steer missed all hooks") ||
+		!strings.Contains(out.res.AssistantText, "\n\n") {
+		t.Fatalf("RunTurn did not merge post-turn steer follow-up: %q", out.res.AssistantText)
+	}
+	qPath, lPath := steerPaths(steerDir, out.res.ACPSessionID)
+	if _, err := os.Stat(qPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("leftover queue %s must be drained and unlinked, stat err=%v", qPath, err)
+	}
+	if _, err := os.Stat(lPath); err != nil {
+		t.Fatalf("sidecar lock %s missing: %v", lPath, err)
+	}
+
+	// 2. Stub driver verifies ToolCalls accumulation, StopReason/Usage update, and exact follow-up prompt text.
+	stub := &leftoverSteerStubDriver{steerDir: steerDir, lastUsed: time.Now()}
+	stubMgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithDriverFactory("stub_leftover", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return stub, nil
+		}),
+	)
+	defer stubMgr.Shutdown(ctx)
+
+	stubSID := "s-leftover-stub"
+	seedSessionRow(t, store, stubSID, worktree, time.Now().Unix())
+	if err := stubMgr.RegisterSession(SessionConfig{
+		SessionID: stubSID,
+		EngineID:  "stub-leftover",
+		EngineSpec: config.EngineSpec{
+			Kind:                 "stub_leftover",
+			SupportsMidTurnSteer: true,
+		},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession stub-leftover: %v", err)
+	}
+	stubRes, err := stubMgr.RunTurn(ctx, TurnRequest{
+		SessionID:  stubSID,
+		TurnSeq:    1,
+		UserPrompt: "initial work",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn stub-leftover: %v", err)
+	}
+	if stubRes.AssistantText != "initial answer\n\nfollowup answer" {
+		t.Fatalf("merged AssistantText = %q, want %q", stubRes.AssistantText, "initial answer\n\nfollowup answer")
+	}
+	if stubRes.ToolCalls != 5 {
+		t.Fatalf("merged ToolCalls = %d, want 5", stubRes.ToolCalls)
+	}
+	if stubRes.StopReason != "max_tokens" {
+		t.Fatalf("merged StopReason = %q, want max_tokens", stubRes.StopReason)
+	}
+	if stubRes.Trace == nil || stubRes.Trace.Usage == nil || stubRes.Trace.Usage.TotalTokens != 185 {
+		t.Fatalf("merged Trace.Usage = %+v, want TotalTokens=185", stubRes.Trace)
+	}
+	if len(stub.promptTexts) != 2 || stub.promptTexts[1] != "[User mid-turn steer]: follow-up check" {
+		t.Fatalf("stub prompt texts = %v, want follow-up steer prompt", stub.promptTexts)
+	}
+	stubQPath, _ := steerPaths(steerDir, stubRes.ACPSessionID)
+	if _, err := os.Stat(stubQPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("stub queue %s must be unlinked, stat err=%v", stubQPath, err)
 	}
 }

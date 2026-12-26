@@ -88,17 +88,31 @@ func ctlCommands() []cliCommand {
 				return acp.RunPreInvocationHook(context.Background(), stdin, stdout, "")
 			},
 		},
+		{
+			Name:    "post-invocation-hook",
+			Summary: "Inject mid-turn steer messages after invocation",
+			Run: func(_ []string, stdin io.Reader, stdout, _ io.Writer) error {
+				return acp.RunPostInvocationHook(context.Background(), stdin, stdout, "")
+			},
+		},
+		{
+			Name:    "stop-hook",
+			Summary: "Continue turn when mid-turn steer messages remain queued",
+			Run: func(_ []string, stdin io.Reader, stdout, _ io.Writer) error {
+				return acp.RunStopHook(context.Background(), stdin, stdout, "")
+			},
+		},
 	}
 }
 
 func cmdCtl(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("ctl requires a subcommand: status, acp-run, flow, fts, gc, engine-audit, mcp-stdio, pre-tool-use-hook, pre-invocation-hook")
+		return errors.New("ctl requires a subcommand: status, acp-run, flow, fts, gc, engine-audit, mcp-stdio, pre-tool-use-hook, pre-invocation-hook, post-invocation-hook, stop-hook")
 	}
 	sub := args[0]
 	rest := args[1:]
 	if sub == "-h" || sub == "--help" || sub == "help" {
-		if _, err := fmt.Fprintln(stdout, "Usage: ace-ctl <status|acp-run|flow|fts rebuild|gc|engine-audit|mcp-stdio|pre-tool-use-hook|pre-invocation-hook>"); err != nil {
+		if _, err := fmt.Fprintln(stdout, "Usage: ace-ctl <status|acp-run|flow|fts rebuild|gc|engine-audit|mcp-stdio|pre-tool-use-hook|pre-invocation-hook|post-invocation-hook|stop-hook>"); err != nil {
 			return err
 		}
 		return nil

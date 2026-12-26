@@ -412,18 +412,42 @@ func TestCLIBasenameDispatch(t *testing.T) {
 		}
 	}
 
-	// 8. ace-ctl pre-invocation-hook drains sidecar-locked steer queue.
+	// 8. ace-ctl pre-invocation-hook, post-invocation-hook, and stop-hook drain sidecar-locked steer queue.
 	steerDir := filepath.Join(runDir, "steer")
 	if err := acp.EnqueueSteer(context.Background(), steerDir, "acp-sid-1", "focus on tests"); err != nil {
 		t.Fatalf("EnqueueSteer: %v", err)
 	}
 	out, errout, code = runSub(aceCtlLink, []string{"pre-invocation-hook"}, `{"conversationId":"acp-sid-1"}`, "ACE_LAB_STEER_DIR="+steerDir)
-	if code != 0 || !strings.Contains(out, "[User mid-turn steer]: focus on tests") {
+	if code != 0 || !strings.Contains(out, "[User mid-turn steer]: focus on tests") || strings.Contains(out, "terminationBehavior") {
 		t.Fatalf("pre-invocation-hook exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 	out, errout, code = runSub(aceCtlLink, []string{"pre-invocation-hook"}, `{"conversationId":"acp-sid-1"}`, "ACE_LAB_STEER_DIR="+steerDir)
 	if code != 0 || strings.TrimSpace(out) != "{}" {
 		t.Fatalf("second pre-invocation-hook exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+
+	if err := acp.EnqueueSteer(context.Background(), steerDir, "acp-sid-1", "post steer check"); err != nil {
+		t.Fatalf("EnqueueSteer post: %v", err)
+	}
+	out, errout, code = runSub(aceCtlLink, []string{"post-invocation-hook"}, `{"conversationId":"acp-sid-1"}`, "ACE_LAB_STEER_DIR="+steerDir)
+	if code != 0 || !strings.Contains(out, "[User mid-turn steer]: post steer check") || !strings.Contains(out, `"terminationBehavior":"force_continue"`) {
+		t.Fatalf("post-invocation-hook exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+	out, errout, code = runSub(aceCtlLink, []string{"post-invocation-hook"}, `{"conversationId":"acp-sid-1"}`, "ACE_LAB_STEER_DIR="+steerDir)
+	if code != 0 || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("second post-invocation-hook exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+
+	if err := acp.EnqueueSteer(context.Background(), steerDir, "acp-sid-1", "stop steer check"); err != nil {
+		t.Fatalf("EnqueueSteer stop: %v", err)
+	}
+	out, errout, code = runSub(aceCtlLink, []string{"stop-hook"}, `{"conversationId":"acp-sid-1"}`, "ACE_LAB_STEER_DIR="+steerDir)
+	if code != 0 || !strings.Contains(out, `"decision":"continue"`) || !strings.Contains(out, "[User mid-turn steer]: stop steer check") {
+		t.Fatalf("stop-hook exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+	out, errout, code = runSub(aceCtlLink, []string{"stop-hook"}, `{"conversationId":"acp-sid-1"}`, "ACE_LAB_STEER_DIR="+steerDir)
+	if code != 0 || strings.TrimSpace(out) != "{}" {
+		t.Fatalf("second stop-hook exit=%d stdout=%s stderr=%s", code, out, errout)
 	}
 
 	// 9. ace-ctl pre-tool-use-hook + ace-ctl mcp-stdio round-trip over Unix ipc.sock.

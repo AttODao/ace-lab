@@ -312,6 +312,56 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			break
 		}
 
+		// Post-turn safety net: drain any steer messages that arrived after the last hook
+		// invocation (or on an engine that did not fire PostInvocation/Stop) and deliver them
+		// via an immediate follow-up session/prompt so nothing is stranded on disk.
+		const maxSteerFollowups = 5
+		if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" {
+			for i := 0; i < maxSteerFollowups && turnCtx.Err() == nil; i++ {
+				leftover, derr := DrainSteerQueue(turnCtx, cfg.SteerDir, acpSID)
+				if derr != nil {
+					if m.bus != nil {
+						m.bus.Publish(notify.Event{
+							SessionID: cfg.SessionID,
+							Kind:      "warning",
+							Summary:   derr.Error(),
+							CreatedAt: m.clock.Now().Unix(),
+						})
+					}
+					break
+				}
+				if len(leftover) == 0 {
+					break
+				}
+				followBlocks := []PromptContentBlock{{
+					Type: "text",
+					Text: "[User mid-turn steer]: " + strings.Join(leftover, "\n"),
+				}}
+				fres, ferr := drv.Prompt(turnCtx, acpSID, followBlocks)
+				if ferr != nil {
+					serr := m.detachOrCancelDriver(ms, drv, acpSID)
+					if turnCtx.Err() != nil {
+						return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
+					}
+					return TurnResult{SessionID: req.SessionID}, errors.Join(ferr, serr)
+				}
+				if strings.TrimSpace(fres.Text) != "" {
+					if strings.TrimSpace(res.Text) != "" {
+						res.Text = res.Text + "\n\n" + fres.Text
+					} else {
+						res.Text = fres.Text
+					}
+				}
+				res.ToolCalls += fres.ToolCalls
+				if fres.Usage != nil {
+					res.Usage = fres.Usage
+				}
+				if fres.StopReason != "" {
+					res.StopReason = fres.StopReason
+				}
+			}
+		}
+
 		assistantText := res.Text
 		var decisions []AutonomousDecision
 		var decErrs []string
@@ -383,6 +433,27 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		return TurnResult{SessionID: req.SessionID}, fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
 	}
 	return TurnResult{SessionID: req.SessionID}, lastErr
+}
+
+func (m *WorkerManager) detachOrCancelDriver(ms *managedSession, drv EngineDriver, acpSID string) error {
+	m.mu.Lock()
+	ms.mu.Lock()
+	if ms.driver == drv {
+		ms.driver = nil
+		ms.acpSessionID = ""
+	}
+	ms.mu.Unlock()
+	refs, anyRunning := m.driverRefsLocked(drv)
+	shouldClose := refs == 0 && !anyRunning
+	m.mu.Unlock()
+	if shouldClose {
+		drv.Close()
+		return nil
+	}
+	if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
+		return serr
+	}
+	return nil
 }
 
 func resolveReanchorVars(cfg SessionConfig, req TurnRequest) map[string]string {

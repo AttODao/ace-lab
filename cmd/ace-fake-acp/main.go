@@ -128,7 +128,7 @@ func runMain(args []string) error {
 
 	fs := flag.NewFlagSet("ace-fake-acp", flag.ContinueOnError)
 	addDir := fs.String("add-dir", "", "directory containing .agents/hooks.json")
-	runHook := fs.String("run-hook", "", "execute hook helper (pre-invocation-hook or pre-tool-use-hook)")
+	runHook := fs.String("run-hook", "", "execute hook helper (pre-invocation-hook, post-invocation-hook, stop-hook, or pre-tool-use-hook)")
 	captureFile := fs.String("capture-file", os.Getenv("ACE_FAKE_CAPTURE_FILE"), "optional JSONL file recording received wire frames")
 	stateDir := fs.String("state-dir", os.Getenv("ACE_FAKE_STATE_DIR"), "optional state directory for *_ONCE directives")
 	if err := fs.Parse(args); err != nil {
@@ -140,6 +140,10 @@ func runMain(args []string) error {
 		switch *runHook {
 		case "pre-invocation-hook":
 			return acp.RunPreInvocationHook(ctx, os.Stdin, os.Stdout, os.Getenv("ACE_LAB_STEER_DIR"))
+		case "post-invocation-hook":
+			return acp.RunPostInvocationHook(ctx, os.Stdin, os.Stdout, os.Getenv("ACE_LAB_STEER_DIR"))
+		case "stop-hook":
+			return acp.RunStopHook(ctx, os.Stdin, os.Stdout, os.Getenv("ACE_LAB_STEER_DIR"))
 		case "pre-tool-use-hook":
 			nativeDeny := os.Getenv("ACE_FAKE_NATIVE_SHELL_DENY_FATAL") == "true"
 			return acp.RunPreToolUseHook(ctx, os.Stdin, os.Stdout,
@@ -1025,16 +1029,36 @@ func (s *fakeServer) runHook(hookName string, payload any) ([]byte, error) {
 	if err := json.Unmarshal(data, &hf); err != nil {
 		return nil, fmt.Errorf("decode %s: %w", hooksPath, err)
 	}
-	entries := hf.Hooks[hookName]
-	if len(entries) == 0 {
+	var cmdStr string
+	switch hookName {
+	case "PreToolUse":
+		if len(hf.Hooks.PreToolUse) > 0 && len(hf.Hooks.PreToolUse[0].Hooks) > 0 {
+			cmdStr = hf.Hooks.PreToolUse[0].Hooks[0].Command
+		}
+	case "PreInvocation":
+		if len(hf.Hooks.PreInvocation) > 0 {
+			cmdStr = hf.Hooks.PreInvocation[0].Command
+		}
+	case "PostInvocation":
+		if len(hf.Hooks.PostInvocation) > 0 {
+			cmdStr = hf.Hooks.PostInvocation[0].Command
+		}
+	case "Stop":
+		if len(hf.Hooks.Stop) > 0 {
+			cmdStr = hf.Hooks.Stop[0].Command
+		}
+	default:
+		return nil, fmt.Errorf("unknown hook %q", hookName)
+	}
+	if strings.TrimSpace(cmdStr) == "" {
 		return nil, fmt.Errorf("hook %q not configured in %s", hookName, hooksPath)
 	}
-	argv := entries[0].Argv
-	if len(argv) == 0 {
-		argv = strings.Fields(entries[0].Command)
+	argv, err := splitShellCommand(cmdStr)
+	if err != nil {
+		return nil, fmt.Errorf("parse hook %q command %q: %w", hookName, cmdStr, err)
 	}
 	if len(argv) == 0 {
-		return nil, fmt.Errorf("hook %q has empty argv/command", hookName)
+		return nil, fmt.Errorf("hook %q has empty command", hookName)
 	}
 	inBytes, err := json.Marshal(payload)
 	if err != nil {
@@ -1049,6 +1073,77 @@ func (s *fakeServer) runHook(hookName string, payload any) ([]byte, error) {
 		return nil, fmt.Errorf("hook %q exited with error: %v: %s", hookName, err, strings.TrimSpace(stderr.String()))
 	}
 	return stdout.Bytes(), nil
+}
+
+func splitShellCommand(s string) ([]string, error) {
+	var args []string
+	var cur strings.Builder
+	hasToken := false
+	inSingle := false
+	inDouble := false
+	escaped := false
+
+	for i := 0; i < len(s); i++ {
+		c := s[i]
+		if escaped {
+			cur.WriteByte(c)
+			hasToken = true
+			escaped = false
+			continue
+		}
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			} else {
+				cur.WriteByte(c)
+			}
+			hasToken = true
+			continue
+		}
+		if inDouble {
+			switch c {
+			case '"':
+				inDouble = false
+			case '\\':
+				if i+1 < len(s) && (s[i+1] == '"' || s[i+1] == '\\' || s[i+1] == '$' || s[i+1] == '`') {
+					escaped = true
+				} else {
+					cur.WriteByte(c)
+				}
+			default:
+				cur.WriteByte(c)
+			}
+			hasToken = true
+			continue
+		}
+		switch c {
+		case '\'':
+			inSingle = true
+			hasToken = true
+		case '"':
+			inDouble = true
+			hasToken = true
+		case '\\':
+			escaped = true
+			hasToken = true
+		case ' ', '\t', '\n', '\r':
+			if hasToken {
+				args = append(args, cur.String())
+				cur.Reset()
+				hasToken = false
+			}
+		default:
+			cur.WriteByte(c)
+			hasToken = true
+		}
+	}
+	if escaped || inSingle || inDouble {
+		return nil, errors.New("unterminated quote or escape in hook command")
+	}
+	if hasToken {
+		args = append(args, cur.String())
+	}
+	return args, nil
 }
 
 func (s *fakeServer) pollPreInvocationHook(acpSID string) (string, error) {

@@ -50,15 +50,29 @@ func formatShellCommand(argv []string) string {
 	return strings.Join(quoted, " ")
 }
 
-// HookEntry describes one hook invocation inside .agents/hooks.json.
-type HookEntry struct {
-	Command string   `json:"command"`
-	Argv    []string `json:"argv"`
+// HookCommandHandler describes one command hook handler inside .agents/hooks.json.
+type HookCommandHandler struct {
+	Type    string `json:"type"`
+	Command string `json:"command"`
+}
+
+// HookMatcherGroup groups command handlers under a tool matcher (used by PreToolUse).
+type HookMatcherGroup struct {
+	Matcher string               `json:"matcher"`
+	Hooks   []HookCommandHandler `json:"hooks"`
+}
+
+// HookSpec holds the configured hook arrays for a single hooks.json entry.
+type HookSpec struct {
+	PreToolUse     []HookMatcherGroup   `json:"PreToolUse,omitempty"`
+	PreInvocation  []HookCommandHandler `json:"PreInvocation,omitempty"`
+	PostInvocation []HookCommandHandler `json:"PostInvocation,omitempty"`
+	Stop           []HookCommandHandler `json:"Stop,omitempty"`
 }
 
 // HooksFile is the JSON schema written to <runtimeDir>/add-dirs/<sessionID>/.agents/hooks.json.
 type HooksFile struct {
-	Hooks map[string][]HookEntry `json:"hooks"`
+	Hooks HookSpec `json:"hooks"`
 }
 
 // WriteAddDirHooks writes <runtimeDir>/add-dirs/<safe_session_id>/.agents/hooks.json (0600)
@@ -94,16 +108,35 @@ func writeAddDirHooksInDir(addDir, hookBin string, hookArgsPrefix []string, spec
 		return "", fmt.Errorf("acp: mkdir add-dir .agents: %w", err)
 	}
 
-	hooks := make(map[string][]HookEntry)
+	var hookSpec HookSpec
 	if spec.SupportsPreToolUseHook {
 		argv := append(append([]string{hookBin}, prefix...), "pre-tool-use-hook")
-		hooks["PreToolUse"] = []HookEntry{{Command: formatShellCommand(argv), Argv: argv}}
+		hookSpec.PreToolUse = []HookMatcherGroup{{
+			Matcher: "*",
+			Hooks: []HookCommandHandler{{
+				Type:    "command",
+				Command: formatShellCommand(argv),
+			}},
+		}}
 	}
 	if spec.SupportsMidTurnSteer {
-		argv := append(append([]string{hookBin}, prefix...), "pre-invocation-hook")
-		hooks["PreInvocation"] = []HookEntry{{Command: formatShellCommand(argv), Argv: argv}}
+		preInvArgv := append(append([]string{hookBin}, prefix...), "pre-invocation-hook")
+		postInvArgv := append(append([]string{hookBin}, prefix...), "post-invocation-hook")
+		stopArgv := append(append([]string{hookBin}, prefix...), "stop-hook")
+		hookSpec.PreInvocation = []HookCommandHandler{{
+			Type:    "command",
+			Command: formatShellCommand(preInvArgv),
+		}}
+		hookSpec.PostInvocation = []HookCommandHandler{{
+			Type:    "command",
+			Command: formatShellCommand(postInvArgv),
+		}}
+		hookSpec.Stop = []HookCommandHandler{{
+			Type:    "command",
+			Command: formatShellCommand(stopArgv),
+		}}
 	}
-	data, err := json.MarshalIndent(HooksFile{Hooks: hooks}, "", "  ")
+	data, err := json.MarshalIndent(HooksFile{Hooks: hookSpec}, "", "  ")
 	if err != nil {
 		return "", fmt.Errorf("acp: marshal hooks.json: %w", err)
 	}

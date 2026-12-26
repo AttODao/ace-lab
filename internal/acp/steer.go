@@ -164,33 +164,17 @@ func EnqueueSteer(ctx context.Context, steerDir, acpSessionID, text string) erro
 	})
 }
 
-// RunPreInvocationHook reads {"conversationId":"<acp_sid>"} from stdin, drains and unlinks
-// <steerDir>/<safe_acp_sid>.queue under <queue>.lock LOCK_EX, and writes the injectSteps payload
-// (or "{}" when empty) to stdout.
-func RunPreInvocationHook(ctx context.Context, stdin io.Reader, stdout io.Writer, steerDir string) error {
-	if strings.TrimSpace(steerDir) == "" {
-		steerDir = os.Getenv("ACE_LAB_STEER_DIR")
+// DrainSteerQueue acquires the persistent sidecar lock <queue>.lock, reads all non-empty
+// JSONL {"text":...} entries from <steerDir>/<safe_acp_sid>.queue, unlinks <queue> while
+// holding LOCK_EX, and returns the drained texts (returning nil, nil when the queue file
+// does not exist).
+func DrainSteerQueue(ctx context.Context, steerDir, acpSessionID string) ([]string, error) {
+	if strings.TrimSpace(steerDir) == "" || strings.TrimSpace(acpSessionID) == "" {
+		return nil, nil
 	}
-	raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
-	if err != nil {
-		return fmt.Errorf("acp: read pre-invocation stdin: %w", err)
-	}
-	var req struct {
-		ConversationID string `json:"conversationId"`
-	}
-	if len(bytes.TrimSpace(raw)) > 0 {
-		if jerr := json.Unmarshal(raw, &req); jerr != nil {
-			return fmt.Errorf("acp: decode pre-invocation stdin: %w", jerr)
-		}
-	}
-	if strings.TrimSpace(steerDir) == "" || strings.TrimSpace(req.ConversationID) == "" {
-		_, werr := io.WriteString(stdout, "{}\n")
-		return werr
-	}
-
-	queuePath, lockPath := steerPaths(steerDir, req.ConversationID)
+	queuePath, lockPath := steerPaths(steerDir, acpSessionID)
 	var texts []string
-	err = gitlock.WithFileLock(ctx, lockPath, func() (retErr error) {
+	err := gitlock.WithFileLock(ctx, lockPath, func() error {
 		qf, oerr := os.Open(queuePath)
 		if errors.Is(oerr, os.ErrNotExist) {
 			return nil
@@ -231,35 +215,137 @@ func RunPreInvocationHook(ctx context.Context, stdin io.Reader, stdout io.Writer
 		return nil
 	})
 	if err != nil {
+		return nil, err
+	}
+	return texts, nil
+}
+
+type steerInjectSystemMessage struct {
+	SystemMessage string `json:"systemMessage"`
+}
+
+type steerInjectStep struct {
+	SystemMessage steerInjectSystemMessage `json:"systemMessage"`
+}
+
+type steerInvocationResponse struct {
+	InjectSteps         []steerInjectStep `json:"injectSteps"`
+	TerminationBehavior string            `json:"terminationBehavior,omitempty"`
+}
+
+type steerStopResponse struct {
+	Decision string `json:"decision"`
+	Reason   string `json:"reason"`
+}
+
+func readSteerHookConversationID(stdin io.Reader, hookLabel string) (string, error) {
+	raw, err := io.ReadAll(io.LimitReader(stdin, 1<<20))
+	if err != nil {
+		return "", fmt.Errorf("acp: read %s stdin: %w", hookLabel, err)
+	}
+	var req struct {
+		ConversationID    string `json:"conversationId"`
+		ConversationIDAlt string `json:"conversation_id"`
+		SessionID         string `json:"sessionId"`
+		SessionIDAlt      string `json:"session_id"`
+	}
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if jerr := json.Unmarshal(raw, &req); jerr != nil {
+			return "", fmt.Errorf("acp: decode %s stdin: %w", hookLabel, jerr)
+		}
+	}
+	for _, cand := range []string{req.ConversationID, req.ConversationIDAlt, req.SessionID, req.SessionIDAlt} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			return trimmed, nil
+		}
+	}
+	return "", nil
+}
+
+func runInvocationSteerHook(ctx context.Context, stdin io.Reader, stdout io.Writer, steerDir, hookLabel, terminationBehavior string) error {
+	if strings.TrimSpace(steerDir) == "" {
+		steerDir = os.Getenv("ACE_LAB_STEER_DIR")
+	}
+	convID, err := readSteerHookConversationID(stdin, hookLabel)
+	if err != nil {
 		return err
 	}
+	if strings.TrimSpace(steerDir) == "" || convID == "" {
+		_, werr := io.WriteString(stdout, "{}\n")
+		return werr
+	}
 
+	texts, err := DrainSteerQueue(ctx, steerDir, convID)
+	if err != nil {
+		return err
+	}
 	if len(texts) == 0 {
 		_, werr := io.WriteString(stdout, "{}\n")
 		return werr
 	}
-	msg := "[User mid-turn steer]: " + strings.Join(texts, "\n")
-	resp := struct {
-		InjectSteps []struct {
-			SystemMessage struct {
-				SystemMessage string `json:"systemMessage"`
-			} `json:"systemMessage"`
-		} `json:"injectSteps"`
-		TerminationBehavior string `json:"terminationBehavior"`
-	}{
-		TerminationBehavior: "",
-	}
-	step := struct {
-		SystemMessage struct {
-			SystemMessage string `json:"systemMessage"`
-		} `json:"systemMessage"`
-	}{}
-	step.SystemMessage.SystemMessage = msg
-	resp.InjectSteps = append(resp.InjectSteps, step)
 
+	msg := "[User mid-turn steer]: " + strings.Join(texts, "\n")
+	resp := steerInvocationResponse{
+		InjectSteps: []steerInjectStep{{
+			SystemMessage: steerInjectSystemMessage{SystemMessage: msg},
+		}},
+		TerminationBehavior: terminationBehavior,
+	}
 	out, merr := json.Marshal(resp)
 	if merr != nil {
-		return fmt.Errorf("acp: marshal pre-invocation response: %w", merr)
+		return fmt.Errorf("acp: marshal %s response: %w", hookLabel, merr)
+	}
+	out = append(out, '\n')
+	_, werr := stdout.Write(out)
+	return werr
+}
+
+// RunPreInvocationHook reads {"conversationId":"<acp_sid>"} from stdin, drains and unlinks
+// <steerDir>/<safe_acp_sid>.queue under <queue>.lock LOCK_EX, and writes the injectSteps payload
+// (or "{}" when empty) to stdout without emitting an empty terminationBehavior field.
+func RunPreInvocationHook(ctx context.Context, stdin io.Reader, stdout io.Writer, steerDir string) error {
+	return runInvocationSteerHook(ctx, stdin, stdout, steerDir, "pre-invocation", "")
+}
+
+// RunPostInvocationHook reads {"conversationId":"<acp_sid>"} from stdin, drains and unlinks
+// <steerDir>/<safe_acp_sid>.queue under <queue>.lock LOCK_EX, and writes the injectSteps payload
+// with terminationBehavior="force_continue" (or "{}" when empty) to stdout.
+func RunPostInvocationHook(ctx context.Context, stdin io.Reader, stdout io.Writer, steerDir string) error {
+	return runInvocationSteerHook(ctx, stdin, stdout, steerDir, "post-invocation", "force_continue")
+}
+
+// RunStopHook reads {"conversationId":"<acp_sid>"} from stdin, drains and unlinks
+// <steerDir>/<safe_acp_sid>.queue under <queue>.lock LOCK_EX, and writes
+// {"decision":"continue","reason":"[User mid-turn steer]: ..."} (or "{}" when empty) to stdout.
+func RunStopHook(ctx context.Context, stdin io.Reader, stdout io.Writer, steerDir string) error {
+	if strings.TrimSpace(steerDir) == "" {
+		steerDir = os.Getenv("ACE_LAB_STEER_DIR")
+	}
+	convID, err := readSteerHookConversationID(stdin, "stop-hook")
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(steerDir) == "" || convID == "" {
+		_, werr := io.WriteString(stdout, "{}\n")
+		return werr
+	}
+
+	texts, err := DrainSteerQueue(ctx, steerDir, convID)
+	if err != nil {
+		return err
+	}
+	if len(texts) == 0 {
+		_, werr := io.WriteString(stdout, "{}\n")
+		return werr
+	}
+
+	resp := steerStopResponse{
+		Decision: "continue",
+		Reason:   "[User mid-turn steer]: " + strings.Join(texts, "\n"),
+	}
+	out, merr := json.Marshal(resp)
+	if merr != nil {
+		return fmt.Errorf("acp: marshal stop-hook response: %w", merr)
 	}
 	out = append(out, '\n')
 	_, werr := stdout.Write(out)
