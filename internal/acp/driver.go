@@ -178,6 +178,7 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 func (d *acpStdioDriver) PID() int            { return d.worker.PID() }
 func (d *acpStdioDriver) LastUsed() time.Time { return d.worker.LastUsed() }
 func (d *acpStdioDriver) Touch()              { d.worker.Touch() }
+func (d *acpStdioDriver) NotifyActivity()     { d.worker.NotifyActivity() }
 func (d *acpStdioDriver) Close() {
 	d.worker.KillWorkerGroup()
 	if d.driverDir != "" {

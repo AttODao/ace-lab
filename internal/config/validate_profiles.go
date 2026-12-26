@@ -55,6 +55,9 @@ func ValidateEnginesConfig(cfg *EnginesConfig) error {
 		if spec.HealthTimeoutS < 0 {
 			return fmt.Errorf("%w: engines.%s.health_timeout_s must be >= 0, got %d", ErrInvalidConfig, id, spec.HealthTimeoutS)
 		}
+		if spec.ActivityTimeoutS < 0 {
+			return fmt.Errorf("%w: engines.%s.activity_timeout_s must be >= 0, got %d", ErrInvalidConfig, id, spec.ActivityTimeoutS)
+		}
 	}
 	return nil
 }

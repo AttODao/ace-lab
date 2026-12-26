@@ -3,6 +3,7 @@ package acp
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"sync"
@@ -63,41 +64,62 @@ func (m *WorkerManager) Steer(ctx context.Context, sessionID, text string) (Deli
 	return DeliveryResult{Mode: "queue", QueueID: qid}, nil
 }
 
-// DequeueNextPrompt atomically pops the earliest queued prompt for sessionID from prompt_queue.
+// QueuedPrompt represents one prompt item popped from prompt_queue with its attachment hashes.
+type QueuedPrompt struct {
+	Content          string
+	AttachmentHashes []string
+}
+
+// DequeueNextPrompt atomically pops the earliest queued prompt content for sessionID from prompt_queue.
 func (m *WorkerManager) DequeueNextPrompt(ctx context.Context, sessionID string) (string, bool, error) {
+	item, ok, err := m.DequeueNextPromptItem(ctx, sessionID)
+	if err != nil || !ok {
+		return "", ok, err
+	}
+	return item.Content, true, nil
+}
+
+// DequeueNextPromptItem atomically pops the earliest queued prompt and its attachment hashes for sessionID.
+func (m *WorkerManager) DequeueNextPromptItem(ctx context.Context, sessionID string) (QueuedPrompt, bool, error) {
 	if m.store == nil {
-		return "", false, nil
+		return QueuedPrompt{}, false, nil
 	}
 	tx, err := m.store.Writer().BeginTx(ctx, nil)
 	if err != nil {
-		return "", false, fmt.Errorf("acp: begin dequeue tx: %w", err)
+		return QueuedPrompt{}, false, fmt.Errorf("acp: begin dequeue tx: %w", err)
 	}
-	var id, content string
+	var id, content, hashesJSON string
 	qerr := tx.QueryRowContext(ctx,
-		`SELECT id, content FROM prompt_queue WHERE session_id = ? ORDER BY position ASC, created_at ASC LIMIT 1;`,
+		`SELECT id, content, attachment_hashes FROM prompt_queue WHERE session_id = ? ORDER BY position ASC, created_at ASC LIMIT 1;`,
 		sessionID,
-	).Scan(&id, &content)
+	).Scan(&id, &content, &hashesJSON)
 	if qerr != nil {
 		rerr := tx.Rollback()
 		if errors.Is(qerr, sql.ErrNoRows) {
 			if rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
-				return "", false, rerr
+				return QueuedPrompt{}, false, rerr
 			}
-			return "", false, nil
+			return QueuedPrompt{}, false, nil
 		}
 		if rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
-			return "", false, errors.Join(fmt.Errorf("acp: query prompt_queue: %w", qerr), rerr)
+			return QueuedPrompt{}, false, errors.Join(fmt.Errorf("acp: query prompt_queue: %w", qerr), rerr)
 		}
-		return "", false, fmt.Errorf("acp: query prompt_queue: %w", qerr)
+		return QueuedPrompt{}, false, fmt.Errorf("acp: query prompt_queue: %w", qerr)
 	}
 	if _, derr := tx.ExecContext(ctx, `DELETE FROM prompt_queue WHERE id = ?;`, id); derr != nil {
 		rerr := tx.Rollback()
-		return "", false, errors.Join(fmt.Errorf("acp: delete dequeued prompt: %w", derr), rerr)
+		return QueuedPrompt{}, false, errors.Join(fmt.Errorf("acp: delete dequeued prompt: %w", derr), rerr)
 	}
 	if cerr := tx.Commit(); cerr != nil {
-		return "", false, fmt.Errorf("acp: commit dequeue tx: %w", cerr)
+		return QueuedPrompt{}, false, fmt.Errorf("acp: commit dequeue tx: %w", cerr)
 	}
-	return content, true, nil
+	var hashes []string
+	if hashesJSON != "" && hashesJSON != "[]" {
+		if jerr := json.Unmarshal([]byte(hashesJSON), &hashes); jerr != nil {
+			hashes = nil
+		}
+	}
+	return QueuedPrompt{Content: content, AttachmentHashes: hashes}, true, nil
 }
 
 // RecordTurnError feeds a gate/turn error into the session's ReplanTracker and returns
@@ -387,7 +409,7 @@ func (m *WorkerManager) SpawnReviewerSession(ctx context.Context, cfg SessionCon
 	if err != nil {
 		return "", err
 	}
-	drv, acpSID, _, err := m.ensureDriver(ctx, ms, true)
+	drv, acpSID, _, _, err := m.ensureDriver(ctx, ms, true)
 	if err != nil {
 		return "", err
 	}

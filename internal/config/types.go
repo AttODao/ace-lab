@@ -207,6 +207,7 @@ type EngineSpec struct {
 	PreTurnTimeoutS            int               `toml:"pre_turn_timeout_s"`
 	HealthCommand              []string          `toml:"health_command"`
 	HealthTimeoutS             int               `toml:"health_timeout_s"`
+	ActivityTimeoutS           int               `toml:"activity_timeout_s"`
 }
 
 // RoutingConfig is the root schema of routing.toml.

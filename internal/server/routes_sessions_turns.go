@@ -3,14 +3,19 @@ package server
 import (
 	"context"
 	"crypto/subtle"
+	"database/sql"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
+	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/blobs"
@@ -247,13 +252,26 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			newTurn := row.TurnCount + 1
+			var payloadJSON, payloadBlob *string
+			if len(normHashes) > 0 {
+				pb := normHashes[0]
+				payloadBlob = &pb
+				if b, merr := json.Marshal(map[string]any{"attachment_hashes": normHashes}); merr == nil {
+					pj := string(b)
+					payloadJSON = &pj
+				} else {
+					s.reportErr(merr)
+				}
+			}
 			seq, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
-				SessionID:   id,
-				TurnSeq:     newTurn,
-				Layer:       1,
-				Kind:        "user_message",
-				SummaryText: content,
-				CreatedAt:   nowUnix,
+				SessionID:         id,
+				TurnSeq:           newTurn,
+				Layer:             1,
+				Kind:              "user_message",
+				SummaryText:       content,
+				PayloadJSON:       payloadJSON,
+				PayloadBlobSHA256: payloadBlob,
+				CreatedAt:         nowUnix,
 			})
 			if eerr != nil {
 				if _, rerr := s.store.Writer().ExecContext(ctx,
@@ -267,7 +285,7 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 			}
 			row.TurnCount = newTurn
 			row.AttentionState = "running"
-			s.dispatchTurnAsync(row, content)
+			s.dispatchTurnAsync(row, content, normHashes)
 			s.writeJSON(w, http.StatusAccepted, map[string]any{
 				"delivery":  "send",
 				"event_seq": seq,
@@ -361,7 +379,210 @@ func (s *Server) markSessionErrored(sessionID, summary string) {
 	}
 }
 
-func (s *Server) dispatchTurnAsync(row sessionRow, prompt string) {
+func (s *Server) buildAttachmentPromptInputs(ctx context.Context, hashes []string) (images []acp.PromptContentBlock, textNotes []string) {
+	if len(hashes) == 0 {
+		return nil, nil
+	}
+	const maxInlineTextBytes = 32 * 1024
+	for _, rawHash := range hashes {
+		sha, herr := blobs.NormalizeSHA256Hex(rawHash)
+		if herr != nil {
+			s.reportErr(herr)
+			continue
+		}
+		storedMIME, data, err := s.readAttachmentBlob(ctx, sha)
+		if err != nil {
+			s.reportErr(fmt.Errorf("server: read attachment %s: %w", sha, err))
+			textNotes = append(textNotes, fmt.Sprintf("[Attachment cas:sha256:%s unavailable: %v]", sha, err))
+			continue
+		}
+		normMIME := normalizeUploadMIME(storedMIME)
+		if normMIME == "" {
+			normMIME = "application/octet-stream"
+		}
+		switch normMIME {
+		case "image/png", "image/jpeg", "image/webp", "image/gif":
+			images = append(images, acp.PromptContentBlock{
+				Type:     "image",
+				Data:     base64.StdEncoding.EncodeToString(data),
+				MIMEType: normMIME,
+			})
+		default:
+			if (strings.HasPrefix(normMIME, "text/") || normMIME == "application/json") && utf8.Valid(data) {
+				body := procutil.TruncateUTF8Bytes(string(data), maxInlineTextBytes)
+				textNotes = append(textNotes, fmt.Sprintf("[Attached %s cas:sha256:%s (%d bytes)]\n%s", normMIME, sha, len(data), body))
+			} else {
+				textNotes = append(textNotes, fmt.Sprintf("[Attached file: cas:sha256:%s mime=%s bytes=%d]", sha, normMIME, len(data)))
+			}
+		}
+	}
+	return images, textNotes
+}
+
+func (s *Server) buildReanchorVars(ctx context.Context, row sessionRow) map[string]string {
+	remaining := 3 - row.ConsecutiveGateFailures
+	if remaining < 0 {
+		remaining = 0
+	}
+	projMap, _, err := s.loadProjectMap(ctx)
+	if err != nil {
+		projMap = nil
+	}
+	var monograms []string
+	seenMono := make(map[string]bool)
+	addMono := func(pid string) {
+		pid = strings.TrimSpace(pid)
+		if pid == "" {
+			return
+		}
+		mono := pid
+		if pv, ok := projMap[pid]; ok && strings.TrimSpace(pv.Monogram) != "" {
+			mono = strings.TrimSpace(pv.Monogram)
+		} else if pc, ok := s.projectConfigByID(pid); ok && strings.TrimSpace(pc.Monogram) != "" {
+			mono = strings.TrimSpace(pc.Monogram)
+		}
+		if !seenMono[mono] {
+			seenMono[mono] = true
+			monograms = append(monograms, mono)
+		}
+	}
+	if row.PrimaryProjectID != nil && strings.TrimSpace(*row.PrimaryProjectID) != "" {
+		addMono(*row.PrimaryProjectID)
+	} else {
+		seenMono["GN"] = true
+		monograms = append(monograms, "GN")
+	}
+	if row.LinkedProjectIDs != "" && row.LinkedProjectIDs != "[]" {
+		var linkedIDs []string
+		if jerr := json.Unmarshal([]byte(row.LinkedProjectIDs), &linkedIDs); jerr == nil {
+			for _, lid := range linkedIDs {
+				addMono(lid)
+			}
+		}
+	}
+
+	targetPaths := "none"
+	var changedFiles string
+	if qerr := s.store.Reader().QueryRowContext(ctx,
+		`SELECT changed_files_text FROM checkpoints WHERE session_id = ? AND changed_files_text != '' ORDER BY turn_seq DESC LIMIT 1;`,
+		row.ID,
+	).Scan(&changedFiles); qerr == nil && strings.TrimSpace(changedFiles) != "" {
+		var files []string
+		for _, ln := range strings.Split(strings.ReplaceAll(changedFiles, "\r\n", "\n"), "\n") {
+			if f := strings.TrimSpace(ln); f != "" {
+				files = append(files, f)
+			}
+		}
+		if len(files) > 0 {
+			targetPaths = strings.Join(files, ", ")
+		}
+	} else if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+		s.reportErr(qerr)
+	}
+
+	gateNames := loadRepoGateNames(row.WorktreePath)
+	if gateNames == "none" && row.PrimaryProjectID != nil && strings.TrimSpace(*row.PrimaryProjectID) != "" {
+		if pv, ok := projMap[*row.PrimaryProjectID]; ok && pv.RootPath != "" && pv.RootPath != row.WorktreePath {
+			gateNames = loadRepoGateNames(pv.RootPath)
+		} else if pc, ok := s.projectConfigByID(*row.PrimaryProjectID); ok && pc.RootPath != "" && pc.RootPath != row.WorktreePath {
+			gateNames = loadRepoGateNames(pc.RootPath)
+		}
+	}
+
+	wt := strings.TrimSpace(row.WorktreePath)
+	if wt == "" {
+		wt = "none"
+	}
+	return map[string]string{
+		"project_monograms": strings.Join(monograms, ", "),
+		"worktree_path":     wt,
+		"target_paths":      targetPaths,
+		"gate_names":        gateNames,
+		"remaining_strikes": strconv.Itoa(remaining),
+	}
+}
+
+func loadRepoGateNames(repoRoot string) string {
+	repoRoot = strings.TrimSpace(repoRoot)
+	if repoRoot == "" {
+		return "none"
+	}
+	pt := filepath.Join(repoRoot, ".ace", "project.toml")
+	if _, serr := os.Stat(pt); serr != nil {
+		return "none"
+	}
+	rcfg, err := config.LoadProjectRepoConfig(pt)
+	if err != nil || len(rcfg.Gates) == 0 {
+		return "none"
+	}
+	names := make([]string, 0, len(rcfg.Gates))
+	for _, g := range rcfg.Gates {
+		if n := strings.TrimSpace(g.Name); n != "" {
+			names = append(names, n)
+		}
+	}
+	if len(names) == 0 {
+		return "none"
+	}
+	return strings.Join(names, ", ")
+}
+
+func (s *Server) loadReplayHistory(ctx context.Context, sessionID string, beforeTurn int) []acp.TurnRecord {
+	if beforeTurn <= 1 || s.store == nil {
+		return nil
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT turn_seq, kind, summary_text
+		FROM events
+		WHERE session_id = ? AND turn_seq > 0 AND turn_seq < ? AND kind IN ('user_message', 'assistant_message')
+		ORDER BY turn_seq ASC, seq ASC;`,
+		sessionID, beforeTurn,
+	)
+	if err != nil {
+		s.reportErr(err)
+		return nil
+	}
+	var records []acp.TurnRecord
+	idxByTurn := make(map[int]int)
+	for rows.Next() {
+		var tseq int
+		var kind, summary string
+		if serr := rows.Scan(&tseq, &kind, &summary); serr != nil {
+			s.reportErr(errors.Join(serr, rows.Close()))
+			return nil
+		}
+		idx, exists := idxByTurn[tseq]
+		if !exists {
+			idx = len(records)
+			idxByTurn[tseq] = idx
+			records = append(records, acp.TurnRecord{TurnSeq: tseq})
+		}
+		switch kind {
+		case "user_message":
+			if records[idx].UserPrompt == "" {
+				records[idx].UserPrompt = summary
+			} else {
+				records[idx].UserPrompt += "\n" + summary
+			}
+		case "assistant_message":
+			if records[idx].Assistant == "" {
+				records[idx].Assistant = summary
+			} else {
+				records[idx].Assistant += "\n" + summary
+			}
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		s.reportErr(errors.Join(rerr, rows.Close()))
+		return nil
+	}
+	if cerr := rows.Close(); cerr != nil {
+		s.reportErr(cerr)
+	}
+	return records
+}
+
+func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHashes []string) {
 	engSpec, ok := s.bundle.Engines.Engines[row.EngineID]
 	if !ok {
 		err := fmt.Errorf("server: unknown engine %q for session %s", row.EngineID, row.ID)
@@ -415,6 +636,10 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string) {
 			fn(sid, ev)
 		}
 	}
+	var acpRef string
+	if row.ACPSessionRef != nil {
+		acpRef = strings.TrimSpace(*row.ACPSessionRef)
+	}
 	if rerr := s.acp.RegisterSession(acp.SessionConfig{
 		SessionID:      row.ID,
 		EngineID:       row.EngineID,
@@ -423,6 +648,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string) {
 		RoleID:         config.RoleID(row.RoleID),
 		Profile:        prof,
 		WorktreePath:   row.WorktreePath,
+		ACPSessionRef:  acpRef,
 		StaticPrefix:   prof.PromptOverlay.StaticPrefixAddendum,
 		ACECommand:     aceBin,
 		HookBinary:     aceBin,
@@ -448,13 +674,31 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string) {
 	s.bgWG.Add(1)
 	go func() {
 		defer s.bgWG.Done()
+		curRow := row
 		curTurn := row.TurnCount
 		curPrompt := prompt
+		curHashes := append([]string(nil), attachmentHashes...)
 		for {
+			if freshRow, lerr := s.loadSessionRow(s.bgCtx, row.ID); lerr == nil {
+				curRow = freshRow
+			}
+			images, textNotes := s.buildAttachmentPromptInputs(s.bgCtx, curHashes)
+			effectivePrompt := curPrompt
+			if len(textNotes) > 0 {
+				effectivePrompt = effectivePrompt + "\n\n" + strings.Join(textNotes, "\n\n")
+			}
+			reanchorVars := s.buildReanchorVars(s.bgCtx, curRow)
+			var replayHistory []acp.TurnRecord
+			if curTurn > 1 {
+				replayHistory = s.loadReplayHistory(s.bgCtx, row.ID, curTurn)
+			}
 			res, terr := s.acp.RunTurn(s.bgCtx, acp.TurnRequest{
-				SessionID:  row.ID,
-				TurnSeq:    curTurn,
-				UserPrompt: curPrompt,
+				SessionID:    row.ID,
+				TurnSeq:      curTurn,
+				UserPrompt:   effectivePrompt,
+				Images:       images,
+				ReanchorVars: reanchorVars,
+				History:      replayHistory,
 			})
 			nowUnix := s.clock.Now().Unix()
 			if terr != nil {
@@ -498,7 +742,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string) {
 				return
 			}
 
-			nextPrompt, ok, derr := s.acp.DequeueNextPrompt(s.bgCtx, row.ID)
+			nextItem, ok, derr := s.acp.DequeueNextPromptItem(s.bgCtx, row.ID)
 			if derr != nil {
 				s.reportErr(derr)
 				break
@@ -526,20 +770,34 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string) {
 				s.reportErr(uerr)
 				break
 			}
+			var nextPayloadJSON, nextPayloadBlob *string
+			if len(nextItem.AttachmentHashes) > 0 {
+				pb := nextItem.AttachmentHashes[0]
+				nextPayloadBlob = &pb
+				if b, merr := json.Marshal(map[string]any{"attachment_hashes": nextItem.AttachmentHashes}); merr == nil {
+					pj := string(b)
+					nextPayloadJSON = &pj
+				} else {
+					s.reportErr(merr)
+				}
+			}
 			if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
-				SessionID:   row.ID,
-				TurnSeq:     curTurn,
-				Layer:       1,
-				Kind:        "user_message",
-				SummaryText: nextPrompt,
-				CreatedAt:   nextNow,
+				SessionID:         row.ID,
+				TurnSeq:           curTurn,
+				Layer:             1,
+				Kind:              "user_message",
+				SummaryText:       nextItem.Content,
+				PayloadJSON:       nextPayloadJSON,
+				PayloadBlobSHA256: nextPayloadBlob,
+				CreatedAt:         nextNow,
 			}); eerr != nil {
 				s.reportErr(eerr)
 			}
 			if s.mcp != nil {
 				s.mcp.AdvanceTurn(row.ID, curTurn)
 			}
-			curPrompt = nextPrompt
+			curPrompt = nextItem.Content
+			curHashes = nextItem.AttachmentHashes
 		}
 		if _, uerr := s.store.Writer().ExecContext(context.Background(),
 			`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running';`,

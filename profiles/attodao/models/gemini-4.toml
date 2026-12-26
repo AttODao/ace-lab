@@ -8,7 +8,7 @@ Internal reasoning, logs, and commit messages MUST be concise English; final use
 Never be sycophantic; push back with concrete technical evidence when an assumption is flawed.
 """
 dynamic_tail_reanchor = """
-<reanchor>Repos: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}. Verify file paths outside code fences before completion.</reanchor>
+Verify file paths outside code fences before completion.
 """
 
 [edit_strategy]

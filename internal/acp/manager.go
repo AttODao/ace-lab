@@ -2,6 +2,7 @@ package acp
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"net/http"
@@ -31,6 +32,7 @@ type SessionConfig struct {
 	RoleID          config.RoleID
 	Profile         config.ModelBehaviorProfile
 	WorktreePath    string
+	ACPSessionRef   string
 	StaticPrefix    string
 	ExtraMCPServers []MCPServerSpec
 	ACECommand      string // binary used for built-in "ace" MCP server (default "ace-lab")
@@ -277,6 +279,7 @@ func (m *WorkerManager) RegisterSession(cfg SessionConfig) error {
 		return errors.New("acp: sessionID is required")
 	}
 	cfg = normalizeSessionConfig(cfg)
+	m.populatePersistedACPRef(&cfg)
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.registerSessionLocked(cfg)
@@ -294,6 +297,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	cfg = normalizeSessionConfig(cfg)
 	cfg.PolicyContext.SessionID = cfg.SessionID
 	cfg.PolicyContext.Mode = cfg.Mode
+	m.populatePersistedACPRef(&cfg)
 
 	m.mu.Lock()
 	prev, existed := m.sessions[cfg.SessionID]
@@ -332,10 +336,135 @@ func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManage
 		return
 	}
 	if mcpSrv != nil {
-		mux.Handle("POST /internal/ipc/mcp", mcpSrv.NewIPCHandler())
+		mux.Handle("POST /internal/ipc/mcp", wrapMCPActivityKeepalive(mcpSrv.NewIPCHandler(), mgr))
 	}
 	if mgr != nil {
-		mux.HandleFunc("POST "+PreToolUseIPCPath, NewPreToolUseIPCHandlerWithPolicy(mcpSrv, mgr.PreToolUsePolicyLookup))
+		mux.HandleFunc("POST "+PreToolUseIPCPath, wrapPreToolUseActivity(NewPreToolUseIPCHandlerWithPolicy(mcpSrv, mgr.PreToolUsePolicyLookup), mgr))
+	}
+}
+
+type activityNotifier interface {
+	NotifyActivity()
+}
+
+// NotifySessionActivity resets the active worker's inactivity watchdog for sessionID.
+func (m *WorkerManager) NotifySessionActivity(sessionID string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	m.mu.Unlock()
+	if !ok {
+		return
+	}
+	ms.mu.Lock()
+	drv := ms.driver
+	ms.mu.Unlock()
+	if drv == nil {
+		return
+	}
+	if an, ok := drv.(activityNotifier); ok {
+		an.NotifyActivity()
+	}
+}
+
+func (m *WorkerManager) sessionActivityKeepaliveInterval(sessionID string) time.Duration {
+	const defaultInterval = 30 * time.Second
+	if m == nil {
+		return defaultInterval
+	}
+	timeout := m.activityTimeout
+	m.mu.Lock()
+	ms, ok := m.sessions[sessionID]
+	m.mu.Unlock()
+	if ok {
+		ms.mu.Lock()
+		if ms.cfg.EngineSpec.ActivityTimeoutS > 0 {
+			timeout = time.Duration(ms.cfg.EngineSpec.ActivityTimeoutS) * time.Second
+		}
+		ms.mu.Unlock()
+	}
+	if timeout > 0 && timeout/3 < defaultInterval {
+		iv := timeout / 3
+		if iv < 10*time.Millisecond {
+			iv = 10 * time.Millisecond
+		}
+		return iv
+	}
+	return defaultInterval
+}
+
+func wrapMCPActivityKeepalive(next http.Handler, mgr *WorkerManager) http.Handler {
+	if mgr == nil {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+		if sessionID == "" {
+			sessionID = strings.TrimSpace(r.URL.Query().Get("session"))
+		}
+		if sessionID == "" {
+			next.ServeHTTP(w, r)
+			return
+		}
+		mgr.NotifySessionActivity(sessionID)
+		stopCh := make(chan struct{})
+		doneCh := make(chan struct{})
+		interval := mgr.sessionActivityKeepaliveInterval(sessionID)
+		go func() {
+			defer close(doneCh)
+			ticker := mgr.clock.NewTicker(interval)
+			defer ticker.Stop()
+			for {
+				select {
+				case <-stopCh:
+					return
+				case <-r.Context().Done():
+					return
+				case <-ticker.C():
+					mgr.NotifySessionActivity(sessionID)
+				}
+			}
+		}()
+		defer func() {
+			close(stopCh)
+			<-doneCh
+			mgr.NotifySessionActivity(sessionID)
+		}()
+		next.ServeHTTP(w, r)
+	})
+}
+
+func wrapPreToolUseActivity(next http.HandlerFunc, mgr *WorkerManager) http.HandlerFunc {
+	if mgr == nil {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+		if sessionID != "" {
+			mgr.NotifySessionActivity(sessionID)
+			defer mgr.NotifySessionActivity(sessionID)
+		}
+		next(w, r)
+	}
+}
+
+func (m *WorkerManager) populatePersistedACPRef(cfg *SessionConfig) {
+	if m == nil || m.store == nil || cfg == nil || strings.TrimSpace(cfg.ACPSessionRef) != "" {
+		return
+	}
+	m.mu.Lock()
+	_, alreadyTracked := m.sessions[cfg.SessionID]
+	m.mu.Unlock()
+	if alreadyTracked {
+		return
+	}
+	var ref sql.NullString
+	if err := m.store.Reader().QueryRowContext(context.Background(),
+		`SELECT acp_session_ref FROM sessions WHERE id = ?;`, cfg.SessionID,
+	).Scan(&ref); err == nil && ref.Valid && strings.TrimSpace(ref.String) != "" {
+		cfg.ACPSessionRef = strings.TrimSpace(ref.String)
 	}
 }
 
@@ -359,11 +488,15 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 	if existing, ok := m.sessions[cfg.SessionID]; ok {
 		existing.mu.Lock()
 		existing.cfg = cfg
+		if existing.driver == nil && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
+			existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
+		}
 		existing.mu.Unlock()
 		return existing
 	}
 	ms := &managedSession{
 		cfg:              cfg,
+		acpSessionID:     strings.TrimSpace(cfg.ACPSessionRef),
 		lastMode:         cfg.Mode,
 		lastUnattended:   cfg.UnattendedMode,
 		knowledgeTracker: knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills),

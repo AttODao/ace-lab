@@ -3043,3 +3043,265 @@ func TestCustomDriverFactoryToolListerPreToolUseAndMiddlewareHardening(t *testin
 		t.Fatalf("stub driver state: closed=%v steers=%v", closed, steers)
 	}
 }
+
+func TestFormatReanchorDefaultsAndInheritedSingleBlock(t *testing.T) {
+	// Missing vars must never leak raw {var} placeholders.
+	rawTmpl := "<reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>"
+	gotDefault := FormatReanchor(rawTmpl, nil)
+	wantDefault := "<reanchor>Projects: GN (none) | Targets: none | Gates: none | Strikes left: 3</reanchor>"
+	if gotDefault != wantDefault {
+		t.Fatalf("FormatReanchor(nil) = %q, want %q", gotDefault, wantDefault)
+	}
+
+	// Inherited parent <reanchor>...</reanchor> + child addendum normalizes into ONE <reanchor> block.
+	mergedAddendum := rawTmpl + "\nVerify file paths outside code fences before completion."
+	gotMerged := FormatReanchor(mergedAddendum, map[string]string{
+		"project_monograms": "AL",
+		"worktree_path":     "/repo/al",
+		"target_paths":      "a.go, b.go",
+		"gate_names":        "go-test",
+		"remaining_strikes": "2",
+	})
+	wantMerged := "<reanchor>\nProjects: AL (/repo/al) | Targets: a.go, b.go | Gates: go-test | Strikes left: 2\nVerify file paths outside code fences before completion.\n</reanchor>"
+	if gotMerged != wantMerged {
+		t.Fatalf("FormatReanchor merged addendum = %q, want %q", gotMerged, wantMerged)
+	}
+	if strings.Count(gotMerged, "<reanchor") != 1 || strings.Count(gotMerged, "</reanchor>") != 1 {
+		t.Fatalf("expected exactly one <reanchor> tag, got:\n%s", gotMerged)
+	}
+
+	// Inherited duplicate <reanchor>...</reanchor> lines collapse into ONE <reanchor> block.
+	dupTmpl := "<reanchor>Line 1 {project_monograms}</reanchor>\n<reanchor>Line 2 {worktree_path}</reanchor>"
+	gotDup := FormatReanchor(dupTmpl, map[string]string{"project_monograms": "PF", "worktree_path": "/wt"})
+	wantDup := "<reanchor>\nLine 1 PF\nLine 2 /wt\n</reanchor>"
+	if gotDup != wantDup {
+		t.Fatalf("FormatReanchor duplicate tags = %q, want %q", gotDup, wantDup)
+	}
+}
+
+func TestPerEngineActivityTimeoutAndMCPKeepalive(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	sid := "s-per-engine-timeout"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	// Manager default is 10s, but EngineSpec overrides to 30s.
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithManagerLimits(3, 600*time.Second, 10*time.Second, 200*time.Millisecond, 1800*time.Millisecond),
+	)
+	defer mgr.Shutdown(ctx)
+
+	armedCh := make(chan struct{}, 2)
+	tickCh := make(chan time.Duration, 4)
+	pidFile := filepath.Join(base, "hang.pid")
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "slow-reasoning",
+		EngineSpec: config.EngineSpec{
+			Command:          fakeACPBinPath,
+			ActivityTimeoutS: 30,
+		},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Callbacks: WorkerCallbacks{
+			OnWatchdogArmed: func() {
+				select {
+				case armedCh <- struct{}{}:
+				default:
+				}
+			},
+			OnWatchdogTick: func(_, remaining time.Duration) {
+				select {
+				case tickCh <- remaining:
+				default:
+				}
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		_, rerr := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "[FAKE:HANG_STDOUT:" + pidFile + "]",
+		})
+		errCh <- rerr
+	}()
+
+	select {
+	case <-armedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("watchdog never armed")
+	}
+
+	// Advance 20s (> manager default 10s, < engine override 30s): NotifySessionActivity keeps it alive.
+	fc.Advance(20 * time.Second)
+	mgr.NotifySessionActivity(sid)
+	// Advance another 10s (total 30s from start, 10s since keepalive): watchdog ticks and re-arms for 20s.
+	fc.Advance(10 * time.Second)
+	select {
+	case rem := <-tickCh:
+		if rem != 20*time.Second {
+			t.Fatalf("remaining after keepalive = %s, want 20s", rem)
+		}
+	case err := <-errCh:
+		t.Fatalf("timed out prematurely despite engine activity_timeout_s=30 + keepalive: %v", err)
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected watchdog re-arm tick")
+	}
+
+	// Advance 20s with no activity -> now reaches 30s silence and fires ErrActivityTimeout.
+	fc.Advance(20 * time.Second)
+	select {
+	case err := <-errCh:
+		if !errors.Is(err, ErrActivityTimeout) {
+			t.Fatalf("err = %v, want ErrActivityTimeout", err)
+		}
+		if !strings.Contains(err.Error(), "30s") {
+			t.Fatalf("err = %q, want 30s engine timeout", err.Error())
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("expected ErrActivityTimeout after 30s silence")
+	}
+}
+
+type loadFallbackDriver struct {
+	mu           sync.Mutex
+	loadCalls    []string
+	newCalls     int
+	failLoad     bool
+	lastPrompts  []string
+	nextNewIndex int
+}
+
+func (d *loadFallbackDriver) PID() int            { return 0 }
+func (d *loadFallbackDriver) LastUsed() time.Time { return time.Now() }
+func (d *loadFallbackDriver) Touch()              {}
+func (d *loadFallbackDriver) Close()              {}
+func (d *loadFallbackDriver) NewSession(_ context.Context, _ DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.newCalls++
+	d.nextNewIndex++
+	return fmt.Sprintf("fresh-sid-%d", d.nextNewIndex), nil
+}
+func (d *loadFallbackDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.loadCalls = append(d.loadCalls, p.ProviderSessionID)
+	if d.failLoad {
+		return "", &RPCError{Code: -32004, Message: "session not found"}
+	}
+	return p.ProviderSessionID, nil
+}
+func (d *loadFallbackDriver) ForkSession(context.Context, DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *loadFallbackDriver) Prompt(_ context.Context, _ string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	if len(blocks) > 0 {
+		d.lastPrompts = append(d.lastPrompts, blocks[0].Text)
+	}
+	d.mu.Unlock()
+	return SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+}
+func (d *loadFallbackDriver) Steer(context.Context, string, string) (bool, error) { return false, nil }
+func (d *loadFallbackDriver) CancelSession(string) error                          { return nil }
+
+func TestSessionLoadRestoresPersistedRefAndFallsBackOnError(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 26, 12, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+
+	// Subtest 1: New WorkerManager (simulated daemon restart) restores persisted acp_session_ref and calls LoadSession.
+	sid1 := "s-restore-ok"
+	seedSessionRow(t, store, sid1, worktree, fc.Now().Unix())
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET acp_session_ref = 'persisted-acp-42' WHERE id = ?;`, sid1); err != nil {
+		t.Fatalf("seed acp_session_ref: %v", err)
+	}
+	drv1 := &loadFallbackDriver{}
+	mgr1 := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub_load", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+			return drv1, nil
+		}),
+	)
+	defer mgr1.Shutdown(ctx)
+	if err := mgr1.RegisterSession(SessionConfig{
+		SessionID:    sid1,
+		EngineID:     "eng",
+		EngineSpec:   config.EngineSpec{Kind: "stub_load", SupportsSessionLoad: true},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession sid1: %v", err)
+	}
+	res1, err := mgr1.RunTurn(ctx, TurnRequest{SessionID: sid1, TurnSeq: 2, UserPrompt: "continue"})
+	if err != nil {
+		t.Fatalf("RunTurn sid1: %v", err)
+	}
+	if res1.ACPSessionID != "persisted-acp-42" || drv1.newCalls != 0 || len(drv1.loadCalls) != 1 || drv1.loadCalls[0] != "persisted-acp-42" {
+		t.Fatalf("expected LoadSession(persisted-acp-42) with 0 NewSession calls; got sid=%q new=%d loads=%v", res1.ACPSessionID, drv1.newCalls, drv1.loadCalls)
+	}
+
+	// Subtest 2: When LoadSession fails with RPC error, ensureDriver falls back to NewSession + Stage 1 replay prefix.
+	sid2 := "s-restore-fallback"
+	seedSessionRow(t, store, sid2, worktree, fc.Now().Unix())
+	drv2 := &loadFallbackDriver{failLoad: true}
+	mgr2 := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub_load_fail", func(context.Context, SessionConfig, DriverLimits) (EngineDriver, error) {
+			return drv2, nil
+		}),
+	)
+	defer mgr2.Shutdown(ctx)
+	if err := mgr2.RegisterSession(SessionConfig{
+		SessionID:     sid2,
+		EngineID:      "eng",
+		EngineSpec:    config.EngineSpec{Kind: "stub_load_fail", SupportsSessionLoad: true},
+		ModelID:       "m1",
+		RoleID:        config.RoleImplementer,
+		Profile:       defaultProfile(),
+		WorktreePath:  worktree,
+		ACPSessionRef: "stale-acp-99",
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession sid2: %v", err)
+	}
+	res2, err := mgr2.RunTurn(ctx, TurnRequest{
+		SessionID:  sid2,
+		TurnSeq:    2,
+		UserPrompt: "after stale ref",
+		History: []TurnRecord{
+			{TurnSeq: 1, UserPrompt: "prior question", Assistant: "prior answer"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunTurn sid2 fallback: %v", err)
+	}
+	if res2.ACPSessionID != "fresh-sid-1" || drv2.newCalls != 1 || len(drv2.loadCalls) != 1 || drv2.loadCalls[0] != "stale-acp-99" {
+		t.Fatalf("expected LoadSession fallback to fresh-sid-1; got sid=%q new=%d loads=%v", res2.ACPSessionID, drv2.newCalls, drv2.loadCalls)
+	}
+	if !strings.Contains(res2.PromptSent, "prior question") || !strings.Contains(res2.PromptSent, "prior answer") {
+		t.Fatalf("fallback prompt missing Stage 1 replay history:\n%s", res2.PromptSent)
+	}
+}

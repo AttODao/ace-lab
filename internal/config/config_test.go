@@ -1027,3 +1027,29 @@ func TestConfigInvalidFixturesExhaustive(t *testing.T) {
 		})
 	}
 }
+
+func TestEngineActivityTimeoutValidation(t *testing.T) {
+	dir := t.TempDir()
+	validPath := writeTempFile(t, dir, "engines-valid.toml", `
+[engines.primary]
+command = "echo"
+args = ["acp"]
+activity_timeout_s = 900
+`)
+	cfg, err := LoadEnginesConfig(validPath)
+	if err != nil {
+		t.Fatalf("LoadEnginesConfig valid: %v", err)
+	}
+	if cfg.Engines["primary"].ActivityTimeoutS != 900 {
+		t.Fatalf("ActivityTimeoutS = %d, want 900", cfg.Engines["primary"].ActivityTimeoutS)
+	}
+
+	invalidPath := writeTempFile(t, dir, "engines-invalid.toml", `
+[engines.primary]
+command = "echo"
+activity_timeout_s = -1
+`)
+	if _, err := LoadEnginesConfig(invalidPath); !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("negative activity_timeout_s err = %v, want ErrInvalidConfig", err)
+	}
+}

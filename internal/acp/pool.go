@@ -277,7 +277,7 @@ func (m *WorkerManager) StartIdleReaper(ctx context.Context, interval time.Durat
 	}
 }
 
-func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, forceNew bool) (EngineDriver, string, string, error) {
+func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, forceNew bool) (EngineDriver, string, string, bool, error) {
 	ms.mu.Lock()
 	cfg := ms.cfg
 	existing := ms.driver
@@ -289,10 +289,10 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		existing.Touch()
 		if sd, ok := existing.(*acpStdioDriver); ok && existingSID != "" {
 			if serr := sd.syncSessionModelAndMode(ctx, existingSID, cfg.ModelID, cfg.Mode); serr != nil {
-				return nil, "", "", serr
+				return nil, "", "", false, serr
 			}
 		}
-		return existing, existingSID, existingHash, nil
+		return existing, existingSID, existingHash, false, nil
 	}
 	if existing != nil && forceNew {
 		shouldClose := false
@@ -321,7 +321,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			}
 		}
 		if cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, existingSID); cerr != nil {
-			return nil, "", "", cerr
+			return nil, "", "", false, cerr
 		}
 	}
 
@@ -331,12 +331,12 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	toolNames := m.toolNamesForProfile(cfg.Profile)
 	prefixSHA, err := ComputeFrozenPrefixSHA256(cfg.StaticPrefix, servers, toolNames)
 	if err != nil {
-		return nil, "", "", err
+		return nil, "", "", false, err
 	}
 
 	factory, ferr := m.driverFactoryFor(cfg.EngineSpec.Kind)
 	if ferr != nil {
-		return nil, "", "", ferr
+		return nil, "", "", false, ferr
 	}
 
 	cb := cfg.Callbacks
@@ -366,14 +366,18 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	driverCfg := cfg
 	driverCfg.Callbacks = cb
 
+	actTimeout := m.activityTimeout
+	if cfg.EngineSpec.ActivityTimeoutS > 0 {
+		actTimeout = time.Duration(cfg.EngineSpec.ActivityTimeoutS) * time.Second
+	}
 	drv, derr := factory(ctx, driverCfg, DriverLimits{
 		Clock:           m.clock,
 		CancelGrace:     m.cancelGrace,
 		SIGTERMGrace:    m.sigtermGrace,
-		ActivityTimeout: m.activityTimeout,
+		ActivityTimeout: actTimeout,
 	})
 	if derr != nil {
-		return nil, "", "", derr
+		return nil, "", "", false, derr
 	}
 
 	sessParams := DriverSessionParams{
@@ -390,18 +394,35 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 
 	var acpSID string
 	var nerr error
+	startedFresh := false
 	if !forceNew && existingSID != "" && cfg.EngineSpec.SupportsSessionLoad {
 		acpSID, nerr = drv.LoadSession(ctx, sessParams)
+		if nerr != nil && ctx.Err() == nil && !errors.Is(nerr, ErrWorkerCrashed) && !errors.Is(nerr, ErrWorkerClosed) {
+			if m.bus != nil {
+				m.bus.Publish(notify.Event{
+					SessionID: cfg.SessionID,
+					Kind:      "warning",
+					Summary:   fmt.Sprintf("session/load failed for %s (%v); falling back to session/new", existingSID, nerr),
+					CreatedAt: m.clock.Now().Unix(),
+				})
+			}
+			acpSID, nerr = drv.NewSession(ctx, sessParams)
+			if nerr == nil {
+				m.newCount.Add(1)
+				startedFresh = true
+			}
+		}
 	} else {
 		acpSID, nerr = drv.NewSession(ctx, sessParams)
 		if nerr == nil {
 			m.newCount.Add(1)
+			startedFresh = true
 		}
 	}
 	if nerr != nil {
 		drv.Close()
 		cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, existingSID)
-		return nil, "", "", errors.Join(nerr, cerr)
+		return nil, "", "", false, errors.Join(nerr, cerr)
 	}
 
 	m.mu.Lock()
@@ -410,9 +431,9 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		drv.Close()
 		cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
 		if ctx.Err() != nil {
-			return nil, "", "", errors.Join(ctx.Err(), cerr)
+			return nil, "", "", false, errors.Join(ctx.Err(), cerr)
 		}
-		return nil, "", "", errors.Join(ErrWorkerClosed, cerr)
+		return nil, "", "", false, errors.Join(ErrWorkerClosed, cerr)
 	}
 	ms.mu.Lock()
 	ms.driver = drv
@@ -442,8 +463,8 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 				drv.Close()
 			}
 			cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
-			return nil, "", "", errors.Join(fmt.Errorf("acp: persist session acp ref: %w", err), cerr)
+			return nil, "", "", false, errors.Join(fmt.Errorf("acp: persist session acp ref: %w", err), cerr)
 		}
 	}
-	return drv, acpSID, prefixSHA, nil
+	return drv, acpSID, prefixSHA, startedFresh, nil
 }

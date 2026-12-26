@@ -38,24 +38,67 @@ For reversible, non-destructive ambiguities, proceed without halting and emit <a
 </system-state-delta>`
 }
 
-// FormatReanchor renders a dynamic tail reanchor template using allowlisted {var} substitutions.
+var (
+	reanchorOpenTagRE  = regexp.MustCompile(`(?i)^<reanchor(?:\s+[^>]*)?>`)
+	reanchorCloseTagRE = regexp.MustCompile(`(?i)</reanchor>$`)
+	defaultReanchorMap = map[string]string{
+		"project_monograms": "GN",
+		"worktree_path":     "none",
+		"target_paths":      "none",
+		"gate_names":        "none",
+		"remaining_strikes": "3",
+	}
+)
+
+// FormatReanchor renders a dynamic tail reanchor template using allowlisted {var} substitutions,
+// applying safe defaults for omitted placeholders and normalizing merged <reanchor> blocks into a single tag.
 func FormatReanchor(tmpl string, vars map[string]string) string {
 	t := strings.TrimSpace(tmpl)
 	if t == "" {
 		return ""
 	}
+	effective := make(map[string]string, len(defaultReanchorMap)+len(vars))
+	for k, v := range defaultReanchorMap {
+		effective[k] = v
+	}
+	for k, v := range vars {
+		if strings.TrimSpace(v) != "" {
+			effective[k] = v
+		}
+	}
 	rendered := t
-	keys := make([]string, 0, len(vars))
-	for k := range vars {
+	keys := make([]string, 0, len(effective))
+	for k := range effective {
 		keys = append(keys, k)
 	}
 	sort.Strings(keys)
 	for _, k := range keys {
-		rendered = strings.ReplaceAll(rendered, "{"+k+"}", vars[k])
+		rendered = strings.ReplaceAll(rendered, "{"+k+"}", effective[k])
 	}
 	trimmedRendered := strings.TrimSpace(rendered)
-	if strings.HasPrefix(trimmedRendered, "<reanchor") && strings.HasSuffix(trimmedRendered, "</reanchor>") {
+	lower := strings.ToLower(trimmedRendered)
+	if reanchorOpenTagRE.MatchString(trimmedRendered) &&
+		reanchorCloseTagRE.MatchString(trimmedRendered) &&
+		strings.Count(lower, "<reanchor") == 1 &&
+		strings.Count(lower, "</reanchor>") == 1 {
 		return trimmedRendered
+	}
+	if strings.Contains(lower, "<reanchor") || strings.Contains(lower, "</reanchor>") {
+		rawLines := strings.Split(strings.ReplaceAll(trimmedRendered, "\r\n", "\n"), "\n")
+		var clean []string
+		for _, ln := range rawLines {
+			s := strings.TrimSpace(ln)
+			s = reanchorOpenTagRE.ReplaceAllString(s, "")
+			s = reanchorCloseTagRE.ReplaceAllString(s, "")
+			s = strings.TrimSpace(s)
+			if s != "" {
+				clean = append(clean, s)
+			}
+		}
+		if len(clean) == 0 {
+			return ""
+		}
+		return "<reanchor>\n" + strings.Join(clean, "\n") + "\n</reanchor>"
 	}
 	return "<reanchor>\n" + rendered + "\n</reanchor>"
 }

@@ -276,9 +276,10 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 				}()
 				handoffPrompt := "Produce a concise structured /handoff summary preserving active goals, decisions, modified files, and next actions:\n\n" + stage1
 				tr, aerr := s.acp.RunTurn(ctx, acp.TurnRequest{
-					SessionID:  archSID,
-					TurnSeq:    1,
-					UserPrompt: handoffPrompt,
+					SessionID:    archSID,
+					TurnSeq:      1,
+					UserPrompt:   handoffPrompt,
+					ReanchorVars: s.buildReanchorVars(ctx, row),
 				})
 				if aerr != nil {
 					return handoffResult{}, aerr

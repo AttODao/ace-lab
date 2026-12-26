@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 
@@ -122,7 +123,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		stateDeltaAppended = true
 		sections = append(sections, UnattendedDeltaBlock())
 	}
-	if reanchor := FormatReanchor(cfg.Profile.PromptOverlay.DynamicTailReanchor, req.ReanchorVars); reanchor != "" {
+	if reanchor := FormatReanchor(cfg.Profile.PromptOverlay.DynamicTailReanchor, resolveReanchorVars(cfg, req)); reanchor != "" {
 		sections = append(sections, reanchor)
 	}
 	if stateDeltaAppended && m.store != nil {
@@ -158,7 +159,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	retries := 0
 	for attempt := 0; attempt < 2; attempt++ {
 		forceNew := attempt > 0
-		drv, acpSID, prefixSHA, derr := m.ensureDriver(turnCtx, ms, forceNew)
+		drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew)
 		if derr != nil {
 			lastErr = derr
 			if turnCtx.Err() != nil {
@@ -170,6 +171,17 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				continue
 			}
 			break
+		}
+		if attempt == 0 && startedFresh && replayPrefix == "" && req.TurnSeq > 1 {
+			hasHistory := len(req.History) > 0
+			if !hasHistory {
+				ms.mu.Lock()
+				hasHistory = len(ms.history) > 0
+				ms.mu.Unlock()
+			}
+			if hasHistory {
+				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+			}
 		}
 		fullPrompt := buildPrompt(replayPrefix)
 		blocks := make([]PromptContentBlock, 0, 1+len(req.Images))
@@ -336,6 +348,43 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		return TurnResult{SessionID: req.SessionID}, fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
 	}
 	return TurnResult{SessionID: req.SessionID}, lastErr
+}
+
+func resolveReanchorVars(cfg SessionConfig, req TurnRequest) map[string]string {
+	remaining := 3 - cfg.PolicyContext.ConsecutiveGateFailures
+	if remaining < 0 {
+		remaining = 0
+	}
+	vars := map[string]string{
+		"project_monograms": "GN",
+		"worktree_path":     "none",
+		"target_paths":      "none",
+		"gate_names":        "none",
+		"remaining_strikes": strconv.Itoa(remaining),
+	}
+	if cfg.PolicyContext.PrimaryProjectID != nil && strings.TrimSpace(*cfg.PolicyContext.PrimaryProjectID) != "" {
+		vars["project_monograms"] = strings.TrimSpace(*cfg.PolicyContext.PrimaryProjectID)
+	}
+	if strings.TrimSpace(cfg.WorktreePath) != "" {
+		vars["worktree_path"] = strings.TrimSpace(cfg.WorktreePath)
+	}
+	if len(req.TouchedPaths) > 0 {
+		var clean []string
+		for _, p := range req.TouchedPaths {
+			if tp := strings.TrimSpace(p); tp != "" {
+				clean = append(clean, tp)
+			}
+		}
+		if len(clean) > 0 {
+			vars["target_paths"] = strings.Join(clean, ", ")
+		}
+	}
+	for k, v := range req.ReanchorVars {
+		if strings.TrimSpace(v) != "" {
+			vars[k] = strings.TrimSpace(v)
+		}
+	}
+	return vars
 }
 
 func isRetryableTurnErr(err error) bool {

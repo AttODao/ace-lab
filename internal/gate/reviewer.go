@@ -161,10 +161,17 @@ func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp Rev
 		"%s\nStage: %d Round: %d ChangedFiles: %s ChangedLines: %d\nReply JSON {\"verdict\":\"pass\"|\"fail\",\"findings\":[...]}.",
 		req.Prompt, req.Stage, req.Round, strings.Join(req.ChangedFiles, ","), req.ChangedLines,
 	)
+	reanchorVars := map[string]string{
+		"worktree_path":     cfg.WorktreePath,
+		"target_paths":      strings.Join(req.ChangedFiles, ", "),
+		"gate_names":        fmt.Sprintf("reviewer-stage-%d", req.Stage),
+		"remaining_strikes": "3",
+	}
 	turnRes, err := a.Manager.RunTurn(ctx, acp.TurnRequest{
-		SessionID:  cfg.SessionID,
-		TurnSeq:    1,
-		UserPrompt: prompt,
+		SessionID:    cfg.SessionID,
+		TurnSeq:      1,
+		UserPrompt:   prompt,
+		ReanchorVars: reanchorVars,
 	})
 	if err != nil {
 		return ReviewerResponse{}, err
@@ -221,6 +228,11 @@ func (a *ACPVLMInspector) Inspect(ctx context.Context, req visual.VLMRequest) (r
 		TurnSeq:    1,
 		UserPrompt: fmt.Sprintf("Inspect visual check %q (round %d). Reply JSON {\"verdict\":\"pass\"|\"fail\",\"findings\":[...]}.", req.CheckName, req.Round),
 		Images:     blocks,
+		ReanchorVars: map[string]string{
+			"worktree_path":     cfg.WorktreePath,
+			"gate_names":        "visual:" + req.CheckName,
+			"remaining_strikes": "3",
+		},
 	})
 	if err != nil {
 		return visual.VLMResponse{}, err

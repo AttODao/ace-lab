@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/acp"
@@ -73,10 +74,22 @@ func (r *ACPAgentNodeRunner) RunAgentNode(ctx context.Context, req AgentNodeRequ
 			retErr = errors.Join(retErr, fmt.Errorf("flow: stop agent session %s: %w", scfg.SessionID, serr))
 		}
 	}()
+	remStrikes := 3 - req.Strikes
+	if remStrikes < 0 {
+		remStrikes = 0
+	}
+	reanchorVars := map[string]string{
+		"worktree_path":     scfg.WorktreePath,
+		"remaining_strikes": strconv.Itoa(remStrikes),
+	}
+	if strings.TrimSpace(req.ProjectID) != "" {
+		reanchorVars["project_monograms"] = strings.TrimSpace(req.ProjectID)
+	}
 	tr, err := r.Manager.RunTurn(ctx, acp.TurnRequest{
-		SessionID:  scfg.SessionID,
-		TurnSeq:    req.Attempt + 1,
-		UserPrompt: req.Prompt,
+		SessionID:    scfg.SessionID,
+		TurnSeq:      req.Attempt + 1,
+		UserPrompt:   req.Prompt,
+		ReanchorVars: reanchorVars,
 	})
 	if err != nil {
 		return AgentNodeResult{SessionID: scfg.SessionID, Failed: true, Error: err.Error()}, err

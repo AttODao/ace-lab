@@ -270,10 +270,38 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 		}
 	}
 
+	reanchorVars := map[string]string{
+		"project_monograms": "GN",
+		"worktree_path":     workDir,
+		"target_paths":      "none",
+		"gate_names":        "none",
+		"remaining_strikes": "3",
+	}
+	for _, p := range bundle.Daemon.Projects {
+		if p.RootPath != "" && (workDir == p.RootPath || strings.HasPrefix(workDir, p.RootPath+string(filepath.Separator))) {
+			if strings.TrimSpace(p.Monogram) != "" {
+				reanchorVars["project_monograms"] = strings.TrimSpace(p.Monogram)
+			}
+			break
+		}
+	}
+	if rcfg, rerr := config.LoadProjectRepoConfig(filepath.Join(workDir, ".ace", "project.toml")); rerr == nil && len(rcfg.Gates) > 0 {
+		names := make([]string, 0, len(rcfg.Gates))
+		for _, g := range rcfg.Gates {
+			if n := strings.TrimSpace(g.Name); n != "" {
+				names = append(names, n)
+			}
+		}
+		if len(names) > 0 {
+			reanchorVars["gate_names"] = strings.Join(names, ", ")
+		}
+	}
+
 	res, err := stack.acpMgr.RunTurn(context.Background(), acp.TurnRequest{
-		SessionID:  sid,
-		TurnSeq:    1,
-		UserPrompt: *prompt,
+		SessionID:    sid,
+		TurnSeq:      1,
+		UserPrompt:   *prompt,
+		ReanchorVars: reanchorVars,
 	})
 	if err != nil {
 		select {

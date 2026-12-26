@@ -543,7 +543,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	s.bus.Publish(notifyEventFromRecord(seq, sessionID, evTurnSeq, 1, evKind, summary, "", nowUnix))
 
 	if hasInitMsg && !s.fixtureMode && s.acp != nil {
-		s.dispatchTurnAsync(row, strings.TrimSpace(*req.InitialMessage))
+		s.dispatchTurnAsync(row, strings.TrimSpace(*req.InitialMessage), nil)
 	}
 
 	s.writeJSON(w, http.StatusCreated, toSessionView(row, projMap))

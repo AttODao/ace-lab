@@ -10,6 +10,7 @@ supports_session_fork = true
 supports_system_prompt_append = true
 supports_pre_tool_use_hook = true
 supports_native_tool_disable = false
+activity_timeout_s = 900
 
 [engines.opencode-acp]
 command = "opencode"
