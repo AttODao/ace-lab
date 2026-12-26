@@ -340,7 +340,9 @@
           steps: [],
           tools: [],
           text: '',
-          usage: null
+          usage: null,
+          traceVer: 1,
+          proseVer: 1
         };
         state.pinnedToBottom = true;
         if (typeof AceLab.patchLiveTurnNode === 'function') {

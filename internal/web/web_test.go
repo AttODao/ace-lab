@@ -2665,3 +2665,554 @@ async function flush(ticks = 12) {
 		t.Fatalf("Node SPA UX fixes test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestEmbeddedSPAPerformanceAndReDoSRegressions(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  let htmlVal = '';
+  let htmlWrites = 0;
+  return {
+    id, tagName: tag.toUpperCase(), value: '', textContent: '', hidden: false,
+    disabled: false, style: { height: '', setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 400, clientHeight: 400,
+    classList: makeClassList(), className: '',
+    get innerHTML() { return htmlVal; },
+    set innerHTML(v) { htmlVal = String(v); htmlWrites++; },
+    get _htmlWrites() { return htmlWrites; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 276, top: 0, bottom: 100, width: 276, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+const liveSlots = {
+  meta: makeEl('slot-meta'),
+  starting: makeEl('slot-starting'),
+  trace: makeEl('slot-trace'),
+  prose: makeEl('slot-prose'),
+  post: makeEl('slot-post')
+};
+const liveNode = getEl('live-turn-node');
+let liveSlotsMounted = false;
+const origLiveDesc = Object.getOwnPropertyDescriptor(liveNode, 'innerHTML');
+Object.defineProperty(liveNode, 'innerHTML', {
+  get() { return origLiveDesc.get.call(liveNode); },
+  set(v) {
+    origLiveDesc.set.call(liveNode, v);
+    liveSlotsMounted = String(v).includes('data-live-slot="trace"');
+  }
+});
+liveNode.querySelector = (sel) => {
+  if (!liveSlotsMounted) return null;
+  const m = sel.match(/\[data-live-slot="([^"]+)"\]/);
+  return m ? (liveSlots[m[1]] || null) : null;
+};
+
+const listeners = {};
+const calls = [];
+const wsInstances = [];
+let simNowMs = 5000000;
+
+class FakeDate extends Date {
+  constructor(...args) {
+    if (args.length === 0) super(simNowMs);
+    else super(...args);
+  }
+  static now() { return simNowMs; }
+}
+
+const sessionMain = {
+  id: 's-1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Main Session', mode: 'act', unattended_mode: false,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 2, updated_at: 1000
+};
+
+let bootstrapGateQueue = null;
+let activeFlowsResp = [{ id: 'f-1', title: 'Failed Flow', current_wave: 1, total_waves: 2, status: 'failed', finished_at: 1500 }];
+
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj,
+  text: async () => JSON.stringify(obj)
+});
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date: FakeDate, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS {
+    constructor(url) {
+      calls.push({ kind: 'ws', url });
+      this.url = url;
+      this.readyState = 1;
+      this.handlers = {};
+      wsInstances.push(this);
+    }
+    addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+    emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+    close() { this.readyState = 3; this.emit('close', {}); }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    calls.push({ kind: 'fetch', method, url });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      const payload = {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 2, running: 0 },
+        quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+        offload_leases: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessionMain] },
+        active_flows: activeFlowsResp,
+        events_delta: [],
+        latest_seq: 20
+      };
+      if (Array.isArray(bootstrapGateQueue)) {
+        return new Promise((resolve) => {
+          bootstrapGateQueue.push(() => resolve(makeResp(200, payload)));
+        });
+      }
+      return makeResp(200, payload);
+    }
+    if (url === '/api/v1/ops') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], knowledge_flags: {},
+        engine_inspector: {
+          engines: { 'eng-1': { Command: 'fake-1', SupportsMidTurnSteer: true } },
+          routing: { Roles: { implementer: { Engine: 'eng-1', Model: 'model-a', BehaviorProfile: 'prof-a' } } },
+          profiles: { 'prof-a': {} },
+          audits: {}
+        }
+      });
+    }
+    if (url === '/api/v1/sessions/s-1?after_seq=0') {
+      return makeResp(200, {
+        session: sessionMain,
+        events: [
+          {
+            seq: 11, session_id: 's-1', turn_seq: 2, layer: 1, kind: 'assistant_message',
+            summary_text: 'Persisted markdown answer with [spec](docs/spec.md)',
+            payload_json: JSON.stringify({
+              v: 1, turn_seq: 2, duration_ms: 900,
+              tool_calls: [{ id: 't1', kind: 'read', name: 'ace_read', title: 'docs/spec.md', status: 'completed' }]
+            }),
+            created_at: 1010
+          }
+        ],
+        has_more: true,
+        oldest_seq: 11,
+        checkpoints: [],
+        prompt_queue: [],
+        handoff_card: null
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/s-1?after_seq=')) {
+      return makeResp(200, {
+        session: sessionMain,
+        events: [],
+        has_more: false,
+        oldest_seq: 0,
+        checkpoints: [],
+        prompt_queue: [],
+        handoff_card: null,
+        active_turn: null
+      });
+    }
+    if (url === '/api/v1/sessions/s-1/evidence') {
+      return makeResp(404, { error: { code: 'not_found', message: 'none' } });
+    }
+    if (url === '/api/v1/flows?include_graph=true') {
+      return makeResp(200, {
+        flows: [{
+          id: 'f-1', title: 'Failed Flow', current_wave: 1, total_waves: 2, status: 'failed', finished_at: 1500,
+          nodes: [{ id: 'n1', wave: 1, kind: 'agent', title: 'Step 1', status: 'failed', resolution_state: 'unresolved' }],
+          edges: []
+        }]
+      });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    visualViewport: { height: 800, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 14) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+(async () => {
+  await flush(16);
+  const AceLab = ctx.window.AceLab;
+  const bt = String.fromCharCode(96);
+  const fence = bt + bt + bt;
+
+  // 1. ReDoS linear-time budget (< 100ms across 50KB torture inputs) + titled & nested-bracket functional checks.
+  const tortureInputs = [
+    '[stream_sync.js](file:///var/lib/ace-lab/workspace/' + 'a/b_c-d.js'.repeat(5000),
+    '[Docs](https://example.com/' + 'segment/'.repeat(6250) + ' "Long Docs Title")',
+    '[Ref](https://en.wikipedia.org/wiki/' + 'Foo_(bar)_'.repeat(5000),
+    '[a '.repeat(15000) + '[tail](docs/spec.md)'
+  ];
+  const t0 = process.hrtime.bigint();
+  const tortureOutputs = tortureInputs.map((inp) => AceLab.renderMarkdown(inp, { isStreaming: true, streamKey: 'redos-bench' }));
+  const elapsedMs = Number(process.hrtime.bigint() - t0) / 1e6;
+  assert(elapsedMs < 100, 'ReDoS torture suite must finish in < 100ms, took ' + elapsedMs.toFixed(2) + 'ms');
+  assert(tortureOutputs[1].includes('href="https://example.com/'), '50KB GFM titled link parsed cleanly');
+  assert(tortureOutputs[3].includes('data-file-path="docs/spec.md"'), '15,000 unclosed brackets followed by valid file link parsed cleanly');
+
+  const titledHTML = AceLab.renderMarkdown('[Docs](https://example.com/path?a=1&b=2 "Docs Title") and [Single](https://example.com/two \'Single Title\')');
+  assert(titledHTML.includes('<a href="https://example.com/path?a=1&amp;b=2" target="_blank" rel="noopener noreferrer">Docs</a>'), 'double-quoted GFM link title supported');
+  assert(titledHTML.includes('<a href="https://example.com/two" target="_blank" rel="noopener noreferrer">Single</a>'), 'single-quoted GFM link title supported');
+
+  const nestedBracketHTML = AceLab.renderMarkdown('Inspect [[GN] General](docs/spec.md#L10-L20) and [**Bold** [Tag]](file:///workspace/README.md)');
+  assert(nestedBracketHTML.includes('data-action="open-file" data-file-path="docs/spec.md" data-line-start="10" data-line-end="20"'), 'nested-bracket relative file link parsed with line range');
+  assert(nestedBracketHTML.includes('>[GN] General</button>'), 'nested-bracket label preserved intact');
+  assert(nestedBracketHTML.includes('data-file-path="/workspace/README.md"') && nestedBracketHTML.includes('><strong>Bold</strong> [Tag]</button>'), 'inline emphasis inside nested-bracket link label rendered');
+
+  // 2. 120-chunk deterministic streaming Markdown equivalence fuzz oracle (F_stream_md).
+  const fullStreamDoc = [
+    '# Streaming Architecture Report\r\n',
+    '\r\n',
+    'Inspect [design.md](file:///workspace/docs/design.md#L12-L34) and [[GN] Spec](docs/spec.md) plus [RFC](https://example.com/rfc_(v2) "RFC Title").\n',
+    '\n',
+    fence + 'go\n',
+    'package main\n',
+    '\n',
+    'func main() {\n',
+    '    // Internal blank line inside fenced block must never corrupt prefix cache\n',
+    '\n',
+    '    println("ok")\n',
+    '}\n',
+    fence + '\n',
+    '\n',
+    '| Layer | Status | Notes |\n',
+    '| :--- | :---: | ---: |\n',
+    '| L0 | **PASS** | ' + bt + 'inline|pipe' + bt + ' |\n',
+    '| L7 | *READY* | https://en.wikipedia.org/wiki/DAG_(graph) |\n',
+    '\n',
+    '- [x] Completed linear scanner\n',
+    '- [ ] Verify 120-chunk fuzz oracle\n',
+    '\n',
+    '1. First ordered item\n',
+    '2. Second ordered item with ~~old~~ new text\n',
+    '\n',
+    '> Blockquote line one\r\n',
+    '> Blockquote line two\r\n',
+    '\r\n',
+    '---\n',
+    '\n',
+    fence + 'diff\n',
+    '--- a/app.js\n',
+    '+++ b/app.js\n',
+    '@@ -1,2 +1,2 @@\n',
+    '-old\n',
+    '+new\n',
+    fence + '\n',
+    '\n',
+    'Final paragraph trailing token.'
+  ].join('');
+
+  // Split fullStreamDoc into exactly 120 deterministic PRNG chunks.
+  let seed = 0xACE1AB01 >>> 0;
+  const nextRand = () => {
+    seed ^= (seed << 13) >>> 0;
+    seed ^= (seed >>> 17) >>> 0;
+    seed ^= (seed << 5) >>> 0;
+    return (seed >>> 0) / 0x100000000;
+  };
+  const weights = [];
+  let weightSum = 0;
+  for (let i = 0; i < 120; i++) {
+    const w = 0.2 + nextRand();
+    weights.push(w);
+    weightSum += w;
+  }
+  const chunks = [];
+  let cursor = 0;
+  for (let i = 0; i < 120; i++) {
+    if (i === 119) {
+      chunks.push(fullStreamDoc.slice(cursor));
+      break;
+    }
+    const remainingChars = fullStreamDoc.length - cursor;
+    const remainingChunks = 120 - i;
+    const maxTake = Math.max(1, remainingChars - (remainingChunks - 1));
+    const target = Math.max(1, Math.min(maxTake, Math.round((weights[i] / weightSum) * fullStreamDoc.length)));
+    chunks.push(fullStreamDoc.slice(cursor, cursor + target));
+    cursor += target;
+  }
+  assert.strictEqual(chunks.length, 120, 'split into exact 120 chunks');
+  assert.strictEqual(chunks.join(''), fullStreamDoc, 'chunks reconstruct exact source');
+
+  let acc = '';
+  for (let step = 0; step < chunks.length; step++) {
+    acc += chunks[step];
+    const cachedHTML = AceLab.renderMarkdown(acc, {
+      isStreaming: true,
+      streamKey: 'fuzz:live-stream',
+      baseDir: '/workspace'
+    });
+    const uncachedOracleHTML = AceLab.renderMarkdown(acc, {
+      isStreaming: true,
+      streamKey: 'oracle:cold-' + step,
+      baseDir: '/workspace'
+    });
+    assert.strictEqual(cachedHTML, uncachedOracleHTML, 'F_stream_md mismatch at chunk ' + step);
+  }
+
+  // 3. Background stream_delta zero-allocation / zero-liveTurns leak + 60fps slot isolation + seenSeqs cap.
+  const ws0 = wsInstances[0];
+  assert.strictEqual(AceLab.state.currentSessionId, 's-1', 's-1 is active session');
+  const liveNodeWritesBeforeBg = liveNode._htmlWrites;
+  for (let i = 1; i <= 200; i++) {
+    ws0.emit('message', {
+      data: JSON.stringify({
+        type: 'stream_delta',
+        seq: 0,
+        session_id: 's-flow-worker',
+        turn_seq: 1,
+        payload: JSON.stringify({
+          delta_kind: i === 1 ? 'turn_start' : (i % 3 === 0 ? 'thought_delta' : 'text_delta'),
+          update_seq: i,
+          text: 'background worker chunk ' + i
+        })
+      })
+    });
+  }
+  assert.strictEqual(AceLab.state.liveTurns['s-flow-worker'], undefined, 'background stream_delta must allocate 0 liveTurns entries');
+  assert.strictEqual(liveNode._htmlWrites, liveNodeWritesBeforeBg, 'background stream_delta must trigger 0 liveNode writes');
+
+  // 60fps active turn slot isolation: 50 text_delta frames -> 0 trace slot writes & quantized meta slot writes.
+  simNowMs = 5000000;
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1, started_at_ms: simNowMs }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'thought_delta', update_seq: 2, step_id: 'th-1', text: 'Planning fix', thinking_ms: 200 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 3, tool: { id: 'tool-a', kind: 'read', name: 'ace_read', title: 'core.js', status: 'completed' } }) });
+  AceLab.patchLiveTurnNode();
+
+  // First text_delta transitions phase thinking -> streaming once; subsequent 50 text_deltas must touch ONLY prose slot.
+  simNowMs = 5000050;
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 4, text: 'Start: ' }) });
+  AceLab.patchLiveTurnNode();
+  const traceWritesAtStreamStart = liveSlots.trace._htmlWrites;
+  const metaWritesAtStreamStart = liveSlots.meta._htmlWrites;
+  const proseWritesAtStreamStart = liveSlots.prose._htmlWrites;
+
+  for (let f = 0; f < 50; f++) {
+    simNowMs = 5000100 + f * 15; // 5000100..5000835 (< 1.0s elapsed)
+    AceLab.ingestStreamDelta({
+      type: 'stream_delta',
+      session_id: 's-1',
+      turn_seq: 10,
+      payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 5 + f, text: 'token-' + f + ' ' })
+    });
+    AceLab.patchLiveTurnNode();
+  }
+  assert.strictEqual(liveSlots.trace._htmlWrites, traceWritesAtStreamStart, '50 text_delta frames must cause 0 trace slot DOM writes');
+  assert.strictEqual(liveSlots.meta._htmlWrites, metaWritesAtStreamStart, '50 sub-second frames must cause 0 quantized meta slot DOM writes');
+  assert.strictEqual(liveSlots.prose._htmlWrites, proseWritesAtStreamStart + 50, 'prose slot updated once per frame');
+
+  // Crossing 1.0s updates meta slot once (at 1.2s) and does NOT rewrite at 1.9s, nor yank scroll when content is unchanged.
+  const chatScroll = getEl('chat-scroll');
+  AceLab.state.pinnedToBottom = true;
+  chatScroll.scrollTop = 77;
+  chatScroll.scrollHeight = 950;
+  simNowMs = 5001200;
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(liveSlots.meta._htmlWrites, metaWritesAtStreamStart + 1, 'crossing 1.0s updates meta slot once');
+  assert.strictEqual(chatScroll.scrollTop, 77, 'meta-only elapsed tick must not force scrollTop = scrollHeight reflow');
+  simNowMs = 5001900;
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(liveSlots.meta._htmlWrites, metaWritesAtStreamStart + 1, '1.9s stays quantized at 1.0s with 0 extra meta writes');
+
+  // Unpinned scroll is never yanked on content delta.
+  AceLab.state.pinnedToBottom = false;
+  chatScroll.scrollTop = 123;
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 99, text: 'more' }) });
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(chatScroll.scrollTop, 123, 'unpinned chat-scroll must not jump on text_delta');
+  AceLab.state.pinnedToBottom = true;
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.patchLiveTurnNode();
+
+  // seenSeqs stays bounded <= 4096 under sustained background event load.
+  for (let s = 100; s < 4400; s++) {
+    AceLab.ingestEvent({ seq: s, session_id: 's-bg', turn_seq: 1, layer: 2, kind: 'state_delta', summary: 'bg' }, false);
+  }
+  assert(AceLab.state.seenSeqs.size <= 4096, 'state.seenSeqs must be bounded <= 4096, got ' + AceLab.state.seenSeqs.size);
+
+  // 4. Single-flight loadBootstrap(true) coalescing, unchanged timeline/sidebar/flow-graph 0-write gates,
+  //    non-destructive syncCurrentSessionState, and lazy-draft keystroke 0 redundant DOM writes.
+  const bootFetchesBeforeBurst = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+  bootstrapGateQueue = [];
+  for (let b = 1; b <= 10; b++) {
+    ws0.emit('message', {
+      data: JSON.stringify({
+        type: 'event',
+        seq: 5000 + b,
+        session_id: 's-other',
+        turn_seq: 1,
+        layer: 1,
+        kind: 'assistant_message',
+        summary: 'burst-' + b
+      })
+    });
+  }
+  await flush(4);
+  assert.strictEqual(bootstrapGateQueue.length, 1, '10 concurrent WS events must have at most 1 in-flight /api/v1/bootstrap request');
+  while (bootstrapGateQueue.length > 0) {
+    const release = bootstrapGateQueue.shift();
+    release();
+    await flush(10);
+  }
+  bootstrapGateQueue = null;
+  const bootFetchesDelta = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length - bootFetchesBeforeBurst;
+  assert(bootFetchesDelta <= 2, '10-event WS burst must coalesce to <= 2 bootstrap fetches, got ' + bootFetchesDelta);
+
+  // Unchanged bootstrap in Chat view with persistent failed flow: 0 /api/v1/flows fetches, 0 #dag-canvas writes, 0 #timeline-host writes, 0 #sidebar-sections writes.
+  const flowFetchesBeforeIdleBoot = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/flows')).length;
+  const dagWritesBeforeIdleBoot = getEl('dag-canvas')._htmlWrites;
+  const timelineWritesBeforeIdleBoot = getEl('timeline-host')._htmlWrites;
+  const sidebarWritesBeforeIdleBoot = getEl('sidebar-sections')._htmlWrites;
+  await AceLab.loadBootstrap(true);
+  assert.strictEqual(calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/flows')).length, flowFetchesBeforeIdleBoot, 'unchanged activeFlowsSig in Chat view must issue 0 /api/v1/flows requests');
+  assert.strictEqual(getEl('dag-canvas')._htmlWrites, dagWritesBeforeIdleBoot, 'hidden #dag-canvas must incur 0 innerHTML writes');
+  assert.strictEqual(getEl('timeline-host')._htmlWrites, timelineWritesBeforeIdleBoot, 'unchanged timeline must incur 0 #timeline-host innerHTML writes');
+  assert.strictEqual(getEl('sidebar-sections')._htmlWrites, sidebarWritesBeforeIdleBoot, 'unchanged sidebar must incur 0 #sidebar-sections innerHTML writes');
+
+  // Non-destructive syncCurrentSessionState on probe_result preserves File Viewer, pagination cursor, and unpinned scroll.
+  AceLab.state.filePanelOpen = true;
+  AceLab.state.eventsHasMore = true;
+  AceLab.state.eventsOldestSeq = 5;
+  AceLab.state.pinnedToBottom = false;
+  chatScroll.scrollTop = 140;
+  const callsBeforeProbe = calls.length;
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 6001,
+      session_id: 's-1',
+      turn_seq: 2,
+      layer: 1,
+      kind: 'probe_result',
+      summary: 'Verify probe passed'
+    })
+  });
+  await flush(14);
+  const probeCalls = calls.slice(callsBeforeProbe);
+  assert.strictEqual(AceLab.state.filePanelOpen, true, 'probe_result sync must NOT close open File Viewer');
+  assert.strictEqual(AceLab.state.eventsOldestSeq, 5, 'probe_result sync must NOT wipe older paginated eventsOldestSeq');
+  assert.strictEqual(AceLab.state.eventsHasMore, true, 'probe_result sync must preserve eventsHasMore');
+  assert.strictEqual(chatScroll.scrollTop, 140, 'unpinned scroll offset preserved on probe_result');
+  assert(probeCalls.some(c => c.url === '/api/v1/sessions/s-1?after_seq=6001'), 'syncCurrentSessionState uses incremental after_seq=6001');
+  assert(!probeCalls.some(c => c.url === '/api/v1/sessions/s-1?after_seq=0'), 'syncCurrentSessionState must NOT destructively reload after_seq=0');
+  assert(!probeCalls.some(c => c.url === '/api/v1/sessions/s-1/evidence'), 'probe_result must NOT trigger redundant /evidence fetch');
+
+  // Lazy-draft keystroke path: typing 20 characters on line 2 causes 0 redundant #sidebar-sections or #state-action-btns DOM writes.
+  AceLab.startLazyDraft(null, true);
+  const chatIn = getEl('chat-in');
+  chatIn.value = 'Implement strict linear-time Markdown link scanner for streaming UI\nSecond line: ';
+  chatIn.dispatch('input', {});
+  const sbWritesAfterSeed = getEl('sidebar-sections')._htmlWrites;
+  const phoneSbWritesAfterSeed = getEl('phone-sessions-host')._htmlWrites;
+  const actionBtnWritesAfterSeed = getEl('state-action-btns')._htmlWrites;
+  for (let k = 0; k < 20; k++) {
+    chatIn.value += 'x';
+    chatIn.dispatch('input', {});
+  }
+  assert.strictEqual(getEl('sidebar-sections')._htmlWrites, sbWritesAfterSeed, 'typing on line 2 of lazy draft must cause 0 #sidebar-sections DOM writes');
+  assert.strictEqual(getEl('phone-sessions-host')._htmlWrites, phoneSbWritesAfterSeed, 'typing on line 2 of lazy draft must cause 0 #phone-sessions-host DOM writes');
+  assert.strictEqual(getEl('state-action-btns')._htmlWrites, actionBtnWritesAfterSeed, 'typing in lazy draft must cause 0 #state-action-btns DOM writes');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "perf_redos_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write perf_redos_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA performance & ReDoS regression test failed: %v\n%s", cerr, string(out))
+	}
+}

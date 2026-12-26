@@ -236,11 +236,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	} else {
-		eventsDelta, err = s.queryEventsAfter(ctx, 0, 500)
-		if err != nil {
-			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-			return
-		}
+		eventsDelta = []eventView{}
 		if err := s.store.Reader().QueryRowContext(ctx, `SELECT COALESCE(MAX(seq), 0) FROM events;`).Scan(&latestSeq); err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to query latest seq")
 			return

@@ -3,7 +3,7 @@
 (() => {
   const AceLab = (window.AceLab = window.AceLab || {});
   const {
-    state, el, esc, monogramHTML, normalizeSHA256, shortHash, nextClientID, showToast, apiFetch,
+    state, el, setHTMLIfChanged, esc, monogramHTML, normalizeSHA256, shortHash, nextClientID, showToast, apiFetch,
     activeSessionObj, isSessionBusy, activeMode, activeUnattended, activeModelID,
     activeEngineID, activeEffort, formatEffortLabel, resolveEffortForModel, findModelChoice,
     activeHeaderProject, engineSupportsSteer, availableModelChoices, hasDraftContent, findNewDraft,
@@ -19,7 +19,7 @@
     const hdrBtn = el('hdr-proj-btn');
     if (hdrBtn) {
       const extra = proj.linkedCount > 0 ? `+${proj.linkedCount}` : '';
-      hdrBtn.innerHTML = `${monogramHTML(proj.monogram, proj.accent_token)}<strong class="hdr-proj-name">${esc(proj.display_name)}</strong><span class="hdr-proj-meta" aria-hidden="true">${esc(extra)}${ico('chevron-down', 13)}</span>`;
+      setHTMLIfChanged(hdrBtn, `${monogramHTML(proj.monogram, proj.accent_token)}<strong class="hdr-proj-name">${esc(proj.display_name)}</strong><span class="hdr-proj-meta" aria-hidden="true">${esc(extra)}${ico('chevron-down', 13)}</span>`);
     }
     const hdrTitle = el('hdr-title');
     if (hdrTitle) {
@@ -93,7 +93,7 @@
     const run = runID ? (state.flowsByID[runID] || (state.currentFlow && state.currentFlow.id === runID ? state.currentFlow : null)) : null;
     if (!run) {
       card.hidden = true;
-      card.innerHTML = '';
+      setHTMLIfChanged(card, '');
       return;
     }
     const nodes = Array.isArray(run.nodes) ? run.nodes : [];
@@ -122,10 +122,10 @@
       ? `FLOW WAVE ${run.current_wave}/${run.total_waves} · ${failLabel}`
       : `FLOW WAVE ${run.current_wave}/${run.total_waves} · ${doneCount}/${nodes.length}`;
 
-    card.innerHTML = `<div class="inline-flow-head">
+    setHTMLIfChanged(card, `<div class="inline-flow-head">
       <span class="inline-flow-title">${ico('flow', 14)}<span>${esc(titleText)}</span></span>
       <div class="btn-row">${failActions}${cancelAction}<button type="button" class="btn ghost sm" data-action="open-flow" data-run-id="${esc(run.id)}">${ico('external', 13)}<span>Canvas</span></button></div>
-    </div><div class="flow-steps">${stepsHTML}</div>`;
+    </div><div class="flow-steps">${stepsHTML}</div>`);
   }
 
   function parseTurnTrace(payloadJSON) {
@@ -189,14 +189,21 @@
     if (!th || (!th.text && !isActive)) return '';
     const liveMode = Boolean(isLive || isActive);
     const expanded = liveMode ? Boolean(th.expanded) : state.expandedThinking.has(key);
-    const lastLine = (th.text || '').trim().split('\n').filter(Boolean).pop() || 'Analyzing workspace…';
+    let lastLine = 'Analyzing workspace…';
+    if (isActive && !expanded && th.text) {
+      const trimmed = String(th.text).trim();
+      if (trimmed) {
+        const nlIdx = trimmed.lastIndexOf('\n');
+        lastLine = (nlIdx >= 0 ? trimmed.slice(nlIdx + 1).trim() : trimmed) || lastLine;
+      }
+    }
     const durStr = formatDurationSec(th.durationSec || 0);
     const label = isActive
       ? `Thinking… <span class="tabular">${esc(durStr)}</span>`
       : `Thought for <span class="tabular">${esc(durStr)}</span>`;
     const preview = (isActive && !expanded) ? `<span class="thinking-preview">${esc(lastLine)}</span>` : '';
     const body = expanded
-      ? `<div class="thinking-body">${AceLab.renderMarkdown(th.text || 'Starting reasoning trace…', { isStreaming: isActive })}</div>`
+      ? `<div class="thinking-body">${AceLab.renderMarkdown(th.text || 'Starting reasoning trace…', { isStreaming: isActive, streamKey: `think:${key}` })}</div>`
       : '';
     return `<div class="thinking-block think-row" data-step-id="${esc(stepId || '')}">
       <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" data-step-id="${esc(stepId || '')}" data-live="${liveMode ? '1' : '0'}" aria-expanded="${expanded ? 'true' : 'false'}">
@@ -495,7 +502,7 @@
     const live = activeLiveTurn();
     if (!live) {
       node.hidden = true;
-      node.innerHTML = '';
+      setHTMLIfChanged(node, '');
       if (node.dataset) delete node.dataset.liveId;
       updateJumpLiveButton();
       return;
@@ -506,40 +513,69 @@
     const isThinking = live.phase === 'thinking';
     const isStreaming = live.phase === 'streaming';
     const hasSteps = Array.isArray(live.steps) && live.steps.length > 0;
-    const isStarting = live.phase === 'starting' && !hasSteps && !live.thinking.text && !live.tools.length && !live.text;
-    const elapsedSec = Math.max(0.1, (Date.now() - (live.startedAtMs || Date.now())) / 1000);
+    const toolsLen = Array.isArray(live.tools) ? live.tools.length : 0;
+    const stepsLen = hasSteps ? live.steps.length : 0;
+    const textLen = live.text ? live.text.length : 0;
+    const isStarting = live.phase === 'starting' && !hasSteps && !live.thinking.text && !toolsLen && !live.text;
+    const rawElapsedSec = Math.max(0.1, (Date.now() - (live.startedAtMs || Date.now())) / 1000);
+    const elapsedSec = rawElapsedSec < 1 ? 0.1 : Math.floor(rawElapsedSec);
 
-    let effectiveSteps = hasSteps ? live.steps : [];
-    if (!hasSteps && (live.thinking.text || live.tools.length > 0)) {
-      effectiveSteps = [];
-      if (live.thinking.text) {
-        effectiveSteps.push(Object.assign({ kind: 'thinking', id: 'th-1' }, live.thinking));
-      }
-      for (const t of live.tools) {
-        effectiveSteps.push({ kind: 'tool', id: t.id });
-      }
-    }
-    let activeThinkingStepId = '';
-    if (isThinking) {
-      for (let i = effectiveSteps.length - 1; i >= 0; i--) {
-        if (effectiveSteps[i] && effectiveSteps[i].kind === 'thinking') {
-          activeThinkingStepId = effectiveSteps[i].id || '';
-          break;
+    const prevSlots = live._renderedSlots || null;
+    const canReuseTrace = Boolean(
+      prevSlots &&
+      typeof live.traceVer === 'number' &&
+      live._renderedTraceVer === live.traceVer &&
+      live._renderedThinkingActive === isThinking &&
+      live._renderedToolsLen === toolsLen &&
+      live._renderedStepsLen === stepsLen
+    );
+
+    let traceHTML;
+    if (canReuseTrace) {
+      traceHTML = prevSlots.trace;
+    } else {
+      let effectiveSteps = hasSteps ? live.steps : [];
+      if (!hasSteps && (live.thinking.text || toolsLen > 0)) {
+        effectiveSteps = [];
+        if (live.thinking.text) {
+          effectiveSteps.push(Object.assign({ kind: 'thinking', id: 'th-1' }, live.thinking));
+        }
+        for (const t of live.tools) {
+          effectiveSteps.push({ kind: 'tool', id: t.id });
         }
       }
+      let activeThinkingStepId = '';
+      if (isThinking) {
+        for (let i = effectiveSteps.length - 1; i >= 0; i--) {
+          if (effectiveSteps[i] && effectiveSteps[i].kind === 'thinking') {
+            activeThinkingStepId = effectiveSteps[i].id || '';
+            break;
+          }
+        }
+      }
+      traceHTML = renderInterleavedTraceHTML(effectiveSteps, live.tools, live.id, {
+        isLive: true,
+        activeThinkingStepId
+      });
     }
+
+    const canReuseProse = Boolean(
+      prevSlots &&
+      typeof live.proseVer === 'number' &&
+      live._renderedProseVer === live.proseVer &&
+      live._renderedStreaming === isStreaming &&
+      live._renderedTextLen === textLen
+    );
+    const proseHTML = canReuseProse
+      ? prevSlots.prose
+      : ((live.text || isStreaming)
+          ? `<div class="prose md-body">${AceLab.renderMarkdown(live.text || '', { isStreaming, streamKey: `prose:${live.id}` })}</div>`
+          : '');
 
     const metaHTML = `<span class="meta-left"><i class="sdot purple pulse"></i><span>${esc(meta)}</span></span>
       <span class="meta-right tabular"><span>turn ${live.turnSeq || (sess.turn_count || 1)} · ${esc(formatDurationSec(elapsedSec))}</span></span>`;
     const startingHTML = isStarting
       ? `<div class="live-starting-row">${ico('spinner', 14, 'ico-spin')}<span>Starting turn…</span></div>`
-      : '';
-    const traceHTML = renderInterleavedTraceHTML(effectiveSteps, live.tools, live.id, {
-      isLive: true,
-      activeThinkingStepId
-    });
-    const proseHTML = (live.text || isStreaming)
-      ? `<div class="prose md-body">${AceLab.renderMarkdown(live.text || '', { isStreaming })}</div>`
       : '';
     const postLiveHTML = renderPostLiveItemsHTML(live);
 
@@ -551,13 +587,20 @@
     const proseSlot = hasQuery ? node.querySelector('[data-live-slot="prose"]') : null;
     const postSlot = hasQuery ? node.querySelector('[data-live-slot="post"]') : null;
 
+    let contentMutated = false;
     if (!metaSlot || !traceSlot || !proseSlot || (node.dataset && node.dataset.liveId !== live.id)) {
-      node.innerHTML = `<div class="turn-ai is-live">
+      const mountHTML = `<div class="turn-ai is-live">
         <div class="meta-line" data-live-slot="meta">${metaHTML}</div>
         <div class="live-slot" data-live-slot="starting">${startingHTML}</div>
         <div class="live-slot" data-live-slot="trace">${traceHTML}</div>
         <div class="live-slot" data-live-slot="prose">${proseHTML}</div>
       </div><div class="live-slot live-post-slot" data-live-slot="post">${postLiveHTML}</div>`;
+      contentMutated = !prevSlots ||
+        prevSlots.starting !== startingHTML ||
+        prevSlots.trace !== traceHTML ||
+        prevSlots.prose !== proseHTML ||
+        prevSlots.post !== postLiveHTML;
+      setHTMLIfChanged(node, mountHTML);
       if (node.dataset) node.dataset.liveId = live.id;
       live._renderedSlots = {
         meta: metaHTML,
@@ -567,23 +610,33 @@
         post: postLiveHTML
       };
     } else {
-      const prev = live._renderedSlots || {};
+      const prev = prevSlots || {};
       const patchSlot = (slotEl, key, html) => {
-        if (!slotEl) return;
+        if (!slotEl) return false;
         if (prev[key] !== html) {
           slotEl.innerHTML = html;
           prev[key] = html;
+          return true;
         }
+        return false;
       };
       patchSlot(metaSlot, 'meta', metaHTML);
-      patchSlot(startSlot, 'starting', startingHTML);
-      patchSlot(traceSlot, 'trace', traceHTML);
-      patchSlot(proseSlot, 'prose', proseHTML);
-      patchSlot(postSlot, 'post', postLiveHTML);
+      if (patchSlot(startSlot, 'starting', startingHTML)) contentMutated = true;
+      if (patchSlot(traceSlot, 'trace', traceHTML)) contentMutated = true;
+      if (patchSlot(proseSlot, 'prose', proseHTML)) contentMutated = true;
+      if (patchSlot(postSlot, 'post', postLiveHTML)) contentMutated = true;
       live._renderedSlots = prev;
     }
 
-    if (state.pinnedToBottom) {
+    live._renderedTraceVer = live.traceVer;
+    live._renderedThinkingActive = isThinking;
+    live._renderedToolsLen = toolsLen;
+    live._renderedStepsLen = stepsLen;
+    live._renderedProseVer = live.proseVer;
+    live._renderedStreaming = isStreaming;
+    live._renderedTextLen = textLen;
+
+    if (contentMutated && state.pinnedToBottom) {
       const sc = el('chat-scroll');
       if (sc) sc.scrollTop = sc.scrollHeight;
     }
@@ -626,7 +679,7 @@
     renderHeader();
     const bar = el('draft-composer-bar');
     if (bar) {
-      bar.innerHTML = buildDraftComposerBarHTML();
+      setHTMLIfChanged(bar, buildDraftComposerBarHTML());
     }
   }
 
@@ -642,19 +695,19 @@
       const note = proj.primary_project_id
         ? `Draft scoped to ${proj.display_name}. Sending the first message creates the session and allocates its workspace.`
         : 'Draft projectless [GN] General chat. Sending the first message creates an isolated scratch workspace; promote it to any project later.';
-      host.innerHTML = `<div class="draft-empty">
+      setHTMLIfChanged(host, `<div class="draft-empty">
         <div class="draft-empty-title">${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)} (Lazy draft)</span></div>
         <div class="draft-empty-sub">${esc(note)}</div>
         <div class="draft-composer-bar" id="draft-composer-bar">${buildDraftComposerBarHTML()}</div>
-      </div>`;
+      </div>`);
       patchLiveTurnNode();
       return;
     }
     if (!state.currentSession && activeOpt.length === 0) {
-      host.innerHTML = `<div class="draft-empty">
+      setHTMLIfChanged(host, `<div class="draft-empty">
         <div class="draft-empty-title">No session selected</div>
         <div class="draft-empty-sub">Pick a session from the sidebar or click + New to start a General or project-scoped chat.</div>
-      </div>`;
+      </div>`);
       patchLiveTurnNode();
       return;
     }
@@ -679,12 +732,22 @@
       } else if (ev.kind === 'assistant_message') {
         const sess = state.currentSession || {};
         const meta = `${sess.role_id || 'agent'} · ${sess.model_id || ''}`;
-        const trace = parseTurnTrace(ev.payload_json);
+        const rawPayload = ev.payload_json || '';
+        if (ev._tracePayload !== rawPayload) {
+          ev._tracePayload = rawPayload;
+          ev._trace = parseTurnTrace(rawPayload);
+        }
+        const trace = ev._trace;
         const durStr = trace && trace.durationSec > 0 ? ` · ${formatDurationSec(trace.durationSec)}` : '';
         const traceHTML = trace ? renderCollapsedCompletedTraceHTML(trace, `ev-${ev.seq}`) : '';
-        const rendered = typeof AceLab.renderMarkdown === 'function'
-          ? AceLab.renderMarkdown(ev.summary_text)
-          : esc(ev.summary_text);
+        const rawSummary = ev.summary_text || '';
+        if (ev._renderedSummarySrc !== rawSummary) {
+          ev._renderedSummarySrc = rawSummary;
+          ev._renderedSummary = typeof AceLab.renderMarkdown === 'function'
+            ? AceLab.renderMarkdown(rawSummary)
+            : esc(rawSummary);
+        }
+        const rendered = ev._renderedSummary;
         const hoverActions = `<span class="turn-hover-actions">
           <button type="button" class="icon-btn" data-action="copy-turn-md" data-ev-seq="${ev.seq}" title="Copy Markdown" aria-label="Copy Markdown">${ico('copy', 14)}</button>
           <button type="button" class="icon-btn" data-action="open-turn-menu" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}" title="More turn actions" aria-label="More turn actions">${ico('more', 15)}</button>
@@ -721,7 +784,7 @@
       parts.push(renderOptimisticMessageHTML(opt));
     }
 
-    host.innerHTML = parts.join('');
+    setHTMLIfChanged(host, parts.join(''));
     renderQueuedStrip();
     patchLiveTurnNode();
   }
@@ -763,17 +826,17 @@
     const items = (!state.draft && Array.isArray(state.promptQueue)) ? state.promptQueue : [];
     if (!items.length) {
       strip.hidden = true;
-      strip.innerHTML = '';
+      setHTMLIfChanged(strip, '');
       return;
     }
     strip.hidden = false;
-    strip.innerHTML = items.map((pq, idx) =>
+    setHTMLIfChanged(strip, items.map((pq, idx) =>
       `<div class="queued-item" data-qid="${esc(pq.id || '')}">
         <span class="queued-badge">QUEUED</span>
         <span class="queued-text" title="${esc(pq.content)}">${esc(pq.content)}</span>
         <button type="button" class="close-btn sm" data-action="cancel-queued" data-qid="${esc(pq.id || '')}" data-idx="${idx}" aria-label="Cancel queued prompt" title="Cancel queued prompt">${ico('close-sm', 14)}</button>
       </div>`
-    ).join('');
+    ).join(''));
   }
 
   function renderAttachmentStrip() {
@@ -781,13 +844,13 @@
     if (!strip) return;
     if (!state.attachments.length) {
       strip.hidden = true;
-      strip.innerHTML = '';
+      setHTMLIfChanged(strip, '');
       return;
     }
     strip.hidden = false;
-    strip.innerHTML = state.attachments.map((att, idx) =>
+    setHTMLIfChanged(strip, state.attachments.map((att, idx) =>
       `<span class="att-chip"><span>${esc(att.label || shortHash(att.sha256))}</span><button type="button" class="close-btn sm" data-action="rm-att" data-idx="${idx}" aria-label="Remove attachment">${ico('close-sm', 14)}</button></span>`
-    ).join('');
+    ).join(''));
   }
 
   function renderComposerActions() {
@@ -832,9 +895,9 @@
       modeToggle.setAttribute('aria-label', `Execution mode: ${mode === 'ask_plan' ? 'Ask' : 'Act'} (click anywhere to switch)`);
     }
     if (modelBtn) {
-      modelBtn.innerHTML = `<span id="model-btn-label">${esc(modelLabel)}</span>${ico('chevron-down', 12)}`;
+      setHTMLIfChanged(modelBtn, `<span id="model-btn-label">${esc(modelLabel)}</span>${ico('chevron-down', 12)}`);
     }
-    if (modelBtnLabel) {
+    if (modelBtnLabel && modelBtnLabel.textContent !== modelLabel) {
       modelBtnLabel.textContent = modelLabel;
     }
     if (effortBtn) {
@@ -842,7 +905,7 @@
         const effLabel = formatEffortLabel(curEffort || efforts[0]);
         effortBtn.hidden = false;
         effortBtn.disabled = running;
-        if (effortBtnLabel) {
+        if (effortBtnLabel && effortBtnLabel.textContent !== effLabel) {
           effortBtnLabel.textContent = effLabel;
         }
       } else {
@@ -851,7 +914,7 @@
     }
     if (unattPill) {
       unattPill.hidden = !unatt;
-      unattPill.innerHTML = `${ico('moon', 13)}<span>Auto</span><span class="close-btn sm" aria-hidden="true">${ico('close-sm', 14)}</span>`;
+      setHTMLIfChanged(unattPill, `${ico('moon', 13)}<span>Auto</span><span class="close-btn sm" aria-hidden="true">${ico('close-sm', 14)}</span>`);
     }
 
     if (strip && pmChip) {
@@ -862,14 +925,14 @@
       const effortText = (efforts.length > 0 && curEffort && (isEffortNonDefault || isNonDefault))
         ? ` · ${formatEffortLabel(curEffort)}`
         : '';
-      pmChip.innerHTML = `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel + effortText)}</span>${ico('chevron-down', 12)}`;
+      setHTMLIfChanged(pmChip, `<i class="sdot ${dotTone}"></i><span>${esc(modeText + unattText + ' · ' + modelLabel + effortText)}</span>${ico('chevron-down', 12)}`);
     }
 
     if (!deskBtns || !phoneBtns) return;
 
     if (!running) {
-      deskBtns.innerHTML = `<button type="button" class="btn primary sm" data-action="send-msg" data-delivery="send">${ico('send', 14)}<span>Send</span></button>`;
-      phoneBtns.innerHTML = `<button type="button" class="phone-icon-btn primary" data-action="send-msg" data-delivery="send" aria-label="Send">${ico('send', 16)}</button>`;
+      setHTMLIfChanged(deskBtns, `<button type="button" class="btn primary sm" data-action="send-msg" data-delivery="send">${ico('send', 14)}<span>Send</span></button>`);
+      setHTMLIfChanged(phoneBtns, `<button type="button" class="phone-icon-btn primary" data-action="send-msg" data-delivery="send" aria-label="Send">${ico('send', 16)}</button>`);
       return;
     }
 
@@ -880,28 +943,28 @@
     const stopIcoPhone = stopping ? ico('spinner', 14, 'ico-spin') : ico('stop', 14);
     const stopAria = stopping ? `Stopping ${proj.monogram}` : `Stop ${proj.monogram}`;
     if (!hasText) {
-      deskBtns.innerHTML = `<button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`;
-      phoneBtns.innerHTML = `<button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`;
+      setHTMLIfChanged(deskBtns, `<button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`);
+      setHTMLIfChanged(phoneBtns, `<button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`);
       return;
     }
 
     if (canSteer) {
-      deskBtns.innerHTML = `
+      setHTMLIfChanged(deskBtns, `
         <div class="split-wrap">
           <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="steer">${ico('zap', 13)}<span>Steer</span></button>
           <button type="button" class="btn soft-aqua sm" id="split-more-btn" data-action="open-split-menu" aria-label="More send options" aria-haspopup="menu" aria-expanded="false">${ico('chevron-down', 13)}</button>
         </div>
-        <button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`;
-      phoneBtns.innerHTML = `
+        <button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`);
+      setHTMLIfChanged(phoneBtns, `
         <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="steer" aria-label="Steer">${ico('zap', 15)}</button>
-        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`;
+        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`);
     } else {
-      deskBtns.innerHTML = `
+      setHTMLIfChanged(deskBtns, `
         <button type="button" class="btn soft-aqua sm" data-action="send-msg" data-delivery="queue">${ico('plus', 13)}<span>Queue next</span></button>
-        <button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`;
-      phoneBtns.innerHTML = `
+        <button type="button" class="btn soft-red sm" data-action="stop-session"${stopDis}>${stopIcoDesk}<span>${esc(stopLabel)}</span></button>`);
+      setHTMLIfChanged(phoneBtns, `
         <button type="button" class="phone-icon-btn soft-aqua" data-action="send-msg" data-delivery="queue" aria-label="Queue Next">${ico('plus', 15)}</button>
-        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`;
+        <button type="button" class="phone-icon-btn soft-red" data-action="stop-session"${stopDis} aria-label="${esc(stopAria)}">${stopIcoPhone}</button>`);
     }
   }
 
@@ -968,7 +1031,9 @@
         steps: [],
         tools: [],
         text: '',
-        usage: null
+        usage: null,
+        traceVer: 1,
+        proseVer: 1
       };
     }
 
@@ -1167,6 +1232,10 @@
   function resizeTextarea() {
     const inp = el('chat-in');
     if (!inp) return;
+    if (!inp.value) {
+      inp.style.height = '';
+      return;
+    }
     inp.style.height = 'auto';
     inp.style.height = `${Math.min(inp.scrollHeight, 160)}px`;
   }
@@ -1227,12 +1296,14 @@
         if (step) {
           step.expanded = !step.expanded;
           step.userPinned = true;
+          live.traceVer = (live.traceVer || 0) + 1;
           patchLiveTurnNode();
           return;
         }
         if (live.thinking) {
           live.thinking.expanded = !live.thinking.expanded;
           live.thinking.userPinned = true;
+          live.traceVer = (live.traceVer || 0) + 1;
           patchLiveTurnNode();
           return;
         }
@@ -1254,6 +1325,8 @@
         else state.expandedTools.add(tid);
       }
       if (isLive) {
+        const live = activeLiveTurn();
+        if (live) live.traceVer = (live.traceVer || 0) + 1;
         patchLiveTurnNode();
       } else {
         renderTimeline();
@@ -1265,6 +1338,8 @@
       if (state.expandedGroups.has(gid)) state.expandedGroups.delete(gid);
       else state.expandedGroups.add(gid);
       if (target.dataset.live === '1' || gid.startsWith('live-')) {
+        const live = activeLiveTurn();
+        if (live) live.traceVer = (live.traceVer || 0) + 1;
         patchLiveTurnNode();
       } else {
         renderTimeline();

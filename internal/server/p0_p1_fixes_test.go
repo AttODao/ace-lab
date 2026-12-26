@@ -884,3 +884,86 @@ func TestPDFPreviewCSPNoSandbox(t *testing.T) {
 		t.Fatalf("png CSP = %q, want \"default-src 'none'; sandbox\"", gotCSP)
 	}
 }
+
+func TestBootstrapInitialZeroAfterSeqSkipsEventsDeltaPayloadLoad(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	ctx := context.Background()
+
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{"title": "Bootstrap Payload Guard"})
+	if st != http.StatusCreated {
+		t.Fatalf("create session status=%d body=%s", st, string(raw))
+	}
+	var sess sessionView
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		t.Fatalf("decode session: %v", err)
+	}
+
+	largeTracePayload := fmt.Sprintf(`{"v":1,"trace":{"thinking":%q}}`, strings.Repeat("r", 32*1024))
+	var firstSeq, lastSeq int64
+	for i := 1; i <= 50; i++ {
+		seq, err := env.store.InsertEvent(ctx, db.EventRecord{
+			SessionID:   sess.ID,
+			TurnSeq:     i,
+			Layer:       1,
+			Kind:        "assistant_message",
+			SummaryText: fmt.Sprintf("persisted-turn-%02d", i),
+			PayloadJSON: &largeTracePayload,
+			CreatedAt:   env.clock.Now().Unix(),
+		})
+		if err != nil {
+			t.Fatalf("InsertEvent %d: %v", i, err)
+		}
+		if i == 1 {
+			firstSeq = seq
+		}
+		lastSeq = seq
+	}
+
+	type bootstrapDeltaResp struct {
+		EventsDelta []eventView `json:"events_delta"`
+		HasMore     bool        `json:"has_more"`
+		LatestSeq   int64       `json:"latest_seq"`
+	}
+
+	for _, path := range []string{"/api/v1/bootstrap?after_seq=0", "/api/v1/bootstrap"} {
+		st, raw = env.doJSON(http.MethodGet, path, nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET %s status=%d body=%s", path, st, string(raw))
+		}
+		if len(raw) >= 16*1024 {
+			t.Fatalf("GET %s body size = %d bytes, want < 16384 bytes (must not dump 1.6 MiB events_delta on initial hydration)", path, len(raw))
+		}
+		var boot bootstrapDeltaResp
+		if err := json.Unmarshal(raw, &boot); err != nil {
+			t.Fatalf("decode %s: %v", path, err)
+		}
+		if len(boot.EventsDelta) != 0 {
+			t.Fatalf("GET %s len(events_delta) = %d, want 0", path, len(boot.EventsDelta))
+		}
+		if boot.HasMore {
+			t.Fatalf("GET %s has_more = true, want false", path)
+		}
+		if boot.LatestSeq != lastSeq {
+			t.Fatalf("GET %s latest_seq = %d, want %d", path, boot.LatestSeq, lastSeq)
+		}
+	}
+
+	// Incremental catch-up (after_seq > 0) must continue returning full delta events unchanged.
+	st, raw = env.doJSON(http.MethodGet, fmt.Sprintf("/api/v1/bootstrap?after_seq=%d", firstSeq), nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET bootstrap after_seq=%d status=%d body=%s", firstSeq, st, string(raw))
+	}
+	var incremental bootstrapDeltaResp
+	if err := json.Unmarshal(raw, &incremental); err != nil {
+		t.Fatalf("decode incremental bootstrap: %v", err)
+	}
+	if len(incremental.EventsDelta) != 49 {
+		t.Fatalf("incremental len(events_delta) = %d, want 49", len(incremental.EventsDelta))
+	}
+	if incremental.HasMore {
+		t.Fatalf("incremental has_more = true, want false")
+	}
+	if incremental.LatestSeq != lastSeq {
+		t.Fatalf("incremental latest_seq = %d, want %d", incremental.LatestSeq, lastSeq)
+	}
+}

@@ -40,6 +40,9 @@
     searchQuery: '',
     renamingSid: null,
     activeFlows: [],
+    activeFlowsSig: '',
+    flowCanvasHydrated: false,
+    flowCanvasDirty: false,
     allFlows: [],
     flowsByID: {},
     focusedRunId: null,
@@ -159,6 +162,23 @@
 
   function el(id) {
     return document.getElementById(id);
+  }
+
+  function setHTMLIfChanged(node, html) {
+    if (!node) return false;
+    const next = String(html ?? '');
+    if (node._renderedHTML === next) {
+      if ('firstChild' in node) {
+        if (next === '' ? !node.firstChild : Boolean(node.firstChild)) {
+          return false;
+        }
+      } else if (node.innerHTML === next) {
+        return false;
+      }
+    }
+    node.innerHTML = next;
+    node._renderedHTML = next;
+    return true;
   }
 
   function esc(value) {
@@ -960,6 +980,13 @@
     }
 
     if (!state.currentSessionId && state.draft) {
+      const wasSaved = Boolean(findNewDraft(state.draft.id));
+      const wasTopSaved = Boolean(wasSaved && state.newDrafts[0] && state.newDrafts[0].id === state.draft.id);
+      const prevTitle = String(state.draft.title || '');
+      const prevPreview = String(state.draft.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
+      const prevAttLen = Array.isArray(state.draft.attachments) ? state.draft.attachments.length : 0;
+      const prevHasContent = hasDraftContent(state.draft);
+
       state.draft.text = text;
       state.draft.attachments = atts;
       state.draft.mode = state.draftMode || state.draft.mode || 'act';
@@ -974,10 +1001,25 @@
           : 'General';
         deleteNewDraft(state.draft.id);
       }
-      if (typeof AceLab.renderSessionLists === 'function') {
+
+      const nowSaved = Boolean(findNewDraft(state.draft.id));
+      const nowTopSaved = Boolean(nowSaved && state.newDrafts[0] && state.newDrafts[0].id === state.draft.id);
+      const nextTitle = String(state.draft.title || '');
+      const nextPreview = String(state.draft.text || '').trim().replace(/\s+/g, ' ').slice(0, 56);
+      const nextAttLen = Array.isArray(state.draft.attachments) ? state.draft.attachments.length : 0;
+      const nextHasContent = hasDraftContent(state.draft);
+      const hasActiveSearch = Boolean(state.searchQuery && state.searchQuery.trim());
+
+      if (
+        typeof AceLab.renderSessionLists === 'function' &&
+        (hasActiveSearch || wasSaved !== nowSaved || wasTopSaved !== nowTopSaved || prevTitle !== nextTitle || prevPreview !== nextPreview || prevAttLen !== nextAttLen)
+      ) {
         AceLab.renderSessionLists();
       }
-      if (typeof AceLab.updateDraftStatusUI === 'function') {
+      if (
+        typeof AceLab.updateDraftStatusUI === 'function' &&
+        (wasSaved !== nowSaved || prevTitle !== nextTitle || prevHasContent !== nextHasContent || prevAttLen !== nextAttLen)
+      ) {
         AceLab.updateDraftStatusUI();
       }
     }
@@ -1069,6 +1111,7 @@
     registerModal,
     registerActions,
     el,
+    setHTMLIfChanged,
     esc,
     safeTone,
     normalizeSHA256,

@@ -162,7 +162,9 @@
       steps: [],
       tools: [],
       text: '',
-      usage: null
+      usage: null,
+      traceVer: 1,
+      proseVer: 1
     };
   }
 
@@ -178,17 +180,24 @@
   }
 
   function collapseUnpinnedThinkingSteps(live) {
-    if (!live) return;
-    if (live.thinking && !live.thinking.userPinned) {
+    if (!live) return false;
+    let changed = false;
+    if (live.thinking && !live.thinking.userPinned && live.thinking.expanded) {
       live.thinking.expanded = false;
+      changed = true;
     }
     if (Array.isArray(live.steps)) {
       for (const st of live.steps) {
-        if (st && st.kind === 'thinking' && !st.userPinned) {
+        if (st && st.kind === 'thinking' && !st.userPinned && st.expanded) {
           st.expanded = false;
+          changed = true;
         }
       }
     }
+    if (changed) {
+      live.traceVer = (live.traceVer || 0) + 1;
+    }
+    return changed;
   }
 
   function upsertLiveTool(live, rawTool) {
@@ -219,6 +228,7 @@
   function ingestStreamDelta(frame) {
     if (!frame || !frame.session_id) return false;
     const sid = frame.session_id;
+    if (state.draft || sid !== state.currentSessionId) return false;
     let delta = {};
     if (typeof frame.payload === 'string' && frame.payload.trim() !== '') {
       try {
@@ -277,6 +287,8 @@
       live.tools = [];
       live.text = '';
       live.usage = null;
+      live.traceVer = (live.traceVer || 0) + 1;
+      live.proseVer = (live.proseVer || 0) + 1;
     } else if (kind === 'thought_delta' || kind === 'thinking_delta' || kind === 'reasoning_delta') {
       const chunk = String(delta.text ?? delta.delta ?? delta.reasoning ?? '');
       if (!live.thinking.startedAtMs) live.thinking.startedAtMs = Date.now();
@@ -325,6 +337,7 @@
       if (!step.userPinned) {
         step.expanded = true;
       }
+      live.traceVer = (live.traceVer || 0) + 1;
     } else if (kind === 'text_delta' || kind === 'message_delta' || kind === 'delta') {
       const chunk = String(delta.text ?? delta.delta ?? frame.summary ?? '');
       collapseUnpinnedThinkingSteps(live);
@@ -332,9 +345,11 @@
         if (live.thinking.startedAtMs && !live.thinking.durationSec) {
           live.thinking.durationSec = (Date.now() - live.thinking.startedAtMs) / 1000;
         }
+        live.traceVer = (live.traceVer || 0) + 1;
       }
       live.phase = 'streaming';
       live.text += chunk;
+      live.proseVer = (live.proseVer || 0) + 1;
     } else if (kind === 'tool_upsert' || kind === 'tool_call' || kind === 'tool_call_update') {
       collapseUnpinnedThinkingSteps(live);
       if (live.phase !== 'streaming') live.phase = 'tool';
@@ -343,6 +358,7 @@
       if (norm && !live.steps.some((st) => st && st.kind === 'tool' && st.id === norm.id)) {
         live.steps.push({ kind: 'tool', id: norm.id });
       }
+      live.traceVer = (live.traceVer || 0) + 1;
     } else if (kind === 'usage' || kind === 'usage_update') {
       live.usage = delta.usage || delta;
       const pct = Number(
@@ -457,7 +473,9 @@
       steps,
       tools,
       text,
-      usage: snap.usage || null
+      usage: snap.usage || null,
+      traceVer: 1,
+      proseVer: 1
     };
   }
 
@@ -495,6 +513,17 @@
     if (raw.seq <= state.wsSnapshotFloorSeq || state.seenSeqs.has(raw.seq)) return false;
     state.seenSeqs.add(raw.seq);
     state.lastSeq = Math.max(state.lastSeq, raw.seq);
+    if (state.seenSeqs.size > 4096) {
+      const nextFloor = state.lastSeq - 2048;
+      if (nextFloor > state.wsSnapshotFloorSeq) {
+        state.wsSnapshotFloorSeq = nextFloor;
+      }
+      for (const seen of state.seenSeqs) {
+        if (seen <= state.wsSnapshotFloorSeq) {
+          state.seenSeqs.delete(seen);
+        }
+      }
+    }
     const sessionID = raw.session_id || '';
     const kind = raw.kind || '';
     const summary = raw.summary !== undefined ? raw.summary : (raw.summary_text || '');
@@ -551,24 +580,41 @@
         }
       }
       if (triggerSideEffects && (kind === 'handoff_card' || kind === 'visual_evidence' || kind === 'probe_result' || kind === 'state_delta' || kind === 'error')) {
-        AceLab.selectSession(state.currentSessionId).catch(() => {});
+        if (typeof AceLab.syncCurrentSessionState === 'function') {
+          AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
+        } else {
+          AceLab.selectSession(state.currentSessionId).catch(() => {});
+        }
       }
     }
     if (triggerSideEffects && (kind === 'flow_progress' || kind === 'flow_node_done')) {
       refreshFlowList().catch(() => {});
-      if (kind === 'flow_progress' && payload) {
-        loadFlow(payload).catch(() => {});
-      }
       if (state.currentSessionId && sessionID === state.currentSessionId) {
-        AceLab.selectSession(state.currentSessionId).catch(() => {});
+        if (typeof AceLab.syncCurrentSessionState === 'function') {
+          AceLab.syncCurrentSessionState(state.currentSessionId, kind).catch(() => {});
+        } else {
+          AceLab.selectSession(state.currentSessionId).catch(() => {});
+        }
       }
     }
     return true;
   }
 
-  async function loadBootstrap(preserveSelection) {
+  let bootstrapInFlight = null;
+  let bootstrapPending = false;
+  let bootstrapPendingPreserve = true;
+
+  function computeActiveFlowsSig(flows) {
+    if (!Array.isArray(flows) || flows.length === 0) return '';
+    return flows
+      .map((f) => (f ? `${f.id || ''}:${f.status || ''}:${f.current_wave || 0}:${f.total_waves || 0}:${f.finished_at || 0}` : ''))
+      .join('|');
+  }
+
+  async function runLoadBootstrapOnce(preserveSelection) {
     const isInitial = !state.hydrated;
     const afterSeq = isInitial ? 0 : state.lastSeq;
+    const prevFlowsSig = state.activeFlowsSig || '';
     const data = await apiFetch(`/api/v1/bootstrap?after_seq=${encodeURIComponent(String(afterSeq))}`);
     state.projects = Array.isArray(data.projects) ? data.projects : [];
     state.generalBucket = data.general_bucket || state.generalBucket;
@@ -577,6 +623,8 @@
     state.offloadLeases = Array.isArray(data.offload_leases) ? data.offload_leases : [];
     state.sessionsBuckets = data.sessions || { needs_attention: [], active_now: [], recent: [] };
     state.activeFlows = Array.isArray(data.active_flows) ? data.active_flows : [];
+    const nextFlowsSig = computeActiveFlowsSig(state.activeFlows);
+    state.activeFlowsSig = nextFlowsSig;
     if (Array.isArray(data.available_models)) {
       state.availableModels = data.available_models;
       if (!state.defaultRoleModel && state.availableModels.length > 0 && typeof AceLab.availableModelChoices === 'function') {
@@ -592,6 +640,10 @@
       }
     }
 
+    let needSessionSync = false;
+    let needSessionSyncKind = '';
+    let needFlowListRefresh = false;
+
     if (isInitial) {
       const latest = typeof data.latest_seq === 'number' ? data.latest_seq : 0;
       state.wsSnapshotFloorSeq = latest;
@@ -600,7 +652,25 @@
       state.hydrated = true;
     } else if (Array.isArray(data.events_delta)) {
       for (const ev of data.events_delta) {
-        ingestEvent(ev, true);
+        if (ingestEvent(ev, false)) {
+          const evKind = ev.kind || '';
+          const evSid = ev.session_id || '';
+          if (
+            state.currentSessionId &&
+            evSid === state.currentSessionId &&
+            (evKind === 'handoff_card' || evKind === 'visual_evidence' || evKind === 'probe_result' || evKind === 'state_delta' || evKind === 'error' || evKind === 'flow_progress' || evKind === 'flow_node_done')
+          ) {
+            needSessionSync = true;
+            if (evKind === 'visual_evidence' || evKind === 'state_delta') {
+              needSessionSyncKind = evKind;
+            } else if (!needSessionSyncKind) {
+              needSessionSyncKind = evKind;
+            }
+          }
+          if (evKind === 'flow_progress' || evKind === 'flow_node_done') {
+            needFlowListRefresh = true;
+          }
+        }
       }
     }
 
@@ -622,6 +692,9 @@
     } else if (existingSelected && !state.draft) {
       state.currentSession = existingSelected;
       AceLab.renderChatView();
+      if (needSessionSync && typeof AceLab.syncCurrentSessionState === 'function') {
+        AceLab.syncCurrentSessionState(state.currentSessionId, needSessionSyncKind).catch(() => {});
+      }
     }
 
     if (state.searchQuery.trim() !== '' || state.includeArchive) {
@@ -632,8 +705,49 @@
       }
     }
 
-    if (state.activeFlows.length > 0 || state.view === 'flow') {
+    const missingSessionFlow = Boolean(
+      state.currentSession &&
+      state.currentSession.active_flow_run_id &&
+      !state.flowsByID[state.currentSession.active_flow_run_id]
+    );
+    if (
+      state.view === 'flow' ||
+      ((isInitial || !state.flowCanvasHydrated) && state.activeFlows.length > 0) ||
+      (!isInitial && (nextFlowsSig !== prevFlowsSig || needFlowListRefresh)) ||
+      missingSessionFlow
+    ) {
       await refreshFlowList();
+    }
+  }
+
+  async function loadBootstrap(preserveSelection) {
+    if (bootstrapInFlight) {
+      if (!bootstrapPending) {
+        bootstrapPending = true;
+        bootstrapPendingPreserve = Boolean(preserveSelection);
+      } else {
+        bootstrapPendingPreserve = bootstrapPendingPreserve && Boolean(preserveSelection);
+      }
+      return bootstrapInFlight;
+    }
+
+    bootstrapInFlight = (async () => {
+      let nextPreserve = Boolean(preserveSelection);
+      while (true) {
+        await runLoadBootstrapOnce(nextPreserve);
+        if (!bootstrapPending) break;
+        nextPreserve = bootstrapPendingPreserve;
+        bootstrapPending = false;
+        bootstrapPendingPreserve = true;
+      }
+    })();
+
+    try {
+      return await bootstrapInFlight;
+    } finally {
+      bootstrapInFlight = null;
+      bootstrapPending = false;
+      bootstrapPendingPreserve = true;
     }
   }
 
@@ -724,7 +838,11 @@
     if (!runID) {
       state.currentFlow = null;
       state.currentFlowId = null;
-      AceLab.renderFlowView();
+      if (state.view === 'flow' || !state.flowCanvasHydrated) {
+        AceLab.renderFlowView();
+      } else {
+        state.flowCanvasDirty = true;
+      }
       AceLab.renderInlineFlowCard();
       AceLab.renderTopStatus();
       return;
@@ -737,12 +855,19 @@
       state.currentFlowId = data.id;
       state.currentFlow = data;
     }
-    AceLab.renderFlowView();
+    if (state.view === 'flow' || !state.flowCanvasHydrated) {
+      AceLab.renderFlowView();
+    } else {
+      state.flowCanvasDirty = true;
+    }
     AceLab.renderInlineFlowCard();
     AceLab.renderTopStatus();
   }
 
-  async function refreshFlowList() {
+  let flowListInFlight = null;
+  let flowListPending = false;
+
+  async function runRefreshFlowListOnce() {
     const data = await apiFetch('/api/v1/flows?include_graph=true');
     const rawFlows = data && Array.isArray(data.flows) ? data.flows : [];
     const hydratedByID = new Map();
@@ -787,9 +912,33 @@
       state.currentFlow = null;
     }
 
-    AceLab.renderFlowView();
+    if (state.view === 'flow' || !state.flowCanvasHydrated) {
+      AceLab.renderFlowView();
+    } else {
+      state.flowCanvasDirty = true;
+    }
     AceLab.renderInlineFlowCard();
     AceLab.renderTopStatus();
+  }
+
+  async function refreshFlowList() {
+    if (flowListInFlight) {
+      flowListPending = true;
+      return flowListInFlight;
+    }
+    flowListInFlight = (async () => {
+      while (true) {
+        flowListPending = false;
+        await runRefreshFlowListOnce();
+        if (!flowListPending) break;
+      }
+    })();
+    try {
+      return await flowListInFlight;
+    } finally {
+      flowListInFlight = null;
+      flowListPending = false;
+    }
   }
 
   function scheduleWSReconnect(delayMs) {
@@ -872,9 +1021,17 @@
       }
     });
     ws.addEventListener('message', (evt) => {
+      const rawData = evt && evt.data;
+      if (
+        typeof rawData === 'string' &&
+        rawData.includes('"type":"stream_delta"') &&
+        (state.draft || !state.currentSessionId || !rawData.includes(state.currentSessionId))
+      ) {
+        return;
+      }
       let frame;
       try {
-        frame = JSON.parse(evt.data);
+        frame = JSON.parse(rawData);
       } catch (err) {
         return;
       }

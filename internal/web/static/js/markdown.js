@@ -98,6 +98,165 @@
     return out;
   }
 
+  const MAX_STREAM_MD_CACHE = 8;
+  const streamMarkdownCache = new Map();
+
+  function setStreamMarkdownCache(key, entry) {
+    if (streamMarkdownCache.has(key)) {
+      streamMarkdownCache.delete(key);
+    } else if (streamMarkdownCache.size >= MAX_STREAM_MD_CACHE) {
+      const oldestKey = streamMarkdownCache.keys().next().value;
+      if (oldestKey !== undefined) {
+        streamMarkdownCache.delete(oldestKey);
+      }
+    }
+    streamMarkdownCache.set(key, entry);
+  }
+
+  // Single-pass O(L) Markdown link scanner over HTML-escaped inline text.
+  // Supports single-level nested brackets in labels (e.g. [[GN] General](...)),
+  // single-level balanced parentheses in URLs (e.g. Foo_(bar)), and optional
+  // escaped quoted titles (&quot;...&quot; or &#39;...&#39;), with zero backtracking.
+  function replaceMarkdownLinks(str, renderLink) {
+    const len = str.length;
+    if (len < 5) return str;
+    const lastCloseBracket = str.lastIndexOf(']');
+    const lastCloseParen = str.lastIndexOf(')');
+    if (lastCloseBracket < 1 || lastCloseParen < lastCloseBracket + 2) return str;
+
+    let out = '';
+    let lastEmit = 0;
+    let outerOpen = -1;
+    let innerOpen = -1;
+    let noQuot = false;
+    let noApos = false;
+    let nextNl = -2;
+    let i = 0;
+
+    while (i < len) {
+      if (i > lastCloseParen) break;
+      const ch = str.charCodeAt(i);
+      if (ch === 10 /* \n */) {
+        outerOpen = -1;
+        innerOpen = -1;
+        i++;
+        continue;
+      }
+      if (ch === 91 /* [ */) {
+        if (outerOpen === -1) {
+          outerOpen = i;
+        } else if (innerOpen === -1) {
+          innerOpen = i;
+        } else {
+          outerOpen = innerOpen;
+          innerOpen = i;
+        }
+        i++;
+        continue;
+      }
+      if (ch === 93 /* ] */) {
+        if (i + 1 < len && str.charCodeAt(i + 1) === 40 /* ( */ && i <= lastCloseBracket) {
+          const labelOpen = innerOpen !== -1 ? innerOpen : outerOpen;
+          if (labelOpen !== -1 && i > labelOpen + 1) {
+            let p = i + 2;
+            let hrefEnd = -1;
+            let closeParen = -1;
+            let parenOpen = false;
+            let validHref = true;
+            while (p < len) {
+              const c = str.charCodeAt(p);
+              if (c === 10 || c === 13) {
+                validHref = false;
+                break;
+              }
+              if (c === 32 || c === 9) {
+                if (parenOpen) {
+                  validHref = false;
+                } else if (p > i + 2) {
+                  hrefEnd = p;
+                } else {
+                  validHref = false;
+                }
+                break;
+              }
+              if (c === 40 /* ( */) {
+                if (parenOpen) {
+                  validHref = false;
+                  break;
+                }
+                parenOpen = true;
+                p++;
+                continue;
+              }
+              if (c === 41 /* ) */) {
+                if (parenOpen) {
+                  parenOpen = false;
+                  p++;
+                  continue;
+                }
+                if (p > i + 2) {
+                  hrefEnd = p;
+                  closeParen = p;
+                } else {
+                  validHref = false;
+                }
+                break;
+              }
+              p++;
+            }
+
+            if (validHref && hrefEnd > i + 2 && closeParen === -1) {
+              while (p < len && (str.charCodeAt(p) === 32 || str.charCodeAt(p) === 9)) p++;
+              let quoteTok = '';
+              if (!noQuot && str.startsWith('&quot;', p)) quoteTok = '&quot;';
+              else if (!noApos && str.startsWith('&#39;', p)) quoteTok = '&#39;';
+              if (quoteTok) {
+                const qStart = p + quoteTok.length;
+                const qClose = str.indexOf(quoteTok, qStart);
+                if (qClose === -1) {
+                  if (quoteTok === '&quot;') noQuot = true;
+                  else noApos = true;
+                } else {
+                  if (nextNl !== -1 && nextNl < qStart) {
+                    nextNl = str.indexOf('\n', qStart);
+                  }
+                  if (nextNl === -1 || nextNl > qClose) {
+                    const afterTitle = qClose + quoteTok.length;
+                    if (afterTitle < len && str.charCodeAt(afterTitle) === 41 /* ) */) {
+                      closeParen = afterTitle;
+                    }
+                  }
+                }
+              }
+            }
+
+            if (validHref && hrefEnd > i + 2 && closeParen !== -1) {
+              const label = str.slice(labelOpen + 1, i);
+              const rawHref = str.slice(i + 2, hrefEnd);
+              out += str.slice(lastEmit, labelOpen) + renderLink(label, rawHref);
+              lastEmit = closeParen + 1;
+              outerOpen = -1;
+              innerOpen = -1;
+              i = closeParen + 1;
+              continue;
+            }
+          }
+        }
+        if (innerOpen !== -1) {
+          innerOpen = -1;
+        } else {
+          outerOpen = -1;
+        }
+        i++;
+        continue;
+      }
+      i++;
+    }
+
+    if (lastEmit === 0) return str;
+    return out + str.slice(lastEmit);
+  }
+
   function renderInlineMarkdown(raw, opts) {
     const baseDir = opts && opts.baseDir ? opts.baseDir : '';
     const codeTokens = [];
@@ -110,8 +269,8 @@
 
     s = esc(s);
 
-    // Markdown links: [label](target) supporting balanced single-level parens in URLs.
-    s = s.replace(/\[([^\]]+)\]\(((?:[^\s()]+|\([^\s()]*\))+)\)/g, (_, label, rawHref) => {
+    // Markdown links: [label](target) scanned in strict linear O(L) time.
+    s = replaceMarkdownLinks(s, (label, rawHref) => {
       const unescapedHref = rawHref.replace(/&amp;/g, '&');
       const renderedLabel = applyInlineEmphasis(label);
       const fileRef = parseFileLinkTarget(unescapedHref, baseDir);
@@ -156,14 +315,57 @@
 
   function renderMarkdown(src, options) {
     const opts = options || {};
-    const lines = String(src || '').replace(/\r\n/g, '\n').split('\n');
-    const out = [];
+    const isStreaming = Boolean(opts.isStreaming);
+    const baseDir = opts.baseDir ? String(opts.baseDir) : '';
+    const norm = String(src || '').replace(/\r\n/g, '\n');
+
+    let basePrefixSrc = '';
+    let out = [];
+    let lines;
+    const streamKey = isStreaming ? String(opts.streamKey || '__default__') : '';
+
+    if (isStreaming) {
+      const cached = streamMarkdownCache.get(streamKey);
+      if (
+        cached &&
+        cached.baseDir === baseDir &&
+        cached.prefixSrc.length > 0 &&
+        norm.startsWith(cached.prefixSrc) &&
+        norm.slice(cached.prefixSrc.length).trim() !== ''
+      ) {
+        basePrefixSrc = cached.prefixSrc;
+        out = cached.prefixOut.slice();
+        lines = norm.slice(cached.prefixSrc.length).split('\n');
+        setStreamMarkdownCache(streamKey, cached);
+      } else {
+        lines = norm.split('\n');
+      }
+    } else {
+      lines = norm.split('\n');
+    }
+
+    let lastNonBlankIdx = -1;
+    if (isStreaming) {
+      for (let k = lines.length - 1; k >= 0; k--) {
+        if (lines[k].trim() !== '') {
+          lastNonBlankIdx = k;
+          break;
+        }
+      }
+    }
+
     let i = 0;
     let lastWasOpenFence = false;
+    let safeLineIdx = 0;
+    let safeOutLen = out.length;
 
     while (i < lines.length) {
       const line = lines[i];
       if (!line.trim()) {
+        if (isStreaming && i > 0 && i < lastNonBlankIdx) {
+          safeLineIdx = i + 1;
+          safeOutLen = out.length;
+        }
         i++;
         continue;
       }
@@ -294,7 +496,15 @@
       }
     }
 
-    if (opts.isStreaming) {
+    if (isStreaming && safeLineIdx > 0) {
+      setStreamMarkdownCache(streamKey, {
+        baseDir,
+        prefixSrc: basePrefixSrc + lines.slice(0, safeLineIdx).join('\n') + '\n',
+        prefixOut: out.slice(0, safeOutLen)
+      });
+    }
+
+    if (isStreaming) {
       if (out.length === 0) {
         out.push('<p><span class="stream-cursor"></span></p>');
       } else if (!lastWasOpenFence) {
@@ -330,6 +540,7 @@
   Object.assign(AceLab, {
     parseFileLinkTarget,
     sanitizeExternalHref,
+    replaceMarkdownLinks,
     renderCodeLines,
     renderInlineMarkdown,
     renderMarkdown

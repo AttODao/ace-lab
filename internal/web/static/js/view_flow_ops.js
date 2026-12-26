@@ -1234,6 +1234,8 @@
   }
 
   function renderFlowView(opts) {
+    state.flowCanvasHydrated = true;
+    state.flowCanvasDirty = false;
     const runLabel = el('flow-run-label');
     const meta = el('flow-run-meta');
     const canvas = el('dag-canvas');

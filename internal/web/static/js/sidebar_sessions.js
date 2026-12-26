@@ -3,7 +3,7 @@
 (() => {
   const AceLab = (window.AceLab = window.AceLab || {});
   const {
-    state, el, esc, safeTone, monogramHTML, showToast, apiFetch,
+    state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch,
     touchMRU, orderedProjects, projectByID, findSessionByID, activeSessionObj,
     lowestQuota, isPhoneViewport, isFlowCreatedSession, isSessionVisibleInList,
     flowCreatedSessionCount, setHideFlowSessions
@@ -67,12 +67,12 @@
   function renderProjectFilterOptions() {
     const lbl = el('project-filter-label');
     if (lbl) {
-      lbl.innerHTML = projectFilterLabelHTML();
+      setHTMLIfChanged(lbl, projectFilterLabelHTML());
     }
     const flowBtn = el('toggle-flow-sessions-btn');
     if (flowBtn) {
       const label = flowToggleLabel();
-      flowBtn.innerHTML = `${ico('flow', 13)}<span>${esc(label)}</span>`;
+      setHTMLIfChanged(flowBtn, `${ico('flow', 13)}<span>${esc(label)}</span>`);
       flowBtn.classList.toggle('is-hiding', Boolean(state.hideFlowSessions));
       if (typeof flowBtn.setAttribute === 'function') {
         flowBtn.setAttribute('aria-pressed', state.hideFlowSessions ? 'true' : 'false');
@@ -188,14 +188,21 @@
     renderProjectFilterOptions();
     const sectionsHTML = renderSidebarSectionsHTML();
     const desk = el('sidebar-sections');
-    if (desk) desk.innerHTML = sectionsHTML;
+    if (desk) {
+      if (state.renamingSid) {
+        desk.innerHTML = sectionsHTML;
+        desk._renderedHTML = sectionsHTML;
+      } else {
+        setHTMLIfChanged(desk, sectionsHTML);
+      }
+    }
 
     const phoneHost = el('phone-sessions-host');
     if (phoneHost) {
       const clearBtn = state.searchQuery.trim()
         ? `<button type="button" class="close-btn sm" data-action="clear-search" aria-label="Clear search">${ico('close-sm', 14)}</button>`
         : '';
-      phoneHost.innerHTML = `
+      const phoneHTML = `
         <div class="sb-top-row phone-sb-top">
           <div class="search-field">
             ${ico('search', 14)}
@@ -212,6 +219,7 @@
           <button type="button" class="btn ghost sm flow-sess-toggle${state.hideFlowSessions ? ' is-hiding' : ''}" data-action="toggle-flow-sessions" aria-pressed="${state.hideFlowSessions ? 'true' : 'false'}" aria-label="Toggle flow worker sessions" title="Show or hide flow-created worker sessions">${ico('flow', 13)}<span>${esc(flowToggleLabel())}</span></button>
         </div>
         <div class="sb-sections">${sectionsHTML}</div>`;
+      setHTMLIfChanged(phoneHost, phoneHTML);
     }
 
     const attnCount = (state.sessionsBuckets.needs_attention || []).filter(isSessionVisibleInList).length;
@@ -331,6 +339,7 @@
     state.draftUnattended = false;
     state.currentSessionId = null;
     state.currentSession = null;
+    state.liveTurns = {};
     state.events = [];
     state.eventsHasMore = false;
     state.eventsOldestSeq = 0;
@@ -381,6 +390,7 @@
     state.draftUnattended = Boolean(state.draft.unattended_mode);
     state.currentSessionId = null;
     state.currentSession = null;
+    state.liveTurns = {};
     state.events = [];
     state.eventsHasMore = false;
     state.eventsOldestSeq = 0;
@@ -443,6 +453,9 @@
     }
     state.draft = null;
     state.currentSessionId = sid;
+    for (const k of Object.keys(state.liveTurns)) {
+      if (k !== sid) delete state.liveTurns[k];
+    }
     AceLab.restoreComposerFromActiveTarget();
     state.handoffConsumedOverride = null;
     state.handoffError = null;
@@ -520,6 +533,156 @@
 
     const scrollEl = el('chat-scroll');
     if (scrollEl) scrollEl.scrollTop = scrollEl.scrollHeight;
+  }
+
+  let syncSessionInFlight = null;
+  let syncSessionInFlightSid = '';
+  let syncSessionPending = false;
+  let syncSessionNeedEvidence = false;
+  let syncSessionNeedFlow = false;
+
+  function recordSyncKindFlags(kind) {
+    if (kind === 'visual_evidence' || kind === 'state_delta') {
+      syncSessionNeedEvidence = true;
+    }
+    if (kind === 'state_delta' || kind === 'flow_progress' || kind === 'flow_node_done') {
+      syncSessionNeedFlow = true;
+    }
+  }
+
+  async function runSyncCurrentSessionOnce(sid, needEvidence, needFlow) {
+    if (!sid || state.draft || state.currentSessionId !== sid) return;
+    const loadSeq = state.sessionLoadSeq;
+    const latestLocalSeq = (state.events || []).reduce(
+      (mx, e) => (e && typeof e.seq === 'number' && e.seq > mx ? e.seq : mx),
+      0
+    );
+    const data = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}?after_seq=${encodeURIComponent(String(latestLocalSeq))}`);
+    if (!data || loadSeq !== state.sessionLoadSeq || state.currentSessionId !== sid || state.draft) return;
+
+    if (data.session) state.currentSession = data.session;
+    if (Array.isArray(data.checkpoints)) state.checkpoints = data.checkpoints;
+    if (Array.isArray(data.prompt_queue)) state.promptQueue = data.prompt_queue;
+    if (data.handoff_card !== undefined) state.handoffCard = data.handoff_card || null;
+
+    let addedEvents = false;
+    if (latestLocalSeq === 0 && (!state.events || state.events.length === 0)) {
+      state.events = Array.isArray(data.events) ? data.events.slice() : [];
+      state.eventsHasMore = Boolean(data.has_more);
+      state.eventsOldestSeq = typeof data.oldest_seq === 'number'
+        ? data.oldest_seq
+        : (state.events.length > 0 ? state.events[0].seq : 0);
+      for (const ev of state.events) {
+        if (!ev) continue;
+        addedEvents = true;
+        if (typeof ev.seq === 'number') {
+          state.seenSeqs.add(ev.seq);
+          state.lastSeq = Math.max(state.lastSeq, ev.seq);
+        }
+        if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
+          AceLab.reconcileOptimisticUserEvent(sid, ev.summary_text, ev.payload_json);
+        }
+      }
+    } else if (Array.isArray(data.events) && data.events.length > 0) {
+      const existingSeqs = new Set((state.events || []).map((e) => e.seq));
+      for (const ev of data.events) {
+        if (!ev || existingSeqs.has(ev.seq)) continue;
+        existingSeqs.add(ev.seq);
+        state.events.push(ev);
+        addedEvents = true;
+        if (typeof ev.seq === 'number') {
+          state.seenSeqs.add(ev.seq);
+          state.lastSeq = Math.max(state.lastSeq, ev.seq);
+        }
+        if (ev.kind === 'user_message' || ev.kind === 'user_steer') {
+          AceLab.reconcileOptimisticUserEvent(sid, ev.summary_text, ev.payload_json);
+        }
+      }
+      if (addedEvents) {
+        state.events.sort((a, b) => a.seq - b.seq);
+      }
+    }
+
+    if (typeof AceLab.hydrateActiveTurn === 'function') {
+      AceLab.hydrateActiveTurn(sid, data.active_turn || null);
+    }
+
+    renderSidebar();
+    AceLab.renderChatView();
+
+    if (
+      state.currentSession &&
+      state.currentSession.active_flow_run_id &&
+      (needFlow || !state.flowsByID[state.currentSession.active_flow_run_id])
+    ) {
+      const fid = state.currentSession.active_flow_run_id;
+      apiFetch(`/api/v1/flows/${encodeURIComponent(fid)}`).then((fdata) => {
+        if (fdata && fdata.id) state.flowsByID[fdata.id] = fdata;
+        if (loadSeq === state.sessionLoadSeq && state.currentSessionId === sid && !state.draft) {
+          AceLab.renderInlineFlowCard();
+          renderTopStatus();
+        }
+      }).catch(() => {});
+    }
+
+    if (needEvidence) {
+      try {
+        const ev = await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/evidence`);
+        if (loadSeq === state.sessionLoadSeq && state.currentSessionId === sid && !state.draft) {
+          state.evidence = ev;
+          AceLab.renderEvidenceCard();
+        }
+      } catch (err) {
+        if (err.status !== 404 && loadSeq === state.sessionLoadSeq && state.currentSessionId === sid) {
+          showToast(err.message, true);
+        }
+      }
+    }
+
+    if (addedEvents && state.pinnedToBottom) {
+      const nextScrollEl = el('chat-scroll');
+      if (nextScrollEl) nextScrollEl.scrollTop = nextScrollEl.scrollHeight;
+    }
+  }
+
+  async function syncCurrentSessionState(sid, kind) {
+    if (!sid || state.draft || state.currentSessionId !== sid) return;
+    if (syncSessionInFlight && syncSessionInFlightSid === sid) {
+      recordSyncKindFlags(kind);
+      syncSessionPending = true;
+      return syncSessionInFlight;
+    }
+
+    syncSessionInFlightSid = sid;
+    syncSessionPending = false;
+    syncSessionNeedEvidence = false;
+    syncSessionNeedFlow = false;
+    recordSyncKindFlags(kind);
+
+    const runPromise = (async () => {
+      while (true) {
+        const needEv = syncSessionNeedEvidence;
+        const needFl = syncSessionNeedFlow;
+        syncSessionPending = false;
+        syncSessionNeedEvidence = false;
+        syncSessionNeedFlow = false;
+        await runSyncCurrentSessionOnce(sid, needEv, needFl);
+        if (!syncSessionPending || state.currentSessionId !== sid || state.draft) break;
+      }
+    })();
+
+    syncSessionInFlight = runPromise;
+    try {
+      return await runPromise;
+    } finally {
+      if (syncSessionInFlight === runPromise) {
+        syncSessionInFlight = null;
+        syncSessionInFlightSid = '';
+        syncSessionPending = false;
+        syncSessionNeedEvidence = false;
+        syncSessionNeedFlow = false;
+      }
+    }
   }
 
   async function loadOlderSessionEvents() {
@@ -837,6 +1000,7 @@
     discardNewDraft,
     saveCurrentDraftExplicitly,
     selectSession,
+    syncCurrentSessionState,
     loadOlderSessionEvents,
     commitInlineRename,
     runSessionSearch,
