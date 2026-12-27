@@ -637,7 +637,8 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 }
 
-// SyncProjects upserts configured projects from config.toml into the SQLite projects table.
+// SyncProjects inserts configured projects from config.toml into the SQLite projects table
+// without overwriting existing runtime edits.
 func (s *Server) SyncProjects(ctx context.Context) error {
 	deleted, err := s.store.LoadDeletedProjectIDs(ctx)
 	if err != nil {
@@ -663,14 +664,7 @@ func (s *Server) SyncProjects(ctx context.Context) error {
 		if _, err := s.store.Writer().ExecContext(ctx, `
 			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, created_at)
 			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-			ON CONFLICT(id) DO UPDATE SET
-				monogram = excluded.monogram,
-				category_glyph = excluded.category_glyph,
-				display_name = excluded.display_name,
-				root_path = excluded.root_path,
-				capability_tags = excluded.capability_tags,
-				accent_token = excluded.accent_token,
-				pinned_rank = excluded.pinned_rank;`,
+			ON CONFLICT(id) DO NOTHING;`,
 			p.ID, p.Monogram, p.CategoryGlyph, p.DisplayName, p.RootPath, string(tagsJSON), p.AccentToken, pinned, nowUnix,
 		); err != nil {
 			return fmt.Errorf("server: sync project %s: %w", p.ID, err)

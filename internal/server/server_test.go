@@ -9424,5 +9424,449 @@ func TestHTTPWave2aKnowledgeAPI(t *testing.T) {
 		if _, statErr := os.Stat(escapeTarget); !os.IsNotExist(statErr) {
 			t.Fatalf("traversal created unexpected file %s (statErr=%v)", escapeTarget, statErr)
 		}
+func TestProjectSecurityLifecycleAndRestartPreservation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir, cfgDir, dataDir, runDir := isolateXDG(t, tmp, false)
+
+	resolveRepo := func(dir string) string {
+		t.Helper()
+		initGitRepo(t, dir)
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("eval symlinks %s: %v", dir, err)
+		}
+		return filepath.Clean(resolved)
+	}
+
+	repoAlpha := resolveRepo(filepath.Join(tmp, "repos", "alpha"))
+	if err := os.WriteFile(filepath.Join(repoAlpha, "alpha-only.txt"), []byte("alpha-data\n"), 0o644); err != nil {
+		t.Fatalf("write alpha-only.txt: %v", err)
+	}
+	repoBeta := resolveRepo(filepath.Join(tmp, "repos", "beta"))
+	repoGamma := resolveRepo(filepath.Join(tmp, "repos", "gamma"))
+
+	wsDir := filepath.Join(dataDir, "workspace")
+	wsSubRepo := resolveRepo(filepath.Join(wsDir, "ws-sub"))
+
+	authDir := filepath.Join(tmp, "auth-secrets")
+	if err := os.MkdirAll(authDir, 0o700); err != nil {
+		t.Fatalf("mkdir authDir: %v", err)
+	}
+	authFile := filepath.Join(authDir, "daemon.token")
+	if err := os.WriteFile(authFile, []byte("super-secret-token\n"), 0o600); err != nil {
+		t.Fatalf("write authFile: %v", err)
+	}
+
+	customSrv := filepath.Join(tmp, "srv")
+	if err := os.MkdirAll(filepath.Join(customSrv, "public"), 0o700); err != nil {
+		t.Fatalf("mkdir customSrv: %v", err)
+	}
+	homeConfigDir := filepath.Join(homeDir, ".config")
+	if err := os.MkdirAll(homeConfigDir, 0o700); err != nil {
+		t.Fatalf("mkdir home .config: %v", err)
+	}
+	if got := staticLiteralDirPrefix("/srv/secrets/**"); got != "/srv/secrets" {
+		t.Fatalf("staticLiteralDirPrefix(/srv/secrets/**) = %q, want /srv/secrets", got)
+	}
+
+	clock := config.NewFakeClock(time.Unix(1750000100, 0).UTC())
+	prof := config.ModelBehaviorProfile{ProfileID: "default-prof"}
+	prof.EditStrategy.Mode = "fuzzy_4stage"
+	prof.EditStrategy.MaxSingleEditLines = 100
+	prof.EditStrategy.BlockShellFileMutation = true
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = 80
+	prof.ContextPolicy.PruneAfterTurns = 2
+	prof.ContextPolicy.HandoffThresholdPct = 75
+	prof.ContextPolicy.MaxActiveSkills = 3
+	prof.WorkflowPolicy.RequirePlanAboveFiles = 3
+	prof.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
+	prof.WorkflowPolicy.ReviewStrictness = "standard"
+
+	denyGlobs := append([]string(nil), config.DefaultDenyGlobs...)
+	denyGlobs = append(denyGlobs, filepath.Join(customSrv, "secrets", "**"))
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			ListenAddr:      "127.0.0.1:0",
+			DataDir:         dataDir,
+			KnowledgeDir:    filepath.Join(dataDir, "knowledge"),
+			VendorSkillsDir: filepath.Join(dataDir, "knowledge", "vendor-skills"),
+			RuntimeDir:      runDir,
+			MaxWarmWorkers:  3,
+			IdleTTLSec:      600,
+			GraceSeconds:    5,
+			AuthTokenFile:   authFile,
+			Approvals:       config.ApprovalsConfig{DenyGlobs: denyGlobs},
+			Execution: config.ExecutionConfig{
+				LightConcurrency:   4,
+				HeavyConcurrency:   1,
+				QueueWaitTimeoutS:  60,
+				SyncExecTimeoutS:   180,
+				ActivityTimeoutS:   180,
+				OffloadCommand:     "offload run",
+				OffloadLeaseTTLSec: 120,
+				OffloadWoLGraceSec: 600,
+			},
+			Quota: config.QuotaConfig{
+				Mode:               "unlimited",
+				MinRemainingRatio:  0.05,
+				WarnRemainingRatio: 0.30,
+				CircuitBreaker429S: 120,
+				ProbeTimeoutS:      10,
+				ProbeCacheTTLS:     30,
+			},
+			Ship: config.ShipConfig{
+				Policy:                  "local_commit",
+				CheckpointMaxTurns:      20,
+				CheckpointRetentionDays: 7,
+			},
+			Projects: []config.ProjectConfig{
+				{ID: "alpha", Monogram: "AL", CategoryGlyph: "app", DisplayName: "Alpha", RootPath: repoAlpha, AccentToken: "aqua"},
+				{ID: "beta", Monogram: "BT", CategoryGlyph: "app", DisplayName: "Beta", RootPath: repoBeta, AccentToken: "blue"},
+				{ID: "gamma", Monogram: "GM", CategoryGlyph: "app", DisplayName: "Gamma", RootPath: repoGamma, AccentToken: "green"},
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-a": {Command: "true", UnlimitedQuota: true},
+			},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
+				config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
+				config.RoleReviewer:    {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof", Vision: true},
+				config.RoleFast:        {Engine: "eng-a", Model: "model-fast", BehaviorProfile: "default-prof"},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{"default-prof": prof},
+	}
+
+	bs, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("new blobs store: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), bs, db.WithClock(clock))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	bus := notify.NewEventBus(DefaultStreamBufferSize)
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
+	srv, err := New(Options{
+		Bundle:      bundle,
+		ConfigDir:   cfgDir,
+		Store:       store,
+		Blobs:       bs,
+		Policy:      broker,
+		Bus:         bus,
+		Clock:       clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	if err := srv.SyncProjects(ctx); err != nil {
+		t.Fatalf("initial SyncProjects: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ts.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := srv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("server shutdown: %v", serr)
+		}
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("store close: %v", cerr)
+		}
+	})
+	env := &testEnv{
+		t: t, tmp: tmp, homeDir: homeDir, configDir: cfgDir, dataDir: dataDir, runDir: runDir,
+		store: store, blobStore: bs, bus: bus, broker: broker, clock: clock, server: srv, ts: ts,
+	}
+	busSub := bus.Subscribe(64)
+	defer busSub.Close()
+
+	// 1. POST /api/v1/projects rejects AuthTokenFile parent dir, /etc, ancestor of $HOME,
+	// ancestor of ~/.config/gcloud, <DataDir>/workspace itself, and ancestor of custom deny glob.
+	rejectPaths := []struct {
+		name, id, monogram, rootPath, wantContains string
+	}{
+		{"auth_token_parent_dir", "bad-auth-dir", "AT", authDir, "auth_token_file"},
+		{"os_etc", "bad-etc", "ET", "/etc", "sensitive system path"},
+		{"ancestor_of_home", "bad-home-anc", "HA", filepath.Dir(homeDir), "ancestor of home directory"},
+		{"ancestor_of_home_gcloud", "bad-gcloud-anc", "GC", homeConfigDir, "sensitive credential directory"},
+		{"datadir_workspace_root", "bad-ws-root", "WS", wsDir, "workspace root directory"},
+		{"ancestor_of_custom_deny_glob", "bad-srv-anc", "SR", customSrv, "denied by approvals policy"},
+	}
+	for _, tc := range rejectPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			st, body := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+				"id": tc.id, "monogram": tc.monogram, "display_name": tc.name, "root_path": tc.rootPath,
+			})
+			if st != http.StatusUnprocessableEntity {
+				t.Fatalf("POST %s status=%d want 422 body=%s", tc.rootPath, st, string(body))
+			}
+			assertAPIErrorEnvelope(t, body, "invalid_root_path")
+			if !strings.Contains(string(body), tc.wantContains) {
+				t.Fatalf("POST %s error body = %s, want substring %q", tc.rootPath, string(body), tc.wantContains)
+			}
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected POST %s = %d, want 0", tc.name, n)
+			}
+		})
+	}
+
+	// Positive control: <DataDir>/workspace/<repo> subdirectory IS allowed.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"id": "ws-sub", "monogram": "WU", "display_name": "WS Sub", "root_path": wsSubRepo,
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST <DataDir>/workspace/<repo> status=%d want 201 body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after ws-sub create = %d, want 1", n)
+	}
+
+	// 2. Defense-in-depth IDOR check in WorkspaceAdminController.SetSessionProjects.
+	ctrl := srv.NewWorkspaceAdminController()
+	if _, idorErr := ctrl.SetSessionProjects(ctx, mcp.SessionProjectsSetRequest{
+		CallerSessionID:  "sess-caller",
+		TargetSessionID:  "sess-victim",
+		HasLinked:        true,
+		LinkedProjectIDs: []string{"beta"},
+	}); idorErr == nil || idorErr.Error() != "cannot modify another session's projects" {
+		t.Fatalf("SetSessionProjects IDOR err = %v, want %q", idorErr, "cannot modify another session's projects")
+	}
+
+	// 3. SyncProjects(ctx) preserves runtime PATCH display_name and monogram across restarts.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/beta", map[string]any{
+		"display_name": "Beta Runtime Edited",
+		"monogram":     "BX",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH beta status=%d body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after PATCH beta = %d, want 1", n)
+	}
+	if err := srv.SyncProjects(ctx); err != nil {
+		t.Fatalf("SyncProjects after PATCH: %v", err)
+	}
+	var gotBetaName, gotBetaMono string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT display_name, monogram FROM projects WHERE id = 'beta';`).Scan(&gotBetaName, &gotBetaMono); err != nil {
+		t.Fatalf("query beta after SyncProjects: %v", err)
+	}
+	if gotBetaName != "Beta Runtime Edited" || gotBetaMono != "BX" {
+		t.Fatalf("beta overwritten by SyncProjects: got (%q, %q), want (%q, %q)", gotBetaName, gotBetaMono, "Beta Runtime Edited", "BX")
+	}
+
+	// 4. PUT /api/v1/projects/{id}/config preserves 0644 mode and rejects symlinked .ace via os.OpenRoot.
+	const validTOML = "[policy]\nmax_subsystems_per_wave = 2\nreproduce_before_fix = false\n\n[[gates]]\nname = \"unit\"\ncmd = \"go test ./...\"\nbackend = \"local\"\nlock_class = \"light\"\n"
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/projects/beta/config", map[string]any{"raw_toml": validTOML})
+	if st != http.StatusOK {
+		t.Fatalf("PUT beta config status=%d body=%s", st, string(raw))
+	}
+	betaCfgPath := filepath.Join(repoBeta, ".ace", "project.toml")
+	fi, err := os.Stat(betaCfgPath)
+	if err != nil {
+		t.Fatalf("stat beta project.toml: %v", err)
+	}
+	if fi.Mode().Perm() != 0o644 {
+		t.Fatalf("beta project.toml perm = %o, want 0644", fi.Mode().Perm())
+	}
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/projects/beta/config", map[string]any{"raw_toml": validTOML + "\n"})
+	if st != http.StatusOK {
+		t.Fatalf("second PUT beta config status=%d body=%s", st, string(raw))
+	}
+	fi2, err := os.Stat(betaCfgPath)
+	if err != nil {
+		t.Fatalf("stat beta project.toml after second PUT: %v", err)
+	}
+	if fi2.Mode().Perm() != 0o644 {
+		t.Fatalf("beta project.toml perm after second PUT = %o, want 0644", fi2.Mode().Perm())
+	}
+
+	outsideAce := filepath.Join(tmp, "outside-ace")
+	if err := os.MkdirAll(outsideAce, 0o755); err != nil {
+		t.Fatalf("mkdir outsideAce: %v", err)
+	}
+	if err := os.Symlink(outsideAce, filepath.Join(repoGamma, ".ace")); err != nil {
+		t.Fatalf("symlink gamma/.ace -> outsideAce: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/projects/gamma/config", map[string]any{"raw_toml": validTOML})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PUT gamma symlinked .ace status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_project_config")
+	outsideEntries, err := os.ReadDir(outsideAce)
+	if err != nil {
+		t.Fatalf("readdir outsideAce: %v", err)
+	}
+	if len(outsideEntries) != 0 {
+		t.Fatalf("symlinked .ace wrote files outside project root: %+v", outsideEntries)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/projects/gamma/config", nil)
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("GET gamma symlinked .ace status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_project_config")
+
+	// 5. DELETE /api/v1/projects/alpha rejects 409 project_busy when an active flow_run,
+	// active flow_node, or running session linking alpha exists; and PATCH root_path also checks busy.
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"alpha","title":"Alpha primary idle"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessAlpha status=%d body=%s", st, string(raw))
+	}
+	var sessAlpha sessionView
+	if err := json.Unmarshal(raw, &sessAlpha); err != nil {
+		t.Fatalf("decode sessAlpha: %v", err)
+	}
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"beta","linked_project_ids":["alpha"],"title":"Beta linking alpha"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessBetaLink status=%d body=%s", st, string(raw))
+	}
+	var sessBetaLink sessionView
+	if err := json.Unmarshal(raw, &sessBetaLink); err != nil {
+		t.Fatalf("decode sessBetaLink: %v", err)
+	}
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events after creating 2 sessions = %d, want 2", n)
+	}
+
+	// 5a. Running session linking alpha blocks DELETE and PATCH root_path.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = 'running' WHERE id = ?;`, sessBetaLink.ID); err != nil {
+		t.Fatalf("set sessBetaLink running: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("DELETE alpha with running linked session status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/alpha", map[string]any{"root_path": repoGamma})
+	if st != http.StatusConflict {
+		t.Fatalf("PATCH alpha root_path with running linked session status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = 'idle' WHERE id = ?;`, sessBetaLink.ID); err != nil {
+		t.Fatalf("restore sessBetaLink idle: %v", err)
+	}
+
+	// 5b. Active flow_run linking alpha blocks DELETE with zero side effects.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, linked_project_ids, title, status, created_at)
+		VALUES ('run-busy-alpha', 'beta', '["alpha"]', 'Busy flow', 'running', ?);`,
+		clock.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert active flow_run: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("DELETE alpha with active flow_run status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	deletedMap, err := store.LoadDeletedProjectIDs(ctx)
+	if err != nil {
+		t.Fatalf("LoadDeletedProjectIDs after flow_run 409: %v", err)
+	}
+	if deletedMap["alpha"] {
+		t.Fatalf("tombstone unexpectedly written on flow_run 409")
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_runs SET status = 'completed' WHERE id = 'run-busy-alpha';`); err != nil {
+		t.Fatalf("complete flow_run: %v", err)
+	}
+
+	// 5c. Active flow_node targeting alpha blocks DELETE.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, project_id, title, status, updated_at)
+		VALUES ('node-busy-alpha', 'run-busy-alpha', 'alpha', 'Busy node', 'queued', ?);`,
+		clock.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert active flow_node: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("DELETE alpha with active flow_node status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done' WHERE id = 'node-busy-alpha';`); err != nil {
+		t.Fatalf("finish flow_node: %v", err)
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events across 409 rejections = %d, want 0", n)
+	}
+
+	// 6. DELETE /api/v1/projects/alpha succeeds when idle, resets sessAlpha worktree_path to scratch
+	// and clears git_branch, so promoting sessAlpha to beta does NOT import alpha's repo files.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE alpha idle status=%d body=%s", st, string(raw))
+	}
+	var primAfter, branchAfter sql.NullString
+	var wtAfter string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT primary_project_id, git_branch, worktree_path FROM sessions WHERE id = ?;`, sessAlpha.ID,
+	).Scan(&primAfter, &branchAfter, &wtAfter); err != nil {
+		t.Fatalf("query detached sessAlpha: %v", err)
+	}
+	wantScratch := srv.scratchDirForSession(sessAlpha.ID)
+	if primAfter.Valid || branchAfter.Valid || wtAfter != wantScratch {
+		t.Fatalf("detached sessAlpha = (primary=%v, branch=%v, wt=%q), want (NULL, NULL, %q)",
+			primAfter, branchAfter, wtAfter, wantScratch)
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sessAlpha.ID+"/project", map[string]any{
+		"primary_project_id": "beta",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("promote detached sessAlpha to beta status=%d body=%s", st, string(raw))
+	}
+	var promoResp struct {
+		Session       sessionView `json:"session"`
+		ImportedFiles []string    `json:"imported_files"`
+	}
+	if err := json.Unmarshal(raw, &promoResp); err != nil {
+		t.Fatalf("decode promote detached sessAlpha resp: %v", err)
+	}
+	if len(promoResp.ImportedFiles) != 0 {
+		t.Fatalf("promoting detached alpha session imported files from deleted repo: %v", promoResp.ImportedFiles)
+	}
+	var promotedWT string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, sessAlpha.ID).Scan(&promotedWT); err != nil {
+		t.Fatalf("query promoted sessAlpha worktree_path: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(promotedWT, ship.ScratchImportDirName, "alpha-only.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("deleted alpha file unexpectedly imported into beta worktree (statErr=%v)", statErr)
+	}
+
+	// 7. Defense-in-depth scratch import guard: even if a projectless session has a non-scratch
+	// worktree_path in DB, promoting it does NOT import files from that non-scratch directory.
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"title":"Corrupt scratch guard"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create projectless session status=%d body=%s", st, string(raw))
+	}
+	var sessGuard sessionView
+	if err := json.Unmarshal(raw, &sessGuard); err != nil {
+		t.Fatalf("decode sessGuard: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET worktree_path = ? WHERE id = ?;`, repoAlpha, sessGuard.ID); err != nil {
+		t.Fatalf("corrupt sessGuard worktree_path: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sessGuard.ID+"/project", map[string]any{
+		"primary_project_id": "beta",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("promote sessGuard status=%d body=%s", st, string(raw))
+	}
+	var guardPromoResp struct {
+		ImportedFiles []string `json:"imported_files"`
+	}
+	if err := json.Unmarshal(raw, &guardPromoResp); err != nil {
+		t.Fatalf("decode guardPromoResp: %v", err)
+	}
+	if len(guardPromoResp.ImportedFiles) != 0 {
+		t.Fatalf("scratch import guard failed: imported %v from non-scratch repoAlpha", guardPromoResp.ImportedFiles)
 	}
 }
