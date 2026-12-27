@@ -899,6 +899,83 @@ func (s *Store) TransitionKnowledgeProposalStatus(ctx context.Context, id, fromS
 	return updated, nil
 }
 
+// KnowledgeProposalEdit holds editable fields for a pending knowledge proposal.
+type KnowledgeProposalEdit struct {
+	Title           string `json:"title"`
+	Cue             string `json:"cue"`
+	Lesson          string `json:"lesson"`
+	Confidence      string `json:"confidence"`
+	ProposedContent string `json:"proposed_content"`
+	LintStatus      string `json:"lint_status"`
+	LintReport      string `json:"lint_report"`
+}
+
+// UpdatePendingKnowledgeProposal atomically updates editable fields on a pending knowledge proposal.
+// Invalid inputs return ErrInvalidProposal with 0 DB mutations. If the row does not exist it returns
+// ErrProposalNotFound; if the row is no longer pending it returns ErrProposalAlreadyResolved.
+func (s *Store) UpdatePendingKnowledgeProposal(ctx context.Context, id string, upd KnowledgeProposalEdit) (updated KnowledgeProposal, retErr error) {
+	if strings.TrimSpace(upd.Title) == "" {
+		return KnowledgeProposal{}, fmt.Errorf("%w: empty title", ErrInvalidProposal)
+	}
+	if strings.TrimSpace(upd.Lesson) == "" {
+		return KnowledgeProposal{}, fmt.Errorf("%w: empty lesson", ErrInvalidProposal)
+	}
+	if !isValidProposalConfidence(upd.Confidence) {
+		return KnowledgeProposal{}, fmt.Errorf("%w: invalid confidence %q", ErrInvalidProposal, upd.Confidence)
+	}
+	if !isValidProposalLintStatus(upd.LintStatus) {
+		return KnowledgeProposal{}, fmt.Errorf("%w: invalid lint_status %q", ErrInvalidProposal, upd.LintStatus)
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: begin UpdatePendingKnowledgeProposal tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_proposals
+		SET title = ?, cue = ?, lesson = ?, confidence = ?, proposed_content = ?, lint_status = ?, lint_report = ?
+		WHERE id = ? AND status = 'pending';`,
+		upd.Title, upd.Cue, upd.Lesson, upd.Confidence, upd.ProposedContent, upd.LintStatus, upd.LintReport, id,
+	)
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: update pending knowledge_proposal %s: %w", id, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: update pending knowledge_proposal rows affected: %w", err)
+	}
+	if n == 0 {
+		var currentStatus string
+		qerr := tx.QueryRowContext(ctx,
+			`SELECT status FROM knowledge_proposals WHERE id = ?;`,
+			id,
+		).Scan(&currentStatus)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return KnowledgeProposal{}, fmt.Errorf("%w: %s", ErrProposalNotFound, id)
+		}
+		if qerr != nil {
+			return KnowledgeProposal{}, fmt.Errorf("db: inspect knowledge_proposal status %s: %w", id, qerr)
+		}
+		return KnowledgeProposal{}, fmt.Errorf("%w: status=%s expected=pending", ErrProposalAlreadyResolved, currentStatus)
+	}
+
+	row := tx.QueryRowContext(ctx,
+		`SELECT `+knowledgeProposalSelectColumns+` FROM knowledge_proposals WHERE id = ?;`,
+		id,
+	)
+	updated, err = scanKnowledgeProposal(row)
+	if err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: reload knowledge_proposal %s: %w", id, err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return KnowledgeProposal{}, fmt.Errorf("db: commit UpdatePendingKnowledgeProposal tx: %w", err)
+	}
+	return updated, nil
+}
+
 // LoadUserSettings loads persisted user settings from the read-only pool.
 // When no row exists, it returns (config.DefaultUserSettings(), false, nil).
 func (s *Store) LoadUserSettings(ctx context.Context) (config.UserSettings, bool, error) {
@@ -1041,6 +1118,93 @@ func (s *Store) SaveDeletedProjectIDs(ctx context.Context, ids map[string]bool, 
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit SaveDeletedProjectIDs tx: %w", err)
+	}
+	return nil
+}
+
+// LoadAppSettingJSON loads and unmarshals the JSON value stored under key in app_settings
+// from the read-only pool. When no row exists, it returns (false, nil).
+func (s *Store) LoadAppSettingJSON(ctx context.Context, key string, dst any) (found bool, err error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return false, errors.New("db: empty app_settings key")
+	}
+	if dst == nil {
+		return false, errors.New("db: nil destination for app_settings load")
+	}
+	var rawJSON string
+	qerr := s.reader.QueryRowContext(
+		ctx,
+		`SELECT value_json FROM app_settings WHERE key = ?;`,
+		k,
+	).Scan(&rawJSON)
+	if errors.Is(qerr, sql.ErrNoRows) {
+		return false, nil
+	}
+	if qerr != nil {
+		return false, fmt.Errorf("db: load app_settings %q: %w", k, qerr)
+	}
+	if uerr := json.Unmarshal([]byte(rawJSON), dst); uerr != nil {
+		return false, fmt.Errorf("db: decode app_settings %q: %w", k, uerr)
+	}
+	return true, nil
+}
+
+// SaveAppSettingJSON marshals val as JSON and atomically upserts it into app_settings
+// under key using an immediate writer transaction stamped with the store clock.
+func (s *Store) SaveAppSettingJSON(ctx context.Context, key string, val any) (retErr error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return errors.New("db: empty app_settings key")
+	}
+	payload, err := json.Marshal(val)
+	if err != nil {
+		return fmt.Errorf("db: marshal app_settings %q: %w", k, err)
+	}
+	var nowUnix int64
+	if s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin SaveAppSettingJSON tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO app_settings(key, value_json, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;`,
+		k, string(payload), nowUnix,
+	); err != nil {
+		return fmt.Errorf("db: save app_settings %q: %w", k, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit SaveAppSettingJSON tx: %w", err)
+	}
+	return nil
+}
+
+// DeleteAppSettingKey removes key from app_settings inside an immediate writer transaction.
+// Deleting a missing key is an idempotent no-op.
+func (s *Store) DeleteAppSettingKey(ctx context.Context, key string) (retErr error) {
+	k := strings.TrimSpace(key)
+	if k == "" {
+		return errors.New("db: empty app_settings key")
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin DeleteAppSettingKey tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `DELETE FROM app_settings WHERE key = ?;`, k); err != nil {
+		return fmt.Errorf("db: delete app_settings %q: %w", k, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit DeleteAppSettingKey tx: %w", err)
 	}
 	return nil
 }

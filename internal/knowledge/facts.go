@@ -28,10 +28,10 @@ var (
 
 // FactMetadata attaches optional structured <experience> tags to a single-line fact entry.
 type FactMetadata struct {
-	Cue         string
-	EvidenceRef string
-	Kind        string
-	Confidence  string
+	Cue         string `json:"cue"`
+	EvidenceRef string `json:"evidence_ref"`
+	Kind        string `json:"kind"`
+	Confidence  string `json:"confidence"`
 }
 
 // GlobalFactEntry represents a tagged operational fact stored in <knowledgeDir>/facts.md.
@@ -729,4 +729,324 @@ func parseGlobalFactLines(content string) (entries []parsedGlobalFact, factLineC
 		})
 	}
 	return entries, factLineCount
+}
+
+// GlobalFactView describes a single bullet entry in <knowledgeDir>/facts.md.
+type GlobalFactView struct {
+	ID         string       `json:"id"`
+	CreatedAt  int64        `json:"created_at"`
+	Entry      string       `json:"entry"`
+	RawLine    string       `json:"raw_line"`
+	Meta       FactMetadata `json:"meta"`
+	Reversible bool         `json:"reversible"`
+	Deletable  bool         `json:"deletable"`
+}
+
+// ParsedFactView describes a single parsed bullet entry in <projectRoot>/.ace/facts.md.
+type ParsedFactView struct {
+	Text    string       `json:"text"`
+	RawLine string       `json:"raw_line"`
+	Meta    FactMetadata `json:"meta"`
+}
+
+// ListGlobalFacts reads <knowledgeDir>/facts.md and returns all bullet entries ordered newest-first.
+// Tagged ULID entries have ID = "global:<ulid>", Deletable = true, and
+// Reversible = (createdAt > 0 && nowUnix - createdAt < FactUndoMaxAgeSec).
+// Untagged legacy lines have Deletable = false and Reversible = false.
+func ListGlobalFacts(knowledgeDir string, nowUnix int64) ([]GlobalFactView, error) {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return []GlobalFactView{}, nil
+	}
+	factsPath := filepath.Join(knowledgeDir, GlobalFactsFileName)
+	data, err := os.ReadFile(factsPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []GlobalFactView{}, nil
+		}
+		return nil, fmt.Errorf("knowledge: read global facts.md: %w", err)
+	}
+	raw := string(data)
+	if raw == "" {
+		return []GlobalFactView{}, nil
+	}
+	type indexedGlobalFact struct {
+		view    GlobalFactView
+		lineIdx int
+	}
+	body := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(body, "\n")
+	items := make([]indexedGlobalFact, 0)
+	for idx, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "- ") {
+			continue
+		}
+		text, meta := ParseStructuredFactLine(line)
+		if m := globalFactLineRE.FindStringSubmatch(line); m != nil {
+			if ts, perr := strconv.ParseInt(m[2], 10, 64); perr == nil {
+				items = append(items, indexedGlobalFact{
+					view: GlobalFactView{
+						ID:         "global:" + m[1],
+						CreatedAt:  ts,
+						Entry:      text,
+						RawLine:    line,
+						Meta:       meta,
+						Reversible: ts > 0 && nowUnix-ts < FactUndoMaxAgeSec,
+						Deletable:  true,
+					},
+					lineIdx: idx,
+				})
+				continue
+			}
+		}
+		items = append(items, indexedGlobalFact{
+			view: GlobalFactView{
+				Entry:      text,
+				RawLine:    line,
+				Meta:       meta,
+				Reversible: false,
+				Deletable:  false,
+			},
+			lineIdx: idx,
+		})
+	}
+	sort.Slice(items, func(i, j int) bool {
+		a, b := items[i], items[j]
+		if a.view.CreatedAt != b.view.CreatedAt {
+			return a.view.CreatedAt > b.view.CreatedAt
+		}
+		if a.view.ID != b.view.ID {
+			return a.view.ID > b.view.ID
+		}
+		return a.lineIdx > b.lineIdx
+	})
+	out := make([]GlobalFactView, len(items))
+	for i := range items {
+		out[i] = items[i].view
+	}
+	return out, nil
+}
+
+// DeleteGlobalFact atomically removes a ULID-tagged fact line from <knowledgeDir>/facts.md
+// regardless of age, accepting either "<26-char ULID>" or "global:<26-char ULID>".
+// It acquires facts.md.lock (LOCK_EX) and rejects symlinks on knowledgeDir, facts.md, or the lockfile.
+func DeleteGlobalFact(ctx context.Context, knowledgeDir, id string) error {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return ErrKnowledgeDirUnset
+	}
+	ulidStr := id
+	if after, ok := strings.CutPrefix(ulidStr, "global:"); ok {
+		ulidStr = after
+	}
+	if !ulidRE.MatchString(ulidStr) {
+		return fmt.Errorf("%w: invalid global fact id %q", ErrFactUndoScopeViolation, id)
+	}
+	absDir, err := filepath.Abs(knowledgeDir)
+	if err != nil {
+		return fmt.Errorf("knowledge: abs knowledge dir: %w", err)
+	}
+	exists, evalRoot, err := verifyKnowledgeDirNotSymlink(absDir)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return fmt.Errorf("%w: %s", ErrFactUndoNotFound, id)
+	}
+	factsPath := filepath.Join(absDir, GlobalFactsFileName)
+	lockPath := filepath.Join(absDir, GlobalFactsFileName+".lock")
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, lockPath); lerr != nil {
+		return lerr
+	}
+	factsExists, ferr := verifyChildFileNotSymlink(evalRoot, factsPath)
+	if ferr != nil {
+		return ferr
+	}
+	if !factsExists {
+		return fmt.Errorf("%w: %s", ErrFactUndoNotFound, id)
+	}
+
+	return gitlock.WithFileLock(ctx, lockPath, func() error {
+		dirExists, lockedRoot, derr := verifyKnowledgeDirNotSymlink(absDir)
+		if derr != nil {
+			return derr
+		}
+		if !dirExists {
+			return fmt.Errorf("%w: %s", ErrFactUndoNotFound, id)
+		}
+		fExists, vErr := verifyChildFileNotSymlink(lockedRoot, factsPath)
+		if vErr != nil {
+			return vErr
+		}
+		if !fExists {
+			return fmt.Errorf("%w: %s", ErrFactUndoNotFound, id)
+		}
+		data, rerr := os.ReadFile(factsPath)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("%w: %s", ErrFactUndoNotFound, id)
+			}
+			return fmt.Errorf("knowledge: read global facts.md: %w", rerr)
+		}
+		raw := string(data)
+		parsed, _ := parseGlobalFactLines(raw)
+		matchIdx := -1
+		for _, p := range parsed {
+			if p.id == ulidStr {
+				matchIdx = p.lineIdx
+				break
+			}
+		}
+		if matchIdx < 0 {
+			return fmt.Errorf("%w: %s", ErrFactUndoNotFound, id)
+		}
+		body := strings.TrimSuffix(raw, "\n")
+		lines := strings.Split(body, "\n")
+		remaining := append(lines[:matchIdx], lines[matchIdx+1:]...)
+		var updated string
+		if len(remaining) > 0 {
+			updated = strings.Join(remaining, "\n") + "\n"
+		}
+		if werr := procutil.WriteFileAtomic(factsPath, ".ace-global-facts-*.tmp", []byte(updated), 0o644); werr != nil {
+			return fmt.Errorf("knowledge: %w", werr)
+		}
+		return nil
+	})
+}
+
+// ListProjectFacts reads <rootPath>/.ace/facts.md (if present) and parses every bullet line
+// via ParseStructuredFactLine.
+func ListProjectFacts(rootPath string) ([]ParsedFactView, error) {
+	if strings.TrimSpace(rootPath) == "" {
+		return []ParsedFactView{}, nil
+	}
+	factsPath := filepath.Join(rootPath, filepath.FromSlash(FactsFileRelPath))
+	data, err := os.ReadFile(factsPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return []ParsedFactView{}, nil
+		}
+		return nil, fmt.Errorf("knowledge: read project facts.md: %w", err)
+	}
+	raw := string(data)
+	if raw == "" {
+		return []ParsedFactView{}, nil
+	}
+	body := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(body, "\n")
+	out := make([]ParsedFactView, 0)
+	for _, rawLine := range lines {
+		line := strings.TrimSuffix(rawLine, "\r")
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "- ") {
+			continue
+		}
+		text, meta := ParseStructuredFactLine(trimmed)
+		out = append(out, ParsedFactView{
+			Text:    text,
+			RawLine: line,
+			Meta:    meta,
+		})
+	}
+	return out, nil
+}
+
+func isContainedPath(root, target string) bool {
+	rel, err := filepath.Rel(root, target)
+	if err != nil {
+		return false
+	}
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return false
+	}
+	return true
+}
+
+func sameDir(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	if absA == absB {
+		return true
+	}
+	evalA, eErrA := filepath.EvalSymlinks(absA)
+	evalB, eErrB := filepath.EvalSymlinks(absB)
+	if eErrA == nil && eErrB == nil {
+		return evalA == evalB
+	}
+	return false
+}
+
+func verifyKnowledgeDirNotSymlink(absKnow string) (exists bool, evalRoot string, err error) {
+	info, lerr := os.Lstat(absKnow)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return false, "", nil
+		}
+		return false, "", fmt.Errorf("knowledge: lstat %s: %w", absKnow, lerr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, "", fmt.Errorf("%w: knowledge dir %s is a symlink", ErrSymlinkRejected, absKnow)
+	}
+	if !info.IsDir() {
+		return false, "", fmt.Errorf("knowledge: %s is not a directory", absKnow)
+	}
+	resolved, eerr := filepath.EvalSymlinks(absKnow)
+	if eerr != nil {
+		return false, "", fmt.Errorf("knowledge: eval symlinks %s: %w", absKnow, eerr)
+	}
+	return true, resolved, nil
+}
+
+func verifyChildDirNotSymlink(evalRoot, childDir string) (exists bool, err error) {
+	info, lerr := os.Lstat(childDir)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("knowledge: lstat %s: %w", childDir, lerr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, childDir)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%w: %s is not a directory", ErrSymlinkRejected, childDir)
+	}
+	resolved, eerr := filepath.EvalSymlinks(childDir)
+	if eerr != nil {
+		return false, fmt.Errorf("knowledge: eval symlinks %s: %w", childDir, eerr)
+	}
+	if !isContainedPath(evalRoot, resolved) {
+		return false, fmt.Errorf("%w: %s resolves outside %s", ErrSymlinkRejected, childDir, evalRoot)
+	}
+	return true, nil
+}
+
+func verifyChildFileNotSymlink(evalRoot, childFile string) (exists bool, err error) {
+	info, lerr := os.Lstat(childFile)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("knowledge: lstat %s: %w", childFile, lerr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, childFile)
+	}
+	if !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: %s is not a regular file", ErrSymlinkRejected, childFile)
+	}
+	resolved, eerr := filepath.EvalSymlinks(childFile)
+	if eerr != nil {
+		return false, fmt.Errorf("knowledge: eval symlinks %s: %w", childFile, eerr)
+	}
+	if !isContainedPath(evalRoot, resolved) {
+		return false, fmt.Errorf("%w: %s resolves outside %s", ErrSymlinkRejected, childFile, evalRoot)
+	}
+	return true, nil
 }

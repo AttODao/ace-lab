@@ -473,6 +473,20 @@ func validatePromptPlaceholders(tmpl string) error {
 	return nil
 }
 
+// ValidateProfile clamps read_only line limits and validates a resolved ModelBehaviorProfile.
+func ValidateProfile(p *ModelBehaviorProfile, mwIDs map[string]bool) error {
+	if p == nil {
+		return fmt.Errorf("%w: nil profile", ErrInvalidConfig)
+	}
+	if strings.TrimSpace(p.ProfileID) == "" {
+		return fmt.Errorf("%w: profile_id is required", ErrInvalidConfig)
+	}
+	if p.EditStrategy.Mode == "read_only" {
+		p.EditStrategy.MaxSingleEditLines = 0
+	}
+	return validateResolvedProfile(p, mwIDs)
+}
+
 func validateResolvedProfile(p *ModelBehaviorProfile, mwIDs map[string]bool) error {
 	for _, pat := range p.MatchPatterns {
 		if err := glob.ValidateGlob(pat); err != nil {
