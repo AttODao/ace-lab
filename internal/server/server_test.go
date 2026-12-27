@@ -308,6 +308,7 @@ type envConfig struct {
 	extraProfiles      map[string]config.ModelBehaviorProfile
 	replaceProfiles    bool
 	roles              map[config.RoleID]config.RoleBinding
+	optionalProfiles   map[string]config.RoleBinding
 	middleware         []config.MiddlewareSpec
 	scheduledJobs      []config.ScheduledJobConfig
 	staleTerms         []string
@@ -447,6 +448,12 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		bundle.Routing.Roles = make(map[config.RoleID]config.RoleBinding, len(ec.roles))
 		for role, bind := range ec.roles {
 			bundle.Routing.Roles[role] = bind
+		}
+	}
+	if len(ec.optionalProfiles) > 0 {
+		bundle.Routing.OptionalProfiles = make(map[string]config.RoleBinding, len(ec.optionalProfiles))
+		for key, bind := range ec.optionalProfiles {
+			bundle.Routing.OptionalProfiles[key] = bind
 		}
 	}
 	if ec.replaceProfiles {
@@ -10154,5 +10161,771 @@ func TestProjectDeleteScratchCreationAndRootPathRerooting(t *testing.T) {
 	turnScratchInfo, serr := os.Stat(turnScratch)
 	if serr != nil || !turnScratchInfo.IsDir() || turnScratchInfo.Mode().Perm() != 0o700 {
 		t.Fatalf("expected dispatchTurnAsync to recreate scratch dir %s mode 0700: info=%v err=%v", turnScratch, turnScratchInfo, serr)
+	}
+}
+
+func TestProfileOverrideDeleteBlockedWhenBoundToWritableFeatureSlot(t *testing.T) {
+	ctx := context.Background()
+
+	profA := makeValidWave2aProfile("prof-a", "", []string{"model-a*"})
+	profROBase := makeValidWave2aProfile("prof-ro-base", "", []string{"model-ro*"})
+	profROBase.EditStrategy.Mode = "read_only"
+	profROBase.EditStrategy.MaxSingleEditLines = 0
+
+	env := newTestEnv(t, envConfig{
+		replaceProfiles: true,
+		extraProfiles: map[string]config.ModelBehaviorProfile{
+			"prof-a":       profA,
+			"prof-ro-base": profROBase,
+		},
+		roles: map[config.RoleID]config.RoleBinding{
+			config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			config.RoleReviewer:    {Engine: "eng-b", Model: "model-ro", BehaviorProfile: "prof-ro-base", Vision: true},
+			config.RoleFast:        {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+		},
+	})
+
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+
+	// Pre-condition: baseline read_only profile cannot be bound to feature_models.chat directly.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			config.FeatureSlotChat: map[string]any{
+				"engine":           "eng-b",
+				"model":            "model-ro",
+				"behavior_profile": "prof-ro-base",
+			},
+		},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH settings with baseline read_only profile status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_profile")
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected baseline read_only bind = %d, want 0", n)
+	}
+
+	// 1. Override baseline read_only profile to writable.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-ro-base", map[string]any{
+		"edit_strategy": map[string]any{
+			"mode":                  "fuzzy_4stage",
+			"max_single_edit_lines": 120,
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH prof-ro-base writable status=%d want 200 body=%s", st, string(raw))
+	}
+	var patchedProf profileView
+	if err := json.Unmarshal(raw, &patchedProf); err != nil {
+		t.Fatalf("decode patched prof-ro-base: %v", err)
+	}
+	if !patchedProf.Overridden || patchedProf.Baseline.EditStrategy.Mode != "read_only" ||
+		patchedProf.Effective.EditStrategy.Mode != "fuzzy_4stage" ||
+		patchedProf.Effective.EditStrategy.MaxSingleEditLines != 120 {
+		t.Fatalf("patched prof-ro-base mismatch: %+v", patchedProf)
+	}
+
+	// 2. Bind overridden writable profile to feature_models.chat via PATCH /api/v1/settings.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			config.FeatureSlotChat: map[string]any{
+				"engine":           "eng-b",
+				"model":            "model-ro",
+				"behavior_profile": "prof-ro-base",
+			},
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH settings chat -> prof-ro-base status=%d want 200 body=%s", st, string(raw))
+	}
+	var setResp settingsResponse
+	if err := json.Unmarshal(raw, &setResp); err != nil {
+		t.Fatalf("decode PATCH settings: %v", err)
+	}
+	if setResp.Revision != 1 || setResp.DefaultChatModel.EngineID != "eng-b" ||
+		setResp.DefaultChatModel.ModelID != "model-ro" ||
+		setResp.DefaultChatModel.BehaviorProfileID != "prof-ro-base" {
+		t.Fatalf("settings default_chat_model mismatch: rev=%d chat=%+v", setResp.Revision, setResp.DefaultChatModel)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after settings PATCH = %d, want 1", n)
+	}
+
+	// 3. [P1-2] DELETE /api/v1/profiles/prof-ro-base/override must reject 422 invalid_profile
+	// and leave the writable override intact in memory, HTTP view, and SQLite app_settings.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/profiles/prof-ro-base/override", nil)
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("DELETE prof-ro-base override while bound to chat status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_profile")
+	if !strings.Contains(string(raw), "cannot revert to read_only while bound to feature_models.chat") {
+		t.Fatalf("DELETE 422 body = %s, want feature_models.chat revert reason", string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected override DELETE = %d, want 0", n)
+	}
+
+	effProf, ok := env.server.EffectiveProfileByID("prof-ro-base")
+	if !ok || effProf.EditStrategy.Mode != "fuzzy_4stage" || effProf.EditStrategy.MaxSingleEditLines != 120 {
+		t.Fatalf("in-memory prof-ro-base override mutated after 422 DELETE: ok=%v eff=%+v", ok, effProf)
+	}
+	var persistedOverrides map[string]config.ModelBehaviorProfile
+	foundOv, err := env.store.LoadAppSettingJSON(ctx, profileOverridesSettingKey, &persistedOverrides)
+	if err != nil || !foundOv {
+		t.Fatalf("LoadAppSettingJSON(%s) after 422 DELETE: found=%v err=%v", profileOverridesSettingKey, foundOv, err)
+	}
+	if dbProf, exists := persistedOverrides["prof-ro-base"]; !exists || dbProf.EditStrategy.Mode != "fuzzy_4stage" || dbProf.EditStrategy.MaxSingleEditLines != 120 {
+		t.Fatalf("sqlite prof-ro-base override mutated after 422 DELETE: exists=%v prof=%+v", exists, dbProf)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/profiles", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/profiles after 422 DELETE status=%d body=%s", st, string(raw))
+	}
+	var listResp struct {
+		Profiles []profileView `json:"profiles"`
+	}
+	if err := json.Unmarshal(raw, &listResp); err != nil {
+		t.Fatalf("decode GET /api/v1/profiles: %v", err)
+	}
+	foundInList := false
+	for _, pv := range listResp.Profiles {
+		if pv.ProfileID == "prof-ro-base" {
+			foundInList = true
+			if !pv.Overridden || pv.Effective.EditStrategy.Mode != "fuzzy_4stage" || pv.Effective.EditStrategy.MaxSingleEditLines != 120 {
+				t.Fatalf("GET /api/v1/profiles prof-ro-base after 422 DELETE mismatch: %+v", pv)
+			}
+		}
+	}
+	if !foundInList {
+		t.Fatalf("prof-ro-base missing from GET /api/v1/profiles")
+	}
+
+	// 4. Positive contrast: once feature_models.chat binding is cleared, DELETE override reverts to read_only.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			config.FeatureSlotChat: nil,
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH settings clear chat status=%d want 200 body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after clearing chat slot = %d, want 1", n)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/profiles/prof-ro-base/override", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE prof-ro-base override after unbind status=%d want 200 body=%s", st, string(raw))
+	}
+	var resetProf profileView
+	if err := json.Unmarshal(raw, &resetProf); err != nil {
+		t.Fatalf("decode reset prof-ro-base: %v", err)
+	}
+	if resetProf.Overridden || resetProf.Effective.EditStrategy.Mode != "read_only" || resetProf.Effective.EditStrategy.MaxSingleEditLines != 0 {
+		t.Fatalf("reset prof-ro-base mismatch: %+v", resetProf)
+	}
+	var afterResetOverrides map[string]config.ModelBehaviorProfile
+	foundAfterReset, err := env.store.LoadAppSettingJSON(ctx, profileOverridesSettingKey, &afterResetOverrides)
+	if err != nil || foundAfterReset {
+		t.Fatalf("expected %s deleted after unbind reset, found=%v err=%v map=%+v", profileOverridesSettingKey, foundAfterReset, err, afterResetOverrides)
+	}
+}
+
+func TestReadOnlyEffectiveProfileOmittedFromBootstrapAndBlockedInActMode(t *testing.T) {
+	ctx := context.Background()
+
+	profA := makeValidWave2aProfile("prof-a", "", []string{"model-a*"})
+	profOpt := makeValidWave2aProfile("prof-opt-only", "", []string{"model-opt*"})
+
+	makeEnv := func(explicitModels []config.ModelCatalogEntry) *testEnv {
+		t.Helper()
+		return newTestEnv(t, envConfig{
+			replaceProfiles: true,
+			extraProfiles: map[string]config.ModelBehaviorProfile{
+				"prof-a":        profA,
+				"prof-opt-only": profOpt,
+			},
+			models: explicitModels,
+			roles: map[config.RoleID]config.RoleBinding{
+				config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+				config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+				config.RoleReviewer:    {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a", Vision: true},
+				config.RoleFast:        {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			},
+			optionalProfiles: map[string]config.RoleBinding{
+				"opt_extra": {Engine: "eng-b", Model: "model-opt", BehaviorProfile: "prof-opt-only", DefaultEffort: "medium"},
+			},
+		})
+	}
+	getBootstrapModels := func(e *testEnv) []modelCatalogItemView {
+		t.Helper()
+		st, body := e.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(body))
+		}
+		var resp struct {
+			AvailableModels []modelCatalogItemView `json:"available_models"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatalf("decode /api/v1/bootstrap: %v", err)
+		}
+		return resp.AvailableModels
+	}
+	hasCatalogModel := func(list []modelCatalogItemView, engineID, modelID, profileID string) bool {
+		for _, m := range list {
+			if m.EngineID == engineID && m.ModelID == modelID && m.BehaviorProfileID == profileID {
+				return true
+			}
+		}
+		return false
+	}
+	countSessions := func(e *testEnv) int {
+		t.Helper()
+		var n int
+		if err := e.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	env := makeEnv(nil)
+	busSub := env.bus.Subscribe(64)
+	defer busSub.Close()
+
+	// Baseline: writable optional-only profile appears in GET /api/v1/bootstrap available_models.
+	beforeModels := getBootstrapModels(env)
+	if !hasCatalogModel(beforeModels, "eng-a", "model-a", "prof-a") ||
+		!hasCatalogModel(beforeModels, "eng-b", "model-opt", "prof-opt-only") {
+		t.Fatalf("baseline bootstrap available_models missing expected entries: %+v", beforeModels)
+	}
+
+	// [P1-3] Patch optional-only profile to read_only -> GET /api/v1/bootstrap omits it from available_models.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-opt-only", map[string]any{
+		"edit_strategy": map[string]any{"mode": "read_only"},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH prof-opt-only read_only status=%d want 200 body=%s", st, string(raw))
+	}
+	var patchedOpt profileView
+	if err := json.Unmarshal(raw, &patchedOpt); err != nil {
+		t.Fatalf("decode patched prof-opt-only: %v", err)
+	}
+	if !patchedOpt.Overridden || patchedOpt.Effective.EditStrategy.Mode != "read_only" || patchedOpt.Effective.EditStrategy.MaxSingleEditLines != 0 {
+		t.Fatalf("patched prof-opt-only mismatch: %+v", patchedOpt)
+	}
+
+	afterModels := getBootstrapModels(env)
+	if !hasCatalogModel(afterModels, "eng-a", "model-a", "prof-a") {
+		t.Fatalf("bootstrap available_models unexpectedly dropped writable model-a: %+v", afterModels)
+	}
+	if hasCatalogModel(afterModels, "eng-b", "model-opt", "prof-opt-only") {
+		t.Fatalf("bootstrap available_models failed to omit read_only optional profile: %+v", afterModels)
+	}
+
+	// [P1-3/P1-5] POST /api/v1/sessions (mode "act") targeting read_only effective profile returns 422 invalid_profile
+	// and leaves session count and bus events unchanged.
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "explicit_profile_id",
+			body: map[string]any{
+				"primary_project_id": "pf", "title": "Blocked act explicit", "mode": "act",
+				"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+			},
+		},
+		{
+			name: "optional_role_id",
+			body: map[string]any{
+				"primary_project_id": "pf", "title": "Blocked act role", "mode": "act", "role_id": "opt_extra",
+			},
+		},
+		{
+			name: "catalog_inferred_model_id",
+			body: map[string]any{
+				"primary_project_id": "pf", "title": "Blocked act inferred", "mode": "act", "model_id": "model-opt",
+			},
+		},
+	} {
+		t.Run("create_act_"+tc.name, func(t *testing.T) {
+			beforeCnt := countSessions(env)
+			pst, pbody := env.doJSON(http.MethodPost, "/api/v1/sessions", tc.body)
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("POST /api/v1/sessions (%s) status=%d want 422 body=%s", tc.name, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_profile")
+			if !strings.Contains(string(pbody), "read_only") || !strings.Contains(string(pbody), "prof-opt-only") {
+				t.Fatalf("POST /api/v1/sessions (%s) error = %s, want read_only and prof-opt-only", tc.name, string(pbody))
+			}
+			if gotCnt := countSessions(env); gotCnt != beforeCnt {
+				t.Fatalf("session count changed on rejected create (%s): before=%d after=%d", tc.name, beforeCnt, gotCnt)
+			}
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected create (%s) = %d, want 0", tc.name, n)
+			}
+		})
+	}
+
+	// Positive contrast: mode "ask_plan" succeeds with read_only profile, while upgrading it to "act" returns 422.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf", "title": "Allowed ask_plan ro", "mode": "ask_plan",
+		"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST ask_plan with read_only profile status=%d want 201 body=%s", st, string(raw))
+	}
+	var askSess sessionView
+	if err := json.Unmarshal(raw, &askSess); err != nil {
+		t.Fatalf("decode askSess: %v", err)
+	}
+	if askSess.Mode != "ask_plan" || askSess.BehaviorProfileID != "prof-opt-only" {
+		t.Fatalf("askSess mismatch: %+v", askSess)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after askSess create = %d, want 1", n)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+askSess.ID, map[string]any{"mode": "act"})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH askSess mode->act status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_profile")
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected mode->act PATCH = %d, want 0", n)
+	}
+	var askModeAfter string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT mode FROM sessions WHERE id = ?;`, askSess.ID).Scan(&askModeAfter); err != nil || askModeAfter != "ask_plan" {
+		t.Fatalf("askSess mode mutated on 422: mode=%q err=%v", askModeAfter, err)
+	}
+
+	// [P1-3/P1-5] PATCH /api/v1/sessions/{id}/model on an "act" session targeting read_only profile returns 422 invalid_profile
+	// and leaves session model/profile unchanged.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf", "title": "Writable act session", "mode": "act",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create actSess status=%d want 201 body=%s", st, string(raw))
+	}
+	var actSess sessionView
+	if err := json.Unmarshal(raw, &actSess); err != nil {
+		t.Fatalf("decode actSess: %v", err)
+	}
+	if actSess.Mode != "act" || actSess.EngineID != "eng-a" || actSess.ModelID != "model-a" || actSess.BehaviorProfileID != "prof-a" {
+		t.Fatalf("actSess initial mismatch: %+v", actSess)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after actSess create = %d, want 1", n)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "explicit_profile",
+			body: map[string]any{
+				"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+			},
+		},
+		{
+			name: "catalog_inferred_model",
+			body: map[string]any{
+				"model_id": "model-opt",
+			},
+		},
+	} {
+		t.Run("patch_model_act_"+tc.name, func(t *testing.T) {
+			pst, pbody := env.doJSON(http.MethodPatch, "/api/v1/sessions/"+actSess.ID+"/model", tc.body)
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("PATCH /sessions/%s/model (%s) status=%d want 422 body=%s", actSess.ID, tc.name, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_profile")
+			if !strings.Contains(string(pbody), "read_only") || !strings.Contains(string(pbody), "prof-opt-only") {
+				t.Fatalf("PATCH model (%s) error = %s, want read_only and prof-opt-only", tc.name, string(pbody))
+			}
+			var gotEng, gotModel, gotProf string
+			if err := env.store.Reader().QueryRowContext(ctx,
+				`SELECT engine_id, model_id, behavior_profile_id FROM sessions WHERE id = ?;`, actSess.ID,
+			).Scan(&gotEng, &gotModel, &gotProf); err != nil {
+				t.Fatalf("query actSess after rejected model PATCH (%s): %v", tc.name, err)
+			}
+			if gotEng != "eng-a" || gotModel != "model-a" || gotProf != "prof-a" {
+				t.Fatalf("actSess mutated on rejected model PATCH (%s): got (%q, %q, %q), want (eng-a, model-a, prof-a)",
+					tc.name, gotEng, gotModel, gotProf)
+			}
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected model PATCH (%s) = %d, want 0", tc.name, n)
+			}
+		})
+	}
+
+	// Positive contrast: PATCH /api/v1/sessions/{id}/model on an "ask_plan" session targeting read_only profile succeeds.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+askSess.ID+"/model", map[string]any{
+		"engine_id": "eng-a", "model_id": "model-a", "behavior_profile_id": "prof-a",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH askSess to writable model status=%d want 200 body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events after askSess writable model switch = %d, want 2", n)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+askSess.ID+"/model", map[string]any{
+		"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH askSess back to read_only profile status=%d want 200 body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events after askSess read_only model switch = %d, want 2", n)
+	}
+	var askEng, askModel, askProf string
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT engine_id, model_id, behavior_profile_id FROM sessions WHERE id = ?;`, askSess.ID,
+	).Scan(&askEng, &askModel, &askProf); err != nil {
+		t.Fatalf("query askSess after model switch: %v", err)
+	}
+	if askEng != "eng-b" || askModel != "model-opt" || askProf != "prof-opt-only" {
+		t.Fatalf("askSess after switch = (%q, %q, %q), want (eng-b, model-opt, prof-opt-only)", askEng, askModel, askProf)
+	}
+
+	// Explicit routing.models branch: bootstrap also omits read_only optional-only profile and restores it on override delete.
+	t.Run("explicit_models_catalog_omits_patched_read_only_optional", func(t *testing.T) {
+		envExp := makeEnv([]config.ModelCatalogEntry{
+			{Engine: "eng-a", Model: "model-a", DisplayName: "Model A", BehaviorProfile: "prof-a", Efforts: []string{"low", "medium"}, DefaultEffort: "medium"},
+		})
+		if !hasCatalogModel(getBootstrapModels(envExp), "eng-b", "model-opt", "prof-opt-only") {
+			t.Fatalf("explicit catalog baseline missing optional model-opt")
+		}
+		pst, pbody := envExp.doJSON(http.MethodPatch, "/api/v1/profiles/prof-opt-only", map[string]any{
+			"edit_strategy": map[string]any{"mode": "read_only"},
+		})
+		if pst != http.StatusOK {
+			t.Fatalf("PATCH prof-opt-only read_only (explicit) status=%d body=%s", pst, string(pbody))
+		}
+		expAfter := getBootstrapModels(envExp)
+		if !hasCatalogModel(expAfter, "eng-a", "model-a", "prof-a") ||
+			hasCatalogModel(expAfter, "eng-b", "model-opt", "prof-opt-only") {
+			t.Fatalf("explicit catalog bootstrap after read_only PATCH mismatch: %+v", expAfter)
+		}
+		dst, dbody := envExp.doJSON(http.MethodDelete, "/api/v1/profiles/prof-opt-only/override", nil)
+		if dst != http.StatusOK {
+			t.Fatalf("DELETE prof-opt-only override (explicit) status=%d body=%s", dst, string(dbody))
+		}
+		if !hasCatalogModel(getBootstrapModels(envExp), "eng-b", "model-opt", "prof-opt-only") {
+			t.Fatalf("explicit catalog bootstrap did not restore optional model-opt after override DELETE")
+		}
+	})
+}
+
+func TestPatchTaskEmptyScheduleCronRejectedAndManualScriptAllowed(t *testing.T) {
+	ctx := context.Background()
+	jobs := []config.ScheduledJobConfig{
+		{
+			ID:          "job-cron",
+			Kind:        "cron",
+			Schedule:    "0 * * * *",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "ok"},
+			Description: "Hourly cron",
+			Enabled:     true,
+		},
+		{
+			ID:          "job-script-sched",
+			Kind:        "script",
+			Schedule:    "30 2 * * *",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "nightly"},
+			Description: "Scheduled script",
+			Enabled:     true,
+		},
+		{
+			ID:          "job-manual",
+			Kind:        "script",
+			Schedule:    "",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "manual"},
+			Description: "Manual script",
+			Enabled:     true,
+		},
+	}
+
+	env := newTestEnv(t, envConfig{scheduledJobs: jobs})
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+
+	getJob := func(id string) scheduledJobView {
+		t.Helper()
+		st, body := env.doJSON(http.MethodGet, "/api/v1/tasks", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/tasks status=%d body=%s", st, string(body))
+		}
+		var resp struct {
+			ScheduledJobs []scheduledJobView `json:"scheduled_jobs"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatalf("decode /api/v1/tasks: %v", err)
+		}
+		for _, j := range resp.ScheduledJobs {
+			if j.ID == id {
+				return j
+			}
+		}
+		t.Fatalf("job %q not found in /api/v1/tasks", id)
+		return scheduledJobView{}
+	}
+
+	// 1. [P1-6] Empty or whitespace-only schedule on a cron job returns 422 invalid_schedule with 0 mutations.
+	for _, emptyVal := range []string{"", "   "} {
+		st, raw := env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{"schedule": emptyVal})
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("PATCH job-cron schedule=%q status=%d want 422 body=%s", emptyVal, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "invalid_schedule")
+		if got := getJob("job-cron"); got.Schedule != "0 * * * *" || got.Overridden {
+			t.Fatalf("job-cron mutated on rejected schedule=%q: %+v", emptyVal, got)
+		}
+		if eff := env.server.effectiveScheduledJob(jobs[0]); eff.Schedule != "0 * * * *" {
+			t.Fatalf("effectiveScheduledJob(job-cron) mutated on rejected schedule=%q: %+v", emptyVal, eff)
+		}
+		var persisted map[string]config.ScheduledJobOverride
+		found, err := env.store.LoadAppSettingJSON(ctx, scheduledJobOverridesSettingKey, &persisted)
+		if err != nil || found {
+			t.Fatalf("expected no task override persisted on 422 (schedule=%q): found=%v err=%v map=%+v", emptyVal, found, err, persisted)
+		}
+		if n := drainBusEvents(busSub); n != 0 {
+			t.Fatalf("bus events on rejected job-cron schedule=%q = %d, want 0", emptyVal, n)
+		}
+	}
+
+	// Scheduled script job with non-empty baseline schedule also rejects empty schedule.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/tasks/job-script-sched", map[string]any{"schedule": ""})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH job-script-sched empty schedule status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_schedule")
+	if got := getJob("job-script-sched"); got.Schedule != "30 2 * * *" || got.Overridden {
+		t.Fatalf("job-script-sched mutated on rejected empty schedule: %+v", got)
+	}
+
+	// Override job-cron to a new valid cron, then verify {"schedule": ""} preserves the overridden cron.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{"schedule": "*/15 * * * *"})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-cron valid schedule status=%d want 200 body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{"schedule": ""})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH overridden job-cron empty schedule status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_schedule")
+	if got := getJob("job-cron"); got.Schedule != "*/15 * * * *" || !got.Overridden {
+		t.Fatalf("overridden job-cron mutated on rejected empty schedule: %+v", got)
+	}
+	var persistedAfter map[string]config.ScheduledJobOverride
+	foundAfter, err := env.store.LoadAppSettingJSON(ctx, scheduledJobOverridesSettingKey, &persistedAfter)
+	if err != nil || !foundAfter || persistedAfter["job-cron"].Schedule == nil || *persistedAfter["job-cron"].Schedule != "*/15 * * * *" {
+		t.Fatalf("sqlite job-cron override mutated after 422: found=%v err=%v map=%+v", foundAfter, err, persistedAfter)
+	}
+
+	// 2. [P1-6] Unscheduled manual job (kind: "script", schedule: "") accepts {"schedule": ""} cleanly.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-manual", map[string]any{"schedule": ""})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-manual empty schedule status=%d want 200 body=%s", st, string(raw))
+	}
+	var manualView scheduledJobView
+	if err := json.Unmarshal(raw, &manualView); err != nil {
+		t.Fatalf("decode PATCH job-manual: %v", err)
+	}
+	if manualView.ID != "job-manual" || manualView.Kind != "script" ||
+		manualView.Schedule != "" || manualView.BaselineSchedule != "" || manualView.Overridden {
+		t.Fatalf("PATCH job-manual empty schedule mismatch: %+v", manualView)
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-manual", map[string]any{
+		"schedule":    "",
+		"description": "Updated manual script",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-manual empty schedule + description status=%d want 200 body=%s", st, string(raw))
+	}
+	var manualUpdated scheduledJobView
+	if err := json.Unmarshal(raw, &manualUpdated); err != nil {
+		t.Fatalf("decode updated job-manual: %v", err)
+	}
+	if manualUpdated.Schedule != "" || manualUpdated.Description != "Updated manual script" || !manualUpdated.Overridden {
+		t.Fatalf("updated job-manual mismatch: %+v", manualUpdated)
+	}
+
+	// Adding then clearing a schedule on an unscheduled manual script job also succeeds cleanly.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-manual", map[string]any{"schedule": "*/5 * * * *"})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-manual set schedule status=%d want 200 body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-manual", map[string]any{"schedule": ""})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-manual clear schedule status=%d want 200 body=%s", st, string(raw))
+	}
+	var manualCleared scheduledJobView
+	if err := json.Unmarshal(raw, &manualCleared); err != nil {
+		t.Fatalf("decode cleared job-manual: %v", err)
+	}
+	if manualCleared.Schedule != "" || manualCleared.Description != "Updated manual script" {
+		t.Fatalf("cleared job-manual mismatch: %+v", manualCleared)
+	}
+}
+
+func TestPatchProposalPreservesEvidenceTagWithoutBulletPrefix(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+
+	insertProp := func(p db.KnowledgeProposal) string {
+		t.Helper()
+		inserted, id, err := env.store.InsertKnowledgeProposal(ctx, p)
+		if err != nil || !inserted {
+			t.Fatalf("InsertKnowledgeProposal(%s): inserted=%v err=%v", p.SourceDedupKey, inserted, err)
+		}
+		return id
+	}
+
+	// 1. [P2-4] ProposedContent with [cue: ...] [ev: review:s1:t1] ... and NO leading "- " preserves [ev: review:s1:t1].
+	idWithCue := insertProp(db.KnowledgeProposal{
+		SourceKind:      "review_finding",
+		SourceDedupKey:  "p2-4:preserve-ev:with-cue",
+		Dimension:       "INV",
+		TargetKind:      "fact",
+		TargetPath:      knowledge.GlobalFactsFileName,
+		Title:           "Preserve evidence tag with cue",
+		Cue:             "internal/server/**",
+		Lesson:          "Original lesson text.",
+		Confidence:      "medium",
+		ProposedContent: "[cue: internal/server/**] [ev: review:s1:t1] [kind: review_lesson] [conf: medium] Original lesson text.",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "skipped",
+	})
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/proposals/"+idWithCue, map[string]any{
+		"lesson":     "Updated lesson preserving evidence tag.",
+		"confidence": "high",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH proposal (with cue) status=%d want 200 body=%s", st, string(raw))
+	}
+	var gotWithCue db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &gotWithCue); err != nil {
+		t.Fatalf("decode PATCH proposal (with cue): %v", err)
+	}
+	const wantWithCue = "[cue: internal/server/**] [ev: review:s1:t1] [kind: review_lesson] [conf: high] Updated lesson preserving evidence tag."
+	if gotWithCue.ProposedContent != wantWithCue || gotWithCue.LintStatus != "passed" || gotWithCue.LintReport != "ok" {
+		t.Fatalf("PATCH proposal (with cue) mismatch:\n got=%q (lint=%s:%s)\nwant=%q",
+			gotWithCue.ProposedContent, gotWithCue.LintStatus, gotWithCue.LintReport, wantWithCue)
+	}
+	dbWithCue, err := env.store.GetKnowledgeProposal(ctx, idWithCue)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(idWithCue): %v", err)
+	}
+	if dbWithCue.ProposedContent != wantWithCue {
+		t.Fatalf("SQLite proposal (with cue) ProposedContent = %q, want %q", dbWithCue.ProposedContent, wantWithCue)
+	}
+
+	// 2. [P2-4] ProposedContent starting directly with [ev: review:s1:t1] (no cue, no "- ") preserves both ev and kind.
+	idDirectEv := insertProp(db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "p2-4:preserve-ev:direct",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      knowledge.GlobalFactsFileName,
+		Title:           "Preserve direct evidence tag",
+		Cue:             "",
+		Lesson:          "Initial invariant lesson.",
+		Confidence:      "low",
+		ProposedContent: "[ev: review:s1:t1] [kind: invariant] [conf: low] Initial invariant lesson.",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "skipped",
+	})
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+idDirectEv, map[string]any{
+		"cue":        "internal/config/**",
+		"lesson":     "Updated invariant lesson.",
+		"confidence": "high",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH proposal (direct ev) status=%d want 200 body=%s", st, string(raw))
+	}
+	var gotDirectEv db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &gotDirectEv); err != nil {
+		t.Fatalf("decode PATCH proposal (direct ev): %v", err)
+	}
+	const wantDirectEv = "[cue: internal/config/**] [ev: review:s1:t1] [kind: invariant] [conf: high] Updated invariant lesson."
+	if gotDirectEv.ProposedContent != wantDirectEv || gotDirectEv.LintStatus != "passed" {
+		t.Fatalf("PATCH proposal (direct ev) mismatch:\n got=%q (lint=%s)\nwant=%q",
+			gotDirectEv.ProposedContent, gotDirectEv.LintStatus, wantDirectEv)
+	}
+	dbDirectEv, err := env.store.GetKnowledgeProposal(ctx, idDirectEv)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(idDirectEv): %v", err)
+	}
+	if dbDirectEv.ProposedContent != wantDirectEv {
+		t.Fatalf("SQLite proposal (direct ev) ProposedContent = %q, want %q", dbDirectEv.ProposedContent, wantDirectEv)
+	}
+
+	// 3. [P2-4] Fallback extraction when old cue had unbalanced brackets and no leading "- ".
+	idBadCue := insertProp(db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "p2-4:preserve-ev:bad-cue",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      knowledge.GlobalFactsFileName,
+		Title:           "Fix unbalanced cue preserving ev",
+		Cue:             "bad[cue",
+		Lesson:          "Broken cue lesson.",
+		Confidence:      "low",
+		ProposedContent: "[cue: bad[cue] [ev: review:s1:t1] [kind: invariant] [conf: low] Broken cue lesson.",
+		LintStatus:      "failed",
+		LintReport:      "unbalanced brackets",
+		CriticVerdict:   "skipped",
+	})
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+idBadCue, map[string]any{
+		"cue":    "internal/server/**",
+		"lesson": "Fixed cue lesson.",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH proposal (bad cue fix) status=%d want 200 body=%s", st, string(raw))
+	}
+	var gotFixedCue db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &gotFixedCue); err != nil {
+		t.Fatalf("decode PATCH proposal (bad cue fix): %v", err)
+	}
+	const wantFixedCue = "[cue: internal/server/**] [ev: review:s1:t1] [kind: invariant] [conf: low] Fixed cue lesson."
+	if gotFixedCue.ProposedContent != wantFixedCue || gotFixedCue.LintStatus != "passed" {
+		t.Fatalf("PATCH proposal (bad cue fix) mismatch:\n got=%q (lint=%s:%s)\nwant=%q",
+			gotFixedCue.ProposedContent, gotFixedCue.LintStatus, gotFixedCue.LintReport, wantFixedCue)
+	}
+	dbFixedCue, err := env.store.GetKnowledgeProposal(ctx, idBadCue)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(idBadCue): %v", err)
+	}
+	if dbFixedCue.ProposedContent != wantFixedCue {
+		t.Fatalf("SQLite proposal (bad cue fix) ProposedContent = %q, want %q", dbFixedCue.ProposedContent, wantFixedCue)
+	}
+
+	// 4. Negative check: rejected PATCH returns 422 invalid_proposal and leaves ProposedContent and bus untouched.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+idWithCue, map[string]any{
+		"confidence": "invalid",
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH proposal invalid confidence status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_proposal")
+	afterReject, err := env.store.GetKnowledgeProposal(ctx, idWithCue)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal after 422: %v", err)
+	}
+	if afterReject.ProposedContent != wantWithCue {
+		t.Fatalf("proposal ProposedContent mutated on 422: got %q, want %q", afterReject.ProposedContent, wantWithCue)
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected proposal PATCH = %d, want 0", n)
 	}
 }

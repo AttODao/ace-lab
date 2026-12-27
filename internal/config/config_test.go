@@ -2260,3 +2260,55 @@ func TestValidateCronSchedule(t *testing.T) {
 		}
 	})
 }
+
+func TestValidateDaemonConfigRejectsWebhookWithSchedule(t *testing.T) {
+	dir := isolateXDGEnv(t)
+
+	// Positive control: webhook with empty schedule and script with cron schedule are both accepted.
+	dc, _, _ := minimalValidBundle(t)
+	dc.ScheduledJobs = []ScheduledJobConfig{
+		{ID: "job-webhook-ok", Kind: "webhook", Schedule: "", Trigger: "forgejo:push"},
+		{ID: "job-script-ok", Kind: "script", Schedule: "*/5 * * * *", Command: []string{"true"}},
+	}
+	if err := ValidateDaemonConfig(&dc); err != nil {
+		t.Fatalf("ValidateDaemonConfig positive control err = %v, want nil", err)
+	}
+
+	// Negative [P2-1]: ValidateDaemonConfig rejects kind="webhook" with non-empty schedule.
+	dcBad, _, _ := minimalValidBundle(t)
+	dcBad.ScheduledJobs = []ScheduledJobConfig{
+		{ID: "job-webhook-cron", Kind: "webhook", Schedule: "*/5 * * * *", Trigger: "forgejo:push"},
+	}
+	err := ValidateDaemonConfig(&dcBad)
+	if !errors.Is(err, ErrInvalidConfig) {
+		t.Fatalf("ValidateDaemonConfig webhook with schedule err = %v, want ErrInvalidConfig", err)
+	}
+	if !strings.Contains(err.Error(), "webhook tasks cannot have a cron schedule") || !strings.Contains(err.Error(), "job-webhook-cron") {
+		t.Fatalf("ValidateDaemonConfig webhook with schedule err = %q, want webhook schedule error mentioning job-webhook-cron", err.Error())
+	}
+
+	// Boundary: LoadDaemonConfig on TOML [[scheduled_jobs]] with kind="webhook" and schedule="*/5 * * * *" also rejects.
+	badTOMLPath := writeTempFile(t, dir, "webhook-schedule.toml", `
+[[scheduled_jobs]]
+id = "job-webhook-toml"
+kind = "webhook"
+schedule = "*/5 * * * *"
+trigger = "forgejo:push"
+`)
+	_, loadErr := LoadDaemonConfig(badTOMLPath)
+	if !errors.Is(loadErr, ErrInvalidConfig) {
+		t.Fatalf("LoadDaemonConfig webhook with schedule err = %v, want ErrInvalidConfig", loadErr)
+	}
+	if !strings.Contains(loadErr.Error(), "webhook tasks cannot have a cron schedule") || !strings.Contains(loadErr.Error(), "job-webhook-toml") {
+		t.Fatalf("LoadDaemonConfig webhook with schedule err = %q, want webhook schedule error mentioning job-webhook-toml", loadErr.Error())
+	}
+
+	// Boundary: whitespace-only schedule on webhook is also rejected.
+	dcSpace, _, _ := minimalValidBundle(t)
+	dcSpace.ScheduledJobs = []ScheduledJobConfig{
+		{ID: "job-webhook-ws", Kind: "webhook", Schedule: "   "},
+	}
+	if wsErr := ValidateDaemonConfig(&dcSpace); !errors.Is(wsErr, ErrInvalidConfig) {
+		t.Fatalf("ValidateDaemonConfig webhook whitespace schedule err = %v, want ErrInvalidConfig", wsErr)
+	}
+}
