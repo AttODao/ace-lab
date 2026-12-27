@@ -916,7 +916,7 @@ func (m *WorkerManager) recordPreToolUseDenial(ctx context.Context, sessionID, t
 	if m.clock != nil {
 		nowUnix = m.clock.Now().Unix()
 	}
-	if _, err := m.store.InsertEvent(ctx, db.EventRecord{
+	seq, err := m.store.InsertEvent(ctx, db.EventRecord{
 		SessionID:         sid,
 		TurnSeq:           curTurn,
 		Layer:             2,
@@ -925,8 +925,24 @@ func (m *WorkerManager) recordPreToolUseDenial(ctx context.Context, sessionID, t
 		ErrorOrCmdExcerpt: sanitizedReason,
 		PayloadJSON:       &payloadStr,
 		CreatedAt:         nowUnix,
-	}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		log.Printf("acp: insert pre_tool_use tool_failure event for session %s tool %s: %v", sid, tool, err)
+	})
+	if err != nil {
+		if !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("acp: insert pre_tool_use tool_failure event for session %s tool %s: %v", sid, tool, err)
+		}
+		return
+	}
+	if m.bus != nil {
+		m.bus.Publish(notify.Event{
+			Seq:       seq,
+			SessionID: sid,
+			TurnSeq:   curTurn,
+			Layer:     2,
+			Kind:      "tool_failure",
+			Summary:   summary,
+			Payload:   payloadStr,
+			CreatedAt: nowUnix,
+		})
 	}
 }
 

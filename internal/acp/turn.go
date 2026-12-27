@@ -1026,7 +1026,7 @@ func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managed
 			}
 			payloadStr := string(payloadBytes)
 			summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("acp native tool %s failed", toolName), db.MaxEventSummaryBytes)
-			if _, err := m.store.InsertEvent(ctx, db.EventRecord{
+			seq, err := m.store.InsertEvent(ctx, db.EventRecord{
 				SessionID:         sid,
 				TurnSeq:           turnSeq,
 				Layer:             2,
@@ -1035,8 +1035,24 @@ func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managed
 				ErrorOrCmdExcerpt: errPreview,
 				PayloadJSON:       &payloadStr,
 				CreatedAt:         nowUnix,
-			}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				log.Printf("acp: insert tool_failure event for session %s tool %s: %v", sid, toolName, err)
+			})
+			if err != nil {
+				if !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					log.Printf("acp: insert tool_failure event for session %s tool %s: %v", sid, toolName, err)
+				}
+				continue
+			}
+			if m.bus != nil {
+				m.bus.Publish(notify.Event{
+					Seq:       seq,
+					SessionID: sid,
+					TurnSeq:   turnSeq,
+					Layer:     2,
+					Kind:      "tool_failure",
+					Summary:   summary,
+					Payload:   payloadStr,
+					CreatedAt: nowUnix,
+				})
 			}
 
 		case "completed":
@@ -1059,7 +1075,7 @@ func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managed
 			}
 			payloadStr := string(payloadBytes)
 			summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("acp native tool %s recovered", toolName), db.MaxEventSummaryBytes)
-			if _, err := m.store.InsertEvent(ctx, db.EventRecord{
+			seq, err := m.store.InsertEvent(ctx, db.EventRecord{
 				SessionID:   sid,
 				TurnSeq:     turnSeq,
 				Layer:       2,
@@ -1067,8 +1083,24 @@ func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managed
 				SummaryText: summary,
 				PayloadJSON: &payloadStr,
 				CreatedAt:   nowUnix,
-			}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-				log.Printf("acp: insert tool_recovery event for session %s tool %s: %v", sid, toolName, err)
+			})
+			if err != nil {
+				if !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+					log.Printf("acp: insert tool_recovery event for session %s tool %s: %v", sid, toolName, err)
+				}
+				continue
+			}
+			if m.bus != nil {
+				m.bus.Publish(notify.Event{
+					Seq:       seq,
+					SessionID: sid,
+					TurnSeq:   turnSeq,
+					Layer:     2,
+					Kind:      "tool_recovery",
+					Summary:   summary,
+					Payload:   payloadStr,
+					CreatedAt: nowUnix,
+				})
 			}
 		}
 	}
