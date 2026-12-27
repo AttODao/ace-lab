@@ -32,6 +32,7 @@
   let expectedFlowScroll = null;
   let lastBoardSize = { w: 600, h: 240 };
   let opsReflectRunning = false;
+  let proposalSourceFilter = 'all';
   let settingsLoadSeq = 0;
   const pendingProposalOps = new Set();
 
@@ -1462,7 +1463,28 @@
     if (k === 'gate_recovery') return 'orange';
     if (k === 'three_strike') return 'red';
     if (k === 'manual_reflect') return 'aqua';
+    if (k === 'tool_failure') return 'yellow';
+    if (k === 'human_unlock') return 'green';
+    if (k === 'visual_failure') return 'blue';
+    if (k === 'handoff_error') return 'orange';
+    if (k === 'post_apply_rollback') return 'red';
+    if (k === 'flow_repair') return 'aqua';
     return 'neutral';
+  }
+
+  function proposalSourceTitle(kind) {
+    const k = String(kind || '').toLowerCase();
+    if (k === 'review_finding') return 'Extracted from cross-model code review findings';
+    if (k === 'gate_recovery') return 'Extracted from a failed-to-passed verification gate recovery';
+    if (k === 'three_strike') return 'Extracted from a 3-strike gate failure lock';
+    if (k === 'manual_reflect') return 'Created from manual operational reflection';
+    if (k === 'tool_failure') return 'Extracted from recurring MCP/ACP tool failures';
+    if (k === 'human_unlock') return 'Extracted from operator 3-strike unlock guidance';
+    if (k === 'visual_failure') return 'Extracted from Stage B2 DOM or Stage B3 visual verification failures';
+    if (k === 'handoff_error') return 'Extracted from handoff error replies or failed verify probes';
+    if (k === 'post_apply_rollback') return 'Extracted from a post-apply probe failure rollback';
+    if (k === 'flow_repair') return 'Extracted from an auto-repaired Flow execution gate';
+    return `Learning source: ${String(kind || 'unknown')}`;
   }
 
   function proposalLintTone(status) {
@@ -1534,7 +1556,7 @@
 
     const badgesHTML = [
       `<span class="ops-badge ops-badge-${proposalDimensionTone(dim)}">${esc(dim)}</span>`,
-      `<span class="ops-badge ops-badge-${proposalSourceTone(sourceKind)}">${esc(sourceKind)}</span>`,
+      `<span class="ops-badge ops-badge-${proposalSourceTone(sourceKind)}" title="${esc(proposalSourceTitle(sourceKind))}">${esc(sourceKind)}</span>`,
       `<span class="ops-badge ops-badge-neutral">${esc(targetKind)}</span>`,
       `<span class="ops-badge ops-badge-${proposalLintTone(lintStatus)}">lint: ${esc(lintStatus)}</span>`,
       `<span class="ops-badge ops-badge-${proposalVerdictTone(criticVerdict)}">critic: ${esc(criticVerdict)}</span>`,
@@ -1700,8 +1722,29 @@
     const grandfathered = Array.isArray(kFlags.grandfathered_skills) ? kFlags.grandfathered_skills.join(', ') : '';
 
     const pendingProposalsCount = proposals.filter((p) => p && p.status === 'pending').length;
-    const proposalsHTML = proposals.length
-      ? proposals.map((p) => renderKnowledgeProposalItem(p)).join('')
+    const sourceCounts = new Map();
+    for (const p of proposals) {
+      if (!p || typeof p !== 'object') continue;
+      const sk = String(p.source_kind || 'manual_reflect');
+      sourceCounts.set(sk, (sourceCounts.get(sk) || 0) + 1);
+    }
+    if (proposals.length === 0 || (proposalSourceFilter !== 'all' && !sourceCounts.has(proposalSourceFilter))) {
+      proposalSourceFilter = 'all';
+    }
+    const proposalFiltersHTML = proposals.length > 0
+      ? `<div class="ops-proposal-filters ops-proposal-badges" role="group" aria-label="Filter proposals by source" style="padding: 4px 2px 6px;">` +
+        `<button type="button" class="btn ${proposalSourceFilter === 'all' ? 'soft-aqua active' : 'ghost'} sm" data-action="filter-proposals" data-source="all" aria-pressed="${proposalSourceFilter === 'all' ? 'true' : 'false'}">All (${proposals.length})</button>` +
+        Array.from(sourceCounts.entries()).map(([sk, cnt]) => {
+          const isActive = proposalSourceFilter === sk;
+          return `<button type="button" class="btn ${isActive ? 'soft-aqua active' : 'ghost'} sm" data-action="filter-proposals" data-source="${esc(sk)}" title="${esc(proposalSourceTitle(sk))}" aria-pressed="${isActive ? 'true' : 'false'}">${esc(sk)} (${cnt})</button>`;
+        }).join('') +
+        `</div>`
+      : '';
+    const visibleProposals = proposalSourceFilter === 'all'
+      ? proposals
+      : proposals.filter((p) => p && String(p.source_kind || 'manual_reflect') === proposalSourceFilter);
+    const proposalsHTML = visibleProposals.length
+      ? visibleProposals.map((p) => renderKnowledgeProposalItem(p)).join('')
       : `<div class="sb-empty">No pending proposals. Click Reflect to analyze recent review findings and gate recoveries.</div>`;
 
     host.innerHTML = `
@@ -1717,6 +1760,7 @@
             <button type="button" class="btn soft-aqua sm ops-reflect-btn" data-action="ops-reflect"${opsReflectRunning ? ' disabled' : ''}><span>${opsReflectRunning ? '↻ Reflecting…' : '↻ Reflect'}</span></button>
           </span>
         </div>
+        ${proposalFiltersHTML}
         <div class="ops-group">${proposalsHTML}</div>
       </div>
       <div>
@@ -2335,6 +2379,11 @@
         return AceLab.loadOps();
       }).catch((err) => showToast(err.message, true));
     },
+    'filter-proposals': (target) => {
+      const next = String((target && target.dataset && target.dataset.source) || 'all').trim() || 'all';
+      proposalSourceFilter = next;
+      if (state.view === 'ops') renderOpsView();
+    },
     'ops-reflect': (target) => {
       if (opsReflectRunning || (target && target.disabled)) return;
       opsReflectRunning = true;
@@ -2417,6 +2466,8 @@
     updateNowVisibilityFallback,
     renderFlowView,
     renderOpsView,
+    proposalSourceTone,
+    proposalSourceTitle,
     loadSettings,
     renderSettingsView,
     scrollToSettingsSection,

@@ -4188,6 +4188,235 @@ async function flush(ticks = 14) {
 	}
 }
 
+func TestEmbeddedSPAOpsProposalSourceBadgesAndFilters(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 1200, top: 0, bottom: 100, width: 1200, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+const calls = [];
+let currentProposals = [];
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    calls.push({ method, url });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300, status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj, text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: [], events_delta: [], latest_seq: 1
+      });
+    }
+    if (url === '/api/v1/ops' && method === 'GET') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], scheduled_jobs: [],
+        knowledge_proposals: currentProposals.map((p) => Object.assign({}, p)),
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} }
+      });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+(async () => {
+  await flush(14);
+  const AceLab = ctx.window.AceLab;
+  const clickHandlers = listeners.click || [];
+  const clickAction = (dataset) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? { dataset } : null }
+  }));
+  const clickView = (view) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
+  }));
+
+  // 1. Empty proposals list renders zero filter-proposals chrome.
+  clickView('ops');
+  await flush(12);
+  const emptyHTML = getEl('ops-host').innerHTML;
+  assert(!emptyHTML.includes('data-action="filter-proposals"'), 'empty proposals must not render filter pills chrome');
+
+  // 2. Populated proposals with all 6 new source_kinds + review_finding (8 total, 2x tool_failure).
+  const expectedTones = {
+    review_finding: 'purple',
+    tool_failure: 'yellow',
+    human_unlock: 'green',
+    visual_failure: 'blue',
+    handoff_error: 'orange',
+    post_apply_rollback: 'red',
+    flow_repair: 'aqua'
+  };
+  currentProposals = [
+    { id: 'prop-rf-1', dimension: 'INV', source_kind: 'review_finding', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'approved', status: 'pending', title: 'Review finding item', lesson: 'Check rows.Err.' },
+    { id: 'prop-tf-1', dimension: 'INV', source_kind: 'tool_failure', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Tool failure item 1', lesson: 'Avoid nonzero exit.' },
+    { id: 'prop-tf-2', dimension: 'INV', source_kind: 'tool_failure', target_kind: 'rule', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Tool failure item 2', lesson: 'Avoid policy denial.' },
+    { id: 'prop-hu-1', dimension: 'INV', source_kind: 'human_unlock', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Human unlock item', lesson: 'Always run gofmt.' },
+    { id: 'prop-vf-1', dimension: 'INV', source_kind: 'visual_failure', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Visual failure item', lesson: 'Preserve WCAG contrast.' },
+    { id: 'prop-he-1', dimension: 'DOM', source_kind: 'handoff_error', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Handoff error item', lesson: 'Release bound port before restart.' },
+    { id: 'prop-rb-1', dimension: 'INV', source_kind: 'post_apply_rollback', target_kind: 'gate', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Rollback item', lesson: 'Verify service probe before deploy.' },
+    { id: 'prop-fr-1', dimension: 'INV', source_kind: 'flow_repair', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Flow repair item', lesson: 'Check missing import before gate.' }
+  ];
+
+  await AceLab.loadOps();
+  await flush(10);
+  const allHTML = getEl('ops-host').innerHTML;
+
+  // Verify every source_kind badge renders exact tone class, non-empty tooltip title, and exact badge text.
+  for (const [kind, tone] of Object.entries(expectedTones)) {
+    assert.strictEqual(AceLab.proposalSourceTone(kind), tone, 'proposalSourceTone(' + kind + ') must be ' + tone);
+    const tip = AceLab.proposalSourceTitle(kind);
+    assert(typeof tip === 'string' && tip.length >= 10, 'proposalSourceTitle(' + kind + ') must be descriptive');
+    const badgeRe = new RegExp('<span class="ops-badge ops-badge-' + tone + '" title="([^"]+)">' + kind + '</span>');
+    const m = allHTML.match(badgeRe);
+    assert(m, 'Ops view missing source_kind badge for ' + kind + ' with tone ' + tone + ' and tooltip');
+    assert.strictEqual(m[1], tip, 'tooltip for ' + kind + ' must match proposalSourceTitle');
+  }
+
+  // Verify filter pills with counts rendered above proposals list.
+  assert(allHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (8)</button>'), 'All (8) filter pill active by default');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && allHTML.includes('>tool_failure (2)</button>'), 'tool_failure (2) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="human_unlock"') && allHTML.includes('>human_unlock (1)</button>'), 'human_unlock (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="visual_failure"') && allHTML.includes('>visual_failure (1)</button>'), 'visual_failure (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="handoff_error"') && allHTML.includes('>handoff_error (1)</button>'), 'handoff_error (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="post_apply_rollback"') && allHTML.includes('>post_apply_rollback (1)</button>'), 'post_apply_rollback (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="flow_repair"') && allHTML.includes('>flow_repair (1)</button>'), 'flow_repair (1) filter pill rendered');
+  assert.strictEqual((allHTML.match(/class="ops-proposal-item"/g) || []).length, 8, 'all 8 proposal items rendered initially');
+
+  // 3. Clicking a source_kind filter pill filters items purely client-side (0 fetches).
+  const fetchCountBeforeFilter = calls.length;
+  clickAction({ action: 'filter-proposals', source: 'tool_failure' });
+  const tfHTML = getEl('ops-host').innerHTML;
+  assert.strictEqual(calls.length, fetchCountBeforeFilter, 'client-side filter must fire 0 network requests');
+  assert.strictEqual((tfHTML.match(/class="ops-proposal-item"/g) || []).length, 2, 'tool_failure filter renders only 2 items');
+  assert(tfHTML.includes('data-proposal-id="prop-tf-1"') && tfHTML.includes('data-proposal-id="prop-tf-2"'), 'both tool_failure items displayed');
+  assert(!tfHTML.includes('data-proposal-id="prop-hu-1"') && !tfHTML.includes('data-proposal-id="prop-vf-1"') && !tfHTML.includes('data-proposal-id="prop-fr-1"'), 'non-matching source_kind items hidden');
+  assert(tfHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="false"'), 'All pill marked inactive when filtered');
+  assert(tfHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && tfHTML.includes('aria-pressed="true">tool_failure (2)</button>'), 'tool_failure pill marked active');
+
+  clickAction({ action: 'filter-proposals', source: 'human_unlock' });
+  const huHTML = getEl('ops-host').innerHTML;
+  assert.strictEqual((huHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'human_unlock filter renders only 1 item');
+  assert(huHTML.includes('data-proposal-id="prop-hu-1"') && !huHTML.includes('data-proposal-id="prop-tf-1"'), 'only human_unlock item displayed');
+
+  // 4. Clicking All restores all 8 proposal items.
+  clickAction({ action: 'filter-proposals', source: 'all' });
+  const restoredHTML = getEl('ops-host').innerHTML;
+  assert.strictEqual((restoredHTML.match(/class="ops-proposal-item"/g) || []).length, 8, 'clicking All restores all 8 proposal items');
+  assert(restoredHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (8)</button>'), 'All pill active again');
+
+  // 5. Stale active filter auto-resets to All on reload, and custom source_kind values are XSS-escaped.
+  clickAction({ action: 'filter-proposals', source: 'flow_repair' });
+  assert.strictEqual((getEl('ops-host').innerHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'flow_repair filter active');
+  currentProposals = [
+    { id: 'prop-xss-1', dimension: 'DOM', source_kind: '<img src=x onerror=alert(1)>', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Unknown source', lesson: 'Escaped source.' }
+  ];
+  await AceLab.loadOps();
+  await flush(10);
+  const resetHTML = getEl('ops-host').innerHTML;
+  assert.strictEqual((resetHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'stale filter auto-resets to All so remaining proposal is visible');
+  assert(resetHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (1)</button>'), 'All (1) active after stale filter reset');
+  assert(!resetHTML.includes('<img src=x onerror=alert(1)>') && resetHTML.includes('&lt;img src=x onerror=alert(1)&gt;'), 'custom source_kind XSS escaped across badge, tooltip, and pill');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "ops_proposal_filters_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write ops_proposal_filters_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA Ops Proposal Badges & Filters test failed: %v\n%s", cerr, string(out))
+	}
+}
+
 func extractMediaBlocks(cleanCSS, query string) []string {
 	re := regexp.MustCompile(`@media\s*` + regexp.QuoteMeta(query) + `\s*\{`)
 	locs := re.FindAllStringIndex(cleanCSS, -1)

@@ -6506,3 +6506,358 @@ func TestSettingsSynthesizedCatalogEffortsAndReadOnlyFilter(t *testing.T) {
 	}
 	assertAPIErrorEnvelope(t, errBody, "invalid_effort")
 }
+
+func TestMultiSourceReflectE2E(t *testing.T) {
+	type reflectE2EResp struct {
+		Created      int                    `json:"created"`
+		SkippedDedup int                    `json:"skipped_dedup"`
+		KeptBase     bool                   `json:"kept_base"`
+		LintFailed   int                    `json:"lint_failed"`
+		Proposals    []db.KnowledgeProposal `json:"proposals"`
+		SignalsSeen  map[string]int         `json:"signals_seen"`
+	}
+
+	callMCPToolOverIPC := func(t *testing.T, env *testEnv, sessionID, tok, toolName string, args map[string]any) (isErr bool, text string) {
+		t.Helper()
+		rpcPayload, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      toolName,
+				"arguments": args,
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal MCP tools/call %s: %v", toolName, err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", bytes.NewReader(rpcPayload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-ACE-Session-ID", sessionID)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		env.server.IPCHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("IPC MCP %s status=%d body=%s", toolName, rec.Code, rec.Body.String())
+		}
+		var rpcResp struct {
+			Result struct {
+				IsError bool `json:"isError"`
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+			} `json:"result"`
+			Error *struct {
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(rec.Body.Bytes(), &rpcResp); err != nil {
+			t.Fatalf("decode IPC MCP %s response: %v body=%s", toolName, err, rec.Body.String())
+		}
+		if rpcResp.Error != nil {
+			t.Fatalf("IPC MCP %s returned JSON-RPC error: %+v", toolName, rpcResp.Error)
+		}
+		if len(rpcResp.Result.Content) > 0 {
+			text = rpcResp.Result.Content[0].Text
+		}
+		return rpcResp.Result.IsError, text
+	}
+
+	t.Run("repeated_mcp_tool_failure_vs_single_noise", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf",
+			"title":              "MCP tool failure E2E",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+
+		tok, err := mcp.GenerateIPCToken()
+		if err != nil {
+			t.Fatalf("generate IPC token: %v", err)
+		}
+		prof := env.server.bundle.Profiles["default-prof"]
+		if err := env.mcpSrv.RegisterSession(sess.ID, tok, &mcp.SessionState{
+			Profile: prof,
+			Policy: policy.SessionContext{
+				SessionID:              sess.ID,
+				WorktreePath:           env.repoPF,
+				Mode:                   "act",
+				EditStrategyMode:       prof.EditStrategy.Mode,
+				BlockShellFileMutation: prof.EditStrategy.BlockShellFileMutation,
+			},
+			TurnSeq: 1,
+		}); err != nil {
+			t.Fatalf("register MCP session: %v", err)
+		}
+
+		// Two distinct recurring MCP failures (>= 2x each) + 1x single-occurrence noise error.
+		for i := range 2 {
+			if isErr, txt := callMCPToolOverIPC(t, env, sess.ID, tok, "ace_shell", map[string]any{"cmd": "exit 7"}); !isErr {
+				t.Fatalf("ace_shell exec_nonzero call #%d unexpectedly succeeded: %q", i+1, txt)
+			}
+			if isErr, txt := callMCPToolOverIPC(t, env, sess.ID, tok, "ace_shell", map[string]any{"cmd": "rm README.md"}); !isErr {
+				t.Fatalf("ace_shell policy_denied call #%d unexpectedly succeeded: %q", i+1, txt)
+			}
+		}
+		if isErr, txt := callMCPToolOverIPC(t, env, sess.ID, tok, "ace_read", map[string]any{"path": "README.md", "mode": "bogus"}); !isErr {
+			t.Fatalf("1x noise ace_read unexpectedly succeeded: %q", txt)
+		}
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/reflect", map[string]any{
+			"project_id": "pf",
+			"session_id": sess.ID,
+		})
+		if st != http.StatusOK {
+			t.Fatalf("POST /api/v1/ops/reflect status=%d body=%s", st, string(raw))
+		}
+		var resp reflectE2EResp
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode reflect response: %v body=%s", err, string(raw))
+		}
+		if resp.KeptBase || resp.SignalsSeen["tool_failures"] < 2 || resp.Created != 2 || len(resp.Proposals) != 2 {
+			t.Fatalf("unexpected tool_failure reflect response: %+v raw=%s", resp, string(raw))
+		}
+
+		var sawExecFact, sawPolicyRule bool
+		var noiseCount int
+		var execFactPropID string
+		for _, p := range resp.Proposals {
+			if p.SourceKind != "tool_failure" || p.LintStatus != "passed" {
+				t.Fatalf("unexpected proposal in tool_failure reflect: %+v", p)
+			}
+			if strings.Contains(p.Lesson, "ace_read") || strings.Contains(p.EvidenceJSON, "ace_read") {
+				noiseCount++
+			}
+			if p.TargetKind == "fact" && strings.Contains(p.Lesson, "exec_nonzero") {
+				sawExecFact = true
+				execFactPropID = p.ID
+			}
+			if p.TargetKind == "rule" && strings.Contains(p.Lesson, "policy_denied") {
+				sawPolicyRule = true
+			}
+		}
+		if noiseCount != 0 {
+			t.Fatalf("1x noise tool failure produced %d proposals, want 0 (%+v)", noiseCount, resp.Proposals)
+		}
+		if !sawExecFact || !sawPolicyRule {
+			t.Fatalf("missing expected recurring tool_failure proposals: execFact=%v policyRule=%v (%+v)", sawExecFact, sawPolicyRule, resp.Proposals)
+		}
+
+		// Approving the INV fact tool_failure proposal commits [kind: invariant] into .ace/facts.md.
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+execFactPropID+"/approve", map[string]any{})
+		if st != http.StatusOK {
+			t.Fatalf("approve tool_failure fact proposal status=%d body=%s", st, string(raw))
+		}
+		factsBytes, err := os.ReadFile(filepath.Join(env.repoPF, ".ace", "facts.md"))
+		if err != nil {
+			t.Fatalf("read committed .ace/facts.md: %v", err)
+		}
+		if !strings.Contains(string(factsBytes), "[kind: invariant]") || !strings.Contains(string(factsBytes), "exec_nonzero") {
+			t.Fatalf("expected [kind: invariant] tool_failure fact in .ace/facts.md, got:\n%s", string(factsBytes))
+		}
+	})
+
+	t.Run("three_strike_human_unlock_reflect_and_approve", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		ctx := context.Background()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf",
+			"title":              "3-strike human unlock E2E",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+
+		if _, err := env.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET consecutive_gate_failures = 3, attention_state = 'blocked', attention_summary = '3 consecutive gate failures' WHERE id = ?;`,
+			sess.ID,
+		); err != nil {
+			t.Fatalf("lock session with 3 strikes: %v", err)
+		}
+
+		const guidance = "Always run gofmt and unit tests before tagging repository commits."
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/unlock", map[string]any{
+			"guidance": guidance,
+		})
+		if st != http.StatusOK {
+			t.Fatalf("POST /unlock status=%d body=%s", st, string(raw))
+		}
+		var unlockResp struct {
+			Unlocked                bool `json:"unlocked"`
+			ConsecutiveGateFailures int  `json:"consecutive_gate_failures"`
+		}
+		if err := json.Unmarshal(raw, &unlockResp); err != nil {
+			t.Fatalf("decode /unlock response: %v", err)
+		}
+		if !unlockResp.Unlocked || unlockResp.ConsecutiveGateFailures != 0 {
+			t.Fatalf("unexpected /unlock response: %+v", unlockResp)
+		}
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/reflect", map[string]any{
+			"project_id": "pf",
+			"session_id": sess.ID,
+		})
+		if st != http.StatusOK {
+			t.Fatalf("POST /api/v1/ops/reflect status=%d body=%s", st, string(raw))
+		}
+		var resp reflectE2EResp
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode reflect response: %v body=%s", err, string(raw))
+		}
+		if resp.KeptBase || resp.SignalsSeen["human_unlocks"] != 1 || resp.Created != 1 || len(resp.Proposals) != 1 {
+			t.Fatalf("unexpected human_unlock reflect response: %+v raw=%s", resp, string(raw))
+		}
+		prop := resp.Proposals[0]
+		if prop.SourceKind != "human_unlock" || prop.TargetKind != "fact" || prop.Dimension != "INV" || prop.LintStatus != "passed" || prop.Lesson != guidance {
+			t.Fatalf("unexpected human_unlock proposal: %+v", prop)
+		}
+
+		// Approve the reflected human_unlock proposal and verify commit to .ace/facts.md.
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+prop.ID+"/approve", map[string]any{})
+		if st != http.StatusOK {
+			t.Fatalf("POST /proposals/%s/approve status=%d body=%s", prop.ID, st, string(raw))
+		}
+		var approved db.KnowledgeProposal
+		if err := json.Unmarshal(raw, &approved); err != nil {
+			t.Fatalf("decode approved proposal: %v", err)
+		}
+		if approved.Status != "applied" || approved.AppliedRef == nil || strings.TrimSpace(*approved.AppliedRef) == "" {
+			t.Fatalf("unexpected approved human_unlock proposal: %+v", approved)
+		}
+		factsPath := filepath.Join(env.repoPF, ".ace", "facts.md")
+		factsBytes, err := os.ReadFile(factsPath)
+		if err != nil {
+			t.Fatalf("read .ace/facts.md after reflected human_unlock approve: %v", err)
+		}
+		if !strings.Contains(string(factsBytes), guidance) {
+			t.Fatalf(".ace/facts.md missing approved human_unlock guidance:\n%s", string(factsBytes))
+		}
+
+		// Verify handleApproveProposal maps untagged human_unlock fact proposals to [kind: invariant] in .ace/facts.md.
+		pfID := "pf"
+		const invGuidance = "Keep SQLite foreign_keys enabled on both writer and reader pools."
+		inserted, invPropID, err := env.store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			ProjectID:       &pfID,
+			SessionID:       &sess.ID,
+			SourceKind:      "human_unlock",
+			SourceDedupKey:  "human_unlock:e2e:inv-fallback",
+			Dimension:       "INV",
+			TargetKind:      "fact",
+			TargetPath:      knowledge.FactsFileRelPath,
+			Title:           "Human unlock invariant fact",
+			Lesson:          invGuidance,
+			EvidenceJSON:    `{"source":"human_unlock"}`,
+			Confidence:      "high",
+			ProposedContent: invGuidance,
+			LintStatus:      "passed",
+			LintReport:      "ok",
+			Status:          "pending",
+			CreatedAt:       env.clock.Now().Unix(),
+		})
+		if err != nil || !inserted {
+			t.Fatalf("insert untagged human_unlock proposal: inserted=%v err=%v", inserted, err)
+		}
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+invPropID+"/approve", map[string]any{})
+		if st != http.StatusOK {
+			t.Fatalf("approve untagged human_unlock proposal status=%d body=%s", st, string(raw))
+		}
+		factsBytes, err = os.ReadFile(factsPath)
+		if err != nil {
+			t.Fatalf("read .ace/facts.md after invariant human_unlock approve: %v", err)
+		}
+		wantLinePart := "[kind: invariant] [conf: high] " + invGuidance
+		if !strings.Contains(string(factsBytes), wantLinePart) {
+			t.Fatalf("expected %q in .ace/facts.md, got:\n%s", wantLinePart, string(factsBytes))
+		}
+	})
+
+	t.Run("handoff_reply_error_intent_reflect", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf",
+			"title":              "Handoff error reflect E2E",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+
+		const errLogText = "Service restart failed with address already in use on port 8790"
+		insertCard := func(cardID string, replies []mcp.QuickReply) {
+			t.Helper()
+			card := mcp.HandoffCardPayload{
+				CardID:       cardID,
+				Title:        "Apply host change",
+				Reason:       "Operator confirmation required",
+				QuickReplies: replies,
+			}
+			cardRaw, merr := json.Marshal(card)
+			if merr != nil {
+				t.Fatalf("marshal card %s: %v", cardID, merr)
+			}
+			if _, eerr := env.store.Writer().Exec(
+				`INSERT INTO handoff_cards(id, session_id, status, card_json, created_at) VALUES (?, ?, 'pending', ?, ?);`,
+				cardID, sess.ID, string(cardRaw), env.clock.Now().Unix(),
+			); eerr != nil {
+				t.Fatalf("insert card %s: %v", cardID, eerr)
+			}
+		}
+
+		insertCard("card-ho-err", []mcp.QuickReply{
+			{ID: "err", Label: "Failed", ReplyText: errLogText, Intent: "error", ActionMode: "send", RunVerifyProbe: false},
+			{ID: "ok", Label: "Done", ReplyText: "Completed without issue", Intent: "confirm", ActionMode: "send", RunVerifyProbe: false},
+		})
+		insertCard("card-ho-ok", []mcp.QuickReply{
+			{ID: "ok", Label: "Done", ReplyText: "Verified service healthy after apply", Intent: "confirm", ActionMode: "send", RunVerifyProbe: false},
+		})
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/handoff-reply", map[string]any{
+			"card_id":  "card-ho-err",
+			"reply_id": "err",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("POST /handoff-reply error intent status=%d body=%s", st, string(raw))
+		}
+		// Non-error confirm reply must produce 0 handoff_error proposals.
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/handoff-reply", map[string]any{
+			"card_id":  "card-ho-ok",
+			"reply_id": "ok",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("POST /handoff-reply confirm intent status=%d body=%s", st, string(raw))
+		}
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/reflect", map[string]any{
+			"project_id": "pf",
+			"session_id": sess.ID,
+		})
+		if st != http.StatusOK {
+			t.Fatalf("POST /api/v1/ops/reflect status=%d body=%s", st, string(raw))
+		}
+		var resp reflectE2EResp
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode reflect response: %v body=%s", err, string(raw))
+		}
+		if resp.KeptBase || resp.SignalsSeen["handoff_errors"] != 1 || resp.Created != 1 || len(resp.Proposals) != 1 {
+			t.Fatalf("unexpected handoff_error reflect response: %+v raw=%s", resp, string(raw))
+		}
+		prop := resp.Proposals[0]
+		if prop.SourceKind != "handoff_error" || prop.TargetKind != "fact" || prop.LintStatus != "passed" || prop.Lesson != errLogText {
+			t.Fatalf("unexpected handoff_error proposal: %+v", prop)
+		}
+	})
+}
