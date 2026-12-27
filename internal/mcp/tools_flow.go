@@ -51,6 +51,14 @@ type FlowCreateRequest struct {
 	Start            bool
 }
 
+// FlowAddNodesRequest carries a validated ace_flow_add_nodes request to FlowController.
+type FlowAddNodesRequest struct {
+	RunID string
+	Nodes []FlowNodeSpec
+	Edges []FlowEdgeSpec
+	Start bool
+}
+
 // FlowNodeInfo is the normalized node snapshot returned by ace_flow_* tools.
 type FlowNodeInfo struct {
 	ID                      string  `json:"id"`
@@ -69,6 +77,10 @@ type FlowNodeInfo struct {
 	ConsecutiveGateFailures int     `json:"consecutive_gate_failures"`
 	ErrorSummary            string  `json:"error_summary,omitempty"`
 	LastSummary             string  `json:"last_summary,omitempty"`
+	StartedAt               *int64  `json:"started_at,omitempty"`
+	FinishedAt              *int64  `json:"finished_at,omitempty"`
+	ExitCode                *int    `json:"exit_code,omitempty"`
+	GitBranch               string  `json:"git_branch,omitempty"`
 }
 
 // FlowRunInfo is the normalized Flow DAG run snapshot returned by ace_flow_* tools.
@@ -120,6 +132,7 @@ type FlowNodeActionResult struct {
 // multi-wave Flow DAG runs without importing internal/flow.
 type FlowController interface {
 	CreateAndStart(ctx context.Context, req FlowCreateRequest) (FlowRunInfo, error)
+	AddNodes(ctx context.Context, req FlowAddNodesRequest) (FlowRunInfo, error)
 	ListRuns(ctx context.Context, activeOnly bool, originSessionID string) ([]FlowRunSummary, error)
 	GetRun(ctx context.Context, runID string) (FlowRunInfo, error)
 	WaitRun(ctx context.Context, runID string, timeout time.Duration, stopOnFailure bool) (FlowRunInfo, error)
@@ -134,6 +147,45 @@ func isStandardPreset(profile config.ModelBehaviorProfile) bool {
 		preset = "standard"
 	}
 	return preset == "standard"
+}
+
+func flowNodesInputSchema() map[string]any {
+	return map[string]any{
+		"type":     "array",
+		"minItems": 1,
+		"items": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"id":            map[string]any{"type": "string", "description": "Unique safe node identifier (e.g. 'impl', 'test')."},
+				"kind":          map[string]any{"type": "string", "enum": []string{"agent", "exec", "select"}, "description": "Node kind: 'agent' runs an ACP worker in an isolated worktree; 'exec' runs a command with 0 ACP slots; 'select' joins >= 2 probe branches (0-token single winner or quota-guarded anonymous selection)."},
+				"project_id":    map[string]any{"type": "string", "description": "Configured project ID (defaults to session primary project)."},
+				"repo_path":     map[string]any{"type": "string", "description": "Optional repository path (defaults to project_id's configured root_path)."},
+				"lock_class":    map[string]any{"type": "string", "description": "Concurrency class for exec nodes: 'light' (default), 'heavy', or 'device:<name>'."},
+				"backend":       map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
+				"title":         map[string]any{"type": "string"},
+				"prompt_spec":   map[string]any{"type": "string", "description": "Task instructions for kind='agent', shell command for kind='exec', or selection criteria for kind='select'."},
+				"argv":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				"env":           map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
+				"resource_lock": map[string]any{"type": "string"},
+				"depends_on":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"required": []string{"id", "title", "prompt_spec"},
+		},
+	}
+}
+
+func flowEdgesInputSchema() map[string]any {
+	return map[string]any{
+		"type": "array",
+		"items": map[string]any{
+			"type": "object",
+			"properties": map[string]any{
+				"from": map[string]any{"type": "string"},
+				"to":   map[string]any{"type": "string"},
+			},
+			"required": []string{"from", "to"},
+		},
+	}
 }
 
 func flowToolSpecs() []ToolSpec {
@@ -154,39 +206,8 @@ func flowToolSpecs() []ToolSpec {
 							"primary_project_id": map[string]any{"type": "string", "description": "Optional project ID (defaults to current session project)."},
 							"linked_project_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 							"start":              map[string]any{"type": "boolean", "description": "Start executing immediately (default true)."},
-							"nodes": map[string]any{
-								"type":     "array",
-								"minItems": 1,
-								"items": map[string]any{
-									"type": "object",
-									"properties": map[string]any{
-										"id":            map[string]any{"type": "string", "description": "Unique safe node identifier (e.g. 'impl', 'test')."},
-										"kind":          map[string]any{"type": "string", "enum": []string{"agent", "exec", "select"}, "description": "Node kind: 'agent' runs an ACP worker in an isolated worktree; 'exec' runs a command with 0 ACP slots; 'select' joins >= 2 probe branches (0-token single winner or quota-guarded anonymous selection)."},
-										"project_id":    map[string]any{"type": "string", "description": "Configured project ID (defaults to session primary project)."},
-										"repo_path":     map[string]any{"type": "string", "description": "Optional repository path (defaults to project_id's configured root_path)."},
-										"lock_class":    map[string]any{"type": "string", "description": "Concurrency class for exec nodes: 'light' (default), 'heavy', or 'device:<name>'."},
-										"backend":       map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
-										"title":         map[string]any{"type": "string"},
-										"prompt_spec":   map[string]any{"type": "string", "description": "Task instructions for kind='agent', shell command for kind='exec', or selection criteria for kind='select'."},
-										"argv":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-										"env":           map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
-										"resource_lock": map[string]any{"type": "string"},
-										"depends_on":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
-									},
-									"required": []string{"id", "title", "prompt_spec"},
-								},
-							},
-							"edges": map[string]any{
-								"type": "array",
-								"items": map[string]any{
-									"type": "object",
-									"properties": map[string]any{
-										"from": map[string]any{"type": "string"},
-										"to":   map[string]any{"type": "string"},
-									},
-									"required": []string{"from", "to"},
-								},
-							},
+							"nodes":              flowNodesInputSchema(),
+							"edges":              flowEdgesInputSchema(),
 						},
 						"required": []string{"title", "nodes"},
 					},
@@ -194,6 +215,31 @@ func flowToolSpecs() []ToolSpec {
 			},
 			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 				return s.toolFlowCreate(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_flow_add_nodes",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_flow_add_nodes",
+					Description: "Dynamically append new DAG nodes and dependency edges to an existing non-cancelled Flow run (live-injected into active runs or reopening completed/failed runs when start=true).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"run_id": map[string]any{"type": "string", "description": "Flow run ID (optional; defaults to current session's active_flow_run_id)."},
+							"nodes":  flowNodesInputSchema(),
+							"edges":  flowEdgesInputSchema(),
+							"start":  map[string]any{"type": "boolean", "description": "Start/resume executing immediately if not live-injected into an active run (default true)."},
+						},
+						"required": []string{"nodes"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolFlowAddNodes(ctx, state, rawArgs)
 			},
 		},
 		{
@@ -436,6 +482,80 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 	out, merr := json.Marshal(info)
 	if merr != nil {
 		return fmt.Sprintf("ace_flow_create: marshal result: %v", merr), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	fc := s.flowController()
+	if fc == nil {
+		return "ace_flow_add_nodes: flow controller not configured", true
+	}
+	state.mu.Lock()
+	pctx := state.Policy
+	isFlowWorker := state.IsFlowWorker
+	state.mu.Unlock()
+
+	if isFlowWorker {
+		return "ace_flow_add_nodes: refused inside an active flow worker node; execute this node directly in your assigned worktree", true
+	}
+	if pctx.Mode == "ask_plan" || pctx.EditStrategyMode == edit.ModeReadOnly {
+		return "ace_flow_add_nodes: refused in read-only / ask_plan mode; switch to act mode to modify a flow", true
+	}
+	if pctx.ConsecutiveGateFailures >= 3 {
+		return "ace_flow_add_nodes: refused while 3-strike edit hard lock is active; unlock session first", true
+	}
+
+	var args struct {
+		RunID string         `json:"run_id"`
+		Nodes []FlowNodeSpec `json:"nodes"`
+		Edges []FlowEdgeSpec `json:"edges"`
+		Start *bool          `json:"start"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_flow_add_nodes: " + err.Error(), true
+	}
+	if len(args.Nodes) == 0 {
+		return "ace_flow_add_nodes: nodes must be non-empty", true
+	}
+
+	nodes := make([]FlowNodeSpec, len(args.Nodes))
+	for i, n := range args.Nodes {
+		kind := strings.TrimSpace(n.Kind)
+		if kind == "" {
+			kind = "agent"
+		}
+		switch kind {
+		case "agent", "exec", "select":
+		default:
+			return fmt.Sprintf("ace_flow_add_nodes: node %q unsupported kind %q (must be agent, exec, or select)", strings.TrimSpace(n.ID), kind), true
+		}
+		n.Kind = kind
+		nodes[i] = n
+	}
+
+	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
+	if err != nil {
+		return fmt.Sprintf("ace_flow_add_nodes: %v", err), true
+	}
+
+	start := true
+	if args.Start != nil {
+		start = *args.Start
+	}
+
+	info, err := fc.AddNodes(ctx, FlowAddNodesRequest{
+		RunID: runID,
+		Nodes: nodes,
+		Edges: args.Edges,
+		Start: start,
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_flow_add_nodes: %v", err), true
+	}
+	out, merr := json.Marshal(info)
+	if merr != nil {
+		return fmt.Sprintf("ace_flow_add_nodes: marshal result: %v", merr), true
 	}
 	return string(out), false
 }

@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -103,9 +104,11 @@ type controllableFlowExecBackend struct {
 	gateRelease chan struct{}
 	doneCmd     string
 	doneCh      chan struct{}
+	execCount   atomic.Int64
 }
 
 func (b *controllableFlowExecBackend) SubmitOrRun(ctx context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+	b.execCount.Add(1)
 	b.mu.Lock()
 	isGate := b.gateCmd != "" && req.Cmd == b.gateCmd
 	started := b.gateStarted
@@ -965,5 +968,677 @@ func TestBootstrapInitialZeroAfterSeqSkipsEventsDeltaPayloadLoad(t *testing.T) {
 	}
 	if incremental.LatestSeq != lastSeq {
 		t.Fatalf("incremental latest_seq = %d, want %d", incremental.LatestSeq, lastSeq)
+	}
+}
+
+func TestPostFlowAddNodesHTTPContract(t *testing.T) {
+	be := &controllableFlowExecBackend{
+		doneCmd: "cmd-n3",
+		doneCh:  make(chan struct{}, 2),
+	}
+	env := newTestEnv(t, envConfig{withFlowBackend: be})
+
+	countRunRows := func(runID string) (int, int) {
+		t.Helper()
+		var nodesN, edgesN int
+		if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM flow_nodes WHERE run_id = ?;`, runID).Scan(&nodesN); err != nil {
+			t.Fatalf("count flow_nodes(%s): %v", runID, err)
+		}
+		if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM flow_edges WHERE run_id = ?;`, runID).Scan(&edgesN); err != nil {
+			t.Fatalf("count flow_edges(%s): %v", runID, err)
+		}
+		return nodesN, edgesN
+	}
+
+	// Create base run without starting.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "flow-add-base",
+		"primary_project_id": "pf",
+		"title":              "Add Nodes Base",
+		"start":              false,
+		"nodes": []map[string]any{
+			{"id": "an-1", "kind": "exec", "title": "Step 1", "prompt_spec": "cmd-n1"},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create base flow status=%d body=%s", st, string(raw))
+	}
+
+	// 1. Happy path with start: false -> 201, inherits primary_project_id & repo_path, 0 execs launched.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-base/nodes", map[string]any{
+		"start": false,
+		"nodes": []map[string]any{
+			{"id": "an-2", "kind": "exec", "title": "Step 2", "prompt_spec": "cmd-n2"},
+		},
+		"edges": []map[string]any{
+			{"from": "an-1", "to": "an-2"},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /nodes start=false status=%d want 201 body=%s", st, string(raw))
+	}
+	var addedNoStart flowRunJSON
+	if err := json.Unmarshal(raw, &addedNoStart); err != nil {
+		t.Fatalf("decode start=false response: %v", err)
+	}
+	if addedNoStart.TotalWaves != 2 || len(addedNoStart.Nodes) != 2 || len(addedNoStart.Edges) != 1 {
+		t.Fatalf("unexpected graph after start=false add: %+v", addedNoStart)
+	}
+	if addedNoStart.Nodes[1].ID != "an-2" || addedNoStart.Nodes[1].ProjectID == nil || *addedNoStart.Nodes[1].ProjectID != "pf" || addedNoStart.Nodes[1].RepoPath != env.repoPF || addedNoStart.Nodes[1].Status != "queued" {
+		t.Fatalf("expected an-2 to inherit project pf & repoPF and remain queued, got %+v", addedNoStart.Nodes[1])
+	}
+	if got := be.execCount.Load(); got != 0 {
+		t.Fatalf("start=false executed %d nodes, want 0", got)
+	}
+
+	// Mark an-1 & an-2 done and run completed so default start=true reopens and executes an-3 via launchResumeFlowAsync.
+	if _, err := env.store.Writer().Exec(`
+		UPDATE flow_nodes SET status = 'done', completed_order = 1 WHERE run_id = 'flow-add-base' AND id = 'an-1';
+		UPDATE flow_nodes SET status = 'done', completed_order = 2 WHERE run_id = 'flow-add-base' AND id = 'an-2';
+		UPDATE flow_runs SET status = 'completed', current_wave = 2, finished_at = ? WHERE id = 'flow-add-base';`,
+		env.clock.Now().Unix(),
+	); err != nil {
+		t.Fatalf("mark base completed: %v", err)
+	}
+
+	// 2. Happy path with start omitted (defaults to true) -> 201 and async execution completes an-3.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-base/nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "an-3", "kind": "exec", "title": "Step 3", "prompt_spec": "cmd-n3", "depends_on": []string{"an-2"}},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /nodes default start=true status=%d want 201 body=%s", st, string(raw))
+	}
+	var addedDefaultStart flowRunJSON
+	if err := json.Unmarshal(raw, &addedDefaultStart); err != nil {
+		t.Fatalf("decode default start response: %v", err)
+	}
+	if addedDefaultStart.TotalWaves != 3 || len(addedDefaultStart.Nodes) != 3 {
+		t.Fatalf("unexpected graph after default start add: %+v", addedDefaultStart)
+	}
+	select {
+	case <-be.doneCh:
+	case <-time.After(5 * time.Second):
+		t.Fatal("default start=true did not execute newly added node an-3")
+	}
+
+	// Wait for flow-add-base to settle to completed via EventBus.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		rv, gerr := env.flowEng.GetRun(context.Background(), "flow-add-base")
+		if gerr != nil {
+			t.Fatalf("GetRun: %v", gerr)
+		}
+		if rv.Status == "completed" {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("flow-add-base status=%q, want completed", rv.Status)
+		}
+		sub := env.bus.Subscribe(8)
+		select {
+		case <-sub.C():
+		case <-time.After(50 * time.Millisecond):
+		}
+		sub.Close()
+	}
+
+	// 3. Rejection paths: assert exact HTTP status, error code, and ZERO DB/exec side effects!
+	nodesBefore, edgesBefore := countRunRows("flow-add-base")
+	execsBefore := be.execCount.Load()
+
+	// 3a. Unknown run -> 404 not_found.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/no-such-run/nodes", map[string]any{
+		"nodes": []map[string]any{{"id": "x1", "kind": "exec", "prompt_spec": "echo x"}},
+	})
+	if st != http.StatusNotFound {
+		t.Fatalf("unknown run status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	// 3b. Cycle -> 422 cycle_detected.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-base/nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "cyc-a", "kind": "exec", "prompt_spec": "echo a", "depends_on": []string{"cyc-b"}},
+			{"id": "cyc-b", "kind": "exec", "prompt_spec": "echo b", "depends_on": []string{"cyc-a"}},
+		},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("cycle status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "cycle_detected")
+
+	// 3c. Invalid repo_path -> 422 invalid_repo_path.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-base/nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "bad-repo", "kind": "exec", "repo_path": "/etc", "prompt_spec": "echo bad"},
+		},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("invalid repo_path status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_repo_path")
+
+	// 3d. Unknown project_id -> 422 unknown_project.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-base/nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "bad-proj", "kind": "exec", "project_id": "nonexistent", "prompt_spec": "echo bad"},
+		},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("unknown project_id status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "unknown_project")
+
+	// 3e. Empty nodes -> 422 invalid_node_spec.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-base/nodes", map[string]any{
+		"nodes": []map[string]any{},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("empty nodes status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_node_spec")
+
+	// 3f. Draining -> 503 draining (default start=true).
+	env.server.SetDraining(true)
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-base/nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "drain-n", "kind": "exec", "prompt_spec": "echo drain"},
+		},
+	})
+	env.server.SetDraining(false)
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("draining status=%d want 503 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "draining")
+
+	nodesAfter, edgesAfter := countRunRows("flow-add-base")
+	if nodesAfter != nodesBefore || edgesAfter != edgesBefore || be.execCount.Load() != execsBefore {
+		t.Fatalf("rejected requests caused side effects: nodes %d->%d edges %d->%d execs %d->%d",
+			nodesBefore, nodesAfter, edgesBefore, edgesAfter, execsBefore, be.execCount.Load())
+	}
+
+	// 3g. Cancelled run -> 409 invalid_node_state and 0 rows added.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":    "flow-add-canceled",
+		"title": "Cancelled Target",
+		"nodes": []map[string]any{{"id": "cn-1", "kind": "exec", "prompt_spec": "echo c"}},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create cancel target status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-canceled/cancel", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("cancel target status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-add-canceled/nodes", map[string]any{
+		"nodes": []map[string]any{{"id": "cn-2", "kind": "exec", "prompt_spec": "echo c2"}},
+	})
+	if st != http.StatusConflict {
+		t.Fatalf("cancelled run add status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_node_state")
+	cNodes, cEdges := countRunRows("flow-add-canceled")
+	if cNodes != 1 || cEdges != 0 {
+		t.Fatalf("cancelled run mutated on rejection: nodes=%d edges=%d, want 1 0", cNodes, cEdges)
+	}
+}
+
+func TestGetFlowNodeDetailAndCrossRunIDOR(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	ctx := context.Background()
+	nowUnix := env.clock.Now().Unix()
+
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "flow-detail-a",
+		"primary_project_id": "pf",
+		"title":              "Detail Run A",
+		"nodes": []map[string]any{
+			{"id": "det-up", "kind": "agent", "title": "Upstream Plan", "prompt_spec": "plan"},
+			{
+				"id":          "det-mid",
+				"kind":        "exec",
+				"title":       "Middle Exec",
+				"prompt_spec": "run tests",
+				"argv":        []string{"curl", "--token=ghp_1234567890abcdefghij123456"},
+				"env":         map[string]string{"CI": "true", "API_SECRET": "mid-secret-val"},
+				"depends_on":  []string{"det-up"},
+			},
+			{"id": "det-down", "kind": "exec", "title": "Downstream Ship", "prompt_spec": "ship", "depends_on": []string{"det-mid"}},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create flow-detail-a status=%d body=%s", st, string(raw))
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "flow-detail-b",
+		"primary_project_id": "df",
+		"title":              "Detail Run B",
+		"nodes": []map[string]any{
+			{"id": "det-other", "kind": "exec", "title": "Other Run Node", "prompt_spec": "echo b"},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create flow-detail-b status=%d body=%s", st, string(raw))
+	}
+
+	explicitSID := "ws-det-mid-explicit"
+	fallbackSID := "flow:flow-detail-a:det-mid"
+	repairSID := "flow:flow-detail-a:det-mid-repair"
+	for _, srec := range []db.SessionRecord{
+		{
+			ID: explicitSID, Title: "Explicit Worker Session", Source: "flow", TaskKind: "feature", Mode: "act",
+			WorktreePath: env.repoPF, RoleID: "implementer", EngineID: "eng-a", ModelID: "model-a", Effort: "high",
+			BehaviorProfileID: "default-prof", AttentionState: "idle", UpdatedAt: nowUnix + 5,
+		},
+		{
+			ID: fallbackSID, Title: "Fallback Exec Session", Source: "flow", TaskKind: "ops", Mode: "act",
+			WorktreePath: env.repoPF, RoleID: "implementer", EngineID: "eng-b", ModelID: "model-b", Effort: "low",
+			BehaviorProfileID: "default-prof", AttentionState: "running", UpdatedAt: nowUnix + 2,
+		},
+		{
+			ID: repairSID, Title: "Repair Session", Source: "flow", TaskKind: "bugfix", Mode: "act",
+			WorktreePath: env.repoPF, RoleID: "implementer", EngineID: "eng-a", ModelID: "model-a",
+			BehaviorProfileID: "default-prof", AttentionState: "idle", UpdatedAt: nowUnix + 3,
+		},
+	} {
+		if err := env.store.InsertSession(ctx, srec); err != nil {
+			t.Fatalf("InsertSession(%s): %v", srec.ID, err)
+		}
+	}
+	if _, err := env.store.Writer().Exec(
+		`UPDATE sessions SET turn_count = 3, context_usage_pct = 42 WHERE id = ?;`, explicitSID,
+	); err != nil {
+		t.Fatalf("update explicit session metrics: %v", err)
+	}
+
+	if _, err := env.store.Writer().Exec(`
+		UPDATE flow_nodes
+		SET worker_session_id = ?,
+		    status = 'done',
+		    completed_order = 1,
+		    error_summary = 'warn https://alice:topsecretpw@git.example.com/org/repo',
+		    review_verdict_json = '{"verdict":"pass"}'
+		WHERE run_id = 'flow-detail-a' AND id = 'det-mid';`,
+		explicitSID,
+	); err != nil {
+		t.Fatalf("update det-mid node: %v", err)
+	}
+	if _, err := env.store.Writer().Exec(`
+		INSERT INTO flow_node_meta(run_id, node_id, started_at, finished_at, exit_code, output_excerpt, git_branch)
+		VALUES ('flow-detail-a', 'det-mid', ?, ?, 0, 'Header Bearer leak-excerpt-token ok', 'ace/flow-detail-a-det-mid')
+		ON CONFLICT(run_id, node_id) DO UPDATE SET
+			started_at = excluded.started_at,
+			finished_at = excluded.finished_at,
+			exit_code = excluded.exit_code,
+			output_excerpt = excluded.output_excerpt,
+			git_branch = excluded.git_branch;`,
+		nowUnix-40, nowUnix-10,
+	); err != nil {
+		t.Fatalf("seed det-mid meta: %v", err)
+	}
+
+	secretPayload := `{"raw_secret":"never-expose-payload-json"}`
+	var allSeqs []int64
+	for i := 1; i <= 20; i++ {
+		sid := explicitSID
+		if i%3 == 0 {
+			sid = repairSID
+		}
+		summary := fmt.Sprintf("event-%02d ok", i)
+		if i == 19 {
+			summary = "auth Authorization: Bearer leak-event-token-19"
+		}
+		if i == 20 {
+			summary = "clone https://bob:leak-pass-20@host.example/repo"
+		}
+		seq, err := env.store.InsertEvent(ctx, db.EventRecord{
+			SessionID: sid, TurnSeq: i, Layer: 1, Kind: "tool_result",
+			SummaryText: summary, PayloadJSON: &secretPayload, CreatedAt: nowUnix + int64(i),
+		})
+		if err != nil {
+			t.Fatalf("InsertEvent %d: %v", i, err)
+		}
+		allSeqs = append(allSeqs, seq)
+	}
+
+	if err := env.store.UpsertCheckpoint(ctx, db.CheckpointRecord{
+		SessionID: explicitSID, TurnSeq: 1, UserPromptRaw: "turn 1",
+		ChangedFilesText: "a.go\nb.go, a.go\r\n  c.go ", VerificationStatus: "passed", CreatedAt: nowUnix + 1,
+	}); err != nil {
+		t.Fatalf("UpsertCheckpoint 1: %v", err)
+	}
+	if err := env.store.UpsertCheckpoint(ctx, db.CheckpointRecord{
+		SessionID: repairSID, TurnSeq: 2, UserPromptRaw: "turn 2",
+		ChangedFilesText: "b.go, d.go\n e.go ", VerificationStatus: "passed", CreatedAt: nowUnix + 2,
+	}); err != nil {
+		t.Fatalf("UpsertCheckpoint 2: %v", err)
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/flow-detail-a/nodes/det-mid", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET node detail status=%d body=%s", st, string(raw))
+	}
+	rawStr := string(raw)
+	for _, forbidden := range []string{
+		`"payload_json"`, "never-expose-payload-json", "leak-event-token-19", "leak-pass-20",
+		"leak-excerpt-token", "topsecretpw", "mid-secret-val", "ghp_1234567890abcdefghij123456",
+	} {
+		if strings.Contains(rawStr, forbidden) {
+			t.Fatalf("node detail leaked forbidden token %q in body=%s", forbidden, rawStr)
+		}
+	}
+
+	var detail flowNodeDetailResponse
+	if err := json.Unmarshal(raw, &detail); err != nil {
+		t.Fatalf("decode detail: %v", err)
+	}
+	if detail.Node.ID != "det-mid" || detail.Node.RunID != "flow-detail-a" ||
+		detail.Node.StartedAt == nil || *detail.Node.StartedAt != nowUnix-40 ||
+		detail.Node.FinishedAt == nil || *detail.Node.FinishedAt != nowUnix-10 ||
+		detail.Node.ExitCode == nil || *detail.Node.ExitCode != 0 ||
+		detail.Node.ReviewVerdictJSON != `{"verdict":"pass"}` {
+		t.Fatalf("unexpected detail.Node: %+v", detail.Node)
+	}
+	if detail.Run.ID != "flow-detail-a" || detail.Run.Title != "Detail Run A" || detail.Run.TotalWaves != 3 {
+		t.Fatalf("unexpected detail.Run: %+v", detail.Run)
+	}
+	if len(detail.UpstreamNodes) != 1 || detail.UpstreamNodes[0].ID != "det-up" || detail.UpstreamNodes[0].WaveIndex != 1 {
+		t.Fatalf("unexpected upstream_nodes: %+v", detail.UpstreamNodes)
+	}
+	if len(detail.DownstreamNodes) != 1 || detail.DownstreamNodes[0].ID != "det-down" || detail.DownstreamNodes[0].WaveIndex != 3 {
+		t.Fatalf("unexpected downstream_nodes: %+v", detail.DownstreamNodes)
+	}
+	if detail.WorkerSession == nil || detail.WorkerSession.ID != explicitSID ||
+		detail.WorkerSession.Title != "Explicit Worker Session" ||
+		detail.WorkerSession.EngineID != "eng-a" || detail.WorkerSession.ModelID != "model-a" ||
+		detail.WorkerSession.Effort != "high" || detail.WorkerSession.TurnCount != 3 ||
+		detail.WorkerSession.ContextUsagePct != 42 {
+		t.Fatalf("unexpected worker_session: %+v", detail.WorkerSession)
+	}
+	if len(detail.RecentEvents) != 15 {
+		t.Fatalf("len(recent_events) = %d, want 15", len(detail.RecentEvents))
+	}
+	wantSeqs := allSeqs[5:]
+	for i, ev := range detail.RecentEvents {
+		if ev.Seq != wantSeqs[i] {
+			t.Fatalf("recent_events[%d].Seq = %d, want %d (chronological ASC)", i, ev.Seq, wantSeqs[i])
+		}
+	}
+	if !strings.Contains(detail.RecentEvents[13].SummaryText, "Bearer [REDACTED]") ||
+		!strings.Contains(detail.RecentEvents[14].SummaryText, "://[REDACTED]@host.example/repo") {
+		t.Fatalf("expected scrubbed summaries on last two events, got %q and %q",
+			detail.RecentEvents[13].SummaryText, detail.RecentEvents[14].SummaryText)
+	}
+	if !slices.Equal(detail.ChangedFiles, []string{"a.go", "b.go", "c.go", "d.go", "e.go"}) {
+		t.Fatalf("changed_files = %v, want [a.go b.go c.go d.go e.go]", detail.ChangedFiles)
+	}
+	if detail.GitBranch != "ace/flow-detail-a-det-mid" {
+		t.Fatalf("git_branch = %q, want ace/flow-detail-a-det-mid", detail.GitBranch)
+	}
+
+	// Node without sessions/events/checkpoints returns non-nil [] arrays and omits worker_session.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/flow-detail-a/nodes/det-up", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET det-up detail status=%d body=%s", st, string(raw))
+	}
+	var rawMap map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &rawMap); err != nil {
+		t.Fatalf("decode raw det-up: %v", err)
+	}
+	if _, hasWS := rawMap["worker_session"]; hasWS {
+		t.Fatalf("expected worker_session omitted when no session exists, got %s", string(raw))
+	}
+	for _, key := range []string{"upstream_nodes", "recent_events", "changed_files"} {
+		if string(rawMap[key]) != "[]" {
+			t.Fatalf("expected %s to marshal as [], got %s", key, string(rawMap[key]))
+		}
+	}
+
+	// Cross-run IDOR (det-other belongs to flow-detail-b, NOT flow-detail-a) -> 404 not_found.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/flow-detail-a/nodes/det-other", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("cross-run IDOR status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	// Unknown node & unknown run -> 404 not_found.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/flow-detail-a/nodes/no-such-node", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("unknown node status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/no-such-run/nodes/det-mid", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("unknown run status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+}
+
+func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+	nowUnix := env.clock.Now().Unix()
+
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "flow-redact",
+		"primary_project_id": "pf",
+		"title":              "Boundary Redaction Run",
+		"nodes": []map[string]any{
+			{
+				"id":          "red-n1",
+				"kind":        "exec",
+				"title":       "Secret Exec",
+				"prompt_spec": "run",
+				"argv": []string{
+					"mytool",
+					"--token=secret-eq-val",
+					"--api-key", "secret-space-val",
+					"https://bob:hunter2@repo.internal/a",
+					"Bearer bearer-secret-123",
+					"sk-1234567890abcdef",
+				},
+				"env": map[string]string{
+					"CI":           "1",
+					"TERM":         "xterm-256color",
+					"LANG":         "C.UTF-8",
+					"LC_ALL":       "C.UTF-8",
+					"TZ":           "UTC",
+					"GOFLAGS":      "-mod=readonly",
+					"NO_COLOR":     "1",
+					"SECRET_KEY":   "do-not-leak",
+					"DATABASE_URL": "postgres://u:p@db",
+					"CUSTOM_VAR":   "private-value",
+				},
+			},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create flow-redact status=%d body=%s", st, string(raw))
+	}
+
+	if _, err := env.store.Writer().Exec(`
+		UPDATE flow_nodes
+		SET status = 'failed',
+		    error_summary = 'cmd failed --password=pw-secret-789',
+		    review_verdict_json = '{"verdict":"fail"}'
+		WHERE run_id = 'flow-redact' AND id = 'red-n1';`); err != nil {
+		t.Fatalf("update red-n1: %v", err)
+	}
+	if _, err := env.store.Writer().Exec(`
+		INSERT INTO flow_node_meta(run_id, node_id, started_at, finished_at, exit_code, output_excerpt, git_branch)
+		VALUES ('flow-redact', 'red-n1', ?, ?, 2, 'failed with Bearer out-secret-456 and ghp_123456789012345678901234', 'ace/flow-redact-red-n1')
+		ON CONFLICT(run_id, node_id) DO UPDATE SET
+			started_at = excluded.started_at,
+			finished_at = excluded.finished_at,
+			exit_code = excluded.exit_code,
+			output_excerpt = excluded.output_excerpt,
+			git_branch = excluded.git_branch;`,
+		nowUnix-50, nowUnix-20,
+	); err != nil {
+		t.Fatalf("seed red-n1 meta: %v", err)
+	}
+
+	forbiddenSecrets := []string{
+		"do-not-leak", "postgres://u:p@db", "private-value",
+		"secret-eq-val", "secret-space-val", "hunter2",
+		"bearer-secret-123", "sk-1234567890abcdef",
+		"out-secret-456", "ghp_123456789012345678901234", "pw-secret-789",
+	}
+
+	assertRedactedNode := func(label string, rawBody []byte, n flowNodeJSON) {
+		t.Helper()
+		bodyStr := string(rawBody)
+		for _, sec := range forbiddenSecrets {
+			if strings.Contains(bodyStr, sec) {
+				t.Fatalf("%s leaked secret %q in body=%s", label, sec, bodyStr)
+			}
+		}
+		wantEnv := map[string]string{
+			"CI":           "1",
+			"TERM":         "xterm-256color",
+			"LANG":         "C.UTF-8",
+			"LC_ALL":       "C.UTF-8",
+			"TZ":           "UTC",
+			"GOFLAGS":      "-mod=readonly",
+			"NO_COLOR":     "1",
+			"SECRET_KEY":   "[REDACTED]",
+			"DATABASE_URL": "[REDACTED]",
+			"CUSTOM_VAR":   "[REDACTED]",
+		}
+		if len(n.Env) != len(wantEnv) {
+			t.Fatalf("%s env len=%d, want %d: %+v", label, len(n.Env), len(wantEnv), n.Env)
+		}
+		for k, wantV := range wantEnv {
+			if n.Env[k] != wantV {
+				t.Fatalf("%s env[%q] = %q, want %q", label, k, n.Env[k], wantV)
+			}
+		}
+		wantArgv := []string{
+			"mytool",
+			"--token=[REDACTED]",
+			"--api-key", "[REDACTED]",
+			"https://[REDACTED]@repo.internal/a",
+			"Bearer [REDACTED]",
+			"[REDACTED]",
+		}
+		if !slices.Equal(n.Argv, wantArgv) {
+			t.Fatalf("%s argv = %#v, want %#v", label, n.Argv, wantArgv)
+		}
+		if n.OutputExcerpt != "failed with Bearer [REDACTED] and [REDACTED]" {
+			t.Fatalf("%s output_excerpt = %q", label, n.OutputExcerpt)
+		}
+		if n.ErrorSummary != "cmd failed --password=[REDACTED]" {
+			t.Fatalf("%s error_summary = %q", label, n.ErrorSummary)
+		}
+		if n.StartedAt == nil || *n.StartedAt != nowUnix-50 || n.FinishedAt == nil || *n.FinishedAt != nowUnix-20 ||
+			n.ExitCode == nil || *n.ExitCode != 2 || n.GitBranch != "ace/flow-redact-red-n1" || n.ReviewVerdictJSON != `{"verdict":"fail"}` {
+			t.Fatalf("%s telemetry mismatch: %+v", label, n)
+		}
+	}
+
+	// 1. Check GET /api/v1/flows/{run_id}.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/flow-redact", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /flows/flow-redact status=%d body=%s", st, string(raw))
+	}
+	var runResp flowRunJSON
+	if err := json.Unmarshal(raw, &runResp); err != nil {
+		t.Fatalf("decode runResp: %v", err)
+	}
+	if len(runResp.Nodes) != 1 {
+		t.Fatalf("expected 1 node, got %d", len(runResp.Nodes))
+	}
+	assertRedactedNode("GET /flows/{run_id}", raw, runResp.Nodes[0])
+
+	// 2. Check GET /api/v1/flows/{run_id}/nodes/{node_id}.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/flow-redact/nodes/red-n1", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /flows/flow-redact/nodes/red-n1 status=%d body=%s", st, string(raw))
+	}
+	var detailResp flowNodeDetailResponse
+	if err := json.Unmarshal(raw, &detailResp); err != nil {
+		t.Fatalf("decode detailResp: %v", err)
+	}
+	assertRedactedNode("GET /flows/{run_id}/nodes/{node_id}", raw, detailResp.Node)
+
+	// Verify toFlowNodeJSON does NOT mutate underlying NodeView.Env or NodeView.Argv maps/slices.
+	rawRV, err := env.flowEng.GetRun(context.Background(), "flow-redact")
+	if err != nil {
+		t.Fatalf("flowEng.GetRun: %v", err)
+	}
+	redactedCopy := toFlowNodeJSON(rawRV.Nodes[0])
+	if redactedCopy.Env["SECRET_KEY"] != "[REDACTED]" {
+		t.Fatalf("expected redacted copy SECRET_KEY=[REDACTED], got %q", redactedCopy.Env["SECRET_KEY"])
+	}
+	if rawRV.Nodes[0].Env["SECRET_KEY"] != "do-not-leak" {
+		t.Fatalf("toFlowNodeJSON mutated underlying Env map: got %q", rawRV.Nodes[0].Env["SECRET_KEY"])
+	}
+	if rawRV.Nodes[0].Argv[1] != "--token=secret-eq-val" {
+		t.Fatalf("toFlowNodeJSON mutated underlying Argv slice: got %q", rawRV.Nodes[0].Argv[1])
+	}
+
+	// 3. Lean GET /api/v1/flows?include_graph=true: includes scalar telemetry, omits heavy/secret fields, scrubs error_summary.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows?include_graph=true", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /flows?include_graph=true status=%d body=%s", st, string(raw))
+	}
+	if strings.Contains(string(raw), "pw-secret-789") {
+		t.Fatalf("include_graph=true leaked unscrubbed error_summary: %s", string(raw))
+	}
+	var leanRaw struct {
+		Flows []struct {
+			ID    string                       `json:"id"`
+			Nodes []map[string]json.RawMessage `json:"nodes"`
+		} `json:"flows"`
+	}
+	if err := json.Unmarshal(raw, &leanRaw); err != nil {
+		t.Fatalf("decode lean raw: %v", err)
+	}
+	if len(leanRaw.Flows) != 1 || len(leanRaw.Flows[0].Nodes) != 1 {
+		t.Fatalf("unexpected lean graph count: %+v", leanRaw)
+	}
+	nRaw := leanRaw.Flows[0].Nodes[0]
+	for _, omitted := range []string{"output_excerpt", "argv", "env", "review_verdict_json"} {
+		if _, exists := nRaw[omitted]; exists {
+			t.Fatalf("include_graph=true MUST omit %q, got %s", omitted, string(raw))
+		}
+	}
+	for _, required := range []string{"started_at", "finished_at", "exit_code", "git_branch"} {
+		if _, exists := nRaw[required]; !exists {
+			t.Fatalf("include_graph=true MUST include %q, got %s", required, string(raw))
+		}
+	}
+	var leanTyped struct {
+		Flows []flowRunJSON `json:"flows"`
+	}
+	if err := json.Unmarshal(raw, &leanTyped); err != nil {
+		t.Fatalf("decode lean typed: %v", err)
+	}
+	ln := leanTyped.Flows[0].Nodes[0]
+	if ln.StartedAt == nil || *ln.StartedAt != nowUnix-50 || ln.FinishedAt == nil || *ln.FinishedAt != nowUnix-20 ||
+		ln.ExitCode == nil || *ln.ExitCode != 2 || ln.GitBranch != "ace/flow-redact-red-n1" ||
+		ln.ErrorSummary != "cmd failed --password=[REDACTED]" {
+		t.Fatalf("unexpected lean node fields: %+v", ln)
+	}
+
+	// 4. Verify SeedFixture populates flow_node_meta telemetry visible on Inspector detail & lean include_graph.
+	if err := SeedFixture(context.Background(), env.server); err != nil {
+		t.Fatalf("SeedFixture: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows/fix-flow-01/nodes/test", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET fixture test node detail status=%d body=%s", st, string(raw))
+	}
+	var fixDetail flowNodeDetailResponse
+	if err := json.Unmarshal(raw, &fixDetail); err != nil {
+		t.Fatalf("decode fixture detail: %v", err)
+	}
+	if fixDetail.Node.StartedAt == nil || fixDetail.Node.FinishedAt == nil ||
+		fixDetail.Node.ExitCode == nil || *fixDetail.Node.ExitCode != 1 ||
+		fixDetail.Node.OutputExcerpt == "" || fixDetail.GitBranch == "" {
+		t.Fatalf("fixture flow_node_meta telemetry missing on fix-flow-01/test: %+v", fixDetail)
 	}
 }

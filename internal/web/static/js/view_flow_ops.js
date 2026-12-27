@@ -9,6 +9,18 @@
 
   const MAX_NODES_PER_COL = 3;
   const MAX_NODES_PER_ROW_COMPACT = 2;
+  const NODE_W = 214;
+  const NODE_H = 86;
+  const NODE_W_COMPACT = 168;
+  const NODE_H_COMPACT = 84;
+  const COL_GAP = 58;
+  const ROW_GAP = 24;
+  const COL_GAP_COMPACT = 14;
+  const ROW_GAP_COMPACT = 34;
+  const TRACK_GAP = 30;
+  const TRACK_GAP_COMPACT = 22;
+  const NOW_CLEARANCE_DESKTOP = 46;
+  const NOW_CLEARANCE_COMPACT = 32;
   const CLUSTER_HEAD_H = 44;
   const CLUSTER_PAD_X = 24;
   const CLUSTER_PAD_X_COMPACT = 18;
@@ -20,10 +32,6 @@
   const LINEAR_X_WAVE_COMPACT = [0, 36, 16, 48];
   const SINGLETON_PARITY_Y = 12;
   const SINGLETON_PARITY_X_COMPACT = 14;
-  const FLOW_GAP_X = 64;
-  const FLOW_GAP_Y_COMPACT = 46;
-  const CLUSTER_WAVE_Y = [0, 32, 16, 44];
-  const CLUSTER_WAVE_X_COMPACT = [0, 14, 7];
   const BOARD_PAD_X = 28;
   const BOARD_PAD_Y = 24;
   const BOARD_PAD_X_COMPACT = 14;
@@ -31,6 +39,9 @@
 
   let expectedFlowScroll = null;
   let lastBoardSize = { w: 600, h: 240 };
+  let lastFlowLayout = null;
+  let lastInspectedNodeKey = null;
+  let flowQuickSubmitting = false;
   let opsReflectRunning = false;
   let proposalSourceFilter = 'all';
   let settingsLoadSeq = 0;
@@ -91,15 +102,72 @@
     return Boolean(n && (n.status === 'failed' || n.status === 'infra_error'));
   }
 
-  function flowNodeClass(n) {
+  function isFlowNodeZone0Initial(n) {
+    if (!n) return false;
+    const st = String(n.status || '').toLowerCase();
+    if (st === 'done' || st === 'canceled' || st === 'cancelled' || st === 'skipped') {
+      return true;
+    }
+    if (isFlowNodeFailed(n) && n.resolution_state !== 'unresolved') {
+      return true;
+    }
+    return false;
+  }
+
+  function isFlowNodeBlockedSource(n) {
+    if (!n) return false;
+    const st = String(n.status || '').toLowerCase();
+    return st === 'failed' || st === 'infra_error' || st === 'canceled' || st === 'cancelled';
+  }
+
+  function isFlowRunCancelled(run) {
+    if (!run) return false;
+    const st = String(run.status || '').toLowerCase();
+    return st === 'cancelled' || st === 'canceled';
+  }
+
+  function formatHumanDuration(totalSec) {
+    const s = Math.max(0, Math.round(Number(totalSec) || 0));
+    if (s < 60) return `${s}s`;
+    const m = Math.floor(s / 60);
+    const remS = s % 60;
+    if (m < 60) return remS > 0 ? `${m}m ${remS}s` : `${m}m`;
+    const h = Math.floor(m / 60);
+    const remM = m % 60;
+    return remM > 0 ? `${h}h ${remM}m` : `${h}h`;
+  }
+
+  function formatNodeDuration(n) {
+    if (!n) return '';
+    const started = Number(n.started_at || 0);
+    const finished = Number(n.finished_at || 0);
+    if (started > 0 && finished > 0 && finished >= started) {
+      return formatHumanDuration(finished - started);
+    }
+    if (n.status === 'running') {
+      return 'running…';
+    }
+    return '';
+  }
+
+  function safeNodeKind(kind) {
+    const k = String(kind || 'agent').toLowerCase();
+    if (k === 'exec' || k === 'select' || k === 'agent') return k;
+    return k.replace(/[^a-z0-9_-]+/g, '') || 'agent';
+  }
+
+  function flowNodeClass(n, isBlocked) {
+    const blocked = Boolean(isBlocked || (n && (n.isBlocked || n._blocked)));
     if (n.status === 'done') return 'done';
     if (isFlowNodeFailed(n)) return n.resolution_state === 'unresolved' ? 'failed' : 'resolved';
-    if (n.status === 'canceled') return 'resolved';
+    if (n.status === 'canceled' || n.status === 'cancelled') return 'resolved';
     if (n.status === 'running') return n.kind === 'exec' ? 'exec' : 'review';
+    if (blocked && (n.status === 'queued' || n.status === 'pending')) return 'blocked';
     return 'queued';
   }
 
-  function flowNodeStatusLabel(n) {
+  function flowNodeStatusLabel(n, isBlocked) {
+    const blocked = Boolean(isBlocked || (n && (n.isBlocked || n._blocked)));
     if (n.status === 'done') return { text: 'DONE', cls: 'node-st-done' };
     if (isFlowNodeFailed(n)) {
       const fallback = n.status === 'infra_error' ? 'INFRA ERROR' : 'FAILED';
@@ -112,8 +180,122 @@
       ? { text: 'EXEC', cls: 'node-st-exec' }
       : { text: 'RUNNING', cls: 'node-st-review' };
     if (n.status === 'skipped') return { text: 'SKIPPED', cls: '' };
-    if (n.status === 'canceled') return { text: 'CANCELED', cls: '' };
+    if (n.status === 'canceled' || n.status === 'cancelled') return { text: 'CANCELED', cls: '' };
+    if (blocked && (n.status === 'queued' || n.status === 'pending')) {
+      return { text: 'BLOCKED', cls: 'node-st-blocked' };
+    }
     return { text: 'QUEUED', cls: '' };
+  }
+
+  function analyzeRunGraph(run) {
+    const rawNodes = run && Array.isArray(run.nodes) ? run.nodes.filter((n) => n && n.id) : [];
+    const rawEdges = run && Array.isArray(run.edges) ? run.edges.filter(Boolean) : [];
+    const nodeById = new Map();
+    const parentsById = new Map();
+    const childrenById = new Map();
+    const undirectedById = new Map();
+    const validEdges = [];
+
+    for (const n of rawNodes) {
+      if (nodeById.has(n.id)) continue;
+      nodeById.set(n.id, n);
+      parentsById.set(n.id, []);
+      childrenById.set(n.id, []);
+      undirectedById.set(n.id, []);
+    }
+
+    const edgeSeen = new Set();
+    for (const e of rawEdges) {
+      const from = e.from || e.from_node_id || '';
+      const to = e.to || e.to_node_id || '';
+      if (!from || !to || from === to) continue;
+      if (!nodeById.has(from) || !nodeById.has(to)) continue;
+      const ek = `${from}\0${to}`;
+      if (edgeSeen.has(ek)) continue;
+      edgeSeen.add(ek);
+      validEdges.push({ from, to });
+      parentsById.get(to).push(from);
+      childrenById.get(from).push(to);
+      undirectedById.get(from).push(to);
+      undirectedById.get(to).push(from);
+    }
+
+    // Exact 2-zone classification + forward topological closure
+    const zoneById = new Map();
+    const z1Queue = [];
+    for (const [id, n] of nodeById.entries()) {
+      const z = isFlowNodeZone0Initial(n) ? 0 : 1;
+      zoneById.set(id, z);
+      if (z === 1) z1Queue.push(id);
+    }
+    for (let qi = 0; qi < z1Queue.length; qi++) {
+      const u = z1Queue[qi];
+      const kids = childrenById.get(u) || [];
+      for (let i = 0; i < kids.length; i++) {
+        const v = kids[i];
+        if (zoneById.get(v) !== 1) {
+          zoneById.set(v, 1);
+          z1Queue.push(v);
+        }
+      }
+    }
+
+    // Blocked state detection with select-node branch viability
+    const deadMemo = new Map();
+    const deadState = new Map();
+    const isBranchDead = (id) => {
+      if (deadMemo.has(id)) return deadMemo.get(id);
+      if (deadState.get(id) === 1) return false;
+      deadState.set(id, 1);
+      const n = nodeById.get(id);
+      let dead = false;
+      if (n) {
+        const st = String(n.status || '').toLowerCase();
+        if (isFlowNodeBlockedSource(n)) {
+          dead = true;
+        } else if (st === 'done' || st === 'skipped') {
+          dead = false;
+        } else {
+          const parents = parentsById.get(id) || [];
+          if (parents.length > 0) {
+            dead = n.kind === 'select'
+              ? parents.every((pid) => isBranchDead(pid))
+              : parents.some((pid) => isBranchDead(pid));
+          }
+        }
+      }
+      deadState.set(id, 2);
+      deadMemo.set(id, dead);
+      return dead;
+    };
+
+    const blockedById = new Map();
+    for (const [id, n] of nodeById.entries()) {
+      const st = String(n.status || '').toLowerCase();
+      if (st === 'queued' || st === 'pending') {
+        const parents = parentsById.get(id) || [];
+        let blocked = false;
+        if (parents.length > 0) {
+          blocked = n.kind === 'select'
+            ? parents.every((pid) => isBranchDead(pid))
+            : parents.some((pid) => isBranchDead(pid));
+        }
+        blockedById.set(id, blocked);
+      } else {
+        blockedById.set(id, false);
+      }
+    }
+
+    return {
+      nodes: Array.from(nodeById.values()),
+      edges: validEdges,
+      nodeById,
+      parentsById,
+      childrenById,
+      undirectedById,
+      zoneById,
+      blockedById
+    };
   }
 
   function roundCoord(v) {
@@ -495,14 +677,13 @@
     };
   }
 
-  function routeIntraFlowEdge(src, dst, cluster, obstacles, edgeIdx, compact) {
-    const colGap = cluster.colGap;
-    const rowGap = cluster.rowGap;
-    const jitter = ((edgeIdx % 3) - 1) * 3;
+  function routeIntraFlowEdge(src, dst, trackBox, obstacles, edgeIdx, compact) {
+    const colGap = trackBox.colGap;
+    const rowGap = trackBox.rowGap;
 
     if (!compact) {
+      const jitter = ((edgeIdx % 3) - 1) * 2;
       // Desktop: strictly Left -> Right
-      // 1. Adjacent columns: forward horizontal cubic Bezier (src.right, src.cy) -> (dst.x, dst.cy)
       if (dst.gridCol - src.gridCol === 1) {
         const sx = src.right;
         const sy = src.cy;
@@ -517,7 +698,6 @@
         };
       }
 
-      // 2. Same-column nodes (same wave): smooth vertical Bezier if clear, else side-gutter orthogonal
       if (src.gridCol === dst.gridCol) {
         const goDown = dst.y >= src.y;
         const sx = src.cx;
@@ -534,9 +714,9 @@
             points: [{ x: sx, y: sy }, { x: ex, y: ey }]
           };
         }
-        const gutterOffset = Math.min(colGap * 0.42, 22);
-        const rightGutter = Math.min(cluster.right - 8, src.right + gutterOffset + jitter);
-        const leftGutter = Math.max(cluster.x + 8, src.x - gutterOffset + jitter);
+        const gutterOffset = Math.min(colGap * 0.42, 20);
+        const rightGutter = roundCoord(src.right + gutterOffset + jitter);
+        const leftGutter = roundCoord(Math.max(6, src.x - gutterOffset + jitter));
         const sideCandidates = [
           [
             { x: src.right, y: src.cy },
@@ -552,14 +732,14 @@
           ],
           [
             { x: src.right, y: src.cy },
-            { x: cluster.right - 8, y: src.cy },
-            { x: cluster.right - 8, y: dst.cy },
+            { x: roundCoord(trackBox.right + 12), y: src.cy },
+            { x: roundCoord(trackBox.right + 12), y: dst.cy },
             { x: dst.right, y: dst.cy }
           ],
           [
             { x: src.x, y: src.cy },
-            { x: cluster.x + 8, y: src.cy },
-            { x: cluster.x + 8, y: dst.cy },
+            { x: roundCoord(Math.max(6, trackBox.x - 12)), y: src.cy },
+            { x: roundCoord(Math.max(6, trackBox.x - 12)), y: dst.cy },
             { x: dst.x, y: dst.cy }
           ]
         ];
@@ -571,17 +751,17 @@
         return { kind: 'ortho-side', d: roundedOrthogonalPath(sideCandidates[0], 10), points: simplifyPoints(sideCandidates[0]) };
       }
 
-      // 3. Multi-column forward skip edges: obstacle-avoiding orthogonal horizontal gutter (sx < leadX < approachX < dst.x)
+      // Multi-column forward skip edges bounded inside the track corridor
       const leadOff = Math.min(colGap * 0.36, 20);
       const leadX = roundCoord(src.right + leadOff);
       const approachX = roundCoord(dst.x - leadOff);
-      const topGutter = roundCoord(Math.max(cluster.y + CLUSTER_HEAD_H + 7, Math.min(cluster.contentTop - 7, cluster.contentTop - 12 + jitter)));
-      const botGutter = roundCoord(Math.min(cluster.bottom - 7, Math.max(cluster.contentBottom + 7, cluster.contentBottom + 14 + jitter)));
-      const midY = (cluster.contentTop + cluster.contentBottom) / 2;
+      const topGutter = roundCoord(Math.max(6, trackBox.contentTop - 11 + jitter));
+      const botGutter = roundCoord(trackBox.contentBottom + 11 + jitter);
+      const midY = (trackBox.contentTop + trackBox.contentBottom) / 2;
       const preferTop = (src.cy + dst.cy) / 2 < midY;
       const candidateYs = preferTop
-        ? [topGutter, botGutter, cluster.y + CLUSTER_HEAD_H + 8, cluster.bottom - 8]
-        : [botGutter, topGutter, cluster.bottom - 8, cluster.y + CLUSTER_HEAD_H + 8];
+        ? [topGutter, botGutter, roundCoord(Math.max(6, trackBox.y - 13)), roundCoord(trackBox.bottom + 13)]
+        : [botGutter, topGutter, roundCoord(trackBox.bottom + 13), roundCoord(Math.max(6, trackBox.y - 13))];
 
       const buildForwardHorizontalGutter = (gy) => [
         { x: src.right, y: src.cy },
@@ -603,7 +783,7 @@
     }
 
     // Mobile (compact): strictly Top -> Bottom
-    // 1. Adjacent rows: downward vertical cubic Bezier (src.cx, src.bottom) -> (dst.cx, dst.y)
+    const jitter = ((edgeIdx % 3) - 1) * 1.5;
     if (dst.gridRow - src.gridRow === 1) {
       const sx = src.cx;
       const sy = src.bottom;
@@ -618,7 +798,6 @@
       };
     }
 
-    // 2. Same-row nodes (same wave side-by-side): horizontal Bezier if clear, else top/bottom gutter
     if (src.gridRow === dst.gridRow) {
       const goRight = dst.x >= src.x;
       const sx = goRight ? src.right : src.x;
@@ -635,9 +814,9 @@
           points: [{ x: sx, y: sy }, { x: ex, y: ey }]
         };
       }
-      const gOff = Math.min(rowGap * 0.4, 14);
-      const botG = Math.min(cluster.bottom - 7, src.bottom + gOff + jitter);
-      const topG = Math.max(cluster.y + CLUSTER_HEAD_H + 7, src.y - gOff + jitter);
+      const gOff = Math.min(rowGap * 0.4, 13);
+      const botG = roundCoord(src.bottom + gOff + jitter);
+      const topG = roundCoord(Math.max(6, src.y - gOff + jitter));
       const rowCandidates = [
         [
           { x: src.cx, y: src.bottom },
@@ -660,17 +839,17 @@
       return { kind: 'ortho-side', d: roundedOrthogonalPath(rowCandidates[0], 8), points: simplifyPoints(rowCandidates[0]) };
     }
 
-    // 3. Multi-row downward skip edges: obstacle-avoiding vertical gutter (src.bottom < leadY < approachY < dst.y)
-    const leadOff = Math.min(rowGap * 0.36, 13);
+    // Multi-row downward skip edges bounded inside the track corridor
+    const leadOff = Math.min(rowGap * 0.36, 12);
     const leadY = roundCoord(src.bottom + leadOff);
     const approachY = roundCoord(dst.y - leadOff);
-    const leftGutter = roundCoord(Math.max(cluster.x + 6, Math.min(cluster.contentLeft - 6, cluster.x + 9 + jitter)));
-    const rightGutter = roundCoord(Math.min(cluster.right - 6, Math.max(cluster.contentRight + 6, cluster.right - 9 + jitter)));
-    const midX = (cluster.contentLeft + cluster.contentRight) / 2;
+    const leftGutter = roundCoord(Math.max(4, trackBox.contentLeft - 9 + jitter));
+    const rightGutter = roundCoord(trackBox.contentRight + 9 + jitter);
+    const midX = (trackBox.contentLeft + trackBox.contentRight) / 2;
     const preferRight = (src.cx + dst.cx) / 2 >= midX;
     const candidateXs = preferRight
-      ? [rightGutter, leftGutter, cluster.right - 6, cluster.x + 6]
-      : [leftGutter, rightGutter, cluster.x + 6, cluster.right - 6];
+      ? [rightGutter, leftGutter, roundCoord(trackBox.right + 10), roundCoord(Math.max(4, trackBox.x - 10))]
+      : [leftGutter, rightGutter, roundCoord(Math.max(4, trackBox.x - 10)), roundCoord(trackBox.right + 10)];
 
     const buildDownwardVerticalGutter = (gx) => [
       { x: src.cx, y: src.bottom },
@@ -691,7 +870,7 @@
     return { kind: 'ortho-gutter-v', d: roundedOrthogonalPath(fallbackPts, 9), points: simplifyPoints(fallbackPts) };
   }
 
-  function intraEdgeVisualClass(srcNode, dstNode, isSelected) {
+  function intraEdgeVisualClass(srcNode, dstNode, chainState) {
     let base = 'queued';
     let marker = 'arrow-intra';
     if (isFlowNodeFailed(srcNode) || isFlowNodeFailed(dstNode)) {
@@ -704,133 +883,606 @@
       base = 'done';
       marker = 'arrow-done';
     }
-    if (isSelected) {
-      return { cls: `${base} selected`, marker: 'arrow-selected' };
+    if (chainState === 'active') {
+      return { cls: `${base} chain-active`, marker: 'arrow-selected' };
+    }
+    if (chainState === 'dim') {
+      return { cls: `${base} chain-dim`, marker };
     }
     return { cls: base, marker };
+  }
+
+  function decomposeRunTracks(run, graph) {
+    if (!run || !graph || graph.nodes.length === 0) return [];
+    const sortedSeedNodes = graph.nodes.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
+    const visited = new Set();
+    const tracks = [];
+
+    for (const seed of sortedSeedNodes) {
+      if (visited.has(seed.id)) continue;
+      const compIds = [];
+      const compSet = new Set([seed.id]);
+      visited.add(seed.id);
+      const q = [seed.id];
+      for (let qi = 0; qi < q.length; qi++) {
+        const cur = q[qi];
+        compIds.push(cur);
+        const neighbors = graph.undirectedById.get(cur) || [];
+        for (let i = 0; i < neighbors.length; i++) {
+          const nxt = neighbors[i];
+          if (!visited.has(nxt)) {
+            visited.add(nxt);
+            compSet.add(nxt);
+            q.push(nxt);
+          }
+        }
+      }
+      const compNodes = compIds.map((id) => graph.nodeById.get(id)).filter(Boolean);
+      const compEdges = graph.edges.filter((e) => compSet.has(e.from) && compSet.has(e.to));
+      let hasZone0 = false;
+      let hasZone1 = false;
+      let hasFailed = run.status === 'failed';
+      let maxNodeUpd = 0;
+      for (const n of compNodes) {
+        if (graph.zoneById.get(n.id) === 0) hasZone0 = true;
+        else hasZone1 = true;
+        if (isFlowNodeFailed(n)) hasFailed = true;
+        const upd = Number(n.updated_at || 0);
+        if (upd > maxNodeUpd) maxNodeUpd = upd;
+      }
+      const sortTs = maxNodeUpd > 0 ? maxNodeUpd : Number(run.created_at || 0);
+      const compIdx = tracks.length;
+      tracks.push({
+        id: `${run.id}:c${compIdx}`,
+        runId: run.id,
+        run,
+        compIdx,
+        nodes: compNodes,
+        edges: compEdges,
+        hasZone0,
+        hasZone1,
+        hasActive: hasZone1,
+        hasFailed,
+        sortTs,
+        graph
+      });
+    }
+    return tracks;
+  }
+
+  function assignTrackColumnsAndRows(track) {
+    const { nodes, graph } = track;
+    const { parentsById, childrenById, zoneById } = graph;
+    const trackNodeSet = new Set(nodes.map((n) => n.id));
+    const colById = new Map();
+
+    const z0Visit = new Map();
+    const computeZ0Col = (id) => {
+      if (colById.has(id)) return colById.get(id);
+      if (z0Visit.get(id) === 1) return -1;
+      z0Visit.set(id, 1);
+      const kids = (childrenById.get(id) || []).filter((v) => trackNodeSet.has(v) && zoneById.get(v) === 0);
+      let c = -1;
+      for (let i = 0; i < kids.length; i++) {
+        const cand = computeZ0Col(kids[i]) - 1;
+        if (cand < c) c = cand;
+      }
+      z0Visit.set(id, 2);
+      colById.set(id, c);
+      return c;
+    };
+
+    const z1Visit = new Map();
+    const computeZ1Col = (id) => {
+      if (colById.has(id)) return colById.get(id);
+      if (z1Visit.get(id) === 1) return 0;
+      z1Visit.set(id, 1);
+      const parents = (parentsById.get(id) || []).filter((u) => trackNodeSet.has(u) && zoneById.get(u) === 1);
+      let c = 0;
+      for (let i = 0; i < parents.length; i++) {
+        const cand = computeZ1Col(parents[i]) + 1;
+        if (cand > c) c = cand;
+      }
+      z1Visit.set(id, 2);
+      colById.set(id, c);
+      return c;
+    };
+
+    for (const n of nodes) {
+      if (zoneById.get(n.id) === 0) computeZ0Col(n.id);
+      else computeZ1Col(n.id);
+    }
+
+    const byCol = new Map();
+    for (const n of nodes) {
+      const c = colById.get(n.id);
+      if (!byCol.has(c)) byCol.set(c, []);
+      byCol.get(c).push(n);
+    }
+    const sortedCols = Array.from(byCol.keys()).sort((a, b) => a - b);
+
+    const rowOrderById = new Map();
+    const colsOrdered = new Map();
+    let maxRows = 1;
+    for (const c of sortedCols) {
+      const colNodes = byCol.get(c).slice();
+      const baryMap = new Map();
+      for (const n of colNodes) {
+        const parents = (parentsById.get(n.id) || []).filter((pid) => trackNodeSet.has(pid));
+        let sum = 0;
+        let cnt = 0;
+        for (const pid of parents) {
+          if (rowOrderById.has(pid)) {
+            sum += rowOrderById.get(pid);
+            cnt++;
+          }
+        }
+        baryMap.set(n.id, cnt > 0 ? sum / cnt : Number.POSITIVE_INFINITY);
+      }
+      colNodes.sort((a, b) => {
+        const ba = baryMap.get(a.id);
+        const bb = baryMap.get(b.id);
+        if (ba !== bb) {
+          if (!Number.isFinite(ba)) return 1;
+          if (!Number.isFinite(bb)) return -1;
+          return ba - bb;
+        }
+        const ca = a.completed_order > 0 ? Number(a.completed_order) : Number.MAX_SAFE_INTEGER;
+        const cb = b.completed_order > 0 ? Number(b.completed_order) : Number.MAX_SAFE_INTEGER;
+        if (ca !== cb) return ca - cb;
+        return String(a.id).localeCompare(String(b.id));
+      });
+      colNodes.forEach((n, rIdx) => {
+        rowOrderById.set(n.id, rIdx);
+      });
+      colsOrdered.set(c, colNodes);
+      if (colNodes.length > maxRows) maxRows = colNodes.length;
+    }
+
+    return { colById, sortedCols, colsOrdered, maxRows };
+  }
+
+  function computeConnectedChain(runGraphsById, selectedRunId, selectedNodeId) {
+    if (!selectedRunId || !selectedNodeId) return null;
+    const graph = runGraphsById.get(selectedRunId);
+    if (!graph || !graph.nodeById.has(selectedNodeId)) return null;
+    const chain = new Set([selectedNodeId]);
+    const upQ = [selectedNodeId];
+    for (let i = 0; i < upQ.length; i++) {
+      const ps = graph.parentsById.get(upQ[i]) || [];
+      for (let j = 0; j < ps.length; j++) {
+        if (!chain.has(ps[j])) {
+          chain.add(ps[j]);
+          upQ.push(ps[j]);
+        }
+      }
+    }
+    const downQ = [selectedNodeId];
+    for (let i = 0; i < downQ.length; i++) {
+      const cs = graph.childrenById.get(downQ[i]) || [];
+      for (let j = 0; j < cs.length; j++) {
+        if (!chain.has(cs[j])) {
+          chain.add(cs[j]);
+          downQ.push(cs[j]);
+        }
+      }
+    }
+    return { runId: selectedRunId, nodeIds: chain };
   }
 
   function computeUnifiedFlowLayout(flows, opts) {
     const options = opts || {};
     const compact = Boolean(options.compact);
+    const viewportWidth = Number(options.viewportWidth) || 0;
+    const viewportHeight = Number(options.viewportHeight) || 0;
+    const statusFilter = String(options.statusFilter || state.flowStatusFilter || 'all').toLowerCase();
     const selectedRunId = options.selectedRunId || null;
     const selectedNodeId = options.selectedNodeId || null;
     const list = Array.isArray(flows) ? flows.filter((f) => f && f.id) : [];
 
-    if (list.length === 0) {
+    const runGraphsById = new Map();
+    const allTracks = [];
+    for (const run of list) {
+      const graph = analyzeRunGraph(run);
+      runGraphsById.set(run.id, graph);
+      const runTracks = decomposeRunTracks(run, graph);
+      for (const trk of runTracks) {
+        allTracks.push(trk);
+      }
+    }
+
+    allTracks.sort((a, b) => {
+      if (a.hasZone1 !== b.hasZone1) return a.hasZone1 ? -1 : 1;
+      if (a.sortTs !== b.sortTs) return b.sortTs - a.sortTs;
+      const rc = String(a.runId).localeCompare(String(b.runId));
+      if (rc !== 0) return rc;
+      return a.compIdx - b.compIdx;
+    });
+
+    const totalTrackCount = allTracks.length;
+    const visibleRawTracks = allTracks.filter((trk) => {
+      if (statusFilter === 'active') return trk.hasZone1;
+      if (statusFilter === 'failed') return trk.hasFailed;
+      return true;
+    });
+    const visibleTrackCount = visibleRawTracks.length;
+
+    if (visibleTrackCount === 0) {
       return {
-        boardW: compact ? 320 : 600,
-        boardH: 240,
+        boardW: Math.max(compact ? 320 : 600, Math.round(viewportWidth || 0)),
+        boardH: Math.max(240, Math.round(viewportHeight || 0)),
+        tracks: [],
         clusters: [],
         nodes: [],
         nodesByKey: {},
         intraEdges: [],
         interEdges: [],
-        nowAnchor: null
+        nowAnchor: null,
+        totalTrackCount,
+        visibleTrackCount: 0
       };
     }
 
+    const nodeW = compact ? NODE_W_COMPACT : NODE_W;
+    const nodeH = compact ? NODE_H_COMPACT : NODE_H;
+    const colGap = compact ? COL_GAP_COMPACT : COL_GAP;
+    const rowGap = compact ? ROW_GAP_COMPACT : ROW_GAP;
+    const trackGap = compact ? TRACK_GAP_COMPACT : TRACK_GAP;
+    const nowClearance = compact ? NOW_CLEARANCE_COMPACT : NOW_CLEARANCE_DESKTOP;
     const boardPadX = compact ? BOARD_PAD_X_COMPACT : BOARD_PAD_X;
     const boardPadY = compact ? BOARD_PAD_Y_COMPACT : BOARD_PAD_Y;
-    const locals = list.map((run) => layoutFlowNodes2D(run, compact));
 
-    const clusters = [];
+    const trackLayouts = visibleRawTracks.map((trk) => ({
+      track: trk,
+      grid: assignTrackColumnsAndRows(trk)
+    }));
+
+    let hasAnyZ0 = false;
+    let hasAnyZ1 = false;
+    let minZ0Col = -1;
+    let maxZ1Col = 0;
+    for (const tl of trackLayouts) {
+      for (const c of tl.grid.sortedCols) {
+        if (c < 0) {
+          if (!hasAnyZ0 || c < minZ0Col) minZ0Col = c;
+          hasAnyZ0 = true;
+        } else {
+          if (!hasAnyZ1 || c > maxZ1Col) maxZ1Col = c;
+          hasAnyZ1 = true;
+        }
+      }
+    }
+
+    const tracks = [];
     const allPlacedNodes = [];
     const nodesByKey = Object.create(null);
-    const intraEdges = [];
-    let maxBoardX = 0;
-    let maxBoardY = 0;
-    let accX = boardPadX;
-    let accY = boardPadY;
+    let boardW;
+    let boardH;
+    let nowAnchor = null;
 
-    list.forEach((run, i) => {
-      const local = locals[i];
-      let cx;
-      let cy;
-      if (!compact) {
-        cx = accX;
-        cy = boardPadY + CLUSTER_WAVE_Y[i % CLUSTER_WAVE_Y.length];
-        accX += local.width + FLOW_GAP_X;
+    if (!compact) {
+      const colStep = nodeW + colGap;
+      let nowX;
+      const z0BaseX = boardPadX;
+      let z1BaseX = boardPadX;
+      let contentRight;
+
+      if (hasAnyZ0 && hasAnyZ1) {
+        const z0Right = z0BaseX + (-1 - minZ0Col) * colStep + nodeW;
+        nowX = roundCoord(z0Right + nowClearance);
+        z1BaseX = roundCoord(nowX + nowClearance);
+        contentRight = roundCoord(z1BaseX + maxZ1Col * colStep + nodeW);
+      } else if (hasAnyZ0) {
+        const maxNodeRight = z0BaseX + (-1 - minZ0Col) * colStep + nodeW;
+        nowX = roundCoord(maxNodeRight + nowClearance);
+        contentRight = roundCoord(nowX + nowClearance);
       } else {
-        cx = boardPadX + CLUSTER_WAVE_X_COMPACT[i % CLUSTER_WAVE_X_COMPACT.length];
-        cy = accY;
-        accY += local.height + FLOW_GAP_Y_COMPACT;
+        nowX = roundCoord(boardPadX + nowClearance);
+        z1BaseX = roundCoord(nowX + nowClearance);
+        contentRight = roundCoord(z1BaseX + maxZ1Col * colStep + nodeW);
       }
-      const cw = local.width;
-      const ch = local.height;
-      if (cx + cw > maxBoardX) maxBoardX = cx + cw;
-      if (cy + ch > maxBoardY) maxBoardY = cy + ch;
+      const colToX = (c) => (c < 0
+        ? roundCoord(z0BaseX + (c - minZ0Col) * colStep)
+        : roundCoord(z1BaseX + c * colStep));
 
-      const clusterNodes = [];
-      const clusterNodesById = Object.create(null);
+      let accY = boardPadY;
+      for (const tl of trackLayouts) {
+        const trk = tl.track;
+        const grid = tl.grid;
+        const trackH = grid.maxRows * nodeH + Math.max(0, grid.maxRows - 1) * rowGap;
+        const trackPlaced = [];
+        const trackNodesById = Object.create(null);
+        let minX = Number.POSITIVE_INFINITY;
+        let maxR = Number.NEGATIVE_INFINITY;
 
-      for (const ln of local.nodes) {
-        const gx = roundCoord(cx + ln.x);
-        const gy = roundCoord(cy + ln.y);
-        const placed = {
-          runId: run.id,
-          seq: i + 1,
-          id: ln.id,
-          node: ln.node,
-          x: gx,
-          y: gy,
-          w: ln.w,
-          h: ln.h,
-          right: roundCoord(gx + ln.w),
-          bottom: roundCoord(gy + ln.h),
-          cx: roundCoord(gx + ln.w / 2),
-          cy: roundCoord(gy + ln.h / 2),
-          gridCol: ln.gridCol,
-          gridRow: ln.gridRow,
-          rowIdx: ln.rowIdx,
-          colInRow: ln.colInRow
-        };
-        const key = `${run.id}:${ln.id}`;
-        nodesByKey[key] = placed;
-        clusterNodes.push(placed);
-        clusterNodesById[ln.id] = placed;
-        allPlacedNodes.push(placed);
+        for (const c of grid.sortedCols) {
+          const colNodes = grid.colsOrdered.get(c) || [];
+          const colH = colNodes.length * nodeH + Math.max(0, colNodes.length - 1) * rowGap;
+          const offsetY = (trackH - colH) / 2;
+          const x = colToX(c);
+          colNodes.forEach((node, rIdx) => {
+            const y = roundCoord(accY + offsetY + rIdx * (nodeH + rowGap));
+            const right = roundCoord(x + nodeW);
+            const bottom = roundCoord(y + nodeH);
+            if (x < minX) minX = x;
+            if (right > maxR) maxR = right;
+            const placed = {
+              runId: trk.runId,
+              trackId: trk.id,
+              id: node.id,
+              node,
+              zone: trk.graph.zoneById.get(node.id),
+              col: c,
+              isBlocked: Boolean(trk.graph.blockedById.get(node.id)),
+              chainState: '',
+              x,
+              y,
+              w: nodeW,
+              h: nodeH,
+              right,
+              bottom,
+              cx: roundCoord(x + nodeW / 2),
+              cy: roundCoord(y + nodeH / 2),
+              gridCol: c,
+              gridRow: rIdx,
+              rowIdx: rIdx,
+              colInRow: 0
+            };
+            nodesByKey[`${trk.runId}:${node.id}`] = placed;
+            trackPlaced.push(placed);
+            trackNodesById[node.id] = placed;
+            allPlacedNodes.push(placed);
+          });
+        }
+
+        if (!Number.isFinite(minX)) minX = boardPadX;
+        if (!Number.isFinite(maxR)) maxR = minX + nodeW;
+        tracks.push({
+          id: trk.id,
+          runId: trk.runId,
+          run: trk.run,
+          compIdx: trk.compIdx,
+          nodes: trackPlaced,
+          nodesById: trackNodesById,
+          edges: trk.edges,
+          hasZone0: trk.hasZone0,
+          hasZone1: trk.hasZone1,
+          hasActive: trk.hasActive,
+          hasFailed: trk.hasFailed,
+          sortTs: trk.sortTs,
+          x: minX,
+          y: accY,
+          w: roundCoord(maxR - minX),
+          h: trackH,
+          right: maxR,
+          bottom: roundCoord(accY + trackH),
+          cx: roundCoord((minX + maxR) / 2),
+          cy: roundCoord(accY + trackH / 2),
+          contentLeft: minX,
+          contentRight: maxR,
+          contentTop: accY,
+          contentBottom: roundCoord(accY + trackH),
+          colGap,
+          rowGap
+        });
+        accY = roundCoord(accY + trackH + trackGap);
       }
 
-      const clusterObj = {
-        run,
-        id: run.id,
-        seq: i + 1,
-        clusterIdx: i,
-        x: cx,
-        y: cy,
-        w: cw,
-        h: ch,
-        cx: roundCoord(cx + cw / 2),
-        cy: roundCoord(cy + ch / 2),
-        right: roundCoord(cx + cw),
-        bottom: roundCoord(cy + ch),
-        contentLeft: roundCoord(cx + local.contentLeft),
-        contentRight: roundCoord(cx + local.contentRight),
-        contentTop: roundCoord(cy + local.contentTop),
-        contentBottom: roundCoord(cy + local.contentBottom),
-        colGap: local.colGap,
-        rowGap: local.rowGap,
-        nodes: clusterNodes
-      };
-      clusters.push(clusterObj);
+      const contentW = Math.max(nodeW, contentRight - boardPadX);
+      const contentH = tracks.length > 0 ? Math.max(nodeH, tracks[tracks.length - 1].bottom - boardPadY) : 0;
+      boardW = Math.max(Math.round(contentW + boardPadX * 2), Math.round(viewportWidth || 600));
+      if (hasAnyZ0 && !hasAnyZ1) {
+        boardW = Math.max(boardW, Math.round(nowX + nowClearance + boardPadX));
+      }
+      boardH = Math.max(Math.round(contentH + boardPadY * 2), Math.round(viewportHeight || 240));
 
-      const rawEdges = Array.isArray(run.edges) ? run.edges : [];
-      rawEdges.forEach((edge, edgeIdx) => {
-        if (!edge || !edge.from || !edge.to) return;
-        const src = clusterNodesById[edge.from];
-        const dst = clusterNodesById[edge.to];
+      if (boardH > contentH + boardPadY * 2) {
+        const opticalShift = Math.max(0, Math.round((boardH - contentH) * 0.42) - boardPadY);
+        if (opticalShift > 0) {
+          for (const pn of allPlacedNodes) {
+            pn.y = roundCoord(pn.y + opticalShift);
+            pn.bottom = roundCoord(pn.bottom + opticalShift);
+            pn.cy = roundCoord(pn.cy + opticalShift);
+          }
+          for (const tObj of tracks) {
+            tObj.y = roundCoord(tObj.y + opticalShift);
+            tObj.bottom = roundCoord(tObj.bottom + opticalShift);
+            tObj.cy = roundCoord(tObj.cy + opticalShift);
+            tObj.contentTop = roundCoord(tObj.contentTop + opticalShift);
+            tObj.contentBottom = roundCoord(tObj.contentBottom + opticalShift);
+          }
+        }
+      }
+
+      const focusTracks = tracks.filter((t) => t.hasZone1);
+      const fList = focusTracks.length > 0 ? focusTracks : tracks;
+      const focusY = fList.length > 0
+        ? roundCoord((fList[0].y + fList[fList.length - 1].bottom) / 2)
+        : roundCoord(boardH / 2);
+
+      nowAnchor = allPlacedNodes.length > 0 ? {
+        orientation: 'vertical',
+        x: nowX,
+        y: 0,
+        w: 2,
+        h: boardH,
+        focusX: nowX,
+        focusY
+      } : null;
+    } else {
+      // Mobile (compact): vertical Top -> Bottom, horizontal NOW line, tracks laid out along X
+      const rowStep = nodeH + rowGap;
+      let nowY;
+      const z0BaseY = boardPadY;
+      let z1BaseY = boardPadY;
+      let contentBottom;
+
+      if (hasAnyZ0 && hasAnyZ1) {
+        const z0Bottom = z0BaseY + (-1 - minZ0Col) * rowStep + nodeH;
+        nowY = roundCoord(z0Bottom + nowClearance);
+        z1BaseY = roundCoord(nowY + nowClearance);
+        contentBottom = roundCoord(z1BaseY + maxZ1Col * rowStep + nodeH);
+      } else if (hasAnyZ0) {
+        const maxNodeBottom = z0BaseY + (-1 - minZ0Col) * rowStep + nodeH;
+        nowY = roundCoord(maxNodeBottom + nowClearance);
+        contentBottom = roundCoord(nowY + nowClearance);
+      } else {
+        nowY = roundCoord(boardPadY + nowClearance);
+        z1BaseY = roundCoord(nowY + nowClearance);
+        contentBottom = roundCoord(z1BaseY + maxZ1Col * rowStep + nodeH);
+      }
+      const colToY = (c) => (c < 0
+        ? roundCoord(z0BaseY + (c - minZ0Col) * rowStep)
+        : roundCoord(z1BaseY + c * rowStep));
+
+      let accX = boardPadX;
+      for (const tl of trackLayouts) {
+        const trk = tl.track;
+        const grid = tl.grid;
+        const trackW = grid.maxRows * nodeW + Math.max(0, grid.maxRows - 1) * colGap;
+        const trackPlaced = [];
+        const trackNodesById = Object.create(null);
+        let minY = Number.POSITIVE_INFINITY;
+        let maxB = Number.NEGATIVE_INFINITY;
+
+        for (const c of grid.sortedCols) {
+          const rowNodes = grid.colsOrdered.get(c) || [];
+          const rowW = rowNodes.length * nodeW + Math.max(0, rowNodes.length - 1) * colGap;
+          const offsetX = (trackW - rowW) / 2;
+          const y = colToY(c);
+          rowNodes.forEach((node, cIdx) => {
+            const x = roundCoord(accX + offsetX + cIdx * (nodeW + colGap));
+            const right = roundCoord(x + nodeW);
+            const bottom = roundCoord(y + nodeH);
+            if (y < minY) minY = y;
+            if (bottom > maxB) maxB = bottom;
+            const placed = {
+              runId: trk.runId,
+              trackId: trk.id,
+              id: node.id,
+              node,
+              zone: trk.graph.zoneById.get(node.id),
+              col: c,
+              isBlocked: Boolean(trk.graph.blockedById.get(node.id)),
+              chainState: '',
+              x,
+              y,
+              w: nodeW,
+              h: nodeH,
+              right,
+              bottom,
+              cx: roundCoord(x + nodeW / 2),
+              cy: roundCoord(y + nodeH / 2),
+              gridCol: cIdx,
+              gridRow: c,
+              rowIdx: c,
+              colInRow: cIdx
+            };
+            nodesByKey[`${trk.runId}:${node.id}`] = placed;
+            trackPlaced.push(placed);
+            trackNodesById[node.id] = placed;
+            allPlacedNodes.push(placed);
+          });
+        }
+
+        if (!Number.isFinite(minY)) minY = boardPadY;
+        if (!Number.isFinite(maxB)) maxB = minY + nodeH;
+        tracks.push({
+          id: trk.id,
+          runId: trk.runId,
+          run: trk.run,
+          compIdx: trk.compIdx,
+          nodes: trackPlaced,
+          nodesById: trackNodesById,
+          edges: trk.edges,
+          hasZone0: trk.hasZone0,
+          hasZone1: trk.hasZone1,
+          hasActive: trk.hasActive,
+          hasFailed: trk.hasFailed,
+          sortTs: trk.sortTs,
+          x: accX,
+          y: minY,
+          w: trackW,
+          h: roundCoord(maxB - minY),
+          right: roundCoord(accX + trackW),
+          bottom: maxB,
+          cx: roundCoord(accX + trackW / 2),
+          cy: roundCoord((minY + maxB) / 2),
+          contentLeft: accX,
+          contentRight: roundCoord(accX + trackW),
+          contentTop: minY,
+          contentBottom: maxB,
+          colGap,
+          rowGap
+        });
+        accX = roundCoord(accX + trackW + trackGap);
+      }
+
+      const contentW = tracks.length > 0 ? Math.max(nodeW, tracks[tracks.length - 1].right - boardPadX) : 0;
+      const contentH = Math.max(nodeH, contentBottom - boardPadY);
+      boardW = Math.max(Math.round(contentW + boardPadX * 2), Math.round(viewportWidth || 320));
+      boardH = Math.max(Math.round(contentH + boardPadY * 2), Math.round(viewportHeight || 240));
+      if (hasAnyZ0 && !hasAnyZ1) {
+        boardH = Math.max(boardH, Math.round(nowY + nowClearance + boardPadY));
+      }
+
+      const focusTracks = tracks.filter((t) => t.hasZone1);
+      const fList = focusTracks.length > 0 ? focusTracks : tracks;
+      const focusX = fList.length > 0
+        ? roundCoord((fList[0].x + fList[fList.length - 1].right) / 2)
+        : roundCoord(boardW / 2);
+
+      nowAnchor = allPlacedNodes.length > 0 ? {
+        orientation: 'horizontal',
+        x: 0,
+        y: nowY,
+        w: boardW,
+        h: 2,
+        focusX,
+        focusY: nowY
+      } : null;
+    }
+
+    // Connected-chain highlight when a visible node is selected
+    let effectiveSelRunId = selectedRunId;
+    if (!effectiveSelRunId && selectedNodeId) {
+      const hit = allPlacedNodes.find((pn) => pn.id === selectedNodeId);
+      if (hit) effectiveSelRunId = hit.runId;
+    }
+    const hasVisibleSelection = Boolean(
+      effectiveSelRunId &&
+      selectedNodeId &&
+      nodesByKey[`${effectiveSelRunId}:${selectedNodeId}`]
+    );
+    const chain = hasVisibleSelection
+      ? computeConnectedChain(runGraphsById, effectiveSelRunId, selectedNodeId)
+      : null;
+
+    if (chain) {
+      for (const pn of allPlacedNodes) {
+        pn.chainState = (pn.runId === chain.runId && chain.nodeIds.has(pn.id)) ? 'active' : 'dim';
+      }
+    }
+
+    // Per-track bounded edge routing (post-shift coordinates)
+    const intraEdges = [];
+    for (const tObj of tracks) {
+      tObj.edges.forEach((edge, edgeIdx) => {
+        const src = tObj.nodesById[edge.from];
+        const dst = tObj.nodesById[edge.to];
         if (!src || !dst || src.id === dst.id) return;
-        const obstacles = clusterNodes.filter((other) => other.id !== src.id && other.id !== dst.id);
-        const routed = routeIntraFlowEdge(src, dst, clusterObj, obstacles, edgeIdx, compact);
-        const isSel = Boolean(
-          selectedNodeId &&
-          (!selectedRunId || selectedRunId === run.id) &&
-          (edge.from === selectedNodeId || edge.to === selectedNodeId)
-        );
-        const vis = intraEdgeVisualClass(src.node, dst.node, isSel);
+        const obstacles = tObj.nodes.filter((other) => other.id !== src.id && other.id !== dst.id);
+        const routed = routeIntraFlowEdge(src, dst, tObj, obstacles, edgeIdx, compact);
+        let edgeChainState = '';
+        if (chain) {
+          edgeChainState = (tObj.runId === chain.runId && chain.nodeIds.has(edge.from) && chain.nodeIds.has(edge.to))
+            ? 'active'
+            : 'dim';
+        }
+        const vis = intraEdgeVisualClass(src.node, dst.node, edgeChainState);
         intraEdges.push({
-          runId: run.id,
+          runId: tObj.runId,
+          trackId: tObj.id,
           from: edge.from,
           to: edge.to,
           kind: routed.kind,
@@ -840,255 +1492,427 @@
           marker: vis.marker
         });
       });
-    });
-
-    const interEdges = [];
-    for (let i = 0; i < clusters.length - 1; i++) {
-      const cA = clusters[i];
-      const cB = clusters[i + 1];
-      let sx;
-      let sy;
-      let ex;
-      let ey;
-      let d;
-
-      if (!compact) {
-        // Desktop: strictly Left -> Right (cA.right < cB.x)
-        sx = cA.right;
-        ex = cB.x;
-        const overlapTop = Math.max(cA.y + CLUSTER_HEAD_H, cB.y + CLUSTER_HEAD_H);
-        const overlapBot = Math.min(cA.bottom, cB.bottom);
-        if (overlapBot > overlapTop) {
-          const portY = roundCoord((overlapTop + overlapBot) / 2);
-          sy = portY;
-          ey = portY;
-        } else {
-          sy = roundCoord(cA.y + cA.h / 2);
-          ey = roundCoord(cB.y + cB.h / 2);
-        }
-        const dx = Math.max(16, (ex - sx) * 0.45);
-        d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx + dx)} ${roundCoord(sy)}, ${roundCoord(ex - dx)} ${roundCoord(ey)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
-      } else {
-        // Mobile: strictly Top -> Bottom (cA.bottom < cB.y)
-        sx = cA.cx;
-        sy = cA.bottom;
-        ex = cB.cx;
-        ey = cB.y;
-        const dy = Math.max(14, (ey - sy) * 0.45);
-        d = `M ${roundCoord(sx)} ${roundCoord(sy)} C ${roundCoord(sx)} ${roundCoord(sy + dy)}, ${roundCoord(ex)} ${roundCoord(ey - dy)}, ${roundCoord(ex)} ${roundCoord(ey)}`;
-      }
-
-      const label = `#${cA.seq} → #${cB.seq}`;
-      const labelX = roundCoord((sx + ex) / 2);
-      const labelY = roundCoord((sy + ey) / 2);
-      const pillW = Math.max(52, Math.round(label.length * 7 + 12));
-      const pillH = 20;
-      interEdges.push({
-        fromRunId: cA.id,
-        toRunId: cB.id,
-        fromSeq: cA.seq,
-        toSeq: cB.seq,
-        sx,
-        sy,
-        ex,
-        ey,
-        d,
-        label,
-        labelX,
-        labelY,
-        pillX: roundCoord(labelX - pillW / 2),
-        pillY: roundCoord(labelY - pillH / 2),
-        pillW,
-        pillH
-      });
-    }
-
-    let boardW = Math.max(compact ? 320 : 600, Math.round(maxBoardX + boardPadX));
-    let boardH = Math.max(240, Math.round(maxBoardY + boardPadY));
-
-    let nowAnchor = null;
-    if (allPlacedNodes.length > 0) {
-      let target = null;
-      let targetCluster = null;
-      let placeAfter = false;
-
-      const pickEarliest = (matches) => {
-        if (!matches || matches.length === 0) return null;
-        return matches.reduce((best, pn) => {
-          const bKey = compact ? best.gridRow : best.gridCol;
-          const pKey = compact ? pn.gridRow : pn.gridCol;
-          return pKey < bKey ? pn : best;
-        }, matches[0]);
-      };
-
-      const pickLatest = (matches) => {
-        if (!matches || matches.length === 0) return null;
-        return matches.reduce((best, pn) => {
-          const bKey = compact ? best.gridRow : best.gridCol;
-          const pKey = compact ? pn.gridRow : pn.gridCol;
-          return pKey > bKey ? pn : best;
-        }, matches[0]);
-      };
-
-      const revClusters = clusters.slice().reverse();
-      for (const cl of revClusters) {
-        const activeMatches = cl.nodes.filter(
-          (pn) => pn.node.status === 'running' || (isFlowNodeFailed(pn.node) && pn.node.resolution_state === 'unresolved')
-        );
-        if (activeMatches.length > 0) {
-          target = pickEarliest(activeMatches);
-          targetCluster = cl;
-          break;
-        }
-      }
-      if (!target) {
-        for (const cl of revClusters) {
-          const pendingMatches = cl.nodes.filter((pn) => pn.node.status !== 'done');
-          if (pendingMatches.length > 0) {
-            target = pickEarliest(pendingMatches);
-            targetCluster = cl;
-            break;
-          }
-        }
-      }
-      if (!target) {
-        for (const cl of revClusters) {
-          if (cl.nodes.length > 0) {
-            target = pickLatest(cl.nodes);
-            targetCluster = cl;
-            placeAfter = true;
-            break;
-          }
-        }
-      }
-
-      if (target && targetCluster) {
-        if (!compact) {
-          let nowX;
-          if (placeAfter) {
-            nowX = roundCoord(targetCluster.right + 18);
-            boardW = Math.max(boardW, Math.round(nowX + boardPadX));
-          } else if (target.gridCol > 0) {
-            nowX = roundCoord(target.x - targetCluster.colGap / 2);
-          } else if (targetCluster.clusterIdx > 0) {
-            nowX = roundCoord(targetCluster.x - FLOW_GAP_X / 2);
-          } else {
-            nowX = roundCoord(Math.max(8, targetCluster.x - Math.min(14, boardPadX / 2)));
-          }
-          nowAnchor = {
-            orientation: 'vertical',
-            x: nowX,
-            y: 0,
-            w: 2,
-            h: boardH,
-            focusX: nowX,
-            focusY: roundCoord(target.cy)
-          };
-        } else {
-          let nowY;
-          if (placeAfter) {
-            nowY = roundCoord(targetCluster.bottom + 16);
-            boardH = Math.max(boardH, Math.round(nowY + boardPadY));
-          } else if (target.gridRow > 0) {
-            nowY = roundCoord(target.y - targetCluster.rowGap / 2);
-          } else if (targetCluster.clusterIdx > 0) {
-            nowY = roundCoord(targetCluster.y - FLOW_GAP_Y_COMPACT / 2);
-          } else {
-            nowY = roundCoord(Math.max(8, targetCluster.y - Math.min(8, boardPadY / 2)));
-          }
-          nowAnchor = {
-            orientation: 'horizontal',
-            x: 0,
-            y: nowY,
-            w: boardW,
-            h: 2,
-            focusX: roundCoord(target.cx),
-            focusY: nowY
-          };
-        }
-      }
     }
 
     return {
       boardW,
       boardH,
-      clusters,
+      tracks,
+      clusters: [],
       nodes: allPlacedNodes,
       nodesByKey,
       intraEdges,
-      interEdges,
-      nowAnchor
+      interEdges: [],
+      nowAnchor,
+      totalTrackCount,
+      visibleTrackCount
     };
+  }
+
+  function formatFlowNodeTelemetrySub(n, isBlocked) {
+    const parts = [];
+    if (n.exit_code !== undefined && n.exit_code !== null && Number(n.exit_code) !== 0) {
+      parts.push(`exit ${n.exit_code}`);
+    }
+    const dur = formatNodeDuration(n);
+    if (dur) {
+      parts.push(dur);
+    }
+    if (n.kind === 'exec') {
+      parts.push(parts.length > 0 ? `0 ACP · ${n.lock_class || 'light'}` : `0 ACP · lock:${n.lock_class || 'light'}`);
+    } else if (n.kind === 'select') {
+      parts.push(`wave ${n.wave_index || 1}`);
+    } else {
+      parts.push(isBlocked ? `blocked · wave ${n.wave_index || 1}` : `wave ${n.wave_index || 1}`);
+    }
+    return parts.join(' · ');
   }
 
   function buildFlowNodeHTML(n, runId, pos, compact) {
     const proj = n.project_id ? projectByID(n.project_id) : null;
     const mono = proj ? proj.monogram : 'GN';
     const tone = proj ? safeTone(proj.accent_token) : 'neutral';
-    const st = flowNodeStatusLabel(n);
+    const isBlocked = Boolean((pos && pos.isBlocked) || (n && (n.isBlocked || n._blocked)));
+    const st = flowNodeStatusLabel(n, isBlocked);
+    const kind = safeNodeKind(n.kind);
     const sel = (n.id === state.selectedNodeId && (!state.selectedRunId || state.selectedRunId === runId))
       ? ' selected'
       : '';
+    const focusedCls = (state.focusedRunId && runId && state.focusedRunId === runId) ? ' focused-run' : '';
+    const chainCls = pos && pos.chainState === 'active'
+      ? ' chain-active'
+      : (pos && pos.chainState === 'dim' ? ' chain-dim' : '');
     const compactCls = compact ? ' compact' : '';
-    const sub = n.kind === 'exec'
-      ? `0 ACP · lock:${n.lock_class || 'light'}`
-      : `agent · wave ${n.wave_index || 1}`;
+    const sub = formatFlowNodeTelemetrySub(n, isBlocked);
     const orderBadge = n.status === 'done' && n.completed_order
       ? `<span class="node-order-badge">#${esc(n.completed_order)}</span>`
       : '';
     const posStyle = pos
       ? ` style="left:${pos.x}px;top:${pos.y}px;width:${pos.w}px;height:${pos.h}px;"`
       : '';
-    return `<button type="button" class="dag-node ${flowNodeClass(n)}${compactCls}${sel}"${posStyle} data-action="inspect-node" data-run-id="${esc(runId || '')}" data-node-id="${esc(n.id)}" data-ctx="flow-node">
-      <div class="node-top">${monogramHTML(mono, tone)}<span class="node-top-right">${orderBadge}<span class="${st.cls}">${esc(st.text)}</span></span></div>
-      <div class="node-title">${esc(n.title)}</div>
+    return `<button type="button" class="dag-node ${flowNodeClass(n, isBlocked)}${compactCls}${focusedCls}${chainCls}${sel}"${posStyle} data-action="inspect-node" data-run-id="${esc(runId || '')}" data-node-id="${esc(n.id)}" data-ctx="flow-node">
+      <div class="node-top"><span class="node-top-left">${monogramHTML(mono, tone)}<span class="node-kind-tag kind-${esc(kind)}">${esc(kind)}</span></span><span class="node-top-right">${orderBadge}<span class="${st.cls}">${esc(st.text)}</span></span></div>
+      <div class="node-title">${esc(n.title || n.id)}</div>
       <div class="node-sub">${esc(sub)}</div>
     </button>`;
+  }
+
+  function hydrateSelectedFlowNode(opts) {
+    const runId = state.selectedRunId;
+    const nodeId = state.selectedNodeId;
+    if (!runId || !nodeId) {
+      state.flowInspectorDetail = null;
+      state.flowInspectorLoading = false;
+      return Promise.resolve(null);
+    }
+    const seq = ++state.flowInspectorReqSeq;
+    const silent = Boolean(opts && opts.silent);
+    state.flowInspectorLoading = !silent;
+    if (!silent) {
+      renderNodeInspector();
+    }
+    const url = `/api/v1/flows/${encodeURIComponent(runId)}/nodes/${encodeURIComponent(nodeId)}`;
+    return apiFetch(url).then((detail) => {
+      if (
+        seq !== state.flowInspectorReqSeq ||
+        state.selectedRunId !== runId ||
+        state.selectedNodeId !== nodeId
+      ) {
+        return null;
+      }
+      state.flowInspectorDetail = (detail && typeof detail === 'object') ? detail : null;
+      state.flowInspectorLoading = false;
+      renderNodeInspector();
+      return state.flowInspectorDetail;
+    }).catch(() => {
+      if (seq === state.flowInspectorReqSeq) {
+        state.flowInspectorLoading = false;
+        if (state.selectedRunId === runId && state.selectedNodeId === nodeId) {
+          renderNodeInspector();
+        }
+      }
+      return null;
+    });
+  }
+
+  function formatInspectorPromptText(n, detail, detailMatches) {
+    const lines = [];
+    if (n.prompt_spec && String(n.prompt_spec).trim() !== '') {
+      lines.push(String(n.prompt_spec));
+    }
+    if (Array.isArray(n.argv) && n.argv.length > 0) {
+      lines.push(`argv: ${JSON.stringify(n.argv)}`);
+    }
+    const rawEnv = (detailMatches && detail && detail.env_redacted && typeof detail.env_redacted === 'object')
+      ? detail.env_redacted
+      : (n.env_redacted && typeof n.env_redacted === 'object'
+        ? n.env_redacted
+        : (n.env && typeof n.env === 'object' ? n.env : null));
+    if (rawEnv && !Array.isArray(rawEnv)) {
+      const keys = Object.keys(rawEnv).sort();
+      if (keys.length > 0) {
+        const isUnredacted = rawEnv === n.env;
+        const envLines = keys.map((k) => {
+          const val = isUnredacted && /secret|token|key|pass|auth|cred/i.test(k) ? '[REDACTED]' : String(rawEnv[k] ?? '');
+          return `${k}=${val}`;
+        });
+        lines.push(`env:\n${envLines.join('\n')}`);
+      }
+    }
+    return lines.length > 0 ? lines.join('\n\n') : '(empty)';
+  }
+
+  function renderInspectorDepChipsSection(heading, runId, graphIds, hydratedList, nodeById, blockedById) {
+    const mergedMap = new Map();
+    const order = [];
+    const addEntry = (id, obj) => {
+      const key = String(id || '').trim();
+      if (!key) return;
+      if (!mergedMap.has(key)) {
+        order.push(key);
+        mergedMap.set(key, obj || { id: key });
+      } else if (obj) {
+        mergedMap.set(key, Object.assign({}, mergedMap.get(key), obj));
+      }
+    };
+    for (const id of (graphIds || [])) {
+      addEntry(id, nodeById.get(id) || { id });
+    }
+    if (Array.isArray(hydratedList)) {
+      for (const item of hydratedList) {
+        if (item && typeof item === 'object' && item.id) {
+          addEntry(item.id, item);
+        } else if (typeof item === 'string' && item) {
+          addEntry(item, nodeById.get(item) || { id: item });
+        }
+      }
+    }
+    if (order.length === 0) return '';
+    const chipsHTML = order.map((id) => {
+      const dep = mergedMap.get(id) || { id };
+      const depBlocked = Boolean(blockedById && blockedById.get(id));
+      let chipCls = '';
+      if (dep.status === 'done') chipCls = 'done';
+      else if (dep.status === 'running') chipCls = 'running';
+      else if (isFlowNodeFailed(dep)) chipCls = 'failed';
+      else if (depBlocked) chipCls = 'blocked';
+      return `<button type="button" class="insp-dep-chip${chipCls ? ' ' + chipCls : ''}" data-action="inspect-node" data-run-id="${esc(runId)}" data-node-id="${esc(id)}" data-pan="1"><span>${esc(dep.title || id)}</span></button>`;
+    }).join('');
+    return `<div class="insp-sec">
+      <div class="insp-sec-head"><span>${esc(heading)}</span><span class="tabular">${order.length}</span></div>
+      <div class="insp-dep-chips">${chipsHTML}</div>
+    </div>`;
+  }
+
+  function renderInspectorVerdictSection(rawVerdict) {
+    const raw = String(rawVerdict || '').trim();
+    if (!raw) return '';
+    let toneCls = '';
+    let bodyHTML = '';
+    try {
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        const verdictStr = String(parsed.verdict || parsed.decision || parsed.status || '').toLowerCase();
+        if (verdictStr === 'pass' || verdictStr === 'passed' || verdictStr === 'approved' || verdictStr === 'ok') {
+          toneCls = ' pass';
+        } else if (verdictStr === 'fail' || verdictStr === 'failed' || verdictStr === 'rejected') {
+          toneCls = ' fail';
+        } else if (verdictStr === 'warn' || verdictStr === 'needs_revision') {
+          toneCls = ' warn';
+        }
+        const rows = [];
+        const chosen = parsed.chosen_id || parsed.winner || parsed.selected_id;
+        if (chosen) rows.push(`<div><strong>Winner:</strong> ${esc(chosen)}</div>`);
+        if (parsed.verdict || parsed.decision) rows.push(`<div><strong>Verdict:</strong> ${esc(parsed.verdict || parsed.decision)}</div>`);
+        if (typeof parsed.zero_token === 'boolean') rows.push(`<div><strong>Zero-token:</strong> ${parsed.zero_token ? 'yes' : 'no'}</div>`);
+        const reason = parsed.why || parsed.reason || parsed.summary || parsed.rationale;
+        if (reason) rows.push(`<div>${esc(reason)}</div>`);
+        bodyHTML = rows.length > 0 ? rows.join('') : `<pre class="insp-code-box">${esc(JSON.stringify(parsed, null, 2))}</pre>`;
+      } else {
+        bodyHTML = `<div>${esc(raw)}</div>`;
+      }
+    } catch (err) {
+      bodyHTML = `<div>${esc(raw)}</div>`;
+    }
+    return `<div class="insp-sec">
+      <div class="insp-sec-head"><span>Select Review Verdict</span></div>
+      <div class="insp-verdict-box${toneCls}">${bodyHTML}</div>
+    </div>`;
+  }
+
+  function renderInspectorFilesSection(files) {
+    if (!Array.isArray(files) || files.length === 0) return '';
+    const rows = files.map((item) => {
+      if (typeof item === 'string') {
+        return `<div class="fv-entry"><span class="fv-entry-left"><span class="fv-entry-name">${esc(item)}</span></span></div>`;
+      }
+      if (!item || typeof item !== 'object') return '';
+      const pathStr = String(item.path || item.file || item.name || '');
+      if (!pathStr) return '';
+      const meta = item.status
+        ? String(item.status)
+        : ((typeof item.added === 'number' || typeof item.removed === 'number')
+          ? `+${item.added || 0} -${item.removed || 0}`
+          : '');
+      return `<div class="fv-entry"><span class="fv-entry-left"><span class="fv-entry-name">${esc(pathStr)}</span></span>${meta ? `<span class="fv-entry-size">${esc(meta)}</span>` : ''}</div>`;
+    }).filter(Boolean).join('');
+    if (!rows) return '';
+    return `<div class="insp-sec">
+      <div class="insp-sec-head"><span>Changed Files</span><span class="tabular">${files.length}</span></div>
+      <div class="insp-files">${rows}</div>
+    </div>`;
+  }
+
+  function renderInspectorEventsSection(events) {
+    if (!Array.isArray(events) || events.length === 0) return '';
+    const rows = events.map((ev) => {
+      if (!ev || typeof ev !== 'object') return '';
+      const kind = String(ev.kind || ev.type || 'event');
+      const ts = ev.created_at ? formatTime(ev.created_at) : '';
+      const summary = String(ev.summary || ev.summary_text || ev.message || '');
+      return `<div class="insp-event-row">
+        <div class="insp-event-meta"><span>${esc(kind)}</span>${ts ? `<span class="tabular">${esc(ts)}</span>` : ''}</div>
+        ${summary ? `<div>${esc(summary)}</div>` : ''}
+      </div>`;
+    }).filter(Boolean).join('');
+    if (!rows) return '';
+    return `<div class="insp-sec">
+      <div class="insp-sec-head"><span>Recent Worker Events</span><span class="tabular">${events.length}</span></div>
+      <div class="insp-events">${rows}</div>
+    </div>`;
   }
 
   function renderNodeInspector() {
     const panel = el('node-inspector');
     const resizer = el('inspector-resizer');
     if (!panel) return;
-    const found = findFlowNode(state.selectedRunId, state.selectedNodeId);
 
+    const savedScrollTop = Number(panel.scrollTop) || 0;
+    const prevSteerEl = el('node-steer-in');
+    let steerSnap = null;
+    if (prevSteerEl) {
+      const isFocused = Boolean(typeof document !== 'undefined' && document && document.activeElement === prevSteerEl);
+      steerSnap = {
+        value: String(prevSteerEl.value || ''),
+        selStart: typeof prevSteerEl.selectionStart === 'number' ? prevSteerEl.selectionStart : null,
+        selEnd: typeof prevSteerEl.selectionEnd === 'number' ? prevSteerEl.selectionEnd : null,
+        focused: isFocused
+      };
+    }
+
+    const found = findFlowNode(state.selectedRunId, state.selectedNodeId);
     if (!found) {
+      lastInspectedNodeKey = null;
       panel.hidden = true;
       panel.innerHTML = '';
       if (resizer) resizer.hidden = true;
       return;
     }
 
-    const { run, node: n } = found;
+    const { run, node: baseNode } = found;
+    const curNodeKey = `${run.id}:${baseNode.id}`;
+    const sameNode = lastInspectedNodeKey === curNodeKey;
+    lastInspectedNodeKey = curNodeKey;
+
     panel.hidden = false;
     if (resizer) resizer.hidden = false;
+    if (typeof AceLab.syncInspectorDockLayout === 'function') {
+      AceLab.syncInspectorDockLayout();
+    }
+
+    const detail = state.flowInspectorDetail;
+    const detailMatches = Boolean(
+      detail &&
+      detail.node &&
+      detail.node.id === baseNode.id &&
+      detail.node.run_id === run.id
+    );
+    const n = detailMatches ? Object.assign({}, baseNode, detail.node) : baseNode;
+    const runGraph = analyzeRunGraph(run);
+    const isBlocked = Boolean(runGraph.blockedById.get(n.id));
+
+    const isBottomDock = state.flowInspectorDock === 'bottom';
+    const dockIconName = isBottomDock ? 'dock-right' : 'dock-bottom';
+    const dockTitle = isBottomDock
+      ? tr('flow.dock_right', 'Dock inspector right', '右側にドック')
+      : tr('flow.dock_bottom', 'Dock inspector bottom', '下部にドック');
+    const stText = isBlocked ? 'BLOCKED' : String(n.status || '').toUpperCase();
 
     const seqIdx = (state.allFlows || []).findIndex((f) => f && f.id === run.id);
-    const flowSub = seqIdx >= 0
-      ? `FLOW #${seqIdx + 1} · ${run.title}`
-      : `FLOW · ${run.title}`;
+    const runTitleText = seqIdx >= 0 ? `FLOW #${seqIdx + 1} · ${run.title}` : `FLOW · ${run.title}`;
+    const runStatus = String(run.status || 'queued').toLowerCase();
+    const runCancelled = isFlowRunCancelled(run);
+    const runActive = runStatus === 'queued' || runStatus === 'running';
+    const originBtn = run.origin_session_id
+      ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(run.origin_session_id)}">${ico('chat', 12)}<span>Origin Chat</span></button>`
+      : '';
+    const cancelRunBtn = runActive
+      ? `<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">${ico('stop', 11)}<span>${esc(tr('flow.cancel_run', 'Cancel Run', '実行をキャンセル'))}</span></button>`
+      : '';
+    const runBarActions = (originBtn || cancelRunBtn) ? `<div class="btn-row">${originBtn}${cancelRunBtn}</div>` : '';
 
-    const logLines = [];
-    logLines.push(`kind: ${n.kind} · wave: ${n.wave_index || 1} · lock: ${n.lock_class || 'light'}`);
-    if (n.resolution_state && (isFlowNodeFailed(n) || n.status === 'skipped')) logLines.push(`resolution: ${n.resolution_state}`);
-    if (n.error_summary) logLines.push(`[error] ${n.error_summary}`);
-    else if (n.prompt_spec) logLines.push(n.prompt_spec);
+    const proj = n.project_id ? projectByID(n.project_id) : null;
+    const projBadge = proj
+      ? `<span class="ops-badge ops-badge-neutral">${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)}</span></span>`
+      : `<span class="ops-badge ops-badge-neutral">${monogramHTML('GN', 'neutral')}<span>${esc(tr('sidebar.general', 'General', '全般'))}</span></span>`;
+    const kind = safeNodeKind(n.kind);
+    const lockParts = [`lock:${n.lock_class || 'light'}`];
+    if (n.backend && n.backend !== 'default') lockParts.push(n.backend);
+    const resBadge = (n.resolution_state && (isFlowNodeFailed(n) || n.status === 'skipped'))
+      ? `<span class="ops-badge ops-badge-${n.resolution_state === 'unresolved' ? 'red' : 'green'}">${esc(n.resolution_state)}</span>`
+      : '';
+
+    const startedVal = Number(n.started_at || 0) > 0 ? formatTime(n.started_at) : '—';
+    const durVal = formatNodeDuration(n) || '—';
+    const kvCards = [
+      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 12)}<span>Started</span></span><span class="insp-kv-val tabular">${esc(startedVal)}</span></div>`,
+      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 12)}<span>Duration</span></span><span class="insp-kv-val tabular">${esc(durVal)}</span></div>`
+    ];
+    if (n.exit_code !== undefined && n.exit_code !== null) {
+      kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>Exit Code</span></span><span class="insp-kv-val tabular">${esc(String(n.exit_code))}</span></div>`);
+    }
+    kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>Gate Strikes</span></span><span class="insp-kv-val tabular">${esc(String(Number(n.consecutive_gate_failures || 0)))}</span></div>`);
+    if (n.completed_order !== undefined && n.completed_order !== null && Number(n.completed_order) > 0) {
+      kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>Completed Order</span></span><span class="insp-kv-val tabular">#${esc(String(n.completed_order))}</span></div>`);
+    }
+
+    const pathRows = [];
+    if (n.git_branch) {
+      pathRows.push(`<div class="insp-path-row">
+        <span class="insp-kv-label">${ico('git-branch', 12)}<span>Branch</span></span>
+        <span class="insp-path-text" title="${esc(n.git_branch)}">${esc(n.git_branch)}</span>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.git_branch)}" aria-label="Copy git branch" title="Copy git branch">${ico('copy', 13)}</button>
+      </div>`);
+    }
+    if (n.worktree_path) {
+      pathRows.push(`<div class="insp-path-row">
+        <span class="insp-kv-label">${ico('folder', 12)}<span>Worktree</span></span>
+        <span class="insp-path-text" title="${esc(n.worktree_path)}">${esc(n.worktree_path)}</span>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.worktree_path)}" aria-label="Copy worktree path" title="Copy worktree path">${ico('copy', 13)}</button>
+      </div>`);
+    }
+
+    const upstreamHTML = renderInspectorDepChipsSection(
+      'Upstream', run.id, runGraph.parentsById.get(n.id) || [],
+      detailMatches ? detail.upstream_nodes : null, runGraph.nodeById, runGraph.blockedById
+    );
+    const downstreamHTML = renderInspectorDepChipsSection(
+      'Downstream', run.id, runGraph.childrenById.get(n.id) || [],
+      detailMatches ? detail.downstream_nodes : null, runGraph.nodeById, runGraph.blockedById
+    );
+
+    const promptHeading = kind === 'exec' ? 'Command' : (kind === 'select' ? 'Selection Rubric' : 'Prompt');
+    const promptBody = formatInspectorPromptText(n, detail, detailMatches);
+    const promptHTML = `<div class="insp-sec">
+      <div class="insp-sec-head">
+        <span>${esc(promptHeading)}</span>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(promptBody)}" aria-label="Copy prompt" title="Copy">${ico('copy', 13)}</button>
+      </div>
+      <pre class="insp-code-box">${esc(promptBody)}</pre>
+    </div>`;
+
+    const errorHTML = n.error_summary
+      ? `<div class="insp-sec"><div class="insp-sec-head"><span>Error</span></div><div class="insp-err-box">${esc(n.error_summary)}</div></div>`
+      : '';
+
+    let outputHTML = '';
+    if (n.output_excerpt) {
+      outputHTML = `<div class="insp-sec">
+        <div class="insp-sec-head">
+          <span>Output Excerpt</span>
+          <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.output_excerpt)}" aria-label="Copy output excerpt" title="Copy">${ico('copy', 13)}</button>
+        </div>
+        <pre class="insp-code-box">${esc(n.output_excerpt)}</pre>
+      </div>`;
+    } else if (state.flowInspectorLoading) {
+      outputHTML = `<div class="insp-sec"><div class="insp-sec-head"><span>Output Excerpt</span></div><div class="row-sub">Loading node details…</div></div>`;
+    }
+
+    const verdictHTML = renderInspectorVerdictSection(
+      n.review_verdict_json || (detailMatches && detail.review_verdict_json) || ''
+    );
+    const filesHTML = renderInspectorFilesSection(detailMatches ? detail.changed_files : null);
+    const eventsHTML = renderInspectorEventsSection(detailMatches ? detail.recent_events : null);
 
     let controls = '';
     const hasChat = n.kind === 'agent' && Boolean(n.worker_session_id);
     const chatBtn = hasChat
       ? `<button type="button" class="btn primary sm" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}">${ico('chat', 13)}<span>Open Chat</span></button>`
       : '';
+    const followupBtn = !runCancelled
+      ? `<button type="button" class="btn soft-aqua sm" data-action="open-flow-add-node" data-run-id="${esc(run.id)}" data-parent-node-id="${esc(n.id)}">${ico('plus', 13)}<span>Follow-up Node</span></button>`
+      : '';
 
     if (n.status === 'done') {
-      controls = chatBtn ? `<div class="btn-row">${chatBtn}</div>` : '';
+      controls = (chatBtn || followupBtn) ? `<div class="btn-row">${chatBtn}${followupBtn}</div>` : '';
     } else if (n.status === 'running' && n.kind === 'exec') {
-      controls = `<div class="btn-row"><button type="button" class="btn soft-red sm" data-action="flow-node-op" data-op="cancel" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('stop', 12)}<span>Cancel</span></button></div>`;
+      controls = `<div class="btn-row"><button type="button" class="btn soft-red sm" data-action="flow-node-op" data-op="cancel" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('stop', 12)}<span>Cancel</span></button>${followupBtn}</div>`;
     } else if (n.status === 'running') {
       controls = `<input type="text" class="modal-input" id="node-steer-in" placeholder="Steer running node…" aria-label="Steer running node" />
         <div class="btn-row">
           <button type="button" class="btn soft-aqua sm" data-action="flow-node-op" data-op="steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('zap', 13)}<span>Steer</span></button>
           ${chatBtn}
+          ${followupBtn}
         </div>`;
     } else if (isFlowNodeFailed(n)) {
       const ackBtn = n.resolution_state === 'unresolved'
@@ -1098,26 +1922,75 @@
         <button type="button" class="btn soft-warn sm" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('retry', 13)}<span>Retry</span></button>
         ${ackBtn}
         <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip</button>
-      </div>${chatBtn ? `<div class="btn-row">${chatBtn}</div>` : ''}`;
-    } else if (n.status === 'skipped' || n.status === 'canceled') {
+      </div>${(chatBtn || followupBtn) ? `<div class="btn-row">${chatBtn}${followupBtn}</div>` : ''}`;
+    } else if (n.status === 'skipped' || n.status === 'canceled' || n.status === 'cancelled') {
       const ackBtn = n.status === 'skipped' && n.resolution_state === 'unresolved'
         ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>Ack</span></button>`
         : '';
-      controls = (ackBtn || chatBtn) ? `<div class="btn-row">${ackBtn}${chatBtn}</div>` : '';
+      controls = (ackBtn || chatBtn || followupBtn) ? `<div class="btn-row">${ackBtn}${chatBtn}${followupBtn}</div>` : '';
     } else {
       controls = `<div class="btn-row">
         <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip / Cancel</button>
+        ${followupBtn}
       </div>`;
     }
 
     panel.innerHTML = `<div class="drawer-head">
-        <div class="drawer-head-left"><span>NODE INSPECTOR</span><span class="inspector-st">${esc(String(n.status || '').toUpperCase())}</span></div>
-        <button type="button" class="close-btn" data-action="close-inspector" aria-label="Close node inspector">${ico('close', 18)}</button>
+        <div class="drawer-head-left"><span>NODE INSPECTOR</span><span class="inspector-st">${esc(stText)}</span></div>
+        <div class="drawer-head-actions">
+          <button type="button" class="icon-btn" data-action="toggle-inspector-dock" aria-label="${esc(dockTitle)}" title="${esc(dockTitle)}">${ico(dockIconName, 16)}</button>
+          <button type="button" class="close-btn" data-action="close-inspector" aria-label="Close node inspector">${ico('close', 18)}</button>
+        </div>
       </div>
-      <div class="inspector-flow-sub">${esc(flowSub)}</div>
-      <div class="inspector-title">${esc(n.title)}</div>
-      <pre class="inspector-log">${esc(logLines.join('\n'))}</pre>
+      <div class="insp-run-bar">
+        <span><span class="inspector-flow-sub">${esc(runTitleText)}</span> · <span class="tabular">W${run.current_wave || 1}/${run.total_waves || 1} · ${esc(run.status || 'queued')}</span></span>
+        ${runBarActions}
+      </div>
+      <div class="inspector-title">${esc(n.title || n.id)}</div>
+      <div class="insp-badges">
+        ${projBadge}
+        <span class="node-kind-tag kind-${esc(kind)}">${esc(kind)}</span>
+        <span class="ops-badge ops-badge-neutral">wave ${esc(n.wave_index || 1)}</span>
+        <span class="ops-badge ops-badge-neutral">${esc(lockParts.join(' · '))}</span>
+        ${resBadge}
+      </div>
+      <div class="insp-grid">${kvCards.join('')}</div>
+      ${pathRows.join('')}
+      ${upstreamHTML}
+      ${downstreamHTML}
+      ${promptHTML}
+      ${errorHTML}
+      ${outputHTML}
+      ${verdictHTML}
+      ${filesHTML}
+      ${eventsHTML}
       ${controls}`;
+
+    if (sameNode) {
+      panel.scrollTop = savedScrollTop;
+      if (steerSnap) {
+        const nextSteerEl = el('node-steer-in');
+        if (nextSteerEl) {
+          nextSteerEl.value = steerSnap.value;
+          if (steerSnap.focused && typeof nextSteerEl.focus === 'function') {
+            nextSteerEl.focus();
+          }
+          if (
+            steerSnap.selStart !== null &&
+            steerSnap.selEnd !== null &&
+            typeof nextSteerEl.setSelectionRange === 'function'
+          ) {
+            try {
+              nextSteerEl.setSelectionRange(steerSnap.selStart, steerSnap.selEnd);
+            } catch (err) {
+              // Ignore selection range errors on unsupported inputs.
+            }
+          }
+        }
+      }
+    } else {
+      panel.scrollTop = 0;
+    }
   }
 
   function recordExpectedFlowScroll(left, top) {
@@ -1226,6 +2099,63 @@
     btn.classList.toggle('show', show);
   }
 
+  function panCanvasToPoint(cx, cy, smooth) {
+    const canvas = el('dag-canvas');
+    if (!canvas) return false;
+    const { cw, ch, sw, sh } = getFlowCanvasMetrics(canvas);
+    const maxLeft = Math.max(0, sw - cw);
+    const maxTop = Math.max(0, sh - ch);
+    const targetLeft = Math.max(0, Math.min(maxLeft, Math.round(cx - cw / 2)));
+    const targetTop = Math.max(0, Math.min(maxTop, Math.round(cy - ch / 2)));
+
+    const useSmooth = Boolean(smooth) && !prefersReducedMotion();
+    state.flowProgrammaticScroll = true;
+    try {
+      if (typeof canvas.scrollTo === 'function') {
+        canvas.scrollTo({ left: targetLeft, top: targetTop, behavior: useSmooth ? 'smooth' : 'auto' });
+      }
+      if (!useSmooth || typeof canvas.scrollTo !== 'function') {
+        canvas.scrollLeft = targetLeft;
+        canvas.scrollTop = targetTop;
+      }
+    } finally {
+      state.flowProgrammaticScroll = false;
+    }
+    recordExpectedFlowScroll(targetLeft, targetTop);
+    updateNowButtonState();
+    return true;
+  }
+
+  function panToFlowRun(runId) {
+    const rid = String(runId || '').trim();
+    if (!rid || !lastFlowLayout || !Array.isArray(lastFlowLayout.nodes)) return false;
+    const matched = lastFlowLayout.nodes.filter((pn) => pn && pn.runId === rid);
+    if (matched.length === 0) return false;
+    let minX = Number.POSITIVE_INFINITY;
+    let maxR = Number.NEGATIVE_INFINITY;
+    let minY = Number.POSITIVE_INFINITY;
+    let maxB = Number.NEGATIVE_INFINITY;
+    for (const pn of matched) {
+      if (pn.x < minX) minX = pn.x;
+      if (pn.right > maxR) maxR = pn.right;
+      if (pn.y < minY) minY = pn.y;
+      if (pn.bottom > maxB) maxB = pn.bottom;
+    }
+    return panCanvasToPoint((minX + maxR) / 2, (minY + maxB) / 2, true);
+  }
+
+  function panToNode(runId, nodeId) {
+    const nid = String(nodeId || '').trim();
+    if (!nid || !lastFlowLayout) return false;
+    const rid = String(runId || '').trim();
+    let pn = (rid && lastFlowLayout.nodesByKey) ? lastFlowLayout.nodesByKey[`${rid}:${nid}`] : null;
+    if (!pn && Array.isArray(lastFlowLayout.nodes)) {
+      pn = lastFlowLayout.nodes.find((item) => item && item.id === nid && (!rid || item.runId === rid)) || null;
+    }
+    if (!pn) return false;
+    return panCanvasToPoint(pn.cx, pn.cy, true);
+  }
+
   function scrollToNow(smooth) {
     const canvas = el('dag-canvas');
     const anchor = state.flowNowAnchor;
@@ -1236,8 +2166,18 @@
     const { cw, ch, sw, sh } = getFlowCanvasMetrics(canvas);
     const maxLeft = Math.max(0, sw - cw);
     const maxTop = Math.max(0, sh - ch);
-    const targetLeft = Math.max(0, Math.min(maxLeft, Math.round(anchor.focusX - cw / 2)));
-    const targetTop = Math.max(0, Math.min(maxTop, Math.round(anchor.focusY - ch / 2)));
+    let targetLeft;
+    let targetTop;
+
+    if (anchor.orientation === 'horizontal') {
+      const curLeft = Math.round(Number(canvas.scrollLeft) || 0);
+      targetLeft = Math.max(0, Math.min(maxLeft, curLeft));
+      targetTop = Math.max(0, Math.min(maxTop, Math.round(anchor.focusY - ch / 2)));
+    } else {
+      const curTop = Math.round(Number(canvas.scrollTop) || 0);
+      targetLeft = Math.max(0, Math.min(maxLeft, Math.round(anchor.focusX - cw / 2)));
+      targetTop = Math.max(0, Math.min(maxTop, curTop));
+    }
 
     const useSmooth = Boolean(smooth) && !prefersReducedMotion();
     state.flowProgrammaticScroll = true;
@@ -1263,6 +2203,90 @@
       renderFlowView({ recenterNow: true });
     } else {
       updateNowButtonState();
+    }
+  }
+
+  function syncFlowFilterButtons() {
+    const group = el('flow-filter-group');
+    if (!group || typeof group.querySelectorAll !== 'function') return;
+    const cur = (state.flowStatusFilter === 'active' || state.flowStatusFilter === 'failed')
+      ? state.flowStatusFilter
+      : 'all';
+    const btns = group.querySelectorAll('[data-action="flow-set-filter"]');
+    for (let i = 0; i < btns.length; i++) {
+      const btn = btns[i];
+      if (!btn || !btn.dataset) continue;
+      const active = btn.dataset.filter === cur;
+      if (btn.classList) btn.classList.toggle('active', active);
+      if (typeof btn.setAttribute === 'function') {
+        btn.setAttribute('aria-checked', active ? 'true' : 'false');
+      }
+    }
+  }
+
+  function renderFlowToolbarRunActions(flows) {
+    const host = el('flow-toolbar-run-actions');
+    if (!host) return;
+    const targetRunId = state.focusedRunId || state.selectedRunId || null;
+    const targetRun = targetRunId
+      ? ((Array.isArray(flows) && flows.find((f) => f && f.id === targetRunId)) ||
+         (state.flowsByID && state.flowsByID[targetRunId]) || null)
+      : null;
+    if (!targetRun) {
+      host.innerHTML = '';
+      return;
+    }
+    const runStatus = String(targetRun.status || '').toLowerCase();
+    const isCancelled = isFlowRunCancelled(targetRun);
+    const isActiveRun = runStatus === 'queued' || runStatus === 'running';
+    const btns = [];
+    if (!isCancelled) {
+      btns.push(`<button type="button" class="btn ghost sm" data-action="open-flow-add-node" data-run-id="${esc(targetRun.id)}">${ico('plus', 13)}<span>${esc(tr('flow.add_node', 'Add Node', 'ノード追加'))}</span></button>`);
+    }
+    if (isActiveRun) {
+      btns.push(`<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(targetRun.id)}">${ico('stop', 11)}<span>${esc(tr('flow.cancel_run', 'Cancel Run', '実行をキャンセル'))}</span></button>`);
+    }
+    host.innerHTML = btns.join('');
+  }
+
+  function syncFlowQuickBar() {
+    const pid = String(state.flowQuickProject || '').trim();
+    const proj = pid ? projectByID(pid) : null;
+    if (pid && !proj) {
+      state.flowQuickProject = '';
+    }
+    const projLabel = el('flow-quick-proj-label');
+    if (projLabel) {
+      if (proj) {
+        projLabel.innerHTML = `${monogramHTML(proj.monogram, proj.accent_token)}<span>${esc(proj.display_name)}</span>`;
+      } else {
+        projLabel.innerHTML = `${monogramHTML('GN', 'neutral')}<span>${esc(tr('sidebar.general', 'General', '全般'))}</span>`;
+      }
+    }
+
+    const kind = state.flowQuickKind === 'exec' ? 'exec' : 'agent';
+    const agentBtn = el('flow-quick-kind-agent');
+    const execBtn = el('flow-quick-kind-exec');
+    if (agentBtn) {
+      if (agentBtn.classList) agentBtn.classList.toggle('active', kind === 'agent');
+      if (typeof agentBtn.setAttribute === 'function') agentBtn.setAttribute('aria-checked', kind === 'agent' ? 'true' : 'false');
+    }
+    if (execBtn) {
+      if (execBtn.classList) execBtn.classList.toggle('active', kind === 'exec');
+      if (typeof execBtn.setAttribute === 'function') execBtn.setAttribute('aria-checked', kind === 'exec' ? 'true' : 'false');
+    }
+
+    const inp = el('flow-quick-input');
+    if (inp) {
+      const phKey = kind === 'exec' ? 'flow.quick_placeholder_exec' : 'flow.quick_placeholder_agent';
+      const ph = tr(
+        phKey,
+        kind === 'exec' ? 'Run a standalone shell command in project…' : 'Launch a concurrent agent task…'
+      );
+      inp.placeholder = ph;
+      if (typeof inp.setAttribute === 'function') {
+        inp.setAttribute('placeholder', ph);
+      }
     }
   }
 
@@ -1328,122 +2352,112 @@
       }
     }
 
-    if (meta) {
-      meta.textContent = flows.length > 0
-        ? `${flows.length} run${flows.length === 1 ? '' : 's'} · ${doneNodes}/${totalNodes} nodes done`
-        : '';
-    }
-
     const compact = isPhoneViewport();
     state.flowCompactMode = compact;
+    const activeFilter = (state.flowStatusFilter === 'active' || state.flowStatusFilter === 'failed')
+      ? state.flowStatusFilter
+      : 'all';
+
+    syncFlowFilterButtons();
+    renderFlowToolbarRunActions(flows);
+    syncFlowQuickBar();
 
     if (canvas) {
       if (flows.length === 0) {
+        lastFlowLayout = null;
         state.flowNowAnchor = null;
         lastBoardSize = { w: compact ? 320 : 600, h: 240 };
         canvas.innerHTML = `<div class="flow-empty-state">No flow runs yet. Click New Flow to launch a multi-wave DAG.</div><div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
+        if (meta) meta.textContent = '';
       } else {
+        const vpW = (Number(canvas.clientWidth) > 0)
+          ? Number(canvas.clientWidth)
+          : (typeof window !== 'undefined' && Number(window.innerWidth) > 0 ? Number(window.innerWidth) : 1280);
+        const vpH = Number(canvas.clientHeight) > 0 ? Number(canvas.clientHeight) : 0;
         const layout = computeUnifiedFlowLayout(flows, {
           compact,
-          viewportWidth: typeof window !== 'undefined' ? window.innerWidth : 1280,
+          viewportWidth: vpW,
+          viewportHeight: vpH,
+          statusFilter: activeFilter,
           selectedRunId: state.selectedRunId,
           selectedNodeId: state.selectedNodeId
         });
+        lastFlowLayout = layout;
         state.flowNowAnchor = layout.nowAnchor;
         lastBoardSize = { w: layout.boardW, h: layout.boardH };
 
-        const clustersHTML = layout.clusters.map((c) => {
-          const run = c.run;
-          const isFocused = Boolean(state.focusedRunId && state.focusedRunId === run.id);
-          const firstProjId = run.primary_project_id || (Array.isArray(run.nodes) && run.nodes[0] && run.nodes[0].project_id) || '';
-          const proj = firstProjId ? projectByID(firstProjId) : null;
-          const mono = proj ? proj.monogram : 'GN';
-          const tone = proj ? safeTone(proj.accent_token) : 'neutral';
-          const originBtn = run.origin_session_id
-            ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(run.origin_session_id)}" title="Open origin chat session">${ico('chat', 12)}<span>Origin</span></button>`
-            : '';
-          const cancelBtn = (run.status === 'queued' || run.status === 'running')
-            ? `<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}" title="Cancel flow run">${ico('stop', 11)}<span>Cancel</span></button>`
-            : '';
-          return `<section class="flow-cluster${isFocused ? ' focused' : ''}" id="flow-cluster-${esc(run.id)}" data-run-id="${esc(run.id)}" style="left:${c.x}px;top:${c.y}px;width:${c.w}px;height:${c.h}px;">
-            <div class="flow-cluster-head">
-              <div class="flow-cluster-head-left">
-                <span class="flow-seq-badge">#${c.seq}</span>
-                ${monogramHTML(mono, tone)}
-                <span class="flow-cluster-title" title="${esc(run.title)}">${esc(run.title)}</span>
-              </div>
-              <div class="flow-cluster-head-right">
-                <span class="flow-cluster-meta tabular">W${run.current_wave || 1}/${run.total_waves || 1} · ${esc(run.status || 'queued')}</span>
-                ${originBtn}
-                ${cancelBtn}
-              </div>
-            </div>
-          </section>`;
-        }).join('');
-
-        const intraSVG = layout.intraEdges.map((e) =>
-          `<path class="flow-edge-intra ${esc(e.cls)}" d="${e.d}" marker-end="url(#${esc(e.marker)})" data-run-id="${esc(e.runId)}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" />`
-        ).join('');
-
-        const interSVG = layout.interEdges.map((ie) =>
-          `<path class="flow-edge-inter" d="${ie.d}" marker-end="url(#arrow-inter)" data-from-run="${esc(ie.fromRunId)}" data-to-run="${esc(ie.toRunId)}" />
-          <g class="flow-edge-tag">
-            <rect class="flow-edge-pill" x="${ie.pillX}" y="${ie.pillY}" width="${ie.pillW}" height="${ie.pillH}" rx="10" />
-            <text class="flow-edge-label" x="${ie.labelX}" y="${ie.labelY}">${esc(ie.label)}</text>
-          </g>`
-        ).join('');
-
-        const svgHTML = `<svg class="flow-svg-layer" width="${layout.boardW}" height="${layout.boardH}" viewBox="0 0 ${layout.boardW} ${layout.boardH}" aria-hidden="true">
-          <defs>
-            <marker id="arrow-intra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--border-ctrl)" /></marker>
-            <marker id="arrow-done" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-green)" /></marker>
-            <marker id="arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-purple)" /></marker>
-            <marker id="arrow-failed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-red)" /></marker>
-            <marker id="arrow-selected" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-aqua)" /></marker>
-            <marker id="arrow-inter" viewBox="0 0 12 12" refX="10" refY="6" markerWidth="9" markerHeight="9" orient="auto-start-reverse"><path d="M 1 1.5 L 10.5 6 L 1 10.5 z" fill="var(--ef-aqua)" /></marker>
-          </defs>
-          ${intraSVG}
-          ${interSVG}
-        </svg>`;
-
-        const nodesHTML = layout.nodes.map((pn) =>
-          buildFlowNodeHTML(pn.node, pn.runId, pn, compact)
-        ).join('');
-
-        let nowHTML;
-        if (layout.nowAnchor && layout.nowAnchor.orientation === 'horizontal') {
-          nowHTML = `<div class="now-divider horizontal" id="now-divider" style="left:0px;top:${layout.nowAnchor.y}px;width:${layout.nowAnchor.w}px;"><span class="now-tag">NOW</span></div>`;
-        } else if (layout.nowAnchor) {
-          nowHTML = `<div class="now-divider" id="now-divider" style="left:${layout.nowAnchor.x}px;top:0px;height:${layout.nowAnchor.h}px;"><span class="now-tag">NOW</span></div>`;
-        } else {
-          nowHTML = `<div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
+        if (meta) {
+          meta.textContent = layout.visibleTrackCount < layout.totalTrackCount
+            ? `${layout.visibleTrackCount}/${layout.totalTrackCount} tracks · ${doneNodes}/${totalNodes} nodes done`
+            : `${flows.length} run${flows.length === 1 ? '' : 's'} · ${doneNodes}/${totalNodes} nodes done`;
         }
 
-        canvas.innerHTML = `<div class="flow-board" style="width:${layout.boardW}px;height:${layout.boardH}px;">
-          ${clustersHTML}
-          ${svgHTML}
-          ${nodesHTML}
-          ${nowHTML}
-        </div>`;
-
-        const shouldCenterNow = Boolean(
-          (opts && opts.recenterNow) ||
-          (state.flowNeedsInitialNowScroll && !state.flowUserScrolledVisit && state.view === 'flow')
-        );
-        if (shouldCenterNow && layout.nowAnchor) {
-          scrollToNow(false);
-          state.flowNeedsInitialNowScroll = false;
+        if (layout.nodes.length === 0) {
+          const emptyMsg = layout.totalTrackCount > 0 && activeFilter !== 'all'
+            ? `No ${activeFilter} tracks to display.`
+            : 'Flow runs have no nodes yet.';
+          const resetBtn = layout.totalTrackCount > 0 && activeFilter !== 'all'
+            ? ` <button type="button" class="btn ghost sm" data-action="flow-set-filter" data-filter="all">${esc(tr('flow.filter_all', 'All'))}</button>`
+            : '';
+          canvas.innerHTML = `<div class="flow-empty-state">${esc(emptyMsg)}${resetBtn}</div><div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
         } else {
-          state.flowProgrammaticScroll = true;
-          try {
-            canvas.scrollLeft = savedScrollLeft;
-            canvas.scrollTop = savedScrollTop;
-          } finally {
-            state.flowProgrammaticScroll = false;
+          const intraSVG = layout.intraEdges.map((e) =>
+            `<path class="flow-edge-intra ${esc(e.cls)}" d="${e.d}" marker-end="url(#${esc(e.marker)})" data-run-id="${esc(e.runId)}" data-from="${esc(e.from)}" data-to="${esc(e.to)}" />`
+          ).join('');
+
+          const svgHTML = `<svg class="flow-svg-layer" width="${layout.boardW}" height="${layout.boardH}" viewBox="0 0 ${layout.boardW} ${layout.boardH}" aria-hidden="true">
+            <defs>
+              <marker id="arrow-intra" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--border-ctrl)" /></marker>
+              <marker id="arrow-done" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-green)" /></marker>
+              <marker id="arrow-active" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-purple)" /></marker>
+              <marker id="arrow-failed" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-red)" /></marker>
+              <marker id="arrow-selected" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="8" markerHeight="8" orient="auto-start-reverse"><path d="M 1 1.5 L 9 5 L 1 8.5 z" fill="var(--ef-aqua)" /></marker>
+            </defs>
+            ${intraSVG}
+          </svg>`;
+
+          const nodesHTML = layout.nodes.map((pn) =>
+            buildFlowNodeHTML(pn.node, pn.runId, pn, compact)
+          ).join('');
+
+          let nowHTML;
+          if (layout.nowAnchor && layout.nowAnchor.orientation === 'horizontal') {
+            nowHTML = `<div class="now-divider horizontal" id="now-divider" style="left:0px;right:0px;top:${layout.nowAnchor.y}px;"><span class="now-tag">NOW</span></div>`;
+          } else if (layout.nowAnchor) {
+            nowHTML = `<div class="now-divider" id="now-divider" style="left:${layout.nowAnchor.x}px;top:0px;bottom:0px;"><span class="now-tag">NOW</span></div>`;
+          } else {
+            nowHTML = `<div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
           }
-          recordExpectedFlowScroll(savedScrollLeft, savedScrollTop);
+
+          canvas.innerHTML = `<div class="flow-board" style="width:${layout.boardW}px;height:${layout.boardH}px;">
+            ${svgHTML}
+            ${nodesHTML}
+            ${nowHTML}
+          </div>`;
+
+          const shouldCenterNow = Boolean(
+            (opts && opts.recenterNow) ||
+            (state.flowNeedsInitialNowScroll && !state.flowUserScrolledVisit && state.view === 'flow')
+          );
+          if (shouldCenterNow && layout.nowAnchor) {
+            scrollToNow(false);
+            state.flowNeedsInitialNowScroll = false;
+          } else {
+            state.flowProgrammaticScroll = true;
+            try {
+              canvas.scrollLeft = savedScrollLeft;
+              canvas.scrollTop = savedScrollTop;
+            } finally {
+              state.flowProgrammaticScroll = false;
+            }
+            recordExpectedFlowScroll(savedScrollLeft, savedScrollTop);
+          }
         }
       }
+    } else if (meta) {
+      meta.textContent = flows.length > 0
+        ? `${flows.length} run${flows.length === 1 ? '' : 's'} · ${doneNodes}/${totalNodes} nodes done`
+        : '';
     }
 
     renderNodeInspector();
@@ -2473,8 +3487,16 @@
       method: 'POST',
       json: payload
     }).then(() => {
+      if (op === 'steer') {
+        const inp = el('node-steer-in');
+        if (inp) inp.value = '';
+      }
       showToast(op === 'retry' ? 'Retry & downstream resume started' : `Node ${op} dispatched`);
-      return AceLab.loadFlow(runID);
+      return AceLab.loadFlow(runID).then(() => {
+        if (state.selectedRunId === runID && state.selectedNodeId === nodeID) {
+          hydrateSelectedFlowNode({ silent: true });
+        }
+      });
     }).catch((err) => showToast(err.message, true));
   }
 
@@ -2485,7 +3507,11 @@
       json: {}
     }).then(() => {
       showToast('Node acknowledged');
-      return AceLab.loadFlow(runID);
+      return AceLab.loadFlow(runID).then(() => {
+        if (state.selectedRunId === runID && state.selectedNodeId === nodeID) {
+          hydrateSelectedFlowNode({ silent: true });
+        }
+      });
     }).catch((err) => showToast(err.message, true));
   }
 
@@ -2525,13 +3551,94 @@
       AceLab.switchView('flow');
       AceLab.refreshFlowList().then(() => {
         if (rid) {
-          const clusterEl = el(`flow-cluster-${rid}`);
-          if (clusterEl && typeof clusterEl.scrollIntoView === 'function') {
-            const reduceMotion = prefersReducedMotion();
-            clusterEl.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'center', inline: 'center' });
-          }
+          panToFlowRun(rid);
         }
       }).catch((err) => showToast(err.message, true));
+    },
+    'flow-set-filter': (target) => {
+      const next = String((target && target.dataset && target.dataset.filter) || 'all').trim().toLowerCase();
+      state.flowStatusFilter = (next === 'active' || next === 'failed') ? next : 'all';
+      renderFlowView();
+    },
+    'toggle-inspector-dock': () => {
+      state.flowInspectorDock = state.flowInspectorDock === 'bottom' ? 'right' : 'bottom';
+      try {
+        localStorage.setItem(AceLab.INSPECTOR_DOCK_KEY || 'ace_lab_inspector_dock_v1', state.flowInspectorDock);
+      } catch (err) {
+        // Ignore storage failures in private browsing.
+      }
+      if (typeof AceLab.syncInspectorDockLayout === 'function') {
+        AceLab.syncInspectorDockLayout();
+      }
+      renderFlowView();
+    },
+    'copy-inspector-text': (target) => {
+      const text = (target && target.dataset && target.dataset.copy) || '';
+      if (!text) return;
+      if (typeof AceLab.copyTextToClipboard === 'function') {
+        AceLab.copyTextToClipboard(text, tr('flow.copied', 'Copied to clipboard', 'クリップボードにコピーしました'));
+      }
+    },
+    'flow-quick-set-project': (target) => {
+      state.flowQuickProject = String((target && target.dataset && target.dataset.projectId) || '').trim();
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      syncFlowQuickBar();
+    },
+    'flow-quick-kind': (target) => {
+      const k = String((target && target.dataset && target.dataset.kind) || '').trim().toLowerCase();
+      state.flowQuickKind = k === 'exec' ? 'exec' : 'agent';
+      syncFlowQuickBar();
+    },
+    'flow-quick-run': () => {
+      if (flowQuickSubmitting) return;
+      const inp = el('flow-quick-input');
+      const text = inp ? String(inp.value || '').trim() : '';
+      if (!text) {
+        if (inp && typeof inp.focus === 'function') inp.focus();
+        showToast(tr('flow.quick_empty', 'Enter a task or command first', 'タスクまたはコマンドを入力してください'), true);
+        return;
+      }
+      const pid = String(state.flowQuickProject || '').trim();
+      const kind = state.flowQuickKind === 'exec' ? 'exec' : 'agent';
+      const nodeId = typeof AceLab.generateUniqueNodeId === 'function'
+        ? AceLab.generateUniqueNodeId(kind)
+        : `${kind}-${Date.now().toString(36)}`;
+      const shortTitle = text.slice(0, 60);
+      const payload = {
+        title: shortTitle,
+        primary_project_id: pid || null,
+        start: true,
+        nodes: [{
+          id: nodeId,
+          kind,
+          project_id: pid,
+          title: shortTitle,
+          prompt_spec: text
+        }]
+      };
+      flowQuickSubmitting = true;
+      const runBtn = el('flow-quick-run-btn');
+      if (runBtn) runBtn.disabled = true;
+      apiFetch('/api/v1/flows', { method: 'POST', json: payload }).then((res) => {
+        if (inp) inp.value = '';
+        if (res && res.id) {
+          state.flowsByID[res.id] = res;
+          state.currentFlowId = res.id;
+          state.currentFlow = res;
+          state.focusedRunId = res.id;
+        }
+        showToast(tr('flow.quick_started', 'Flow started', 'フローを開始しました'));
+        if (typeof AceLab.refreshFlowList === 'function') {
+          return AceLab.refreshFlowList();
+        }
+        return null;
+      }).catch((err) => {
+        showToast((err && err.message) || 'Failed to start flow', true);
+      }).finally(() => {
+        flowQuickSubmitting = false;
+        const doneBtn = el('flow-quick-run-btn');
+        if (doneBtn) doneBtn.disabled = false;
+      });
     },
     'flow-inline-retry': (target) => {
       dispatchFlowNodeOp(target.dataset.runId, target.dataset.nodeId, 'retry');
@@ -2558,16 +3665,31 @@
     },
     'inspect-node': (target) => {
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
-      state.selectedRunId = target.dataset.runId || state.selectedRunId || state.currentFlowId || null;
-      state.selectedNodeId = target.dataset.nodeId;
-      if (target.dataset.runId) {
-        state.focusedRunId = target.dataset.runId;
+      const prevRunId = state.selectedRunId;
+      const prevNodeId = state.selectedNodeId;
+      const runId = (target && target.dataset && target.dataset.runId) || state.selectedRunId || state.currentFlowId || null;
+      const nodeId = (target && target.dataset && target.dataset.nodeId) || null;
+      state.selectedRunId = runId;
+      state.selectedNodeId = nodeId;
+      if (runId) {
+        state.focusedRunId = runId;
+      }
+      if (prevRunId !== runId || prevNodeId !== nodeId) {
+        state.flowInspectorDetail = null;
+        state.flowInspectorLoading = false;
       }
       renderFlowView();
+      hydrateSelectedFlowNode();
+      if (target && target.dataset && target.dataset.pan === '1' && runId && nodeId) {
+        panToNode(runId, nodeId);
+      }
     },
     'close-inspector': () => {
       state.selectedNodeId = null;
       state.selectedRunId = null;
+      state.flowInspectorDetail = null;
+      state.flowInspectorLoading = false;
+      state.flowInspectorReqSeq = (state.flowInspectorReqSeq || 0) + 1;
       renderFlowView();
     },
     'undo-fact': (target) => {
@@ -2660,7 +3782,11 @@
     layoutFlowNodes2D,
     computeUnifiedFlowLayout,
     buildFlowNodeHTML,
+    hydrateSelectedFlowNode,
     renderNodeInspector,
+    panToFlowRun,
+    panToNode,
+    syncFlowQuickBar,
     scrollToNow,
     updateNowButtonState,
     handleFlowViewportResize,

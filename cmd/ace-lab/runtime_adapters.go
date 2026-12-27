@@ -889,6 +889,87 @@ func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
 	return false
 }
 
+func (c *daemonFlowController) prepareNodeSpecs(rawNodes []mcp.FlowNodeSpec, defaultProjectID string) ([]flow.NodeSpec, error) {
+	nodes := make([]flow.NodeSpec, len(rawNodes))
+	for i, n := range rawNodes {
+		pid := strings.TrimSpace(n.ProjectID)
+		if pid == "" && defaultProjectID != "" {
+			pid = defaultProjectID
+		}
+		var projCfg config.ProjectConfig
+		hasProj := false
+		if pid != "" {
+			pc, ok := c.projectByID(pid)
+			if !ok {
+				return nil, fmt.Errorf("node %q references unknown project_id %q", n.ID, pid)
+			}
+			projCfg = pc
+			hasProj = true
+		}
+		repoPath := strings.TrimSpace(n.RepoPath)
+		if repoPath == "" && hasProj && strings.TrimSpace(projCfg.RootPath) != "" {
+			repoPath = strings.TrimSpace(projCfg.RootPath)
+		}
+		if repoPath != "" && !c.isAllowedRepoPath(repoPath) {
+			return nil, fmt.Errorf("node %q repo_path must match a configured project or managed worktree", n.ID)
+		}
+		nodes[i] = flow.NodeSpec{
+			ID:           strings.TrimSpace(n.ID),
+			Kind:         strings.TrimSpace(n.Kind),
+			ProjectID:    pid,
+			RepoPath:     repoPath,
+			LockClass:    strings.TrimSpace(n.LockClass),
+			Backend:      strings.TrimSpace(n.Backend),
+			Title:        strings.TrimSpace(n.Title),
+			PromptSpec:   n.PromptSpec,
+			Argv:         append([]string(nil), n.Argv...),
+			Env:          n.Env,
+			ResourceLock: strings.TrimSpace(n.ResourceLock),
+			DependsOn:    append([]string(nil), n.DependsOn...),
+		}
+	}
+	return nodes, nil
+}
+
+func (c *daemonFlowController) launchResumeAsync(runID string) {
+	if c == nil || c.engine == nil || c.bgCtx.Err() != nil {
+		return
+	}
+	rv, err := c.engine.GetRun(c.bgCtx, runID)
+	if err != nil {
+		return
+	}
+	hasQueued := false
+	for _, nv := range rv.Nodes {
+		if nv.Status == "queued" {
+			hasQueued = true
+			break
+		}
+	}
+	if !hasQueued {
+		return
+	}
+	originSessionID := ""
+	if rv.OriginSessionID != nil {
+		originSessionID = strings.TrimSpace(*rv.OriginSessionID)
+	}
+	c.wg.Add(1)
+	go func() {
+		defer c.wg.Done()
+		if rerr := c.engine.ResumeRun(c.bgCtx, runID); rerr != nil && !errors.Is(rerr, context.Canceled) && !errors.Is(rerr, flow.ErrFlowRunAlreadyRunning) {
+			if c.bus != nil {
+				c.bus.Publish(notify.Event{
+					SessionID: originSessionID,
+					Kind:      "flow_progress",
+					Summary:   procutil.ScrubSecrets(fmt.Sprintf("flow %s resume error: %v", runID, rerr)),
+					Payload:   runID,
+					CreatedAt: time.Now().Unix(),
+				})
+			}
+		}
+	}()
+}
+
 func (c *daemonFlowController) CreateAndStart(ctx context.Context, req mcp.FlowCreateRequest) (mcp.FlowRunInfo, error) {
 	if c.engine == nil {
 		return mcp.FlowRunInfo{}, errors.New("flow engine not configured")
@@ -908,40 +989,9 @@ func (c *daemonFlowController) CreateAndStart(ctx context.Context, req mcp.FlowC
 		}
 	}
 
-	nodes := make([]flow.NodeSpec, len(req.Nodes))
-	for i, n := range req.Nodes {
-		pid := strings.TrimSpace(n.ProjectID)
-		var projCfg config.ProjectConfig
-		hasProj := false
-		if pid != "" {
-			pc, ok := c.projectByID(pid)
-			if !ok {
-				return mcp.FlowRunInfo{}, fmt.Errorf("node %q references unknown project_id %q", n.ID, pid)
-			}
-			projCfg = pc
-			hasProj = true
-		}
-		repoPath := strings.TrimSpace(n.RepoPath)
-		if repoPath == "" && hasProj && strings.TrimSpace(projCfg.RootPath) != "" {
-			repoPath = strings.TrimSpace(projCfg.RootPath)
-		}
-		if repoPath != "" && !c.isAllowedRepoPath(repoPath) {
-			return mcp.FlowRunInfo{}, fmt.Errorf("node %q repo_path must match a configured project or managed worktree", n.ID)
-		}
-		nodes[i] = flow.NodeSpec{
-			ID:           strings.TrimSpace(n.ID),
-			Kind:         strings.TrimSpace(n.Kind),
-			ProjectID:    pid,
-			RepoPath:     repoPath,
-			LockClass:    strings.TrimSpace(n.LockClass),
-			Backend:      strings.TrimSpace(n.Backend),
-			Title:        strings.TrimSpace(n.Title),
-			PromptSpec:   n.PromptSpec,
-			Argv:         append([]string(nil), n.Argv...),
-			Env:          n.Env,
-			ResourceLock: strings.TrimSpace(n.ResourceLock),
-			DependsOn:    append([]string(nil), n.DependsOn...),
-		}
+	nodes, err := c.prepareNodeSpecs(req.Nodes, "")
+	if err != nil {
+		return mcp.FlowRunInfo{}, err
 	}
 	edges := make([]flow.EdgeSpec, len(req.Edges))
 	for i, e := range req.Edges {
@@ -980,6 +1030,36 @@ func (c *daemonFlowController) CreateAndStart(ctx context.Context, req mcp.FlowC
 				}
 			}
 		}()
+	}
+	return c.toFlowRunInfo(ctx, rv), nil
+}
+
+func (c *daemonFlowController) AddNodes(ctx context.Context, req mcp.FlowAddNodesRequest) (mcp.FlowRunInfo, error) {
+	if c.engine == nil {
+		return mcp.FlowRunInfo{}, errors.New("flow engine not configured")
+	}
+	existing, err := c.engine.GetRun(ctx, req.RunID)
+	if err != nil {
+		return mcp.FlowRunInfo{}, err
+	}
+	defaultProjectID := ""
+	if existing.PrimaryProjectID != nil {
+		defaultProjectID = strings.TrimSpace(*existing.PrimaryProjectID)
+	}
+	nodes, err := c.prepareNodeSpecs(req.Nodes, defaultProjectID)
+	if err != nil {
+		return mcp.FlowRunInfo{}, err
+	}
+	edges := make([]flow.EdgeSpec, len(req.Edges))
+	for i, e := range req.Edges {
+		edges[i] = flow.EdgeSpec{From: strings.TrimSpace(e.From), To: strings.TrimSpace(e.To)}
+	}
+	rv, injectedLive, err := c.engine.AddNodes(ctx, req.RunID, nodes, edges)
+	if err != nil {
+		return mcp.FlowRunInfo{}, err
+	}
+	if req.Start && !injectedLive {
+		c.launchResumeAsync(req.RunID)
 	}
 	return c.toFlowRunInfo(ctx, rv), nil
 }
@@ -1138,6 +1218,9 @@ func (c *daemonFlowController) NodeAction(ctx context.Context, req mcp.FlowNodeA
 		if err != nil {
 			return mcp.FlowNodeActionResult{}, err
 		}
+		if nv.Status == "done" {
+			c.launchResumeAsync(req.RunID)
+		}
 		return mcp.FlowNodeActionResult{
 			RunID:           req.RunID,
 			NodeID:          req.NodeID,
@@ -1149,6 +1232,7 @@ func (c *daemonFlowController) NodeAction(ctx context.Context, req mcp.FlowNodeA
 		if err := c.engine.SkipNode(ctx, req.RunID, req.NodeID); err != nil {
 			return mcp.FlowNodeActionResult{}, err
 		}
+		c.launchResumeAsync(req.RunID)
 		return mcp.FlowNodeActionResult{
 			RunID:  req.RunID,
 			NodeID: req.NodeID,
@@ -1213,8 +1297,25 @@ func (c *daemonFlowController) toFlowRunInfo(ctx context.Context, rv flow.RunVie
 				`SELECT summary_text FROM events WHERE session_id = ? AND kind = 'assistant_message' ORDER BY seq DESC LIMIT 1;`,
 				*n.WorkerSessionID,
 			).Scan(&txt); err == nil {
-				lastSummary = procutil.TruncateUTF8Bytes(strings.TrimSpace(txt), 1024)
+				lastSummary = procutil.TruncateUTF8Bytes(procutil.ScrubSecrets(strings.TrimSpace(txt)), 1024)
 			}
+		}
+		if lastSummary == "" && strings.TrimSpace(n.OutputExcerpt) != "" {
+			lastSummary = procutil.TruncateUTF8Bytes(procutil.ScrubSecrets(strings.TrimSpace(n.OutputExcerpt)), 1024)
+		}
+		var startedAt, finishedAt *int64
+		if n.StartedAt > 0 {
+			v := n.StartedAt
+			startedAt = &v
+		}
+		if n.FinishedAt > 0 {
+			v := n.FinishedAt
+			finishedAt = &v
+		}
+		var exitCode *int
+		if n.ExitCode != nil {
+			v := *n.ExitCode
+			exitCode = &v
 		}
 		nodes[i] = mcp.FlowNodeInfo{
 			ID:                      n.ID,
@@ -1231,8 +1332,12 @@ func (c *daemonFlowController) toFlowRunInfo(ctx context.Context, rv flow.RunVie
 			Status:                  n.Status,
 			ResolutionState:         n.ResolutionState,
 			ConsecutiveGateFailures: n.ConsecutiveGateFailures,
-			ErrorSummary:            n.ErrorSummary,
+			ErrorSummary:            procutil.ScrubSecrets(n.ErrorSummary),
 			LastSummary:             lastSummary,
+			StartedAt:               startedAt,
+			FinishedAt:              finishedAt,
+			ExitCode:                exitCode,
+			GitBranch:               n.GitBranch,
 		}
 	}
 	edges := make([]mcp.FlowEdgeSpec, len(rv.Edges))

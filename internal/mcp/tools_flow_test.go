@@ -18,14 +18,18 @@ import (
 )
 
 type stubFlowController struct {
-	createCalls atomic.Int64
-	actionCalls atomic.Int64
-	cancelCalls atomic.Int64
-	lastCreate  mcp.FlowCreateRequest
-	lastAction  mcp.FlowNodeActionRequest
-	lastWaitDur time.Duration
-	activeRun   string
-	runInfo     mcp.FlowRunInfo
+	createCalls   atomic.Int64
+	addNodesCalls atomic.Int64
+	actionCalls   atomic.Int64
+	cancelCalls   atomic.Int64
+	lastCreate    mcp.FlowCreateRequest
+	lastAddNodes  mcp.FlowAddNodesRequest
+	lastAction    mcp.FlowNodeActionRequest
+	lastWaitDur   time.Duration
+	activeRun     string
+	runInfo       mcp.FlowRunInfo
+	addNodesErr   error
+	addNodesResp  *mcp.FlowRunInfo
 }
 
 func (f *stubFlowController) CreateAndStart(_ context.Context, req mcp.FlowCreateRequest) (mcp.FlowRunInfo, error) {
@@ -40,6 +44,38 @@ func (f *stubFlowController) CreateAndStart(_ context.Context, req mcp.FlowCreat
 		Status:      "running",
 	}
 	return f.runInfo, nil
+}
+
+func (f *stubFlowController) AddNodes(_ context.Context, req mcp.FlowAddNodesRequest) (mcp.FlowRunInfo, error) {
+	f.addNodesCalls.Add(1)
+	f.lastAddNodes = req
+	if f.addNodesErr != nil {
+		return mcp.FlowRunInfo{}, f.addNodesErr
+	}
+	if f.addNodesResp != nil {
+		out := *f.addNodesResp
+		out.ID = req.RunID
+		return out, nil
+	}
+	nodes := make([]mcp.FlowNodeInfo, len(req.Nodes))
+	for i, n := range req.Nodes {
+		nodes[i] = mcp.FlowNodeInfo{
+			ID:        n.ID,
+			WaveIndex: i + 1,
+			Kind:      n.Kind,
+			Title:     n.Title,
+			Status:    "queued",
+		}
+	}
+	return mcp.FlowRunInfo{
+		ID:          req.RunID,
+		Title:       f.runInfo.Title,
+		CurrentWave: 1,
+		TotalWaves:  len(req.Nodes),
+		Status:      "queued",
+		Nodes:       nodes,
+		Edges:       req.Edges,
+	}, nil
 }
 
 func (f *stubFlowController) ListRuns(_ context.Context, activeOnly bool, originSessionID string) ([]mcp.FlowRunSummary, error) {
@@ -114,7 +150,7 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 		ToolPreset:   config.ToolPresetConfig{Preset: "minimal"},
 		EditStrategy: config.EditStrategyConfig{Mode: "fuzzy_4stage"},
 	}
-	if names := toolNames(srv.ListTools(minProf)); slices.Contains(names, "ace_flow_create") || slices.Contains(names, "ace_flow_list") {
+	if names := toolNames(srv.ListTools(minProf)); slices.Contains(names, "ace_flow_create") || slices.Contains(names, "ace_flow_add_nodes") || slices.Contains(names, "ace_flow_list") {
 		t.Fatalf("minimal preset must not expose ace_flow_* tools, got %v", names)
 	}
 
@@ -126,7 +162,7 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 	if !slices.Contains(roNames, "ace_flow_get") || !slices.Contains(roNames, "ace_flow_list") || !slices.Contains(roNames, "ace_flow_wait") {
 		t.Fatalf("read_only standard profile missing read-only flow tools: %v", roNames)
 	}
-	if slices.Contains(roNames, "ace_flow_create") || slices.Contains(roNames, "ace_flow_node_action") || slices.Contains(roNames, "ace_flow_cancel") {
+	if slices.Contains(roNames, "ace_flow_create") || slices.Contains(roNames, "ace_flow_add_nodes") || slices.Contains(roNames, "ace_flow_node_action") || slices.Contains(roNames, "ace_flow_cancel") {
 		t.Fatalf("read_only standard profile must not expose mutating flow tools: %v", roNames)
 	}
 
@@ -135,7 +171,7 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 		EditStrategy: config.EditStrategyConfig{Mode: "fuzzy_4stage"},
 	}
 	stdNames := toolNames(srv.ListTools(stdProf))
-	for _, want := range []string{"ace_flow_cancel", "ace_flow_create", "ace_flow_get", "ace_flow_list", "ace_flow_node_action", "ace_flow_wait"} {
+	for _, want := range []string{"ace_flow_add_nodes", "ace_flow_cancel", "ace_flow_create", "ace_flow_get", "ace_flow_list", "ace_flow_node_action", "ace_flow_wait"} {
 		if !slices.Contains(stdNames, want) {
 			t.Fatalf("standard profile missing %s: %v", want, stdNames)
 		}
@@ -266,6 +302,246 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 	canRes := call("s-act", "ace_flow_cancel", map[string]any{})
 	if canRes.IsError || fc.cancelCalls.Load() != 1 || !strings.Contains(canRes.Content[0].Text, `"status":"cancelled"`) {
 		t.Fatalf("ace_flow_cancel failed: calls=%d res=%+v", fc.cancelCalls.Load(), canRes)
+	}
+}
+
+func TestFlowMCPAddNodesGuardsAndRoundTrip(t *testing.T) {
+	fc := &stubFlowController{activeRun: "run-active-1"}
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	srv := mcp.NewServer(nil, nil, broker, mcp.WithFlowController(fc))
+	if errs := srv.ExtraToolErrors(); len(errs) != 0 {
+		t.Fatalf("unexpected ExtraToolErrors: %v", errs)
+	}
+
+	stdProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+	roProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeReadOnly},
+	}
+	minProf := config.ModelBehaviorProfile{
+		ToolPreset:   config.ToolPresetConfig{Preset: "minimal"},
+		EditStrategy: config.EditStrategyConfig{Mode: edit.ModeFuzzy4Stage},
+	}
+
+	findTool := func(defs []mcp.ToolDefinition, name string) (mcp.ToolDefinition, bool) {
+		for _, d := range defs {
+			if d.Name == name {
+				return d, true
+			}
+		}
+		return mcp.ToolDefinition{}, false
+	}
+	if _, ok := findTool(srv.ListTools(minProf), "ace_flow_add_nodes"); ok {
+		t.Fatal("minimal preset must hide ace_flow_add_nodes")
+	}
+	if _, ok := findTool(srv.ListTools(roProf), "ace_flow_add_nodes"); ok {
+		t.Fatal("read_only profile must hide ace_flow_add_nodes")
+	}
+	def, ok := findTool(srv.ListTools(stdProf), "ace_flow_add_nodes")
+	if !ok {
+		t.Fatal("standard profile missing ace_flow_add_nodes")
+	}
+	reqFields, _ := def.InputSchema["required"].([]string)
+	if !slices.Equal(reqFields, []string{"nodes"}) {
+		t.Fatalf("ace_flow_add_nodes required = %v, want [nodes]", reqFields)
+	}
+
+	call := func(sid, name string, args any) mcp.CallToolResult {
+		t.Helper()
+		rawArgs, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("marshal args: %v", err)
+		}
+		params, err := json.Marshal(map[string]any{
+			"name":      name,
+			"arguments": json.RawMessage(rawArgs),
+		})
+		if err != nil {
+			t.Fatalf("marshal params: %v", err)
+		}
+		resp := srv.HandleRPC(context.Background(), sid, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  "tools/call",
+			Params:  params,
+		})
+		if resp.Error != nil {
+			t.Fatalf("unexpected RPC error for %s: %+v", name, resp.Error)
+		}
+		res, ok := resp.Result.(mcp.CallToolResult)
+		if !ok {
+			t.Fatalf("unexpected result type %T", resp.Result)
+		}
+		return res
+	}
+
+	proj := "demo-proj"
+	reg := func(sid, mode, editMode string, strikes int, flowWorker bool) {
+		t.Helper()
+		if err := srv.RegisterSession(sid, "tok-"+sid, &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:               sid,
+				PrimaryProjectID:        &proj,
+				WorktreePath:            "/tmp/wt",
+				Mode:                    mode,
+				EditStrategyMode:        editMode,
+				ConsecutiveGateFailures: strikes,
+			},
+			Profile:      stdProf,
+			TurnSeq:      1,
+			IsFlowWorker: flowWorker,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+	}
+
+	reg("s-ask", "ask_plan", edit.ModeFuzzy4Stage, 0, false)
+	reg("s-ro", "act", edit.ModeReadOnly, 0, false)
+	reg("s-locked", "act", edit.ModeFuzzy4Stage, 3, false)
+	reg("s-worker", "act", edit.ModeFuzzy4Stage, 0, true)
+	reg("s-act", "act", edit.ModeFuzzy4Stage, 0, false)
+
+	validArgs := map[string]any{
+		"nodes": []map[string]any{
+			{"id": "extra-impl", "title": "Extra Impl", "prompt_spec": "do more"},
+		},
+	}
+
+	// Refusals: ask_plan, read-only, 3-strike lock, flow worker, empty nodes, unsupported kind, unknown field, missing active run.
+	if r := call("s-ask", "ace_flow_add_nodes", validArgs); !r.IsError || !strings.Contains(r.Content[0].Text, "ask_plan") {
+		t.Fatalf("ask_plan should reject ace_flow_add_nodes: %+v", r)
+	}
+	if r := call("s-ro", "ace_flow_add_nodes", validArgs); !r.IsError || !strings.Contains(r.Content[0].Text, "read-only") {
+		t.Fatalf("ModeReadOnly should reject ace_flow_add_nodes: %+v", r)
+	}
+	if r := call("s-locked", "ace_flow_add_nodes", validArgs); !r.IsError || !strings.Contains(r.Content[0].Text, "3-strike") {
+		t.Fatalf("3-strike lock should reject ace_flow_add_nodes: %+v", r)
+	}
+	if r := call("s-worker", "ace_flow_add_nodes", validArgs); !r.IsError || !strings.Contains(r.Content[0].Text, "flow worker") {
+		t.Fatalf("flow worker should reject ace_flow_add_nodes: %+v", r)
+	}
+	if r := call("s-act", "ace_flow_add_nodes", map[string]any{"nodes": []map[string]any{}}); !r.IsError || !strings.Contains(r.Content[0].Text, "non-empty") {
+		t.Fatalf("empty nodes should reject ace_flow_add_nodes: %+v", r)
+	}
+	if r := call("s-act", "ace_flow_add_nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "bad-k", "kind": "unknown_kind", "title": "Bad", "prompt_spec": "noop"},
+		},
+	}); !r.IsError || !strings.Contains(r.Content[0].Text, "unsupported kind") {
+		t.Fatalf("unsupported kind should reject ace_flow_add_nodes: %+v", r)
+	}
+	if r := call("s-act", "ace_flow_add_nodes", map[string]any{
+		"nodes":       validArgs["nodes"],
+		"unknown_key": true,
+	}); !r.IsError {
+		t.Fatalf("unknown field should reject ace_flow_add_nodes: %+v", r)
+	}
+	fc.activeRun = ""
+	if r := call("s-act", "ace_flow_add_nodes", validArgs); !r.IsError || !strings.Contains(r.Content[0].Text, "run_id is required") {
+		t.Fatalf("missing active run should reject ace_flow_add_nodes: %+v", r)
+	}
+	if fc.addNodesCalls.Load() != 0 {
+		t.Fatalf("refused ace_flow_add_nodes calls caused side effects: count=%d", fc.addNodesCalls.Load())
+	}
+
+	// Happy path 1: default run_id via ActiveRunForSession, default kind="agent", default start=true, telemetry JSON round-trip.
+	fc.activeRun = "run-active-1"
+	tsStart := int64(1700001000)
+	tsFinish := int64(1700001015)
+	ecZero := 0
+	fc.addNodesResp = &mcp.FlowRunInfo{
+		ID:          "run-active-1",
+		Title:       "Active Flow",
+		CurrentWave: 2,
+		TotalWaves:  3,
+		Status:      "running",
+		Nodes: []mcp.FlowNodeInfo{
+			{
+				ID:         "n-agent",
+				WaveIndex:  2,
+				Kind:       "agent",
+				Title:      "Agent Step",
+				Status:     "done",
+				StartedAt:  &tsStart,
+				FinishedAt: &tsFinish,
+				GitBranch:  "ace/flow-run-active-1-n-agent",
+			},
+			{
+				ID:         "n-exec",
+				WaveIndex:  3,
+				Kind:       "exec",
+				Title:      "Exec Step",
+				Status:     "done",
+				StartedAt:  &tsStart,
+				FinishedAt: &tsFinish,
+				ExitCode:   &ecZero,
+			},
+		},
+		Edges: []mcp.FlowEdgeSpec{{From: "n-agent", To: "n-exec"}},
+	}
+	r1 := call("s-act", "ace_flow_add_nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "n-agent", "title": "Agent Step", "prompt_spec": "implement"},
+			{"id": "n-exec", "kind": "exec", "title": "Exec Step", "prompt_spec": "go test ./..."},
+		},
+		"edges": []map[string]any{
+			{"from": "n-agent", "to": "n-exec"},
+		},
+	})
+	if r1.IsError {
+		t.Fatalf("ace_flow_add_nodes default run_id failed: %s", r1.Content[0].Text)
+	}
+	if fc.addNodesCalls.Load() != 1 ||
+		fc.lastAddNodes.RunID != "run-active-1" ||
+		!fc.lastAddNodes.Start ||
+		len(fc.lastAddNodes.Nodes) != 2 ||
+		fc.lastAddNodes.Nodes[0].Kind != "agent" ||
+		fc.lastAddNodes.Nodes[1].Kind != "exec" ||
+		len(fc.lastAddNodes.Edges) != 1 ||
+		fc.lastAddNodes.Edges[0] != (mcp.FlowEdgeSpec{From: "n-agent", To: "n-exec"}) {
+		t.Fatalf("unexpected default AddNodes request: calls=%d req=%+v", fc.addNodesCalls.Load(), fc.lastAddNodes)
+	}
+	var gotInfo mcp.FlowRunInfo
+	if err := json.Unmarshal([]byte(r1.Content[0].Text), &gotInfo); err != nil {
+		t.Fatalf("decode add_nodes response: %v", err)
+	}
+	if gotInfo.ID != "run-active-1" || len(gotInfo.Nodes) != 2 ||
+		gotInfo.Nodes[0].StartedAt == nil || *gotInfo.Nodes[0].StartedAt != tsStart ||
+		gotInfo.Nodes[0].FinishedAt == nil || *gotInfo.Nodes[0].FinishedAt != tsFinish ||
+		gotInfo.Nodes[0].GitBranch != "ace/flow-run-active-1-n-agent" ||
+		gotInfo.Nodes[1].ExitCode == nil || *gotInfo.Nodes[1].ExitCode != 0 {
+		t.Fatalf("unexpected decoded telemetry in FlowRunInfo: %+v", gotInfo)
+	}
+
+	// Happy path 2: explicit run_id, start=false, kind="select".
+	fc.addNodesResp = nil
+	r2 := call("s-act", "ace_flow_add_nodes", map[string]any{
+		"run_id": "run-explicit-9",
+		"start":  false,
+		"nodes": []map[string]any{
+			{"id": "sel-1", "kind": "select", "title": "Pick winner", "prompt_spec": "best diff", "depends_on": []string{"p1", "p2"}},
+		},
+	})
+	if r2.IsError {
+		t.Fatalf("ace_flow_add_nodes explicit run_id failed: %s", r2.Content[0].Text)
+	}
+	if fc.addNodesCalls.Load() != 2 ||
+		fc.lastAddNodes.RunID != "run-explicit-9" ||
+		fc.lastAddNodes.Start ||
+		len(fc.lastAddNodes.Nodes) != 1 ||
+		fc.lastAddNodes.Nodes[0].Kind != "select" ||
+		!slices.Equal(fc.lastAddNodes.Nodes[0].DependsOn, []string{"p1", "p2"}) {
+		t.Fatalf("unexpected explicit AddNodes request: calls=%d req=%+v", fc.addNodesCalls.Load(), fc.lastAddNodes)
+	}
+
+	// Controller error surfaces cleanly with IsError=true.
+	fc.addNodesErr = errors.New("simulated add_nodes failure")
+	rErr := call("s-act", "ace_flow_add_nodes", validArgs)
+	if !rErr.IsError || !strings.Contains(rErr.Content[0].Text, "simulated add_nodes failure") {
+		t.Fatalf("expected controller error surfaced, got %+v", rErr)
 	}
 }
 
