@@ -1,6 +1,7 @@
 package mcp
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
@@ -9,7 +10,9 @@ import (
 	"strings"
 	"unicode/utf8"
 
+	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/oklog/ulid/v2"
 )
@@ -388,4 +391,786 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 		return fmt.Sprintf("ace_fact_append: marshal result: %v", merr), true
 	}
 	return string(b), false
+}
+
+// SettingsPatchRequest carries an ace_settings_update request to WorkspaceAdminController.
+type SettingsPatchRequest struct {
+	Theme             *string                                 `json:"theme,omitempty"`
+	UILanguage        *string                                 `json:"ui_language,omitempty"`
+	AgentLanguage     *string                                 `json:"agent_language,omitempty"`
+	DefaultMode       *string                                 `json:"default_mode,omitempty"`
+	DefaultUnattended *bool                                   `json:"default_unattended,omitempty"`
+	SendKey           *string                                 `json:"send_key,omitempty"`
+	ThinkingDisplay   *string                                 `json:"thinking_display,omitempty"`
+	FontScale         *string                                 `json:"font_scale,omitempty"`
+	CodeWrap          *bool                                   `json:"code_wrap,omitempty"`
+	HideFlowSessions  *bool                                   `json:"hide_flow_sessions,omitempty"`
+	NotifyBrowser     *bool                                   `json:"notify_browser,omitempty"`
+	NotifySound       *bool                                   `json:"notify_sound,omitempty"`
+	MaxWarmWorkers    *int                                    `json:"max_warm_workers,omitempty"`
+	LightConcurrency  *int                                    `json:"light_concurrency,omitempty"`
+	HeavyConcurrency  *int                                    `json:"heavy_concurrency,omitempty"`
+	FeatureModels     map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
+	Reset             bool                                    `json:"reset,omitempty"`
+}
+
+// ProjectUpsertRequest carries an ace_project_upsert request to WorkspaceAdminController.
+// Pointer slices distinguish omitted fields (nil) from explicit empty slices ([]).
+type ProjectUpsertRequest struct {
+	ID                      string    `json:"id"`
+	Monogram                string    `json:"monogram,omitempty"`
+	CategoryGlyph           string    `json:"category_glyph,omitempty"`
+	DisplayName             string    `json:"display_name,omitempty"`
+	RootPath                string    `json:"root_path,omitempty"`
+	AccentToken             string    `json:"accent_token,omitempty"`
+	CapabilityTags          *[]string `json:"capability_tags,omitempty"`
+	PinnedRank              *int      `json:"pinned_rank,omitempty"`
+	DefaultLinkedProjectIDs *[]string `json:"default_linked_project_ids,omitempty"`
+}
+
+// ProjectConfigSetRequest carries an ace_project_config_set request to WorkspaceAdminController.
+type ProjectConfigSetRequest struct {
+	ProjectID string                    `json:"project_id"`
+	RawTOML   *string                   `json:"raw_toml,omitempty"`
+	Config    *config.ProjectRepoConfig `json:"config,omitempty"`
+}
+
+// SessionProjectsSetRequest carries an ace_session_projects_set request to WorkspaceAdminController.
+type SessionProjectsSetRequest struct {
+	CallerSessionID  string   `json:"caller_session_id,omitempty"`
+	TargetSessionID  string   `json:"target_session_id,omitempty"`
+	PrimaryProjectID *string  `json:"primary_project_id,omitempty"`
+	HasPrimary       bool     `json:"has_primary,omitempty"`
+	LinkedProjectIDs []string `json:"linked_project_ids,omitempty"`
+	HasLinked        bool     `json:"has_linked,omitempty"`
+}
+
+// WorkspaceAdminController is the consumer-defined interface allowing internal/mcp to expose
+// workspace settings, project registry, .ace/project.toml, and session-project controls
+// without importing internal/server or internal/flow.
+type WorkspaceAdminController interface {
+	GetSettings(ctx context.Context) (any, error)
+	UpdateSettings(ctx context.Context, req SettingsPatchRequest) (any, error)
+	ListProjects(ctx context.Context) (any, error)
+	UpsertProject(ctx context.Context, req ProjectUpsertRequest) (any, error)
+	DeleteProject(ctx context.Context, projectID string) (any, error)
+	GetProjectConfig(ctx context.Context, projectID string) (any, error)
+	SetProjectConfig(ctx context.Context, req ProjectConfigSetRequest) (any, error)
+	SetSessionProjects(ctx context.Context, req SessionProjectsSetRequest) (any, error)
+}
+
+type optionalJSON struct {
+	set bool
+	raw json.RawMessage
+}
+
+func (o *optionalJSON) UnmarshalJSON(data []byte) error {
+	o.set = true
+	o.raw = append(o.raw[:0], data...)
+	return nil
+}
+
+func isJSONNull(raw json.RawMessage) bool {
+	return bytes.Equal(bytes.TrimSpace(raw), []byte("null"))
+}
+
+type projectRepoConfigWire struct {
+	Policy          repoPolicyConfigWire     `json:"policy"`
+	SubsystemGlobs  map[string][]string      `json:"subsystem_globs"`
+	Gates           []gateSpecWire           `json:"gates"`
+	VisualChecks    []visualCheckSpecWire    `json:"visual_checks"`
+	PostApplyProbes []postApplyProbeSpecWire `json:"post_apply_probes"`
+}
+
+type repoPolicyConfigWire struct {
+	MaxSubsystemsPerWave int      `json:"max_subsystems_per_wave"`
+	ReproduceBeforeFix   bool     `json:"reproduce_before_fix"`
+	SensitiveGlobs       []string `json:"sensitive_globs"`
+}
+
+type gateSpecWire struct {
+	Name      string `json:"name"`
+	Cmd       string `json:"cmd"`
+	Backend   string `json:"backend"`
+	LockClass string `json:"lock_class"`
+}
+
+type visualCheckSpecWire struct {
+	Name              string                `json:"name"`
+	CaptureKind       string                `json:"capture_kind"`
+	Backend           string                `json:"backend"`
+	LockClass         string                `json:"lock_class"`
+	Target            string                `json:"target"`
+	TriggerGlobs      []string              `json:"trigger_globs"`
+	Viewports         []string              `json:"viewports"`
+	PresentationMode  string                `json:"presentation_mode"`
+	BaselinePolicy    string                `json:"baseline_policy"`
+	MaxPixelDiffRatio float64               `json:"max_pixel_diff_ratio"`
+	OnInfraError      string                `json:"on_infra_error"`
+	DOMInvariants     domInvariantsSpecWire `json:"dom_invariants"`
+	VLMSelfInspect    bool                  `json:"vlm_self_inspect"`
+	MaxVLMImages      int                   `json:"max_vlm_images"`
+	VLMMaxDimensionPx int                   `json:"vlm_max_dimension_px"`
+}
+
+type domInvariantsSpecWire struct {
+	NoHorizontalOverflow bool    `json:"no_horizontal_overflow"`
+	MinTouchTargetPx     int     `json:"min_touch_target_px"`
+	MinInlineControlPx   int     `json:"min_inline_control_px"`
+	CheckClippedZeroSize bool    `json:"check_clipped_zero_size"`
+	OSKNoOcclusion       bool    `json:"osk_no_occlusion"`
+	MinWCAGContrast      float64 `json:"min_wcag_contrast"`
+}
+
+type postApplyProbeSpecWire struct {
+	Name          string `json:"name"`
+	PreCaptureCmd string `json:"pre_capture_cmd"`
+	ApplyCmd      string `json:"apply_cmd"`
+	ProbeCmd      string `json:"probe_cmd"`
+	RollbackCmd   string `json:"rollback_cmd"`
+	TimeoutSec    int    `json:"timeout_sec"`
+}
+
+func (w projectRepoConfigWire) toConfig() config.ProjectRepoConfig {
+	out := config.ProjectRepoConfig{
+		Policy: config.RepoPolicyConfig{
+			MaxSubsystemsPerWave: w.Policy.MaxSubsystemsPerWave,
+			ReproduceBeforeFix:   w.Policy.ReproduceBeforeFix,
+			SensitiveGlobs:       w.Policy.SensitiveGlobs,
+		},
+		SubsystemGlobs: w.SubsystemGlobs,
+	}
+	if w.Gates != nil {
+		out.Gates = make([]config.GateSpec, len(w.Gates))
+		for i, g := range w.Gates {
+			out.Gates[i] = config.GateSpec{
+				Name:      g.Name,
+				Cmd:       g.Cmd,
+				Backend:   g.Backend,
+				LockClass: g.LockClass,
+			}
+		}
+	}
+	if w.VisualChecks != nil {
+		out.VisualChecks = make([]config.VisualCheckSpec, len(w.VisualChecks))
+		for i, vc := range w.VisualChecks {
+			out.VisualChecks[i] = config.VisualCheckSpec{
+				Name:              vc.Name,
+				CaptureKind:       vc.CaptureKind,
+				Backend:           vc.Backend,
+				LockClass:         vc.LockClass,
+				Target:            vc.Target,
+				TriggerGlobs:      vc.TriggerGlobs,
+				Viewports:         vc.Viewports,
+				PresentationMode:  vc.PresentationMode,
+				BaselinePolicy:    vc.BaselinePolicy,
+				MaxPixelDiffRatio: vc.MaxPixelDiffRatio,
+				OnInfraError:      vc.OnInfraError,
+				DOMInvariants: config.DOMInvariantsSpec{
+					NoHorizontalOverflow: vc.DOMInvariants.NoHorizontalOverflow,
+					MinTouchTargetPx:     vc.DOMInvariants.MinTouchTargetPx,
+					MinInlineControlPx:   vc.DOMInvariants.MinInlineControlPx,
+					CheckClippedZeroSize: vc.DOMInvariants.CheckClippedZeroSize,
+					OSKNoOcclusion:       vc.DOMInvariants.OSKNoOcclusion,
+					MinWCAGContrast:      vc.DOMInvariants.MinWCAGContrast,
+				},
+				VLMSelfInspect:    vc.VLMSelfInspect,
+				MaxVLMImages:      vc.MaxVLMImages,
+				VLMMaxDimensionPx: vc.VLMMaxDimensionPx,
+			}
+		}
+	}
+	if w.PostApplyProbes != nil {
+		out.PostApplyProbes = make([]config.PostApplyProbeSpec, len(w.PostApplyProbes))
+		for i, p := range w.PostApplyProbes {
+			out.PostApplyProbes[i] = config.PostApplyProbeSpec{
+				Name:          p.Name,
+				PreCaptureCmd: p.PreCaptureCmd,
+				ApplyCmd:      p.ApplyCmd,
+				ProbeCmd:      p.ProbeCmd,
+				RollbackCmd:   p.RollbackCmd,
+				TimeoutSec:    p.TimeoutSec,
+			}
+		}
+	}
+	return out
+}
+
+func projectConfigObjectSchema() map[string]any {
+	return map[string]any{
+		"type":        "object",
+		"description": "Structured ProjectRepoConfig object for .ace/project.toml (mutually exclusive with raw_toml).",
+		"properties": map[string]any{
+			"policy": map[string]any{
+				"type": "object",
+				"properties": map[string]any{
+					"max_subsystems_per_wave": map[string]any{"type": "integer", "minimum": 0},
+					"reproduce_before_fix":    map[string]any{"type": "boolean"},
+					"sensitive_globs":         map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+				},
+			},
+			"subsystem_globs": map[string]any{
+				"type":                 "object",
+				"additionalProperties": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+			},
+			"gates": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"name":       map[string]any{"type": "string"},
+						"cmd":        map[string]any{"type": "string"},
+						"backend":    map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
+						"lock_class": map[string]any{"type": "string"},
+					},
+					"required": []string{"name", "cmd"},
+				},
+			},
+			"visual_checks": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"name":                 map[string]any{"type": "string"},
+						"capture_kind":         map[string]any{"type": "string", "enum": []string{"playwright", "wayland_sway", "android_avd", "headless_3d", "pdf_pages"}},
+						"backend":              map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
+						"lock_class":           map[string]any{"type": "string"},
+						"target":               map[string]any{"type": "string"},
+						"trigger_globs":        map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"viewports":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						"presentation_mode":    map[string]any{"type": "string", "enum": []string{"before_after", "gallery_pages", "sweep_matrix", "gate_summary_only"}},
+						"baseline_policy":      map[string]any{"type": "string", "enum": []string{"base_sha_or_last_green", "none"}},
+						"max_pixel_diff_ratio": map[string]any{"type": "number", "minimum": 0, "maximum": 1},
+						"on_infra_error":       map[string]any{"type": "string", "enum": []string{"block_no_strike", "fail_with_strike"}},
+						"dom_invariants": map[string]any{
+							"type": "object",
+							"properties": map[string]any{
+								"no_horizontal_overflow":  map[string]any{"type": "boolean"},
+								"min_touch_target_px":     map[string]any{"type": "integer", "minimum": 0},
+								"min_inline_control_px":   map[string]any{"type": "integer", "minimum": 0},
+								"check_clipped_zero_size": map[string]any{"type": "boolean"},
+								"osk_no_occlusion":        map[string]any{"type": "boolean"},
+								"min_wcag_contrast":       map[string]any{"type": "number", "minimum": 0},
+							},
+						},
+						"vlm_self_inspect":     map[string]any{"type": "boolean"},
+						"max_vlm_images":       map[string]any{"type": "integer", "minimum": 0},
+						"vlm_max_dimension_px": map[string]any{"type": "integer", "minimum": 0},
+					},
+					"required": []string{"name", "capture_kind", "target"},
+				},
+			},
+			"post_apply_probes": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"name":            map[string]any{"type": "string"},
+						"pre_capture_cmd": map[string]any{"type": "string"},
+						"apply_cmd":       map[string]any{"type": "string"},
+						"probe_cmd":       map[string]any{"type": "string"},
+						"rollback_cmd":    map[string]any{"type": "string"},
+						"timeout_sec":     map[string]any{"type": "integer", "minimum": 1},
+					},
+					"required": []string{"name", "pre_capture_cmd", "apply_cmd", "probe_cmd", "rollback_cmd", "timeout_sec"},
+				},
+			},
+		},
+	}
+}
+
+func workspaceAdminToolSpecs() []ToolSpec {
+	return []ToolSpec{
+		{
+			Name: "ace_settings_get",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_settings_get",
+					Description: "Inspect current user settings, feature model slots, available models, effective concurrency, and system info.",
+					InputSchema: map[string]any{
+						"type":       "object",
+						"properties": map[string]any{},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSettingsGet(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_settings_update",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_settings_update",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, max_warm_workers, light_concurrency, heavy_concurrency, feature_models) or reset all settings with reset=true.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"theme":              map[string]any{"type": "string", "enum": []string{"everforest-dark", "everforest-light", "catppuccin-mocha", "tokyo-night", "gruvbox-dark", "system"}},
+							"ui_language":        map[string]any{"type": "string", "enum": []string{"auto", "en", "ja"}},
+							"agent_language":     map[string]any{"type": "string", "enum": []string{"default", "en", "ja"}},
+							"default_mode":       map[string]any{"type": "string", "enum": []string{"act", "ask_plan"}},
+							"default_unattended": map[string]any{"type": "boolean"},
+							"send_key":           map[string]any{"type": "string", "enum": []string{"enter", "ctrl_enter"}},
+							"thinking_display":   map[string]any{"type": "string", "enum": []string{"collapse_on_reply", "always_expanded", "always_collapsed"}},
+							"font_scale":         map[string]any{"type": "string", "enum": []string{"compact", "default", "comfortable"}},
+							"code_wrap":          map[string]any{"type": "boolean"},
+							"hide_flow_sessions": map[string]any{"type": "boolean"},
+							"notify_browser":     map[string]any{"type": "boolean"},
+							"notify_sound":       map[string]any{"type": "boolean"},
+							"max_warm_workers":   map[string]any{"type": "integer", "minimum": 0},
+							"light_concurrency":  map[string]any{"type": "integer", "minimum": 0},
+							"heavy_concurrency":  map[string]any{"type": "integer", "minimum": 0},
+							"feature_models": map[string]any{
+								"type":        "object",
+								"description": "Per-feature model override map keyed by slot ('chat', 'flow_agent', 'architect'); pass null or empty model to clear a slot.",
+								"additionalProperties": map[string]any{
+									"type": []string{"object", "null"},
+									"properties": map[string]any{
+										"engine":           map[string]any{"type": "string"},
+										"model":            map[string]any{"type": "string"},
+										"behavior_profile": map[string]any{"type": "string"},
+										"effort":           map[string]any{"type": "string", "enum": []string{"low", "medium", "high", "xhigh"}},
+									},
+								},
+							},
+							"reset": map[string]any{"type": "boolean", "description": "Reset all user settings to defaults."},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSettingsUpdate(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_project_list",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_project_list",
+					Description: "List all registered projects including their root_path, monogram, accent_token, capability_tags, and default_linked_project_ids.",
+					InputSchema: map[string]any{
+						"type":       "object",
+						"properties": map[string]any{},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolProjectList(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_project_upsert",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_project_upsert",
+					Description: "Create or update a registered project (including its default_linked_project_ids, capability_tags, display_name, root_path, monogram, accent_token, category_glyph, and pinned_rank).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"id":                         map[string]any{"type": "string", "description": "Unique project identifier."},
+							"monogram":                   map[string]any{"type": "string"},
+							"category_glyph":             map[string]any{"type": "string"},
+							"display_name":               map[string]any{"type": "string"},
+							"root_path":                  map[string]any{"type": "string"},
+							"accent_token":               map[string]any{"type": "string"},
+							"capability_tags":            map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+							"pinned_rank":                map[string]any{"type": "integer"},
+							"default_linked_project_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
+						},
+						"required": []string{"id"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolProjectUpsert(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_project_delete",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_project_delete",
+					Description: "Delete a registered project by id.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"id": map[string]any{"type": "string", "description": "Registered project ID to delete."},
+						},
+						"required": []string{"id"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolProjectDelete(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_project_config_get",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_project_config_get",
+					Description: "Read <project.root_path>/.ace/project.toml (gates, visual_checks, subsystem_globs, policy, post_apply_probes).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"project_id": map[string]any{"type": "string", "description": "Registered project ID."},
+						},
+						"required": []string{"project_id"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolProjectConfigGet(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_project_config_set",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_project_config_set",
+					Description: "Validate and write <project.root_path>/.ace/project.toml via raw_toml or structured config object.",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"project_id": map[string]any{"type": "string", "description": "Registered project ID."},
+							"raw_toml":   map[string]any{"type": "string", "description": "Full TOML document for .ace/project.toml (mutually exclusive with config)."},
+							"config":     projectConfigObjectSchema(),
+						},
+						"required": []string{"project_id"},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolProjectConfigSet(ctx, state, rawArgs)
+			},
+		},
+		{
+			Name: "ace_session_projects_set",
+			BuildDefinition: func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				if !isStandardPreset(profile) || profile.EditStrategy.Mode == edit.ModeReadOnly {
+					return ToolDefinition{}, false
+				}
+				return ToolDefinition{
+					Name:        "ace_session_projects_set",
+					Description: "Update linked_project_ids (read-only linked projects, works live mid-turn) and/or promote primary_project_id for the current session (or specified session_id).",
+					InputSchema: map[string]any{
+						"type": "object",
+						"properties": map[string]any{
+							"session_id":         map[string]any{"type": "string", "description": "Target session ID (optional; defaults to current session)."},
+							"primary_project_id": map[string]any{"type": []string{"string", "null"}, "description": "Promote a projectless session to this primary project ID."},
+							"linked_project_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace read-only linked project IDs (pass [] to clear)."},
+						},
+					},
+				}, true
+			},
+			Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+				return s.toolSessionProjectsSet(ctx, state, rawArgs)
+			},
+		},
+	}
+}
+
+func (s *Server) registerWorkspaceAdminTools() error {
+	for _, spec := range workspaceAdminToolSpecs() {
+		if _, exists := s.registry.Lookup(spec.Name); exists {
+			continue
+		}
+		if err := s.registry.Register(spec); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s *Server) getWorkspaceAdmin() WorkspaceAdminController {
+	s.mu.RLock()
+	admin := s.admin
+	s.mu.RUnlock()
+	return admin
+}
+
+func isReadOnlySession(state *SessionState) bool {
+	if state == nil {
+		return false
+	}
+	state.mu.Lock()
+	defer state.mu.Unlock()
+	return state.Profile.EditStrategy.Mode == edit.ModeReadOnly ||
+		state.Policy.EditStrategyMode == edit.ModeReadOnly
+}
+
+func marshalWorkspaceAdminResult(toolName string, res any) (string, bool) {
+	if res == nil {
+		return "{}", false
+	}
+	out, err := json.Marshal(res)
+	if err != nil {
+		return fmt.Sprintf("%s: marshal result: %v", toolName, err), true
+	}
+	return string(out), false
+}
+
+func (s *Server) toolSettingsGet(ctx context.Context, _ *SessionState, rawArgs json.RawMessage) (string, bool) {
+	admin := s.getWorkspaceAdmin()
+	if admin == nil {
+		return "ace_settings_get: workspace admin controller not configured", true
+	}
+	var args struct{}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_settings_get: " + err.Error(), true
+	}
+	res, err := admin.GetSettings(ctx)
+	if err != nil {
+		return fmt.Sprintf("ace_settings_get: %v", err), true
+	}
+	return marshalWorkspaceAdminResult("ace_settings_get", res)
+}
+
+func (s *Server) toolSettingsUpdate(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	admin := s.getWorkspaceAdmin()
+	if admin == nil {
+		return "ace_settings_update: workspace admin controller not configured", true
+	}
+	if isReadOnlySession(state) {
+		return "ace_settings_update: refused in read-only mode", true
+	}
+	var req SettingsPatchRequest
+	if err := decodeStrictArgs(rawArgs, &req); err != nil {
+		return "ace_settings_update: " + err.Error(), true
+	}
+	res, err := admin.UpdateSettings(ctx, req)
+	if err != nil {
+		return fmt.Sprintf("ace_settings_update: %v", err), true
+	}
+	return marshalWorkspaceAdminResult("ace_settings_update", res)
+}
+
+func (s *Server) toolProjectList(ctx context.Context, _ *SessionState, rawArgs json.RawMessage) (string, bool) {
+	admin := s.getWorkspaceAdmin()
+	if admin == nil {
+		return "ace_project_list: workspace admin controller not configured", true
+	}
+	var args struct{}
+	if err := decodeOptionalStrictArgs(rawArgs, &args); err != nil {
+		return "ace_project_list: " + err.Error(), true
+	}
+	res, err := admin.ListProjects(ctx)
+	if err != nil {
+		return fmt.Sprintf("ace_project_list: %v", err), true
+	}
+	return marshalWorkspaceAdminResult("ace_project_list", res)
+}
+
+func (s *Server) toolProjectUpsert(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	admin := s.getWorkspaceAdmin()
+	if admin == nil {
+		return "ace_project_upsert: workspace admin controller not configured", true
+	}
+	if isReadOnlySession(state) {
+		return "ace_project_upsert: refused in read-only mode", true
+	}
+	var req ProjectUpsertRequest
+	if err := decodeStrictArgs(rawArgs, &req); err != nil {
+		return "ace_project_upsert: " + err.Error(), true
+	}
+	req.ID = strings.TrimSpace(req.ID)
+	if req.ID == "" {
+		return "ace_project_upsert: id is required", true
+	}
+	req.Monogram = strings.TrimSpace(req.Monogram)
+	req.CategoryGlyph = strings.TrimSpace(req.CategoryGlyph)
+	req.DisplayName = strings.TrimSpace(req.DisplayName)
+	req.RootPath = strings.TrimSpace(req.RootPath)
+	req.AccentToken = strings.TrimSpace(req.AccentToken)
+
+	res, err := admin.UpsertProject(ctx, req)
+	if err != nil {
+		return fmt.Sprintf("ace_project_upsert: %v", err), true
+	}
+	return marshalWorkspaceAdminResult("ace_project_upsert", res)
+}
+
+func (s *Server) toolProjectDelete(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	admin := s.getWorkspaceAdmin()
+	if admin == nil {
+		return "ace_project_delete: workspace admin controller not configured", true
+	}
+	if isReadOnlySession(state) {
+		return "ace_project_delete: refused in read-only mode", true
+	}
+	var args struct {
+		ID string `json:"id"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_project_delete: " + err.Error(), true
+	}
+	id := strings.TrimSpace(args.ID)
+	if id == "" {
+		return "ace_project_delete: id is required", true
+	}
+	res, err := admin.DeleteProject(ctx, id)
+	if err != nil {
+		return fmt.Sprintf("ace_project_delete: %v", err), true
+	}
+	return marshalWorkspaceAdminResult("ace_project_delete", res)
+}
+
+func (s *Server) toolProjectConfigGet(ctx context.Context, _ *SessionState, rawArgs json.RawMessage) (string, bool) {
+	admin := s.getWorkspaceAdmin()
+	if admin == nil {
+		return "ace_project_config_get: workspace admin controller not configured", true
+	}
+	var args struct {
+		ProjectID string `json:"project_id"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_project_config_get: " + err.Error(), true
+	}
+	projectID := strings.TrimSpace(args.ProjectID)
+	if projectID == "" {
+		return "ace_project_config_get: project_id is required", true
+	}
+	res, err := admin.GetProjectConfig(ctx, projectID)
+	if err != nil {
+		return fmt.Sprintf("ace_project_config_get: %v", err), true
+	}
+	return marshalWorkspaceAdminResult("ace_project_config_get", res)
+}
+
+func (s *Server) toolProjectConfigSet(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	admin := s.getWorkspaceAdmin()
+	if admin == nil {
+		return "ace_project_config_set: workspace admin controller not configured", true
+	}
+	if isReadOnlySession(state) {
+		return "ace_project_config_set: refused in read-only mode", true
+	}
+	var args struct {
+		ProjectID string       `json:"project_id"`
+		RawTOML   *string      `json:"raw_toml"`
+		Config    optionalJSON `json:"config"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_project_config_set: " + err.Error(), true
+	}
+	projectID := strings.TrimSpace(args.ProjectID)
+	if projectID == "" {
+		return "ace_project_config_set: project_id is required", true
+	}
+	var cfg *config.ProjectRepoConfig
+	if args.Config.set && !isJSONNull(args.Config.raw) {
+		var wire projectRepoConfigWire
+		if err := decodeStrictArgs(args.Config.raw, &wire); err != nil {
+			return "ace_project_config_set: config: " + err.Error(), true
+		}
+		converted := wire.toConfig()
+		cfg = &converted
+	}
+	if args.RawTOML == nil && cfg == nil {
+		return "ace_project_config_set: either raw_toml or config is required", true
+	}
+	if args.RawTOML != nil && cfg != nil {
+		return "ace_project_config_set: specify either raw_toml or config, not both", true
+	}
+	res, err := admin.SetProjectConfig(ctx, ProjectConfigSetRequest{
+		ProjectID: projectID,
+		RawTOML:   args.RawTOML,
+		Config:    cfg,
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_project_config_set: %v", err), true
+	}
+	return marshalWorkspaceAdminResult("ace_project_config_set", res)
+}
+
+func (s *Server) toolSessionProjectsSet(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	admin := s.getWorkspaceAdmin()
+	if admin == nil {
+		return "ace_session_projects_set: workspace admin controller not configured", true
+	}
+	state.mu.Lock()
+	callerSessionID := state.Policy.SessionID
+	editMode := state.Profile.EditStrategy.Mode
+	policyEditMode := state.Policy.EditStrategyMode
+	state.mu.Unlock()
+	if editMode == edit.ModeReadOnly || policyEditMode == edit.ModeReadOnly {
+		return "ace_session_projects_set: refused in read-only mode", true
+	}
+
+	var args struct {
+		SessionID        string       `json:"session_id"`
+		PrimaryProjectID optionalJSON `json:"primary_project_id"`
+		LinkedProjectIDs optionalJSON `json:"linked_project_ids"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_session_projects_set: " + err.Error(), true
+	}
+	if !args.PrimaryProjectID.set && !args.LinkedProjectIDs.set {
+		return "ace_session_projects_set: at least one of primary_project_id or linked_project_ids is required", true
+	}
+
+	var primaryPtr *string
+	if args.PrimaryProjectID.set && !isJSONNull(args.PrimaryProjectID.raw) {
+		var pid string
+		if err := json.Unmarshal(args.PrimaryProjectID.raw, &pid); err != nil {
+			return fmt.Sprintf("ace_session_projects_set: invalid primary_project_id: %v", err), true
+		}
+		if trimmed := strings.TrimSpace(pid); trimmed != "" {
+			primaryPtr = &trimmed
+		}
+	}
+
+	var linked []string
+	if args.LinkedProjectIDs.set {
+		if isJSONNull(args.LinkedProjectIDs.raw) {
+			linked = []string{}
+		} else {
+			if err := json.Unmarshal(args.LinkedProjectIDs.raw, &linked); err != nil {
+				return fmt.Sprintf("ace_session_projects_set: invalid linked_project_ids: %v", err), true
+			}
+			if linked == nil {
+				linked = []string{}
+			}
+		}
+	}
+
+	targetSessionID := strings.TrimSpace(args.SessionID)
+	if targetSessionID == "" {
+		targetSessionID = callerSessionID
+	}
+
+	res, err := admin.SetSessionProjects(ctx, SessionProjectsSetRequest{
+		CallerSessionID:  callerSessionID,
+		TargetSessionID:  targetSessionID,
+		PrimaryProjectID: primaryPtr,
+		HasPrimary:       args.PrimaryProjectID.set,
+		LinkedProjectIDs: linked,
+		HasLinked:        args.LinkedProjectIDs.set,
+	})
+	if err != nil {
+		return fmt.Sprintf("ace_session_projects_set: %v", err), true
+	}
+	return marshalWorkspaceAdminResult("ace_session_projects_set", res)
 }

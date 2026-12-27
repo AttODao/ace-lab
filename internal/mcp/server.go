@@ -120,6 +120,20 @@ func WithFlowController(fc FlowController) Option {
 	}
 }
 
+// WithWorkspaceAdminController wires the WorkspaceAdminController implementation and
+// registers the workspace admin MCP tools.
+func WithWorkspaceAdminController(c WorkspaceAdminController) Option {
+	return func(s *Server) {
+		if c == nil {
+			return
+		}
+		s.admin = c
+		if err := s.registerWorkspaceAdminTools(); err != nil {
+			s.extraToolErrs = append(s.extraToolErrs, err)
+		}
+	}
+}
+
 // WithEventPublisher wires the EventBus implementation for handoff/tool events.
 func WithEventPublisher(pub EventPublisher) Option {
 	return func(s *Server) { s.events = pub }
@@ -188,6 +202,7 @@ type Server struct {
 	policy           *policy.Broker
 	exec             ExecSubmitter
 	flow             FlowController
+	admin            WorkspaceAdminController
 	events           EventPublisher
 	knowledgeOpts    knowledge.LinterOptions
 	knowledgeDir     string
@@ -254,6 +269,18 @@ func (s *Server) SetFlowController(fc FlowController) error {
 	s.flow = fc
 	s.mu.Unlock()
 	return s.registerFlowTools()
+}
+
+// SetWorkspaceAdminController attaches a WorkspaceAdminController after Server construction
+// and registers the workspace admin MCP tools.
+func (s *Server) SetWorkspaceAdminController(c WorkspaceAdminController) error {
+	if c == nil {
+		return errors.New("mcp: workspace admin controller is required")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.admin = c
+	return s.registerWorkspaceAdminTools()
 }
 
 // ExtraToolErrors returns a copy of any registration errors accumulated by WithExtraTools.
