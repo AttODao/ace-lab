@@ -1889,3 +1889,997 @@ func TestGetRunLegacyFlowNodeWithoutMetaScansCleanly(t *testing.T) {
 		t.Fatalf("legacy node default meta/nullable fields unexpected: %+v", nv)
 	}
 }
+
+type hookResolveSink struct {
+	mu        sync.Mutex
+	resolved  map[string]int
+	onResolve func(key string)
+}
+
+func (s *hookResolveSink) Name() string { return "hook-resolve" }
+func (s *hookResolveSink) Deliver(_ context.Context, _ notify.Notification) error {
+	return nil
+}
+func (s *hookResolveSink) Resolve(_ context.Context, key string) error {
+	s.mu.Lock()
+	if s.resolved == nil {
+		s.resolved = make(map[string]int)
+	}
+	s.resolved[key]++
+	fn := s.onResolve
+	s.mu.Unlock()
+	if fn != nil {
+		fn(key)
+	}
+	return nil
+}
+func (s *hookResolveSink) count(key string) int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.resolved[key]
+}
+
+func seedOriginSessionForFlowTest(t *testing.T, store *db.Store, base, sid string, now int64) {
+	t.Helper()
+	if err := store.InsertSession(context.Background(), db.SessionRecord{
+		ID:                sid,
+		Title:             "Origin Session " + sid,
+		Source:            "web",
+		TaskKind:          "general",
+		Mode:              "act",
+		WorktreePath:      base,
+		RoleID:            "implementer",
+		EngineID:          "eng-test",
+		ModelID:           "model-test",
+		BehaviorProfileID: "default-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         now,
+	}); err != nil {
+		t.Fatalf("InsertSession %s: %v", sid, err)
+	}
+}
+
+func queryFlowMilestoneSummaries(t *testing.T, store *db.Store, sid, runID string) []string {
+	t.Helper()
+	rows, err := store.Reader().QueryContext(context.Background(),
+		`SELECT summary_text FROM events WHERE session_id = ? AND kind = 'flow_progress' AND payload_json = ? ORDER BY seq ASC;`,
+		sid, runID,
+	)
+	if err != nil {
+		t.Fatalf("query milestone events for %s: %v", runID, err)
+	}
+	var out []string
+	for rows.Next() {
+		var s string
+		if serr := rows.Scan(&s); serr != nil {
+			cerr := rows.Close()
+			t.Fatalf("scan milestone summary: %v (close: %v)", serr, cerr)
+		}
+		out = append(out, s)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		t.Fatalf("iterate milestone events: %v (close: %v)", rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("close milestone rows: %v", cerr)
+	}
+	return out
+}
+
+func TestSkipNodeCompletesLastFailedNodeAndReopensBlockedRun(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 1, 0, 0, 0, time.UTC)
+
+	t.Run("skip_last_failed_node_completes_run_and_scrubs_outbox_secret", func(t *testing.T) {
+		clock := config.NewFakeClock(t0)
+		base, store := openIsolatedFlowTestStore(t, clock)
+		originSID := "sess-skip-complete"
+		seedOriginSessionForFlowTest(t, store, base, originSID, t0.Unix())
+
+		bus := notify.NewEventBus(128)
+		sub := bus.Subscribe(128)
+		defer sub.Close()
+
+		sink := &countingResolveSink{}
+		outbox, err := notify.NewOutboxWorker(store, []notify.NotificationSink{sink}, notify.WithClock(clock))
+		if err != nil {
+			t.Fatalf("NewOutboxWorker: %v", err)
+		}
+		secretStderr := "push failed https://alice:supersecret99@git.example.com/repo.git Bearer tok_secret_xyz ghp_1234567890abcdefghij1234 --token=flagsecret77"
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				if req.Cmd == "fail-1" {
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: secretStderr}, nil
+				}
+				if req.Cmd == "fail-2" {
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "second failure"}, nil
+				}
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "ok"}, nil
+			},
+		}
+		eng, err := flow.NewFlowEngine(store,
+			flow.WithClock(clock),
+			flow.WithBackend(be),
+			flow.WithEventBus(bus),
+			flow.WithOutbox(outbox),
+			flow.WithAutoRepair(false),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:              "run-skip-final",
+			OriginSessionID: &originSID,
+			Title:           "Skip Final Failed",
+			Nodes: []flow.NodeSpec{
+				{ID: "sf-ok", Kind: flow.NodeKindExec, Title: "OK", PromptSpec: "pass"},
+				{ID: "sf-fail-1", Kind: flow.NodeKindExec, Title: "Fail 1", PromptSpec: "fail-1"},
+				{ID: "sf-fail-2", Kind: flow.NodeKindExec, Title: "Fail 2", PromptSpec: "fail-2"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+			t.Fatal("expected initial ExecuteRun to fail")
+		}
+
+		// Verify outbox payload scrubbed all secrets in recordNodeFailure.
+		var outboxPayload string
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT payload_json FROM outbox_notifications WHERE external_upsert_key = 'flow_node:sf-fail-1' ORDER BY id DESC LIMIT 1;`,
+		).Scan(&outboxPayload); err != nil {
+			t.Fatalf("query outbox payload: %v", err)
+		}
+		for _, rawSecret := range []string{"supersecret99", "tok_secret_xyz", "ghp_1234567890abcdefghij1234", "flagsecret77"} {
+			if strings.Contains(outboxPayload, rawSecret) {
+				t.Fatalf("outbox payload leaked raw secret %q: %s", rawSecret, outboxPayload)
+			}
+		}
+		if !strings.Contains(outboxPayload, "[REDACTED]") {
+			t.Fatalf("outbox payload missing [REDACTED] marker: %s", outboxPayload)
+		}
+
+		// Verify AckNode publishes "acked" progress text (not "superseded_done").
+		if err := eng.AckNode(ctx, rv.ID, "sf-fail-1"); err != nil {
+			t.Fatalf("AckNode(sf-fail-1): %v", err)
+		}
+		waitEventSummary(t, sub, "flow run-skip-final node sf-fail-1 acked", 5*time.Second)
+
+		// Skipping the first failed node leaves sf-fail-2 unresolved, so run stays failed.
+		if err := eng.SkipNode(ctx, rv.ID, "sf-fail-1"); err != nil {
+			t.Fatalf("SkipNode(sf-fail-1): %v", err)
+		}
+		midRV, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun mid: %v", err)
+		}
+		if midRV.Status != "failed" {
+			t.Fatalf("mid run status = %q, want failed (sf-fail-2 still failed)", midRV.Status)
+		}
+
+		// Skipping the last remaining failed node completes the run, auto-dismisses unresolved nodes, and persists milestone.
+		clock.Advance(45 * time.Second)
+		wantFinished := clock.Now().Unix()
+		if err := eng.SkipNode(ctx, rv.ID, "sf-fail-2"); err != nil {
+			t.Fatalf("SkipNode(sf-fail-2): %v", err)
+		}
+		waitEventSummary(t, sub, "flow run-skip-final completed", 5*time.Second)
+
+		finalRV, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if finalRV.Status != "completed" {
+			t.Fatalf("final run status = %q, want completed", finalRV.Status)
+		}
+		if finalRV.FinishedAt == nil || *finalRV.FinishedAt != wantFinished {
+			t.Fatalf("final finished_at = %v, want %d", finalRV.FinishedAt, wantFinished)
+		}
+		if n2 := requireNodeByID(t, finalRV, "sf-fail-2"); n2.Status != "skipped" || n2.ResolutionState != flow.ResolutionAutoDismissed {
+			t.Fatalf("sf-fail-2 = (status=%q res=%q), want (skipped, auto_dismissed)", n2.Status, n2.ResolutionState)
+		}
+		wantMilestones := []string{
+			"flow run-skip-final created (3 nodes)",
+			"flow run-skip-final failed",
+			"flow run-skip-final completed",
+		}
+		if got := queryFlowMilestoneSummaries(t, store, originSID, rv.ID); !slices.Equal(got, wantMilestones) {
+			t.Fatalf("milestones = %v, want %v", got, wantMilestones)
+		}
+	})
+
+	t.Run("skip_failed_node_reopens_run_when_downstream_queued_unblocked", func(t *testing.T) {
+		clock := config.NewFakeClock(t0)
+		base, store := openIsolatedFlowTestStore(t, clock)
+		originSID := "sess-skip-reopen"
+		seedOriginSessionForFlowTest(t, store, base, originSID, t0.Unix())
+
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				if req.Cmd == "fail-a1" {
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "a1 failed"}, nil
+				}
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "a2 ok"}, nil
+			},
+		}
+		eng, err := flow.NewFlowEngine(store, flow.WithClock(clock), flow.WithBackend(be), flow.WithAutoRepair(false))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:              "run-skip-reopen",
+			OriginSessionID: &originSID,
+			Title:           "Skip Reopen",
+			Nodes: []flow.NodeSpec{
+				{ID: "sr-1", Kind: flow.NodeKindExec, Title: "SR1", PromptSpec: "fail-a1"},
+				{ID: "sr-2", Kind: flow.NodeKindExec, Title: "SR2", PromptSpec: "ok-a2", DependsOn: []string{"sr-1"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+			t.Fatal("expected initial ExecuteRun to fail at sr-1")
+		}
+		if err := eng.SkipNode(ctx, rv.ID, "sr-1"); err != nil {
+			t.Fatalf("SkipNode(sr-1): %v", err)
+		}
+		reopened, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun reopened: %v", err)
+		}
+		if reopened.Status != "queued" || reopened.FinishedAt != nil {
+			t.Fatalf("reopened = (status=%q finished=%v), want (queued, nil)", reopened.Status, reopened.FinishedAt)
+		}
+		wantPreResume := []string{
+			"flow run-skip-reopen created (2 nodes)",
+			"flow run-skip-reopen failed",
+		}
+		if got := queryFlowMilestoneSummaries(t, store, originSID, rv.ID); !slices.Equal(got, wantPreResume) {
+			t.Fatalf("milestones after reopen = %v, want %v", got, wantPreResume)
+		}
+		if err := eng.ResumeRun(ctx, rv.ID); err != nil {
+			t.Fatalf("ResumeRun: %v", err)
+		}
+		doneRV, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun done: %v", err)
+		}
+		if doneRV.Status != "completed" || doneRV.FinishedAt == nil {
+			t.Fatalf("doneRV = (status=%q finished=%v), want (completed, non-nil)", doneRV.Status, doneRV.FinishedAt)
+		}
+		if requireNodeByID(t, doneRV, "sr-1").ResolutionState != flow.ResolutionAutoDismissed {
+			t.Fatalf("sr-1 resolution = %q, want auto_dismissed", requireNodeByID(t, doneRV, "sr-1").ResolutionState)
+		}
+		if requireNodeByID(t, doneRV, "sr-2").Status != "done" {
+			t.Fatalf("sr-2 status = %q, want done", requireNodeByID(t, doneRV, "sr-2").Status)
+		}
+	})
+
+	t.Run("skip_node_waits_for_finalizing_active_run", func(t *testing.T) {
+		clock := config.NewFakeClock(t0)
+		base, store := openIsolatedFlowTestStore(t, clock)
+		originSID := "sess-skip-wait-fin"
+		seedOriginSessionForFlowTest(t, store, base, originSID, t0.Unix())
+
+		var f1Attempt atomic.Int32
+		startedF1 := make(chan struct{})
+		releaseF1 := make(chan struct{})
+		be := &funcExecBackend{
+			fn: func(runCtx context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				switch req.Cmd {
+				case "cmd-f1":
+					if f1Attempt.Add(1) == 1 {
+						return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "f1 initial fail"}, nil
+					}
+					close(startedF1)
+					select {
+					case <-releaseF1:
+					case <-runCtx.Done():
+						return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusCanceled}, nil
+					}
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "f1 retry ok"}, nil
+				default:
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "fail"}, nil
+				}
+			},
+		}
+
+		skipCtx, cancelSkip := context.WithCancel(ctx)
+		defer cancelSkip()
+		f2ResolveReached := make(chan struct{})
+		f3ResolveReached := make(chan struct{})
+		sink := &hookResolveSink{
+			onResolve: func(key string) {
+				switch key {
+				case "flow_node:wf-f2":
+					cancelSkip()
+					close(f2ResolveReached)
+				case "flow_node:wf-f3":
+					close(f3ResolveReached)
+				}
+			},
+		}
+		outbox, err := notify.NewOutboxWorker(store, []notify.NotificationSink{sink}, notify.WithClock(clock))
+		if err != nil {
+			t.Fatalf("NewOutboxWorker: %v", err)
+		}
+		eng, err := flow.NewFlowEngine(store,
+			flow.WithClock(clock),
+			flow.WithBackend(be),
+			flow.WithOutbox(outbox),
+			flow.WithAutoRepair(false),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:              "run-skip-wait-fin",
+			OriginSessionID: &originSID,
+			Title:           "Skip Waits Finalizing",
+			Nodes: []flow.NodeSpec{
+				{ID: "wf-f1", Kind: flow.NodeKindExec, Title: "F1", PromptSpec: "cmd-f1"},
+				{ID: "wf-f2", Kind: flow.NodeKindExec, Title: "F2", PromptSpec: "cmd-f2"},
+				{ID: "wf-f3", Kind: flow.NodeKindExec, Title: "F3", PromptSpec: "cmd-f3"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+			t.Fatal("expected initial run to fail")
+		}
+
+		// RetryNode holds activeAR with finalizing=true while wf-f1 is blocked.
+		retryErrCh := make(chan error, 1)
+		go func() {
+			_, rerr := eng.RetryNode(ctx, rv.ID, "wf-f1")
+			retryErrCh <- rerr
+		}()
+		waitSignal(t, startedF1, "wf-f1 retry start", 5*time.Second)
+
+		// Cancel skipCtx in Resolve hook so SkipNode deterministically hits select { case <-waitDone: case <-ctx.Done(): } while finalizing.
+		if serr := eng.SkipNode(skipCtx, rv.ID, "wf-f2"); !errors.Is(serr, context.Canceled) {
+			t.Fatalf("SkipNode(wf-f2) with canceled ctx while finalizing = %v, want context.Canceled", serr)
+		}
+		waitSignal(t, f2ResolveReached, "wf-f2 resolve reached", 5*time.Second)
+
+		// Start uncanceled SkipNode(wf-f3) which blocks on <-waitDone until RetryNode finishes finalizing.
+		skipF3ErrCh := make(chan error, 1)
+		go func() {
+			skipF3ErrCh <- eng.SkipNode(ctx, rv.ID, "wf-f3")
+		}()
+		waitSignal(t, f3ResolveReached, "wf-f3 resolve reached", 5*time.Second)
+
+		close(releaseF1)
+
+		timer := time.NewTimer(10 * time.Second)
+		defer timer.Stop()
+		select {
+		case rerr := <-retryErrCh:
+			if rerr != nil {
+				t.Fatalf("RetryNode(wf-f1): %v", rerr)
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for RetryNode(wf-f1)")
+		}
+		select {
+		case serr := <-skipF3ErrCh:
+			if serr != nil {
+				t.Fatalf("SkipNode(wf-f3): %v", serr)
+			}
+		case <-timer.C:
+			t.Fatal("timed out waiting for SkipNode(wf-f3)")
+		}
+
+		finalRV, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if finalRV.Status != "completed" || finalRV.FinishedAt == nil {
+			t.Fatalf("finalRV = (status=%q finished=%v), want (completed, non-nil)", finalRV.Status, finalRV.FinishedAt)
+		}
+		milestones := queryFlowMilestoneSummaries(t, store, originSID, rv.ID)
+		completedCount := 0
+		for _, m := range milestones {
+			if m == "flow run-skip-wait-fin completed" {
+				completedCount++
+			}
+		}
+		if completedCount != 1 {
+			t.Fatalf("completed milestone count = %d (milestones=%v), want 1", completedCount, milestones)
+		}
+		if sink.count("flow_node:wf-f2") != 1 || sink.count("flow_node:wf-f3") != 1 {
+			t.Fatalf("sink resolve counts = (f2=%d f3=%d), want (1, 1)", sink.count("flow_node:wf-f2"), sink.count("flow_node:wf-f3"))
+		}
+	})
+}
+
+func TestRetryNodeNonLeafWithQueuedDownstreamReopensWithoutFailedMilestone(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 2, 0, 0, 0, time.UTC)
+
+	t.Run("linear_chain_retry_reopens_to_queued", func(t *testing.T) {
+		clock := config.NewFakeClock(t0)
+		base, store := openIsolatedFlowTestStore(t, clock)
+		originSID := "sess-retry-nonleaf"
+		seedOriginSessionForFlowTest(t, store, base, originSID, t0.Unix())
+
+		var failN1 atomic.Bool
+		failN1.Store(true)
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				if req.Cmd == "cmd-n1" && failN1.Load() {
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "n1 failed"}, nil
+				}
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "ok"}, nil
+			},
+		}
+		eng, err := flow.NewFlowEngine(store, flow.WithClock(clock), flow.WithBackend(be), flow.WithAutoRepair(false))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:              "run-retry-nonleaf",
+			OriginSessionID: &originSID,
+			Title:           "Retry Non-Leaf",
+			Nodes: []flow.NodeSpec{
+				{ID: "rnl-1", Kind: flow.NodeKindExec, Title: "N1", PromptSpec: "cmd-n1"},
+				{ID: "rnl-2", Kind: flow.NodeKindExec, Title: "N2", PromptSpec: "cmd-n2", DependsOn: []string{"rnl-1"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+			t.Fatal("expected initial ExecuteRun to fail at rnl-1")
+		}
+		wantBeforeRetry := []string{
+			"flow run-retry-nonleaf created (2 nodes)",
+			"flow run-retry-nonleaf failed",
+		}
+		if got := queryFlowMilestoneSummaries(t, store, originSID, rv.ID); !slices.Equal(got, wantBeforeRetry) {
+			t.Fatalf("milestones before retry = %v, want %v", got, wantBeforeRetry)
+		}
+
+		failN1.Store(false)
+		retried, err := eng.RetryNode(ctx, rv.ID, "rnl-1")
+		if err != nil {
+			t.Fatalf("RetryNode(rnl-1): %v", err)
+		}
+		if retried.Status != "done" || retried.ResolutionState != flow.ResolutionSuperseded {
+			t.Fatalf("retried rnl-1 = (status=%q res=%q), want (done, superseded)", retried.Status, retried.ResolutionState)
+		}
+
+		afterRetry, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun after retry: %v", err)
+		}
+		if afterRetry.Status != "queued" || afterRetry.FinishedAt != nil {
+			t.Fatalf("afterRetry = (status=%q finished=%v), want (queued, nil)", afterRetry.Status, afterRetry.FinishedAt)
+		}
+		var dbStatus string
+		var dbFinished sql.NullInt64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT status, finished_at FROM flow_runs WHERE id = ?;`, rv.ID).Scan(&dbStatus, &dbFinished); err != nil {
+			t.Fatalf("query flow_runs: %v", err)
+		}
+		if dbStatus != "queued" || dbFinished.Valid {
+			t.Fatalf("DB flow_runs = (status=%q finishedValid=%v), want (queued, false)", dbStatus, dbFinished.Valid)
+		}
+		if got := queryFlowMilestoneSummaries(t, store, originSID, rv.ID); !slices.Equal(got, wantBeforeRetry) {
+			t.Fatalf("milestones after retry = %v, want zero new failed milestones (%v)", got, wantBeforeRetry)
+		}
+
+		if err := eng.ResumeRun(ctx, rv.ID); err != nil {
+			t.Fatalf("ResumeRun: %v", err)
+		}
+		finalRV, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun final: %v", err)
+		}
+		if finalRV.Status != "completed" || finalRV.FinishedAt == nil {
+			t.Fatalf("finalRV = (status=%q finished=%v), want (completed, non-nil)", finalRV.Status, finalRV.FinishedAt)
+		}
+	})
+
+	t.Run("select_downstream_with_fail_skippable_sibling_reopens_to_queued", func(t *testing.T) {
+		clock := config.NewFakeClock(t0)
+		base, store := openIsolatedFlowTestStore(t, clock)
+		originSID := "sess-retry-sel-reopen"
+		seedOriginSessionForFlowTest(t, store, base, originSID, t0.Unix())
+
+		var failA1 atomic.Bool
+		failA1.Store(true)
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				switch req.Cmd {
+				case "cmd-a1":
+					if failA1.Load() {
+						return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "a1 fail"}, nil
+					}
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "a1 ok"}, nil
+				case "cmd-b1":
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "b1 fail"}, nil
+				default:
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "ok"}, nil
+				}
+			},
+		}
+		eng, err := flow.NewFlowEngine(store, flow.WithClock(clock), flow.WithBackend(be), flow.WithAutoRepair(false))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:              "run-retry-sel-reopen",
+			OriginSessionID: &originSID,
+			Title:           "Retry Select Reopen",
+			Nodes: []flow.NodeSpec{
+				{ID: "rs-a1", Kind: flow.NodeKindExec, Title: "A1", PromptSpec: "cmd-a1"},
+				{ID: "rs-b1", Kind: flow.NodeKindExec, Title: "B1", PromptSpec: "cmd-b1"},
+				{ID: "rs-b2", Kind: flow.NodeKindExec, Title: "B2", PromptSpec: "cmd-b2", DependsOn: []string{"rs-b1"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+			t.Fatal("expected initial ExecuteRun to fail")
+		}
+		// Add select node while both branches are failed; stays failed until rs-a1 is retried.
+		if afterAdd, _, aerr := eng.AddNodes(ctx, rv.ID, []flow.NodeSpec{
+			{ID: "rs-sel", Kind: flow.NodeKindSelect, Title: "Sel", DependsOn: []string{"rs-a1", "rs-b2"}},
+		}, nil); aerr != nil {
+			t.Fatalf("AddNodes(rs-sel): %v", aerr)
+		} else if afterAdd.Status != "failed" {
+			t.Fatalf("afterAdd status = %q, want failed (both branches blocked)", afterAdd.Status)
+		}
+
+		failA1.Store(false)
+		if _, err := eng.RetryNode(ctx, rv.ID, "rs-a1"); err != nil {
+			t.Fatalf("RetryNode(rs-a1): %v", err)
+		}
+		afterRetry, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun after retry: %v", err)
+		}
+		if afterRetry.Status != "queued" || afterRetry.FinishedAt != nil {
+			t.Fatalf("afterRetry = (status=%q finished=%v), want (queued, nil)", afterRetry.Status, afterRetry.FinishedAt)
+		}
+		wantMilestones := []string{
+			"flow run-retry-sel-reopen created (3 nodes)",
+			"flow run-retry-sel-reopen failed",
+		}
+		if got := queryFlowMilestoneSummaries(t, store, originSID, rv.ID); !slices.Equal(got, wantMilestones) {
+			t.Fatalf("milestones after retry = %v, want %v", got, wantMilestones)
+		}
+		if err := eng.ResumeRun(ctx, rv.ID); err != nil {
+			t.Fatalf("ResumeRun: %v", err)
+		}
+		doneRV, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun done: %v", err)
+		}
+		if doneRV.Status != "completed" {
+			t.Fatalf("doneRV status = %q, want completed", doneRV.Status)
+		}
+	})
+
+	t.Run("retry_leaving_zero_unblocked_queued_nodes_marks_failed", func(t *testing.T) {
+		clock := config.NewFakeClock(t0)
+		base, store := openIsolatedFlowTestStore(t, clock)
+		originSID := "sess-retry-still-blocked"
+		seedOriginSessionForFlowTest(t, store, base, originSID, t0.Unix())
+
+		var failX1 atomic.Bool
+		failX1.Store(true)
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				if req.Cmd == "cmd-x1" && failX1.Load() {
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "x1 fail"}, nil
+				}
+				if req.Cmd == "cmd-x2" {
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "x2 fail"}, nil
+				}
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "ok"}, nil
+			},
+		}
+		eng, err := flow.NewFlowEngine(store, flow.WithClock(clock), flow.WithBackend(be), flow.WithAutoRepair(false))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:              "run-retry-still-blocked",
+			OriginSessionID: &originSID,
+			Title:           "Retry Still Blocked",
+			Nodes: []flow.NodeSpec{
+				{ID: "sb-x1", Kind: flow.NodeKindExec, Title: "X1", PromptSpec: "cmd-x1"},
+				{ID: "sb-x2", Kind: flow.NodeKindExec, Title: "X2", PromptSpec: "cmd-x2"},
+				{ID: "sb-x3", Kind: flow.NodeKindExec, Title: "X3", PromptSpec: "cmd-x3", DependsOn: []string{"sb-x1", "sb-x2"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+			t.Fatal("expected initial run to fail")
+		}
+		failX1.Store(false)
+		if _, err := eng.RetryNode(ctx, rv.ID, "sb-x1"); err != nil {
+			t.Fatalf("RetryNode(sb-x1): %v", err)
+		}
+		afterRetry, err := eng.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun: %v", err)
+		}
+		if afterRetry.Status != "failed" || afterRetry.FinishedAt == nil {
+			t.Fatalf("afterRetry = (status=%q finished=%v), want (failed, non-nil)", afterRetry.Status, afterRetry.FinishedAt)
+		}
+		wantMilestones := []string{
+			"flow run-retry-still-blocked created (3 nodes)",
+			"flow run-retry-still-blocked failed",
+			"flow run-retry-still-blocked failed",
+		}
+		if got := queryFlowMilestoneSummaries(t, store, originSID, rv.ID); !slices.Equal(got, wantMilestones) {
+			t.Fatalf("milestones = %v, want %v", got, wantMilestones)
+		}
+	})
+}
+
+func TestAddNodesSelectJoiningExistingQueuedIntermediateReopensAndCompletes(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 3, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(t0)
+	_, store := openIsolatedFlowTestStore(t, clock)
+
+	be := &funcExecBackend{
+		fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+			if req.Cmd == "fail-probe" {
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "probe failed"}, nil
+			}
+			return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "probe passed"}, nil
+		},
+	}
+	eng, err := flow.NewFlowEngine(store, flow.WithClock(clock), flow.WithBackend(be), flow.WithAutoRepair(false))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	rv, err := eng.CreateRun(ctx, flow.RunSpec{
+		ID:    "run-existing-hop-select",
+		Title: "Existing Queued Hop Select",
+		Nodes: []flow.NodeSpec{
+			{ID: "eh-fail", Kind: flow.NodeKindExec, Title: "Fail Root", PromptSpec: "fail-probe"},
+			{ID: "eh-hop", Kind: flow.NodeKindExec, Title: "Existing Queued Hop", PromptSpec: "must-not-run", DependsOn: []string{"eh-fail"}},
+			{ID: "eh-pass", Kind: flow.NodeKindExec, Title: "Pass Branch", PromptSpec: "pass-probe"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+		t.Fatal("expected initial run to fail on eh-fail")
+	}
+	beforeAdd, err := eng.GetRun(ctx, rv.ID)
+	if err != nil {
+		t.Fatalf("GetRun before add: %v", err)
+	}
+	if beforeAdd.Status != "failed" || requireNodeByID(t, beforeAdd, "eh-hop").Status != "queued" {
+		t.Fatalf("beforeAdd = (status=%q eh-hop=%q), want (failed, queued)", beforeAdd.Status, requireNodeByID(t, beforeAdd, "eh-hop").Status)
+	}
+
+	afterAdd, injectedLive, err := eng.AddNodes(ctx, rv.ID, []flow.NodeSpec{
+		{ID: "eh-sel", Kind: flow.NodeKindSelect, Title: "Join Select", DependsOn: []string{"eh-hop", "eh-pass"}},
+	}, nil)
+	if err != nil {
+		t.Fatalf("AddNodes(eh-sel): %v", err)
+	}
+	if injectedLive {
+		t.Fatal("injectedLive = true on failed run, want false")
+	}
+	if afterAdd.Status != "queued" || afterAdd.FinishedAt != nil || afterAdd.TotalWaves != 3 {
+		t.Fatalf("afterAdd = (status=%q finished=%v totalWaves=%d), want (queued, nil, 3)", afterAdd.Status, afterAdd.FinishedAt, afterAdd.TotalWaves)
+	}
+
+	callsBeforeResume := be.calls.Load()
+	if err := eng.ResumeRun(ctx, rv.ID); err != nil {
+		t.Fatalf("ResumeRun: %v", err)
+	}
+	if be.calls.Load() != callsBeforeResume {
+		t.Fatalf("ResumeRun executed %d nodes on failed branch, want 0", be.calls.Load()-callsBeforeResume)
+	}
+
+	finalRV, err := eng.GetRun(ctx, rv.ID)
+	if err != nil {
+		t.Fatalf("GetRun final: %v", err)
+	}
+	if finalRV.Status != "completed" || finalRV.FinishedAt == nil {
+		t.Fatalf("finalRV = (status=%q finished=%v), want (completed, non-nil)", finalRV.Status, finalRV.FinishedAt)
+	}
+	if hop := requireNodeByID(t, finalRV, "eh-hop"); hop.Status != "skipped" || hop.ErrorSummary != "upstream probe failed" || hop.ResolutionState != flow.ResolutionSuperseded {
+		t.Fatalf("eh-hop = (status=%q err=%q res=%q), want (skipped, upstream probe failed, superseded)", hop.Status, hop.ErrorSummary, hop.ResolutionState)
+	}
+	if pf := requireNodeByID(t, finalRV, "eh-fail"); pf.Status != "failed" || pf.ResolutionState != flow.ResolutionSuperseded {
+		t.Fatalf("eh-fail = (status=%q res=%q), want (failed, superseded)", pf.Status, pf.ResolutionState)
+	}
+	selNode := requireNodeByID(t, finalRV, "eh-sel")
+	if selNode.Status != "done" {
+		t.Fatalf("eh-sel status = %q, want done", selNode.Status)
+	}
+	var verdict gate.SelectionResult
+	if err := json.Unmarshal([]byte(selNode.ReviewVerdictJSON), &verdict); err != nil {
+		t.Fatalf("unmarshal eh-sel verdict: %v", err)
+	}
+	if verdict.ChosenID != "eh-pass" || !verdict.ZeroToken {
+		t.Fatalf("eh-sel verdict = %+v, want ChosenID=eh-pass ZeroToken=true", verdict)
+	}
+}
+
+func TestRetrySkippedNodeClearsCompletedOrderWhileRunningAndOnFailure(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 4, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(t0)
+	_, store := openIsolatedFlowTestStore(t, clock)
+
+	var attempt atomic.Int32
+	startedRetryFail := make(chan struct{})
+	releaseRetryFail := make(chan struct{})
+	be := &funcExecBackend{
+		fn: func(runCtx context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+			if req.Cmd == "cmd-n1" {
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "n1 ok"}, nil
+			}
+			switch attempt.Add(1) {
+			case 1:
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: "initial fail"}, nil
+			case 2:
+				close(startedRetryFail)
+				select {
+				case <-releaseRetryFail:
+				case <-runCtx.Done():
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusCanceled}, nil
+				}
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 2, Stderr: "retry fail"}, nil
+			default:
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "retry pass"}, nil
+			}
+		},
+	}
+	eng, err := flow.NewFlowEngine(store, flow.WithClock(clock), flow.WithBackend(be), flow.WithAutoRepair(false))
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	rv, err := eng.CreateRun(ctx, flow.RunSpec{
+		ID:    "run-retry-skipped-order",
+		Title: "Retry Skipped CompletedOrder",
+		Nodes: []flow.NodeSpec{
+			{ID: "rso-1", Kind: flow.NodeKindExec, Title: "N1", PromptSpec: "cmd-n1"},
+			{ID: "rso-2", Kind: flow.NodeKindExec, Title: "N2", PromptSpec: "cmd-n2", DependsOn: []string{"rso-1"}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreateRun: %v", err)
+	}
+	if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+		t.Fatal("expected initial ExecuteRun to fail at rso-2")
+	}
+	if err := eng.SkipNode(ctx, rv.ID, "rso-2"); err != nil {
+		t.Fatalf("SkipNode(rso-2): %v", err)
+	}
+	skippedRV, err := eng.GetRun(ctx, rv.ID)
+	if err != nil {
+		t.Fatalf("GetRun after skip: %v", err)
+	}
+	n2Skipped := requireNodeByID(t, skippedRV, "rso-2")
+	if n2Skipped.Status != "skipped" || n2Skipped.CompletedOrder == nil || *n2Skipped.CompletedOrder != 2 {
+		t.Fatalf("rso-2 after skip = (status=%q completed_order=%v), want (skipped, 2)", n2Skipped.Status, n2Skipped.CompletedOrder)
+	}
+
+	retryCh := make(chan error, 1)
+	go func() {
+		_, rerr := eng.RetryNode(ctx, rv.ID, "rso-2")
+		retryCh <- rerr
+	}()
+	waitSignal(t, startedRetryFail, "rso-2 retry running", 5*time.Second)
+
+	// While running, completed_order MUST be NULL in SQLite and GetRun.
+	var runStatusDB string
+	var runOrderDB sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT status, completed_order FROM flow_nodes WHERE id = 'rso-2' AND run_id = ?;`, rv.ID,
+	).Scan(&runStatusDB, &runOrderDB); err != nil {
+		t.Fatalf("query running rso-2: %v", err)
+	}
+	if runStatusDB != "running" || runOrderDB.Valid {
+		t.Fatalf("while running rso-2 = (status=%q completed_order_valid=%v val=%d), want (running, false)", runStatusDB, runOrderDB.Valid, runOrderDB.Int64)
+	}
+
+	close(releaseRetryFail)
+	timer := time.NewTimer(10 * time.Second)
+	defer timer.Stop()
+	select {
+	case rerr := <-retryCh:
+		if rerr == nil {
+			t.Fatal("expected failed retry error for rso-2")
+		}
+	case <-timer.C:
+		t.Fatal("timed out waiting for failing RetryNode(rso-2)")
+	}
+
+	// After failure, completed_order MUST remain NULL in SQLite and GetRun.
+	var failStatusDB string
+	var failOrderDB sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT status, completed_order FROM flow_nodes WHERE id = 'rso-2' AND run_id = ?;`, rv.ID,
+	).Scan(&failStatusDB, &failOrderDB); err != nil {
+		t.Fatalf("query failed rso-2: %v", err)
+	}
+	if failStatusDB != "failed" || failOrderDB.Valid {
+		t.Fatalf("after failed retry rso-2 = (status=%q completed_order_valid=%v val=%d), want (failed, false)", failStatusDB, failOrderDB.Valid, failOrderDB.Int64)
+	}
+	failedRV, err := eng.GetRun(ctx, rv.ID)
+	if err != nil {
+		t.Fatalf("GetRun after failed retry: %v", err)
+	}
+	if n2Failed := requireNodeByID(t, failedRV, "rso-2"); n2Failed.Status != "failed" || n2Failed.CompletedOrder != nil {
+		t.Fatalf("GetRun rso-2 after fail = (status=%q completed_order=%v), want (failed, nil)", n2Failed.Status, n2Failed.CompletedOrder)
+	}
+
+	// Retrying to success reassigns a fresh Zone-0 completed_order.
+	doneNV, err := eng.RetryNode(ctx, rv.ID, "rso-2")
+	if err != nil {
+		t.Fatalf("RetryNode(rso-2) pass: %v", err)
+	}
+	if doneNV.Status != "done" || doneNV.CompletedOrder == nil || *doneNV.CompletedOrder != 2 {
+		t.Fatalf("rso-2 after passing retry = (status=%q completed_order=%v), want (done, 2)", doneNV.Status, doneNV.CompletedOrder)
+	}
+}
+
+func TestCreateRunRejectsSelectFewerThanTwoUpstreamsAndProjectlessAgentExecSharesScratch(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 11, 5, 0, 0, 0, time.UTC)
+
+	t.Run("create_run_rejects_select_with_fewer_than_two_upstreams", func(t *testing.T) {
+		clock := config.NewFakeClock(t0)
+		_, store := openIsolatedFlowTestStore(t, clock)
+		be := &funcExecBackend{}
+		agents := &funcAgentRunner{}
+		eng, err := flow.NewFlowEngine(store, flow.WithClock(clock), flow.WithBackend(be), flow.WithAgentRunner(agents))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		zeroCounts := flowTableCounts{}
+		if got := countFlowTables(t, store); got != zeroCounts {
+			t.Fatalf("initial counts = %+v, want all zero", got)
+		}
+
+		cases := []struct {
+			name string
+			spec flow.RunSpec
+		}{
+			{
+				name: "zero_upstreams",
+				spec: flow.RunSpec{
+					ID:    "run-bad-sel-0",
+					Title: "Select 0 Upstreams",
+					Nodes: []flow.NodeSpec{
+						{ID: "sel-0", Kind: flow.NodeKindSelect, Title: "Sel 0"},
+					},
+				},
+			},
+			{
+				name: "one_upstream",
+				spec: flow.RunSpec{
+					ID:    "run-bad-sel-1",
+					Title: "Select 1 Upstream",
+					Nodes: []flow.NodeSpec{
+						{ID: "up-1", Kind: flow.NodeKindExec, Title: "Up 1", PromptSpec: "echo ok"},
+						{ID: "sel-1", Kind: flow.NodeKindSelect, Title: "Sel 1", DependsOn: []string{"up-1"}},
+					},
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if _, cerr := eng.CreateRun(ctx, tc.spec); !errors.Is(cerr, flow.ErrInvalidNodeSpec) {
+					t.Fatalf("CreateRun err = %v, want errors.Is(_, ErrInvalidNodeSpec)", cerr)
+				}
+				if got := countFlowTables(t, store); got != zeroCounts {
+					t.Fatalf("SQLite row counts after rejected CreateRun = %+v, want %+v", got, zeroCounts)
+				}
+				if be.calls.Load() != 0 || agents.calls.Load() != 0 {
+					t.Fatalf("side-effect calls after rejection = (exec=%d agent=%d), want (0, 0)", be.calls.Load(), agents.calls.Load())
+				}
+			})
+		}
+	})
+
+	t.Run("projectless_agent_exec_share_same_scratch_dir", func(t *testing.T) {
+		clock := config.NewFakeClock(t0)
+		base, store := openIsolatedFlowTestStore(t, clock)
+		wtRoot := filepath.Join(base, "worktrees")
+		wantScratch := filepath.Clean(filepath.Join(wtRoot, "_scratch", "run-projless-chain-ag1"))
+
+		var mu sync.Mutex
+		var agentWT, execWT, execReadContent string
+
+		agents := &funcAgentRunner{
+			fn: func(_ context.Context, req flow.AgentNodeRequest) (flow.AgentNodeResult, error) {
+				mu.Lock()
+				agentWT = req.WorktreePath
+				mu.Unlock()
+				info, serr := os.Stat(req.WorktreePath)
+				if serr != nil || !info.IsDir() {
+					return flow.AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: fmt.Sprintf("missing scratch dir %q: %v", req.WorktreePath, serr)}, fmt.Errorf("missing scratch dir %q: %w", req.WorktreePath, serr)
+				}
+				if werr := os.WriteFile(filepath.Join(req.WorktreePath, "handoff.txt"), []byte("agent-to-exec-scratch\n"), 0o600); werr != nil {
+					return flow.AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: werr.Error()}, werr
+				}
+				return flow.AgentNodeResult{SessionID: req.SessionID, Summary: "agent scratch wrote handoff"}, nil
+			},
+		}
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				raw, rerr := os.ReadFile(filepath.Join(req.WorktreePath, "handoff.txt"))
+				if rerr != nil {
+					return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: fmt.Sprintf("read handoff.txt in %q: %v", req.WorktreePath, rerr)}, nil
+				}
+				mu.Lock()
+				execWT = req.WorktreePath
+				execReadContent = string(raw)
+				mu.Unlock()
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "exec read handoff"}, nil
+			},
+		}
+
+		eng, err := flow.NewFlowEngine(store,
+			flow.WithClock(clock),
+			flow.WithWorktreesRoot(wtRoot),
+			flow.WithAgentRunner(agents),
+			flow.WithBackend(be),
+			flow.WithAutoRepair(false),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:    "run-projless-chain",
+			Title: "Projectless Agent To Exec",
+			Nodes: []flow.NodeSpec{
+				{ID: "ag1", Kind: flow.NodeKindAgent, ProjectID: "", RepoPath: "", Title: "Scratch Agent", PromptSpec: "write file"},
+				{ID: "ex1", Kind: flow.NodeKindExec, ProjectID: "", RepoPath: "", Title: "Scratch Exec", PromptSpec: "cat handoff.txt", DependsOn: []string{"ag1"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		doneRV, err := eng.ExecuteRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if doneRV.Status != "completed" {
+			t.Fatalf("run status = %q, want completed", doneRV.Status)
+		}
+		mu.Lock()
+		gotAgentWT, gotExecWT, gotContent := agentWT, execWT, execReadContent
+		mu.Unlock()
+		if gotAgentWT != wantScratch {
+			t.Fatalf("agent WorktreePath = %q, want %q", gotAgentWT, wantScratch)
+		}
+		if gotExecWT != wantScratch {
+			t.Fatalf("exec WorktreePath = %q, want shared %q", gotExecWT, wantScratch)
+		}
+		if gotContent != "agent-to-exec-scratch\n" {
+			t.Fatalf("exec read handoff.txt = %q, want %q", gotContent, "agent-to-exec-scratch\n")
+		}
+		agView := requireNodeByID(t, doneRV, "ag1")
+		exView := requireNodeByID(t, doneRV, "ex1")
+		if agView.WorktreePath != wantScratch || exView.WorktreePath != wantScratch || agView.ProjectID != nil || exView.ProjectID != nil {
+			t.Fatalf("persisted views = (agWT=%q exWT=%q agProj=%v exProj=%v), want (%q, %q, nil, nil)", agView.WorktreePath, exView.WorktreePath, agView.ProjectID, exView.ProjectID, wantScratch, wantScratch)
+		}
+	})
+}

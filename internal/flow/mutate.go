@@ -12,6 +12,7 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -66,7 +67,8 @@ func (e *FlowEngine) recordNodeFailure(ctx context.Context, runID, nodeID, statu
 	if addStrike {
 		if _, err := e.store.Writer().ExecContext(ctx, `
 			UPDATE flow_nodes
-			SET status = ?, resolution_state = ?, consecutive_gate_failures = consecutive_gate_failures + 1,
+			SET status = ?, resolution_state = ?, completed_order = NULL,
+			    consecutive_gate_failures = consecutive_gate_failures + 1,
 			    error_summary = ?, updated_at = ?
 			WHERE id = ? AND run_id = ?;`,
 			status, ResolutionUnresolved, errMsg, nowUnix, nodeID, runID,
@@ -76,7 +78,8 @@ func (e *FlowEngine) recordNodeFailure(ctx context.Context, runID, nodeID, statu
 	} else {
 		if _, err := e.store.Writer().ExecContext(ctx, `
 			UPDATE flow_nodes
-			SET status = ?, resolution_state = ?, error_summary = ?, updated_at = ?
+			SET status = ?, resolution_state = ?, completed_order = NULL,
+			    error_summary = ?, updated_at = ?
 			WHERE id = ? AND run_id = ?;`,
 			status, ResolutionUnresolved, errMsg, nowUnix, nodeID, runID,
 		); err != nil {
@@ -95,7 +98,7 @@ func (e *FlowEngine) recordNodeFailure(ctx context.Context, runID, nodeID, statu
 			"run_id":  runID,
 			"node_id": nodeID,
 			"status":  status,
-			"error":   errMsg,
+			"error":   procutil.ScrubSecrets(errMsg),
 		})
 		if merr != nil {
 			return strikes, fmt.Errorf("flow: marshal failure outbox payload: %w", merr)
@@ -329,6 +332,9 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 		return NodeView{}, fmt.Errorf("%w: cannot retry node %s while run %s is active", ErrFlowRunAlreadyRunning, nodeID, runID)
 	}
 	spec, ok := e.nodeMeta[nodeMetaKey(runID, nodeID)]
+	if ok {
+		spec = cloneNodeSpec(spec)
+	}
 	e.activeRuns[runID] = ar
 	e.mu.Unlock()
 
@@ -371,7 +377,7 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 
 	nowUnix := e.clock.Now().Unix()
 	res, cerr := e.store.Writer().ExecContext(ctx, `
-		UPDATE flow_nodes SET status = 'running', updated_at = ?
+		UPDATE flow_nodes SET status = 'running', completed_order = NULL, updated_at = ?
 		WHERE id = ? AND run_id = ? AND status IN ('failed', 'infra_error', 'canceled', 'skipped');`,
 		nowUnix, nodeID, runID,
 	)
@@ -435,39 +441,68 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 	return updated, execErr
 }
 
+func isNodeSatisfied(status, resolutionState string) bool {
+	if status == "done" || status == "skipped" {
+		return true
+	}
+	return (status == "failed" || status == "infra_error") && resolutionState == ResolutionSuperseded
+}
+
 func (e *FlowEngine) finalizeRunAfterRetry(ctx context.Context, runID string, canceled bool) error {
 	nowUnix := e.clock.Now().Unix()
-	finalStatus := "completed"
 	if canceled {
-		finalStatus = "cancelled"
-	} else {
-		rv, err := e.GetRun(ctx, runID)
-		if err != nil {
-			return err
+		if _, err := e.store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'cancelled', finished_at = ? WHERE id = ?;`,
+			nowUnix, runID,
+		); err != nil {
+			return fmt.Errorf("flow: finalize run %s after retry: %w", runID, err)
 		}
-		for _, nv := range rv.Nodes {
-			if nv.Status == "done" || nv.Status == "skipped" {
-				continue
-			}
-			if (nv.Status == "failed" || nv.Status == "infra_error") && nv.ResolutionState == ResolutionSuperseded {
-				continue
-			}
-			finalStatus = "failed"
+		e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s cancelled", runID))
+		return nil
+	}
+
+	rv, err := e.GetRun(ctx, runID)
+	if err != nil {
+		return err
+	}
+	allSatisfied := true
+	for _, nv := range rv.Nodes {
+		if !isNodeSatisfied(nv.Status, nv.ResolutionState) {
+			allSatisfied = false
 			break
 		}
 	}
-	if _, err := e.store.Writer().ExecContext(ctx,
-		`UPDATE flow_runs SET status = ?, finished_at = ? WHERE id = ?;`,
-		finalStatus, nowUnix, runID,
-	); err != nil {
-		return fmt.Errorf("flow: finalize run %s after retry: %w", runID, err)
-	}
-	if finalStatus == "completed" {
+	if allSatisfied {
+		if _, err := e.store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = ?;`,
+			nowUnix, runID,
+		); err != nil {
+			return fmt.Errorf("flow: finalize run %s after retry: %w", runID, err)
+		}
 		if err := e.autoDismissRunNodes(ctx, runID, nowUnix); err != nil {
 			return err
 		}
+		e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s completed", runID))
+		return nil
 	}
-	e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s %s", runID, finalStatus))
+
+	if hasUnblockedQueuedNodeInRunView(rv) {
+		if _, err := e.store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'queued', finished_at = NULL WHERE id = ?;`,
+			runID,
+		); err != nil {
+			return fmt.Errorf("flow: reopen run %s after retry: %w", runID, err)
+		}
+		return nil
+	}
+
+	if _, err := e.store.Writer().ExecContext(ctx,
+		`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = ?;`,
+		nowUnix, runID,
+	); err != nil {
+		return fmt.Errorf("flow: finalize run %s after retry: %w", runID, err)
+	}
+	e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s failed", runID))
 	return nil
 }
 
@@ -501,7 +536,7 @@ func (e *FlowEngine) AckNode(ctx context.Context, runID, nodeID string) error {
 	if err := e.resolveNodeOutbox(ctx, nodeID, nowUnix); err != nil {
 		return err
 	}
-	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s superseded_done", runID, nodeID))
+	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s acked", runID, nodeID))
 	return nil
 }
 
@@ -576,6 +611,8 @@ func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 	}
 	e.mu.Lock()
 	activeAR := e.activeRuns[runID]
+	var waitDone chan struct{}
+	injectedLive := false
 	if activeAR != nil {
 		activeAR.mu.Lock()
 		if !activeAR.finalizing {
@@ -585,17 +622,125 @@ func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 				nodeID: nodeID,
 				status: "skipped",
 			})
+			injectedLive = true
 			activeAR.mu.Unlock()
 			e.mu.Unlock()
 			activeAR.signalWake()
 		} else {
+			waitDone = activeAR.done
 			activeAR.mu.Unlock()
 			e.mu.Unlock()
 		}
 	} else {
 		e.mu.Unlock()
 	}
+
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+
 	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s skipped", runID, nodeID))
+	if !injectedLive {
+		if rerr := e.reconcileRunAfterSkip(ctx, runID); rerr != nil {
+			return rerr
+		}
+	}
+	return nil
+}
+
+func (e *FlowEngine) reconcileRunAfterSkip(ctx context.Context, runID string) (retErr error) {
+	e.mu.Lock()
+	_, active := e.activeRuns[runID]
+	e.mu.Unlock()
+	if active {
+		return nil
+	}
+
+	tx, err := e.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("flow: begin reconcile skip tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+				retErr = errors.Join(retErr, fmt.Errorf("flow: rollback reconcile skip tx: %w", rerr))
+			}
+		}
+	}()
+
+	var runStatus string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM flow_runs WHERE id = ?;`, runID).Scan(&runStatus); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("flow: query run status after skip %s: %w", runID, err)
+	}
+	if runStatus == "completed" || runStatus == "cancelled" || runStatus == "running" {
+		return nil
+	}
+
+	allNodes, allEdges, err := loadRunGraphTx(ctx, tx, runID)
+	if err != nil {
+		return err
+	}
+	if len(allNodes) == 0 {
+		return nil
+	}
+
+	allSatisfied := true
+	for _, info := range allNodes {
+		if !isNodeSatisfied(info.status, info.resolutionState) {
+			allSatisfied = false
+			break
+		}
+	}
+
+	completedNow := false
+	nowUnix := e.clock.Now().Unix()
+	if allSatisfied {
+		res, uerr := tx.ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = ? AND status = ?;`,
+			nowUnix, runID, runStatus,
+		)
+		if uerr != nil {
+			return fmt.Errorf("flow: complete run %s after skip: %w", runID, uerr)
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return fmt.Errorf("flow: complete run %s rows affected: %w", runID, aerr)
+		}
+		completedNow = (n == 1)
+	} else if runStatus == "failed" {
+		parents := make(map[string][]string, len(allNodes))
+		for _, es := range allEdges {
+			parents[es.To] = append(parents[es.To], es.From)
+		}
+		if hasUnblockedQueuedNode(allNodes, parents) {
+			if _, uerr := tx.ExecContext(ctx,
+				`UPDATE flow_runs SET status = 'queued', finished_at = NULL WHERE id = ? AND status = 'failed';`,
+				runID,
+			); uerr != nil {
+				return fmt.Errorf("flow: reopen run %s after skip: %w", runID, uerr)
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("flow: commit reconcile skip tx: %w", err)
+	}
+	committed = true
+
+	if completedNow {
+		if derr := e.autoDismissRunNodes(ctx, runID, nowUnix); derr != nil {
+			return derr
+		}
+		e.persistFlowMilestoneEvent(ctx, runID, fmt.Sprintf("flow %s completed", runID))
+	}
 	return nil
 }
 
@@ -623,33 +768,36 @@ type existingNodeInfo struct {
 	resolutionState string
 }
 
-// shouldReopenFailedRun reports whether at least one newly added node in newNodeSet
-// can make progress in a previously failed run (has no blocked/failed/canceled upstream
-// ancestor in existingNodes; for NodeKindSelect, at least one branch is unblocked and
-// remaining branches are either unblocked or failure-skippable).
-func shouldReopenFailedRun(
-	existingNodes map[string]existingNodeInfo,
-	newNodeSet map[string]NodeSpec,
+func buildRunProgressAnalyzers(
+	nodes map[string]existingNodeInfo,
 	parents map[string][]string,
-) bool {
-	blockedMemo := make(map[string]bool)
-	failSkippableMemo := make(map[string]bool)
-
-	var isBlocked func(id string) bool
-	var isFailSkippable func(id string) bool
+) (isBlocked func(id string) bool, isFailSkippable func(id string) bool) {
+	blockedMemo := make(map[string]bool, len(nodes))
+	failSkippableMemo := make(map[string]bool, len(nodes))
+	blockedVisiting := make(map[string]bool)
+	failVisiting := make(map[string]bool)
 
 	isFailSkippable = func(id string) bool {
 		if v, ok := failSkippableMemo[id]; ok {
 			return v
 		}
-		if info, isExist := existingNodes[id]; isExist {
-			res := info.status == "failed" || info.status == "infra_error" ||
-				(info.status == "skipped" && isBlocked(id))
-			failSkippableMemo[id] = res
-			return res
+		if failVisiting[id] {
+			return false
 		}
-		if spec, isNew := newNodeSet[id]; isNew {
-			if spec.Kind == NodeKindSelect {
+		failVisiting[id] = true
+		defer delete(failVisiting, id)
+
+		info, ok := nodes[id]
+		if !ok {
+			failSkippableMemo[id] = false
+			return false
+		}
+		switch info.status {
+		case "failed", "infra_error":
+			failSkippableMemo[id] = true
+			return true
+		case "queued", "skipped":
+			if info.kind == NodeKindSelect {
 				failSkippableMemo[id] = false
 				return false
 			}
@@ -664,36 +812,42 @@ func shouldReopenFailedRun(
 			}
 			failSkippableMemo[id] = hasFail
 			return hasFail
+		default:
+			failSkippableMemo[id] = false
+			return false
 		}
-		failSkippableMemo[id] = false
-		return false
 	}
 
 	isBlocked = func(id string) bool {
 		if v, ok := blockedMemo[id]; ok {
 			return v
 		}
-		if info, isExist := existingNodes[id]; isExist {
-			switch info.status {
-			case "done":
-				blockedMemo[id] = false
-				return false
-			case "skipped":
-				for _, p := range parents[id] {
-					if isBlocked(p) {
-						blockedMemo[id] = true
-						return true
-					}
-				}
-				blockedMemo[id] = false
-				return false
-			default:
-				blockedMemo[id] = true
-				return true
-			}
+		if blockedVisiting[id] {
+			return true
 		}
-		if spec, isNew := newNodeSet[id]; isNew {
-			if spec.Kind == NodeKindSelect {
+		blockedVisiting[id] = true
+		defer delete(blockedVisiting, id)
+
+		info, ok := nodes[id]
+		if !ok {
+			blockedMemo[id] = true
+			return true
+		}
+		switch info.status {
+		case "done":
+			blockedMemo[id] = false
+			return false
+		case "skipped":
+			for _, p := range parents[id] {
+				if isBlocked(p) {
+					blockedMemo[id] = true
+					return true
+				}
+			}
+			blockedMemo[id] = false
+			return false
+		case "queued":
+			if info.kind == NodeKindSelect {
 				hasUnblockedBranch := false
 				for _, p := range parents[id] {
 					if !isBlocked(p) {
@@ -717,11 +871,64 @@ func shouldReopenFailedRun(
 			}
 			blockedMemo[id] = false
 			return false
+		default:
+			blockedMemo[id] = true
+			return true
 		}
-		blockedMemo[id] = true
-		return true
 	}
 
+	return isBlocked, isFailSkippable
+}
+
+func hasUnblockedQueuedNode(nodes map[string]existingNodeInfo, parents map[string][]string) bool {
+	isBlocked, _ := buildRunProgressAnalyzers(nodes, parents)
+	for id, info := range nodes {
+		if info.status == "queued" && !isBlocked(id) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasUnblockedQueuedNodeInRunView(rv RunView) bool {
+	nodes := make(map[string]existingNodeInfo, len(rv.Nodes))
+	for _, nv := range rv.Nodes {
+		nodes[nv.ID] = existingNodeInfo{
+			id:              nv.ID,
+			waveIndex:       nv.WaveIndex,
+			kind:            nv.Kind,
+			status:          nv.Status,
+			resolutionState: nv.ResolutionState,
+		}
+	}
+	parents := make(map[string][]string, len(rv.Nodes))
+	for _, es := range rv.Edges {
+		parents[es.To] = append(parents[es.To], es.From)
+	}
+	return hasUnblockedQueuedNode(nodes, parents)
+}
+
+// shouldReopenFailedRun reports whether at least one newly added node in newNodeSet
+// can make progress in a previously failed run (has no blocked/failed/canceled upstream
+// ancestor in existingNodes; for NodeKindSelect, at least one branch is unblocked and
+// remaining branches are either unblocked or failure-skippable).
+func shouldReopenFailedRun(
+	existingNodes map[string]existingNodeInfo,
+	newNodeSet map[string]NodeSpec,
+	parents map[string][]string,
+) bool {
+	combined := make(map[string]existingNodeInfo, len(existingNodes)+len(newNodeSet))
+	for id, info := range existingNodes {
+		combined[id] = info
+	}
+	for id, spec := range newNodeSet {
+		combined[id] = existingNodeInfo{
+			id:     id,
+			kind:   spec.Kind,
+			status: "queued",
+		}
+	}
+	isBlocked, _ := buildRunProgressAnalyzers(combined, parents)
 	for id := range newNodeSet {
 		if !isBlocked(id) {
 			return true
