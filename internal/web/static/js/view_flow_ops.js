@@ -40,6 +40,8 @@
   const pendingProposalOps = new Set();
   const pendingIncidentOps = new Set();
   const pendingTaskOps = new Set();
+  const pendingKnowledgeOps = new Set();
+  const pendingProfileOps = new Set();
 
   const FEATURE_SLOT_ORDER = ['chat', 'flow_agent', 'architect'];
   const SETTINGS_SECTIONS = [
@@ -1605,6 +1607,52 @@
     return Boolean(iv && Number(iv.last_severity || 0) > 0);
   }
 
+  function isActiveFormControlInHost(hostId) {
+    if (typeof document === 'undefined' || !document || !document.activeElement) return false;
+    const active = document.activeElement;
+    const tag = String(active.tagName || '').toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return false;
+    const host = el(hostId);
+    if (host && typeof host.contains === 'function' && host.contains(active)) return true;
+    if (typeof active.closest === 'function' && active.closest(`#${hostId}`)) return true;
+    return false;
+  }
+
+  function hasActiveInlineEditor(viewName) {
+    const view = String(viewName || state.view || '').trim();
+    if (view === 'tasks' || view === 'ops') {
+      return Boolean(state.editingTaskId) || isActiveFormControlInHost('tasks-host');
+    }
+    if (view === 'knowledge') {
+      return Boolean(
+        state.editingProposalId ||
+        state.addingFactOpen ||
+        state.editingOwnerProfile ||
+        state.addingRuleOpen ||
+        state.editingRuleName
+      ) || isActiveFormControlInHost('knowledge-host');
+    }
+    if (view === 'profiles') {
+      return Boolean(state.profileDirty) || isActiveFormControlInHost('profiles-host');
+    }
+    return false;
+  }
+
+  function formatKnowledgeSource(src) {
+    const k = String(src || '').trim().toLowerCase();
+    if (!k) return '';
+    if (k === 'config' || k === 'config_dir') {
+      return tr('knowledge.rule_config_managed', 'Config-managed', '設定ファイル管理');
+    }
+    if (k === 'knowledge' || k === 'knowledge_dir') {
+      return tr('knowledge.source_custom', 'Custom', 'カスタム');
+    }
+    if (k === 'vendor' || k === 'vendor_skills_dir') {
+      return tr('knowledge.source_bundled', 'Bundled', '同梱');
+    }
+    return String(src);
+  }
+
   /* ===== Scheduled Tasks & Incidents View (#view-tasks) ===== */
   function renderIncidentRowHTML(iv) {
     if (!iv || typeof iv !== 'object') return '';
@@ -1656,9 +1704,9 @@
   function buildTasksListHTML(jobs, incidents) {
     const list = Array.isArray(jobs) ? jobs : [];
     const incList = Array.isArray(incidents) ? incidents : [];
-    const trackedIncidentIds = new Set();
+    const activeIncidentIds = new Set();
     for (const iv of incList) {
-      if (iv && iv.job_id) trackedIncidentIds.add(String(iv.job_id));
+      if (isIncidentActive(iv) && iv.job_id) activeIncidentIds.add(String(iv.job_id));
     }
 
     const filter = String(state.tasksFilter || 'all');
@@ -1671,7 +1719,7 @@
       if (filter === 'disabled' && job.enabled) return false;
       if (filter === 'cron' && kind !== 'cron') return false;
       if (filter === 'webhook' && kind !== 'webhook') return false;
-      if (filter === 'incidents' && !job.incident && !trackedIncidentIds.has(String(job.id || ''))) return false;
+      if (filter === 'incidents' && !activeIncidentIds.has(String(job.id || ''))) return false;
 
       if (query) {
         const hay = [
@@ -1754,8 +1802,8 @@
           : tr('tasks.not_runnable', 'No command configured for manual runs.', '手動実行用のコマンドが設定されていません。');
         const scheduleFieldHTML = isWebhook
           ? `<div class="field-hint">${esc(tr('tasks.webhook_note', 'Triggered externally via webhook; cron schedule does not apply.', '外部の Webhook から起動されるため、cron スケジュールは設定できません。'))}</div>`
-          : `<input type="text" class="field-input mono" id="task-edit-schedule" value="${esc(job.schedule || '')}" placeholder="${esc(tr('tasks.schedule_placeholder', 'e.g. 0 * * * * or @daily', '例: 0 * * * * または @daily'))}" autocomplete="off" />
-             <div class="field-hint" id="task-schedule-preview">${esc(job.schedule ? formatCronSchedule(job.schedule) : tr('tasks.cron_hint', 'Standard 5-field cron (min hour day month weekday) or @hourly, @daily, @weekly.', '5フィールドの cron 形式（分 時 日 月 曜日）または @hourly・@daily・@weekly を指定します。'))}</div>
+          : `<input type="text" class="field-input mono" id="task-edit-schedule" value="${esc(job.schedule || '')}" placeholder="${esc(tr('tasks.schedule_placeholder', 'e.g. 0 * * * * or */15 9-17 * * 1-5', '例: 0 * * * * または */15 9-17 * * 1-5'))}" autocomplete="off" />
+             <div class="field-hint" id="task-schedule-preview">${esc(job.schedule ? formatCronSchedule(job.schedule) : tr('tasks.cron_hint', 'Standard 5-field cron (min hour day month weekday), e.g. 0 * * * *', '標準の5フィールド cron (分 時 日 月 曜日)。例: 0 * * * *'))}</div>
              ${job.baseline_schedule ? `<div class="field-hint">${esc(tr('tasks.baseline_schedule', 'Config default: {val}', '設定の既定値: {val}', { val: job.baseline_schedule }))}</div>` : ''}`;
         const resetBtnHTML = job.overridden
           ? `<button type="button" class="btn ghost sm" data-action="reset-task-config" data-task-id="${esc(id)}"${isSaving ? ' disabled' : ''}>${esc(tr('tasks.reset', 'Reset to default', '既定に戻す'))}</button>`
@@ -1956,12 +2004,14 @@
       : (lintFailed
         ? tr('knowledge.proposal.lint_failed', 'Lint failed', '検査エラー')
         : tr('knowledge.proposal.lint_pending', 'Lint pending', '検査待ち'));
+    const targetKindLabel = tr(`knowledge.target.${targetKind.toLowerCase()}`, targetKind, targetKind);
+    const criticVerdictLabel = tr(`knowledge.critic.${criticVerdict.toLowerCase()}`, criticVerdict, criticVerdict);
     const metaParts = [
       `<span title="${esc(proposalSourceTitle(sourceKind))}">${esc(proposalSourceLabel(sourceKind))}</span>`,
       `<span class="meta-mono">${esc(dim)}</span>`,
-      esc(targetKind),
+      esc(targetKindLabel),
       esc(lintLabel),
-      `${esc(tr('knowledge.proposal.critic_label', 'Critic', '批評'))}: ${esc(criticVerdict)}`
+      `${esc(tr('knowledge.proposal.critic_label', 'Critic', '検証判定'))}: ${esc(criticVerdictLabel)}`
     ];
     if (p.confidence) {
       metaParts.push(`${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}: ${esc(tr(`knowledge.proposal.confidence.${conf}`, conf, conf))}`);
@@ -2109,7 +2159,7 @@
               <label class="field-label" for="knowledge-fact-scope">${esc(tr('knowledge.fact.scope_label', 'Scope', 'スコープ'))}</label>
               <select class="field-select" id="knowledge-fact-scope">
                 <option value="global" selected>${esc(tr('knowledge.fact.scope_global', 'Global', 'グローバル'))}</option>
-                <option value="project">${esc(tr('knowledge.fact.scope_project', 'Project', 'プロジェクト'))}</option>
+                <option value="project"${projects.length === 0 ? ' disabled' : ''}>${esc(tr('knowledge.fact.scope_project', 'Project', 'プロジェクト'))}</option>
               </select>
             </div>
             <div class="field-group" id="knowledge-fact-project-wrap" hidden>
@@ -2241,7 +2291,11 @@
             const rawSha = String(rf.sha || '');
             const shortRef = rawSha.startsWith('global:') ? `global:${rawSha.slice(7, 15)}` : rawSha.slice(0, 8);
             const isGlob = !rf.project_id || rf.project_id === 'global';
-            const scopePill = `<span class="status-pill ${isGlob ? 'aqua' : 'muted'}">${esc(isGlob ? tr('knowledge.fact.scope_global', 'Global', 'グローバル') : rf.project_id)}</span>`;
+            const proj = !isGlob && rf.project_id ? projectByID(rf.project_id) : null;
+            const scopeLabel = isGlob
+              ? tr('knowledge.fact.scope_global', 'Global', 'グローバル')
+              : (proj ? `[${proj.monogram || 'PR'}] ${proj.display_name || proj.id}` : rf.project_id);
+            const scopePill = `<span class="status-pill ${isGlob ? 'aqua' : 'muted'}">${esc(scopeLabel)}</span>`;
             const metaBits = [`<span class="meta-mono">${esc(shortRef)}</span>`];
             if (rf.timestamp) metaBits.push(`<span class="meta-mono">${esc(formatTime(rf.timestamp))}</span>`);
             return `<div class="surface-row">
@@ -2269,7 +2323,8 @@
     const pct = maxTokens > 0 ? Math.min(100, Math.round((estTokens / maxTokens) * 100)) : 0;
     const budgetCls = estTokens > maxTokens ? 'err' : (pct >= 80 ? 'warn' : '');
     const ownerEditable = Boolean(owner.editable);
-    const ownerSourceHTML = owner.source ? `<span>${esc(owner.source)}</span> · ` : '';
+    const ownerSourceLabel = formatKnowledgeSource(owner.source);
+    const ownerSourceHTML = ownerSourceLabel ? `<span>${esc(ownerSourceLabel)}</span> · ` : '';
 
     let ownerBodyHTML = '';
     if (state.editingOwnerProfile) {
@@ -2323,17 +2378,20 @@
       ? rules.map((r) => {
         const name = String(r.name || '');
         const isEditing = state.editingRuleName === name;
+        const rawRuleSource = String(r.source || 'knowledge').trim();
+        const ruleSourceKey = rawRuleSource.toLowerCase();
+        const isConfigManagedRule = ruleSourceKey === 'config' || ruleSourceKey === 'config_dir';
         let pillCls = 'ok';
-        let pillText = String(r.source || 'knowledge');
+        let pillText = formatKnowledgeSource(rawRuleSource);
         if (r.overridden) {
           pillCls = 'aqua';
           pillText = tr('tasks.status.customized', 'Customized', 'カスタム');
-        } else if (r.source === 'config') {
+        } else if (isConfigManagedRule) {
           pillCls = 'muted';
           pillText = tr('knowledge.rule_config_managed', 'Config-managed', '設定ファイル管理');
         }
         const scopeText = r.unconditional || !Array.isArray(r.paths) || r.paths.length === 0
-          ? tr('knowledge.rule_unconditional', 'Unconditional', '常時適用')
+          ? tr('knowledge.rule_unconditional', 'Always active', '常に適用')
           : r.paths.join(', ');
         const linesText = tr('knowledge.budget_usage', '{used} / {limit} lines', '{used} / {limit} 行', { used: Number(r.line_count || 0), limit: 60 });
         const delLabel = r.overridden
@@ -2378,7 +2436,8 @@
           ? tr('knowledge.trigger_ok', 'Trigger OK', 'トリガー正常')
           : tr('knowledge.trigger_missing', 'Trigger missing', 'トリガー未設定');
         const metaBits = [];
-        if (sk.source) metaBits.push(esc(sk.source));
+        const skSourceLabel = formatKnowledgeSource(sk.source);
+        if (skSourceLabel) metaBits.push(esc(skSourceLabel));
         if (sk.grandfathered) metaBits.push(esc(tr('knowledge.grandfathered', 'Grandfathered', '例外許可')));
         return `<div class="surface-row">
           <div class="surface-row-top">
@@ -2504,7 +2563,7 @@
     ];
     const tabsHTML = tabs.map((tb) => {
       const active = subtab === tb.id;
-      return `<button type="button" class="subtab-btn${active ? ' active' : ''}" role="tab" aria-selected="${active ? 'true' : 'false'}" data-action="knowledge-subtab" data-subtab="${esc(tb.id)}">
+      return `<button type="button" id="knowledge-tab-${esc(tb.id)}" class="subtab-btn${active ? ' active' : ''}" role="tab" aria-selected="${active ? 'true' : 'false'}" aria-controls="knowledge-panel-${esc(tb.id)}" data-action="knowledge-subtab" data-subtab="${esc(tb.id)}">
         <span>${esc(tb.label)}</span>
         <span class="subtab-count">${tb.count}</span>
       </button>`;
@@ -2555,8 +2614,8 @@
         </div>
       </div>
 
-      <div class="subtab-bar" role="tablist">${tabsHTML}</div>
-      ${bodyHTML}`;
+      <div class="subtab-bar" role="tablist" aria-label="${esc(tr('knowledge.title', 'Knowledge', 'ナレッジ'))}">${tabsHTML}</div>
+      <div id="knowledge-panel-${esc(subtab)}" role="tabpanel" aria-labelledby="knowledge-tab-${esc(subtab)}" style="display:flex;flex-direction:column;gap:20px;min-width:0;">${bodyHTML}</div>`;
   }
 
   /* ===== Model Behavior Profiles & Engines View (#view-profiles) ===== */
@@ -2586,7 +2645,7 @@
       },
       context_policy: {
         prune_after_turns: Number(cp.prune_after_turns || 0),
-        handoff_threshold_pct: Number(cp.handoff_threshold_pct || 75),
+        handoff_threshold_pct: (cp.handoff_threshold_pct !== undefined && cp.handoff_threshold_pct !== null && Number.isFinite(Number(cp.handoff_threshold_pct))) ? Number(cp.handoff_threshold_pct) : 75,
         max_active_skills: Number(cp.max_active_skills || 0),
         subtask_prefix_sharing: Boolean(cp.subtask_prefix_sharing)
       },
@@ -3075,8 +3134,10 @@
       return;
     }
 
+    const prevShell = typeof host.querySelector === 'function' ? host.querySelector('.profiles-shell') : null;
     const prevRail = typeof host.querySelector === 'function' ? host.querySelector('.profiles-rail') : null;
     const prevPane = typeof host.querySelector === 'function' ? host.querySelector('.profiles-detail-pane') : null;
+    const prevShellScroll = prevShell ? Number(prevShell.scrollTop || 0) : 0;
     const prevRailScroll = prevRail ? Number(prevRail.scrollTop || 0) : 0;
     const prevPaneScroll = prevPane ? Number(prevPane.scrollTop || 0) : 0;
 
@@ -3084,9 +3145,11 @@
     const activeModels = profilesList.filter((p) => p && !p.is_base_template);
     const baseTemplates = profilesList.filter((p) => p && p.is_base_template);
     const subtab = state.profilesSubtab === 'engines' ? 'engines' : 'profiles';
+    const isEngines = subtab === 'engines';
 
     const selected = findSelectedProfile();
     if (selected) {
+      const requestedId = state.selectedProfileId;
       if (state.selectedProfileId !== selected.profile_id || profileDraftOwnerId !== selected.profile_id) {
         state.selectedProfileId = selected.profile_id;
         state.profileDraft = cloneProfileEffective(selected.effective);
@@ -3094,20 +3157,27 @@
         state.profileDirty = false;
         state.profileSaveState = 'idle';
         state.profileSaveError = '';
-      } else if (!state.profileDraft || !state.profileDirty) {
+        if (requestedId && requestedId !== selected.profile_id && typeof AceLab.syncViewHash === 'function' && state.view === 'profiles') {
+          AceLab.syncViewHash('profiles', { profileId: selected.profile_id });
+        }
+      } else if (!state.profileDraft || (!state.profileDirty && state.profileSaveState !== 'error')) {
         state.profileDraft = cloneProfileEffective(selected.effective);
         profileDraftOwnerId = selected.profile_id;
       }
     }
 
     const selectedId = selected ? selected.profile_id : '';
-    const subtabSwitchHTML = `<div class="seg-group" role="tablist" aria-label="${esc(tr('profiles.title', 'Model Profiles', 'モデルプロファイル'))}">
-      <button type="button" class="seg-btn${subtab !== 'engines' ? ' active' : ''}" role="tab" aria-selected="${subtab !== 'engines' ? 'true' : 'false'}" data-action="profiles-subtab" data-subtab="profiles">${esc(tr('profiles.tab.profiles', 'Behavior Profiles', '動作プロファイル'))}</button>
-      <button type="button" class="seg-btn${subtab === 'engines' ? ' active' : ''}" role="tab" aria-selected="${subtab === 'engines' ? 'true' : 'false'}" data-action="profiles-subtab" data-subtab="engines">${esc(tr('profiles.tab.engines', 'Engines & Role Audits', 'エンジンとロール監査'))}</button>
+    const activeTabId = isEngines ? 'profiles-tab-engines' : 'profiles-tab-profiles';
+    const activePanelId = isEngines ? 'profiles-panel-engines' : 'profiles-panel-profiles';
+    const topBarHTML = `<div class="profiles-top-bar">
+      <div class="subtab-bar" role="tablist" aria-label="${esc(tr('profiles.title', 'Model Profiles', 'モデルプロファイル'))}">
+        <button type="button" id="profiles-tab-profiles" class="subtab-btn${!isEngines ? ' active' : ''}" role="tab" aria-selected="${!isEngines ? 'true' : 'false'}" aria-controls="profiles-panel-profiles" data-action="profiles-subtab" data-subtab="profiles">${esc(tr('profiles.tab.profiles', 'Behavior Profiles', '動作プロファイル'))}</button>
+        <button type="button" id="profiles-tab-engines" class="subtab-btn${isEngines ? ' active' : ''}" role="tab" aria-selected="${isEngines ? 'true' : 'false'}" aria-controls="profiles-panel-engines" data-action="profiles-subtab" data-subtab="engines">${esc(tr('profiles.tab.engines', 'Engines & Role Audits', 'エンジンとロール監査'))}</button>
+      </div>
     </div>`;
 
-    let railListHTML = '';
-    if (subtab !== 'engines') {
+    let railHTML = '';
+    if (!isEngines) {
       const activeGroupHTML = `<div class="profiles-rail-group">
         <div class="profiles-rail-group-label">${esc(tr('profiles.active_models', 'Active Models', '使用中のモデル'))}</div>
         ${activeModels.length
@@ -3121,11 +3191,13 @@
             ${baseTemplates.map((p) => renderProfileRailItem(p, selectedId)).join('')}
           </details>`
         : '';
-      railListHTML = `${activeGroupHTML}${baseGroupHTML}`;
+      railHTML = `<aside class="profiles-rail" aria-label="${esc(tr('profiles.title', 'Model Profiles', 'モデルプロファイル'))}">
+        ${activeGroupHTML}${baseGroupHTML}
+      </aside>`;
     }
 
     let detailHTML = '';
-    if (subtab === 'engines') {
+    if (isEngines) {
       detailHTML = renderProfilesEnginesTab(pd);
     } else if (selected) {
       detailHTML = renderProfileEditorPane(selected, pd);
@@ -3133,18 +3205,18 @@
       detailHTML = `<div class="surface-empty">${esc(profilesList.length ? tr('profiles.select_prompt', 'Select a profile from the list to inspect or customize its behavior.', '左の一覧からプロファイルを選択して設定を確認・編集します。') : tr('profiles.empty', 'No behavior profiles configured.', '動作プロファイルが設定されていません。'))}</div>`;
     }
 
-    host.innerHTML = `<div class="profiles-shell">
-      <aside class="profiles-rail" aria-label="${esc(tr('profiles.title', 'Model Profiles', 'モデルプロファイル'))}">
-        ${subtabSwitchHTML}
-        ${railListHTML}
-      </aside>
+    host.innerHTML = `${topBarHTML}
+    <div class="profiles-shell${isEngines ? ' is-single-pane' : ''}" id="${activePanelId}" role="tabpanel" aria-labelledby="${activeTabId}">
+      ${railHTML}
       <div class="profiles-detail-pane">
         <div class="profiles-detail-inner">${detailHTML}</div>
       </div>
     </div>`;
 
+    const nextShell = typeof host.querySelector === 'function' ? host.querySelector('.profiles-shell') : null;
     const nextRail = typeof host.querySelector === 'function' ? host.querySelector('.profiles-rail') : null;
     const nextPane = typeof host.querySelector === 'function' ? host.querySelector('.profiles-detail-pane') : null;
+    if (nextShell) nextShell.scrollTop = prevShellScroll;
     if (nextRail) nextRail.scrollTop = prevRailScroll;
     if (nextPane) nextPane.scrollTop = prevPaneScroll;
   }
@@ -4105,7 +4177,7 @@
     },
     'save-task-config': (target) => {
       const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
-      if (!id || pendingTaskOps.has(id)) return;
+      if (!id || (target && target.disabled) || pendingTaskOps.has(id)) return;
       const schedEl = el('task-edit-schedule');
       const descEl = el('task-edit-desc');
       const payload = { description: descEl ? String(descEl.value || '') : '' };
@@ -4113,7 +4185,7 @@
         payload.schedule = String(schedEl.value || '').trim();
       }
       pendingTaskOps.add(id);
-      renderTasksView();
+      if (target) target.disabled = true;
       apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         json: payload
@@ -4123,8 +4195,11 @@
         return refreshTasksAndOps();
       }).catch((err) => {
         pendingTaskOps.delete(id);
-        showToast(err.message, true);
-        renderTasksView();
+        if (target) target.disabled = false;
+        showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true);
+      }).finally(() => {
+        pendingTaskOps.delete(id);
+        if (target) target.disabled = false;
       });
     },
     'reset-task-config': (target) => {
@@ -4217,13 +4292,13 @@
     },
     'save-proposal-edit': (target) => {
       const id = String((target && target.dataset && target.dataset.id) || '').trim();
-      if (!id || pendingProposalOps.has(id)) return;
+      if (!id || (target && target.disabled) || pendingProposalOps.has(id)) return;
       const titleEl = el('prop-edit-title');
       const cueEl = el('prop-edit-cue');
       const lessonEl = el('prop-edit-lesson');
       const confEl = el('prop-edit-confidence');
       pendingProposalOps.add(id);
-      renderKnowledgeView();
+      if (target) target.disabled = true;
       apiFetch(`/api/v1/proposals/${encodeURIComponent(id)}`, {
         method: 'PATCH',
         json: {
@@ -4239,8 +4314,11 @@
         return refreshKnowledgeAndOps();
       }).catch((err) => {
         pendingProposalOps.delete(id);
+        if (target) target.disabled = false;
         showToast(formatProposalActionError('Save', err), true);
-        renderKnowledgeView();
+      }).finally(() => {
+        pendingProposalOps.delete(id);
+        if (target) target.disabled = false;
       });
     },
     'approve-proposal': (target) => {
@@ -4294,7 +4372,9 @@
       state.addingFactOpen = !Boolean(state.addingFactOpen);
       renderKnowledgeView();
     },
-    'submit-add-fact': () => {
+    'submit-add-fact': (target) => {
+      const opKey = 'add-fact';
+      if (pendingKnowledgeOps.has(opKey) || (target && target.disabled)) return;
       const scopeEl = el('knowledge-fact-scope');
       const projEl = el('knowledge-fact-project');
       const entryEl = el('knowledge-fact-entry');
@@ -4304,7 +4384,12 @@
       const scope = scopeEl ? String(scopeEl.value || 'global').trim() : 'global';
       const entry = entryEl ? String(entryEl.value || '').trim() : '';
       if (!entry) {
-        showToast(tr('knowledge.fact.entry_placeholder', 'Concise, verified rule or invariant agents should remember…', 'ファクトの内容を入力してください。'), true);
+        showToast(tr('knowledge.fact.entry_required_error', 'Enter a fact statement before saving.', '保存する前にファクト内容を入力してください。'), true);
+        return;
+      }
+      const projectID = projEl ? String(projEl.value || '').trim() : '';
+      if (scope === 'project' && !projectID) {
+        showToast(tr('knowledge.fact.project_required_error', 'Select a project for project-scoped facts.', 'プロジェクト単位のファクトにはプロジェクトを選択してください。'), true);
         return;
       }
       const payload = {
@@ -4315,8 +4400,10 @@
         confidence: confEl ? String(confEl.value || 'medium').trim() : 'medium'
       };
       if (scope === 'project') {
-        payload.project_id = projEl ? String(projEl.value || '').trim() : '';
+        payload.project_id = projectID;
       }
+      pendingKnowledgeOps.add(opKey);
+      if (target) target.disabled = true;
       apiFetch('/api/v1/knowledge/facts', {
         method: 'POST',
         json: payload
@@ -4324,27 +4411,39 @@
         state.addingFactOpen = false;
         showToast(tr('knowledge.fact.added_toast', 'Fact added', 'ファクトを追加しました'));
         return refreshKnowledgeAndOps();
-      }).catch((err) => showToast(err.message, true));
+      }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
+        pendingKnowledgeOps.delete(opKey);
+        if (target) target.disabled = false;
+      });
     },
     'knowledge-fact-scope': (target) => {
       state.knowledgeFactScope = String((target && target.dataset && target.dataset.scope) || 'all').trim() || 'all';
       renderKnowledgeView();
     },
     'undo-fact': (target) => {
-      const sha = target.dataset.sha || '';
-      const projectID = target.dataset.projectId || '';
+      const sha = String((target && target.dataset && target.dataset.sha) || '').trim();
+      const projectID = String((target && target.dataset && target.dataset.projectId) || '').trim();
       if (!sha) return;
+      const opKey = `undo-fact:${projectID}:${sha}`;
+      if (pendingKnowledgeOps.has(opKey) || (target && target.disabled)) return;
+      pendingKnowledgeOps.add(opKey);
+      if (target) target.disabled = true;
       apiFetch(`/api/v1/facts/${encodeURIComponent(sha)}/undo`, {
         method: 'POST',
         json: { project_id: projectID }
       }).then(() => {
         showToast(tr('knowledge.fact.undone_toast', 'Fact reverted', 'ファクトを取り消しました'));
         return refreshKnowledgeAndOps();
-      }).catch((err) => showToast(err.message, true));
+      }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
+        pendingKnowledgeOps.delete(opKey);
+        if (target) target.disabled = false;
+      });
     },
     'delete-global-fact': (target) => {
       const id = String((target && target.dataset && target.dataset.id) || '').trim();
       if (!id) return;
+      const opKey = `delete-global-fact:${id}`;
+      if (pendingKnowledgeOps.has(opKey) || (target && target.disabled)) return;
       if (target.dataset.armed !== '1') {
         target.dataset.armed = '1';
         if (target.classList) {
@@ -4352,14 +4451,35 @@
           target.classList.add('soft-red');
         }
         target.innerHTML = `${ico('trash', 12)}<span>${esc(tr('knowledge.delete_confirm', 'Confirm delete', '削除を確定'))}</span>`;
+        if (target._aceDisarmTimer) clearTimeout(target._aceDisarmTimer);
+        target._aceDisarmTimer = setTimeout(() => {
+          target._aceDisarmTimer = null;
+          if (pendingKnowledgeOps.has(opKey) || target.isConnected === false) return;
+          if (!target.dataset || target.dataset.armed !== '1') return;
+          target.dataset.armed = '0';
+          if (target.classList) {
+            target.classList.remove('soft-red');
+            target.classList.add('ghost');
+          }
+          target.innerHTML = `${ico('trash', 12)}<span>${esc(tr('knowledge.delete', 'Delete', '削除'))}</span>`;
+        }, 3000);
         return;
       }
+      if (target._aceDisarmTimer) {
+        clearTimeout(target._aceDisarmTimer);
+        target._aceDisarmTimer = null;
+      }
+      pendingKnowledgeOps.add(opKey);
+      if (target) target.disabled = true;
       apiFetch(`/api/v1/knowledge/global-facts/${encodeURIComponent(id)}`, {
         method: 'DELETE'
       }).then(() => {
         showToast(tr('knowledge.fact.deleted_toast', 'Fact removed', 'ファクトを削除しました'));
         return refreshKnowledgeAndOps();
-      }).catch((err) => showToast(err.message, true));
+      }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
+        pendingKnowledgeOps.delete(opKey);
+        if (target) target.disabled = false;
+      });
     },
     'edit-owner-profile': () => {
       state.editingOwnerProfile = true;
@@ -4369,9 +4489,13 @@
       state.editingOwnerProfile = false;
       renderKnowledgeView();
     },
-    'save-owner-profile': () => {
+    'save-owner-profile': (target) => {
+      const opKey = 'save-owner-profile';
+      if (pendingKnowledgeOps.has(opKey) || (target && target.disabled)) return;
       const ta = el('knowledge-owner-textarea');
       const content = ta ? String(ta.value || '') : '';
+      pendingKnowledgeOps.add(opKey);
+      if (target) target.disabled = true;
       apiFetch('/api/v1/knowledge/owner-profile', {
         method: 'PUT',
         json: { content }
@@ -4379,21 +4503,28 @@
         state.editingOwnerProfile = false;
         showToast(tr('knowledge.owner_profile_saved', 'Owner profile saved', 'オーナープロファイルを保存しました'));
         return AceLab.loadKnowledge();
-      }).catch((err) => showToast(err.message, true));
+      }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
+        pendingKnowledgeOps.delete(opKey);
+        if (target) target.disabled = false;
+      });
     },
     'toggle-add-rule': () => {
       state.addingRuleOpen = !Boolean(state.addingRuleOpen);
       renderKnowledgeView();
     },
-    'submit-new-rule': () => {
+    'submit-new-rule': (target) => {
+      const opKey = 'new-rule';
+      if (pendingKnowledgeOps.has(opKey) || (target && target.disabled)) return;
       const nameEl = el('knowledge-new-rule-name');
       const bodyEl = el('knowledge-new-rule-content');
       const name = nameEl ? String(nameEl.value || '').trim() : '';
       const content = bodyEl ? String(bodyEl.value || '') : '';
       if (!name || !content.trim()) {
-        showToast(tr('knowledge.rule_name_placeholder', 'Enter rule name and content', 'ルール名と内容を入力してください'), true);
+        showToast(tr('knowledge.rule_required_error', 'Enter both a rule name and rule content.', 'ルール名とルール内容の両方を入力してください。'), true);
         return;
       }
+      pendingKnowledgeOps.add(opKey);
+      if (target) target.disabled = true;
       apiFetch(`/api/v1/knowledge/rules/${encodeURIComponent(name)}`, {
         method: 'PUT',
         json: { content }
@@ -4401,7 +4532,10 @@
         state.addingRuleOpen = false;
         showToast(tr('knowledge.rule_saved_toast', 'Rule saved', 'ルールを保存しました'));
         return AceLab.loadKnowledge();
-      }).catch((err) => showToast(err.message, true));
+      }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
+        pendingKnowledgeOps.delete(opKey);
+        if (target) target.disabled = false;
+      });
     },
     'edit-rule': (target) => {
       const name = String((target && target.dataset && target.dataset.name) || '').trim();
@@ -4417,7 +4551,11 @@
       const name = String((target && target.dataset && target.dataset.name) || '').trim();
       const bodyEl = el('knowledge-edit-rule-content');
       if (!name) return;
+      const opKey = `save-rule:${name}`;
+      if (pendingKnowledgeOps.has(opKey) || (target && target.disabled)) return;
       const content = bodyEl ? String(bodyEl.value || '') : '';
+      pendingKnowledgeOps.add(opKey);
+      if (target) target.disabled = true;
       apiFetch(`/api/v1/knowledge/rules/${encodeURIComponent(name)}`, {
         method: 'PUT',
         json: { content }
@@ -4425,11 +4563,16 @@
         state.editingRuleName = null;
         showToast(tr('knowledge.rule_saved_toast', 'Rule saved', 'ルールを保存しました'));
         return AceLab.loadKnowledge();
-      }).catch((err) => showToast(err.message, true));
+      }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
+        pendingKnowledgeOps.delete(opKey);
+        if (target) target.disabled = false;
+      });
     },
     'delete-rule': (target) => {
       const name = String((target && target.dataset && target.dataset.name) || '').trim();
       if (!name) return;
+      const opKey = `delete-rule:${name}`;
+      if (pendingKnowledgeOps.has(opKey) || (target && target.disabled)) return;
       if (target.dataset.armed !== '1') {
         target.dataset.armed = '1';
         if (target.classList) {
@@ -4437,8 +4580,29 @@
           target.classList.add('soft-red');
         }
         target.innerHTML = `${ico('trash', 12)}<span>${esc(tr('knowledge.delete_confirm', 'Confirm delete', '削除を確定'))}</span>`;
+        if (target._aceDisarmTimer) clearTimeout(target._aceDisarmTimer);
+        target._aceDisarmTimer = setTimeout(() => {
+          target._aceDisarmTimer = null;
+          if (pendingKnowledgeOps.has(opKey) || target.isConnected === false) return;
+          if (!target.dataset || target.dataset.armed !== '1') return;
+          target.dataset.armed = '0';
+          if (target.classList) {
+            target.classList.remove('soft-red');
+            target.classList.add('ghost');
+          }
+          const origLabel = target.dataset.overridden === '1'
+            ? tr('tasks.reset', 'Reset to default', '既定に戻す')
+            : tr('knowledge.delete', 'Delete', '削除');
+          target.innerHTML = `${ico('trash', 12)}<span>${esc(origLabel)}</span>`;
+        }, 3000);
         return;
       }
+      if (target._aceDisarmTimer) {
+        clearTimeout(target._aceDisarmTimer);
+        target._aceDisarmTimer = null;
+      }
+      pendingKnowledgeOps.add(opKey);
+      if (target) target.disabled = true;
       apiFetch(`/api/v1/knowledge/rules/${encodeURIComponent(name)}`, {
         method: 'DELETE'
       }).then((res) => {
@@ -4449,7 +4613,10 @@
             : tr('knowledge.rule_deleted_toast', 'Rule deleted', 'ルールを削除しました')
         );
         return AceLab.loadKnowledge();
-      }).catch((err) => showToast(err.message, true));
+      }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
+        pendingKnowledgeOps.delete(opKey);
+        if (target) target.disabled = false;
+      });
     },
     /* --- Model Profiles Actions --- */
     'profiles-subtab': (target) => {
@@ -4476,7 +4643,7 @@
       state.profileSaveState = 'idle';
       state.profileSaveError = '';
       if (typeof AceLab.syncViewHash === 'function') {
-        AceLab.syncViewHash('profiles', { profileId: pid });
+        AceLab.syncViewHash('profiles', { profileId: (sel && sel.profile_id) || pid });
       }
       renderProfilesView();
     },
@@ -4531,8 +4698,34 @@
       if (state.profileSaveState === 'saving' || (target && target.disabled)) return;
       const sel = findSelectedProfile();
       if (!sel || !state.profileDraft) return;
-      const pid = sel.profile_id;
+      const pid = state.selectedProfileId || sel.profile_id;
+      if (!pid || pendingProfileOps.has(pid)) return;
+      if (!state.selectedProfileId) state.selectedProfileId = pid;
+      const rawHandoff = state.profileDraft.context_policy
+        ? state.profileDraft.context_policy.handoff_threshold_pct
+        : undefined;
+      const handoffPct = Number(rawHandoff);
+      if (
+        rawHandoff === '' ||
+        rawHandoff === null ||
+        rawHandoff === undefined ||
+        !Number.isInteger(handoffPct) ||
+        handoffPct < 1 ||
+        handoffPct > 99
+      ) {
+        const msg = tr(
+          'profiles.field.handoff_pct.invalid',
+          'Context handoff threshold must be an integer between 1 and 99.',
+          '引き継ぎ開始しきい値は 1〜99 の整数で指定してください。'
+        );
+        state.profileSaveState = 'error';
+        state.profileSaveError = msg;
+        showToast(msg, true);
+        renderProfilesView();
+        return;
+      }
       const payload = cloneProfileEffective(state.profileDraft);
+      pendingProfileOps.add(pid);
       state.profileSaveState = 'saving';
       state.profileSaveError = '';
       const bar = el('profile-save-bar');
@@ -4541,31 +4734,47 @@
         method: 'PATCH',
         json: payload
       }).then((updated) => {
-        if (updated && updated.profile_id && state.profilesData && Array.isArray(state.profilesData.profiles)) {
-          const idx = state.profilesData.profiles.findIndex((p) => p && p.profile_id === updated.profile_id);
+        pendingProfileOps.delete(pid);
+        if (updated && state.profilesData && Array.isArray(state.profilesData.profiles)) {
+          const idx = state.profilesData.profiles.findIndex((p) => p && p.profile_id === pid);
           if (idx >= 0) state.profilesData.profiles[idx] = updated;
         }
-        state.profileDraft = cloneProfileEffective((updated && updated.effective) || payload);
-        profileDraftOwnerId = pid;
-        state.profileDirty = false;
-        state.profileSaveState = 'saved';
-        state.profileSaveError = '';
+        if (state.selectedProfileId === pid) {
+          state.profileDraft = cloneProfileEffective((updated && updated.effective) || payload);
+          profileDraftOwnerId = pid;
+          state.profileDirty = false;
+          state.profileSaveState = 'saved';
+          state.profileSaveError = '';
+        }
         showToast(tr('profiles.saved_toast', 'Profile changes saved', 'プロファイルの変更を保存しました'));
-        renderProfilesView();
-        if (typeof AceLab.loadProfiles === 'function') AceLab.loadProfiles().catch(() => {});
+        if (state.selectedProfileId === pid || !isActiveFormControlInHost('profiles-host')) {
+          renderProfilesView();
+        }
+        if (typeof AceLab.loadProfiles === 'function' && !hasActiveInlineEditor('profiles')) {
+          AceLab.loadProfiles().catch(() => {});
+        }
         if (typeof AceLab.loadOps === 'function') AceLab.loadOps().catch(() => {});
       }).catch((err) => {
-        state.profileSaveState = 'error';
-        state.profileSaveError = (err && err.message) ? String(err.message) : tr('profiles.save_failed', 'Save failed', '保存に失敗しました');
-        showToast(state.profileSaveError, true);
-        renderProfilesView();
+        pendingProfileOps.delete(pid);
+        const errMsg = (err && err.message) ? String(err.message) : tr('profiles.save_failed', 'Save failed', '保存に失敗しました');
+        if (state.selectedProfileId === pid) {
+          state.profileSaveState = 'error';
+          state.profileSaveError = errMsg;
+          renderProfilesView();
+        }
+        showToast(errMsg, true);
+      }).finally(() => {
+        pendingProfileOps.delete(pid);
       });
     },
-    'profile-reset': () => {
-      if (state.profileSaveState === 'saving') return;
+    'profile-reset': (target) => {
+      if (state.profileSaveState === 'saving' || (target && target.disabled)) return;
       const sel = findSelectedProfile();
       if (!sel) return;
-      const pid = sel.profile_id;
+      const pid = state.selectedProfileId || sel.profile_id;
+      if (!pid || pendingProfileOps.has(pid)) return;
+      if (!state.selectedProfileId) state.selectedProfileId = pid;
+      pendingProfileOps.add(pid);
       state.profileSaveState = 'saving';
       state.profileSaveError = '';
       const bar = el('profile-save-bar');
@@ -4573,24 +4782,37 @@
       apiFetch(`/api/v1/profiles/${encodeURIComponent(pid)}/override`, {
         method: 'DELETE'
       }).then((resetView) => {
-        if (resetView && resetView.profile_id && state.profilesData && Array.isArray(state.profilesData.profiles)) {
-          const idx = state.profilesData.profiles.findIndex((p) => p && p.profile_id === resetView.profile_id);
+        pendingProfileOps.delete(pid);
+        if (resetView && state.profilesData && Array.isArray(state.profilesData.profiles)) {
+          const idx = state.profilesData.profiles.findIndex((p) => p && p.profile_id === pid);
           if (idx >= 0) state.profilesData.profiles[idx] = resetView;
         }
-        state.profileDraft = cloneProfileEffective((resetView && resetView.effective) || sel.baseline);
-        profileDraftOwnerId = pid;
-        state.profileDirty = false;
-        state.profileSaveState = 'idle';
-        state.profileSaveError = '';
+        if (state.selectedProfileId === pid) {
+          state.profileDraft = cloneProfileEffective((resetView && resetView.effective) || sel.baseline);
+          profileDraftOwnerId = pid;
+          state.profileDirty = false;
+          state.profileSaveState = 'idle';
+          state.profileSaveError = '';
+        }
         showToast(tr('profiles.reset_toast', 'Profile reset to config defaults', 'プロファイルを既定値に戻しました'));
-        renderProfilesView();
-        if (typeof AceLab.loadProfiles === 'function') AceLab.loadProfiles().catch(() => {});
+        if (state.selectedProfileId === pid || !isActiveFormControlInHost('profiles-host')) {
+          renderProfilesView();
+        }
+        if (typeof AceLab.loadProfiles === 'function' && !hasActiveInlineEditor('profiles')) {
+          AceLab.loadProfiles().catch(() => {});
+        }
         if (typeof AceLab.loadOps === 'function') AceLab.loadOps().catch(() => {});
       }).catch((err) => {
-        state.profileSaveState = 'error';
-        state.profileSaveError = (err && err.message) ? String(err.message) : tr('profiles.save_failed', 'Save failed', '保存に失敗しました');
-        showToast(state.profileSaveError, true);
-        renderProfilesView();
+        pendingProfileOps.delete(pid);
+        const errMsg = (err && err.message) ? String(err.message) : tr('profiles.save_failed', 'Save failed', '保存に失敗しました');
+        if (state.selectedProfileId === pid) {
+          state.profileSaveState = 'error';
+          state.profileSaveError = errMsg;
+          renderProfilesView();
+        }
+        showToast(errMsg, true);
+      }).finally(() => {
+        pendingProfileOps.delete(pid);
       });
     }
   });
@@ -4617,7 +4839,7 @@
         const val = String(target.value || '').trim();
         preview.textContent = val
           ? formatCronSchedule(val)
-          : tr('tasks.cron_hint', 'Standard 5-field cron (min hour day month weekday) or @hourly, @daily, @weekly.', '5フィールドの cron 形式（分 時 日 月 曜日）または @hourly・@daily・@weekly を指定します。');
+          : tr('tasks.cron_hint', 'Standard 5-field cron (min hour day month weekday), e.g. 0 * * * *', '標準の5フィールド cron (分 時 日 月 曜日)。例: 0 * * * *');
       }
       return;
     }
@@ -4696,8 +4918,13 @@
       state.profileDraft.workflow_policy.middleware = cur;
     } else if (target.type === 'number') {
       const rawStr = String(target.value ?? '').trim();
-      const parsed = rawStr === '' ? 0 : parseInt(rawStr, 10);
-      state.profileDraft[sec][key] = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+      if (sec === 'context_policy' && key === 'handoff_threshold_pct') {
+        const num = rawStr === '' ? 0 : Number(rawStr);
+        state.profileDraft[sec][key] = Number.isFinite(num) ? num : 0;
+      } else {
+        const parsed = rawStr === '' ? 0 : parseInt(rawStr, 10);
+        state.profileDraft[sec][key] = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+      }
     } else {
       state.profileDraft[sec][key] = String(target.value ?? '');
     }
@@ -4735,6 +4962,8 @@
     renderTasksView,
     renderKnowledgeView,
     renderProfilesView,
+    hasActiveInlineEditor,
+    formatKnowledgeSource,
     formatCronSchedule,
     proposalSourceTone,
     proposalSourceTitle,
