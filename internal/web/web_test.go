@@ -2970,35 +2970,37 @@ async function flush(ticks = 12) {
   assert(tlWithFlowChips.includes('class="event-flow-chip is-fail"') && tlWithFlowChips.includes('data-action="open-flow" data-run-id="f-json-3"'), 'JSON flow_progress payload extracts run_id for Canvas button');
   await flush(8);
 
-  // 16. Wave 2b: Ops reversible facts renders global:01MAS... cleanly with GLOBAL badge (never global:0) & 7-day undo window copy.
+  // 16. Wave 2b/3c: Knowledge reversible facts renders global:01MAS... cleanly with Global badge (never global:0) & 7-day undo window copy.
+  AceLab.state.knowledgeSubtab = 'facts';
+  AceLab.state.knowledgeData = null;
   AceLab.state.opsData = {
     incidents: [],
     reversible_facts: [],
     knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
     engine_inspector: { engines: {}, profiles: {}, audits: {}, routing: { roles: {} } }
   };
-  AceLab.renderOpsView();
-  const opsEmptyHTML = getEl('ops-host').innerHTML;
-  assert(opsEmptyHTML.includes('7-day undo window') && !opsEmptyHTML.includes('7-day git revert window'), 'Ops empty facts state uses 7-day undo window copy');
+  AceLab.renderKnowledgeView();
+  const opsEmptyHTML = getEl('knowledge-host').innerHTML;
+  assert(opsEmptyHTML.includes('7-day undo window') && !opsEmptyHTML.includes('7-day git revert window'), 'Knowledge empty facts state uses 7-day undo window copy');
 
   AceLab.state.opsData.reversible_facts = [
     { project_id: 'global', sha: 'global:01MAS8QGX7DF1F5J9Z8J5E9M12', subject: 'Shared workspace rule', timestamp: 1700000000 },
     { project_id: '', sha: 'global:01MBS8QGX7DF1F5J9Z8J5E9M99', subject: 'Empty project global rule', timestamp: 1700000001 },
     { project_id: 'proj-a', sha: 'abcdef1234567890', subject: 'Project fact commit', timestamp: 1700000002 }
   ];
-  AceLab.renderOpsView();
-  const opsFactsHTML = getEl('ops-host').innerHTML;
+  AceLab.renderKnowledgeView();
+  const opsFactsHTML = getEl('knowledge-host').innerHTML;
   assert(opsFactsHTML.includes('global:01MAS8QG'), 'global fact displays global: + first 8 chars of ULID');
   assert(opsFactsHTML.includes('global:01MBS8QG'), 'empty project_id global fact displays global: + first 8 chars of ULID');
   assert(!opsFactsHTML.includes('global:0 '), 'global fact NEVER truncates to global:0');
   assert(!opsFactsHTML.includes('global:0·'), 'global fact NEVER truncates to global:0·');
-  assert.strictEqual((opsFactsHTML.match(/>GLOBAL</g) || []).length, 2, 'GLOBAL badge rendered for both project_id=global and empty project_id');
+  assert.strictEqual((opsFactsHTML.match(/class="status-pill aqua">Global</g) || []).length, 2, 'Global status pill rendered for both project_id=global and empty project_id');
   assert(opsFactsHTML.includes('proj-a') && opsFactsHTML.includes('abcdef12'), 'project fact displays project_id and 8-char SHA');
 
   clickAction({ action: 'undo-fact', sha: 'global:01MAS8QGX7DF1F5J9Z8J5E9M12', projectId: 'global' });
   await flush(8);
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/facts/global%3A01MAS8QGX7DF1F5J9Z8J5E9M12/undo'), 'undo-fact posts to encoded global fact ref');
-  assert(getEl('toast').innerHTML.includes('Reverted global fact'), 'undo-fact shows global fact toast');
+  assert(getEl('toast').innerHTML.includes('Fact reverted'), 'undo-fact shows Fact reverted toast');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
@@ -3988,6 +3990,19 @@ const ctx = {
         active_flows: [], events_delta: [], latest_seq: 1
       });
     }
+    if (url === '/api/v1/knowledge' && method === 'GET') {
+      return makeResp(200, {
+        proposals: currentProposals.map((p) => Object.assign({}, p)),
+        global_facts: [],
+        project_facts: [],
+        reversible_facts: [],
+        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, editable: true },
+        rules: [],
+        skills: [],
+        lint: { errors: [], warnings: [] },
+        flags: { stale_terms: [], grandfathered_skills: [] }
+      });
+    }
     if (url === '/api/v1/ops' && method === 'GET') {
       return makeResp(200, {
         incidents: [], reversible_facts: [], scheduled_jobs: [],
@@ -4051,23 +4066,25 @@ async function flush(ticks = 14) {
     target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
   }));
 
-  // 1. Empty state in [Ops] view renders Knowledge Proposals header, Reflect button, and exact 1-line empty hint.
-  clickView('ops');
+  // 1. Empty state in [Knowledge] view renders Knowledge header, Proposals subtab, Reflect button, and exact empty hint.
+  clickView('knowledge');
   await flush(12);
-  const emptyOpsHTML = getEl('ops-host').innerHTML;
-  assert(emptyOpsHTML.includes('Knowledge Proposals'), 'Ops view renders Knowledge Proposals section header');
-  assert(emptyOpsHTML.includes('data-action="ops-reflect"'), 'Ops view renders Reflect button');
-  assert(emptyOpsHTML.includes('No pending proposals. Click Reflect to analyze recent review findings and gate recoveries.'), 'Ops view renders exact empty hint');
+  const emptyOpsHTML = getEl('knowledge-host').innerHTML;
+  assert(emptyOpsHTML.includes('<div class="page-title">Knowledge</div>') && emptyOpsHTML.includes('data-action="knowledge-subtab" data-subtab="proposals"'), 'Knowledge view renders Knowledge header and Proposals subtab');
+  assert(emptyOpsHTML.includes('data-action="ops-reflect"'), 'Knowledge view renders Reflect button');
+  assert(emptyOpsHTML.includes('No proposals in this view. Run Reflect to extract lessons from recent reviews and gate recoveries.'), 'Knowledge view renders exact empty hint');
 
-  // 2. Clicking [↻ Reflect] calls POST /api/v1/ops/reflect, shows KEEP_BASE toast, and re-fetches GET /api/v1/ops.
+  // 2. Clicking [↻ Reflect] calls POST /api/v1/ops/reflect, shows KEEP_BASE toast, and re-fetches GET /api/v1/knowledge and GET /api/v1/ops.
+  const knowledgeGetsBeforeKeep = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
   const opsGetsBeforeKeep = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
   clickAction({ action: 'ops-reflect' });
   await flush(14);
   assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/reflect').length, 1, 'Reflect button calls POST /api/v1/ops/reflect');
   assert(getEl('toast').innerHTML.includes('KEEP_BASE'), 'Reflect KEEP_BASE toast displayed');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeGetsBeforeKeep + 1, 'Reflect re-fetches GET /api/v1/knowledge');
   assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBeforeKeep + 1, 'Reflect re-fetches GET /api/v1/ops');
 
-  // 3. Reflect returning new proposals populates [Ops] with review_finding (lint passed), gate_recovery (lint failed), and already-approved items.
+  // 3. Reflect returning new proposals populates [Knowledge] with review_finding (lint passed), gate_recovery (lint failed), and already-approved items.
   currentProposals = [
     {
       id: 'prop-review-1',
@@ -4113,12 +4130,12 @@ async function flush(ticks = 14) {
   assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/reflect').length, 2, 'second Reflect click calls POST /api/v1/ops/reflect');
   assert(getEl('toast').innerHTML.includes('2 proposals created'), 'Reflect toast reports created proposals count');
 
-  const opsHTML = getEl('ops-host').innerHTML;
-  assert(opsHTML.includes('ops-proposal-item') && opsHTML.includes('ops-proposal-head') && opsHTML.includes('ops-proposal-badges') && opsHTML.includes('ops-proposal-actions'), 'proposal cards use required CSS classes');
-  assert(opsHTML.includes('review_finding') && opsHTML.includes('gate_recovery'), 'source_kind badges rendered');
-  assert(opsHTML.includes('>INV<') && opsHTML.includes('>DOM<'), 'dimension badges rendered');
-  assert(opsHTML.includes('lint: passed') && opsHTML.includes('lint: failed'), 'lint_status badges rendered');
-  assert(opsHTML.includes('critic: approved') && opsHTML.includes('critic: pending'), 'critic_verdict badges rendered');
+  const opsHTML = getEl('knowledge-host').innerHTML;
+  assert(opsHTML.includes('ops-proposal-item') && opsHTML.includes('ops-proposal-actions'), 'proposal cards use required CSS classes');
+  assert(opsHTML.includes('Code review') && opsHTML.includes('Gate recovery'), 'localized source_kind labels rendered');
+  assert(opsHTML.includes('>INV<') && opsHTML.includes('>DOM<'), 'dimension labels rendered');
+  assert(opsHTML.includes('Lint passed') && opsHTML.includes('Lint failed'), 'lint_status labels rendered');
+  assert(opsHTML.includes('Critic: approved') && opsHTML.includes('Critic: pending'), 'critic_verdict labels rendered');
   assert(!opsHTML.includes('<script>alert(1)</script>') && opsHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'proposal title XSS escaped');
   assert(!opsHTML.includes('<img onerror=alert(1)>') && opsHTML.includes('&lt;img onerror=alert(1)&gt;'), 'proposal cue XSS escaped');
   assert(!opsHTML.includes('<b>strictly</b>') && opsHTML.includes('&lt;b&gt;strictly&lt;/b&gt;'), 'proposal lesson XSS escaped');
@@ -4137,8 +4154,12 @@ async function flush(ticks = 14) {
   assert(rejectFailedMatch, 'Reject button rendered for pending lint-failed proposal');
   assert(!/\bdisabled\b/.test(rejectFailedMatch[0]), 'Reject button remains enabled when lint_status is failed');
 
-  assert(!opsHTML.includes('data-action="approve-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Approve button');
-  assert(!opsHTML.includes('data-action="reject-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Reject button');
+  // Switch status filter to All to verify non-pending proposals render without Approve/Reject buttons.
+  clickAction({ action: 'filter-proposal-status', status: 'all' });
+  const allStatusHTML = getEl('knowledge-host').innerHTML;
+  assert(allStatusHTML.includes('Previously approved proposal'), 'non-pending proposal visible under All filter');
+  assert(!allStatusHTML.includes('data-action="approve-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Approve button');
+  assert(!allStatusHTML.includes('data-action="reject-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Reject button');
 
   // Clicking a disabled Approve button must perform 0 POSTs.
   const approvePostsBeforeDisabled = calls.filter(c => c.method === 'POST' && c.url.includes('/approve')).length;
@@ -4151,28 +4172,32 @@ async function flush(ticks = 14) {
   await flush(14);
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/proposals/prop-review-1/approve'), 'Approve calls POST /api/v1/proposals/prop-review-1/approve');
   assert(!getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Proposal approved'), 'Approve shows success toast');
-  assert(!getEl('ops-host').innerHTML.includes('data-action="approve-proposal" data-id="prop-review-1"'), 'Approved proposal no longer shows Approve button after reload');
+  assert(!getEl('knowledge-host').innerHTML.includes('data-action="approve-proposal" data-id="prop-review-1"'), 'Approved proposal no longer shows Approve button after reload');
 
   // 5. Clicking [✕ Reject] calls POST /api/v1/proposals/prop-lint-fail/reject and updates UI.
   clickAction({ action: 'reject-proposal', id: 'prop-lint-fail' });
   await flush(14);
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/proposals/prop-lint-fail/reject'), 'Reject calls POST /api/v1/proposals/prop-lint-fail/reject');
   assert(!getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Proposal rejected'), 'Reject shows success toast');
-  assert(!getEl('ops-host').innerHTML.includes('data-action="reject-proposal" data-id="prop-lint-fail"'), 'Rejected proposal no longer shows Reject button after reload');
+  assert(!getEl('knowledge-host').innerHTML.includes('data-action="reject-proposal" data-id="prop-lint-fail"'), 'Rejected proposal no longer shows Reject button after reload');
 
-  // 6. Clean 409 / 422 error handling with error toast + Ops resync.
+  // 6. Clean 409 / 422 error handling with error toast + Knowledge/Ops resync.
+  const knowledgeGetsBefore409 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
   const opsGetsBefore409 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
   approveOverride = { status: 409, body: { error: { code: 'conflict', message: 'already resolved' } } };
   clickAction({ action: 'approve-proposal', id: 'prop-conflict' });
   await flush(14);
   assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('409') && getEl('toast').innerHTML.includes('already resolved'), '409 conflict displays error toast');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeGetsBefore409 + 1, '409 conflict triggers GET /api/v1/knowledge resync');
   assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBefore409 + 1, '409 conflict triggers GET /api/v1/ops resync');
 
+  const knowledgeGetsBefore422 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
   const opsGetsBefore422 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
   approveOverride = { status: 422, body: { error: { code: 'lint_failed', message: 'proposal failed linter' } } };
   clickAction({ action: 'approve-proposal', id: 'prop-unprocessable' });
   await flush(14);
   assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('422') && getEl('toast').innerHTML.includes('proposal failed linter'), '422 lint error displays error toast');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeGetsBefore422 + 1, '422 error triggers GET /api/v1/knowledge resync');
   assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBefore422 + 1, '422 error triggers GET /api/v1/ops resync');
   approveOverride = null;
   process.exit(0);
@@ -4277,6 +4302,19 @@ const ctx = {
         active_flows: [], events_delta: [], latest_seq: 1
       });
     }
+    if (url === '/api/v1/knowledge' && method === 'GET') {
+      return makeResp(200, {
+        proposals: currentProposals.map((p) => Object.assign({}, p)),
+        global_facts: [],
+        project_facts: [],
+        reversible_facts: [],
+        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, editable: true },
+        rules: [],
+        skills: [],
+        lint: { errors: [], warnings: [] },
+        flags: { stale_terms: [], grandfathered_skills: [] }
+      });
+    }
     if (url === '/api/v1/ops' && method === 'GET') {
       return makeResp(200, {
         incidents: [], reversible_facts: [], scheduled_jobs: [],
@@ -4318,9 +4356,9 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   }));
 
   // 1. Empty proposals list renders zero filter-proposals chrome.
-  clickView('ops');
+  clickView('knowledge');
   await flush(12);
-  const emptyHTML = getEl('ops-host').innerHTML;
+  const emptyHTML = getEl('knowledge-host').innerHTML;
   assert(!emptyHTML.includes('data-action="filter-proposals"'), 'empty proposals must not render filter pills chrome');
 
   // 2. Populated proposals with all 6 new source_kinds + review_finding (8 total, 2x tool_failure).
@@ -4333,6 +4371,15 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
     post_apply_rollback: 'red',
     flow_repair: 'aqua'
   };
+  const expectedLabels = {
+    review_finding: 'Code review',
+    tool_failure: 'Tool failure',
+    human_unlock: 'Unlock guidance',
+    visual_failure: 'Visual check',
+    handoff_error: 'Handoff error',
+    post_apply_rollback: 'Rollback',
+    flow_repair: 'Flow repair'
+  };
   currentProposals = [
     { id: 'prop-rf-1', dimension: 'INV', source_kind: 'review_finding', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'approved', status: 'pending', title: 'Review finding item', lesson: 'Check rows.Err.' },
     { id: 'prop-tf-1', dimension: 'INV', source_kind: 'tool_failure', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Tool failure item 1', lesson: 'Avoid nonzero exit.' },
@@ -4344,65 +4391,66 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
     { id: 'prop-fr-1', dimension: 'INV', source_kind: 'flow_repair', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Flow repair item', lesson: 'Check missing import before gate.' }
   ];
 
-  await AceLab.loadOps();
+  await AceLab.loadKnowledge();
   await flush(10);
-  const allHTML = getEl('ops-host').innerHTML;
+  const allHTML = getEl('knowledge-host').innerHTML;
 
-  // Verify every source_kind badge renders exact tone class, non-empty tooltip title, and exact badge text.
+  // Verify every source_kind tone helper, tooltip title, and rendered source label with tooltip.
   for (const [kind, tone] of Object.entries(expectedTones)) {
     assert.strictEqual(AceLab.proposalSourceTone(kind), tone, 'proposalSourceTone(' + kind + ') must be ' + tone);
     const tip = AceLab.proposalSourceTitle(kind);
     assert(typeof tip === 'string' && tip.length >= 10, 'proposalSourceTitle(' + kind + ') must be descriptive');
-    const badgeRe = new RegExp('<span class="ops-badge ops-badge-' + tone + '" title="([^"]+)">' + kind + '</span>');
+    const label = expectedLabels[kind];
+    const badgeRe = new RegExp('<span title="([^"]+)">' + label + '</span>');
     const m = allHTML.match(badgeRe);
-    assert(m, 'Ops view missing source_kind badge for ' + kind + ' with tone ' + tone + ' and tooltip');
+    assert(m, 'Knowledge view missing source_kind label for ' + kind + ' (' + label + ') with tooltip');
     assert.strictEqual(m[1], tip, 'tooltip for ' + kind + ' must match proposalSourceTitle');
   }
 
   // Verify filter pills with counts rendered above proposals list.
-  assert(allHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (8)</button>'), 'All (8) filter pill active by default');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && allHTML.includes('>tool_failure (2)</button>'), 'tool_failure (2) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="human_unlock"') && allHTML.includes('>human_unlock (1)</button>'), 'human_unlock (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="visual_failure"') && allHTML.includes('>visual_failure (1)</button>'), 'visual_failure (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="handoff_error"') && allHTML.includes('>handoff_error (1)</button>'), 'handoff_error (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="post_apply_rollback"') && allHTML.includes('>post_apply_rollback (1)</button>'), 'post_apply_rollback (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="flow_repair"') && allHTML.includes('>flow_repair (1)</button>'), 'flow_repair (1) filter pill rendered');
-  assert.strictEqual((allHTML.match(/class="ops-proposal-item"/g) || []).length, 8, 'all 8 proposal items rendered initially');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (8)</button>'), 'All sources (8) filter pill active by default');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && allHTML.includes('>Tool failure (2)</button>'), 'Tool failure (2) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="human_unlock"') && allHTML.includes('>Unlock guidance (1)</button>'), 'Unlock guidance (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="visual_failure"') && allHTML.includes('>Visual check (1)</button>'), 'Visual check (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="handoff_error"') && allHTML.includes('>Handoff error (1)</button>'), 'Handoff error (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="post_apply_rollback"') && allHTML.includes('>Rollback (1)</button>'), 'Rollback (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="flow_repair"') && allHTML.includes('>Flow repair (1)</button>'), 'Flow repair (1) filter pill rendered');
+  assert.strictEqual((allHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 8, 'all 8 proposal items rendered initially');
 
   // 3. Clicking a source_kind filter pill filters items purely client-side (0 fetches).
   const fetchCountBeforeFilter = calls.length;
   clickAction({ action: 'filter-proposals', source: 'tool_failure' });
-  const tfHTML = getEl('ops-host').innerHTML;
+  const tfHTML = getEl('knowledge-host').innerHTML;
   assert.strictEqual(calls.length, fetchCountBeforeFilter, 'client-side filter must fire 0 network requests');
-  assert.strictEqual((tfHTML.match(/class="ops-proposal-item"/g) || []).length, 2, 'tool_failure filter renders only 2 items');
+  assert.strictEqual((tfHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 2, 'tool_failure filter renders only 2 items');
   assert(tfHTML.includes('data-proposal-id="prop-tf-1"') && tfHTML.includes('data-proposal-id="prop-tf-2"'), 'both tool_failure items displayed');
   assert(!tfHTML.includes('data-proposal-id="prop-hu-1"') && !tfHTML.includes('data-proposal-id="prop-vf-1"') && !tfHTML.includes('data-proposal-id="prop-fr-1"'), 'non-matching source_kind items hidden');
-  assert(tfHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="false"'), 'All pill marked inactive when filtered');
-  assert(tfHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && tfHTML.includes('aria-pressed="true">tool_failure (2)</button>'), 'tool_failure pill marked active');
+  assert(tfHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="false"'), 'All sources pill marked inactive when filtered');
+  assert(tfHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && tfHTML.includes('aria-pressed="true">Tool failure (2)</button>'), 'Tool failure pill marked active');
 
   clickAction({ action: 'filter-proposals', source: 'human_unlock' });
-  const huHTML = getEl('ops-host').innerHTML;
-  assert.strictEqual((huHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'human_unlock filter renders only 1 item');
+  const huHTML = getEl('knowledge-host').innerHTML;
+  assert.strictEqual((huHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 1, 'human_unlock filter renders only 1 item');
   assert(huHTML.includes('data-proposal-id="prop-hu-1"') && !huHTML.includes('data-proposal-id="prop-tf-1"'), 'only human_unlock item displayed');
 
   // 4. Clicking All restores all 8 proposal items.
   clickAction({ action: 'filter-proposals', source: 'all' });
-  const restoredHTML = getEl('ops-host').innerHTML;
-  assert.strictEqual((restoredHTML.match(/class="ops-proposal-item"/g) || []).length, 8, 'clicking All restores all 8 proposal items');
-  assert(restoredHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (8)</button>'), 'All pill active again');
+  const restoredHTML = getEl('knowledge-host').innerHTML;
+  assert.strictEqual((restoredHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 8, 'clicking All restores all 8 proposal items');
+  assert(restoredHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (8)</button>'), 'All sources pill active again');
 
   // 5. Stale active filter auto-resets to All on reload, and custom source_kind values are XSS-escaped.
   clickAction({ action: 'filter-proposals', source: 'flow_repair' });
-  assert.strictEqual((getEl('ops-host').innerHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'flow_repair filter active');
+  assert.strictEqual((getEl('knowledge-host').innerHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 1, 'flow_repair filter active');
   currentProposals = [
     { id: 'prop-xss-1', dimension: 'DOM', source_kind: '<img src=x onerror=alert(1)>', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Unknown source', lesson: 'Escaped source.' }
   ];
-  await AceLab.loadOps();
+  await AceLab.loadKnowledge();
   await flush(10);
-  const resetHTML = getEl('ops-host').innerHTML;
-  assert.strictEqual((resetHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'stale filter auto-resets to All so remaining proposal is visible');
-  assert(resetHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (1)</button>'), 'All (1) active after stale filter reset');
-  assert(!resetHTML.includes('<img src=x onerror=alert(1)>') && resetHTML.includes('&lt;img src=x onerror=alert(1)&gt;'), 'custom source_kind XSS escaped across badge, tooltip, and pill');
+  const resetHTML = getEl('knowledge-host').innerHTML;
+  assert.strictEqual((resetHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 1, 'stale filter auto-resets to All so remaining proposal is visible');
+  assert(resetHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (1)</button>'), 'All sources (1) active after stale filter reset');
+  assert(!resetHTML.includes('<img src=x onerror=alert(1)>') && resetHTML.includes('&lt;img src=x onerror=alert(1)&gt;'), 'custom source_kind XSS escaped across label, tooltip, and pill');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
