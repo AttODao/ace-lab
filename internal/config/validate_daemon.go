@@ -6,7 +6,9 @@ import (
 	"math"
 	"net/url"
 	"regexp"
+	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/AttODao/ace-lab/internal/glob"
 )
@@ -267,6 +269,11 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 		default:
 			return fmt.Errorf("%w: scheduled_jobs[%d].kind %q must be script, agent, or webhook", ErrInvalidConfig, i, j.Kind)
 		}
+		if j.Schedule != "" {
+			if err := ValidateCronSchedule(j.Schedule); err != nil {
+				return fmt.Errorf("scheduled_jobs[%d].schedule: %w", i, err)
+			}
+		}
 		if j.Role != "" {
 			switch j.Role {
 			case RoleArchitect, RoleImplementer, RoleReviewer, RoleFast:
@@ -432,4 +439,119 @@ func validateOriginURL(raw string) error {
 		return fmt.Errorf("origin must not contain userinfo, path, query, or fragment, got %q", raw)
 	}
 	return nil
+}
+
+type cronFieldSpec struct {
+	name string
+	min  int
+	max  int
+}
+
+var cronFieldSpecs = [5]cronFieldSpec{
+	{name: "minute", min: 0, max: 59},
+	{name: "hour", min: 0, max: 23},
+	{name: "day-of-month", min: 1, max: 31},
+	{name: "month", min: 1, max: 12},
+	{name: "day-of-week", min: 0, max: 7},
+}
+
+// ValidateCronSchedule validates a standard 5-field cron expression
+// (minute 0..59, hour 0..23, day-of-month 1..31, month 1..12, day-of-week 0..7).
+func ValidateCronSchedule(expr string) error {
+	for _, r := range expr {
+		if r == 0 || unicode.IsControl(r) {
+			return fmt.Errorf("%w: cron schedule contains NUL or control character", ErrInvalidConfig)
+		}
+		if unicode.IsSpace(r) && r != ' ' {
+			return fmt.Errorf("%w: cron schedule contains unsupported whitespace character", ErrInvalidConfig)
+		}
+	}
+	fields := strings.Fields(expr)
+	if len(fields) == 0 {
+		return fmt.Errorf("%w: cron schedule is empty", ErrInvalidConfig)
+	}
+	if len(fields) != len(cronFieldSpecs) {
+		return fmt.Errorf("%w: cron schedule must have exactly 5 fields, got %d", ErrInvalidConfig, len(fields))
+	}
+	for i, field := range fields {
+		if err := validateCronField(field, cronFieldSpecs[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateCronField(field string, spec cronFieldSpec) error {
+	items := strings.Split(field, ",")
+	for _, item := range items {
+		if item == "" {
+			return fmt.Errorf("%w: cron %s field %q contains empty comma item", ErrInvalidConfig, spec.name, field)
+		}
+		base, stepStr, hasStep := strings.Cut(item, "/")
+		if hasStep {
+			if strings.Contains(stepStr, "/") {
+				return fmt.Errorf("%w: cron %s atom %q contains multiple '/'", ErrInvalidConfig, spec.name, item)
+			}
+			step, err := parseCronUint(stepStr)
+			if err != nil {
+				return fmt.Errorf("%w: cron %s atom %q invalid step: %v", ErrInvalidConfig, spec.name, item, err)
+			}
+			if step <= 0 {
+				return fmt.Errorf("%w: cron %s atom %q step must be >= 1, got %d", ErrInvalidConfig, spec.name, item, step)
+			}
+		}
+		if base == "*" {
+			continue
+		}
+		if loStr, hiStr, isRange := strings.Cut(base, "-"); isRange {
+			if strings.Contains(hiStr, "-") {
+				return fmt.Errorf("%w: cron %s atom %q contains multiple '-'", ErrInvalidConfig, spec.name, item)
+			}
+			lo, err := parseCronUint(loStr)
+			if err != nil {
+				return fmt.Errorf("%w: cron %s atom %q invalid range start: %v", ErrInvalidConfig, spec.name, item, err)
+			}
+			hi, err := parseCronUint(hiStr)
+			if err != nil {
+				return fmt.Errorf("%w: cron %s atom %q invalid range end: %v", ErrInvalidConfig, spec.name, item, err)
+			}
+			if lo < spec.min || lo > spec.max {
+				return fmt.Errorf("%w: cron %s value %d out of range %d..%d", ErrInvalidConfig, spec.name, lo, spec.min, spec.max)
+			}
+			if hi < spec.min || hi > spec.max {
+				return fmt.Errorf("%w: cron %s value %d out of range %d..%d", ErrInvalidConfig, spec.name, hi, spec.min, spec.max)
+			}
+			if lo > hi {
+				return fmt.Errorf("%w: cron %s range %d-%d is reversed", ErrInvalidConfig, spec.name, lo, hi)
+			}
+			continue
+		}
+		if hasStep {
+			return fmt.Errorf("%w: cron %s atom %q step requires '*' or 'N-M' range", ErrInvalidConfig, spec.name, item)
+		}
+		v, err := parseCronUint(base)
+		if err != nil {
+			return fmt.Errorf("%w: cron %s atom %q: %v", ErrInvalidConfig, spec.name, item, err)
+		}
+		if v < spec.min || v > spec.max {
+			return fmt.Errorf("%w: cron %s value %d out of range %d..%d", ErrInvalidConfig, spec.name, v, spec.min, spec.max)
+		}
+	}
+	return nil
+}
+
+func parseCronUint(s string) (int, error) {
+	if s == "" {
+		return 0, errors.New("empty numeric token")
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return 0, fmt.Errorf("non-numeric token %q", s)
+		}
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return 0, fmt.Errorf("invalid integer %q: %w", s, err)
+	}
+	return v, nil
 }

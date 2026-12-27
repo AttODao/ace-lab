@@ -23,25 +23,25 @@ pre_turn_timeout_s = 180
 [optional_profiles.strata_local]
 engine = "strata-acp"
 model = "qwen3.8-flash-next-iq3_s"
-behavior_profile = "strata-local"
+behavior_profile = "qwen38-iq3s"
 
 [optional_profiles.strata_local_xxs]
 engine = "strata-acp"
 model = "qwen3.8-flash-next-iq3_xxs"
-behavior_profile = "strata-local"
+behavior_profile = "qwen38-iq3xxs"
 
 [[models]]
 model = "qwen3.8-flash-next-iq3_s"
 display_name = "Qwen 3.8 Flash Next (IQ3_S)"
 engine = "strata-acp"
-behavior_profile = "strata-local"
+behavior_profile = "qwen38-iq3s"
 efforts = []
 
 [[models]]
 model = "qwen3.8-flash-next-iq3_xxs"
 display_name = "Qwen 3.8 Flash Next (IQ3_XXS)"
 engine = "strata-acp"
-behavior_profile = "strata-local"
+behavior_profile = "qwen38-iq3xxs"
 efforts = []
 
 [[middleware]]

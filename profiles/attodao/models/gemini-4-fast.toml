@@ -1,12 +1,14 @@
-profile_id = "gemini-4-fast"
-inherits = "gemini-4"
+profile_id = "gemini-helium"
+inherits = ""
 match_patterns = ["gemini-helium*"]
 
 [prompt_overlay]
 static_prefix_addendum = """
 Focus on structured extraction and concise JSON summarization. Avoid speculative commentary.
 """
-dynamic_tail_reanchor = ""
+dynamic_tail_reanchor = """
+<reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
+"""
 
 [edit_strategy]
 mode = "acp_native"

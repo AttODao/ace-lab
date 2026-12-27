@@ -4,26 +4,26 @@ disallow_models = ["claude-opus-*"]
 engine = "agy-acp"
 model = "gemini-4-carbon"
 default_effort = "high"
-behavior_profile = "gemini-4"
+behavior_profile = "gemini-carbon"
 
 [roles.implementer]
 engine = "agy-acp"
 model = "gemini-4-neon"
 default_effort = "high"
-behavior_profile = "gemini-4"
+behavior_profile = "gemini-neon"
 
 [roles.reviewer]
 engine = "agy-acp"
 model = "gemini-4-carbon"
 default_effort = "high"
-behavior_profile = "gemini-4-reviewer"
+behavior_profile = "gemini-carbon"
 vision = true
 
 [roles.fast]
 engine = "agy-acp"
 model = "gemini-helium"
 default_effort = "low"
-behavior_profile = "gemini-4-fast"
+behavior_profile = "gemini-helium"
 
 [optional_profiles.deepseek_v4]
 engine = "opencode-acp"
@@ -33,13 +33,13 @@ behavior_profile = "deepseek-v4"
 [optional_profiles.claude_sonnet]
 engine = "opencode-acp"
 model = "anthropic/claude-sonnet-4-6"
-behavior_profile = "claude-sonnet"
+behavior_profile = "claude-sonnet-4-6"
 
 [[models]]
 model = "gemini-4-neon"
 display_name = "Gemini Neon"
 engine = "agy-acp"
-behavior_profile = "gemini-4"
+behavior_profile = "gemini-neon"
 efforts = ["low", "medium", "high", "xhigh"]
 default_effort = "high"
 vision = true
@@ -48,7 +48,7 @@ vision = true
 model = "gemini-4-carbon"
 display_name = "Gemini Carbon"
 engine = "agy-acp"
-behavior_profile = "gemini-4"
+behavior_profile = "gemini-carbon"
 efforts = ["low", "medium", "high"]
 default_effort = "high"
 vision = true
@@ -57,7 +57,7 @@ vision = true
 model = "gemini-4-hydrogen"
 display_name = "Gemini Hydrogen"
 engine = "agy-acp"
-behavior_profile = "gemini-4"
+behavior_profile = "gemini-hydrogen"
 efforts = ["low", "medium", "high", "xhigh"]
 default_effort = "high"
 vision = true
@@ -66,7 +66,7 @@ vision = true
 model = "gemini-helium"
 display_name = "Gemini Helium"
 engine = "agy-acp"
-behavior_profile = "gemini-4-fast"
+behavior_profile = "gemini-helium"
 efforts = ["low", "medium", "high", "xhigh"]
 default_effort = "low"
 vision = true
@@ -75,7 +75,7 @@ vision = true
 model = "claude-sonnet-5-5"
 display_name = "Claude Sonnet 5.5"
 engine = "agy-acp"
-behavior_profile = "claude-sonnet"
+behavior_profile = "claude-sonnet-5-5"
 efforts = ["low", "medium", "high"]
 default_effort = "high"
 vision = true
@@ -84,14 +84,14 @@ vision = true
 model = "gemini-pro-orchestrator-neon"
 display_name = "Orchestrator (Neon)"
 engine = "agy-acp"
-behavior_profile = "gemini-4"
+behavior_profile = "orch-neon"
 efforts = []
 
 [[models]]
 model = "gemini-pro-orchestrator"
 display_name = "Orchestrator (Carbon)"
 engine = "agy-acp"
-behavior_profile = "gemini-4"
+behavior_profile = "orch-carbon"
 efforts = []
 
 [[models]]
@@ -105,5 +105,5 @@ efforts = []
 model = "anthropic/claude-sonnet-4-6"
 display_name = "Claude Sonnet 4.6 (OpenCode)"
 engine = "opencode-acp"
-behavior_profile = "claude-sonnet"
+behavior_profile = "claude-sonnet-4-6"
 efforts = []

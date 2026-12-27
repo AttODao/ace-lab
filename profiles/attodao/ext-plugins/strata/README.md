@@ -1,6 +1,6 @@
 # Strata + PLaMo Drop-In Plugin (`strata`)
 
-Attaches the `strata-acp` local LLM engine (with fail-closed `pre_turn_command` and `health_command` checks), `strata_local` / `strata_local_xxs` optional profiles, the `strata-local` behavior profile, and the `plamo-bridge` translation middleware.
+Attaches the `strata-acp` local LLM engine (with fail-closed `pre_turn_command` and `health_command` checks), `strata_local` / `strata_local_xxs` optional profiles, the `qwen38-iq3s` and `qwen38-iq3xxs` behavior profiles, and the `plamo-bridge` translation middleware.
 
 ## Usage
 

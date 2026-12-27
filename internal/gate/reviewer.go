@@ -325,7 +325,7 @@ func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp Rev
 	}()
 
 	prompt := fmt.Sprintf(
-		"%s\nStage: %d Round: %d ChangedFiles: %s ChangedLines: %d\nReply JSON {\"verdict\":\"pass\"|\"fail\",\"findings\":[...]}.",
+		"%s\nEliminate implementer bias. Cite exact file paths and line numbers for every finding.\nStage: %d Round: %d ChangedFiles: %s ChangedLines: %d\nReply JSON {\"verdict\":\"pass\"|\"fail\",\"findings\":[...]}.",
 		prependEvidenceBoundary(req.Prompt), req.Stage, req.Round, strings.Join(req.ChangedFiles, ","), req.ChangedLines,
 	)
 	reanchorVars := map[string]string{
@@ -343,7 +343,7 @@ func (a *ACPReviewer) Review(ctx context.Context, req ReviewerRequest) (resp Rev
 	if err != nil {
 		return ReviewerResponse{}, err
 	}
-	text := strings.TrimSpace(turnRes.AssistantText)
+	text := stripOptionalJSONFence(turnRes.AssistantText)
 	var parsed ReviewerResponse
 	if jerr := json.Unmarshal([]byte(text), &parsed); jerr != nil {
 		return ReviewerResponse{Verdict: "fail", Findings: []string{text}}, nil
@@ -413,8 +413,9 @@ func (a *ACPVLMInspector) Inspect(ctx context.Context, req visual.VLMRequest) (r
 	if err != nil {
 		return visual.VLMResponse{}, err
 	}
+	text := stripOptionalJSONFence(turnRes.AssistantText)
 	var parsed visual.VLMResponse
-	if jerr := json.Unmarshal([]byte(strings.TrimSpace(turnRes.AssistantText)), &parsed); jerr != nil {
+	if jerr := json.Unmarshal([]byte(text), &parsed); jerr != nil {
 		return visual.VLMResponse{Verdict: visual.VerdictFail, Findings: []string{turnRes.AssistantText}}, nil
 	}
 	if parsed.Verdict != visual.VerdictPass && parsed.Verdict != visual.VerdictFail {

@@ -1860,3 +1860,403 @@ func TestResolveFeatureBindingFallbacks(t *testing.T) {
 		}
 	})
 }
+
+func TestLoadRawProfiles(t *testing.T) {
+	dir := isolateXDGEnv(t)
+
+	t.Run("valid multi-profile [[profiles]] file", func(t *testing.T) {
+		p := writeTempFile(t, dir, "multi.toml", `
+[[profiles]]
+profile_id = "multi-base"
+match_patterns = ["*base*"]
+
+[profiles.prompt_overlay]
+static_prefix_addendum = "Base rules."
+dynamic_tail_reanchor = "Path: {worktree_path}"
+
+[profiles.edit_strategy]
+mode = "fuzzy_4stage"
+max_single_edit_lines = 120
+block_shell_file_mutation = true
+
+[profiles.tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+
+[profiles.context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 75
+max_active_skills = 3
+
+[profiles.engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+
+[profiles.workflow_policy]
+require_plan_above_files = 3
+max_same_error_before_replan = 2
+review_strictness = "standard"
+middleware = ["bridge-mw"]
+
+[[profiles]]
+profile_id = "multi-child"
+inherits = "multi-base"
+
+[profiles.edit_strategy]
+mode = "read_only"
+max_single_edit_lines = 50
+`)
+		got, err := LoadRawProfiles(p)
+		if err != nil {
+			t.Fatalf("LoadRawProfiles multi: %v", err)
+		}
+		if len(got) != 2 {
+			t.Fatalf("len(got) = %d, want 2", len(got))
+		}
+		if got[0].ProfileID == nil || *got[0].ProfileID != "multi-base" || got[0].SourcePath != p {
+			t.Fatalf("got[0] = %+v, want profile_id=multi-base source=%q", got[0], p)
+		}
+		if got[1].ProfileID == nil || *got[1].ProfileID != "multi-child" || got[1].Inherits == nil || *got[1].Inherits != "multi-base" || got[1].SourcePath != p {
+			t.Fatalf("got[1] = %+v, want profile_id=multi-child inherits=multi-base source=%q", got[1], p)
+		}
+
+		d, e, r := minimalValidBundle(t)
+		for _, role := range AllRequiredRoles {
+			r.Roles[role] = RoleBinding{Engine: "eng", Model: "m1", BehaviorProfile: "multi-base"}
+		}
+		resolved, err := ResolveAndValidateAll(&d, &e, &r, got)
+		if err != nil {
+			t.Fatalf("ResolveAndValidateAll multi-profile file: %v", err)
+		}
+		child := resolved["multi-child"]
+		if child.EditStrategy.Mode != "read_only" || child.EditStrategy.MaxSingleEditLines != 0 {
+			t.Fatalf("multi-child edit_strategy = %+v, want read_only with MaxSingleEditLines=0", child.EditStrategy)
+		}
+		if !slices.Equal(child.WorkflowPolicy.Middleware, []string{"bridge-mw"}) {
+			t.Fatalf("multi-child inherited middleware = %v, want [bridge-mw]", child.WorkflowPolicy.Middleware)
+		}
+	})
+
+	t.Run("mixed top-level and [[profiles]] rejected", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			wantKey string
+		}{
+			{
+				name:    "top-level profile_id with [[profiles]]",
+				content: "profile_id = \"top\"\n\n[[profiles]]\nprofile_id = \"nested\"\n",
+				wantKey: "profile_id",
+			},
+			{
+				name:    "top-level section with [[profiles]]",
+				content: "[edit_strategy]\nmode = \"fuzzy_4stage\"\n\n[[profiles]]\nprofile_id = \"nested\"\n",
+				wantKey: "edit_strategy",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+				_, err := LoadRawProfiles(p)
+				if !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("err = %v, want ErrInvalidConfig", err)
+				}
+				if !strings.Contains(err.Error(), "cannot mix") || !strings.Contains(err.Error(), tc.wantKey) {
+					t.Fatalf("err = %q, want cannot mix and %q", err.Error(), tc.wantKey)
+				}
+			})
+		}
+	})
+
+	t.Run("empty [[profiles]] rejected", func(t *testing.T) {
+		p := writeTempFile(t, dir, "empty_profiles.toml", "profiles = []\n")
+		_, err := LoadRawProfiles(p)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("err = %v, want ErrInvalidConfig", err)
+		}
+		if !strings.Contains(err.Error(), "non-empty") {
+			t.Fatalf("err = %q, want non-empty message", err.Error())
+		}
+	})
+
+	t.Run("missing or blank profile_id in [[profiles]] rejected", func(t *testing.T) {
+		for _, tc := range []struct {
+			name    string
+			content string
+		}{
+			{"missing", "[[profiles]]\ninherits = \"base\"\n"},
+			{"blank", "[[profiles]]\nprofile_id = \"   \"\n"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, "missing_id_"+tc.name+".toml", tc.content)
+				_, err := LoadRawProfiles(p)
+				if !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("err = %v, want ErrInvalidConfig", err)
+				}
+				if !strings.Contains(err.Error(), "profile_id") {
+					t.Fatalf("err = %q, want profile_id mention", err.Error())
+				}
+			})
+		}
+	})
+
+	t.Run("unknown key in [[profiles]] rejected", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			wantKey string
+		}{
+			{
+				name:    "unknown item key",
+				content: "[[profiles]]\nprofile_id = \"p1\"\nunknown_flag = true\n",
+				wantKey: "profiles.unknown_flag",
+			},
+			{
+				name:    "unknown nested key",
+				content: "[[profiles]]\nprofile_id = \"p1\"\n[profiles.edit_strategy]\nmax_edit_typo = 10\n",
+				wantKey: "profiles.edit_strategy.max_edit_typo",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+				_, err := LoadRawProfiles(p)
+				if !errors.Is(err, ErrUnknownTOMLKeys) {
+					t.Fatalf("err = %v, want ErrUnknownTOMLKeys", err)
+				}
+				if !strings.Contains(err.Error(), tc.wantKey) {
+					t.Fatalf("err = %q, missing offending key %q", err.Error(), tc.wantKey)
+				}
+			})
+		}
+	})
+}
+
+func validResolvedProfile(id string) ModelBehaviorProfile {
+	return ModelBehaviorProfile{
+		ProfileID:     id,
+		MatchPatterns: []string{"*default*"},
+		PromptOverlay: PromptOverlayConfig{
+			StaticPrefixAddendum: "Follow strict verification.",
+			DynamicTailReanchor:  "Worktree {worktree_path} targets {target_paths} gates {gate_names} strikes {remaining_strikes} proj {project_monograms}",
+		},
+		EditStrategy: EditStrategyConfig{
+			Mode:                   "fuzzy_4stage",
+			MaxSingleEditLines:     200,
+			BlockShellFileMutation: true,
+		},
+		ToolPreset: ToolPresetConfig{
+			Preset:             "standard",
+			ToolOutputMaxLines: 200,
+		},
+		ContextPolicy: ContextPolicyConfig{
+			PruneAfterTurns:     6,
+			HandoffThresholdPct: 75,
+			MaxActiveSkills:     3,
+		},
+		EnginePassthrough: EnginePassthroughConfig{
+			ReasoningTraceMode: "preserve_all",
+			CacheHintMode:      "implicit_prefix",
+		},
+		WorkflowPolicy: WorkflowPolicyConfig{
+			RequirePlanAboveFiles:    3,
+			MaxSameErrorBeforeReplan: 2,
+			ReviewStrictness:         "standard",
+			Middleware:               []string{"bridge-mw"},
+		},
+	}
+}
+
+func TestValidateProfile(t *testing.T) {
+	mwIDs := map[string]bool{"bridge-mw": true}
+
+	t.Run("valid profile passes without clamping", func(t *testing.T) {
+		p := validResolvedProfile("valid-p")
+		if err := ValidateProfile(&p, mwIDs); err != nil {
+			t.Fatalf("ValidateProfile valid: %v", err)
+		}
+		if p.EditStrategy.MaxSingleEditLines != 200 {
+			t.Fatalf("MaxSingleEditLines = %d, want 200", p.EditStrategy.MaxSingleEditLines)
+		}
+	})
+
+	t.Run("read_only clamps MaxSingleEditLines to zero", func(t *testing.T) {
+		p := validResolvedProfile("ro-p")
+		p.EditStrategy.Mode = "read_only"
+		p.EditStrategy.MaxSingleEditLines = 250
+		if err := ValidateProfile(&p, mwIDs); err != nil {
+			t.Fatalf("ValidateProfile read_only: %v", err)
+		}
+		if p.EditStrategy.MaxSingleEditLines != 0 {
+			t.Fatalf("read_only MaxSingleEditLines = %d, want 0", p.EditStrategy.MaxSingleEditLines)
+		}
+	})
+
+	t.Run("nil and blank profile_id rejected", func(t *testing.T) {
+		if err := ValidateProfile(nil, mwIDs); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("nil profile err = %v, want ErrInvalidConfig", err)
+		}
+		p := validResolvedProfile("   ")
+		if err := ValidateProfile(&p, mwIDs); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("blank profile_id err = %v, want ErrInvalidConfig", err)
+		}
+	})
+
+	t.Run("invalid placeholders rejected", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(*ModelBehaviorProfile)
+		}{
+			{"unknown static placeholder", func(p *ModelBehaviorProfile) { p.PromptOverlay.StaticPrefixAddendum = "bad {secret}" }},
+			{"double brace static", func(p *ModelBehaviorProfile) { p.PromptOverlay.StaticPrefixAddendum = "{{worktree_path}}" }},
+			{"unclosed dynamic placeholder", func(p *ModelBehaviorProfile) { p.PromptOverlay.DynamicTailReanchor = "{worktree_path" }},
+			{"stray closing brace dynamic", func(p *ModelBehaviorProfile) { p.PromptOverlay.DynamicTailReanchor = "bad}" }},
+			{"double closing brace dynamic", func(p *ModelBehaviorProfile) { p.PromptOverlay.DynamicTailReanchor = "bad}}" }},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := validResolvedProfile("ph-p")
+				tc.mutate(&p)
+				if err := ValidateProfile(&p, mwIDs); !errors.Is(err, ErrInvalidPromptPlaceholder) {
+					t.Fatalf("err = %v, want ErrInvalidPromptPlaceholder", err)
+				}
+			})
+		}
+	})
+
+	t.Run("invalid enum, range, glob, and unknown middleware rejected", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			mw         map[string]bool
+			mutate     func(*ModelBehaviorProfile)
+			wantSubstr string
+		}{
+			{"invalid match_patterns glob", mwIDs, func(p *ModelBehaviorProfile) { p.MatchPatterns = []string{"[unclosed"} }, "match_patterns"},
+			{"invalid edit_strategy.mode", mwIDs, func(p *ModelBehaviorProfile) { p.EditStrategy.Mode = "sed" }, "edit_strategy.mode"},
+			{"negative max_single_edit_lines", mwIDs, func(p *ModelBehaviorProfile) { p.EditStrategy.MaxSingleEditLines = -1 }, "max_single_edit_lines"},
+			{"invalid tool_preset.preset", mwIDs, func(p *ModelBehaviorProfile) { p.ToolPreset.Preset = "full" }, "tool_preset.preset"},
+			{"negative tool_output_max_lines", mwIDs, func(p *ModelBehaviorProfile) { p.ToolPreset.ToolOutputMaxLines = -1 }, "tool_output_max_lines"},
+			{"negative prune_after_turns", mwIDs, func(p *ModelBehaviorProfile) { p.ContextPolicy.PruneAfterTurns = -1 }, "prune_after_turns"},
+			{"handoff_threshold_pct zero", mwIDs, func(p *ModelBehaviorProfile) { p.ContextPolicy.HandoffThresholdPct = 0 }, "handoff_threshold_pct"},
+			{"handoff_threshold_pct 100", mwIDs, func(p *ModelBehaviorProfile) { p.ContextPolicy.HandoffThresholdPct = 100 }, "handoff_threshold_pct"},
+			{"negative max_active_skills", mwIDs, func(p *ModelBehaviorProfile) { p.ContextPolicy.MaxActiveSkills = -1 }, "max_active_skills"},
+			{"invalid reasoning_trace_mode", mwIDs, func(p *ModelBehaviorProfile) { p.EnginePassthrough.ReasoningTraceMode = "drop" }, "reasoning_trace_mode"},
+			{"invalid cache_hint_mode", mwIDs, func(p *ModelBehaviorProfile) { p.EnginePassthrough.CacheHintMode = "disabled" }, "cache_hint_mode"},
+			{"negative require_plan_above_files", mwIDs, func(p *ModelBehaviorProfile) { p.WorkflowPolicy.RequirePlanAboveFiles = -1 }, "require_plan_above_files"},
+			{"negative max_same_error_before_replan", mwIDs, func(p *ModelBehaviorProfile) { p.WorkflowPolicy.MaxSameErrorBeforeReplan = -1 }, "max_same_error_before_replan"},
+			{"invalid review_strictness", mwIDs, func(p *ModelBehaviorProfile) { p.WorkflowPolicy.ReviewStrictness = "none" }, "review_strictness"},
+			{"unknown middleware", mwIDs, func(p *ModelBehaviorProfile) { p.WorkflowPolicy.Middleware = []string{"ghost-mw"} }, "ghost-mw"},
+			{"unknown middleware with nil map", nil, func(p *ModelBehaviorProfile) { p.WorkflowPolicy.Middleware = []string{"bridge-mw"} }, "bridge-mw"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := validResolvedProfile("bad-p")
+				tc.mutate(&p)
+				err := ValidateProfile(&p, tc.mw)
+				if !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("err = %v, want ErrInvalidConfig", err)
+				}
+				if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+}
+
+func TestValidateCronSchedule(t *testing.T) {
+	t.Run("valid expressions", func(t *testing.T) {
+		valid := []string{
+			"40 4 * * *",
+			"*/15 * * * *",
+			"0 8,20 * * *",
+			"0 9-17/2 1-15 1,6 0-7",
+			"* * * * *",
+			"0 0 1 1 0",
+			"59 23 31 12 7",
+			"5-5 0-0 1-1 12-12 7-7",
+			"0,15,30,45 */4 1-10,20-31/2 1,3-5,12 */2",
+			"00 04 01 06 00",
+			"  40   4   *   *   *  ",
+		}
+		for _, expr := range valid {
+			if err := ValidateCronSchedule(expr); err != nil {
+				t.Fatalf("ValidateCronSchedule(%q) unexpected err: %v", expr, err)
+			}
+		}
+	})
+
+	t.Run("invalid expressions", func(t *testing.T) {
+		invalid := []struct {
+			name string
+			expr string
+		}{
+			{"empty", ""},
+			{"whitespace only", "   "},
+			{"4 fields", "0 4 * *"},
+			{"6 fields", "0 4 * * * *"},
+			{"minute out of range", "60 * * * *"},
+			{"hour out of range", "* 24 * * *"},
+			{"dom zero out of range", "* * 0 * *"},
+			{"dom 32 out of range", "* * 32 * *"},
+			{"month zero out of range", "* * * 0 *"},
+			{"month 13 out of range", "* * * 13 *"},
+			{"dow 8 out of range", "* * * * 8"},
+			{"zero step on star", "*/0 * * * *"},
+			{"negative step on star", "*/-1 * * * *"},
+			{"zero step on range", "1-5/0 * * * *"},
+			{"negative step on range", "1-5/-2 * * * *"},
+			{"empty step", "*/ * * * *"},
+			{"step on scalar", "5/15 * * * *"},
+			{"double slash", "*/2/3 * * * *"},
+			{"reversed range", "5-2 * * * *"},
+			{"range end out of bounds", "0-60/5 * * * *"},
+			{"hour range end out of bounds", "0 10-24 * * *"},
+			{"dom range start zero", "0 0 0-5 * *"},
+			{"triple hyphen", "1-2-3 * * * *"},
+			{"missing range end", "5- * * * *"},
+			{"negative number", "-5 * * * *"},
+			{"plus sign number", "+5 * * * *"},
+			{"macro @daily", "@daily"},
+			{"alpha month", "0 4 * JAN *"},
+			{"alpha dow", "0 4 * * MON"},
+			{"empty comma middle", "1,,2 * * * *"},
+			{"leading comma", ",1 * * * *"},
+			{"trailing comma", "1, * * * *"},
+			{"NUL character", "0 4 * * *\x00"},
+			{"newline control char", "0 4 * * *\n"},
+			{"carriage return control char", "0 4 * * *\r"},
+			{"tab control char", "0\t4 * * *"},
+			{"escape control char", "0 4 * * *\x1b"},
+			{"DEL control char", "0 4 * * *\x7f"},
+			{"unicode NBSP", "0\u00a04 * * *"},
+			{"integer overflow", "0 4 * * 999999999999999999999999"},
+		}
+		for _, tc := range invalid {
+			t.Run(tc.name, func(t *testing.T) {
+				err := ValidateCronSchedule(tc.expr)
+				if !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("ValidateCronSchedule(%q) err = %v, want ErrInvalidConfig", tc.expr, err)
+				}
+			})
+		}
+	})
+
+	t.Run("ValidateDaemonConfig enforces scheduled_jobs schedule", func(t *testing.T) {
+		dc, _, _ := minimalValidBundle(t)
+		dc.ScheduledJobs = []ScheduledJobConfig{
+			{ID: "job-valid", Kind: "script", Schedule: "40 4 * * *", Command: []string{"true"}},
+			{ID: "job-webhook", Kind: "webhook", Schedule: ""},
+		}
+		if err := ValidateDaemonConfig(&dc); err != nil {
+			t.Fatalf("ValidateDaemonConfig valid scheduled_jobs: %v", err)
+		}
+
+		dc.ScheduledJobs = []ScheduledJobConfig{
+			{ID: "job-bad", Kind: "script", Schedule: "60 * * * *", Command: []string{"true"}},
+		}
+		if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("ValidateDaemonConfig invalid schedule err = %v, want ErrInvalidConfig", err)
+		}
+	})
+}
