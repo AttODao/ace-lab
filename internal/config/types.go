@@ -104,6 +104,24 @@ type ScheduledJobConfig struct {
 	Enabled     bool     `toml:"enabled"`
 }
 
+// ScheduledJobOverride stores persisted runtime overrides for a scheduled job.
+type ScheduledJobOverride struct {
+	Enabled     *bool   `json:"enabled,omitempty"`
+	Schedule    *string `json:"schedule,omitempty"`
+	Description *string `json:"description,omitempty"`
+}
+
+// ScheduledJobRunRecord records the outcome of a single scheduled job execution.
+type ScheduledJobRunRecord struct {
+	JobID         string `json:"job_id"`
+	StartedAt     int64  `json:"started_at"`
+	FinishedAt    int64  `json:"finished_at"`
+	DurationMS    int64  `json:"duration_ms"`
+	ExitCode      int    `json:"exit_code"`
+	Status        string `json:"status"`
+	OutputExcerpt string `json:"output_excerpt,omitempty"`
+}
+
 // ProjectConfig declares a managed project repository in config.toml.
 type ProjectConfig struct {
 	ID             string   `toml:"id"`
@@ -262,59 +280,59 @@ type ModelCatalogEntry struct {
 
 // PromptOverlayConfig configures Layer A static prefix and dynamic tail reanchor templates.
 type PromptOverlayConfig struct {
-	StaticPrefixAddendum string `toml:"static_prefix_addendum"`
-	DynamicTailReanchor  string `toml:"dynamic_tail_reanchor"`
+	StaticPrefixAddendum string `toml:"static_prefix_addendum" json:"static_prefix_addendum"`
+	DynamicTailReanchor  string `toml:"dynamic_tail_reanchor" json:"dynamic_tail_reanchor"`
 }
 
 // EditStrategyConfig configures Layer A edit pipeline behavior.
 type EditStrategyConfig struct {
-	Mode                   string `toml:"mode"`
-	MaxSingleEditLines     int    `toml:"max_single_edit_lines"`
-	BlockShellFileMutation bool   `toml:"block_shell_file_mutation"`
+	Mode                   string `toml:"mode" json:"mode"`
+	MaxSingleEditLines     int    `toml:"max_single_edit_lines" json:"max_single_edit_lines"`
+	BlockShellFileMutation bool   `toml:"block_shell_file_mutation" json:"block_shell_file_mutation"`
 }
 
 // ToolPresetConfig configures MCP tool preset, truncation limit, and native shell guard.
 type ToolPresetConfig struct {
-	Preset               string `toml:"preset"`
-	ToolOutputMaxLines   int    `toml:"tool_output_max_lines"`
-	NativeShellDenyFatal bool   `toml:"native_shell_deny_fatal"`
+	Preset               string `toml:"preset" json:"preset"`
+	ToolOutputMaxLines   int    `toml:"tool_output_max_lines" json:"tool_output_max_lines"`
+	NativeShellDenyFatal bool   `toml:"native_shell_deny_fatal" json:"native_shell_deny_fatal"`
 }
 
 // ContextPolicyConfig configures context pruning, handoff thresholds, and fork sharing.
 type ContextPolicyConfig struct {
-	PruneAfterTurns      int  `toml:"prune_after_turns"`
-	HandoffThresholdPct  int  `toml:"handoff_threshold_pct"`
-	MaxActiveSkills      int  `toml:"max_active_skills"`
-	SubtaskPrefixSharing bool `toml:"subtask_prefix_sharing"`
+	PruneAfterTurns      int  `toml:"prune_after_turns" json:"prune_after_turns"`
+	HandoffThresholdPct  int  `toml:"handoff_threshold_pct" json:"handoff_threshold_pct"`
+	MaxActiveSkills      int  `toml:"max_active_skills" json:"max_active_skills"`
+	SubtaskPrefixSharing bool `toml:"subtask_prefix_sharing" json:"subtask_prefix_sharing"`
 }
 
 // EnginePassthroughConfig configures Layer B engine-owned passthrough options.
 type EnginePassthroughConfig struct {
-	ReasoningTraceMode  string `toml:"reasoning_trace_mode"`
-	CacheHintMode       string `toml:"cache_hint_mode"`
-	ForceToolChoiceAuto bool   `toml:"force_tool_choice_auto"`
-	DisableNativeTools  bool   `toml:"disable_native_tools"`
+	ReasoningTraceMode  string `toml:"reasoning_trace_mode" json:"reasoning_trace_mode"`
+	CacheHintMode       string `toml:"cache_hint_mode" json:"cache_hint_mode"`
+	ForceToolChoiceAuto bool   `toml:"force_tool_choice_auto" json:"force_tool_choice_auto"`
+	DisableNativeTools  bool   `toml:"disable_native_tools" json:"disable_native_tools"`
 }
 
 // WorkflowPolicyConfig configures plan gating, replanning, review strictness, and middleware.
 type WorkflowPolicyConfig struct {
-	RequirePlanAboveFiles    int      `toml:"require_plan_above_files"`
-	MaxSameErrorBeforeReplan int      `toml:"max_same_error_before_replan"`
-	ReviewStrictness         string   `toml:"review_strictness"`
-	Middleware               []string `toml:"middleware"`
+	RequirePlanAboveFiles    int      `toml:"require_plan_above_files" json:"require_plan_above_files"`
+	MaxSameErrorBeforeReplan int      `toml:"max_same_error_before_replan" json:"max_same_error_before_replan"`
+	ReviewStrictness         string   `toml:"review_strictness" json:"review_strictness"`
+	Middleware               []string `toml:"middleware" json:"middleware"`
 }
 
 // ModelBehaviorProfile is the resolved model adaptation profile after inherits merging.
 type ModelBehaviorProfile struct {
-	ProfileID         string                  `toml:"profile_id"`
-	Inherits          string                  `toml:"inherits"`
-	MatchPatterns     []string                `toml:"match_patterns"`
-	PromptOverlay     PromptOverlayConfig     `toml:"prompt_overlay"`
-	EditStrategy      EditStrategyConfig      `toml:"edit_strategy"`
-	ToolPreset        ToolPresetConfig        `toml:"tool_preset"`
-	ContextPolicy     ContextPolicyConfig     `toml:"context_policy"`
-	EnginePassthrough EnginePassthroughConfig `toml:"engine_passthrough"`
-	WorkflowPolicy    WorkflowPolicyConfig    `toml:"workflow_policy"`
+	ProfileID         string                  `toml:"profile_id" json:"profile_id"`
+	Inherits          string                  `toml:"inherits" json:"inherits"`
+	MatchPatterns     []string                `toml:"match_patterns" json:"match_patterns"`
+	PromptOverlay     PromptOverlayConfig     `toml:"prompt_overlay" json:"prompt_overlay"`
+	EditStrategy      EditStrategyConfig      `toml:"edit_strategy" json:"edit_strategy"`
+	ToolPreset        ToolPresetConfig        `toml:"tool_preset" json:"tool_preset"`
+	ContextPolicy     ContextPolicyConfig     `toml:"context_policy" json:"context_policy"`
+	EnginePassthrough EnginePassthroughConfig `toml:"engine_passthrough" json:"engine_passthrough"`
+	WorkflowPolicy    WorkflowPolicyConfig    `toml:"workflow_policy" json:"workflow_policy"`
 }
 
 // RawModelBehaviorProfile preserves key presence via pointers so inheritance can distinguish

@@ -96,6 +96,41 @@ func LoadRawProfile(path string) (RawModelBehaviorProfile, error) {
 	return raw, nil
 }
 
+type rawProfileFile struct {
+	RawModelBehaviorProfile
+	Profiles []RawModelBehaviorProfile `toml:"profiles"`
+}
+
+// LoadRawProfiles decodes either a single-profile models/*.toml file (top-level profile_id)
+// or a multi-profile file containing [[profiles]] entries, rejecting unknown keys, empty
+// [[profiles]] definitions, and files that mix [[profiles]] with top-level profile fields.
+func LoadRawProfiles(path string) ([]RawModelBehaviorProfile, error) {
+	var doc rawProfileFile
+	meta, err := DecodeStrictTOML(path, &doc)
+	if err != nil {
+		return nil, err
+	}
+	if meta.IsDefined("profiles") {
+		for _, key := range meta.Keys() {
+			if len(key) > 0 && key[0] != "profiles" {
+				return nil, fmt.Errorf("%s: %w: cannot mix [[profiles]] with top-level profile key %q", path, ErrInvalidConfig, key.String())
+			}
+		}
+		if len(doc.Profiles) == 0 {
+			return nil, fmt.Errorf("%s: %w: profiles array must be non-empty", path, ErrInvalidConfig)
+		}
+		for i := range doc.Profiles {
+			if doc.Profiles[i].ProfileID == nil || strings.TrimSpace(*doc.Profiles[i].ProfileID) == "" {
+				return nil, fmt.Errorf("%s: %w: profiles[%d].profile_id is required", path, ErrInvalidConfig, i)
+			}
+			doc.Profiles[i].SourcePath = path
+		}
+		return doc.Profiles, nil
+	}
+	doc.RawModelBehaviorProfile.SourcePath = path
+	return []RawModelBehaviorProfile{doc.RawModelBehaviorProfile}, nil
+}
+
 // LoadProjectRepoConfig decodes .ace/project.toml strictly, applies defaults, and validates it.
 func LoadProjectRepoConfig(path string) (ProjectRepoConfig, error) {
 	var cfg ProjectRepoConfig
@@ -213,11 +248,11 @@ func loadRawProfilesFromDir(absDir string) ([]RawModelBehaviorProfile, error) {
 	sort.Strings(files)
 	rawProfiles := make([]RawModelBehaviorProfile, 0, len(files))
 	for _, fp := range files {
-		rp, err := LoadRawProfile(fp)
+		rps, err := LoadRawProfiles(fp)
 		if err != nil {
 			return nil, err
 		}
-		rawProfiles = append(rawProfiles, rp)
+		rawProfiles = append(rawProfiles, rps...)
 	}
 	return rawProfiles, nil
 }
