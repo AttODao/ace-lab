@@ -32,10 +32,14 @@
   let expectedFlowScroll = null;
   let lastBoardSize = { w: 600, h: 240 };
   let opsReflectRunning = false;
-  let proposalSourceFilter = 'all';
+  let tasksGCRunning = false;
+  let reflectProjectId = '';
+  let profileDraftOwnerId = null;
   let settingsLoadSeq = 0;
   let pendingSettingsScroll = null;
   const pendingProposalOps = new Set();
+  const pendingIncidentOps = new Set();
+  const pendingTaskOps = new Set();
 
   const FEATURE_SLOT_ORDER = ['chat', 'flow_agent', 'architect'];
   const SETTINGS_SECTIONS = [
@@ -1451,13 +1455,6 @@
     updateNowButtonState();
   }
 
-  function proposalDimensionTone(dim) {
-    const d = String(dim || '').toUpperCase();
-    if (d === 'INV') return 'aqua';
-    if (d === 'DOM') return 'blue';
-    return 'neutral';
-  }
-
   function proposalSourceTone(kind) {
     const k = String(kind || '').toLowerCase();
     if (k === 'review_finding') return 'purple';
@@ -1488,31 +1485,27 @@
     return `Learning source: ${String(kind || 'unknown')}`;
   }
 
-  function proposalLintTone(status) {
-    const s = String(status || '').toLowerCase();
-    if (s === 'passed') return 'green';
-    if (s === 'failed') return 'red';
-    return 'yellow';
+  function proposalSourceLabel(kind) {
+    const k = String(kind || '').toLowerCase();
+    const key = `knowledge.source.${k}`;
+    const dict = AceLab.I18N && AceLab.I18N.en;
+    if (dict && Object.prototype.hasOwnProperty.call(dict, key)) {
+      return tr(key, dict[key], '');
+    }
+    return String(kind || 'unknown');
   }
 
-  function proposalVerdictTone(verdict) {
-    const v = String(verdict || '').toLowerCase();
-    if (v === 'approved' || v === 'pass' || v === 'passed') return 'green';
-    if (v === 'rejected' || v === 'fail' || v === 'failed') return 'red';
-    if (v === 'pending' || v === 'needs_revision' || v === 'warn') return 'yellow';
-    return 'neutral';
-  }
-
-  function proposalStatusTone(status) {
-    const s = String(status || '').toLowerCase();
-    if (s === 'approved' || s === 'applied') return 'green';
-    if (s === 'rejected') return 'red';
-    if (s === 'pending') return 'yellow';
-    return 'neutral';
+  function getOrderedProjects() {
+    if (typeof AceLab.orderedProjects === 'function') {
+      return AceLab.orderedProjects();
+    }
+    return Array.isArray(state.projects) ? state.projects : [];
   }
 
   function formatReflectToast(res) {
-    if (!res || typeof res !== 'object') return 'Reflect complete: KEEP_BASE';
+    if (!res || typeof res !== 'object') {
+      return tr('knowledge.reflect_keep_base_short', 'Reflect complete: KEEP_BASE', '振り返り抽出完了: KEEP_BASE');
+    }
     const decision = String(res.decision || res.verdict || res.status || '').toUpperCase();
     const keptBase = Boolean(res.kept_base ?? res.keep_base);
     const skipped = Number(res.skipped_dedup ?? res.skipped ?? 0);
@@ -1525,15 +1518,25 @@
           : (Array.isArray(res.created_proposals) ? res.created_proposals.length : 0)));
     if (decision === 'KEEP_BASE' || keptBase || createdNum === 0) {
       const skippedLabel = Number.isFinite(skipped) && skipped > 0
-        ? ` · ${skipped} skipped`
+        ? tr('knowledge.reflect_skipped_suffix', ' · {n} skipped', ' · {n} 件重複スキップ', { n: skipped })
         : '';
-      return `Reflect complete: KEEP_BASE (0 new proposals${skippedLabel})`;
+      return tr(
+        'knowledge.reflect_keep_base',
+        'Reflect complete: KEEP_BASE (0 new proposals{skipped})',
+        '振り返り抽出完了: KEEP_BASE (新規提案 0 件{skipped})',
+        { skipped: skippedLabel }
+      );
     }
-    return `Reflect complete: ${createdNum} proposal${createdNum === 1 ? '' : 's'} created`;
+    return tr(
+      'knowledge.reflect_created',
+      'Reflect complete: {count} proposal{plural} created',
+      '振り返り抽出完了: {count} 件の提案を作成しました',
+      { count: createdNum, plural: createdNum === 1 ? '' : 's' }
+    );
   }
 
   function formatProposalActionError(label, err) {
-    const msg = (err && err.message) ? String(err.message) : 'Request failed';
+    const msg = (err && err.message) ? String(err.message) : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました');
     if (err && err.status === 409) {
       return `${label} conflict (409): ${msg}`;
     }
@@ -1541,6 +1544,378 @@
       return `${label} blocked (422): ${msg}`;
     }
     return msg;
+  }
+
+  function formatCronSchedule(raw) {
+    const expr = String(raw || '').trim();
+    if (!expr) return '';
+    const lower = expr.toLowerCase();
+    if (lower === '@hourly') return tr('tasks.cron_hourly', 'Every hour', '毎時');
+    if (lower === '@daily' || lower === '@midnight') return tr('tasks.cron_daily', 'Every day', '毎日');
+    if (lower === '@weekly') return tr('tasks.cron_weekly', 'Every week', '毎週');
+    if (lower === '@monthly') return tr('tasks.cron_monthly', 'Every month', '毎月');
+    if (lower === '@yearly' || lower === '@annually') return tr('tasks.cron_yearly', 'Every year', '毎年');
+    const everyMinMatch = /^@every\s+(\d+)m$/.exec(lower);
+    if (everyMinMatch) {
+      const n = Number(everyMinMatch[1]);
+      if (n > 0) return tr('tasks.cron_every_minutes', 'Every {n} min', '{n}分ごと', { n });
+    }
+    const everyHrMatch = /^@every\s+(\d+)h$/.exec(lower);
+    if (everyHrMatch) {
+      const n = Number(everyHrMatch[1]);
+      if (n > 0) return tr('tasks.cron_every_hours', 'Every {n} hr', '{n}時間ごと', { n });
+    }
+
+    const parts = expr.split(/\s+/);
+    if (parts.length !== 5) return expr;
+    const [min, hour, dom, mon, dow] = parts;
+    const pad2 = (v) => String(Number(v)).padStart(2, '0');
+
+    if (dom === '*' && mon === '*') {
+      if (dow === '*') {
+        if (min === '*' && hour === '*') {
+          return tr('tasks.cron_every_minutes', 'Every {n} min', '{n}分ごと', { n: 1 });
+        }
+        const minStep = /^\*\/(\d+)$/.exec(min);
+        if (minStep && hour === '*') {
+          const n = Number(minStep[1]);
+          if (n > 0) return tr('tasks.cron_every_minutes', 'Every {n} min', '{n}分ごと', { n });
+        }
+        if (/^\d+$/.test(min) && hour === '*') {
+          const m = Number(min);
+          if (m === 0) return tr('tasks.cron_hourly', 'Every hour', '毎時');
+          return `${tr('tasks.cron_hourly', 'Every hour', '毎時')} (:${pad2(m)})`;
+        }
+        const hrStep = /^\*\/(\d+)$/.exec(hour);
+        if (/^\d+$/.test(min) && hrStep) {
+          const n = Number(hrStep[1]);
+          if (n > 0) return tr('tasks.cron_every_hours', 'Every {n} hr', '{n}時間ごと', { n });
+        }
+        if (/^\d+$/.test(min) && /^\d+$/.test(hour)) {
+          return `${tr('tasks.cron_daily', 'Every day', '毎日')} ${pad2(hour)}:${pad2(min)}`;
+        }
+      } else if (/^(\d+|[a-z]{3})$/i.test(dow) && /^\d+$/.test(min) && /^\d+$/.test(hour)) {
+        return `${tr('tasks.cron_weekly', 'Every week', '毎週')} ${pad2(hour)}:${pad2(min)}`;
+      }
+    }
+    return expr;
+  }
+
+  function isIncidentActive(iv) {
+    return Boolean(iv && Number(iv.last_severity || 0) > 0);
+  }
+
+  /* ===== Scheduled Tasks & Incidents View (#view-tasks) ===== */
+  function renderIncidentRowHTML(iv) {
+    if (!iv || typeof iv !== 'object') return '';
+    const jobId = String(iv.job_id || '');
+    const sev = Number(iv.last_severity || 0);
+    const active = sev > 0;
+    const isBusy = Boolean(jobId && pendingIncidentOps.has(jobId));
+
+    let pillCls = 'ok';
+    let pillText = tr('tasks.resolved_badge', 'Resolved', '解決済み');
+    if (sev >= 2) {
+      pillCls = 'err';
+      pillText = tr('tasks.incident_severity', 'Severity {level}', '重大度 {level}', { level: sev });
+    } else if (sev === 1) {
+      pillCls = 'warn';
+      pillText = tr('tasks.incident_severity', 'Severity {level}', '重大度 {level}', { level: sev });
+    }
+
+    const metaParts = [
+      esc(tr('tasks.incident_severity', 'Severity {level}', '重大度 {level}', { level: sev })),
+      esc(tr('tasks.incident_cooldown', 'Cooldown {sec}s', 'クールダウン {sec}秒', { sec: Number(iv.cooldown_sec || 0) }))
+    ];
+    if (iv.last_fingerprint) {
+      metaParts.push(`${esc(tr('tasks.incident_fingerprint', 'Fingerprint', 'フィンガープリント'))}: <span class="meta-mono">${esc(iv.last_fingerprint)}</span>`);
+    }
+    if (iv.last_alerted_at) {
+      metaParts.push(`${esc(tr('tasks.incident_last_alert', 'Last alerted', '最終通知'))}: <span class="meta-mono">${esc(formatTime(iv.last_alerted_at))}</span>`);
+    }
+
+    const openBtn = iv.rolling_session_id
+      ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(iv.rolling_session_id)}">${ico('chat', 12)}<span>${esc(tr('tasks.open_session', 'Open session', 'セッションを開く'))}</span></button>`
+      : '';
+    const resolveBtn = active
+      ? `<button type="button" class="btn soft-ok sm" data-action="resolve-incident" data-job-id="${esc(jobId)}"${isBusy ? ' disabled' : ''}>${ico('check', 12)}<span>${esc(tr('tasks.resolve', 'Resolve', '解決済みにする'))}</span></button>`
+      : '';
+
+    return `<div class="surface-row" data-incident-job-id="${esc(jobId)}">
+      <div class="surface-row-top">
+        <div class="surface-row-title">
+          <span>${esc(jobId)}</span>
+          <span class="status-pill ${pillCls}">${esc(pillText)}</span>
+        </div>
+        <div class="btn-row">${openBtn}${resolveBtn}</div>
+      </div>
+      <div class="meta-line">${metaParts.join(' · ')}</div>
+    </div>`;
+  }
+
+  function buildTasksListHTML(jobs, incidents) {
+    const list = Array.isArray(jobs) ? jobs : [];
+    const incList = Array.isArray(incidents) ? incidents : [];
+    const trackedIncidentIds = new Set();
+    for (const iv of incList) {
+      if (iv && iv.job_id) trackedIncidentIds.add(String(iv.job_id));
+    }
+
+    const filter = String(state.tasksFilter || 'all');
+    const query = String(state.tasksSearch || '').trim().toLowerCase();
+
+    const filtered = list.filter((job) => {
+      if (!job || typeof job !== 'object') return false;
+      const kind = String(job.kind || '').toLowerCase();
+      if (filter === 'enabled' && !job.enabled) return false;
+      if (filter === 'disabled' && job.enabled) return false;
+      if (filter === 'cron' && kind !== 'cron') return false;
+      if (filter === 'webhook' && kind !== 'webhook') return false;
+      if (filter === 'incidents' && !job.incident && !trackedIncidentIds.has(String(job.id || ''))) return false;
+
+      if (query) {
+        const hay = [
+          job.id || '',
+          job.description || '',
+          job.schedule || '',
+          job.trigger || '',
+          Array.isArray(job.command) ? job.command.join(' ') : ''
+        ].join(' ').toLowerCase();
+        if (!hay.includes(query)) return false;
+      }
+      return true;
+    });
+
+    if (list.length === 0) {
+      return `<div class="surface-empty">${esc(tr('tasks.empty', 'No scheduled tasks are configured.', '定期タスクはまだ設定されていません。'))}</div>`;
+    }
+    if (filtered.length === 0) {
+      return `<div class="surface-empty">${esc(tr('tasks.empty_filtered', 'No tasks match the current filter.', '現在の絞り込み条件に一致するタスクはありません。'))}</div>`;
+    }
+
+    return filtered.map((job) => {
+      const id = String(job.id || '');
+      const kind = String(job.kind || 'manual').toLowerCase();
+      const isWebhook = kind === 'webhook';
+      const isRunning = Boolean(job.running || (state.runningTasks && state.runningTasks.has(id)));
+      const isSaving = Boolean(pendingTaskOps.has(id));
+      const isEditing = state.editingTaskId === id;
+
+      let statusCls = 'muted';
+      let statusLabel = tr('tasks.status.disabled', 'Disabled', '無効');
+      if (isRunning) {
+        statusCls = 'aqua';
+        statusLabel = tr('tasks.status.running', 'Running', '実行中');
+      } else if (job.enabled) {
+        statusCls = 'ok';
+        statusLabel = tr('tasks.status.enabled', 'Enabled', '有効');
+      }
+
+      const kindLabel = tr(`tasks.kind.${kind}`, kind, kind);
+      const metaParts = [esc(kindLabel)];
+      if (job.schedule) {
+        const human = formatCronSchedule(job.schedule);
+        if (human && human !== job.schedule) {
+          metaParts.push(`${esc(human)} (<span class="meta-mono">${esc(job.schedule)}</span>)`);
+        } else {
+          metaParts.push(`<span class="meta-mono">${esc(job.schedule)}</span>`);
+        }
+      } else if (job.trigger) {
+        metaParts.push(`${esc(tr('tasks.trigger', 'Trigger', 'トリガー'))}: <span class="meta-mono">${esc(job.trigger)}</span>`);
+      }
+      if (job.role) {
+        metaParts.push(`${esc(tr('tasks.role', 'Role', 'ロール'))}: ${esc(job.role)}`);
+      }
+      if (job.overridden) {
+        metaParts.push(esc(tr('tasks.status.customized', 'Customized', 'カスタム')));
+      }
+      if (job.last_run && typeof job.last_run === 'object') {
+        const lr = job.last_run;
+        const lrStKey = `tasks.status.${String(lr.status || 'ok').toLowerCase()}`;
+        const lrSt = tr(lrStKey, String(lr.status || 'ok'), String(lr.status || 'ok'));
+        const lrTime = formatTime(lr.finished_at || lr.started_at);
+        const lrDur = `${Number(lr.duration_ms || 0)}ms`;
+        const lrExit = tr('tasks.exit_code', 'Exit {code}', '終了コード {code}', { code: Number(lr.exit_code ?? 0) });
+        const runBits = [`${esc(tr('tasks.last_run', 'Last run', '最終実行'))}: ${esc(lrSt)}`];
+        if (lrTime) runBits.push(`<span class="meta-mono">${esc(lrTime)}</span>`);
+        runBits.push(`<span class="meta-mono">${esc(lrDur)}</span>`);
+        runBits.push(esc(lrExit));
+        metaParts.push(runBits.join(' · '));
+      }
+
+      const descHTML = job.description
+        ? `<div class="surface-row-desc">${esc(job.description)}</div>`
+        : '';
+
+      let editorHTML = '';
+      if (isEditing) {
+        const cmdText = Array.isArray(job.command) && job.command.length > 0
+          ? job.command.join(' ')
+          : tr('tasks.not_runnable', 'No command configured for manual runs.', '手動実行用のコマンドが設定されていません。');
+        const scheduleFieldHTML = isWebhook
+          ? `<div class="field-hint">${esc(tr('tasks.webhook_note', 'Triggered externally via webhook; cron schedule does not apply.', '外部の Webhook から起動されるため、cron スケジュールは設定できません。'))}</div>`
+          : `<input type="text" class="field-input mono" id="task-edit-schedule" value="${esc(job.schedule || '')}" placeholder="${esc(tr('tasks.schedule_placeholder', 'e.g. 0 * * * * or @daily', '例: 0 * * * * または @daily'))}" autocomplete="off" />
+             <div class="field-hint" id="task-schedule-preview">${esc(job.schedule ? formatCronSchedule(job.schedule) : tr('tasks.cron_hint', 'Standard 5-field cron (min hour day month weekday) or @hourly, @daily, @weekly.', '5フィールドの cron 形式（分 時 日 月 曜日）または @hourly・@daily・@weekly を指定します。'))}</div>
+             ${job.baseline_schedule ? `<div class="field-hint">${esc(tr('tasks.baseline_schedule', 'Config default: {val}', '設定の既定値: {val}', { val: job.baseline_schedule }))}</div>` : ''}`;
+        const resetBtnHTML = job.overridden
+          ? `<button type="button" class="btn ghost sm" data-action="reset-task-config" data-task-id="${esc(id)}"${isSaving ? ' disabled' : ''}>${esc(tr('tasks.reset', 'Reset to default', '既定に戻す'))}</button>`
+          : '';
+        const logHTML = job.last_run && typeof job.last_run === 'object'
+          ? `<div class="field-group">
+              <div class="field-label">${esc(tr('tasks.output', 'Output', '出力'))}</div>
+              <pre class="task-log-pre">${esc(job.last_run.output_excerpt || tr('tasks.no_output', 'No output captured.', '出力はありません。'))}</pre>
+            </div>`
+          : '';
+        editorHTML = `<div class="task-editor-panel">
+          <div class="field-grid">
+            <div class="field-group field-span-2">
+              ${isWebhook
+                ? `<div class="field-label">${esc(tr('tasks.schedule', 'Schedule', 'スケジュール'))}</div>`
+                : `<label class="field-label" for="task-edit-schedule">${esc(tr('tasks.schedule', 'Schedule', 'スケジュール'))}</label>`}
+              ${scheduleFieldHTML}
+            </div>
+            <div class="field-group field-span-2">
+              <label class="field-label" for="task-edit-desc">${esc(tr('tasks.description', 'Description', '説明'))}</label>
+              <input type="text" class="field-input" id="task-edit-desc" value="${esc(job.description || '')}" placeholder="${esc(tr('tasks.description_placeholder', 'What this task checks or maintains…', 'このタスクが行う確認やメンテナンス内容…'))}" autocomplete="off" />
+            </div>
+            <div class="field-group field-span-2">
+              <div class="field-label">${esc(tr('tasks.command', 'Command', 'コマンド'))}</div>
+              <div class="meta-mono">${esc(cmdText)}</div>
+            </div>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn primary sm" data-action="save-task-config" data-task-id="${esc(id)}"${isSaving ? ' disabled' : ''}>${ico('save', 12)}<span>${esc(isSaving ? tr('tasks.saving', 'Saving…', '保存中…') : tr('tasks.save', 'Save changes', '変更を保存'))}</span></button>
+            ${resetBtnHTML}
+            <button type="button" class="btn ghost sm" data-action="toggle-task-config" data-task-id="${esc(id)}">${esc(tr('tasks.close_config', 'Close', '閉じる'))}</button>
+          </div>
+          ${logHTML}
+        </div>`;
+      }
+
+      const runTitle = job.runnable
+        ? tr('tasks.run_now', 'Run now', '今すぐ実行')
+        : tr('tasks.not_runnable', 'No command configured for manual runs.', '手動実行用のコマンドが設定されていません。');
+
+      return `<div class="surface-row" data-task-id="${esc(id)}">
+        <div class="surface-row-top">
+          <div class="surface-row-title">
+            <span>${esc(id)}</span>
+            <span class="status-pill ${statusCls}">${esc(statusLabel)}</span>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="switch-btn${job.enabled ? ' is-on' : ''}" role="switch" aria-checked="${job.enabled ? 'true' : 'false'}" aria-label="${esc(`${tr('tasks.enabled_label', 'Task enabled', 'タスクを有効化')}: ${id}`)}" data-action="toggle-task-enabled" data-task-id="${esc(id)}"${isSaving ? ' disabled' : ''}><span class="switch-thumb"></span></button>
+            <button type="button" class="btn soft-aqua sm" data-action="run-task-now" data-task-id="${esc(id)}" title="${esc(runTitle)}"${(!job.runnable || isRunning) ? ' disabled' : ''}>${ico('play', 12)}<span>${esc(isRunning ? tr('tasks.running', 'Running…', '実行中…') : tr('tasks.run_now', 'Run now', '今すぐ実行'))}</span></button>
+            <button type="button" class="btn ghost sm" data-action="toggle-task-config" data-task-id="${esc(id)}">${esc(isEditing ? tr('tasks.close_config', 'Close', '閉じる') : tr('tasks.configure', 'Configure', '設定'))}</button>
+          </div>
+        </div>
+        ${descHTML}
+        <div class="meta-line">${metaParts.join(' · ')}</div>
+        ${editorHTML}
+      </div>`;
+    }).join('');
+  }
+
+  function renderTasksView() {
+    const host = el('tasks-host');
+    if (!host) return;
+    const data = state.tasksData || state.opsData;
+    if (!data) {
+      host.innerHTML = `<div class="surface-empty">${esc(tr('tasks.loading', 'Loading scheduled tasks…', '定期タスクを読み込み中…'))}</div>`;
+      return;
+    }
+
+    const jobs = Array.isArray(data.scheduled_jobs) ? data.scheduled_jobs : [];
+    const incidents = Array.isArray(data.incidents) ? data.incidents : [];
+    const activeIncidents = incidents.filter(isIncidentActive);
+    const enabledCount = jobs.filter((j) => j && j.enabled).length;
+    const customizedCount = jobs.filter((j) => j && j.overridden).length;
+    const filter = String(state.tasksFilter || 'all');
+
+    const showIncidentsSection = activeIncidents.length > 0 || filter === 'incidents';
+    const shownIncidents = filter === 'incidents' ? incidents : activeIncidents;
+    const incidentsSectionHTML = showIncidentsSection
+      ? `<section class="section-block">
+          <div class="section-head">
+            <span class="section-head-left">${ico('alert', 14)}<span>${esc(filter === 'incidents' ? tr('tasks.incidents_all_title', 'Tracked Incidents', '追跡中のインシデント') : tr('tasks.incidents_title', 'Active Incidents', 'アクティブなインシデント'))}</span></span>
+            <span class="section-meta">${shownIncidents.length}</span>
+          </div>
+          <div class="surface-list">
+            ${shownIncidents.length
+              ? shownIncidents.map((iv) => renderIncidentRowHTML(iv)).join('')
+              : `<div class="surface-empty">${esc(tr('tasks.incidents_empty', 'No active incidents — all monitored jobs look healthy.', '発生中のインシデントはありません。すべての監視対象ジョブは正常です。'))}</div>`}
+          </div>
+        </section>`
+      : '';
+
+    const filterKeys = ['all', 'enabled', 'disabled', 'cron', 'webhook', 'incidents'];
+    const filterPillsHTML = filterKeys.map((fk) => {
+      const active = filter === fk;
+      return `<button type="button" class="filter-pill${active ? ' active' : ''}" data-action="tasks-set-filter" data-filter="${esc(fk)}" aria-pressed="${active ? 'true' : 'false'}">${esc(tr(`tasks.filter.${fk}`, fk, fk))}</button>`;
+    }).join('');
+
+    host.innerHTML = `
+      <div class="page-head">
+        <div class="page-head-main">
+          <div class="page-title">${esc(tr('tasks.title', 'Scheduled Tasks', '定期タスク'))}</div>
+          <div class="page-subtitle">${esc(tr('tasks.subtitle', 'Monitor recurring jobs, run maintenance tasks on demand, and resolve active incidents.', '定期ジョブの監視、手動でのメンテナンス実行、発生中のインシデント対応を行います。'))}</div>
+        </div>
+        <div class="page-head-actions">
+          <button type="button" class="btn ghost sm" data-action="tasks-refresh">${ico('refresh', 13)}<span>${esc(tr('tasks.refresh', 'Refresh', '更新'))}</span></button>
+          <button type="button" class="btn soft-aqua sm" data-action="tasks-run-gc" title="${esc(tr('tasks.gc_desc', 'Prune unreferenced blobs, clean stale checkpoint refs, and rebuild search index.', '未参照ブロブの削除、古いチェックポイント参照の整理、検索インデックスの再構築を行います。'))}"${tasksGCRunning ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(tasksGCRunning ? tr('tasks.running_gc', 'Running GC…', 'GC 実行中…') : tr('tasks.run_gc', 'Run Maintenance GC', 'メンテナンス GC を実行'))}</span></button>
+        </div>
+      </div>
+
+      <div class="metric-strip">
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('tasks.metric.total', 'Total tasks', 'タスク総数'))}</span>
+          <span class="metric-val">${jobs.length}</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('tasks.metric.enabled', 'Enabled', '有効'))}</span>
+          <span class="metric-val${enabledCount > 0 ? ' is-ok' : ''}">${enabledCount}</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('tasks.metric.incidents', 'Active incidents', '未解決インシデント'))}</span>
+          <span class="metric-val${activeIncidents.length > 0 ? ' is-err' : ''}">${activeIncidents.length}</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('tasks.metric.customized', 'Customized', '上書き中'))}</span>
+          <span class="metric-val${customizedCount > 0 ? ' is-info' : ''}">${customizedCount}</span>
+        </div>
+      </div>
+
+      ${incidentsSectionHTML}
+
+      <section class="section-block">
+        <div class="filter-bar">
+          <div class="search-field">
+            ${ico('search', 14)}
+            <input type="search" class="search-in" id="tasks-search-in" value="${esc(state.tasksSearch || '')}" placeholder="${esc(tr('tasks.search_placeholder', 'Filter tasks by ID, command, or description…', 'ID・コマンド・説明でタスクを絞り込む…'))}" aria-label="${esc(tr('tasks.search_aria', 'Filter scheduled tasks', '定期タスクを絞り込む'))}" autocomplete="off" />
+          </div>
+          <div class="filter-pills" role="group" aria-label="${esc(tr('tasks.search_aria', 'Filter scheduled tasks', '定期タスクを絞り込む'))}">
+            ${filterPillsHTML}
+          </div>
+        </div>
+        <div class="surface-list" id="tasks-list-body">
+          ${buildTasksListHTML(jobs, incidents)}
+        </div>
+      </section>`;
+  }
+
+  function renderOpsView() {
+    if (el('tasks-host')) {
+      renderTasksView();
+    }
+  }
+
+  /* ===== Knowledge Base View (#view-knowledge) ===== */
+  function formatLintItem(item) {
+    if (!item) return '';
+    if (typeof item === 'string') return item;
+    const path = item.path ? String(item.path) : '';
+    const rule = item.rule ? `[${item.rule}]` : '';
+    const msg = item.message ? String(item.message) : '';
+    return [path, rule, msg].filter(Boolean).join(' ');
   }
 
   function renderKnowledgeProposalItem(p) {
@@ -1552,132 +1927,728 @@
     const lintStatus = String(p.lint_status || 'pending');
     const criticVerdict = String(p.critic_verdict || 'pending');
     const status = String(p.status || 'pending');
+    const conf = String(p.confidence || 'medium').toLowerCase();
     const lintFailed = lintStatus === 'failed';
     const isBusy = Boolean(id && pendingProposalOps.has(id));
+    const isEditing = Boolean(id && state.editingProposalId === id);
 
-    const badgesHTML = [
-      `<span class="ops-badge ops-badge-${proposalDimensionTone(dim)}">${esc(dim)}</span>`,
-      `<span class="ops-badge ops-badge-${proposalSourceTone(sourceKind)}" title="${esc(proposalSourceTitle(sourceKind))}">${esc(sourceKind)}</span>`,
-      `<span class="ops-badge ops-badge-neutral">${esc(targetKind)}</span>`,
-      `<span class="ops-badge ops-badge-${proposalLintTone(lintStatus)}">lint: ${esc(lintStatus)}</span>`,
-      `<span class="ops-badge ops-badge-${proposalVerdictTone(criticVerdict)}">critic: ${esc(criticVerdict)}</span>`,
-      `<span class="ops-badge ops-badge-${proposalStatusTone(status)}">${esc(status)}</span>`
-    ].join('');
+    let pillCls = 'muted';
+    let pillLabel = status;
+    if (lintFailed) {
+      pillCls = 'err';
+      pillLabel = tr('knowledge.proposal.lint_failed', 'Lint failed', '検査エラー');
+    } else if (status === 'rejected') {
+      pillCls = 'err';
+      pillLabel = tr('knowledge.filter.rejected', 'Rejected', '却下済み');
+    } else if (status === 'pending') {
+      pillCls = 'warn';
+      pillLabel = tr('knowledge.filter.pending', 'Pending', '未審査');
+    } else if (status === 'applied') {
+      pillCls = 'ok';
+      pillLabel = tr('knowledge.filter.applied', 'Applied', '適用済み');
+    } else if (status === 'approved') {
+      pillCls = 'ok';
+      pillLabel = tr('knowledge.filter.approved', 'Approved', '承認済み');
+    }
 
-    const cueHTML = p.cue
-      ? `<div class="ops-proposal-cue">Cue: ${esc(p.cue)}</div>`
-      : '';
-    const lessonHTML = p.lesson
-      ? `<div class="ops-proposal-lesson">${esc(p.lesson)}</div>`
-      : '';
-    const lintErrHTML = lintFailed && p.lint_report
-      ? `<div class="ops-proposal-lint-err">Lint: ${esc(p.lint_report)}</div>`
-      : '';
-    const actionsHTML = status === 'pending'
-      ? `<div class="ops-proposal-actions">
-          <button type="button" class="btn soft-ok sm" data-action="approve-proposal" data-id="${esc(id)}" title="${esc(lintFailed ? 'Cannot approve: lint failed' : 'Approve proposal')}"${(lintFailed || isBusy) ? ' disabled' : ''}><span>✓ Approve</span></button>
-          <button type="button" class="btn soft-red sm" data-action="reject-proposal" data-id="${esc(id)}" title="Reject proposal"${isBusy ? ' disabled' : ''}><span>✕ Reject</span></button>
-        </div>`
-      : '';
+    const lintLabel = lintStatus === 'passed'
+      ? tr('knowledge.proposal.lint_passed', 'Lint passed', '検査合格')
+      : (lintFailed
+        ? tr('knowledge.proposal.lint_failed', 'Lint failed', '検査エラー')
+        : tr('knowledge.proposal.lint_pending', 'Lint pending', '検査待ち'));
+    const metaParts = [
+      `<span title="${esc(proposalSourceTitle(sourceKind))}">${esc(proposalSourceLabel(sourceKind))}</span>`,
+      `<span class="meta-mono">${esc(dim)}</span>`,
+      esc(targetKind),
+      esc(lintLabel),
+      `${esc(tr('knowledge.proposal.critic_label', 'Critic', '批評'))}: ${esc(criticVerdict)}`
+    ];
+    if (p.confidence) {
+      metaParts.push(`${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}: ${esc(tr(`knowledge.proposal.confidence.${conf}`, conf, conf))}`);
+    }
 
-    return `<div class="ops-proposal-item" data-proposal-id="${esc(id)}">
-      <div class="ops-proposal-head">
+    let bodyHTML = '';
+    if (isEditing) {
+      const confOpts = ['high', 'medium', 'low'].map((c) =>
+        `<option value="${c}"${conf === c ? ' selected' : ''}>${esc(tr(`knowledge.proposal.confidence.${c}`, c, c))}</option>`
+      ).join('');
+      bodyHTML = `<div class="task-editor-panel">
+        <div class="field-grid">
+          <div class="field-group field-span-2">
+            <label class="field-label" for="prop-edit-title">${esc(tr('knowledge.proposal.title_label', 'Title', 'タイトル'))}</label>
+            <input type="text" class="field-input" id="prop-edit-title" value="${esc(p.title || '')}" autocomplete="off" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="prop-edit-cue">${esc(tr('knowledge.proposal.cue_label', 'Trigger cue / path glob', '適用条件・パスパターン'))}</label>
+            <input type="text" class="field-input mono" id="prop-edit-cue" value="${esc(p.cue || '')}" autocomplete="off" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="prop-edit-confidence">${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}</label>
+            <select class="field-select" id="prop-edit-confidence">${confOpts}</select>
+          </div>
+          <div class="field-group field-span-2">
+            <label class="field-label" for="prop-edit-lesson">${esc(tr('knowledge.proposal.lesson_label', 'Lesson', '教訓・内容'))}</label>
+            <textarea class="field-textarea" id="prop-edit-lesson" rows="4">${esc(p.lesson || '')}</textarea>
+          </div>
+        </div>
+        <div class="btn-row">
+          <button type="button" class="btn primary sm" data-action="save-proposal-edit" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('save', 12)}<span>${esc(tr('knowledge.save_and_lint', 'Save & Lint', '保存して検査'))}</span></button>
+          <button type="button" class="btn ghost sm" data-action="cancel-proposal-edit">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
+        </div>
+      </div>`;
+    } else {
+      const cueHTML = p.cue ? `<div class="ops-proposal-cue">${esc(tr('knowledge.proposal.cue_label', 'Trigger cue / path glob', '適用条件・パスパターン'))}: ${esc(p.cue)}</div>` : '';
+      const lessonHTML = p.lesson ? `<div class="ops-proposal-lesson">${esc(p.lesson)}</div>` : '';
+      const lintErrHTML = lintFailed && p.lint_report ? `<div class="ops-proposal-lint-err">${esc(p.lint_report)}</div>` : '';
+      const actionsHTML = status === 'pending'
+        ? `<div class="ops-proposal-actions">
+            <button type="button" class="btn soft-ok sm" data-action="approve-proposal" data-id="${esc(id)}" title="${esc(lintFailed ? tr('knowledge.proposal.lint_blocked_hint', 'Fix lint errors before approving.', '承認前に検査エラーを解消してください。') : tr('knowledge.approve', 'Approve', '承認'))}"${(lintFailed || isBusy) ? ' disabled' : ''}><span>✓ ${esc(tr('knowledge.approve', 'Approve', '承認'))}</span></button>
+            <button type="button" class="btn ghost sm" data-action="edit-proposal" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('edit', 12)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>
+            <button type="button" class="btn soft-red sm" data-action="reject-proposal" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}><span>✕ ${esc(tr('knowledge.reject', 'Reject', '却下'))}</span></button>
+          </div>`
+        : '';
+      bodyHTML = `${cueHTML}${lessonHTML}${lintErrHTML}${actionsHTML}`;
+    }
+
+    return `<div class="surface-row ops-proposal-item" data-proposal-id="${esc(id)}">
+      <div class="surface-row-top">
         <div class="ops-proposal-title">${esc(p.title || '(untitled proposal)')}</div>
-        <div class="ops-proposal-badges">${badgesHTML}</div>
+        <span class="status-pill ${pillCls}">${esc(pillLabel)}</span>
       </div>
-      ${cueHTML}
-      ${lessonHTML}
-      ${lintErrHTML}
-      ${actionsHTML}
+      <div class="meta-line">${metaParts.join(' · ')}</div>
+      ${bodyHTML}
     </div>`;
   }
 
-  function renderOpsView() {
-    const host = el('ops-host');
-    if (!host) return;
-    if (!state.opsData) {
-      host.innerHTML = `<div class="sb-empty">Loading ops status…</div>`;
-      return;
+  function renderKnowledgeProposalsTab(proposals) {
+    const statusFilter = String(state.proposalStatusFilter || 'pending');
+    const statusCounts = { all: proposals.length, pending: 0, approved: 0, applied: 0, rejected: 0 };
+    for (const p of proposals) {
+      if (!p || typeof p !== 'object') continue;
+      const st = String(p.status || 'pending');
+      if (Object.prototype.hasOwnProperty.call(statusCounts, st)) statusCounts[st]++;
     }
-    const incidents = Array.isArray(state.opsData.incidents) ? state.opsData.incidents : [];
-    const facts = Array.isArray(state.opsData.reversible_facts) ? state.opsData.reversible_facts : [];
-    const proposals = Array.isArray(state.opsData.knowledge_proposals) ? state.opsData.knowledge_proposals : [];
-    const inspector = state.opsData.engine_inspector || {};
-    const engines = inspector.engines || {};
-    const profiles = inspector.profiles || {};
-    const audits = inspector.audits || {};
-    const kFlags = state.opsData.knowledge_flags || {};
+    const statusKeys = ['pending', 'all', 'approved', 'applied', 'rejected'];
+    const statusPillsHTML = statusKeys.map((sk) => {
+      const active = statusFilter === sk;
+      const lbl = tr(`knowledge.filter.${sk}`, sk, sk);
+      const cnt = statusCounts[sk] || 0;
+      return `<button type="button" class="filter-pill${active ? ' active' : ''}" data-action="filter-proposal-status" data-status="${esc(sk)}" aria-pressed="${active ? 'true' : 'false'}">${esc(lbl)} (${cnt})</button>`;
+    }).join('');
 
-    const incHTML = incidents.length
-      ? incidents.map((iv) => {
-        const jumpBtn = iv.rolling_session_id
-          ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(iv.rolling_session_id)}">Open</button>`
-          : '';
-        return `<div class="list-row">
-          <div class="row-main">
-            <div class="row-title">${esc(iv.job_id)}</div>
-            <div class="row-sub">severity: ${iv.last_severity} · cooldown: ${iv.cooldown_sec}s${iv.last_fingerprint ? ` · fp: ${esc(iv.last_fingerprint)}` : ''}</div>
+    const statusFiltered = statusFilter === 'all'
+      ? proposals
+      : proposals.filter((p) => p && String(p.status || 'pending') === statusFilter);
+
+    const sourceCounts = new Map();
+    for (const p of statusFiltered) {
+      if (!p || typeof p !== 'object') continue;
+      const sk = String(p.source_kind || 'manual_reflect');
+      sourceCounts.set(sk, (sourceCounts.get(sk) || 0) + 1);
+    }
+    let srcFilter = String(state.proposalSourceFilter || 'all');
+    if (statusFiltered.length === 0 || (srcFilter !== 'all' && !sourceCounts.has(srcFilter))) {
+      srcFilter = 'all';
+      state.proposalSourceFilter = 'all';
+    }
+    const sourcePillsHTML = statusFiltered.length > 0
+      ? `<div class="filter-pills" role="group" aria-label="${esc(tr('knowledge.filter.source_all', 'All sources', 'すべての発生源'))}">` +
+        `<button type="button" class="filter-pill${srcFilter === 'all' ? ' active' : ''}" data-action="filter-proposals" data-source="all" aria-pressed="${srcFilter === 'all' ? 'true' : 'false'}">${esc(tr('knowledge.filter.source_all', 'All sources', 'すべての発生源'))} (${statusFiltered.length})</button>` +
+        Array.from(sourceCounts.entries()).map(([sk, cnt]) => {
+          const active = srcFilter === sk;
+          return `<button type="button" class="filter-pill${active ? ' active' : ''}" data-action="filter-proposals" data-source="${esc(sk)}" title="${esc(proposalSourceTitle(sk))}" aria-pressed="${active ? 'true' : 'false'}">${esc(proposalSourceLabel(sk))} (${cnt})</button>`;
+        }).join('') +
+        `</div>`
+      : '';
+
+    const visible = srcFilter === 'all'
+      ? statusFiltered
+      : statusFiltered.filter((p) => p && String(p.source_kind || 'manual_reflect') === srcFilter);
+
+    const listHTML = visible.length
+      ? visible.map((p) => renderKnowledgeProposalItem(p)).join('')
+      : `<div class="surface-empty">${esc(tr('knowledge.proposals_empty', 'No proposals in this view. Run Reflect to extract lessons from recent reviews and gate recoveries.', '表示する提案はありません。「振り返り抽出」を実行すると、最近のレビュー指摘やゲート復旧から教訓を抽出します。'))}</div>`;
+
+    return `<section class="section-block">
+      <div class="filter-bar">
+        <div class="filter-pills" role="group">${statusPillsHTML}</div>
+        ${sourcePillsHTML}
+      </div>
+      <div class="surface-list">${listHTML}</div>
+    </section>`;
+  }
+
+  function formatFactMetaParts(meta, createdAt) {
+    const m = meta && typeof meta === 'object' ? meta : {};
+    const parts = [];
+    if (m.cue) parts.push(`<span class="meta-mono">${esc(m.cue)}</span>`);
+    if (m.kind) {
+      parts.push(esc(tr(`knowledge.fact.kind.${m.kind}`, m.kind, m.kind)));
+    }
+    if (m.confidence) {
+      parts.push(esc(tr(`knowledge.proposal.confidence.${m.confidence}`, m.confidence, m.confidence)));
+    }
+    if (createdAt) {
+      parts.push(`<span class="meta-mono">${esc(formatTime(createdAt))}</span>`);
+    }
+    return parts;
+  }
+
+  function renderKnowledgeFactsTab(globalFacts, projectFacts, reversibleFacts) {
+    const projects = getOrderedProjects();
+    let scopeFilter = String(state.knowledgeFactScope || 'all');
+    if (scopeFilter !== 'all' && scopeFilter !== 'global' && !projectFacts.some((g) => g && g.project_id === scopeFilter)) {
+      scopeFilter = 'all';
+      state.knowledgeFactScope = 'all';
+    }
+
+    const addFormHTML = state.addingFactOpen
+      ? `<div class="inline-form-card">
+          <div class="field-grid">
+            <div class="field-group">
+              <label class="field-label" for="knowledge-fact-scope">${esc(tr('knowledge.fact.scope_label', 'Scope', 'スコープ'))}</label>
+              <select class="field-select" id="knowledge-fact-scope">
+                <option value="global" selected>${esc(tr('knowledge.fact.scope_global', 'Global', 'グローバル'))}</option>
+                <option value="project">${esc(tr('knowledge.fact.scope_project', 'Project', 'プロジェクト'))}</option>
+              </select>
+            </div>
+            <div class="field-group" id="knowledge-fact-project-wrap" hidden>
+              <label class="field-label" for="knowledge-fact-project">${esc(tr('knowledge.fact.project_label', 'Project', 'プロジェクト'))}</label>
+              <select class="field-select" id="knowledge-fact-project">
+                ${projects.map((p) => `<option value="${esc(p.id)}">[${esc(p.monogram || 'PR')}] ${esc(p.display_name || p.id)}</option>`).join('')}
+              </select>
+            </div>
+            <div class="field-group field-span-2">
+              <label class="field-label" for="knowledge-fact-entry">${esc(tr('knowledge.fact.entry_label', 'Fact statement', 'ファクトの内容'))}</label>
+              <input type="text" class="field-input" id="knowledge-fact-entry" placeholder="${esc(tr('knowledge.fact.entry_placeholder', 'Concise, verified rule or invariant agents should remember…', 'エージェントが記憶すべき簡潔で検証済みの事実や不変条件…'))}" autocomplete="off" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="knowledge-fact-cue">${esc(tr('knowledge.fact.cue_label', 'Cue (optional)', '適用条件（任意）'))}</label>
+              <input type="text" class="field-input mono" id="knowledge-fact-cue" placeholder="${esc(tr('knowledge.fact.cue_placeholder', 'e.g. internal/web/** or migrations', '例: internal/web/** や migrations'))}" autocomplete="off" />
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="knowledge-fact-kind">${esc(tr('knowledge.fact.kind_label', 'Kind', '種別'))}</label>
+              <select class="field-select" id="knowledge-fact-kind">
+                <option value="invariant">${esc(tr('knowledge.fact.kind.invariant', 'Invariant', '不変条件'))}</option>
+                <option value="review_lesson">${esc(tr('knowledge.fact.kind.review_lesson', 'Review lesson', 'レビュー教訓'))}</option>
+                <option value="hypothesis">${esc(tr('knowledge.fact.kind.hypothesis', 'Observation', '知見・メモ'))}</option>
+              </select>
+            </div>
+            <div class="field-group">
+              <label class="field-label" for="knowledge-fact-confidence">${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}</label>
+              <select class="field-select" id="knowledge-fact-confidence">
+                <option value="high">${esc(tr('knowledge.proposal.confidence.high', 'High', '高'))}</option>
+                <option value="medium" selected>${esc(tr('knowledge.proposal.confidence.medium', 'Medium', '中'))}</option>
+                <option value="low">${esc(tr('knowledge.proposal.confidence.low', 'Low', '低'))}</option>
+              </select>
+            </div>
           </div>
-          ${jumpBtn}
+          <div class="btn-row">
+            <button type="button" class="btn primary sm" data-action="submit-add-fact">${ico('save', 12)}<span>${esc(tr('knowledge.fact.save', 'Save fact', 'ファクトを保存'))}</span></button>
+            <button type="button" class="btn ghost sm" data-action="toggle-add-fact">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
+          </div>
+        </div>`
+      : '';
+
+    const scopePills = [
+      `<button type="button" class="filter-pill${scopeFilter === 'all' ? ' active' : ''}" data-action="knowledge-fact-scope" data-scope="all" aria-pressed="${scopeFilter === 'all' ? 'true' : 'false'}">${esc(tr('knowledge.filter.all', 'All', 'すべて'))}</button>`,
+      `<button type="button" class="filter-pill${scopeFilter === 'global' ? ' active' : ''}" data-action="knowledge-fact-scope" data-scope="global" aria-pressed="${scopeFilter === 'global' ? 'true' : 'false'}">${esc(tr('knowledge.fact.scope_global', 'Global', 'グローバル'))} (${globalFacts.length})</button>`
+    ];
+    for (const g of projectFacts) {
+      if (!g || !g.project_id) continue;
+      const active = scopeFilter === g.project_id;
+      const cnt = Array.isArray(g.facts) ? g.facts.length : 0;
+      const lbl = g.monogram ? `[${g.monogram}] ${g.display_name || g.project_id}` : (g.display_name || g.project_id);
+      scopePills.push(`<button type="button" class="filter-pill${active ? ' active' : ''}" data-action="knowledge-fact-scope" data-scope="${esc(g.project_id)}" aria-pressed="${active ? 'true' : 'false'}">${esc(lbl)} (${cnt})</button>`);
+    }
+
+    const globalSectionHTML = (scopeFilter === 'all' || scopeFilter === 'global')
+      ? `<section class="section-block">
+          <div class="section-head">
+            <span class="section-head-left">${ico('globe', 14)}<span>${esc(tr('knowledge.global_facts', 'Global Facts', 'グローバルファクト'))}</span></span>
+            <span class="section-meta">${globalFacts.length}</span>
+          </div>
+          <div class="surface-list">
+            ${globalFacts.length
+              ? globalFacts.map((f) => {
+                const metaParts = formatFactMetaParts(f.meta, f.created_at);
+                const undoBtn = f.reversible && f.id
+                  ? `<button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(f.id)}" data-project-id="global">${ico('rewind', 12)}<span>${esc(tr('knowledge.undo', 'Undo', '取り消す'))}</span></button>`
+                  : '';
+                const delBtn = f.deletable && f.id
+                  ? `<button type="button" class="btn ghost sm" data-action="delete-global-fact" data-id="${esc(f.id)}" data-armed="0">${ico('trash', 12)}<span>${esc(tr('knowledge.delete', 'Delete', '削除'))}</span></button>`
+                  : '';
+                return `<div class="surface-row">
+                  <div class="surface-row-top">
+                    <div class="surface-row-title">${esc(f.entry || f.raw_line || '')}</div>
+                    <div class="btn-row">${undoBtn}${delBtn}</div>
+                  </div>
+                  ${metaParts.length ? `<div class="meta-line">${metaParts.join(' · ')}</div>` : ''}
+                </div>`;
+              }).join('')
+              : `<div class="surface-empty">${esc(tr('knowledge.global_facts_empty', 'No global facts recorded yet.', 'グローバルファクトはまだ登録されていません。'))}</div>`}
+          </div>
+        </section>`
+      : '';
+
+    const visibleGroups = scopeFilter === 'global'
+      ? []
+      : (scopeFilter === 'all' ? projectFacts : projectFacts.filter((g) => g && g.project_id === scopeFilter));
+    const projectSectionsHTML = scopeFilter !== 'global'
+      ? (visibleGroups.length
+        ? visibleGroups.map((g) => {
+          const facts = Array.isArray(g.facts) ? g.facts : [];
+          const grpTitle = `[${g.monogram || 'PR'}] ${g.display_name || g.project_id}`;
+          return `<section class="section-block">
+            <div class="section-head">
+              <span class="section-head-left">${ico('book', 14)}<span>${esc(grpTitle)}</span></span>
+              <span class="section-meta">${facts.length}</span>
+            </div>
+            <div class="surface-list">
+              ${facts.length
+                ? facts.map((pf) => {
+                  const metaParts = formatFactMetaParts(pf.meta, 0);
+                  return `<div class="surface-row">
+                    <div class="surface-row-title">${esc(pf.text || pf.raw_line || '')}</div>
+                    ${metaParts.length ? `<div class="meta-line">${metaParts.join(' · ')}</div>` : ''}
+                  </div>`;
+                }).join('')
+                : `<div class="surface-empty">${esc(tr('knowledge.project_facts_empty', 'No project facts found.', 'プロジェクトファクトはありません。'))}</div>`}
+            </div>
+          </section>`;
+        }).join('')
+        : `<section class="section-block">
+            <div class="section-head"><span>${esc(tr('knowledge.project_facts', 'Project Facts', 'プロジェクト別ファクト'))}</span></div>
+            <div class="surface-list"><div class="surface-empty">${esc(tr('knowledge.project_facts_empty', 'No project facts found.', 'プロジェクトファクトはありません。'))}</div></div>
+          </section>`)
+      : '';
+
+    const visibleReversible = reversibleFacts.filter((rf) => {
+      if (!rf) return false;
+      const isGlob = !rf.project_id || rf.project_id === 'global';
+      if (scopeFilter === 'global') return isGlob;
+      if (scopeFilter !== 'all') return rf.project_id === scopeFilter;
+      return true;
+    });
+    const reversibleSectionHTML = `<section class="section-block">
+      <div class="section-head">
+        <span class="section-head-left">${ico('rewind', 14)}<span>${esc(tr('knowledge.reversible_facts', 'Recent Reversible Facts (7-day undo)', '直近の取消可能なファクト（7日間）'))}</span></span>
+        <span class="section-meta">${visibleReversible.length}</span>
+      </div>
+      <div class="surface-list">
+        ${visibleReversible.length
+          ? visibleReversible.map((rf) => {
+            const rawSha = String(rf.sha || '');
+            const shortRef = rawSha.startsWith('global:') ? `global:${rawSha.slice(7, 15)}` : rawSha.slice(0, 8);
+            const isGlob = !rf.project_id || rf.project_id === 'global';
+            const scopePill = `<span class="status-pill ${isGlob ? 'aqua' : 'muted'}">${esc(isGlob ? tr('knowledge.fact.scope_global', 'Global', 'グローバル') : rf.project_id)}</span>`;
+            const metaBits = [`<span class="meta-mono">${esc(shortRef)}</span>`];
+            if (rf.timestamp) metaBits.push(`<span class="meta-mono">${esc(formatTime(rf.timestamp))}</span>`);
+            return `<div class="surface-row">
+              <div class="surface-row-top">
+                <div class="surface-row-title"><span>${esc(rf.subject || '')}</span>${scopePill}</div>
+                <button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(rawSha)}" data-project-id="${esc(rf.project_id || '')}">${ico('rewind', 12)}<span>${esc(tr('knowledge.undo', 'Undo', '取り消す'))}</span></button>
+              </div>
+              <div class="meta-line">${metaBits.join(' · ')}</div>
+            </div>`;
+          }).join('')
+          : `<div class="surface-empty">${esc(tr('knowledge.reversible_facts_empty', 'No reversible facts in the 7-day undo window.', '7日間の取消ウィンドウ内にファクトはありません。'))}</div>`}
+      </div>
+    </section>`;
+
+    return `${addFormHTML}
+      <div class="filter-bar"><div class="filter-pills" role="group">${scopePills.join('')}</div></div>
+      ${globalSectionHTML}
+      ${projectSectionsHTML}
+      ${reversibleSectionHTML}`;
+  }
+
+  function renderKnowledgeRulesTab(owner, rules, skills, lint, flags) {
+    const estTokens = Number(owner.estimated_tokens || 0);
+    const maxTokens = Number(owner.max_tokens || 800);
+    const pct = maxTokens > 0 ? Math.min(100, Math.round((estTokens / maxTokens) * 100)) : 0;
+    const budgetCls = estTokens > maxTokens ? 'err' : (pct >= 80 ? 'warn' : '');
+    const ownerEditable = Boolean(owner.editable);
+    const ownerSourceHTML = owner.source ? `<span>${esc(owner.source)}</span> · ` : '';
+
+    let ownerBodyHTML = '';
+    if (state.editingOwnerProfile) {
+      ownerBodyHTML = `<textarea id="knowledge-owner-textarea" class="field-textarea mono" rows="10">${esc(owner.content || '')}</textarea>
+        <div class="btn-row">
+          <button type="button" class="btn primary sm" data-action="save-owner-profile">${ico('save', 12)}<span>${esc(tr('tasks.save', 'Save changes', '変更を保存'))}</span></button>
+          <button type="button" class="btn ghost sm" data-action="cancel-owner-profile">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
+        </div>`;
+    } else if (owner.exists && owner.content) {
+      ownerBodyHTML = `<pre class="task-log-pre">${esc(owner.content)}</pre>`;
+    } else {
+      ownerBodyHTML = `<div class="surface-empty">${esc(tr('knowledge.owner_profile_empty', 'Owner profile is not set yet.', 'オーナープロファイルはまだ設定されていません。'))}</div>`;
+    }
+
+    const ownerSectionHTML = `<section class="section-block">
+      <div class="inline-form-card">
+        <div class="surface-row-top">
+          <div>
+            <div class="surface-row-title">${esc(tr('knowledge.owner_profile', 'Owner Profile', 'オーナープロファイル'))}</div>
+            <div class="meta-line">${ownerSourceHTML}<span>${esc(tr('knowledge.owner_profile_desc', 'High-priority standing preferences and workspace context shared with every session.', 'すべてのセッションに共有される優先的な方針や作業環境の前提です。'))}</span></div>
+          </div>
+          ${!state.editingOwnerProfile ? `<button type="button" class="btn ghost sm" data-action="edit-owner-profile"${ownerEditable ? '' : ' disabled'}>${ico('edit', 12)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>` : ''}
+        </div>
+        <div class="meta-line">
+          <span>${esc(tr('knowledge.token_budget', 'Token budget', 'トークン予算'))}</span>
+          <span class="meta-mono tabular" id="owner-token-live" data-max-tokens="${maxTokens}">${estTokens} / ${maxTokens}</span>
+        </div>
+        <div class="budget-meter"><div class="budget-fill${budgetCls ? ` ${budgetCls}` : ''}" id="owner-budget-fill" style="width:${pct}%"></div></div>
+        ${ownerBodyHTML}
+      </div>
+    </section>`;
+
+    const addRuleFormHTML = state.addingRuleOpen
+      ? `<div class="inline-form-card">
+          <div class="field-group">
+            <label class="field-label" for="knowledge-new-rule-name">${esc(tr('knowledge.rule_name', 'Rule name', 'ルール名'))}</label>
+            <input type="text" class="field-input mono" id="knowledge-new-rule-name" placeholder="${esc(tr('knowledge.rule_name_placeholder', 'e.g. testing-discipline', '例: testing-discipline'))}" autocomplete="off" />
+          </div>
+          <div class="field-group">
+            <label class="field-label" for="knowledge-new-rule-content">${esc(tr('knowledge.rule_content', 'Rule content (Markdown)', 'ルール内容 (Markdown)'))}</label>
+            <textarea class="field-textarea mono" id="knowledge-new-rule-content" rows="8" placeholder="${esc(tr('knowledge.rule_content_placeholder', 'Write clear, actionable guidelines…', '明確で実践的なガイドラインを記述してください…'))}"></textarea>
+          </div>
+          <div class="btn-row">
+            <button type="button" class="btn primary sm" data-action="submit-new-rule">${ico('save', 12)}<span>${esc(tr('knowledge.rule_save', 'Save rule', 'ルールを保存'))}</span></button>
+            <button type="button" class="btn ghost sm" data-action="toggle-add-rule">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
+          </div>
+        </div>`
+      : '';
+
+    const rulesRowsHTML = rules.length
+      ? rules.map((r) => {
+        const name = String(r.name || '');
+        const isEditing = state.editingRuleName === name;
+        let pillCls = 'ok';
+        let pillText = String(r.source || 'knowledge');
+        if (r.overridden) {
+          pillCls = 'aqua';
+          pillText = tr('tasks.status.customized', 'Customized', 'カスタム');
+        } else if (r.source === 'config') {
+          pillCls = 'muted';
+          pillText = tr('knowledge.rule_config_managed', 'Config-managed', '設定ファイル管理');
+        }
+        const scopeText = r.unconditional || !Array.isArray(r.paths) || r.paths.length === 0
+          ? tr('knowledge.rule_unconditional', 'Unconditional', '常時適用')
+          : r.paths.join(', ');
+        const linesText = tr('knowledge.budget_usage', '{used} / {limit} lines', '{used} / {limit} 行', { used: Number(r.line_count || 0), limit: 60 });
+        const delLabel = r.overridden
+          ? tr('tasks.reset', 'Reset to default', '既定に戻す')
+          : tr('knowledge.delete', 'Delete', '削除');
+        const delBtn = r.deletable
+          ? `<button type="button" class="btn ghost sm" data-action="delete-rule" data-name="${esc(name)}" data-overridden="${r.overridden ? '1' : '0'}" data-armed="0">${ico('trash', 12)}<span>${esc(delLabel)}</span></button>`
+          : '';
+        const editBoxHTML = isEditing
+          ? `<div class="task-editor-panel">
+              <textarea class="field-textarea mono" id="knowledge-edit-rule-content" rows="8">${esc(r.raw_content || r.content || '')}</textarea>
+              <div class="btn-row">
+                <button type="button" class="btn primary sm" data-action="save-rule-edit" data-name="${esc(name)}">${ico('save', 12)}<span>${esc(tr('knowledge.rule_save', 'Save rule', 'ルールを保存'))}</span></button>
+                <button type="button" class="btn ghost sm" data-action="cancel-rule-edit">${esc(tr('common.cancel', 'Cancel', 'キャンセル'))}</button>
+              </div>
+            </div>`
+          : '';
+        return `<div class="surface-row" data-rule-name="${esc(name)}">
+          <div class="surface-row-top">
+            <div class="surface-row-title">
+              <span>${esc(name)}</span>
+              <span class="status-pill ${pillCls}">${esc(pillText)}</span>
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn ghost sm" data-action="edit-rule" data-name="${esc(name)}">${ico('edit', 12)}<span>${esc(tr('knowledge.edit', 'Edit', '編集'))}</span></button>
+              ${delBtn}
+            </div>
+          </div>
+          <div class="meta-line">
+            <span class="meta-mono">${esc(scopeText)}</span> · <span>${esc(linesText)}</span>${r.estimated_tokens ? ` · <span class="meta-mono">~${Number(r.estimated_tokens)} tok</span>` : ''}
+          </div>
+          ${editBoxHTML}
         </div>`;
       }).join('')
-      : `<div class="sb-empty">0 unresolved incidents.</div>`;
+      : `<div class="surface-empty">${esc(tr('knowledge.rules_empty', 'No standing rules found.', '常駐ルールはまだありません。'))}</div>`;
 
-    const factsHTML = facts.length
-      ? facts.map((f) => {
-        const rawSha = String(f.sha || '');
-        const shortRef = rawSha.startsWith('global:')
-          ? `global:${rawSha.slice(7, 15)}`
-          : rawSha.slice(0, 8);
-        const isGlobalScope = !f.project_id || f.project_id === 'global';
-        const scopeHTML = isGlobalScope
-          ? '<span class="menu-badge-purple">GLOBAL</span>'
-          : esc(f.project_id);
-        return `<div class="list-row">
-        <div class="row-main">
-          <div class="row-title">${esc(f.subject)}</div>
-          <div class="row-sub">${scopeHTML} · ${esc(shortRef)} · ${esc(formatTime(f.timestamp))}</div>
-        </div>
-        <button type="button" class="btn soft-warn sm" data-action="undo-fact" data-sha="${esc(rawSha)}" data-project-id="${esc(f.project_id || '')}">${ico('rewind', 13)}<span>Undo</span></button>
-      </div>`;
+    const skillsRowsHTML = skills.length
+      ? skills.map((sk) => {
+        const ok = Boolean(sk.has_trigger_cue);
+        const pillCls = ok ? 'ok' : 'warn';
+        const pillText = ok
+          ? tr('knowledge.trigger_ok', 'Trigger OK', 'トリガー正常')
+          : tr('knowledge.trigger_missing', 'Trigger missing', 'トリガー未設定');
+        const metaBits = [];
+        if (sk.source) metaBits.push(esc(sk.source));
+        if (sk.grandfathered) metaBits.push(esc(tr('knowledge.grandfathered', 'Grandfathered', '例外許可')));
+        return `<div class="surface-row">
+          <div class="surface-row-top">
+            <div class="surface-row-title">
+              <span>${esc(sk.name || '')}</span>
+              <span class="status-pill ${pillCls}">${esc(pillText)}</span>
+            </div>
+          </div>
+          ${metaBits.length ? `<div class="meta-line">${metaBits.join(' · ')}</div>` : ''}
+        </div>`;
       }).join('')
-      : `<div class="sb-empty">No reversible facts in the 7-day undo window.</div>`;
+      : `<div class="surface-empty">${esc(tr('knowledge.skills_empty', 'No skills discovered.', 'スキルは検出されませんでした。'))}</div>`;
 
-    const engineRows = Object.keys(engines).sort().map((id) => {
-      const e = engines[id] || {};
-      const steer = e.supports_mid_turn_steer ? 'ON' : 'Queue';
-      const fork = e.supports_session_fork ? 'ON' : 'OFF';
-      const load = e.supports_session_load ? 'ON' : 'OFF';
-      const hook = e.supports_pre_tool_use_hook ? 'ON' : 'OFF';
-      return `<div class="list-row"><div class="row-main">
-        <div class="row-title">${esc(id)} · ${esc(e.command || '')}</div>
-        <div class="row-sub">steer:${steer} · fork:${fork} · load:${load} · PreToolUse:${hook}</div>
-      </div></div>`;
+    const lintErrs = Array.isArray(lint.errors) ? lint.errors : [];
+    const lintWarns = Array.isArray(lint.warnings) ? lint.warnings : [];
+    const lintCalloutsHTML = (lintErrs.length === 0 && lintWarns.length === 0)
+      ? `<div class="lint-callout ok">${esc(tr('knowledge.hygiene_clean', 'All knowledge files passed hygiene checks.', 'すべてのナレッジファイルが衛生チェックに合格しました。'))}</div>`
+      : [
+        ...lintErrs.map((e) => `<div class="lint-callout err">${esc(formatLintItem(e))}</div>`),
+        ...lintWarns.map((w) => `<div class="lint-callout">${esc(formatLintItem(w))}</div>`)
+      ].join('');
+
+    const staleText = Array.isArray(flags.stale_terms) && flags.stale_terms.length > 0
+      ? flags.stale_terms.join(', ')
+      : tr('knowledge.stale_terms_none', 'None configured', '未設定');
+    const gfText = Array.isArray(flags.grandfathered_skills) && flags.grandfathered_skills.length > 0
+      ? flags.grandfathered_skills.join(', ')
+      : tr('knowledge.grandfathered_none', 'None', 'なし');
+
+    return `${ownerSectionHTML}
+      <section class="section-block">
+        <div class="section-head">
+          <span class="section-head-left">${ico('shield', 14)}<span>${esc(tr('knowledge.rules', 'Standing Rules', '常駐ルール'))}</span></span>
+          <span class="section-meta">${rules.length}</span>
+        </div>
+        <div class="meta-line">${esc(tr('knowledge.rules_desc', 'Focused markdown rule files injected into agent prompts when matching scope.', '条件に一致した際にエージェントへ適用される簡潔なルール文書です。'))}</div>
+        ${addRuleFormHTML}
+        <div class="surface-list">${rulesRowsHTML}</div>
+      </section>
+      <section class="section-block">
+        <div class="section-head">
+          <span class="section-head-left">${ico('sparkles', 14)}<span>${esc(tr('knowledge.skills', 'Skills', 'スキル'))}</span></span>
+          <span class="section-meta">${skills.length}</span>
+        </div>
+        <div class="meta-line">${esc(tr('knowledge.skills_desc', 'Installed skill definitions checked for clear trigger descriptions and read-only safety.', '導入済みスキルの起動条件（トリガー）と安全性を確認します。'))}</div>
+        <div class="surface-list">${skillsRowsHTML}</div>
+      </section>
+      <section class="section-block">
+        <div class="section-head">
+          <span class="section-head-left">${ico('check', 14)}<span>${esc(tr('knowledge.hygiene_lint', 'Hygiene Lint', '衛生チェック'))}</span></span>
+          <span class="section-meta">${lintErrs.length + lintWarns.length}</span>
+        </div>
+        ${lintCalloutsHTML}
+        <div class="surface-list">
+          <div class="surface-row">
+            <div class="surface-row-title">${esc(tr('knowledge.stale_terms', 'Stale terms', '廃止語リスト'))}</div>
+            <div class="meta-line"><span class="meta-mono">${esc(staleText)}</span></div>
+          </div>
+          <div class="surface-row">
+            <div class="surface-row-title">${esc(tr('knowledge.grandfathered_skills', 'Grandfathered skills', '例外許可スキル'))}</div>
+            <div class="meta-line"><span class="meta-mono">${esc(gfText)}</span></div>
+          </div>
+        </div>
+      </section>`;
+  }
+
+  function renderKnowledgeView() {
+    const host = el('knowledge-host');
+    if (!host) return;
+    const kd = state.knowledgeData;
+    const od = state.opsData;
+    if (!kd && !od) {
+      host.innerHTML = `<div class="surface-empty">${esc(tr('knowledge.loading', 'Loading knowledge base…', 'ナレッジベースを読み込み中…'))}</div>`;
+      return;
+    }
+
+    const proposals = (kd && Array.isArray(kd.proposals))
+      ? kd.proposals
+      : (od && Array.isArray(od.knowledge_proposals) ? od.knowledge_proposals : []);
+    const globalFacts = (kd && Array.isArray(kd.global_facts)) ? kd.global_facts : [];
+    const projectFacts = (kd && Array.isArray(kd.project_facts)) ? kd.project_facts : [];
+    const reversibleFacts = (kd && Array.isArray(kd.reversible_facts))
+      ? kd.reversible_facts
+      : (od && Array.isArray(od.reversible_facts) ? od.reversible_facts : []);
+    const owner = (kd && kd.owner_profile && typeof kd.owner_profile === 'object')
+      ? kd.owner_profile
+      : { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, source: '', editable: false };
+    const rules = (kd && Array.isArray(kd.rules)) ? kd.rules : [];
+    const skills = (kd && Array.isArray(kd.skills)) ? kd.skills : [];
+    const lint = (kd && kd.lint && typeof kd.lint === 'object') ? kd.lint : { errors: [], warnings: [] };
+    const flags = (kd && kd.flags && typeof kd.flags === 'object')
+      ? kd.flags
+      : ((od && od.knowledge_flags && typeof od.knowledge_flags === 'object') ? od.knowledge_flags : {});
+
+    const pendingCount = proposals.filter((p) => p && p.status === 'pending').length;
+    const projectFactsCount = projectFacts.reduce((acc, g) => acc + (g && Array.isArray(g.facts) ? g.facts.length : 0), 0);
+    const totalFactsCount = globalFacts.length + projectFactsCount;
+    const lintErrors = Array.isArray(lint.errors) ? lint.errors : [];
+    const lintWarnings = Array.isArray(lint.warnings) ? lint.warnings : [];
+    const lintIssuesCount = lintErrors.length + lintWarnings.length;
+    const subtab = ['proposals', 'facts', 'rules'].includes(state.knowledgeSubtab) ? state.knowledgeSubtab : 'proposals';
+
+    let contextActionsHTML = '';
+    if (subtab === 'proposals') {
+      const projOpts = getOrderedProjects().map((p) =>
+        `<option value="${esc(p.id)}"${reflectProjectId === p.id ? ' selected' : ''}>[${esc(p.monogram || 'PR')}] ${esc(p.display_name || p.id)}</option>`
+      ).join('');
+      contextActionsHTML = `<select class="field-select" id="knowledge-reflect-project" aria-label="${esc(tr('knowledge.reflect_scope', 'Scope', '対象範囲'))}" style="width:auto;min-width:150px;">
+          <option value=""${!reflectProjectId ? ' selected' : ''}>${esc(tr('knowledge.reflect_scope_all', 'All projects', 'すべてのプロジェクト'))}</option>
+          ${projOpts}
+        </select>
+        <button type="button" class="btn soft-aqua sm ops-reflect-btn" data-action="ops-reflect"${opsReflectRunning ? ' disabled' : ''}><span>${esc(opsReflectRunning ? `↻ ${tr('knowledge.reflecting', 'Reflecting…', '抽出中…')}` : `↻ ${tr('knowledge.reflect', 'Reflect', '振り返り抽出')}`)}</span></button>`;
+    } else if (subtab === 'facts') {
+      contextActionsHTML = `<button type="button" class="btn primary sm" data-action="toggle-add-fact">${ico('plus', 13)}<span>${esc(tr('knowledge.add_fact', 'Add Fact', 'ファクトを追加'))}</span></button>`;
+    } else {
+      contextActionsHTML = `<button type="button" class="btn primary sm" data-action="toggle-add-rule">${ico('plus', 13)}<span>${esc(tr('knowledge.new_rule', 'New Rule', '新規ルール'))}</span></button>`;
+    }
+
+    const tabs = [
+      { id: 'proposals', label: tr('knowledge.tab.proposals', 'Proposals', '提案'), count: pendingCount },
+      { id: 'facts', label: tr('knowledge.tab.facts', 'Facts', 'ファクト'), count: totalFactsCount },
+      { id: 'rules', label: tr('knowledge.tab.rules', 'Rules & Hygiene', 'ルールと衛生'), count: rules.length + skills.length }
+    ];
+    const tabsHTML = tabs.map((tb) => {
+      const active = subtab === tb.id;
+      return `<button type="button" class="subtab-btn${active ? ' active' : ''}" role="tab" aria-selected="${active ? 'true' : 'false'}" data-action="knowledge-subtab" data-subtab="${esc(tb.id)}">
+        <span>${esc(tb.label)}</span>
+        <span class="subtab-count">${tb.count}</span>
+      </button>`;
     }).join('');
 
-    const profRows = Object.keys(profiles).sort().map((id) => {
-      const p = profiles[id] || {};
-      const es = p.edit_strategy || {};
-      const tp = p.tool_preset || {};
-      const cp = p.context_policy || {};
-      const ep = p.engine_passthrough || {};
-      const wp = p.workflow_policy || {};
-      return `<div class="list-row"><div class="row-main">
-        <div class="row-title">${esc(id)}</div>
-        <div class="row-sub">edit:${esc(es.mode || 'default')} (${es.max_single_edit_lines ?? 0}L) · tools:${esc(tp.preset || 'standard')} · handoff:${cp.handoff_threshold_pct ?? 0}% · prune:${cp.prune_after_turns ?? 0}T · trace:${esc(ep.reasoning_trace_mode || '')} · review:${esc(wp.review_strictness || '')}</div>
-      </div></div>`;
-    }).join('');
+    let bodyHTML = '';
+    if (subtab === 'facts') {
+      bodyHTML = renderKnowledgeFactsTab(globalFacts, projectFacts, reversibleFacts);
+    } else if (subtab === 'rules') {
+      bodyHTML = renderKnowledgeRulesTab(owner, rules, skills, lint, flags);
+    } else {
+      bodyHTML = renderKnowledgeProposalsTab(proposals);
+    }
 
-    const auditRows = Object.keys(audits).sort().map((role) => {
-      const a = audits[role] || {};
-      const warns = Array.isArray(a.warnings) && a.warnings.length ? a.warnings.join('; ') : 'no warnings';
-      return `<div class="list-row"><div class="row-main">
-        <div class="row-title">role:${esc(role)} · ${a.passed ? 'PASS' : 'WARN'}</div>
-        <div class="row-sub">cache:${esc(a.cache_hint_mode || '')} · ${esc(warns)}</div>
-      </div></div>`;
-    }).join('');
+    const lintMetricCls = lintErrors.length > 0 ? ' is-err' : (lintWarnings.length > 0 ? ' is-warn' : ' is-ok');
+    host.innerHTML = `
+      <div class="page-head">
+        <div class="page-head-main">
+          <div class="page-title">${esc(tr('knowledge.title', 'Knowledge', 'ナレッジ'))}</div>
+          <div class="page-subtitle">${esc(tr('knowledge.subtitle', 'Review learned proposals, manage verified facts, and maintain rules, owner profile, and skill hygiene.', '学習された提案のレビュー、確定済みファクトの管理、ルール・オーナープロファイル・スキルの衛生管理を行います。'))}</div>
+        </div>
+        <div class="page-head-actions">
+          <button type="button" class="btn ghost sm" data-action="knowledge-refresh">${ico('refresh', 13)}<span>${esc(tr('knowledge.refresh', 'Refresh', '更新'))}</span></button>
+          ${contextActionsHTML}
+        </div>
+      </div>
 
-    const rawOverrides = inspector.effective_overrides;
+      <div class="metric-strip">
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('knowledge.metric.pending_proposals', 'Pending proposals', '未審査の提案'))}</span>
+          <span class="metric-val${pendingCount > 0 ? ' is-warn' : ''}">${pendingCount}</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('knowledge.metric.total_facts', 'Stored facts', '登録ファクト数'))}</span>
+          <span class="metric-val">${totalFactsCount}</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('knowledge.metric.reversible_facts', 'Undoable (7d)', '取消可能 (7日以内)'))}</span>
+          <span class="metric-val">${reversibleFacts.length}</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('knowledge.metric.rules_skills', 'Rules & skills', 'ルール・スキル'))}</span>
+          <span class="metric-val">${rules.length + skills.length}</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('knowledge.metric.lint_issues', 'Hygiene warnings', '衛生チェック警告'))}</span>
+          <span class="metric-val${lintMetricCls}">${lintIssuesCount}</span>
+        </div>
+      </div>
+
+      <div class="subtab-bar" role="tablist">${tabsHTML}</div>
+      ${bodyHTML}`;
+  }
+
+  /* ===== Model Behavior Profiles & Engines View (#view-profiles) ===== */
+  function cloneProfileEffective(eff) {
+    const src = eff && typeof eff === 'object' ? eff : {};
+    const po = src.prompt_overlay || {};
+    const es = src.edit_strategy || {};
+    const tp = src.tool_preset || {};
+    const cp = src.context_policy || {};
+    const ep = src.engine_passthrough || {};
+    const wp = src.workflow_policy || {};
+    return {
+      match_patterns: Array.isArray(src.match_patterns) ? src.match_patterns.slice() : [],
+      prompt_overlay: {
+        static_prefix_addendum: String(po.static_prefix_addendum || ''),
+        dynamic_tail_reanchor: String(po.dynamic_tail_reanchor || '')
+      },
+      edit_strategy: {
+        mode: String(es.mode || 'acp_native'),
+        max_single_edit_lines: Number(es.max_single_edit_lines || 0),
+        block_shell_file_mutation: Boolean(es.block_shell_file_mutation)
+      },
+      tool_preset: {
+        preset: String(tp.preset || 'standard'),
+        tool_output_max_lines: Number(tp.tool_output_max_lines || 0),
+        native_shell_deny_fatal: Boolean(tp.native_shell_deny_fatal)
+      },
+      context_policy: {
+        prune_after_turns: Number(cp.prune_after_turns || 0),
+        handoff_threshold_pct: Number(cp.handoff_threshold_pct || 75),
+        max_active_skills: Number(cp.max_active_skills || 0),
+        subtask_prefix_sharing: Boolean(cp.subtask_prefix_sharing)
+      },
+      engine_passthrough: {
+        reasoning_trace_mode: String(ep.reasoning_trace_mode || 'preserve_all'),
+        cache_hint_mode: String(ep.cache_hint_mode || 'implicit_prefix'),
+        force_tool_choice_auto: Boolean(ep.force_tool_choice_auto),
+        disable_native_tools: Boolean(ep.disable_native_tools)
+      },
+      workflow_policy: {
+        require_plan_above_files: Number(wp.require_plan_above_files || 0),
+        max_same_error_before_replan: Number(wp.max_same_error_before_replan || 0),
+        review_strictness: String(wp.review_strictness || 'standard'),
+        middleware: Array.isArray(wp.middleware) ? wp.middleware.slice() : []
+      }
+    };
+  }
+
+  function findSelectedProfile() {
+    const pd = state.profilesData;
+    const list = pd && Array.isArray(pd.profiles) ? pd.profiles : [];
+    if (list.length === 0) return null;
+    if (state.selectedProfileId) {
+      const exact = list.find((p) => p && p.profile_id === state.selectedProfileId);
+      if (exact) return exact;
+    }
+    const firstActive = list.find((p) => p && !p.is_base_template);
+    return firstActive || list[0] || null;
+  }
+
+  function buildProfileSaveBarHTML(selected) {
+    const saving = state.profileSaveState === 'saving';
+    const dirty = Boolean(state.profileDirty);
+    const overridden = Boolean(selected && selected.overridden);
+    let statusHTML = '';
+    if (saving) {
+      statusHTML = `<span class="meta-line">${esc(tr('profiles.saving', 'Saving…', '保存中…'))}</span>`;
+    } else if (dirty) {
+      statusHTML = `<span class="meta-line">${esc(tr('profiles.unsaved_changes', 'Unsaved changes', '未保存の変更があります'))}</span>`;
+    } else if (state.profileSaveState === 'saved') {
+      statusHTML = `<span class="meta-line">${esc(tr('profiles.saved', 'Saved', '保存済み'))}</span>`;
+    }
+    const resetBtn = overridden
+      ? `<button type="button" class="btn ghost sm" data-action="profile-reset"${saving ? ' disabled' : ''}>${esc(tr('profiles.reset', 'Reset to default', '既定に戻す'))}</button>`
+      : '';
+    const discardBtn = dirty
+      ? `<button type="button" class="btn ghost sm" data-action="profile-discard"${saving ? ' disabled' : ''}>${esc(tr('profiles.discard', 'Discard', '破棄'))}</button>`
+      : '';
+    const saveBtn = `<button type="button" class="btn primary sm" data-action="profile-save"${(!dirty || saving) ? ' disabled' : ''}>${ico('save', 12)}<span>${esc(saving ? tr('profiles.saving', 'Saving…', '保存中…') : tr('profiles.save', 'Save changes', '変更を保存'))}</span></button>`;
+    return `${statusHTML}${resetBtn}${discardBtn}${saveBtn}`;
+  }
+
+  function renderProfileSegGroup(fieldPath, currentVal, options, ariaLabel) {
+    const buttons = options.map((opt) => {
+      const active = currentVal === opt.value;
+      return `<button type="button" class="seg-btn${active ? ' active' : ''}" role="radio" aria-checked="${active ? 'true' : 'false'}" data-action="profile-seg" data-profile-field="${esc(fieldPath)}" data-val="${esc(opt.value)}">${esc(opt.label)}</button>`;
+    }).join('');
+    return `<div class="seg-group" role="radiogroup" aria-label="${esc(ariaLabel)}">${buttons}</div>`;
+  }
+
+  function renderProfilesEnginesTab(pd) {
+    const rawOverrides = pd.effective_overrides;
     const overrideEntries = [];
     if (Array.isArray(rawOverrides)) {
       for (const item of rawOverrides) {
@@ -1689,7 +2660,8 @@
           slot: slot || 'slot',
           engine: String(item.engine_id || item.engine || '').trim(),
           model: model || '—',
-          effort: String(item.effort || '').trim()
+          effort: String(item.effort || '').trim(),
+          profile: String(item.behavior_profile_id || '').trim()
         });
       }
     } else if (rawOverrides && typeof rawOverrides === 'object') {
@@ -1702,83 +2674,479 @@
           slot,
           engine: String(ov.engine_id || ov.engine || '').trim(),
           model,
-          effort: String(ov.effort || '').trim()
+          effort: String(ov.effort || '').trim(),
+          profile: String(ov.behavior_profile_id || '').trim()
         });
       }
     }
-    const overrideHeadBadge = overrideEntries.length > 0
-      ? `<span class="ops-badge ops-badge-aqua">Override (${overrideEntries.length})</span>`
-      : '';
-    const overrideSummaryRow = overrideEntries.length > 0
-      ? `<div class="list-row"><div class="row-main">
-          <div class="row-title"><span>Settings Model Overrides</span><span class="ops-badge ops-badge-aqua">Override</span></div>
-          <div class="row-sub">${overrideEntries.map((ov) => {
-            const detail = [ov.engine, ov.model, ov.effort].filter(Boolean).join(' · ');
-            return `${esc(ov.slot)}: ${esc(detail)}`;
-          }).join(' | ')}</div>
-        </div></div>`
-      : '';
 
-    const staleTerms = Array.isArray(kFlags.stale_terms) ? kFlags.stale_terms.join(', ') : '';
-    const grandfathered = Array.isArray(kFlags.grandfathered_skills) ? kFlags.grandfathered_skills.join(', ') : '';
+    const overridesHTML = overrideEntries.length
+      ? overrideEntries.map((ov) => {
+        const details = [ov.engine, ov.model, ov.effort, ov.profile].filter(Boolean);
+        return `<div class="surface-row">
+          <div class="surface-row-top">
+            <div class="surface-row-title">
+              <span>${esc(tr(`settings.slot.${ov.slot}.title`, ov.slot, ov.slot))}</span>
+              <span class="status-pill aqua">${esc(tr('profiles.customized', 'Customized', 'カスタム済み'))}</span>
+            </div>
+          </div>
+          <div class="meta-line"><span class="meta-mono">${esc(details.join(' · '))}</span></div>
+        </div>`;
+      }).join('')
+      : `<div class="surface-empty">${esc(tr('profiles.overrides.none', 'All feature slots are using config defaults.', 'すべての機能スロットが設定ファイルの既定値を使用しています。'))}</div>`;
 
-    const pendingProposalsCount = proposals.filter((p) => p && p.status === 'pending').length;
-    const sourceCounts = new Map();
-    for (const p of proposals) {
-      if (!p || typeof p !== 'object') continue;
-      const sk = String(p.source_kind || 'manual_reflect');
-      sourceCounts.set(sk, (sourceCounts.get(sk) || 0) + 1);
-    }
-    if (proposals.length === 0 || (proposalSourceFilter !== 'all' && !sourceCounts.has(proposalSourceFilter))) {
-      proposalSourceFilter = 'all';
-    }
-    const proposalFiltersHTML = proposals.length > 0
-      ? `<div class="ops-proposal-filters ops-proposal-badges" role="group" aria-label="Filter proposals by source" style="padding: 4px 2px 6px;">` +
-        `<button type="button" class="btn ${proposalSourceFilter === 'all' ? 'soft-aqua active' : 'ghost'} sm" data-action="filter-proposals" data-source="all" aria-pressed="${proposalSourceFilter === 'all' ? 'true' : 'false'}">All (${proposals.length})</button>` +
-        Array.from(sourceCounts.entries()).map(([sk, cnt]) => {
-          const isActive = proposalSourceFilter === sk;
-          return `<button type="button" class="btn ${isActive ? 'soft-aqua active' : 'ghost'} sm" data-action="filter-proposals" data-source="${esc(sk)}" title="${esc(proposalSourceTitle(sk))}" aria-pressed="${isActive ? 'true' : 'false'}">${esc(sk)} (${cnt})</button>`;
-        }).join('') +
-        `</div>`
-      : '';
-    const visibleProposals = proposalSourceFilter === 'all'
-      ? proposals
-      : proposals.filter((p) => p && String(p.source_kind || 'manual_reflect') === proposalSourceFilter);
-    const proposalsHTML = visibleProposals.length
-      ? visibleProposals.map((p) => renderKnowledgeProposalItem(p)).join('')
-      : `<div class="sb-empty">No pending proposals. Click Reflect to analyze recent review findings and gate recoveries.</div>`;
+    const engines = (pd.engines && typeof pd.engines === 'object') ? pd.engines : {};
+    const engineIds = Object.keys(engines).sort();
+    const supLabel = tr('profiles.engines.supported', 'Supported', '対応');
+    const unsupLabel = tr('profiles.engines.unsupported', 'Not supported', '非対応');
+    const enginesHTML = engineIds.length
+      ? engineIds.map((id) => {
+        const e = engines[id] || {};
+        const cmd = String(e.Command || e.command || '');
+        const steer = Boolean(typeof e.SupportsMidTurnSteer === 'boolean' ? e.SupportsMidTurnSteer : e.supports_mid_turn_steer);
+        const fork = Boolean(typeof e.SupportsSessionFork === 'boolean' ? e.SupportsSessionFork : e.supports_session_fork);
+        const load = Boolean(typeof e.SupportsSessionLoad === 'boolean' ? e.SupportsSessionLoad : e.supports_session_load);
+        const hook = Boolean(typeof e.SupportsPreToolUseHook === 'boolean' ? e.SupportsPreToolUseHook : e.supports_pre_tool_use_hook);
+        const pillCls = steer ? 'ok' : 'muted';
+        const pillText = steer
+          ? tr('profiles.engines.steer', 'Mid-turn steer', 'ターン中ステア')
+          : tr('profiles.engines.queue_only', 'Queue only', 'キュー待機のみ');
+        const metaBits = [
+          `${esc(tr('profiles.engines.command', 'Command', 'コマンド'))}: <span class="meta-mono">${esc(cmd || '—')}</span>`,
+          `${esc(tr('profiles.engines.fork', 'Session fork', 'セッション分岐'))}: ${esc(fork ? supLabel : unsupLabel)}`,
+          `${esc(tr('profiles.engines.load', 'Session reload', 'セッション再読込'))}: ${esc(load ? supLabel : unsupLabel)}`,
+          `${esc(tr('profiles.engines.hook', 'Pre-tool hook', 'ツール実行前フック'))}: ${esc(hook ? supLabel : unsupLabel)}`
+        ];
+        return `<div class="surface-row">
+          <div class="surface-row-top">
+            <div class="surface-row-title">
+              <span>${esc(id)}</span>
+              <span class="status-pill ${pillCls}">${esc(pillText)}</span>
+            </div>
+          </div>
+          <div class="meta-line">${metaBits.join(' · ')}</div>
+        </div>`;
+      }).join('')
+      : `<div class="surface-empty">${esc(tr('profiles.engines.empty', 'No engines configured.', 'エンジンが設定されていません。'))}</div>`;
 
-    host.innerHTML = `
-      <div>
-        <div class="sb-head"><span>INCIDENTS &amp; SCHEDULED JOBS</span><span class="tabular">${incidents.length} tracked</span></div>
-        <div class="ops-group">${incHTML}</div>
-      </div>
-      <div>
-        <div class="sb-head ops-sec-head">
-          <span>Knowledge Proposals</span>
-          <span class="ops-sec-head-actions">
-            <span class="tabular">${pendingProposalsCount} pending</span>
-            <button type="button" class="btn soft-aqua sm ops-reflect-btn" data-action="ops-reflect"${opsReflectRunning ? ' disabled' : ''}><span>${opsReflectRunning ? '↻ Reflecting…' : '↻ Reflect'}</span></button>
-          </span>
+    const audits = (pd.audits && typeof pd.audits === 'object') ? pd.audits : {};
+    const roleIds = Object.keys(audits).sort();
+    const auditsHTML = roleIds.length
+      ? roleIds.map((role) => {
+        const a = audits[role] || {};
+        const passed = Boolean(a.passed);
+        const cacheMode = String(a.cache_hint_mode || '');
+        const cacheLabel = cacheMode ? tr(`profiles.cache.${cacheMode}`, cacheMode, cacheMode) : '—';
+        const warns = Array.isArray(a.warnings) && a.warnings.length > 0
+          ? a.warnings.join('; ')
+          : tr('profiles.audits.no_warnings', 'Engine capabilities match profile requirements.', 'エンジンの機能とプロファイル要件が一致しています。');
+        return `<div class="surface-row">
+          <div class="surface-row-top">
+            <div class="surface-row-title">
+              <span>${esc(role)}</span>
+              <span class="status-pill ${passed ? 'ok' : 'warn'}">${esc(passed ? tr('profiles.audits.passed', 'Passed', '合格') : tr('profiles.audits.warning', 'Warning', '警告'))}</span>
+            </div>
+          </div>
+          <div class="meta-line">${esc(tr('profiles.field.cache_hint.title', 'Prompt cache strategy', 'プロンプトキャッシュ方式'))}: ${esc(cacheLabel)} · ${esc(warns)}</div>
+        </div>`;
+      }).join('')
+      : `<div class="surface-empty">${esc(tr('profiles.audits.empty', 'No role audits available.', 'ロール監査データがありません。'))}</div>`;
+
+    return `
+      <div class="page-head">
+        <div class="page-head-main">
+          <div class="page-title">${esc(tr('profiles.tab.engines', 'Engines & Role Audits', 'エンジンとロール監査'))}</div>
+          <div class="page-subtitle">${esc(tr('profiles.subtitle', 'Tune how each model edits files, manages context, runs tools, and enforces reviews.', 'モデルごとのファイル編集方式、コンテキスト管理、ツール制限、レビュー基準を調整します。'))}</div>
         </div>
-        ${proposalFiltersHTML}
-        <div class="ops-group">${proposalsHTML}</div>
+        <div class="page-head-actions">
+          <button type="button" class="btn ghost sm" data-action="profiles-open-settings-models">${ico('sliders', 13)}<span>${esc(tr('settings.title', 'Settings', '設定'))} → ${esc(tr('settings.section.models', 'Models', 'モデル'))}</span></button>
+        </div>
       </div>
-      <div>
-        <div class="sb-head"><span>KNOWLEDGE HYGIENE · Facts (7-day undo window)</span><span class="tabular">${facts.length} reversible</span></div>
-        <div class="ops-group">${factsHTML}</div>
+      <section class="section-block">
+        <div class="section-head"><span>${esc(tr('profiles.overrides.title', 'Active Feature Slot Overrides', '有効な機能スロット上書き'))}</span><span class="section-meta">${overrideEntries.length}</span></div>
+        <div class="surface-list">${overridesHTML}</div>
+      </section>
+      <section class="section-block">
+        <div class="section-head"><span>${esc(tr('profiles.engines.title', 'Configured Engines', '設定済みエンジン'))}</span><span class="section-meta">${engineIds.length}</span></div>
+        <div class="surface-list">${enginesHTML}</div>
+      </section>
+      <section class="section-block">
+        <div class="section-head"><span>${esc(tr('profiles.audits.title', 'Role Compatibility Audits', 'ロール互換性監査'))}</span><span class="section-meta">${roleIds.length}</span></div>
+        <div class="surface-list">${auditsHTML}</div>
+      </section>`;
+  }
+
+  function renderProfileSwitch(fieldPath, checked, label) {
+    return `<button type="button" class="switch-btn${checked ? ' is-on' : ''}" role="switch" aria-checked="${checked ? 'true' : 'false'}" aria-label="${esc(label)}" data-action="profile-toggle" data-profile-field="${esc(fieldPath)}"><span class="switch-thumb"></span></button>`;
+  }
+
+  function renderProfileEditorPane(selected, pd) {
+    const draft = state.profileDraft || cloneProfileEffective(selected.effective);
+    const es = draft.edit_strategy || {};
+    const cp = draft.context_policy || {};
+    const tp = draft.tool_preset || {};
+    const wp = draft.workflow_policy || {};
+    const ep = draft.engine_passthrough || {};
+    const po = draft.prompt_overlay || {};
+
+    const metaParts = [];
+    if (selected.effective && selected.effective.inherits) {
+      metaParts.push(esc(tr('profiles.inherits', 'Inherits from {parent}', '継承元: {parent}', { parent: selected.effective.inherits })));
+    }
+    if (Array.isArray(selected.bound_models) && selected.bound_models.length > 0) {
+      const mList = selected.bound_models.map((bm) => `${bm.display_name || bm.model_id} (${bm.engine_id})`).join(', ');
+      metaParts.push(`${esc(tr('profiles.bound_models', 'Bound models', '紐づくモデル'))}: ${esc(mList)}`);
+    }
+    if (Array.isArray(selected.assigned_roles) && selected.assigned_roles.length > 0) {
+      metaParts.push(`${esc(tr('profiles.assigned_roles', 'Assigned roles', '割り当てロール'))}: ${esc(selected.assigned_roles.join(', '))}`);
+    }
+
+    const editModeOpts = ['acp_native', 'fuzzy_4stage', 'hashline', 'v4a_apply_patch', 'read_only'].map((m) =>
+      `<option value="${m}"${es.mode === m ? ' selected' : ''}>${esc(tr(`profiles.edit_mode.${m}`, m, m))}</option>`
+    ).join('');
+    const reasoningOpts = ['preserve_all', 'purge_on_user_turn', 'none'].map((m) =>
+      `<option value="${m}"${ep.reasoning_trace_mode === m ? ' selected' : ''}>${esc(tr(`profiles.reasoning.${m}`, m, m))}</option>`
+    ).join('');
+
+    const toolPresetSeg = renderProfileSegGroup('tool_preset.preset', tp.preset || 'standard', [
+      { value: 'standard', label: tr('profiles.tool_preset.standard', 'Standard', '標準') },
+      { value: 'minimal', label: tr('profiles.tool_preset.minimal', 'Minimal', '最小限') }
+    ], tr('profiles.field.tool_preset.title', 'Tool set', 'ツールセット'));
+
+    const reviewStrictSeg = renderProfileSegGroup('workflow_policy.review_strictness', wp.review_strictness || 'standard', [
+      { value: 'standard', label: tr('profiles.review.standard', 'Standard', '標準') },
+      { value: 'strict', label: tr('profiles.review.strict', 'Strict', '厳格') },
+      { value: 'mandatory', label: tr('profiles.review.mandatory', 'Mandatory', '必須') }
+    ], tr('profiles.field.review_strictness.title', 'Review strictness', 'レビュー厳格度'));
+
+    const cacheHintSeg = renderProfileSegGroup('engine_passthrough.cache_hint_mode', ep.cache_hint_mode || 'implicit_prefix', [
+      { value: 'implicit_prefix', label: tr('profiles.cache.implicit_prefix', 'Automatic prefix cache', '自動プレフィックスキャッシュ') },
+      { value: 'explicit_breakpoints', label: tr('profiles.cache.explicit_breakpoints', 'Explicit cache breakpoints', '明示的キャッシュ区切り') }
+    ], tr('profiles.field.cache_hint.title', 'Prompt cache strategy', 'プロンプトキャッシュ方式'));
+
+    const activeMwSet = new Set(Array.isArray(wp.middleware) ? wp.middleware : []);
+    const allMwSet = new Set(Array.isArray(pd.middleware_ids) ? pd.middleware_ids : []);
+    for (const mwId of activeMwSet) allMwSet.add(mwId);
+    const mwIds = Array.from(allMwSet).filter(Boolean).sort();
+    const mwChecksHTML = mwIds.length > 0
+      ? `<div class="btn-row">${mwIds.map((mwId) => {
+        const chk = activeMwSet.has(mwId);
+        return `<label class="modal-check-row"><input type="checkbox" data-profile-field="workflow_policy.middleware" data-mw-id="${esc(mwId)}"${chk ? ' checked' : ''} /><span>${esc(mwId)}</span></label>`;
+      }).join('')}</div>`
+      : `<div class="meta-line">—</div>`;
+
+    const errorNoteHTML = state.profileSaveError
+      ? `<div class="profile-note err" role="alert">${esc(state.profileSaveError)}</div>`
+      : '';
+
+    return `
+      <div class="page-head">
+        <div class="page-head-main">
+          <div class="surface-row-title">
+            <span class="page-title">${esc(selected.profile_id)}</span>
+            <span class="status-pill ${selected.overridden ? 'aqua' : 'muted'}">${esc(selected.overridden ? tr('profiles.customized', 'Customized', 'カスタム済み') : tr('profiles.default_badge', 'Default', '既定'))}</span>
+          </div>
+          ${metaParts.length ? `<div class="meta-line">${metaParts.join(' · ')}</div>` : ''}
+        </div>
+        <div class="page-head-actions" id="profile-save-bar">${buildProfileSaveBarHTML(selected)}</div>
       </div>
-      <div>
-        <div class="sb-head"><span>ACTIVE ENGINES &amp; MODEL PROFILES (Layer A / B)</span>${overrideHeadBadge}</div>
-        <div class="ops-group">${overrideSummaryRow}${engineRows || '<div class="sb-empty">No engines configured.</div>'}${profRows}${auditRows}</div>
-      </div>
-      <div>
-        <div class="sb-head"><span>KNOWLEDGE FLAGS</span></div>
-        <div class="ops-group"><div class="list-row"><div class="row-main">
-          <div class="row-title">Stale terms &amp; grandfathered skills</div>
-          <div class="row-sub">stale: ${esc(staleTerms || 'none')} · grandfathered: ${esc(grandfathered || 'none')}</div>
-        </div></div></div>
+      ${errorNoteHTML}
+      <div class="profile-note">${esc(tr('profiles.kv_prefix_note', 'Changes apply to new turns and fresh workers; keep static prefixes stable to preserve KV prompt cache hits.', '変更は新しいターンとワーカーから適用されます。プロンプトキャッシュ効率を保つため、静的プレフィックスは安定した内容にしてください。'))}</div>
+
+      <section class="profile-section">
+        <div>
+          <div class="profile-section-title">${esc(tr('profiles.sec.edit.title', 'Editing & File Safety', 'ファイル編集と安全性'))}</div>
+          <div class="meta-line">${esc(tr('profiles.sec.edit.desc', 'Control how the model modifies files and guard against oversized or unreviewed shell edits.', 'モデルのファイル変更手段や1回あたりの編集上限、シェル経由の書き換え制限を設定します。'))}</div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.edit_mode.desc', 'Strategy used when applying code changes to workspace files.', 'ワークスペースのファイルへ変更を適用する方式。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <select class="field-select" data-profile-field="edit_strategy.mode" aria-label="${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}">${editModeOpts}</select>
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.max_edit_lines.title', 'Max lines per edit', '1回あたりの最大編集行数'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.max_edit_lines.desc', 'Maximum lines changed in a single edit call (0 disables the cap).', '1回の編集呼び出しで変更できる最大行数（0 で上限なし）。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="0" class="field-input tabular" data-profile-field="edit_strategy.max_single_edit_lines" value="${esc(String(es.max_single_edit_lines ?? 0))}" aria-label="${esc(tr('profiles.field.max_edit_lines.title', 'Max lines per edit', '1回あたりの最大編集行数'))}" />
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.block_shell_mutation.title', 'Block file edits via shell', 'シェル経由のファイル変更を禁止'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.block_shell_mutation.desc', 'Prevent shell commands from rewriting files directly so edits stay auditable.', '編集履歴を追跡できるよう、シェルコマンドによる直接のファイル書き換えを阻止します。'))}</div>
+          </div>
+          <div class="setting-ctrl">${renderProfileSwitch('edit_strategy.block_shell_file_mutation', Boolean(es.block_shell_file_mutation), tr('profiles.field.block_shell_mutation.title', 'Block file edits via shell', 'シェル経由のファイル変更を禁止'))}</div>
+        </div>
+      </section>
+
+      <section class="profile-section">
+        <div>
+          <div class="profile-section-title">${esc(tr('profiles.sec.context.title', 'Context & Memory', 'コンテキストと記憶'))}</div>
+          <div class="meta-line">${esc(tr('profiles.sec.context.desc', 'Keep long sessions sharp by pruning stale tool outputs and handing off before the context window fills.', '古いツール出力の整理やコンテキスト上限前の引き継ぎによって、長いセッションでも精度を維持します。'))}</div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.handoff_pct.title', 'Context handoff threshold (%)', '引き継ぎ開始しきい値 (%)'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.handoff_pct.desc', 'Prompt a clean session handoff once context usage reaches this percentage (1–99).', 'コンテキスト使用率がこの割合に達したら新しいセッションへの引き継ぎを促します（1〜99）。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="1" max="99" class="field-input tabular" data-profile-field="context_policy.handoff_threshold_pct" value="${esc(String(cp.handoff_threshold_pct ?? 75))}" aria-label="${esc(tr('profiles.field.handoff_pct.title', 'Context handoff threshold (%)', '引き継ぎ開始しきい値 (%)'))}" />
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.prune_turns.title', 'Prune tool output after turns', 'ツール出力を圧縮するターン数'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.prune_turns.desc', 'Compact older tool outputs after this many turns (0 disables pruning).', '指定ターン数を過ぎた古いツール出力を圧縮します（0 で無効）。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="0" class="field-input tabular" data-profile-field="context_policy.prune_after_turns" value="${esc(String(cp.prune_after_turns ?? 0))}" aria-label="${esc(tr('profiles.field.prune_turns.title', 'Prune tool output after turns', 'ツール出力を圧縮するターン数'))}" />
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.max_skills.title', 'Max active skills', '同時有効スキルの上限'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.max_skills.desc', 'Maximum number of skill guides loaded simultaneously in a session.', '1つのセッションで同時に読み込むスキルガイドの最大数。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="0" class="field-input tabular" data-profile-field="context_policy.max_active_skills" value="${esc(String(cp.max_active_skills ?? 0))}" aria-label="${esc(tr('profiles.field.max_skills.title', 'Max active skills', '同時有効スキルの上限'))}" />
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.prefix_sharing.title', 'Share prompt prefix with subtasks', 'サブタスクとプレフィックスを共有'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.prefix_sharing.desc', 'Reuse the parent session static prompt prefix in spawned subtasks to speed up KV caching.', '子タスクで親セッションと同じ静的プレフィックスを再利用し、キャッシュヒット率を高めます。'))}</div>
+          </div>
+          <div class="setting-ctrl">${renderProfileSwitch('context_policy.subtask_prefix_sharing', Boolean(cp.subtask_prefix_sharing), tr('profiles.field.prefix_sharing.title', 'Share prompt prefix with subtasks', 'サブタスクとプレフィックスを共有'))}</div>
+        </div>
+      </section>
+
+      <section class="profile-section">
+        <div>
+          <div class="profile-section-title">${esc(tr('profiles.sec.tools.title', 'Tools & Output', 'ツールと出力'))}</div>
+          <div class="meta-line">${esc(tr('profiles.sec.tools.desc', 'Limit the exposed tool surface and keep noisy command output within readable bounds.', 'モデルに公開するツール構成と、コマンド出力の最大行数を管理します。'))}</div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.tool_preset.title', 'Tool set', 'ツールセット'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.tool_preset.desc', 'Choose between the full standard toolkit or a minimal low-distraction tool surface.', '標準のフルツール群か、最小限のツールセットかを選択します。'))}</div>
+          </div>
+          <div class="setting-ctrl">${toolPresetSeg}</div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.tool_output_lines.title', 'Max tool output lines', 'ツール出力の最大行数'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.tool_output_lines.desc', 'Truncate individual tool outputs beyond this many lines (0 for unlimited).', '1回のツール出力がこの行数を超えた場合に切り詰めます（0 で無制限）。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="0" class="field-input tabular" data-profile-field="tool_preset.tool_output_max_lines" value="${esc(String(tp.tool_output_max_lines ?? 0))}" aria-label="${esc(tr('profiles.field.tool_output_lines.title', 'Max tool output lines', 'ツール出力の最大行数'))}" />
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.native_shell_fatal.title', 'Treat blocked native shell as fatal', '禁止された標準シェル呼び出しを即座に遮断'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.native_shell_fatal.desc', 'Immediately stop a turn if the model attempts a disallowed native shell call.', 'モデルが禁止されたネイティブシェルを実行しようとした際、ターンを即座に停止します。'))}</div>
+          </div>
+          <div class="setting-ctrl">${renderProfileSwitch('tool_preset.native_shell_deny_fatal', Boolean(tp.native_shell_deny_fatal), tr('profiles.field.native_shell_fatal.title', 'Treat blocked native shell as fatal', '禁止された標準シェル呼び出しを即座に遮断'))}</div>
+        </div>
+      </section>
+
+      <section class="profile-section">
+        <div>
+          <div class="profile-section-title">${esc(tr('profiles.sec.workflow.title', 'Workflow & Review', 'ワークフローとレビュー'))}</div>
+          <div class="meta-line">${esc(tr('profiles.sec.workflow.desc', 'Require upfront planning on larger edits, break error loops early, and set code review rigor.', '大規模変更時の事前計画、エラーの繰り返し検知、コードレビューの厳格さを設定します。'))}</div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.plan_above_files.title', 'Require plan above files', '計画を必須とするファイル数'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.plan_above_files.desc', 'Ask the model to outline a plan before touching more than this many files (0 disables).', 'この数より多くのファイルを変更する前に事前計画を求めます（0 で無効）。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="0" class="field-input tabular" data-profile-field="workflow_policy.require_plan_above_files" value="${esc(String(wp.require_plan_above_files ?? 0))}" aria-label="${esc(tr('profiles.field.plan_above_files.title', 'Require plan above files', '計画を必須とするファイル数'))}" />
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.replan_errors.title', 'Replan after repeated errors', '同一エラーで再計画する回数'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.replan_errors.desc', 'Trigger a fresh approach after hitting the same error this many times (0 disables).', '同じエラーがこの回数連続したらアプローチの見直しを促します（0 で無効）。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <input type="number" min="0" class="field-input tabular" data-profile-field="workflow_policy.max_same_error_before_replan" value="${esc(String(wp.max_same_error_before_replan ?? 0))}" aria-label="${esc(tr('profiles.field.replan_errors.title', 'Replan after repeated errors', '同一エラーで再計画する回数'))}" />
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.review_strictness.title', 'Review strictness', 'レビュー厳格度'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.review_strictness.desc', 'How strictly cross-model verification gates inspect changes before completion.', '完了前にクロスモデル検証ゲートが変更をチェックする厳しさ。'))}</div>
+          </div>
+          <div class="setting-ctrl">${reviewStrictSeg}</div>
+        </div>
+        <div class="profile-field-row is-stacked">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.middleware.title', 'Active middleware', '有効なミドルウェア'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.middleware.desc', 'Optional processing hooks enabled for turns using this profile.', 'このプロファイルを使用するターンで有効化する処理フック。'))}</div>
+          </div>
+          ${mwChecksHTML}
+        </div>
+      </section>
+
+      <section class="profile-section">
+        <div>
+          <div class="profile-section-title">${esc(tr('profiles.sec.advanced.title', 'Engine Passthrough & Prompt Overlay', 'エンジン連携とプロンプト追加'))}</div>
+          <div class="meta-line">${esc(tr('profiles.sec.advanced.desc', 'Low-level reasoning trace, caching hints, and custom static or dynamic prompt instructions.', '思考トレースの扱い、キャッシュヒント、静的・動的な追加プロンプトを設定します。'))}</div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.reasoning_mode.title', 'Reasoning trace retention', '思考トレースの保持'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.reasoning_mode.desc', 'How prior model thinking blocks are passed back on subsequent turns.', '後続ターンで過去の思考ブロックをどのように引き継ぐかを指定します。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <select class="field-select" data-profile-field="engine_passthrough.reasoning_trace_mode" aria-label="${esc(tr('profiles.field.reasoning_mode.title', 'Reasoning trace retention', '思考トレースの保持'))}">${reasoningOpts}</select>
+          </div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.cache_hint.title', 'Prompt cache strategy', 'プロンプトキャッシュ方式'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.cache_hint.desc', 'Hint style sent to the engine for KV cache reuse.', 'エンジンに伝える KV キャッシュ再利用ヒントの方式。'))}</div>
+          </div>
+          <div class="setting-ctrl">${cacheHintSeg}</div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.force_tool_auto.title', 'Force automatic tool choice', 'ツール選択を自動に固定'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.force_tool_auto.desc', 'Always send tool_choice=auto to avoid engine-specific forced tool loops.', 'エンジン固有のツール呼び出しループを防ぐため、常に tool_choice=auto を指定します。'))}</div>
+          </div>
+          <div class="setting-ctrl">${renderProfileSwitch('engine_passthrough.force_tool_choice_auto', Boolean(ep.force_tool_choice_auto), tr('profiles.field.force_tool_auto.title', 'Force automatic tool choice', 'ツール選択を自動に固定'))}</div>
+        </div>
+        <div class="profile-field-row">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.disable_native_tools.title', 'Disable engine built-in tools', 'エンジン内蔵ツールを無効化'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.disable_native_tools.desc', 'Route all file and command work exclusively through ace-lab MCP tools.', 'すべてのファイル操作やコマンド実行を ace-lab MCP ツール経由のみに統一します。'))}</div>
+          </div>
+          <div class="setting-ctrl">${renderProfileSwitch('engine_passthrough.disable_native_tools', Boolean(ep.disable_native_tools), tr('profiles.field.disable_native_tools.title', 'Disable engine built-in tools', 'エンジン内蔵ツールを無効化'))}</div>
+        </div>
+        <div class="profile-field-row is-stacked">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.static_prefix.title', 'Static prefix addendum', '静的プレフィックス追記'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.static_prefix.desc', 'Appended to the cacheable system prefix at session start.', 'セッション開始時のキャッシュ可能なシステムプロンプト末尾に追記されます。'))}</div>
+          </div>
+          <textarea class="field-textarea mono" rows="4" data-profile-field="prompt_overlay.static_prefix_addendum" aria-label="${esc(tr('profiles.field.static_prefix.title', 'Static prefix addendum', '静的プレフィックス追記'))}">${esc(po.static_prefix_addendum || '')}</textarea>
+        </div>
+        <div class="profile-field-row is-stacked">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('profiles.field.dynamic_tail.title', 'Dynamic tail re-anchor', '動的テール再固定テキスト'))}</div>
+            <div class="setting-desc">${esc(tr('profiles.field.dynamic_tail.desc', 'Injected near the latest user turn. Allowed placeholders: {project_monograms}, {worktree_path}, {target_paths}, {gate_names}, {remaining_strikes}.', '最新ターン付近に挿入されます。使用可能な変数: {project_monograms}, {worktree_path}, {target_paths}, {gate_names}, {remaining_strikes}。'))}</div>
+          </div>
+          <textarea class="field-textarea mono" rows="4" data-profile-field="prompt_overlay.dynamic_tail_reanchor" aria-label="${esc(tr('profiles.field.dynamic_tail.title', 'Dynamic tail re-anchor', '動的テール再固定テキスト'))}">${esc(po.dynamic_tail_reanchor || '')}</textarea>
+        </div>
+      </section>`;
+  }
+
+  function renderProfileRailItem(p, selectedId) {
+    const id = String(p.profile_id || '');
+    const active = id === selectedId;
+    const subParts = [];
+    if (Array.isArray(p.bound_models) && p.bound_models.length > 0) {
+      subParts.push(p.bound_models.map((bm) => `${bm.display_name || bm.model_id} (${bm.engine_id})`).join(', '));
+    }
+    if (Array.isArray(p.assigned_roles) && p.assigned_roles.length > 0) {
+      subParts.push(p.assigned_roles.join(', '));
+    }
+    const custPill = p.overridden
+      ? `<span class="status-pill aqua">${esc(tr('profiles.customized', 'Customized', 'カスタム済み'))}</span>`
+      : '';
+    return `<button type="button" class="profiles-rail-item${active ? ' active' : ''}" data-action="select-profile" data-profile-id="${esc(id)}" aria-current="${active ? 'true' : 'false'}">
+      <span class="profiles-rail-item-title"><span>${esc(id)}</span>${custPill}</span>
+      ${subParts.length ? `<span class="profiles-rail-item-sub">${esc(subParts.join(' · '))}</span>` : ''}
+    </button>`;
+  }
+
+  function renderProfilesView() {
+    const host = el('profiles-host');
+    if (!host) return;
+    const pd = state.profilesData;
+    if (!pd) {
+      host.innerHTML = `<div class="profiles-detail-pane"><div class="profiles-detail-inner"><div class="surface-empty">${esc(tr('profiles.loading', 'Loading model profiles…', 'モデルプロファイルを読み込み中…'))}</div></div></div>`;
+      return;
+    }
+
+    const prevRail = typeof host.querySelector === 'function' ? host.querySelector('.profiles-rail') : null;
+    const prevPane = typeof host.querySelector === 'function' ? host.querySelector('.profiles-detail-pane') : null;
+    const prevRailScroll = prevRail ? Number(prevRail.scrollTop || 0) : 0;
+    const prevPaneScroll = prevPane ? Number(prevPane.scrollTop || 0) : 0;
+
+    const profilesList = Array.isArray(pd.profiles) ? pd.profiles : [];
+    const activeModels = profilesList.filter((p) => p && !p.is_base_template);
+    const baseTemplates = profilesList.filter((p) => p && p.is_base_template);
+    const subtab = state.profilesSubtab === 'engines' ? 'engines' : 'profiles';
+
+    const selected = findSelectedProfile();
+    if (selected) {
+      if (state.selectedProfileId !== selected.profile_id || profileDraftOwnerId !== selected.profile_id) {
+        state.selectedProfileId = selected.profile_id;
+        state.profileDraft = cloneProfileEffective(selected.effective);
+        profileDraftOwnerId = selected.profile_id;
+        state.profileDirty = false;
+        state.profileSaveState = 'idle';
+        state.profileSaveError = '';
+      } else if (!state.profileDraft || !state.profileDirty) {
+        state.profileDraft = cloneProfileEffective(selected.effective);
+        profileDraftOwnerId = selected.profile_id;
+      }
+    }
+
+    const selectedId = selected ? selected.profile_id : '';
+    const subtabSwitchHTML = `<div class="seg-group" role="tablist" aria-label="${esc(tr('profiles.title', 'Model Profiles', 'モデルプロファイル'))}">
+      <button type="button" class="seg-btn${subtab !== 'engines' ? ' active' : ''}" role="tab" aria-selected="${subtab !== 'engines' ? 'true' : 'false'}" data-action="profiles-subtab" data-subtab="profiles">${esc(tr('profiles.tab.profiles', 'Behavior Profiles', '動作プロファイル'))}</button>
+      <button type="button" class="seg-btn${subtab === 'engines' ? ' active' : ''}" role="tab" aria-selected="${subtab === 'engines' ? 'true' : 'false'}" data-action="profiles-subtab" data-subtab="engines">${esc(tr('profiles.tab.engines', 'Engines & Role Audits', 'エンジンとロール監査'))}</button>
+    </div>`;
+
+    let railListHTML = '';
+    if (subtab !== 'engines') {
+      const activeGroupHTML = `<div class="profiles-rail-group">
+        <div class="profiles-rail-group-label">${esc(tr('profiles.active_models', 'Active Models', '使用中のモデル'))}</div>
+        ${activeModels.length
+          ? activeModels.map((p) => renderProfileRailItem(p, selectedId)).join('')
+          : `<div class="surface-empty">${esc(tr('profiles.empty', 'No behavior profiles configured.', '動作プロファイルが設定されていません。'))}</div>`}
       </div>`;
+      const baseOpen = baseTemplates.some((p) => p.profile_id === selectedId);
+      const baseGroupHTML = baseTemplates.length > 0
+        ? `<details class="profiles-rail-group"${baseOpen ? ' open' : ''}>
+            <summary class="profiles-rail-group-label" style="cursor:pointer;">${esc(tr('profiles.base_templates', 'Base Templates', 'ベーステンプレート'))} (${baseTemplates.length})</summary>
+            ${baseTemplates.map((p) => renderProfileRailItem(p, selectedId)).join('')}
+          </details>`
+        : '';
+      railListHTML = `${activeGroupHTML}${baseGroupHTML}`;
+    }
+
+    let detailHTML = '';
+    if (subtab === 'engines') {
+      detailHTML = renderProfilesEnginesTab(pd);
+    } else if (selected) {
+      detailHTML = renderProfileEditorPane(selected, pd);
+    } else {
+      detailHTML = `<div class="surface-empty">${esc(profilesList.length ? tr('profiles.select_prompt', 'Select a profile from the list to inspect or customize its behavior.', '左の一覧からプロファイルを選択して設定を確認・編集します。') : tr('profiles.empty', 'No behavior profiles configured.', '動作プロファイルが設定されていません。'))}</div>`;
+    }
+
+    host.innerHTML = `<div class="profiles-shell">
+      <aside class="profiles-rail" aria-label="${esc(tr('profiles.title', 'Model Profiles', 'モデルプロファイル'))}">
+        ${subtabSwitchHTML}
+        ${railListHTML}
+      </aside>
+      <div class="profiles-detail-pane">
+        <div class="profiles-detail-inner">${detailHTML}</div>
+      </div>
+    </div>`;
+
+    const nextRail = typeof host.querySelector === 'function' ? host.querySelector('.profiles-rail') : null;
+    const nextPane = typeof host.querySelector === 'function' ? host.querySelector('.profiles-detail-pane') : null;
+    if (nextRail) nextRail.scrollTop = prevRailScroll;
+    if (nextPane) nextPane.scrollTop = prevPaneScroll;
   }
 
   /* ===== Borderless Operate Settings View (#view-settings) ===== */
@@ -2433,7 +3801,8 @@
                   <div class="setting-desc">${esc(tr('settings.section.system_desc', 'Inspect workspace runtime details and reset all saved preferences.', 'ランタイム情報を確認し、保存済み設定を初期化します。'))}</div>
                 </div>
                 <div class="setting-ctrl">
-                  <button type="button" class="btn ghost sm" data-action="settings-open-ops">${esc(tr('settings.system.inspect_ops', 'Inspect engines & profiles → Operations', 'エンジンとプロファイルを確認 → 運用'))}</button>
+                  <button type="button" class="btn ghost sm" data-action="settings-open-profiles">${esc(tr('settings.system.open_profiles', 'Open Model Profiles', 'モデルプロファイルを開く'))}</button>
+                  <button type="button" class="btn ghost sm" data-action="settings-open-tasks">${esc(tr('settings.system.open_tasks', 'Open Scheduled Tasks', '定期タスクを開く'))}</button>
                 </div>
               </div>
               <div class="setting-row">
@@ -2546,10 +3915,31 @@
     }
   });
 
-  AceLab.registerView('ops', {
-    render: renderOpsView,
+  AceLab.registerView('tasks', {
+    render: renderTasksView,
     onActivate: () => {
-      AceLab.loadOps().catch((err) => showToast(err.message, true));
+      AceLab.loadTasks().catch((err) => showToast(err.message, true));
+    }
+  });
+
+  AceLab.registerView('ops', {
+    render: renderTasksView,
+    onActivate: () => {
+      AceLab.loadTasks().catch((err) => showToast(err.message, true));
+    }
+  });
+
+  AceLab.registerView('knowledge', {
+    render: renderKnowledgeView,
+    onActivate: () => {
+      AceLab.loadKnowledge().catch((err) => showToast(err.message, true));
+    }
+  });
+
+  AceLab.registerView('profiles', {
+    render: renderProfilesView,
+    onActivate: () => {
+      AceLab.loadProfiles().catch((err) => showToast(err.message, true));
     }
   });
 
@@ -2560,6 +3950,18 @@
       loadSettings().catch((err) => showToast(err.message, true));
     }
   });
+
+  function refreshTasksAndOps() {
+    const opsP = typeof AceLab.loadOps === 'function' ? AceLab.loadOps().catch(() => {}) : Promise.resolve();
+    const tasksP = typeof AceLab.loadTasks === 'function' ? AceLab.loadTasks() : Promise.resolve();
+    return Promise.all([tasksP, opsP]);
+  }
+
+  function refreshKnowledgeAndOps() {
+    const opsP = typeof AceLab.loadOps === 'function' ? AceLab.loadOps().catch(() => {}) : Promise.resolve();
+    const kP = typeof AceLab.loadKnowledge === 'function' ? AceLab.loadKnowledge() : Promise.resolve();
+    return Promise.all([kP, opsP]);
+  }
 
   AceLab.registerActions({
     'scroll-to-now': () => {
@@ -2620,88 +4022,699 @@
       state.selectedRunId = null;
       renderFlowView();
     },
-    'undo-fact': (target) => {
-      const sha = target.dataset.sha || '';
-      const projectID = target.dataset.projectId || '';
-      const isGlobal = sha.startsWith('global:') || !projectID || projectID === 'global';
-      apiFetch(`/api/v1/facts/${encodeURIComponent(sha)}/undo`, {
-        method: 'POST',
-        json: { project_id: projectID }
-      }).then(() => {
-        showToast(isGlobal ? 'Reverted global fact' : 'Reverted .ace/facts.md commit');
-        return AceLab.loadOps();
-      }).catch((err) => showToast(err.message, true));
+    /* --- Scheduled Tasks Actions --- */
+    'tasks-refresh': () => {
+      refreshTasksAndOps().catch((err) => showToast(err.message, true));
     },
-    'filter-proposals': (target) => {
-      const next = String((target && target.dataset && target.dataset.source) || 'all').trim() || 'all';
-      proposalSourceFilter = next;
-      if (state.view === 'ops') renderOpsView();
-    },
-    'ops-reflect': (target) => {
-      if (opsReflectRunning || (target && target.disabled)) return;
-      opsReflectRunning = true;
-      if (state.view === 'ops') renderOpsView();
-      apiFetch('/api/v1/ops/reflect', {
+    'tasks-run-gc': (target) => {
+      if (tasksGCRunning || (target && target.disabled)) return;
+      tasksGCRunning = true;
+      renderTasksView();
+      apiFetch('/api/v1/ops/gc', {
         method: 'POST',
         json: {}
       }).then((res) => {
+        tasksGCRunning = false;
+        const blobs = Number((res && res.blobs_deleted) || 0);
+        const checkpoints = Number((res && res.checkpoints_pruned) || 0);
+        showToast(tr('tasks.gc_done_toast', 'Maintenance complete: {blobs} blobs removed, {checkpoints} checkpoints pruned', 'メンテナンス完了: ブロブ {blobs} 件削除、チェックポイント {checkpoints} 件整理', { blobs, checkpoints }));
+        renderTasksView();
+      }).catch((err) => {
+        tasksGCRunning = false;
+        showToast(err.message, true);
+        renderTasksView();
+      });
+    },
+    'tasks-set-filter': (target) => {
+      const next = String((target && target.dataset && target.dataset.filter) || 'all').trim() || 'all';
+      state.tasksFilter = next;
+      renderTasksView();
+    },
+    'toggle-task-enabled': (target) => {
+      const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
+      if (!id || pendingTaskOps.has(id)) return;
+      const data = state.tasksData || state.opsData;
+      const jobs = data && Array.isArray(data.scheduled_jobs) ? data.scheduled_jobs : [];
+      const job = jobs.find((j) => j && j.id === id);
+      if (!job) return;
+      pendingTaskOps.add(id);
+      renderTasksView();
+      apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        json: { enabled: !Boolean(job.enabled) }
+      }).then(() => {
+        pendingTaskOps.delete(id);
+        showToast(tr('tasks.saved_toast', 'Task settings saved', 'タスク設定を保存しました'));
+        return refreshTasksAndOps();
+      }).catch((err) => {
+        pendingTaskOps.delete(id);
+        showToast(err.message, true);
+        renderTasksView();
+      });
+    },
+    'run-task-now': (target) => {
+      const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
+      if (!(state.runningTasks instanceof Set)) state.runningTasks = new Set();
+      if (!id || (target && target.disabled) || state.runningTasks.has(id)) return;
+      state.runningTasks.add(id);
+      renderTasksView();
+      apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/run`, {
+        method: 'POST',
+        json: {}
+      }).then((res) => {
+        state.runningTasks.delete(id);
+        const ok = res && res.status === 'ok';
+        showToast(
+          ok
+            ? tr('tasks.run_ok_toast', 'Task finished successfully', 'タスクが正常に完了しました')
+            : tr('tasks.run_failed_toast', 'Task finished with errors', 'タスクがエラーで終了しました'),
+          !ok
+        );
+        return refreshTasksAndOps();
+      }).catch((err) => {
+        state.runningTasks.delete(id);
+        showToast(err.message, true);
+        return refreshTasksAndOps().catch(() => renderTasksView());
+      });
+    },
+    'toggle-task-config': (target) => {
+      const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
+      if (!id) return;
+      state.editingTaskId = state.editingTaskId === id ? null : id;
+      renderTasksView();
+    },
+    'save-task-config': (target) => {
+      const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
+      if (!id || pendingTaskOps.has(id)) return;
+      const schedEl = el('task-edit-schedule');
+      const descEl = el('task-edit-desc');
+      const payload = { description: descEl ? String(descEl.value || '') : '' };
+      if (schedEl) {
+        payload.schedule = String(schedEl.value || '').trim();
+      }
+      pendingTaskOps.add(id);
+      renderTasksView();
+      apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        json: payload
+      }).then(() => {
+        pendingTaskOps.delete(id);
+        showToast(tr('tasks.saved_toast', 'Task settings saved', 'タスク設定を保存しました'));
+        return refreshTasksAndOps();
+      }).catch((err) => {
+        pendingTaskOps.delete(id);
+        showToast(err.message, true);
+        renderTasksView();
+      });
+    },
+    'reset-task-config': (target) => {
+      const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
+      if (!id || pendingTaskOps.has(id)) return;
+      pendingTaskOps.add(id);
+      renderTasksView();
+      apiFetch(`/api/v1/tasks/${encodeURIComponent(id)}/override`, {
+        method: 'DELETE'
+      }).then(() => {
+        pendingTaskOps.delete(id);
+        showToast(tr('tasks.reset_toast', 'Task reset to config defaults', 'タスクを既定設定に戻しました'));
+        return refreshTasksAndOps();
+      }).catch((err) => {
+        pendingTaskOps.delete(id);
+        showToast(err.message, true);
+        renderTasksView();
+      });
+    },
+    'resolve-incident': (target) => {
+      const jobId = String((target && target.dataset && target.dataset.jobId) || '').trim();
+      if (!jobId || pendingIncidentOps.has(jobId)) return;
+      pendingIncidentOps.add(jobId);
+      renderTasksView();
+      apiFetch(`/api/v1/incidents/${encodeURIComponent(jobId)}/resolve`, {
+        method: 'POST',
+        json: {}
+      }).then(() => {
+        pendingIncidentOps.delete(jobId);
+        showToast(tr('tasks.resolved_toast', 'Incident marked resolved', 'インシデントを解決済みにしました'));
+        return refreshTasksAndOps();
+      }).catch((err) => {
+        pendingIncidentOps.delete(jobId);
+        showToast(err.message, true);
+        renderTasksView();
+      });
+    },
+    /* --- Knowledge Actions --- */
+    'knowledge-refresh': () => {
+      refreshKnowledgeAndOps().catch((err) => showToast(err.message, true));
+    },
+    'knowledge-subtab': (target) => {
+      const next = String((target && target.dataset && target.dataset.subtab) || 'proposals').trim();
+      if (!['proposals', 'facts', 'rules'].includes(next)) return;
+      state.knowledgeSubtab = next;
+      if (typeof AceLab.syncViewHash === 'function') {
+        AceLab.syncViewHash('knowledge', { subtab: next });
+      }
+      renderKnowledgeView();
+    },
+    'filter-proposal-status': (target) => {
+      const next = String((target && target.dataset && target.dataset.status) || 'pending').trim() || 'pending';
+      state.proposalStatusFilter = next;
+      renderKnowledgeView();
+    },
+    'filter-proposals': (target) => {
+      const next = String((target && target.dataset && target.dataset.source) || 'all').trim() || 'all';
+      state.proposalSourceFilter = next;
+      if (state.view === 'knowledge') renderKnowledgeView();
+    },
+    'ops-reflect': (target) => {
+      if (opsReflectRunning || (target && target.disabled)) return;
+      const selEl = el('knowledge-reflect-project');
+      const pid = selEl ? String(selEl.value || '').trim() : String(reflectProjectId || '').trim();
+      reflectProjectId = pid;
+      opsReflectRunning = true;
+      if (state.view === 'knowledge') renderKnowledgeView();
+      apiFetch('/api/v1/ops/reflect', {
+        method: 'POST',
+        json: pid ? { project_id: pid } : {}
+      }).then((res) => {
         opsReflectRunning = false;
         showToast(formatReflectToast(res));
-        return AceLab.loadOps();
+        return refreshKnowledgeAndOps();
       }).catch((err) => {
         opsReflectRunning = false;
         showToast(formatProposalActionError('Reflect', err), true);
-        if (state.view === 'ops') renderOpsView();
+        if (state.view === 'knowledge') renderKnowledgeView();
+      });
+    },
+    'edit-proposal': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id) return;
+      state.editingProposalId = id;
+      renderKnowledgeView();
+    },
+    'cancel-proposal-edit': () => {
+      state.editingProposalId = null;
+      renderKnowledgeView();
+    },
+    'save-proposal-edit': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || pendingProposalOps.has(id)) return;
+      const titleEl = el('prop-edit-title');
+      const cueEl = el('prop-edit-cue');
+      const lessonEl = el('prop-edit-lesson');
+      const confEl = el('prop-edit-confidence');
+      pendingProposalOps.add(id);
+      renderKnowledgeView();
+      apiFetch(`/api/v1/proposals/${encodeURIComponent(id)}`, {
+        method: 'PATCH',
+        json: {
+          title: titleEl ? String(titleEl.value || '').trim() : '',
+          cue: cueEl ? String(cueEl.value || '').trim() : '',
+          lesson: lessonEl ? String(lessonEl.value || '').trim() : '',
+          confidence: confEl ? String(confEl.value || 'medium').trim() : 'medium'
+        }
+      }).then(() => {
+        pendingProposalOps.delete(id);
+        state.editingProposalId = null;
+        showToast(tr('knowledge.proposal.saved_toast', 'Proposal updated and re-linted', '提案を更新して再検査しました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => {
+        pendingProposalOps.delete(id);
+        showToast(formatProposalActionError('Save', err), true);
+        renderKnowledgeView();
       });
     },
     'approve-proposal': (target) => {
       const id = String((target && target.dataset && target.dataset.id) || '').trim();
       if (!id || (target && target.disabled) || pendingProposalOps.has(id)) return;
       pendingProposalOps.add(id);
-      if (state.view === 'ops') renderOpsView();
+      if (state.view === 'knowledge') renderKnowledgeView();
       apiFetch(`/api/v1/proposals/${encodeURIComponent(id)}/approve`, {
         method: 'POST',
         json: {}
       }).then((res) => {
         pendingProposalOps.delete(id);
         const ref = res && res.applied_ref ? ` (${res.applied_ref})` : '';
-        showToast(`Proposal approved${ref}`);
-        return AceLab.loadOps();
+        showToast(`${tr('knowledge.proposal.approved_toast', 'Proposal approved', '提案を承認しました')}${ref}`);
+        return refreshKnowledgeAndOps();
       }).catch((err) => {
         pendingProposalOps.delete(id);
         showToast(formatProposalActionError('Approve', err), true);
         if (err && (err.status === 409 || err.status === 422)) {
-          return AceLab.loadOps().catch(() => {
-            if (state.view === 'ops') renderOpsView();
+          return refreshKnowledgeAndOps().catch(() => {
+            if (state.view === 'knowledge') renderKnowledgeView();
           });
         }
-        if (state.view === 'ops') renderOpsView();
+        if (state.view === 'knowledge') renderKnowledgeView();
       });
     },
     'reject-proposal': (target) => {
       const id = String((target && target.dataset && target.dataset.id) || '').trim();
       if (!id || (target && target.disabled) || pendingProposalOps.has(id)) return;
       pendingProposalOps.add(id);
-      if (state.view === 'ops') renderOpsView();
+      if (state.view === 'knowledge') renderKnowledgeView();
       apiFetch(`/api/v1/proposals/${encodeURIComponent(id)}/reject`, {
         method: 'POST',
         json: {}
       }).then(() => {
         pendingProposalOps.delete(id);
-        showToast('Proposal rejected');
-        return AceLab.loadOps();
+        showToast(tr('knowledge.proposal.rejected_toast', 'Proposal rejected', '提案を却下しました'));
+        return refreshKnowledgeAndOps();
       }).catch((err) => {
         pendingProposalOps.delete(id);
         showToast(formatProposalActionError('Reject', err), true);
         if (err && (err.status === 409 || err.status === 422)) {
-          return AceLab.loadOps().catch(() => {
-            if (state.view === 'ops') renderOpsView();
+          return refreshKnowledgeAndOps().catch(() => {
+            if (state.view === 'knowledge') renderKnowledgeView();
           });
         }
-        if (state.view === 'ops') renderOpsView();
+        if (state.view === 'knowledge') renderKnowledgeView();
+      });
+    },
+    'toggle-add-fact': () => {
+      state.addingFactOpen = !Boolean(state.addingFactOpen);
+      renderKnowledgeView();
+    },
+    'submit-add-fact': () => {
+      const scopeEl = el('knowledge-fact-scope');
+      const projEl = el('knowledge-fact-project');
+      const entryEl = el('knowledge-fact-entry');
+      const cueEl = el('knowledge-fact-cue');
+      const kindEl = el('knowledge-fact-kind');
+      const confEl = el('knowledge-fact-confidence');
+      const scope = scopeEl ? String(scopeEl.value || 'global').trim() : 'global';
+      const entry = entryEl ? String(entryEl.value || '').trim() : '';
+      if (!entry) {
+        showToast(tr('knowledge.fact.entry_placeholder', 'Concise, verified rule or invariant agents should remember…', 'ファクトの内容を入力してください。'), true);
+        return;
+      }
+      const payload = {
+        scope,
+        entry,
+        cue: cueEl ? String(cueEl.value || '').trim() : '',
+        kind: kindEl ? String(kindEl.value || 'invariant').trim() : 'invariant',
+        confidence: confEl ? String(confEl.value || 'medium').trim() : 'medium'
+      };
+      if (scope === 'project') {
+        payload.project_id = projEl ? String(projEl.value || '').trim() : '';
+      }
+      apiFetch('/api/v1/knowledge/facts', {
+        method: 'POST',
+        json: payload
+      }).then(() => {
+        state.addingFactOpen = false;
+        showToast(tr('knowledge.fact.added_toast', 'Fact added', 'ファクトを追加しました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => showToast(err.message, true));
+    },
+    'knowledge-fact-scope': (target) => {
+      state.knowledgeFactScope = String((target && target.dataset && target.dataset.scope) || 'all').trim() || 'all';
+      renderKnowledgeView();
+    },
+    'undo-fact': (target) => {
+      const sha = target.dataset.sha || '';
+      const projectID = target.dataset.projectId || '';
+      if (!sha) return;
+      apiFetch(`/api/v1/facts/${encodeURIComponent(sha)}/undo`, {
+        method: 'POST',
+        json: { project_id: projectID }
+      }).then(() => {
+        showToast(tr('knowledge.fact.undone_toast', 'Fact reverted', 'ファクトを取り消しました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => showToast(err.message, true));
+    },
+    'delete-global-fact': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id) return;
+      if (target.dataset.armed !== '1') {
+        target.dataset.armed = '1';
+        if (target.classList) {
+          target.classList.remove('ghost');
+          target.classList.add('soft-red');
+        }
+        target.innerHTML = `${ico('trash', 12)}<span>${esc(tr('knowledge.delete_confirm', 'Confirm delete', '削除を確定'))}</span>`;
+        return;
+      }
+      apiFetch(`/api/v1/knowledge/global-facts/${encodeURIComponent(id)}`, {
+        method: 'DELETE'
+      }).then(() => {
+        showToast(tr('knowledge.fact.deleted_toast', 'Fact removed', 'ファクトを削除しました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => showToast(err.message, true));
+    },
+    'edit-owner-profile': () => {
+      state.editingOwnerProfile = true;
+      renderKnowledgeView();
+    },
+    'cancel-owner-profile': () => {
+      state.editingOwnerProfile = false;
+      renderKnowledgeView();
+    },
+    'save-owner-profile': () => {
+      const ta = el('knowledge-owner-textarea');
+      const content = ta ? String(ta.value || '') : '';
+      apiFetch('/api/v1/knowledge/owner-profile', {
+        method: 'PUT',
+        json: { content }
+      }).then(() => {
+        state.editingOwnerProfile = false;
+        showToast(tr('knowledge.owner_profile_saved', 'Owner profile saved', 'オーナープロファイルを保存しました'));
+        return AceLab.loadKnowledge();
+      }).catch((err) => showToast(err.message, true));
+    },
+    'toggle-add-rule': () => {
+      state.addingRuleOpen = !Boolean(state.addingRuleOpen);
+      renderKnowledgeView();
+    },
+    'submit-new-rule': () => {
+      const nameEl = el('knowledge-new-rule-name');
+      const bodyEl = el('knowledge-new-rule-content');
+      const name = nameEl ? String(nameEl.value || '').trim() : '';
+      const content = bodyEl ? String(bodyEl.value || '') : '';
+      if (!name || !content.trim()) {
+        showToast(tr('knowledge.rule_name_placeholder', 'Enter rule name and content', 'ルール名と内容を入力してください'), true);
+        return;
+      }
+      apiFetch(`/api/v1/knowledge/rules/${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        json: { content }
+      }).then(() => {
+        state.addingRuleOpen = false;
+        showToast(tr('knowledge.rule_saved_toast', 'Rule saved', 'ルールを保存しました'));
+        return AceLab.loadKnowledge();
+      }).catch((err) => showToast(err.message, true));
+    },
+    'edit-rule': (target) => {
+      const name = String((target && target.dataset && target.dataset.name) || '').trim();
+      if (!name) return;
+      state.editingRuleName = name;
+      renderKnowledgeView();
+    },
+    'cancel-rule-edit': () => {
+      state.editingRuleName = null;
+      renderKnowledgeView();
+    },
+    'save-rule-edit': (target) => {
+      const name = String((target && target.dataset && target.dataset.name) || '').trim();
+      const bodyEl = el('knowledge-edit-rule-content');
+      if (!name) return;
+      const content = bodyEl ? String(bodyEl.value || '') : '';
+      apiFetch(`/api/v1/knowledge/rules/${encodeURIComponent(name)}`, {
+        method: 'PUT',
+        json: { content }
+      }).then(() => {
+        state.editingRuleName = null;
+        showToast(tr('knowledge.rule_saved_toast', 'Rule saved', 'ルールを保存しました'));
+        return AceLab.loadKnowledge();
+      }).catch((err) => showToast(err.message, true));
+    },
+    'delete-rule': (target) => {
+      const name = String((target && target.dataset && target.dataset.name) || '').trim();
+      if (!name) return;
+      if (target.dataset.armed !== '1') {
+        target.dataset.armed = '1';
+        if (target.classList) {
+          target.classList.remove('ghost');
+          target.classList.add('soft-red');
+        }
+        target.innerHTML = `${ico('trash', 12)}<span>${esc(tr('knowledge.delete_confirm', 'Confirm delete', '削除を確定'))}</span>`;
+        return;
+      }
+      apiFetch(`/api/v1/knowledge/rules/${encodeURIComponent(name)}`, {
+        method: 'DELETE'
+      }).then((res) => {
+        const reverted = Boolean(res && res.reverted_to_config);
+        showToast(
+          reverted
+            ? tr('knowledge.rule_reverted_toast', 'Rule reverted to config default', 'ルールを設定の既定値に戻しました')
+            : tr('knowledge.rule_deleted_toast', 'Rule deleted', 'ルールを削除しました')
+        );
+        return AceLab.loadKnowledge();
+      }).catch((err) => showToast(err.message, true));
+    },
+    /* --- Model Profiles Actions --- */
+    'profiles-subtab': (target) => {
+      const next = String((target && target.dataset && target.dataset.subtab) || 'profiles').trim();
+      state.profilesSubtab = next === 'engines' ? 'engines' : 'profiles';
+      renderProfilesView();
+    },
+    'profiles-open-settings-models': () => {
+      if (typeof AceLab.switchView === 'function') {
+        AceLab.switchView('settings', { section: 'models' });
+      }
+    },
+    'select-profile': (target) => {
+      const pid = String((target && target.dataset && target.dataset.profileId) || '').trim();
+      if (!pid) return;
+      state.selectedProfileId = pid;
+      state.profilesSubtab = 'profiles';
+      const sel = findSelectedProfile();
+      if (sel) {
+        state.profileDraft = cloneProfileEffective(sel.effective);
+        profileDraftOwnerId = sel.profile_id;
+      }
+      state.profileDirty = false;
+      state.profileSaveState = 'idle';
+      state.profileSaveError = '';
+      if (typeof AceLab.syncViewHash === 'function') {
+        AceLab.syncViewHash('profiles', { profileId: pid });
+      }
+      renderProfilesView();
+    },
+    'profile-toggle': (target) => {
+      const fieldPath = String((target && target.dataset && target.dataset.profileField) || '').trim();
+      const parts = fieldPath.split('.');
+      if (parts.length !== 2) return;
+      const sel = findSelectedProfile();
+      if (!sel) return;
+      if (!state.profileDraft || profileDraftOwnerId !== sel.profile_id) {
+        state.profileDraft = cloneProfileEffective(sel.effective);
+        profileDraftOwnerId = sel.profile_id;
+      }
+      const [sec, key] = parts;
+      if (!state.profileDraft[sec] || typeof state.profileDraft[sec] !== 'object') return;
+      state.profileDraft[sec][key] = !Boolean(state.profileDraft[sec][key]);
+      state.profileDirty = true;
+      state.profileSaveState = 'idle';
+      state.profileSaveError = '';
+      renderProfilesView();
+    },
+    'profile-seg': (target) => {
+      const fieldPath = String((target && target.dataset && target.dataset.profileField) || '').trim();
+      const val = String((target && target.dataset && target.dataset.val) || '').trim();
+      const parts = fieldPath.split('.');
+      if (parts.length !== 2 || !val) return;
+      const sel = findSelectedProfile();
+      if (!sel) return;
+      if (!state.profileDraft || profileDraftOwnerId !== sel.profile_id) {
+        state.profileDraft = cloneProfileEffective(sel.effective);
+        profileDraftOwnerId = sel.profile_id;
+      }
+      const [sec, key] = parts;
+      if (!state.profileDraft[sec] || typeof state.profileDraft[sec] !== 'object') return;
+      state.profileDraft[sec][key] = val;
+      state.profileDirty = true;
+      state.profileSaveState = 'idle';
+      state.profileSaveError = '';
+      renderProfilesView();
+    },
+    'profile-discard': () => {
+      const sel = findSelectedProfile();
+      if (!sel) return;
+      state.profileDraft = cloneProfileEffective(sel.effective);
+      profileDraftOwnerId = sel.profile_id;
+      state.profileDirty = false;
+      state.profileSaveState = 'idle';
+      state.profileSaveError = '';
+      renderProfilesView();
+    },
+    'profile-save': (target) => {
+      if (state.profileSaveState === 'saving' || (target && target.disabled)) return;
+      const sel = findSelectedProfile();
+      if (!sel || !state.profileDraft) return;
+      const pid = sel.profile_id;
+      const payload = cloneProfileEffective(state.profileDraft);
+      state.profileSaveState = 'saving';
+      state.profileSaveError = '';
+      const bar = el('profile-save-bar');
+      if (bar) bar.innerHTML = buildProfileSaveBarHTML(sel);
+      apiFetch(`/api/v1/profiles/${encodeURIComponent(pid)}`, {
+        method: 'PATCH',
+        json: payload
+      }).then((updated) => {
+        if (updated && updated.profile_id && state.profilesData && Array.isArray(state.profilesData.profiles)) {
+          const idx = state.profilesData.profiles.findIndex((p) => p && p.profile_id === updated.profile_id);
+          if (idx >= 0) state.profilesData.profiles[idx] = updated;
+        }
+        state.profileDraft = cloneProfileEffective((updated && updated.effective) || payload);
+        profileDraftOwnerId = pid;
+        state.profileDirty = false;
+        state.profileSaveState = 'saved';
+        state.profileSaveError = '';
+        showToast(tr('profiles.saved_toast', 'Profile changes saved', 'プロファイルの変更を保存しました'));
+        renderProfilesView();
+        if (typeof AceLab.loadProfiles === 'function') AceLab.loadProfiles().catch(() => {});
+        if (typeof AceLab.loadOps === 'function') AceLab.loadOps().catch(() => {});
+      }).catch((err) => {
+        state.profileSaveState = 'error';
+        state.profileSaveError = (err && err.message) ? String(err.message) : tr('profiles.save_failed', 'Save failed', '保存に失敗しました');
+        showToast(state.profileSaveError, true);
+        renderProfilesView();
+      });
+    },
+    'profile-reset': () => {
+      if (state.profileSaveState === 'saving') return;
+      const sel = findSelectedProfile();
+      if (!sel) return;
+      const pid = sel.profile_id;
+      state.profileSaveState = 'saving';
+      state.profileSaveError = '';
+      const bar = el('profile-save-bar');
+      if (bar) bar.innerHTML = buildProfileSaveBarHTML(sel);
+      apiFetch(`/api/v1/profiles/${encodeURIComponent(pid)}/override`, {
+        method: 'DELETE'
+      }).then((resetView) => {
+        if (resetView && resetView.profile_id && state.profilesData && Array.isArray(state.profilesData.profiles)) {
+          const idx = state.profilesData.profiles.findIndex((p) => p && p.profile_id === resetView.profile_id);
+          if (idx >= 0) state.profilesData.profiles[idx] = resetView;
+        }
+        state.profileDraft = cloneProfileEffective((resetView && resetView.effective) || sel.baseline);
+        profileDraftOwnerId = pid;
+        state.profileDirty = false;
+        state.profileSaveState = 'idle';
+        state.profileSaveError = '';
+        showToast(tr('profiles.reset_toast', 'Profile reset to config defaults', 'プロファイルを既定値に戻しました'));
+        renderProfilesView();
+        if (typeof AceLab.loadProfiles === 'function') AceLab.loadProfiles().catch(() => {});
+        if (typeof AceLab.loadOps === 'function') AceLab.loadOps().catch(() => {});
+      }).catch((err) => {
+        state.profileSaveState = 'error';
+        state.profileSaveError = (err && err.message) ? String(err.message) : tr('profiles.save_failed', 'Save failed', '保存に失敗しました');
+        showToast(state.profileSaveError, true);
+        renderProfilesView();
       });
     }
   });
+
+  function handleViewFieldMutation(evt) {
+    const target = evt && evt.target;
+    if (!target) return;
+
+    if (target.id === 'tasks-search-in') {
+      state.tasksSearch = String(target.value || '');
+      const body = el('tasks-list-body');
+      const data = state.tasksData || state.opsData;
+      if (body && data) {
+        const jobs = Array.isArray(data.scheduled_jobs) ? data.scheduled_jobs : [];
+        const incidents = Array.isArray(data.incidents) ? data.incidents : [];
+        body.innerHTML = buildTasksListHTML(jobs, incidents);
+      }
+      return;
+    }
+
+    if (target.id === 'task-edit-schedule') {
+      const preview = el('task-schedule-preview');
+      if (preview) {
+        const val = String(target.value || '').trim();
+        preview.textContent = val
+          ? formatCronSchedule(val)
+          : tr('tasks.cron_hint', 'Standard 5-field cron (min hour day month weekday) or @hourly, @daily, @weekly.', '5フィールドの cron 形式（分 時 日 月 曜日）または @hourly・@daily・@weekly を指定します。');
+      }
+      return;
+    }
+
+    if (target.id === 'knowledge-owner-textarea') {
+      const val = String(target.value || '');
+      const approx = Math.ceil(val.length / 4);
+      const liveEl = el('owner-token-live');
+      const fillEl = el('owner-budget-fill');
+      const kd = state.knowledgeData;
+      const maxTok = Number(
+        (liveEl && liveEl.dataset && liveEl.dataset.maxTokens) ||
+        (kd && kd.owner_profile && kd.owner_profile.max_tokens) ||
+        800
+      );
+      if (liveEl) liveEl.textContent = `${approx} / ${maxTok}`;
+      if (fillEl) {
+        const pct = maxTok > 0 ? Math.min(100, Math.round((approx / maxTok) * 100)) : 0;
+        if (fillEl.style) fillEl.style.width = `${pct}%`;
+        if (fillEl.classList) {
+          fillEl.classList.toggle('err', approx > maxTok);
+          fillEl.classList.toggle('warn', approx <= maxTok && pct >= 80);
+        }
+      }
+      return;
+    }
+
+    if (target.id === 'knowledge-fact-scope') {
+      const wrap = el('knowledge-fact-project-wrap');
+      if (wrap) {
+        wrap.hidden = String(target.value || 'global') !== 'project';
+      }
+      return;
+    }
+
+    if (target.id === 'knowledge-reflect-project') {
+      reflectProjectId = String(target.value || '').trim();
+      return;
+    }
+
+    const fieldPath = (target.dataset && target.dataset.profileField) ||
+      (typeof target.getAttribute === 'function' ? target.getAttribute('data-profile-field') : '');
+    if (!fieldPath) return;
+
+    const profilesHost = el('profiles-host');
+    const inProfiles = Boolean(
+      (typeof target.closest === 'function' && target.closest('#profiles-host')) ||
+      (profilesHost && typeof profilesHost.contains === 'function' && profilesHost.contains(target)) ||
+      state.view === 'profiles'
+    );
+    if (!inProfiles) return;
+
+    const parts = String(fieldPath).split('.');
+    if (parts.length !== 2) return;
+    const sel = findSelectedProfile();
+    if (!sel) return;
+    if (!state.profileDraft || profileDraftOwnerId !== sel.profile_id) {
+      state.profileDraft = cloneProfileEffective(sel.effective);
+      profileDraftOwnerId = sel.profile_id;
+    }
+    const [sec, key] = parts;
+    if (!state.profileDraft[sec] || typeof state.profileDraft[sec] !== 'object') return;
+
+    if (sec === 'workflow_policy' && key === 'middleware') {
+      const mwId = String((target.dataset && target.dataset.mwId) || target.value || '').trim();
+      if (!mwId) return;
+      const cur = Array.isArray(state.profileDraft.workflow_policy.middleware)
+        ? state.profileDraft.workflow_policy.middleware.slice()
+        : [];
+      const has = cur.includes(mwId);
+      if (target.checked && !has) {
+        cur.push(mwId);
+      } else if (!target.checked && has) {
+        cur.splice(cur.indexOf(mwId), 1);
+      }
+      state.profileDraft.workflow_policy.middleware = cur;
+    } else if (target.type === 'number') {
+      const rawStr = String(target.value ?? '').trim();
+      const parsed = rawStr === '' ? 0 : parseInt(rawStr, 10);
+      state.profileDraft[sec][key] = Number.isFinite(parsed) && parsed >= 0 ? parsed : 0;
+    } else {
+      state.profileDraft[sec][key] = String(target.value ?? '');
+    }
+
+    state.profileDirty = true;
+    state.profileSaveState = 'idle';
+    state.profileSaveError = '';
+    const bar = el('profile-save-bar');
+    if (bar) {
+      bar.innerHTML = buildProfileSaveBarHTML(sel);
+    }
+  }
+
+  if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
+    document.addEventListener('input', handleViewFieldMutation);
+    document.addEventListener('change', handleViewFieldMutation);
+  }
 
   Object.assign(AceLab, {
     isFlowNodeFailed,
@@ -2719,6 +4732,10 @@
     updateNowVisibilityFallback,
     renderFlowView,
     renderOpsView,
+    renderTasksView,
+    renderKnowledgeView,
+    renderProfilesView,
+    formatCronSchedule,
     proposalSourceTone,
     proposalSourceTitle,
     loadSettings,
