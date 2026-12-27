@@ -19,6 +19,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/gitlock"
+	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/oklog/ulid/v2"
@@ -647,7 +648,8 @@ func (e *FlowEngine) recordFlowRepairTelemetry(ctx context.Context, runID string
 	}
 	payloadStr := string(payloadBytes)
 	summary := fmt.Sprintf("flow exec node %s repaired after %d strike(s)", spec.ID, lastStrikes)
-	if _, ierr := e.store.InsertEvent(ctx, db.EventRecord{
+	nowUnix := e.clock.Now().Unix()
+	seq, ierr := e.store.InsertEvent(ctx, db.EventRecord{
 		SessionID:         targetSID,
 		TurnSeq:           turnSeq,
 		Layer:             2,
@@ -655,9 +657,22 @@ func (e *FlowEngine) recordFlowRepairTelemetry(ctx context.Context, runID string
 		SummaryText:       summary,
 		ErrorOrCmdExcerpt: excerpt,
 		PayloadJSON:       &payloadStr,
-		CreatedAt:         e.clock.Now().Unix(),
-	}); ierr != nil && !errors.Is(ierr, db.ErrSessionNotFound) {
+		CreatedAt:         nowUnix,
+	})
+	if ierr != nil && !errors.Is(ierr, db.ErrSessionNotFound) {
 		return fmt.Errorf("flow: insert flow_repair event: %w", ierr)
+	}
+	if ierr == nil && e.bus != nil {
+		e.bus.Publish(notify.Event{
+			Seq:       seq,
+			SessionID: targetSID,
+			TurnSeq:   turnSeq,
+			Layer:     2,
+			Kind:      "flow_repair",
+			Summary:   summary,
+			Payload:   payloadStr,
+			CreatedAt: nowUnix,
+		})
 	}
 	return nil
 }

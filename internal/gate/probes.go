@@ -160,7 +160,8 @@ func (g *GateRunner) runPostApplyProbe(
 				fmt.Sprintf("post_apply_probe %s rolled back to %s: %s", probe.Name, preRef, probeReason),
 				db.MaxEventSummaryBytes,
 			)
-			if _, ierr := g.store.InsertEvent(ctx, db.EventRecord{
+			nowUnix := g.clock.Now().Unix()
+			seq, ierr := g.store.InsertEvent(ctx, db.EventRecord{
 				SessionID:         sessionID,
 				TurnSeq:           turnSeq,
 				Layer:             1,
@@ -168,9 +169,22 @@ func (g *GateRunner) runPostApplyProbe(
 				SummaryText:       summary,
 				ErrorOrCmdExcerpt: probeReason,
 				PayloadJSON:       &payloadStr,
-				CreatedAt:         g.clock.Now().Unix(),
-			}); ierr != nil && !errors.Is(ierr, db.ErrSessionNotFound) {
+				CreatedAt:         nowUnix,
+			})
+			if ierr != nil && !errors.Is(ierr, db.ErrSessionNotFound) {
 				return po, "", errors.Join(errors.New(po.Error), fmt.Errorf("gate: insert post_apply_rollback event: %w", ierr))
+			}
+			if ierr == nil && g.bus != nil {
+				g.bus.Publish(notify.Event{
+					Seq:       seq,
+					SessionID: sessionID,
+					TurnSeq:   turnSeq,
+					Layer:     1,
+					Kind:      "probe_result",
+					Summary:   summary,
+					Payload:   payloadStr,
+					CreatedAt: nowUnix,
+				})
 			}
 		}
 		return po, "", errors.New(po.Error)
