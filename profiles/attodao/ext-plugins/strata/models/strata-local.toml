@@ -1,35 +1,80 @@
-profile_id = "strata-local"
-inherits = "local-small"
-match_patterns = ["qwen3.8-flash-next-*", "strata/*"]
+[[profiles]]
+profile_id = "qwen38-iq3s"
+inherits = ""
+match_patterns = ["qwen3.8-flash-next-iq3_s"]
 
-[prompt_overlay]
+[profiles.prompt_overlay]
 static_prefix_addendum = """
 Emit a <plan> of at most 5 lines before any edit. Never claim completion without fresh gate verification output.
 """
+dynamic_tail_reanchor = """
+<reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
+"""
 
-[edit_strategy]
+[profiles.edit_strategy]
 mode = "hashline"
 max_single_edit_lines = 50
 block_shell_file_mutation = true
 
-[tool_preset]
+[profiles.tool_preset]
 preset = "minimal"
 tool_output_max_lines = 40
 native_shell_deny_fatal = false
 
-[context_policy]
+[profiles.context_policy]
 prune_after_turns = 2
 handoff_threshold_pct = 55
 max_active_skills = 1
 subtask_prefix_sharing = false
 
-[engine_passthrough]
+[profiles.engine_passthrough]
 reasoning_trace_mode = "none"
 cache_hint_mode = "implicit_prefix"
 force_tool_choice_auto = false
 disable_native_tools = true
 
-[workflow_policy]
+[profiles.workflow_policy]
+require_plan_above_files = 1
+max_same_error_before_replan = 2
+review_strictness = "mandatory"
+middleware = ["plamo-bridge"]
+
+[[profiles]]
+profile_id = "qwen38-iq3xxs"
+inherits = ""
+match_patterns = ["qwen3.8-flash-next-iq3_xxs"]
+
+[profiles.prompt_overlay]
+static_prefix_addendum = """
+Emit a <plan> of at most 5 lines before any edit. Never claim completion without fresh gate verification output.
+"""
+dynamic_tail_reanchor = """
+<reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
+"""
+
+[profiles.edit_strategy]
+mode = "hashline"
+max_single_edit_lines = 40
+block_shell_file_mutation = true
+
+[profiles.tool_preset]
+preset = "minimal"
+tool_output_max_lines = 30
+native_shell_deny_fatal = false
+
+[profiles.context_policy]
+prune_after_turns = 2
+handoff_threshold_pct = 50
+max_active_skills = 1
+subtask_prefix_sharing = false
+
+[profiles.engine_passthrough]
+reasoning_trace_mode = "none"
+cache_hint_mode = "implicit_prefix"
+force_tool_choice_auto = false
+disable_native_tools = true
+
+[profiles.workflow_policy]
 require_plan_above_files = 1
 max_same_error_before_replan = 2
 review_strictness = "mandatory"
