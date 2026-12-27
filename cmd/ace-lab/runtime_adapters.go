@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -300,6 +301,17 @@ func (r *backendRouter) StopAll(ctx context.Context) error {
 
 func (r *backendRouter) Shutdown(ctx context.Context) error {
 	return r.StopAll(ctx)
+}
+
+func (r *backendRouter) SetConcurrencyLimits(light, heavy int) {
+	if r == nil {
+		return
+	}
+	if b, ok := r.backends["local"]; ok && b != nil {
+		if limiter, ok := b.(interface{ SetConcurrencyLimits(int, int) }); ok {
+			limiter.SetConcurrencyLimits(light, heavy)
+		}
+	}
 }
 
 type lazyRewindController struct {
@@ -744,47 +756,131 @@ func (c *daemonFlowController) Shutdown() {
 	c.wg.Wait()
 }
 
+func normalizeRepoPath(p string) (string, bool) {
+	p = strings.TrimSpace(p)
+	if p == "" {
+		return "", false
+	}
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", false
+	}
+	abs = filepath.Clean(abs)
+	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
+		abs = filepath.Clean(resolved)
+	}
+	return abs, true
+}
+
 func (c *daemonFlowController) projectByID(id string) (config.ProjectConfig, bool) {
+	if c == nil {
+		return config.ProjectConfig{}, false
+	}
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return config.ProjectConfig{}, false
+	}
+	if c.store != nil {
+		var p config.ProjectConfig
+		var tagsJSON string
+		var pinned sql.NullInt64
+		err := c.store.Reader().QueryRowContext(
+			context.Background(),
+			`SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank FROM projects WHERE id = ?;`,
+			id,
+		).Scan(&p.ID, &p.Monogram, &p.CategoryGlyph, &p.DisplayName, &p.RootPath, &tagsJSON, &p.AccentToken, &pinned)
+		if err == nil {
+			if tagsJSON != "" {
+				if jerr := json.Unmarshal([]byte(tagsJSON), &p.CapabilityTags); jerr != nil {
+					p.CapabilityTags = []string{}
+				}
+			}
+			if p.CapabilityTags == nil {
+				p.CapabilityTags = []string{}
+			}
+			if pinned.Valid {
+				v := int(pinned.Int64)
+				p.PinnedRank = &v
+			}
+			return p, true
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			return config.ProjectConfig{}, false
+		}
+		deleted, derr := c.store.LoadDeletedProjectIDs(context.Background())
+		if derr != nil || deleted[id] {
+			return config.ProjectConfig{}, false
+		}
+	}
 	for _, p := range c.bundle.Daemon.Projects {
-		if p.ID == id {
+		if strings.TrimSpace(p.ID) == id {
 			return p, true
 		}
 	}
 	return config.ProjectConfig{}, false
 }
 
-func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
-	abs, err := filepath.Abs(strings.TrimSpace(repoPath))
+func (c *daemonFlowController) liveProjectRoots(ctx context.Context) (map[string]string, error) {
+	rows, err := c.store.Reader().QueryContext(ctx, `SELECT id, root_path FROM projects;`)
 	if err != nil {
+		return nil, err
+	}
+	roots := make(map[string]string)
+	for rows.Next() {
+		var pid, rootPath string
+		if serr := rows.Scan(&pid, &rootPath); serr != nil {
+			return nil, errors.Join(serr, rows.Close())
+		}
+		roots[strings.TrimSpace(pid)] = rootPath
+	}
+	if rerr := rows.Err(); rerr != nil {
+		return nil, errors.Join(rerr, rows.Close())
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, cerr
+	}
+	return roots, nil
+}
+
+func (c *daemonFlowController) isAllowedRepoPath(repoPath string) bool {
+	if c == nil {
 		return false
 	}
-	abs = filepath.Clean(abs)
-	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
-		abs = filepath.Clean(resolved)
+	abs, ok := normalizeRepoPath(repoPath)
+	if !ok {
+		return false
+	}
+	var seenInDB map[string]bool
+	var deleted map[string]bool
+	if c.store != nil {
+		ctx := context.Background()
+		roots, err := c.liveProjectRoots(ctx)
+		if err != nil {
+			return false
+		}
+		seenInDB = make(map[string]bool, len(roots))
+		for pid, rootPath := range roots {
+			seenInDB[pid] = true
+			if pAbs, pok := normalizeRepoPath(rootPath); pok && abs == pAbs {
+				return true
+			}
+		}
+		deleted, err = c.store.LoadDeletedProjectIDs(ctx)
+		if err != nil {
+			return false
+		}
 	}
 	for _, p := range c.bundle.Daemon.Projects {
-		if strings.TrimSpace(p.RootPath) == "" {
+		pid := strings.TrimSpace(p.ID)
+		if seenInDB[pid] || deleted[pid] {
 			continue
 		}
-		pAbs, perr := filepath.Abs(p.RootPath)
-		if perr != nil {
-			continue
-		}
-		pAbs = filepath.Clean(pAbs)
-		if resolved, rerr := filepath.EvalSymlinks(pAbs); rerr == nil {
-			pAbs = filepath.Clean(resolved)
-		}
-		if abs == pAbs {
+		if pAbs, pok := normalizeRepoPath(p.RootPath); pok && abs == pAbs {
 			return true
 		}
 	}
-	if strings.TrimSpace(c.bundle.Daemon.DataDir) != "" {
-		wtRoot, werr := filepath.Abs(filepath.Join(c.bundle.Daemon.DataDir, "worktrees"))
-		if werr == nil {
-			wtRoot = filepath.Clean(wtRoot)
-			if resolved, rerr := filepath.EvalSymlinks(wtRoot); rerr == nil {
-				wtRoot = filepath.Clean(resolved)
-			}
+	if dataDir := strings.TrimSpace(c.bundle.Daemon.DataDir); dataDir != "" {
+		if wtRoot, wok := normalizeRepoPath(filepath.Join(dataDir, "worktrees")); wok {
 			if strings.HasPrefix(abs, wtRoot+string(filepath.Separator)) {
 				return true
 			}

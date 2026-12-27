@@ -248,6 +248,34 @@ func (r *ExecutionRouter) Shutdown(ctx context.Context) error {
 	return errors.Join(errs...)
 }
 
+// SetConcurrencyLimits forwards live light and heavy concurrency limit updates
+// to unique Local and Extra backends that implement SetConcurrencyLimits(int, int).
+func (r *ExecutionRouter) SetConcurrencyLimits(light, heavy int) {
+	if r == nil {
+		return
+	}
+	type concurrencyLimiter interface {
+		SetConcurrencyLimits(int, int)
+	}
+	r.mu.RLock()
+	candidates := make([]ExecutionBackend, 0, 1+len(r.Extra))
+	if r.Local != nil {
+		candidates = append(candidates, r.Local)
+	}
+	for _, b := range r.Extra {
+		if b != nil {
+			candidates = append(candidates, b)
+		}
+	}
+	r.mu.RUnlock()
+
+	for _, b := range dedupeBackends(candidates) {
+		if cl, ok := b.(concurrencyLimiter); ok {
+			cl.SetConcurrencyLimits(light, heavy)
+		}
+	}
+}
+
 func runShellProcess(
 	ctx context.Context,
 	jobID, dir string,
