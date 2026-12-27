@@ -1802,10 +1802,11 @@ func TestReflectFromHistoryKeepBaseHarvestLintAndCritic(t *testing.T) {
 	// Expected signals:
 	// 3 checkpoint review findings + 1 flow_node review finding = 4 review findings
 	// 1 gate_recovery (s-hist) + 1 three_strike (s-3strike) = 2 gate recoveries
-	// Total = 6 proposals inserted; 2 failed pre-lint (/tmp/ + AGE-SECRET-KEY-1), 4 passed pre-lint.
-	if sum.KeepBase || sum.ReviewFindingsSeen != 4 || sum.GateRecoveriesSeen != 2 ||
-		sum.ProposalsInserted != 6 || sum.LintFailedCount != 2 ||
-		sum.CriticPassedCount != 4 || sum.CriticFailedCount != 2 ||
+	// 1 post_apply_rollback (s-3strike turn 1 rolled_back checkpoint)
+	// Total = 7 proposals inserted; 2 failed pre-lint (/tmp/ + AGE-SECRET-KEY-1), 5 passed pre-lint.
+	if sum.KeepBase || sum.ReviewFindingsSeen != 4 || sum.GateRecoveriesSeen != 2 || sum.RollbacksSeen != 1 ||
+		sum.ProposalsInserted != 7 || sum.LintFailedCount != 2 ||
+		sum.CriticPassedCount != 5 || sum.CriticFailedCount != 2 ||
 		sum.ScannedFlowNodes != 1 {
 		t.Fatalf("unexpected ReflectSummary: %+v", sum)
 	}
@@ -1814,11 +1815,11 @@ func TestReflectFromHistoryKeepBaseHarvestLintAndCritic(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ListKnowledgeProposals: %v", err)
 	}
-	if len(props) != 6 {
-		t.Fatalf("expected 6 pending proposals, got %d", len(props))
+	if len(props) != 7 {
+		t.Fatalf("expected 7 pending proposals, got %d", len(props))
 	}
 
-	var sawFlowReview, sawGateRecovery, sawThreeStrike, sawTmpFail, sawSecretFail, sawDomPassed bool
+	var sawFlowReview, sawGateRecovery, sawThreeStrike, sawRollback, sawTmpFail, sawSecretFail, sawDomPassed bool
 	for _, p := range props {
 		switch {
 		case strings.Contains(p.Lesson, "PRAGMA foreign_keys"):
@@ -1835,6 +1836,11 @@ func TestReflectFromHistoryKeepBaseHarvestLintAndCritic(t *testing.T) {
 			sawThreeStrike = true
 			if p.Dimension != "INV" || p.Confidence != "high" || p.LintStatus != "passed" || p.CriticVerdict != "pass" {
 				t.Fatalf("unexpected three_strike proposal: %+v", p)
+			}
+		case p.SourceKind == "post_apply_rollback":
+			sawRollback = true
+			if p.Dimension != "INV" || p.TargetKind != "gate" || p.TargetPath != ".ace/project.toml" || p.Confidence != "high" || p.LintStatus != "passed" || p.CriticVerdict != "pass" {
+				t.Fatalf("unexpected post_apply_rollback proposal: %+v", p)
 			}
 		case strings.Contains(p.Lesson, "/tmp/ace-cache"):
 			sawTmpFail = true
@@ -1853,19 +1859,19 @@ func TestReflectFromHistoryKeepBaseHarvestLintAndCritic(t *testing.T) {
 			}
 		}
 	}
-	if !sawFlowReview || !sawGateRecovery || !sawThreeStrike || !sawTmpFail || !sawSecretFail || !sawDomPassed {
-		t.Fatalf("missing expected proposal categories: flow=%v gateRec=%v threeStrike=%v tmp=%v secret=%v dom=%v",
-			sawFlowReview, sawGateRecovery, sawThreeStrike, sawTmpFail, sawSecretFail, sawDomPassed)
+	if !sawFlowReview || !sawGateRecovery || !sawThreeStrike || !sawRollback || !sawTmpFail || !sawSecretFail || !sawDomPassed {
+		t.Fatalf("missing expected proposal categories: flow=%v gateRec=%v threeStrike=%v rollback=%v tmp=%v secret=%v dom=%v",
+			sawFlowReview, sawGateRecovery, sawThreeStrike, sawRollback, sawTmpFail, sawSecretFail, sawDomPassed)
 	}
 
-	// Second identical ReflectFromHistory run must dedup all 6 and return KEEP_BASE without calling Critic again.
+	// Second identical ReflectFromHistory run must dedup all 7 and return KEEP_BASE without calling Critic again.
 	criticCallsBefore := len(critic.calls)
 	sum2, err := ReflectFromHistory(ctx, store, ReflectOptions{KnowledgeDir: kDir, Critic: critic, Clock: clock})
 	if err != nil {
 		t.Fatalf("ReflectFromHistory dedup run: %v", err)
 	}
-	if !sum2.KeepBase || sum2.ProposalsInserted != 0 || sum2.ProposalsDeduped != 6 {
-		t.Fatalf("expected idempotent dedup (KeepBase=true, inserted=0, deduped=6), got %+v", sum2)
+	if !sum2.KeepBase || sum2.ProposalsInserted != 0 || sum2.ProposalsDeduped != 7 {
+		t.Fatalf("expected idempotent dedup (KeepBase=true, inserted=0, deduped=7), got %+v", sum2)
 	}
 	if len(critic.calls) != criticCallsBefore {
 		t.Fatalf("Critic invoked on deduplicated proposals: before=%d after=%d", criticCallsBefore, len(critic.calls))
@@ -2978,5 +2984,707 @@ done
 			len(r.LinkedProjectPaths) != 1 || r.LinkedProjectPaths[0] != linkedProject {
 			t.Fatalf("stage %d ReviewerRequest scope mismatch: %+v", i+1, r)
 		}
+	}
+}
+
+func TestSanitizeReflectedLesson(t *testing.T) {
+	wt := "/var/lib/ace-lab/worktrees/demo/wt-1"
+	raw := "\x1b[31mError\x1b[0m\x00\x07 in " + wt + "/internal/gate/runner.go:\n\topen /tmp/foo/bar.log and /var/tmp/x.tmp and /var/folders/ab/cd/T/z.out with Bearer eyJ.abc-123 sk-proj_999 ghp_SecretToken42"
+	got := sanitizeReflectedLesson(raw, wt)
+	want := "Error in ./internal/gate/runner.go: open <tmp> and <tmp> and <tmp> with <REDACTED> <REDACTED> <REDACTED>"
+	if got != want {
+		t.Fatalf("sanitizeReflectedLesson =\n  %q\nwant:\n  %q", got, want)
+	}
+	if err := knowledge.LintFactEntry(got, knowledge.LinterOptions{}); err != nil {
+		t.Fatalf("sanitized lesson unexpectedly failed LintFactEntry: %v", err)
+	}
+
+	// Real knowledge secret markers MUST survive sanitization so buildValidatedProposal flags lint_status="failed".
+	for _, marker := range []string{"AGE-SECRET-KEY-1ABCDEF", "-----BEGIN OPENSSH PRIVATE KEY-----", "/run/secrets/db_pass", ".ssh/id_ed25519"} {
+		out := sanitizeReflectedLesson("Never expose "+marker+" in logs", wt)
+		if !strings.Contains(out, marker) {
+			t.Fatalf("sanitizeReflectedLesson unexpectedly stripped secret marker %q: %q", marker, out)
+		}
+		if err := knowledge.LintFactEntry(out, knowledge.LinterOptions{}); !errors.Is(err, knowledge.ErrSecretMarkerFound) {
+			t.Fatalf("LintFactEntry(%q) = %v, want ErrSecretMarkerFound", out, err)
+		}
+	}
+}
+
+func TestReflectToolFailuresAntiNoiseRoutingAndFallback(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("anti_noise_1x_canceled_and_infra_errors_keep_base", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 7, 10, 0, 0, 0, time.UTC))
+		base, store, _, _, _ := setupGateEnv(t, clock)
+		now := clock.Now().Unix()
+		seedSession(t, store, "s-noise", base, now)
+
+		insertToolFail := func(turn int, tool, cat, preview string, ts int64) {
+			t.Helper()
+			p, err := json.Marshal(map[string]any{
+				"source":        "mcp",
+				"tool":          tool,
+				"category":      cat,
+				"error_preview": preview,
+				"turn_seq":      turn,
+				"worktree_path": base,
+			})
+			if err != nil {
+				t.Fatalf("marshal payload: %v", err)
+			}
+			ps := string(p)
+			if _, err := store.InsertEvent(ctx, db.EventRecord{
+				SessionID:         "s-noise",
+				TurnSeq:           turn,
+				Layer:             2,
+				Kind:              "tool_failure",
+				SummaryText:       "mcp tool failed",
+				ErrorOrCmdExcerpt: preview,
+				PayloadJSON:       &ps,
+				CreatedAt:         ts,
+			}); err != nil {
+				t.Fatalf("InsertEvent: %v", err)
+			}
+		}
+
+		// 1x typo / file-existence probe.
+		insertToolFail(1, "ace_read", "tool_error", "open missing-once.go: no such file or directory", now+1)
+		// Repeated transient/infra/canceled/quota/rate-limit errors must be hard-dropped.
+		for i := 0; i < 3; i++ {
+			insertToolFail(2+i, "ace_exec", "exec_nonzero", "command aborted: context canceled", now+10+int64(i))
+			insertToolFail(5+i, "ace_exec", "infra_error", "remote offload infra_error: host_offline", now+20+int64(i))
+			insertToolFail(8+i, "ace_shell", "tool_error", "HTTP 429 quota_exhausted try later", now+30+int64(i))
+			insertToolFail(11+i, "ace_shell", "tool_error", "service unavailable 503 draining", now+40+int64(i))
+		}
+
+		sum, err := ReflectFromHistory(ctx, store, ReflectOptions{SessionID: "s-noise", Clock: clock})
+		if err != nil {
+			t.Fatalf("ReflectFromHistory anti-noise: %v", err)
+		}
+		if !sum.KeepBase || sum.ProposalsInserted != 0 || sum.ToolFailuresSeen != 0 {
+			t.Fatalf("expected KeepBase=true, ProposalsInserted=0, ToolFailuresSeen=0, got %+v", sum)
+		}
+		if props, lerr := store.ListKnowledgeProposals(ctx, "", 50); lerr != nil || len(props) != 0 {
+			t.Fatalf("expected 0 proposals on noise, got len=%d err=%v", len(props), lerr)
+		}
+	})
+
+	t.Run("routing_recovery_sanitization_secret_lint_and_turn_trace_fallback", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 7, 11, 0, 0, 0, time.UTC))
+		base, store, _, _, _ := setupGateEnv(t, clock)
+		now := clock.Now().Unix()
+
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+			VALUES ('proj-tf', 'TF', 'T', 'ToolFail', ?, 'cyan', ?);`, base, now,
+		); err != nil {
+			t.Fatalf("seed project: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions(id, primary_project_id, title, source, worktree_path, engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+			VALUES ('s-tf-1', 'proj-tf', 'tf 1', 'web', ?, 'e', 'm', 'neon-high', 'idle', ?),
+			       ('s-tf-2', 'proj-tf', 'tf 2', 'web', ?, 'e', 'm', 'neon-high', 'idle', ?);`,
+			base, now, base, now,
+		); err != nil {
+			t.Fatalf("seed sessions: %v", err)
+		}
+
+		insertToolFail := func(sid string, turn int, tool, cat, preview string, ts int64) {
+			t.Helper()
+			p, err := json.Marshal(map[string]any{
+				"source":        "mcp",
+				"tool":          tool,
+				"category":      cat,
+				"error_preview": preview,
+				"turn_seq":      turn,
+				"worktree_path": base,
+			})
+			if err != nil {
+				t.Fatalf("marshal payload: %v", err)
+			}
+			ps := string(p)
+			if _, err := store.InsertEvent(ctx, db.EventRecord{
+				SessionID:         sid,
+				TurnSeq:           turn,
+				Layer:             2,
+				Kind:              "tool_failure",
+				SummaryText:       fmt.Sprintf("mcp tool %s failed (%s)", tool, cat),
+				ErrorOrCmdExcerpt: preview,
+				PayloadJSON:       &ps,
+				CreatedAt:         ts,
+			}); err != nil {
+				t.Fatalf("InsertEvent tool_failure: %v", err)
+			}
+		}
+
+		// 1. 2x edit_stale_hashline -> INV model_profile models/neon-high.toml.
+		insertToolFail("s-tf-1", 1, "ace_edit", "edit_stale_hashline", "stale hashline on internal/gate/runner.go:42", now+1)
+		insertToolFail("s-tf-1", 2, "ace_edit", "edit_stale_hashline", "stale hashline on internal/gate/runner.go:88", now+2)
+
+		// 2. 2x policy_denied -> INV rule rules/tool-hygiene.md.
+		insertToolFail("s-tf-1", 3, "ace_shell", "policy_denied", "policy: denied file mutation via shell redirect", now+3)
+		insertToolFail("s-tf-1", 4, "ace_shell", "policy_denied", "policy: denied file mutation via shell redirect", now+4)
+
+		// 3. 2x command failure printing /tmp/foo + Bearer token + tool_recovery -> high-confidence INV fact with LintStatus=="passed".
+		insertToolFail("s-tf-1", 5, "ace_exec", "exec_nonzero", "go test failed reading /tmp/foo/cache.db with Bearer secret-tok-123 [exit 1]", now+5)
+		insertToolFail("s-tf-1", 5, "ace_exec", "exec_nonzero", "go test failed reading /tmp/bar/cache.db with Bearer secret-tok-999 [exit 1]", now+6)
+		recPayload := `{"source":"mcp","tool":"ace_exec","turn_seq":5}`
+		if _, err := store.InsertEvent(ctx, db.EventRecord{
+			SessionID:   "s-tf-1",
+			TurnSeq:     5,
+			Layer:       2,
+			Kind:        "tool_recovery",
+			SummaryText: "mcp tool ace_exec recovered",
+			PayloadJSON: &recPayload,
+			CreatedAt:   now + 7,
+		}); err != nil {
+			t.Fatalf("InsertEvent tool_recovery: %v", err)
+		}
+
+		// 4. 2x failure containing real secret marker AGE-SECRET-KEY-1 -> STILL fails pre-lint (LintStatus=="failed").
+		insertToolFail("s-tf-1", 6, "ace_read", "tool_error", "unexpected token AGE-SECRET-KEY-1XYZ in fixture", now+8)
+		insertToolFail("s-tf-1", 6, "ace_read", "tool_error", "unexpected token AGE-SECRET-KEY-1XYZ in fixture", now+9)
+
+		// 5. 3x domain tool misuse across 2 distinct sessions -> DOM skill skills/tool-usage/SKILL.md (high confidence).
+		insertToolFail("s-tf-1", 7, "ace_fact_append", "invalid_args", "missing cue field when appending fact", now+10)
+		insertToolFail("s-tf-2", 1, "ace_fact_append", "invalid_args", "missing cue field when appending fact", now+11)
+		insertToolFail("s-tf-2", 2, "ace_fact_append", "invalid_args", "missing cue field when appending fact", now+12)
+
+		// 6. Backward-compatible fallback: assistant_message TurnTrace.ToolCalls on turn 8 (no tool_failure rows).
+		traceRaw, err := json.Marshal(acp.TurnTrace{
+			V:       1,
+			TurnSeq: 8,
+			Phase:   "done",
+			ToolCalls: []acp.TurnToolTrace{
+				{ID: "t1", Name: "custom_lookup", Status: "failed", OutputPreview: "schema mismatch on legacy query"},
+				{ID: "t2", Name: "custom_lookup", Status: "failed", OutputPreview: "schema mismatch on legacy query"},
+				{ID: "t3", Name: "custom_lookup", Status: "completed", OutputPreview: "ok"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("marshal TurnTrace: %v", err)
+		}
+		traceStr := string(traceRaw)
+		if _, err := store.InsertEvent(ctx, db.EventRecord{
+			SessionID:   "s-tf-2",
+			TurnSeq:     8,
+			Layer:       1,
+			Kind:        "assistant_message",
+			SummaryText: "completed lookup",
+			PayloadJSON: &traceStr,
+			CreatedAt:   now + 13,
+		}); err != nil {
+			t.Fatalf("InsertEvent assistant_message fallback: %v", err)
+		}
+
+		sum, err := ReflectFromHistory(ctx, store, ReflectOptions{ProjectID: "proj-tf", Clock: clock})
+		if err != nil {
+			t.Fatalf("ReflectFromHistory tool failures: %v", err)
+		}
+		if sum.KeepBase || sum.ToolFailuresSeen != 6 || sum.ProposalsInserted != 6 || sum.LintFailedCount != 1 {
+			t.Fatalf("unexpected ReflectSummary: %+v", sum)
+		}
+
+		props, err := store.ListKnowledgeProposals(ctx, "pending", 50)
+		if err != nil {
+			t.Fatalf("ListKnowledgeProposals: %v", err)
+		}
+		if len(props) != 6 {
+			t.Fatalf("expected 6 proposals, got %d", len(props))
+		}
+		var sawHashline, sawPolicy, sawExecRec, sawSecret, sawSkill, sawFallback bool
+		for _, p := range props {
+			if p.SourceKind != "tool_failure" {
+				t.Fatalf("unexpected source_kind %q", p.SourceKind)
+			}
+			switch {
+			case strings.Contains(p.SourceDedupKey, ":edit_stale_hashline:"):
+				sawHashline = true
+				if p.Dimension != "INV" || p.TargetKind != "model_profile" || p.TargetPath != "models/neon-high.toml" || p.Confidence != "medium" || p.LintStatus != "passed" {
+					t.Fatalf("unexpected hashline proposal: %+v", p)
+				}
+			case strings.Contains(p.SourceDedupKey, ":policy_denied:"):
+				sawPolicy = true
+				if p.Dimension != "INV" || p.TargetKind != "rule" || p.TargetPath != "rules/tool-hygiene.md" || p.LintStatus != "passed" {
+					t.Fatalf("unexpected policy_denied proposal: %+v", p)
+				}
+			case strings.Contains(p.SourceDedupKey, ":exec_nonzero:"):
+				sawExecRec = true
+				if p.Dimension != "INV" || p.TargetKind != "fact" || p.TargetPath != knowledge.FactsFileRelPath || p.Confidence != "high" || p.LintStatus != "passed" {
+					t.Fatalf("unexpected exec recovery proposal: %+v", p)
+				}
+				if strings.Contains(p.Lesson, "/tmp/") || strings.Contains(p.Lesson, "secret-tok") || !strings.Contains(p.Lesson, "<tmp>") || !strings.Contains(p.Lesson, "<REDACTED>") {
+					t.Fatalf("exec recovery lesson not properly sanitized: %q", p.Lesson)
+				}
+			case strings.Contains(p.Lesson, "AGE-SECRET-KEY-1"):
+				sawSecret = true
+				if p.LintStatus != "failed" || !strings.Contains(p.LintReport, "secret_marker") {
+					t.Fatalf("AGE-SECRET-KEY-1 proposal must fail pre-lint, got %+v", p)
+				}
+			case strings.Contains(p.SourceDedupKey, ":ace_fact_append:"):
+				sawSkill = true
+				if p.Dimension != "DOM" || p.TargetKind != "skill" || p.TargetPath != "skills/tool-usage/SKILL.md" || p.Confidence != "high" || p.LintStatus != "passed" {
+					t.Fatalf("unexpected DOM skill proposal: %+v", p)
+				}
+			case strings.Contains(p.SourceDedupKey, ":custom_lookup:"):
+				sawFallback = true
+				if p.Dimension != "DOM" || p.TargetKind != "fact" || p.Confidence != "high" || p.LintStatus != "passed" {
+					t.Fatalf("unexpected TurnTrace fallback proposal: %+v", p)
+				}
+			}
+		}
+		if !sawHashline || !sawPolicy || !sawExecRec || !sawSecret || !sawSkill || !sawFallback {
+			t.Fatalf("missing expected tool_failure proposals: hashline=%v policy=%v exec=%v secret=%v skill=%v fallback=%v",
+				sawHashline, sawPolicy, sawExecRec, sawSecret, sawSkill, sawFallback)
+		}
+
+		// Idempotent replay.
+		sum2, err := ReflectFromHistory(ctx, store, ReflectOptions{ProjectID: "proj-tf", Clock: clock})
+		if err != nil {
+			t.Fatalf("ReflectFromHistory replay: %v", err)
+		}
+		if !sum2.KeepBase || sum2.ProposalsInserted != 0 || sum2.ProposalsDeduped != 6 {
+			t.Fatalf("expected idempotent replay (KeepBase=true, inserted=0, deduped=6), got %+v", sum2)
+		}
+	})
+}
+
+func TestReflectHumanUnlocksAndVisualFailures(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("human_unlock_trivial_rejected_and_concrete_guidance_harvested", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 8, 9, 0, 0, 0, time.UTC))
+		base, store, _, _, _ := setupGateEnv(t, clock)
+		now := clock.Now().Unix()
+		seedSession(t, store, "s-unlock", base, now)
+
+		// Trivial / placeholder unlocks (both legacy FormatSystemStateDelta and payload_json) -> 0 proposals.
+		trivial1 := acp.FormatSystemStateDelta("3-Strike lock cleared by user. Guidance: ok")
+		trivial2Payload := `{"kind":"human_unlock","guidance":"retry"}`
+		trivial3Payload := `{"kind":"human_unlock","guidance":"short msg"}`
+		for i, ev := range []db.EventRecord{
+			{SessionID: "s-unlock", TurnSeq: 1, Layer: 1, Kind: "state_delta", SummaryText: trivial1, CreatedAt: now + 1},
+			{SessionID: "s-unlock", TurnSeq: 2, Layer: 1, Kind: "state_delta", SummaryText: "unlocked", PayloadJSON: &trivial2Payload, CreatedAt: now + 2},
+			{SessionID: "s-unlock", TurnSeq: 3, Layer: 1, Kind: "state_delta", SummaryText: "unlocked", PayloadJSON: &trivial3Payload, CreatedAt: now + 3},
+		} {
+			if _, err := store.InsertEvent(ctx, ev); err != nil {
+				t.Fatalf("insert trivial unlock %d: %v", i, err)
+			}
+		}
+
+		sumTrivial, err := ReflectFromHistory(ctx, store, ReflectOptions{SessionID: "s-unlock", Clock: clock})
+		if err != nil {
+			t.Fatalf("ReflectFromHistory trivial unlocks: %v", err)
+		}
+		if !sumTrivial.KeepBase || sumTrivial.HumanUnlocksSeen != 0 || sumTrivial.ProposalsInserted != 0 {
+			t.Fatalf("trivial unlock guidance must produce 0 proposals, got %+v", sumTrivial)
+		}
+
+		// Concrete guidance in legacy FormatSystemStateDelta followed by passed checkpoint -> high confidence.
+		concreteDelta := acp.FormatSystemStateDelta("3-Strike lock cleared by user. Guidance: Always acquire gitlock mutex before mutating worktree refs")
+		if _, err := store.InsertEvent(ctx, db.EventRecord{
+			SessionID:   "s-unlock",
+			TurnSeq:     4,
+			Layer:       1,
+			Kind:        "state_delta",
+			SummaryText: concreteDelta,
+			CreatedAt:   now + 10,
+		}); err != nil {
+			t.Fatalf("insert concrete unlock: %v", err)
+		}
+		seedCheckpoint(t, store, "s-unlock", 5, "apply guidance", "internal/gitlock/lock.go", "passed", nil, now+20)
+
+		// Concrete guidance in payload_json with NO later passed checkpoint -> medium confidence.
+		concretePayload := `{"kind":"human_unlock","guidance":"Keep chart legend labels below 16 characters on phone viewports"}`
+		if _, err := store.InsertEvent(ctx, db.EventRecord{
+			SessionID:   "s-unlock",
+			TurnSeq:     6,
+			Layer:       1,
+			Kind:        "state_delta",
+			SummaryText: "unlock with payload",
+			PayloadJSON: &concretePayload,
+			CreatedAt:   now + 30,
+		}); err != nil {
+			t.Fatalf("insert payload unlock: %v", err)
+		}
+
+		sum, err := ReflectFromHistory(ctx, store, ReflectOptions{SessionID: "s-unlock", Clock: clock})
+		if err != nil {
+			t.Fatalf("ReflectFromHistory concrete unlocks: %v", err)
+		}
+		if sum.KeepBase || sum.HumanUnlocksSeen != 2 || sum.ProposalsInserted != 2 {
+			t.Fatalf("unexpected human_unlock summary: %+v", sum)
+		}
+		props, err := store.ListKnowledgeProposals(ctx, "pending", 20)
+		if err != nil {
+			t.Fatalf("ListKnowledgeProposals: %v", err)
+		}
+		var sawHighINV, sawMedDOM bool
+		for _, p := range props {
+			if p.SourceKind != "human_unlock" || p.LintStatus != "passed" {
+				t.Fatalf("unexpected human_unlock proposal: %+v", p)
+			}
+			if strings.Contains(p.Lesson, "gitlock mutex") {
+				sawHighINV = true
+				if p.Confidence != "high" || p.Dimension != "INV" || p.TargetKind != "rule" {
+					t.Fatalf("expected high INV rule for mutex guidance, got %+v", p)
+				}
+			}
+			if strings.Contains(p.Lesson, "chart legend labels") {
+				sawMedDOM = true
+				if p.Confidence != "medium" || p.Dimension != "DOM" || p.TargetKind != "fact" {
+					t.Fatalf("expected medium DOM fact for chart guidance, got %+v", p)
+				}
+			}
+		}
+		if !sawHighINV || !sawMedDOM {
+			t.Fatalf("missing expected human_unlock proposals: highINV=%v medDOM=%v", sawHighINV, sawMedDOM)
+		}
+	})
+
+	t.Run("visual_failure_dom_recurrence_vlm_resolved_and_infra_skip", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 6, 8, 10, 0, 0, 0, time.UTC))
+		base, store, _, _, _ := setupGateEnv(t, clock)
+		now := clock.Now().Unix()
+		seedSession(t, store, "s-vis", base, now)
+
+		putManifest := func(m visual.EvidenceManifestV2) string {
+			t.Helper()
+			raw, err := json.Marshal(m)
+			if err != nil {
+				t.Fatalf("marshal manifest: %v", err)
+			}
+			rec, err := store.PutAndRecordBlob(ctx, raw, "application/json")
+			if err != nil {
+				t.Fatalf("PutAndRecordBlob: %v", err)
+			}
+			return rec.SHA256
+		}
+
+		// Turn 1: recurring DOM violation (1st occurrence), single un-contrasted DOM violation (must NOT emit),
+		// Stage B3 ResolvedFindings, and StatusInfraError check (must be hard-dropped!).
+		m1SHA := putManifest(visual.EvidenceManifestV2{
+			SchemaVersion: visual.ManifestSchemaVersion,
+			Checks: []visual.CheckEvidence{
+				{
+					CheckName: "web-ui",
+					Status:    visual.StatusFailed,
+					DOMInvariantViolations: []visual.DOMViolation{
+						{Code: "horizontal_overflow", Selector: ".header-bar", Message: "scrollWidth exceeds viewport"},
+						{Code: "one_off_noise", Selector: ".ephemeral-banner", Message: "transient single-turn glitch"},
+					},
+					VLMSelfInspection: &visual.VLMInspectionResult{
+						Verdict:          visual.VerdictPass,
+						ResolvedFindings: []string{"Keep action bar buttons aligned above mobile OSK"},
+					},
+				},
+				{
+					CheckName: "flaky-capture",
+					Status:    visual.StatusInfraError,
+					DOMInvariantViolations: []visual.DOMViolation{
+						{Code: "infra_dom_should_drop", Selector: ".broken", Message: "must be ignored"},
+					},
+					VLMSelfInspection: &visual.VLMInspectionResult{
+						Verdict:          visual.VerdictFail,
+						Findings:         []string{"infra error finding must be ignored"},
+						ResolvedFindings: []string{"infra resolved finding must be ignored"},
+					},
+				},
+			},
+		})
+		// Turn 2: 2nd occurrence of horizontal_overflow on .header-bar (reaches >= 2 threshold!).
+		m2SHA := putManifest(visual.EvidenceManifestV2{
+			SchemaVersion: visual.ManifestSchemaVersion,
+			Checks: []visual.CheckEvidence{
+				{
+					CheckName: "web-ui",
+					Status:    visual.StatusFailed,
+					DOMInvariantViolations: []visual.DOMViolation{
+						{Code: "horizontal_overflow", Selector: ".header-bar", Message: "scrollWidth exceeds viewport"},
+					},
+				},
+			},
+		})
+
+		for _, tc := range []struct {
+			turn int
+			sha  string
+			ts   int64
+		}{
+			{1, m1SHA, now + 1},
+			{2, m2SHA, now + 2},
+		} {
+			sha := tc.sha
+			if err := store.UpsertCheckpoint(ctx, db.CheckpointRecord{
+				SessionID:            "s-vis",
+				TurnSeq:              tc.turn,
+				UserPromptRaw:        "check ui",
+				ChangedFilesText:     "internal/web/static/app.css",
+				VerificationStatus:   "none",
+				VisualManifestSHA256: &sha,
+				CreatedAt:            tc.ts,
+			}); err != nil {
+				t.Fatalf("UpsertCheckpoint turn %d: %v", tc.turn, err)
+			}
+		}
+
+		sum, err := ReflectFromHistory(ctx, store, ReflectOptions{SessionID: "s-vis", Clock: clock})
+		if err != nil {
+			t.Fatalf("ReflectFromHistory visual: %v", err)
+		}
+		if sum.KeepBase || sum.VisualFailuresSeen != 2 || sum.ProposalsInserted != 2 {
+			t.Fatalf("expected exactly 2 visual proposals (1 VLM resolved + 1 recurring DOM), got %+v", sum)
+		}
+		props, err := store.ListKnowledgeProposals(ctx, "pending", 20)
+		if err != nil {
+			t.Fatalf("ListKnowledgeProposals visual: %v", err)
+		}
+		var sawVLM, sawDOM bool
+		for _, p := range props {
+			if p.SourceKind != "visual_failure" || p.Dimension != "INV" || p.LintStatus != "passed" {
+				t.Fatalf("unexpected visual proposal: %+v", p)
+			}
+			if strings.Contains(p.Lesson, "mobile OSK") {
+				sawVLM = true
+				if p.TargetKind != "fact" || p.TargetPath != knowledge.FactsFileRelPath || p.Confidence != "high" {
+					t.Fatalf("unexpected VLM proposal: %+v", p)
+				}
+			}
+			if strings.Contains(p.Lesson, "horizontal_overflow") {
+				sawDOM = true
+				if p.TargetKind != "rule" || p.TargetPath != "rules/visual-invariants.md" || p.Confidence != "medium" {
+					t.Fatalf("unexpected DOM proposal: %+v", p)
+				}
+			}
+			if strings.Contains(p.Lesson, "one_off_noise") || strings.Contains(p.Lesson, "infra") {
+				t.Fatalf("noise or infra_error leaked into visual proposals: %+v", p)
+			}
+		}
+		if !sawVLM || !sawDOM {
+			t.Fatalf("missing expected visual proposals: vlm=%v dom=%v", sawVLM, sawDOM)
+		}
+
+		// Store opened with nil blob store must gracefully skip visual_manifest_sha256 without error.
+		nilStore, err := db.Open(ctx, filepath.Join(base, "db", "core.db"), nil, db.WithClock(clock))
+		if err != nil {
+			t.Fatalf("open nil-blob store: %v", err)
+		}
+		defer func() {
+			if cerr := nilStore.Close(); cerr != nil {
+				t.Errorf("close nilStore: %v", cerr)
+			}
+		}()
+		if _, err := ReflectFromHistory(ctx, nilStore, ReflectOptions{SessionID: "s-vis", Clock: clock}); err != nil {
+			t.Fatalf("ReflectFromHistory with nil blob store should skip gracefully, got err=%v", err)
+		}
+	})
+}
+
+func TestReflectRollbacksHandoffErrorsFlowRepairsAndReplanBoost(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2026, 6, 9, 12, 0, 0, 0, time.UTC))
+	base, store, _, bus, ob := setupGateEnv(t, clock)
+	now := clock.Now().Unix()
+
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at)
+		VALUES ('proj-w3', 'W3', 'W', 'Wave3', ?, 'orange', ?);`, base, now,
+	); err != nil {
+		t.Fatalf("seed project: %v", err)
+	}
+	for _, sid := range []string{"s-rb", "s-ho", "s-replan", "s-flow"} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO sessions(id, primary_project_id, title, source, worktree_path, engine_id, model_id, behavior_profile_id, attention_state, updated_at)
+			VALUES (?, 'proj-w3', ?, 'web', ?, 'e', 'm', 'p', 'idle', ?);`,
+			sid, sid, base, now,
+		); err != nil {
+			t.Fatalf("seed session %s: %v", sid, err)
+		}
+	}
+
+	// 1. Real runPostApplyProbe rollback persists Layer=1 Kind="probe_result" with post_apply_rollback JSON.
+	gr := NewGateRunner(NewLocalExecutor(config.ExecutionConfig{}),
+		WithGateStore(store),
+		WithGatePolicy(policy.NewBroker(nil)),
+		WithGateEventBus(bus),
+		WithGateOutbox(ob),
+		WithGateClock(clock),
+	)
+	rbRes, rbErr := gr.Run(ctx, GateRunRequest{
+		SessionID:    "s-rb",
+		TurnSeq:      1,
+		WorktreePath: base,
+		RepoConfig: config.ProjectRepoConfig{
+			PostApplyProbes: []config.PostApplyProbeSpec{{
+				Name:          "svc-health",
+				PreCaptureCmd: "echo gen-42",
+				ApplyCmd:      "true",
+				ProbeCmd:      "exit 1",
+				RollbackCmd:   "true",
+				TimeoutSec:    5,
+			}},
+		},
+	})
+	if rbErr == nil || rbRes.VerificationStatus != "rolled_back" {
+		t.Fatalf("expected rolled_back from GateRunner.Run, got res=%+v err=%v", rbRes, rbErr)
+	}
+	// Verify persisted probe_result event exact fields.
+	var evLayer int
+	var evSummary, evExcerpt, evPayload string
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT layer, summary_text, error_or_cmd_excerpt, COALESCE(payload_json, '')
+		FROM events WHERE session_id = 's-rb' AND kind = 'probe_result';`,
+	).Scan(&evLayer, &evSummary, &evExcerpt, &evPayload); err != nil {
+		t.Fatalf("query persisted post_apply_rollback event: %v", err)
+	}
+	if evLayer != 1 || !strings.Contains(evSummary, "post_apply_probe svc-health rolled back to gen-42:") || evExcerpt == "" {
+		t.Fatalf("unexpected rollback event fields: layer=%d summary=%q excerpt=%q", evLayer, evSummary, evExcerpt)
+	}
+	var rbJSON map[string]string
+	if err := json.Unmarshal([]byte(evPayload), &rbJSON); err != nil {
+		t.Fatalf("decode rollback event payload: %v", err)
+	}
+	if rbJSON["kind"] != "post_apply_rollback" || rbJSON["probe"] != "svc-health" || rbJSON["pre_apply_ref"] != "gen-42" || rbJSON["reason"] != evExcerpt {
+		t.Fatalf("unexpected rollback payload JSON: %+v", rbJSON)
+	}
+	// Seed rolled_back turn 1 + passed turn 2 so rollback confidence boosts to "high" and checkpoint dedups with event.
+	seedCheckpoint(t, store, "s-rb", 1, "apply", "ops/deploy.nix", "rolled_back", nil, now+1)
+	seedCheckpoint(t, store, "s-rb", 2, "fix deploy", "ops/deploy.nix", "passed", nil, now+2)
+
+	// 2. Handoff errors: intent=="error" harvested, intent=="confirm" ignored, short error ignored, non-rollback probe_result harvested.
+	errReplyPayload := `{"intent":"error","reply_text":"Systemd unit failed to reload because port 8443 was already bound"}`
+	confirmReplyPayload := `{"intent":"confirm","reply_text":"Verified service restarted cleanly on all target hosts"}`
+	shortErrPayload := `{"intent":"error","reply_text":"failed"}`
+	for i, ev := range []db.EventRecord{
+		{SessionID: "s-ho", TurnSeq: 1, Layer: 1, Kind: "handoff_reply", SummaryText: "reply err", PayloadJSON: &errReplyPayload, CreatedAt: now + 10},
+		{SessionID: "s-ho", TurnSeq: 1, Layer: 1, Kind: "handoff_reply", SummaryText: "reply confirm", PayloadJSON: &confirmReplyPayload, CreatedAt: now + 11},
+		{SessionID: "s-ho", TurnSeq: 1, Layer: 1, Kind: "handoff_reply", SummaryText: "reply short", PayloadJSON: &shortErrPayload, CreatedAt: now + 12},
+		{SessionID: "s-ho", TurnSeq: 2, Layer: 1, Kind: "probe_result", SummaryText: "verify_probe failed", ErrorOrCmdExcerpt: "curl health check returned HTTP 500 on /readyz", CreatedAt: now + 13},
+	} {
+		if _, err := store.InsertEvent(ctx, ev); err != nil {
+			t.Fatalf("insert handoff/probe event %d: %v", i, err)
+		}
+	}
+
+	// 3. Flow repair: exec/done/superseded node with consecutive_gate_failures > 0 enriched by flow_repair event.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, origin_session_id, title, status, created_at)
+		VALUES ('run-rep', 'proj-w3', 's-flow', 'repair wave', 'completed', ?);`, now+20,
+	); err != nil {
+		t.Fatalf("seed flow_run: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, node_kind, project_id, worktree_path, title, prompt_spec, worker_session_id, status, resolution_state, consecutive_gate_failures, error_summary, updated_at)
+		VALUES ('node-exec-1', 'run-rep', 'exec', 'proj-w3', ?, 'verify go tests', 'go test ./internal/gate/...', 's-flow', 'done', 'superseded', 2, 'initial failure', ?);`,
+		base, now+21,
+	); err != nil {
+		t.Fatalf("seed flow_node: %v", err)
+	}
+	frPayload := `{"run_id":"run-rep","node_id":"node-exec-1","project_id":"proj-w3","cmd":"go test ./internal/gate/...","strikes":2,"error_excerpt":"missing rows.Err check in SQLite scanner","repair_session_id":"s-flow"}`
+	if _, err := store.InsertEvent(ctx, db.EventRecord{
+		SessionID:         "s-flow",
+		TurnSeq:           2,
+		Layer:             2,
+		Kind:              "flow_repair",
+		SummaryText:       "flow exec node node-exec-1 repaired after 2 strike(s)",
+		ErrorOrCmdExcerpt: "missing rows.Err check in SQLite scanner",
+		PayloadJSON:       &frPayload,
+		CreatedAt:         now + 22,
+	}); err != nil {
+		t.Fatalf("insert flow_repair event: %v", err)
+	}
+
+	// 4. ReplanTracker state_delta boosts gate_recovery confidence to "high" and sets replan_triggered=true.
+	seedCheckpoint(t, store, "s-replan", 1, "try fix", "internal/gate/runner.go", "failed", nil, now+30)
+	replanDelta := acp.FormatSystemStateDelta("Identical error fingerprint abcdef0123456789 repeated 2 times. Output a revised <plan> with a new root-cause hypothesis before editing.")
+	if _, err := store.InsertEvent(ctx, db.EventRecord{
+		SessionID:   "s-replan",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "state_delta",
+		SummaryText: replanDelta,
+		CreatedAt:   now + 31,
+	}); err != nil {
+		t.Fatalf("insert replan state_delta: %v", err)
+	}
+	seedCheckpoint(t, store, "s-replan", 2, "revised fix", "internal/gate/runner.go", "passed", nil, now+32)
+
+	// Expected proposals:
+	// - s-rb: 1 gate_recovery (rolled_back -> passed) + 1 post_apply_rollback (from probe_result event, deduped with checkpoint)
+	// - s-ho: 2 handoff_error (1 intent=="error" reply + 1 non-rollback probe_result)
+	// - s-flow: 1 flow_repair
+	// - s-replan: 1 gate_recovery (boosted to high confidence with replan_triggered=true)
+	// Total = 6 proposals.
+	sum, err := ReflectFromHistory(ctx, store, ReflectOptions{ProjectID: "proj-w3", Clock: clock})
+	if err != nil {
+		t.Fatalf("ReflectFromHistory wave3: %v", err)
+	}
+	if sum.KeepBase || sum.RollbacksSeen != 1 || sum.HandoffErrorsSeen != 2 || sum.FlowRepairsSeen != 1 || sum.GateRecoveriesSeen != 2 || sum.ProposalsInserted != 6 {
+		t.Fatalf("unexpected Wave 3 ReflectSummary: %+v", sum)
+	}
+
+	props, err := store.ListKnowledgeProposals(ctx, "pending", 50)
+	if err != nil {
+		t.Fatalf("ListKnowledgeProposals: %v", err)
+	}
+	if len(props) != 6 {
+		t.Fatalf("expected 6 proposals, got %d", len(props))
+	}
+	var sawRollback, sawHandoffReply, sawHandoffProbe, sawFlowRepair, sawReplanBoost bool
+	for _, p := range props {
+		if p.LintStatus != "passed" {
+			t.Fatalf("proposal unexpectedly failed lint: %+v", p)
+		}
+		switch p.SourceKind {
+		case "post_apply_rollback":
+			sawRollback = true
+			if p.Dimension != "INV" || p.TargetKind != "gate" || p.TargetPath != ".ace/project.toml" || p.Confidence != "high" || !strings.Contains(p.Lesson, "svc-health") {
+				t.Fatalf("unexpected post_apply_rollback proposal: %+v", p)
+			}
+		case "handoff_error":
+			if p.TargetKind != "fact" || p.TargetPath != knowledge.FactsFileRelPath {
+				t.Fatalf("unexpected handoff_error target: %+v", p)
+			}
+			if strings.Contains(p.Lesson, "port 8443") {
+				sawHandoffReply = true
+			} else if strings.Contains(p.Lesson, "/readyz") {
+				sawHandoffProbe = true
+			} else {
+				t.Fatalf("unexpected handoff_error proposal (confirm/short leaked?): %+v", p)
+			}
+		case "flow_repair":
+			sawFlowRepair = true
+			if p.Dimension != "INV" || p.TargetKind != "fact" || p.Confidence != "high" || p.SourceDedupKey != "flow_repair:run-rep:node-exec-1" || !strings.Contains(p.Lesson, "missing rows.Err") {
+				t.Fatalf("unexpected flow_repair proposal: %+v", p)
+			}
+		case "gate_recovery":
+			if p.SessionID != nil && *p.SessionID == "s-replan" {
+				sawReplanBoost = true
+				if p.Confidence != "high" {
+					t.Fatalf("ReplanTracker state_delta must boost gate_recovery confidence to high, got %+v", p)
+				}
+				var evObj map[string]any
+				if err := json.Unmarshal([]byte(p.EvidenceJSON), &evObj); err != nil {
+					t.Fatalf("decode replan evidence_json: %v", err)
+				}
+				if trig, ok := evObj["replan_triggered"].(bool); !ok || !trig {
+					t.Fatalf("expected replan_triggered=true in evidence_json, got %s", p.EvidenceJSON)
+				}
+			}
+		}
+	}
+	if !sawRollback || !sawHandoffReply || !sawHandoffProbe || !sawFlowRepair || !sawReplanBoost {
+		t.Fatalf("missing expected proposals: rollback=%v handoffReply=%v handoffProbe=%v flowRepair=%v replanBoost=%v",
+			sawRollback, sawHandoffReply, sawHandoffProbe, sawFlowRepair, sawReplanBoost)
+	}
+
+	// Idempotent re-run -> ProposalsInserted == 0, ProposalsDeduped == 6, KeepBase == true.
+	sum2, err := ReflectFromHistory(ctx, store, ReflectOptions{ProjectID: "proj-w3", Clock: clock})
+	if err != nil {
+		t.Fatalf("ReflectFromHistory replay: %v", err)
+	}
+	if !sum2.KeepBase || sum2.ProposalsInserted != 0 || sum2.ProposalsDeduped != 6 {
+		t.Fatalf("expected idempotent replay (KeepBase=true, inserted=0, deduped=6), got %+v", sum2)
 	}
 }
