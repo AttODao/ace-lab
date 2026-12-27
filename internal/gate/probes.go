@@ -140,6 +140,39 @@ func (g *GateRunner) runPostApplyProbe(
 	if rbOut.Status == ExecStatusPassed {
 		po.VerificationStatus = "rolled_back"
 		po.Error = probeReason + "; rolled back to " + preRef
+		if g.store != nil && sessionID != "" {
+			payloadBytes, merr := json.Marshal(struct {
+				Kind        string `json:"kind"`
+				Probe       string `json:"probe"`
+				PreApplyRef string `json:"pre_apply_ref"`
+				Reason      string `json:"reason"`
+			}{
+				Kind:        "post_apply_rollback",
+				Probe:       probe.Name,
+				PreApplyRef: preRef,
+				Reason:      probeReason,
+			})
+			if merr != nil {
+				return po, "", errors.Join(errors.New(po.Error), fmt.Errorf("gate: marshal post_apply_rollback payload: %w", merr))
+			}
+			payloadStr := string(payloadBytes)
+			summary := procutil.TruncateUTF8Bytes(
+				fmt.Sprintf("post_apply_probe %s rolled back to %s: %s", probe.Name, preRef, probeReason),
+				db.MaxEventSummaryBytes,
+			)
+			if _, ierr := g.store.InsertEvent(ctx, db.EventRecord{
+				SessionID:         sessionID,
+				TurnSeq:           turnSeq,
+				Layer:             1,
+				Kind:              "probe_result",
+				SummaryText:       summary,
+				ErrorOrCmdExcerpt: probeReason,
+				PayloadJSON:       &payloadStr,
+				CreatedAt:         g.clock.Now().Unix(),
+			}); ierr != nil && !errors.Is(ierr, db.ErrSessionNotFound) {
+				return po, "", errors.Join(errors.New(po.Error), fmt.Errorf("gate: insert post_apply_rollback event: %w", ierr))
+			}
+		}
 		return po, "", errors.New(po.Error)
 	}
 
