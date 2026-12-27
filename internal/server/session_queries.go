@@ -14,16 +14,17 @@ import (
 )
 
 type projectView struct {
-	ID                  string   `json:"id"`
-	Monogram            string   `json:"monogram"`
-	CategoryGlyph       string   `json:"category_glyph"`
-	DisplayName         string   `json:"display_name"`
-	RootPath            string   `json:"root_path"`
-	CapabilityTags      []string `json:"capability_tags"`
-	AccentToken         string   `json:"accent_token"`
-	PinnedRank          *int     `json:"pinned_rank"`
-	SessionCount        int      `json:"session_count"`
-	NeedsAttentionCount int      `json:"needs_attention_count"`
+	ID                      string   `json:"id"`
+	Monogram                string   `json:"monogram"`
+	CategoryGlyph           string   `json:"category_glyph"`
+	DisplayName             string   `json:"display_name"`
+	RootPath                string   `json:"root_path"`
+	CapabilityTags          []string `json:"capability_tags"`
+	AccentToken             string   `json:"accent_token"`
+	PinnedRank              *int     `json:"pinned_rank"`
+	DefaultLinkedProjectIDs []string `json:"default_linked_project_ids"`
+	SessionCount            int      `json:"session_count"`
+	NeedsAttentionCount     int      `json:"needs_attention_count"`
 }
 
 type generalBucketView struct {
@@ -205,7 +206,7 @@ func (s *Server) loadSessionRow(ctx context.Context, sessionID string) (sessionR
 
 func (s *Server) loadProjectMap(ctx context.Context) (map[string]projectView, []projectView, error) {
 	rows, err := s.store.Reader().QueryContext(ctx, `
-		SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank
+		SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, default_linked_project_ids
 		FROM projects
 		ORDER BY CASE WHEN pinned_rank IS NULL THEN 1 ELSE 0 END ASC, pinned_rank ASC, id ASC;`)
 	if err != nil {
@@ -217,7 +218,8 @@ func (s *Server) loadProjectMap(ctx context.Context) (map[string]projectView, []
 		var pv projectView
 		var tagsJSON string
 		var pinned sql.NullInt64
-		if serr := rows.Scan(&pv.ID, &pv.Monogram, &pv.CategoryGlyph, &pv.DisplayName, &pv.RootPath, &tagsJSON, &pv.AccentToken, &pinned); serr != nil {
+		var defaultLinkedJSON sql.NullString
+		if serr := rows.Scan(&pv.ID, &pv.Monogram, &pv.CategoryGlyph, &pv.DisplayName, &pv.RootPath, &tagsJSON, &pv.AccentToken, &pinned, &defaultLinkedJSON); serr != nil {
 			cerr := rows.Close()
 			return nil, nil, errors.Join(serr, cerr)
 		}
@@ -232,6 +234,25 @@ func (s *Server) loadProjectMap(ctx context.Context) (map[string]projectView, []
 		if pinned.Valid {
 			v := int(pinned.Int64)
 			pv.PinnedRank = &v
+		}
+		if defaultLinkedJSON.Valid && strings.TrimSpace(defaultLinkedJSON.String) != "" {
+			var rawLinked []string
+			if jerr := json.Unmarshal([]byte(defaultLinkedJSON.String), &rawLinked); jerr == nil {
+				seen := make(map[string]bool, len(rawLinked))
+				cleaned := make([]string, 0, len(rawLinked))
+				for _, lid := range rawLinked {
+					lid = strings.TrimSpace(lid)
+					if lid == "" || lid == pv.ID || seen[lid] {
+						continue
+					}
+					seen[lid] = true
+					cleaned = append(cleaned, lid)
+				}
+				pv.DefaultLinkedProjectIDs = cleaned
+			}
+		}
+		if pv.DefaultLinkedProjectIDs == nil {
+			pv.DefaultLinkedProjectIDs = []string{}
 		}
 		byID[pv.ID] = pv
 		list = append(list, pv)

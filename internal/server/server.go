@@ -269,6 +269,7 @@ func New(opts Options) (*Server, error) {
 	} else {
 		s.settings = loadedSettings
 	}
+	s.applyRuntimeConcurrency(s.settings)
 	if _, hasForgejo := s.webhookProviders["forgejo"]; !hasForgejo {
 		s.webhookProviders["forgejo"] = forgejoWebhookProvider{server: s}
 	}
@@ -293,6 +294,74 @@ type waitingExecClearNotifier interface {
 
 type waitingExecTurnActiveChecker interface {
 	SetIsTurnActive(fn func(string) bool)
+}
+
+type concurrencyLimiter interface {
+	SetConcurrencyLimits(light, heavy int)
+}
+
+func (s *Server) defaultConcurrency() (maxWarm, light, heavy int) {
+	maxWarm = s.cfg.MaxWarmWorkers
+	if maxWarm < 1 {
+		maxWarm = 3
+	}
+	light = s.cfg.Execution.LightConcurrency
+	if light < 1 {
+		light = 4
+	}
+	heavy = s.cfg.Execution.HeavyConcurrency
+	if heavy < 1 {
+		heavy = 1
+	}
+	return maxWarm, light, heavy
+}
+
+func (s *Server) effectiveConcurrencyFor(settings config.UserSettings) (maxWarm, light, heavy int) {
+	maxWarm, light, heavy = s.defaultConcurrency()
+	if settings.MaxWarmWorkers > 0 {
+		maxWarm = settings.MaxWarmWorkers
+	}
+	if settings.LightConcurrency > 0 {
+		light = settings.LightConcurrency
+	}
+	if settings.HeavyConcurrency > 0 {
+		heavy = settings.HeavyConcurrency
+	}
+	return maxWarm, light, heavy
+}
+
+// EffectiveConcurrency returns the effective (maxWarm, light, heavy) concurrency limits,
+// applying positive persisted UserSettings overrides on top of config.toml defaults.
+func (s *Server) EffectiveConcurrency() (maxWarm, light, heavy int) {
+	cur, _ := s.CurrentSettings()
+	return s.effectiveConcurrencyFor(cur)
+}
+
+func applyBackendConcurrency(b gate.ExecutionBackend, light, heavy int) {
+	if b == nil {
+		return
+	}
+	if cl, ok := b.(concurrencyLimiter); ok {
+		cl.SetConcurrencyLimits(light, heavy)
+		return
+	}
+	if router, ok := b.(*gate.ExecutionRouter); ok && router != nil {
+		applyBackendConcurrency(router.Local, light, heavy)
+		applyBackendConcurrency(router.Offload, light, heavy)
+		for _, extra := range router.Extra {
+			applyBackendConcurrency(extra, light, heavy)
+		}
+	}
+}
+
+func (s *Server) applyRuntimeConcurrency(settings config.UserSettings) {
+	maxWarm, light, heavy := s.effectiveConcurrencyFor(settings)
+	if s.acp != nil {
+		s.acp.SetMaxWarmWorkers(maxWarm)
+	}
+	if s.backend != nil {
+		applyBackendConcurrency(s.backend, light, heavy)
+	}
 }
 
 func (s *Server) hasActiveDispatch(sessionID string) bool {
@@ -502,8 +571,15 @@ func (s *Server) Shutdown(ctx context.Context) error {
 
 // SyncProjects upserts configured projects from config.toml into the SQLite projects table.
 func (s *Server) SyncProjects(ctx context.Context) error {
+	deleted, err := s.store.LoadDeletedProjectIDs(ctx)
+	if err != nil {
+		return fmt.Errorf("server: load deleted project IDs: %w", err)
+	}
 	nowUnix := s.clock.Now().Unix()
 	for _, p := range s.cfg.Projects {
+		if deleted[strings.TrimSpace(p.ID)] {
+			continue
+		}
 		tags := p.CapabilityTags
 		if tags == nil {
 			tags = []string{}
@@ -883,12 +959,18 @@ type featureSlotView struct {
 }
 
 type settingsSystemInfoView struct {
-	EnginesCount        int    `json:"engines_count"`
-	ProjectsCount       int    `json:"projects_count"`
-	QuotaMode           string `json:"quota_mode"`
-	AuthEnabled         bool   `json:"auth_enabled"`
-	ArchiveAttached     bool   `json:"archive_attached"`
-	DisallowModelsCount int    `json:"disallow_models_count"`
+	EnginesCount              int    `json:"engines_count"`
+	ProjectsCount             int    `json:"projects_count"`
+	QuotaMode                 string `json:"quota_mode"`
+	AuthEnabled               bool   `json:"auth_enabled"`
+	ArchiveAttached           bool   `json:"archive_attached"`
+	DisallowModelsCount       int    `json:"disallow_models_count"`
+	DefaultMaxWarmWorkers     int    `json:"default_max_warm_workers"`
+	DefaultLightConcurrency   int    `json:"default_light_concurrency"`
+	DefaultHeavyConcurrency   int    `json:"default_heavy_concurrency"`
+	EffectiveMaxWarmWorkers   int    `json:"effective_max_warm_workers"`
+	EffectiveLightConcurrency int    `json:"effective_light_concurrency"`
+	EffectiveHeavyConcurrency int    `json:"effective_heavy_concurrency"`
 }
 
 type settingsResponse struct {
@@ -970,6 +1052,15 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 	if quotaMode == "" {
 		quotaMode = "budget_rate"
 	}
+	projectsCount := len(s.cfg.Projects)
+	if s.store != nil {
+		var dbCount int
+		if err := s.store.Reader().QueryRowContext(context.Background(), `SELECT COUNT(*) FROM projects;`).Scan(&dbCount); err == nil {
+			projectsCount = dbCount
+		}
+	}
+	defWarm, defLight, defHeavy := s.defaultConcurrency()
+	effWarm, effLight, effHeavy := s.effectiveConcurrencyFor(cleanCur)
 	return settingsResponse{
 		Revision:         rev,
 		Settings:         cleanCur,
@@ -978,12 +1069,18 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 		FeatureSlots:     slots,
 		AvailableModels:  writableModels,
 		SystemInfo: settingsSystemInfoView{
-			EnginesCount:        len(s.bundle.Engines.Engines),
-			ProjectsCount:       len(s.cfg.Projects),
-			QuotaMode:           quotaMode,
-			AuthEnabled:         s.authToken != "",
-			ArchiveAttached:     s.store != nil && s.store.Archive() != nil,
-			DisallowModelsCount: len(s.bundle.Routing.DisallowModels),
+			EnginesCount:              len(s.bundle.Engines.Engines),
+			ProjectsCount:             projectsCount,
+			QuotaMode:                 quotaMode,
+			AuthEnabled:               s.authToken != "",
+			ArchiveAttached:           s.store != nil && s.store.Archive() != nil,
+			DisallowModelsCount:       len(s.bundle.Routing.DisallowModels),
+			DefaultMaxWarmWorkers:     defWarm,
+			DefaultLightConcurrency:   defLight,
+			DefaultHeavyConcurrency:   defHeavy,
+			EffectiveMaxWarmWorkers:   effWarm,
+			EffectiveLightConcurrency: effLight,
+			EffectiveHeavyConcurrency: effHeavy,
 		},
 	}
 }
@@ -992,10 +1089,12 @@ func (s *Server) publishSettingsUpdated(cur config.UserSettings, rev int64, nowU
 	if s.bus == nil {
 		return
 	}
+	effWarm, _, _ := s.effectiveConcurrencyFor(cur)
 	payloadBytes, err := json.Marshal(map[string]any{
 		"revision":           rev,
 		"settings":           cur,
 		"default_chat_model": s.defaultChatModelView(cur),
+		"max_warm_workers":   effWarm,
 	})
 	if err != nil {
 		s.reportErr(fmt.Errorf("server: marshal settings_updated payload: %w", err))
@@ -1028,44 +1127,38 @@ type patchSettingsRequest struct {
 	HideFlowSessions  *bool                                   `json:"hide_flow_sessions"`
 	NotifyBrowser     *bool                                   `json:"notify_browser"`
 	NotifySound       *bool                                   `json:"notify_sound"`
+	MaxWarmWorkers    *int                                    `json:"max_warm_workers"`
+	LightConcurrency  *int                                    `json:"light_concurrency"`
+	HeavyConcurrency  *int                                    `json:"heavy_concurrency"`
 	FeatureModels     map[string]*config.FeatureModelOverride `json:"feature_models"`
 }
 
-func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
-	var req patchSettingsRequest
-	if !decodeStrictJSON(w, r, &req, false) {
-		return
-	}
-
+func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsRequest) (settingsResponse, int, string, error) {
 	s.settingsWriteMu.Lock()
 	defer s.settingsWriteMu.Unlock()
 
 	next, _ := s.CurrentSettings()
 	if req.Theme != nil {
 		if !config.IsValidTheme(*req.Theme) {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid theme %q", *req.Theme))
-			return
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid theme %q", *req.Theme)
 		}
 		next.Theme = *req.Theme
 	}
 	if req.UILanguage != nil {
 		if !config.IsValidUILanguage(*req.UILanguage) {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid ui_language %q", *req.UILanguage))
-			return
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid ui_language %q", *req.UILanguage)
 		}
 		next.UILanguage = *req.UILanguage
 	}
 	if req.AgentLanguage != nil {
 		if !config.IsValidAgentLanguage(*req.AgentLanguage) {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid agent_language %q", *req.AgentLanguage))
-			return
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid agent_language %q", *req.AgentLanguage)
 		}
 		next.AgentLanguage = *req.AgentLanguage
 	}
 	if req.DefaultMode != nil {
 		if !config.IsValidDefaultMode(*req.DefaultMode) {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid default_mode %q", *req.DefaultMode))
-			return
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid default_mode %q", *req.DefaultMode)
 		}
 		next.DefaultMode = *req.DefaultMode
 	}
@@ -1074,22 +1167,19 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.SendKey != nil {
 		if !config.IsValidSendKey(*req.SendKey) {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid send_key %q", *req.SendKey))
-			return
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid send_key %q", *req.SendKey)
 		}
 		next.SendKey = *req.SendKey
 	}
 	if req.ThinkingDisplay != nil {
 		if !config.IsValidThinkingDisplay(*req.ThinkingDisplay) {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid thinking_display %q", *req.ThinkingDisplay))
-			return
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid thinking_display %q", *req.ThinkingDisplay)
 		}
 		next.ThinkingDisplay = *req.ThinkingDisplay
 	}
 	if req.FontScale != nil {
 		if !config.IsValidFontScale(*req.FontScale) {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_setting", fmt.Sprintf("invalid font_scale %q", *req.FontScale))
-			return
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid font_scale %q", *req.FontScale)
 		}
 		next.FontScale = *req.FontScale
 	}
@@ -1105,6 +1195,24 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	if req.NotifySound != nil {
 		next.NotifySound = *req.NotifySound
 	}
+	if req.MaxWarmWorkers != nil {
+		if !config.IsValidMaxWarmWorkers(*req.MaxWarmWorkers) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid max_warm_workers %d (must be 0..%d)", *req.MaxWarmWorkers, config.MaxUserWarmWorkers)
+		}
+		next.MaxWarmWorkers = *req.MaxWarmWorkers
+	}
+	if req.LightConcurrency != nil {
+		if !config.IsValidLightConcurrency(*req.LightConcurrency) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid light_concurrency %d (must be 0..%d)", *req.LightConcurrency, config.MaxUserLightConcurrency)
+		}
+		next.LightConcurrency = *req.LightConcurrency
+	}
+	if req.HeavyConcurrency != nil {
+		if !config.IsValidHeavyConcurrency(*req.HeavyConcurrency) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid heavy_concurrency %d (must be 0..%d)", *req.HeavyConcurrency, config.MaxUserHeavyConcurrency)
+		}
+		next.HeavyConcurrency = *req.HeavyConcurrency
+	}
 
 	if len(req.FeatureModels) > 0 {
 		if next.FeatureModels == nil {
@@ -1117,8 +1225,7 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 		slices.Sort(slots)
 		for _, slot := range slots {
 			if !config.IsValidFeatureSlot(slot) {
-				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_slot", fmt.Sprintf("unknown feature slot %q", slot))
-				return
+				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_slot", fmt.Errorf("unknown feature slot %q", slot)
 			}
 			ovPtr := req.FeatureModels[slot]
 			if ovPtr == nil || strings.TrimSpace(ovPtr.Model) == "" {
@@ -1127,11 +1234,9 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 			}
 			model := strings.TrimSpace(ovPtr.Model)
 			if disallowed, derr := s.isModelDisallowed(model); derr != nil {
-				writeJSONError(w, http.StatusInternalServerError, "config_error", derr.Error())
-				return
+				return settingsResponse{}, http.StatusInternalServerError, "config_error", derr
 			} else if disallowed {
-				writeJSONError(w, http.StatusUnprocessableEntity, "disallowed_model", fmt.Sprintf("model %q is disallowed by routing policy", model))
-				return
+				return settingsResponse{}, http.StatusUnprocessableEntity, "disallowed_model", fmt.Errorf("model %q is disallowed by routing policy", model)
 			}
 			reqEng := strings.TrimSpace(ovPtr.Engine)
 			reqProf := strings.TrimSpace(ovPtr.BehaviorProfile)
@@ -1145,27 +1250,22 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 				prof = strings.TrimSpace(cat.BehaviorProfile)
 			}
 			if _, exists := s.bundle.Engines.Engines[eng]; !exists {
-				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_engine", fmt.Sprintf("unknown engine %q for slot %q", eng, slot))
-				return
+				return settingsResponse{}, http.StatusUnprocessableEntity, "unknown_engine", fmt.Errorf("unknown engine %q for slot %q", eng, slot)
 			}
 			profSpec, exists := s.bundle.Profiles[prof]
 			if !exists {
-				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile %q for slot %q", prof, slot))
-				return
+				return settingsResponse{}, http.StatusUnprocessableEntity, "unknown_profile", fmt.Errorf("unknown behavior_profile %q for slot %q", prof, slot)
 			}
 			if profSpec.EditStrategy.Mode == "read_only" {
-				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", fmt.Sprintf("behavior_profile %q is read_only and cannot be assigned to slot %q", prof, slot))
-				return
+				return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_profile", fmt.Errorf("behavior_profile %q is read_only and cannot be assigned to slot %q", prof, slot)
 			}
 			eff := strings.TrimSpace(ovPtr.Effort)
 			if eff != "" {
 				if !config.IsValidEffortLevel(eff) {
-					writeJSONError(w, http.StatusUnprocessableEntity, "invalid_effort", fmt.Sprintf("invalid effort %q for slot %q", eff, slot))
-					return
+					return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_effort", fmt.Errorf("invalid effort %q for slot %q", eff, slot)
 				}
 				if hasCat && (len(cat.Efforts) == 0 || !slices.Contains(cat.Efforts, eff)) {
-					writeJSONError(w, http.StatusUnprocessableEntity, "invalid_effort", fmt.Sprintf("effort %q is not supported by model %q", eff, model))
-					return
+					return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_effort", fmt.Errorf("effort %q is not supported by model %q", eff, model)
 				}
 			} else if hasCat {
 				eff = strings.TrimSpace(cat.DefaultEffort)
@@ -1180,9 +1280,8 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	}
 
 	nowUnix := s.clock.Now().Unix()
-	if err := s.store.SaveUserSettings(r.Context(), next, nowUnix); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to save settings: "+err.Error())
-		return
+	if err := s.store.SaveUserSettings(ctx, next, nowUnix); err != nil {
+		return settingsResponse{}, http.StatusInternalServerError, "db_error", fmt.Errorf("failed to save settings: %w", err)
 	}
 	normalized := config.CloneUserSettings(config.NormalizeUserSettings(next))
 	s.settingsMu.Lock()
@@ -1191,17 +1290,36 @@ func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
 	rev := s.settingsRevision
 	s.settingsMu.Unlock()
 
+	s.applyRuntimeConcurrency(normalized)
 	s.publishSettingsUpdated(normalized, rev, nowUnix)
-	s.writeJSON(w, http.StatusOK, s.buildSettingsResponse(normalized, rev))
+	return s.buildSettingsResponse(normalized, rev), http.StatusOK, "", nil
 }
 
-func (s *Server) handleDeleteSettings(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handlePatchSettings(w http.ResponseWriter, r *http.Request) {
+	var req patchSettingsRequest
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	resp, status, code, err := s.applySettingsPatch(r.Context(), req)
+	if err != nil {
+		if status == 0 {
+			status = http.StatusInternalServerError
+		}
+		if code == "" {
+			code = "internal_error"
+		}
+		writeJSONError(w, status, code, err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, resp)
+}
+
+func (s *Server) resetUserSettings(ctx context.Context) (settingsResponse, error) {
 	s.settingsWriteMu.Lock()
 	defer s.settingsWriteMu.Unlock()
 
-	if err := s.store.DeleteUserSettings(r.Context()); err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", "failed to reset settings: "+err.Error())
-		return
+	if err := s.store.DeleteUserSettings(ctx); err != nil {
+		return settingsResponse{}, fmt.Errorf("failed to reset settings: %w", err)
 	}
 	defaults := config.DefaultUserSettings()
 	s.settingsMu.Lock()
@@ -1210,7 +1328,17 @@ func (s *Server) handleDeleteSettings(w http.ResponseWriter, r *http.Request) {
 	rev := s.settingsRevision
 	s.settingsMu.Unlock()
 
+	s.applyRuntimeConcurrency(defaults)
 	nowUnix := s.clock.Now().Unix()
 	s.publishSettingsUpdated(defaults, rev, nowUnix)
-	s.writeJSON(w, http.StatusOK, s.buildSettingsResponse(defaults, rev))
+	return s.buildSettingsResponse(defaults, rev), nil
+}
+
+func (s *Server) handleDeleteSettings(w http.ResponseWriter, r *http.Request) {
+	resp, err := s.resetUserSettings(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, resp)
 }

@@ -53,6 +53,43 @@ func (s *Server) registerSessionRoutes() {
 }
 
 func (s *Server) projectConfigByID(id string) (config.ProjectConfig, bool) {
+	id = strings.TrimSpace(id)
+	if id == "" {
+		return config.ProjectConfig{}, false
+	}
+	if s.store != nil {
+		var pc config.ProjectConfig
+		var tagsJSON string
+		var pinned sql.NullInt64
+		err := s.store.Reader().QueryRowContext(context.Background(), `
+			SELECT id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank
+			FROM projects
+			WHERE id = ?;`, id,
+		).Scan(&pc.ID, &pc.Monogram, &pc.CategoryGlyph, &pc.DisplayName, &pc.RootPath, &tagsJSON, &pc.AccentToken, &pinned)
+		if err == nil {
+			if tagsJSON != "" {
+				if jerr := json.Unmarshal([]byte(tagsJSON), &pc.CapabilityTags); jerr != nil {
+					pc.CapabilityTags = []string{}
+				}
+			}
+			if pc.CapabilityTags == nil {
+				pc.CapabilityTags = []string{}
+			}
+			if pinned.Valid {
+				v := int(pinned.Int64)
+				pc.PinnedRank = &v
+			}
+			return pc, true
+		}
+		if !errors.Is(err, sql.ErrNoRows) {
+			s.reportErr(fmt.Errorf("server: query project %s: %w", id, err))
+		}
+		if deleted, derr := s.store.LoadDeletedProjectIDs(context.Background()); derr != nil {
+			s.reportErr(derr)
+		} else if deleted[id] {
+			return config.ProjectConfig{}, false
+		}
+	}
 	for _, p := range s.cfg.Projects {
 		if p.ID == id {
 			return p, true
@@ -265,6 +302,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 	if s.acp != nil {
 		warmWorkers = s.acp.ActiveWarmWorkers()
 	}
+	effWarm, _, _ := s.EffectiveConcurrency()
 	curSettings, settingsRev := s.CurrentSettings()
 
 	s.writeJSON(w, http.StatusOK, map[string]any{
@@ -272,7 +310,7 @@ func (s *Server) handleBootstrap(w http.ResponseWriter, r *http.Request) {
 		"general_bucket": general,
 		"workers_summary": map[string]int{
 			"warm":     warmWorkers,
-			"max_warm": s.cfg.MaxWarmWorkers,
+			"max_warm": effWarm,
 			"running":  runningCount,
 		},
 		"quota":          quotaSnap,
@@ -564,17 +602,31 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	}
 	dedupLinked := make([]string, 0, len(req.LinkedProjectIDs))
 	seenLinked := make(map[string]bool)
-	for _, lid := range req.LinkedProjectIDs {
-		lid = strings.TrimSpace(lid)
-		if lid == "" || seenLinked[lid] || (primaryPtr != nil && lid == *primaryPtr) {
-			continue
+	if primaryPtr != nil && req.LinkedProjectIDs == nil {
+		for _, lid := range projMap[*primaryPtr].DefaultLinkedProjectIDs {
+			lid = strings.TrimSpace(lid)
+			if lid == "" || seenLinked[lid] || lid == *primaryPtr {
+				continue
+			}
+			if _, exists := projMap[lid]; !exists {
+				continue
+			}
+			seenLinked[lid] = true
+			dedupLinked = append(dedupLinked, lid)
 		}
-		if _, exists := projMap[lid]; !exists {
-			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown linked_project_id %q", lid))
-			return
+	} else {
+		for _, lid := range req.LinkedProjectIDs {
+			lid = strings.TrimSpace(lid)
+			if lid == "" || seenLinked[lid] || (primaryPtr != nil && lid == *primaryPtr) {
+				continue
+			}
+			if _, exists := projMap[lid]; !exists {
+				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown linked_project_id %q", lid))
+				return
+			}
+			seenLinked[lid] = true
+			dedupLinked = append(dedupLinked, lid)
 		}
-		seenLinked[lid] = true
-		dedupLinked = append(dedupLinked, lid)
 	}
 
 	sessionID := ulid.Make().String()
