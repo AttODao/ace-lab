@@ -161,7 +161,7 @@ func (g *GateRunner) runPostApplyProbe(
 				db.MaxEventSummaryBytes,
 			)
 			nowUnix := g.clock.Now().Unix()
-			seq, ierr := g.store.InsertEvent(ctx, db.EventRecord{
+			seq, ierr := g.store.InsertEvent(rbCtx, db.EventRecord{
 				SessionID:         sessionID,
 				TurnSeq:           turnSeq,
 				Layer:             1,

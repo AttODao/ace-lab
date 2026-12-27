@@ -973,6 +973,9 @@
     }
 
     for (const ev of state.events) {
+      if (ev.kind === 'tool_failure' || ev.kind === 'tool_recovery' || ev.kind === 'flow_repair') {
+        continue;
+      }
       if (ev.kind === 'handoff_card' && state.handoffCard) {
         continue;
       }
