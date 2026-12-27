@@ -538,7 +538,7 @@ body.is-resizing iframe {
 .ico-spin { animation: spinArc 0.85s linear infinite; }
 
 /* ===== Shell Body & Left Rail ===== */
-.shell-body { flex: 1; display: flex; min-height: 0; position: relative; }
+.shell-body { flex: 1; display: flex; min-height: 0; position: relative; overflow: hidden; }
 
 .left-rail {
   width: 52px;
@@ -628,7 +628,7 @@ body.is-resizing iframe {
   pointer-events: none;
 }
 
-.main-area { flex: 1; display: flex; min-height: 0; min-width: 0; }
+.main-area { flex: 1; display: flex; min-height: 0; min-width: 0; overflow: hidden; }
 .view { display: none; flex: 1; min-height: 0; min-width: 0; position: relative; }
 .view.active { display: flex; }
 
@@ -766,6 +766,26 @@ body.is-resizing iframe {
   background: var(--ef-tint-purple);
   color: var(--ef-purple);
   filter: brightness(1.12);
+}
+.proj-mgr-btn {
+  border: none;
+  background: var(--ef-bg-dim);
+  color: var(--ef-fg-dim);
+  width: 32px;
+  height: 32px;
+  min-width: 32px;
+  min-height: 32px;
+  border-radius: 8px;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  transition: background 0.12s, color 0.12s;
+}
+.proj-mgr-btn:hover {
+  background: var(--ef-bg1);
+  color: var(--ef-fg);
 }
 
 .filter-dropdown-btn {
@@ -2862,6 +2882,59 @@ ol.md-list ol.md-list ol.md-list {
 .modal-clickable:hover { background: var(--ef-bg2); }
 .modal-error { color: var(--ef-red); }
 
+.proj-mgr-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+.proj-mgr-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--ef-bg-dim);
+}
+.proj-mgr-meta {
+  min-width: 0;
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+.proj-mgr-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  color: var(--ef-fg);
+}
+.proj-mgr-path {
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  color: var(--ef-fg-mute);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.proj-mgr-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 10px;
+  border-top: 1px solid var(--hairline);
+}
+.proj-mgr-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 8px;
+}
+
 /* ===== Toast (with .close-btn.sm on error) ===== */
 #toast {
   position: fixed;
@@ -2888,11 +2961,17 @@ ol.md-list ol.md-list ol.md-list {
 #toast.show { opacity: 1; }
 
 /* ===== Borderless Operate Settings View (#view-settings) ===== */
+#view-settings {
+  height: 100%;
+  overflow: hidden;
+}
 .settings-host {
   flex: 1;
   display: flex;
   min-width: 0;
   min-height: 0;
+  height: 100%;
+  overflow: hidden;
   background: var(--ef-bg0);
 }
 .settings-shell {
@@ -2900,11 +2979,15 @@ ol.md-list ol.md-list ol.md-list {
   display: flex;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   overflow: hidden;
 }
 .settings-nav {
   width: 196px;
   flex-shrink: 0;
+  position: static;
+  align-self: stretch;
+  height: 100%;
   background: var(--ef-bg-sub);
   border-right: 1px solid var(--hairline);
   padding: 14px 10px;
@@ -2912,8 +2995,7 @@ ol.md-list ol.md-list ol.md-list {
   flex-direction: column;
   gap: 4px;
   overflow-y: auto;
-  position: sticky;
-  top: 0;
+  overscroll-behavior: contain;
 }
 .settings-nav-btn {
   border: none;
@@ -2949,7 +3031,9 @@ ol.md-list ol.md-list ol.md-list {
   flex: 1;
   min-width: 0;
   min-height: 0;
+  height: 100%;
   overflow-y: auto;
+  overscroll-behavior: contain;
   padding: 0 24px 36px;
   background: var(--ef-bg0);
 }
@@ -3276,6 +3360,51 @@ ol.md-list ol.md-list ol.md-list {
   white-space: nowrap;
 }
 
+.num-stepper {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  background: var(--ef-bg-dim);
+  border-radius: 8px;
+  padding: 3px;
+}
+.num-stepper-btn {
+  border: none;
+  background: transparent;
+  color: var(--ef-fg-dim);
+  width: 28px;
+  height: 28px;
+  min-width: 28px;
+  min-height: 28px;
+  border-radius: 6px;
+  font-family: var(--font-mono);
+  font-size: 14px;
+  font-weight: 700;
+  cursor: pointer;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  transition: background 0.12s, color 0.12s;
+}
+.num-stepper-btn:not(:disabled):hover {
+  background: var(--ef-bg1);
+  color: var(--ef-fg);
+}
+.num-stepper-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+.num-stepper-val {
+  min-width: 32px;
+  text-align: center;
+  font-family: var(--font-mono);
+  font-size: 12.5px;
+  font-weight: 700;
+  color: var(--ef-fg);
+  font-variant-numeric: tabular-nums;
+  padding: 0 4px;
+}
+
 .settings-sys-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -3418,9 +3547,14 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
     flex-direction: column;
   }
   .settings-nav {
+    position: static;
     width: 100%;
+    height: auto;
+    align-self: auto;
+    flex-shrink: 0;
     flex-direction: row;
     overflow-x: auto;
+    overflow-y: hidden;
     scrollbar-width: none;
     min-width: 0;
     border-right: none;
@@ -3436,6 +3570,9 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
     flex-shrink: 0;
   }
   .settings-pane {
+    height: auto;
+    flex: 1;
+    min-height: 0;
     padding: 0 16px 28px;
   }
   .setting-row {
@@ -3561,6 +3698,15 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
     content: "";
     position: absolute;
     inset: -11px -4px;
+  }
+  .num-stepper-btn {
+    min-width: 36px;
+    min-height: 36px;
+    width: 36px;
+    height: 36px;
+  }
+  .proj-mgr-grid {
+    grid-template-columns: 1fr;
   }
   .file-drawer {
     position: absolute;
