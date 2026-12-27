@@ -168,6 +168,7 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 			cerr := nrows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
+		fn.PromptSpec = procutil.ScrubSecrets(fn.PromptSpec)
 		fn.ProjectID = nullStrPtr(projID)
 		if repoPath.Valid {
 			fn.RepoPath = repoPath.String
@@ -337,6 +338,14 @@ func isSensitiveFlowCLIFlag(arg string) bool {
 	}
 }
 
+func hasSensitiveFlowCLIFlagPrefix(arg string) bool {
+	lower := strings.ToLower(strings.TrimSpace(arg))
+	return strings.HasPrefix(lower, "--token=") ||
+		strings.HasPrefix(lower, "--password=") ||
+		strings.HasPrefix(lower, "--api-key=") ||
+		strings.HasPrefix(lower, "--secret=")
+}
+
 func scrubFlowNodeArgv(argv []string) []string {
 	if len(argv) == 0 {
 		return nil
@@ -352,6 +361,11 @@ func scrubFlowNodeArgv(argv []string) []string {
 			}
 			redactNext = false
 			continue
+		}
+		if hasSensitiveFlowCLIFlagPrefix(arg) {
+			if eqIdx := strings.IndexByte(arg, '='); eqIdx >= 0 {
+				arg = arg[:eqIdx+1] + "[REDACTED]"
+			}
 		}
 		out[i] = procutil.ScrubSecrets(arg)
 		if isSensitiveFlowCLIFlag(arg) {
@@ -403,7 +417,7 @@ func toFlowNodeJSON(n flow.NodeView) flowNodeJSON {
 		Backend:                 n.Backend,
 		ResourceLock:            n.ResourceLock,
 		Title:                   n.Title,
-		PromptSpec:              n.PromptSpec,
+		PromptSpec:              procutil.ScrubSecrets(n.PromptSpec),
 		WorkerSessionID:         n.WorkerSessionID,
 		Status:                  n.Status,
 		ResolutionState:         n.ResolutionState,
@@ -416,7 +430,7 @@ func toFlowNodeJSON(n flow.NodeView) flowNodeJSON {
 		ExitCode:                exitCode,
 		OutputExcerpt:           procutil.ScrubSecrets(n.OutputExcerpt),
 		GitBranch:               n.GitBranch,
-		ReviewVerdictJSON:       n.ReviewVerdictJSON,
+		ReviewVerdictJSON:       procutil.ScrubSecrets(n.ReviewVerdictJSON),
 		Argv:                    scrubFlowNodeArgv(n.Argv),
 		Env:                     redactFlowNodeEnv(n.Env),
 	}
@@ -1210,7 +1224,10 @@ func (s *Server) cleanupFlowNodeWorktrees(ctx context.Context, runID string, nod
 				repoPath = rp
 			}
 		}
-		branch := "ace/flow-" + runID + "-" + nv.ID
+		branch := strings.TrimSpace(nv.GitBranch)
+		if branch == "" {
+			branch = "ace/flow-" + runID + "-" + nv.ID
+		}
 		if repoPath != "" {
 			if _, serr := os.Stat(filepath.Join(repoPath, ".git")); serr == nil {
 				s.removeManagedWorktree(ctx, repoPath, cleanWT, branch)
@@ -1291,6 +1308,10 @@ func (s *Server) handleSteerFlowNode(w http.ResponseWriter, r *http.Request) {
 			"queue_id": dr.QueueID,
 		})
 	case "retry":
+		if s.IsDraining() {
+			writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing flow node retry")
+			return
+		}
 		type retryResult struct {
 			nv  flow.NodeView
 			err error

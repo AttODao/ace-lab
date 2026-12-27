@@ -1431,10 +1431,12 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 				"id":          "red-n1",
 				"kind":        "exec",
 				"title":       "Secret Exec",
-				"prompt_spec": "run",
+				"prompt_spec": "deploy --token=prompt-secret-111 with Bearer prompt-bearer-222",
 				"argv": []string{
 					"mytool",
 					"--token=secret-eq-val",
+					"--password=my secret phrase",
+					"--SECRET=multi word secret",
 					"--api-key", "secret-space-val",
 					"https://bob:hunter2@repo.internal/a",
 					"Bearer bearer-secret-123",
@@ -1463,7 +1465,7 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 		UPDATE flow_nodes
 		SET status = 'failed',
 		    error_summary = 'cmd failed --password=pw-secret-789',
-		    review_verdict_json = '{"verdict":"fail"}'
+		    review_verdict_json = '{"verdict":"fail","detail":"Authorization: Bearer verdict-bearer-333 sk-verdict1234567890"}'
 		WHERE run_id = 'flow-redact' AND id = 'red-n1';`); err != nil {
 		t.Fatalf("update red-n1: %v", err)
 	}
@@ -1483,9 +1485,12 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 
 	forbiddenSecrets := []string{
 		"do-not-leak", "postgres://u:p@db", "private-value",
-		"secret-eq-val", "secret-space-val", "hunter2",
+		"secret-eq-val", "my secret phrase", "secret phrase", "multi word secret",
+		"secret-space-val", "hunter2",
 		"bearer-secret-123", "sk-1234567890abcdef",
 		"out-secret-456", "ghp_123456789012345678901234", "pw-secret-789",
+		"prompt-secret-111", "prompt-bearer-222",
+		"verdict-bearer-333", "sk-verdict1234567890",
 	}
 
 	assertRedactedNode := func(label string, rawBody []byte, n flowNodeJSON) {
@@ -1519,6 +1524,8 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 		wantArgv := []string{
 			"mytool",
 			"--token=[REDACTED]",
+			"--password=[REDACTED]",
+			"--SECRET=[REDACTED]",
 			"--api-key", "[REDACTED]",
 			"https://[REDACTED]@repo.internal/a",
 			"Bearer [REDACTED]",
@@ -1527,14 +1534,18 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 		if !slices.Equal(n.Argv, wantArgv) {
 			t.Fatalf("%s argv = %#v, want %#v", label, n.Argv, wantArgv)
 		}
+		if n.PromptSpec != "deploy --token=[REDACTED] with Bearer [REDACTED]" {
+			t.Fatalf("%s prompt_spec = %q", label, n.PromptSpec)
+		}
 		if n.OutputExcerpt != "failed with Bearer [REDACTED] and [REDACTED]" {
 			t.Fatalf("%s output_excerpt = %q", label, n.OutputExcerpt)
 		}
 		if n.ErrorSummary != "cmd failed --password=[REDACTED]" {
 			t.Fatalf("%s error_summary = %q", label, n.ErrorSummary)
 		}
+		wantVerdict := `{"verdict":"fail","detail":"Authorization: Bearer [REDACTED] [REDACTED]"}`
 		if n.StartedAt == nil || *n.StartedAt != nowUnix-50 || n.FinishedAt == nil || *n.FinishedAt != nowUnix-20 ||
-			n.ExitCode == nil || *n.ExitCode != 2 || n.GitBranch != "ace/flow-redact-red-n1" || n.ReviewVerdictJSON != `{"verdict":"fail"}` {
+			n.ExitCode == nil || *n.ExitCode != 2 || n.GitBranch != "ace/flow-redact-red-n1" || n.ReviewVerdictJSON != wantVerdict {
 			t.Fatalf("%s telemetry mismatch: %+v", label, n)
 		}
 	}
@@ -1576,17 +1587,19 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 	if rawRV.Nodes[0].Env["SECRET_KEY"] != "do-not-leak" {
 		t.Fatalf("toFlowNodeJSON mutated underlying Env map: got %q", rawRV.Nodes[0].Env["SECRET_KEY"])
 	}
-	if rawRV.Nodes[0].Argv[1] != "--token=secret-eq-val" {
-		t.Fatalf("toFlowNodeJSON mutated underlying Argv slice: got %q", rawRV.Nodes[0].Argv[1])
+	if rawRV.Nodes[0].Argv[1] != "--token=secret-eq-val" || rawRV.Nodes[0].Argv[2] != "--password=my secret phrase" {
+		t.Fatalf("toFlowNodeJSON mutated underlying Argv slice: got %#v", rawRV.Nodes[0].Argv)
 	}
 
-	// 3. Lean GET /api/v1/flows?include_graph=true: includes scalar telemetry, omits heavy/secret fields, scrubs error_summary.
+	// 3. Lean GET /api/v1/flows?include_graph=true: includes scalar telemetry, omits heavy/secret fields, scrubs error_summary and prompt_spec.
 	st, raw = env.doJSON(http.MethodGet, "/api/v1/flows?include_graph=true", nil)
 	if st != http.StatusOK {
 		t.Fatalf("GET /flows?include_graph=true status=%d body=%s", st, string(raw))
 	}
-	if strings.Contains(string(raw), "pw-secret-789") {
-		t.Fatalf("include_graph=true leaked unscrubbed error_summary: %s", string(raw))
+	for _, sec := range []string{"pw-secret-789", "prompt-secret-111", "prompt-bearer-222"} {
+		if strings.Contains(string(raw), sec) {
+			t.Fatalf("include_graph=true leaked unscrubbed secret %q: %s", sec, string(raw))
+		}
 	}
 	var leanRaw struct {
 		Flows []struct {
@@ -1620,7 +1633,8 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 	ln := leanTyped.Flows[0].Nodes[0]
 	if ln.StartedAt == nil || *ln.StartedAt != nowUnix-50 || ln.FinishedAt == nil || *ln.FinishedAt != nowUnix-20 ||
 		ln.ExitCode == nil || *ln.ExitCode != 2 || ln.GitBranch != "ace/flow-redact-red-n1" ||
-		ln.ErrorSummary != "cmd failed --password=[REDACTED]" {
+		ln.ErrorSummary != "cmd failed --password=[REDACTED]" ||
+		ln.PromptSpec != "deploy --token=[REDACTED] with Bearer [REDACTED]" {
 		t.Fatalf("unexpected lean node fields: %+v", ln)
 	}
 
@@ -1640,5 +1654,244 @@ func TestFlowBoundaryRedactionAndLeanIncludeGraph(t *testing.T) {
 		fixDetail.Node.ExitCode == nil || *fixDetail.Node.ExitCode != 1 ||
 		fixDetail.Node.OutputExcerpt == "" || fixDetail.GitBranch == "" {
 		t.Fatalf("fixture flow_node_meta telemetry missing on fix-flow-01/test: %+v", fixDetail)
+	}
+}
+
+func TestListFlowsIncludeGraphNilFlowEngine(t *testing.T) {
+	tmp := t.TempDir()
+	_, _, dataDir, runDir := isolateXDG(t, tmp, false)
+	clock := config.NewFakeClock(time.Date(2026, 12, 2, 0, 0, 0, 0, time.UTC))
+	nowUnix := clock.Now().Unix()
+
+	store, err := db.Open(context.Background(), filepath.Join(dataDir, "db", "core.db"), nil, db.WithClock(clock))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	var metaTables int
+	if err := store.Reader().QueryRow(`SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'flow_node_meta';`).Scan(&metaTables); err != nil {
+		t.Fatalf("query sqlite_master: %v", err)
+	}
+	if metaTables != 0 {
+		t.Fatalf("expected flow_node_meta absent when FlowEngine is nil, got %d", metaTables)
+	}
+
+	srv, err := New(Options{
+		Bundle: config.Bundle{
+			Daemon: config.DaemonConfig{
+				DataDir:    dataDir,
+				RuntimeDir: runDir,
+			},
+		},
+		Store: store,
+		Bus:   notify.NewEventBus(16),
+		Clock: clock,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if serr := srv.Shutdown(context.Background()); serr != nil && !errors.Is(serr, context.Canceled) {
+			t.Errorf("srv.Shutdown: %v", serr)
+		}
+	})
+
+	repoDir := filepath.Join(tmp, "repo-pf")
+	wtDir := filepath.Join(dataDir, "worktrees", "pf", "wt-nil-1")
+	if _, err := store.Writer().Exec(
+		`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, created_at) VALUES ('pf', 'PF', 'app', 'ProjPF', ?, '[]', 'aqua', ?);`,
+		repoDir, nowUnix,
+	); err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+	if err := store.InsertSession(context.Background(), db.SessionRecord{
+		ID: "sess-nil-flow", Title: "Nil Flow Worker", Source: "flow", TaskKind: "feature", Mode: "act",
+		WorktreePath: wtDir, RoleID: "implementer", EngineID: "eng-a", ModelID: "model-a",
+		BehaviorProfileID: "default-prof", AttentionState: "idle", UpdatedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("InsertSession: %v", err)
+	}
+	if _, err := store.Writer().Exec(`
+		INSERT INTO flow_runs(id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at)
+		VALUES ('flow-nil-eng', 'pf', 'sess-nil-flow', 'Nil Engine Run', 1, 2, 'running', ?, NULL);`,
+		nowUnix-30,
+	); err != nil {
+		t.Fatalf("insert flow_runs: %v", err)
+	}
+	if _, err := store.Writer().Exec(`
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, repo_path, worktree_path, lock_class, resource_lock, title, prompt_spec, worker_session_id, status, resolution_state, consecutive_gate_failures, completed_order, error_summary, updated_at)
+		VALUES
+			('n-nil-1', 'flow-nil-eng', 1, 'agent', 'pf', ?, ?, 'light', 'lock-a', 'Node One', 'run --token=nil-prompt-tok ok', 'sess-nil-flow', 'failed', 'unresolved', 2, 1, 'auth https://u:nil-err-pass@git.example/r', ?),
+			('n-nil-2', 'flow-nil-eng', 2, 'exec', NULL, NULL, NULL, 'heavy', NULL, 'Node Two', 'Authorization: Bearer nil-bearer-2', NULL, 'queued', 'unresolved', 0, NULL, NULL, ?);`,
+		repoDir, wtDir, nowUnix-10, nowUnix-5,
+	); err != nil {
+		t.Fatalf("insert flow_nodes: %v", err)
+	}
+	if _, err := store.Writer().Exec(`INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES ('flow-nil-eng', 'n-nil-1', 'n-nil-2');`); err != nil {
+		t.Fatalf("insert flow_edges: %v", err)
+	}
+
+	req, err := http.NewRequest(http.MethodGet, "http://127.0.0.1/api/v1/flows?include_graph=true", nil)
+	if err != nil {
+		t.Fatalf("new req: %v", err)
+	}
+	rec := &responseRecorderStub{header: http.Header{}}
+	srv.Handler().ServeHTTP(rec, req)
+	if rec.status != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows?include_graph=true with s.flow==nil status=%d body=%s", rec.status, rec.body.String())
+	}
+	bodyStr := rec.body.String()
+	for _, secret := range []string{"nil-prompt-tok", "nil-err-pass", "nil-bearer-2"} {
+		if strings.Contains(bodyStr, secret) {
+			t.Fatalf("s.flow==nil include_graph leaked secret %q in body=%s", secret, bodyStr)
+		}
+	}
+
+	var resp struct {
+		Flows []flowRunJSON `json:"flows"`
+	}
+	if err := json.Unmarshal(rec.body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode flows response: %v", err)
+	}
+	if len(resp.Flows) != 1 || resp.Flows[0].ID != "flow-nil-eng" || len(resp.Flows[0].Nodes) != 2 || len(resp.Flows[0].Edges) != 1 {
+		t.Fatalf("unexpected flows payload: %+v", resp.Flows)
+	}
+	n1 := resp.Flows[0].Nodes[0]
+	if n1.ID != "n-nil-1" || n1.RunID != "flow-nil-eng" || n1.WaveIndex != 1 || n1.Kind != "agent" ||
+		n1.ProjectID == nil || *n1.ProjectID != "pf" || n1.RepoPath != repoDir || n1.WorktreePath != wtDir ||
+		n1.LockClass != "light" || n1.Backend != "" || n1.ResourceLock != "lock-a" || n1.Title != "Node One" ||
+		n1.PromptSpec != "run --token=[REDACTED] ok" || n1.WorkerSessionID == nil || *n1.WorkerSessionID != "sess-nil-flow" ||
+		n1.Status != "failed" || n1.ResolutionState != "unresolved" || n1.ConsecutiveGateFailures != 2 ||
+		n1.CompletedOrder == nil || *n1.CompletedOrder != 1 ||
+		n1.ErrorSummary != "auth https://[REDACTED]@git.example/r" || n1.UpdatedAt != nowUnix-10 ||
+		n1.StartedAt != nil || n1.FinishedAt != nil || n1.ExitCode != nil || n1.GitBranch != "" {
+		t.Fatalf("unexpected n1 column parity: %+v", n1)
+	}
+	n2 := resp.Flows[0].Nodes[1]
+	if n2.ID != "n-nil-2" || n2.WaveIndex != 2 || n2.Kind != "exec" || n2.ProjectID != nil ||
+		n2.RepoPath != "" || n2.WorktreePath != "" || n2.LockClass != "heavy" || n2.Backend != "" ||
+		n2.ResourceLock != "" || n2.PromptSpec != "Authorization: Bearer [REDACTED]" ||
+		n2.WorkerSessionID != nil || n2.CompletedOrder != nil || n2.ErrorSummary != "" ||
+		n2.StartedAt != nil || n2.FinishedAt != nil || n2.ExitCode != nil || n2.GitBranch != "" {
+		t.Fatalf("unexpected n2 column parity: %+v", n2)
+	}
+	if resp.Flows[0].Edges[0] != (flowEdgeJSON{From: "n-nil-1", To: "n-nil-2"}) {
+		t.Fatalf("unexpected edges: %+v", resp.Flows[0].Edges)
+	}
+}
+
+func TestFlowSteerRetryDrainingAndCleanupCustomGitBranch(t *testing.T) {
+	be := &controllableFlowExecBackend{
+		failCmd: map[string]bool{"step-drain-fail": true},
+	}
+	env := newTestEnv(t, envConfig{withFlowBackend: be})
+
+	// 1. POST /api/v1/flows/{run_id}/nodes/{node_id}/steer {"action":"retry"} returns 503 draining when draining.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "flow-drain-retry",
+		"primary_project_id": "pf",
+		"title":              "Draining Retry Guard",
+		"nodes": []map[string]any{
+			{"id": "dr-1", "kind": "exec", "title": "Fail Step", "prompt_spec": "step-drain-fail"},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create flow-drain-retry status=%d body=%s", st, string(raw))
+	}
+	if _, err := env.flowEng.ExecuteRun(context.Background(), "flow-drain-retry"); err == nil {
+		t.Fatal("expected initial ExecuteRun to fail on dr-1")
+	}
+	execsBefore := be.execCount.Load()
+	if execsBefore != 1 {
+		t.Fatalf("execCount after initial fail = %d, want 1", execsBefore)
+	}
+
+	env.server.SetDraining(true)
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/flow-drain-retry/nodes/dr-1/steer", map[string]any{
+		"action": "retry",
+	})
+	env.server.SetDraining(false)
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("draining retry status=%d, want 503 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "draining")
+	if got := be.execCount.Load(); got != execsBefore {
+		t.Fatalf("draining retry executed backend %d times, want 0 additional executions", got-execsBefore)
+	}
+	var drStatus string
+	if err := env.store.Reader().QueryRow(`SELECT status FROM flow_nodes WHERE run_id = 'flow-drain-retry' AND id = 'dr-1';`).Scan(&drStatus); err != nil {
+		t.Fatalf("query dr-1 status: %v", err)
+	}
+	if drStatus != "failed" {
+		t.Fatalf("dr-1 status after draining retry rejection = %q, want failed", drStatus)
+	}
+
+	// 2. cleanupFlowNodeWorktrees prefers nv.GitBranch and falls back to ace/flow-<run>-<node>.
+	wtCustom := filepath.Join(env.server.worktreesRoot(), "pf", "custom-wt-p24")
+	wtFallback := filepath.Join(env.server.worktreesRoot(), "pf", "fallback-wt-p24")
+	if err := os.MkdirAll(filepath.Dir(wtCustom), 0o755); err != nil {
+		t.Fatalf("mkdir worktrees dir: %v", err)
+	}
+	addWT := func(branch, wtPath string) {
+		t.Helper()
+		cmd := exec.Command("git", "worktree", "add", "-b", branch, wtPath, "HEAD")
+		cmd.Dir = env.repoPF
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("git worktree add %s (%s): %v\n%s", wtPath, branch, err, string(out))
+		}
+	}
+	customBranch := "ace/custom-branch-p24"
+	fallbackBranch := "ace/flow-flow-p24-branch-n-fallback"
+	addWT(customBranch, wtCustom)
+	addWT(fallbackBranch, wtFallback)
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows", map[string]any{
+		"id":                 "flow-p24-branch",
+		"primary_project_id": "pf",
+		"title":              "Custom GitBranch Cleanup",
+		"nodes": []map[string]any{
+			{"id": "n-custom", "kind": "agent", "title": "Custom Branch", "prompt_spec": "edit"},
+			{"id": "n-fallback", "kind": "agent", "title": "Fallback Branch", "prompt_spec": "edit"},
+		},
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create flow-p24-branch status=%d body=%s", st, string(raw))
+	}
+	if _, err := env.store.Writer().Exec(`UPDATE flow_nodes SET worktree_path = ? WHERE run_id = 'flow-p24-branch' AND id = 'n-custom';`, wtCustom); err != nil {
+		t.Fatalf("set n-custom worktree: %v", err)
+	}
+	if _, err := env.store.Writer().Exec(`UPDATE flow_nodes SET worktree_path = ? WHERE run_id = 'flow-p24-branch' AND id = 'n-fallback';`, wtFallback); err != nil {
+		t.Fatalf("set n-fallback worktree: %v", err)
+	}
+	if _, err := env.store.Writer().Exec(`
+		INSERT INTO flow_node_meta(run_id, node_id, git_branch) VALUES
+			('flow-p24-branch', 'n-custom', ?),
+			('flow-p24-branch', 'n-fallback', '')
+		ON CONFLICT(run_id, node_id) DO UPDATE SET git_branch = excluded.git_branch;`,
+		customBranch,
+	); err != nil {
+		t.Fatalf("seed flow_node_meta git_branch: %v", err)
+	}
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/flows/flow-p24-branch", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE flow-p24-branch status=%d body=%s", st, string(raw))
+	}
+	for _, wt := range []string{wtCustom, wtFallback} {
+		if _, err := os.Stat(wt); !os.IsNotExist(err) {
+			t.Fatalf("expected worktree %s removed on delete, err=%v", wt, err)
+		}
+	}
+	for _, br := range []string{customBranch, fallbackBranch} {
+		check := exec.Command("git", "show-ref", "--verify", "--quiet", "refs/heads/"+br)
+		check.Dir = env.repoPF
+		if check.Run() == nil {
+			t.Fatalf("expected branch %s removed on flow delete", br)
+		}
 	}
 }
