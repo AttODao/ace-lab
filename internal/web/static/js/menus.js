@@ -73,6 +73,7 @@
     if (host) {
       host.hidden = true;
       host.innerHTML = '';
+      if (host.style) host.style.zIndex = '';
     }
     if (restoreFocus && prevAnchor && typeof prevAnchor.focus === 'function') {
       prevAnchor.focus();
