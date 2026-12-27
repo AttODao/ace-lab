@@ -16,6 +16,6 @@ Mechanical guards (`approvals.deny`, merge script, offload leases) -> this file 
 
 ## Models, Output & Fleet
 - Use `routing.toml` roles (`architect`, `implementer`, `reviewer`, `fast`); quota `<= 5%` hard-stops. No silent model switches or new paid subscriptions.
-- Parallelize independent subtasks. Keep prompts, Flow specs, logs, code, and commits concise English. Reply to the user in concise Japanese directly (English only when `plamo-bridge` translates).
+- Parallelize independent subtasks. Keep prompts, Flow specs, logs, code, and commits concise English. In interactive user chat (never when a prompt requests strict JSON output such as reviewer, selector, or critic turns), reply to the user in concise Japanese directly (English only when `plamo-bridge` translates).
 - Prefer SSH/tokenless reads; never mint host-access tokens. Avoid `nix-ld`; use Nix executables.
 - Fleet: `attofort` (12 GiB; hosts orchestrator guest), `attobox` (11 GiB, Forgejo `git.attodao.cc`), `attodesk` (78 GiB offload), `attolap`, `attopad` (tailnet). Usernames vary (`attodao`/`dev`); avoid hard-coded home paths and do not assume `python3`/`perl` outside the orchestrator guest.
