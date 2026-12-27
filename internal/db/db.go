@@ -1047,22 +1047,7 @@ func (s *Store) DeleteUserSettings(ctx context.Context) (retErr error) {
 	return nil
 }
 
-// LoadDeletedProjectIDs loads the set of persisted deleted project IDs from the read-only pool.
-// When no row exists, it returns an empty non-nil map and nil error.
-func (s *Store) LoadDeletedProjectIDs(ctx context.Context) (map[string]bool, error) {
-	var rawJSON string
-	err := s.reader.QueryRowContext(
-		ctx,
-		`SELECT value_json FROM app_settings WHERE key = ?;`,
-		DeletedProjectsKey,
-	).Scan(&rawJSON)
-	if errors.Is(err, sql.ErrNoRows) {
-		return map[string]bool{}, nil
-	}
-	if err != nil {
-		return nil, fmt.Errorf("db: load deleted project IDs: %w", err)
-	}
-
+func decodeDeletedProjectIDsJSON(rawJSON string) (map[string]bool, error) {
 	var list []string
 	if err := json.Unmarshal([]byte(rawJSON), &list); err != nil {
 		return nil, fmt.Errorf("db: decode deleted project IDs: %w", err)
@@ -1076,9 +1061,7 @@ func (s *Store) LoadDeletedProjectIDs(ctx context.Context) (map[string]bool, err
 	return out, nil
 }
 
-// SaveDeletedProjectIDs sorts non-empty deleted project IDs, marshals them as a JSON array,
-// and upserts them into app_settings atomically.
-func (s *Store) SaveDeletedProjectIDs(ctx context.Context, ids map[string]bool, nowUnix int64) (retErr error) {
+func encodeDeletedProjectIDsJSON(ids map[string]bool) (string, error) {
 	list := make([]string, 0, len(ids))
 	seen := make(map[string]bool, len(ids))
 	for id, deleted := range ids {
@@ -1096,25 +1079,85 @@ func (s *Store) SaveDeletedProjectIDs(ctx context.Context, ids map[string]bool, 
 
 	payload, err := json.Marshal(list)
 	if err != nil {
-		return fmt.Errorf("db: marshal deleted project IDs: %w", err)
+		return "", fmt.Errorf("db: marshal deleted project IDs: %w", err)
 	}
-	if nowUnix == 0 && s.clock != nil {
+	return string(payload), nil
+}
+
+// LoadDeletedProjectIDsTx loads the set of persisted deleted project IDs within tx.
+// When no row exists, it returns an empty non-nil map and nil error.
+func (s *Store) LoadDeletedProjectIDsTx(ctx context.Context, tx *sql.Tx) (map[string]bool, error) {
+	if tx == nil {
+		return nil, errors.New("db: nil tx")
+	}
+	var rawJSON string
+	err := tx.QueryRowContext(
+		ctx,
+		`SELECT value_json FROM app_settings WHERE key = ?;`,
+		DeletedProjectsKey,
+	).Scan(&rawJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: load deleted project IDs: %w", err)
+	}
+	return decodeDeletedProjectIDsJSON(rawJSON)
+}
+
+// LoadDeletedProjectIDs loads the set of persisted deleted project IDs from the read-only pool.
+// When no row exists, it returns an empty non-nil map and nil error.
+func (s *Store) LoadDeletedProjectIDs(ctx context.Context) (map[string]bool, error) {
+	var rawJSON string
+	err := s.reader.QueryRowContext(
+		ctx,
+		`SELECT value_json FROM app_settings WHERE key = ?;`,
+		DeletedProjectsKey,
+	).Scan(&rawJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: load deleted project IDs: %w", err)
+	}
+	return decodeDeletedProjectIDsJSON(rawJSON)
+}
+
+// SaveDeletedProjectIDsTx sorts non-empty deleted project IDs, marshals them as a JSON array,
+// and upserts them into app_settings within tx.
+func (s *Store) SaveDeletedProjectIDsTx(ctx context.Context, tx *sql.Tx, ids map[string]bool, nowUnix int64) error {
+	if tx == nil {
+		return errors.New("db: nil tx")
+	}
+	payload, err := encodeDeletedProjectIDsJSON(ids)
+	if err != nil {
+		return err
+	}
+	if nowUnix == 0 && s != nil && s.clock != nil {
 		nowUnix = s.clock.Now().Unix()
 	}
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO app_settings(key, value_json, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;`,
+		DeletedProjectsKey, payload, nowUnix,
+	); err != nil {
+		return fmt.Errorf("db: save deleted project IDs: %w", err)
+	}
+	return nil
+}
 
+// SaveDeletedProjectIDs sorts non-empty deleted project IDs, marshals them as a JSON array,
+// and upserts them into app_settings atomically.
+func (s *Store) SaveDeletedProjectIDs(ctx context.Context, ids map[string]bool, nowUnix int64) (retErr error) {
 	tx, err := s.writer.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("db: begin SaveDeletedProjectIDs tx: %w", err)
 	}
 	defer rollbackInto(tx, &retErr)
 
-	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO app_settings(key, value_json, updated_at)
-		VALUES (?, ?, ?)
-		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;`,
-		DeletedProjectsKey, string(payload), nowUnix,
-	); err != nil {
-		return fmt.Errorf("db: save deleted project IDs: %w", err)
+	if err := s.SaveDeletedProjectIDsTx(ctx, tx, ids, nowUnix); err != nil {
+		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit SaveDeletedProjectIDs tx: %w", err)

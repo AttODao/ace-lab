@@ -319,7 +319,7 @@ func (m *WorkerManager) SetMaxWarmWorkers(n int) {
 	m.mu.Lock()
 	m.maxWarm = n
 	m.mu.Unlock()
-	m.evictLRUWithLimit("", n)
+	m.evictLRUWithReserve("", 0)
 }
 
 // RegisterSession registers or updates static configuration for a managed session.

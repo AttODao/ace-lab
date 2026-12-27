@@ -179,16 +179,24 @@ func (m *WorkerManager) driverFactoryFor(kind string) (DriverFactory, error) {
 }
 
 func (m *WorkerManager) evictLRUIfNeeded(excludeID string) {
-	m.evictLRUWithLimit(excludeID, m.MaxWarmWorkers()-1)
+	m.evictLRUWithReserve(excludeID, 1)
 }
 
-func (m *WorkerManager) evictLRUWithLimit(excludeID string, maxAllowed int) {
-	if maxAllowed < 0 {
-		maxAllowed = 0
+func (m *WorkerManager) evictLRUWithReserve(excludeID string, reserve int) {
+	if reserve < 0 {
+		reserve = 0
 	}
 	var toClose []EngineDriver
 	var detached []detachedSession
 	m.mu.Lock()
+	limit := m.maxWarm
+	if limit < 1 {
+		limit = 3
+	}
+	maxAllowed := limit - reserve
+	if maxAllowed < 0 {
+		maxAllowed = 0
+	}
 	slots := m.collectDriverSlotsLocked(excludeID)
 	for len(slots) > maxAllowed {
 		var oldest *workerSlot
@@ -456,7 +464,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	if us, ok := drv.(UnattendedSetter); ok {
 		us.SetUnattended(liveUnattended)
 	}
-	m.evictLRUWithLimit(cfg.SessionID, m.MaxWarmWorkers())
+	m.evictLRUWithReserve(cfg.SessionID, 0)
 
 	if m.store != nil {
 		m.mu.Lock()
