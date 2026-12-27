@@ -20,6 +20,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -5572,7 +5573,10 @@ func assertUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 		got.CodeWrap != want.CodeWrap ||
 		got.HideFlowSessions != want.HideFlowSessions ||
 		got.NotifyBrowser != want.NotifyBrowser ||
-		got.NotifySound != want.NotifySound {
+		got.NotifySound != want.NotifySound ||
+		got.MaxWarmWorkers != want.MaxWarmWorkers ||
+		got.LightConcurrency != want.LightConcurrency ||
+		got.HeavyConcurrency != want.HeavyConcurrency {
 		t.Fatalf("UserSettings scalar mismatch:\ngot:  %+v\nwant: %+v", got, want)
 	}
 	if len(got.FeatureModels) != len(want.FeatureModels) {
@@ -5601,6 +5605,7 @@ type settingsUpdatedWSPayload struct {
 	Revision         int64               `json:"revision"`
 	Settings         config.UserSettings `json:"settings"`
 	DefaultChatModel chatModelView       `json:"default_chat_model"`
+	MaxWarmWorkers   int                 `json:"max_warm_workers"`
 }
 
 func readSettingsWSFrame(t *testing.T, ctx context.Context, conn *websocket.Conn) (streamEventFrame, settingsUpdatedWSPayload) {
@@ -5634,12 +5639,18 @@ func assertSanitizedSettingsSystemInfo(t *testing.T, raw []byte, env *testEnv) {
 		t.Fatalf("system_info missing or not an object: %T", rawMap["system_info"])
 	}
 	allowedKeys := map[string]bool{
-		"engines_count":         true,
-		"projects_count":        true,
-		"quota_mode":            true,
-		"auth_enabled":          true,
-		"archive_attached":      true,
-		"disallow_models_count": true,
+		"engines_count":               true,
+		"projects_count":              true,
+		"quota_mode":                  true,
+		"auth_enabled":                true,
+		"archive_attached":            true,
+		"disallow_models_count":       true,
+		"default_max_warm_workers":    true,
+		"default_light_concurrency":   true,
+		"default_heavy_concurrency":   true,
+		"effective_max_warm_workers":  true,
+		"effective_light_concurrency": true,
+		"effective_heavy_concurrency": true,
 	}
 	if len(sysInfoMap) != len(allowedKeys) {
 		t.Fatalf("system_info key count = %d, want %d: %+v", len(sysInfoMap), len(allowedKeys), sysInfoMap)
@@ -5833,7 +5844,20 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 			t.Fatalf("available_models missing %q: %+v", m, getResp.AvailableModels)
 		}
 	}
-	wantSysInfo := settingsSystemInfoView{EnginesCount: 2, ProjectsCount: 2, QuotaMode: "unlimited", AuthEnabled: false, ArchiveAttached: true, DisallowModelsCount: 1}
+	wantSysInfo := settingsSystemInfoView{
+		EnginesCount:              2,
+		ProjectsCount:             2,
+		QuotaMode:                 "unlimited",
+		AuthEnabled:               false,
+		ArchiveAttached:           true,
+		DisallowModelsCount:       1,
+		DefaultMaxWarmWorkers:     3,
+		DefaultLightConcurrency:   4,
+		DefaultHeavyConcurrency:   1,
+		EffectiveMaxWarmWorkers:   3,
+		EffectiveLightConcurrency: 4,
+		EffectiveHeavyConcurrency: 1,
+	}
 	if getResp.SystemInfo != wantSysInfo {
 		t.Fatalf("system_info = %+v, want %+v", getResp.SystemInfo, wantSysInfo)
 	}
@@ -6860,4 +6884,1094 @@ func TestMultiSourceReflectE2E(t *testing.T) {
 			t.Fatalf("unexpected handoff_error proposal: %+v", prop)
 		}
 	})
+}
+
+type projectsUpdatedWSPayload struct {
+	Projects []projectView `json:"projects"`
+}
+
+func readProjectsWSFrame(t *testing.T, ctx context.Context, conn *websocket.Conn) (streamEventFrame, projectsUpdatedWSPayload) {
+	t.Helper()
+	_, data, err := conn.Read(ctx)
+	if err != nil {
+		t.Fatalf("ws read projects_updated frame: %v", err)
+	}
+	var fr streamEventFrame
+	if err := json.Unmarshal(data, &fr); err != nil {
+		t.Fatalf("decode ws frame: %v (raw=%s)", err, string(data))
+	}
+	if fr.Type != "event" || fr.Seq != 0 || fr.Kind != "projects_updated" {
+		t.Fatalf("unexpected projects ws frame: %+v", fr)
+	}
+	var payload projectsUpdatedWSPayload
+	if err := json.Unmarshal([]byte(fr.Payload), &payload); err != nil {
+		t.Fatalf("decode projects_updated payload: %v (raw=%s)", err, fr.Payload)
+	}
+	return fr, payload
+}
+
+func dialTestStreamWS(t *testing.T, wsCtx context.Context, tsURL string, subscribedCh <-chan struct{}) *websocket.Conn {
+	t.Helper()
+	wsURL := "ws" + strings.TrimPrefix(tsURL, "http") + "/api/v1/stream?after_seq=0"
+	conn, wsResp, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	if wsResp != nil && wsResp.Body != nil {
+		if cerr := wsResp.Body.Close(); cerr != nil {
+			t.Fatalf("close ws upgrade body: %v", cerr)
+		}
+	}
+	t.Cleanup(func() {
+		if cerr := conn.CloseNow(); cerr != nil {
+			t.Logf("ws close: %v", cerr)
+		}
+	})
+	select {
+	case <-subscribedCh:
+	case <-wsCtx.Done():
+		t.Fatalf("timed out waiting for ws stream subscription: %v", wsCtx.Err())
+	}
+	return conn
+}
+
+func drainBusEvents(sub *notify.Subscription) int {
+	count := 0
+	for {
+		select {
+		case <-sub.C():
+			count++
+		default:
+			return count
+		}
+	}
+}
+
+func newWave2TestEnv(
+	t *testing.T,
+	tmp string,
+	projects []config.ProjectConfig,
+	maxWarm, light, heavy int,
+	onStreamSubscribed func(),
+) (*testEnv, *gate.LocalExecutor) {
+	t.Helper()
+	homeDir, cfgDir, dataDir, runDir := isolateXDG(t, tmp, false)
+	clock := config.NewFakeClock(time.Unix(1750000000, 0).UTC())
+	prof := config.ModelBehaviorProfile{ProfileID: "default-prof"}
+	prof.EditStrategy.Mode = "fuzzy_4stage"
+	prof.EditStrategy.MaxSingleEditLines = 100
+	prof.EditStrategy.BlockShellFileMutation = true
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = 80
+	prof.ContextPolicy.PruneAfterTurns = 2
+	prof.ContextPolicy.HandoffThresholdPct = 75
+	prof.ContextPolicy.MaxActiveSkills = 3
+	prof.WorkflowPolicy.RequirePlanAboveFiles = 3
+	prof.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
+	prof.WorkflowPolicy.ReviewStrictness = "standard"
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			ListenAddr:      "127.0.0.1:0",
+			DataDir:         dataDir,
+			KnowledgeDir:    filepath.Join(dataDir, "knowledge"),
+			VendorSkillsDir: filepath.Join(dataDir, "knowledge", "vendor-skills"),
+			RuntimeDir:      runDir,
+			MaxWarmWorkers:  maxWarm,
+			IdleTTLSec:      600,
+			GraceSeconds:    5,
+			Approvals: config.ApprovalsConfig{
+				DenyGlobs: append([]string(nil), config.DefaultDenyGlobs...),
+			},
+			Execution: config.ExecutionConfig{
+				LightConcurrency:   light,
+				HeavyConcurrency:   heavy,
+				QueueWaitTimeoutS:  60,
+				SyncExecTimeoutS:   180,
+				ActivityTimeoutS:   180,
+				OffloadCommand:     "offload run",
+				OffloadLeaseTTLSec: 120,
+				OffloadWoLGraceSec: 600,
+			},
+			Quota: config.QuotaConfig{
+				Mode:               "unlimited",
+				MinRemainingRatio:  0.05,
+				WarnRemainingRatio: 0.30,
+				CircuitBreaker429S: 120,
+				ProbeTimeoutS:      10,
+				ProbeCacheTTLS:     30,
+			},
+			Ship: config.ShipConfig{
+				Policy:                  "local_commit",
+				CheckpointMaxTurns:      20,
+				CheckpointRetentionDays: 7,
+			},
+			Projects: projects,
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-a": {Command: "true", UnlimitedQuota: true},
+			},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
+				config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
+				config.RoleReviewer:    {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof", Vision: true},
+				config.RoleFast:        {Engine: "eng-a", Model: "model-fast", BehaviorProfile: "default-prof"},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"default-prof": prof,
+		},
+	}
+
+	bs, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("new blobs store: %v", err)
+	}
+	store, err := db.Open(context.Background(), filepath.Join(dataDir, "db", "core.db"), bs, db.WithClock(clock))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	bus := notify.NewEventBus(DefaultStreamBufferSize)
+	outbox, err := notify.NewOutboxWorker(store, nil, notify.WithClock(clock))
+	if err != nil {
+		t.Fatalf("new outbox: %v", err)
+	}
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
+	acpMgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(bs),
+		acp.WithEventBus(bus),
+		acp.WithClock(clock),
+		acp.WithManagerLimits(maxWarm, 600*time.Second, acp.DefaultActivityTimeout, acp.DefaultCancelGrace, acp.DefaultSIGTERMGrace),
+	)
+	localExec := gate.NewLocalExecutor(bundle.Daemon.Execution, gate.WithLocalClock(clock), gate.WithLocalStore(store), gate.WithLocalEventBus(bus))
+	srv, err := New(Options{
+		Bundle:             bundle,
+		ConfigDir:          cfgDir,
+		Store:              store,
+		Blobs:              bs,
+		Policy:             broker,
+		Bus:                bus,
+		Outbox:             outbox,
+		ACP:                acpMgr,
+		Backend:            localExec,
+		Clock:              clock,
+		FixtureMode:        true,
+		OnStreamSubscribed: onStreamSubscribed,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	if err := srv.SyncProjects(context.Background()); err != nil {
+		t.Fatalf("sync projects: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ts.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := srv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("server shutdown: %v", serr)
+		}
+		acpMgr.Shutdown(shutCtx)
+		if lerr := localExec.Shutdown(shutCtx); lerr != nil {
+			t.Errorf("local executor shutdown: %v", lerr)
+		}
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("store close: %v", cerr)
+		}
+	})
+	return &testEnv{
+		t:         t,
+		tmp:       tmp,
+		homeDir:   homeDir,
+		configDir: cfgDir,
+		dataDir:   dataDir,
+		runDir:    runDir,
+		store:     store,
+		blobStore: bs,
+		bus:       bus,
+		outbox:    outbox,
+		broker:    broker,
+		acpMgr:    acpMgr,
+		clock:     clock,
+		server:    srv,
+		ts:        ts,
+	}, localExec
+}
+
+func TestProjectCRUDConfigDefaultLinksAndTombstones(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	resolveRepo := func(name string) string {
+		t.Helper()
+		dir := filepath.Join(tmp, "repos", name)
+		initGitRepo(t, dir)
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("eval symlinks %s: %v", dir, err)
+		}
+		return filepath.Clean(resolved)
+	}
+	repoAlpha := resolveRepo("alpha")
+	repoBeta := resolveRepo("beta")
+	repoGamma := resolveRepo("gamma")
+
+	subscribedCh := make(chan struct{})
+	var subOnce sync.Once
+	env, _ := newWave2TestEnv(
+		t,
+		tmp,
+		[]config.ProjectConfig{
+			{
+				ID:            "alpha",
+				Monogram:      "AL",
+				CategoryGlyph: "app",
+				DisplayName:   "Alpha",
+				RootPath:      repoAlpha,
+				AccentToken:   "aqua",
+			},
+		},
+		3, 4, 1,
+		func() { subOnce.Do(func() { close(subscribedCh) }) },
+	)
+
+	sshDir := filepath.Join(env.homeDir, ".ssh")
+	if err := os.MkdirAll(sshDir, 0o700); err != nil {
+		t.Fatalf("mkdir fake .ssh: %v", err)
+	}
+	sshLink := filepath.Join(tmp, "link-to-ssh")
+	if err := os.Symlink(sshDir, sshLink); err != nil {
+		t.Fatalf("symlink to .ssh: %v", err)
+	}
+
+	type projectListResp struct {
+		Projects []projectView `json:"projects"`
+	}
+	type projectMutationResp struct {
+		Project  projectView   `json:"project"`
+		Projects []projectView `json:"projects"`
+	}
+	type projectDeleteResp struct {
+		Deleted   bool          `json:"deleted"`
+		ProjectID string        `json:"project_id"`
+		Projects  []projectView `json:"projects"`
+	}
+	type projectConfigResp struct {
+		ProjectID string                `json:"project_id"`
+		Path      string                `json:"path"`
+		Exists    bool                  `json:"exists"`
+		RawTOML   string                `json:"raw_toml"`
+		Config    projectRepoConfigJSON `json:"config"`
+	}
+
+	// Verify initial seeded project synced from config.toml.
+	status, raw := env.doJSON(http.MethodGet, "/api/v1/projects", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/projects status=%d body=%s", status, string(raw))
+	}
+	var initList projectListResp
+	if err := json.Unmarshal(raw, &initList); err != nil {
+		t.Fatalf("decode initial projects: %v", err)
+	}
+	if len(initList.Projects) != 1 || initList.Projects[0].ID != "alpha" || initList.Projects[0].Monogram != "AL" ||
+		initList.Projects[0].RootPath != repoAlpha || len(initList.Projects[0].DefaultLinkedProjectIDs) != 0 {
+		t.Fatalf("unexpected initial synced projects: %+v", initList.Projects)
+	}
+
+	wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer wsCancel()
+	wsConn := dialTestStreamWS(t, wsCtx, env.ts.URL, subscribedCh)
+	busSub := env.bus.Subscribe(64)
+	defer busSub.Close()
+
+	readSessionStateDelta := func(wantSessionID string) {
+		t.Helper()
+		_, data, err := wsConn.Read(wsCtx)
+		if err != nil {
+			t.Fatalf("ws read state_delta for %s: %v", wantSessionID, err)
+		}
+		var fr streamEventFrame
+		if err := json.Unmarshal(data, &fr); err != nil {
+			t.Fatalf("decode session state_delta frame: %v (raw=%s)", err, string(data))
+		}
+		if fr.Type != "event" || fr.Kind != "state_delta" || fr.SessionID != wantSessionID {
+			t.Fatalf("unexpected session ws frame = %+v, want state_delta for %s", fr, wantSessionID)
+		}
+	}
+
+	// 1. POST /api/v1/projects creates "beta" and broadcasts projects_updated.
+	status, raw = env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"id":              "beta",
+		"monogram":        "BT",
+		"category_glyph":  "os",
+		"display_name":    "Beta",
+		"root_path":       repoBeta,
+		"accent_token":    "blue",
+		"capability_tags": []string{"go", "nix"},
+	})
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/projects beta status=%d want 201 body=%s", status, string(raw))
+	}
+	var createdBeta projectMutationResp
+	if err := json.Unmarshal(raw, &createdBeta); err != nil {
+		t.Fatalf("decode created beta: %v", err)
+	}
+	if createdBeta.Project.ID != "beta" || createdBeta.Project.Monogram != "BT" || createdBeta.Project.CategoryGlyph != "os" ||
+		createdBeta.Project.DisplayName != "Beta" || createdBeta.Project.RootPath != repoBeta ||
+		createdBeta.Project.AccentToken != "blue" || !slices.Equal(createdBeta.Project.CapabilityTags, []string{"go", "nix"}) ||
+		len(createdBeta.Project.DefaultLinkedProjectIDs) != 0 || len(createdBeta.Projects) != 2 {
+		t.Fatalf("unexpected created beta response: %+v", createdBeta)
+	}
+	var dbBetaMono, dbBetaRoot, dbBetaDefaultLinked string
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT monogram, root_path, default_linked_project_ids FROM projects WHERE id = 'beta';`,
+	).Scan(&dbBetaMono, &dbBetaRoot, &dbBetaDefaultLinked); err != nil {
+		t.Fatalf("select beta row: %v", err)
+	}
+	if dbBetaMono != "BT" || dbBetaRoot != repoBeta || dbBetaDefaultLinked != "[]" {
+		t.Fatalf("beta sqlite row = (%q, %q, %q), want (BT, %q, [])", dbBetaMono, dbBetaRoot, dbBetaDefaultLinked, repoBeta)
+	}
+	_, wsCreate := readProjectsWSFrame(t, wsCtx, wsConn)
+	if len(wsCreate.Projects) != 2 {
+		t.Fatalf("ws projects_updated after create len=%d want 2: %+v", len(wsCreate.Projects), wsCreate.Projects)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after create = %d, want 1", n)
+	}
+
+	// 2. POST /api/v1/projects rejections: denied/sensitive paths, reserved monogram "GN", duplicate monograms.
+	rejectCases := []struct {
+		name       string
+		body       map[string]any
+		wantStatus int
+		wantCode   string
+	}{
+		{
+			name:       "denied_ssh_abs",
+			body:       map[string]any{"id": "bad-ssh-abs", "monogram": "SA", "display_name": "SSH", "root_path": sshDir},
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   "invalid_root_path",
+		},
+		{
+			name:       "denied_ssh_tilde",
+			body:       map[string]any{"id": "bad-ssh-tilde", "monogram": "ST", "display_name": "SSHTilde", "root_path": "~/.ssh"},
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   "invalid_root_path",
+		},
+		{
+			name:       "denied_ssh_symlink",
+			body:       map[string]any{"id": "bad-ssh-link", "monogram": "SL", "display_name": "SSHLink", "root_path": sshLink},
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   "invalid_root_path",
+		},
+		{
+			name:       "denied_datadir_db",
+			body:       map[string]any{"id": "bad-db", "monogram": "DB", "display_name": "DaemonDB", "root_path": filepath.Join(env.dataDir, "db")},
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   "invalid_root_path",
+		},
+		{
+			name:       "denied_fs_root",
+			body:       map[string]any{"id": "bad-root", "monogram": "RT", "display_name": "Root", "root_path": "/"},
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   "invalid_root_path",
+		},
+		{
+			name:       "denied_home_dir",
+			body:       map[string]any{"id": "bad-home", "monogram": "HM", "display_name": "Home", "root_path": env.homeDir},
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   "invalid_root_path",
+		},
+		{
+			name:       "reserved_monogram_GN",
+			body:       map[string]any{"id": "gamma-gn", "monogram": "GN", "display_name": "Gamma", "root_path": repoGamma},
+			wantStatus: http.StatusUnprocessableEntity,
+			wantCode:   "invalid_monogram",
+		},
+		{
+			name:       "duplicate_monogram_alpha",
+			body:       map[string]any{"id": "gamma-dup-al", "monogram": "AL", "display_name": "Gamma", "root_path": repoGamma},
+			wantStatus: http.StatusConflict,
+			wantCode:   "monogram_conflict",
+		},
+		{
+			name:       "duplicate_monogram_beta",
+			body:       map[string]any{"id": "gamma-dup-bt", "monogram": "BT", "display_name": "Gamma", "root_path": repoGamma},
+			wantStatus: http.StatusConflict,
+			wantCode:   "monogram_conflict",
+		},
+	}
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, body := env.doJSON(http.MethodPost, "/api/v1/projects", tc.body)
+			if st != tc.wantStatus {
+				t.Fatalf("POST /api/v1/projects status=%d want=%d body=%s", st, tc.wantStatus, string(body))
+			}
+			assertAPIErrorEnvelope(t, body, tc.wantCode)
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected POST = %d, want 0", n)
+			}
+			var cnt int
+			if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM projects;`).Scan(&cnt); err != nil {
+				t.Fatalf("count projects: %v", err)
+			}
+			if cnt != 2 {
+				t.Fatalf("projects count after rejected POST = %d, want 2", cnt)
+			}
+		})
+	}
+
+	// 3. PATCH /api/v1/projects/alpha sets default_linked_project_ids=["beta"].
+	status, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/alpha", map[string]any{
+		"default_linked_project_ids": []string{"beta"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/projects/alpha status=%d body=%s", status, string(raw))
+	}
+	var patchedAlpha projectMutationResp
+	if err := json.Unmarshal(raw, &patchedAlpha); err != nil {
+		t.Fatalf("decode patched alpha: %v", err)
+	}
+	if patchedAlpha.Project.ID != "alpha" || !slices.Equal(patchedAlpha.Project.DefaultLinkedProjectIDs, []string{"beta"}) {
+		t.Fatalf("unexpected patched alpha: %+v", patchedAlpha.Project)
+	}
+	var dbAlphaLinks string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'alpha';`).Scan(&dbAlphaLinks); err != nil {
+		t.Fatalf("select alpha default_linked_project_ids: %v", err)
+	}
+	if dbAlphaLinks != `["beta"]` {
+		t.Fatalf("alpha sqlite default_linked_project_ids = %q, want %q", dbAlphaLinks, `["beta"]`)
+	}
+	_, wsPatchAlpha := readProjectsWSFrame(t, wsCtx, wsConn)
+	foundAlphaLinks := false
+	for _, pv := range wsPatchAlpha.Projects {
+		if pv.ID == "alpha" && slices.Equal(pv.DefaultLinkedProjectIDs, []string{"beta"}) {
+			foundAlphaLinks = true
+		}
+	}
+	if !foundAlphaLinks {
+		t.Fatalf("ws projects_updated missing alpha default_linked_project_ids=[beta]: %+v", wsPatchAlpha.Projects)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after PATCH alpha = %d, want 1", n)
+	}
+
+	// Reject self-link and unknown project on PATCH with zero side effects.
+	for _, bad := range []struct {
+		body     map[string]any
+		wantCode string
+	}{
+		{body: map[string]any{"default_linked_project_ids": []string{"alpha"}}, wantCode: "invalid_default_linked_project"},
+		{body: map[string]any{"default_linked_project_ids": []string{"nonexistent"}}, wantCode: "unknown_project"},
+	} {
+		st, body := env.doJSON(http.MethodPatch, "/api/v1/projects/alpha", bad.body)
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("invalid PATCH alpha status=%d want 422 body=%s", st, string(body))
+		}
+		assertAPIErrorEnvelope(t, body, bad.wantCode)
+		if n := drainBusEvents(busSub); n != 0 {
+			t.Fatalf("bus events on rejected PATCH = %d, want 0", n)
+		}
+		var stillLinks string
+		if err := env.store.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'alpha';`).Scan(&stillLinks); err != nil {
+			t.Fatalf("re-select alpha default_linked_project_ids: %v", err)
+		}
+		if stillLinks != `["beta"]` {
+			t.Fatalf("alpha default_linked_project_ids mutated on rejected PATCH: %q", stillLinks)
+		}
+	}
+
+	// 4. POST /api/v1/sessions auto-attaches default_linked_project_ids when omitted,
+	// whereas explicit linked_project_ids: [] produces empty linked_project_ids.
+	status, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"alpha","title":"Alpha auto link"}`, nil)
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions omitted linked status=%d want 201 body=%s", status, string(raw))
+	}
+	var sessAlphaAuto sessionView
+	if err := json.Unmarshal(raw, &sessAlphaAuto); err != nil {
+		t.Fatalf("decode sessAlphaAuto: %v", err)
+	}
+	if sessAlphaAuto.PrimaryProjectID == nil || *sessAlphaAuto.PrimaryProjectID != "alpha" ||
+		!slices.Equal(sessAlphaAuto.LinkedProjectIDs, []string{"beta"}) {
+		t.Fatalf("sessAlphaAuto expected primary=alpha linked=[beta], got primary=%v linked=%v",
+			sessAlphaAuto.PrimaryProjectID, sessAlphaAuto.LinkedProjectIDs)
+	}
+	var dbAutoLinked string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT linked_project_ids FROM sessions WHERE id = ?;`, sessAlphaAuto.ID).Scan(&dbAutoLinked); err != nil {
+		t.Fatalf("select sessAlphaAuto linked_project_ids: %v", err)
+	}
+	if dbAutoLinked != `["beta"]` {
+		t.Fatalf("sessAlphaAuto sqlite linked_project_ids = %q, want %q", dbAutoLinked, `["beta"]`)
+	}
+	readSessionStateDelta(sessAlphaAuto.ID)
+
+	status, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"alpha","linked_project_ids":[],"title":"Alpha explicit empty"}`, nil)
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions explicit empty status=%d want 201 body=%s", status, string(raw))
+	}
+	var sessAlphaEmpty sessionView
+	if err := json.Unmarshal(raw, &sessAlphaEmpty); err != nil {
+		t.Fatalf("decode sessAlphaEmpty: %v", err)
+	}
+	if sessAlphaEmpty.PrimaryProjectID == nil || *sessAlphaEmpty.PrimaryProjectID != "alpha" ||
+		len(sessAlphaEmpty.LinkedProjectIDs) != 0 {
+		t.Fatalf("sessAlphaEmpty expected primary=alpha linked=[], got primary=%v linked=%v",
+			sessAlphaEmpty.PrimaryProjectID, sessAlphaEmpty.LinkedProjectIDs)
+	}
+	var dbEmptyLinked string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT linked_project_ids FROM sessions WHERE id = ?;`, sessAlphaEmpty.ID).Scan(&dbEmptyLinked); err != nil {
+		t.Fatalf("select sessAlphaEmpty linked_project_ids: %v", err)
+	}
+	if dbEmptyLinked != "[]" {
+		t.Fatalf("sessAlphaEmpty sqlite linked_project_ids = %q, want []", dbEmptyLinked)
+	}
+	readSessionStateDelta(sessAlphaEmpty.ID)
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events after 2 session creates = %d, want 2", n)
+	}
+
+	// 5. GET / PUT /api/v1/projects/beta/config (<root>/.ace/project.toml).
+	wantCfgPath := filepath.Join(repoBeta, ".ace", "project.toml")
+	status, raw = env.doJSON(http.MethodGet, "/api/v1/projects/beta/config", nil)
+	if status != http.StatusOK {
+		t.Fatalf("initial GET /projects/beta/config status=%d body=%s", status, string(raw))
+	}
+	var initCfg projectConfigResp
+	if err := json.Unmarshal(raw, &initCfg); err != nil {
+		t.Fatalf("decode initial project config: %v", err)
+	}
+	if initCfg.ProjectID != "beta" || initCfg.Path != wantCfgPath || initCfg.Exists || initCfg.RawTOML != "" || len(initCfg.Config.Gates) != 0 {
+		t.Fatalf("unexpected initial project config: %+v", initCfg)
+	}
+
+	// PUT with structured config writes .ace/project.toml and GET parses it back.
+	status, raw = env.doJSON(http.MethodPut, "/api/v1/projects/beta/config", map[string]any{
+		"config": map[string]any{
+			"policy": map[string]any{
+				"max_subsystems_per_wave": 2,
+				"reproduce_before_fix":    true,
+				"sensitive_globs":         []string{"secrets/**"},
+			},
+			"subsystem_globs": map[string][]string{
+				"api": {"internal/api/**"},
+			},
+			"gates": []map[string]any{
+				{
+					"name":       "unit",
+					"cmd":        "go test ./...",
+					"backend":    "local",
+					"lock_class": "light",
+				},
+			},
+		},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PUT /projects/beta/config (config) status=%d body=%s", status, string(raw))
+	}
+	var putCfgResp projectConfigResp
+	if err := json.Unmarshal(raw, &putCfgResp); err != nil {
+		t.Fatalf("decode PUT config resp: %v", err)
+	}
+	if !putCfgResp.Exists || putCfgResp.Path != wantCfgPath ||
+		putCfgResp.Config.Policy.MaxSubsystemsPerWave != 2 || !putCfgResp.Config.Policy.ReproduceBeforeFix ||
+		!slices.Equal(putCfgResp.Config.Policy.SensitiveGlobs, []string{"secrets/**"}) ||
+		len(putCfgResp.Config.Gates) != 1 || putCfgResp.Config.Gates[0].Name != "unit" ||
+		putCfgResp.Config.Gates[0].Cmd != "go test ./..." || putCfgResp.Config.Gates[0].Backend != "local" ||
+		putCfgResp.Config.Gates[0].LockClass != "light" {
+		t.Fatalf("unexpected PUT config resp: %+v", putCfgResp)
+	}
+	diskBytes, err := os.ReadFile(wantCfgPath)
+	if err != nil {
+		t.Fatalf("read written project.toml: %v", err)
+	}
+	if string(diskBytes) != putCfgResp.RawTOML {
+		t.Fatalf("project.toml on disk differs from PUT raw_toml")
+	}
+	if parsedDisk, lerr := config.LoadProjectRepoConfig(wantCfgPath); lerr != nil || len(parsedDisk.Gates) != 1 || parsedDisk.Gates[0].Name != "unit" {
+		t.Fatalf("LoadProjectRepoConfig after structured PUT: err=%v cfg=%+v", lerr, parsedDisk)
+	}
+
+	// GET confirms exists=true with parsed config.
+	status, raw = env.doJSON(http.MethodGet, "/api/v1/projects/beta/config", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /projects/beta/config after PUT status=%d body=%s", status, string(raw))
+	}
+	var getCfgResp projectConfigResp
+	if err := json.Unmarshal(raw, &getCfgResp); err != nil {
+		t.Fatalf("decode GET project config: %v", err)
+	}
+	if !getCfgResp.Exists || getCfgResp.RawTOML != string(diskBytes) ||
+		getCfgResp.Config.Policy.MaxSubsystemsPerWave != 2 || len(getCfgResp.Config.Gates) != 1 ||
+		getCfgResp.Config.Gates[0].Name != "unit" {
+		t.Fatalf("unexpected GET project config: %+v", getCfgResp)
+	}
+
+	// PUT with valid raw_toml overwrites cleanly and round-trips through GET.
+	const validRawTOML = "[policy]\nmax_subsystems_per_wave = 3\nreproduce_before_fix = false\nsensitive_globs = [\"private/**\"]\n\n[[gates]]\nname = \"lint\"\ncmd = \"go vet ./...\"\nbackend = \"local\"\nlock_class = \"light\"\n"
+	status, raw = env.doJSON(http.MethodPut, "/api/v1/projects/beta/config", map[string]any{
+		"raw_toml": validRawTOML,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PUT /projects/beta/config (raw_toml) status=%d body=%s", status, string(raw))
+	}
+	var putRawResp projectConfigResp
+	if err := json.Unmarshal(raw, &putRawResp); err != nil {
+		t.Fatalf("decode PUT raw_toml resp: %v", err)
+	}
+	if !putRawResp.Exists || putRawResp.RawTOML != validRawTOML ||
+		putRawResp.Config.Policy.MaxSubsystemsPerWave != 3 ||
+		len(putRawResp.Config.Gates) != 1 || putRawResp.Config.Gates[0].Name != "lint" {
+		t.Fatalf("unexpected PUT raw_toml resp: %+v", putRawResp)
+	}
+	beforeBytes, err := os.ReadFile(wantCfgPath)
+	if err != nil {
+		t.Fatalf("read project.toml after raw_toml PUT: %v", err)
+	}
+	if string(beforeBytes) != validRawTOML {
+		t.Fatalf("project.toml bytes = %q, want %q", string(beforeBytes), validRawTOML)
+	}
+	status, raw = env.doJSON(http.MethodGet, "/api/v1/projects/beta/config", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /projects/beta/config after raw_toml PUT status=%d body=%s", status, string(raw))
+	}
+	var getRawResp projectConfigResp
+	if err := json.Unmarshal(raw, &getRawResp); err != nil {
+		t.Fatalf("decode GET after raw_toml PUT: %v", err)
+	}
+	if !getRawResp.Exists || getRawResp.RawTOML != validRawTOML ||
+		getRawResp.Config.Policy.MaxSubsystemsPerWave != 3 ||
+		len(getRawResp.Config.Gates) != 1 || getRawResp.Config.Gates[0].Name != "lint" {
+		t.Fatalf("unexpected GET after raw_toml PUT: %+v", getRawResp)
+	}
+
+	// PUT with invalid gate or invalid/unknown TOML returns 422 and leaves file unchanged with zero temp residue.
+	invalidCfgPayloads := []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "invalid_gate_empty_cmd",
+			body: map[string]any{
+				"config": map[string]any{
+					"gates": []map[string]any{{"name": "broken", "cmd": "", "backend": "local", "lock_class": "light"}},
+				},
+			},
+		},
+		{
+			name: "invalid_gate_backend",
+			body: map[string]any{
+				"config": map[string]any{
+					"gates": []map[string]any{{"name": "broken", "cmd": "go test ./...", "backend": "bogus", "lock_class": "light"}},
+				},
+			},
+		},
+		{
+			name: "malformed_toml_syntax",
+			body: map[string]any{"raw_toml": "[[gates]\nname = \"oops\"\n"},
+		},
+		{
+			name: "unknown_toml_key",
+			body: map[string]any{"raw_toml": "[policy]\nnonexistent_option = 42\n"},
+		},
+	}
+	for _, tc := range invalidCfgPayloads {
+		t.Run(tc.name, func(t *testing.T) {
+			st, body := env.doJSON(http.MethodPut, "/api/v1/projects/beta/config", tc.body)
+			if st != http.StatusUnprocessableEntity {
+				t.Fatalf("PUT invalid project config status=%d want 422 body=%s", st, string(body))
+			}
+			assertAPIErrorEnvelope(t, body, "invalid_project_config")
+			afterBytes, rerr := os.ReadFile(wantCfgPath)
+			if rerr != nil {
+				t.Fatalf("re-read project.toml after rejected PUT: %v", rerr)
+			}
+			if !bytes.Equal(afterBytes, beforeBytes) {
+				t.Fatalf("project.toml mutated on 422:\ngot:  %q\nwant: %q", string(afterBytes), string(beforeBytes))
+			}
+			entries, derr := os.ReadDir(filepath.Join(repoBeta, ".ace"))
+			if derr != nil {
+				t.Fatalf("readdir .ace: %v", derr)
+			}
+			if len(entries) != 1 || entries[0].Name() != "project.toml" {
+				t.Fatalf("unexpected residue in .ace dir: %+v", entries)
+			}
+		})
+	}
+
+	// 6. Setup cross-project and cross-session links to "alpha", then verify DELETE 409 busy vs idle prune + tombstone + WS.
+	status, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/beta", map[string]any{
+		"default_linked_project_ids": []string{"alpha"},
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/projects/beta status=%d body=%s", status, string(raw))
+	}
+	_, wsPatchBeta := readProjectsWSFrame(t, wsCtx, wsConn)
+	if len(wsPatchBeta.Projects) != 2 {
+		t.Fatalf("ws projects_updated after PATCH beta len=%d want 2", len(wsPatchBeta.Projects))
+	}
+
+	status, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"beta","title":"Beta linked to alpha"}`, nil)
+	if status != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions beta status=%d want 201 body=%s", status, string(raw))
+	}
+	var sessBeta sessionView
+	if err := json.Unmarshal(raw, &sessBeta); err != nil {
+		t.Fatalf("decode sessBeta: %v", err)
+	}
+	if !slices.Equal(sessBeta.LinkedProjectIDs, []string{"alpha"}) {
+		t.Fatalf("sessBeta expected default linked=[alpha], got %v", sessBeta.LinkedProjectIDs)
+	}
+	readSessionStateDelta(sessBeta.ID)
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events after PATCH beta + session create = %d, want 2", n)
+	}
+
+	// DELETE /api/v1/projects/alpha rejects 409 project_busy when an active session uses it (running & waiting_exec).
+	for _, busyState := range []string{"running", "waiting_exec"} {
+		if _, err := env.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET attention_state = ? WHERE id = ?;`, busyState, sessAlphaAuto.ID,
+		); err != nil {
+			t.Fatalf("set sessAlphaAuto %s: %v", busyState, err)
+		}
+		st, body := env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+		if st != http.StatusConflict {
+			t.Fatalf("DELETE alpha while %s status=%d want 409 body=%s", busyState, st, string(body))
+		}
+		assertAPIErrorEnvelope(t, body, "project_busy")
+		if n := drainBusEvents(busSub); n != 0 {
+			t.Fatalf("bus events on 409 project_busy (%s) = %d, want 0", busyState, n)
+		}
+		deletedMap, derr := env.store.LoadDeletedProjectIDs(ctx)
+		if derr != nil {
+			t.Fatalf("LoadDeletedProjectIDs after 409: %v", derr)
+		}
+		if deletedMap["alpha"] {
+			t.Fatalf("tombstone unexpectedly recorded for alpha on 409 (%s)", busyState)
+		}
+		var dbBetaDef, dbSessBetaLinks string
+		if err := env.store.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'beta';`).Scan(&dbBetaDef); err != nil {
+			t.Fatalf("query beta default links after 409: %v", err)
+		}
+		if err := env.store.Reader().QueryRowContext(ctx, `SELECT linked_project_ids FROM sessions WHERE id = ?;`, sessBeta.ID).Scan(&dbSessBetaLinks); err != nil {
+			t.Fatalf("query sessBeta links after 409: %v", err)
+		}
+		if dbBetaDef != `["alpha"]` || dbSessBetaLinks != `["alpha"]` {
+			t.Fatalf("links mutated on 409 (%s): beta=%q sessBeta=%q", busyState, dbBetaDef, dbSessBetaLinks)
+		}
+	}
+
+	// Return session to idle and DELETE /api/v1/projects/alpha succeeds.
+	if _, err := env.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'idle' WHERE id = ?;`, sessAlphaAuto.ID,
+	); err != nil {
+		t.Fatalf("set sessAlphaAuto idle: %v", err)
+	}
+	status, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if status != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/projects/alpha idle status=%d body=%s", status, string(raw))
+	}
+	var delResp projectDeleteResp
+	if err := json.Unmarshal(raw, &delResp); err != nil {
+		t.Fatalf("decode DELETE alpha resp: %v", err)
+	}
+	if !delResp.Deleted || delResp.ProjectID != "alpha" || len(delResp.Projects) != 1 ||
+		delResp.Projects[0].ID != "beta" || len(delResp.Projects[0].DefaultLinkedProjectIDs) != 0 {
+		t.Fatalf("unexpected DELETE alpha resp: %+v", delResp)
+	}
+
+	// Verify SQLite post-delete state: pruned links on beta & sessBeta, NULL primary on alpha session, tombstone recorded.
+	var alphaCount int
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM projects WHERE id = 'alpha';`).Scan(&alphaCount); err != nil {
+		t.Fatalf("count alpha after delete: %v", err)
+	}
+	if alphaCount != 0 {
+		t.Fatalf("alpha row count after delete = %d, want 0", alphaCount)
+	}
+	var betaLinksAfter, sessBetaLinksAfter string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'beta';`).Scan(&betaLinksAfter); err != nil {
+		t.Fatalf("query beta default links after delete: %v", err)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT linked_project_ids FROM sessions WHERE id = ?;`, sessBeta.ID).Scan(&sessBetaLinksAfter); err != nil {
+		t.Fatalf("query sessBeta links after delete: %v", err)
+	}
+	if betaLinksAfter != "[]" || sessBetaLinksAfter != "[]" {
+		t.Fatalf("alpha not pruned from linked lists: beta=%q sessBeta=%q, want [] and []", betaLinksAfter, sessBetaLinksAfter)
+	}
+	var alphaSessPrimary sql.NullString
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT primary_project_id FROM sessions WHERE id = ?;`, sessAlphaAuto.ID).Scan(&alphaSessPrimary); err != nil {
+		t.Fatalf("query sessAlphaAuto primary_project_id after delete: %v", err)
+	}
+	if alphaSessPrimary.Valid {
+		t.Fatalf("sessAlphaAuto primary_project_id = %q, want NULL after ON DELETE SET NULL", alphaSessPrimary.String)
+	}
+	deletedMap, err := env.store.LoadDeletedProjectIDs(ctx)
+	if err != nil {
+		t.Fatalf("LoadDeletedProjectIDs after delete: %v", err)
+	}
+	if !deletedMap["alpha"] {
+		t.Fatalf("expected tombstone for alpha, got %+v", deletedMap)
+	}
+
+	// Verify WS projects_updated frame emitted on DELETE.
+	_, wsDel := readProjectsWSFrame(t, wsCtx, wsConn)
+	if len(wsDel.Projects) != 1 || wsDel.Projects[0].ID != "beta" || len(wsDel.Projects[0].DefaultLinkedProjectIDs) != 0 {
+		t.Fatalf("ws projects_updated after DELETE mismatch: %+v", wsDel.Projects)
+	}
+
+	// Subsequent SyncProjects(ctx) must NOT resurrect tombstoned config.toml project "alpha".
+	if err := env.server.SyncProjects(ctx); err != nil {
+		t.Fatalf("second SyncProjects: %v", err)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM projects WHERE id = 'alpha';`).Scan(&alphaCount); err != nil {
+		t.Fatalf("count alpha after SyncProjects: %v", err)
+	}
+	if alphaCount != 0 {
+		t.Fatalf("SyncProjects resurrected tombstoned project alpha (count=%d)", alphaCount)
+	}
+	status, raw = env.doJSON(http.MethodGet, "/api/v1/projects", nil)
+	if status != http.StatusOK {
+		t.Fatalf("GET /api/v1/projects after SyncProjects status=%d body=%s", status, string(raw))
+	}
+	var afterSyncList projectListResp
+	if err := json.Unmarshal(raw, &afterSyncList); err != nil {
+		t.Fatalf("decode projects after SyncProjects: %v", err)
+	}
+	if len(afterSyncList.Projects) != 1 || afterSyncList.Projects[0].ID != "beta" {
+		t.Fatalf("projects after SyncProjects = %+v, want only [beta]", afterSyncList.Projects)
+	}
+}
+
+func TestSettingsConcurrencyLiveApplication(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+
+	subscribedCh := make(chan struct{})
+	var subOnce sync.Once
+	env, localExec := newWave2TestEnv(
+		t,
+		tmp,
+		nil,
+		2, 2, 1,
+		func() { subOnce.Do(func() { close(subscribedCh) }) },
+	)
+
+	type bootstrapWorkersResp struct {
+		WorkersSummary struct {
+			Warm    int `json:"warm"`
+			MaxWarm int `json:"max_warm"`
+			Running int `json:"running"`
+		} `json:"workers_summary"`
+	}
+
+	assertLiveLimits := func(label string, wantWarm, wantLight, wantHeavy int) {
+		t.Helper()
+		if gotWarm := env.acpMgr.MaxWarmWorkers(); gotWarm != wantWarm {
+			t.Fatalf("%s: WorkerManager.MaxWarmWorkers() = %d, want %d", label, gotWarm, wantWarm)
+		}
+		if gotLight, gotHeavy := localExec.ConcurrencyLimits(); gotLight != wantLight || gotHeavy != wantHeavy {
+			t.Fatalf("%s: LocalExecutor.ConcurrencyLimits() = (%d, %d), want (%d, %d)", label, gotLight, gotHeavy, wantLight, wantHeavy)
+		}
+	}
+
+	assertBootstrapMaxWarm := func(label string, wantMaxWarm int) {
+		t.Helper()
+		st, body := env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+		if st != http.StatusOK {
+			t.Fatalf("%s: GET /api/v1/bootstrap status=%d body=%s", label, st, string(body))
+		}
+		var boot bootstrapWorkersResp
+		if err := json.Unmarshal(body, &boot); err != nil {
+			t.Fatalf("%s: decode bootstrap: %v", label, err)
+		}
+		if boot.WorkersSummary.MaxWarm != wantMaxWarm {
+			t.Fatalf("%s: bootstrap workers_summary.max_warm = %d, want %d", label, boot.WorkersSummary.MaxWarm, wantMaxWarm)
+		}
+	}
+
+	assertSettingsConcurrency := func(label string, wantRev int64, wantSetWarm, wantSetLight, wantSetHeavy, wantEffWarm, wantEffLight, wantEffHeavy int) {
+		t.Helper()
+		st, body := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+		if st != http.StatusOK {
+			t.Fatalf("%s: GET /api/v1/settings status=%d body=%s", label, st, string(body))
+		}
+		var resp settingsResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatalf("%s: decode GET /api/v1/settings: %v", label, err)
+		}
+		if resp.Revision != wantRev {
+			t.Fatalf("%s: revision = %d, want %d", label, resp.Revision, wantRev)
+		}
+		if resp.Settings.MaxWarmWorkers != wantSetWarm || resp.Settings.LightConcurrency != wantSetLight || resp.Settings.HeavyConcurrency != wantSetHeavy {
+			t.Fatalf("%s: settings concurrency = (%d, %d, %d), want (%d, %d, %d)",
+				label, resp.Settings.MaxWarmWorkers, resp.Settings.LightConcurrency, resp.Settings.HeavyConcurrency,
+				wantSetWarm, wantSetLight, wantSetHeavy)
+		}
+		si := resp.SystemInfo
+		if si.DefaultMaxWarmWorkers != 2 || si.DefaultLightConcurrency != 2 || si.DefaultHeavyConcurrency != 1 {
+			t.Fatalf("%s: system_info defaults = (%d, %d, %d), want (2, 2, 1)",
+				label, si.DefaultMaxWarmWorkers, si.DefaultLightConcurrency, si.DefaultHeavyConcurrency)
+		}
+		if si.EffectiveMaxWarmWorkers != wantEffWarm || si.EffectiveLightConcurrency != wantEffLight || si.EffectiveHeavyConcurrency != wantEffHeavy {
+			t.Fatalf("%s: system_info effective = (%d, %d, %d), want (%d, %d, %d)",
+				label, si.EffectiveMaxWarmWorkers, si.EffectiveLightConcurrency, si.EffectiveHeavyConcurrency,
+				wantEffWarm, wantEffLight, wantEffHeavy)
+		}
+	}
+
+	// Verify initial config.toml defaults (2, 2, 1) across live executors, bootstrap, and settings.
+	assertLiveLimits("initial", 2, 2, 1)
+	assertBootstrapMaxWarm("initial", 2)
+	assertSettingsConcurrency("initial", 0, 0, 0, 0, 2, 2, 1)
+
+	wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer wsCancel()
+	wsConn := dialTestStreamWS(t, wsCtx, env.ts.URL, subscribedCh)
+	busSub := env.bus.Subscribe(64)
+	defer busSub.Close()
+
+	// 1. PATCH /api/v1/settings updates live WorkerManager, LocalExecutor, bootstrap, settings system_info, SQLite, and WS.
+	status, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"max_warm_workers":  5,
+		"light_concurrency": 6,
+		"heavy_concurrency": 2,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/settings status=%d body=%s", status, string(raw))
+	}
+	var patchResp settingsResponse
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode PATCH response: %v", err)
+	}
+	if patchResp.Revision != 1 ||
+		patchResp.Settings.MaxWarmWorkers != 5 || patchResp.Settings.LightConcurrency != 6 || patchResp.Settings.HeavyConcurrency != 2 ||
+		patchResp.SystemInfo.EffectiveMaxWarmWorkers != 5 || patchResp.SystemInfo.EffectiveLightConcurrency != 6 || patchResp.SystemInfo.EffectiveHeavyConcurrency != 2 {
+		t.Fatalf("unexpected PATCH concurrency response: rev=%d settings=%+v sys=%+v", patchResp.Revision, patchResp.Settings, patchResp.SystemInfo)
+	}
+	assertLiveLimits("after_patch", 5, 6, 2)
+	assertBootstrapMaxWarm("after_patch", 5)
+	assertSettingsConcurrency("after_patch", 1, 5, 6, 2, 5, 6, 2)
+
+	loadedDB, foundDB, err := env.store.LoadUserSettings(ctx)
+	if err != nil || !foundDB || loadedDB.MaxWarmWorkers != 5 || loadedDB.LightConcurrency != 6 || loadedDB.HeavyConcurrency != 2 {
+		t.Fatalf("LoadUserSettings after PATCH: found=%v err=%v settings=%+v", foundDB, err, loadedDB)
+	}
+
+	_, wsPatch := readSettingsWSFrame(t, wsCtx, wsConn)
+	if wsPatch.Revision != 1 || wsPatch.MaxWarmWorkers != 5 ||
+		wsPatch.Settings.MaxWarmWorkers != 5 || wsPatch.Settings.LightConcurrency != 6 || wsPatch.Settings.HeavyConcurrency != 2 {
+		t.Fatalf("ws settings_updated after PATCH mismatch: %+v", wsPatch)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after PATCH = %d, want 1", n)
+	}
+
+	// Verify a fresh Server constructed on the same DB hydrates persisted concurrency limits onto live components at startup.
+	freshACP := acp.NewWorkerManager(
+		acp.WithStore(env.store),
+		acp.WithBlobStore(env.blobStore),
+		acp.WithClock(env.clock),
+		acp.WithManagerLimits(2, 600*time.Second, acp.DefaultActivityTimeout, acp.DefaultCancelGrace, acp.DefaultSIGTERMGrace),
+	)
+	freshExec := gate.NewLocalExecutor(env.server.bundle.Daemon.Execution, gate.WithLocalClock(env.clock), gate.WithLocalStore(env.store))
+	freshSrv, err := New(Options{
+		Bundle:      env.server.bundle,
+		ConfigDir:   env.configDir,
+		Store:       env.store,
+		Blobs:       env.blobStore,
+		ACP:         freshACP,
+		Backend:     freshExec,
+		Clock:       env.clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("server.New restart hydration: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := freshSrv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("fresh server shutdown: %v", serr)
+		}
+		freshACP.Shutdown(shutCtx)
+		if lerr := freshExec.Shutdown(shutCtx); lerr != nil {
+			t.Errorf("fresh local executor shutdown: %v", lerr)
+		}
+	})
+	if freshACP.MaxWarmWorkers() != 5 {
+		t.Fatalf("hydrated WorkerManager.MaxWarmWorkers() = %d, want 5", freshACP.MaxWarmWorkers())
+	}
+	if fl, fh := freshExec.ConcurrencyLimits(); fl != 6 || fh != 2 {
+		t.Fatalf("hydrated LocalExecutor.ConcurrencyLimits() = (%d, %d), want (6, 2)", fl, fh)
+	}
+
+	// 2. Out-of-range concurrency values return 422 invalid_setting with zero live/DB/WS side effects.
+	invalidCases := []struct {
+		name string
+		body string
+	}{
+		{name: "max_warm_99", body: `{"max_warm_workers":99}`},
+		{name: "max_warm_above_bound", body: `{"max_warm_workers":17}`},
+		{name: "max_warm_negative", body: `{"max_warm_workers":-1}`},
+		{name: "heavy_above_bound_5", body: `{"heavy_concurrency":5}`},
+		{name: "heavy_negative", body: `{"heavy_concurrency":-1}`},
+		{name: "light_negative", body: `{"light_concurrency":-1}`},
+		{name: "light_above_bound", body: `{"light_concurrency":17}`},
+		{name: "partial_failure_atomic", body: `{"max_warm_workers":4,"light_concurrency":3,"heavy_concurrency":5}`},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, body := env.doRawJSON(http.MethodPatch, "/api/v1/settings", tc.body, nil)
+			if st != http.StatusUnprocessableEntity {
+				t.Fatalf("PATCH %s status=%d want 422 body=%s", tc.body, st, string(body))
+			}
+			assertAPIErrorEnvelope(t, body, "invalid_setting")
+			assertLiveLimits(tc.name, 5, 6, 2)
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected PATCH %s = %d, want 0", tc.name, n)
+			}
+			curSet, curRev := env.server.CurrentSettings()
+			if curRev != 1 || curSet.MaxWarmWorkers != 5 || curSet.LightConcurrency != 6 || curSet.HeavyConcurrency != 2 {
+				t.Fatalf("in-memory settings mutated on rejected PATCH %s: rev=%d set=%+v", tc.name, curRev, curSet)
+			}
+			dbSet, dbFound, dbErr := env.store.LoadUserSettings(ctx)
+			if dbErr != nil || !dbFound || dbSet.MaxWarmWorkers != 5 || dbSet.LightConcurrency != 6 || dbSet.HeavyConcurrency != 2 {
+				t.Fatalf("sqlite settings mutated on rejected PATCH %s: found=%v err=%v set=%+v", tc.name, dbFound, dbErr, dbSet)
+			}
+		})
+	}
+
+	// 3. DELETE /api/v1/settings restores live limits back to config.toml defaults (2, 2, 1).
+	status, raw = env.doJSON(http.MethodDelete, "/api/v1/settings", nil)
+	if status != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/settings status=%d body=%s", status, string(raw))
+	}
+	var delResp settingsResponse
+	if err := json.Unmarshal(raw, &delResp); err != nil {
+		t.Fatalf("decode DELETE settings response: %v", err)
+	}
+	if delResp.Revision != 2 ||
+		delResp.Settings.MaxWarmWorkers != 0 || delResp.Settings.LightConcurrency != 0 || delResp.Settings.HeavyConcurrency != 0 ||
+		delResp.SystemInfo.EffectiveMaxWarmWorkers != 2 || delResp.SystemInfo.EffectiveLightConcurrency != 2 || delResp.SystemInfo.EffectiveHeavyConcurrency != 1 {
+		t.Fatalf("unexpected DELETE settings response: rev=%d settings=%+v sys=%+v", delResp.Revision, delResp.Settings, delResp.SystemInfo)
+	}
+	assertLiveLimits("after_delete", 2, 2, 1)
+	assertBootstrapMaxWarm("after_delete", 2)
+	assertSettingsConcurrency("after_delete", 2, 0, 0, 0, 2, 2, 1)
+
+	if loadedAfterDel, foundAfterDel, derr := env.store.LoadUserSettings(ctx); derr != nil || foundAfterDel {
+		t.Fatalf("LoadUserSettings after DELETE: found=%v err=%v settings=%+v", foundAfterDel, derr, loadedAfterDel)
+	}
+	_, wsDel := readSettingsWSFrame(t, wsCtx, wsConn)
+	if wsDel.Revision != 2 || wsDel.MaxWarmWorkers != 2 ||
+		wsDel.Settings.MaxWarmWorkers != 0 || wsDel.Settings.LightConcurrency != 0 || wsDel.Settings.HeavyConcurrency != 0 {
+		t.Fatalf("ws settings_updated after DELETE mismatch: %+v", wsDel)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after DELETE = %d, want 1", n)
+	}
 }
