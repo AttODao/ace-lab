@@ -272,22 +272,37 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 	runID := nctx.RunID
 
 	wtPath := ""
-	if spec.RepoPath != "" && e.worktreesRoot != "" {
-		proj := spec.ProjectID
-		if proj == "" {
-			proj = "default"
-		}
-		wt, werr := nctx.AllocateNodeWorktree(ctx, spec.RepoPath, proj)
-		if werr != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
-		}
-		wtPath = wt
-		if err := nctx.RecordWorktree(ctx, wtPath); err != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
-		}
-		if wtPath != "" {
-			if err := e.recordNodeGitBranch(context.Background(), runID, spec.ID, captureWorktreeBranch(ctx, wtPath)); err != nil {
-				return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+	if strings.TrimSpace(e.worktreesRoot) != "" {
+		if spec.RepoPath != "" {
+			proj := spec.ProjectID
+			if proj == "" {
+				proj = "default"
+			}
+			wt, werr := nctx.AllocateNodeWorktree(ctx, spec.RepoPath, proj)
+			if werr != nil {
+				return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+			}
+			wtPath = wt
+			if nctx.RecordWorktree != nil {
+				if err := nctx.RecordWorktree(ctx, wtPath); err != nil {
+					return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+				}
+			}
+			if wtPath != "" {
+				if err := e.recordNodeGitBranch(context.Background(), runID, spec.ID, captureWorktreeBranch(ctx, wtPath)); err != nil {
+					return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+				}
+			}
+		} else {
+			wt, werr := e.allocateScratchWorktree(runID, spec.ID)
+			if werr != nil {
+				return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+			}
+			wtPath = wt
+			if nctx.RecordWorktree != nil {
+				if err := nctx.RecordWorktree(ctx, wtPath); err != nil {
+					return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+				}
 			}
 		}
 	}
@@ -302,7 +317,7 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 		projPtr = &p
 	}
 	sessID := flowExecSessionID(runID, spec.ID)
-	if e.checkpoints != nil && wtPath != "" {
+	if e.checkpoints != nil && spec.RepoPath != "" && wtPath != "" {
 		snap, serr := e.checkpoints.CapturePreTurn(ctx, ship.PreTurnRequest{
 			SessionID:        sessID,
 			PrimaryProjectID: projPtr,
@@ -333,7 +348,7 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 			); uerr != nil {
 				return fmt.Errorf("flow: persist worker_session_id: %w", uerr)
 			}
-			if e.checkpoints != nil && wtPath != "" {
+			if e.checkpoints != nil && spec.RepoPath != "" && wtPath != "" {
 				if _, cerr := e.checkpoints.CaptureCheckpoint(cbCtx, ship.CaptureCheckpointRequest{
 					SessionID:        targetSID,
 					PrimaryProjectID: projPtr,
@@ -429,25 +444,11 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 	}
 	execWT := nctx.ResolveExecWorktree(ctx)
 	if execWT == "" && strings.TrimSpace(e.worktreesRoot) != "" {
-		if verr := validateSafeToken("run id", runID); verr != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: verr.Error(), Err: verr}
+		wt, werr := e.allocateScratchWorktree(runID, spec.ID)
+		if werr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
 		}
-		if verr := validateSafeToken("node id", spec.ID); verr != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: verr.Error(), Err: verr}
-		}
-		absRoot, err := filepath.Abs(e.worktreesRoot)
-		if err != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: fmt.Errorf("flow: abs worktreesRoot: %w", err)}
-		}
-		absRoot = filepath.Clean(absRoot)
-		execWT = filepath.Clean(filepath.Join(absRoot, "_scratch", runID+"-"+spec.ID))
-		if !strings.HasPrefix(execWT, absRoot+string(filepath.Separator)) {
-			err := fmt.Errorf("%w: scratch worktree path %q escapes worktreesRoot", ErrInvalidNodeSpec, execWT)
-			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
-		}
-		if err := os.MkdirAll(execWT, 0o700); err != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: fmt.Errorf("flow: create scratch dir %s: %w", execWT, err)}
-		}
+		execWT = wt
 	}
 	if execWT != "" {
 		if nctx.RecordWorktree != nil {
@@ -663,7 +664,7 @@ func (e *FlowEngine) recordFlowRepairTelemetry(ctx context.Context, runID string
 		return nil
 	}
 
-	excerpt := procutil.TruncateUTF8Bytes(strings.TrimSpace(lastFailMsg), 512)
+	excerpt := procutil.TruncateUTF8Bytes(procutil.ScrubSecrets(strings.TrimSpace(lastFailMsg)), 512)
 	turnSeq := max(lastStrikes, 1)
 	payloadBytes, merr := json.Marshal(struct {
 		RunID           string `json:"run_id"`
@@ -677,7 +678,7 @@ func (e *FlowEngine) recordFlowRepairTelemetry(ctx context.Context, runID string
 		RunID:           runID,
 		NodeID:          spec.ID,
 		ProjectID:       spec.ProjectID,
-		Cmd:             spec.PromptSpec,
+		Cmd:             procutil.ScrubSecrets(spec.PromptSpec),
 		Strikes:         lastStrikes,
 		ErrorExcerpt:    excerpt,
 		RepairSessionID: lastRepairSID,
@@ -1138,6 +1139,28 @@ func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, run
 		queue = append(queue, parents[cur]...)
 	}
 	return spec.RepoPath
+}
+
+func (e *FlowEngine) allocateScratchWorktree(runID, nodeID string) (string, error) {
+	if err := validateSafeToken("run id", runID); err != nil {
+		return "", err
+	}
+	if err := validateSafeToken("node id", nodeID); err != nil {
+		return "", err
+	}
+	absRoot, err := filepath.Abs(e.worktreesRoot)
+	if err != nil {
+		return "", fmt.Errorf("flow: abs worktreesRoot: %w", err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	scratchWT := filepath.Clean(filepath.Join(absRoot, "_scratch", runID+"-"+nodeID))
+	if !strings.HasPrefix(scratchWT, absRoot+string(filepath.Separator)) {
+		return "", fmt.Errorf("%w: scratch worktree path %q escapes worktreesRoot", ErrInvalidNodeSpec, scratchWT)
+	}
+	if err := os.MkdirAll(scratchWT, 0o700); err != nil {
+		return "", fmt.Errorf("flow: create scratch dir %s: %w", scratchWT, err)
+	}
+	return scratchWT, nil
 }
 
 func (e *FlowEngine) allocateNodeWorktree(ctx context.Context, repoPath, projectID, runID, nodeID string) (string, error) {

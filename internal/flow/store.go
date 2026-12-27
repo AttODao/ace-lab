@@ -308,13 +308,14 @@ func (e *FlowEngine) CreateRun(ctx context.Context, spec RunSpec) (out RunView, 
 
 	e.mu.Lock()
 	for _, n := range spec.Nodes {
-		if n.Kind == "" {
-			n.Kind = NodeKindAgent
+		c := cloneNodeSpec(n)
+		if c.Kind == "" {
+			c.Kind = NodeKindAgent
 		}
-		if n.LockClass == "" {
-			n.LockClass = "light"
+		if c.LockClass == "" {
+			c.LockClass = "light"
 		}
-		e.nodeMeta[nodeMetaKey(runID, n.ID)] = n
+		e.nodeMeta[nodeMetaKey(runID, c.ID)] = c
 	}
 	e.mu.Unlock()
 

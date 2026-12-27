@@ -218,6 +218,12 @@ func ComputeTopologicalWavesWithKinds(
 		}
 	}
 
+	for _, n := range nodes {
+		if n.Kind == NodeKindSelect && inDeg[n.ID] < 2 {
+			return nil, 0, nil, nil, fmt.Errorf("%w: select node %s requires at least 2 upstream dependencies, got %d", ErrInvalidNodeSpec, n.ID, inDeg[n.ID])
+		}
+	}
+
 	sort.Slice(normalizedEdges, func(i, j int) bool {
 		if normalizedEdges[i].From != normalizedEdges[j].From {
 			return normalizedEdges[i].From < normalizedEdges[j].From
