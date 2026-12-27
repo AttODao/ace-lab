@@ -269,6 +269,9 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 		default:
 			return fmt.Errorf("%w: scheduled_jobs[%d].kind %q must be script, agent, or webhook", ErrInvalidConfig, i, j.Kind)
 		}
+		if j.Kind == "webhook" && strings.TrimSpace(j.Schedule) != "" {
+			return fmt.Errorf("%w: scheduled_jobs[%d] (%s) webhook tasks cannot have a cron schedule", ErrInvalidConfig, i, j.ID)
+		}
 		if j.Schedule != "" {
 			if err := ValidateCronSchedule(j.Schedule); err != nil {
 				return fmt.Errorf("scheduled_jobs[%d].schedule: %w", i, err)
