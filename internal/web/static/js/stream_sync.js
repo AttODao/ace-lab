@@ -856,13 +856,15 @@
     const payload = parseJSONPayload(rawPayload);
     if (!payload || !Array.isArray(payload.projects)) return false;
     state.projects = payload.projects;
+    let filterReset = false;
     if (
       state.projectFilter &&
       state.projectFilter !== 'ALL' &&
       state.projectFilter !== 'GENERAL' &&
-      !state.projects.some((p) => p && p.id === state.projectFilter)
+      !state.projects.some((p) => p && (p.monogram === state.projectFilter || p.id === state.projectFilter))
     ) {
       state.projectFilter = 'ALL';
+      filterReset = true;
     }
     if (state.settingsPayload && state.settingsPayload.system_info) {
       state.settingsPayload.system_info.projects_count = payload.projects.length;
@@ -872,8 +874,19 @@
     if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
       AceLab.renderSettingsView();
     }
-    if (state.modalKind === 'projects' && typeof AceLab.openModal === 'function') {
-      Promise.resolve(AceLab.openModal('projects')).catch(() => {});
+    if (
+      filterReset &&
+      ((state.searchQuery && state.searchQuery.trim() !== '') || state.includeArchive) &&
+      typeof AceLab.runSessionSearch === 'function'
+    ) {
+      Promise.resolve(AceLab.runSessionSearch()).catch(() => {});
+    }
+    if (state.modalKind === 'projects') {
+      if (typeof AceLab.refreshProjectsModalPreserveDraft === 'function') {
+        Promise.resolve(AceLab.refreshProjectsModalPreserveDraft()).catch(() => {});
+      } else if (typeof AceLab.openModal === 'function') {
+        Promise.resolve(AceLab.openModal('projects')).catch(() => {});
+      }
     }
     return true;
   }

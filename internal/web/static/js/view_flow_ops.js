@@ -34,6 +34,7 @@
   let opsReflectRunning = false;
   let proposalSourceFilter = 'all';
   let settingsLoadSeq = 0;
+  let pendingSettingsScroll = null;
   const pendingProposalOps = new Set();
 
   const FEATURE_SLOT_ORDER = ['chat', 'flow_agent', 'architect'];
@@ -1831,7 +1832,13 @@
     const seq = ++settingsLoadSeq;
     const data = await apiFetch('/api/v1/settings');
     if (seq !== settingsLoadSeq) return data;
-    if (data && typeof data === 'object') {
+    const incomingRev = (data && typeof data.revision === 'number' && Number.isFinite(data.revision))
+      ? data.revision
+      : null;
+    const isStale = incomingRev !== null &&
+      typeof state.settingsRevision === 'number' &&
+      incomingRev < state.settingsRevision;
+    if (!isStale && data && typeof data === 'object') {
       state.settingsPayload = data;
       if (Array.isArray(data.available_models) && data.available_models.length > 0) {
         state.availableModels = data.available_models;
@@ -1867,16 +1874,36 @@
     return data;
   }
 
-  function scrollToSettingsSection(sec) {
+  function computeSettingsSectionTarget(sec) {
     const host = el('settings-host');
     const pane = host && typeof host.querySelector === 'function' ? host.querySelector('.settings-pane') : null;
     const target = el(`settings-sec-${sec}`) ||
       (pane && typeof pane.querySelector === 'function' ? pane.querySelector(`#settings-sec-${sec}`) : null);
-    if (!pane || !target) return;
+    if (!pane || !target) return null;
     const head = typeof pane.querySelector === 'function' ? pane.querySelector('.settings-head') : null;
     const headH = head ? (head.offsetHeight || 0) : 0;
     const paneOffset = target.offsetParent !== pane ? (pane.offsetTop || 0) : 0;
     const nextTop = Math.max(0, (target.offsetTop || 0) - paneOffset - headH - 12);
+    return { pane, target, nextTop };
+  }
+
+  function attachSettingsScrollGuard(pane) {
+    if (!pane || pane._aceScrollGuard || typeof pane.addEventListener !== 'function') return;
+    pane._aceScrollGuard = true;
+    const clearPending = () => {
+      pendingSettingsScroll = null;
+    };
+    pane.addEventListener('wheel', clearPending, { passive: true });
+    pane.addEventListener('pointerdown', clearPending, { passive: true });
+    pane.addEventListener('touchstart', clearPending, { passive: true });
+  }
+
+  function scrollToSettingsSection(sec) {
+    const info = computeSettingsSectionTarget(sec);
+    if (!info) return;
+    const { pane, nextTop } = info;
+    attachSettingsScrollGuard(pane);
+    pendingSettingsScroll = { section: sec, until: Date.now() + 700 };
     const reduceMotion = prefersReducedMotion();
     if (typeof pane.scrollTo === 'function') {
       pane.scrollTo({ top: nextTop, behavior: reduceMotion ? 'auto' : 'smooth' });
@@ -2442,18 +2469,41 @@
 
     const nextPane = existingPane || (typeof host.querySelector === 'function' ? host.querySelector('.settings-pane') : null);
     const nextNav = existingNav || (typeof host.querySelector === 'function' ? host.querySelector('.settings-nav') : null);
-    if (nextPane) nextPane.scrollTop = prevPaneScrollTop;
+    let resumeSection = '';
+    if (pendingSettingsScroll && Date.now() < pendingSettingsScroll.until && pendingSettingsScroll.section) {
+      const targetInfo = computeSettingsSectionTarget(pendingSettingsScroll.section);
+      if (targetInfo && targetInfo.pane === nextPane) {
+        const maxScroll = (nextPane && nextPane.scrollHeight > 0 && nextPane.clientHeight > 0)
+          ? Math.max(0, nextPane.scrollHeight - nextPane.clientHeight)
+          : null;
+        const effectiveTop = maxScroll !== null ? Math.min(targetInfo.nextTop, maxScroll) : targetInfo.nextTop;
+        if (Math.abs(prevPaneScrollTop - effectiveTop) > 1) {
+          resumeSection = pendingSettingsScroll.section;
+        } else {
+          pendingSettingsScroll = null;
+        }
+      } else {
+        pendingSettingsScroll = null;
+      }
+    } else if (pendingSettingsScroll) {
+      pendingSettingsScroll = null;
+    }
+
+    if (!resumeSection && nextPane) nextPane.scrollTop = prevPaneScrollTop;
     if (nextNav) {
       nextNav.scrollTop = prevNavScrollTop;
       nextNav.scrollLeft = prevNavScrollLeft;
     }
     if (focusSpec) {
       restoreSettingsFocus(host, focusSpec);
-      if (nextPane) nextPane.scrollTop = prevPaneScrollTop;
+      if (!resumeSection && nextPane) nextPane.scrollTop = prevPaneScrollTop;
       if (nextNav) {
         nextNav.scrollTop = prevNavScrollTop;
         nextNav.scrollLeft = prevNavScrollLeft;
       }
+    }
+    if (resumeSection) {
+      scrollToSettingsSection(resumeSection);
     }
   }
 
