@@ -621,6 +621,7 @@ func (s *Server) registerRoutes() {
 	s.mux.HandleFunc("DELETE /api/v1/settings", s.handleDeleteSettings)
 
 	s.registerSessionRoutes()
+	s.registerProjectRoutes()
 	s.registerBlobRoutes()
 	s.registerFlowRoutes()
 	s.registerOpsRoutes()

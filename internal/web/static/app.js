@@ -15,6 +15,9 @@
   const SETTINGS_BOOL_FIELDS = new Set([
     'code_wrap', 'default_unattended', 'hide_flow_sessions', 'notify_sound'
   ]);
+  const SETTINGS_CONCURRENCY_FIELDS = new Set([
+    'max_warm_workers', 'light_concurrency', 'heavy_concurrency'
+  ]);
   let settingsResetTimer = null;
   let lastSettingsOp = null;
 
@@ -717,6 +720,28 @@
         }
       }
       dispatchSettingsPatch({ [field]: next });
+    },
+    'settings-step-concurrency': (target) => {
+      const ds = (target && target.dataset) || {};
+      const field = String(ds.field || '').trim();
+      if (!SETTINGS_CONCURRENCY_FIELDS.has(field)) return;
+      const dir = Number(ds.dir || 0);
+      const min = Number(ds.min || 1);
+      const max = Number(ds.max || 16);
+      const eff = Number(ds.eff || min);
+      if (!Number.isFinite(dir) || !Number.isFinite(min) || !Number.isFinite(max) || !Number.isFinite(eff)) return;
+      const next = Math.max(min, Math.min(max, eff + dir));
+      if (next !== eff && typeof AceLab.patchSettings === 'function') {
+        Promise.resolve(dispatchSettingsPatch({ [field]: next })).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'settings-reset-concurrency': (target) => {
+      const ds = (target && target.dataset) || {};
+      const field = String(ds.field || '').trim();
+      if (!SETTINGS_CONCURRENCY_FIELDS.has(field)) return;
+      if (typeof AceLab.patchSettings === 'function') {
+        Promise.resolve(dispatchSettingsPatch({ [field]: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
+      }
     },
     'settings-toggle-notify-browser': () => {
       const cur = Boolean(state.settings && state.settings.notify_browser);

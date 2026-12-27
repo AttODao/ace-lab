@@ -203,6 +203,9 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	if err := stack.mcpSrv.SetWorkspaceAdminController(srv.NewWorkspaceAdminController()); err != nil {
+		return fmt.Errorf("daemon: register workspace admin MCP tools: %w", err)
+	}
 	rewindCtrl.srv.Store(srv)
 	flowAgentRunner.SetSettingsProvider(func() config.UserSettings {
 		s, _ := srv.CurrentSettings()
