@@ -7115,3 +7115,1015 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 		t.Fatalf("Node SPA chat timeline telemetry suppression test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestSettingsScrollConcurrencyAndProjectManagerUI(t *testing.T) {
+	staticFS := StaticFS()
+
+	readAsset := func(name string) string {
+		t.Helper()
+		b, err := fs.ReadFile(staticFS, name)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", name, err)
+		}
+		if len(b) == 0 {
+			t.Fatalf("embedded %s is empty", name)
+		}
+		return string(b)
+	}
+
+	// 1. Static asset audit: outdated Japanese wording '応答開始で折りたたむ' must not appear in ANY embedded static asset.
+	walkedAssets := 0
+	if err := fs.WalkDir(staticFS, ".", func(p string, d fs.DirEntry, werr error) error {
+		if werr != nil {
+			return werr
+		}
+		if d.IsDir() {
+			return nil
+		}
+		walkedAssets++
+		data, rerr := fs.ReadFile(staticFS, p)
+		if rerr != nil {
+			return fmt.Errorf("read %s: %w", p, rerr)
+		}
+		if strings.Contains(string(data), "応答開始で折りたたむ") {
+			return fmt.Errorf("embedded asset %s still contains outdated wording '応答開始で折りたたむ'", p)
+		}
+		return nil
+	}); err != nil {
+		t.Fatalf("embedded static wording audit failed: %v", err)
+	}
+	if walkedAssets < len(ScriptLoadOrder)+2 {
+		t.Fatalf("expected at least %d embedded static assets walked, got %d", len(ScriptLoadOrder)+2, walkedAssets)
+	}
+
+	// 2. Settings CSS layout audit:
+	//    - .settings-nav must NEVER use position: sticky (desktop or responsive rules) and base rule uses position: static + overflow-y: auto.
+	//    - #view-settings, .settings-host, .settings-shell must enforce overflow: hidden and height: 100%.
+	//    - .settings-pane must enforce height: 100% and overflow-y: auto.
+	//    - .proj-mgr-btn must be borderless (border: none).
+	appCSS := readAsset("app.css")
+	cleanCSS := stripCSSComments(appCSS)
+	ruleRe := regexp.MustCompile(`(?s)([^{}]+)\{([^{}]+)\}`)
+	stickyRe := regexp.MustCompile(`(?i)\bposition\s*:\s*sticky\b`)
+	settingsNavRules := 0
+	for _, rm := range ruleRe.FindAllStringSubmatch(cleanCSS, -1) {
+		body := rm[2]
+		for _, rawSel := range strings.Split(rm[1], ",") {
+			sel := strings.TrimSpace(rawSel)
+			if sel != ".settings-nav" {
+				continue
+			}
+			settingsNavRules++
+			if stickyRe.MatchString(body) {
+				t.Fatalf("app.css .settings-nav rule must not contain position: sticky, got: %q", strings.TrimSpace(body))
+			}
+		}
+	}
+	if settingsNavRules < 2 {
+		t.Fatalf("expected desktop and mobile .settings-nav rules in app.css, found %d", settingsNavRules)
+	}
+	baseNavMatch := regexp.MustCompile(`(?ms)^\.settings-nav\s*\{([^}]*)\}`).FindStringSubmatch(cleanCSS)
+	if len(baseNavMatch) < 2 {
+		t.Fatal("app.css missing base .settings-nav rule")
+	}
+	if !regexp.MustCompile(`(?i)\bposition\s*:\s*static\s*;`).MatchString(baseNavMatch[1]) {
+		t.Fatalf("app.css base .settings-nav must explicitly set position: static, got: %q", strings.TrimSpace(baseNavMatch[1]))
+	}
+	if !regexp.MustCompile(`(?i)\boverflow-y\s*:\s*auto\s*;`).MatchString(baseNavMatch[1]) {
+		t.Fatalf("app.css base .settings-nav must set overflow-y: auto, got: %q", strings.TrimSpace(baseNavMatch[1]))
+	}
+
+	overflowHiddenRe := regexp.MustCompile(`(?i)\boverflow\s*:\s*hidden\s*;`)
+	height100Re := regexp.MustCompile(`(?i)\bheight\s*:\s*100%\s*;`)
+	for _, sel := range []string{"#view-settings", ".settings-host", ".settings-shell"} {
+		re := regexp.MustCompile(`(?ms)^` + regexp.QuoteMeta(sel) + `\s*\{([^}]*)\}`)
+		m := re.FindStringSubmatch(cleanCSS)
+		if len(m) < 2 {
+			t.Fatalf("app.css missing base rule for %s", sel)
+		}
+		if !overflowHiddenRe.MatchString(m[1]) {
+			t.Fatalf("app.css %s must enforce overflow: hidden, got: %q", sel, strings.TrimSpace(m[1]))
+		}
+		if !height100Re.MatchString(m[1]) {
+			t.Fatalf("app.css %s must enforce height: 100%%, got: %q", sel, strings.TrimSpace(m[1]))
+		}
+	}
+	basePaneMatch := regexp.MustCompile(`(?ms)^\.settings-pane\s*\{([^}]*)\}`).FindStringSubmatch(cleanCSS)
+	if len(basePaneMatch) < 2 {
+		t.Fatal("app.css missing base .settings-pane rule")
+	}
+	if !height100Re.MatchString(basePaneMatch[1]) || !regexp.MustCompile(`(?i)\boverflow-y\s*:\s*auto\s*;`).MatchString(basePaneMatch[1]) {
+		t.Fatalf("app.css base .settings-pane must enforce height: 100%% and overflow-y: auto, got: %q", strings.TrimSpace(basePaneMatch[1]))
+	}
+	projMgrBtnMatch := regexp.MustCompile(`(?ms)^\.proj-mgr-btn\s*\{([^}]*)\}`).FindStringSubmatch(cleanCSS)
+	if len(projMgrBtnMatch) < 2 || !regexp.MustCompile(`(?i)\bborder\s*:\s*none\s*;`).MatchString(projMgrBtnMatch[1]) {
+		t.Fatal("app.css .proj-mgr-btn must exist and explicitly set border: none")
+	}
+
+	// 5a. Static HTML check: #manage-projects-btn exists in index.html with class="proj-mgr-btn" and data-action="open-projects-modal".
+	indexHTML := readAsset("index.html")
+	manageBtnTag := regexp.MustCompile(`<button\b[^>]*\bid="manage-projects-btn"[^>]*>`).FindString(indexHTML)
+	if manageBtnTag == "" {
+		t.Fatal("index.html missing <button> with id=\"manage-projects-btn\"")
+	}
+	if !strings.Contains(manageBtnTag, `class="proj-mgr-btn"`) {
+		t.Fatalf("index.html #manage-projects-btn missing class=\"proj-mgr-btn\": %s", manageBtnTag)
+	}
+	if !strings.Contains(manageBtnTag, `data-action="open-projects-modal"`) {
+		t.Fatalf("index.html #manage-projects-btn missing data-action=\"open-projects-modal\": %s", manageBtnTag)
+	}
+
+	// Behavioral verification in Node vm harness across all embedded scripts in ScriptLoadOrder.
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+let anyScrollIntoViewCalls = 0;
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', placeholder: '', title: '', lang: 'en', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 1280, offsetTop: 0, offsetHeight: 0,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) {
+      const s = String(v);
+      attrs.set(k, s);
+      if (k === 'lang') this.lang = s;
+      if (k === 'placeholder') this.placeholder = s;
+      if (k === 'title') this.title = s;
+    },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 276, top: 0, bottom: 100, width: 276, height: 100 }; },
+    scrollIntoView() { anyScrollIntoViewCalls++; }
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+const docRoot = makeEl('html-root', 'html');
+
+// Real-browser-faithful #settings-host stub:
+// - Writing host.innerHTML rebuilds child nodes (.settings-shell, .settings-nav, .settings-pane, .settings-content)
+//   with scrollTop reset to 0 and increments settingsHostInnerHTMLWrites.
+// - Updating existingNav.innerHTML and existingContent.innerHTML preserves the .settings-pane instance and scrollTop.
+const settingsHost = getEl('settings-host');
+let settingsHostInnerHTMLWrites = 0;
+let settingsHostRawHTML = '';
+let settingsShellNode = null;
+let settingsNavNode = null;
+let settingsPaneNode = null;
+let settingsContentNode = null;
+let paneScrollTopValue = 0;
+let trackPaneZeroResets = false;
+let paneScrollTopZeroResets = 0;
+const paneScrollToCalls = [];
+const restoreFocusOpts = [];
+
+const settingsSecSystemNode = {
+  id: 'settings-sec-system',
+  offsetTop: 920,
+  get offsetParent() { return settingsPaneNode; },
+  scrollIntoView() { anyScrollIntoViewCalls++; }
+};
+const settingsHeadNode = {
+  offsetHeight: 56,
+  scrollIntoView() { anyScrollIntoViewCalls++; }
+};
+const codeWrapToggleStub = {
+  id: '',
+  dataset: { action: 'settings-toggle-field', field: 'code_wrap' },
+  getAttribute(k) {
+    if (k === 'data-action') return 'settings-toggle-field';
+    if (k === 'data-field') return 'code_wrap';
+    return null;
+  },
+  focus(opts) {
+    restoreFocusOpts.push(opts || null);
+    ctx.document.activeElement = codeWrapToggleStub;
+  },
+  scrollIntoView() { anyScrollIntoViewCalls++; }
+};
+
+Object.defineProperty(settingsHost, 'innerHTML', {
+  configurable: true,
+  enumerable: true,
+  get() {
+    if (settingsNavNode && settingsContentNode) {
+      return settingsNavNode.innerHTML + '\n' + settingsContentNode.innerHTML;
+    }
+    return settingsHostRawHTML;
+  },
+  set(val) {
+    settingsHostInnerHTMLWrites++;
+    settingsHostRawHTML = String(val || '');
+    if (
+      settingsHostRawHTML.includes('class="settings-shell"') &&
+      settingsHostRawHTML.includes('class="settings-nav"') &&
+      settingsHostRawHTML.includes('class="settings-pane"') &&
+      settingsHostRawHTML.includes('class="settings-content"')
+    ) {
+      settingsShellNode = makeEl('', 'div');
+      settingsNavNode = makeEl('', 'nav');
+      settingsContentNode = makeEl('', 'div');
+
+      const navStart = settingsHostRawHTML.indexOf('<nav class="settings-nav"');
+      const navEnd = settingsHostRawHTML.indexOf('</nav>');
+      if (navStart >= 0 && navEnd > navStart) {
+        const gt = settingsHostRawHTML.indexOf('>', navStart);
+        settingsNavNode.innerHTML = gt >= 0 ? settingsHostRawHTML.slice(gt + 1, navEnd) : '';
+      }
+      const contentMarker = '<div class="settings-content">';
+      const contentStart = settingsHostRawHTML.indexOf(contentMarker);
+      settingsContentNode.innerHTML = contentStart >= 0
+        ? settingsHostRawHTML.slice(contentStart + contentMarker.length)
+        : settingsHostRawHTML;
+
+      if (trackPaneZeroResets && paneScrollTopValue > 0) {
+        paneScrollTopZeroResets++;
+      }
+      paneScrollTopValue = 0;
+
+      const pane = makeEl('', 'div');
+      pane.offsetTop = 40;
+      Object.defineProperty(pane, 'scrollTop', {
+        configurable: true,
+        enumerable: true,
+        get() { return paneScrollTopValue; },
+        set(v) {
+          const next = Number(v) || 0;
+          if (trackPaneZeroResets && paneScrollTopValue > 0 && next === 0) {
+            paneScrollTopZeroResets++;
+          }
+          paneScrollTopValue = next;
+        }
+      });
+      pane.scrollTo = (opts) => {
+        paneScrollToCalls.push(opts);
+        if (opts && typeof opts === 'object' && typeof opts.top === 'number') {
+          pane.scrollTop = opts.top;
+        }
+      };
+      pane.querySelector = (sel) => {
+        if (sel === '.settings-head') {
+          return settingsContentNode.innerHTML.includes('class="settings-head"') ? settingsHeadNode : null;
+        }
+        if (sel === '#settings-sec-system') {
+          return settingsContentNode.innerHTML.includes('id="settings-sec-system"') ? settingsSecSystemNode : null;
+        }
+        if (sel === '.settings-content') {
+          return settingsContentNode;
+        }
+        return null;
+      };
+      settingsPaneNode = pane;
+    } else {
+      settingsShellNode = null;
+      settingsNavNode = null;
+      settingsPaneNode = null;
+      settingsContentNode = null;
+    }
+  }
+});
+
+settingsHost.querySelector = (sel) => {
+  if (sel === '.settings-shell') return settingsShellNode;
+  if (sel === '.settings-nav') return settingsNavNode;
+  if (sel === '.settings-pane') return settingsPaneNode;
+  if (sel === '.settings-content') return settingsContentNode;
+  if (sel === '[data-action="settings-toggle-field"][data-field="code_wrap"]') {
+    return (settingsContentNode && settingsContentNode.innerHTML.includes('data-action="settings-toggle-field" data-field="code_wrap"'))
+      ? codeWrapToggleStub
+      : null;
+  }
+  return null;
+};
+settingsHost.contains = (node) => (
+  node === settingsHost ||
+  node === settingsShellNode ||
+  node === settingsNavNode ||
+  node === settingsPaneNode ||
+  node === settingsContentNode ||
+  node === codeWrapToggleStub
+);
+
+let checkedDefaultLinkValues = [];
+const modalBox = getEl('modal-box');
+modalBox.querySelectorAll = (sel) => {
+  if (sel === 'input[name="proj-add-default-link"]:checked') {
+    return checkedDefaultLinkValues.map((v) => ({ value: v }));
+  }
+  return [];
+};
+
+const listeners = {};
+const calls = [];
+const wsInstances = [];
+const storageMap = new Map();
+let nextTimer = 1;
+let pendingTimers = [];
+
+function cloneObj(o) {
+  return JSON.parse(JSON.stringify(o));
+}
+
+const fixtureAvailableModels = [
+  {
+    model_id: 'model-a', display_name: 'Model A', engine_id: 'eng-1', behavior_profile_id: 'prof-a',
+    efforts: ['low', 'medium', 'high', 'xhigh'], default_effort: 'high', supports_mid_turn_steer: true, vision: true
+  }
+];
+
+let fixtureProjects = [
+  {
+    id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/workspace/alpha',
+    accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0,
+    default_linked_project_ids: []
+  },
+  {
+    id: 'proj-b', monogram: 'BET', display_name: 'beta', root_path: '/tmp/workspace/beta',
+    accent_token: 'blue', category_glyph: 'app', pinned_rank: 2, session_count: 0, needs_attention_count: 0,
+    default_linked_project_ids: []
+  }
+];
+
+let fixtureSettings = {
+  theme: 'everforest-dark',
+  ui_language: 'en',
+  agent_language: 'default',
+  default_mode: 'act',
+  default_unattended: false,
+  send_key: 'enter',
+  thinking_display: 'collapse_on_reply',
+  font_scale: 'default',
+  code_wrap: false,
+  hide_flow_sessions: true,
+  notify_browser: false,
+  notify_sound: false,
+  max_warm_workers: 0,
+  light_concurrency: 0,
+  heavy_concurrency: 0,
+  feature_models: {}
+};
+let settingsRevision = 3;
+
+const defaultWarmWorkers = 3;
+const defaultLightConc = 4;
+const defaultHeavyConc = 1;
+
+function buildSettingsResp() {
+  const effWarm = fixtureSettings.max_warm_workers > 0 ? fixtureSettings.max_warm_workers : defaultWarmWorkers;
+  const effLight = fixtureSettings.light_concurrency > 0 ? fixtureSettings.light_concurrency : defaultLightConc;
+  const effHeavy = fixtureSettings.heavy_concurrency > 0 ? fixtureSettings.heavy_concurrency : defaultHeavyConc;
+  const baseChat = { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'high' };
+  return {
+    settings: cloneObj(fixtureSettings),
+    revision: settingsRevision,
+    default_chat_model: { engine_id: 'eng-1', model_id: 'model-a', behavior_profile_id: 'prof-a', effort: 'high' },
+    feature_slots: ['chat', 'flow_agent', 'architect'].map((slot) => ({
+      slot,
+      overridden: false,
+      baseline: cloneObj(baseChat),
+      effective: cloneObj(baseChat),
+      stale_reason: ''
+    })),
+    available_models: cloneObj(fixtureAvailableModels),
+    system_info: {
+      engines_count: 1,
+      projects_count: fixtureProjects.length,
+      quota_mode: 'local',
+      auth_enabled: false,
+      archive_attached: false,
+      disallow_models_count: 0,
+      default_max_warm_workers: defaultWarmWorkers,
+      default_light_concurrency: defaultLightConc,
+      default_heavy_concurrency: defaultHeavyConc,
+      effective_max_warm_workers: effWarm,
+      effective_light_concurrency: effLight,
+      effective_heavy_concurrency: effHeavy
+    }
+  };
+}
+
+const sessionIdle = {
+  id: 's-1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Workspace Session', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: null, flow_node_id: null,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+  attention_state: 'idle', turn_count: 1, updated_at: 1000
+};
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); },
+    removeItem: (k) => { storageMap.delete(k); }
+  },
+  navigator: {
+    language: 'en-US',
+    languages: ['en-US'],
+    clipboard: { writeText: async () => {} }
+  },
+  WebSocket: class FakeWS {
+    constructor(url) {
+      calls.push({ kind: 'ws', url });
+      this.url = url;
+      this.readyState = 1;
+      this.handlers = {};
+      wsInstances.push(this);
+    }
+    addEventListener(ev, fn) {
+      this.handlers[ev] = this.handlers[ev] || [];
+      this.handlers[ev].push(fn);
+    }
+    emit(ev, payload) {
+      (this.handlers[ev] || []).forEach(fn => fn(payload));
+    }
+    close() {
+      this.readyState = 3;
+      this.emit('close', {});
+    }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimer++; pendingTimers.push({ id, fn, ms }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body;
+    calls.push({ kind: 'fetch', method, url, body });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj,
+      text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      const effWarm = fixtureSettings.max_warm_workers > 0 ? fixtureSettings.max_warm_workers : defaultWarmWorkers;
+      return makeResp(200, {
+        projects: cloneObj(fixtureProjects),
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: effWarm, running: 0 },
+        quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+        offload_leases: [],
+        available_models: cloneObj(fixtureAvailableModels),
+        settings: cloneObj(fixtureSettings),
+        settings_revision: settingsRevision,
+        default_chat_model: { engine_id: 'eng-1', model_id: 'model-a', behavior_profile_id: 'prof-a', effort: 'high' },
+        sessions: { needs_attention: [], active_now: [], recent: [cloneObj(sessionIdle)] },
+        active_flows: [],
+        events_delta: [],
+        latest_seq: 5
+      });
+    }
+    if (url === '/api/v1/ops' && method === 'GET') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], knowledge_proposals: [],
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: {
+          engines: { 'eng-1': { Command: 'fake-acp', SupportsMidTurnSteer: true } },
+          routing: { Roles: { implementer: { Engine: 'eng-1', Model: 'model-a', BehaviorProfile: 'prof-a' } } },
+          profiles: { 'prof-a': { EditStrategy: { Mode: 'fuzzy_4stage', MaxSingleEditLines: 80 } } },
+          audits: {},
+          available_models: cloneObj(fixtureAvailableModels)
+        }
+      });
+    }
+    if (url === '/api/v1/settings' && method === 'GET') {
+      return makeResp(200, buildSettingsResp());
+    }
+    if (url === '/api/v1/settings' && method === 'PATCH') {
+      const patch = JSON.parse(body || '{}');
+      for (const k of Object.keys(patch)) {
+        fixtureSettings[k] = patch[k];
+      }
+      settingsRevision++;
+      return makeResp(200, buildSettingsResp());
+    }
+    if (url === '/api/v1/projects' && method === 'POST') {
+      const req = JSON.parse(body || '{}');
+      const created = {
+        id: req.id || 'proj-new',
+        monogram: req.monogram || 'NEW',
+        display_name: req.display_name,
+        root_path: req.root_path,
+        accent_token: req.accent_token || 'aqua',
+        category_glyph: req.category_glyph || 'app',
+        default_linked_project_ids: Array.isArray(req.default_linked_project_ids) ? req.default_linked_project_ids : [],
+        pinned_rank: fixtureProjects.length + 1,
+        session_count: 0,
+        needs_attention_count: 0
+      };
+      fixtureProjects = fixtureProjects.filter((p) => p.id !== created.id).concat([created]);
+      return makeResp(201, { project: cloneObj(created), projects: cloneObj(fixtureProjects) });
+    }
+    if (url.startsWith('/api/v1/projects/') && method === 'DELETE') {
+      const targetID = decodeURIComponent(url.slice('/api/v1/projects/'.length));
+      fixtureProjects = fixtureProjects.filter((p) => p.id !== targetID);
+      return makeResp(200, { deleted: true, id: targetID, projects: cloneObj(fixtureProjects) });
+    }
+    if (url.startsWith('/api/v1/sessions/s-1?')) {
+      return makeResp(200, { session: cloneObj(sessionIdle), events: [], checkpoints: [], prompt_queue: [], handoff_card: null });
+    }
+    if (url === '/api/v1/sessions/s-1/evidence') {
+      return makeResp(404, { error: { code: 'not_found', message: 'none' } });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    activeElement: null,
+    documentElement: docRoot,
+    body: { classList: makeClassList() },
+    getElementById: (id) => {
+      if (id === 'settings-sec-system') {
+        return (settingsContentNode && settingsContentNode.innerHTML.includes('id="settings-sec-system"'))
+          ? settingsSecSystemNode
+          : null;
+      }
+      return getEl(id);
+    },
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    matchMedia: () => ({ matches: false, media: '', addEventListener() {}, removeEventListener() {} }),
+    visualViewport: { height: 800, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 16) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+(async () => {
+  await flush(18);
+  const AceLab = ctx.window.AceLab;
+  const clickHandlers = listeners.click || [];
+  const clickActionEl = (actionEl) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? actionEl : null }
+  }));
+  const clickAction = (dataset) => clickActionEl({ dataset });
+  const clickView = (view) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
+  }));
+
+  // 1. Thinking trace Japanese wording verification in I18N.ja and rendered Settings view.
+  assert.strictEqual(
+    AceLab.I18N.ja['settings.thinking_display.collapse_on_reply'],
+    '応答完了で折りたたむ',
+    'I18N.ja[settings.thinking_display.collapse_on_reply] must equal 応答完了で折りたたむ'
+  );
+  for (const k of Object.keys(AceLab.I18N.ja)) {
+    assert(
+      !String(AceLab.I18N.ja[k]).includes('応答開始で折りたたむ'),
+      'I18N.ja[' + k + '] must not contain outdated wording 応答開始で折りたたむ'
+    );
+  }
+
+  // Open Settings view and verify Japanese rendering of thinking trace option.
+  clickView('settings');
+  await flush(16);
+  assert.strictEqual(AceLab.state.view, 'settings', 'switched to settings view');
+  assert.strictEqual(settingsHostInnerHTMLWrites, 1, 'initial render builds settings shell once');
+  assert(settingsPaneNode !== null && settingsNavNode !== null && settingsContentNode !== null, 'settings shell nodes mounted');
+
+  clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'ja' });
+  await flush(16);
+  assert.strictEqual(AceLab.t('settings.thinking_display.collapse_on_reply'), '応答完了で折りたたむ', 'AceLab.t returns exact ja thinking wording');
+  const jaSettingsHTML = settingsHost.innerHTML;
+  assert(jaSettingsHTML.includes('応答完了で折りたたむ'), 'rendered ja settings includes 応答完了で折りたたむ');
+  assert(!jaSettingsHTML.includes('応答開始で折りたたむ'), 'rendered ja settings must not include 応答開始で折りたたむ');
+
+  clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'en' });
+  await flush(16);
+
+  // 3. Settings scroll preservation:
+  //    - Set .settings-pane.scrollTop = 420 (and nav scroll), trigger renderSettingsView(),
+  //      and simulate setting toggle + async PATCH save while focused inside settings.
+  //    - Assert exact scrollTop === 420 preserved with zero resets to 0 and zero shell teardowns.
+  //    - Assert scrollToSettingsSection('system') scrolls .settings-pane directly without calling scrollIntoView.
+  const initialPane = settingsHost.querySelector('.settings-pane');
+  const initialNav = settingsHost.querySelector('.settings-nav');
+  assert(initialPane && initialNav, 'initial .settings-pane and .settings-nav exist');
+  initialPane.scrollTop = 420;
+  initialNav.scrollTop = 35;
+  initialNav.scrollLeft = 12;
+  trackPaneZeroResets = true;
+  paneScrollTopZeroResets = 0;
+
+  AceLab.renderSettingsView();
+  assert.strictEqual(settingsHostInnerHTMLWrites, 1, 're-rendering settings must not rewrite #settings-host outer shell');
+  assert.strictEqual(settingsHost.querySelector('.settings-pane'), initialPane, '.settings-pane DOM node preserved across renderSettingsView()');
+  assert.strictEqual(initialPane.scrollTop, 420, '.settings-pane.scrollTop stays 420 after direct renderSettingsView()');
+  assert.strictEqual(initialNav.scrollTop, 35, '.settings-nav.scrollTop preserved across renderSettingsView()');
+  assert.strictEqual(initialNav.scrollLeft, 12, '.settings-nav.scrollLeft preserved across renderSettingsView()');
+  assert.strictEqual(paneScrollTopZeroResets, 0, '.settings-pane.scrollTop never reset to 0 during direct renderSettingsView()');
+
+  // Simulate setting toggle + async save with focus on the toggle inside #settings-host.
+  ctx.document.activeElement = codeWrapToggleStub;
+  restoreFocusOpts.length = 0;
+  const patchesBeforeToggle = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  clickAction({ action: 'settings-toggle-field', field: 'code_wrap' });
+  // Check synchronously right after optimistic saving render:
+  assert.strictEqual(AceLab.state.settingsSaveState, 'saving', 'toggle transitions settingsSaveState to saving');
+  assert.strictEqual(settingsHostInnerHTMLWrites, 1, 'optimistic saving render preserves settings shell');
+  assert.strictEqual(settingsHost.querySelector('.settings-pane'), initialPane, 'optimistic saving render preserves .settings-pane instance');
+  assert.strictEqual(initialPane.scrollTop, 420, '.settings-pane.scrollTop stays 420 during optimistic saving render');
+  assert.strictEqual(paneScrollTopZeroResets, 0, '.settings-pane.scrollTop never reset to 0 during optimistic saving render');
+
+  await flush(16);
+  const patchesAfterToggle = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(patchesAfterToggle.length, patchesBeforeToggle + 1, 'setting toggle dispatches exactly 1 PATCH /api/v1/settings');
+  assert.deepStrictEqual(JSON.parse(patchesAfterToggle[patchesAfterToggle.length - 1].body), { code_wrap: true }, 'toggle PATCH sends { code_wrap: true }');
+  assert.strictEqual(AceLab.state.settingsSaveState, 'saved', 'setting toggle finishes in saved state');
+  assert.strictEqual(AceLab.state.settings.code_wrap, true, 'code_wrap updated to true');
+  assert.strictEqual(settingsHostInnerHTMLWrites, 1, 'confirmed save render preserves settings shell');
+  assert.strictEqual(settingsHost.querySelector('.settings-pane'), initialPane, 'confirmed save render preserves .settings-pane instance');
+  assert.strictEqual(initialPane.scrollTop, 420, '.settings-pane.scrollTop stays 420 after toggle/save completes');
+  assert.strictEqual(paneScrollTopZeroResets, 0, '.settings-pane.scrollTop never reset to 0 across toggle/save cycle');
+  assert(restoreFocusOpts.length >= 2, 'focus restored across saving and saved renders');
+  for (const fo of restoreFocusOpts) {
+    assert(fo && fo.preventScroll === true, 'restoreSettingsFocus must call focus({ preventScroll: true })');
+  }
+  ctx.document.activeElement = null;
+
+  // Verify scrollToSettingsSection('system') scrolls .settings-pane directly without calling scrollIntoView.
+  anyScrollIntoViewCalls = 0;
+  paneScrollToCalls.length = 0;
+  AceLab.scrollToSettingsSection('system');
+  assert.strictEqual(anyScrollIntoViewCalls, 0, 'scrollToSettingsSection(system) must NOT call scrollIntoView');
+  assert.strictEqual(paneScrollToCalls.length, 1, 'scrollToSettingsSection(system) calls .settings-pane.scrollTo once');
+  assert.strictEqual(paneScrollToCalls[0].top, 852, 'scrollToSettingsSection(system) computes exact offset (920 - 56 - 12 = 852)');
+  assert.strictEqual(paneScrollToCalls[0].behavior, 'smooth', 'scrollToSettingsSection(system) uses smooth scrolling when reduced motion is off');
+  assert.strictEqual(initialPane.scrollTop, 852, '.settings-pane.scrollTop updated directly to 852');
+  assert.strictEqual(paneScrollTopZeroResets, 0, 'scrollToSettingsSection(system) never reset scrollTop to 0');
+
+  // Clicking settings-nav section='system' also scrolls .settings-pane directly with 0 scrollIntoView calls.
+  clickAction({ action: 'settings-nav', section: 'system' });
+  assert.strictEqual(anyScrollIntoViewCalls, 0, 'settings-nav click must NOT call scrollIntoView');
+  assert.strictEqual(paneScrollToCalls.length, 2, 'settings-nav click triggers direct .settings-pane.scrollTo');
+  assert.strictEqual(initialPane.scrollTop, 852, '.settings-pane.scrollTop remains at system section offset');
+
+  // 4. Concurrency UI & WS sync:
+  //    - Verify steppers render with defaults (max_warm_workers=3, light_concurrency=4, heavy_concurrency=1).
+  //    - Verify boundary clamp at min fires 0 PATCHes.
+  //    - Verify clicking settings-step-concurrency dispatches PATCH with stepped value.
+  //    - Verify clicking settings-reset-concurrency dispatches 0.
+  //    - Verify WS settings_updated with max_warm_workers: 6 updates state.workersSummary.max_warm === 6 and #top-workers-label.
+  const defaultSettingsHTML = settingsHost.innerHTML;
+  assert(defaultSettingsHTML.includes('data-concurrency-row="max_warm_workers"'), 'max_warm_workers concurrency row rendered');
+  assert(defaultSettingsHTML.includes('data-concurrency-row="light_concurrency"'), 'light_concurrency concurrency row rendered');
+  assert(defaultSettingsHTML.includes('data-concurrency-row="heavy_concurrency"'), 'heavy_concurrency concurrency row rendered');
+  assert(
+    defaultSettingsHTML.includes('data-action="settings-step-concurrency" data-field="max_warm_workers" data-dir="1" data-min="1" data-max="16" data-eff="3"'),
+    'max_warm_workers stepper renders default effective value 3 (range 1..16)'
+  );
+  assert(
+    defaultSettingsHTML.includes('data-action="settings-step-concurrency" data-field="light_concurrency" data-dir="1" data-min="1" data-max="16" data-eff="4"'),
+    'light_concurrency stepper renders default effective value 4 (range 1..16)'
+  );
+  assert(
+    defaultSettingsHTML.includes('data-action="settings-step-concurrency" data-field="heavy_concurrency" data-dir="1" data-min="1" data-max="4" data-eff="1"'),
+    'heavy_concurrency stepper renders default effective value 1 (range 1..4)'
+  );
+  assert(
+    defaultSettingsHTML.includes('data-action="settings-step-concurrency" data-field="heavy_concurrency" data-dir="-1" data-min="1" data-max="4" data-eff="1" aria-label="Decrease Heavy exec concurrency" disabled'),
+    'heavy_concurrency decrement button disabled at min boundary (eff=1)'
+  );
+  assert(!defaultSettingsHTML.includes('data-action="settings-reset-concurrency"'), 'no concurrency reset buttons shown when all values are at defaults');
+
+  // Boundary negative check: decrementing at min=1 must dispatch 0 PATCH calls.
+  const patchesBeforeClamp = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  clickAction({ action: 'settings-step-concurrency', field: 'heavy_concurrency', dir: '-1', min: '1', max: '4', eff: '1' });
+  await flush(10);
+  assert.strictEqual(
+    calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length,
+    patchesBeforeClamp,
+    'clamped settings-step-concurrency at min boundary dispatches 0 PATCH requests'
+  );
+
+  // Step max_warm_workers from 3 -> 4.
+  clickAction({ action: 'settings-step-concurrency', field: 'max_warm_workers', dir: '1', min: '1', max: '16', eff: '3' });
+  await flush(16);
+  let allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(allPatches.length, patchesBeforeClamp + 1, 'max_warm_workers step dispatches 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { max_warm_workers: 4 }, 'max_warm_workers step PATCH sends { max_warm_workers: 4 }');
+  assert.strictEqual(AceLab.state.settings.max_warm_workers, 4, 'state.settings.max_warm_workers updated to 4');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 4, 'state.workersSummary.max_warm updated to 4 from PATCH response');
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/4', '#top-workers-label updated to 1/4');
+  assert(settingsHost.innerHTML.includes('data-action="settings-reset-concurrency" data-field="max_warm_workers"'), 'overridden max_warm_workers renders reset button');
+
+  // Step light_concurrency from 4 -> 5.
+  clickAction({ action: 'settings-step-concurrency', field: 'light_concurrency', dir: '1', min: '1', max: '16', eff: '4' });
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { light_concurrency: 5 }, 'light_concurrency step PATCH sends { light_concurrency: 5 }');
+  assert.strictEqual(AceLab.state.settings.light_concurrency, 5, 'state.settings.light_concurrency updated to 5');
+  assert(settingsHost.innerHTML.includes('data-action="settings-reset-concurrency" data-field="light_concurrency"'), 'overridden light_concurrency renders reset button');
+
+  // Step heavy_concurrency from 1 -> 2.
+  clickAction({ action: 'settings-step-concurrency', field: 'heavy_concurrency', dir: '1', min: '1', max: '4', eff: '1' });
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { heavy_concurrency: 2 }, 'heavy_concurrency step PATCH sends { heavy_concurrency: 2 }');
+  assert.strictEqual(AceLab.state.settings.heavy_concurrency, 2, 'state.settings.heavy_concurrency updated to 2');
+  assert(settingsHost.innerHTML.includes('data-action="settings-reset-concurrency" data-field="heavy_concurrency"'), 'overridden heavy_concurrency renders reset button');
+
+  // Reset max_warm_workers back to default (0).
+  const patchesBeforeReset = allPatches.length;
+  clickAction({ action: 'settings-reset-concurrency', field: 'max_warm_workers' });
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(allPatches.length, patchesBeforeReset + 1, 'settings-reset-concurrency dispatches 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { max_warm_workers: 0 }, 'settings-reset-concurrency PATCH sends { max_warm_workers: 0 }');
+  assert.strictEqual(AceLab.state.settings.max_warm_workers, 0, 'state.settings.max_warm_workers reset to 0');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 3, 'state.workersSummary.max_warm restored to default 3');
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/3', '#top-workers-label restored to 1/3');
+  assert(!settingsHost.innerHTML.includes('data-action="settings-reset-concurrency" data-field="max_warm_workers"'), 'reset max_warm_workers hides reset button');
+
+  // WS settings_updated with max_warm_workers: 6 updates state.workersSummary.max_warm === 6 and #top-workers-label without calling bootstrap.
+  clickView('chat');
+  await flush(10);
+  assert.strictEqual(wsInstances.length, 1, 'active WebSocket instance available');
+  const ws0 = wsInstances[0];
+  const bootFetchesBeforeSettingsWS = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+  const nextSettingsRev = AceLab.state.settingsRevision + 3;
+  fixtureSettings.max_warm_workers = 6;
+  settingsRevision = nextSettingsRev;
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'settings_updated',
+      payload: JSON.stringify({
+        revision: nextSettingsRev,
+        settings: cloneObj(fixtureSettings),
+        max_warm_workers: 6
+      })
+    })
+  });
+  await flush(12);
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'WS settings_updated sets state.workersSummary.max_warm === 6');
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/6', 'WS settings_updated updates #top-workers-label to 1/6');
+  assert.strictEqual(AceLab.state.settings.max_warm_workers, 6, 'WS settings_updated updates state.settings.max_warm_workers to 6');
+  assert.strictEqual(
+    calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length,
+    bootFetchesBeforeSettingsWS,
+    'WS settings_updated triggers 0 /api/v1/bootstrap calls'
+  );
+
+  // Stale lower-revision settings_updated must be ignored.
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'settings_updated',
+      payload: JSON.stringify({
+        revision: nextSettingsRev - 1,
+        settings: Object.assign(cloneObj(fixtureSettings), { max_warm_workers: 2 }),
+        max_warm_workers: 2
+      })
+    })
+  });
+  await flush(8);
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'stale WS settings_updated must not overwrite state.workersSummary.max_warm');
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/6', 'stale WS settings_updated must not overwrite #top-workers-label');
+
+  // 5. Sessions screen Manage Projects UI:
+  //    - Phone sidebar renders .proj-mgr-btn with data-action="open-projects-modal".
+  //    - openProjectFilterDropdown includes data-action="open-projects-modal".
+  //    - Opening 'projects' modal renders registered projects + Add Project form.
+  //    - Submitting Add Project validates empty fields (0 POSTs), then posts POST /api/v1/projects.
+  //    - 2-step delete-project arms on 1st click (0 DELETE calls) and fires DELETE /api/v1/projects/{id} on 2nd click.
+  //    - WS projects_updated updates state.projects and open modal live with 0 bootstrap calls.
+  AceLab.renderSidebar();
+  const phoneSidebarHTML = getEl('phone-sessions-host').innerHTML;
+  assert(
+    phoneSidebarHTML.includes('class="proj-mgr-btn"') && phoneSidebarHTML.includes('data-action="open-projects-modal"'),
+    'phone sidebar renders .proj-mgr-btn with data-action="open-projects-modal"'
+  );
+
+  AceLab.openProjectFilterDropdown(getEl('project-filter-btn'));
+  const filterPopoverHTML = getEl('popover-host').innerHTML;
+  assert(filterPopoverHTML.includes('data-action="open-projects-modal"'), 'openProjectFilterDropdown includes data-action="open-projects-modal"');
+  assert(filterPopoverHTML.includes('Manage projects'), 'openProjectFilterDropdown includes Manage projects label');
+
+  clickAction({ action: 'open-projects-modal' });
+  await flush(12);
+  assert.strictEqual(AceLab.state.modalKind, 'projects', 'open-projects-modal opens projects modal');
+  assert.strictEqual(getEl('modal-backdrop').classList.contains('open'), true, 'modal backdrop is open');
+  assert.strictEqual(modalBox.classList.contains('wide'), true, 'projects modal uses wide layout');
+  const projectsModalHTML = modalBox.innerHTML;
+  assert(
+    projectsModalHTML.includes('alpha') &&
+    projectsModalHTML.includes('(proj-a)') &&
+    projectsModalHTML.includes('/tmp/workspace/alpha') &&
+    projectsModalHTML.includes('beta') &&
+    projectsModalHTML.includes('(proj-b)') &&
+    projectsModalHTML.includes('/tmp/workspace/beta'),
+    'projects modal lists registered projects with ids and root paths'
+  );
+  assert(
+    projectsModalHTML.includes('data-action="delete-project" data-project-id="proj-a" data-armed="0"') &&
+    projectsModalHTML.includes('data-action="delete-project" data-project-id="proj-b" data-armed="0"'),
+    'projects modal renders unarmed delete-project buttons for registered projects'
+  );
+  for (const formMarker of [
+    'id="proj-add-name"',
+    'id="proj-add-path"',
+    'id="proj-add-id"',
+    'id="proj-add-mono"',
+    'id="proj-add-accent"',
+    'id="proj-add-category"',
+    'id="proj-add-submit"',
+    'data-action="submit-create-project"'
+  ]) {
+    assert(projectsModalHTML.includes(formMarker), 'projects modal Add Project form missing ' + formMarker);
+  }
+
+  // Negative validation check: empty name/path must fire 0 POST /api/v1/projects requests.
+  getEl('proj-add-name').value = '';
+  getEl('proj-add-path').value = '';
+  const projectPostsBefore = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/projects').length;
+  clickAction({ action: 'submit-create-project' });
+  await flush(8);
+  assert.strictEqual(
+    calls.filter(c => c.method === 'POST' && c.url === '/api/v1/projects').length,
+    projectPostsBefore,
+    'empty Add Project form submission fires 0 POST /api/v1/projects requests'
+  );
+  assert(getEl('proj-add-error').textContent.trim().length > 0, 'empty Add Project form sets validation error message');
+
+  // Submit valid Add Project form.
+  getEl('proj-add-name').value = 'Gamma Service';
+  getEl('proj-add-path').value = '/tmp/workspace/gamma';
+  getEl('proj-add-id').value = 'proj-gamma';
+  getEl('proj-add-mono').value = 'gam';
+  getEl('proj-add-accent').value = 'green';
+  getEl('proj-add-category').value = 'app';
+  checkedDefaultLinkValues = ['proj-a'];
+  clickAction({ action: 'submit-create-project' });
+  await flush(16);
+  const projectPostsAfter = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/projects');
+  assert.strictEqual(projectPostsAfter.length, projectPostsBefore + 1, 'valid Add Project form calls POST /api/v1/projects once');
+  assert.deepStrictEqual(JSON.parse(projectPostsAfter[projectPostsAfter.length - 1].body), {
+    display_name: 'Gamma Service',
+    root_path: '/tmp/workspace/gamma',
+    id: 'proj-gamma',
+    monogram: 'GAM',
+    accent_token: 'green',
+    category_glyph: 'app',
+    default_linked_project_ids: ['proj-a']
+  }, 'POST /api/v1/projects sends exact form payload');
+  assert.strictEqual(AceLab.state.projects.length, 3, 'state.projects includes newly added project');
+  assert(AceLab.state.projects.some(p => p.id === 'proj-gamma' && p.monogram === 'GAM'), 'proj-gamma present in state.projects');
+  assert.strictEqual(getEl('proj-add-name').value, '', 'proj-add-name cleared after submit');
+  assert.strictEqual(getEl('proj-add-path').value, '', 'proj-add-path cleared after submit');
+  assert(
+    modalBox.innerHTML.includes('Gamma Service') &&
+    modalBox.innerHTML.includes('/tmp/workspace/gamma') &&
+    modalBox.innerHTML.includes('links: proj-a'),
+    'projects modal re-rendered with newly created project and default links'
+  );
+
+  // 2-step delete-project: 1st click arms (0 DELETE requests), 2nd click dispatches DELETE /api/v1/projects/proj-gamma.
+  AceLab.state.projectFilter = 'GAM';
+  const deleteBtnTarget = makeEl('del-proj-gamma', 'button');
+  deleteBtnTarget.dataset = { action: 'delete-project', projectId: 'proj-gamma', armed: '0' };
+  const deletesBefore = calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/projects/')).length;
+
+  clickActionEl(deleteBtnTarget);
+  await flush(8);
+  assert.strictEqual(deleteBtnTarget.dataset.armed, '1', '1st delete-project click arms target (dataset.armed === "1")');
+  assert(deleteBtnTarget.innerHTML.includes('Confirm delete'), '1st delete-project click updates button label to Confirm delete');
+  assert.strictEqual(
+    calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/projects/')).length,
+    deletesBefore,
+    '1st delete-project click fires 0 DELETE /api/v1/projects requests'
+  );
+  assert.strictEqual(AceLab.state.projects.length, 3, '1st delete-project click leaves state.projects unchanged');
+
+  clickActionEl(deleteBtnTarget);
+  await flush(16);
+  const deletesAfter = calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/projects/'));
+  assert.strictEqual(deletesAfter.length, deletesBefore + 1, '2nd delete-project click fires exactly 1 DELETE request');
+  assert.strictEqual(deletesAfter[deletesAfter.length - 1].url, '/api/v1/projects/proj-gamma', '2nd delete-project click targets /api/v1/projects/proj-gamma');
+  assert.strictEqual(AceLab.state.projects.length, 2, 'deleted project removed from state.projects');
+  assert(!AceLab.state.projects.some(p => p.id === 'proj-gamma'), 'proj-gamma no longer in state.projects');
+  assert.strictEqual(AceLab.state.projectFilter, 'ALL', 'deleting active filtered project resets projectFilter to ALL');
+  assert(!modalBox.innerHTML.includes('(proj-gamma)'), 'projects modal re-rendered without deleted project');
+
+  // WS projects_updated updates state.projects and open projects modal live without calling bootstrap.
+  const bootFetchesBeforeProjectsWS = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
+  const liveProjectsPayload = [
+    {
+      id: 'proj-a', monogram: 'ALP', display_name: 'alpha', root_path: '/tmp/workspace/alpha',
+      accent_token: 'aqua', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0,
+      default_linked_project_ids: []
+    },
+    {
+      id: 'proj-delta', monogram: 'DLT', display_name: 'Delta Repo', root_path: '/tmp/workspace/delta',
+      accent_token: 'purple', category_glyph: 'app', pinned_rank: 2, session_count: 0, needs_attention_count: 0,
+      default_linked_project_ids: ['proj-a']
+    }
+  ];
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'projects_updated',
+      payload: JSON.stringify({ projects: liveProjectsPayload })
+    })
+  });
+  await flush(14);
+  assert.deepStrictEqual(AceLab.state.projects.map(p => p.id), ['proj-a', 'proj-delta'], 'WS projects_updated updates state.projects live');
+  assert.strictEqual(AceLab.state.projects[1].display_name, 'Delta Repo', 'WS projects_updated reflects new project display_name');
+  assert.strictEqual(AceLab.state.projects[1].monogram, 'DLT', 'WS projects_updated reflects new project monogram');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.projects_count, 2, 'WS projects_updated syncs system_info.projects_count');
+  assert(
+    modalBox.innerHTML.includes('Delta Repo') &&
+    modalBox.innerHTML.includes('/tmp/workspace/delta') &&
+    !modalBox.innerHTML.includes('(proj-b)'),
+    'WS projects_updated refreshes open projects modal DOM live'
+  );
+  assert.strictEqual(
+    calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length,
+    bootFetchesBeforeProjectsWS,
+    'WS projects_updated triggers 0 /api/v1/bootstrap calls'
+  );
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "settings_scroll_concurrency_projects_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write settings_scroll_concurrency_projects_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA settings scroll, concurrency, and project manager test failed: %v\n%s", cerr, string(out))
+	}
+}
