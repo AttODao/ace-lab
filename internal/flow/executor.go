@@ -43,18 +43,50 @@ type NodeExecutor interface {
 	Stop(ctx context.Context, runID string, nv NodeView) error
 }
 
+type nodeDone struct {
+	id     string
+	status string
+	err    error
+}
+
+type pendingAddBatch struct {
+	nodes []NodeSpec
+	edges []EdgeSpec
+	waves map[string]int
+}
+
+type nodeStateTransition struct {
+	nodeID string
+	status string
+}
+
 type activeRun struct {
-	cancel      context.CancelFunc
-	canceled    atomic.Bool
-	done        chan struct{}
-	mu          sync.Mutex
-	nodes       map[string]NodeSpec
-	nodeCancels map[string]context.CancelFunc
-	nodeDone    map[string]chan struct{}
-	stopped     map[string]bool
-	skipped     map[string]bool
-	nodeWT      map[string]string
-	edges       []EdgeSpec
+	cancel           context.CancelFunc
+	canceled         atomic.Bool
+	done             chan struct{}
+	wakeCh           chan struct{}
+	mu               sync.Mutex
+	nodes            map[string]NodeSpec
+	nodeCancels      map[string]context.CancelFunc
+	nodeDone         map[string]chan struct{}
+	stopped          map[string]bool
+	skipped          map[string]bool
+	nodeWT           map[string]string
+	edges            []EdgeSpec
+	doneQueue        []nodeDone
+	pendingAdds      []pendingAddBatch
+	stateTransitions []nodeStateTransition
+	finalizing       bool
+}
+
+func (ar *activeRun) signalWake() {
+	if ar == nil || ar.wakeCh == nil {
+		return
+	}
+	select {
+	case ar.wakeCh <- struct{}{}:
+	default:
+	}
 }
 
 // ExecuteRun schedules all DAG nodes respecting dependency edges, running independent nodes
@@ -71,23 +103,43 @@ func (e *FlowEngine) ResumeRun(ctx context.Context, runID string) error {
 }
 
 func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queuedOnly bool) (RunView, error) {
-	rv, err := e.GetRun(ctx, runID)
-	if err != nil {
-		return RunView{}, err
-	}
-
 	runCtx, runCancel := context.WithCancel(ctx)
 	ar := &activeRun{
 		cancel:      runCancel,
 		done:        make(chan struct{}),
-		nodes:       make(map[string]NodeSpec, len(rv.Nodes)),
+		wakeCh:      make(chan struct{}, 1),
+		nodes:       make(map[string]NodeSpec),
 		nodeCancels: make(map[string]context.CancelFunc),
 		nodeDone:    make(map[string]chan struct{}),
 		stopped:     make(map[string]bool),
 		skipped:     make(map[string]bool),
 		nodeWT:      make(map[string]string),
-		edges:       append([]EdgeSpec(nil), rv.Edges...),
 	}
+
+	e.mu.Lock()
+	if _, running := e.activeRuns[runID]; running {
+		e.mu.Unlock()
+		runCancel()
+		return RunView{}, fmt.Errorf("%w: %s", ErrFlowRunAlreadyRunning, runID)
+	}
+	e.activeRuns[runID] = ar
+	e.mu.Unlock()
+	defer func() {
+		runCancel()
+		ar.mu.Lock()
+		ar.finalizing = true
+		ar.mu.Unlock()
+		e.mu.Lock()
+		delete(e.activeRuns, runID)
+		e.mu.Unlock()
+		close(ar.done)
+	}()
+
+	rv, err := e.GetRun(ctx, runID)
+	if err != nil {
+		return RunView{}, err
+	}
+
 	for _, nv := range rv.Nodes {
 		e.mu.Lock()
 		spec, ok := e.nodeMeta[nodeMetaKey(runID, nv.ID)]
@@ -95,6 +147,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 		if !ok {
 			spec = nodeSpecFromView(nv)
 		} else {
+			spec = cloneNodeSpec(spec)
 			if spec.Backend == "" && nv.Backend != "" {
 				spec.Backend = nv.Backend
 			}
@@ -108,27 +161,16 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 				spec.Env = maps.Clone(nv.Env)
 			}
 		}
+		ar.mu.Lock()
 		ar.nodes[nv.ID] = spec
 		if nv.WorktreePath != "" {
 			ar.nodeWT[nv.ID] = nv.WorktreePath
 		}
+		ar.mu.Unlock()
 	}
-
-	e.mu.Lock()
-	if _, running := e.activeRuns[runID]; running {
-		e.mu.Unlock()
-		runCancel()
-		return RunView{}, fmt.Errorf("%w: %s", ErrFlowRunAlreadyRunning, runID)
-	}
-	e.activeRuns[runID] = ar
-	e.mu.Unlock()
-	defer func() {
-		runCancel()
-		e.mu.Lock()
-		delete(e.activeRuns, runID)
-		e.mu.Unlock()
-		close(ar.done)
-	}()
+	ar.mu.Lock()
+	ar.edges = append([]EdgeSpec(nil), rv.Edges...)
+	ar.mu.Unlock()
 
 	dependents := make(map[string][]string, len(rv.Nodes))
 	dependencies := make(map[string][]string, len(rv.Nodes))
@@ -136,6 +178,10 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	waveOf := make(map[string]int, len(rv.Nodes))
 	statusOf := make(map[string]string, len(rv.Nodes))
 	supersededFailed := make(map[string]bool)
+	existingEdges := make(map[EdgeSpec]bool, len(rv.Edges))
+	decrementedEdge := make(map[EdgeSpec]bool, len(rv.Edges))
+	autoSkippedFailedTrack := make(map[string]bool)
+
 	for _, nv := range rv.Nodes {
 		remainingDeps[nv.ID] = 0
 		waveOf[nv.ID] = nv.WaveIndex
@@ -145,17 +191,36 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 		}
 	}
 	for _, edge := range rv.Edges {
+		if existingEdges[edge] {
+			continue
+		}
+		existingEdges[edge] = true
 		dependents[edge.From] = append(dependents[edge.From], edge.To)
 		dependencies[edge.To] = append(dependencies[edge.To], edge.From)
 		remainingDeps[edge.To]++
 	}
 
+	satisfyEdge := func(from, to string) bool {
+		if _, ok := remainingDeps[to]; !ok {
+			return false
+		}
+		edge := EdgeSpec{From: from, To: to}
+		if decrementedEdge[edge] {
+			return false
+		}
+		decrementedEdge[edge] = true
+		remainingDeps[to]--
+		return remainingDeps[to] == 0
+	}
+
 	reachesSelect := make(map[string]bool, len(rv.Nodes))
-	{
+	recomputeReachesSelect := func() {
+		clear(reachesSelect)
 		var rqueue []string
-		for _, nv := range rv.Nodes {
-			if ar.nodes[nv.ID].Kind == NodeKindSelect {
-				for _, dep := range dependencies[nv.ID] {
+		ar.mu.Lock()
+		for id, spec := range ar.nodes {
+			if spec.Kind == NodeKindSelect {
+				for _, dep := range dependencies[id] {
 					if !reachesSelect[dep] {
 						reachesSelect[dep] = true
 						rqueue = append(rqueue, dep)
@@ -163,6 +228,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 				}
 			}
 		}
+		ar.mu.Unlock()
 		for len(rqueue) > 0 {
 			cur := rqueue[0]
 			rqueue = rqueue[1:]
@@ -174,6 +240,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 			}
 		}
 	}
+	recomputeReachesSelect()
 
 	preSatisfied := make(map[string]bool)
 	for _, nv := range rv.Nodes {
@@ -186,20 +253,60 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	for changed {
 		changed = false
 		for _, nv := range rv.Nodes {
-			if rem, ok := remainingDeps[nv.ID]; ok && preSatisfied[nv.ID] && rem == 0 {
+			st := statusOf[nv.ID]
+			if rem, ok := remainingDeps[nv.ID]; ok && preSatisfied[nv.ID] && !autoSkippedFailedTrack[nv.ID] && rem == 0 {
 				delete(remainingDeps, nv.ID)
 				for _, nxt := range dependents[nv.ID] {
-					remainingDeps[nxt]--
+					if _, stillPending := remainingDeps[nxt]; !stillPending {
+						continue
+					}
+					edge := EdgeSpec{From: nv.ID, To: nxt}
+					if !decrementedEdge[edge] {
+						decrementedEdge[edge] = true
+						remainingDeps[nxt]--
+					}
 				}
 				changed = true
-			} else if queuedOnly && !prePropagatedFailed[nv.ID] && (nv.Status == "failed" || nv.Status == "infra_error") {
-				if rem, ok := remainingDeps[nv.ID]; ok && rem == 0 {
+			} else if queuedOnly && !prePropagatedFailed[nv.ID] && (st == "failed" || st == "infra_error" || autoSkippedFailedTrack[nv.ID]) {
+				rem, inRem := remainingDeps[nv.ID]
+				if !inRem || rem == 0 {
 					prePropagatedFailed[nv.ID] = true
+					delete(remainingDeps, nv.ID)
 					for _, nxt := range dependents[nv.ID] {
-						if ar.nodes[nxt].Kind == NodeKindSelect || (reachesSelect[nxt] && preSatisfied[nxt]) {
-							remainingDeps[nxt]--
-							changed = true
+						if _, stillPending := remainingDeps[nxt]; !stillPending {
+							continue
 						}
+						ar.mu.Lock()
+						nxtKind := ar.nodes[nxt].Kind
+						ar.mu.Unlock()
+						if nxtKind == NodeKindSelect {
+							edge := EdgeSpec{From: nv.ID, To: nxt}
+							if !decrementedEdge[edge] {
+								decrementedEdge[edge] = true
+								remainingDeps[nxt]--
+								changed = true
+							}
+							continue
+						}
+						if !reachesSelect[nxt] {
+							continue
+						}
+						nxtStatus := statusOf[nxt]
+						if nxtStatus == "done" || nxtStatus == "failed" || nxtStatus == "infra_error" {
+							continue
+						}
+						if nxtStatus != "skipped" {
+							if serr := e.markNodeSkippedWithSummaryDB(context.Background(), runID, nxt, "upstream probe failed"); serr != nil {
+								return RunView{}, serr
+							}
+							statusOf[nxt] = "skipped"
+						}
+						ar.mu.Lock()
+						ar.skipped[nxt] = true
+						ar.mu.Unlock()
+						autoSkippedFailedTrack[nxt] = true
+						delete(remainingDeps, nxt)
+						changed = true
 					}
 				}
 			}
@@ -210,31 +317,40 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 		hasReadyQueued := false
 		allSatisfied := true
 		for _, nv := range rv.Nodes {
-			if !preSatisfied[nv.ID] && !supersededFailed[nv.ID] {
+			st := statusOf[nv.ID]
+			if st != "done" && st != "skipped" && !supersededFailed[nv.ID] {
 				allSatisfied = false
 			}
-			if nv.Status == "queued" {
+			if st == "queued" {
 				if rem, ok := remainingDeps[nv.ID]; ok && rem == 0 {
 					hasReadyQueued = true
 				}
 			}
 		}
 		if !hasReadyQueued {
-			if allSatisfied && rv.Status != "completed" {
-				nowUnix := e.clock.Now().Unix()
-				if _, uerr := e.store.Writer().ExecContext(context.Background(),
-					`UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = ?;`,
-					nowUnix, runID,
-				); uerr != nil {
-					return RunView{}, fmt.Errorf("flow: finalize completed flow_run: %w", uerr)
-				}
-				if derr := e.autoDismissRunNodes(context.Background(), runID, nowUnix); derr != nil {
-					return RunView{}, derr
-				}
-				e.persistFlowMilestoneEvent(context.Background(), runID, fmt.Sprintf("flow %s completed", runID))
-				return e.GetRun(context.Background(), runID)
+			ar.mu.Lock()
+			hasPending := len(ar.pendingAdds) > 0 || len(ar.stateTransitions) > 0
+			if !hasPending {
+				ar.finalizing = true
 			}
-			return rv, nil
+			ar.mu.Unlock()
+			if !hasPending {
+				if allSatisfied && rv.Status != "completed" {
+					nowUnix := e.clock.Now().Unix()
+					if _, uerr := e.store.Writer().ExecContext(context.Background(),
+						`UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = ?;`,
+						nowUnix, runID,
+					); uerr != nil {
+						return RunView{}, fmt.Errorf("flow: finalize completed flow_run: %w", uerr)
+					}
+					if derr := e.autoDismissRunNodes(context.Background(), runID, nowUnix); derr != nil {
+						return RunView{}, derr
+					}
+					e.persistFlowMilestoneEvent(context.Background(), runID, fmt.Sprintf("flow %s completed", runID))
+					return e.GetRun(context.Background(), runID)
+				}
+				return rv, nil
+			}
 		}
 	}
 
@@ -245,12 +361,6 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	}
 	e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s running", runID))
 
-	type nodeDone struct {
-		id     string
-		status string
-		err    error
-	}
-	doneCh := make(chan nodeDone, len(rv.Nodes))
 	var schedMu sync.Mutex
 	inFlight := 0
 	var schedErr error
@@ -275,6 +385,9 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 			ar.mu.Unlock()
 
 			st := statusOf[nodeID]
+			if st == "running" {
+				continue
+			}
 			if preSatisfied[nodeID] || st == "done" || st == "skipped" || isSkipped {
 				if isSkipped && st != "done" && st != "skipped" {
 					if serr := e.ensureNodeSkippedDB(context.Background(), runID, nodeID); serr != nil {
@@ -285,11 +398,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 				}
 				delete(remainingDeps, nodeID)
 				for _, nxt := range dependents[nodeID] {
-					if _, ok := remainingDeps[nxt]; !ok {
-						continue
-					}
-					remainingDeps[nxt]--
-					if remainingDeps[nxt] == 0 && runCtx.Err() == nil && !ar.canceled.Load() {
+					if satisfyEdge(nodeID, nxt) && runCtx.Err() == nil && !ar.canceled.Load() {
 						queue = append(queue, nxt)
 					}
 				}
@@ -327,6 +436,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 			ar.nodeDone[nodeID] = ndone
 			ar.mu.Unlock()
 
+			statusOf[nodeID] = "running"
 			inFlight++
 			go func(id string, s NodeSpec, nctx context.Context, ncancel context.CancelFunc, nd chan struct{}) {
 				defer func() {
@@ -338,74 +448,91 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 					close(nd)
 				}()
 				resStatus, nerr := e.executeNode(nctx, ar, runID, s)
-				doneCh <- nodeDone{id: id, status: resStatus, err: nerr}
+				ar.mu.Lock()
+				ar.doneQueue = append(ar.doneQueue, nodeDone{id: id, status: resStatus, err: nerr})
+				ar.mu.Unlock()
+				ar.signalWake()
 			}(nodeID, spec, nodeCtx, nodeCancel, ndone)
 		}
 	}
 
-	var initialReady []string
-	schedMu.Lock()
-	for _, nv := range rv.Nodes {
-		if preSatisfied[nv.ID] {
-			continue
-		}
-		if rem, ok := remainingDeps[nv.ID]; ok && rem == 0 {
-			initialReady = append(initialReady, nv.ID)
-		}
-	}
-	if len(initialReady) > 0 {
-		launchOrPropagate(initialReady...)
-	}
-	schedMu.Unlock()
-
-	for inFlight > 0 {
-		res := <-doneCh
-		schedMu.Lock()
-		inFlight--
-		ar.mu.Lock()
-		isSkipped := ar.skipped[res.id]
-		nodeKind := ar.nodes[res.id].Kind
-		ar.mu.Unlock()
-		if res.status != "done" && isSkipped {
-			if serr := e.ensureNodeSkippedDB(context.Background(), runID, res.id); serr != nil {
-				schedErr = errors.Join(schedErr, serr)
-				schedMu.Unlock()
+	drainPendingAdds := func(batch pendingAddBatch) {
+		var addedNodes []string
+		hasNewSelect := false
+		for _, spec := range batch.nodes {
+			if _, exists := statusOf[spec.ID]; exists {
 				continue
 			}
-			res.status = "skipped"
-		}
-		statusOf[res.id] = res.status
-		if res.status == "done" || res.status == "skipped" {
-			if res.status == "done" && nodeKind == NodeKindSelect {
-				if serr := e.supersedeFailedUpstreams(context.Background(), runID, res.id, dependencies, statusOf, supersededFailed); serr != nil {
-					schedErr = errors.Join(schedErr, serr)
-				}
+			statusOf[spec.ID] = "queued"
+			remainingDeps[spec.ID] = 0
+			w := batch.waves[spec.ID]
+			if w < 1 {
+				w = 1
 			}
-			delete(remainingDeps, res.id)
-			var ready []string
-			for _, nxt := range dependents[res.id] {
-				if _, ok := remainingDeps[nxt]; !ok {
+			waveOf[spec.ID] = w
+			addedNodes = append(addedNodes, spec.ID)
+			if spec.Kind == NodeKindSelect {
+				hasNewSelect = true
+			}
+		}
+		var newEdges []EdgeSpec
+		for _, edge := range batch.edges {
+			if existingEdges[edge] {
+				continue
+			}
+			existingEdges[edge] = true
+			dependents[edge.From] = append(dependents[edge.From], edge.To)
+			dependencies[edge.To] = append(dependencies[edge.To], edge.From)
+			if _, stillPending := remainingDeps[edge.To]; stillPending {
+				remainingDeps[edge.To]++
+			}
+			newEdges = append(newEdges, edge)
+		}
+		if len(newEdges) > 0 {
+			ar.mu.Lock()
+			ar.edges = append(ar.edges, newEdges...)
+			ar.mu.Unlock()
+		}
+		if hasNewSelect {
+			recomputeReachesSelect()
+		}
+		if runCtx.Err() != nil || ar.canceled.Load() {
+			return
+		}
+
+		// Iterative fixed-point pre-propagation so already-done/skipped upstreams decrement
+		// remainingDeps and already-failed/infra_error upstreams propagate into reachesSelect/select.
+		propChanged := true
+		for propChanged {
+			propChanged = false
+			for _, id := range slices.Sorted(maps.Keys(statusOf)) {
+				st := statusOf[id]
+				rem, inRem := remainingDeps[id]
+				if inRem && rem != 0 {
 					continue
 				}
-				remainingDeps[nxt]--
-				if remainingDeps[nxt] == 0 && runCtx.Err() == nil && !ar.canceled.Load() {
-					ready = append(ready, nxt)
-				}
-			}
-			if len(ready) > 0 {
-				launchOrPropagate(ready...)
-			}
-		} else {
-			failedOrder = append(failedOrder, res.id)
-			failedNodeErrs[res.id] = res.err
-			if res.status == "failed" || res.status == "infra_error" {
-				delete(remainingDeps, res.id)
-				var ready []string
-				failQueue := []string{res.id}
-				for len(failQueue) > 0 {
-					cur := failQueue[0]
-					failQueue = failQueue[1:]
-					for _, nxt := range dependents[cur] {
+				if (st == "done" || st == "skipped") && !autoSkippedFailedTrack[id] {
+					if inRem {
+						delete(remainingDeps, id)
+						propChanged = true
+					}
+					for _, nxt := range dependents[id] {
+						if _, stillPending := remainingDeps[nxt]; !stillPending {
+							continue
+						}
+						edge := EdgeSpec{From: id, To: nxt}
+						if !decrementedEdge[edge] {
+							decrementedEdge[edge] = true
+							remainingDeps[nxt]--
+							propChanged = true
+						}
+					}
+				} else if st == "failed" || st == "infra_error" || autoSkippedFailedTrack[id] {
+					if inRem {
+						delete(remainingDeps, id)
+						propChanged = true
+					}
+					for _, nxt := range dependents[id] {
 						if _, stillPending := remainingDeps[nxt]; !stillPending {
 							continue
 						}
@@ -413,9 +540,11 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 						nxtKind := ar.nodes[nxt].Kind
 						ar.mu.Unlock()
 						if nxtKind == NodeKindSelect {
-							remainingDeps[nxt]--
-							if remainingDeps[nxt] == 0 && runCtx.Err() == nil && !ar.canceled.Load() {
-								ready = append(ready, nxt)
+							edge := EdgeSpec{From: id, To: nxt}
+							if !decrementedEdge[edge] {
+								decrementedEdge[edge] = true
+								remainingDeps[nxt]--
+								propChanged = true
 							}
 							continue
 						}
@@ -436,15 +565,174 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 						ar.mu.Lock()
 						ar.skipped[nxt] = true
 						ar.mu.Unlock()
+						autoSkippedFailedTrack[nxt] = true
 						delete(remainingDeps, nxt)
-						failQueue = append(failQueue, nxt)
+						propChanged = true
+					}
+				}
+			}
+		}
+
+		var ready []string
+		for _, id := range addedNodes {
+			if rem, ok := remainingDeps[id]; ok && rem == 0 {
+				ready = append(ready, id)
+			}
+		}
+		if len(ready) > 0 {
+			launchOrPropagate(ready...)
+		}
+	}
+
+	var initialReady []string
+	schedMu.Lock()
+	for _, nv := range rv.Nodes {
+		if preSatisfied[nv.ID] {
+			continue
+		}
+		if rem, ok := remainingDeps[nv.ID]; ok && rem == 0 {
+			initialReady = append(initialReady, nv.ID)
+		}
+	}
+	if len(initialReady) > 0 {
+		launchOrPropagate(initialReady...)
+	}
+	schedMu.Unlock()
+
+	for {
+		schedMu.Lock()
+		ar.mu.Lock()
+		doneBatch := ar.doneQueue
+		ar.doneQueue = nil
+		addBatches := ar.pendingAdds
+		ar.pendingAdds = nil
+		transBatch := ar.stateTransitions
+		ar.stateTransitions = nil
+		if len(doneBatch) == 0 && len(addBatches) == 0 && len(transBatch) == 0 {
+			if inFlight == 0 {
+				ar.finalizing = true
+				ar.mu.Unlock()
+				schedMu.Unlock()
+				break
+			}
+			ar.mu.Unlock()
+			schedMu.Unlock()
+			<-ar.wakeCh
+			continue
+		}
+		ar.mu.Unlock()
+
+		for _, res := range doneBatch {
+			inFlight--
+			ar.mu.Lock()
+			isSkipped := ar.skipped[res.id]
+			nodeKind := ar.nodes[res.id].Kind
+			ar.mu.Unlock()
+			if res.status != "done" && isSkipped {
+				if serr := e.ensureNodeSkippedDB(context.Background(), runID, res.id); serr != nil {
+					schedErr = errors.Join(schedErr, serr)
+					continue
+				}
+				res.status = "skipped"
+			}
+			statusOf[res.id] = res.status
+			if res.status == "done" || res.status == "skipped" {
+				if res.status == "done" && nodeKind == NodeKindSelect {
+					if serr := e.supersedeFailedUpstreams(context.Background(), runID, res.id, dependencies, statusOf, supersededFailed); serr != nil {
+						schedErr = errors.Join(schedErr, serr)
+					}
+				}
+				delete(remainingDeps, res.id)
+				var ready []string
+				for _, nxt := range dependents[res.id] {
+					if satisfyEdge(res.id, nxt) && runCtx.Err() == nil && !ar.canceled.Load() {
+						ready = append(ready, nxt)
 					}
 				}
 				if len(ready) > 0 {
 					launchOrPropagate(ready...)
 				}
+			} else {
+				failedOrder = append(failedOrder, res.id)
+				failedNodeErrs[res.id] = res.err
+				if res.status == "failed" || res.status == "infra_error" {
+					delete(remainingDeps, res.id)
+					var ready []string
+					failQueue := []string{res.id}
+					for len(failQueue) > 0 {
+						cur := failQueue[0]
+						failQueue = failQueue[1:]
+						for _, nxt := range dependents[cur] {
+							if _, stillPending := remainingDeps[nxt]; !stillPending {
+								continue
+							}
+							ar.mu.Lock()
+							nxtKind := ar.nodes[nxt].Kind
+							ar.mu.Unlock()
+							if nxtKind == NodeKindSelect {
+								if satisfyEdge(cur, nxt) && runCtx.Err() == nil && !ar.canceled.Load() {
+									ready = append(ready, nxt)
+								}
+								continue
+							}
+							if !reachesSelect[nxt] {
+								continue
+							}
+							nxtStatus := statusOf[nxt]
+							if nxtStatus == "done" || nxtStatus == "failed" || nxtStatus == "infra_error" {
+								continue
+							}
+							if nxtStatus != "skipped" {
+								if serr := e.markNodeSkippedWithSummaryDB(context.Background(), runID, nxt, "upstream probe failed"); serr != nil {
+									schedErr = errors.Join(schedErr, serr)
+									continue
+								}
+								statusOf[nxt] = "skipped"
+							}
+							ar.mu.Lock()
+							ar.skipped[nxt] = true
+							ar.mu.Unlock()
+							autoSkippedFailedTrack[nxt] = true
+							delete(remainingDeps, nxt)
+							failQueue = append(failQueue, nxt)
+						}
+					}
+					if len(ready) > 0 {
+						launchOrPropagate(ready...)
+					}
+				}
 			}
 		}
+
+		for _, batch := range addBatches {
+			drainPendingAdds(batch)
+		}
+
+		for _, tr := range transBatch {
+			if tr.status != "skipped" {
+				continue
+			}
+			curStatus, exists := statusOf[tr.nodeID]
+			if !exists || curStatus == "done" {
+				continue
+			}
+			statusOf[tr.nodeID] = "skipped"
+			supersededFailed[tr.nodeID] = true
+			if rem, ok := remainingDeps[tr.nodeID]; ok && rem > 0 {
+				continue
+			}
+			delete(remainingDeps, tr.nodeID)
+			var ready []string
+			for _, nxt := range dependents[tr.nodeID] {
+				if satisfyEdge(tr.nodeID, nxt) && runCtx.Err() == nil && !ar.canceled.Load() {
+					ready = append(ready, nxt)
+				}
+			}
+			if len(ready) > 0 {
+				launchOrPropagate(ready...)
+			}
+		}
+
 		schedMu.Unlock()
 	}
 

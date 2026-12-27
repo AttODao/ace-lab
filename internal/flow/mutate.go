@@ -2,11 +2,13 @@ package flow
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"slices"
+	"sort"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/notify"
@@ -309,12 +311,14 @@ func (e *FlowEngine) RetryNode(ctx context.Context, runID, nodeID string) (NodeV
 	ar := &activeRun{
 		cancel:      retryCancel,
 		done:        make(chan struct{}),
+		wakeCh:      make(chan struct{}, 1),
 		nodes:       make(map[string]NodeSpec),
 		nodeCancels: map[string]context.CancelFunc{nodeID: nodeCancel},
 		nodeDone:    map[string]chan struct{}{nodeID: ndone},
 		stopped:     make(map[string]bool),
 		skipped:     make(map[string]bool),
 		nodeWT:      make(map[string]string),
+		finalizing:  true,
 	}
 
 	e.mu.Lock()
@@ -570,6 +574,629 @@ func (e *FlowEngine) SkipNode(ctx context.Context, runID, nodeID string) error {
 	if rerr := e.resolveNodeOutbox(ctx, nodeID, nowUnix); rerr != nil {
 		return rerr
 	}
+	e.mu.Lock()
+	activeAR := e.activeRuns[runID]
+	if activeAR != nil {
+		activeAR.mu.Lock()
+		if !activeAR.finalizing {
+			activeAR.skipped[nodeID] = true
+			activeAR.stopped[nodeID] = true
+			activeAR.stateTransitions = append(activeAR.stateTransitions, nodeStateTransition{
+				nodeID: nodeID,
+				status: "skipped",
+			})
+			activeAR.mu.Unlock()
+			e.mu.Unlock()
+			activeAR.signalWake()
+		} else {
+			activeAR.mu.Unlock()
+			e.mu.Unlock()
+		}
+	} else {
+		e.mu.Unlock()
+	}
 	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s node %s skipped", runID, nodeID))
+	return nil
+}
+
+func cloneNodeSpec(n NodeSpec) NodeSpec {
+	c := n
+	c.Argv = slices.Clone(n.Argv)
+	c.Env = maps.Clone(n.Env)
+	c.DependsOn = slices.Clone(n.DependsOn)
+	return c
+}
+
+func cloneNodeSpecs(in []NodeSpec) []NodeSpec {
+	out := make([]NodeSpec, len(in))
+	for i, n := range in {
+		out[i] = cloneNodeSpec(n)
+	}
+	return out
+}
+
+type existingNodeInfo struct {
+	id              string
+	waveIndex       int
+	kind            string
+	status          string
+	resolutionState string
+}
+
+// shouldReopenFailedRun reports whether at least one newly added node in newNodeSet
+// can make progress in a previously failed run (has no blocked/failed/canceled upstream
+// ancestor in existingNodes; for NodeKindSelect, at least one branch is unblocked and
+// remaining branches are either unblocked or failure-skippable).
+func shouldReopenFailedRun(
+	existingNodes map[string]existingNodeInfo,
+	newNodeSet map[string]NodeSpec,
+	parents map[string][]string,
+) bool {
+	blockedMemo := make(map[string]bool)
+	failSkippableMemo := make(map[string]bool)
+
+	var isBlocked func(id string) bool
+	var isFailSkippable func(id string) bool
+
+	isFailSkippable = func(id string) bool {
+		if v, ok := failSkippableMemo[id]; ok {
+			return v
+		}
+		if info, isExist := existingNodes[id]; isExist {
+			res := info.status == "failed" || info.status == "infra_error" ||
+				(info.status == "skipped" && isBlocked(id))
+			failSkippableMemo[id] = res
+			return res
+		}
+		if spec, isNew := newNodeSet[id]; isNew {
+			if spec.Kind == NodeKindSelect {
+				failSkippableMemo[id] = false
+				return false
+			}
+			hasFail := false
+			for _, p := range parents[id] {
+				if isFailSkippable(p) {
+					hasFail = true
+				} else if isBlocked(p) {
+					failSkippableMemo[id] = false
+					return false
+				}
+			}
+			failSkippableMemo[id] = hasFail
+			return hasFail
+		}
+		failSkippableMemo[id] = false
+		return false
+	}
+
+	isBlocked = func(id string) bool {
+		if v, ok := blockedMemo[id]; ok {
+			return v
+		}
+		if info, isExist := existingNodes[id]; isExist {
+			switch info.status {
+			case "done":
+				blockedMemo[id] = false
+				return false
+			case "skipped":
+				for _, p := range parents[id] {
+					if isBlocked(p) {
+						blockedMemo[id] = true
+						return true
+					}
+				}
+				blockedMemo[id] = false
+				return false
+			default:
+				blockedMemo[id] = true
+				return true
+			}
+		}
+		if spec, isNew := newNodeSet[id]; isNew {
+			if spec.Kind == NodeKindSelect {
+				hasUnblockedBranch := false
+				for _, p := range parents[id] {
+					if !isBlocked(p) {
+						hasUnblockedBranch = true
+						continue
+					}
+					if !isFailSkippable(p) {
+						blockedMemo[id] = true
+						return true
+					}
+				}
+				res := !hasUnblockedBranch
+				blockedMemo[id] = res
+				return res
+			}
+			for _, p := range parents[id] {
+				if isBlocked(p) {
+					blockedMemo[id] = true
+					return true
+				}
+			}
+			blockedMemo[id] = false
+			return false
+		}
+		blockedMemo[id] = true
+		return true
+	}
+
+	for id := range newNodeSet {
+		if !isBlocked(id) {
+			return true
+		}
+	}
+	return false
+}
+
+// AddNodes dynamically appends new DAG nodes and dependency edges to an existing non-cancelled
+// flow run atomically in SQLite, and injects them live into an active ExecuteRun/ResumeRun when
+// possible (returning injectedLive=true). If the run is finalized or inactive, completed runs
+// (and failed runs with at least one unblocked new node) transition back to 'queued'.
+func (e *FlowEngine) AddNodes(ctx context.Context, runID string, nodes []NodeSpec, extraEdges []EdgeSpec) (out RunView, injectedLive bool, retErr error) {
+	if verr := validateSafeToken("run id", runID); verr != nil {
+		return RunView{}, false, verr
+	}
+	if len(nodes) == 0 {
+		return RunView{}, false, fmt.Errorf("%w: AddNodes requires at least one node", ErrInvalidNodeSpec)
+	}
+	allowedKinds := e.registeredKinds()
+	normNodes := make([]NodeSpec, len(nodes))
+	newNodeSet := make(map[string]NodeSpec, len(nodes))
+	for i, n := range nodes {
+		if verr := validateSafeToken("node id", n.ID); verr != nil {
+			return RunView{}, false, verr
+		}
+		if n.ProjectID != "" {
+			if verr := validateSafeToken("project id", n.ProjectID); verr != nil {
+				return RunView{}, false, verr
+			}
+		}
+		if _, dup := newNodeSet[n.ID]; dup {
+			return RunView{}, false, fmt.Errorf("%w: duplicate node id %q", ErrInvalidNodeSpec, n.ID)
+		}
+		kind := n.Kind
+		if kind == "" {
+			kind = NodeKindAgent
+		}
+		if !allowedKinds[kind] {
+			return RunView{}, false, fmt.Errorf("%w: invalid node kind %q", ErrInvalidNodeSpec, n.Kind)
+		}
+		lockClass := n.LockClass
+		if lockClass == "" {
+			lockClass = "light"
+		}
+		norm := cloneNodeSpec(n)
+		norm.Kind = kind
+		norm.LockClass = lockClass
+		normNodes[i] = norm
+		newNodeSet[norm.ID] = norm
+	}
+
+	tx, err := e.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return RunView{}, false, fmt.Errorf("flow: begin AddNodes tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+				retErr = errors.Join(retErr, fmt.Errorf("flow: rollback AddNodes tx: %w", rerr))
+			}
+		}
+	}()
+
+	var runStatus string
+	var totalWaves int
+	err = tx.QueryRowContext(ctx,
+		`SELECT status, total_waves FROM flow_runs WHERE id = ?;`, runID,
+	).Scan(&runStatus, &totalWaves)
+	if errors.Is(err, sql.ErrNoRows) {
+		return RunView{}, false, fmt.Errorf("%w: %s", ErrFlowRunNotFound, runID)
+	}
+	if err != nil {
+		return RunView{}, false, fmt.Errorf("flow: query flow_run %s: %w", runID, err)
+	}
+	if runStatus == "cancelled" {
+		return RunView{}, false, fmt.Errorf("%w: cannot add nodes to cancelled run %s", ErrInvalidNodeState, runID)
+	}
+
+	existingNodes, existingEdges, err := loadRunGraphTx(ctx, tx, runID)
+	if err != nil {
+		return RunView{}, false, err
+	}
+
+	for _, n := range normNodes {
+		if _, exists := existingNodes[n.ID]; exists {
+			return RunView{}, false, fmt.Errorf("%w: node id %q already exists in run %s", ErrInvalidNodeSpec, n.ID, runID)
+		}
+		var one int
+		qerr := tx.QueryRowContext(ctx, `SELECT 1 FROM flow_nodes WHERE id = ? LIMIT 1;`, n.ID).Scan(&one)
+		if qerr == nil {
+			return RunView{}, false, fmt.Errorf("%w: duplicate global node id %q", ErrInvalidNodeSpec, n.ID)
+		}
+		if !errors.Is(qerr, sql.ErrNoRows) {
+			return RunView{}, false, fmt.Errorf("flow: check global node id %s: %w", n.ID, qerr)
+		}
+	}
+
+	newEdges, newWaves, maxNewWave, parents, err := validateAndPlanAddedGraph(runID, existingNodes, existingEdges, normNodes, newNodeSet, extraEdges)
+	if err != nil {
+		return RunView{}, false, err
+	}
+
+	newTotalWaves := max(totalWaves, maxNewWave)
+	if newTotalWaves > totalWaves {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE flow_runs SET total_waves = ? WHERE id = ?;`,
+			newTotalWaves, runID,
+		); err != nil {
+			return RunView{}, false, fmt.Errorf("flow: update flow_runs.total_waves: %w", err)
+		}
+	}
+
+	nowUnix := e.clock.Now().Unix()
+	for _, n := range normNodes {
+		var projPtr, repoPtr, resLockPtr sql.NullString
+		if n.ProjectID != "" {
+			projPtr = sql.NullString{String: n.ProjectID, Valid: true}
+		}
+		if n.RepoPath != "" {
+			repoPtr = sql.NullString{String: n.RepoPath, Valid: true}
+		}
+		if n.ResourceLock != "" {
+			resLockPtr = sql.NullString{String: n.ResourceLock, Valid: true}
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO flow_nodes(
+				id, run_id, wave_index, node_kind, project_id, repo_path, lock_class, resource_lock,
+				title, prompt_spec, status, resolution_state, consecutive_gate_failures, updated_at
+			) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'queued', ?, 0, ?);`,
+			n.ID, runID, newWaves[n.ID], n.Kind, projPtr, repoPtr, n.LockClass, resLockPtr,
+			n.Title, n.PromptSpec, ResolutionUnresolved, nowUnix,
+		); err != nil {
+			return RunView{}, false, fmt.Errorf("flow: insert flow_node %s: %w", n.ID, err)
+		}
+		var argvJSON, envJSON string
+		if len(n.Argv) > 0 {
+			b, merr := json.Marshal(n.Argv)
+			if merr != nil {
+				return RunView{}, false, fmt.Errorf("flow: marshal argv for %s: %w", n.ID, merr)
+			}
+			argvJSON = string(b)
+		}
+		if len(n.Env) > 0 {
+			b, merr := json.Marshal(n.Env)
+			if merr != nil {
+				return RunView{}, false, fmt.Errorf("flow: marshal env for %s: %w", n.ID, merr)
+			}
+			envJSON = string(b)
+		}
+		if _, err := tx.ExecContext(ctx, `
+			INSERT OR REPLACE INTO flow_node_meta(run_id, node_id, backend, argv_json, env_json) VALUES (?, ?, ?, ?, ?);`,
+			runID, n.ID, n.Backend, argvJSON, envJSON,
+		); err != nil {
+			return RunView{}, false, fmt.Errorf("flow: insert flow_node_meta %s: %w", n.ID, err)
+		}
+	}
+
+	for _, edge := range newEdges {
+		if _, err := tx.ExecContext(ctx,
+			`INSERT INTO flow_edges(run_id, from_node_id, to_node_id) VALUES (?, ?, ?);`,
+			runID, edge.From, edge.To,
+		); err != nil {
+			return RunView{}, false, fmt.Errorf("flow: insert flow_edge %s->%s: %w", edge.From, edge.To, err)
+		}
+	}
+
+	shouldReopen := runStatus == "completed" ||
+		(runStatus == "failed" && shouldReopenFailedRun(existingNodes, newNodeSet, parents))
+	if shouldReopen {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'queued', finished_at = NULL WHERE id = ?;`,
+			runID,
+		); err != nil {
+			return RunView{}, false, fmt.Errorf("flow: reopen flow_run %s: %w", runID, err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return RunView{}, false, fmt.Errorf("flow: commit AddNodes tx: %w", err)
+	}
+	committed = true
+
+	e.mu.Lock()
+	for _, n := range normNodes {
+		e.nodeMeta[nodeMetaKey(runID, n.ID)] = cloneNodeSpec(n)
+	}
+	ar := e.activeRuns[runID]
+	var waitDone chan struct{}
+	if ar != nil {
+		ar.mu.Lock()
+		if !ar.finalizing {
+			for _, n := range normNodes {
+				ar.nodes[n.ID] = cloneNodeSpec(n)
+			}
+			ar.pendingAdds = append(ar.pendingAdds, pendingAddBatch{
+				nodes: cloneNodeSpecs(normNodes),
+				edges: slices.Clone(newEdges),
+				waves: maps.Clone(newWaves),
+			})
+			injectedLive = true
+			ar.mu.Unlock()
+			e.mu.Unlock()
+			ar.signalWake()
+		} else {
+			waitDone = ar.done
+			ar.mu.Unlock()
+			e.mu.Unlock()
+		}
+	} else {
+		e.mu.Unlock()
+	}
+
+	if waitDone != nil {
+		select {
+		case <-waitDone:
+			if rerr := e.reopenFinalizedRunIfNeeded(ctx, runID, newNodeSet); rerr != nil {
+				return RunView{}, false, rerr
+			}
+		case <-ctx.Done():
+			return RunView{}, false, ctx.Err()
+		}
+	}
+
+	e.publishFlowProgress(ctx, runID, fmt.Sprintf("flow %s added %d node(s)", runID, len(normNodes)))
+	rv, err := e.GetRun(ctx, runID)
+	if err != nil {
+		return RunView{}, injectedLive, err
+	}
+	return rv, injectedLive, nil
+}
+
+func loadRunGraphTx(ctx context.Context, tx *sql.Tx, runID string) (map[string]existingNodeInfo, []EdgeSpec, error) {
+	existingNodes := make(map[string]existingNodeInfo)
+	nrows, err := tx.QueryContext(ctx,
+		`SELECT id, wave_index, node_kind, status, resolution_state FROM flow_nodes WHERE run_id = ?;`,
+		runID,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("flow: query existing nodes for %s: %w", runID, err)
+	}
+	for nrows.Next() {
+		var info existingNodeInfo
+		if serr := nrows.Scan(&info.id, &info.waveIndex, &info.kind, &info.status, &info.resolutionState); serr != nil {
+			cerr := nrows.Close()
+			return nil, nil, errors.Join(fmt.Errorf("flow: scan existing node: %w", serr), cerr)
+		}
+		existingNodes[info.id] = info
+	}
+	if rerr := nrows.Err(); rerr != nil {
+		cerr := nrows.Close()
+		return nil, nil, errors.Join(fmt.Errorf("flow: iterate existing nodes: %w", rerr), cerr)
+	}
+	if cerr := nrows.Close(); cerr != nil {
+		return nil, nil, fmt.Errorf("flow: close existing node rows: %w", cerr)
+	}
+
+	var existingEdges []EdgeSpec
+	erows, err := tx.QueryContext(ctx,
+		`SELECT from_node_id, to_node_id FROM flow_edges WHERE run_id = ?;`,
+		runID,
+	)
+	if err != nil {
+		return nil, nil, fmt.Errorf("flow: query existing edges for %s: %w", runID, err)
+	}
+	for erows.Next() {
+		var es EdgeSpec
+		if serr := erows.Scan(&es.From, &es.To); serr != nil {
+			cerr := erows.Close()
+			return nil, nil, errors.Join(fmt.Errorf("flow: scan existing edge: %w", serr), cerr)
+		}
+		existingEdges = append(existingEdges, es)
+	}
+	if rerr := erows.Err(); rerr != nil {
+		cerr := erows.Close()
+		return nil, nil, errors.Join(fmt.Errorf("flow: iterate existing edges: %w", rerr), cerr)
+	}
+	if cerr := erows.Close(); cerr != nil {
+		return nil, nil, fmt.Errorf("flow: close existing edge rows: %w", cerr)
+	}
+	return existingNodes, existingEdges, nil
+}
+
+func validateAndPlanAddedGraph(
+	runID string,
+	existingNodes map[string]existingNodeInfo,
+	existingEdges []EdgeSpec,
+	normNodes []NodeSpec,
+	newNodeSet map[string]NodeSpec,
+	extraEdges []EdgeSpec,
+) ([]EdgeSpec, map[string]int, int, map[string][]string, error) {
+	newEdgeSeen := make(map[EdgeSpec]bool)
+	var newEdges []EdgeSpec
+	addNewEdge := func(from, to string) error {
+		if _, ok := newNodeSet[to]; !ok {
+			return fmt.Errorf("%w: edge %s -> %s cannot target non-new node %q", ErrInvalidNodeSpec, from, to, to)
+		}
+		_, fromExisting := existingNodes[from]
+		_, fromNew := newNodeSet[from]
+		if !fromExisting && !fromNew {
+			return fmt.Errorf("%w: edge %s -> %s references unknown node %q in run %s", ErrInvalidNodeSpec, from, to, from, runID)
+		}
+		if from == to {
+			return fmt.Errorf("%w: self-loop on node %q", ErrFlowCycleDetected, from)
+		}
+		es := EdgeSpec{From: from, To: to}
+		if newEdgeSeen[es] {
+			return nil
+		}
+		newEdgeSeen[es] = true
+		newEdges = append(newEdges, es)
+		return nil
+	}
+	for _, n := range normNodes {
+		for _, dep := range n.DependsOn {
+			if err := addNewEdge(dep, n.ID); err != nil {
+				return nil, nil, 0, nil, err
+			}
+		}
+	}
+	for _, es := range extraEdges {
+		if err := addNewEdge(es.From, es.To); err != nil {
+			return nil, nil, 0, nil, err
+		}
+	}
+	sort.Slice(newEdges, func(i, j int) bool {
+		if newEdges[i].From != newEdges[j].From {
+			return newEdges[i].From < newEdges[j].From
+		}
+		return newEdges[i].To < newEdges[j].To
+	})
+
+	totalCount := len(existingNodes) + len(normNodes)
+	allNodes := make(map[string]bool, totalCount)
+	inDeg := make(map[string]int, totalCount)
+	adj := make(map[string][]string, totalCount)
+	parents := make(map[string][]string, totalCount)
+	for id := range existingNodes {
+		allNodes[id] = true
+		inDeg[id] = 0
+	}
+	for _, n := range normNodes {
+		allNodes[n.ID] = true
+		inDeg[n.ID] = 0
+	}
+	combinedEdgeSeen := make(map[EdgeSpec]bool, len(existingEdges)+len(newEdges))
+	for _, es := range existingEdges {
+		if !allNodes[es.From] || !allNodes[es.To] || combinedEdgeSeen[es] {
+			continue
+		}
+		combinedEdgeSeen[es] = true
+		adj[es.From] = append(adj[es.From], es.To)
+		parents[es.To] = append(parents[es.To], es.From)
+		inDeg[es.To]++
+	}
+	for _, es := range newEdges {
+		if combinedEdgeSeen[es] {
+			continue
+		}
+		combinedEdgeSeen[es] = true
+		adj[es.From] = append(adj[es.From], es.To)
+		parents[es.To] = append(parents[es.To], es.From)
+		inDeg[es.To]++
+	}
+
+	for _, n := range normNodes {
+		if n.Kind == NodeKindSelect && inDeg[n.ID] < 2 {
+			return nil, nil, 0, nil, fmt.Errorf("%w: select node %s requires at least 2 upstream dependencies, got %d", ErrInvalidNodeSpec, n.ID, inDeg[n.ID])
+		}
+	}
+
+	var queue []string
+	for id, deg := range inDeg {
+		sort.Strings(adj[id])
+		if deg == 0 {
+			queue = append(queue, id)
+		}
+	}
+	sort.Strings(queue)
+
+	wave := make(map[string]int, totalCount)
+	for id, info := range existingNodes {
+		wave[id] = max(1, info.waveIndex)
+	}
+	for _, n := range normNodes {
+		wave[n.ID] = 1
+	}
+
+	visitedCount := 0
+	for len(queue) > 0 {
+		u := queue[0]
+		queue = queue[1:]
+		visitedCount++
+		for _, v := range adj[u] {
+			if _, isNew := newNodeSet[v]; isNew {
+				if wave[u]+1 > wave[v] {
+					wave[v] = wave[u] + 1
+				}
+			}
+			inDeg[v]--
+			if inDeg[v] == 0 {
+				queue = append(queue, v)
+				sort.Strings(queue)
+			}
+		}
+	}
+	if visitedCount != len(allNodes) {
+		return nil, nil, 0, nil, fmt.Errorf("%w: resolved %d of %d nodes", ErrFlowCycleDetected, visitedCount, len(allNodes))
+	}
+
+	newWaves := make(map[string]int, len(normNodes))
+	maxNewWave := 1
+	for _, n := range normNodes {
+		newWaves[n.ID] = wave[n.ID]
+		if wave[n.ID] > maxNewWave {
+			maxNewWave = wave[n.ID]
+		}
+	}
+	return newEdges, newWaves, maxNewWave, parents, nil
+}
+
+func (e *FlowEngine) reopenFinalizedRunIfNeeded(ctx context.Context, runID string, newNodeSet map[string]NodeSpec) (retErr error) {
+	tx, err := e.store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("flow: begin reopen finalized run tx: %w", err)
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+				retErr = errors.Join(retErr, fmt.Errorf("flow: rollback reopen finalized run tx: %w", rerr))
+			}
+		}
+	}()
+
+	var status string
+	if err := tx.QueryRowContext(ctx, `SELECT status FROM flow_runs WHERE id = ?;`, runID).Scan(&status); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		return fmt.Errorf("flow: query finalized run status %s: %w", runID, err)
+	}
+	shouldReopen := false
+	switch status {
+	case "completed":
+		shouldReopen = true
+	case "failed":
+		allNodes, allEdges, lerr := loadRunGraphTx(ctx, tx, runID)
+		if lerr != nil {
+			return lerr
+		}
+		existingNodes := make(map[string]existingNodeInfo, len(allNodes))
+		for id, info := range allNodes {
+			if _, isNew := newNodeSet[id]; !isNew {
+				existingNodes[id] = info
+			}
+		}
+		parents := make(map[string][]string, len(allNodes))
+		for _, es := range allEdges {
+			parents[es.To] = append(parents[es.To], es.From)
+		}
+		shouldReopen = shouldReopenFailedRun(existingNodes, newNodeSet, parents)
+	}
+	if shouldReopen {
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'queued', finished_at = NULL WHERE id = ? AND status = ?;`,
+			runID, status,
+		); err != nil {
+			return fmt.Errorf("flow: reopen finalized run %s: %w", runID, err)
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("flow: commit reopen finalized run tx: %w", err)
+	}
+	committed = true
 	return nil
 }
