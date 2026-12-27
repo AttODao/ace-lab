@@ -639,6 +639,9 @@
       const kRes = readChangedDOMValue(`flow-builder-kind-${i}`);
       if (kRes.changed && VALID_FLOW_NODE_KINDS.has(kRes.value.trim())) {
         n.kind = kRes.value.trim();
+        if (i === 0 && n.kind !== 'agent') {
+          flowBuilder.consumedChatPrompt = false;
+        }
         flowBuilderSyncedDOM.set(`flow-builder-kind-${i}`, kRes.value);
       }
       const projRes = readChangedDOMValue(`flow-builder-project-${i}`);
@@ -902,6 +905,9 @@
       }
       syncFlowBuilderDOMToModel();
       node.kind = nextKind;
+      if (nodeIdx === 0 && nextKind !== 'agent') {
+        flowBuilder.consumedChatPrompt = false;
+      }
       flowBuilderSyncedDOM.set(btnId, nextKind);
       if (flowBuilder.mode === 'create') flowBuilderActivePreset = 'custom';
       syncVisualToJSON();
@@ -1025,12 +1031,15 @@
 
     let topFieldsHTML = '';
     if (!isAddNodes) {
+      const titleLabel = tr('flow.modal_title_label', 'Flow Title');
+      const projectLabel = tr('flow.modal_project_label', 'Target Project');
+      const presetsLabel = tr('flow.modal_presets_label', 'Quick Presets');
       const primaryProjBtnHTML = renderFlowPickerButtonHTML({
         id: 'flow-create-project',
         pickerKind: 'primary-project',
         nodeIdx: '',
         value: flowBuilder.primaryProjectId || '',
-        ariaLabel: 'Target Project',
+        ariaLabel: projectLabel,
         extraAttrs: 'data-fb-field="primaryProjectId"'
       });
       const presetBtns = FLOW_PRESETS.map((p) => {
@@ -1039,13 +1048,13 @@
         return `<button type="button" class="btn sm ${active ? 'soft-aqua active' : 'ghost'}" data-action="flow-builder-preset" data-preset="${esc(p.id)}" aria-pressed="${active ? 'true' : 'false'}">${esc(label)}</button>`;
       }).join('');
       topFieldsHTML = `
-        <label class="row-sub" for="flow-create-title">Flow Title</label>
+        <label class="row-sub" for="flow-create-title">${esc(titleLabel)}</label>
         <input type="text" class="modal-input" id="flow-create-title" data-fb-field="title" value="${esc(flowBuilder.title)}" placeholder="Short flow title…" />
-        <label class="row-sub" for="flow-create-project">Target Project</label>
+        <label class="row-sub" for="flow-create-project">${esc(projectLabel)}</label>
         ${primaryProjBtnHTML}
         <div class="flow-builder-presets-wrap">
-          <div class="row-sub">Quick Presets</div>
-          <div class="btn-row flow-builder-presets" role="group" aria-label="Flow presets">${presetBtns}</div>
+          <div class="row-sub">${esc(presetsLabel)}</div>
+          <div class="btn-row flow-builder-presets" role="group" aria-label="${esc(presetsLabel)}">${presetBtns}</div>
         </div>`;
     }
 
@@ -1147,7 +1156,7 @@
           <span class="flow-builder-wave-badge mono">Wave ${waveNum}</span>
           <input type="text" class="modal-input flow-builder-title-in" id="flow-builder-title-${idx}" data-fb-node="${idx}" data-fb-prop="title" value="${esc(n.title)}" placeholder="Node title…" aria-label="Node ${idx + 1} title" />
           <input type="text" class="modal-input mono flow-builder-id-in" id="flow-builder-id-${idx}" data-fb-node="${idx}" data-fb-prop="id" value="${esc(n.id)}" placeholder="node-id" aria-label="Node ${idx + 1} ID" />
-          ${canRemove ? `<button type="button" class="btn soft-red sm" data-action="flow-builder-remove-node" data-node-index="${idx}" data-node-id="${esc(n.id)}" aria-label="Remove node ${idx + 1}">${ico('trash', 13)}<span>Remove</span></button>` : ''}
+          ${canRemove ? `<button type="button" class="btn soft-red sm" data-action="flow-builder-remove-node" data-node-index="${idx}" data-node-id="${esc(n.id)}" aria-label="Remove node ${idx + 1}">${ico('trash', 13)}<span>${esc(tr('flow.modal_remove', 'Remove'))}</span></button>` : ''}
         </div>
         <div class="flow-builder-row flow-builder-card-meta">
           ${kindBtnHTML}
@@ -1157,7 +1166,7 @@
         <label class="row-sub" for="${promptInputId}">${esc(promptLabel)}</label>
         <textarea class="modal-input modal-textarea" id="${promptInputId}" data-fb-node="${idx}" data-fb-prop="prompt_spec" rows="3" placeholder="${esc(promptPlaceholder)}">${esc(n.prompt_spec)}</textarea>
         <div class="flow-builder-deps">
-          <div class="row-sub">Depends on</div>
+          <div class="row-sub">${esc(tr('flow.modal_depends_on', 'Depends on'))}</div>
           <div class="btn-row flow-builder-dep-chips">${depChipsHTML}</div>
           ${selectHintHTML}
         </div>
@@ -1185,7 +1194,7 @@
         <button type="button" class="btn ghost sm" id="flow-builder-add-node-btn" data-action="flow-builder-add-node">${ico('plus', 14)}<span>${esc(tr('flow.add_node', 'Add Node'))}</span></button>
       </div>
       <details class="modal-details" id="flow-create-json-details"${detailsOpen ? ' open' : ''}>
-        <summary class="row-sub">Advanced: Custom Multi-Wave DAG JSON</summary>
+        <summary class="row-sub">${esc(tr('flow.modal_advanced_json', 'Advanced: Custom Multi-Wave DAG JSON'))}</summary>
         <div id="flow-json-override-row">${renderJSONOverrideBarHTML(flowBuilder.jsonOverride)}</div>
         <textarea class="modal-input modal-textarea" id="flow-create-json" rows="6" placeholder='${esc(jsonPlaceholder)}'>${esc(flowBuilder.rawJSON)}</textarea>
       </details>
@@ -1309,6 +1318,9 @@
       const nextKind = VALID_FLOW_NODE_KINDS.has(val.trim()) ? val.trim() : 'agent';
       if (node.kind === nextKind) return;
       node.kind = nextKind;
+      if (nodeTarget.idx === 0 && nextKind !== 'agent') {
+        flowBuilder.consumedChatPrompt = false;
+      }
       flowBuilderSyncedDOM.set(`flow-builder-kind-${nodeTarget.idx}`, nextKind);
       if (flowBuilder.mode === 'create') flowBuilderActivePreset = 'custom';
       syncVisualToJSON();
@@ -1953,6 +1965,9 @@
         idx = flowBuilder.nodes.findIndex((n) => n && n.id === ds.nodeId);
       }
       if (idx < 0) return;
+      if (idx === 0) {
+        flowBuilder.consumedChatPrompt = false;
+      }
       const removed = flowBuilder.nodes.splice(idx, 1)[0];
       if (removed && removed.id) {
         for (const n of flowBuilder.nodes) {

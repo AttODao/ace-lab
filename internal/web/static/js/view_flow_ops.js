@@ -1332,7 +1332,7 @@
     }
     const seq = ++state.flowInspectorReqSeq;
     const silent = Boolean(opts && opts.silent);
-    state.flowInspectorLoading = !silent;
+    state.flowInspectorLoading = !silent || (state.flowInspectorLoading && !state.flowInspectorDetail);
     if (!silent) {
       renderNodeInspector();
     }
@@ -1836,6 +1836,7 @@
         if (monoL && monoT) {
           activeSmoothFlowScroll.lastLeft = curL;
           activeSmoothFlowScroll.lastTop = curT;
+          activeSmoothFlowScroll.expiresAt = now + 250;
           return true;
         }
         activeSmoothFlowScroll = null;

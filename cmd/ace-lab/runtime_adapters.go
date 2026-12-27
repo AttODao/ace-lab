@@ -598,7 +598,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		if d.store == nil {
 			return nil
 		}
-		summary = procutil.TruncateUTF8Bytes(strings.TrimSpace(summary), db.MaxEventSummaryBytes)
+		summary = procutil.TruncateUTF8Bytes(procutil.ScrubSecrets(strings.TrimSpace(summary)), db.MaxEventSummaryBytes)
 		seq, eerr := d.store.InsertEvent(evCtx, db.EventRecord{
 			SessionID:   req.SessionID,
 			TurnSeq:     turnSeq,
@@ -1245,7 +1245,7 @@ func (c *daemonFlowController) NodeAction(ctx context.Context, req mcp.FlowNodeA
 	case "retry":
 		nv, err := c.engine.RetryNode(ctx, req.RunID, req.NodeID)
 		if err != nil {
-			return mcp.FlowNodeActionResult{}, err
+			return mcp.FlowNodeActionResult{}, errors.New(procutil.ScrubSecrets(err.Error()))
 		}
 		if nv.Status == "done" {
 			c.launchResumeAsync(req.RunID)

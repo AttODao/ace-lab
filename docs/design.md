@@ -34,6 +34,7 @@ ace-lab/
 │       └── main.go
 ├── internal/
 │   ├── glob/                  # L0: Pure-Go O(P*S) MatchGlobstar (**, *, ?, [...]) & ValidateGlob (0 internal imports)
+│   ├── procutil/              # L0: PGID/reaper, Ring64K/CappedBuffer, UTF-8/secret scrubbing, atomic fs writes (0 internal imports)
 │   ├── gitlock/               # L0: WithWorktreeLock & WithRepoRefLock (<git-common-dir>/ace-refs.lock Flock)
 │   ├── blobs/                 # L0: Bare 64-hex SHA-256 CAS store, >16 KiB zstd compression, atomic RENAME_NOREPLACE
 │   ├── config/                # L0: Complete TOML schemas, Undecoded() check, ModelBehaviorProfile inherits, .ace/project.toml
@@ -72,14 +73,14 @@ ace-lab/
 ### 1.3 Strict Acyclic Dependency & Part I Purity Rules
 
 1. **Strict `L0` → `L7` Acyclic Package DAG (Zero Upward or Cross-Wave Imports)**:
-   - Within `L0`, `glob`, `gitlock`, `blobs`, and `web` have **zero** `internal/*` imports; `config` imports only `internal/glob`.
+   - Within `L0`, `glob`, `procutil`, `blobs`, and `web` have **zero** `internal/*` imports; `config` imports only `internal/glob`, and `gitlock` imports only `internal/procutil`.
    - Every package in Layer $N \ge 1$ imports **only** packages in Layers $< N$:
-     - `L1`: `db` $\to \{config, blobs\}$; `edit` $\to \varnothing$ (receives `type PathAuthorizer func(path string) error` callback so it never imports `internal/policy`); `knowledge` $\to \{config, glob, gitlock\}$; `quota` $\to \{config, glob\}$.
-     - `L2`: `policy` $\to \{config, glob\}$; `notify` $\to \{config, db\}$; `migrate` $\to \{config\}$.
-     - `L3`: `mcp` $\to \{config, blobs, gitlock, db, edit, knowledge, policy\}$; `ship` $\to \{config, gitlock, db\}$; `visual` $\to \{config, glob, blobs, db\}$.
-     - `L4`: `acp` $\to \{config, glob, blobs, db, knowledge, quota, policy, notify, mcp\}$.
-     - `L5`: `gate` $\to \{config, glob, blobs, db, policy, notify, ship, visual, acp\}$.
-     - `L6`: `flow` $\to \{config, gitlock, db, notify, ship, acp, gate\}$.
+     - `L1`: `db` $\to \{config, blobs\}$; `edit` $\to \varnothing$ (receives `type PathAuthorizer func(path string) error` callback so it never imports `internal/policy`); `knowledge` $\to \{config, glob, gitlock, procutil\}$; `quota` $\to \{config, glob, procutil\}$.
+     - `L2`: `policy` $\to \{config, glob, procutil\}$; `notify` $\to \{config, db, procutil\}$; `migrate` $\to \{config, procutil\}$.
+     - `L3`: `mcp` $\to \{config, blobs, gitlock, procutil, db, edit, knowledge, policy\}$; `ship` $\to \{config, gitlock, procutil, db\}$; `visual` $\to \{config, glob, blobs, db\}$.
+     - `L4`: `acp` $\to \{config, glob, blobs, gitlock, procutil, db, knowledge, quota, policy, notify, mcp\}$.
+     - `L5`: `gate` $\to \{config, glob, blobs, procutil, db, knowledge, policy, notify, mcp, ship, visual, acp\}$.
+     - `L6`: `flow` $\to \{config, gitlock, procutil, db, notify, ship, acp, gate\}$.
      - `L7`: `server` $\to L0..L6$ (`StaticFS fs.FS` injected from `internal/web`); `cmd/ace-lab` $\to L0..L7$.
 2. **Consumer-Defined Interfaces & Injectable `Clock`**:
    - `internal/mcp` defines `ExecSubmitter` (implemented by `internal/gate`) and `EventPublisher` (implemented by `internal/notify.EventBus`), enabling Wave 2 compilation and testing with zero dependency on Wave 3/4 packages.

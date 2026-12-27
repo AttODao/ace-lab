@@ -187,13 +187,16 @@
       const target = evt && evt.target;
       const closest = target && typeof target.closest === 'function' ? (sel) => target.closest(sel) : () => null;
 
+      let dismissedPopover = false;
       const popHost = el('popover-host');
       if (state.popover && popHost && !popHost.hidden && !closest('#popover-host') && !targetInsideAnchor(target, state.popover.anchorEl)) {
         AceLab.closePopover(false);
+        dismissedPopover = true;
       }
 
       const backdrop = el('modal-backdrop');
       if (target === backdrop) {
+        if (dismissedPopover) return;
         if (state.authRequired && state.modalKind === 'auth') return;
         AceLab.closeModal();
         return;
@@ -228,6 +231,14 @@
         closeFlowInspector();
       }
     });
+
+    document.addEventListener('scroll', (evt) => {
+      const target = evt && evt.target;
+      const popHost = el('popover-host');
+      if (state.popover && popHost && !popHost.hidden && target !== popHost && !(target && typeof popHost.contains === 'function' && popHost.contains(target))) {
+        AceLab.closePopover(false);
+      }
+    }, true);
 
     document.addEventListener('keydown', (evt) => {
       if (evt.target && evt.target.id === 'inline-rename-in') {
