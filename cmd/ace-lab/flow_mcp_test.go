@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"os/exec"
@@ -339,6 +340,7 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 	reposDir := filepath.Join(tmp, "repos")
 	primaryDir := filepath.Join(reposDir, "primary-repo")
 	linkedDir := filepath.Join(reposDir, "linked-repo")
+	extraDir := filepath.Join(reposDir, "extra-repo")
 	sshDir := filepath.Join(homeDir, ".ssh")
 
 	t.Setenv("HOME", homeDir)
@@ -346,7 +348,7 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", filepath.Join(homeDir, ".local", "share"))
 	t.Setenv("XDG_RUNTIME_DIR", runDir)
 
-	for _, d := range []string{homeDir, configDir, dataDir, dbDir, runDir, primaryDir, linkedDir, sshDir} {
+	for _, d := range []string{homeDir, configDir, dataDir, dbDir, runDir, primaryDir, linkedDir, extraDir, sshDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -830,7 +832,7 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		t.Fatalf("SQLite default_linked_project_ids = %q, want %q", dbDefaultLinked, `["linked-repo"]`)
 	}
 
-	// Reject sensitive paths (~/.ssh, resolved $HOME/.ssh, and dataDir/db) with zero DB side effects.
+	// Reject sensitive paths (~/.ssh, resolved $HOME/.ssh, dataDir/db, and /etc) with zero DB side effects.
 	badRootCases := []struct {
 		id       string
 		monogram string
@@ -840,6 +842,7 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		{id: "bad-ssh-abs", monogram: "SA", rootPath: sshDir, wantHint: ".ssh"},
 		{id: "bad-ssh-tilde", monogram: "ST", rootPath: "~/.ssh", wantHint: "absolute"},
 		{id: "bad-data-db", monogram: "DB", rootPath: dbDir, wantHint: "data_dir"},
+		{id: "bad-etc", monogram: "ET", rootPath: "/etc", wantHint: "/etc"},
 	}
 	for _, tc := range badRootCases {
 		badRes := callTool(activeSID, "ace_project_upsert", map[string]any{
@@ -990,6 +993,291 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 	}
 	if string(linkedDiskAfterEdit) != linkedContent {
 		t.Fatalf("denied edit modified linked.txt: %q", string(linkedDiskAfterEdit))
+	}
+
+	assertAdminStateUnchanged := func(label string, wantProjCount int, wantLinkedExists bool, wantSessionLinked map[string]string) {
+		t.Helper()
+		curSettings, curRev := srv.CurrentSettings()
+		if curRev != 1 || curSettings.Theme != "tokyo-night" || curSettings.AgentLanguage != "ja" ||
+			curSettings.MaxWarmWorkers != 5 || curSettings.LightConcurrency != 6 || curSettings.HeavyConcurrency != 2 {
+			t.Fatalf("%s mutated in-memory settings: rev=%d settings=%+v", label, curRev, curSettings)
+		}
+		persisted, found, lerr := store.LoadUserSettings(ctx)
+		if lerr != nil {
+			t.Fatalf("%s LoadUserSettings: %v", label, lerr)
+		}
+		if !found || persisted.Theme != "tokyo-night" || persisted.AgentLanguage != "ja" ||
+			persisted.MaxWarmWorkers != 5 || persisted.LightConcurrency != 6 || persisted.HeavyConcurrency != 2 {
+			t.Fatalf("%s mutated persisted SQLite settings: found=%v settings=%+v", label, found, persisted)
+		}
+		if got := acpMgr.MaxWarmWorkers(); got != 5 {
+			t.Fatalf("%s mutated acpMgr.MaxWarmWorkers() = %d, want 5", label, got)
+		}
+		if gotLight, gotHeavy := localExec.ConcurrencyLimits(); gotLight != 6 || gotHeavy != 2 {
+			t.Fatalf("%s mutated localExec.ConcurrencyLimits() = (%d, %d), want (6, 2)", label, gotLight, gotHeavy)
+		}
+		var projCount int
+		if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM projects;`).Scan(&projCount); qerr != nil {
+			t.Fatalf("%s query project count: %v", label, qerr)
+		}
+		if projCount != wantProjCount {
+			t.Fatalf("%s mutated projects table: count=%d, want %d", label, projCount, wantProjCount)
+		}
+		var linkedCount int
+		if qerr := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM projects WHERE id = 'linked-repo';`).Scan(&linkedCount); qerr != nil {
+			t.Fatalf("%s query linked-repo existence: %v", label, qerr)
+		}
+		wantLinkedCount := 0
+		if wantLinkedExists {
+			wantLinkedCount = 1
+		}
+		if linkedCount != wantLinkedCount {
+			t.Fatalf("%s mutated linked-repo presence: count=%d, want %d", label, linkedCount, wantLinkedCount)
+		}
+		onDisk, rerr := os.ReadFile(expectedCfgPath)
+		if rerr != nil {
+			t.Fatalf("%s read .ace/project.toml: %v", label, rerr)
+		}
+		if string(onDisk) != validProjectTOML {
+			t.Fatalf("%s mutated .ace/project.toml: %q", label, string(onDisk))
+		}
+		for sid, wantLinked := range wantSessionLinked {
+			var gotLinked string
+			if qerr := store.Reader().QueryRowContext(ctx, `SELECT linked_project_ids FROM sessions WHERE id = ?;`, sid).Scan(&gotLinked); qerr != nil {
+				t.Fatalf("%s query session %s linked_project_ids: %v", label, sid, qerr)
+			}
+			if gotLinked != wantLinked {
+				t.Fatalf("%s mutated session %s linked_project_ids = %q, want %q", label, sid, gotLinked, wantLinked)
+			}
+		}
+	}
+
+	// 4b. Cross-session IDOR on ace_session_projects_set must be denied with zero DB mutation on the target session.
+	selfExplicitRes := callTool(activeSID, "ace_session_projects_set", map[string]any{
+		"session_id":         activeSID,
+		"linked_project_ids": []string{"linked-repo"},
+	})
+	if selfExplicitRes.IsError {
+		t.Fatalf("ace_session_projects_set with caller's own session_id failed: %s", selfExplicitRes.Content[0].Text)
+	}
+	var selfExplicitPayload sessionProjectsPayload
+	if err := json.Unmarshal([]byte(selfExplicitRes.Content[0].Text), &selfExplicitPayload); err != nil {
+		t.Fatalf("decode self explicit ace_session_projects_set: %v", err)
+	}
+	if selfExplicitPayload.Session.ID != activeSID || !slices.Equal(selfExplicitPayload.Session.LinkedProjectIDs, []string{"linked-repo"}) {
+		t.Fatalf("unexpected self explicit ace_session_projects_set payload: %+v", selfExplicitPayload)
+	}
+
+	foreignSID := "session-admin-foreign-1"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                foreignSID,
+		PrimaryProjectID:  nil,
+		Title:             "Foreign Target Session",
+		Source:            "web",
+		TaskKind:          "general",
+		Mode:              "act",
+		WorktreePath:      canonPrimaryDir,
+		RoleID:            "implementer",
+		EngineID:          "stub",
+		ModelID:           "m1",
+		BehaviorProfileID: "std-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("InsertSession foreign: %v", err)
+	}
+	if err := mcpSrv.RegisterSession(foreignSID, "tok-foreign-1", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:              foreignSID,
+			WorktreePath:           canonPrimaryDir,
+			Mode:                   "act",
+			EditStrategyMode:       edit.ModeFuzzy4Stage,
+			BlockShellFileMutation: true,
+		},
+		Profile:     stdProf,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession foreign: %v", err)
+	}
+
+	idorRes := callTool(activeSID, "ace_session_projects_set", map[string]any{
+		"session_id":         foreignSID,
+		"primary_project_id": primaryProjID,
+		"linked_project_ids": []string{"linked-repo"},
+	})
+	if !idorRes.IsError || !strings.Contains(idorRes.Content[0].Text, "cannot modify another session's projects") {
+		t.Fatalf("expected cross-session IDOR rejected with IsError=true, got %+v", idorRes)
+	}
+	var foreignPrimary sql.NullString
+	var foreignLinked string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT primary_project_id, linked_project_ids FROM sessions WHERE id = ?;`, foreignSID,
+	).Scan(&foreignPrimary, &foreignLinked); err != nil {
+		t.Fatalf("query foreign session after IDOR attempt: %v", err)
+	}
+	if foreignPrimary.Valid || foreignLinked != "[]" {
+		t.Fatalf("cross-session IDOR mutated foreign session: primary_project_id=(%v, %q) linked_project_ids=%q, want (NULL, \"[]\")",
+			foreignPrimary.Valid, foreignPrimary.String, foreignLinked)
+	}
+	assertAdminStateUnchanged("cross-session IDOR", 2, true, map[string]string{
+		activeSID:  `["linked-repo"]`,
+		foreignSID: "[]",
+	})
+
+	// 4c. ask_plan mode session: read tools succeed; all 5 mutating admin tools are denied with zero state mutation.
+	askPlanSID := "session-admin-ask-plan-1"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                askPlanSID,
+		PrimaryProjectID:  &primaryProjID,
+		Title:             "Ask-Plan Interactive Session",
+		Source:            "web",
+		TaskKind:          "feature",
+		Mode:              "ask_plan",
+		WorktreePath:      canonPrimaryDir,
+		RoleID:            "implementer",
+		EngineID:          "stub",
+		ModelID:           "m1",
+		BehaviorProfileID: "std-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("InsertSession ask_plan: %v", err)
+	}
+	if err := mcpSrv.RegisterSession(askPlanSID, "tok-ask-plan-1", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:              askPlanSID,
+			PrimaryProjectID:       &primaryProjID,
+			WorktreePath:           canonPrimaryDir,
+			Mode:                   "ask_plan",
+			EditStrategyMode:       edit.ModeFuzzy4Stage,
+			BlockShellFileMutation: true,
+		},
+		Profile:     stdProf,
+		TurnSeq:     1,
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession ask_plan: %v", err)
+	}
+
+	// 4d. Flow worker session (IsFlowWorker=true): read tools succeed; all 5 mutating admin tools are denied with zero state mutation.
+	workerSID := "session-admin-flow-worker-1"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                workerSID,
+		PrimaryProjectID:  &primaryProjID,
+		Title:             "Flow Worker Session",
+		Source:            "flow",
+		TaskKind:          "feature",
+		Mode:              "act",
+		WorktreePath:      canonPrimaryDir,
+		RoleID:            "implementer",
+		EngineID:          "stub",
+		ModelID:           "m1",
+		BehaviorProfileID: "std-prof",
+		AttentionState:    "running",
+		UpdatedAt:         time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("InsertSession flow_worker: %v", err)
+	}
+	if err := mcpSrv.RegisterSession(workerSID, "tok-flow-worker-1", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:              workerSID,
+			PrimaryProjectID:       &primaryProjID,
+			WorktreePath:           canonPrimaryDir,
+			Mode:                   "act",
+			EditStrategyMode:       edit.ModeFuzzy4Stage,
+			BlockShellFileMutation: true,
+		},
+		Profile:      stdProf,
+		TurnSeq:      1,
+		IsFlowWorker: true,
+		Interactive:  false,
+	}); err != nil {
+		t.Fatalf("RegisterSession flow_worker: %v", err)
+	}
+
+	restrictedSessions := []struct {
+		sid       string
+		label     string
+		upsertID  string
+		monogram  string
+		wantError string
+	}{
+		{
+			sid:       askPlanSID,
+			label:     "ask_plan",
+			upsertID:  "ask-plan-blocked",
+			monogram:  "AP",
+			wantError: policy.ErrReadOnlyMode.Error(),
+		},
+		{
+			sid:       workerSID,
+			label:     "flow_worker",
+			upsertID:  "worker-blocked",
+			monogram:  "FW",
+			wantError: "workspace admin mutations are denied for flow worker sessions",
+		},
+	}
+	for _, rs := range restrictedSessions {
+		// Positive read controls: read-only workspace admin tools remain accessible.
+		readSettings := callTool(rs.sid, "ace_settings_get", map[string]any{})
+		if readSettings.IsError {
+			t.Fatalf("%s ace_settings_get failed: %s", rs.label, readSettings.Content[0].Text)
+		}
+		var gotSettings settingsPayload
+		if err := json.Unmarshal([]byte(readSettings.Content[0].Text), &gotSettings); err != nil {
+			t.Fatalf("%s decode ace_settings_get: %v", rs.label, err)
+		}
+		if gotSettings.Revision != 1 || gotSettings.Settings.Theme != "tokyo-night" || gotSettings.SystemInfo.EffectiveMaxWarmWorkers != 5 {
+			t.Fatalf("%s unexpected ace_settings_get payload: %+v", rs.label, gotSettings)
+		}
+
+		readProjects := callTool(rs.sid, "ace_project_list", map[string]any{})
+		if readProjects.IsError {
+			t.Fatalf("%s ace_project_list failed: %s", rs.label, readProjects.Content[0].Text)
+		}
+		var gotProjects projectListPayload
+		if err := json.Unmarshal([]byte(readProjects.Content[0].Text), &gotProjects); err != nil {
+			t.Fatalf("%s decode ace_project_list: %v", rs.label, err)
+		}
+		if len(gotProjects.Projects) != 2 {
+			t.Fatalf("%s unexpected ace_project_list len=%d, want 2: %+v", rs.label, len(gotProjects.Projects), gotProjects.Projects)
+		}
+
+		readCfg := callTool(rs.sid, "ace_project_config_get", map[string]any{"project_id": primaryProjID})
+		if readCfg.IsError {
+			t.Fatalf("%s ace_project_config_get failed: %s", rs.label, readCfg.Content[0].Text)
+		}
+		var gotCfg projectConfigPayload
+		if err := json.Unmarshal([]byte(readCfg.Content[0].Text), &gotCfg); err != nil {
+			t.Fatalf("%s decode ace_project_config_get: %v", rs.label, err)
+		}
+		if !gotCfg.Exists || len(gotCfg.Config.Gates) != 1 || gotCfg.Config.Gates[0].Name != "unit" {
+			t.Fatalf("%s unexpected ace_project_config_get payload: %+v", rs.label, gotCfg)
+		}
+
+		// All 5 mutating workspace admin tools must be denied with IsError=true.
+		deniedCalls := []struct {
+			name string
+			args map[string]any
+		}{
+			{"ace_settings_update", map[string]any{"theme": "gruvbox-dark", "agent_language": "en", "max_warm_workers": 2, "light_concurrency": 3, "heavy_concurrency": 1}},
+			{"ace_project_upsert", map[string]any{"id": rs.upsertID, "monogram": rs.monogram, "root_path": extraDir}},
+			{"ace_project_config_set", map[string]any{"project_id": primaryProjID, "raw_toml": "[policy]\nmax_subsystems_per_wave = 9\n"}},
+			{"ace_session_projects_set", map[string]any{"linked_project_ids": []string{"linked-repo"}}},
+			{"ace_project_delete", map[string]any{"id": "linked-repo"}},
+		}
+		for _, tc := range deniedCalls {
+			res := callTool(rs.sid, tc.name, tc.args)
+			if !res.IsError || !strings.Contains(res.Content[0].Text, rs.wantError) {
+				t.Fatalf("%s must reject %s with IsError=true containing %q, got %+v", rs.label, tc.name, rs.wantError, res)
+			}
+		}
+		assertAdminStateUnchanged(rs.label, 2, true, map[string]string{
+			rs.sid:     "[]",
+			activeSID:  `["linked-repo"]`,
+			foreignSID: "[]",
+		})
 	}
 
 	// 5. ace_project_delete removes linked-repo and prunes links + live policy.
@@ -1146,28 +1434,8 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 	}
 
 	// Verify zero side effects from rejected read-only mutating calls.
-	curSettings, curRev := srv.CurrentSettings()
-	if curRev != 1 || curSettings.Theme != "tokyo-night" || curSettings.MaxWarmWorkers != 5 {
-		t.Fatalf("read-only rejected calls mutated settings: rev=%d settings=%+v", curRev, curSettings)
-	}
-	if got := acpMgr.MaxWarmWorkers(); got != 5 {
-		t.Fatalf("read-only rejected calls mutated acpMgr.MaxWarmWorkers() = %d, want 5", got)
-	}
-	if gotLight, gotHeavy := localExec.ConcurrencyLimits(); gotLight != 6 || gotHeavy != 2 {
-		t.Fatalf("read-only rejected calls mutated localExec.ConcurrencyLimits() = (%d, %d), want (6, 2)", gotLight, gotHeavy)
-	}
-	var finalProjCount int
-	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM projects;`).Scan(&finalProjCount); err != nil {
-		t.Fatalf("query final project count: %v", err)
-	}
-	if finalProjCount != 1 {
-		t.Fatalf("read-only rejected calls mutated projects table: count=%d, want 1", finalProjCount)
-	}
-	onDiskFinal, err := os.ReadFile(expectedCfgPath)
-	if err != nil {
-		t.Fatalf("read final .ace/project.toml: %v", err)
-	}
-	if string(onDiskFinal) != validProjectTOML {
-		t.Fatalf("read-only rejected calls mutated .ace/project.toml: %q", string(onDiskFinal))
-	}
+	assertAdminStateUnchanged("read-only rejected calls", 1, false, map[string]string{
+		roSID:     "[]",
+		activeSID: "[]",
+	})
 }
