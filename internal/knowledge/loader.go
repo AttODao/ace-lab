@@ -3,6 +3,7 @@ package knowledge
 import (
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -13,7 +14,10 @@ import (
 	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
-var factMetaCommentRE = regexp.MustCompile(`<!-- ace-fact:[^>]*-->[ \t]*`)
+var (
+	factMetaCommentRE = regexp.MustCompile(`<!-- ace-fact:[^>]*-->[ \t]*`)
+	ruleNameRE        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+)
 
 const (
 	repositoryFactsHypothesisNote = "Note: Treat past repository observations below as hypotheses to re-verify against current code."
@@ -264,4 +268,720 @@ func tailCapFacts(raw string, maxBytes int) string {
 		startIdx = i
 	}
 	return strings.TrimSpace(strings.Join(lines[startIdx:], "\n"))
+}
+
+// OwnerProfileView describes the effective Tier 0 OWNER_PROFILE.md and its token budget status.
+type OwnerProfileView struct {
+	Exists          bool   `json:"exists"`
+	Content         string `json:"content"`
+	EstimatedTokens int    `json:"estimated_tokens"`
+	MaxTokens       int    `json:"max_tokens"`
+	Source          string `json:"source"`
+	Editable        bool   `json:"editable"`
+}
+
+// RuleInventoryItem describes a single merged Tier 1 rule file from knowledgeDir or configDir.
+type RuleInventoryItem struct {
+	Name            string   `json:"name"`
+	Paths           []string `json:"paths"`
+	Unconditional   bool     `json:"unconditional"`
+	Content         string   `json:"content"`
+	RawContent      string   `json:"raw_content"`
+	LineCount       int      `json:"line_count"`
+	EstimatedTokens int      `json:"estimated_tokens"`
+	Source          string   `json:"source"`
+	Overridden      bool     `json:"overridden"`
+	Deletable       bool     `json:"deletable"`
+}
+
+// SkillInventoryItem describes a discovered Layer A or Layer C vendor skill.
+type SkillInventoryItem struct {
+	Name          string `json:"name"`
+	Source        string `json:"source"`
+	HasTriggerCue bool   `json:"has_trigger_cue"`
+	Grandfathered bool   `json:"grandfathered"`
+}
+
+// Inventory summarizes OWNER_PROFILE.md, merged rules, discovered skills, and lint findings.
+type Inventory struct {
+	OwnerProfile OwnerProfileView     `json:"owner_profile"`
+	Rules        []RuleInventoryItem  `json:"rules"`
+	Skills       []SkillInventoryItem `json:"skills"`
+	Lint         LintReport           `json:"lint"`
+}
+
+// ValidateRuleName normalizes and validates a Tier 1 rule identifier.
+// It strips an optional trailing ".md", rejects empty names, NUL bytes, path separators,
+// "..", and leading ".", and requires ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without "..".
+func ValidateRuleName(raw string) (string, error) {
+	if raw == "" {
+		return "", fmt.Errorf("%w: rule name must be non-empty", ErrInvalidRuleName)
+	}
+	if strings.ContainsRune(raw, 0) {
+		return "", fmt.Errorf("%w: rule name contains NUL byte", ErrInvalidRuleName)
+	}
+	if strings.ContainsAny(raw, `/\`) {
+		return "", fmt.Errorf("%w: rule name %q must not contain path separators", ErrInvalidRuleName, raw)
+	}
+	if strings.Contains(raw, "..") {
+		return "", fmt.Errorf("%w: rule name %q must not contain '..'", ErrInvalidRuleName, raw)
+	}
+	if strings.HasPrefix(raw, ".") {
+		return "", fmt.Errorf("%w: rule name %q must not start with '.'", ErrInvalidRuleName, raw)
+	}
+	name := strings.TrimSuffix(raw, ".md")
+	if name == "" {
+		return "", fmt.Errorf("%w: rule name must be non-empty", ErrInvalidRuleName)
+	}
+	if strings.Contains(name, "..") || strings.HasPrefix(name, ".") || !ruleNameRE.MatchString(name) {
+		return "", fmt.Errorf("%w: rule name %q must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$ without '..'", ErrInvalidRuleName, raw)
+	}
+	return name, nil
+}
+
+// ReadKnowledgeInventory reads effective OWNER_PROFILE.md, merged rules/*.md from knowledgeDir
+// and configDir, discovered skills from knowledgeDir and vendorSkillsDir, and lint findings
+// for knowledgeDir (when non-empty and present on disk).
+func ReadKnowledgeInventory(knowledgeDir, configDir, vendorSkillsDir string, opts LinterOptions) (Inventory, error) {
+	knowDir := strings.TrimSpace(knowledgeDir)
+	cfgDir := strings.TrimSpace(configDir)
+	vendorDir := strings.TrimSpace(vendorSkillsDir)
+	if vendorDir == "" {
+		vendorDir = strings.TrimSpace(opts.VendorSkillsDir)
+	}
+	if vendorDir == "" && knowDir != "" {
+		vendorDir = filepath.Join(knowDir, "vendor-skills")
+	}
+
+	inv := Inventory{
+		OwnerProfile: OwnerProfileView{
+			MaxTokens: MaxOwnerProfileTokens,
+			Editable:  knowDir != "",
+		},
+		Rules:  make([]RuleInventoryItem, 0),
+		Skills: make([]SkillInventoryItem, 0),
+		Lint: LintReport{
+			Errors:   make([]LintError, 0),
+			Warnings: make([]LintWarning, 0),
+		},
+	}
+
+	ownerLoaded := false
+	var knowEmptyOwner *string
+	if knowDir != "" {
+		ownerPath := filepath.Join(knowDir, "OWNER_PROFILE.md")
+		data, err := os.ReadFile(ownerPath)
+		if err == nil {
+			raw := string(data)
+			if strings.TrimSpace(raw) != "" {
+				inv.OwnerProfile.Exists = true
+				inv.OwnerProfile.Content = raw
+				inv.OwnerProfile.EstimatedTokens = EstimateTokens(raw)
+				inv.OwnerProfile.Source = "knowledge_dir"
+				ownerLoaded = true
+			} else {
+				knowEmptyOwner = &raw
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return Inventory{}, fmt.Errorf("knowledge: read owner profile %s: %w", ownerPath, err)
+		}
+	}
+	if !ownerLoaded && cfgDir != "" && !sameDir(knowDir, cfgDir) {
+		ownerPath := filepath.Join(cfgDir, "OWNER_PROFILE.md")
+		data, err := os.ReadFile(ownerPath)
+		if err == nil {
+			raw := string(data)
+			if strings.TrimSpace(raw) != "" {
+				inv.OwnerProfile.Exists = true
+				inv.OwnerProfile.Content = raw
+				inv.OwnerProfile.EstimatedTokens = EstimateTokens(raw)
+				inv.OwnerProfile.Source = "config_dir"
+				ownerLoaded = true
+			}
+		} else if !errors.Is(err, os.ErrNotExist) {
+			return Inventory{}, fmt.Errorf("knowledge: read fallback owner profile %s: %w", ownerPath, err)
+		}
+	}
+	if !ownerLoaded && knowEmptyOwner != nil {
+		inv.OwnerProfile.Exists = true
+		inv.OwnerProfile.Content = *knowEmptyOwner
+		inv.OwnerProfile.EstimatedTokens = EstimateTokens(*knowEmptyOwner)
+		inv.OwnerProfile.Source = "knowledge_dir"
+	}
+
+	knowRules, err := readRulesMap(knowDir)
+	if err != nil {
+		return Inventory{}, err
+	}
+	var cfgRules map[string]string
+	if cfgDir != "" && !sameDir(knowDir, cfgDir) {
+		cfgRules, err = readRulesMap(cfgDir)
+		if err != nil {
+			return Inventory{}, err
+		}
+	} else {
+		cfgRules = map[string]string{}
+	}
+
+	nameSet := make(map[string]bool, len(knowRules)+len(cfgRules))
+	for name := range knowRules {
+		nameSet[name] = true
+	}
+	for name := range cfgRules {
+		nameSet[name] = true
+	}
+	ruleNames := make([]string, 0, len(nameSet))
+	for name := range nameSet {
+		ruleNames = append(ruleNames, name)
+	}
+	sort.Strings(ruleNames)
+
+	for _, name := range ruleNames {
+		raw, inKnow := knowRules[name]
+		_, inCfg := cfgRules[name]
+		source := "config_dir"
+		overridden := false
+		deletable := false
+		if inKnow {
+			source = "knowledge_dir"
+			overridden = inCfg
+			deletable = true
+		} else {
+			raw = cfgRules[name]
+		}
+		doc := ParseRuleFrontmatter(name, raw)
+		paths := doc.Paths
+		if paths == nil {
+			paths = []string{}
+		}
+		inv.Rules = append(inv.Rules, RuleInventoryItem{
+			Name:            name,
+			Paths:           paths,
+			Unconditional:   len(paths) == 0,
+			Content:         doc.Body,
+			RawContent:      raw,
+			LineCount:       CountLines(raw),
+			EstimatedTokens: EstimateTokens(raw),
+			Source:          source,
+			Overridden:      overridden,
+			Deletable:       deletable,
+		})
+	}
+
+	knowSkillsDir := ""
+	if knowDir != "" {
+		knowSkillsDir = filepath.Join(knowDir, "skills")
+		knowSkills, serr := discoverSkillsInventory(knowSkillsDir, "knowledge", opts.GrandfatheredSkills)
+		if serr != nil {
+			return Inventory{}, serr
+		}
+		inv.Skills = append(inv.Skills, knowSkills...)
+	}
+	if vendorDir != "" && !sameDir(knowSkillsDir, vendorDir) {
+		vendorSkills, serr := discoverSkillsInventory(vendorDir, "vendor", opts.GrandfatheredSkills)
+		if serr != nil {
+			return Inventory{}, serr
+		}
+		inv.Skills = append(inv.Skills, vendorSkills...)
+	}
+	sort.Slice(inv.Skills, func(i, j int) bool {
+		if inv.Skills[i].Name != inv.Skills[j].Name {
+			return inv.Skills[i].Name < inv.Skills[j].Name
+		}
+		return inv.Skills[i].Source < inv.Skills[j].Source
+	})
+
+	if knowDir != "" {
+		info, serr := os.Stat(knowDir)
+		if serr == nil {
+			if !info.IsDir() {
+				return Inventory{}, fmt.Errorf("knowledge: %s is not a directory", knowDir)
+			}
+			rep, lerr := LintKnowledgeDir(knowDir, opts)
+			if lerr != nil {
+				return Inventory{}, lerr
+			}
+			if rep.Errors == nil {
+				rep.Errors = []LintError{}
+			}
+			if rep.Warnings == nil {
+				rep.Warnings = []LintWarning{}
+			}
+			inv.Lint = rep
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return Inventory{}, fmt.Errorf("knowledge: stat %s: %w", knowDir, serr)
+		}
+	}
+
+	return inv, nil
+}
+
+func readRulesMap(baseDir string) (map[string]string, error) {
+	out := make(map[string]string)
+	if baseDir == "" {
+		return out, nil
+	}
+	rulesDir := filepath.Join(baseDir, "rules")
+	entries, err := os.ReadDir(rulesDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return out, nil
+		}
+		return nil, fmt.Errorf("knowledge: read rules dir %s: %w", rulesDir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		fullPath := filepath.Join(rulesDir, entry.Name())
+		info, serr := os.Stat(fullPath)
+		if serr != nil {
+			return nil, fmt.Errorf("knowledge: stat rule %s: %w", fullPath, serr)
+		}
+		if info.IsDir() {
+			continue
+		}
+		data, rerr := os.ReadFile(fullPath)
+		if rerr != nil {
+			return nil, fmt.Errorf("knowledge: read rule %s: %w", fullPath, rerr)
+		}
+		out[strings.TrimSuffix(entry.Name(), ".md")] = string(data)
+	}
+	return out, nil
+}
+
+func discoverSkillsInventory(dir, source string, grandfatheredSkills map[string]int) ([]SkillInventoryItem, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("knowledge: read skills dir %s: %w", dir, err)
+	}
+	out := make([]SkillInventoryItem, 0, len(entries))
+	for _, entry := range entries {
+		if !entry.IsDir() {
+			continue
+		}
+		skillName := entry.Name()
+		skillMD := filepath.Join(dir, skillName, "SKILL.md")
+		data, rerr := os.ReadFile(skillMD)
+		if rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				continue
+			}
+			return nil, fmt.Errorf("knowledge: read skill %s: %w", skillMD, rerr)
+		}
+		_, grandfathered := grandfatheredSkills[skillName]
+		out = append(out, SkillInventoryItem{
+			Name:          skillName,
+			Source:        source,
+			HasTriggerCue: hasSkillTriggerCue(string(data)),
+			Grandfathered: grandfathered,
+		})
+	}
+	return out, nil
+}
+
+func validateStagedKnowledgeMutation(
+	absKnow string,
+	knowExists bool,
+	configDir string,
+	opts LinterOptions,
+	mutate func(stageDir string) error,
+) (retErr error) {
+	stageDir, err := os.MkdirTemp("", "ace-knowledge-stage-*")
+	if err != nil {
+		return fmt.Errorf("knowledge: create staging dir: %w", err)
+	}
+	defer func() {
+		if rerr := os.RemoveAll(stageDir); rerr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("knowledge: remove staging dir: %w", rerr))
+		}
+	}()
+
+	if knowExists {
+		if err := copyDirForStaging(absKnow, stageDir); err != nil {
+			return err
+		}
+	}
+	if err := copyConfigFallbacksForStaging(stageDir, absKnow, configDir); err != nil {
+		return err
+	}
+	if err := mutate(stageDir); err != nil {
+		return err
+	}
+
+	rep, err := LintKnowledgeDir(stageDir, opts)
+	if err != nil {
+		return err
+	}
+	if len(rep.Errors) == 0 {
+		return nil
+	}
+	rewriteStagedLintPaths(&rep, stageDir, absKnow)
+	return rep.Err()
+}
+
+func copyDirForStaging(srcDir, dstDir string) error {
+	return filepath.WalkDir(srcDir, func(srcPath string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return fmt.Errorf("knowledge: walk %s for staging: %w", srcPath, walkErr)
+		}
+		rel, err := filepath.Rel(srcDir, srcPath)
+		if err != nil {
+			return fmt.Errorf("knowledge: rel %s for staging: %w", srcPath, err)
+		}
+		if rel == "." {
+			return nil
+		}
+		dstPath := filepath.Join(dstDir, rel)
+		if d.Type()&os.ModeSymlink != 0 {
+			target, rerr := os.Readlink(srcPath)
+			if rerr != nil {
+				return fmt.Errorf("knowledge: readlink %s for staging: %w", srcPath, rerr)
+			}
+			if serr := os.Symlink(target, dstPath); serr != nil {
+				return fmt.Errorf("knowledge: symlink %s in staging: %w", dstPath, serr)
+			}
+			return nil
+		}
+		if d.IsDir() {
+			if merr := os.MkdirAll(dstPath, 0o700); merr != nil {
+				return fmt.Errorf("knowledge: mkdir %s in staging: %w", dstPath, merr)
+			}
+			return nil
+		}
+		if !d.Type().IsRegular() {
+			return nil
+		}
+		info, ierr := d.Info()
+		if ierr != nil {
+			return fmt.Errorf("knowledge: stat %s for staging: %w", srcPath, ierr)
+		}
+		data, rerr := os.ReadFile(srcPath)
+		if rerr != nil {
+			return fmt.Errorf("knowledge: read %s for staging: %w", srcPath, rerr)
+		}
+		if werr := os.WriteFile(dstPath, data, 0o600); werr != nil {
+			return fmt.Errorf("knowledge: write %s in staging: %w", dstPath, werr)
+		}
+		if cerr := os.Chmod(dstPath, info.Mode().Perm()); cerr != nil {
+			return fmt.Errorf("knowledge: chmod %s in staging: %w", dstPath, cerr)
+		}
+		return nil
+	})
+}
+
+func copyConfigFallbacksForStaging(stageDir, absKnow, configDir string) error {
+	cfgDir := strings.TrimSpace(configDir)
+	if cfgDir == "" || sameDir(absKnow, cfgDir) {
+		return nil
+	}
+
+	stageOwner := filepath.Join(stageDir, "OWNER_PROFILE.md")
+	needOwnerFallback := false
+	if existingOwner, err := os.ReadFile(stageOwner); err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("knowledge: read staged owner profile: %w", err)
+		}
+		needOwnerFallback = true
+	} else if strings.TrimSpace(string(existingOwner)) == "" {
+		needOwnerFallback = true
+	}
+	if needOwnerFallback {
+		cfgOwner := filepath.Join(cfgDir, "OWNER_PROFILE.md")
+		data, err := os.ReadFile(cfgOwner)
+		if err == nil && strings.TrimSpace(string(data)) != "" {
+			if werr := writeStageFile(stageOwner, string(data)); werr != nil {
+				return werr
+			}
+		} else if err != nil && !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("knowledge: read config owner profile %s: %w", cfgOwner, err)
+		}
+	}
+
+	cfgRulesDir := filepath.Join(cfgDir, "rules")
+	entries, err := os.ReadDir(cfgRulesDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("knowledge: read config rules dir %s: %w", cfgRulesDir, err)
+	}
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".md") {
+			continue
+		}
+		srcPath := filepath.Join(cfgRulesDir, entry.Name())
+		info, serr := os.Stat(srcPath)
+		if serr != nil {
+			return fmt.Errorf("knowledge: stat config rule %s: %w", srcPath, serr)
+		}
+		if info.IsDir() {
+			continue
+		}
+		dstPath := filepath.Join(stageDir, "rules", entry.Name())
+		if _, lerr := os.Lstat(dstPath); lerr == nil {
+			continue
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			return fmt.Errorf("knowledge: lstat staged rule %s: %w", dstPath, lerr)
+		}
+		data, rerr := os.ReadFile(srcPath)
+		if rerr != nil {
+			return fmt.Errorf("knowledge: read config rule %s: %w", srcPath, rerr)
+		}
+		if werr := writeStageFile(dstPath, string(data)); werr != nil {
+			return werr
+		}
+	}
+	return nil
+}
+
+func writeStageFile(path, content string) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		return fmt.Errorf("knowledge: mkdir staging parent %s: %w", filepath.Dir(path), err)
+	}
+	if err := os.Remove(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("knowledge: clear staging file %s: %w", path, err)
+	}
+	if err := os.WriteFile(path, []byte(content), 0o644); err != nil {
+		return fmt.Errorf("knowledge: write staging file %s: %w", path, err)
+	}
+	return nil
+}
+
+func rewriteStagedLintPaths(report *LintReport, stageDir, absKnow string) {
+	absStage, err := filepath.Abs(stageDir)
+	if err != nil {
+		absStage = filepath.Clean(stageDir)
+	}
+	for i := range report.Errors {
+		p := report.Errors[i].Path
+		rel, rerr := filepath.Rel(absStage, p)
+		if rerr != nil {
+			continue
+		}
+		if rel == "." {
+			report.Errors[i].Path = absKnow
+			continue
+		}
+		if rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			report.Errors[i].Path = filepath.Join(absKnow, rel)
+		}
+	}
+}
+
+// WriteOwnerProfile validates content via a full staged LintKnowledgeDir check (enforcing
+// OWNER_PROFILE <= 800 tokens, joint always-on <= 2400 tokens across knowledgeDir + non-shadowed
+// configDir fallbacks, stale terms, secret markers, /tmp/ paths, and relative links) and
+// atomically commits <knowledgeDir>/OWNER_PROFILE.md.
+func WriteOwnerProfile(knowledgeDir, configDir, content string, opts LinterOptions) error {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return ErrKnowledgeDirUnset
+	}
+	if strings.TrimSpace(content) == "" {
+		return ErrEmptyOwnerProfile
+	}
+	absKnow, err := filepath.Abs(knowledgeDir)
+	if err != nil {
+		return fmt.Errorf("knowledge: abs knowledge dir: %w", err)
+	}
+	knowExists, evalRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
+	if err != nil {
+		return err
+	}
+	ownerPath := filepath.Join(absKnow, "OWNER_PROFILE.md")
+	if knowExists {
+		if _, ferr := verifyChildFileNotSymlink(evalRoot, ownerPath); ferr != nil {
+			return ferr
+		}
+	}
+
+	if err := validateStagedKnowledgeMutation(absKnow, knowExists, configDir, opts, func(stageDir string) error {
+		return writeStageFile(filepath.Join(stageDir, "OWNER_PROFILE.md"), content)
+	}); err != nil {
+		return err
+	}
+
+	if !knowExists {
+		if merr := os.MkdirAll(absKnow, 0o700); merr != nil {
+			return fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
+		}
+	}
+	_, lockedRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
+	if err != nil {
+		return err
+	}
+	if _, ferr := verifyChildFileNotSymlink(lockedRoot, ownerPath); ferr != nil {
+		return ferr
+	}
+	if werr := procutil.WriteFileAtomic(ownerPath, ".ace-owner-profile-*.tmp", []byte(content), 0o644); werr != nil {
+		return fmt.Errorf("knowledge: %w", werr)
+	}
+	return nil
+}
+
+// WriteRule validates name and content via a full staged LintKnowledgeDir check, ensures
+// <knowledgeDir>/rules/ exists, and atomically commits <knowledgeDir>/rules/<name>.md.
+func WriteRule(knowledgeDir, configDir, name, content string, opts LinterOptions) error {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return ErrKnowledgeDirUnset
+	}
+	cleanName, err := ValidateRuleName(name)
+	if err != nil {
+		return err
+	}
+	if strings.TrimSpace(content) == "" {
+		return errors.New("knowledge: rule content must be non-empty")
+	}
+	absKnow, err := filepath.Abs(knowledgeDir)
+	if err != nil {
+		return fmt.Errorf("knowledge: abs knowledge dir: %w", err)
+	}
+	knowExists, evalRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
+	if err != nil {
+		return err
+	}
+	rulesDir := filepath.Join(absKnow, "rules")
+	rulePath := filepath.Join(rulesDir, cleanName+".md")
+	if knowExists {
+		rulesExists, derr := verifyChildDirNotSymlink(evalRoot, rulesDir)
+		if derr != nil {
+			return derr
+		}
+		if rulesExists {
+			if _, ferr := verifyChildFileNotSymlink(evalRoot, rulePath); ferr != nil {
+				return ferr
+			}
+		}
+	}
+
+	if err := validateStagedKnowledgeMutation(absKnow, knowExists, configDir, opts, func(stageDir string) error {
+		return writeStageFile(filepath.Join(stageDir, "rules", cleanName+".md"), content)
+	}); err != nil {
+		return err
+	}
+
+	if !knowExists {
+		if merr := os.MkdirAll(absKnow, 0o700); merr != nil {
+			return fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
+		}
+	}
+	_, lockedRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
+	if err != nil {
+		return err
+	}
+	rulesExists, err := verifyChildDirNotSymlink(lockedRoot, rulesDir)
+	if err != nil {
+		return err
+	}
+	if !rulesExists {
+		if merr := os.MkdirAll(rulesDir, 0o755); merr != nil {
+			return fmt.Errorf("knowledge: mkdir rules dir: %w", merr)
+		}
+		if _, verr := verifyChildDirNotSymlink(lockedRoot, rulesDir); verr != nil {
+			return verr
+		}
+	}
+	if _, ferr := verifyChildFileNotSymlink(lockedRoot, rulePath); ferr != nil {
+		return ferr
+	}
+	if werr := procutil.WriteFileAtomic(rulePath, ".ace-rule-*.tmp", []byte(content), 0o644); werr != nil {
+		return fmt.Errorf("knowledge: %w", werr)
+	}
+	return nil
+}
+
+// DeleteRule removes <knowledgeDir>/rules/<name>.md after verifying symlink safety and
+// running a staged full-directory lint (restoring any <configDir>/rules/<name>.md fallback
+// in staging so broken links or budget regressions fail cleanly with 0 disk mutations).
+// Returns revertedToConfig=true when a <configDir> fallback rule remains active.
+func DeleteRule(knowledgeDir, configDir, name string, opts LinterOptions) (revertedToConfig bool, err error) {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return false, ErrKnowledgeDirUnset
+	}
+	cleanName, err := ValidateRuleName(name)
+	if err != nil {
+		return false, err
+	}
+	absKnow, err := filepath.Abs(knowledgeDir)
+	if err != nil {
+		return false, fmt.Errorf("knowledge: abs knowledge dir: %w", err)
+	}
+	knowExists, evalRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
+	if err != nil {
+		return false, err
+	}
+
+	hasConfigFallback := false
+	cfgRulePath := ""
+	if cfgDir := strings.TrimSpace(configDir); cfgDir != "" && !sameDir(absKnow, cfgDir) {
+		cfgRulePath = filepath.Join(cfgDir, "rules", cleanName+".md")
+		info, serr := os.Stat(cfgRulePath)
+		if serr == nil && !info.IsDir() {
+			hasConfigFallback = true
+		} else if serr != nil && !errors.Is(serr, os.ErrNotExist) {
+			return false, fmt.Errorf("knowledge: stat config rule %s: %w", cfgRulePath, serr)
+		}
+	}
+
+	missingErr := func() error {
+		if hasConfigFallback {
+			return fmt.Errorf("%w: %s", ErrConfigManagedRule, cleanName)
+		}
+		return fmt.Errorf("knowledge: rule %s: %w", cleanName, os.ErrNotExist)
+	}
+
+	if !knowExists {
+		return false, missingErr()
+	}
+	rulesDir := filepath.Join(absKnow, "rules")
+	rulesExists, err := verifyChildDirNotSymlink(evalRoot, rulesDir)
+	if err != nil {
+		return false, err
+	}
+	if !rulesExists {
+		return false, missingErr()
+	}
+	rulePath := filepath.Join(rulesDir, cleanName+".md")
+	ruleExists, err := verifyChildFileNotSymlink(evalRoot, rulePath)
+	if err != nil {
+		return false, err
+	}
+	if !ruleExists {
+		return false, missingErr()
+	}
+
+	if err := validateStagedKnowledgeMutation(absKnow, true, configDir, opts, func(stageDir string) error {
+		stageRule := filepath.Join(stageDir, "rules", cleanName+".md")
+		if rerr := os.Remove(stageRule); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+			return fmt.Errorf("knowledge: remove staged rule %s: %w", stageRule, rerr)
+		}
+		if hasConfigFallback {
+			cfgData, rerr := os.ReadFile(cfgRulePath)
+			if rerr != nil {
+				return fmt.Errorf("knowledge: read config fallback rule %s: %w", cfgRulePath, rerr)
+			}
+			if werr := writeStageFile(stageRule, string(cfgData)); werr != nil {
+				return werr
+			}
+		}
+		return nil
+	}); err != nil {
+		return false, err
+	}
+
+	if _, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow); verr != nil {
+		return false, verr
+	} else if _, derr := verifyChildDirNotSymlink(lockedRoot, rulesDir); derr != nil {
+		return false, derr
+	} else if _, ferr := verifyChildFileNotSymlink(lockedRoot, rulePath); ferr != nil {
+		return false, ferr
+	}
+
+	if rerr := os.Remove(rulePath); rerr != nil {
+		return false, fmt.Errorf("knowledge: remove rule %s: %w", rulePath, rerr)
+	}
+	return hasConfigFallback, nil
 }
