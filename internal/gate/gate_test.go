@@ -3910,3 +3910,162 @@ func TestLocalExecutorSetConcurrencyLimitsLive(t *testing.T) {
 		t.Fatalf("after ExecutionRouter.SetConcurrencyLimits(3, 2) = (%d, %d), want (3, 2)", l, h)
 	}
 }
+
+func TestACPReviewerAndVLMFencedJSONAndCitationRubric(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 6, 10, 12, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithClock(clock),
+		acp.WithManagerLimits(4, 0, 0, 0, 0),
+	)
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	extractPromptText := func(t *testing.T, capturePath string) string {
+		t.Helper()
+		raw, err := os.ReadFile(capturePath)
+		if err != nil {
+			t.Fatalf("read captured prompt %s: %v", capturePath, err)
+		}
+		var parts []string
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var wire acp.WireMessage
+			if jerr := json.Unmarshal([]byte(line), &wire); jerr != nil {
+				t.Fatalf("decode captured wire line: %v raw=%s", jerr, line)
+			}
+			if wire.Method != "session/prompt" {
+				continue
+			}
+			var params acp.SessionPromptParams
+			if perr := json.Unmarshal(wire.Params, &params); perr != nil {
+				t.Fatalf("decode session/prompt params: %v", perr)
+			}
+			for _, block := range params.Prompt {
+				if block.Type == "text" {
+					parts = append(parts, block.Text)
+				}
+			}
+		}
+		if len(parts) == 0 {
+			t.Fatalf("no session/prompt text captured in %s", capturePath)
+		}
+		return strings.Join(parts, "\n")
+	}
+
+	baseCfg := acp.SessionConfig{
+		ModelID:        "synth-reviewer-model",
+		RoleID:         config.RoleReviewer,
+		WorktreePath:   base,
+		RuntimeDir:     filepath.Join(base, "rt-fenced"),
+		SteerDir:       filepath.Join(base, "steer-fenced"),
+		UnattendedMode: true,
+	}
+
+	// 1. ACPReviewer.Review accepts pass verdict wrapped in ```json ... ``` fence and sends citation rubric.
+	revPassCapture := filepath.Join(base, "rev-pass-capture.jsonl")
+	revPassBin := writeMockSelectorACP(t, base, "mock-rev-pass.sh", "```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```", revPassCapture)
+	revPassCfg := baseCfg
+	revPassCfg.EngineID = "mock-rev-pass"
+	revPassCfg.EngineSpec = config.EngineSpec{Command: revPassBin}
+	revPass := &ACPReviewer{Manager: mgr, BaseCfg: revPassCfg}
+
+	revPassResp, err := revPass.Review(ctx, ReviewerRequest{
+		SessionID:    "s-fenced-rev-pass",
+		Stage:        1,
+		Round:        0,
+		ChangedFiles: []string{"internal/gate/reviewer.go"},
+		ChangedLines: 24,
+		Prompt:       "Stage 1 synthetic review prompt",
+	})
+	if err != nil {
+		t.Fatalf("ACPReviewer.Review (fenced pass): %v", err)
+	}
+	if revPassResp.Verdict != "pass" || len(revPassResp.Findings) != 0 {
+		t.Fatalf("ACPReviewer.Review (fenced pass) = %+v, want verdict=pass findings=[]", revPassResp)
+	}
+	revPrompt := extractPromptText(t, revPassCapture)
+	for _, want := range []string{
+		EvidenceDataBoundaryPrompt,
+		"Eliminate implementer bias",
+		"exact file paths and line numbers",
+	} {
+		if !strings.Contains(revPrompt, want) {
+			t.Fatalf("ACPReviewer.Review prompt missing %q:\n%s", want, revPrompt)
+		}
+	}
+
+	// 2. ACPReviewer.Review accepts fail verdict with findings wrapped in ```json ... ``` fence.
+	revFailCapture := filepath.Join(base, "rev-fail-capture.jsonl")
+	revFailBin := writeMockSelectorACP(t, base, "mock-rev-fail.sh", "```json\n{\"verdict\":\"fail\",\"findings\":[\"internal/gate/reviewer.go:328 missing bounds check\"]}\n```", revFailCapture)
+	revFailCfg := baseCfg
+	revFailCfg.EngineID = "mock-rev-fail"
+	revFailCfg.EngineSpec = config.EngineSpec{Command: revFailBin}
+	revFail := &ACPReviewer{Manager: mgr, BaseCfg: revFailCfg}
+
+	revFailResp, err := revFail.Review(ctx, ReviewerRequest{
+		SessionID:    "s-fenced-rev-fail",
+		Stage:        2,
+		Round:        1,
+		ChangedFiles: []string{"internal/gate/reviewer.go"},
+		ChangedLines: 24,
+		Prompt:       "Stage 2 synthetic review prompt",
+	})
+	if err != nil {
+		t.Fatalf("ACPReviewer.Review (fenced fail): %v", err)
+	}
+	if revFailResp.Verdict != "fail" || len(revFailResp.Findings) != 1 || revFailResp.Findings[0] != "internal/gate/reviewer.go:328 missing bounds check" {
+		t.Fatalf("ACPReviewer.Review (fenced fail) = %+v, want parsed finding inside fence", revFailResp)
+	}
+
+	// 3. ACPVLMInspector.Inspect accepts pass verdict wrapped in ```json ... ``` fence.
+	vlmPassCapture := filepath.Join(base, "vlm-pass-capture.jsonl")
+	vlmPassBin := writeMockSelectorACP(t, base, "mock-vlm-pass.sh", "```json\n{\"verdict\":\"pass\",\"findings\":[]}\n```", vlmPassCapture)
+	vlmPassCfg := baseCfg
+	vlmPassCfg.EngineID = "mock-vlm-pass"
+	vlmPassCfg.EngineSpec = config.EngineSpec{Command: vlmPassBin}
+	vlmPass := &ACPVLMInspector{Manager: mgr, BaseCfg: vlmPassCfg}
+
+	vlmPassResp, err := vlmPass.Inspect(ctx, visual.VLMRequest{
+		CheckName: "synth-layout-pass",
+		Round:     0,
+		Images: []visual.VLMImage{
+			{MIMEType: "image/png", Data: []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ACPVLMInspector.Inspect (fenced pass): %v", err)
+	}
+	if vlmPassResp.Verdict != visual.VerdictPass || len(vlmPassResp.Findings) != 0 {
+		t.Fatalf("ACPVLMInspector.Inspect (fenced pass) = %+v, want verdict=pass findings=[]", vlmPassResp)
+	}
+
+	// 4. ACPVLMInspector.Inspect accepts fail verdict with findings wrapped in ```json ... ``` fence.
+	vlmFailCapture := filepath.Join(base, "vlm-fail-capture.jsonl")
+	vlmFailBin := writeMockSelectorACP(t, base, "mock-vlm-fail.sh", "```json\n{\"verdict\":\"fail\",\"findings\":[\"header overlaps toolbar at narrow width\"]}\n```", vlmFailCapture)
+	vlmFailCfg := baseCfg
+	vlmFailCfg.EngineID = "mock-vlm-fail"
+	vlmFailCfg.EngineSpec = config.EngineSpec{Command: vlmFailBin}
+	vlmFail := &ACPVLMInspector{Manager: mgr, BaseCfg: vlmFailCfg}
+
+	vlmFailResp, err := vlmFail.Inspect(ctx, visual.VLMRequest{
+		CheckName: "synth-layout-fail",
+		Round:     1,
+		Images: []visual.VLMImage{
+			{MIMEType: "image/png", Data: []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'}},
+		},
+	})
+	if err != nil {
+		t.Fatalf("ACPVLMInspector.Inspect (fenced fail): %v", err)
+	}
+	if vlmFailResp.Verdict != visual.VerdictFail || len(vlmFailResp.Findings) != 1 || vlmFailResp.Findings[0] != "header overlaps toolbar at narrow width" {
+		t.Fatalf("ACPVLMInspector.Inspect (fenced fail) = %+v, want parsed finding inside fence", vlmFailResp)
+	}
+	if mgr.ForkCount() != 0 {
+		t.Fatalf("expected 0 session forks for reviewer/VLM calls, got %d", mgr.ForkCount())
+	}
+}
