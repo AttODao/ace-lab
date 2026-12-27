@@ -193,18 +193,26 @@
         <div class="flow-shell">
           <div class="flow-toolbar" id="flow-toolbar">
             <div class="flow-toolbar-left">
-              <button type="button" class="filter-dropdown-btn flow-run-btn" id="flow-run-btn" aria-label="Select flow run" aria-haspopup="listbox" aria-expanded="false">
+              <button type="button" class="filter-dropdown-btn flow-run-btn" id="flow-run-btn" aria-label="Select flow run" data-i18n-aria="flow.select_run" aria-haspopup="listbox" aria-expanded="false">
                 <span class="filter-dropdown-left" id="flow-run-label" data-i18n="flow.no_runs">No flow runs</span>
                 <span data-ico="chevron-down" data-size="13"></span>
               </button>
               <span class="flow-meta-label tabular" id="flow-run-meta"></span>
+              <div class="seg-group flow-filter-group" id="flow-filter-group" role="radiogroup" aria-label="Filter flow tracks" data-i18n-aria="flow.filter_aria">
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-action="flow-set-filter" data-filter="all" data-i18n="flow.filter_all">All</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-action="flow-set-filter" data-filter="active" data-i18n="flow.filter_active">Active</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-action="flow-set-filter" data-filter="failed" data-i18n="flow.filter_failed">Failed</button>
+              </div>
             </div>
-            <button type="button" class="btn primary sm" id="new-flow-btn" data-action="open-flow-create" aria-label="Create new Flow DAG" data-i18n-aria="flow.create_flow">
-              <span data-ico="plus" data-size="14"></span>
-              <span data-i18n="flow.new_flow">New Flow</span>
-            </button>
+            <div class="flow-toolbar-right">
+              <div class="flow-toolbar-run-actions" id="flow-toolbar-run-actions"></div>
+              <button type="button" class="btn primary sm" id="new-flow-btn" data-action="open-flow-create" aria-label="Create new Flow DAG" data-i18n-aria="flow.create_flow">
+                <span data-ico="plus" data-size="14"></span>
+                <span data-i18n="flow.new_flow">New Flow</span>
+              </button>
+            </div>
           </div>
-          <div class="flow-body">
+          <div class="flow-body" id="flow-body">
             <div class="dag-canvas-stage">
               <div class="dag-canvas" id="dag-canvas">
                 <div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>
@@ -216,6 +224,21 @@
             </div>
             <div class="split-resizer" id="inspector-resizer" role="separator" aria-orientation="vertical" aria-label="Resize node inspector" title="Drag to resize · Double-click to reset" hidden></div>
             <aside class="drawer-panel" id="node-inspector" aria-label="Node Inspector" hidden></aside>
+          </div>
+          <div class="flow-quick-bar" id="flow-quick-bar" aria-label="Quick launch flow" data-i18n-aria="flow.quick_bar_aria">
+            <button type="button" class="filter-dropdown-btn flow-quick-proj-btn" id="flow-quick-proj-btn" data-action="open-flow-quick-project" aria-label="Select project for quick launch" data-i18n-aria="flow.quick_project_aria" aria-haspopup="listbox" aria-expanded="false">
+              <span class="filter-dropdown-left" id="flow-quick-proj-label"><span class="monogram" data-tone="neutral">GN</span><span>General</span></span>
+              <span data-ico="chevron-down" data-size="12"></span>
+            </button>
+            <div class="seg-group flow-quick-kind-group" id="flow-quick-kind-group" role="radiogroup" aria-label="Node execution kind" data-i18n-aria="flow.quick_kind_aria">
+              <button type="button" class="seg-btn active" id="flow-quick-kind-agent" role="radio" aria-checked="true" data-action="flow-quick-kind" data-kind="agent" data-i18n="flow.quick_kind_agent">Agent</button>
+              <button type="button" class="seg-btn" id="flow-quick-kind-exec" role="radio" aria-checked="false" data-action="flow-quick-kind" data-kind="exec" data-i18n="flow.quick_kind_exec">Exec</button>
+            </div>
+            <input type="text" class="flow-quick-input" id="flow-quick-input" placeholder="Launch a concurrent agent task…" aria-label="Quick launch task or command" data-i18n-placeholder="flow.quick_placeholder_agent" data-i18n-aria="flow.quick_input_aria" autocomplete="off" />
+            <button type="button" class="btn primary sm" id="flow-quick-run-btn" data-action="flow-quick-run" aria-label="Launch quick flow" data-i18n-aria="flow.quick_run_aria">
+              <span data-ico="zap" data-size="13"></span>
+              <span data-i18n="flow.quick_run">Run</span>
+            </button>
           </div>
         </div>
       </section>
