@@ -97,6 +97,12 @@
         flowBtn.setAttribute('aria-pressed', state.hideFlowSessions ? 'true' : 'false');
       }
     }
+    const mgrBtn = el('manage-projects-btn');
+    if (mgrBtn && typeof mgrBtn.setAttribute === 'function') {
+      const mgrLabel = tr('projects.manage', 'Manage projects');
+      mgrBtn.setAttribute('aria-label', mgrLabel);
+      mgrBtn.setAttribute('title', mgrLabel);
+    }
     const clr = el('search-clear-btn');
     if (clr) {
       clr.hidden = !state.searchQuery.trim();
@@ -235,6 +241,7 @@
             <span class="filter-dropdown-left">${projectFilterLabelHTML()}</span>
             ${ico('chevron-down', 13)}
           </button>
+          <button type="button" class="proj-mgr-btn" data-action="open-projects-modal" aria-label="${esc(tr('projects.manage', 'Manage projects'))}" title="${esc(tr('projects.manage', 'Manage projects'))}">${ico('folder', 14)}</button>
           <button type="button" class="btn ghost sm flow-sess-toggle${state.hideFlowSessions ? ' is-hiding' : ''}" data-action="toggle-flow-sessions" aria-pressed="${state.hideFlowSessions ? 'true' : 'false'}" aria-label="${esc(t('sidebar.toggle_flow_sessions'))}" title="${esc(t('sidebar.toggle_flow_sessions_title'))}">${ico('flow', 13)}<span>${esc(flowToggleLabel())}</span></button>
         </div>
         <div class="sb-sections">${sectionsHTML}</div>`;

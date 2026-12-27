@@ -22,6 +22,14 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
   }
 
+  function tr(key, fallback) {
+    if (typeof AceLab.t === 'function') {
+      const val = AceLab.t(key);
+      if (val && val !== key) return val;
+    }
+    return fallback !== undefined ? String(fallback) : String(key);
+  }
+
   function safeSetAttr(node, name, val) {
     if (node && typeof node.setAttribute === 'function') {
       node.setAttribute(name, val);
@@ -181,6 +189,8 @@
         parts.push(item(p.monogram, `${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)} (${cnt})</span>`, hint, state.projectFilter === p.monogram));
       });
     }
+    parts.push('<div class="menu-sep"></div>');
+    parts.push(`<button type="button" class="menu-item" data-action="open-projects-modal"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('projects.manage', 'Manage projects…'))}</span></span></button>`);
     openPopover('project-filter', parts.join(''), {
       anchorEl: anchorEl || el('project-filter-btn'),
       placement: 'bottom-start',
@@ -192,10 +202,12 @@
   function openHeaderProjectPopover(anchorEl, targetSid) {
     const sess = targetSid ? findSessionByID(targetSid) : activeSessionObj();
     const anchor = anchorEl || el('hdr-proj-btn');
+    const manageRow = `<div class="menu-sep"></div>
+      <button type="button" class="menu-item" data-action="open-projects-modal"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('projects.manage', 'Manage projects…'))}</span></span></button>`;
     if (!sess) {
       const html = `<div class="popover-card-pad">
         <div class="sb-empty">Send the first message to materialize this draft session before linking or promoting repos.</div>
-      </div>`;
+      </div>${manageRow}`;
       openPopover('project-link', html, { anchorEl: anchor, placement: 'bottom-start', width: 292, role: 'dialog', focusFirst: false });
       return;
     }
@@ -228,7 +240,7 @@
     <div class="popover-checks-wrap">${linkChecks || '<div class="sb-empty">No other projects configured.</div>'}</div>
     <div class="popover-card-pad">
       <button type="button" class="btn primary sm" data-action="save-project-link" data-sid="${esc(sess.id)}">Apply links</button>
-    </div>`;
+    </div>${manageRow}`;
     openPopover('project-link', html, { anchorEl: anchor, placement: 'bottom-start', width: 320, role: 'dialog', focusFirst: false });
   }
 

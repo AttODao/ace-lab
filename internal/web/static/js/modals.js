@@ -11,6 +11,17 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
   }
 
+  function tr(key, fallback) {
+    if (typeof AceLab.t === 'function') {
+      const val = AceLab.t(key);
+      if (val && val !== key) return val;
+    }
+    return fallback !== undefined ? String(fallback) : String(key);
+  }
+
+  let creatingProject = false;
+  const deletingProjects = new Set();
+
   function modalCloseBtnHTML() {
     return `<button type="button" class="close-btn" data-action="close-modal" aria-label="Close modal">${ico('close', 18)}</button>`;
   }
@@ -84,7 +95,7 @@
     renderPaletteSessionsList(raw.filter(isSessionVisibleInList), q);
   }
 
-  /* Strictly 6 Centered Modals: lightbox, palette, rewind, flow-create, file-preview, auth */
+  /* Centered Modals: lightbox, palette, rewind, flow-create, file-preview, projects, auth */
   AceLab.registerModal('rewind', {
     render: async (extra) => {
       const sess = activeSessionObj();
@@ -145,7 +156,6 @@
   AceLab.registerModal('palette', {
     topAligned: true,
     render: () => {
-      const tr = (k) => (typeof AceLab.t === 'function' ? AceLab.t(k) : k);
       const draftsHTML = buildPaletteDraftsHTML('');
       const sessions = visibleSessionsFlat().slice(0, 8);
       const sessHTML = sessions.map((s) => `<button type="button" class="menu-item" data-action="palette-select-session" data-sid="${esc(s.id)}">
@@ -160,6 +170,7 @@
         <label class="modal-check-row"><input type="checkbox" id="palette-hide-flow-cb"${state.hideFlowSessions ? ' checked' : ''} /><span>Hide flow worker sessions</span></label>
         <div class="menu-section-label">COMMANDS</div>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new"><span class="menu-item-left">${ico('plus', 15)}<span>New Session</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="projects"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('palette.manage_projects', 'Manage Projects…'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="files"><span class="menu-item-left">${ico('folder', 15)}<span>Browse Workspace Files</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new-flow"><span class="menu-item-left">${ico('flow', 15)}<span>Create &amp; Run Flow DAG</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="flow"><span class="menu-item-left">${ico('flow', 15)}<span>Open Flow DAG</span></span></button>
@@ -233,6 +244,93 @@
     },
     onOpen: (box) => {
       const target = typeof box.querySelector === 'function' ? box.querySelector('#flow-create-prompt, #flow-create-title') : null;
+      if (target && typeof target.focus === 'function') {
+        target.focus();
+      }
+    }
+  });
+
+  AceLab.registerModal('projects', {
+    wide: true,
+    render: () => {
+      const projects = orderedProjects();
+      const rowsHTML = projects.length
+        ? projects.map((p) => {
+          const defaultLinks = Array.isArray(p.default_linked_project_ids)
+            ? p.default_linked_project_ids.filter(Boolean)
+            : [];
+          const linksHTML = defaultLinks.length > 0
+            ? `<div class="row-sub">links: ${esc(defaultLinks.join(', '))}</div>`
+            : '';
+          return `<div class="proj-mgr-row">
+            <div class="proj-mgr-meta">
+              <div class="proj-mgr-head">${monogramHTML(p.monogram, p.accent_token)}<strong>${esc(p.display_name)}</strong><span class="row-sub">(${esc(p.id)})</span></div>
+              <div class="proj-mgr-path">${esc(p.root_path)}</div>
+              ${linksHTML}
+            </div>
+            <div class="btn-row">
+              <button type="button" class="btn soft-red sm" data-action="delete-project" data-project-id="${esc(p.id)}" data-armed="0">${ico('trash', 13)}<span>${esc(tr('projects.delete_btn', 'Delete'))}</span></button>
+            </div>
+          </div>`;
+        }).join('')
+        : `<div class="sb-empty">${esc(tr('projects.empty', 'No projects registered yet.'))}</div>`;
+
+      const defaultLinksSection = projects.length > 0
+        ? `<div class="menu-section-label">${esc(tr('projects.default_links_label', 'Default linked projects (optional)'))}</div>
+          <div class="popover-checks-wrap">${projects.map((p) => `<label class="modal-check-row"><input type="checkbox" name="proj-add-default-link" value="${esc(p.id)}" />${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)}</span></label>`).join('')}</div>`
+        : '';
+
+      return `<div class="modal-title" id="modal-title-heading"><span>${esc(tr('projects.manage_title', 'Manage Projects'))}</span>${modalCloseBtnHTML()}</div>
+        <div class="proj-mgr-list">${rowsHTML}</div>
+        <div class="proj-mgr-form">
+          <div class="menu-section-label">${esc(tr('projects.add_title', 'Add Project'))}</div>
+          <label class="row-sub" for="proj-add-name">${esc(tr('projects.name_label', 'Display name'))}</label>
+          <input type="text" class="modal-input" id="proj-add-name" placeholder="${esc(tr('projects.name_placeholder', 'e.g. My App'))}" autocomplete="off" required />
+          <label class="row-sub" for="proj-add-path">${esc(tr('projects.path_label', 'Root path'))}</label>
+          <input type="text" class="modal-input" id="proj-add-path" placeholder="${esc(tr('projects.path_placeholder', '/path/to/workspace/repo'))}" autocomplete="off" required />
+          <div class="proj-mgr-grid">
+            <div>
+              <label class="row-sub" for="proj-add-id">${esc(tr('projects.id_label', 'Project ID (optional)'))}</label>
+              <input type="text" class="modal-input" id="proj-add-id" placeholder="${esc(tr('projects.id_placeholder', 'auto-derived'))}" autocomplete="off" />
+            </div>
+            <div>
+              <label class="row-sub" for="proj-add-mono">${esc(tr('projects.mono_label', 'Monogram (optional, 2–3 letters)'))}</label>
+              <input type="text" class="modal-input" id="proj-add-mono" placeholder="${esc(tr('projects.mono_placeholder', 'auto-derived'))}" maxlength="3" autocomplete="off" />
+            </div>
+            <div>
+              <label class="row-sub" for="proj-add-accent">${esc(tr('projects.accent_label', 'Accent color'))}</label>
+              <select class="proj-select" id="proj-add-accent">
+                <option value="aqua">aqua</option>
+                <option value="green">green</option>
+                <option value="blue">blue</option>
+                <option value="yellow">yellow</option>
+                <option value="orange">orange</option>
+                <option value="purple">purple</option>
+                <option value="red">red</option>
+                <option value="neutral">neutral</option>
+              </select>
+            </div>
+            <div>
+              <label class="row-sub" for="proj-add-category">${esc(tr('projects.category_label', 'Category'))}</label>
+              <select class="proj-select" id="proj-add-category">
+                <option value="app">app</option>
+                <option value="os">os</option>
+                <option value="hw">hw</option>
+                <option value="game">game</option>
+                <option value="personal">personal</option>
+              </select>
+            </div>
+          </div>
+          ${defaultLinksSection}
+          <div class="row-sub modal-error" id="proj-add-error" role="alert"></div>
+          <div class="btn-row modal-foot">
+            <button type="button" class="btn ghost" data-action="close-modal">${esc(tr('common.cancel', 'Cancel'))}</button>
+            <button type="button" class="btn primary" id="proj-add-submit" data-action="submit-create-project">${ico('plus', 14)}<span>${esc(tr('projects.add_btn', 'Add project'))}</span></button>
+          </div>
+        </div>`;
+    },
+    onOpen: (box) => {
+      const target = typeof box.querySelector === 'function' ? box.querySelector('#proj-add-name, input, button') : null;
       if (target && typeof target.focus === 'function') {
         target.focus();
       }
@@ -382,11 +480,146 @@
         showToast(err.message || 'Failed to start flow', true);
       });
     },
+    'open-projects-modal': () => {
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      openModal('projects').catch((err) => showToast(err.message, true));
+    },
+    'submit-create-project': () => {
+      if (creatingProject) return;
+      const errNode = el('proj-add-error');
+      if (errNode) errNode.textContent = '';
+      const nameEl = el('proj-add-name');
+      const pathEl = el('proj-add-path');
+      const idEl = el('proj-add-id');
+      const monoEl = el('proj-add-mono');
+      const accentEl = el('proj-add-accent');
+      const catEl = el('proj-add-category');
+      const submitBtn = el('proj-add-submit');
+
+      const displayName = nameEl ? nameEl.value.trim() : '';
+      const rootPath = pathEl ? pathEl.value.trim() : '';
+      if (!displayName || !rootPath) {
+        if (errNode) errNode.textContent = tr('projects.required_error', 'Display name and root path are required.');
+        return;
+      }
+
+      const payload = {
+        display_name: displayName,
+        root_path: rootPath
+      };
+      const projectID = idEl ? idEl.value.trim() : '';
+      if (projectID) payload.id = projectID;
+      const monogram = monoEl ? monoEl.value.trim().toUpperCase() : '';
+      if (monogram) payload.monogram = monogram;
+      const accent = accentEl ? accentEl.value.trim() : '';
+      if (accent) payload.accent_token = accent;
+      const category = catEl ? catEl.value.trim() : '';
+      if (category) payload.category_glyph = category;
+
+      const scope = el('modal-box') || document;
+      let checkedNodes = scope && typeof scope.querySelectorAll === 'function'
+        ? Array.from(scope.querySelectorAll('input[name="proj-add-default-link"]:checked'))
+        : [];
+      if (checkedNodes.length === 0 && scope !== document && typeof document.querySelectorAll === 'function') {
+        checkedNodes = Array.from(document.querySelectorAll('input[name="proj-add-default-link"]:checked'));
+      }
+      const defaultLinks = checkedNodes
+        .map((cb) => String((cb && cb.value) || '').trim())
+        .filter(Boolean);
+      if (defaultLinks.length > 0) {
+        payload.default_linked_project_ids = defaultLinks;
+      }
+
+      creatingProject = true;
+      if (submitBtn) submitBtn.disabled = true;
+      apiFetch('/api/v1/projects', { method: 'POST', json: payload }).then((res) => {
+        if (res && Array.isArray(res.projects)) {
+          state.projects = res.projects;
+        } else if (res && res.project && res.project.id) {
+          state.projects = (Array.isArray(state.projects) ? state.projects : [])
+            .filter((p) => p && p.id !== res.project.id)
+            .concat([res.project]);
+        }
+        if (state.settingsPayload && state.settingsPayload.system_info) {
+          state.settingsPayload.system_info.projects_count = Array.isArray(state.projects) ? state.projects.length : 0;
+        }
+        if (nameEl) nameEl.value = '';
+        if (pathEl) pathEl.value = '';
+        if (idEl) idEl.value = '';
+        if (monoEl) monoEl.value = '';
+        if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+        if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+        if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
+          AceLab.renderSettingsView();
+        }
+        showToast(tr('projects.added_toast', 'Project added'));
+        openModal('projects').catch((err) => showToast(err.message, true));
+      }).catch((err) => {
+        const msg = (err && err.message) || tr('projects.add_error', 'Failed to add project');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+      }).finally(() => {
+        creatingProject = false;
+        if (submitBtn) submitBtn.disabled = false;
+      });
+    },
+    'delete-project': (target) => {
+      const projectID = target && target.dataset ? String(target.dataset.projectId || '').trim() : '';
+      if (!projectID) return;
+      if (target.dataset.armed !== '1') {
+        target.dataset.armed = '1';
+        target.innerHTML = `${ico('trash', 13)}<span>${esc(tr('projects.delete_confirm', 'Confirm?'))}</span>`;
+        return;
+      }
+      if (deletingProjects.has(projectID)) return;
+      const errNode = el('proj-add-error');
+      if (errNode) errNode.textContent = '';
+      const prevProj = projectByID(projectID);
+      deletingProjects.add(projectID);
+      target.disabled = true;
+      apiFetch(`/api/v1/projects/${encodeURIComponent(projectID)}`, { method: 'DELETE' }).then((res) => {
+        if (res && Array.isArray(res.projects)) {
+          state.projects = res.projects;
+        } else {
+          state.projects = (Array.isArray(state.projects) ? state.projects : []).filter((p) => p && p.id !== projectID);
+        }
+        if (
+          state.projectFilter !== 'ALL' &&
+          state.projectFilter !== 'GENERAL' &&
+          (state.projectFilter === projectID ||
+            (prevProj && state.projectFilter === prevProj.monogram) ||
+            !state.projects.some((p) => p && p.monogram === state.projectFilter))
+        ) {
+          state.projectFilter = 'ALL';
+        }
+        if (state.settingsPayload && state.settingsPayload.system_info) {
+          state.settingsPayload.system_info.projects_count = Array.isArray(state.projects) ? state.projects.length : 0;
+        }
+        if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+        if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+        if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
+          AceLab.renderSettingsView();
+        }
+        showToast(tr('projects.deleted_toast', 'Project deleted'));
+        openModal('projects').catch((err) => showToast(err.message, true));
+      }).catch((err) => {
+        target.dataset.armed = '0';
+        target.innerHTML = `${ico('trash', 13)}<span>${esc(tr('projects.delete_btn', 'Delete'))}</span>`;
+        const msg = (err && err.message) || tr('projects.delete_error', 'Failed to delete project');
+        if (errNode) errNode.textContent = msg;
+        showToast(msg, true);
+      }).finally(() => {
+        deletingProjects.delete(projectID);
+        target.disabled = false;
+      });
+    },
     'palette-cmd': (target) => {
       const cmd = target.dataset.cmd;
       if (cmd === 'new') {
         closeModal();
         AceLab.openNewDropdown(el('new-session-btn'));
+      } else if (cmd === 'projects') {
+        openModal('projects').catch((err) => showToast(err.message, true));
       } else if (cmd === 'files') {
         closeModal();
         AceLab.switchView('chat');
