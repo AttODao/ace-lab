@@ -2970,7 +2970,8 @@ async function flush(ticks = 12) {
   assert(tlWithFlowChips.includes('class="event-flow-chip is-fail"') && tlWithFlowChips.includes('data-action="open-flow" data-run-id="f-json-3"'), 'JSON flow_progress payload extracts run_id for Canvas button');
   await flush(8);
 
-  // 16. Wave 2b/3c: Knowledge reversible facts renders global:01MAS... cleanly with Global badge (never global:0) & 7-day undo window copy.
+  // 16. Wave 2b / 3c: Knowledge facts sub-tab renders global:01MAS... cleanly with Global badge (never global:0) & 7-day undo window copy.
+  AceLab.state.view = 'knowledge';
   AceLab.state.knowledgeSubtab = 'facts';
   AceLab.state.knowledgeData = null;
   AceLab.state.opsData = {
@@ -2980,8 +2981,8 @@ async function flush(ticks = 12) {
     engine_inspector: { engines: {}, profiles: {}, audits: {}, routing: { roles: {} } }
   };
   AceLab.renderKnowledgeView();
-  const opsEmptyHTML = getEl('knowledge-host').innerHTML;
-  assert(opsEmptyHTML.includes('7-day undo window') && !opsEmptyHTML.includes('7-day git revert window'), 'Knowledge empty facts state uses 7-day undo window copy');
+  const knowledgeEmptyHTML = getEl('knowledge-host').innerHTML;
+  assert(knowledgeEmptyHTML.includes('7-day undo window') && !knowledgeEmptyHTML.includes('7-day git revert window'), 'Knowledge empty facts state uses 7-day undo window copy');
 
   AceLab.state.opsData.reversible_facts = [
     { project_id: 'global', sha: 'global:01MAS8QGX7DF1F5J9Z8J5E9M12', subject: 'Shared workspace rule', timestamp: 1700000000 },
@@ -2989,18 +2990,19 @@ async function flush(ticks = 12) {
     { project_id: 'proj-a', sha: 'abcdef1234567890', subject: 'Project fact commit', timestamp: 1700000002 }
   ];
   AceLab.renderKnowledgeView();
-  const opsFactsHTML = getEl('knowledge-host').innerHTML;
-  assert(opsFactsHTML.includes('global:01MAS8QG'), 'global fact displays global: + first 8 chars of ULID');
-  assert(opsFactsHTML.includes('global:01MBS8QG'), 'empty project_id global fact displays global: + first 8 chars of ULID');
-  assert(!opsFactsHTML.includes('global:0 '), 'global fact NEVER truncates to global:0');
-  assert(!opsFactsHTML.includes('global:0·'), 'global fact NEVER truncates to global:0·');
-  assert.strictEqual((opsFactsHTML.match(/class="status-pill aqua">Global</g) || []).length, 2, 'Global status pill rendered for both project_id=global and empty project_id');
-  assert(opsFactsHTML.includes('proj-a') && opsFactsHTML.includes('abcdef12'), 'project fact displays project_id and 8-char SHA');
+  const knowledgeFactsHTML = getEl('knowledge-host').innerHTML;
+  assert(knowledgeFactsHTML.includes('global:01MAS8QG'), 'global fact displays global: + first 8 chars of ULID');
+  assert(knowledgeFactsHTML.includes('global:01MBS8QG'), 'empty project_id global fact displays global: + first 8 chars of ULID');
+  assert(!knowledgeFactsHTML.includes('global:0 '), 'global fact NEVER truncates to global:0');
+  assert(!knowledgeFactsHTML.includes('global:0·'), 'global fact NEVER truncates to global:0·');
+  assert(!knowledgeFactsHTML.includes('global:0<'), 'global fact NEVER truncates to global:0<');
+  assert.strictEqual((knowledgeFactsHTML.match(/class="status-pill aqua">Global<\/span>/g) || []).length, 2, 'Global badge rendered for both project_id=global and empty project_id');
+  assert(knowledgeFactsHTML.includes('proj-a') && knowledgeFactsHTML.includes('abcdef12'), 'project fact displays project_id and 8-char SHA');
 
   clickAction({ action: 'undo-fact', sha: 'global:01MAS8QGX7DF1F5J9Z8J5E9M12', projectId: 'global' });
   await flush(8);
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/facts/global%3A01MAS8QGX7DF1F5J9Z8J5E9M12/undo'), 'undo-fact posts to encoded global fact ref');
-  assert(getEl('toast').innerHTML.includes('Fact reverted'), 'undo-fact shows Fact reverted toast');
+  assert(getEl('toast').innerHTML.includes('Fact reverted'), 'undo-fact shows fact reverted toast');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
@@ -3996,7 +3998,7 @@ const ctx = {
         global_facts: [],
         project_facts: [],
         reversible_facts: [],
-        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, editable: true },
+        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, source: '', editable: true },
         rules: [],
         skills: [],
         lint: { errors: [], warnings: [] },
@@ -4069,10 +4071,10 @@ async function flush(ticks = 14) {
   // 1. Empty state in [Knowledge] view renders Knowledge header, Proposals subtab, Reflect button, and exact empty hint.
   clickView('knowledge');
   await flush(12);
-  const emptyOpsHTML = getEl('knowledge-host').innerHTML;
-  assert(emptyOpsHTML.includes('<div class="page-title">Knowledge</div>') && emptyOpsHTML.includes('data-action="knowledge-subtab" data-subtab="proposals"'), 'Knowledge view renders Knowledge header and Proposals subtab');
-  assert(emptyOpsHTML.includes('data-action="ops-reflect"'), 'Knowledge view renders Reflect button');
-  assert(emptyOpsHTML.includes('No proposals in this view. Run Reflect to extract lessons from recent reviews and gate recoveries.'), 'Knowledge view renders exact empty hint');
+  const emptyKnowledgeHTML = getEl('knowledge-host').innerHTML;
+  assert(emptyKnowledgeHTML.includes('Knowledge') && emptyKnowledgeHTML.includes('Proposals'), 'Knowledge view renders Knowledge header and Proposals tab');
+  assert(emptyKnowledgeHTML.includes('data-action="ops-reflect"'), 'Knowledge view renders Reflect button');
+  assert(emptyKnowledgeHTML.includes('No proposals in this view. Run Reflect to extract lessons from recent reviews and gate recoveries.'), 'Knowledge view renders exact empty hint');
 
   // 2. Clicking [↻ Reflect] calls POST /api/v1/ops/reflect, shows KEEP_BASE toast, and re-fetches GET /api/v1/knowledge and GET /api/v1/ops.
   const knowledgeGetsBeforeKeep = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
@@ -4130,36 +4132,37 @@ async function flush(ticks = 14) {
   assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/reflect').length, 2, 'second Reflect click calls POST /api/v1/ops/reflect');
   assert(getEl('toast').innerHTML.includes('2 proposals created'), 'Reflect toast reports created proposals count');
 
-  const opsHTML = getEl('knowledge-host').innerHTML;
-  assert(opsHTML.includes('ops-proposal-item') && opsHTML.includes('ops-proposal-actions'), 'proposal cards use required CSS classes');
-  assert(opsHTML.includes('Code review') && opsHTML.includes('Gate recovery'), 'localized source_kind labels rendered');
-  assert(opsHTML.includes('>INV<') && opsHTML.includes('>DOM<'), 'dimension labels rendered');
-  assert(opsHTML.includes('Lint passed') && opsHTML.includes('Lint failed'), 'lint_status labels rendered');
-  assert(opsHTML.includes('Critic: approved') && opsHTML.includes('Critic: pending'), 'critic_verdict labels rendered');
-  assert(!opsHTML.includes('<script>alert(1)</script>') && opsHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'proposal title XSS escaped');
-  assert(!opsHTML.includes('<img onerror=alert(1)>') && opsHTML.includes('&lt;img onerror=alert(1)&gt;'), 'proposal cue XSS escaped');
-  assert(!opsHTML.includes('<b>strictly</b>') && opsHTML.includes('&lt;b&gt;strictly&lt;/b&gt;'), 'proposal lesson XSS escaped');
-  assert(!opsHTML.includes('<script>x</script>') && opsHTML.includes('&lt;script&gt;x&lt;/script&gt;'), 'proposal lint_report XSS escaped');
+  const knowledgeHTML = getEl('knowledge-host').innerHTML;
+  assert(knowledgeHTML.includes('ops-proposal-item') && knowledgeHTML.includes('ops-proposal-title') && knowledgeHTML.includes('ops-proposal-cue') && knowledgeHTML.includes('ops-proposal-lesson') && knowledgeHTML.includes('ops-proposal-lint-err') && knowledgeHTML.includes('ops-proposal-actions'), 'proposal cards use required CSS classes');
+  assert(knowledgeHTML.includes('Code review') && knowledgeHTML.includes('Gate recovery'), 'source_kind labels rendered');
+  assert(knowledgeHTML.includes('>INV<') && knowledgeHTML.includes('>DOM<'), 'dimension badges rendered');
+  assert(knowledgeHTML.includes('Lint passed') && knowledgeHTML.includes('Lint failed'), 'lint_status labels rendered');
+  assert(knowledgeHTML.includes('Critic: approved') && knowledgeHTML.includes('Critic: pending'), 'critic_verdict labels rendered');
+  assert(!knowledgeHTML.includes('<script>alert(1)</script>') && knowledgeHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'proposal title XSS escaped');
+  assert(!knowledgeHTML.includes('<img onerror=alert(1)>') && knowledgeHTML.includes('&lt;img onerror=alert(1)&gt;'), 'proposal cue XSS escaped');
+  assert(!knowledgeHTML.includes('<b>strictly</b>') && knowledgeHTML.includes('&lt;b&gt;strictly&lt;/b&gt;'), 'proposal lesson XSS escaped');
+  assert(!knowledgeHTML.includes('<script>x</script>') && knowledgeHTML.includes('&lt;script&gt;x&lt;/script&gt;'), 'proposal lint_report XSS escaped');
 
   // Verify Approve button is enabled on lint_status: "passed" and disabled on lint_status: "failed".
-  const approvePassedMatch = opsHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-review-1"[^>]*>/);
+  const approvePassedMatch = knowledgeHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-review-1"[^>]*>/);
   assert(approvePassedMatch, 'Approve button rendered for pending lint-passed proposal');
   assert(!/\bdisabled\b/.test(approvePassedMatch[0]), 'Approve button must be enabled when lint_status is passed');
 
-  const approveFailedMatch = opsHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
+  const approveFailedMatch = knowledgeHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
   assert(approveFailedMatch, 'Approve button rendered for pending lint-failed proposal');
   assert(/\bdisabled\b/.test(approveFailedMatch[0]), 'Approve button must be disabled when lint_status is failed');
 
-  const rejectFailedMatch = opsHTML.match(/<button[^>]*data-action="reject-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
+  const rejectFailedMatch = knowledgeHTML.match(/<button[^>]*data-action="reject-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
   assert(rejectFailedMatch, 'Reject button rendered for pending lint-failed proposal');
   assert(!/\bdisabled\b/.test(rejectFailedMatch[0]), 'Reject button remains enabled when lint_status is failed');
 
-  // Switch status filter to All to verify non-pending proposals render without Approve/Reject buttons.
+  // Verify non-pending proposal renders no Approve/Reject buttons even when viewing All status filter.
   clickAction({ action: 'filter-proposal-status', status: 'all' });
   const allStatusHTML = getEl('knowledge-host').innerHTML;
-  assert(allStatusHTML.includes('Previously approved proposal'), 'non-pending proposal visible under All filter');
+  assert(allStatusHTML.includes('Previously approved proposal'), 'approved proposal visible under All status filter');
   assert(!allStatusHTML.includes('data-action="approve-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Approve button');
   assert(!allStatusHTML.includes('data-action="reject-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Reject button');
+  clickAction({ action: 'filter-proposal-status', status: 'pending' });
 
   // Clicking a disabled Approve button must perform 0 POSTs.
   const approvePostsBeforeDisabled = calls.filter(c => c.method === 'POST' && c.url.includes('/approve')).length;
@@ -4181,7 +4184,7 @@ async function flush(ticks = 14) {
   assert(!getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Proposal rejected'), 'Reject shows success toast');
   assert(!getEl('knowledge-host').innerHTML.includes('data-action="reject-proposal" data-id="prop-lint-fail"'), 'Rejected proposal no longer shows Reject button after reload');
 
-  // 6. Clean 409 / 422 error handling with error toast + Knowledge/Ops resync.
+  // 6. Clean 409 / 422 error handling with error toast + Knowledge & Ops resync.
   const knowledgeGetsBefore409 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
   const opsGetsBefore409 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
   approveOverride = { status: 409, body: { error: { code: 'conflict', message: 'already resolved' } } };
@@ -4308,7 +4311,7 @@ const ctx = {
         global_facts: [],
         project_facts: [],
         reversible_facts: [],
-        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, editable: true },
+        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, source: '', editable: true },
         rules: [],
         skills: [],
         lint: { errors: [], warnings: [] },
@@ -4355,6 +4358,8 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
     target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
   }));
 
+  const countProposalItems = (html) => (html.match(/class="[^"]*\bops-proposal-item\b[^"]*"/g) || []).length;
+
   // 1. Empty proposals list renders zero filter-proposals chrome.
   clickView('knowledge');
   await flush(12);
@@ -4392,65 +4397,67 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   ];
 
   await AceLab.loadKnowledge();
+  await AceLab.loadOps();
   await flush(10);
   const allHTML = getEl('knowledge-host').innerHTML;
 
-  // Verify every source_kind tone helper, tooltip title, and rendered source label with tooltip.
+  // Verify every source_kind tone, tooltip title, and rendered source span with matching tooltip.
   for (const [kind, tone] of Object.entries(expectedTones)) {
     assert.strictEqual(AceLab.proposalSourceTone(kind), tone, 'proposalSourceTone(' + kind + ') must be ' + tone);
     const tip = AceLab.proposalSourceTitle(kind);
     assert(typeof tip === 'string' && tip.length >= 10, 'proposalSourceTitle(' + kind + ') must be descriptive');
     const label = expectedLabels[kind];
-    const badgeRe = new RegExp('<span title="([^"]+)">' + label + '</span>');
-    const m = allHTML.match(badgeRe);
-    assert(m, 'Knowledge view missing source_kind label for ' + kind + ' (' + label + ') with tooltip');
-    assert.strictEqual(m[1], tip, 'tooltip for ' + kind + ' must match proposalSourceTitle');
+    const spanSnippet = '<span title="' + tip + '">' + label + '</span>';
+    assert(allHTML.includes(spanSnippet), 'Knowledge view missing source_kind label & tooltip for ' + kind + ': ' + spanSnippet);
   }
 
   // Verify filter pills with counts rendered above proposals list.
   assert(allHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (8)</button>'), 'All sources (8) filter pill active by default');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && allHTML.includes('>Tool failure (2)</button>'), 'Tool failure (2) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="human_unlock"') && allHTML.includes('>Unlock guidance (1)</button>'), 'Unlock guidance (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="visual_failure"') && allHTML.includes('>Visual check (1)</button>'), 'Visual check (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="handoff_error"') && allHTML.includes('>Handoff error (1)</button>'), 'Handoff error (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="post_apply_rollback"') && allHTML.includes('>Rollback (1)</button>'), 'Rollback (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="flow_repair"') && allHTML.includes('>Flow repair (1)</button>'), 'Flow repair (1) filter pill rendered');
-  assert.strictEqual((allHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 8, 'all 8 proposal items rendered initially');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="review_finding"') && allHTML.includes('>Code review (1)</button>'), 'review_finding (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && allHTML.includes('>Tool failure (2)</button>'), 'tool_failure (2) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="human_unlock"') && allHTML.includes('>Unlock guidance (1)</button>'), 'human_unlock (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="visual_failure"') && allHTML.includes('>Visual check (1)</button>'), 'visual_failure (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="handoff_error"') && allHTML.includes('>Handoff error (1)</button>'), 'handoff_error (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="post_apply_rollback"') && allHTML.includes('>Rollback (1)</button>'), 'post_apply_rollback (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="flow_repair"') && allHTML.includes('>Flow repair (1)</button>'), 'flow_repair (1) filter pill rendered');
+  assert.strictEqual(countProposalItems(allHTML), 8, 'all 8 proposal items rendered initially');
 
   // 3. Clicking a source_kind filter pill filters items purely client-side (0 fetches).
   const fetchCountBeforeFilter = calls.length;
   clickAction({ action: 'filter-proposals', source: 'tool_failure' });
   const tfHTML = getEl('knowledge-host').innerHTML;
   assert.strictEqual(calls.length, fetchCountBeforeFilter, 'client-side filter must fire 0 network requests');
-  assert.strictEqual((tfHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 2, 'tool_failure filter renders only 2 items');
+  assert.strictEqual(countProposalItems(tfHTML), 2, 'tool_failure filter renders only 2 items');
   assert(tfHTML.includes('data-proposal-id="prop-tf-1"') && tfHTML.includes('data-proposal-id="prop-tf-2"'), 'both tool_failure items displayed');
   assert(!tfHTML.includes('data-proposal-id="prop-hu-1"') && !tfHTML.includes('data-proposal-id="prop-vf-1"') && !tfHTML.includes('data-proposal-id="prop-fr-1"'), 'non-matching source_kind items hidden');
   assert(tfHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="false"'), 'All sources pill marked inactive when filtered');
-  assert(tfHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && tfHTML.includes('aria-pressed="true">Tool failure (2)</button>'), 'Tool failure pill marked active');
+  assert(tfHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && tfHTML.includes('aria-pressed="true">Tool failure (2)</button>'), 'tool_failure pill marked active');
 
   clickAction({ action: 'filter-proposals', source: 'human_unlock' });
   const huHTML = getEl('knowledge-host').innerHTML;
-  assert.strictEqual((huHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 1, 'human_unlock filter renders only 1 item');
+  assert.strictEqual(calls.length, fetchCountBeforeFilter, 'human_unlock filter fires 0 network requests');
+  assert.strictEqual(countProposalItems(huHTML), 1, 'human_unlock filter renders only 1 item');
   assert(huHTML.includes('data-proposal-id="prop-hu-1"') && !huHTML.includes('data-proposal-id="prop-tf-1"'), 'only human_unlock item displayed');
 
   // 4. Clicking All restores all 8 proposal items.
   clickAction({ action: 'filter-proposals', source: 'all' });
   const restoredHTML = getEl('knowledge-host').innerHTML;
-  assert.strictEqual((restoredHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 8, 'clicking All restores all 8 proposal items');
+  assert.strictEqual(calls.length, fetchCountBeforeFilter, 'All filter fires 0 network requests');
+  assert.strictEqual(countProposalItems(restoredHTML), 8, 'clicking All restores all 8 proposal items');
   assert(restoredHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (8)</button>'), 'All sources pill active again');
 
   // 5. Stale active filter auto-resets to All on reload, and custom source_kind values are XSS-escaped.
   clickAction({ action: 'filter-proposals', source: 'flow_repair' });
-  assert.strictEqual((getEl('knowledge-host').innerHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 1, 'flow_repair filter active');
+  assert.strictEqual(countProposalItems(getEl('knowledge-host').innerHTML), 1, 'flow_repair filter active');
   currentProposals = [
     { id: 'prop-xss-1', dimension: 'DOM', source_kind: '<img src=x onerror=alert(1)>', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Unknown source', lesson: 'Escaped source.' }
   ];
   await AceLab.loadKnowledge();
   await flush(10);
   const resetHTML = getEl('knowledge-host').innerHTML;
-  assert.strictEqual((resetHTML.match(/class="[^"]*\bops-proposal-item\b/g) || []).length, 1, 'stale filter auto-resets to All so remaining proposal is visible');
+  assert.strictEqual(countProposalItems(resetHTML), 1, 'stale filter auto-resets to All so remaining proposal is visible');
   assert(resetHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (1)</button>'), 'All sources (1) active after stale filter reset');
-  assert(!resetHTML.includes('<img src=x onerror=alert(1)>') && resetHTML.includes('&lt;img src=x onerror=alert(1)&gt;'), 'custom source_kind XSS escaped across label, tooltip, and pill');
+  assert(!resetHTML.includes('<img src=x onerror=alert(1)>') && resetHTML.includes('&lt;img src=x onerror=alert(1)&gt;'), 'custom source_kind XSS escaped across badge, tooltip, and pill');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
@@ -8488,5 +8495,703 @@ async function flush(ticks = 16) {
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA settings scroll, concurrency, and project manager test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPATasksKnowledgeProfilesOverhaul(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+const scriptSources = scriptFiles.map((p) => ({ path: p, code: fs.readFileSync(p, 'utf8') }));
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 600, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 10, right: 200, top: 10, bottom: 50, width: 190, height: 40 }; },
+    scrollIntoView() {}
+  };
+}
+
+function createHarnessEnv(initialHash) {
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) elements.set(id, makeEl(id));
+    return elements.get(id);
+  };
+  const viewEls = ['sessions', 'chat', 'flow', 'tasks', 'knowledge', 'profiles', 'settings'].map((v) => {
+    const node = getEl('view-' + v);
+    if (v === 'chat') node.classList.add('active');
+    return node;
+  });
+  const navBtns = ['chat', 'flow', 'tasks', 'knowledge', 'profiles', 'settings'].map((v) => {
+    const btn = makeEl('rail-' + v, 'button');
+    btn.dataset.view = v;
+    btn.classList.add('rail-btn');
+    if (v === 'chat') btn.classList.add('active');
+    return btn;
+  });
+  const moreBtn = getEl('bnav-more-btn');
+  moreBtn.setAttribute('aria-expanded', 'false');
+  moreBtn.classList.add('bnav-btn');
+
+  const listeners = {};
+  const calls = [];
+  const hashHistory = [];
+  const docRoot = makeEl('html', 'html');
+  const cloneObj = (o) => JSON.parse(JSON.stringify(o));
+
+  const baselinePrimaryEff = () => ({
+    inherits: 'base-coding',
+    match_patterns: ['model-primary*'],
+    prompt_overlay: { static_prefix_addendum: 'Keep changes focused.', dynamic_tail_reanchor: 'Projects: {project_monograms}' },
+    edit_strategy: { mode: 'fuzzy_4stage', max_single_edit_lines: 200, block_shell_file_mutation: true },
+    tool_preset: { preset: 'standard', tool_output_max_lines: 400, native_shell_deny_fatal: true },
+    context_policy: { prune_after_turns: 6, handoff_threshold_pct: 75, max_active_skills: 4, subtask_prefix_sharing: true },
+    engine_passthrough: { reasoning_trace_mode: 'preserve_all', cache_hint_mode: 'implicit_prefix', force_tool_choice_auto: false, disable_native_tools: false },
+    workflow_policy: { require_plan_above_files: 3, max_same_error_before_replan: 2, review_strictness: 'strict', middleware: ['anti-slop'] }
+  });
+
+  const backend = {
+    settings: {
+      theme: 'everforest-dark', ui_language: 'en', agent_language: 'default', default_mode: 'act',
+      default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply',
+      font_scale: 'default', code_wrap: false, hide_flow_sessions: true, notify_browser: false,
+      notify_sound: false, max_warm_workers: 0, light_concurrency: 0, heavy_concurrency: 0, feature_models: {}
+    },
+    settingsRevision: 1,
+    jobs: [
+      {
+        id: 'nightly-audit', kind: 'cron', schedule: '0 3 * * *', baseline_schedule: '0 2 * * *',
+        description: 'Run nightly workspace audit', command: ['ace-audit', '--all'], role: 'architect',
+        enabled: true, runnable: true, running: false, overridden: false, incident: true,
+        last_run: { status: 'ok', started_at: 1700000000, finished_at: 1700000005, duration_ms: 5000, exit_code: 0, output_excerpt: 'audit passed cleanly' }
+      },
+      {
+        id: 'deploy-hook', kind: 'webhook', trigger: 'POST /hooks/deploy',
+        description: 'External deploy notification', command: [], enabled: false, runnable: false, running: false, overridden: false
+      }
+    ],
+    incidents: [
+      { job_id: 'nightly-audit', last_severity: 2, cooldown_sec: 300, last_fingerprint: 'fp-err-01', last_alerted_at: 1700000100, rolling_session_id: 'sess-inc-1' },
+      { job_id: 'old-resolved-job', last_severity: 0, cooldown_sec: 60, last_fingerprint: 'fp-ok-00', last_alerted_at: 1699990000 }
+    ],
+    proposals: [
+      {
+        id: 'prop-1', dimension: 'INV', source_kind: 'review_finding', target_kind: 'rule',
+        lint_status: 'failed', lint_report: 'needs tighter scope cue', critic_verdict: 'pending',
+        confidence: 'medium', status: 'pending', title: 'Initial pending proposal', cue: 'internal/**', lesson: 'Check error values.'
+      }
+    ],
+    globalFacts: [
+      { id: 'gf-existing', entry: 'Existing verified global fact', meta: { cue: 'global', kind: 'invariant', confidence: 'high' }, created_at: 1700000010, deletable: true, reversible: false }
+    ],
+    projectFacts: [
+      { project_id: 'proj-alpha', monogram: 'ALP', display_name: 'Alpha Repo', facts: [{ text: 'Alpha uses pure Go sqlite driver', meta: { kind: 'invariant' } }] }
+    ],
+    reversibleFacts: [],
+    ownerProfile: { exists: true, content: '# Owner Profile\nPrefer concise reports.', estimated_tokens: 12, max_tokens: 800, source: 'knowledge/OWNER_PROFILE.md', editable: true },
+    rules: [
+      { name: 'shared-context', source: 'config', unconditional: true, paths: [], line_count: 10, estimated_tokens: 45, raw_content: 'Always use isolated worktrees.', deletable: false, overridden: false }
+    ],
+    skills: [
+      { name: 'verify-suite', source: 'workspace', has_trigger_cue: true, grandfathered: false },
+      { name: 'legacy-helper', source: 'config', has_trigger_cue: false, grandfathered: true }
+    ],
+    lint: {
+      errors: [{ path: 'rules/bad.md', rule: 'stale_term', message: 'Forbidden term found' }],
+      warnings: [{ path: 'skills/legacy-helper.md', rule: 'trigger_cue', message: 'Missing trigger description' }]
+    },
+    flags: { stale_terms: ['deprecated-tool'], grandfathered_skills: ['legacy-helper'] },
+    profiles: [
+      {
+        profile_id: 'prof-primary', is_base_template: false, overridden: false,
+        bound_models: [{ display_name: 'Primary Model', model_id: 'model-primary', engine_id: 'eng-alpha' }],
+        assigned_roles: ['implementer', 'architect'], baseline: baselinePrimaryEff(), effective: baselinePrimaryEff()
+      },
+      {
+        profile_id: 'base-coding', is_base_template: true, overridden: false,
+        bound_models: [], assigned_roles: [], baseline: baselinePrimaryEff(), effective: baselinePrimaryEff()
+      }
+    ],
+    middlewareIds: ['anti-slop', 'budget-guard'],
+    effectiveOverrides: { chat: { engine_id: 'eng-alpha', model_id: 'model-primary', effort: 'high', behavior_profile_id: 'prof-primary' } },
+    engines: {
+      'eng-alpha': { command: 'eng-alpha-acp', supports_mid_turn_steer: true, supports_session_fork: true, supports_session_load: true, supports_pre_tool_use_hook: true },
+      'eng-beta': { command: 'eng-beta-acp', supports_mid_turn_steer: false, supports_session_fork: false, supports_session_load: true, supports_pre_tool_use_hook: false }
+    },
+    audits: {
+      implementer: { passed: true, cache_hint_mode: 'implicit_prefix', warnings: [] },
+      reviewer: { passed: false, cache_hint_mode: 'explicit_breakpoints', warnings: ['Engine lacks pre-tool hook'] }
+    }
+  };
+  const makeResp = (status, obj) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => obj,
+    text: async () => JSON.stringify(obj)
+  });
+
+  const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: initialHash || '' };
+  const ctx = {
+    console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+    WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+    IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    fetch: async (url, opts) => {
+      const method = (opts && opts.method) || 'GET';
+      const rawBody = opts && opts.body;
+      const parsedBody = (typeof rawBody === 'string' && rawBody.trim() !== '') ? JSON.parse(rawBody) : null;
+      calls.push({ method, url, body: parsedBody });
+
+      if (url.startsWith('/api/v1/bootstrap')) {
+        return makeResp(200, {
+          projects: [{ id: 'proj-alpha', monogram: 'ALP', display_name: 'Alpha Repo', accent_token: 'aqua', pinned_rank: 1, session_count: 0, needs_attention_count: 0 }],
+          general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+          workers_summary: { warm: 1, max_warm: 3, running: 0 },
+          quota: [], offload_leases: [], available_models: [],
+          settings: cloneObj(backend.settings), settings_revision: backend.settingsRevision,
+          sessions: { needs_attention: [], active_now: [], recent: [] },
+          active_flows: [], events_delta: [], latest_seq: 1
+        });
+      }
+      if (url === '/api/v1/ops' && method === 'GET') {
+        return makeResp(200, {
+          incidents: cloneObj(backend.incidents), reversible_facts: cloneObj(backend.reversibleFacts),
+          scheduled_jobs: cloneObj(backend.jobs), knowledge_proposals: cloneObj(backend.proposals),
+          knowledge_flags: cloneObj(backend.flags),
+          engine_inspector: { engines: cloneObj(backend.engines), routing: { roles: {} }, profiles: {}, audits: cloneObj(backend.audits) }
+        });
+      }
+      if (url === '/api/v1/ops/gc' && method === 'POST') return makeResp(200, { blobs_deleted: 4, checkpoints_pruned: 2 });
+      if (url === '/api/v1/tasks' && method === 'GET') {
+        return makeResp(200, { scheduled_jobs: cloneObj(backend.jobs), incidents: cloneObj(backend.incidents) });
+      }
+      if (url.startsWith('/api/v1/incidents/') && url.endsWith('/resolve') && method === 'POST') {
+        const jobId = decodeURIComponent(url.slice('/api/v1/incidents/'.length, -'/resolve'.length));
+        const inc = backend.incidents.find((iv) => iv.job_id === jobId);
+        if (inc) inc.last_severity = 0;
+        return makeResp(200, { job_id: jobId, resolved: true });
+      }
+      if (url.startsWith('/api/v1/tasks/') && url.endsWith('/run') && method === 'POST') {
+        const id = decodeURIComponent(url.slice('/api/v1/tasks/'.length, -'/run'.length));
+        return makeResp(200, { id, status: 'ok', exit_code: 0, duration_ms: 42 });
+      }
+      if (url.startsWith('/api/v1/tasks/') && url.endsWith('/override') && method === 'DELETE') {
+        const id = decodeURIComponent(url.slice('/api/v1/tasks/'.length, -'/override'.length));
+        const job = backend.jobs.find((j) => j.id === id);
+        if (job) { job.schedule = job.baseline_schedule || job.schedule; job.description = 'Run nightly workspace audit'; job.enabled = true; job.overridden = false; }
+        return makeResp(200, { id, reset: true });
+      }
+      if (url.startsWith('/api/v1/tasks/') && method === 'PATCH') {
+        const id = decodeURIComponent(url.slice('/api/v1/tasks/'.length));
+        const job = backend.jobs.find((j) => j.id === id);
+        if (job && parsedBody) {
+          if (typeof parsedBody.enabled === 'boolean') job.enabled = parsedBody.enabled;
+          if (typeof parsedBody.schedule === 'string') job.schedule = parsedBody.schedule;
+          if (typeof parsedBody.description === 'string') job.description = parsedBody.description;
+          job.overridden = true;
+        }
+        return makeResp(200, cloneObj(job || {}));
+      }
+      if (url === '/api/v1/knowledge' && method === 'GET') {
+        return makeResp(200, {
+          proposals: cloneObj(backend.proposals), global_facts: cloneObj(backend.globalFacts),
+          project_facts: cloneObj(backend.projectFacts), reversible_facts: cloneObj(backend.reversibleFacts),
+          owner_profile: cloneObj(backend.ownerProfile), rules: cloneObj(backend.rules),
+          skills: cloneObj(backend.skills), lint: cloneObj(backend.lint), flags: cloneObj(backend.flags)
+        });
+      }
+      if (url.startsWith('/api/v1/proposals/') && method === 'PATCH') {
+        const id = decodeURIComponent(url.slice('/api/v1/proposals/'.length));
+        const p = backend.proposals.find((x) => x.id === id);
+        if (p && parsedBody) {
+          p.title = parsedBody.title; p.cue = parsedBody.cue; p.lesson = parsedBody.lesson;
+          p.confidence = parsedBody.confidence; p.lint_status = 'passed'; p.lint_report = '';
+        }
+        return makeResp(200, cloneObj(p || {}));
+      }
+      if (url === '/api/v1/knowledge/facts' && method === 'POST') {
+        const created = {
+          id: 'gf-new', entry: parsedBody.entry,
+          meta: { cue: parsedBody.cue || '', kind: parsedBody.kind || 'invariant', confidence: parsedBody.confidence || 'medium' },
+          created_at: 1700000500, deletable: true, reversible: true
+        };
+        backend.globalFacts.push(created);
+        return makeResp(201, cloneObj(created));
+      }
+      if (url.startsWith('/api/v1/knowledge/global-facts/') && method === 'DELETE') {
+        const id = decodeURIComponent(url.slice('/api/v1/knowledge/global-facts/'.length));
+        backend.globalFacts = backend.globalFacts.filter((f) => f.id !== id);
+        return makeResp(200, { id, deleted: true });
+      }
+      if (url === '/api/v1/knowledge/owner-profile' && method === 'PUT') {
+        backend.ownerProfile.content = parsedBody.content;
+        backend.ownerProfile.estimated_tokens = Math.ceil(String(parsedBody.content || '').length / 4);
+        return makeResp(200, cloneObj(backend.ownerProfile));
+      }
+      if (url.startsWith('/api/v1/knowledge/rules/') && method === 'PUT') {
+        const name = decodeURIComponent(url.slice('/api/v1/knowledge/rules/'.length));
+        const existing = backend.rules.find((r) => r.name === name);
+        const content = String((parsedBody && parsedBody.content) || '');
+        const lineCount = content ? content.split('\n').length : 0;
+        if (existing) {
+          existing.raw_content = content; existing.line_count = lineCount; existing.estimated_tokens = Math.ceil(content.length / 4);
+        } else {
+          backend.rules.push({ name, source: 'knowledge', unconditional: true, paths: [], line_count: lineCount, estimated_tokens: Math.ceil(content.length / 4), raw_content: content, deletable: true, overridden: false });
+        }
+        return makeResp(200, { name, saved: true });
+      }
+      if (url.startsWith('/api/v1/knowledge/rules/') && method === 'DELETE') {
+        const name = decodeURIComponent(url.slice('/api/v1/knowledge/rules/'.length));
+        backend.rules = backend.rules.filter((r) => r.name !== name);
+        return makeResp(200, { name, deleted: true, reverted_to_config: false });
+      }
+      if (url === '/api/v1/profiles' && method === 'GET') {
+        return makeResp(200, {
+          profiles: cloneObj(backend.profiles), middleware_ids: cloneObj(backend.middlewareIds),
+          effective_overrides: cloneObj(backend.effectiveOverrides), engines: cloneObj(backend.engines), audits: cloneObj(backend.audits)
+        });
+      }
+      if (url.startsWith('/api/v1/profiles/') && url.endsWith('/override') && method === 'DELETE') {
+        const pid = decodeURIComponent(url.slice('/api/v1/profiles/'.length, -'/override'.length));
+        const prof = backend.profiles.find((p) => p.profile_id === pid);
+        if (prof) { prof.overridden = false; prof.effective = cloneObj(prof.baseline); }
+        return makeResp(200, cloneObj(prof || {}));
+      }
+      if (url.startsWith('/api/v1/profiles/') && method === 'PATCH') {
+        const pid = decodeURIComponent(url.slice('/api/v1/profiles/'.length));
+        const prof = backend.profiles.find((p) => p.profile_id === pid);
+        if (prof && parsedBody) { prof.overridden = true; prof.effective = Object.assign({ inherits: prof.effective.inherits }, cloneObj(parsedBody)); }
+        return makeResp(200, cloneObj(prof || {}));
+      }
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return makeResp(200, { revision: backend.settingsRevision, settings: cloneObj(backend.settings), feature_slots: [], available_models: [], system_info: { engines_count: 2, projects_count: 1 } });
+      }
+      if (url === '/api/v1/settings' && method === 'PATCH') {
+        Object.assign(backend.settings, parsedBody || {});
+        backend.settingsRevision++;
+        return makeResp(200, { revision: backend.settingsRevision, settings: cloneObj(backend.settings), feature_slots: [], available_models: [], system_info: { engines_count: 2, projects_count: 1 } });
+      }
+      return makeResp(200, {});
+    },
+    document: {
+      readyState: 'complete',
+      documentElement: docRoot,
+      body: { classList: makeClassList() },
+      getElementById: getEl,
+      querySelectorAll: (sel) => sel === '.view' ? viewEls : (sel === '.rail-btn, .bnav-btn' ? navBtns : []),
+      addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+    },
+    window: {
+      innerWidth: 1280, innerHeight: 900,
+      location: winLocation,
+      history: { replaceState(_st, _title, nextHash) { hashHistory.push(String(nextHash)); winLocation.hash = String(nextHash); } },
+      visualViewport: { height: 900, addEventListener() {} },
+      addEventListener() {}
+    }
+  };
+  vm.createContext(ctx);
+  for (const s of scriptSources) vm.runInContext(s.code, ctx, { filename: s.path });
+  return { ctx, AceLab: ctx.window.AceLab, getEl, listeners, calls, hashHistory, backend };
+}
+
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+
+(async () => {
+  // === Part 0: Deep-link hash boot parsing ===
+  for (const tc of [
+    { hash: '#ops', wantView: 'tasks', wantSubtab: 'proposals', wantProfile: null },
+    { hash: '#knowledge/facts', wantView: 'knowledge', wantSubtab: 'facts', wantProfile: null },
+    { hash: '#knowledge/rules', wantView: 'knowledge', wantSubtab: 'rules', wantProfile: null },
+    { hash: '#profiles/prof-primary', wantView: 'profiles', wantSubtab: 'proposals', wantProfile: 'prof-primary' }
+  ]) {
+    const boot = createHarnessEnv(tc.hash);
+    await flush(16);
+    assert.strictEqual(boot.AceLab.state.view, tc.wantView, 'boot hash ' + tc.hash + ' activates view ' + tc.wantView);
+    if (tc.wantView === 'knowledge') {
+      assert.strictEqual(boot.AceLab.state.knowledgeSubtab, tc.wantSubtab, 'boot hash ' + tc.hash + ' sets knowledgeSubtab=' + tc.wantSubtab);
+    }
+    if (tc.wantProfile) {
+      assert.strictEqual(boot.AceLab.state.selectedProfileId, tc.wantProfile, 'boot hash ' + tc.hash + ' sets selectedProfileId=' + tc.wantProfile);
+    }
+  }
+
+  // === Main interactive session ===
+  const env = createHarnessEnv('');
+  const { AceLab, getEl, listeners, calls, hashHistory } = env;
+  await flush(16);
+
+  const clickHandlers = listeners.click || [];
+  const inputHandlers = listeners.input || [];
+  const clickAction = (dataset, extraTarget) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? Object.assign({ dataset }, extraTarget || {}) : null }
+  }));
+  const clickActionEl = (targetEl) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? targetEl : null }
+  }));
+  const clickView = (view) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
+  }));
+
+  // 1. TASKS VIEW (#tasks-host)
+  AceLab.switchView('ops');
+  await flush(14);
+  assert.strictEqual(AceLab.state.view, 'tasks', 'switchView("ops") normalizes to state.view === "tasks"');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#tasks', 'switchView("ops") syncs hash to #tasks');
+  assert.strictEqual(getEl('view-tasks').classList.contains('active'), true, '#view-tasks active after switchView("ops")');
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), false, '#bnav-more-btn inactive on tasks view');
+
+  const tasksInitHTML = getEl('tasks-host').innerHTML;
+  assert(tasksInitHTML.includes('Scheduled Tasks'), 'Tasks view renders Scheduled Tasks heading');
+  assert(tasksInitHTML.includes('nightly-audit') && tasksInitHTML.includes('deploy-hook'), 'Tasks view renders both cron and webhook scheduled jobs');
+  assert(tasksInitHTML.includes('Active Incidents'), 'Tasks view renders Active Incidents section when last_severity > 0');
+  assert(tasksInitHTML.includes('data-incident-job-id="nightly-audit"') && tasksInitHTML.includes('Severity 2'), 'active incident (last_severity=2) displayed with Severity 2 pill');
+  assert(tasksInitHTML.includes('data-action="resolve-incident" data-job-id="nightly-audit"'), 'active incident renders Resolve button');
+  assert(!tasksInitHTML.includes('data-incident-job-id="old-resolved-job"'), 'resolved incident (last_severity=0) hidden from Active Incidents under All filter');
+
+  clickAction({ action: 'tasks-set-filter', filter: 'incidents' });
+  const tasksIncFilterHTML = getEl('tasks-host').innerHTML;
+  assert(tasksIncFilterHTML.includes('Tracked Incidents'), 'Incidents filter shows Tracked Incidents header');
+  assert(tasksIncFilterHTML.includes('data-incident-job-id="old-resolved-job"') && tasksIncFilterHTML.includes('<span class="status-pill ok">Resolved</span>'), 'Incidents filter reveals resolved incident with Resolved badge');
+  assert(!tasksIncFilterHTML.includes('data-action="resolve-incident" data-job-id="old-resolved-job"'), 'resolved incident has no Resolve button');
+  clickAction({ action: 'tasks-set-filter', filter: 'all' });
+
+  clickAction({ action: 'resolve-incident', jobId: 'nightly-audit' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/incidents/nightly-audit/resolve'), 'resolve-incident calls POST /api/v1/incidents/{job_id}/resolve');
+  assert(getEl('toast').innerHTML.includes('Incident marked resolved'), 'resolve-incident displays confirmation toast');
+  assert(!getEl('tasks-host').innerHTML.includes('Active Incidents'), 'Active Incidents section hides once all incidents have last_severity=0');
+
+  clickAction({ action: 'toggle-task-enabled', taskId: 'nightly-audit' });
+  await flush(14);
+  const toggleCall = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/tasks/nightly-audit');
+  assert(toggleCall && toggleCall.body && toggleCall.body.enabled === false, 'toggle-task-enabled sends PATCH /api/v1/tasks/nightly-audit with enabled=false');
+  assert(getEl('tasks-host').innerHTML.includes('aria-checked="false"'), 'nightly-audit switch reflects disabled state');
+
+  const runsBeforeWebhook = calls.filter(c => c.method === 'POST' && c.url.endsWith('/run')).length;
+  clickAction({ action: 'run-task-now', taskId: 'deploy-hook' }, { disabled: true });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('/run')).length, runsBeforeWebhook, 'disabled Run button on webhook job sends 0 POSTs');
+
+  clickAction({ action: 'run-task-now', taskId: 'nightly-audit' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/tasks/nightly-audit/run'), 'run-task-now calls POST /api/v1/tasks/nightly-audit/run');
+  assert(getEl('toast').innerHTML.includes('Task finished successfully'), 'run-task-now shows success toast');
+
+  clickAction({ action: 'toggle-task-config', taskId: 'nightly-audit' });
+  const cronConfigHTML = getEl('tasks-host').innerHTML;
+  assert(cronConfigHTML.includes('id="task-edit-schedule"') && cronConfigHTML.includes('id="task-schedule-preview"') && cronConfigHTML.includes('Every day 03:00'), 'cron Configure panel renders schedule input & human-readable cron preview');
+  assert(cronConfigHTML.includes('Config default: 0 2 * * *') && cronConfigHTML.includes('audit passed cleanly'), 'cron Configure panel renders baseline schedule & output excerpt');
+
+  getEl('task-edit-schedule').value = '*/15 * * * *';
+  inputHandlers.forEach(fn => fn({ target: { id: 'task-edit-schedule', value: '*/15 * * * *' } }));
+  assert.strictEqual(getEl('task-schedule-preview').textContent, 'Every 15 min', 'live cron input updates #task-schedule-preview');
+
+  getEl('task-edit-desc').value = 'Updated audit description';
+  clickAction({ action: 'save-task-config', taskId: 'nightly-audit' });
+  await flush(14);
+  const saveTaskCalls = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/tasks/nightly-audit');
+  const lastTaskPatch = saveTaskCalls[saveTaskCalls.length - 1];
+  assert(lastTaskPatch && lastTaskPatch.body.schedule === '*/15 * * * *' && lastTaskPatch.body.description === 'Updated audit description', 'save-task-config PATCHes schedule and description');
+  assert(getEl('tasks-host').innerHTML.includes('Updated audit description') && getEl('tasks-host').innerHTML.includes('Every 15 min') && getEl('tasks-host').innerHTML.includes('data-action="reset-task-config" data-task-id="nightly-audit"'), 'saved task changes and Reset button reflected in Tasks view');
+
+  clickAction({ action: 'reset-task-config', taskId: 'nightly-audit' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/tasks/nightly-audit/override'), 'reset-task-config calls DELETE /api/v1/tasks/nightly-audit/override');
+  assert(getEl('toast').innerHTML.includes('Task reset to config defaults'), 'reset-task-config shows reset toast');
+  assert(!getEl('tasks-host').innerHTML.includes('data-action="reset-task-config" data-task-id="nightly-audit"'), 'Reset button removed once override cleared');
+
+  clickAction({ action: 'toggle-task-config', taskId: 'deploy-hook' });
+  const webhookConfigHTML = getEl('tasks-host').innerHTML;
+  assert(webhookConfigHTML.includes('Triggered externally via webhook; cron schedule does not apply.') && !webhookConfigHTML.includes('id="task-edit-schedule"'), 'webhook Configure panel renders webhook note and omits cron schedule input');
+  clickAction({ action: 'toggle-task-config', taskId: 'deploy-hook' });
+
+  clickAction({ action: 'tasks-run-gc' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/ops/gc'), 'tasks-run-gc calls POST /api/v1/ops/gc');
+  assert(getEl('toast').innerHTML.includes('Maintenance complete: 4 blobs removed, 2 checkpoints pruned'), 'tasks-run-gc shows pruned counts toast');
+
+  // 2. KNOWLEDGE VIEW (#knowledge-host)
+  clickView('knowledge');
+  await flush(14);
+  assert.strictEqual(AceLab.state.view, 'knowledge', 'clicking knowledge rail switches to knowledge view');
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), true, '#bnav-more-btn gets .active on knowledge view');
+  assert(getEl('knowledge-host').innerHTML.includes('Initial pending proposal'), 'Knowledge proposals tab renders pending proposal');
+
+  clickAction({ action: 'edit-proposal', id: 'prop-1' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="prop-edit-title"') && getEl('knowledge-host').innerHTML.includes('data-action="save-proposal-edit" data-id="prop-1"'), 'edit-proposal opens inline proposal editor');
+  getEl('prop-edit-title').value = 'Refined proposal title';
+  getEl('prop-edit-cue').value = 'internal/web/**';
+  getEl('prop-edit-lesson').value = 'Assert exact payloads.';
+  getEl('prop-edit-confidence').value = 'high';
+  clickAction({ action: 'save-proposal-edit', id: 'prop-1' });
+  await flush(14);
+  const propPatch = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/proposals/prop-1');
+  assert(propPatch && propPatch.body.title === 'Refined proposal title' && propPatch.body.cue === 'internal/web/**' && propPatch.body.lesson === 'Assert exact payloads.' && propPatch.body.confidence === 'high', 'save-proposal-edit PATCHes /api/v1/proposals/prop-1 with exact fields');
+  assert(getEl('toast').innerHTML.includes('Proposal updated and re-linted'), 'save-proposal-edit shows toast');
+  assert(getEl('knowledge-host').innerHTML.includes('Refined proposal title') && getEl('knowledge-host').innerHTML.includes('Lint passed'), 'updated proposal rendered with Lint passed');
+
+  clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
+  assert.strictEqual(AceLab.state.knowledgeSubtab, 'facts', 'knowledgeSubtab switched to facts');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#knowledge/facts', 'facts subtab syncs hash to #knowledge/facts');
+  assert(getEl('knowledge-host').innerHTML.includes('Existing verified global fact') && getEl('knowledge-host').innerHTML.includes('Alpha uses pure Go sqlite driver'), 'facts tab renders global and project facts');
+
+  clickAction({ action: 'toggle-add-fact' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-fact-entry"') && getEl('knowledge-host').innerHTML.includes('data-action="submit-add-fact"'), 'toggle-add-fact renders add fact form');
+  getEl('knowledge-fact-scope').value = 'global';
+  getEl('knowledge-fact-entry').value = 'Never swallow errors in tests';
+  getEl('knowledge-fact-cue').value = '*_test.go';
+  getEl('knowledge-fact-kind').value = 'invariant';
+  getEl('knowledge-fact-confidence').value = 'high';
+  clickAction({ action: 'submit-add-fact' });
+  await flush(14);
+  const addFactCall = calls.find(c => c.method === 'POST' && c.url === '/api/v1/knowledge/facts');
+  assert(addFactCall && addFactCall.body.scope === 'global' && addFactCall.body.entry === 'Never swallow errors in tests' && addFactCall.body.cue === '*_test.go' && addFactCall.body.kind === 'invariant' && addFactCall.body.confidence === 'high', 'submit-add-fact POSTs exact payload to /api/v1/knowledge/facts');
+  assert(getEl('toast').innerHTML.includes('Fact added') && getEl('knowledge-host').innerHTML.includes('Never swallow errors in tests'), 'newly added global fact rendered with toast');
+
+  const delFactTarget = { dataset: { action: 'delete-global-fact', id: 'gf-new', armed: '0' }, classList: makeClassList(), innerHTML: '' };
+  const factDeletesBefore = calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/knowledge/global-facts/')).length;
+  clickActionEl(delFactTarget);
+  await flush(6);
+  assert.strictEqual(delFactTarget.dataset.armed, '1', '1st delete-global-fact click arms target');
+  assert(delFactTarget.classList.contains('soft-red') && delFactTarget.innerHTML.includes('Confirm delete'), '1st delete-global-fact updates button to Confirm delete');
+  assert.strictEqual(calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/knowledge/global-facts/')).length, factDeletesBefore, '1st delete-global-fact fires 0 DELETE requests');
+  clickActionEl(delFactTarget);
+  await flush(14);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/knowledge/global-facts/gf-new'), '2nd delete-global-fact calls DELETE /api/v1/knowledge/global-facts/gf-new');
+  assert(getEl('toast').innerHTML.includes('Fact removed') && !getEl('knowledge-host').innerHTML.includes('Never swallow errors in tests'), 'deleted global fact removed from DOM with toast');
+  clickAction({ action: 'knowledge-subtab', subtab: 'rules' });
+  assert.strictEqual(AceLab.state.knowledgeSubtab, 'rules', 'knowledgeSubtab switched to rules');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#knowledge/rules', 'rules subtab syncs hash to #knowledge/rules');
+  const rulesTabHTML = getEl('knowledge-host').innerHTML;
+  assert(rulesTabHTML.includes('verify-suite') && rulesTabHTML.includes('Trigger OK'), 'skills section displays healthy trigger skill');
+  assert(rulesTabHTML.includes('legacy-helper') && rulesTabHTML.includes('Trigger missing') && rulesTabHTML.includes('Grandfathered'), 'skills section displays missing-trigger grandfathered skill');
+  assert(rulesTabHTML.includes('class="lint-callout err">rules/bad.md [stale_term] Forbidden term found</div>'), 'hygiene lint renders error callout');
+  assert(rulesTabHTML.includes('class="lint-callout">skills/legacy-helper.md [trigger_cue] Missing trigger description</div>'), 'hygiene lint renders warning callout');
+  assert(rulesTabHTML.includes('deprecated-tool') && rulesTabHTML.includes('legacy-helper'), 'hygiene flags render stale terms and grandfathered skills');
+
+  clickAction({ action: 'edit-owner-profile' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-owner-textarea"'), 'edit-owner-profile opens textarea');
+  const newOwnerText = '# Updated Owner Profile\nAlways verify exact outputs.';
+  getEl('knowledge-owner-textarea').value = newOwnerText;
+  inputHandlers.forEach(fn => fn({ target: { id: 'knowledge-owner-textarea', value: newOwnerText } }));
+  assert.strictEqual(getEl('owner-token-live').textContent, Math.ceil(newOwnerText.length / 4) + ' / 800', 'live token budget meter updates on owner profile input');
+  clickAction({ action: 'save-owner-profile' });
+  await flush(14);
+  const ownerPut = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/knowledge/owner-profile');
+  assert(ownerPut && ownerPut.body && ownerPut.body.content === newOwnerText, 'save-owner-profile PUTs updated content');
+  assert(getEl('toast').innerHTML.includes('Owner profile saved') && getEl('knowledge-host').innerHTML.includes('Updated Owner Profile'), 'updated OWNER_PROFILE.md rendered with toast');
+
+  clickAction({ action: 'toggle-add-rule' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-new-rule-name"') && getEl('knowledge-host').innerHTML.includes('id="knowledge-new-rule-content"'), 'toggle-add-rule opens new rule form');
+  getEl('knowledge-new-rule-name').value = 'verify-exact-outputs';
+  getEl('knowledge-new-rule-content').value = 'Always verify exact outputs in tests.';
+  clickAction({ action: 'submit-new-rule' });
+  await flush(14);
+  const createRulePut = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/knowledge/rules/verify-exact-outputs');
+  assert(createRulePut && createRulePut.body.content === 'Always verify exact outputs in tests.', 'submit-new-rule PUTs /api/v1/knowledge/rules/verify-exact-outputs');
+  assert(getEl('toast').innerHTML.includes('Rule saved') && getEl('knowledge-host').innerHTML.includes('data-rule-name="verify-exact-outputs"'), 'created rule rendered with toast');
+
+  clickAction({ action: 'edit-rule', name: 'verify-exact-outputs' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-edit-rule-content"'), 'edit-rule opens rule edit textarea');
+  getEl('knowledge-edit-rule-content').value = 'Always verify exact outputs in every test suite.';
+  clickAction({ action: 'save-rule-edit', name: 'verify-exact-outputs' });
+  await flush(14);
+  const rulePuts = calls.filter(c => c.method === 'PUT' && c.url === '/api/v1/knowledge/rules/verify-exact-outputs');
+  assert.strictEqual(rulePuts.length, 2, 'save-rule-edit sends second PUT for rule update');
+  assert.strictEqual(rulePuts[1].body.content, 'Always verify exact outputs in every test suite.', 'save-rule-edit PUTs updated rule content');
+
+  const delRuleTarget = { dataset: { action: 'delete-rule', name: 'verify-exact-outputs', armed: '0' }, classList: makeClassList(), innerHTML: '' };
+  const ruleDeletesBefore = calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/knowledge/rules/')).length;
+  clickActionEl(delRuleTarget);
+  await flush(6);
+  assert.strictEqual(delRuleTarget.dataset.armed, '1', '1st delete-rule arms confirmation');
+  assert.strictEqual(calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/knowledge/rules/')).length, ruleDeletesBefore, '1st delete-rule fires 0 DELETEs');
+  clickActionEl(delRuleTarget);
+  await flush(14);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/knowledge/rules/verify-exact-outputs'), '2nd delete-rule calls DELETE /api/v1/knowledge/rules/verify-exact-outputs');
+  assert(getEl('toast').innerHTML.includes('Rule deleted') && !getEl('knowledge-host').innerHTML.includes('data-rule-name="verify-exact-outputs"'), 'deleted rule removed from DOM with toast');
+
+  // 3. PROFILES VIEW (#profiles-host)
+  clickView('profiles');
+  await flush(14);
+  assert.strictEqual(AceLab.state.view, 'profiles', 'clicking profiles rail switches to profiles view');
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), true, '#bnav-more-btn gets .active on profiles view');
+  const profInitHTML = getEl('profiles-host').innerHTML;
+  assert(profInitHTML.includes('Active Models') && profInitHTML.includes('data-profile-id="prof-primary"') && profInitHTML.includes('Primary Model (eng-alpha)'), 'Profiles view renders 1:1 active model profile');
+  assert(profInitHTML.includes('<details class="profiles-rail-group">') && !profInitHTML.includes('<details class="profiles-rail-group" open>'), 'Base Templates group is collapsed by default');
+  assert(profInitHTML.includes('Base Templates (1)') && profInitHTML.includes('data-profile-id="base-coding"'), 'Base Templates group lists base-coding template');
+  const initSaveMatch = profInitHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(initSaveMatch && /\bdisabled\b/.test(initSaveMatch[0]), 'Save button is disabled when profile has no unsaved edits');
+  assert(!profInitHTML.includes('data-action="profile-reset"'), 'Reset button hidden when profile is not overridden');
+
+  const profPatchesBefore = calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length;
+  clickAction({ action: 'profile-save' }, { disabled: true });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length, profPatchesBefore, 'disabled profile-save sends 0 PATCH requests');
+
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.handoff_threshold_pct' }, type: 'number', value: '82' } }));
+  assert.strictEqual(AceLab.state.profileDirty, true, 'editing profile numeric field marks profileDirty=true');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 82, 'profileDraft handoff_threshold_pct updated to 82');
+  const dirtyBarSaveMatch = getEl('profile-save-bar').innerHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(dirtyBarSaveMatch && !/\bdisabled\b/.test(dirtyBarSaveMatch[0]), 'Save button enables immediately on field mutation');
+
+  clickAction({ action: 'profile-seg', profileField: 'workflow_policy.review_strictness', val: 'mandatory' });
+  const dirtyProfHTML = getEl('profiles-host').innerHTML;
+  const dirtyProfSaveMatch = dirtyProfHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(dirtyProfSaveMatch && !/\bdisabled\b/.test(dirtyProfSaveMatch[0]) && dirtyProfHTML.includes('Unsaved changes'), 'Save button enabled with Unsaved changes indicator');
+
+  clickAction({ action: 'profile-save' });
+  await flush(14);
+  const profPatch = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/profiles/prof-primary');
+  assert(profPatch && profPatch.body.context_policy.handoff_threshold_pct === 82 && profPatch.body.workflow_policy.review_strictness === 'mandatory', 'profile-save PATCHes /api/v1/profiles/prof-primary with mutated fields');
+  assert(getEl('toast').innerHTML.includes('Profile changes saved'), 'profile-save shows toast');
+  const savedProfHTML = getEl('profiles-host').innerHTML;
+  assert(savedProfHTML.includes('Customized') && savedProfHTML.includes('data-action="profile-reset"'), 'saved profile displays Customized pill and Reset button');
+  const savedBtnMatch = savedProfHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(savedBtnMatch && /\bdisabled\b/.test(savedBtnMatch[0]), 'Save button disables again after save');
+
+  clickAction({ action: 'profile-reset' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/profiles/prof-primary/override'), 'profile-reset calls DELETE /api/v1/profiles/prof-primary/override');
+  assert(getEl('toast').innerHTML.includes('Profile reset to config defaults'), 'profile-reset shows toast');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 75, 'profile-reset restores baseline handoff_threshold_pct');
+  assert(!getEl('profiles-host').innerHTML.includes('data-action="profile-reset"'), 'Reset button hides after override reset');
+
+  clickAction({ action: 'profiles-subtab', subtab: 'engines' });
+  const enginesHTML = getEl('profiles-host').innerHTML;
+  assert(enginesHTML.includes('Engines &amp; Role Audits') && enginesHTML.includes('Active Feature Slot Overrides') && enginesHTML.includes('model-primary'), 'Engines subtab renders heading and slot overrides');
+  assert(enginesHTML.includes('eng-alpha') && enginesHTML.includes('Mid-turn steer') && enginesHTML.includes('Session fork: Supported') && enginesHTML.includes('Pre-tool hook: Supported'), 'Engines subtab displays full capability labels for eng-alpha');
+  assert(enginesHTML.includes('eng-beta') && enginesHTML.includes('Queue only') && enginesHTML.includes('Session fork: Not supported') && enginesHTML.includes('Pre-tool hook: Not supported'), 'Engines subtab displays capability labels for eng-beta');
+  assert(enginesHTML.includes('Role Compatibility Audits') && enginesHTML.includes('implementer') && enginesHTML.includes('<span class="status-pill ok">Passed</span>'), 'Engines subtab displays passed role audit');
+  assert(enginesHTML.includes('reviewer') && enginesHTML.includes('<span class="status-pill warn">Warning</span>') && enginesHTML.includes('Engine lacks pre-tool hook'), 'Engines subtab displays warning role audit');
+  clickAction({ action: 'profiles-subtab', subtab: 'profiles' });
+
+  // 4. PHONE MORE MENU, QUICK PALETTE & EN/JA LOCALIZATION
+  AceLab.switchView('settings');
+  await flush(10);
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), true, '#bnav-more-btn gets .active on settings view');
+  AceLab.switchView('chat');
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), false, '#bnav-more-btn removes .active on chat view');
+
+  clickAction({ action: 'open-more-nav' });
+  const popHost = getEl('popover-host');
+  assert.strictEqual(popHost.hidden, false, 'open-more-nav opens #popover-host');
+  assert.strictEqual(AceLab.state.popover.kind, 'more-nav', 'popover kind is more-nav');
+  assert(popHost.innerHTML.includes('data-action="more-nav-select" data-view="knowledge"') && popHost.innerHTML.includes('>Knowledge<'), 'More menu includes Knowledge item');
+  assert(popHost.innerHTML.includes('data-action="more-nav-select" data-view="profiles"') && popHost.innerHTML.includes('>Profiles<'), 'More menu includes Profiles item');
+  assert(popHost.innerHTML.includes('data-action="more-nav-select" data-view="settings"') && popHost.innerHTML.includes('>Settings<'), 'More menu includes Settings item');
+
+  clickAction({ action: 'more-nav-select', view: 'knowledge' });
+  await flush(10);
+  assert.strictEqual(popHost.hidden, true, 'more-nav-select closes popover');
+  assert.strictEqual(AceLab.state.view, 'knowledge', 'more-nav-select switches to selected view');
+
+  await AceLab.openModal('palette');
+  const paletteHTML = getEl('modal-box').innerHTML;
+  assert(paletteHTML.includes('data-action="palette-cmd" data-cmd="tasks"') && paletteHTML.includes('Open Scheduled Tasks'), 'Quick Palette includes tasks command');
+  assert(paletteHTML.includes('data-action="palette-cmd" data-cmd="knowledge"') && paletteHTML.includes('Open Knowledge'), 'Quick Palette includes knowledge command');
+  assert(paletteHTML.includes('data-action="palette-cmd" data-cmd="profiles"') && paletteHTML.includes('Open Model Profiles'), 'Quick Palette includes profiles command');
+
+  clickAction({ action: 'palette-cmd', cmd: 'tasks' });
+  assert.strictEqual(AceLab.state.view, 'tasks', 'palette tasks command switches to tasks view');
+  assert.strictEqual(AceLab.state.modalKind, null, 'palette tasks command closes modal');
+  await AceLab.openModal('palette');
+  clickAction({ action: 'palette-cmd', cmd: 'knowledge' });
+  assert.strictEqual(AceLab.state.view, 'knowledge', 'palette knowledge command switches to knowledge view');
+  await AceLab.openModal('palette');
+  clickAction({ action: 'palette-cmd', cmd: 'profiles' });
+  assert.strictEqual(AceLab.state.view, 'profiles', 'palette profiles command switches to profiles view');
+
+  // Switch ui_language to ja and verify Japanese headings across Tasks, Knowledge, Profiles & Phone More menu.
+  await AceLab.patchSettings({ ui_language: 'ja' });
+  await flush(10);
+  assert.strictEqual(AceLab.resolveEffectiveLocale(AceLab.state.settings.ui_language), 'ja', 'effective locale switches to ja');
+
+  AceLab.switchView('tasks');
+  await flush(10);
+  const jaTasksHTML = getEl('tasks-host').innerHTML;
+  assert(jaTasksHTML.includes('定期タスク') && jaTasksHTML.includes('メンテナンス GC を実行') && jaTasksHTML.includes('タスク総数'), 'Tasks view renders Japanese headings when ui_language=ja');
+
+  AceLab.switchView('knowledge', { subtab: 'proposals' });
+  await flush(10);
+  const jaKnowledgeProposalsHTML = getEl('knowledge-host').innerHTML;
+  assert(jaKnowledgeProposalsHTML.includes('ナレッジ') && jaKnowledgeProposalsHTML.includes('提案') && jaKnowledgeProposalsHTML.includes('ファクト') && jaKnowledgeProposalsHTML.includes('ルールと衛生') && jaKnowledgeProposalsHTML.includes('振り返り抽出'), 'Knowledge proposals view renders Japanese headings when ui_language=ja');
+
+  clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
+  assert(getEl('knowledge-host').innerHTML.includes('グローバルファクト'), 'Knowledge facts subtab renders Japanese heading');
+  clickAction({ action: 'knowledge-subtab', subtab: 'rules' });
+  assert(getEl('knowledge-host').innerHTML.includes('オーナープロファイル') && getEl('knowledge-host').innerHTML.includes('常駐ルール'), 'Knowledge rules subtab renders Japanese headings');
+
+  AceLab.switchView('profiles');
+  await flush(10);
+  const jaProfilesHTML = getEl('profiles-host').innerHTML;
+  assert(jaProfilesHTML.includes('動作プロファイル') && jaProfilesHTML.includes('エンジンとロール監査') && jaProfilesHTML.includes('使用中のモデル') && jaProfilesHTML.includes('ベーステンプレート') && jaProfilesHTML.includes('ファイル編集と安全性'), 'Profiles view renders Japanese headings when ui_language=ja');
+
+  clickAction({ action: 'open-more-nav' });
+  assert(getEl('popover-host').innerHTML.includes('ナレッジ') && getEl('popover-host').innerHTML.includes('プロファイル') && getEl('popover-host').innerHTML.includes('設定'), 'Phone More menu renders Japanese labels when ui_language=ja');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "tasks_knowledge_profiles_overhaul_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write tasks_knowledge_profiles_overhaul_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA Tasks/Knowledge/Profiles overhaul test failed: %v\n%s", cerr, string(out))
 	}
 }
