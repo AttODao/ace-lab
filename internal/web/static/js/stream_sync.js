@@ -743,11 +743,39 @@
     return trimmed;
   }
 
+  const FLOW_REFRESH_COALESCE_MS = 80;
+  let flowRefreshTimer = null;
+  let flowRefreshTrailing = false;
+
+  function scheduleCoalescedFlowRefresh() {
+    if (!flowRefreshTimer) {
+      flowRefreshTrailing = false;
+      refreshFlowList().catch(() => {});
+      flowRefreshTimer = setTimeout(() => {
+        flowRefreshTimer = null;
+        if (flowRefreshTrailing) {
+          flowRefreshTrailing = false;
+          refreshFlowList().catch(() => {});
+        }
+      }, FLOW_REFRESH_COALESCE_MS);
+      return;
+    }
+    flowRefreshTrailing = true;
+  }
+
   function triggerFlowProgressSideEffects(kind, sessionID, payload) {
-    refreshFlowList().catch(() => {});
+    scheduleCoalescedFlowRefresh();
     const runID = extractFlowRunID(payload);
     if (kind === 'flow_progress' && runID) {
       loadFlow(runID).catch(() => {});
+    }
+    if (
+      state.selectedRunId &&
+      state.selectedNodeId &&
+      (!runID || runID === state.selectedRunId) &&
+      typeof AceLab.hydrateSelectedFlowNode === 'function'
+    ) {
+      Promise.resolve(AceLab.hydrateSelectedFlowNode({ silent: true })).catch(() => {});
     }
     if (state.currentSessionId && sessionID === state.currentSessionId) {
       if (typeof AceLab.syncCurrentSessionState === 'function') {

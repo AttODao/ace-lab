@@ -199,6 +199,23 @@
       const sessRow = closest('.sess-row');
       if (sessRow && sessRow.dataset && sessRow.dataset.sid && !closest('#inline-rename-in')) {
         AceLab.selectSession(sessRow.dataset.sid).catch((err) => showToast(err.message, true));
+        return;
+      }
+
+      if (
+        state.selectedNodeId &&
+        (target === el('dag-canvas') || closest('#dag-canvas')) &&
+        !closest('.dag-node') &&
+        !closest('#nowBtn') &&
+        !closest('button, a, input') &&
+        !(target && (target.tagName === 'BUTTON' || target.tagName === 'A' || target.tagName === 'INPUT'))
+      ) {
+        state.selectedNodeId = null;
+        state.selectedRunId = null;
+        state.flowInspectorDetail = null;
+        if (typeof AceLab.renderFlowView === 'function') {
+          AceLab.renderFlowView();
+        }
       }
     });
 
@@ -222,6 +239,19 @@
           evt.preventDefault();
           if (typeof AceLab.actions['ho-send-free'] === 'function') {
             AceLab.actions['ho-send-free']();
+          }
+          return;
+        }
+      }
+
+      if (evt.target && evt.target.id === 'node-steer-in') {
+        if (evt.isComposing || evt.keyCode === 229) return;
+        if (evt.key === 'Enter') {
+          if (typeof evt.preventDefault === 'function') evt.preventDefault();
+          const rid = state.selectedRunId || state.currentFlowId || '';
+          const nid = state.selectedNodeId || '';
+          if (rid && nid && typeof AceLab.actions['flow-node-op'] === 'function') {
+            AceLab.actions['flow-node-op']({ dataset: { op: 'steer', runId: rid, nodeId: nid } }, evt);
           }
           return;
         }
@@ -271,6 +301,7 @@
         if (state.selectedNodeId) {
           state.selectedNodeId = null;
           state.selectedRunId = null;
+          state.flowInspectorDetail = null;
           AceLab.renderFlowView();
           return;
         }
@@ -530,6 +561,15 @@
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
       if (typeof AceLab.scrollToNow === 'function') AceLab.scrollToNow(true);
     });
+    wireStatic('flow-quick-input', 'keydown', (evt) => {
+      if (evt.isComposing || evt.keyCode === 229) return;
+      if (evt.key === 'Enter') {
+        if (typeof evt.preventDefault === 'function') evt.preventDefault();
+        if (typeof AceLab.actions['flow-quick-run'] === 'function') {
+          AceLab.actions['flow-quick-run'](evt.currentTarget || el('flow-quick-input'), evt);
+        }
+      }
+    });
     wireStatic('dag-canvas', 'scroll', () => {
       if (!state.flowProgrammaticScroll && state.view === 'flow') {
         const isExpected = typeof AceLab.isExpectedFlowScroll === 'function' && AceLab.isExpectedFlowScroll();
@@ -549,6 +589,9 @@
     }
     window.addEventListener('resize', () => {
       AceLab.updateOSKState();
+      if (typeof AceLab.syncInspectorDockLayout === 'function') {
+        AceLab.syncInspectorDockLayout();
+      }
       if (typeof AceLab.handleFlowViewportResize === 'function') {
         AceLab.handleFlowViewportResize();
       }

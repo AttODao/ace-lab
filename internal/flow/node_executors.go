@@ -285,6 +285,11 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 		if err := nctx.RecordWorktree(ctx, wtPath); err != nil {
 			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
 		}
+		if wtPath != "" {
+			if err := e.recordNodeGitBranch(context.Background(), runID, spec.ID, captureWorktreeBranch(ctx, wtPath)); err != nil {
+				return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+			}
+		}
 	}
 	if e.agents == nil {
 		return NodeOutcome{Status: "done"}
@@ -364,14 +369,14 @@ func (a *agentNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) N
 		if aerr == nil {
 			aerr = errors.New(msg)
 		}
-		return NodeOutcome{Status: "failed", ErrSummary: msg, AddStrike: true, Err: aerr}
+		return NodeOutcome{Status: "failed", ErrSummary: msg, OutputExcerpt: msg, AddStrike: true, Err: aerr}
 	}
 	if !afterCalled {
 		if cerr := captureNodeCP(context.Background(), res); cerr != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: cerr.Error(), Err: cerr}
+			return NodeOutcome{Status: "failed", ErrSummary: cerr.Error(), OutputExcerpt: cerr.Error(), Err: cerr}
 		}
 	}
-	return NodeOutcome{Status: "done"}
+	return NodeOutcome{Status: "done", OutputExcerpt: res.Summary}
 }
 
 func (a *agentNodeExecutor) Steer(ctx context.Context, runID string, nv NodeView, text string) (acp.DeliveryResult, error) {
@@ -423,8 +428,34 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 		return NodeOutcome{Status: "infra_error", ErrSummary: err.Error(), Err: err}
 	}
 	execWT := nctx.ResolveExecWorktree(ctx)
-	if execWT != "" && nctx.RecordWorktree != nil {
-		if err := nctx.RecordWorktree(ctx, execWT); err != nil {
+	if execWT == "" && strings.TrimSpace(e.worktreesRoot) != "" {
+		if verr := validateSafeToken("run id", runID); verr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: verr.Error(), Err: verr}
+		}
+		if verr := validateSafeToken("node id", spec.ID); verr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: verr.Error(), Err: verr}
+		}
+		absRoot, err := filepath.Abs(e.worktreesRoot)
+		if err != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: fmt.Errorf("flow: abs worktreesRoot: %w", err)}
+		}
+		absRoot = filepath.Clean(absRoot)
+		execWT = filepath.Clean(filepath.Join(absRoot, "_scratch", runID+"-"+spec.ID))
+		if !strings.HasPrefix(execWT, absRoot+string(filepath.Separator)) {
+			err := fmt.Errorf("%w: scratch worktree path %q escapes worktreesRoot", ErrInvalidNodeSpec, execWT)
+			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+		}
+		if err := os.MkdirAll(execWT, 0o700); err != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: fmt.Errorf("flow: create scratch dir %s: %w", execWT, err)}
+		}
+	}
+	if execWT != "" {
+		if nctx.RecordWorktree != nil {
+			if err := nctx.RecordWorktree(ctx, execWT); err != nil {
+				return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
+			}
+		}
+		if err := e.recordNodeGitBranch(context.Background(), runID, spec.ID, captureWorktreeBranch(ctx, execWT)); err != nil {
 			return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
 		}
 	}
@@ -445,22 +476,24 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			Kind:         "flow",
 		})
 		if berr != nil && out.Status == "" {
-			return NodeOutcome{Status: "infra_error", ErrSummary: berr.Error(), Err: berr}
+			return NodeOutcome{Status: "infra_error", ErrSummary: berr.Error(), OutputExcerpt: berr.Error(), Err: berr}
 		}
+		ec := out.ExitCode
+		combined := strings.TrimSpace(out.Output + "\n" + out.Stderr)
 		switch out.Status {
 		case gate.ExecStatusPassed:
 			if hadFailure {
 				if terr := e.recordFlowRepairTelemetry(context.Background(), runID, spec, lastFailMsg, lastStrikes, lastRepairSID); terr != nil {
-					return NodeOutcome{Status: "failed", ErrSummary: terr.Error(), Err: terr}
+					return NodeOutcome{Status: "failed", ErrSummary: terr.Error(), ExitCode: &ec, OutputExcerpt: combined, Err: terr}
 				}
-				return NodeOutcome{Status: "superseded_done"}
+				return NodeOutcome{Status: "superseded_done", ExitCode: &ec, OutputExcerpt: combined}
 			}
-			return NodeOutcome{Status: "done"}
+			return NodeOutcome{Status: "done", ExitCode: &ec, OutputExcerpt: combined}
 		case gate.ExecStatusInfraError:
 			baseErr := fmt.Errorf("flow: exec node %s infra_error: %s", spec.ID, out.InfraReason)
-			return NodeOutcome{Status: "infra_error", ErrSummary: out.InfraReason, Err: baseErr}
+			return NodeOutcome{Status: "infra_error", ErrSummary: out.InfraReason, ExitCode: &ec, OutputExcerpt: combined, Err: baseErr}
 		case gate.ExecStatusCanceled:
-			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: context.Canceled}
+			return NodeOutcome{Status: "canceled", ErrSummary: "canceled", ExitCode: &ec, OutputExcerpt: combined, Err: context.Canceled}
 		default:
 			hadFailure = true
 			msg := strings.TrimSpace(out.Stderr + "\n" + out.Output)
@@ -469,7 +502,7 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			}
 			strikes, rerr := e.recordNodeFailure(context.Background(), runID, spec.ID, "failed", msg, true)
 			if rerr != nil {
-				return NodeOutcome{Status: "failed", ErrSummary: msg, Err: rerr, AlreadyRecorded: true}
+				return NodeOutcome{Status: "failed", ErrSummary: msg, ExitCode: &ec, OutputExcerpt: combined, Err: rerr, AlreadyRecorded: true}
 			}
 			lastFailMsg = msg
 			lastStrikes = strikes
@@ -477,6 +510,8 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 				return NodeOutcome{
 					Status:          "failed",
 					ErrSummary:      msg,
+					ExitCode:        &ec,
+					OutputExcerpt:   combined,
 					Err:             fmt.Errorf("flow: exec node %s failed: %s", spec.ID, msg),
 					AlreadyRecorded: true,
 				}
@@ -501,10 +536,10 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 				})
 				if serr != nil {
 					if ctx.Err() != nil {
-						return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: ctx.Err()}
+						return NodeOutcome{Status: "canceled", ErrSummary: "canceled", ExitCode: &ec, OutputExcerpt: combined, Err: ctx.Err()}
 					}
 					if !errors.Is(serr, ship.ErrGitCommandFailed) {
-						return NodeOutcome{Status: "failed", ErrSummary: serr.Error(), Err: serr, AlreadyRecorded: true}
+						return NodeOutcome{Status: "failed", ErrSummary: serr.Error(), ExitCode: &ec, OutputExcerpt: combined, Err: serr, AlreadyRecorded: true}
 					}
 				} else {
 					preSnap = &snap
@@ -550,12 +585,14 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 				lastRepairSID = strings.TrimSpace(repRes.SessionID)
 			}
 			if ctx.Err() != nil {
-				return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: ctx.Err()}
+				return NodeOutcome{Status: "canceled", ErrSummary: "canceled", ExitCode: &ec, OutputExcerpt: combined, Err: ctx.Err()}
 			}
 			if agentErr != nil || repRes.Failed {
 				return NodeOutcome{
 					Status:          "failed",
 					ErrSummary:      msg,
+					ExitCode:        &ec,
+					OutputExcerpt:   combined,
 					Err:             fmt.Errorf("flow: exec node %s failed (repair error): %s", spec.ID, msg),
 					AlreadyRecorded: true,
 				}
@@ -565,6 +602,8 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 					return NodeOutcome{
 						Status:          "failed",
 						ErrSummary:      cerr.Error(),
+						ExitCode:        &ec,
+						OutputExcerpt:   combined,
 						Err:             fmt.Errorf("flow: exec node %s repair checkpoint: %w", spec.ID, cerr),
 						AlreadyRecorded: true,
 					}
@@ -770,9 +809,14 @@ func (s *selectNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) 
 	if len(passing) == 1 {
 		winner := passing[0]
 		winnerWT := resolveBranchWorktree(winner.ID, byID, rv.Edges)
-		if winnerWT != "" && nctx.RecordWorktree != nil {
-			if werr := nctx.RecordWorktree(execCtx, winnerWT); werr != nil {
-				return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+		if winnerWT != "" {
+			if nctx.RecordWorktree != nil {
+				if werr := nctx.RecordWorktree(execCtx, winnerWT); werr != nil {
+					return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+				}
+			}
+			if berr := e.recordNodeGitBranch(context.Background(), runID, spec.ID, captureWorktreeBranch(execCtx, winnerWT)); berr != nil {
+				return NodeOutcome{Status: "failed", ErrSummary: berr.Error(), Err: berr}
 			}
 		}
 		selRes := gate.SelectionResult{
@@ -785,7 +829,10 @@ func (s *selectNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) 
 		if perr := e.persistSelectionResult(runID, spec.ID, selRes); perr != nil {
 			return NodeOutcome{Status: "failed", ErrSummary: perr.Error(), Err: perr}
 		}
-		return NodeOutcome{Status: "done"}
+		return NodeOutcome{
+			Status:        "done",
+			OutputExcerpt: fmt.Sprintf("chosen=%s (zero_token=%v): %s", selRes.ChosenID, selRes.ZeroToken, selRes.Why),
+		}
 	}
 
 	if e.quotaRemainingFn != nil {
@@ -842,15 +889,23 @@ func (s *selectNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) 
 		return NodeOutcome{Status: "failed", ErrSummary: err.Error(), Err: err}
 	}
 	winnerWT := resolveBranchWorktree(winner.ID, byID, rv.Edges)
-	if winnerWT != "" && nctx.RecordWorktree != nil {
-		if werr := nctx.RecordWorktree(execCtx, winnerWT); werr != nil {
-			return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+	if winnerWT != "" {
+		if nctx.RecordWorktree != nil {
+			if werr := nctx.RecordWorktree(execCtx, winnerWT); werr != nil {
+				return NodeOutcome{Status: "failed", ErrSummary: werr.Error(), Err: werr}
+			}
+		}
+		if berr := e.recordNodeGitBranch(context.Background(), runID, spec.ID, captureWorktreeBranch(execCtx, winnerWT)); berr != nil {
+			return NodeOutcome{Status: "failed", ErrSummary: berr.Error(), Err: berr}
 		}
 	}
 	if perr := e.persistSelectionResult(runID, spec.ID, selRes); perr != nil {
 		return NodeOutcome{Status: "failed", ErrSummary: perr.Error(), Err: perr}
 	}
-	return NodeOutcome{Status: "done"}
+	return NodeOutcome{
+		Status:        "done",
+		OutputExcerpt: fmt.Sprintf("chosen=%s (zero_token=%v): %s", selRes.ChosenID, selRes.ZeroToken, selRes.Why),
+	}
 }
 
 func (s *selectNodeExecutor) Steer(_ context.Context, _ string, nv NodeView, _ string) (acp.DeliveryResult, error) {
