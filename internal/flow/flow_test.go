@@ -3943,3 +3943,271 @@ func TestFlowRetrySelectSupersedesFailedProbeAndCompletesRun(t *testing.T) {
 		assertRunStatusDB(t, store, "run-retry-downstream-superseded", "completed")
 	})
 }
+
+func TestFlowAutoRepairTelemetryAndCheckpoints(t *testing.T) {
+	ctx := context.Background()
+
+	type flowRepairPayload struct {
+		RunID           string `json:"run_id"`
+		NodeID          string `json:"node_id"`
+		ProjectID       string `json:"project_id"`
+		Cmd             string `json:"cmd"`
+		Strikes         int    `json:"strikes"`
+		ErrorExcerpt    string `json:"error_excerpt"`
+		RepairSessionID string `json:"repair_session_id"`
+	}
+
+	t.Run("origin_session_fallback_records_flow_repair_event", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 9, 1, 12, 0, 0, 0, time.UTC))
+		base, store, bus, ob, _ := setupFlowEnv(t, clock)
+		originSID := "sess-repair-origin"
+		seedProjectAndSession(t, store, "proj-rep", originSID, base, clock.Now().Unix())
+
+		local := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+		t.Cleanup(func() {
+			if serr := local.Shutdown(context.Background()); serr != nil {
+				t.Errorf("local.Shutdown: %v", serr)
+			}
+		})
+
+		fixFlag := filepath.Join(base, "repaired.flag")
+		const wantExcerpt = "compile failed: undefined symbol foo"
+		var repairCalls atomic.Int32
+		repAgent := &barrierAgentRunner{
+			fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				repairCalls.Add(1)
+				if err := os.WriteFile(fixFlag, []byte("fixed\n"), 0o600); err != nil {
+					return AgentNodeResult{}, err
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "repaired"}, nil
+			},
+		}
+
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithBackend(local),
+			WithAgentRunner(repAgent),
+			WithAutoRepair(true),
+			WithEventBus(bus),
+			WithOutbox(ob),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		cmd := fmt.Sprintf("if [ ! -f %q ]; then echo %q >&2; exit 1; fi; echo ok", fixFlag, wantExcerpt)
+		const runID = "run-rep-telemetry"
+		const nodeID = "ex-rep-telemetry"
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:              runID,
+			OriginSessionID: &originSID,
+			Title:           "auto repair telemetry",
+			Nodes: []NodeSpec{
+				{ID: nodeID, Kind: NodeKindExec, ProjectID: "proj-rep", PromptSpec: cmd, Argv: []string{"sh", "-c", cmd}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, runID)
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		if got := repairCalls.Load(); got != 1 {
+			t.Fatalf("repairCalls = %d, want 1", got)
+		}
+		nv := assertNodeStatus(t, rv, nodeID, "done")
+		if nv.ResolutionState != ResolutionSuperseded {
+			t.Fatalf("ResolutionState = %q, want %q", nv.ResolutionState, ResolutionSuperseded)
+		}
+		if nv.ErrorSummary != "" {
+			t.Fatalf("ErrorSummary = %q, want empty", nv.ErrorSummary)
+		}
+		var dbErrSummary sql.NullString
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT error_summary FROM flow_nodes WHERE run_id = ? AND id = ?;`, runID, nodeID,
+		).Scan(&dbErrSummary); err != nil {
+			t.Fatalf("query error_summary: %v", err)
+		}
+		if dbErrSummary.Valid {
+			t.Fatalf("flow_nodes.error_summary = %q, want NULL", dbErrSummary.String)
+		}
+
+		var (
+			gotSessID    string
+			gotTurnSeq   int
+			gotLayer     int
+			gotKind      string
+			gotSummary   string
+			gotExcerpt   string
+			gotPayload   sql.NullString
+			eventMatches int
+		)
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM events WHERE kind = 'flow_repair';`,
+		).Scan(&eventMatches); err != nil {
+			t.Fatalf("count flow_repair events: %v", err)
+		}
+		if eventMatches != 1 {
+			t.Fatalf("flow_repair event count = %d, want 1", eventMatches)
+		}
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT session_id, turn_seq, layer, kind, summary_text, error_or_cmd_excerpt, payload_json
+			 FROM events WHERE kind = 'flow_repair';`,
+		).Scan(&gotSessID, &gotTurnSeq, &gotLayer, &gotKind, &gotSummary, &gotExcerpt, &gotPayload); err != nil {
+			t.Fatalf("query flow_repair event: %v", err)
+		}
+		if gotSessID != originSID {
+			t.Fatalf("event session_id = %q, want %q", gotSessID, originSID)
+		}
+		if gotTurnSeq != 1 || gotLayer != 2 || gotKind != "flow_repair" {
+			t.Fatalf("event meta = (turn=%d layer=%d kind=%q), want (1, 2, flow_repair)", gotTurnSeq, gotLayer, gotKind)
+		}
+		wantSummary := fmt.Sprintf("flow exec node %s repaired after 1 strike(s)", nodeID)
+		if gotSummary != wantSummary {
+			t.Fatalf("summary_text = %q, want %q", gotSummary, wantSummary)
+		}
+		if gotExcerpt != wantExcerpt {
+			t.Fatalf("error_or_cmd_excerpt = %q, want %q", gotExcerpt, wantExcerpt)
+		}
+		if !gotPayload.Valid {
+			t.Fatal("payload_json is NULL, want JSON object")
+		}
+		var payload flowRepairPayload
+		if err := json.Unmarshal([]byte(gotPayload.String), &payload); err != nil {
+			t.Fatalf("unmarshal payload_json %q: %v", gotPayload.String, err)
+		}
+		wantRepairSID := flowExecSessionID(runID, nodeID+"-repair")
+		if payload.RunID != runID || payload.NodeID != nodeID || payload.ProjectID != "proj-rep" ||
+			payload.Cmd != cmd || payload.Strikes != 1 || payload.ErrorExcerpt != wantExcerpt ||
+			payload.RepairSessionID != wantRepairSID {
+			t.Fatalf("unexpected flow_repair payload: %+v", payload)
+		}
+	})
+
+	t.Run("repair_session_records_checkpoint_and_marks_verification_passed", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 9, 2, 12, 0, 0, 0, time.UTC))
+		base, store, bus, ob, _ := setupFlowEnv(t, clock)
+		repoDir := filepath.Join(base, "repo")
+		initTestRepo(t, repoDir)
+
+		const (
+			projID = "proj-rep-cp"
+			runID  = "run-rep-cp"
+			nodeID = "ex-rep-cp"
+		)
+		originSID := "sess-rep-cp-origin"
+		repairSID := flowExecSessionID(runID, nodeID+"-repair")
+		seedProjectAndSession(t, store, projID, originSID, repoDir, clock.Now().Unix())
+		seedProjectAndSession(t, store, projID, repairSID, repoDir, clock.Now().Unix())
+
+		cpMgr := ship.NewCheckpointManager(store, filepath.Join(base, "run"), ship.WithClock(clock))
+		local := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+		t.Cleanup(func() {
+			if serr := local.Shutdown(context.Background()); serr != nil {
+				t.Errorf("local.Shutdown: %v", serr)
+			}
+		})
+
+		const wantExcerpt = "missing repaired-file.txt"
+		var sawAfterTurn atomic.Bool
+		repAgent := &barrierAgentRunner{
+			fn: func(cbCtx context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				if req.AfterTurn != nil {
+					sawAfterTurn.Store(true)
+				}
+				if err := os.WriteFile(filepath.Join(req.WorktreePath, "repaired-file.txt"), []byte("repaired\n"), 0o600); err != nil {
+					return AgentNodeResult{}, err
+				}
+				res := AgentNodeResult{SessionID: req.SessionID, Summary: "created repaired-file.txt"}
+				if req.AfterTurn != nil {
+					if aerr := req.AfterTurn(cbCtx, res); aerr != nil {
+						return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: aerr.Error()}, aerr
+					}
+				}
+				return res, nil
+			},
+		}
+
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithBackend(local),
+			WithAgentRunner(repAgent),
+			WithCheckpoints(cpMgr),
+			WithAutoRepair(true),
+			WithEventBus(bus),
+			WithOutbox(ob),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		cmd := fmt.Sprintf("if [ ! -f repaired-file.txt ]; then echo %q >&2; exit 1; fi; echo ok", wantExcerpt)
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:              runID,
+			OriginSessionID: &originSID,
+			Title:           "auto repair checkpoint",
+			Nodes: []NodeSpec{
+				{ID: nodeID, Kind: NodeKindExec, ProjectID: projID, RepoPath: repoDir, PromptSpec: cmd, Argv: []string{"sh", "-c", cmd}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, runID)
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("rv.Status = %q, want completed", rv.Status)
+		}
+		if !sawAfterTurn.Load() {
+			t.Fatal("expected AfterTurn hook to be attached on -repair RunAgentNode call")
+		}
+		nv := assertNodeStatus(t, rv, nodeID, "done")
+		if nv.ResolutionState != ResolutionSuperseded || nv.ErrorSummary != "" {
+			t.Fatalf("unexpected node view: status=%q resolution=%q err=%q", nv.Status, nv.ResolutionState, nv.ErrorSummary)
+		}
+
+		var (
+			cpTurnSeq      int
+			cpChangedFiles string
+			cpVerStatus    string
+		)
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT turn_seq, changed_files_text, verification_status FROM checkpoints WHERE session_id = ?;`,
+			repairSID,
+		).Scan(&cpTurnSeq, &cpChangedFiles, &cpVerStatus); err != nil {
+			t.Fatalf("query repair checkpoint: %v", err)
+		}
+		if cpTurnSeq != 1 || cpVerStatus != "passed" || cpChangedFiles != "repaired-file.txt" {
+			t.Fatalf("repair checkpoint = (turn=%d status=%q changed=%q), want (1, passed, repaired-file.txt)", cpTurnSeq, cpVerStatus, cpChangedFiles)
+		}
+
+		var (
+			gotSessID  string
+			gotTurnSeq int
+			gotLayer   int
+			gotPayload string
+		)
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT session_id, turn_seq, layer, payload_json FROM events WHERE kind = 'flow_repair';`,
+		).Scan(&gotSessID, &gotTurnSeq, &gotLayer, &gotPayload); err != nil {
+			t.Fatalf("query flow_repair event: %v", err)
+		}
+		if gotSessID != repairSID || gotTurnSeq != 1 || gotLayer != 2 {
+			t.Fatalf("event = (sid=%q turn=%d layer=%d), want (%q, 1, 2)", gotSessID, gotTurnSeq, gotLayer, repairSID)
+		}
+		var payload flowRepairPayload
+		if err := json.Unmarshal([]byte(gotPayload), &payload); err != nil {
+			t.Fatalf("unmarshal payload_json: %v", err)
+		}
+		if payload.RunID != runID || payload.NodeID != nodeID || payload.Strikes != 1 ||
+			payload.ErrorExcerpt != wantExcerpt || payload.RepairSessionID != repairSID {
+			t.Fatalf("unexpected payload: %+v", payload)
+		}
+	})
+}
