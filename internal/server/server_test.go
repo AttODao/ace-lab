@@ -9819,6 +9819,13 @@ func TestProjectSecurityLifecycleAndRestartPreservation(t *testing.T) {
 		t.Fatalf("detached sessAlpha = (primary=%v, branch=%v, wt=%q), want (NULL, NULL, %q)",
 			primAfter, branchAfter, wtAfter, wantScratch)
 	}
+	if scratchInfo, serr := os.Stat(wantScratch); serr != nil || !scratchInfo.IsDir() {
+		t.Fatalf("detached sessAlpha scratch dir %s missing after DELETE: info=%v err=%v", wantScratch, scratchInfo, serr)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessAlpha.ID+"/files", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s/files after project DELETE status=%d want 200 body=%s", sessAlpha.ID, st, string(raw))
+	}
 
 	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sessAlpha.ID+"/project", map[string]any{
 		"primary_project_id": "beta",
@@ -9871,5 +9878,281 @@ func TestProjectSecurityLifecycleAndRestartPreservation(t *testing.T) {
 	}
 	if len(guardPromoResp.ImportedFiles) != 0 {
 		t.Fatalf("scratch import guard failed: imported %v from non-scratch repoAlpha", guardPromoResp.ImportedFiles)
+	}
+}
+
+func TestProjectDeleteScratchCreationAndRootPathRerooting(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+
+	resolveRepo := func(dir string) string {
+		t.Helper()
+		initGitRepo(t, dir)
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("eval symlinks %s: %v", dir, err)
+		}
+		return filepath.Clean(resolved)
+	}
+
+	// 1. DELETE /api/v1/projects/pf creates <DataDir>/scratch/<sid> on disk for idle primary sessions
+	// so GET /api/v1/sessions/{sid}/files returns 200 OK instead of 404.
+	st, raw := env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"pf","title":"Idle PF primary"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessPF status=%d body=%s", st, string(raw))
+	}
+	var sessPF sessionView
+	if err := json.Unmarshal(raw, &sessPF); err != nil {
+		t.Fatalf("decode sessPF: %v", err)
+	}
+	pfScratchDir := filepath.Join(env.dataDir, "scratch", sessPF.ID)
+	if _, serr := os.Stat(pfScratchDir); !os.IsNotExist(serr) {
+		t.Fatalf("expected scratch dir %s not to exist before DELETE, statErr=%v", pfScratchDir, serr)
+	}
+	if _, err := env.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET acp_session_ref = 'warm-ref-pf', frozen_prefix_sha256 = 'deadbeef' WHERE id = ?;`,
+		sessPF.ID,
+	); err != nil {
+		t.Fatalf("seed sessPF warm refs: %v", err)
+	}
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/pf", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /projects/pf status=%d want 200 body=%s", st, string(raw))
+	}
+	scratchInfo, serr := os.Stat(pfScratchDir)
+	if serr != nil || !scratchInfo.IsDir() || scratchInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected scratch dir %s mode 0700 after DELETE: info=%v err=%v", pfScratchDir, scratchInfo, serr)
+	}
+	var primPF, branchPF, acpRefPF, frozenPF sql.NullString
+	var wtPF string
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT primary_project_id, git_branch, worktree_path, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`,
+		sessPF.ID,
+	).Scan(&primPF, &branchPF, &wtPF, &acpRefPF, &frozenPF); err != nil {
+		t.Fatalf("query detached sessPF: %v", err)
+	}
+	if primPF.Valid || branchPF.Valid || acpRefPF.Valid || frozenPF.Valid || wtPF != pfScratchDir {
+		t.Fatalf("detached sessPF = (primary=%v, branch=%v, wt=%q, acpRef=%v, frozen=%v), want (NULL, NULL, %q, NULL, NULL)",
+			primPF, branchPF, wtPF, acpRefPF, frozenPF, pfScratchDir)
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessPF.ID+"/files", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s/files after DELETE status=%d want 200 body=%s", sessPF.ID, st, string(raw))
+	}
+	var pfFilesResp struct {
+		Entries []sessionFileEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &pfFilesResp); err != nil {
+		t.Fatalf("decode detached sessPF /files: %v", err)
+	}
+	if len(pfFilesResp.Entries) != 0 {
+		t.Fatalf("expected empty scratch dir listing after DELETE, got %+v", pfFilesResp.Entries)
+	}
+
+	// 2. PATCH /api/v1/projects/df changing root_path updates idle direct-root primary sessions,
+	// clears acp_session_ref & frozen_prefix_sha256, stops session resources, and serves files from new root.
+	repoDFNew := resolveRepo(filepath.Join(env.tmp, "repos", "df-new"))
+	const markerContent = "new-root-content\n"
+	if err := os.WriteFile(filepath.Join(repoDFNew, "rerooted-marker.txt"), []byte(markerContent), 0o644); err != nil {
+		t.Fatalf("write rerooted-marker.txt: %v", err)
+	}
+
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"df","title":"Idle DF direct root"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessDF status=%d body=%s", st, string(raw))
+	}
+	var sessDF sessionView
+	if err := json.Unmarshal(raw, &sessDF); err != nil {
+		t.Fatalf("decode sessDF: %v", err)
+	}
+	if _, err := env.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET acp_session_ref = 'warm-ref-df', frozen_prefix_sha256 = 'cafebabe' WHERE id = ?;`,
+		sessDF.ID,
+	); err != nil {
+		t.Fatalf("seed sessDF warm refs: %v", err)
+	}
+	env.server.setMCPSessionState(sessDF.ID, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:    sessDF.ID,
+			WorktreePath: env.repoDF,
+			Mode:         "act",
+		},
+	})
+	if env.server.getMCPSessionState(sessDF.ID) == nil {
+		t.Fatalf("expected MCP session state to be set before root_path PATCH")
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/df", map[string]any{
+		"root_path": repoDFNew,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH /projects/df root_path status=%d want 200 body=%s", st, string(raw))
+	}
+	var patchResp struct {
+		Project projectView `json:"project"`
+	}
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode PATCH /projects/df: %v", err)
+	}
+	if patchResp.Project.RootPath != repoDFNew {
+		t.Fatalf("PATCH project.root_path = %q, want %q", patchResp.Project.RootPath, repoDFNew)
+	}
+
+	var wtDF string
+	var acpRefDF, frozenDF sql.NullString
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT worktree_path, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`,
+		sessDF.ID,
+	).Scan(&wtDF, &acpRefDF, &frozenDF); err != nil {
+		t.Fatalf("query rerooted sessDF: %v", err)
+	}
+	if wtDF != repoDFNew || acpRefDF.Valid || frozenDF.Valid {
+		t.Fatalf("rerooted sessDF = (wt=%q, acpRef=%v, frozen=%v), want (%q, NULL, NULL)",
+			wtDF, acpRefDF, frozenDF, repoDFNew)
+	}
+	if env.server.getMCPSessionState(sessDF.ID) != nil {
+		t.Fatalf("expected stopSessionResources to clear MCP session state for rerooted sessDF")
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessDF.ID+"/files", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s/files after PATCH root_path status=%d want 200 body=%s", sessDF.ID, st, string(raw))
+	}
+	var dfFilesResp struct {
+		Entries []sessionFileEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &dfFilesResp); err != nil {
+		t.Fatalf("decode rerooted sessDF /files: %v", err)
+	}
+	foundMarker := false
+	for _, entry := range dfFilesResp.Entries {
+		if entry.Name == "rerooted-marker.txt" {
+			foundMarker = true
+			break
+		}
+	}
+	if !foundMarker {
+		t.Fatalf("expected rerooted-marker.txt in /files after root_path PATCH, got %+v", dfFilesResp.Entries)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessDF.ID+"/file?path=rerooted-marker.txt", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s/file?path=rerooted-marker.txt status=%d want 200 body=%s", sessDF.ID, st, string(raw))
+	}
+	var markerResp struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &markerResp); err != nil {
+		t.Fatalf("decode rerooted-marker.txt response: %v", err)
+	}
+	if markerResp.Content != markerContent {
+		t.Fatalf("rerooted-marker.txt content = %q, want %q", markerResp.Content, markerContent)
+	}
+
+	// 3. PATCH /api/v1/projects/df changing root_path rejects with 409 Conflict (project_busy)
+	// when a session on that project holds a managed worktree under worktreesRoot(), with 0 DB/bus mutations.
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"title":"Projectless to promote onto DF"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessPromo status=%d body=%s", st, string(raw))
+	}
+	var sessPromo sessionView
+	if err := json.Unmarshal(raw, &sessPromo); err != nil {
+		t.Fatalf("decode sessPromo: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sessPromo.ID+"/project", map[string]any{
+		"primary_project_id": "df",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("promote sessPromo onto df status=%d body=%s", st, string(raw))
+	}
+	var promoWT string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, sessPromo.ID).Scan(&promoWT); err != nil {
+		t.Fatalf("query sessPromo worktree_path: %v", err)
+	}
+	if !isStrictWithinPath(promoWT, env.server.worktreesRoot()) {
+		t.Fatalf("expected promoted sessPromo worktree %q strictly inside %q", promoWT, env.server.worktreesRoot())
+	}
+
+	repoDFThird := resolveRepo(filepath.Join(env.tmp, "repos", "df-third"))
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+	drainBusEvents(busSub)
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/df", map[string]any{
+		"root_path": repoDFThird,
+	})
+	if st != http.StatusConflict {
+		t.Fatalf("PATCH /projects/df root_path with managed worktree status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	if !strings.Contains(string(raw), "cannot change project root_path while managed worktrees exist") {
+		t.Fatalf("PATCH 409 body = %s, want managed worktree message", string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected root_path PATCH = %d, want 0", n)
+	}
+
+	var projRootAfter, promoWTAfter, directWTAfter string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = 'df';`).Scan(&projRootAfter); err != nil {
+		t.Fatalf("query df root_path after 409: %v", err)
+	}
+	if projRootAfter != repoDFNew {
+		t.Fatalf("projects.root_path mutated on 409: got %q, want %q", projRootAfter, repoDFNew)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, sessPromo.ID).Scan(&promoWTAfter); err != nil {
+		t.Fatalf("query sessPromo worktree_path after 409: %v", err)
+	}
+	if promoWTAfter != promoWT {
+		t.Fatalf("sessPromo worktree_path mutated on 409: got %q, want %q", promoWTAfter, promoWT)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, sessDF.ID).Scan(&directWTAfter); err != nil {
+		t.Fatalf("query sessDF worktree_path after 409: %v", err)
+	}
+	if directWTAfter != repoDFNew {
+		t.Fatalf("sessDF worktree_path mutated on 409: got %q, want %q", directWTAfter, repoDFNew)
+	}
+
+	// 4. Defense-in-depth in dispatchTurnAsync: recreate missing projectless scratch directory before turn dispatch.
+	turnEnv := newTestEnv(t, envConfig{withFakeACP: true, bindIPC: true})
+	st, raw = turnEnv.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"title":"Scratch recreate turn"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessTurn status=%d body=%s", st, string(raw))
+	}
+	var sessTurn sessionView
+	if err := json.Unmarshal(raw, &sessTurn); err != nil {
+		t.Fatalf("decode sessTurn: %v", err)
+	}
+	turnScratch := filepath.Join(turnEnv.dataDir, "scratch", sessTurn.ID)
+	if err := os.RemoveAll(turnScratch); err != nil {
+		t.Fatalf("remove turnScratch %s: %v", turnScratch, err)
+	}
+	if _, serr := os.Stat(turnScratch); !os.IsNotExist(serr) {
+		t.Fatalf("expected turnScratch %s removed, statErr=%v", turnScratch, serr)
+	}
+
+	st, raw = turnEnv.doJSON(http.MethodPost, "/api/v1/sessions/"+sessTurn.ID+"/messages", map[string]any{
+		"content":  "recreate scratch dir before turn",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("POST /sessions/%s/messages status=%d want 202 body=%s", sessTurn.ID, st, string(raw))
+	}
+	requireEventually(t, 5*time.Second, "sessTurn turn 1 completion", func() bool {
+		var attn string
+		var turns int
+		if qerr := turnEnv.store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, sessTurn.ID,
+		).Scan(&attn, &turns); qerr != nil {
+			return false
+		}
+		if attn == "errored" {
+			t.Fatalf("sessTurn unexpectedly entered errored state")
+		}
+		return attn == "idle" && turns == 1
+	})
+	turnScratchInfo, serr := os.Stat(turnScratch)
+	if serr != nil || !turnScratchInfo.IsDir() || turnScratchInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected dispatchTurnAsync to recreate scratch dir %s mode 0700: info=%v err=%v", turnScratch, turnScratchInfo, serr)
 	}
 }

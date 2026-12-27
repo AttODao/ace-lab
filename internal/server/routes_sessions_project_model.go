@@ -1788,6 +1788,7 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 	if requireNew && rowExistsInTx {
 		return projectView{}, nil, http.StatusConflict, "already_exists", fmt.Errorf("project %q already exists", rec.id)
 	}
+	var rerootedPrimarySessions []string
 	if rowExistsInTx && prevRoot != rec.rootPath {
 		busy, reason, berr := isProjectBusyTx(ctx, tx, rec.id)
 		if berr != nil {
@@ -1795,6 +1796,52 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 		}
 		if busy {
 			return projectView{}, nil, http.StatusConflict, "project_busy", fmt.Errorf("cannot change root_path for project %q: %s", rec.id, reason)
+		}
+
+		wtRoot := filepath.Clean(s.worktreesRoot())
+		wtRootResolved := wtRoot
+		if evalRoot, rerr := filepath.EvalSymlinks(wtRoot); rerr == nil {
+			wtRootResolved = filepath.Clean(evalRoot)
+		} else if strings.TrimSpace(s.cfg.DataDir) != "" {
+			if evalData, derr := filepath.EvalSymlinks(filepath.Clean(s.cfg.DataDir)); derr == nil {
+				wtRootResolved = filepath.Clean(filepath.Join(evalData, "worktrees"))
+			}
+		}
+
+		pRows, perr := tx.QueryContext(ctx, `SELECT id, worktree_path FROM sessions WHERE primary_project_id = ?;`, rec.id)
+		if perr != nil {
+			return projectView{}, nil, http.StatusInternalServerError, "db_error", perr
+		}
+		for pRows.Next() {
+			var sid, wt string
+			if serr := pRows.Scan(&sid, &wt); serr != nil {
+				cerr := pRows.Close()
+				return projectView{}, nil, http.StatusInternalServerError, "db_error", errors.Join(serr, cerr)
+			}
+			if trimmedWT := strings.TrimSpace(wt); trimmedWT != "" {
+				cleanWT := filepath.Clean(trimmedWT)
+				inWorktrees := isStrictWithinPath(cleanWT, wtRoot) || isStrictWithinPath(cleanWT, wtRootResolved)
+				if !inWorktrees {
+					if evalWT, rerr := filepath.EvalSymlinks(cleanWT); rerr == nil {
+						evalClean := filepath.Clean(evalWT)
+						inWorktrees = isStrictWithinPath(evalClean, wtRoot) || isStrictWithinPath(evalClean, wtRootResolved)
+					}
+				}
+				if inWorktrees {
+					if cerr := pRows.Close(); cerr != nil {
+						return projectView{}, nil, http.StatusInternalServerError, "db_error", cerr
+					}
+					return projectView{}, nil, http.StatusConflict, "project_busy", errors.New("cannot change project root_path while managed worktrees exist")
+				}
+			}
+			rerootedPrimarySessions = append(rerootedPrimarySessions, sid)
+		}
+		if rerr := pRows.Err(); rerr != nil {
+			cerr := pRows.Close()
+			return projectView{}, nil, http.StatusInternalServerError, "db_error", errors.Join(rerr, cerr)
+		}
+		if cerr := pRows.Close(); cerr != nil {
+			return projectView{}, nil, http.StatusInternalServerError, "db_error", cerr
 		}
 	}
 
@@ -1831,6 +1878,16 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 			rec.monogram, rec.categoryGlyph, rec.displayName, rec.rootPath, string(tagsJSON), rec.accentToken, pinnedVal, string(defaultLinkedJSON), rec.id,
 		); err != nil {
 			return projectView{}, nil, http.StatusInternalServerError, "db_error", fmt.Errorf("server: update project %s: %w", rec.id, err)
+		}
+		if prevRoot != rec.rootPath && len(rerootedPrimarySessions) > 0 {
+			if _, uerr := tx.ExecContext(ctx, `
+				UPDATE sessions
+				SET worktree_path = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ?
+				WHERE primary_project_id = ?;`,
+				rec.rootPath, nowUnix, rec.id,
+			); uerr != nil {
+				return projectView{}, nil, http.StatusInternalServerError, "db_error", fmt.Errorf("server: re-root sessions for project %s: %w", rec.id, uerr)
+			}
 		}
 	}
 
@@ -1894,6 +1951,9 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 	}
 	committed = true
 
+	for _, sid := range rerootedPrimarySessions {
+		s.stopSessionResources(ctx, sid)
+	}
 	if rowExistsInTx && prevRoot != rec.rootPath && len(linkedPathSessions) > 0 {
 		s.refreshLiveLinkedPolicyForSessions(ctx, linkedPathSessions)
 	}
@@ -1999,10 +2059,16 @@ func (s *Server) deleteProject(ctx context.Context, id string) ([]projectView, i
 		return nil, http.StatusInternalServerError, "db_error", err
 	}
 	committed := false
+	var createdScratchDirs []string
 	defer func() {
 		if !committed {
 			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
 				s.reportErr(rerr)
+			}
+			for _, dir := range createdScratchDirs {
+				if remErr := os.RemoveAll(dir); remErr != nil {
+					s.reportErr(remErr)
+				}
 			}
 		}
 	}()
@@ -2065,6 +2131,16 @@ func (s *Server) deleteProject(ctx context.Context, id string) ([]projectView, i
 
 	for _, ds := range detachedPrimary {
 		scratchDir := s.scratchDirForSession(ds.id)
+		_, statErr := os.Stat(scratchDir)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: stat scratch directory %s: %w", scratchDir, statErr)
+		}
+		if merr := os.MkdirAll(scratchDir, 0o700); merr != nil {
+			return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: create scratch directory %s: %w", scratchDir, merr)
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
+			createdScratchDirs = append(createdScratchDirs, scratchDir)
+		}
 		if _, uerr := tx.ExecContext(ctx, `
 			UPDATE sessions
 			SET primary_project_id = NULL, git_branch = NULL, worktree_path = ?,

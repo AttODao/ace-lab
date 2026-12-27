@@ -1496,6 +1496,23 @@ func (s *Server) buildDequeuedUserMessagePayload(queueID string, hashes []string
 	return &pj, payloadBlob
 }
 
+func (s *Server) ensureProjectlessScratchDir(row sessionRow) error {
+	if row.PrimaryProjectID != nil && strings.TrimSpace(*row.PrimaryProjectID) != "" {
+		return nil
+	}
+	wt := strings.TrimSpace(row.WorktreePath)
+	if wt == "" {
+		return nil
+	}
+	if filepath.Clean(wt) != filepath.Clean(s.scratchDirForSession(row.ID)) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Clean(wt), 0o700); err != nil {
+		return fmt.Errorf("server: ensure scratch directory %s for session %s: %w", wt, row.ID, err)
+	}
+	return nil
+}
+
 func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHashes []string) {
 	turnCtx, dispatch := s.registerActiveDispatch(row.ID)
 	spawned := false
@@ -1513,6 +1530,21 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		err := fmt.Errorf("server: unknown engine %q for session %s", row.EngineID, row.ID)
 		s.reportErr(err)
 		s.markSessionErrored(row.ID, err.Error())
+		return
+	}
+	if serr := s.ensureProjectlessScratchDir(row); serr != nil {
+		s.reportErr(serr)
+		s.markSessionErrored(row.ID, serr.Error())
+		if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+			SessionID:   row.ID,
+			TurnSeq:     row.TurnCount,
+			Layer:       1,
+			Kind:        "error",
+			SummaryText: serr.Error(),
+			CreatedAt:   s.clock.Now().Unix(),
+		}); eerr != nil {
+			s.reportErr(eerr)
+		}
 		return
 	}
 	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
@@ -1725,6 +1757,23 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				stateDeltas = s.loadHandoffInitialDeltas(turnCtx, row.ID)
 			}
 			if turnCtx.Err() != nil {
+				return
+			}
+			if serr := s.ensureProjectlessScratchDir(curRow); serr != nil {
+				s.reportErr(serr)
+				if turnCtx.Err() == nil && s.bgCtx.Err() == nil {
+					s.markSessionErrored(row.ID, serr.Error())
+					if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+						SessionID:   row.ID,
+						TurnSeq:     curTurn,
+						Layer:       1,
+						Kind:        "error",
+						SummaryText: serr.Error(),
+						CreatedAt:   s.clock.Now().Unix(),
+					}); eerr != nil {
+						s.reportErr(eerr)
+					}
+				}
 				return
 			}
 			res, terr := s.acp.RunTurn(turnCtx, acp.TurnRequest{
