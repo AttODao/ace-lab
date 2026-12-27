@@ -28,6 +28,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/gate"
+	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
@@ -55,6 +56,10 @@ const (
 	DefaultIncidentCooldownSec int64 = 14400
 	// DefaultHandoffProbeTimeout bounds direct verify_probe execution when unspecified.
 	DefaultHandoffProbeTimeout = 10 * time.Second
+
+	profileOverridesSettingKey      = "profile_overrides_v1"
+	scheduledJobOverridesSettingKey = "scheduled_job_overrides_v1"
+	scheduledJobRunsSettingKey      = "scheduled_job_runs_v1"
 )
 
 // Options wires dependencies into Server.
@@ -88,6 +93,7 @@ type Options struct {
 	OnACPUpdate           func(sessionID string, ev acp.UpdateEvent)
 	OnProbeExec           func(argv []string)
 	OnError               func(err error)
+	TaskRunner            func(ctx context.Context, job config.ScheduledJobConfig) (exitCode int, output string, err error)
 
 	// ExtraRouteGroups mounts additional domain routes onto the primary mux
 	// behind securityMiddleware and ahead of the /api/ JSON 404 fallback.
@@ -142,6 +148,7 @@ type Server struct {
 
 	ipcTokenMu sync.Mutex
 	ipcTokens  map[string]string
+	mcpStates  map[string]*mcp.SessionState
 
 	dispatchMu       sync.Mutex
 	dispatchGen      uint64
@@ -163,6 +170,19 @@ type Server struct {
 	settingsMu       sync.RWMutex
 	settings         config.UserSettings
 	settingsRevision int64
+
+	profilesMu       sync.RWMutex
+	profileOverrides map[string]config.ModelBehaviorProfile
+
+	taskMu        sync.RWMutex
+	taskOverrides map[string]config.ScheduledJobOverride
+	taskRuns      map[string]config.ScheduledJobRunRecord
+
+	taskRunMu      sync.Mutex
+	activeTaskRuns map[string]bool
+	taskRunner     func(context.Context, config.ScheduledJobConfig) (int, string, error)
+
+	knowledgeMu sync.Mutex
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -252,12 +272,18 @@ func New(opts Options) (*Server, error) {
 		webhookProviders:      providers,
 		stopTokens:            make(map[string]time.Time),
 		ipcTokens:             make(map[string]string),
+		mcpStates:             make(map[string]*mcp.SessionState),
 		activeDispatches:      make(map[string]*activeDispatch),
 		stoppingSessions:      make(map[string]int),
 		webhookDeliveries:     make(map[string]time.Time),
 		wsClients:             make(map[*websocket.Conn]struct{}),
 		staticCache:           make(map[string]cachedStaticAsset),
 		settings:              config.DefaultUserSettings(),
+		profileOverrides:      make(map[string]config.ModelBehaviorProfile),
+		taskOverrides:         make(map[string]config.ScheduledJobOverride),
+		taskRuns:              make(map[string]config.ScheduledJobRunRecord),
+		activeTaskRuns:        make(map[string]bool),
+		taskRunner:            opts.TaskRunner,
 		bgCtx:                 bgCtx,
 		bgCancel:              bgCancel,
 		mux:                   http.NewServeMux(),
@@ -268,6 +294,48 @@ func New(opts Options) (*Server, error) {
 		s.reportErr(loadErr)
 	} else {
 		s.settings = loadedSettings
+	}
+	var loadedProfiles map[string]config.ModelBehaviorProfile
+	if found, loadErr := s.store.LoadAppSettingJSON(context.Background(), profileOverridesSettingKey, &loadedProfiles); loadErr != nil {
+		s.reportErr(loadErr)
+	} else if found {
+		for id, prof := range loadedProfiles {
+			base, ok := s.bundle.Profiles[id]
+			if !ok {
+				continue
+			}
+			cp := cloneModelBehaviorProfile(prof)
+			if cp.ProfileID == "" {
+				cp.ProfileID = base.ProfileID
+			}
+			if cp.ProfileID == "" {
+				cp.ProfileID = id
+			}
+			cp.Inherits = base.Inherits
+			s.profileOverrides[id] = cp
+		}
+	}
+	var loadedTaskOverrides map[string]config.ScheduledJobOverride
+	if found, loadErr := s.store.LoadAppSettingJSON(context.Background(), scheduledJobOverridesSettingKey, &loadedTaskOverrides); loadErr != nil {
+		s.reportErr(loadErr)
+	} else if found {
+		for id, ov := range loadedTaskOverrides {
+			if _, ok := s.findScheduledJob(id); !ok {
+				continue
+			}
+			if ov.Enabled == nil && ov.Schedule == nil && ov.Description == nil {
+				continue
+			}
+			s.taskOverrides[id] = cloneScheduledJobOverride(ov)
+		}
+	}
+	var loadedTaskRuns map[string]config.ScheduledJobRunRecord
+	if found, loadErr := s.store.LoadAppSettingJSON(context.Background(), scheduledJobRunsSettingKey, &loadedTaskRuns); loadErr != nil {
+		s.reportErr(loadErr)
+	} else if found {
+		for id, rec := range loadedTaskRuns {
+			s.taskRuns[id] = rec
+		}
 	}
 	s.applyRuntimeConcurrency(s.settings)
 	if _, hasForgejo := s.webhookProviders["forgejo"]; !hasForgejo {
@@ -927,10 +995,112 @@ func (s *Server) CurrentSettings() (config.UserSettings, int64) {
 }
 
 // EffectiveFeatureBinding resolves the effective RoleBinding for a feature slot given the
-// current persisted user settings.
+// current persisted user settings and live profile overrides.
 func (s *Server) EffectiveFeatureBinding(slot string) (effective config.RoleBinding, baseline config.RoleBinding, overridden bool, staleReason string, ok bool) {
 	cur, _ := s.CurrentSettings()
-	return config.ResolveFeatureBinding(&s.bundle, cur, slot)
+	effBundle := s.effectiveBundle()
+	return config.ResolveFeatureBinding(&effBundle, cur, slot)
+}
+
+func (s *Server) effectiveBundleWith(profiles map[string]config.ModelBehaviorProfile) config.Bundle {
+	b := s.bundle
+	b.Profiles = profiles
+	return b
+}
+
+func (s *Server) effectiveBundle() config.Bundle {
+	return s.effectiveBundleWith(s.EffectiveProfilesMap())
+}
+
+func cloneModelBehaviorProfile(p config.ModelBehaviorProfile) config.ModelBehaviorProfile {
+	cp := p
+	cp.MatchPatterns = slices.Clone(p.MatchPatterns)
+	cp.WorkflowPolicy.Middleware = slices.Clone(p.WorkflowPolicy.Middleware)
+	return cp
+}
+
+func cloneScheduledJobOverride(ov config.ScheduledJobOverride) config.ScheduledJobOverride {
+	var cp config.ScheduledJobOverride
+	if ov.Enabled != nil {
+		v := *ov.Enabled
+		cp.Enabled = &v
+	}
+	if ov.Schedule != nil {
+		v := *ov.Schedule
+		cp.Schedule = &v
+	}
+	if ov.Description != nil {
+		v := *ov.Description
+		cp.Description = &v
+	}
+	return cp
+}
+
+// EffectiveProfileByID returns the effective ModelBehaviorProfile for profileID,
+// applying any persisted runtime override on top of the baseline bundle profile.
+func (s *Server) EffectiveProfileByID(profileID string) (config.ModelBehaviorProfile, bool) {
+	if profileID == "" {
+		return config.ModelBehaviorProfile{}, false
+	}
+	s.profilesMu.RLock()
+	ov, hasOv := s.profileOverrides[profileID]
+	s.profilesMu.RUnlock()
+	if hasOv {
+		return cloneModelBehaviorProfile(ov), true
+	}
+	if base, ok := s.bundle.Profiles[profileID]; ok {
+		return cloneModelBehaviorProfile(base), true
+	}
+	return config.ModelBehaviorProfile{}, false
+}
+
+// EffectiveProfilesMap returns a fresh map of all baseline bundle profiles overlaid with
+// any active runtime overrides.
+func (s *Server) EffectiveProfilesMap() map[string]config.ModelBehaviorProfile {
+	s.profilesMu.RLock()
+	defer s.profilesMu.RUnlock()
+	out := make(map[string]config.ModelBehaviorProfile, len(s.bundle.Profiles))
+	for id, base := range s.bundle.Profiles {
+		if ov, ok := s.profileOverrides[id]; ok {
+			out[id] = cloneModelBehaviorProfile(ov)
+		} else {
+			out[id] = cloneModelBehaviorProfile(base)
+		}
+	}
+	return out
+}
+
+// EffectiveProfile resolves the effective ModelBehaviorProfile using a deterministic fallback chain:
+// 1) exact profileID match (override -> baseline),
+// 2) model catalog lookup for (engineID, modelID) -> EffectiveProfileByID(cat.BehaviorProfile),
+// 3) sorted scan of EffectiveProfilesMap() matching modelID against MatchPatterns via glob.MatchGlobstar,
+// 4) zero ModelBehaviorProfile if no match exists.
+func (s *Server) EffectiveProfile(profileID, engineID, modelID string) config.ModelBehaviorProfile {
+	if prof, ok := s.EffectiveProfileByID(profileID); ok {
+		return prof
+	}
+	if cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID); hasCat {
+		if prof, ok := s.EffectiveProfileByID(cat.BehaviorProfile); ok {
+			return prof
+		}
+	}
+	if modelID != "" {
+		all := s.EffectiveProfilesMap()
+		keys := make([]string, 0, len(all))
+		for k := range all {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			prof := all[k]
+			for _, pat := range prof.MatchPatterns {
+				if matched, err := glob.MatchGlobstar(pat, modelID); err == nil && matched {
+					return prof
+				}
+			}
+		}
+	}
+	return config.ModelBehaviorProfile{}
 }
 
 type chatModelView struct {
@@ -1010,7 +1180,8 @@ func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
 }
 
 func (s *Server) defaultChatModelView(settings config.UserSettings) chatModelView {
-	eff, _, _, _, ok := config.ResolveFeatureBinding(&s.bundle, settings, config.FeatureSlotChat)
+	effBundle := s.effectiveBundle()
+	eff, _, _, _, ok := config.ResolveFeatureBinding(&effBundle, settings, config.FeatureSlotChat)
 	if !ok {
 		if b, found := s.findRoleBinding(string(config.RoleImplementer)); found {
 			eff = b
@@ -1028,10 +1199,11 @@ func (s *Server) defaultChatModelView(settings config.UserSettings) chatModelVie
 
 func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) settingsResponse {
 	cleanCur := config.CloneUserSettings(cur)
+	effBundle := s.effectiveBundle()
 	slots := make([]featureSlotView, 0, len(config.AllFeatureSlots))
 	for _, slot := range config.AllFeatureSlots {
 		baselineRole, _ := config.BaselineRoleForFeatureSlot(slot)
-		eff, base, overridden, staleReason, _ := config.ResolveFeatureBinding(&s.bundle, cleanCur, slot)
+		eff, base, overridden, staleReason, _ := config.ResolveFeatureBinding(&effBundle, cleanCur, slot)
 		slots = append(slots, featureSlotView{
 			Slot:         slot,
 			BaselineRole: string(baselineRole),
@@ -1041,10 +1213,10 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 			StaleReason:  staleReason,
 		})
 	}
-	allModels := s.availableModelViews(&s.bundle)
+	allModels := s.availableModelViews(&effBundle)
 	writableModels := make([]modelCatalogItemView, 0, len(allModels))
 	for _, m := range allModels {
-		if prof, ok := s.bundle.Profiles[m.BehaviorProfileID]; ok && prof.EditStrategy.Mode == "read_only" {
+		if prof, ok := effBundle.Profiles[m.BehaviorProfileID]; ok && prof.EditStrategy.Mode == "read_only" {
 			continue
 		}
 		writableModels = append(writableModels, m)
@@ -1253,7 +1425,7 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			if _, exists := s.bundle.Engines.Engines[eng]; !exists {
 				return settingsResponse{}, http.StatusUnprocessableEntity, "unknown_engine", fmt.Errorf("unknown engine %q for slot %q", eng, slot)
 			}
-			profSpec, exists := s.bundle.Profiles[prof]
+			profSpec, exists := s.EffectiveProfileByID(prof)
 			if !exists {
 				return settingsResponse{}, http.StatusUnprocessableEntity, "unknown_profile", fmt.Errorf("unknown behavior_profile %q for slot %q", prof, slot)
 			}
