@@ -1107,7 +1107,17 @@ func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, run
 	for _, edge := range rv.Edges {
 		parents[edge.To] = append(parents[edge.To], edge.From)
 	}
+	lookupWT := func(nodeID string, nv NodeView) string {
+		wt := nv.WorktreePath
+		if wt == "" && ar != nil {
+			ar.mu.Lock()
+			wt = ar.nodeWT[nodeID]
+			ar.mu.Unlock()
+		}
+		return wt
+	}
 	// BFS backwards through ancestors to inherit worktree from nearest same-project/same-repo node.
+	// NodeKindSelect acts as a selection barrier so unselected/losing branches are never traversed.
 	visited := make(map[string]bool)
 	queue := append([]string(nil), parents[spec.ID]...)
 	for len(queue) > 0 {
@@ -1119,19 +1129,30 @@ func (e *FlowEngine) resolveExecWorktree(ctx context.Context, ar *activeRun, run
 		visited[cur] = true
 		nv, ok := byID[cur]
 		if ok {
-			sameProj := (spec.ProjectID == "" && nv.ProjectID == nil) ||
-				(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID) ||
-				(nv.Kind == NodeKindSelect && nv.ProjectID == nil)
-			sameRepo := spec.RepoPath == "" || nv.RepoPath == spec.RepoPath ||
-				(nv.Kind == NodeKindSelect && nv.RepoPath == "")
-			if sameProj && sameRepo {
-				wt := nv.WorktreePath
-				if wt == "" && ar != nil {
-					ar.mu.Lock()
-					wt = ar.nodeWT[cur]
-					ar.mu.Unlock()
+			if nv.Kind == NodeKindSelect {
+				if raw := strings.TrimSpace(nv.ReviewVerdictJSON); raw != "" {
+					var selRes gate.SelectionResult
+					if uerr := json.Unmarshal([]byte(raw), &selRes); uerr == nil && strings.TrimSpace(selRes.ChosenID) != "" {
+						queue = append(queue, strings.TrimSpace(selRes.ChosenID))
+						continue
+					}
 				}
-				if wt != "" {
+				sameProj := (spec.ProjectID == "" && nv.ProjectID == nil) ||
+					(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID) ||
+					nv.ProjectID == nil
+				sameRepo := spec.RepoPath == "" || nv.RepoPath == spec.RepoPath || nv.RepoPath == ""
+				if sameProj && sameRepo {
+					if wt := lookupWT(cur, nv); wt != "" {
+						return wt
+					}
+				}
+				continue
+			}
+			sameProj := (spec.ProjectID == "" && nv.ProjectID == nil) ||
+				(nv.ProjectID != nil && *nv.ProjectID == spec.ProjectID)
+			sameRepo := spec.RepoPath == "" || nv.RepoPath == spec.RepoPath
+			if sameProj && sameRepo {
+				if wt := lookupWT(cur, nv); wt != "" {
 					return wt
 				}
 			}

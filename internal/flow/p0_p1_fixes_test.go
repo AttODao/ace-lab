@@ -2883,3 +2883,450 @@ func TestCreateRunRejectsSelectFewerThanTwoUpstreamsAndProjectlessAgentExecShare
 		}
 	})
 }
+
+func TestSelectNodeWorktreeBarrierMultiProject(t *testing.T) {
+	ctx := context.Background()
+	t0 := time.Date(2026, 12, 12, 1, 0, 0, 0, time.UTC)
+
+	setupMultiProj := func(t *testing.T) (string, string, string, string, *db.Store, *config.FakeClock) {
+		t.Helper()
+		clock := config.NewFakeClock(t0)
+		base, store := openIsolatedFlowTestStore(t, clock)
+		repoA := filepath.Join(base, "repo-a")
+		repoB := filepath.Join(base, "repo-b")
+		initGitRepoForFlowTest(t, repoA)
+		initGitRepoForFlowTest(t, repoB)
+		wtRoot := filepath.Join(base, "worktrees")
+		for _, p := range []struct {
+			id, mono, name, root string
+		}{
+			{"proj-a", "PA", "Project A", repoA},
+			{"proj-b", "PB", "Project B", repoB},
+		} {
+			if _, err := store.Writer().ExecContext(ctx,
+				`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, created_at) VALUES (?, ?, 'app', ?, ?, '[]', 'aqua', ?);`,
+				p.id, p.mono, p.name, p.root, clock.Now().Unix(),
+			); err != nil {
+				t.Fatalf("seed project %s: %v", p.id, err)
+			}
+		}
+		return base, repoA, repoB, wtRoot, store, clock
+	}
+
+	t.Run("failed_probe_zero_token_select_blocks_losing_branch", func(t *testing.T) {
+		_, repoA, repoB, wtRoot, store, clock := setupMultiProj(t)
+
+		var mu sync.Mutex
+		agentWT := make(map[string]string)
+		execWT := make(map[string]string)
+
+		agents := &funcAgentRunner{
+			fn: func(_ context.Context, req flow.AgentNodeRequest) (flow.AgentNodeResult, error) {
+				mu.Lock()
+				agentWT[req.NodeID] = req.WorktreePath
+				mu.Unlock()
+				switch req.NodeID {
+				case "prep-a1":
+					if err := os.WriteFile(filepath.Join(req.WorktreePath, "loser_a.txt"), []byte("loser-a\n"), 0o600); err != nil {
+						return flow.AgentNodeResult{}, err
+					}
+					return flow.AgentNodeResult{SessionID: req.SessionID, Summary: "prep-a1 done"}, nil
+				case "probe-1":
+					if err := os.WriteFile(filepath.Join(req.WorktreePath, "probe1_loser.txt"), []byte("loser\n"), 0o600); err != nil {
+						return flow.AgentNodeResult{}, err
+					}
+					return flow.AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: "probe-1 failed"}, errors.New("probe-1 failed")
+				case "probe-2":
+					if err := os.WriteFile(filepath.Join(req.WorktreePath, "probe2_winner.txt"), []byte("winner\n"), 0o600); err != nil {
+						return flow.AgentNodeResult{}, err
+					}
+					return flow.AgentNodeResult{SessionID: req.SessionID, Summary: "probe-2 ok"}, nil
+				default:
+					return flow.AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+				}
+			},
+		}
+
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				mu.Lock()
+				execWT[req.Cmd] = req.WorktreePath
+				mu.Unlock()
+				switch req.Cmd {
+				case "cmd-verify-b":
+					if _, err := os.Stat(filepath.Join(req.WorktreePath, "probe2_winner.txt")); err != nil {
+						return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: fmt.Sprintf("missing winner marker in %q: %v", req.WorktreePath, err)}, nil
+					}
+					if _, err := os.Stat(filepath.Join(req.WorktreePath, "probe1_loser.txt")); !errors.Is(err, os.ErrNotExist) {
+						return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: fmt.Sprintf("unexpected loser marker in %q", req.WorktreePath)}, nil
+					}
+				case "cmd-verify-a":
+					if _, err := os.Stat(filepath.Join(req.WorktreePath, "loser_a.txt")); !errors.Is(err, os.ErrNotExist) {
+						return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: fmt.Sprintf("unexpected losing branch proj-a marker in %q", req.WorktreePath)}, nil
+					}
+					if _, err := os.Stat(filepath.Join(req.WorktreePath, "probe2_winner.txt")); !errors.Is(err, os.ErrNotExist) {
+						return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusFailed, ExitCode: 1, Stderr: fmt.Sprintf("unexpected proj-b winner marker in %q", req.WorktreePath)}, nil
+					}
+				}
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "ok"}, nil
+			},
+		}
+
+		selStub := &funcSelector{
+			fn: func(_ context.Context, _ gate.SelectionRequest) (gate.SelectionResult, error) {
+				return gate.SelectionResult{}, errors.New("selector must not be invoked when only 1 candidate passes")
+			},
+		}
+
+		eng, err := flow.NewFlowEngine(store,
+			flow.WithClock(clock),
+			flow.WithWorktreesRoot(wtRoot),
+			flow.WithAgentRunner(agents),
+			flow.WithBackend(be),
+			flow.WithSelector(selStub),
+			flow.WithAutoRepair(false),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		primaryProj := "proj-a"
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:               "run-sel-barrier-fail",
+			PrimaryProjectID: &primaryProj,
+			LinkedProjectIDs: []string{"proj-b"},
+			Title:            "Multi-Project Select Barrier (Failed Probe)",
+			Nodes: []flow.NodeSpec{
+				{ID: "prep-a1", Kind: flow.NodeKindAgent, ProjectID: "proj-a", RepoPath: repoA, Title: "Losing Branch Prep A", PromptSpec: "prep-a1"},
+				{ID: "probe-1", Kind: flow.NodeKindAgent, ProjectID: "proj-b", RepoPath: repoB, Title: "Probe 1 (fail)", PromptSpec: "probe-1", DependsOn: []string{"prep-a1"}},
+				{ID: "probe-2", Kind: flow.NodeKindAgent, ProjectID: "proj-b", RepoPath: repoB, Title: "Probe 2 (win)", PromptSpec: "probe-2"},
+				{ID: "sel", Kind: flow.NodeKindSelect, ProjectID: "proj-a", RepoPath: repoA, Title: "Select Winner", DependsOn: []string{"probe-1", "probe-2"}},
+				{ID: "verify-b", Kind: flow.NodeKindExec, ProjectID: "proj-b", RepoPath: repoB, Title: "Verify B", PromptSpec: "cmd-verify-b", DependsOn: []string{"sel"}},
+				{ID: "verify-a", Kind: flow.NodeKindExec, ProjectID: "proj-a", RepoPath: repoA, Title: "Verify A", PromptSpec: "cmd-verify-a", DependsOn: []string{"sel"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		doneRV, err := eng.ExecuteRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if doneRV.Status != "completed" {
+			t.Fatalf("run status = %q, want completed", doneRV.Status)
+		}
+		if selStub.calls.Load() != 0 {
+			t.Fatalf("selector calls = %d, want 0 (zero-token single passing candidate)", selStub.calls.Load())
+		}
+
+		mu.Lock()
+		prepA1WT := agentWT["prep-a1"]
+		probe1WT := agentWT["probe-1"]
+		probe2WT := agentWT["probe-2"]
+		gotVerifyBWT := execWT["cmd-verify-b"]
+		gotVerifyAWT := execWT["cmd-verify-a"]
+		mu.Unlock()
+
+		wantProbe1WT := filepath.Join(wtRoot, "proj-b", rv.ID+"-probe-1")
+		wantProbe2WT := filepath.Join(wtRoot, "proj-b", rv.ID+"-probe-2")
+		if probe1WT != wantProbe1WT || probe2WT != wantProbe2WT || prepA1WT == "" {
+			t.Fatalf("allocated agent worktrees = (prep-a1=%q probe-1=%q probe-2=%q), want probe-1=%q probe-2=%q", prepA1WT, probe1WT, probe2WT, wantProbe1WT, wantProbe2WT)
+		}
+		if gotVerifyBWT != probe2WT {
+			t.Fatalf("verify-b worktree = %q, want winning probe-2 worktree %q (must not inherit failed probe-1 %q)", gotVerifyBWT, probe2WT, probe1WT)
+		}
+		if gotVerifyAWT != repoA {
+			t.Fatalf("verify-a worktree = %q, want repoA %q (must not inherit losing prep-a1 %q or proj-b winner %q)", gotVerifyAWT, repoA, prepA1WT, probe2WT)
+		}
+
+		selNode := requireNodeByID(t, doneRV, "sel")
+		var verdict gate.SelectionResult
+		if err := json.Unmarshal([]byte(selNode.ReviewVerdictJSON), &verdict); err != nil {
+			t.Fatalf("unmarshal sel review_verdict_json: %v", err)
+		}
+		if verdict.ChosenID != "probe-2" || !verdict.ZeroToken {
+			t.Fatalf("sel verdict = %+v, want ChosenID=probe-2 ZeroToken=true", verdict)
+		}
+
+		engReload, err := flow.NewFlowEngine(store, flow.WithClock(clock))
+		if err != nil {
+			t.Fatalf("NewFlowEngine reload: %v", err)
+		}
+		reloaded, err := engReload.GetRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("GetRun reload: %v", err)
+		}
+		if reloaded.PrimaryProjectID == nil || *reloaded.PrimaryProjectID != "proj-a" {
+			t.Fatalf("reloaded PrimaryProjectID = %v, want proj-a", reloaded.PrimaryProjectID)
+		}
+		if vb := requireNodeByID(t, reloaded, "verify-b"); vb.WorktreePath != probe2WT || vb.Status != "done" {
+			t.Fatalf("persisted verify-b = (status=%q wt=%q), want (done, %q)", vb.Status, vb.WorktreePath, probe2WT)
+		}
+		if va := requireNodeByID(t, reloaded, "verify-a"); va.WorktreePath != repoA || va.Status != "done" {
+			t.Fatalf("persisted verify-a = (status=%q wt=%q), want (done, %q)", va.Status, va.WorktreePath, repoA)
+		}
+	})
+
+	t.Run("selector_picks_probe2_when_both_pass_blocks_losing_probe1", func(t *testing.T) {
+		_, repoA, repoB, wtRoot, store, clock := setupMultiProj(t)
+
+		var mu sync.Mutex
+		agentWT := make(map[string]string)
+		execWT := make(map[string]string)
+
+		agents := &funcAgentRunner{
+			fn: func(_ context.Context, req flow.AgentNodeRequest) (flow.AgentNodeResult, error) {
+				mu.Lock()
+				agentWT[req.NodeID] = req.WorktreePath
+				mu.Unlock()
+				if err := os.WriteFile(filepath.Join(req.WorktreePath, req.NodeID+".marker"), []byte(req.NodeID+"\n"), 0o600); err != nil {
+					return flow.AgentNodeResult{}, err
+				}
+				return flow.AgentNodeResult{SessionID: req.SessionID, Summary: req.NodeID + " ok"}, nil
+			},
+		}
+
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				mu.Lock()
+				execWT[req.Cmd] = req.WorktreePath
+				mu.Unlock()
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "ok"}, nil
+			},
+		}
+
+		selStub := &funcSelector{
+			fn: func(_ context.Context, _ gate.SelectionRequest) (gate.SelectionResult, error) {
+				return gate.SelectionResult{
+					ChosenID:    "probe-2",
+					ChosenLabel: "B",
+					LabelMap:    map[string]string{"A": "probe-1", "B": "probe-2"},
+					Why:         "probe-2 is stronger",
+					ZeroToken:   false,
+				}, nil
+			},
+		}
+
+		eng, err := flow.NewFlowEngine(store,
+			flow.WithClock(clock),
+			flow.WithWorktreesRoot(wtRoot),
+			flow.WithAgentRunner(agents),
+			flow.WithBackend(be),
+			flow.WithSelector(selStub),
+			flow.WithAutoRepair(false),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		primaryProj := "proj-a"
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:               "run-sel-barrier-pick",
+			PrimaryProjectID: &primaryProj,
+			LinkedProjectIDs: []string{"proj-b"},
+			Title:            "Multi-Project Select Barrier (Picked Probe 2)",
+			Nodes: []flow.NodeSpec{
+				{ID: "probe-1", Kind: flow.NodeKindAgent, ProjectID: "proj-b", RepoPath: repoB, Title: "Probe 1 (loses)", PromptSpec: "probe-1"},
+				{ID: "probe-2", Kind: flow.NodeKindAgent, ProjectID: "proj-b", RepoPath: repoB, Title: "Probe 2 (wins)", PromptSpec: "probe-2"},
+				{ID: "sel", Kind: flow.NodeKindSelect, ProjectID: "proj-a", RepoPath: repoA, Title: "Select Winner", DependsOn: []string{"probe-1", "probe-2"}},
+				{ID: "verify-b", Kind: flow.NodeKindExec, ProjectID: "proj-b", RepoPath: repoB, Title: "Verify B", PromptSpec: "cmd-verify-b", DependsOn: []string{"sel"}},
+				{ID: "verify-a", Kind: flow.NodeKindExec, ProjectID: "proj-a", RepoPath: repoA, Title: "Verify A", PromptSpec: "cmd-verify-a", DependsOn: []string{"sel"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		doneRV, err := eng.ExecuteRun(ctx, rv.ID)
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if doneRV.Status != "completed" {
+			t.Fatalf("run status = %q, want completed", doneRV.Status)
+		}
+		if selStub.calls.Load() != 1 {
+			t.Fatalf("selector calls = %d, want 1", selStub.calls.Load())
+		}
+
+		mu.Lock()
+		probe1WT := agentWT["probe-1"]
+		probe2WT := agentWT["probe-2"]
+		gotVerifyBWT := execWT["cmd-verify-b"]
+		gotVerifyAWT := execWT["cmd-verify-a"]
+		mu.Unlock()
+
+		if probe1WT == "" || probe2WT == "" || probe1WT == probe2WT {
+			t.Fatalf("expected distinct non-empty probe worktrees, got probe-1=%q probe-2=%q", probe1WT, probe2WT)
+		}
+		if gotVerifyBWT != probe2WT {
+			t.Fatalf("verify-b worktree = %q, want winning probe-2 worktree %q (not losing probe-1 %q)", gotVerifyBWT, probe2WT, probe1WT)
+		}
+		if gotVerifyAWT != repoA {
+			t.Fatalf("verify-a worktree = %q, want repoA %q (not probe-1 %q or probe-2 %q)", gotVerifyAWT, repoA, probe1WT, probe2WT)
+		}
+	})
+
+	t.Run("skipped_select_without_chosen_id_does_not_traverse_unselected_parents", func(t *testing.T) {
+		_, repoA, repoB, wtRoot, store, clock := setupMultiProj(t)
+
+		var mu sync.Mutex
+		agentWT := make(map[string]string)
+		execWT := make(map[string]string)
+
+		agents := &funcAgentRunner{
+			fn: func(_ context.Context, req flow.AgentNodeRequest) (flow.AgentNodeResult, error) {
+				mu.Lock()
+				agentWT[req.NodeID] = req.WorktreePath
+				mu.Unlock()
+				return flow.AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: req.NodeID + " failed"}, errors.New(req.NodeID + " failed")
+			},
+		}
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				mu.Lock()
+				execWT[req.Cmd] = req.WorktreePath
+				mu.Unlock()
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "ok"}, nil
+			},
+		}
+
+		eng, err := flow.NewFlowEngine(store,
+			flow.WithClock(clock),
+			flow.WithWorktreesRoot(wtRoot),
+			flow.WithAgentRunner(agents),
+			flow.WithBackend(be),
+			flow.WithAutoRepair(false),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		primaryProj := "proj-a"
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:               "run-sel-barrier-nochoice",
+			PrimaryProjectID: &primaryProj,
+			LinkedProjectIDs: []string{"proj-b"},
+			Title:            "Select Barrier Without ChosenID",
+			Nodes: []flow.NodeSpec{
+				{ID: "probe-1", Kind: flow.NodeKindAgent, ProjectID: "proj-b", RepoPath: repoB, Title: "Probe 1 (fail)", PromptSpec: "probe-1"},
+				{ID: "probe-2", Kind: flow.NodeKindAgent, ProjectID: "proj-b", RepoPath: repoB, Title: "Probe 2 (fail)", PromptSpec: "probe-2"},
+				{ID: "sel", Kind: flow.NodeKindSelect, ProjectID: "proj-a", RepoPath: repoA, Title: "Select Barrier", DependsOn: []string{"probe-1", "probe-2"}},
+				{ID: "verify-b", Kind: flow.NodeKindExec, ProjectID: "proj-b", RepoPath: repoB, Title: "Verify B", PromptSpec: "cmd-verify-b", DependsOn: []string{"sel"}},
+				{ID: "verify-a", Kind: flow.NodeKindExec, ProjectID: "proj-a", RepoPath: repoA, Title: "Verify A", PromptSpec: "cmd-verify-a", DependsOn: []string{"sel"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, rv.ID); err == nil {
+			t.Fatal("expected initial ExecuteRun to fail when both probes fail")
+		}
+		if err := eng.SkipNode(ctx, rv.ID, "sel"); err != nil {
+			t.Fatalf("SkipNode(sel): %v", err)
+		}
+		if err := eng.ResumeRun(ctx, rv.ID); err != nil {
+			t.Fatalf("ResumeRun: %v", err)
+		}
+
+		mu.Lock()
+		probe1WT := agentWT["probe-1"]
+		probe2WT := agentWT["probe-2"]
+		gotVerifyBWT := execWT["cmd-verify-b"]
+		gotVerifyAWT := execWT["cmd-verify-a"]
+		mu.Unlock()
+
+		if probe1WT == "" || probe2WT == "" {
+			t.Fatalf("expected failed probes to have allocated worktrees, got probe-1=%q probe-2=%q", probe1WT, probe2WT)
+		}
+		if gotVerifyBWT != repoB {
+			t.Fatalf("verify-b after skipped select = %q, want repoB %q (must not traverse failed probe-1 %q or probe-2 %q)", gotVerifyBWT, repoB, probe1WT, probe2WT)
+		}
+		if gotVerifyAWT != repoA {
+			t.Fatalf("verify-a after skipped select = %q, want repoA %q", gotVerifyAWT, repoA)
+		}
+	})
+
+	t.Run("no_chosen_id_select_uses_matching_wt_as_barrier", func(t *testing.T) {
+		base, repoA, repoB, wtRoot, store, clock := setupMultiProj(t)
+
+		wtSelA := filepath.Join(base, "legacy-sel-a")
+		wtProbe1 := filepath.Join(base, "legacy-probe-1")
+		wtProbe2 := filepath.Join(base, "legacy-probe-2")
+		for _, d := range []string{wtSelA, wtProbe1, wtProbe2} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+
+		var mu sync.Mutex
+		execWT := make(map[string]string)
+		be := &funcExecBackend{
+			fn: func(_ context.Context, req gate.ExecRequest) (gate.ExecOutcome, error) {
+				mu.Lock()
+				execWT[req.Cmd] = req.WorktreePath
+				mu.Unlock()
+				return gate.ExecOutcome{JobID: req.JobID, Status: gate.ExecStatusPassed, ExitCode: 0, Output: "ok"}, nil
+			},
+		}
+
+		eng, err := flow.NewFlowEngine(store,
+			flow.WithClock(clock),
+			flow.WithWorktreesRoot(wtRoot),
+			flow.WithBackend(be),
+			flow.WithAutoRepair(false),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		primaryProj := "proj-a"
+		rv, err := eng.CreateRun(ctx, flow.RunSpec{
+			ID:               "run-sel-barrier-legacy",
+			PrimaryProjectID: &primaryProj,
+			LinkedProjectIDs: []string{"proj-b"},
+			Title:            "Legacy Select Without Verdict Barrier",
+			Nodes: []flow.NodeSpec{
+				{ID: "probe-1", Kind: flow.NodeKindAgent, ProjectID: "proj-b", RepoPath: repoB, Title: "Probe 1", PromptSpec: "probe-1"},
+				{ID: "probe-2", Kind: flow.NodeKindAgent, ProjectID: "proj-b", RepoPath: repoB, Title: "Probe 2", PromptSpec: "probe-2"},
+				{ID: "sel", Kind: flow.NodeKindSelect, ProjectID: "proj-a", RepoPath: repoA, Title: "Legacy Select", DependsOn: []string{"probe-1", "probe-2"}},
+				{ID: "verify-b", Kind: flow.NodeKindExec, ProjectID: "proj-b", RepoPath: repoB, Title: "Verify B", PromptSpec: "cmd-verify-b", DependsOn: []string{"sel"}},
+				{ID: "verify-a", Kind: flow.NodeKindExec, ProjectID: "proj-a", RepoPath: repoA, Title: "Verify A", PromptSpec: "cmd-verify-a", DependsOn: []string{"sel"}},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		for _, u := range []struct {
+			id, wt string
+		}{
+			{"probe-1", wtProbe1},
+			{"probe-2", wtProbe2},
+			{"sel", wtSelA},
+		} {
+			if _, err := store.Writer().ExecContext(ctx,
+				`UPDATE flow_nodes SET status = 'done', worktree_path = ?, review_verdict_json = NULL, updated_at = ? WHERE id = ? AND run_id = ?;`,
+				u.wt, clock.Now().Unix(), u.id, rv.ID,
+			); err != nil {
+				t.Fatalf("seed legacy done node %s: %v", u.id, err)
+			}
+		}
+
+		if err := eng.ResumeRun(ctx, rv.ID); err != nil {
+			t.Fatalf("ResumeRun: %v", err)
+		}
+
+		mu.Lock()
+		gotVerifyBWT := execWT["cmd-verify-b"]
+		gotVerifyAWT := execWT["cmd-verify-a"]
+		mu.Unlock()
+
+		if gotVerifyAWT != wtSelA {
+			t.Fatalf("verify-a worktree = %q, want matching legacy select worktree %q", gotVerifyAWT, wtSelA)
+		}
+		if gotVerifyBWT != repoB {
+			t.Fatalf("verify-b worktree = %q, want repoB %q (must not traverse unselected probe-1 %q or probe-2 %q)", gotVerifyBWT, repoB, wtProbe1, wtProbe2)
+		}
+	})
+}
