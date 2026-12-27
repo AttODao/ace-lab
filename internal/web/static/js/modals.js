@@ -20,7 +20,1017 @@
   }
 
   let creatingProject = false;
+  let submittingFlowCreate = false;
   const deletingProjects = new Set();
+
+  const VALID_FLOW_NODE_KINDS = new Set(['agent', 'exec', 'select']);
+  const FLOW_PRESETS = [
+    { id: 'single', label: 'Single Agent' },
+    { id: 'parallel', label: 'Parallel Tasks (×2)' },
+    { id: 'impl-verify', label: 'Implement + Verify' },
+    { id: 'exec', label: 'Exec Only' }
+  ];
+
+  let flowBuilder = null;
+  let flowBuilderActivePreset = 'single';
+  let flowBuilderLastAutoJSON = '';
+  let flowBuilderHasSubmitted = false;
+  let flowBuilderDetailsOpen = false;
+  let flowBuilderEventsWired = false;
+  let flowBuilderSyncedDOM = new Map();
+
+  function nextUniqueNodeId(prefix, avoidSet) {
+    const taken = avoidSet || new Set();
+    for (let attempt = 0; attempt < 8; attempt++) {
+      let cand = '';
+      if (typeof AceLab.generateUniqueNodeId === 'function') {
+        cand = AceLab.generateUniqueNodeId(prefix);
+      } else {
+        const slug = String(prefix || 'node').toLowerCase().replace(/[^a-z0-9-]+/g, '-').replace(/^-+|-+$/g, '') || 'node';
+        cand = `${slug}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      }
+      if (!taken.has(cand)) {
+        taken.add(cand);
+        return cand;
+      }
+    }
+    const fallback = `${String(prefix || 'node').replace(/[^a-z0-9-]+/gi, '-').toLowerCase() || 'node'}-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    taken.add(fallback);
+    return fallback;
+  }
+
+  function findFlowRunById(runId) {
+    const rid = String(runId || '').trim();
+    if (!rid) return null;
+    if (state.flowsByID && state.flowsByID[rid]) return state.flowsByID[rid];
+    if (state.currentFlow && state.currentFlow.id === rid) return state.currentFlow;
+    if (Array.isArray(state.allFlows)) {
+      const hit = state.allFlows.find((f) => f && f.id === rid);
+      if (hit) return hit;
+    }
+    if (Array.isArray(state.activeFlows)) {
+      const hit = state.activeFlows.find((f) => f && f.id === rid);
+      if (hit) return hit;
+    }
+    return null;
+  }
+
+  function isFlowRunCancelled(run) {
+    if (!run) return false;
+    const st = String(run.status || '').toLowerCase();
+    return st === 'cancelled' || st === 'canceled';
+  }
+
+  function getFlowBuilderExistingGraph() {
+    if (!flowBuilder || flowBuilder.mode !== 'add-nodes' || !flowBuilder.runId) {
+      return { run: null, existingNodes: [], existingEdges: [] };
+    }
+    const run = findFlowRunById(flowBuilder.runId);
+    const existingNodes = run && Array.isArray(run.nodes) ? run.nodes : [];
+    const existingEdges = run && Array.isArray(run.edges) ? run.edges : [];
+    return { run, existingNodes, existingEdges };
+  }
+
+  function collectTakenNodeIds() {
+    const taken = new Set();
+    const { existingNodes } = getFlowBuilderExistingGraph();
+    for (const en of existingNodes) {
+      if (en && en.id) taken.add(String(en.id).trim());
+    }
+    if (flowBuilder && Array.isArray(flowBuilder.nodes)) {
+      for (const n of flowBuilder.nodes) {
+        if (n && n.id) taken.add(String(n.id).trim());
+      }
+    }
+    return taken;
+  }
+
+  function createFlowBuilderNode(opts, takenSet) {
+    const o = opts && typeof opts === 'object' ? opts : {};
+    const kind = VALID_FLOW_NODE_KINDS.has(o.kind) ? o.kind : 'agent';
+    const prefix = o.prefix || (kind === 'exec' ? 'exec' : (kind === 'select' ? 'select' : 'task'));
+    const id = o.id ? String(o.id).trim() : nextUniqueNodeId(prefix, takenSet);
+    const deps = Array.isArray(o.depends_on)
+      ? Array.from(new Set(o.depends_on.map((d) => String(d || '').trim()).filter(Boolean)))
+      : [];
+    return {
+      id,
+      title: o.title !== undefined ? String(o.title) : (kind === 'exec' ? 'Run Command' : (kind === 'select' ? 'Select Best' : 'Agent Task')),
+      kind,
+      project_id: o.project_id !== undefined && o.project_id !== null ? String(o.project_id).trim() : '',
+      prompt_spec: o.prompt_spec !== undefined && o.prompt_spec !== null ? String(o.prompt_spec) : '',
+      lock_class: o.lock_class === 'heavy' ? 'heavy' : 'light',
+      backend: (o.backend === 'local' || o.backend === 'offload') ? o.backend : 'default',
+      depends_on: deps
+    };
+  }
+
+  function buildPresetNodes(preset, projectId, initialPrompt) {
+    const taken = new Set();
+    const pid = String(projectId || '').trim();
+    const seedPrompt = String(initialPrompt || '');
+    if (preset === 'parallel') {
+      return [
+        createFlowBuilderNode({ prefix: 'task-a', title: 'Task A', kind: 'agent', project_id: pid, prompt_spec: '' }, taken),
+        createFlowBuilderNode({ prefix: 'task-b', title: 'Task B', kind: 'agent', project_id: pid, prompt_spec: '' }, taken)
+      ];
+    }
+    if (preset === 'impl-verify') {
+      const impl = createFlowBuilderNode({ prefix: 'impl', title: 'Implement', kind: 'agent', project_id: pid, prompt_spec: seedPrompt }, taken);
+      const verify = createFlowBuilderNode({
+        prefix: 'verify',
+        title: 'Verify',
+        kind: 'exec',
+        project_id: pid,
+        prompt_spec: '',
+        lock_class: 'light',
+        backend: 'default',
+        depends_on: [impl.id]
+      }, taken);
+      return [impl, verify];
+    }
+    if (preset === 'exec') {
+      return [
+        createFlowBuilderNode({
+          prefix: 'exec',
+          title: 'Run Command',
+          kind: 'exec',
+          project_id: pid,
+          prompt_spec: '',
+          lock_class: 'light',
+          backend: 'default'
+        }, taken)
+      ];
+    }
+    return [
+      createFlowBuilderNode({ prefix: 'task', title: 'Agent Task', kind: 'agent', project_id: pid, prompt_spec: seedPrompt }, taken)
+    ];
+  }
+
+  function isSafeFlowNodeId(raw) {
+    if (raw === null || raw === undefined) return false;
+    const s = String(raw);
+    if (!s || s.trim() !== s) return false;
+    if (s === '.' || s === '..' || s.includes('..')) return false;
+    if (/[/\\\s]/.test(s)) return false;
+    for (let i = 0; i < s.length; i++) {
+      const code = s.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f) return false;
+    }
+    return true;
+  }
+
+  function validateFlowBuilderDAGInternal(nodes, existingNodes, existingEdges, extraEdges) {
+    const errors = [];
+    const structuralErrors = [];
+    const pushErr = (msg, isStructural) => {
+      errors.push(msg);
+      if (isStructural) structuralErrors.push(msg);
+    };
+
+    const batch = Array.isArray(nodes) ? nodes : [];
+    const existing = Array.isArray(existingNodes) ? existingNodes : [];
+    const extEdges = Array.isArray(existingEdges) ? existingEdges : [];
+    const addlEdges = Array.isArray(extraEdges) ? extraEdges : [];
+
+    if (batch.length === 0) {
+      pushErr('At least one node is required.', true);
+      return { ok: false, valid: false, errors, structuralErrors, waves: {}, order: [], totalWaves: 0 };
+    }
+
+    const existingIdSet = new Set();
+    const allIdSet = new Set();
+    for (const en of existing) {
+      const eid = en && en.id !== undefined && en.id !== null ? String(en.id).trim() : '';
+      if (eid) {
+        existingIdSet.add(eid);
+        allIdSet.add(eid);
+      }
+    }
+
+    const batchIdSet = new Set();
+    const normalizedBatch = [];
+
+    for (let i = 0; i < batch.length; i++) {
+      const n = batch[i] || {};
+      const rawId = n.id !== undefined && n.id !== null ? String(n.id) : '';
+      const id = rawId.trim();
+      const label = id || `Node #${i + 1}`;
+      let idValid = true;
+
+      if (!id) {
+        pushErr(`Node #${i + 1} requires a non-empty ID.`, true);
+        idValid = false;
+      } else if (!isSafeFlowNodeId(rawId)) {
+        pushErr(`Node ID "${id}" contains invalid characters or whitespace.`, true);
+        idValid = false;
+      } else if (existingIdSet.has(id)) {
+        pushErr(`Node ID "${id}" already exists in this flow run.`, true);
+        idValid = false;
+      } else if (batchIdSet.has(id)) {
+        pushErr(`Duplicate node ID "${id}".`, true);
+        idValid = false;
+      } else {
+        batchIdSet.add(id);
+        allIdSet.add(id);
+      }
+
+      const kind = n.kind === undefined || n.kind === null || String(n.kind).trim() === ''
+        ? 'agent'
+        : String(n.kind).trim();
+      if (!VALID_FLOW_NODE_KINDS.has(kind)) {
+        pushErr(`Invalid node kind "${kind}" on node "${label}".`, true);
+      }
+
+      const title = n.title !== undefined && n.title !== null ? String(n.title).trim() : '';
+      if (!title) {
+        pushErr(`Node "${label}" requires a title.`, false);
+      }
+
+      const promptSpec = n.prompt_spec !== undefined && n.prompt_spec !== null ? String(n.prompt_spec).trim() : '';
+      if (!promptSpec) {
+        pushErr(`Node "${label}" requires a ${kind === 'exec' ? 'command' : 'prompt'}.`, false);
+      }
+
+      const depsRaw = Array.isArray(n.depends_on) ? n.depends_on : [];
+      const deps = [];
+      const seenDep = new Set();
+      for (const d of depsRaw) {
+        const depId = d !== undefined && d !== null ? String(d).trim() : '';
+        if (!depId || seenDep.has(depId)) continue;
+        seenDep.add(depId);
+        deps.push(depId);
+      }
+
+      normalizedBatch.push({ id, idValid, label, kind, deps });
+    }
+
+    const adj = new Map();
+    const inDeg = new Map();
+    const incomingByNode = new Map();
+    for (const id of allIdSet) {
+      adj.set(id, []);
+      inDeg.set(id, 0);
+      incomingByNode.set(id, new Set());
+    }
+
+    const edgeSeen = new Set();
+    const selfLoopIds = new Set();
+
+    const recordSelfLoop = (nodeId) => {
+      if (!selfLoopIds.has(nodeId)) {
+        selfLoopIds.add(nodeId);
+        pushErr(`Cycle detected: node "${nodeId}" cannot depend on itself.`, true);
+      }
+    };
+
+    const addEdge = (from, to, sourceIsBatch) => {
+      if (!from || !to) return;
+      if (from === to) {
+        recordSelfLoop(from);
+        return;
+      }
+      if (!allIdSet.has(from) || !allIdSet.has(to)) {
+        if (sourceIsBatch) {
+          pushErr(`Edge "${from}" -> "${to}" references an unknown node.`, true);
+        }
+        return;
+      }
+      const key = `${from}\0${to}`;
+      if (edgeSeen.has(key)) return;
+      edgeSeen.add(key);
+      adj.get(from).push(to);
+      inDeg.set(to, (inDeg.get(to) || 0) + 1);
+      incomingByNode.get(to).add(from);
+    };
+
+    for (const en of existing) {
+      const eid = en && en.id !== undefined && en.id !== null ? String(en.id).trim() : '';
+      if (!eid || !Array.isArray(en.depends_on)) continue;
+      for (const d of en.depends_on) {
+        const depId = d !== undefined && d !== null ? String(d).trim() : '';
+        if (depId) addEdge(depId, eid, false);
+      }
+    }
+    for (const e of extEdges) {
+      if (!e || typeof e !== 'object') continue;
+      const from = String(e.from || e.from_node_id || '').trim();
+      const to = String(e.to || e.to_node_id || '').trim();
+      addEdge(from, to, false);
+    }
+
+    for (const nb of normalizedBatch) {
+      for (const depId of nb.deps) {
+        if (nb.idValid && depId === nb.id) {
+          recordSelfLoop(nb.id);
+          continue;
+        }
+        if (!allIdSet.has(depId)) {
+          pushErr(`Node "${nb.label}" depends on unknown node "${depId}".`, true);
+          continue;
+        }
+        if (nb.idValid) {
+          addEdge(depId, nb.id, true);
+        }
+      }
+    }
+
+    for (const e of addlEdges) {
+      if (!e || typeof e !== 'object') continue;
+      const from = String(e.from || e.from_node_id || '').trim();
+      const to = String(e.to || e.to_node_id || '').trim();
+      addEdge(from, to, true);
+    }
+
+    for (const nb of normalizedBatch) {
+      if (nb.kind !== 'select') continue;
+      const incomingCount = nb.idValid && incomingByNode.has(nb.id)
+        ? incomingByNode.get(nb.id).size
+        : nb.deps.length;
+      if (incomingCount < 2) {
+        pushErr(`Select node "${nb.label}" requires at least 2 upstream dependencies (got ${incomingCount}).`, true);
+      }
+    }
+
+    const queue = [];
+    const waves = {};
+    for (const id of allIdSet) {
+      adj.get(id).sort();
+      if ((inDeg.get(id) || 0) === 0) {
+        queue.push(id);
+        waves[id] = 1;
+      }
+    }
+    queue.sort();
+
+    const order = [];
+    let totalWaves = 0;
+    while (queue.length > 0) {
+      const u = queue.shift();
+      order.push(u);
+      if (waves[u] > totalWaves) totalWaves = waves[u];
+      const nexts = adj.get(u) || [];
+      for (let i = 0; i < nexts.length; i++) {
+        const v = nexts[i];
+        const nextWave = (waves[u] || 1) + 1;
+        if (nextWave > (waves[v] || 0)) {
+          waves[v] = nextWave;
+        }
+        const rem = (inDeg.get(v) || 0) - 1;
+        inDeg.set(v, rem);
+        if (rem === 0) {
+          queue.push(v);
+          queue.sort();
+        }
+      }
+    }
+
+    if (order.length !== allIdSet.size) {
+      const unresolved = Array.from(allIdSet).filter((id) => (inDeg.get(id) || 0) > 0).sort();
+      pushErr(`Cycle detected in DAG dependencies (${unresolved.join(', ')}).`, true);
+    }
+
+    const ok = errors.length === 0;
+    return {
+      ok,
+      valid: ok,
+      errors,
+      structuralErrors,
+      waves,
+      order,
+      totalWaves
+    };
+  }
+
+  function validateFlowBuilderDAG(nodes, existingNodes, existingEdges) {
+    const res = validateFlowBuilderDAGInternal(nodes, existingNodes, existingEdges, null);
+    return {
+      ok: res.ok,
+      valid: res.valid,
+      errors: res.errors,
+      waves: res.waves,
+      order: res.order,
+      totalWaves: res.totalWaves
+    };
+  }
+
+  function serializeBuilderNode(n, fallbackProjectId) {
+    const kind = VALID_FLOW_NODE_KINDS.has(n.kind) ? n.kind : 'agent';
+    const pid = n.project_id !== undefined && n.project_id !== null
+      ? String(n.project_id).trim()
+      : String(fallbackProjectId || '').trim();
+    const out = {
+      id: String(n.id || '').trim(),
+      kind,
+      project_id: pid,
+      title: String(n.title || '').trim(),
+      prompt_spec: String(n.prompt_spec || '').trim()
+    };
+    if (kind === 'exec') {
+      out.lock_class = n.lock_class === 'heavy' ? 'heavy' : 'light';
+      out.backend = (n.backend === 'local' || n.backend === 'offload') ? n.backend : 'default';
+    }
+    const deps = Array.isArray(n.depends_on)
+      ? Array.from(new Set(n.depends_on.map((d) => String(d || '').trim()).filter(Boolean)))
+      : [];
+    if (deps.length > 0) {
+      out.depends_on = deps;
+    }
+    return out;
+  }
+
+  function buildFlowBuilderPayload(fb) {
+    if (!fb) return { nodes: [] };
+    if (fb.mode === 'add-nodes') {
+      return {
+        nodes: fb.nodes.map((n) => serializeBuilderNode(n, ''))
+      };
+    }
+    const allowChatLink = fb.mode === 'create' && fb.sourceView === 'chat';
+    const sess = allowChatLink ? activeSessionObj() : null;
+    const primaryPid = String(fb.primaryProjectId || '').trim();
+    return {
+      title: String(fb.title || '').trim(),
+      primary_project_id: primaryPid || null,
+      origin_session_id: (allowChatLink && sess && sess.id) ? sess.id : null,
+      nodes: fb.nodes.map((n) => serializeBuilderNode(n, primaryPid)),
+      start: true
+    };
+  }
+
+  function syncVisualToJSON(opts) {
+    if (!flowBuilder) return '';
+    const force = Boolean(opts && opts.force);
+    const serialized = JSON.stringify(buildFlowBuilderPayload(flowBuilder), null, 2);
+    flowBuilderLastAutoJSON = serialized;
+    if (!flowBuilder.jsonOverride || force) {
+      flowBuilder.rawJSON = serialized;
+      const jsonEl = el('flow-create-json');
+      if (jsonEl) jsonEl.value = serialized;
+      flowBuilderSyncedDOM.set('flow-create-json', serialized);
+    }
+    return serialized;
+  }
+
+  function renderJSONOverrideBarHTML(isOverride) {
+    if (!isOverride) return '';
+    return `<div class="btn-row flow-json-override-bar">
+      <span class="flow-json-override-badge">JSON Override Active</span>
+      <button type="button" class="btn ghost sm" id="flow-builder-reset-json-btn" data-action="flow-builder-reset-json">${ico('rewind', 13)}<span>Reset to Visual</span></button>
+    </div>`;
+  }
+
+  function computeFlowBuilderErrorText() {
+    if (!flowBuilder) return '';
+    const { run, existingNodes, existingEdges } = getFlowBuilderExistingGraph();
+    if (flowBuilder.mode === 'add-nodes' && isFlowRunCancelled(run)) {
+      return 'Cannot add nodes to a cancelled flow run.';
+    }
+    if (flowBuilder.jsonOverride) {
+      const raw = String(flowBuilder.rawJSON || '').trim();
+      if (!raw) return 'Advanced JSON payload cannot be empty.';
+      let parsed = null;
+      try {
+        parsed = JSON.parse(raw);
+      } catch (err) {
+        return `Invalid JSON: ${err.message}`;
+      }
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        return 'Advanced JSON payload must be a JSON object.';
+      }
+      const check = validateFlowBuilderDAGInternal(parsed.nodes, existingNodes, existingEdges, parsed.edges);
+      if (check.structuralErrors.length > 0) return check.structuralErrors[0];
+      return '';
+    }
+    const check = validateFlowBuilderDAGInternal(flowBuilder.nodes, existingNodes, existingEdges, null);
+    if (flowBuilderHasSubmitted) {
+      if (flowBuilder.mode === 'create' && !String(flowBuilder.title || '').trim()) {
+        return 'Flow title is required.';
+      }
+      return check.errors.length > 0 ? check.errors[0] : '';
+    }
+    return check.structuralErrors.length > 0 ? check.structuralErrors[0] : '';
+  }
+
+  function updateFlowBuilderValidationUI() {
+    const errNode = el('flow-create-error');
+    if (errNode) {
+      errNode.textContent = computeFlowBuilderErrorText();
+    }
+  }
+
+  function syncFlowBuilderModelToDOM() {
+    if (!flowBuilder) return;
+    flowBuilderSyncedDOM = new Map();
+    const setSynced = (id, val) => {
+      const s = String(val === undefined || val === null ? '' : val);
+      const node = el(id);
+      if (node) node.value = s;
+      flowBuilderSyncedDOM.set(id, s);
+    };
+    if (flowBuilder.mode === 'create') {
+      setSynced('flow-create-title', flowBuilder.title || '');
+      setSynced('flow-create-project', flowBuilder.primaryProjectId || '');
+    }
+    for (let i = 0; i < flowBuilder.nodes.length; i++) {
+      const n = flowBuilder.nodes[i];
+      setSynced(`flow-builder-title-${i}`, n.title || '');
+      setSynced(`flow-builder-id-${i}`, n.id || '');
+      setSynced(`flow-builder-kind-${i}`, n.kind || 'agent');
+      setSynced(`flow-builder-project-${i}`, n.project_id || '');
+      setSynced(i === 0 ? 'flow-create-prompt' : `flow-builder-prompt-${i}`, n.prompt_spec || '');
+      if (n.kind === 'exec') {
+        setSynced(`flow-builder-lock-${i}`, n.lock_class || 'light');
+        setSynced(`flow-builder-backend-${i}`, n.backend || 'default');
+      }
+    }
+    setSynced('flow-create-json', flowBuilder.rawJSON || '');
+    updateFlowBuilderValidationUI();
+  }
+
+  function readChangedDOMValue(id) {
+    const node = el(id);
+    if (!node) return { changed: false, value: '' };
+    const cur = String(node.value === undefined || node.value === null ? '' : node.value);
+    if (!flowBuilderSyncedDOM.has(id)) {
+      return { changed: cur !== '', value: cur };
+    }
+    return { changed: cur !== flowBuilderSyncedDOM.get(id), value: cur };
+  }
+
+  function syncFlowBuilderDOMToModel(opts) {
+    if (!flowBuilder) return;
+    const prevPrimary = flowBuilder.primaryProjectId || '';
+    let nextPrimary = prevPrimary;
+    if (flowBuilder.mode === 'create') {
+      const tVal = readChangedDOMValue('flow-create-title');
+      if (tVal.changed) {
+        flowBuilder.title = tVal.value;
+        flowBuilderSyncedDOM.set('flow-create-title', tVal.value);
+      }
+      const pVal = readChangedDOMValue('flow-create-project');
+      if (pVal.changed) {
+        nextPrimary = pVal.value.trim();
+        flowBuilderSyncedDOM.set('flow-create-project', pVal.value);
+      }
+    }
+
+    const oldIds = flowBuilder.nodes.map((n) => n.id);
+    const idCountBefore = new Map();
+    for (const oid of oldIds) {
+      idCountBefore.set(oid, (idCountBefore.get(oid) || 0) + 1);
+    }
+    const renames = [];
+
+    for (let i = 0; i < flowBuilder.nodes.length; i++) {
+      const n = flowBuilder.nodes[i];
+      const tRes = readChangedDOMValue(`flow-builder-title-${i}`);
+      if (tRes.changed) {
+        n.title = tRes.value;
+        flowBuilderSyncedDOM.set(`flow-builder-title-${i}`, tRes.value);
+      }
+      const idRes = readChangedDOMValue(`flow-builder-id-${i}`);
+      if (idRes.changed) {
+        const newId = idRes.value.trim();
+        flowBuilderSyncedDOM.set(`flow-builder-id-${i}`, idRes.value);
+        if (newId !== n.id) {
+          renames.push({ idx: i, oldId: n.id, newId });
+          n.id = newId;
+        }
+      }
+      const kRes = readChangedDOMValue(`flow-builder-kind-${i}`);
+      if (kRes.changed && VALID_FLOW_NODE_KINDS.has(kRes.value.trim())) {
+        n.kind = kRes.value.trim();
+        flowBuilderSyncedDOM.set(`flow-builder-kind-${i}`, kRes.value);
+      }
+      const projRes = readChangedDOMValue(`flow-builder-project-${i}`);
+      if (projRes.changed) {
+        n.project_id = projRes.value.trim();
+        flowBuilderSyncedDOM.set(`flow-builder-project-${i}`, projRes.value);
+      }
+      const prKey = i === 0 ? 'flow-create-prompt' : `flow-builder-prompt-${i}`;
+      const prRes = readChangedDOMValue(prKey);
+      if (prRes.changed) {
+        n.prompt_spec = prRes.value;
+        flowBuilderSyncedDOM.set(prKey, prRes.value);
+      }
+      if (n.kind === 'exec') {
+        const lRes = readChangedDOMValue(`flow-builder-lock-${i}`);
+        if (lRes.changed && (lRes.value === 'light' || lRes.value === 'heavy')) {
+          n.lock_class = lRes.value;
+          flowBuilderSyncedDOM.set(`flow-builder-lock-${i}`, lRes.value);
+        }
+        const bRes = readChangedDOMValue(`flow-builder-backend-${i}`);
+        if (bRes.changed && (bRes.value === 'default' || bRes.value === 'local' || bRes.value === 'offload')) {
+          n.backend = bRes.value;
+          flowBuilderSyncedDOM.set(`flow-builder-backend-${i}`, bRes.value);
+        }
+      }
+    }
+
+    if (flowBuilder.mode === 'create' && nextPrimary !== prevPrimary) {
+      flowBuilder.primaryProjectId = nextPrimary;
+      for (const n of flowBuilder.nodes) {
+        if (n.project_id === prevPrimary) {
+          n.project_id = nextPrimary;
+        }
+      }
+    }
+
+    for (const r of renames) {
+      if (!r.oldId || !r.newId || r.oldId === r.newId) continue;
+      if ((idCountBefore.get(r.oldId) || 0) !== 1) continue;
+      const collision = flowBuilder.nodes.some((other, j) => j !== r.idx && other.id === r.newId);
+      if (collision) continue;
+      for (let j = 0; j < flowBuilder.nodes.length; j++) {
+        if (j === r.idx) continue;
+        const deps = flowBuilder.nodes[j].depends_on;
+        if (!Array.isArray(deps) || !deps.includes(r.oldId)) continue;
+        flowBuilder.nodes[j].depends_on = Array.from(new Set(deps.map((d) => (d === r.oldId ? r.newId : d))));
+      }
+    }
+
+    if (!(opts && opts.skipJSONCheck)) {
+      const jsonEl = el('flow-create-json');
+      if (jsonEl && flowBuilder.jsonOverride) {
+        flowBuilder.rawJSON = String(jsonEl.value || '');
+      }
+    }
+  }
+
+  function renderProjectOptionsHTML(projects, selectedId, emptyLabel) {
+    const sel = String(selectedId || '').trim();
+    const first = `<option value=""${sel === '' ? ' selected' : ''}>${esc(emptyLabel || 'None (scratch / multi-repo)')}</option>`;
+    return first + projects.map((p) =>
+      `<option value="${esc(p.id)}"${p.id === sel ? ' selected' : ''}>[${esc(p.monogram)}] ${esc(p.display_name)}</option>`
+    ).join('');
+  }
+
+  function renderFlowCreateModalHTML() {
+    if (!flowBuilder) return '';
+    const isAddNodes = flowBuilder.mode === 'add-nodes';
+    const allowChatLink = !isAddNodes && flowBuilder.sourceView === 'chat';
+    const sess = allowChatLink ? activeSessionObj() : null;
+    const projects = orderedProjects();
+    const { run, existingNodes, existingEdges } = getFlowBuilderExistingGraph();
+    const check = validateFlowBuilderDAGInternal(flowBuilder.nodes, existingNodes, existingEdges, null);
+
+    let contextNote = '';
+    if (isAddNodes) {
+      const runLabel = run && run.title ? run.title : flowBuilder.runId;
+      contextNote = `<div class="row-sub">Appending nodes to <strong>${esc(runLabel)}</strong> (<code>${esc(flowBuilder.runId)}</code>) — existing nodes remain intact.</div>`;
+    } else if (allowChatLink && sess) {
+      contextNote = `<div class="row-sub">Linked to current chat session (<code>${esc(sess.id)}</code>) — progress appears inline in Chat.</div>`;
+    } else {
+      contextNote = `<div class="row-sub">Standalone Flow run (viewable in the Flow DAG tab).</div>`;
+    }
+
+    const cancelledWarn = (isAddNodes && isFlowRunCancelled(run))
+      ? `<div class="modal-warn-box">This flow run is cancelled; nodes cannot be appended to a cancelled run.</div>`
+      : '';
+
+    let topFieldsHTML = '';
+    if (!isAddNodes) {
+      const projOptions = renderProjectOptionsHTML(projects, flowBuilder.primaryProjectId, 'None (scratch / multi-repo)');
+      const presetBtns = FLOW_PRESETS.map((p) => {
+        const active = flowBuilderActivePreset === p.id;
+        return `<button type="button" class="btn sm ${active ? 'soft-aqua active' : 'ghost'}" data-action="flow-builder-preset" data-preset="${esc(p.id)}" aria-pressed="${active ? 'true' : 'false'}">${esc(p.label)}</button>`;
+      }).join('');
+      topFieldsHTML = `
+        <label class="row-sub" for="flow-create-title">Flow Title</label>
+        <input type="text" class="modal-input" id="flow-create-title" data-fb-field="title" value="${esc(flowBuilder.title)}" placeholder="Short flow title…" />
+        <label class="row-sub" for="flow-create-project">Target Project</label>
+        <select class="proj-select" id="flow-create-project" data-fb-field="primaryProjectId">${projOptions}</select>
+        <div class="flow-builder-presets-wrap">
+          <div class="row-sub">Quick Presets</div>
+          <div class="btn-row flow-builder-presets" role="group" aria-label="Flow presets">${presetBtns}</div>
+        </div>`;
+    }
+
+    const canRemove = flowBuilder.nodes.length > 1;
+    const cardsHTML = flowBuilder.nodes.map((n, idx) => {
+      const waveNum = (n.id && check.waves && check.waves[n.id]) ? check.waves[n.id] : (idx + 1);
+      const nodeProjOptions = renderProjectOptionsHTML(projects, n.project_id, 'None (scratch / multi-repo)');
+      const promptInputId = idx === 0 ? 'flow-create-prompt' : `flow-builder-prompt-${idx}`;
+      const promptLabel = n.kind === 'exec'
+        ? 'Shell Command (0-ACP exec)'
+        : (n.kind === 'select' ? 'Selection Criteria / Rubric' : 'Agent Task Prompt');
+      const promptPlaceholder = n.kind === 'exec'
+        ? 'e.g. go test -race ./...'
+        : (n.kind === 'select'
+          ? 'Describe how the selector should choose among upstream candidates…'
+          : 'Describe task for the isolated worktree agent node…');
+
+      const execRowHTML = n.kind === 'exec'
+        ? `<select class="proj-select" id="flow-builder-lock-${idx}" data-fb-node="${idx}" data-fb-prop="lock_class" aria-label="Node ${idx + 1} exec lock class">
+            <option value="light"${n.lock_class !== 'heavy' ? ' selected' : ''}>lock: light</option>
+            <option value="heavy"${n.lock_class === 'heavy' ? ' selected' : ''}>lock: heavy</option>
+          </select>
+          <select class="proj-select" id="flow-builder-backend-${idx}" data-fb-node="${idx}" data-fb-prop="backend" aria-label="Node ${idx + 1} exec backend">
+            <option value="default"${n.backend !== 'local' && n.backend !== 'offload' ? ' selected' : ''}>backend: default</option>
+            <option value="local"${n.backend === 'local' ? ' selected' : ''}>backend: local</option>
+            <option value="offload"${n.backend === 'offload' ? ' selected' : ''}>backend: offload</option>
+          </select>`
+        : '';
+
+      const depSet = new Set(Array.isArray(n.depends_on) ? n.depends_on : []);
+      const depCandidates = [];
+      const seenCand = new Set();
+      if (isAddNodes) {
+        for (const en of existingNodes) {
+          if (!en || !en.id || seenCand.has(en.id)) continue;
+          seenCand.add(en.id);
+          const statusTag = en.status ? ` [${en.status}]` : '';
+          depCandidates.push({
+            id: en.id,
+            label: `${en.title || en.id} (${en.id})${statusTag}`,
+            existing: true
+          });
+        }
+      }
+      for (let j = 0; j < flowBuilder.nodes.length; j++) {
+        if (j === idx) continue;
+        const other = flowBuilder.nodes[j];
+        if (!other || !other.id || other.id === n.id || seenCand.has(other.id)) continue;
+        seenCand.add(other.id);
+        depCandidates.push({
+          id: other.id,
+          label: `${other.title || other.id} (${other.id})`,
+          existing: false
+        });
+      }
+      for (const d of depSet) {
+        if (!d || d === n.id || seenCand.has(d)) continue;
+        seenCand.add(d);
+        depCandidates.push({ id: d, label: d, existing: isAddNodes });
+      }
+
+      const depChipsHTML = depCandidates.length > 0
+        ? depCandidates.map((cand) => {
+          const sel = depSet.has(cand.id);
+          return `<button type="button" class="btn sm flow-dep-toggle${sel ? ' soft-aqua active' : ' ghost'}${cand.existing ? ' is-existing' : ''}" data-action="flow-builder-toggle-dep" data-node-index="${idx}" data-node-id="${esc(n.id)}" data-dep-id="${esc(cand.id)}" aria-pressed="${sel ? 'true' : 'false'}">${sel ? ico('check', 12) : ico('link', 12)}<span data-dep-label="${esc(cand.id)}">${esc(cand.label)}</span></button>`;
+        }).join('')
+        : `<span class="row-sub">No upstream nodes yet — add another node to wire dependencies.</span>`;
+
+      const selectHintHTML = (n.kind === 'select' && depSet.size < 2)
+        ? `<div class="row-sub modal-error">Select node requires at least 2 upstream dependencies (${depSet.size}/2 selected).</div>`
+        : '';
+
+      return `<div class="flow-builder-card" data-node-index="${idx}" data-node-id="${esc(n.id)}">
+        <div class="flow-builder-card-head">
+          <span class="flow-builder-wave-badge mono">Wave ${waveNum}</span>
+          <input type="text" class="modal-input flow-builder-title-in" id="flow-builder-title-${idx}" data-fb-node="${idx}" data-fb-prop="title" value="${esc(n.title)}" placeholder="Node title…" aria-label="Node ${idx + 1} title" />
+          <input type="text" class="modal-input mono flow-builder-id-in" id="flow-builder-id-${idx}" data-fb-node="${idx}" data-fb-prop="id" value="${esc(n.id)}" placeholder="node-id" aria-label="Node ${idx + 1} ID" />
+          ${canRemove ? `<button type="button" class="btn soft-red sm" data-action="flow-builder-remove-node" data-node-index="${idx}" data-node-id="${esc(n.id)}" aria-label="Remove node ${idx + 1}">${ico('trash', 13)}<span>Remove</span></button>` : ''}
+        </div>
+        <div class="btn-row flow-builder-card-meta">
+          <select class="proj-select" id="flow-builder-kind-${idx}" data-fb-node="${idx}" data-fb-prop="kind" aria-label="Node ${idx + 1} kind">
+            <option value="agent"${n.kind === 'agent' ? ' selected' : ''}>kind: agent</option>
+            <option value="exec"${n.kind === 'exec' ? ' selected' : ''}>kind: exec (0-ACP)</option>
+            <option value="select"${n.kind === 'select' ? ' selected' : ''}>kind: select</option>
+          </select>
+          <select class="proj-select" id="flow-builder-project-${idx}" data-fb-node="${idx}" data-fb-prop="project_id" aria-label="Node ${idx + 1} project">${nodeProjOptions}</select>
+          ${execRowHTML}
+        </div>
+        <label class="row-sub" for="${promptInputId}">${esc(promptLabel)}</label>
+        <textarea class="modal-input modal-textarea" id="${promptInputId}" data-fb-node="${idx}" data-fb-prop="prompt_spec" rows="3" placeholder="${esc(promptPlaceholder)}">${esc(n.prompt_spec)}</textarea>
+        <div class="flow-builder-deps">
+          <div class="row-sub">Depends on</div>
+          <div class="btn-row flow-builder-dep-chips">${depChipsHTML}</div>
+          ${selectHintHTML}
+        </div>
+      </div>`;
+    }).join('');
+
+    const detailsOpen = Boolean(flowBuilderDetailsOpen || flowBuilder.jsonOverride);
+    const errText = computeFlowBuilderErrorText();
+    const jsonPlaceholder = isAddNodes
+      ? '{"nodes":[{"id":"node-1","kind":"agent","title":"Follow-up","prompt_spec":"...","depends_on":["..."]}]}'
+      : '{"title":"...","nodes":[{"id":"impl","kind":"agent","title":"Implement","prompt_spec":"..."}],"start":true}';
+
+    return `<div class="modal-title" id="modal-title-heading"><span>${isAddNodes ? 'Add Nodes to Flow' : 'Create &amp; Run Flow DAG'}</span>${modalCloseBtnHTML()}</div>
+      ${contextNote}
+      ${cancelledWarn}
+      ${topFieldsHTML}
+      <div class="flow-builder-nodes" id="flow-builder-nodes">${cardsHTML}</div>
+      <div class="btn-row flow-builder-add-row">
+        <button type="button" class="btn ghost sm" id="flow-builder-add-node-btn" data-action="flow-builder-add-node">${ico('plus', 14)}<span>Add Node</span></button>
+      </div>
+      <details class="modal-details" id="flow-create-json-details"${detailsOpen ? ' open' : ''}>
+        <summary class="row-sub">Advanced: Custom Multi-Wave DAG JSON</summary>
+        <div id="flow-json-override-row">${renderJSONOverrideBarHTML(flowBuilder.jsonOverride)}</div>
+        <textarea class="modal-input modal-textarea" id="flow-create-json" rows="6" placeholder='${esc(jsonPlaceholder)}'>${esc(flowBuilder.rawJSON)}</textarea>
+      </details>
+      <div class="row-sub modal-error" id="flow-create-error" role="alert">${esc(errText)}</div>
+      <div class="btn-row modal-foot">
+        <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
+        <button type="button" class="btn primary" id="flow-create-submit" data-action="submit-flow-create">${ico('flow', 14)}<span>${isAddNodes ? 'Add Nodes' : 'Run Flow'}</span></button>
+      </div>`;
+  }
+
+  function rerenderFlowBuilderModal(opts) {
+    if (state.modalKind !== 'flow-create' || !flowBuilder) return;
+    const box = el('modal-box');
+    if (!box) return;
+    const det = el('flow-create-json-details');
+    if (det && typeof det.open === 'boolean') {
+      flowBuilderDetailsOpen = det.open;
+    }
+    const focusId = opts && opts.focusId ? opts.focusId : null;
+    box.innerHTML = renderFlowCreateModalHTML();
+    syncFlowBuilderModelToDOM();
+    if (focusId) {
+      const target = el(focusId);
+      if (target && typeof target.focus === 'function') {
+        try { target.focus(); } catch (err) { /* ignore detached focus */ }
+      }
+    }
+  }
+
+  function resolveFlowBuilderNodeTarget(target) {
+    if (!target) return null;
+    const ds = target.dataset || {};
+    if (ds.fbNode !== undefined && ds.fbProp) {
+      const idx = Number(ds.fbNode);
+      if (Number.isInteger(idx) && idx >= 0) return { idx, prop: String(ds.fbProp) };
+    }
+    const id = String(target.id || '');
+    if (id === 'flow-create-prompt') {
+      return { idx: 0, prop: 'prompt_spec' };
+    }
+    const m = /^flow-builder-(title|id|kind|project|prompt|lock|backend)-(\d+)$/.exec(id);
+    if (m) {
+      const propMap = {
+        title: 'title',
+        id: 'id',
+        kind: 'kind',
+        project: 'project_id',
+        prompt: 'prompt_spec',
+        lock: 'lock_class',
+        backend: 'backend'
+      };
+      return { idx: Number(m[2]), prop: propMap[m[1]] };
+    }
+    return null;
+  }
+
+  function handleFlowBuilderFieldEvent(evt, eventType) {
+    if (state.modalKind !== 'flow-create' || !flowBuilder) return;
+    const target = evt && evt.target;
+    if (!target) return;
+    const tid = String(target.id || '');
+    const ds = target.dataset || {};
+
+    if (tid === 'flow-create-json') {
+      const wasOverride = Boolean(flowBuilder.jsonOverride);
+      flowBuilder.jsonOverride = true;
+      flowBuilder.rawJSON = String(target.value || '');
+      flowBuilderSyncedDOM.set('flow-create-json', flowBuilder.rawJSON);
+      if (!wasOverride) {
+        const box = el('modal-box');
+        const row = box && typeof box.querySelector === 'function' ? box.querySelector('#flow-json-override-row') : null;
+        if (row) {
+          row.innerHTML = renderJSONOverrideBarHTML(true);
+        } else {
+          flowBuilderDetailsOpen = true;
+          rerenderFlowBuilderModal();
+          return;
+        }
+      }
+      updateFlowBuilderValidationUI();
+      return;
+    }
+
+    if (tid === 'flow-create-title' || ds.fbField === 'title') {
+      if (flowBuilder.mode !== 'create') return;
+      flowBuilder.title = String(target.value || '');
+      flowBuilderSyncedDOM.set('flow-create-title', flowBuilder.title);
+      syncVisualToJSON();
+      updateFlowBuilderValidationUI();
+      return;
+    }
+
+    if (tid === 'flow-create-project' || ds.fbField === 'primaryProjectId') {
+      if (flowBuilder.mode !== 'create') return;
+      const prevProj = flowBuilder.primaryProjectId || '';
+      const nextProj = String(target.value || '').trim();
+      flowBuilder.primaryProjectId = nextProj;
+      flowBuilderSyncedDOM.set('flow-create-project', nextProj);
+      for (let i = 0; i < flowBuilder.nodes.length; i++) {
+        if (flowBuilder.nodes[i].project_id === prevProj) {
+          flowBuilder.nodes[i].project_id = nextProj;
+          const pEl = el(`flow-builder-project-${i}`);
+          if (pEl) pEl.value = nextProj;
+          flowBuilderSyncedDOM.set(`flow-builder-project-${i}`, nextProj);
+        }
+      }
+      syncVisualToJSON();
+      updateFlowBuilderValidationUI();
+      return;
+    }
+
+    const nodeTarget = resolveFlowBuilderNodeTarget(target);
+    if (!nodeTarget) return;
+    const node = flowBuilder.nodes[nodeTarget.idx];
+    if (!node) return;
+    const prop = nodeTarget.prop;
+    const val = String(target.value || '');
+
+    if (prop === 'kind') {
+      const nextKind = VALID_FLOW_NODE_KINDS.has(val.trim()) ? val.trim() : 'agent';
+      if (node.kind === nextKind) return;
+      node.kind = nextKind;
+      flowBuilderSyncedDOM.set(`flow-builder-kind-${nodeTarget.idx}`, nextKind);
+      if (flowBuilder.mode === 'create') flowBuilderActivePreset = 'custom';
+      syncVisualToJSON();
+      rerenderFlowBuilderModal({ focusId: `flow-builder-kind-${nodeTarget.idx}` });
+      return;
+    }
+
+    if (prop === 'id') {
+      const oldId = node.id;
+      const newId = val.trim();
+      node.id = newId;
+      flowBuilderSyncedDOM.set(`flow-builder-id-${nodeTarget.idx}`, val);
+      if (oldId && newId && oldId !== newId) {
+        const collision = flowBuilder.nodes.some((other, j) => j !== nodeTarget.idx && other.id === newId);
+        if (!collision) {
+          for (let j = 0; j < flowBuilder.nodes.length; j++) {
+            if (j === nodeTarget.idx) continue;
+            if (Array.isArray(flowBuilder.nodes[j].depends_on) && flowBuilder.nodes[j].depends_on.includes(oldId)) {
+              flowBuilder.nodes[j].depends_on = Array.from(new Set(
+                flowBuilder.nodes[j].depends_on.map((d) => (d === oldId ? newId : d))
+              ));
+            }
+          }
+        }
+      }
+      syncVisualToJSON();
+      if (eventType === 'change') {
+        rerenderFlowBuilderModal({ focusId: `flow-builder-id-${nodeTarget.idx}` });
+      } else {
+        updateFlowBuilderValidationUI();
+      }
+      return;
+    }
+
+    if (prop === 'title') {
+      node.title = val;
+      flowBuilderSyncedDOM.set(`flow-builder-title-${nodeTarget.idx}`, val);
+      const box = el('modal-box');
+      if (box && typeof box.querySelectorAll === 'function' && node.id) {
+        const spans = box.querySelectorAll('[data-dep-label]');
+        const nextLabel = `${val || node.id} (${node.id})`;
+        for (let i = 0; i < spans.length; i++) {
+          if (spans[i] && spans[i].dataset && spans[i].dataset.depLabel === node.id) {
+            spans[i].textContent = nextLabel;
+          }
+        }
+      }
+      syncVisualToJSON();
+      updateFlowBuilderValidationUI();
+      return;
+    }
+
+    if (prop === 'prompt_spec') {
+      node.prompt_spec = val;
+      flowBuilderSyncedDOM.set(nodeTarget.idx === 0 ? 'flow-create-prompt' : `flow-builder-prompt-${nodeTarget.idx}`, val);
+      syncVisualToJSON();
+      updateFlowBuilderValidationUI();
+      return;
+    }
+
+    if (prop === 'project_id') {
+      node.project_id = val.trim();
+      flowBuilderSyncedDOM.set(`flow-builder-project-${nodeTarget.idx}`, node.project_id);
+      syncVisualToJSON();
+      updateFlowBuilderValidationUI();
+      return;
+    }
+
+    if (prop === 'lock_class') {
+      node.lock_class = val === 'heavy' ? 'heavy' : 'light';
+      flowBuilderSyncedDOM.set(`flow-builder-lock-${nodeTarget.idx}`, node.lock_class);
+      syncVisualToJSON();
+      return;
+    }
+
+    if (prop === 'backend') {
+      node.backend = (val === 'local' || val === 'offload') ? val : 'default';
+      flowBuilderSyncedDOM.set(`flow-builder-backend-${nodeTarget.idx}`, node.backend);
+      syncVisualToJSON();
+    }
+  }
+
+  function wireFlowBuilderEventsOnce() {
+    if (flowBuilderEventsWired) return;
+    if (typeof document === 'undefined' || !document || typeof document.addEventListener !== 'function') return;
+    flowBuilderEventsWired = true;
+    document.addEventListener('input', (evt) => handleFlowBuilderFieldEvent(evt, 'input'));
+    document.addEventListener('change', (evt) => handleFlowBuilderFieldEvent(evt, 'change'));
+  }
+
+  wireFlowBuilderEventsOnce();
 
   function modalCloseBtnHTML() {
     return `<button type="button" class="close-btn" data-action="close-modal" aria-label="Close modal">${ico('close', 18)}</button>`;
@@ -33,6 +1043,12 @@
     state.modalExtra = null;
     state.stopAllToken = null;
     state.paletteLoadSeq++;
+    flowBuilder = null;
+    state.flowBuilder = null;
+    flowBuilderLastAutoJSON = '';
+    flowBuilderHasSubmitted = false;
+    flowBuilderDetailsOpen = false;
+    flowBuilderSyncedDOM = new Map();
     const backdrop = el('modal-backdrop');
     if (backdrop) backdrop.classList.remove('open', 'top-aligned');
     const prev = state.modalPrevFocus;
@@ -198,51 +1214,97 @@
 
   AceLab.registerModal('flow-create', {
     wide: true,
-    render: () => {
-      const sess = activeSessionObj();
-      const projects = orderedProjects();
-      const curProjID = (sess && sess.primary_project_id) || (state.draft && state.draft.primary_project_id) || '';
-      const chatInp = el('chat-in');
-      const draftPrompt = chatInp ? chatInp.value.trim() : '';
-      const defaultTitle = draftPrompt ? draftPrompt.slice(0, 60) : (sess ? `Flow: ${sess.title}` : 'Implementation Flow');
-      const projOptions = `<option value="">None (scratch / multi-repo)</option>` + projects.map((p) =>
-        `<option value="${esc(p.id)}"${p.id === curProjID ? ' selected' : ''}>[${esc(p.monogram)}] ${esc(p.display_name)}</option>`
-      ).join('');
-      const originNote = sess
-        ? `<div class="row-sub">Linked to current chat session (<code>${esc(sess.id)}</code>) — progress appears inline in Chat.</div>`
-        : `<div class="row-sub">Standalone Flow run (viewable in the Flow DAG tab).</div>`;
-      return `<div class="modal-title" id="modal-title-heading"><span>Create &amp; Run Flow DAG</span>${modalCloseBtnHTML()}</div>
-        ${originNote}
-        <label class="row-sub" for="flow-create-title">Flow Title</label>
-        <input type="text" class="modal-input" id="flow-create-title" value="${esc(defaultTitle)}" placeholder="Short flow title…" />
-        <label class="row-sub" for="flow-create-project">Target Project</label>
-        <select class="proj-select" id="flow-create-project">${projOptions}</select>
-        <label class="row-sub" for="flow-create-prompt">Wave 1 · Implementation Node (agent)</label>
-        <textarea class="modal-input modal-textarea" id="flow-create-prompt" rows="4" placeholder="Describe implementation task for the isolated worktree agent node…">${esc(draftPrompt)}</textarea>
-        <label class="row-sub" for="flow-create-verify">Wave 2 · Verification Gate Command (0-ACP exec, optional)</label>
-        <input type="text" class="modal-input" id="flow-create-verify" placeholder="e.g. go test -race ./..." />
-        <div class="btn-row">
-          <select class="proj-select" id="flow-create-lock" aria-label="Exec lock class">
-            <option value="light" selected>lock: light</option>
-            <option value="heavy">lock: heavy</option>
-          </select>
-          <select class="proj-select" id="flow-create-backend" aria-label="Exec backend">
-            <option value="default" selected>backend: default</option>
-            <option value="local">backend: local</option>
-            <option value="offload">backend: offload</option>
-          </select>
-        </div>
-        <details class="modal-details">
-          <summary class="row-sub">Advanced: Custom Multi-Wave DAG JSON (overrides fields above when non-empty)</summary>
-          <textarea class="modal-input modal-textarea" id="flow-create-json" rows="5" placeholder='{"title":"...","nodes":[{"id":"impl","kind":"agent","title":"Implement","prompt_spec":"..."}],"start":true}'></textarea>
-        </details>
-        <div class="row-sub modal-error" id="flow-create-error" role="alert"></div>
-        <div class="btn-row modal-foot">
-          <button type="button" class="btn ghost" data-action="close-modal">Cancel</button>
-          <button type="button" class="btn primary" id="flow-create-submit" data-action="submit-flow-create">${ico('flow', 14)}<span>Run Flow</span></button>
-        </div>`;
+    render: async (extra) => {
+      const opts = extra && typeof extra === 'object' ? extra : {};
+      const mode = opts.mode === 'add-nodes' ? 'add-nodes' : 'create';
+      const sourceView = String(opts.sourceView || state.view || 'chat');
+      const allowChatLink = mode === 'create' && sourceView === 'chat';
+
+      if (mode === 'add-nodes') {
+        const runId = String(opts.runId || state.focusedRunId || state.selectedRunId || state.currentFlowId || '').trim();
+        let run = findFlowRunById(runId);
+        if (runId && (!run || !Array.isArray(run.nodes))) {
+          try {
+            const fetched = await apiFetch(`/api/v1/flows/${encodeURIComponent(runId)}`);
+            if (fetched && fetched.id) {
+              state.flowsByID[fetched.id] = fetched;
+              run = fetched;
+            }
+          } catch (err) {
+            // Proceed with whatever run data is cached; submit validates run state.
+          }
+        }
+        const parentNodeId = String(opts.parentNodeId || '').trim();
+        const existingNodes = run && Array.isArray(run.nodes) ? run.nodes : [];
+        const parentNode = parentNodeId ? existingNodes.find((n) => n && n.id === parentNodeId) : null;
+        const seedProj = (opts.projectId !== undefined && opts.projectId !== null && String(opts.projectId).trim())
+          || (parentNode && parentNode.project_id)
+          || (run && run.primary_project_id)
+          || '';
+        const taken = new Set(existingNodes.map((n) => (n && n.id ? String(n.id).trim() : '')).filter(Boolean));
+        const seedNode = createFlowBuilderNode({
+          prefix: 'task',
+          title: 'Follow-up Task',
+          kind: 'agent',
+          project_id: seedProj,
+          prompt_spec: '',
+          depends_on: parentNodeId ? [parentNodeId] : []
+        }, taken);
+
+        flowBuilder = {
+          mode: 'add-nodes',
+          sourceView,
+          runId,
+          title: '',
+          primaryProjectId: String(seedProj || '').trim(),
+          nodes: [seedNode],
+          jsonOverride: false,
+          rawJSON: ''
+        };
+        state.flowBuilder = flowBuilder;
+        flowBuilderActivePreset = 'single';
+        flowBuilderHasSubmitted = false;
+        flowBuilderDetailsOpen = false;
+        flowBuilderLastAutoJSON = '';
+        syncVisualToJSON({ force: true });
+        return renderFlowCreateModalHTML();
+      }
+
+      const sess = allowChatLink ? activeSessionObj() : null;
+      const chatInp = allowChatLink ? el('chat-in') : null;
+      const draftPrompt = allowChatLink && chatInp ? String(chatInp.value || '').trim() : '';
+      const explicitProj = opts.projectId !== undefined && opts.projectId !== null ? String(opts.projectId).trim() : '';
+      const primaryProjectId = allowChatLink
+        ? (explicitProj || (sess && sess.primary_project_id) || (state.draft && state.draft.primary_project_id) || '')
+        : (explicitProj || state.flowQuickProject || '');
+      const defaultTitle = opts.title
+        ? String(opts.title)
+        : (allowChatLink
+          ? (draftPrompt ? draftPrompt.slice(0, 60) : (sess && sess.title ? `Flow: ${sess.title}` : 'Implementation Flow'))
+          : 'Implementation Flow');
+      const preset = opts.preset && FLOW_PRESETS.some((p) => p.id === opts.preset) ? opts.preset : 'single';
+      const nodes = buildPresetNodes(preset, primaryProjectId, draftPrompt);
+
+      flowBuilder = {
+        mode: 'create',
+        sourceView,
+        runId: '',
+        title: defaultTitle,
+        primaryProjectId: String(primaryProjectId || '').trim(),
+        nodes,
+        jsonOverride: false,
+        rawJSON: ''
+      };
+      state.flowBuilder = flowBuilder;
+      flowBuilderActivePreset = preset;
+      flowBuilderHasSubmitted = false;
+      flowBuilderDetailsOpen = false;
+      flowBuilderLastAutoJSON = '';
+      syncVisualToJSON({ force: true });
+      return renderFlowCreateModalHTML();
     },
     onOpen: (box) => {
+      syncFlowBuilderModelToDOM();
       const target = typeof box.querySelector === 'function' ? box.querySelector('#flow-create-prompt, #flow-create-title') : null;
       if (target && typeof target.focus === 'function') {
         target.focus();
@@ -389,95 +1451,297 @@
         showToast(err.message || 'Authentication failed', true);
       });
     },
-    'open-flow-create': () => {
-      openModal('flow-create').catch((err) => showToast(err.message, true));
+    'open-flow-create': (target) => {
+      const ds = (target && target.dataset) || {};
+      const extra = {
+        mode: 'create',
+        sourceView: String(ds.sourceView || state.view || 'chat')
+      };
+      if (ds.projectId) extra.projectId = ds.projectId;
+      if (ds.preset) extra.preset = ds.preset;
+      openModal('flow-create', extra).catch((err) => showToast(err.message, true));
+    },
+    'open-flow-add-node': (target) => {
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      const ds = (target && target.dataset) || {};
+      const runId = String(ds.runId || state.focusedRunId || state.selectedRunId || state.currentFlowId || '').trim();
+      if (!runId) {
+        showToast('Select a flow run first', true);
+        return;
+      }
+      const existingRun = findFlowRunById(runId);
+      if (isFlowRunCancelled(existingRun)) {
+        showToast('Cannot add nodes to a cancelled flow run', true);
+        return;
+      }
+      const parentNodeId = String(ds.parentNodeId || ds.nodeId || '').trim();
+      openModal('flow-create', {
+        mode: 'add-nodes',
+        runId,
+        parentNodeId: parentNodeId || null,
+        sourceView: String(ds.sourceView || state.view || 'flow')
+      }).catch((err) => showToast(err.message, true));
+    },
+    'flow-builder-preset': (target) => {
+      if (!flowBuilder || flowBuilder.mode !== 'create') return;
+      const preset = String((target && target.dataset && target.dataset.preset) || '').trim();
+      if (!FLOW_PRESETS.some((p) => p.id === preset)) return;
+      syncFlowBuilderDOMToModel({ skipJSONCheck: true });
+      const prevFirst = flowBuilder.nodes[0];
+      const carryPrompt = (
+        prevFirst &&
+        prevFirst.kind === 'agent' &&
+        (preset === 'single' || preset === 'impl-verify')
+      ) ? String(prevFirst.prompt_spec || '') : '';
+      flowBuilder.nodes = buildPresetNodes(preset, flowBuilder.primaryProjectId, carryPrompt);
+      flowBuilder.jsonOverride = false;
+      flowBuilderActivePreset = preset;
+      flowBuilderHasSubmitted = false;
+      syncVisualToJSON({ force: true });
+      rerenderFlowBuilderModal();
+    },
+    'flow-builder-add-node': (target) => {
+      if (!flowBuilder) return;
+      syncFlowBuilderDOMToModel();
+      const ds = (target && target.dataset) || {};
+      const kind = VALID_FLOW_NODE_KINDS.has(String(ds.kind || '').trim()) ? String(ds.kind).trim() : 'agent';
+      const nNum = flowBuilder.nodes.length + 1;
+      const defaultTitle = kind === 'exec'
+        ? `Verify ${nNum}`
+        : (kind === 'select' ? `Select ${nNum}` : `Task ${nNum}`);
+      const lastNode = flowBuilder.nodes[flowBuilder.nodes.length - 1];
+      const projId = flowBuilder.primaryProjectId || (lastNode && lastNode.project_id) || '';
+      const newNode = createFlowBuilderNode({
+        prefix: kind === 'exec' ? 'exec' : (kind === 'select' ? 'select' : 'node'),
+        title: defaultTitle,
+        kind,
+        project_id: projId,
+        prompt_spec: '',
+        depends_on: []
+      }, collectTakenNodeIds());
+      flowBuilder.nodes.push(newNode);
+      if (flowBuilder.mode === 'create') flowBuilderActivePreset = 'custom';
+      syncVisualToJSON();
+      rerenderFlowBuilderModal({ focusId: `flow-builder-title-${flowBuilder.nodes.length - 1}` });
+    },
+    'flow-builder-remove-node': (target) => {
+      if (!flowBuilder || flowBuilder.nodes.length <= 1) return;
+      syncFlowBuilderDOMToModel();
+      const ds = (target && target.dataset) || {};
+      let idx = -1;
+      if (ds.nodeIndex !== undefined && ds.nodeIndex !== '') {
+        const parsed = Number(ds.nodeIndex);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed < flowBuilder.nodes.length) {
+          idx = parsed;
+        }
+      }
+      if (idx < 0 && ds.nodeId) {
+        idx = flowBuilder.nodes.findIndex((n) => n && n.id === ds.nodeId);
+      }
+      if (idx < 0) return;
+      const removed = flowBuilder.nodes.splice(idx, 1)[0];
+      if (removed && removed.id) {
+        for (const n of flowBuilder.nodes) {
+          if (Array.isArray(n.depends_on)) {
+            n.depends_on = n.depends_on.filter((d) => d !== removed.id);
+          }
+        }
+      }
+      if (flowBuilder.mode === 'create') flowBuilderActivePreset = 'custom';
+      syncVisualToJSON();
+      rerenderFlowBuilderModal();
+    },
+    'flow-builder-toggle-dep': (target) => {
+      if (!flowBuilder) return;
+      syncFlowBuilderDOMToModel();
+      const ds = (target && target.dataset) || {};
+      const depId = String(ds.depId || '').trim();
+      if (!depId) return;
+      let idx = -1;
+      if (ds.nodeIndex !== undefined && ds.nodeIndex !== '') {
+        const parsed = Number(ds.nodeIndex);
+        if (Number.isInteger(parsed) && parsed >= 0 && parsed < flowBuilder.nodes.length) {
+          idx = parsed;
+        }
+      }
+      if (idx < 0 && ds.nodeId) {
+        idx = flowBuilder.nodes.findIndex((n) => n && n.id === ds.nodeId);
+      }
+      if (idx < 0) return;
+      const node = flowBuilder.nodes[idx];
+      if (!node || depId === node.id) return;
+      const deps = Array.isArray(node.depends_on) ? node.depends_on.slice() : [];
+      const pos = deps.indexOf(depId);
+      if (pos >= 0) {
+        deps.splice(pos, 1);
+      } else {
+        deps.push(depId);
+      }
+      node.depends_on = deps;
+      if (flowBuilder.mode === 'create') flowBuilderActivePreset = 'custom';
+      syncVisualToJSON();
+      rerenderFlowBuilderModal();
+    },
+    'flow-builder-reset-json': () => {
+      if (!flowBuilder) return;
+      syncFlowBuilderDOMToModel({ skipJSONCheck: true });
+      flowBuilder.jsonOverride = false;
+      syncVisualToJSON({ force: true });
+      rerenderFlowBuilderModal();
     },
     'submit-flow-create': () => {
+      if (submittingFlowCreate) return;
       const errNode = el('flow-create-error');
       if (errNode) errNode.textContent = '';
+
+      if (!flowBuilder) {
+        const fallbackView = state.view || 'chat';
+        flowBuilder = {
+          mode: 'create',
+          sourceView: fallbackView,
+          runId: '',
+          title: '',
+          primaryProjectId: '',
+          nodes: buildPresetNodes('single', '', ''),
+          jsonOverride: false,
+          rawJSON: ''
+        };
+        state.flowBuilder = flowBuilder;
+      }
+
+      flowBuilderHasSubmitted = true;
+      const isAddNodes = flowBuilder.mode === 'add-nodes';
+      const allowChatLink = !isAddNodes && flowBuilder.sourceView === 'chat';
+      const sess = allowChatLink ? activeSessionObj() : null;
+      const { run, existingNodes, existingEdges } = getFlowBuilderExistingGraph();
+
+      if (isAddNodes) {
+        if (!flowBuilder.runId) {
+          if (errNode) errNode.textContent = 'Target flow run ID is required.';
+          return;
+        }
+        if (isFlowRunCancelled(run)) {
+          if (errNode) errNode.textContent = 'Cannot add nodes to a cancelled flow run.';
+          return;
+        }
+      }
+
       const rawJSONEl = el('flow-create-json');
-      const rawJSON = rawJSONEl ? rawJSONEl.value.trim() : '';
-      const sess = activeSessionObj();
+      const domJSON = rawJSONEl ? String(rawJSONEl.value || '').trim() : '';
+      const autoJSON = String(flowBuilderLastAutoJSON || '').trim();
+      const useJSONOverride = Boolean(flowBuilder.jsonOverride) || (domJSON !== '' && domJSON !== autoJSON);
+
       let payload = null;
-      if (rawJSON) {
+      if (useJSONOverride) {
+        const rawText = domJSON || String(flowBuilder.rawJSON || '').trim();
+        if (!rawText) {
+          if (errNode) errNode.textContent = 'Advanced JSON payload cannot be empty.';
+          return;
+        }
         try {
-          payload = JSON.parse(rawJSON);
+          payload = JSON.parse(rawText);
         } catch (err) {
           if (errNode) errNode.textContent = `Invalid JSON: ${err.message}`;
           return;
         }
-        if (payload && typeof payload === 'object') {
-          if (payload.start === undefined) payload.start = true;
-          if (!payload.origin_session_id && sess && sess.id) payload.origin_session_id = sess.id;
-        }
-      } else {
-        const titleEl = el('flow-create-title');
-        const projEl = el('flow-create-project');
-        const promptEl = el('flow-create-prompt');
-        const verifyEl = el('flow-create-verify');
-        const lockEl = el('flow-create-lock');
-        const backendEl = el('flow-create-backend');
-        const title = titleEl ? titleEl.value.trim() : '';
-        const projectID = projEl ? projEl.value.trim() : '';
-        const promptSpec = promptEl ? promptEl.value.trim() : '';
-        const verifyCmd = verifyEl ? verifyEl.value.trim() : '';
-        if (!title || !promptSpec) {
-          if (errNode) errNode.textContent = 'Title and implementation prompt are required.';
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+          if (errNode) errNode.textContent = 'Advanced JSON payload must be a JSON object.';
           return;
         }
-        const suffix = `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
-        const implID = `impl-${suffix}`;
-        const verifyID = `verify-${suffix}`;
-        const nodes = [{
-          id: implID,
-          kind: 'agent',
-          project_id: projectID,
-          title: 'Implement',
-          prompt_spec: promptSpec
-        }];
-        if (verifyCmd) {
-          nodes.push({
-            id: verifyID,
-            kind: 'exec',
-            project_id: projectID,
-            lock_class: (lockEl && lockEl.value) || 'light',
-            backend: (backendEl && backendEl.value) || 'default',
-            title: 'Verify',
-            prompt_spec: verifyCmd,
-            depends_on: [implID]
-          });
+        const jsonCheck = validateFlowBuilderDAGInternal(payload.nodes, existingNodes, existingEdges, payload.edges);
+        if (jsonCheck.structuralErrors.length > 0) {
+          if (errNode) errNode.textContent = jsonCheck.structuralErrors[0];
+          return;
         }
-        payload = {
-          title,
-          primary_project_id: projectID || null,
-          origin_session_id: sess && sess.id ? sess.id : null,
-          nodes,
-          start: true
-        };
+        if (!isAddNodes) {
+          if (payload.start === undefined) payload.start = true;
+          if (payload.origin_session_id === undefined) {
+            payload.origin_session_id = (allowChatLink && sess && sess.id) ? sess.id : null;
+          }
+        }
+      } else {
+        syncFlowBuilderDOMToModel({ skipJSONCheck: true });
+        if (!isAddNodes && !String(flowBuilder.title || '').trim()) {
+          if (errNode) errNode.textContent = 'Flow title is required.';
+          return;
+        }
+        const check = validateFlowBuilderDAGInternal(flowBuilder.nodes, existingNodes, existingEdges, null);
+        if (!check.ok) {
+          if (errNode) errNode.textContent = check.errors[0] || 'Invalid Flow DAG configuration.';
+          return;
+        }
+        payload = buildFlowBuilderPayload(flowBuilder);
       }
-      apiFetch('/api/v1/flows', { method: 'POST', json: payload }).then(async (created) => {
+
+      const endpoint = isAddNodes
+        ? `/api/v1/flows/${encodeURIComponent(flowBuilder.runId)}/nodes`
+        : '/api/v1/flows';
+      const snapMode = flowBuilder.mode;
+      const snapRunId = flowBuilder.runId;
+      const snapAllowChatLink = allowChatLink;
+      const snapUsedJSON = useJSONOverride;
+      const snapSessId = (allowChatLink && sess && sess.id) ? sess.id : null;
+      const submitBtn = el('flow-create-submit');
+
+      submittingFlowCreate = true;
+      if (submitBtn) submitBtn.disabled = true;
+
+      apiFetch(endpoint, { method: 'POST', json: payload }).then(async (res) => {
+        submittingFlowCreate = false;
+        const doneBtn = el('flow-create-submit');
+        if (doneBtn) doneBtn.disabled = false;
         closeModal();
-        const chatInp = el('chat-in');
-        if (chatInp && !rawJSON && chatInp.value.trim()) {
-          chatInp.value = '';
-          AceLab.syncActiveComposerToState();
+        if (snapAllowChatLink && !snapUsedJSON) {
+          const chatInp = el('chat-in');
+          if (chatInp && chatInp.value.trim()) {
+            chatInp.value = '';
+            if (typeof AceLab.syncActiveComposerToState === 'function') {
+              AceLab.syncActiveComposerToState();
+            }
+          }
         }
-        if (created && created.id) {
-          state.flowsByID[created.id] = created;
-          state.currentFlowId = created.id;
-          state.focusedRunId = created.id;
+        if (res && res.id) {
+          state.flowsByID[res.id] = res;
+          state.currentFlowId = res.id;
+          state.currentFlow = res;
+          state.focusedRunId = res.id;
+        }
+        if (snapMode === 'add-nodes') {
+          showToast('Nodes added to flow');
+          if (typeof AceLab.refreshFlowList === 'function') {
+            await AceLab.refreshFlowList();
+          } else if (typeof AceLab.loadFlow === 'function' && snapRunId) {
+            await AceLab.loadFlow(snapRunId);
+          }
+          if (state.view === 'flow' && typeof AceLab.renderFlowView === 'function') {
+            AceLab.renderFlowView();
+          }
+          return;
         }
         showToast('Flow DAG started');
-        await AceLab.loadBootstrap(true);
-        if (sess && sess.id && state.view === 'chat') {
-          await AceLab.selectSession(sess.id);
-        } else if (created && created.id) {
-          AceLab.switchView('flow');
-          await AceLab.refreshFlowList();
+        if (typeof AceLab.loadBootstrap === 'function') {
+          await AceLab.loadBootstrap(true);
+        }
+        if (snapSessId && state.view === 'chat') {
+          if (typeof AceLab.selectSession === 'function') {
+            await AceLab.selectSession(snapSessId);
+          }
+        } else if (res && res.id) {
+          if (state.view !== 'flow' && typeof AceLab.switchView === 'function') {
+            AceLab.switchView('flow');
+          }
+          if (typeof AceLab.refreshFlowList === 'function') {
+            await AceLab.refreshFlowList();
+          }
         }
       }).catch((err) => {
-        if (errNode) errNode.textContent = err.message || 'Failed to start flow';
-        showToast(err.message || 'Failed to start flow', true);
+        submittingFlowCreate = false;
+        const curBtn = el('flow-create-submit');
+        if (curBtn) curBtn.disabled = false;
+        const msg = (err && err.message) || (snapMode === 'add-nodes' ? 'Failed to add nodes' : 'Failed to start flow');
+        const curErr = el('flow-create-error');
+        if (curErr) curErr.textContent = msg;
+        showToast(msg, true);
       });
     },
     'open-projects-modal': () => {
@@ -625,7 +1889,7 @@
         AceLab.switchView('chat');
         if (typeof AceLab.browseSessionDir === 'function') AceLab.browseSessionDir('', state.fileRootId);
       } else if (cmd === 'new-flow') {
-        openModal('flow-create').catch((err) => showToast(err.message, true));
+        openModal('flow-create', { mode: 'create', sourceView: state.view || 'chat' }).catch((err) => showToast(err.message, true));
       } else if (cmd === 'flow') {
         closeModal();
         AceLab.switchView('flow');
@@ -654,6 +1918,7 @@
     closeModal,
     renderPaletteSessionsList,
     refreshPaletteSessions,
-    openModal
+    openModal,
+    validateFlowBuilderDAG
   });
 })();
