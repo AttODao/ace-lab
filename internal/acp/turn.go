@@ -6,8 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,6 +70,8 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.running = true
 	ms.turnCancel = turnCancel
 	ms.turnDone = doneCh
+	ms.preToolDenyTurn = req.TurnSeq
+	ms.preToolDenyCounts = nil
 	m.clearReviewerPinLocked(ms)
 	pendingDeltas := append([]string(nil), ms.pendingDeltas...)
 	ms.pendingDeltas = nil
@@ -89,6 +94,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.attemptSteers = nil
 	ms.steerMu.Unlock()
 	defer func() {
+		if turnCtx.Err() == nil {
+			m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
+		}
 		turnCancel()
 		ms.steerMu.Lock()
 		ms.acceptingSteer = false
@@ -652,6 +660,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		})
 		ms.mu.Unlock()
 		ms.replanTracker.Reset()
+		m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
 		trace := m.finalizeTurnTrace(ms, assistantText, res.Usage)
 		return TurnResult{
 			SessionID:           cfg.SessionID,
@@ -889,5 +898,178 @@ func runEnginePreTurnCommand(ctx context.Context, engineID string, spec config.E
 			return fmt.Errorf("acp: pre_turn_command for engine %q aborted: %w (output: %s)", engineID, abortErr, excerpt)
 		}
 		return fmt.Errorf("acp: pre_turn_command for engine %q aborted: %w", engineID, abortErr)
+	}
+}
+
+const (
+	maxACPToolFailuresPerFingerprintPerTurn = 5
+	maxACPToolErrorPreviewBytes             = 512
+)
+
+var (
+	acpANSIEscapeRe  = regexp.MustCompile("\x1b(?:\\[[0-?]*[ -/]*[@-~]|\\][^\x07\x1b]*(?:\x07|\x1b\\\\))")
+	acpTmpPathRe     = regexp.MustCompile(`(^|[\s"'` + "`" + `(=:,\[{])(?:/var/tmp|/var/folders|/tmp)/[^\s"'` + "`" + `,:;)\]}]*`)
+	acpBearerTokenRe = regexp.MustCompile(`(?i)\bbearer\s+[A-Za-z0-9._~+/=-]+`)
+	acpSKTokenRe     = regexp.MustCompile(`\bsk-[A-Za-z0-9_-]{3,}`)
+	acpGHPTokenRe    = regexp.MustCompile(`\bgh[pousr]_[A-Za-z0-9_]+`)
+)
+
+func sanitizeACPToolPreview(raw, worktreePath string) string {
+	s := acpANSIEscapeRe.ReplaceAllString(raw, "")
+	if trimmedWT := strings.TrimSpace(worktreePath); trimmedWT != "" {
+		cleanWT := strings.TrimRight(filepath.Clean(trimmedWT), "/")
+		if cleanWT != "" && cleanWT != "/" && cleanWT != "." {
+			s = strings.ReplaceAll(s, cleanWT+"/", "./")
+			s = strings.ReplaceAll(s, cleanWT, "./")
+		}
+	}
+	s = acpTmpPathRe.ReplaceAllString(s, "${1}<tmp>")
+	s = acpBearerTokenRe.ReplaceAllString(s, "Bearer <REDACTED>")
+	s = acpSKTokenRe.ReplaceAllString(s, "<REDACTED>")
+	s = acpGHPTokenRe.ReplaceAllString(s, "<REDACTED>")
+	s = strings.Join(strings.Fields(s), " ")
+	return procutil.TruncateUTF8Bytes(s, maxACPToolErrorPreviewBytes)
+}
+
+func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managedSession, cfg SessionConfig, turnSeq int) {
+	if m == nil || m.store == nil || ms == nil {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	sid := strings.TrimSpace(cfg.SessionID)
+	if sid == "" {
+		return
+	}
+
+	ms.mu.Lock()
+	var tools []TurnToolTrace
+	if ms.activeTurn != nil && len(ms.activeTurn.tools) > 0 {
+		tools = make([]TurnToolTrace, len(ms.activeTurn.tools))
+		for i, tc := range ms.activeTurn.tools {
+			tools[i] = cloneTurnToolTrace(tc)
+		}
+	}
+	ms.mu.Unlock()
+
+	if len(tools) == 0 {
+		return
+	}
+
+	nowUnix := time.Now().Unix()
+	if m.clock != nil {
+		nowUnix = m.clock.Now().Unix()
+	}
+
+	failCounts := make(map[string]int)
+	failedTools := make(map[string]bool)
+	recoveredTools := make(map[string]bool)
+
+	for _, tc := range tools {
+		if ctx.Err() != nil {
+			return
+		}
+		id := strings.TrimSpace(tc.ID)
+		toolName := strings.TrimSpace(tc.Name)
+		if strings.HasPrefix(id, "mcp-") || strings.HasPrefix(toolName, "ace_") || strings.HasPrefix(strings.ToLower(toolName), "ace_") {
+			continue
+		}
+		if toolName == "" {
+			toolName = strings.TrimSpace(tc.Title)
+		}
+		if toolName == "" {
+			toolName = "unknown"
+		}
+
+		switch tc.Status {
+		case "failed":
+			failedTools[toolName] = true
+			rawErr := strings.TrimSpace(tc.OutputPreview)
+			if rawErr == "" {
+				rawErr = strings.TrimSpace(tc.InputPreview)
+			}
+			if rawErr == "" {
+				rawErr = strings.TrimSpace(tc.Title)
+			}
+			errPreview := sanitizeACPToolPreview(rawErr, cfg.WorktreePath)
+			fp := NormalizeErrorFingerprint(errPreview, cfg.WorktreePath)
+			capKey := toolName + "\x00" + fp
+			failCounts[capKey]++
+			if failCounts[capKey] > maxACPToolFailuresPerFingerprintPerTurn {
+				continue
+			}
+
+			payloadBytes, err := json.Marshal(struct {
+				Source       string `json:"source"`
+				Tool         string `json:"tool"`
+				Category     string `json:"category"`
+				ErrorPreview string `json:"error_preview"`
+				Fingerprint  string `json:"fingerprint"`
+				TurnSeq      int    `json:"turn_seq"`
+				WorktreePath string `json:"worktree_path"`
+			}{
+				Source:       "acp_native",
+				Tool:         toolName,
+				Category:     "tool_error",
+				ErrorPreview: errPreview,
+				Fingerprint:  fp,
+				TurnSeq:      turnSeq,
+				WorktreePath: cfg.WorktreePath,
+			})
+			if err != nil {
+				log.Printf("acp: marshal tool_failure payload for session %s tool %s: %v", sid, toolName, err)
+				continue
+			}
+			payloadStr := string(payloadBytes)
+			summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("acp native tool %s failed", toolName), db.MaxEventSummaryBytes)
+			if _, err := m.store.InsertEvent(ctx, db.EventRecord{
+				SessionID:         sid,
+				TurnSeq:           turnSeq,
+				Layer:             2,
+				Kind:              "tool_failure",
+				SummaryText:       summary,
+				ErrorOrCmdExcerpt: errPreview,
+				PayloadJSON:       &payloadStr,
+				CreatedAt:         nowUnix,
+			}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				log.Printf("acp: insert tool_failure event for session %s tool %s: %v", sid, toolName, err)
+			}
+
+		case "completed":
+			if !failedTools[toolName] || recoveredTools[toolName] {
+				continue
+			}
+			recoveredTools[toolName] = true
+			payloadBytes, err := json.Marshal(struct {
+				Source  string `json:"source"`
+				Tool    string `json:"tool"`
+				TurnSeq int    `json:"turn_seq"`
+			}{
+				Source:  "acp_native",
+				Tool:    toolName,
+				TurnSeq: turnSeq,
+			})
+			if err != nil {
+				log.Printf("acp: marshal tool_recovery payload for session %s tool %s: %v", sid, toolName, err)
+				continue
+			}
+			payloadStr := string(payloadBytes)
+			summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("acp native tool %s recovered", toolName), db.MaxEventSummaryBytes)
+			if _, err := m.store.InsertEvent(ctx, db.EventRecord{
+				SessionID:   sid,
+				TurnSeq:     turnSeq,
+				Layer:       2,
+				Kind:        "tool_recovery",
+				SummaryText: summary,
+				PayloadJSON: &payloadStr,
+				CreatedAt:   nowUnix,
+			}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				log.Printf("acp: insert tool_recovery event for session %s tool %s: %v", sid, toolName, err)
+			}
+		}
 	}
 }
