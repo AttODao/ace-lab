@@ -127,7 +127,7 @@ func LoadRawProfiles(path string) ([]RawModelBehaviorProfile, error) {
 		}
 		return doc.Profiles, nil
 	}
-	doc.RawModelBehaviorProfile.SourcePath = path
+	doc.SourcePath = path
 	return []RawModelBehaviorProfile{doc.RawModelBehaviorProfile}, nil
 }
 
