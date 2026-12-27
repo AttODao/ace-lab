@@ -1389,14 +1389,19 @@ func (s *Server) handleAckFlowNode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) writeFlowNodeErr(w http.ResponseWriter, err error) {
+	status := http.StatusInternalServerError
+	code := "flow_error"
 	switch {
 	case errors.Is(err, flow.ErrFlowRunNotFound), errors.Is(err, flow.ErrFlowNodeNotFound):
-		writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+		status = http.StatusNotFound
+		code = "not_found"
 	case errors.Is(err, flow.ErrNodeNotSteerable), errors.Is(err, flow.ErrInvalidNodeState):
-		writeJSONError(w, http.StatusConflict, "invalid_node_state", err.Error())
+		status = http.StatusConflict
+		code = "invalid_node_state"
 	case errors.Is(err, flow.ErrFlowRunAlreadyRunning):
-		writeJSONError(w, http.StatusConflict, "flow_already_running", err.Error())
-	default:
-		writeJSONError(w, http.StatusInternalServerError, "flow_error", err.Error())
+		status = http.StatusConflict
+		code = "flow_already_running"
 	}
+	msg := procutil.ScrubSecrets(err.Error())
+	writeJSONError(w, status, code, msg)
 }
