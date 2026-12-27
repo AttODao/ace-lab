@@ -1,39 +1,133 @@
-profile_id = "gemini-4"
-inherits = "gemini"
-match_patterns = ["gemini-4-neon*", "gemini-4-carbon*", "gemini-4-hydrogen*", "gemini-pro-orchestrator*"]
+[[profiles]]
+profile_id = "gemini-neon"
+inherits = ""
+match_patterns = ["gemini-4-neon*"]
 
-[prompt_overlay]
+[profiles.prompt_overlay]
 static_prefix_addendum = """
+Verify referenced file paths outside code fences before reporting completion.
+For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
 Internal reasoning, logs, and commit messages MUST be concise English; final user response MUST be concise Japanese.
 Never be sycophantic; push back with concrete technical evidence when an assumption is flawed.
 """
 dynamic_tail_reanchor = """
+<reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
 Verify file paths outside code fences before completion.
 """
 
-[edit_strategy]
+[profiles.edit_strategy]
 mode = "acp_native"
 max_single_edit_lines = 250
 block_shell_file_mutation = true
 
-[tool_preset]
+[profiles.tool_preset]
 preset = "standard"
 tool_output_max_lines = 200
 native_shell_deny_fatal = true
 
-[context_policy]
+[profiles.context_policy]
 prune_after_turns = 6
 handoff_threshold_pct = 65
 max_active_skills = 4
 subtask_prefix_sharing = true
 
-[engine_passthrough]
+[profiles.engine_passthrough]
 reasoning_trace_mode = "preserve_all"
 cache_hint_mode = "implicit_prefix"
 force_tool_choice_auto = false
 disable_native_tools = false
 
-[workflow_policy]
+[profiles.workflow_policy]
+require_plan_above_files = 4
+max_same_error_before_replan = 3
+review_strictness = "strict"
+middleware = []
+
+[[profiles]]
+profile_id = "gemini-carbon"
+inherits = ""
+match_patterns = ["gemini-4-carbon*"]
+
+[profiles.prompt_overlay]
+static_prefix_addendum = """
+Verify referenced file paths outside code fences before reporting completion.
+For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
+Internal reasoning, logs, and commit messages MUST be concise English; in interactive user chat (never when a prompt requests strict JSON output such as reviewer, selector, or critic turns), final user response MUST be concise Japanese.
+Never be sycophantic; push back with concrete technical evidence when an assumption is flawed.
+"""
+dynamic_tail_reanchor = """
+<reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
+Verify file paths outside code fences before completion.
+"""
+
+[profiles.edit_strategy]
+mode = "acp_native"
+max_single_edit_lines = 250
+block_shell_file_mutation = true
+
+[profiles.tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+native_shell_deny_fatal = true
+
+[profiles.context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 65
+max_active_skills = 4
+subtask_prefix_sharing = true
+
+[profiles.engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+force_tool_choice_auto = false
+disable_native_tools = false
+
+[profiles.workflow_policy]
+require_plan_above_files = 4
+max_same_error_before_replan = 3
+review_strictness = "strict"
+middleware = []
+
+[[profiles]]
+profile_id = "gemini-hydrogen"
+inherits = ""
+match_patterns = ["gemini-4-hydrogen*"]
+
+[profiles.prompt_overlay]
+static_prefix_addendum = """
+Verify referenced file paths outside code fences before reporting completion.
+For planning, Q&A, or discussion, reply directly in chat. For implementation, multi-file edits, builds, or test verification in act mode (when not inside a flow worker), orchestrate work via ace_flow_create (splitting agent implementation nodes and 0-ACP exec verification nodes) and ace_flow_wait.
+Internal reasoning, logs, and commit messages MUST be concise English; final user response MUST be concise Japanese.
+Never be sycophantic; push back with concrete technical evidence when an assumption is flawed.
+"""
+dynamic_tail_reanchor = """
+<reanchor>Projects: {project_monograms} ({worktree_path}) | Targets: {target_paths} | Gates: {gate_names} | Strikes left: {remaining_strikes}</reanchor>
+Verify file paths outside code fences before completion.
+"""
+
+[profiles.edit_strategy]
+mode = "acp_native"
+max_single_edit_lines = 250
+block_shell_file_mutation = true
+
+[profiles.tool_preset]
+preset = "standard"
+tool_output_max_lines = 200
+native_shell_deny_fatal = true
+
+[profiles.context_policy]
+prune_after_turns = 6
+handoff_threshold_pct = 65
+max_active_skills = 4
+subtask_prefix_sharing = true
+
+[profiles.engine_passthrough]
+reasoning_trace_mode = "preserve_all"
+cache_hint_mode = "implicit_prefix"
+force_tool_choice_auto = false
+disable_native_tools = false
+
+[profiles.workflow_policy]
 require_plan_above_files = 4
 max_same_error_before_replan = 3
 review_strictness = "strict"
