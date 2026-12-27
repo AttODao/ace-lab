@@ -5454,3 +5454,532 @@ func TestAgentLanguageResetEnqueuesStateDeltaAndPublishesBusSeq(t *testing.T) {
 		}
 	}
 }
+
+type toolOutcomeStubDriver struct {
+	onUpdate func(UpdateEvent)
+	promptFn func(ctx context.Context, providerSID string, emit func(UpdateEvent)) (SessionPromptResult, error)
+}
+
+func (d *toolOutcomeStubDriver) PID() int            { return 0 }
+func (d *toolOutcomeStubDriver) LastUsed() time.Time { return time.Now() }
+func (d *toolOutcomeStubDriver) Touch()              {}
+func (d *toolOutcomeStubDriver) Close()              {}
+func (d *toolOutcomeStubDriver) NewSession(context.Context, DriverSessionParams) (string, error) {
+	return "acp-tool-outcome-sid", nil
+}
+func (d *toolOutcomeStubDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *toolOutcomeStubDriver) ForkSession(context.Context, DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *toolOutcomeStubDriver) Prompt(ctx context.Context, providerSID string, _ []PromptContentBlock) (SessionPromptResult, error) {
+	emit := func(ev UpdateEvent) {
+		ev.SessionID = providerSID
+		if d.onUpdate != nil {
+			d.onUpdate(ev)
+		}
+	}
+	if d.promptFn != nil {
+		return d.promptFn(ctx, providerSID, emit)
+	}
+	return SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+}
+func (d *toolOutcomeStubDriver) Steer(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (d *toolOutcomeStubDriver) CancelSession(string) error { return nil }
+
+type persistedEventRow struct {
+	Seq               int64
+	SessionID         string
+	TurnSeq           int
+	Layer             int
+	Kind              string
+	SummaryText       string
+	ErrorOrCmdExcerpt string
+	PayloadJSON       string
+}
+
+func querySessionEventsByKind(t *testing.T, store *db.Store, sessionID, kind string) []persistedEventRow {
+	t.Helper()
+	rows, err := store.Reader().QueryContext(context.Background(), `
+		SELECT seq, session_id, turn_seq, layer, kind, summary_text, error_or_cmd_excerpt, COALESCE(payload_json, '')
+		FROM events
+		WHERE session_id = ? AND kind = ?
+		ORDER BY seq ASC;`, sessionID, kind)
+	if err != nil {
+		t.Fatalf("query events(%s, %s): %v", sessionID, kind, err)
+	}
+	defer func() {
+		if cerr := rows.Close(); cerr != nil {
+			t.Errorf("close events rows: %v", cerr)
+		}
+	}()
+	var out []persistedEventRow
+	for rows.Next() {
+		var r persistedEventRow
+		if serr := rows.Scan(&r.Seq, &r.SessionID, &r.TurnSeq, &r.Layer, &r.Kind, &r.SummaryText, &r.ErrorOrCmdExcerpt, &r.PayloadJSON); serr != nil {
+			t.Fatalf("scan event row: %v", serr)
+		}
+		out = append(out, r)
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatalf("events rows err: %v", err)
+	}
+	return out
+}
+
+func TestACPNativeToolFailureRecoveryMCPDedupeAndCanceledTurn(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 27, 9, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+
+	const (
+		sidNormal   = "s-acp-toolfail-normal"
+		sidErrored  = "s-acp-toolfail-errored"
+		sidCanceled = "s-acp-toolfail-canceled"
+		sidUnseeded = "s-acp-toolfail-unseeded"
+	)
+	now := fc.Now().Unix()
+	seedSessionRow(t, store, sidNormal, worktree, now)
+	seedSessionRow(t, store, sidErrored, worktree, now)
+	seedSessionRow(t, store, sidCanceled, worktree, now)
+
+	cancelEnteredCh := make(chan struct{})
+
+	var mgr *WorkerManager
+	mgr = NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub_tool_outcomes", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return &toolOutcomeStubDriver{
+				onUpdate: cfg.Callbacks.OnUpdate,
+				promptFn: func(pctx context.Context, _ string, emit func(UpdateEvent)) (SessionPromptResult, error) {
+					switch cfg.SessionID {
+					case sidNormal:
+						rawErr := fmt.Sprintf("\x1b[31mfailed\x1b[0m reading %s/secret.go\nvia /tmp/scratch-42/tmp.txt Bearer tok_secret123 sk-abc12345 ghp_token9999", worktree)
+						rawErrJSON, err := json.Marshal(rawErr)
+						if err != nil {
+							return SessionPromptResult{}, err
+						}
+						for i := 1; i <= 6; i++ {
+							id := fmt.Sprintf("nat-fail-%d", i)
+							emit(UpdateEvent{Kind: "tool_call", ToolCallID: id, ToolName: "read_file", ToolTitle: "Read File", ToolKind: "read", Status: "in_progress"})
+							emit(UpdateEvent{Kind: "tool_call_update", ToolCallID: id, Status: "failed", RawOutput: rawErrJSON})
+						}
+						for i := 1; i <= 2; i++ {
+							id := fmt.Sprintf("nat-ok-%d", i)
+							emit(UpdateEvent{Kind: "tool_call", ToolCallID: id, ToolName: "read_file", ToolTitle: "Read File", ToolKind: "read", Status: "in_progress"})
+							emit(UpdateEvent{Kind: "tool_call_update", ToolCallID: id, Status: "completed", RawOutput: json.RawMessage(`"ok"`)})
+						}
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "nat-fallback-in", ToolName: "list_dir", ToolTitle: "List Dir", Status: "in_progress", RawInput: json.RawMessage(`{"path":"/tmp/x/dir"}`)})
+						emit(UpdateEvent{Kind: "tool_call_update", ToolCallID: "nat-fallback-in", Status: "failed"})
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "nat-fallback-title", ToolName: "stat_file", ToolTitle: "stat_file missing target", Status: "failed"})
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "nat-green-only", ToolName: "grep_search", Status: "completed"})
+						// MCP tool traces MUST be skipped (0 duplicate rows).
+						mgr.RecordMCPToolCall(sidNormal, "ace_shell", `{"cmd":"false"}`, "[exit 1] boom", true, fc.Now().UnixMilli(), 10)
+						mgr.RecordMCPToolCall(sidNormal, "ace_shell", `{"cmd":"true"}`, "ok", false, fc.Now().UnixMilli(), 5)
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "acp-ace-1", ToolName: "ace_edit", Status: "failed", RawOutput: json.RawMessage(`"edit conflict"`)})
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "acp-ace-2", ToolName: "ace_edit", Status: "completed", RawOutput: json.RawMessage(`"edited"`)})
+						return SessionPromptResult{StopReason: "end_turn", Text: "done normal", ToolCalls: 12}, nil
+
+					case sidErrored:
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "err-tc-1", ToolName: "search_web", ToolTitle: "Search Web", Status: "in_progress"})
+						emit(UpdateEvent{Kind: "tool_call_update", ToolCallID: "err-tc-1", Status: "failed", RawOutput: json.RawMessage(`"upstream 502 bad gateway"`)})
+						return SessionPromptResult{}, &RPCError{Code: -32000, Message: "non-retryable turn failure"}
+
+					case sidCanceled:
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "can-tc-1", ToolName: "read_file", Status: "failed", RawOutput: json.RawMessage(`"canceled failure"`)})
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "can-tc-2", ToolName: "read_file", Status: "completed", RawOutput: json.RawMessage(`"canceled recovery"`)})
+						close(cancelEnteredCh)
+						<-pctx.Done()
+						return SessionPromptResult{}, pctx.Err()
+
+					case sidUnseeded:
+						emit(UpdateEvent{Kind: "tool_call", ToolCallID: "unseeded-tc-1", ToolName: "read_file", Status: "failed", RawOutput: json.RawMessage(`"missing db row"`)})
+						return SessionPromptResult{StopReason: "end_turn", Text: "ok unseeded", ToolCalls: 1}, nil
+					}
+					return SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	for _, sid := range []string{sidNormal, sidErrored, sidCanceled, sidUnseeded} {
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng",
+			EngineSpec:   config.EngineSpec{Kind: "stub_tool_outcomes"},
+			ModelID:      "m1",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+	}
+
+	res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sidNormal, TurnSeq: 1, UserPrompt: "run native tools"})
+	if err != nil {
+		t.Fatalf("RunTurn %s: %v", sidNormal, err)
+	}
+	if res.Trace == nil || len(res.Trace.ToolCalls) == 0 {
+		t.Fatalf("expected populated trace for %s, got %+v", sidNormal, res.Trace)
+	}
+
+	type failPayload struct {
+		Source       string `json:"source"`
+		Tool         string `json:"tool"`
+		Category     string `json:"category"`
+		ErrorPreview string `json:"error_preview"`
+		Fingerprint  string `json:"fingerprint"`
+		TurnSeq      int    `json:"turn_seq"`
+		WorktreePath string `json:"worktree_path"`
+	}
+	type recPayload struct {
+		Source  string `json:"source"`
+		Tool    string `json:"tool"`
+		TurnSeq int    `json:"turn_seq"`
+	}
+
+	fails := querySessionEventsByKind(t, store, sidNormal, "tool_failure")
+	if len(fails) != 7 {
+		t.Fatalf("tool_failure count = %d, want 7 (5 capped read_file + 2 fallbacks); rows=%+v", len(fails), fails)
+	}
+	readFileCount := 0
+	var gotListDirPreview, gotStatFilePreview string
+	for i, ev := range fails {
+		if ev.Layer != 2 || ev.Kind != "tool_failure" || ev.TurnSeq != 1 {
+			t.Fatalf("fail[%d] meta = (layer=%d kind=%q turn=%d), want (2, tool_failure, 1)", i, ev.Layer, ev.Kind, ev.TurnSeq)
+		}
+		var p failPayload
+		if uerr := json.Unmarshal([]byte(ev.PayloadJSON), &p); uerr != nil {
+			t.Fatalf("fail[%d] unmarshal payload %q: %v", i, ev.PayloadJSON, uerr)
+		}
+		if p.Source != "acp_native" || p.Category != "tool_error" || p.TurnSeq != 1 || p.WorktreePath != worktree {
+			t.Fatalf("fail[%d] payload = %+v, want source=acp_native category=tool_error turn=1 worktree=%q", i, p, worktree)
+		}
+		if p.Tool == "ace_shell" || p.Tool == "ace_edit" || p.Tool == "grep_search" {
+			t.Fatalf("unexpected tool_failure for %q: %+v", p.Tool, p)
+		}
+		if strings.Contains(p.ErrorPreview, "\n") || strings.Contains(p.ErrorPreview, "\x1b") || len(p.ErrorPreview) > 512 {
+			t.Fatalf("fail[%d] unsanitized error_preview = %q", i, p.ErrorPreview)
+		}
+		wantFP := NormalizeErrorFingerprint(p.ErrorPreview, worktree)
+		if p.Fingerprint != wantFP || len(p.Fingerprint) != 16 {
+			t.Fatalf("fail[%d] fingerprint = %q, want %q", i, p.Fingerprint, wantFP)
+		}
+		if ev.ErrorOrCmdExcerpt != p.ErrorPreview {
+			t.Fatalf("fail[%d] excerpt %q != payload error_preview %q", i, ev.ErrorOrCmdExcerpt, p.ErrorPreview)
+		}
+		switch p.Tool {
+		case "read_file":
+			readFileCount++
+			if !strings.Contains(p.ErrorPreview, "./secret.go") ||
+				!strings.Contains(p.ErrorPreview, "<tmp>") ||
+				!strings.Contains(p.ErrorPreview, "<REDACTED>") ||
+				strings.Contains(p.ErrorPreview, worktree) ||
+				strings.Contains(p.ErrorPreview, "tok_secret123") ||
+				strings.Contains(p.ErrorPreview, "sk-abc12345") ||
+				strings.Contains(p.ErrorPreview, "ghp_token9999") {
+				t.Fatalf("read_file error_preview not properly sanitized: %q", p.ErrorPreview)
+			}
+		case "list_dir":
+			gotListDirPreview = p.ErrorPreview
+		case "stat_file":
+			gotStatFilePreview = p.ErrorPreview
+		default:
+			t.Fatalf("unexpected tool in fails[%d]: %q", i, p.Tool)
+		}
+	}
+	if readFileCount != 5 {
+		t.Fatalf("read_file tool_failure count = %d, want 5 (per-(tool,fp) cap)", readFileCount)
+	}
+	if gotListDirPreview != `{"path":"<tmp>"}` {
+		t.Fatalf("list_dir fallback preview = %q, want %q", gotListDirPreview, `{"path":"<tmp>"}`)
+	}
+	if gotStatFilePreview != "stat_file missing target" {
+		t.Fatalf("stat_file fallback preview = %q, want %q", gotStatFilePreview, "stat_file missing target")
+	}
+
+	recs := querySessionEventsByKind(t, store, sidNormal, "tool_recovery")
+	if len(recs) != 1 {
+		t.Fatalf("tool_recovery count = %d, want 1; rows=%+v", len(recs), recs)
+	}
+	if recs[0].Layer != 2 || recs[0].Kind != "tool_recovery" || recs[0].TurnSeq != 1 {
+		t.Fatalf("recovery meta = %+v, want layer=2 kind=tool_recovery turn=1", recs[0])
+	}
+	var rp recPayload
+	if err := json.Unmarshal([]byte(recs[0].PayloadJSON), &rp); err != nil {
+		t.Fatalf("unmarshal recovery payload: %v", err)
+	}
+	if rp.Source != "acp_native" || rp.Tool != "read_file" || rp.TurnSeq != 1 {
+		t.Fatalf("recovery payload = %+v, want source=acp_native tool=read_file turn_seq=1", rp)
+	}
+
+	// Non-canceled turn error still persists native tool_failure before activeTurn teardown.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sidErrored, TurnSeq: 2, UserPrompt: "trigger error"}); err == nil {
+		t.Fatalf("expected non-canceled turn error for %s, got nil", sidErrored)
+	}
+	errFails := querySessionEventsByKind(t, store, sidErrored, "tool_failure")
+	if len(errFails) != 1 {
+		t.Fatalf("errored turn tool_failure count = %d, want 1; rows=%+v", len(errFails), errFails)
+	}
+	var ep failPayload
+	if err := json.Unmarshal([]byte(errFails[0].PayloadJSON), &ep); err != nil {
+		t.Fatalf("unmarshal errored fail payload: %v", err)
+	}
+	if ep.Source != "acp_native" || ep.Tool != "search_web" || ep.TurnSeq != 2 || ep.ErrorPreview != "upstream 502 bad gateway" {
+		t.Fatalf("errored turn payload = %+v", ep)
+	}
+
+	// Canceled turn persists 0 tool_failure and 0 tool_recovery rows.
+	cancelCtx, cancelTurn := context.WithCancel(ctx)
+	turnErrCh := make(chan error, 1)
+	go func() {
+		_, terr := mgr.RunTurn(cancelCtx, TurnRequest{SessionID: sidCanceled, TurnSeq: 1, UserPrompt: "cancel mid-turn"})
+		turnErrCh <- terr
+	}()
+	<-cancelEnteredCh
+	cancelTurn()
+	if terr := <-turnErrCh; !errors.Is(terr, context.Canceled) {
+		t.Fatalf("canceled RunTurn err = %v, want context.Canceled", terr)
+	}
+	if got := querySessionEventsByKind(t, store, sidCanceled, "tool_failure"); len(got) != 0 {
+		t.Fatalf("canceled turn persisted %d tool_failure rows, want 0 (%+v)", len(got), got)
+	}
+	if got := querySessionEventsByKind(t, store, sidCanceled, "tool_recovery"); len(got) != 0 {
+		t.Fatalf("canceled turn persisted %d tool_recovery rows, want 0 (%+v)", len(got), got)
+	}
+
+	// Unseeded session (db.ErrSessionNotFound) is ignored cleanly without failing RunTurn.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sidUnseeded, TurnSeq: 1, UserPrompt: "unseeded"}); err != nil {
+		t.Fatalf("RunTurn unseeded session err = %v, want nil", err)
+	}
+	if got := querySessionEventsByKind(t, store, sidUnseeded, "tool_failure"); len(got) != 0 {
+		t.Fatalf("unseeded session tool_failure count = %d, want 0", len(got))
+	}
+}
+
+func TestPreToolUseDenialPersistenceAndPerTurnCap(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 27, 9, 30, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+
+	const (
+		sidParent   = "s-pretool-parent"
+		sidChild    = "s-pretool-child"
+		sidUnseeded = "s-pretool-unseeded"
+	)
+	now := fc.Now().Unix()
+	seedSessionRow(t, store, sidParent, worktree, now)
+	seedSessionRow(t, store, sidChild, worktree, now)
+
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker)
+	tokParent, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken parent: %v", err)
+	}
+	tokUnseeded, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken unseeded: %v", err)
+	}
+
+	turn2ReadyCh := make(chan struct{})
+	turn2ReleaseCh := make(chan struct{})
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithToolLister(mcpSrv.ListTools),
+		WithDriverFactory("stub_pretool_turn", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return &toolOutcomeStubDriver{
+				onUpdate: cfg.Callbacks.OnUpdate,
+				promptFn: func(pctx context.Context, _ string, _ func(UpdateEvent)) (SessionPromptResult, error) {
+					close(turn2ReadyCh)
+					select {
+					case <-turn2ReleaseCh:
+					case <-pctx.Done():
+						return SessionPromptResult{}, pctx.Err()
+					}
+					return SessionPromptResult{StopReason: "end_turn", Text: "turn 2 ok"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	prof := defaultProfile()
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID: sidParent, EngineID: "eng", EngineSpec: config.EngineSpec{Kind: "stub_pretool_turn"},
+		ModelID: "m1", RoleID: config.RoleImplementer, Profile: prof, WorktreePath: worktree,
+		ACPSessionRef: "acp-parent-conv", IPCToken: tokParent, Mode: "act",
+		PolicyContext: policy.SessionContext{SessionID: sidParent, WorktreePath: worktree, Mode: "act"},
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP parent: %v", err)
+	}
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sidChild, EngineID: "eng", EngineSpec: config.EngineSpec{Kind: "stub_pretool_turn"},
+		ModelID: "m1", RoleID: config.RoleImplementer, Profile: prof, WorktreePath: worktree,
+		ACPSessionRef: "acp-child-conv", Mode: "act",
+		PolicyContext: policy.SessionContext{SessionID: sidChild, WorktreePath: worktree, Mode: "act"},
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession child: %v", err)
+	}
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID: sidUnseeded, EngineID: "eng", EngineSpec: config.EngineSpec{Kind: "stub_pretool_turn"},
+		ModelID: "m1", RoleID: config.RoleImplementer, Profile: prof, WorktreePath: worktree,
+		IPCToken: tokUnseeded, Mode: "act",
+		PolicyContext: policy.SessionContext{SessionID: sidUnseeded, WorktreePath: worktree, Mode: "act"},
+		RuntimeDir:    runtimeDir,
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP unseeded: %v", err)
+	}
+
+	sockPath := filepath.Join(runtimeDir, "pretool-rec.sock")
+	ln, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	defer func() {
+		if cerr := ln.Close(); cerr != nil && !errors.Is(cerr, net.ErrClosed) {
+			t.Errorf("close ln: %v", cerr)
+		}
+	}()
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+	srv := &http.Server{Handler: mux}
+	go func() {
+		if serr := srv.Serve(ln); serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			t.Errorf("serve: %v", serr)
+		}
+	}()
+	defer func() {
+		if serr := srv.Close(); serr != nil {
+			t.Errorf("srv.Close: %v", serr)
+		}
+	}()
+
+	runHook := func(sid, tok, input string) PreToolUseDecision {
+		t.Helper()
+		var out bytes.Buffer
+		if err := RunPreToolUseHook(ctx, strings.NewReader(input), &out, sockPath, tok, sid, false); err != nil {
+			t.Fatalf("RunPreToolUseHook(%s, %q) err = %v", sid, input, err)
+		}
+		var d PreToolUseDecision
+		if err := json.Unmarshal(bytes.TrimSpace(out.Bytes()), &d); err != nil {
+			t.Fatalf("decode hook output %q: %v", out.String(), err)
+		}
+		return d
+	}
+
+	// 1. 5 denied bash calls -> all 5 return deny, SQLite persists capped <= 3 rows (TurnSeq fallback 1).
+	for i := 0; i < 5; i++ {
+		d := runHook(sidParent, tokParent, `{"tool_name":"bash","input":{"cmd":"ls"}}`)
+		if d.Decision != "deny" || d.Reason == "" {
+			t.Fatalf("bash denial #%d = %+v, want deny with reason", i+1, d)
+		}
+	}
+	// 2. Different denied tool (write_file) in same turn gets its own per-tool cap; allowed ace_read persists 0.
+	if d := runHook(sidParent, tokParent, `{"tool_name":"write_file","input":{"path":"a.go"}}`); d.Decision != "deny" {
+		t.Fatalf("write_file decision = %+v, want deny", d)
+	}
+	if d := runHook(sidParent, tokParent, `{"tool_name":"ace_read","input":{"path":"README.md"}}`); d.Decision != "allow" {
+		t.Fatalf("ace_read decision = %+v, want allow", d)
+	}
+
+	type preToolPayload struct {
+		Source       string `json:"source"`
+		Tool         string `json:"tool"`
+		Category     string `json:"category"`
+		ErrorPreview string `json:"error_preview"`
+		TurnSeq      int    `json:"turn_seq"`
+		WorktreePath string `json:"worktree_path"`
+	}
+
+	parentEvs := querySessionEventsByKind(t, store, sidParent, "tool_failure")
+	if len(parentEvs) != 4 {
+		t.Fatalf("parent tool_failure count = %d, want 4 (3 capped bash + 1 write_file); rows=%+v", len(parentEvs), parentEvs)
+	}
+	for i, ev := range parentEvs {
+		wantTool := "bash"
+		if i == 3 {
+			wantTool = "write_file"
+		}
+		if ev.Layer != 2 || ev.Kind != "tool_failure" || ev.TurnSeq != 1 || ev.SummaryText != "pre_tool_use denied "+wantTool {
+			t.Fatalf("parentEvs[%d] = %+v, want layer=2 kind=tool_failure turn=1 summary=%q", i, ev, "pre_tool_use denied "+wantTool)
+		}
+		var p preToolPayload
+		if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+			t.Fatalf("parentEvs[%d] unmarshal payload: %v", i, err)
+		}
+		if p.Source != "pre_tool_use" || p.Tool != wantTool || p.Category != "policy_denied" ||
+			p.TurnSeq != 1 || p.WorktreePath != worktree || p.ErrorPreview == "" || p.ErrorPreview != ev.ErrorOrCmdExcerpt {
+			t.Fatalf("parentEvs[%d] payload mismatch: %+v (excerpt=%q)", i, p, ev.ErrorOrCmdExcerpt)
+		}
+	}
+
+	// 3. Shared-driver conversationId resolves to sidChild and persists under sidChild.
+	if d := runHook(sidParent, tokParent, `{"conversationId":"acp-child-conv","tool_name":"bash"}`); d.Decision != "deny" {
+		t.Fatalf("child conversationId decision = %+v, want deny", d)
+	}
+	childEvs := querySessionEventsByKind(t, store, sidChild, "tool_failure")
+	if len(childEvs) != 1 || childEvs[0].SessionID != sidChild || childEvs[0].SummaryText != "pre_tool_use denied bash" {
+		t.Fatalf("child events = %+v, want 1 bash denial for %s", childEvs, sidChild)
+	}
+
+	// 4. Starting a new turn (TurnSeq=2) resets per-turn cap and records TurnSeq=2.
+	turn2ErrCh := make(chan error, 1)
+	go func() {
+		_, terr := mgr.RunTurn(ctx, TurnRequest{SessionID: sidParent, TurnSeq: 2, UserPrompt: "turn 2"})
+		turn2ErrCh <- terr
+	}()
+	<-turn2ReadyCh
+	for i := 0; i < 4; i++ {
+		if d := runHook(sidParent, tokParent, `{"tool_name":"bash"}`); d.Decision != "deny" {
+			t.Fatalf("turn 2 bash denial #%d = %+v, want deny", i+1, d)
+		}
+	}
+	close(turn2ReleaseCh)
+	if terr := <-turn2ErrCh; terr != nil {
+		t.Fatalf("turn 2 RunTurn err = %v", terr)
+	}
+
+	parentEvsAfter := querySessionEventsByKind(t, store, sidParent, "tool_failure")
+	if len(parentEvsAfter) != 7 {
+		t.Fatalf("parent total tool_failure after turn 2 = %d, want 7 (4 in turn 1 + 3 capped in turn 2)", len(parentEvsAfter))
+	}
+	turn2Count := 0
+	for _, ev := range parentEvsAfter {
+		if ev.TurnSeq == 2 {
+			turn2Count++
+			var p preToolPayload
+			if err := json.Unmarshal([]byte(ev.PayloadJSON), &p); err != nil {
+				t.Fatalf("unmarshal turn 2 payload: %v", err)
+			}
+			if p.TurnSeq != 2 || p.Source != "pre_tool_use" || p.Tool != "bash" || p.Category != "policy_denied" {
+				t.Fatalf("turn 2 payload mismatch: %+v", p)
+			}
+		}
+	}
+	if turn2Count != 3 {
+		t.Fatalf("turn 2 bash tool_failure count = %d, want 3", turn2Count)
+	}
+
+	// 5. Unseeded session (db.ErrSessionNotFound) still returns HTTP 200 deny cleanly with 0 rows.
+	if d := runHook(sidUnseeded, tokUnseeded, `{"tool_name":"bash"}`); d.Decision != "deny" {
+		t.Fatalf("unseeded session PreToolUse decision = %+v, want deny", d)
+	}
+	if got := querySessionEventsByKind(t, store, sidUnseeded, "tool_failure"); len(got) != 0 {
+		t.Fatalf("unseeded session tool_failure count = %d, want 0", len(got))
+	}
+}

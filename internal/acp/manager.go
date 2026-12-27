@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"path/filepath"
 	"strings"
@@ -118,6 +119,8 @@ type managedSession struct {
 	pendingDeltas       []string
 	pendingTouchedPaths map[string]struct{}
 	history             []TurnRecord
+	preToolDenyTurn     int
+	preToolDenyCounts   map[string]int
 }
 
 type detachedSession struct {
@@ -391,7 +394,10 @@ func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManage
 	}
 	if mgr != nil {
 		mux.HandleFunc("POST "+PreToolUseIPCPath, wrapPreToolUseActivity(
-			NewPreToolUseIPCHandlerWithPolicyAndResolver(mcpSrv, mgr.PreToolUsePolicyLookup, mgr.ResolveACPSessionID),
+			wrapPreToolUseRecorder(
+				NewPreToolUseIPCHandlerWithPolicyAndResolver(mcpSrv, mgr.PreToolUsePolicyLookup, mgr.ResolveACPSessionID),
+				mgr,
+			),
 			mgr,
 		))
 		mux.HandleFunc("POST "+SteerDrainedIPCPath, wrapPreToolUseActivity(
@@ -773,6 +779,154 @@ func wrapPreToolUseActivity(next http.HandlerFunc, mgr *WorkerManager) http.Hand
 			defer mgr.NotifySessionActivity(sessionID)
 		}
 		next(w, r)
+	}
+}
+
+const maxPreToolUseDenialsPerToolPerTurn = 3
+
+func inspectPreToolUseRequest(r *http.Request) (acpSID, toolName string) {
+	if r.Body == nil {
+		return "", ""
+	}
+	origBody := r.Body
+	const maxPreToolUseIPCBody = 1 << 20
+	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, maxPreToolUseIPCBody+1))
+	r.Body = &restoredReadCloser{
+		Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
+		orig:   origBody,
+	}
+	if err != nil || len(bodyBytes) == 0 || len(bodyBytes) > maxPreToolUseIPCBody {
+		return "", ""
+	}
+	var req PreToolUseRequest
+	if jerr := json.Unmarshal(bodyBytes, &req); jerr != nil {
+		return "", ""
+	}
+	return req.effectiveACPSessionID(), req.effectiveToolName()
+}
+
+func wrapPreToolUseRecorder(next http.HandlerFunc, mgr *WorkerManager) http.HandlerFunc {
+	if mgr == nil {
+		return next
+	}
+	return func(w http.ResponseWriter, r *http.Request) {
+		acpSID, toolName := inspectPreToolUseRequest(r)
+		capW := &mcpResponseCapture{
+			ResponseWriter: w,
+			limit:          64 * 1024,
+		}
+		next(capW, r)
+		if capW.status != http.StatusOK || len(capW.buf) == 0 {
+			return
+		}
+		var dec PreToolUseDecision
+		if err := json.Unmarshal(capW.buf, &dec); err != nil || dec.Decision != "deny" {
+			return
+		}
+		headerSID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+		targetSID := resolveIPCSessionID(headerSID, acpSID, mgr.ResolveACPSessionID)
+		if targetSID == "" {
+			return
+		}
+		if targetSID != headerSID {
+			mgr.NotifySessionActivity(targetSID)
+		}
+		mgr.recordPreToolUseDenial(r.Context(), targetSID, toolName, dec.Reason)
+	}
+}
+
+func (m *WorkerManager) recordPreToolUseDenial(ctx context.Context, sessionID, toolName, rawReason string) {
+	if m == nil || m.store == nil {
+		return
+	}
+	sid := strings.TrimSpace(sessionID)
+	if sid == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if ctx.Err() != nil {
+		return
+	}
+	tool := strings.TrimSpace(toolName)
+	if tool == "" {
+		tool = "unknown"
+	}
+
+	m.mu.Lock()
+	ms, ok := m.sessions[sid]
+	m.mu.Unlock()
+	if !ok || ms == nil {
+		return
+	}
+
+	ms.steerMu.Lock()
+	steerTurnSeq := ms.turnSeq
+	ms.steerMu.Unlock()
+
+	ms.mu.Lock()
+	curTurn := 0
+	if ms.activeTurn != nil && ms.activeTurn.turnSeq > 0 {
+		curTurn = ms.activeTurn.turnSeq
+	} else if steerTurnSeq > 0 {
+		curTurn = steerTurnSeq
+	}
+	if curTurn <= 0 {
+		curTurn = 1
+	}
+	worktreePath := ms.cfg.WorktreePath
+	if ms.preToolDenyTurn != curTurn {
+		ms.preToolDenyTurn = curTurn
+		ms.preToolDenyCounts = make(map[string]int)
+	}
+	if ms.preToolDenyCounts == nil {
+		ms.preToolDenyCounts = make(map[string]int)
+	}
+	if ms.preToolDenyCounts[tool] >= maxPreToolUseDenialsPerToolPerTurn {
+		ms.mu.Unlock()
+		return
+	}
+	ms.preToolDenyCounts[tool]++
+	ms.mu.Unlock()
+
+	sanitizedReason := sanitizeACPToolPreview(rawReason, worktreePath)
+	payloadBytes, err := json.Marshal(struct {
+		Source       string `json:"source"`
+		Tool         string `json:"tool"`
+		Category     string `json:"category"`
+		ErrorPreview string `json:"error_preview"`
+		TurnSeq      int    `json:"turn_seq"`
+		WorktreePath string `json:"worktree_path"`
+	}{
+		Source:       "pre_tool_use",
+		Tool:         tool,
+		Category:     "policy_denied",
+		ErrorPreview: sanitizedReason,
+		TurnSeq:      curTurn,
+		WorktreePath: worktreePath,
+	})
+	if err != nil {
+		log.Printf("acp: marshal pre_tool_use tool_failure payload for session %s tool %s: %v", sid, tool, err)
+		return
+	}
+	payloadStr := string(payloadBytes)
+	summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("pre_tool_use denied %s", tool), db.MaxEventSummaryBytes)
+	nowUnix := time.Now().Unix()
+	if m.clock != nil {
+		nowUnix = m.clock.Now().Unix()
+	}
+	if _, err := m.store.InsertEvent(ctx, db.EventRecord{
+		SessionID:         sid,
+		TurnSeq:           curTurn,
+		Layer:             2,
+		Kind:              "tool_failure",
+		SummaryText:       summary,
+		ErrorOrCmdExcerpt: sanitizedReason,
+		PayloadJSON:       &payloadStr,
+		CreatedAt:         nowUnix,
+	}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+		log.Printf("acp: insert pre_tool_use tool_failure event for session %s tool %s: %v", sid, tool, err)
 	}
 }
 
