@@ -348,25 +348,57 @@ func AppendStructuredFact(ctx context.Context, worktreePath, entry string, meta 
 	}
 
 	var commitSHA string
-	err = gitlock.WithWorktreeLock(ctx, absWT, func() error {
+	err = gitlock.WithWorktreeLock(ctx, absWT, func() (retErr error) {
+		root, oerr := os.OpenRoot(absWT)
+		if oerr != nil {
+			return fmt.Errorf("knowledge: open project root: %w", oerr)
+		}
+		rootClosed := false
+		defer func() {
+			if !rootClosed {
+				if cerr := root.Close(); cerr != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("knowledge: close project root: %w", cerr))
+				}
+			}
+		}()
+
+		aceExists, aerr := verifyProjectAceDir(root, absWT)
+		if aerr != nil {
+			return aerr
+		}
+		factsExists := false
+		if aceExists {
+			var ferr error
+			factsExists, ferr = verifyProjectFactsFile(root, absWT)
+			if ferr != nil {
+				return ferr
+			}
+		}
+
 		commonDir, gerr := gitlock.ResolveGitCommonDir(ctx, absWT)
 		if gerr != nil {
 			return fmt.Errorf("knowledge: %w", gerr)
 		}
-		factsPath := filepath.Join(absWT, filepath.FromSlash(FactsFileRelPath))
-		if merr := os.MkdirAll(filepath.Dir(factsPath), 0o755); merr != nil {
-			return fmt.Errorf("knowledge: mkdir .ace: %w", merr)
-		}
+
 		existing := ""
-		if data, rerr := os.ReadFile(factsPath); rerr == nil {
-			existing = string(data)
-		} else if !errors.Is(rerr, os.ErrNotExist) {
-			return fmt.Errorf("knowledge: read facts.md: %w", rerr)
+		if factsExists {
+			data, rerr := root.ReadFile(FactsFileRelPath)
+			if rerr != nil {
+				if !errors.Is(rerr, os.ErrNotExist) {
+					return fmt.Errorf("knowledge: read facts.md: %w", rerr)
+				}
+			} else {
+				existing = string(data)
+			}
 		}
 
 		updated := appendFactToContent(existing, formatted)
-		if werr := procutil.WriteFileAtomic(factsPath, ".ace-facts-*.tmp", []byte(updated), 0o644); werr != nil {
-			return fmt.Errorf("knowledge: %w", werr)
+		if werr := writeProjectFactsAtomically(root, absWT, updated); werr != nil {
+			return werr
+		}
+		rootClosed = true
+		if cerr := root.Close(); cerr != nil {
+			return fmt.Errorf("knowledge: close project root: %w", cerr)
 		}
 
 		return gitlock.WithRepoRefLock(ctx, commonDir, func() error {
@@ -914,21 +946,17 @@ func DeleteGlobalFact(ctx context.Context, knowledgeDir, id string) error {
 	})
 }
 
-// ListProjectFacts reads <rootPath>/.ace/facts.md (if present) and parses every bullet line
+// ListProjectFacts reads <rootPath>/.ace/facts.md (if present) strictly within os.Root
+// (rejecting symlinks on .ace or .ace/facts.md) and parses every bullet line
 // via ParseStructuredFactLine.
 func ListProjectFacts(rootPath string) ([]ParsedFactView, error) {
 	if strings.TrimSpace(rootPath) == "" {
 		return []ParsedFactView{}, nil
 	}
-	factsPath := filepath.Join(rootPath, filepath.FromSlash(FactsFileRelPath))
-	data, err := os.ReadFile(factsPath)
+	raw, err := readProjectFactsFile(rootPath)
 	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return []ParsedFactView{}, nil
-		}
-		return nil, fmt.Errorf("knowledge: read project facts.md: %w", err)
+		return nil, err
 	}
-	raw := string(data)
 	if raw == "" {
 		return []ParsedFactView{}, nil
 	}
@@ -949,6 +977,140 @@ func ListProjectFacts(rootPath string) ([]ParsedFactView, error) {
 		})
 	}
 	return out, nil
+}
+
+func readProjectFactsFile(projectRoot string) (content string, retErr error) {
+	absRoot, err := filepath.Abs(projectRoot)
+	if err != nil {
+		return "", fmt.Errorf("knowledge: abs project root: %w", err)
+	}
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("knowledge: open project root: %w", err)
+	}
+	defer func() {
+		if cerr := root.Close(); cerr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("knowledge: close project root: %w", cerr))
+		}
+	}()
+
+	aceExists, err := verifyProjectAceDir(root, absRoot)
+	if err != nil {
+		return "", err
+	}
+	if !aceExists {
+		return "", nil
+	}
+	factsExists, err := verifyProjectFactsFile(root, absRoot)
+	if err != nil {
+		return "", err
+	}
+	if !factsExists {
+		return "", nil
+	}
+	data, err := root.ReadFile(FactsFileRelPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", nil
+		}
+		return "", fmt.Errorf("knowledge: read project facts.md: %w", err)
+	}
+	return string(data), nil
+}
+
+func verifyProjectAceDir(root *os.Root, absRoot string) (bool, error) {
+	fi, err := root.Lstat(".ace")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("knowledge: lstat %s: %w", filepath.Join(absRoot, ".ace"), err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, filepath.Join(absRoot, ".ace"))
+	}
+	if !fi.IsDir() {
+		return false, fmt.Errorf("knowledge: %s is not a directory", filepath.Join(absRoot, ".ace"))
+	}
+	return true, nil
+}
+
+func verifyProjectFactsFile(root *os.Root, absRoot string) (bool, error) {
+	fi, err := root.Lstat(FactsFileRelPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("knowledge: lstat %s: %w", filepath.Join(absRoot, filepath.FromSlash(FactsFileRelPath)), err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, filepath.Join(absRoot, filepath.FromSlash(FactsFileRelPath)))
+	}
+	if !fi.Mode().IsRegular() {
+		return false, fmt.Errorf("knowledge: %s is not a regular file", filepath.Join(absRoot, filepath.FromSlash(FactsFileRelPath)))
+	}
+	return true, nil
+}
+
+func writeProjectFactsAtomically(root *os.Root, absRoot, content string) (retErr error) {
+	if err := root.Mkdir(".ace", 0o755); err != nil {
+		if !errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("knowledge: mkdir .ace: %w", err)
+		}
+		exists, verr := verifyProjectAceDir(root, absRoot)
+		if verr != nil {
+			return verr
+		}
+		if !exists {
+			return fmt.Errorf("knowledge: %s vanished after ErrExist", filepath.Join(absRoot, ".ace"))
+		}
+	}
+	if _, verr := verifyProjectFactsFile(root, absRoot); verr != nil {
+		return verr
+	}
+
+	tmpRel := ".ace/.facts.md.tmp." + ulid.Make().String()
+	f, err := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	if err != nil {
+		return fmt.Errorf("knowledge: create temp facts.md: %w", err)
+	}
+	closed := false
+	renamed := false
+	defer func() {
+		if !closed {
+			if cerr := f.Close(); cerr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("knowledge: close temp facts.md: %w", cerr))
+			}
+		}
+		if !renamed {
+			if rerr := root.Remove(tmpRel); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				retErr = errors.Join(retErr, fmt.Errorf("knowledge: remove temp facts.md: %w", rerr))
+			}
+		}
+	}()
+
+	if _, werr := f.Write([]byte(content)); werr != nil {
+		return fmt.Errorf("knowledge: write temp facts.md: %w", werr)
+	}
+	if serr := f.Sync(); serr != nil {
+		return fmt.Errorf("knowledge: sync temp facts.md: %w", serr)
+	}
+	closed = true
+	if cerr := f.Close(); cerr != nil {
+		return fmt.Errorf("knowledge: close temp facts.md: %w", cerr)
+	}
+
+	if _, verr := verifyProjectFactsFile(root, absRoot); verr != nil {
+		return verr
+	}
+	if rerr := root.Rename(tmpRel, FactsFileRelPath); rerr != nil {
+		return fmt.Errorf("knowledge: rename temp facts.md: %w", rerr)
+	}
+	renamed = true
+	return nil
 }
 
 func isContainedPath(root, target string) bool {
