@@ -556,26 +556,48 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		return res
 	}
 
-	regSession := func(sid string, prof config.ModelBehaviorProfile, policyEditMode string) {
+	regSession := func(sid string, prof config.ModelBehaviorProfile, mutate func(*mcp.SessionState)) {
 		t.Helper()
-		if err := srv.RegisterSession(sid, "tok-"+sid, &mcp.SessionState{
+		st := &mcp.SessionState{
 			Policy: policy.SessionContext{
 				SessionID:        sid,
 				WorktreePath:     "/tmp/wt",
 				Mode:             "act",
-				EditStrategyMode: policyEditMode,
+				EditStrategyMode: prof.EditStrategy.Mode,
 			},
-			Profile: prof,
-			TurnSeq: 1,
-		}); err != nil {
+			Profile:     prof,
+			TurnSeq:     1,
+			Interactive: true,
+		}
+		if mutate != nil {
+			mutate(st)
+		}
+		if err := srv.RegisterSession(sid, "tok-"+sid, st); err != nil {
 			t.Fatalf("RegisterSession %s: %v", sid, err)
 		}
 	}
 
-	regSession("s-ro", roStdProf, edit.ModeReadOnly)
-	regSession("s-ro-runtime", stdProf, edit.ModeReadOnly)
-	regSession("s-min", minProf, edit.ModeFuzzy4Stage)
-	regSession("s-act", stdProf, edit.ModeFuzzy4Stage)
+	regSession("s-ro", roStdProf, nil)
+	regSession("s-ro-runtime", stdProf, func(st *mcp.SessionState) {
+		st.Policy.EditStrategyMode = edit.ModeReadOnly
+	})
+	regSession("s-ask", stdProf, func(st *mcp.SessionState) {
+		st.Policy.Mode = "ask_plan"
+	})
+	regSession("s-locked", stdProf, func(st *mcp.SessionState) {
+		st.Policy.ConsecutiveGateFailures = 3
+	})
+	regSession("s-replan", stdProf, func(st *mcp.SessionState) {
+		st.Policy.ReplanRequired = true
+	})
+	regSession("s-worker", stdProf, func(st *mcp.SessionState) {
+		st.IsFlowWorker = true
+	})
+	regSession("s-noninteractive", stdProf, func(st *mcp.SessionState) {
+		st.Interactive = false
+	})
+	regSession("s-min", minProf, nil)
+	regSession("s-act", stdProf, nil)
 
 	mutatingSamples := []struct {
 		name string
@@ -588,12 +610,26 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		{"ace_session_projects_set", map[string]any{"linked_project_ids": []string{"proj-beta"}}},
 	}
 
-	for _, tc := range mutatingSamples {
-		if r := call("s-ro", tc.name, tc.args); !r.IsError {
-			t.Fatalf("read_only profile should reject %s, got %+v", tc.name, r)
-		}
-		if r := call("s-ro-runtime", tc.name, tc.args); !r.IsError || !strings.Contains(r.Content[0].Text, "read-only mode") {
-			t.Fatalf("runtime read_only guard should reject %s, got %+v", tc.name, r)
+	deniedSessions := []struct {
+		sid      string
+		label    string
+		wantText string
+	}{
+		{"s-ro", "EditStrategy.Mode=read_only", "disabled"},
+		{"s-ro-runtime", "Policy.EditStrategyMode=read_only", policy.ErrReadOnlyMode.Error()},
+		{"s-ask", "Policy.Mode=ask_plan", policy.ErrReadOnlyMode.Error()},
+		{"s-locked", "Policy.ConsecutiveGateFailures=3", policy.ErrEditHardLocked.Error()},
+		{"s-replan", "Policy.ReplanRequired=true", policy.ErrReplanRequired.Error()},
+		{"s-worker", "IsFlowWorker=true", "workspace admin mutations are denied for flow worker sessions"},
+		{"s-noninteractive", "Interactive=false", "workspace admin mutations require an interactive session"},
+	}
+
+	for _, ds := range deniedSessions {
+		for _, tc := range mutatingSamples {
+			r := call(ds.sid, tc.name, tc.args)
+			if !r.IsError || len(r.Content) == 0 || !strings.Contains(r.Content[0].Text, ds.wantText) {
+				t.Fatalf("%s should reject %s with %q, got %+v", ds.label, tc.name, ds.wantText, r)
+			}
 		}
 	}
 	if r := call("s-min", "ace_settings_get", map[string]any{}); !r.IsError {
@@ -842,9 +878,17 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		t.Fatalf("unexpected structured ProjectRepoConfig: %+v", gotCfg)
 	}
 
-	// ace_session_projects_set: empty args rejected; CallerSessionID preserved; default & explicit target; HasPrimary / HasLinked.
+	// ace_session_projects_set: empty args and foreign session_id rejected with 0 calls;
+	// CallerSessionID preserved; default & self session_id; HasPrimary / HasLinked.
 	if r := call("s-act", "ace_session_projects_set", map[string]any{}); !r.IsError || stub.setSessionProjectsCalls.Load() != 0 {
 		t.Fatalf("empty ace_session_projects_set should be rejected with 0 calls: calls=%d res=%+v", stub.setSessionProjectsCalls.Load(), r)
+	}
+	if r := call("s-act", "ace_session_projects_set", map[string]any{
+		"session_id":         "other-session",
+		"primary_project_id": "proj-alpha",
+		"linked_project_ids": []string{"proj-beta"},
+	}); !r.IsError || len(r.Content) == 0 || r.Content[0].Text != "ace_session_projects_set: cannot modify another session's projects" || stub.setSessionProjectsCalls.Load() != 0 {
+		t.Fatalf("foreign session_id must be rejected with 0 calls: calls=%d res=%+v", stub.setSessionProjectsCalls.Load(), r)
 	}
 	if r := call("s-act", "ace_session_projects_set", map[string]any{
 		"linked_project_ids": []string{"proj-alpha", "proj-beta"},
@@ -859,17 +903,17 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 	}
 
 	if r := call("s-act", "ace_session_projects_set", map[string]any{
-		"session_id":         "s-target",
+		"session_id":         "s-act",
 		"primary_project_id": "proj-alpha",
 		"linked_project_ids": []string{},
 	}); r.IsError {
-		t.Fatalf("ace_session_projects_set explicit target failed: %+v", r)
+		t.Fatalf("ace_session_projects_set explicit self session_id failed: %+v", r)
 	}
 	gotSP = stub.lastSessionProject
-	if gotSP.CallerSessionID != "s-act" || gotSP.TargetSessionID != "s-target" ||
+	if gotSP.CallerSessionID != "s-act" || gotSP.TargetSessionID != "s-act" ||
 		!gotSP.HasPrimary || gotSP.PrimaryProjectID == nil || *gotSP.PrimaryProjectID != "proj-alpha" ||
 		!gotSP.HasLinked || len(gotSP.LinkedProjectIDs) != 0 {
-		t.Fatalf("unexpected explicit-target SessionProjectsSetRequest: %+v", gotSP)
+		t.Fatalf("unexpected explicit-self SessionProjectsSetRequest: %+v", gotSP)
 	}
 
 	if r := call("s-act", "ace_session_projects_set", map[string]any{
