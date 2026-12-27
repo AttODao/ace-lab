@@ -9424,6 +9424,9 @@ func TestHTTPWave2aKnowledgeAPI(t *testing.T) {
 		if _, statErr := os.Stat(escapeTarget); !os.IsNotExist(statErr) {
 			t.Fatalf("traversal created unexpected file %s (statErr=%v)", escapeTarget, statErr)
 		}
+	}
+}
+
 func TestProjectSecurityLifecycleAndRestartPreservation(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
