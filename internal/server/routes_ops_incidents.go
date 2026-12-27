@@ -450,6 +450,7 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 							Effort:       s.resolveDefaultEffort(revBinding.Engine, revBinding.Model, &revBinding),
 							RoleID:       config.RoleReviewer,
 							Profile:      revProf,
+							StaticPrefix: strings.TrimSpace(revProf.PromptOverlay.StaticPrefixAddendum),
 							WorktreePath: worktreePath,
 							ACECommand:   aceBin,
 							HookBinary:   aceBin,
@@ -1671,7 +1672,29 @@ func (s *Server) handleDeleteProfileOverride(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+
+	curSettings, _ := s.CurrentSettings()
+
 	s.profilesMu.Lock()
+	if base.EditStrategy.Mode == "read_only" {
+		curEffProfiles := make(map[string]config.ModelBehaviorProfile, len(s.bundle.Profiles))
+		for k, bp := range s.bundle.Profiles {
+			if ov, ok := s.profileOverrides[k]; ok {
+				curEffProfiles[k] = cloneModelBehaviorProfile(ov)
+			} else {
+				curEffProfiles[k] = cloneModelBehaviorProfile(bp)
+			}
+		}
+		curEffBundle := s.effectiveBundleWith(curEffProfiles)
+		if binding, bound := s.profileWritableBindingReason(&curEffBundle, id, curSettings); bound {
+			s.profilesMu.Unlock()
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile",
+				fmt.Sprintf("behavior_profile %q cannot revert to read_only while bound to %s", id, binding))
+			return
+		}
+	}
 	nextOverrides := make(map[string]config.ModelBehaviorProfile, len(s.profileOverrides))
 	for k, v := range s.profileOverrides {
 		if k == id {
@@ -1694,7 +1717,6 @@ func (s *Server) handleDeleteProfileOverride(w http.ResponseWriter, r *http.Requ
 	s.profileOverrides = nextOverrides
 	s.profilesMu.Unlock()
 
-	curSettings, _ := s.CurrentSettings()
 	effBundle := s.effectiveBundle()
 	view := s.buildProfileView(&effBundle, id, base, base, false, curSettings, s.availableModelViews(&effBundle))
 	s.writeJSON(w, http.StatusOK, view)
@@ -1854,14 +1876,18 @@ func (s *Server) handlePatchTask(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not_found", fmt.Sprintf("scheduled job %q not found", id))
 		return
 	}
-	if req.Schedule != nil && *req.Schedule != "" {
+	if req.Schedule != nil {
+		trimmedSchedule := strings.TrimSpace(*req.Schedule)
 		if job.Kind == "webhook" {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_schedule", "webhook tasks cannot have a cron schedule")
-			return
-		}
-		if err := config.ValidateCronSchedule(*req.Schedule); err != nil {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_schedule", err.Error())
-			return
+			if trimmedSchedule != "" {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_schedule", "webhook tasks cannot have a cron schedule")
+				return
+			}
+		} else if trimmedSchedule != "" || job.Kind == "cron" || strings.TrimSpace(job.Schedule) != "" {
+			if err := config.ValidateCronSchedule(*req.Schedule); err != nil {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_schedule", err.Error())
+				return
+			}
 		}
 	}
 
@@ -1872,7 +1898,7 @@ func (s *Server) handlePatchTask(w http.ResponseWriter, r *http.Request) {
 		nextOv.Enabled = &v
 	}
 	if req.Schedule != nil {
-		v := *req.Schedule
+		v := strings.TrimSpace(*req.Schedule)
 		nextOv.Schedule = &v
 	}
 	if req.Description != nil {
@@ -2108,7 +2134,7 @@ func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
 		OutputExcerpt: excerpt,
 	}
 
-	persistCtx, persistCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 5*time.Second)
+	persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer persistCancel()
 
 	s.taskMu.Lock()
@@ -2595,7 +2621,16 @@ func (s *Server) handlePatchProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	_, parsedMeta := knowledge.ParseStructuredFactLine(p.ProposedContent)
+	rawContent := strings.TrimSpace(p.ProposedContent)
+	_, parsedMeta := knowledge.ParseStructuredFactLine("- " + strings.TrimPrefix(rawContent, "- "))
+	if parsedMeta.EvidenceRef == "" && parsedMeta.Kind == "" {
+		stripped := strings.TrimLeft(strings.TrimPrefix(rawContent, "- "), " \t")
+		if oldCue := strings.TrimSpace(p.Cue); oldCue != "" {
+			if rest, ok := strings.CutPrefix(stripped, "[cue: "+oldCue+"]"); ok && (rest == "" || rest[0] == ' ' || rest[0] == '\t') {
+				_, parsedMeta = knowledge.ParseStructuredFactLine("- " + strings.TrimLeft(rest, " \t"))
+			}
+		}
+	}
 	factKind := parsedMeta.Kind
 	if factKind == "" {
 		switch p.SourceKind {

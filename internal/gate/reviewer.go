@@ -416,7 +416,7 @@ func (a *ACPVLMInspector) Inspect(ctx context.Context, req visual.VLMRequest) (r
 	text := stripOptionalJSONFence(turnRes.AssistantText)
 	var parsed visual.VLMResponse
 	if jerr := json.Unmarshal([]byte(text), &parsed); jerr != nil {
-		return visual.VLMResponse{Verdict: visual.VerdictFail, Findings: []string{turnRes.AssistantText}}, nil
+		return visual.VLMResponse{Verdict: visual.VerdictFail, Findings: []string{text}}, nil
 	}
 	if parsed.Verdict != visual.VerdictPass && parsed.Verdict != visual.VerdictFail {
 		return visual.VLMResponse{Verdict: visual.VerdictFail, Findings: parsed.Findings}, nil
