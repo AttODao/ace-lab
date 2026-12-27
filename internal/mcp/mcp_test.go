@@ -43,14 +43,30 @@ func (se *stubExec) SubmitOrRun(_ context.Context, req mcp.ExecRequest) (mcp.Exe
 }
 
 type recordingPub struct {
-	events []mcp.EventNotification
+	mu       sync.Mutex
+	events   []mcp.EventNotification
+	onNotify func(mcp.EventNotification)
 }
 
 func (rp *recordingPub) Publish(ev mcp.EventNotification) {
+	rp.mu.Lock()
 	rp.events = append(rp.events, ev)
+	cb := rp.onNotify
+	rp.mu.Unlock()
+	if cb != nil {
+		cb(ev)
+	}
 }
 
-func setupMCPFixture(t *testing.T, prof config.ModelBehaviorProfile, projectless bool, execSub mcp.ExecSubmitter) (*mcp.Server, *db.Store, *blobs.Store, string, string, string) {
+func (rp *recordingPub) snapshot() []mcp.EventNotification {
+	rp.mu.Lock()
+	defer rp.mu.Unlock()
+	out := make([]mcp.EventNotification, len(rp.events))
+	copy(out, rp.events)
+	return out
+}
+
+func setupMCPFixture(t *testing.T, prof config.ModelBehaviorProfile, projectless bool, execSub mcp.ExecSubmitter, extraOpts ...mcp.Option) (*mcp.Server, *db.Store, *blobs.Store, string, string, string) {
 	t.Helper()
 	root := t.TempDir()
 	home := filepath.Join(root, "home")
@@ -110,7 +126,9 @@ func setupMCPFixture(t *testing.T, prof config.ModelBehaviorProfile, projectless
 	if err != nil {
 		t.Fatalf("GenerateIPCToken: %v", err)
 	}
-	srv := mcp.NewServer(store, blobStore, broker, mcp.WithExecSubmitter(execSub), mcp.WithEventPublisher(&recordingPub{}))
+	opts := []mcp.Option{mcp.WithExecSubmitter(execSub), mcp.WithEventPublisher(&recordingPub{})}
+	opts = append(opts, extraOpts...)
+	srv := mcp.NewServer(store, blobStore, broker, opts...)
 	state := &mcp.SessionState{
 		Policy: policy.SessionContext{
 			SessionID:              sid,
@@ -523,10 +541,20 @@ func TestMCPOutputTruncationAnd16KiBCASSpill(t *testing.T) {
 	prof.ToolPreset.ToolOutputMaxLines = 40
 	prof.EditStrategy.Mode = edit.ModeHashline
 
-	srv, store, blobStore, sid, _, _ := setupMCPFixture(t, prof, false, &stubExec{out: fullOutput})
+	pub := &recordingPub{}
+	fakeClock := config.NewFakeClock(time.Unix(1700004000, 0).UTC())
+	srv, store, blobStore, sid, _, _ := setupMCPFixture(t, prof, false, &stubExec{out: fullOutput}, mcp.WithEventPublisher(pub), mcp.WithClock(fakeClock))
 	res := callMCPTool(t, srv, sid, "ace_exec", map[string]string{"cmd": "emit-large"})
 	if res.IsError {
 		t.Fatalf("ace_exec failed: %s", res.Content[0].Text)
+	}
+
+	published := pub.snapshot()
+	if len(published) != 1 {
+		t.Fatalf("published tool_group notifications = %d, want 1 (%+v)", len(published), published)
+	}
+	if published[0].Kind != "tool_group" || published[0].Layer != 2 || published[0].CreatedAt != fakeClock.Now().Unix() || published[0].SessionID != sid || published[0].TurnSeq != 1 || published[0].Seq <= 0 {
+		t.Fatalf("unexpected tool_group EventNotification: %+v", published[0])
 	}
 
 	gotLines := strings.Split(res.Content[0].Text, "\n")
@@ -1743,7 +1771,19 @@ func TestMCPToolFailureAndRecoveryPersistence(t *testing.T) {
 		prof.ToolPreset.Preset = "minimal"
 		prof.EditStrategy.Mode = edit.ModeHashline
 
-		srv, store, _, sid, _, wt := setupMCPFixture(t, prof, false, &stubExec{})
+		pub := &recordingPub{}
+		fakeClock := config.NewFakeClock(time.Unix(1700003000, 0).UTC())
+		srv, store, _, sid, tok, wt := setupMCPFixture(t, prof, false, &stubExec{}, mcp.WithEventPublisher(pub), mcp.WithClock(fakeClock))
+		var reentrantAuthChecks atomic.Int64
+		pub.mu.Lock()
+		pub.onNotify = func(mcp.EventNotification) {
+			// Authenticate acquires s.mu.RLock(); this verifies publishEvent does not hold s.mu.Lock().
+			if status := srv.Authenticate(sid, "Bearer "+tok); status != 0 {
+				t.Errorf("reentrant Authenticate during Publish returned %d, want 0", status)
+			}
+			reentrantAuthChecks.Add(1)
+		}
+		pub.mu.Unlock()
 		if err := os.WriteFile(filepath.Join(wt, "ok.txt"), []byte("line1\n"), 0o644); err != nil {
 			t.Fatalf("write ok.txt: %v", err)
 		}
@@ -1761,7 +1801,7 @@ func TestMCPToolFailureAndRecoveryPersistence(t *testing.T) {
 			t.Fatalf("tool_recovery count on green calls = %d, want 0", len(got))
 		}
 
-		// Fail ace_read once, then succeed twice in Turn 1 -> exactly 1 tool_recovery row.
+		// (a) Turn 1 fail -> Turn 1 succeed emits 1 tool_recovery; AdvanceTurn(2) + Turn 2 succeed emits 0 additional tool_recovery rows.
 		if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "ok.txt", "mode": "invalid"}); !r.IsError {
 			t.Fatal("expected invalid ace_read to fail")
 		}
@@ -1796,7 +1836,7 @@ func TestMCPToolFailureAndRecoveryPersistence(t *testing.T) {
 			t.Fatalf("unexpected recovery payload: %+v", recPayload)
 		}
 
-		// Cross-turn recovery: AdvanceTurn resets recoveredTools while retaining failedTools.
+		// Already-recovered tool must NOT emit spurious tool_recovery on Turn 2.
 		if !srv.AdvanceTurn(sid, 2) {
 			t.Fatal("AdvanceTurn(2) returned false")
 		}
@@ -1805,12 +1845,86 @@ func TestMCPToolFailureAndRecoveryPersistence(t *testing.T) {
 				t.Fatalf("turn 2 ace_read failed: %s", r.Content[0].Text)
 			}
 		}
-		recsAfter := queryEvents(t, store, sid, "tool_recovery")
-		if len(recsAfter) != 2 {
-			t.Fatalf("tool_recovery count after turn 2 = %d, want 2", len(recsAfter))
+		if got := queryEvents(t, store, sid, "tool_recovery"); len(got) != 1 {
+			t.Fatalf("tool_recovery count after green turn 2 = %d, want 1 (0 additional)", len(got))
 		}
-		if recsAfter[1].TurnSeq != 2 || recsAfter[1].Summary != "mcp tool ace_read recovered" {
-			t.Fatalf("unexpected turn 2 recovery event: %+v", recsAfter[1])
+
+		// (b) Cross-turn recovery: Turn 3 fail (no recovery on Turn 3) -> AdvanceTurn(4) + Turn 4 succeed emits 1 tool_recovery (total 2),
+		// then AdvanceTurn(5) + Turn 5 succeed emits 0 additional tool_recovery rows (total still 2).
+		if !srv.AdvanceTurn(sid, 3) {
+			t.Fatal("AdvanceTurn(3) returned false")
+		}
+		if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "ok.txt", "mode": "invalid"}); !r.IsError {
+			t.Fatal("expected turn 3 invalid ace_read to fail")
+		}
+		if got := queryEvents(t, store, sid, "tool_failure"); len(got) != 2 {
+			t.Fatalf("tool_failure count after turn 3 = %d, want 2", len(got))
+		}
+		if got := queryEvents(t, store, sid, "tool_recovery"); len(got) != 1 {
+			t.Fatalf("tool_recovery count after turn 3 fail (no recovery) = %d, want 1", len(got))
+		}
+
+		if !srv.AdvanceTurn(sid, 4) {
+			t.Fatal("AdvanceTurn(4) returned false")
+		}
+		for range 2 {
+			if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "ok.txt", "mode": "raw"}); r.IsError {
+				t.Fatalf("turn 4 ace_read failed: %s", r.Content[0].Text)
+			}
+		}
+		recsAfterT4 := queryEvents(t, store, sid, "tool_recovery")
+		if len(recsAfterT4) != 2 {
+			t.Fatalf("tool_recovery count after turn 4 = %d, want 2", len(recsAfterT4))
+		}
+		if recsAfterT4[1].Layer != 2 || recsAfterT4[1].TurnSeq != 4 || recsAfterT4[1].Summary != "mcp tool ace_read recovered" {
+			t.Fatalf("unexpected turn 4 recovery event: %+v", recsAfterT4[1])
+		}
+		var recPayloadT4 struct {
+			Source  string `json:"source"`
+			Tool    string `json:"tool"`
+			TurnSeq int    `json:"turn_seq"`
+		}
+		if err := json.Unmarshal([]byte(recsAfterT4[1].Payload), &recPayloadT4); err != nil {
+			t.Fatalf("unmarshal turn 4 recovery payload: %v", err)
+		}
+		if recPayloadT4.Source != "mcp" || recPayloadT4.Tool != "ace_read" || recPayloadT4.TurnSeq != 4 {
+			t.Fatalf("unexpected turn 4 recovery payload: %+v", recPayloadT4)
+		}
+
+		if !srv.AdvanceTurn(sid, 5) {
+			t.Fatal("AdvanceTurn(5) returned false")
+		}
+		for range 2 {
+			if r := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": "ok.txt", "mode": "raw"}); r.IsError {
+				t.Fatalf("turn 5 ace_read failed: %s", r.Content[0].Text)
+			}
+		}
+		if got := queryEvents(t, store, sid, "tool_recovery"); len(got) != 2 {
+			t.Fatalf("tool_recovery count after green turn 5 = %d, want 2 (0 additional)", len(got))
+		}
+
+		// Verify published EventNotifications carry Layer=2 and CreatedAt=nowUnix and ran without holding s.mu.Lock().
+		wantNotifs := []struct {
+			kind    string
+			turnSeq int
+		}{
+			{"tool_failure", 1},
+			{"tool_recovery", 1},
+			{"tool_failure", 3},
+			{"tool_recovery", 4},
+		}
+		gotNotifs := pub.snapshot()
+		if len(gotNotifs) != len(wantNotifs) {
+			t.Fatalf("published notifications = %d, want %d (%+v)", len(gotNotifs), len(wantNotifs), gotNotifs)
+		}
+		for i, want := range wantNotifs {
+			ev := gotNotifs[i]
+			if ev.Kind != want.kind || ev.TurnSeq != want.turnSeq || ev.Layer != 2 || ev.CreatedAt != fakeClock.Now().Unix() || ev.SessionID != sid || ev.Seq <= 0 {
+				t.Fatalf("notification[%d] = %+v, want kind=%q turn=%d layer=2 createdAt=%d sid=%q seq>0", i, ev, want.kind, want.turnSeq, fakeClock.Now().Unix(), sid)
+			}
+		}
+		if reentrantAuthChecks.Load() != int64(len(wantNotifs)) {
+			t.Fatalf("reentrantAuthChecks = %d, want %d", reentrantAuthChecks.Load(), len(wantNotifs))
 		}
 	})
 

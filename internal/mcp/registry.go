@@ -466,8 +466,6 @@ func (s *Server) publishEvent(ev EventNotification) {
 	if s.events == nil {
 		return
 	}
-	s.mu.Lock()
-	defer s.mu.Unlock()
 	s.events.Publish(ev)
 }
 
@@ -520,6 +518,7 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 		}
 		payloadStr := string(payloadBytes)
 		summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("mcp tool %s failed (%s)", name, category), db.MaxEventSummaryBytes)
+		nowUnix := s.clock.Now().Unix()
 		seq, err := s.db.InsertEvent(ctx, db.EventRecord{
 			SessionID:         sessionID,
 			TurnSeq:           turnSeq,
@@ -528,7 +527,7 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 			SummaryText:       summary,
 			ErrorOrCmdExcerpt: preview,
 			PayloadJSON:       &payloadStr,
-			CreatedAt:         s.clock.Now().Unix(),
+			CreatedAt:         nowUnix,
 		})
 		if err != nil {
 			if !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -540,9 +539,11 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 			Seq:       seq,
 			SessionID: sessionID,
 			TurnSeq:   turnSeq,
+			Layer:     2,
 			Kind:      "tool_failure",
 			Summary:   summary,
 			Payload:   payloadStr,
+			CreatedAt: nowUnix,
 		})
 		return
 	}
@@ -555,6 +556,7 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 			state.recoveredTools = make(map[string]bool)
 		}
 		state.recoveredTools[name] = true
+		delete(state.failedTools, name)
 		turnSeq = state.TurnSeq
 	}
 	state.mu.Unlock()
@@ -578,6 +580,7 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 	}
 	payloadStr := string(payloadBytes)
 	summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("mcp tool %s recovered", name), db.MaxEventSummaryBytes)
+	nowUnix := s.clock.Now().Unix()
 	seq, err := s.db.InsertEvent(ctx, db.EventRecord{
 		SessionID:   sessionID,
 		TurnSeq:     turnSeq,
@@ -585,7 +588,7 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 		Kind:        "tool_recovery",
 		SummaryText: summary,
 		PayloadJSON: &payloadStr,
-		CreatedAt:   s.clock.Now().Unix(),
+		CreatedAt:   nowUnix,
 	})
 	if err != nil {
 		if !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
@@ -597,9 +600,11 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 		Seq:       seq,
 		SessionID: sessionID,
 		TurnSeq:   turnSeq,
+		Layer:     2,
 		Kind:      "tool_recovery",
 		Summary:   summary,
 		Payload:   payloadStr,
+		CreatedAt: nowUnix,
 	})
 }
 
@@ -649,8 +654,10 @@ func (s *Server) spillAndTruncate(ctx context.Context, state *SessionState, tool
 			Seq:       seq,
 			SessionID: sessionID,
 			TurnSeq:   turnSeq,
+			Layer:     2,
 			Kind:      "tool_group",
 			Summary:   summary,
+			CreatedAt: nowUnix,
 		})
 	}
 	return result, nil

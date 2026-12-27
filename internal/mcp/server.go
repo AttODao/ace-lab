@@ -64,9 +64,11 @@ type EventNotification struct {
 	Seq       int64
 	SessionID string
 	TurnSeq   int
+	Layer     int
 	Kind      string
 	Summary   string
 	Payload   string
+	CreatedAt int64
 }
 
 // EventPublisher is the consumer-defined interface implemented by internal/notify.EventBus.
