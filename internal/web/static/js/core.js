@@ -350,6 +350,7 @@
       'settings.concurrency.decrease': 'Decrease',
       'settings.concurrency.increase': 'Increase',
       'common.cancel': 'Cancel',
+      'common.request_failed': 'Request failed',
       'projects.manage': 'Manage projects',
       'projects.manage_title': 'Manage Projects',
       'projects.add_title': 'Add Project',
@@ -397,6 +398,12 @@
       'palette.open_flow': 'Open Flow DAG',
       'palette.switch_model': 'Switch Model Profile',
       'palette.manage_workers': 'Manage Active Workers',
+      'palette.title': 'Quick Palette (Ctrl+K)',
+      'palette.search_placeholder': 'Filter sessions or commands…',
+      'palette.search_aria': 'Filter quick palette',
+      'palette.include_archive': 'Include archive in searches',
+      'palette.hide_flow_sessions': 'Hide flow worker sessions',
+      'palette.no_matching_sessions': 'No matching sessions.',
       'settings.system.open_profiles': 'Open Model Profiles',
       'settings.system.open_tasks': 'Open Scheduled Tasks',
       'tasks.title': 'Scheduled Tasks',
@@ -427,10 +434,12 @@
       'tasks.status.failed': 'Failed',
       'tasks.status.timeout': 'Timed out',
       'tasks.status.never_run': 'Not run yet',
-      'tasks.cron_hint': 'Standard 5-field cron (min hour day month weekday) or @hourly, @daily, @weekly.',
+      'tasks.cron_hint': 'Standard 5-field cron (min hour day month weekday), e.g. 0 * * * *',
       'tasks.cron_hourly': 'Every hour',
       'tasks.cron_daily': 'Every day',
       'tasks.cron_weekly': 'Every week',
+      'tasks.cron_monthly': 'Monthly',
+      'tasks.cron_yearly': 'Yearly',
       'tasks.cron_every_minutes': 'Every {n} min',
       'tasks.cron_every_hours': 'Every {n} hr',
       'tasks.webhook_note': 'Triggered externally via webhook; cron schedule does not apply.',
@@ -443,7 +452,7 @@
       'tasks.disable': 'Disable',
       'tasks.enabled_label': 'Task enabled',
       'tasks.schedule': 'Schedule',
-      'tasks.schedule_placeholder': 'e.g. 0 * * * * or @daily',
+      'tasks.schedule_placeholder': 'e.g. 0 * * * * or */15 9-17 * * 1-5',
       'tasks.baseline_schedule': 'Config default: {val}',
       'tasks.description': 'Description',
       'tasks.description_placeholder': 'What this task checks or maintains…',
@@ -590,6 +599,29 @@
       'knowledge.stale_terms_none': 'None configured',
       'knowledge.grandfathered_skills': 'Grandfathered skills',
       'knowledge.grandfathered_none': 'None',
+      'knowledge.rule_required_error': 'Enter both a rule name and rule content.',
+      'knowledge.fact.entry_required_error': 'Enter a fact statement before saving.',
+      'knowledge.fact.project_required_error': 'Select a project for project-scoped facts.',
+      'knowledge.source_custom': 'Custom',
+      'knowledge.source_bundled': 'Bundled',
+      'knowledge.rule_unconditional': 'Always active',
+      'knowledge.reflect_keep_base': 'Reflect complete: KEEP_BASE (0 new proposals{skipped})',
+      'knowledge.reflect_created': 'Reflect complete: {count} proposal{plural} created',
+      'knowledge.reflect_skipped_suffix': ' · {n} skipped',
+      'knowledge.target.fact': 'Fact',
+      'knowledge.target.rule': 'Rule',
+      'knowledge.target.skill': 'Skill',
+      'knowledge.target.gate': 'Gate',
+      'knowledge.target.model_profile': 'Profile',
+      'knowledge.critic.approved': 'Approved',
+      'knowledge.critic.pass': 'Passed',
+      'knowledge.critic.passed': 'Passed',
+      'knowledge.critic.rejected': 'Rejected',
+      'knowledge.critic.fail': 'Failed',
+      'knowledge.critic.failed': 'Failed',
+      'knowledge.critic.pending': 'Pending',
+      'knowledge.critic.skipped': 'Skipped',
+      'knowledge.critic.needs_revision': 'Needs revision',
       'profiles.title': 'Model Profiles',
       'profiles.subtitle': 'Tune how each model edits files, manages context, runs tools, and enforces reviews.',
       'profiles.loading': 'Loading model profiles…',
@@ -900,6 +932,7 @@
       'settings.concurrency.decrease': '減らす',
       'settings.concurrency.increase': '増やす',
       'common.cancel': 'キャンセル',
+      'common.request_failed': 'リクエストに失敗しました',
       'projects.manage': 'プロジェクトを管理',
       'projects.manage_title': 'プロジェクト管理',
       'projects.add_title': 'プロジェクトを追加',
@@ -947,6 +980,12 @@
       'palette.open_flow': 'Flow DAG を開く',
       'palette.switch_model': 'モデルプロファイルを切替',
       'palette.manage_workers': '稼働中ワーカーを管理',
+      'palette.title': 'クイックパレット (Ctrl+K)',
+      'palette.search_placeholder': 'セッションやコマンドを検索…',
+      'palette.search_aria': 'クイックパレットを検索',
+      'palette.include_archive': 'アーカイブ済みも検索に含める',
+      'palette.hide_flow_sessions': 'フローワーカーセッションを非表示',
+      'palette.no_matching_sessions': '一致するセッションがありません。',
       'settings.system.open_profiles': 'モデルプロファイルを開く',
       'settings.system.open_tasks': '定期タスクを開く',
       'tasks.title': '定期タスク',
@@ -977,10 +1016,12 @@
       'tasks.status.failed': '失敗',
       'tasks.status.timeout': 'タイムアウト',
       'tasks.status.never_run': '未実行',
-      'tasks.cron_hint': '5フィールドの cron 形式（分 時 日 月 曜日）または @hourly・@daily・@weekly を指定します。',
+      'tasks.cron_hint': '標準の5フィールド cron (分 時 日 月 曜日)。例: 0 * * * *',
       'tasks.cron_hourly': '毎時',
       'tasks.cron_daily': '毎日',
       'tasks.cron_weekly': '毎週',
+      'tasks.cron_monthly': '毎月',
+      'tasks.cron_yearly': '毎年',
       'tasks.cron_every_minutes': '{n}分ごと',
       'tasks.cron_every_hours': '{n}時間ごと',
       'tasks.webhook_note': '外部の Webhook から起動されるため、cron スケジュールは設定できません。',
@@ -993,7 +1034,7 @@
       'tasks.disable': '無効にする',
       'tasks.enabled_label': 'タスクを有効化',
       'tasks.schedule': 'スケジュール',
-      'tasks.schedule_placeholder': '例: 0 * * * * または @daily',
+      'tasks.schedule_placeholder': '例: 0 * * * * または */15 9-17 * * 1-5',
       'tasks.baseline_schedule': '設定の既定値: {val}',
       'tasks.description': '説明',
       'tasks.description_placeholder': 'このタスクが行う確認やメンテナンス内容…',
@@ -1068,7 +1109,7 @@
       'knowledge.proposal.lint_failed': '検査エラー',
       'knowledge.proposal.lint_pending': '検査待ち',
       'knowledge.proposal.lint_blocked_hint': '承認前に検査エラーを解消してください。',
-      'knowledge.proposal.critic_label': '批評',
+      'knowledge.proposal.critic_label': '検証判定',
       'knowledge.proposal.approved_toast': '提案を承認しました',
       'knowledge.proposal.rejected_toast': '提案を却下しました',
       'knowledge.proposal.saved_toast': '提案を更新して再検査しました',
@@ -1140,6 +1181,29 @@
       'knowledge.stale_terms_none': '未設定',
       'knowledge.grandfathered_skills': '例外許可スキル',
       'knowledge.grandfathered_none': 'なし',
+      'knowledge.rule_required_error': 'ルール名とルール内容の両方を入力してください。',
+      'knowledge.fact.entry_required_error': '保存する前にファクト内容を入力してください。',
+      'knowledge.fact.project_required_error': 'プロジェクト単位のファクトにはプロジェクトを選択してください。',
+      'knowledge.source_custom': 'カスタム',
+      'knowledge.source_bundled': '同梱',
+      'knowledge.rule_unconditional': '常に適用',
+      'knowledge.reflect_keep_base': '振り返り完了: 変更なし (新規提案 0 件{skipped})',
+      'knowledge.reflect_created': '振り返り完了: {count} 件の提案を作成しました',
+      'knowledge.reflect_skipped_suffix': '・{n} 件スキップ',
+      'knowledge.target.fact': 'ファクト',
+      'knowledge.target.rule': 'ルール',
+      'knowledge.target.skill': 'スキル',
+      'knowledge.target.gate': 'ゲート',
+      'knowledge.target.model_profile': 'プロファイル',
+      'knowledge.critic.approved': '承認',
+      'knowledge.critic.pass': '合格',
+      'knowledge.critic.passed': '合格',
+      'knowledge.critic.rejected': '却下',
+      'knowledge.critic.fail': '不合格',
+      'knowledge.critic.failed': '不合格',
+      'knowledge.critic.pending': '未検証',
+      'knowledge.critic.skipped': 'スキップ',
+      'knowledge.critic.needs_revision': '要修正',
       'profiles.title': 'モデルプロファイル',
       'profiles.subtitle': 'モデルごとのファイル編集方式、コンテキスト管理、ツール制限、レビュー基準を調整します。',
       'profiles.loading': 'モデルプロファイルを読み込み中…',
@@ -2650,6 +2714,23 @@
     }
   }
 
+  function refreshLocalizedViews() {
+    if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+    if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+    if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
+    if (state.flowCanvasHydrated && typeof AceLab.renderFlowView === 'function') AceLab.renderFlowView();
+    const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view);
+    if (state.view === 'tasks') {
+      if (!editorBusy && typeof AceLab.renderTasksView === 'function') AceLab.renderTasksView();
+    } else if (state.view === 'knowledge') {
+      if (!editorBusy && typeof AceLab.renderKnowledgeView === 'function') AceLab.renderKnowledgeView();
+    } else if (state.view === 'profiles') {
+      if (typeof AceLab.renderProfilesView === 'function') AceLab.renderProfilesView();
+    } else if (state.view === 'settings') {
+      renderSettingsIfOpen();
+    }
+  }
+
   function extractDefaultChatModel(resp) {
     if (!resp || typeof resp !== 'object') return null;
     if (resp.default_chat_model && typeof resp.default_chat_model === 'object' && resp.default_chat_model.model_id) {
@@ -2704,6 +2785,7 @@
     }
     const prevHideFlow = Boolean(state.hideFlowSessions);
     const prevLang = state.settings ? state.settings.ui_language : DEFAULT_USER_SETTINGS.ui_language;
+    const prevLocale = resolveEffectiveLocale(prevLang);
     const next = normalizeUserSettings(rawSettings);
     state.settings = next;
     if (hasRev) {
@@ -2783,9 +2865,14 @@
       }
     }
 
-    if (state.hydrated && (prevHideFlow !== state.hideFlowSessions || prevLang !== next.ui_language)) {
-      if (typeof AceLab.renderSidebar === 'function') {
-        AceLab.renderSidebar();
+    if (state.hydrated) {
+      const nextLocale = resolveEffectiveLocale(next.ui_language);
+      if (prevLocale !== nextLocale) {
+        refreshLocalizedViews();
+      } else if (prevHideFlow !== state.hideFlowSessions) {
+        if (typeof AceLab.renderSidebar === 'function') {
+          AceLab.renderSidebar();
+        }
       }
     }
     return true;
@@ -2810,6 +2897,8 @@
     }
     pendingSettingsPatches++;
 
+    const prevLocale = resolveEffectiveLocale(state.settings && state.settings.ui_language);
+    const prevHideFlow = Boolean(state.hideFlowSessions);
     const optimistic = mergePartialSettings(state.settings, partialPatch);
     state.settings = optimistic;
     state.hideFlowSessions = Boolean(optimistic.hide_flow_sessions);
@@ -2817,7 +2906,15 @@
     applySettingsToDOM(optimistic);
     state.settingsSaveState = 'saving';
     state.settingsError = '';
-    renderSettingsIfOpen();
+    const optimisticLocaleChanged = resolveEffectiveLocale(optimistic.ui_language) !== prevLocale;
+    if (state.hydrated && optimisticLocaleChanged) {
+      refreshLocalizedViews();
+    } else {
+      renderSettingsIfOpen();
+      if (state.hydrated && prevHideFlow !== state.hideFlowSessions && typeof AceLab.renderSidebar === 'function') {
+        AceLab.renderSidebar();
+      }
+    }
 
     const task = async () => {
       const rollbackSnapshot = cloneSettings(lastConfirmedSettings || DEFAULT_USER_SETTINGS);
@@ -2846,15 +2943,21 @@
         return resp;
       } catch (err) {
         pendingSettingsPatches = Math.max(0, pendingSettingsPatches - 1);
+        const beforeRollbackLocale = resolveEffectiveLocale(state.settings && state.settings.ui_language);
         state.settings = cloneSettings(rollbackSnapshot);
         state.hideFlowSessions = Boolean(state.settings.hide_flow_sessions);
         saveUIPrefsToStorage(state.settings);
         applySettingsToDOM(state.settings);
         state.settingsSaveState = 'error';
         state.settingsError = (err && err.message) ? String(err.message) : 'Failed to save settings';
-        renderSettingsIfOpen();
-        if (state.hydrated && typeof AceLab.renderSidebar === 'function') {
-          AceLab.renderSidebar();
+        const rollbackLocaleChanged = resolveEffectiveLocale(state.settings && state.settings.ui_language) !== beforeRollbackLocale;
+        if (state.hydrated && rollbackLocaleChanged) {
+          refreshLocalizedViews();
+        } else {
+          renderSettingsIfOpen();
+          if (state.hydrated && typeof AceLab.renderSidebar === 'function') {
+            AceLab.renderSidebar();
+          }
         }
         return null;
       }
@@ -3103,6 +3206,7 @@
     t,
     updateComposerPlaceholder,
     applyLanguageToDOM,
+    refreshLocalizedViews,
     loadUIPrefsFromStorage,
     saveUIPrefsToStorage,
     applySettingsToDOM,

@@ -1271,7 +1271,7 @@
     let incCount = 0;
     for (let i = 0; i < incidents.length; i++) {
       const iv = incidents[i];
-      if (iv && iv.resolved !== true) incCount++;
+      if (iv && iv.resolved !== true && Number(iv.last_severity || 0) > 0) incCount++;
     }
 
     const proposals = (state.knowledgeData && Array.isArray(state.knowledgeData.proposals))
@@ -1356,10 +1356,11 @@
       }
     }
     updateNavIndicators();
+    const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view);
     if (state.view === 'tasks' && typeof AceLab.renderTasksView === 'function') {
-      AceLab.renderTasksView();
+      if (!editorBusy) AceLab.renderTasksView();
     } else if (state.view === 'knowledge' && typeof AceLab.renderKnowledgeView === 'function') {
-      AceLab.renderKnowledgeView();
+      if (!editorBusy) AceLab.renderKnowledgeView();
     } else if (state.view === 'profiles' && typeof AceLab.renderProfilesView === 'function') {
       AceLab.renderProfilesView();
     } else if (state.view === 'ops' && typeof AceLab.renderOpsView === 'function') {
@@ -1635,6 +1636,7 @@
             }
             if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
           }
+          const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view);
           if (state.view === 'settings') {
             if (typeof AceLab.loadSettings === 'function') {
               Promise.resolve(AceLab.loadSettings()).catch(() => {});
@@ -1644,9 +1646,9 @@
           } else if (state.view === 'chat' && currentThinkingDisplay() !== prevThinking && typeof AceLab.renderTimeline === 'function') {
             AceLab.renderTimeline();
           } else if (state.view === 'tasks' && typeof AceLab.renderTasksView === 'function') {
-            AceLab.renderTasksView();
+            if (!editorBusy) AceLab.renderTasksView();
           } else if (state.view === 'knowledge' && typeof AceLab.renderKnowledgeView === 'function') {
-            AceLab.renderKnowledgeView();
+            if (!editorBusy) AceLab.renderKnowledgeView();
           } else if (state.view === 'profiles') {
             if (typeof AceLab.renderProfilesView === 'function') {
               AceLab.renderProfilesView();

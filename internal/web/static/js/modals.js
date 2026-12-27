@@ -162,13 +162,43 @@
       </button>`).join('');
     host.innerHTML = (draftHTML || sessHTML)
       ? `${draftHTML}${sessHTML}`
-      : `<div class="sb-empty">No matching sessions.</div>`;
+      : `<div class="sb-empty">${esc(tr('palette.no_matching_sessions', 'No matching sessions.'))}</div>`;
+  }
+
+  function filterPaletteCommands(query) {
+    const q = String(query || '').trim().toLowerCase();
+    const scope = el('modal-box') || document;
+    let btns = scope && typeof scope.querySelectorAll === 'function'
+      ? Array.from(scope.querySelectorAll('[data-action="palette-cmd"]'))
+      : [];
+    if (btns.length === 0 && scope !== document && typeof document.querySelectorAll === 'function') {
+      btns = Array.from(document.querySelectorAll('[data-action="palette-cmd"]'));
+    }
+    let visibleCount = 0;
+    for (const btn of btns) {
+      if (!btn) continue;
+      if (!q) {
+        btn.hidden = false;
+        visibleCount++;
+      } else {
+        const hay = `${btn.textContent || ''} ${(btn.dataset && btn.dataset.cmd) || ''}`.toLowerCase();
+        const match = hay.includes(q);
+        btn.hidden = !match;
+        if (match) visibleCount++;
+      }
+    }
+    const label = el('palette-commands-label') ||
+      (scope && typeof scope.querySelector === 'function' ? scope.querySelector('#palette-commands-label') : null);
+    if (label) {
+      label.hidden = Boolean(q) && visibleCount === 0;
+    }
   }
 
   async function refreshPaletteSessions() {
     if (state.modalKind !== 'palette') return;
     const inp = el('palette-search');
     const q = inp ? inp.value.trim() : '';
+    filterPaletteCommands(q);
     const seq = ++state.paletteLoadSeq;
     if (!q && !state.includeArchive) {
       renderPaletteSessionsList(visibleSessionsFlat(), '');
@@ -251,14 +281,14 @@
       const sessHTML = sessions.map((s) => `<button type="button" class="menu-item" data-action="palette-select-session" data-sid="${esc(s.id)}">
         <span class="menu-item-left">${monogramHTML(s.monogram, s.accent_token)}<span>${esc(s.title)}</span></span>
       </button>`).join('');
-      return `<div class="modal-title" id="modal-title-heading"><span>Quick Palette (Ctrl+K)</span>${modalCloseBtnHTML()}</div>
+      return `<div class="modal-title" id="modal-title-heading"><span>${esc(tr('palette.title', 'Quick Palette (Ctrl+K)'))}</span>${modalCloseBtnHTML()}</div>
         <div class="search-field">
           ${ico('search', 14)}
-          <input type="search" class="search-in" id="palette-search" placeholder="Filter sessions or commands…" aria-label="Filter quick palette" autocomplete="off" />
+          <input type="search" class="search-in" id="palette-search" placeholder="${esc(tr('palette.search_placeholder', 'Filter sessions or commands…'))}" aria-label="${esc(tr('palette.search_aria', 'Filter quick palette'))}" autocomplete="off" />
         </div>
-        <label class="modal-check-row"><input type="checkbox" id="palette-archive-cb"${state.includeArchive ? ' checked' : ''} /><span>Include archive in searches</span></label>
-        <label class="modal-check-row"><input type="checkbox" id="palette-hide-flow-cb"${state.hideFlowSessions ? ' checked' : ''} /><span>Hide flow worker sessions</span></label>
-        <div class="menu-section-label">${esc(tr('palette.commands', 'COMMANDS'))}</div>
+        <label class="modal-check-row"><input type="checkbox" id="palette-archive-cb"${state.includeArchive ? ' checked' : ''} /><span>${esc(tr('palette.include_archive', 'Include archive in searches'))}</span></label>
+        <label class="modal-check-row"><input type="checkbox" id="palette-hide-flow-cb"${state.hideFlowSessions ? ' checked' : ''} /><span>${esc(tr('palette.hide_flow_sessions', 'Hide flow worker sessions'))}</span></label>
+        <div class="menu-section-label" id="palette-commands-label">${esc(tr('palette.commands', 'COMMANDS'))}</div>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new"><span class="menu-item-left">${ico('plus', 15)}<span>${esc(tr('palette.new_session', 'New Session'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="projects"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('palette.manage_projects', 'Manage Projects'))}</span></span></button>
         <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="files"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('palette.browse_files', 'Browse Workspace Files'))}</span></span></button>
@@ -877,6 +907,7 @@
 
   Object.assign(AceLab, {
     closeModal,
+    filterPaletteCommands,
     renderPaletteSessionsList,
     refreshPaletteSessions,
     refreshProjectsModalPreserveDraft,

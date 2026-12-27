@@ -3203,19 +3203,37 @@ ol.md-list ol.md-list ol.md-list {
 .profiles-shell-host {
   flex: 1;
   display: flex;
+  flex-direction: column;
   min-width: 0;
   min-height: 0;
   height: 100%;
   overflow: hidden;
   background: var(--ef-bg0);
 }
+.profiles-top-bar {
+  flex-shrink: 0;
+  padding: 10px 24px 0;
+  background: var(--ef-bg0);
+  border-bottom: 1px solid var(--hairline);
+}
+.profiles-top-bar .subtab-bar {
+  border-bottom: none;
+}
 .profiles-shell {
   flex: 1;
   display: flex;
   min-width: 0;
   min-height: 0;
-  height: 100%;
   overflow: hidden;
+}
+.profiles-shell.is-single-pane .profiles-rail {
+  display: none;
+}
+.profiles-shell.is-single-pane .profiles-detail-pane {
+  width: 100%;
+}
+.profiles-shell.is-single-pane .profiles-detail-inner {
+  max-width: 1080px;
 }
 .profiles-rail {
   width: 280px;
@@ -4173,6 +4191,9 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
 
 /* ===== Profiles Master-Detail Responsive Rules (<= 900px) ===== */
 @media (max-width: 900px) {
+  .profiles-top-bar {
+    padding: 8px 16px 0;
+  }
   .profiles-shell {
     flex-direction: column;
     overflow-y: auto;
@@ -4360,18 +4381,37 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
     padding: 10px 12px;
     gap: 12px 18px;
   }
+  .subtab-bar {
+    gap: 6px;
+  }
   .subtab-btn {
-    min-height: 40px;
+    min-height: 44px;
   }
   .filter-bar .search-field {
     flex: 1 1 100%;
     min-width: 0;
   }
+  .filter-pills {
+    gap: 6px;
+  }
   .filter-pill {
     min-height: 34px;
   }
+  .field-input,
+  .field-select {
+    min-height: 44px;
+  }
+  :is(#view-tasks, #view-knowledge, #view-profiles) :is(.btn, .filter-pill) {
+    min-height: 44px;
+  }
   .surface-row {
     padding: 11px 12px;
+  }
+  .surface-row-top .btn-row {
+    gap: 10px;
+  }
+  .profiles-top-bar {
+    padding: 8px 12px 0;
   }
   .profiles-rail-item {
     min-height: 44px;
@@ -4394,7 +4434,7 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
   .switch-btn::before {
     content: "";
     position: absolute;
-    inset: -11px -4px;
+    inset: -11px 0;
   }
   .num-stepper-btn {
     min-width: 36px;
