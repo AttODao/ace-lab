@@ -975,11 +975,12 @@ func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managed
 		}
 		id := strings.TrimSpace(tc.ID)
 		toolName := strings.TrimSpace(tc.Name)
-		if strings.HasPrefix(id, "mcp-") || strings.HasPrefix(toolName, "ace_") || strings.HasPrefix(strings.ToLower(toolName), "ace_") {
-			continue
-		}
 		if toolName == "" {
 			toolName = strings.TrimSpace(tc.Title)
+		}
+		lowerName := strings.ToLower(toolName)
+		if strings.HasPrefix(id, "mcp-") || strings.HasPrefix(lowerName, "ace_") || strings.HasPrefix(lowerName, "mcp__ace__") {
+			continue
 		}
 		if toolName == "" {
 			toolName = "unknown"
