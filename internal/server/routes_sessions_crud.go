@@ -137,24 +137,18 @@ func (s *Server) buildPolicyContext(ctx context.Context, row sessionRow) policy.
 			}
 		}
 	}
-	editMode := "fuzzy_4stage"
-	blockMut := true
-	if prof, ok := s.bundle.Profiles[row.BehaviorProfileID]; ok {
-		if prof.EditStrategy.Mode != "" {
-			editMode = prof.EditStrategy.Mode
-		}
-		blockMut = prof.EditStrategy.BlockShellFileMutation
-	}
-	return policy.SessionContext{
+	pctx := policy.SessionContext{
 		SessionID:               row.ID,
 		PrimaryProjectID:        row.PrimaryProjectID,
 		WorktreePath:            row.WorktreePath,
 		LinkedProjectPaths:      linkedPaths,
 		Mode:                    row.Mode,
-		EditStrategyMode:        editMode,
-		BlockShellFileMutation:  blockMut,
+		EditStrategyMode:        "fuzzy_4stage",
+		BlockShellFileMutation:  true,
 		ConsecutiveGateFailures: row.ConsecutiveGateFailures,
 	}
+	syncPolicyWithEffectiveProfile(&pctx, s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID))
+	return pctx
 }
 
 func (s *Server) worktreesRoot() string {
@@ -534,7 +528,7 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	if reqProfile != "" {
 		profileID = reqProfile
 	}
-	if _, exists := s.bundle.Profiles[profileID]; !exists {
+	if _, exists := s.EffectiveProfileByID(profileID); !exists {
 		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile_id %q", profileID))
 		return
 	}

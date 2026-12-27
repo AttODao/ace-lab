@@ -96,9 +96,19 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_engine", fmt.Sprintf("unknown engine_id %q", engineID))
 		return
 	}
-	if _, ok := s.bundle.Profiles[profID]; !ok {
-		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile_id %q", profID))
-		return
+	if _, ok := s.EffectiveProfileByID(profID); !ok {
+		if reqProf == "" {
+			if eff := s.EffectiveProfile(profID, engineID, modelID); eff.ProfileID != "" {
+				if _, eok := s.EffectiveProfileByID(eff.ProfileID); eok {
+					profID = eff.ProfileID
+					ok = true
+				}
+			}
+		}
+		if !ok {
+			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile_id %q", profID))
+			return
+		}
 	}
 
 	cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID)
