@@ -694,14 +694,23 @@ func (a *mcpEventAdapter) Publish(ev mcp.EventNotification) {
 	if a.bus == nil {
 		return
 	}
+	layer := ev.Layer
+	if layer <= 0 {
+		layer = 1
+	}
+	createdAt := ev.CreatedAt
+	if createdAt <= 0 {
+		createdAt = time.Now().Unix()
+	}
 	a.bus.Publish(notify.Event{
 		Seq:       ev.Seq,
 		SessionID: ev.SessionID,
 		TurnSeq:   ev.TurnSeq,
+		Layer:     layer,
 		Kind:      ev.Kind,
 		Summary:   ev.Summary,
 		Payload:   ev.Payload,
-		CreatedAt: time.Now().Unix(),
+		CreatedAt: createdAt,
 	})
 }
 

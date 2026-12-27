@@ -6925,3 +6925,193 @@ async function flush(ticks = 16) {
 		t.Fatalf("Node SPA interruption behavior test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestEmbeddedSPAChatTimelineTelemetrySuppression(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 400, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 1200, top: 0, bottom: 100, width: 1200, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+const sessionFixture = {
+  id: 's-tel', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Telemetry Suppression Chat', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: null, flow_node_id: null,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+  attention_state: 'idle', turn_count: 1, updated_at: 1000
+};
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300, status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj, text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 0, max_warm: 2, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [sessionFixture] },
+        active_flows: [], events_delta: [], latest_seq: 15
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/s-tel') && method === 'GET') {
+      return makeResp(200, {
+        session: sessionFixture,
+        events: [
+          { seq: 10, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'user_message', summary_text: 'Run verification' },
+          { seq: 11, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_failure', summary_text: 'SUPPRESS_TF_HYDRATED' },
+          { seq: 12, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_recovery', summary_text: 'SUPPRESS_TR_HYDRATED' },
+          { seq: 13, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'flow_repair', summary_text: 'SUPPRESS_FR_HYDRATED' },
+          { seq: 14, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'state_delta', summary_text: 'VISIBLE_STATE_DELTA_1' },
+          { seq: 15, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'assistant_message', summary_text: 'Verification complete.' }
+        ],
+        has_more: false, oldest_seq: 10, checkpoints: [], prompt_queue: [], handoff_card: null, active_turn: null
+      });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790' },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+
+(async () => {
+  await flush(14);
+  const AceLab = ctx.window.AceLab;
+  const extractDeltas = (html) => html.match(/<div class="event-delta">[\s\S]*?<\/div>/g) || [];
+
+  // 1. Hydrated session events suppress tool_failure, tool_recovery, flow_repair while rendering state_delta.
+  await AceLab.selectSession('s-tel');
+  await flush(10);
+  const hydratedHTML = getEl('timeline-host').innerHTML;
+  const hydratedDeltas = extractDeltas(hydratedHTML);
+  assert.strictEqual(hydratedDeltas.length, 1, 'hydrated timeline must render exactly 1 .event-delta banner (state_delta only), got: ' + JSON.stringify(hydratedDeltas));
+  assert.strictEqual(hydratedDeltas[0], '<div class="event-delta">VISIBLE_STATE_DELTA_1</div>', 'hydrated state_delta banner must render verbatim');
+  assert(!hydratedHTML.includes('SUPPRESS_TF_HYDRATED'), 'tool_failure must not render in chat timeline');
+  assert(!hydratedHTML.includes('SUPPRESS_TR_HYDRATED'), 'tool_recovery must not render in chat timeline');
+  assert(!hydratedHTML.includes('SUPPRESS_FR_HYDRATED'), 'flow_repair must not render in chat timeline');
+  assert(hydratedHTML.includes('Run verification') && hydratedHTML.includes('Verification complete.'), 'normal user/assistant messages remain visible');
+
+  // 2. Live ingested telemetry events are also suppressed while live state_delta renders.
+  AceLab.ingestEvent({ seq: 16, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_failure', summary: 'SUPPRESS_TF_LIVE' }, false);
+  AceLab.ingestEvent({ seq: 17, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'tool_recovery', summary: 'SUPPRESS_TR_LIVE' }, false);
+  AceLab.ingestEvent({ seq: 18, session_id: 's-tel', turn_seq: 1, layer: 2, kind: 'flow_repair', summary: 'SUPPRESS_FR_LIVE' }, false);
+  AceLab.ingestEvent({ seq: 19, session_id: 's-tel', turn_seq: 1, layer: 1, kind: 'state_delta', summary: 'VISIBLE_STATE_DELTA_2' }, false);
+  await flush(6);
+  const liveHTML = getEl('timeline-host').innerHTML;
+  const liveDeltas = extractDeltas(liveHTML);
+  assert.strictEqual(liveDeltas.length, 2, 'live timeline must render exactly 2 .event-delta banners (both state_delta only), got: ' + JSON.stringify(liveDeltas));
+  assert.strictEqual(liveDeltas[0], '<div class="event-delta">VISIBLE_STATE_DELTA_1</div>');
+  assert.strictEqual(liveDeltas[1], '<div class="event-delta">VISIBLE_STATE_DELTA_2</div>');
+  assert(!liveHTML.includes('SUPPRESS_TF_LIVE'), 'live tool_failure must not render in chat timeline');
+  assert(!liveHTML.includes('SUPPRESS_TR_LIVE'), 'live tool_recovery must not render in chat timeline');
+  assert(!liveHTML.includes('SUPPRESS_FR_LIVE'), 'live flow_repair must not render in chat timeline');
+
+  // 3. Session containing only suppressed telemetry kinds renders 0 .event-delta banners.
+  AceLab.state.events = [
+    { seq: 20, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_failure', summary_text: 'ONLY_TF' },
+    { seq: 21, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'tool_recovery', summary_text: 'ONLY_TR' },
+    { seq: 22, session_id: 's-tel', turn_seq: 2, layer: 2, kind: 'flow_repair', summary_text: 'ONLY_FR' }
+  ];
+  AceLab.renderTimeline();
+  const onlyTelHTML = getEl('timeline-host').innerHTML;
+  assert.strictEqual(extractDeltas(onlyTelHTML).length, 0, 'telemetry-only events must render 0 .event-delta banners');
+  assert(!onlyTelHTML.includes('ONLY_TF') && !onlyTelHTML.includes('ONLY_TR') && !onlyTelHTML.includes('ONLY_FR'), 'telemetry-only summaries must not appear in timeline DOM');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "chat_timeline_telemetry_suppression_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write chat_timeline_telemetry_suppression_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA chat timeline telemetry suppression test failed: %v\n%s", cerr, string(out))
+	}
+}
