@@ -1741,6 +1741,46 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 	}
 	rewriteKnowledgeDir(filepath.Join(attodaoCopy, "config.toml"), attodaoKnowDir)
 
+	assertDistinctModelProfiles := func(label string, b config.Bundle, wantCount int) {
+		t.Helper()
+		if len(b.Routing.Models) != wantCount {
+			t.Fatalf("%s: catalog models = %d, want %d", label, len(b.Routing.Models), wantCount)
+		}
+		if len(b.Profiles) != wantCount {
+			t.Fatalf("%s: resolved profiles = %d, want %d", label, len(b.Profiles), wantCount)
+		}
+		seenProfiles := make(map[string]string, len(b.Routing.Models))
+		for _, m := range b.Routing.Models {
+			if strings.TrimSpace(m.BehaviorProfile) == "" {
+				t.Fatalf("%s: model %q has empty behavior_profile", label, m.Model)
+			}
+			if _, ok := b.Profiles[m.BehaviorProfile]; !ok {
+				t.Fatalf("%s: model %q references missing behavior_profile %q", label, m.Model, m.BehaviorProfile)
+			}
+			if prevModel, dup := seenProfiles[m.BehaviorProfile]; dup {
+				t.Fatalf("%s: behavior_profile %q shared by models %q and %q (expected 1:1)", label, m.BehaviorProfile, prevModel, m.Model)
+			}
+			seenProfiles[m.BehaviorProfile] = m.Model
+		}
+		if len(seenProfiles) != wantCount {
+			t.Fatalf("%s: distinct behavior_profile IDs = %d, want %d", label, len(seenProfiles), wantCount)
+		}
+	}
+
+	// Standalone check-config MUST pass WITHOUT --base-models-dir.
+	out, errout, code = runCheck("--config-dir", attodaoCopy)
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "9 profile(s)") || !strings.Contains(out, "0 plugin(s)") {
+		t.Fatalf("check-config profiles/attodao standalone (no --base-models-dir) exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+	standaloneNoBaseBundle, err := config.LoadConfigBundle(attodaoCopy)
+	if err != nil {
+		t.Fatalf("LoadConfigBundle(profiles/attodao standalone, 0 baseModelsDirs): %v", err)
+	}
+	if len(standaloneNoBaseBundle.Plugins) != 0 {
+		t.Fatalf("standalone (0 baseModelsDirs) plugins = %d, want 0", len(standaloneNoBaseBundle.Plugins))
+	}
+	assertDistinctModelProfiles("profiles/attodao standalone (0 baseModelsDirs)", standaloneNoBaseBundle, 9)
+
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir)
 	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "0 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao standalone exit=%d stdout=%s stderr=%s", code, out, errout)
@@ -1769,7 +1809,20 @@ func TestCheckConfigCLIAllValidAndInvalidFixtures(t *testing.T) {
 		t.Fatalf("standalone ship.policy = %q, want local_commit", standaloneBundle.Daemon.Ship.Policy)
 	}
 
-	// 2b. Valid profiles/attodao with all 4 ext-plugins attached.
+	// 2b. Valid profiles/attodao with all 4 ext-plugins attached (MUST pass WITHOUT --base-models-dir).
+	out, errout, code = runCheck("--config-dir", attodaoCopy, "--plugin-dir", extPluginsDir)
+	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "11 profile(s)") || !strings.Contains(out, "4 plugin(s)") {
+		t.Fatalf("check-config profiles/attodao + all ext-plugins (no --base-models-dir) exit=%d stdout=%s stderr=%s", code, out, errout)
+	}
+	fullNoBaseBundle, err := config.LoadConfigBundleWithPlugins(attodaoCopy, nil, []string{extPluginsDir})
+	if err != nil {
+		t.Fatalf("LoadConfigBundleWithPlugins(all 4, 0 baseModelsDirs): %v", err)
+	}
+	if len(fullNoBaseBundle.Plugins) != 4 {
+		t.Fatalf("fullNoBaseBundle.Plugins = %d, want 4", len(fullNoBaseBundle.Plugins))
+	}
+	assertDistinctModelProfiles("profiles/attodao + all 4 ext-plugins (0 baseModelsDirs)", fullNoBaseBundle, 11)
+
 	out, errout, code = runCheck("--config-dir", attodaoCopy, "--base-models-dir", examplesModelsDir, "--plugin-dir", extPluginsDir)
 	if code != 0 || !strings.Contains(out, "OK:") || !strings.Contains(out, "4 plugin(s)") {
 		t.Fatalf("check-config profiles/attodao + all ext-plugins exit=%d stdout=%s stderr=%s", code, out, errout)
