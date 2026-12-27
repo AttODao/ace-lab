@@ -2294,12 +2294,29 @@ func (s *Server) handleUnlockSession(w http.ResponseWriter, r *http.Request) {
 	if _, rerr := s.resolveOutbox(ctx, "session:"+id); rerr != nil {
 		s.reportErr(rerr)
 	}
+	priorSummary := ""
+	if row.AttentionSummary != nil {
+		priorSummary = *row.AttentionSummary
+	}
+	var unlockPayload *string
+	if b, merr := json.Marshal(map[string]any{
+		"kind":          "human_unlock",
+		"guidance":      guidance,
+		"prior_strikes": row.ConsecutiveGateFailures,
+		"prior_summary": priorSummary,
+	}); merr != nil {
+		s.reportErr(merr)
+	} else {
+		pj := string(b)
+		unlockPayload = &pj
+	}
 	if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 		SessionID:   id,
 		TurnSeq:     row.TurnCount,
 		Layer:       1,
 		Kind:        "state_delta",
 		SummaryText: delta,
+		PayloadJSON: unlockPayload,
 		CreatedAt:   nowUnix,
 	}); eerr != nil {
 		s.reportErr(eerr)
