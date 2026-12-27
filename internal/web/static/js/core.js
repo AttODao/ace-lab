@@ -8,6 +8,7 @@
   ]);
   const MRU_STORAGE_KEY = 'ace_lab_project_mru_v1';
   const HIDE_FLOW_SESSIONS_KEY = 'ace_lab_hide_flow_sessions_v1';
+  const INSPECTOR_DOCK_KEY = 'ace_lab_inspector_dock_v1';
   const UI_PREFS_STORAGE_KEY = 'ace_lab_ui_prefs_v1';
   const SESSION_INPUTS_KEY = 'ace_lab_session_inputs_v1';
   const NEW_DRAFTS_KEY = 'ace_lab_new_drafts_v1';
@@ -199,6 +200,23 @@
       'flow.create_flow': 'Create new Flow DAG',
       'flow.jump_now': 'Jump to NOW',
       'flow.no_runs': 'No flow runs',
+      'flow.select_run': 'Select flow run',
+      'flow.filter_aria': 'Filter flow tracks',
+      'flow.filter_all': 'All',
+      'flow.filter_active': 'Active',
+      'flow.filter_failed': 'Failed',
+      'flow.cancel_run': 'Cancel Run',
+      'flow.quick_bar_aria': 'Quick launch flow',
+      'flow.quick_project_aria': 'Select project for quick launch',
+      'flow.quick_kind_aria': 'Node execution kind',
+      'flow.quick_kind_agent': 'Agent',
+      'flow.quick_kind_exec': 'Exec',
+      'flow.quick_placeholder_agent': 'Launch a concurrent agent task…',
+      'flow.quick_placeholder_exec': 'Run a standalone shell command in project…',
+      'flow.quick_input_aria': 'Quick launch task or command',
+      'flow.quick_run': 'Run',
+      'flow.quick_run_aria': 'Launch quick flow',
+      'flow.exec_requires_project': 'Select a project to run Exec commands',
       'ops.title': 'Ops & System',
       'palette.open_settings': 'Open Settings',
       'palette.open_ops': 'Open Ops',
@@ -404,6 +422,23 @@
       'flow.create_flow': '新規 Flow DAG を作成',
       'flow.jump_now': '現在位置へ移動',
       'flow.no_runs': 'フロー実行なし',
+      'flow.select_run': 'フロー実行を選択',
+      'flow.filter_aria': 'フロートラックを絞り込む',
+      'flow.filter_all': 'すべて',
+      'flow.filter_active': '実行中',
+      'flow.filter_failed': '失敗',
+      'flow.cancel_run': '実行をキャンセル',
+      'flow.quick_bar_aria': 'クイックフロー起動',
+      'flow.quick_project_aria': 'クイック起動の対象プロジェクトを選択',
+      'flow.quick_kind_aria': 'ノード実行種別',
+      'flow.quick_kind_agent': 'Agent',
+      'flow.quick_kind_exec': 'Exec',
+      'flow.quick_placeholder_agent': '並列エージェントタスクを起動…',
+      'flow.quick_placeholder_exec': 'プロジェクトでシェルコマンドを実行…',
+      'flow.quick_input_aria': 'クイック起動のタスクまたはコマンド',
+      'flow.quick_run': '実行',
+      'flow.quick_run_aria': 'クイックフローを起動',
+      'flow.exec_requires_project': 'Exec コマンドの実行にはプロジェクトの選択が必要です',
       'ops.title': '運用・システム',
       'palette.open_settings': '設定を開く',
       'palette.open_ops': '運用を開く',
@@ -568,6 +603,15 @@
     }
   }
 
+  function readInspectorDock() {
+    try {
+      const raw = localStorage.getItem(INSPECTOR_DOCK_KEY);
+      return raw === 'bottom' ? 'bottom' : 'right';
+    } catch (err) {
+      return 'right';
+    }
+  }
+
   const state = {
     view: 'chat',
     projects: [],
@@ -593,6 +637,13 @@
     currentFlow: null,
     selectedRunId: null,
     selectedNodeId: null,
+    flowStatusFilter: 'all',
+    flowInspectorDock: readInspectorDock(),
+    flowInspectorDetail: null,
+    flowInspectorLoading: false,
+    flowInspectorReqSeq: 0,
+    flowQuickProject: '',
+    flowQuickKind: 'agent',
     currentSessionId: null,
     currentSession: null,
     draft: null,
@@ -776,6 +827,22 @@
   function nextClientID() {
     state.clientMsgSeq = (state.clientMsgSeq || 0) + 1;
     return `cli-${Date.now()}-${state.clientMsgSeq}`;
+  }
+
+  let uniqueNodeIdSeq = 0;
+
+  function generateUniqueNodeId(prefix) {
+    const rawSlug = String(prefix || 'node')
+      .toLowerCase()
+      .replace(/[^a-z0-9-]+/g, '-')
+      .replace(/^-+|-+$/g, '')
+      .slice(0, 24);
+    const slug = rawSlug || 'node';
+    const ts36 = Date.now().toString(36);
+    uniqueNodeIdSeq = (uniqueNodeIdSeq + 1) % 1296;
+    const rand2 = Math.floor(Math.random() * 1296).toString(36).padStart(2, '0').slice(-2);
+    const seq2 = uniqueNodeIdSeq.toString(36).padStart(2, '0').slice(-2);
+    return `${slug}-${ts36}-${rand2}${seq2}`;
   }
 
   function showToast(msg, isError) {
@@ -1769,7 +1836,7 @@
             if (key) {
               const effectiveKey = (node.id === 'chat-in' && state.settings && state.settings.send_key === 'ctrl_enter')
                 ? 'chat.input_placeholder_ctrl'
-                : key;
+                : ((node.id === 'flow-quick-input' && state.flowQuickKind === 'exec') ? 'flow.quick_placeholder_exec' : key);
               const val = translateForLocale(loc, effectiveKey);
               node.placeholder = val;
               if (typeof node.setAttribute === 'function') node.setAttribute('placeholder', val);
@@ -2271,6 +2338,7 @@
     VALID_TONES,
     MRU_STORAGE_KEY,
     HIDE_FLOW_SESSIONS_KEY,
+    INSPECTOR_DOCK_KEY,
     UI_PREFS_STORAGE_KEY,
     DEFAULT_USER_SETTINGS,
     I18N,
@@ -2294,6 +2362,7 @@
     shortHash,
     monogramHTML,
     nextClientID,
+    generateUniqueNodeId,
     showToast,
     dismissToast,
     copyTextToClipboard,

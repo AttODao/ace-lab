@@ -94,6 +94,119 @@ func TestUTF8TextHelpers(t *testing.T) {
 	}
 }
 
+func TestScrubSecrets(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{
+			name: "empty",
+			in:   "",
+			want: "",
+		},
+		{
+			name: "bearer_header_and_json",
+			in:   `Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc_123 {"auth":"Bearer tok-xyz/+=1"}`,
+			want: `Authorization: Bearer [REDACTED] {"auth":"Bearer [REDACTED]"}`,
+		},
+		{
+			name: "provider_tokens",
+			in:   "openai=sk-proj_1234567890AB gh=ghp_12345678901234567890 gho=gho_ABCDEFGHIJ1234567890 pat=github_pat_1234567890_ABCDEFGHIJ slack=xoxb-1234567890-abcdef",
+			want: "openai=[REDACTED] gh=[REDACTED] gho=[REDACTED] pat=[REDACTED] slack=[REDACTED]",
+		},
+		{
+			name: "slack_variants",
+			in:   "xoxa-1234567890 xoxp-1234567890 xoxr-1234567890 xoxs-1234567890",
+			want: "[REDACTED] [REDACTED] [REDACTED] [REDACTED]",
+		},
+		{
+			name: "url_credentials_without_corrupting_normal_urls",
+			in:   "clone https://alice:s3cr3t@git.example.com:8443/org/repo.git and https://public.example.com:443/a@b",
+			want: "clone https://[REDACTED]@git.example.com:8443/org/repo.git and https://public.example.com:443/a@b",
+		},
+		{
+			name: "cli_flags_equals_and_space",
+			in:   `cmd --token=tok123 --password="my secret" --api-key='k_999' --secret=secval --token sp1 --password "sp 2" --api-key sp3 --secret sp4`,
+			want: `cmd --token=[REDACTED] --password=[REDACTED] --api-key=[REDACTED] --secret=[REDACTED] --token [REDACTED] --password [REDACTED] --api-key [REDACTED] --secret [REDACTED]`,
+		},
+		{
+			name: "preserves_multibyte_utf8_and_non_secret_words",
+			in:   "日本語ログ task-123456789012 絵文字🚀 --token=秘密鍵 Bearer トークン123",
+			want: "日本語ログ task-123456789012 絵文字🚀 --token=[REDACTED] Bearer [REDACTED]",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := procutil.ScrubSecrets(tc.in)
+			if !utf8.ValidString(got) {
+				t.Fatalf("ScrubSecrets(%q) produced invalid UTF-8: %q", tc.in, got)
+			}
+			if got != tc.want {
+				t.Fatalf("ScrubSecrets(%q)\n got: %q\nwant: %q", tc.in, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestFormatOutputExcerpt(t *testing.T) {
+	// 1. ANSI CSI and OSC sequences are stripped completely.
+	ansiRaw := "\x1b]0;Window Title\x07\x1b[31;1mERROR\x1b[0m: \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \x1b[?25l日本語🚀"
+	gotClean := procutil.FormatOutputExcerpt(ansiRaw, 1024)
+	wantClean := "ERROR: link 日本語🚀"
+	if gotClean != wantClean || !utf8.ValidString(gotClean) {
+		t.Fatalf("FormatOutputExcerpt ANSI clean = %q, want %q", gotClean, wantClean)
+	}
+
+	// 2. Non-positive maxBytes returns empty string.
+	if got := procutil.FormatOutputExcerpt("hello", 0); got != "" {
+		t.Fatalf("FormatOutputExcerpt(maxBytes=0) = %q, want empty", got)
+	}
+	if got := procutil.FormatOutputExcerpt("hello", -10); got != "" {
+		t.Fatalf("FormatOutputExcerpt(maxBytes=-10) = %q, want empty", got)
+	}
+
+	// 3. Invalid raw UTF-8 bytes are sanitized to valid UTF-8.
+	invalidRaw := "prefix-\xff\xfe-suffix"
+	gotValid := procutil.FormatOutputExcerpt(invalidRaw, 128)
+	if !utf8.ValidString(gotValid) {
+		t.Fatalf("FormatOutputExcerpt did not sanitize invalid UTF-8: %q", gotValid)
+	}
+
+	// 4. Head + tail truncation preserves exact marker, valid UTF-8, and len <= maxBytes
+	// across multi-byte Japanese (3-byte) and emoji (4-byte) runes at every boundary offset.
+	const marker = "\n… [truncated] …\n"
+	headPayload := "HEAD-START-" + strings.Repeat("日本🚀", 400)
+	midPayload := strings.Repeat("MIDDLE-NOISE-", 600)
+	tailPayload := strings.Repeat("語🎉", 400) + "-TAIL-END"
+	full := "\x1b[32m" + headPayload + "\x1b[0m" + midPayload + "\x1b[34m" + tailPayload + "\x1b[0m"
+
+	for _, maxBytes := range []int{8192, 256, 255, 254, 253, 64, 63, 62, 61, 25, 21, 10, 3, 2, 1} {
+		got := procutil.FormatOutputExcerpt(full, maxBytes)
+		if !utf8.ValidString(got) {
+			t.Fatalf("maxBytes=%d: invalid UTF-8 result", maxBytes)
+		}
+		if len(got) > maxBytes {
+			t.Fatalf("maxBytes=%d: len(got)=%d exceeds maxBytes", maxBytes, len(got))
+		}
+		if strings.Contains(got, "\x1b") {
+			t.Fatalf("maxBytes=%d: residual ANSI escape found", maxBytes)
+		}
+		if maxBytes > len(marker)+32 {
+			if !strings.Contains(got, marker) {
+				t.Fatalf("maxBytes=%d: missing truncation marker in %q", maxBytes, got)
+			}
+			if !strings.HasPrefix(got, "HEAD-START-") {
+				t.Fatalf("maxBytes=%d: missing head prefix, got prefix %q", maxBytes, got[:min(32, len(got))])
+			}
+			if !strings.HasSuffix(got, "-TAIL-END") {
+				t.Fatalf("maxBytes=%d: missing tail suffix, got suffix %q", maxBytes, got[max(0, len(got)-32):])
+			}
+		}
+	}
+}
+
 func TestWriteFileAtomicAndSyncDir(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "sample.txt")

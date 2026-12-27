@@ -102,6 +102,12 @@ type NodeView struct {
 	CompletedOrder          *int64
 	ErrorSummary            string
 	UpdatedAt               int64
+	StartedAt               int64
+	FinishedAt              int64
+	ExitCode                *int
+	OutputExcerpt           string
+	GitBranch               string
+	ReviewVerdictJSON       string
 }
 
 // RunView describes a persisted flow_runs row plus its nodes and edges.
