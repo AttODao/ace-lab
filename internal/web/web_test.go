@@ -401,6 +401,16 @@ for (const k of htmlKeys) {
 		`id="project-filter-btn"`,
 		`id="toggle-flow-sessions-btn"`,
 		`id="flow-run-btn"`,
+		`id="flow-filter-group"`,
+		`id="flow-toolbar-run-actions"`,
+		`id="flow-body"`,
+		`id="flow-quick-bar"`,
+		`id="flow-quick-proj-btn"`,
+		`id="flow-quick-proj-label"`,
+		`id="flow-quick-kind-agent"`,
+		`id="flow-quick-kind-exec"`,
+		`id="flow-quick-input"`,
+		`id="flow-quick-run-btn"`,
 		`id="mode-toggle"`,
 		`id="queued-strip"`,
 		`id="live-turn-node"`,
@@ -1146,11 +1156,13 @@ async function flush(ticks = 12) {
   assert(getEl('phone-sessions-host').innerHTML.includes('Flow Origin Chat'), 's-origin stays visible in phone sidebar');
   assert(getEl('toggle-flow-sessions-btn').innerHTML.includes('Flow +1'), 'desktop flow toggle shows hidden flow worker count');
 
-  // Verify unified 2D Flow DAG renders all 3 flows simultaneously with SVG arrows and inter-flow tags.
+  // Verify redesigned ungrouped flat 2D Flow DAG renders all 3 flows simultaneously with zero cluster boxes or inter-flow arrows.
   const initialDagHTML = getEl('dag-canvas').innerHTML;
-  assert(initialDagHTML.includes('id="flow-cluster-f-1"') && initialDagHTML.includes('id="flow-cluster-f-2"') && initialDagHTML.includes('id="flow-cluster-f-3"'), 'all 3 flows rendered simultaneously on #dag-canvas');
-  assert(initialDagHTML.includes('<marker') && initialDagHTML.includes('flow-edge-intra') && initialDagHTML.includes('flow-edge-inter'), 'SVG markers, intra-flow edges, and inter-flow edges rendered');
-  assert(initialDagHTML.includes('#1 → #2') && initialDagHTML.includes('#2 → #3'), 'inter-flow sequence pill labels #1 -> #2 and #2 -> #3 rendered');
+  assert(!initialDagHTML.includes('flow-cluster'), 'ungrouped flat DAG renders zero .flow-cluster boxes');
+  assert(!initialDagHTML.includes('flow-edge-inter'), 'ungrouped flat DAG renders zero inter-flow edges');
+  assert(!initialDagHTML.includes('#1 → #2') && !initialDagHTML.includes('#2 → #3'), 'inter-flow sequence pill labels removed in flat DAG');
+  assert(initialDagHTML.includes('data-run-id="f-1"') && initialDagHTML.includes('data-run-id="f-2"') && initialDagHTML.includes('data-run-id="f-3"'), 'all 3 flows rendered simultaneously as independent tracks on #dag-canvas');
+  assert(initialDagHTML.includes('<marker') && initialDagHTML.includes('flow-edge-intra'), 'SVG markers and intra-flow edges rendered');
   assert(initialDagHTML.includes('Plan') && initialDagHTML.includes('Build') && initialDagHTML.includes('Deploy'), 'linear chain nodes rendered');
   assert(initialDagHTML.includes('Split') && initialDagHTML.includes('Branch A') && initialDagHTML.includes('Merge'), 'branching DAG nodes rendered');
 
@@ -1356,31 +1368,33 @@ async function flush(ticks = 12) {
   clickAction({ action: 'open-flow-run-menu' });
   assert(!getEl('popover-host').hidden && getEl('popover-host').innerHTML.includes('All flows (3)') && getEl('popover-host').innerHTML.includes('Cancelled Run'), 'flow run dropdown lists All flows (3) and Cancelled Run');
 
-  // Focus f-2 via select-flow-run -> focuses f-2 WITHOUT hiding sibling flows f-1 and f-3.
+  // Focus f-2 via select-flow-run -> adds .focused-run to f-2 nodes WITHOUT hiding sibling flows f-1 and f-3.
   clickAction({ action: 'select-flow-run', fid: 'f-2' });
   await flush(10);
   const dagHTML = getEl('dag-canvas').innerHTML;
-  assert(dagHTML.includes('flow-cluster focused" id="flow-cluster-f-2"'), 'select-flow-run focuses f-2 cluster');
-  assert(dagHTML.includes('id="flow-cluster-f-1"') && dagHTML.includes('id="flow-cluster-f-3"'), 'focusing f-2 keeps sibling flows f-1 and f-3 visible');
+  assert(!dagHTML.includes('flow-cluster'), 'focusing a run still renders zero .flow-cluster elements');
+  assert(!dagHTML.includes('flow-edge-inter'), 'focusing a run still renders zero inter-flow edges');
+  assert(/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-2"/.test(dagHTML), 'select-flow-run adds .focused-run to f-2 nodes');
+  assert(!/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-1"/.test(dagHTML) && !/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-3"/.test(dagHTML), 'sibling flows do not receive .focused-run');
+  assert(dagHTML.includes('data-run-id="f-1"') && dagHTML.includes('data-run-id="f-2"') && dagHTML.includes('data-run-id="f-3"'), 'focusing f-2 keeps sibling flows f-1 and f-3 visible');
   assert(dagHTML.includes('dag-node failed') && dagHTML.includes('INFRA ERROR'), 'infra_error node styled as failed with INFRA ERROR label');
   assert(dagHTML.includes('dag-node resolved') && dagHTML.includes('CANCELED'), 'canceled node styled as resolved with CANCELED label');
   assert(getEl('rail-flow-dot').className.includes('red') && !getEl('rail-flow-dot').hidden, 'unresolved infra_error highlights rail-flow-dot red');
 
-  // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...) — Desktop (strict L -> R)
+  // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...) — Desktop (flat 2-zone tracks, strict L -> R)
   const geoLayout = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: false, viewportWidth: 1280 });
-  assert.strictEqual(geoLayout.clusters.length, 3, '3 flow clusters laid out');
-  const f1Cluster = geoLayout.clusters.find(c => c.id === 'f-1');
-  const f1Xs = new Set(f1Cluster.nodes.map(n => Math.round(n.x)));
-  const f1Ys = new Set(f1Cluster.nodes.map(n => Math.round(n.y)));
-  assert(f1Xs.size >= 4 && f1Ys.size >= 2, 'desktop 4-node linear chain must be 2D non-collinear (distinct x >= 4 && distinct y >= 2)');
-  const clusterXs = new Set(geoLayout.clusters.map(c => Math.round(c.x)));
-  const clusterYs = new Set(geoLayout.clusters.map(c => Math.round(c.y)));
-  assert(clusterXs.size >= 3 && clusterYs.size >= 2, 'desktop 3 flows must be laid out strictly L->R with 2D stagger (distinct cluster x >= 3 && distinct cluster y >= 2)');
+  assert.strictEqual(geoLayout.clusters.length, 0, 'redesigned desktop flat DAG produces 0 clusters');
+  assert.strictEqual(geoLayout.interEdges.length, 0, 'redesigned desktop flat DAG produces 0 interEdges');
+  assert.strictEqual(geoLayout.tracks.length, 3, '3 independent flow tracks laid out');
+  assert.strictEqual(geoLayout.nodes.length, 11, 'all 11 nodes across 3 runs placed');
+  const f1Track = geoLayout.tracks.find(t => t.runId === 'f-1');
+  assert(f1Track && new Set(f1Track.nodes.map(n => Math.round(n.x))).size === 4, 'desktop 4-node linear track occupies 4 distinct columns');
+  assert.strictEqual(new Set(geoLayout.tracks.map(t => Math.round(t.y))).size, 3, 'desktop 3 tracks occupy 3 distinct vertical track lanes');
 
   const boxesOverlap = (a, b) => a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
-  for (let i = 0; i < geoLayout.clusters.length; i++) {
-    for (let j = i + 1; j < geoLayout.clusters.length; j++) {
-      assert(!boxesOverlap(geoLayout.clusters[i], geoLayout.clusters[j]), 'zero overlapping desktop cluster boxes');
+  for (let i = 0; i < geoLayout.tracks.length; i++) {
+    for (let j = i + 1; j < geoLayout.tracks.length; j++) {
+      assert(!boxesOverlap(geoLayout.tracks[i], geoLayout.tracks[j]), 'zero overlapping desktop track bounds');
     }
   }
   for (let i = 0; i < geoLayout.nodes.length; i++) {
@@ -1388,23 +1402,24 @@ async function flush(ticks = 12) {
       assert(!boxesOverlap(geoLayout.nodes[i], geoLayout.nodes[j]), 'zero overlapping desktop node boxes');
     }
   }
-  // Desktop: EVERY intra-flow edge is strictly Left -> Right (src.x < dst.x & src.right < dst.x)
+  // Desktop: EVERY intra-flow edge is strictly Left -> Right and never crosses right-to-left across NOW
   for (const e of geoLayout.intraEdges) {
     const src = geoLayout.nodesByKey[e.runId + ':' + e.from];
     const dst = geoLayout.nodesByKey[e.runId + ':' + e.to];
     assert(src.x < dst.x && src.right < dst.x, 'desktop intra-flow edge ' + e.from + '->' + e.to + ' must move strictly L->R');
+    assert(src.zone <= dst.zone, 'desktop edge ' + e.from + '->' + e.to + ' must never cross Zone 1 -> Zone 0');
   }
-  // Desktop: EVERY inter-flow arrow is strictly Left -> Right (cA.right < cB.x)
-  assert.strictEqual(geoLayout.interEdges.length, 2, 'desktop renders 2 inter-flow arrows for 3 flows');
-  for (let i = 0; i < geoLayout.clusters.length - 1; i++) {
-    assert(geoLayout.clusters[i].right < geoLayout.clusters[i + 1].x, 'desktop inter-flow clusters progress strictly L->R');
-  }
-  // Desktop full-span vertical NOW divider with zero node box intersection
+  // Desktop full-span vertical NOW divider with two-sided >= 40px clearance from every node & board edge
   assert(geoLayout.nowAnchor && geoLayout.nowAnchor.orientation === 'vertical', 'desktop nowAnchor must be vertical');
   assert.strictEqual(geoLayout.nowAnchor.y, 0, 'desktop nowAnchor spans from y=0');
   assert.strictEqual(geoLayout.nowAnchor.h, geoLayout.boardH, 'desktop nowAnchor spans full boardH');
+  assert(geoLayout.nowAnchor.x >= 40 && (geoLayout.boardW - geoLayout.nowAnchor.x) >= 40, 'desktop nowAnchor has >= 40px board edge clearance');
   for (const pn of geoLayout.nodes) {
-    assert(geoLayout.nowAnchor.x < pn.x || geoLayout.nowAnchor.x > pn.right, 'desktop vertical nowAnchor must not intersect node ' + pn.id);
+    if (pn.zone === 0) {
+      assert(geoLayout.nowAnchor.x - pn.right >= 40, 'desktop Zone 0 node ' + pn.id + ' sits strictly left of NOW with >= 40px clearance');
+    } else {
+      assert(pn.x - geoLayout.nowAnchor.x >= 40, 'desktop Zone 1 node ' + pn.id + ' sits strictly right of NOW with >= 40px clearance');
+    }
   }
 
   // Verify skip-edge b1 -> b3 in flowF3 routes strictly rightward & outside intermediate node boxes b2a and b2b.
@@ -1435,16 +1450,16 @@ async function flush(ticks = 12) {
 
   // Direct geometric oracle on AceLab.computeUnifiedFlowLayout(...) — Mobile (compact: true, strict T -> B)
   const mobLayout = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: true, viewportWidth: 412 });
-  assert.strictEqual(mobLayout.clusters.length, 3, 'mobile 3 flow clusters laid out');
-  const mobF1 = mobLayout.clusters.find(c => c.id === 'f-1');
-  const mobF1Xs = new Set(mobF1.nodes.map(n => Math.round(n.x)));
-  const mobF1Ys = new Set(mobF1.nodes.map(n => Math.round(n.y)));
-  assert(mobF1Ys.size >= 4 && mobF1Xs.size >= 2, 'mobile 4-node linear chain must be 2D non-collinear (distinct y >= 4 && distinct x >= 2)');
-  const mobClusterYs = new Set(mobLayout.clusters.map(c => Math.round(c.y)));
-  assert(mobClusterYs.size >= 3, 'mobile 3 flows must stack strictly T->B (distinct cluster y >= 3)');
-  for (let i = 0; i < mobLayout.clusters.length; i++) {
-    for (let j = i + 1; j < mobLayout.clusters.length; j++) {
-      assert(!boxesOverlap(mobLayout.clusters[i], mobLayout.clusters[j]), 'zero overlapping mobile cluster boxes');
+  assert.strictEqual(mobLayout.clusters.length, 0, 'redesigned mobile flat DAG produces 0 clusters');
+  assert.strictEqual(mobLayout.interEdges.length, 0, 'redesigned mobile flat DAG produces 0 interEdges');
+  assert.strictEqual(mobLayout.tracks.length, 3, 'mobile 3 independent tracks laid out');
+  assert.strictEqual(mobLayout.nodes.length, 11, 'mobile places all 11 nodes across 3 runs');
+  const mobF1 = mobLayout.tracks.find(t => t.runId === 'f-1');
+  assert(mobF1 && new Set(mobF1.nodes.map(n => Math.round(n.y))).size === 4, 'mobile 4-node linear track occupies 4 distinct rows');
+  assert.strictEqual(new Set(mobLayout.tracks.map(t => Math.round(t.x))).size, 3, 'mobile 3 tracks occupy 3 distinct horizontal track lanes');
+  for (let i = 0; i < mobLayout.tracks.length; i++) {
+    for (let j = i + 1; j < mobLayout.tracks.length; j++) {
+      assert(!boxesOverlap(mobLayout.tracks[i], mobLayout.tracks[j]), 'zero overlapping mobile track bounds');
     }
   }
   for (let i = 0; i < mobLayout.nodes.length; i++) {
@@ -1452,16 +1467,12 @@ async function flush(ticks = 12) {
       assert(!boxesOverlap(mobLayout.nodes[i], mobLayout.nodes[j]), 'zero overlapping mobile node boxes');
     }
   }
-  // Mobile: EVERY intra-flow edge is strictly Top -> Bottom (src.y < dst.y & src.bottom < dst.y)
+  // Mobile: EVERY intra-flow edge is strictly Top -> Bottom and never crosses Zone 1 -> Zone 0
   for (const e of mobLayout.intraEdges) {
     const src = mobLayout.nodesByKey[e.runId + ':' + e.from];
     const dst = mobLayout.nodesByKey[e.runId + ':' + e.to];
     assert(src.y < dst.y && src.bottom < dst.y, 'mobile intra-flow edge ' + e.from + '->' + e.to + ' must move strictly T->B');
-  }
-  // Mobile: EVERY inter-flow arrow is strictly Top -> Bottom (cA.bottom < cB.y)
-  assert.strictEqual(mobLayout.interEdges.length, 2, 'mobile renders 2 inter-flow arrows for 3 flows');
-  for (let i = 0; i < mobLayout.clusters.length - 1; i++) {
-    assert(mobLayout.clusters[i].bottom < mobLayout.clusters[i + 1].y, 'mobile inter-flow clusters progress strictly T->B');
+    assert(src.zone <= dst.zone, 'mobile edge ' + e.from + '->' + e.to + ' must never cross Zone 1 -> Zone 0');
   }
   // Mobile skip-edge b1 -> b3 routes strictly downward outside b2a and b2b
   const mobSkipEdge = mobLayout.intraEdges.find(e => e.runId === 'f-3' && e.from === 'b1' && e.to === 'b3');
@@ -1474,15 +1485,20 @@ async function flush(ticks = 12) {
     assert(!segIntersectsBox(a.x, a.y, b.x, b.y, mobB2a), 'mobile skip-edge b1->b3 must route outside b2a');
     assert(!segIntersectsBox(a.x, a.y, b.x, b.y, mobB2b), 'mobile skip-edge b1->b3 must route outside b2b');
   }
-  // Mobile full-span horizontal NOW divider with zero node box intersection
+  // Mobile full-span horizontal NOW divider with two-sided >= 28px clearance
   assert(mobLayout.nowAnchor && mobLayout.nowAnchor.orientation === 'horizontal', 'mobile nowAnchor must be horizontal');
   assert.strictEqual(mobLayout.nowAnchor.x, 0, 'mobile nowAnchor spans from x=0');
   assert.strictEqual(mobLayout.nowAnchor.w, mobLayout.boardW, 'mobile nowAnchor spans full boardW');
+  assert(mobLayout.nowAnchor.y >= 28 && (mobLayout.boardH - mobLayout.nowAnchor.y) >= 28, 'mobile nowAnchor has >= 28px board edge clearance');
   for (const pn of mobLayout.nodes) {
-    assert(mobLayout.nowAnchor.y < pn.y || mobLayout.nowAnchor.y > pn.bottom, 'mobile horizontal nowAnchor must not intersect node ' + pn.id);
+    if (pn.zone === 0) {
+      assert(mobLayout.nowAnchor.y - pn.bottom >= 28, 'mobile Zone 0 node ' + pn.id + ' sits strictly above NOW with >= 28px clearance');
+    } else {
+      assert(pn.y - mobLayout.nowAnchor.y >= 28, 'mobile Zone 1 node ' + pn.id + ' sits strictly below NOW with >= 28px clearance');
+    }
   }
 
-  // Verify placeAfter (all-done) and col-0/row-0 NOW anchors also have zero node box intersection
+  // Verify idle (all-done) NOW anchor sits strictly after all nodes with two-sided clearance
   const allDoneFlow = {
     id: 'f-done', title: 'All Done', status: 'done',
     nodes: [
@@ -1496,9 +1512,11 @@ async function flush(ticks = 12) {
     assert(doneLayout.nowAnchor, 'all-done flow still produces nowAnchor');
     for (const pn of doneLayout.nodes) {
       if (!isCompact) {
-        assert(doneLayout.nowAnchor.x > pn.right, 'desktop all-done nowAnchor placed after all nodes');
+        assert(doneLayout.nowAnchor.x - pn.right >= 40, 'desktop all-done nowAnchor placed after all nodes with >= 40px clearance');
+        assert(doneLayout.boardW - doneLayout.nowAnchor.x >= 40, 'desktop all-done nowAnchor keeps >= 40px right board clearance');
       } else {
-        assert(doneLayout.nowAnchor.y > pn.bottom, 'mobile all-done nowAnchor placed after all nodes');
+        assert(doneLayout.nowAnchor.y - pn.bottom >= 28, 'mobile all-done nowAnchor placed after all nodes with >= 28px clearance');
+        assert(doneLayout.boardH - doneLayout.nowAnchor.y >= 28, 'mobile all-done nowAnchor keeps >= 28px bottom board clearance');
       }
     }
   }
@@ -1512,9 +1530,10 @@ async function flush(ticks = 12) {
   ctx.window.innerWidth = 1280;
   clickView('flow');
   await flush(8);
+  const deskLayoutForCanvas = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: false, viewportWidth: 800, viewportHeight: 500 });
   const deskAnchor = ctx.window.AceLab.state.flowNowAnchor;
   assert(deskAnchor && deskAnchor.orientation === 'vertical', 'desktop flow view sets vertical flowNowAnchor');
-  const expectedDeskScroll = Math.max(0, Math.min(Math.max(0, geoLayout.boardW - 800), Math.round(deskAnchor.focusX - 400)));
+  const expectedDeskScroll = Math.max(0, Math.min(Math.max(0, deskLayoutForCanvas.boardW - 800), Math.round(deskAnchor.focusX - 400)));
   assert.strictEqual(dagCanvas.scrollLeft, expectedDeskScroll, 'opening desktop Flow view auto-scrolls #dag-canvas.scrollLeft to NOW');
   assert(!getEl('nowBtn').classList.contains('show'), '#nowBtn hidden while centered on NOW');
 
@@ -1527,8 +1546,8 @@ async function flush(ticks = 12) {
   assert.strictEqual(dagCanvas.scrollLeft, 0, 'background renderFlowView preserves user scrollLeft === 0');
   assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === 'NOW →', 'background renderFlowView keeps #nowBtn directional label');
 
-  // Scroll past NOW to the right -> #nowBtnLabel updates to '← NOW' (using real geoLayout without mutating nowAnchor)
-  dagCanvas.scrollLeft = Math.max(0, geoLayout.boardW - 800);
+  // Scroll past NOW to the right -> #nowBtnLabel updates to '← NOW' (using real board width without mutating nowAnchor)
+  dagCanvas.scrollLeft = Math.max(0, deskLayoutForCanvas.boardW - 800);
   dagCanvas.dispatch('scroll', {});
   assert(getEl('nowBtn').classList.contains('show'), '#nowBtn visible after scrolling past NOW to the right');
   assert.strictEqual(getEl('nowBtnLabel').textContent, '← NOW', '#nowBtnLabel shows ← NOW when NOW is to the left');
@@ -1544,22 +1563,21 @@ async function flush(ticks = 12) {
   assert(getEl('dag-canvas').innerHTML.includes('class="now-divider" id="now-divider"'), 'desktop renders vertical .now-divider');
   ctx.window.innerWidth = 412;
   dagCanvas.clientWidth = 390;
-  dagCanvas.clientHeight = 420;
+  dagCanvas.clientHeight = 280;
   ctx.window.AceLab.handleFlowViewportResize();
   assert(getEl('dag-canvas').innerHTML.includes('class="now-divider horizontal" id="now-divider"'), 'crossing <= 640px switches #now-divider to .horizontal');
+  const mobLayoutForCanvas = ctx.window.AceLab.computeUnifiedFlowLayout([flowF1, flowF2, flowF3], { compact: true, viewportWidth: 390, viewportHeight: 280 });
   const mobAnchor = ctx.window.AceLab.state.flowNowAnchor;
   assert(mobAnchor && mobAnchor.orientation === 'horizontal', 'mobile resize updates flowNowAnchor to horizontal');
-  const expectedMobScrollTop = Math.max(0, Math.min(Math.max(0, mobLayout.boardH - 420), Math.round(mobAnchor.focusY - 210)));
+  const expectedMobScrollTop = Math.max(0, Math.min(Math.max(0, mobLayoutForCanvas.boardH - 280), Math.round(mobAnchor.focusY - 140)));
   assert.strictEqual(dagCanvas.scrollTop, expectedMobScrollTop, 'mobile Flow view centers #dag-canvas.scrollTop on horizontal NOW');
   // Mobile scroll away -> shows '↓ NOW' when scrolled to top, '↑ NOW' when scrolled past NOW
   dagCanvas.scrollTop = 0;
   dagCanvas.dispatch('scroll', {});
   assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === '↓ NOW', 'mobile #nowBtnLabel shows ↓ NOW when scrolled above NOW');
-  ctx.window.AceLab.state.flowNowAnchor = { ...mobAnchor, y: 120, focusY: 120 };
-  dagCanvas.scrollTop = 600;
+  dagCanvas.scrollTop = Math.max(0, mobLayoutForCanvas.boardH - 280);
   dagCanvas.dispatch('scroll', {});
   assert(getEl('nowBtn').classList.contains('show') && getEl('nowBtnLabel').textContent === '↑ NOW', 'mobile #nowBtnLabel shows ↑ NOW when scrolled below NOW');
-  ctx.window.AceLab.state.flowNowAnchor = mobAnchor;
   // Cross back to desktop (> 640px) and back to 412 for remaining smoke assertions
   ctx.window.innerWidth = 1280;
   ctx.window.AceLab.handleFlowViewportResize();
@@ -1567,29 +1585,28 @@ async function flush(ticks = 12) {
   ctx.window.innerWidth = 412;
   ctx.window.AceLab.handleFlowViewportResize();
 
-  // Verify 2-node linear chain diagonal step, 2-flow stagger, >3-node wave split, and same-column skip-edge side-gutter.
+  // Verify disconnected components within a run split into independent flat tracks with zero cluster boxes.
   const twoFlowLayout = ctx.window.AceLab.computeUnifiedFlowLayout([
     { id: 'lin2', title: 'Two Step', nodes: [{ id: 'a', wave_index: 1, title: 'A', status: 'done' }, { id: 'b', wave_index: 2, title: 'B', status: 'pending' }], edges: [{ from: 'a', to: 'b' }] },
-    { id: 'colskip', title: 'Wave Split & Col Skip', nodes: [
+    { id: 'colskip', title: 'Multi Component', nodes: [
       { id: 'w1', wave_index: 1, title: 'W1', status: 'done' },
       { id: 'w2', wave_index: 1, title: 'W2', status: 'done' },
       { id: 'w3', wave_index: 1, title: 'W3', status: 'running' },
       { id: 'w4', wave_index: 1, title: 'W4', status: 'pending' }
     ], edges: [{ from: 'w1', to: 'w3' }] }
   ], { compact: false, viewportWidth: 1280 });
-  assert.strictEqual(new Set(twoFlowLayout.clusters.map(c => Math.round(c.x))).size, 2, '2 flows have distinct cluster X');
-  assert.strictEqual(new Set(twoFlowLayout.clusters.map(c => Math.round(c.y))).size, 2, '2 flows have distinct cluster Y via row-0 stagger');
-  const lin2Cluster = twoFlowLayout.clusters.find(c => c.id === 'lin2');
-  assert.strictEqual(new Set(lin2Cluster.nodes.map(n => Math.round(n.x))).size, 2, '2-node linear chain has 2 distinct X');
-  assert.strictEqual(new Set(lin2Cluster.nodes.map(n => Math.round(n.y))).size, 2, '2-node linear chain has 2 distinct Y via diagonal step');
-  const colSkipCluster = twoFlowLayout.clusters.find(c => c.id === 'colskip');
-  assert.strictEqual(new Set(colSkipCluster.nodes.map(n => Math.round(n.x))).size, 2, 'wave with 4 nodes splits into 2 sub-columns (MAX_NODES_PER_COL=3)');
-  const colSkipEdge = twoFlowLayout.intraEdges.find(e => e.runId === 'colskip' && e.from === 'w1' && e.to === 'w3');
-  const w2Box = twoFlowLayout.nodesByKey['colskip:w2'];
-  assert(colSkipEdge && colSkipEdge.kind === 'ortho-side', 'same-column skip-edge uses side-gutter routing');
-  for (let i = 0; i < colSkipEdge.points.length - 1; i++) {
-    const a = colSkipEdge.points[i], b = colSkipEdge.points[i + 1];
-    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, w2Box), 'same-column skip-edge w1->w3 must route outside middle node w2');
+  assert.strictEqual(twoFlowLayout.clusters.length, 0, 'twoFlowLayout has 0 clusters');
+  assert.strictEqual(twoFlowLayout.interEdges.length, 0, 'twoFlowLayout has 0 interEdges');
+  assert.strictEqual(twoFlowLayout.tracks.filter(t => t.runId === 'colskip').length, 3, 'disconnected components in colskip split into 3 independent tracks');
+  assert.strictEqual(twoFlowLayout.tracks.length, 4, 'total 4 independent tracks across 2 runs');
+  assert(twoFlowLayout.nodesByKey['lin2:a'].right + 40 <= twoFlowLayout.nowAnchor.x, 'lin2:a sits left of NOW');
+  assert(twoFlowLayout.nodesByKey['lin2:b'].x - 40 >= twoFlowLayout.nowAnchor.x, 'lin2:b sits right of NOW');
+  assert(twoFlowLayout.nodesByKey['colskip:w1'].right + 40 <= twoFlowLayout.nowAnchor.x, 'colskip:w1 sits left of NOW');
+  assert(twoFlowLayout.nodesByKey['colskip:w3'].x - 40 >= twoFlowLayout.nowAnchor.x, 'colskip:w3 sits right of NOW');
+  for (let i = 0; i < twoFlowLayout.nodes.length; i++) {
+    for (let j = i + 1; j < twoFlowLayout.nodes.length; j++) {
+      assert(!boxesOverlap(twoFlowLayout.nodes[i], twoFlowLayout.nodes[j]), 'zero overlapping nodes in multi-component layout');
+    }
   }
 
   // Inspect nodes across DIFFERENT flows (f-2 and f-1) and right-click context menus across flows.
@@ -8125,5 +8142,1507 @@ async function flush(ticks = 16) {
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA settings scroll, concurrency, and project manager test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPAFlowRedesignGeometryAndBehavior(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, err := fs.ReadFile(staticFS, scriptRel)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, err)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, err)
+		}
+		if err := os.WriteFile(dst, jsBytes, 0o600); err != nil {
+			t.Fatalf("write %s: %v", scriptRel, err)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+const elements = new Map();
+let activeDocumentEl = null;
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  let rawHTML = '';
+  return {
+    id, tagName: tag.toUpperCase(), value: '', textContent: '', placeholder: '', hidden: false,
+    disabled: false, style: { width: '', height: '', setProperty() {} }, dataset: {},
+    scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 500, clientWidth: 1000,
+    selectionStart: 0, selectionEnd: 0, focusCalls: 0, selectionRangeCalls: [],
+    classList: makeClassList(), className: '',
+    get innerHTML() { return rawHTML; },
+    set innerHTML(v) {
+      rawHTML = String(v ?? '');
+      if (this._onInnerHTML) this._onInnerHTML(rawHTML);
+    },
+    scrollTo(opts) {
+      if (opts && typeof opts === 'object') {
+        if (typeof opts.left === 'number') this.scrollLeft = opts.left;
+        if (typeof opts.top === 'number') this.scrollTop = opts.top;
+      }
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() { this.focusCalls++; activeDocumentEl = this; },
+    setSelectionRange(start, end) {
+      this.selectionStart = start;
+      this.selectionEnd = end;
+      this.selectionRangeCalls.push([start, end]);
+    },
+    select() {},
+    click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: this.clientWidth || 360, top: 0, bottom: this.clientHeight || 280, width: this.clientWidth || 360, height: this.clientHeight || 280 }; },
+    scrollIntoView() {}
+  };
+}
+
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+// Wire realistic #flow-filter-group buttons for syncFlowFilterButtons().
+const filterBtnAll = makeEl('flow-filter-all', 'button');
+filterBtnAll.dataset = { action: 'flow-set-filter', filter: 'all' };
+filterBtnAll.classList.add('active');
+filterBtnAll.setAttribute('aria-checked', 'true');
+const filterBtnActive = makeEl('flow-filter-active', 'button');
+filterBtnActive.dataset = { action: 'flow-set-filter', filter: 'active' };
+filterBtnActive.setAttribute('aria-checked', 'false');
+const filterBtnFailed = makeEl('flow-filter-failed', 'button');
+filterBtnFailed.dataset = { action: 'flow-set-filter', filter: 'failed' };
+filterBtnFailed.setAttribute('aria-checked', 'false');
+const filterGroup = getEl('flow-filter-group');
+filterGroup.querySelectorAll = (sel) => sel === '[data-action="flow-set-filter"]' ? [filterBtnAll, filterBtnActive, filterBtnFailed] : [];
+
+// Simulate browser DOM destruction/recreation of #node-steer-in when #node-inspector.innerHTML is replaced.
+const inspectorEl = getEl('node-inspector');
+inspectorEl._onInnerHTML = (html) => {
+  const prev = elements.get('node-steer-in');
+  if (prev && activeDocumentEl === prev) {
+    activeDocumentEl = null;
+  }
+  if (html.includes('id="node-steer-in"')) {
+    elements.set('node-steer-in', makeEl('node-steer-in', 'input'));
+  } else {
+    elements.delete('node-steer-in');
+  }
+};
+
+const listeners = {};
+const calls = [];
+const clipboardWrites = [];
+const storageMap = new Map();
+let flowsFixture = [];
+let createdFlowSeq = 0;
+let nodeDetailHandler = null;
+
+const fixtureProjects = [
+  { id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 },
+  { id: 'proj-b', monogram: 'BET', display_name: 'beta', accent_token: 'blue', pinned_rank: 2, session_count: 0, needs_attention_count: 0 }
+];
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error, Promise,
+  localStorage: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); }
+  },
+  navigator: {
+    clipboard: {
+      writeText: async (txt) => { clipboardWrites.push(String(txt)); }
+    }
+  },
+  WebSocket: class FakeWS {
+    constructor(url) { this.url = url; this.readyState = 1; }
+    addEventListener() {}
+    close() { this.readyState = 3; }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1,
+  clearTimeout: () => {},
+  setInterval: () => 1,
+  clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body;
+    calls.push({ kind: 'fetch', method, url, body });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj,
+      text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: fixtureProjects,
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 3, running: 1 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: flowsFixture,
+        events_delta: [], latest_seq: 1
+      });
+    }
+    if (url === '/api/v1/ops') {
+      return makeResp(200, { incidents: [], reversible_facts: [], knowledge_flags: {}, engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} } });
+    }
+    if (url === '/api/v1/flows?include_graph=true') {
+      return makeResp(200, { flows: flowsFixture });
+    }
+    if (url === '/api/v1/flows' && method === 'POST') {
+      const parsed = JSON.parse(body || '{}');
+      const id = 'f-quick-' + (++createdFlowSeq);
+      const created = {
+        id,
+        title: parsed.title || 'Quick Flow',
+        primary_project_id: parsed.primary_project_id || null,
+        status: 'running',
+        current_wave: 1,
+        total_waves: 1,
+        created_at: 5000 + createdFlowSeq,
+        nodes: (parsed.nodes || []).map((n) => ({ ...n, status: 'running', wave_index: 1, resolution_state: 'unresolved' })),
+        edges: []
+      };
+      flowsFixture = flowsFixture.concat([created]);
+      return makeResp(201, created);
+    }
+    const nodeMatch = /^\/api\/v1\/flows\/([^/]+)\/nodes\/([^/]+)$/.exec(url);
+    if (nodeMatch && method === 'GET') {
+      const runId = decodeURIComponent(nodeMatch[1]);
+      const nodeId = decodeURIComponent(nodeMatch[2]);
+      if (nodeDetailHandler) {
+        const res = await nodeDetailHandler(runId, nodeId);
+        return makeResp(200, res);
+      }
+      const run = flowsFixture.find(f => f.id === runId);
+      const nd = run && Array.isArray(run.nodes) ? run.nodes.find(n => n.id === nodeId) : null;
+      return makeResp(200, nd ? { node: { ...nd, run_id: runId } } : {});
+    }
+    if (url.startsWith('/api/v1/flows/') && method === 'GET') {
+      const fid = decodeURIComponent(url.slice('/api/v1/flows/'.length));
+      const hit = flowsFixture.find(f => f.id === fid);
+      return makeResp(hit ? 200 : 404, hit || { error: { code: 'not_found', message: 'not found' } });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    get activeElement() { return activeDocumentEl; },
+    set activeElement(v) { activeDocumentEl = v; },
+    getElementById: (id) => {
+      if (id === 'node-steer-in') return elements.get('node-steer-in') || null;
+      return getEl(id);
+    },
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    visualViewport: { height: 800, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 12) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+(async () => {
+  await flush(12);
+  const AceLab = ctx.window.AceLab;
+  const clickHandlers = listeners.click || [];
+  const clickAction = (dataset) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? { dataset } : null }
+  }));
+  const boxesOverlap = (a, b) => a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
+
+  // =========================================================================
+  // 1. 2-Zone NOW Line Oracle (Desktop + Mobile): Empty, Idle, All-Active, Mixed + Forward Closure
+  // =========================================================================
+
+  // 1a. 0-node empty flow run -> nowAnchor === null and #now-divider has hidden.
+  const emptyRun = { id: 'f-empty', title: 'Empty Run', status: 'queued', created_at: 10, nodes: [], edges: [] };
+  for (const compact of [false, true]) {
+    const l = AceLab.computeUnifiedFlowLayout([emptyRun], { compact, viewportWidth: compact ? 412 : 1280, viewportHeight: 600 });
+    assert.strictEqual(l.nowAnchor, null, '0-node run must produce nowAnchor === null (compact=' + compact + ')');
+    assert.strictEqual(l.tracks.length, 0, '0-node run has 0 tracks');
+    assert.strictEqual(l.clusters.length, 0, '0-node run has 0 clusters');
+    assert.strictEqual(l.interEdges.length, 0, '0-node run has 0 interEdges');
+  }
+  AceLab.state.view = 'flow';
+  AceLab.state.allFlows = [emptyRun];
+  AceLab.state.flowsByID = { 'f-empty': emptyRun };
+  AceLab.renderFlowView();
+  assert.strictEqual(AceLab.state.flowNowAnchor, null, 'empty flow view sets flowNowAnchor === null');
+  assert(getEl('dag-canvas').innerHTML.includes('id="now-divider" hidden'), 'empty flow run hides #now-divider');
+  assert(!getEl('dag-canvas').innerHTML.includes('flow-cluster'), 'empty flow view renders zero .flow-cluster');
+
+  // 1b. Idle (all terminal nodes: done, canceled, skipped, acked failed, acked infra_error).
+  const idleRun = {
+    id: 'f-idle', title: 'All Terminal', status: 'done', created_at: 20,
+    nodes: [
+      { id: 't1', kind: 'agent', wave_index: 1, title: 'Done1', status: 'done', resolution_state: 'unresolved' },
+      { id: 't2', kind: 'exec', wave_index: 2, title: 'AckFailed', status: 'failed', resolution_state: 'acked' },
+      { id: 't3', kind: 'agent', wave_index: 2, title: 'Skipped', status: 'skipped', resolution_state: 'unresolved' },
+      { id: 't4', kind: 'agent', wave_index: 3, title: 'Canceled', status: 'canceled', resolution_state: 'unresolved' },
+      { id: 't5', kind: 'exec', wave_index: 3, title: 'AckInfra', status: 'infra_error', resolution_state: 'acked' }
+    ],
+    edges: [
+      { from: 't1', to: 't2' },
+      { from: 't1', to: 't3' },
+      { from: 't2', to: 't4' },
+      { from: 't3', to: 't5' }
+    ]
+  };
+  for (const compact of [false, true]) {
+    const l = AceLab.computeUnifiedFlowLayout([idleRun], { compact, viewportWidth: compact ? 412 : 1000, viewportHeight: 600 });
+    assert.strictEqual(l.clusters.length, 0, 'idle layout has 0 clusters');
+    assert.strictEqual(l.interEdges.length, 0, 'idle layout has 0 interEdges');
+    assert(l.nowAnchor !== null, 'idle layout produces non-null nowAnchor');
+    assert.strictEqual(l.nodes.length, 5, 'idle layout places all 5 terminal nodes');
+    for (const pn of l.nodes) {
+      assert.strictEqual(pn.zone, 0, 'idle node ' + pn.id + ' must be in Zone 0');
+      assert(pn.col <= -1, 'idle node ' + pn.id + ' col must be <= -1');
+      if (!compact) {
+        assert(l.nowAnchor.x - pn.right >= 40, 'desktop idle node ' + pn.id + ' strictly LEFT of NOW with >= 40px clearance');
+      } else {
+        assert(l.nowAnchor.y - pn.bottom >= 28, 'mobile idle node ' + pn.id + ' strictly ABOVE NOW with >= 28px clearance');
+      }
+    }
+    if (!compact) {
+      assert(l.nowAnchor.x >= 40 && (l.boardW - l.nowAnchor.x) >= 40, 'desktop idle NOW has two-sided >= 40px board clearance');
+    } else {
+      assert(l.nowAnchor.y >= 28 && (l.boardH - l.nowAnchor.y) >= 28, 'mobile idle NOW has two-sided >= 28px board clearance');
+    }
+    for (const e of l.intraEdges) {
+      const s = l.nodesByKey[e.runId + ':' + e.from];
+      const d = l.nodesByKey[e.runId + ':' + e.to];
+      if (!compact) assert(s.right < d.x, 'desktop idle edge strictly L->R');
+      else assert(s.bottom < d.y, 'mobile idle edge strictly T->B');
+    }
+  }
+
+  // 1c. All-Active (only running / queued / unresolved failed / unresolved infra_error).
+  const allActiveRun = {
+    id: 'f-all-active', title: 'All Active', status: 'running', created_at: 30,
+    nodes: [
+      { id: 'a1', kind: 'agent', wave_index: 1, title: 'RunA', status: 'running', resolution_state: 'unresolved' },
+      { id: 'a2', kind: 'exec', wave_index: 1, title: 'FailUnres', status: 'failed', resolution_state: 'unresolved' },
+      { id: 'a3', kind: 'exec', wave_index: 2, title: 'QueuedB', status: 'queued', resolution_state: 'unresolved' },
+      { id: 'a4', kind: 'agent', wave_index: 2, title: 'InfraUnres', status: 'infra_error', resolution_state: 'unresolved' }
+    ],
+    edges: [
+      { from: 'a1', to: 'a3' },
+      { from: 'a2', to: 'a4' }
+    ]
+  };
+  for (const compact of [false, true]) {
+    const l = AceLab.computeUnifiedFlowLayout([allActiveRun], { compact, viewportWidth: compact ? 412 : 1000, viewportHeight: 600 });
+    assert.strictEqual(l.clusters.length, 0, 'all-active layout has 0 clusters');
+    assert.strictEqual(l.interEdges.length, 0, 'all-active layout has 0 interEdges');
+    assert(l.nowAnchor !== null, 'all-active layout produces non-null nowAnchor');
+    assert.strictEqual(l.nodes.length, 4, 'all-active layout places all 4 active nodes');
+    for (const pn of l.nodes) {
+      assert.strictEqual(pn.zone, 1, 'all-active node ' + pn.id + ' must be in Zone 1');
+      assert(pn.col >= 0, 'all-active node ' + pn.id + ' col must be >= 0');
+      if (!compact) {
+        assert(pn.x - l.nowAnchor.x >= 40, 'desktop all-active node ' + pn.id + ' strictly RIGHT of NOW with >= 40px clearance');
+      } else {
+        assert(pn.y - l.nowAnchor.y >= 28, 'mobile all-active node ' + pn.id + ' strictly BELOW NOW with >= 28px clearance');
+      }
+    }
+    if (!compact) {
+      assert(l.nowAnchor.x >= 40 && (l.boardW - l.nowAnchor.x) >= 40, 'desktop all-active NOW has two-sided >= 40px board clearance');
+    } else {
+      assert(l.nowAnchor.y >= 28 && (l.boardH - l.nowAnchor.y) >= 28, 'mobile all-active NOW has two-sided >= 28px board clearance');
+    }
+  }
+
+  // 1d. Mixed (Zone 0 + Zone 1 + forward topological closure: done/skipped/canceled descendants of active nodes forced into Zone 1).
+  const mixedClosureRun = {
+    id: 'f-mixed', title: 'Mixed Forward Closure', status: 'running', created_at: 40,
+    nodes: [
+      { id: 'm0', kind: 'agent', wave_index: 1, title: 'M0 Done', status: 'done', resolution_state: 'unresolved' },
+      { id: 'm1', kind: 'agent', wave_index: 2, title: 'M1 Done', status: 'done', resolution_state: 'unresolved' },
+      { id: 'm2', kind: 'agent', wave_index: 3, title: 'M2 Running', status: 'running', resolution_state: 'unresolved' },
+      { id: 'm3', kind: 'exec', wave_index: 4, title: 'M3 DoneDesc', status: 'done', resolution_state: 'unresolved' },
+      { id: 'm4', kind: 'agent', wave_index: 5, title: 'M4 SkipDesc', status: 'skipped', resolution_state: 'unresolved' },
+      { id: 'm5', kind: 'exec', wave_index: 2, title: 'M5 AckFail', status: 'failed', resolution_state: 'acked' },
+      { id: 'm6', kind: 'agent', wave_index: 3, title: 'M6 Queued', status: 'queued', resolution_state: 'unresolved' },
+      { id: 'm7', kind: 'exec', wave_index: 3, title: 'M7 UnresFail', status: 'failed', resolution_state: 'unresolved' },
+      { id: 'm8', kind: 'agent', wave_index: 4, title: 'M8 CancelDesc', status: 'canceled', resolution_state: 'unresolved' }
+    ],
+    edges: [
+      { from: 'm0', to: 'm1' },
+      { from: 'm1', to: 'm2' },
+      { from: 'm2', to: 'm3' },
+      { from: 'm3', to: 'm4' },
+      { from: 'm0', to: 'm5' },
+      { from: 'm5', to: 'm6' },
+      { from: 'm1', to: 'm7' },
+      { from: 'm7', to: 'm8' }
+    ]
+  };
+  const expectedZ0 = new Set(['m0', 'm1', 'm5']);
+  const expectedZ1 = new Set(['m2', 'm3', 'm4', 'm6', 'm7', 'm8']);
+  for (const compact of [false, true]) {
+    const l = AceLab.computeUnifiedFlowLayout([mixedClosureRun], { compact, viewportWidth: compact ? 412 : 1280, viewportHeight: 600 });
+    assert.strictEqual(l.clusters.length, 0, 'mixed layout has 0 clusters');
+    assert.strictEqual(l.interEdges.length, 0, 'mixed layout has 0 interEdges');
+    assert(l.nowAnchor !== null, 'mixed layout has non-null nowAnchor');
+    for (const pn of l.nodes) {
+      if (expectedZ0.has(pn.id)) {
+        assert.strictEqual(pn.zone, 0, pn.id + ' must remain in Zone 0');
+        if (!compact) assert(l.nowAnchor.x - pn.right >= 40, 'desktop Zone 0 ' + pn.id + ' >= 40px left of NOW');
+        else assert(l.nowAnchor.y - pn.bottom >= 28, 'mobile Zone 0 ' + pn.id + ' >= 28px above NOW');
+      } else {
+        assert(expectedZ1.has(pn.id), 'unexpected node ' + pn.id);
+        assert.strictEqual(pn.zone, 1, pn.id + ' (including forward-closure descendants) must be in Zone 1');
+        if (!compact) assert(pn.x - l.nowAnchor.x >= 40, 'desktop Zone 1 ' + pn.id + ' >= 40px right of NOW');
+        else assert(pn.y - l.nowAnchor.y >= 28, 'mobile Zone 1 ' + pn.id + ' >= 28px below NOW');
+      }
+    }
+    if (!compact) {
+      assert(l.nowAnchor.x >= 40 && (l.boardW - l.nowAnchor.x) >= 40, 'desktop mixed NOW has two-sided >= 40px clearance');
+    } else {
+      assert(l.nowAnchor.y >= 28 && (l.boardH - l.nowAnchor.y) >= 28, 'mobile mixed NOW has two-sided >= 28px clearance');
+    }
+    for (let i = 0; i < l.nodes.length; i++) {
+      for (let j = i + 1; j < l.nodes.length; j++) {
+        assert(!boxesOverlap(l.nodes[i], l.nodes[j]), 'zero overlapping nodes in mixed layout');
+      }
+    }
+    for (const e of l.intraEdges) {
+      const s = l.nodesByKey[e.runId + ':' + e.from];
+      const d = l.nodesByKey[e.runId + ':' + e.to];
+      assert(s.zone <= d.zone, 'edge ' + e.from + '->' + e.to + ' must NEVER cross Zone 1 -> Zone 0');
+      if (!compact) {
+        assert(s.right < d.x, 'desktop mixed edge ' + e.from + '->' + e.to + ' strictly L->R (zero right-to-left across NOW)');
+      } else {
+        assert(s.bottom < d.y, 'mobile mixed edge ' + e.from + '->' + e.to + ' strictly T->B');
+      }
+    }
+  }
+  // =========================================================================
+  // 2. Desktop Full-Height Board & Optical Vertical Centering
+  // =========================================================================
+  const shortRun = {
+    id: 'f-short', title: 'Short Track', status: 'running', created_at: 50,
+    nodes: [
+      { id: 's1', kind: 'agent', wave_index: 1, title: 'S1', status: 'done' },
+      { id: 's2', kind: 'exec', wave_index: 2, title: 'S2', status: 'running' }
+    ],
+    edges: [{ from: 's1', to: 's2' }]
+  };
+  const opticalLayout = AceLab.computeUnifiedFlowLayout([shortRun], { compact: false, viewportWidth: 1000, viewportHeight: 800 });
+  assert(opticalLayout.boardH >= 800, 'desktop short track boardH >= 800 (got ' + opticalLayout.boardH + ')');
+  assert.strictEqual(opticalLayout.boardH, 800, 'desktop short track expands to exact viewportHeight 800');
+  assert.strictEqual(opticalLayout.nowAnchor.y, 0, 'desktop NOW divider starts at y=0');
+  assert.strictEqual(opticalLayout.nowAnchor.h, 800, 'desktop NOW divider spans full height >= 800');
+  const s1Pos = opticalLayout.nodesByKey['f-short:s1'];
+  const s2Pos = opticalLayout.nodesByKey['f-short:s2'];
+  assert(s1Pos.y > 24 && s2Pos.y > 24, 'short track nodes optically shifted downward (y > 24), got ' + s1Pos.y);
+  assert.strictEqual(s1Pos.y, 300, 'exact 0.42 optical shift places 86px node at y=300 in 800px board');
+  assert.strictEqual(s2Pos.y, 300, 'sibling node on same track shares optically shifted y=300');
+  assert.strictEqual(opticalLayout.intraEdges[0].points[0].y, s1Pos.cy, 'post-shift edge y matches shifted node cy');
+
+  const dagCanvas = getEl('dag-canvas');
+  dagCanvas.clientWidth = 1000;
+  dagCanvas.clientHeight = 800;
+  ctx.window.innerWidth = 1280;
+  AceLab.state.allFlows = [shortRun];
+  AceLab.state.flowsByID = { 'f-short': shortRun };
+  AceLab.renderFlowView();
+  const optHTML = dagCanvas.innerHTML;
+  assert(optHTML.includes('height:800px;'), 'rendered .flow-board spans full 800px height');
+  assert(optHTML.includes('top:0px;bottom:0px;'), 'rendered vertical #now-divider spans full height (top:0px;bottom:0px;)');
+
+  // =========================================================================
+  // 3. Track-Level Status Filters (all / active / failed) & Disconnected Components
+  // =========================================================================
+  const splitRun = {
+    id: 'f-split', title: 'Multi-Component Run', status: 'running', created_at: 100,
+    nodes: [
+      { id: 'act-1', kind: 'agent', wave_index: 1, title: 'ActiveUpstreamDone', status: 'done' },
+      { id: 'act-2', kind: 'agent', wave_index: 2, title: 'ActiveRunning', status: 'running' },
+      { id: 'idle-1', kind: 'agent', wave_index: 1, title: 'IdleDone1', status: 'done' },
+      { id: 'idle-2', kind: 'exec', wave_index: 2, title: 'IdleDone2', status: 'done' }
+    ],
+    edges: [
+      { from: 'act-1', to: 'act-2' },
+      { from: 'idle-1', to: 'idle-2' }
+    ]
+  };
+  const failRun = {
+    id: 'f-fail', title: 'Failed Track Run', status: 'failed', created_at: 90,
+    nodes: [
+      { id: 'fl-1', kind: 'agent', wave_index: 1, title: 'FailUpstreamDone', status: 'done' },
+      { id: 'fl-2', kind: 'exec', wave_index: 2, title: 'FailStep', status: 'failed', resolution_state: 'unresolved' },
+      { id: 'fl-3', kind: 'agent', wave_index: 3, title: 'FailDownstream', status: 'queued' }
+    ],
+    edges: [
+      { from: 'fl-1', to: 'fl-2' },
+      { from: 'fl-2', to: 'fl-3' }
+    ]
+  };
+
+  AceLab.state.allFlows = [failRun, splitRun];
+  AceLab.state.flowsByID = { 'f-fail': failRun, 'f-split': splitRun };
+  AceLab.state.flowStatusFilter = 'all';
+  AceLab.renderFlowView();
+
+  const allFilterLayout = AceLab.computeUnifiedFlowLayout([failRun, splitRun], { compact: false, statusFilter: 'all' });
+  assert.strictEqual(allFilterLayout.totalTrackCount, 3, '2 runs with 1 split run produce 3 total independent tracks');
+  assert.strictEqual(allFilterLayout.visibleTrackCount, 3, 'filter=all shows all 3 tracks');
+  assert.strictEqual(allFilterLayout.tracks.filter(t => t.runId === 'f-split').length, 2, 'disconnected components in f-split split into 2 independent tracks');
+  assert.strictEqual(allFilterLayout.tracks[0].hasZone1, true, 'active tracks sort above idle tracks');
+  assert.strictEqual(allFilterLayout.tracks[2].hasZone1, false, 'idle track sorts last');
+
+  // Filter -> active: keeps ENTIRE matching tracks (including done upstream nodes & edges) and hides idle track.
+  clickAction({ action: 'flow-set-filter', filter: 'active' });
+  assert.strictEqual(AceLab.state.flowStatusFilter, 'active', 'flow-set-filter updates state to active');
+  assert.strictEqual(filterBtnActive.classList.contains('active'), true, 'active filter button has .active');
+  assert.strictEqual(filterBtnActive.getAttribute('aria-checked'), 'true', 'active filter button aria-checked=true');
+  assert.strictEqual(filterBtnAll.getAttribute('aria-checked'), 'false', 'all filter button aria-checked=false');
+  const activeCanvasHTML = dagCanvas.innerHTML;
+  assert(activeCanvasHTML.includes('ActiveUpstreamDone') && activeCanvasHTML.includes('ActiveRunning'), 'active filter retains entire active track including done upstream node');
+  assert(activeCanvasHTML.includes('FailUpstreamDone') && activeCanvasHTML.includes('FailStep') && activeCanvasHTML.includes('FailDownstream'), 'active filter retains entire unresolved-failed track including done upstream node');
+  assert(activeCanvasHTML.includes('data-from="act-1" data-to="act-2"'), 'active filter retains intact edges for active track');
+  assert(activeCanvasHTML.includes('data-from="fl-1" data-to="fl-2"'), 'active filter retains intact edges for failed track');
+  assert(!activeCanvasHTML.includes('IdleDone1') && !activeCanvasHTML.includes('IdleDone2'), 'active filter hides pure-idle track completely');
+  assert(getEl('flow-run-meta').textContent.includes('2/3 tracks'), 'meta label displays 2/3 tracks under active filter');
+
+  // Filter -> failed: keeps ONLY the failed track with its done upstream & edges intact.
+  clickAction({ action: 'flow-set-filter', filter: 'failed' });
+  assert.strictEqual(AceLab.state.flowStatusFilter, 'failed', 'flow-set-filter updates state to failed');
+  assert.strictEqual(filterBtnFailed.getAttribute('aria-checked'), 'true', 'failed filter button aria-checked=true');
+  const failedCanvasHTML = dagCanvas.innerHTML;
+  assert(failedCanvasHTML.includes('FailUpstreamDone') && failedCanvasHTML.includes('FailStep') && failedCanvasHTML.includes('FailDownstream'), 'failed filter keeps full failed track including done upstream');
+  assert(failedCanvasHTML.includes('data-from="fl-1" data-to="fl-2"') && failedCanvasHTML.includes('data-from="fl-2" data-to="fl-3"'), 'failed filter preserves edges of matching track');
+  assert(!failedCanvasHTML.includes('ActiveRunning') && !failedCanvasHTML.includes('IdleDone1'), 'failed filter hides non-failed tracks');
+  assert(getEl('flow-run-meta').textContent.includes('1/3 tracks'), 'meta label displays 1/3 tracks under failed filter');
+
+  // Filter -> failed when only pure-done tracks exist -> empty state + reset filter button + hidden #now-divider.
+  const pureDoneRun = {
+    id: 'f-pure-done', title: 'Pure Done', status: 'done', created_at: 85,
+    nodes: [{ id: 'pd1', kind: 'agent', wave_index: 1, title: 'PureDone', status: 'done' }],
+    edges: []
+  };
+  AceLab.state.allFlows = [pureDoneRun];
+  AceLab.state.flowsByID = { 'f-pure-done': pureDoneRun };
+  AceLab.renderFlowView();
+  assert(dagCanvas.innerHTML.includes('No failed tracks to display.'), 'empty filtered view shows filter-specific empty message');
+  assert(dagCanvas.innerHTML.includes('data-action="flow-set-filter" data-filter="all"'), 'empty filtered view renders reset-to-all button');
+  assert(dagCanvas.innerHTML.includes('id="now-divider" hidden'), 'empty filtered view hides #now-divider');
+  clickAction({ action: 'flow-set-filter', filter: 'all' });
+
+  // =========================================================================
+  // 4. Blocked State & Connected-Chain Highlight
+  // =========================================================================
+  const blockedRun = {
+    id: 'f-blocked', title: 'Blocked Matrix', status: 'running', created_at: 110,
+    nodes: [
+      { id: 'u-fail', kind: 'exec', wave_index: 1, title: 'UpFail', status: 'failed', resolution_state: 'unresolved' },
+      { id: 'u-cancel', kind: 'agent', wave_index: 1, title: 'UpCancel', status: 'canceled', resolution_state: 'unresolved' },
+      { id: 'u-live', kind: 'agent', wave_index: 1, title: 'UpLive', status: 'running', resolution_state: 'unresolved' },
+      { id: 'u-done', kind: 'agent', wave_index: 1, title: 'UpDone', status: 'done', resolution_state: 'unresolved' },
+      { id: 'q-after-fail', kind: 'agent', wave_index: 2, title: 'BlockedDirect', status: 'queued' },
+      { id: 'q-trans', kind: 'exec', wave_index: 3, title: 'BlockedTransitive', status: 'queued' },
+      { id: 'q-after-cancel', kind: 'agent', wave_index: 2, title: 'BlockedByCancel', status: 'queued' },
+      { id: 'sel-live', kind: 'select', wave_index: 2, title: 'SelectWithLive', status: 'queued' },
+      { id: 'sel-dead', kind: 'select', wave_index: 2, title: 'SelectAllDead', status: 'queued' },
+      { id: 'q-normal', kind: 'agent', wave_index: 2, title: 'QueuedNormal', status: 'queued' }
+    ],
+    edges: [
+      { from: 'u-fail', to: 'q-after-fail' },
+      { from: 'q-after-fail', to: 'q-trans' },
+      { from: 'u-cancel', to: 'q-after-cancel' },
+      { from: 'u-fail', to: 'sel-live' },
+      { from: 'u-live', to: 'sel-live' },
+      { from: 'u-fail', to: 'sel-dead' },
+      { from: 'u-cancel', to: 'sel-dead' },
+      { from: 'u-done', to: 'q-normal' }
+    ]
+  };
+  const blockedLayout = AceLab.computeUnifiedFlowLayout([blockedRun], { compact: false, viewportWidth: 1280 });
+  assert.strictEqual(blockedLayout.nodesByKey['f-blocked:q-after-fail'].isBlocked, true, 'queued node after failed upstream is blocked');
+  assert.strictEqual(blockedLayout.nodesByKey['f-blocked:q-trans'].isBlocked, true, 'queued node transitively after failed upstream is blocked');
+  assert.strictEqual(blockedLayout.nodesByKey['f-blocked:q-after-cancel'].isBlocked, true, 'queued node after canceled upstream is blocked');
+  assert.strictEqual(blockedLayout.nodesByKey['f-blocked:sel-dead'].isBlocked, true, 'select node with all-dead upstreams is blocked');
+  assert.strictEqual(blockedLayout.nodesByKey['f-blocked:sel-live'].isBlocked, false, 'select node with a live branch is NOT blocked');
+  assert.strictEqual(blockedLayout.nodesByKey['f-blocked:q-normal'].isBlocked, false, 'queued node after done upstream is NOT blocked');
+
+  AceLab.state.allFlows = [blockedRun];
+  AceLab.state.flowsByID = { 'f-blocked': blockedRun };
+  AceLab.renderFlowView();
+  const blockedHTML = dagCanvas.innerHTML;
+  for (const bid of ['q-after-fail', 'q-trans', 'q-after-cancel', 'sel-dead']) {
+    assert(new RegExp('class="dag-node blocked[^"]*"[^>]*data-node-id="' + bid + '"').test(blockedHTML), bid + ' renders .blocked class');
+  }
+  assert(blockedHTML.includes('<span class="node-st-blocked">BLOCKED</span>'), 'blocked nodes render BLOCKED status label');
+  for (const qid of ['sel-live', 'q-normal']) {
+    assert(new RegExp('class="dag-node queued[^"]*"[^>]*data-node-id="' + qid + '"').test(blockedHTML), qid + ' renders .queued (not .blocked)');
+  }
+
+  // Connected-Chain Highlight: selecting r1a marks ancestors(r0) + self(r1a) + descendants(r2, r3) .chain-active,
+  // and unrelated sibling branches(r1b, r1c) + unrelated track(x1, x2) .chain-dim!
+  const chainRun = {
+    id: 'f-chain', title: 'Chain Highlight Run', status: 'running', created_at: 120,
+    nodes: [
+      { id: 'r0', kind: 'agent', wave_index: 1, title: 'R0 Root', status: 'done' },
+      { id: 'r1a', kind: 'agent', wave_index: 2, title: 'R1A Selected', status: 'running' },
+      { id: 'r1b', kind: 'agent', wave_index: 2, title: 'R1B Sibling', status: 'running' },
+      { id: 'r1c', kind: 'exec', wave_index: 2, title: 'R1C Side', status: 'queued' },
+      { id: 'r2', kind: 'exec', wave_index: 3, title: 'R2 Join', status: 'queued' },
+      { id: 'r3', kind: 'agent', wave_index: 4, title: 'R3 Tail', status: 'queued' }
+    ],
+    edges: [
+      { from: 'r0', to: 'r1a' },
+      { from: 'r0', to: 'r1b' },
+      { from: 'r0', to: 'r1c' },
+      { from: 'r1a', to: 'r2' },
+      { from: 'r1b', to: 'r2' },
+      { from: 'r2', to: 'r3' }
+    ]
+  };
+  const unrelatedRun = {
+    id: 'f-other', title: 'Other Track', status: 'running', created_at: 115,
+    nodes: [
+      { id: 'x1', kind: 'agent', wave_index: 1, title: 'X1', status: 'done' },
+      { id: 'x2', kind: 'agent', wave_index: 2, title: 'X2', status: 'running' }
+    ],
+    edges: [{ from: 'x1', to: 'x2' }]
+  };
+  AceLab.state.allFlows = [unrelatedRun, chainRun];
+  AceLab.state.flowsByID = { 'f-other': unrelatedRun, 'f-chain': chainRun };
+  flowsFixture = [unrelatedRun, chainRun];
+  clickAction({ action: 'inspect-node', runId: 'f-chain', nodeId: 'r1a' });
+  await flush(6);
+  const chainHTML = dagCanvas.innerHTML;
+  for (const activeId of ['r0', 'r1a', 'r2', 'r3']) {
+    assert(new RegExp('class="dag-node [^"]*chain-active[^"]*"[^>]*data-node-id="' + activeId + '"').test(chainHTML), activeId + ' gets .chain-active');
+  }
+  for (const dimId of ['r1b', 'r1c', 'x1', 'x2']) {
+    assert(new RegExp('class="dag-node [^"]*chain-dim[^"]*"[^>]*data-node-id="' + dimId + '"').test(chainHTML), dimId + ' gets .chain-dim');
+  }
+  assert(chainHTML.includes('chain-active" d="') && chainHTML.includes('marker-end="url(#arrow-selected)" data-run-id="f-chain" data-from="r0" data-to="r1a"'), 'chain edge r0->r1a highlighted with chain-active & arrow-selected');
+  assert(chainHTML.includes('marker-end="url(#arrow-selected)" data-run-id="f-chain" data-from="r1a" data-to="r2"'), 'chain edge r1a->r2 highlighted');
+  assert(chainHTML.includes('marker-end="url(#arrow-selected)" data-run-id="f-chain" data-from="r2" data-to="r3"'), 'chain edge r2->r3 highlighted');
+  assert(/flow-edge-intra [^"]*chain-dim"[^>]*data-from="r0" data-to="r1b"/.test(chainHTML), 'sibling edge r0->r1b dimmed');
+  assert(/flow-edge-intra [^"]*chain-dim"[^>]*data-from="x1" data-to="x2"/.test(chainHTML), 'unrelated track edge x1->x2 dimmed');
+
+  clickAction({ action: 'close-inspector' });
+  assert(!dagCanvas.innerHTML.includes('chain-active') && !dagCanvas.innerHTML.includes('chain-dim'), 'closing inspector clears chain-active/chain-dim');
+  // =========================================================================
+  // 5. Desktop scrollToNow Vertical Preservation & Clamping
+  // =========================================================================
+  const tallRuns = [];
+  for (let i = 1; i <= 8; i++) {
+    tallRuns.push({
+      id: 'f-tall-' + i, title: 'Tall ' + i, status: 'running', created_at: 200 + i,
+      nodes: [
+        { id: 't' + i + '-1', kind: 'agent', wave_index: 1, title: 'P1', status: 'done' },
+        { id: 't' + i + '-2', kind: 'agent', wave_index: 2, title: 'P2', status: 'done' },
+        { id: 't' + i + '-3', kind: 'agent', wave_index: 3, title: 'R1', status: 'running' },
+        { id: 't' + i + '-4', kind: 'exec', wave_index: 4, title: 'Q1', status: 'queued' },
+        { id: 't' + i + '-5', kind: 'exec', wave_index: 5, title: 'Q2', status: 'queued' }
+      ],
+      edges: [
+        { from: 't' + i + '-1', to: 't' + i + '-2' },
+        { from: 't' + i + '-2', to: 't' + i + '-3' },
+        { from: 't' + i + '-3', to: 't' + i + '-4' },
+        { from: 't' + i + '-4', to: 't' + i + '-5' }
+      ]
+    });
+  }
+  ctx.window.innerWidth = 1280;
+  dagCanvas.clientWidth = 600;
+  dagCanvas.clientHeight = 400;
+  AceLab.state.allFlows = tallRuns;
+  AceLab.state.flowsByID = Object.fromEntries(tallRuns.map(r => [r.id, r]));
+  AceLab.renderFlowView();
+  const tallLayout = AceLab.computeUnifiedFlowLayout(tallRuns, { compact: false, viewportWidth: 600, viewportHeight: 400 });
+  assert(tallLayout.boardH > 800 && tallLayout.boardW > 1200, 'tall 8-track board exceeds viewport on both axes');
+  const expectedFocusLeft = Math.max(0, Math.min(tallLayout.boardW - 600, Math.round(tallLayout.nowAnchor.focusX - 300)));
+  assert(expectedFocusLeft > 0, 'desktop scrollToNow target scrollLeft is positive');
+  dagCanvas.scrollLeft = 0;
+  dagCanvas.scrollTop = 275;
+  AceLab.scrollToNow(false);
+  assert.strictEqual(dagCanvas.scrollLeft, expectedFocusLeft, 'desktop scrollToNow(false) updates scrollLeft toward nowAnchor.focusX');
+  assert.strictEqual(dagCanvas.scrollTop, 275, 'desktop scrollToNow(false) preserves existing scrollTop');
+
+  // Overflowing scrollTop gets clamped to maxTop (boardH - clientHeight).
+  dagCanvas.scrollLeft = 0;
+  dagCanvas.scrollTop = 99999;
+  AceLab.scrollToNow(false);
+  assert.strictEqual(dagCanvas.scrollLeft, expectedFocusLeft, 'desktop scrollToNow(false) still centers scrollLeft');
+  assert.strictEqual(dagCanvas.scrollTop, tallLayout.boardH - 400, 'desktop scrollToNow(false) clamps overflowing scrollTop to maxTop');
+
+  // Focusing a run via select-flow-run adds .focused-run and pans to that run without hiding sibling tracks.
+  dagCanvas.scrollLeft = 0;
+  dagCanvas.scrollTop = 0;
+  clickAction({ action: 'select-flow-run', fid: 'f-tall-1' });
+  const focusedTallHTML = dagCanvas.innerHTML;
+  assert(!focusedTallHTML.includes('flow-cluster'), 'focused multi-track view renders zero .flow-cluster boxes');
+  assert(/class="dag-node [^"]*focused-run[^"]*"[^>]*data-run-id="f-tall-1"/.test(focusedTallHTML), 'select-flow-run adds .focused-run to f-tall-1');
+  assert(focusedTallHTML.includes('data-run-id="f-tall-8"'), 'select-flow-run keeps sibling tracks visible');
+  assert(dagCanvas.scrollTop > 0, 'select-flow-run pans #dag-canvas vertically toward bottom-most track f-tall-1');
+  clickAction({ action: 'select-flow-run', fid: 'ALL' });
+  assert(!dagCanvas.innerHTML.includes('focused-run'), 'select-flow-run ALL clears .focused-run');
+
+  // =========================================================================
+  // 6. Quick Launch Bar (#flow-quick-bar)
+  // =========================================================================
+  flowsFixture = [shortRun];
+  AceLab.state.allFlows = flowsFixture;
+  AceLab.state.flowsByID = { 'f-short': shortRun };
+  AceLab.renderFlowView();
+
+  clickAction({ action: 'open-flow-quick-project' });
+  const quickProjPop = getEl('popover-host').innerHTML;
+  assert(!getEl('popover-host').hidden && quickProjPop.includes('General') && quickProjPop.includes('alpha') && quickProjPop.includes('beta'), 'quick project selector popover lists General and registered projects');
+  clickAction({ action: 'flow-quick-set-project', projectId: 'proj-a' });
+  assert.strictEqual(AceLab.state.flowQuickProject, 'proj-a', 'flow-quick-set-project stores proj-a');
+  assert(getEl('flow-quick-proj-label').innerHTML.includes('ALP') && getEl('flow-quick-proj-label').innerHTML.includes('alpha'), '#flow-quick-proj-label updated to selected project alpha');
+
+  // Toggle Agent -> Exec -> Agent and check active, aria-checked, and placeholder.
+  clickAction({ action: 'flow-quick-kind', kind: 'exec' });
+  assert.strictEqual(AceLab.state.flowQuickKind, 'exec', 'quick kind switched to exec');
+  assert.strictEqual(getEl('flow-quick-kind-exec').classList.contains('active'), true, 'exec button active');
+  assert.strictEqual(getEl('flow-quick-kind-exec').getAttribute('aria-checked'), 'true', 'exec button aria-checked=true');
+  assert.strictEqual(getEl('flow-quick-kind-agent').classList.contains('active'), false, 'agent button inactive');
+  assert.strictEqual(getEl('flow-quick-kind-agent').getAttribute('aria-checked'), 'false', 'agent button aria-checked=false');
+  assert.strictEqual(getEl('flow-quick-input').placeholder, 'Run a standalone shell command in project…', 'exec placeholder applied to #flow-quick-input');
+
+  clickAction({ action: 'flow-quick-kind', kind: 'agent' });
+  assert.strictEqual(getEl('flow-quick-kind-agent').classList.contains('active'), true, 'agent button re-activated');
+  assert.strictEqual(getEl('flow-quick-kind-agent').getAttribute('aria-checked'), 'true', 'agent button aria-checked=true');
+  assert.strictEqual(getEl('flow-quick-kind-exec').getAttribute('aria-checked'), 'false', 'exec button aria-checked=false');
+  assert.strictEqual(getEl('flow-quick-input').placeholder, 'Launch a concurrent agent task…', 'agent placeholder restored on #flow-quick-input');
+
+  // Negative check (S3/S9): blank input fires 0 POST /api/v1/flows requests.
+  const quickPostsBefore = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length;
+  getEl('flow-quick-input').value = '   ';
+  clickAction({ action: 'flow-quick-run' });
+  await flush(8);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length, quickPostsBefore, 'whitespace quick launch dispatches 0 POST /api/v1/flows');
+
+  // Positive submit via button click (agent).
+  getEl('flow-quick-input').value = 'Audit authentication middleware';
+  clickAction({ action: 'flow-quick-run' });
+  await flush(12);
+  let quickPosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
+  assert.strictEqual(quickPosts.length, quickPostsBefore + 1, 'quick launch dispatches 1 POST /api/v1/flows');
+  const qAgentBody = JSON.parse(quickPosts[quickPosts.length - 1].body);
+  assert.strictEqual(qAgentBody.start, true, 'quick launch sends start: true');
+  assert.strictEqual(qAgentBody.primary_project_id, 'proj-a', 'quick launch sends selected primary_project_id');
+  assert.strictEqual(qAgentBody.nodes.length, 1, 'quick launch creates 1 node');
+  assert.strictEqual(qAgentBody.nodes[0].kind, 'agent', 'quick launch node kind is agent');
+  assert.strictEqual(qAgentBody.nodes[0].project_id, 'proj-a', 'quick launch node project_id matches');
+  assert.strictEqual(qAgentBody.nodes[0].prompt_spec, 'Audit authentication middleware', 'quick launch node prompt_spec matches input');
+  assert.strictEqual(getEl('flow-quick-input').value, '', 'quick launch clears #flow-quick-input on success');
+  assert.strictEqual(AceLab.state.focusedRunId, 'f-quick-1', 'quick launch focuses newly created flow run');
+
+  // Positive submit via Enter keydown (exec).
+  clickAction({ action: 'flow-quick-kind', kind: 'exec' });
+  getEl('flow-quick-input').value = 'go test -race ./...';
+  getEl('flow-quick-input').dispatch('keydown', { key: 'Enter', isComposing: false, preventDefault() {} });
+  await flush(12);
+  quickPosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
+  assert.strictEqual(quickPosts.length, quickPostsBefore + 2, 'Enter key on #flow-quick-input dispatches POST /api/v1/flows');
+  const qExecBody = JSON.parse(quickPosts[quickPosts.length - 1].body);
+  assert.strictEqual(qExecBody.start, true, 'exec quick launch sends start: true');
+  assert.strictEqual(qExecBody.nodes[0].kind, 'exec', 'exec quick launch sends kind: exec');
+  assert.strictEqual(qExecBody.nodes[0].prompt_spec, 'go test -race ./...', 'exec quick launch sends exact command');
+  assert.strictEqual(getEl('flow-quick-input').value, '', 'exec quick launch clears #flow-quick-input');
+
+  // =========================================================================
+  // 7. Enriched Async-Hydrated Node Inspector + Dock Toggle + Phone Viewport
+  // =========================================================================
+  const inspRun = {
+    id: 'f-insp', title: 'Inspector Run', primary_project_id: 'proj-a', status: 'running', current_wave: 2, total_waves: 4, created_at: 300,
+    nodes: [
+      { id: 'n-up', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'UpstreamPlan', status: 'done', prompt_spec: 'Plan architecture', completed_order: 1 },
+      { id: 'n-err', kind: 'exec', project_id: 'proj-a', wave_index: 2, title: 'VerifyGate', status: 'failed', resolution_state: 'unresolved', prompt_spec: 'go test -race ./internal/web/...', error_summary: 'exit status 1: assertion failed', exit_code: 1, consecutive_gate_failures: 2 },
+      { id: 'n-run', kind: 'agent', project_id: 'proj-a', wave_index: 3, title: 'FixWorker', status: 'running', resolution_state: 'unresolved', prompt_spec: 'Fix failing test case', worker_session_id: 's-fix-1' },
+      { id: 'n-down', kind: 'select', project_id: 'proj-a', wave_index: 4, title: 'FinalSelect', status: 'queued', resolution_state: 'unresolved', prompt_spec: 'Pick green candidate' }
+    ],
+    edges: [
+      { from: 'n-up', to: 'n-err' },
+      { from: 'n-err', to: 'n-run' },
+      { from: 'n-run', to: 'n-down' }
+    ]
+  };
+  const completedRun = {
+    id: 'f-comp', title: 'Completed Run', primary_project_id: 'proj-a', status: 'completed', current_wave: 1, total_waves: 1, created_at: 310,
+    nodes: [{ id: 'c1', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'DoneNode', status: 'done', prompt_spec: 'Ship feature' }],
+    edges: []
+  };
+  const cancelledRun = {
+    id: 'f-canc', title: 'Cancelled Run', primary_project_id: 'proj-a', status: 'cancelled', current_wave: 1, total_waves: 1, created_at: 320,
+    nodes: [{ id: 'x1', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'CanceledNode', status: 'canceled', prompt_spec: 'Aborted task' }],
+    edges: []
+  };
+
+  flowsFixture = [inspRun, completedRun, cancelledRun];
+  AceLab.state.allFlows = flowsFixture;
+  AceLab.state.flowsByID = { 'f-insp': inspRun, 'f-comp': completedRun, 'f-canc': cancelledRun };
+  dagCanvas.clientWidth = 500;
+  dagCanvas.clientHeight = 500;
+  AceLab.renderFlowView();
+
+  // Defer node detail responses so we verify immediate baseline render + out-of-order rejection!
+  const deferredDetails = new Map();
+  nodeDetailHandler = (runId, nodeId) => new Promise((resolve) => {
+    deferredDetails.set(runId + ':' + nodeId, resolve);
+  });
+
+  // 7a. Immediate baseline render shows Prompt/Command EVEN WHEN error_summary is non-empty, triggers GET /nodes/{id}.
+  clickAction({ action: 'inspect-node', runId: 'f-insp', nodeId: 'n-err' });
+  await flush(4);
+  assert.strictEqual(inspectorEl.hidden, false, 'inspect-node immediately reveals #node-inspector');
+  const baseErrHTML = inspectorEl.innerHTML;
+  assert(baseErrHTML.includes('VerifyGate'), 'baseline inspector renders node title');
+  assert(baseErrHTML.includes('<span>Command</span>') && baseErrHTML.includes('go test -race ./internal/web/...'), 'baseline inspector ALWAYS renders Command/Prompt even when error_summary is non-empty');
+  assert(baseErrHTML.includes('exit status 1: assertion failed'), 'baseline inspector renders error_summary');
+  assert(baseErrHTML.includes('Loading node details…'), 'baseline inspector displays loading indicator before hydration resolves');
+  assert(baseErrHTML.includes('data-action="open-flow-add-node"') && baseErrHTML.includes('Follow-up Node'), 'active run inspector renders [+ Follow-up Node]');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/flows/f-insp/nodes/n-err'), 'clicking node triggers GET /api/v1/flows/f-insp/nodes/n-err');
+
+  // Resolve hydrated detail for n-err -> renders enriched branch, worktree, env_redacted, output_excerpt, verdict, changed_files, recent_events.
+  deferredDetails.get('f-insp:n-err')({
+    node: {
+      ...inspRun.nodes[1],
+      run_id: 'f-insp',
+      git_branch: 'ace/flow-verify-gate',
+      worktree_path: '/tmp/wt/verify-gate',
+      output_excerpt: 'FAIL TestFoo (0.02s)',
+      review_verdict_json: JSON.stringify({ verdict: 'fail', why: '1 assertion failed' })
+    },
+    env_redacted: { API_TOKEN: '[REDACTED]', GOFLAGS: '-race' },
+    upstream_nodes: [{ id: 'n-up', title: 'UpstreamPlan', status: 'done' }],
+    downstream_nodes: [{ id: 'n-run', title: 'FixWorker', status: 'running' }],
+    changed_files: [{ path: 'internal/web/web_test.go', added: 12, removed: 3 }],
+    recent_events: [{ kind: 'exec_stderr', summary: 'assertion failed at line 42', created_at: 305 }]
+  });
+  await flush(8);
+  const hydErrHTML = inspectorEl.innerHTML;
+  assert(hydErrHTML.includes('go test -race ./internal/web/...') && hydErrHTML.includes('API_TOKEN=[REDACTED]'), 'hydrated inspector keeps Command + redacted env');
+  assert(hydErrHTML.includes('exit status 1: assertion failed'), 'hydrated inspector keeps Error section alongside Command');
+  assert(hydErrHTML.includes('FAIL TestFoo (0.02s)'), 'hydrated inspector displays output_excerpt');
+  assert(hydErrHTML.includes('ace/flow-verify-gate') && hydErrHTML.includes('/tmp/wt/verify-gate'), 'hydrated inspector displays git_branch and worktree_path');
+  assert(hydErrHTML.includes('internal/web/web_test.go') && hydErrHTML.includes('+12 -3'), 'hydrated inspector displays changed_files');
+  assert(hydErrHTML.includes('assertion failed at line 42'), 'hydrated inspector displays recent_events');
+  assert(hydErrHTML.includes('1 assertion failed'), 'hydrated inspector displays parsed verdict');
+
+  // 7b. Out-of-order async responses (stale flowInspectorReqSeq) are discarded cleanly.
+  deferredDetails.clear();
+  clickAction({ action: 'inspect-node', runId: 'f-insp', nodeId: 'n-up' });
+  const seqA = AceLab.state.flowInspectorReqSeq;
+  await flush(2);
+  clickAction({ action: 'inspect-node', runId: 'f-insp', nodeId: 'n-run' });
+  const seqB = AceLab.state.flowInspectorReqSeq;
+  assert(seqB > seqA, 'second node selection increments flowInspectorReqSeq');
+  await flush(2);
+  deferredDetails.get('f-insp:n-run')({
+    node: { ...inspRun.nodes[2], run_id: 'f-insp', output_excerpt: 'FRESH_N_RUN_OUTPUT' },
+    upstream_nodes: [{ id: 'n-err', title: 'VerifyGate', status: 'failed' }],
+    downstream_nodes: [{ id: 'n-down', title: 'FinalSelect', status: 'queued' }]
+  });
+  await flush(8);
+  assert(inspectorEl.innerHTML.includes('FRESH_N_RUN_OUTPUT'), 'newer response B hydrated into inspector');
+  deferredDetails.get('f-insp:n-up')({
+    node: { ...inspRun.nodes[0], run_id: 'f-insp', output_excerpt: 'STALE_N_UP_OUTPUT' }
+  });
+  await flush(8);
+  assert.strictEqual(AceLab.state.selectedNodeId, 'n-run', 'selectedNodeId stays n-run');
+  assert.strictEqual(AceLab.state.flowInspectorDetail.node.id, 'n-run', 'stale response A did NOT overwrite flowInspectorDetail');
+  assert(inspectorEl.innerHTML.includes('FRESH_N_RUN_OUTPUT') && !inspectorEl.innerHTML.includes('STALE_N_UP_OUTPUT'), 'stale out-of-order response discarded from inspector DOM');
+
+  // 7c. Re-rendering inspector preserves #node-steer-in value, selectionStart/selectionEnd, and focus!
+  const steerBefore = elements.get('node-steer-in');
+  assert(steerBefore, 'running agent node renders #node-steer-in');
+  steerBefore.value = 'prioritize race test';
+  steerBefore.selectionStart = 11;
+  steerBefore.selectionEnd = 15;
+  activeDocumentEl = steerBefore;
+  inspectorEl.scrollTop = 140;
+  AceLab.renderNodeInspector();
+  const steerAfter = elements.get('node-steer-in');
+  assert(steerAfter && steerAfter !== steerBefore, 'inspector re-render replaced DOM input element');
+  assert.strictEqual(steerAfter.value, 'prioritize race test', 're-render preserved #node-steer-in.value');
+  assert.strictEqual(steerAfter.selectionStart, 11, 're-render preserved #node-steer-in.selectionStart');
+  assert.strictEqual(steerAfter.selectionEnd, 15, 're-render preserved #node-steer-in.selectionEnd');
+  assert.strictEqual(steerAfter.focusCalls, 1, 're-render restored focus onto #node-steer-in');
+  assert.strictEqual(activeDocumentEl, steerAfter, 'document.activeElement points to restored #node-steer-in');
+  assert.strictEqual(inspectorEl.scrollTop, 140, 're-render preserved inspector scrollTop');
+
+  // 7d. Upstream/Downstream chips render and clicking one inspects + pans canvas!
+  const runInspHTML = inspectorEl.innerHTML;
+  assert(runInspHTML.includes('<span>Upstream</span>') && runInspHTML.includes('data-node-id="n-err" data-pan="1"'), 'inspector renders clickable Upstream chip with data-pan="1"');
+  assert(runInspHTML.includes('<span>Downstream</span>') && runInspHTML.includes('data-node-id="n-down" data-pan="1"'), 'inspector renders clickable Downstream chip with data-pan="1"');
+  dagCanvas.scrollLeft = 0;
+  clickAction({ action: 'inspect-node', runId: 'f-insp', nodeId: 'n-down', pan: '1' });
+  await flush(4);
+  assert.strictEqual(AceLab.state.selectedNodeId, 'n-down', 'clicking downstream chip selects n-down');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/flows/f-insp/nodes/n-down'), 'clicking downstream chip triggers node hydration GET');
+  assert(dagCanvas.scrollLeft > 0, 'clicking downstream chip with data-pan="1" pans #dag-canvas toward n-down');
+  if (deferredDetails.has('f-insp:n-down')) {
+    deferredDetails.get('f-insp:n-down')({ node: { ...inspRun.nodes[3], run_id: 'f-insp' } });
+    await flush(6);
+  }
+
+  // 7e. Copy buttons invoke clipboard.
+  clipboardWrites.length = 0;
+  clickAction({ action: 'copy-inspector-text', copy: 'ace/flow-verify-gate' });
+  clickAction({ action: 'copy-inspector-text', copy: '/tmp/wt/verify-gate' });
+  clickAction({ action: 'copy-inspector-text', copy: 'go test -race ./internal/web/...' });
+  await flush(4);
+  assert.deepStrictEqual(clipboardWrites, ['ace/flow-verify-gate', '/tmp/wt/verify-gate', 'go test -race ./internal/web/...'], 'copy-inspector-text buttons invoke navigator.clipboard.writeText with exact payloads');
+
+  // 7f. [+ Follow-up Node] button renders on completed runs and is HIDDEN on cancelled runs.
+  nodeDetailHandler = null;
+  clickAction({ action: 'inspect-node', runId: 'f-comp', nodeId: 'c1' });
+  await flush(8);
+  assert(inspectorEl.innerHTML.includes('data-action="open-flow-add-node"') && inspectorEl.innerHTML.includes('Follow-up Node'), 'completed run renders [+ Follow-up Node] button');
+  assert(getEl('flow-toolbar-run-actions').innerHTML.includes('data-action="open-flow-add-node"'), 'completed run toolbar renders Add Node button');
+
+  clickAction({ action: 'inspect-node', runId: 'f-canc', nodeId: 'x1' });
+  await flush(8);
+  assert(!inspectorEl.innerHTML.includes('open-flow-add-node') && !inspectorEl.innerHTML.includes('Follow-up Node'), 'cancelled run HIDES [+ Follow-up Node] in inspector');
+  assert(!getEl('flow-toolbar-run-actions').innerHTML.includes('open-flow-add-node'), 'cancelled run HIDES Add Node in toolbar');
+
+  // 7g. Dock toggle switches right <-> bottom (.dock-bottom on #flow-body) and phone viewport clears inline width & height.
+  ctx.window.innerWidth = 1280;
+  AceLab.state.flowInspectorDock = 'right';
+  AceLab.syncInspectorDockLayout();
+  assert.strictEqual(getEl('flow-body').classList.contains('dock-bottom'), false, 'right dock removes .dock-bottom on #flow-body');
+  assert.strictEqual(getEl('inspector-resizer').getAttribute('aria-orientation'), 'vertical', 'right dock sets vertical resizer orientation');
+  assert(inspectorEl.style.width !== '' && inspectorEl.style.height === '', 'desktop right dock sets inline width and clears height');
+
+  clickAction({ action: 'toggle-inspector-dock' });
+  assert.strictEqual(AceLab.state.flowInspectorDock, 'bottom', 'toggle-inspector-dock switches to bottom');
+  assert.strictEqual(storageMap.get('ace_lab_inspector_dock_v1'), 'bottom', 'bottom dock persisted to localStorage');
+  assert.strictEqual(getEl('flow-body').classList.contains('dock-bottom'), true, 'bottom dock adds .dock-bottom on #flow-body');
+  assert.strictEqual(getEl('inspector-resizer').getAttribute('aria-orientation'), 'horizontal', 'bottom dock sets horizontal resizer orientation');
+  assert(inspectorEl.style.height !== '' && inspectorEl.style.width === '', 'desktop bottom dock sets inline height and clears width');
+
+  // Phone viewport (<= 640px): syncInspectorDockLayout() clears BOTH inline style.width and style.height.
+  ctx.window.innerWidth = 412;
+  AceLab.syncInspectorDockLayout();
+  assert.strictEqual(inspectorEl.style.width, '', 'phone viewport clears #node-inspector.style.width (bottom dock)');
+  assert.strictEqual(inspectorEl.style.height, '', 'phone viewport clears #node-inspector.style.height (bottom dock)');
+
+  // Also verify right dock on desktop -> phone boundary (640px) clears inline width & height.
+  ctx.window.innerWidth = 1280;
+  clickAction({ action: 'toggle-inspector-dock' });
+  assert.strictEqual(AceLab.state.flowInspectorDock, 'right', 'toggle-inspector-dock switches back to right');
+  assert.strictEqual(getEl('flow-body').classList.contains('dock-bottom'), false, 'toggling back removes .dock-bottom');
+  assert(inspectorEl.style.width !== '', 'desktop right dock re-applies inline width');
+  ctx.window.innerWidth = 640;
+  AceLab.syncInspectorDockLayout();
+  assert.strictEqual(inspectorEl.style.width, '', 'phone viewport boundary (640px) clears #node-inspector.style.width');
+  assert.strictEqual(inspectorEl.style.height, '', 'phone viewport boundary (640px) clears #node-inspector.style.height');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+
+	harnessPath := filepath.Join(tmpDir, "flow_redesign_geometry_behavior_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write flow_redesign_geometry_behavior_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA Flow redesign geometry & behavior test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPAFlowComposerModal(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, err := fs.ReadFile(staticFS, scriptRel)
+		if err != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, err)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if err := os.MkdirAll(filepath.Dir(dst), 0o700); err != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, err)
+		}
+		if err := os.WriteFile(dst, jsBytes, 0o600); err != nil {
+			t.Fatalf("write %s: %v", scriptRel, err)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+const elements = new Map();
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { width: '', height: '', setProperty() {} }, dataset: {},
+    scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 500, clientWidth: 1000,
+    classList: makeClassList(), className: '',
+    scrollTo(opts) {
+      if (opts && typeof opts === 'object') {
+        if (typeof opts.left === 'number') this.scrollLeft = opts.left;
+        if (typeof opts.top === 'number') this.scrollTop = opts.top;
+      }
+    },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 300, top: 0, bottom: 200, width: 300, height: 200 }; },
+    scrollIntoView() {}
+  };
+}
+
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+const listeners = {};
+const calls = [];
+const storageMap = new Map();
+let createSeq = 0;
+
+const chatSession = {
+  id: 's-chat-1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Active Chat Thread', mode: 'act', unattended_mode: false,
+  source: 'web', active_flow_run_id: null, flow_node_id: null,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high', attention_state: 'idle', turn_count: 1, updated_at: 1000
+};
+
+let flowsFixture = [
+  {
+    id: 'f-existing', title: 'Existing Active Run', primary_project_id: 'proj-a', status: 'running',
+    current_wave: 1, total_waves: 2, created_at: 100,
+    nodes: [
+      { id: 'e1', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'Existing One', status: 'done', prompt_spec: 'Do one' },
+      { id: 'e2', kind: 'exec', project_id: 'proj-a', wave_index: 2, title: 'Existing Two', status: 'running', prompt_spec: 'go test ./...' }
+    ],
+    edges: [{ from: 'e1', to: 'e2' }]
+  },
+  {
+    id: 'f-canc', title: 'Cancelled Flow', primary_project_id: 'proj-a', status: 'cancelled',
+    current_wave: 1, total_waves: 1, created_at: 90,
+    nodes: [
+      { id: 'c1', kind: 'agent', project_id: 'proj-a', wave_index: 1, title: 'Aborted', status: 'canceled', prompt_spec: 'Stopped' }
+    ],
+    edges: []
+  }
+];
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error, Promise,
+  localStorage: {
+    getItem: (k) => (storageMap.has(k) ? storageMap.get(k) : null),
+    setItem: (k, v) => { storageMap.set(k, String(v)); }
+  },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body;
+    calls.push({ kind: 'fetch', method, url, body });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300,
+      status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj,
+      text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [
+          { id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 },
+          { id: 'proj-b', monogram: 'BET', display_name: 'beta', accent_token: 'blue', pinned_rank: 2, session_count: 0, needs_attention_count: 0 }
+        ],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 3, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        sessions: { needs_attention: [], active_now: [], recent: [chatSession] },
+        active_flows: flowsFixture,
+        events_delta: [], latest_seq: 1
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/s-chat-1?')) {
+      return makeResp(200, { session: chatSession, events: [], checkpoints: [], prompt_queue: [], handoff_card: null });
+    }
+    if (url === '/api/v1/sessions/s-chat-1/evidence') {
+      return makeResp(404, { error: { code: 'not_found', message: 'none' } });
+    }
+    if (url === '/api/v1/ops') {
+      return makeResp(200, { incidents: [], reversible_facts: [], knowledge_flags: {}, engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} } });
+    }
+    if (url === '/api/v1/flows?include_graph=true') {
+      return makeResp(200, { flows: flowsFixture });
+    }
+    if (url === '/api/v1/flows' && method === 'POST') {
+      const parsed = JSON.parse(body || '{}');
+      const id = 'f-created-' + (++createSeq);
+      const created = {
+        id, title: parsed.title || 'Created Flow', primary_project_id: parsed.primary_project_id || null,
+        origin_session_id: parsed.origin_session_id || null,
+        status: 'running', current_wave: 1, total_waves: 2, created_at: 200 + createSeq,
+        nodes: (parsed.nodes || []).map((n) => ({ ...n, status: 'queued', wave_index: 1, resolution_state: 'unresolved' })),
+        edges: []
+      };
+      flowsFixture = flowsFixture.concat([created]);
+      return makeResp(201, created);
+    }
+    const addMatch = /^\/api\/v1\/flows\/([^/]+)\/nodes$/.exec(url);
+    if (addMatch && method === 'POST') {
+      const runId = decodeURIComponent(addMatch[1]);
+      const parsed = JSON.parse(body || '{}');
+      const target = flowsFixture.find(f => f.id === runId);
+      if (!target) return makeResp(404, { error: { code: 'not_found', message: 'not found' } });
+      const appended = (parsed.nodes || []).map((n) => ({ ...n, status: 'queued', wave_index: 3, resolution_state: 'unresolved' }));
+      target.nodes = target.nodes.concat(appended);
+      for (const n of (parsed.nodes || [])) {
+        for (const dep of (n.depends_on || [])) {
+          target.edges.push({ from: dep, to: n.id });
+        }
+      }
+      return makeResp(200, target);
+    }
+    if (url.startsWith('/api/v1/flows/') && method === 'GET') {
+      const fid = decodeURIComponent(url.slice('/api/v1/flows/'.length));
+      const hit = flowsFixture.find(f => f.id === fid);
+      return makeResp(hit ? 200 : 404, hit || { error: { code: 'not_found', message: 'not found' } });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 800,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    visualViewport: { height: 800, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+
+vm.createContext(ctx);
+for (const scriptPath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(scriptPath, 'utf8'), ctx, { filename: scriptPath });
+}
+
+async function flush(ticks = 12) {
+  for (let i = 0; i < ticks; i++) {
+    await new Promise(r => setImmediate(r));
+  }
+}
+
+(async () => {
+  await flush(12);
+  const AceLab = ctx.window.AceLab;
+  const clickHandlers = listeners.click || [];
+  const inputHandlers = listeners.input || [];
+  const changeHandlers = listeners.change || [];
+  const clickAction = (dataset) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? { dataset } : null }
+  }));
+  const setField = (id, val, evType = 'input') => {
+    const node = getEl(id);
+    node.value = val;
+    const list = evType === 'change' ? changeHandlers : inputHandlers;
+    list.forEach(fn => fn({ target: node }));
+  };
+
+  // =========================================================================
+  // 1. Opening in create mode from Flow view does NOT clobber #chat-in
+  // =========================================================================
+  getEl('chat-in').value = 'Unsent chat draft text';
+  AceLab.switchView('flow');
+  await flush(8);
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+  assert.strictEqual(AceLab.state.modalKind, 'flow-create', 'open-flow-create opens flow-create modal');
+  assert.strictEqual(getEl('modal-backdrop').classList.contains('open'), true, 'modal backdrop opened');
+  assert.strictEqual(getEl('modal-box').classList.contains('wide'), true, 'flow-create modal uses wide box');
+  assert.strictEqual(getEl('chat-in').value, 'Unsent chat draft text', 'opening create modal from Flow view does NOT clobber #chat-in');
+  assert.strictEqual(getEl('flow-create-prompt').value, '', 'create modal from Flow view does NOT pull #chat-in text');
+  assert(getEl('modal-box').innerHTML.includes('Standalone Flow run'), 'Flow-view create modal shows standalone context note');
+  const initPayload = JSON.parse(getEl('flow-create-json').value);
+  assert.strictEqual(initPayload.origin_session_id, null, 'Flow-view create modal sets origin_session_id=null');
+  assert.strictEqual(initPayload.start, true, 'Flow-view create modal sets start=true');
+
+  // Submitting standalone flow from Flow view still leaves #chat-in completely untouched!
+  setField('flow-create-title', 'Standalone Run');
+  setField('flow-create-prompt', 'Run standalone task');
+  const postsBeforeStandalone = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length;
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  const standalonePosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
+  assert.strictEqual(standalonePosts.length, postsBeforeStandalone + 1, 'standalone flow submit posts once to /api/v1/flows');
+  assert.strictEqual(JSON.parse(standalonePosts[standalonePosts.length - 1].body).origin_session_id, null, 'standalone flow POST has origin_session_id=null');
+  assert.strictEqual(getEl('chat-in').value, 'Unsent chat draft text', 'submitting Flow-view create modal does NOT clobber #chat-in');
+
+  // Contrast check: opening from Chat view DOES link origin_session_id and prefill prompt from #chat-in.
+  AceLab.switchView('chat');
+  await flush(6);
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+  assert.strictEqual(getEl('flow-create-prompt').value, 'Unsent chat draft text', 'opening from Chat view seeds prompt from #chat-in');
+  assert.strictEqual(JSON.parse(getEl('flow-create-json').value).origin_session_id, 's-chat-1', 'opening from Chat view links origin_session_id');
+  clickAction({ action: 'close-modal' });
+  assert.strictEqual(getEl('chat-in').value, 'Unsent chat draft text', 'closing modal preserves #chat-in');
+
+  // =========================================================================
+  // 2. Presets: Parallel Tasks (x2), Implement + Verify, Exec Only
+  // =========================================================================
+  AceLab.switchView('flow');
+  await flush(6);
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+  assert(getEl('modal-box').innerHTML.includes('Parallel Tasks (×2)') && getEl('modal-box').innerHTML.includes('Implement + Verify'), 'create modal renders preset buttons');
+
+  // Preset: Parallel Tasks (×2)
+  clickAction({ action: 'flow-builder-preset', preset: 'parallel' });
+  assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 2, 'Parallel Tasks preset creates 2 nodes');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].kind, 'agent', 'parallel node 0 is agent');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[1].kind, 'agent', 'parallel node 1 is agent');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].title, 'Task A', 'parallel node 0 title is Task A');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[1].title, 'Task B', 'parallel node 1 title is Task B');
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[0].depends_on), [], 'parallel node 0 has 0 deps');
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[1].depends_on), [], 'parallel node 1 has 0 deps');
+  assert(getEl('modal-box').innerHTML.includes('data-preset="parallel" aria-pressed="true"'), 'parallel preset button marked aria-pressed=true');
+  const parJSON = JSON.parse(getEl('flow-create-json').value);
+  assert.strictEqual(parJSON.nodes.length, 2, 'parallel preset synced 2 nodes to JSON');
+
+  // Preset: Implement + Verify
+  clickAction({ action: 'flow-builder-preset', preset: 'impl-verify' });
+  assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 2, 'Implement + Verify preset creates 2 nodes');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].kind, 'agent', 'impl-verify node 0 is agent');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[1].kind, 'exec', 'impl-verify node 1 is exec');
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[1].depends_on), [AceLab.state.flowBuilder.nodes[0].id], 'Verify node depends on Implement node');
+  assert(getEl('modal-box').innerHTML.includes('Wave 1') && getEl('modal-box').innerHTML.includes('Wave 2'), 'impl-verify displays Wave 1 and Wave 2 badges');
+  assert(getEl('modal-box').innerHTML.includes('id="flow-builder-lock-1"') && getEl('modal-box').innerHTML.includes('id="flow-builder-backend-1"'), 'exec node renders lock_class and backend selectors');
+  const ivJSON = JSON.parse(getEl('flow-create-json').value);
+  assert.deepStrictEqual(ivJSON.nodes[1].depends_on, [ivJSON.nodes[0].id], 'impl-verify JSON preserves dependency');
+  assert.strictEqual(ivJSON.nodes[1].lock_class, 'light', 'impl-verify JSON sets default lock_class=light');
+  assert.strictEqual(ivJSON.nodes[1].backend, 'default', 'impl-verify JSON sets default backend=default');
+
+  // Preset: Exec Only
+  clickAction({ action: 'flow-builder-preset', preset: 'exec' });
+  assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 1, 'Exec Only preset creates 1 node');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].kind, 'exec', 'Exec Only node kind is exec');
+
+  // =========================================================================
+  // 3. Adding agent / exec / select nodes, lock/backend config, and dependencies
+  // =========================================================================
+  clickAction({ action: 'flow-builder-preset', preset: 'parallel' });
+  setField('flow-create-title', 'Multi-Kind DAG');
+  setField('flow-builder-id-0', 'cand-a', 'change');
+  setField('flow-builder-id-1', 'cand-b', 'change');
+  setField('flow-create-prompt', 'Build variant A');
+  setField('flow-builder-prompt-1', 'Build variant B');
+
+  // Add an exec node and configure heavy + offload.
+  clickAction({ action: 'flow-builder-add-node', kind: 'exec' });
+  assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 3, 'added 3rd node (exec)');
+  setField('flow-builder-id-2', 'verify-cmd', 'change');
+  setField('flow-builder-lock-2', 'heavy', 'change');
+  setField('flow-builder-backend-2', 'offload', 'change');
+  setField('flow-builder-prompt-2', 'go test -race ./...');
+
+  // Add a 4th node as agent then switch its kind to select via DOM change event.
+  clickAction({ action: 'flow-builder-add-node' });
+  assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 4, 'added 4th node');
+  setField('flow-builder-id-3', 'pick-best', 'change');
+  setField('flow-builder-kind-3', 'select', 'change');
+  setField('flow-builder-prompt-3', 'Choose winning candidate');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[3].kind, 'select', 'node 3 kind switched to select');
+  assert(getEl('modal-box').innerHTML.includes('Selection Criteria / Rubric'), 'select node renders Selection Criteria / Rubric label');
+
+  const multiJSON = JSON.parse(getEl('flow-create-json').value);
+  assert.deepStrictEqual(multiJSON.nodes.map(n => [n.id, n.kind]), [
+    ['cand-a', 'agent'],
+    ['cand-b', 'agent'],
+    ['verify-cmd', 'exec'],
+    ['pick-best', 'select']
+  ], 'Visual -> JSON reflects all agent/exec/select nodes');
+  assert.strictEqual(multiJSON.nodes[2].lock_class, 'heavy', 'exec node lock_class=heavy synced to JSON');
+  assert.strictEqual(multiJSON.nodes[2].backend, 'offload', 'exec node backend=offload synced to JSON');
+  // =========================================================================
+  // 4. Validation: select < 2 upstreams & Cycles (with 0-POST negative proofs)
+  // =========================================================================
+  const postsBeforeValidation = calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length;
+
+  // select node with 0 upstreams -> error displayed & 0 POSTs on submit.
+  assert(getEl('flow-create-error').textContent.includes('requires at least 2 upstream dependencies (got 0)'), 'select with 0 deps shows exact validation error');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'select with 0 deps dispatches 0 POSTs');
+
+  // Wire 1 upstream (cand-a) -> still fails with (got 1) & 0 POSTs.
+  clickAction({ action: 'flow-builder-toggle-dep', nodeIndex: '3', depId: 'cand-a' });
+  assert(getEl('flow-create-error').textContent.includes('requires at least 2 upstream dependencies (got 1)'), 'select with 1 dep shows (got 1) error');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'select with 1 dep dispatches 0 POSTs');
+
+  // Wire 2nd upstream (cand-b) -> valid! Error cleared!
+  clickAction({ action: 'flow-builder-toggle-dep', nodeIndex: '3', depId: 'cand-b' });
+  assert.strictEqual(getEl('flow-create-error').textContent, '', 'select with 2 upstreams clears validation error');
+
+  // Introduce 2-node cycle cand-a <-> cand-b -> Cycle detected & 0 POSTs.
+  clickAction({ action: 'flow-builder-toggle-dep', nodeIndex: '0', depId: 'cand-b' });
+  clickAction({ action: 'flow-builder-toggle-dep', nodeIndex: '1', depId: 'cand-a' });
+  assert(getEl('flow-create-error').textContent.includes('Cycle detected in DAG dependencies'), '2-node cycle displays Cycle detected error');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'cyclic DAG dispatches 0 POSTs');
+
+  // Direct validateFlowBuilderDAG checks: self-loop, 3-node cycle, duplicate ID, select boundary.
+  const selfLoopCheck = AceLab.validateFlowBuilderDAG([{ id: 'a', kind: 'agent', title: 'A', prompt_spec: 'p', depends_on: ['a'] }]);
+  assert.strictEqual(selfLoopCheck.ok, false, 'self-loop rejected');
+  assert(selfLoopCheck.errors.some(e => e.includes('Cycle detected')), 'self-loop reports Cycle detected');
+  const triCycleCheck = AceLab.validateFlowBuilderDAG([
+    { id: 'a', kind: 'agent', title: 'A', prompt_spec: 'p', depends_on: ['c'] },
+    { id: 'b', kind: 'agent', title: 'B', prompt_spec: 'p', depends_on: ['a'] },
+    { id: 'c', kind: 'agent', title: 'C', prompt_spec: 'p', depends_on: ['b'] }
+  ]);
+  assert.strictEqual(triCycleCheck.ok, false, '3-node cycle rejected');
+  assert(triCycleCheck.errors.some(e => e.includes('Cycle detected')), '3-node cycle reports Cycle detected');
+  const validSelectCheck = AceLab.validateFlowBuilderDAG([
+    { id: 'a', kind: 'agent', title: 'A', prompt_spec: 'p' },
+    { id: 'b', kind: 'agent', title: 'B', prompt_spec: 'p' },
+    { id: 's', kind: 'select', title: 'S', prompt_spec: 'pick', depends_on: ['a', 'b'] }
+  ]);
+  assert.strictEqual(validSelectCheck.ok, true, 'valid 2-upstream select passes');
+  assert.strictEqual(validSelectCheck.waves.s, 2, 'select node wave computed as 2');
+
+  // Break cycle and remove verify-cmd node cleanly.
+  clickAction({ action: 'flow-builder-toggle-dep', nodeIndex: '0', depId: 'cand-b' });
+  clickAction({ action: 'flow-builder-toggle-dep', nodeIndex: '1', depId: 'cand-a' });
+  clickAction({ action: 'flow-builder-remove-node', nodeIndex: '2' });
+  assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 3, 'removed verify-cmd leaving 3 valid nodes');
+  assert.strictEqual(getEl('flow-create-error').textContent, '', 'acyclic 3-node DAG has empty error');
+
+  // =========================================================================
+  // 5. Visual <-> Advanced JSON Sync, Override, Validation, Reset & Custom Submit
+  // =========================================================================
+  setField('flow-create-title', 'Visual Sync Title');
+  const syncedObj = JSON.parse(getEl('flow-create-json').value);
+  assert.strictEqual(syncedObj.title, 'Visual Sync Title', 'Visual title edit auto-syncs to #flow-create-json');
+  assert.deepStrictEqual(syncedObj.nodes.map(n => n.id), ['cand-a', 'cand-b', 'pick-best'], 'Visual nodes synced to #flow-create-json');
+  assert.deepStrictEqual(syncedObj.nodes[2].depends_on, ['cand-a', 'cand-b'], 'Visual deps synced to #flow-create-json');
+
+  // Manual invalid JSON activates JSON Override Active and blocks submit (0 POSTs).
+  setField('flow-create-json', '{invalid json');
+  assert.strictEqual(AceLab.state.flowBuilder.jsonOverride, true, 'editing #flow-create-json enables jsonOverride');
+  assert(getEl('modal-box').innerHTML.includes('JSON Override Active') && getEl('modal-box').innerHTML.includes('flow-builder-reset-json-btn'), 'JSON Override Active banner & Reset to Visual button shown');
+  assert(getEl('flow-create-error').textContent.startsWith('Invalid JSON:'), 'invalid JSON shows parse error');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'invalid JSON override dispatches 0 POSTs');
+
+  // Structural cycle inside JSON override also blocks submit (0 POSTs).
+  setField('flow-create-json', JSON.stringify({
+    title: 'Bad Cycle JSON',
+    nodes: [
+      { id: 'x', kind: 'agent', title: 'X', prompt_spec: 'p', depends_on: ['y'] },
+      { id: 'y', kind: 'agent', title: 'Y', prompt_spec: 'p', depends_on: ['x'] }
+    ]
+  }));
+  assert(getEl('flow-create-error').textContent.includes('Cycle detected'), 'JSON override validates structural cycles');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'cyclic JSON override dispatches 0 POSTs');
+
+  // Reset to Visual clears jsonOverride and restores visual JSON payload.
+  clickAction({ action: 'flow-builder-reset-json' });
+  assert.strictEqual(AceLab.state.flowBuilder.jsonOverride, false, 'Reset to Visual clears jsonOverride');
+  assert.strictEqual(getEl('flow-create-error').textContent, '', 'Reset to Visual clears error');
+  assert.strictEqual(JSON.parse(getEl('flow-create-json').value).title, 'Visual Sync Title', 'Reset to Visual restores Visual payload into #flow-create-json');
+
+  // Valid custom JSON override submits exact payload to POST /api/v1/flows (auto-defaulting start: true).
+  const customJSONPayload = {
+    title: 'Custom JSON Multi-Wave',
+    nodes: [
+      { id: 'j1', kind: 'agent', title: 'J1', prompt_spec: 'Design' },
+      { id: 'j2', kind: 'exec', title: 'J2', prompt_spec: 'go test ./...', depends_on: ['j1'] }
+    ]
+  };
+  setField('flow-create-json', JSON.stringify(customJSONPayload));
+  assert.strictEqual(getEl('flow-create-error').textContent, '', 'valid custom JSON has zero errors');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  const flowCreatePosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
+  assert.strictEqual(flowCreatePosts.length, postsBeforeValidation + 1, 'valid JSON override dispatches 1 POST /api/v1/flows');
+  const submittedCustom = JSON.parse(flowCreatePosts[flowCreatePosts.length - 1].body);
+  assert.strictEqual(submittedCustom.title, 'Custom JSON Multi-Wave', 'custom JSON title submitted');
+  assert.strictEqual(submittedCustom.start, true, 'omitted start defaults to true on JSON submit');
+  assert.deepStrictEqual(submittedCustom.nodes.map(n => n.id), ['j1', 'j2'], 'custom JSON nodes submitted intact');
+
+  // =========================================================================
+  // 6. add-nodes Mode -> POST /api/v1/flows/{run_id}/nodes + Cancelled Guard
+  // =========================================================================
+  const addPostsBefore = calls.filter(c => c.method === 'POST' && c.url.endsWith('/nodes')).length;
+
+  // Cancelled run guard (S3/S9): open-flow-add-node refuses cancelled run; direct openModal blocks submit with 0 POSTs.
+  clickAction({ action: 'open-flow-add-node', runId: 'f-canc', parentNodeId: 'c1' });
+  await flush(6);
+  assert.strictEqual(AceLab.state.modalKind, null, 'open-flow-add-node refuses to open modal for cancelled run');
+  await AceLab.openModal('flow-create', { mode: 'add-nodes', runId: 'f-canc', parentNodeId: 'c1', sourceView: 'flow' });
+  assert(getEl('modal-box').innerHTML.includes('cancelled'), 'direct add-nodes modal on cancelled run displays warning');
+  assert(getEl('flow-create-error').textContent.includes('Cannot add nodes to a cancelled flow run'), 'cancelled run sets error message');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('/nodes')).length, addPostsBefore, 'cancelled run add-nodes submit dispatches 0 POSTs');
+  clickAction({ action: 'close-modal' });
+
+  // Open add-nodes mode on active run f-existing with parentNodeId='e2'.
+  clickAction({ action: 'open-flow-add-node', runId: 'f-existing', parentNodeId: 'e2' });
+  await flush(8);
+  assert.strictEqual(AceLab.state.modalKind, 'flow-create', 'open-flow-add-node opens flow-create modal in add-nodes mode');
+  assert.strictEqual(AceLab.state.flowBuilder.mode, 'add-nodes', 'flowBuilder.mode is add-nodes');
+  assert.strictEqual(AceLab.state.flowBuilder.runId, 'f-existing', 'flowBuilder.runId is f-existing');
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[0].depends_on), ['e2'], 'seed follow-up node pre-selects parentNodeId e2');
+  const addModalHTML = getEl('modal-box').innerHTML;
+  assert(addModalHTML.includes('Add Nodes to Flow') && addModalHTML.includes('<span>Add Nodes</span>'), 'add-nodes modal renders Add Nodes title & button');
+  assert(!addModalHTML.includes('Quick Presets') && !addModalHTML.includes('id="flow-create-title"'), 'add-nodes modal omits create-only title & presets');
+  assert(addModalHTML.includes('is-existing') && addModalHTML.includes('data-dep-id="e1"') && addModalHTML.includes('data-dep-id="e2"'), 'add-nodes modal renders existing run nodes as dependency chips');
+
+  // Negative check: colliding with existing node ID 'e1' blocks submit with 0 POSTs.
+  setField('flow-builder-id-0', 'e1', 'change');
+  assert(getEl('flow-create-error').textContent.includes('already exists in this flow run'), 'duplicate existing node ID shows collision error');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('/nodes')).length, addPostsBefore, 'colliding node ID dispatches 0 POST /nodes');
+
+  // Configure valid 2-node follow-up chain: followup-1 (depends on e2) -> followup-verify (exec, depends on followup-1).
+  setField('flow-builder-id-0', 'followup-1', 'change');
+  setField('flow-builder-title-0', 'Address Review');
+  setField('flow-create-prompt', 'Fix review findings');
+  clickAction({ action: 'flow-builder-add-node', kind: 'exec' });
+  setField('flow-builder-id-1', 'followup-verify', 'change');
+  setField('flow-builder-title-1', 'Verify Fix');
+  setField('flow-builder-prompt-1', 'go test -race ./...');
+  clickAction({ action: 'flow-builder-toggle-dep', nodeIndex: '1', depId: 'followup-1' });
+  assert.strictEqual(getEl('flow-create-error').textContent, '', 'valid add-nodes chain clears error');
+
+  const addJSONPreview = JSON.parse(getEl('flow-create-json').value);
+  assert.strictEqual(addJSONPreview.title, undefined, 'add-nodes JSON payload omits top-level title');
+  assert.strictEqual(addJSONPreview.start, undefined, 'add-nodes JSON payload omits top-level start');
+  assert.deepStrictEqual(addJSONPreview.nodes.map(n => n.id), ['followup-1', 'followup-verify'], 'add-nodes JSON preview lists both follow-up nodes');
+
+  const createCountBeforeAdd = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length;
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length, createCountBeforeAdd, 'add-nodes mode does NOT call POST /api/v1/flows');
+  const addNodePosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows/f-existing/nodes');
+  assert.strictEqual(addNodePosts.length, addPostsBefore + 1, 'add-nodes mode dispatches 1 POST /api/v1/flows/f-existing/nodes');
+  const addPayload = JSON.parse(addNodePosts[addNodePosts.length - 1].body);
+  assert.strictEqual(addPayload.nodes.length, 2, 'POST /nodes submits 2 follow-up nodes');
+  assert.deepStrictEqual(addPayload.nodes[0].depends_on, ['e2'], 'followup-1 depends on existing node e2');
+  assert.strictEqual(addPayload.nodes[0].prompt_spec, 'Fix review findings', 'followup-1 prompt submitted');
+  assert.strictEqual(addPayload.nodes[1].kind, 'exec', 'followup-verify kind is exec');
+  assert.deepStrictEqual(addPayload.nodes[1].depends_on, ['followup-1'], 'followup-verify depends on followup-1');
+  assert.strictEqual(AceLab.state.modalKind, null, 'modal closed after successful add-nodes submit');
+  assert(AceLab.state.flowsByID['f-existing'].nodes.some(n => n.id === 'followup-verify'), 'f-existing refreshed with appended nodes');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+
+	harnessPath := filepath.Join(tmpDir, "flow_composer_modal_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write flow_composer_modal_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA Flow composer modal test failed: %v\n%s", cerr, string(out))
 	}
 }
