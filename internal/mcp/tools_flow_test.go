@@ -170,10 +170,23 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 		ToolPreset:   config.ToolPresetConfig{Preset: "standard"},
 		EditStrategy: config.EditStrategyConfig{Mode: "fuzzy_4stage"},
 	}
-	stdNames := toolNames(srv.ListTools(stdProf))
+	stdTools := srv.ListTools(stdProf)
+	stdNames := toolNames(stdTools)
 	for _, want := range []string{"ace_flow_add_nodes", "ace_flow_cancel", "ace_flow_create", "ace_flow_get", "ace_flow_list", "ace_flow_node_action", "ace_flow_wait"} {
 		if !slices.Contains(stdNames, want) {
 			t.Fatalf("standard profile missing %s: %v", want, stdNames)
+		}
+	}
+	for _, def := range stdTools {
+		if def.Name != "ace_flow_create" && def.Name != "ace_flow_add_nodes" {
+			continue
+		}
+		props, _ := def.InputSchema["properties"].(map[string]any)
+		nodesSchema, _ := props["nodes"].(map[string]any)
+		itemsSchema, _ := nodesSchema["items"].(map[string]any)
+		nodeReq, _ := itemsSchema["required"].([]string)
+		if !slices.Equal(nodeReq, []string{"id", "title"}) {
+			t.Fatalf("%s nodes.items.required = %v, want [id title]", def.Name, nodeReq)
 		}
 	}
 	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 6 {
@@ -234,6 +247,7 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 	reg("s-ask", "ask_plan", 0, false)
 	reg("s-locked", "act", 3, false)
 	reg("s-worker", "act", 0, true)
+	reg("s-act", "act", 0, false)
 
 	createArgs := map[string]any{
 		"title": "Build feature",
@@ -253,15 +267,51 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 	if r := call("s-ask", "ace_flow_node_action", map[string]any{"node_id": "impl", "action": "retry"}); !r.IsError {
 		t.Fatalf("ask_plan should reject ace_flow_node_action: %+v", r)
 	}
+	if r := call("s-worker", "ace_flow_node_action", map[string]any{"run_id": "run-1", "node_id": "impl", "action": "retry"}); !r.IsError || !strings.Contains(r.Content[0].Text, "flow worker") {
+		t.Fatalf("flow worker should reject ace_flow_node_action: %+v", r)
+	}
+	if r := call("s-locked", "ace_flow_node_action", map[string]any{"run_id": "run-1", "node_id": "impl", "action": "retry"}); !r.IsError || !strings.Contains(r.Content[0].Text, "3-strike") {
+		t.Fatalf("3-strike lock should reject ace_flow_node_action: %+v", r)
+	}
 	if r := call("s-ask", "ace_flow_cancel", map[string]any{}); !r.IsError {
 		t.Fatalf("ask_plan should reject ace_flow_cancel: %+v", r)
+	}
+	if r := call("s-worker", "ace_flow_cancel", map[string]any{"run_id": "run-1"}); !r.IsError || !strings.Contains(r.Content[0].Text, "flow worker") {
+		t.Fatalf("flow worker should reject ace_flow_cancel: %+v", r)
+	}
+	if r := call("s-locked", "ace_flow_cancel", map[string]any{"run_id": "run-1"}); !r.IsError || !strings.Contains(r.Content[0].Text, "3-strike") {
+		t.Fatalf("3-strike lock should reject ace_flow_cancel: %+v", r)
+	}
+	// prompt_spec validation by node kind on ace_flow_create.
+	if r := call("s-act", "ace_flow_create", map[string]any{
+		"title": "Missing agent prompt",
+		"nodes": []map[string]any{{"id": "a1", "kind": "agent", "title": "Agent"}},
+	}); !r.IsError || !strings.Contains(r.Content[0].Text, "prompt_spec") {
+		t.Fatalf("agent without prompt_spec should be rejected: %+v", r)
+	}
+	if r := call("s-act", "ace_flow_create", map[string]any{
+		"title": "Missing default-agent prompt",
+		"nodes": []map[string]any{{"id": "a2", "title": "Default Agent", "prompt_spec": "   "}},
+	}); !r.IsError || !strings.Contains(r.Content[0].Text, "prompt_spec") {
+		t.Fatalf("default agent kind with blank prompt_spec should be rejected: %+v", r)
+	}
+	if r := call("s-act", "ace_flow_create", map[string]any{
+		"title": "Missing exec prompt and argv",
+		"nodes": []map[string]any{{"id": "e1", "kind": "exec", "title": "Exec"}},
+	}); !r.IsError || !strings.Contains(r.Content[0].Text, "prompt_spec or argv") {
+		t.Fatalf("exec without prompt_spec or argv should be rejected: %+v", r)
+	}
+	if r := call("s-act", "ace_flow_create", map[string]any{
+		"title": "Blank exec argv",
+		"nodes": []map[string]any{{"id": "e2", "kind": "exec", "title": "Exec", "argv": []string{"  "}}},
+	}); !r.IsError || !strings.Contains(r.Content[0].Text, "prompt_spec or argv") {
+		t.Fatalf("exec with blank argv[0] and empty prompt_spec should be rejected: %+v", r)
 	}
 	if fc.createCalls.Load() != 0 || fc.actionCalls.Load() != 0 || fc.cancelCalls.Load() != 0 {
 		t.Fatalf("rejected calls caused side effects: create=%d action=%d cancel=%d", fc.createCalls.Load(), fc.actionCalls.Load(), fc.cancelCalls.Load())
 	}
 
 	// 3. Positive full lifecycle round-trip from act-mode chat session.
-	reg("s-act", "act", 0, false)
 	cRes := call("s-act", "ace_flow_create", createArgs)
 	if cRes.IsError {
 		t.Fatalf("ace_flow_create failed: %s", cRes.Content[0].Text)
@@ -271,6 +321,24 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 	}
 	if len(fc.lastCreate.Nodes) != 1 || fc.lastCreate.Nodes[0].ProjectID != "demo-proj" {
 		t.Fatalf("expected node project_id inherited from session, got %+v", fc.lastCreate.Nodes)
+	}
+
+	// Positive prompt_spec edge cases: exec with argv only + select with empty prompt_spec.
+	cArgvSelect := call("s-act", "ace_flow_create", map[string]any{
+		"title": "Probe and select",
+		"nodes": []map[string]any{
+			{"id": "p1", "kind": "exec", "title": "Probe 1", "argv": []string{"go", "test", "./..."}},
+			{"id": "p2", "kind": "exec", "title": "Probe 2", "prompt_spec": "go vet ./..."},
+			{"id": "sel", "kind": "select", "title": "Select winner", "depends_on": []string{"p1", "p2"}},
+		},
+	})
+	if cArgvSelect.IsError {
+		t.Fatalf("ace_flow_create with exec argv and promptless select failed: %+v", cArgvSelect)
+	}
+	if len(fc.lastCreate.Nodes) != 3 ||
+		fc.lastCreate.Nodes[0].Kind != "exec" || !slices.Equal(fc.lastCreate.Nodes[0].Argv, []string{"go", "test", "./..."}) ||
+		fc.lastCreate.Nodes[2].Kind != "select" || fc.lastCreate.Nodes[2].PromptSpec != "" {
+		t.Fatalf("unexpected CreateAndStart argv/select nodes: %+v", fc.lastCreate.Nodes)
 	}
 
 	// ace_flow_list, ace_flow_get, ace_flow_wait default run_id to ActiveRunForSession.
@@ -434,6 +502,20 @@ func TestFlowMCPAddNodesGuardsAndRoundTrip(t *testing.T) {
 		t.Fatalf("unsupported kind should reject ace_flow_add_nodes: %+v", r)
 	}
 	if r := call("s-act", "ace_flow_add_nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "bad-agent", "kind": "agent", "title": "Missing prompt"},
+		},
+	}); !r.IsError || !strings.Contains(r.Content[0].Text, "prompt_spec") {
+		t.Fatalf("agent without prompt_spec should reject ace_flow_add_nodes: %+v", r)
+	}
+	if r := call("s-act", "ace_flow_add_nodes", map[string]any{
+		"nodes": []map[string]any{
+			{"id": "bad-exec", "kind": "exec", "title": "Missing exec cmd"},
+		},
+	}); !r.IsError || !strings.Contains(r.Content[0].Text, "prompt_spec or argv") {
+		t.Fatalf("exec without prompt_spec or argv should reject ace_flow_add_nodes: %+v", r)
+	}
+	if r := call("s-act", "ace_flow_add_nodes", map[string]any{
 		"nodes":       validArgs["nodes"],
 		"unknown_key": true,
 	}); !r.IsError {
@@ -516,13 +598,14 @@ func TestFlowMCPAddNodesGuardsAndRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected decoded telemetry in FlowRunInfo: %+v", gotInfo)
 	}
 
-	// Happy path 2: explicit run_id, start=false, kind="select".
+	// Happy path 2: explicit run_id, start=false, kind="select" without prompt_spec, and kind="exec" with argv only.
 	fc.addNodesResp = nil
 	r2 := call("s-act", "ace_flow_add_nodes", map[string]any{
 		"run_id": "run-explicit-9",
 		"start":  false,
 		"nodes": []map[string]any{
-			{"id": "sel-1", "kind": "select", "title": "Pick winner", "prompt_spec": "best diff", "depends_on": []string{"p1", "p2"}},
+			{"id": "sel-1", "kind": "select", "title": "Pick winner", "depends_on": []string{"p1", "p2"}},
+			{"id": "ex-argv", "kind": "exec", "title": "Verify argv", "argv": []string{"go", "vet", "./..."}, "depends_on": []string{"sel-1"}},
 		},
 	})
 	if r2.IsError {
@@ -531,9 +614,13 @@ func TestFlowMCPAddNodesGuardsAndRoundTrip(t *testing.T) {
 	if fc.addNodesCalls.Load() != 2 ||
 		fc.lastAddNodes.RunID != "run-explicit-9" ||
 		fc.lastAddNodes.Start ||
-		len(fc.lastAddNodes.Nodes) != 1 ||
+		len(fc.lastAddNodes.Nodes) != 2 ||
 		fc.lastAddNodes.Nodes[0].Kind != "select" ||
-		!slices.Equal(fc.lastAddNodes.Nodes[0].DependsOn, []string{"p1", "p2"}) {
+		fc.lastAddNodes.Nodes[0].PromptSpec != "" ||
+		!slices.Equal(fc.lastAddNodes.Nodes[0].DependsOn, []string{"p1", "p2"}) ||
+		fc.lastAddNodes.Nodes[1].Kind != "exec" ||
+		fc.lastAddNodes.Nodes[1].PromptSpec != "" ||
+		!slices.Equal(fc.lastAddNodes.Nodes[1].Argv, []string{"go", "vet", "./..."}) {
 		t.Fatalf("unexpected explicit AddNodes request: calls=%d req=%+v", fc.addNodesCalls.Load(), fc.lastAddNodes)
 	}
 

@@ -163,13 +163,13 @@ func flowNodesInputSchema() map[string]any {
 				"lock_class":    map[string]any{"type": "string", "description": "Concurrency class for exec nodes: 'light' (default), 'heavy', or 'device:<name>'."},
 				"backend":       map[string]any{"type": "string", "enum": []string{"default", "local", "offload"}},
 				"title":         map[string]any{"type": "string"},
-				"prompt_spec":   map[string]any{"type": "string", "description": "Task instructions for kind='agent', shell command for kind='exec', or selection criteria for kind='select'."},
+				"prompt_spec":   map[string]any{"type": "string", "description": "Task instructions for kind='agent' (required), shell command for kind='exec' (required unless argv is provided), or optional selection criteria for kind='select'."},
 				"argv":          map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 				"env":           map[string]any{"type": "object", "additionalProperties": map[string]any{"type": "string"}},
 				"resource_lock": map[string]any{"type": "string"},
 				"depends_on":    map[string]any{"type": "array", "items": map[string]any{"type": "string"}},
 			},
-			"required": []string{"id", "title", "prompt_spec"},
+			"required": []string{"id", "title"},
 		},
 	}
 }
@@ -397,6 +397,31 @@ func (s *Server) resolveFlowRunID(ctx context.Context, fc FlowController, sessio
 	return id, nil
 }
 
+func normalizeAndValidateFlowNode(toolName string, n FlowNodeSpec) (FlowNodeSpec, string) {
+	kind := strings.TrimSpace(n.Kind)
+	if kind == "" {
+		kind = "agent"
+	}
+	nodeID := strings.TrimSpace(n.ID)
+	switch kind {
+	case "agent":
+		if strings.TrimSpace(n.PromptSpec) == "" {
+			return FlowNodeSpec{}, fmt.Sprintf("%s: node %q (kind=agent) requires non-empty prompt_spec", toolName, nodeID)
+		}
+	case "exec":
+		hasArgv := len(n.Argv) > 0 && strings.TrimSpace(n.Argv[0]) != ""
+		if strings.TrimSpace(n.PromptSpec) == "" && !hasArgv {
+			return FlowNodeSpec{}, fmt.Sprintf("%s: node %q (kind=exec) requires non-empty prompt_spec or argv", toolName, nodeID)
+		}
+	case "select":
+		// prompt_spec is optional for kind="select".
+	default:
+		return FlowNodeSpec{}, fmt.Sprintf("%s: node %q unsupported kind %q (must be agent, exec, or select)", toolName, nodeID, kind)
+	}
+	n.Kind = kind
+	return n, ""
+}
+
 func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	fc := s.flowController()
 	if fc == nil {
@@ -449,17 +474,11 @@ func (s *Server) toolFlowCreate(ctx context.Context, state *SessionState, rawArg
 		if strings.TrimSpace(n.ProjectID) == "" && primaryPtr != nil {
 			n.ProjectID = *primaryPtr
 		}
-		kind := strings.TrimSpace(n.Kind)
-		if kind == "" {
-			kind = "agent"
+		validated, errMsg := normalizeAndValidateFlowNode("ace_flow_create", n)
+		if errMsg != "" {
+			return errMsg, true
 		}
-		switch kind {
-		case "agent", "exec", "select":
-		default:
-			return fmt.Sprintf("ace_flow_create: node %q unsupported kind %q (must be agent, exec, or select)", strings.TrimSpace(n.ID), kind), true
-		}
-		n.Kind = kind
-		nodes[i] = n
+		nodes[i] = validated
 	}
 
 	start := true
@@ -521,17 +540,11 @@ func (s *Server) toolFlowAddNodes(ctx context.Context, state *SessionState, rawA
 
 	nodes := make([]FlowNodeSpec, len(args.Nodes))
 	for i, n := range args.Nodes {
-		kind := strings.TrimSpace(n.Kind)
-		if kind == "" {
-			kind = "agent"
+		validated, errMsg := normalizeAndValidateFlowNode("ace_flow_add_nodes", n)
+		if errMsg != "" {
+			return errMsg, true
 		}
-		switch kind {
-		case "agent", "exec", "select":
-		default:
-			return fmt.Sprintf("ace_flow_add_nodes: node %q unsupported kind %q (must be agent, exec, or select)", strings.TrimSpace(n.ID), kind), true
-		}
-		n.Kind = kind
-		nodes[i] = n
+		nodes[i] = validated
 	}
 
 	runID, err := s.resolveFlowRunID(ctx, fc, pctx.SessionID, args.RunID)
@@ -672,7 +685,11 @@ func (s *Server) toolFlowNodeAction(ctx context.Context, state *SessionState, ra
 	}
 	state.mu.Lock()
 	pctx := state.Policy
+	isFlowWorker := state.IsFlowWorker
 	state.mu.Unlock()
+	if isFlowWorker {
+		return "ace_flow_node_action: refused inside an active flow worker node", true
+	}
 	if pctx.Mode == "ask_plan" || pctx.EditStrategyMode == edit.ModeReadOnly {
 		return "ace_flow_node_action: refused in read-only / ask_plan mode", true
 	}
@@ -729,9 +746,16 @@ func (s *Server) toolFlowCancel(ctx context.Context, state *SessionState, rawArg
 	}
 	state.mu.Lock()
 	pctx := state.Policy
+	isFlowWorker := state.IsFlowWorker
 	state.mu.Unlock()
+	if isFlowWorker {
+		return "ace_flow_cancel: refused inside an active flow worker node", true
+	}
 	if pctx.Mode == "ask_plan" || pctx.EditStrategyMode == edit.ModeReadOnly {
 		return "ace_flow_cancel: refused in read-only / ask_plan mode", true
+	}
+	if pctx.ConsecutiveGateFailures >= 3 {
+		return "ace_flow_cancel: refused while 3-strike edit hard lock is active", true
 	}
 
 	var args struct {
