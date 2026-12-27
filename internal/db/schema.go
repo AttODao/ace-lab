@@ -270,3 +270,6 @@ DROP TABLE knowledge_proposals;
 ALTER TABLE knowledge_proposals_v5_new RENAME TO knowledge_proposals;
 CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_status ON knowledge_proposals(status, created_at DESC);
 `
+
+// schemaV6ProjectsDefaultLinksSQL adds default_linked_project_ids to projects for migration v6.
+const schemaV6ProjectsDefaultLinksSQL = `ALTER TABLE projects ADD COLUMN default_linked_project_ids TEXT NOT NULL DEFAULT '[]';`

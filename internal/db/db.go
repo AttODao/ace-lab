@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
@@ -30,6 +31,8 @@ const (
 	GeneralProjectToken = "proj:GENERAL"
 	// UserSettingsKey is the primary key in app_settings for persisted UserSettings JSON.
 	UserSettingsKey = "user_settings_v1"
+	// DeletedProjectsKey is the primary key in app_settings for persisted deleted project IDs JSON.
+	DeletedProjectsKey = "deleted_project_ids_v1"
 )
 
 // Sentinel errors returned by Store operations.
@@ -282,6 +285,11 @@ var dbMigrations = []dbMigration{
 			return nil
 		},
 	},
+	{
+		version: 6,
+		name:    "0006_projects_default_links",
+		apply:   applyMigrationV6ProjectsDefaultLinks,
+	},
 }
 
 func hasTableColumnTx(ctx context.Context, tx *sql.Tx, table, column string) (bool, error) {
@@ -329,6 +337,19 @@ func applyMigrationV2SessionsEffort(ctx context.Context, tx *sql.Tx) error {
 	if !hasEffort {
 		if _, err := tx.ExecContext(ctx, `ALTER TABLE sessions ADD COLUMN effort TEXT NOT NULL DEFAULT '';`); err != nil {
 			return fmt.Errorf("db: add sessions.effort column: %w", err)
+		}
+	}
+	return nil
+}
+
+func applyMigrationV6ProjectsDefaultLinks(ctx context.Context, tx *sql.Tx) error {
+	hasDefaultLinks, err := hasTableColumnTx(ctx, tx, "projects", "default_linked_project_ids")
+	if err != nil {
+		return err
+	}
+	if !hasDefaultLinks {
+		if _, err := tx.ExecContext(ctx, schemaV6ProjectsDefaultLinksSQL); err != nil {
+			return fmt.Errorf("db: add projects.default_linked_project_ids column: %w", err)
 		}
 	}
 	return nil
@@ -945,6 +966,81 @@ func (s *Store) DeleteUserSettings(ctx context.Context) (retErr error) {
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("db: commit DeleteUserSettings tx: %w", err)
+	}
+	return nil
+}
+
+// LoadDeletedProjectIDs loads the set of persisted deleted project IDs from the read-only pool.
+// When no row exists, it returns an empty non-nil map and nil error.
+func (s *Store) LoadDeletedProjectIDs(ctx context.Context) (map[string]bool, error) {
+	var rawJSON string
+	err := s.reader.QueryRowContext(
+		ctx,
+		`SELECT value_json FROM app_settings WHERE key = ?;`,
+		DeletedProjectsKey,
+	).Scan(&rawJSON)
+	if errors.Is(err, sql.ErrNoRows) {
+		return map[string]bool{}, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: load deleted project IDs: %w", err)
+	}
+
+	var list []string
+	if err := json.Unmarshal([]byte(rawJSON), &list); err != nil {
+		return nil, fmt.Errorf("db: decode deleted project IDs: %w", err)
+	}
+	out := make(map[string]bool, len(list))
+	for _, id := range list {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			out[trimmed] = true
+		}
+	}
+	return out, nil
+}
+
+// SaveDeletedProjectIDs sorts non-empty deleted project IDs, marshals them as a JSON array,
+// and upserts them into app_settings atomically.
+func (s *Store) SaveDeletedProjectIDs(ctx context.Context, ids map[string]bool, nowUnix int64) (retErr error) {
+	list := make([]string, 0, len(ids))
+	seen := make(map[string]bool, len(ids))
+	for id, deleted := range ids {
+		if !deleted {
+			continue
+		}
+		trimmed := strings.TrimSpace(id)
+		if trimmed == "" || seen[trimmed] {
+			continue
+		}
+		seen[trimmed] = true
+		list = append(list, trimmed)
+	}
+	sort.Strings(list)
+
+	payload, err := json.Marshal(list)
+	if err != nil {
+		return fmt.Errorf("db: marshal deleted project IDs: %w", err)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin SaveDeletedProjectIDs tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO app_settings(key, value_json, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json, updated_at = excluded.updated_at;`,
+		DeletedProjectsKey, string(payload), nowUnix,
+	); err != nil {
+		return fmt.Errorf("db: save deleted project IDs: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit SaveDeletedProjectIDs tx: %w", err)
 	}
 	return nil
 }

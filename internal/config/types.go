@@ -695,6 +695,13 @@ type FeatureModelOverride struct {
 	Effort          string `json:"effort,omitempty"`
 }
 
+// Bounds for optional live concurrency overrides in UserSettings (0 means inherit from config.toml).
+const (
+	MaxUserWarmWorkers      = 16
+	MaxUserLightConcurrency = 16
+	MaxUserHeavyConcurrency = 4
+)
+
 // UserSettings stores persisted user interface and agent preference settings.
 type UserSettings struct {
 	Theme             string                          `json:"theme"`
@@ -709,6 +716,9 @@ type UserSettings struct {
 	HideFlowSessions  bool                            `json:"hide_flow_sessions"`
 	NotifyBrowser     bool                            `json:"notify_browser"`
 	NotifySound       bool                            `json:"notify_sound"`
+	MaxWarmWorkers    int                             `json:"max_warm_workers"`
+	LightConcurrency  int                             `json:"light_concurrency"`
+	HeavyConcurrency  int                             `json:"heavy_concurrency"`
 	FeatureModels     map[string]FeatureModelOverride `json:"feature_models"`
 }
 
@@ -727,6 +737,9 @@ func DefaultUserSettings() UserSettings {
 		HideFlowSessions:  true,
 		NotifyBrowser:     false,
 		NotifySound:       false,
+		MaxWarmWorkers:    0,
+		LightConcurrency:  0,
+		HeavyConcurrency:  0,
 		FeatureModels:     map[string]FeatureModelOverride{},
 	}
 }
@@ -807,6 +820,24 @@ func IsValidFeatureSlot(s string) bool {
 	return ok
 }
 
+// IsValidMaxWarmWorkers reports whether n is a valid live warm-worker concurrency override
+// (0 means inherit from config.toml).
+func IsValidMaxWarmWorkers(n int) bool {
+	return 0 <= n && n <= MaxUserWarmWorkers
+}
+
+// IsValidLightConcurrency reports whether n is a valid live light-task concurrency override
+// (0 means inherit from config.toml).
+func IsValidLightConcurrency(n int) bool {
+	return 0 <= n && n <= MaxUserLightConcurrency
+}
+
+// IsValidHeavyConcurrency reports whether n is a valid live heavy-task concurrency override
+// (0 means inherit from config.toml).
+func IsValidHeavyConcurrency(n int) bool {
+	return 0 <= n && n <= MaxUserHeavyConcurrency
+}
+
 // CloneUserSettings returns a deep copy of s with a guaranteed non-nil FeatureModels map.
 func CloneUserSettings(s UserSettings) UserSettings {
 	out := s
@@ -817,9 +848,10 @@ func CloneUserSettings(s UserSettings) UserSettings {
 	return out
 }
 
-// NormalizeUserSettings fills invalid or empty enum values from defaults and prunes
-// unknown slots or empty-model entries from FeatureModels. It always returns a valid
-// UserSettings with a non-nil FeatureModels map.
+// NormalizeUserSettings fills invalid or empty enum values from defaults, resets
+// out-of-range concurrency overrides to 0, and prunes unknown slots or empty-model
+// entries from FeatureModels. It always returns a valid UserSettings with a non-nil
+// FeatureModels map.
 func NormalizeUserSettings(s UserSettings) UserSettings {
 	def := DefaultUserSettings()
 	out := s
@@ -843,6 +875,15 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	}
 	if !IsValidFontScale(out.FontScale) {
 		out.FontScale = def.FontScale
+	}
+	if !IsValidMaxWarmWorkers(out.MaxWarmWorkers) {
+		out.MaxWarmWorkers = 0
+	}
+	if !IsValidLightConcurrency(out.LightConcurrency) {
+		out.LightConcurrency = 0
+	}
+	if !IsValidHeavyConcurrency(out.HeavyConcurrency) {
+		out.HeavyConcurrency = 0
 	}
 	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
 	for slot, ov := range s.FeatureModels {
