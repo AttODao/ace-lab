@@ -258,21 +258,23 @@
         </div>
         <label class="modal-check-row"><input type="checkbox" id="palette-archive-cb"${state.includeArchive ? ' checked' : ''} /><span>Include archive in searches</span></label>
         <label class="modal-check-row"><input type="checkbox" id="palette-hide-flow-cb"${state.hideFlowSessions ? ' checked' : ''} /><span>Hide flow worker sessions</span></label>
-        <div class="menu-section-label">COMMANDS</div>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new"><span class="menu-item-left">${ico('plus', 15)}<span>New Session</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="projects"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('palette.manage_projects', 'Manage Projects…'))}</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="files"><span class="menu-item-left">${ico('folder', 15)}<span>Browse Workspace Files</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new-flow"><span class="menu-item-left">${ico('flow', 15)}<span>Create &amp; Run Flow DAG</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="flow"><span class="menu-item-left">${ico('flow', 15)}<span>Open Flow DAG</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="ops"><span class="menu-item-left">${ico('ops', 15)}<span>${esc(tr('palette.open_ops'))}</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings"><span class="menu-item-left">${ico('settings', 15)}<span>${esc(tr('palette.open_settings'))}</span></span><span class="menu-item-meta">Ctrl+,</span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-models"><span class="menu-item-left">${ico('cpu', 15)}<span>${esc(tr('palette.settings_models'))}</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-appearance"><span class="menu-item-left">${ico('palette', 15)}<span>${esc(tr('palette.settings_appearance'))}</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-behavior"><span class="menu-item-left">${ico('sliders', 15)}<span>${esc(tr('palette.settings_behavior'))}</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="models"><span class="menu-item-left">${ico('sparkles', 15)}<span>Switch Model Profile</span></span></button>
-        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="workers"><span class="menu-item-left">${ico('stop', 13)}<span>Manage Active Workers</span></span></button>
+        <div class="menu-section-label">${esc(tr('palette.commands', 'COMMANDS'))}</div>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new"><span class="menu-item-left">${ico('plus', 15)}<span>${esc(tr('palette.new_session', 'New Session'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="projects"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('palette.manage_projects', 'Manage Projects'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="files"><span class="menu-item-left">${ico('folder', 15)}<span>${esc(tr('palette.browse_files', 'Browse Workspace Files'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="new-flow"><span class="menu-item-left">${ico('flow', 15)}<span>${esc(tr('palette.create_flow', 'Create & Run Flow DAG'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="flow"><span class="menu-item-left">${ico('flow', 15)}<span>${esc(tr('palette.open_flow', 'Open Flow DAG'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="tasks"><span class="menu-item-left">${ico('clock', 15)}<span>${esc(tr('palette.open_tasks', 'Open Scheduled Tasks'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="knowledge"><span class="menu-item-left">${ico('book', 15)}<span>${esc(tr('palette.open_knowledge', 'Open Knowledge'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="profiles"><span class="menu-item-left">${ico('layers', 15)}<span>${esc(tr('palette.open_profiles', 'Open Model Profiles'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings"><span class="menu-item-left">${ico('settings', 15)}<span>${esc(tr('palette.open_settings', 'Open Settings'))}</span></span><span class="menu-item-meta">Ctrl+,</span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-models"><span class="menu-item-left">${ico('cpu', 15)}<span>${esc(tr('palette.settings_models', 'Settings: Models & Features'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-appearance"><span class="menu-item-left">${ico('palette', 15)}<span>${esc(tr('palette.settings_appearance', 'Settings: Appearance'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="settings-behavior"><span class="menu-item-left">${ico('sliders', 15)}<span>${esc(tr('palette.settings_behavior', 'Settings: Chat & Behavior'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="models"><span class="menu-item-left">${ico('sparkles', 15)}<span>${esc(tr('palette.switch_model', 'Switch Model Profile'))}</span></span></button>
+        <button type="button" class="menu-item" data-action="palette-cmd" data-cmd="workers"><span class="menu-item-left">${ico('stop', 13)}<span>${esc(tr('palette.manage_workers', 'Manage Active Workers'))}</span></span></button>
         <div class="menu-sep"></div>
-        <div class="menu-section-label">DRAFTS &amp; SESSIONS</div>
+        <div class="menu-section-label">${esc(tr('palette.drafts_sessions', 'DRAFTS & SESSIONS'))}</div>
         <div id="palette-sessions">${draftsHTML}${sessHTML}</div>`;
     },
     onOpen: (box) => {
@@ -528,6 +530,13 @@
         closeModal();
         await AceLab.loadBootstrap(false);
         AceLab.loadOps().catch(() => {});
+        if (state.view === 'tasks' && typeof AceLab.loadTasks === 'function') {
+          AceLab.loadTasks().catch(() => {});
+        } else if (state.view === 'knowledge' && typeof AceLab.loadKnowledge === 'function') {
+          AceLab.loadKnowledge().catch(() => {});
+        } else if (state.view === 'profiles' && typeof AceLab.loadProfiles === 'function') {
+          AceLab.loadProfiles().catch(() => {});
+        }
         AceLab.connectWS();
       }).catch((err) => {
         if (errNode) errNode.textContent = err.message || 'Authentication failed';
@@ -836,18 +845,27 @@
       } else if (cmd === 'flow') {
         closeModal();
         AceLab.switchView('flow');
+      } else if (cmd === 'tasks') {
+        closeModal();
+        AceLab.switchView('tasks');
+      } else if (cmd === 'knowledge') {
+        closeModal();
+        AceLab.switchView('knowledge');
+      } else if (cmd === 'profiles') {
+        closeModal();
+        AceLab.switchView('profiles');
       } else if (cmd === 'ops') {
-          closeModal();
-          AceLab.switchView('ops');
-        } else if (cmd === 'settings') {
-          closeModal();
-          AceLab.switchView('settings');
-        } else if (cmd === 'settings-models' || cmd === 'settings-appearance' || cmd === 'settings-behavior' || cmd === 'settings-system') {
-          const sec = cmd.slice('settings-'.length);
-          closeModal();
-          state.settingsSection = sec;
-          AceLab.switchView('settings', { section: sec });
-        } else if (cmd === 'models') {
+        closeModal();
+        AceLab.switchView('tasks');
+      } else if (cmd === 'settings') {
+        closeModal();
+        AceLab.switchView('settings');
+      } else if (cmd === 'settings-models' || cmd === 'settings-appearance' || cmd === 'settings-behavior' || cmd === 'settings-system') {
+        const sec = cmd.slice('settings-'.length);
+        closeModal();
+        state.settingsSection = sec;
+        AceLab.switchView('settings', { section: sec });
+      } else if (cmd === 'models') {
         closeModal();
         AceLab.openModelDropdown(el('model-btn')).catch((err) => showToast(err.message, true));
       } else if (cmd === 'workers') {

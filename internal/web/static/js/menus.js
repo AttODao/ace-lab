@@ -488,6 +488,45 @@
     });
   }
 
+  function openMobileMorePopover(anchorEl) {
+    const proposals = (state.knowledgeData && Array.isArray(state.knowledgeData.proposals))
+      ? state.knowledgeData.proposals
+      : ((state.opsData && Array.isArray(state.opsData.knowledge_proposals)) ? state.opsData.knowledge_proposals : []);
+    let pendingCount = 0;
+    for (let i = 0; i < proposals.length; i++) {
+      const p = proposals[i];
+      if (p && p.status === 'pending') pendingCount++;
+    }
+
+    const isKnowledge = state.view === 'knowledge';
+    const isProfiles = state.view === 'profiles';
+    const isSettings = state.view === 'settings';
+
+    const knowledgeRight = isKnowledge
+      ? `<span class="menu-badge-ok">${ico('check', 13)}</span>`
+      : (pendingCount > 0 ? `<span class="menu-item-meta tabular">${pendingCount}</span>` : '');
+
+    const html = `
+      <div class="menu-section-label">${esc(tr('nav.more_menu', 'More navigation'))}</div>
+      <button type="button" class="menu-item" data-action="more-nav-select" data-view="knowledge"${isKnowledge ? ' aria-current="page"' : ''}>
+        <span class="menu-item-left">${ico('book', 16)}<span>${esc(tr('nav.knowledge', 'Knowledge'))}</span></span>
+        ${knowledgeRight}
+      </button>
+      <button type="button" class="menu-item" data-action="more-nav-select" data-view="profiles"${isProfiles ? ' aria-current="page"' : ''}>
+        <span class="menu-item-left">${ico('layers', 16)}<span>${esc(tr('nav.profiles', 'Profiles'))}</span></span>
+        ${isProfiles ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      </button>
+      <button type="button" class="menu-item" data-action="more-nav-select" data-view="settings"${isSettings ? ' aria-current="page"' : ''}>
+        <span class="menu-item-left">${ico('settings', 16)}<span>${esc(tr('nav.settings', 'Settings'))}</span></span>
+        ${isSettings ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+      </button>`;
+    openPopover('more-nav', html, {
+      anchorEl: anchorEl || el('bnav-more-btn'),
+      placement: 'top-end',
+      width: 228
+    });
+  }
+
   /* ===== Right-Click Context Menus (contextmenu + Shift+F10) ===== */
   function openSessionContextMenu(sid, pt) {
     const s = findSessionByID(sid);
@@ -948,6 +987,7 @@
     openFlowRunDropdown,
     openPhoneComposePopover,
     openSplitSendPopover,
+    openMobileMorePopover,
     openSessionContextMenu,
     openTurnContextMenu,
     openFlowNodeContextMenu,

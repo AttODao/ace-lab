@@ -8,6 +8,8 @@
   } = AceLab;
 
   const VALID_SETTINGS_SECTIONS = new Set(['models', 'appearance', 'behavior', 'system']);
+  const VALID_KNOWLEDGE_SUBTABS = new Set(['proposals', 'facts', 'rules']);
+  const VALID_NAV_VIEWS = new Set(['sessions', 'chat', 'flow', 'tasks', 'knowledge', 'profiles', 'settings', 'ops']);
   const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
   const SETTINGS_ENUM_FIELDS = new Set([
     'font_scale', 'ui_language', 'agent_language', 'default_mode', 'send_key', 'thinking_display'
@@ -42,26 +44,56 @@
     } catch (err) {
       rawHash = '';
     }
-    const m = /^#(sessions|chat|flow|ops|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
+    const m = /^#(sessions|chat|flow|ops|tasks|knowledge(?:\/(proposals|facts|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
     if (!m) {
-      return { view: 'chat', section: null, explicit: false };
+      return { view: 'chat', section: null, subtab: null, profileId: null, explicit: false };
     }
-    let view = m[1].startsWith('settings') ? 'settings' : m[1];
-    const section = m[2] || null;
+    const head = m[1];
+    let view = head;
+    if (head === 'ops') {
+      view = 'tasks';
+    } else if (head.startsWith('knowledge')) {
+      view = 'knowledge';
+    } else if (head.startsWith('profiles')) {
+      view = 'profiles';
+    } else if (head.startsWith('settings')) {
+      view = 'settings';
+    }
+    const subtab = m[2] || null;
+    const profileId = m[3] || null;
+    const section = m[4] || null;
     if (view === 'sessions' && !isPhoneViewport()) {
       view = 'chat';
     }
-    return { view, section, explicit: true };
+    return { view, section, subtab, profileId, explicit: true };
   }
 
-  function syncViewHash(v, section) {
+  function syncViewHash(v, optsOrSection) {
     try {
       if (typeof window === 'undefined' || !window || !window.history || typeof window.history.replaceState !== 'function') {
         return;
       }
-      let nextHash = `#${v}`;
-      if (v === 'settings' && section && VALID_SETTINGS_SECTIONS.has(section)) {
+      const view = v === 'ops' ? 'tasks' : v;
+      let section = null;
+      let subtab = null;
+      let profileId = null;
+      if (typeof optsOrSection === 'string') {
+        section = optsOrSection;
+      } else if (optsOrSection && typeof optsOrSection === 'object') {
+        section = optsOrSection.section || null;
+        subtab = optsOrSection.subtab || null;
+        profileId = optsOrSection.profileId || null;
+      }
+      let nextHash = `#${view}`;
+      if (view === 'settings' && section && VALID_SETTINGS_SECTIONS.has(section)) {
         nextHash = `#settings/${section}`;
+      } else if (view === 'knowledge' && subtab && VALID_KNOWLEDGE_SUBTABS.has(subtab)) {
+        nextHash = `#knowledge/${subtab}`;
+      } else if (view === 'profiles' && typeof profileId === 'string' && profileId.trim() !== '') {
+        const trimmedId = profileId.trim();
+        if (/^[A-Za-z0-9._-]+$/.test(trimmedId)) {
+          nextHash = `#profiles/${trimmedId}`;
+        }
       }
       window.history.replaceState(null, '', nextHash);
     } catch (err) {
@@ -91,6 +123,7 @@
   }
 
   function switchView(v, opts) {
+    if (v === 'ops') v = 'tasks';
     const options = opts && typeof opts === 'object' ? opts : {};
     if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     const prevView = state.view;
@@ -113,6 +146,14 @@
     if (v === 'settings' && options.section && VALID_SETTINGS_SECTIONS.has(options.section)) {
       state.settingsSection = options.section;
     }
+    const validSubtab = options.subtab && VALID_KNOWLEDGE_SUBTABS.has(options.subtab) ? options.subtab : null;
+    if (v === 'knowledge' && validSubtab) {
+      state.knowledgeSubtab = validSubtab;
+    }
+    const validProfileId = typeof options.profileId === 'string' && options.profileId.trim() !== '' ? options.profileId.trim() : null;
+    if (v === 'profiles' && validProfileId) {
+      state.selectedProfileId = validProfileId;
+    }
     state.view = v;
     document.querySelectorAll('.view').forEach((node) => {
       node.classList.toggle('active', node.id === `view-${v}`);
@@ -120,8 +161,16 @@
     document.querySelectorAll('.rail-btn, .bnav-btn').forEach((btn) => {
       btn.classList.toggle('active', btn.dataset.view === v);
     });
+    const moreBtn = el('bnav-more-btn');
+    if (moreBtn) {
+      moreBtn.classList.toggle('active', v === 'knowledge' || v === 'profiles' || v === 'settings');
+    }
     if (!options.skipHash) {
-      syncViewHash(v, v === 'settings' ? (options.section || null) : null);
+      syncViewHash(v, {
+        section: v === 'settings' ? (options.section || null) : null,
+        subtab: v === 'knowledge' ? (validSubtab || state.knowledgeSubtab || null) : null,
+        profileId: v === 'profiles' ? (validProfileId || state.selectedProfileId || null) : null
+      });
     }
     if (v !== 'flow' && typeof AceLab.updateNowButtonState === 'function') {
       AceLab.updateNowButtonState();
@@ -933,8 +982,26 @@
         AceLab.loadSettings().catch((err) => showToast(err.message, true));
       }
     },
+    'open-more-nav': (target) => {
+      if (typeof AceLab.openMobileMorePopover === 'function') {
+        AceLab.openMobileMorePopover(target || el('bnav-more-btn'));
+      }
+    },
+    'more-nav-select': (target) => {
+      const nextView = String((target && target.dataset && target.dataset.view) || '').trim();
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
+      if (VALID_NAV_VIEWS.has(nextView)) {
+        switchView(nextView);
+      }
+    },
+    'settings-open-profiles': () => {
+      switchView('profiles');
+    },
+    'settings-open-tasks': () => {
+      switchView('tasks');
+    },
     'settings-open-ops': () => {
-      switchView('ops');
+      switchView('tasks');
     }
   });
 
@@ -945,6 +1012,12 @@
     const bootTarget = parseBootViewFromHash();
     if (bootTarget.section) {
       state.settingsSection = bootTarget.section;
+    }
+    if (bootTarget.subtab && VALID_KNOWLEDGE_SUBTABS.has(bootTarget.subtab)) {
+      state.knowledgeSubtab = bootTarget.subtab;
+    }
+    if (bootTarget.profileId) {
+      state.selectedProfileId = bootTarget.profileId;
     }
     if (typeof AceLab.loadSessionInputsFromStorage === 'function') {
       AceLab.loadSessionInputsFromStorage();
@@ -971,7 +1044,11 @@
       showToast(`Failed to hydrate: ${err.message}`, true);
     }
     if (bootTarget.explicit) {
-      switchView(bootTarget.view, { section: bootTarget.section });
+      switchView(bootTarget.view, {
+        section: bootTarget.section,
+        subtab: bootTarget.subtab,
+        profileId: bootTarget.profileId
+      });
     }
     AceLab.loadOps().catch(() => {});
     AceLab.connectWS();
@@ -979,6 +1056,7 @@
 
   Object.assign(AceLab, {
     switchView,
+    syncViewHash,
     handleActionClick,
     wireEvents,
     init
