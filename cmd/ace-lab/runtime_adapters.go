@@ -530,12 +530,21 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 			title = "flow:" + req.RunID + ":" + req.NodeID
 		}
 		if _, ierr := d.store.Writer().ExecContext(ctx, `
-			INSERT OR IGNORE INTO sessions(
+			INSERT INTO sessions(
 				id, primary_project_id, linked_project_ids, active_flow_run_id, flow_node_id,
 				title, source, task_kind, mode, unattended_mode,
 				worktree_path, role_id, engine_id, model_id, effort, behavior_profile_id,
 				attention_state, turn_count, context_usage_pct, last_event_seq, updated_at
-			) VALUES (?, ?, '[]', ?, ?, ?, 'flow', 'general', 'act', 0, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, ?);`,
+			) VALUES (?, ?, '[]', ?, ?, ?, 'flow', 'general', 'act', 0, ?, ?, ?, ?, ?, ?, 'running', ?, 0, 0, ?)
+			ON CONFLICT(id) DO UPDATE SET
+				worktree_path = excluded.worktree_path,
+				engine_id = excluded.engine_id,
+				model_id = excluded.model_id,
+				effort = excluded.effort,
+				behavior_profile_id = excluded.behavior_profile_id,
+				attention_state = 'running',
+				turn_count = excluded.turn_count,
+				updated_at = excluded.updated_at;`,
 			req.SessionID, projPtr, runIDPtr, nodeIDPtr,
 			title, worktree, string(config.RoleImplementer), snap.binding.Engine, snap.binding.Model, snap.effort, snap.binding.BehaviorProfile,
 			turnSeq, time.Now().Unix(),
@@ -761,15 +770,35 @@ func normalizeRepoPath(p string) (string, bool) {
 	if p == "" {
 		return "", false
 	}
-	abs, err := filepath.Abs(p)
-	if err != nil {
+	clean := filepath.Clean(p)
+	if !filepath.IsAbs(clean) {
 		return "", false
 	}
-	abs = filepath.Clean(abs)
-	if resolved, rerr := filepath.EvalSymlinks(abs); rerr == nil {
-		abs = filepath.Clean(resolved)
+	for _, seg := range strings.Split(filepath.ToSlash(p), "/") {
+		if seg == ".." {
+			return "", false
+		}
 	}
-	return abs, true
+	check := clean
+	var tail []string
+	for {
+		if resolved, err := filepath.EvalSymlinks(check); err == nil {
+			base := filepath.Clean(resolved)
+			for i := len(tail) - 1; i >= 0; i-- {
+				base = filepath.Join(base, tail[i])
+			}
+			return filepath.Clean(base), true
+		}
+		if _, lerr := os.Lstat(check); lerr == nil || !errors.Is(lerr, os.ErrNotExist) {
+			return "", false
+		}
+		parent := filepath.Dir(check)
+		if parent == check {
+			return "", false
+		}
+		tail = append(tail, filepath.Base(check))
+		check = parent
+	}
 }
 
 func (c *daemonFlowController) projectByID(id string) (config.ProjectConfig, bool) {
@@ -1023,7 +1052,7 @@ func (c *daemonFlowController) CreateAndStart(ctx context.Context, req mcp.FlowC
 					c.bus.Publish(notify.Event{
 						SessionID: req.OriginSessionID,
 						Kind:      "flow_progress",
-						Summary:   fmt.Sprintf("flow %s error: %v", runID, eerr),
+						Summary:   procutil.ScrubSecrets(fmt.Sprintf("flow %s error: %v", runID, eerr)),
 						Payload:   runID,
 						CreatedAt: time.Now().Unix(),
 					})

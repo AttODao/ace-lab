@@ -18,26 +18,16 @@
   const COL_GAP_COMPACT = 14;
   const ROW_GAP_COMPACT = 34;
   const TRACK_GAP = 30;
-  const TRACK_GAP_COMPACT = 22;
+  const TRACK_GAP_COMPACT = 28;
   const NOW_CLEARANCE_DESKTOP = 46;
   const NOW_CLEARANCE_COMPACT = 32;
-  const CLUSTER_HEAD_H = 44;
-  const CLUSTER_PAD_X = 24;
-  const CLUSTER_PAD_X_COMPACT = 18;
-  const CLUSTER_PAD_TOP = 24;
-  const CLUSTER_PAD_TOP_COMPACT = 18;
-  const CLUSTER_PAD_BOTTOM = 28;
-  const CLUSTER_PAD_BOTTOM_COMPACT = 22;
-  const LINEAR_Y_WAVE = [0, 28, 52, 20];
-  const LINEAR_X_WAVE_COMPACT = [0, 36, 16, 48];
-  const SINGLETON_PARITY_Y = 12;
-  const SINGLETON_PARITY_X_COMPACT = 14;
   const BOARD_PAD_X = 28;
-  const BOARD_PAD_Y = 24;
+  const BOARD_PAD_Y = 38;
   const BOARD_PAD_X_COMPACT = 14;
   const BOARD_PAD_Y_COMPACT = 16;
 
   let expectedFlowScroll = null;
+  let activeSmoothFlowScroll = null;
   let lastBoardSize = { w: 600, h: 240 };
   let lastFlowLayout = null;
   let lastInspectedNodeKey = null;
@@ -404,279 +394,6 @@
     return d;
   }
 
-  function layoutFlowNodes2D(run, compact) {
-    const isCompact = Boolean(compact);
-    const nodeW = isCompact ? 168 : 214;
-    const nodeH = isCompact ? 84 : 86;
-    const colGap = isCompact ? 14 : 58;
-    const rowGap = isCompact ? 34 : 24;
-    const padX = isCompact ? CLUSTER_PAD_X_COMPACT : CLUSTER_PAD_X;
-    const padTop = isCompact ? CLUSTER_PAD_TOP_COMPACT : CLUSTER_PAD_TOP;
-    const padBottom = isCompact ? CLUSTER_PAD_BOTTOM_COMPACT : CLUSTER_PAD_BOTTOM;
-    const groupCap = isCompact ? MAX_NODES_PER_ROW_COMPACT : MAX_NODES_PER_COL;
-
-    const nodes = run && Array.isArray(run.nodes) ? run.nodes.filter(Boolean) : [];
-    const edges = run && Array.isArray(run.edges) ? run.edges.filter(Boolean) : [];
-
-    if (nodes.length === 0) {
-      return {
-        width: Math.max(isCompact ? 280 : 300, nodeW + padX * 2),
-        height: CLUSTER_HEAD_H + 88,
-        nodes: [],
-        colCount: 0,
-        rowCount: 0,
-        isLinear: false,
-        contentLeft: padX,
-        contentRight: padX + nodeW,
-        contentTop: CLUSTER_HEAD_H + padTop,
-        contentBottom: CLUSTER_HEAD_H + padTop + nodeH,
-        nodeW,
-        nodeH,
-        colGap,
-        rowGap,
-        padX,
-        padTop,
-        padBottom
-      };
-    }
-
-    const nodeSet = new Set(nodes.map((n) => n.id));
-    const parentsById = new Map();
-    for (const e of edges) {
-      if (!nodeSet.has(e.from) || !nodeSet.has(e.to) || e.from === e.to) continue;
-      if (!parentsById.has(e.to)) parentsById.set(e.to, []);
-      parentsById.get(e.to).push(e.from);
-    }
-
-    const byWave = new Map();
-    for (const n of nodes) {
-      const w = Number(n.wave_index || 1);
-      if (!byWave.has(w)) byWave.set(w, []);
-      byWave.get(w).push(n);
-    }
-    const waveKeys = Array.from(byWave.keys()).sort((a, b) => a - b);
-
-    const orderInPrev = new Map();
-    const logicalGroups = [];
-    for (const w of waveKeys) {
-      const waveNodes = byWave.get(w).slice();
-      const baryMap = new Map();
-      for (const n of waveNodes) {
-        const ps = parentsById.get(n.id) || [];
-        let sum = 0;
-        let cnt = 0;
-        for (const pid of ps) {
-          if (orderInPrev.has(pid)) {
-            sum += orderInPrev.get(pid);
-            cnt++;
-          }
-        }
-        baryMap.set(n.id, cnt > 0 ? sum / cnt : Number.POSITIVE_INFINITY);
-      }
-      waveNodes.sort((a, b) => {
-        const ba = baryMap.get(a.id);
-        const bb = baryMap.get(b.id);
-        if (ba !== bb) {
-          if (!Number.isFinite(ba)) return 1;
-          if (!Number.isFinite(bb)) return -1;
-          return ba - bb;
-        }
-        const ca = a.completed_order > 0 ? a.completed_order : Number.MAX_SAFE_INTEGER;
-        const cb = b.completed_order > 0 ? b.completed_order : Number.MAX_SAFE_INTEGER;
-        if (ca !== cb) return ca - cb;
-        return String(a.id).localeCompare(String(b.id));
-      });
-      waveNodes.forEach((n, idx) => {
-        orderInPrev.set(n.id, idx);
-      });
-      for (let i = 0; i < waveNodes.length; i += groupCap) {
-        logicalGroups.push({
-          wave: w,
-          subIdx: Math.floor(i / groupCap),
-          nodes: waveNodes.slice(i, i + groupCap)
-        });
-      }
-    }
-
-    const isLinear = logicalGroups.every((g) => g.nodes.length === 1);
-    const placedNodes = [];
-    const contentTop = CLUSTER_HEAD_H + padTop;
-    const contentLeft = padX;
-
-    if (!isCompact) {
-      // Desktop: strictly Left -> Right (gridCol = colIdx)
-      const colCount = logicalGroups.length;
-      let contentH = 0;
-
-      if (isLinear) {
-        logicalGroups.forEach((group, colIdx) => {
-          const node = group.nodes[0];
-          const x = contentLeft + colIdx * (nodeW + colGap);
-          const waveOff = colCount >= 2 ? LINEAR_Y_WAVE[colIdx % LINEAR_Y_WAVE.length] : 0;
-          const y = contentTop + waveOff;
-          if (waveOff + nodeH > contentH) contentH = waveOff + nodeH;
-          placedNodes.push({
-            node,
-            id: node.id,
-            x,
-            y,
-            w: nodeW,
-            h: nodeH,
-            gridCol: colIdx,
-            gridRow: 0,
-            rowIdx: 0,
-            colInRow: 0
-          });
-        });
-      } else {
-        let maxNodesInCol = 1;
-        for (const g of logicalGroups) {
-          if (g.nodes.length > maxNodesInCol) maxNodesInCol = g.nodes.length;
-        }
-        const maxColH = maxNodesInCol * nodeH + Math.max(0, maxNodesInCol - 1) * rowGap;
-        contentH = maxColH;
-
-        logicalGroups.forEach((group, colIdx) => {
-          const x = contentLeft + colIdx * (nodeW + colGap);
-          const colH = group.nodes.length * nodeH + Math.max(0, group.nodes.length - 1) * rowGap;
-          let offsetY = (maxColH - colH) / 2;
-          if (group.nodes.length === 1) {
-            const parity = (colIdx % 2 === 0) ? -SINGLETON_PARITY_Y : SINGLETON_PARITY_Y;
-            offsetY = Math.max(0, Math.min(maxColH - nodeH, offsetY + parity));
-          }
-          group.nodes.forEach((node, rIdx) => {
-            const y = roundCoord(contentTop + offsetY + rIdx * (nodeH + rowGap));
-            placedNodes.push({
-              node,
-              id: node.id,
-              x,
-              y,
-              w: nodeW,
-              h: nodeH,
-              gridCol: colIdx,
-              gridRow: rIdx,
-              rowIdx: rIdx,
-              colInRow: 0
-            });
-          });
-        });
-      }
-
-      const contentW = colCount * nodeW + Math.max(0, colCount - 1) * colGap;
-      const width = Math.max(300, padX * 2 + contentW);
-      const height = contentTop + contentH + padBottom;
-
-      return {
-        width,
-        height,
-        nodes: placedNodes,
-        colCount,
-        rowCount: isLinear ? 1 : Math.max(1, ...logicalGroups.map((g) => g.nodes.length)),
-        isLinear,
-        contentLeft,
-        contentRight: contentLeft + contentW,
-        contentTop,
-        contentBottom: contentTop + contentH,
-        nodeW,
-        nodeH,
-        colGap,
-        rowGap,
-        padX,
-        padTop,
-        padBottom
-      };
-    }
-
-    // Mobile (compact): strictly Top -> Bottom (gridRow = rowIdx)
-    const rowCount = logicalGroups.length;
-    let contentW = nodeW;
-
-    if (isLinear) {
-      let maxWaveX = 0;
-      if (rowCount >= 2) {
-        for (let r = 0; r < rowCount; r++) {
-          const wx = LINEAR_X_WAVE_COMPACT[r % LINEAR_X_WAVE_COMPACT.length];
-          if (wx > maxWaveX) maxWaveX = wx;
-        }
-      }
-      contentW = nodeW + maxWaveX;
-      logicalGroups.forEach((group, rowIdx) => {
-        const node = group.nodes[0];
-        const waveOffX = rowCount >= 2 ? LINEAR_X_WAVE_COMPACT[rowIdx % LINEAR_X_WAVE_COMPACT.length] : 0;
-        const x = contentLeft + waveOffX;
-        const y = contentTop + rowIdx * (nodeH + rowGap);
-        placedNodes.push({
-          node,
-          id: node.id,
-          x,
-          y,
-          w: nodeW,
-          h: nodeH,
-          gridCol: 0,
-          gridRow: rowIdx,
-          rowIdx,
-          colInRow: 0
-        });
-      });
-    } else {
-      let maxNodesInRow = 1;
-      for (const g of logicalGroups) {
-        if (g.nodes.length > maxNodesInRow) maxNodesInRow = g.nodes.length;
-      }
-      const maxRowW = maxNodesInRow * nodeW + Math.max(0, maxNodesInRow - 1) * colGap;
-      contentW = maxRowW;
-
-      logicalGroups.forEach((group, rowIdx) => {
-        const y = contentTop + rowIdx * (nodeH + rowGap);
-        const rowW = group.nodes.length * nodeW + Math.max(0, group.nodes.length - 1) * colGap;
-        let offsetX = (maxRowW - rowW) / 2;
-        if (group.nodes.length === 1) {
-          const parity = (rowIdx % 2 === 0) ? -SINGLETON_PARITY_X_COMPACT : SINGLETON_PARITY_X_COMPACT;
-          offsetX = Math.max(0, Math.min(maxRowW - nodeW, offsetX + parity));
-        }
-        group.nodes.forEach((node, cIdx) => {
-          const x = roundCoord(contentLeft + offsetX + cIdx * (nodeW + colGap));
-          placedNodes.push({
-            node,
-            id: node.id,
-            x,
-            y,
-            w: nodeW,
-            h: nodeH,
-            gridCol: cIdx,
-            gridRow: rowIdx,
-            rowIdx,
-            colInRow: cIdx
-          });
-        });
-      });
-    }
-
-    const contentH = rowCount * nodeH + Math.max(0, rowCount - 1) * rowGap;
-    const width = Math.max(280, padX * 2 + contentW);
-    const height = contentTop + contentH + padBottom;
-
-    return {
-      width,
-      height,
-      nodes: placedNodes,
-      colCount: isLinear ? 1 : Math.max(1, ...logicalGroups.map((g) => g.nodes.length)),
-      rowCount,
-      isLinear,
-      contentLeft,
-      contentRight: contentLeft + contentW,
-      contentTop,
-      contentBottom: contentTop + contentH,
-      nodeW,
-      nodeH,
-      colGap,
-      rowGap,
-      padX,
-      padTop,
-      padBottom
-    };
-  }
-
   function routeIntraFlowEdge(src, dst, trackBox, obstacles, edgeIdx, compact) {
     const colGap = trackBox.colGap;
     const rowGap = trackBox.rowGap;
@@ -894,6 +611,7 @@
 
   function decomposeRunTracks(run, graph) {
     if (!run || !graph || graph.nodes.length === 0) return [];
+    const anyNodeFailed = graph.nodes.some(isFlowNodeFailed);
     const sortedSeedNodes = graph.nodes.slice().sort((a, b) => String(a.id).localeCompare(String(b.id)));
     const visited = new Set();
     const tracks = [];
@@ -921,7 +639,7 @@
       const compEdges = graph.edges.filter((e) => compSet.has(e.from) && compSet.has(e.to));
       let hasZone0 = false;
       let hasZone1 = false;
-      let hasFailed = run.status === 'failed';
+      let hasFailed = !anyNodeFailed && run.status === 'failed';
       let maxNodeUpd = 0;
       for (const n of compNodes) {
         if (graph.zoneById.get(n.id) === 0) hasZone0 = true;
@@ -950,15 +668,16 @@
     return tracks;
   }
 
-  function assignTrackColumnsAndRows(track) {
+  function assignTrackColumnsAndRows(track, compact) {
     const { nodes, graph } = track;
     const { parentsById, childrenById, zoneById } = graph;
     const trackNodeSet = new Set(nodes.map((n) => n.id));
-    const colById = new Map();
+    const groupCap = compact ? MAX_NODES_PER_ROW_COMPACT : MAX_NODES_PER_COL;
+    const rawColById = new Map();
 
     const z0Visit = new Map();
     const computeZ0Col = (id) => {
-      if (colById.has(id)) return colById.get(id);
+      if (rawColById.has(id)) return rawColById.get(id);
       if (z0Visit.get(id) === 1) return -1;
       z0Visit.set(id, 1);
       const kids = (childrenById.get(id) || []).filter((v) => trackNodeSet.has(v) && zoneById.get(v) === 0);
@@ -968,13 +687,13 @@
         if (cand < c) c = cand;
       }
       z0Visit.set(id, 2);
-      colById.set(id, c);
+      rawColById.set(id, c);
       return c;
     };
 
     const z1Visit = new Map();
     const computeZ1Col = (id) => {
-      if (colById.has(id)) return colById.get(id);
+      if (rawColById.has(id)) return rawColById.get(id);
       if (z1Visit.get(id) === 1) return 0;
       z1Visit.set(id, 1);
       const parents = (parentsById.get(id) || []).filter((u) => trackNodeSet.has(u) && zoneById.get(u) === 1);
@@ -984,7 +703,7 @@
         if (cand > c) c = cand;
       }
       z1Visit.set(id, 2);
-      colById.set(id, c);
+      rawColById.set(id, c);
       return c;
     };
 
@@ -993,19 +712,18 @@
       else computeZ1Col(n.id);
     }
 
-    const byCol = new Map();
+    const rawByCol = new Map();
     for (const n of nodes) {
-      const c = colById.get(n.id);
-      if (!byCol.has(c)) byCol.set(c, []);
-      byCol.get(c).push(n);
+      const c = rawColById.get(n.id);
+      if (!rawByCol.has(c)) rawByCol.set(c, []);
+      rawByCol.get(c).push(n);
     }
-    const sortedCols = Array.from(byCol.keys()).sort((a, b) => a - b);
+    const rawSortedCols = Array.from(rawByCol.keys()).sort((a, b) => a - b);
 
     const rowOrderById = new Map();
-    const colsOrdered = new Map();
-    let maxRows = 1;
-    for (const c of sortedCols) {
-      const colNodes = byCol.get(c).slice();
+    const chunksByRawCol = new Map();
+    for (const c of rawSortedCols) {
+      const colNodes = rawByCol.get(c).slice();
       const baryMap = new Map();
       for (const n of colNodes) {
         const parents = (parentsById.get(n.id) || []).filter((pid) => trackNodeSet.has(pid));
@@ -1032,13 +750,52 @@
         if (ca !== cb) return ca - cb;
         return String(a.id).localeCompare(String(b.id));
       });
-      colNodes.forEach((n, rIdx) => {
-        rowOrderById.set(n.id, rIdx);
-      });
-      colsOrdered.set(c, colNodes);
-      if (colNodes.length > maxRows) maxRows = colNodes.length;
+      const chunks = [];
+      for (let i = 0; i < colNodes.length; i += groupCap) {
+        const chunk = colNodes.slice(i, i + groupCap);
+        chunk.forEach((n, rIdx) => {
+          rowOrderById.set(n.id, rIdx);
+        });
+        chunks.push(chunk);
+      }
+      chunksByRawCol.set(c, chunks);
     }
 
+    // Split oversized depth buckets into consecutive sub-columns/sub-rows strictly within the same zone
+    // (Zone 0 < 0 shifted leftward/upward; Zone 1 >= 0 shifted rightward/downward).
+    const colById = new Map();
+    const colsOrdered = new Map();
+    let maxRows = 1;
+
+    const assignChunk = (finalCol, chunk) => {
+      colsOrdered.set(finalCol, chunk);
+      if (chunk.length > maxRows) maxRows = chunk.length;
+      for (const n of chunk) {
+        colById.set(n.id, finalCol);
+      }
+    };
+
+    const z0RawColsDesc = rawSortedCols.filter((c) => c < 0).sort((a, b) => b - a);
+    let nextZ0Col = -1;
+    for (const rawC of z0RawColsDesc) {
+      const chunks = chunksByRawCol.get(rawC) || [];
+      for (let k = chunks.length - 1; k >= 0; k--) {
+        assignChunk(nextZ0Col, chunks[k]);
+        nextZ0Col--;
+      }
+    }
+
+    const z1RawColsAsc = rawSortedCols.filter((c) => c >= 0);
+    let nextZ1Col = 0;
+    for (const rawC of z1RawColsAsc) {
+      const chunks = chunksByRawCol.get(rawC) || [];
+      for (let k = 0; k < chunks.length; k++) {
+        assignChunk(nextZ1Col, chunks[k]);
+        nextZ1Col++;
+      }
+    }
+
+    const sortedCols = Array.from(colsOrdered.keys()).sort((a, b) => a - b);
     return { colById, sortedCols, colsOrdered, maxRows };
   }
 
@@ -1134,7 +891,7 @@
 
     const trackLayouts = visibleRawTracks.map((trk) => ({
       track: trk,
-      grid: assignTrackColumnsAndRows(trk)
+      grid: assignTrackColumnsAndRows(trk, compact)
     }));
 
     let hasAnyZ0 = false;
@@ -1464,6 +1221,13 @@
       }
     }
 
+    // Compute .now-tag badge obstacle box so cross-NOW skip-edge gutters never collide with it.
+    const nowTagObstacle = nowAnchor
+      ? (nowAnchor.orientation === 'horizontal'
+        ? { x: 2, y: roundCoord(nowAnchor.y - 15), right: 60, bottom: roundCoord(nowAnchor.y + 15) }
+        : { x: roundCoord(nowAnchor.x - 28), y: 2, right: roundCoord(nowAnchor.x + 28), bottom: 34 })
+      : null;
+
     // Per-track bounded edge routing (post-shift coordinates)
     const intraEdges = [];
     for (const tObj of tracks) {
@@ -1472,6 +1236,7 @@
         const dst = tObj.nodesById[edge.to];
         if (!src || !dst || src.id === dst.id) return;
         const obstacles = tObj.nodes.filter((other) => other.id !== src.id && other.id !== dst.id);
+        if (nowTagObstacle) obstacles.push(nowTagObstacle);
         const routed = routeIntraFlowEdge(src, dst, tObj, obstacles, edgeIdx, compact);
         let edgeChainState = '';
         if (chain) {
@@ -1603,21 +1368,17 @@
     if (Array.isArray(n.argv) && n.argv.length > 0) {
       lines.push(`argv: ${JSON.stringify(n.argv)}`);
     }
-    const rawEnv = (detailMatches && detail && detail.env_redacted && typeof detail.env_redacted === 'object')
-      ? detail.env_redacted
-      : (n.env_redacted && typeof n.env_redacted === 'object'
-        ? n.env_redacted
-        : (n.env && typeof n.env === 'object' ? n.env : null));
-    if (rawEnv && !Array.isArray(rawEnv)) {
+    const pickEnvObj = (cand) => (cand && typeof cand === 'object' && !Array.isArray(cand) && Object.keys(cand).length > 0) ? cand : null;
+    const rawEnv = pickEnvObj(n.env) ||
+      pickEnvObj(detailMatches && detail ? detail.env_redacted : null) ||
+      pickEnvObj(n.env_redacted);
+    if (rawEnv) {
       const keys = Object.keys(rawEnv).sort();
-      if (keys.length > 0) {
-        const isUnredacted = rawEnv === n.env;
-        const envLines = keys.map((k) => {
-          const val = isUnredacted && /secret|token|key|pass|auth|cred/i.test(k) ? '[REDACTED]' : String(rawEnv[k] ?? '');
-          return `${k}=${val}`;
-        });
-        lines.push(`env:\n${envLines.join('\n')}`);
-      }
+      const envLines = keys.map((k) => {
+        const val = /secret|token|key|pass|auth|cred/i.test(k) ? '[REDACTED]' : String(rawEnv[k] ?? '');
+        return `${k}=${val}`;
+      });
+      lines.push(`env:\n${envLines.join('\n')}`);
     }
     return lines.length > 0 ? lines.join('\n\n') : '(empty)';
   }
@@ -1695,16 +1456,18 @@
       bodyHTML = `<div>${esc(raw)}</div>`;
     }
     return `<div class="insp-sec">
-      <div class="insp-sec-head"><span>Select Review Verdict</span></div>
+      <div class="insp-sec-head"><span>${esc(tr('flow.review_verdict', 'Review Verdict', 'レビュー判定'))}</span></div>
       <div class="insp-verdict-box${toneCls}">${bodyHTML}</div>
     </div>`;
   }
 
   function renderInspectorFilesSection(files) {
     if (!Array.isArray(files) || files.length === 0) return '';
-    const rows = files.map((item) => {
+    const rowsArr = files.map((item) => {
       if (typeof item === 'string') {
-        return `<div class="fv-entry"><span class="fv-entry-left"><span class="fv-entry-name">${esc(item)}</span></span></div>`;
+        const pathStr = item.trim();
+        if (!pathStr) return '';
+        return `<div class="fv-entry" title="${esc(pathStr)}"><span class="fv-entry-left"><span class="fv-entry-name">${esc(pathStr)}</span></span></div>`;
       }
       if (!item || typeof item !== 'object') return '';
       const pathStr = String(item.path || item.file || item.name || '');
@@ -1714,12 +1477,12 @@
         : ((typeof item.added === 'number' || typeof item.removed === 'number')
           ? `+${item.added || 0} -${item.removed || 0}`
           : '');
-      return `<div class="fv-entry"><span class="fv-entry-left"><span class="fv-entry-name">${esc(pathStr)}</span></span>${meta ? `<span class="fv-entry-size">${esc(meta)}</span>` : ''}</div>`;
-    }).filter(Boolean).join('');
-    if (!rows) return '';
+      return `<div class="fv-entry" title="${esc(pathStr)}"><span class="fv-entry-left"><span class="fv-entry-name">${esc(pathStr)}</span></span>${meta ? `<span class="fv-entry-size">${esc(meta)}</span>` : ''}</div>`;
+    }).filter(Boolean);
+    if (rowsArr.length === 0) return '';
     return `<div class="insp-sec">
-      <div class="insp-sec-head"><span>Changed Files</span><span class="tabular">${files.length}</span></div>
-      <div class="insp-files">${rows}</div>
+      <div class="insp-sec-head"><span>${esc(tr('flow.changed_files', 'Changed Files', '変更ファイル'))}</span><span class="tabular">${rowsArr.length}</span></div>
+      <div class="insp-files">${rowsArr.join('')}</div>
     </div>`;
   }
 
@@ -1737,7 +1500,7 @@
     }).filter(Boolean).join('');
     if (!rows) return '';
     return `<div class="insp-sec">
-      <div class="insp-sec-head"><span>Recent Worker Events</span><span class="tabular">${events.length}</span></div>
+      <div class="insp-sec-head"><span>${esc(tr('flow.recent_events', 'Recent Events', '最近のイベント'))}</span><span class="tabular">${events.length}</span></div>
       <div class="insp-events">${rows}</div>
     </div>`;
   }
@@ -1804,7 +1567,7 @@
     const runCancelled = isFlowRunCancelled(run);
     const runActive = runStatus === 'queued' || runStatus === 'running';
     const originBtn = run.origin_session_id
-      ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(run.origin_session_id)}">${ico('chat', 12)}<span>Origin Chat</span></button>`
+      ? `<button type="button" class="btn ghost sm" data-action="flow-open-session" data-sid="${esc(run.origin_session_id)}">${ico('chat', 12)}<span>${esc(tr('flow.origin_chat', 'Origin Chat', '元のチャット'))}</span></button>`
       : '';
     const cancelRunBtn = runActive
       ? `<button type="button" class="btn soft-red sm" data-action="flow-inline-cancel" data-run-id="${esc(run.id)}">${ico('stop', 11)}<span>${esc(tr('flow.cancel_run', 'Cancel Run', '実行をキャンセル'))}</span></button>`
@@ -1825,67 +1588,77 @@
     const startedVal = Number(n.started_at || 0) > 0 ? formatTime(n.started_at) : '—';
     const durVal = formatNodeDuration(n) || '—';
     const kvCards = [
-      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 12)}<span>Started</span></span><span class="insp-kv-val tabular">${esc(startedVal)}</span></div>`,
-      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 12)}<span>Duration</span></span><span class="insp-kv-val tabular">${esc(durVal)}</span></div>`
+      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 12)}<span>${esc(tr('flow.started', 'Started', '開始時刻'))}</span></span><span class="insp-kv-val tabular">${esc(startedVal)}</span></div>`,
+      `<div class="insp-card"><span class="insp-kv-label">${ico('clock', 12)}<span>${esc(tr('flow.duration', 'Duration', '所要時間'))}</span></span><span class="insp-kv-val tabular">${esc(durVal)}</span></div>`
     ];
     if (n.exit_code !== undefined && n.exit_code !== null) {
-      kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>Exit Code</span></span><span class="insp-kv-val tabular">${esc(String(n.exit_code))}</span></div>`);
+      kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>${esc(tr('flow.exit_code', 'Exit', '終了コード'))}</span></span><span class="insp-kv-val tabular">${esc(String(n.exit_code))}</span></div>`);
     }
-    kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>Gate Strikes</span></span><span class="insp-kv-val tabular">${esc(String(Number(n.consecutive_gate_failures || 0)))}</span></div>`);
+    kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>${esc(tr('flow.strikes', 'Strikes', 'ストライク'))}</span></span><span class="insp-kv-val tabular">${esc(String(Number(n.consecutive_gate_failures || 0)))}</span></div>`);
     if (n.completed_order !== undefined && n.completed_order !== null && Number(n.completed_order) > 0) {
-      kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>Completed Order</span></span><span class="insp-kv-val tabular">#${esc(String(n.completed_order))}</span></div>`);
+      kvCards.push(`<div class="insp-card"><span class="insp-kv-label"><span>${esc(tr('flow.order', 'Order', '完了順'))}</span></span><span class="insp-kv-val tabular">#${esc(String(n.completed_order))}</span></div>`);
     }
 
+    const gitBranch = n.git_branch || (detailMatches && detail.git_branch) || '';
+    const worktreePath = n.worktree_path || (detailMatches && detail.worker_session && detail.worker_session.worktree_path) || '';
     const pathRows = [];
-    if (n.git_branch) {
+    if (gitBranch) {
+      const copyBranchLabel = tr('flow.copy_branch', 'Copy git branch', 'ブランチ名をコピー');
       pathRows.push(`<div class="insp-path-row">
-        <span class="insp-kv-label">${ico('git-branch', 12)}<span>Branch</span></span>
-        <span class="insp-path-text" title="${esc(n.git_branch)}">${esc(n.git_branch)}</span>
-        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.git_branch)}" aria-label="Copy git branch" title="Copy git branch">${ico('copy', 13)}</button>
+        <span class="insp-kv-label">${ico('git-branch', 12)}<span>${esc(tr('flow.branch', 'Branch', 'ブランチ'))}</span></span>
+        <span class="insp-path-text" title="${esc(gitBranch)}">${esc(gitBranch)}</span>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(gitBranch)}" aria-label="${esc(copyBranchLabel)}" title="${esc(copyBranchLabel)}">${ico('copy', 13)}</button>
       </div>`);
     }
-    if (n.worktree_path) {
+    if (worktreePath) {
+      const copyWorktreeLabel = tr('flow.copy_worktree', 'Copy worktree path', 'ワークツリーパスをコピー');
       pathRows.push(`<div class="insp-path-row">
-        <span class="insp-kv-label">${ico('folder', 12)}<span>Worktree</span></span>
-        <span class="insp-path-text" title="${esc(n.worktree_path)}">${esc(n.worktree_path)}</span>
-        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.worktree_path)}" aria-label="Copy worktree path" title="Copy worktree path">${ico('copy', 13)}</button>
+        <span class="insp-kv-label">${ico('folder', 12)}<span>${esc(tr('flow.worktree', 'Worktree', 'ワークツリー'))}</span></span>
+        <span class="insp-path-text" title="${esc(worktreePath)}">${esc(worktreePath)}</span>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(worktreePath)}" aria-label="${esc(copyWorktreeLabel)}" title="${esc(copyWorktreeLabel)}">${ico('copy', 13)}</button>
       </div>`);
     }
 
     const upstreamHTML = renderInspectorDepChipsSection(
-      'Upstream', run.id, runGraph.parentsById.get(n.id) || [],
+      tr('flow.upstream', 'Upstream', '上流ノード'), run.id, runGraph.parentsById.get(n.id) || [],
       detailMatches ? detail.upstream_nodes : null, runGraph.nodeById, runGraph.blockedById
     );
     const downstreamHTML = renderInspectorDepChipsSection(
-      'Downstream', run.id, runGraph.childrenById.get(n.id) || [],
+      tr('flow.downstream', 'Downstream', '下流ノード'), run.id, runGraph.childrenById.get(n.id) || [],
       detailMatches ? detail.downstream_nodes : null, runGraph.nodeById, runGraph.blockedById
     );
 
-    const promptHeading = kind === 'exec' ? 'Command' : (kind === 'select' ? 'Selection Rubric' : 'Prompt');
+    const promptHeading = kind === 'exec'
+      ? tr('flow.command', 'Command', 'コマンド')
+      : (kind === 'select'
+        ? tr('flow.selection_rubric', 'Selection Rubric', '選択基準')
+        : tr('flow.prompt_command', 'Prompt / Command', 'プロンプト / コマンド'));
     const promptBody = formatInspectorPromptText(n, detail, detailMatches);
+    const copyLabel = tr('flow.copy', 'Copy', 'コピー');
     const promptHTML = `<div class="insp-sec">
       <div class="insp-sec-head">
         <span>${esc(promptHeading)}</span>
-        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(promptBody)}" aria-label="Copy prompt" title="Copy">${ico('copy', 13)}</button>
+        <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(promptBody)}" aria-label="${esc(copyLabel)}" title="${esc(copyLabel)}">${ico('copy', 13)}</button>
       </div>
       <pre class="insp-code-box">${esc(promptBody)}</pre>
     </div>`;
 
     const errorHTML = n.error_summary
-      ? `<div class="insp-sec"><div class="insp-sec-head"><span>Error</span></div><div class="insp-err-box">${esc(n.error_summary)}</div></div>`
+      ? `<div class="insp-sec"><div class="insp-sec-head"><span>${esc(tr('flow.error', 'Error', 'エラー'))}</span></div><div class="insp-err-box">${esc(n.error_summary)}</div></div>`
       : '';
 
+    const outputHeading = tr('flow.output_excerpt', 'Output Excerpt', '出力抜粋');
     let outputHTML = '';
     if (n.output_excerpt) {
       outputHTML = `<div class="insp-sec">
         <div class="insp-sec-head">
-          <span>Output Excerpt</span>
-          <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.output_excerpt)}" aria-label="Copy output excerpt" title="Copy">${ico('copy', 13)}</button>
+          <span>${esc(outputHeading)}</span>
+          <button type="button" class="icon-btn sm" data-action="copy-inspector-text" data-copy="${esc(n.output_excerpt)}" aria-label="${esc(copyLabel)}" title="${esc(copyLabel)}">${ico('copy', 13)}</button>
         </div>
         <pre class="insp-code-box">${esc(n.output_excerpt)}</pre>
       </div>`;
     } else if (state.flowInspectorLoading) {
-      outputHTML = `<div class="insp-sec"><div class="insp-sec-head"><span>Output Excerpt</span></div><div class="row-sub">Loading node details…</div></div>`;
+      outputHTML = `<div class="insp-sec"><div class="insp-sec-head"><span>${esc(outputHeading)}</span></div><div class="row-sub">${esc(tr('flow.loading_details', 'Loading node details…', 'ノード詳細を読み込み中…'))}</div></div>`;
     }
 
     const verdictHTML = renderInspectorVerdictSection(
@@ -1897,53 +1670,54 @@
     let controls = '';
     const hasChat = n.kind === 'agent' && Boolean(n.worker_session_id);
     const chatBtn = hasChat
-      ? `<button type="button" class="btn primary sm" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}">${ico('chat', 13)}<span>Open Chat</span></button>`
+      ? `<button type="button" class="btn primary sm" data-action="flow-open-session" data-sid="${esc(n.worker_session_id)}">${ico('chat', 13)}<span>${esc(tr('flow.open_chat', 'Open Chat', 'チャットを開く'))}</span></button>`
       : '';
     const followupBtn = !runCancelled
-      ? `<button type="button" class="btn soft-aqua sm" data-action="open-flow-add-node" data-run-id="${esc(run.id)}" data-parent-node-id="${esc(n.id)}">${ico('plus', 13)}<span>Follow-up Node</span></button>`
+      ? `<button type="button" class="btn soft-aqua sm" data-action="open-flow-add-node" data-run-id="${esc(run.id)}" data-parent-node-id="${esc(n.id)}">${ico('plus', 13)}<span>${esc(tr('flow.follow_up_node', 'Follow-up Node', '後続ノードを追加'))}</span></button>`
       : '';
 
     if (n.status === 'done') {
       controls = (chatBtn || followupBtn) ? `<div class="btn-row">${chatBtn}${followupBtn}</div>` : '';
     } else if (n.status === 'running' && n.kind === 'exec') {
-      controls = `<div class="btn-row"><button type="button" class="btn soft-red sm" data-action="flow-node-op" data-op="cancel" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('stop', 12)}<span>Cancel</span></button>${followupBtn}</div>`;
+      controls = `<div class="btn-row"><button type="button" class="btn soft-red sm" data-action="flow-node-op" data-op="cancel" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('stop', 12)}<span>${esc(tr('flow.cancel', 'Cancel', 'キャンセル'))}</span></button>${followupBtn}</div>`;
     } else if (n.status === 'running') {
-      controls = `<input type="text" class="modal-input" id="node-steer-in" placeholder="Steer running node…" aria-label="Steer running node" />
+      const steerPlaceholder = tr('flow.steer_placeholder', 'Steer running node…', '実行中ノードへ指示…');
+      controls = `<input type="text" class="modal-input" id="node-steer-in" placeholder="${esc(steerPlaceholder)}" aria-label="${esc(steerPlaceholder)}" />
         <div class="btn-row">
-          <button type="button" class="btn soft-aqua sm" data-action="flow-node-op" data-op="steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('zap', 13)}<span>Steer</span></button>
+          <button type="button" class="btn soft-aqua sm" data-action="flow-node-op" data-op="steer" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('zap', 13)}<span>${esc(tr('flow.steer', 'Steer', '指示'))}</span></button>
           ${chatBtn}
           ${followupBtn}
         </div>`;
     } else if (isFlowNodeFailed(n)) {
       const ackBtn = n.resolution_state === 'unresolved'
-        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>Ack</span></button>`
+        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>${esc(tr('flow.ack', 'Ack', '確認済み'))}</span></button>`
         : '';
       controls = `<div class="btn-row">
-        <button type="button" class="btn soft-warn sm" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('retry', 13)}<span>Retry</span></button>
+        <button type="button" class="btn soft-warn sm" data-action="flow-node-op" data-op="retry" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('retry', 13)}<span>${esc(tr('flow.retry', 'Retry', '再試行'))}</span></button>
         ${ackBtn}
-        <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip</button>
+        <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${esc(tr('flow.skip', 'Skip', 'スキップ'))}</button>
       </div>${(chatBtn || followupBtn) ? `<div class="btn-row">${chatBtn}${followupBtn}</div>` : ''}`;
     } else if (n.status === 'skipped' || n.status === 'canceled' || n.status === 'cancelled') {
       const ackBtn = n.status === 'skipped' && n.resolution_state === 'unresolved'
-        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>Ack</span></button>`
+        ? `<button type="button" class="btn soft-ok sm" data-action="flow-node-ack" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${ico('check', 13)}<span>${esc(tr('flow.ack', 'Ack', '確認済み'))}</span></button>`
         : '';
       controls = (ackBtn || chatBtn || followupBtn) ? `<div class="btn-row">${ackBtn}${chatBtn}${followupBtn}</div>` : '';
     } else {
       controls = `<div class="btn-row">
-        <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">Skip / Cancel</button>
+        <button type="button" class="btn ghost sm" data-action="flow-node-op" data-op="skip" data-run-id="${esc(run.id)}" data-node-id="${esc(n.id)}">${esc(tr('flow.skip_cancel', 'Skip / Cancel', 'スキップ / キャンセル'))}</button>
         ${followupBtn}
       </div>`;
     }
 
     panel.innerHTML = `<div class="drawer-head">
-        <div class="drawer-head-left"><span>NODE INSPECTOR</span><span class="inspector-st">${esc(stText)}</span></div>
+        <div class="drawer-head-left"><span>${esc(tr('flow.inspector_title', 'NODE INSPECTOR', 'ノードインスペクタ'))}</span><span class="inspector-st">${esc(stText)}</span></div>
         <div class="drawer-head-actions">
           <button type="button" class="icon-btn" data-action="toggle-inspector-dock" aria-label="${esc(dockTitle)}" title="${esc(dockTitle)}">${ico(dockIconName, 16)}</button>
-          <button type="button" class="close-btn" data-action="close-inspector" aria-label="Close node inspector">${ico('close', 18)}</button>
+          <button type="button" class="close-btn" data-action="close-inspector" aria-label="${esc(tr('flow.close_inspector', 'Close node inspector', 'ノードインスペクタを閉じる'))}">${ico('close', 18)}</button>
         </div>
       </div>
       <div class="insp-run-bar">
-        <span><span class="inspector-flow-sub">${esc(runTitleText)}</span> · <span class="tabular">W${run.current_wave || 1}/${run.total_waves || 1} · ${esc(run.status || 'queued')}</span></span>
+        <span><span class="inspector-flow-sub">${esc(runTitleText)}</span> · <span class="tabular">W${esc(run.current_wave || 1)}/${esc(run.total_waves || 1)} · ${esc(run.status || 'queued')}</span></span>
         ${runBarActions}
       </div>
       <div class="inspector-title">${esc(n.title || n.id)}</div>
@@ -1993,6 +1767,31 @@
     }
   }
 
+  function startSmoothFlowScroll(startLeft, startTop, targetLeft, targetTop) {
+    const sL = Math.round(Number(startLeft) || 0);
+    const sT = Math.round(Number(startTop) || 0);
+    const tL = Math.round(Number(targetLeft) || 0);
+    const tT = Math.round(Number(targetTop) || 0);
+    activeSmoothFlowScroll = {
+      left: tL,
+      top: tT,
+      startLeft: sL,
+      startTop: sT,
+      lastLeft: sL,
+      lastTop: sT,
+      expiresAt: Date.now() + 650
+    };
+  }
+
+  function isAxisMonotonic(cur, start, last, target) {
+    const minVal = Math.min(start, target) - 2;
+    const maxVal = Math.max(start, target) + 2;
+    if (cur < minVal || cur > maxVal) return false;
+    if (target > start) return cur >= last - 2;
+    if (target < start) return cur <= last + 2;
+    return Math.abs(cur - target) <= 2;
+  }
+
   function recordExpectedFlowScroll(left, top) {
     expectedFlowScroll = {
       left: Math.round(Number(left) || 0),
@@ -2002,15 +1801,52 @@
   }
 
   function isExpectedFlowScroll() {
-    if (!expectedFlowScroll) return false;
-    if (Date.now() > expectedFlowScroll.untilMs) {
-      expectedFlowScroll = null;
-      return false;
-    }
     const canvas = el('dag-canvas');
     if (!canvas) return false;
     const curL = Math.round(Number(canvas.scrollLeft) || 0);
     const curT = Math.round(Number(canvas.scrollTop) || 0);
+    const now = Date.now();
+
+    if (activeSmoothFlowScroll) {
+      if (now > activeSmoothFlowScroll.expiresAt) {
+        activeSmoothFlowScroll = null;
+      } else {
+        const atTarget =
+          Math.abs(curL - activeSmoothFlowScroll.left) <= 2 &&
+          Math.abs(curT - activeSmoothFlowScroll.top) <= 2;
+        if (atTarget) {
+          const tL = activeSmoothFlowScroll.left;
+          const tT = activeSmoothFlowScroll.top;
+          activeSmoothFlowScroll = null;
+          recordExpectedFlowScroll(tL, tT);
+          return true;
+        }
+        const monoL = isAxisMonotonic(
+          curL,
+          activeSmoothFlowScroll.startLeft,
+          activeSmoothFlowScroll.lastLeft,
+          activeSmoothFlowScroll.left
+        );
+        const monoT = isAxisMonotonic(
+          curT,
+          activeSmoothFlowScroll.startTop,
+          activeSmoothFlowScroll.lastTop,
+          activeSmoothFlowScroll.top
+        );
+        if (monoL && monoT) {
+          activeSmoothFlowScroll.lastLeft = curL;
+          activeSmoothFlowScroll.lastTop = curT;
+          return true;
+        }
+        activeSmoothFlowScroll = null;
+      }
+    }
+
+    if (!expectedFlowScroll) return false;
+    if (now > expectedFlowScroll.untilMs) {
+      expectedFlowScroll = null;
+      return false;
+    }
     return Math.abs(curL - expectedFlowScroll.left) <= 2 && Math.abs(curT - expectedFlowScroll.top) <= 2;
   }
 
@@ -2105,16 +1941,23 @@
     const { cw, ch, sw, sh } = getFlowCanvasMetrics(canvas);
     const maxLeft = Math.max(0, sw - cw);
     const maxTop = Math.max(0, sh - ch);
+    const startLeft = Math.round(Number(canvas.scrollLeft) || 0);
+    const startTop = Math.round(Number(canvas.scrollTop) || 0);
     const targetLeft = Math.max(0, Math.min(maxLeft, Math.round(cx - cw / 2)));
     const targetTop = Math.max(0, Math.min(maxTop, Math.round(cy - ch / 2)));
 
-    const useSmooth = Boolean(smooth) && !prefersReducedMotion();
+    const useSmooth = Boolean(smooth) && !prefersReducedMotion() && typeof canvas.scrollTo === 'function';
+    if (useSmooth && (Math.abs(startLeft - targetLeft) > 2 || Math.abs(startTop - targetTop) > 2)) {
+      startSmoothFlowScroll(startLeft, startTop, targetLeft, targetTop);
+    } else {
+      activeSmoothFlowScroll = null;
+    }
     state.flowProgrammaticScroll = true;
     try {
       if (typeof canvas.scrollTo === 'function') {
         canvas.scrollTo({ left: targetLeft, top: targetTop, behavior: useSmooth ? 'smooth' : 'auto' });
       }
-      if (!useSmooth || typeof canvas.scrollTo !== 'function') {
+      if (!useSmooth) {
         canvas.scrollLeft = targetLeft;
         canvas.scrollTop = targetTop;
       }
@@ -2160,32 +2003,38 @@
     const canvas = el('dag-canvas');
     const anchor = state.flowNowAnchor;
     if (!canvas || !anchor) {
+      activeSmoothFlowScroll = null;
       updateNowButtonState();
       return;
     }
     const { cw, ch, sw, sh } = getFlowCanvasMetrics(canvas);
     const maxLeft = Math.max(0, sw - cw);
     const maxTop = Math.max(0, sh - ch);
+    const startLeft = Math.round(Number(canvas.scrollLeft) || 0);
+    const startTop = Math.round(Number(canvas.scrollTop) || 0);
     let targetLeft;
     let targetTop;
 
     if (anchor.orientation === 'horizontal') {
-      const curLeft = Math.round(Number(canvas.scrollLeft) || 0);
-      targetLeft = Math.max(0, Math.min(maxLeft, curLeft));
+      targetLeft = Math.max(0, Math.min(maxLeft, startLeft));
       targetTop = Math.max(0, Math.min(maxTop, Math.round(anchor.focusY - ch / 2)));
     } else {
-      const curTop = Math.round(Number(canvas.scrollTop) || 0);
       targetLeft = Math.max(0, Math.min(maxLeft, Math.round(anchor.focusX - cw / 2)));
-      targetTop = Math.max(0, Math.min(maxTop, curTop));
+      targetTop = Math.max(0, Math.min(maxTop, startTop));
     }
 
-    const useSmooth = Boolean(smooth) && !prefersReducedMotion();
+    const useSmooth = Boolean(smooth) && !prefersReducedMotion() && typeof canvas.scrollTo === 'function';
+    if (useSmooth && (Math.abs(startLeft - targetLeft) > 2 || Math.abs(startTop - targetTop) > 2)) {
+      startSmoothFlowScroll(startLeft, startTop, targetLeft, targetTop);
+    } else {
+      activeSmoothFlowScroll = null;
+    }
     state.flowProgrammaticScroll = true;
     try {
       if (typeof canvas.scrollTo === 'function') {
         canvas.scrollTo({ left: targetLeft, top: targetTop, behavior: useSmooth ? 'smooth' : 'auto' });
       }
-      if (!useSmooth || typeof canvas.scrollTo !== 'function') {
+      if (!useSmooth) {
         canvas.scrollLeft = targetLeft;
         canvas.scrollTop = targetTop;
       }
@@ -2366,8 +2215,9 @@
       if (flows.length === 0) {
         lastFlowLayout = null;
         state.flowNowAnchor = null;
+        activeSmoothFlowScroll = null;
         lastBoardSize = { w: compact ? 320 : 600, h: 240 };
-        canvas.innerHTML = `<div class="flow-empty-state">No flow runs yet. Click New Flow to launch a multi-wave DAG.</div><div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
+        canvas.innerHTML = `<div class="flow-empty-state">${esc(tr('flow.empty_runs', 'No flow runs yet. Click New Flow to launch a multi-wave DAG.', 'フロー実行はまだありません。「新規フロー」からマルチウェーブ DAG を開始できます。'))}</div><div class="now-divider" id="now-divider" hidden><span class="now-tag">NOW</span></div>`;
         if (meta) meta.textContent = '';
       } else {
         const vpW = (Number(canvas.clientWidth) > 0)
@@ -2393,9 +2243,10 @@
         }
 
         if (layout.nodes.length === 0) {
+          activeSmoothFlowScroll = null;
           const emptyMsg = layout.totalTrackCount > 0 && activeFilter !== 'all'
-            ? `No ${activeFilter} tracks to display.`
-            : 'Flow runs have no nodes yet.';
+            ? tr('flow.empty_filtered', 'No {filter} tracks to display.', '該当するトラック ({filter}) がありません。', { filter: activeFilter })
+            : tr('flow.empty_nodes', 'Flow runs have no nodes yet.', 'フロー実行にノードがまだありません。');
           const resetBtn = layout.totalTrackCount > 0 && activeFilter !== 'all'
             ? ` <button type="button" class="btn ghost sm" data-action="flow-set-filter" data-filter="all">${esc(tr('flow.filter_all', 'All'))}</button>`
             : '';
@@ -2442,7 +2293,45 @@
           if (shouldCenterNow && layout.nowAnchor) {
             scrollToNow(false);
             state.flowNeedsInitialNowScroll = false;
+          } else if (activeSmoothFlowScroll && Date.now() <= activeSmoothFlowScroll.expiresAt) {
+            const { cw, ch, sw, sh } = getFlowCanvasMetrics(canvas);
+            const maxLeft = Math.max(0, sw - cw);
+            const maxTop = Math.max(0, sh - ch);
+            const targetLeft = Math.max(0, Math.min(maxLeft, activeSmoothFlowScroll.left));
+            const targetTop = Math.max(0, Math.min(maxTop, activeSmoothFlowScroll.top));
+            const curSavedL = Math.max(0, Math.min(maxLeft, Math.round(savedScrollLeft)));
+            const curSavedT = Math.max(0, Math.min(maxTop, Math.round(savedScrollTop)));
+            const atTarget = Math.abs(curSavedL - targetLeft) <= 2 && Math.abs(curSavedT - targetTop) <= 2;
+            const useSmooth = !atTarget && !prefersReducedMotion() && typeof canvas.scrollTo === 'function';
+            state.flowProgrammaticScroll = true;
+            try {
+              if (useSmooth) {
+                canvas.scrollLeft = curSavedL;
+                canvas.scrollTop = curSavedT;
+                canvas.scrollTo({ left: targetLeft, top: targetTop, behavior: 'smooth' });
+              } else {
+                canvas.scrollLeft = targetLeft;
+                canvas.scrollTop = targetTop;
+              }
+            } finally {
+              state.flowProgrammaticScroll = false;
+            }
+            if (useSmooth) {
+              activeSmoothFlowScroll = {
+                left: targetLeft,
+                top: targetTop,
+                startLeft: curSavedL,
+                startTop: curSavedT,
+                lastLeft: curSavedL,
+                lastTop: curSavedT,
+                expiresAt: activeSmoothFlowScroll.expiresAt
+              };
+            } else {
+              activeSmoothFlowScroll = null;
+            }
+            recordExpectedFlowScroll(targetLeft, targetTop);
           } else {
+            activeSmoothFlowScroll = null;
             state.flowProgrammaticScroll = true;
             try {
               canvas.scrollLeft = savedScrollLeft;
@@ -3558,6 +3447,7 @@
     'flow-set-filter': (target) => {
       const next = String((target && target.dataset && target.dataset.filter) || 'all').trim().toLowerCase();
       state.flowStatusFilter = (next === 'active' || next === 'failed') ? next : 'all';
+      activeSmoothFlowScroll = null;
       renderFlowView();
     },
     'toggle-inspector-dock': () => {
@@ -3779,7 +3669,6 @@
     isFlowNodeFailed,
     flowNodeClass,
     flowNodeStatusLabel,
-    layoutFlowNodes2D,
     computeUnifiedFlowLayout,
     buildFlowNodeHTML,
     hydrateSelectedFlowNode,

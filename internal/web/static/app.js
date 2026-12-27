@@ -157,6 +157,21 @@
     return typeof anchorEl.contains === 'function' && anchorEl.contains(target);
   }
 
+  function closeFlowInspector() {
+    if (AceLab.actions && typeof AceLab.actions['close-inspector'] === 'function') {
+      AceLab.actions['close-inspector']();
+      return;
+    }
+    state.selectedNodeId = null;
+    state.selectedRunId = null;
+    state.flowInspectorDetail = null;
+    state.flowInspectorLoading = false;
+    state.flowInspectorReqSeq = (state.flowInspectorReqSeq || 0) + 1;
+    if (typeof AceLab.renderFlowView === 'function') {
+      AceLab.renderFlowView();
+    }
+  }
+
   function wireEvents() {
     document.addEventListener('contextmenu', (evt) => {
       if (!evt || !evt.target) return;
@@ -210,12 +225,7 @@
         !closest('button, a, input') &&
         !(target && (target.tagName === 'BUTTON' || target.tagName === 'A' || target.tagName === 'INPUT'))
       ) {
-        state.selectedNodeId = null;
-        state.selectedRunId = null;
-        state.flowInspectorDetail = null;
-        if (typeof AceLab.renderFlowView === 'function') {
-          AceLab.renderFlowView();
-        }
+        closeFlowInspector();
       }
     });
 
@@ -298,11 +308,8 @@
           disarmSettingsReset();
           return;
         }
-        if (state.selectedNodeId) {
-          state.selectedNodeId = null;
-          state.selectedRunId = null;
-          state.flowInspectorDetail = null;
-          AceLab.renderFlowView();
+        if (state.view === 'flow' && state.selectedNodeId) {
+          closeFlowInspector();
           return;
         }
         if (state.filePanelOpen) {
@@ -447,9 +454,6 @@
         state.projectFilter = evt.target.value || 'ALL';
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
         return;
-      }
-      if (evt.target.id === 'flow-run-select') {
-        AceLab.loadFlow(evt.target.value).catch((err) => showToast(err.message, true));
       }
     });
 

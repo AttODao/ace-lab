@@ -258,6 +258,7 @@ body.is-resizing-row {
   vertical-align: middle;
 }
 .tabular { font-variant-numeric: tabular-nums; }
+.mono { font-family: var(--font-mono); }
 
 .app-shell {
   height: 100dvh;
@@ -346,6 +347,14 @@ body.is-resizing-row {
   transition: background 0.12s, color 0.12s;
 }
 .icon-btn:hover, .icon-btn[aria-expanded="true"] { background: var(--ef-bg2); color: var(--ef-fg); }
+.icon-btn.sm {
+  border: none;
+  width: 26px;
+  height: 26px;
+  min-width: 26px;
+  min-height: 26px;
+  border-radius: 6px;
+}
 
 /* Dedicated Close / Dismiss Button (32x32 ghost w/ 18px SVG X; 24x24 circular .sm w/ 14px SVG X) */
 .close-btn {
@@ -2371,6 +2380,10 @@ ol.md-list ol.md-list ol.md-list {
   min-height: 180px;
   max-height: min(520px, 70vh);
 }
+.flow-body:not(.dock-bottom) > .drawer-panel {
+  min-width: 260px;
+  max-width: min(640px, 55%);
+}
 .dag-canvas-stage { flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; }
 .dag-canvas {
   flex: 1;
@@ -2400,70 +2413,6 @@ ol.md-list ol.md-list ol.md-list {
   color: var(--ef-fg-mute);
   max-width: 480px;
 }
-.flow-cluster {
-  position: absolute;
-  z-index: 1;
-  background: var(--ef-bg-sub);
-  border-radius: 12px;
-  box-shadow: inset 0 0 0 1px var(--hairline);
-  overflow: visible;
-}
-.flow-cluster.focused {
-  box-shadow: inset 0 0 0 1.5px var(--ef-aqua);
-}
-.flow-cluster-head {
-  position: relative;
-  z-index: 3;
-  height: 44px;
-  padding: 0 12px;
-  border-bottom: 1px solid var(--hairline);
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  min-width: 0;
-}
-.flow-cluster-head-left {
-  display: flex;
-  align-items: center;
-  gap: 7px;
-  min-width: 0;
-  flex: 1;
-}
-.flow-cluster-head-right {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  flex-shrink: 0;
-}
-.flow-seq-badge {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  padding: 2px 6px;
-  border-radius: 5px;
-  background: var(--ef-tint-aqua);
-  color: var(--ef-aqua);
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  font-weight: 700;
-  flex-shrink: 0;
-}
-.flow-cluster-title {
-  font-size: 13px;
-  font-weight: 700;
-  color: var(--ef-fg);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-}
-.flow-cluster-meta {
-  font-family: var(--font-mono);
-  font-size: 11.5px;
-  color: var(--ef-fg-mute);
-  white-space: nowrap;
-  flex-shrink: 0;
-}
 .flow-svg-layer {
   position: absolute;
   inset: 0;
@@ -2491,27 +2440,6 @@ ol.md-list ol.md-list ol.md-list {
 }
 .flow-edge-intra.chain-dim {
   opacity: 0.28;
-}
-.flow-edge-inter {
-  fill: none;
-  stroke: var(--ef-aqua);
-  stroke-width: 2.25;
-  stroke-dasharray: 6 4;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-}
-.flow-edge-pill {
-  fill: var(--ef-tint-aqua);
-  stroke: var(--ef-aqua);
-  stroke-width: 1;
-}
-.flow-edge-label {
-  font-size: 11.5px;
-  font-family: var(--font-mono);
-  font-weight: 700;
-  fill: var(--ef-aqua);
-  text-anchor: middle;
-  dominant-baseline: central;
 }
 .now-divider {
   position: absolute;
@@ -2985,6 +2913,7 @@ ol.md-list ol.md-list ol.md-list {
   padding: 5px 8px;
   font-family: var(--font-mono);
   font-size: 12px;
+  cursor: default;
 }
 .insp-files .fv-entry:hover {
   background: var(--ef-bg1);
@@ -3302,13 +3231,19 @@ ol.md-list ol.md-list ol.md-list {
 .modal-error { color: var(--ef-red); }
 
 /* Flexible Visual DAG Composer Modal */
+.flow-builder-presets-wrap {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
 .flow-builder-presets {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
 }
-.flow-builder-list {
+.flow-builder-list,
+.flow-builder-nodes {
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -3339,6 +3274,32 @@ ol.md-list ol.md-list ol.md-list {
   gap: 8px;
   flex-wrap: wrap;
 }
+.flow-builder-wave-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 3px 8px;
+  border-radius: 6px;
+  background: var(--ef-tint-aqua);
+  color: var(--ef-aqua);
+  font-family: var(--font-mono);
+  font-size: 11.5px;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.3;
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+.flow-builder-title-in {
+  flex: 1 1 180px;
+  width: auto;
+  min-width: 0;
+}
+.flow-builder-id-in {
+  flex: 0 1 140px;
+  width: auto;
+  min-width: 0;
+}
 .flow-builder-row {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
@@ -3348,11 +3309,61 @@ ol.md-list ol.md-list ol.md-list {
 .flow-builder-row > * {
   min-width: 0;
 }
+.flow-builder-picker-btn {
+  width: 100%;
+  border: none;
+  background: var(--ef-bg-dim);
+  color: var(--ef-fg);
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-family: var(--font-mono);
+  font-size: 12px;
+  cursor: pointer;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  min-height: 34px;
+  min-width: 0;
+  max-width: 100%;
+  text-align: left;
+  transition: background 0.12s, color 0.12s, box-shadow 0.12s;
+}
+.flow-builder-picker-btn:hover,
+.flow-builder-picker-btn[aria-expanded="true"] {
+  background: var(--ef-bg1);
+  color: var(--ef-fg);
+  box-shadow: inset 0 0 0 1px var(--border-ctrl);
+}
+.flow-builder-picker-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+.flow-builder-picker-btn > span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.flow-builder-add-row {
+  display: flex;
+  align-items: center;
+  justify-content: flex-start;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 .flow-builder-deps {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  min-width: 0;
+}
+.flow-builder-dep-chips {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  min-width: 0;
 }
 .flow-dep-toggle {
   border: none;
@@ -3374,12 +3385,31 @@ ol.md-list ol.md-list ol.md-list {
   background: var(--ef-bg2);
   color: var(--ef-fg);
 }
+.flow-dep-toggle.is-existing {
+  background: var(--ef-tint-blue);
+  color: var(--ef-blue);
+}
+.flow-dep-toggle.is-existing:not(.active):hover {
+  background: var(--ef-bg2);
+  color: var(--ef-fg);
+}
 .flow-dep-toggle.active,
 .flow-dep-toggle[aria-pressed="true"] {
   background: var(--ef-tint-aqua);
   color: var(--ef-aqua);
   font-weight: 700;
   box-shadow: inset 0 0 0 1.5px var(--ef-aqua);
+}
+.flow-json-override-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-bottom: 6px;
+  padding: 6px 8px;
+  border-radius: 8px;
+  background: var(--ef-bg-dim);
 }
 .flow-json-override-badge {
   display: inline-flex;
@@ -4127,7 +4157,7 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
 /* ===== Tablet Touch Rules (@media (pointer: coarse) and (min-width: 641px)) ===== */
 @media (pointer: coarse) and (min-width: 641px) {
   .app-top { min-height: 48px; height: auto; }
-  :is(.btn.primary, .proj-switch-btn, .rail-btn, .status-pill-btn, .filter-dropdown-btn, .search-field, .flow-quick-input, .handoff-free > input, .modal-box .list-row, .sess-row) {
+  :is(.btn.primary, .proj-switch-btn, .rail-btn, .status-pill-btn, .filter-dropdown-btn, .flow-builder-picker-btn, .search-field, .flow-quick-input, .handoff-free > input, .modal-box .list-row, .sess-row) {
     min-height: 42px;
     min-width: 42px;
   }
@@ -4216,12 +4246,11 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
   .flow-quick-bar { display: none; }
   .flow-body { flex-direction: column; }
   .dag-canvas { padding: 0; }
-  .flow-cluster-head { padding: 0 10px; gap: 6px; }
-  .flow-cluster-title { font-size: 12.5px; }
   .dag-node { padding: 8px 10px; }
   .now-btn { left: auto; right: 14px; bottom: 14px; min-height: 36px; font-size: 11.5px; }
   .drawer-panel,
-  .flow-body.dock-bottom > .drawer-panel {
+  .flow-body.dock-bottom > .drawer-panel,
+  .flow-body:not(.dock-bottom) > .drawer-panel {
     width: 100% !important;
     min-width: 0;
     max-width: 100%;
@@ -4251,6 +4280,7 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
   .settings-nav-btn,
   .seg-btn,
   .settings-picker-btn,
+  .flow-builder-picker-btn,
   .theme-swatch {
     min-height: 44px;
   }
