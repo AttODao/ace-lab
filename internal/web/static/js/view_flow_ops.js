@@ -1844,17 +1844,143 @@
           { fromServer: true }
         );
       }
+      if (
+        data.system_info &&
+        typeof data.system_info.effective_max_warm_workers === 'number' &&
+        data.system_info.effective_max_warm_workers > 0
+      ) {
+        const effWarm = data.system_info.effective_max_warm_workers;
+        const prevMax = state.workersSummary ? Number(state.workersSummary.max_warm || 0) : 0;
+        if (effWarm !== prevMax) {
+          state.workersSummary = Object.assign(
+            {},
+            state.workersSummary || { warm: 0, max_warm: 0, running: 0 },
+            { max_warm: effWarm }
+          );
+          if (typeof AceLab.renderTopStatus === 'function') {
+            AceLab.renderTopStatus();
+          }
+        }
+      }
     }
     renderSettingsView();
     return data;
   }
 
   function scrollToSettingsSection(sec) {
-    const target = el(`settings-sec-${sec}`);
-    if (target && typeof target.scrollIntoView === 'function') {
-      const reduceMotion = prefersReducedMotion();
-      target.scrollIntoView({ behavior: reduceMotion ? 'auto' : 'smooth', block: 'start' });
+    const host = el('settings-host');
+    const pane = host && typeof host.querySelector === 'function' ? host.querySelector('.settings-pane') : null;
+    const target = el(`settings-sec-${sec}`) ||
+      (pane && typeof pane.querySelector === 'function' ? pane.querySelector(`#settings-sec-${sec}`) : null);
+    if (!pane || !target) return;
+    const head = typeof pane.querySelector === 'function' ? pane.querySelector('.settings-head') : null;
+    const headH = head ? (head.offsetHeight || 0) : 0;
+    const paneOffset = target.offsetParent !== pane ? (pane.offsetTop || 0) : 0;
+    const nextTop = Math.max(0, (target.offsetTop || 0) - paneOffset - headH - 12);
+    const reduceMotion = prefersReducedMotion();
+    if (typeof pane.scrollTo === 'function') {
+      pane.scrollTo({ top: nextTop, behavior: reduceMotion ? 'auto' : 'smooth' });
+    } else {
+      pane.scrollTop = nextTop;
     }
+  }
+
+  function readSettingsFocusAttr(node, attr, dsKey) {
+    if (!node) return '';
+    if (typeof node.getAttribute === 'function') {
+      const val = node.getAttribute(attr);
+      if (val !== null && val !== undefined && val !== '') return String(val);
+    }
+    if (dsKey && node.dataset && node.dataset[dsKey] !== undefined && node.dataset[dsKey] !== '') {
+      return String(node.dataset[dsKey]);
+    }
+    return '';
+  }
+
+  function cssAttrEscape(val) {
+    return String(val || '').replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+  }
+
+  function captureSettingsFocus(host) {
+    if (!host || typeof document === 'undefined' || !document || !document.activeElement) return null;
+    const active = document.activeElement;
+    if (active === host) return null;
+    if (typeof host.contains !== 'function' || !host.contains(active)) return null;
+    const spec = {
+      id: active.id ? String(active.id) : '',
+      action: readSettingsFocusAttr(active, 'data-action', 'action'),
+      field: readSettingsFocusAttr(active, 'data-field', 'field'),
+      val: readSettingsFocusAttr(active, 'data-val', 'val'),
+      slot: readSettingsFocusAttr(active, 'data-slot', 'slot'),
+      theme: readSettingsFocusAttr(active, 'data-theme', 'theme'),
+      section: readSettingsFocusAttr(active, 'data-section', 'section'),
+      dir: readSettingsFocusAttr(active, 'data-dir', 'dir')
+    };
+    if (!spec.id && !spec.action) return null;
+    return spec;
+  }
+
+  function restoreSettingsFocus(host, spec) {
+    if (!host || !spec || typeof host.querySelector !== 'function') return;
+    let nextFocus = null;
+    if (spec.id) {
+      nextFocus = host.querySelector(`[id="${cssAttrEscape(spec.id)}"]`);
+      if (!nextFocus) {
+        const byId = el(spec.id);
+        if (byId && (typeof host.contains !== 'function' || host.contains(byId))) {
+          nextFocus = byId;
+        }
+      }
+    }
+    if (!nextFocus && spec.action) {
+      let sel = `[data-action="${cssAttrEscape(spec.action)}"]`;
+      for (const k of ['field', 'val', 'slot', 'theme', 'section', 'dir']) {
+        if (spec[k]) {
+          sel += `[data-${k}="${cssAttrEscape(spec[k])}"]`;
+        }
+      }
+      nextFocus = host.querySelector(sel);
+    }
+    if (nextFocus && typeof nextFocus.focus === 'function') {
+      try {
+        nextFocus.focus({ preventScroll: true });
+      } catch (_) {
+        nextFocus.focus();
+      }
+    }
+  }
+
+  function renderConcurrencyRow(field, title, desc, rawOverride, defaultVal, minVal, maxVal) {
+    const rawNum = Number(rawOverride);
+    const rawVal = Number.isFinite(rawNum) && rawNum > 0 ? Math.trunc(rawNum) : 0;
+    const defNum = Number(defaultVal);
+    const defVal = Number.isFinite(defNum) && defNum > 0 ? Math.trunc(defNum) : minVal;
+    const eff = rawVal > 0 ? rawVal : defVal;
+    const overridden = rawVal > 0;
+    const defaultHint = tr('settings.concurrency.default_hint', 'Default: {val}', '既定: {val}', { val: defVal });
+    const provenanceText = overridden
+      ? `${tr('settings.concurrency.overridden', 'Overridden', '上書き中')} · ${defaultHint}`
+      : defaultHint;
+    const decLabel = `${tr('settings.concurrency.decrease', 'Decrease', '減らす')} ${title}`;
+    const incLabel = `${tr('settings.concurrency.increase', 'Increase', '増やす')} ${title}`;
+    const resetBtnHTML = overridden
+      ? `<button type="button" class="btn ghost sm" data-action="settings-reset-concurrency" data-field="${esc(field)}" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
+      : '';
+    return `<div class="setting-row" data-concurrency-row="${esc(field)}">
+      <div class="setting-meta">
+        <div class="setting-title">${esc(title)}</div>
+        <div class="setting-desc">${esc(desc)}</div>
+        <div class="setting-provenance">${esc(provenanceText)}</div>
+      </div>
+      <div class="setting-ctrl">
+        <div class="num-stepper" role="group" aria-label="${esc(title)}">
+          <button type="button" class="num-stepper-btn" data-action="settings-step-concurrency" data-field="${esc(field)}" data-dir="-1" data-min="${minVal}" data-max="${maxVal}" data-eff="${eff}" aria-label="${esc(decLabel)}"${eff <= minVal ? ' disabled' : ''}>−</button>
+          <span class="num-stepper-val tabular">${eff}</span>
+          <button type="button" class="num-stepper-btn" data-action="settings-step-concurrency" data-field="${esc(field)}" data-dir="1" data-min="${minVal}" data-max="${maxVal}" data-eff="${eff}" aria-label="${esc(incLabel)}"${eff >= maxVal ? ' disabled' : ''}>+</button>
+        </div>
+        ${resetBtnHTML}
+      </div>
+    </div>`;
   }
 
   function renderSegmentedGroup(field, currentVal, options, ariaLabel) {
@@ -1957,7 +2083,7 @@
     ], tr('settings.send_key.label', 'Send shortcut', '送信ショートカット'));
 
     const thinkingCtrl = renderSegmentedGroup('thinking_display', s.thinking_display || 'collapse_on_reply', [
-      { value: 'collapse_on_reply', label: tr('settings.thinking_display.collapse_on_reply', 'Collapse on reply', '応答開始で折りたたむ') },
+      { value: 'collapse_on_reply', label: tr('settings.thinking_display.collapse_on_reply', 'Collapse on reply', '応答完了で折りたたむ') },
       { value: 'always_expanded', label: tr('settings.thinking_display.always_expanded', 'Always expanded', '常に展開') },
       { value: 'always_collapsed', label: tr('settings.thinking_display.always_collapsed', 'Always collapsed', '常に折りたたむ') }
     ], tr('settings.thinking_display.label', 'Reasoning trace display', '思考トレースの表示'));
@@ -2042,6 +2168,15 @@
   function renderSettingsView() {
     const host = el('settings-host');
     if (!host) return;
+    const existingShell = typeof host.querySelector === 'function' ? host.querySelector('.settings-shell') : null;
+    const existingNav = typeof host.querySelector === 'function' ? host.querySelector('.settings-nav') : null;
+    const existingPane = typeof host.querySelector === 'function' ? host.querySelector('.settings-pane') : null;
+    const existingContent = typeof host.querySelector === 'function' ? host.querySelector('.settings-content') : null;
+    const prevPaneScrollTop = existingPane ? Number(existingPane.scrollTop || 0) : 0;
+    const prevNavScrollTop = existingNav ? Number(existingNav.scrollTop || 0) : 0;
+    const prevNavScrollLeft = existingNav ? Number(existingNav.scrollLeft || 0) : 0;
+    const focusSpec = captureSettingsFocus(host);
+
     const s = state.settings || AceLab.DEFAULT_USER_SETTINGS || {};
     const activeSec = state.settingsSection || 'models';
 
@@ -2114,6 +2249,45 @@
     ], tr('settings.agent_language.label', 'Agent response language', 'エージェントの応答言語'));
 
     const sys = (state.settingsPayload && state.settingsPayload.system_info) || null;
+    const defWarm = (sys && typeof sys.default_max_warm_workers === 'number' && sys.default_max_warm_workers > 0)
+      ? sys.default_max_warm_workers
+      : 3;
+    const defLight = (sys && typeof sys.default_light_concurrency === 'number' && sys.default_light_concurrency > 0)
+      ? sys.default_light_concurrency
+      : 4;
+    const defHeavy = (sys && typeof sys.default_heavy_concurrency === 'number' && sys.default_heavy_concurrency > 0)
+      ? sys.default_heavy_concurrency
+      : 1;
+    const concurrencyRowsHTML = [
+      renderConcurrencyRow(
+        'max_warm_workers',
+        tr('settings.concurrency.max_warm.label', 'Max warm workers', '最大ウォームワーカー数'),
+        tr('settings.concurrency.max_warm.desc', 'Maximum number of ACP agent workers kept warm in parallel (1–16).', '並列に常駐させる ACP ワーカーの最大数 (1〜16)。'),
+        Number(s.max_warm_workers || 0),
+        defWarm,
+        1,
+        16
+      ),
+      renderConcurrencyRow(
+        'light_concurrency',
+        tr('settings.concurrency.light.label', 'Light exec concurrency', '軽量実行の同時実行数'),
+        tr('settings.concurrency.light.desc', 'Maximum parallel light-class verification and shell commands (1–16).', 'light クラスの検証・コマンドを同時に実行できる最大数 (1〜16)。'),
+        Number(s.light_concurrency || 0),
+        defLight,
+        1,
+        16
+      ),
+      renderConcurrencyRow(
+        'heavy_concurrency',
+        tr('settings.concurrency.heavy.label', 'Heavy exec concurrency', '重量実行の同時実行数'),
+        tr('settings.concurrency.heavy.desc', 'Maximum parallel heavy builds and test suites (1–4).', 'heavy クラスのビルド・テストを同時に実行できる最大数 (1〜4)。'),
+        Number(s.heavy_concurrency || 0),
+        defHeavy,
+        1,
+        4
+      )
+    ].join('');
+
     const yesLabel = tr('settings.system.enabled', 'Enabled', '有効');
     const noLabel = tr('settings.system.disabled', 'Disabled', '無効');
     const attachedLabel = tr('settings.system.attached', 'Attached', '接続済み');
@@ -2155,12 +2329,8 @@
       ? tr('settings.reset.armed_announce', 'Reset armed. Click Confirm reset within 3 seconds to reset all settings, or press Escape to cancel.', 'リセット確認待ちです。3秒以内に「リセットを確定」を押すと初期化されます。Escape でキャンセルできます。')
       : '';
 
-    host.innerHTML = `<div class="settings-shell">
-      <nav class="settings-nav" aria-label="${esc(tr('settings.nav_aria', 'Settings sections', '設定セクション'))}">
-        ${navHTML}
-      </nav>
-      <div class="settings-pane">
-        <div class="settings-content">
+    const navAriaLabel = tr('settings.nav_aria', 'Settings sections', '設定セクション');
+    const contentInnerHTML = `
           <div class="settings-head">
             <div class="settings-title">${esc(tr('settings.title', 'Settings', '設定'))}</div>
             <span class="settings-save-status ${saveCls}" role="status" aria-live="polite">${esc(saveText)}</span>
@@ -2226,6 +2396,8 @@
             <div class="settings-section-head">
               <span class="settings-section-head-left">${ico('settings', 14)}<span id="settings-sec-system-heading">${esc(tr('settings.section.system_title', 'System & Reset', 'システムとリセット'))}</span></span>
             </div>
+            <div class="setting-desc">${esc(tr('settings.concurrency.group_title', 'Worker & Execution Concurrency', 'ワーカーと実行の同時実行数'))}</div>
+            <div class="settings-group">${concurrencyRowsHTML}</div>
             <div class="settings-group">
               <div class="settings-sys-grid">${sysGridHTML}</div>
               <div class="setting-row">
@@ -2248,10 +2420,41 @@
                 </div>
               </div>
             </div>
-          </section>
+          </section>`;
+
+    if (existingShell && existingNav && existingPane && existingContent) {
+      if (typeof existingNav.setAttribute === 'function') {
+        existingNav.setAttribute('aria-label', navAriaLabel);
+      }
+      existingNav.innerHTML = navHTML;
+      existingContent.innerHTML = contentInnerHTML;
+    } else {
+      host.innerHTML = `<div class="settings-shell">
+      <nav class="settings-nav" aria-label="${esc(navAriaLabel)}">
+        ${navHTML}
+      </nav>
+      <div class="settings-pane">
+        <div class="settings-content">${contentInnerHTML}
         </div>
       </div>
     </div>`;
+    }
+
+    const nextPane = existingPane || (typeof host.querySelector === 'function' ? host.querySelector('.settings-pane') : null);
+    const nextNav = existingNav || (typeof host.querySelector === 'function' ? host.querySelector('.settings-nav') : null);
+    if (nextPane) nextPane.scrollTop = prevPaneScrollTop;
+    if (nextNav) {
+      nextNav.scrollTop = prevNavScrollTop;
+      nextNav.scrollLeft = prevNavScrollLeft;
+    }
+    if (focusSpec) {
+      restoreSettingsFocus(host, focusSpec);
+      if (nextPane) nextPane.scrollTop = prevPaneScrollTop;
+      if (nextNav) {
+        nextNav.scrollTop = prevNavScrollTop;
+        nextNav.scrollLeft = prevNavScrollLeft;
+      }
+    }
   }
 
   function dispatchFlowNodeOp(runID, nodeID, op) {

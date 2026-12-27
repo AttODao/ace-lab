@@ -28,6 +28,15 @@
   const VALID_THINKING_DISPLAYS = new Set(['collapse_on_reply', 'always_expanded', 'always_collapsed']);
   const VALID_FONT_SCALES = new Set(['compact', 'default', 'comfortable']);
   const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
+  const MAX_USER_WARM_WORKERS = 16;
+  const MAX_USER_LIGHT_CONCURRENCY = 16;
+  const MAX_USER_HEAVY_CONCURRENCY = 4;
+
+  function normalizeConcurrencyInt(val, maxVal) {
+    if (typeof val !== 'number' || !Number.isInteger(val)) return 0;
+    if (val < 0 || val > maxVal) return 0;
+    return val;
+  }
 
   const DEFAULT_USER_SETTINGS = {
     theme: 'everforest-dark',
@@ -42,6 +51,9 @@
     hide_flow_sessions: true,
     notify_browser: false,
     notify_sound: false,
+    max_warm_workers: 0,
+    light_concurrency: 0,
+    heavy_concurrency: 0,
     feature_models: {}
   };
 
@@ -60,6 +72,15 @@
       hide_flow_sessions: typeof src.hide_flow_sessions === 'boolean' ? src.hide_flow_sessions : DEFAULT_USER_SETTINGS.hide_flow_sessions,
       notify_browser: typeof src.notify_browser === 'boolean' ? src.notify_browser : DEFAULT_USER_SETTINGS.notify_browser,
       notify_sound: typeof src.notify_sound === 'boolean' ? src.notify_sound : DEFAULT_USER_SETTINGS.notify_sound,
+      max_warm_workers: typeof src.max_warm_workers === 'number' && Number.isInteger(src.max_warm_workers)
+        ? src.max_warm_workers
+        : DEFAULT_USER_SETTINGS.max_warm_workers,
+      light_concurrency: typeof src.light_concurrency === 'number' && Number.isInteger(src.light_concurrency)
+        ? src.light_concurrency
+        : DEFAULT_USER_SETTINGS.light_concurrency,
+      heavy_concurrency: typeof src.heavy_concurrency === 'number' && Number.isInteger(src.heavy_concurrency)
+        ? src.heavy_concurrency
+        : DEFAULT_USER_SETTINGS.heavy_concurrency,
       feature_models: {}
     };
     if (src.feature_models && typeof src.feature_models === 'object' && !Array.isArray(src.feature_models)) {
@@ -100,6 +121,9 @@
       hide_flow_sessions: typeof src.hide_flow_sessions === 'boolean' ? src.hide_flow_sessions : DEFAULT_USER_SETTINGS.hide_flow_sessions,
       notify_browser: typeof src.notify_browser === 'boolean' ? src.notify_browser : DEFAULT_USER_SETTINGS.notify_browser,
       notify_sound: typeof src.notify_sound === 'boolean' ? src.notify_sound : DEFAULT_USER_SETTINGS.notify_sound,
+      max_warm_workers: normalizeConcurrencyInt(src.max_warm_workers, MAX_USER_WARM_WORKERS),
+      light_concurrency: normalizeConcurrencyInt(src.light_concurrency, MAX_USER_LIGHT_CONCURRENCY),
+      heavy_concurrency: normalizeConcurrencyInt(src.heavy_concurrency, MAX_USER_HEAVY_CONCURRENCY),
       feature_models: {}
     };
 
@@ -181,6 +205,7 @@
       'palette.settings_models': 'Settings: Models & Features',
       'palette.settings_appearance': 'Settings: Appearance',
       'palette.settings_behavior': 'Settings: Chat & Behavior',
+      'palette.manage_projects': 'Manage Projects',
       'settings.title': 'Settings',
       'settings.subtitle': 'Customize models, appearance, chat behavior, and notifications.',
       'settings.section.models': 'Models',
@@ -295,7 +320,36 @@
       'settings.toast.notify_test_sent': 'Test notification sent.',
       'settings.toast.notify_need_permission': 'Grant browser notification permission first.',
       'settings.toast.sound_played': 'Played notification chime.',
-      'settings.toast.sound_unavailable': 'Audio playback is unavailable in this browser.'
+      'settings.toast.sound_unavailable': 'Audio playback is unavailable in this browser.',
+      'settings.concurrency.group_title': 'Worker & Execution Concurrency',
+      'settings.concurrency.max_warm.label': 'Max warm workers',
+      'settings.concurrency.max_warm.desc': 'Maximum number of ACP agent workers kept warm in parallel (1–16).',
+      'settings.concurrency.light.label': 'Light exec concurrency',
+      'settings.concurrency.light.desc': 'Maximum parallel light-class verification and shell commands (1–16).',
+      'settings.concurrency.heavy.label': 'Heavy exec concurrency',
+      'settings.concurrency.heavy.desc': 'Maximum parallel heavy builds and test suites (1–4).',
+      'settings.concurrency.default_hint': 'Default: {val}',
+      'settings.concurrency.decrease': 'Decrease',
+      'settings.concurrency.increase': 'Increase',
+      'projects.manage': 'Manage projects',
+      'projects.manage_title': 'Manage Projects',
+      'projects.add_title': 'Add Project',
+      'projects.empty': 'No projects registered yet.',
+      'projects.name_label': 'Display name',
+      'projects.path_label': 'Root directory path',
+      'projects.id_label': 'Project ID',
+      'projects.monogram_label': 'Monogram',
+      'projects.accent_label': 'Accent color',
+      'projects.category_label': 'Category glyph',
+      'projects.default_links_label': 'Default linked projects',
+      'projects.add_btn': 'Add project',
+      'projects.delete_btn': 'Delete',
+      'projects.delete_confirm': 'Confirm delete',
+      'projects.links_btn': 'Links',
+      'projects.save_links_btn': 'Save links',
+      'projects.added_toast': 'Project added',
+      'projects.deleted_toast': 'Project deleted',
+      'projects.updated_toast': 'Project links updated'
     },
     ja: {
       'nav.chat': 'チャット',
@@ -356,6 +410,7 @@
       'palette.settings_models': '設定: モデルと機能',
       'palette.settings_appearance': '設定: 外観',
       'palette.settings_behavior': '設定: チャットと動作',
+      'palette.manage_projects': 'プロジェクトを管理',
       'settings.title': '設定',
       'settings.subtitle': 'モデル、外観、チャット動作、通知を設定します。',
       'settings.section.models': 'モデル',
@@ -425,7 +480,7 @@
       'settings.send_key.ctrl_enter': 'Ctrl+Enter で送信',
       'settings.thinking_display.label': '思考トレースの表示',
       'settings.thinking_display.desc': 'モデルの思考ブロックの開閉動作を設定します。',
-      'settings.thinking_display.collapse_on_reply': '応答開始で折りたたむ',
+      'settings.thinking_display.collapse_on_reply': '応答完了で折りたたむ',
       'settings.thinking_display.always_expanded': '常に展開',
       'settings.thinking_display.always_collapsed': '常に折りたたむ',
       'settings.hide_flow_sessions.label': 'フローワーカーセッションを非表示',
@@ -470,7 +525,36 @@
       'settings.toast.notify_test_sent': 'テスト通知を送信しました。',
       'settings.toast.notify_need_permission': '先にブラウザ通知を許可してください。',
       'settings.toast.sound_played': '通知音を再生しました。',
-      'settings.toast.sound_unavailable': 'このブラウザでは音声再生を利用できません。'
+      'settings.toast.sound_unavailable': 'このブラウザでは音声再生を利用できません。',
+      'settings.concurrency.group_title': 'ワーカーと実行の同時実行数',
+      'settings.concurrency.max_warm.label': '最大ウォームワーカー数',
+      'settings.concurrency.max_warm.desc': '並列に常駐させる ACP ワーカーの最大数 (1〜16)。',
+      'settings.concurrency.light.label': '軽量実行の同時実行数',
+      'settings.concurrency.light.desc': 'light クラスの検証・コマンドを同時に実行できる最大数 (1〜16)。',
+      'settings.concurrency.heavy.label': '重量実行の同時実行数',
+      'settings.concurrency.heavy.desc': 'heavy クラスのビルド・テストを同時に実行できる最大数 (1〜4)。',
+      'settings.concurrency.default_hint': '既定: {val}',
+      'settings.concurrency.decrease': '減らす',
+      'settings.concurrency.increase': '増やす',
+      'projects.manage': 'プロジェクトを管理',
+      'projects.manage_title': 'プロジェクト管理',
+      'projects.add_title': 'プロジェクトを追加',
+      'projects.empty': '登録されたプロジェクトはまだありません。',
+      'projects.name_label': '表示名',
+      'projects.path_label': 'ルートディレクトリパス',
+      'projects.id_label': 'プロジェクト ID',
+      'projects.monogram_label': 'モノグラム',
+      'projects.accent_label': 'アクセントカラー',
+      'projects.category_label': 'カテゴリ記号',
+      'projects.default_links_label': '既定の連携プロジェクト',
+      'projects.add_btn': 'プロジェクトを追加',
+      'projects.delete_btn': '削除',
+      'projects.delete_confirm': '削除を確定',
+      'projects.links_btn': '連携',
+      'projects.save_links_btn': '連携を保存',
+      'projects.added_toast': 'プロジェクトを追加しました',
+      'projects.deleted_toast': 'プロジェクトを削除しました',
+      'projects.updated_toast': 'プロジェクト連携を更新しました'
     }
   };
 
@@ -1932,6 +2016,27 @@
       }
     }
 
+    const sysInfo = state.settingsPayload && state.settingsPayload.system_info;
+    if (
+      !(opts && opts.preserveWorkersSummary) &&
+      sysInfo &&
+      typeof sysInfo.effective_max_warm_workers === 'number' &&
+      sysInfo.effective_max_warm_workers > 0
+    ) {
+      const nextMaxWarm = sysInfo.effective_max_warm_workers;
+      const prevMaxWarm = state.workersSummary ? Number(state.workersSummary.max_warm || 0) : 0;
+      if (nextMaxWarm !== prevMaxWarm) {
+        state.workersSummary = Object.assign(
+          {},
+          state.workersSummary || { warm: 0, max_warm: 0, running: 0 },
+          { max_warm: nextMaxWarm }
+        );
+        if (typeof AceLab.renderTopStatus === 'function') {
+          AceLab.renderTopStatus();
+        }
+      }
+    }
+
     if (state.hydrated && (prevHideFlow !== state.hideFlowSessions || prevLang !== next.ui_language)) {
       if (typeof AceLab.renderSidebar === 'function') {
         AceLab.renderSidebar();
@@ -1976,7 +2081,7 @@
           json: partialPatch
         });
         if (resp && typeof resp === 'object') {
-          if (resp.feature_slots || resp.system || resp.available_models) {
+          if (resp.feature_slots || resp.system || resp.system_info || resp.available_models) {
             state.settingsPayload = resp;
           }
           if (typeof resp.settings === 'object' && resp.settings !== null) {
@@ -2024,7 +2129,7 @@
         const resp = await apiFetch('/api/v1/settings', { method: 'DELETE' });
         removeStorageKeySafe(UI_PREFS_STORAGE_KEY);
         removeStorageKeySafe(HIDE_FLOW_SESSIONS_KEY);
-        if (resp && typeof resp === 'object' && (resp.feature_slots || resp.system || resp.available_models)) {
+        if (resp && typeof resp === 'object' && (resp.feature_slots || resp.system || resp.system_info || resp.available_models)) {
           state.settingsPayload = resp;
         }
         const nextSettings = (resp && typeof resp.settings === 'object' && resp.settings !== null)

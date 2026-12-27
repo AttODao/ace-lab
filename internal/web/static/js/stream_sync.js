@@ -836,6 +836,48 @@
     });
   }
 
+  function parseJSONPayload(rawPayload) {
+    if (!rawPayload) return null;
+    if (typeof rawPayload === 'object') return rawPayload;
+    if (typeof rawPayload === 'string') {
+      const trimmed = rawPayload.trim();
+      if (!trimmed) return null;
+      try {
+        const parsed = JSON.parse(trimmed);
+        return (parsed && typeof parsed === 'object') ? parsed : null;
+      } catch (err) {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  function handleProjectsUpdated(rawPayload) {
+    const payload = parseJSONPayload(rawPayload);
+    if (!payload || !Array.isArray(payload.projects)) return false;
+    state.projects = payload.projects;
+    if (
+      state.projectFilter &&
+      state.projectFilter !== 'ALL' &&
+      state.projectFilter !== 'GENERAL' &&
+      !state.projects.some((p) => p && p.id === state.projectFilter)
+    ) {
+      state.projectFilter = 'ALL';
+    }
+    if (state.settingsPayload && state.settingsPayload.system_info) {
+      state.settingsPayload.system_info.projects_count = payload.projects.length;
+    }
+    if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+    if (typeof AceLab.renderHeader === 'function') AceLab.renderHeader();
+    if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
+      AceLab.renderSettingsView();
+    }
+    if (state.modalKind === 'projects' && typeof AceLab.openModal === 'function') {
+      Promise.resolve(AceLab.openModal('projects')).catch(() => {});
+    }
+    return true;
+  }
+
   function handleSessionOrQueueUpdated(kind, sessionID) {
     if (kind === 'session_updated') {
       loadBootstrap(true).catch(() => {});
@@ -865,6 +907,12 @@
     if (raw.seq === 0 && (kind === 'queue_updated' || kind === 'session_updated')) {
       if (triggerSideEffects) {
         handleSessionOrQueueUpdated(kind, sessionID);
+      }
+      return false;
+    }
+    if (raw.seq === 0 && kind === 'projects_updated') {
+      if (triggerSideEffects !== false) {
+        handleProjectsUpdated(payload);
       }
       return false;
     }
@@ -1004,6 +1052,15 @@
     state.projects = Array.isArray(data.projects) ? data.projects : [];
     state.generalBucket = data.general_bucket || state.generalBucket;
     state.workersSummary = data.workers_summary || state.workersSummary;
+    if (
+      state.settingsPayload &&
+      state.settingsPayload.system_info &&
+      state.workersSummary &&
+      typeof state.workersSummary.max_warm === 'number' &&
+      state.workersSummary.max_warm > 0
+    ) {
+      state.settingsPayload.system_info.effective_max_warm_workers = state.workersSummary.max_warm;
+    }
     state.quota = Array.isArray(data.quota) ? data.quota : [];
     state.offloadLeases = Array.isArray(data.offload_leases) ? data.offload_leases : [];
     state.sessionsBuckets = data.sessions || { needs_attention: [], active_now: [], recent: [] };
@@ -1018,7 +1075,7 @@
         data.settings,
         Number(data.settings_revision || 0),
         data.default_chat_model || null,
-        { fromServer: true }
+        { fromServer: true, preserveWorkersSummary: true }
       );
     } else if (data && data.default_chat_model && data.default_chat_model.model_id) {
       state.defaultRoleModel = data.default_chat_model;
@@ -1457,28 +1514,37 @@
       }
       if (frame.type === 'event' && typeof frame.seq === 'number') {
         if (frame.seq === 0 && frame.kind === 'settings_updated') {
-          let parsed = null;
-          if (typeof frame.payload === 'string' && frame.payload.trim() !== '') {
-            try {
-              parsed = JSON.parse(frame.payload);
-            } catch (err) {
-              parsed = null;
-            }
-          } else if (frame.payload && typeof frame.payload === 'object') {
-            parsed = frame.payload;
+          const rawPayload = frame.payload !== undefined ? frame.payload : frame.payload_json;
+          const parsed = parseJSONPayload(rawPayload);
+          const revNum = parsed && typeof parsed.revision === 'number' ? parsed.revision : 0;
+          if (revNum > 0 && revNum < state.settingsRevision) {
+            return;
           }
           const prevThinking = currentThinkingDisplay();
+          const hasMaxWarm = Boolean(parsed && typeof parsed.max_warm_workers === 'number' && parsed.max_warm_workers > 0);
+          let applied = true;
           if (parsed && parsed.settings && typeof parsed.settings === 'object' && typeof AceLab.applyResolvedSettings === 'function') {
-            AceLab.applyResolvedSettings(
+            applied = AceLab.applyResolvedSettings(
               parsed.settings,
-              Number(parsed.revision || 0),
+              revNum,
               parsed.default_chat_model || null,
-              { fromServer: true }
+              { fromServer: true, preserveWorkersSummary: hasMaxWarm }
+            ) !== false;
+          }
+          if (applied && hasMaxWarm) {
+            state.workersSummary = Object.assign(
+              {},
+              state.workersSummary || { warm: 0, max_warm: 0, running: 0 },
+              { max_warm: parsed.max_warm_workers }
             );
+            if (state.settingsPayload && state.settingsPayload.system_info) {
+              state.settingsPayload.system_info.effective_max_warm_workers = parsed.max_warm_workers;
+            }
+            if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
           }
           if (state.view === 'settings') {
             if (typeof AceLab.loadSettings === 'function') {
-              AceLab.loadSettings().catch(() => {});
+              Promise.resolve(AceLab.loadSettings()).catch(() => {});
             } else if (typeof AceLab.renderSettingsView === 'function') {
               AceLab.renderSettingsView();
             }
@@ -1487,7 +1553,7 @@
           }
           return;
         }
-        if (frame.seq === 0 && (frame.kind === 'flow_progress' || frame.kind === 'flow_node_done' || frame.kind === 'queue_updated' || frame.kind === 'session_updated')) {
+        if (frame.seq === 0 && (frame.kind === 'flow_progress' || frame.kind === 'flow_node_done' || frame.kind === 'queue_updated' || frame.kind === 'session_updated' || frame.kind === 'projects_updated')) {
           ingestEvent(frame, true);
           return;
         }
