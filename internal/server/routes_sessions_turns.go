@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -22,6 +23,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
@@ -124,6 +126,90 @@ func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
 	s.clearIPCToken(sessionID)
 }
 
+var errReadOnlyActMode = errors.New("server: read_only behavior profile cannot be used in act mode")
+
+type readOnlyActModeError struct {
+	profileID string
+}
+
+func (e readOnlyActModeError) Error() string {
+	return fmt.Sprintf("behavior_profile %q is read_only and cannot be used in act mode", e.profileID)
+}
+
+func (e readOnlyActModeError) Unwrap() error {
+	return errReadOnlyActMode
+}
+
+// effectiveProfileRLocked resolves the effective ModelBehaviorProfile identically to
+// EffectiveProfile while the caller already holds s.profilesMu.RLock().
+func (s *Server) effectiveProfileRLocked(profileID, engineID, modelID string) config.ModelBehaviorProfile {
+	if profileID != "" {
+		if ov, ok := s.profileOverrides[profileID]; ok {
+			return cloneModelBehaviorProfile(ov)
+		}
+		if base, ok := s.bundle.Profiles[profileID]; ok {
+			return cloneModelBehaviorProfile(base)
+		}
+	}
+	all := make(map[string]config.ModelBehaviorProfile, len(s.bundle.Profiles))
+	for id, base := range s.bundle.Profiles {
+		if ov, ok := s.profileOverrides[id]; ok {
+			all[id] = cloneModelBehaviorProfile(ov)
+		} else {
+			all[id] = cloneModelBehaviorProfile(base)
+		}
+	}
+	effBundle := s.effectiveBundleWith(all)
+	if cat, hasCat := effBundle.FindModelCatalogEntry(engineID, modelID); hasCat {
+		if cat.BehaviorProfile != "" {
+			if prof, ok := effBundle.Profiles[cat.BehaviorProfile]; ok {
+				return prof
+			}
+		}
+	}
+	if modelID != "" {
+		keys := make([]string, 0, len(all))
+		for k := range all {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		for _, k := range keys {
+			prof := all[k]
+			for _, pat := range prof.MatchPatterns {
+				if matched, err := glob.MatchGlobstar(pat, modelID); err == nil && matched {
+					return prof
+				}
+			}
+		}
+	}
+	return config.ModelBehaviorProfile{}
+}
+
+func checkReadOnlyActModeWithProfile(mode, fallbackProfileID string, effProf config.ModelBehaviorProfile) error {
+	if mode != "act" || effProf.EditStrategy.Mode != "read_only" {
+		return nil
+	}
+	profName := effProf.ProfileID
+	if profName == "" {
+		profName = fallbackProfileID
+	}
+	return readOnlyActModeError{profileID: profName}
+}
+
+func (s *Server) checkReadOnlyActMode(mode, profileID, engineID, modelID string) error {
+	if mode != "act" {
+		return nil
+	}
+	return checkReadOnlyActModeWithProfile(mode, profileID, s.EffectiveProfile(profileID, engineID, modelID))
+}
+
+func (s *Server) checkReadOnlyActModeRLocked(mode, profileID, engineID, modelID string) error {
+	if mode != "act" {
+		return nil
+	}
+	return checkReadOnlyActModeWithProfile(mode, profileID, s.effectiveProfileRLocked(profileID, engineID, modelID))
+}
+
 func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	id := r.PathValue("id")
@@ -179,6 +265,20 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusConflict, "session_archived", "cannot send messages to an archived session")
 		return
 	}
+	targetMode := row.Mode
+	if req.Mode != nil {
+		targetMode = *req.Mode
+	}
+	if err := s.checkReadOnlyActMode(targetMode, row.BehaviorProfileID, row.EngineID, row.ModelID); err != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", err.Error())
+		return
+	}
+	if (row.AttentionState == "running" || row.AttentionState == "waiting_exec") && row.Mode == "act" {
+		if err := s.checkReadOnlyActMode(row.Mode, row.BehaviorProfileID, row.EngineID, row.ModelID); err != nil {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", err.Error())
+			return
+		}
+	}
 
 	// Enforce QuotaGuard before accepting any turn/steer/send.
 	if delivery == "send" && s.IsDraining() {
@@ -194,63 +294,149 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 
 	nowUnix := s.clock.Now().Unix()
 	applyModesIfNonRunning := func() bool {
-		if row.AttentionState == "running" || row.AttentionState == "waiting_exec" {
-			return true
-		}
-		if req.Mode != nil && *req.Mode != row.Mode {
-			res, uerr := s.store.Writer().ExecContext(ctx,
-				`UPDATE sessions SET mode = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
-				*req.Mode, nowUnix, id,
-			)
-			if uerr != nil {
-				writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
-				return false
+		var (
+			curState          string
+			curMode           string
+			curUnattendedInt  int
+			curProfileID      string
+			curEngineID       string
+			curModelID        string
+			modeUpdated       bool
+			unattendedUpdated bool
+		)
+		txErr := func() (retErr error) {
+			s.profilesMu.RLock()
+			defer s.profilesMu.RUnlock()
+
+			tx, err := s.store.Writer().BeginTx(ctx, nil)
+			if err != nil {
+				return err
 			}
-			n, aerr := res.RowsAffected()
-			if aerr != nil {
-				writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
-				return false
-			}
-			if n > 0 {
-				if s.acp != nil {
-					if err := s.acp.SetSessionMode(id, *req.Mode); err != nil && !errors.Is(err, acp.ErrSessionNotFound) {
-						s.reportErr(err)
+			committed := false
+			defer func() {
+				if !committed {
+					if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+						retErr = errors.Join(retErr, rerr)
 					}
 				}
-				if s.mcp != nil {
-					s.mcp.UpdateSessionPolicy(id, func(pc *policy.SessionContext) {
-						pc.Mode = *req.Mode
-					})
-				}
-				row.Mode = *req.Mode
+			}()
+
+			if qerr := tx.QueryRowContext(ctx,
+				`SELECT attention_state, mode, unattended_mode, behavior_profile_id, engine_id, model_id FROM sessions WHERE id = ?;`,
+				id,
+			).Scan(&curState, &curMode, &curUnattendedInt, &curProfileID, &curEngineID, &curModelID); qerr != nil {
+				return qerr
 			}
+			if curState == "blocked" || curState == "archived" {
+				return nil
+			}
+			effMode := curMode
+			if req.Mode != nil {
+				effMode = *req.Mode
+			}
+			if rerr := s.checkReadOnlyActModeRLocked(effMode, curProfileID, curEngineID, curModelID); rerr != nil {
+				return rerr
+			}
+			if (curState == "running" || curState == "waiting_exec") && curMode == "act" {
+				if rerr := s.checkReadOnlyActModeRLocked(curMode, curProfileID, curEngineID, curModelID); rerr != nil {
+					return rerr
+				}
+			}
+			if curState == "running" || curState == "waiting_exec" {
+				return nil
+			}
+			curUnattended := curUnattendedInt != 0
+			wrote := false
+			if req.Mode != nil && *req.Mode != curMode {
+				res, uerr := tx.ExecContext(ctx,
+					`UPDATE sessions SET mode = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
+					*req.Mode, nowUnix, id,
+				)
+				if uerr != nil {
+					return uerr
+				}
+				n, aerr := res.RowsAffected()
+				if aerr != nil {
+					return aerr
+				}
+				if n > 0 {
+					modeUpdated = true
+					wrote = true
+				}
+			}
+			if req.UnattendedMode != nil && *req.UnattendedMode != curUnattended {
+				val := 0
+				if *req.UnattendedMode {
+					val = 1
+				}
+				res, uerr := tx.ExecContext(ctx,
+					`UPDATE sessions SET unattended_mode = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
+					val, nowUnix, id,
+				)
+				if uerr != nil {
+					return uerr
+				}
+				n, aerr := res.RowsAffected()
+				if aerr != nil {
+					return aerr
+				}
+				if n > 0 {
+					unattendedUpdated = true
+					wrote = true
+				}
+			}
+			if wrote {
+				if cerr := tx.Commit(); cerr != nil {
+					return cerr
+				}
+				committed = true
+			}
+			return nil
+		}()
+		if txErr != nil {
+			switch {
+			case errors.Is(txErr, sql.ErrNoRows):
+				writeJSONError(w, http.StatusNotFound, "not_found", "session not found")
+			case errors.Is(txErr, errReadOnlyActMode):
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", txErr.Error())
+			default:
+				writeJSONError(w, http.StatusInternalServerError, "db_error", txErr.Error())
+			}
+			return false
 		}
-		if req.UnattendedMode != nil && *req.UnattendedMode != row.UnattendedMode {
-			val := 0
-			if *req.UnattendedMode {
-				val = 1
-			}
-			res, uerr := s.store.Writer().ExecContext(ctx,
-				`UPDATE sessions SET unattended_mode = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec');`,
-				val, nowUnix, id,
-			)
-			if uerr != nil {
-				writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
-				return false
-			}
-			n, aerr := res.RowsAffected()
-			if aerr != nil {
-				writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
-				return false
-			}
-			if n > 0 {
-				if s.acp != nil {
-					if err := s.acp.SetUnattendedMode(id, *req.UnattendedMode); err != nil && !errors.Is(err, acp.ErrSessionNotFound) {
-						s.reportErr(err)
-					}
+		if curState == "blocked" {
+			writeJSONError(w, http.StatusConflict, "session_locked", "session is blocked; unlock via POST /api/v1/sessions/{id}/unlock")
+			return false
+		}
+		if curState == "archived" {
+			writeJSONError(w, http.StatusConflict, "session_archived", "cannot send messages to an archived session")
+			return false
+		}
+		row.Mode = curMode
+		row.UnattendedMode = curUnattendedInt != 0
+		row.BehaviorProfileID = curProfileID
+		row.EngineID = curEngineID
+		row.ModelID = curModelID
+		if modeUpdated {
+			if s.acp != nil {
+				if err := s.acp.SetSessionMode(id, *req.Mode); err != nil && !errors.Is(err, acp.ErrSessionNotFound) {
+					s.reportErr(err)
 				}
-				row.UnattendedMode = *req.UnattendedMode
 			}
+			if s.mcp != nil {
+				s.mcp.UpdateSessionPolicy(id, func(pc *policy.SessionContext) {
+					pc.Mode = *req.Mode
+				})
+			}
+			row.Mode = *req.Mode
+		}
+		if unattendedUpdated {
+			if s.acp != nil {
+				if err := s.acp.SetUnattendedMode(id, *req.UnattendedMode); err != nil && !errors.Is(err, acp.ErrSessionNotFound) {
+					s.reportErr(err)
+				}
+			}
+			row.UnattendedMode = *req.UnattendedMode
 		}
 		return true
 	}
@@ -361,6 +547,10 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 		if !s.fixtureMode && s.acp != nil {
 			claimRes, cerr := s.claimSendTurnTx(ctx, id, content, normHashes, clientID, req.Mode, req.UnattendedMode, nowUnix)
 			if cerr != nil {
+				if errors.Is(cerr, errReadOnlyActMode) {
+					writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", cerr.Error())
+					return
+				}
 				writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
 				return
 			}
@@ -416,6 +606,9 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 				row.AttentionSummary = nil
 				row.Mode = claimRes.nextMode
 				row.UnattendedMode = claimRes.nextUnattended
+				row.BehaviorProfileID = claimRes.profileID
+				row.EngineID = claimRes.engineID
+				row.ModelID = claimRes.modelID
 				s.dispatchTurnAsync(row, claimRes.dispatchPrompt, claimRes.dispatchHashes)
 				if claimRes.outcome == sendClaimDispatchedFIFO {
 					resp := map[string]any{
@@ -549,6 +742,9 @@ type sendClaimResult struct {
 	nextMode          string
 	unattendedChanged bool
 	nextUnattended    bool
+	profileID         string
+	engineID          string
+	modelID           string
 }
 
 func (s *Server) claimSendTurnTx(
@@ -560,6 +756,9 @@ func (s *Server) claimSendTurnTx(
 	reqUnattended *bool,
 	nowUnix int64,
 ) (res sendClaimResult, retErr error) {
+	s.profilesMu.RLock()
+	defer s.profilesMu.RUnlock()
+
 	tx, err := s.store.Writer().BeginTx(ctx, nil)
 	if err != nil {
 		return sendClaimResult{}, err
@@ -573,12 +772,12 @@ func (s *Server) claimSendTurnTx(
 		}
 	}()
 
-	var curState, curMode string
+	var curState, curMode, curProfileID, curEngineID, curModelID string
 	var curTurn, curUnattendedInt int
 	if qerr := tx.QueryRowContext(ctx,
-		`SELECT attention_state, turn_count, mode, unattended_mode FROM sessions WHERE id = ?;`,
+		`SELECT attention_state, turn_count, mode, unattended_mode, behavior_profile_id, engine_id, model_id FROM sessions WHERE id = ?;`,
 		sessionID,
-	).Scan(&curState, &curTurn, &curMode, &curUnattendedInt); qerr != nil {
+	).Scan(&curState, &curTurn, &curMode, &curUnattendedInt, &curProfileID, &curEngineID, &curModelID); qerr != nil {
 		if errors.Is(qerr, sql.ErrNoRows) {
 			return sendClaimResult{outcome: sendClaimNotFound}, nil
 		}
@@ -589,7 +788,23 @@ func (s *Server) claimSendTurnTx(
 		return sendClaimResult{outcome: sendClaimBlocked}, nil
 	case "archived":
 		return sendClaimResult{outcome: sendClaimArchived}, nil
-	case "running", "waiting_exec":
+	}
+
+	nextMode := curMode
+	modeChanged := false
+	if reqMode != nil && *reqMode != curMode {
+		nextMode = *reqMode
+		modeChanged = true
+	}
+	if rerr := s.checkReadOnlyActModeRLocked(nextMode, curProfileID, curEngineID, curModelID); rerr != nil {
+		return sendClaimResult{}, rerr
+	}
+	if curState == "running" || curState == "waiting_exec" {
+		if curMode == "act" {
+			if rerr := s.checkReadOnlyActModeRLocked(curMode, curProfileID, curEngineID, curModelID); rerr != nil {
+				return sendClaimResult{}, rerr
+			}
+		}
 		hashesJSON, herr := db.NormalizeHashListJSON(normHashes)
 		if herr != nil {
 			return sendClaimResult{}, herr
@@ -609,12 +824,6 @@ func (s *Server) claimSendTurnTx(
 		return sendClaimResult{outcome: sendClaimEnqueued, newQueueID: newQID}, nil
 	}
 
-	nextMode := curMode
-	modeChanged := false
-	if reqMode != nil && *reqMode != curMode {
-		nextMode = *reqMode
-		modeChanged = true
-	}
 	curUnattended := curUnattendedInt != 0
 	nextUnattended := curUnattended
 	unattendedChanged := false
@@ -750,6 +959,9 @@ func (s *Server) claimSendTurnTx(
 		nextMode:          nextMode,
 		unattendedChanged: unattendedChanged,
 		nextUnattended:    nextUnattended,
+		profileID:         curProfileID,
+		engineID:          curEngineID,
+		modelID:           curModelID,
 	}, nil
 }
 
@@ -812,121 +1024,167 @@ func (s *Server) tryDrainPromptQueue(ctx context.Context, sessionID string, quot
 	}
 
 	nowUnix := s.clock.Now().Unix()
-	tx, err := s.store.Writer().BeginTx(ctx, nil)
-	if err != nil {
-		if !errors.Is(err, context.Canceled) {
-			s.reportErr(err)
-		}
-		return
-	}
-	committed := false
-	defer func() {
-		if !committed {
-			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
-				s.reportErr(rerr)
+	var (
+		prevState        string
+		dbTurn           int
+		curMode          string
+		curProfileID     string
+		curEngineID      string
+		curModelID       string
+		headID           string
+		headContent      string
+		headHashesJSON   string
+		headHashes       []string
+		evSummary        string
+		evSeq            int64
+		payloadStr       string
+		newTurn          int
+		readOnlyBlockErr error
+		dispatched       bool
+	)
+	func() {
+		s.profilesMu.RLock()
+		defer s.profilesMu.RUnlock()
+
+		tx, err := s.store.Writer().BeginTx(ctx, nil)
+		if err != nil {
+			if !errors.Is(err, context.Canceled) {
+				s.reportErr(err)
 			}
-		}
-	}()
-
-	var prevState string
-	var dbTurn int
-	if qerr := tx.QueryRowContext(ctx,
-		`SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, sessionID,
-	).Scan(&prevState, &dbTurn); qerr != nil {
-		if !errors.Is(qerr, sql.ErrNoRows) && !errors.Is(qerr, context.Canceled) {
-			s.reportErr(qerr)
-		}
-		return
-	}
-	if prevState != "idle" && prevState != "errored" && prevState != "handoff" {
-		return
-	}
-
-	var headID, headContent, headHashesJSON string
-	if qerr := tx.QueryRowContext(ctx,
-		`SELECT id, content, attachment_hashes FROM prompt_queue WHERE session_id = ? ORDER BY position ASC, created_at ASC LIMIT 1;`,
-		sessionID,
-	).Scan(&headID, &headContent, &headHashesJSON); qerr != nil {
-		if !errors.Is(qerr, sql.ErrNoRows) && !errors.Is(qerr, context.Canceled) {
-			s.reportErr(qerr)
-		}
-		return
-	}
-	delRes, derr := tx.ExecContext(ctx,
-		`DELETE FROM prompt_queue WHERE id = ? AND session_id = ?;`,
-		headID, sessionID,
-	)
-	if derr != nil {
-		s.reportErr(derr)
-		return
-	}
-	delN, aerr := delRes.RowsAffected()
-	if aerr != nil || delN == 0 {
-		if aerr != nil {
-			s.reportErr(aerr)
-		}
-		return
-	}
-
-	newTurn := dbTurn + 1
-	updRes, uerr := tx.ExecContext(ctx, `
-		UPDATE sessions
-		SET attention_state = 'running', attention_summary = NULL, turn_count = ?, updated_at = ?
-		WHERE id = ? AND attention_state = ? AND turn_count = ?;`,
-		newTurn, nowUnix, sessionID, prevState, dbTurn,
-	)
-	if uerr != nil {
-		s.reportErr(uerr)
-		return
-	}
-	updN, aerr2 := updRes.RowsAffected()
-	if aerr2 != nil || updN == 0 {
-		if aerr2 != nil {
-			s.reportErr(aerr2)
-		}
-		return
-	}
-	if prevState == "handoff" {
-		if _, herr := tx.ExecContext(ctx,
-			`UPDATE handoff_cards SET status = 'expired', resolved_at = ? WHERE session_id = ? AND status = 'pending';`,
-			nowUnix, sessionID,
-		); herr != nil {
-			s.reportErr(herr)
 			return
 		}
-	}
+		committed := false
+		defer func() {
+			if !committed {
+				if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+					s.reportErr(rerr)
+				}
+			}
+		}()
 
-	var headHashes []string
-	if headHashesJSON != "" && headHashesJSON != "[]" {
-		if jerr := json.Unmarshal([]byte(headHashesJSON), &headHashes); jerr != nil {
-			headHashes = nil
+		if qerr := tx.QueryRowContext(ctx,
+			`SELECT attention_state, turn_count, mode, behavior_profile_id, engine_id, model_id FROM sessions WHERE id = ?;`, sessionID,
+		).Scan(&prevState, &dbTurn, &curMode, &curProfileID, &curEngineID, &curModelID); qerr != nil {
+			if !errors.Is(qerr, sql.ErrNoRows) && !errors.Is(qerr, context.Canceled) {
+				s.reportErr(qerr)
+			}
+			return
 		}
-	}
-	payloadJSON, payloadBlob := s.buildDequeuedUserMessagePayload(headID, headHashes)
-	evSummary := procutil.TruncateUTF8Bytes(headContent, db.MaxEventSummaryBytes)
-	evSeq, eerr := s.store.InsertEventTx(ctx, tx, db.EventRecord{
-		SessionID:         sessionID,
-		TurnSeq:           newTurn,
-		Layer:             1,
-		Kind:              "user_message",
-		SummaryText:       evSummary,
-		PayloadJSON:       payloadJSON,
-		PayloadBlobSHA256: payloadBlob,
-		CreatedAt:         nowUnix,
-	})
-	if eerr != nil {
-		s.reportErr(eerr)
-		return
-	}
-	if cerr := tx.Commit(); cerr != nil {
-		s.reportErr(cerr)
-		return
-	}
-	committed = true
+		if prevState != "idle" && prevState != "errored" && prevState != "handoff" {
+			return
+		}
 
-	payloadStr := ""
-	if payloadJSON != nil {
-		payloadStr = *payloadJSON
+		if qerr := tx.QueryRowContext(ctx,
+			`SELECT id, content, attachment_hashes FROM prompt_queue WHERE session_id = ? ORDER BY position ASC, created_at ASC LIMIT 1;`,
+			sessionID,
+		).Scan(&headID, &headContent, &headHashesJSON); qerr != nil {
+			if !errors.Is(qerr, sql.ErrNoRows) && !errors.Is(qerr, context.Canceled) {
+				s.reportErr(qerr)
+			}
+			return
+		}
+		if rerr := s.checkReadOnlyActModeRLocked(curMode, curProfileID, curEngineID, curModelID); rerr != nil {
+			readOnlyBlockErr = rerr
+			return
+		}
+		delRes, derr := tx.ExecContext(ctx,
+			`DELETE FROM prompt_queue WHERE id = ? AND session_id = ?;`,
+			headID, sessionID,
+		)
+		if derr != nil {
+			s.reportErr(derr)
+			return
+		}
+		delN, aerr := delRes.RowsAffected()
+		if aerr != nil || delN == 0 {
+			if aerr != nil {
+				s.reportErr(aerr)
+			}
+			return
+		}
+
+		newTurn = dbTurn + 1
+		updRes, uerr := tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET attention_state = 'running', attention_summary = NULL, turn_count = ?, updated_at = ?
+			WHERE id = ? AND attention_state = ? AND turn_count = ?;`,
+			newTurn, nowUnix, sessionID, prevState, dbTurn,
+		)
+		if uerr != nil {
+			s.reportErr(uerr)
+			return
+		}
+		updN, aerr2 := updRes.RowsAffected()
+		if aerr2 != nil || updN == 0 {
+			if aerr2 != nil {
+				s.reportErr(aerr2)
+			}
+			return
+		}
+		if prevState == "handoff" {
+			if _, herr := tx.ExecContext(ctx,
+				`UPDATE handoff_cards SET status = 'expired', resolved_at = ? WHERE session_id = ? AND status = 'pending';`,
+				nowUnix, sessionID,
+			); herr != nil {
+				s.reportErr(herr)
+				return
+			}
+		}
+
+		if headHashesJSON != "" && headHashesJSON != "[]" {
+			if jerr := json.Unmarshal([]byte(headHashesJSON), &headHashes); jerr != nil {
+				headHashes = nil
+			}
+		}
+		payloadJSON, payloadBlob := s.buildDequeuedUserMessagePayload(headID, headHashes)
+		evSummary = procutil.TruncateUTF8Bytes(headContent, db.MaxEventSummaryBytes)
+		var eerr error
+		evSeq, eerr = s.store.InsertEventTx(ctx, tx, db.EventRecord{
+			SessionID:         sessionID,
+			TurnSeq:           newTurn,
+			Layer:             1,
+			Kind:              "user_message",
+			SummaryText:       evSummary,
+			PayloadJSON:       payloadJSON,
+			PayloadBlobSHA256: payloadBlob,
+			CreatedAt:         nowUnix,
+		})
+		if eerr != nil {
+			s.reportErr(eerr)
+			return
+		}
+		if cerr := tx.Commit(); cerr != nil {
+			s.reportErr(cerr)
+			return
+		}
+		committed = true
+		if payloadJSON != nil {
+			payloadStr = *payloadJSON
+		}
+		dispatched = true
+	}()
+	if readOnlyBlockErr != nil {
+		summary := procutil.TruncateUTF8Bytes(readOnlyBlockErr.Error(), 512)
+		if _, uerr := s.store.Writer().ExecContext(context.Background(),
+			`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state IN ('idle', 'errored', 'handoff');`,
+			summary, nowUnix, sessionID,
+		); uerr != nil {
+			s.reportErr(uerr)
+		}
+		if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+			SessionID:   sessionID,
+			TurnSeq:     dbTurn,
+			Layer:       1,
+			Kind:        "error",
+			SummaryText: readOnlyBlockErr.Error(),
+			CreatedAt:   nowUnix,
+		}); eerr != nil {
+			s.reportErr(eerr)
+		}
+		return
+	}
+	if !dispatched {
+		return
 	}
 	s.bus.Publish(notifyEventFromRecord(evSeq, sessionID, newTurn, 1, "user_message", evSummary, payloadStr, nowUnix))
 	if prevState == "handoff" {
@@ -937,6 +1195,10 @@ func (s *Server) tryDrainPromptQueue(ctx context.Context, sessionID string, quot
 	curRow.TurnCount = newTurn
 	curRow.AttentionState = "running"
 	curRow.AttentionSummary = nil
+	curRow.Mode = curMode
+	curRow.BehaviorProfileID = curProfileID
+	curRow.EngineID = curEngineID
+	curRow.ModelID = curModelID
 	s.dispatchTurnAsync(curRow, headContent, headHashes)
 }
 

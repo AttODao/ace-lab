@@ -8,6 +8,7 @@ import (
 	"database/sql"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"image"
 	"image/color"
@@ -10928,4 +10929,293 @@ func TestPatchProposalPreservesEvidenceTagWithoutBulletPrefix(t *testing.T) {
 	if n := drainBusEvents(busSub); n != 0 {
 		t.Fatalf("bus events on rejected proposal PATCH = %d, want 0", n)
 	}
+}
+
+func TestPostMessageReadOnlyEffectiveProfileActModeGuard(t *testing.T) {
+	ctx := context.Background()
+
+	profA := makeValidWave2aProfile("prof-a", "", []string{"model-a*"})
+	profOpt := makeValidWave2aProfile("prof-opt-only", "", []string{"model-opt*"})
+
+	makeEnv := func(withFakeACP bool) *testEnv {
+		t.Helper()
+		return newTestEnv(t, envConfig{
+			withFakeACP:     withFakeACP,
+			bindIPC:         withFakeACP,
+			replaceProfiles: true,
+			extraProfiles: map[string]config.ModelBehaviorProfile{
+				"prof-a":        profA,
+				"prof-opt-only": profOpt,
+			},
+			roles: map[config.RoleID]config.RoleBinding{
+				config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+				config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+				config.RoleReviewer:    {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a", Vision: true},
+				config.RoleFast:        {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			},
+			optionalProfiles: map[string]config.RoleBinding{
+				"opt_extra": {Engine: "eng-b", Model: "model-opt", BehaviorProfile: "prof-opt-only", DefaultEffort: "medium"},
+			},
+		})
+	}
+
+	assertSessionSnapshot := func(t *testing.T, e *testEnv, sessID, wantMode, wantState string, wantUnattended, wantTurns, wantEvents, wantQueued int) {
+		t.Helper()
+		var gotMode, gotState string
+		var gotUnattended, gotTurns, gotEvents, gotQueued int
+		if err := e.store.Reader().QueryRowContext(ctx,
+			`SELECT mode, attention_state, unattended_mode, turn_count FROM sessions WHERE id = ?;`, sessID,
+		).Scan(&gotMode, &gotState, &gotUnattended, &gotTurns); err != nil {
+			t.Fatalf("query session %s: %v", sessID, err)
+		}
+		if err := e.store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM events WHERE session_id = ?;`, sessID,
+		).Scan(&gotEvents); err != nil {
+			t.Fatalf("count events for %s: %v", sessID, err)
+		}
+		if err := e.store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sessID,
+		).Scan(&gotQueued); err != nil {
+			t.Fatalf("count prompt_queue for %s: %v", sessID, err)
+		}
+		if gotMode != wantMode || gotState != wantState || gotUnattended != wantUnattended ||
+			gotTurns != wantTurns || gotEvents != wantEvents || gotQueued != wantQueued {
+			t.Fatalf("session %s state mismatch: got (mode=%q state=%q unattended=%d turns=%d events=%d queued=%d), want (mode=%q state=%q unattended=%d turns=%d events=%d queued=%d)",
+				sessID, gotMode, gotState, gotUnattended, gotTurns, gotEvents, gotQueued,
+				wantMode, wantState, wantUnattended, wantTurns, wantEvents, wantQueued)
+		}
+	}
+
+	// (a) ask_plan session bound to a read_only effective profile rejects POST /messages with mode:"act"
+	// across send/queue/steer with 422 invalid_profile and 0 side effects, while mode:"ask_plan" succeeds.
+	t.Run("ask_plan_rejects_act_upgrade_allows_ask_plan", func(t *testing.T) {
+		env := makeEnv(false)
+		busSub := env.bus.Subscribe(64)
+		defer busSub.Close()
+
+		st, raw := env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-opt-only", map[string]any{
+			"edit_strategy": map[string]any{"mode": "read_only"},
+		})
+		if st != http.StatusOK {
+			t.Fatalf("PATCH prof-opt-only read_only status=%d want 200 body=%s", st, string(raw))
+		}
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf", "title": "Read-only ask_plan session", "mode": "ask_plan",
+			"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create askSess status=%d want 201 body=%s", st, string(raw))
+		}
+		var askSess sessionView
+		if err := json.Unmarshal(raw, &askSess); err != nil {
+			t.Fatalf("decode askSess: %v", err)
+		}
+		if n := drainBusEvents(busSub); n != 1 {
+			t.Fatalf("bus events after askSess create = %d, want 1", n)
+		}
+
+		for _, tc := range []struct {
+			name string
+			body map[string]any
+		}{
+			{name: "send_act", body: map[string]any{"content": "x", "mode": "act"}},
+			{name: "send_act_unattended", body: map[string]any{"content": "x", "mode": "act", "unattended_mode": true}},
+			{name: "queue_act", body: map[string]any{"content": "x", "delivery": "queue", "mode": "act"}},
+			{name: "steer_act", body: map[string]any{"content": "x", "delivery": "steer", "mode": "act"}},
+		} {
+			pst, pbody := env.doJSON(http.MethodPost, "/api/v1/sessions/"+askSess.ID+"/messages", tc.body)
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("POST messages (%s) status=%d want 422 body=%s", tc.name, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_profile")
+			if !strings.Contains(string(pbody), "read_only") || !strings.Contains(string(pbody), "prof-opt-only") {
+				t.Fatalf("POST messages (%s) body=%s, want read_only and prof-opt-only", tc.name, string(pbody))
+			}
+			// Only the initial session_created event exists (0 message/turn events appended).
+			assertSessionSnapshot(t, env, askSess.ID, "ask_plan", "idle", 0, 0, 1, 0)
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected POST messages (%s) = %d, want 0", tc.name, n)
+			}
+		}
+
+		// Positive contrast: mode:"ask_plan" succeeds cleanly.
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+askSess.ID+"/messages", map[string]any{
+			"content": "x",
+			"mode":    "ask_plan",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST messages mode=ask_plan status=%d want 202 body=%s", st, string(raw))
+		}
+		assertSessionSnapshot(t, env, askSess.ID, "ask_plan", "idle", 0, 1, 3, 0)
+		if n := drainBusEvents(busSub); n != 2 {
+			t.Fatalf("bus events after accepted ask_plan message = %d, want 2", n)
+		}
+	})
+
+	// (b) Existing "act" session whose optional-only profile is subsequently patched to read_only
+	// rejects POST /messages even when mode is omitted, with 422 invalid_profile and 0 mutations.
+	t.Run("existing_act_session_after_profile_patched_read_only", func(t *testing.T) {
+		env := makeEnv(false)
+		busSub := env.bus.Subscribe(64)
+		defer busSub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf", "title": "Initially writable act session", "mode": "act",
+			"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create actSess status=%d want 201 body=%s", st, string(raw))
+		}
+		var actSess sessionView
+		if err := json.Unmarshal(raw, &actSess); err != nil {
+			t.Fatalf("decode actSess: %v", err)
+		}
+		if n := drainBusEvents(busSub); n != 1 {
+			t.Fatalf("bus events after actSess create = %d, want 1", n)
+		}
+
+		st, raw = env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-opt-only", map[string]any{
+			"edit_strategy": map[string]any{"mode": "read_only"},
+		})
+		if st != http.StatusOK {
+			t.Fatalf("PATCH prof-opt-only read_only status=%d want 200 body=%s", st, string(raw))
+		}
+
+		for _, tc := range []struct {
+			name string
+			body map[string]any
+		}{
+			{name: "send_omitted_mode", body: map[string]any{"content": "x"}},
+			{name: "queue_omitted_mode", body: map[string]any{"content": "x", "delivery": "queue"}},
+			{name: "steer_omitted_mode", body: map[string]any{"content": "x", "delivery": "steer"}},
+			{name: "send_explicit_act_unattended", body: map[string]any{"content": "x", "mode": "act", "unattended_mode": true}},
+		} {
+			pst, pbody := env.doJSON(http.MethodPost, "/api/v1/sessions/"+actSess.ID+"/messages", tc.body)
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("POST messages (%s) status=%d want 422 body=%s", tc.name, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_profile")
+			if !strings.Contains(string(pbody), "read_only") || !strings.Contains(string(pbody), "prof-opt-only") {
+				t.Fatalf("POST messages (%s) body=%s, want read_only and prof-opt-only", tc.name, string(pbody))
+			}
+			assertSessionSnapshot(t, env, actSess.ID, "act", "idle", 0, 0, 1, 0)
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected POST messages (%s) = %d, want 0", tc.name, n)
+			}
+		}
+
+		// Positive contrast: downgrading the session to ask_plan in the same POST succeeds.
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+actSess.ID+"/messages", map[string]any{
+			"content": "plan only",
+			"mode":    "ask_plan",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST messages downgrade to ask_plan status=%d want 202 body=%s", st, string(raw))
+		}
+		assertSessionSnapshot(t, env, actSess.ID, "ask_plan", "idle", 0, 1, 3, 0)
+		if n := drainBusEvents(busSub); n != 2 {
+			t.Fatalf("bus events after downgrade to ask_plan = %d, want 2", n)
+		}
+	})
+
+	// (c) Non-fixture ACP path + direct claimSendTurnTx transactional race guard.
+	t.Run("acp_path_and_claimSendTurnTx_guard", func(t *testing.T) {
+		env := makeEnv(true)
+		busSub := env.bus.Subscribe(64)
+		defer busSub.Close()
+
+		// Create an initially writable act session, then patch its optional-only profile to read_only.
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf", "title": "ACP act session", "mode": "act",
+			"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create acpActSess status=%d want 201 body=%s", st, string(raw))
+		}
+		var acpActSess sessionView
+		if err := json.Unmarshal(raw, &acpActSess); err != nil {
+			t.Fatalf("decode acpActSess: %v", err)
+		}
+		st, raw = env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-opt-only", map[string]any{
+			"edit_strategy": map[string]any{"mode": "read_only"},
+		})
+		if st != http.StatusOK {
+			t.Fatalf("PATCH prof-opt-only read_only (acp) status=%d want 200 body=%s", st, string(raw))
+		}
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf", "title": "ACP ask_plan session", "mode": "ask_plan",
+			"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create acpAskSess status=%d want 201 body=%s", st, string(raw))
+		}
+		var acpAskSess sessionView
+		if err := json.Unmarshal(raw, &acpAskSess); err != nil {
+			t.Fatalf("decode acpAskSess: %v", err)
+		}
+		if n := drainBusEvents(busSub); n != 2 {
+			t.Fatalf("bus events after 2 acp session creates = %d, want 2", n)
+		}
+
+		// Direct claimSendTurnTx rejection on idle ask_plan -> act upgrade (simulates race bypassing pre-check).
+		actMode := "act"
+		unattendedTrue := true
+		if _, cerr := env.server.claimSendTurnTx(ctx, acpAskSess.ID, "x", nil, "", &actMode, &unattendedTrue, env.clock.Now().Unix()); !errors.Is(cerr, errReadOnlyActMode) {
+			t.Fatalf("claimSendTurnTx(ask_plan->act) err = %v, want errReadOnlyActMode", cerr)
+		}
+		assertSessionSnapshot(t, env, acpAskSess.ID, "ask_plan", "idle", 0, 0, 1, 0)
+
+		// Direct claimSendTurnTx rejection on idle act session (mode omitted) and running act session.
+		if _, cerr := env.server.claimSendTurnTx(ctx, acpActSess.ID, "x", nil, "", nil, nil, env.clock.Now().Unix()); !errors.Is(cerr, errReadOnlyActMode) {
+			t.Fatalf("claimSendTurnTx(act, mode=nil) err = %v, want errReadOnlyActMode", cerr)
+		}
+		assertSessionSnapshot(t, env, acpActSess.ID, "act", "idle", 0, 0, 1, 0)
+
+		if _, uerr := env.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET attention_state = 'running' WHERE id = ?;`, acpActSess.ID,
+		); uerr != nil {
+			t.Fatalf("set acpActSess running: %v", uerr)
+		}
+		if _, cerr := env.server.claimSendTurnTx(ctx, acpActSess.ID, "x", nil, "", nil, nil, env.clock.Now().Unix()); !errors.Is(cerr, errReadOnlyActMode) {
+			t.Fatalf("claimSendTurnTx(running act, mode=nil) err = %v, want errReadOnlyActMode", cerr)
+		}
+		assertSessionSnapshot(t, env, acpActSess.ID, "act", "running", 0, 0, 1, 0)
+		if _, uerr := env.store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET attention_state = 'idle' WHERE id = ?;`, acpActSess.ID,
+		); uerr != nil {
+			t.Fatalf("reset acpActSess idle: %v", uerr)
+		}
+
+		// End-to-end HTTP on ACP server: act rejected with 0 bus/DB mutations, ask_plan dispatches cleanly.
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+acpActSess.ID+"/messages", map[string]any{"content": "x"})
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("ACP POST actSess status=%d want 422 body=%s", st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "invalid_profile")
+		assertSessionSnapshot(t, env, acpActSess.ID, "act", "idle", 0, 0, 1, 0)
+		if n := drainBusEvents(busSub); n != 0 {
+			t.Fatalf("bus events on rejected ACP POST = %d, want 0", n)
+		}
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+acpAskSess.ID+"/messages", map[string]any{
+			"content": "plan via acp",
+			"mode":    "ask_plan",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("ACP POST askSess mode=ask_plan status=%d want 202 body=%s", st, string(raw))
+		}
+		requireEventually(t, 5*time.Second, "acpAskSess turn 1 completion", func() bool {
+			var attn, mode string
+			var turns int
+			if qerr := env.store.Reader().QueryRowContext(ctx,
+				`SELECT attention_state, mode, turn_count FROM sessions WHERE id = ?;`, acpAskSess.ID,
+			).Scan(&attn, &mode, &turns); qerr != nil {
+				return false
+			}
+			if attn == "errored" {
+				t.Fatalf("acpAskSess unexpectedly entered errored state")
+			}
+			return attn == "idle" && mode == "ask_plan" && turns == 1
+		})
+	})
 }
