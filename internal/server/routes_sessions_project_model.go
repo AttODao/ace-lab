@@ -66,6 +66,7 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	effBundle := s.effectiveBundle()
 	reqEngine := strings.TrimSpace(req.EngineID)
 	reqProf := strings.TrimSpace(req.BehaviorProfileID)
 	engineID := row.EngineID
@@ -74,12 +75,12 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		if reqEngine != "" {
 			engineID = reqEngine
 			if reqProf == "" && (reqModel != row.ModelID || engineID != row.EngineID) {
-				if cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID); hasCat && strings.TrimSpace(cat.BehaviorProfile) != "" {
+				if cat, hasCat := effBundle.FindModelCatalogEntry(engineID, modelID); hasCat && strings.TrimSpace(cat.BehaviorProfile) != "" {
 					profID = strings.TrimSpace(cat.BehaviorProfile)
 				}
 			}
 		} else if reqModel != row.ModelID {
-			if cat, hasCat := s.bundle.FindModelCatalogEntry("", modelID); hasCat {
+			if cat, hasCat := effBundle.FindModelCatalogEntry("", modelID); hasCat {
 				if strings.TrimSpace(cat.Engine) != "" {
 					engineID = strings.TrimSpace(cat.Engine)
 				}
@@ -112,8 +113,17 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 			return
 		}
 	}
+	effProf := s.EffectiveProfile(profID, engineID, modelID)
+	if row.Mode == "act" && effProf.EditStrategy.Mode == "read_only" {
+		profName := effProf.ProfileID
+		if profName == "" {
+			profName = profID
+		}
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", fmt.Sprintf("behavior_profile %q is read_only and cannot be used in act mode", profName))
+		return
+	}
 
-	cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID)
+	cat, hasCat := effBundle.FindModelCatalogEntry(engineID, modelID)
 	var nextEffort string
 	if req.Effort != nil {
 		val := strings.TrimSpace(*req.Effort)

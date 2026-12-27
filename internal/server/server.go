@@ -1073,13 +1073,16 @@ func (s *Server) EffectiveProfile(profileID, engineID, modelID string) config.Mo
 	if prof, ok := s.EffectiveProfileByID(profileID); ok {
 		return prof
 	}
-	if cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID); hasCat {
-		if prof, ok := s.EffectiveProfileByID(cat.BehaviorProfile); ok {
-			return prof
+	effBundle := s.effectiveBundle()
+	if cat, hasCat := effBundle.FindModelCatalogEntry(engineID, modelID); hasCat {
+		if cat.BehaviorProfile != "" {
+			if prof, ok := effBundle.Profiles[cat.BehaviorProfile]; ok {
+				return prof
+			}
 		}
 	}
 	if modelID != "" {
-		all := s.EffectiveProfilesMap()
+		all := effBundle.Profiles
 		keys := make([]string, 0, len(all))
 		for k := range all {
 			keys = append(keys, k)
@@ -1152,7 +1155,8 @@ func (s *Server) toFeatureBindingView(b config.RoleBinding) featureBindingView {
 	displayName := b.Model
 	vision := b.Vision
 	effort := strings.TrimSpace(b.DefaultEffort)
-	if cat, hasCat := s.bundle.FindModelCatalogEntry(b.Engine, b.Model); hasCat {
+	effBundle := s.effectiveBundle()
+	if cat, hasCat := effBundle.FindModelCatalogEntry(b.Engine, b.Model); hasCat {
 		if dn := strings.TrimSpace(cat.DisplayName); dn != "" {
 			displayName = dn
 		}
@@ -1191,6 +1195,28 @@ func (s *Server) defaultChatModelView(settings config.UserSettings) chatModelVie
 	}
 }
 
+func (s *Server) writableAvailableModelViews() []modelCatalogItemView {
+	effBundle := s.effectiveBundle()
+	allModels := s.availableModelViews(&effBundle)
+	writableModels := make([]modelCatalogItemView, 0, len(allModels))
+	for _, m := range allModels {
+		if m.BehaviorProfileID != "" {
+			if prof, ok := effBundle.Profiles[m.BehaviorProfileID]; ok {
+				if prof.EditStrategy.Mode == "read_only" {
+					continue
+				}
+				writableModels = append(writableModels, m)
+				continue
+			}
+		}
+		if effProf := s.EffectiveProfile(m.BehaviorProfileID, m.EngineID, m.ModelID); effProf.EditStrategy.Mode == "read_only" {
+			continue
+		}
+		writableModels = append(writableModels, m)
+	}
+	return writableModels
+}
+
 func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) settingsResponse {
 	cleanCur := config.CloneUserSettings(cur)
 	effBundle := s.effectiveBundle()
@@ -1207,14 +1233,7 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 			StaleReason:  staleReason,
 		})
 	}
-	allModels := s.availableModelViews(&effBundle)
-	writableModels := make([]modelCatalogItemView, 0, len(allModels))
-	for _, m := range allModels {
-		if prof, ok := effBundle.Profiles[m.BehaviorProfileID]; ok && prof.EditStrategy.Mode == "read_only" {
-			continue
-		}
-		writableModels = append(writableModels, m)
-	}
+	writableModels := s.writableAvailableModelViews()
 	quotaMode := strings.TrimSpace(s.cfg.Quota.Mode)
 	if quotaMode == "" {
 		quotaMode = "budget_rate"
@@ -1382,6 +1401,7 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	}
 
 	if len(req.FeatureModels) > 0 {
+		effBundle := s.effectiveBundle()
 		if next.FeatureModels == nil {
 			next.FeatureModels = make(map[string]config.FeatureModelOverride)
 		}
@@ -1409,7 +1429,7 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			reqProf := strings.TrimSpace(ovPtr.BehaviorProfile)
 			eng := reqEng
 			prof := reqProf
-			cat, hasCat := s.bundle.FindModelCatalogEntry(reqEng, model)
+			cat, hasCat := effBundle.FindModelCatalogEntry(reqEng, model)
 			if eng == "" && hasCat {
 				eng = strings.TrimSpace(cat.Engine)
 			}
