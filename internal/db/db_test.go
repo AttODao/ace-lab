@@ -3563,3 +3563,393 @@ func TestMigrationV6ProjectsDefaultLinksAndTombstones(t *testing.T) {
 		assertBoolSetEqual(t, "after recovery", recovered, map[string]bool{"proj-recovered": true})
 	})
 }
+
+func TestAppSettingJSONGenericCRUDAndReaderRejection(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	type samplePayload struct {
+		Enabled bool     `json:"enabled"`
+		Limit   int      `json:"limit"`
+		Tags    []string `json:"tags"`
+	}
+
+	// Verify writer/reader pragmas before CRUD.
+	var writerFK, readerFK, readerQO int
+	if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+		t.Fatalf("writer foreign_keys: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+		t.Fatalf("reader foreign_keys: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+		t.Fatalf("reader query_only: %v", err)
+	}
+	if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+		t.Fatalf("pragmas mismatch: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1", writerFK, readerFK, readerQO)
+	}
+
+	// 1. Missing key returns (false, nil) without mutating dst.
+	sentinel := samplePayload{Enabled: true, Limit: 7, Tags: []string{"keep"}}
+	got := sentinel
+	found, err := store.LoadAppSettingJSON(ctx, "missing_key_v1", &got)
+	if err != nil || found {
+		t.Fatalf("LoadAppSettingJSON(missing) = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+	if got.Enabled != sentinel.Enabled || got.Limit != sentinel.Limit || len(got.Tags) != 1 || got.Tags[0] != "keep" {
+		t.Fatalf("dst mutated on missing key: got=%+v", got)
+	}
+
+	// 2. SaveAppSettingJSON inserts, trims key, stamps updated_at from clock, and round-trips via LoadAppSettingJSON.
+	firstVal := samplePayload{Enabled: true, Limit: 42, Tags: []string{"alpha", "beta"}}
+	if err := store.SaveAppSettingJSON(ctx, "  custom_setting_v1  ", firstVal); err != nil {
+		t.Fatalf("SaveAppSettingJSON(first): %v", err)
+	}
+	var savedAt int64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT updated_at FROM app_settings WHERE key = 'custom_setting_v1';`).Scan(&savedAt); err != nil {
+		t.Fatalf("query updated_at: %v", err)
+	}
+	if savedAt != clk.Now().Unix() {
+		t.Fatalf("updated_at = %d, want %d", savedAt, clk.Now().Unix())
+	}
+
+	var loaded samplePayload
+	found, err = store.LoadAppSettingJSON(ctx, "custom_setting_v1", &loaded)
+	if err != nil || !found {
+		t.Fatalf("LoadAppSettingJSON(first) = (found=%v, err=%v), want (true, nil)", found, err)
+	}
+	if !loaded.Enabled || loaded.Limit != 42 || len(loaded.Tags) != 2 || loaded.Tags[0] != "alpha" || loaded.Tags[1] != "beta" {
+		t.Fatalf("loaded mismatch: got=%+v want=%+v", loaded, firstVal)
+	}
+
+	// 3. Upsert existing key in place updates value_json and updated_at while preserving unrelated keys.
+	otherVal := map[string]string{"mode": "strict"}
+	if err := store.SaveAppSettingJSON(ctx, "other_setting_v1", otherVal); err != nil {
+		t.Fatalf("SaveAppSettingJSON(other): %v", err)
+	}
+	clk.Advance(90 * time.Second)
+	updatedVal := samplePayload{Enabled: false, Limit: 99, Tags: []string{}}
+	if err := store.SaveAppSettingJSON(ctx, "custom_setting_v1", updatedVal); err != nil {
+		t.Fatalf("SaveAppSettingJSON(upsert): %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT updated_at FROM app_settings WHERE key = 'custom_setting_v1';`).Scan(&savedAt); err != nil {
+		t.Fatalf("query updated_at after upsert: %v", err)
+	}
+	if savedAt != clk.Now().Unix() {
+		t.Fatalf("updated_at after upsert = %d, want %d", savedAt, clk.Now().Unix())
+	}
+	loaded = samplePayload{Enabled: true, Limit: -1, Tags: []string{"stale"}}
+	found, err = store.LoadAppSettingJSON(ctx, "custom_setting_v1", &loaded)
+	if err != nil || !found || loaded.Enabled || loaded.Limit != 99 || len(loaded.Tags) != 0 {
+		t.Fatalf("LoadAppSettingJSON(upsert) = (found=%v, err=%v, val=%+v)", found, err, loaded)
+	}
+
+	// 4. Error/rejection modes with 0 mutations.
+	var countBeforeRejects int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM app_settings;`).Scan(&countBeforeRejects); err != nil {
+		t.Fatalf("count before rejects: %v", err)
+	}
+	if countBeforeRejects != 2 {
+		t.Fatalf("count before rejects = %d, want 2", countBeforeRejects)
+	}
+	for _, badKey := range []string{"", "   ", "\t\n"} {
+		if f, lerr := store.LoadAppSettingJSON(ctx, badKey, &loaded); lerr == nil || f {
+			t.Fatalf("LoadAppSettingJSON(%q) = (found=%v, err=%v), want (false, err)", badKey, f, lerr)
+		}
+		if serr := store.SaveAppSettingJSON(ctx, badKey, firstVal); serr == nil {
+			t.Fatalf("SaveAppSettingJSON(%q) succeeded, want err", badKey)
+		}
+		if derr := store.DeleteAppSettingKey(ctx, badKey); derr == nil {
+			t.Fatalf("DeleteAppSettingKey(%q) succeeded, want err", badKey)
+		}
+	}
+	if f, lerr := store.LoadAppSettingJSON(ctx, "custom_setting_v1", nil); lerr == nil || f {
+		t.Fatalf("LoadAppSettingJSON(nil dst) = (found=%v, err=%v), want (false, err)", f, lerr)
+	}
+	if serr := store.SaveAppSettingJSON(ctx, "unmarshalable_v1", make(chan int)); serr == nil {
+		t.Fatal("SaveAppSettingJSON(chan) succeeded, want marshal error")
+	}
+
+	// Reader pool MUST reject INSERT, UPDATE, and DELETE on app_settings with 0 mutations.
+	if _, err := store.Reader().ExecContext(ctx, `INSERT INTO app_settings(key, value_json, updated_at) VALUES ('ro_ins', '{}', 1);`); err == nil {
+		t.Fatal("expected reader pool to reject INSERT into app_settings")
+	}
+	if _, err := store.Reader().ExecContext(ctx, `UPDATE app_settings SET value_json = '{}' WHERE key = 'custom_setting_v1';`); err == nil {
+		t.Fatal("expected reader pool to reject UPDATE on app_settings")
+	}
+	if _, err := store.Reader().ExecContext(ctx, `DELETE FROM app_settings WHERE key = 'custom_setting_v1';`); err == nil {
+		t.Fatal("expected reader pool to reject DELETE on app_settings")
+	}
+	var countAfterRejects int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM app_settings;`).Scan(&countAfterRejects); err != nil {
+		t.Fatalf("count after rejects: %v", err)
+	}
+	if countAfterRejects != countBeforeRejects {
+		t.Fatalf("app_settings row count mutated after rejections: got %d want %d", countAfterRejects, countBeforeRejects)
+	}
+
+	// Corrupt JSON returns decode error with found=false.
+	if _, err := store.Writer().ExecContext(ctx, `INSERT INTO app_settings(key, value_json, updated_at) VALUES ('corrupt_v1', '{broken-json', 1);`); err != nil {
+		t.Fatalf("seed corrupt_v1: %v", err)
+	}
+	if f, lerr := store.LoadAppSettingJSON(ctx, "corrupt_v1", &loaded); lerr == nil || f {
+		t.Fatalf("LoadAppSettingJSON(corrupt) = (found=%v, err=%v), want (false, err)", f, lerr)
+	}
+
+	// 5. DeleteAppSettingKey deletes target key cleanly, is idempotent on missing key, and preserves other keys.
+	if err := store.DeleteAppSettingKey(ctx, "  custom_setting_v1 "); err != nil {
+		t.Fatalf("DeleteAppSettingKey(custom_setting_v1): %v", err)
+	}
+	if f, lerr := store.LoadAppSettingJSON(ctx, "custom_setting_v1", &loaded); lerr != nil || f {
+		t.Fatalf("LoadAppSettingJSON after delete = (found=%v, err=%v), want (false, nil)", f, lerr)
+	}
+	if err := store.DeleteAppSettingKey(ctx, "custom_setting_v1"); err != nil {
+		t.Fatalf("DeleteAppSettingKey(idempotent missing): %v", err)
+	}
+	var gotOther map[string]string
+	found, err = store.LoadAppSettingJSON(ctx, "other_setting_v1", &gotOther)
+	if err != nil || !found || gotOther["mode"] != "strict" {
+		t.Fatalf("other_setting_v1 disturbed after delete: found=%v err=%v val=%+v", found, err, gotOther)
+	}
+}
+
+func assertProposalEqual(t *testing.T, label string, got, want KnowledgeProposal) {
+	t.Helper()
+	ptrStrEq := func(a, b *string) bool {
+		if a == nil || b == nil {
+			return a == nil && b == nil
+		}
+		return *a == *b
+	}
+	ptrIntEq := func(a, b *int64) bool {
+		if a == nil || b == nil {
+			return a == nil && b == nil
+		}
+		return *a == *b
+	}
+	if got.ID != want.ID ||
+		!ptrStrEq(got.ProjectID, want.ProjectID) ||
+		!ptrStrEq(got.SessionID, want.SessionID) ||
+		got.SourceKind != want.SourceKind ||
+		got.SourceDedupKey != want.SourceDedupKey ||
+		got.Dimension != want.Dimension ||
+		got.TargetKind != want.TargetKind ||
+		got.TargetPath != want.TargetPath ||
+		got.Title != want.Title ||
+		got.Cue != want.Cue ||
+		got.Lesson != want.Lesson ||
+		got.EvidenceJSON != want.EvidenceJSON ||
+		got.Confidence != want.Confidence ||
+		got.ProposedContent != want.ProposedContent ||
+		got.LintStatus != want.LintStatus ||
+		got.LintReport != want.LintReport ||
+		got.CriticVerdict != want.CriticVerdict ||
+		got.CriticNotes != want.CriticNotes ||
+		got.Status != want.Status ||
+		!ptrStrEq(got.AppliedRef, want.AppliedRef) ||
+		got.CreatedAt != want.CreatedAt ||
+		!ptrIntEq(got.ResolvedAt, want.ResolvedAt) {
+		t.Fatalf("%s mismatch:\n got=%+v\nwant=%+v", label, got, want)
+	}
+}
+
+func TestUpdatePendingKnowledgeProposalTriModalAndReaderRejection(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p-upd", "UPD")
+	seedSession(t, store, "s-upd", strPtr("p-upd"), "proposal edit session", "idle")
+
+	seed := validTestProposal("dedup:upd:pending")
+	seed.ProjectID = strPtr("p-upd")
+	seed.SessionID = strPtr("s-upd")
+	seed.Cue = "initial cue"
+	seed.EvidenceJSON = `{"turn":3}`
+	seed.CriticVerdict = "pass"
+	seed.CriticNotes = "looks solid"
+	seed.CreatedAt = clk.Now().Unix()
+	ok, id, err := store.InsertKnowledgeProposal(ctx, seed)
+	if err != nil || !ok {
+		t.Fatalf("InsertKnowledgeProposal: ok=%v err=%v", ok, err)
+	}
+	before, err := store.GetKnowledgeProposal(ctx, id)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal initial: %v", err)
+	}
+
+	// 1. Normal mode: pending update modifies editable fields and preserves all immutable fields.
+	edit1 := KnowledgeProposalEdit{
+		Title:           "Updated Pending Rule",
+		Cue:             "internal/db/**",
+		Lesson:          "Always assert zero mutations on rejected updates.",
+		Confidence:      "high",
+		ProposedContent: "# Updated Rule\nCheck every error.\n",
+		LintStatus:      "passed",
+		LintReport:      "0 errors, 0 warnings",
+	}
+	got1, err := store.UpdatePendingKnowledgeProposal(ctx, id, edit1)
+	if err != nil {
+		t.Fatalf("UpdatePendingKnowledgeProposal(edit1): %v", err)
+	}
+	want1 := before
+	want1.Title = edit1.Title
+	want1.Cue = edit1.Cue
+	want1.Lesson = edit1.Lesson
+	want1.Confidence = edit1.Confidence
+	want1.ProposedContent = edit1.ProposedContent
+	want1.LintStatus = edit1.LintStatus
+	want1.LintReport = edit1.LintReport
+	assertProposalEqual(t, "returned edit1", got1, want1)
+
+	reloaded1, err := store.GetKnowledgeProposal(ctx, id)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal after edit1: %v", err)
+	}
+	assertProposalEqual(t, "persisted edit1", reloaded1, want1)
+
+	// Clearing optional Cue/LintReport and switching lint_status/confidence works cleanly.
+	edit2 := KnowledgeProposalEdit{
+		Title:           "Refined Pending Rule",
+		Cue:             "",
+		Lesson:          "Keep rule lines <= 60.",
+		Confidence:      "low",
+		ProposedContent: "# Refined\nShort rule.\n",
+		LintStatus:      "failed",
+		LintReport:      "",
+	}
+	got2, err := store.UpdatePendingKnowledgeProposal(ctx, id, edit2)
+	if err != nil {
+		t.Fatalf("UpdatePendingKnowledgeProposal(edit2): %v", err)
+	}
+	want2 := want1
+	want2.Title = edit2.Title
+	want2.Cue = edit2.Cue
+	want2.Lesson = edit2.Lesson
+	want2.Confidence = edit2.Confidence
+	want2.ProposedContent = edit2.ProposedContent
+	want2.LintStatus = edit2.LintStatus
+	want2.LintReport = edit2.LintReport
+	assertProposalEqual(t, "returned edit2", got2, want2)
+
+	// 2. Missing proposal -> ErrProposalNotFound with 0 mutations to existing rows.
+	if _, err := store.UpdatePendingKnowledgeProposal(ctx, "no-such-proposal-id", edit1); !errors.Is(err, ErrProposalNotFound) {
+		t.Fatalf("UpdatePendingKnowledgeProposal(missing) = %v, want ErrProposalNotFound", err)
+	}
+
+	// 3. Invalid inputs -> ErrInvalidProposal with 0 mutations to the pending row.
+	invalidEdits := []struct {
+		name string
+		edit KnowledgeProposalEdit
+	}{
+		{"empty_title", KnowledgeProposalEdit{Title: "", Lesson: "L", Confidence: "medium", LintStatus: "pending"}},
+		{"whitespace_title", KnowledgeProposalEdit{Title: "   \t ", Lesson: "L", Confidence: "medium", LintStatus: "pending"}},
+		{"empty_lesson", KnowledgeProposalEdit{Title: "T", Lesson: "", Confidence: "medium", LintStatus: "pending"}},
+		{"whitespace_lesson", KnowledgeProposalEdit{Title: "T", Lesson: "\n  ", Confidence: "medium", LintStatus: "pending"}},
+		{"empty_confidence", KnowledgeProposalEdit{Title: "T", Lesson: "L", Confidence: "", LintStatus: "pending"}},
+		{"bad_confidence", KnowledgeProposalEdit{Title: "T", Lesson: "L", Confidence: "certain", LintStatus: "pending"}},
+		{"empty_lint_status", KnowledgeProposalEdit{Title: "T", Lesson: "L", Confidence: "high", LintStatus: ""}},
+		{"bad_lint_status", KnowledgeProposalEdit{Title: "T", Lesson: "L", Confidence: "high", LintStatus: "warn"}},
+	}
+	for _, tc := range invalidEdits {
+		if _, err := store.UpdatePendingKnowledgeProposal(ctx, id, tc.edit); !errors.Is(err, ErrInvalidProposal) {
+			t.Fatalf("UpdatePendingKnowledgeProposal(%s) = %v, want ErrInvalidProposal", tc.name, err)
+		}
+		afterBad, gerr := store.GetKnowledgeProposal(ctx, id)
+		if gerr != nil {
+			t.Fatalf("GetKnowledgeProposal after %s: %v", tc.name, gerr)
+		}
+		assertProposalEqual(t, "zero mutation after "+tc.name, afterBad, want2)
+	}
+
+	// 4. Reader pool rejection: direct UPDATE/DELETE on knowledge_proposals fails with 0 mutations.
+	if _, err := store.Reader().ExecContext(ctx, `UPDATE knowledge_proposals SET title = 'tamper' WHERE id = ?;`, id); err == nil {
+		t.Fatal("expected reader pool to reject UPDATE on knowledge_proposals")
+	}
+	if _, err := store.Reader().ExecContext(ctx, `DELETE FROM knowledge_proposals WHERE id = ?;`, id); err == nil {
+		t.Fatal("expected reader pool to reject DELETE on knowledge_proposals")
+	}
+	afterReaderReject, err := store.GetKnowledgeProposal(ctx, id)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal after reader rejection: %v", err)
+	}
+	assertProposalEqual(t, "zero mutation after reader rejection", afterReaderReject, want2)
+
+	// 5. Already-resolved proposals (approved, rejected, applied) -> ErrProposalAlreadyResolved with 0 mutations.
+	resolvedStatuses := []string{"approved", "rejected", "applied"}
+	for _, targetStatus := range resolvedStatuses {
+		p := validTestProposal("dedup:upd:resolved:" + targetStatus)
+		p.CreatedAt = clk.Now().Unix()
+		ins, rid, ierr := store.InsertKnowledgeProposal(ctx, p)
+		if ierr != nil || !ins {
+			t.Fatalf("InsertKnowledgeProposal(%s): ok=%v err=%v", targetStatus, ins, ierr)
+		}
+		clk.Advance(10 * time.Second)
+		if targetStatus == "applied" {
+			if _, terr := store.TransitionKnowledgeProposalStatus(ctx, rid, "pending", "approved", nil); terr != nil {
+				t.Fatalf("transition pending->approved: %v", terr)
+			}
+			ref := "commit:1234567"
+			if _, terr := store.TransitionKnowledgeProposalStatus(ctx, rid, "approved", "applied", &ref); terr != nil {
+				t.Fatalf("transition approved->applied: %v", terr)
+			}
+		} else {
+			if _, terr := store.TransitionKnowledgeProposalStatus(ctx, rid, "pending", targetStatus, nil); terr != nil {
+				t.Fatalf("transition pending->%s: %v", targetStatus, terr)
+			}
+		}
+		snap, gerr := store.GetKnowledgeProposal(ctx, rid)
+		if gerr != nil {
+			t.Fatalf("snapshot %s: %v", targetStatus, gerr)
+		}
+		if _, uerr := store.UpdatePendingKnowledgeProposal(ctx, rid, edit1); !errors.Is(uerr, ErrProposalAlreadyResolved) {
+			t.Fatalf("UpdatePendingKnowledgeProposal(%s) = %v, want ErrProposalAlreadyResolved", targetStatus, uerr)
+		}
+		afterResolved, gerr := store.GetKnowledgeProposal(ctx, rid)
+		if gerr != nil {
+			t.Fatalf("reload %s after rejected update: %v", targetStatus, gerr)
+		}
+		assertProposalEqual(t, "zero mutation on "+targetStatus, afterResolved, snap)
+	}
+
+	// 6. Concurrent update vs status transition: zero SQLITE_BUSY and clean CAS semantics.
+	raceSeed := validTestProposal("dedup:upd:race")
+	insRace, raceID, err := store.InsertKnowledgeProposal(ctx, raceSeed)
+	if err != nil || !insRace {
+		t.Fatalf("InsertKnowledgeProposal(race): ok=%v err=%v", insRace, err)
+	}
+	const updaters = 10
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errCh := make(chan error, updaters+1)
+
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		<-startCh
+		if _, terr := store.TransitionKnowledgeProposalStatus(ctx, raceID, "pending", "approved", nil); terr != nil {
+			errCh <- fmt.Errorf("transition: %w", terr)
+		}
+	}()
+	for i := range updaters {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			upd := edit1
+			upd.Title = fmt.Sprintf("Race Title %d", idx)
+			if _, uerr := store.UpdatePendingKnowledgeProposal(ctx, raceID, upd); uerr != nil && !errors.Is(uerr, ErrProposalAlreadyResolved) {
+				errCh <- fmt.Errorf("updater %d: %w", idx, uerr)
+			}
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+	for cerr := range errCh {
+		t.Fatalf("concurrent UpdatePendingKnowledgeProposal error: %v", cerr)
+	}
+	finalRace, err := store.GetKnowledgeProposal(ctx, raceID)
+	if err != nil || finalRace.Status != "approved" {
+		t.Fatalf("finalRace = (%+v, %v), want status=approved", finalRace, err)
+	}
+}

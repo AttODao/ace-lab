@@ -2,6 +2,7 @@ package knowledge_test
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -15,6 +16,7 @@ import (
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 )
 
@@ -1719,5 +1721,683 @@ func TestPathGatedOnlyFactsOmitEmptyStaticSection(t *testing.T) {
 	}
 	if !strings.Contains(interactive, "## Operational Learning Discipline") {
 		t.Fatalf("interactive static prefix missing Operational Learning Discipline:\n%s", interactive)
+	}
+}
+
+func TestListDeleteGlobalFactsAndListProjectFacts(t *testing.T) {
+	ctx := context.Background()
+	kdir := t.TempDir()
+	baseTime := time.Unix(1700000000, 0).UTC()
+
+	// Empty dir / missing file returns empty non-nil slice and nil error.
+	if empty, err := knowledge.ListGlobalFacts("", baseTime.Unix()); err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("ListGlobalFacts(empty) = (%#v, %v), want non-nil empty slice", empty, err)
+	}
+	if missing, err := knowledge.ListGlobalFacts(kdir, baseTime.Unix()); err != nil || missing == nil || len(missing) != 0 {
+		t.Fatalf("ListGlobalFacts(missing) = (%#v, %v), want non-nil empty slice", missing, err)
+	}
+	if err := knowledge.DeleteGlobalFact(ctx, "", "global:01ARZ3NDEKTSV4RRFFQ69G5FAV"); !errors.Is(err, knowledge.ErrKnowledgeDirUnset) {
+		t.Fatalf("DeleteGlobalFact(empty kdir) = %v, want ErrKnowledgeDirUnset", err)
+	}
+	if err := knowledge.DeleteGlobalFact(ctx, kdir, "global:01ARZ3NDEKTSV4RRFFQ69G5FAV"); !errors.Is(err, knowledge.ErrFactUndoNotFound) {
+		t.Fatalf("DeleteGlobalFact(missing file) = %v, want ErrFactUndoNotFound", err)
+	}
+	if entries, err := os.ReadDir(kdir); err != nil || len(entries) != 0 {
+		t.Fatalf("expected 0 files created after rejected DeleteGlobalFact, got (%v, %v)", entries, err)
+	}
+
+	// Seed an untagged legacy fact plus old (>=7d) and recent (<7d) ULID-tagged facts.
+	factsPath := filepath.Join(kdir, knowledge.GlobalFactsFileName)
+	legacyContent := "# Global Operational Facts\n\n" + knowledge.FactsHeading + "\n\n- Legacy untagged operational rule.\n"
+	if err := os.WriteFile(factsPath, []byte(legacyContent), 0o644); err != nil {
+		t.Fatalf("seed legacy facts.md: %v", err)
+	}
+
+	oldTime := baseTime.Add(-10 * 24 * time.Hour)
+	oldRef1, err := knowledge.AppendStructuredGlobalFact(ctx, kdir, "Old fact beyond 7-day window.", knowledge.FactMetadata{
+		Cue:         "review",
+		EvidenceRef: "deadbee",
+		Kind:        "review_lesson",
+		Confidence:  "high",
+	}, knowledge.LinterOptions{Clock: config.NewFakeClock(oldTime)})
+	if err != nil {
+		t.Fatalf("AppendStructuredGlobalFact oldRef1: %v", err)
+	}
+	exact7dTime := time.Unix(baseTime.Unix()-knowledge.FactUndoMaxAgeSec, 0).UTC()
+	oldRef2, err := knowledge.AppendGlobalFact(ctx, kdir, "Exact 7-day boundary fact.", knowledge.LinterOptions{Clock: config.NewFakeClock(exact7dTime)})
+	if err != nil {
+		t.Fatalf("AppendGlobalFact oldRef2: %v", err)
+	}
+	recentTime := baseTime.Add(-2 * time.Hour)
+	recentRef, err := knowledge.AppendGlobalFact(ctx, kdir, "Recent reversible global fact.", knowledge.LinterOptions{Clock: config.NewFakeClock(recentTime)})
+	if err != nil {
+		t.Fatalf("AppendGlobalFact recentRef: %v", err)
+	}
+
+	views, err := knowledge.ListGlobalFacts(kdir, baseTime.Unix())
+	if err != nil {
+		t.Fatalf("ListGlobalFacts: %v", err)
+	}
+	if len(views) != 4 {
+		t.Fatalf("ListGlobalFacts len = %d, want 4: %+v", len(views), views)
+	}
+	// Ordering: newest CreatedAt DESC, then untagged legacy entry (CreatedAt=0).
+	if views[0].ID != recentRef || !views[0].Reversible || !views[0].Deletable || views[0].Entry != "Recent reversible global fact." {
+		t.Fatalf("views[0] = %+v, want recentRef reversible+deletable", views[0])
+	}
+	if views[1].ID != oldRef2 || views[1].Reversible || !views[1].Deletable || views[1].Entry != "Exact 7-day boundary fact." {
+		t.Fatalf("views[1] = %+v, want oldRef2 non-reversible+deletable", views[1])
+	}
+	if views[2].ID != oldRef1 || views[2].Reversible || !views[2].Deletable ||
+		views[2].Entry != "Old fact beyond 7-day window." ||
+		views[2].Meta != (knowledge.FactMetadata{Cue: "review", EvidenceRef: "deadbee", Kind: "review_lesson", Confidence: "high"}) {
+		t.Fatalf("views[2] = %+v, want oldRef1 non-reversible+deletable with parsed metadata", views[2])
+	}
+	if views[3].ID != "" || views[3].CreatedAt != 0 || views[3].Reversible || views[3].Deletable || views[3].Entry != "Legacy untagged operational rule." {
+		t.Fatalf("views[3] = %+v, want legacy untagged non-reversible+non-deletable", views[3])
+	}
+
+	// Verify snake_case JSON keys on GlobalFactView.
+	rawViewJSON, err := json.Marshal(views[2])
+	if err != nil {
+		t.Fatalf("marshal GlobalFactView: %v", err)
+	}
+	var viewMap map[string]any
+	if err := json.Unmarshal(rawViewJSON, &viewMap); err != nil {
+		t.Fatalf("unmarshal GlobalFactView: %v", err)
+	}
+	for _, key := range []string{"id", "created_at", "entry", "raw_line", "meta", "reversible", "deletable"} {
+		if _, ok := viewMap[key]; !ok {
+			t.Fatalf("GlobalFactView JSON missing key %q: %s", key, rawViewJSON)
+		}
+	}
+
+	// Reject invalid IDs and unknown ULIDs with 0 disk mutations.
+	beforeRejects, err := os.ReadFile(factsPath)
+	if err != nil {
+		t.Fatalf("read facts.md before rejects: %v", err)
+	}
+	for _, badID := range []string{"", "short", "global:short", "project:01ARZ3NDEKTSV4RRFFQ69G5FAV", "global:01arz3ndektsv4rrffq69g5fav"} {
+		if err := knowledge.DeleteGlobalFact(ctx, kdir, badID); !errors.Is(err, knowledge.ErrFactUndoScopeViolation) {
+			t.Fatalf("DeleteGlobalFact(%q) = %v, want ErrFactUndoScopeViolation", badID, err)
+		}
+	}
+	if err := knowledge.DeleteGlobalFact(ctx, kdir, "global:01ARZ3NDEKTSV4RRFFQ69G5FAV"); !errors.Is(err, knowledge.ErrFactUndoNotFound) {
+		t.Fatalf("DeleteGlobalFact(unknown) = %v, want ErrFactUndoNotFound", err)
+	}
+	// UndoGlobalFact MUST still reject >7d and ==7d entries with ErrFactUndoTooOld.
+	if err := knowledge.UndoGlobalFact(ctx, kdir, oldRef1, config.NewFakeClock(baseTime)); !errors.Is(err, knowledge.ErrFactUndoTooOld) {
+		t.Fatalf("UndoGlobalFact(10d old) = %v, want ErrFactUndoTooOld", err)
+	}
+	if err := knowledge.UndoGlobalFact(ctx, kdir, oldRef2, config.NewFakeClock(baseTime)); !errors.Is(err, knowledge.ErrFactUndoTooOld) {
+		t.Fatalf("UndoGlobalFact(exact 7d) = %v, want ErrFactUndoTooOld", err)
+	}
+	afterRejects, err := os.ReadFile(factsPath)
+	if err != nil {
+		t.Fatalf("read facts.md after rejects: %v", err)
+	}
+	if string(afterRejects) != string(beforeRejects) {
+		t.Fatal("facts.md mutated after rejected DeleteGlobalFact/UndoGlobalFact calls")
+	}
+
+	// DeleteGlobalFact MUST succeed for >7d facts (both "global:<ulid>" and bare "<ulid>" forms).
+	if err := knowledge.DeleteGlobalFact(ctx, kdir, oldRef1); err != nil {
+		t.Fatalf("DeleteGlobalFact(10d old global: prefix): %v", err)
+	}
+	bareOldID2 := strings.TrimPrefix(oldRef2, "global:")
+	if err := knowledge.DeleteGlobalFact(ctx, kdir, bareOldID2); err != nil {
+		t.Fatalf("DeleteGlobalFact(exact 7d bare ULID): %v", err)
+	}
+	if err := knowledge.DeleteGlobalFact(ctx, kdir, oldRef1); !errors.Is(err, knowledge.ErrFactUndoNotFound) {
+		t.Fatalf("repeat DeleteGlobalFact(oldRef1) = %v, want ErrFactUndoNotFound", err)
+	}
+	remaining, err := knowledge.ListGlobalFacts(kdir, baseTime.Unix())
+	if err != nil {
+		t.Fatalf("ListGlobalFacts after deletes: %v", err)
+	}
+	if len(remaining) != 2 || remaining[0].ID != recentRef || remaining[1].Entry != "Legacy untagged operational rule." {
+		t.Fatalf("remaining global facts = %+v, want [recentRef, legacy]", remaining)
+	}
+
+	// DeleteGlobalFact rejects symlinked knowledgeDir, facts.md, and facts.md.lock with 0 mutations.
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "outside.md")
+	outsideBody := "- <!-- ace-fact:id=01ARZ3NDEKTSV4RRFFQ69G5FAV ts=1700000000 --> Do not delete.\n"
+	if err := os.WriteFile(outsideFile, []byte(outsideBody), 0o644); err != nil {
+		t.Fatalf("write outside file: %v", err)
+	}
+	symKnowDir := filepath.Join(t.TempDir(), "sym-know")
+	if err := os.Symlink(outsideDir, symKnowDir); err != nil {
+		t.Fatalf("symlink knowledgeDir: %v", err)
+	}
+	if err := knowledge.DeleteGlobalFact(ctx, symKnowDir, "global:01ARZ3NDEKTSV4RRFFQ69G5FAV"); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("DeleteGlobalFact(symlinked knowledgeDir) = %v, want ErrSymlinkRejected", err)
+	}
+	symFileDir := t.TempDir()
+	if err := os.Symlink(outsideFile, filepath.Join(symFileDir, knowledge.GlobalFactsFileName)); err != nil {
+		t.Fatalf("symlink facts.md: %v", err)
+	}
+	if err := knowledge.DeleteGlobalFact(ctx, symFileDir, "global:01ARZ3NDEKTSV4RRFFQ69G5FAV"); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("DeleteGlobalFact(symlinked facts.md) = %v, want ErrSymlinkRejected", err)
+	}
+	symLockDir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(symLockDir, knowledge.GlobalFactsFileName), []byte(outsideBody), 0o644); err != nil {
+		t.Fatalf("write facts in symLockDir: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(symLockDir, knowledge.GlobalFactsFileName+".lock")); err != nil {
+		t.Fatalf("symlink facts.md.lock: %v", err)
+	}
+	if err := knowledge.DeleteGlobalFact(ctx, symLockDir, "global:01ARZ3NDEKTSV4RRFFQ69G5FAV"); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("DeleteGlobalFact(symlinked lockfile) = %v, want ErrSymlinkRejected", err)
+	}
+	gotOutside, err := os.ReadFile(outsideFile)
+	if err != nil || string(gotOutside) != outsideBody {
+		t.Fatalf("outside file mutated after symlink rejections: (%q, %v)", gotOutside, err)
+	}
+
+	// ListProjectFacts: empty/missing rootPath + structured & plain bullets.
+	if emptyProj, err := knowledge.ListProjectFacts(""); err != nil || emptyProj == nil || len(emptyProj) != 0 {
+		t.Fatalf("ListProjectFacts(empty) = (%#v, %v), want non-nil empty slice", emptyProj, err)
+	}
+	projRoot := t.TempDir()
+	if missingProj, err := knowledge.ListProjectFacts(projRoot); err != nil || missingProj == nil || len(missingProj) != 0 {
+		t.Fatalf("ListProjectFacts(missing) = (%#v, %v), want non-nil empty slice", missingProj, err)
+	}
+	if err := os.MkdirAll(filepath.Join(projRoot, ".ace"), 0o755); err != nil {
+		t.Fatalf("mkdir .ace: %v", err)
+	}
+	projRaw := strings.Join([]string{
+		"# Repository Facts",
+		"",
+		knowledge.FactsHeading,
+		"",
+		"- Plain project observation.",
+		"- [cue: internal/db/**] [ev: abc1234] [kind: invariant] [conf: high] Enforce foreign_keys PRAGMA.\r",
+		"Not a bullet line.",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(projRoot, ".ace", "facts.md"), []byte(projRaw), 0o644); err != nil {
+		t.Fatalf("write project facts.md: %v", err)
+	}
+	projFacts, err := knowledge.ListProjectFacts(projRoot)
+	if err != nil {
+		t.Fatalf("ListProjectFacts: %v", err)
+	}
+	if len(projFacts) != 2 {
+		t.Fatalf("ListProjectFacts len = %d, want 2: %+v", len(projFacts), projFacts)
+	}
+	if projFacts[0].Text != "Plain project observation." || projFacts[0].RawLine != "- Plain project observation." || projFacts[0].Meta != (knowledge.FactMetadata{}) {
+		t.Fatalf("projFacts[0] = %+v", projFacts[0])
+	}
+	wantMeta := knowledge.FactMetadata{Cue: "internal/db/**", EvidenceRef: "abc1234", Kind: "invariant", Confidence: "high"}
+	if projFacts[1].Text != "Enforce foreign_keys PRAGMA." || projFacts[1].Meta != wantMeta {
+		t.Fatalf("projFacts[1] = %+v, want meta=%+v", projFacts[1], wantMeta)
+	}
+}
+
+func TestValidateRuleNameAndReadKnowledgeInventory(t *testing.T) {
+	// ValidateRuleName valid cases (including trailing .md strip and 64-char max boundary).
+	max64 := "a" + strings.Repeat("b", 63)
+	validNames := []struct {
+		raw  string
+		want string
+	}{
+		{"a", "a"},
+		{"go-style", "go-style"},
+		{"db_rules.v2", "db_rules.v2"},
+		{"coding.md", "coding"},
+		{max64, max64},
+		{max64 + ".md", max64},
+	}
+	for _, tc := range validNames {
+		got, err := knowledge.ValidateRuleName(tc.raw)
+		if err != nil || got != tc.want {
+			t.Fatalf("ValidateRuleName(%q) = (%q, %v), want (%q, nil)", tc.raw, got, err, tc.want)
+		}
+	}
+
+	// ValidateRuleName rejection cases (traversal, separators, leading dot, .., NUL, whitespace, >64 chars).
+	invalidNames := []string{
+		"",
+		"   ",
+		".md",
+		".hidden",
+		".hidden.md",
+		"..",
+		"../escape",
+		`..\escape`,
+		"dir/rule",
+		`dir\rule`,
+		"a..b",
+		"foo..md",
+		"bad\x00name",
+		"with space",
+		"with\nnewline",
+		"-leading-dash",
+		"_leading-underscore",
+		strings.Repeat("x", 65),
+		strings.Repeat("x", 65) + ".md",
+	}
+	for _, raw := range invalidNames {
+		if got, err := knowledge.ValidateRuleName(raw); !errors.Is(err, knowledge.ErrInvalidRuleName) || got != "" {
+			t.Fatalf("ValidateRuleName(%q) = (%q, %v), want (\"\", ErrInvalidRuleName)", raw, got, err)
+		}
+	}
+
+	// ReadKnowledgeInventory on empty dirs returns clean empty non-nil views.
+	emptyInv, err := knowledge.ReadKnowledgeInventory("", "", "", knowledge.LinterOptions{})
+	if err != nil {
+		t.Fatalf("ReadKnowledgeInventory(empty): %v", err)
+	}
+	if emptyInv.OwnerProfile.Exists || emptyInv.OwnerProfile.Editable || emptyInv.OwnerProfile.Source != "" ||
+		emptyInv.OwnerProfile.MaxTokens != knowledge.MaxOwnerProfileTokens || emptyInv.Rules == nil || len(emptyInv.Rules) != 0 ||
+		emptyInv.Skills == nil || len(emptyInv.Skills) != 0 || len(emptyInv.Lint.Errors) != 0 {
+		t.Fatalf("unexpected empty inventory: %+v", emptyInv)
+	}
+
+	// Config-only fallback (knowledgeDir empty => editable=false, source="config_dir").
+	cfgDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cfgDir, "rules"), 0o755); err != nil {
+		t.Fatalf("mkdir cfg rules: %v", err)
+	}
+	cfgOwner := "# Default Owner Profile\nAlways verify diffs.\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "OWNER_PROFILE.md"), []byte(cfgOwner), 0o644); err != nil {
+		t.Fatalf("write cfg OWNER_PROFILE.md: %v", err)
+	}
+	cfgAlpha := "# Alpha\nConfig unconditional rule.\n"
+	cfgBeta := "# Beta Config\nBase beta body.\n"
+	if err := os.WriteFile(filepath.Join(cfgDir, "rules", "alpha.md"), []byte(cfgAlpha), 0o644); err != nil {
+		t.Fatalf("write cfg alpha.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(cfgDir, "rules", "beta.md"), []byte(cfgBeta), 0o644); err != nil {
+		t.Fatalf("write cfg beta.md: %v", err)
+	}
+
+	cfgOnlyInv, err := knowledge.ReadKnowledgeInventory("", cfgDir, "", knowledge.LinterOptions{})
+	if err != nil {
+		t.Fatalf("ReadKnowledgeInventory(config only): %v", err)
+	}
+	if !cfgOnlyInv.OwnerProfile.Exists || cfgOnlyInv.OwnerProfile.Editable || cfgOnlyInv.OwnerProfile.Source != "config_dir" ||
+		cfgOnlyInv.OwnerProfile.Content != cfgOwner || cfgOnlyInv.OwnerProfile.EstimatedTokens != knowledge.EstimateTokens(cfgOwner) {
+		t.Fatalf("unexpected config-only owner profile: %+v", cfgOnlyInv.OwnerProfile)
+	}
+	if len(cfgOnlyInv.Rules) != 2 || cfgOnlyInv.Rules[0].Name != "alpha" || cfgOnlyInv.Rules[0].Source != "config_dir" ||
+		cfgOnlyInv.Rules[0].Overridden || cfgOnlyInv.Rules[0].Deletable || !cfgOnlyInv.Rules[0].Unconditional {
+		t.Fatalf("unexpected config-only rules: %+v", cfgOnlyInv.Rules)
+	}
+
+	// Full merge: knowledgeDir overrides OWNER_PROFILE + beta.md, adds gamma.md, discovers knowledge & vendor skills, and lints.
+	knowDir := t.TempDir()
+	vendorDir := t.TempDir()
+	for _, d := range []string{
+		filepath.Join(knowDir, "rules"),
+		filepath.Join(knowDir, "skills", "triggered-skill"),
+		filepath.Join(knowDir, "skills", "legacy-gf"),
+		filepath.Join(vendorDir, "ext-vendor"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	knowOwner := "# Knowledge Owner Profile\nPrefer atomic writes.\n"
+	if err := os.WriteFile(filepath.Join(knowDir, "OWNER_PROFILE.md"), []byte(knowOwner), 0o644); err != nil {
+		t.Fatalf("write know OWNER_PROFILE.md: %v", err)
+	}
+	knowBeta := "---\npaths:\n  - \"internal/db/**\"\n---\nOverride beta body.\n"
+	knowGamma := "Standalone knowledge rule.\n"
+	if err := os.WriteFile(filepath.Join(knowDir, "rules", "beta.md"), []byte(knowBeta), 0o644); err != nil {
+		t.Fatalf("write know beta.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(knowDir, "rules", "gamma.md"), []byte(knowGamma), 0o644); err != nil {
+		t.Fatalf("write know gamma.md: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(knowDir, "skills", "triggered-skill", "SKILL.md"), []byte("---\ndescription: Triggered skill\n---\n# Triggered\n"), 0o644); err != nil {
+		t.Fatalf("write triggered skill: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(knowDir, "skills", "legacy-gf", "SKILL.md"), []byte("# Legacy Skill\nNo trigger cue here.\n"), 0o644); err != nil {
+		t.Fatalf("write legacy skill: %v", err)
+	}
+	vendorMD := filepath.Join(vendorDir, "ext-vendor", "SKILL.md")
+	if err := os.WriteFile(vendorMD, []byte("# Vendor Skill\nWhen debugging network paths, consult this.\n"), 0o444); err != nil {
+		t.Fatalf("write vendor skill: %v", err)
+	}
+	if err := os.Chmod(vendorMD, 0o444); err != nil {
+		t.Fatalf("chmod vendor skill: %v", err)
+	}
+
+	opts := knowledge.LinterOptions{
+		StaleTerms:          []string{"forbidden_legacy_token"},
+		GrandfatheredSkills: map[string]int{"legacy-gf": 180},
+		VendorSkillsDir:     vendorDir,
+	}
+	inv, err := knowledge.ReadKnowledgeInventory(knowDir, cfgDir, vendorDir, opts)
+	if err != nil {
+		t.Fatalf("ReadKnowledgeInventory(merged): %v", err)
+	}
+	if !inv.OwnerProfile.Exists || !inv.OwnerProfile.Editable || inv.OwnerProfile.Source != "knowledge_dir" ||
+		inv.OwnerProfile.Content != knowOwner || inv.OwnerProfile.MaxTokens != knowledge.MaxOwnerProfileTokens {
+		t.Fatalf("merged owner profile = %+v", inv.OwnerProfile)
+	}
+	if len(inv.Rules) != 3 {
+		t.Fatalf("merged rules len = %d, want 3: %+v", len(inv.Rules), inv.Rules)
+	}
+	// Sorted by name: alpha (config_dir), beta (knowledge_dir, overridden, path-gated), gamma (knowledge_dir).
+	if inv.Rules[0].Name != "alpha" || inv.Rules[0].Source != "config_dir" || inv.Rules[0].Overridden || inv.Rules[0].Deletable || !inv.Rules[0].Unconditional {
+		t.Fatalf("rules[0] = %+v", inv.Rules[0])
+	}
+	if inv.Rules[1].Name != "beta" || inv.Rules[1].Source != "knowledge_dir" || !inv.Rules[1].Overridden || !inv.Rules[1].Deletable ||
+		inv.Rules[1].Unconditional || len(inv.Rules[1].Paths) != 1 || inv.Rules[1].Paths[0] != "internal/db/**" ||
+		inv.Rules[1].Content != "Override beta body.\n" || inv.Rules[1].RawContent != knowBeta ||
+		inv.Rules[1].LineCount != knowledge.CountLines(knowBeta) || inv.Rules[1].EstimatedTokens != knowledge.EstimateTokens(knowBeta) {
+		t.Fatalf("rules[1] = %+v", inv.Rules[1])
+	}
+	if inv.Rules[2].Name != "gamma" || inv.Rules[2].Source != "knowledge_dir" || inv.Rules[2].Overridden || !inv.Rules[2].Deletable || !inv.Rules[2].Unconditional {
+		t.Fatalf("rules[2] = %+v", inv.Rules[2])
+	}
+	if len(inv.Skills) != 3 {
+		t.Fatalf("skills len = %d, want 3: %+v", len(inv.Skills), inv.Skills)
+	}
+	if inv.Skills[0] != (knowledge.SkillInventoryItem{Name: "ext-vendor", Source: "vendor", HasTriggerCue: true, Grandfathered: false}) ||
+		inv.Skills[1] != (knowledge.SkillInventoryItem{Name: "legacy-gf", Source: "knowledge", HasTriggerCue: false, Grandfathered: true}) ||
+		inv.Skills[2] != (knowledge.SkillInventoryItem{Name: "triggered-skill", Source: "knowledge", HasTriggerCue: true, Grandfathered: false}) {
+		t.Fatalf("unexpected skills inventory: %+v", inv.Skills)
+	}
+	if len(inv.Lint.Errors) != 0 {
+		t.Fatalf("expected 0 lint errors on clean inventory, got %+v", inv.Lint.Errors)
+	}
+
+	// Same dir for knowledgeDir & configDir must not falsely mark rules as overridden.
+	sameInv, err := knowledge.ReadKnowledgeInventory(knowDir, knowDir, vendorDir, opts)
+	if err != nil {
+		t.Fatalf("ReadKnowledgeInventory(same dir): %v", err)
+	}
+	for _, r := range sameInv.Rules {
+		if r.Overridden || r.Source != "knowledge_dir" || !r.Deletable {
+			t.Fatalf("sameDir rule should not be overridden: %+v", r)
+		}
+	}
+
+	// Verify snake_case JSON schema of Inventory.
+	invJSON, err := json.Marshal(inv)
+	if err != nil {
+		t.Fatalf("marshal Inventory: %v", err)
+	}
+	var top map[string]any
+	if err := json.Unmarshal(invJSON, &top); err != nil {
+		t.Fatalf("unmarshal Inventory: %v", err)
+	}
+	for _, key := range []string{"owner_profile", "rules", "skills", "lint"} {
+		if _, ok := top[key]; !ok {
+			t.Fatalf("Inventory JSON missing %q: %s", key, invJSON)
+		}
+	}
+}
+
+func TestKnowledgeCRUDWriteOwnerProfileWriteRuleDeleteRuleAndJointBudget(t *testing.T) {
+	opts := knowledge.LinterOptions{StaleTerms: []string{"legacy_forbidden_api"}}
+
+	// 1. WriteOwnerProfile: unset dir, empty content, fresh creation on non-existent knowledgeDir, and hygiene rejections.
+	if err := knowledge.WriteOwnerProfile("", "", "ok\n", opts); !errors.Is(err, knowledge.ErrKnowledgeDirUnset) {
+		t.Fatalf("WriteOwnerProfile(empty kdir) = %v, want ErrKnowledgeDirUnset", err)
+	}
+	freshKnow := filepath.Join(t.TempDir(), "new-knowledge")
+	if err := knowledge.WriteOwnerProfile(freshKnow, "", "  \n\t ", opts); !errors.Is(err, knowledge.ErrEmptyOwnerProfile) {
+		t.Fatalf("WriteOwnerProfile(whitespace) = %v, want ErrEmptyOwnerProfile", err)
+	}
+	if _, err := os.Stat(freshKnow); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("WriteOwnerProfile(whitespace) must not create knowledgeDir, stat err=%v", err)
+	}
+
+	initialOwner := "# Owner\nKeep diffs small and verified.\n"
+	if err := knowledge.WriteOwnerProfile(freshKnow, "", initialOwner, opts); err != nil {
+		t.Fatalf("WriteOwnerProfile(valid fresh): %v", err)
+	}
+	gotOwner, err := os.ReadFile(filepath.Join(freshKnow, "OWNER_PROFILE.md"))
+	if err != nil || string(gotOwner) != initialOwner {
+		t.Fatalf("OWNER_PROFILE.md = (%q, %v), want %q", gotOwner, err, initialOwner)
+	}
+
+	badOwners := []struct {
+		name string
+		body string
+		want error
+	}{
+		{"over_800_tokens", strings.Repeat("a", 3204) + "\n", knowledge.ErrKnowledgeBudgetExceeded},
+		{"stale_term", "Avoid LEGACY_FORBIDDEN_API.\n", knowledge.ErrStaleTermFound},
+		{"tmp_path", "Write to /tmp/scratch.\n", knowledge.ErrTempPathFound},
+		{"secret_marker", "Read /run/secrets/token.\n", knowledge.ErrSecretMarkerFound},
+		{"broken_link", "See [missing](rules/nope.md).\n", knowledge.ErrBrokenMarkdownLink},
+	}
+	for _, tc := range badOwners {
+		if err := knowledge.WriteOwnerProfile(freshKnow, "", tc.body, opts); !errors.Is(err, tc.want) {
+			t.Fatalf("WriteOwnerProfile(%s) = %v, want %v", tc.name, err, tc.want)
+		}
+		after, rerr := os.ReadFile(filepath.Join(freshKnow, "OWNER_PROFILE.md"))
+		if rerr != nil || string(after) != initialOwner {
+			t.Fatalf("OWNER_PROFILE.md mutated on rejected %s: (%q, %v)", tc.name, after, rerr)
+		}
+	}
+
+	// 2. Joint 2400-token always-on budget across configDir fallback + knowledgeDir with 0 disk mutations.
+	cfgDir := t.TempDir()
+	knowDir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(cfgDir, "rules"), 0o755); err != nil {
+		t.Fatalf("mkdir cfg rules: %v", err)
+	}
+	// Non-shadowed config unconditional rule: ~2100 tokens (8400 ASCII bytes across 10 lines, well under 60 lines).
+	cfgHeavyLine := strings.Repeat("c", 840)
+	cfgHeavyRule := strings.Repeat(cfgHeavyLine+"\n", 10)
+	if err := os.WriteFile(filepath.Join(cfgDir, "rules", "cfg-heavy.md"), []byte(cfgHeavyRule), 0o644); err != nil {
+		t.Fatalf("write cfg-heavy.md: %v", err)
+	}
+	// WriteOwnerProfile with 400 tokens (<= 800 individual cap, but 400 + 2100 = 2500 > 2400 joint cap) MUST fail with 0 disk mutations!
+	owner400 := strings.Repeat("o", 1600) + "\n"
+	if err := knowledge.WriteOwnerProfile(knowDir, cfgDir, owner400, opts); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("WriteOwnerProfile(joint >2400) = %v, want ErrKnowledgeBudgetExceeded", err)
+	}
+	if entries, rerr := os.ReadDir(knowDir); rerr != nil || len(entries) != 0 {
+		t.Fatalf("expected 0 files in knowDir after joint-budget rejection, got (%v, %v)", entries, rerr)
+	}
+	// Smaller 200-token owner profile (200 + 2100 = 2300 <= 2400) succeeds.
+	owner200 := strings.Repeat("o", 800) + "\n"
+	if err := knowledge.WriteOwnerProfile(knowDir, cfgDir, owner200, opts); err != nil {
+		t.Fatalf("WriteOwnerProfile(joint 2300 <= 2400): %v", err)
+	}
+	// Now WriteRule for an unconditional 200-token rule (2300 + 200 = 2500 > 2400) MUST fail with 0 disk mutations!
+	rule200 := strings.Repeat("r", 800) + "\n"
+	if err := knowledge.WriteRule(knowDir, cfgDir, "overflow-uncond", rule200, opts); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("WriteRule(joint >2400) = %v, want ErrKnowledgeBudgetExceeded", err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowDir, "rules")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rules/ dir must not be created on rejected WriteRule, stat err=%v", serr)
+	}
+	// Adding paths: frontmatter scopes the same 200-token rule out of always-on budget -> succeeds!
+	scopedRule := "---\npaths:\n  - \"internal/**/*.go\"\n---\n" + rule200
+	if err := knowledge.WriteRule(knowDir, cfgDir, "scoped-ok.md", scopedRule, opts); err != nil {
+		t.Fatalf("WriteRule(path-gated scoped-ok.md): %v", err)
+	}
+	gotScoped, err := os.ReadFile(filepath.Join(knowDir, "rules", "scoped-ok.md"))
+	if err != nil || string(gotScoped) != scopedRule {
+		t.Fatalf("scoped-ok.md mismatch: (%q, %v)", gotScoped, err)
+	}
+
+	// 3. WriteRule rejections: empty dir, whitespace content, >60 lines, invalid glob, hygiene (0 mutations).
+	if err := knowledge.WriteRule("", cfgDir, "r1", "ok\n", opts); !errors.Is(err, knowledge.ErrKnowledgeDirUnset) {
+		t.Fatalf("WriteRule(empty kdir) = %v, want ErrKnowledgeDirUnset", err)
+	}
+	if err := knowledge.WriteRule(knowDir, cfgDir, "empty-body", "   \n", opts); err == nil {
+		t.Fatal("WriteRule(whitespace) succeeded, want error")
+	}
+	if err := knowledge.WriteRule(knowDir, cfgDir, "too-long", makeNLines(61), opts); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("WriteRule(61 lines) = %v, want ErrKnowledgeBudgetExceeded", err)
+	}
+	if err := knowledge.WriteRule(knowDir, cfgDir, "bad-glob", "---\npaths:\n  - \"internal/[unclosed/*.go\"\n---\nok\n", opts); !errors.Is(err, glob.ErrInvalidGlob) {
+		t.Fatalf("WriteRule(invalid glob) = %v, want glob.ErrInvalidGlob", err)
+	}
+	if err := knowledge.WriteRule(knowDir, cfgDir, "bad-stale", "Use legacy_forbidden_api.\n", opts); !errors.Is(err, knowledge.ErrStaleTermFound) {
+		t.Fatalf("WriteRule(stale term) = %v, want ErrStaleTermFound", err)
+	}
+	rulesAfterBad, err := os.ReadDir(filepath.Join(knowDir, "rules"))
+	if err != nil || len(rulesAfterBad) != 1 || rulesAfterBad[0].Name() != "scoped-ok.md" {
+		t.Fatalf("rules/ mutated after rejected WriteRule calls: (%v, %v)", rulesAfterBad, err)
+	}
+
+	// 4. DeleteRule: config-managed-only -> ErrConfigManagedRule, missing -> os.ErrNotExist,
+	// broken relative link -> ErrBrokenMarkdownLink (0 mutations), override revert -> revertedToConfig=true,
+	// override revert violating joint budget -> ErrKnowledgeBudgetExceeded (0 mutations).
+	if _, err := knowledge.DeleteRule("", cfgDir, "scoped-ok", opts); !errors.Is(err, knowledge.ErrKnowledgeDirUnset) {
+		t.Fatalf("DeleteRule(empty kdir) = %v, want ErrKnowledgeDirUnset", err)
+	}
+	if rev, err := knowledge.DeleteRule(knowDir, cfgDir, "cfg-heavy", opts); !errors.Is(err, knowledge.ErrConfigManagedRule) || rev {
+		t.Fatalf("DeleteRule(config-managed only) = (rev=%v, err=%v), want (false, ErrConfigManagedRule)", rev, err)
+	}
+	if _, serr := os.Stat(filepath.Join(cfgDir, "rules", "cfg-heavy.md")); serr != nil {
+		t.Fatalf("config-managed rule disturbed: %v", serr)
+	}
+	if rev, err := knowledge.DeleteRule(knowDir, cfgDir, "nonexistent", opts); !errors.Is(err, os.ErrNotExist) || rev {
+		t.Fatalf("DeleteRule(missing) = (rev=%v, err=%v), want (false, os.ErrNotExist)", rev, err)
+	}
+
+	// Override cfg-heavy.md with a tiny rule in knowDir, then delete it:
+	// First grow owner profile to 500 tokens (500 + 2100 = 2600 > 2400) so reverting cfg-heavy MUST be rejected!
+	if err := knowledge.WriteRule(knowDir, cfgDir, "cfg-heavy", "Tiny override.\n", opts); err != nil {
+		t.Fatalf("WriteRule override cfg-heavy: %v", err)
+	}
+	owner500 := strings.Repeat("p", 2000) + "\n"
+	if err := knowledge.WriteOwnerProfile(knowDir, cfgDir, owner500, opts); err != nil {
+		t.Fatalf("WriteOwnerProfile(500 tok while cfg-heavy overridden): %v", err)
+	}
+	if rev, err := knowledge.DeleteRule(knowDir, cfgDir, "cfg-heavy", opts); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) || rev {
+		t.Fatalf("DeleteRule(revert breaks joint 2400 budget) = (rev=%v, err=%v), want (false, ErrKnowledgeBudgetExceeded)", rev, err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowDir, "rules", "cfg-heavy.md")); serr != nil {
+		t.Fatalf("cfg-heavy.md override removed despite budget rejection: %v", serr)
+	}
+
+	// Shrink owner profile back and add relative links to BOTH standalone scoped-ok.md and overridden cfg-heavy.md.
+	linkedOwner := "# Owner\nSee [scoped](rules/scoped-ok.md) and [heavy](rules/cfg-heavy.md).\n"
+	if err := knowledge.WriteOwnerProfile(knowDir, cfgDir, linkedOwner, opts); err != nil {
+		t.Fatalf("WriteOwnerProfile(linkedOwner): %v", err)
+	}
+	// Deleting standalone linked rule scoped-ok.md MUST fail with ErrBrokenMarkdownLink and 0 disk mutations!
+	if rev, err := knowledge.DeleteRule(knowDir, cfgDir, "scoped-ok", opts); !errors.Is(err, knowledge.ErrBrokenMarkdownLink) || rev {
+		t.Fatalf("DeleteRule(referenced standalone rule) = (rev=%v, err=%v), want (false, ErrBrokenMarkdownLink)", rev, err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowDir, "rules", "scoped-ok.md")); serr != nil {
+		t.Fatalf("referenced rule scoped-ok.md mutated after broken-link rejection: %v", serr)
+	}
+	// Deleting overridden cfg-heavy.md restores config fallback in staging so link stays valid and returns revertedToConfig=true!
+	if rev, err := knowledge.DeleteRule(knowDir, cfgDir, "cfg-heavy.md", opts); err != nil || !rev {
+		t.Fatalf("DeleteRule(overridden cfg-heavy) = (rev=%v, err=%v), want (true, nil)", rev, err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowDir, "rules", "cfg-heavy.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected knowDir cfg-heavy.md deleted, stat err=%v", serr)
+	}
+	// Remove link from owner profile, then delete standalone scoped-ok.md -> revertedToConfig=false!
+	if err := knowledge.WriteOwnerProfile(knowDir, cfgDir, "# Owner\nNo links.\n", opts); err != nil {
+		t.Fatalf("WriteOwnerProfile(unlink): %v", err)
+	}
+	if rev, err := knowledge.DeleteRule(knowDir, cfgDir, "scoped-ok", opts); err != nil || rev {
+		t.Fatalf("DeleteRule(standalone unlinked) = (rev=%v, err=%v), want (false, nil)", rev, err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowDir, "rules", "scoped-ok.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("expected scoped-ok.md deleted, stat err=%v", serr)
+	}
+}
+
+func TestKnowledgeCRUDSymlinkAndTraversalRejection(t *testing.T) {
+	opts := knowledge.LinterOptions{}
+	outsideDir := t.TempDir()
+	outsideFile := filepath.Join(outsideDir, "protected.md")
+	const protectedContent = "DO NOT MUTATE EXTERNAL FILE\n"
+	if err := os.WriteFile(outsideFile, []byte(protectedContent), 0o644); err != nil {
+		t.Fatalf("write outsideFile: %v", err)
+	}
+	outsideRulesDir := filepath.Join(outsideDir, "rules")
+	if err := os.MkdirAll(outsideRulesDir, 0o755); err != nil {
+		t.Fatalf("mkdir outsideRulesDir: %v", err)
+	}
+	outsideRuleFile := filepath.Join(outsideRulesDir, "target.md")
+	if err := os.WriteFile(outsideRuleFile, []byte(protectedContent), 0o644); err != nil {
+		t.Fatalf("write outsideRuleFile: %v", err)
+	}
+
+	// 1. Symlinked knowledgeDir rejected by WriteOwnerProfile, WriteRule, and DeleteRule.
+	symKnowDir := filepath.Join(t.TempDir(), "sym-knowledge")
+	if err := os.Symlink(outsideDir, symKnowDir); err != nil {
+		t.Fatalf("symlink symKnowDir: %v", err)
+	}
+	if err := knowledge.WriteOwnerProfile(symKnowDir, "", "# Pwn\n", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("WriteOwnerProfile(symlinked kdir) = %v, want ErrSymlinkRejected", err)
+	}
+	if err := knowledge.WriteRule(symKnowDir, "", "target", "# Pwn\n", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("WriteRule(symlinked kdir) = %v, want ErrSymlinkRejected", err)
+	}
+	if rev, err := knowledge.DeleteRule(symKnowDir, "", "target", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || rev {
+		t.Fatalf("DeleteRule(symlinked kdir) = (rev=%v, err=%v), want (false, ErrSymlinkRejected)", rev, err)
+	}
+
+	// 2. Symlinked OWNER_PROFILE.md rejected by WriteOwnerProfile.
+	kdirOwnerSym := t.TempDir()
+	if err := os.Symlink(outsideFile, filepath.Join(kdirOwnerSym, "OWNER_PROFILE.md")); err != nil {
+		t.Fatalf("symlink OWNER_PROFILE.md: %v", err)
+	}
+	if err := knowledge.WriteOwnerProfile(kdirOwnerSym, "", "# Overwrite\n", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("WriteOwnerProfile(symlinked OWNER_PROFILE.md) = %v, want ErrSymlinkRejected", err)
+	}
+
+	// 3. Symlinked rules/ dir rejected by WriteRule and DeleteRule.
+	kdirRulesSym := t.TempDir()
+	if err := os.Symlink(outsideRulesDir, filepath.Join(kdirRulesSym, "rules")); err != nil {
+		t.Fatalf("symlink rules/: %v", err)
+	}
+	if err := knowledge.WriteRule(kdirRulesSym, "", "target", "# Overwrite\n", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("WriteRule(symlinked rules/) = %v, want ErrSymlinkRejected", err)
+	}
+	if rev, err := knowledge.DeleteRule(kdirRulesSym, "", "target", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || rev {
+		t.Fatalf("DeleteRule(symlinked rules/) = (rev=%v, err=%v), want (false, ErrSymlinkRejected)", rev, err)
+	}
+
+	// 4. Symlinked rules/<name>.md file rejected by WriteRule and DeleteRule.
+	kdirFileSym := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(kdirFileSym, "rules"), 0o755); err != nil {
+		t.Fatalf("mkdir rules: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(kdirFileSym, "rules", "symrule.md")); err != nil {
+		t.Fatalf("symlink symrule.md: %v", err)
+	}
+	if err := knowledge.WriteRule(kdirFileSym, "", "symrule", "# Overwrite\n", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("WriteRule(symlinked rule file) = %v, want ErrSymlinkRejected", err)
+	}
+	if rev, err := knowledge.DeleteRule(kdirFileSym, "", "symrule", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || rev {
+		t.Fatalf("DeleteRule(symlinked rule file) = (rev=%v, err=%v), want (false, ErrSymlinkRejected)", rev, err)
+	}
+
+	// 5. Path traversal names rejected by WriteRule and DeleteRule with ErrInvalidRuleName and 0 mutations.
+	kdirTrav := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(kdirTrav, "rules"), 0o755); err != nil {
+		t.Fatalf("mkdir kdirTrav/rules: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(kdirTrav, "OWNER_PROFILE.md"), []byte(protectedContent), 0o644); err != nil {
+		t.Fatalf("write kdirTrav/OWNER_PROFILE.md: %v", err)
+	}
+	for _, badName := range []string{"../OWNER_PROFILE", "../OWNER_PROFILE.md", `..\OWNER_PROFILE`, "sub/rule", ".hidden", "a..b", "bad\x00"} {
+		if err := knowledge.WriteRule(kdirTrav, "", badName, "# Traversal\n", opts); !errors.Is(err, knowledge.ErrInvalidRuleName) {
+			t.Fatalf("WriteRule(%q) = %v, want ErrInvalidRuleName", badName, err)
+		}
+		if rev, err := knowledge.DeleteRule(kdirTrav, "", badName, opts); !errors.Is(err, knowledge.ErrInvalidRuleName) || rev {
+			t.Fatalf("DeleteRule(%q) = (rev=%v, err=%v), want (false, ErrInvalidRuleName)", badName, rev, err)
+		}
+	}
+
+	// Verify 0 mutations to all protected targets.
+	for _, checkPath := range []string{outsideFile, outsideRuleFile, filepath.Join(kdirTrav, "OWNER_PROFILE.md")} {
+		data, err := os.ReadFile(checkPath)
+		if err != nil || string(data) != protectedContent {
+			t.Fatalf("protected file %s mutated: (%q, %v)", checkPath, data, err)
+		}
+	}
+	if _, serr := os.Stat(filepath.Join(outsideDir, "OWNER_PROFILE.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("outsideDir unexpectedly gained OWNER_PROFILE.md: %v", serr)
 	}
 }
