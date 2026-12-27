@@ -2,6 +2,7 @@ package flow
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,8 +16,10 @@ import (
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/gitlock"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/oklog/ulid/v2"
 )
@@ -425,6 +428,9 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 		}
 	}
 	hadFailure := false
+	var lastFailMsg string
+	var lastStrikes int
+	var lastRepairSID string
 	for {
 		out, berr := e.backend.SubmitOrRun(ctx, gate.ExecRequest{
 			JobID:        ulid.Make().String(),
@@ -443,6 +449,9 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 		switch out.Status {
 		case gate.ExecStatusPassed:
 			if hadFailure {
+				if terr := e.recordFlowRepairTelemetry(context.Background(), runID, spec, lastFailMsg, lastStrikes, lastRepairSID); terr != nil {
+					return NodeOutcome{Status: "failed", ErrSummary: terr.Error(), Err: terr}
+				}
 				return NodeOutcome{Status: "superseded_done"}
 			}
 			return NodeOutcome{Status: "done"}
@@ -461,6 +470,8 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 			if rerr != nil {
 				return NodeOutcome{Status: "failed", ErrSummary: msg, Err: rerr, AlreadyRecorded: true}
 			}
+			lastFailMsg = msg
+			lastStrikes = strikes
 			if !e.autoRepair || strikes >= 3 || e.agents == nil || ctx.Err() != nil {
 				return NodeOutcome{
 					Status:          "failed",
@@ -469,17 +480,74 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 					AlreadyRecorded: true,
 				}
 			}
+			repairSID := flowExecSessionID(runID, spec.ID+"-repair")
+			repairTurnSeq := max(strikes, 1)
+			repairPrompt := fmt.Sprintf("Repair failed exec node %s (strike %d/3):\n%s", spec.ID, strikes, msg)
+			var projPtr *string
+			if spec.ProjectID != "" {
+				p := spec.ProjectID
+				projPtr = &p
+			}
+			var preSnap *ship.PreTurnSnapshot
+			var afterCalled bool
+			var captureRepairCP func(cbCtx context.Context, res AgentNodeResult) error
+			if e.checkpoints != nil && execWT != "" {
+				snap, serr := e.checkpoints.CapturePreTurn(ctx, ship.PreTurnRequest{
+					SessionID:        repairSID,
+					PrimaryProjectID: projPtr,
+					WorktreePath:     execWT,
+					TurnSeq:          repairTurnSeq,
+				})
+				if serr != nil {
+					if ctx.Err() != nil {
+						return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: ctx.Err()}
+					}
+					if !errors.Is(serr, ship.ErrGitCommandFailed) {
+						return NodeOutcome{Status: "failed", ErrSummary: serr.Error(), Err: serr, AlreadyRecorded: true}
+					}
+				} else {
+					preSnap = &snap
+				}
+				captureRepairCP = func(cbCtx context.Context, res AgentNodeResult) error {
+					afterCalled = true
+					if e.store == nil {
+						return nil
+					}
+					targetSID := strings.TrimSpace(res.SessionID)
+					if targetSID == "" {
+						targetSID = repairSID
+					}
+					exists, eerr := e.sessionExists(cbCtx, targetSID)
+					if eerr != nil || !exists {
+						return eerr
+					}
+					_, cerr := e.checkpoints.CaptureCheckpoint(cbCtx, ship.CaptureCheckpointRequest{
+						SessionID:        targetSID,
+						PrimaryProjectID: projPtr,
+						WorktreePath:     execWT,
+						TurnSeq:          repairTurnSeq,
+						UserPromptRaw:    repairPrompt,
+						PreSnapshot:      preSnap,
+					})
+					return cerr
+				}
+			}
+			lastRepairSID = repairSID
 			repRes, agentErr := e.agents.RunAgentNode(ctx, AgentNodeRequest{
 				RunID:        runID,
 				NodeID:       spec.ID + "-repair",
 				ProjectID:    spec.ProjectID,
 				WorktreePath: execWT,
-				SessionID:    flowExecSessionID(runID, spec.ID+"-repair"),
-				Prompt:       fmt.Sprintf("Repair failed exec node %s (strike %d/3):\n%s", spec.ID, strikes, msg),
+				SessionID:    repairSID,
+				Prompt:       repairPrompt,
 				Attempt:      strikes,
 				ErrorExcerpt: msg,
 				Strikes:      strikes,
+				AfterTurn:    captureRepairCP,
 			})
+			if strings.TrimSpace(repRes.SessionID) != "" {
+				lastRepairSID = strings.TrimSpace(repRes.SessionID)
+			}
 			if ctx.Err() != nil {
 				return NodeOutcome{Status: "canceled", ErrSummary: "canceled", Err: ctx.Err()}
 			}
@@ -491,8 +559,107 @@ func (x *execNodeExecutor) Execute(ctx context.Context, nctx NodeExecContext) No
 					AlreadyRecorded: true,
 				}
 			}
+			if captureRepairCP != nil && !afterCalled {
+				if cerr := captureRepairCP(context.Background(), repRes); cerr != nil {
+					return NodeOutcome{
+						Status:          "failed",
+						ErrSummary:      cerr.Error(),
+						Err:             fmt.Errorf("flow: exec node %s repair checkpoint: %w", spec.ID, cerr),
+						AlreadyRecorded: true,
+					}
+				}
+			}
 		}
 	}
+}
+
+func (e *FlowEngine) recordFlowRepairTelemetry(ctx context.Context, runID string, spec NodeSpec, lastFailMsg string, lastStrikes int, lastRepairSID string) error {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	repairExists := false
+	if strings.TrimSpace(lastRepairSID) != "" {
+		exists, eerr := e.sessionExists(ctx, lastRepairSID)
+		if eerr != nil {
+			return eerr
+		}
+		if exists {
+			repairExists = true
+			if _, uerr := e.store.Writer().ExecContext(ctx, `
+				UPDATE checkpoints SET verification_status = 'passed'
+				WHERE session_id = ? AND turn_seq = (SELECT MAX(turn_seq) FROM checkpoints WHERE session_id = ?);`,
+				lastRepairSID, lastRepairSID,
+			); uerr != nil {
+				return fmt.Errorf("flow: mark repair checkpoint passed for %s: %w", lastRepairSID, uerr)
+			}
+		}
+	}
+
+	targetSID := ""
+	if repairExists {
+		targetSID = lastRepairSID
+	} else {
+		var originSID sql.NullString
+		qerr := e.store.Reader().QueryRowContext(ctx,
+			`SELECT origin_session_id FROM flow_runs WHERE id = ?;`, runID,
+		).Scan(&originSID)
+		if qerr != nil && !errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("flow: query origin_session_id for %s: %w", runID, qerr)
+		}
+		if originSID.Valid {
+			cand := strings.TrimSpace(originSID.String)
+			if cand != "" {
+				originExists, oerr := e.sessionExists(ctx, cand)
+				if oerr != nil {
+					return oerr
+				}
+				if originExists {
+					targetSID = cand
+				}
+			}
+		}
+	}
+	if targetSID == "" {
+		return nil
+	}
+
+	excerpt := procutil.TruncateUTF8Bytes(strings.TrimSpace(lastFailMsg), 512)
+	turnSeq := max(lastStrikes, 1)
+	payloadBytes, merr := json.Marshal(struct {
+		RunID           string `json:"run_id"`
+		NodeID          string `json:"node_id"`
+		ProjectID       string `json:"project_id"`
+		Cmd             string `json:"cmd"`
+		Strikes         int    `json:"strikes"`
+		ErrorExcerpt    string `json:"error_excerpt"`
+		RepairSessionID string `json:"repair_session_id"`
+	}{
+		RunID:           runID,
+		NodeID:          spec.ID,
+		ProjectID:       spec.ProjectID,
+		Cmd:             spec.PromptSpec,
+		Strikes:         lastStrikes,
+		ErrorExcerpt:    excerpt,
+		RepairSessionID: lastRepairSID,
+	})
+	if merr != nil {
+		return fmt.Errorf("flow: marshal flow_repair payload: %w", merr)
+	}
+	payloadStr := string(payloadBytes)
+	summary := fmt.Sprintf("flow exec node %s repaired after %d strike(s)", spec.ID, lastStrikes)
+	if _, ierr := e.store.InsertEvent(ctx, db.EventRecord{
+		SessionID:         targetSID,
+		TurnSeq:           turnSeq,
+		Layer:             2,
+		Kind:              "flow_repair",
+		SummaryText:       summary,
+		ErrorOrCmdExcerpt: excerpt,
+		PayloadJSON:       &payloadStr,
+		CreatedAt:         e.clock.Now().Unix(),
+	}); ierr != nil && !errors.Is(ierr, db.ErrSessionNotFound) {
+		return fmt.Errorf("flow: insert flow_repair event: %w", ierr)
+	}
+	return nil
 }
 
 func (x *execNodeExecutor) Steer(_ context.Context, _ string, nv NodeView, _ string) (acp.DeliveryResult, error) {
