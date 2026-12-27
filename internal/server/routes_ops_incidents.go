@@ -452,6 +452,16 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 		"kept_base":     summary.KeepBase,
 		"lint_failed":   summary.LintFailedCount,
 		"proposals":     createdProposals,
+		"signals_seen": map[string]int{
+			"review_findings": summary.ReviewFindingsSeen,
+			"gate_recoveries": summary.GateRecoveriesSeen,
+			"tool_failures":   summary.ToolFailuresSeen,
+			"human_unlocks":   summary.HumanUnlocksSeen,
+			"visual_failures": summary.VisualFailuresSeen,
+			"handoff_errors":  summary.HandoffErrorsSeen,
+			"flow_repairs":    summary.FlowRepairsSeen,
+			"rollbacks":       summary.RollbacksSeen,
+		},
 	})
 }
 
@@ -483,8 +493,19 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 	switch p.TargetKind {
 	case "fact":
 		factKind := "hypothesis"
-		if p.SourceKind == "review_finding" {
-			factKind = "review_lesson"
+		if _, parsedMeta := knowledge.ParseStructuredFactLine(p.ProposedContent); parsedMeta.Kind != "" {
+			factKind = parsedMeta.Kind
+		} else {
+			switch p.SourceKind {
+			case "review_finding":
+				factKind = "review_lesson"
+			case "gate_recovery", "three_strike", "human_unlock", "visual_failure", "post_apply_rollback", "flow_repair":
+				factKind = "invariant"
+			default:
+				if p.Dimension == "INV" {
+					factKind = "invariant"
+				}
+			}
 		}
 		meta := knowledge.FactMetadata{
 			Cue:         p.Cue,

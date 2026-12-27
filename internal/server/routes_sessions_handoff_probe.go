@@ -76,6 +76,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var replyText string
+	var matchedIntent string
 	var shouldRunProbe bool
 	if hasReplyID {
 		var matched *mcp.QuickReply
@@ -105,6 +106,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 		replyText = matched.ReplyText
+		matchedIntent = matched.Intent
 		shouldRunProbe = matched.RunVerifyProbe
 	} else {
 		if req.RunVerifyProbe != nil && *req.RunVerifyProbe {
@@ -112,6 +114,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		replyText = strings.TrimSpace(req.FreeText)
+		matchedIntent = "free_text"
 		shouldRunProbe = false
 	}
 
@@ -173,6 +176,24 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Step 5: Direct non-shell execution of validated probe argv (never /bin/sh -c).
+	cardID := card.CardID
+	if strings.TrimSpace(cardID) == "" {
+		cardID = req.CardID
+	}
+	var replyPayloadJSON *string
+	if b, merr := json.Marshal(map[string]any{
+		"card_id":      cardID,
+		"card_title":   card.Title,
+		"reply_id":     req.ReplyID,
+		"intent":       matchedIntent,
+		"is_free_text": hasFreeText,
+	}); merr != nil {
+		s.reportErr(merr)
+	} else {
+		pj := string(b)
+		replyPayloadJSON = &pj
+	}
+
 	resp := map[string]any{
 		"card_id":    req.CardID,
 		"status":     "answered",
@@ -193,6 +214,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 				Layer:       1,
 				Kind:        "handoff_reply",
 				SummaryText: replyText,
+				PayloadJSON: replyPayloadJSON,
 				CreatedAt:   nowUnix,
 			}); eerr != nil {
 				s.reportErr(eerr)
@@ -201,7 +223,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 			s.writeJSON(w, http.StatusOK, resp)
 			return
 		}
-		s.dispatchHandoffReplyTurn(ctx, row, replyText, replyText, false, "", nowUnix, resp)
+		s.dispatchHandoffReplyTurn(ctx, row, replyText, replyText, replyPayloadJSON, false, "", nowUnix, resp)
 		s.writeJSON(w, http.StatusOK, resp)
 		return
 	}
@@ -243,6 +265,18 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 		); uerr != nil {
 			s.reportErr(uerr)
 		}
+		var probePayloadJSON *string
+		if b, merr := json.Marshal(map[string]any{
+			"kind":       "handoff_verify_probe",
+			"card_id":    cardID,
+			"card_title": card.Title,
+			"exit_code":  probeRes.ExitCode,
+		}); merr != nil {
+			s.reportErr(merr)
+		} else {
+			pj := string(b)
+			probePayloadJSON = &pj
+		}
 		summary := fmt.Sprintf("verify_probe failed (exit %d): %s", probeRes.ExitCode, excerpt)
 		if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
 			SessionID:         sessionID,
@@ -250,6 +284,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 			Layer:             1,
 			Kind:              "probe_result",
 			SummaryText:       summary,
+			PayloadJSON:       probePayloadJSON,
 			ErrorOrCmdExcerpt: excerpt,
 			CreatedAt:         nowUnix,
 		}); eerr != nil {
@@ -272,6 +307,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 				Layer:       1,
 				Kind:        "handoff_reply",
 				SummaryText: replyText,
+				PayloadJSON: replyPayloadJSON,
 				CreatedAt:   nowUnix,
 			}); eerr != nil {
 				s.reportErr(eerr)
@@ -292,7 +328,7 @@ func (s *Server) handleHandoffReply(w http.ResponseWriter, r *http.Request) {
 			if trimmedStdout != "" {
 				dispatchPrompt = fmt.Sprintf("%s\n\n[verify_probe passed (exit 0)]: %s", replyText, trimmedStdout)
 			}
-			s.dispatchHandoffReplyTurn(ctx, row, dispatchPrompt, replyText, true, trimmedStdout, nowUnix, resp)
+			s.dispatchHandoffReplyTurn(ctx, row, dispatchPrompt, replyText, replyPayloadJSON, true, trimmedStdout, nowUnix, resp)
 		}
 	}
 	s.writeJSON(w, http.StatusOK, resp)
@@ -302,6 +338,7 @@ func (s *Server) dispatchHandoffReplyTurn(
 	ctx context.Context,
 	row sessionRow,
 	dispatchPrompt, replyText string,
+	replyPayloadJSON *string,
 	probeRan bool,
 	probeStdout string,
 	nowUnix int64,
@@ -314,6 +351,7 @@ func (s *Server) dispatchHandoffReplyTurn(
 			Layer:       1,
 			Kind:        "handoff_reply",
 			SummaryText: replyText,
+			PayloadJSON: replyPayloadJSON,
 			CreatedAt:   nowUnix,
 		}); eerr != nil {
 			s.reportErr(eerr)
