@@ -3688,3 +3688,225 @@ func TestReflectRollbacksHandoffErrorsFlowRepairsAndReplanBoost(t *testing.T) {
 		t.Fatalf("expected idempotent replay (KeepBase=true, inserted=0, deduped=6), got %+v", sum2)
 	}
 }
+
+func TestLocalExecutorSetConcurrencyLimitsLive(t *testing.T) {
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2026, 12, 27, 12, 0, 0, 0, time.UTC))
+	base, _, _, _, _ := setupGateEnv(t, clock)
+
+	startedCh := make(chan string, 16)
+	queuedCh := make(chan string, 16)
+	ex := NewLocalExecutor(config.ExecutionConfig{
+		LightConcurrency:  1,
+		HeavyConcurrency:  1,
+		QueueWaitTimeoutS: 600,
+		SyncExecTimeoutS:  600,
+		ActivityTimeoutS:  600,
+	},
+		WithLocalClock(clock),
+		WithLocalHooks(ExecutorHooks{
+			OnQueued:  func(jobID, _ string) { queuedCh <- jobID },
+			OnStarted: func(jobID, _ string, _ int) { startedCh <- jobID },
+		}),
+	)
+
+	awaitStr := func(label string, ch <-chan string) string {
+		t.Helper()
+		select {
+		case v := <-ch:
+			return v
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+			return ""
+		}
+	}
+	type jobResult struct {
+		out ExecOutcome
+		err error
+	}
+	launch := func(runCtx context.Context, req ExecRequest) chan jobResult {
+		done := make(chan jobResult, 1)
+		go func() {
+			out, err := ex.SubmitOrRun(runCtx, req)
+			done <- jobResult{out: out, err: err}
+		}()
+		return done
+	}
+	awaitJob := func(label string, ch <-chan jobResult) jobResult {
+		t.Helper()
+		select {
+		case res := <-ch:
+			return res
+		case <-time.After(5 * time.Second):
+			t.Fatalf("timed out waiting for %s", label)
+			return jobResult{}
+		}
+	}
+
+	if l, h := ex.ConcurrencyLimits(); l != 1 || h != 1 {
+		t.Fatalf("initial ConcurrencyLimits = (%d, %d), want (1, 1)", l, h)
+	}
+	ex.SetConcurrencyLimits(0, -1)
+	if l, h := ex.ConcurrencyLimits(); l != 1 || h != 1 {
+		t.Fatalf("non-positive SetConcurrencyLimits mutated limits: (%d, %d), want (1, 1)", l, h)
+	}
+
+	// 1. Live increase (1 -> 2): queued job-2 immediately unblocks and completes BEFORE job-1 is released.
+	fifo1 := filepath.Join(base, "live-inc-1.fifo")
+	makeFIFO(t, fifo1)
+	job1Done := launch(ctx, ExecRequest{JobID: "job-1", SessionID: "s-live", Cmd: "cat " + fifo1, LockClass: "light"})
+	if got := awaitStr("job-1 started", startedCh); got != "job-1" {
+		t.Fatalf("started = %q, want job-1", got)
+	}
+
+	job2Done := launch(ctx, ExecRequest{JobID: "job-2", SessionID: "s-live", Cmd: "echo job2-ok", LockClass: "light"})
+	if got := awaitStr("job-2 queued", queuedCh); got != "job-2" {
+		t.Fatalf("queued = %q, want job-2", got)
+	}
+	select {
+	case id := <-startedCh:
+		t.Fatalf("job %q started before SetConcurrencyLimits(2, 2)", id)
+	default:
+	}
+
+	ex.SetConcurrencyLimits(2, 2)
+	if l, h := ex.ConcurrencyLimits(); l != 2 || h != 2 {
+		t.Fatalf("after SetConcurrencyLimits(2, 2) = (%d, %d), want (2, 2)", l, h)
+	}
+	if got := awaitStr("job-2 started", startedCh); got != "job-2" {
+		t.Fatalf("started = %q, want job-2", got)
+	}
+	j2 := awaitJob("job-2 completion", job2Done)
+	if j2.err != nil || j2.out.Status != ExecStatusPassed || j2.out.ExitCode != 0 || strings.TrimSpace(j2.out.Output) != "job2-ok" {
+		t.Fatalf("job-2 outcome = (%+v, %v), want passed with job2-ok", j2.out, j2.err)
+	}
+	select {
+	case res := <-job1Done:
+		t.Fatalf("job-1 completed unexpectedly before fifo1 release: %+v", res)
+	default:
+	}
+	releaseFIFO(t, fifo1)
+	if j1 := awaitJob("job-1 completion", job1Done); j1.err != nil || j1.out.Status != ExecStatusPassed || j1.out.ExitCode != 0 {
+		t.Fatalf("job-1 outcome = (%+v, %v), want passed", j1.out, j1.err)
+	}
+
+	// 2. Live decrease (2 -> 1) while 2 light jobs run: Release() and subsequent jobs must not break or deadlock.
+	fifoA, fifoB := filepath.Join(base, "live-dec-a.fifo"), filepath.Join(base, "live-dec-b.fifo")
+	makeFIFO(t, fifoA)
+	makeFIFO(t, fifoB)
+	dec1Done := launch(ctx, ExecRequest{JobID: "dec-1", SessionID: "s-dec", Cmd: "cat " + fifoA, LockClass: "light"})
+	dec2Done := launch(ctx, ExecRequest{JobID: "dec-2", SessionID: "s-dec", Cmd: "cat " + fifoB, LockClass: "light"})
+	seenDec := map[string]bool{awaitStr("dec start 1", startedCh): true, awaitStr("dec start 2", startedCh): true}
+	if !seenDec["dec-1"] || !seenDec["dec-2"] {
+		t.Fatalf("expected dec-1 and dec-2 started, got %v", seenDec)
+	}
+
+	ex.SetConcurrencyLimits(1, 1)
+	if l, h := ex.ConcurrencyLimits(); l != 1 || h != 1 {
+		t.Fatalf("after SetConcurrencyLimits(1, 1) = (%d, %d), want (1, 1)", l, h)
+	}
+	dec3Done := launch(ctx, ExecRequest{JobID: "dec-3", SessionID: "s-dec", Cmd: "echo dec3-ok", LockClass: "light"})
+	if got := awaitStr("dec-3 queued", queuedCh); got != "dec-3" {
+		t.Fatalf("queued = %q, want dec-3", got)
+	}
+
+	// Releasing dec-1 drops inUse 2 -> 1 (still == limit 1), so dec-3 must stay queued until dec-2 finishes.
+	releaseFIFO(t, fifoA)
+	if d1 := awaitJob("dec-1 completion", dec1Done); d1.err != nil || d1.out.Status != ExecStatusPassed {
+		t.Fatalf("dec-1 outcome = (%+v, %v), want passed", d1.out, d1.err)
+	}
+	select {
+	case id := <-startedCh:
+		t.Fatalf("job %q started while dec-2 still held limit=1", id)
+	default:
+	}
+
+	releaseFIFO(t, fifoB)
+	if d2 := awaitJob("dec-2 completion", dec2Done); d2.err != nil || d2.out.Status != ExecStatusPassed {
+		t.Fatalf("dec-2 outcome = (%+v, %v), want passed", d2.out, d2.err)
+	}
+	if got := awaitStr("dec-3 started", startedCh); got != "dec-3" {
+		t.Fatalf("started = %q, want dec-3", got)
+	}
+	if d3 := awaitJob("dec-3 completion", dec3Done); d3.err != nil || d3.out.Status != ExecStatusPassed || strings.TrimSpace(d3.out.Output) != "dec3-ok" {
+		t.Fatalf("dec-3 outcome = (%+v, %v), want passed with dec3-ok", d3.out, d3.err)
+	}
+	subOut, subErr := ex.SubmitOrRun(ctx, ExecRequest{JobID: "dec-4", SessionID: "s-dec", Cmd: "echo dec4-ok", LockClass: "light"})
+	if subErr != nil || subOut.Status != ExecStatusPassed || strings.TrimSpace(subOut.Output) != "dec4-ok" {
+		t.Fatalf("dec-4 outcome = (%+v, %v), want passed", subOut, subErr)
+	}
+	if got := awaitStr("dec-4 started", startedCh); got != "dec-4" {
+		t.Fatalf("started = %q, want dec-4", got)
+	}
+	ex.lightSem.mu.Lock()
+	lightInUse := ex.lightSem.inUse
+	ex.lightSem.mu.Unlock()
+	if lightInUse != 0 {
+		t.Fatalf("lightSem.inUse after all jobs completed = %d, want 0", lightInUse)
+	}
+
+	// 3. Canceled ctx returns immediately from dynamicSem.Acquire (pre-canceled & blocked) and queued SubmitOrRun.
+	sem := newDynamicSem(1)
+	preCanceled, cancelPre := context.WithCancel(ctx)
+	cancelPre()
+	if err := sem.Acquire(preCanceled); !errors.Is(err, context.Canceled) {
+		t.Fatalf("pre-canceled Acquire err = %v, want context.Canceled", err)
+	}
+	sem.mu.Lock()
+	semInUse := sem.inUse
+	sem.mu.Unlock()
+	if semInUse != 0 {
+		t.Fatalf("pre-canceled Acquire leaked slot: inUse = %d, want 0", semInUse)
+	}
+	if err := sem.Acquire(ctx); err != nil {
+		t.Fatalf("initial sem.Acquire: %v", err)
+	}
+	waitCtx, cancelWait := context.WithCancel(ctx)
+	entered := make(chan struct{})
+	acqErrCh := make(chan error, 1)
+	go func() {
+		close(entered)
+		acqErrCh <- sem.Acquire(waitCtx)
+	}()
+	<-entered
+	cancelWait()
+	select {
+	case err := <-acqErrCh:
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("blocked Acquire cancel err = %v, want context.Canceled", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for canceled dynamicSem.Acquire")
+	}
+	sem.Release()
+	if err := sem.Acquire(ctx); err != nil {
+		t.Fatalf("subsequent sem.Acquire after canceled waiter: %v", err)
+	}
+	sem.Release()
+
+	fifoCancel := filepath.Join(base, "live-cancel.fifo")
+	makeFIFO(t, fifoCancel)
+	holdCancelDone := launch(ctx, ExecRequest{JobID: "hold-cancel", SessionID: "s-can", Cmd: "cat " + fifoCancel, LockClass: "light"})
+	if got := awaitStr("hold-cancel started", startedCh); got != "hold-cancel" {
+		t.Fatalf("started = %q, want hold-cancel", got)
+	}
+	qCtx, cancelQ := context.WithCancel(ctx)
+	qCancelDone := launch(qCtx, ExecRequest{JobID: "queued-cancel", SessionID: "s-can", Cmd: "echo never", LockClass: "light"})
+	if got := awaitStr("queued-cancel queued", queuedCh); got != "queued-cancel" {
+		t.Fatalf("queued = %q, want queued-cancel", got)
+	}
+	cancelQ()
+	if qc := awaitJob("queued-cancel completion", qCancelDone); !errors.Is(qc.err, context.Canceled) || qc.out.Status != ExecStatusCanceled {
+		t.Fatalf("queued-cancel outcome = (%+v, %v), want canceled/context.Canceled", qc.out, qc.err)
+	}
+	releaseFIFO(t, fifoCancel)
+	if hc := awaitJob("hold-cancel completion", holdCancelDone); hc.err != nil || hc.out.Status != ExecStatusPassed {
+		t.Fatalf("hold-cancel outcome = (%+v, %v), want passed", hc.out, hc.err)
+	}
+
+	router := &ExecutionRouter{Local: ex}
+	router.SetConcurrencyLimits(3, 2)
+	if l, h := ex.ConcurrencyLimits(); l != 3 || h != 2 {
+		t.Fatalf("after ExecutionRouter.SetConcurrencyLimits(3, 2) = (%d, %d), want (3, 2)", l, h)
+	}
+}

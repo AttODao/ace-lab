@@ -1355,7 +1355,10 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.CodeWrap != want.CodeWrap ||
 		got.HideFlowSessions != want.HideFlowSessions ||
 		got.NotifyBrowser != want.NotifyBrowser ||
-		got.NotifySound != want.NotifySound {
+		got.NotifySound != want.NotifySound ||
+		got.MaxWarmWorkers != want.MaxWarmWorkers ||
+		got.LightConcurrency != want.LightConcurrency ||
+		got.HeavyConcurrency != want.HeavyConcurrency {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
 	if got.FeatureModels == nil {
@@ -1764,5 +1767,96 @@ func TestResolveFeatureBindingFallbacks(t *testing.T) {
 				}
 			})
 		}
+	})
+}
+
+func TestUserSettingsConcurrencyValidation(t *testing.T) {
+	t.Run("DefaultUserSettings concurrency defaults are zero", func(t *testing.T) {
+		got := DefaultUserSettings()
+		if got.MaxWarmWorkers != 0 || got.LightConcurrency != 0 || got.HeavyConcurrency != 0 {
+			t.Fatalf("DefaultUserSettings concurrency = (%d, %d, %d), want (0, 0, 0)",
+				got.MaxWarmWorkers, got.LightConcurrency, got.HeavyConcurrency)
+		}
+		if MaxUserWarmWorkers != 16 || MaxUserLightConcurrency != 16 || MaxUserHeavyConcurrency != 4 {
+			t.Fatalf("concurrency max bounds = (%d, %d, %d), want (16, 16, 4)",
+				MaxUserWarmWorkers, MaxUserLightConcurrency, MaxUserHeavyConcurrency)
+		}
+	})
+
+	t.Run("validators exact boundary values", func(t *testing.T) {
+		validators := []struct {
+			name string
+			fn   func(int) bool
+			max  int
+		}{
+			{"IsValidMaxWarmWorkers", IsValidMaxWarmWorkers, MaxUserWarmWorkers},
+			{"IsValidLightConcurrency", IsValidLightConcurrency, MaxUserLightConcurrency},
+			{"IsValidHeavyConcurrency", IsValidHeavyConcurrency, MaxUserHeavyConcurrency},
+		}
+		for _, v := range validators {
+			t.Run(v.name, func(t *testing.T) {
+				cases := []struct {
+					in   int
+					want bool
+				}{
+					{-100, false},
+					{-1, false},
+					{0, true},
+					{1, true},
+					{v.max - 1, true},
+					{v.max, true},
+					{v.max + 1, false},
+					{v.max + 100, false},
+				}
+				for _, tc := range cases {
+					if got := v.fn(tc.in); got != tc.want {
+						t.Fatalf("%s(%d) = %v, want %v", v.name, tc.in, got, tc.want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("NormalizeUserSettings resets out-of-range and preserves valid values", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			inWarm    int
+			inLight   int
+			inHeavy   int
+			wantWarm  int
+			wantLight int
+			wantHeavy int
+		}{
+			{"all zeros inherited", 0, 0, 0, 0, 0, 0},
+			{"all min positive preserved", 1, 1, 1, 1, 1, 1},
+			{"all max bounds preserved", MaxUserWarmWorkers, MaxUserLightConcurrency, MaxUserHeavyConcurrency, MaxUserWarmWorkers, MaxUserLightConcurrency, MaxUserHeavyConcurrency},
+			{"all negative reset to zero", -1, -5, -1, 0, 0, 0},
+			{"all above max reset to zero", MaxUserWarmWorkers + 1, MaxUserLightConcurrency + 1, MaxUserHeavyConcurrency + 1, 0, 0, 0},
+			{"mixed valid warm with invalid light and heavy", MaxUserWarmWorkers, MaxUserLightConcurrency + 1, -1, MaxUserWarmWorkers, 0, 0},
+			{"mixed invalid warm with valid light and heavy", -1, 6, MaxUserHeavyConcurrency, 0, 6, MaxUserHeavyConcurrency},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				in := DefaultUserSettings()
+				in.Theme = "tokyo-night"
+				in.MaxWarmWorkers = tc.inWarm
+				in.LightConcurrency = tc.inLight
+				in.HeavyConcurrency = tc.inHeavy
+
+				got := NormalizeUserSettings(in)
+				want := DefaultUserSettings()
+				want.Theme = "tokyo-night"
+				want.MaxWarmWorkers = tc.wantWarm
+				want.LightConcurrency = tc.wantLight
+				want.HeavyConcurrency = tc.wantHeavy
+				assertUserSettingsEqual(t, got, want)
+			})
+		}
+
+		orig := DefaultUserSettings()
+		orig.MaxWarmWorkers = 5
+		orig.LightConcurrency = 8
+		orig.HeavyConcurrency = 2
+		assertUserSettingsEqual(t, CloneUserSettings(orig), orig)
 	})
 }

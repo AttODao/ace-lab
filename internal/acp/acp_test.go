@@ -5983,3 +5983,234 @@ func TestPreToolUseDenialPersistenceAndPerTurnCap(t *testing.T) {
 		t.Fatalf("unseeded session tool_failure count = %d, want 0", len(got))
 	}
 }
+
+func TestWorkerManagerSetMaxWarmWorkersLiveEviction(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("evicts excess idle drivers immediately on SetMaxWarmWorkers", func(t *testing.T) {
+		_, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 27, 10, 0, 0, 0, time.UTC))
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithManagerLimits(3, 600*time.Second, 1800*time.Second, 200*time.Millisecond, 1800*time.Millisecond),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if got := mgr.MaxWarmWorkers(); got != 3 {
+			t.Fatalf("initial MaxWarmWorkers = %d, want 3", got)
+		}
+		spec := config.EngineSpec{Command: fakeACPBinPath}
+		for _, sid := range []string{"s-warm-1", "s-warm-2", "s-warm-3"} {
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID: sid, EngineID: "fake", EngineSpec: spec, ModelID: "m1",
+				RoleID: config.RoleImplementer, Profile: defaultProfile(),
+				WorktreePath: worktree, RuntimeDir: runtimeDir,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", sid, err)
+			}
+		}
+
+		pids := make([]int, 3)
+		for i, sid := range []string{"s-warm-1", "s-warm-2", "s-warm-3"} {
+			if i > 0 {
+				fc.Advance(10 * time.Second)
+			}
+			if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "warm " + sid}); err != nil {
+				t.Fatalf("RunTurn %s: %v", sid, err)
+			}
+			pids[i] = mgr.WorkerPID(sid)
+		}
+		if pids[0] <= 0 || pids[1] <= 0 || pids[2] <= 0 || pids[0] == pids[1] || pids[1] == pids[2] || pids[0] == pids[2] {
+			t.Fatalf("expected 3 distinct positive PIDs, got %v", pids)
+		}
+		if mgr.ActiveWarmWorkers() != 3 || mgr.MaxWarmWorkers() != 3 {
+			t.Fatalf("before decrease = (active=%d, max=%d), want (3, 3)", mgr.ActiveWarmWorkers(), mgr.MaxWarmWorkers())
+		}
+
+		// Non-positive updates are ignored without evicting warm drivers.
+		mgr.SetMaxWarmWorkers(0)
+		mgr.SetMaxWarmWorkers(-2)
+		if mgr.ActiveWarmWorkers() != 3 || mgr.MaxWarmWorkers() != 3 {
+			t.Fatalf("after non-positive SetMaxWarmWorkers = (active=%d, max=%d), want (3, 3)", mgr.ActiveWarmWorkers(), mgr.MaxWarmWorkers())
+		}
+
+		// Decreasing maxWarm from 3 to 1 immediately evicts the 2 oldest idle drivers (s-warm-1, s-warm-2).
+		mgr.SetMaxWarmWorkers(1)
+		if mgr.MaxWarmWorkers() != 1 || mgr.ActiveWarmWorkers() != 1 {
+			t.Fatalf("after SetMaxWarmWorkers(1) = (active=%d, max=%d), want (1, 1)", mgr.ActiveWarmWorkers(), mgr.MaxWarmWorkers())
+		}
+		if mgr.WorkerPID("s-warm-1") != 0 || mgr.WorkerPID("s-warm-2") != 0 || mgr.WorkerPID("s-warm-3") != pids[2] {
+			t.Fatalf("unexpected PIDs after eviction: s1=%d s2=%d s3=%d (want 0, 0, %d)",
+				mgr.WorkerPID("s-warm-1"), mgr.WorkerPID("s-warm-2"), mgr.WorkerPID("s-warm-3"), pids[2])
+		}
+		requireEventuallyESRCH(t, pids[0], 500*time.Millisecond)
+		requireEventuallyESRCH(t, pids[1], 500*time.Millisecond)
+		if err := syscall.Kill(pids[2], 0); err != nil {
+			t.Fatalf("retained s-warm-3 pid %d not alive: %v", pids[2], err)
+		}
+	})
+
+	t.Run("does not kill actively running turns and updates maxWarm under race", func(t *testing.T) {
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		fc := config.NewFakeClock(time.Date(2026, 12, 27, 11, 0, 0, 0, time.UTC))
+		mgr := NewWorkerManager(
+			WithClock(fc),
+			WithManagerLimits(3, 600*time.Second, 1800*time.Second, 200*time.Millisecond, 1800*time.Millisecond),
+		)
+		defer mgr.Shutdown(ctx)
+
+		spec := config.EngineSpec{Command: fakeACPBinPath}
+		rel1, rel2 := filepath.Join(base, "run-1.release"), filepath.Join(base, "run-2.release")
+		ready1, ready2 := make(chan struct{}, 1), make(chan struct{}, 1)
+
+		register := func(sid string, readyCh chan struct{}) {
+			t.Helper()
+			var cb WorkerCallbacks
+			if readyCh != nil {
+				cb.OnUpdate = func(ev UpdateEvent) {
+					if ev.Kind == "fake_ready" && ev.Ready == "wait_release" {
+						select {
+						case readyCh <- struct{}{}:
+						default:
+						}
+					}
+				}
+			}
+			if err := mgr.RegisterSession(SessionConfig{
+				SessionID: sid, EngineID: "fake", EngineSpec: spec, ModelID: "m1",
+				RoleID: config.RoleImplementer, Profile: defaultProfile(),
+				WorktreePath: worktree, RuntimeDir: runtimeDir, Callbacks: cb,
+			}); err != nil {
+				t.Fatalf("RegisterSession %s: %v", sid, err)
+			}
+		}
+		register("s-idle", nil)
+		register("s-run-1", ready1)
+		register("s-run-2", ready2)
+
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-idle", TurnSeq: 1, UserPrompt: "warm idle"}); err != nil {
+			t.Fatalf("RunTurn s-idle: %v", err)
+		}
+		pidIdle := mgr.WorkerPID("s-idle")
+		fc.Advance(10 * time.Second)
+
+		type turnOutcome struct {
+			res TurnResult
+			err error
+		}
+		done1, done2 := make(chan turnOutcome, 1), make(chan turnOutcome, 1)
+		go func() {
+			res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-run-1", TurnSeq: 1, UserPrompt: "[FAKE:WAIT_RELEASE:" + rel1 + "]"})
+			done1 <- turnOutcome{res: res, err: err}
+		}()
+		go func() {
+			res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-run-2", TurnSeq: 1, UserPrompt: "[FAKE:WAIT_RELEASE:" + rel2 + "]"})
+			done2 <- turnOutcome{res: res, err: err}
+		}()
+		for _, tc := range []struct {
+			name string
+			ch   <-chan struct{}
+		}{{"s-run-1", ready1}, {"s-run-2", ready2}} {
+			select {
+			case <-tc.ch:
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %s fake_ready", tc.name)
+			}
+		}
+
+		pidRun1, pidRun2 := mgr.WorkerPID("s-run-1"), mgr.WorkerPID("s-run-2")
+		if pidIdle <= 0 || pidRun1 <= 0 || pidRun2 <= 0 || pidRun1 == pidRun2 {
+			t.Fatalf("unexpected PIDs: idle=%d run1=%d run2=%d", pidIdle, pidRun1, pidRun2)
+		}
+		if mgr.ActiveWarmWorkers() != 3 || mgr.MaxWarmWorkers() != 3 {
+			t.Fatalf("before live decrease = (active=%d, max=%d), want (3, 3)", mgr.ActiveWarmWorkers(), mgr.MaxWarmWorkers())
+		}
+
+		// Concurrently lower maxWarm to 1 while reading MaxWarmWorkers/ActiveWarmWorkers under -race.
+		raceStart := make(chan struct{})
+		var raceWG sync.WaitGroup
+		raceWG.Add(2)
+		go func() {
+			defer raceWG.Done()
+			<-raceStart
+			mgr.SetMaxWarmWorkers(1)
+		}()
+		go func() {
+			defer raceWG.Done()
+			<-raceStart
+			for i := 0; i < 8; i++ {
+				if gotMax := mgr.MaxWarmWorkers(); gotMax != 1 && gotMax != 3 {
+					t.Errorf("concurrent MaxWarmWorkers = %d, want 1 or 3", gotMax)
+				}
+				if gotActive := mgr.ActiveWarmWorkers(); gotActive < 2 || gotActive > 3 {
+					t.Errorf("concurrent ActiveWarmWorkers = %d, want 2 or 3", gotActive)
+				}
+			}
+		}()
+		close(raceStart)
+		raceWG.Wait()
+
+		if mgr.MaxWarmWorkers() != 1 || mgr.ActiveWarmWorkers() != 2 {
+			t.Fatalf("after SetMaxWarmWorkers(1) with 2 running = (active=%d, max=%d), want (2, 1)",
+				mgr.ActiveWarmWorkers(), mgr.MaxWarmWorkers())
+		}
+		if mgr.WorkerPID("s-idle") != 0 {
+			t.Fatalf("expected idle s-idle evicted, still has pid %d", mgr.WorkerPID("s-idle"))
+		}
+		requireEventuallyESRCH(t, pidIdle, 500*time.Millisecond)
+
+		if mgr.WorkerPID("s-run-1") != pidRun1 || mgr.WorkerPID("s-run-2") != pidRun2 {
+			t.Fatalf("running PIDs changed: got (%d, %d), want (%d, %d)",
+				mgr.WorkerPID("s-run-1"), mgr.WorkerPID("s-run-2"), pidRun1, pidRun2)
+		}
+		if err := syscall.Kill(pidRun1, 0); err != nil {
+			t.Fatalf("running s-run-1 pid %d killed: %v", pidRun1, err)
+		}
+		if err := syscall.Kill(pidRun2, 0); err != nil {
+			t.Fatalf("running s-run-2 pid %d killed: %v", pidRun2, err)
+		}
+		select {
+		case out := <-done1:
+			t.Fatalf("s-run-1 exited prematurely: %+v", out)
+		case out := <-done2:
+			t.Fatalf("s-run-2 exited prematurely: %+v", out)
+		default:
+		}
+
+		// Release both turns sequentially and verify clean completion, then evict the older idle driver.
+		awaitDone := func(name string, ch <-chan turnOutcome) {
+			t.Helper()
+			select {
+			case out := <-ch:
+				if out.err != nil || out.res.StopReason != "end_turn" {
+					t.Fatalf("%s outcome = (%+v, %v), want end_turn/nil", name, out.res, out.err)
+				}
+			case <-time.After(5 * time.Second):
+				t.Fatalf("timed out waiting for %s completion", name)
+			}
+		}
+		if err := os.WriteFile(rel1, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write rel1: %v", err)
+		}
+		awaitDone("s-run-1", done1)
+		fc.Advance(10 * time.Second)
+		if err := os.WriteFile(rel2, []byte("go"), 0o600); err != nil {
+			t.Fatalf("write rel2: %v", err)
+		}
+		awaitDone("s-run-2", done2)
+
+		mgr.SetMaxWarmWorkers(1)
+		if mgr.MaxWarmWorkers() != 1 || mgr.ActiveWarmWorkers() != 1 {
+			t.Fatalf("after post-turn SetMaxWarmWorkers(1) = (active=%d, max=%d), want (1, 1)",
+				mgr.ActiveWarmWorkers(), mgr.MaxWarmWorkers())
+		}
+		if mgr.WorkerPID("s-run-1") != 0 || mgr.WorkerPID("s-run-2") != pidRun2 {
+			t.Fatalf("expected s-run-1 evicted and s-run-2 pid %d retained, got (%d, %d)",
+				pidRun2, mgr.WorkerPID("s-run-1"), mgr.WorkerPID("s-run-2"))
+		}
+		requireEventuallyESRCH(t, pidRun1, 500*time.Millisecond)
+		if err := syscall.Kill(pidRun2, 0); err != nil {
+			t.Fatalf("retained s-run-2 pid %d not alive: %v", pidRun2, err)
+		}
+	})
+}
