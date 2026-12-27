@@ -16,6 +16,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/glob"
 )
 
 const (
@@ -61,21 +62,26 @@ var (
 	ErrFactUndoNotFound        = errors.New("knowledge: fact entry not found")
 	ErrInvalidFactEntry        = errors.New("knowledge: invalid fact entry")
 	ErrInvalidTrialInput       = errors.New("knowledge: invalid ephemeral trial input")
+	ErrInvalidRuleName         = errors.New("knowledge: invalid rule name")
+	ErrConfigManagedRule       = errors.New("knowledge: rule is managed by config dir and cannot be deleted")
+	ErrSymlinkRejected         = errors.New("knowledge: symlink rejected")
+	ErrEmptyOwnerProfile       = errors.New("knowledge: owner profile content must be non-empty")
+	ErrKnowledgeDirUnset       = errors.New("knowledge: knowledge_dir is not configured")
 )
 
 // LintWarning records a non-blocking Layer B warning.
 type LintWarning struct {
-	Path    string
-	Rule    string
-	Message string
+	Path    string `json:"path"`
+	Rule    string `json:"rule"`
+	Message string `json:"message"`
 }
 
 // LintError records a blocking lint failure wrapping a sentinel error.
 type LintError struct {
-	Path     string
-	Rule     string
-	Message  string
-	Sentinel error
+	Path     string `json:"path"`
+	Rule     string `json:"rule"`
+	Message  string `json:"message"`
+	Sentinel error  `json:"-"`
 }
 
 func (e LintError) Error() string {
@@ -86,8 +92,8 @@ func (e LintError) Unwrap() error { return e.Sentinel }
 
 // LintReport aggregates blocking errors and non-blocking warnings from LintKnowledgeDir.
 type LintReport struct {
-	Errors   []LintError
-	Warnings []LintWarning
+	Errors   []LintError   `json:"errors"`
+	Warnings []LintWarning `json:"warnings"`
 }
 
 // Err returns nil if there are no blocking errors, otherwise a joined error wrapping all LintErrors.
@@ -282,6 +288,16 @@ func lintRulesDir(absDir string, opts LinterOptions, report *LintReport) (int, e
 			})
 		}
 		doc := ParseRuleFrontmatter(strings.TrimSuffix(d.Name(), ".md"), content)
+		for _, pat := range doc.Paths {
+			if gerr := glob.ValidateGlob(pat); gerr != nil {
+				report.Errors = append(report.Errors, LintError{
+					Path:     rulePath,
+					Rule:     "rule_invalid_glob",
+					Message:  fmt.Sprintf("invalid paths glob %q: %v", pat, gerr),
+					Sentinel: glob.ErrInvalidGlob,
+				})
+			}
+		}
 		if len(doc.Paths) == 0 {
 			alwaysOnTokens += EstimateTokens(content)
 		}
