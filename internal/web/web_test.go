@@ -4137,7 +4137,7 @@ async function flush(ticks = 14) {
   assert(knowledgeHTML.includes('Code review') && knowledgeHTML.includes('Gate recovery'), 'source_kind labels rendered');
   assert(knowledgeHTML.includes('>INV<') && knowledgeHTML.includes('>DOM<'), 'dimension badges rendered');
   assert(knowledgeHTML.includes('Lint passed') && knowledgeHTML.includes('Lint failed'), 'lint_status labels rendered');
-  assert(knowledgeHTML.includes('Critic: approved') && knowledgeHTML.includes('Critic: pending'), 'critic_verdict labels rendered');
+  assert(knowledgeHTML.includes('Critic: Approved') && knowledgeHTML.includes('Critic: Pending') && !knowledgeHTML.includes('Critic: approved') && !knowledgeHTML.includes('Critic: pending'), 'critic_verdict labels rendered');
   assert(!knowledgeHTML.includes('<script>alert(1)</script>') && knowledgeHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'proposal title XSS escaped');
   assert(!knowledgeHTML.includes('<img onerror=alert(1)>') && knowledgeHTML.includes('&lt;img onerror=alert(1)&gt;'), 'proposal cue XSS escaped');
   assert(!knowledgeHTML.includes('<b>strictly</b>') && knowledgeHTML.includes('&lt;b&gt;strictly&lt;/b&gt;'), 'proposal lesson XSS escaped');
@@ -8505,6 +8505,14 @@ func TestEmbeddedSPATasksKnowledgeProfilesOverhaul(t *testing.T) {
 	}
 	staticFS := StaticFS()
 	tmpDir := t.TempDir()
+	indexBytes, ierr := fs.ReadFile(staticFS, "index.html")
+	if ierr != nil {
+		t.Fatalf("read embedded index.html: %v", ierr)
+	}
+	indexPath := filepath.Join(tmpDir, "index.html")
+	if werr := os.WriteFile(indexPath, indexBytes, 0o600); werr != nil {
+		t.Fatalf("write index.html: %v", werr)
+	}
 	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
 	for _, scriptRel := range ScriptLoadOrder {
 		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
@@ -8526,8 +8534,18 @@ const fs = require('fs');
 const vm = require('vm');
 const assert = require('assert');
 
-const scriptFiles = process.argv.slice(2);
+const indexHTML = fs.readFileSync(process.argv[2], 'utf8');
+const scriptFiles = process.argv.slice(3);
 const scriptSources = scriptFiles.map((p) => ({ path: p, code: fs.readFileSync(p, 'utf8') }));
+
+function unescapeHTML(s) {
+  return String(s || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
 
 function makeClassList() {
   const s = new Set();
@@ -8562,12 +8580,96 @@ function makeEl(id, tag = 'div') {
   };
 }
 
+function attachRenderedDOMSync(node, getEl) {
+  let htmlStore = String(node.innerHTML || '');
+  node._innerHTMLSetCount = 0;
+  node._paletteCmdBtns = [];
+  Object.defineProperty(node, 'innerHTML', {
+    get() { return htmlStore; },
+    set(val) {
+      htmlStore = String(val || '');
+      node._innerHTMLSetCount++;
+      let m;
+      const inputRe = /<input\b([^>]*\bid="([^"]+)"[^>]*)>/gi;
+      while ((m = inputRe.exec(htmlStore)) !== null) {
+        const attrs = m[1];
+        const id = m[2];
+        const valM = /\bvalue="([^"]*)"/i.exec(attrs);
+        getEl(id).value = valM ? unescapeHTML(valM[1]) : '';
+      }
+      const taRe = /<textarea\b([^>]*\bid="([^"]+)"[^>]*)>([\s\S]*?)<\/textarea>/gi;
+      while ((m = taRe.exec(htmlStore)) !== null) {
+        getEl(m[2]).value = unescapeHTML(m[3]);
+      }
+      const selRe = /<select\b([^>]*\bid="([^"]+)"[^>]*)>([\s\S]*?)<\/select>/gi;
+      while ((m = selRe.exec(htmlStore)) !== null) {
+        const id = m[2];
+        const body = m[3];
+        const optRe = /<option\b([^>]*)>/gi;
+        let om;
+        let firstVal = null;
+        let selVal = '';
+        let hasSel = false;
+        while ((om = optRe.exec(body)) !== null) {
+          const oAttrs = om[1];
+          const ovM = /\bvalue="([^"]*)"/i.exec(oAttrs);
+          const ov = ovM ? unescapeHTML(ovM[1]) : '';
+          if (firstVal === null) firstVal = ov;
+          if (/\bselected\b/i.test(oAttrs)) { selVal = ov; hasSel = true; }
+        }
+        getEl(id).value = hasSel ? selVal : (firstVal !== null ? firstVal : '');
+      }
+      const cmdBtns = [];
+      const cmdRe = /<button\b([^>]*\bdata-action="palette-cmd"[^>]*)>([\s\S]*?)<\/button>/gi;
+      while ((m = cmdRe.exec(htmlStore)) !== null) {
+        const attrs = m[1];
+        const cmdM = /\bdata-cmd="([^"]*)"/i.exec(attrs);
+        const btn = makeEl('', 'button');
+        btn.dataset.action = 'palette-cmd';
+        btn.dataset.cmd = cmdM ? unescapeHTML(cmdM[1]) : '';
+        btn.textContent = unescapeHTML(m[2].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim());
+        btn.hidden = /\bhidden\b/i.test(attrs);
+        cmdBtns.push(btn);
+      }
+      node._paletteCmdBtns = cmdBtns;
+      if (htmlStore.includes('id="palette-commands-label"')) {
+        getEl('palette-commands-label').hidden = false;
+      }
+    }
+  });
+  node.querySelectorAll = (sel) => sel === '[data-action="palette-cmd"]' ? node._paletteCmdBtns.slice() : [];
+  node.querySelector = (sel) => {
+    if (sel === '#palette-commands-label' && htmlStore.includes('id="palette-commands-label"')) {
+      return getEl('palette-commands-label');
+    }
+    return null;
+  };
+}
+
 function createHarnessEnv(initialHash) {
   const elements = new Map();
   const getEl = (id) => {
-    if (!elements.has(id)) elements.set(id, makeEl(id));
+    if (!elements.has(id)) {
+      const node = makeEl(id);
+      elements.set(id, node);
+      if (id === 'tasks-host' || id === 'knowledge-host' || id === 'modal-box') {
+        attachRenderedDOMSync(node, getEl);
+      }
+    }
     return elements.get(id);
   };
+  const i18nNodes = [];
+  const i18nRe = /<([a-z0-9-]+)\b([^>]*\bdata-i18n="([^"]+)"[^>]*)>/gi;
+  let i18nMatch;
+  while ((i18nMatch = i18nRe.exec(indexHTML)) !== null) {
+    const attrsStr = i18nMatch[2];
+    const key = i18nMatch[3];
+    const idMatch = /\bid="([^"]+)"/.exec(attrsStr);
+    const node = idMatch ? getEl(idMatch[1]) : makeEl('i18n-' + i18nNodes.length, i18nMatch[1]);
+    node.dataset.i18n = key;
+    node.setAttribute('data-i18n', key);
+    i18nNodes.push(node);
+  }
   const viewEls = ['sessions', 'chat', 'flow', 'tasks', 'knowledge', 'profiles', 'settings'].map((v) => {
     const node = getEl('view-' + v);
     if (v === 'chat') node.classList.add('active');
@@ -8639,14 +8741,16 @@ function createHarnessEnv(initialHash) {
       { project_id: 'proj-alpha', monogram: 'ALP', display_name: 'Alpha Repo', facts: [{ text: 'Alpha uses pure Go sqlite driver', meta: { kind: 'invariant' } }] }
     ],
     reversibleFacts: [],
-    ownerProfile: { exists: true, content: '# Owner Profile\nPrefer concise reports.', estimated_tokens: 12, max_tokens: 800, source: 'knowledge/OWNER_PROFILE.md', editable: true },
+    ownerProfile: { exists: true, content: '# Owner Profile\nPrefer concise reports.', estimated_tokens: 12, max_tokens: 800, source: 'knowledge_dir', editable: true },
     rules: [
-      { name: 'shared-context', source: 'config', unconditional: true, paths: [], line_count: 10, estimated_tokens: 45, raw_content: 'Always use isolated worktrees.', deletable: false, overridden: false }
+      { name: 'shared-context', source: 'config_dir', unconditional: true, paths: [], line_count: 10, estimated_tokens: 45, raw_content: 'Always use isolated worktrees.', deletable: false, overridden: false }
     ],
     skills: [
-      { name: 'verify-suite', source: 'workspace', has_trigger_cue: true, grandfathered: false },
-      { name: 'legacy-helper', source: 'config', has_trigger_cue: false, grandfathered: true }
+      { name: 'verify-suite', source: 'knowledge_dir', has_trigger_cue: true, grandfathered: false },
+      { name: 'legacy-helper', source: 'vendor_skills_dir', has_trigger_cue: false, grandfathered: true }
     ],
+    taskPatchOverride: null,
+    proposalPatchOverride: null,
     lint: {
       errors: [{ path: 'rules/bad.md', rule: 'stale_term', message: 'Forbidden term found' }],
       warnings: [{ path: 'skills/legacy-helper.md', rule: 'trigger_cue', message: 'Missing trigger description' }]
@@ -8736,6 +8840,7 @@ function createHarnessEnv(initialHash) {
         return makeResp(200, { id, reset: true });
       }
       if (url.startsWith('/api/v1/tasks/') && method === 'PATCH') {
+        if (backend.taskPatchOverride) return makeResp(backend.taskPatchOverride.status, backend.taskPatchOverride.body);
         const id = decodeURIComponent(url.slice('/api/v1/tasks/'.length));
         const job = backend.jobs.find((j) => j.id === id);
         if (job && parsedBody) {
@@ -8755,6 +8860,7 @@ function createHarnessEnv(initialHash) {
         });
       }
       if (url.startsWith('/api/v1/proposals/') && method === 'PATCH') {
+        if (backend.proposalPatchOverride) return makeResp(backend.proposalPatchOverride.status, backend.proposalPatchOverride.body);
         const id = decodeURIComponent(url.slice('/api/v1/proposals/'.length));
         const p = backend.proposals.find((x) => x.id === id);
         if (p && parsedBody) {
@@ -8790,7 +8896,7 @@ function createHarnessEnv(initialHash) {
         if (existing) {
           existing.raw_content = content; existing.line_count = lineCount; existing.estimated_tokens = Math.ceil(content.length / 4);
         } else {
-          backend.rules.push({ name, source: 'knowledge', unconditional: true, paths: [], line_count: lineCount, estimated_tokens: Math.ceil(content.length / 4), raw_content: content, deletable: true, overridden: false });
+          backend.rules.push({ name, source: 'knowledge_dir', unconditional: true, paths: [], line_count: lineCount, estimated_tokens: Math.ceil(content.length / 4), raw_content: content, deletable: true, overridden: false });
         }
         return makeResp(200, { name, saved: true });
       }
@@ -8798,6 +8904,9 @@ function createHarnessEnv(initialHash) {
         const name = decodeURIComponent(url.slice('/api/v1/knowledge/rules/'.length));
         backend.rules = backend.rules.filter((r) => r.name !== name);
         return makeResp(200, { name, deleted: true, reverted_to_config: false });
+      }
+      if (url.startsWith('/api/v1/sessions') && method === 'GET') {
+        return makeResp(200, { sessions: [] });
       }
       if (url === '/api/v1/profiles' && method === 'GET') {
         return makeResp(200, {
@@ -8832,7 +8941,13 @@ function createHarnessEnv(initialHash) {
       documentElement: docRoot,
       body: { classList: makeClassList() },
       getElementById: getEl,
-      querySelectorAll: (sel) => sel === '.view' ? viewEls : (sel === '.rail-btn, .bnav-btn' ? navBtns : []),
+      querySelectorAll: (sel) => {
+        if (sel === '.view') return viewEls;
+        if (sel === '.rail-btn, .bnav-btn') return navBtns;
+        if (sel === '[data-i18n]') return i18nNodes;
+        if (sel === '[data-action="palette-cmd"]') return getEl('modal-box').querySelectorAll(sel);
+        return [];
+      },
       addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
     },
     window: {
@@ -8901,6 +9016,9 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert(tasksInitHTML.includes('data-incident-job-id="nightly-audit"') && tasksInitHTML.includes('Severity 2'), 'active incident (last_severity=2) displayed with Severity 2 pill');
   assert(tasksInitHTML.includes('data-action="resolve-incident" data-job-id="nightly-audit"'), 'active incident renders Resolve button');
   assert(!tasksInitHTML.includes('data-incident-job-id="old-resolved-job"'), 'resolved incident (last_severity=0) hidden from Active Incidents under All filter');
+  assert.strictEqual(getEl('rail-tasks-dot').hidden, false, 'rail-tasks-dot visible while active incident exists');
+  assert.strictEqual(getEl('bnav-tasks-badge').hidden, false, 'bnav-tasks-badge visible while active incident exists');
+  assert.strictEqual(getEl('bnav-tasks-badge').textContent, '1', 'bnav-tasks-badge counts only active incidents (last_severity > 0)');
 
   clickAction({ action: 'tasks-set-filter', filter: 'incidents' });
   const tasksIncFilterHTML = getEl('tasks-host').innerHTML;
@@ -8914,6 +9032,15 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/incidents/nightly-audit/resolve'), 'resolve-incident calls POST /api/v1/incidents/{job_id}/resolve');
   assert(getEl('toast').innerHTML.includes('Incident marked resolved'), 'resolve-incident displays confirmation toast');
   assert(!getEl('tasks-host').innerHTML.includes('Active Incidents'), 'Active Incidents section hides once all incidents have last_severity=0');
+  assert(env.backend.incidents.some(iv => iv.job_id === 'old-resolved-job' && iv.last_severity === 0), 'old-resolved-job (last_severity=0) still exists in incidents payload');
+  assert.strictEqual(getEl('rail-tasks-dot').hidden, true, 'rail-tasks-dot hidden after resolving last active incident while resolved incident remains');
+  assert.strictEqual(getEl('bnav-tasks-badge').hidden, true, 'bnav-tasks-badge hidden after resolving last active incident while resolved incident remains');
+
+  clickAction({ action: 'tasks-set-filter', filter: 'incidents' });
+  const tasksIncAfterResolveHTML = getEl('tasks-host').innerHTML;
+  assert(!tasksIncAfterResolveHTML.includes('data-task-id='), 'Incidents task filter shows 0 jobs once all incidents have last_severity=0');
+  assert(tasksIncAfterResolveHTML.includes('No tasks match the current filter.'), 'Incidents task filter renders empty state when 0 active incident jobs remain');
+  clickAction({ action: 'tasks-set-filter', filter: 'all' });
 
   clickAction({ action: 'toggle-task-enabled', taskId: 'nightly-audit' });
   await flush(14);
@@ -8935,6 +9062,22 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   const cronConfigHTML = getEl('tasks-host').innerHTML;
   assert(cronConfigHTML.includes('id="task-edit-schedule"') && cronConfigHTML.includes('id="task-schedule-preview"') && cronConfigHTML.includes('Every day 03:00'), 'cron Configure panel renders schedule input & human-readable cron preview');
   assert(cronConfigHTML.includes('Config default: 0 2 * * *') && cronConfigHTML.includes('audit passed cleanly'), 'cron Configure panel renders baseline schedule & output excerpt');
+
+  // 422 rejection on save-task-config must show error toast and preserve user-typed inputs without re-render wipe.
+  getEl('task-edit-schedule').value = 'bad-cron-expr';
+  getEl('task-edit-desc').value = 'Unsaved task description draft';
+  env.backend.taskPatchOverride = { status: 422, body: { error: { code: 'invalid_schedule', message: 'invalid cron schedule' } } };
+  const tasksRendersBefore422 = getEl('tasks-host')._innerHTMLSetCount;
+  const saveTask422Target = { dataset: { action: 'save-task-config', taskId: 'nightly-audit' }, disabled: false };
+  clickActionEl(saveTask422Target);
+  await flush(14);
+  env.backend.taskPatchOverride = null;
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('invalid cron schedule'), '422 save-task-config displays error toast');
+  assert.strictEqual(saveTask422Target.disabled, false, '422 save-task-config re-enables Save button');
+  assert.strictEqual(getEl('tasks-host')._innerHTMLSetCount, tasksRendersBefore422, '422 save-task-config does not wipe editor via #tasks-host re-render');
+  assert.strictEqual(getEl('task-edit-schedule').value, 'bad-cron-expr', '422 save-task-config preserves user-typed schedule input');
+  assert.strictEqual(getEl('task-edit-desc').value, 'Unsaved task description draft', '422 save-task-config preserves user-typed description input');
+  assert.strictEqual(AceLab.state.editingTaskId, 'nightly-audit', '422 save-task-config keeps task config editor open');
 
   getEl('task-edit-schedule').value = '*/15 * * * *';
   inputHandlers.forEach(fn => fn({ target: { id: 'task-edit-schedule', value: '*/15 * * * *' } }));
@@ -8973,13 +9116,35 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 
   clickAction({ action: 'edit-proposal', id: 'prop-1' });
   assert(getEl('knowledge-host').innerHTML.includes('id="prop-edit-title"') && getEl('knowledge-host').innerHTML.includes('data-action="save-proposal-edit" data-id="prop-1"'), 'edit-proposal opens inline proposal editor');
+
+  // 422 rejection on save-proposal-edit must show error toast and preserve user-typed inputs without re-render wipe.
+  getEl('prop-edit-title').value = 'Unsaved proposal title draft';
+  getEl('prop-edit-cue').value = 'invalid-glob/**';
+  getEl('prop-edit-lesson').value = 'Unsaved proposal lesson text.';
+  getEl('prop-edit-confidence').value = 'low';
+  env.backend.proposalPatchOverride = { status: 422, body: { error: { code: 'invalid_proposal', message: 'proposal lint rejected cue' } } };
+  const knowledgeRendersBefore422 = getEl('knowledge-host')._innerHTMLSetCount;
+  const saveProp422Target = { dataset: { action: 'save-proposal-edit', id: 'prop-1' }, disabled: false };
+  clickActionEl(saveProp422Target);
+  await flush(14);
+  env.backend.proposalPatchOverride = null;
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('422') && getEl('toast').innerHTML.includes('proposal lint rejected cue'), '422 save-proposal-edit displays error toast');
+  assert.strictEqual(saveProp422Target.disabled, false, '422 save-proposal-edit re-enables Save button');
+  assert.strictEqual(getEl('knowledge-host')._innerHTMLSetCount, knowledgeRendersBefore422, '422 save-proposal-edit does not wipe editor via #knowledge-host re-render');
+  assert.strictEqual(getEl('prop-edit-title').value, 'Unsaved proposal title draft', '422 save-proposal-edit preserves user-typed title');
+  assert.strictEqual(getEl('prop-edit-cue').value, 'invalid-glob/**', '422 save-proposal-edit preserves user-typed cue');
+  assert.strictEqual(getEl('prop-edit-lesson').value, 'Unsaved proposal lesson text.', '422 save-proposal-edit preserves user-typed lesson');
+  assert.strictEqual(getEl('prop-edit-confidence').value, 'low', '422 save-proposal-edit preserves selected confidence');
+  assert.strictEqual(AceLab.state.editingProposalId, 'prop-1', '422 save-proposal-edit keeps inline proposal editor open');
+
   getEl('prop-edit-title').value = 'Refined proposal title';
   getEl('prop-edit-cue').value = 'internal/web/**';
   getEl('prop-edit-lesson').value = 'Assert exact payloads.';
   getEl('prop-edit-confidence').value = 'high';
   clickAction({ action: 'save-proposal-edit', id: 'prop-1' });
   await flush(14);
-  const propPatch = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/proposals/prop-1');
+  const propPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/proposals/prop-1');
+  const propPatch = propPatches[propPatches.length - 1];
   assert(propPatch && propPatch.body.title === 'Refined proposal title' && propPatch.body.cue === 'internal/web/**' && propPatch.body.lesson === 'Assert exact payloads.' && propPatch.body.confidence === 'high', 'save-proposal-edit PATCHes /api/v1/proposals/prop-1 with exact fields');
   assert(getEl('toast').innerHTML.includes('Proposal updated and re-linted'), 'save-proposal-edit shows toast');
   assert(getEl('knowledge-host').innerHTML.includes('Refined proposal title') && getEl('knowledge-host').innerHTML.includes('Lint passed'), 'updated proposal rendered with Lint passed');
@@ -8991,6 +9156,15 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 
   clickAction({ action: 'toggle-add-fact' });
   assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-fact-entry"') && getEl('knowledge-host').innerHTML.includes('data-action="submit-add-fact"'), 'toggle-add-fact renders add fact form');
+  // Empty submit-add-fact must fire 0 network calls and avoid leaking placeholder text in error toast.
+  getEl('knowledge-fact-entry').value = '   ';
+  const callsBeforeEmptyFact = calls.length;
+  clickAction({ action: 'submit-add-fact' });
+  await flush(6);
+  assert.strictEqual(calls.length, callsBeforeEmptyFact, 'empty submit-add-fact fires 0 network calls');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Enter a fact statement before saving.'), 'empty submit-add-fact displays validation error toast');
+  assert(!getEl('toast').innerHTML.includes('e.g. testing-discipline') && !getEl('toast').innerHTML.includes('Concise, verified rule') && !getEl('toast').innerHTML.includes('e.g.'), 'empty submit-add-fact error toast does not contain placeholder text');
+
   getEl('knowledge-fact-scope').value = 'global';
   getEl('knowledge-fact-entry').value = 'Never swallow errors in tests';
   getEl('knowledge-fact-cue').value = '*_test.go';
@@ -9017,8 +9191,11 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert.strictEqual(AceLab.state.knowledgeSubtab, 'rules', 'knowledgeSubtab switched to rules');
   assert.strictEqual(hashHistory[hashHistory.length - 1], '#knowledge/rules', 'rules subtab syncs hash to #knowledge/rules');
   const rulesTabHTML = getEl('knowledge-host').innerHTML;
-  assert(rulesTabHTML.includes('verify-suite') && rulesTabHTML.includes('Trigger OK'), 'skills section displays healthy trigger skill');
-  assert(rulesTabHTML.includes('legacy-helper') && rulesTabHTML.includes('Trigger missing') && rulesTabHTML.includes('Grandfathered'), 'skills section displays missing-trigger grandfathered skill');
+  assert(rulesTabHTML.includes('<span>Custom</span> · '), 'owner_profile source knowledge_dir renders localized Custom label');
+  assert(/data-rule-name="shared-context"[\s\S]*?<span>shared-context<\/span>\s*<span class="status-pill muted">Config-managed<\/span>/.test(rulesTabHTML), 'config_dir rule renders Config-managed pill');
+  assert(/<span>verify-suite<\/span>\s*<span class="status-pill ok">Trigger OK<\/span>[\s\S]*?<div class="meta-line">Custom<\/div>/.test(rulesTabHTML), 'knowledge_dir skill displays healthy trigger and Custom source');
+  assert(/<span>legacy-helper<\/span>\s*<span class="status-pill warn">Trigger missing<\/span>[\s\S]*?<div class="meta-line">Bundled · Grandfathered<\/div>/.test(rulesTabHTML), 'vendor_skills_dir skill displays missing-trigger Bundled grandfathered skill');
+  assert(!rulesTabHTML.includes('config_dir') && !rulesTabHTML.includes('knowledge_dir') && !rulesTabHTML.includes('vendor_skills_dir'), 'Rules & Hygiene UI never leaks raw config_dir, knowledge_dir, or vendor_skills_dir enums');
   assert(rulesTabHTML.includes('class="lint-callout err">rules/bad.md [stale_term] Forbidden term found</div>'), 'hygiene lint renders error callout');
   assert(rulesTabHTML.includes('class="lint-callout">skills/legacy-helper.md [trigger_cue] Missing trigger description</div>'), 'hygiene lint renders warning callout');
   assert(rulesTabHTML.includes('deprecated-tool') && rulesTabHTML.includes('legacy-helper'), 'hygiene flags render stale terms and grandfathered skills');
@@ -9037,13 +9214,29 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 
   clickAction({ action: 'toggle-add-rule' });
   assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-new-rule-name"') && getEl('knowledge-host').innerHTML.includes('id="knowledge-new-rule-content"'), 'toggle-add-rule opens new rule form');
+  // Empty submit-new-rule must fire 0 network calls and never leak placeholder text (e.g. testing-discipline).
+  const callsBeforeEmptyRule = calls.length;
+  clickAction({ action: 'submit-new-rule' });
+  await flush(6);
+  assert.strictEqual(calls.length, callsBeforeEmptyRule, 'empty submit-new-rule fires 0 network calls');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Enter both a rule name and rule content.'), 'empty submit-new-rule displays validation error toast');
+  assert(!getEl('toast').innerHTML.includes('testing-discipline') && !getEl('toast').innerHTML.includes('e.g.') && !getEl('toast').innerHTML.includes('Write clear, actionable guidelines'), 'empty submit-new-rule error toast does not contain placeholder text');
+  getEl('knowledge-new-rule-name').value = 'draft-only-name';
+  getEl('knowledge-new-rule-content').value = '   ';
+  clickAction({ action: 'submit-new-rule' });
+  await flush(6);
+  assert.strictEqual(calls.length, callsBeforeEmptyRule, 'whitespace-only rule content fires 0 network calls');
+  assert(!getEl('toast').innerHTML.includes('testing-discipline') && !getEl('toast').innerHTML.includes('e.g.'), 'partial-empty submit-new-rule error toast does not contain placeholder text');
+
   getEl('knowledge-new-rule-name').value = 'verify-exact-outputs';
   getEl('knowledge-new-rule-content').value = 'Always verify exact outputs in tests.';
   clickAction({ action: 'submit-new-rule' });
   await flush(14);
   const createRulePut = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/knowledge/rules/verify-exact-outputs');
   assert(createRulePut && createRulePut.body.content === 'Always verify exact outputs in tests.', 'submit-new-rule PUTs /api/v1/knowledge/rules/verify-exact-outputs');
-  assert(getEl('toast').innerHTML.includes('Rule saved') && getEl('knowledge-host').innerHTML.includes('data-rule-name="verify-exact-outputs"'), 'created rule rendered with toast');
+  const createdRuleHTML = getEl('knowledge-host').innerHTML;
+  assert(getEl('toast').innerHTML.includes('Rule saved') && /data-rule-name="verify-exact-outputs"[\s\S]*?<span>verify-exact-outputs<\/span>\s*<span class="status-pill ok">Custom<\/span>/.test(createdRuleHTML), 'created knowledge_dir rule rendered with Custom pill and toast');
+  assert(!createdRuleHTML.includes('config_dir') && !createdRuleHTML.includes('knowledge_dir') && !createdRuleHTML.includes('vendor_skills_dir'), 'created rule view never leaks raw backend source enum strings');
 
   clickAction({ action: 'edit-rule', name: 'verify-exact-outputs' });
   assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-edit-rule-content"'), 'edit-rule opens rule edit textarea');
@@ -9082,6 +9275,19 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   clickAction({ action: 'profile-save' }, { disabled: true });
   await flush(6);
   assert.strictEqual(calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length, profPatchesBefore, 'disabled profile-save sends 0 PATCH requests');
+
+  // Setting handoff_threshold_pct = 0 must not be coerced to 75; profile-save must fire 0 PATCH requests and set state.profileSaveError.
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.handoff_threshold_pct' }, type: 'number', value: '0' } }));
+  assert.strictEqual(AceLab.state.profileDirty, true, 'setting handoff_threshold_pct=0 marks profileDirty=true');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 0, 'handoff_threshold_pct=0 preserved in profileDraft without coercion to 75');
+  clickAction({ action: 'profile-save' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length, profPatchesBefore, 'profile-save with handoff_threshold_pct=0 fires 0 PATCH requests');
+  assert.strictEqual(AceLab.state.profileSaveState, 'error', 'profile-save with handoff_threshold_pct=0 sets profileSaveState=error');
+  assert(typeof AceLab.state.profileSaveError === 'string' && AceLab.state.profileSaveError.includes('1 and 99'), 'profile-save with handoff_threshold_pct=0 sets state.profileSaveError');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('1 and 99'), 'profile-save with handoff_threshold_pct=0 shows error toast');
+  const zeroHandoffHTML = getEl('profiles-host').innerHTML;
+  assert(zeroHandoffHTML.includes('class="profile-note err" role="alert"') && zeroHandoffHTML.includes('data-profile-field="context_policy.handoff_threshold_pct" value="0"'), 'rendered profile editor shows validation error and preserves value="0" without coercing to 75');
 
   inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.handoff_threshold_pct' }, type: 'number', value: '82' } }));
   assert.strictEqual(AceLab.state.profileDirty, true, 'editing profile numeric field marks profileDirty=true');
@@ -9156,15 +9362,47 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   clickAction({ action: 'palette-cmd', cmd: 'profiles' });
   assert.strictEqual(AceLab.state.view, 'profiles', 'palette profiles command switches to profiles view');
 
-  // Switch ui_language to ja and verify Japanese headings across Tasks, Knowledge, Profiles & Phone More menu.
+  // Dynamic I18N preservation (P0-1): set active session & project filter, then switch ui_language via patchSettings
+  // and verify active views re-render in place without clobbering #hdr-title or #project-filter-label.
+  AceLab.state.draft = null;
+  AceLab.state.currentSessionId = 'sess-active-1';
+  AceLab.state.currentSession = {
+    id: 'sess-active-1',
+    title: 'Release Triage Session',
+    primary_project_id: 'proj-alpha',
+    monogram: 'ALP',
+    display_name: 'Alpha Repo',
+    accent_token: 'aqua',
+    attention_state: 'idle'
+  };
+  AceLab.state.projectFilter = 'ALP';
+  AceLab.renderHeader();
+  AceLab.renderSidebar();
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'active session title rendered in #hdr-title');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '', 'active project filter rendered in #project-filter-label');
+  assert.strictEqual(getEl('hdr-title').hasAttribute('data-i18n'), false, 'index.html #hdr-title must not carry static data-i18n');
+  assert.strictEqual(getEl('project-filter-label').hasAttribute('data-i18n'), false, 'index.html #project-filter-label must not carry static data-i18n');
+
+  // Switch to Tasks in English, then patch ui_language=ja and assert in-place re-render without calling switchView again.
+  AceLab.switchView('tasks');
+  await flush(10);
+  assert(getEl('tasks-host').innerHTML.includes('Scheduled Tasks'), 'Tasks view renders English heading before locale switch');
+
   await AceLab.patchSettings({ ui_language: 'ja' });
   await flush(10);
   assert.strictEqual(AceLab.resolveEffectiveLocale(AceLab.state.settings.ui_language), 'ja', 'effective locale switches to ja');
+  assert.strictEqual(getEl('bnav-sessions-label').textContent, 'セッション', 'static data-i18n chrome updates to Japanese');
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'patchSettings({ui_language:"ja"}) preserves active session #hdr-title instead of clobbering to New draft');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '' && !getEl('project-filter-label').innerHTML.includes('All projects') && !getEl('project-filter-label').innerHTML.includes('すべてのプロジェクト'), 'patchSettings({ui_language:"ja"}) preserves active #project-filter-label instead of clobbering to All projects');
 
-  AceLab.switchView('tasks');
-  await flush(10);
   const jaTasksHTML = getEl('tasks-host').innerHTML;
-  assert(jaTasksHTML.includes('定期タスク') && jaTasksHTML.includes('メンテナンス GC を実行') && jaTasksHTML.includes('タスク総数'), 'Tasks view renders Japanese headings when ui_language=ja');
+  assert(jaTasksHTML.includes('定期タスク') && jaTasksHTML.includes('メンテナンス GC を実行') && jaTasksHTML.includes('タスク総数'), 'Tasks view re-renders in place to Japanese on patchSettings({ui_language:"ja"})');
+
+  // Non-locale settings patch also runs applyLanguageToDOM without refreshLocalizedViews; dynamic chrome must stay intact.
+  await AceLab.patchSettings({ code_wrap: true });
+  await flush(8);
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'non-locale patchSettings preserves #hdr-title');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '', 'non-locale patchSettings preserves #project-filter-label');
 
   AceLab.switchView('knowledge', { subtab: 'proposals' });
   await flush(10);
@@ -9174,15 +9412,62 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
   assert(getEl('knowledge-host').innerHTML.includes('グローバルファクト'), 'Knowledge facts subtab renders Japanese heading');
   clickAction({ action: 'knowledge-subtab', subtab: 'rules' });
-  assert(getEl('knowledge-host').innerHTML.includes('オーナープロファイル') && getEl('knowledge-host').innerHTML.includes('常駐ルール'), 'Knowledge rules subtab renders Japanese headings');
+  const jaKnowledgeRulesHTML = getEl('knowledge-host').innerHTML;
+  assert(jaKnowledgeRulesHTML.includes('オーナープロファイル') && jaKnowledgeRulesHTML.includes('常駐ルール'), 'Knowledge rules subtab renders Japanese headings');
+  assert(!jaKnowledgeRulesHTML.includes('config_dir') && !jaKnowledgeRulesHTML.includes('knowledge_dir') && !jaKnowledgeRulesHTML.includes('vendor_skills_dir'), 'Japanese Knowledge rules view never leaks raw backend source enums');
 
+  // Verify Knowledge view re-renders in place back to English while preserving #hdr-title and #project-filter-label.
+  await AceLab.patchSettings({ ui_language: 'en' });
+  await flush(10);
+  assert(getEl('knowledge-host').innerHTML.includes('Standing Rules') && getEl('knowledge-host').innerHTML.includes('Owner Profile'), 'Knowledge view re-renders in place to English on patchSettings({ui_language:"en"})');
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'switching back to en preserves #hdr-title');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '', 'switching back to en preserves #project-filter-label');
+
+  // Switch to Profiles in English, then patch ui_language=ja and verify in-place Japanese re-render.
   AceLab.switchView('profiles');
   await flush(10);
+  assert(getEl('profiles-host').innerHTML.includes('Active Models'), 'Profiles view renders English before in-place ja switch');
+  await AceLab.patchSettings({ ui_language: 'ja' });
+  await flush(10);
   const jaProfilesHTML = getEl('profiles-host').innerHTML;
-  assert(jaProfilesHTML.includes('動作プロファイル') && jaProfilesHTML.includes('エンジンとロール監査') && jaProfilesHTML.includes('使用中のモデル') && jaProfilesHTML.includes('ベーステンプレート') && jaProfilesHTML.includes('ファイル編集と安全性'), 'Profiles view renders Japanese headings when ui_language=ja');
+  assert(jaProfilesHTML.includes('動作プロファイル') && jaProfilesHTML.includes('エンジンとロール監査') && jaProfilesHTML.includes('使用中のモデル') && jaProfilesHTML.includes('ベーステンプレート') && jaProfilesHTML.includes('ファイル編集と安全性'), 'Profiles view re-renders in place to Japanese on patchSettings({ui_language:"ja"})');
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'Profiles in-place ja switch preserves #hdr-title');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '', 'Profiles in-place ja switch preserves #project-filter-label');
 
   clickAction({ action: 'open-more-nav' });
   assert(getEl('popover-host').innerHTML.includes('ナレッジ') && getEl('popover-host').innerHTML.includes('プロファイル') && getEl('popover-host').innerHTML.includes('設定'), 'Phone More menu renders Japanese labels when ui_language=ja');
+
+  // Quick Palette JA chrome & live command filtering (P1-8).
+  await AceLab.openModal('palette');
+  const jaPaletteHTML = getEl('modal-box').innerHTML;
+  assert(jaPaletteHTML.includes('クイックパレット (Ctrl+K)'), 'Quick Palette renders Japanese title under ja');
+  assert(jaPaletteHTML.includes('placeholder="セッションやコマンドを検索…"'), 'Quick Palette renders Japanese search placeholder under ja');
+  assert(jaPaletteHTML.includes('アーカイブ済みも検索に含める') && jaPaletteHTML.includes('フローワーカーセッションを非表示'), 'Quick Palette renders Japanese checkbox labels under ja');
+  assert(jaPaletteHTML.includes('コマンド') && jaPaletteHTML.includes('モデルプロファイルを開く'), 'Quick Palette renders Japanese commands heading and labels under ja');
+
+  const paletteCmdBtns = getEl('modal-box').querySelectorAll('[data-action="palette-cmd"]');
+  assert(paletteCmdBtns.length >= 10, 'Quick Palette renders command buttons for live filtering');
+  getEl('palette-search').value = 'profiles';
+  inputHandlers.forEach(fn => fn({ target: getEl('palette-search') }));
+  await flush(10);
+  const profilesCmdBtn = paletteCmdBtns.find(b => b.dataset.cmd === 'profiles');
+  assert(profilesCmdBtn && profilesCmdBtn.hidden === false, 'typing "profiles" into #palette-search keeps data-cmd="profiles" visible');
+  const unrelatedPaletteBtns = paletteCmdBtns.filter(b => b.dataset.cmd !== 'profiles');
+  assert(unrelatedPaletteBtns.length > 0 && unrelatedPaletteBtns.every(b => b.hidden === true), 'typing "profiles" into #palette-search hides all unrelated palette-cmd buttons');
+  assert.strictEqual(getEl('palette-commands-label').hidden, false, 'COMMANDS section label stays visible when matching command exists');
+  assert(getEl('palette-sessions').innerHTML.includes('一致するセッションがありません。'), 'Quick Palette renders Japanese empty sessions state under ja');
+
+  getEl('palette-search').value = 'no-matching-palette-cmd';
+  inputHandlers.forEach(fn => fn({ target: getEl('palette-search') }));
+  await flush(10);
+  assert(paletteCmdBtns.every(b => b.hidden === true), 'non-matching palette query hides all palette-cmd buttons');
+  assert.strictEqual(getEl('palette-commands-label').hidden, true, 'COMMANDS section label hides when 0 commands match');
+
+  getEl('palette-search').value = '';
+  inputHandlers.forEach(fn => fn({ target: getEl('palette-search') }));
+  await flush(10);
+  assert(paletteCmdBtns.every(b => b.hidden === false), 'clearing #palette-search restores visibility of all palette-cmd buttons');
+  assert.strictEqual(getEl('palette-commands-label').hidden, false, 'clearing #palette-search restores COMMANDS section label');
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
@@ -9190,7 +9475,7 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
 		t.Fatalf("write tasks_knowledge_profiles_overhaul_harness.js: %v", err)
 	}
-	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	cmd := exec.Command(nodePath, append([]string{harnessPath, indexPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA Tasks/Knowledge/Profiles overhaul test failed: %v\n%s", cerr, string(out))
 	}
