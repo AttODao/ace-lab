@@ -2,14 +2,20 @@ package main
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/blobs"
@@ -23,6 +29,20 @@ import (
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/server"
 )
+
+func assertStoreForeignKeysEnabled(t *testing.T, ctx context.Context, store *db.Store) {
+	t.Helper()
+	var writerFK, readerFK int
+	if err := store.Writer().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&writerFK); err != nil {
+		t.Fatalf("writer PRAGMA foreign_keys: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `PRAGMA foreign_keys;`).Scan(&readerFK); err != nil {
+		t.Fatalf("reader PRAGMA foreign_keys: %v", err)
+	}
+	if writerFK != 1 || readerFK != 1 {
+		t.Fatalf("PRAGMA foreign_keys writer=%d reader=%d, want 1 and 1", writerFK, readerFK)
+	}
+}
 
 type flowTestStubDriver struct{}
 
@@ -51,10 +71,19 @@ func (d *flowTestStubDriver) CancelSession(string) error                        
 func TestDaemonFlowControllerMCPIntegrationEndToEnd(t *testing.T) {
 	ctx := context.Background()
 	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	configDir := filepath.Join(homeDir, ".config", "ace-lab")
+	xdgDataDir := filepath.Join(homeDir, ".local", "share")
 	dataDir := filepath.Join(tmp, "data")
 	runDir := filepath.Join(tmp, "run")
 	repoDir := filepath.Join(tmp, "repo")
-	for _, d := range []string{dataDir, runDir, repoDir} {
+
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(homeDir, ".config"))
+	t.Setenv("XDG_DATA_HOME", xdgDataDir)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	for _, d := range []string{homeDir, configDir, xdgDataDir, dataDir, runDir, repoDir} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
 			t.Fatalf("mkdir %s: %v", d, err)
 		}
@@ -93,6 +122,7 @@ func TestDaemonFlowControllerMCPIntegrationEndToEnd(t *testing.T) {
 			t.Errorf("store.Close: %v", cerr)
 		}
 	}()
+	assertStoreForeignKeysEnabled(t, ctx, store)
 
 	projID := "sample-repo"
 	if _, err := store.Writer().ExecContext(ctx,
@@ -257,7 +287,7 @@ func TestDaemonFlowControllerMCPIntegrationEndToEnd(t *testing.T) {
 		return resp.Result.(mcp.CallToolResult)
 	}
 
-	// 1. Reject repo_path outside configured projects.
+	// 1. Reject repo_path outside configured projects with zero DB side effects.
 	badRepo := callMCP("ace_flow_create", map[string]any{
 		"title": "Bad Repo",
 		"nodes": []map[string]any{
@@ -266,6 +296,16 @@ func TestDaemonFlowControllerMCPIntegrationEndToEnd(t *testing.T) {
 	})
 	if !badRepo.IsError || !strings.Contains(badRepo.Content[0].Text, "repo_path") {
 		t.Fatalf("expected out-of-project repo_path rejected, got %+v", badRepo)
+	}
+	var badRuns, badNodes int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_runs;`).Scan(&badRuns); err != nil {
+		t.Fatalf("count flow_runs after bad repo: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&badNodes); err != nil {
+		t.Fatalf("count flow_nodes after bad repo: %v", err)
+	}
+	if badRuns != 0 || badNodes != 0 {
+		t.Fatalf("rejected ace_flow_create mutated DB: flow_runs=%d flow_nodes=%d, want 0 and 0", badRuns, badNodes)
 	}
 
 	// 2. Create and start a 2-wave DAG (agent -> exec) without specifying repo_path (auto-resolved from project_id).
@@ -1168,6 +1208,1569 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		t.Fatalf("read final .ace/project.toml: %v", err)
 	}
 	if string(onDiskFinal) != validProjectTOML {
-		t.Fatalf("read-only rejected calls mutated .ace/project.toml: %q", string(onDiskFinal))
+		t.Fatalf("read final .ace/project.toml: %q", string(onDiskFinal))
 	}
+}
+
+type flowTestControlledDriver struct {
+	mu          sync.Mutex
+	promptFn    func(ctx context.Context, sessionID string, blocks []acp.PromptContentBlock) (acp.SessionPromptResult, error)
+	promptCalls atomic.Int64
+}
+
+func (c *flowTestControlledDriver) setPromptFn(fn func(ctx context.Context, sessionID string, blocks []acp.PromptContentBlock) (acp.SessionPromptResult, error)) {
+	c.mu.Lock()
+	c.promptFn = fn
+	c.mu.Unlock()
+}
+
+type flowTestSessionDriver struct {
+	ctrl      *flowTestControlledDriver
+	sessionID string
+}
+
+func (d *flowTestSessionDriver) PID() int            { return 0 }
+func (d *flowTestSessionDriver) LastUsed() time.Time { return time.Now() }
+func (d *flowTestSessionDriver) Touch()              {}
+func (d *flowTestSessionDriver) Close()              {}
+func (d *flowTestSessionDriver) NewSession(context.Context, acp.DriverSessionParams) (string, error) {
+	return "acp:" + d.sessionID, nil
+}
+func (d *flowTestSessionDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *flowTestSessionDriver) ForkSession(context.Context, acp.DriverSessionParams) (string, error) {
+	return "", acp.ErrForkUnsupported
+}
+func (d *flowTestSessionDriver) Prompt(ctx context.Context, _ string, blocks []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	d.ctrl.promptCalls.Add(1)
+	d.ctrl.mu.Lock()
+	fn := d.ctrl.promptFn
+	d.ctrl.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, d.sessionID, blocks)
+	}
+	snippet := ""
+	if len(blocks) > 0 {
+		snippet = blocks[0].Text[:min(40, len(blocks[0].Text))]
+	}
+	return acp.SessionPromptResult{
+		StopReason: "end_turn",
+		Text:       "Implemented node cleanly: " + snippet,
+	}, nil
+}
+func (d *flowTestSessionDriver) Steer(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (d *flowTestSessionDriver) CancelSession(string) error { return nil }
+
+type flowMCPTestHarness struct {
+	t          *testing.T
+	ctx        context.Context
+	tmp        string
+	dataDir    string
+	runDir     string
+	repoDir    string
+	projID     string
+	chatSID    string
+	prof       config.ModelBehaviorProfile
+	store      *db.Store
+	bus        *notify.EventBus
+	mcpSrv     *mcp.Server
+	acpMgr     *acp.WorkerManager
+	localExec  *gate.LocalExecutor
+	flowRunner *daemonFlowAgentRunner
+	flowEng    *flow.FlowEngine
+	flowCtrl   *daemonFlowController
+	driver     *flowTestControlledDriver
+}
+
+func (h *flowMCPTestHarness) callMCPAs(sessionID, name string, args any) mcp.CallToolResult {
+	h.t.Helper()
+	rawArgs, err := json.Marshal(args)
+	if err != nil {
+		h.t.Fatalf("marshal args for %s: %v", name, err)
+	}
+	params, err := json.Marshal(map[string]any{
+		"name":      name,
+		"arguments": json.RawMessage(rawArgs),
+	})
+	if err != nil {
+		h.t.Fatalf("marshal params for %s: %v", name, err)
+	}
+	resp := h.mcpSrv.HandleRPC(h.ctx, sessionID, mcp.RPCRequest{
+		JSONRPC: "2.0",
+		ID:      json.RawMessage("1"),
+		Method:  "tools/call",
+		Params:  params,
+	})
+	if resp.Error != nil {
+		h.t.Fatalf("MCP RPC error on %s (%s): %+v", name, sessionID, resp.Error)
+	}
+	res, ok := resp.Result.(mcp.CallToolResult)
+	if !ok {
+		h.t.Fatalf("unexpected RPC result type for %s: %T", name, resp.Result)
+	}
+	if len(res.Content) == 0 {
+		h.t.Fatalf("empty MCP content for %s", name)
+	}
+	return res
+}
+
+func (h *flowMCPTestHarness) callMCP(name string, args any) mcp.CallToolResult {
+	h.t.Helper()
+	return h.callMCPAs(h.chatSID, name, args)
+}
+
+func (h *flowMCPTestHarness) countFlowGraph() (runs, nodes, edges int) {
+	h.t.Helper()
+	if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT COUNT(*) FROM flow_runs;`).Scan(&runs); err != nil {
+		h.t.Fatalf("count flow_runs: %v", err)
+	}
+	if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT COUNT(*) FROM flow_nodes;`).Scan(&nodes); err != nil {
+		h.t.Fatalf("count flow_nodes: %v", err)
+	}
+	if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT COUNT(*) FROM flow_edges;`).Scan(&edges); err != nil {
+		h.t.Fatalf("count flow_edges: %v", err)
+	}
+	return runs, nodes, edges
+}
+
+func waitForBusEvent(t *testing.T, sub *notify.Subscription, timeout time.Duration, desc string, match func(notify.Event) bool) notify.Event {
+	t.Helper()
+	waitCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	for {
+		select {
+		case <-waitCtx.Done():
+			t.Fatalf("timed out after %v waiting for EventBus event: %s", timeout, desc)
+		case ev, ok := <-sub.C():
+			if !ok {
+				t.Fatalf("EventBus subscription closed while waiting for: %s", desc)
+			}
+			if match(ev) {
+				return ev
+			}
+		}
+	}
+}
+
+func findFlowNode(t *testing.T, info mcp.FlowRunInfo, nodeID string) mcp.FlowNodeInfo {
+	t.Helper()
+	for _, n := range info.Nodes {
+		if n.ID == nodeID {
+			return n
+		}
+	}
+	t.Fatalf("node %q not found in FlowRunInfo %+v", nodeID, info)
+	return mcp.FlowNodeInfo{}
+}
+
+func newFlowMCPTestHarness(t *testing.T, clock config.Clock) *flowMCPTestHarness {
+	t.Helper()
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	configDir := filepath.Join(homeDir, ".config", "ace-lab")
+	xdgDataDir := filepath.Join(homeDir, ".local", "share")
+	dataDir := filepath.Join(tmp, "data")
+	runDir := filepath.Join(tmp, "run")
+	repoDir := filepath.Join(tmp, "repo")
+
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(homeDir, ".config"))
+	t.Setenv("XDG_DATA_HOME", xdgDataDir)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	for _, d := range []string{homeDir, configDir, xdgDataDir, dataDir, runDir, repoDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	canonRepoDir, err := filepath.EvalSymlinks(repoDir)
+	if err != nil {
+		t.Fatalf("eval repoDir: %v", err)
+	}
+	canonDataDir, err := filepath.EvalSymlinks(dataDir)
+	if err != nil {
+		t.Fatalf("eval dataDir: %v", err)
+	}
+
+	runGit := func(args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = canonRepoDir
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		if out, gerr := cmd.CombinedOutput(); gerr != nil {
+			t.Fatalf("git %v: %v: %s", args, gerr, string(out))
+		}
+	}
+	runGit("init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(canonRepoDir, "README.md"), []byte("hello\n"), 0o600); err != nil {
+		t.Fatalf("write README: %v", err)
+	}
+	runGit("add", "README.md")
+	runGit("commit", "-m", "init")
+
+	blobStore, err := blobs.NewStore(filepath.Join(canonDataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(canonDataDir, "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("store.Close: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+
+	projID := "sample-repo"
+	if _, err := store.Writer().ExecContext(ctx,
+		`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, created_at) VALUES (?, 'SR', 'app', 'Sample Repo', ?, '[]', 'aqua', ?);`,
+		projID, canonRepoDir, time.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert project: %v", err)
+	}
+
+	prof := config.ModelBehaviorProfile{
+		ProfileID: "std-prof",
+		EditStrategy: config.EditStrategyConfig{
+			Mode:               "acp_native",
+			MaxSingleEditLines: 200,
+		},
+		ToolPreset: config.ToolPresetConfig{
+			Preset:             "standard",
+			ToolOutputMaxLines: 200,
+		},
+		ContextPolicy: config.ContextPolicyConfig{
+			PruneAfterTurns:     6,
+			HandoffThresholdPct: 75,
+			MaxActiveSkills:     3,
+		},
+		EnginePassthrough: config.EnginePassthroughConfig{
+			ReasoningTraceMode: "preserve_all",
+			CacheHintMode:      "implicit_prefix",
+		},
+		WorkflowPolicy: config.WorkflowPolicyConfig{
+			RequirePlanAboveFiles:    3,
+			MaxSameErrorBeforeReplan: 2,
+			ReviewStrictness:         "strict",
+		},
+	}
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:    canonDataDir,
+			RuntimeDir: runDir,
+			Projects: []config.ProjectConfig{{
+				ID:            projID,
+				Monogram:      "SR",
+				CategoryGlyph: "app",
+				DisplayName:   "Sample Repo",
+				RootPath:      canonRepoDir,
+				AccentToken:   "aqua",
+			}},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"stub": {Kind: "flow_stub"},
+			},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleArchitect:   {Engine: "stub", Model: "m1", BehaviorProfile: "std-prof"},
+				config.RoleImplementer: {Engine: "stub", Model: "m1", BehaviorProfile: "std-prof"},
+				config.RoleReviewer:    {Engine: "stub", Model: "m1", BehaviorProfile: "std-prof"},
+				config.RoleFast:        {Engine: "stub", Model: "m1", BehaviorProfile: "std-prof"},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{"std-prof": prof},
+	}
+
+	bus := notify.NewEventBus(128)
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(configDir), policy.WithHomeDir(homeDir))
+	mcpSrv := mcp.NewServer(store, blobStore, broker)
+	drv := &flowTestControlledDriver{}
+	acpMgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(blobStore),
+		acp.WithEventBus(bus),
+		acp.WithToolLister(mcpSrv.ListTools),
+		acp.WithDriverFactory("flow_stub", func(_ context.Context, cfg acp.SessionConfig, _ acp.DriverLimits) (acp.EngineDriver, error) {
+			return &flowTestSessionDriver{ctrl: drv, sessionID: cfg.SessionID}, nil
+		}),
+	)
+	localExec := gate.NewLocalExecutor(config.ExecutionConfig{
+		LightConcurrency:  4,
+		HeavyConcurrency:  2,
+		QueueWaitTimeoutS: 30,
+		SyncExecTimeoutS:  30,
+		ActivityTimeoutS:  30,
+	})
+	t.Cleanup(func() {
+		if serr := localExec.Shutdown(ctx); serr != nil {
+			t.Errorf("localExec.Shutdown: %v", serr)
+		}
+	})
+	t.Cleanup(func() {
+		acpMgr.Shutdown(ctx)
+	})
+
+	flowRunner := newDaemonFlowAgentRunner(store, bus, acpMgr, mcpSrv, bundle, configDir, filepath.Join(runDir, "ipc.sock"), "ace-lab")
+	engOpts := []flow.EngineOption{
+		flow.WithWorktreesRoot(filepath.Join(canonDataDir, "worktrees")),
+		flow.WithBackend(localExec),
+		flow.WithAgentRunner(flowRunner),
+		flow.WithEventBus(bus),
+	}
+	if clock != nil {
+		engOpts = append(engOpts, flow.WithClock(clock))
+	}
+	flowEng, err := flow.NewFlowEngine(store, engOpts...)
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+	flowCtrl := newDaemonFlowController(flowEng, bundle, store, bus)
+	t.Cleanup(func() {
+		flowCtrl.Shutdown()
+	})
+	if err := mcpSrv.SetFlowController(flowCtrl); err != nil {
+		t.Fatalf("SetFlowController: %v", err)
+	}
+
+	chatSID := "chat-origin-1"
+	if err := store.InsertSession(ctx, db.SessionRecord{
+		ID:                chatSID,
+		PrimaryProjectID:  &projID,
+		Title:             "Origin Chat",
+		Source:            "web",
+		TaskKind:          "feature",
+		Mode:              "act",
+		WorktreePath:      canonRepoDir,
+		RoleID:            "implementer",
+		EngineID:          "stub",
+		ModelID:           "m1",
+		BehaviorProfileID: "std-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         time.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("InsertSession: %v", err)
+	}
+	if err := mcpSrv.RegisterSession(chatSID, "tok-chat", &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        chatSID,
+			PrimaryProjectID: &projID,
+			WorktreePath:     canonRepoDir,
+			Mode:             "act",
+			EditStrategyMode: "acp_native",
+		},
+		Profile: prof,
+		TurnSeq: 1,
+	}); err != nil {
+		t.Fatalf("RegisterSession chat: %v", err)
+	}
+
+	return &flowMCPTestHarness{
+		t: t, ctx: ctx, tmp: tmp, dataDir: canonDataDir, runDir: runDir, repoDir: canonRepoDir,
+		projID: projID, chatSID: chatSID, prof: prof, store: store, bus: bus, mcpSrv: mcpSrv,
+		acpMgr: acpMgr, localExec: localExec, flowRunner: flowRunner, flowEng: flowEng,
+		flowCtrl: flowCtrl, driver: drv,
+	}
+}
+
+func TestDaemonFlowAddNodesHappyPathsReopenAndLiveInjection(t *testing.T) {
+	t.Run("reopen_completed_run_inherits_project_and_repo", func(t *testing.T) {
+		h := newFlowMCPTestHarness(t, nil)
+
+		createRes := h.callMCP("ace_flow_create", map[string]any{
+			"title": "Initial 2-wave run",
+			"nodes": []map[string]any{
+				{"id": "impl", "kind": "agent", "title": "Implement", "prompt_spec": "Build feature"},
+				{"id": "verify", "kind": "exec", "title": "Verify", "prompt_spec": "test -f README.md && printf 'initial-ok'", "depends_on": []string{"impl"}},
+			},
+		})
+		if createRes.IsError {
+			t.Fatalf("ace_flow_create failed: %s", createRes.Content[0].Text)
+		}
+		var created mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(createRes.Content[0].Text), &created); err != nil {
+			t.Fatalf("decode create response: %v", err)
+		}
+
+		wait1Res := h.callMCP("ace_flow_wait", map[string]any{"timeout_sec": 30})
+		if wait1Res.IsError {
+			t.Fatalf("initial ace_flow_wait failed: %s", wait1Res.Content[0].Text)
+		}
+		var done1 mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(wait1Res.Content[0].Text), &done1); err != nil {
+			t.Fatalf("decode initial wait: %v", err)
+		}
+		if done1.Status != "completed" || done1.TotalWaves != 2 || done1.FinishedAt == nil {
+			t.Fatalf("unexpected initial completed run: %+v", done1)
+		}
+
+		// Append follow-up agent -> exec nodes omitting run_id, project_id, and repo_path.
+		addRes := h.callMCP("ace_flow_add_nodes", map[string]any{
+			"nodes": []map[string]any{
+				{"id": "followup-agent", "kind": "agent", "title": "Follow-up agent", "prompt_spec": "Add follow-up polish", "depends_on": []string{"verify"}},
+				{"id": "followup-exec", "kind": "exec", "title": "Follow-up verify", "prompt_spec": "test -f README.md && printf 'reopened-followup-ok'", "depends_on": []string{"followup-agent"}},
+			},
+		})
+		if addRes.IsError {
+			t.Fatalf("ace_flow_add_nodes failed: %s", addRes.Content[0].Text)
+		}
+		var added mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(addRes.Content[0].Text), &added); err != nil {
+			t.Fatalf("decode ace_flow_add_nodes response: %v", err)
+		}
+		if added.ID != created.ID || added.Status != "queued" || added.FinishedAt != nil || added.TotalWaves != 4 {
+			t.Fatalf("expected reopened queued run with 4 waves, got %+v", added)
+		}
+		for _, nid := range []string{"followup-agent", "followup-exec"} {
+			n := findFlowNode(t, added, nid)
+			if n.ProjectID == nil || *n.ProjectID != h.projID {
+				t.Fatalf("node %s project_id = %v, want %q", nid, n.ProjectID, h.projID)
+			}
+			if n.RepoPath != h.repoDir {
+				t.Fatalf("node %s repo_path = %q, want %q", nid, n.RepoPath, h.repoDir)
+			}
+		}
+
+		wait2Res := h.callMCP("ace_flow_wait", map[string]any{"run_id": created.ID, "timeout_sec": 30})
+		if wait2Res.IsError {
+			t.Fatalf("reopened ace_flow_wait failed: %s", wait2Res.Content[0].Text)
+		}
+		var done2 mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(wait2Res.Content[0].Text), &done2); err != nil {
+			t.Fatalf("decode reopened wait: %v", err)
+		}
+		if done2.Status != "completed" || done2.FinishedAt == nil || done2.TotalWaves != 4 || len(done2.Nodes) != 4 || len(done2.Edges) != 3 {
+			t.Fatalf("unexpected reopened completed run: %+v", done2)
+		}
+		fa := findFlowNode(t, done2, "followup-agent")
+		fe := findFlowNode(t, done2, "followup-exec")
+		wantBranch := "ace/flow-" + created.ID + "-followup-agent"
+		if fa.Status != "done" || fa.WorktreePath == "" || fa.GitBranch != wantBranch {
+			t.Fatalf("unexpected followup-agent node: %+v (want branch %q)", fa, wantBranch)
+		}
+		if fe.Status != "done" || fe.WorktreePath != fa.WorktreePath || fe.ExitCode == nil || *fe.ExitCode != 0 || fe.LastSummary != "reopened-followup-ok" {
+			t.Fatalf("unexpected followup-exec node: %+v", fe)
+		}
+
+		// Verify SQLite persistence of inherited project_id, repo_path, and final status.
+		var dbRunStatus string
+		var dbTotalWaves int
+		if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT status, total_waves FROM flow_runs WHERE id = ?;`, created.ID).Scan(&dbRunStatus, &dbTotalWaves); err != nil {
+			t.Fatalf("query reopened flow_run: %v", err)
+		}
+		if dbRunStatus != "completed" || dbTotalWaves != 4 {
+			t.Fatalf("SQLite flow_run = (%q, waves=%d), want (completed, 4)", dbRunStatus, dbTotalWaves)
+		}
+		var dbProj, dbRepo, dbNodeStatus string
+		if err := h.store.Reader().QueryRowContext(h.ctx,
+			`SELECT project_id, repo_path, status FROM flow_nodes WHERE run_id = ? AND id = ?;`,
+			created.ID, "followup-exec",
+		).Scan(&dbProj, &dbRepo, &dbNodeStatus); err != nil {
+			t.Fatalf("query followup-exec row: %v", err)
+		}
+		if dbProj != h.projID || dbRepo != h.repoDir || dbNodeStatus != "done" {
+			t.Fatalf("SQLite followup-exec = (%q, %q, %q), want (%q, %q, done)", dbProj, dbRepo, dbNodeStatus, h.projID, h.repoDir)
+		}
+	})
+
+	t.Run("live_injection_into_active_run_without_restart", func(t *testing.T) {
+		h := newFlowMCPTestHarness(t, nil)
+
+		startedCh := make(chan struct{}, 1)
+		releaseCh := make(chan struct{})
+		h.driver.setPromptFn(func(ctx context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+			select {
+			case startedCh <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseCh:
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: "gate-agent released cleanly"}, nil
+			case <-ctx.Done():
+				return acp.SessionPromptResult{}, ctx.Err()
+			}
+		})
+
+		sub := h.bus.Subscribe(128)
+		defer sub.Close()
+
+		createRes := h.callMCP("ace_flow_create", map[string]any{
+			"title": "Active blocking flow",
+			"nodes": []map[string]any{
+				{"id": "gate-agent", "kind": "agent", "title": "Blocking agent", "prompt_spec": "Hold until released"},
+			},
+		})
+		if createRes.IsError {
+			t.Fatalf("ace_flow_create failed: %s", createRes.Content[0].Text)
+		}
+		var created mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(createRes.Content[0].Text), &created); err != nil {
+			t.Fatalf("decode create: %v", err)
+		}
+
+		// Wait deterministically until gate-agent is executing inside ExecuteRun.
+		startWaitCtx, cancelStartWait := context.WithTimeout(h.ctx, 15*time.Second)
+		defer cancelStartWait()
+		select {
+		case <-startedCh:
+		case <-startWaitCtx.Done():
+			t.Fatal("timed out waiting for gate-agent to enter Prompt")
+		}
+
+		// Inject live-sibling (no deps -> runs immediately while gate-agent is blocked)
+		// and live-after (depends on both gate-agent and live-sibling).
+		addRes := h.callMCP("ace_flow_add_nodes", map[string]any{
+			"run_id": created.ID,
+			"nodes": []map[string]any{
+				{"id": "live-sibling", "kind": "exec", "title": "Live sibling exec", "prompt_spec": "printf 'live-injected-sibling'"},
+				{"id": "live-after", "kind": "exec", "title": "Live join exec", "prompt_spec": "printf 'live-injected-after'", "depends_on": []string{"gate-agent", "live-sibling"}},
+			},
+		})
+		if addRes.IsError {
+			t.Fatalf("live ace_flow_add_nodes failed: %s", addRes.Content[0].Text)
+		}
+		var added mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(addRes.Content[0].Text), &added); err != nil {
+			t.Fatalf("decode live add response: %v", err)
+		}
+		if added.Status != "running" || added.TotalWaves != 2 {
+			t.Fatalf("expected active running flow with 2 waves after live inject, got %+v", added)
+		}
+		for _, nid := range []string{"live-sibling", "live-after"} {
+			n := findFlowNode(t, added, nid)
+			if n.ProjectID == nil || *n.ProjectID != h.projID || n.RepoPath != h.repoDir {
+				t.Fatalf("live-injected node %s missing inherited project/repo: %+v", nid, n)
+			}
+		}
+
+		runningSummary := fmt.Sprintf("flow %s running", created.ID)
+		completedSummary := fmt.Sprintf("flow %s completed", created.ID)
+		resumeErrPrefix := fmt.Sprintf("flow %s resume error:", created.ID)
+		runningCount := 0
+		completedCount := 0
+		recordEv := func(ev notify.Event) {
+			if ev.Kind == "flow_progress" && ev.Payload == created.ID {
+				switch {
+				case ev.Summary == runningSummary:
+					runningCount++
+				case ev.Summary == completedSummary:
+					completedCount++
+				case strings.HasPrefix(ev.Summary, resumeErrPrefix):
+					t.Errorf("unexpected resume error during live injection: %s", ev.Summary)
+				}
+			}
+		}
+
+		// Proves injectedLive==true: live-sibling executes and finishes WHILE gate-agent is still blocked.
+		waitForBusEvent(t, sub, 15*time.Second, "live-sibling done before gate-agent release", func(ev notify.Event) bool {
+			recordEv(ev)
+			return ev.Kind == "flow_node_done" && ev.Payload == "live-sibling"
+		})
+
+		midRes := h.callMCP("ace_flow_get", map[string]any{"run_id": created.ID})
+		if midRes.IsError {
+			t.Fatalf("mid-flight ace_flow_get failed: %s", midRes.Content[0].Text)
+		}
+		var mid mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(midRes.Content[0].Text), &mid); err != nil {
+			t.Fatalf("decode mid-flight get: %v", err)
+		}
+		if mid.Status != "running" ||
+			findFlowNode(t, mid, "gate-agent").Status != "running" ||
+			findFlowNode(t, mid, "live-sibling").Status != "done" ||
+			findFlowNode(t, mid, "live-after").Status != "queued" {
+			t.Fatalf("unexpected mid-flight live-injection snapshot: %+v", mid)
+		}
+
+		close(releaseCh)
+
+		waitForBusEvent(t, sub, 15*time.Second, "live-injected run completed", func(ev notify.Event) bool {
+			recordEv(ev)
+			return ev.Kind == "flow_progress" && ev.Payload == created.ID && ev.Summary == completedSummary
+		})
+
+		waitRes := h.callMCP("ace_flow_wait", map[string]any{"run_id": created.ID, "timeout_sec": 30})
+		if waitRes.IsError {
+			t.Fatalf("ace_flow_wait after live injection failed: %s", waitRes.Content[0].Text)
+		}
+		var finished mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(waitRes.Content[0].Text), &finished); err != nil {
+			t.Fatalf("decode finished live flow: %v", err)
+		}
+		if finished.Status != "completed" || len(finished.Nodes) != 3 || len(finished.Edges) != 2 {
+			t.Fatalf("unexpected finished live flow: %+v", finished)
+		}
+		if findFlowNode(t, finished, "gate-agent").Status != "done" ||
+			findFlowNode(t, finished, "live-sibling").LastSummary != "live-injected-sibling" ||
+			findFlowNode(t, finished, "live-after").LastSummary != "live-injected-after" {
+			t.Fatalf("unexpected final live node states: %+v", finished.Nodes)
+		}
+
+		// Wait for all controller background goroutines and drain remaining bus events to prove zero restart.
+		h.flowCtrl.Shutdown()
+		for {
+			select {
+			case ev, ok := <-sub.C():
+				if !ok {
+					goto drained
+				}
+				recordEv(ev)
+			default:
+				goto drained
+			}
+		}
+	drained:
+		if runningCount != 1 || completedCount != 1 {
+			t.Fatalf("live injection should execute in single run without restart: runningEvents=%d completedEvents=%d, want 1 and 1", runningCount, completedCount)
+		}
+	})
+}
+
+func TestDaemonFlowAddNodesRejectionsZeroDBSideEffects(t *testing.T) {
+	h := newFlowMCPTestHarness(t, nil)
+
+	// Seed a completed base run.
+	createBase := h.callMCP("ace_flow_create", map[string]any{
+		"title": "Completed base run",
+		"nodes": []map[string]any{
+			{"id": "seed-ok", "kind": "exec", "title": "Seed exec", "prompt_spec": "printf 'seed-ok'"},
+		},
+	})
+	if createBase.IsError {
+		t.Fatalf("create base run failed: %s", createBase.Content[0].Text)
+	}
+	var baseRun mcp.FlowRunInfo
+	if err := json.Unmarshal([]byte(createBase.Content[0].Text), &baseRun); err != nil {
+		t.Fatalf("decode base run: %v", err)
+	}
+	waitBase := h.callMCP("ace_flow_wait", map[string]any{"run_id": baseRun.ID, "timeout_sec": 30})
+	if waitBase.IsError {
+		t.Fatalf("wait base run failed: %s", waitBase.Content[0].Text)
+	}
+	var baseDone mcp.FlowRunInfo
+	if err := json.Unmarshal([]byte(waitBase.Content[0].Text), &baseDone); err != nil {
+		t.Fatalf("decode base done: %v", err)
+	}
+	if baseDone.Status != "completed" {
+		t.Fatalf("base run status = %q, want completed", baseDone.Status)
+	}
+
+	// Seed a second run (start=false) and cancel it via ace_flow_cancel.
+	createCancel := h.callMCP("ace_flow_create", map[string]any{
+		"title": "Cancelled target run",
+		"start": false,
+		"nodes": []map[string]any{
+			{"id": "cancel-seed", "kind": "exec", "title": "Cancel seed", "prompt_spec": "true"},
+		},
+	})
+	if createCancel.IsError {
+		t.Fatalf("create cancel run failed: %s", createCancel.Content[0].Text)
+	}
+	var cancelRun mcp.FlowRunInfo
+	if err := json.Unmarshal([]byte(createCancel.Content[0].Text), &cancelRun); err != nil {
+		t.Fatalf("decode cancel run: %v", err)
+	}
+	cancelRes := h.callMCP("ace_flow_cancel", map[string]any{"run_id": cancelRun.ID})
+	if cancelRes.IsError {
+		t.Fatalf("ace_flow_cancel failed: %s", cancelRes.Content[0].Text)
+	}
+
+	// Prepare filesystem fixtures for symlink-ancestor escape and dangling symlink under dataDir/worktrees.
+	outsideDir := filepath.Join(h.tmp, "outside-secret")
+	wtRoot := filepath.Join(h.dataDir, "worktrees")
+	legitWT := filepath.Join(wtRoot, h.projID, "managed-wt")
+	for _, d := range []string{outsideDir, wtRoot, legitWT} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	escapeLink := filepath.Join(wtRoot, "escape-link")
+	if err := os.Symlink(outsideDir, escapeLink); err != nil {
+		t.Fatalf("symlink escape-link: %v", err)
+	}
+	danglingLink := filepath.Join(wtRoot, "dangling-link")
+	if err := os.Symlink(filepath.Join(h.tmp, "missing-target"), danglingLink); err != nil {
+		t.Fatalf("symlink dangling-link: %v", err)
+	}
+
+	runsBefore, nodesBefore, edgesBefore := h.countFlowGraph()
+	if runsBefore != 2 || nodesBefore != 2 || edgesBefore != 0 {
+		t.Fatalf("unexpected initial flow graph counts: runs=%d nodes=%d edges=%d, want 2/2/0", runsBefore, nodesBefore, edgesBefore)
+	}
+	promptCallsBefore := h.driver.promptCalls.Load()
+
+	rejectCases := []struct {
+		name     string
+		runID    string
+		node     map[string]any
+		wantHint string
+	}{
+		{
+			name:  "unknown_project_id",
+			runID: baseRun.ID,
+			node: map[string]any{
+				"id": "rej-unknown-proj", "kind": "agent", "project_id": "no-such-project",
+				"title": "Unknown project", "prompt_spec": "noop", "depends_on": []string{"seed-ok"},
+			},
+			wantHint: "unknown project_id",
+		},
+		{
+			name:  "relative_repo_path",
+			runID: baseRun.ID,
+			node: map[string]any{
+				"id": "rej-rel-repo", "kind": "exec", "repo_path": "relative/repo",
+				"title": "Relative repo", "prompt_spec": "true", "depends_on": []string{"seed-ok"},
+			},
+			wantHint: "repo_path",
+		},
+		{
+			name:  "dotdot_traversal_repo_path",
+			runID: baseRun.ID,
+			node: map[string]any{
+				"id": "rej-dotdot-repo", "kind": "exec", "repo_path": wtRoot + "/../outside-secret",
+				"title": "Dotdot escape", "prompt_spec": "true", "depends_on": []string{"seed-ok"},
+			},
+			wantHint: "repo_path",
+		},
+		{
+			name:  "symlink_ancestor_escape_nonexistent_leaf",
+			runID: baseRun.ID,
+			node: map[string]any{
+				"id": "rej-symlink-escape", "kind": "exec", "repo_path": filepath.Join(escapeLink, "nonexistent"),
+				"title": "Symlink ancestor escape", "prompt_spec": "true", "depends_on": []string{"seed-ok"},
+			},
+			wantHint: "repo_path",
+		},
+		{
+			name:  "dangling_symlink_under_worktrees",
+			runID: baseRun.ID,
+			node: map[string]any{
+				"id": "rej-dangling-symlink", "kind": "exec", "repo_path": filepath.Join(danglingLink, "nonexistent"),
+				"title": "Dangling symlink", "prompt_spec": "true", "depends_on": []string{"seed-ok"},
+			},
+			wantHint: "repo_path",
+		},
+		{
+			name:  "cancelled_run",
+			runID: cancelRun.ID,
+			node: map[string]any{
+				"id": "rej-cancelled-run", "kind": "exec",
+				"title": "Add to cancelled", "prompt_spec": "true", "depends_on": []string{"cancel-seed"},
+			},
+			wantHint: "cancelled",
+		},
+	}
+
+	for _, tc := range rejectCases {
+		res := h.callMCP("ace_flow_add_nodes", map[string]any{
+			"run_id": tc.runID,
+			"nodes":  []map[string]any{tc.node},
+		})
+		if !res.IsError || !strings.Contains(res.Content[0].Text, tc.wantHint) {
+			t.Fatalf("%s: expected IsError containing %q, got %+v", tc.name, tc.wantHint, res)
+		}
+
+		// Assert ZERO DB side effects and ZERO agent invocations after every rejection.
+		rAfter, nAfter, eAfter := h.countFlowGraph()
+		if rAfter != runsBefore || nAfter != nodesBefore || eAfter != edgesBefore {
+			t.Fatalf("%s: DB mutated on rejection: got (%d/%d/%d), want (%d/%d/%d)",
+				tc.name, rAfter, nAfter, eAfter, runsBefore, nodesBefore, edgesBefore)
+		}
+		var baseStatus, cancelStatus string
+		if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT status FROM flow_runs WHERE id = ?;`, baseRun.ID).Scan(&baseStatus); err != nil {
+			t.Fatalf("%s: query base status: %v", tc.name, err)
+		}
+		if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT status FROM flow_runs WHERE id = ?;`, cancelRun.ID).Scan(&cancelStatus); err != nil {
+			t.Fatalf("%s: query cancel status: %v", tc.name, err)
+		}
+		if baseStatus != "completed" || cancelStatus != "cancelled" {
+			t.Fatalf("%s: run statuses mutated: base=%q cancel=%q", tc.name, baseStatus, cancelStatus)
+		}
+		if gotCalls := h.driver.promptCalls.Load(); gotCalls != promptCallsBefore {
+			t.Fatalf("%s: promptCalls = %d, want %d", tc.name, gotCalls, promptCallsBefore)
+		}
+	}
+
+	// Positive boundary control: a legitimate managed worktree path under dataDir/worktrees IS accepted.
+	okManaged := h.callMCP("ace_flow_add_nodes", map[string]any{
+		"run_id": baseRun.ID,
+		"nodes": []map[string]any{
+			{"id": "ok-managed-wt", "kind": "exec", "repo_path": legitWT, "title": "Managed WT control", "prompt_spec": "printf 'managed-wt-ok'", "depends_on": []string{"seed-ok"}},
+		},
+	})
+	if okManaged.IsError {
+		t.Fatalf("positive managed worktree control failed: %s", okManaged.Content[0].Text)
+	}
+	waitCtrl := h.callMCP("ace_flow_wait", map[string]any{"run_id": baseRun.ID, "timeout_sec": 30})
+	if waitCtrl.IsError {
+		t.Fatalf("wait managed worktree control failed: %s", waitCtrl.Content[0].Text)
+	}
+	var ctrlDone mcp.FlowRunInfo
+	if err := json.Unmarshal([]byte(waitCtrl.Content[0].Text), &ctrlDone); err != nil {
+		t.Fatalf("decode managed worktree done: %v", err)
+	}
+	if ctrlDone.Status != "completed" || findFlowNode(t, ctrlDone, "ok-managed-wt").LastSummary != "managed-wt-ok" {
+		t.Fatalf("unexpected managed worktree completion: %+v", ctrlDone)
+	}
+}
+
+func TestDaemonFlowNodeActionSkipAndRetryResumeDownstream(t *testing.T) {
+	t.Run("skip_resumes_downstream_queued_node", func(t *testing.T) {
+		h := newFlowMCPTestHarness(t, nil)
+		failSub := h.bus.Subscribe(128)
+		defer failSub.Close()
+
+		createRes := h.callMCP("ace_flow_create", map[string]any{
+			"title": "Skip resume downstream flow",
+			"nodes": []map[string]any{
+				{
+					"id":          "step-fail",
+					"kind":        "exec",
+					"title":       "Failing step",
+					"prompt_spec": "fail step",
+					"argv":        []string{"sh", "-c", "printf 'step-fail-err' >&2; exit 1"},
+				},
+				{
+					"id":          "step-after-skip",
+					"kind":        "exec",
+					"title":       "Downstream step",
+					"prompt_spec": "downstream after skip",
+					"argv":        []string{"sh", "-c", "printf 'after-skip-done'"},
+					"depends_on":  []string{"step-fail"},
+				},
+			},
+		})
+		if createRes.IsError {
+			t.Fatalf("ace_flow_create failed: %s", createRes.Content[0].Text)
+		}
+		var created mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(createRes.Content[0].Text), &created); err != nil {
+			t.Fatalf("decode create: %v", err)
+		}
+
+		// Wait until ExecuteRun has completely exited and finalized status='failed'.
+		errPrefix := fmt.Sprintf("flow %s error: ", created.ID)
+		waitForBusEvent(t, failSub, 15*time.Second, "initial failing run finalized", func(ev notify.Event) bool {
+			return ev.Kind == "flow_progress" && ev.Payload == created.ID && strings.HasPrefix(ev.Summary, errPrefix)
+		})
+
+		waitFail := h.callMCP("ace_flow_wait", map[string]any{"run_id": created.ID, "timeout_sec": 30, "stop_on_failure": false})
+		if waitFail.IsError {
+			t.Fatalf("ace_flow_wait failed: %s", waitFail.Content[0].Text)
+		}
+		var failedRun mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(waitFail.Content[0].Text), &failedRun); err != nil {
+			t.Fatalf("decode failed run: %v", err)
+		}
+		if failedRun.Status != "failed" ||
+			findFlowNode(t, failedRun, "step-fail").Status != "failed" ||
+			findFlowNode(t, failedRun, "step-after-skip").Status != "queued" {
+			t.Fatalf("unexpected failed state before skip: %+v", failedRun)
+		}
+
+		sub := h.bus.Subscribe(128)
+		defer sub.Close()
+
+		skipRes := h.callMCP("ace_flow_node_action", map[string]any{
+			"run_id":  created.ID,
+			"node_id": "step-fail",
+			"action":  "skip",
+		})
+		if skipRes.IsError {
+			t.Fatalf("ace_flow_node_action(skip) failed: %s", skipRes.Content[0].Text)
+		}
+		var actRes mcp.FlowNodeActionResult
+		if err := json.Unmarshal([]byte(skipRes.Content[0].Text), &actRes); err != nil {
+			t.Fatalf("decode skip action result: %v", err)
+		}
+		if actRes.RunID != created.ID || actRes.NodeID != "step-fail" || actRes.Action != "skip" || actRes.Status != "skipped" {
+			t.Fatalf("unexpected skip action result: %+v", actRes)
+		}
+
+		completedSummary := fmt.Sprintf("flow %s completed", created.ID)
+		waitForBusEvent(t, sub, 15*time.Second, "skip-resumed run completed", func(ev notify.Event) bool {
+			return ev.Kind == "flow_progress" && ev.Payload == created.ID && ev.Summary == completedSummary
+		})
+
+		getRes := h.callMCP("ace_flow_get", map[string]any{"run_id": created.ID})
+		if getRes.IsError {
+			t.Fatalf("ace_flow_get after skip failed: %s", getRes.Content[0].Text)
+		}
+		var doneRun mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(getRes.Content[0].Text), &doneRun); err != nil {
+			t.Fatalf("decode done run after skip: %v", err)
+		}
+		nFail := findFlowNode(t, doneRun, "step-fail")
+		nDown := findFlowNode(t, doneRun, "step-after-skip")
+		if doneRun.Status != "completed" || doneRun.FinishedAt == nil ||
+			nFail.Status != "skipped" || nFail.ResolutionState != flow.ResolutionAutoDismissed ||
+			nDown.Status != "done" || nDown.ExitCode == nil || *nDown.ExitCode != 0 || nDown.LastSummary != "after-skip-done" {
+			t.Fatalf("unexpected run state after skip resume: run=%+v", doneRun)
+		}
+
+		// Negative boundary: skipping an already-done node fails with zero DB mutation.
+		badSkip := h.callMCP("ace_flow_node_action", map[string]any{
+			"run_id":  created.ID,
+			"node_id": "step-after-skip",
+			"action":  "skip",
+		})
+		if !badSkip.IsError {
+			t.Fatalf("expected skipping completed node rejected, got %+v", badSkip)
+		}
+		var dbDownStatus string
+		if err := h.store.Reader().QueryRowContext(h.ctx,
+			`SELECT status FROM flow_nodes WHERE run_id = ? AND id = ?;`,
+			created.ID, "step-after-skip",
+		).Scan(&dbDownStatus); err != nil {
+			t.Fatalf("query step-after-skip status: %v", err)
+		}
+		if dbDownStatus != "done" {
+			t.Fatalf("rejected skip mutated step-after-skip status to %q, want done", dbDownStatus)
+		}
+	})
+
+	t.Run("retry_resumes_downstream_queued_node", func(t *testing.T) {
+		h := newFlowMCPTestHarness(t, nil)
+		sentinel := filepath.Join(h.tmp, "allow-retry-pass")
+		failSub := h.bus.Subscribe(128)
+		defer failSub.Close()
+
+		createRes := h.callMCP("ace_flow_create", map[string]any{
+			"title": "Retry resume downstream flow",
+			"nodes": []map[string]any{
+				{
+					"id":          "step-flaky",
+					"kind":        "exec",
+					"title":       "Flaky step",
+					"prompt_spec": "flaky sentinel check",
+					"argv":        []string{"sh", "-c", "if [ -f \"$RETRY_SENTINEL\" ]; then printf 'retry-ok'; else printf 'retry-fail' >&2; exit 1; fi"},
+					"env":         map[string]string{"RETRY_SENTINEL": sentinel},
+				},
+				{
+					"id":          "step-after-retry",
+					"kind":        "exec",
+					"title":       "Downstream after retry",
+					"prompt_spec": "downstream after retry",
+					"argv":        []string{"sh", "-c", "printf 'downstream-after-retry'"},
+					"depends_on":  []string{"step-flaky"},
+				},
+			},
+		})
+		if createRes.IsError {
+			t.Fatalf("ace_flow_create failed: %s", createRes.Content[0].Text)
+		}
+		var created mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(createRes.Content[0].Text), &created); err != nil {
+			t.Fatalf("decode create: %v", err)
+		}
+
+		// Wait until ExecuteRun has completely exited and released activeRuns before retrying.
+		errPrefix := fmt.Sprintf("flow %s error: ", created.ID)
+		waitForBusEvent(t, failSub, 15*time.Second, "initial flaky run finalized", func(ev notify.Event) bool {
+			return ev.Kind == "flow_progress" && ev.Payload == created.ID && strings.HasPrefix(ev.Summary, errPrefix)
+		})
+
+		waitFail := h.callMCP("ace_flow_wait", map[string]any{"run_id": created.ID, "timeout_sec": 30, "stop_on_failure": false})
+		if waitFail.IsError {
+			t.Fatalf("ace_flow_wait failed: %s", waitFail.Content[0].Text)
+		}
+		var failedRun mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(waitFail.Content[0].Text), &failedRun); err != nil {
+			t.Fatalf("decode failed run: %v", err)
+		}
+		if failedRun.Status != "failed" ||
+			findFlowNode(t, failedRun, "step-flaky").Status != "failed" ||
+			findFlowNode(t, failedRun, "step-flaky").ConsecutiveGateFailures != 1 ||
+			findFlowNode(t, failedRun, "step-after-retry").Status != "queued" {
+			t.Fatalf("unexpected failed state before retry: %+v", failedRun)
+		}
+
+		// Boundary: retry that still fails does NOT launch downstream queued nodes.
+		failRetry := h.callMCP("ace_flow_node_action", map[string]any{
+			"run_id":  created.ID,
+			"node_id": "step-flaky",
+			"action":  "retry",
+		})
+		if !failRetry.IsError {
+			t.Fatalf("expected failing retry to return IsError=true, got %+v", failRetry)
+		}
+		var dbRunSt, dbDownSt string
+		var dbStrikes int
+		if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT status FROM flow_runs WHERE id = ?;`, created.ID).Scan(&dbRunSt); err != nil {
+			t.Fatalf("query run status after failing retry: %v", err)
+		}
+		if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT consecutive_gate_failures FROM flow_nodes WHERE run_id = ? AND id = ?;`, created.ID, "step-flaky").Scan(&dbStrikes); err != nil {
+			t.Fatalf("query strikes after failing retry: %v", err)
+		}
+		if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT status FROM flow_nodes WHERE run_id = ? AND id = ?;`, created.ID, "step-after-retry").Scan(&dbDownSt); err != nil {
+			t.Fatalf("query downstream status after failing retry: %v", err)
+		}
+		if dbRunSt != "failed" || dbStrikes != 2 || dbDownSt != "queued" {
+			t.Fatalf("after failing retry: run=%q strikes=%d downstream=%q, want (failed, 2, queued)", dbRunSt, dbStrikes, dbDownSt)
+		}
+
+		// Adversarial check: an active flow worker session (IsFlowWorker=true) cannot invoke node_action or cancel.
+		workerSID := "flow-worker-forbidden-1"
+		if err := h.mcpSrv.RegisterSession(workerSID, "tok-worker-forbidden", &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        workerSID,
+				PrimaryProjectID: &h.projID,
+				WorktreePath:     h.repoDir,
+				Mode:             "act",
+				EditStrategyMode: "acp_native",
+			},
+			Profile:      h.prof,
+			TurnSeq:      1,
+			IsFlowWorker: true,
+		}); err != nil {
+			t.Fatalf("RegisterSession worker: %v", err)
+		}
+		t.Cleanup(func() { h.mcpSrv.UnregisterSession(workerSID) })
+		for _, tc := range []struct {
+			tool string
+			args map[string]any
+		}{
+			{"ace_flow_node_action", map[string]any{"run_id": created.ID, "node_id": "step-flaky", "action": "skip"}},
+			{"ace_flow_cancel", map[string]any{"run_id": created.ID}},
+		} {
+			res := h.callMCPAs(workerSID, tc.tool, tc.args)
+			if !res.IsError || !strings.Contains(res.Content[0].Text, "refused inside an active flow worker node") {
+				t.Fatalf("worker %s expected refused error, got %+v", tc.tool, res)
+			}
+		}
+
+		// Positive retry: allow step-flaky to succeed and verify launchResumeAsync drives step-after-retry to completed.
+		if err := os.WriteFile(sentinel, []byte("ok\n"), 0o600); err != nil {
+			t.Fatalf("write retry sentinel: %v", err)
+		}
+		sub := h.bus.Subscribe(128)
+		defer sub.Close()
+
+		retryRes := h.callMCP("ace_flow_node_action", map[string]any{
+			"run_id":  created.ID,
+			"node_id": "step-flaky",
+			"action":  "retry",
+		})
+		if retryRes.IsError {
+			t.Fatalf("ace_flow_node_action(retry) failed: %s", retryRes.Content[0].Text)
+		}
+		var actRes mcp.FlowNodeActionResult
+		if err := json.Unmarshal([]byte(retryRes.Content[0].Text), &actRes); err != nil {
+			t.Fatalf("decode retry action result: %v", err)
+		}
+		if actRes.RunID != created.ID || actRes.NodeID != "step-flaky" || actRes.Action != "retry" ||
+			actRes.Status != "done" || actRes.ResolutionState != flow.ResolutionSuperseded {
+			t.Fatalf("unexpected retry action result: %+v", actRes)
+		}
+
+		completedSummary := fmt.Sprintf("flow %s completed", created.ID)
+		waitForBusEvent(t, sub, 15*time.Second, "retry-resumed run completed", func(ev notify.Event) bool {
+			return ev.Kind == "flow_progress" && ev.Payload == created.ID && ev.Summary == completedSummary
+		})
+
+		getRes := h.callMCP("ace_flow_get", map[string]any{"run_id": created.ID})
+		if getRes.IsError {
+			t.Fatalf("ace_flow_get after retry failed: %s", getRes.Content[0].Text)
+		}
+		var doneRun mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(getRes.Content[0].Text), &doneRun); err != nil {
+			t.Fatalf("decode done run after retry: %v", err)
+		}
+		nFlaky := findFlowNode(t, doneRun, "step-flaky")
+		nDown := findFlowNode(t, doneRun, "step-after-retry")
+		if doneRun.Status != "completed" || doneRun.FinishedAt == nil ||
+			nFlaky.Status != "done" || nFlaky.ResolutionState != flow.ResolutionSuperseded ||
+			nFlaky.ExitCode == nil || *nFlaky.ExitCode != 0 || nFlaky.LastSummary != "retry-ok" || nFlaky.ErrorSummary != "" ||
+			nDown.Status != "done" || nDown.ExitCode == nil || *nDown.ExitCode != 0 || nDown.LastSummary != "downstream-after-retry" {
+			t.Fatalf("unexpected run state after retry resume: run=%+v", doneRun)
+		}
+	})
+}
+
+func TestDaemonFlowControllerToFlowRunInfoTelemetryAndSecretScrubbing(t *testing.T) {
+	t.Run("e2e_mcp_flow_telemetry_and_secret_scrubbing", func(t *testing.T) {
+		const startUnix int64 = 1700001000
+		clk := config.NewFakeClock(time.Unix(startUnix, 0))
+		h := newFlowMCPTestHarness(t, clk)
+
+		h.driver.setPromptFn(func(_ context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+			clk.Advance(15 * time.Second)
+			return acp.SessionPromptResult{
+				StopReason: "end_turn",
+				Text:       "Agent done Authorization: Bearer agent-secret-token-999 key=sk-agentSecretKey123456",
+			}, nil
+		})
+
+		createRes := h.callMCP("ace_flow_create", map[string]any{
+			"title": "Telemetry and secret scrubbing flow",
+			"nodes": []map[string]any{
+				{"id": "agent-sec", "kind": "agent", "title": "Agent returning secrets", "prompt_spec": "Do work"},
+				{
+					"id":          "exec-sec",
+					"kind":        "exec",
+					"title":       "Exec failing with secrets",
+					"prompt_spec": "emit secret failure",
+					"argv":        []string{"sh", "-c", "printf 'exec fail Bearer exec-secret-token-888 key=sk-execSecretKey987654' >&2; exit 42"},
+					"depends_on":  []string{"agent-sec"},
+				},
+			},
+		})
+		if createRes.IsError {
+			t.Fatalf("ace_flow_create failed: %s", createRes.Content[0].Text)
+		}
+		var created mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(createRes.Content[0].Text), &created); err != nil {
+			t.Fatalf("decode create: %v", err)
+		}
+
+		waitRes := h.callMCP("ace_flow_wait", map[string]any{"run_id": created.ID, "timeout_sec": 30, "stop_on_failure": false})
+		if waitRes.IsError {
+			t.Fatalf("ace_flow_wait failed: %s", waitRes.Content[0].Text)
+		}
+
+		getRes := h.callMCP("ace_flow_get", map[string]any{"run_id": created.ID})
+		if getRes.IsError {
+			t.Fatalf("ace_flow_get failed: %s", getRes.Content[0].Text)
+		}
+		rawJSON := getRes.Content[0].Text
+		for _, leaked := range []string{
+			"agent-secret-token-999",
+			"sk-agentSecretKey123456",
+			"exec-secret-token-888",
+			"sk-execSecretKey987654",
+		} {
+			if strings.Contains(rawJSON, leaked) {
+				t.Fatalf("ace_flow_get JSON leaked secret %q in payload: %s", leaked, rawJSON)
+			}
+		}
+
+		var info mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(rawJSON), &info); err != nil {
+			t.Fatalf("decode ace_flow_get: %v", err)
+		}
+		wantBranch := "ace/flow-" + created.ID + "-agent-sec"
+		agentNode := findFlowNode(t, info, "agent-sec")
+		execNode := findFlowNode(t, info, "exec-sec")
+
+		if agentNode.StartedAt == nil || *agentNode.StartedAt != startUnix {
+			t.Fatalf("agent StartedAt = %v, want %d", agentNode.StartedAt, startUnix)
+		}
+		if agentNode.FinishedAt == nil || *agentNode.FinishedAt != startUnix+15 {
+			t.Fatalf("agent FinishedAt = %v, want %d", agentNode.FinishedAt, startUnix+15)
+		}
+		if agentNode.ExitCode != nil {
+			t.Fatalf("agent ExitCode = %v, want nil", *agentNode.ExitCode)
+		}
+		if agentNode.GitBranch != wantBranch {
+			t.Fatalf("agent GitBranch = %q, want %q", agentNode.GitBranch, wantBranch)
+		}
+		const wantAgentSummary = "Agent done Authorization: Bearer [REDACTED] key=[REDACTED]"
+		if agentNode.LastSummary != wantAgentSummary {
+			t.Fatalf("agent LastSummary = %q, want %q", agentNode.LastSummary, wantAgentSummary)
+		}
+
+		if execNode.StartedAt == nil || *execNode.StartedAt != startUnix+15 {
+			t.Fatalf("exec StartedAt = %v, want %d", execNode.StartedAt, startUnix+15)
+		}
+		if execNode.FinishedAt == nil || *execNode.FinishedAt != startUnix+15 {
+			t.Fatalf("exec FinishedAt = %v, want %d", execNode.FinishedAt, startUnix+15)
+		}
+		if execNode.ExitCode == nil || *execNode.ExitCode != 42 {
+			t.Fatalf("exec ExitCode = %v, want 42", execNode.ExitCode)
+		}
+		if execNode.GitBranch != wantBranch {
+			t.Fatalf("exec GitBranch = %q, want %q", execNode.GitBranch, wantBranch)
+		}
+		const wantExecScrubbed = "exec fail Bearer [REDACTED] key=[REDACTED]"
+		if execNode.ErrorSummary != wantExecScrubbed {
+			t.Fatalf("exec ErrorSummary = %q, want %q", execNode.ErrorSummary, wantExecScrubbed)
+		}
+		if execNode.LastSummary != wantExecScrubbed {
+			t.Fatalf("exec LastSummary = %q, want %q", execNode.LastSummary, wantExecScrubbed)
+		}
+	})
+
+	t.Run("direct_to_flow_run_info_exact_fields_precedence_and_boundaries", func(t *testing.T) {
+		h := newFlowMCPTestHarness(t, nil)
+
+		workerSID := "worker-toflowruninfo-1"
+		if err := h.store.InsertSession(h.ctx, db.SessionRecord{
+			ID:                workerSID,
+			PrimaryProjectID:  &h.projID,
+			Title:             "Worker Summary Session",
+			Source:            "flow",
+			TaskKind:          "general",
+			Mode:              "act",
+			WorktreePath:      h.repoDir,
+			RoleID:            "implementer",
+			EngineID:          "stub",
+			ModelID:           "m1",
+			BehaviorProfileID: "std-prof",
+			AttentionState:    "idle",
+			UpdatedAt:         1700000100,
+		}); err != nil {
+			t.Fatalf("InsertSession worker: %v", err)
+		}
+		for _, ev := range []db.EventRecord{
+			{SessionID: workerSID, TurnSeq: 1, Layer: 1, Kind: "assistant_message", SummaryText: "stale older summary", CreatedAt: 1700000101},
+			{SessionID: workerSID, TurnSeq: 2, Layer: 1, Kind: "assistant_message", SummaryText: "  latest Bearer direct-bearer-111 key=sk-directSecretKey123456  ", CreatedAt: 1700000102},
+			{SessionID: workerSID, TurnSeq: 2, Layer: 1, Kind: "user_message", SummaryText: "non-assistant event must be ignored", CreatedAt: 1700000103},
+		} {
+			if _, err := h.store.InsertEvent(h.ctx, ev); err != nil {
+				t.Fatalf("InsertEvent(%s): %v", ev.Kind, err)
+			}
+		}
+
+		exitZero := 0
+		exitThirteen := 13
+		finRun := int64(1700000500)
+		rv := flow.RunView{
+			ID:          "run-direct-1",
+			Title:       "Direct toFlowRunInfo test",
+			CurrentWave: 2,
+			TotalWaves:  2,
+			Status:      "failed",
+			CreatedAt:   1700000050,
+			FinishedAt:  &finRun,
+			Nodes: []flow.NodeView{
+				{
+					ID:              "node-a",
+					WaveIndex:       1,
+					Kind:            flow.NodeKindAgent,
+					Title:           "Agent with assistant event",
+					WorkerSessionID: &workerSID,
+					Status:          "failed",
+					ResolutionState: flow.ResolutionUnresolved,
+					ErrorSummary:    "err Bearer err-bearer-222 and sk-errSecretKey12345678",
+					OutputExcerpt:   "shadowed by assistant_message",
+					StartedAt:       1700000100,
+					FinishedAt:      1700000250,
+					ExitCode:        &exitZero,
+					GitBranch:       "ace/flow-exact-a",
+				},
+				{
+					ID:              "node-b",
+					WaveIndex:       2,
+					Kind:            flow.NodeKindExec,
+					Title:           "Exec with OutputExcerpt fallback",
+					Status:          "failed",
+					ResolutionState: flow.ResolutionUnresolved,
+					OutputExcerpt:   "  fallback Bearer out-bearer-333 sk-outSecretKey12345678  ",
+					StartedAt:       1700000300,
+					FinishedAt:      1700000450,
+					ExitCode:        &exitThirteen,
+					GitBranch:       "ace/flow-exact-b",
+				},
+				{
+					ID:              "node-c",
+					WaveIndex:       2,
+					Kind:            flow.NodeKindExec,
+					Title:           "Zero-timestamp and UTF-8 cap boundary",
+					Status:          "queued",
+					ResolutionState: flow.ResolutionUnresolved,
+					OutputExcerpt:   strings.Repeat("あ", 400),
+					StartedAt:       0,
+					FinishedAt:      0,
+					ExitCode:        nil,
+					GitBranch:       "",
+				},
+			},
+			Edges: []flow.EdgeSpec{{From: "node-a", To: "node-b"}},
+		}
+
+		info := h.flowCtrl.toFlowRunInfo(h.ctx, rv)
+		exitZero = 99 // Verify toFlowRunInfo deep-copied ExitCode pointer.
+
+		nA := findFlowNode(t, info, "node-a")
+		if nA.StartedAt == nil || *nA.StartedAt != 1700000100 ||
+			nA.FinishedAt == nil || *nA.FinishedAt != 1700000250 ||
+			nA.ExitCode == nil || *nA.ExitCode != 0 ||
+			nA.GitBranch != "ace/flow-exact-a" ||
+			nA.ErrorSummary != "err Bearer [REDACTED] and [REDACTED]" ||
+			nA.LastSummary != "latest Bearer [REDACTED] key=[REDACTED]" {
+			t.Fatalf("unexpected node-a projection: %+v", nA)
+		}
+
+		nB := findFlowNode(t, info, "node-b")
+		if nB.StartedAt == nil || *nB.StartedAt != 1700000300 ||
+			nB.FinishedAt == nil || *nB.FinishedAt != 1700000450 ||
+			nB.ExitCode == nil || *nB.ExitCode != 13 ||
+			nB.GitBranch != "ace/flow-exact-b" ||
+			nB.ErrorSummary != "" ||
+			nB.LastSummary != "fallback Bearer [REDACTED] [REDACTED]" {
+			t.Fatalf("unexpected node-b projection: %+v", nB)
+		}
+
+		nC := findFlowNode(t, info, "node-c")
+		if nC.StartedAt != nil || nC.FinishedAt != nil || nC.ExitCode != nil || nC.GitBranch != "" ||
+			len(nC.LastSummary) != 1023 || !utf8.ValidString(nC.LastSummary) {
+			t.Fatalf("unexpected node-c boundary projection: started=%v finished=%v exit=%v branch=%q len=%d validUTF8=%v",
+				nC.StartedAt, nC.FinishedAt, nC.ExitCode, nC.GitBranch, len(nC.LastSummary), utf8.ValidString(nC.LastSummary))
+		}
+	})
+}
+
+func TestDaemonFlowCreateAndStartScrubbingAndRunAgentNodeSessionUpsert(t *testing.T) {
+	t.Run("create_and_start_and_resume_error_eventbus_scrubbing", func(t *testing.T) {
+		h := newFlowMCPTestHarness(t, nil)
+
+		h.driver.setPromptFn(func(_ context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+			return acp.SessionPromptResult{}, errors.New(
+				"provider rejected Authorization: Bearer create-bearer-secret777 key=sk-createSecretKey123456 url=https://user:pass999@api.example.test/v1",
+			)
+		})
+
+		sub := h.bus.Subscribe(128)
+		defer sub.Close()
+
+		createRes := h.callMCP("ace_flow_create", map[string]any{
+			"title": "Failing run with secret error",
+			"nodes": []map[string]any{
+				{"id": "fail-agent", "kind": "agent", "title": "Fail with secrets", "prompt_spec": "Trigger auth error"},
+			},
+		})
+		if createRes.IsError {
+			t.Fatalf("ace_flow_create failed: %s", createRes.Content[0].Text)
+		}
+		var created mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(createRes.Content[0].Text), &created); err != nil {
+			t.Fatalf("decode create: %v", err)
+		}
+
+		wantPrefix := fmt.Sprintf("flow %s error: ", created.ID)
+		errEv := waitForBusEvent(t, sub, 15*time.Second, "CreateAndStart error EventBus summary", func(ev notify.Event) bool {
+			return ev.Kind == "flow_progress" && ev.Payload == created.ID && strings.HasPrefix(ev.Summary, wantPrefix)
+		})
+		if errEv.SessionID != h.chatSID {
+			t.Fatalf("CreateAndStart error event SessionID = %q, want %q", errEv.SessionID, h.chatSID)
+		}
+		for _, want := range []string{"Bearer [REDACTED]", "key=[REDACTED]", "://[REDACTED]@api.example.test/v1"} {
+			if !strings.Contains(errEv.Summary, want) {
+				t.Fatalf("CreateAndStart error summary %q missing scrubbed token %q", errEv.Summary, want)
+			}
+		}
+		for _, leaked := range []string{"create-bearer-secret777", "sk-createSecretKey123456", "pass999"} {
+			if strings.Contains(errEv.Summary, leaked) {
+				t.Fatalf("CreateAndStart error summary leaked raw secret %q: %q", leaked, errEv.Summary)
+			}
+		}
+
+		// Also verify launchResumeAsync error EventBus scrubbing when a reopened run fails with secrets.
+		createOK := h.callMCP("ace_flow_create", map[string]any{
+			"title": "Completed then failing resume run",
+			"nodes": []map[string]any{
+				{"id": "ok-seed", "kind": "exec", "title": "Seed ok", "prompt_spec": "printf 'ok'"},
+			},
+		})
+		if createOK.IsError {
+			t.Fatalf("create second run failed: %s", createOK.Content[0].Text)
+		}
+		var run2 mcp.FlowRunInfo
+		if err := json.Unmarshal([]byte(createOK.Content[0].Text), &run2); err != nil {
+			t.Fatalf("decode second run: %v", err)
+		}
+		waitOK := h.callMCP("ace_flow_wait", map[string]any{"run_id": run2.ID, "timeout_sec": 30})
+		if waitOK.IsError {
+			t.Fatalf("wait second run failed: %s", waitOK.Content[0].Text)
+		}
+
+		addFail := h.callMCP("ace_flow_add_nodes", map[string]any{
+			"run_id": run2.ID,
+			"nodes": []map[string]any{
+				{
+					"id":          "fail-resume",
+					"kind":        "exec",
+					"title":       "Fail on resume with secret",
+					"prompt_spec": "printf 'resume fail Bearer resume-bearer-888 key=sk-resumeSecretKey123456' >&2; exit 1",
+					"depends_on":  []string{"ok-seed"},
+				},
+			},
+		})
+		if addFail.IsError {
+			t.Fatalf("ace_flow_add_nodes for resume error test failed: %s", addFail.Content[0].Text)
+		}
+		resumePrefix := fmt.Sprintf("flow %s resume error: ", run2.ID)
+		resumeEv := waitForBusEvent(t, sub, 15*time.Second, "launchResumeAsync error EventBus summary", func(ev notify.Event) bool {
+			return ev.Kind == "flow_progress" && ev.Payload == run2.ID && strings.HasPrefix(ev.Summary, resumePrefix)
+		})
+		if resumeEv.SessionID != h.chatSID ||
+			!strings.Contains(resumeEv.Summary, "Bearer [REDACTED]") ||
+			!strings.Contains(resumeEv.Summary, "key=[REDACTED]") ||
+			strings.Contains(resumeEv.Summary, "resume-bearer-888") ||
+			strings.Contains(resumeEv.Summary, "sk-resumeSecretKey123456") {
+			t.Fatalf("unexpected launchResumeAsync scrubbed event: %+v", resumeEv)
+		}
+	})
+
+	t.Run("run_agent_node_session_upsert_on_conflict", func(t *testing.T) {
+		h := newFlowMCPTestHarness(t, nil)
+
+		rv, err := h.flowEng.CreateRun(h.ctx, flow.RunSpec{
+			PrimaryProjectID: &h.projID,
+			OriginSessionID:  &h.chatSID,
+			Title:            "Session upsert target run",
+			Nodes: []flow.NodeSpec{{
+				ID:         "upsert-node",
+				Kind:       flow.NodeKindAgent,
+				ProjectID:  h.projID,
+				RepoPath:   h.repoDir,
+				Title:      "Upsert node",
+				PromptSpec: "Run attempts",
+			}},
+		})
+		if err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		wt1 := filepath.Join(h.tmp, "wt-attempt-1")
+		wt2 := filepath.Join(h.tmp, "wt-attempt-2")
+		for _, d := range []string{wt1, wt2} {
+			if err := os.MkdirAll(d, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", d, err)
+			}
+		}
+
+		workerSID := "flow:" + rv.ID + ":upsert-node"
+		querySession := func() (state string, turnCount int, wtPath, runID, nodeID string) {
+			t.Helper()
+			var activeRun, flowNode sql.NullString
+			if qerr := h.store.Reader().QueryRowContext(h.ctx,
+				`SELECT attention_state, turn_count, worktree_path, active_flow_run_id, flow_node_id FROM sessions WHERE id = ?;`,
+				workerSID,
+			).Scan(&state, &turnCount, &wtPath, &activeRun, &flowNode); qerr != nil {
+				t.Fatalf("query session %s: %v", workerSID, qerr)
+			}
+			return state, turnCount, wtPath, activeRun.String, flowNode.String
+		}
+
+		type attemptOutcome struct {
+			res flow.AgentNodeResult
+			err error
+		}
+		runAttempt := func(attempt int, wt, promptText string, failErr error, replyText string) (attemptOutcome, string, int, string) {
+			t.Helper()
+			enteredCh := make(chan struct{}, 1)
+			releaseCh := make(chan struct{})
+			h.driver.setPromptFn(func(ctx context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+				select {
+				case enteredCh <- struct{}{}:
+				default:
+				}
+				select {
+				case <-releaseCh:
+				case <-ctx.Done():
+					return acp.SessionPromptResult{}, ctx.Err()
+				}
+				if failErr != nil {
+					return acp.SessionPromptResult{}, failErr
+				}
+				return acp.SessionPromptResult{StopReason: "end_turn", Text: replyText}, nil
+			})
+
+			doneCh := make(chan attemptOutcome, 1)
+			go func() {
+				res, rerr := h.flowRunner.RunAgentNode(h.ctx, flow.AgentNodeRequest{
+					RunID:        rv.ID,
+					NodeID:       "upsert-node",
+					ProjectID:    h.projID,
+					WorktreePath: wt,
+					SessionID:    workerSID,
+					Prompt:       promptText,
+					Attempt:      attempt,
+				})
+				doneCh <- attemptOutcome{res: res, err: rerr}
+			}()
+
+			enterCtx, cancelEnter := context.WithTimeout(h.ctx, 15*time.Second)
+			defer cancelEnter()
+			select {
+			case <-enteredCh:
+			case <-enterCtx.Done():
+				t.Fatalf("attempt %d timed out waiting to enter driver Prompt", attempt)
+			}
+
+			midState, midTurns, midWT, midRunID, midNodeID := querySession()
+			if midRunID != rv.ID || midNodeID != "upsert-node" {
+				t.Fatalf("attempt %d mid-turn FK refs = (%q, %q), want (%q, upsert-node)", attempt, midRunID, midNodeID, rv.ID)
+			}
+
+			close(releaseCh)
+
+			finishCtx, cancelFinish := context.WithTimeout(h.ctx, 15*time.Second)
+			defer cancelFinish()
+			var out attemptOutcome
+			select {
+			case out = <-doneCh:
+			case <-finishCtx.Done():
+				t.Fatalf("attempt %d timed out waiting for RunAgentNode to return", attempt)
+			}
+			return out, midState, midTurns, midWT
+		}
+
+		// Attempt 1 (Attempt=0 -> turn_count=1): fails -> leaves attention_state='errored'.
+		out1, midState1, midTurns1, midWT1 := runAttempt(0, wt1, "attempt 1 prompt", errors.New("attempt-1-failure"), "")
+		if out1.err == nil {
+			t.Fatalf("attempt 1 expected error, got nil (res=%+v)", out1.res)
+		}
+		if midState1 != "running" || midTurns1 != 1 || midWT1 != wt1 {
+			t.Fatalf("attempt 1 mid-turn = (%q, %d, %q), want (running, 1, %q)", midState1, midTurns1, midWT1, wt1)
+		}
+		postState1, postTurns1, postWT1, _, _ := querySession()
+		if postState1 != "errored" || postTurns1 != 1 || postWT1 != wt1 {
+			t.Fatalf("attempt 1 post-failure = (%q, %d, %q), want (errored, 1, %q)", postState1, postTurns1, postWT1, wt1)
+		}
+
+		// Attempt 2 (Attempt=1 -> turn_count=2): ON CONFLICT(id) DO UPDATE flips errored -> running, updates turn_count=2 and worktree_path=wt2.
+		out2, midState2, midTurns2, midWT2 := runAttempt(1, wt2, "attempt 2 prompt", nil, "attempt 2 succeeded")
+		if out2.err != nil || out2.res.Summary != "attempt 2 succeeded" {
+			t.Fatalf("attempt 2 unexpected outcome: res=%+v err=%v", out2.res, out2.err)
+		}
+		if midState2 != "running" || midTurns2 != 2 || midWT2 != wt2 {
+			t.Fatalf("attempt 2 mid-turn upsert = (%q, %d, %q), want (running, 2, %q)", midState2, midTurns2, midWT2, wt2)
+		}
+		postState2, postTurns2, postWT2, _, _ := querySession()
+		if postState2 != "idle" || postTurns2 != 2 || postWT2 != wt2 {
+			t.Fatalf("attempt 2 post-success = (%q, %d, %q), want (idle, 2, %q)", postState2, postTurns2, postWT2, wt2)
+		}
+
+		// Attempt 3 (Attempt=2 -> turn_count=3): ON CONFLICT(id) DO UPDATE also flips idle -> running and updates turn_count=3.
+		out3, midState3, midTurns3, midWT3 := runAttempt(2, wt2, "attempt 3 prompt", nil, "attempt 3 succeeded")
+		if out3.err != nil || out3.res.Summary != "attempt 3 succeeded" {
+			t.Fatalf("attempt 3 unexpected outcome: res=%+v err=%v", out3.res, out3.err)
+		}
+		if midState3 != "running" || midTurns3 != 3 || midWT3 != wt2 {
+			t.Fatalf("attempt 3 mid-turn upsert = (%q, %d, %q), want (running, 3, %q)", midState3, midTurns3, midWT3, wt2)
+		}
+		postState3, postTurns3, _, _, _ := querySession()
+		if postState3 != "idle" || postTurns3 != 3 {
+			t.Fatalf("attempt 3 post-success = (%q, %d), want (idle, 3)", postState3, postTurns3)
+		}
+
+		var sessRows int
+		if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?;`, workerSID).Scan(&sessRows); err != nil {
+			t.Fatalf("count sessions row: %v", err)
+		}
+		if sessRows != 1 {
+			t.Fatalf("sessions row count for %s = %d, want 1", workerSID, sessRows)
+		}
+		var maxTurnSeq int
+		if err := h.store.Reader().QueryRowContext(h.ctx, `SELECT MAX(turn_seq) FROM events WHERE session_id = ?;`, workerSID).Scan(&maxTurnSeq); err != nil {
+			t.Fatalf("query max turn_seq in events: %v", err)
+		}
+		if maxTurnSeq != 3 {
+			t.Fatalf("max events.turn_seq for %s = %d, want 3", workerSID, maxTurnSeq)
+		}
+	})
 }

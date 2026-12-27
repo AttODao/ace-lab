@@ -421,7 +421,7 @@
         const selected = f.id === state.focusedRunId;
         return `<button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="select-flow-run" data-fid="${esc(f.id)}">
           <span class="menu-item-left"><i class="sdot ${dotCls}"></i><span class="menu-item-meta tabular">#${idx + 1}</span><span>${esc(f.title)}</span></span>
-          <span class="menu-item-meta tabular">wave ${f.current_wave || 1}/${f.total_waves || 1} · ${esc(f.status)}</span>
+          <span class="menu-item-meta tabular">wave ${esc(f.current_wave || 1)}/${esc(f.total_waves || 1)} · ${esc(f.status)}</span>
         </button>`;
       }).join('');
       html = topItem + rows;
@@ -702,6 +702,16 @@
     });
   }
 
+  function getInspectorRightBounds(flowBody) {
+    const body = flowBody || el('flow-body');
+    const baseW = (body && body.clientWidth > 0)
+      ? body.clientWidth
+      : (typeof window !== 'undefined' && window.innerWidth > 0 ? window.innerWidth : 1280);
+    const maxRightW = Math.min(640, Math.max(260, Math.floor(baseW * 0.55)));
+    const minRightW = Math.min(300, maxRightW);
+    return { minRightW, maxRightW };
+  }
+
   function syncInspectorDockLayout() {
     const flowBody = el('flow-body');
     const resizer = el('inspector-resizer');
@@ -725,7 +735,9 @@
         panel.style.width = '';
         panel.style.height = `${h}px`;
       } else {
-        const w = readStoredWidth(INSPECTOR_W_KEY, DEFAULT_INSPECTOR_W, 300, 640);
+        const { minRightW, maxRightW } = getInspectorRightBounds(flowBody);
+        const fallbackW = Math.max(minRightW, Math.min(maxRightW, DEFAULT_INSPECTOR_W));
+        const w = Math.max(minRightW, Math.min(maxRightW, readStoredWidth(INSPECTOR_W_KEY, fallbackW, minRightW, maxRightW)));
         panel.style.height = '';
         panel.style.width = `${w}px`;
       }
@@ -738,10 +750,12 @@
     if (!handle || !panel) return;
 
     const applyWidth = (w, persist) => {
-      const clamped = Math.max(300, Math.min(640, Math.round(w)));
+      const { minRightW, maxRightW } = getInspectorRightBounds();
+      const clamped = Math.max(minRightW, Math.min(maxRightW, Math.round(w)));
       panel.style.height = '';
       panel.style.width = `${clamped}px`;
       if (persist) writeStoredWidth(INSPECTOR_W_KEY, clamped);
+      return clamped;
     };
 
     const applyHeight = (h, persist) => {
@@ -769,7 +783,9 @@
         const curH = parseFloat(panel.style.height) || DEFAULT_INSPECTOR_H;
         writeStoredWidth(INSPECTOR_H_KEY, curH);
       } else {
-        const curW = parseFloat(panel.style.width) || DEFAULT_INSPECTOR_W;
+        const { minRightW, maxRightW } = getInspectorRightBounds();
+        const rawW = parseFloat(panel.style.width) || DEFAULT_INSPECTOR_W;
+        const curW = Math.max(minRightW, Math.min(maxRightW, Math.round(rawW)));
         writeStoredWidth(INSPECTOR_W_KEY, curW);
       }
     };
@@ -822,8 +838,8 @@
         applyHeight(DEFAULT_INSPECTOR_H, true);
         showToast(`Reset inspector height to ${DEFAULT_INSPECTOR_H}px`);
       } else {
-        applyWidth(DEFAULT_INSPECTOR_W, true);
-        showToast(`Reset inspector width to ${DEFAULT_INSPECTOR_W}px`);
+        const appliedW = applyWidth(DEFAULT_INSPECTOR_W, true);
+        showToast(`Reset inspector width to ${appliedW}px`);
       }
     });
   }
@@ -901,11 +917,6 @@
         const focusRun = () => {
           if (typeof AceLab.panToFlowRun === 'function') {
             AceLab.panToFlowRun(fid);
-            return;
-          }
-          const clusterEl = el(`flow-cluster-${fid}`);
-          if (clusterEl && typeof clusterEl.scrollIntoView === 'function') {
-            clusterEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
           }
         };
         const cached = state.flowsByID[fid];
@@ -1072,14 +1083,21 @@
       copyTextToClipboard(md, 'Exported thread Markdown to clipboard');
     },
     'ctx-flow-steer': (target) => {
-      const nid = target.dataset.nodeId;
-      const rid = target.dataset.runId || state.selectedRunId || state.currentFlowId || null;
+      const nid = target && target.dataset ? target.dataset.nodeId : '';
+      const rid = (target && target.dataset && target.dataset.runId) || state.selectedRunId || state.currentFlowId || null;
       closePopover(false);
       if (nid) {
+        const prevRunId = state.selectedRunId;
+        const prevNodeId = state.selectedNodeId;
         state.selectedRunId = rid;
         state.selectedNodeId = nid;
         if (rid) state.focusedRunId = rid;
+        if (prevRunId !== rid || prevNodeId !== nid) {
+          state.flowInspectorDetail = null;
+          state.flowInspectorLoading = false;
+        }
         AceLab.renderFlowView();
+        if (typeof AceLab.hydrateSelectedFlowNode === 'function') AceLab.hydrateSelectedFlowNode();
         const inp = el('node-steer-in');
         if (inp && typeof inp.focus === 'function') inp.focus();
       }
