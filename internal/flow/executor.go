@@ -12,6 +12,7 @@ import (
 	"sync/atomic"
 
 	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 // NodeExecContext supplies runtime callbacks and metadata to a NodeExecutor.
@@ -27,6 +28,8 @@ type NodeExecContext struct {
 type NodeOutcome struct {
 	Status          string // "done" | "superseded_done" | "failed" | "infra_error" | "canceled"
 	ErrSummary      string
+	ExitCode        *int
+	OutputExcerpt   string
 	AddStrike       bool
 	Err             error
 	AlreadyRecorded bool
@@ -254,7 +257,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	var failedOrder []string
 	failedNodeErrs := make(map[string]error)
 	var maxWave atomic.Int64
-	maxWave.Store(1)
+	maxWave.Store(max(1, int64(rv.CurrentWave)))
 
 	launchOrPropagate := func(seeds ...string) {
 		queue := append([]string(nil), seeds...)
@@ -651,13 +654,23 @@ func (e *FlowEngine) executeNode(ctx context.Context, ar *activeRun, runID strin
 	); err != nil {
 		return "failed", fmt.Errorf("flow: mark node %s running: %w", spec.ID, err)
 	}
+	if err := e.recordNodeStartTelemetry(context.Background(), runID, spec.ID, nowUnix); err != nil {
+		return "failed", err
+	}
 	e.publishFlowProgress(context.Background(), runID, fmt.Sprintf("flow %s node %s running", runID, spec.ID))
 
 	exec, ok := e.executorFor(spec.Kind)
 	if !ok {
 		err := fmt.Errorf("%w: %q", ErrInvalidNodeSpec, spec.Kind)
+		var extraErr error
+		if terr := e.recordNodeFinishTelemetry(context.Background(), runID, spec.ID, e.clock.Now().Unix(), nil, procutil.FormatOutputExcerpt(err.Error(), 8192)); terr != nil {
+			extraErr = errors.Join(extraErr, terr)
+		}
 		if _, rerr := e.recordNodeFailure(context.Background(), runID, spec.ID, "failed", err.Error(), false); rerr != nil {
-			return "failed", errors.Join(err, rerr)
+			extraErr = errors.Join(extraErr, rerr)
+		}
+		if extraErr != nil {
+			return "failed", errors.Join(err, extraErr)
 		}
 		return "failed", err
 	}
@@ -686,13 +699,29 @@ func (e *FlowEngine) executeNode(ctx context.Context, ar *activeRun, runID strin
 	}
 
 	outcome := exec.Execute(ctx, nctx)
+	errMsg := outcome.ErrSummary
+	if errMsg == "" && outcome.Err != nil {
+		errMsg = outcome.Err.Error()
+	}
+	excerpt := procutil.FormatOutputExcerpt(outcome.OutputExcerpt, 8192)
+	if excerpt == "" && errMsg != "" {
+		excerpt = procutil.FormatOutputExcerpt(errMsg, 8192)
+	}
+	finishedAt := e.clock.Now().Unix()
+
 	switch outcome.Status {
 	case "done":
+		if terr := e.recordNodeFinishTelemetry(context.Background(), runID, spec.ID, finishedAt, outcome.ExitCode, excerpt); terr != nil {
+			return "failed", terr
+		}
 		if err := e.markNodeDone(context.Background(), runID, spec.ID); err != nil {
 			return "failed", err
 		}
 		return "done", nil
 	case "superseded_done":
+		if terr := e.recordNodeFinishTelemetry(context.Background(), runID, spec.ID, finishedAt, outcome.ExitCode, excerpt); terr != nil {
+			return "failed", terr
+		}
 		if err := e.markNodeSupersededDone(context.Background(), runID, spec.ID); err != nil {
 			return "failed", err
 		}
@@ -702,17 +731,20 @@ func (e *FlowEngine) executeNode(ctx context.Context, ar *activeRun, runID strin
 		if status == "" {
 			status = "failed"
 		}
-		errMsg := outcome.ErrSummary
-		if errMsg == "" && outcome.Err != nil {
-			errMsg = outcome.Err.Error()
+		var persistErr error
+		if terr := e.recordNodeFinishTelemetry(context.Background(), runID, spec.ID, finishedAt, outcome.ExitCode, excerpt); terr != nil {
+			persistErr = errors.Join(persistErr, terr)
 		}
 		if !outcome.AlreadyRecorded {
 			if _, rerr := e.recordNodeFailure(context.Background(), runID, spec.ID, status, errMsg, outcome.AddStrike); rerr != nil {
-				if outcome.Err == nil {
-					return status, rerr
-				}
-				return status, errors.Join(outcome.Err, rerr)
+				persistErr = errors.Join(persistErr, rerr)
 			}
+		}
+		if persistErr != nil {
+			if outcome.Err == nil {
+				return status, persistErr
+			}
+			return status, errors.Join(outcome.Err, persistErr)
 		}
 		if outcome.Err != nil {
 			return status, outcome.Err

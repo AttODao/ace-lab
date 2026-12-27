@@ -112,14 +112,19 @@ func NewFlowEngine(store *db.Store, opts ...EngineOption) (*FlowEngine, error) {
 	if store == nil {
 		return nil, errors.New("flow: nil db store")
 	}
-	// Preserve execution backend, argv, and env metadata across restarts without altering 0001_v5_core.sql tables.
+	// Preserve execution backend, argv, env, and node telemetry metadata across restarts without altering 0001_v5_core.sql tables.
 	if _, err := store.Writer().ExecContext(context.Background(), `
 		CREATE TABLE IF NOT EXISTS flow_node_meta (
-			run_id    TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
-			node_id   TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE,
-			backend   TEXT NOT NULL DEFAULT '',
-			argv_json TEXT NOT NULL DEFAULT '',
-			env_json  TEXT NOT NULL DEFAULT '',
+			run_id         TEXT NOT NULL REFERENCES flow_runs(id) ON DELETE CASCADE,
+			node_id        TEXT NOT NULL REFERENCES flow_nodes(id) ON DELETE CASCADE,
+			backend        TEXT NOT NULL DEFAULT '',
+			argv_json      TEXT NOT NULL DEFAULT '',
+			env_json       TEXT NOT NULL DEFAULT '',
+			started_at     INTEGER NOT NULL DEFAULT 0,
+			finished_at    INTEGER NOT NULL DEFAULT 0,
+			exit_code      INTEGER,
+			output_excerpt TEXT NOT NULL DEFAULT '',
+			git_branch     TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (run_id, node_id)
 		);`); err != nil {
 		return nil, fmt.Errorf("flow: ensure flow_node_meta table: %w", err)
@@ -425,7 +430,9 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 		       n.lock_class, COALESCE(m.backend, ''), COALESCE(m.argv_json, ''), COALESCE(m.env_json, ''),
 		       n.resource_lock, n.title, n.prompt_spec,
 		       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
-		       n.completed_order, n.error_summary, n.updated_at
+		       n.completed_order, n.error_summary, n.updated_at,
+		       COALESCE(m.started_at, 0), COALESCE(m.finished_at, 0), m.exit_code,
+		       COALESCE(m.output_excerpt, ''), COALESCE(m.git_branch, ''), COALESCE(n.review_verdict_json, '')
 		FROM flow_nodes n
 		LEFT JOIN flow_node_meta m ON m.run_id = n.run_id AND m.node_id = n.id
 		WHERE n.run_id = ?
@@ -442,13 +449,15 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 		var nv NodeView
 		var projID, repoPath, wtPath, resLock, workerSID, errSum sql.NullString
 		var argvJSON, envJSON string
-		var compOrder sql.NullInt64
+		var compOrder, exitCode sql.NullInt64
 		if serr := rows.Scan(
 			&nv.ID, &nv.RunID, &nv.WaveIndex, &nv.Kind, &projID, &repoPath, &wtPath,
 			&nv.LockClass, &nv.Backend, &argvJSON, &envJSON,
 			&resLock, &nv.Title, &nv.PromptSpec,
 			&workerSID, &nv.Status, &nv.ResolutionState, &nv.ConsecutiveGateFailures,
 			&compOrder, &errSum, &nv.UpdatedAt,
+			&nv.StartedAt, &nv.FinishedAt, &exitCode,
+			&nv.OutputExcerpt, &nv.GitBranch, &nv.ReviewVerdictJSON,
 		); serr != nil {
 			cerr := rows.Close()
 			return RunView{}, errors.Join(fmt.Errorf("flow: scan flow_node: %w", serr), cerr)
@@ -488,6 +497,10 @@ func (e *FlowEngine) GetRun(ctx context.Context, runID string) (RunView, error) 
 		}
 		if errSum.Valid {
 			nv.ErrorSummary = errSum.String
+		}
+		if exitCode.Valid {
+			code := int(exitCode.Int64)
+			nv.ExitCode = &code
 		}
 		rv.Nodes = append(rv.Nodes, nv)
 	}
@@ -589,6 +602,97 @@ func ensureFlowNodeMetaColumns(ctx context.Context, store *db.Store) error {
 		if _, err := store.Writer().ExecContext(ctx, `ALTER TABLE flow_node_meta ADD COLUMN env_json TEXT NOT NULL DEFAULT '';`); err != nil {
 			return fmt.Errorf("flow: add flow_node_meta.env_json: %w", err)
 		}
+	}
+	if !cols["started_at"] {
+		if _, err := store.Writer().ExecContext(ctx, `ALTER TABLE flow_node_meta ADD COLUMN started_at INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("flow: add flow_node_meta.started_at: %w", err)
+		}
+	}
+	if !cols["finished_at"] {
+		if _, err := store.Writer().ExecContext(ctx, `ALTER TABLE flow_node_meta ADD COLUMN finished_at INTEGER NOT NULL DEFAULT 0;`); err != nil {
+			return fmt.Errorf("flow: add flow_node_meta.finished_at: %w", err)
+		}
+	}
+	if !cols["exit_code"] {
+		if _, err := store.Writer().ExecContext(ctx, `ALTER TABLE flow_node_meta ADD COLUMN exit_code INTEGER;`); err != nil {
+			return fmt.Errorf("flow: add flow_node_meta.exit_code: %w", err)
+		}
+	}
+	if !cols["output_excerpt"] {
+		if _, err := store.Writer().ExecContext(ctx, `ALTER TABLE flow_node_meta ADD COLUMN output_excerpt TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("flow: add flow_node_meta.output_excerpt: %w", err)
+		}
+	}
+	if !cols["git_branch"] {
+		if _, err := store.Writer().ExecContext(ctx, `ALTER TABLE flow_node_meta ADD COLUMN git_branch TEXT NOT NULL DEFAULT '';`); err != nil {
+			return fmt.Errorf("flow: add flow_node_meta.git_branch: %w", err)
+		}
+	}
+	return nil
+}
+
+func (e *FlowEngine) recordNodeStartTelemetry(ctx context.Context, runID, nodeID string, startedAt int64) error {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	if _, err := e.store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_node_meta(run_id, node_id, started_at, finished_at, exit_code, output_excerpt)
+		VALUES (?, ?, ?, 0, NULL, '')
+		ON CONFLICT(run_id, node_id) DO UPDATE SET
+			started_at = excluded.started_at,
+			finished_at = 0,
+			exit_code = NULL,
+			output_excerpt = '';`,
+		runID, nodeID, startedAt,
+	); err != nil {
+		return fmt.Errorf("flow: record start telemetry for %s: %w", nodeID, err)
+	}
+	if _, err := e.store.Writer().ExecContext(ctx,
+		`UPDATE flow_nodes SET error_summary = NULL WHERE id = ? AND run_id = ?;`,
+		nodeID, runID,
+	); err != nil {
+		return fmt.Errorf("flow: clear error_summary for %s: %w", nodeID, err)
+	}
+	return nil
+}
+
+func (e *FlowEngine) recordNodeFinishTelemetry(ctx context.Context, runID, nodeID string, finishedAt int64, exitCode *int, outputExcerpt string) error {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	var exitCodeVal sql.NullInt64
+	if exitCode != nil {
+		exitCodeVal = sql.NullInt64{Int64: int64(*exitCode), Valid: true}
+	}
+	if _, err := e.store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_node_meta(run_id, node_id, finished_at, exit_code, output_excerpt)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(run_id, node_id) DO UPDATE SET
+			finished_at = excluded.finished_at,
+			exit_code = excluded.exit_code,
+			output_excerpt = excluded.output_excerpt;`,
+		runID, nodeID, finishedAt, exitCodeVal, outputExcerpt,
+	); err != nil {
+		return fmt.Errorf("flow: record finish telemetry for %s: %w", nodeID, err)
+	}
+	return nil
+}
+
+func (e *FlowEngine) recordNodeGitBranch(ctx context.Context, runID, nodeID, branch string) error {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	trimmed := strings.TrimSpace(branch)
+	if trimmed == "" {
+		return nil
+	}
+	if _, err := e.store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_node_meta(run_id, node_id, git_branch)
+		VALUES (?, ?, ?)
+		ON CONFLICT(run_id, node_id) DO UPDATE SET git_branch = excluded.git_branch;`,
+		runID, nodeID, trimmed,
+	); err != nil {
+		return fmt.Errorf("flow: record git_branch for %s: %w", nodeID, err)
 	}
 	return nil
 }
