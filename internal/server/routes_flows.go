@@ -340,7 +340,15 @@ func toFlowRunJSON(rv flow.RunView) flowRunJSON {
 }
 
 func (s *Server) isAllowedRepoPath(repoPath string) bool {
-	return s.isAllowedRepoPathWithProjects(repoPath, nil)
+	var projMap map[string]projectView
+	if s.store != nil {
+		if loaded, _, err := s.loadProjectMap(context.Background()); err == nil {
+			projMap = loaded
+		} else {
+			s.reportErr(err)
+		}
+	}
+	return s.isAllowedRepoPathWithProjects(repoPath, projMap)
 }
 
 func (s *Server) isAllowedRepoPathWithProjects(repoPath string, projMap map[string]projectView) bool {
@@ -368,9 +376,26 @@ func (s *Server) isAllowedRepoPathWithProjects(repoPath string, projMap map[stri
 			return true
 		}
 	}
-	for _, pc := range s.cfg.Projects {
-		if matchesRoot(pc.RootPath) {
-			return true
+	var deleted map[string]bool
+	var deletedErr error
+	if s.store != nil {
+		deleted, deletedErr = s.store.LoadDeletedProjectIDs(context.Background())
+		if deletedErr != nil {
+			s.reportErr(deletedErr)
+		}
+	}
+	if deletedErr == nil {
+		for _, pc := range s.cfg.Projects {
+			pid := strings.TrimSpace(pc.ID)
+			if deleted[pid] {
+				continue
+			}
+			if _, inDB := projMap[pid]; inDB {
+				continue
+			}
+			if matchesRoot(pc.RootPath) {
+				return true
+			}
 		}
 	}
 	wtRoot := filepath.Clean(s.worktreesRoot())

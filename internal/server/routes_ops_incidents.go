@@ -727,7 +727,33 @@ func (s *Server) scanReversibleFacts(ctx context.Context) []reversibleFactView {
 		}
 	}
 
-	for _, p := range s.cfg.Projects {
+	type factProjectTarget struct {
+		ID       string
+		RootPath string
+	}
+	var targets []factProjectTarget
+	if _, projList, perr := s.loadProjectMap(ctx); perr != nil {
+		s.reportErr(perr)
+	} else {
+		for _, pv := range projList {
+			targets = append(targets, factProjectTarget{ID: pv.ID, RootPath: pv.RootPath})
+		}
+	}
+	if len(targets) == 0 {
+		deleted, derr := s.store.LoadDeletedProjectIDs(ctx)
+		if derr != nil {
+			s.reportErr(derr)
+		} else {
+			for _, pc := range s.cfg.Projects {
+				if deleted[strings.TrimSpace(pc.ID)] {
+					continue
+				}
+				targets = append(targets, factProjectTarget{ID: pc.ID, RootPath: pc.RootPath})
+			}
+		}
+	}
+
+	for _, p := range targets {
 		if p.RootPath == "" {
 			continue
 		}
@@ -1068,11 +1094,37 @@ func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		wt = evalCand
-	} else if len(s.cfg.Projects) > 0 {
-		wt = s.cfg.Projects[0].RootPath
 	} else {
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "project_id or worktree_path is required")
-		return
+		if _, projList, perr := s.loadProjectMap(ctx); perr != nil {
+			s.reportErr(perr)
+		} else {
+			for _, pv := range projList {
+				if strings.TrimSpace(pv.RootPath) != "" {
+					wt = pv.RootPath
+					break
+				}
+			}
+		}
+		if wt == "" {
+			deleted, derr := s.store.LoadDeletedProjectIDs(ctx)
+			if derr != nil {
+				s.reportErr(derr)
+			} else {
+				for _, pc := range s.cfg.Projects {
+					if deleted[strings.TrimSpace(pc.ID)] {
+						continue
+					}
+					if strings.TrimSpace(pc.RootPath) != "" {
+						wt = pc.RootPath
+						break
+					}
+				}
+			}
+		}
+		if wt == "" {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "project_id or worktree_path is required")
+			return
+		}
 	}
 
 	if err := knowledge.UndoFactCommit(ctx, wt, sha, s.clock); err != nil {
