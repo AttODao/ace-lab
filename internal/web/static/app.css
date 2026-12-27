@@ -4952,7 +4952,7 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
 
   .page-scroll { padding: 10px 12px 16px; }
   .ops-proposal-item { padding: 9px 8px; }
-  .popover-menu .menu-item {
+  :is(.popover-menu, .modal-box) .menu-item {
     min-height: 44px;
   }
   .field-grid {
