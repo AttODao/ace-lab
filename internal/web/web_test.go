@@ -393,8 +393,8 @@ for (const k of htmlKeys) {
 	if !strings.Contains(indexHTML, `id="new-flow-btn"`) {
 		t.Fatal("index.html missing #new-flow-btn in Flow DAG toolbar")
 	}
-	if strings.Contains(indexHTML, `<select`) && (strings.Contains(indexHTML, `id="project-filter"`) || strings.Contains(indexHTML, `id="flow-run-select"`)) {
-		t.Fatal("index.html must replace native project-filter and flow-run-select with custom borderless dropdowns")
+	if regexp.MustCompile(`(?i)<select\b`).MatchString(indexHTML) {
+		t.Fatal("index.html must contain zero native <select> elements")
 	}
 	for _, reqID := range []string{
 		`id="popover-host"`,
@@ -450,11 +450,22 @@ for (const k of htmlKeys) {
 		".proj-switch-btn", ".phone-icon-btn", ".filter-dropdown-btn",
 		".menu-item", ".mode-btn", ".ev-tab", ".trace-summary-btn", ".now-btn",
 		".settings-nav-btn", ".theme-swatch", ".seg-btn", ".switch-btn", ".settings-picker-btn",
+		".flow-builder-picker-btn", ".flow-dep-toggle",
 	} {
 		re := regexp.MustCompile(`(?ms)^` + regexp.QuoteMeta(btnSel) + `\s*\{([^}]*)\}`)
 		m := re.FindStringSubmatch(cleanCSS)
 		if len(m) < 2 || !regexp.MustCompile(`border\s*:\s*none\s*;`).MatchString(m[1]) {
 			t.Fatalf("app.css borderless rule %s must explicitly set border: none", btnSel)
+		}
+	}
+	for _, fbSel := range []string{
+		".flow-builder-list",
+		".flow-builder-card.kind-exec",
+		".flow-builder-card.kind-select",
+		".flow-builder-row",
+	} {
+		if !strings.Contains(cleanCSS, fbSel) {
+			t.Fatalf("app.css missing required Flow Composer selector %s", fbSel)
 		}
 	}
 	if !strings.Contains(cleanCSS, "body.is-resizing iframe") || !strings.Contains(cleanCSS, "pointer-events: none") {
@@ -8398,11 +8409,27 @@ async function flush(ticks = 12) {
 (async () => {
   await flush(12);
   const AceLab = ctx.window.AceLab;
+  assert.strictEqual(AceLab.layoutFlowNodes2D, undefined, 'dead layoutFlowNodes2D helper must not be exported');
   const clickHandlers = listeners.click || [];
+  const keydownHandlers = listeners.keydown || [];
   const clickAction = (dataset) => clickHandlers.forEach(fn => fn({
     target: { closest: (sel) => sel === '[data-action]' ? { dataset } : null }
   }));
   const boxesOverlap = (a, b) => a.x < b.right && a.right > b.x && a.y < b.bottom && a.bottom > b.y;
+  const segIntersectsBox = (ax, ay, bx, by, box) => {
+    let t0 = 0, t1 = 1;
+    const dx = bx - ax, dy = by - ay;
+    const checks = [[-dx, ax - box.x], [dx, box.right - ax], [-dy, ay - box.y], [dy, box.bottom - ay]];
+    for (const [p, q] of checks) {
+      if (p === 0) { if (q < 0) return false; }
+      else {
+        const r = q / p;
+        if (p < 0) { if (r > t1) return false; if (r > t0) t0 = r; }
+        else { if (r < t0) return false; if (r < t1) t1 = r; }
+      }
+    }
+    return t0 <= t1;
+  };
 
   // =========================================================================
   // 1. 2-Zone NOW Line Oracle (Desktop + Mobile): Empty, Idle, All-Active, Mixed + Forward Closure
@@ -8684,6 +8711,241 @@ async function flush(ticks = 12) {
   assert(dagCanvas.innerHTML.includes('id="now-divider" hidden'), 'empty filtered view hides #now-divider');
   clickAction({ action: 'flow-set-filter', filter: 'all' });
 
+  // [P1-4] Multi-component run (status='failed') where Component A failed and Component B succeeded (done):
+  // selecting Failed filter shows ONLY Component A and hides healthy Component B.
+  const multiCompFailRun = {
+    id: 'f-multi-fail', title: 'Multi-Component Partial Fail', status: 'failed', created_at: 105,
+    nodes: [
+      { id: 'comp-a-1', kind: 'agent', wave_index: 1, title: 'CompAUp', status: 'done' },
+      { id: 'comp-a-2', kind: 'exec', wave_index: 2, title: 'CompAFail', status: 'failed', resolution_state: 'unresolved' },
+      { id: 'comp-a-3', kind: 'agent', wave_index: 3, title: 'CompADown', status: 'queued' },
+      { id: 'comp-b-1', kind: 'agent', wave_index: 1, title: 'CompBDone1', status: 'done' },
+      { id: 'comp-b-2', kind: 'exec', wave_index: 2, title: 'CompBDone2', status: 'done' }
+    ],
+    edges: [
+      { from: 'comp-a-1', to: 'comp-a-2' },
+      { from: 'comp-a-2', to: 'comp-a-3' },
+      { from: 'comp-b-1', to: 'comp-b-2' }
+    ]
+  };
+  const multiAllLayout = AceLab.computeUnifiedFlowLayout([multiCompFailRun], { compact: false, statusFilter: 'all' });
+  assert.strictEqual(multiAllLayout.totalTrackCount, 2, 'P1-4 multi-component run decomposes into 2 tracks');
+  assert.strictEqual(multiAllLayout.visibleTrackCount, 2, 'P1-4 all filter shows both components');
+  const compATrack = multiAllLayout.tracks.find(t => t.nodesById['comp-a-2']);
+  const compBTrack = multiAllLayout.tracks.find(t => t.nodesById['comp-b-1']);
+  assert(compATrack && compATrack.hasFailed === true, 'P1-4 Component A track flagged hasFailed=true');
+  assert(compBTrack && compBTrack.hasFailed === false, 'P1-4 healthy Component B track flagged hasFailed=false despite run.status=failed');
+
+  const multiFailedLayout = AceLab.computeUnifiedFlowLayout([multiCompFailRun], { compact: false, statusFilter: 'failed' });
+  assert.strictEqual(multiFailedLayout.totalTrackCount, 2, 'P1-4 failed filter preserves totalTrackCount=2');
+  assert.strictEqual(multiFailedLayout.visibleTrackCount, 1, 'P1-4 failed filter keeps only 1 matching track');
+  assert.deepStrictEqual(Array.from(multiFailedLayout.nodes, n => n.id).sort(), ['comp-a-1', 'comp-a-2', 'comp-a-3'], 'P1-4 failed layout contains ONLY Component A nodes');
+
+  AceLab.state.allFlows = [multiCompFailRun];
+  AceLab.state.flowsByID = { 'f-multi-fail': multiCompFailRun };
+  clickAction({ action: 'flow-set-filter', filter: 'failed' });
+  const multiFailHTML = dagCanvas.innerHTML;
+  assert(multiFailHTML.includes('CompAUp') && multiFailHTML.includes('CompAFail') && multiFailHTML.includes('CompADown'), 'P1-4 Failed filter renders Component A');
+  assert(multiFailHTML.includes('data-from="comp-a-1" data-to="comp-a-2"') && multiFailHTML.includes('data-from="comp-a-2" data-to="comp-a-3"'), 'P1-4 Failed filter preserves Component A edges');
+  assert(!multiFailHTML.includes('CompBDone1') && !multiFailHTML.includes('CompBDone2') && !multiFailHTML.includes('data-node-id="comp-b-1"'), 'P1-4 Failed filter hides healthy Component B');
+  assert(getEl('flow-run-meta').textContent.includes('1/2 tracks'), 'P1-4 meta displays 1/2 tracks');
+  clickAction({ action: 'flow-set-filter', filter: 'all' });
+
+  // =========================================================================
+  // 3b. [P1-6] Track 0 Cross-NOW Multi-Column Skip Edge Avoids .now-tag Box
+  // =========================================================================
+  const nowTagSkipRun = {
+    id: 'f-nowtag', title: 'Track 0 Cross-NOW Skip', status: 'running', created_at: 106,
+    nodes: [
+      { id: 'z0a', kind: 'agent', wave_index: 1, title: 'Z0A', status: 'done' },
+      { id: 'z0b', kind: 'agent', wave_index: 1, title: 'Z0B', status: 'done' },
+      { id: 'z0c', kind: 'agent', wave_index: 1, title: 'Z0C', status: 'done' },
+      { id: 'z1a', kind: 'agent', wave_index: 2, title: 'Z1A', status: 'running' },
+      { id: 'z1b', kind: 'agent', wave_index: 2, title: 'Z1B', status: 'running' },
+      { id: 'z1c', kind: 'exec', wave_index: 2, title: 'Z1C', status: 'running' },
+      { id: 'z2a', kind: 'exec', wave_index: 3, title: 'Z2A', status: 'queued' },
+      { id: 'z2b', kind: 'exec', wave_index: 3, title: 'Z2B', status: 'queued' }
+    ],
+    edges: [
+      { from: 'z0a', to: 'z1a' },
+      { from: 'z0b', to: 'z1b' },
+      { from: 'z0c', to: 'z1c' },
+      { from: 'z1a', to: 'z2a' },
+      { from: 'z1a', to: 'z2b' },
+      { from: 'z1b', to: 'z2b' },
+      { from: 'z1c', to: 'z2b' },
+      { from: 'z0a', to: 'z2a' }
+    ]
+  };
+  const nowTagDesktop = AceLab.computeUnifiedFlowLayout([nowTagSkipRun], { compact: false, viewportWidth: 1280, viewportHeight: 200 });
+  assert.strictEqual(nowTagDesktop.tracks.length, 1, 'P1-6 desktop layout has Track 0');
+  const ntTrack0 = nowTagDesktop.tracks[0];
+  const z0aNode = nowTagDesktop.nodesByKey['f-nowtag:z0a'];
+  const z2aNode = nowTagDesktop.nodesByKey['f-nowtag:z2a'];
+  assert.strictEqual(z0aNode.zone, 0, 'P1-6 z0a sits in Zone 0');
+  assert.strictEqual(z2aNode.zone, 1, 'P1-6 z2a sits in Zone 1');
+  assert.strictEqual(z2aNode.gridCol - z0aNode.gridCol, 2, 'P1-6 z0a->z2a is a cross-NOW multi-column skip edge');
+  assert((z0aNode.cy + z2aNode.cy) / 2 < (ntTrack0.contentTop + ntTrack0.contentBottom) / 2, 'P1-6 z0a->z2a sits above track midpoint so preferTop triggers');
+  assert(ntTrack0.contentTop - 11 <= 30, 'P1-6 top gutter would intersect .now-tag without obstacle avoidance (non-vacuous)');
+  const crossNowSkip = nowTagDesktop.intraEdges.find(e => e.from === 'z0a' && e.to === 'z2a');
+  assert(crossNowSkip && crossNowSkip.kind === 'ortho-gutter' && crossNowSkip.points.length >= 4, 'P1-6 cross-NOW skip edge routed via ortho-gutter');
+  const nowTagBoxDesktop = { x: nowTagDesktop.nowAnchor.x - 24, y: 6, right: nowTagDesktop.nowAnchor.x + 24, bottom: 30 };
+  for (let i = 0; i < crossNowSkip.points.length - 1; i++) {
+    const a = crossNowSkip.points[i], b = crossNowSkip.points[i + 1];
+    assert(b.x >= a.x, 'P1-6 desktop skip edge never reverses leftward');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagBoxDesktop), 'P1-6 desktop Track 0 cross-NOW skip edge must have zero intersection with .now-tag [nowX-24, nowX+24] x [6, 30]');
+    for (const midId of ['z1a', 'z1b', 'z1c']) {
+      assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagDesktop.nodesByKey['f-nowtag:' + midId]), 'P1-6 desktop skip edge must not intersect intermediate node ' + midId);
+    }
+  }
+
+  // Also verify mobile Track 0 cross-NOW skip edge avoids horizontal .now-tag box [2, 60] x [nowY-15, nowY+15].
+  const nowTagMobileRun = {
+    id: 'f-nowtag-m', title: 'Mobile Track 0 Cross-NOW Skip', status: 'running', created_at: 107,
+    nodes: [
+      { id: 'm0a', kind: 'agent', wave_index: 1, title: 'M0A', status: 'done' },
+      { id: 'm0b', kind: 'agent', wave_index: 1, title: 'M0B', status: 'done' },
+      { id: 'm1a', kind: 'agent', wave_index: 2, title: 'M1A', status: 'running' },
+      { id: 'm1b', kind: 'exec', wave_index: 2, title: 'M1B', status: 'running' },
+      { id: 'm2a', kind: 'exec', wave_index: 3, title: 'M2A', status: 'queued' },
+      { id: 'm2b', kind: 'exec', wave_index: 3, title: 'M2B', status: 'queued' }
+    ],
+    edges: [
+      { from: 'm0a', to: 'm1a' },
+      { from: 'm0b', to: 'm1b' },
+      { from: 'm1a', to: 'm2a' },
+      { from: 'm1a', to: 'm2b' },
+      { from: 'm1b', to: 'm2b' },
+      { from: 'm0a', to: 'm2a' }
+    ]
+  };
+  const nowTagMobile = AceLab.computeUnifiedFlowLayout([nowTagMobileRun], { compact: true, viewportWidth: 412, viewportHeight: 300 });
+  assert.strictEqual(nowTagMobile.tracks.length, 1, 'P1-6 mobile layout has single Track 0');
+  const mobTrack0 = nowTagMobile.tracks[0];
+  const m0aNode = nowTagMobile.nodesByKey['f-nowtag-m:m0a'];
+  const m2aNode = nowTagMobile.nodesByKey['f-nowtag-m:m2a'];
+  assert((m0aNode.cx + m2aNode.cx) / 2 < (mobTrack0.contentLeft + mobTrack0.contentRight) / 2, 'P1-6 mobile m0a->m2a sits left of track midpoint so left gutter is preferred');
+  assert(mobTrack0.contentLeft - 9 <= 60, 'P1-6 mobile left gutter would intersect horizontal .now-tag without obstacle avoidance');
+  const mobCrossSkip = nowTagMobile.intraEdges.find(e => e.from === 'm0a' && e.to === 'm2a');
+  assert(mobCrossSkip && mobCrossSkip.kind === 'ortho-gutter-v' && mobCrossSkip.points.length >= 4, 'P1-6 mobile cross-NOW skip edge routed via ortho-gutter-v');
+  const nowTagBoxMobile = { x: 2, y: nowTagMobile.nowAnchor.y - 15, right: 60, bottom: nowTagMobile.nowAnchor.y + 15 };
+  for (let i = 0; i < mobCrossSkip.points.length - 1; i++) {
+    const a = mobCrossSkip.points[i], b = mobCrossSkip.points[i + 1];
+    assert(b.y >= a.y, 'P1-6 mobile skip edge never reverses upward');
+    assert(!segIntersectsBox(a.x, a.y, b.x, b.y, nowTagBoxMobile), 'P1-6 mobile Track 0 cross-NOW skip edge must avoid horizontal .now-tag box');
+  }
+
+  // =========================================================================
+  // 3c. [P1-7] Oversized Parallel Wave Sub-Column / Sub-Row Splitting Within Same Zone
+  // =========================================================================
+  // Desktop: 4 parallel nodes in Zone 0 AND 4 parallel nodes in Zone 1 (> MAX_NODES_PER_COL = 3).
+  const wideDesktopRun = {
+    id: 'f-wide-desk', title: 'Wide Desktop Wave', status: 'running', created_at: 108,
+    nodes: [
+      { id: 'd1', kind: 'agent', wave_index: 1, title: 'D1', status: 'done' },
+      { id: 'd2', kind: 'agent', wave_index: 1, title: 'D2', status: 'done' },
+      { id: 'd3', kind: 'agent', wave_index: 1, title: 'D3', status: 'done' },
+      { id: 'd4', kind: 'agent', wave_index: 1, title: 'D4', status: 'done' },
+      { id: 'w1', kind: 'agent', wave_index: 2, title: 'W1', status: 'running' },
+      { id: 'w2', kind: 'agent', wave_index: 2, title: 'W2', status: 'running' },
+      { id: 'w3', kind: 'exec', wave_index: 2, title: 'W3', status: 'running' },
+      { id: 'w4', kind: 'exec', wave_index: 2, title: 'W4', status: 'running' },
+      { id: 'm1', kind: 'select', wave_index: 3, title: 'Merge', status: 'queued' }
+    ],
+    edges: [
+      { from: 'd1', to: 'w1' },
+      { from: 'd2', to: 'w2' },
+      { from: 'd3', to: 'w3' },
+      { from: 'd4', to: 'w4' },
+      { from: 'w1', to: 'm1' },
+      { from: 'w2', to: 'm1' },
+      { from: 'w3', to: 'm1' },
+      { from: 'w4', to: 'm1' }
+    ]
+  };
+  const wideDeskLayout = AceLab.computeUnifiedFlowLayout([wideDesktopRun], { compact: false, viewportWidth: 1280, viewportHeight: 600 });
+  const deskColCounts = new Map();
+  for (const pn of wideDeskLayout.nodes) {
+    deskColCounts.set(pn.col, (deskColCounts.get(pn.col) || 0) + 1);
+    if (pn.zone === 0) {
+      assert(pn.col < 0, 'P1-7 desktop Zone 0 node ' + pn.id + ' stays in col < 0');
+      assert(wideDeskLayout.nowAnchor.x - pn.right >= 40, 'P1-7 desktop Zone 0 node ' + pn.id + ' keeps >= 40px left of NOW');
+    } else {
+      assert(pn.col >= 0, 'P1-7 desktop Zone 1 node ' + pn.id + ' stays in col >= 0');
+      assert(pn.x - wideDeskLayout.nowAnchor.x >= 40, 'P1-7 desktop Zone 1 node ' + pn.id + ' keeps >= 40px right of NOW');
+    }
+  }
+  for (const [col, count] of deskColCounts.entries()) {
+    assert(count <= 3, 'P1-7 desktop column ' + col + ' must have <= MAX_NODES_PER_COL (3) nodes, got ' + count);
+  }
+  const deskZ0Cols = Array.from(new Set(['d1', 'd2', 'd3', 'd4'].map(id => wideDeskLayout.nodesByKey['f-wide-desk:' + id].col))).sort((a, b) => a - b);
+  const deskZ1Cols = Array.from(new Set(['w1', 'w2', 'w3', 'w4'].map(id => wideDeskLayout.nodesByKey['f-wide-desk:' + id].col))).sort((a, b) => a - b);
+  assert.deepStrictEqual(deskZ0Cols, [-2, -1], 'P1-7 desktop 4-node Zone 0 wave splits into sub-columns [-2, -1]');
+  assert.deepStrictEqual(deskZ1Cols, [0, 1], 'P1-7 desktop 4-node Zone 1 wave splits into sub-columns [0, 1]');
+  assert.strictEqual(wideDeskLayout.nodesByKey['f-wide-desk:m1'].col, 2, 'P1-7 desktop downstream merge shifts to col 2 after split sub-columns');
+  for (let i = 0; i < wideDeskLayout.nodes.length; i++) {
+    for (let j = i + 1; j < wideDeskLayout.nodes.length; j++) {
+      assert(!boxesOverlap(wideDeskLayout.nodes[i], wideDeskLayout.nodes[j]), 'P1-7 desktop split layout has zero overlapping node boxes');
+    }
+  }
+  for (const e of wideDeskLayout.intraEdges) {
+    const s = wideDeskLayout.nodesByKey[e.runId + ':' + e.from];
+    const d = wideDeskLayout.nodesByKey[e.runId + ':' + e.to];
+    assert(s.right < d.x && s.zone <= d.zone, 'P1-7 desktop split edge ' + e.from + '->' + e.to + ' stays strictly L->R and preserves 2-zone separation');
+  }
+
+  // Mobile: 3 parallel nodes in Zone 0 AND 3 parallel nodes in Zone 1 (> MAX_NODES_PER_ROW_COMPACT = 2).
+  const wideMobileRun = {
+    id: 'f-wide-mob', title: 'Wide Mobile Wave', status: 'running', created_at: 109,
+    nodes: [
+      { id: 'p1', kind: 'agent', wave_index: 1, title: 'P1', status: 'done' },
+      { id: 'p2', kind: 'agent', wave_index: 1, title: 'P2', status: 'done' },
+      { id: 'p3', kind: 'agent', wave_index: 1, title: 'P3', status: 'done' },
+      { id: 'a1', kind: 'agent', wave_index: 2, title: 'A1', status: 'running' },
+      { id: 'a2', kind: 'agent', wave_index: 2, title: 'A2', status: 'running' },
+      { id: 'a3', kind: 'exec', wave_index: 2, title: 'A3', status: 'running' },
+      { id: 'jm', kind: 'select', wave_index: 3, title: 'JoinM', status: 'queued' }
+    ],
+    edges: [
+      { from: 'p1', to: 'a1' },
+      { from: 'p2', to: 'a2' },
+      { from: 'p3', to: 'a3' },
+      { from: 'a1', to: 'jm' },
+      { from: 'a2', to: 'jm' },
+      { from: 'a3', to: 'jm' }
+    ]
+  };
+  const wideMobLayout = AceLab.computeUnifiedFlowLayout([wideMobileRun], { compact: true, viewportWidth: 412, viewportHeight: 700 });
+  const mobRowCounts = new Map();
+  for (const pn of wideMobLayout.nodes) {
+    mobRowCounts.set(pn.gridRow, (mobRowCounts.get(pn.gridRow) || 0) + 1);
+    if (pn.zone === 0) {
+      assert(pn.gridRow < 0, 'P1-7 mobile Zone 0 node ' + pn.id + ' stays in row < 0');
+      assert(wideMobLayout.nowAnchor.y - pn.bottom >= 28, 'P1-7 mobile Zone 0 node ' + pn.id + ' keeps >= 28px above NOW');
+    } else {
+      assert(pn.gridRow >= 0, 'P1-7 mobile Zone 1 node ' + pn.id + ' stays in row >= 0');
+      assert(pn.y - wideMobLayout.nowAnchor.y >= 28, 'P1-7 mobile Zone 1 node ' + pn.id + ' keeps >= 28px below NOW');
+    }
+  }
+  for (const [row, count] of mobRowCounts.entries()) {
+    assert(count <= 2, 'P1-7 mobile row ' + row + ' must have <= MAX_NODES_PER_ROW_COMPACT (2) nodes, got ' + count);
+  }
+  const mobZ0Rows = Array.from(new Set(['p1', 'p2', 'p3'].map(id => wideMobLayout.nodesByKey['f-wide-mob:' + id].gridRow))).sort((a, b) => a - b);
+  const mobZ1Rows = Array.from(new Set(['a1', 'a2', 'a3'].map(id => wideMobLayout.nodesByKey['f-wide-mob:' + id].gridRow))).sort((a, b) => a - b);
+  assert.deepStrictEqual(mobZ0Rows, [-2, -1], 'P1-7 mobile 3-node Zone 0 wave splits into sub-rows [-2, -1]');
+  assert.deepStrictEqual(mobZ1Rows, [0, 1], 'P1-7 mobile 3-node Zone 1 wave splits into sub-rows [0, 1]');
+  assert.strictEqual(wideMobLayout.nodesByKey['f-wide-mob:jm'].gridRow, 2, 'P1-7 mobile downstream join shifts to row 2 after split sub-rows');
+  for (let i = 0; i < wideMobLayout.nodes.length; i++) {
+    for (let j = i + 1; j < wideMobLayout.nodes.length; j++) {
+      assert(!boxesOverlap(wideMobLayout.nodes[i], wideMobLayout.nodes[j]), 'P1-7 mobile split layout has zero overlapping node boxes');
+    }
+  }
+  for (const e of wideMobLayout.intraEdges) {
+    const s = wideMobLayout.nodesByKey[e.runId + ':' + e.from];
+    const d = wideMobLayout.nodesByKey[e.runId + ':' + e.to];
+    assert(s.bottom < d.y && s.zone <= d.zone, 'P1-7 mobile split edge ' + e.from + '->' + e.to + ' stays strictly T->B and preserves 2-zone separation');
+  }
+
   // =========================================================================
   // 4. Blocked State & Connected-Chain Highlight
   // =========================================================================
@@ -8957,30 +9219,59 @@ async function flush(ticks = 12) {
   assert(baseErrHTML.includes('data-action="open-flow-add-node"') && baseErrHTML.includes('Follow-up Node'), 'active run inspector renders [+ Follow-up Node]');
   assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/flows/f-insp/nodes/n-err'), 'clicking node triggers GET /api/v1/flows/f-insp/nodes/n-err');
 
-  // Resolve hydrated detail for n-err -> renders enriched branch, worktree, env_redacted, output_excerpt, verdict, changed_files, recent_events.
+  // Resolve hydrated detail for n-err matching EXACT Go backend flowNodeDetailResponse wire schema
+  // (detail.node.env server-redacted, empty detail.node.git_branch & detail.node.worktree_path falling back
+  // to top-level detail.git_branch & detail.worker_session.worktree_path, string[] changed_files, recent_events[].summary_text).
   deferredDetails.get('f-insp:n-err')({
     node: {
       ...inspRun.nodes[1],
       run_id: 'f-insp',
-      git_branch: 'ace/flow-verify-gate',
-      worktree_path: '/tmp/wt/verify-gate',
+      lock_class: 'light',
+      git_branch: '',
+      worktree_path: '',
+      argv: ['go', 'test', '-race', './internal/web/...'],
+      env: { API_TOKEN: '[REDACTED]', GOFLAGS: '-race' },
       output_excerpt: 'FAIL TestFoo (0.02s)',
-      review_verdict_json: JSON.stringify({ verdict: 'fail', why: '1 assertion failed' })
+      review_verdict_json: JSON.stringify({ verdict: 'fail', why: '1 assertion failed' }),
+      updated_at: 305
     },
-    env_redacted: { API_TOKEN: '[REDACTED]', GOFLAGS: '-race' },
-    upstream_nodes: [{ id: 'n-up', title: 'UpstreamPlan', status: 'done' }],
-    downstream_nodes: [{ id: 'n-run', title: 'FixWorker', status: 'running' }],
-    changed_files: [{ path: 'internal/web/web_test.go', added: 12, removed: 3 }],
-    recent_events: [{ kind: 'exec_stderr', summary: 'assertion failed at line 42', created_at: 305 }]
+    run: {
+      id: 'f-insp',
+      primary_project_id: 'proj-a',
+      title: 'Inspector Run',
+      current_wave: 2,
+      total_waves: 4,
+      status: 'running',
+      created_at: 300
+    },
+    upstream_nodes: [{ id: 'n-up', title: 'UpstreamPlan', kind: 'agent', status: 'done', resolution_state: 'unresolved', wave_index: 1 }],
+    downstream_nodes: [{ id: 'n-run', title: 'FixWorker', kind: 'agent', status: 'running', resolution_state: 'unresolved', wave_index: 3 }],
+    worker_session: {
+      id: 'flow:f-insp:n-err',
+      title: 'VerifyGate',
+      engine_id: '',
+      model_id: '',
+      effort: '',
+      attention_state: 'idle',
+      turn_count: 1,
+      context_usage_pct: 12,
+      worktree_path: '/tmp/wt/verify-gate',
+      updated_at: 305
+    },
+    changed_files: ['internal/web/web_test.go'],
+    recent_events: [{ seq: 101, session_id: 'flow:f-insp:n-err', turn_seq: 1, kind: 'exec_stderr', summary_text: 'assertion failed at line 42', created_at: 305 }],
+    git_branch: 'ace/flow-verify-gate'
   });
   await flush(8);
   const hydErrHTML = inspectorEl.innerHTML;
-  assert(hydErrHTML.includes('go test -race ./internal/web/...') && hydErrHTML.includes('API_TOKEN=[REDACTED]'), 'hydrated inspector keeps Command + redacted env');
+  assert(hydErrHTML.includes('go test -race ./internal/web/...') && hydErrHTML.includes('API_TOKEN=[REDACTED]') && hydErrHTML.includes('GOFLAGS=-race'), 'P1-2/P1-3 hydrated inspector displays Command and server-redacted detail.node.env');
+  assert(hydErrHTML.includes('argv: [&quot;go&quot;,&quot;test&quot;,&quot;-race&quot;,&quot;./internal/web/...&quot;]'), 'hydrated inspector displays scrubbed argv');
   assert(hydErrHTML.includes('exit status 1: assertion failed'), 'hydrated inspector keeps Error section alongside Command');
   assert(hydErrHTML.includes('FAIL TestFoo (0.02s)'), 'hydrated inspector displays output_excerpt');
-  assert(hydErrHTML.includes('ace/flow-verify-gate') && hydErrHTML.includes('/tmp/wt/verify-gate'), 'hydrated inspector displays git_branch and worktree_path');
-  assert(hydErrHTML.includes('internal/web/web_test.go') && hydErrHTML.includes('+12 -3'), 'hydrated inspector displays changed_files');
-  assert(hydErrHTML.includes('assertion failed at line 42'), 'hydrated inspector displays recent_events');
+  assert(hydErrHTML.includes('<span>Branch</span>') && hydErrHTML.includes('ace/flow-verify-gate') && hydErrHTML.includes('data-copy="ace/flow-verify-gate"'), 'P1-2/P1-3 hydrated inspector displays Branch from top-level detail.git_branch when detail.node.git_branch is empty');
+  assert(hydErrHTML.includes('<span>Worktree</span>') && hydErrHTML.includes('/tmp/wt/verify-gate') && hydErrHTML.includes('data-copy="/tmp/wt/verify-gate"'), 'P1-2/P1-3 hydrated inspector displays Worktree from detail.worker_session.worktree_path when detail.node.worktree_path is empty');
+  assert(hydErrHTML.includes('internal/web/web_test.go'), 'hydrated inspector displays string[] changed_files');
+  assert(hydErrHTML.includes('assertion failed at line 42'), 'hydrated inspector displays recent_events[].summary_text');
   assert(hydErrHTML.includes('1 assertion failed'), 'hydrated inspector displays parsed verdict');
 
   // 7b. Out-of-order async responses (stale flowInspectorReqSeq) are discarded cleanly.
@@ -8993,14 +9284,22 @@ async function flush(ticks = 12) {
   assert(seqB > seqA, 'second node selection increments flowInspectorReqSeq');
   await flush(2);
   deferredDetails.get('f-insp:n-run')({
-    node: { ...inspRun.nodes[2], run_id: 'f-insp', output_excerpt: 'FRESH_N_RUN_OUTPUT' },
-    upstream_nodes: [{ id: 'n-err', title: 'VerifyGate', status: 'failed' }],
-    downstream_nodes: [{ id: 'n-down', title: 'FinalSelect', status: 'queued' }]
+    node: { ...inspRun.nodes[2], run_id: 'f-insp', lock_class: 'light', output_excerpt: 'FRESH_N_RUN_OUTPUT', updated_at: 306 },
+    run: { id: 'f-insp', primary_project_id: 'proj-a', title: 'Inspector Run', current_wave: 2, total_waves: 4, status: 'running', created_at: 300 },
+    upstream_nodes: [{ id: 'n-err', title: 'VerifyGate', kind: 'exec', status: 'failed', resolution_state: 'unresolved', wave_index: 2 }],
+    downstream_nodes: [{ id: 'n-down', title: 'FinalSelect', kind: 'select', status: 'queued', resolution_state: 'unresolved', wave_index: 4 }],
+    recent_events: [],
+    changed_files: []
   });
   await flush(8);
   assert(inspectorEl.innerHTML.includes('FRESH_N_RUN_OUTPUT'), 'newer response B hydrated into inspector');
   deferredDetails.get('f-insp:n-up')({
-    node: { ...inspRun.nodes[0], run_id: 'f-insp', output_excerpt: 'STALE_N_UP_OUTPUT' }
+    node: { ...inspRun.nodes[0], run_id: 'f-insp', lock_class: 'light', output_excerpt: 'STALE_N_UP_OUTPUT', updated_at: 301 },
+    run: { id: 'f-insp', primary_project_id: 'proj-a', title: 'Inspector Run', current_wave: 2, total_waves: 4, status: 'running', created_at: 300 },
+    upstream_nodes: [],
+    downstream_nodes: [{ id: 'n-err', title: 'VerifyGate', kind: 'exec', status: 'failed', resolution_state: 'unresolved', wave_index: 2 }],
+    recent_events: [],
+    changed_files: []
   });
   await flush(8);
   assert.strictEqual(AceLab.state.selectedNodeId, 'n-run', 'selectedNodeId stays n-run');
@@ -9092,6 +9391,129 @@ async function flush(ticks = 12) {
   assert.strictEqual(inspectorEl.style.width, '', 'phone viewport boundary (640px) clears #node-inspector.style.width');
   assert.strictEqual(inspectorEl.style.height, '', 'phone viewport boundary (640px) clears #node-inspector.style.height');
 
+  // 7h. [P1-9] ctx-flow-steer clears stale detail and invokes hydrateSelectedFlowNode().
+  ctx.window.innerWidth = 1280;
+  flowsFixture = [inspRun, completedRun, cancelledRun];
+  AceLab.state.allFlows = flowsFixture;
+  AceLab.state.flowsByID = { 'f-insp': inspRun, 'f-comp': completedRun, 'f-canc': cancelledRun };
+  AceLab.state.view = 'flow';
+  deferredDetails.clear();
+  nodeDetailHandler = (runId, nodeId) => new Promise((resolve) => {
+    deferredDetails.set(runId + ':' + nodeId, resolve);
+  });
+
+  // First inspect and hydrate n-err so flowInspectorDetail holds stale detail for f-insp:n-err.
+  clickAction({ action: 'inspect-node', runId: 'f-insp', nodeId: 'n-err' });
+  await flush(4);
+  deferredDetails.get('f-insp:n-err')({
+    node: { ...inspRun.nodes[1], run_id: 'f-insp', lock_class: 'light', output_excerpt: 'STALE_ERR_DETAIL', updated_at: 305 },
+    run: { id: 'f-insp', primary_project_id: 'proj-a', title: 'Inspector Run', current_wave: 2, total_waves: 4, status: 'running', created_at: 300 },
+    upstream_nodes: [],
+    downstream_nodes: [],
+    recent_events: [],
+    changed_files: []
+  });
+  await flush(8);
+  assert.strictEqual(AceLab.state.flowInspectorDetail.node.id, 'n-err', 'P1-9 precondition: stale detail belongs to n-err');
+  assert(inspectorEl.innerHTML.includes('STALE_ERR_DETAIL'), 'P1-9 precondition: inspector displays n-err detail');
+
+  const steerGetsBefore = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/flows/f-insp/nodes/n-run').length;
+  const steerSeqBefore = AceLab.state.flowInspectorReqSeq;
+  deferredDetails.clear();
+  clickAction({ action: 'ctx-flow-steer', runId: 'f-insp', nodeId: 'n-run' });
+  assert.strictEqual(AceLab.state.selectedRunId, 'f-insp', 'P1-9 ctx-flow-steer updates selectedRunId');
+  assert.strictEqual(AceLab.state.selectedNodeId, 'n-run', 'P1-9 ctx-flow-steer updates selectedNodeId');
+  assert.strictEqual(AceLab.state.flowInspectorDetail, null, 'P1-9 ctx-flow-steer clears stale flowInspectorDetail before hydration');
+  assert.strictEqual(AceLab.state.flowInspectorLoading, true, 'P1-9 ctx-flow-steer starts hydration (flowInspectorLoading=true)');
+  assert.strictEqual(AceLab.state.flowInspectorReqSeq, steerSeqBefore + 1, 'P1-9 ctx-flow-steer bumps flowInspectorReqSeq via hydrateSelectedFlowNode()');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/flows/f-insp/nodes/n-run').length, steerGetsBefore + 1, 'P1-9 ctx-flow-steer invokes GET /api/v1/flows/f-insp/nodes/n-run');
+  assert(!inspectorEl.innerHTML.includes('STALE_ERR_DETAIL'), 'P1-9 ctx-flow-steer removes stale n-err detail from inspector DOM');
+  const steeredInp = elements.get('node-steer-in');
+  assert(steeredInp && steeredInp.focusCalls >= 1 && activeDocumentEl === steeredInp, 'P1-9 ctx-flow-steer focuses #node-steer-in');
+
+  deferredDetails.get('f-insp:n-run')({
+    node: { ...inspRun.nodes[2], run_id: 'f-insp', lock_class: 'light', output_excerpt: 'STEER_HYDRATED_OUTPUT', updated_at: 308 },
+    run: { id: 'f-insp', primary_project_id: 'proj-a', title: 'Inspector Run', current_wave: 2, total_waves: 4, status: 'running', created_at: 300 },
+    upstream_nodes: [{ id: 'n-err', title: 'VerifyGate', kind: 'exec', status: 'failed', resolution_state: 'unresolved', wave_index: 2 }],
+    downstream_nodes: [{ id: 'n-down', title: 'FinalSelect', kind: 'select', status: 'queued', resolution_state: 'unresolved', wave_index: 4 }],
+    worker_session: { id: 's-fix-1', title: 'FixWorker', engine_id: 'eng-1', model_id: 'model-a', effort: 'high', attention_state: 'running', turn_count: 1, context_usage_pct: 20, worktree_path: '/tmp/wt/fix-worker', updated_at: 308 },
+    recent_events: [{ seq: 201, session_id: 's-fix-1', turn_seq: 1, kind: 'assistant_message', summary_text: 'Applying steer guidance', created_at: 308 }],
+    changed_files: ['internal/web/static/js/menus.js'],
+    git_branch: 'ace/flow-fix-worker'
+  });
+  await flush(8);
+  assert.strictEqual(AceLab.state.flowInspectorLoading, false, 'P1-9 hydration completes cleanly');
+  assert.strictEqual(AceLab.state.flowInspectorDetail.node.id, 'n-run', 'P1-9 hydrated flowInspectorDetail belongs to n-run');
+  assert(inspectorEl.innerHTML.includes('STEER_HYDRATED_OUTPUT') && inspectorEl.innerHTML.includes('Applying steer guidance'), 'P1-9 fresh hydrated n-run detail rendered');
+
+  // 7i. [P1-10] Escape in chat view closes #file-drawer instead of hijacking flow selection;
+  // Escape and empty canvas click in flow view reset flowInspectorLoading=false and bump flowInspectorReqSeq.
+  AceLab.state.popover = null;
+  AceLab.state.modalKind = null;
+  AceLab.state.settingsResetArmedUntil = 0;
+  assert.strictEqual(AceLab.state.selectedNodeId, 'n-run', 'P1-10 precondition: flow node n-run selected');
+  AceLab.switchView('chat');
+  AceLab.state.filePanelOpen = true;
+  AceLab.renderFileDrawer();
+  assert.strictEqual(getEl('file-drawer').hidden, false, 'P1-10 precondition: #file-drawer open in chat view');
+
+  keydownHandlers.forEach(fn => fn({ key: 'Escape', preventDefault() {} }));
+  assert.strictEqual(AceLab.state.filePanelOpen, false, 'P1-10 Escape in chat view closes filePanelOpen instead of being hijacked by flow selection');
+  assert.strictEqual(getEl('file-drawer').hidden, true, 'P1-10 Escape in chat view hides #file-drawer');
+  assert.strictEqual(AceLab.state.selectedNodeId, 'n-run', 'P1-10 Escape in chat view leaves flow selectedNodeId untouched');
+  assert.strictEqual(AceLab.state.selectedRunId, 'f-insp', 'P1-10 Escape in chat view leaves flow selectedRunId untouched');
+
+  // Switch back to flow view with an in-flight hydration request -> Escape resets flowInspectorLoading=false & bumps flowInspectorReqSeq.
+  AceLab.switchView('flow');
+  await flush(6);
+  deferredDetails.clear();
+  clickAction({ action: 'inspect-node', runId: 'f-insp', nodeId: 'n-err' });
+  assert.strictEqual(AceLab.state.flowInspectorLoading, true, 'P1-10 precondition: hydration in-flight for n-err');
+  const seqBeforeEsc = AceLab.state.flowInspectorReqSeq;
+  keydownHandlers.forEach(fn => fn({ key: 'Escape', preventDefault() {} }));
+  assert.strictEqual(AceLab.state.selectedNodeId, null, 'P1-10 Escape in flow view clears selectedNodeId');
+  assert.strictEqual(AceLab.state.selectedRunId, null, 'P1-10 Escape in flow view clears selectedRunId');
+  assert.strictEqual(AceLab.state.flowInspectorDetail, null, 'P1-10 Escape in flow view clears flowInspectorDetail');
+  assert.strictEqual(AceLab.state.flowInspectorLoading, false, 'P1-10 Escape in flow view resets flowInspectorLoading=false');
+  assert.strictEqual(AceLab.state.flowInspectorReqSeq, seqBeforeEsc + 1, 'P1-10 Escape in flow view bumps flowInspectorReqSeq');
+  assert.strictEqual(inspectorEl.hidden, true, 'P1-10 Escape in flow view hides #node-inspector');
+  // Late-resolving response for stale seq must be discarded cleanly.
+  deferredDetails.get('f-insp:n-err')({
+    node: { ...inspRun.nodes[1], run_id: 'f-insp', lock_class: 'light', output_excerpt: 'LATE_AFTER_ESC', updated_at: 309 },
+    run: { id: 'f-insp', primary_project_id: 'proj-a', title: 'Inspector Run', current_wave: 2, total_waves: 4, status: 'running', created_at: 300 },
+    upstream_nodes: [],
+    downstream_nodes: [],
+    recent_events: [],
+    changed_files: []
+  });
+  await flush(8);
+  assert.strictEqual(AceLab.state.flowInspectorDetail, null, 'P1-10 late response after Escape discarded');
+  assert.strictEqual(inspectorEl.hidden, true, 'P1-10 inspector stays hidden after stale Escape response');
+
+  // Empty canvas click in flow view while hydration is in-flight -> resets flowInspectorLoading=false & bumps flowInspectorReqSeq.
+  deferredDetails.clear();
+  clickAction({ action: 'inspect-node', runId: 'f-insp', nodeId: 'n-run' });
+  assert.strictEqual(AceLab.state.flowInspectorLoading, true, 'P1-10 precondition: hydration in-flight for n-run');
+  const seqBeforeCanvasClick = AceLab.state.flowInspectorReqSeq;
+  clickHandlers.forEach(fn => fn({ target: dagCanvas }));
+  assert.strictEqual(AceLab.state.selectedNodeId, null, 'P1-10 empty canvas click clears selectedNodeId');
+  assert.strictEqual(AceLab.state.selectedRunId, null, 'P1-10 empty canvas click clears selectedRunId');
+  assert.strictEqual(AceLab.state.flowInspectorDetail, null, 'P1-10 empty canvas click clears flowInspectorDetail');
+  assert.strictEqual(AceLab.state.flowInspectorLoading, false, 'P1-10 empty canvas click resets flowInspectorLoading=false');
+  assert.strictEqual(AceLab.state.flowInspectorReqSeq, seqBeforeCanvasClick + 1, 'P1-10 empty canvas click bumps flowInspectorReqSeq');
+  assert.strictEqual(inspectorEl.hidden, true, 'P1-10 empty canvas click hides #node-inspector');
+  deferredDetails.get('f-insp:n-run')({
+    node: { ...inspRun.nodes[2], run_id: 'f-insp', lock_class: 'light', output_excerpt: 'LATE_AFTER_CANVAS_CLICK', updated_at: 310 },
+    run: { id: 'f-insp', primary_project_id: 'proj-a', title: 'Inspector Run', current_wave: 2, total_waves: 4, status: 'running', created_at: 300 },
+    upstream_nodes: [],
+    downstream_nodes: [],
+    recent_events: [],
+    changed_files: []
+  });
+  await flush(8);
+  assert.strictEqual(AceLab.state.flowInspectorDetail, null, 'P1-10 late response after empty canvas click discarded');
+  assert.strictEqual(inspectorEl.hidden, true, 'P1-10 inspector stays hidden after stale canvas click response');
+
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
@@ -9153,11 +9575,17 @@ const elements = new Map();
 function makeEl(id, tag = 'div') {
   const attrs = new Map();
   const elListeners = {};
+  let rawHTML = '';
   return {
-    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
-    disabled: false, style: { width: '', height: '', setProperty() {} }, dataset: {},
+    id, tagName: tag.toUpperCase(), value: '', textContent: '', hidden: false,
+    disabled: false, style: { width: '', height: '', zIndex: '', setProperty() {} }, dataset: {},
     scrollTop: 0, scrollLeft: 0, scrollHeight: 0, scrollWidth: 0, clientHeight: 500, clientWidth: 1000,
     classList: makeClassList(), className: '',
+    get innerHTML() { return rawHTML; },
+    set innerHTML(v) {
+      rawHTML = String(v ?? '');
+      if (this._onInnerHTML) this._onInnerHTML(rawHTML);
+    },
     scrollTo(opts) {
       if (opts && typeof opts === 'object') {
         if (typeof opts.left === 'number') this.scrollLeft = opts.left;
@@ -9181,6 +9609,106 @@ function makeEl(id, tag = 'div') {
 const getEl = (id) => {
   if (!elements.has(id)) elements.set(id, makeEl(id));
   return elements.get(id);
+};
+
+// Track #modal-box innerHTML replacements and parse live .flow-builder-card / .flow-dep-toggle DOM nodes
+// so in-place ID rename tests verify real DOM mutation without box.innerHTML replacement.
+let modalBoxInnerHTMLWrites = 0;
+let parsedBuilderCards = [];
+
+function parseFlowBuilderCards(html) {
+  const cards = [];
+  const rawSegs = String(html || '').split('<div class="flow-builder-card ').slice(1);
+  for (const rawSeg of rawSegs) {
+    const cut = rawSeg.indexOf('<div class="btn-row flow-builder-add-row">');
+    const cardHTML = '<div class="flow-builder-card ' + (cut >= 0 ? rawSeg.slice(0, cut) : rawSeg);
+    const openMatch = /^<div\b([^>]*)>/.exec(cardHTML);
+    const openAttrs = openMatch ? openMatch[1] : '';
+    const idxMatch = /data-node-index="(\d+)"/.exec(openAttrs);
+    const idMatch = /data-node-id="([^"]*)"/.exec(openAttrs);
+    const card = makeEl('', 'div');
+    card.dataset = {
+      nodeIndex: idxMatch ? idxMatch[1] : String(cards.length),
+      nodeId: idMatch ? idMatch[1] : ''
+    };
+    card.setAttribute('data-node-index', card.dataset.nodeIndex);
+    card.setAttribute('data-node-id', card.dataset.nodeId);
+
+    const waveMatch = /class="flow-builder-wave-badge[^"]*">([^<]*)<\/span>/.exec(cardHTML);
+    const waveBadge = makeEl('', 'span');
+    waveBadge.textContent = waveMatch ? waveMatch[1] : '';
+
+    const ownNodeIdEls = [];
+    const removeMatch = /<button\b([^>]*data-action="flow-builder-remove-node"[^>]*)>/.exec(cardHTML);
+    if (removeMatch) {
+      const rmEl = makeEl('', 'button');
+      const rmNid = /data-node-id="([^"]*)"/.exec(removeMatch[1]);
+      rmEl.dataset = { nodeId: rmNid ? rmNid[1] : '' };
+      rmEl.setAttribute('data-node-id', rmEl.dataset.nodeId);
+      ownNodeIdEls.push(rmEl);
+    }
+
+    const depBtns = [];
+    const depRe = /<button\b([^>]*class="[^"]*flow-dep-toggle[^"]*"[^>]*)>([\s\S]*?)<\/button>/g;
+    let dm;
+    while ((dm = depRe.exec(cardHTML)) !== null) {
+      const bAttrs = dm[1];
+      const bInner = dm[2];
+      const btn = makeEl('', 'button');
+      const clsMatch = /class="([^"]*)"/.exec(bAttrs);
+      if (clsMatch && clsMatch[1].includes('is-existing')) {
+        btn.classList.add('is-existing');
+      }
+      const bNodeIdx = /data-node-index="(\d+)"/.exec(bAttrs);
+      const bNodeId = /data-node-id="([^"]*)"/.exec(bAttrs);
+      const bDepId = /data-dep-id="([^"]*)"/.exec(bAttrs);
+      const bDepNodeIdx = /data-dep-node-index="(\d+)"/.exec(bAttrs);
+      btn.dataset = {
+        nodeIndex: bNodeIdx ? bNodeIdx[1] : '',
+        nodeId: bNodeId ? bNodeId[1] : '',
+        depId: bDepId ? bDepId[1] : ''
+      };
+      if (bDepNodeIdx) {
+        btn.dataset.depNodeIndex = bDepNodeIdx[1];
+        btn.setAttribute('data-dep-node-index', bDepNodeIdx[1]);
+      }
+      btn.setAttribute('data-node-index', btn.dataset.nodeIndex);
+      btn.setAttribute('data-node-id', btn.dataset.nodeId);
+      btn.setAttribute('data-dep-id', btn.dataset.depId);
+
+      const lblMatch = /<span\b[^>]*data-dep-label="([^"]*)"[^>]*>([^<]*)<\/span>/.exec(bInner);
+      const labelSpan = makeEl('', 'span');
+      if (lblMatch) {
+        labelSpan.dataset = { depLabel: lblMatch[1] };
+        labelSpan.setAttribute('data-dep-label', lblMatch[1]);
+        labelSpan.textContent = lblMatch[2];
+      }
+      btn.querySelector = (sel) => sel === '[data-dep-label]' ? labelSpan : null;
+      depBtns.push(btn);
+      ownNodeIdEls.push(btn);
+    }
+
+    card._depBtns = depBtns;
+    card.querySelector = (sel) => sel === '.flow-builder-wave-badge' ? waveBadge : null;
+    card.querySelectorAll = (sel) => {
+      if (sel === '.flow-dep-toggle') return depBtns;
+      if (sel === '[data-node-id]') return ownNodeIdEls;
+      return [];
+    };
+    cards.push(card);
+  }
+  return cards;
+}
+
+const modalBox = getEl('modal-box');
+modalBox._onInnerHTML = (html) => {
+  modalBoxInnerHTMLWrites++;
+  parsedBuilderCards = parseFlowBuilderCards(html);
+};
+modalBox.querySelectorAll = (sel) => {
+  if (sel === '.flow-builder-card') return parsedBuilderCards;
+  if (sel === '.flow-dep-toggle') return parsedBuilderCards.flatMap(c => c._depBtns);
+  return [];
 };
 
 const listeners = {};
@@ -9338,21 +9866,47 @@ async function flush(ticks = 12) {
     const list = evType === 'change' ? changeHandlers : inputHandlers;
     list.forEach(fn => fn({ target: node }));
   };
+  const setChatInput = (val) => {
+    const inp = getEl('chat-in');
+    inp.value = val;
+    inp.dispatch('input');
+  };
+  const assertNoNativeSelect = (html, label) => {
+    assert(!/<select\b/i.test(String(html || '')), label + ': Flow Composer HTML must contain ZERO native <select> elements');
+  };
+  const pickFlowOption = (pickerKind, nodeIdx, value) => {
+    const idxStr = nodeIdx === '' || nodeIdx === null || nodeIdx === undefined ? '' : String(nodeIdx);
+    clickAction({ action: 'flow-builder-open-picker', pickerKind, nodeIdx: idxStr });
+    const pop = getEl('popover-host');
+    assert.strictEqual(pop.hidden, false, 'flow-builder-open-picker (' + pickerKind + ') reveals #popover-host');
+    assert.strictEqual(pop.getAttribute('role'), 'listbox', 'flow-builder-open-picker sets role=listbox');
+    assert.strictEqual(pop.style.zIndex, '75', 'flow-builder-open-picker raises #popover-host z-index above modal');
+    assert(pop.innerHTML.includes('data-action="flow-builder-pick-option"') && pop.innerHTML.includes('data-value="' + value + '"'), 'picker popover lists option data-value="' + value + '" for ' + pickerKind);
+    clickAction({ action: 'flow-builder-pick-option', pickerKind, nodeIdx: idxStr, value });
+    assert.strictEqual(pop.hidden, true, 'flow-builder-pick-option closes #popover-host');
+    assert.strictEqual(pop.style.zIndex, '', 'flow-builder-pick-option resets #popover-host z-index');
+  };
 
   // =========================================================================
   // 1. Opening in create mode from Flow view does NOT clobber #chat-in
+  //    + [P0-3] Chat Lazy Draft / parallel / exec presets do NOT wipe #chat-in
   // =========================================================================
-  getEl('chat-in').value = 'Unsent chat draft text';
+  setChatInput('Unsent chat draft text');
   AceLab.switchView('flow');
   await flush(8);
   clickAction({ action: 'open-flow-create' });
   await flush(8);
   assert.strictEqual(AceLab.state.modalKind, 'flow-create', 'open-flow-create opens flow-create modal');
   assert.strictEqual(getEl('modal-backdrop').classList.contains('open'), true, 'modal backdrop opened');
-  assert.strictEqual(getEl('modal-box').classList.contains('wide'), true, 'flow-create modal uses wide box');
+  assert.strictEqual(modalBox.classList.contains('wide'), true, 'flow-create modal uses wide box');
+  assertNoNativeSelect(modalBox.innerHTML, 'Flow-view create modal');
+  assert(modalBox.innerHTML.includes('class="flow-builder-list"'), 'P0-1 composer emits .flow-builder-list');
+  assert(modalBox.innerHTML.includes('class="flow-builder-row flow-builder-card-meta"'), 'P0-1 composer emits .flow-builder-row.flow-builder-card-meta');
+  assert(modalBox.innerHTML.includes('class="flow-builder-card kind-agent"'), 'P0-1 composer emits .flow-builder-card.kind-agent');
+  assert(modalBox.innerHTML.includes('data-action="flow-builder-open-picker"'), 'composer renders custom borderless popover picker buttons');
   assert.strictEqual(getEl('chat-in').value, 'Unsent chat draft text', 'opening create modal from Flow view does NOT clobber #chat-in');
   assert.strictEqual(getEl('flow-create-prompt').value, '', 'create modal from Flow view does NOT pull #chat-in text');
-  assert(getEl('modal-box').innerHTML.includes('Standalone Flow run'), 'Flow-view create modal shows standalone context note');
+  assert(modalBox.innerHTML.includes('Standalone Flow run'), 'Flow-view create modal shows standalone context note');
   const initPayload = JSON.parse(getEl('flow-create-json').value);
   assert.strictEqual(initPayload.origin_session_id, null, 'Flow-view create modal sets origin_session_id=null');
   assert.strictEqual(initPayload.start, true, 'Flow-view create modal sets start=true');
@@ -9378,17 +9932,84 @@ async function flush(ticks = 12) {
   clickAction({ action: 'close-modal' });
   assert.strictEqual(getEl('chat-in').value, 'Unsent chat draft text', 'closing modal preserves #chat-in');
 
+  // [P0-3a] Submitting Flow Composer from Chat view with an unsent Lazy Draft (!state.currentSessionId && state.draft)
+  // MUST NOT wipe #chat-in!
+  AceLab.switchView('chat');
+  clickAction({ action: 'start-draft', projectId: 'proj-a' });
+  await flush(6);
+  assert.strictEqual(AceLab.state.currentSessionId, null, 'P0-3a precondition: Lazy Draft has null currentSessionId');
+  assert(Boolean(AceLab.state.draft), 'P0-3a precondition: state.draft is active');
+  setChatInput('Unsent lazy draft text');
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+  assert.strictEqual(AceLab.state.flowBuilder.consumedChatPrompt, false, 'P0-3a Lazy Draft sets consumedChatPrompt=false');
+  assert.strictEqual(JSON.parse(getEl('flow-create-json').value).origin_session_id, null, 'P0-3a Lazy Draft sets origin_session_id=null');
+  const postsBeforeLazyDraft = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length;
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length, postsBeforeLazyDraft + 1, 'P0-3a Lazy Draft flow submit posts once');
+  assert.strictEqual(getEl('chat-in').value, 'Unsent lazy draft text', 'P0-3a submitting Flow Composer from unsent Lazy Draft does NOT wipe #chat-in');
+
+  // [P0-3b] Submitting Flow Composer from materialized Chat view after switching to 'parallel' preset MUST NOT wipe #chat-in!
+  await AceLab.selectSession('s-chat-1');
+  AceLab.switchView('chat');
+  await flush(6);
+  setChatInput('Keep me across parallel preset');
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+  assert.strictEqual(AceLab.state.flowBuilder.consumedChatPrompt, true, 'P0-3b precondition: single preset starts with consumedChatPrompt=true');
+  clickAction({ action: 'flow-builder-preset', preset: 'parallel' });
+  assert.strictEqual(AceLab.state.flowBuilder.consumedChatPrompt, false, 'P0-3b switching to parallel preset clears consumedChatPrompt');
+  setField('flow-create-prompt', 'Parallel task A');
+  setField('flow-builder-prompt-1', 'Parallel task B');
+  const postsBeforeChatParallel = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length;
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length, postsBeforeChatParallel + 1, 'P0-3b parallel preset flow submit posts once');
+  assert.strictEqual(getEl('chat-in').value, 'Keep me across parallel preset', 'P0-3b submitting after switching to parallel preset does NOT wipe #chat-in');
+
+  // [P0-3c] Submitting Flow Composer from materialized Chat view after switching to 'exec' preset MUST NOT wipe #chat-in!
+  await AceLab.selectSession('s-chat-1');
+  AceLab.switchView('chat');
+  await flush(6);
+  setChatInput('Keep me across exec-only preset');
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+  assert.strictEqual(AceLab.state.flowBuilder.consumedChatPrompt, true, 'P0-3c precondition: single preset starts with consumedChatPrompt=true');
+  clickAction({ action: 'flow-builder-preset', preset: 'exec' });
+  assert.strictEqual(AceLab.state.flowBuilder.consumedChatPrompt, false, 'P0-3c switching to exec preset clears consumedChatPrompt');
+  setField('flow-create-prompt', 'go test -race ./...');
+  const postsBeforeChatExec = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length;
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length, postsBeforeChatExec + 1, 'P0-3c exec preset flow submit posts once');
+  assert.strictEqual(getEl('chat-in').value, 'Keep me across exec-only preset', 'P0-3c submitting after switching to exec preset does NOT wipe #chat-in');
+
+  // Positive contrast for P0-3: submitting single preset from materialized Chat view DOES consume & clear #chat-in.
+  await AceLab.selectSession('s-chat-1');
+  AceLab.switchView('chat');
+  await flush(6);
+  setChatInput('Consumed single chat prompt');
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+  assert.strictEqual(AceLab.state.flowBuilder.consumedChatPrompt, true, 'P0-3 contrast: single preset on materialized chat marks consumedChatPrompt=true');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  assert.strictEqual(getEl('chat-in').value, '', 'P0-3 contrast: consumed single-preset prompt is cleared from #chat-in');
+
   // =========================================================================
-  // 2. Presets: Parallel Tasks (x2), Implement + Verify, Exec Only
+  // 2. Presets: Parallel Tasks (x2), Implement + Verify, Exec Only + [P0-1]
   // =========================================================================
   AceLab.switchView('flow');
   await flush(6);
   clickAction({ action: 'open-flow-create' });
   await flush(8);
-  assert(getEl('modal-box').innerHTML.includes('Parallel Tasks (×2)') && getEl('modal-box').innerHTML.includes('Implement + Verify'), 'create modal renders preset buttons');
+  assertNoNativeSelect(modalBox.innerHTML, 'single preset modal');
+  assert(modalBox.innerHTML.includes('Parallel Tasks (×2)') && modalBox.innerHTML.includes('Implement + Verify'), 'create modal renders preset buttons');
 
   // Preset: Parallel Tasks (×2)
   clickAction({ action: 'flow-builder-preset', preset: 'parallel' });
+  assertNoNativeSelect(modalBox.innerHTML, 'parallel preset modal');
   assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 2, 'Parallel Tasks preset creates 2 nodes');
   assert.strictEqual(AceLab.state.flowBuilder.nodes[0].kind, 'agent', 'parallel node 0 is agent');
   assert.strictEqual(AceLab.state.flowBuilder.nodes[1].kind, 'agent', 'parallel node 1 is agent');
@@ -9396,56 +10017,148 @@ async function flush(ticks = 12) {
   assert.strictEqual(AceLab.state.flowBuilder.nodes[1].title, 'Task B', 'parallel node 1 title is Task B');
   assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[0].depends_on), [], 'parallel node 0 has 0 deps');
   assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[1].depends_on), [], 'parallel node 1 has 0 deps');
-  assert(getEl('modal-box').innerHTML.includes('data-preset="parallel" aria-pressed="true"'), 'parallel preset button marked aria-pressed=true');
+  assert(modalBox.innerHTML.includes('data-preset="parallel" aria-pressed="true"'), 'parallel preset button marked aria-pressed=true');
   const parJSON = JSON.parse(getEl('flow-create-json').value);
   assert.strictEqual(parJSON.nodes.length, 2, 'parallel preset synced 2 nodes to JSON');
 
   // Preset: Implement + Verify
   clickAction({ action: 'flow-builder-preset', preset: 'impl-verify' });
+  const ivHTML = modalBox.innerHTML;
+  assertNoNativeSelect(ivHTML, 'impl-verify preset modal');
+  assert(ivHTML.includes('class="flow-builder-list"'), 'P0-1 impl-verify emits .flow-builder-list');
+  assert(ivHTML.includes('class="flow-builder-card kind-exec"'), 'P0-1 impl-verify emits .flow-builder-card.kind-exec');
+  assert(ivHTML.includes('class="flow-builder-row flow-builder-card-meta"'), 'P0-1 impl-verify emits .flow-builder-row.flow-builder-card-meta');
   assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 2, 'Implement + Verify preset creates 2 nodes');
   assert.strictEqual(AceLab.state.flowBuilder.nodes[0].kind, 'agent', 'impl-verify node 0 is agent');
   assert.strictEqual(AceLab.state.flowBuilder.nodes[1].kind, 'exec', 'impl-verify node 1 is exec');
   assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[1].depends_on), [AceLab.state.flowBuilder.nodes[0].id], 'Verify node depends on Implement node');
-  assert(getEl('modal-box').innerHTML.includes('Wave 1') && getEl('modal-box').innerHTML.includes('Wave 2'), 'impl-verify displays Wave 1 and Wave 2 badges');
-  assert(getEl('modal-box').innerHTML.includes('id="flow-builder-lock-1"') && getEl('modal-box').innerHTML.includes('id="flow-builder-backend-1"'), 'exec node renders lock_class and backend selectors');
+  assert(ivHTML.includes('Wave 1') && ivHTML.includes('Wave 2'), 'impl-verify displays Wave 1 and Wave 2 badges');
+  assert(ivHTML.includes('id="flow-builder-lock-1"') && ivHTML.includes('id="flow-builder-backend-1"') && ivHTML.includes('data-action="flow-builder-open-picker"'), 'exec node renders custom borderless lock_class and backend picker buttons');
   const ivJSON = JSON.parse(getEl('flow-create-json').value);
   assert.deepStrictEqual(ivJSON.nodes[1].depends_on, [ivJSON.nodes[0].id], 'impl-verify JSON preserves dependency');
   assert.strictEqual(ivJSON.nodes[1].lock_class, 'light', 'impl-verify JSON sets default lock_class=light');
   assert.strictEqual(ivJSON.nodes[1].backend, 'default', 'impl-verify JSON sets default backend=default');
 
+  // =========================================================================
+  // 2b. [P0-2] Editing #flow-builder-id-0 (input + change) updates sibling dep
+  //     buttons IN-PLACE without replacing #modal-box DOM, so add-node & submit
+  //     clicks immediately afterward work without being swallowed!
+  // =========================================================================
+  setField('flow-create-title', 'InPlace ID Edit Flow');
+  setField('flow-create-prompt', 'Implement feature');
+  setField('flow-builder-prompt-1', 'go test -race ./...');
+  const origImplId = AceLab.state.flowBuilder.nodes[0].id;
+  const writesBeforeIdEdit = modalBoxInnerHTMLWrites;
+  const cardsBefore = modalBox.querySelectorAll('.flow-builder-card');
+  assert.strictEqual(cardsBefore.length, 2, 'P0-2 precondition: 2 rendered builder cards parsed');
+  const card0Ref = cardsBefore[0];
+  const card1Ref = cardsBefore[1];
+  const depBtnRef = card1Ref.querySelectorAll('.flow-dep-toggle')[0];
+  const depLabelRef = depBtnRef.querySelector('[data-dep-label]');
+  assert.strictEqual(depBtnRef.dataset.depId, origImplId, 'P0-2 precondition: sibling dep button points to original node 0 ID');
+  assert.strictEqual(depLabelRef.textContent, 'Implement (' + origImplId + ')', 'P0-2 precondition: sibling dep label matches original ID');
+
+  setField('flow-builder-id-0', '', 'input');
+  setField('flow-builder-id-0', 'impl-v2', 'input');
+  setField('flow-builder-id-0', 'impl-v2', 'change');
+
+  assert.strictEqual(modalBoxInnerHTMLWrites, writesBeforeIdEdit, 'P0-2 editing #flow-builder-id-0 (input + change) MUST perform ZERO #modal-box.innerHTML replacements');
+  assert.strictEqual(modalBox.querySelectorAll('.flow-builder-card')[0], card0Ref, 'P0-2 card 0 DOM identity preserved');
+  assert.strictEqual(modalBox.querySelectorAll('.flow-builder-card')[1].querySelectorAll('.flow-dep-toggle')[0], depBtnRef, 'P0-2 sibling dep button DOM identity preserved');
+  assert.strictEqual(card0Ref.dataset.nodeId, 'impl-v2', 'P0-2 card 0 dataset.nodeId updated in-place');
+  assert.strictEqual(card0Ref.getAttribute('data-node-id'), 'impl-v2', 'P0-2 card 0 data-node-id attribute updated in-place');
+  assert.strictEqual(depBtnRef.dataset.depId, 'impl-v2', 'P0-2 sibling dep button dataset.depId updated in-place');
+  assert.strictEqual(depBtnRef.getAttribute('data-dep-id'), 'impl-v2', 'P0-2 sibling dep button data-dep-id attribute updated in-place');
+  assert.strictEqual(depLabelRef.dataset.depLabel, 'impl-v2', 'P0-2 sibling dep label dataset.depLabel updated in-place');
+  assert.strictEqual(depLabelRef.textContent, 'Implement (impl-v2)', 'P0-2 sibling dep label text updated in-place');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].id, 'impl-v2', 'P0-2 node 0 model ID updated');
+  assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[1].depends_on), ['impl-v2'], 'P0-2 sibling depends_on rewritten to impl-v2');
+  assert.deepStrictEqual(JSON.parse(getEl('flow-create-json').value).nodes[1].depends_on, ['impl-v2'], 'P0-2 synced JSON reflects rewritten dependency');
+
+  clickAction({ action: 'flow-builder-add-node' });
+  assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 3, 'P0-2 click on Add Node after #flow-builder-id-0 edit succeeds');
+  clickAction({ action: 'flow-builder-remove-node', nodeIndex: '2' });
+  assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 2, 'P0-2 removed extra node cleanly');
+
+  const writesBeforeSubmitEdit = modalBoxInnerHTMLWrites;
+  const postsBeforeInPlaceSubmit = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length;
+  setField('flow-builder-id-0', 'impl-final', 'input');
+  setField('flow-builder-id-0', 'impl-final', 'change');
+  assert.strictEqual(modalBoxInnerHTMLWrites, writesBeforeSubmitEdit, 'P0-2 second ID edit still performs 0 #modal-box.innerHTML writes');
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  const inPlacePosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
+  assert.strictEqual(inPlacePosts.length, postsBeforeInPlaceSubmit + 1, 'P0-2 click on Submit immediately after #flow-builder-id-0 edit is NOT swallowed');
+  const inPlaceSubmitted = JSON.parse(inPlacePosts[inPlacePosts.length - 1].body);
+  assert.strictEqual(inPlaceSubmitted.nodes[0].id, 'impl-final', 'P0-2 submitted renamed node 0 ID');
+  assert.deepStrictEqual(inPlaceSubmitted.nodes[1].depends_on, ['impl-final'], 'P0-2 submitted rewritten dependency on impl-final');
+
+  AceLab.switchView('flow');
+  await flush(6);
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+
   // Preset: Exec Only
   clickAction({ action: 'flow-builder-preset', preset: 'exec' });
+  assertNoNativeSelect(modalBox.innerHTML, 'exec-only preset modal');
+  assert(modalBox.innerHTML.includes('class="flow-builder-card kind-exec"'), 'P0-1 exec-only emits .flow-builder-card.kind-exec');
   assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 1, 'Exec Only preset creates 1 node');
   assert.strictEqual(AceLab.state.flowBuilder.nodes[0].kind, 'exec', 'Exec Only node kind is exec');
 
   // =========================================================================
-  // 3. Adding agent / exec / select nodes, lock/backend config, and dependencies
+  // 3. Custom Borderless Popover Pickers (primary-project, project, lock,
+  //    backend, kind) + agent / exec / select nodes + [P0-1]
   // =========================================================================
   clickAction({ action: 'flow-builder-preset', preset: 'parallel' });
   setField('flow-create-title', 'Multi-Kind DAG');
+  pickFlowOption('primary-project', '', 'proj-b');
+  assert.strictEqual(AceLab.state.flowBuilder.primaryProjectId, 'proj-b', 'primary-project picker sets primaryProjectId=proj-b');
+  assert.strictEqual(getEl('flow-create-project').value, 'proj-b', 'primary-project picker updates #flow-create-project.value');
+  assert(getEl('flow-create-project').innerHTML.includes('BET') && getEl('flow-create-project').innerHTML.includes('beta'), 'primary-project picker updates button monogram & label');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].project_id, 'proj-b', 'primary-project picker propagates to matching node 0');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[1].project_id, 'proj-b', 'primary-project picker propagates to matching node 1');
+
+  pickFlowOption('project', 1, 'proj-a');
+  assert.strictEqual(AceLab.state.flowBuilder.primaryProjectId, 'proj-b', 'per-node project picker preserves primaryProjectId');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[0].project_id, 'proj-b', 'per-node project picker preserves sibling node 0 project');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[1].project_id, 'proj-a', 'per-node project picker updates node 1 project_id=proj-a');
+  assert(getEl('flow-builder-project-1').innerHTML.includes('ALP') && getEl('flow-builder-project-1').innerHTML.includes('alpha'), 'per-node project picker updates button DOM');
+
   setField('flow-builder-id-0', 'cand-a', 'change');
   setField('flow-builder-id-1', 'cand-b', 'change');
   setField('flow-create-prompt', 'Build variant A');
   setField('flow-builder-prompt-1', 'Build variant B');
 
-  // Add an exec node and configure heavy + offload.
+  // Add an exec node and configure heavy + offload via custom borderless popover pickers.
   clickAction({ action: 'flow-builder-add-node', kind: 'exec' });
   assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 3, 'added 3rd node (exec)');
   setField('flow-builder-id-2', 'verify-cmd', 'change');
-  setField('flow-builder-lock-2', 'heavy', 'change');
-  setField('flow-builder-backend-2', 'offload', 'change');
+  pickFlowOption('lock', 2, 'heavy');
+  assert.strictEqual(getEl('flow-builder-lock-2').value, 'heavy', 'lock picker updates #flow-builder-lock-2.value');
+  assert(getEl('flow-builder-lock-2').innerHTML.includes('lock: heavy'), 'lock picker updates button label');
+  pickFlowOption('backend', 2, 'offload');
+  assert.strictEqual(getEl('flow-builder-backend-2').value, 'offload', 'backend picker updates #flow-builder-backend-2.value');
+  assert(getEl('flow-builder-backend-2').innerHTML.includes('backend: offload'), 'backend picker updates button label');
   setField('flow-builder-prompt-2', 'go test -race ./...');
 
-  // Add a 4th node as agent then switch its kind to select via DOM change event.
+  // Add a 4th node as agent then switch its kind to select via custom borderless kind picker.
   clickAction({ action: 'flow-builder-add-node' });
   assert.strictEqual(AceLab.state.flowBuilder.nodes.length, 4, 'added 4th node');
   setField('flow-builder-id-3', 'pick-best', 'change');
-  setField('flow-builder-kind-3', 'select', 'change');
+  pickFlowOption('kind', 3, 'select');
   setField('flow-builder-prompt-3', 'Choose winning candidate');
-  assert.strictEqual(AceLab.state.flowBuilder.nodes[3].kind, 'select', 'node 3 kind switched to select');
-  assert(getEl('modal-box').innerHTML.includes('Selection Criteria / Rubric'), 'select node renders Selection Criteria / Rubric label');
+  assert.strictEqual(AceLab.state.flowBuilder.nodes[3].kind, 'select', 'node 3 kind switched to select via custom popover picker');
+  const multiHTML = modalBox.innerHTML;
+  assertNoNativeSelect(multiHTML, 'multi-kind composer modal');
+  assert(multiHTML.includes('class="flow-builder-list"'), 'P0-1 multi-kind emits .flow-builder-list');
+  assert(multiHTML.includes('class="flow-builder-card kind-exec"'), 'P0-1 multi-kind emits .flow-builder-card.kind-exec');
+  assert(multiHTML.includes('class="flow-builder-card kind-select"'), 'P0-1 multi-kind emits .flow-builder-card.kind-select');
+  assert(multiHTML.includes('class="flow-builder-row flow-builder-card-meta"'), 'P0-1 multi-kind emits .flow-builder-row.flow-builder-card-meta');
+  assert(multiHTML.includes('Selection Criteria / Rubric'), 'select node renders Selection Criteria / Rubric label');
 
   const multiJSON = JSON.parse(getEl('flow-create-json').value);
+  assert.strictEqual(multiJSON.primary_project_id, 'proj-b', 'Visual -> JSON reflects primary_project_id=proj-b');
+  assert.strictEqual(multiJSON.nodes[1].project_id, 'proj-a', 'Visual -> JSON reflects per-node project_id=proj-a');
   assert.deepStrictEqual(multiJSON.nodes.map(n => [n.id, n.kind]), [
     ['cand-a', 'agent'],
     ['cand-b', 'agent'],
@@ -9541,13 +10254,77 @@ async function flush(ticks = 12) {
   await flush(6);
   assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'cyclic JSON override dispatches 0 POSTs');
 
+  // [P1-8] Advanced JSON Override rejects empty title (in create mode) and empty node prompt_spec
+  // (unless exec with non-empty argv or select).
+  setField('flow-create-json', JSON.stringify({
+    title: '   ',
+    nodes: [{ id: 'j1', kind: 'agent', title: 'J1', prompt_spec: 'Do work' }]
+  }));
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(getEl('flow-create-error').textContent, 'Flow title is required.', 'P1-8 JSON override rejects empty title in create mode');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'P1-8 empty title JSON override dispatches 0 POSTs');
+
+  setField('flow-create-json', JSON.stringify({
+    title: 'Missing Agent Prompt',
+    nodes: [{ id: 'j1', kind: 'agent', title: 'J1', prompt_spec: '   ' }]
+  }));
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(getEl('flow-create-error').textContent, 'Node "j1" requires a prompt.', 'P1-8 JSON override rejects empty agent prompt_spec');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'P1-8 empty agent prompt JSON override dispatches 0 POSTs');
+
+  setField('flow-create-json', JSON.stringify({
+    title: 'Missing Exec Command',
+    nodes: [{ id: 'j-exec-bad', kind: 'exec', title: 'BadExec', prompt_spec: '', argv: ['   '] }]
+  }));
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(getEl('flow-create-error').textContent, 'Node "j-exec-bad" requires a command.', 'P1-8 JSON override rejects exec node with empty prompt_spec and blank argv');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.startsWith('/api/v1/flows')).length, postsBeforeValidation, 'P1-8 blank exec argv JSON override dispatches 0 POSTs');
+
   // Reset to Visual clears jsonOverride and restores visual JSON payload.
   clickAction({ action: 'flow-builder-reset-json' });
   assert.strictEqual(AceLab.state.flowBuilder.jsonOverride, false, 'Reset to Visual clears jsonOverride');
   assert.strictEqual(getEl('flow-create-error').textContent, '', 'Reset to Visual clears error');
   assert.strictEqual(JSON.parse(getEl('flow-create-json').value).title, 'Visual Sync Title', 'Reset to Visual restores Visual payload into #flow-create-json');
 
+  // [P1-8] Allowed JSON override exception #1: exec with empty prompt_spec and non-empty argv succeeds!
+  const postsBeforeP18Allow = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows').length;
+  setField('flow-create-json', JSON.stringify({
+    title: 'Exec Argv Override',
+    nodes: [{ id: 'j-argv', kind: 'exec', title: 'Run Argv', prompt_spec: '', argv: ['go', 'test', './...'] }]
+  }));
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  let flowCreatePosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
+  assert.strictEqual(flowCreatePosts.length, postsBeforeP18Allow + 1, 'P1-8 exec with non-empty argv and empty prompt_spec submits 1 POST');
+  assert.deepStrictEqual(JSON.parse(flowCreatePosts[flowCreatePosts.length - 1].body).nodes[0].argv, ['go', 'test', './...'], 'P1-8 submitted exec argv intact');
+
+  // [P1-8] Allowed JSON override exception #2: select node with empty prompt_spec (non-empty title + >= 2 deps) succeeds!
+  AceLab.switchView('flow');
+  await flush(4);
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
+  setField('flow-create-json', JSON.stringify({
+    title: 'Select Empty Prompt Override',
+    nodes: [
+      { id: 'sa', kind: 'agent', title: 'A', prompt_spec: 'Build A' },
+      { id: 'sb', kind: 'agent', title: 'B', prompt_spec: 'Build B' },
+      { id: 'ss', kind: 'select', title: 'Pick', prompt_spec: '', depends_on: ['sa', 'sb'] }
+    ]
+  }));
+  clickAction({ action: 'submit-flow-create' });
+  await flush(12);
+  flowCreatePosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
+  assert.strictEqual(flowCreatePosts.length, postsBeforeP18Allow + 2, 'P1-8 select with empty prompt_spec submits 1 POST');
+  assert.strictEqual(JSON.parse(flowCreatePosts[flowCreatePosts.length - 1].body).nodes[2].kind, 'select', 'P1-8 submitted select node intact');
+
   // Valid custom JSON override submits exact payload to POST /api/v1/flows (auto-defaulting start: true).
+  AceLab.switchView('flow');
+  await flush(4);
+  clickAction({ action: 'open-flow-create' });
+  await flush(8);
   const customJSONPayload = {
     title: 'Custom JSON Multi-Wave',
     nodes: [
@@ -9559,8 +10336,8 @@ async function flush(ticks = 12) {
   assert.strictEqual(getEl('flow-create-error').textContent, '', 'valid custom JSON has zero errors');
   clickAction({ action: 'submit-flow-create' });
   await flush(12);
-  const flowCreatePosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
-  assert.strictEqual(flowCreatePosts.length, postsBeforeValidation + 1, 'valid JSON override dispatches 1 POST /api/v1/flows');
+  flowCreatePosts = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/flows');
+  assert.strictEqual(flowCreatePosts.length, postsBeforeP18Allow + 3, 'valid JSON override dispatches 1 POST /api/v1/flows');
   const submittedCustom = JSON.parse(flowCreatePosts[flowCreatePosts.length - 1].body);
   assert.strictEqual(submittedCustom.title, 'Custom JSON Multi-Wave', 'custom JSON title submitted');
   assert.strictEqual(submittedCustom.start, true, 'omitted start defaults to true on JSON submit');
@@ -9576,7 +10353,8 @@ async function flush(ticks = 12) {
   await flush(6);
   assert.strictEqual(AceLab.state.modalKind, null, 'open-flow-add-node refuses to open modal for cancelled run');
   await AceLab.openModal('flow-create', { mode: 'add-nodes', runId: 'f-canc', parentNodeId: 'c1', sourceView: 'flow' });
-  assert(getEl('modal-box').innerHTML.includes('cancelled'), 'direct add-nodes modal on cancelled run displays warning');
+  assertNoNativeSelect(modalBox.innerHTML, 'cancelled add-nodes modal');
+  assert(modalBox.innerHTML.includes('cancelled'), 'direct add-nodes modal on cancelled run displays warning');
   assert(getEl('flow-create-error').textContent.includes('Cannot add nodes to a cancelled flow run'), 'cancelled run sets error message');
   clickAction({ action: 'submit-flow-create' });
   await flush(6);
@@ -9590,10 +10368,23 @@ async function flush(ticks = 12) {
   assert.strictEqual(AceLab.state.flowBuilder.mode, 'add-nodes', 'flowBuilder.mode is add-nodes');
   assert.strictEqual(AceLab.state.flowBuilder.runId, 'f-existing', 'flowBuilder.runId is f-existing');
   assert.deepStrictEqual(Array.from(AceLab.state.flowBuilder.nodes[0].depends_on), ['e2'], 'seed follow-up node pre-selects parentNodeId e2');
-  const addModalHTML = getEl('modal-box').innerHTML;
+  const addModalHTML = modalBox.innerHTML;
+  assertNoNativeSelect(addModalHTML, 'add-nodes modal');
+  assert(addModalHTML.includes('class="flow-builder-list"') && addModalHTML.includes('class="flow-builder-row flow-builder-card-meta"'), 'P0-1 add-nodes modal emits .flow-builder-list and .flow-builder-row.flow-builder-card-meta');
+  assert(addModalHTML.includes('data-action="flow-builder-open-picker"'), 'add-nodes modal uses custom borderless picker buttons');
   assert(addModalHTML.includes('Add Nodes to Flow') && addModalHTML.includes('<span>Add Nodes</span>'), 'add-nodes modal renders Add Nodes title & button');
   assert(!addModalHTML.includes('Quick Presets') && !addModalHTML.includes('id="flow-create-title"'), 'add-nodes modal omits create-only title & presets');
   assert(addModalHTML.includes('is-existing') && addModalHTML.includes('data-dep-id="e1"') && addModalHTML.includes('data-dep-id="e2"'), 'add-nodes modal renders existing run nodes as dependency chips');
+
+  // [P1-8] add-nodes JSON override still rejects empty agent prompt_spec (even though top-level title is omitted).
+  setField('flow-create-json', JSON.stringify({
+    nodes: [{ id: 'bad-add', kind: 'agent', title: 'Bad Add', prompt_spec: '', depends_on: ['e2'] }]
+  }));
+  clickAction({ action: 'submit-flow-create' });
+  await flush(6);
+  assert.strictEqual(getEl('flow-create-error').textContent, 'Node "bad-add" requires a prompt.', 'P1-8 add-nodes JSON override rejects empty agent prompt_spec');
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('/nodes')).length, addPostsBefore, 'P1-8 invalid add-nodes JSON override dispatches 0 POSTs');
+  clickAction({ action: 'flow-builder-reset-json' });
 
   // Negative check: colliding with existing node ID 'e1' blocks submit with 0 POSTs.
   setField('flow-builder-id-0', 'e1', 'change');
