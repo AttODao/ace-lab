@@ -34,8 +34,17 @@
         <span data-ico="flow" data-size="18"></span>
         <span class="rail-dot purple" id="rail-flow-dot" hidden></span>
       </button>
-      <button type="button" class="rail-btn" data-view="ops" aria-label="Operations" title="Operations" data-i18n-aria="nav.operations" data-i18n-title="nav.operations">
-        <span data-ico="ops" data-size="18"></span>
+      <div class="rail-sep" aria-hidden="true"></div>
+      <button type="button" class="rail-btn" data-view="tasks" aria-label="Scheduled Tasks" title="Scheduled Tasks" data-i18n-aria="nav.scheduled_tasks" data-i18n-title="nav.scheduled_tasks">
+        <span data-ico="clock" data-size="18"></span>
+        <span class="rail-dot" id="rail-tasks-dot" hidden></span>
+      </button>
+      <button type="button" class="rail-btn" data-view="knowledge" aria-label="Knowledge" title="Knowledge" data-i18n-aria="nav.knowledge" data-i18n-title="nav.knowledge">
+        <span data-ico="book" data-size="18"></span>
+        <span class="rail-dot aqua" id="rail-knowledge-dot" hidden></span>
+      </button>
+      <button type="button" class="rail-btn" data-view="profiles" aria-label="Profiles" title="Profiles" data-i18n-aria="nav.profiles" data-i18n-title="nav.profiles">
+        <span data-ico="layers" data-size="18"></span>
       </button>
       <button type="button" class="rail-btn rail-btn-bottom" data-view="settings" aria-label="Settings" title="Settings (Ctrl+,)" data-i18n-aria="nav.settings" data-i18n-title="nav.settings_shortcut">
         <span data-ico="settings" data-size="18"></span>
@@ -68,7 +77,7 @@
           </div>
           <div class="sb-filter-row">
             <button type="button" class="filter-dropdown-btn" id="project-filter-btn" aria-label="Filter by project" aria-haspopup="listbox" aria-expanded="false">
-              <span class="filter-dropdown-left" id="project-filter-label" data-i18n="sidebar.all_projects">All projects</span>
+              <span class="filter-dropdown-left" id="project-filter-label">All projects</span>
               <span data-ico="chevron-down" data-size="13"></span>
             </button>
             <button type="button" class="proj-mgr-btn" id="manage-projects-btn" data-action="open-projects-modal" aria-label="Manage projects" title="Manage projects"><span data-ico="folder" data-size="14"></span></button>
@@ -92,7 +101,7 @@
                 <span class="hdr-proj-meta" aria-hidden="true"><span data-ico="chevron-down" data-size="13"></span></span>
               </button>
               <span class="hdr-sep" aria-hidden="true">/</span>
-              <span class="chat-title" id="hdr-title" data-i18n="chat.new_draft">New draft</span>
+              <span class="chat-title" id="hdr-title">New draft</span>
             </div>
             <div class="btn-row hdr-right">
               <button type="button" class="status-pill-btn phone-only-btn tabular" id="phone-workers-btn" aria-label="Workers and Quota" aria-haspopup="dialog" aria-expanded="false">
@@ -194,7 +203,7 @@
           <div class="flow-toolbar" id="flow-toolbar">
             <div class="flow-toolbar-left">
               <button type="button" class="filter-dropdown-btn flow-run-btn" id="flow-run-btn" aria-label="Select flow run" data-i18n-aria="flow.select_run" aria-haspopup="listbox" aria-expanded="false">
-                <span class="filter-dropdown-left" id="flow-run-label" data-i18n="flow.no_runs">No flow runs</span>
+                <span class="filter-dropdown-left" id="flow-run-label">No flow runs</span>
                 <span data-ico="chevron-down" data-size="13"></span>
               </button>
               <span class="flow-meta-label tabular" id="flow-run-meta"></span>
@@ -243,14 +252,26 @@
         </div>
       </section>
 
-      <!-- VIEW 3: PRACTICAL OPS, INCIDENTS, FACTS UNDO & MODEL PROFILES -->
-      <section class="view" id="view-ops" aria-label="Operations" data-i18n-aria="nav.operations">
+      <!-- VIEW 3: SCHEDULED TASKS & INCIDENTS -->
+      <section class="view" id="view-tasks" aria-label="Scheduled Tasks" data-i18n-aria="nav.scheduled_tasks">
         <div class="page-scroll">
-          <div class="page-inner" id="ops-host"></div>
+          <div class="page-inner page-wide" id="tasks-host"></div>
         </div>
       </section>
 
-      <!-- VIEW 4: SETTINGS & PREFERENCES -->
+      <!-- VIEW 4: KNOWLEDGE BASE, PROPOSALS, FACTS & RULES -->
+      <section class="view" id="view-knowledge" aria-label="Knowledge" data-i18n-aria="nav.knowledge">
+        <div class="page-scroll">
+          <div class="page-inner page-wide" id="knowledge-host"></div>
+        </div>
+      </section>
+
+      <!-- VIEW 5: MODEL BEHAVIOR PROFILES & ENGINES -->
+      <section class="view" id="view-profiles" aria-label="Profiles" data-i18n-aria="nav.profiles">
+        <div class="profiles-shell-host" id="profiles-host"></div>
+      </section>
+
+      <!-- VIEW 6: SETTINGS & PREFERENCES -->
       <section class="view" id="view-settings" aria-label="Settings" data-i18n-aria="nav.settings">
         <div class="settings-host" id="settings-host"></div>
       </section>
@@ -273,13 +294,15 @@
       <span data-ico="flow" data-size="18"></span>
       <span data-i18n="nav.flow">Flow</span>
     </button>
-    <button type="button" class="bnav-btn" data-view="ops" aria-label="Ops" data-i18n-aria="nav.ops">
-      <span data-ico="ops" data-size="18"></span>
-      <span data-i18n="nav.ops">Ops</span>
+    <button type="button" class="bnav-btn" data-view="tasks" aria-label="Tasks" data-i18n-aria="nav.tasks">
+      <span data-ico="clock" data-size="18"></span>
+      <span class="bnav-badge tabular" id="bnav-tasks-badge" hidden></span>
+      <span data-i18n="nav.tasks">Tasks</span>
     </button>
-    <button type="button" class="bnav-btn" data-view="settings" aria-label="Settings" data-i18n-aria="nav.settings">
-      <span data-ico="settings" data-size="18"></span>
-      <span data-i18n="nav.settings">Settings</span>
+    <button type="button" class="bnav-btn" id="bnav-more-btn" data-action="open-more-nav" aria-label="More" data-i18n-aria="nav.more" aria-haspopup="menu" aria-expanded="false">
+      <span data-ico="grid" data-size="18"></span>
+      <span class="bnav-badge tabular" id="bnav-more-badge" hidden></span>
+      <span data-i18n="nav.more">More</span>
     </button>
   </nav>
 

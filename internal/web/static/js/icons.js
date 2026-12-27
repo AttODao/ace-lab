@@ -55,7 +55,13 @@
     'dock-right': '<rect x="2" y="2.5" width="12" height="11" rx="1.6"/><path d="M9.5 2.5v11"/>',
     'git-branch': '<circle cx="4.5" cy="3.8" r="1.6"/><circle cx="11.5" cy="5.5" r="1.6"/><circle cx="4.5" cy="12.2" r="1.6"/><path d="M4.5 5.4v5.2M11.5 7.1a4 4 0 0 1-4 3.5H4.5"/>',
     'clock': '<circle cx="8" cy="8" r="5.6"/><path d="M8 4.8V8l2.4 1.6"/>',
-    'layers': '<path d="M8 2.4 13.8 5.6 8 8.8 2.2 5.6 8 2.4Z"/><path d="M2.2 8.6 8 11.8l5.8-3.2"/><path d="M2.2 11.4 8 14.2l5.8-2.8"/>'
+    'book': '<path d="M8 4.4C7.3 3.3 6.3 2.8 5 2.8H2.2v9.2H5c1.3 0 2.3.5 3 1.6"/><path d="M8 4.4c.7-1.1 1.7-1.6 3-1.6h2.8v9.2H11c-1.3 0-2.3.5-3 1.6"/><path d="M8 4.4v9.2"/>',
+    'layers': '<path d="M8 2.4 13.8 5.6 8 8.8 2.2 5.6 8 2.4Z"/><path d="M2.2 8.6 8 11.8l5.8-3.2"/><path d="M2.2 11.4 8 14.2l5.8-2.8"/>',
+    'play': '<path d="M4.8 3.2 12.8 8l-8 4.8V3.2Z"/>',
+    'shield': '<path d="M8 2.1 13.1 4v3.8c0 3-2.1 5.3-5.1 6.2-3-.9-5.1-3.2-5.1-6.2V4L8 2.1Z"/><path d="m5.7 8.1 1.6 1.6 3.1-3.3"/>',
+    'grid': '<rect x="2.5" y="2.5" width="4.5" height="4.5" rx="1.1"/><rect x="9" y="2.5" width="4.5" height="4.5" rx="1.1"/><rect x="2.5" y="9" width="4.5" height="4.5" rx="1.1"/><rect x="9" y="9" width="4.5" height="4.5" rx="1.1"/>',
+    'refresh': '<path d="M3 6.5a5.2 5.2 0 0 1 10 0"/><path d="M13 3.4v3.1H9.9"/><path d="M13 9.5a5.2 5.2 0 0 1-10 0"/><path d="M3 12.6V9.5h3.1"/>',
+    'save': '<path d="M3.7 2.5h7.2l2.6 2.6v7.2a1.2 1.2 0 0 1-1.2 1.2H3.7a1.2 1.2 0 0 1-1.2-1.2V3.7a1.2 1.2 0 0 1 1.2-1.2Z"/><path d="M5.2 2.5v3.2h5V2.5"/><path d="M5 13.5V9.3h6v4.2"/>'
   };
 
   function icon(name, size, extraClass) {

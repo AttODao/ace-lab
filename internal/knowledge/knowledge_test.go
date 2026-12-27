@@ -2190,13 +2190,22 @@ func TestKnowledgeCRUDWriteOwnerProfileWriteRuleDeleteRuleAndJointBudget(t *test
 	if err := os.WriteFile(filepath.Join(cfgDir, "rules", "cfg-heavy.md"), []byte(cfgHeavyRule), 0o644); err != nil {
 		t.Fatalf("write cfg-heavy.md: %v", err)
 	}
-	// WriteOwnerProfile with 400 tokens (<= 800 individual cap, but 400 + 2100 = 2500 > 2400 joint cap) MUST fail with 0 disk mutations!
+	// WriteOwnerProfile with 400 tokens (<= 800 individual cap, but 400 + 2100 = 2500 > 2400 joint cap) MUST fail with 0 knowledge-file mutations!
 	owner400 := strings.Repeat("o", 1600) + "\n"
 	if err := knowledge.WriteOwnerProfile(knowDir, cfgDir, owner400, opts); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
 		t.Fatalf("WriteOwnerProfile(joint >2400) = %v, want ErrKnowledgeBudgetExceeded", err)
 	}
-	if entries, rerr := os.ReadDir(knowDir); rerr != nil || len(entries) != 0 {
-		t.Fatalf("expected 0 files in knowDir after joint-budget rejection, got (%v, %v)", entries, rerr)
+	if _, serr := os.Stat(filepath.Join(knowDir, "OWNER_PROFILE.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("OWNER_PROFILE.md must not be created after joint-budget rejection, stat err=%v", serr)
+	}
+	if entries, rerr := os.ReadDir(knowDir); rerr != nil {
+		t.Fatalf("readdir knowDir after joint-budget rejection: %v", rerr)
+	} else {
+		for _, e := range entries {
+			if e.Name() != ".knowledge.lock" {
+				t.Fatalf("unexpected entry %q in knowDir after joint-budget rejection (all=%v)", e.Name(), entries)
+			}
+		}
 	}
 	// Smaller 200-token owner profile (200 + 2100 = 2300 <= 2400) succeeds.
 	owner200 := strings.Repeat("o", 800) + "\n"
@@ -2400,4 +2409,387 @@ func TestKnowledgeCRUDSymlinkAndTraversalRejection(t *testing.T) {
 	if _, serr := os.Stat(filepath.Join(outsideDir, "OWNER_PROFILE.md")); !errors.Is(serr, os.ErrNotExist) {
 		t.Fatalf("outsideDir unexpectedly gained OWNER_PROFILE.md: %v", serr)
 	}
+
+	// 6. Symlinked .knowledge.lock rejected by WriteOwnerProfile, WriteRule, and DeleteRule with 0 outside mutations.
+	kdirLockSym := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(kdirLockSym, "rules"), 0o755); err != nil {
+		t.Fatalf("mkdir kdirLockSym/rules: %v", err)
+	}
+	lockRulePath := filepath.Join(kdirLockSym, "rules", "existing.md")
+	if err := os.WriteFile(lockRulePath, []byte(protectedContent), 0o644); err != nil {
+		t.Fatalf("write existing rule: %v", err)
+	}
+	if err := os.Symlink(outsideFile, filepath.Join(kdirLockSym, ".knowledge.lock")); err != nil {
+		t.Fatalf("symlink .knowledge.lock: %v", err)
+	}
+	if err := knowledge.WriteOwnerProfile(kdirLockSym, "", "# Blocked\n", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("WriteOwnerProfile(symlinked .knowledge.lock) = %v, want ErrSymlinkRejected", err)
+	}
+	if err := knowledge.WriteRule(kdirLockSym, "", "newrule", "# Blocked\n", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("WriteRule(symlinked .knowledge.lock) = %v, want ErrSymlinkRejected", err)
+	}
+	if rev, err := knowledge.DeleteRule(kdirLockSym, "", "existing", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || rev {
+		t.Fatalf("DeleteRule(symlinked .knowledge.lock) = (rev=%v, err=%v), want (false, ErrSymlinkRejected)", rev, err)
+	}
+	if data, err := os.ReadFile(outsideFile); err != nil || string(data) != protectedContent {
+		t.Fatalf("outsideFile mutated after symlinked .knowledge.lock rejection: (%q, %v)", data, err)
+	}
+	if data, err := os.ReadFile(lockRulePath); err != nil || string(data) != protectedContent {
+		t.Fatalf("existing rule mutated after symlinked .knowledge.lock rejection: (%q, %v)", data, err)
+	}
+}
+
+func TestProjectFactsSymlinkRejection(t *testing.T) {
+	ctx := context.Background()
+	baseTime := time.Unix(1700000000, 0).UTC()
+	opts := knowledge.LinterOptions{Clock: config.NewFakeClock(baseTime)}
+	meta := knowledge.FactMetadata{Cue: "internal/knowledge/**", Kind: "invariant", Confidence: "high"}
+
+	const outsideContent = "- External protected secret fact.\n"
+
+	// 1. Symlinked .ace directory pointing outside the repository.
+	t.Run("symlinked_ace_dir", func(t *testing.T) {
+		repo := initTestRepo(t)
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "facts.md")
+		if err := os.WriteFile(outsideFile, []byte(outsideContent), 0o644); err != nil {
+			t.Fatalf("write outside facts.md: %v", err)
+		}
+		if err := os.Symlink(outsideDir, filepath.Join(repo, ".ace")); err != nil {
+			t.Fatalf("symlink .ace: %v", err)
+		}
+		headBefore, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+		if err != nil {
+			t.Fatalf("rev-parse HEAD before: %v", err)
+		}
+
+		if facts, err := knowledge.ListProjectFacts(repo); !errors.Is(err, knowledge.ErrSymlinkRejected) || len(facts) != 0 {
+			t.Fatalf("ListProjectFacts(symlink .ace) = (%+v, %v), want (empty, ErrSymlinkRejected)", facts, err)
+		}
+		if _, err := knowledge.LoadSessionKnowledge("", "", repo); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+			t.Fatalf("LoadSessionKnowledge(symlink .ace) = %v, want ErrSymlinkRejected", err)
+		}
+		if sha, err := knowledge.AppendFact(ctx, repo, "Must not escape via symlinked .ace dir.", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || sha != "" {
+			t.Fatalf("AppendFact(symlink .ace) = (%q, %v), want (\"\", ErrSymlinkRejected)", sha, err)
+		}
+		if sha, err := knowledge.AppendStructuredFact(ctx, repo, "Must not escape structured via symlinked .ace dir.", meta, opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || sha != "" {
+			t.Fatalf("AppendStructuredFact(symlink .ace) = (%q, %v), want (\"\", ErrSymlinkRejected)", sha, err)
+		}
+
+		// Verify 0 bytes written to outside target, no temp files created, and git HEAD unchanged.
+		gotOutside, err := os.ReadFile(outsideFile)
+		if err != nil || string(gotOutside) != outsideContent {
+			t.Fatalf("outside facts.md mutated: (%q, %v), want %q", gotOutside, err, outsideContent)
+		}
+		outsideEntries, err := os.ReadDir(outsideDir)
+		if err != nil || len(outsideEntries) != 1 || outsideEntries[0].Name() != "facts.md" {
+			t.Fatalf("unexpected files in outsideDir: (%v, %v)", outsideEntries, err)
+		}
+		headAfter, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+		if err != nil || string(headAfter) != string(headBefore) {
+			t.Fatalf("git HEAD changed on rejected append: before=%q after=%q err=%v", headBefore, headAfter, err)
+		}
+	})
+
+	// 2. Real .ace directory containing a symlinked .ace/facts.md file pointing outside the repository.
+	t.Run("symlinked_facts_file", func(t *testing.T) {
+		repo := initTestRepo(t)
+		outsideDir := t.TempDir()
+		outsideFile := filepath.Join(outsideDir, "outside-facts.md")
+		if err := os.WriteFile(outsideFile, []byte(outsideContent), 0o644); err != nil {
+			t.Fatalf("write outside-facts.md: %v", err)
+		}
+		aceDir := filepath.Join(repo, ".ace")
+		if err := os.MkdirAll(aceDir, 0o755); err != nil {
+			t.Fatalf("mkdir .ace: %v", err)
+		}
+		if err := os.Symlink(outsideFile, filepath.Join(aceDir, "facts.md")); err != nil {
+			t.Fatalf("symlink .ace/facts.md: %v", err)
+		}
+		headBefore, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+		if err != nil {
+			t.Fatalf("rev-parse HEAD before: %v", err)
+		}
+
+		if facts, err := knowledge.ListProjectFacts(repo); !errors.Is(err, knowledge.ErrSymlinkRejected) || len(facts) != 0 {
+			t.Fatalf("ListProjectFacts(symlink facts.md) = (%+v, %v), want (empty, ErrSymlinkRejected)", facts, err)
+		}
+		if _, err := knowledge.LoadSessionKnowledge("", "", repo); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+			t.Fatalf("LoadSessionKnowledge(symlink facts.md) = %v, want ErrSymlinkRejected", err)
+		}
+		if sha, err := knowledge.AppendFact(ctx, repo, "Must not escape via symlinked facts.md.", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || sha != "" {
+			t.Fatalf("AppendFact(symlink facts.md) = (%q, %v), want (\"\", ErrSymlinkRejected)", sha, err)
+		}
+		if sha, err := knowledge.AppendStructuredFact(ctx, repo, "Must not escape structured via symlinked facts.md.", meta, opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || sha != "" {
+			t.Fatalf("AppendStructuredFact(symlink facts.md) = (%q, %v), want (\"\", ErrSymlinkRejected)", sha, err)
+		}
+
+		// Verify 0 bytes written to outside target, no stray temp files in .ace, and git HEAD unchanged.
+		gotOutside, err := os.ReadFile(outsideFile)
+		if err != nil || string(gotOutside) != outsideContent {
+			t.Fatalf("outside-facts.md mutated: (%q, %v), want %q", gotOutside, err, outsideContent)
+		}
+		aceEntries, err := os.ReadDir(aceDir)
+		if err != nil || len(aceEntries) != 1 || aceEntries[0].Name() != "facts.md" {
+			t.Fatalf("unexpected files in .ace after rejection: (%v, %v)", aceEntries, err)
+		}
+		headAfter, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+		if err != nil || string(headAfter) != string(headBefore) {
+			t.Fatalf("git HEAD changed on rejected append: before=%q after=%q err=%v", headBefore, headAfter, err)
+		}
+	})
+
+	// 3. Dangling symlinked .ace/facts.md must be rejected without creating the external target.
+	t.Run("dangling_symlink_facts_file", func(t *testing.T) {
+		repo := initTestRepo(t)
+		outsideTarget := filepath.Join(t.TempDir(), "must-not-be-created.md")
+		aceDir := filepath.Join(repo, ".ace")
+		if err := os.MkdirAll(aceDir, 0o755); err != nil {
+			t.Fatalf("mkdir .ace: %v", err)
+		}
+		if err := os.Symlink(outsideTarget, filepath.Join(aceDir, "facts.md")); err != nil {
+			t.Fatalf("symlink dangling facts.md: %v", err)
+		}
+		if _, err := knowledge.ListProjectFacts(repo); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+			t.Fatalf("ListProjectFacts(dangling symlink) = %v, want ErrSymlinkRejected", err)
+		}
+		if _, err := knowledge.LoadSessionKnowledge("", "", repo); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+			t.Fatalf("LoadSessionKnowledge(dangling symlink) = %v, want ErrSymlinkRejected", err)
+		}
+		if sha, err := knowledge.AppendFact(ctx, repo, "Must not create dangling target.", opts); !errors.Is(err, knowledge.ErrSymlinkRejected) || sha != "" {
+			t.Fatalf("AppendFact(dangling symlink) = (%q, %v), want (\"\", ErrSymlinkRejected)", sha, err)
+		}
+		if _, serr := os.Stat(outsideTarget); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("dangling outside target unexpectedly created: stat err=%v", serr)
+		}
+	})
+
+	// 4. Non-existent projectRoot returns empty cleanly for ListProjectFacts and LoadSessionKnowledge.
+	t.Run("missing_project_root", func(t *testing.T) {
+		missingRoot := filepath.Join(t.TempDir(), "does-not-exist")
+		facts, err := knowledge.ListProjectFacts(missingRoot)
+		if err != nil || facts == nil || len(facts) != 0 {
+			t.Fatalf("ListProjectFacts(missing root) = (%#v, %v), want (non-nil empty, nil)", facts, err)
+		}
+		loaded, err := knowledge.LoadSessionKnowledge("", "", missingRoot)
+		if err != nil || loaded.ProjectFacts != "" {
+			t.Fatalf("LoadSessionKnowledge(missing root) = (%+v, %v), want empty nil", loaded, err)
+		}
+	})
+
+	// 5. Non-directory .ace and non-regular .ace/facts.md are rejected.
+	t.Run("non_dir_ace_and_non_regular_facts", func(t *testing.T) {
+		repoFileAce := initTestRepo(t)
+		if err := os.WriteFile(filepath.Join(repoFileAce, ".ace"), []byte("not a dir\n"), 0o644); err != nil {
+			t.Fatalf("write .ace file: %v", err)
+		}
+		if _, err := knowledge.ListProjectFacts(repoFileAce); err == nil {
+			t.Fatal("ListProjectFacts(.ace is file) succeeded, want error")
+		}
+		if _, err := knowledge.LoadSessionKnowledge("", "", repoFileAce); err == nil {
+			t.Fatal("LoadSessionKnowledge(.ace is file) succeeded, want error")
+		}
+		if _, err := knowledge.AppendFact(ctx, repoFileAce, "Blocked by file .ace.", opts); err == nil {
+			t.Fatal("AppendFact(.ace is file) succeeded, want error")
+		}
+
+		repoDirFacts := initTestRepo(t)
+		if err := os.MkdirAll(filepath.Join(repoDirFacts, ".ace", "facts.md"), 0o755); err != nil {
+			t.Fatalf("mkdir .ace/facts.md dir: %v", err)
+		}
+		if _, err := knowledge.ListProjectFacts(repoDirFacts); err == nil {
+			t.Fatal("ListProjectFacts(facts.md is dir) succeeded, want error")
+		}
+		if _, err := knowledge.LoadSessionKnowledge("", "", repoDirFacts); err == nil {
+			t.Fatal("LoadSessionKnowledge(facts.md is dir) succeeded, want error")
+		}
+		if _, err := knowledge.AppendFact(ctx, repoDirFacts, "Blocked by dir facts.md.", opts); err == nil {
+			t.Fatal("AppendFact(facts.md is dir) succeeded, want error")
+		}
+	})
+}
+
+func TestKnowledgeCRUDConcurrentLockSerialization(t *testing.T) {
+	opts := knowledge.LinterOptions{}
+
+	// Base unconditional rule: 1203 tokens (10 lines * 481 bytes = 4810 bytes, well under 60 lines).
+	// Each concurrent write adds 700 tokens (2800 bytes):
+	//   1203 + 700 = 1903 <= MaxAlwaysOnTokens (2400) -> 1 writer MUST succeed.
+	//   1203 + 700 + 700 = 2603 > MaxAlwaysOnTokens (2400) -> all remaining writers MUST fail with ErrKnowledgeBudgetExceeded.
+	baseRule := strings.Repeat(strings.Repeat("x", 480)+"\n", 10)
+	owner700 := strings.Repeat("o", 2800)
+	ruleA700 := strings.Repeat("a", 2800)
+	ruleB700 := strings.Repeat("b", 2800)
+
+	if got := knowledge.EstimateTokens(baseRule); got != 1203 {
+		t.Fatalf("EstimateTokens(baseRule) = %d, want 1203", got)
+	}
+	if got := knowledge.EstimateTokens(owner700); got != 700 {
+		t.Fatalf("EstimateTokens(owner700) = %d, want 700", got)
+	}
+
+	t.Run("concurrent_owner_profile_and_rules_never_exceed_budget", func(t *testing.T) {
+		const rounds = 8
+		for round := range rounds {
+			knowDir := t.TempDir()
+			if err := knowledge.WriteRule(knowDir, "", "base", baseRule, opts); err != nil {
+				t.Fatalf("round %d seed base rule: %v", round, err)
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var okCount atomic.Int32
+			var budgetErrCount atomic.Int32
+			errCh := make(chan error, 3)
+
+			runWriter := func(fn func() error) {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					<-start
+					err := fn()
+					if err == nil {
+						okCount.Add(1)
+						return
+					}
+					if errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+						budgetErrCount.Add(1)
+						return
+					}
+					errCh <- err
+				}()
+			}
+
+			runWriter(func() error {
+				return knowledge.WriteOwnerProfile(knowDir, "", owner700, opts)
+			})
+			runWriter(func() error {
+				return knowledge.WriteRule(knowDir, "", "rule-a", ruleA700, opts)
+			})
+			runWriter(func() error {
+				return knowledge.WriteRule(knowDir, "", "rule-b", ruleB700, opts)
+			})
+
+			close(start)
+			wg.Wait()
+			close(errCh)
+
+			for uerr := range errCh {
+				t.Fatalf("round %d unexpected concurrent write error: %v", round, uerr)
+			}
+			if okCount.Load() != 1 || budgetErrCount.Load() != 2 {
+				t.Fatalf("round %d outcomes: ok=%d budgetErr=%d, want ok=1 budgetErr=2", round, okCount.Load(), budgetErrCount.Load())
+			}
+
+			if _, serr := os.Stat(filepath.Join(knowDir, ".knowledge.lock")); serr != nil {
+				t.Fatalf("round %d expected .knowledge.lock to exist: %v", round, serr)
+			}
+			rep, lerr := knowledge.LintKnowledgeDir(knowDir, opts)
+			if lerr != nil {
+				t.Fatalf("round %d LintKnowledgeDir err: %v", round, lerr)
+			}
+			if len(rep.Errors) != 0 || rep.Err() != nil {
+				t.Fatalf("round %d final knowledgeDir failed lint (exceeded MaxAlwaysOnTokens): %+v", round, rep.Errors)
+			}
+		}
+	})
+
+	t.Run("concurrent_delete_rule_revert_and_write_owner_profile", func(t *testing.T) {
+		// Config fallback heavy.md = 1503 tokens; knowDir base.md = 502 tokens; owner700 = 700 tokens.
+		// Reverting heavy.md alone = 502 + 1503 = 2005 <= 2400.
+		// Writing owner700 alone (while heavy.md overridden by 4 tokens) = 502 + 4 + 700 = 1206 <= 2400.
+		// Both together = 502 + 1503 + 700 = 2705 > 2400 -> strictly one must succeed, the other rejected.
+		cfgHeavy := strings.Repeat(strings.Repeat("c", 600)+"\n", 10)
+		knowBase := strings.Repeat(strings.Repeat("b", 400)+"\n", 5)
+
+		const rounds = 8
+		for round := range rounds {
+			cfgDir := t.TempDir()
+			knowDir := t.TempDir()
+			if err := os.MkdirAll(filepath.Join(cfgDir, "rules"), 0o755); err != nil {
+				t.Fatalf("round %d mkdir cfg rules: %v", round, err)
+			}
+			if err := os.WriteFile(filepath.Join(cfgDir, "rules", "heavy.md"), []byte(cfgHeavy), 0o644); err != nil {
+				t.Fatalf("round %d write cfg heavy.md: %v", round, err)
+			}
+			if err := knowledge.WriteRule(knowDir, cfgDir, "heavy", "Tiny override.\n", opts); err != nil {
+				t.Fatalf("round %d seed heavy override: %v", round, err)
+			}
+			if err := knowledge.WriteRule(knowDir, cfgDir, "base", knowBase, opts); err != nil {
+				t.Fatalf("round %d seed base rule: %v", round, err)
+			}
+
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var okCount atomic.Int32
+			var budgetErrCount atomic.Int32
+			errCh := make(chan error, 2)
+
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				rev, err := knowledge.DeleteRule(knowDir, cfgDir, "heavy", opts)
+				if err == nil {
+					if !rev {
+						errCh <- fmt.Errorf("DeleteRule succeeded with revertedToConfig=false, want true")
+						return
+					}
+					okCount.Add(1)
+					return
+				}
+				if errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+					if rev {
+						errCh <- fmt.Errorf("DeleteRule rejected with revertedToConfig=true, want false")
+						return
+					}
+					budgetErrCount.Add(1)
+					return
+				}
+				errCh <- err
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				err := knowledge.WriteOwnerProfile(knowDir, cfgDir, owner700, opts)
+				if err == nil {
+					okCount.Add(1)
+					return
+				}
+				if errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+					budgetErrCount.Add(1)
+					return
+				}
+				errCh <- err
+			}()
+
+			close(start)
+			wg.Wait()
+			close(errCh)
+
+			for uerr := range errCh {
+				t.Fatalf("round %d unexpected concurrent error: %v", round, uerr)
+			}
+			if okCount.Load() != 1 || budgetErrCount.Load() != 1 {
+				t.Fatalf("round %d outcomes: ok=%d budgetErr=%d, want ok=1 budgetErr=1", round, okCount.Load(), budgetErrCount.Load())
+			}
+
+			inv, ierr := knowledge.ReadKnowledgeInventory(knowDir, cfgDir, "", opts)
+			if ierr != nil {
+				t.Fatalf("round %d ReadKnowledgeInventory err: %v", round, ierr)
+			}
+			if len(inv.Lint.Errors) != 0 {
+				t.Fatalf("round %d inventory lint errors: %+v", round, inv.Lint.Errors)
+			}
+			effectiveTokens := inv.OwnerProfile.EstimatedTokens
+			for _, r := range inv.Rules {
+				if r.Unconditional {
+					effectiveTokens += r.EstimatedTokens
+				}
+			}
+			if effectiveTokens > knowledge.MaxAlwaysOnTokens {
+				t.Fatalf("round %d effective always-on tokens = %d > MaxAlwaysOnTokens (%d)", round, effectiveTokens, knowledge.MaxAlwaysOnTokens)
+			}
+		}
+	})
 }

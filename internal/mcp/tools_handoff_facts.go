@@ -14,6 +14,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/knowledge"
+	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -874,11 +875,11 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_session_projects_set",
-					Description: "Update linked_project_ids (read-only linked projects, works live mid-turn) and/or promote primary_project_id for the current session (or specified session_id).",
+					Description: "Update linked_project_ids (read-only linked projects, works live mid-turn) and/or promote primary_project_id for the caller's current session.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"session_id":         map[string]any{"type": "string", "description": "Target session ID (optional; defaults to current session)."},
+							"session_id":         map[string]any{"type": "string", "description": "Optional; operates only on the caller's current session (must match the current session ID if provided)."},
 							"primary_project_id": map[string]any{"type": []string{"string", "null"}, "description": "Promote a projectless session to this primary project ID."},
 							"linked_project_ids": map[string]any{"type": "array", "items": map[string]any{"type": "string"}, "description": "Replace read-only linked project IDs (pass [] to clear)."},
 						},
@@ -911,14 +912,31 @@ func (s *Server) getWorkspaceAdmin() WorkspaceAdminController {
 	return admin
 }
 
-func isReadOnlySession(state *SessionState) bool {
+func checkWorkspaceAdminMutation(state *SessionState) error {
 	if state == nil {
-		return false
+		return errors.New("workspace admin mutations require an interactive session")
 	}
 	state.mu.Lock()
 	defer state.mu.Unlock()
-	return state.Profile.EditStrategy.Mode == edit.ModeReadOnly ||
-		state.Policy.EditStrategyMode == edit.ModeReadOnly
+	if state.IsFlowWorker {
+		return errors.New("workspace admin mutations are denied for flow worker sessions")
+	}
+	if !state.Interactive {
+		return errors.New("workspace admin mutations require an interactive session")
+	}
+	if state.Profile.EditStrategy.Mode == edit.ModeReadOnly || state.Policy.EditStrategyMode == edit.ModeReadOnly {
+		return policy.ErrReadOnlyMode
+	}
+	if state.Policy.Mode == "ask_plan" {
+		return policy.ErrReadOnlyMode
+	}
+	if state.Policy.ConsecutiveGateFailures >= 3 {
+		return policy.ErrEditHardLocked
+	}
+	if state.Policy.ReplanRequired {
+		return policy.ErrReplanRequired
+	}
+	return nil
 }
 
 func marshalWorkspaceAdminResult(toolName string, res any) (string, bool) {
@@ -949,12 +967,12 @@ func (s *Server) toolSettingsGet(ctx context.Context, _ *SessionState, rawArgs j
 }
 
 func (s *Server) toolSettingsUpdate(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	if err := checkWorkspaceAdminMutation(state); err != nil {
+		return fmt.Sprintf("ace_settings_update: %v", err), true
+	}
 	admin := s.getWorkspaceAdmin()
 	if admin == nil {
 		return "ace_settings_update: workspace admin controller not configured", true
-	}
-	if isReadOnlySession(state) {
-		return "ace_settings_update: refused in read-only mode", true
 	}
 	var req SettingsPatchRequest
 	if err := decodeStrictArgs(rawArgs, &req); err != nil {
@@ -984,12 +1002,12 @@ func (s *Server) toolProjectList(ctx context.Context, _ *SessionState, rawArgs j
 }
 
 func (s *Server) toolProjectUpsert(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	if err := checkWorkspaceAdminMutation(state); err != nil {
+		return fmt.Sprintf("ace_project_upsert: %v", err), true
+	}
 	admin := s.getWorkspaceAdmin()
 	if admin == nil {
 		return "ace_project_upsert: workspace admin controller not configured", true
-	}
-	if isReadOnlySession(state) {
-		return "ace_project_upsert: refused in read-only mode", true
 	}
 	var req ProjectUpsertRequest
 	if err := decodeStrictArgs(rawArgs, &req); err != nil {
@@ -1013,12 +1031,12 @@ func (s *Server) toolProjectUpsert(ctx context.Context, state *SessionState, raw
 }
 
 func (s *Server) toolProjectDelete(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	if err := checkWorkspaceAdminMutation(state); err != nil {
+		return fmt.Sprintf("ace_project_delete: %v", err), true
+	}
 	admin := s.getWorkspaceAdmin()
 	if admin == nil {
 		return "ace_project_delete: workspace admin controller not configured", true
-	}
-	if isReadOnlySession(state) {
-		return "ace_project_delete: refused in read-only mode", true
 	}
 	var args struct {
 		ID string `json:"id"`
@@ -1060,12 +1078,12 @@ func (s *Server) toolProjectConfigGet(ctx context.Context, _ *SessionState, rawA
 }
 
 func (s *Server) toolProjectConfigSet(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	if err := checkWorkspaceAdminMutation(state); err != nil {
+		return fmt.Sprintf("ace_project_config_set: %v", err), true
+	}
 	admin := s.getWorkspaceAdmin()
 	if admin == nil {
 		return "ace_project_config_set: workspace admin controller not configured", true
-	}
-	if isReadOnlySession(state) {
-		return "ace_project_config_set: refused in read-only mode", true
 	}
 	var args struct {
 		ProjectID string       `json:"project_id"`
@@ -1106,18 +1124,16 @@ func (s *Server) toolProjectConfigSet(ctx context.Context, state *SessionState, 
 }
 
 func (s *Server) toolSessionProjectsSet(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	if err := checkWorkspaceAdminMutation(state); err != nil {
+		return fmt.Sprintf("ace_session_projects_set: %v", err), true
+	}
 	admin := s.getWorkspaceAdmin()
 	if admin == nil {
 		return "ace_session_projects_set: workspace admin controller not configured", true
 	}
 	state.mu.Lock()
 	callerSessionID := state.Policy.SessionID
-	editMode := state.Profile.EditStrategy.Mode
-	policyEditMode := state.Policy.EditStrategyMode
 	state.mu.Unlock()
-	if editMode == edit.ModeReadOnly || policyEditMode == edit.ModeReadOnly {
-		return "ace_session_projects_set: refused in read-only mode", true
-	}
 
 	var args struct {
 		SessionID        string       `json:"session_id"`
@@ -1126,6 +1142,9 @@ func (s *Server) toolSessionProjectsSet(ctx context.Context, state *SessionState
 	}
 	if err := decodeStrictArgs(rawArgs, &args); err != nil {
 		return "ace_session_projects_set: " + err.Error(), true
+	}
+	if requestedSessionID := strings.TrimSpace(args.SessionID); requestedSessionID != "" && requestedSessionID != callerSessionID {
+		return "ace_session_projects_set: cannot modify another session's projects", true
 	}
 	if !args.PrimaryProjectID.set && !args.LinkedProjectIDs.set {
 		return "ace_session_projects_set: at least one of primary_project_id or linked_project_ids is required", true
@@ -1156,14 +1175,9 @@ func (s *Server) toolSessionProjectsSet(ctx context.Context, state *SessionState
 		}
 	}
 
-	targetSessionID := strings.TrimSpace(args.SessionID)
-	if targetSessionID == "" {
-		targetSessionID = callerSessionID
-	}
-
 	res, err := admin.SetSessionProjects(ctx, SessionProjectsSetRequest{
 		CallerSessionID:  callerSessionID,
-		TargetSessionID:  targetSessionID,
+		TargetSessionID:  callerSessionID,
 		PrimaryProjectID: primaryPtr,
 		HasPrimary:       args.PrimaryProjectID.set,
 		LinkedProjectIDs: linked,

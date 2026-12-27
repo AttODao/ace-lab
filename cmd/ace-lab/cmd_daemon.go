@@ -211,6 +211,9 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		s, _ := srv.CurrentSettings()
 		return s
 	})
+	flowAgentRunner.SetProfileProvider(srv.EffectiveProfile)
+	flowSelector.SetProfileProvider(srv.EffectiveProfile)
+	daemonReviewer.SetProfileProvider(srv.EffectiveProfile)
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}

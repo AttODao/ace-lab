@@ -2998,35 +2998,39 @@ async function flush(ticks = 12) {
   assert(tlWithFlowChips.includes('class="event-flow-chip is-fail"') && tlWithFlowChips.includes('data-action="open-flow" data-run-id="f-json-3"'), 'JSON flow_progress payload extracts run_id for Canvas button');
   await flush(8);
 
-  // 16. Wave 2b: Ops reversible facts renders global:01MAS... cleanly with GLOBAL badge (never global:0) & 7-day undo window copy.
+  // 16. Wave 2b / 3c: Knowledge facts sub-tab renders global:01MAS... cleanly with Global badge (never global:0) & 7-day undo window copy.
+  AceLab.state.view = 'knowledge';
+  AceLab.state.knowledgeSubtab = 'facts';
+  AceLab.state.knowledgeData = null;
   AceLab.state.opsData = {
     incidents: [],
     reversible_facts: [],
     knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
     engine_inspector: { engines: {}, profiles: {}, audits: {}, routing: { roles: {} } }
   };
-  AceLab.renderOpsView();
-  const opsEmptyHTML = getEl('ops-host').innerHTML;
-  assert(opsEmptyHTML.includes('7-day undo window') && !opsEmptyHTML.includes('7-day git revert window'), 'Ops empty facts state uses 7-day undo window copy');
+  AceLab.renderKnowledgeView();
+  const knowledgeEmptyHTML = getEl('knowledge-host').innerHTML;
+  assert(knowledgeEmptyHTML.includes('7-day undo window') && !knowledgeEmptyHTML.includes('7-day git revert window'), 'Knowledge empty facts state uses 7-day undo window copy');
 
   AceLab.state.opsData.reversible_facts = [
     { project_id: 'global', sha: 'global:01MAS8QGX7DF1F5J9Z8J5E9M12', subject: 'Shared workspace rule', timestamp: 1700000000 },
     { project_id: '', sha: 'global:01MBS8QGX7DF1F5J9Z8J5E9M99', subject: 'Empty project global rule', timestamp: 1700000001 },
     { project_id: 'proj-a', sha: 'abcdef1234567890', subject: 'Project fact commit', timestamp: 1700000002 }
   ];
-  AceLab.renderOpsView();
-  const opsFactsHTML = getEl('ops-host').innerHTML;
-  assert(opsFactsHTML.includes('global:01MAS8QG'), 'global fact displays global: + first 8 chars of ULID');
-  assert(opsFactsHTML.includes('global:01MBS8QG'), 'empty project_id global fact displays global: + first 8 chars of ULID');
-  assert(!opsFactsHTML.includes('global:0 '), 'global fact NEVER truncates to global:0');
-  assert(!opsFactsHTML.includes('global:0·'), 'global fact NEVER truncates to global:0·');
-  assert.strictEqual((opsFactsHTML.match(/>GLOBAL</g) || []).length, 2, 'GLOBAL badge rendered for both project_id=global and empty project_id');
-  assert(opsFactsHTML.includes('proj-a') && opsFactsHTML.includes('abcdef12'), 'project fact displays project_id and 8-char SHA');
+  AceLab.renderKnowledgeView();
+  const knowledgeFactsHTML = getEl('knowledge-host').innerHTML;
+  assert(knowledgeFactsHTML.includes('global:01MAS8QG'), 'global fact displays global: + first 8 chars of ULID');
+  assert(knowledgeFactsHTML.includes('global:01MBS8QG'), 'empty project_id global fact displays global: + first 8 chars of ULID');
+  assert(!knowledgeFactsHTML.includes('global:0 '), 'global fact NEVER truncates to global:0');
+  assert(!knowledgeFactsHTML.includes('global:0·'), 'global fact NEVER truncates to global:0·');
+  assert(!knowledgeFactsHTML.includes('global:0<'), 'global fact NEVER truncates to global:0<');
+  assert.strictEqual((knowledgeFactsHTML.match(/class="status-pill aqua">Global<\/span>/g) || []).length, 2, 'Global badge rendered for both project_id=global and empty project_id');
+  assert(knowledgeFactsHTML.includes('proj-a') && knowledgeFactsHTML.includes('abcdef12'), 'project fact displays project_id and 8-char SHA');
 
   clickAction({ action: 'undo-fact', sha: 'global:01MAS8QGX7DF1F5J9Z8J5E9M12', projectId: 'global' });
   await flush(8);
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/facts/global%3A01MAS8QGX7DF1F5J9Z8J5E9M12/undo'), 'undo-fact posts to encoded global fact ref');
-  assert(getEl('toast').innerHTML.includes('Reverted global fact'), 'undo-fact shows global fact toast');
+  assert(getEl('toast').innerHTML.includes('Fact reverted'), 'undo-fact shows fact reverted toast');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
@@ -4016,6 +4020,19 @@ const ctx = {
         active_flows: [], events_delta: [], latest_seq: 1
       });
     }
+    if (url === '/api/v1/knowledge' && method === 'GET') {
+      return makeResp(200, {
+        proposals: currentProposals.map((p) => Object.assign({}, p)),
+        global_facts: [],
+        project_facts: [],
+        reversible_facts: [],
+        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, source: '', editable: true },
+        rules: [],
+        skills: [],
+        lint: { errors: [], warnings: [] },
+        flags: { stale_terms: [], grandfathered_skills: [] }
+      });
+    }
     if (url === '/api/v1/ops' && method === 'GET') {
       return makeResp(200, {
         incidents: [], reversible_facts: [], scheduled_jobs: [],
@@ -4079,23 +4096,25 @@ async function flush(ticks = 14) {
     target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
   }));
 
-  // 1. Empty state in [Ops] view renders Knowledge Proposals header, Reflect button, and exact 1-line empty hint.
-  clickView('ops');
+  // 1. Empty state in [Knowledge] view renders Knowledge header, Proposals subtab, Reflect button, and exact empty hint.
+  clickView('knowledge');
   await flush(12);
-  const emptyOpsHTML = getEl('ops-host').innerHTML;
-  assert(emptyOpsHTML.includes('Knowledge Proposals'), 'Ops view renders Knowledge Proposals section header');
-  assert(emptyOpsHTML.includes('data-action="ops-reflect"'), 'Ops view renders Reflect button');
-  assert(emptyOpsHTML.includes('No pending proposals. Click Reflect to analyze recent review findings and gate recoveries.'), 'Ops view renders exact empty hint');
+  const emptyKnowledgeHTML = getEl('knowledge-host').innerHTML;
+  assert(emptyKnowledgeHTML.includes('Knowledge') && emptyKnowledgeHTML.includes('Proposals'), 'Knowledge view renders Knowledge header and Proposals tab');
+  assert(emptyKnowledgeHTML.includes('data-action="ops-reflect"'), 'Knowledge view renders Reflect button');
+  assert(emptyKnowledgeHTML.includes('No proposals in this view. Run Reflect to extract lessons from recent reviews and gate recoveries.'), 'Knowledge view renders exact empty hint');
 
-  // 2. Clicking [↻ Reflect] calls POST /api/v1/ops/reflect, shows KEEP_BASE toast, and re-fetches GET /api/v1/ops.
+  // 2. Clicking [↻ Reflect] calls POST /api/v1/ops/reflect, shows KEEP_BASE toast, and re-fetches GET /api/v1/knowledge and GET /api/v1/ops.
+  const knowledgeGetsBeforeKeep = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
   const opsGetsBeforeKeep = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
   clickAction({ action: 'ops-reflect' });
   await flush(14);
   assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/reflect').length, 1, 'Reflect button calls POST /api/v1/ops/reflect');
   assert(getEl('toast').innerHTML.includes('KEEP_BASE'), 'Reflect KEEP_BASE toast displayed');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeGetsBeforeKeep + 1, 'Reflect re-fetches GET /api/v1/knowledge');
   assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBeforeKeep + 1, 'Reflect re-fetches GET /api/v1/ops');
 
-  // 3. Reflect returning new proposals populates [Ops] with review_finding (lint passed), gate_recovery (lint failed), and already-approved items.
+  // 3. Reflect returning new proposals populates [Knowledge] with review_finding (lint passed), gate_recovery (lint failed), and already-approved items.
   currentProposals = [
     {
       id: 'prop-review-1',
@@ -4141,32 +4160,37 @@ async function flush(ticks = 14) {
   assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/reflect').length, 2, 'second Reflect click calls POST /api/v1/ops/reflect');
   assert(getEl('toast').innerHTML.includes('2 proposals created'), 'Reflect toast reports created proposals count');
 
-  const opsHTML = getEl('ops-host').innerHTML;
-  assert(opsHTML.includes('ops-proposal-item') && opsHTML.includes('ops-proposal-head') && opsHTML.includes('ops-proposal-badges') && opsHTML.includes('ops-proposal-actions'), 'proposal cards use required CSS classes');
-  assert(opsHTML.includes('review_finding') && opsHTML.includes('gate_recovery'), 'source_kind badges rendered');
-  assert(opsHTML.includes('>INV<') && opsHTML.includes('>DOM<'), 'dimension badges rendered');
-  assert(opsHTML.includes('lint: passed') && opsHTML.includes('lint: failed'), 'lint_status badges rendered');
-  assert(opsHTML.includes('critic: approved') && opsHTML.includes('critic: pending'), 'critic_verdict badges rendered');
-  assert(!opsHTML.includes('<script>alert(1)</script>') && opsHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'proposal title XSS escaped');
-  assert(!opsHTML.includes('<img onerror=alert(1)>') && opsHTML.includes('&lt;img onerror=alert(1)&gt;'), 'proposal cue XSS escaped');
-  assert(!opsHTML.includes('<b>strictly</b>') && opsHTML.includes('&lt;b&gt;strictly&lt;/b&gt;'), 'proposal lesson XSS escaped');
-  assert(!opsHTML.includes('<script>x</script>') && opsHTML.includes('&lt;script&gt;x&lt;/script&gt;'), 'proposal lint_report XSS escaped');
+  const knowledgeHTML = getEl('knowledge-host').innerHTML;
+  assert(knowledgeHTML.includes('ops-proposal-item') && knowledgeHTML.includes('ops-proposal-title') && knowledgeHTML.includes('ops-proposal-cue') && knowledgeHTML.includes('ops-proposal-lesson') && knowledgeHTML.includes('ops-proposal-lint-err') && knowledgeHTML.includes('ops-proposal-actions'), 'proposal cards use required CSS classes');
+  assert(knowledgeHTML.includes('Code review') && knowledgeHTML.includes('Gate recovery'), 'source_kind labels rendered');
+  assert(knowledgeHTML.includes('>INV<') && knowledgeHTML.includes('>DOM<'), 'dimension badges rendered');
+  assert(knowledgeHTML.includes('Lint passed') && knowledgeHTML.includes('Lint failed'), 'lint_status labels rendered');
+  assert(knowledgeHTML.includes('Critic: Approved') && knowledgeHTML.includes('Critic: Pending') && !knowledgeHTML.includes('Critic: approved') && !knowledgeHTML.includes('Critic: pending'), 'critic_verdict labels rendered');
+  assert(!knowledgeHTML.includes('<script>alert(1)</script>') && knowledgeHTML.includes('&lt;script&gt;alert(1)&lt;/script&gt;'), 'proposal title XSS escaped');
+  assert(!knowledgeHTML.includes('<img onerror=alert(1)>') && knowledgeHTML.includes('&lt;img onerror=alert(1)&gt;'), 'proposal cue XSS escaped');
+  assert(!knowledgeHTML.includes('<b>strictly</b>') && knowledgeHTML.includes('&lt;b&gt;strictly&lt;/b&gt;'), 'proposal lesson XSS escaped');
+  assert(!knowledgeHTML.includes('<script>x</script>') && knowledgeHTML.includes('&lt;script&gt;x&lt;/script&gt;'), 'proposal lint_report XSS escaped');
 
   // Verify Approve button is enabled on lint_status: "passed" and disabled on lint_status: "failed".
-  const approvePassedMatch = opsHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-review-1"[^>]*>/);
+  const approvePassedMatch = knowledgeHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-review-1"[^>]*>/);
   assert(approvePassedMatch, 'Approve button rendered for pending lint-passed proposal');
   assert(!/\bdisabled\b/.test(approvePassedMatch[0]), 'Approve button must be enabled when lint_status is passed');
 
-  const approveFailedMatch = opsHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
+  const approveFailedMatch = knowledgeHTML.match(/<button[^>]*data-action="approve-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
   assert(approveFailedMatch, 'Approve button rendered for pending lint-failed proposal');
   assert(/\bdisabled\b/.test(approveFailedMatch[0]), 'Approve button must be disabled when lint_status is failed');
 
-  const rejectFailedMatch = opsHTML.match(/<button[^>]*data-action="reject-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
+  const rejectFailedMatch = knowledgeHTML.match(/<button[^>]*data-action="reject-proposal"[^>]*data-id="prop-lint-fail"[^>]*>/);
   assert(rejectFailedMatch, 'Reject button rendered for pending lint-failed proposal');
   assert(!/\bdisabled\b/.test(rejectFailedMatch[0]), 'Reject button remains enabled when lint_status is failed');
 
-  assert(!opsHTML.includes('data-action="approve-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Approve button');
-  assert(!opsHTML.includes('data-action="reject-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Reject button');
+  // Verify non-pending proposal renders no Approve/Reject buttons even when viewing All status filter.
+  clickAction({ action: 'filter-proposal-status', status: 'all' });
+  const allStatusHTML = getEl('knowledge-host').innerHTML;
+  assert(allStatusHTML.includes('Previously approved proposal'), 'approved proposal visible under All status filter');
+  assert(!allStatusHTML.includes('data-action="approve-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Approve button');
+  assert(!allStatusHTML.includes('data-action="reject-proposal" data-id="prop-done-1"'), 'non-pending proposal must not render Reject button');
+  clickAction({ action: 'filter-proposal-status', status: 'pending' });
 
   // Clicking a disabled Approve button must perform 0 POSTs.
   const approvePostsBeforeDisabled = calls.filter(c => c.method === 'POST' && c.url.includes('/approve')).length;
@@ -4179,28 +4203,32 @@ async function flush(ticks = 14) {
   await flush(14);
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/proposals/prop-review-1/approve'), 'Approve calls POST /api/v1/proposals/prop-review-1/approve');
   assert(!getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Proposal approved'), 'Approve shows success toast');
-  assert(!getEl('ops-host').innerHTML.includes('data-action="approve-proposal" data-id="prop-review-1"'), 'Approved proposal no longer shows Approve button after reload');
+  assert(!getEl('knowledge-host').innerHTML.includes('data-action="approve-proposal" data-id="prop-review-1"'), 'Approved proposal no longer shows Approve button after reload');
 
   // 5. Clicking [✕ Reject] calls POST /api/v1/proposals/prop-lint-fail/reject and updates UI.
   clickAction({ action: 'reject-proposal', id: 'prop-lint-fail' });
   await flush(14);
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/proposals/prop-lint-fail/reject'), 'Reject calls POST /api/v1/proposals/prop-lint-fail/reject');
   assert(!getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Proposal rejected'), 'Reject shows success toast');
-  assert(!getEl('ops-host').innerHTML.includes('data-action="reject-proposal" data-id="prop-lint-fail"'), 'Rejected proposal no longer shows Reject button after reload');
+  assert(!getEl('knowledge-host').innerHTML.includes('data-action="reject-proposal" data-id="prop-lint-fail"'), 'Rejected proposal no longer shows Reject button after reload');
 
-  // 6. Clean 409 / 422 error handling with error toast + Ops resync.
+  // 6. Clean 409 / 422 error handling with error toast + Knowledge & Ops resync.
+  const knowledgeGetsBefore409 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
   const opsGetsBefore409 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
   approveOverride = { status: 409, body: { error: { code: 'conflict', message: 'already resolved' } } };
   clickAction({ action: 'approve-proposal', id: 'prop-conflict' });
   await flush(14);
   assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('409') && getEl('toast').innerHTML.includes('already resolved'), '409 conflict displays error toast');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeGetsBefore409 + 1, '409 conflict triggers GET /api/v1/knowledge resync');
   assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBefore409 + 1, '409 conflict triggers GET /api/v1/ops resync');
 
+  const knowledgeGetsBefore422 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
   const opsGetsBefore422 = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
   approveOverride = { status: 422, body: { error: { code: 'lint_failed', message: 'proposal failed linter' } } };
   clickAction({ action: 'approve-proposal', id: 'prop-unprocessable' });
   await flush(14);
   assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('422') && getEl('toast').innerHTML.includes('proposal failed linter'), '422 lint error displays error toast');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeGetsBefore422 + 1, '422 error triggers GET /api/v1/knowledge resync');
   assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsGetsBefore422 + 1, '422 error triggers GET /api/v1/ops resync');
   approveOverride = null;
   process.exit(0);
@@ -4305,6 +4333,19 @@ const ctx = {
         active_flows: [], events_delta: [], latest_seq: 1
       });
     }
+    if (url === '/api/v1/knowledge' && method === 'GET') {
+      return makeResp(200, {
+        proposals: currentProposals.map((p) => Object.assign({}, p)),
+        global_facts: [],
+        project_facts: [],
+        reversible_facts: [],
+        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, source: '', editable: true },
+        rules: [],
+        skills: [],
+        lint: { errors: [], warnings: [] },
+        flags: { stale_terms: [], grandfathered_skills: [] }
+      });
+    }
     if (url === '/api/v1/ops' && method === 'GET') {
       return makeResp(200, {
         incidents: [], reversible_facts: [], scheduled_jobs: [],
@@ -4345,10 +4386,12 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
     target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
   }));
 
+  const countProposalItems = (html) => (html.match(/class="[^"]*\bops-proposal-item\b[^"]*"/g) || []).length;
+
   // 1. Empty proposals list renders zero filter-proposals chrome.
-  clickView('ops');
+  clickView('knowledge');
   await flush(12);
-  const emptyHTML = getEl('ops-host').innerHTML;
+  const emptyHTML = getEl('knowledge-host').innerHTML;
   assert(!emptyHTML.includes('data-action="filter-proposals"'), 'empty proposals must not render filter pills chrome');
 
   // 2. Populated proposals with all 6 new source_kinds + review_finding (8 total, 2x tool_failure).
@@ -4361,6 +4404,15 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
     post_apply_rollback: 'red',
     flow_repair: 'aqua'
   };
+  const expectedLabels = {
+    review_finding: 'Code review',
+    tool_failure: 'Tool failure',
+    human_unlock: 'Unlock guidance',
+    visual_failure: 'Visual check',
+    handoff_error: 'Handoff error',
+    post_apply_rollback: 'Rollback',
+    flow_repair: 'Flow repair'
+  };
   currentProposals = [
     { id: 'prop-rf-1', dimension: 'INV', source_kind: 'review_finding', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'approved', status: 'pending', title: 'Review finding item', lesson: 'Check rows.Err.' },
     { id: 'prop-tf-1', dimension: 'INV', source_kind: 'tool_failure', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Tool failure item 1', lesson: 'Avoid nonzero exit.' },
@@ -4372,64 +4424,67 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
     { id: 'prop-fr-1', dimension: 'INV', source_kind: 'flow_repair', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Flow repair item', lesson: 'Check missing import before gate.' }
   ];
 
+  await AceLab.loadKnowledge();
   await AceLab.loadOps();
   await flush(10);
-  const allHTML = getEl('ops-host').innerHTML;
+  const allHTML = getEl('knowledge-host').innerHTML;
 
-  // Verify every source_kind badge renders exact tone class, non-empty tooltip title, and exact badge text.
+  // Verify every source_kind tone, tooltip title, and rendered source span with matching tooltip.
   for (const [kind, tone] of Object.entries(expectedTones)) {
     assert.strictEqual(AceLab.proposalSourceTone(kind), tone, 'proposalSourceTone(' + kind + ') must be ' + tone);
     const tip = AceLab.proposalSourceTitle(kind);
     assert(typeof tip === 'string' && tip.length >= 10, 'proposalSourceTitle(' + kind + ') must be descriptive');
-    const badgeRe = new RegExp('<span class="ops-badge ops-badge-' + tone + '" title="([^"]+)">' + kind + '</span>');
-    const m = allHTML.match(badgeRe);
-    assert(m, 'Ops view missing source_kind badge for ' + kind + ' with tone ' + tone + ' and tooltip');
-    assert.strictEqual(m[1], tip, 'tooltip for ' + kind + ' must match proposalSourceTitle');
+    const label = expectedLabels[kind];
+    const spanSnippet = '<span title="' + tip + '">' + label + '</span>';
+    assert(allHTML.includes(spanSnippet), 'Knowledge view missing source_kind label & tooltip for ' + kind + ': ' + spanSnippet);
   }
 
   // Verify filter pills with counts rendered above proposals list.
-  assert(allHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (8)</button>'), 'All (8) filter pill active by default');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && allHTML.includes('>tool_failure (2)</button>'), 'tool_failure (2) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="human_unlock"') && allHTML.includes('>human_unlock (1)</button>'), 'human_unlock (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="visual_failure"') && allHTML.includes('>visual_failure (1)</button>'), 'visual_failure (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="handoff_error"') && allHTML.includes('>handoff_error (1)</button>'), 'handoff_error (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="post_apply_rollback"') && allHTML.includes('>post_apply_rollback (1)</button>'), 'post_apply_rollback (1) filter pill rendered');
-  assert(allHTML.includes('data-action="filter-proposals" data-source="flow_repair"') && allHTML.includes('>flow_repair (1)</button>'), 'flow_repair (1) filter pill rendered');
-  assert.strictEqual((allHTML.match(/class="ops-proposal-item"/g) || []).length, 8, 'all 8 proposal items rendered initially');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (8)</button>'), 'All sources (8) filter pill active by default');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="review_finding"') && allHTML.includes('>Code review (1)</button>'), 'review_finding (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && allHTML.includes('>Tool failure (2)</button>'), 'tool_failure (2) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="human_unlock"') && allHTML.includes('>Unlock guidance (1)</button>'), 'human_unlock (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="visual_failure"') && allHTML.includes('>Visual check (1)</button>'), 'visual_failure (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="handoff_error"') && allHTML.includes('>Handoff error (1)</button>'), 'handoff_error (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="post_apply_rollback"') && allHTML.includes('>Rollback (1)</button>'), 'post_apply_rollback (1) filter pill rendered');
+  assert(allHTML.includes('data-action="filter-proposals" data-source="flow_repair"') && allHTML.includes('>Flow repair (1)</button>'), 'flow_repair (1) filter pill rendered');
+  assert.strictEqual(countProposalItems(allHTML), 8, 'all 8 proposal items rendered initially');
 
   // 3. Clicking a source_kind filter pill filters items purely client-side (0 fetches).
   const fetchCountBeforeFilter = calls.length;
   clickAction({ action: 'filter-proposals', source: 'tool_failure' });
-  const tfHTML = getEl('ops-host').innerHTML;
+  const tfHTML = getEl('knowledge-host').innerHTML;
   assert.strictEqual(calls.length, fetchCountBeforeFilter, 'client-side filter must fire 0 network requests');
-  assert.strictEqual((tfHTML.match(/class="ops-proposal-item"/g) || []).length, 2, 'tool_failure filter renders only 2 items');
+  assert.strictEqual(countProposalItems(tfHTML), 2, 'tool_failure filter renders only 2 items');
   assert(tfHTML.includes('data-proposal-id="prop-tf-1"') && tfHTML.includes('data-proposal-id="prop-tf-2"'), 'both tool_failure items displayed');
   assert(!tfHTML.includes('data-proposal-id="prop-hu-1"') && !tfHTML.includes('data-proposal-id="prop-vf-1"') && !tfHTML.includes('data-proposal-id="prop-fr-1"'), 'non-matching source_kind items hidden');
-  assert(tfHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="false"'), 'All pill marked inactive when filtered');
-  assert(tfHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && tfHTML.includes('aria-pressed="true">tool_failure (2)</button>'), 'tool_failure pill marked active');
+  assert(tfHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="false"'), 'All sources pill marked inactive when filtered');
+  assert(tfHTML.includes('data-action="filter-proposals" data-source="tool_failure"') && tfHTML.includes('aria-pressed="true">Tool failure (2)</button>'), 'tool_failure pill marked active');
 
   clickAction({ action: 'filter-proposals', source: 'human_unlock' });
-  const huHTML = getEl('ops-host').innerHTML;
-  assert.strictEqual((huHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'human_unlock filter renders only 1 item');
+  const huHTML = getEl('knowledge-host').innerHTML;
+  assert.strictEqual(calls.length, fetchCountBeforeFilter, 'human_unlock filter fires 0 network requests');
+  assert.strictEqual(countProposalItems(huHTML), 1, 'human_unlock filter renders only 1 item');
   assert(huHTML.includes('data-proposal-id="prop-hu-1"') && !huHTML.includes('data-proposal-id="prop-tf-1"'), 'only human_unlock item displayed');
 
   // 4. Clicking All restores all 8 proposal items.
   clickAction({ action: 'filter-proposals', source: 'all' });
-  const restoredHTML = getEl('ops-host').innerHTML;
-  assert.strictEqual((restoredHTML.match(/class="ops-proposal-item"/g) || []).length, 8, 'clicking All restores all 8 proposal items');
-  assert(restoredHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (8)</button>'), 'All pill active again');
+  const restoredHTML = getEl('knowledge-host').innerHTML;
+  assert.strictEqual(calls.length, fetchCountBeforeFilter, 'All filter fires 0 network requests');
+  assert.strictEqual(countProposalItems(restoredHTML), 8, 'clicking All restores all 8 proposal items');
+  assert(restoredHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (8)</button>'), 'All sources pill active again');
 
   // 5. Stale active filter auto-resets to All on reload, and custom source_kind values are XSS-escaped.
   clickAction({ action: 'filter-proposals', source: 'flow_repair' });
-  assert.strictEqual((getEl('ops-host').innerHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'flow_repair filter active');
+  assert.strictEqual(countProposalItems(getEl('knowledge-host').innerHTML), 1, 'flow_repair filter active');
   currentProposals = [
     { id: 'prop-xss-1', dimension: 'DOM', source_kind: '<img src=x onerror=alert(1)>', target_kind: 'fact', lint_status: 'passed', critic_verdict: 'pending', status: 'pending', title: 'Unknown source', lesson: 'Escaped source.' }
   ];
-  await AceLab.loadOps();
+  await AceLab.loadKnowledge();
   await flush(10);
-  const resetHTML = getEl('ops-host').innerHTML;
-  assert.strictEqual((resetHTML.match(/class="ops-proposal-item"/g) || []).length, 1, 'stale filter auto-resets to All so remaining proposal is visible');
-  assert(resetHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All (1)</button>'), 'All (1) active after stale filter reset');
+  const resetHTML = getEl('knowledge-host').innerHTML;
+  assert.strictEqual(countProposalItems(resetHTML), 1, 'stale filter auto-resets to All so remaining proposal is visible');
+  assert(resetHTML.includes('data-action="filter-proposals" data-source="all" aria-pressed="true">All sources (1)</button>'), 'All sources (1) active after stale filter reset');
   assert(!resetHTML.includes('<img src=x onerror=alert(1)>') && resetHTML.includes('&lt;img src=x onerror=alert(1)&gt;'), 'custom source_kind XSS escaped across badge, tooltip, and pill');
 
   process.exit(0);
@@ -7353,6 +7408,7 @@ let settingsContentNode = null;
 let paneScrollTopValue = 0;
 let trackPaneZeroResets = false;
 let paneScrollTopZeroResets = 0;
+let deferSmoothScrollTo = false;
 const paneScrollToCalls = [];
 const restoreFocusOpts = [];
 
@@ -7437,7 +7493,9 @@ Object.defineProperty(settingsHost, 'innerHTML', {
       pane.scrollTo = (opts) => {
         paneScrollToCalls.push(opts);
         if (opts && typeof opts === 'object' && typeof opts.top === 'number') {
-          pane.scrollTop = opts.top;
+          if (!(deferSmoothScrollTo && opts.behavior === 'smooth')) {
+            pane.scrollTop = opts.top;
+          }
         }
       };
       pane.querySelector = (sel) => {
@@ -7483,11 +7541,51 @@ settingsHost.contains = (node) => (
   node === codeWrapToggleStub
 );
 
+let modalBoxRawHTML = '';
 let checkedDefaultLinkValues = [];
+let projAddDefaultLinkNodes = [];
+let checkedEditLinkValues = [];
+const modalFormInputIds = [
+  'proj-add-name', 'proj-add-path', 'proj-add-id', 'proj-add-mono',
+  'proj-add-accent', 'proj-add-category', 'proj-add-error'
+];
 const modalBox = getEl('modal-box');
+Object.defineProperty(modalBox, 'innerHTML', {
+  configurable: true,
+  enumerable: true,
+  get() { return modalBoxRawHTML; },
+  set(val) {
+    modalBoxRawHTML = String(val || '');
+    for (const mid of modalFormInputIds) {
+      if (modalBoxRawHTML.includes('id="' + mid + '"')) {
+        const tag = (mid === 'proj-add-accent' || mid === 'proj-add-category')
+          ? 'select'
+          : (mid === 'proj-add-error' ? 'div' : 'input');
+        const fresh = makeEl(mid, tag);
+        if (mid === 'proj-add-accent') fresh.value = 'aqua';
+        if (mid === 'proj-add-category') fresh.value = 'app';
+        elements.set(mid, fresh);
+      }
+    }
+    projAddDefaultLinkNodes = [];
+    const addCbRe = /<input[^>]*name="proj-add-default-link"[^>]*value="([^"]*)"([^>]*)>/g;
+    let m;
+    while ((m = addCbRe.exec(modalBoxRawHTML)) !== null) {
+      projAddDefaultLinkNodes.push({ value: m[1], checked: /\bchecked\b/.test(m[2]) });
+    }
+  }
+});
 modalBox.querySelectorAll = (sel) => {
+  if (sel === 'input[name="proj-add-default-link"]') {
+    return projAddDefaultLinkNodes;
+  }
   if (sel === 'input[name="proj-add-default-link"]:checked') {
-    return checkedDefaultLinkValues.map((v) => ({ value: v }));
+    const fromNodes = projAddDefaultLinkNodes.filter((n) => n.checked);
+    if (fromNodes.length > 0) return fromNodes;
+    return checkedDefaultLinkValues.map((v) => ({ value: v, checked: true }));
+  }
+  if (sel === 'input[name="proj-edit-link"]:checked') {
+    return checkedEditLinkValues.map((v) => ({ value: v, checked: true }));
   }
   return [];
 };
@@ -7542,6 +7640,7 @@ let fixtureSettings = {
   feature_models: {}
 };
 let settingsRevision = 3;
+let staleSettingsRespOverride = null;
 
 const defaultWarmWorkers = 3;
 const defaultLightConc = 4;
@@ -7669,6 +7768,11 @@ const ctx = {
       });
     }
     if (url === '/api/v1/settings' && method === 'GET') {
+      if (staleSettingsRespOverride) {
+        const resp = cloneObj(staleSettingsRespOverride);
+        staleSettingsRespOverride = null;
+        return makeResp(200, resp);
+      }
       return makeResp(200, buildSettingsResp());
     }
     if (url === '/api/v1/settings' && method === 'PATCH') {
@@ -7696,10 +7800,31 @@ const ctx = {
       fixtureProjects = fixtureProjects.filter((p) => p.id !== created.id).concat([created]);
       return makeResp(201, { project: cloneObj(created), projects: cloneObj(fixtureProjects) });
     }
+    if (url.startsWith('/api/v1/projects/') && method === 'PATCH') {
+      const targetID = decodeURIComponent(url.slice('/api/v1/projects/'.length));
+      const req = JSON.parse(body || '{}');
+      let updated = null;
+      fixtureProjects = fixtureProjects.map((p) => {
+        if (p.id !== targetID) return p;
+        updated = Object.assign({}, p, {
+          default_linked_project_ids: Array.isArray(req.default_linked_project_ids)
+            ? req.default_linked_project_ids
+            : p.default_linked_project_ids
+        });
+        return updated;
+      });
+      if (!updated) {
+        return makeResp(404, { error: { code: 'not_found', message: 'project not found' } });
+      }
+      return makeResp(200, { project: cloneObj(updated), projects: cloneObj(fixtureProjects) });
+    }
     if (url.startsWith('/api/v1/projects/') && method === 'DELETE') {
       const targetID = decodeURIComponent(url.slice('/api/v1/projects/'.length));
       fixtureProjects = fixtureProjects.filter((p) => p.id !== targetID);
       return makeResp(200, { deleted: true, id: targetID, projects: cloneObj(fixtureProjects) });
+    }
+    if (url.startsWith('/api/v1/sessions?') && method === 'GET') {
+      return makeResp(200, { sessions: [cloneObj(sessionIdle)] });
     }
     if (url.startsWith('/api/v1/sessions/s-1?')) {
       return makeResp(200, { session: cloneObj(sessionIdle), events: [], checkpoints: [], prompt_queue: [], handoff_card: null });
@@ -7855,6 +7980,25 @@ async function flush(ticks = 16) {
   assert.strictEqual(paneScrollToCalls.length, 2, 'settings-nav click triggers direct .settings-pane.scrollTo');
   assert.strictEqual(initialPane.scrollTop, 852, '.settings-pane.scrollTop remains at system section offset');
 
+  // P3 #10 regression: smooth scroll interrupted mid-animation by renderSettingsView() resumes scrolling,
+  // while an explicit user wheel event cancels pending smooth scroll and preserves manual scrollTop.
+  deferSmoothScrollTo = true;
+  initialPane.scrollTop = 300;
+  paneScrollToCalls.length = 0;
+  AceLab.scrollToSettingsSection('system');
+  assert.strictEqual(paneScrollToCalls.length, 1, 'smooth scrollToSettingsSection(system) issues initial scrollTo');
+  assert.strictEqual(paneScrollToCalls[0].top, 852, 'smooth scroll target offset is 852');
+  assert.strictEqual(initialPane.scrollTop, 300, 'scrollTop still mid-animation at 300 before re-render');
+  AceLab.renderSettingsView();
+  assert.strictEqual(paneScrollToCalls.length, 2, 'mid-animation renderSettingsView() resumes pending smooth scroll');
+  assert.strictEqual(paneScrollToCalls[1].top, 852, 'resumed smooth scroll targets 852');
+  initialPane.dispatch('wheel', {});
+  initialPane.scrollTop = 260;
+  AceLab.renderSettingsView();
+  assert.strictEqual(paneScrollToCalls.length, 2, 'user wheel cancels pending smooth scroll (0 extra scrollTo calls)');
+  assert.strictEqual(initialPane.scrollTop, 260, 'manual scrollTop preserved after user wheel');
+  deferSmoothScrollTo = false;
+
   // 4. Concurrency UI & WS sync:
   //    - Verify steppers render with defaults (max_warm_workers=3, light_concurrency=4, heavy_concurrency=1).
   //    - Verify boundary clamp at min fires 0 PATCHes.
@@ -7980,6 +8124,31 @@ async function flush(ticks = 16) {
   assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'stale WS settings_updated must not overwrite state.workersSummary.max_warm');
   assert.strictEqual(getEl('top-workers-label').textContent, '1/6', 'stale WS settings_updated must not overwrite #top-workers-label');
 
+  // P2 #8 regression: loadSettings() returning a stale revision (revision < state.settingsRevision)
+  // must NOT clobber state.settingsPayload, state.settings, or state.workersSummary.max_warm.
+  await AceLab.loadSettings();
+  await flush(8);
+  const freshSettingsPayload = AceLab.state.settingsPayload;
+  const freshSettingsRev = AceLab.state.settingsRevision;
+  assert(freshSettingsPayload && freshSettingsPayload.revision === nextSettingsRev, 'fresh loadSettings() populates state.settingsPayload at latest revision');
+  assert.strictEqual(freshSettingsRev, nextSettingsRev, 'state.settingsRevision equals latest revision');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'workersSummary.max_warm is 6 before stale loadSettings()');
+  const staleResp = buildSettingsResp();
+  staleResp.revision = freshSettingsRev - 2;
+  staleResp.settings.max_warm_workers = 2;
+  staleResp.settings.code_wrap = false;
+  staleResp.system_info.effective_max_warm_workers = 2;
+  staleSettingsRespOverride = staleResp;
+  await AceLab.loadSettings();
+  await flush(8);
+  assert.strictEqual(AceLab.state.settingsRevision, freshSettingsRev, 'stale loadSettings() must not downgrade state.settingsRevision');
+  assert.strictEqual(AceLab.state.settingsPayload, freshSettingsPayload, 'stale loadSettings() must not clobber state.settingsPayload');
+  assert.strictEqual(AceLab.state.settingsPayload.revision, freshSettingsRev, 'state.settingsPayload.revision remains latest');
+  assert.strictEqual(AceLab.state.settings.max_warm_workers, 6, 'stale loadSettings() must not clobber state.settings.max_warm_workers');
+  assert.strictEqual(AceLab.state.settings.code_wrap, true, 'stale loadSettings() must not clobber state.settings.code_wrap');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'stale loadSettings() must not clobber state.workersSummary.max_warm');
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/6', 'stale loadSettings() must not clobber #top-workers-label');
+
   // 5. Sessions screen Manage Projects UI:
   //    - Phone sidebar renders .proj-mgr-btn with data-action="open-projects-modal".
   //    - openProjectFilterDropdown includes data-action="open-projects-modal".
@@ -8015,6 +8184,11 @@ async function flush(ticks = 16) {
     'projects modal lists registered projects with ids and root paths'
   );
   assert(
+    projectsModalHTML.includes('class="btn ghost sm" data-action="toggle-project-links" data-project-id="proj-a"') &&
+    projectsModalHTML.includes('class="btn ghost sm" data-action="toggle-project-links" data-project-id="proj-b"'),
+    'projects modal renders Links buttons alongside Delete buttons for registered projects'
+  );
+  assert(
     projectsModalHTML.includes('data-action="delete-project" data-project-id="proj-a" data-armed="0"') &&
     projectsModalHTML.includes('data-action="delete-project" data-project-id="proj-b" data-armed="0"'),
     'projects modal renders unarmed delete-project buttons for registered projects'
@@ -8031,6 +8205,75 @@ async function flush(ticks = 16) {
   ]) {
     assert(projectsModalHTML.includes(formMarker), 'projects modal Add Project form missing ' + formMarker);
   }
+
+  // P2 #9 inline edit-links UI on existing projects:
+  // - toggle-project-links renders inline .popover-checks-wrap with checkboxes for other projects only.
+  // - Cancel button closes panel with 0 PATCH requests.
+  // - save-project-links dispatches PATCH /api/v1/projects/{id} with { default_linked_project_ids: [...] },
+  //   clears state.editingProjectLinksId, updates state.projects, re-renders modal, and shows toast.
+  // - closeModal() clears state.editingProjectLinksId.
+  const projectPatchesBefore = calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/projects/')).length;
+  clickAction({ action: 'toggle-project-links', projectId: 'proj-a' });
+  await flush(10);
+  assert.strictEqual(AceLab.state.editingProjectLinksId, 'proj-a', 'toggle-project-links sets state.editingProjectLinksId');
+  const editLinksOpenHTML = modalBox.innerHTML;
+  assert(editLinksOpenHTML.includes('class="popover-checks-wrap" data-edit-links-for="proj-a"'), 'inline edit-links renders .popover-checks-wrap panel');
+  assert(editLinksOpenHTML.includes('name="proj-edit-link" value="proj-b"'), 'inline edit-links lists checkbox for other project proj-b');
+  assert(!editLinksOpenHTML.includes('name="proj-edit-link" value="proj-a"'), 'inline edit-links excludes self-link checkbox for proj-a');
+  assert(editLinksOpenHTML.includes('class="btn primary sm" data-action="save-project-links" data-project-id="proj-a"'), 'inline edit-links renders Save links button');
+  assert(editLinksOpenHTML.includes('class="btn ghost sm" data-action="toggle-project-links" data-project-id="proj-a"'), 'inline edit-links renders Cancel button');
+
+  // Toggle again (Cancel) closes panel with 0 PATCH calls.
+  clickAction({ action: 'toggle-project-links', projectId: 'proj-a' });
+  await flush(10);
+  assert.strictEqual(AceLab.state.editingProjectLinksId, null, 'Cancel toggle-project-links clears state.editingProjectLinksId');
+  assert(!modalBox.innerHTML.includes('name="proj-edit-link"'), 'Cancel closes inline edit-links panel');
+  assert.strictEqual(
+    calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/projects/')).length,
+    projectPatchesBefore,
+    'Cancel inline edit-links dispatches 0 PATCH requests'
+  );
+
+  // Open edit-links for proj-a, check proj-b, and save.
+  clickAction({ action: 'toggle-project-links', projectId: 'proj-a' });
+  await flush(10);
+  checkedEditLinkValues = ['proj-b'];
+  clickAction({ action: 'save-project-links', projectId: 'proj-a' });
+  await flush(16);
+  const projectPatchesAfter = calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/projects/'));
+  assert.strictEqual(projectPatchesAfter.length, projectPatchesBefore + 1, 'save-project-links dispatches exactly 1 PATCH /api/v1/projects/{id}');
+  assert.strictEqual(projectPatchesAfter[projectPatchesAfter.length - 1].url, '/api/v1/projects/proj-a', 'save-project-links targets /api/v1/projects/proj-a');
+  assert.deepStrictEqual(
+    JSON.parse(projectPatchesAfter[projectPatchesAfter.length - 1].body),
+    { default_linked_project_ids: ['proj-b'] },
+    'save-project-links sends exact { default_linked_project_ids: ["proj-b"] } payload'
+  );
+  assert.strictEqual(AceLab.state.editingProjectLinksId, null, 'save-project-links clears state.editingProjectLinksId after save');
+  assert.deepStrictEqual(
+    AceLab.state.projects.find(p => p.id === 'proj-a').default_linked_project_ids,
+    ['proj-b'],
+    'save-project-links updates state.projects default_linked_project_ids'
+  );
+  assert(modalBox.innerHTML.includes('links: proj-b'), 'projects modal re-renders updated links for proj-a');
+  assert.strictEqual(getEl('toast').innerHTML, '<span>Default links updated</span>', 'save-project-links shows Default links updated toast');
+  assert.strictEqual(getEl('toast').classList.contains('err'), false, 'save-project-links toast is non-error');
+  checkedEditLinkValues = [];
+
+  // Verify Japanese i18n alignment for projects.monogram_label, Cancel, Links, and Save links,
+  // and verify closeModal() clears state.editingProjectLinksId.
+  AceLab.state.settings.ui_language = 'ja';
+  clickAction({ action: 'toggle-project-links', projectId: 'proj-a' });
+  await flush(10);
+  assert.strictEqual(AceLab.state.editingProjectLinksId, 'proj-a', 'editingProjectLinksId set before closeModal check');
+  const jaProjectsModalHTML = modalBox.innerHTML;
+  assert(jaProjectsModalHTML.includes('モノグラム'), 'ja projects modal resolves projects.monogram_label to モノグラム');
+  assert(jaProjectsModalHTML.includes('キャンセル'), 'ja projects modal resolves Cancel button to キャンセル');
+  assert(jaProjectsModalHTML.includes('連携を保存'), 'ja projects modal resolves Save links button to 連携を保存');
+  AceLab.closeModal();
+  assert.strictEqual(AceLab.state.editingProjectLinksId, null, 'closeModal() clears state.editingProjectLinksId');
+  AceLab.state.settings.ui_language = 'en';
+  clickAction({ action: 'open-projects-modal' });
+  await flush(10);
 
   // Negative validation check: empty name/path must fire 0 POST /api/v1/projects requests.
   getEl('proj-add-name').value = '';
@@ -8055,6 +8298,7 @@ async function flush(ticks = 16) {
   checkedDefaultLinkValues = ['proj-a'];
   clickAction({ action: 'submit-create-project' });
   await flush(16);
+  checkedDefaultLinkValues = [];
   const projectPostsAfter = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/projects');
   assert.strictEqual(projectPostsAfter.length, projectPostsBefore + 1, 'valid Add Project form calls POST /api/v1/projects once');
   assert.deepStrictEqual(JSON.parse(projectPostsAfter[projectPostsAfter.length - 1].body), {
@@ -8077,11 +8321,15 @@ async function flush(ticks = 16) {
     'projects modal re-rendered with newly created project and default links'
   );
 
-  // 2-step delete-project: 1st click arms (0 DELETE requests), 2nd click dispatches DELETE /api/v1/projects/proj-gamma.
+  // 2-step delete-project + P1 #5 search refresh on delete:
+  // 1st click arms (0 DELETE requests, 0 search refreshes),
+  // 2nd click dispatches DELETE /api/v1/projects/proj-gamma, resets projectFilter='ALL', and invokes runSessionSearch().
   AceLab.state.projectFilter = 'GAM';
+  AceLab.state.searchQuery = 'gamma-term';
   const deleteBtnTarget = makeEl('del-proj-gamma', 'button');
   deleteBtnTarget.dataset = { action: 'delete-project', projectId: 'proj-gamma', armed: '0' };
   const deletesBefore = calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/projects/')).length;
+  const searchesBeforeDelete = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?')).length;
 
   clickActionEl(deleteBtnTarget);
   await flush(8);
@@ -8091,6 +8339,11 @@ async function flush(ticks = 16) {
     calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/projects/')).length,
     deletesBefore,
     '1st delete-project click fires 0 DELETE /api/v1/projects requests'
+  );
+  assert.strictEqual(
+    calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?')).length,
+    searchesBeforeDelete,
+    '1st delete-project click fires 0 session search refreshes'
   );
   assert.strictEqual(AceLab.state.projects.length, 3, '1st delete-project click leaves state.projects unchanged');
 
@@ -8103,8 +8356,33 @@ async function flush(ticks = 16) {
   assert(!AceLab.state.projects.some(p => p.id === 'proj-gamma'), 'proj-gamma no longer in state.projects');
   assert.strictEqual(AceLab.state.projectFilter, 'ALL', 'deleting active filtered project resets projectFilter to ALL');
   assert(!modalBox.innerHTML.includes('(proj-gamma)'), 'projects modal re-rendered without deleted project');
+  const searchesAfterDelete = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?'));
+  assert.strictEqual(searchesAfterDelete.length, searchesBeforeDelete + 1, 'P1 #5: delete-project invokes runSessionSearch() when resetting filter with active searchQuery');
+  assert(
+    searchesAfterDelete[searchesAfterDelete.length - 1].url.includes('project=ALL') &&
+    searchesAfterDelete[searchesAfterDelete.length - 1].url.includes('q=gamma-term'),
+    'P1 #5: delete-project search refresh queries project=ALL with active searchQuery'
+  );
+  AceLab.state.searchQuery = '';
 
-  // WS projects_updated updates state.projects and open projects modal live without calling bootstrap.
+  // P2 #9 draft preservation + WS projects_updated:
+  // Typing into #proj-add-name, #proj-add-path, #proj-add-id, #proj-add-mono, #proj-add-accent, #proj-add-category,
+  // checking a default link, and having #proj-add-error set must ALL survive an incoming WS projects_updated frame
+  // via AceLab.refreshProjectsModalPreserveDraft(), even though modalBox.innerHTML recreates the DOM nodes.
+  const preWSNameNode = getEl('proj-add-name');
+  const preWSPathNode = getEl('proj-add-path');
+  preWSNameNode.value = 'Unsaved Draft Service';
+  preWSPathNode.value = '/tmp/workspace/unsaved-draft';
+  getEl('proj-add-id').value = 'proj-draft';
+  getEl('proj-add-mono').value = 'DRF';
+  getEl('proj-add-accent').value = 'orange';
+  getEl('proj-add-category').value = 'os';
+  getEl('proj-add-error').textContent = 'Pending form notice';
+  assert(projAddDefaultLinkNodes.some(n => n.value === 'proj-a'), 'proj-add-default-link checkbox for proj-a exists');
+  for (const n of projAddDefaultLinkNodes) {
+    n.checked = (n.value === 'proj-a');
+  }
+
   const bootFetchesBeforeProjectsWS = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
   const liveProjectsPayload = [
     {
@@ -8137,10 +8415,102 @@ async function flush(ticks = 16) {
     !modalBox.innerHTML.includes('(proj-b)'),
     'WS projects_updated refreshes open projects modal DOM live'
   );
+  assert.notStrictEqual(getEl('proj-add-name'), preWSNameNode, 'modalBox.innerHTML genuinely replaced #proj-add-name DOM node');
+  assert.notStrictEqual(getEl('proj-add-path'), preWSPathNode, 'modalBox.innerHTML genuinely replaced #proj-add-path DOM node');
+  assert.strictEqual(getEl('proj-add-name').value, 'Unsaved Draft Service', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-name across WS projects_updated');
+  assert.strictEqual(getEl('proj-add-path').value, '/tmp/workspace/unsaved-draft', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-path across WS projects_updated');
+  assert.strictEqual(getEl('proj-add-id').value, 'proj-draft', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-id');
+  assert.strictEqual(getEl('proj-add-mono').value, 'DRF', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-mono');
+  assert.strictEqual(getEl('proj-add-accent').value, 'orange', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-accent');
+  assert.strictEqual(getEl('proj-add-category').value, 'os', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-category');
+  assert.strictEqual(getEl('proj-add-error').textContent, 'Pending form notice', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-error');
+  assert(
+    projAddDefaultLinkNodes.some(n => n.value === 'proj-a' && n.checked === true),
+    'P2 #9: refreshProjectsModalPreserveDraft() preserves checked proj-add-default-link checkboxes'
+  );
   assert.strictEqual(
     calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length,
     bootFetchesBeforeProjectsWS,
     'WS projects_updated triggers 0 /api/v1/bootstrap calls'
+  );
+
+  // Negative control for draft preservation harness: plain openModal('projects') wipes form inputs,
+  // and refreshProjectsModalPreserveDraft() is a no-op when modalKind !== 'projects'.
+  await AceLab.openModal('projects');
+  assert.strictEqual(getEl('proj-add-name').value, '', 'plain openModal(projects) resets #proj-add-name');
+  assert.strictEqual(getEl('proj-add-path').value, '', 'plain openModal(projects) resets #proj-add-path');
+  AceLab.closeModal();
+  const modalLoadSeqClosed = AceLab.state.modalLoadSeq;
+  await AceLab.refreshProjectsModalPreserveDraft();
+  assert.strictEqual(AceLab.state.modalKind, null, 'refreshProjectsModalPreserveDraft() does not open modal when closed');
+  assert.strictEqual(AceLab.state.modalLoadSeq, modalLoadSeqClosed, 'refreshProjectsModalPreserveDraft() returns immediately when modalKind !== projects');
+
+  // P1 #5 regression: WS projects_updated preserves state.projectFilter = 'AL' (monogram!) when project AL still exists,
+  // and resets to 'ALL' + invokes session search when AL is deleted while searchQuery is non-empty.
+  const projAL = {
+    id: 'proj-al', monogram: 'AL', display_name: 'Atlas', root_path: '/tmp/workspace/atlas',
+    accent_token: 'green', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0,
+    default_linked_project_ids: []
+  };
+  const projDelta = liveProjectsPayload[1];
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'projects_updated',
+      payload: JSON.stringify({ projects: [projAL, projDelta] })
+    })
+  });
+  await flush(12);
+  AceLab.state.projectFilter = 'AL';
+  AceLab.state.searchQuery = 'atlas-needle';
+  const searchesBeforeWSKeep = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?')).length;
+
+  // Frame 1: project with monogram 'AL' still exists -> filter stays 'AL', 0 search refreshes.
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'projects_updated',
+      payload: JSON.stringify({
+        projects: [
+          projAL,
+          Object.assign({}, projDelta, { display_name: 'Delta Repo v2' })
+        ]
+      })
+    })
+  });
+  await flush(12);
+  assert.strictEqual(AceLab.state.projectFilter, 'AL', 'P1 #5: WS projects_updated preserves monogram projectFilter "AL" when project AL still exists');
+  assert.strictEqual(
+    calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?')).length,
+    searchesBeforeWSKeep,
+    'P1 #5: preserving projectFilter "AL" triggers 0 session search requests'
+  );
+
+  // Frame 2: project with monogram 'AL' is deleted while searchQuery is non-empty -> filter resets to 'ALL' + invokes search.
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'projects_updated',
+      payload: JSON.stringify({
+        projects: [Object.assign({}, projDelta, { display_name: 'Delta Repo v2' })]
+      })
+    })
+  });
+  await flush(14);
+  assert.strictEqual(AceLab.state.projectFilter, 'ALL', 'P1 #5: WS projects_updated resets projectFilter to ALL when project AL is deleted');
+  const searchesAfterWSDelete = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?'));
+  assert.strictEqual(
+    searchesAfterWSDelete.length,
+    searchesBeforeWSKeep + 1,
+    'P1 #5: WS projects_updated invokes runSessionSearch() when resetting filter while searchQuery is non-empty'
+  );
+  assert(
+    searchesAfterWSDelete[searchesAfterWSDelete.length - 1].url.includes('project=ALL') &&
+    searchesAfterWSDelete[searchesAfterWSDelete.length - 1].url.includes('q=atlas-needle'),
+    'P1 #5: WS projects_updated search refresh queries project=ALL with q=atlas-needle'
   );
 
   process.exit(0);
@@ -10435,5 +10805,988 @@ async function flush(ticks = 12) {
 	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
 	if out, cerr := cmd.CombinedOutput(); cerr != nil {
 		t.Fatalf("Node SPA Flow composer modal test failed: %v\n%s", cerr, string(out))
+	}
+}
+
+func TestEmbeddedSPATasksKnowledgeProfilesOverhaul(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	indexBytes, ierr := fs.ReadFile(staticFS, "index.html")
+	if ierr != nil {
+		t.Fatalf("read embedded index.html: %v", ierr)
+	}
+	indexPath := filepath.Join(tmpDir, "index.html")
+	if werr := os.WriteFile(indexPath, indexBytes, 0o600); werr != nil {
+		t.Fatalf("write index.html: %v", werr)
+	}
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+
+const indexHTML = fs.readFileSync(process.argv[2], 'utf8');
+const scriptFiles = process.argv.slice(3);
+const scriptSources = scriptFiles.map((p) => ({ path: p, code: fs.readFileSync(p, 'utf8') }));
+
+function unescapeHTML(s) {
+  return String(s || '')
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;/g, "'")
+    .replace(/&lt;/g, '<')
+    .replace(/&gt;/g, '>')
+    .replace(/&amp;/g, '&');
+}
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 600, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 10, right: 200, top: 10, bottom: 50, width: 190, height: 40 }; },
+    scrollIntoView() {}
+  };
+}
+
+function attachRenderedDOMSync(node, getEl) {
+  let htmlStore = String(node.innerHTML || '');
+  node._innerHTMLSetCount = 0;
+  node._paletteCmdBtns = [];
+  Object.defineProperty(node, 'innerHTML', {
+    get() { return htmlStore; },
+    set(val) {
+      htmlStore = String(val || '');
+      node._innerHTMLSetCount++;
+      let m;
+      const inputRe = /<input\b([^>]*\bid="([^"]+)"[^>]*)>/gi;
+      while ((m = inputRe.exec(htmlStore)) !== null) {
+        const attrs = m[1];
+        const id = m[2];
+        const valM = /\bvalue="([^"]*)"/i.exec(attrs);
+        getEl(id).value = valM ? unescapeHTML(valM[1]) : '';
+      }
+      const taRe = /<textarea\b([^>]*\bid="([^"]+)"[^>]*)>([\s\S]*?)<\/textarea>/gi;
+      while ((m = taRe.exec(htmlStore)) !== null) {
+        getEl(m[2]).value = unescapeHTML(m[3]);
+      }
+      const selRe = /<select\b([^>]*\bid="([^"]+)"[^>]*)>([\s\S]*?)<\/select>/gi;
+      while ((m = selRe.exec(htmlStore)) !== null) {
+        const id = m[2];
+        const body = m[3];
+        const optRe = /<option\b([^>]*)>/gi;
+        let om;
+        let firstVal = null;
+        let selVal = '';
+        let hasSel = false;
+        while ((om = optRe.exec(body)) !== null) {
+          const oAttrs = om[1];
+          const ovM = /\bvalue="([^"]*)"/i.exec(oAttrs);
+          const ov = ovM ? unescapeHTML(ovM[1]) : '';
+          if (firstVal === null) firstVal = ov;
+          if (/\bselected\b/i.test(oAttrs)) { selVal = ov; hasSel = true; }
+        }
+        getEl(id).value = hasSel ? selVal : (firstVal !== null ? firstVal : '');
+      }
+      const cmdBtns = [];
+      const cmdRe = /<button\b([^>]*\bdata-action="palette-cmd"[^>]*)>([\s\S]*?)<\/button>/gi;
+      while ((m = cmdRe.exec(htmlStore)) !== null) {
+        const attrs = m[1];
+        const cmdM = /\bdata-cmd="([^"]*)"/i.exec(attrs);
+        const btn = makeEl('', 'button');
+        btn.dataset.action = 'palette-cmd';
+        btn.dataset.cmd = cmdM ? unescapeHTML(cmdM[1]) : '';
+        btn.textContent = unescapeHTML(m[2].replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim());
+        btn.hidden = /\bhidden\b/i.test(attrs);
+        cmdBtns.push(btn);
+      }
+      node._paletteCmdBtns = cmdBtns;
+      if (htmlStore.includes('id="palette-commands-label"')) {
+        getEl('palette-commands-label').hidden = false;
+      }
+    }
+  });
+  node.querySelectorAll = (sel) => sel === '[data-action="palette-cmd"]' ? node._paletteCmdBtns.slice() : [];
+  node.querySelector = (sel) => {
+    if (sel === '#palette-commands-label' && htmlStore.includes('id="palette-commands-label"')) {
+      return getEl('palette-commands-label');
+    }
+    return null;
+  };
+}
+
+function createHarnessEnv(initialHash) {
+  const elements = new Map();
+  const getEl = (id) => {
+    if (!elements.has(id)) {
+      const node = makeEl(id);
+      elements.set(id, node);
+      if (id === 'tasks-host' || id === 'knowledge-host' || id === 'modal-box') {
+        attachRenderedDOMSync(node, getEl);
+      }
+    }
+    return elements.get(id);
+  };
+  const i18nNodes = [];
+  const i18nRe = /<([a-z0-9-]+)\b([^>]*\bdata-i18n="([^"]+)"[^>]*)>/gi;
+  let i18nMatch;
+  while ((i18nMatch = i18nRe.exec(indexHTML)) !== null) {
+    const attrsStr = i18nMatch[2];
+    const key = i18nMatch[3];
+    const idMatch = /\bid="([^"]+)"/.exec(attrsStr);
+    const node = idMatch ? getEl(idMatch[1]) : makeEl('i18n-' + i18nNodes.length, i18nMatch[1]);
+    node.dataset.i18n = key;
+    node.setAttribute('data-i18n', key);
+    i18nNodes.push(node);
+  }
+  const viewEls = ['sessions', 'chat', 'flow', 'tasks', 'knowledge', 'profiles', 'settings'].map((v) => {
+    const node = getEl('view-' + v);
+    if (v === 'chat') node.classList.add('active');
+    return node;
+  });
+  const navBtns = ['chat', 'flow', 'tasks', 'knowledge', 'profiles', 'settings'].map((v) => {
+    const btn = makeEl('rail-' + v, 'button');
+    btn.dataset.view = v;
+    btn.classList.add('rail-btn');
+    if (v === 'chat') btn.classList.add('active');
+    return btn;
+  });
+  const moreBtn = getEl('bnav-more-btn');
+  moreBtn.setAttribute('aria-expanded', 'false');
+  moreBtn.classList.add('bnav-btn');
+
+  const listeners = {};
+  const calls = [];
+  const hashHistory = [];
+  const docRoot = makeEl('html', 'html');
+  const cloneObj = (o) => JSON.parse(JSON.stringify(o));
+
+  const baselinePrimaryEff = () => ({
+    inherits: 'base-coding',
+    match_patterns: ['model-primary*'],
+    prompt_overlay: { static_prefix_addendum: 'Keep changes focused.', dynamic_tail_reanchor: 'Projects: {project_monograms}' },
+    edit_strategy: { mode: 'fuzzy_4stage', max_single_edit_lines: 200, block_shell_file_mutation: true },
+    tool_preset: { preset: 'standard', tool_output_max_lines: 400, native_shell_deny_fatal: true },
+    context_policy: { prune_after_turns: 6, handoff_threshold_pct: 75, max_active_skills: 4, subtask_prefix_sharing: true },
+    engine_passthrough: { reasoning_trace_mode: 'preserve_all', cache_hint_mode: 'implicit_prefix', force_tool_choice_auto: false, disable_native_tools: false },
+    workflow_policy: { require_plan_above_files: 3, max_same_error_before_replan: 2, review_strictness: 'strict', middleware: ['anti-slop'] }
+  });
+
+  const backend = {
+    settings: {
+      theme: 'everforest-dark', ui_language: 'en', agent_language: 'default', default_mode: 'act',
+      default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply',
+      font_scale: 'default', code_wrap: false, hide_flow_sessions: true, notify_browser: false,
+      notify_sound: false, max_warm_workers: 0, light_concurrency: 0, heavy_concurrency: 0, feature_models: {}
+    },
+    settingsRevision: 1,
+    jobs: [
+      {
+        id: 'nightly-audit', kind: 'cron', schedule: '0 3 * * *', baseline_schedule: '0 2 * * *',
+        description: 'Run nightly workspace audit', command: ['ace-audit', '--all'], role: 'architect',
+        enabled: true, runnable: true, running: false, overridden: false, incident: true,
+        last_run: { status: 'ok', started_at: 1700000000, finished_at: 1700000005, duration_ms: 5000, exit_code: 0, output_excerpt: 'audit passed cleanly' }
+      },
+      {
+        id: 'deploy-hook', kind: 'webhook', trigger: 'POST /hooks/deploy',
+        description: 'External deploy notification', command: [], enabled: false, runnable: false, running: false, overridden: false
+      }
+    ],
+    incidents: [
+      { job_id: 'nightly-audit', last_severity: 2, cooldown_sec: 300, last_fingerprint: 'fp-err-01', last_alerted_at: 1700000100, rolling_session_id: 'sess-inc-1' },
+      { job_id: 'old-resolved-job', last_severity: 0, cooldown_sec: 60, last_fingerprint: 'fp-ok-00', last_alerted_at: 1699990000 }
+    ],
+    proposals: [
+      {
+        id: 'prop-1', dimension: 'INV', source_kind: 'review_finding', target_kind: 'rule',
+        lint_status: 'failed', lint_report: 'needs tighter scope cue', critic_verdict: 'pending',
+        confidence: 'medium', status: 'pending', title: 'Initial pending proposal', cue: 'internal/**', lesson: 'Check error values.'
+      }
+    ],
+    globalFacts: [
+      { id: 'gf-existing', entry: 'Existing verified global fact', meta: { cue: 'global', kind: 'invariant', confidence: 'high' }, created_at: 1700000010, deletable: true, reversible: false }
+    ],
+    projectFacts: [
+      { project_id: 'proj-alpha', monogram: 'ALP', display_name: 'Alpha Repo', facts: [{ text: 'Alpha uses pure Go sqlite driver', meta: { kind: 'invariant' } }] }
+    ],
+    reversibleFacts: [],
+    ownerProfile: { exists: true, content: '# Owner Profile\nPrefer concise reports.', estimated_tokens: 12, max_tokens: 800, source: 'knowledge_dir', editable: true },
+    rules: [
+      { name: 'shared-context', source: 'config_dir', unconditional: true, paths: [], line_count: 10, estimated_tokens: 45, raw_content: 'Always use isolated worktrees.', deletable: false, overridden: false }
+    ],
+    skills: [
+      { name: 'verify-suite', source: 'knowledge_dir', has_trigger_cue: true, grandfathered: false },
+      { name: 'legacy-helper', source: 'vendor_skills_dir', has_trigger_cue: false, grandfathered: true }
+    ],
+    taskPatchOverride: null,
+    proposalPatchOverride: null,
+    lint: {
+      errors: [{ path: 'rules/bad.md', rule: 'stale_term', message: 'Forbidden term found' }],
+      warnings: [{ path: 'skills/legacy-helper.md', rule: 'trigger_cue', message: 'Missing trigger description' }]
+    },
+    flags: { stale_terms: ['deprecated-tool'], grandfathered_skills: ['legacy-helper'] },
+    profiles: [
+      {
+        profile_id: 'prof-primary', is_base_template: false, overridden: false,
+        bound_models: [{ display_name: 'Primary Model', model_id: 'model-primary', engine_id: 'eng-alpha' }],
+        assigned_roles: ['implementer', 'architect'], baseline: baselinePrimaryEff(), effective: baselinePrimaryEff()
+      },
+      {
+        profile_id: 'base-coding', is_base_template: true, overridden: false,
+        bound_models: [], assigned_roles: [], baseline: baselinePrimaryEff(), effective: baselinePrimaryEff()
+      }
+    ],
+    middlewareIds: ['anti-slop', 'budget-guard'],
+    effectiveOverrides: { chat: { engine_id: 'eng-alpha', model_id: 'model-primary', effort: 'high', behavior_profile_id: 'prof-primary' } },
+    engines: {
+      'eng-alpha': { command: 'eng-alpha-acp', supports_mid_turn_steer: true, supports_session_fork: true, supports_session_load: true, supports_pre_tool_use_hook: true },
+      'eng-beta': { command: 'eng-beta-acp', supports_mid_turn_steer: false, supports_session_fork: false, supports_session_load: true, supports_pre_tool_use_hook: false }
+    },
+    audits: {
+      implementer: { passed: true, cache_hint_mode: 'implicit_prefix', warnings: [] },
+      reviewer: { passed: false, cache_hint_mode: 'explicit_breakpoints', warnings: ['Engine lacks pre-tool hook'] }
+    }
+  };
+  const makeResp = (status, obj) => ({
+    ok: status >= 200 && status < 300,
+    status,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => obj,
+    text: async () => JSON.stringify(obj)
+  });
+
+  const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: initialHash || '' };
+  const ctx = {
+    console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+    localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+    navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+    WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+    IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+    setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+    fetch: async (url, opts) => {
+      const method = (opts && opts.method) || 'GET';
+      const rawBody = opts && opts.body;
+      const parsedBody = (typeof rawBody === 'string' && rawBody.trim() !== '') ? JSON.parse(rawBody) : null;
+      calls.push({ method, url, body: parsedBody });
+
+      if (url.startsWith('/api/v1/bootstrap')) {
+        return makeResp(200, {
+          projects: [{ id: 'proj-alpha', monogram: 'ALP', display_name: 'Alpha Repo', accent_token: 'aqua', pinned_rank: 1, session_count: 0, needs_attention_count: 0 }],
+          general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+          workers_summary: { warm: 1, max_warm: 3, running: 0 },
+          quota: [], offload_leases: [], available_models: [],
+          settings: cloneObj(backend.settings), settings_revision: backend.settingsRevision,
+          sessions: { needs_attention: [], active_now: [], recent: [] },
+          active_flows: [], events_delta: [], latest_seq: 1
+        });
+      }
+      if (url === '/api/v1/ops' && method === 'GET') {
+        return makeResp(200, {
+          incidents: cloneObj(backend.incidents), reversible_facts: cloneObj(backend.reversibleFacts),
+          scheduled_jobs: cloneObj(backend.jobs), knowledge_proposals: cloneObj(backend.proposals),
+          knowledge_flags: cloneObj(backend.flags),
+          engine_inspector: { engines: cloneObj(backend.engines), routing: { roles: {} }, profiles: {}, audits: cloneObj(backend.audits) }
+        });
+      }
+      if (url === '/api/v1/ops/gc' && method === 'POST') return makeResp(200, { blobs_deleted: 4, checkpoints_pruned: 2 });
+      if (url === '/api/v1/tasks' && method === 'GET') {
+        return makeResp(200, { scheduled_jobs: cloneObj(backend.jobs), incidents: cloneObj(backend.incidents) });
+      }
+      if (url.startsWith('/api/v1/incidents/') && url.endsWith('/resolve') && method === 'POST') {
+        const jobId = decodeURIComponent(url.slice('/api/v1/incidents/'.length, -'/resolve'.length));
+        const inc = backend.incidents.find((iv) => iv.job_id === jobId);
+        if (inc) inc.last_severity = 0;
+        return makeResp(200, { job_id: jobId, resolved: true });
+      }
+      if (url.startsWith('/api/v1/tasks/') && url.endsWith('/run') && method === 'POST') {
+        const id = decodeURIComponent(url.slice('/api/v1/tasks/'.length, -'/run'.length));
+        return makeResp(200, { id, status: 'ok', exit_code: 0, duration_ms: 42 });
+      }
+      if (url.startsWith('/api/v1/tasks/') && url.endsWith('/override') && method === 'DELETE') {
+        const id = decodeURIComponent(url.slice('/api/v1/tasks/'.length, -'/override'.length));
+        const job = backend.jobs.find((j) => j.id === id);
+        if (job) { job.schedule = job.baseline_schedule || job.schedule; job.description = 'Run nightly workspace audit'; job.enabled = true; job.overridden = false; }
+        return makeResp(200, { id, reset: true });
+      }
+      if (url.startsWith('/api/v1/tasks/') && method === 'PATCH') {
+        if (backend.taskPatchOverride) return makeResp(backend.taskPatchOverride.status, backend.taskPatchOverride.body);
+        const id = decodeURIComponent(url.slice('/api/v1/tasks/'.length));
+        const job = backend.jobs.find((j) => j.id === id);
+        if (job && parsedBody) {
+          if (typeof parsedBody.enabled === 'boolean') job.enabled = parsedBody.enabled;
+          if (typeof parsedBody.schedule === 'string') job.schedule = parsedBody.schedule;
+          if (typeof parsedBody.description === 'string') job.description = parsedBody.description;
+          job.overridden = true;
+        }
+        return makeResp(200, cloneObj(job || {}));
+      }
+      if (url === '/api/v1/knowledge' && method === 'GET') {
+        return makeResp(200, {
+          proposals: cloneObj(backend.proposals), global_facts: cloneObj(backend.globalFacts),
+          project_facts: cloneObj(backend.projectFacts), reversible_facts: cloneObj(backend.reversibleFacts),
+          owner_profile: cloneObj(backend.ownerProfile), rules: cloneObj(backend.rules),
+          skills: cloneObj(backend.skills), lint: cloneObj(backend.lint), flags: cloneObj(backend.flags)
+        });
+      }
+      if (url.startsWith('/api/v1/proposals/') && method === 'PATCH') {
+        if (backend.proposalPatchOverride) return makeResp(backend.proposalPatchOverride.status, backend.proposalPatchOverride.body);
+        const id = decodeURIComponent(url.slice('/api/v1/proposals/'.length));
+        const p = backend.proposals.find((x) => x.id === id);
+        if (p && parsedBody) {
+          p.title = parsedBody.title; p.cue = parsedBody.cue; p.lesson = parsedBody.lesson;
+          p.confidence = parsedBody.confidence; p.lint_status = 'passed'; p.lint_report = '';
+        }
+        return makeResp(200, cloneObj(p || {}));
+      }
+      if (url === '/api/v1/knowledge/facts' && method === 'POST') {
+        const created = {
+          id: 'gf-new', entry: parsedBody.entry,
+          meta: { cue: parsedBody.cue || '', kind: parsedBody.kind || 'invariant', confidence: parsedBody.confidence || 'medium' },
+          created_at: 1700000500, deletable: true, reversible: true
+        };
+        backend.globalFacts.push(created);
+        return makeResp(201, cloneObj(created));
+      }
+      if (url.startsWith('/api/v1/knowledge/global-facts/') && method === 'DELETE') {
+        const id = decodeURIComponent(url.slice('/api/v1/knowledge/global-facts/'.length));
+        backend.globalFacts = backend.globalFacts.filter((f) => f.id !== id);
+        return makeResp(200, { id, deleted: true });
+      }
+      if (url === '/api/v1/knowledge/owner-profile' && method === 'PUT') {
+        backend.ownerProfile.content = parsedBody.content;
+        backend.ownerProfile.estimated_tokens = Math.ceil(String(parsedBody.content || '').length / 4);
+        return makeResp(200, cloneObj(backend.ownerProfile));
+      }
+      if (url.startsWith('/api/v1/knowledge/rules/') && method === 'PUT') {
+        const name = decodeURIComponent(url.slice('/api/v1/knowledge/rules/'.length));
+        const existing = backend.rules.find((r) => r.name === name);
+        const content = String((parsedBody && parsedBody.content) || '');
+        const lineCount = content ? content.split('\n').length : 0;
+        if (existing) {
+          existing.raw_content = content; existing.line_count = lineCount; existing.estimated_tokens = Math.ceil(content.length / 4);
+        } else {
+          backend.rules.push({ name, source: 'knowledge_dir', unconditional: true, paths: [], line_count: lineCount, estimated_tokens: Math.ceil(content.length / 4), raw_content: content, deletable: true, overridden: false });
+        }
+        return makeResp(200, { name, saved: true });
+      }
+      if (url.startsWith('/api/v1/knowledge/rules/') && method === 'DELETE') {
+        const name = decodeURIComponent(url.slice('/api/v1/knowledge/rules/'.length));
+        backend.rules = backend.rules.filter((r) => r.name !== name);
+        return makeResp(200, { name, deleted: true, reverted_to_config: false });
+      }
+      if (url.startsWith('/api/v1/sessions') && method === 'GET') {
+        return makeResp(200, { sessions: [] });
+      }
+      if (url === '/api/v1/profiles' && method === 'GET') {
+        return makeResp(200, {
+          profiles: cloneObj(backend.profiles), middleware_ids: cloneObj(backend.middlewareIds),
+          effective_overrides: cloneObj(backend.effectiveOverrides), engines: cloneObj(backend.engines), audits: cloneObj(backend.audits)
+        });
+      }
+      if (url.startsWith('/api/v1/profiles/') && url.endsWith('/override') && method === 'DELETE') {
+        const pid = decodeURIComponent(url.slice('/api/v1/profiles/'.length, -'/override'.length));
+        const prof = backend.profiles.find((p) => p.profile_id === pid);
+        if (prof) { prof.overridden = false; prof.effective = cloneObj(prof.baseline); }
+        return makeResp(200, cloneObj(prof || {}));
+      }
+      if (url.startsWith('/api/v1/profiles/') && method === 'PATCH') {
+        const pid = decodeURIComponent(url.slice('/api/v1/profiles/'.length));
+        const prof = backend.profiles.find((p) => p.profile_id === pid);
+        if (prof && parsedBody) { prof.overridden = true; prof.effective = Object.assign({ inherits: prof.effective.inherits }, cloneObj(parsedBody)); }
+        return makeResp(200, cloneObj(prof || {}));
+      }
+      if (url === '/api/v1/settings' && method === 'GET') {
+        return makeResp(200, { revision: backend.settingsRevision, settings: cloneObj(backend.settings), feature_slots: [], available_models: [], system_info: { engines_count: 2, projects_count: 1 } });
+      }
+      if (url === '/api/v1/settings' && method === 'PATCH') {
+        Object.assign(backend.settings, parsedBody || {});
+        backend.settingsRevision++;
+        return makeResp(200, { revision: backend.settingsRevision, settings: cloneObj(backend.settings), feature_slots: [], available_models: [], system_info: { engines_count: 2, projects_count: 1 } });
+      }
+      return makeResp(200, {});
+    },
+    document: {
+      readyState: 'complete',
+      documentElement: docRoot,
+      body: { classList: makeClassList() },
+      getElementById: getEl,
+      querySelectorAll: (sel) => {
+        if (sel === '.view') return viewEls;
+        if (sel === '.rail-btn, .bnav-btn') return navBtns;
+        if (sel === '[data-i18n]') return i18nNodes;
+        if (sel === '[data-action="palette-cmd"]') return getEl('modal-box').querySelectorAll(sel);
+        return [];
+      },
+      addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+    },
+    window: {
+      innerWidth: 1280, innerHeight: 900,
+      location: winLocation,
+      history: { replaceState(_st, _title, nextHash) { hashHistory.push(String(nextHash)); winLocation.hash = String(nextHash); } },
+      visualViewport: { height: 900, addEventListener() {} },
+      addEventListener() {}
+    }
+  };
+  vm.createContext(ctx);
+  for (const s of scriptSources) vm.runInContext(s.code, ctx, { filename: s.path });
+  return { ctx, AceLab: ctx.window.AceLab, getEl, listeners, calls, hashHistory, backend };
+}
+
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+
+(async () => {
+  // === Part 0: Deep-link hash boot parsing ===
+  for (const tc of [
+    { hash: '#ops', wantView: 'tasks', wantSubtab: 'proposals', wantProfile: null },
+    { hash: '#knowledge/facts', wantView: 'knowledge', wantSubtab: 'facts', wantProfile: null },
+    { hash: '#knowledge/rules', wantView: 'knowledge', wantSubtab: 'rules', wantProfile: null },
+    { hash: '#profiles/prof-primary', wantView: 'profiles', wantSubtab: 'proposals', wantProfile: 'prof-primary' }
+  ]) {
+    const boot = createHarnessEnv(tc.hash);
+    await flush(16);
+    assert.strictEqual(boot.AceLab.state.view, tc.wantView, 'boot hash ' + tc.hash + ' activates view ' + tc.wantView);
+    if (tc.wantView === 'knowledge') {
+      assert.strictEqual(boot.AceLab.state.knowledgeSubtab, tc.wantSubtab, 'boot hash ' + tc.hash + ' sets knowledgeSubtab=' + tc.wantSubtab);
+    }
+    if (tc.wantProfile) {
+      assert.strictEqual(boot.AceLab.state.selectedProfileId, tc.wantProfile, 'boot hash ' + tc.hash + ' sets selectedProfileId=' + tc.wantProfile);
+    }
+  }
+
+  // === Main interactive session ===
+  const env = createHarnessEnv('');
+  const { AceLab, getEl, listeners, calls, hashHistory } = env;
+  await flush(16);
+
+  const clickHandlers = listeners.click || [];
+  const inputHandlers = listeners.input || [];
+  const clickAction = (dataset, extraTarget) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? Object.assign({ dataset }, extraTarget || {}) : null }
+  }));
+  const clickActionEl = (targetEl) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? targetEl : null }
+  }));
+  const clickView = (view) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
+  }));
+
+  // 1. TASKS VIEW (#tasks-host)
+  AceLab.switchView('ops');
+  await flush(14);
+  assert.strictEqual(AceLab.state.view, 'tasks', 'switchView("ops") normalizes to state.view === "tasks"');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#tasks', 'switchView("ops") syncs hash to #tasks');
+  assert.strictEqual(getEl('view-tasks').classList.contains('active'), true, '#view-tasks active after switchView("ops")');
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), false, '#bnav-more-btn inactive on tasks view');
+
+  const tasksInitHTML = getEl('tasks-host').innerHTML;
+  assert(tasksInitHTML.includes('Scheduled Tasks'), 'Tasks view renders Scheduled Tasks heading');
+  assert(tasksInitHTML.includes('nightly-audit') && tasksInitHTML.includes('deploy-hook'), 'Tasks view renders both cron and webhook scheduled jobs');
+  assert(tasksInitHTML.includes('Active Incidents'), 'Tasks view renders Active Incidents section when last_severity > 0');
+  assert(tasksInitHTML.includes('data-incident-job-id="nightly-audit"') && tasksInitHTML.includes('Severity 2'), 'active incident (last_severity=2) displayed with Severity 2 pill');
+  assert(tasksInitHTML.includes('data-action="resolve-incident" data-job-id="nightly-audit"'), 'active incident renders Resolve button');
+  assert(!tasksInitHTML.includes('data-incident-job-id="old-resolved-job"'), 'resolved incident (last_severity=0) hidden from Active Incidents under All filter');
+  assert.strictEqual(getEl('rail-tasks-dot').hidden, false, 'rail-tasks-dot visible while active incident exists');
+  assert.strictEqual(getEl('bnav-tasks-badge').hidden, false, 'bnav-tasks-badge visible while active incident exists');
+  assert.strictEqual(getEl('bnav-tasks-badge').textContent, '1', 'bnav-tasks-badge counts only active incidents (last_severity > 0)');
+
+  clickAction({ action: 'tasks-set-filter', filter: 'incidents' });
+  const tasksIncFilterHTML = getEl('tasks-host').innerHTML;
+  assert(tasksIncFilterHTML.includes('Tracked Incidents'), 'Incidents filter shows Tracked Incidents header');
+  assert(tasksIncFilterHTML.includes('data-incident-job-id="old-resolved-job"') && tasksIncFilterHTML.includes('<span class="status-pill ok">Resolved</span>'), 'Incidents filter reveals resolved incident with Resolved badge');
+  assert(!tasksIncFilterHTML.includes('data-action="resolve-incident" data-job-id="old-resolved-job"'), 'resolved incident has no Resolve button');
+  clickAction({ action: 'tasks-set-filter', filter: 'all' });
+
+  clickAction({ action: 'resolve-incident', jobId: 'nightly-audit' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/incidents/nightly-audit/resolve'), 'resolve-incident calls POST /api/v1/incidents/{job_id}/resolve');
+  assert(getEl('toast').innerHTML.includes('Incident marked resolved'), 'resolve-incident displays confirmation toast');
+  assert(!getEl('tasks-host').innerHTML.includes('Active Incidents'), 'Active Incidents section hides once all incidents have last_severity=0');
+  assert(env.backend.incidents.some(iv => iv.job_id === 'old-resolved-job' && iv.last_severity === 0), 'old-resolved-job (last_severity=0) still exists in incidents payload');
+  assert.strictEqual(getEl('rail-tasks-dot').hidden, true, 'rail-tasks-dot hidden after resolving last active incident while resolved incident remains');
+  assert.strictEqual(getEl('bnav-tasks-badge').hidden, true, 'bnav-tasks-badge hidden after resolving last active incident while resolved incident remains');
+
+  clickAction({ action: 'tasks-set-filter', filter: 'incidents' });
+  const tasksIncAfterResolveHTML = getEl('tasks-host').innerHTML;
+  assert(!tasksIncAfterResolveHTML.includes('data-task-id='), 'Incidents task filter shows 0 jobs once all incidents have last_severity=0');
+  assert(tasksIncAfterResolveHTML.includes('No tasks match the current filter.'), 'Incidents task filter renders empty state when 0 active incident jobs remain');
+  clickAction({ action: 'tasks-set-filter', filter: 'all' });
+
+  clickAction({ action: 'toggle-task-enabled', taskId: 'nightly-audit' });
+  await flush(14);
+  const toggleCall = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/tasks/nightly-audit');
+  assert(toggleCall && toggleCall.body && toggleCall.body.enabled === false, 'toggle-task-enabled sends PATCH /api/v1/tasks/nightly-audit with enabled=false');
+  assert(getEl('tasks-host').innerHTML.includes('aria-checked="false"'), 'nightly-audit switch reflects disabled state');
+
+  const runsBeforeWebhook = calls.filter(c => c.method === 'POST' && c.url.endsWith('/run')).length;
+  clickAction({ action: 'run-task-now', taskId: 'deploy-hook' }, { disabled: true });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url.endsWith('/run')).length, runsBeforeWebhook, 'disabled Run button on webhook job sends 0 POSTs');
+
+  clickAction({ action: 'run-task-now', taskId: 'nightly-audit' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/tasks/nightly-audit/run'), 'run-task-now calls POST /api/v1/tasks/nightly-audit/run');
+  assert(getEl('toast').innerHTML.includes('Task finished successfully'), 'run-task-now shows success toast');
+
+  clickAction({ action: 'toggle-task-config', taskId: 'nightly-audit' });
+  const cronConfigHTML = getEl('tasks-host').innerHTML;
+  assert(cronConfigHTML.includes('id="task-edit-schedule"') && cronConfigHTML.includes('id="task-schedule-preview"') && cronConfigHTML.includes('Every day 03:00'), 'cron Configure panel renders schedule input & human-readable cron preview');
+  assert(cronConfigHTML.includes('Config default: 0 2 * * *') && cronConfigHTML.includes('audit passed cleanly'), 'cron Configure panel renders baseline schedule & output excerpt');
+
+  // 422 rejection on save-task-config must show error toast and preserve user-typed inputs without re-render wipe.
+  getEl('task-edit-schedule').value = 'bad-cron-expr';
+  getEl('task-edit-desc').value = 'Unsaved task description draft';
+  env.backend.taskPatchOverride = { status: 422, body: { error: { code: 'invalid_schedule', message: 'invalid cron schedule' } } };
+  const tasksRendersBefore422 = getEl('tasks-host')._innerHTMLSetCount;
+  const saveTask422Target = { dataset: { action: 'save-task-config', taskId: 'nightly-audit' }, disabled: false };
+  clickActionEl(saveTask422Target);
+  await flush(14);
+  env.backend.taskPatchOverride = null;
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('invalid cron schedule'), '422 save-task-config displays error toast');
+  assert.strictEqual(saveTask422Target.disabled, false, '422 save-task-config re-enables Save button');
+  assert.strictEqual(getEl('tasks-host')._innerHTMLSetCount, tasksRendersBefore422, '422 save-task-config does not wipe editor via #tasks-host re-render');
+  assert.strictEqual(getEl('task-edit-schedule').value, 'bad-cron-expr', '422 save-task-config preserves user-typed schedule input');
+  assert.strictEqual(getEl('task-edit-desc').value, 'Unsaved task description draft', '422 save-task-config preserves user-typed description input');
+  assert.strictEqual(AceLab.state.editingTaskId, 'nightly-audit', '422 save-task-config keeps task config editor open');
+
+  getEl('task-edit-schedule').value = '*/15 * * * *';
+  inputHandlers.forEach(fn => fn({ target: { id: 'task-edit-schedule', value: '*/15 * * * *' } }));
+  assert.strictEqual(getEl('task-schedule-preview').textContent, 'Every 15 min', 'live cron input updates #task-schedule-preview');
+
+  getEl('task-edit-desc').value = 'Updated audit description';
+  clickAction({ action: 'save-task-config', taskId: 'nightly-audit' });
+  await flush(14);
+  const saveTaskCalls = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/tasks/nightly-audit');
+  const lastTaskPatch = saveTaskCalls[saveTaskCalls.length - 1];
+  assert(lastTaskPatch && lastTaskPatch.body.schedule === '*/15 * * * *' && lastTaskPatch.body.description === 'Updated audit description', 'save-task-config PATCHes schedule and description');
+  assert(getEl('tasks-host').innerHTML.includes('Updated audit description') && getEl('tasks-host').innerHTML.includes('Every 15 min') && getEl('tasks-host').innerHTML.includes('data-action="reset-task-config" data-task-id="nightly-audit"'), 'saved task changes and Reset button reflected in Tasks view');
+
+  clickAction({ action: 'reset-task-config', taskId: 'nightly-audit' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/tasks/nightly-audit/override'), 'reset-task-config calls DELETE /api/v1/tasks/nightly-audit/override');
+  assert(getEl('toast').innerHTML.includes('Task reset to config defaults'), 'reset-task-config shows reset toast');
+  assert(!getEl('tasks-host').innerHTML.includes('data-action="reset-task-config" data-task-id="nightly-audit"'), 'Reset button removed once override cleared');
+
+  clickAction({ action: 'toggle-task-config', taskId: 'deploy-hook' });
+  const webhookConfigHTML = getEl('tasks-host').innerHTML;
+  assert(webhookConfigHTML.includes('Triggered externally via webhook; cron schedule does not apply.') && !webhookConfigHTML.includes('id="task-edit-schedule"'), 'webhook Configure panel renders webhook note and omits cron schedule input');
+  clickAction({ action: 'toggle-task-config', taskId: 'deploy-hook' });
+
+  clickAction({ action: 'tasks-run-gc' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/ops/gc'), 'tasks-run-gc calls POST /api/v1/ops/gc');
+  assert(getEl('toast').innerHTML.includes('Maintenance complete: 4 blobs removed, 2 checkpoints pruned'), 'tasks-run-gc shows pruned counts toast');
+
+  // 2. KNOWLEDGE VIEW (#knowledge-host)
+  clickView('knowledge');
+  await flush(14);
+  assert.strictEqual(AceLab.state.view, 'knowledge', 'clicking knowledge rail switches to knowledge view');
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), true, '#bnav-more-btn gets .active on knowledge view');
+  assert(getEl('knowledge-host').innerHTML.includes('Initial pending proposal'), 'Knowledge proposals tab renders pending proposal');
+
+  clickAction({ action: 'edit-proposal', id: 'prop-1' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="prop-edit-title"') && getEl('knowledge-host').innerHTML.includes('data-action="save-proposal-edit" data-id="prop-1"'), 'edit-proposal opens inline proposal editor');
+
+  // 422 rejection on save-proposal-edit must show error toast and preserve user-typed inputs without re-render wipe.
+  getEl('prop-edit-title').value = 'Unsaved proposal title draft';
+  getEl('prop-edit-cue').value = 'invalid-glob/**';
+  getEl('prop-edit-lesson').value = 'Unsaved proposal lesson text.';
+  getEl('prop-edit-confidence').value = 'low';
+  env.backend.proposalPatchOverride = { status: 422, body: { error: { code: 'invalid_proposal', message: 'proposal lint rejected cue' } } };
+  const knowledgeRendersBefore422 = getEl('knowledge-host')._innerHTMLSetCount;
+  const saveProp422Target = { dataset: { action: 'save-proposal-edit', id: 'prop-1' }, disabled: false };
+  clickActionEl(saveProp422Target);
+  await flush(14);
+  env.backend.proposalPatchOverride = null;
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('422') && getEl('toast').innerHTML.includes('proposal lint rejected cue'), '422 save-proposal-edit displays error toast');
+  assert.strictEqual(saveProp422Target.disabled, false, '422 save-proposal-edit re-enables Save button');
+  assert.strictEqual(getEl('knowledge-host')._innerHTMLSetCount, knowledgeRendersBefore422, '422 save-proposal-edit does not wipe editor via #knowledge-host re-render');
+  assert.strictEqual(getEl('prop-edit-title').value, 'Unsaved proposal title draft', '422 save-proposal-edit preserves user-typed title');
+  assert.strictEqual(getEl('prop-edit-cue').value, 'invalid-glob/**', '422 save-proposal-edit preserves user-typed cue');
+  assert.strictEqual(getEl('prop-edit-lesson').value, 'Unsaved proposal lesson text.', '422 save-proposal-edit preserves user-typed lesson');
+  assert.strictEqual(getEl('prop-edit-confidence').value, 'low', '422 save-proposal-edit preserves selected confidence');
+  assert.strictEqual(AceLab.state.editingProposalId, 'prop-1', '422 save-proposal-edit keeps inline proposal editor open');
+
+  getEl('prop-edit-title').value = 'Refined proposal title';
+  getEl('prop-edit-cue').value = 'internal/web/**';
+  getEl('prop-edit-lesson').value = 'Assert exact payloads.';
+  getEl('prop-edit-confidence').value = 'high';
+  clickAction({ action: 'save-proposal-edit', id: 'prop-1' });
+  await flush(14);
+  const propPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/proposals/prop-1');
+  const propPatch = propPatches[propPatches.length - 1];
+  assert(propPatch && propPatch.body.title === 'Refined proposal title' && propPatch.body.cue === 'internal/web/**' && propPatch.body.lesson === 'Assert exact payloads.' && propPatch.body.confidence === 'high', 'save-proposal-edit PATCHes /api/v1/proposals/prop-1 with exact fields');
+  assert(getEl('toast').innerHTML.includes('Proposal updated and re-linted'), 'save-proposal-edit shows toast');
+  assert(getEl('knowledge-host').innerHTML.includes('Refined proposal title') && getEl('knowledge-host').innerHTML.includes('Lint passed'), 'updated proposal rendered with Lint passed');
+
+  clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
+  assert.strictEqual(AceLab.state.knowledgeSubtab, 'facts', 'knowledgeSubtab switched to facts');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#knowledge/facts', 'facts subtab syncs hash to #knowledge/facts');
+  assert(getEl('knowledge-host').innerHTML.includes('Existing verified global fact') && getEl('knowledge-host').innerHTML.includes('Alpha uses pure Go sqlite driver'), 'facts tab renders global and project facts');
+
+  clickAction({ action: 'toggle-add-fact' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-fact-entry"') && getEl('knowledge-host').innerHTML.includes('data-action="submit-add-fact"'), 'toggle-add-fact renders add fact form');
+  // Empty submit-add-fact must fire 0 network calls and avoid leaking placeholder text in error toast.
+  getEl('knowledge-fact-entry').value = '   ';
+  const callsBeforeEmptyFact = calls.length;
+  clickAction({ action: 'submit-add-fact' });
+  await flush(6);
+  assert.strictEqual(calls.length, callsBeforeEmptyFact, 'empty submit-add-fact fires 0 network calls');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Enter a fact statement before saving.'), 'empty submit-add-fact displays validation error toast');
+  assert(!getEl('toast').innerHTML.includes('e.g. testing-discipline') && !getEl('toast').innerHTML.includes('Concise, verified rule') && !getEl('toast').innerHTML.includes('e.g.'), 'empty submit-add-fact error toast does not contain placeholder text');
+
+  getEl('knowledge-fact-scope').value = 'global';
+  getEl('knowledge-fact-entry').value = 'Never swallow errors in tests';
+  getEl('knowledge-fact-cue').value = '*_test.go';
+  getEl('knowledge-fact-kind').value = 'invariant';
+  getEl('knowledge-fact-confidence').value = 'high';
+  clickAction({ action: 'submit-add-fact' });
+  await flush(14);
+  const addFactCall = calls.find(c => c.method === 'POST' && c.url === '/api/v1/knowledge/facts');
+  assert(addFactCall && addFactCall.body.scope === 'global' && addFactCall.body.entry === 'Never swallow errors in tests' && addFactCall.body.cue === '*_test.go' && addFactCall.body.kind === 'invariant' && addFactCall.body.confidence === 'high', 'submit-add-fact POSTs exact payload to /api/v1/knowledge/facts');
+  assert(getEl('toast').innerHTML.includes('Fact added') && getEl('knowledge-host').innerHTML.includes('Never swallow errors in tests'), 'newly added global fact rendered with toast');
+
+  const delFactTarget = { dataset: { action: 'delete-global-fact', id: 'gf-new', armed: '0' }, classList: makeClassList(), innerHTML: '' };
+  const factDeletesBefore = calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/knowledge/global-facts/')).length;
+  clickActionEl(delFactTarget);
+  await flush(6);
+  assert.strictEqual(delFactTarget.dataset.armed, '1', '1st delete-global-fact click arms target');
+  assert(delFactTarget.classList.contains('soft-red') && delFactTarget.innerHTML.includes('Confirm delete'), '1st delete-global-fact updates button to Confirm delete');
+  assert.strictEqual(calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/knowledge/global-facts/')).length, factDeletesBefore, '1st delete-global-fact fires 0 DELETE requests');
+  clickActionEl(delFactTarget);
+  await flush(14);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/knowledge/global-facts/gf-new'), '2nd delete-global-fact calls DELETE /api/v1/knowledge/global-facts/gf-new');
+  assert(getEl('toast').innerHTML.includes('Fact removed') && !getEl('knowledge-host').innerHTML.includes('Never swallow errors in tests'), 'deleted global fact removed from DOM with toast');
+  clickAction({ action: 'knowledge-subtab', subtab: 'rules' });
+  assert.strictEqual(AceLab.state.knowledgeSubtab, 'rules', 'knowledgeSubtab switched to rules');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#knowledge/rules', 'rules subtab syncs hash to #knowledge/rules');
+  const rulesTabHTML = getEl('knowledge-host').innerHTML;
+  assert(rulesTabHTML.includes('<span>Custom</span> · '), 'owner_profile source knowledge_dir renders localized Custom label');
+  assert(/data-rule-name="shared-context"[\s\S]*?<span>shared-context<\/span>\s*<span class="status-pill muted">Config-managed<\/span>/.test(rulesTabHTML), 'config_dir rule renders Config-managed pill');
+  assert(/<span>verify-suite<\/span>\s*<span class="status-pill ok">Trigger OK<\/span>[\s\S]*?<div class="meta-line">Custom<\/div>/.test(rulesTabHTML), 'knowledge_dir skill displays healthy trigger and Custom source');
+  assert(/<span>legacy-helper<\/span>\s*<span class="status-pill warn">Trigger missing<\/span>[\s\S]*?<div class="meta-line">Bundled · Grandfathered<\/div>/.test(rulesTabHTML), 'vendor_skills_dir skill displays missing-trigger Bundled grandfathered skill');
+  assert(!rulesTabHTML.includes('config_dir') && !rulesTabHTML.includes('knowledge_dir') && !rulesTabHTML.includes('vendor_skills_dir'), 'Rules & Hygiene UI never leaks raw config_dir, knowledge_dir, or vendor_skills_dir enums');
+  assert(rulesTabHTML.includes('class="lint-callout err">rules/bad.md [stale_term] Forbidden term found</div>'), 'hygiene lint renders error callout');
+  assert(rulesTabHTML.includes('class="lint-callout">skills/legacy-helper.md [trigger_cue] Missing trigger description</div>'), 'hygiene lint renders warning callout');
+  assert(rulesTabHTML.includes('deprecated-tool') && rulesTabHTML.includes('legacy-helper'), 'hygiene flags render stale terms and grandfathered skills');
+
+  clickAction({ action: 'edit-owner-profile' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-owner-textarea"'), 'edit-owner-profile opens textarea');
+  const newOwnerText = '# Updated Owner Profile\nAlways verify exact outputs.';
+  getEl('knowledge-owner-textarea').value = newOwnerText;
+  inputHandlers.forEach(fn => fn({ target: { id: 'knowledge-owner-textarea', value: newOwnerText } }));
+  assert.strictEqual(getEl('owner-token-live').textContent, Math.ceil(newOwnerText.length / 4) + ' / 800', 'live token budget meter updates on owner profile input');
+  clickAction({ action: 'save-owner-profile' });
+  await flush(14);
+  const ownerPut = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/knowledge/owner-profile');
+  assert(ownerPut && ownerPut.body && ownerPut.body.content === newOwnerText, 'save-owner-profile PUTs updated content');
+  assert(getEl('toast').innerHTML.includes('Owner profile saved') && getEl('knowledge-host').innerHTML.includes('Updated Owner Profile'), 'updated OWNER_PROFILE.md rendered with toast');
+
+  clickAction({ action: 'toggle-add-rule' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-new-rule-name"') && getEl('knowledge-host').innerHTML.includes('id="knowledge-new-rule-content"'), 'toggle-add-rule opens new rule form');
+  // Empty submit-new-rule must fire 0 network calls and never leak placeholder text (e.g. testing-discipline).
+  const callsBeforeEmptyRule = calls.length;
+  clickAction({ action: 'submit-new-rule' });
+  await flush(6);
+  assert.strictEqual(calls.length, callsBeforeEmptyRule, 'empty submit-new-rule fires 0 network calls');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('Enter both a rule name and rule content.'), 'empty submit-new-rule displays validation error toast');
+  assert(!getEl('toast').innerHTML.includes('testing-discipline') && !getEl('toast').innerHTML.includes('e.g.') && !getEl('toast').innerHTML.includes('Write clear, actionable guidelines'), 'empty submit-new-rule error toast does not contain placeholder text');
+  getEl('knowledge-new-rule-name').value = 'draft-only-name';
+  getEl('knowledge-new-rule-content').value = '   ';
+  clickAction({ action: 'submit-new-rule' });
+  await flush(6);
+  assert.strictEqual(calls.length, callsBeforeEmptyRule, 'whitespace-only rule content fires 0 network calls');
+  assert(!getEl('toast').innerHTML.includes('testing-discipline') && !getEl('toast').innerHTML.includes('e.g.'), 'partial-empty submit-new-rule error toast does not contain placeholder text');
+
+  getEl('knowledge-new-rule-name').value = 'verify-exact-outputs';
+  getEl('knowledge-new-rule-content').value = 'Always verify exact outputs in tests.';
+  clickAction({ action: 'submit-new-rule' });
+  await flush(14);
+  const createRulePut = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/knowledge/rules/verify-exact-outputs');
+  assert(createRulePut && createRulePut.body.content === 'Always verify exact outputs in tests.', 'submit-new-rule PUTs /api/v1/knowledge/rules/verify-exact-outputs');
+  const createdRuleHTML = getEl('knowledge-host').innerHTML;
+  assert(getEl('toast').innerHTML.includes('Rule saved') && /data-rule-name="verify-exact-outputs"[\s\S]*?<span>verify-exact-outputs<\/span>\s*<span class="status-pill ok">Custom<\/span>/.test(createdRuleHTML), 'created knowledge_dir rule rendered with Custom pill and toast');
+  assert(!createdRuleHTML.includes('config_dir') && !createdRuleHTML.includes('knowledge_dir') && !createdRuleHTML.includes('vendor_skills_dir'), 'created rule view never leaks raw backend source enum strings');
+
+  clickAction({ action: 'edit-rule', name: 'verify-exact-outputs' });
+  assert(getEl('knowledge-host').innerHTML.includes('id="knowledge-edit-rule-content"'), 'edit-rule opens rule edit textarea');
+  getEl('knowledge-edit-rule-content').value = 'Always verify exact outputs in every test suite.';
+  clickAction({ action: 'save-rule-edit', name: 'verify-exact-outputs' });
+  await flush(14);
+  const rulePuts = calls.filter(c => c.method === 'PUT' && c.url === '/api/v1/knowledge/rules/verify-exact-outputs');
+  assert.strictEqual(rulePuts.length, 2, 'save-rule-edit sends second PUT for rule update');
+  assert.strictEqual(rulePuts[1].body.content, 'Always verify exact outputs in every test suite.', 'save-rule-edit PUTs updated rule content');
+
+  const delRuleTarget = { dataset: { action: 'delete-rule', name: 'verify-exact-outputs', armed: '0' }, classList: makeClassList(), innerHTML: '' };
+  const ruleDeletesBefore = calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/knowledge/rules/')).length;
+  clickActionEl(delRuleTarget);
+  await flush(6);
+  assert.strictEqual(delRuleTarget.dataset.armed, '1', '1st delete-rule arms confirmation');
+  assert.strictEqual(calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/knowledge/rules/')).length, ruleDeletesBefore, '1st delete-rule fires 0 DELETEs');
+  clickActionEl(delRuleTarget);
+  await flush(14);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/knowledge/rules/verify-exact-outputs'), '2nd delete-rule calls DELETE /api/v1/knowledge/rules/verify-exact-outputs');
+  assert(getEl('toast').innerHTML.includes('Rule deleted') && !getEl('knowledge-host').innerHTML.includes('data-rule-name="verify-exact-outputs"'), 'deleted rule removed from DOM with toast');
+
+  // 3. PROFILES VIEW (#profiles-host)
+  clickView('profiles');
+  await flush(14);
+  assert.strictEqual(AceLab.state.view, 'profiles', 'clicking profiles rail switches to profiles view');
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), true, '#bnav-more-btn gets .active on profiles view');
+  const profInitHTML = getEl('profiles-host').innerHTML;
+  assert(profInitHTML.includes('Active Models') && profInitHTML.includes('data-profile-id="prof-primary"') && profInitHTML.includes('Primary Model (eng-alpha)'), 'Profiles view renders 1:1 active model profile');
+  assert(profInitHTML.includes('<details class="profiles-rail-group">') && !profInitHTML.includes('<details class="profiles-rail-group" open>'), 'Base Templates group is collapsed by default');
+  assert(profInitHTML.includes('Base Templates (1)') && profInitHTML.includes('data-profile-id="base-coding"'), 'Base Templates group lists base-coding template');
+  const initSaveMatch = profInitHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(initSaveMatch && /\bdisabled\b/.test(initSaveMatch[0]), 'Save button is disabled when profile has no unsaved edits');
+  assert(!profInitHTML.includes('data-action="profile-reset"'), 'Reset button hidden when profile is not overridden');
+
+  const profPatchesBefore = calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length;
+  clickAction({ action: 'profile-save' }, { disabled: true });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length, profPatchesBefore, 'disabled profile-save sends 0 PATCH requests');
+
+  // Setting handoff_threshold_pct = 0 must not be coerced to 75; profile-save must fire 0 PATCH requests and set state.profileSaveError.
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.handoff_threshold_pct' }, type: 'number', value: '0' } }));
+  assert.strictEqual(AceLab.state.profileDirty, true, 'setting handoff_threshold_pct=0 marks profileDirty=true');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 0, 'handoff_threshold_pct=0 preserved in profileDraft without coercion to 75');
+  clickAction({ action: 'profile-save' });
+  await flush(6);
+  assert.strictEqual(calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/profiles/')).length, profPatchesBefore, 'profile-save with handoff_threshold_pct=0 fires 0 PATCH requests');
+  assert.strictEqual(AceLab.state.profileSaveState, 'error', 'profile-save with handoff_threshold_pct=0 sets profileSaveState=error');
+  assert(typeof AceLab.state.profileSaveError === 'string' && AceLab.state.profileSaveError.includes('1 and 99'), 'profile-save with handoff_threshold_pct=0 sets state.profileSaveError');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('1 and 99'), 'profile-save with handoff_threshold_pct=0 shows error toast');
+  const zeroHandoffHTML = getEl('profiles-host').innerHTML;
+  assert(zeroHandoffHTML.includes('class="profile-note err" role="alert"') && zeroHandoffHTML.includes('data-profile-field="context_policy.handoff_threshold_pct" value="0"'), 'rendered profile editor shows validation error and preserves value="0" without coercing to 75');
+
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.handoff_threshold_pct' }, type: 'number', value: '82' } }));
+  assert.strictEqual(AceLab.state.profileDirty, true, 'editing profile numeric field marks profileDirty=true');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 82, 'profileDraft handoff_threshold_pct updated to 82');
+  const dirtyBarSaveMatch = getEl('profile-save-bar').innerHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(dirtyBarSaveMatch && !/\bdisabled\b/.test(dirtyBarSaveMatch[0]), 'Save button enables immediately on field mutation');
+
+  clickAction({ action: 'profile-seg', profileField: 'workflow_policy.review_strictness', val: 'mandatory' });
+  const dirtyProfHTML = getEl('profiles-host').innerHTML;
+  const dirtyProfSaveMatch = dirtyProfHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(dirtyProfSaveMatch && !/\bdisabled\b/.test(dirtyProfSaveMatch[0]) && dirtyProfHTML.includes('Unsaved changes'), 'Save button enabled with Unsaved changes indicator');
+
+  clickAction({ action: 'profile-save' });
+  await flush(14);
+  const profPatch = calls.find(c => c.method === 'PATCH' && c.url === '/api/v1/profiles/prof-primary');
+  assert(profPatch && profPatch.body.context_policy.handoff_threshold_pct === 82 && profPatch.body.workflow_policy.review_strictness === 'mandatory', 'profile-save PATCHes /api/v1/profiles/prof-primary with mutated fields');
+  assert(getEl('toast').innerHTML.includes('Profile changes saved'), 'profile-save shows toast');
+  const savedProfHTML = getEl('profiles-host').innerHTML;
+  assert(savedProfHTML.includes('Customized') && savedProfHTML.includes('data-action="profile-reset"'), 'saved profile displays Customized pill and Reset button');
+  const savedBtnMatch = savedProfHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(savedBtnMatch && /\bdisabled\b/.test(savedBtnMatch[0]), 'Save button disables again after save');
+
+  clickAction({ action: 'profile-reset' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'DELETE' && c.url === '/api/v1/profiles/prof-primary/override'), 'profile-reset calls DELETE /api/v1/profiles/prof-primary/override');
+  assert(getEl('toast').innerHTML.includes('Profile reset to config defaults'), 'profile-reset shows toast');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 75, 'profile-reset restores baseline handoff_threshold_pct');
+  assert(!getEl('profiles-host').innerHTML.includes('data-action="profile-reset"'), 'Reset button hides after override reset');
+
+  clickAction({ action: 'profiles-subtab', subtab: 'engines' });
+  const enginesHTML = getEl('profiles-host').innerHTML;
+  assert(enginesHTML.includes('Engines &amp; Role Audits') && enginesHTML.includes('Active Feature Slot Overrides') && enginesHTML.includes('model-primary'), 'Engines subtab renders heading and slot overrides');
+  assert(enginesHTML.includes('eng-alpha') && enginesHTML.includes('Mid-turn steer') && enginesHTML.includes('Session fork: Supported') && enginesHTML.includes('Pre-tool hook: Supported'), 'Engines subtab displays full capability labels for eng-alpha');
+  assert(enginesHTML.includes('eng-beta') && enginesHTML.includes('Queue only') && enginesHTML.includes('Session fork: Not supported') && enginesHTML.includes('Pre-tool hook: Not supported'), 'Engines subtab displays capability labels for eng-beta');
+  assert(enginesHTML.includes('Role Compatibility Audits') && enginesHTML.includes('implementer') && enginesHTML.includes('<span class="status-pill ok">Passed</span>'), 'Engines subtab displays passed role audit');
+  assert(enginesHTML.includes('reviewer') && enginesHTML.includes('<span class="status-pill warn">Warning</span>') && enginesHTML.includes('Engine lacks pre-tool hook'), 'Engines subtab displays warning role audit');
+  clickAction({ action: 'profiles-subtab', subtab: 'profiles' });
+
+  // 4. PHONE MORE MENU, QUICK PALETTE & EN/JA LOCALIZATION
+  AceLab.switchView('settings');
+  await flush(10);
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), true, '#bnav-more-btn gets .active on settings view');
+  AceLab.switchView('chat');
+  assert.strictEqual(getEl('bnav-more-btn').classList.contains('active'), false, '#bnav-more-btn removes .active on chat view');
+
+  clickAction({ action: 'open-more-nav' });
+  const popHost = getEl('popover-host');
+  assert.strictEqual(popHost.hidden, false, 'open-more-nav opens #popover-host');
+  assert.strictEqual(AceLab.state.popover.kind, 'more-nav', 'popover kind is more-nav');
+  assert(popHost.innerHTML.includes('data-action="more-nav-select" data-view="knowledge"') && popHost.innerHTML.includes('>Knowledge<'), 'More menu includes Knowledge item');
+  assert(popHost.innerHTML.includes('data-action="more-nav-select" data-view="profiles"') && popHost.innerHTML.includes('>Profiles<'), 'More menu includes Profiles item');
+  assert(popHost.innerHTML.includes('data-action="more-nav-select" data-view="settings"') && popHost.innerHTML.includes('>Settings<'), 'More menu includes Settings item');
+
+  clickAction({ action: 'more-nav-select', view: 'knowledge' });
+  await flush(10);
+  assert.strictEqual(popHost.hidden, true, 'more-nav-select closes popover');
+  assert.strictEqual(AceLab.state.view, 'knowledge', 'more-nav-select switches to selected view');
+
+  await AceLab.openModal('palette');
+  const paletteHTML = getEl('modal-box').innerHTML;
+  assert(paletteHTML.includes('data-action="palette-cmd" data-cmd="tasks"') && paletteHTML.includes('Open Scheduled Tasks'), 'Quick Palette includes tasks command');
+  assert(paletteHTML.includes('data-action="palette-cmd" data-cmd="knowledge"') && paletteHTML.includes('Open Knowledge'), 'Quick Palette includes knowledge command');
+  assert(paletteHTML.includes('data-action="palette-cmd" data-cmd="profiles"') && paletteHTML.includes('Open Model Profiles'), 'Quick Palette includes profiles command');
+
+  clickAction({ action: 'palette-cmd', cmd: 'tasks' });
+  assert.strictEqual(AceLab.state.view, 'tasks', 'palette tasks command switches to tasks view');
+  assert.strictEqual(AceLab.state.modalKind, null, 'palette tasks command closes modal');
+  await AceLab.openModal('palette');
+  clickAction({ action: 'palette-cmd', cmd: 'knowledge' });
+  assert.strictEqual(AceLab.state.view, 'knowledge', 'palette knowledge command switches to knowledge view');
+  await AceLab.openModal('palette');
+  clickAction({ action: 'palette-cmd', cmd: 'profiles' });
+  assert.strictEqual(AceLab.state.view, 'profiles', 'palette profiles command switches to profiles view');
+
+  // Dynamic I18N preservation (P0-1): set active session & project filter, then switch ui_language via patchSettings
+  // and verify active views re-render in place without clobbering #hdr-title or #project-filter-label.
+  AceLab.state.draft = null;
+  AceLab.state.currentSessionId = 'sess-active-1';
+  AceLab.state.currentSession = {
+    id: 'sess-active-1',
+    title: 'Release Triage Session',
+    primary_project_id: 'proj-alpha',
+    monogram: 'ALP',
+    display_name: 'Alpha Repo',
+    accent_token: 'aqua',
+    attention_state: 'idle'
+  };
+  AceLab.state.projectFilter = 'ALP';
+  AceLab.renderHeader();
+  AceLab.renderSidebar();
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'active session title rendered in #hdr-title');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '', 'active project filter rendered in #project-filter-label');
+  assert.strictEqual(getEl('hdr-title').hasAttribute('data-i18n'), false, 'index.html #hdr-title must not carry static data-i18n');
+  assert.strictEqual(getEl('project-filter-label').hasAttribute('data-i18n'), false, 'index.html #project-filter-label must not carry static data-i18n');
+
+  // Switch to Tasks in English, then patch ui_language=ja and assert in-place re-render without calling switchView again.
+  AceLab.switchView('tasks');
+  await flush(10);
+  assert(getEl('tasks-host').innerHTML.includes('Scheduled Tasks'), 'Tasks view renders English heading before locale switch');
+
+  await AceLab.patchSettings({ ui_language: 'ja' });
+  await flush(10);
+  assert.strictEqual(AceLab.resolveEffectiveLocale(AceLab.state.settings.ui_language), 'ja', 'effective locale switches to ja');
+  assert.strictEqual(getEl('bnav-sessions-label').textContent, 'セッション', 'static data-i18n chrome updates to Japanese');
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'patchSettings({ui_language:"ja"}) preserves active session #hdr-title instead of clobbering to New draft');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '' && !getEl('project-filter-label').innerHTML.includes('All projects') && !getEl('project-filter-label').innerHTML.includes('すべてのプロジェクト'), 'patchSettings({ui_language:"ja"}) preserves active #project-filter-label instead of clobbering to All projects');
+
+  const jaTasksHTML = getEl('tasks-host').innerHTML;
+  assert(jaTasksHTML.includes('定期タスク') && jaTasksHTML.includes('メンテナンス GC を実行') && jaTasksHTML.includes('タスク総数'), 'Tasks view re-renders in place to Japanese on patchSettings({ui_language:"ja"})');
+
+  // Non-locale settings patch also runs applyLanguageToDOM without refreshLocalizedViews; dynamic chrome must stay intact.
+  await AceLab.patchSettings({ code_wrap: true });
+  await flush(8);
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'non-locale patchSettings preserves #hdr-title');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '', 'non-locale patchSettings preserves #project-filter-label');
+
+  AceLab.switchView('knowledge', { subtab: 'proposals' });
+  await flush(10);
+  const jaKnowledgeProposalsHTML = getEl('knowledge-host').innerHTML;
+  assert(jaKnowledgeProposalsHTML.includes('ナレッジ') && jaKnowledgeProposalsHTML.includes('提案') && jaKnowledgeProposalsHTML.includes('ファクト') && jaKnowledgeProposalsHTML.includes('ルールと衛生') && jaKnowledgeProposalsHTML.includes('振り返り抽出'), 'Knowledge proposals view renders Japanese headings when ui_language=ja');
+
+  clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
+  assert(getEl('knowledge-host').innerHTML.includes('グローバルファクト'), 'Knowledge facts subtab renders Japanese heading');
+  clickAction({ action: 'knowledge-subtab', subtab: 'rules' });
+  const jaKnowledgeRulesHTML = getEl('knowledge-host').innerHTML;
+  assert(jaKnowledgeRulesHTML.includes('オーナープロファイル') && jaKnowledgeRulesHTML.includes('常駐ルール'), 'Knowledge rules subtab renders Japanese headings');
+  assert(!jaKnowledgeRulesHTML.includes('config_dir') && !jaKnowledgeRulesHTML.includes('knowledge_dir') && !jaKnowledgeRulesHTML.includes('vendor_skills_dir'), 'Japanese Knowledge rules view never leaks raw backend source enums');
+
+  // Verify Knowledge view re-renders in place back to English while preserving #hdr-title and #project-filter-label.
+  await AceLab.patchSettings({ ui_language: 'en' });
+  await flush(10);
+  assert(getEl('knowledge-host').innerHTML.includes('Standing Rules') && getEl('knowledge-host').innerHTML.includes('Owner Profile'), 'Knowledge view re-renders in place to English on patchSettings({ui_language:"en"})');
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'switching back to en preserves #hdr-title');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '', 'switching back to en preserves #project-filter-label');
+
+  // Switch to Profiles in English, then patch ui_language=ja and verify in-place Japanese re-render.
+  AceLab.switchView('profiles');
+  await flush(10);
+  assert(getEl('profiles-host').innerHTML.includes('Active Models'), 'Profiles view renders English before in-place ja switch');
+  await AceLab.patchSettings({ ui_language: 'ja' });
+  await flush(10);
+  const jaProfilesHTML = getEl('profiles-host').innerHTML;
+  assert(jaProfilesHTML.includes('動作プロファイル') && jaProfilesHTML.includes('エンジンとロール監査') && jaProfilesHTML.includes('使用中のモデル') && jaProfilesHTML.includes('ベーステンプレート') && jaProfilesHTML.includes('ファイル編集と安全性'), 'Profiles view re-renders in place to Japanese on patchSettings({ui_language:"ja"})');
+  assert.strictEqual(getEl('hdr-title').textContent, 'Release Triage Session', 'Profiles in-place ja switch preserves #hdr-title');
+  assert(getEl('project-filter-label').innerHTML.includes('Alpha Repo') && getEl('project-filter-label').textContent === '', 'Profiles in-place ja switch preserves #project-filter-label');
+
+  clickAction({ action: 'open-more-nav' });
+  assert(getEl('popover-host').innerHTML.includes('ナレッジ') && getEl('popover-host').innerHTML.includes('プロファイル') && getEl('popover-host').innerHTML.includes('設定'), 'Phone More menu renders Japanese labels when ui_language=ja');
+
+  // Quick Palette JA chrome & live command filtering (P1-8).
+  await AceLab.openModal('palette');
+  const jaPaletteHTML = getEl('modal-box').innerHTML;
+  assert(jaPaletteHTML.includes('クイックパレット (Ctrl+K)'), 'Quick Palette renders Japanese title under ja');
+  assert(jaPaletteHTML.includes('placeholder="セッションやコマンドを検索…"'), 'Quick Palette renders Japanese search placeholder under ja');
+  assert(jaPaletteHTML.includes('アーカイブ済みも検索に含める') && jaPaletteHTML.includes('フローワーカーセッションを非表示'), 'Quick Palette renders Japanese checkbox labels under ja');
+  assert(jaPaletteHTML.includes('コマンド') && jaPaletteHTML.includes('モデルプロファイルを開く'), 'Quick Palette renders Japanese commands heading and labels under ja');
+
+  const paletteCmdBtns = getEl('modal-box').querySelectorAll('[data-action="palette-cmd"]');
+  assert(paletteCmdBtns.length >= 10, 'Quick Palette renders command buttons for live filtering');
+  getEl('palette-search').value = 'profiles';
+  inputHandlers.forEach(fn => fn({ target: getEl('palette-search') }));
+  await flush(10);
+  const profilesCmdBtn = paletteCmdBtns.find(b => b.dataset.cmd === 'profiles');
+  assert(profilesCmdBtn && profilesCmdBtn.hidden === false, 'typing "profiles" into #palette-search keeps data-cmd="profiles" visible');
+  const unrelatedPaletteBtns = paletteCmdBtns.filter(b => b.dataset.cmd !== 'profiles');
+  assert(unrelatedPaletteBtns.length > 0 && unrelatedPaletteBtns.every(b => b.hidden === true), 'typing "profiles" into #palette-search hides all unrelated palette-cmd buttons');
+  assert.strictEqual(getEl('palette-commands-label').hidden, false, 'COMMANDS section label stays visible when matching command exists');
+  assert(getEl('palette-sessions').innerHTML.includes('一致するセッションがありません。'), 'Quick Palette renders Japanese empty sessions state under ja');
+
+  getEl('palette-search').value = 'no-matching-palette-cmd';
+  inputHandlers.forEach(fn => fn({ target: getEl('palette-search') }));
+  await flush(10);
+  assert(paletteCmdBtns.every(b => b.hidden === true), 'non-matching palette query hides all palette-cmd buttons');
+  assert.strictEqual(getEl('palette-commands-label').hidden, true, 'COMMANDS section label hides when 0 commands match');
+
+  getEl('palette-search').value = '';
+  inputHandlers.forEach(fn => fn({ target: getEl('palette-search') }));
+  await flush(10);
+  assert(paletteCmdBtns.every(b => b.hidden === false), 'clearing #palette-search restores visibility of all palette-cmd buttons');
+  assert.strictEqual(getEl('palette-commands-label').hidden, false, 'clearing #palette-search restores COMMANDS section label');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "tasks_knowledge_profiles_overhaul_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write tasks_knowledge_profiles_overhaul_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath, indexPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA Tasks/Knowledge/Profiles overhaul test failed: %v\n%s", cerr, string(out))
 	}
 }

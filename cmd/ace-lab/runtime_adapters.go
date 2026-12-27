@@ -102,6 +102,14 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 }
 
 func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBin string) (acp.SessionConfig, bool) {
+	return newDaemonReviewerBaseConfigWithProfile(bundle, configDir, ipcSock, aceBin, nil)
+}
+
+func newDaemonReviewerBaseConfigWithProfile(
+	bundle config.Bundle,
+	configDir, ipcSock, aceBin string,
+	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
+) (acp.SessionConfig, bool) {
 	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
 	if !ok || strings.TrimSpace(binding.Engine) == "" {
 		return acp.SessionConfig{}, false
@@ -111,6 +119,9 @@ func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBi
 		return acp.SessionConfig{}, false
 	}
 	prof := bundle.Profiles[binding.BehaviorProfile]
+	if profileProvider != nil {
+		prof = profileProvider(binding.BehaviorProfile, binding.Engine, binding.Model)
+	}
 	prof.EditStrategy.Mode = "read_only"
 	prof.EditStrategy.MaxSingleEditLines = 0
 	effort := resolveRoleDefaultEffort(&bundle, binding)
@@ -155,33 +166,121 @@ func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBi
 	}, true
 }
 
-func newDaemonFlowSelector(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) gate.Selector {
+type daemonFlowSelector struct {
+	bundle    config.Bundle
+	mgr       *acp.WorkerManager
+	mcpSrv    *mcp.Server
+	configDir string
+	ipcSock   string
+	aceBin    string
+
+	mu              sync.Mutex
+	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile
+}
+
+var _ gate.Selector = (*daemonFlowSelector)(nil)
+
+func (s *daemonFlowSelector) SetProfileProvider(fn func(profileID, engineID, modelID string) config.ModelBehaviorProfile) {
+	if s == nil {
+		return
+	}
+	s.mu.Lock()
+	s.profileProvider = fn
+	s.mu.Unlock()
+}
+
+func (s *daemonFlowSelector) Select(ctx context.Context, req gate.SelectionRequest) (gate.SelectionResult, error) {
+	if s == nil || s.mgr == nil {
+		return gate.SelectionResult{}, errors.New("daemon: nil acp worker manager for flow selector")
+	}
+	s.mu.Lock()
+	profProvider := s.profileProvider
+	s.mu.Unlock()
+	baseCfg, ok := newDaemonReviewerBaseConfigWithProfile(s.bundle, s.configDir, s.ipcSock, s.aceBin, profProvider)
+	if !ok {
+		return gate.SelectionResult{}, errors.New("daemon: missing reviewer role binding for flow selector")
+	}
+	inner := &gate.ACPAnonymousSelector{
+		Manager: s.mgr,
+		MCP:     s.mcpSrv,
+		BaseCfg: baseCfg,
+	}
+	return inner.Select(ctx, req)
+}
+
+func newDaemonFlowSelector(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) *daemonFlowSelector {
 	if mgr == nil {
 		return nil
 	}
-	baseCfg, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin)
-	if !ok {
+	if _, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin); !ok {
 		return nil
 	}
-	return &gate.ACPAnonymousSelector{
-		Manager: mgr,
-		MCP:     mcpSrv,
-		BaseCfg: baseCfg,
+	return &daemonFlowSelector{
+		bundle:    bundle,
+		mgr:       mgr,
+		mcpSrv:    mcpSrv,
+		configDir: configDir,
+		ipcSock:   ipcSock,
+		aceBin:    aceBin,
 	}
 }
 
-func newDaemonReviewer(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) gate.Reviewer {
+type daemonReviewer struct {
+	bundle    config.Bundle
+	mgr       *acp.WorkerManager
+	mcpSrv    *mcp.Server
+	configDir string
+	ipcSock   string
+	aceBin    string
+
+	mu              sync.Mutex
+	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile
+}
+
+var _ gate.Reviewer = (*daemonReviewer)(nil)
+
+func (r *daemonReviewer) SetProfileProvider(fn func(profileID, engineID, modelID string) config.ModelBehaviorProfile) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	r.profileProvider = fn
+	r.mu.Unlock()
+}
+
+func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (gate.ReviewerResponse, error) {
+	if r == nil || r.mgr == nil {
+		return gate.ReviewerResponse{}, errors.New("daemon: nil acp worker manager for reviewer")
+	}
+	r.mu.Lock()
+	profProvider := r.profileProvider
+	r.mu.Unlock()
+	baseCfg, ok := newDaemonReviewerBaseConfigWithProfile(r.bundle, r.configDir, r.ipcSock, r.aceBin, profProvider)
+	if !ok {
+		return gate.ReviewerResponse{}, errors.New("daemon: missing reviewer role binding for reviewer")
+	}
+	inner := &gate.ACPReviewer{
+		Manager: r.mgr,
+		MCP:     r.mcpSrv,
+		BaseCfg: baseCfg,
+	}
+	return inner.Review(ctx, req)
+}
+
+func newDaemonReviewer(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) *daemonReviewer {
 	if mgr == nil {
 		return nil
 	}
-	baseCfg, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin)
-	if !ok {
+	if _, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin); !ok {
 		return nil
 	}
-	return &gate.ACPReviewer{
-		Manager: mgr,
-		MCP:     mcpSrv,
-		BaseCfg: baseCfg,
+	return &daemonReviewer{
+		bundle:    bundle,
+		mgr:       mgr,
+		mcpSrv:    mcpSrv,
+		configDir: configDir,
+		ipcSock:   ipcSock,
+		aceBin:    aceBin,
 	}
 }
 
@@ -358,6 +457,7 @@ type daemonFlowAgentRunner struct {
 
 	mu               sync.Mutex
 	settingsProvider func() config.UserSettings
+	profileProvider  func(profileID, engineID, modelID string) config.ModelBehaviorProfile
 	tokens           map[string]string
 	activeBindings   map[string]flowBindingSnapshot
 }
@@ -390,16 +490,62 @@ func (d *daemonFlowAgentRunner) SetSettingsProvider(fn func() config.UserSetting
 	d.mu.Unlock()
 }
 
+func (d *daemonFlowAgentRunner) SetProfileProvider(fn func(profileID, engineID, modelID string) config.ModelBehaviorProfile) {
+	if d == nil {
+		return
+	}
+	d.mu.Lock()
+	d.profileProvider = fn
+	d.mu.Unlock()
+}
+
 func (d *daemonFlowAgentRunner) resolveFlowBindingSnapshot() (flowBindingSnapshot, bool) {
 	d.mu.Lock()
 	provider := d.settingsProvider
+	profProvider := d.profileProvider
 	d.mu.Unlock()
 
-	var binding config.RoleBinding
-	var ok bool
+	var (
+		binding     config.RoleBinding
+		ok          bool
+		resolvedKey [3]string
+		resolved    config.ModelBehaviorProfile
+		hasResolved bool
+	)
 	if provider != nil {
+		settings := provider()
+		effBundle := d.bundle
+		if profProvider != nil {
+			if ov, hasOv := settings.FeatureModels[config.FeatureSlotFlowAgent]; hasOv && strings.TrimSpace(ov.Model) != "" {
+				eng := strings.TrimSpace(ov.Engine)
+				mod := strings.TrimSpace(ov.Model)
+				profID := strings.TrimSpace(ov.BehaviorProfile)
+				if cat, hasCat := d.bundle.FindModelCatalogEntry(eng, mod); hasCat {
+					if eng == "" {
+						eng = strings.TrimSpace(cat.Engine)
+					}
+					if profID == "" {
+						profID = strings.TrimSpace(cat.BehaviorProfile)
+					}
+				}
+				if profID != "" {
+					if _, exists := d.bundle.Profiles[profID]; exists {
+						p := profProvider(profID, eng, mod)
+						effProfiles := make(map[string]config.ModelBehaviorProfile, len(d.bundle.Profiles))
+						for k, v := range d.bundle.Profiles {
+							effProfiles[k] = v
+						}
+						effProfiles[profID] = p
+						effBundle.Profiles = effProfiles
+						resolvedKey = [3]string{profID, eng, mod}
+						resolved = p
+						hasResolved = true
+					}
+				}
+			}
+		}
 		var eff config.RoleBinding
-		eff, _, _, _, ok = config.ResolveFeatureBinding(&d.bundle, provider(), config.FeatureSlotFlowAgent)
+		eff, _, _, _, ok = config.ResolveFeatureBinding(&effBundle, settings, config.FeatureSlotFlowAgent)
 		if ok {
 			binding = eff
 		}
@@ -410,10 +556,19 @@ func (d *daemonFlowAgentRunner) resolveFlowBindingSnapshot() (flowBindingSnapsho
 			return flowBindingSnapshot{}, false
 		}
 	}
+	var prof config.ModelBehaviorProfile
+	switch {
+	case hasResolved && resolvedKey == [3]string{binding.BehaviorProfile, binding.Engine, binding.Model}:
+		prof = resolved
+	case profProvider != nil:
+		prof = profProvider(binding.BehaviorProfile, binding.Engine, binding.Model)
+	default:
+		prof = d.bundle.Profiles[binding.BehaviorProfile]
+	}
 	return flowBindingSnapshot{
 		binding: binding,
 		engSpec: d.bundle.Engines.Engines[binding.Engine],
-		prof:    d.bundle.Profiles[binding.BehaviorProfile],
+		prof:    prof,
 		effort:  resolveRoleDefaultEffort(&d.bundle, binding),
 	}, true
 }

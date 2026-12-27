@@ -256,7 +256,7 @@ func (s *Server) replaySessionForRewind(ctx context.Context, sessionID string, u
 		return err
 	}
 	pruneAfter := 4
-	if prof, ok := s.bundle.Profiles[row.BehaviorProfileID]; ok && prof.ContextPolicy.PruneAfterTurns > 0 {
+	if prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID); prof.ContextPolicy.PruneAfterTurns > 0 {
 		pruneAfter = prof.ContextPolicy.PruneAfterTurns
 	}
 	pruned, perr := acp.PruneHistoryStage1(ctx, turns, uptoTurn+1, pruneAfter, s.blobs, s.store, s.clock.Now().Unix())
@@ -360,7 +360,7 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 		return handoffResult{}, err
 	}
 	pruneAfter := 4
-	if prof, ok := s.bundle.Profiles[row.BehaviorProfileID]; ok && prof.ContextPolicy.PruneAfterTurns > 0 {
+	if prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID); prof.ContextPolicy.PruneAfterTurns > 0 {
 		pruneAfter = prof.ContextPolicy.PruneAfterTurns
 	}
 	nowUnix := s.clock.Now().Unix()
@@ -378,7 +378,7 @@ func (s *Server) performHandoff(ctx context.Context, id string) (handoffResult, 
 		}
 		if ok {
 			if engSpec, eok := s.bundle.Engines.Engines[archBinding.Engine]; eok {
-				archProf := s.bundle.Profiles[archBinding.BehaviorProfile]
+				archProf := s.EffectiveProfile(archBinding.BehaviorProfile, archBinding.Engine, archBinding.Model)
 				archEffort := strings.TrimSpace(archBinding.DefaultEffort)
 				if archEffort == "" {
 					archEffort = s.resolveDefaultEffort(archBinding.Engine, archBinding.Model, &archBinding)

@@ -1,6 +1,7 @@
 package knowledge
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/procutil"
 )
@@ -20,6 +22,7 @@ var (
 )
 
 const (
+	knowledgeLockFileName         = ".knowledge.lock"
 	repositoryFactsHypothesisNote = "Note: Treat past repository observations below as hypotheses to re-verify against current code."
 	interactiveLearningDiscipline = "## Operational Learning Discipline\nWhen the user states a standing operational rule, corrects a workflow mistake, establishes a reusable pitfall avoidance, or when adversarial code reviews uncover a durable recurring mistake, record it automatically as a concise single-line entry via MCP ace_fact_append (use scope=\"global\" for cross-project operator rules and workflow habits, scope=\"project\" for repository-specific verified facts, and kind=\"review_lesson\" for durable recurring mistakes found in adversarial code reviews; never record secrets or temporary /tmp paths)."
 )
@@ -64,7 +67,7 @@ func LoadSessionKnowledge(knowledgeDir, configDir, worktreePath string) (LoadedK
 	}
 
 	if strings.TrimSpace(worktreePath) != "" {
-		rawProj, perr := readOptionalFile(filepath.Join(worktreePath, filepath.FromSlash(FactsFileRelPath)))
+		rawProj, perr := readProjectFactsFile(worktreePath)
 		if perr != nil {
 			return loaded, fmt.Errorf("knowledge: read project facts: %w", perr)
 		}
@@ -632,7 +635,7 @@ func copyDirForStaging(srcDir, dstDir string) error {
 		if err != nil {
 			return fmt.Errorf("knowledge: rel %s for staging: %w", srcPath, err)
 		}
-		if rel == "." {
+		if rel == "." || rel == knowledgeLockFileName {
 			return nil
 		}
 		dstPath := filepath.Join(dstDir, rel)
@@ -775,7 +778,7 @@ func rewriteStagedLintPaths(report *LintReport, stageDir, absKnow string) {
 // WriteOwnerProfile validates content via a full staged LintKnowledgeDir check (enforcing
 // OWNER_PROFILE <= 800 tokens, joint always-on <= 2400 tokens across knowledgeDir + non-shadowed
 // configDir fallbacks, stale terms, secret markers, /tmp/ paths, and relative links) and
-// atomically commits <knowledgeDir>/OWNER_PROFILE.md.
+// atomically commits <knowledgeDir>/OWNER_PROFILE.md under .knowledge.lock.
 func WriteOwnerProfile(knowledgeDir, configDir, content string, opts LinterOptions) error {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return ErrKnowledgeDirUnset
@@ -791,39 +794,61 @@ func WriteOwnerProfile(knowledgeDir, configDir, content string, opts LinterOptio
 	if err != nil {
 		return err
 	}
-	ownerPath := filepath.Join(absKnow, "OWNER_PROFILE.md")
-	if knowExists {
-		if _, ferr := verifyChildFileNotSymlink(evalRoot, ownerPath); ferr != nil {
-			return ferr
-		}
-	}
-
-	if err := validateStagedKnowledgeMutation(absKnow, knowExists, configDir, opts, func(stageDir string) error {
-		return writeStageFile(filepath.Join(stageDir, "OWNER_PROFILE.md"), content)
-	}); err != nil {
-		return err
-	}
-
 	if !knowExists {
 		if merr := os.MkdirAll(absKnow, 0o700); merr != nil {
 			return fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
 		}
+		_, evalRoot, err = verifyKnowledgeDirNotSymlink(absKnow)
+		if err != nil {
+			return err
+		}
 	}
-	_, lockedRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
-	if err != nil {
-		return err
+	lockPath := filepath.Join(absKnow, knowledgeLockFileName)
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, lockPath); lerr != nil {
+		return lerr
 	}
-	if _, ferr := verifyChildFileNotSymlink(lockedRoot, ownerPath); ferr != nil {
+	ownerPath := filepath.Join(absKnow, "OWNER_PROFILE.md")
+	if _, ferr := verifyChildFileNotSymlink(evalRoot, ownerPath); ferr != nil {
 		return ferr
 	}
-	if werr := procutil.WriteFileAtomic(ownerPath, ".ace-owner-profile-*.tmp", []byte(content), 0o644); werr != nil {
-		return fmt.Errorf("knowledge: %w", werr)
-	}
-	return nil
+
+	return gitlock.WithFileLock(context.Background(), lockPath, func() error {
+		lockedExists, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow)
+		if verr != nil {
+			return verr
+		}
+		if lockedExists {
+			if _, ferr := verifyChildFileNotSymlink(lockedRoot, ownerPath); ferr != nil {
+				return ferr
+			}
+		}
+		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, func(stageDir string) error {
+			return writeStageFile(filepath.Join(stageDir, "OWNER_PROFILE.md"), content)
+		}); err != nil {
+			return err
+		}
+		if !lockedExists {
+			if merr := os.MkdirAll(absKnow, 0o700); merr != nil {
+				return fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
+			}
+		}
+		_, lockedRoot, verr = verifyKnowledgeDirNotSymlink(absKnow)
+		if verr != nil {
+			return verr
+		}
+		if _, ferr := verifyChildFileNotSymlink(lockedRoot, ownerPath); ferr != nil {
+			return ferr
+		}
+		if werr := procutil.WriteFileAtomic(ownerPath, ".ace-owner-profile-*.tmp", []byte(content), 0o644); werr != nil {
+			return fmt.Errorf("knowledge: %w", werr)
+		}
+		return nil
+	})
 }
 
 // WriteRule validates name and content via a full staged LintKnowledgeDir check, ensures
-// <knowledgeDir>/rules/ exists, and atomically commits <knowledgeDir>/rules/<name>.md.
+// <knowledgeDir>/rules/ exists, and atomically commits <knowledgeDir>/rules/<name>.md
+// under .knowledge.lock.
 func WriteRule(knowledgeDir, configDir, name, content string, opts LinterOptions) error {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return ErrKnowledgeDirUnset
@@ -843,59 +868,86 @@ func WriteRule(knowledgeDir, configDir, name, content string, opts LinterOptions
 	if err != nil {
 		return err
 	}
-	rulesDir := filepath.Join(absKnow, "rules")
-	rulePath := filepath.Join(rulesDir, cleanName+".md")
-	if knowExists {
-		rulesExists, derr := verifyChildDirNotSymlink(evalRoot, rulesDir)
-		if derr != nil {
-			return derr
-		}
-		if rulesExists {
-			if _, ferr := verifyChildFileNotSymlink(evalRoot, rulePath); ferr != nil {
-				return ferr
-			}
-		}
-	}
-
-	if err := validateStagedKnowledgeMutation(absKnow, knowExists, configDir, opts, func(stageDir string) error {
-		return writeStageFile(filepath.Join(stageDir, "rules", cleanName+".md"), content)
-	}); err != nil {
-		return err
-	}
-
 	if !knowExists {
 		if merr := os.MkdirAll(absKnow, 0o700); merr != nil {
 			return fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
 		}
-	}
-	_, lockedRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
-	if err != nil {
-		return err
-	}
-	rulesExists, err := verifyChildDirNotSymlink(lockedRoot, rulesDir)
-	if err != nil {
-		return err
-	}
-	if !rulesExists {
-		if merr := os.MkdirAll(rulesDir, 0o755); merr != nil {
-			return fmt.Errorf("knowledge: mkdir rules dir: %w", merr)
+		_, evalRoot, err = verifyKnowledgeDirNotSymlink(absKnow)
+		if err != nil {
+			return err
 		}
-		if _, verr := verifyChildDirNotSymlink(lockedRoot, rulesDir); verr != nil {
+	}
+	lockPath := filepath.Join(absKnow, knowledgeLockFileName)
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, lockPath); lerr != nil {
+		return lerr
+	}
+	rulesDir := filepath.Join(absKnow, "rules")
+	rulePath := filepath.Join(rulesDir, cleanName+".md")
+	rulesExists, derr := verifyChildDirNotSymlink(evalRoot, rulesDir)
+	if derr != nil {
+		return derr
+	}
+	if rulesExists {
+		if _, ferr := verifyChildFileNotSymlink(evalRoot, rulePath); ferr != nil {
+			return ferr
+		}
+	}
+
+	return gitlock.WithFileLock(context.Background(), lockPath, func() error {
+		lockedExists, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow)
+		if verr != nil {
 			return verr
 		}
-	}
-	if _, ferr := verifyChildFileNotSymlink(lockedRoot, rulePath); ferr != nil {
-		return ferr
-	}
-	if werr := procutil.WriteFileAtomic(rulePath, ".ace-rule-*.tmp", []byte(content), 0o644); werr != nil {
-		return fmt.Errorf("knowledge: %w", werr)
-	}
-	return nil
+		if lockedExists {
+			rExists, rerr := verifyChildDirNotSymlink(lockedRoot, rulesDir)
+			if rerr != nil {
+				return rerr
+			}
+			if rExists {
+				if _, ferr := verifyChildFileNotSymlink(lockedRoot, rulePath); ferr != nil {
+					return ferr
+				}
+			}
+		}
+		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, func(stageDir string) error {
+			return writeStageFile(filepath.Join(stageDir, "rules", cleanName+".md"), content)
+		}); err != nil {
+			return err
+		}
+		if !lockedExists {
+			if merr := os.MkdirAll(absKnow, 0o700); merr != nil {
+				return fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
+			}
+		}
+		_, lockedRoot, verr = verifyKnowledgeDirNotSymlink(absKnow)
+		if verr != nil {
+			return verr
+		}
+		rExists, rerr := verifyChildDirNotSymlink(lockedRoot, rulesDir)
+		if rerr != nil {
+			return rerr
+		}
+		if !rExists {
+			if merr := os.MkdirAll(rulesDir, 0o755); merr != nil {
+				return fmt.Errorf("knowledge: mkdir rules dir: %w", merr)
+			}
+			if _, verr := verifyChildDirNotSymlink(lockedRoot, rulesDir); verr != nil {
+				return verr
+			}
+		}
+		if _, ferr := verifyChildFileNotSymlink(lockedRoot, rulePath); ferr != nil {
+			return ferr
+		}
+		if werr := procutil.WriteFileAtomic(rulePath, ".ace-rule-*.tmp", []byte(content), 0o644); werr != nil {
+			return fmt.Errorf("knowledge: %w", werr)
+		}
+		return nil
+	})
 }
 
-// DeleteRule removes <knowledgeDir>/rules/<name>.md after verifying symlink safety and
-// running a staged full-directory lint (restoring any <configDir>/rules/<name>.md fallback
-// in staging so broken links or budget regressions fail cleanly with 0 disk mutations).
+// DeleteRule removes <knowledgeDir>/rules/<name>.md under .knowledge.lock after verifying symlink
+// safety and running a staged full-directory lint (restoring any <configDir>/rules/<name>.md
+// fallback in staging so broken links or budget regressions fail cleanly with 0 disk mutations).
 // Returns revertedToConfig=true when a <configDir> fallback rule remains active.
 func DeleteRule(knowledgeDir, configDir, name string, opts LinterOptions) (revertedToConfig bool, err error) {
 	if strings.TrimSpace(knowledgeDir) == "" {
@@ -936,6 +988,10 @@ func DeleteRule(knowledgeDir, configDir, name string, opts LinterOptions) (rever
 	if !knowExists {
 		return false, missingErr()
 	}
+	lockPath := filepath.Join(absKnow, knowledgeLockFileName)
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, lockPath); lerr != nil {
+		return false, lerr
+	}
 	rulesDir := filepath.Join(absKnow, "rules")
 	rulesExists, err := verifyChildDirNotSymlink(evalRoot, rulesDir)
 	if err != nil {
@@ -953,35 +1009,65 @@ func DeleteRule(knowledgeDir, configDir, name string, opts LinterOptions) (rever
 		return false, missingErr()
 	}
 
-	if err := validateStagedKnowledgeMutation(absKnow, true, configDir, opts, func(stageDir string) error {
-		stageRule := filepath.Join(stageDir, "rules", cleanName+".md")
-		if rerr := os.Remove(stageRule); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-			return fmt.Errorf("knowledge: remove staged rule %s: %w", stageRule, rerr)
+	if err := gitlock.WithFileLock(context.Background(), lockPath, func() error {
+		lockedExists, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow)
+		if verr != nil {
+			return verr
 		}
-		if hasConfigFallback {
-			cfgData, rerr := os.ReadFile(cfgRulePath)
-			if rerr != nil {
-				return fmt.Errorf("knowledge: read config fallback rule %s: %w", cfgRulePath, rerr)
+		if !lockedExists {
+			return missingErr()
+		}
+		rExists, derr := verifyChildDirNotSymlink(lockedRoot, rulesDir)
+		if derr != nil {
+			return derr
+		}
+		if !rExists {
+			return missingErr()
+		}
+		fExists, ferr := verifyChildFileNotSymlink(lockedRoot, rulePath)
+		if ferr != nil {
+			return ferr
+		}
+		if !fExists {
+			return missingErr()
+		}
+
+		if err := validateStagedKnowledgeMutation(absKnow, true, configDir, opts, func(stageDir string) error {
+			stageRule := filepath.Join(stageDir, "rules", cleanName+".md")
+			if rerr := os.Remove(stageRule); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("knowledge: remove staged rule %s: %w", stageRule, rerr)
 			}
-			if werr := writeStageFile(stageRule, string(cfgData)); werr != nil {
-				return werr
+			if hasConfigFallback {
+				cfgData, rerr := os.ReadFile(cfgRulePath)
+				if rerr != nil {
+					return fmt.Errorf("knowledge: read config fallback rule %s: %w", cfgRulePath, rerr)
+				}
+				if werr := writeStageFile(stageRule, string(cfgData)); werr != nil {
+					return werr
+				}
 			}
+			return nil
+		}); err != nil {
+			return err
+		}
+
+		if _, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow); verr != nil {
+			return verr
+		} else if _, derr := verifyChildDirNotSymlink(lockedRoot, rulesDir); derr != nil {
+			return derr
+		} else if _, ferr := verifyChildFileNotSymlink(lockedRoot, rulePath); ferr != nil {
+			return ferr
+		}
+
+		if rerr := os.Remove(rulePath); rerr != nil {
+			if errors.Is(rerr, os.ErrNotExist) {
+				return missingErr()
+			}
+			return fmt.Errorf("knowledge: remove rule %s: %w", rulePath, rerr)
 		}
 		return nil
 	}); err != nil {
 		return false, err
-	}
-
-	if _, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow); verr != nil {
-		return false, verr
-	} else if _, derr := verifyChildDirNotSymlink(lockedRoot, rulesDir); derr != nil {
-		return false, derr
-	} else if _, ferr := verifyChildFileNotSymlink(lockedRoot, rulePath); ferr != nil {
-		return false, ferr
-	}
-
-	if rerr := os.Remove(rulePath); rerr != nil {
-		return false, fmt.Errorf("knowledge: remove rule %s: %w", rulePath, rerr)
 	}
 	return hasConfigFallback, nil
 }

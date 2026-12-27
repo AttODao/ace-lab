@@ -46,7 +46,52 @@ func (s *Server) getOrCreateIPCToken(sessionID string) (token string, created bo
 func (s *Server) clearIPCToken(sessionID string) {
 	s.ipcTokenMu.Lock()
 	delete(s.ipcTokens, sessionID)
+	delete(s.mcpStates, sessionID)
 	s.ipcTokenMu.Unlock()
+}
+
+func (s *Server) setMCPSessionState(sessionID string, st *mcp.SessionState) {
+	s.ipcTokenMu.Lock()
+	if s.mcpStates == nil {
+		s.mcpStates = make(map[string]*mcp.SessionState)
+	}
+	if st == nil {
+		delete(s.mcpStates, sessionID)
+	} else {
+		s.mcpStates[sessionID] = st
+	}
+	s.ipcTokenMu.Unlock()
+}
+
+func (s *Server) getMCPSessionState(sessionID string) *mcp.SessionState {
+	s.ipcTokenMu.Lock()
+	st := s.mcpStates[sessionID]
+	s.ipcTokenMu.Unlock()
+	return st
+}
+
+func syncPolicyWithEffectiveProfile(pctx *policy.SessionContext, prof config.ModelBehaviorProfile) {
+	if pctx == nil || (prof.ProfileID == "" && prof.EditStrategy.Mode == "") {
+		return
+	}
+	if prof.EditStrategy.Mode != "" {
+		pctx.EditStrategyMode = prof.EditStrategy.Mode
+	}
+	pctx.BlockShellFileMutation = prof.EditStrategy.BlockShellFileMutation
+}
+
+func (s *Server) refreshMCPSessionState(sessionID string, pctx policy.SessionContext, prof config.ModelBehaviorProfile) {
+	if s.mcp == nil {
+		return
+	}
+	st := s.getMCPSessionState(sessionID)
+	clonedProf := cloneModelBehaviorProfile(prof)
+	s.mcp.UpdateSessionPolicy(sessionID, func(pc *policy.SessionContext) {
+		*pc = pctx
+		if st != nil && &st.Policy == pc {
+			st.Profile = clonedProf
+		}
+	})
 }
 
 func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
@@ -1451,6 +1496,23 @@ func (s *Server) buildDequeuedUserMessagePayload(queueID string, hashes []string
 	return &pj, payloadBlob
 }
 
+func (s *Server) ensureProjectlessScratchDir(row sessionRow) error {
+	if row.PrimaryProjectID != nil && strings.TrimSpace(*row.PrimaryProjectID) != "" {
+		return nil
+	}
+	wt := strings.TrimSpace(row.WorktreePath)
+	if wt == "" {
+		return nil
+	}
+	if filepath.Clean(wt) != filepath.Clean(s.scratchDirForSession(row.ID)) {
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Clean(wt), 0o700); err != nil {
+		return fmt.Errorf("server: ensure scratch directory %s for session %s: %w", wt, row.ID, err)
+	}
+	return nil
+}
+
 func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHashes []string) {
 	turnCtx, dispatch := s.registerActiveDispatch(row.ID)
 	spawned := false
@@ -1470,8 +1532,24 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		s.markSessionErrored(row.ID, err.Error())
 		return
 	}
-	prof := s.bundle.Profiles[row.BehaviorProfileID]
+	if serr := s.ensureProjectlessScratchDir(row); serr != nil {
+		s.reportErr(serr)
+		s.markSessionErrored(row.ID, serr.Error())
+		if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+			SessionID:   row.ID,
+			TurnSeq:     row.TurnCount,
+			Layer:       1,
+			Kind:        "error",
+			SummaryText: serr.Error(),
+			CreatedAt:   s.clock.Now().Unix(),
+		}); eerr != nil {
+			s.reportErr(eerr)
+		}
+		return
+	}
+	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
 	pctx := s.buildPolicyContext(turnCtx, row)
+	syncPolicyWithEffectiveProfile(&pctx, prof)
 	ipcToken, created, err := s.getOrCreateIPCToken(row.ID)
 	if err != nil {
 		s.reportErr(err)
@@ -1488,34 +1566,36 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 	isFlowWorker := row.Source == "flow" || (row.FlowNodeID != nil && strings.TrimSpace(*row.FlowNodeID) != "")
 	if s.mcp != nil {
 		if created {
-			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, &mcp.SessionState{
+			st := &mcp.SessionState{
 				Policy:       pctx,
-				Profile:      prof,
+				Profile:      cloneModelBehaviorProfile(prof),
 				TurnSeq:      row.TurnCount,
 				IsFlowWorker: isFlowWorker,
 				Interactive:  interactive,
-			}); rerr != nil {
+			}
+			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
 				s.clearIPCToken(row.ID)
 				s.reportErr(rerr)
 				s.markSessionErrored(row.ID, rerr.Error())
 				return
 			}
+			s.setMCPSessionState(row.ID, st)
 		} else if !s.mcp.AdvanceTurn(row.ID, row.TurnCount) {
-			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, &mcp.SessionState{
+			st := &mcp.SessionState{
 				Policy:       pctx,
-				Profile:      prof,
+				Profile:      cloneModelBehaviorProfile(prof),
 				TurnSeq:      row.TurnCount,
 				IsFlowWorker: isFlowWorker,
 				Interactive:  interactive,
-			}); rerr != nil {
+			}
+			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
 				s.reportErr(rerr)
 				s.markSessionErrored(row.ID, rerr.Error())
 				return
 			}
+			s.setMCPSessionState(row.ID, st)
 		} else {
-			s.mcp.UpdateSessionPolicy(row.ID, func(pc *policy.SessionContext) {
-				*pc = pctx
-			})
+			s.refreshMCPSessionState(row.ID, pctx, prof)
 		}
 	}
 	if turnCtx.Err() != nil {
@@ -1677,6 +1757,23 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				stateDeltas = s.loadHandoffInitialDeltas(turnCtx, row.ID)
 			}
 			if turnCtx.Err() != nil {
+				return
+			}
+			if serr := s.ensureProjectlessScratchDir(curRow); serr != nil {
+				s.reportErr(serr)
+				if turnCtx.Err() == nil && s.bgCtx.Err() == nil {
+					s.markSessionErrored(row.ID, serr.Error())
+					if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+						SessionID:   row.ID,
+						TurnSeq:     curTurn,
+						Layer:       1,
+						Kind:        "error",
+						SummaryText: serr.Error(),
+						CreatedAt:   s.clock.Now().Unix(),
+					}); eerr != nil {
+						s.reportErr(eerr)
+					}
+				}
 				return
 			}
 			res, terr := s.acp.RunTurn(turnCtx, acp.TurnRequest{
@@ -1907,8 +2004,16 @@ func (s *Server) finishOrDequeueNextTurn(
 				payloadStr = *nextPayloadJSON
 			}
 			s.bus.Publish(notifyEventFromRecord(evSeq, sessionID, candidateTurn, 1, "user_message", nextSummary, payloadStr, nextNow))
-			if s.mcp != nil {
-				s.mcp.AdvanceTurn(sessionID, candidateTurn)
+			nextProf := s.EffectiveProfile(freshRow.BehaviorProfileID, freshRow.EngineID, freshRow.ModelID)
+			nextPctx := s.buildPolicyContext(turnCtx, freshRow)
+			syncPolicyWithEffectiveProfile(&nextPctx, nextProf)
+			if s.mcp != nil && s.mcp.AdvanceTurn(sessionID, candidateTurn) {
+				s.refreshMCPSessionState(sessionID, nextPctx, nextProf)
+			}
+			if s.acp != nil {
+				s.acp.UpdateSessionPolicyContext(sessionID, func(pc *policy.SessionContext) {
+					*pc = nextPctx
+				})
 			}
 			return candidateTurn, peeked.Content, peeked.AttachmentHashes, true
 		}

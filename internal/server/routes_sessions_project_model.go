@@ -19,12 +19,14 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/BurntSushi/toml"
+	"github.com/oklog/ulid/v2"
 )
 
 type patchModelRequest struct {
@@ -64,6 +66,7 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
+	effBundle := s.effectiveBundle()
 	reqEngine := strings.TrimSpace(req.EngineID)
 	reqProf := strings.TrimSpace(req.BehaviorProfileID)
 	engineID := row.EngineID
@@ -72,12 +75,12 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		if reqEngine != "" {
 			engineID = reqEngine
 			if reqProf == "" && (reqModel != row.ModelID || engineID != row.EngineID) {
-				if cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID); hasCat && strings.TrimSpace(cat.BehaviorProfile) != "" {
+				if cat, hasCat := effBundle.FindModelCatalogEntry(engineID, modelID); hasCat && strings.TrimSpace(cat.BehaviorProfile) != "" {
 					profID = strings.TrimSpace(cat.BehaviorProfile)
 				}
 			}
 		} else if reqModel != row.ModelID {
-			if cat, hasCat := s.bundle.FindModelCatalogEntry("", modelID); hasCat {
+			if cat, hasCat := effBundle.FindModelCatalogEntry("", modelID); hasCat {
 				if strings.TrimSpace(cat.Engine) != "" {
 					engineID = strings.TrimSpace(cat.Engine)
 				}
@@ -96,12 +99,31 @@ func (s *Server) handlePatchSessionModel(w http.ResponseWriter, r *http.Request)
 		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_engine", fmt.Sprintf("unknown engine_id %q", engineID))
 		return
 	}
-	if _, ok := s.bundle.Profiles[profID]; !ok {
-		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile_id %q", profID))
+	if _, ok := s.EffectiveProfileByID(profID); !ok {
+		if reqProf == "" {
+			if eff := s.EffectiveProfile(profID, engineID, modelID); eff.ProfileID != "" {
+				if _, eok := s.EffectiveProfileByID(eff.ProfileID); eok {
+					profID = eff.ProfileID
+					ok = true
+				}
+			}
+		}
+		if !ok {
+			writeJSONError(w, http.StatusUnprocessableEntity, "unknown_profile", fmt.Sprintf("unknown behavior_profile_id %q", profID))
+			return
+		}
+	}
+	effProf := s.EffectiveProfile(profID, engineID, modelID)
+	if row.Mode == "act" && effProf.EditStrategy.Mode == "read_only" {
+		profName := effProf.ProfileID
+		if profName == "" {
+			profName = profID
+		}
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", fmt.Sprintf("behavior_profile %q is read_only and cannot be used in act mode", profName))
 		return
 	}
 
-	cat, hasCat := s.bundle.FindModelCatalogEntry(engineID, modelID)
+	cat, hasCat := effBundle.FindModelCatalogEntry(engineID, modelID)
 	var nextEffort string
 	if req.Effort != nil {
 		val := strings.TrimSpace(*req.Effort)
@@ -491,6 +513,38 @@ func (s *Server) updateSessionLinkedProjectsTx(ctx context.Context, id string, c
 	return http.StatusOK, "", nil
 }
 
+func (s *Server) validatedScratchImportDir(cand string) string {
+	trimmed := strings.TrimSpace(cand)
+	if trimmed == "" || strings.TrimSpace(s.cfg.DataDir) == "" {
+		return ""
+	}
+	scratchRoot := filepath.Clean(filepath.Join(s.cfg.DataDir, "scratch"))
+	resolvedRoot := scratchRoot
+	if evalRoot, err := filepath.EvalSymlinks(scratchRoot); err == nil {
+		resolvedRoot = filepath.Clean(evalRoot)
+	}
+	cleanCand := filepath.Clean(trimmed)
+	info, lerr := os.Lstat(cleanCand)
+	if errors.Is(lerr, os.ErrNotExist) {
+		if isStrictWithinPath(cleanCand, scratchRoot) || isStrictWithinPath(cleanCand, resolvedRoot) {
+			return cleanCand
+		}
+		return ""
+	}
+	if lerr != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return ""
+	}
+	evalCand, err := filepath.EvalSymlinks(cleanCand)
+	if err != nil {
+		return ""
+	}
+	evalCand = filepath.Clean(evalCand)
+	if !isStrictWithinPath(evalCand, resolvedRoot) {
+		return ""
+	}
+	return evalCand
+}
+
 func (s *Server) updateSessionProjects(ctx context.Context, sessionID string, primaryPtr *string, hasPrimary bool, linkedIDs []string, hasLinked bool) (map[string]any, int, string, error) {
 	id := strings.TrimSpace(sessionID)
 	if id == "" {
@@ -594,10 +648,11 @@ func (s *Server) updateSessionProjects(ctx context.Context, sessionID string, pr
 
 	if promoted {
 		pv := projMap[*newPrimary]
-		scratchDir := row.WorktreePath
+		scratchDir := strings.TrimSpace(row.WorktreePath)
 		if scratchDir == "" {
 			scratchDir = s.scratchDirForSession(id)
 		}
+		scratchDir = s.validatedScratchImportDir(scratchDir)
 		wtRes, perr := ship.PreparePromotedWorktree(ctx, pv.RootPath, s.worktreesRoot(), *newPrimary, id, scratchDir)
 		if perr != nil {
 			return nil, http.StatusUnprocessableEntity, "worktree_prepare_failed", perr
@@ -982,6 +1037,47 @@ func (s *Server) collectHomeDirVariants() []string {
 	return out
 }
 
+func expandTildeAgainstHomes(raw string, homeDirs []string) []string {
+	if raw == "~" || strings.HasPrefix(raw, "~/") {
+		out := make([]string, 0, len(homeDirs))
+		for _, h := range homeDirs {
+			if raw == "~" {
+				out = append(out, h)
+			} else {
+				out = append(out, filepath.Join(h, raw[2:]))
+			}
+		}
+		if len(out) > 0 {
+			return out
+		}
+	}
+	return []string{raw}
+}
+
+func staticLiteralDirPrefix(pattern string) string {
+	slash := filepath.ToSlash(strings.TrimSpace(pattern))
+	if slash == "" {
+		return ""
+	}
+	wcIdx := strings.IndexAny(slash, "*?[")
+	var literal string
+	if wcIdx == -1 {
+		literal = slash
+	} else {
+		head := slash[:wcIdx]
+		lastSlash := strings.LastIndexByte(head, '/')
+		if lastSlash < 0 {
+			return ""
+		}
+		literal = head[:lastSlash+1]
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(literal))
+	if !filepath.IsAbs(cleaned) || cleaned == string(filepath.Separator) {
+		return ""
+	}
+	return cleaned
+}
+
 func (s *Server) validateProjectRootPath(rawPath string) (string, error) {
 	raw := strings.TrimSpace(rawPath)
 	if raw == "" {
@@ -1020,15 +1116,8 @@ func (s *Server) validateProjectRootPath(rawPath string) (string, error) {
 	}
 	homeDirs := s.collectHomeDirVariants()
 
-	explicitSensitive := []string{"/run/secrets", "/etc/shadow"}
-	for _, p := range []string{"/run/secrets", "/etc/shadow"} {
-		if eval, eerr := filepath.EvalSymlinks(p); eerr == nil {
-			ec := filepath.Clean(eval)
-			if ec != p {
-				explicitSensitive = append(explicitSensitive, ec)
-			}
-		}
-	}
+	osSensitiveRoots := []string{"/etc", "/proc", "/sys", "/dev", "/run", "/root"}
+	credSubdirs := []string{".ssh", ".gnupg", ".aws", filepath.Join(".config", "gcloud"), ".kube"}
 
 	for _, cand := range checkPaths {
 		if cand == string(filepath.Separator) {
@@ -1038,14 +1127,28 @@ func (s *Server) validateProjectRootPath(rawPath string) (string, error) {
 			if cand == h {
 				return "", errors.New("root_path cannot be home directory")
 			}
-			sshDir := filepath.Join(h, ".ssh")
-			if isSameOrWithinPath(cand, sshDir) {
-				return "", fmt.Errorf("root_path %q cannot reference sensitive .ssh directory", resolved)
+			if isStrictWithinPath(h, cand) {
+				return "", fmt.Errorf("root_path %q cannot be an ancestor of home directory", resolved)
+			}
+			for _, sub := range credSubdirs {
+				for _, credPath := range s.canonicalDirVariants(filepath.Join(h, sub)) {
+					if !filepath.IsAbs(credPath) || credPath == string(filepath.Separator) {
+						continue
+					}
+					if isSameOrWithinPath(cand, credPath) || isStrictWithinPath(credPath, cand) {
+						return "", fmt.Errorf("root_path %q cannot reference sensitive credential directory %s", resolved, sub)
+					}
+				}
 			}
 		}
-		for _, sens := range explicitSensitive {
-			if isSameOrWithinPath(cand, sens) || isStrictWithinPath(sens, cand) {
-				return "", fmt.Errorf("root_path %q cannot reference sensitive system path %s", resolved, sens)
+		for _, osDir := range osSensitiveRoots {
+			for _, sens := range s.canonicalDirVariants(osDir) {
+				if !filepath.IsAbs(sens) || sens == string(filepath.Separator) {
+					continue
+				}
+				if isSameOrWithinPath(cand, sens) || isStrictWithinPath(sens, cand) {
+					return "", fmt.Errorf("root_path %q cannot reference sensitive system path %s", resolved, sens)
+				}
 			}
 		}
 	}
@@ -1061,8 +1164,11 @@ func (s *Server) validateProjectRootPath(rawPath string) (string, error) {
 	}
 	for _, sp := range strictProtected {
 		for _, pd := range s.canonicalDirVariants(sp.dir) {
+			if !filepath.IsAbs(pd) || pd == string(filepath.Separator) {
+				continue
+			}
 			for _, cand := range checkPaths {
-				if cand == pd || isStrictWithinPath(cand, pd) || isStrictWithinPath(pd, cand) {
+				if isSameOrWithinPath(cand, pd) || isStrictWithinPath(pd, cand) {
 					return "", fmt.Errorf("root_path %q conflicts with protected daemon %s", resolved, sp.label)
 				}
 			}
@@ -1070,13 +1176,68 @@ func (s *Server) validateProjectRootPath(rawPath string) (string, error) {
 	}
 
 	for _, dd := range s.canonicalDirVariants(s.cfg.DataDir) {
+		if !filepath.IsAbs(dd) || dd == string(filepath.Separator) {
+			continue
+		}
 		wsDir := filepath.Join(dd, "workspace")
+		wsVariants := s.canonicalDirVariants(wsDir)
 		for _, cand := range checkPaths {
 			if cand == dd || isStrictWithinPath(dd, cand) {
 				return "", fmt.Errorf("root_path %q conflicts with protected daemon data_dir", resolved)
 			}
+			for _, wv := range wsVariants {
+				if cand == wv {
+					return "", fmt.Errorf("root_path %q cannot be workspace root directory", resolved)
+				}
+			}
 			if isStrictWithinPath(cand, dd) && !isStrictWithinPath(cand, wsDir) {
 				return "", fmt.Errorf("root_path %q cannot reside inside protected daemon data_dir", resolved)
+			}
+		}
+	}
+
+	protectedFiles := []struct {
+		label string
+		path  string
+	}{
+		{"auth_token_file", s.cfg.AuthTokenFile},
+		{"forgejo_webhook_secret_file", s.cfg.ForgejoWebhookSecretFile},
+		{"archive_db_path", s.cfg.ArchiveDBPath},
+		{"webpush_vapid_private_key_file", s.cfg.Notifications.WebPushVAPIDPrivateKeyFile},
+	}
+	for _, wh := range s.cfg.Notifications.Webhooks {
+		if strings.TrimSpace(wh.HMACSecretFile) != "" {
+			protectedFiles = append(protectedFiles, struct {
+				label string
+				path  string
+			}{"webhook_hmac_secret_file", wh.HMACSecretFile})
+		}
+	}
+	for _, pf := range protectedFiles {
+		trimmed := strings.TrimSpace(pf.path)
+		if trimmed == "" {
+			continue
+		}
+		for _, ep := range expandTildeAgainstHomes(trimmed, homeDirs) {
+			for _, fv := range s.canonicalDirVariants(ep) {
+				if filepath.IsAbs(fv) && fv != string(filepath.Separator) {
+					for _, cand := range checkPaths {
+						if isSameOrWithinPath(cand, fv) || isStrictWithinPath(fv, cand) {
+							return "", fmt.Errorf("root_path %q conflicts with protected daemon %s", resolved, pf.label)
+						}
+					}
+				}
+				parent := filepath.Dir(fv)
+				for _, pv := range s.canonicalDirVariants(parent) {
+					if !filepath.IsAbs(pv) || pv == string(filepath.Separator) {
+						continue
+					}
+					for _, cand := range checkPaths {
+						if isSameOrWithinPath(cand, pv) || isStrictWithinPath(pv, cand) {
+							return "", fmt.Errorf("root_path %q conflicts with protected daemon %s directory", resolved, pf.label)
+						}
+					}
+				}
 			}
 		}
 	}
@@ -1094,22 +1255,19 @@ func (s *Server) validateProjectRootPath(rawPath string) (string, error) {
 		)
 	}
 	for _, pat := range denyGlobs {
-		var expandedPatterns []string
-		if pat == "~" || strings.HasPrefix(pat, "~/") {
-			for _, h := range homeDirs {
-				if pat == "~" {
-					expandedPatterns = append(expandedPatterns, h)
-				} else {
-					expandedPatterns = append(expandedPatterns, filepath.Join(h, pat[2:]))
+		for _, ep := range expandTildeAgainstHomes(pat, homeDirs) {
+			if prefix := staticLiteralDirPrefix(ep); prefix != "" {
+				for _, pv := range s.canonicalDirVariants(prefix) {
+					if !filepath.IsAbs(pv) || pv == string(filepath.Separator) {
+						continue
+					}
+					for _, cand := range checkPaths {
+						if isSameOrWithinPath(cand, pv) || isStrictWithinPath(pv, cand) {
+							return "", fmt.Errorf("root_path %q is denied by approvals policy (%s)", resolved, pat)
+						}
+					}
 				}
 			}
-			if len(expandedPatterns) == 0 {
-				expandedPatterns = append(expandedPatterns, pat)
-			}
-		} else {
-			expandedPatterns = []string{pat}
-		}
-		for _, ep := range expandedPatterns {
 			slashPat := filepath.ToSlash(ep)
 			for _, probe := range probePaths {
 				matched, merr := glob.MatchGlobstar(slashPat, filepath.ToSlash(probe))
@@ -1466,6 +1624,128 @@ func (s *Server) resolveUpsertProjectRecord(projMap map[string]projectView, req 
 	return rec, http.StatusOK, "", nil
 }
 
+func jsonArrayContainsID(rawJSON, targetID string) (bool, error) {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" || trimmed == "[]" {
+		return false, nil
+	}
+	var items []string
+	if err := json.Unmarshal([]byte(trimmed), &items); err != nil {
+		return false, err
+	}
+	for _, item := range items {
+		if strings.TrimSpace(item) == targetID {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func isProjectBusyTx(ctx context.Context, tx *sql.Tx, projectID string) (bool, string, error) {
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return false, "", nil
+	}
+
+	sRows, err := tx.QueryContext(ctx, `
+		SELECT id, primary_project_id, linked_project_ids
+		FROM sessions
+		WHERE attention_state IN ('running', 'waiting_exec');`)
+	if err != nil {
+		return false, "", err
+	}
+	for sRows.Next() {
+		var sid string
+		var primary sql.NullString
+		var linkedJSON string
+		if serr := sRows.Scan(&sid, &primary, &linkedJSON); serr != nil {
+			cerr := sRows.Close()
+			return false, "", errors.Join(serr, cerr)
+		}
+		if primary.Valid && strings.TrimSpace(primary.String) == pid {
+			if cerr := sRows.Close(); cerr != nil {
+				return false, "", cerr
+			}
+			return true, fmt.Sprintf("active session %s uses project %q", sid, pid), nil
+		}
+		contains, perr := jsonArrayContainsID(linkedJSON, pid)
+		if perr != nil {
+			cerr := sRows.Close()
+			return false, "", errors.Join(perr, cerr)
+		}
+		if contains {
+			if cerr := sRows.Close(); cerr != nil {
+				return false, "", cerr
+			}
+			return true, fmt.Sprintf("active session %s links project %q", sid, pid), nil
+		}
+	}
+	if rerr := sRows.Err(); rerr != nil {
+		cerr := sRows.Close()
+		return false, "", errors.Join(rerr, cerr)
+	}
+	if cerr := sRows.Close(); cerr != nil {
+		return false, "", cerr
+	}
+
+	fRows, err := tx.QueryContext(ctx, `
+		SELECT id, primary_project_id, linked_project_ids
+		FROM flow_runs
+		WHERE status IN ('queued', 'running');`)
+	if err != nil {
+		return false, "", err
+	}
+	for fRows.Next() {
+		var runID string
+		var primary sql.NullString
+		var linkedJSON string
+		if serr := fRows.Scan(&runID, &primary, &linkedJSON); serr != nil {
+			cerr := fRows.Close()
+			return false, "", errors.Join(serr, cerr)
+		}
+		if primary.Valid && strings.TrimSpace(primary.String) == pid {
+			if cerr := fRows.Close(); cerr != nil {
+				return false, "", cerr
+			}
+			return true, fmt.Sprintf("active flow run %s uses project %q", runID, pid), nil
+		}
+		contains, perr := jsonArrayContainsID(linkedJSON, pid)
+		if perr != nil {
+			cerr := fRows.Close()
+			return false, "", errors.Join(perr, cerr)
+		}
+		if contains {
+			if cerr := fRows.Close(); cerr != nil {
+				return false, "", cerr
+			}
+			return true, fmt.Sprintf("active flow run %s links project %q", runID, pid), nil
+		}
+	}
+	if rerr := fRows.Err(); rerr != nil {
+		cerr := fRows.Close()
+		return false, "", errors.Join(rerr, cerr)
+	}
+	if cerr := fRows.Close(); cerr != nil {
+		return false, "", cerr
+	}
+
+	var nodeID string
+	nerr := tx.QueryRowContext(ctx, `
+		SELECT id
+		FROM flow_nodes
+		WHERE project_id = ?
+		  AND status IN ('queued', 'running')
+		LIMIT 1;`, pid,
+	).Scan(&nodeID)
+	if nerr == nil {
+		return true, fmt.Sprintf("active flow node %s uses project %q", nodeID, pid), nil
+	}
+	if !errors.Is(nerr, sql.ErrNoRows) {
+		return false, "", nerr
+	}
+	return false, "", nil
+}
+
 func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, requireNew bool) (projectView, []projectView, int, string, error) {
 	projMap, _, err := s.loadProjectMap(ctx)
 	if err != nil {
@@ -1518,6 +1798,62 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 	if requireNew && rowExistsInTx {
 		return projectView{}, nil, http.StatusConflict, "already_exists", fmt.Errorf("project %q already exists", rec.id)
 	}
+	var rerootedPrimarySessions []string
+	if rowExistsInTx && prevRoot != rec.rootPath {
+		busy, reason, berr := isProjectBusyTx(ctx, tx, rec.id)
+		if berr != nil {
+			return projectView{}, nil, http.StatusInternalServerError, "db_error", berr
+		}
+		if busy {
+			return projectView{}, nil, http.StatusConflict, "project_busy", fmt.Errorf("cannot change root_path for project %q: %s", rec.id, reason)
+		}
+
+		wtRoot := filepath.Clean(s.worktreesRoot())
+		wtRootResolved := wtRoot
+		if evalRoot, rerr := filepath.EvalSymlinks(wtRoot); rerr == nil {
+			wtRootResolved = filepath.Clean(evalRoot)
+		} else if strings.TrimSpace(s.cfg.DataDir) != "" {
+			if evalData, derr := filepath.EvalSymlinks(filepath.Clean(s.cfg.DataDir)); derr == nil {
+				wtRootResolved = filepath.Clean(filepath.Join(evalData, "worktrees"))
+			}
+		}
+
+		pRows, perr := tx.QueryContext(ctx, `SELECT id, worktree_path FROM sessions WHERE primary_project_id = ?;`, rec.id)
+		if perr != nil {
+			return projectView{}, nil, http.StatusInternalServerError, "db_error", perr
+		}
+		for pRows.Next() {
+			var sid, wt string
+			if serr := pRows.Scan(&sid, &wt); serr != nil {
+				cerr := pRows.Close()
+				return projectView{}, nil, http.StatusInternalServerError, "db_error", errors.Join(serr, cerr)
+			}
+			if trimmedWT := strings.TrimSpace(wt); trimmedWT != "" {
+				cleanWT := filepath.Clean(trimmedWT)
+				inWorktrees := isStrictWithinPath(cleanWT, wtRoot) || isStrictWithinPath(cleanWT, wtRootResolved)
+				if !inWorktrees {
+					if evalWT, rerr := filepath.EvalSymlinks(cleanWT); rerr == nil {
+						evalClean := filepath.Clean(evalWT)
+						inWorktrees = isStrictWithinPath(evalClean, wtRoot) || isStrictWithinPath(evalClean, wtRootResolved)
+					}
+				}
+				if inWorktrees {
+					if cerr := pRows.Close(); cerr != nil {
+						return projectView{}, nil, http.StatusInternalServerError, "db_error", cerr
+					}
+					return projectView{}, nil, http.StatusConflict, "project_busy", errors.New("cannot change project root_path while managed worktrees exist")
+				}
+			}
+			rerootedPrimarySessions = append(rerootedPrimarySessions, sid)
+		}
+		if rerr := pRows.Err(); rerr != nil {
+			cerr := pRows.Close()
+			return projectView{}, nil, http.StatusInternalServerError, "db_error", errors.Join(rerr, cerr)
+		}
+		if cerr := pRows.Close(); cerr != nil {
+			return projectView{}, nil, http.StatusInternalServerError, "db_error", cerr
+		}
+	}
 
 	var monoOwner string
 	if merr := tx.QueryRowContext(ctx, `SELECT id FROM projects WHERE monogram = ? AND id != ?;`, rec.monogram, rec.id).Scan(&monoOwner); merr == nil {
@@ -1552,6 +1888,16 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 			rec.monogram, rec.categoryGlyph, rec.displayName, rec.rootPath, string(tagsJSON), rec.accentToken, pinnedVal, string(defaultLinkedJSON), rec.id,
 		); err != nil {
 			return projectView{}, nil, http.StatusInternalServerError, "db_error", fmt.Errorf("server: update project %s: %w", rec.id, err)
+		}
+		if prevRoot != rec.rootPath && len(rerootedPrimarySessions) > 0 {
+			if _, uerr := tx.ExecContext(ctx, `
+				UPDATE sessions
+				SET worktree_path = ?, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ?
+				WHERE primary_project_id = ?;`,
+				rec.rootPath, nowUnix, rec.id,
+			); uerr != nil {
+				return projectView{}, nil, http.StatusInternalServerError, "db_error", fmt.Errorf("server: re-root sessions for project %s: %w", rec.id, uerr)
+			}
 		}
 	}
 
@@ -1599,22 +1945,25 @@ func (s *Server) upsertProject(ctx context.Context, req projectUpsertParams, req
 		}
 	}
 
-	if err := tx.Commit(); err != nil {
-		return projectView{}, nil, http.StatusInternalServerError, "db_error", err
-	}
-	committed = true
-
-	deleted, derr := s.store.LoadDeletedProjectIDs(ctx)
+	deleted, derr := s.store.LoadDeletedProjectIDsTx(ctx, tx)
 	if derr != nil {
 		return projectView{}, nil, http.StatusInternalServerError, "db_error", derr
 	}
 	if deleted[rec.id] {
 		delete(deleted, rec.id)
-		if serr := s.store.SaveDeletedProjectIDs(ctx, deleted, nowUnix); serr != nil {
+		if serr := s.store.SaveDeletedProjectIDsTx(ctx, tx, deleted, nowUnix); serr != nil {
 			return projectView{}, nil, http.StatusInternalServerError, "db_error", serr
 		}
 	}
 
+	if err := tx.Commit(); err != nil {
+		return projectView{}, nil, http.StatusInternalServerError, "db_error", err
+	}
+	committed = true
+
+	for _, sid := range rerootedPrimarySessions {
+		s.stopSessionResources(ctx, sid)
+	}
 	if rowExistsInTx && prevRoot != rec.rootPath && len(linkedPathSessions) > 0 {
 		s.refreshLiveLinkedPolicyForSessions(ctx, linkedPathSessions)
 	}
@@ -1720,46 +2069,63 @@ func (s *Server) deleteProject(ctx context.Context, id string) ([]projectView, i
 		return nil, http.StatusInternalServerError, "db_error", err
 	}
 	committed := false
+	var createdScratchDirs []string
 	defer func() {
 		if !committed {
 			if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
 				s.reportErr(rerr)
 			}
+			for _, dir := range createdScratchDirs {
+				if remErr := os.RemoveAll(dir); remErr != nil {
+					s.reportErr(remErr)
+				}
+			}
 		}
 	}()
 
-	var exists int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM projects WHERE id = ?;`, id).Scan(&exists); err != nil {
-		return nil, http.StatusInternalServerError, "db_error", err
-	}
-	if exists == 0 {
+	var prevProjRoot string
+	if qerr := tx.QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, id).Scan(&prevProjRoot); errors.Is(qerr, sql.ErrNoRows) {
 		return nil, http.StatusNotFound, "not_found", fmt.Errorf("project %q not found", id)
+	} else if qerr != nil {
+		return nil, http.StatusInternalServerError, "db_error", qerr
 	}
 
-	var activeCount int
-	if err := tx.QueryRowContext(ctx, `
-		SELECT COUNT(*) FROM sessions
-		WHERE primary_project_id = ?
-		  AND attention_state IN ('running', 'waiting_exec');`, id,
-	).Scan(&activeCount); err != nil {
-		return nil, http.StatusInternalServerError, "db_error", err
+	busy, reason, berr := isProjectBusyTx(ctx, tx, id)
+	if berr != nil {
+		return nil, http.StatusInternalServerError, "db_error", berr
 	}
-	if activeCount > 0 {
-		return nil, http.StatusConflict, "project_busy", fmt.Errorf("cannot delete project %q while %d active session(s) use it", id, activeCount)
+	if busy {
+		return nil, http.StatusConflict, "project_busy", fmt.Errorf("cannot delete project %q: %s", id, reason)
 	}
 
+	type detachedPrimarySession struct {
+		id           string
+		worktreePath string
+		gitBranch    string
+	}
+	var detachedPrimary []detachedPrimarySession
 	var ftsSessionIDs []string
 	ftsSeen := make(map[string]bool)
-	pRows, err := tx.QueryContext(ctx, `SELECT id FROM sessions WHERE primary_project_id = ?;`, id)
+	pRows, err := tx.QueryContext(ctx, `SELECT id, worktree_path, git_branch FROM sessions WHERE primary_project_id = ?;`, id)
 	if err != nil {
 		return nil, http.StatusInternalServerError, "db_error", err
 	}
 	for pRows.Next() {
-		var sid string
-		if serr := pRows.Scan(&sid); serr != nil {
+		var sid, wt string
+		var br sql.NullString
+		if serr := pRows.Scan(&sid, &wt, &br); serr != nil {
 			cerr := pRows.Close()
 			return nil, http.StatusInternalServerError, "db_error", errors.Join(serr, cerr)
 		}
+		branch := ""
+		if br.Valid {
+			branch = br.String
+		}
+		detachedPrimary = append(detachedPrimary, detachedPrimarySession{
+			id:           sid,
+			worktreePath: wt,
+			gitBranch:    branch,
+		})
 		if !ftsSeen[sid] {
 			ftsSeen[sid] = true
 			ftsSessionIDs = append(ftsSessionIDs, sid)
@@ -1771,6 +2137,29 @@ func (s *Server) deleteProject(ctx context.Context, id string) ([]projectView, i
 	}
 	if cerr := pRows.Close(); cerr != nil {
 		return nil, http.StatusInternalServerError, "db_error", cerr
+	}
+
+	for _, ds := range detachedPrimary {
+		scratchDir := s.scratchDirForSession(ds.id)
+		_, statErr := os.Stat(scratchDir)
+		if statErr != nil && !errors.Is(statErr, os.ErrNotExist) {
+			return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: stat scratch directory %s: %w", scratchDir, statErr)
+		}
+		if merr := os.MkdirAll(scratchDir, 0o700); merr != nil {
+			return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: create scratch directory %s: %w", scratchDir, merr)
+		}
+		if errors.Is(statErr, os.ErrNotExist) {
+			createdScratchDirs = append(createdScratchDirs, scratchDir)
+		}
+		if _, uerr := tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET primary_project_id = NULL, git_branch = NULL, worktree_path = ?,
+			    acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ?
+			WHERE id = ?;`,
+			scratchDir, nowUnix, ds.id,
+		); uerr != nil {
+			return nil, http.StatusInternalServerError, "db_error", uerr
+		}
 	}
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM projects WHERE id = ?;`, id); err != nil {
@@ -1817,18 +2206,41 @@ func (s *Server) deleteProject(ctx context.Context, id string) ([]projectView, i
 		}
 	}
 
+	deleted, derr := s.store.LoadDeletedProjectIDsTx(ctx, tx)
+	if derr != nil {
+		return nil, http.StatusInternalServerError, "db_error", derr
+	}
+	deleted[id] = true
+	if serr := s.store.SaveDeletedProjectIDsTx(ctx, tx, deleted, nowUnix); serr != nil {
+		return nil, http.StatusInternalServerError, "db_error", serr
+	}
+
 	if err := tx.Commit(); err != nil {
 		return nil, http.StatusInternalServerError, "db_error", err
 	}
 	committed = true
 
-	deleted, derr := s.store.LoadDeletedProjectIDs(ctx)
-	if derr != nil {
-		return nil, http.StatusInternalServerError, "db_error", derr
+	wtRoot := filepath.Clean(s.worktreesRoot())
+	wtRootResolved := wtRoot
+	if evalRoot, rerr := filepath.EvalSymlinks(wtRoot); rerr == nil {
+		wtRootResolved = filepath.Clean(evalRoot)
 	}
-	deleted[id] = true
-	if serr := s.store.SaveDeletedProjectIDs(ctx, deleted, nowUnix); serr != nil {
-		return nil, http.StatusInternalServerError, "db_error", serr
+	for _, ds := range detachedPrimary {
+		s.stopSessionResources(ctx, ds.id)
+		prevWT := strings.TrimSpace(ds.worktreePath)
+		if prevWT == "" {
+			continue
+		}
+		cleanWT := filepath.Clean(prevWT)
+		if !isStrictWithinPath(cleanWT, wtRoot) && !isStrictWithinPath(cleanWT, wtRootResolved) {
+			continue
+		}
+		if evalWT, rerr := filepath.EvalSymlinks(cleanWT); rerr == nil {
+			if !isStrictWithinPath(filepath.Clean(evalWT), wtRootResolved) {
+				continue
+			}
+		}
+		s.removeManagedWorktree(ctx, prevProjRoot, cleanWT, ds.gitBranch)
 	}
 
 	if len(prunedSessionIDs) > 0 {
@@ -2089,6 +2501,25 @@ func decodeStrictProjectRepoTOML(rawTOML string) (config.ProjectRepoConfig, erro
 	return cfg, nil
 }
 
+const maxProjectRepoConfigBytes int64 = 1 << 20
+
+func isRootPathEscapeErr(err error) bool {
+	return err != nil && strings.Contains(err.Error(), "escapes from parent")
+}
+
+func (s *Server) checkProjectConfigPolicy(projectID, resolvedRoot, cfgPath string, access policy.AccessKind) error {
+	if s.policy == nil {
+		return nil
+	}
+	pid := projectID
+	pctx := policy.SessionContext{
+		PrimaryProjectID: &pid,
+		WorktreePath:     resolvedRoot,
+		Mode:             "act",
+	}
+	return s.policy.CheckPathAccess(pctx, cfgPath, access)
+}
+
 func (s *Server) getProjectRepoConfig(ctx context.Context, projectID string) (map[string]any, int, string, error) {
 	pid := strings.TrimSpace(projectID)
 	if pid == "" {
@@ -2105,52 +2536,166 @@ func (s *Server) getProjectRepoConfig(ctx context.Context, projectID string) (ma
 	if verr != nil {
 		return nil, http.StatusUnprocessableEntity, "invalid_root_path", verr
 	}
-	aceDir := filepath.Join(resolvedRoot, ".ace")
-	cfgPath := filepath.Join(aceDir, "project.toml")
-	if info, lerr := os.Lstat(aceDir); lerr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace directory must not be a symlink")
+	cfgPath := filepath.Join(resolvedRoot, ".ace", "project.toml")
+
+	var (
+		resp   map[string]any
+		status int
+		code   string
+		opErr  error
+	)
+	lockErr := gitlock.WithWorktreeLock(ctx, resolvedRoot, func() error {
+		root, oerr := os.OpenRoot(resolvedRoot)
+		if oerr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: open project root: %w", oerr)
+			return opErr
 		}
-		if !info.IsDir() {
-			return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace must be a directory")
+		defer func() {
+			if cerr := root.Close(); cerr != nil {
+				s.reportErr(cerr)
+			}
+		}()
+
+		aceInfo, lerr := root.Lstat(".ace")
+		if errors.Is(lerr, os.ErrNotExist) {
+			if perr := s.checkProjectConfigPolicy(proj.ID, resolvedRoot, cfgPath, policy.AccessRead); perr != nil {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", perr
+				return opErr
+			}
+			resp = map[string]any{
+				"project_id": proj.ID,
+				"path":       cfgPath,
+				"exists":     false,
+				"raw_toml":   "",
+				"config":     toProjectRepoConfigJSON(config.ProjectRepoConfig{}),
+			}
+			status = http.StatusOK
+			return nil
 		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, http.StatusInternalServerError, "io_error", lerr
-	}
-	info, lerr := os.Lstat(cfgPath)
-	if errors.Is(lerr, os.ErrNotExist) {
-		return map[string]any{
+		if lerr != nil {
+			if isRootPathEscapeErr(lerr) {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", lerr
+				return opErr
+			}
+			status, code, opErr = http.StatusInternalServerError, "io_error", lerr
+			return opErr
+		}
+		if aceInfo.Mode()&os.ModeSymlink != 0 {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace directory must not be a symlink")
+			return opErr
+		}
+		if !aceInfo.IsDir() {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace must be a directory")
+			return opErr
+		}
+
+		cfgInfo, lerr := root.Lstat(".ace/project.toml")
+		if errors.Is(lerr, os.ErrNotExist) {
+			if perr := s.checkProjectConfigPolicy(proj.ID, resolvedRoot, cfgPath, policy.AccessRead); perr != nil {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", perr
+				return opErr
+			}
+			resp = map[string]any{
+				"project_id": proj.ID,
+				"path":       cfgPath,
+				"exists":     false,
+				"raw_toml":   "",
+				"config":     toProjectRepoConfigJSON(config.ProjectRepoConfig{}),
+			}
+			status = http.StatusOK
+			return nil
+		}
+		if lerr != nil {
+			if isRootPathEscapeErr(lerr) {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", lerr
+				return opErr
+			}
+			status, code, opErr = http.StatusInternalServerError, "io_error", lerr
+			return opErr
+		}
+		if cfgInfo.Mode()&os.ModeSymlink != 0 {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must not be a symlink")
+			return opErr
+		}
+		if !cfgInfo.Mode().IsRegular() {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must be a regular file")
+			return opErr
+		}
+
+		if perr := s.checkProjectConfigPolicy(proj.ID, resolvedRoot, cfgPath, policy.AccessRead); perr != nil {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", perr
+			return opErr
+		}
+
+		f, ferr := root.Open(".ace/project.toml")
+		if ferr != nil {
+			if isRootPathEscapeErr(ferr) {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", ferr
+				return opErr
+			}
+			status, code, opErr = http.StatusInternalServerError, "io_error", ferr
+			return opErr
+		}
+		closed := false
+		defer func() {
+			if !closed {
+				if cerr := f.Close(); cerr != nil {
+					s.reportErr(cerr)
+				}
+			}
+		}()
+
+		finfo, serr := f.Stat()
+		if serr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", serr
+			return opErr
+		}
+		if !finfo.Mode().IsRegular() {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must be a regular file")
+			return opErr
+		}
+		if finfo.Size() > maxProjectRepoConfigBytes {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml exceeds 1 MiB size limit")
+			return opErr
+		}
+
+		rawBytes, rerr := io.ReadAll(io.LimitReader(f, maxProjectRepoConfigBytes+1))
+		if rerr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", rerr
+			return opErr
+		}
+		closed = true
+		if cerr := f.Close(); cerr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", cerr
+			return opErr
+		}
+		if int64(len(rawBytes)) > maxProjectRepoConfigBytes {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml exceeds 1 MiB size limit")
+			return opErr
+		}
+
+		cfg, cerr := decodeStrictProjectRepoTOML(string(rawBytes))
+		if cerr != nil {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", cerr
+			return opErr
+		}
+		resp = map[string]any{
 			"project_id": proj.ID,
 			"path":       cfgPath,
-			"exists":     false,
-			"raw_toml":   "",
-			"config":     toProjectRepoConfigJSON(config.ProjectRepoConfig{}),
-		}, http.StatusOK, "", nil
+			"exists":     true,
+			"raw_toml":   string(rawBytes),
+			"config":     toProjectRepoConfigJSON(cfg),
+		}
+		status = http.StatusOK
+		return nil
+	})
+	if lockErr != nil {
+		if opErr != nil {
+			return nil, status, code, opErr
+		}
+		return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: lock project root: %w", lockErr)
 	}
-	if lerr != nil {
-		return nil, http.StatusInternalServerError, "io_error", lerr
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must not be a symlink")
-	}
-	if info.IsDir() {
-		return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must be a regular file")
-	}
-	rawBytes, rerr := os.ReadFile(cfgPath)
-	if rerr != nil {
-		return nil, http.StatusInternalServerError, "io_error", rerr
-	}
-	cfg, cerr := config.LoadProjectRepoConfig(cfgPath)
-	if cerr != nil {
-		return nil, http.StatusUnprocessableEntity, "invalid_project_config", cerr
-	}
-	return map[string]any{
-		"project_id": proj.ID,
-		"path":       cfgPath,
-		"exists":     true,
-		"raw_toml":   string(rawBytes),
-		"config":     toProjectRepoConfigJSON(cfg),
-	}, http.StatusOK, "", nil
+	return resp, status, "", nil
 }
 
 func (s *Server) putProjectRepoConfig(ctx context.Context, projectID string, rawTOML *string, cfgObj *config.ProjectRepoConfig) (map[string]any, int, string, error) {
@@ -2203,73 +2748,156 @@ func (s *Server) putProjectRepoConfig(ctx context.Context, projectID string, raw
 		cfg = verified
 	}
 
-	aceDir := filepath.Join(resolvedRoot, ".ace")
-	cfgPath := filepath.Join(aceDir, "project.toml")
-	if info, lerr := os.Lstat(aceDir); lerr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace directory must not be a symlink")
-		}
-		if !info.IsDir() {
-			return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace must be a directory")
-		}
-	} else if errors.Is(lerr, os.ErrNotExist) {
-		if merr := os.MkdirAll(aceDir, 0o700); merr != nil {
-			return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: create .ace dir: %w", merr)
-		}
-		info, lerr2 := os.Lstat(aceDir)
-		if lerr2 != nil {
-			return nil, http.StatusInternalServerError, "io_error", lerr2
-		}
-		if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
-			return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace must be a regular directory")
-		}
-	} else {
-		return nil, http.StatusInternalServerError, "io_error", lerr
+	if int64(len(rawText)) > maxProjectRepoConfigBytes {
+		return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml exceeds 1 MiB size limit")
 	}
 
-	if info, lerr := os.Lstat(cfgPath); lerr == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must not be a symlink")
+	cfgPath := filepath.Join(resolvedRoot, ".ace", "project.toml")
+	var (
+		status int
+		code   string
+		opErr  error
+	)
+	lockErr := gitlock.WithWorktreeLock(ctx, resolvedRoot, func() error {
+		root, oerr := os.OpenRoot(resolvedRoot)
+		if oerr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: open project root: %w", oerr)
+			return opErr
 		}
-		if info.IsDir() {
-			return nil, http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must be a regular file")
-		}
-	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, http.StatusInternalServerError, "io_error", lerr
-	}
+		defer func() {
+			if cerr := root.Close(); cerr != nil {
+				s.reportErr(cerr)
+			}
+		}()
 
-	tmpFile, err := os.CreateTemp(aceDir, ".project.toml.tmp-*")
-	if err != nil {
-		return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: create temp project.toml: %w", err)
-	}
-	tmpName := tmpFile.Name()
-	renamed := false
-	defer func() {
-		if !renamed {
-			if rerr := os.Remove(tmpName); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
-				s.reportErr(rerr)
+		aceMissing := false
+		if info, lerr := root.Lstat(".ace"); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace directory must not be a symlink")
+				return opErr
+			}
+			if !info.IsDir() {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace must be a directory")
+				return opErr
+			}
+		} else if errors.Is(lerr, os.ErrNotExist) {
+			aceMissing = true
+		} else {
+			if isRootPathEscapeErr(lerr) {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", lerr
+				return opErr
+			}
+			status, code, opErr = http.StatusInternalServerError, "io_error", lerr
+			return opErr
+		}
+
+		if perr := s.checkProjectConfigPolicy(proj.ID, resolvedRoot, cfgPath, policy.AccessWrite); perr != nil {
+			status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", perr
+			return opErr
+		}
+
+		if aceMissing {
+			if merr := root.Mkdir(".ace", 0o755); merr != nil {
+				if isRootPathEscapeErr(merr) {
+					status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", merr
+					return opErr
+				}
+				status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: create .ace dir: %w", merr)
+				return opErr
+			}
+			info, lerr2 := root.Lstat(".ace")
+			if lerr2 != nil {
+				status, code, opErr = http.StatusInternalServerError, "io_error", lerr2
+				return opErr
+			}
+			if info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace must be a regular directory")
+				return opErr
 			}
 		}
-	}()
-	if err := tmpFile.Chmod(0o600); err != nil {
-		cerr := tmpFile.Close()
-		return nil, http.StatusInternalServerError, "io_error", errors.Join(err, cerr)
+
+		fileMode := os.FileMode(0o644)
+		if info, lerr := root.Lstat(".ace/project.toml"); lerr == nil {
+			if info.Mode()&os.ModeSymlink != 0 {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must not be a symlink")
+				return opErr
+			}
+			if !info.Mode().IsRegular() {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", errors.New(".ace/project.toml must be a regular file")
+				return opErr
+			}
+			if perm := info.Mode().Perm(); perm != 0 {
+				fileMode = perm
+			}
+		} else if !errors.Is(lerr, os.ErrNotExist) {
+			if isRootPathEscapeErr(lerr) {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", lerr
+				return opErr
+			}
+			status, code, opErr = http.StatusInternalServerError, "io_error", lerr
+			return opErr
+		}
+
+		tmpRel := ".ace/.project.toml.tmp-" + ulid.Make().String()
+		tmpFile, terr := root.OpenFile(tmpRel, os.O_CREATE|os.O_EXCL|os.O_WRONLY, fileMode)
+		if terr != nil {
+			if isRootPathEscapeErr(terr) {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", terr
+				return opErr
+			}
+			status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: create temp project.toml: %w", terr)
+			return opErr
+		}
+		renamed := false
+		closed := false
+		defer func() {
+			if !closed {
+				if cerr := tmpFile.Close(); cerr != nil {
+					s.reportErr(cerr)
+				}
+			}
+			if !renamed {
+				if rerr := root.Remove(tmpRel); rerr != nil && !errors.Is(rerr, os.ErrNotExist) {
+					s.reportErr(rerr)
+				}
+			}
+		}()
+
+		if cerr := tmpFile.Chmod(fileMode); cerr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: chmod temp project.toml: %w", cerr)
+			return opErr
+		}
+		if _, werr := tmpFile.WriteString(rawText); werr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: write temp project.toml: %w", werr)
+			return opErr
+		}
+		if serr := tmpFile.Sync(); serr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: sync temp project.toml: %w", serr)
+			return opErr
+		}
+		closed = true
+		if cerr := tmpFile.Close(); cerr != nil {
+			status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: close temp project.toml: %w", cerr)
+			return opErr
+		}
+		if rerr := root.Rename(tmpRel, ".ace/project.toml"); rerr != nil {
+			if isRootPathEscapeErr(rerr) {
+				status, code, opErr = http.StatusUnprocessableEntity, "invalid_project_config", rerr
+				return opErr
+			}
+			status, code, opErr = http.StatusInternalServerError, "io_error", fmt.Errorf("server: rename project.toml: %w", rerr)
+			return opErr
+		}
+		renamed = true
+		status = http.StatusOK
+		return nil
+	})
+	if lockErr != nil {
+		if opErr != nil {
+			return nil, status, code, opErr
+		}
+		return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: lock project root: %w", lockErr)
 	}
-	if _, err := tmpFile.WriteString(rawText); err != nil {
-		cerr := tmpFile.Close()
-		return nil, http.StatusInternalServerError, "io_error", errors.Join(err, cerr)
-	}
-	if err := tmpFile.Sync(); err != nil {
-		cerr := tmpFile.Close()
-		return nil, http.StatusInternalServerError, "io_error", errors.Join(err, cerr)
-	}
-	if err := tmpFile.Close(); err != nil {
-		return nil, http.StatusInternalServerError, "io_error", err
-	}
-	if err := os.Rename(tmpName, cfgPath); err != nil {
-		return nil, http.StatusInternalServerError, "io_error", fmt.Errorf("server: rename project.toml: %w", err)
-	}
-	renamed = true
 
 	return map[string]any{
 		"project_id": proj.ID,
@@ -2592,9 +3220,13 @@ func (c *serverWorkspaceAdminController) SetProjectConfig(ctx context.Context, r
 }
 
 func (c *serverWorkspaceAdminController) SetSessionProjects(ctx context.Context, req mcp.SessionProjectsSetRequest) (any, error) {
+	callerSID := strings.TrimSpace(req.CallerSessionID)
 	targetSID := strings.TrimSpace(req.TargetSessionID)
+	if targetSID != "" && targetSID != callerSID {
+		return nil, errors.New("cannot modify another session's projects")
+	}
 	if targetSID == "" {
-		targetSID = strings.TrimSpace(req.CallerSessionID)
+		targetSID = callerSID
 	}
 	if targetSID == "" {
 		return nil, errors.New("session_id is required")

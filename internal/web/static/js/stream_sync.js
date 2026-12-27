@@ -884,13 +884,15 @@
     const payload = parseJSONPayload(rawPayload);
     if (!payload || !Array.isArray(payload.projects)) return false;
     state.projects = payload.projects;
+    let filterReset = false;
     if (
       state.projectFilter &&
       state.projectFilter !== 'ALL' &&
       state.projectFilter !== 'GENERAL' &&
-      !state.projects.some((p) => p && p.id === state.projectFilter)
+      !state.projects.some((p) => p && (p.monogram === state.projectFilter || p.id === state.projectFilter))
     ) {
       state.projectFilter = 'ALL';
+      filterReset = true;
     }
     if (state.settingsPayload && state.settingsPayload.system_info) {
       state.settingsPayload.system_info.projects_count = payload.projects.length;
@@ -900,8 +902,19 @@
     if (state.view === 'settings' && typeof AceLab.renderSettingsView === 'function') {
       AceLab.renderSettingsView();
     }
-    if (state.modalKind === 'projects' && typeof AceLab.openModal === 'function') {
-      Promise.resolve(AceLab.openModal('projects')).catch(() => {});
+    if (
+      filterReset &&
+      ((state.searchQuery && state.searchQuery.trim() !== '') || state.includeArchive) &&
+      typeof AceLab.runSessionSearch === 'function'
+    ) {
+      Promise.resolve(AceLab.runSessionSearch()).catch(() => {});
+    }
+    if (state.modalKind === 'projects') {
+      if (typeof AceLab.refreshProjectsModalPreserveDraft === 'function') {
+        Promise.resolve(AceLab.refreshProjectsModalPreserveDraft()).catch(() => {});
+      } else if (typeof AceLab.openModal === 'function') {
+        Promise.resolve(AceLab.openModal('projects')).catch(() => {});
+      }
     }
     return true;
   }
@@ -1279,6 +1292,77 @@
     }
   }
 
+  function updateNavIndicators() {
+    const incidents = (state.tasksData && Array.isArray(state.tasksData.incidents))
+      ? state.tasksData.incidents
+      : ((state.opsData && Array.isArray(state.opsData.incidents)) ? state.opsData.incidents : []);
+    let incCount = 0;
+    for (let i = 0; i < incidents.length; i++) {
+      const iv = incidents[i];
+      if (iv && iv.resolved !== true && Number(iv.last_severity || 0) > 0) incCount++;
+    }
+
+    const proposals = (state.knowledgeData && Array.isArray(state.knowledgeData.proposals))
+      ? state.knowledgeData.proposals
+      : ((state.opsData && Array.isArray(state.opsData.knowledge_proposals)) ? state.opsData.knowledge_proposals : []);
+    let pendingCount = 0;
+    for (let i = 0; i < proposals.length; i++) {
+      const p = proposals[i];
+      if (p && p.status === 'pending') pendingCount++;
+    }
+
+    const tasksDot = el('rail-tasks-dot');
+    if (tasksDot) tasksDot.hidden = incCount === 0;
+    const tasksBadge = el('bnav-tasks-badge');
+    if (tasksBadge) {
+      tasksBadge.hidden = incCount === 0;
+      tasksBadge.textContent = incCount > 9 ? '9+' : String(incCount);
+    }
+
+    const knowledgeDot = el('rail-knowledge-dot');
+    if (knowledgeDot) knowledgeDot.hidden = pendingCount === 0;
+    const moreBadge = el('bnav-more-badge');
+    if (moreBadge) {
+      moreBadge.hidden = pendingCount === 0;
+      moreBadge.textContent = pendingCount > 9 ? '9+' : String(pendingCount);
+    }
+  }
+
+  async function loadTasks() {
+    const data = await apiFetch('/api/v1/tasks');
+    state.tasksData = data || {};
+    updateNavIndicators();
+    if (state.view === 'tasks' && typeof AceLab.renderTasksView === 'function') {
+      AceLab.renderTasksView();
+    }
+    return data;
+  }
+
+  async function loadKnowledge() {
+    const data = await apiFetch('/api/v1/knowledge');
+    state.knowledgeData = data || {};
+    updateNavIndicators();
+    if (state.view === 'knowledge' && typeof AceLab.renderKnowledgeView === 'function') {
+      AceLab.renderKnowledgeView();
+    }
+    return data;
+  }
+
+  async function loadProfiles() {
+    const data = await apiFetch('/api/v1/profiles');
+    state.profilesData = data || {};
+    if (data && Array.isArray(data.available_models) && data.available_models.length > 0) {
+      state.availableModels = data.available_models;
+      if (typeof AceLab.renderComposerActions === 'function') {
+        AceLab.renderComposerActions();
+      }
+    }
+    if (state.view === 'profiles' && typeof AceLab.renderProfilesView === 'function') {
+      AceLab.renderProfilesView();
+    }
+    return data;
+  }
+
   async function loadOps() {
     const data = await apiFetch('/api/v1/ops');
     const normalized = Object.assign({}, data || {});
@@ -1299,7 +1383,17 @@
         };
       }
     }
-    if (state.view === 'ops') AceLab.renderOpsView();
+    updateNavIndicators();
+    const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view);
+    if (state.view === 'tasks' && typeof AceLab.renderTasksView === 'function') {
+      if (!editorBusy) AceLab.renderTasksView();
+    } else if (state.view === 'knowledge' && typeof AceLab.renderKnowledgeView === 'function') {
+      if (!editorBusy) AceLab.renderKnowledgeView();
+    } else if (state.view === 'profiles' && typeof AceLab.renderProfilesView === 'function') {
+      AceLab.renderProfilesView();
+    } else if (state.view === 'ops' && typeof AceLab.renderOpsView === 'function') {
+      AceLab.renderOpsView();
+    }
     AceLab.renderComposerActions();
   }
 
@@ -1570,6 +1664,7 @@
             }
             if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
           }
+          const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor(state.view);
           if (state.view === 'settings') {
             if (typeof AceLab.loadSettings === 'function') {
               Promise.resolve(AceLab.loadSettings()).catch(() => {});
@@ -1578,6 +1673,17 @@
             }
           } else if (state.view === 'chat' && currentThinkingDisplay() !== prevThinking && typeof AceLab.renderTimeline === 'function') {
             AceLab.renderTimeline();
+          } else if (state.view === 'tasks' && typeof AceLab.renderTasksView === 'function') {
+            if (!editorBusy) AceLab.renderTasksView();
+          } else if (state.view === 'knowledge' && typeof AceLab.renderKnowledgeView === 'function') {
+            if (!editorBusy) AceLab.renderKnowledgeView();
+          } else if (state.view === 'profiles') {
+            if (typeof AceLab.renderProfilesView === 'function') {
+              AceLab.renderProfilesView();
+            }
+            if (typeof AceLab.loadProfiles === 'function') {
+              Promise.resolve(AceLab.loadProfiles()).catch(() => {});
+            }
           }
           return;
         }
@@ -1617,6 +1723,10 @@
     ingestEvent,
     loadBootstrap,
     loadOps,
+    loadTasks,
+    loadKnowledge,
+    loadProfiles,
+    updateNavIndicators,
     loadFlow,
     refreshFlowList,
     connectWS,

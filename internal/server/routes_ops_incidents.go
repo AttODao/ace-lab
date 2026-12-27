@@ -10,18 +10,22 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/gate"
+	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -32,9 +36,27 @@ func (s *Server) registerOpsRoutes() {
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/review", s.handleSessionReview)
 	s.mux.HandleFunc("POST /api/v1/proposals/{id}/approve", s.handleApproveProposal)
 	s.mux.HandleFunc("POST /api/v1/proposals/{id}/reject", s.handleRejectProposal)
+	s.mux.HandleFunc("PATCH /api/v1/proposals/{id}", s.handlePatchProposal)
 	s.mux.HandleFunc("POST /api/v1/incidents/ingest", s.handleIngestIncident)
+	s.mux.HandleFunc("POST /api/v1/incidents/{job_id}/resolve", s.handleResolveIncident)
 	s.mux.HandleFunc("POST /api/v1/facts/{sha}/undo", s.handleUndoFact)
 	s.mux.HandleFunc("POST /api/v1/skills/trial", s.handleMountTrialSkill)
+
+	s.mux.HandleFunc("GET /api/v1/profiles", s.handleListProfiles)
+	s.mux.HandleFunc("PATCH /api/v1/profiles/{id}", s.handlePatchProfile)
+	s.mux.HandleFunc("DELETE /api/v1/profiles/{id}/override", s.handleDeleteProfileOverride)
+
+	s.mux.HandleFunc("GET /api/v1/tasks", s.handleListTasks)
+	s.mux.HandleFunc("PATCH /api/v1/tasks/{id}", s.handlePatchTask)
+	s.mux.HandleFunc("DELETE /api/v1/tasks/{id}/override", s.handleDeleteTaskOverride)
+	s.mux.HandleFunc("POST /api/v1/tasks/{id}/run", s.handleRunTask)
+
+	s.mux.HandleFunc("GET /api/v1/knowledge", s.handleGetKnowledge)
+	s.mux.HandleFunc("POST /api/v1/knowledge/facts", s.handlePostKnowledgeFact)
+	s.mux.HandleFunc("DELETE /api/v1/knowledge/global-facts/{id}", s.handleDeleteGlobalFact)
+	s.mux.HandleFunc("PUT /api/v1/knowledge/owner-profile", s.handlePutOwnerProfile)
+	s.mux.HandleFunc("PUT /api/v1/knowledge/rules/{name}", s.handlePutKnowledgeRule)
+	s.mux.HandleFunc("DELETE /api/v1/knowledge/rules/{name}", s.handleDeleteKnowledgeRule)
 }
 
 type incidentView struct {
@@ -103,16 +125,14 @@ func (s *Server) availableModelViews(bundle *config.Bundle) []modelCatalogItemVi
 	return out
 }
 
-func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
-	ctx := r.Context()
+func (s *Server) queryIncidents(ctx context.Context) ([]incidentView, error) {
 	rows, err := s.store.Reader().QueryContext(ctx, `
 		SELECT job_id, last_fingerprint, last_severity, cooldown_sec, last_alerted_at, rolling_session_id
 		FROM incident_fingerprints
 		ORDER BY COALESCE(last_alerted_at, 0) DESC, job_id ASC;`,
 	)
 	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-		return
+		return nil, err
 	}
 	incidents := []incidentView{}
 	for rows.Next() {
@@ -121,8 +141,7 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 		var lastAlert sql.NullInt64
 		if serr := rows.Scan(&iv.JobID, &fp, &iv.LastSeverity, &iv.CooldownSec, &lastAlert, &roll); serr != nil {
 			cerr := rows.Close()
-			writeJSONError(w, http.StatusInternalServerError, "db_error", errors.Join(serr, cerr).Error())
-			return
+			return nil, errors.Join(serr, cerr)
 		}
 		iv.LastFingerprint = nullStrPtr(fp)
 		iv.RollingSessionID = nullStrPtr(roll)
@@ -134,36 +153,34 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 	}
 	if rerr := rows.Err(); rerr != nil {
 		cerr := rows.Close()
-		writeJSONError(w, http.StatusInternalServerError, "db_error", errors.Join(rerr, cerr).Error())
-		return
+		return nil, errors.Join(rerr, cerr)
 	}
 	if cerr := rows.Close(); cerr != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
-		return
+		return nil, cerr
 	}
+	return incidents, nil
+}
 
-	facts := s.scanReversibleFacts(ctx)
-	proposals, err := s.store.ListKnowledgeProposals(ctx, "", 50)
-	if err != nil {
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
-		return
-	}
-	if proposals == nil {
-		proposals = []db.KnowledgeProposal{}
-	}
+func (s *Server) buildRoleAudits() map[string]acp.EngineAuditReport {
 	audits := make(map[string]acp.EngineAuditReport)
 	for role, binding := range s.bundle.Routing.Roles {
 		if eng, ok := s.bundle.Engines.Engines[binding.Engine]; ok {
-			if prof, pok := s.bundle.Profiles[binding.BehaviorProfile]; pok {
+			if prof, pok := s.EffectiveProfileByID(binding.BehaviorProfile); pok {
 				audits[string(role)] = acp.AuditEnginePassthrough(eng, prof)
 			}
 		}
 	}
+	return audits
+}
 
-	curSettings, _ := s.CurrentSettings()
+func (s *Server) buildEffectiveOverrideViews(bundle *config.Bundle, curSettings config.UserSettings) map[string]effectiveOverrideView {
+	if bundle == nil {
+		b := s.effectiveBundle()
+		bundle = &b
+	}
 	effectiveOverrides := make(map[string]effectiveOverrideView)
 	for _, slot := range config.AllFeatureSlots {
-		eff, _, overridden, _, ok := config.ResolveFeatureBinding(&s.bundle, curSettings, slot)
+		eff, _, overridden, _, ok := config.ResolveFeatureBinding(bundle, curSettings, slot)
 		if !ok || !overridden {
 			continue
 		}
@@ -180,6 +197,31 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 			BaselineRole:      string(baselineRole),
 		}
 	}
+	return effectiveOverrides
+}
+
+func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	incidents, err := s.queryIncidents(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	facts := s.scanReversibleFacts(ctx)
+	proposals, err := s.store.ListKnowledgeProposals(ctx, "", 50)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if proposals == nil {
+		proposals = []db.KnowledgeProposal{}
+	}
+	effProfiles := s.EffectiveProfilesMap()
+	effBundle := s.effectiveBundleWith(effProfiles)
+	audits := s.buildRoleAudits()
+	curSettings, _ := s.CurrentSettings()
+	effectiveOverrides := s.buildEffectiveOverrideViews(&effBundle, curSettings)
 
 	stale := s.cfg.StaleTerms
 	if stale == nil {
@@ -189,10 +231,7 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 	if gf == nil {
 		gf = []string{}
 	}
-	jobs := s.cfg.ScheduledJobs
-	if jobs == nil {
-		jobs = []config.ScheduledJobConfig{}
-	}
+	jobs := s.buildScheduledJobViews(incidents)
 
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"incidents":           incidents,
@@ -202,9 +241,9 @@ func (s *Server) handleGetOps(w http.ResponseWriter, r *http.Request) {
 		"engine_inspector": map[string]any{
 			"engines":             s.bundle.Engines.Engines,
 			"routing":             s.bundle.Routing,
-			"profiles":            s.bundle.Profiles,
+			"profiles":            effProfiles,
 			"audits":              audits,
-			"available_models":    s.availableModelViews(&s.bundle),
+			"available_models":    s.availableModelViews(&effBundle),
 			"effective_overrides": effectiveOverrides,
 		},
 		"knowledge_flags": map[string]any{
@@ -330,7 +369,7 @@ func (s *Server) handleSessionReview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	prof := s.bundle.Profiles[row.BehaviorProfileID]
+	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
 	force := true
 	if body.Force != nil {
 		force = *body.Force
@@ -390,7 +429,12 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 	if !s.fixtureMode && s.acp != nil {
 		if revBinding, ok := s.bundle.Routing.Roles[config.RoleReviewer]; ok {
 			if engSpec, eok := s.bundle.Engines.Engines[revBinding.Engine]; eok {
-				if revProf, pok := s.bundle.Profiles[revBinding.BehaviorProfile]; pok {
+				revProf, pok := s.EffectiveProfileByID(revBinding.BehaviorProfile)
+				if !pok {
+					revProf = s.EffectiveProfile(revBinding.BehaviorProfile, revBinding.Engine, revBinding.Model)
+					pok = revProf.ProfileID != ""
+				}
+				if pok {
 					aceBin := s.resolveACEBinary()
 					worktreePath := s.cfg.KnowledgeDir
 					if strings.TrimSpace(worktreePath) == "" {
@@ -406,6 +450,7 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 							Effort:       s.resolveDefaultEffort(revBinding.Engine, revBinding.Model, &revBinding),
 							RoleID:       config.RoleReviewer,
 							Profile:      revProf,
+							StaticPrefix: strings.TrimSpace(revProf.PromptOverlay.StaticPrefixAddendum),
 							WorktreePath: worktreePath,
 							ACECommand:   aceBin,
 							HookBinary:   aceBin,
@@ -470,6 +515,9 @@ func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, r, &req, true) {
 		return
 	}
+	s.knowledgeMu.Lock()
+	defer s.knowledgeMu.Unlock()
+
 	ctx := r.Context()
 	id := strings.TrimSpace(r.PathValue("id"))
 	p, err := s.store.GetKnowledgeProposal(ctx, id)
@@ -1053,6 +1101,8 @@ func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
 	if !decodeStrictJSON(w, r, &req, true) {
 		return
 	}
+	s.knowledgeMu.Lock()
+	defer s.knowledgeMu.Unlock()
 
 	if strings.HasPrefix(sha, "global:") {
 		if err := knowledge.UndoGlobalFact(ctx, s.cfg.KnowledgeDir, sha, s.clock); err != nil {
@@ -1171,4 +1221,1495 @@ func (s *Server) handleMountTrialSkill(w http.ResponseWriter, r *http.Request) {
 		"skill_name":   req.SkillName,
 		"mounted_path": mountedPath,
 	})
+}
+
+type profileBoundModelView struct {
+	EngineID    string `json:"engine_id"`
+	ModelID     string `json:"model_id"`
+	DisplayName string `json:"display_name"`
+}
+
+type profileView struct {
+	ProfileID      string                           `json:"profile_id"`
+	Baseline       config.ModelBehaviorProfile      `json:"baseline"`
+	Effective      config.ModelBehaviorProfile      `json:"effective"`
+	Overridden     bool                             `json:"overridden"`
+	BoundModels    []profileBoundModelView          `json:"bound_models"`
+	AssignedRoles  []string                         `json:"assigned_roles"`
+	IsBaseTemplate bool                             `json:"is_base_template"`
+	Audits         map[string]acp.EngineAuditReport `json:"audits"`
+}
+
+type patchPromptOverlay struct {
+	StaticPrefixAddendum *string `json:"static_prefix_addendum"`
+	DynamicTailReanchor  *string `json:"dynamic_tail_reanchor"`
+}
+
+type patchEditStrategy struct {
+	Mode                   *string `json:"mode"`
+	MaxSingleEditLines     *int    `json:"max_single_edit_lines"`
+	BlockShellFileMutation *bool   `json:"block_shell_file_mutation"`
+}
+
+type patchToolPreset struct {
+	Preset               *string `json:"preset"`
+	ToolOutputMaxLines   *int    `json:"tool_output_max_lines"`
+	NativeShellDenyFatal *bool   `json:"native_shell_deny_fatal"`
+}
+
+type patchContextPolicy struct {
+	PruneAfterTurns      *int  `json:"prune_after_turns"`
+	HandoffThresholdPct  *int  `json:"handoff_threshold_pct"`
+	MaxActiveSkills      *int  `json:"max_active_skills"`
+	SubtaskPrefixSharing *bool `json:"subtask_prefix_sharing"`
+}
+
+type patchEnginePassthrough struct {
+	ReasoningTraceMode  *string `json:"reasoning_trace_mode"`
+	CacheHintMode       *string `json:"cache_hint_mode"`
+	ForceToolChoiceAuto *bool   `json:"force_tool_choice_auto"`
+	DisableNativeTools  *bool   `json:"disable_native_tools"`
+}
+
+type patchWorkflowPolicy struct {
+	RequirePlanAboveFiles    *int      `json:"require_plan_above_files"`
+	MaxSameErrorBeforeReplan *int      `json:"max_same_error_before_replan"`
+	ReviewStrictness         *string   `json:"review_strictness"`
+	Middleware               *[]string `json:"middleware"`
+}
+
+type patchProfileRequest struct {
+	MatchPatterns     *[]string               `json:"match_patterns"`
+	PromptOverlay     *patchPromptOverlay     `json:"prompt_overlay"`
+	EditStrategy      *patchEditStrategy      `json:"edit_strategy"`
+	ToolPreset        *patchToolPreset        `json:"tool_preset"`
+	ContextPolicy     *patchContextPolicy     `json:"context_policy"`
+	EnginePassthrough *patchEnginePassthrough `json:"engine_passthrough"`
+	WorkflowPolicy    *patchWorkflowPolicy    `json:"workflow_policy"`
+}
+
+func (s *Server) middlewareIDSet() map[string]bool {
+	mwIDs := make(map[string]bool, len(s.cfg.Middleware))
+	for _, mw := range s.cfg.Middleware {
+		if id := strings.TrimSpace(mw.ID); id != "" {
+			mwIDs[id] = true
+		}
+	}
+	return mwIDs
+}
+
+func (s *Server) sortedMiddlewareIDs() []string {
+	mwSet := s.middlewareIDSet()
+	ids := make([]string, 0, len(mwSet))
+	for id := range mwSet {
+		ids = append(ids, id)
+	}
+	slices.Sort(ids)
+	return ids
+}
+
+func profilesEqual(a, b config.ModelBehaviorProfile) bool {
+	return a.ProfileID == b.ProfileID &&
+		a.Inherits == b.Inherits &&
+		slices.Equal(a.MatchPatterns, b.MatchPatterns) &&
+		a.PromptOverlay == b.PromptOverlay &&
+		a.EditStrategy == b.EditStrategy &&
+		a.ToolPreset == b.ToolPreset &&
+		a.ContextPolicy == b.ContextPolicy &&
+		a.EnginePassthrough == b.EnginePassthrough &&
+		a.WorkflowPolicy.RequirePlanAboveFiles == b.WorkflowPolicy.RequirePlanAboveFiles &&
+		a.WorkflowPolicy.MaxSameErrorBeforeReplan == b.WorkflowPolicy.MaxSameErrorBeforeReplan &&
+		a.WorkflowPolicy.ReviewStrictness == b.WorkflowPolicy.ReviewStrictness &&
+		slices.Equal(a.WorkflowPolicy.Middleware, b.WorkflowPolicy.Middleware)
+}
+
+func (s *Server) profileWritableBindingReason(effBundle *config.Bundle, profileID string, curSettings config.UserSettings) (string, bool) {
+	writableRoles := []config.RoleID{config.RoleImplementer, config.RoleArchitect, config.RoleFast}
+	for _, role := range writableRoles {
+		if b, ok := s.bundle.Routing.Roles[role]; ok && b.BehaviorProfile == profileID {
+			return "roles." + string(role), true
+		}
+	}
+	for _, m := range s.bundle.Routing.Models {
+		if m.BehaviorProfile == profileID {
+			return fmt.Sprintf("models(%s/%s)", m.Engine, m.Model), true
+		}
+	}
+	for _, slot := range config.AllFeatureSlots {
+		if ov, ok := curSettings.FeatureModels[slot]; ok && strings.TrimSpace(ov.Model) != "" {
+			if strings.TrimSpace(ov.BehaviorProfile) == profileID {
+				return "feature_models." + slot, true
+			}
+			if eff, _, overridden, _, resolvedOK := config.ResolveFeatureBinding(effBundle, curSettings, slot); resolvedOK && overridden && eff.BehaviorProfile == profileID {
+				return "feature_models." + slot, true
+			}
+		}
+	}
+	return "", false
+}
+
+func (s *Server) buildProfileView(effBundle *config.Bundle, profileID string, base, eff config.ModelBehaviorProfile, overridden bool, curSettings config.UserSettings, catalog []modelCatalogItemView) profileView {
+	boundModels := make([]profileBoundModelView, 0)
+	seenModels := make(map[[2]string]bool)
+	addBoundModel := func(engineID, modelID, displayName string) {
+		if engineID == "" && modelID == "" {
+			return
+		}
+		key := [2]string{engineID, modelID}
+		if seenModels[key] {
+			return
+		}
+		seenModels[key] = true
+		dn := strings.TrimSpace(displayName)
+		if dn == "" {
+			if cat, ok := effBundle.FindModelCatalogEntry(engineID, modelID); ok && strings.TrimSpace(cat.DisplayName) != "" {
+				dn = strings.TrimSpace(cat.DisplayName)
+			} else {
+				dn = modelID
+			}
+		}
+		boundModels = append(boundModels, profileBoundModelView{
+			EngineID:    engineID,
+			ModelID:     modelID,
+			DisplayName: dn,
+		})
+	}
+
+	for _, m := range catalog {
+		if m.BehaviorProfileID == profileID {
+			addBoundModel(m.EngineID, m.ModelID, m.DisplayName)
+		}
+	}
+
+	roleKeys := make([]string, 0, len(s.bundle.Routing.Roles))
+	for role := range s.bundle.Routing.Roles {
+		roleKeys = append(roleKeys, string(role))
+	}
+	slices.Sort(roleKeys)
+
+	assignedRoles := make([]string, 0)
+	seenRoles := make(map[string]bool)
+	addRole := func(r string) {
+		if r == "" || seenRoles[r] {
+			return
+		}
+		seenRoles[r] = true
+		assignedRoles = append(assignedRoles, r)
+	}
+
+	for _, role := range config.AllRequiredRoles {
+		if b, ok := s.bundle.Routing.Roles[role]; ok && b.BehaviorProfile == profileID {
+			addRole(string(role))
+			addBoundModel(b.Engine, b.Model, "")
+		}
+	}
+	for _, rk := range roleKeys {
+		b := s.bundle.Routing.Roles[config.RoleID(rk)]
+		if b.BehaviorProfile == profileID {
+			addRole(rk)
+			addBoundModel(b.Engine, b.Model, "")
+		}
+	}
+
+	optKeys := make([]string, 0, len(s.bundle.Routing.OptionalProfiles))
+	for k := range s.bundle.Routing.OptionalProfiles {
+		optKeys = append(optKeys, k)
+	}
+	slices.Sort(optKeys)
+	for _, k := range optKeys {
+		b := s.bundle.Routing.OptionalProfiles[k]
+		if b.BehaviorProfile == profileID {
+			addBoundModel(b.Engine, b.Model, "")
+		}
+	}
+
+	for _, slot := range config.AllFeatureSlots {
+		effBind, _, isOv, _, ok := config.ResolveFeatureBinding(effBundle, curSettings, slot)
+		if !ok || !isOv || effBind.BehaviorProfile != profileID {
+			continue
+		}
+		addRole(slot)
+		addBoundModel(effBind.Engine, effBind.Model, "")
+	}
+
+	sort.Slice(boundModels, func(i, j int) bool {
+		if boundModels[i].EngineID != boundModels[j].EngineID {
+			return boundModels[i].EngineID < boundModels[j].EngineID
+		}
+		return boundModels[i].ModelID < boundModels[j].ModelID
+	})
+
+	audits := make(map[string]acp.EngineAuditReport)
+	for _, bm := range boundModels {
+		if _, done := audits[bm.EngineID]; done {
+			continue
+		}
+		if eng, ok := s.bundle.Engines.Engines[bm.EngineID]; ok {
+			audits[bm.EngineID] = acp.AuditEnginePassthrough(eng, eff)
+		}
+	}
+
+	return profileView{
+		ProfileID:      profileID,
+		Baseline:       cloneModelBehaviorProfile(base),
+		Effective:      cloneModelBehaviorProfile(eff),
+		Overridden:     overridden,
+		BoundModels:    boundModels,
+		AssignedRoles:  assignedRoles,
+		IsBaseTemplate: len(boundModels) == 0 && len(assignedRoles) == 0,
+		Audits:         audits,
+	}
+}
+
+func (s *Server) handleListProfiles(w http.ResponseWriter, _ *http.Request) {
+	curSettings, _ := s.CurrentSettings()
+
+	s.profilesMu.RLock()
+	ids := make([]string, 0, len(s.bundle.Profiles))
+	effProfiles := make(map[string]config.ModelBehaviorProfile, len(s.bundle.Profiles))
+	overriddenIDs := make(map[string]bool, len(s.profileOverrides))
+	for id, base := range s.bundle.Profiles {
+		ids = append(ids, id)
+		if ov, ok := s.profileOverrides[id]; ok {
+			effProfiles[id] = cloneModelBehaviorProfile(ov)
+			overriddenIDs[id] = true
+		} else {
+			effProfiles[id] = cloneModelBehaviorProfile(base)
+		}
+	}
+	s.profilesMu.RUnlock()
+
+	slices.Sort(ids)
+	effBundle := s.effectiveBundleWith(effProfiles)
+	catalog := s.availableModelViews(&effBundle)
+	profiles := make([]profileView, 0, len(ids))
+	for _, id := range ids {
+		profiles = append(profiles, s.buildProfileView(&effBundle, id, s.bundle.Profiles[id], effProfiles[id], overriddenIDs[id], curSettings, catalog))
+	}
+
+	engines := s.bundle.Engines.Engines
+	if engines == nil {
+		engines = map[string]config.EngineSpec{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"profiles":            profiles,
+		"engines":             engines,
+		"routing":             s.bundle.Routing,
+		"audits":              s.buildRoleAudits(),
+		"available_models":    catalog,
+		"effective_overrides": s.buildEffectiveOverrideViews(&effBundle, curSettings),
+		"middleware_ids":      s.sortedMiddlewareIDs(),
+	})
+}
+
+func (s *Server) handlePatchProfile(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req patchProfileRequest
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	base, exists := s.bundle.Profiles[id]
+	if !exists {
+		writeJSONError(w, http.StatusNotFound, "not_found", fmt.Sprintf("behavior profile %q not found", id))
+		return
+	}
+
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+
+	curSettings, _ := s.CurrentSettings()
+	mwIDs := s.middlewareIDSet()
+
+	s.profilesMu.Lock()
+	cand := cloneModelBehaviorProfile(base)
+	if ov, ok := s.profileOverrides[id]; ok {
+		cand = cloneModelBehaviorProfile(ov)
+	}
+
+	if req.MatchPatterns != nil {
+		cand.MatchPatterns = slices.Clone(*req.MatchPatterns)
+	}
+	if req.PromptOverlay != nil {
+		if req.PromptOverlay.StaticPrefixAddendum != nil {
+			cand.PromptOverlay.StaticPrefixAddendum = *req.PromptOverlay.StaticPrefixAddendum
+		}
+		if req.PromptOverlay.DynamicTailReanchor != nil {
+			cand.PromptOverlay.DynamicTailReanchor = *req.PromptOverlay.DynamicTailReanchor
+		}
+	}
+	if req.EditStrategy != nil {
+		if req.EditStrategy.Mode != nil {
+			cand.EditStrategy.Mode = *req.EditStrategy.Mode
+		}
+		if req.EditStrategy.MaxSingleEditLines != nil {
+			cand.EditStrategy.MaxSingleEditLines = *req.EditStrategy.MaxSingleEditLines
+		}
+		if req.EditStrategy.BlockShellFileMutation != nil {
+			cand.EditStrategy.BlockShellFileMutation = *req.EditStrategy.BlockShellFileMutation
+		}
+	}
+	if req.ToolPreset != nil {
+		if req.ToolPreset.Preset != nil {
+			cand.ToolPreset.Preset = *req.ToolPreset.Preset
+		}
+		if req.ToolPreset.ToolOutputMaxLines != nil {
+			cand.ToolPreset.ToolOutputMaxLines = *req.ToolPreset.ToolOutputMaxLines
+		}
+		if req.ToolPreset.NativeShellDenyFatal != nil {
+			cand.ToolPreset.NativeShellDenyFatal = *req.ToolPreset.NativeShellDenyFatal
+		}
+	}
+	if req.ContextPolicy != nil {
+		if req.ContextPolicy.PruneAfterTurns != nil {
+			cand.ContextPolicy.PruneAfterTurns = *req.ContextPolicy.PruneAfterTurns
+		}
+		if req.ContextPolicy.HandoffThresholdPct != nil {
+			cand.ContextPolicy.HandoffThresholdPct = *req.ContextPolicy.HandoffThresholdPct
+		}
+		if req.ContextPolicy.MaxActiveSkills != nil {
+			cand.ContextPolicy.MaxActiveSkills = *req.ContextPolicy.MaxActiveSkills
+		}
+		if req.ContextPolicy.SubtaskPrefixSharing != nil {
+			cand.ContextPolicy.SubtaskPrefixSharing = *req.ContextPolicy.SubtaskPrefixSharing
+		}
+	}
+	if req.EnginePassthrough != nil {
+		if req.EnginePassthrough.ReasoningTraceMode != nil {
+			cand.EnginePassthrough.ReasoningTraceMode = *req.EnginePassthrough.ReasoningTraceMode
+		}
+		if req.EnginePassthrough.CacheHintMode != nil {
+			cand.EnginePassthrough.CacheHintMode = *req.EnginePassthrough.CacheHintMode
+		}
+		if req.EnginePassthrough.ForceToolChoiceAuto != nil {
+			cand.EnginePassthrough.ForceToolChoiceAuto = *req.EnginePassthrough.ForceToolChoiceAuto
+		}
+		if req.EnginePassthrough.DisableNativeTools != nil {
+			cand.EnginePassthrough.DisableNativeTools = *req.EnginePassthrough.DisableNativeTools
+		}
+	}
+	if req.WorkflowPolicy != nil {
+		if req.WorkflowPolicy.RequirePlanAboveFiles != nil {
+			cand.WorkflowPolicy.RequirePlanAboveFiles = *req.WorkflowPolicy.RequirePlanAboveFiles
+		}
+		if req.WorkflowPolicy.MaxSameErrorBeforeReplan != nil {
+			cand.WorkflowPolicy.MaxSameErrorBeforeReplan = *req.WorkflowPolicy.MaxSameErrorBeforeReplan
+		}
+		if req.WorkflowPolicy.ReviewStrictness != nil {
+			cand.WorkflowPolicy.ReviewStrictness = *req.WorkflowPolicy.ReviewStrictness
+		}
+		if req.WorkflowPolicy.Middleware != nil {
+			cand.WorkflowPolicy.Middleware = slices.Clone(*req.WorkflowPolicy.Middleware)
+		}
+	}
+
+	if base.ProfileID != "" {
+		cand.ProfileID = base.ProfileID
+	} else {
+		cand.ProfileID = id
+	}
+	cand.Inherits = base.Inherits
+
+	if err := config.ValidateProfile(&cand, mwIDs); err != nil {
+		s.profilesMu.Unlock()
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile", err.Error())
+		return
+	}
+	if cand.EditStrategy.Mode == "read_only" {
+		curEffProfiles := make(map[string]config.ModelBehaviorProfile, len(s.bundle.Profiles))
+		for k, bp := range s.bundle.Profiles {
+			if ov, ok := s.profileOverrides[k]; ok {
+				curEffProfiles[k] = cloneModelBehaviorProfile(ov)
+			} else {
+				curEffProfiles[k] = cloneModelBehaviorProfile(bp)
+			}
+		}
+		curEffBundle := s.effectiveBundleWith(curEffProfiles)
+		if binding, bound := s.profileWritableBindingReason(&curEffBundle, id, curSettings); bound {
+			s.profilesMu.Unlock()
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile",
+				fmt.Sprintf("behavior_profile %q cannot be set to read_only while bound to %s", id, binding))
+			return
+		}
+	}
+
+	nextOverrides := make(map[string]config.ModelBehaviorProfile, len(s.profileOverrides)+1)
+	for k, v := range s.profileOverrides {
+		nextOverrides[k] = cloneModelBehaviorProfile(v)
+	}
+	overridden := false
+	if profilesEqual(cand, base) {
+		delete(nextOverrides, id)
+	} else {
+		nextOverrides[id] = cloneModelBehaviorProfile(cand)
+		overridden = true
+	}
+
+	ctx := r.Context()
+	var persistErr error
+	if len(nextOverrides) == 0 {
+		persistErr = s.store.DeleteAppSettingKey(ctx, profileOverridesSettingKey)
+	} else {
+		persistErr = s.store.SaveAppSettingJSON(ctx, profileOverridesSettingKey, nextOverrides)
+	}
+	if persistErr != nil {
+		s.profilesMu.Unlock()
+		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
+		return
+	}
+	s.profileOverrides = nextOverrides
+	s.profilesMu.Unlock()
+
+	effBundle := s.effectiveBundle()
+	view := s.buildProfileView(&effBundle, id, base, cand, overridden, curSettings, s.availableModelViews(&effBundle))
+	s.writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleDeleteProfileOverride(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	base, exists := s.bundle.Profiles[id]
+	if !exists {
+		writeJSONError(w, http.StatusNotFound, "not_found", fmt.Sprintf("behavior profile %q not found", id))
+		return
+	}
+
+	s.settingsWriteMu.Lock()
+	defer s.settingsWriteMu.Unlock()
+
+	curSettings, _ := s.CurrentSettings()
+
+	s.profilesMu.Lock()
+	if base.EditStrategy.Mode == "read_only" {
+		curEffProfiles := make(map[string]config.ModelBehaviorProfile, len(s.bundle.Profiles))
+		for k, bp := range s.bundle.Profiles {
+			if ov, ok := s.profileOverrides[k]; ok {
+				curEffProfiles[k] = cloneModelBehaviorProfile(ov)
+			} else {
+				curEffProfiles[k] = cloneModelBehaviorProfile(bp)
+			}
+		}
+		curEffBundle := s.effectiveBundleWith(curEffProfiles)
+		if binding, bound := s.profileWritableBindingReason(&curEffBundle, id, curSettings); bound {
+			s.profilesMu.Unlock()
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_profile",
+				fmt.Sprintf("behavior_profile %q cannot revert to read_only while bound to %s", id, binding))
+			return
+		}
+	}
+	nextOverrides := make(map[string]config.ModelBehaviorProfile, len(s.profileOverrides))
+	for k, v := range s.profileOverrides {
+		if k == id {
+			continue
+		}
+		nextOverrides[k] = cloneModelBehaviorProfile(v)
+	}
+	ctx := r.Context()
+	var persistErr error
+	if len(nextOverrides) == 0 {
+		persistErr = s.store.DeleteAppSettingKey(ctx, profileOverridesSettingKey)
+	} else {
+		persistErr = s.store.SaveAppSettingJSON(ctx, profileOverridesSettingKey, nextOverrides)
+	}
+	if persistErr != nil {
+		s.profilesMu.Unlock()
+		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
+		return
+	}
+	s.profileOverrides = nextOverrides
+	s.profilesMu.Unlock()
+
+	effBundle := s.effectiveBundle()
+	view := s.buildProfileView(&effBundle, id, base, base, false, curSettings, s.availableModelViews(&effBundle))
+	s.writeJSON(w, http.StatusOK, view)
+}
+
+type scheduledJobView struct {
+	ID                  string                        `json:"id"`
+	Kind                string                        `json:"kind"`
+	Schedule            string                        `json:"schedule"`
+	BaselineSchedule    string                        `json:"baseline_schedule"`
+	Trigger             string                        `json:"trigger"`
+	Role                config.RoleID                 `json:"role"`
+	Command             []string                      `json:"command"`
+	Description         string                        `json:"description"`
+	BaselineDescription string                        `json:"baseline_description"`
+	Enabled             bool                          `json:"enabled"`
+	BaselineEnabled     bool                          `json:"baseline_enabled"`
+	Overridden          bool                          `json:"overridden"`
+	Runnable            bool                          `json:"runnable"`
+	Running             bool                          `json:"running"`
+	LastRun             *config.ScheduledJobRunRecord `json:"last_run,omitempty"`
+	Incident            *incidentView                 `json:"incident,omitempty"`
+}
+
+func (s *Server) findScheduledJob(id string) (config.ScheduledJobConfig, bool) {
+	for _, j := range s.cfg.ScheduledJobs {
+		if j.ID == id {
+			return j, true
+		}
+	}
+	return config.ScheduledJobConfig{}, false
+}
+
+func (s *Server) buildScheduledJobView(job config.ScheduledJobConfig, incidentByJob map[string]incidentView) scheduledJobView {
+	s.taskMu.RLock()
+	ov, hasOv := s.taskOverrides[job.ID]
+	lastRun, hasLastRun := s.taskRuns[job.ID]
+	s.taskMu.RUnlock()
+
+	s.taskRunMu.Lock()
+	running := s.activeTaskRuns[job.ID]
+	s.taskRunMu.Unlock()
+
+	effSchedule := job.Schedule
+	effDescription := job.Description
+	effEnabled := job.Enabled
+	overridden := false
+	if hasOv {
+		if ov.Schedule != nil {
+			effSchedule = *ov.Schedule
+			overridden = true
+		}
+		if ov.Description != nil {
+			effDescription = *ov.Description
+			overridden = true
+		}
+		if ov.Enabled != nil {
+			effEnabled = *ov.Enabled
+			overridden = true
+		}
+	}
+	cmd := slices.Clone(job.Command)
+	if cmd == nil {
+		cmd = []string{}
+	}
+	var lastRunPtr *config.ScheduledJobRunRecord
+	if hasLastRun {
+		recCopy := lastRun
+		lastRunPtr = &recCopy
+	}
+	var incPtr *incidentView
+	if iv, ok := incidentByJob[job.ID]; ok {
+		ivCopy := iv
+		incPtr = &ivCopy
+	}
+	return scheduledJobView{
+		ID:                  job.ID,
+		Kind:                job.Kind,
+		Schedule:            effSchedule,
+		BaselineSchedule:    job.Schedule,
+		Trigger:             job.Trigger,
+		Role:                job.Role,
+		Command:             cmd,
+		Description:         effDescription,
+		BaselineDescription: job.Description,
+		Enabled:             effEnabled,
+		BaselineEnabled:     job.Enabled,
+		Overridden:          overridden,
+		Runnable:            len(job.Command) > 0,
+		Running:             running,
+		LastRun:             lastRunPtr,
+		Incident:            incPtr,
+	}
+}
+
+func (s *Server) buildScheduledJobViews(incidents []incidentView) []scheduledJobView {
+	incidentByJob := make(map[string]incidentView, len(incidents))
+	for _, iv := range incidents {
+		incidentByJob[iv.JobID] = iv
+	}
+	out := make([]scheduledJobView, 0, len(s.cfg.ScheduledJobs))
+	for _, job := range s.cfg.ScheduledJobs {
+		out = append(out, s.buildScheduledJobView(job, incidentByJob))
+	}
+	return out
+}
+
+func (s *Server) incidentMapForJob(ctx context.Context, jobID string) map[string]incidentView {
+	out := make(map[string]incidentView, 1)
+	var iv incidentView
+	var fp, roll sql.NullString
+	var lastAlert sql.NullInt64
+	err := s.store.Reader().QueryRowContext(ctx, `
+		SELECT job_id, last_fingerprint, last_severity, cooldown_sec, last_alerted_at, rolling_session_id
+		FROM incident_fingerprints
+		WHERE job_id = ?;`,
+		jobID,
+	).Scan(&iv.JobID, &fp, &iv.LastSeverity, &iv.CooldownSec, &lastAlert, &roll)
+	if err == nil {
+		iv.LastFingerprint = nullStrPtr(fp)
+		iv.RollingSessionID = nullStrPtr(roll)
+		if lastAlert.Valid {
+			v := lastAlert.Int64
+			iv.LastAlertedAt = &v
+		}
+		out[iv.JobID] = iv
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		s.reportErr(err)
+	}
+	return out
+}
+
+func (s *Server) handleListTasks(w http.ResponseWriter, r *http.Request) {
+	incidents, err := s.queryIncidents(r.Context())
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"scheduled_jobs": s.buildScheduledJobViews(incidents),
+		"incidents":      incidents,
+	})
+}
+
+func (s *Server) handlePatchTask(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		Enabled     *bool   `json:"enabled"`
+		Schedule    *string `json:"schedule"`
+		Description *string `json:"description"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	job, exists := s.findScheduledJob(id)
+	if !exists {
+		writeJSONError(w, http.StatusNotFound, "not_found", fmt.Sprintf("scheduled job %q not found", id))
+		return
+	}
+	if req.Schedule != nil {
+		trimmedSchedule := strings.TrimSpace(*req.Schedule)
+		if job.Kind == "webhook" {
+			if trimmedSchedule != "" {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_schedule", "webhook tasks cannot have a cron schedule")
+				return
+			}
+		} else if trimmedSchedule != "" || job.Kind == "cron" || strings.TrimSpace(job.Schedule) != "" {
+			if err := config.ValidateCronSchedule(*req.Schedule); err != nil {
+				writeJSONError(w, http.StatusUnprocessableEntity, "invalid_schedule", err.Error())
+				return
+			}
+		}
+	}
+
+	s.taskMu.Lock()
+	nextOv := cloneScheduledJobOverride(s.taskOverrides[id])
+	if req.Enabled != nil {
+		v := *req.Enabled
+		nextOv.Enabled = &v
+	}
+	if req.Schedule != nil {
+		v := strings.TrimSpace(*req.Schedule)
+		nextOv.Schedule = &v
+	}
+	if req.Description != nil {
+		v := *req.Description
+		nextOv.Description = &v
+	}
+	if nextOv.Enabled != nil && *nextOv.Enabled == job.Enabled {
+		nextOv.Enabled = nil
+	}
+	if nextOv.Schedule != nil && *nextOv.Schedule == job.Schedule {
+		nextOv.Schedule = nil
+	}
+	if nextOv.Description != nil && *nextOv.Description == job.Description {
+		nextOv.Description = nil
+	}
+
+	nextMap := make(map[string]config.ScheduledJobOverride, len(s.taskOverrides)+1)
+	for k, v := range s.taskOverrides {
+		nextMap[k] = cloneScheduledJobOverride(v)
+	}
+	if nextOv.Enabled == nil && nextOv.Schedule == nil && nextOv.Description == nil {
+		delete(nextMap, id)
+	} else {
+		nextMap[id] = nextOv
+	}
+
+	ctx := r.Context()
+	var persistErr error
+	if len(nextMap) == 0 {
+		persistErr = s.store.DeleteAppSettingKey(ctx, scheduledJobOverridesSettingKey)
+	} else {
+		persistErr = s.store.SaveAppSettingJSON(ctx, scheduledJobOverridesSettingKey, nextMap)
+	}
+	if persistErr != nil {
+		s.taskMu.Unlock()
+		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
+		return
+	}
+	s.taskOverrides = nextMap
+	s.taskMu.Unlock()
+
+	view := s.buildScheduledJobView(job, s.incidentMapForJob(ctx, id))
+	s.writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) handleDeleteTaskOverride(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	job, exists := s.findScheduledJob(id)
+	if !exists {
+		writeJSONError(w, http.StatusNotFound, "not_found", fmt.Sprintf("scheduled job %q not found", id))
+		return
+	}
+
+	s.taskMu.Lock()
+	nextMap := make(map[string]config.ScheduledJobOverride, len(s.taskOverrides))
+	for k, v := range s.taskOverrides {
+		if k == id {
+			continue
+		}
+		nextMap[k] = cloneScheduledJobOverride(v)
+	}
+	ctx := r.Context()
+	var persistErr error
+	if len(nextMap) == 0 {
+		persistErr = s.store.DeleteAppSettingKey(ctx, scheduledJobOverridesSettingKey)
+	} else {
+		persistErr = s.store.SaveAppSettingJSON(ctx, scheduledJobOverridesSettingKey, nextMap)
+	}
+	if persistErr != nil {
+		s.taskMu.Unlock()
+		writeJSONError(w, http.StatusInternalServerError, "db_error", persistErr.Error())
+		return
+	}
+	s.taskOverrides = nextMap
+	s.taskMu.Unlock()
+
+	view := s.buildScheduledJobView(job, s.incidentMapForJob(ctx, id))
+	s.writeJSON(w, http.StatusOK, view)
+}
+
+func (s *Server) effectiveScheduledJob(job config.ScheduledJobConfig) config.ScheduledJobConfig {
+	eff := job
+	eff.Command = slices.Clone(job.Command)
+	s.taskMu.RLock()
+	if ov, ok := s.taskOverrides[job.ID]; ok {
+		if ov.Enabled != nil {
+			eff.Enabled = *ov.Enabled
+		}
+		if ov.Schedule != nil {
+			eff.Schedule = *ov.Schedule
+		}
+		if ov.Description != nil {
+			eff.Description = *ov.Description
+		}
+	}
+	s.taskMu.RUnlock()
+	return eff
+}
+
+func (s *Server) handleRunTask(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if !decodeStrictJSON(w, r, &body, true) {
+		return
+	}
+	if s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "server_draining", "server is draining; refusing task run")
+		return
+	}
+	id := strings.TrimSpace(r.PathValue("id"))
+	job, exists := s.findScheduledJob(id)
+	if !exists {
+		writeJSONError(w, http.StatusNotFound, "not_found", fmt.Sprintf("scheduled job %q not found", id))
+		return
+	}
+	if len(job.Command) == 0 || strings.TrimSpace(job.Command[0]) == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "task_not_runnable", fmt.Sprintf("scheduled job %q has no runnable command", id))
+		return
+	}
+
+	s.taskRunMu.Lock()
+	if s.activeTaskRuns == nil {
+		s.activeTaskRuns = make(map[string]bool)
+	}
+	if s.activeTaskRuns[id] {
+		s.taskRunMu.Unlock()
+		writeJSONError(w, http.StatusConflict, "task_already_running", fmt.Sprintf("scheduled job %q is already running", id))
+		return
+	}
+	s.activeTaskRuns[id] = true
+	s.taskRunMu.Unlock()
+	defer func() {
+		s.taskRunMu.Lock()
+		delete(s.activeTaskRuns, id)
+		s.taskRunMu.Unlock()
+	}()
+
+	s.bgWG.Add(1)
+	defer s.bgWG.Done()
+	if s.IsDraining() || s.bgCtx.Err() != nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "server_draining", "server is draining; refusing task run")
+		return
+	}
+
+	timeout := 120 * time.Second
+	if s.cfg.Execution.SyncExecTimeoutS > 0 {
+		timeout = time.Duration(s.cfg.Execution.SyncExecTimeoutS) * time.Second
+	}
+	runCtx, cancel := context.WithTimeout(s.bgCtx, timeout)
+	defer cancel()
+
+	effectiveJob := s.effectiveScheduledJob(job)
+	startedAt := s.clock.Now()
+	var (
+		exitCode  int
+		rawOutput string
+		status    string
+	)
+	switch {
+	case s.taskRunner != nil:
+		var runErr error
+		exitCode, rawOutput, runErr = s.taskRunner(runCtx, effectiveJob)
+		switch {
+		case runErr != nil:
+			if errors.Is(runErr, context.DeadlineExceeded) || errors.Is(runCtx.Err(), context.DeadlineExceeded) {
+				status = "timeout"
+			} else {
+				status = "failed"
+			}
+			if exitCode == 0 {
+				exitCode = -1
+			}
+			if rawOutput == "" {
+				rawOutput = runErr.Error()
+			}
+		case exitCode != 0:
+			status = "failed"
+		default:
+			status = "ok"
+		}
+	case s.fixtureMode:
+		exitCode = 0
+		status = "ok"
+		rawOutput = "fixture run ok: " + job.ID
+	default:
+		cmd := exec.CommandContext(runCtx, effectiveJob.Command[0], effectiveJob.Command[1:]...)
+		cmd.Dir = s.cfg.DataDir
+		procutil.ConfigureCmdPGID(cmd, 500*time.Millisecond)
+		buf := procutil.NewCappedBuffer(16384 + 64)
+		cmd.Stdout = buf
+		cmd.Stderr = buf
+		runErr := cmd.Run()
+		rawOutput = buf.String()
+		if runErr == nil {
+			exitCode = 0
+			status = "ok"
+		} else {
+			var exitErr *exec.ExitError
+			switch {
+			case errors.Is(runCtx.Err(), context.DeadlineExceeded):
+				exitCode = -1
+				status = "timeout"
+			case errors.As(runErr, &exitErr):
+				exitCode = exitErr.ExitCode()
+				status = "failed"
+			default:
+				exitCode = -1
+				status = "failed"
+				if rawOutput == "" {
+					rawOutput = runErr.Error()
+				}
+			}
+		}
+	}
+
+	cleaned := procutil.ScrubSecrets(rawOutput)
+	if !utf8.ValidString(cleaned) {
+		cleaned = strings.ToValidUTF8(cleaned, "\uFFFD")
+	}
+	excerpt := procutil.TruncateUTF8Bytes(cleaned, 16384)
+
+	finishedAt := s.clock.Now()
+	durMS := finishedAt.Sub(startedAt).Milliseconds()
+	if durMS < 0 {
+		durMS = 0
+	}
+	rec := config.ScheduledJobRunRecord{
+		JobID:         id,
+		StartedAt:     startedAt.Unix(),
+		FinishedAt:    finishedAt.Unix(),
+		DurationMS:    durMS,
+		ExitCode:      exitCode,
+		Status:        status,
+		OutputExcerpt: excerpt,
+	}
+
+	persistCtx, persistCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer persistCancel()
+
+	s.taskMu.Lock()
+	nextRuns := make(map[string]config.ScheduledJobRunRecord, len(s.taskRuns)+1)
+	for k, v := range s.taskRuns {
+		nextRuns[k] = v
+	}
+	nextRuns[id] = rec
+	if err := s.store.SaveAppSettingJSON(persistCtx, scheduledJobRunsSettingKey, nextRuns); err != nil {
+		s.taskMu.Unlock()
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.taskRuns = nextRuns
+	s.taskMu.Unlock()
+
+	s.writeJSON(w, http.StatusOK, rec)
+}
+
+func (s *Server) handleResolveIncident(w http.ResponseWriter, r *http.Request) {
+	var body struct{}
+	if !decodeStrictJSON(w, r, &body, true) {
+		return
+	}
+	ctx := r.Context()
+	jobID := strings.TrimSpace(r.PathValue("job_id"))
+	if jobID == "" {
+		writeJSONError(w, http.StatusNotFound, "not_found", "incident not found")
+		return
+	}
+	_, known := s.findScheduledJob(jobID)
+	if !known {
+		var count int
+		if err := s.store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM incident_fingerprints WHERE job_id = ?;`,
+			jobID,
+		).Scan(&count); err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+		known = count > 0
+	}
+	if !known {
+		writeJSONError(w, http.StatusNotFound, "not_found", fmt.Sprintf("incident or job %q not found", jobID))
+		return
+	}
+	status, alerted, dedup, rollingSID, resolved, err := s.ingestIncident(ctx, jobID, "", "Resolved by operator", 0, nil, 0)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"status":             status,
+		"job_id":             jobID,
+		"alerted":            alerted,
+		"deduplicated":       dedup,
+		"rolling_session_id": rollingSID,
+		"resolved_outbox":    resolved,
+	})
+}
+
+type projectFactsGroupView struct {
+	ProjectID   string                     `json:"project_id"`
+	Monogram    string                     `json:"monogram"`
+	DisplayName string                     `json:"display_name"`
+	Facts       []knowledge.ParsedFactView `json:"facts"`
+}
+
+func writeKnowledgeError(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, knowledge.ErrFactUndoNotFound), errors.Is(err, os.ErrNotExist):
+		writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+	case errors.Is(err, knowledge.ErrConfigManagedRule):
+		writeJSONError(w, http.StatusConflict, "config_managed_rule", err.Error())
+	case errors.Is(err, knowledge.ErrFactUndoScopeViolation):
+		writeJSONError(w, http.StatusBadRequest, "invalid_fact_id", err.Error())
+	case errors.Is(err, knowledge.ErrInvalidRuleName):
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_rule_name", err.Error())
+	case errors.Is(err, knowledge.ErrEmptyOwnerProfile):
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_owner_profile", err.Error())
+	case errors.Is(err, knowledge.ErrKnowledgeDirUnset):
+		writeJSONError(w, http.StatusUnprocessableEntity, "knowledge_dir_unset", err.Error())
+	case errors.Is(err, knowledge.ErrSymlinkRejected):
+		writeJSONError(w, http.StatusUnprocessableEntity, "symlink_rejected", err.Error())
+	case errors.Is(err, knowledge.ErrInvalidFactEntry):
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_fact", err.Error())
+	case errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded),
+		errors.Is(err, knowledge.ErrStaleTermFound),
+		errors.Is(err, knowledge.ErrSecretMarkerFound),
+		errors.Is(err, knowledge.ErrTempPathFound),
+		errors.Is(err, knowledge.ErrBrokenMarkdownLink),
+		errors.Is(err, knowledge.ErrVendorSkillWritable),
+		errors.Is(err, glob.ErrInvalidGlob):
+		writeJSONError(w, http.StatusUnprocessableEntity, "knowledge_lint_failed", err.Error())
+	default:
+		writeJSONError(w, http.StatusInternalServerError, "knowledge_error", err.Error())
+	}
+}
+
+func (s *Server) knowledgeLinterOptions() knowledge.LinterOptions {
+	kopts := knowledge.LinterOptionsFromConfig(&s.cfg, nil)
+	kopts.Clock = s.clock
+	return kopts
+}
+
+func (s *Server) handleGetKnowledge(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	proposals, err := s.store.ListKnowledgeProposals(ctx, "", 100)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if proposals == nil {
+		proposals = []db.KnowledgeProposal{}
+	}
+
+	nowUnix := s.clock.Now().Unix()
+	kopts := s.knowledgeLinterOptions()
+
+	s.knowledgeMu.Lock()
+	globalFacts, gerr := knowledge.ListGlobalFacts(s.cfg.KnowledgeDir, nowUnix)
+	inv, ierr := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts)
+	s.knowledgeMu.Unlock()
+
+	if gerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "knowledge_error", gerr.Error())
+		return
+	}
+	if globalFacts == nil {
+		globalFacts = []knowledge.GlobalFactView{}
+	}
+	if ierr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "knowledge_error", ierr.Error())
+		return
+	}
+
+	_, projList, perr := s.loadProjectMap(ctx)
+	if perr != nil {
+		s.reportErr(perr)
+	}
+	if len(projList) == 0 {
+		deleted, derr := s.store.LoadDeletedProjectIDs(ctx)
+		if derr != nil {
+			s.reportErr(derr)
+		} else {
+			for _, pc := range s.cfg.Projects {
+				if deleted[strings.TrimSpace(pc.ID)] {
+					continue
+				}
+				projList = append(projList, projectView{
+					ID:          pc.ID,
+					Monogram:    pc.Monogram,
+					DisplayName: pc.DisplayName,
+					RootPath:    pc.RootPath,
+				})
+			}
+		}
+	}
+
+	projectFacts := make([]projectFactsGroupView, 0, len(projList))
+	for _, pv := range projList {
+		pf, lerr := knowledge.ListProjectFacts(pv.RootPath)
+		if lerr != nil {
+			s.reportErr(lerr)
+			pf = []knowledge.ParsedFactView{}
+		}
+		if pf == nil {
+			pf = []knowledge.ParsedFactView{}
+		}
+		projectFacts = append(projectFacts, projectFactsGroupView{
+			ProjectID:   pv.ID,
+			Monogram:    pv.Monogram,
+			DisplayName: pv.DisplayName,
+			Facts:       pf,
+		})
+	}
+
+	reversibleFacts := s.scanReversibleFacts(ctx)
+	stale := s.cfg.StaleTerms
+	if stale == nil {
+		stale = []string{}
+	}
+	gf := s.cfg.GrandfatheredSkills
+	if gf == nil {
+		gf = []string{}
+	}
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"proposals":        proposals,
+		"global_facts":     globalFacts,
+		"project_facts":    projectFacts,
+		"reversible_facts": reversibleFacts,
+		"owner_profile":    inv.OwnerProfile,
+		"rules":            inv.Rules,
+		"skills":           inv.Skills,
+		"lint":             inv.Lint,
+		"flags": map[string]any{
+			"knowledge_dir":        s.cfg.KnowledgeDir,
+			"vendor_skills_dir":    s.cfg.VendorSkillsDir,
+			"stale_terms":          stale,
+			"grandfathered_skills": gf,
+		},
+	})
+}
+
+func (s *Server) handlePostKnowledgeFact(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Scope       string `json:"scope"`
+		ProjectID   string `json:"project_id"`
+		Entry       string `json:"entry"`
+		Cue         string `json:"cue"`
+		Kind        string `json:"kind"`
+		Confidence  string `json:"confidence"`
+		EvidenceRef string `json:"evidence_ref"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	scope := strings.ToLower(strings.TrimSpace(req.Scope))
+	if scope != "global" && scope != "project" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_scope", fmt.Sprintf("invalid scope %q (must be \"global\" or \"project\")", req.Scope))
+		return
+	}
+	meta := knowledge.FactMetadata{
+		Cue:         req.Cue,
+		EvidenceRef: req.EvidenceRef,
+		Kind:        req.Kind,
+		Confidence:  req.Confidence,
+	}
+	kopts := s.knowledgeLinterOptions()
+	ctx := r.Context()
+
+	s.knowledgeMu.Lock()
+	defer s.knowledgeMu.Unlock()
+
+	if scope == "global" {
+		kdir := strings.TrimSpace(s.cfg.KnowledgeDir)
+		if kdir == "" {
+			writeKnowledgeError(w, knowledge.ErrKnowledgeDirUnset)
+			return
+		}
+		ref, err := knowledge.AppendStructuredGlobalFact(ctx, kdir, req.Entry, meta, kopts)
+		if err != nil {
+			writeKnowledgeError(w, err)
+			return
+		}
+		s.writeJSON(w, http.StatusCreated, map[string]any{
+			"scope": "global",
+			"ref":   ref,
+			"id":    ref,
+			"path":  knowledge.GlobalFactsFileName,
+		})
+		return
+	}
+
+	pid := strings.TrimSpace(req.ProjectID)
+	if pid == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_project", "project_id is required when scope is \"project\"")
+		return
+	}
+	pc, ok := s.projectConfigByID(pid)
+	if !ok {
+		writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("unknown project_id %q", pid))
+		return
+	}
+	if strings.TrimSpace(pc.RootPath) == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_project", fmt.Sprintf("project %q has no root_path configured", pid))
+		return
+	}
+	if _, stErr := os.Stat(filepath.Join(pc.RootPath, ".git")); stErr != nil {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_project", fmt.Sprintf("project %q root_path is not a git repository", pid))
+		return
+	}
+	sha, err := knowledge.AppendStructuredFact(ctx, pc.RootPath, req.Entry, meta, kopts)
+	if err != nil {
+		writeKnowledgeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusCreated, map[string]any{
+		"scope":      "project",
+		"project_id": pid,
+		"ref":        sha,
+		"commit_sha": sha,
+		"path":       knowledge.FactsFileRelPath,
+	})
+}
+
+func (s *Server) handleDeleteGlobalFact(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	s.knowledgeMu.Lock()
+	err := knowledge.DeleteGlobalFact(r.Context(), s.cfg.KnowledgeDir, id)
+	s.knowledgeMu.Unlock()
+	if err != nil {
+		writeKnowledgeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"deleted": true,
+		"id":      id,
+	})
+}
+
+func (s *Server) handlePutOwnerProfile(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Content string `json:"content"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	kopts := s.knowledgeLinterOptions()
+
+	s.knowledgeMu.Lock()
+	defer s.knowledgeMu.Unlock()
+
+	if err := knowledge.WriteOwnerProfile(s.cfg.KnowledgeDir, s.configDir, req.Content, kopts); err != nil {
+		writeKnowledgeError(w, err)
+		return
+	}
+	inv, err := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "knowledge_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, inv.OwnerProfile)
+}
+
+func (s *Server) handlePutKnowledgeRule(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	var req struct {
+		Content string `json:"content"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	cleanName, nerr := knowledge.ValidateRuleName(name)
+	if nerr != nil {
+		writeKnowledgeError(w, nerr)
+		return
+	}
+	if strings.TrimSpace(req.Content) == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_rule", "rule content must be non-empty")
+		return
+	}
+	kopts := s.knowledgeLinterOptions()
+
+	s.knowledgeMu.Lock()
+	defer s.knowledgeMu.Unlock()
+
+	if err := knowledge.WriteRule(s.cfg.KnowledgeDir, s.configDir, cleanName, req.Content, kopts); err != nil {
+		writeKnowledgeError(w, err)
+		return
+	}
+	inv, err := knowledge.ReadKnowledgeInventory(s.cfg.KnowledgeDir, s.configDir, s.cfg.VendorSkillsDir, kopts)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "knowledge_error", err.Error())
+		return
+	}
+	for _, rule := range inv.Rules {
+		if rule.Name == cleanName {
+			s.writeJSON(w, http.StatusOK, rule)
+			return
+		}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"name": cleanName,
+	})
+}
+
+func (s *Server) handleDeleteKnowledgeRule(w http.ResponseWriter, r *http.Request) {
+	name := r.PathValue("name")
+	cleanName, nerr := knowledge.ValidateRuleName(name)
+	if nerr != nil {
+		writeKnowledgeError(w, nerr)
+		return
+	}
+	kopts := s.knowledgeLinterOptions()
+
+	s.knowledgeMu.Lock()
+	reverted, err := knowledge.DeleteRule(s.cfg.KnowledgeDir, s.configDir, cleanName, kopts)
+	s.knowledgeMu.Unlock()
+	if err != nil {
+		writeKnowledgeError(w, err)
+		return
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"deleted":            true,
+		"name":               cleanName,
+		"reverted_to_config": reverted,
+	})
+}
+
+func formatFallbackProposalContent(lesson string, meta knowledge.FactMetadata) string {
+	var parts []string
+	if cue := strings.TrimSpace(meta.Cue); cue != "" {
+		parts = append(parts, "[cue: "+cue+"]")
+	}
+	if ev := strings.TrimSpace(meta.EvidenceRef); ev != "" {
+		parts = append(parts, "[ev: "+ev+"]")
+	}
+	if kind := strings.TrimSpace(meta.Kind); kind != "" {
+		parts = append(parts, "[kind: "+kind+"]")
+	}
+	if conf := strings.TrimSpace(meta.Confidence); conf != "" {
+		parts = append(parts, "[conf: "+conf+"]")
+	}
+	parts = append(parts, lesson)
+	return strings.Join(parts, " ")
+}
+
+func dedupLintStrings(items []string) []string {
+	if len(items) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(items))
+	out := make([]string, 0, len(items))
+	for _, item := range items {
+		if item == "" || seen[item] {
+			continue
+		}
+		seen[item] = true
+		out = append(out, item)
+	}
+	return out
+}
+
+func (s *Server) handlePatchProposal(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	var req struct {
+		Title      *string `json:"title"`
+		Cue        *string `json:"cue"`
+		Lesson     *string `json:"lesson"`
+		Confidence *string `json:"confidence"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+
+	s.knowledgeMu.Lock()
+	defer s.knowledgeMu.Unlock()
+
+	ctx := r.Context()
+	p, err := s.store.GetKnowledgeProposal(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrProposalNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if p.Status != "pending" {
+		writeJSONError(w, http.StatusConflict, "proposal_already_resolved", fmt.Sprintf("proposal %s is already %s", id, p.Status))
+		return
+	}
+
+	title := p.Title
+	if req.Title != nil {
+		title = strings.TrimSpace(*req.Title)
+	}
+	if title == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_proposal", "title must not be empty")
+		return
+	}
+	cue := p.Cue
+	if req.Cue != nil {
+		cue = strings.TrimSpace(*req.Cue)
+	}
+	lesson := p.Lesson
+	if req.Lesson != nil {
+		lesson = strings.TrimSpace(*req.Lesson)
+	}
+	if lesson == "" {
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_proposal", "lesson must not be empty")
+		return
+	}
+	confidence := p.Confidence
+	if req.Confidence != nil {
+		confidence = strings.TrimSpace(*req.Confidence)
+	}
+	switch confidence {
+	case "high", "medium", "low":
+	default:
+		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_proposal", fmt.Sprintf("invalid confidence %q (must be high, medium, or low)", confidence))
+		return
+	}
+
+	rawContent := strings.TrimSpace(p.ProposedContent)
+	_, parsedMeta := knowledge.ParseStructuredFactLine("- " + strings.TrimPrefix(rawContent, "- "))
+	if parsedMeta.EvidenceRef == "" && parsedMeta.Kind == "" {
+		stripped := strings.TrimLeft(strings.TrimPrefix(rawContent, "- "), " \t")
+		if oldCue := strings.TrimSpace(p.Cue); oldCue != "" {
+			if rest, ok := strings.CutPrefix(stripped, "[cue: "+oldCue+"]"); ok && (rest == "" || rest[0] == ' ' || rest[0] == '\t') {
+				_, parsedMeta = knowledge.ParseStructuredFactLine("- " + strings.TrimLeft(rest, " \t"))
+			}
+		}
+	}
+	factKind := parsedMeta.Kind
+	if factKind == "" {
+		switch p.SourceKind {
+		case "review_finding":
+			factKind = "review_lesson"
+		case "gate_recovery", "three_strike", "human_unlock", "visual_failure", "post_apply_rollback", "flow_repair":
+			factKind = "invariant"
+		default:
+			if p.Dimension == "INV" {
+				factKind = "invariant"
+			} else {
+				factKind = "hypothesis"
+			}
+		}
+	}
+	meta := knowledge.FactMetadata{
+		Cue:         cue,
+		EvidenceRef: parsedMeta.EvidenceRef,
+		Kind:        factKind,
+		Confidence:  confidence,
+	}
+
+	kopts := s.knowledgeLinterOptions()
+	var lintErrs []string
+	if lerr := knowledge.LintFactEntry(lesson, kopts); lerr != nil {
+		lintErrs = append(lintErrs, lerr.Error())
+	}
+	if strings.ContainsAny(cue, "*/") {
+		if gerr := glob.ValidateGlob(cue); gerr != nil {
+			lintErrs = append(lintErrs, fmt.Sprintf("invalid cue glob %q: %v", cue, gerr))
+		}
+	}
+	formatted, ferr := knowledge.FormatStructuredFact(lesson, meta)
+	if ferr != nil {
+		lintErrs = append(lintErrs, ferr.Error())
+	} else if formatted != lesson {
+		if lerr := knowledge.LintFactEntry(formatted, kopts); lerr != nil {
+			lintErrs = append(lintErrs, lerr.Error())
+		}
+	}
+	proposedContent := formatted
+	if strings.TrimSpace(proposedContent) == "" {
+		proposedContent = formatFallbackProposalContent(lesson, meta)
+	}
+	if p.TargetKind == "rule" {
+		if lines := max(knowledge.CountLines(proposedContent), knowledge.CountLines(lesson)); lines > knowledge.MaxRuleLines {
+			lintErrs = append(lintErrs, fmt.Sprintf("rule_max_lines: %d lines exceeds limit %d", lines, knowledge.MaxRuleLines))
+		}
+	}
+
+	lintErrs = dedupLintStrings(lintErrs)
+	lintStatus := "passed"
+	lintReport := "ok"
+	if len(lintErrs) > 0 {
+		lintStatus = "failed"
+		lintReport = strings.Join(lintErrs, "; ")
+	}
+
+	updated, uerr := s.store.UpdatePendingKnowledgeProposal(ctx, id, db.KnowledgeProposalEdit{
+		Title:           title,
+		Cue:             cue,
+		Lesson:          lesson,
+		Confidence:      confidence,
+		ProposedContent: proposedContent,
+		LintStatus:      lintStatus,
+		LintReport:      lintReport,
+	})
+	if uerr != nil {
+		switch {
+		case errors.Is(uerr, db.ErrProposalNotFound):
+			writeJSONError(w, http.StatusNotFound, "not_found", uerr.Error())
+		case errors.Is(uerr, db.ErrProposalAlreadyResolved):
+			writeJSONError(w, http.StatusConflict, "proposal_already_resolved", uerr.Error())
+		case errors.Is(uerr, db.ErrInvalidProposal):
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_proposal", uerr.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
+		}
+		return
+	}
+	s.writeJSON(w, http.StatusOK, updated)
 }

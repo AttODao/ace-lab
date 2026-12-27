@@ -306,6 +306,13 @@ type envConfig struct {
 	models             []config.ModelCatalogEntry
 	engAEnv            map[string]string
 	extraProfiles      map[string]config.ModelBehaviorProfile
+	replaceProfiles    bool
+	roles              map[config.RoleID]config.RoleBinding
+	optionalProfiles   map[string]config.RoleBinding
+	middleware         []config.MiddlewareSpec
+	scheduledJobs      []config.ScheduledJobConfig
+	staleTerms         []string
+	taskRunner         func(ctx context.Context, job config.ScheduledJobConfig) (int, string, error)
 }
 
 func newTestEnv(t *testing.T, ec envConfig) *testEnv {
@@ -400,7 +407,10 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 				CheckpointMaxTurns:      20,
 				CheckpointRetentionDays: 7,
 			},
-			Projects: projects,
+			Middleware:    ec.middleware,
+			Projects:      projects,
+			ScheduledJobs: ec.scheduledJobs,
+			StaleTerms:    ec.staleTerms,
 		},
 		Engines: config.EnginesConfig{
 			Engines: map[string]config.EngineSpec{
@@ -433,6 +443,21 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		Profiles: map[string]config.ModelBehaviorProfile{
 			"default-prof": prof,
 		},
+	}
+	if len(ec.roles) > 0 {
+		bundle.Routing.Roles = make(map[config.RoleID]config.RoleBinding, len(ec.roles))
+		for role, bind := range ec.roles {
+			bundle.Routing.Roles[role] = bind
+		}
+	}
+	if len(ec.optionalProfiles) > 0 {
+		bundle.Routing.OptionalProfiles = make(map[string]config.RoleBinding, len(ec.optionalProfiles))
+		for key, bind := range ec.optionalProfiles {
+			bundle.Routing.OptionalProfiles[key] = bind
+		}
+	}
+	if ec.replaceProfiles {
+		bundle.Profiles = make(map[string]config.ModelBehaviorProfile, len(ec.extraProfiles))
 	}
 	for k, v := range ec.extraProfiles {
 		bundle.Profiles[k] = v
@@ -559,6 +584,7 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		OnReplaySnapshotTaken: ec.onReplayHook,
 		OnStreamSubscribed:    ec.onStreamSubscribed,
 		OnACPUpdate:           ec.onACPUpdate,
+		TaskRunner:            ec.taskRunner,
 		OnProbeExec: func(_ []string) {
 			env.probeRuns.Add(1)
 		},
@@ -7973,5 +7999,2933 @@ func TestSettingsConcurrencyLiveApplication(t *testing.T) {
 	}
 	if n := drainBusEvents(busSub); n != 1 {
 		t.Fatalf("bus events after DELETE = %d, want 1", n)
+	}
+}
+
+func makeValidWave2aProfile(id, inherits string, matchPatterns []string) config.ModelBehaviorProfile {
+	p := config.ModelBehaviorProfile{
+		ProfileID:     id,
+		Inherits:      inherits,
+		MatchPatterns: slices.Clone(matchPatterns),
+	}
+	p.EditStrategy.Mode = "fuzzy_4stage"
+	p.EditStrategy.MaxSingleEditLines = 100
+	p.EditStrategy.BlockShellFileMutation = true
+	p.ToolPreset.Preset = "standard"
+	p.ToolPreset.ToolOutputMaxLines = 80
+	p.ContextPolicy.PruneAfterTurns = 2
+	p.ContextPolicy.HandoffThresholdPct = 75
+	p.ContextPolicy.MaxActiveSkills = 3
+	p.EnginePassthrough.ReasoningTraceMode = "preserve_all"
+	p.EnginePassthrough.CacheHintMode = "implicit_prefix"
+	p.WorkflowPolicy.RequirePlanAboveFiles = 3
+	p.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
+	p.WorkflowPolicy.ReviewStrictness = "standard"
+	return p
+}
+
+func TestHTTPWave2aProfilesAPIAndLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	mockRev := &scriptedSessionReviewer{}
+	mockRev.setFunc(func(_ gate.ReviewerRequest) (gate.ReviewerResponse, error) {
+		return gate.ReviewerResponse{Verdict: "pass"}, nil
+	})
+
+	baseTmpl := makeValidWave2aProfile("base-tmpl", "", nil)
+	profA := makeValidWave2aProfile("prof-a", "base-tmpl", []string{"model-a*"})
+	profModelOnly := makeValidWave2aProfile("prof-model-only", "base-tmpl", []string{"model-b*"})
+	profChatTarget := makeValidWave2aProfile("prof-chat-target", "base-tmpl", []string{"model-chat*"})
+	profRev := makeValidWave2aProfile("prof-rev", "base-tmpl", []string{"model-rev*"})
+
+	env := newTestEnv(t, envConfig{
+		reviewer:        mockRev,
+		replaceProfiles: true,
+		extraProfiles: map[string]config.ModelBehaviorProfile{
+			"base-tmpl":        baseTmpl,
+			"prof-a":           profA,
+			"prof-model-only":  profModelOnly,
+			"prof-chat-target": profChatTarget,
+			"prof-rev":         profRev,
+		},
+		models: []config.ModelCatalogEntry{
+			{Engine: "eng-a", Model: "model-a", DisplayName: "Model A", BehaviorProfile: "prof-a", Efforts: []string{"low", "medium", "high"}, DefaultEffort: "medium"},
+			{Engine: "eng-b", Model: "model-b", DisplayName: "Model B", BehaviorProfile: "prof-model-only", Efforts: []string{"low", "medium"}, DefaultEffort: "medium"},
+		},
+		roles: map[config.RoleID]config.RoleBinding{
+			config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			config.RoleReviewer:    {Engine: "eng-b", Model: "model-rev", BehaviorProfile: "prof-rev", Vision: true},
+			config.RoleFast:        {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+		},
+		middleware: []config.MiddlewareSpec{
+			{ID: "mw-guard", Kind: "command", Command: []string{"true"}, Stage: "pre_turn", TimeoutS: 5},
+		},
+	})
+
+	type profilesListResp struct {
+		Profiles      []profileView                    `json:"profiles"`
+		MiddlewareIDs []string                         `json:"middleware_ids"`
+		Audits        map[string]acp.EngineAuditReport `json:"audits"`
+	}
+	fetchProfiles := func(baseURL string, client *http.Client) profilesListResp {
+		t.Helper()
+		resp, err := client.Get(baseURL + "/api/v1/profiles")
+		if err != nil {
+			t.Fatalf("GET /api/v1/profiles: %v", err)
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close /api/v1/profiles: read=%v close=%v", rerr, cerr)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET /api/v1/profiles status=%d body=%s", resp.StatusCode, string(raw))
+		}
+		var out profilesListResp
+		if jerr := json.Unmarshal(raw, &out); jerr != nil {
+			t.Fatalf("decode /api/v1/profiles: %v", jerr)
+		}
+		return out
+	}
+	profileByID := func(list []profileView, id string) profileView {
+		t.Helper()
+		for _, p := range list {
+			if p.ProfileID == id {
+				return p
+			}
+		}
+		t.Fatalf("profile %q not found in list", id)
+		return profileView{}
+	}
+
+	// 1. GET /api/v1/profiles: verify bound_models, assigned_roles, is_base_template, overridden, middleware_ids.
+	listed := fetchProfiles(env.ts.URL, env.ts.Client())
+	if len(listed.Profiles) != 5 {
+		t.Fatalf("GET /api/v1/profiles len=%d, want 5", len(listed.Profiles))
+	}
+	if !slices.Equal(listed.MiddlewareIDs, []string{"mw-guard"}) {
+		t.Fatalf("middleware_ids = %v, want [mw-guard]", listed.MiddlewareIDs)
+	}
+	gotBase := profileByID(listed.Profiles, "base-tmpl")
+	if !gotBase.IsBaseTemplate || len(gotBase.BoundModels) != 0 || len(gotBase.AssignedRoles) != 0 || gotBase.Overridden {
+		t.Fatalf("base-tmpl view mismatch: %+v", gotBase)
+	}
+	gotProfA := profileByID(listed.Profiles, "prof-a")
+	if gotProfA.IsBaseTemplate || gotProfA.Overridden ||
+		len(gotProfA.BoundModels) != 1 || gotProfA.BoundModels[0].EngineID != "eng-a" ||
+		gotProfA.BoundModels[0].ModelID != "model-a" || gotProfA.BoundModels[0].DisplayName != "Model A" ||
+		!slices.Contains(gotProfA.AssignedRoles, "implementer") ||
+		!slices.Contains(gotProfA.AssignedRoles, "architect") ||
+		!slices.Contains(gotProfA.AssignedRoles, "fast") {
+		t.Fatalf("prof-a view mismatch: %+v", gotProfA)
+	}
+	gotModelOnly := profileByID(listed.Profiles, "prof-model-only")
+	if gotModelOnly.IsBaseTemplate || len(gotModelOnly.AssignedRoles) != 0 ||
+		len(gotModelOnly.BoundModels) != 1 || gotModelOnly.BoundModels[0].ModelID != "model-b" {
+		t.Fatalf("prof-model-only view mismatch: %+v", gotModelOnly)
+	}
+	gotRev := profileByID(listed.Profiles, "prof-rev")
+	if gotRev.IsBaseTemplate || !slices.Equal(gotRev.AssignedRoles, []string{"reviewer"}) {
+		t.Fatalf("prof-rev view mismatch: %+v", gotRev)
+	}
+
+	// 2. PATCH /api/v1/profiles/{id}: valid partial update persists across reload and reflects in GET /api/v1/ops & EffectiveProfile.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-a", map[string]any{
+		"prompt_overlay": map[string]any{
+			"static_prefix_addendum": "LIVE_PREFIX_A",
+			"dynamic_tail_reanchor":  "Worktree: {worktree_path}",
+		},
+		"edit_strategy": map[string]any{
+			"mode":                  "hashline",
+			"max_single_edit_lines": 42,
+		},
+		"context_policy": map[string]any{
+			"handoff_threshold_pct": 82,
+		},
+		"workflow_policy": map[string]any{
+			"review_strictness": "strict",
+			"middleware":        []string{"mw-guard"},
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/profiles/prof-a status=%d body=%s", st, string(raw))
+	}
+	var patchedA profileView
+	if err := json.Unmarshal(raw, &patchedA); err != nil {
+		t.Fatalf("decode patched prof-a: %v", err)
+	}
+	if !patchedA.Overridden ||
+		patchedA.Baseline.EditStrategy.Mode != "fuzzy_4stage" ||
+		patchedA.Effective.EditStrategy.Mode != "hashline" ||
+		patchedA.Effective.EditStrategy.MaxSingleEditLines != 42 ||
+		patchedA.Effective.PromptOverlay.StaticPrefixAddendum != "LIVE_PREFIX_A" ||
+		patchedA.Effective.PromptOverlay.DynamicTailReanchor != "Worktree: {worktree_path}" ||
+		patchedA.Effective.ContextPolicy.HandoffThresholdPct != 82 ||
+		patchedA.Effective.WorkflowPolicy.ReviewStrictness != "strict" ||
+		!slices.Equal(patchedA.Effective.WorkflowPolicy.Middleware, []string{"mw-guard"}) ||
+		patchedA.Effective.ToolPreset.Preset != "standard" ||
+		patchedA.Effective.EnginePassthrough.CacheHintMode != "implicit_prefix" {
+		t.Fatalf("patched prof-a mismatch: %+v", patchedA)
+	}
+
+	// Verify GET /api/v1/ops reflects live override.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/ops status=%d body=%s", st, string(raw))
+	}
+	var opsResp struct {
+		EngineInspector struct {
+			Profiles map[string]config.ModelBehaviorProfile `json:"profiles"`
+		} `json:"engine_inspector"`
+	}
+	if err := json.Unmarshal(raw, &opsResp); err != nil {
+		t.Fatalf("decode GET /api/v1/ops: %v", err)
+	}
+	opsProfA := opsResp.EngineInspector.Profiles["prof-a"]
+	if opsProfA.EditStrategy.Mode != "hashline" || opsProfA.EditStrategy.MaxSingleEditLines != 42 ||
+		opsProfA.PromptOverlay.StaticPrefixAddendum != "LIVE_PREFIX_A" ||
+		opsProfA.WorkflowPolicy.ReviewStrictness != "strict" {
+		t.Fatalf("GET /api/v1/ops prof-a mismatch: %+v", opsProfA)
+	}
+	if effA := env.server.EffectiveProfile("prof-a", "eng-a", "model-a"); effA.EditStrategy.Mode != "hashline" ||
+		effA.PromptOverlay.StaticPrefixAddendum != "LIVE_PREFIX_A" || effA.ContextPolicy.HandoffThresholdPct != 82 {
+		t.Fatalf("EffectiveProfile(prof-a) mismatch: %+v", effA)
+	}
+
+	// Verify persistence across server reload against the same real SQLite store.
+	freshSrv, err := New(Options{
+		Bundle:      env.server.bundle,
+		ConfigDir:   env.configDir,
+		Store:       env.store,
+		Blobs:       env.blobStore,
+		Clock:       env.clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("reload server: %v", err)
+	}
+	freshTS := httptest.NewServer(freshSrv.Handler())
+	t.Cleanup(func() {
+		freshTS.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := freshSrv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("fresh server shutdown: %v", serr)
+		}
+	})
+	reloadedA := freshSrv.EffectiveProfile("prof-a", "eng-a", "model-a")
+	if reloadedA.EditStrategy.Mode != "hashline" || reloadedA.PromptOverlay.StaticPrefixAddendum != "LIVE_PREFIX_A" ||
+		reloadedA.WorkflowPolicy.ReviewStrictness != "strict" ||
+		!slices.Equal(reloadedA.WorkflowPolicy.Middleware, []string{"mw-guard"}) {
+		t.Fatalf("reloaded EffectiveProfile(prof-a) mismatch: %+v", reloadedA)
+	}
+	if rp := profileByID(fetchProfiles(freshTS.URL, freshTS.Client()).Profiles, "prof-a"); !rp.Overridden || rp.Effective.EditStrategy.Mode != "hashline" {
+		t.Fatalf("reloaded GET /api/v1/profiles prof-a mismatch: %+v", rp)
+	}
+
+	// 3. Negative PATCH tests: 404 unknown, 422 invalid placeholder/enum/middleware, forbidden profile_id/inherits, cross-bundle read_only.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-missing", map[string]any{
+		"context_policy": map[string]any{"handoff_threshold_pct": 80},
+	})
+	if st != http.StatusNotFound {
+		t.Fatalf("PATCH missing profile status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	invalidProfilePatches := []struct {
+		name string
+		body map[string]any
+	}{
+		{name: "invalid_dynamic_placeholder", body: map[string]any{"prompt_overlay": map[string]any{"dynamic_tail_reanchor": "bad {unknown_var}"}}},
+		{name: "invalid_double_brace_placeholder", body: map[string]any{"prompt_overlay": map[string]any{"dynamic_tail_reanchor": "bad {{worktree_path}}"}}},
+		{name: "invalid_static_placeholder", body: map[string]any{"prompt_overlay": map[string]any{"static_prefix_addendum": "bad {unknown_static}"}}},
+		{name: "invalid_edit_mode_enum", body: map[string]any{"edit_strategy": map[string]any{"mode": "bogus_edit_mode"}}},
+		{name: "invalid_tool_preset_enum", body: map[string]any{"tool_preset": map[string]any{"preset": "turbo"}}},
+		{name: "invalid_reasoning_trace_enum", body: map[string]any{"engine_passthrough": map[string]any{"reasoning_trace_mode": "drop_all"}}},
+		{name: "invalid_cache_hint_enum", body: map[string]any{"engine_passthrough": map[string]any{"cache_hint_mode": "manual"}}},
+		{name: "invalid_review_strictness_enum", body: map[string]any{"workflow_policy": map[string]any{"review_strictness": "ultra"}}},
+		{name: "invalid_handoff_threshold_range", body: map[string]any{"context_policy": map[string]any{"handoff_threshold_pct": 100}}},
+		{name: "unknown_middleware", body: map[string]any{"workflow_policy": map[string]any{"middleware": []string{"mw-does-not-exist"}}}},
+	}
+	for _, tc := range invalidProfilePatches {
+		t.Run(tc.name, func(t *testing.T) {
+			pst, pbody := env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-a", tc.body)
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("PATCH prof-a (%s) status=%d want 422 body=%s", tc.name, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_profile")
+			cur := env.server.EffectiveProfile("prof-a", "eng-a", "model-a")
+			if cur.EditStrategy.Mode != "hashline" || cur.PromptOverlay.StaticPrefixAddendum != "LIVE_PREFIX_A" ||
+				cur.ContextPolicy.HandoffThresholdPct != 82 {
+				t.Fatalf("prof-a mutated on rejected PATCH (%s): %+v", tc.name, cur)
+			}
+		})
+	}
+
+	// Forbidden profile_id and inherits mutations are rejected with zero mutation.
+	for _, tc := range []struct {
+		name string
+		raw  string
+	}{
+		{name: "forbidden_profile_id", raw: `{"profile_id":"prof-hijacked"}`},
+		{name: "forbidden_inherits", raw: `{"inherits":"prof-rev"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pst, pbody := env.doRawJSON(http.MethodPatch, "/api/v1/profiles/prof-a", tc.raw, nil)
+			if pst != http.StatusBadRequest {
+				t.Fatalf("PATCH prof-a (%s) status=%d want 400 body=%s", tc.name, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "bad_request")
+			cur, ok := env.server.EffectiveProfileByID("prof-a")
+			if !ok || cur.ProfileID != "prof-a" || cur.Inherits != "base-tmpl" {
+				t.Fatalf("prof-a identity mutated on %s: ok=%v cur=%+v", tc.name, ok, cur)
+			}
+		})
+	}
+
+	// Cross-bundle read_only rejection (422 invalid_profile) on implementer, models, and chat feature slot.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			config.FeatureSlotChat: map[string]any{
+				"engine":           "eng-b",
+				"model":            "model-chat-only",
+				"behavior_profile": "prof-chat-target",
+			},
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/settings chat slot status=%d body=%s", st, string(raw))
+	}
+	gotChatProf := profileByID(fetchProfiles(env.ts.URL, env.ts.Client()).Profiles, "prof-chat-target")
+	if gotChatProf.IsBaseTemplate || !slices.Contains(gotChatProf.AssignedRoles, config.FeatureSlotChat) {
+		t.Fatalf("prof-chat-target expected assigned_roles containing chat: %+v", gotChatProf)
+	}
+
+	for _, tc := range []struct {
+		profileID  string
+		wantSubstr string
+	}{
+		{profileID: "prof-a", wantSubstr: "roles.implementer"},
+		{profileID: "prof-model-only", wantSubstr: "models(eng-b/model-b)"},
+		{profileID: "prof-chat-target", wantSubstr: "feature_models.chat"},
+	} {
+		t.Run("read_only_bound_"+tc.profileID, func(t *testing.T) {
+			pst, pbody := env.doJSON(http.MethodPatch, "/api/v1/profiles/"+tc.profileID, map[string]any{
+				"edit_strategy": map[string]any{"mode": "read_only"},
+			})
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("PATCH %s read_only status=%d want 422 body=%s", tc.profileID, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_profile")
+			if !strings.Contains(string(pbody), tc.wantSubstr) {
+				t.Fatalf("read_only error for %s = %s, want substring %q", tc.profileID, string(pbody), tc.wantSubstr)
+			}
+			cur, ok := env.server.EffectiveProfileByID(tc.profileID)
+			if !ok || cur.EditStrategy.Mode == "read_only" {
+				t.Fatalf("%s unexpectedly mutated to read_only: ok=%v cur=%+v", tc.profileID, ok, cur)
+			}
+		})
+	}
+
+	// Positive contrast: reviewer-only profile CAN be set to read_only and max_single_edit_lines clamps to 0.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-rev", map[string]any{
+		"edit_strategy": map[string]any{"mode": "read_only", "max_single_edit_lines": 99},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH prof-rev read_only status=%d want 200 body=%s", st, string(raw))
+	}
+	var patchedRev profileView
+	if err := json.Unmarshal(raw, &patchedRev); err != nil {
+		t.Fatalf("decode patched prof-rev: %v", err)
+	}
+	if !patchedRev.Overridden || patchedRev.Effective.EditStrategy.Mode != "read_only" || patchedRev.Effective.EditStrategy.MaxSingleEditLines != 0 {
+		t.Fatalf("patched prof-rev mismatch: %+v", patchedRev)
+	}
+
+	// 4. Legacy SQLite session fallback: nonexistent behavior_profile_id seamlessly resolves
+	// via model catalog and glob match_patterns with live runtime overrides applied.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-a", map[string]any{
+		"workflow_policy": map[string]any{"review_strictness": "mandatory"},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH prof-a mandatory status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-model-only", map[string]any{
+		"prompt_overlay": map[string]any{"static_prefix_addendum": "LIVE_GLOB_B"},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH prof-model-only status=%d body=%s", st, string(raw))
+	}
+
+	pfID := "pf"
+	nowUnix := env.clock.Now().Unix()
+	if err := env.store.InsertSession(ctx, db.SessionRecord{
+		ID: "sess-legacy-cat", PrimaryProjectID: &pfID, Title: "Legacy catalog session",
+		Source: "web", TaskKind: "general", Mode: "act", WorktreePath: env.repoPF,
+		RoleID: string(config.RoleImplementer), EngineID: "eng-a", ModelID: "model-a",
+		BehaviorProfileID: "legacy-prof", AttentionState: "idle", UpdatedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("insert legacy catalog session: %v", err)
+	}
+	if err := env.store.InsertSession(ctx, db.SessionRecord{
+		ID: "sess-legacy-glob", Title: "Legacy glob session",
+		Source: "web", TaskKind: "general", Mode: "act", WorktreePath: env.repoDF,
+		RoleID: string(config.RoleImplementer), EngineID: "eng-b", ModelID: "model-b-glob-v2",
+		BehaviorProfileID: "legacy-prof-2", AttentionState: "idle", UpdatedAt: nowUnix,
+	}); err != nil {
+		t.Fatalf("insert legacy glob session: %v", err)
+	}
+
+	rowCat, err := env.server.loadSessionRow(ctx, "sess-legacy-cat")
+	if err != nil || rowCat.BehaviorProfileID != "legacy-prof" {
+		t.Fatalf("loadSessionRow sess-legacy-cat: err=%v prof=%q", err, rowCat.BehaviorProfileID)
+	}
+	resolvedCat := env.server.EffectiveProfile(rowCat.BehaviorProfileID, rowCat.EngineID, rowCat.ModelID)
+	if resolvedCat.ProfileID != "prof-a" || resolvedCat.EditStrategy.Mode != "hashline" ||
+		resolvedCat.WorkflowPolicy.ReviewStrictness != "mandatory" ||
+		resolvedCat.PromptOverlay.StaticPrefixAddendum != "LIVE_PREFIX_A" {
+		t.Fatalf("legacy catalog EffectiveProfile mismatch: %+v", resolvedCat)
+	}
+	rowGlob, err := env.server.loadSessionRow(ctx, "sess-legacy-glob")
+	if err != nil {
+		t.Fatalf("loadSessionRow sess-legacy-glob: %v", err)
+	}
+	resolvedGlob := env.server.EffectiveProfile(rowGlob.BehaviorProfileID, rowGlob.EngineID, rowGlob.ModelID)
+	if resolvedGlob.ProfileID != "prof-model-only" || resolvedGlob.PromptOverlay.StaticPrefixAddendum != "LIVE_GLOB_B" {
+		t.Fatalf("legacy glob EffectiveProfile mismatch: %+v", resolvedGlob)
+	}
+
+	// End-to-end HTTP review with force=false uses EffectiveProfile's live mandatory override on the legacy session.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/sess-legacy-cat/review", map[string]any{
+		"changed_files": []string{"README.md"}, "changed_lines": 1, "force": false,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST review on legacy session status=%d body=%s", st, string(raw))
+	}
+	var revResp struct {
+		ReviewVerdict gate.ReviewVerdictRecord `json:"review_verdict"`
+	}
+	if err := json.Unmarshal(raw, &revResp); err != nil {
+		t.Fatalf("decode legacy review response: %v", err)
+	}
+	if !revResp.ReviewVerdict.Triggered || revResp.ReviewVerdict.Verdict != "pass" {
+		t.Fatalf("legacy session review expected triggered=true pass, got %+v", revResp.ReviewVerdict)
+	}
+	mockRev.mu.Lock()
+	callsAfterMandatory := len(mockRev.calls)
+	mockRev.mu.Unlock()
+	if callsAfterMandatory != 2 {
+		t.Fatalf("reviewer calls under mandatory override = %d, want 2", callsAfterMandatory)
+	}
+
+	// 5. DELETE /api/v1/profiles/{id}/override restores baseline and leaves app_settings clean.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/profiles/prof-missing/override", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("DELETE missing profile override status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/profiles/prof-a/override", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE prof-a override status=%d body=%s", st, string(raw))
+	}
+	var resetA profileView
+	if err := json.Unmarshal(raw, &resetA); err != nil {
+		t.Fatalf("decode DELETE prof-a override: %v", err)
+	}
+	if resetA.Overridden || resetA.Effective.EditStrategy.Mode != "fuzzy_4stage" ||
+		resetA.Effective.WorkflowPolicy.ReviewStrictness != "standard" ||
+		resetA.Effective.PromptOverlay.StaticPrefixAddendum != "" {
+		t.Fatalf("reset prof-a view mismatch: %+v", resetA)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/sess-legacy-cat/review", map[string]any{
+		"changed_files": []string{"README.md"}, "changed_lines": 1, "force": false,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST review after reset status=%d body=%s", st, string(raw))
+	}
+	var revAfterReset struct {
+		ReviewVerdict gate.ReviewVerdictRecord `json:"review_verdict"`
+	}
+	if err := json.Unmarshal(raw, &revAfterReset); err != nil {
+		t.Fatalf("decode review after reset: %v", err)
+	}
+	if revAfterReset.ReviewVerdict.Triggered {
+		t.Fatalf("legacy session review after reset expected triggered=false, got %+v", revAfterReset.ReviewVerdict)
+	}
+	mockRev.mu.Lock()
+	callsAfterReset := len(mockRev.calls)
+	mockRev.mu.Unlock()
+	if callsAfterReset != callsAfterMandatory {
+		t.Fatalf("reviewer unexpectedly called after reset: before=%d after=%d", callsAfterMandatory, callsAfterReset)
+	}
+
+	for _, id := range []string{"prof-rev", "prof-model-only"} {
+		dst, dbody := env.doJSON(http.MethodDelete, "/api/v1/profiles/"+id+"/override", nil)
+		if dst != http.StatusOK {
+			t.Fatalf("DELETE %s override status=%d body=%s", id, dst, string(dbody))
+		}
+	}
+	var persistedOverrides map[string]config.ModelBehaviorProfile
+	foundOv, err := env.store.LoadAppSettingJSON(ctx, profileOverridesSettingKey, &persistedOverrides)
+	if err != nil {
+		t.Fatalf("LoadAppSettingJSON(%s): %v", profileOverridesSettingKey, err)
+	}
+	if foundOv {
+		t.Fatalf("expected %s deleted from app_settings, found=%v map=%+v", profileOverridesSettingKey, foundOv, persistedOverrides)
+	}
+}
+
+func TestHTTPWave2aTasksAndIncidentsAPI(t *testing.T) {
+	ctx := context.Background()
+	jobs := []config.ScheduledJobConfig{
+		{
+			ID:          "job-cron",
+			Kind:        "cron",
+			Schedule:    "0 * * * *",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "ok"},
+			Description: "Hourly health check",
+			Enabled:     true,
+		},
+		{
+			ID:          "job-webhook",
+			Kind:        "webhook",
+			Trigger:     "forgejo:push",
+			Role:        config.RoleImplementer,
+			Description: "Webhook listener",
+			Enabled:     true,
+		},
+	}
+
+	env := newTestEnv(t, envConfig{scheduledJobs: jobs})
+
+	type tasksResp struct {
+		ScheduledJobs []scheduledJobView `json:"scheduled_jobs"`
+		Incidents     []incidentView     `json:"incidents"`
+	}
+	getTasks := func(e *testEnv) tasksResp {
+		t.Helper()
+		st, body := e.doJSON(http.MethodGet, "/api/v1/tasks", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/tasks status=%d body=%s", st, string(body))
+		}
+		var out tasksResp
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode GET /api/v1/tasks: %v", err)
+		}
+		return out
+	}
+	jobByID := func(list []scheduledJobView, id string) scheduledJobView {
+		t.Helper()
+		for _, j := range list {
+			if j.ID == id {
+				return j
+			}
+		}
+		t.Fatalf("scheduled job %q not found", id)
+		return scheduledJobView{}
+	}
+
+	// 1. GET /api/v1/tasks baseline state.
+	initial := getTasks(env)
+	if len(initial.ScheduledJobs) != 2 || len(initial.Incidents) != 0 {
+		t.Fatalf("initial /api/v1/tasks mismatch: jobs=%d incidents=%d", len(initial.ScheduledJobs), len(initial.Incidents))
+	}
+	jc := jobByID(initial.ScheduledJobs, "job-cron")
+	if jc.Kind != "cron" || jc.Schedule != "0 * * * *" || jc.BaselineSchedule != "0 * * * *" ||
+		!jc.Enabled || !jc.BaselineEnabled || jc.Overridden || !jc.Runnable || jc.Running ||
+		jc.LastRun != nil || jc.Incident != nil {
+		t.Fatalf("initial job-cron mismatch: %+v", jc)
+	}
+	jw := jobByID(initial.ScheduledJobs, "job-webhook")
+	if jw.Kind != "webhook" || jw.Runnable || len(jw.Command) != 0 || jw.Overridden {
+		t.Fatalf("initial job-webhook mismatch: %+v", jw)
+	}
+
+	// 2. PATCH /api/v1/tasks/{id}: enable/disable + valid cron + description + reload persistence.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{
+		"enabled":     false,
+		"schedule":    "*/15 9-17 * * 1-5",
+		"description": "Business hours check",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-cron status=%d body=%s", st, string(raw))
+	}
+	var patchedJob scheduledJobView
+	if err := json.Unmarshal(raw, &patchedJob); err != nil {
+		t.Fatalf("decode PATCH job-cron: %v", err)
+	}
+	if patchedJob.Enabled || !patchedJob.BaselineEnabled ||
+		patchedJob.Schedule != "*/15 9-17 * * 1-5" || patchedJob.BaselineSchedule != "0 * * * *" ||
+		patchedJob.Description != "Business hours check" || patchedJob.BaselineDescription != "Hourly health check" ||
+		!patchedJob.Overridden {
+		t.Fatalf("patched job-cron mismatch: %+v", patchedJob)
+	}
+
+	reloadedSrv, err := New(Options{
+		Bundle:      env.server.bundle,
+		ConfigDir:   env.configDir,
+		Store:       env.store,
+		Blobs:       env.blobStore,
+		Clock:       env.clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("reload server for tasks: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := reloadedSrv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("reloaded tasks server shutdown: %v", serr)
+		}
+	})
+	effReloaded := reloadedSrv.effectiveScheduledJob(jobs[0])
+	if effReloaded.Enabled || effReloaded.Schedule != "*/15 9-17 * * 1-5" || effReloaded.Description != "Business hours check" {
+		t.Fatalf("reloaded effectiveScheduledJob mismatch: %+v", effReloaded)
+	}
+
+	// Re-enable job-cron while retaining overridden schedule/description.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{"enabled": true})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH re-enable job-cron status=%d body=%s", st, string(raw))
+	}
+	var reenabledJob scheduledJobView
+	if err := json.Unmarshal(raw, &reenabledJob); err != nil {
+		t.Fatalf("decode re-enabled job-cron: %v", err)
+	}
+	if !reenabledJob.Enabled || !reenabledJob.Overridden || reenabledJob.Schedule != "*/15 9-17 * * 1-5" {
+		t.Fatalf("re-enabled job-cron mismatch: %+v", reenabledJob)
+	}
+
+	// Invalid cron expressions -> 422 invalid_schedule with zero mutation.
+	for _, badCron := range []string{"not-a-cron", "60 * * * *", "* * * *", "0 24 * * *"} {
+		pst, pbody := env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{"schedule": badCron})
+		if pst != http.StatusUnprocessableEntity {
+			t.Fatalf("PATCH invalid cron %q status=%d want 422 body=%s", badCron, pst, string(pbody))
+		}
+		assertAPIErrorEnvelope(t, pbody, "invalid_schedule")
+		if got := jobByID(getTasks(env).ScheduledJobs, "job-cron").Schedule; got != "*/15 9-17 * * 1-5" {
+			t.Fatalf("schedule mutated on invalid cron %q: got %q", badCron, got)
+		}
+	}
+
+	// Cron on webhook -> 422 invalid_schedule; unknown job -> 404 not_found.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-webhook", map[string]any{"schedule": "*/5 * * * *"})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH webhook schedule status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_schedule")
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-missing", map[string]any{"enabled": false})
+	if st != http.StatusNotFound {
+		t.Fatalf("PATCH missing job status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	// 3. DELETE /api/v1/tasks/{id}/override restores baseline and deletes app_settings key when empty.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/tasks/job-missing/override", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("DELETE missing job override status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/tasks/job-cron/override", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE job-cron override status=%d body=%s", st, string(raw))
+	}
+	var resetJob scheduledJobView
+	if err := json.Unmarshal(raw, &resetJob); err != nil {
+		t.Fatalf("decode reset job-cron: %v", err)
+	}
+	if resetJob.Overridden || !resetJob.Enabled || resetJob.Schedule != "0 * * * *" || resetJob.Description != "Hourly health check" {
+		t.Fatalf("reset job-cron mismatch: %+v", resetJob)
+	}
+	var persistedTaskOv map[string]config.ScheduledJobOverride
+	foundTaskOv, err := env.store.LoadAppSettingJSON(ctx, scheduledJobOverridesSettingKey, &persistedTaskOv)
+	if err != nil {
+		t.Fatalf("LoadAppSettingJSON(%s): %v", scheduledJobOverridesSettingKey, err)
+	}
+	if foundTaskOv {
+		t.Fatalf("expected %s deleted from app_settings, found=%v map=%+v", scheduledJobOverridesSettingKey, foundTaskOv, persistedTaskOv)
+	}
+
+	// 4. POST /api/v1/tasks/{id}/run: fixtureMode deterministic run, commandless webhook 422, unknown 404.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/tasks/job-cron/run", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST run job-cron (fixture) status=%d body=%s", st, string(raw))
+	}
+	var fixRun config.ScheduledJobRunRecord
+	if err := json.Unmarshal(raw, &fixRun); err != nil {
+		t.Fatalf("decode fixture run record: %v", err)
+	}
+	if fixRun.JobID != "job-cron" || fixRun.ExitCode != 0 || fixRun.Status != "ok" ||
+		fixRun.OutputExcerpt != "fixture run ok: job-cron" {
+		t.Fatalf("fixture run record mismatch: %+v", fixRun)
+	}
+	jcAfterFix := jobByID(getTasks(env).ScheduledJobs, "job-cron")
+	if jcAfterFix.LastRun == nil || jcAfterFix.LastRun.OutputExcerpt != "fixture run ok: job-cron" || jcAfterFix.LastRun.Status != "ok" {
+		t.Fatalf("GET /api/v1/tasks last_run after fixture run mismatch: %+v", jcAfterFix.LastRun)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/tasks/job-webhook/run", map[string]any{})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("POST run commandless webhook status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "task_not_runnable")
+	if jobByID(getTasks(env).ScheduledJobs, "job-webhook").LastRun != nil {
+		t.Fatalf("expected nil last_run for rejected commandless webhook")
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/tasks/job-missing/run", map[string]any{})
+	if st != http.StatusNotFound {
+		t.Fatalf("POST run missing job status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	// 5. Custom Options.TaskRunner hook: exit code/output/last_run persistence + channel-gated 409 (zero sleep).
+	var (
+		runnerMu      sync.Mutex
+		runnerCalls   atomic.Int32
+		blockNextRun  bool
+		startedCh     chan struct{}
+		releaseCh     chan struct{}
+		nextExitCode  = 2
+		nextOutput    = "probe failed\ntoken=ghp_1234567890abcdefghijklmnop1234567890"
+		capturedJobID string
+		envHook       *testEnv
+	)
+	envHook = newTestEnv(t, envConfig{
+		scheduledJobs: jobs,
+		taskRunner: func(_ context.Context, job config.ScheduledJobConfig) (int, string, error) {
+			runnerCalls.Add(1)
+			runnerMu.Lock()
+			capturedJobID = job.ID
+			shouldBlock := blockNextRun
+			sCh := startedCh
+			rCh := releaseCh
+			code := nextExitCode
+			out := nextOutput
+			runnerMu.Unlock()
+			if shouldBlock {
+				close(sCh)
+				<-rCh
+			}
+			envHook.clock.Advance(250 * time.Millisecond)
+			return code, out, nil
+		},
+	})
+
+	st, raw = envHook.doJSON(http.MethodPost, "/api/v1/tasks/job-cron/run", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST run custom hook status=%d body=%s", st, string(raw))
+	}
+	var hookRun config.ScheduledJobRunRecord
+	if err := json.Unmarshal(raw, &hookRun); err != nil {
+		t.Fatalf("decode hook run record: %v", err)
+	}
+	if hookRun.JobID != "job-cron" || hookRun.ExitCode != 2 || hookRun.Status != "failed" ||
+		hookRun.DurationMS != 250 || !strings.Contains(hookRun.OutputExcerpt, "probe failed") ||
+		strings.Contains(hookRun.OutputExcerpt, "ghp_1234567890") {
+		t.Fatalf("hook run record mismatch: %+v", hookRun)
+	}
+	runnerMu.Lock()
+	gotCapturedJobID := capturedJobID
+	runnerMu.Unlock()
+	if gotCapturedJobID != "job-cron" || runnerCalls.Load() != 1 {
+		t.Fatalf("taskRunner capture=(%q, calls=%d), want (job-cron, 1)", gotCapturedJobID, runnerCalls.Load())
+	}
+
+	reloadedHookSrv, err := New(Options{
+		Bundle: envHook.server.bundle, ConfigDir: envHook.configDir, Store: envHook.store,
+		Blobs: envHook.blobStore, Clock: envHook.clock, FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("reload hook server: %v", err)
+	}
+	reloadedHookTS := httptest.NewServer(reloadedHookSrv.Handler())
+	t.Cleanup(func() {
+		reloadedHookTS.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := reloadedHookSrv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("reloaded hook server shutdown: %v", serr)
+		}
+	})
+	resp, err := reloadedHookTS.Client().Get(reloadedHookTS.URL + "/api/v1/tasks")
+	if err != nil {
+		t.Fatalf("GET reloaded /api/v1/tasks: %v", err)
+	}
+	rRaw, rerr := io.ReadAll(resp.Body)
+	cerr := resp.Body.Close()
+	if rerr != nil || cerr != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("read reloaded /api/v1/tasks: status=%d read=%v close=%v", resp.StatusCode, rerr, cerr)
+	}
+	var reloadedTasks tasksResp
+	if err := json.Unmarshal(rRaw, &reloadedTasks); err != nil {
+		t.Fatalf("decode reloaded /api/v1/tasks: %v", err)
+	}
+	if rjc := jobByID(reloadedTasks.ScheduledJobs, "job-cron"); rjc.LastRun == nil ||
+		rjc.LastRun.ExitCode != 2 || rjc.LastRun.Status != "failed" || rjc.LastRun.DurationMS != 250 {
+		t.Fatalf("reloaded last_run mismatch: %+v", rjc.LastRun)
+	}
+
+	// Concurrent duplicate run returns 409 task_already_running using deterministic channels (zero sleep).
+	runnerMu.Lock()
+	blockNextRun = true
+	startedCh = make(chan struct{})
+	releaseCh = make(chan struct{})
+	nextExitCode = 0
+	nextOutput = "concurrent ok"
+	runnerMu.Unlock()
+
+	type runCallResult struct {
+		status int
+		body   []byte
+	}
+	firstDone := make(chan runCallResult, 1)
+	go func() {
+		fst, fbody := envHook.doJSON(http.MethodPost, "/api/v1/tasks/job-cron/run", map[string]any{})
+		firstDone <- runCallResult{status: fst, body: fbody}
+	}()
+	select {
+	case <-startedCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for first task run to enter TaskRunner")
+	}
+
+	if !jobByID(getTasks(envHook).ScheduledJobs, "job-cron").Running {
+		t.Fatalf("expected job-cron running=true while TaskRunner is active")
+	}
+	callsBeforeDup := runnerCalls.Load()
+	dupSt, dupBody := envHook.doJSON(http.MethodPost, "/api/v1/tasks/job-cron/run", map[string]any{})
+	if dupSt != http.StatusConflict {
+		close(releaseCh)
+		<-firstDone
+		t.Fatalf("concurrent duplicate run status=%d want 409 body=%s", dupSt, string(dupBody))
+	}
+	assertAPIErrorEnvelope(t, dupBody, "task_already_running")
+	if runnerCalls.Load() != callsBeforeDup {
+		close(releaseCh)
+		<-firstDone
+		t.Fatalf("TaskRunner called on 409 duplicate: before=%d after=%d", callsBeforeDup, runnerCalls.Load())
+	}
+
+	close(releaseCh)
+	var firstRes runCallResult
+	select {
+	case firstRes = <-firstDone:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for first task run to finish")
+	}
+	if firstRes.status != http.StatusOK {
+		t.Fatalf("first concurrent run status=%d body=%s", firstRes.status, string(firstRes.body))
+	}
+	var concRec config.ScheduledJobRunRecord
+	if err := json.Unmarshal(firstRes.body, &concRec); err != nil {
+		t.Fatalf("decode first concurrent run: %v", err)
+	}
+	if concRec.ExitCode != 0 || concRec.Status != "ok" || concRec.OutputExcerpt != "concurrent ok" {
+		t.Fatalf("first concurrent run mismatch: %+v", concRec)
+	}
+	if afterConc := jobByID(getTasks(envHook).ScheduledJobs, "job-cron"); afterConc.Running ||
+		afterConc.LastRun == nil || afterConc.LastRun.OutputExcerpt != "concurrent ok" {
+		t.Fatalf("job-cron state after concurrent run mismatch: %+v", afterConc)
+	}
+
+	// 6. POST /api/v1/incidents/{job_id}/resolve: resolves tracked incident & outbox, 404 on unknown job.
+	for _, inc := range []struct {
+		jobID    string
+		severity int
+		summary  string
+	}{
+		{jobID: "job-cron", severity: 2, summary: "cron probe failure"},
+		{jobID: "adhoc-monitor", severity: 1, summary: "adhoc alert"},
+	} {
+		ist, ibody := env.doJSON(http.MethodPost, "/api/v1/incidents/ingest", map[string]any{
+			"job_id": inc.jobID, "severity": inc.severity, "summary": inc.summary,
+		})
+		if ist != http.StatusOK {
+			t.Fatalf("ingest incident %s status=%d body=%s", inc.jobID, ist, string(ibody))
+		}
+	}
+	withInc := getTasks(env)
+	if len(withInc.Incidents) != 2 {
+		t.Fatalf("GET /api/v1/tasks incidents len=%d want 2", len(withInc.Incidents))
+	}
+	if jcInc := jobByID(withInc.ScheduledJobs, "job-cron").Incident; jcInc == nil || jcInc.LastSeverity != 2 {
+		t.Fatalf("expected job-cron incident severity=2, got %+v", jcInc)
+	}
+
+	for _, jobID := range []string{"job-cron", "adhoc-monitor"} {
+		rst, rbody := env.doJSON(http.MethodPost, "/api/v1/incidents/"+jobID+"/resolve", map[string]any{})
+		if rst != http.StatusOK {
+			t.Fatalf("resolve incident %s status=%d body=%s", jobID, rst, string(rbody))
+		}
+		var resResp struct {
+			Status         string `json:"status"`
+			JobID          string `json:"job_id"`
+			ResolvedOutbox int64  `json:"resolved_outbox"`
+		}
+		if err := json.Unmarshal(rbody, &resResp); err != nil {
+			t.Fatalf("decode resolve response %s: %v", jobID, err)
+		}
+		if resResp.Status != "resolved" || resResp.JobID != jobID || resResp.ResolvedOutbox != 1 {
+			t.Fatalf("resolve response %s mismatch: %+v", jobID, resResp)
+		}
+		var sev, unresolved int
+		if err := env.store.Reader().QueryRowContext(ctx,
+			`SELECT last_severity FROM incident_fingerprints WHERE job_id = ?;`, jobID,
+		).Scan(&sev); err != nil || sev != 0 {
+			t.Fatalf("incident_fingerprints[%s] last_severity=%d err=%v, want 0", jobID, sev, err)
+		}
+		if err := env.store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM outbox_notifications WHERE external_upsert_key = ? AND resolved_at IS NULL;`,
+			"job:"+jobID,
+		).Scan(&unresolved); err != nil || unresolved != 0 {
+			t.Fatalf("outbox_notifications unresolved for job:%s = %d err=%v, want 0", jobID, unresolved, err)
+		}
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/incidents/unknown-job-404/resolve", map[string]any{})
+	if st != http.StatusNotFound {
+		t.Fatalf("resolve unknown incident status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+	var unknownCount int
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM incident_fingerprints WHERE job_id = 'unknown-job-404';`,
+	).Scan(&unknownCount); err != nil || unknownCount != 0 {
+		t.Fatalf("unknown incident inserted on 404: count=%d err=%v", unknownCount, err)
+	}
+}
+
+func TestHTTPWave2aKnowledgeAPI(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{
+		staleTerms: []string{"forbidden-stale-token"},
+	})
+	knowledgeDir := filepath.Join(env.dataDir, "knowledge")
+
+	cfgRulesDir := filepath.Join(env.configDir, "rules")
+	if err := os.MkdirAll(cfgRulesDir, 0o700); err != nil {
+		t.Fatalf("mkdir config rules: %v", err)
+	}
+	const managedRuleContent = "# Managed Rule\n\n- Config managed baseline.\n"
+	cfgManagedRulePath := filepath.Join(cfgRulesDir, "managed-rule.md")
+	if err := os.WriteFile(cfgManagedRulePath, []byte(managedRuleContent), 0o600); err != nil {
+		t.Fatalf("write config managed-rule.md: %v", err)
+	}
+
+	type knowledgeResp struct {
+		Proposals       []db.KnowledgeProposal         `json:"proposals"`
+		GlobalFacts     []knowledge.GlobalFactView     `json:"global_facts"`
+		ProjectFacts    []projectFactsGroupView        `json:"project_facts"`
+		ReversibleFacts []reversibleFactView           `json:"reversible_facts"`
+		OwnerProfile    knowledge.OwnerProfileView     `json:"owner_profile"`
+		Rules           []knowledge.RuleInventoryItem  `json:"rules"`
+		Skills          []knowledge.SkillInventoryItem `json:"skills"`
+		Lint            knowledge.LintReport           `json:"lint"`
+		Flags           struct {
+			KnowledgeDir        string   `json:"knowledge_dir"`
+			VendorSkillsDir     string   `json:"vendor_skills_dir"`
+			StaleTerms          []string `json:"stale_terms"`
+			GrandfatheredSkills []string `json:"grandfathered_skills"`
+		} `json:"flags"`
+	}
+	getKnowledge := func() knowledgeResp {
+		t.Helper()
+		st, body := env.doJSON(http.MethodGet, "/api/v1/knowledge", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/knowledge status=%d body=%s", st, string(body))
+		}
+		var out knowledgeResp
+		if err := json.Unmarshal(body, &out); err != nil {
+			t.Fatalf("decode GET /api/v1/knowledge: %v", err)
+		}
+		return out
+	}
+	gitHeadSHA := func(repo string) string {
+		t.Helper()
+		out, err := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
+		if err != nil {
+			t.Fatalf("git rev-parse HEAD in %s: %v", repo, err)
+		}
+		return strings.TrimSpace(string(out))
+	}
+
+	// 1. GET /api/v1/knowledge baseline inventory.
+	initInv := getKnowledge()
+	if initInv.Flags.KnowledgeDir != knowledgeDir ||
+		!slices.Equal(initInv.Flags.StaleTerms, []string{"forbidden-stale-token"}) ||
+		initInv.OwnerProfile.MaxTokens != knowledge.MaxOwnerProfileTokens ||
+		len(initInv.ProjectFacts) != 2 || len(initInv.Rules) != 1 ||
+		initInv.Rules[0].Name != "managed-rule" || initInv.Rules[0].Source != "config_dir" || initInv.Rules[0].Deletable {
+		t.Fatalf("initial GET /api/v1/knowledge mismatch: %+v", initInv)
+	}
+
+	// 2. POST /api/v1/knowledge/facts: global + project creation, plus 422 lint/scope rejections with 0 disk/git mutation.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/knowledge/facts", map[string]any{
+		"scope":        "global",
+		"entry":        "Always verify foreign_keys pragma on sqlite pools.",
+		"cue":          "internal/db/**",
+		"kind":         "invariant",
+		"confidence":   "high",
+		"evidence_ref": "ev-global-1",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST global fact status=%d body=%s", st, string(raw))
+	}
+	var createdGlobal struct {
+		Scope string `json:"scope"`
+		Ref   string `json:"ref"`
+		ID    string `json:"id"`
+		Path  string `json:"path"`
+	}
+	if err := json.Unmarshal(raw, &createdGlobal); err != nil {
+		t.Fatalf("decode created global fact: %v", err)
+	}
+	if createdGlobal.Scope != "global" || !strings.HasPrefix(createdGlobal.ID, "global:") ||
+		createdGlobal.ID != createdGlobal.Ref || createdGlobal.Path != knowledge.GlobalFactsFileName {
+		t.Fatalf("unexpected created global fact: %+v", createdGlobal)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/knowledge/facts", map[string]any{
+		"scope":      "project",
+		"project_id": "pf",
+		"entry":      "Keep PF build artifacts deterministic.",
+		"cue":        "pf/**",
+		"kind":       "invariant",
+		"confidence": "high",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST project fact status=%d body=%s", st, string(raw))
+	}
+	var createdProj struct {
+		Scope     string `json:"scope"`
+		ProjectID string `json:"project_id"`
+		CommitSHA string `json:"commit_sha"`
+		Path      string `json:"path"`
+	}
+	if err := json.Unmarshal(raw, &createdProj); err != nil {
+		t.Fatalf("decode created project fact: %v", err)
+	}
+	if createdProj.Scope != "project" || createdProj.ProjectID != "pf" ||
+		createdProj.CommitSHA == "" || createdProj.Path != knowledge.FactsFileRelPath {
+		t.Fatalf("unexpected created project fact: %+v", createdProj)
+	}
+
+	invAfterFacts := getKnowledge()
+	if len(invAfterFacts.GlobalFacts) != 1 || invAfterFacts.GlobalFacts[0].ID != createdGlobal.ID || !invAfterFacts.GlobalFacts[0].Reversible {
+		t.Fatalf("global_facts after POST mismatch: %+v", invAfterFacts.GlobalFacts)
+	}
+	foundPF := false
+	for _, grp := range invAfterFacts.ProjectFacts {
+		if grp.ProjectID == "pf" && len(grp.Facts) == 1 && strings.Contains(grp.Facts[0].Text, "Keep PF build artifacts deterministic.") {
+			foundPF = true
+		}
+	}
+	if !foundPF {
+		t.Fatalf("project_facts missing pf entry: %+v", invAfterFacts.ProjectFacts)
+	}
+
+	globalFactsPath := filepath.Join(knowledgeDir, knowledge.GlobalFactsFileName)
+	globalBeforeBytes, err := os.ReadFile(globalFactsPath)
+	if err != nil {
+		t.Fatalf("read global facts before negative tests: %v", err)
+	}
+	pfHeadBefore := gitHeadSHA(env.repoPF)
+
+	for _, tc := range []struct {
+		name     string
+		body     map[string]any
+		wantCode string
+	}{
+		{name: "global_stale_term", body: map[string]any{"scope": "global", "entry": "Do not mention forbidden-stale-token."}, wantCode: "knowledge_lint_failed"},
+		{name: "global_secret_marker", body: map[string]any{"scope": "global", "entry": "Key header -----BEGIN PRIVATE KEY----- leaked."}, wantCode: "knowledge_lint_failed"},
+		{name: "project_tmp_path", body: map[string]any{"scope": "project", "project_id": "pf", "entry": "Write scratch to /tmp/leak.txt."}, wantCode: "knowledge_lint_failed"},
+		{name: "invalid_scope", body: map[string]any{"scope": "workspace", "entry": "Valid text."}, wantCode: "invalid_scope"},
+		{name: "unknown_project", body: map[string]any{"scope": "project", "project_id": "missing-proj", "entry": "Valid text."}, wantCode: "unknown_project"},
+	} {
+		t.Run("fact_reject_"+tc.name, func(t *testing.T) {
+			rst, rbody := env.doJSON(http.MethodPost, "/api/v1/knowledge/facts", tc.body)
+			if rst != http.StatusUnprocessableEntity {
+				t.Fatalf("POST fact (%s) status=%d want 422 body=%s", tc.name, rst, string(rbody))
+			}
+			assertAPIErrorEnvelope(t, rbody, tc.wantCode)
+			globalAfterBytes, rerr := os.ReadFile(globalFactsPath)
+			if rerr != nil {
+				t.Fatalf("read global facts after %s: %v", tc.name, rerr)
+			}
+			if !bytes.Equal(globalAfterBytes, globalBeforeBytes) {
+				t.Fatalf("global facts mutated on rejected %s", tc.name)
+			}
+			if gotHead := gitHeadSHA(env.repoPF); gotHead != pfHeadBefore {
+				t.Fatalf("pf git HEAD mutated on rejected %s: got=%s want=%s", tc.name, gotHead, pfHeadBefore)
+			}
+		})
+	}
+
+	// 3. DELETE /api/v1/knowledge/global-facts/{id} deletes >7d global fact while POST /api/v1/facts/{sha}/undo rejects >7d.
+	env.clock.Advance(8 * 24 * time.Hour)
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/facts/"+createdGlobal.ID+"/undo", map[string]any{})
+	if st != http.StatusBadRequest {
+		t.Fatalf("POST undo >7d global fact status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "fact_undo_rejected")
+	invAfterOldUndo := getKnowledge()
+	if len(invAfterOldUndo.GlobalFacts) != 1 || invAfterOldUndo.GlobalFacts[0].Reversible || !invAfterOldUndo.GlobalFacts[0].Deletable {
+		t.Fatalf("expected >7d global fact preserved with reversible=false deletable=true, got %+v", invAfterOldUndo.GlobalFacts)
+	}
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/knowledge/global-facts/"+createdGlobal.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE >7d global fact status=%d body=%s", st, string(raw))
+	}
+	var delGlobalResp struct {
+		Deleted bool   `json:"deleted"`
+		ID      string `json:"id"`
+	}
+	if err := json.Unmarshal(raw, &delGlobalResp); err != nil {
+		t.Fatalf("decode DELETE global fact: %v", err)
+	}
+	if !delGlobalResp.Deleted || delGlobalResp.ID != createdGlobal.ID {
+		t.Fatalf("DELETE global fact mismatch: %+v", delGlobalResp)
+	}
+	if afterDel := getKnowledge(); len(afterDel.GlobalFacts) != 0 {
+		t.Fatalf("expected 0 global facts after DELETE, got %+v", afterDel.GlobalFacts)
+	}
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/knowledge/global-facts/global:not-a-ulid", nil)
+	if st != http.StatusBadRequest {
+		t.Fatalf("DELETE invalid global fact id status=%d want 400 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_fact_id")
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/knowledge/global-facts/global:01ARZ3NDEKTSV4RRFFQ69G5FAV", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("DELETE missing global fact id status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	// 4. PATCH /api/v1/proposals/{id}: fix lint-failed pending proposal -> passed -> approve -> 409 on resolved.
+	inserted, propID, err := env.store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind: "review_finding", SourceDedupKey: "wave2a:prop:lint-fix", Dimension: "INV",
+		TargetKind: "fact", TargetPath: knowledge.GlobalFactsFileName, Title: "Broken stale proposal",
+		Cue: "internal/server/**", Lesson: "Remove forbidden-stale-token from config.", Confidence: "medium",
+		ProposedContent: "Remove forbidden-stale-token from config.", LintStatus: "failed",
+		LintReport: "stale_term: forbidden-stale-token", CriticVerdict: "skipped",
+	})
+	if err != nil || !inserted {
+		t.Fatalf("InsertKnowledgeProposal(lint-fix): inserted=%v err=%v", inserted, err)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+propID+"/approve", map[string]any{})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("approve lint-failed proposal status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "proposal_lint_failed")
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/nonexistent-prop", map[string]any{"title": "New"})
+	if st != http.StatusNotFound {
+		t.Fatalf("PATCH unknown proposal status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	for _, badBody := range []map[string]any{{"title": "   "}, {"lesson": "   "}, {"confidence": "certain"}} {
+		pst, pbody := env.doJSON(http.MethodPatch, "/api/v1/proposals/"+propID, badBody)
+		if pst != http.StatusUnprocessableEntity {
+			t.Fatalf("PATCH invalid proposal %+v status=%d want 422 body=%s", badBody, pst, string(pbody))
+		}
+		assertAPIErrorEnvelope(t, pbody, "invalid_proposal")
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+propID, map[string]any{
+		"lesson": "Save temporary output to /tmp/scratch.log.",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH proposal still-failing-lint status=%d body=%s", st, string(raw))
+	}
+	var stillFailed db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &stillFailed); err != nil {
+		t.Fatalf("decode still-failed proposal: %v", err)
+	}
+	if stillFailed.LintStatus != "failed" || stillFailed.Status != "pending" {
+		t.Fatalf("expected lint_status=failed status=pending, got %+v", stillFailed)
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+propID, map[string]any{
+		"title":      "Clean invariant proposal",
+		"cue":        "internal/server/**",
+		"lesson":     "Always close response bodies and inspect close errors.",
+		"confidence": "high",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH proposal fix status=%d body=%s", st, string(raw))
+	}
+	var fixedProp db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &fixedProp); err != nil {
+		t.Fatalf("decode fixed proposal: %v", err)
+	}
+	if fixedProp.LintStatus != "passed" || fixedProp.LintReport != "ok" ||
+		fixedProp.Status != "pending" || fixedProp.Title != "Clean invariant proposal" || fixedProp.Confidence != "high" {
+		t.Fatalf("fixed proposal mismatch: %+v", fixedProp)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+propID+"/approve", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("approve fixed proposal status=%d body=%s", st, string(raw))
+	}
+	var appliedProp db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &appliedProp); err != nil {
+		t.Fatalf("decode applied proposal: %v", err)
+	}
+	if appliedProp.Status != "applied" || appliedProp.AppliedRef == nil || !strings.HasPrefix(*appliedProp.AppliedRef, "global:") {
+		t.Fatalf("applied proposal mismatch: %+v", appliedProp)
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+propID, map[string]any{"title": "Mutate applied"})
+	if st != http.StatusConflict {
+		t.Fatalf("PATCH applied proposal status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "proposal_already_resolved")
+	storedApplied, err := env.store.GetKnowledgeProposal(ctx, propID)
+	if err != nil || storedApplied.Title != "Clean invariant proposal" || storedApplied.Status != "applied" {
+		t.Fatalf("applied proposal mutated after 409: err=%v prop=%+v", err, storedApplied)
+	}
+
+	inserted2, rejPropID, err := env.store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind: "review_finding", SourceDedupKey: "wave2a:prop:reject-check", Dimension: "INV",
+		TargetKind: "fact", TargetPath: knowledge.GlobalFactsFileName, Title: "Reject me",
+		Lesson: "Sample clean lesson.", Confidence: "low", ProposedContent: "Sample clean lesson.",
+		LintStatus: "passed", LintReport: "ok", CriticVerdict: "skipped",
+	})
+	if err != nil || !inserted2 {
+		t.Fatalf("InsertKnowledgeProposal(reject-check): inserted=%v err=%v", inserted2, err)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+rejPropID+"/reject", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("reject proposal status=%d body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+rejPropID, map[string]any{"title": "Mutate rejected"})
+	if st != http.StatusConflict {
+		t.Fatalf("PATCH rejected proposal status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "proposal_already_resolved")
+
+	// 5. PUT /api/v1/knowledge/owner-profile: valid save + empty / >800 token / stale rejection (422) with 0 disk mutation.
+	const validOwnerProfile = "# Owner Profile\n\n- Keep assertions exact and deterministic.\n"
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/knowledge/owner-profile", map[string]any{"content": validOwnerProfile})
+	if st != http.StatusOK {
+		t.Fatalf("PUT valid owner-profile status=%d body=%s", st, string(raw))
+	}
+	var ownerResp knowledge.OwnerProfileView
+	if err := json.Unmarshal(raw, &ownerResp); err != nil {
+		t.Fatalf("decode PUT owner-profile: %v", err)
+	}
+	if !ownerResp.Exists || ownerResp.Source != "knowledge_dir" || ownerResp.Content != validOwnerProfile ||
+		ownerResp.EstimatedTokens <= 0 || ownerResp.MaxTokens != knowledge.MaxOwnerProfileTokens {
+		t.Fatalf("PUT owner-profile response mismatch: %+v", ownerResp)
+	}
+	ownerPath := filepath.Join(knowledgeDir, "OWNER_PROFILE.md")
+	ownerDiskBefore, err := os.ReadFile(ownerPath)
+	if err != nil || string(ownerDiskBefore) != validOwnerProfile {
+		t.Fatalf("OWNER_PROFILE.md on disk mismatch: err=%v content=%q", err, string(ownerDiskBefore))
+	}
+
+	for _, tc := range []struct {
+		name     string
+		content  string
+		wantCode string
+	}{
+		{name: "empty_whitespace", content: "   \n\t  ", wantCode: "invalid_owner_profile"},
+		{name: "over_800_tokens", content: "# Oversized\n\n" + strings.Repeat("tokenword ", 900) + "\n", wantCode: "knowledge_lint_failed"},
+		{name: "stale_term", content: "# Stale\n\n- forbidden-stale-token\n", wantCode: "knowledge_lint_failed"},
+	} {
+		t.Run("owner_profile_reject_"+tc.name, func(t *testing.T) {
+			ost, obody := env.doJSON(http.MethodPut, "/api/v1/knowledge/owner-profile", map[string]any{"content": tc.content})
+			if ost != http.StatusUnprocessableEntity {
+				t.Fatalf("PUT owner-profile (%s) status=%d want 422 body=%s", tc.name, ost, string(obody))
+			}
+			assertAPIErrorEnvelope(t, obody, tc.wantCode)
+			ownerDiskAfter, rerr := os.ReadFile(ownerPath)
+			if rerr != nil {
+				t.Fatalf("re-read OWNER_PROFILE.md after %s: %v", tc.name, rerr)
+			}
+			if !bytes.Equal(ownerDiskAfter, ownerDiskBefore) {
+				t.Fatalf("OWNER_PROFILE.md mutated on rejected %s", tc.name)
+			}
+			entries, derr := os.ReadDir(knowledgeDir)
+			if derr != nil {
+				t.Fatalf("readdir knowledgeDir after %s: %v", tc.name, derr)
+			}
+			for _, ent := range entries {
+				if strings.HasSuffix(ent.Name(), ".tmp") {
+					t.Fatalf("leftover temp file %q after rejected %s", ent.Name(), tc.name)
+				}
+			}
+		})
+	}
+
+	// 6. PUT & DELETE /api/v1/knowledge/rules/{name}: create, edit, lint reject, delete, config_managed_rule 409, path traversal.
+	const ruleV1 = "# Custom Rule\n\n- Keep handlers deterministic.\n"
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/knowledge/rules/custom-rule", map[string]any{"content": ruleV1})
+	if st != http.StatusOK {
+		t.Fatalf("PUT create custom-rule status=%d body=%s", st, string(raw))
+	}
+	var createdRule knowledge.RuleInventoryItem
+	if err := json.Unmarshal(raw, &createdRule); err != nil {
+		t.Fatalf("decode create custom-rule: %v", err)
+	}
+	if createdRule.Name != "custom-rule" || createdRule.Source != "knowledge_dir" || !createdRule.Deletable || createdRule.RawContent != ruleV1 {
+		t.Fatalf("created custom-rule mismatch: %+v", createdRule)
+	}
+	customRulePath := filepath.Join(knowledgeDir, "rules", "custom-rule.md")
+	if disk, rerr := os.ReadFile(customRulePath); rerr != nil || string(disk) != ruleV1 {
+		t.Fatalf("custom-rule.md v1 mismatch: err=%v disk=%q", rerr, string(disk))
+	}
+
+	const ruleV2 = "# Custom Rule\n\n- Keep handlers deterministic.\n- Zero swallowed errors.\n"
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/knowledge/rules/custom-rule", map[string]any{"content": ruleV2})
+	if st != http.StatusOK {
+		t.Fatalf("PUT edit custom-rule status=%d body=%s", st, string(raw))
+	}
+	if disk, rerr := os.ReadFile(customRulePath); rerr != nil || string(disk) != ruleV2 {
+		t.Fatalf("custom-rule.md v2 mismatch: err=%v disk=%q", rerr, string(disk))
+	}
+
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/knowledge/rules/custom-rule", map[string]any{"content": "   \n"})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PUT empty rule status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_rule")
+	overLinesRule := "# Too Many Lines\n" + strings.Repeat("- line item\n", knowledge.MaxRuleLines+5)
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/knowledge/rules/custom-rule", map[string]any{"content": overLinesRule})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PUT oversized rule status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "knowledge_lint_failed")
+	if disk, rerr := os.ReadFile(customRulePath); rerr != nil || string(disk) != ruleV2 {
+		t.Fatalf("custom-rule.md mutated on invalid PUT: err=%v disk=%q", rerr, string(disk))
+	}
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/knowledge/rules/custom-rule", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE custom-rule status=%d body=%s", st, string(raw))
+	}
+	var delRuleResp struct {
+		Deleted          bool   `json:"deleted"`
+		Name             string `json:"name"`
+		RevertedToConfig bool   `json:"reverted_to_config"`
+	}
+	if err := json.Unmarshal(raw, &delRuleResp); err != nil {
+		t.Fatalf("decode DELETE custom-rule: %v", err)
+	}
+	if !delRuleResp.Deleted || delRuleResp.Name != "custom-rule" || delRuleResp.RevertedToConfig {
+		t.Fatalf("DELETE custom-rule mismatch: %+v", delRuleResp)
+	}
+	if _, statErr := os.Stat(customRulePath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected custom-rule.md removed, statErr=%v", statErr)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/knowledge/rules/custom-rule", nil)
+	if st != http.StatusNotFound {
+		t.Fatalf("second DELETE custom-rule status=%d want 404 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "not_found")
+
+	// Config-managed rule: DELETE returns 409 config_managed_rule; shadowing + DELETE reverts cleanly.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/knowledge/rules/managed-rule", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("DELETE config-managed rule status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "config_managed_rule")
+	if disk, rerr := os.ReadFile(cfgManagedRulePath); rerr != nil || string(disk) != managedRuleContent {
+		t.Fatalf("config managed-rule.md mutated on 409: err=%v", rerr)
+	}
+
+	const shadowRuleContent = "# Managed Rule Shadow\n\n- Temporary knowledge override.\n"
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/knowledge/rules/managed-rule", map[string]any{"content": shadowRuleContent})
+	if st != http.StatusOK {
+		t.Fatalf("PUT shadow managed-rule status=%d body=%s", st, string(raw))
+	}
+	var shadowedRule knowledge.RuleInventoryItem
+	if err := json.Unmarshal(raw, &shadowedRule); err != nil {
+		t.Fatalf("decode shadow managed-rule: %v", err)
+	}
+	if shadowedRule.Source != "knowledge_dir" || !shadowedRule.Overridden || !shadowedRule.Deletable {
+		t.Fatalf("shadowed managed-rule mismatch: %+v", shadowedRule)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/knowledge/rules/managed-rule", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE shadow managed-rule status=%d body=%s", st, string(raw))
+	}
+	var revertResp struct {
+		Deleted          bool   `json:"deleted"`
+		Name             string `json:"name"`
+		RevertedToConfig bool   `json:"reverted_to_config"`
+	}
+	if err := json.Unmarshal(raw, &revertResp); err != nil {
+		t.Fatalf("decode revert managed-rule: %v", err)
+	}
+	if !revertResp.Deleted || revertResp.Name != "managed-rule" || !revertResp.RevertedToConfig {
+		t.Fatalf("revert managed-rule mismatch: %+v", revertResp)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/knowledge/rules/managed-rule", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("DELETE reverted config-managed rule status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "config_managed_rule")
+
+	// Path traversal rejection on both PUT and DELETE with zero writes outside rules/.
+	for _, badName := range []string{"..escape", "a..b", ".hidden", "..%5Cescape"} {
+		t.Run("rule_traversal_"+badName, func(t *testing.T) {
+			pst, pbody := env.doJSON(http.MethodPut, "/api/v1/knowledge/rules/"+badName, map[string]any{"content": "# Nope\n"})
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("PUT traversal %q status=%d want 422 body=%s", badName, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_rule_name")
+
+			dst, dbody := env.doJSON(http.MethodDelete, "/api/v1/knowledge/rules/"+badName, nil)
+			if dst != http.StatusUnprocessableEntity {
+				t.Fatalf("DELETE traversal %q status=%d want 422 body=%s", badName, dst, string(dbody))
+			}
+			assertAPIErrorEnvelope(t, dbody, "invalid_rule_name")
+		})
+	}
+
+	noRedirectClient := &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	for _, method := range []string{http.MethodPut, http.MethodDelete} {
+		var bodyReader io.Reader
+		if method == http.MethodPut {
+			bodyReader = strings.NewReader(`{"content":"# Escape\n"}`)
+		}
+		req, rerr := http.NewRequest(method, env.ts.URL+"/api/v1/knowledge/rules/..%2Fescape", bodyReader)
+		if rerr != nil {
+			t.Fatalf("new encoded traversal req (%s): %v", method, rerr)
+		}
+		if method == http.MethodPut {
+			req.Header.Set("Content-Type", "application/json")
+		}
+		resp, derr := noRedirectClient.Do(req)
+		if derr != nil {
+			t.Fatalf("do encoded traversal req (%s): %v", method, derr)
+		}
+		_, readErr := io.ReadAll(resp.Body)
+		closeErr := resp.Body.Close()
+		if readErr != nil || closeErr != nil {
+			t.Fatalf("read/close encoded traversal (%s): read=%v close=%v", method, readErr, closeErr)
+		}
+		if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+			t.Fatalf("encoded slash traversal (%s) unexpectedly succeeded with status=%d", method, resp.StatusCode)
+		}
+	}
+	for _, escapeTarget := range []string{
+		filepath.Join(knowledgeDir, "escape.md"),
+		filepath.Join(env.dataDir, "escape.md"),
+	} {
+		if _, statErr := os.Stat(escapeTarget); !os.IsNotExist(statErr) {
+			t.Fatalf("traversal created unexpected file %s (statErr=%v)", escapeTarget, statErr)
+		}
+	}
+}
+
+func TestProjectSecurityLifecycleAndRestartPreservation(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir, cfgDir, dataDir, runDir := isolateXDG(t, tmp, false)
+
+	resolveRepo := func(dir string) string {
+		t.Helper()
+		initGitRepo(t, dir)
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("eval symlinks %s: %v", dir, err)
+		}
+		return filepath.Clean(resolved)
+	}
+
+	repoAlpha := resolveRepo(filepath.Join(tmp, "repos", "alpha"))
+	if err := os.WriteFile(filepath.Join(repoAlpha, "alpha-only.txt"), []byte("alpha-data\n"), 0o644); err != nil {
+		t.Fatalf("write alpha-only.txt: %v", err)
+	}
+	repoBeta := resolveRepo(filepath.Join(tmp, "repos", "beta"))
+	repoGamma := resolveRepo(filepath.Join(tmp, "repos", "gamma"))
+
+	wsDir := filepath.Join(dataDir, "workspace")
+	wsSubRepo := resolveRepo(filepath.Join(wsDir, "ws-sub"))
+
+	authDir := filepath.Join(tmp, "auth-secrets")
+	if err := os.MkdirAll(authDir, 0o700); err != nil {
+		t.Fatalf("mkdir authDir: %v", err)
+	}
+	authFile := filepath.Join(authDir, "daemon.token")
+	if err := os.WriteFile(authFile, []byte("super-secret-token\n"), 0o600); err != nil {
+		t.Fatalf("write authFile: %v", err)
+	}
+
+	customSrv := filepath.Join(tmp, "srv")
+	if err := os.MkdirAll(filepath.Join(customSrv, "public"), 0o700); err != nil {
+		t.Fatalf("mkdir customSrv: %v", err)
+	}
+	homeConfigDir := filepath.Join(homeDir, ".config")
+	if err := os.MkdirAll(homeConfigDir, 0o700); err != nil {
+		t.Fatalf("mkdir home .config: %v", err)
+	}
+	if got := staticLiteralDirPrefix("/srv/secrets/**"); got != "/srv/secrets" {
+		t.Fatalf("staticLiteralDirPrefix(/srv/secrets/**) = %q, want /srv/secrets", got)
+	}
+
+	clock := config.NewFakeClock(time.Unix(1750000100, 0).UTC())
+	prof := config.ModelBehaviorProfile{ProfileID: "default-prof"}
+	prof.EditStrategy.Mode = "fuzzy_4stage"
+	prof.EditStrategy.MaxSingleEditLines = 100
+	prof.EditStrategy.BlockShellFileMutation = true
+	prof.ToolPreset.Preset = "standard"
+	prof.ToolPreset.ToolOutputMaxLines = 80
+	prof.ContextPolicy.PruneAfterTurns = 2
+	prof.ContextPolicy.HandoffThresholdPct = 75
+	prof.ContextPolicy.MaxActiveSkills = 3
+	prof.WorkflowPolicy.RequirePlanAboveFiles = 3
+	prof.WorkflowPolicy.MaxSameErrorBeforeReplan = 2
+	prof.WorkflowPolicy.ReviewStrictness = "standard"
+
+	denyGlobs := append([]string(nil), config.DefaultDenyGlobs...)
+	denyGlobs = append(denyGlobs, filepath.Join(customSrv, "secrets", "**"))
+
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			ListenAddr:      "127.0.0.1:0",
+			DataDir:         dataDir,
+			KnowledgeDir:    filepath.Join(dataDir, "knowledge"),
+			VendorSkillsDir: filepath.Join(dataDir, "knowledge", "vendor-skills"),
+			RuntimeDir:      runDir,
+			MaxWarmWorkers:  3,
+			IdleTTLSec:      600,
+			GraceSeconds:    5,
+			AuthTokenFile:   authFile,
+			Approvals:       config.ApprovalsConfig{DenyGlobs: denyGlobs},
+			Execution: config.ExecutionConfig{
+				LightConcurrency:   4,
+				HeavyConcurrency:   1,
+				QueueWaitTimeoutS:  60,
+				SyncExecTimeoutS:   180,
+				ActivityTimeoutS:   180,
+				OffloadCommand:     "offload run",
+				OffloadLeaseTTLSec: 120,
+				OffloadWoLGraceSec: 600,
+			},
+			Quota: config.QuotaConfig{
+				Mode:               "unlimited",
+				MinRemainingRatio:  0.05,
+				WarnRemainingRatio: 0.30,
+				CircuitBreaker429S: 120,
+				ProbeTimeoutS:      10,
+				ProbeCacheTTLS:     30,
+			},
+			Ship: config.ShipConfig{
+				Policy:                  "local_commit",
+				CheckpointMaxTurns:      20,
+				CheckpointRetentionDays: 7,
+			},
+			Projects: []config.ProjectConfig{
+				{ID: "alpha", Monogram: "AL", CategoryGlyph: "app", DisplayName: "Alpha", RootPath: repoAlpha, AccentToken: "aqua"},
+				{ID: "beta", Monogram: "BT", CategoryGlyph: "app", DisplayName: "Beta", RootPath: repoBeta, AccentToken: "blue"},
+				{ID: "gamma", Monogram: "GM", CategoryGlyph: "app", DisplayName: "Gamma", RootPath: repoGamma, AccentToken: "green"},
+			},
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-a": {Command: "true", UnlimitedQuota: true},
+			},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
+				config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof"},
+				config.RoleReviewer:    {Engine: "eng-a", Model: "model-a", BehaviorProfile: "default-prof", Vision: true},
+				config.RoleFast:        {Engine: "eng-a", Model: "model-fast", BehaviorProfile: "default-prof"},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{"default-prof": prof},
+	}
+
+	bs, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("new blobs store: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), bs, db.WithClock(clock))
+	if err != nil {
+		t.Fatalf("open db: %v", err)
+	}
+	bus := notify.NewEventBus(DefaultStreamBufferSize)
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(cfgDir), policy.WithHomeDir(homeDir))
+	srv, err := New(Options{
+		Bundle:      bundle,
+		ConfigDir:   cfgDir,
+		Store:       store,
+		Blobs:       bs,
+		Policy:      broker,
+		Bus:         bus,
+		Clock:       clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("new server: %v", err)
+	}
+	if err := srv.SyncProjects(ctx); err != nil {
+		t.Fatalf("initial SyncProjects: %v", err)
+	}
+	ts := httptest.NewServer(srv.Handler())
+	t.Cleanup(func() {
+		ts.Close()
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := srv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("server shutdown: %v", serr)
+		}
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("store close: %v", cerr)
+		}
+	})
+	env := &testEnv{
+		t: t, tmp: tmp, homeDir: homeDir, configDir: cfgDir, dataDir: dataDir, runDir: runDir,
+		store: store, blobStore: bs, bus: bus, broker: broker, clock: clock, server: srv, ts: ts,
+	}
+	busSub := bus.Subscribe(64)
+	defer busSub.Close()
+
+	// 1. POST /api/v1/projects rejects AuthTokenFile parent dir, /etc, ancestor of $HOME,
+	// ancestor of ~/.config/gcloud, <DataDir>/workspace itself, and ancestor of custom deny glob.
+	rejectPaths := []struct {
+		name, id, monogram, rootPath, wantContains string
+	}{
+		{"auth_token_parent_dir", "bad-auth-dir", "AT", authDir, "auth_token_file"},
+		{"os_etc", "bad-etc", "ET", "/etc", "sensitive system path"},
+		{"ancestor_of_home", "bad-home-anc", "HA", filepath.Dir(homeDir), "ancestor of home directory"},
+		{"ancestor_of_home_gcloud", "bad-gcloud-anc", "GC", homeConfigDir, "sensitive credential directory"},
+		{"datadir_workspace_root", "bad-ws-root", "WS", wsDir, "workspace root directory"},
+		{"ancestor_of_custom_deny_glob", "bad-srv-anc", "SR", customSrv, "denied by approvals policy"},
+	}
+	for _, tc := range rejectPaths {
+		t.Run(tc.name, func(t *testing.T) {
+			st, body := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+				"id": tc.id, "monogram": tc.monogram, "display_name": tc.name, "root_path": tc.rootPath,
+			})
+			if st != http.StatusUnprocessableEntity {
+				t.Fatalf("POST %s status=%d want 422 body=%s", tc.rootPath, st, string(body))
+			}
+			assertAPIErrorEnvelope(t, body, "invalid_root_path")
+			if !strings.Contains(string(body), tc.wantContains) {
+				t.Fatalf("POST %s error body = %s, want substring %q", tc.rootPath, string(body), tc.wantContains)
+			}
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected POST %s = %d, want 0", tc.name, n)
+			}
+		})
+	}
+
+	// Positive control: <DataDir>/workspace/<repo> subdirectory IS allowed.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/projects", map[string]any{
+		"id": "ws-sub", "monogram": "WU", "display_name": "WS Sub", "root_path": wsSubRepo,
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST <DataDir>/workspace/<repo> status=%d want 201 body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after ws-sub create = %d, want 1", n)
+	}
+
+	// 2. Defense-in-depth IDOR check in WorkspaceAdminController.SetSessionProjects.
+	ctrl := srv.NewWorkspaceAdminController()
+	if _, idorErr := ctrl.SetSessionProjects(ctx, mcp.SessionProjectsSetRequest{
+		CallerSessionID:  "sess-caller",
+		TargetSessionID:  "sess-victim",
+		HasLinked:        true,
+		LinkedProjectIDs: []string{"beta"},
+	}); idorErr == nil || idorErr.Error() != "cannot modify another session's projects" {
+		t.Fatalf("SetSessionProjects IDOR err = %v, want %q", idorErr, "cannot modify another session's projects")
+	}
+
+	// 3. SyncProjects(ctx) preserves runtime PATCH display_name and monogram across restarts.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/beta", map[string]any{
+		"display_name": "Beta Runtime Edited",
+		"monogram":     "BX",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH beta status=%d body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after PATCH beta = %d, want 1", n)
+	}
+	if err := srv.SyncProjects(ctx); err != nil {
+		t.Fatalf("SyncProjects after PATCH: %v", err)
+	}
+	var gotBetaName, gotBetaMono string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT display_name, monogram FROM projects WHERE id = 'beta';`).Scan(&gotBetaName, &gotBetaMono); err != nil {
+		t.Fatalf("query beta after SyncProjects: %v", err)
+	}
+	if gotBetaName != "Beta Runtime Edited" || gotBetaMono != "BX" {
+		t.Fatalf("beta overwritten by SyncProjects: got (%q, %q), want (%q, %q)", gotBetaName, gotBetaMono, "Beta Runtime Edited", "BX")
+	}
+
+	// 4. PUT /api/v1/projects/{id}/config preserves 0644 mode and rejects symlinked .ace via os.OpenRoot.
+	const validTOML = "[policy]\nmax_subsystems_per_wave = 2\nreproduce_before_fix = false\n\n[[gates]]\nname = \"unit\"\ncmd = \"go test ./...\"\nbackend = \"local\"\nlock_class = \"light\"\n"
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/projects/beta/config", map[string]any{"raw_toml": validTOML})
+	if st != http.StatusOK {
+		t.Fatalf("PUT beta config status=%d body=%s", st, string(raw))
+	}
+	betaCfgPath := filepath.Join(repoBeta, ".ace", "project.toml")
+	fi, err := os.Stat(betaCfgPath)
+	if err != nil {
+		t.Fatalf("stat beta project.toml: %v", err)
+	}
+	if fi.Mode().Perm() != 0o644 {
+		t.Fatalf("beta project.toml perm = %o, want 0644", fi.Mode().Perm())
+	}
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/projects/beta/config", map[string]any{"raw_toml": validTOML + "\n"})
+	if st != http.StatusOK {
+		t.Fatalf("second PUT beta config status=%d body=%s", st, string(raw))
+	}
+	fi2, err := os.Stat(betaCfgPath)
+	if err != nil {
+		t.Fatalf("stat beta project.toml after second PUT: %v", err)
+	}
+	if fi2.Mode().Perm() != 0o644 {
+		t.Fatalf("beta project.toml perm after second PUT = %o, want 0644", fi2.Mode().Perm())
+	}
+
+	outsideAce := filepath.Join(tmp, "outside-ace")
+	if err := os.MkdirAll(outsideAce, 0o755); err != nil {
+		t.Fatalf("mkdir outsideAce: %v", err)
+	}
+	if err := os.Symlink(outsideAce, filepath.Join(repoGamma, ".ace")); err != nil {
+		t.Fatalf("symlink gamma/.ace -> outsideAce: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPut, "/api/v1/projects/gamma/config", map[string]any{"raw_toml": validTOML})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PUT gamma symlinked .ace status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_project_config")
+	outsideEntries, err := os.ReadDir(outsideAce)
+	if err != nil {
+		t.Fatalf("readdir outsideAce: %v", err)
+	}
+	if len(outsideEntries) != 0 {
+		t.Fatalf("symlinked .ace wrote files outside project root: %+v", outsideEntries)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/projects/gamma/config", nil)
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("GET gamma symlinked .ace status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_project_config")
+
+	// 5. DELETE /api/v1/projects/alpha rejects 409 project_busy when an active flow_run,
+	// active flow_node, or running session linking alpha exists; and PATCH root_path also checks busy.
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"alpha","title":"Alpha primary idle"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessAlpha status=%d body=%s", st, string(raw))
+	}
+	var sessAlpha sessionView
+	if err := json.Unmarshal(raw, &sessAlpha); err != nil {
+		t.Fatalf("decode sessAlpha: %v", err)
+	}
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"beta","linked_project_ids":["alpha"],"title":"Beta linking alpha"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessBetaLink status=%d body=%s", st, string(raw))
+	}
+	var sessBetaLink sessionView
+	if err := json.Unmarshal(raw, &sessBetaLink); err != nil {
+		t.Fatalf("decode sessBetaLink: %v", err)
+	}
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events after creating 2 sessions = %d, want 2", n)
+	}
+
+	// 5a. Running session linking alpha blocks DELETE and PATCH root_path.
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = 'running' WHERE id = ?;`, sessBetaLink.ID); err != nil {
+		t.Fatalf("set sessBetaLink running: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("DELETE alpha with running linked session status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/alpha", map[string]any{"root_path": repoGamma})
+	if st != http.StatusConflict {
+		t.Fatalf("PATCH alpha root_path with running linked session status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET attention_state = 'idle' WHERE id = ?;`, sessBetaLink.ID); err != nil {
+		t.Fatalf("restore sessBetaLink idle: %v", err)
+	}
+
+	// 5b. Active flow_run linking alpha blocks DELETE with zero side effects.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, primary_project_id, linked_project_ids, title, status, created_at)
+		VALUES ('run-busy-alpha', 'beta', '["alpha"]', 'Busy flow', 'running', ?);`,
+		clock.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert active flow_run: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("DELETE alpha with active flow_run status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	deletedMap, err := store.LoadDeletedProjectIDs(ctx)
+	if err != nil {
+		t.Fatalf("LoadDeletedProjectIDs after flow_run 409: %v", err)
+	}
+	if deletedMap["alpha"] {
+		t.Fatalf("tombstone unexpectedly written on flow_run 409")
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_runs SET status = 'completed' WHERE id = 'run-busy-alpha';`); err != nil {
+		t.Fatalf("complete flow_run: %v", err)
+	}
+
+	// 5c. Active flow_node targeting alpha blocks DELETE.
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, project_id, title, status, updated_at)
+		VALUES ('node-busy-alpha', 'run-busy-alpha', 'alpha', 'Busy node', 'queued', ?);`,
+		clock.Now().Unix(),
+	); err != nil {
+		t.Fatalf("insert active flow_node: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if st != http.StatusConflict {
+		t.Fatalf("DELETE alpha with active flow_node status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done' WHERE id = 'node-busy-alpha';`); err != nil {
+		t.Fatalf("finish flow_node: %v", err)
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events across 409 rejections = %d, want 0", n)
+	}
+
+	// 6. DELETE /api/v1/projects/alpha succeeds when idle, resets sessAlpha worktree_path to scratch
+	// and clears git_branch, so promoting sessAlpha to beta does NOT import alpha's repo files.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/alpha", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE alpha idle status=%d body=%s", st, string(raw))
+	}
+	var primAfter, branchAfter sql.NullString
+	var wtAfter string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT primary_project_id, git_branch, worktree_path FROM sessions WHERE id = ?;`, sessAlpha.ID,
+	).Scan(&primAfter, &branchAfter, &wtAfter); err != nil {
+		t.Fatalf("query detached sessAlpha: %v", err)
+	}
+	wantScratch := srv.scratchDirForSession(sessAlpha.ID)
+	if primAfter.Valid || branchAfter.Valid || wtAfter != wantScratch {
+		t.Fatalf("detached sessAlpha = (primary=%v, branch=%v, wt=%q), want (NULL, NULL, %q)",
+			primAfter, branchAfter, wtAfter, wantScratch)
+	}
+	if scratchInfo, serr := os.Stat(wantScratch); serr != nil || !scratchInfo.IsDir() {
+		t.Fatalf("detached sessAlpha scratch dir %s missing after DELETE: info=%v err=%v", wantScratch, scratchInfo, serr)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessAlpha.ID+"/files", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s/files after project DELETE status=%d want 200 body=%s", sessAlpha.ID, st, string(raw))
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sessAlpha.ID+"/project", map[string]any{
+		"primary_project_id": "beta",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("promote detached sessAlpha to beta status=%d body=%s", st, string(raw))
+	}
+	var promoResp struct {
+		Session       sessionView `json:"session"`
+		ImportedFiles []string    `json:"imported_files"`
+	}
+	if err := json.Unmarshal(raw, &promoResp); err != nil {
+		t.Fatalf("decode promote detached sessAlpha resp: %v", err)
+	}
+	if len(promoResp.ImportedFiles) != 0 {
+		t.Fatalf("promoting detached alpha session imported files from deleted repo: %v", promoResp.ImportedFiles)
+	}
+	var promotedWT string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, sessAlpha.ID).Scan(&promotedWT); err != nil {
+		t.Fatalf("query promoted sessAlpha worktree_path: %v", err)
+	}
+	if _, statErr := os.Stat(filepath.Join(promotedWT, ship.ScratchImportDirName, "alpha-only.txt")); !os.IsNotExist(statErr) {
+		t.Fatalf("deleted alpha file unexpectedly imported into beta worktree (statErr=%v)", statErr)
+	}
+
+	// 7. Defense-in-depth scratch import guard: even if a projectless session has a non-scratch
+	// worktree_path in DB, promoting it does NOT import files from that non-scratch directory.
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"title":"Corrupt scratch guard"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create projectless session status=%d body=%s", st, string(raw))
+	}
+	var sessGuard sessionView
+	if err := json.Unmarshal(raw, &sessGuard); err != nil {
+		t.Fatalf("decode sessGuard: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE sessions SET worktree_path = ? WHERE id = ?;`, repoAlpha, sessGuard.ID); err != nil {
+		t.Fatalf("corrupt sessGuard worktree_path: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sessGuard.ID+"/project", map[string]any{
+		"primary_project_id": "beta",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("promote sessGuard status=%d body=%s", st, string(raw))
+	}
+	var guardPromoResp struct {
+		ImportedFiles []string `json:"imported_files"`
+	}
+	if err := json.Unmarshal(raw, &guardPromoResp); err != nil {
+		t.Fatalf("decode guardPromoResp: %v", err)
+	}
+	if len(guardPromoResp.ImportedFiles) != 0 {
+		t.Fatalf("scratch import guard failed: imported %v from non-scratch repoAlpha", guardPromoResp.ImportedFiles)
+	}
+}
+
+func TestProjectDeleteScratchCreationAndRootPathRerooting(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+
+	resolveRepo := func(dir string) string {
+		t.Helper()
+		initGitRepo(t, dir)
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatalf("eval symlinks %s: %v", dir, err)
+		}
+		return filepath.Clean(resolved)
+	}
+
+	// 1. DELETE /api/v1/projects/pf creates <DataDir>/scratch/<sid> on disk for idle primary sessions
+	// so GET /api/v1/sessions/{sid}/files returns 200 OK instead of 404.
+	st, raw := env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"pf","title":"Idle PF primary"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessPF status=%d body=%s", st, string(raw))
+	}
+	var sessPF sessionView
+	if err := json.Unmarshal(raw, &sessPF); err != nil {
+		t.Fatalf("decode sessPF: %v", err)
+	}
+	pfScratchDir := filepath.Join(env.dataDir, "scratch", sessPF.ID)
+	if _, serr := os.Stat(pfScratchDir); !os.IsNotExist(serr) {
+		t.Fatalf("expected scratch dir %s not to exist before DELETE, statErr=%v", pfScratchDir, serr)
+	}
+	if _, err := env.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET acp_session_ref = 'warm-ref-pf', frozen_prefix_sha256 = 'deadbeef' WHERE id = ?;`,
+		sessPF.ID,
+	); err != nil {
+		t.Fatalf("seed sessPF warm refs: %v", err)
+	}
+
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/projects/pf", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /projects/pf status=%d want 200 body=%s", st, string(raw))
+	}
+	scratchInfo, serr := os.Stat(pfScratchDir)
+	if serr != nil || !scratchInfo.IsDir() || scratchInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected scratch dir %s mode 0700 after DELETE: info=%v err=%v", pfScratchDir, scratchInfo, serr)
+	}
+	var primPF, branchPF, acpRefPF, frozenPF sql.NullString
+	var wtPF string
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT primary_project_id, git_branch, worktree_path, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`,
+		sessPF.ID,
+	).Scan(&primPF, &branchPF, &wtPF, &acpRefPF, &frozenPF); err != nil {
+		t.Fatalf("query detached sessPF: %v", err)
+	}
+	if primPF.Valid || branchPF.Valid || acpRefPF.Valid || frozenPF.Valid || wtPF != pfScratchDir {
+		t.Fatalf("detached sessPF = (primary=%v, branch=%v, wt=%q, acpRef=%v, frozen=%v), want (NULL, NULL, %q, NULL, NULL)",
+			primPF, branchPF, wtPF, acpRefPF, frozenPF, pfScratchDir)
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessPF.ID+"/files", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s/files after DELETE status=%d want 200 body=%s", sessPF.ID, st, string(raw))
+	}
+	var pfFilesResp struct {
+		Entries []sessionFileEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &pfFilesResp); err != nil {
+		t.Fatalf("decode detached sessPF /files: %v", err)
+	}
+	if len(pfFilesResp.Entries) != 0 {
+		t.Fatalf("expected empty scratch dir listing after DELETE, got %+v", pfFilesResp.Entries)
+	}
+
+	// 2. PATCH /api/v1/projects/df changing root_path updates idle direct-root primary sessions,
+	// clears acp_session_ref & frozen_prefix_sha256, stops session resources, and serves files from new root.
+	repoDFNew := resolveRepo(filepath.Join(env.tmp, "repos", "df-new"))
+	const markerContent = "new-root-content\n"
+	if err := os.WriteFile(filepath.Join(repoDFNew, "rerooted-marker.txt"), []byte(markerContent), 0o644); err != nil {
+		t.Fatalf("write rerooted-marker.txt: %v", err)
+	}
+
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"primary_project_id":"df","title":"Idle DF direct root"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessDF status=%d body=%s", st, string(raw))
+	}
+	var sessDF sessionView
+	if err := json.Unmarshal(raw, &sessDF); err != nil {
+		t.Fatalf("decode sessDF: %v", err)
+	}
+	if _, err := env.store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET acp_session_ref = 'warm-ref-df', frozen_prefix_sha256 = 'cafebabe' WHERE id = ?;`,
+		sessDF.ID,
+	); err != nil {
+		t.Fatalf("seed sessDF warm refs: %v", err)
+	}
+	env.server.setMCPSessionState(sessDF.ID, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:    sessDF.ID,
+			WorktreePath: env.repoDF,
+			Mode:         "act",
+		},
+	})
+	if env.server.getMCPSessionState(sessDF.ID) == nil {
+		t.Fatalf("expected MCP session state to be set before root_path PATCH")
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/df", map[string]any{
+		"root_path": repoDFNew,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH /projects/df root_path status=%d want 200 body=%s", st, string(raw))
+	}
+	var patchResp struct {
+		Project projectView `json:"project"`
+	}
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode PATCH /projects/df: %v", err)
+	}
+	if patchResp.Project.RootPath != repoDFNew {
+		t.Fatalf("PATCH project.root_path = %q, want %q", patchResp.Project.RootPath, repoDFNew)
+	}
+
+	var wtDF string
+	var acpRefDF, frozenDF sql.NullString
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT worktree_path, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`,
+		sessDF.ID,
+	).Scan(&wtDF, &acpRefDF, &frozenDF); err != nil {
+		t.Fatalf("query rerooted sessDF: %v", err)
+	}
+	if wtDF != repoDFNew || acpRefDF.Valid || frozenDF.Valid {
+		t.Fatalf("rerooted sessDF = (wt=%q, acpRef=%v, frozen=%v), want (%q, NULL, NULL)",
+			wtDF, acpRefDF, frozenDF, repoDFNew)
+	}
+	if env.server.getMCPSessionState(sessDF.ID) != nil {
+		t.Fatalf("expected stopSessionResources to clear MCP session state for rerooted sessDF")
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessDF.ID+"/files", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s/files after PATCH root_path status=%d want 200 body=%s", sessDF.ID, st, string(raw))
+	}
+	var dfFilesResp struct {
+		Entries []sessionFileEntry `json:"entries"`
+	}
+	if err := json.Unmarshal(raw, &dfFilesResp); err != nil {
+		t.Fatalf("decode rerooted sessDF /files: %v", err)
+	}
+	foundMarker := false
+	for _, entry := range dfFilesResp.Entries {
+		if entry.Name == "rerooted-marker.txt" {
+			foundMarker = true
+			break
+		}
+	}
+	if !foundMarker {
+		t.Fatalf("expected rerooted-marker.txt in /files after root_path PATCH, got %+v", dfFilesResp.Entries)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/sessions/"+sessDF.ID+"/file?path=rerooted-marker.txt", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /sessions/%s/file?path=rerooted-marker.txt status=%d want 200 body=%s", sessDF.ID, st, string(raw))
+	}
+	var markerResp struct {
+		Content string `json:"content"`
+	}
+	if err := json.Unmarshal(raw, &markerResp); err != nil {
+		t.Fatalf("decode rerooted-marker.txt response: %v", err)
+	}
+	if markerResp.Content != markerContent {
+		t.Fatalf("rerooted-marker.txt content = %q, want %q", markerResp.Content, markerContent)
+	}
+
+	// 3. PATCH /api/v1/projects/df changing root_path rejects with 409 Conflict (project_busy)
+	// when a session on that project holds a managed worktree under worktreesRoot(), with 0 DB/bus mutations.
+	st, raw = env.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"title":"Projectless to promote onto DF"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessPromo status=%d body=%s", st, string(raw))
+	}
+	var sessPromo sessionView
+	if err := json.Unmarshal(raw, &sessPromo); err != nil {
+		t.Fatalf("decode sessPromo: %v", err)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sessPromo.ID+"/project", map[string]any{
+		"primary_project_id": "df",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("promote sessPromo onto df status=%d body=%s", st, string(raw))
+	}
+	var promoWT string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, sessPromo.ID).Scan(&promoWT); err != nil {
+		t.Fatalf("query sessPromo worktree_path: %v", err)
+	}
+	if !isStrictWithinPath(promoWT, env.server.worktreesRoot()) {
+		t.Fatalf("expected promoted sessPromo worktree %q strictly inside %q", promoWT, env.server.worktreesRoot())
+	}
+
+	repoDFThird := resolveRepo(filepath.Join(env.tmp, "repos", "df-third"))
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+	drainBusEvents(busSub)
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/projects/df", map[string]any{
+		"root_path": repoDFThird,
+	})
+	if st != http.StatusConflict {
+		t.Fatalf("PATCH /projects/df root_path with managed worktree status=%d want 409 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "project_busy")
+	if !strings.Contains(string(raw), "cannot change project root_path while managed worktrees exist") {
+		t.Fatalf("PATCH 409 body = %s, want managed worktree message", string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected root_path PATCH = %d, want 0", n)
+	}
+
+	var projRootAfter, promoWTAfter, directWTAfter string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = 'df';`).Scan(&projRootAfter); err != nil {
+		t.Fatalf("query df root_path after 409: %v", err)
+	}
+	if projRootAfter != repoDFNew {
+		t.Fatalf("projects.root_path mutated on 409: got %q, want %q", projRootAfter, repoDFNew)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, sessPromo.ID).Scan(&promoWTAfter); err != nil {
+		t.Fatalf("query sessPromo worktree_path after 409: %v", err)
+	}
+	if promoWTAfter != promoWT {
+		t.Fatalf("sessPromo worktree_path mutated on 409: got %q, want %q", promoWTAfter, promoWT)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT worktree_path FROM sessions WHERE id = ?;`, sessDF.ID).Scan(&directWTAfter); err != nil {
+		t.Fatalf("query sessDF worktree_path after 409: %v", err)
+	}
+	if directWTAfter != repoDFNew {
+		t.Fatalf("sessDF worktree_path mutated on 409: got %q, want %q", directWTAfter, repoDFNew)
+	}
+
+	// 4. Defense-in-depth in dispatchTurnAsync: recreate missing projectless scratch directory before turn dispatch.
+	turnEnv := newTestEnv(t, envConfig{withFakeACP: true, bindIPC: true})
+	st, raw = turnEnv.doRawJSON(http.MethodPost, "/api/v1/sessions", `{"title":"Scratch recreate turn"}`, nil)
+	if st != http.StatusCreated {
+		t.Fatalf("create sessTurn status=%d body=%s", st, string(raw))
+	}
+	var sessTurn sessionView
+	if err := json.Unmarshal(raw, &sessTurn); err != nil {
+		t.Fatalf("decode sessTurn: %v", err)
+	}
+	turnScratch := filepath.Join(turnEnv.dataDir, "scratch", sessTurn.ID)
+	if err := os.RemoveAll(turnScratch); err != nil {
+		t.Fatalf("remove turnScratch %s: %v", turnScratch, err)
+	}
+	if _, serr := os.Stat(turnScratch); !os.IsNotExist(serr) {
+		t.Fatalf("expected turnScratch %s removed, statErr=%v", turnScratch, serr)
+	}
+
+	st, raw = turnEnv.doJSON(http.MethodPost, "/api/v1/sessions/"+sessTurn.ID+"/messages", map[string]any{
+		"content":  "recreate scratch dir before turn",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("POST /sessions/%s/messages status=%d want 202 body=%s", sessTurn.ID, st, string(raw))
+	}
+	requireEventually(t, 5*time.Second, "sessTurn turn 1 completion", func() bool {
+		var attn string
+		var turns int
+		if qerr := turnEnv.store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, sessTurn.ID,
+		).Scan(&attn, &turns); qerr != nil {
+			return false
+		}
+		if attn == "errored" {
+			t.Fatalf("sessTurn unexpectedly entered errored state")
+		}
+		return attn == "idle" && turns == 1
+	})
+	turnScratchInfo, serr := os.Stat(turnScratch)
+	if serr != nil || !turnScratchInfo.IsDir() || turnScratchInfo.Mode().Perm() != 0o700 {
+		t.Fatalf("expected dispatchTurnAsync to recreate scratch dir %s mode 0700: info=%v err=%v", turnScratch, turnScratchInfo, serr)
+	}
+}
+
+func TestProfileOverrideDeleteBlockedWhenBoundToWritableFeatureSlot(t *testing.T) {
+	ctx := context.Background()
+
+	profA := makeValidWave2aProfile("prof-a", "", []string{"model-a*"})
+	profROBase := makeValidWave2aProfile("prof-ro-base", "", []string{"model-ro*"})
+	profROBase.EditStrategy.Mode = "read_only"
+	profROBase.EditStrategy.MaxSingleEditLines = 0
+
+	env := newTestEnv(t, envConfig{
+		replaceProfiles: true,
+		extraProfiles: map[string]config.ModelBehaviorProfile{
+			"prof-a":       profA,
+			"prof-ro-base": profROBase,
+		},
+		roles: map[config.RoleID]config.RoleBinding{
+			config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			config.RoleReviewer:    {Engine: "eng-b", Model: "model-ro", BehaviorProfile: "prof-ro-base", Vision: true},
+			config.RoleFast:        {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+		},
+	})
+
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+
+	// Pre-condition: baseline read_only profile cannot be bound to feature_models.chat directly.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			config.FeatureSlotChat: map[string]any{
+				"engine":           "eng-b",
+				"model":            "model-ro",
+				"behavior_profile": "prof-ro-base",
+			},
+		},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH settings with baseline read_only profile status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_profile")
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected baseline read_only bind = %d, want 0", n)
+	}
+
+	// 1. Override baseline read_only profile to writable.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-ro-base", map[string]any{
+		"edit_strategy": map[string]any{
+			"mode":                  "fuzzy_4stage",
+			"max_single_edit_lines": 120,
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH prof-ro-base writable status=%d want 200 body=%s", st, string(raw))
+	}
+	var patchedProf profileView
+	if err := json.Unmarshal(raw, &patchedProf); err != nil {
+		t.Fatalf("decode patched prof-ro-base: %v", err)
+	}
+	if !patchedProf.Overridden || patchedProf.Baseline.EditStrategy.Mode != "read_only" ||
+		patchedProf.Effective.EditStrategy.Mode != "fuzzy_4stage" ||
+		patchedProf.Effective.EditStrategy.MaxSingleEditLines != 120 {
+		t.Fatalf("patched prof-ro-base mismatch: %+v", patchedProf)
+	}
+
+	// 2. Bind overridden writable profile to feature_models.chat via PATCH /api/v1/settings.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			config.FeatureSlotChat: map[string]any{
+				"engine":           "eng-b",
+				"model":            "model-ro",
+				"behavior_profile": "prof-ro-base",
+			},
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH settings chat -> prof-ro-base status=%d want 200 body=%s", st, string(raw))
+	}
+	var setResp settingsResponse
+	if err := json.Unmarshal(raw, &setResp); err != nil {
+		t.Fatalf("decode PATCH settings: %v", err)
+	}
+	if setResp.Revision != 1 || setResp.DefaultChatModel.EngineID != "eng-b" ||
+		setResp.DefaultChatModel.ModelID != "model-ro" ||
+		setResp.DefaultChatModel.BehaviorProfileID != "prof-ro-base" {
+		t.Fatalf("settings default_chat_model mismatch: rev=%d chat=%+v", setResp.Revision, setResp.DefaultChatModel)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after settings PATCH = %d, want 1", n)
+	}
+
+	// 3. [P1-2] DELETE /api/v1/profiles/prof-ro-base/override must reject 422 invalid_profile
+	// and leave the writable override intact in memory, HTTP view, and SQLite app_settings.
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/profiles/prof-ro-base/override", nil)
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("DELETE prof-ro-base override while bound to chat status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_profile")
+	if !strings.Contains(string(raw), "cannot revert to read_only while bound to feature_models.chat") {
+		t.Fatalf("DELETE 422 body = %s, want feature_models.chat revert reason", string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected override DELETE = %d, want 0", n)
+	}
+
+	effProf, ok := env.server.EffectiveProfileByID("prof-ro-base")
+	if !ok || effProf.EditStrategy.Mode != "fuzzy_4stage" || effProf.EditStrategy.MaxSingleEditLines != 120 {
+		t.Fatalf("in-memory prof-ro-base override mutated after 422 DELETE: ok=%v eff=%+v", ok, effProf)
+	}
+	var persistedOverrides map[string]config.ModelBehaviorProfile
+	foundOv, err := env.store.LoadAppSettingJSON(ctx, profileOverridesSettingKey, &persistedOverrides)
+	if err != nil || !foundOv {
+		t.Fatalf("LoadAppSettingJSON(%s) after 422 DELETE: found=%v err=%v", profileOverridesSettingKey, foundOv, err)
+	}
+	if dbProf, exists := persistedOverrides["prof-ro-base"]; !exists || dbProf.EditStrategy.Mode != "fuzzy_4stage" || dbProf.EditStrategy.MaxSingleEditLines != 120 {
+		t.Fatalf("sqlite prof-ro-base override mutated after 422 DELETE: exists=%v prof=%+v", exists, dbProf)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/profiles", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/profiles after 422 DELETE status=%d body=%s", st, string(raw))
+	}
+	var listResp struct {
+		Profiles []profileView `json:"profiles"`
+	}
+	if err := json.Unmarshal(raw, &listResp); err != nil {
+		t.Fatalf("decode GET /api/v1/profiles: %v", err)
+	}
+	foundInList := false
+	for _, pv := range listResp.Profiles {
+		if pv.ProfileID == "prof-ro-base" {
+			foundInList = true
+			if !pv.Overridden || pv.Effective.EditStrategy.Mode != "fuzzy_4stage" || pv.Effective.EditStrategy.MaxSingleEditLines != 120 {
+				t.Fatalf("GET /api/v1/profiles prof-ro-base after 422 DELETE mismatch: %+v", pv)
+			}
+		}
+	}
+	if !foundInList {
+		t.Fatalf("prof-ro-base missing from GET /api/v1/profiles")
+	}
+
+	// 4. Positive contrast: once feature_models.chat binding is cleared, DELETE override reverts to read_only.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			config.FeatureSlotChat: nil,
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH settings clear chat status=%d want 200 body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after clearing chat slot = %d, want 1", n)
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/profiles/prof-ro-base/override", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE prof-ro-base override after unbind status=%d want 200 body=%s", st, string(raw))
+	}
+	var resetProf profileView
+	if err := json.Unmarshal(raw, &resetProf); err != nil {
+		t.Fatalf("decode reset prof-ro-base: %v", err)
+	}
+	if resetProf.Overridden || resetProf.Effective.EditStrategy.Mode != "read_only" || resetProf.Effective.EditStrategy.MaxSingleEditLines != 0 {
+		t.Fatalf("reset prof-ro-base mismatch: %+v", resetProf)
+	}
+	var afterResetOverrides map[string]config.ModelBehaviorProfile
+	foundAfterReset, err := env.store.LoadAppSettingJSON(ctx, profileOverridesSettingKey, &afterResetOverrides)
+	if err != nil || foundAfterReset {
+		t.Fatalf("expected %s deleted after unbind reset, found=%v err=%v map=%+v", profileOverridesSettingKey, foundAfterReset, err, afterResetOverrides)
+	}
+}
+
+func TestReadOnlyEffectiveProfileOmittedFromBootstrapAndBlockedInActMode(t *testing.T) {
+	ctx := context.Background()
+
+	profA := makeValidWave2aProfile("prof-a", "", []string{"model-a*"})
+	profOpt := makeValidWave2aProfile("prof-opt-only", "", []string{"model-opt*"})
+
+	makeEnv := func(explicitModels []config.ModelCatalogEntry) *testEnv {
+		t.Helper()
+		return newTestEnv(t, envConfig{
+			replaceProfiles: true,
+			extraProfiles: map[string]config.ModelBehaviorProfile{
+				"prof-a":        profA,
+				"prof-opt-only": profOpt,
+			},
+			models: explicitModels,
+			roles: map[config.RoleID]config.RoleBinding{
+				config.RoleArchitect:   {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+				config.RoleImplementer: {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+				config.RoleReviewer:    {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a", Vision: true},
+				config.RoleFast:        {Engine: "eng-a", Model: "model-a", BehaviorProfile: "prof-a"},
+			},
+			optionalProfiles: map[string]config.RoleBinding{
+				"opt_extra": {Engine: "eng-b", Model: "model-opt", BehaviorProfile: "prof-opt-only", DefaultEffort: "medium"},
+			},
+		})
+	}
+	getBootstrapModels := func(e *testEnv) []modelCatalogItemView {
+		t.Helper()
+		st, body := e.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(body))
+		}
+		var resp struct {
+			AvailableModels []modelCatalogItemView `json:"available_models"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatalf("decode /api/v1/bootstrap: %v", err)
+		}
+		return resp.AvailableModels
+	}
+	hasCatalogModel := func(list []modelCatalogItemView, engineID, modelID, profileID string) bool {
+		for _, m := range list {
+			if m.EngineID == engineID && m.ModelID == modelID && m.BehaviorProfileID == profileID {
+				return true
+			}
+		}
+		return false
+	}
+	countSessions := func(e *testEnv) int {
+		t.Helper()
+		var n int
+		if err := e.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	env := makeEnv(nil)
+	busSub := env.bus.Subscribe(64)
+	defer busSub.Close()
+
+	// Baseline: writable optional-only profile appears in GET /api/v1/bootstrap available_models.
+	beforeModels := getBootstrapModels(env)
+	if !hasCatalogModel(beforeModels, "eng-a", "model-a", "prof-a") ||
+		!hasCatalogModel(beforeModels, "eng-b", "model-opt", "prof-opt-only") {
+		t.Fatalf("baseline bootstrap available_models missing expected entries: %+v", beforeModels)
+	}
+
+	// [P1-3] Patch optional-only profile to read_only -> GET /api/v1/bootstrap omits it from available_models.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/profiles/prof-opt-only", map[string]any{
+		"edit_strategy": map[string]any{"mode": "read_only"},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH prof-opt-only read_only status=%d want 200 body=%s", st, string(raw))
+	}
+	var patchedOpt profileView
+	if err := json.Unmarshal(raw, &patchedOpt); err != nil {
+		t.Fatalf("decode patched prof-opt-only: %v", err)
+	}
+	if !patchedOpt.Overridden || patchedOpt.Effective.EditStrategy.Mode != "read_only" || patchedOpt.Effective.EditStrategy.MaxSingleEditLines != 0 {
+		t.Fatalf("patched prof-opt-only mismatch: %+v", patchedOpt)
+	}
+
+	afterModels := getBootstrapModels(env)
+	if !hasCatalogModel(afterModels, "eng-a", "model-a", "prof-a") {
+		t.Fatalf("bootstrap available_models unexpectedly dropped writable model-a: %+v", afterModels)
+	}
+	if hasCatalogModel(afterModels, "eng-b", "model-opt", "prof-opt-only") {
+		t.Fatalf("bootstrap available_models failed to omit read_only optional profile: %+v", afterModels)
+	}
+
+	// [P1-3/P1-5] POST /api/v1/sessions (mode "act") targeting read_only effective profile returns 422 invalid_profile
+	// and leaves session count and bus events unchanged.
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "explicit_profile_id",
+			body: map[string]any{
+				"primary_project_id": "pf", "title": "Blocked act explicit", "mode": "act",
+				"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+			},
+		},
+		{
+			name: "optional_role_id",
+			body: map[string]any{
+				"primary_project_id": "pf", "title": "Blocked act role", "mode": "act", "role_id": "opt_extra",
+			},
+		},
+		{
+			name: "catalog_inferred_model_id",
+			body: map[string]any{
+				"primary_project_id": "pf", "title": "Blocked act inferred", "mode": "act", "model_id": "model-opt",
+			},
+		},
+	} {
+		t.Run("create_act_"+tc.name, func(t *testing.T) {
+			beforeCnt := countSessions(env)
+			pst, pbody := env.doJSON(http.MethodPost, "/api/v1/sessions", tc.body)
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("POST /api/v1/sessions (%s) status=%d want 422 body=%s", tc.name, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_profile")
+			if !strings.Contains(string(pbody), "read_only") || !strings.Contains(string(pbody), "prof-opt-only") {
+				t.Fatalf("POST /api/v1/sessions (%s) error = %s, want read_only and prof-opt-only", tc.name, string(pbody))
+			}
+			if gotCnt := countSessions(env); gotCnt != beforeCnt {
+				t.Fatalf("session count changed on rejected create (%s): before=%d after=%d", tc.name, beforeCnt, gotCnt)
+			}
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected create (%s) = %d, want 0", tc.name, n)
+			}
+		})
+	}
+
+	// Positive contrast: mode "ask_plan" succeeds with read_only profile, while upgrading it to "act" returns 422.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf", "title": "Allowed ask_plan ro", "mode": "ask_plan",
+		"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST ask_plan with read_only profile status=%d want 201 body=%s", st, string(raw))
+	}
+	var askSess sessionView
+	if err := json.Unmarshal(raw, &askSess); err != nil {
+		t.Fatalf("decode askSess: %v", err)
+	}
+	if askSess.Mode != "ask_plan" || askSess.BehaviorProfileID != "prof-opt-only" {
+		t.Fatalf("askSess mismatch: %+v", askSess)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after askSess create = %d, want 1", n)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+askSess.ID, map[string]any{"mode": "act"})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH askSess mode->act status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_profile")
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected mode->act PATCH = %d, want 0", n)
+	}
+	var askModeAfter string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT mode FROM sessions WHERE id = ?;`, askSess.ID).Scan(&askModeAfter); err != nil || askModeAfter != "ask_plan" {
+		t.Fatalf("askSess mode mutated on 422: mode=%q err=%v", askModeAfter, err)
+	}
+
+	// [P1-3/P1-5] PATCH /api/v1/sessions/{id}/model on an "act" session targeting read_only profile returns 422 invalid_profile
+	// and leaves session model/profile unchanged.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf", "title": "Writable act session", "mode": "act",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create actSess status=%d want 201 body=%s", st, string(raw))
+	}
+	var actSess sessionView
+	if err := json.Unmarshal(raw, &actSess); err != nil {
+		t.Fatalf("decode actSess: %v", err)
+	}
+	if actSess.Mode != "act" || actSess.EngineID != "eng-a" || actSess.ModelID != "model-a" || actSess.BehaviorProfileID != "prof-a" {
+		t.Fatalf("actSess initial mismatch: %+v", actSess)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after actSess create = %d, want 1", n)
+	}
+
+	for _, tc := range []struct {
+		name string
+		body map[string]any
+	}{
+		{
+			name: "explicit_profile",
+			body: map[string]any{
+				"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+			},
+		},
+		{
+			name: "catalog_inferred_model",
+			body: map[string]any{
+				"model_id": "model-opt",
+			},
+		},
+	} {
+		t.Run("patch_model_act_"+tc.name, func(t *testing.T) {
+			pst, pbody := env.doJSON(http.MethodPatch, "/api/v1/sessions/"+actSess.ID+"/model", tc.body)
+			if pst != http.StatusUnprocessableEntity {
+				t.Fatalf("PATCH /sessions/%s/model (%s) status=%d want 422 body=%s", actSess.ID, tc.name, pst, string(pbody))
+			}
+			assertAPIErrorEnvelope(t, pbody, "invalid_profile")
+			if !strings.Contains(string(pbody), "read_only") || !strings.Contains(string(pbody), "prof-opt-only") {
+				t.Fatalf("PATCH model (%s) error = %s, want read_only and prof-opt-only", tc.name, string(pbody))
+			}
+			var gotEng, gotModel, gotProf string
+			if err := env.store.Reader().QueryRowContext(ctx,
+				`SELECT engine_id, model_id, behavior_profile_id FROM sessions WHERE id = ?;`, actSess.ID,
+			).Scan(&gotEng, &gotModel, &gotProf); err != nil {
+				t.Fatalf("query actSess after rejected model PATCH (%s): %v", tc.name, err)
+			}
+			if gotEng != "eng-a" || gotModel != "model-a" || gotProf != "prof-a" {
+				t.Fatalf("actSess mutated on rejected model PATCH (%s): got (%q, %q, %q), want (eng-a, model-a, prof-a)",
+					tc.name, gotEng, gotModel, gotProf)
+			}
+			if n := drainBusEvents(busSub); n != 0 {
+				t.Fatalf("bus events on rejected model PATCH (%s) = %d, want 0", tc.name, n)
+			}
+		})
+	}
+
+	// Positive contrast: PATCH /api/v1/sessions/{id}/model on an "ask_plan" session targeting read_only profile succeeds.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+askSess.ID+"/model", map[string]any{
+		"engine_id": "eng-a", "model_id": "model-a", "behavior_profile_id": "prof-a",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH askSess to writable model status=%d want 200 body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events after askSess writable model switch = %d, want 2", n)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+askSess.ID+"/model", map[string]any{
+		"engine_id": "eng-b", "model_id": "model-opt", "behavior_profile_id": "prof-opt-only",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH askSess back to read_only profile status=%d want 200 body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events after askSess read_only model switch = %d, want 2", n)
+	}
+	var askEng, askModel, askProf string
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT engine_id, model_id, behavior_profile_id FROM sessions WHERE id = ?;`, askSess.ID,
+	).Scan(&askEng, &askModel, &askProf); err != nil {
+		t.Fatalf("query askSess after model switch: %v", err)
+	}
+	if askEng != "eng-b" || askModel != "model-opt" || askProf != "prof-opt-only" {
+		t.Fatalf("askSess after switch = (%q, %q, %q), want (eng-b, model-opt, prof-opt-only)", askEng, askModel, askProf)
+	}
+
+	// Explicit routing.models branch: bootstrap also omits read_only optional-only profile and restores it on override delete.
+	t.Run("explicit_models_catalog_omits_patched_read_only_optional", func(t *testing.T) {
+		envExp := makeEnv([]config.ModelCatalogEntry{
+			{Engine: "eng-a", Model: "model-a", DisplayName: "Model A", BehaviorProfile: "prof-a", Efforts: []string{"low", "medium"}, DefaultEffort: "medium"},
+		})
+		if !hasCatalogModel(getBootstrapModels(envExp), "eng-b", "model-opt", "prof-opt-only") {
+			t.Fatalf("explicit catalog baseline missing optional model-opt")
+		}
+		pst, pbody := envExp.doJSON(http.MethodPatch, "/api/v1/profiles/prof-opt-only", map[string]any{
+			"edit_strategy": map[string]any{"mode": "read_only"},
+		})
+		if pst != http.StatusOK {
+			t.Fatalf("PATCH prof-opt-only read_only (explicit) status=%d body=%s", pst, string(pbody))
+		}
+		expAfter := getBootstrapModels(envExp)
+		if !hasCatalogModel(expAfter, "eng-a", "model-a", "prof-a") ||
+			hasCatalogModel(expAfter, "eng-b", "model-opt", "prof-opt-only") {
+			t.Fatalf("explicit catalog bootstrap after read_only PATCH mismatch: %+v", expAfter)
+		}
+		dst, dbody := envExp.doJSON(http.MethodDelete, "/api/v1/profiles/prof-opt-only/override", nil)
+		if dst != http.StatusOK {
+			t.Fatalf("DELETE prof-opt-only override (explicit) status=%d body=%s", dst, string(dbody))
+		}
+		if !hasCatalogModel(getBootstrapModels(envExp), "eng-b", "model-opt", "prof-opt-only") {
+			t.Fatalf("explicit catalog bootstrap did not restore optional model-opt after override DELETE")
+		}
+	})
+}
+
+func TestPatchTaskEmptyScheduleCronRejectedAndManualScriptAllowed(t *testing.T) {
+	ctx := context.Background()
+	jobs := []config.ScheduledJobConfig{
+		{
+			ID:          "job-cron",
+			Kind:        "cron",
+			Schedule:    "0 * * * *",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "ok"},
+			Description: "Hourly cron",
+			Enabled:     true,
+		},
+		{
+			ID:          "job-script-sched",
+			Kind:        "script",
+			Schedule:    "30 2 * * *",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "nightly"},
+			Description: "Scheduled script",
+			Enabled:     true,
+		},
+		{
+			ID:          "job-manual",
+			Kind:        "script",
+			Schedule:    "",
+			Role:        config.RoleFast,
+			Command:     []string{"testprobe", "manual"},
+			Description: "Manual script",
+			Enabled:     true,
+		},
+	}
+
+	env := newTestEnv(t, envConfig{scheduledJobs: jobs})
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+
+	getJob := func(id string) scheduledJobView {
+		t.Helper()
+		st, body := env.doJSON(http.MethodGet, "/api/v1/tasks", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/tasks status=%d body=%s", st, string(body))
+		}
+		var resp struct {
+			ScheduledJobs []scheduledJobView `json:"scheduled_jobs"`
+		}
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatalf("decode /api/v1/tasks: %v", err)
+		}
+		for _, j := range resp.ScheduledJobs {
+			if j.ID == id {
+				return j
+			}
+		}
+		t.Fatalf("job %q not found in /api/v1/tasks", id)
+		return scheduledJobView{}
+	}
+
+	// 1. [P1-6] Empty or whitespace-only schedule on a cron job returns 422 invalid_schedule with 0 mutations.
+	for _, emptyVal := range []string{"", "   "} {
+		st, raw := env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{"schedule": emptyVal})
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("PATCH job-cron schedule=%q status=%d want 422 body=%s", emptyVal, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "invalid_schedule")
+		if got := getJob("job-cron"); got.Schedule != "0 * * * *" || got.Overridden {
+			t.Fatalf("job-cron mutated on rejected schedule=%q: %+v", emptyVal, got)
+		}
+		if eff := env.server.effectiveScheduledJob(jobs[0]); eff.Schedule != "0 * * * *" {
+			t.Fatalf("effectiveScheduledJob(job-cron) mutated on rejected schedule=%q: %+v", emptyVal, eff)
+		}
+		var persisted map[string]config.ScheduledJobOverride
+		found, err := env.store.LoadAppSettingJSON(ctx, scheduledJobOverridesSettingKey, &persisted)
+		if err != nil || found {
+			t.Fatalf("expected no task override persisted on 422 (schedule=%q): found=%v err=%v map=%+v", emptyVal, found, err, persisted)
+		}
+		if n := drainBusEvents(busSub); n != 0 {
+			t.Fatalf("bus events on rejected job-cron schedule=%q = %d, want 0", emptyVal, n)
+		}
+	}
+
+	// Scheduled script job with non-empty baseline schedule also rejects empty schedule.
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/tasks/job-script-sched", map[string]any{"schedule": ""})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH job-script-sched empty schedule status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_schedule")
+	if got := getJob("job-script-sched"); got.Schedule != "30 2 * * *" || got.Overridden {
+		t.Fatalf("job-script-sched mutated on rejected empty schedule: %+v", got)
+	}
+
+	// Override job-cron to a new valid cron, then verify {"schedule": ""} preserves the overridden cron.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{"schedule": "*/15 * * * *"})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-cron valid schedule status=%d want 200 body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-cron", map[string]any{"schedule": ""})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH overridden job-cron empty schedule status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_schedule")
+	if got := getJob("job-cron"); got.Schedule != "*/15 * * * *" || !got.Overridden {
+		t.Fatalf("overridden job-cron mutated on rejected empty schedule: %+v", got)
+	}
+	var persistedAfter map[string]config.ScheduledJobOverride
+	foundAfter, err := env.store.LoadAppSettingJSON(ctx, scheduledJobOverridesSettingKey, &persistedAfter)
+	if err != nil || !foundAfter || persistedAfter["job-cron"].Schedule == nil || *persistedAfter["job-cron"].Schedule != "*/15 * * * *" {
+		t.Fatalf("sqlite job-cron override mutated after 422: found=%v err=%v map=%+v", foundAfter, err, persistedAfter)
+	}
+
+	// 2. [P1-6] Unscheduled manual job (kind: "script", schedule: "") accepts {"schedule": ""} cleanly.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-manual", map[string]any{"schedule": ""})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-manual empty schedule status=%d want 200 body=%s", st, string(raw))
+	}
+	var manualView scheduledJobView
+	if err := json.Unmarshal(raw, &manualView); err != nil {
+		t.Fatalf("decode PATCH job-manual: %v", err)
+	}
+	if manualView.ID != "job-manual" || manualView.Kind != "script" ||
+		manualView.Schedule != "" || manualView.BaselineSchedule != "" || manualView.Overridden {
+		t.Fatalf("PATCH job-manual empty schedule mismatch: %+v", manualView)
+	}
+
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-manual", map[string]any{
+		"schedule":    "",
+		"description": "Updated manual script",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-manual empty schedule + description status=%d want 200 body=%s", st, string(raw))
+	}
+	var manualUpdated scheduledJobView
+	if err := json.Unmarshal(raw, &manualUpdated); err != nil {
+		t.Fatalf("decode updated job-manual: %v", err)
+	}
+	if manualUpdated.Schedule != "" || manualUpdated.Description != "Updated manual script" || !manualUpdated.Overridden {
+		t.Fatalf("updated job-manual mismatch: %+v", manualUpdated)
+	}
+
+	// Adding then clearing a schedule on an unscheduled manual script job also succeeds cleanly.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-manual", map[string]any{"schedule": "*/5 * * * *"})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-manual set schedule status=%d want 200 body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/tasks/job-manual", map[string]any{"schedule": ""})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH job-manual clear schedule status=%d want 200 body=%s", st, string(raw))
+	}
+	var manualCleared scheduledJobView
+	if err := json.Unmarshal(raw, &manualCleared); err != nil {
+		t.Fatalf("decode cleared job-manual: %v", err)
+	}
+	if manualCleared.Schedule != "" || manualCleared.Description != "Updated manual script" {
+		t.Fatalf("cleared job-manual mismatch: %+v", manualCleared)
+	}
+}
+
+func TestPatchProposalPreservesEvidenceTagWithoutBulletPrefix(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+
+	insertProp := func(p db.KnowledgeProposal) string {
+		t.Helper()
+		inserted, id, err := env.store.InsertKnowledgeProposal(ctx, p)
+		if err != nil || !inserted {
+			t.Fatalf("InsertKnowledgeProposal(%s): inserted=%v err=%v", p.SourceDedupKey, inserted, err)
+		}
+		return id
+	}
+
+	// 1. [P2-4] ProposedContent with [cue: ...] [ev: review:s1:t1] ... and NO leading "- " preserves [ev: review:s1:t1].
+	idWithCue := insertProp(db.KnowledgeProposal{
+		SourceKind:      "review_finding",
+		SourceDedupKey:  "p2-4:preserve-ev:with-cue",
+		Dimension:       "INV",
+		TargetKind:      "fact",
+		TargetPath:      knowledge.GlobalFactsFileName,
+		Title:           "Preserve evidence tag with cue",
+		Cue:             "internal/server/**",
+		Lesson:          "Original lesson text.",
+		Confidence:      "medium",
+		ProposedContent: "[cue: internal/server/**] [ev: review:s1:t1] [kind: review_lesson] [conf: medium] Original lesson text.",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "skipped",
+	})
+	st, raw := env.doJSON(http.MethodPatch, "/api/v1/proposals/"+idWithCue, map[string]any{
+		"lesson":     "Updated lesson preserving evidence tag.",
+		"confidence": "high",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH proposal (with cue) status=%d want 200 body=%s", st, string(raw))
+	}
+	var gotWithCue db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &gotWithCue); err != nil {
+		t.Fatalf("decode PATCH proposal (with cue): %v", err)
+	}
+	const wantWithCue = "[cue: internal/server/**] [ev: review:s1:t1] [kind: review_lesson] [conf: high] Updated lesson preserving evidence tag."
+	if gotWithCue.ProposedContent != wantWithCue || gotWithCue.LintStatus != "passed" || gotWithCue.LintReport != "ok" {
+		t.Fatalf("PATCH proposal (with cue) mismatch:\n got=%q (lint=%s:%s)\nwant=%q",
+			gotWithCue.ProposedContent, gotWithCue.LintStatus, gotWithCue.LintReport, wantWithCue)
+	}
+	dbWithCue, err := env.store.GetKnowledgeProposal(ctx, idWithCue)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(idWithCue): %v", err)
+	}
+	if dbWithCue.ProposedContent != wantWithCue {
+		t.Fatalf("SQLite proposal (with cue) ProposedContent = %q, want %q", dbWithCue.ProposedContent, wantWithCue)
+	}
+
+	// 2. [P2-4] ProposedContent starting directly with [ev: review:s1:t1] (no cue, no "- ") preserves both ev and kind.
+	idDirectEv := insertProp(db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "p2-4:preserve-ev:direct",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      knowledge.GlobalFactsFileName,
+		Title:           "Preserve direct evidence tag",
+		Cue:             "",
+		Lesson:          "Initial invariant lesson.",
+		Confidence:      "low",
+		ProposedContent: "[ev: review:s1:t1] [kind: invariant] [conf: low] Initial invariant lesson.",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "skipped",
+	})
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+idDirectEv, map[string]any{
+		"cue":        "internal/config/**",
+		"lesson":     "Updated invariant lesson.",
+		"confidence": "high",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH proposal (direct ev) status=%d want 200 body=%s", st, string(raw))
+	}
+	var gotDirectEv db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &gotDirectEv); err != nil {
+		t.Fatalf("decode PATCH proposal (direct ev): %v", err)
+	}
+	const wantDirectEv = "[cue: internal/config/**] [ev: review:s1:t1] [kind: invariant] [conf: high] Updated invariant lesson."
+	if gotDirectEv.ProposedContent != wantDirectEv || gotDirectEv.LintStatus != "passed" {
+		t.Fatalf("PATCH proposal (direct ev) mismatch:\n got=%q (lint=%s)\nwant=%q",
+			gotDirectEv.ProposedContent, gotDirectEv.LintStatus, wantDirectEv)
+	}
+	dbDirectEv, err := env.store.GetKnowledgeProposal(ctx, idDirectEv)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(idDirectEv): %v", err)
+	}
+	if dbDirectEv.ProposedContent != wantDirectEv {
+		t.Fatalf("SQLite proposal (direct ev) ProposedContent = %q, want %q", dbDirectEv.ProposedContent, wantDirectEv)
+	}
+
+	// 3. [P2-4] Fallback extraction when old cue had unbalanced brackets and no leading "- ".
+	idBadCue := insertProp(db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "p2-4:preserve-ev:bad-cue",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      knowledge.GlobalFactsFileName,
+		Title:           "Fix unbalanced cue preserving ev",
+		Cue:             "bad[cue",
+		Lesson:          "Broken cue lesson.",
+		Confidence:      "low",
+		ProposedContent: "[cue: bad[cue] [ev: review:s1:t1] [kind: invariant] [conf: low] Broken cue lesson.",
+		LintStatus:      "failed",
+		LintReport:      "unbalanced brackets",
+		CriticVerdict:   "skipped",
+	})
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+idBadCue, map[string]any{
+		"cue":    "internal/server/**",
+		"lesson": "Fixed cue lesson.",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH proposal (bad cue fix) status=%d want 200 body=%s", st, string(raw))
+	}
+	var gotFixedCue db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &gotFixedCue); err != nil {
+		t.Fatalf("decode PATCH proposal (bad cue fix): %v", err)
+	}
+	const wantFixedCue = "[cue: internal/server/**] [ev: review:s1:t1] [kind: invariant] [conf: low] Fixed cue lesson."
+	if gotFixedCue.ProposedContent != wantFixedCue || gotFixedCue.LintStatus != "passed" {
+		t.Fatalf("PATCH proposal (bad cue fix) mismatch:\n got=%q (lint=%s:%s)\nwant=%q",
+			gotFixedCue.ProposedContent, gotFixedCue.LintStatus, gotFixedCue.LintReport, wantFixedCue)
+	}
+	dbFixedCue, err := env.store.GetKnowledgeProposal(ctx, idBadCue)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(idBadCue): %v", err)
+	}
+	if dbFixedCue.ProposedContent != wantFixedCue {
+		t.Fatalf("SQLite proposal (bad cue fix) ProposedContent = %q, want %q", dbFixedCue.ProposedContent, wantFixedCue)
+	}
+
+	// 4. Negative check: rejected PATCH returns 422 invalid_proposal and leaves ProposedContent and bus untouched.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/proposals/"+idWithCue, map[string]any{
+		"confidence": "invalid",
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH proposal invalid confidence status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_proposal")
+	afterReject, err := env.store.GetKnowledgeProposal(ctx, idWithCue)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal after 422: %v", err)
+	}
+	if afterReject.ProposedContent != wantWithCue {
+		t.Fatalf("proposal ProposedContent mutated on 422: got %q, want %q", afterReject.ProposedContent, wantWithCue)
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected proposal PATCH = %d, want 0", n)
 	}
 }
