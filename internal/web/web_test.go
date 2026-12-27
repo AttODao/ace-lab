@@ -7325,6 +7325,7 @@ let settingsContentNode = null;
 let paneScrollTopValue = 0;
 let trackPaneZeroResets = false;
 let paneScrollTopZeroResets = 0;
+let deferSmoothScrollTo = false;
 const paneScrollToCalls = [];
 const restoreFocusOpts = [];
 
@@ -7409,7 +7410,9 @@ Object.defineProperty(settingsHost, 'innerHTML', {
       pane.scrollTo = (opts) => {
         paneScrollToCalls.push(opts);
         if (opts && typeof opts === 'object' && typeof opts.top === 'number') {
-          pane.scrollTop = opts.top;
+          if (!(deferSmoothScrollTo && opts.behavior === 'smooth')) {
+            pane.scrollTop = opts.top;
+          }
         }
       };
       pane.querySelector = (sel) => {
@@ -7455,11 +7458,51 @@ settingsHost.contains = (node) => (
   node === codeWrapToggleStub
 );
 
+let modalBoxRawHTML = '';
 let checkedDefaultLinkValues = [];
+let projAddDefaultLinkNodes = [];
+let checkedEditLinkValues = [];
+const modalFormInputIds = [
+  'proj-add-name', 'proj-add-path', 'proj-add-id', 'proj-add-mono',
+  'proj-add-accent', 'proj-add-category', 'proj-add-error'
+];
 const modalBox = getEl('modal-box');
+Object.defineProperty(modalBox, 'innerHTML', {
+  configurable: true,
+  enumerable: true,
+  get() { return modalBoxRawHTML; },
+  set(val) {
+    modalBoxRawHTML = String(val || '');
+    for (const mid of modalFormInputIds) {
+      if (modalBoxRawHTML.includes('id="' + mid + '"')) {
+        const tag = (mid === 'proj-add-accent' || mid === 'proj-add-category')
+          ? 'select'
+          : (mid === 'proj-add-error' ? 'div' : 'input');
+        const fresh = makeEl(mid, tag);
+        if (mid === 'proj-add-accent') fresh.value = 'aqua';
+        if (mid === 'proj-add-category') fresh.value = 'app';
+        elements.set(mid, fresh);
+      }
+    }
+    projAddDefaultLinkNodes = [];
+    const addCbRe = /<input[^>]*name="proj-add-default-link"[^>]*value="([^"]*)"([^>]*)>/g;
+    let m;
+    while ((m = addCbRe.exec(modalBoxRawHTML)) !== null) {
+      projAddDefaultLinkNodes.push({ value: m[1], checked: /\bchecked\b/.test(m[2]) });
+    }
+  }
+});
 modalBox.querySelectorAll = (sel) => {
+  if (sel === 'input[name="proj-add-default-link"]') {
+    return projAddDefaultLinkNodes;
+  }
   if (sel === 'input[name="proj-add-default-link"]:checked') {
-    return checkedDefaultLinkValues.map((v) => ({ value: v }));
+    const fromNodes = projAddDefaultLinkNodes.filter((n) => n.checked);
+    if (fromNodes.length > 0) return fromNodes;
+    return checkedDefaultLinkValues.map((v) => ({ value: v, checked: true }));
+  }
+  if (sel === 'input[name="proj-edit-link"]:checked') {
+    return checkedEditLinkValues.map((v) => ({ value: v, checked: true }));
   }
   return [];
 };
@@ -7514,6 +7557,7 @@ let fixtureSettings = {
   feature_models: {}
 };
 let settingsRevision = 3;
+let staleSettingsRespOverride = null;
 
 const defaultWarmWorkers = 3;
 const defaultLightConc = 4;
@@ -7641,6 +7685,11 @@ const ctx = {
       });
     }
     if (url === '/api/v1/settings' && method === 'GET') {
+      if (staleSettingsRespOverride) {
+        const resp = cloneObj(staleSettingsRespOverride);
+        staleSettingsRespOverride = null;
+        return makeResp(200, resp);
+      }
       return makeResp(200, buildSettingsResp());
     }
     if (url === '/api/v1/settings' && method === 'PATCH') {
@@ -7668,10 +7717,31 @@ const ctx = {
       fixtureProjects = fixtureProjects.filter((p) => p.id !== created.id).concat([created]);
       return makeResp(201, { project: cloneObj(created), projects: cloneObj(fixtureProjects) });
     }
+    if (url.startsWith('/api/v1/projects/') && method === 'PATCH') {
+      const targetID = decodeURIComponent(url.slice('/api/v1/projects/'.length));
+      const req = JSON.parse(body || '{}');
+      let updated = null;
+      fixtureProjects = fixtureProjects.map((p) => {
+        if (p.id !== targetID) return p;
+        updated = Object.assign({}, p, {
+          default_linked_project_ids: Array.isArray(req.default_linked_project_ids)
+            ? req.default_linked_project_ids
+            : p.default_linked_project_ids
+        });
+        return updated;
+      });
+      if (!updated) {
+        return makeResp(404, { error: { code: 'not_found', message: 'project not found' } });
+      }
+      return makeResp(200, { project: cloneObj(updated), projects: cloneObj(fixtureProjects) });
+    }
     if (url.startsWith('/api/v1/projects/') && method === 'DELETE') {
       const targetID = decodeURIComponent(url.slice('/api/v1/projects/'.length));
       fixtureProjects = fixtureProjects.filter((p) => p.id !== targetID);
       return makeResp(200, { deleted: true, id: targetID, projects: cloneObj(fixtureProjects) });
+    }
+    if (url.startsWith('/api/v1/sessions?') && method === 'GET') {
+      return makeResp(200, { sessions: [cloneObj(sessionIdle)] });
     }
     if (url.startsWith('/api/v1/sessions/s-1?')) {
       return makeResp(200, { session: cloneObj(sessionIdle), events: [], checkpoints: [], prompt_queue: [], handoff_card: null });
@@ -7827,6 +7897,25 @@ async function flush(ticks = 16) {
   assert.strictEqual(paneScrollToCalls.length, 2, 'settings-nav click triggers direct .settings-pane.scrollTo');
   assert.strictEqual(initialPane.scrollTop, 852, '.settings-pane.scrollTop remains at system section offset');
 
+  // P3 #10 regression: smooth scroll interrupted mid-animation by renderSettingsView() resumes scrolling,
+  // while an explicit user wheel event cancels pending smooth scroll and preserves manual scrollTop.
+  deferSmoothScrollTo = true;
+  initialPane.scrollTop = 300;
+  paneScrollToCalls.length = 0;
+  AceLab.scrollToSettingsSection('system');
+  assert.strictEqual(paneScrollToCalls.length, 1, 'smooth scrollToSettingsSection(system) issues initial scrollTo');
+  assert.strictEqual(paneScrollToCalls[0].top, 852, 'smooth scroll target offset is 852');
+  assert.strictEqual(initialPane.scrollTop, 300, 'scrollTop still mid-animation at 300 before re-render');
+  AceLab.renderSettingsView();
+  assert.strictEqual(paneScrollToCalls.length, 2, 'mid-animation renderSettingsView() resumes pending smooth scroll');
+  assert.strictEqual(paneScrollToCalls[1].top, 852, 'resumed smooth scroll targets 852');
+  initialPane.dispatch('wheel', {});
+  initialPane.scrollTop = 260;
+  AceLab.renderSettingsView();
+  assert.strictEqual(paneScrollToCalls.length, 2, 'user wheel cancels pending smooth scroll (0 extra scrollTo calls)');
+  assert.strictEqual(initialPane.scrollTop, 260, 'manual scrollTop preserved after user wheel');
+  deferSmoothScrollTo = false;
+
   // 4. Concurrency UI & WS sync:
   //    - Verify steppers render with defaults (max_warm_workers=3, light_concurrency=4, heavy_concurrency=1).
   //    - Verify boundary clamp at min fires 0 PATCHes.
@@ -7952,6 +8041,31 @@ async function flush(ticks = 16) {
   assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'stale WS settings_updated must not overwrite state.workersSummary.max_warm');
   assert.strictEqual(getEl('top-workers-label').textContent, '1/6', 'stale WS settings_updated must not overwrite #top-workers-label');
 
+  // P2 #8 regression: loadSettings() returning a stale revision (revision < state.settingsRevision)
+  // must NOT clobber state.settingsPayload, state.settings, or state.workersSummary.max_warm.
+  await AceLab.loadSettings();
+  await flush(8);
+  const freshSettingsPayload = AceLab.state.settingsPayload;
+  const freshSettingsRev = AceLab.state.settingsRevision;
+  assert(freshSettingsPayload && freshSettingsPayload.revision === nextSettingsRev, 'fresh loadSettings() populates state.settingsPayload at latest revision');
+  assert.strictEqual(freshSettingsRev, nextSettingsRev, 'state.settingsRevision equals latest revision');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'workersSummary.max_warm is 6 before stale loadSettings()');
+  const staleResp = buildSettingsResp();
+  staleResp.revision = freshSettingsRev - 2;
+  staleResp.settings.max_warm_workers = 2;
+  staleResp.settings.code_wrap = false;
+  staleResp.system_info.effective_max_warm_workers = 2;
+  staleSettingsRespOverride = staleResp;
+  await AceLab.loadSettings();
+  await flush(8);
+  assert.strictEqual(AceLab.state.settingsRevision, freshSettingsRev, 'stale loadSettings() must not downgrade state.settingsRevision');
+  assert.strictEqual(AceLab.state.settingsPayload, freshSettingsPayload, 'stale loadSettings() must not clobber state.settingsPayload');
+  assert.strictEqual(AceLab.state.settingsPayload.revision, freshSettingsRev, 'state.settingsPayload.revision remains latest');
+  assert.strictEqual(AceLab.state.settings.max_warm_workers, 6, 'stale loadSettings() must not clobber state.settings.max_warm_workers');
+  assert.strictEqual(AceLab.state.settings.code_wrap, true, 'stale loadSettings() must not clobber state.settings.code_wrap');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'stale loadSettings() must not clobber state.workersSummary.max_warm');
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/6', 'stale loadSettings() must not clobber #top-workers-label');
+
   // 5. Sessions screen Manage Projects UI:
   //    - Phone sidebar renders .proj-mgr-btn with data-action="open-projects-modal".
   //    - openProjectFilterDropdown includes data-action="open-projects-modal".
@@ -7987,6 +8101,11 @@ async function flush(ticks = 16) {
     'projects modal lists registered projects with ids and root paths'
   );
   assert(
+    projectsModalHTML.includes('class="btn ghost sm" data-action="toggle-project-links" data-project-id="proj-a"') &&
+    projectsModalHTML.includes('class="btn ghost sm" data-action="toggle-project-links" data-project-id="proj-b"'),
+    'projects modal renders Links buttons alongside Delete buttons for registered projects'
+  );
+  assert(
     projectsModalHTML.includes('data-action="delete-project" data-project-id="proj-a" data-armed="0"') &&
     projectsModalHTML.includes('data-action="delete-project" data-project-id="proj-b" data-armed="0"'),
     'projects modal renders unarmed delete-project buttons for registered projects'
@@ -8003,6 +8122,75 @@ async function flush(ticks = 16) {
   ]) {
     assert(projectsModalHTML.includes(formMarker), 'projects modal Add Project form missing ' + formMarker);
   }
+
+  // P2 #9 inline edit-links UI on existing projects:
+  // - toggle-project-links renders inline .popover-checks-wrap with checkboxes for other projects only.
+  // - Cancel button closes panel with 0 PATCH requests.
+  // - save-project-links dispatches PATCH /api/v1/projects/{id} with { default_linked_project_ids: [...] },
+  //   clears state.editingProjectLinksId, updates state.projects, re-renders modal, and shows toast.
+  // - closeModal() clears state.editingProjectLinksId.
+  const projectPatchesBefore = calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/projects/')).length;
+  clickAction({ action: 'toggle-project-links', projectId: 'proj-a' });
+  await flush(10);
+  assert.strictEqual(AceLab.state.editingProjectLinksId, 'proj-a', 'toggle-project-links sets state.editingProjectLinksId');
+  const editLinksOpenHTML = modalBox.innerHTML;
+  assert(editLinksOpenHTML.includes('class="popover-checks-wrap" data-edit-links-for="proj-a"'), 'inline edit-links renders .popover-checks-wrap panel');
+  assert(editLinksOpenHTML.includes('name="proj-edit-link" value="proj-b"'), 'inline edit-links lists checkbox for other project proj-b');
+  assert(!editLinksOpenHTML.includes('name="proj-edit-link" value="proj-a"'), 'inline edit-links excludes self-link checkbox for proj-a');
+  assert(editLinksOpenHTML.includes('class="btn primary sm" data-action="save-project-links" data-project-id="proj-a"'), 'inline edit-links renders Save links button');
+  assert(editLinksOpenHTML.includes('class="btn ghost sm" data-action="toggle-project-links" data-project-id="proj-a"'), 'inline edit-links renders Cancel button');
+
+  // Toggle again (Cancel) closes panel with 0 PATCH calls.
+  clickAction({ action: 'toggle-project-links', projectId: 'proj-a' });
+  await flush(10);
+  assert.strictEqual(AceLab.state.editingProjectLinksId, null, 'Cancel toggle-project-links clears state.editingProjectLinksId');
+  assert(!modalBox.innerHTML.includes('name="proj-edit-link"'), 'Cancel closes inline edit-links panel');
+  assert.strictEqual(
+    calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/projects/')).length,
+    projectPatchesBefore,
+    'Cancel inline edit-links dispatches 0 PATCH requests'
+  );
+
+  // Open edit-links for proj-a, check proj-b, and save.
+  clickAction({ action: 'toggle-project-links', projectId: 'proj-a' });
+  await flush(10);
+  checkedEditLinkValues = ['proj-b'];
+  clickAction({ action: 'save-project-links', projectId: 'proj-a' });
+  await flush(16);
+  const projectPatchesAfter = calls.filter(c => c.method === 'PATCH' && c.url.startsWith('/api/v1/projects/'));
+  assert.strictEqual(projectPatchesAfter.length, projectPatchesBefore + 1, 'save-project-links dispatches exactly 1 PATCH /api/v1/projects/{id}');
+  assert.strictEqual(projectPatchesAfter[projectPatchesAfter.length - 1].url, '/api/v1/projects/proj-a', 'save-project-links targets /api/v1/projects/proj-a');
+  assert.deepStrictEqual(
+    JSON.parse(projectPatchesAfter[projectPatchesAfter.length - 1].body),
+    { default_linked_project_ids: ['proj-b'] },
+    'save-project-links sends exact { default_linked_project_ids: ["proj-b"] } payload'
+  );
+  assert.strictEqual(AceLab.state.editingProjectLinksId, null, 'save-project-links clears state.editingProjectLinksId after save');
+  assert.deepStrictEqual(
+    AceLab.state.projects.find(p => p.id === 'proj-a').default_linked_project_ids,
+    ['proj-b'],
+    'save-project-links updates state.projects default_linked_project_ids'
+  );
+  assert(modalBox.innerHTML.includes('links: proj-b'), 'projects modal re-renders updated links for proj-a');
+  assert.strictEqual(getEl('toast').innerHTML, '<span>Default links updated</span>', 'save-project-links shows Default links updated toast');
+  assert.strictEqual(getEl('toast').classList.contains('err'), false, 'save-project-links toast is non-error');
+  checkedEditLinkValues = [];
+
+  // Verify Japanese i18n alignment for projects.monogram_label, Cancel, Links, and Save links,
+  // and verify closeModal() clears state.editingProjectLinksId.
+  AceLab.state.settings.ui_language = 'ja';
+  clickAction({ action: 'toggle-project-links', projectId: 'proj-a' });
+  await flush(10);
+  assert.strictEqual(AceLab.state.editingProjectLinksId, 'proj-a', 'editingProjectLinksId set before closeModal check');
+  const jaProjectsModalHTML = modalBox.innerHTML;
+  assert(jaProjectsModalHTML.includes('モノグラム'), 'ja projects modal resolves projects.monogram_label to モノグラム');
+  assert(jaProjectsModalHTML.includes('キャンセル'), 'ja projects modal resolves Cancel button to キャンセル');
+  assert(jaProjectsModalHTML.includes('連携を保存'), 'ja projects modal resolves Save links button to 連携を保存');
+  AceLab.closeModal();
+  assert.strictEqual(AceLab.state.editingProjectLinksId, null, 'closeModal() clears state.editingProjectLinksId');
+  AceLab.state.settings.ui_language = 'en';
+  clickAction({ action: 'open-projects-modal' });
+  await flush(10);
 
   // Negative validation check: empty name/path must fire 0 POST /api/v1/projects requests.
   getEl('proj-add-name').value = '';
@@ -8027,6 +8215,7 @@ async function flush(ticks = 16) {
   checkedDefaultLinkValues = ['proj-a'];
   clickAction({ action: 'submit-create-project' });
   await flush(16);
+  checkedDefaultLinkValues = [];
   const projectPostsAfter = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/projects');
   assert.strictEqual(projectPostsAfter.length, projectPostsBefore + 1, 'valid Add Project form calls POST /api/v1/projects once');
   assert.deepStrictEqual(JSON.parse(projectPostsAfter[projectPostsAfter.length - 1].body), {
@@ -8049,11 +8238,15 @@ async function flush(ticks = 16) {
     'projects modal re-rendered with newly created project and default links'
   );
 
-  // 2-step delete-project: 1st click arms (0 DELETE requests), 2nd click dispatches DELETE /api/v1/projects/proj-gamma.
+  // 2-step delete-project + P1 #5 search refresh on delete:
+  // 1st click arms (0 DELETE requests, 0 search refreshes),
+  // 2nd click dispatches DELETE /api/v1/projects/proj-gamma, resets projectFilter='ALL', and invokes runSessionSearch().
   AceLab.state.projectFilter = 'GAM';
+  AceLab.state.searchQuery = 'gamma-term';
   const deleteBtnTarget = makeEl('del-proj-gamma', 'button');
   deleteBtnTarget.dataset = { action: 'delete-project', projectId: 'proj-gamma', armed: '0' };
   const deletesBefore = calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/projects/')).length;
+  const searchesBeforeDelete = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?')).length;
 
   clickActionEl(deleteBtnTarget);
   await flush(8);
@@ -8063,6 +8256,11 @@ async function flush(ticks = 16) {
     calls.filter(c => c.method === 'DELETE' && c.url.startsWith('/api/v1/projects/')).length,
     deletesBefore,
     '1st delete-project click fires 0 DELETE /api/v1/projects requests'
+  );
+  assert.strictEqual(
+    calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?')).length,
+    searchesBeforeDelete,
+    '1st delete-project click fires 0 session search refreshes'
   );
   assert.strictEqual(AceLab.state.projects.length, 3, '1st delete-project click leaves state.projects unchanged');
 
@@ -8075,8 +8273,33 @@ async function flush(ticks = 16) {
   assert(!AceLab.state.projects.some(p => p.id === 'proj-gamma'), 'proj-gamma no longer in state.projects');
   assert.strictEqual(AceLab.state.projectFilter, 'ALL', 'deleting active filtered project resets projectFilter to ALL');
   assert(!modalBox.innerHTML.includes('(proj-gamma)'), 'projects modal re-rendered without deleted project');
+  const searchesAfterDelete = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?'));
+  assert.strictEqual(searchesAfterDelete.length, searchesBeforeDelete + 1, 'P1 #5: delete-project invokes runSessionSearch() when resetting filter with active searchQuery');
+  assert(
+    searchesAfterDelete[searchesAfterDelete.length - 1].url.includes('project=ALL') &&
+    searchesAfterDelete[searchesAfterDelete.length - 1].url.includes('q=gamma-term'),
+    'P1 #5: delete-project search refresh queries project=ALL with active searchQuery'
+  );
+  AceLab.state.searchQuery = '';
 
-  // WS projects_updated updates state.projects and open projects modal live without calling bootstrap.
+  // P2 #9 draft preservation + WS projects_updated:
+  // Typing into #proj-add-name, #proj-add-path, #proj-add-id, #proj-add-mono, #proj-add-accent, #proj-add-category,
+  // checking a default link, and having #proj-add-error set must ALL survive an incoming WS projects_updated frame
+  // via AceLab.refreshProjectsModalPreserveDraft(), even though modalBox.innerHTML recreates the DOM nodes.
+  const preWSNameNode = getEl('proj-add-name');
+  const preWSPathNode = getEl('proj-add-path');
+  preWSNameNode.value = 'Unsaved Draft Service';
+  preWSPathNode.value = '/tmp/workspace/unsaved-draft';
+  getEl('proj-add-id').value = 'proj-draft';
+  getEl('proj-add-mono').value = 'DRF';
+  getEl('proj-add-accent').value = 'orange';
+  getEl('proj-add-category').value = 'os';
+  getEl('proj-add-error').textContent = 'Pending form notice';
+  assert(projAddDefaultLinkNodes.some(n => n.value === 'proj-a'), 'proj-add-default-link checkbox for proj-a exists');
+  for (const n of projAddDefaultLinkNodes) {
+    n.checked = (n.value === 'proj-a');
+  }
+
   const bootFetchesBeforeProjectsWS = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
   const liveProjectsPayload = [
     {
@@ -8109,10 +8332,102 @@ async function flush(ticks = 16) {
     !modalBox.innerHTML.includes('(proj-b)'),
     'WS projects_updated refreshes open projects modal DOM live'
   );
+  assert.notStrictEqual(getEl('proj-add-name'), preWSNameNode, 'modalBox.innerHTML genuinely replaced #proj-add-name DOM node');
+  assert.notStrictEqual(getEl('proj-add-path'), preWSPathNode, 'modalBox.innerHTML genuinely replaced #proj-add-path DOM node');
+  assert.strictEqual(getEl('proj-add-name').value, 'Unsaved Draft Service', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-name across WS projects_updated');
+  assert.strictEqual(getEl('proj-add-path').value, '/tmp/workspace/unsaved-draft', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-path across WS projects_updated');
+  assert.strictEqual(getEl('proj-add-id').value, 'proj-draft', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-id');
+  assert.strictEqual(getEl('proj-add-mono').value, 'DRF', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-mono');
+  assert.strictEqual(getEl('proj-add-accent').value, 'orange', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-accent');
+  assert.strictEqual(getEl('proj-add-category').value, 'os', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-category');
+  assert.strictEqual(getEl('proj-add-error').textContent, 'Pending form notice', 'P2 #9: refreshProjectsModalPreserveDraft() preserves #proj-add-error');
+  assert(
+    projAddDefaultLinkNodes.some(n => n.value === 'proj-a' && n.checked === true),
+    'P2 #9: refreshProjectsModalPreserveDraft() preserves checked proj-add-default-link checkboxes'
+  );
   assert.strictEqual(
     calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length,
     bootFetchesBeforeProjectsWS,
     'WS projects_updated triggers 0 /api/v1/bootstrap calls'
+  );
+
+  // Negative control for draft preservation harness: plain openModal('projects') wipes form inputs,
+  // and refreshProjectsModalPreserveDraft() is a no-op when modalKind !== 'projects'.
+  await AceLab.openModal('projects');
+  assert.strictEqual(getEl('proj-add-name').value, '', 'plain openModal(projects) resets #proj-add-name');
+  assert.strictEqual(getEl('proj-add-path').value, '', 'plain openModal(projects) resets #proj-add-path');
+  AceLab.closeModal();
+  const modalLoadSeqClosed = AceLab.state.modalLoadSeq;
+  await AceLab.refreshProjectsModalPreserveDraft();
+  assert.strictEqual(AceLab.state.modalKind, null, 'refreshProjectsModalPreserveDraft() does not open modal when closed');
+  assert.strictEqual(AceLab.state.modalLoadSeq, modalLoadSeqClosed, 'refreshProjectsModalPreserveDraft() returns immediately when modalKind !== projects');
+
+  // P1 #5 regression: WS projects_updated preserves state.projectFilter = 'AL' (monogram!) when project AL still exists,
+  // and resets to 'ALL' + invokes session search when AL is deleted while searchQuery is non-empty.
+  const projAL = {
+    id: 'proj-al', monogram: 'AL', display_name: 'Atlas', root_path: '/tmp/workspace/atlas',
+    accent_token: 'green', category_glyph: 'app', pinned_rank: 1, session_count: 1, needs_attention_count: 0,
+    default_linked_project_ids: []
+  };
+  const projDelta = liveProjectsPayload[1];
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'projects_updated',
+      payload: JSON.stringify({ projects: [projAL, projDelta] })
+    })
+  });
+  await flush(12);
+  AceLab.state.projectFilter = 'AL';
+  AceLab.state.searchQuery = 'atlas-needle';
+  const searchesBeforeWSKeep = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?')).length;
+
+  // Frame 1: project with monogram 'AL' still exists -> filter stays 'AL', 0 search refreshes.
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'projects_updated',
+      payload: JSON.stringify({
+        projects: [
+          projAL,
+          Object.assign({}, projDelta, { display_name: 'Delta Repo v2' })
+        ]
+      })
+    })
+  });
+  await flush(12);
+  assert.strictEqual(AceLab.state.projectFilter, 'AL', 'P1 #5: WS projects_updated preserves monogram projectFilter "AL" when project AL still exists');
+  assert.strictEqual(
+    calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?')).length,
+    searchesBeforeWSKeep,
+    'P1 #5: preserving projectFilter "AL" triggers 0 session search requests'
+  );
+
+  // Frame 2: project with monogram 'AL' is deleted while searchQuery is non-empty -> filter resets to 'ALL' + invokes search.
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'projects_updated',
+      payload: JSON.stringify({
+        projects: [Object.assign({}, projDelta, { display_name: 'Delta Repo v2' })]
+      })
+    })
+  });
+  await flush(14);
+  assert.strictEqual(AceLab.state.projectFilter, 'ALL', 'P1 #5: WS projects_updated resets projectFilter to ALL when project AL is deleted');
+  const searchesAfterWSDelete = calls.filter(c => c.method === 'GET' && c.url.startsWith('/api/v1/sessions?'));
+  assert.strictEqual(
+    searchesAfterWSDelete.length,
+    searchesBeforeWSKeep + 1,
+    'P1 #5: WS projects_updated invokes runSessionSearch() when resetting filter while searchQuery is non-empty'
+  );
+  assert(
+    searchesAfterWSDelete[searchesAfterWSDelete.length - 1].url.includes('project=ALL') &&
+    searchesAfterWSDelete[searchesAfterWSDelete.length - 1].url.includes('q=atlas-needle'),
+    'P1 #5: WS projects_updated search refresh queries project=ALL with q=atlas-needle'
   );
 
   process.exit(0);
