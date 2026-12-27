@@ -179,7 +179,7 @@ func (m *WorkerManager) driverFactoryFor(kind string) (DriverFactory, error) {
 }
 
 func (m *WorkerManager) evictLRUIfNeeded(excludeID string) {
-	m.evictLRUWithLimit(excludeID, m.maxWarm-1)
+	m.evictLRUWithLimit(excludeID, m.MaxWarmWorkers()-1)
 }
 
 func (m *WorkerManager) evictLRUWithLimit(excludeID string, maxAllowed int) {
@@ -456,7 +456,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	if us, ok := drv.(UnattendedSetter); ok {
 		us.SetUnattended(liveUnattended)
 	}
-	m.evictLRUWithLimit(cfg.SessionID, m.maxWarm)
+	m.evictLRUWithLimit(cfg.SessionID, m.MaxWarmWorkers())
 
 	if m.store != nil {
 		m.mu.Lock()

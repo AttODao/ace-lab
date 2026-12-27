@@ -296,6 +296,32 @@ func (m *WorkerManager) ForkCount() int64 { return m.forkCount.Load() }
 // SessionNewCount returns the total number of session/new calls executed.
 func (m *WorkerManager) SessionNewCount() int64 { return m.newCount.Load() }
 
+// MaxWarmWorkers returns the configured maximum number of warm engine drivers.
+func (m *WorkerManager) MaxWarmWorkers() int {
+	if m == nil {
+		return 3
+	}
+	m.mu.Lock()
+	n := m.maxWarm
+	m.mu.Unlock()
+	if n <= 0 {
+		return 3
+	}
+	return n
+}
+
+// SetMaxWarmWorkers updates the maximum number of warm engine drivers and immediately
+// evicts excess idle unpinned drivers without interrupting active turns.
+func (m *WorkerManager) SetMaxWarmWorkers(n int) {
+	if m == nil || n < 1 {
+		return
+	}
+	m.mu.Lock()
+	m.maxWarm = n
+	m.mu.Unlock()
+	m.evictLRUWithLimit("", n)
+}
+
 // RegisterSession registers or updates static configuration for a managed session.
 func (m *WorkerManager) RegisterSession(cfg SessionConfig) error {
 	if strings.TrimSpace(cfg.SessionID) == "" {

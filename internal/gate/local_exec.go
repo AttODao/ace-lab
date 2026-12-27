@@ -15,6 +15,120 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
+type dynamicSem struct {
+	mu     sync.Mutex
+	limit  int
+	inUse  int
+	notify chan struct{}
+}
+
+func newDynamicSem(limit int) *dynamicSem {
+	if limit < 1 {
+		limit = 1
+	}
+	return &dynamicSem{limit: limit, notify: make(chan struct{})}
+}
+
+func (s *dynamicSem) TryAcquire() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.inUse < s.limit {
+		s.inUse++
+		return true
+	}
+	return false
+}
+
+func (s *dynamicSem) Acquire(ctx context.Context) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	for {
+		s.mu.Lock()
+		if err := ctx.Err(); err != nil {
+			s.mu.Unlock()
+			return err
+		}
+		if s.inUse < s.limit {
+			s.inUse++
+			s.mu.Unlock()
+			return nil
+		}
+		ch := s.notify
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-ch:
+		}
+	}
+}
+
+type semAcquireResult int
+
+const (
+	semAcquired semAcquireResult = iota
+	semCanceled
+	semTimedOut
+)
+
+func (s *dynamicSem) acquireOrTimeout(ctx context.Context, timeoutCh <-chan time.Time) semAcquireResult {
+	if ctx.Err() != nil {
+		return semCanceled
+	}
+	for {
+		s.mu.Lock()
+		if ctx.Err() != nil {
+			s.mu.Unlock()
+			return semCanceled
+		}
+		if s.inUse < s.limit {
+			s.inUse++
+			s.mu.Unlock()
+			return semAcquired
+		}
+		ch := s.notify
+		s.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return semCanceled
+		case <-timeoutCh:
+			return semTimedOut
+		case <-ch:
+		}
+	}
+}
+
+func (s *dynamicSem) Release() {
+	s.mu.Lock()
+	if s.inUse > 0 {
+		s.inUse--
+	}
+	close(s.notify)
+	s.notify = make(chan struct{})
+	s.mu.Unlock()
+}
+
+func (s *dynamicSem) SetLimit(n int) {
+	if n < 1 {
+		return
+	}
+	s.mu.Lock()
+	prev := s.limit
+	s.limit = n
+	if n > prev {
+		close(s.notify)
+		s.notify = make(chan struct{})
+	}
+	s.mu.Unlock()
+}
+
+func (s *dynamicSem) Limit() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.limit
+}
+
 type localTrackedJob struct {
 	trackedJob
 	stoppedByCaller bool
@@ -30,10 +144,10 @@ type LocalExecutor struct {
 	hooks        ExecutorHooks
 	sigtermGrace time.Duration
 
-	lightSem             chan struct{}
-	heavySem             chan struct{}
+	lightSem             *dynamicSem
+	heavySem             *dynamicSem
 	mu                   sync.Mutex
-	deviceSems           map[string]chan struct{}
+	deviceSems           map[string]*dynamicSem
 	jobs                 map[string]*localTrackedJob
 	onWaitingExecCleared func(sessionID, leaseID string)
 	isTurnActive         func(sessionID string) bool
@@ -96,9 +210,9 @@ func NewLocalExecutor(cfg config.ExecutionConfig, opts ...LocalOption) *LocalExe
 		cfg:          cfg,
 		clock:        config.RealClock{},
 		sigtermGrace: DefaultExecCancelGrace,
-		lightSem:     make(chan struct{}, cfg.LightConcurrency),
-		heavySem:     make(chan struct{}, cfg.HeavyConcurrency),
-		deviceSems:   make(map[string]chan struct{}),
+		lightSem:     newDynamicSem(cfg.LightConcurrency),
+		heavySem:     newDynamicSem(cfg.HeavyConcurrency),
+		deviceSems:   make(map[string]*dynamicSem),
 		jobs:         make(map[string]*localTrackedJob),
 	}
 	for _, opt := range opts {
@@ -109,7 +223,35 @@ func NewLocalExecutor(cfg config.ExecutionConfig, opts ...LocalOption) *LocalExe
 	return e
 }
 
-func (e *LocalExecutor) semaphoreFor(lockClass string) (chan struct{}, string) {
+// SetConcurrencyLimits updates the live light and heavy semaphore concurrency limits.
+// Non-positive values leave the corresponding limit unchanged.
+func (e *LocalExecutor) SetConcurrencyLimits(light, heavy int) {
+	if e == nil {
+		return
+	}
+	if light > 0 && e.lightSem != nil {
+		e.lightSem.SetLimit(light)
+	}
+	if heavy > 0 && e.heavySem != nil {
+		e.heavySem.SetLimit(heavy)
+	}
+}
+
+// ConcurrencyLimits returns the current live light and heavy semaphore concurrency limits.
+func (e *LocalExecutor) ConcurrencyLimits() (light, heavy int) {
+	if e == nil {
+		return 0, 0
+	}
+	if e.lightSem != nil {
+		light = e.lightSem.Limit()
+	}
+	if e.heavySem != nil {
+		heavy = e.heavySem.Limit()
+	}
+	return light, heavy
+}
+
+func (e *LocalExecutor) semaphoreFor(lockClass string) (*dynamicSem, string) {
 	lc := strings.TrimSpace(lockClass)
 	if lc == "" || lc == "light" {
 		return e.lightSem, "light"
@@ -122,7 +264,7 @@ func (e *LocalExecutor) semaphoreFor(lockClass string) (chan struct{}, string) {
 		defer e.mu.Unlock()
 		sem, ok := e.deviceSems[lc]
 		if !ok {
-			sem = make(chan struct{}, 1)
+			sem = newDynamicSem(1)
 			e.deviceSems[lc] = sem
 		}
 		return sem, lc
@@ -253,26 +395,24 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 	}
 
 	// Fast non-blocking acquire avoids registering queue wait timer when a slot is free.
-	acquired := false
-	select {
-	case sem <- struct{}{}:
-		acquired = true
-	default:
+	if ctx.Err() != nil || jobCtx.Err() != nil {
+		out := ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
+		finishJob(out)
+		return out, context.Canceled
 	}
-
-	if !acquired {
+	if !sem.TryAcquire() {
 		qTimer := e.clock.After(time.Duration(e.cfg.QueueWaitTimeoutS) * time.Second)
 		if e.hooks.OnQueued != nil {
 			e.hooks.OnQueued(jobID, lockClass)
 		}
-		select {
-		case sem <- struct{}{}:
+		switch sem.acquireOrTimeout(jobCtx, qTimer) {
+		case semAcquired:
 			// Semaphore acquired.
-		case <-jobCtx.Done():
+		case semCanceled:
 			out := ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
 			finishJob(out)
 			return out, context.Canceled
-		case <-qTimer:
+		case semTimedOut:
 			tj.detached.Store(true)
 			stopBridge()
 			e.markSessionWaitingExec(req.SessionID, jobID)
@@ -282,11 +422,10 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 			}
 			go func() {
 				var out ExecOutcome
-				select {
-				case sem <- struct{}{}:
-					out = e.runWithSemaphore(jobCtx, req, sem)
-				case <-jobCtx.Done():
+				if err := sem.Acquire(jobCtx); err != nil {
 					out = ExecOutcome{JobID: jobID, Status: ExecStatusCanceled, Err: context.Canceled}
+				} else {
+					out = e.runWithSemaphore(jobCtx, req, sem)
 				}
 				<-detachedReady
 				finishJob(out)
@@ -362,12 +501,12 @@ func (e *LocalExecutor) SubmitOrRun(ctx context.Context, req ExecRequest) (ExecO
 	}
 }
 
-func (e *LocalExecutor) runWithSemaphore(ctx context.Context, req ExecRequest, sem chan struct{}) ExecOutcome {
+func (e *LocalExecutor) runWithSemaphore(ctx context.Context, req ExecRequest, sem *dynamicSem) ExecOutcome {
 	return e.runWithSemaphoreHook(ctx, req, sem, nil)
 }
 
-func (e *LocalExecutor) runWithSemaphoreHook(ctx context.Context, req ExecRequest, sem chan struct{}, onStarted func()) ExecOutcome {
-	defer func() { <-sem }()
+func (e *LocalExecutor) runWithSemaphoreHook(ctx context.Context, req ExecRequest, sem *dynamicSem, onStarted func()) ExecOutcome {
+	defer sem.Release()
 	argv := req.Argv
 	if len(argv) == 0 {
 		argv = []string{"sh", "-lc", req.Cmd}
