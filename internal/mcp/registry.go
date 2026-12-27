@@ -462,6 +462,15 @@ func sanitizeToolErrorPreview(rawOut, worktreePath string) string {
 	return procutil.TruncateUTF8Bytes(s, maxToolErrorPreviewBytes)
 }
 
+func (s *Server) publishEvent(ev EventNotification) {
+	if s.events == nil {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.events.Publish(ev)
+}
+
 func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, sessionID, name, rawOutput string, isErr bool) {
 	if s.db == nil || strings.TrimSpace(sessionID) == "" || ctx.Err() != nil {
 		return
@@ -511,7 +520,7 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 		}
 		payloadStr := string(payloadBytes)
 		summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("mcp tool %s failed (%s)", name, category), db.MaxEventSummaryBytes)
-		if _, err := s.db.InsertEvent(ctx, db.EventRecord{
+		seq, err := s.db.InsertEvent(ctx, db.EventRecord{
 			SessionID:         sessionID,
 			TurnSeq:           turnSeq,
 			Layer:             2,
@@ -520,9 +529,21 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 			ErrorOrCmdExcerpt: preview,
 			PayloadJSON:       &payloadStr,
 			CreatedAt:         s.clock.Now().Unix(),
-		}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-			log.Printf("mcp: insert tool_failure event for session %s tool %s: %v", sessionID, name, err)
+		})
+		if err != nil {
+			if !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+				log.Printf("mcp: insert tool_failure event for session %s tool %s: %v", sessionID, name, err)
+			}
+			return
 		}
+		s.publishEvent(EventNotification{
+			Seq:       seq,
+			SessionID: sessionID,
+			TurnSeq:   turnSeq,
+			Kind:      "tool_failure",
+			Summary:   summary,
+			Payload:   payloadStr,
+		})
 		return
 	}
 
@@ -557,7 +578,7 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 	}
 	payloadStr := string(payloadBytes)
 	summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("mcp tool %s recovered", name), db.MaxEventSummaryBytes)
-	if _, err := s.db.InsertEvent(ctx, db.EventRecord{
+	seq, err := s.db.InsertEvent(ctx, db.EventRecord{
 		SessionID:   sessionID,
 		TurnSeq:     turnSeq,
 		Layer:       2,
@@ -565,9 +586,21 @@ func (s *Server) recordToolOutcome(ctx context.Context, state *SessionState, ses
 		SummaryText: summary,
 		PayloadJSON: &payloadStr,
 		CreatedAt:   s.clock.Now().Unix(),
-	}); err != nil && !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
-		log.Printf("mcp: insert tool_recovery event for session %s tool %s: %v", sessionID, name, err)
+	})
+	if err != nil {
+		if !errors.Is(err, db.ErrSessionNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("mcp: insert tool_recovery event for session %s tool %s: %v", sessionID, name, err)
+		}
+		return
 	}
+	s.publishEvent(EventNotification{
+		Seq:       seq,
+		SessionID: sessionID,
+		TurnSeq:   turnSeq,
+		Kind:      "tool_recovery",
+		Summary:   summary,
+		Payload:   payloadStr,
+	})
 }
 
 func (s *Server) spillAndTruncate(ctx context.Context, state *SessionState, toolName, rawOut string) (string, error) {
@@ -600,7 +633,7 @@ func (s *Server) spillAndTruncate(ctx context.Context, state *SessionState, tool
 	if s.db != nil && blobSHA != "" {
 		summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("%s output (%d bytes)", toolName, len(rawOut)), db.MaxEventSummaryBytes)
 		shaCopy := blobSHA
-		if _, err := s.db.InsertEvent(ctx, db.EventRecord{
+		seq, err := s.db.InsertEvent(ctx, db.EventRecord{
 			SessionID:         sessionID,
 			TurnSeq:           turnSeq,
 			Layer:             2,
@@ -608,9 +641,17 @@ func (s *Server) spillAndTruncate(ctx context.Context, state *SessionState, tool
 			SummaryText:       summary,
 			PayloadBlobSHA256: &shaCopy,
 			CreatedAt:         nowUnix,
-		}); err != nil {
+		})
+		if err != nil {
 			return "", fmt.Errorf("insert tool spill event: %w", err)
 		}
+		s.publishEvent(EventNotification{
+			Seq:       seq,
+			SessionID: sessionID,
+			TurnSeq:   turnSeq,
+			Kind:      "tool_group",
+			Summary:   summary,
+		})
 	}
 	return result, nil
 }
