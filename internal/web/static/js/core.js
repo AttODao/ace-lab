@@ -2807,7 +2807,7 @@
     } else if (state.view === 'knowledge') {
       if (!editorBusy && typeof AceLab.renderKnowledgeView === 'function') AceLab.renderKnowledgeView();
     } else if (state.view === 'profiles') {
-      if (typeof AceLab.renderProfilesView === 'function') AceLab.renderProfilesView();
+      if (!editorBusy && typeof AceLab.renderProfilesView === 'function') AceLab.renderProfilesView();
     } else if (state.view === 'settings') {
       renderSettingsIfOpen();
     }

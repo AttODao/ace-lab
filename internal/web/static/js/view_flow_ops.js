@@ -2453,62 +2453,65 @@
   }
 
   function formatCronSchedule(raw) {
-    const expr = String(raw || '').trim();
+    const rawStr = String(raw || '');
+    const expr = rawStr.trim();
     if (!expr) return '';
-    const lower = expr.toLowerCase();
-    if (lower === '@hourly') return tr('tasks.cron_hourly', 'Every hour', '毎時');
-    if (lower === '@daily' || lower === '@midnight') return tr('tasks.cron_daily', 'Every day', '毎日');
-    if (lower === '@weekly') return tr('tasks.cron_weekly', 'Every week', '毎週');
-    if (lower === '@monthly') return tr('tasks.cron_monthly', 'Every month', '毎月');
-    if (lower === '@yearly' || lower === '@annually') return tr('tasks.cron_yearly', 'Every year', '毎年');
-    const everyMinMatch = /^@every\s+(\d+)m$/.exec(lower);
-    if (everyMinMatch) {
-      const n = Number(everyMinMatch[1]);
-      if (n > 0) return tr('tasks.cron_every_minutes', 'Every {n} min', '{n}分ごと', { n });
-    }
-    const everyHrMatch = /^@every\s+(\d+)h$/.exec(lower);
-    if (everyHrMatch) {
-      const n = Number(everyHrMatch[1]);
-      if (n > 0) return tr('tasks.cron_every_hours', 'Every {n} hr', '{n}時間ごと', { n });
-    }
+    if (/[\x00-\x1f\x7f]/.test(rawStr) || /[^\S ]/.test(rawStr)) return expr;
 
-    const parts = expr.split(/\s+/);
+    const parts = expr.split(/ +/);
     if (parts.length !== 5) return expr;
     const [min, hour, dom, mon, dow] = parts;
-    const pad2 = (v) => String(Number(v)).padStart(2, '0');
+    const parseInRange = (tok, lo, hi) => {
+      if (!/^\d+$/.test(tok)) return null;
+      const n = Number(tok);
+      if (!Number.isSafeInteger(n) || n < lo || n > hi) return null;
+      return n;
+    };
+    const parsePositiveStep = (tok) => {
+      const m = /^\*\/(\d+)$/.exec(tok);
+      if (!m) return null;
+      const n = Number(m[1]);
+      if (!Number.isSafeInteger(n) || n < 1) return null;
+      return n;
+    };
+    const pad2 = (v) => String(v).padStart(2, '0');
 
     if (dom === '*' && mon === '*') {
       if (dow === '*') {
         if (min === '*' && hour === '*') {
           return tr('tasks.cron_every_minutes', 'Every {n} min', '{n}分ごと', { n: 1 });
         }
-        const minStep = /^\*\/(\d+)$/.exec(min);
-        if (minStep && hour === '*') {
-          const n = Number(minStep[1]);
-          if (n > 0) return tr('tasks.cron_every_minutes', 'Every {n} min', '{n}分ごと', { n });
+        const minStep = parsePositiveStep(min);
+        if (minStep !== null && hour === '*') {
+          return tr('tasks.cron_every_minutes', 'Every {n} min', '{n}分ごと', { n: minStep });
         }
-        if (/^\d+$/.test(min) && hour === '*') {
-          const m = Number(min);
-          if (m === 0) return tr('tasks.cron_hourly', 'Every hour', '毎時');
-          return `${tr('tasks.cron_hourly', 'Every hour', '毎時')} (:${pad2(m)})`;
+        const mVal = parseInRange(min, 0, 59);
+        if (mVal !== null && hour === '*') {
+          if (mVal === 0) return tr('tasks.cron_hourly', 'Every hour', '毎時');
+          return `${tr('tasks.cron_hourly', 'Every hour', '毎時')} (:${pad2(mVal)})`;
         }
-        const hrStep = /^\*\/(\d+)$/.exec(hour);
-        if (/^\d+$/.test(min) && hrStep) {
-          const n = Number(hrStep[1]);
-          if (n > 0) return tr('tasks.cron_every_hours', 'Every {n} hr', '{n}時間ごと', { n });
+        const hrStep = parsePositiveStep(hour);
+        if (mVal !== null && hrStep !== null) {
+          return tr('tasks.cron_every_hours', 'Every {n} hr', '{n}時間ごと', { n: hrStep });
         }
-        if (/^\d+$/.test(min) && /^\d+$/.test(hour)) {
-          return `${tr('tasks.cron_daily', 'Every day', '毎日')} ${pad2(hour)}:${pad2(min)}`;
+        const hVal = parseInRange(hour, 0, 23);
+        if (mVal !== null && hVal !== null) {
+          return `${tr('tasks.cron_daily', 'Every day', '毎日')} ${pad2(hVal)}:${pad2(mVal)}`;
         }
-      } else if (/^(\d+|[a-z]{3})$/i.test(dow) && /^\d+$/.test(min) && /^\d+$/.test(hour)) {
-        return `${tr('tasks.cron_weekly', 'Every week', '毎週')} ${pad2(hour)}:${pad2(min)}`;
+      } else {
+        const mVal = parseInRange(min, 0, 59);
+        const hVal = parseInRange(hour, 0, 23);
+        const dowVal = parseInRange(dow, 0, 7);
+        if (mVal !== null && hVal !== null && dowVal !== null) {
+          return `${tr('tasks.cron_weekly', 'Every week', '毎週')} ${pad2(hVal)}:${pad2(mVal)}`;
+        }
       }
     }
     return expr;
   }
 
   function isIncidentActive(iv) {
-    return Boolean(iv && Number(iv.last_severity || 0) > 0);
+    return Boolean(iv && iv.resolved !== true && Number(iv.last_severity || 0) > 0);
   }
 
   function isActiveFormControlInHost(hostId) {
@@ -2562,16 +2565,13 @@
     if (!iv || typeof iv !== 'object') return '';
     const jobId = String(iv.job_id || '');
     const sev = Number(iv.last_severity || 0);
-    const active = sev > 0;
+    const active = isIncidentActive(iv);
     const isBusy = Boolean(jobId && pendingIncidentOps.has(jobId));
 
     let pillCls = 'ok';
     let pillText = tr('tasks.resolved_badge', 'Resolved', '解決済み');
-    if (sev >= 2) {
-      pillCls = 'err';
-      pillText = tr('tasks.incident_severity', 'Severity {level}', '重大度 {level}', { level: sev });
-    } else if (sev === 1) {
-      pillCls = 'warn';
+    if (active) {
+      pillCls = sev >= 2 ? 'err' : 'warn';
       pillText = tr('tasks.incident_severity', 'Severity {level}', '重大度 {level}', { level: sev });
     }
 
@@ -3581,7 +3581,7 @@
   }
 
   function buildProfileSaveBarHTML(selected) {
-    const saving = state.profileSaveState === 'saving';
+    const saving = Boolean((selected && pendingProfileOps.has(selected.profile_id)) || state.profileSaveState === 'saving');
     const dirty = Boolean(state.profileDirty);
     const overridden = Boolean(selected && selected.overridden);
     let statusHTML = '';
@@ -3602,10 +3602,11 @@
     return `${statusHTML}${resetBtn}${discardBtn}${saveBtn}`;
   }
 
-  function renderProfileSegGroup(fieldPath, currentVal, options, ariaLabel) {
+  function renderProfileSegGroup(fieldPath, currentVal, options, ariaLabel, disabled) {
+    const disAttr = disabled ? ' disabled' : '';
     const buttons = options.map((opt) => {
       const active = currentVal === opt.value;
-      return `<button type="button" class="seg-btn${active ? ' active' : ''}" role="radio" aria-checked="${active ? 'true' : 'false'}" data-action="profile-seg" data-profile-field="${esc(fieldPath)}" data-val="${esc(opt.value)}">${esc(opt.label)}</button>`;
+      return `<button type="button" class="seg-btn${active ? ' active' : ''}" role="radio" aria-checked="${active ? 'true' : 'false'}" data-action="profile-seg" data-profile-field="${esc(fieldPath)}" data-val="${esc(opt.value)}"${disAttr}>${esc(opt.label)}</button>`;
     }).join('');
     return `<div class="seg-group" role="radiogroup" aria-label="${esc(ariaLabel)}">${buttons}</div>`;
   }
@@ -3739,12 +3740,14 @@
       </section>`;
   }
 
-  function renderProfileSwitch(fieldPath, checked, label) {
-    return `<button type="button" class="switch-btn${checked ? ' is-on' : ''}" role="switch" aria-checked="${checked ? 'true' : 'false'}" aria-label="${esc(label)}" data-action="profile-toggle" data-profile-field="${esc(fieldPath)}"><span class="switch-thumb"></span></button>`;
+  function renderProfileSwitch(fieldPath, checked, label, disabled) {
+    return `<button type="button" class="switch-btn${checked ? ' is-on' : ''}" role="switch" aria-checked="${checked ? 'true' : 'false'}" aria-label="${esc(label)}" data-action="profile-toggle" data-profile-field="${esc(fieldPath)}"${disabled ? ' disabled' : ''}><span class="switch-thumb"></span></button>`;
   }
 
   function renderProfileEditorPane(selected, pd) {
     const draft = state.profileDraft || cloneProfileEffective(selected.effective);
+    const isSaving = Boolean((selected && pendingProfileOps.has(selected.profile_id)) || state.profileSaveState === 'saving');
+    const disAttr = isSaving ? ' disabled' : '';
     const es = draft.edit_strategy || {};
     const cp = draft.context_policy || {};
     const tp = draft.tool_preset || {};
@@ -3774,18 +3777,18 @@
     const toolPresetSeg = renderProfileSegGroup('tool_preset.preset', tp.preset || 'standard', [
       { value: 'standard', label: tr('profiles.tool_preset.standard', 'Standard', '標準') },
       { value: 'minimal', label: tr('profiles.tool_preset.minimal', 'Minimal', '最小限') }
-    ], tr('profiles.field.tool_preset.title', 'Tool set', 'ツールセット'));
+    ], tr('profiles.field.tool_preset.title', 'Tool set', 'ツールセット'), isSaving);
 
     const reviewStrictSeg = renderProfileSegGroup('workflow_policy.review_strictness', wp.review_strictness || 'standard', [
       { value: 'standard', label: tr('profiles.review.standard', 'Standard', '標準') },
       { value: 'strict', label: tr('profiles.review.strict', 'Strict', '厳格') },
       { value: 'mandatory', label: tr('profiles.review.mandatory', 'Mandatory', '必須') }
-    ], tr('profiles.field.review_strictness.title', 'Review strictness', 'レビュー厳格度'));
+    ], tr('profiles.field.review_strictness.title', 'Review strictness', 'レビュー厳格度'), isSaving);
 
     const cacheHintSeg = renderProfileSegGroup('engine_passthrough.cache_hint_mode', ep.cache_hint_mode || 'implicit_prefix', [
       { value: 'implicit_prefix', label: tr('profiles.cache.implicit_prefix', 'Automatic prefix cache', '自動プレフィックスキャッシュ') },
       { value: 'explicit_breakpoints', label: tr('profiles.cache.explicit_breakpoints', 'Explicit cache breakpoints', '明示的キャッシュ区切り') }
-    ], tr('profiles.field.cache_hint.title', 'Prompt cache strategy', 'プロンプトキャッシュ方式'));
+    ], tr('profiles.field.cache_hint.title', 'Prompt cache strategy', 'プロンプトキャッシュ方式'), isSaving);
 
     const activeMwSet = new Set(Array.isArray(wp.middleware) ? wp.middleware : []);
     const allMwSet = new Set(Array.isArray(pd.middleware_ids) ? pd.middleware_ids : []);
@@ -3794,7 +3797,7 @@
     const mwChecksHTML = mwIds.length > 0
       ? `<div class="btn-row">${mwIds.map((mwId) => {
         const chk = activeMwSet.has(mwId);
-        return `<label class="modal-check-row"><input type="checkbox" data-profile-field="workflow_policy.middleware" data-mw-id="${esc(mwId)}"${chk ? ' checked' : ''} /><span>${esc(mwId)}</span></label>`;
+        return `<label class="modal-check-row"><input type="checkbox" data-profile-field="workflow_policy.middleware" data-mw-id="${esc(mwId)}"${chk ? ' checked' : ''}${disAttr} /><span>${esc(mwId)}</span></label>`;
       }).join('')}</div>`
       : `<div class="meta-line">—</div>`;
 
@@ -3827,7 +3830,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.edit_mode.desc', 'Strategy used when applying code changes to workspace files.', 'ワークスペースのファイルへ変更を適用する方式。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <select class="field-select" data-profile-field="edit_strategy.mode" aria-label="${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}">${editModeOpts}</select>
+            <select class="field-select" data-profile-field="edit_strategy.mode" aria-label="${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}"${disAttr}>${editModeOpts}</select>
           </div>
         </div>
         <div class="profile-field-row">
@@ -3836,7 +3839,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.max_edit_lines.desc', 'Maximum lines changed in a single edit call (0 disables the cap).', '1回の編集呼び出しで変更できる最大行数（0 で上限なし）。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <input type="number" min="0" class="field-input tabular" data-profile-field="edit_strategy.max_single_edit_lines" value="${esc(String(es.max_single_edit_lines ?? 0))}" aria-label="${esc(tr('profiles.field.max_edit_lines.title', 'Max lines per edit', '1回あたりの最大編集行数'))}" />
+            <input type="number" min="0" class="field-input tabular" data-profile-field="edit_strategy.max_single_edit_lines" value="${esc(String(es.max_single_edit_lines ?? 0))}" aria-label="${esc(tr('profiles.field.max_edit_lines.title', 'Max lines per edit', '1回あたりの最大編集行数'))}"${disAttr} />
           </div>
         </div>
         <div class="profile-field-row">
@@ -3844,7 +3847,7 @@
             <div class="setting-title">${esc(tr('profiles.field.block_shell_mutation.title', 'Block file edits via shell', 'シェル経由のファイル変更を禁止'))}</div>
             <div class="setting-desc">${esc(tr('profiles.field.block_shell_mutation.desc', 'Prevent shell commands from rewriting files directly so edits stay auditable.', '編集履歴を追跡できるよう、シェルコマンドによる直接のファイル書き換えを阻止します。'))}</div>
           </div>
-          <div class="setting-ctrl">${renderProfileSwitch('edit_strategy.block_shell_file_mutation', Boolean(es.block_shell_file_mutation), tr('profiles.field.block_shell_mutation.title', 'Block file edits via shell', 'シェル経由のファイル変更を禁止'))}</div>
+          <div class="setting-ctrl">${renderProfileSwitch('edit_strategy.block_shell_file_mutation', Boolean(es.block_shell_file_mutation), tr('profiles.field.block_shell_mutation.title', 'Block file edits via shell', 'シェル経由のファイル変更を禁止'), isSaving)}</div>
         </div>
       </section>
 
@@ -3859,7 +3862,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.handoff_pct.desc', 'Prompt a clean session handoff once context usage reaches this percentage (1–99).', 'コンテキスト使用率がこの割合に達したら新しいセッションへの引き継ぎを促します（1〜99）。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <input type="number" min="1" max="99" class="field-input tabular" data-profile-field="context_policy.handoff_threshold_pct" value="${esc(String(cp.handoff_threshold_pct ?? 75))}" aria-label="${esc(tr('profiles.field.handoff_pct.title', 'Context handoff threshold (%)', '引き継ぎ開始しきい値 (%)'))}" />
+            <input type="number" min="1" max="99" class="field-input tabular" data-profile-field="context_policy.handoff_threshold_pct" value="${esc(String(cp.handoff_threshold_pct ?? 75))}" aria-label="${esc(tr('profiles.field.handoff_pct.title', 'Context handoff threshold (%)', '引き継ぎ開始しきい値 (%)'))}"${disAttr} />
           </div>
         </div>
         <div class="profile-field-row">
@@ -3868,7 +3871,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.prune_turns.desc', 'Compact older tool outputs after this many turns (0 disables pruning).', '指定ターン数を過ぎた古いツール出力を圧縮します（0 で無効）。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <input type="number" min="0" class="field-input tabular" data-profile-field="context_policy.prune_after_turns" value="${esc(String(cp.prune_after_turns ?? 0))}" aria-label="${esc(tr('profiles.field.prune_turns.title', 'Prune tool output after turns', 'ツール出力を圧縮するターン数'))}" />
+            <input type="number" min="0" class="field-input tabular" data-profile-field="context_policy.prune_after_turns" value="${esc(String(cp.prune_after_turns ?? 0))}" aria-label="${esc(tr('profiles.field.prune_turns.title', 'Prune tool output after turns', 'ツール出力を圧縮するターン数'))}"${disAttr} />
           </div>
         </div>
         <div class="profile-field-row">
@@ -3877,7 +3880,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.max_skills.desc', 'Maximum number of skill guides loaded simultaneously in a session.', '1つのセッションで同時に読み込むスキルガイドの最大数。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <input type="number" min="0" class="field-input tabular" data-profile-field="context_policy.max_active_skills" value="${esc(String(cp.max_active_skills ?? 0))}" aria-label="${esc(tr('profiles.field.max_skills.title', 'Max active skills', '同時有効スキルの上限'))}" />
+            <input type="number" min="0" class="field-input tabular" data-profile-field="context_policy.max_active_skills" value="${esc(String(cp.max_active_skills ?? 0))}" aria-label="${esc(tr('profiles.field.max_skills.title', 'Max active skills', '同時有効スキルの上限'))}"${disAttr} />
           </div>
         </div>
         <div class="profile-field-row">
@@ -3885,7 +3888,7 @@
             <div class="setting-title">${esc(tr('profiles.field.prefix_sharing.title', 'Share prompt prefix with subtasks', 'サブタスクとプレフィックスを共有'))}</div>
             <div class="setting-desc">${esc(tr('profiles.field.prefix_sharing.desc', 'Reuse the parent session static prompt prefix in spawned subtasks to speed up KV caching.', '子タスクで親セッションと同じ静的プレフィックスを再利用し、キャッシュヒット率を高めます。'))}</div>
           </div>
-          <div class="setting-ctrl">${renderProfileSwitch('context_policy.subtask_prefix_sharing', Boolean(cp.subtask_prefix_sharing), tr('profiles.field.prefix_sharing.title', 'Share prompt prefix with subtasks', 'サブタスクとプレフィックスを共有'))}</div>
+          <div class="setting-ctrl">${renderProfileSwitch('context_policy.subtask_prefix_sharing', Boolean(cp.subtask_prefix_sharing), tr('profiles.field.prefix_sharing.title', 'Share prompt prefix with subtasks', 'サブタスクとプレフィックスを共有'), isSaving)}</div>
         </div>
       </section>
 
@@ -3907,7 +3910,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.tool_output_lines.desc', 'Truncate individual tool outputs beyond this many lines (0 for unlimited).', '1回のツール出力がこの行数を超えた場合に切り詰めます（0 で無制限）。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <input type="number" min="0" class="field-input tabular" data-profile-field="tool_preset.tool_output_max_lines" value="${esc(String(tp.tool_output_max_lines ?? 0))}" aria-label="${esc(tr('profiles.field.tool_output_lines.title', 'Max tool output lines', 'ツール出力の最大行数'))}" />
+            <input type="number" min="0" class="field-input tabular" data-profile-field="tool_preset.tool_output_max_lines" value="${esc(String(tp.tool_output_max_lines ?? 0))}" aria-label="${esc(tr('profiles.field.tool_output_lines.title', 'Max tool output lines', 'ツール出力の最大行数'))}"${disAttr} />
           </div>
         </div>
         <div class="profile-field-row">
@@ -3915,7 +3918,7 @@
             <div class="setting-title">${esc(tr('profiles.field.native_shell_fatal.title', 'Treat blocked native shell as fatal', '禁止された標準シェル呼び出しを即座に遮断'))}</div>
             <div class="setting-desc">${esc(tr('profiles.field.native_shell_fatal.desc', 'Immediately stop a turn if the model attempts a disallowed native shell call.', 'モデルが禁止されたネイティブシェルを実行しようとした際、ターンを即座に停止します。'))}</div>
           </div>
-          <div class="setting-ctrl">${renderProfileSwitch('tool_preset.native_shell_deny_fatal', Boolean(tp.native_shell_deny_fatal), tr('profiles.field.native_shell_fatal.title', 'Treat blocked native shell as fatal', '禁止された標準シェル呼び出しを即座に遮断'))}</div>
+          <div class="setting-ctrl">${renderProfileSwitch('tool_preset.native_shell_deny_fatal', Boolean(tp.native_shell_deny_fatal), tr('profiles.field.native_shell_fatal.title', 'Treat blocked native shell as fatal', '禁止された標準シェル呼び出しを即座に遮断'), isSaving)}</div>
         </div>
       </section>
 
@@ -3930,7 +3933,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.plan_above_files.desc', 'Ask the model to outline a plan before touching more than this many files (0 disables).', 'この数より多くのファイルを変更する前に事前計画を求めます（0 で無効）。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <input type="number" min="0" class="field-input tabular" data-profile-field="workflow_policy.require_plan_above_files" value="${esc(String(wp.require_plan_above_files ?? 0))}" aria-label="${esc(tr('profiles.field.plan_above_files.title', 'Require plan above files', '計画を必須とするファイル数'))}" />
+            <input type="number" min="0" class="field-input tabular" data-profile-field="workflow_policy.require_plan_above_files" value="${esc(String(wp.require_plan_above_files ?? 0))}" aria-label="${esc(tr('profiles.field.plan_above_files.title', 'Require plan above files', '計画を必須とするファイル数'))}"${disAttr} />
           </div>
         </div>
         <div class="profile-field-row">
@@ -3939,7 +3942,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.replan_errors.desc', 'Trigger a fresh approach after hitting the same error this many times (0 disables).', '同じエラーがこの回数連続したらアプローチの見直しを促します（0 で無効）。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <input type="number" min="0" class="field-input tabular" data-profile-field="workflow_policy.max_same_error_before_replan" value="${esc(String(wp.max_same_error_before_replan ?? 0))}" aria-label="${esc(tr('profiles.field.replan_errors.title', 'Replan after repeated errors', '同一エラーで再計画する回数'))}" />
+            <input type="number" min="0" class="field-input tabular" data-profile-field="workflow_policy.max_same_error_before_replan" value="${esc(String(wp.max_same_error_before_replan ?? 0))}" aria-label="${esc(tr('profiles.field.replan_errors.title', 'Replan after repeated errors', '同一エラーで再計画する回数'))}"${disAttr} />
           </div>
         </div>
         <div class="profile-field-row">
@@ -3969,7 +3972,7 @@
             <div class="setting-desc">${esc(tr('profiles.field.reasoning_mode.desc', 'How prior model thinking blocks are passed back on subsequent turns.', '後続ターンで過去の思考ブロックをどのように引き継ぐかを指定します。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <select class="field-select" data-profile-field="engine_passthrough.reasoning_trace_mode" aria-label="${esc(tr('profiles.field.reasoning_mode.title', 'Reasoning trace retention', '思考トレースの保持'))}">${reasoningOpts}</select>
+            <select class="field-select" data-profile-field="engine_passthrough.reasoning_trace_mode" aria-label="${esc(tr('profiles.field.reasoning_mode.title', 'Reasoning trace retention', '思考トレースの保持'))}"${disAttr}>${reasoningOpts}</select>
           </div>
         </div>
         <div class="profile-field-row">
@@ -3984,28 +3987,28 @@
             <div class="setting-title">${esc(tr('profiles.field.force_tool_auto.title', 'Force automatic tool choice', 'ツール選択を自動に固定'))}</div>
             <div class="setting-desc">${esc(tr('profiles.field.force_tool_auto.desc', 'Always send tool_choice=auto to avoid engine-specific forced tool loops.', 'エンジン固有のツール呼び出しループを防ぐため、常に tool_choice=auto を指定します。'))}</div>
           </div>
-          <div class="setting-ctrl">${renderProfileSwitch('engine_passthrough.force_tool_choice_auto', Boolean(ep.force_tool_choice_auto), tr('profiles.field.force_tool_auto.title', 'Force automatic tool choice', 'ツール選択を自動に固定'))}</div>
+          <div class="setting-ctrl">${renderProfileSwitch('engine_passthrough.force_tool_choice_auto', Boolean(ep.force_tool_choice_auto), tr('profiles.field.force_tool_auto.title', 'Force automatic tool choice', 'ツール選択を自動に固定'), isSaving)}</div>
         </div>
         <div class="profile-field-row">
           <div class="setting-meta">
             <div class="setting-title">${esc(tr('profiles.field.disable_native_tools.title', 'Disable engine built-in tools', 'エンジン内蔵ツールを無効化'))}</div>
             <div class="setting-desc">${esc(tr('profiles.field.disable_native_tools.desc', 'Route all file and command work exclusively through ace-lab MCP tools.', 'すべてのファイル操作やコマンド実行を ace-lab MCP ツール経由のみに統一します。'))}</div>
           </div>
-          <div class="setting-ctrl">${renderProfileSwitch('engine_passthrough.disable_native_tools', Boolean(ep.disable_native_tools), tr('profiles.field.disable_native_tools.title', 'Disable engine built-in tools', 'エンジン内蔵ツールを無効化'))}</div>
+          <div class="setting-ctrl">${renderProfileSwitch('engine_passthrough.disable_native_tools', Boolean(ep.disable_native_tools), tr('profiles.field.disable_native_tools.title', 'Disable engine built-in tools', 'エンジン内蔵ツールを無効化'), isSaving)}</div>
         </div>
         <div class="profile-field-row is-stacked">
           <div class="setting-meta">
             <div class="setting-title">${esc(tr('profiles.field.static_prefix.title', 'Static prefix addendum', '静的プレフィックス追記'))}</div>
             <div class="setting-desc">${esc(tr('profiles.field.static_prefix.desc', 'Appended to the cacheable system prefix at session start.', 'セッション開始時のキャッシュ可能なシステムプロンプト末尾に追記されます。'))}</div>
           </div>
-          <textarea class="field-textarea mono" rows="4" data-profile-field="prompt_overlay.static_prefix_addendum" aria-label="${esc(tr('profiles.field.static_prefix.title', 'Static prefix addendum', '静的プレフィックス追記'))}">${esc(po.static_prefix_addendum || '')}</textarea>
+          <textarea class="field-textarea mono" rows="4" data-profile-field="prompt_overlay.static_prefix_addendum" aria-label="${esc(tr('profiles.field.static_prefix.title', 'Static prefix addendum', '静的プレフィックス追記'))}"${disAttr}>${esc(po.static_prefix_addendum || '')}</textarea>
         </div>
         <div class="profile-field-row is-stacked">
           <div class="setting-meta">
             <div class="setting-title">${esc(tr('profiles.field.dynamic_tail.title', 'Dynamic tail re-anchor', '動的テール再固定テキスト'))}</div>
             <div class="setting-desc">${esc(tr('profiles.field.dynamic_tail.desc', 'Injected near the latest user turn. Allowed placeholders: {project_monograms}, {worktree_path}, {target_paths}, {gate_names}, {remaining_strikes}.', '最新ターン付近に挿入されます。使用可能な変数: {project_monograms}, {worktree_path}, {target_paths}, {gate_names}, {remaining_strikes}。'))}</div>
           </div>
-          <textarea class="field-textarea mono" rows="4" data-profile-field="prompt_overlay.dynamic_tail_reanchor" aria-label="${esc(tr('profiles.field.dynamic_tail.title', 'Dynamic tail re-anchor', '動的テール再固定テキスト'))}">${esc(po.dynamic_tail_reanchor || '')}</textarea>
+          <textarea class="field-textarea mono" rows="4" data-profile-field="prompt_overlay.dynamic_tail_reanchor" aria-label="${esc(tr('profiles.field.dynamic_tail.title', 'Dynamic tail re-anchor', '動的テール再固定テキスト'))}"${disAttr}>${esc(po.dynamic_tail_reanchor || '')}</textarea>
         </div>
       </section>`;
   }
@@ -4029,12 +4032,16 @@
     </button>`;
   }
 
-  function renderProfilesView() {
+  function renderProfilesView(opts) {
+    const force = Boolean(opts && opts.force);
     const host = el('profiles-host');
     if (!host) return;
     const pd = state.profilesData;
     if (!pd) {
       host.innerHTML = `<div class="profiles-detail-pane"><div class="profiles-detail-inner"><div class="surface-empty">${esc(tr('profiles.loading', 'Loading model profiles…', 'モデルプロファイルを読み込み中…'))}</div></div></div>`;
+      return;
+    }
+    if (!force && hasActiveInlineEditor('profiles') && host.innerHTML && host.innerHTML.includes('profiles-shell')) {
       return;
     }
 
@@ -4059,7 +4066,7 @@
         state.profileDraft = cloneProfileEffective(selected.effective);
         profileDraftOwnerId = selected.profile_id;
         state.profileDirty = false;
-        state.profileSaveState = 'idle';
+        state.profileSaveState = pendingProfileOps.has(selected.profile_id) ? 'saving' : 'idle';
         state.profileSaveError = '';
         if (requestedId && requestedId !== selected.profile_id && typeof AceLab.syncViewHash === 'function' && state.view === 'profiles') {
           AceLab.syncViewHash('profiles', { profileId: selected.profile_id });
@@ -4925,7 +4932,7 @@
   });
 
   AceLab.registerView('profiles', {
-    render: renderProfilesView,
+    render: () => renderProfilesView({ force: true }),
     onActivate: () => {
       AceLab.loadProfiles().catch((err) => showToast(err.message, true));
     }
@@ -5635,7 +5642,7 @@
     'profiles-subtab': (target) => {
       const next = String((target && target.dataset && target.dataset.subtab) || 'profiles').trim();
       state.profilesSubtab = next === 'engines' ? 'engines' : 'profiles';
-      renderProfilesView();
+      renderProfilesView({ force: true });
     },
     'profiles-open-settings-models': () => {
       if (typeof AceLab.switchView === 'function') {
@@ -5652,13 +5659,14 @@
         state.profileDraft = cloneProfileEffective(sel.effective);
         profileDraftOwnerId = sel.profile_id;
       }
+      const resolvedPid = (sel && sel.profile_id) || pid;
       state.profileDirty = false;
-      state.profileSaveState = 'idle';
+      state.profileSaveState = pendingProfileOps.has(resolvedPid) ? 'saving' : 'idle';
       state.profileSaveError = '';
       if (typeof AceLab.syncViewHash === 'function') {
-        AceLab.syncViewHash('profiles', { profileId: (sel && sel.profile_id) || pid });
+        AceLab.syncViewHash('profiles', { profileId: resolvedPid });
       }
-      renderProfilesView();
+      renderProfilesView({ force: true });
     },
     'profile-toggle': (target) => {
       const fieldPath = String((target && target.dataset && target.dataset.profileField) || '').trim();
@@ -5666,6 +5674,8 @@
       if (parts.length !== 2) return;
       const sel = findSelectedProfile();
       if (!sel) return;
+      const activePid = state.selectedProfileId || sel.profile_id;
+      if (pendingProfileOps.has(activePid) || pendingProfileOps.has(sel.profile_id)) return;
       if (!state.profileDraft || profileDraftOwnerId !== sel.profile_id) {
         state.profileDraft = cloneProfileEffective(sel.effective);
         profileDraftOwnerId = sel.profile_id;
@@ -5674,9 +5684,11 @@
       if (!state.profileDraft[sec] || typeof state.profileDraft[sec] !== 'object') return;
       state.profileDraft[sec][key] = !Boolean(state.profileDraft[sec][key]);
       state.profileDirty = true;
-      state.profileSaveState = 'idle';
+      if (!pendingProfileOps.has(activePid)) {
+        state.profileSaveState = 'idle';
+      }
       state.profileSaveError = '';
-      renderProfilesView();
+      renderProfilesView({ force: true });
     },
     'profile-seg': (target) => {
       const fieldPath = String((target && target.dataset && target.dataset.profileField) || '').trim();
@@ -5685,6 +5697,8 @@
       if (parts.length !== 2 || !val) return;
       const sel = findSelectedProfile();
       if (!sel) return;
+      const activePid = state.selectedProfileId || sel.profile_id;
+      if (pendingProfileOps.has(activePid) || pendingProfileOps.has(sel.profile_id)) return;
       if (!state.profileDraft || profileDraftOwnerId !== sel.profile_id) {
         state.profileDraft = cloneProfileEffective(sel.effective);
         profileDraftOwnerId = sel.profile_id;
@@ -5693,19 +5707,23 @@
       if (!state.profileDraft[sec] || typeof state.profileDraft[sec] !== 'object') return;
       state.profileDraft[sec][key] = val;
       state.profileDirty = true;
-      state.profileSaveState = 'idle';
+      if (!pendingProfileOps.has(activePid)) {
+        state.profileSaveState = 'idle';
+      }
       state.profileSaveError = '';
-      renderProfilesView();
+      renderProfilesView({ force: true });
     },
     'profile-discard': () => {
       const sel = findSelectedProfile();
       if (!sel) return;
+      const activePid = state.selectedProfileId || sel.profile_id;
+      if (pendingProfileOps.has(activePid) || pendingProfileOps.has(sel.profile_id)) return;
       state.profileDraft = cloneProfileEffective(sel.effective);
       profileDraftOwnerId = sel.profile_id;
       state.profileDirty = false;
       state.profileSaveState = 'idle';
       state.profileSaveError = '';
-      renderProfilesView();
+      renderProfilesView({ force: true });
     },
     'profile-save': (target) => {
       if (state.profileSaveState === 'saving' || (target && target.disabled)) return;
@@ -5734,7 +5752,7 @@
         state.profileSaveState = 'error';
         state.profileSaveError = msg;
         showToast(msg, true);
-        renderProfilesView();
+        renderProfilesView({ force: true });
         return;
       }
       const payload = cloneProfileEffective(state.profileDraft);
@@ -5760,7 +5778,9 @@
           state.profileSaveError = '';
         }
         showToast(tr('profiles.saved_toast', 'Profile changes saved', 'プロファイルの変更を保存しました'));
-        if (state.selectedProfileId === pid || !isActiveFormControlInHost('profiles-host')) {
+        if (state.selectedProfileId === pid) {
+          renderProfilesView({ force: true });
+        } else if (!hasActiveInlineEditor('profiles')) {
           renderProfilesView();
         }
         if (typeof AceLab.loadProfiles === 'function' && !hasActiveInlineEditor('profiles')) {
@@ -5773,7 +5793,7 @@
         if (state.selectedProfileId === pid) {
           state.profileSaveState = 'error';
           state.profileSaveError = errMsg;
-          renderProfilesView();
+          renderProfilesView({ force: true });
         }
         showToast(errMsg, true);
       }).finally(() => {
@@ -5808,7 +5828,9 @@
           state.profileSaveError = '';
         }
         showToast(tr('profiles.reset_toast', 'Profile reset to config defaults', 'プロファイルを既定値に戻しました'));
-        if (state.selectedProfileId === pid || !isActiveFormControlInHost('profiles-host')) {
+        if (state.selectedProfileId === pid) {
+          renderProfilesView({ force: true });
+        } else if (!hasActiveInlineEditor('profiles')) {
           renderProfilesView();
         }
         if (typeof AceLab.loadProfiles === 'function' && !hasActiveInlineEditor('profiles')) {
@@ -5821,7 +5843,7 @@
         if (state.selectedProfileId === pid) {
           state.profileSaveState = 'error';
           state.profileSaveError = errMsg;
-          renderProfilesView();
+          renderProfilesView({ force: true });
         }
         showToast(errMsg, true);
       }).finally(() => {
@@ -5909,6 +5931,15 @@
     if (parts.length !== 2) return;
     const sel = findSelectedProfile();
     if (!sel) return;
+    const activePid = state.selectedProfileId || sel.profile_id;
+    if (pendingProfileOps.has(activePid) || pendingProfileOps.has(sel.profile_id)) {
+      state.profileSaveState = 'saving';
+      const bar = el('profile-save-bar');
+      if (bar) {
+        bar.innerHTML = buildProfileSaveBarHTML(sel);
+      }
+      return;
+    }
     if (!state.profileDraft || profileDraftOwnerId !== sel.profile_id) {
       state.profileDraft = cloneProfileEffective(sel.effective);
       profileDraftOwnerId = sel.profile_id;
@@ -5943,7 +5974,9 @@
     }
 
     state.profileDirty = true;
-    state.profileSaveState = 'idle';
+    if (!pendingProfileOps.has(activePid)) {
+      state.profileSaveState = 'idle';
+    }
     state.profileSaveError = '';
     const bar = el('profile-save-bar');
     if (bar) {
@@ -5979,6 +6012,7 @@
     renderKnowledgeView,
     renderProfilesView,
     hasActiveInlineEditor,
+    isIncidentActive,
     formatKnowledgeSource,
     formatCronSchedule,
     proposalSourceTone,

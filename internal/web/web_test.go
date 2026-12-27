@@ -10958,11 +10958,12 @@ function attachRenderedDOMSync(node, getEl) {
 
 function createHarnessEnv(initialHash) {
   const elements = new Map();
+  let lastWS = null;
   const getEl = (id) => {
     if (!elements.has(id)) {
       const node = makeEl(id);
       elements.set(id, node);
-      if (id === 'tasks-host' || id === 'knowledge-host' || id === 'modal-box') {
+      if (id === 'tasks-host' || id === 'knowledge-host' || id === 'profiles-host' || id === 'modal-box') {
         attachRenderedDOMSync(node, getEl);
       }
     }
@@ -11061,6 +11062,7 @@ function createHarnessEnv(initialHash) {
     ],
     taskPatchOverride: null,
     proposalPatchOverride: null,
+    profilePatchDefer: null,
     lint: {
       errors: [{ path: 'rules/bad.md', rule: 'stale_term', message: 'Forbidden term found' }],
       warnings: [{ path: 'skills/legacy-helper.md', rule: 'trigger_cue', message: 'Missing trigger description' }]
@@ -11101,7 +11103,23 @@ function createHarnessEnv(initialHash) {
     console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
     localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
     navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
-    WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+    WebSocket: class FakeWS {
+      constructor(url) {
+        this.url = url;
+        this.readyState = 1;
+        this._listeners = {};
+        lastWS = this;
+      }
+      addEventListener(ev, fn) {
+        this._listeners[ev] = this._listeners[ev] || [];
+        this._listeners[ev].push(fn);
+      }
+      emitMessage(frameObj) {
+        const raw = typeof frameObj === 'string' ? frameObj : JSON.stringify(frameObj);
+        (this._listeners.message || []).forEach((fn) => fn({ data: raw }));
+      }
+      close() { this.readyState = 3; }
+    },
     IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
     setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
     fetch: async (url, opts) => {
@@ -11232,6 +11250,9 @@ function createHarnessEnv(initialHash) {
       }
       if (url.startsWith('/api/v1/profiles/') && method === 'PATCH') {
         const pid = decodeURIComponent(url.slice('/api/v1/profiles/'.length));
+        if (typeof backend.profilePatchDefer === 'function') {
+          await backend.profilePatchDefer(pid, parsedBody);
+        }
         const prof = backend.profiles.find((p) => p.profile_id === pid);
         if (prof && parsedBody) { prof.overridden = true; prof.effective = Object.assign({ inherits: prof.effective.inherits }, cloneObj(parsedBody)); }
         return makeResp(200, cloneObj(prof || {}));
@@ -11248,6 +11269,7 @@ function createHarnessEnv(initialHash) {
     },
     document: {
       readyState: 'complete',
+      activeElement: null,
       documentElement: docRoot,
       body: { classList: makeClassList() },
       getElementById: getEl,
@@ -11270,7 +11292,7 @@ function createHarnessEnv(initialHash) {
   };
   vm.createContext(ctx);
   for (const s of scriptSources) vm.runInContext(s.code, ctx, { filename: s.path });
-  return { ctx, AceLab: ctx.window.AceLab, getEl, listeners, calls, hashHistory, backend };
+  return { ctx, AceLab: ctx.window.AceLab, getEl, listeners, calls, hashHistory, backend, getWS: () => lastWS };
 }
 
 async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
@@ -11350,7 +11372,21 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   const tasksIncAfterResolveHTML = getEl('tasks-host').innerHTML;
   assert(!tasksIncAfterResolveHTML.includes('data-task-id='), 'Incidents task filter shows 0 jobs once all incidents have last_severity=0');
   assert(tasksIncAfterResolveHTML.includes('No tasks match the current filter.'), 'Incidents task filter renders empty state when 0 active incident jobs remain');
+
+  // P2-4: incident with resolved=true and last_severity>0 must be treated as inactive everywhere.
+  env.backend.incidents.push({ job_id: 'resolved-sev2-job', last_severity: 2, resolved: true, cooldown_sec: 60, last_fingerprint: 'fp-res-2', last_alerted_at: 1700000200 });
+  await AceLab.loadTasks();
+  await flush(8);
+  assert.strictEqual(AceLab.isIncidentActive(env.backend.incidents[env.backend.incidents.length - 1]), false, 'isIncidentActive returns false when resolved=true even if last_severity>0');
+  assert.strictEqual(getEl('rail-tasks-dot').hidden, true, 'rail-tasks-dot stays hidden for resolved=true incident with last_severity>0');
+  assert.strictEqual(getEl('bnav-tasks-badge').hidden, true, 'bnav-tasks-badge stays hidden for resolved=true incident with last_severity>0');
+  const resolvedSev2HTML = getEl('tasks-host').innerHTML;
+  assert(/data-incident-job-id="resolved-sev2-job"[\s\S]*?<span class="status-pill ok">Resolved<\/span>/.test(resolvedSev2HTML), 'resolved=true incident with last_severity>0 renders Resolved pill');
+  assert(!resolvedSev2HTML.includes('data-action="resolve-incident" data-job-id="resolved-sev2-job"'), 'resolved=true incident with last_severity>0 omits Resolve button');
+  env.backend.incidents.pop();
   clickAction({ action: 'tasks-set-filter', filter: 'all' });
+  await AceLab.loadTasks();
+  await flush(8);
 
   clickAction({ action: 'toggle-task-enabled', taskId: 'nightly-audit' });
   await flush(14);
@@ -11388,6 +11424,17 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert.strictEqual(getEl('task-edit-schedule').value, 'bad-cron-expr', '422 save-task-config preserves user-typed schedule input');
   assert.strictEqual(getEl('task-edit-desc').value, 'Unsaved task description draft', '422 save-task-config preserves user-typed description input');
   assert.strictEqual(AceLab.state.editingTaskId, 'nightly-audit', '422 save-task-config keeps task config editor open');
+
+  // P2-3: formatCronSchedule and #task-schedule-preview must reject non-5-field / out-of-range expressions that ValidateCronSchedule rejects with 422.
+  assert.notStrictEqual(AceLab.formatCronSchedule('@daily'), 'Every day', 'formatCronSchedule("@daily") does not return "Every day"');
+  for (const invalidCron of ['@daily', '@hourly', '@weekly', '@monthly', '@yearly', '@every 15m', '0 3 * * MON', '60 3 * * *', '0 24 * * *', '0 3 * * 8', '*/0 * * * *']) {
+    assert.strictEqual(AceLab.formatCronSchedule(invalidCron), invalidCron, 'formatCronSchedule returns raw expression for backend-invalid schedule: ' + invalidCron);
+  }
+  assert.strictEqual(AceLab.formatCronSchedule('30 9 * * 1'), 'Every week 09:30', 'formatCronSchedule translates valid numeric weekday 5-field cron');
+  assert.strictEqual(AceLab.formatCronSchedule('0 * * * *'), 'Every hour', 'formatCronSchedule translates valid hourly 5-field cron');
+  getEl('task-edit-schedule').value = '@daily';
+  inputHandlers.forEach(fn => fn({ target: { id: 'task-edit-schedule', value: '@daily' } }));
+  assert.strictEqual(getEl('task-schedule-preview').textContent, '@daily', '#task-schedule-preview does not preview @daily as Every day');
 
   getEl('task-edit-schedule').value = '*/15 * * * *';
   inputHandlers.forEach(fn => fn({ target: { id: 'task-edit-schedule', value: '*/15 * * * *' } }));
@@ -11626,6 +11673,104 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert(getEl('toast').innerHTML.includes('Profile reset to config defaults'), 'profile-reset shows toast');
   assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 75, 'profile-reset restores baseline handoff_threshold_pct');
   assert(!getEl('profiles-host').innerHTML.includes('data-action="profile-reset"'), 'Reset button hides after override reset');
+
+  // P2-1: in-flight profile save preserves saving state across mutations and profile switches.
+  let releaseProfilePatch = null;
+  env.backend.profilePatchDefer = () => new Promise((resolve) => { releaseProfilePatch = resolve; });
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.handoff_threshold_pct' }, type: 'number', value: '84' } }));
+  clickAction({ action: 'profile-save' });
+  await flush(4);
+  assert.strictEqual(AceLab.state.profileSaveState, 'saving', 'in-flight profile-save sets profileSaveState=saving');
+  assert(typeof releaseProfilePatch === 'function', 'profile-save PATCH is in flight');
+
+  // Attempting toggle, seg, or field mutations while save is in flight must not clear saving state or mutate draft.
+  clickAction({ action: 'profile-toggle', profileField: 'edit_strategy.block_shell_file_mutation' });
+  clickAction({ action: 'profile-seg', profileField: 'workflow_policy.review_strictness', val: 'standard' });
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.handoff_threshold_pct' }, type: 'number', value: '91' } }));
+  assert.strictEqual(AceLab.state.profileSaveState, 'saving', 'mutations during in-flight save do not reset profileSaveState to idle');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 84, 'field mutation ignored while save is in flight');
+  const inFlightBarSaveMatch = getEl('profile-save-bar').innerHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(inFlightBarSaveMatch && /\bdisabled\b/.test(inFlightBarSaveMatch[0]) && getEl('profile-save-bar').innerHTML.includes('Saving…'), 'save bar remains Saving… with disabled Save button during in-flight save');
+
+  // Switching to another profile clears saving state for that profile, and switching back restores saving state.
+  clickAction({ action: 'select-profile', profileId: 'base-coding' });
+  assert.strictEqual(AceLab.state.selectedProfileId, 'base-coding', 'select-profile switches to base-coding while prof-primary save is in flight');
+  assert.strictEqual(AceLab.state.profileSaveState, 'idle', 'select-profile sets profileSaveState=idle for non-saving profile');
+  clickAction({ action: 'select-profile', profileId: 'prof-primary' });
+  assert.strictEqual(AceLab.state.selectedProfileId, 'prof-primary', 'select-profile switches back to in-flight prof-primary');
+  assert.strictEqual(AceLab.state.profileSaveState, 'saving', 'select-profile restores profileSaveState=saving for in-flight profile');
+  const returnedSavingHTML = getEl('profiles-host').innerHTML;
+  const returnedSaveBtnMatch = returnedSavingHTML.match(/<button[^>]*data-action="profile-save"[^>]*>/);
+  assert(returnedSaveBtnMatch && /\bdisabled\b/.test(returnedSaveBtnMatch[0]) && returnedSavingHTML.includes('Saving…'), 'returning to in-flight profile renders disabled Save button and Saving…');
+
+  env.backend.profilePatchDefer = null;
+  releaseProfilePatch();
+  await flush(14);
+  assert.strictEqual(AceLab.state.profileSaveState, 'saved', 'resolving in-flight save transitions profileSaveState to saved');
+  assert.strictEqual(AceLab.state.profileDirty, false, 'resolving in-flight save clears profileDirty');
+  assert(getEl('profiles-host').innerHTML.includes('Customized'), 'resolving in-flight save renders Customized badge');
+  clickAction({ action: 'profile-reset' });
+  await flush(14);
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 75, 'cleanup reset restores prof-primary baseline');
+
+  // P1-1: unsaved profile edits (state.profileDirty=true) or focused form controls inside #profiles-host
+  // must prevent loadOps(), loadProfiles(), and WS settings_updated from overwriting #profiles-host.innerHTML.
+  const ws = env.getWS();
+  assert(ws && typeof ws.emitMessage === 'function', 'WS client connected for settings_updated regression test');
+
+  inputHandlers.forEach(fn => fn({ target: { dataset: { profileField: 'context_policy.handoff_threshold_pct' }, type: 'number', value: '88' } }));
+  assert.strictEqual(AceLab.state.profileDirty, true, 'P1-1 dirty setup sets profileDirty=true');
+  const profRendersBeforeDirty = getEl('profiles-host')._innerHTMLSetCount;
+  const profHTMLBeforeDirty = getEl('profiles-host').innerHTML;
+  await AceLab.loadOps();
+  await flush(8);
+  assert.strictEqual(getEl('profiles-host')._innerHTMLSetCount, profRendersBeforeDirty, 'loadOps() does not overwrite #profiles-host.innerHTML when profileDirty=true');
+  await AceLab.loadProfiles();
+  await flush(8);
+  assert.strictEqual(getEl('profiles-host')._innerHTMLSetCount, profRendersBeforeDirty, 'loadProfiles() does not overwrite #profiles-host.innerHTML when profileDirty=true');
+  env.backend.settingsRevision++;
+  ws.emitMessage({
+    type: 'event',
+    seq: 0,
+    kind: 'settings_updated',
+    payload: JSON.stringify({ revision: env.backend.settingsRevision, settings: env.backend.settings })
+  });
+  await flush(14);
+  assert.strictEqual(AceLab.state.settingsRevision, env.backend.settingsRevision, 'WS settings_updated frame was processed while profileDirty=true');
+  assert.strictEqual(getEl('profiles-host')._innerHTMLSetCount, profRendersBeforeDirty, 'WS settings_updated does not overwrite #profiles-host.innerHTML when profileDirty=true');
+  assert.strictEqual(getEl('profiles-host').innerHTML, profHTMLBeforeDirty, '#profiles-host.innerHTML preserved byte-for-byte across loadOps/loadProfiles/WS settings_updated while dirty');
+  assert.strictEqual(AceLab.state.profileDraft.context_policy.handoff_threshold_pct, 88, 'unsaved profileDraft value preserved across background refreshes');
+  clickAction({ action: 'profile-discard' });
+  assert.strictEqual(AceLab.state.profileDirty, false, 'profile-discard clears profileDirty before focused-control check');
+
+  const focusedProfileInput = makeEl('profile-focus-probe', 'input');
+  focusedProfileInput.closest = (sel) => sel === '#profiles-host' ? getEl('profiles-host') : null;
+  env.ctx.document.activeElement = focusedProfileInput;
+  assert.strictEqual(AceLab.hasActiveInlineEditor('profiles'), true, 'focused input inside #profiles-host marks inline editor active');
+  const profRendersBeforeFocus = getEl('profiles-host')._innerHTMLSetCount;
+  const profHTMLBeforeFocus = getEl('profiles-host').innerHTML;
+  await AceLab.loadOps();
+  await flush(8);
+  assert.strictEqual(getEl('profiles-host')._innerHTMLSetCount, profRendersBeforeFocus, 'loadOps() does not overwrite #profiles-host.innerHTML when a control inside #profiles-host is focused');
+  await AceLab.loadProfiles();
+  await flush(8);
+  assert.strictEqual(getEl('profiles-host')._innerHTMLSetCount, profRendersBeforeFocus, 'loadProfiles() does not overwrite #profiles-host.innerHTML when a control inside #profiles-host is focused');
+  env.backend.settingsRevision++;
+  ws.emitMessage({
+    type: 'event',
+    seq: 0,
+    kind: 'settings_updated',
+    payload: JSON.stringify({ revision: env.backend.settingsRevision, settings: env.backend.settings })
+  });
+  await flush(14);
+  assert.strictEqual(AceLab.state.settingsRevision, env.backend.settingsRevision, 'WS settings_updated frame was processed while #profiles-host control focused');
+  assert.strictEqual(getEl('profiles-host')._innerHTMLSetCount, profRendersBeforeFocus, 'WS settings_updated does not overwrite #profiles-host.innerHTML when a control inside #profiles-host is focused');
+  assert.strictEqual(getEl('profiles-host').innerHTML, profHTMLBeforeFocus, '#profiles-host.innerHTML preserved byte-for-byte across loadOps/loadProfiles/WS settings_updated while focused');
+  env.ctx.document.activeElement = null;
+  assert.strictEqual(AceLab.hasActiveInlineEditor('profiles'), false, 'clearing activeElement marks profiles inline editor inactive');
+  await AceLab.loadProfiles();
+  await flush(8);
+  assert.strictEqual(getEl('profiles-host')._innerHTMLSetCount, profRendersBeforeFocus + 1, 'loadProfiles() resumes rendering #profiles-host once editor is neither dirty nor focused');
 
   clickAction({ action: 'profiles-subtab', subtab: 'engines' });
   const enginesHTML = getEl('profiles-host').innerHTML;

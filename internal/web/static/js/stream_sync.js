@@ -1358,7 +1358,8 @@
       }
     }
     if (state.view === 'profiles' && typeof AceLab.renderProfilesView === 'function') {
-      AceLab.renderProfilesView();
+      const editorBusy = typeof AceLab.hasActiveInlineEditor === 'function' && AceLab.hasActiveInlineEditor('profiles');
+      if (!editorBusy) AceLab.renderProfilesView();
     }
     return data;
   }
@@ -1390,7 +1391,7 @@
     } else if (state.view === 'knowledge' && typeof AceLab.renderKnowledgeView === 'function') {
       if (!editorBusy) AceLab.renderKnowledgeView();
     } else if (state.view === 'profiles' && typeof AceLab.renderProfilesView === 'function') {
-      AceLab.renderProfilesView();
+      if (!editorBusy) AceLab.renderProfilesView();
     } else if (state.view === 'ops' && typeof AceLab.renderOpsView === 'function') {
       AceLab.renderOpsView();
     }
@@ -1678,11 +1679,13 @@
           } else if (state.view === 'knowledge' && typeof AceLab.renderKnowledgeView === 'function') {
             if (!editorBusy) AceLab.renderKnowledgeView();
           } else if (state.view === 'profiles') {
-            if (typeof AceLab.renderProfilesView === 'function') {
-              AceLab.renderProfilesView();
-            }
-            if (typeof AceLab.loadProfiles === 'function') {
-              Promise.resolve(AceLab.loadProfiles()).catch(() => {});
+            if (!editorBusy) {
+              if (typeof AceLab.renderProfilesView === 'function') {
+                AceLab.renderProfilesView();
+              }
+              if (typeof AceLab.loadProfiles === 'function') {
+                Promise.resolve(AceLab.loadProfiles()).catch(() => {});
+              }
             }
           }
           return;
