@@ -51,7 +51,7 @@
     const head = m[1];
     let view = head;
     if (head === 'ops') {
-      view = 'tasks';
+      view = (AceLab.views && AceLab.views.tasks) ? 'tasks' : 'ops';
     } else if (head.startsWith('knowledge')) {
       view = 'knowledge';
     } else if (head.startsWith('profiles')) {
@@ -73,7 +73,7 @@
       if (typeof window === 'undefined' || !window || !window.history || typeof window.history.replaceState !== 'function') {
         return;
       }
-      const view = v === 'ops' ? 'tasks' : v;
+      const view = (v === 'ops' && AceLab.views && AceLab.views.tasks) ? 'tasks' : v;
       let section = null;
       let subtab = null;
       let profileId = null;
@@ -123,7 +123,7 @@
   }
 
   function switchView(v, opts) {
-    if (v === 'ops') v = 'tasks';
+    if (v === 'ops' && AceLab.views && AceLab.views.tasks) v = 'tasks';
     const options = opts && typeof opts === 'object' ? opts : {};
     if (typeof AceLab.closePopover === 'function') AceLab.closePopover(false);
     const prevView = state.view;
