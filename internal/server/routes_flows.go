@@ -8,16 +8,20 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 func (s *Server) registerFlowRoutes() {
 	s.mux.HandleFunc("GET /api/v1/flows", s.handleListFlows)
 	s.mux.HandleFunc("POST /api/v1/flows", s.handleCreateFlow)
 	s.mux.HandleFunc("GET /api/v1/flows/{run_id}", s.handleGetFlow)
+	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes", s.handleAddFlowNodes)
+	s.mux.HandleFunc("GET /api/v1/flows/{run_id}/nodes/{node_id}", s.handleGetFlowNodeDetail)
 	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/cancel", s.handleCancelFlow)
 	s.mux.HandleFunc("DELETE /api/v1/flows/{run_id}", s.handleDeleteFlow)
 	s.mux.HandleFunc("POST /api/v1/flows/{run_id}/nodes/{node_id}/steer", s.handleSteerFlowNode)
@@ -123,7 +127,8 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 			SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
 			       n.lock_class, COALESCE(m.backend, ''), n.resource_lock, n.title, n.prompt_spec,
 			       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
-			       n.completed_order, n.error_summary, n.updated_at
+			       n.completed_order, n.error_summary, n.updated_at,
+			       m.started_at, m.finished_at, m.exit_code, COALESCE(m.git_branch, '')
 			FROM flow_nodes n
 			LEFT JOIN flow_node_meta m ON m.run_id = n.run_id AND m.node_id = n.id
 			WHERE n.run_id IN (` + placeholders + `)
@@ -136,7 +141,8 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 			SELECT n.id, n.run_id, n.wave_index, n.node_kind, n.project_id, n.repo_path, n.worktree_path,
 			       n.lock_class, '', n.resource_lock, n.title, n.prompt_spec,
 			       n.worker_session_id, n.status, n.resolution_state, n.consecutive_gate_failures,
-			       n.completed_order, n.error_summary, n.updated_at
+			       n.completed_order, n.error_summary, n.updated_at,
+			       NULL, NULL, NULL, ''
 			FROM flow_nodes n
 			WHERE n.run_id IN (` + placeholders + `)
 			ORDER BY CASE WHEN n.completed_order IS NULL THEN 1 ELSE 0 END ASC,
@@ -151,12 +157,13 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 	for nrows.Next() {
 		var fn flowNodeJSON
 		var projID, repoPath, wtPath, resLock, workerSID, errSum sql.NullString
-		var compOrder sql.NullInt64
+		var compOrder, startedAt, finishedAt, exitCode sql.NullInt64
 		if serr := nrows.Scan(
 			&fn.ID, &fn.RunID, &fn.WaveIndex, &fn.Kind, &projID, &repoPath, &wtPath,
 			&fn.LockClass, &fn.Backend, &resLock, &fn.Title, &fn.PromptSpec,
 			&workerSID, &fn.Status, &fn.ResolutionState, &fn.ConsecutiveGateFailures,
 			&compOrder, &errSum, &fn.UpdatedAt,
+			&startedAt, &finishedAt, &exitCode, &fn.GitBranch,
 		); serr != nil {
 			cerr := nrows.Close()
 			return nil, errors.Join(serr, cerr)
@@ -177,7 +184,19 @@ func (s *Server) listFlowsWithGraph(ctx context.Context) ([]flowRunJSON, error) 
 			fn.CompletedOrder = &v
 		}
 		if errSum.Valid {
-			fn.ErrorSummary = errSum.String
+			fn.ErrorSummary = procutil.ScrubSecrets(errSum.String)
+		}
+		if startedAt.Valid && startedAt.Int64 > 0 {
+			v := startedAt.Int64
+			fn.StartedAt = &v
+		}
+		if finishedAt.Valid && finishedAt.Int64 > 0 {
+			v := finishedAt.Int64
+			fn.FinishedAt = &v
+		}
+		if exitCode.Valid {
+			v := int(exitCode.Int64)
+			fn.ExitCode = &v
 		}
 		if idx, ok := idxByID[fn.RunID]; ok {
 			runs[idx].Nodes = append(runs[idx].Nodes, fn)
@@ -256,25 +275,33 @@ type flowEdgeJSON struct {
 }
 
 type flowNodeJSON struct {
-	ID                      string  `json:"id"`
-	RunID                   string  `json:"run_id"`
-	WaveIndex               int     `json:"wave_index"`
-	Kind                    string  `json:"kind"`
-	ProjectID               *string `json:"project_id"`
-	RepoPath                string  `json:"repo_path,omitempty"`
-	WorktreePath            string  `json:"worktree_path,omitempty"`
-	LockClass               string  `json:"lock_class"`
-	Backend                 string  `json:"backend,omitempty"`
-	ResourceLock            string  `json:"resource_lock,omitempty"`
-	Title                   string  `json:"title"`
-	PromptSpec              string  `json:"prompt_spec"`
-	WorkerSessionID         *string `json:"worker_session_id,omitempty"`
-	Status                  string  `json:"status"`
-	ResolutionState         string  `json:"resolution_state"`
-	ConsecutiveGateFailures int     `json:"consecutive_gate_failures"`
-	CompletedOrder          *int64  `json:"completed_order,omitempty"`
-	ErrorSummary            string  `json:"error_summary,omitempty"`
-	UpdatedAt               int64   `json:"updated_at"`
+	ID                      string            `json:"id"`
+	RunID                   string            `json:"run_id"`
+	WaveIndex               int               `json:"wave_index"`
+	Kind                    string            `json:"kind"`
+	ProjectID               *string           `json:"project_id"`
+	RepoPath                string            `json:"repo_path,omitempty"`
+	WorktreePath            string            `json:"worktree_path,omitempty"`
+	LockClass               string            `json:"lock_class"`
+	Backend                 string            `json:"backend,omitempty"`
+	ResourceLock            string            `json:"resource_lock,omitempty"`
+	Title                   string            `json:"title"`
+	PromptSpec              string            `json:"prompt_spec"`
+	WorkerSessionID         *string           `json:"worker_session_id,omitempty"`
+	Status                  string            `json:"status"`
+	ResolutionState         string            `json:"resolution_state"`
+	ConsecutiveGateFailures int               `json:"consecutive_gate_failures"`
+	CompletedOrder          *int64            `json:"completed_order,omitempty"`
+	ErrorSummary            string            `json:"error_summary,omitempty"`
+	UpdatedAt               int64             `json:"updated_at"`
+	StartedAt               *int64            `json:"started_at,omitempty"`
+	FinishedAt              *int64            `json:"finished_at,omitempty"`
+	ExitCode                *int              `json:"exit_code,omitempty"`
+	OutputExcerpt           string            `json:"output_excerpt,omitempty"`
+	GitBranch               string            `json:"git_branch,omitempty"`
+	ReviewVerdictJSON       string            `json:"review_verdict_json,omitempty"`
+	Argv                    []string          `json:"argv,omitempty"`
+	Env                     map[string]string `json:"env,omitempty"`
 }
 
 type flowRunJSON struct {
@@ -291,7 +318,79 @@ type flowRunJSON struct {
 	Edges            []flowEdgeJSON `json:"edges"`
 }
 
+var flowNodeSafeEnvKeys = map[string]bool{
+	"CI":       true,
+	"TERM":     true,
+	"LANG":     true,
+	"LC_ALL":   true,
+	"TZ":       true,
+	"GOFLAGS":  true,
+	"NO_COLOR": true,
+}
+
+func isSensitiveFlowCLIFlag(arg string) bool {
+	switch strings.ToLower(strings.TrimSpace(arg)) {
+	case "--token", "--password", "--api-key", "--secret":
+		return true
+	default:
+		return false
+	}
+}
+
+func scrubFlowNodeArgv(argv []string) []string {
+	if len(argv) == 0 {
+		return nil
+	}
+	out := make([]string, len(argv))
+	redactNext := false
+	for i, arg := range argv {
+		if redactNext {
+			if arg != "" {
+				out[i] = "[REDACTED]"
+			} else {
+				out[i] = ""
+			}
+			redactNext = false
+			continue
+		}
+		out[i] = procutil.ScrubSecrets(arg)
+		if isSensitiveFlowCLIFlag(arg) {
+			redactNext = true
+		}
+	}
+	return out
+}
+
+func redactFlowNodeEnv(env map[string]string) map[string]string {
+	if len(env) == 0 {
+		return nil
+	}
+	out := make(map[string]string, len(env))
+	for k, v := range env {
+		if flowNodeSafeEnvKeys[k] {
+			out[k] = procutil.ScrubSecrets(v)
+		} else {
+			out[k] = "[REDACTED]"
+		}
+	}
+	return out
+}
+
 func toFlowNodeJSON(n flow.NodeView) flowNodeJSON {
+	var startedAt, finishedAt *int64
+	if n.StartedAt > 0 {
+		v := n.StartedAt
+		startedAt = &v
+	}
+	if n.FinishedAt > 0 {
+		v := n.FinishedAt
+		finishedAt = &v
+	}
+	var exitCode *int
+	if n.ExitCode != nil {
+		v := *n.ExitCode
+		exitCode = &v
+	}
 	return flowNodeJSON{
 		ID:                      n.ID,
 		RunID:                   n.RunID,
@@ -310,8 +409,16 @@ func toFlowNodeJSON(n flow.NodeView) flowNodeJSON {
 		ResolutionState:         n.ResolutionState,
 		ConsecutiveGateFailures: n.ConsecutiveGateFailures,
 		CompletedOrder:          n.CompletedOrder,
-		ErrorSummary:            n.ErrorSummary,
+		ErrorSummary:            procutil.ScrubSecrets(n.ErrorSummary),
 		UpdatedAt:               n.UpdatedAt,
+		StartedAt:               startedAt,
+		FinishedAt:              finishedAt,
+		ExitCode:                exitCode,
+		OutputExcerpt:           procutil.ScrubSecrets(n.OutputExcerpt),
+		GitBranch:               n.GitBranch,
+		ReviewVerdictJSON:       n.ReviewVerdictJSON,
+		Argv:                    scrubFlowNodeArgv(n.Argv),
+		Env:                     redactFlowNodeEnv(n.Env),
 	}
 }
 
@@ -433,34 +540,82 @@ func (s *Server) lookupProjectRootPath(pid string, projMap map[string]projectVie
 	return "", false
 }
 
+type flowNodeReqSpec struct {
+	ID           string            `json:"id"`
+	Kind         string            `json:"kind"`
+	ProjectID    string            `json:"project_id"`
+	RepoPath     string            `json:"repo_path"`
+	LockClass    string            `json:"lock_class"`
+	Backend      string            `json:"backend"`
+	Title        string            `json:"title"`
+	PromptSpec   string            `json:"prompt_spec"`
+	Argv         []string          `json:"argv"`
+	Env          map[string]string `json:"env"`
+	ResourceLock string            `json:"resource_lock"`
+	DependsOn    []string          `json:"depends_on"`
+}
+
+type flowEdgeReqSpec struct {
+	From string `json:"from"`
+	To   string `json:"to"`
+}
+
+func (s *Server) buildValidatedFlowNodeSpecs(w http.ResponseWriter, reqNodes []flowNodeReqSpec, defaultProjectID *string, projMap map[string]projectView) ([]flow.NodeSpec, bool) {
+	nodes := make([]flow.NodeSpec, len(reqNodes))
+	for i, n := range reqNodes {
+		pid := strings.TrimSpace(n.ProjectID)
+		if pid == "" && defaultProjectID != nil && strings.TrimSpace(*defaultProjectID) != "" {
+			pid = strings.TrimSpace(*defaultProjectID)
+		}
+		var projRoot string
+		if pid != "" {
+			rootPath, ok := s.lookupProjectRootPath(pid, projMap)
+			if !ok {
+				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("node %q references unknown project_id %q", n.ID, pid))
+				return nil, false
+			}
+			projRoot = rootPath
+		}
+		repoPath := strings.TrimSpace(n.RepoPath)
+		if repoPath == "" && projRoot != "" {
+			repoPath = projRoot
+		}
+		if repoPath != "" && !s.isAllowedRepoPathWithProjects(repoPath, projMap) {
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_repo_path", fmt.Sprintf("node %q repo_path must match a configured project or managed worktree", n.ID))
+			return nil, false
+		}
+		nodes[i] = flow.NodeSpec{
+			ID:           n.ID,
+			Kind:         n.Kind,
+			ProjectID:    pid,
+			RepoPath:     repoPath,
+			LockClass:    n.LockClass,
+			Backend:      n.Backend,
+			Title:        n.Title,
+			PromptSpec:   n.PromptSpec,
+			Argv:         n.Argv,
+			Env:          n.Env,
+			ResourceLock: n.ResourceLock,
+			DependsOn:    n.DependsOn,
+		}
+	}
+	return nodes, true
+}
+
 func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 	if s.flow == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
 		return
 	}
 	var req struct {
-		ID               string   `json:"id"`
-		PrimaryProjectID *string  `json:"primary_project_id"`
-		LinkedProjectIDs []string `json:"linked_project_ids"`
-		OriginSessionID  *string  `json:"origin_session_id"`
-		Title            string   `json:"title"`
-		Start            bool     `json:"start"`
-		Nodes            []struct {
-			ID           string   `json:"id"`
-			Kind         string   `json:"kind"`
-			ProjectID    string   `json:"project_id"`
-			RepoPath     string   `json:"repo_path"`
-			LockClass    string   `json:"lock_class"`
-			Backend      string   `json:"backend"`
-			Title        string   `json:"title"`
-			PromptSpec   string   `json:"prompt_spec"`
-			ResourceLock string   `json:"resource_lock"`
-			DependsOn    []string `json:"depends_on"`
-		} `json:"nodes"`
-		Edges []struct {
-			From string `json:"from"`
-			To   string `json:"to"`
-		} `json:"edges"`
+		ID               string            `json:"id"`
+		PrimaryProjectID *string           `json:"primary_project_id"`
+		LinkedProjectIDs []string          `json:"linked_project_ids"`
+		OriginSessionID  *string           `json:"origin_session_id"`
+		Title            string            `json:"title"`
+		Start            bool              `json:"start"`
+		Nodes            []flowNodeReqSpec `json:"nodes"`
+		Edges            []flowEdgeReqSpec `json:"edges"`
 	}
 	if !decodeStrictJSON(w, r, &req, false) {
 		return
@@ -517,41 +672,9 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 		req.ID = trimmedID
 	}
 
-	nodes := make([]flow.NodeSpec, len(req.Nodes))
-	for i, n := range req.Nodes {
-		pid := strings.TrimSpace(n.ProjectID)
-		if pid == "" && req.PrimaryProjectID != nil && strings.TrimSpace(*req.PrimaryProjectID) != "" {
-			pid = strings.TrimSpace(*req.PrimaryProjectID)
-		}
-		var projRoot string
-		if pid != "" {
-			rootPath, ok := s.lookupProjectRootPath(pid, projMap)
-			if !ok {
-				writeJSONError(w, http.StatusUnprocessableEntity, "unknown_project", fmt.Sprintf("node %q references unknown project_id %q", n.ID, pid))
-				return
-			}
-			projRoot = rootPath
-		}
-		repoPath := strings.TrimSpace(n.RepoPath)
-		if repoPath == "" && projRoot != "" {
-			repoPath = projRoot
-		}
-		if repoPath != "" && !s.isAllowedRepoPathWithProjects(repoPath, projMap) {
-			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_repo_path", fmt.Sprintf("node %q repo_path must match a configured project or managed worktree", n.ID))
-			return
-		}
-		nodes[i] = flow.NodeSpec{
-			ID:           n.ID,
-			Kind:         n.Kind,
-			ProjectID:    pid,
-			RepoPath:     repoPath,
-			LockClass:    n.LockClass,
-			Backend:      n.Backend,
-			Title:        n.Title,
-			PromptSpec:   n.PromptSpec,
-			ResourceLock: n.ResourceLock,
-			DependsOn:    n.DependsOn,
-		}
+	nodes, ok := s.buildValidatedFlowNodeSpecs(w, req.Nodes, req.PrimaryProjectID, projMap)
+	if !ok {
+		return
 	}
 	edges := make([]flow.EdgeSpec, len(req.Edges))
 	for i, e := range req.Edges {
@@ -595,6 +718,75 @@ func (s *Server) handleCreateFlow(w http.ResponseWriter, r *http.Request) {
 	s.writeJSON(w, http.StatusCreated, toFlowRunJSON(rv))
 }
 
+func (s *Server) handleAddFlowNodes(w http.ResponseWriter, r *http.Request) {
+	if s.flow == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
+		return
+	}
+	var req struct {
+		Nodes []flowNodeReqSpec `json:"nodes"`
+		Edges []flowEdgeReqSpec `json:"edges"`
+		Start *bool             `json:"start"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	start := true
+	if req.Start != nil {
+		start = *req.Start
+	}
+	if start && s.IsDraining() {
+		writeJSONError(w, http.StatusServiceUnavailable, "draining", "server is draining; refusing new flow node start")
+		return
+	}
+	ctx := r.Context()
+	runID := r.PathValue("run_id")
+	projMap, _, err := s.loadProjectMap(ctx)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	existingRun, err := s.flow.GetRun(ctx, runID)
+	if err != nil {
+		if errors.Is(err, flow.ErrFlowRunNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "flow_error", err.Error())
+		return
+	}
+	nodes, ok := s.buildValidatedFlowNodeSpecs(w, req.Nodes, existingRun.PrimaryProjectID, projMap)
+	if !ok {
+		return
+	}
+	edges := make([]flow.EdgeSpec, len(req.Edges))
+	for i, e := range req.Edges {
+		edges[i] = flow.EdgeSpec{From: e.From, To: e.To}
+	}
+	rv, injectedLive, err := s.flow.AddNodes(ctx, runID, nodes, edges)
+	if err != nil {
+		switch {
+		case errors.Is(err, flow.ErrFlowRunNotFound):
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, flow.ErrInvalidNodeState):
+			writeJSONError(w, http.StatusConflict, "invalid_node_state", err.Error())
+		case errors.Is(err, flow.ErrFlowCycleDetected):
+			writeJSONError(w, http.StatusUnprocessableEntity, "cycle_detected", err.Error())
+		case errors.Is(err, flow.ErrInvalidNodeSpec):
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_node_spec", err.Error())
+		case strings.Contains(err.Error(), "UNIQUE constraint failed"):
+			writeJSONError(w, http.StatusConflict, "already_exists", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "flow_error", err.Error())
+		}
+		return
+	}
+	if start && !injectedLive {
+		s.launchResumeFlowAsync(runID)
+	}
+	s.writeJSON(w, http.StatusCreated, toFlowRunJSON(rv))
+}
+
 func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 	if s.flow == nil {
 		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
@@ -611,6 +803,313 @@ func (s *Server) handleGetFlow(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, toFlowRunJSON(rv))
+}
+
+type flowNodeNeighborView struct {
+	ID              string `json:"id"`
+	Title           string `json:"title"`
+	Kind            string `json:"kind"`
+	Status          string `json:"status"`
+	ResolutionState string `json:"resolution_state"`
+	WaveIndex       int    `json:"wave_index"`
+}
+
+type flowNodeWorkerSessionView struct {
+	ID              string `json:"id"`
+	Title           string `json:"title"`
+	EngineID        string `json:"engine_id"`
+	ModelID         string `json:"model_id"`
+	Effort          string `json:"effort"`
+	AttentionState  string `json:"attention_state"`
+	TurnCount       int    `json:"turn_count"`
+	ContextUsagePct int    `json:"context_usage_pct"`
+	WorktreePath    string `json:"worktree_path"`
+	UpdatedAt       int64  `json:"updated_at"`
+}
+
+type flowNodeEventView struct {
+	Seq         int64  `json:"seq"`
+	SessionID   string `json:"session_id"`
+	TurnSeq     int    `json:"turn_seq"`
+	Kind        string `json:"kind"`
+	SummaryText string `json:"summary_text"`
+	CreatedAt   int64  `json:"created_at"`
+}
+
+type flowNodeDetailResponse struct {
+	Node            flowNodeJSON               `json:"node"`
+	Run             flowSummaryView            `json:"run"`
+	UpstreamNodes   []flowNodeNeighborView     `json:"upstream_nodes"`
+	DownstreamNodes []flowNodeNeighborView     `json:"downstream_nodes"`
+	WorkerSession   *flowNodeWorkerSessionView `json:"worker_session,omitempty"`
+	RecentEvents    []flowNodeEventView        `json:"recent_events"`
+	ChangedFiles    []string                   `json:"changed_files"`
+	GitBranch       string                     `json:"git_branch,omitempty"`
+}
+
+func (s *Server) queryFlowNodeWorkerSession(ctx context.Context, candidates []string) (*flowNodeWorkerSessionView, string, error) {
+	if len(candidates) == 0 {
+		return nil, "", nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(candidates)), ",")
+	args := make([]any, len(candidates))
+	for i, c := range candidates {
+		args[i] = c
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT id, title, engine_id, model_id, effort, attention_state, turn_count, context_usage_pct, worktree_path, COALESCE(git_branch, ''), updated_at
+		FROM sessions
+		WHERE id IN (`+placeholders+`);`,
+		args...,
+	)
+	if err != nil {
+		return nil, "", fmt.Errorf("server: query flow node worker session: %w", err)
+	}
+	type matchedSession struct {
+		view      flowNodeWorkerSessionView
+		gitBranch string
+	}
+	byID := make(map[string]matchedSession, len(candidates))
+	for rows.Next() {
+		var ms matchedSession
+		if serr := rows.Scan(
+			&ms.view.ID, &ms.view.Title, &ms.view.EngineID, &ms.view.ModelID, &ms.view.Effort,
+			&ms.view.AttentionState, &ms.view.TurnCount, &ms.view.ContextUsagePct,
+			&ms.view.WorktreePath, &ms.gitBranch, &ms.view.UpdatedAt,
+		); serr != nil {
+			cerr := rows.Close()
+			return nil, "", errors.Join(serr, cerr)
+		}
+		byID[ms.view.ID] = ms
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, "", errors.Join(rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, "", cerr
+	}
+	for _, cid := range candidates {
+		if ms, ok := byID[cid]; ok {
+			v := ms.view
+			return &v, ms.gitBranch, nil
+		}
+	}
+	return nil, "", nil
+}
+
+func (s *Server) queryFlowNodeRecentEvents(ctx context.Context, candidates []string) ([]flowNodeEventView, error) {
+	out := []flowNodeEventView{}
+	if len(candidates) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(candidates)), ",")
+	args := make([]any, len(candidates))
+	for i, c := range candidates {
+		args[i] = c
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT seq, session_id, turn_seq, kind, summary_text, created_at
+		FROM events
+		WHERE session_id IN (`+placeholders+`)
+		ORDER BY seq DESC
+		LIMIT 15;`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("server: query flow node recent events: %w", err)
+	}
+	for rows.Next() {
+		var ev flowNodeEventView
+		if serr := rows.Scan(&ev.Seq, &ev.SessionID, &ev.TurnSeq, &ev.Kind, &ev.SummaryText, &ev.CreatedAt); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(serr, cerr)
+		}
+		ev.SummaryText = procutil.ScrubSecrets(ev.SummaryText)
+		out = append(out, ev)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, cerr
+	}
+	slices.Reverse(out)
+	return out, nil
+}
+
+func (s *Server) queryFlowNodeChangedFiles(ctx context.Context, candidates []string) ([]string, error) {
+	out := []string{}
+	if len(candidates) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(candidates)), ",")
+	args := make([]any, len(candidates))
+	for i, c := range candidates {
+		args[i] = c
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT changed_files_text
+		FROM checkpoints
+		WHERE session_id IN (`+placeholders+`)
+		ORDER BY turn_seq ASC, session_id ASC;`,
+		args...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("server: query flow node changed files: %w", err)
+	}
+	seen := make(map[string]bool)
+	for rows.Next() {
+		var raw string
+		if serr := rows.Scan(&raw); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(serr, cerr)
+		}
+		for _, part := range strings.FieldsFunc(raw, func(r rune) bool {
+			return r == '\n' || r == '\r' || r == ','
+		}) {
+			f := strings.TrimSpace(part)
+			if f == "" || seen[f] {
+				continue
+			}
+			seen[f] = true
+			out = append(out, f)
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(rerr, cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, cerr
+	}
+	return out, nil
+}
+
+func (s *Server) handleGetFlowNodeDetail(w http.ResponseWriter, r *http.Request) {
+	if s.flow == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "unavailable", "flow engine not configured")
+		return
+	}
+	ctx := r.Context()
+	runID := r.PathValue("run_id")
+	nodeID := r.PathValue("node_id")
+	rv, err := s.flow.GetRun(ctx, runID)
+	if err != nil {
+		if errors.Is(err, flow.ErrFlowRunNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "flow_error", err.Error())
+		return
+	}
+
+	var targetNode flow.NodeView
+	found := false
+	nodeByID := make(map[string]flow.NodeView, len(rv.Nodes))
+	for _, n := range rv.Nodes {
+		nodeByID[n.ID] = n
+		if n.ID == nodeID && n.RunID == runID {
+			targetNode = n
+			found = true
+		}
+	}
+	if !found {
+		writeJSONError(w, http.StatusNotFound, "not_found", fmt.Sprintf("flow node %q not found in run %q", nodeID, runID))
+		return
+	}
+
+	upstreamNodes := []flowNodeNeighborView{}
+	downstreamNodes := []flowNodeNeighborView{}
+	seenUp := make(map[string]bool)
+	seenDown := make(map[string]bool)
+	for _, edge := range rv.Edges {
+		if edge.To == nodeID && !seenUp[edge.From] {
+			if src, ok := nodeByID[edge.From]; ok {
+				seenUp[edge.From] = true
+				upstreamNodes = append(upstreamNodes, flowNodeNeighborView{
+					ID:              src.ID,
+					Title:           src.Title,
+					Kind:            src.Kind,
+					Status:          src.Status,
+					ResolutionState: src.ResolutionState,
+					WaveIndex:       src.WaveIndex,
+				})
+			}
+		}
+		if edge.From == nodeID && !seenDown[edge.To] {
+			if dst, ok := nodeByID[edge.To]; ok {
+				seenDown[edge.To] = true
+				downstreamNodes = append(downstreamNodes, flowNodeNeighborView{
+					ID:              dst.ID,
+					Title:           dst.Title,
+					Kind:            dst.Kind,
+					Status:          dst.Status,
+					ResolutionState: dst.ResolutionState,
+					WaveIndex:       dst.WaveIndex,
+				})
+			}
+		}
+	}
+
+	candidates := make([]string, 0, 3)
+	seenCand := make(map[string]bool, 3)
+	addCandidate := func(sid string) {
+		sid = strings.TrimSpace(sid)
+		if sid == "" || seenCand[sid] {
+			return
+		}
+		seenCand[sid] = true
+		candidates = append(candidates, sid)
+	}
+	if targetNode.WorkerSessionID != nil {
+		addCandidate(*targetNode.WorkerSessionID)
+	}
+	addCandidate("flow:" + runID + ":" + nodeID)
+	addCandidate("flow:" + runID + ":" + nodeID + "-repair")
+
+	workerSession, workerGitBranch, err := s.queryFlowNodeWorkerSession(ctx, candidates)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	recentEvents, err := s.queryFlowNodeRecentEvents(ctx, candidates)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	changedFiles, err := s.queryFlowNodeChangedFiles(ctx, candidates)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	gitBranch := strings.TrimSpace(targetNode.GitBranch)
+	if gitBranch == "" {
+		gitBranch = strings.TrimSpace(workerGitBranch)
+	}
+
+	s.writeJSON(w, http.StatusOK, flowNodeDetailResponse{
+		Node: toFlowNodeJSON(targetNode),
+		Run: flowSummaryView{
+			ID:               rv.ID,
+			PrimaryProjectID: rv.PrimaryProjectID,
+			OriginSessionID:  rv.OriginSessionID,
+			Title:            rv.Title,
+			CurrentWave:      rv.CurrentWave,
+			TotalWaves:       rv.TotalWaves,
+			Status:           rv.Status,
+			CreatedAt:        rv.CreatedAt,
+			FinishedAt:       rv.FinishedAt,
+		},
+		UpstreamNodes:   upstreamNodes,
+		DownstreamNodes: downstreamNodes,
+		WorkerSession:   workerSession,
+		RecentEvents:    recentEvents,
+		ChangedFiles:    changedFiles,
+		GitBranch:       gitBranch,
+	})
 }
 
 func (s *Server) handleCancelFlow(w http.ResponseWriter, r *http.Request) {

@@ -3,6 +3,7 @@ package server
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"fmt"
 	"image"
@@ -323,6 +324,100 @@ func SeedFixture(ctx context.Context, s *Server) error {
 			}
 			if _, err := s.store.Writer().ExecContext(ctx, `UPDATE flow_nodes SET status = 'done', completed_order = 3, updated_at = ? WHERE run_id = ? AND id = 'preflight-gate';`, nowUnix-120, run2ID); err != nil {
 				return err
+			}
+		}
+
+		// Seed realistic flow_node_meta telemetry for fix-flow-01 and fix-flow-02 Inspector views.
+		type fixtureNodeTelemetry struct {
+			runID         string
+			nodeID        string
+			startedAt     int64
+			finishedAt    int64
+			exitCode      *int
+			outputExcerpt string
+			gitBranch     string
+		}
+		exitZero := 0
+		exitOne := 1
+		telemetryRows := []fixtureNodeTelemetry{
+			{
+				runID:         runID,
+				nodeID:        "plan",
+				startedAt:     nowUnix - 110,
+				finishedAt:    nowUnix - 85,
+				outputExcerpt: "Drafted 5-step release verification plan covering compile, lint, visual tests, and checkpoint publish.",
+				gitBranch:     "ace/flow-fix-flow-01-plan",
+			},
+			{
+				runID:         runID,
+				nodeID:        "build",
+				startedAt:     nowUnix - 84,
+				finishedAt:    nowUnix - 62,
+				exitCode:      &exitZero,
+				outputExcerpt: "go build ./... completed cleanly in 22s (0 warnings).",
+				gitBranch:     "ace/flow-fix-flow-01-plan",
+			},
+			{
+				runID:         runID,
+				nodeID:        "lint",
+				startedAt:     nowUnix - 60,
+				outputExcerpt: "golangci-lint run ./... (analyzing internal/server...)",
+				gitBranch:     "ace/flow-fix-flow-01-plan",
+			},
+			{
+				runID:         runID,
+				nodeID:        "test",
+				startedAt:     nowUnix - 60,
+				finishedAt:    nowUnix - 25,
+				exitCode:      &exitOne,
+				outputExcerpt: "FAIL internal/web/visual: composer-check diff ratio 0.62 > max 0.50\n1 visual diff exceeded threshold",
+				gitBranch:     "ace/flow-fix-flow-01-plan",
+			},
+			{
+				runID:         run2ID,
+				nodeID:        "preflight-schema",
+				startedAt:     nowUnix - 178,
+				finishedAt:    nowUnix - 160,
+				exitCode:      &exitZero,
+				outputExcerpt: "SQLite schema v6 verified (foreign_keys=ON, 0 migration errors).",
+				gitBranch:     "main",
+			},
+			{
+				runID:         run2ID,
+				nodeID:        "preflight-lint",
+				startedAt:     nowUnix - 178,
+				finishedAt:    nowUnix - 150,
+				exitCode:      &exitZero,
+				outputExcerpt: "staticcheck and go vet passed with 0 issues.",
+				gitBranch:     "main",
+			},
+			{
+				runID:         run2ID,
+				nodeID:        "preflight-gate",
+				startedAt:     nowUnix - 148,
+				finishedAt:    nowUnix - 120,
+				exitCode:      &exitZero,
+				outputExcerpt: "All preflight schema and lint checks passed; gate green.",
+				gitBranch:     "main",
+			},
+		}
+		for _, tm := range telemetryRows {
+			var ec sql.NullInt64
+			if tm.exitCode != nil {
+				ec = sql.NullInt64{Int64: int64(*tm.exitCode), Valid: true}
+			}
+			if _, err := s.store.Writer().ExecContext(ctx, `
+				INSERT INTO flow_node_meta(run_id, node_id, started_at, finished_at, exit_code, output_excerpt, git_branch)
+				VALUES (?, ?, ?, ?, ?, ?, ?)
+				ON CONFLICT(run_id, node_id) DO UPDATE SET
+					started_at = excluded.started_at,
+					finished_at = excluded.finished_at,
+					exit_code = excluded.exit_code,
+					output_excerpt = excluded.output_excerpt,
+					git_branch = excluded.git_branch;`,
+				tm.runID, tm.nodeID, tm.startedAt, tm.finishedAt, ec, tm.outputExcerpt, tm.gitBranch,
+			); err != nil {
+				return fmt.Errorf("fixture: seed flow_node_meta %s/%s: %w", tm.runID, tm.nodeID, err)
 			}
 		}
 	}
