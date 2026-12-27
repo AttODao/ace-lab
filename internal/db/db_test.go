@@ -3028,3 +3028,538 @@ func TestReadAttachmentBlobRoundTripAndNilStore(t *testing.T) {
 		t.Fatalf("nil blobStore ReadAttachmentBlob err = %v, want ErrNilBlobStore", err)
 	}
 }
+
+type tableColumnInfo struct {
+	name       string
+	colType    string
+	notNull    int
+	defaultVal sql.NullString
+}
+
+func queryTableColumnInfo(ctx context.Context, q interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+}, table, column string) (tableColumnInfo, bool, error) {
+	rows, err := q.QueryContext(ctx, fmt.Sprintf("PRAGMA table_info(%s);", table))
+	if err != nil {
+		return tableColumnInfo{}, false, fmt.Errorf("pragma table_info(%s): %w", table, err)
+	}
+	var (
+		found bool
+		info  tableColumnInfo
+	)
+	for rows.Next() {
+		var (
+			cid        int
+			name       string
+			colType    string
+			notNull    int
+			defaultVal sql.NullString
+			pk         int
+		)
+		if serr := rows.Scan(&cid, &name, &colType, &notNull, &defaultVal, &pk); serr != nil {
+			cerr := rows.Close()
+			return tableColumnInfo{}, false, errors.Join(fmt.Errorf("scan pragma table_info(%s): %w", table, serr), cerr)
+		}
+		if name == column {
+			found = true
+			info = tableColumnInfo{
+				name:       name,
+				colType:    colType,
+				notNull:    notNull,
+				defaultVal: defaultVal,
+			}
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return tableColumnInfo{}, false, errors.Join(fmt.Errorf("rows pragma table_info(%s): %w", table, rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return tableColumnInfo{}, false, fmt.Errorf("close pragma table_info(%s): %w", table, cerr)
+	}
+	return info, found, nil
+}
+
+func assertBoolSetEqual(t *testing.T, label string, got, want map[string]bool) {
+	t.Helper()
+	if got == nil {
+		t.Fatalf("%s: got nil map, want non-nil map %v", label, want)
+	}
+	if len(got) != len(want) {
+		t.Fatalf("%s: len = %d (%v), want %d (%v)", label, len(got), got, len(want), want)
+	}
+	for k, wv := range want {
+		gv, ok := got[k]
+		if !ok || gv != wv {
+			t.Fatalf("%s: key %q = (%v, present=%v), want (%v, true); full got=%v", label, k, gv, ok, wv, got)
+		}
+	}
+}
+
+func isolateTestXDGEnv(t *testing.T) string {
+	t.Helper()
+	tmp := t.TempDir()
+	runDir := filepath.Join(tmp, "run")
+	if err := os.MkdirAll(runDir, 0o700); err != nil {
+		t.Fatalf("mkdir runDir: %v", err)
+	}
+	t.Setenv("HOME", filepath.Join(tmp, "home"))
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(tmp, "cfg"))
+	t.Setenv("XDG_DATA_HOME", filepath.Join(tmp, "data"))
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+	return tmp
+}
+
+func TestMigrationV6ProjectsDefaultLinksAndTombstones(t *testing.T) {
+	t.Run("fresh_open_v6", func(t *testing.T) {
+		store, _, clk := openTestStore(t)
+		ctx := context.Background()
+
+		var writerFK, readerFK, readerQO int
+		if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+			t.Fatalf("writer foreign_keys: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+			t.Fatalf("reader foreign_keys: %v", err)
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+			t.Fatalf("reader query_only: %v", err)
+		}
+		if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+			t.Fatalf("pragmas mismatch: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1", writerFK, readerFK, readerQO)
+		}
+
+		var maxVer, migCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
+			t.Fatalf("query schema_migrations: %v", err)
+		}
+		if maxVer != 6 || migCount != 6 {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (6, 6)", maxVer, migCount)
+		}
+		var v6AppliedAt int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 6;`).Scan(&v6AppliedAt); err != nil {
+			t.Fatalf("query v6 applied_at: %v", err)
+		}
+		if v6AppliedAt != clk.Now().Unix() {
+			t.Fatalf("v6 applied_at = %d, want %d", v6AppliedAt, clk.Now().Unix())
+		}
+
+		colInfo, found, err := queryTableColumnInfo(ctx, store.Reader(), "projects", "default_linked_project_ids")
+		if err != nil {
+			t.Fatalf("queryTableColumnInfo(projects.default_linked_project_ids): %v", err)
+		}
+		if !found || colInfo.colType != "TEXT" || colInfo.notNull != 1 || !colInfo.defaultVal.Valid || colInfo.defaultVal.String != "'[]'" {
+			t.Fatalf("projects.default_linked_project_ids column = (found=%v, %+v), want TEXT NOT NULL DEFAULT '[]'", found, colInfo)
+		}
+
+		// Inserting a project without specifying default_linked_project_ids must default to '[]'.
+		seedProject(t, store, "p-fresh", "PFR")
+		var gotDefault string
+		if err := store.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'p-fresh';`).Scan(&gotDefault); err != nil {
+			t.Fatalf("query p-fresh default_linked_project_ids: %v", err)
+		}
+		if gotDefault != "[]" {
+			t.Fatalf("p-fresh default_linked_project_ids = %q, want %q", gotDefault, "[]")
+		}
+
+		// Explicit non-empty JSON array round-trips cleanly.
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, default_linked_project_ids, accent_token, created_at)
+			VALUES ('p-linked', 'PLK', 'app', 'Linked Project', '/tmp/linked', '["p-fresh"]', 'green', 1700000001);`); err != nil {
+			t.Fatalf("insert p-linked: %v", err)
+		}
+		var gotLinked string
+		if err := store.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'p-linked';`).Scan(&gotLinked); err != nil {
+			t.Fatalf("query p-linked default_linked_project_ids: %v", err)
+		}
+		if gotLinked != `["p-fresh"]` {
+			t.Fatalf("p-linked default_linked_project_ids = %q, want %q", gotLinked, `["p-fresh"]`)
+		}
+
+		// Reader pool must reject writes to default_linked_project_ids and leave the row unchanged.
+		if _, err := store.Reader().ExecContext(ctx, `UPDATE projects SET default_linked_project_ids = '["tamper"]' WHERE id = 'p-fresh';`); err == nil {
+			t.Fatal("expected reader pool to reject UPDATE on projects.default_linked_project_ids")
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'p-fresh';`).Scan(&gotDefault); err != nil {
+			t.Fatalf("recheck p-fresh default_linked_project_ids: %v", err)
+		}
+		if gotDefault != "[]" {
+			t.Fatalf("p-fresh default_linked_project_ids mutated after rejected reader write: got %q, want %q", gotDefault, "[]")
+		}
+	})
+
+	t.Run("upgrade_v5_to_v6_idempotent", func(t *testing.T) {
+		ctx := context.Background()
+		tmp := isolateTestXDGEnv(t)
+		dbPath := filepath.Join(tmp, "legacy-v5.db")
+
+		// 1. Seed a pre-existing v5 SQLite database where projects lacks default_linked_project_ids.
+		rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+		if err != nil {
+			t.Fatalf("sql.Open v5 fixture: %v", err)
+		}
+		if _, err := rawDB.ExecContext(ctx, `CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`); err != nil {
+			cerr := rawDB.Close()
+			t.Fatalf("create schema_migrations: %v", errors.Join(err, cerr))
+		}
+		if _, err := rawDB.ExecContext(ctx, schemaV1SQL); err != nil {
+			cerr := rawDB.Close()
+			t.Fatalf("apply v1 base schema: %v", errors.Join(err, cerr))
+		}
+		if _, err := rawDB.ExecContext(ctx, schemaV3KnowledgeProposalsSQL); err != nil {
+			cerr := rawDB.Close()
+			t.Fatalf("apply v3/v5 knowledge_proposals schema: %v", errors.Join(err, cerr))
+		}
+		if _, err := rawDB.ExecContext(ctx, schemaV4AppSettingsSQL); err != nil {
+			cerr := rawDB.Close()
+			t.Fatalf("apply v4 app_settings schema: %v", errors.Join(err, cerr))
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+			INSERT INTO schema_migrations(version, applied_at)
+			VALUES (1, 1700000000), (2, 1700000001), (3, 1700000002), (4, 1700000003), (5, 1700000004);`); err != nil {
+			cerr := rawDB.Close()
+			t.Fatalf("record v1..v5 migrations: %v", errors.Join(err, cerr))
+		}
+		if _, foundPre, qerr := queryTableColumnInfo(ctx, rawDB, "projects", "default_linked_project_ids"); qerr != nil || foundPre {
+			cerr := rawDB.Close()
+			t.Fatalf("pre-migration default_linked_project_ids = (found=%v, err=%v), want (false, nil)", foundPre, errors.Join(qerr, cerr))
+		}
+		if _, err := rawDB.ExecContext(ctx, `
+			INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, created_at)
+			VALUES
+				('p-v5-alpha', 'PVA', 'app', 'Legacy Alpha', '/tmp/legacy-alpha', '["go","sqlite"]', 'blue', 1, 1700000010),
+				('p-v5-beta', 'PVB', 'lib', 'Legacy Beta', '/tmp/legacy-beta', '[]', 'green', NULL, 1700000020);`); err != nil {
+			cerr := rawDB.Close()
+			t.Fatalf("seed v5 projects: %v", errors.Join(err, cerr))
+		}
+		var unusedCol string
+		if err := rawDB.QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'p-v5-alpha';`).Scan(&unusedCol); err == nil {
+			cerr := rawDB.Close()
+			t.Fatalf("expected v5 projects table to lack default_linked_project_ids before migration (close err=%v)", cerr)
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close rawDB: %v", err)
+		}
+
+		// 2. Open with db.Open -> must apply migration v6 and preserve existing projects with default '[]'.
+		blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+		if err != nil {
+			t.Fatalf("blobs.NewStore: %v", err)
+		}
+		clk1 := config.NewFakeClock(time.Unix(1700006000, 0))
+		store, err := Open(ctx, dbPath, blobStore, WithClock(clk1))
+		if err != nil {
+			t.Fatalf("db.Open (v5 -> v6): %v", err)
+		}
+
+		var writerFK, readerFK, readerQO int
+		if err := store.Writer().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&writerFK); err != nil {
+			cerr := store.Close()
+			t.Fatalf("writer foreign_keys after v6: %v", errors.Join(err, cerr))
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA foreign_keys;").Scan(&readerFK); err != nil {
+			cerr := store.Close()
+			t.Fatalf("reader foreign_keys after v6: %v", errors.Join(err, cerr))
+		}
+		if err := store.Reader().QueryRowContext(ctx, "PRAGMA query_only;").Scan(&readerQO); err != nil {
+			cerr := store.Close()
+			t.Fatalf("reader query_only after v6: %v", errors.Join(err, cerr))
+		}
+		if writerFK != 1 || readerFK != 1 || readerQO != 1 {
+			cerr := store.Close()
+			t.Fatalf("pragmas after v6: writerFK=%d readerFK=%d readerQO=%d, want 1, 1, 1 (close err=%v)", writerFK, readerFK, readerQO, cerr)
+		}
+
+		var maxVer, migCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
+			cerr := store.Close()
+			t.Fatalf("query schema_migrations after v6: %v", errors.Join(err, cerr))
+		}
+		if maxVer != 6 || migCount != 6 {
+			cerr := store.Close()
+			t.Fatalf("post-v6 schema_migrations = (max=%d, count=%d), want (6, 6) (close err=%v)", maxVer, migCount, cerr)
+		}
+		colInfo, foundPost, err := queryTableColumnInfo(ctx, store.Reader(), "projects", "default_linked_project_ids")
+		if err != nil {
+			cerr := store.Close()
+			t.Fatalf("queryTableColumnInfo post-v6: %v", errors.Join(err, cerr))
+		}
+		if !foundPost || colInfo.colType != "TEXT" || colInfo.notNull != 1 || !colInfo.defaultVal.Valid || colInfo.defaultVal.String != "'[]'" {
+			cerr := store.Close()
+			t.Fatalf("post-v6 column = (found=%v, %+v), want TEXT NOT NULL DEFAULT '[]' (close err=%v)", foundPost, colInfo, cerr)
+		}
+
+		var (
+			mono, glyph, displayName, rootPath, capTags, accent, defaultLinks string
+			pinnedRank                                                        sql.NullInt64
+			createdAt                                                         int64
+		)
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, created_at, default_linked_project_ids
+			FROM projects WHERE id = 'p-v5-alpha';`).Scan(&mono, &glyph, &displayName, &rootPath, &capTags, &accent, &pinnedRank, &createdAt, &defaultLinks); err != nil {
+			cerr := store.Close()
+			t.Fatalf("query p-v5-alpha after v6: %v", errors.Join(err, cerr))
+		}
+		if mono != "PVA" || glyph != "app" || displayName != "Legacy Alpha" || rootPath != "/tmp/legacy-alpha" ||
+			capTags != `["go","sqlite"]` || accent != "blue" || !pinnedRank.Valid || pinnedRank.Int64 != 1 ||
+			createdAt != 1700000010 || defaultLinks != "[]" {
+			cerr := store.Close()
+			t.Fatalf("p-v5-alpha mismatch after v6: mono=%q glyph=%q name=%q root=%q tags=%q accent=%q pinned=%+v created=%d links=%q (close err=%v)",
+				mono, glyph, displayName, rootPath, capTags, accent, pinnedRank, createdAt, defaultLinks, cerr)
+		}
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT monogram, category_glyph, display_name, root_path, capability_tags, accent_token, pinned_rank, created_at, default_linked_project_ids
+			FROM projects WHERE id = 'p-v5-beta';`).Scan(&mono, &glyph, &displayName, &rootPath, &capTags, &accent, &pinnedRank, &createdAt, &defaultLinks); err != nil {
+			cerr := store.Close()
+			t.Fatalf("query p-v5-beta after v6: %v", errors.Join(err, cerr))
+		}
+		if mono != "PVB" || glyph != "lib" || displayName != "Legacy Beta" || rootPath != "/tmp/legacy-beta" ||
+			capTags != "[]" || accent != "green" || pinnedRank.Valid || createdAt != 1700000020 || defaultLinks != "[]" {
+			cerr := store.Close()
+			t.Fatalf("p-v5-beta mismatch after v6: mono=%q glyph=%q name=%q root=%q tags=%q accent=%q pinned=%+v created=%d links=%q (close err=%v)",
+				mono, glyph, displayName, rootPath, capTags, accent, pinnedRank, createdAt, defaultLinks, cerr)
+		}
+
+		// Set custom default_linked_project_ids on p-v5-alpha so we prove idempotent re-application preserves custom values.
+		if _, err := store.Writer().ExecContext(ctx, `
+			UPDATE projects SET default_linked_project_ids = '["p-v5-beta"]' WHERE id = 'p-v5-alpha';`); err != nil {
+			cerr := store.Close()
+			t.Fatalf("update p-v5-alpha default_linked_project_ids: %v", errors.Join(err, cerr))
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("close store after v5->v6 upgrade: %v", err)
+		}
+
+		// 3. Normal reopen (v6 marker already recorded) must be a clean no-op.
+		reopenedNormal, err := Open(ctx, dbPath, blobStore, WithClock(clk1))
+		if err != nil {
+			t.Fatalf("db.Open normal v6 reopen: %v", err)
+		}
+		var alphaLinks, betaLinks string
+		if err := reopenedNormal.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'p-v5-alpha';`).Scan(&alphaLinks); err != nil {
+			cerr := reopenedNormal.Close()
+			t.Fatalf("query p-v5-alpha on normal reopen: %v", errors.Join(err, cerr))
+		}
+		if err := reopenedNormal.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'p-v5-beta';`).Scan(&betaLinks); err != nil {
+			cerr := reopenedNormal.Close()
+			t.Fatalf("query p-v5-beta on normal reopen: %v", errors.Join(err, cerr))
+		}
+		if alphaLinks != `["p-v5-beta"]` || betaLinks != "[]" {
+			cerr := reopenedNormal.Close()
+			t.Fatalf("normal reopen links = (alpha=%q, beta=%q), want ('[\"p-v5-beta\"]', '[]') (close err=%v)", alphaLinks, betaLinks, cerr)
+		}
+
+		// 4. Delete version 6 marker (keeping the column) and reopen to prove applyMigrationV6ProjectsDefaultLinks is idempotent.
+		if _, err := reopenedNormal.Writer().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 6;`); err != nil {
+			cerr := reopenedNormal.Close()
+			t.Fatalf("delete v6 marker: %v", errors.Join(err, cerr))
+		}
+		if err := reopenedNormal.Close(); err != nil {
+			t.Fatalf("close reopenedNormal before idempotent v6 reopen: %v", err)
+		}
+
+		clk2 := config.NewFakeClock(time.Unix(1700006500, 0))
+		reopenedIdem, err := Open(ctx, dbPath, blobStore, WithClock(clk2))
+		if err != nil {
+			t.Fatalf("db.Open idempotent v6 reopen: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := reopenedIdem.Close(); cerr != nil {
+				t.Errorf("close reopenedIdem: %v", cerr)
+			}
+		})
+
+		var v6Count int
+		var v6AppliedAt int64
+		if err := reopenedIdem.Reader().QueryRowContext(ctx, `SELECT COUNT(*), MAX(applied_at) FROM schema_migrations WHERE version = 6;`).Scan(&v6Count, &v6AppliedAt); err != nil {
+			t.Fatalf("recheck v6 marker: %v", err)
+		}
+		if v6Count != 1 || v6AppliedAt != clk2.Now().Unix() {
+			t.Fatalf("after idempotent v6 reopen: count=%d applied_at=%d, want 1 and %d", v6Count, v6AppliedAt, clk2.Now().Unix())
+		}
+		if err := reopenedIdem.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'p-v5-alpha';`).Scan(&alphaLinks); err != nil {
+			t.Fatalf("recheck p-v5-alpha after idempotent reopen: %v", err)
+		}
+		if err := reopenedIdem.Reader().QueryRowContext(ctx, `SELECT default_linked_project_ids FROM projects WHERE id = 'p-v5-beta';`).Scan(&betaLinks); err != nil {
+			t.Fatalf("recheck p-v5-beta after idempotent reopen: %v", err)
+		}
+		if alphaLinks != `["p-v5-beta"]` || betaLinks != "[]" {
+			t.Fatalf("after idempotent v6 reopen: links = (alpha=%q, beta=%q), want ('[\"p-v5-beta\"]', '[]')", alphaLinks, betaLinks)
+		}
+	})
+
+	t.Run("deleted_project_tombstones", func(t *testing.T) {
+		ctx := context.Background()
+		tmp := isolateTestXDGEnv(t)
+
+		blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+		if err != nil {
+			t.Fatalf("blobs.NewStore: %v", err)
+		}
+		dbPath := filepath.Join(tmp, "db", "core.db")
+		clk := config.NewFakeClock(time.Unix(1700007000, 0))
+		store, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+
+		// 1. Unset key returns an empty non-nil map and creates no row.
+		var rowCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM app_settings WHERE key = ?;`, DeletedProjectsKey).Scan(&rowCount); err != nil {
+			cerr := store.Close()
+			t.Fatalf("count unset tombstones: %v", errors.Join(err, cerr))
+		}
+		if rowCount != 0 {
+			cerr := store.Close()
+			t.Fatalf("unset app_settings row count = %d, want 0 (close err=%v)", rowCount, cerr)
+		}
+		unsetIDs, err := store.LoadDeletedProjectIDs(ctx)
+		if err != nil {
+			cerr := store.Close()
+			t.Fatalf("LoadDeletedProjectIDs(unset): %v", errors.Join(err, cerr))
+		}
+		assertBoolSetEqual(t, "unset deleted project IDs", unsetIDs, map[string]bool{})
+
+		// 2. Save unsorted IDs (with false, blank, whitespace, and duplicate-after-trim entries) using clock fallback (nowUnix=0).
+		if err := store.SaveDeletedProjectIDs(ctx, map[string]bool{
+			"proj-zeta":    true,
+			"proj-alpha":   true,
+			"proj-mid":     true,
+			"  proj-beta ": true,
+			"proj-alpha ":  true,
+			"proj-ignored": false,
+			"":             true,
+			"   ":          true,
+		}, 0); err != nil {
+			cerr := store.Close()
+			t.Fatalf("SaveDeletedProjectIDs initial: %v", errors.Join(err, cerr))
+		}
+
+		var rawJSON string
+		var updatedAt int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT value_json, updated_at FROM app_settings WHERE key = ?;`, DeletedProjectsKey).Scan(&rawJSON, &updatedAt); err != nil {
+			cerr := store.Close()
+			t.Fatalf("query raw tombstones row: %v", errors.Join(err, cerr))
+		}
+		const wantInitialJSON = `["proj-alpha","proj-beta","proj-mid","proj-zeta"]`
+		if rawJSON != wantInitialJSON || updatedAt != clk.Now().Unix() {
+			cerr := store.Close()
+			t.Fatalf("persisted tombstones = (%q, updated_at=%d), want (%q, %d) (close err=%v)",
+				rawJSON, updatedAt, wantInitialJSON, clk.Now().Unix(), cerr)
+		}
+
+		loaded, err := store.LoadDeletedProjectIDs(ctx)
+		if err != nil {
+			cerr := store.Close()
+			t.Fatalf("LoadDeletedProjectIDs initial: %v", errors.Join(err, cerr))
+		}
+		assertBoolSetEqual(t, "initial round-trip", loaded, map[string]bool{
+			"proj-alpha": true,
+			"proj-beta":  true,
+			"proj-mid":   true,
+			"proj-zeta":  true,
+		})
+
+		// 3. Remove specific IDs (via delete and false value) and verify persistence across close/reopen.
+		delete(loaded, "proj-beta")
+		loaded["proj-mid"] = false
+		explicitTS := clk.Now().Unix() + 42
+		if err := store.SaveDeletedProjectIDs(ctx, loaded, explicitTS); err != nil {
+			cerr := store.Close()
+			t.Fatalf("SaveDeletedProjectIDs remove subset: %v", errors.Join(err, cerr))
+		}
+		if err := store.Reader().QueryRowContext(ctx, `SELECT value_json, updated_at FROM app_settings WHERE key = ?;`, DeletedProjectsKey).Scan(&rawJSON, &updatedAt); err != nil {
+			cerr := store.Close()
+			t.Fatalf("query updated tombstones row: %v", errors.Join(err, cerr))
+		}
+		if rawJSON != `["proj-alpha","proj-zeta"]` || updatedAt != explicitTS {
+			cerr := store.Close()
+			t.Fatalf("after removal row = (%q, updated_at=%d), want ('[\"proj-alpha\",\"proj-zeta\"]', %d) (close err=%v)",
+				rawJSON, updatedAt, explicitTS, cerr)
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("close store before tombstone reopen: %v", err)
+		}
+
+		reopened, err := Open(ctx, dbPath, blobStore, WithClock(clk))
+		if err != nil {
+			t.Fatalf("db.Open tombstone reopen: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := reopened.Close(); cerr != nil {
+				t.Errorf("close reopened tombstone store: %v", cerr)
+			}
+		})
+
+		afterReopen, err := reopened.LoadDeletedProjectIDs(ctx)
+		if err != nil {
+			t.Fatalf("LoadDeletedProjectIDs after reopen: %v", err)
+		}
+		assertBoolSetEqual(t, "after removal and reopen", afterReopen, map[string]bool{
+			"proj-alpha": true,
+			"proj-zeta":  true,
+		})
+
+		// 4. Clearing all IDs (both empty map and nil map) persists '[]' cleanly.
+		clearTS := clk.Now().Unix() + 84
+		if err := reopened.SaveDeletedProjectIDs(ctx, map[string]bool{}, clearTS); err != nil {
+			t.Fatalf("SaveDeletedProjectIDs(empty): %v", err)
+		}
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT value_json, updated_at FROM app_settings WHERE key = ?;`, DeletedProjectsKey).Scan(&rawJSON, &updatedAt); err != nil {
+			t.Fatalf("query cleared tombstones row: %v", err)
+		}
+		if rawJSON != "[]" || updatedAt != clearTS {
+			t.Fatalf("cleared row = (%q, updated_at=%d), want ('[]', %d)", rawJSON, updatedAt, clearTS)
+		}
+		afterClear, err := reopened.LoadDeletedProjectIDs(ctx)
+		if err != nil {
+			t.Fatalf("LoadDeletedProjectIDs(cleared): %v", err)
+		}
+		assertBoolSetEqual(t, "after clear empty map", afterClear, map[string]bool{})
+
+		nilTS := clk.Now().Unix() + 90
+		if err := reopened.SaveDeletedProjectIDs(ctx, nil, nilTS); err != nil {
+			t.Fatalf("SaveDeletedProjectIDs(nil): %v", err)
+		}
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT value_json, updated_at FROM app_settings WHERE key = ?;`, DeletedProjectsKey).Scan(&rawJSON, &updatedAt); err != nil {
+			t.Fatalf("query nil-cleared tombstones row: %v", err)
+		}
+		if rawJSON != "[]" || updatedAt != nilTS {
+			t.Fatalf("nil-cleared row = (%q, updated_at=%d), want ('[]', %d)", rawJSON, updatedAt, nilTS)
+		}
+		afterNilClear, err := reopened.LoadDeletedProjectIDs(ctx)
+		if err != nil {
+			t.Fatalf("LoadDeletedProjectIDs(nil-cleared): %v", err)
+		}
+		assertBoolSetEqual(t, "after clear nil map", afterNilClear, map[string]bool{})
+
+		// 5. Negative controls: reader query_only rejects tampering; malformed JSON errors cleanly and can be overwritten.
+		if _, err := reopened.Reader().ExecContext(ctx, `UPDATE app_settings SET value_json = '["tamper"]' WHERE key = ?;`, DeletedProjectsKey); err == nil {
+			t.Fatal("expected reader pool to reject UPDATE on app_settings deleted_project_ids_v1")
+		}
+		if err := reopened.Reader().QueryRowContext(ctx, `SELECT value_json FROM app_settings WHERE key = ?;`, DeletedProjectsKey).Scan(&rawJSON); err != nil {
+			t.Fatalf("recheck value_json after rejected reader write: %v", err)
+		}
+		if rawJSON != "[]" {
+			t.Fatalf("value_json mutated after rejected reader write: got %q, want %q", rawJSON, "[]")
+		}
+
+		if _, err := reopened.Writer().ExecContext(ctx, `UPDATE app_settings SET value_json = '{bad-json' WHERE key = ?;`, DeletedProjectsKey); err != nil {
+			t.Fatalf("inject malformed tombstones JSON: %v", err)
+		}
+		badMap, badErr := reopened.LoadDeletedProjectIDs(ctx)
+		if badErr == nil || badMap != nil {
+			t.Fatalf("LoadDeletedProjectIDs(malformed) = (%v, %v), want (nil, non-nil error)", badMap, badErr)
+		}
+
+		recoverTS := clk.Now().Unix() + 120
+		if err := reopened.SaveDeletedProjectIDs(ctx, map[string]bool{"proj-recovered": true}, recoverTS); err != nil {
+			t.Fatalf("SaveDeletedProjectIDs recovery: %v", err)
+		}
+		recovered, err := reopened.LoadDeletedProjectIDs(ctx)
+		if err != nil {
+			t.Fatalf("LoadDeletedProjectIDs recovery: %v", err)
+		}
+		assertBoolSetEqual(t, "after recovery", recovered, map[string]bool{"proj-recovered": true})
+	})
+}
