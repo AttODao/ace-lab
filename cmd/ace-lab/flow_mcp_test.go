@@ -1280,7 +1280,42 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		})
 	}
 
-	// 5. ace_project_delete removes linked-repo and prunes links + live policy.
+	// 5. ace_project_delete rejects deletion while a running session links linked-repo (zero side effects),
+	// then succeeds once no running session links it and prunes idle warm session links + live policy.
+	busyDelRes := callTool(activeSID, "ace_project_delete", map[string]any{
+		"id": "linked-repo",
+	})
+	if !busyDelRes.IsError || !strings.Contains(busyDelRes.Content[0].Text, "active session") || !strings.Contains(busyDelRes.Content[0].Text, activeSID) {
+		t.Fatalf("expected ace_project_delete rejected while running session links linked-repo, got %+v", busyDelRes)
+	}
+	assertAdminStateUnchanged("busy linked-repo delete", 2, true, map[string]string{
+		activeSID:  `["linked-repo"]`,
+		foreignSID: "[]",
+	})
+
+	// Link linked-repo on idle warm session foreignSID so deleteProject proves DB pruning + live PolicyContext revocation.
+	foreignLinkRes := callTool(foreignSID, "ace_session_projects_set", map[string]any{
+		"linked_project_ids": []string{"linked-repo"},
+	})
+	if foreignLinkRes.IsError {
+		t.Fatalf("foreign ace_session_projects_set failed: %s", foreignLinkRes.Content[0].Text)
+	}
+	foreignReadBeforeDel := callTool(foreignSID, "ace_read", map[string]any{
+		"path": linkedFile,
+		"mode": "raw",
+	})
+	if foreignReadBeforeDel.IsError || foreignReadBeforeDel.Content[0].Text != linkedContent {
+		t.Fatalf("expected foreign ace_read on linked.txt before delete to succeed with %q, got %+v", linkedContent, foreignReadBeforeDel)
+	}
+
+	// Unlink linked-repo from the running caller session so no running/waiting_exec session references it.
+	unlinkActiveRes := callTool(activeSID, "ace_session_projects_set", map[string]any{
+		"linked_project_ids": []string{},
+	})
+	if unlinkActiveRes.IsError {
+		t.Fatalf("active unlink ace_session_projects_set failed: %s", unlinkActiveRes.Content[0].Text)
+	}
+
 	delRes := callTool(activeSID, "ace_project_delete", map[string]any{
 		"id": "linked-repo",
 	})
@@ -1309,19 +1344,21 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		len(projListAfterDel.Projects[0].DefaultLinkedProjectIDs) != 0 {
 		t.Fatalf("expected linked-repo gone from ace_project_list, got %+v", projListAfterDel.Projects)
 	}
-	var dbActiveLinked string
-	if err := store.Reader().QueryRowContext(ctx, `SELECT linked_project_ids FROM sessions WHERE id = ?;`, activeSID).Scan(&dbActiveLinked); err != nil {
-		t.Fatalf("query active session linked_project_ids after delete: %v", err)
-	}
-	if dbActiveLinked != "[]" {
-		t.Fatalf("active session linked_project_ids after project delete = %q, want %q", dbActiveLinked, "[]")
-	}
-	readAfterDelete := callTool(activeSID, "ace_read", map[string]any{
-		"path": linkedFile,
-		"mode": "raw",
-	})
-	if !readAfterDelete.IsError {
-		t.Fatalf("expected ace_read on deleted linked-repo denied immediately, got %+v", readAfterDelete)
+	for _, sid := range []string{activeSID, foreignSID} {
+		var dbLinked string
+		if err := store.Reader().QueryRowContext(ctx, `SELECT linked_project_ids FROM sessions WHERE id = ?;`, sid).Scan(&dbLinked); err != nil {
+			t.Fatalf("query session %s linked_project_ids after delete: %v", sid, err)
+		}
+		if dbLinked != "[]" {
+			t.Fatalf("session %s linked_project_ids after project delete = %q, want %q", sid, dbLinked, "[]")
+		}
+		readAfterDelete := callTool(sid, "ace_read", map[string]any{
+			"path": linkedFile,
+			"mode": "raw",
+		})
+		if !readAfterDelete.IsError {
+			t.Fatalf("expected ace_read on deleted linked-repo denied immediately for %s, got %+v", sid, readAfterDelete)
+		}
 	}
 
 	// 6. Read-only profile (edit.ModeReadOnly): read tools succeed, all 5 mutating tools fail with IsError=true.
