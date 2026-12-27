@@ -13,10 +13,12 @@
   const SIDEBAR_W_KEY = 'ace_lab_sidebar_w_v1';
   const FILE_DRAWER_W_KEY = 'ace_lab_file_drawer_w_v1';
   const INSPECTOR_W_KEY = 'ace_lab_inspector_w_v1';
+  const INSPECTOR_H_KEY = 'ace_lab_inspector_h_v1';
 
   const DEFAULT_SIDEBAR_W = 276;
   const DEFAULT_FILE_DRAWER_W = 440;
-  const DEFAULT_INSPECTOR_W = 320;
+  const DEFAULT_INSPECTOR_W = 390;
+  const DEFAULT_INSPECTOR_H = 280;
 
   function ico(name, size, extra) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
@@ -432,6 +434,31 @@
     });
   }
 
+  function openFlowQuickProjectDropdown(anchorEl) {
+    const projects = orderedProjects();
+    const currentProj = String(state.flowQuickProject || '');
+    const item = (pid, leftHTML, selected) => `
+      <button type="button" class="menu-item" role="option" aria-selected="${selected ? 'true' : 'false'}" data-action="flow-quick-set-project" data-project-id="${esc(pid)}">
+        <span class="menu-item-left">${leftHTML}</span>
+        <span class="menu-item-meta">${selected ? ico('check', 13) : ''}</span>
+      </button>`;
+    const parts = [
+      item('', `${monogramHTML('GN', 'neutral')}<span>${esc(tr('sidebar.general', 'General'))}</span>`, currentProj === '')
+    ];
+    if (projects.length > 0) {
+      parts.push('<div class="menu-sep"></div>');
+      for (const p of projects) {
+        parts.push(item(p.id, `${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name)}</span>`, currentProj === p.id));
+      }
+    }
+    openPopover('flow-quick-project', parts.join(''), {
+      anchorEl: anchorEl || el('flow-quick-proj-btn'),
+      placement: 'top-start',
+      width: 248,
+      role: 'listbox'
+    });
+  }
+
   function openPhoneComposePopover(anchorEl) {
     const mode = activeMode();
     const unatt = activeUnattended();
@@ -675,6 +702,132 @@
     });
   }
 
+  function syncInspectorDockLayout() {
+    const flowBody = el('flow-body');
+    const resizer = el('inspector-resizer');
+    const panel = el('node-inspector');
+    const dock = state.flowInspectorDock === 'bottom' ? 'bottom' : 'right';
+    const isBottom = dock === 'bottom';
+    const phone = isPhoneViewport();
+
+    if (flowBody && flowBody.classList) {
+      flowBody.classList.toggle('dock-bottom', isBottom);
+    }
+    if (resizer) {
+      safeSetAttr(resizer, 'aria-orientation', isBottom ? 'horizontal' : 'vertical');
+    }
+    if (panel && panel.style) {
+      if (phone) {
+        panel.style.width = '';
+        panel.style.height = '';
+      } else if (isBottom) {
+        const h = readStoredWidth(INSPECTOR_H_KEY, DEFAULT_INSPECTOR_H, 180, 520);
+        panel.style.width = '';
+        panel.style.height = `${h}px`;
+      } else {
+        const w = readStoredWidth(INSPECTOR_W_KEY, DEFAULT_INSPECTOR_W, 300, 640);
+        panel.style.height = '';
+        panel.style.width = `${w}px`;
+      }
+    }
+  }
+
+  function attachInspectorResizer() {
+    const handle = el('inspector-resizer');
+    const panel = el('node-inspector');
+    if (!handle || !panel) return;
+
+    const applyWidth = (w, persist) => {
+      const clamped = Math.max(300, Math.min(640, Math.round(w)));
+      panel.style.height = '';
+      panel.style.width = `${clamped}px`;
+      if (persist) writeStoredWidth(INSPECTOR_W_KEY, clamped);
+    };
+
+    const applyHeight = (h, persist) => {
+      const clamped = Math.max(180, Math.min(520, Math.round(h)));
+      panel.style.width = '';
+      panel.style.height = `${clamped}px`;
+      if (persist) writeStoredWidth(INSPECTOR_H_KEY, clamped);
+    };
+
+    syncInspectorDockLayout();
+
+    let dragging = false;
+    let dragDock = 'right';
+    let startPos = 0;
+    let startSize = DEFAULT_INSPECTOR_W;
+
+    const endDrag = () => {
+      if (!dragging) return;
+      dragging = false;
+      handle.classList.remove('dragging');
+      if (document.body && document.body.classList) {
+        document.body.classList.remove('is-resizing', 'is-resizing-row');
+      }
+      if (dragDock === 'bottom') {
+        const curH = parseFloat(panel.style.height) || DEFAULT_INSPECTOR_H;
+        writeStoredWidth(INSPECTOR_H_KEY, curH);
+      } else {
+        const curW = parseFloat(panel.style.width) || DEFAULT_INSPECTOR_W;
+        writeStoredWidth(INSPECTOR_W_KEY, curW);
+      }
+    };
+
+    handle.addEventListener('pointerdown', (evt) => {
+      if (isPhoneViewport()) return;
+      if (evt.button !== undefined && evt.button !== 0) return;
+      if (typeof evt.preventDefault === 'function') evt.preventDefault();
+      dragging = true;
+      dragDock = state.flowInspectorDock === 'bottom' ? 'bottom' : 'right';
+      const rect = typeof panel.getBoundingClientRect === 'function'
+        ? panel.getBoundingClientRect()
+        : { width: DEFAULT_INSPECTOR_W, height: DEFAULT_INSPECTOR_H };
+      if (dragDock === 'bottom') {
+        startPos = evt.clientY || 0;
+        startSize = parseFloat(panel.style.height) || rect.height || DEFAULT_INSPECTOR_H;
+      } else {
+        startPos = evt.clientX || 0;
+        startSize = parseFloat(panel.style.width) || rect.width || DEFAULT_INSPECTOR_W;
+      }
+      handle.classList.add('dragging');
+      if (document.body && document.body.classList) {
+        document.body.classList.add('is-resizing');
+        if (dragDock === 'bottom') {
+          document.body.classList.add('is-resizing-row');
+        }
+      }
+      if (typeof handle.setPointerCapture === 'function' && evt.pointerId !== undefined) {
+        try { handle.setPointerCapture(evt.pointerId); } catch (err) { /* ignore */ }
+      }
+    });
+
+    handle.addEventListener('pointermove', (evt) => {
+      if (!dragging) return;
+      if (dragDock === 'bottom') {
+        const dy = (evt.clientY || 0) - startPos;
+        applyHeight(startSize - dy, false);
+      } else {
+        const dx = (evt.clientX || 0) - startPos;
+        applyWidth(startSize - dx, false);
+      }
+    });
+
+    handle.addEventListener('pointerup', endDrag);
+    handle.addEventListener('pointercancel', endDrag);
+
+    handle.addEventListener('dblclick', () => {
+      if (isPhoneViewport()) return;
+      if (state.flowInspectorDock === 'bottom') {
+        applyHeight(DEFAULT_INSPECTOR_H, true);
+        showToast(`Reset inspector height to ${DEFAULT_INSPECTOR_H}px`);
+      } else {
+        applyWidth(DEFAULT_INSPECTOR_W, true);
+        showToast(`Reset inspector width to ${DEFAULT_INSPECTOR_W}px`);
+      }
+    });
+  }
+
   function initResizableSidebars() {
     attachHorizontalResizer('sidebar-resizer', 'desktop-sidebar', {
       edge: 'right',
@@ -692,14 +845,7 @@
       storageKey: FILE_DRAWER_W_KEY,
       label: 'file drawer'
     });
-    attachHorizontalResizer('inspector-resizer', 'node-inspector', {
-      edge: 'left',
-      minW: 260,
-      maxW: 540,
-      defaultW: DEFAULT_INSPECTOR_W,
-      storageKey: INSPECTOR_W_KEY,
-      label: 'inspector'
-    });
+    attachInspectorResizer();
   }
 
   function findEventTextBySeq(evSeq) {
@@ -739,6 +885,9 @@
     'open-flow-run-menu': (target) => {
       openFlowRunDropdown(target);
     },
+    'open-flow-quick-project': (target) => {
+      openFlowQuickProjectDropdown(target);
+    },
     'select-flow-run': (target) => {
       const fid = target.dataset.fid || '';
       closePopover(true);
@@ -749,7 +898,11 @@
       }
       if (fid) {
         state.focusedRunId = fid;
-        const scrollToCluster = () => {
+        const focusRun = () => {
+          if (typeof AceLab.panToFlowRun === 'function') {
+            AceLab.panToFlowRun(fid);
+            return;
+          }
           const clusterEl = el(`flow-cluster-${fid}`);
           if (clusterEl && typeof clusterEl.scrollIntoView === 'function') {
             clusterEl.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
@@ -760,9 +913,9 @@
           state.currentFlowId = fid;
           state.currentFlow = cached;
           AceLab.renderFlowView();
-          scrollToCluster();
+          focusRun();
         } else {
-          AceLab.loadFlow(fid).then(scrollToCluster).catch((err) => showToast(err.message, true));
+          AceLab.loadFlow(fid).then(focusRun).catch((err) => showToast(err.message, true));
         }
       }
     },
@@ -946,12 +1099,14 @@
     isReadOnlyModelChoice,
     openWorkersPopover,
     openFlowRunDropdown,
+    openFlowQuickProjectDropdown,
     openPhoneComposePopover,
     openSplitSendPopover,
     openSessionContextMenu,
     openTurnContextMenu,
     openFlowNodeContextMenu,
     triggerContextMenuForElement,
+    syncInspectorDockLayout,
     initResizableSidebars
   });
 })();
