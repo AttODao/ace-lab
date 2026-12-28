@@ -2947,7 +2947,8 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 		}
 	}
 
-	// Final minimal fallback: preserve steer markers if they still fit within maxBytes.
+	// Final minimal fallback: preserve steer and text markers if they still fit within maxBytes,
+	// falling back to steer-only if both don't fit, then minimal.
 	minimal := acp.TurnTrace{
 		V:           cp.V,
 		TurnSeq:     cp.TurnSeq,
@@ -2959,13 +2960,29 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 		Usage:       cp.Usage,
 		ContextPct:  cp.ContextPct,
 	}
+	var steerAndTextSteps []acp.TurnStepTrace
 	var steerSteps []acp.TurnStepTrace
 	for _, st := range cp.Steps {
+		if st.Kind == "steer" || st.Kind == "text" {
+			steerAndTextSteps = append(steerAndTextSteps, st)
+		}
 		if st.Kind == "steer" {
 			steerSteps = append(steerSteps, st)
 		}
 	}
-	if len(steerSteps) > 0 {
+	if len(steerAndTextSteps) > 0 {
+		withMarkers := minimal
+		withMarkers.Steps = steerAndTextSteps
+		mb, merr := json.Marshal(withMarkers)
+		if merr != nil {
+			return nil, merr
+		}
+		if len(mb) <= maxBytes {
+			s := string(mb)
+			return &s, nil
+		}
+	}
+	if len(steerSteps) > 0 && len(steerSteps) < len(steerAndTextSteps) {
 		withSteers := minimal
 		withSteers.Steps = steerSteps
 		sb, serr := json.Marshal(withSteers)

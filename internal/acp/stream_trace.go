@@ -39,13 +39,14 @@ type TurnToolTrace struct {
 	DiffPatch     string         `json:"diff_patch,omitempty"`
 }
 
-// TurnStepTrace records one interleaved thinking, tool, or mid-turn steer step in chronological order.
+// TurnStepTrace records one interleaved thinking, tool, text, or mid-turn steer step in chronological order.
 type TurnStepTrace struct {
-	Kind       string `json:"kind"`                  // "thinking" | "tool" | "steer"
-	ID         string `json:"id"`                    // "th-1", "th-2", ..., "st-1", ..., or TurnToolTrace.ID
+	Kind       string `json:"kind"`                  // "thinking" | "tool" | "text" | "steer"
+	ID         string `json:"id"`                    // "th-1", "th-2", ..., "tx-1", ..., "st-1", ..., or TurnToolTrace.ID
 	Text       string `json:"text,omitempty"`        // populated when Kind == "thinking" or "steer"
 	ThinkingMS int64  `json:"thinking_ms,omitempty"` // duration of this thinking segment
 	TextOffset int    `json:"text_offset,omitempty"` // UTF-16 code unit offset in accumulated assistant text
+	TextLen    int    `json:"text_len,omitempty"`    // UTF-16 code unit length when Kind == "text"
 }
 
 // TurnTrace captures structured reasoning, tool calls, timing, and token usage for a turn.
@@ -144,16 +145,39 @@ func clampUTF16Offset(s string, minOff, rawOff int) int {
 	return off
 }
 
-func normalizeSteerOffsets(text string, steps []TurnStepTrace) {
-	prev := 0
-	for i := range steps {
-		if steps[i].Kind != "steer" {
-			continue
-		}
-		off := clampUTF16Offset(text, prev, steps[i].TextOffset)
-		steps[i].TextOffset = off
-		prev = off
+func normalizeStepOffsets(text string, steps []TurnStepTrace) []TurnStepTrace {
+	if len(steps) == 0 {
+		return steps
 	}
+	cursor := 0
+	out := make([]TurnStepTrace, 0, len(steps))
+	for _, st := range steps {
+		switch st.Kind {
+		case "steer":
+			off := clampUTF16Offset(text, cursor, st.TextOffset)
+			st.TextOffset = off
+			st.TextLen = 0
+			cursor = off
+			out = append(out, st)
+		case "text":
+			start := clampUTF16Offset(text, cursor, st.TextOffset)
+			rawEnd := st.TextOffset + st.TextLen
+			if st.TextLen < 0 {
+				rawEnd = start
+			}
+			end := clampUTF16Offset(text, start, rawEnd)
+			if end <= start {
+				continue
+			}
+			st.TextOffset = start
+			st.TextLen = end - start
+			cursor = end
+			out = append(out, st)
+		default:
+			out = append(out, st)
+		}
+	}
+	return out
 }
 
 type liveTurnState struct {
@@ -172,6 +196,7 @@ type liveTurnState struct {
 	autoToolSeq          int
 	steps                []TurnStepTrace
 	thoughtStepSeq       int
+	textStepSeq          int
 	steerStepSeq         int
 	activeThoughtIdx     int
 	activeThoughtStartMS int64
@@ -205,6 +230,7 @@ func (s *liveTurnState) reset(nowMS int64) int64 {
 	s.autoToolSeq = 0
 	s.steps = nil
 	s.thoughtStepSeq = 0
+	s.textStepSeq = 0
 	s.steerStepSeq = 0
 	s.activeThoughtIdx = -1
 	s.activeThoughtStartMS = 0
@@ -474,7 +500,22 @@ func (s *liveTurnState) appendText(text string, nowMS int64) StreamDeltaPayload 
 			outText = "\n\n" + text
 		}
 	}
+	outStart := utf16Len(s.text.String())
 	s.text.WriteString(outText)
+	outDelta := utf16Len(outText)
+	if len(s.steps) == 0 || s.steps[len(s.steps)-1].Kind != "text" {
+		s.textStepSeq++
+		stepID := fmt.Sprintf("tx-%d", s.textStepSeq)
+		s.steps = append(s.steps, TurnStepTrace{
+			Kind:       "text",
+			ID:         stepID,
+			TextOffset: outStart,
+			TextLen:    outDelta,
+		})
+	} else {
+		s.steps[len(s.steps)-1].TextLen += outDelta
+	}
+	activeStep := s.steps[len(s.steps)-1]
 	s.updateSeq++
 	return StreamDeltaPayload{
 		UpdateSeq:  s.updateSeq,
@@ -482,6 +523,8 @@ func (s *liveTurnState) appendText(text string, nowMS int64) StreamDeltaPayload 
 		Phase:      s.phase,
 		Text:       outText,
 		ThinkingMS: s.currentThinkingMS(nowMS),
+		StepID:     activeStep.ID,
+		TextOffset: activeStep.TextOffset,
 		TSMS:       nowMS,
 	}
 }
@@ -696,10 +739,22 @@ func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText stri
 		if snap.Text == "" {
 			snap.Text = assistantText
 		} else if assistantText != snap.Text && assistantText != rawStreamText {
+			// PostResponse middleware rewrote the assistant text completely: update snap.Text
+			// and strip pre-middleware "text" steps so rewritten text is never sliced at stale offsets.
 			snap.Text = assistantText
+			if len(snap.Steps) > 0 {
+				kept := make([]TurnStepTrace, 0, len(snap.Steps))
+				for _, step := range snap.Steps {
+					if step.Kind == "text" {
+						continue
+					}
+					kept = append(kept, step)
+				}
+				snap.Steps = kept
+			}
 		}
 	}
-	normalizeSteerOffsets(snap.Text, snap.Steps)
+	snap.Steps = normalizeStepOffsets(snap.Text, snap.Steps)
 	ms.activeTurn = nil
 	return snap
 }

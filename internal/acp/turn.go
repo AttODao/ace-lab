@@ -615,6 +615,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 
 		assistantText := res.Text
 		ms.mu.Lock()
+		if ms.activeTurn != nil && assistantText != "" && assistantText == ms.activeTurn.rawText.String() && ms.activeTurn.text.Len() > 0 {
+			assistantText = ms.activeTurn.text.String()
+		}
 		unattendedNow := ms.cfg.UnattendedMode
 		ms.mu.Unlock()
 		var decisions []AutonomousDecision
