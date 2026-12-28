@@ -6761,6 +6761,10 @@
       }).then(() => {
         state.editingOwnerProfile = false;
         showToast(tr('knowledge.owner_profile_saved', 'Owner profile saved', 'オーナープロファイルを保存しました'));
+        if (state.pendingConsolidationRefresh) {
+          state.pendingConsolidationRefresh = false;
+          return refreshKnowledgeAndOps();
+        }
         return AceLab.loadKnowledge();
       }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
         pendingKnowledgeOps.delete(opKey);
@@ -6793,6 +6797,10 @@
       }).then(() => {
         state.addingRuleOpen = false;
         showToast(tr('knowledge.rule_saved_toast', 'Rule saved', 'ルールを保存しました'));
+        if (state.pendingConsolidationRefresh) {
+          state.pendingConsolidationRefresh = false;
+          return refreshKnowledgeAndOps();
+        }
         return AceLab.loadKnowledge();
       }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
         pendingKnowledgeOps.delete(opKey);
@@ -6825,6 +6833,10 @@
       }).then(() => {
         state.editingRuleName = null;
         showToast(tr('knowledge.rule_saved_toast', 'Rule saved', 'ルールを保存しました'));
+        if (state.pendingConsolidationRefresh) {
+          state.pendingConsolidationRefresh = false;
+          return refreshKnowledgeAndOps();
+        }
         return AceLab.loadKnowledge();
       }).catch((err) => showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true)).finally(() => {
         pendingKnowledgeOps.delete(opKey);
@@ -6910,6 +6922,7 @@
         AceLab.syncViewHash('profiles', { profileId: resolvedPid });
       }
       renderProfilesView({ force: true });
+      flushPendingConsolidationRefresh();
     },
     'profile-toggle': (target) => {
       const fieldPath = String((target && target.dataset && target.dataset.profileField) || '').trim();
@@ -7030,7 +7043,9 @@
         if (typeof AceLab.loadProfiles === 'function' && !hasActiveInlineEditor('profiles')) {
           AceLab.loadProfiles().catch(() => {});
         }
-        if (typeof AceLab.loadOps === 'function') AceLab.loadOps().catch(() => {});
+        if (!flushPendingConsolidationRefresh() && typeof AceLab.loadOps === 'function') {
+          AceLab.loadOps().catch(() => {});
+        }
       }).catch((err) => {
         pendingProfileOps.delete(pid);
         const errMsg = (err && err.message) ? String(err.message) : tr('profiles.save_failed', 'Save failed', '保存に失敗しました');
@@ -7080,7 +7095,9 @@
         if (typeof AceLab.loadProfiles === 'function' && !hasActiveInlineEditor('profiles')) {
           AceLab.loadProfiles().catch(() => {});
         }
-        if (typeof AceLab.loadOps === 'function') AceLab.loadOps().catch(() => {});
+        if (!flushPendingConsolidationRefresh() && typeof AceLab.loadOps === 'function') {
+          AceLab.loadOps().catch(() => {});
+        }
       }).catch((err) => {
         pendingProfileOps.delete(pid);
         const errMsg = (err && err.message) ? String(err.message) : tr('profiles.save_failed', 'Save failed', '保存に失敗しました');
@@ -7333,9 +7350,26 @@
     }
   }
 
+  let pendingFocusOutFlushTimer = null;
+  function handleViewFieldFocusOut(evt) {
+    if (!state.pendingConsolidationRefresh) return;
+    const target = evt && evt.target;
+    const tag = String((target && target.tagName) || '').toUpperCase();
+    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return;
+    if (pendingFocusOutFlushTimer !== null) {
+      clearTimeout(pendingFocusOutFlushTimer);
+      pendingFocusOutFlushTimer = null;
+    }
+    pendingFocusOutFlushTimer = setTimeout(() => {
+      pendingFocusOutFlushTimer = null;
+      flushPendingConsolidationRefresh();
+    }, 0);
+  }
+
   if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
     document.addEventListener('input', handleViewFieldMutation);
     document.addEventListener('change', handleViewFieldChange);
+    document.addEventListener('focusout', handleViewFieldFocusOut);
   }
 
   Object.assign(AceLab, {

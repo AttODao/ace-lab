@@ -14737,6 +14737,8 @@ const listeners = {};
 const calls = [];
 const wsInstances = [];
 let liveConsolidateBtns = [];
+let pendingTimers = [];
+let nextTimerId = 1;
 const hashHistory = [];
 const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '' };
 const cloneObj = (o) => JSON.parse(JSON.stringify(o));
@@ -14746,6 +14748,34 @@ const backend = {
   globalEpoch: 12,
   epochByProject: {},
   tasks: [],
+  ownerProfileContent: '',
+  rules: [],
+  profiles: [
+    {
+      profile_id: 'prof-primary',
+      display_name: 'Primary Implementer',
+      is_base_template: false,
+      overridden: false,
+      baseline: {
+        match_patterns: ['model-a'],
+        prompt_overlay: { static_prefix_addendum: '', dynamic_tail_reanchor: '' },
+        edit_strategy: { mode: 'acp_native', max_single_edit_lines: 200, block_shell_file_mutation: false },
+        tool_preset: { preset: 'standard', tool_output_max_lines: 200, native_shell_deny_fatal: false },
+        context_policy: { prune_after_turns: 0, handoff_threshold_pct: 75, max_active_skills: 0, subtask_prefix_sharing: false },
+        engine_passthrough: { reasoning_trace_mode: 'preserve_all', cache_hint_mode: 'implicit_prefix', force_tool_choice_auto: false, disable_native_tools: false },
+        workflow_policy: { require_plan_above_files: 0, max_same_error_before_replan: 0, review_strictness: 'standard', middleware: [] }
+      },
+      effective: {
+        match_patterns: ['model-a'],
+        prompt_overlay: { static_prefix_addendum: '', dynamic_tail_reanchor: '' },
+        edit_strategy: { mode: 'acp_native', max_single_edit_lines: 200, block_shell_file_mutation: false },
+        tool_preset: { preset: 'standard', tool_output_max_lines: 200, native_shell_deny_fatal: false },
+        context_policy: { prune_after_turns: 0, handoff_threshold_pct: 75, max_active_skills: 0, subtask_prefix_sharing: false },
+        engine_passthrough: { reasoning_trace_mode: 'preserve_all', cache_hint_mode: 'implicit_prefix', force_tool_choice_auto: false, disable_native_tools: false },
+        workflow_policy: { require_plan_above_files: 0, max_same_error_before_replan: 0, review_strictness: 'standard', middleware: [] }
+      }
+    }
+  ],
   consolidationJobSeq: 0,
   consolidationStatus: { status: 'idle' },
   settingsRevision: 1,
@@ -14836,7 +14866,9 @@ const ctx = {
   navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
   WebSocket: FakeWS,
   IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
-  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  setTimeout: (fn, ms) => { const id = nextTimerId++; pendingTimers.push({ id, fn, ms: Number(ms || 0) }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {},
   fetch: async (url, opts) => {
     const method = (opts && opts.method) || 'GET';
     const rawBody = opts && opts.body;
@@ -14869,9 +14901,55 @@ const ctx = {
       return makeResp(200, {
         proposals: cloneObj(backend.proposals),
         global_facts: [], project_facts: [], reversible_facts: [],
-        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, source: '', editable: true },
-        rules: [], skills: [], lint: { errors: [], warnings: [] }, flags: { stale_terms: [], grandfathered_skills: [] }
+        owner_profile: {
+          exists: Boolean(backend.ownerProfileContent),
+          content: backend.ownerProfileContent,
+          estimated_tokens: Math.ceil(backend.ownerProfileContent.length / 4),
+          max_tokens: 800,
+          source: backend.ownerProfileContent ? 'knowledge_dir' : '',
+          editable: true
+        },
+        rules: cloneObj(backend.rules), skills: [], lint: { errors: [], warnings: [] }, flags: { stale_terms: [], grandfathered_skills: [] }
       });
+    }
+    if (url === '/api/v1/knowledge/owner-profile' && method === 'PUT') {
+      backend.ownerProfileContent = String((parsedBody && parsedBody.content) || '');
+      return makeResp(200, { saved: true });
+    }
+    if (url.startsWith('/api/v1/knowledge/rules/') && method === 'PUT') {
+      const name = decodeURIComponent(url.slice('/api/v1/knowledge/rules/'.length));
+      const content = String((parsedBody && parsedBody.content) || '');
+      const existing = backend.rules.find((r) => r.name === name);
+      if (existing) {
+        existing.content = content;
+      } else {
+        backend.rules.push({ name, content, source: 'knowledge_dir', editable: true });
+      }
+      return makeResp(200, { name, saved: true });
+    }
+    if (url === '/api/v1/profiles' && method === 'GET') {
+      return makeResp(200, {
+        profiles: cloneObj(backend.profiles), middleware_ids: [],
+        effective_overrides: {}, engines: {}, audits: {}
+      });
+    }
+    if (url.startsWith('/api/v1/profiles/') && url.endsWith('/override') && method === 'DELETE') {
+      const pid = decodeURIComponent(url.slice('/api/v1/profiles/'.length, -'/override'.length));
+      const prof = backend.profiles.find((p) => p.profile_id === pid);
+      if (prof) {
+        prof.overridden = false;
+        prof.effective = cloneObj(prof.baseline);
+      }
+      return makeResp(200, cloneObj(prof || {}));
+    }
+    if (url.startsWith('/api/v1/profiles/') && method === 'PATCH') {
+      const pid = decodeURIComponent(url.slice('/api/v1/profiles/'.length));
+      const prof = backend.profiles.find((p) => p.profile_id === pid);
+      if (prof && parsedBody) {
+        prof.overridden = true;
+        prof.effective = cloneObj(parsedBody);
+      }
+      return makeResp(200, cloneObj(prof || {}));
     }
     if (url === '/api/v1/ops/consolidate/status' && method === 'GET') {
       return makeResp(200, cloneObj(backend.consolidationStatus));
@@ -14988,6 +15066,7 @@ const ctx = {
   },
   document: {
     readyState: 'complete',
+    activeElement: null,
     documentElement: makeEl('html', 'html'),
     body: { classList: makeClassList() },
     getElementById: getEl,
@@ -15674,6 +15753,253 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeTaskDefer + 1, 'toggle-task-config close flushes exactly 1 Knowledge GET');
   assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforeTaskDefer + 1, 'toggle-task-config close flushes exactly 1 Ops GET');
   assert(getEl('tasks-host').innerHTML.includes('Epoch #19') && !getEl('tasks-host').innerHTML.includes('id="task-edit-schedule"'), 'tasks view renders refreshed Epoch #19 after closing editor');
+
+  // 11c. Owner Profile, New Rule, and Rule Edit saves flush pending consolidation refresh via refreshKnowledgeAndOps().
+  AceLab.switchView('knowledge', { subtab: 'rules' });
+  await flush(14);
+
+  // Owner Profile save flushes knowledge-items, macros, ops, and clears pendingConsolidationRefresh.
+  clickAction({ action: 'edit-owner-profile' });
+  assert.strictEqual(AceLab.state.editingOwnerProfile, true, 'edit-owner-profile opens Owner Profile inline editor');
+  assert.strictEqual(AceLab.hasActiveInlineEditor('knowledge'), true, 'Owner Profile editor registers active inline editor');
+  const ownerEditorHTML = getEl('knowledge-host').innerHTML;
+  assert(ownerEditorHTML.includes('id="knowledge-owner-textarea"') && ownerEditorHTML.includes('data-action="save-owner-profile"'), 'Owner Profile inline editor rendered');
+  const kCallsBeforeOwner = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const opsCallsBeforeOwner = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const itemsCallsBeforeOwner = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const macrosCallsBeforeOwner = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+
+  backend.epoch = 20;
+  backend.globalEpoch = 20;
+  const deferredOwnerJob = {
+    job_id: 'cons-job-deferred-owner', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 2, approved: 1, rejected: 0, deferred: 0,
+    started_at: 1700002700, updated_at: 1700002710, finished_at: 1700002710,
+    result: { epoch: 20, global_epoch: 20, approved: 1, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredOwnerJob);
+  emitConsolidationWS(deferredOwnerJob);
+  await flush(14);
+  assert.strictEqual(AceLab.state.editingOwnerProfile, true, 'editingOwnerProfile preserved during WS completed');
+  assert.strictEqual(getEl('knowledge-host').innerHTML, ownerEditorHTML, 'Owner Profile editor DOM is NOT clobbered during WS completed');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh queued while editing Owner Profile');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeOwner, '0 knowledge-items GETs while Owner Profile editor is open');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforeOwner, '0 macros GETs while Owner Profile editor is open');
+
+  getEl('knowledge-owner-textarea').value = 'Updated owner preferences';
+  clickAction({ action: 'save-owner-profile' });
+  await flush(16);
+  const ownerPutCall = calls.find(c => c.method === 'PUT' && c.url === '/api/v1/knowledge/owner-profile');
+  assert(ownerPutCall && ownerPutCall.body && ownerPutCall.body.content === 'Updated owner preferences', 'save-owner-profile PUTs updated owner profile');
+  assert.strictEqual(AceLab.state.editingOwnerProfile, false, 'save-owner-profile closes Owner Profile editor');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'save-owner-profile clears pendingConsolidationRefresh');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeOwner + 1, 'save-owner-profile flushes exactly 1 Knowledge GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforeOwner + 1, 'save-owner-profile flushes exactly 1 Ops GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeOwner + 1, 'save-owner-profile flushes exactly 1 knowledge-items GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforeOwner + 1, 'save-owner-profile flushes exactly 1 macros GET');
+  assert(getEl('knowledge-host').innerHTML.includes('Epoch #20') && getEl('knowledge-host').innerHTML.includes('Updated owner preferences'), 'save-owner-profile renders refreshed Epoch #20 and updated owner profile');
+
+  // New Rule save flushes knowledge-items, macros, ops, and clears pendingConsolidationRefresh.
+  clickAction({ action: 'toggle-add-rule' });
+  assert.strictEqual(AceLab.state.addingRuleOpen, true, 'toggle-add-rule opens new rule editor');
+  assert.strictEqual(AceLab.hasActiveInlineEditor('knowledge'), true, 'new rule editor registers active inline editor');
+  const newRuleEditorHTML = getEl('knowledge-host').innerHTML;
+  const kCallsBeforeNewRule = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const opsCallsBeforeNewRule = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const itemsCallsBeforeNewRule = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const macrosCallsBeforeNewRule = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+
+  backend.epoch = 21;
+  backend.globalEpoch = 21;
+  const deferredNewRuleJob = {
+    job_id: 'cons-job-deferred-new-rule', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 2, approved: 1, rejected: 0, deferred: 0,
+    started_at: 1700002800, updated_at: 1700002810, finished_at: 1700002810,
+    result: { epoch: 21, global_epoch: 21, approved: 1, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredNewRuleJob);
+  emitConsolidationWS(deferredNewRuleJob);
+  await flush(14);
+  assert.strictEqual(getEl('knowledge-host').innerHTML, newRuleEditorHTML, 'new rule editor DOM is NOT clobbered during WS completed');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh queued while adding new rule');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeNewRule, '0 knowledge-items GETs while new rule form is open');
+
+  getEl('knowledge-new-rule-name').value = 'strict-checks';
+  getEl('knowledge-new-rule-content').value = 'Always run race tests.';
+  clickAction({ action: 'submit-new-rule' });
+  await flush(16);
+  assert.strictEqual(AceLab.state.addingRuleOpen, false, 'submit-new-rule closes new rule editor');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'submit-new-rule clears pendingConsolidationRefresh');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeNewRule + 1, 'submit-new-rule flushes exactly 1 Knowledge GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforeNewRule + 1, 'submit-new-rule flushes exactly 1 Ops GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeNewRule + 1, 'submit-new-rule flushes exactly 1 knowledge-items GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforeNewRule + 1, 'submit-new-rule flushes exactly 1 macros GET');
+
+  // Existing Rule edit save flushes knowledge-items, macros, ops, and clears pendingConsolidationRefresh.
+  clickAction({ action: 'edit-rule', name: 'strict-checks' });
+  assert.strictEqual(AceLab.state.editingRuleName, 'strict-checks', 'edit-rule opens rule inline editor');
+  assert.strictEqual(AceLab.hasActiveInlineEditor('knowledge'), true, 'rule edit registers active inline editor');
+  const editRuleHTML = getEl('knowledge-host').innerHTML;
+  const kCallsBeforeEditRule = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const opsCallsBeforeEditRule = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const itemsCallsBeforeEditRule = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const macrosCallsBeforeEditRule = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+
+  backend.epoch = 22;
+  backend.globalEpoch = 22;
+  const deferredEditRuleJob = {
+    job_id: 'cons-job-deferred-edit-rule', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 2, approved: 1, rejected: 0, deferred: 0,
+    started_at: 1700002900, updated_at: 1700002910, finished_at: 1700002910,
+    result: { epoch: 22, global_epoch: 22, approved: 1, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredEditRuleJob);
+  emitConsolidationWS(deferredEditRuleJob);
+  await flush(14);
+  assert.strictEqual(getEl('knowledge-host').innerHTML, editRuleHTML, 'rule edit DOM is NOT clobbered during WS completed');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh queued while editing rule');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforeEditRule, '0 macros GETs while rule editor is open');
+
+  getEl('knowledge-edit-rule-content').value = 'Always run race and lint checks.';
+  clickAction({ action: 'save-rule-edit', name: 'strict-checks' });
+  await flush(16);
+  assert.strictEqual(AceLab.state.editingRuleName, null, 'save-rule-edit closes rule editor');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'save-rule-edit clears pendingConsolidationRefresh');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeEditRule + 1, 'save-rule-edit flushes exactly 1 Knowledge GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforeEditRule + 1, 'save-rule-edit flushes exactly 1 Ops GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeEditRule + 1, 'save-rule-edit flushes exactly 1 knowledge-items GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforeEditRule + 1, 'save-rule-edit flushes exactly 1 macros GET');
+
+  // 11d. Profile Save and Profile Reset flush pending consolidation refresh after clearing state.profileDirty.
+  AceLab.switchView('profiles');
+  await flush(14);
+  clickAction({ action: 'profile-toggle', profileField: 'edit_strategy.block_shell_file_mutation' });
+  assert.strictEqual(AceLab.state.profileDirty, true, 'profile-toggle marks profileDirty');
+  const kCallsBeforeProfSave = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const opsCallsBeforeProfSave = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const itemsCallsBeforeProfSave = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const macrosCallsBeforeProfSave = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+
+  backend.epoch = 23;
+  backend.globalEpoch = 23;
+  const deferredProfSaveJob = {
+    job_id: 'cons-job-deferred-prof-save', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 1, approved: 0, rejected: 0, deferred: 0,
+    started_at: 1700003000, updated_at: 1700003010, finished_at: 1700003010,
+    result: { epoch: 23, global_epoch: 23, approved: 0, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredProfSaveJob);
+  emitConsolidationWS(deferredProfSaveJob);
+  await flush(14);
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh queued while profile is dirty');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeProfSave, '0 knowledge-items GETs while profile is dirty');
+
+  clickAction({ action: 'profile-save' });
+  await flush(16);
+  assert.strictEqual(AceLab.state.profileDirty, false, 'profile-save clears profileDirty');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'profile-save flushes pendingConsolidationRefresh');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeProfSave + 1, 'profile-save flushes exactly 1 Knowledge GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforeProfSave + 1, 'profile-save flushes exactly 1 Ops GET (no duplicate)');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeProfSave + 1, 'profile-save flushes exactly 1 knowledge-items GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforeProfSave + 1, 'profile-save flushes exactly 1 macros GET');
+
+  clickAction({ action: 'profile-toggle', profileField: 'edit_strategy.block_shell_file_mutation' });
+  assert.strictEqual(AceLab.state.profileDirty, true, 'profile-toggle marks profileDirty before reset');
+  const kCallsBeforeProfReset = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const opsCallsBeforeProfReset = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const itemsCallsBeforeProfReset = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const macrosCallsBeforeProfReset = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+
+  backend.epoch = 24;
+  backend.globalEpoch = 24;
+  const deferredProfResetJob = {
+    job_id: 'cons-job-deferred-prof-reset', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 1, approved: 0, rejected: 0, deferred: 0,
+    started_at: 1700003100, updated_at: 1700003110, finished_at: 1700003110,
+    result: { epoch: 24, global_epoch: 24, approved: 0, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredProfResetJob);
+  emitConsolidationWS(deferredProfResetJob);
+  await flush(14);
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh queued while profile is dirty before reset');
+
+  clickAction({ action: 'profile-reset' });
+  await flush(16);
+  assert.strictEqual(AceLab.state.profileDirty, false, 'profile-reset clears profileDirty');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'profile-reset flushes pendingConsolidationRefresh');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeProfReset + 1, 'profile-reset flushes exactly 1 Knowledge GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforeProfReset + 1, 'profile-reset flushes exactly 1 Ops GET (no duplicate)');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeProfReset + 1, 'profile-reset flushes exactly 1 knowledge-items GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforeProfReset + 1, 'profile-reset flushes exactly 1 macros GET');
+
+  // 11e. Focused #tasks-search-in defers consolidation refresh; blurring (focusout) schedules setTimeout(..., 0) and flushes cleanly.
+  AceLab.switchView('tasks');
+  await flush(14);
+  const tasksSearchInput = makeEl('tasks-search-in', 'input');
+  tasksSearchInput.closest = (sel) => (sel === '#tasks-host' ? getEl('tasks-host') : null);
+  elements.set('tasks-search-in', tasksSearchInput);
+  const origTasksHostContains = getEl('tasks-host').contains;
+  getEl('tasks-host').contains = (other) => other === tasksSearchInput || origTasksHostContains.call(getEl('tasks-host'), other);
+  ctx.document.activeElement = tasksSearchInput;
+  assert.strictEqual(AceLab.state.editingTaskId, null, 'no task config editor open during search focus test');
+  assert.strictEqual(AceLab.hasActiveInlineEditor('tasks'), true, 'focused #tasks-search-in counts as active inline editor');
+
+  const tasksSearchHTML = getEl('tasks-host').innerHTML;
+  const tasksCallsBeforeSearchDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/tasks').length;
+  const kCallsBeforeSearchDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const opsCallsBeforeSearchDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const itemsCallsBeforeSearchDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const macrosCallsBeforeSearchDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+
+  backend.epoch = 25;
+  backend.globalEpoch = 25;
+  const deferredSearchJob = {
+    job_id: 'cons-job-deferred-search-blur', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 1, approved: 0, rejected: 0, deferred: 0,
+    started_at: 1700003200, updated_at: 1700003210, finished_at: 1700003210,
+    result: { epoch: 25, global_epoch: 25, approved: 0, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredSearchJob);
+  emitConsolidationWS(deferredSearchJob);
+  await flush(14);
+  assert.strictEqual(getEl('tasks-host').innerHTML, tasksSearchHTML, 'focused #tasks-search-in DOM is NOT clobbered during WS completed');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh queued while #tasks-search-in is focused');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/tasks').length, tasksCallsBeforeSearchDefer, '0 Tasks GETs while #tasks-search-in is focused');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeSearchDefer, '0 knowledge-items GETs while #tasks-search-in is focused');
+
+  const focusoutHandlers = listeners.focusout || [];
+  assert(focusoutHandlers.length > 0, 'document registers focusout listener');
+  const runZeroTimers = () => {
+    const zeroTimers = pendingTimers.filter(t => t.ms === 0);
+    pendingTimers = pendingTimers.filter(t => t.ms !== 0);
+    zeroTimers.forEach(t => t.fn());
+    return zeroTimers.length;
+  };
+  pendingTimers = pendingTimers.filter(t => t.ms !== 0);
+
+  // Non-form control focusout must not schedule a flush timer.
+  focusoutHandlers.forEach(fn => fn({ target: makeEl('non-form-btn', 'button') }));
+  assert.strictEqual(pendingTimers.filter(t => t.ms === 0).length, 0, 'focusout on non-form button schedules 0 flush timers');
+
+  // If focus remains on a form control inside #tasks-host when the macrotask fires, refresh stays deferred.
+  focusoutHandlers.forEach(fn => fn({ target: tasksSearchInput }));
+  assert.strictEqual(runZeroTimers(), 1, 'focusout on #tasks-search-in schedules 1 zero-delay flush timer');
+  await flush(10);
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'refresh stays deferred if focus remains inside #tasks-host');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/tasks').length, tasksCallsBeforeSearchDefer, '0 Tasks GETs while activeElement stays on #tasks-search-in');
+
+  // Blurring #tasks-search-in to document.body flushes the deferred refresh cleanly on the next tick.
+  ctx.document.activeElement = ctx.document.body;
+  focusoutHandlers.forEach(fn => fn({ target: tasksSearchInput }));
+  assert.strictEqual(runZeroTimers(), 1, 'blurring #tasks-search-in schedules 1 zero-delay flush timer');
+  await flush(16);
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'focusout blur clears pendingConsolidationRefresh');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/tasks').length, tasksCallsBeforeSearchDefer + 1, 'focusout blur flushes exactly 1 Tasks GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeSearchDefer + 1, 'focusout blur flushes exactly 1 Knowledge GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforeSearchDefer + 1, 'focusout blur flushes exactly 1 Ops GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforeSearchDefer + 1, 'focusout blur flushes exactly 1 knowledge-items GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforeSearchDefer + 1, 'focusout blur flushes exactly 1 macros GET');
+  assert(getEl('tasks-host').innerHTML.includes('Epoch #25'), 'tasks view renders refreshed Epoch #25 after #tasks-search-in blur');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
