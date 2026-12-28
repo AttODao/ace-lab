@@ -473,7 +473,6 @@
       if (kind === 'turn_start' || turnSeq > stoppedSeq) {
         delete state.stoppedTurnSeqs[sid];
         if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sid];
-        if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[sid];
       }
     }
 
@@ -587,7 +586,6 @@
     if (stoppedSeq > 0 && snapTurnSeq > stoppedSeq && state.stoppedTurnSeqs) {
       delete state.stoppedTurnSeqs[sessionID];
       if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sessionID];
-      if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[sessionID];
     }
     const sameTurn = Boolean(existing && existing.turnSeq === snapTurnSeq);
     if (sameTurn && existing.hydratedBase && existing.lastUpdateSeq >= snapSeq) {
@@ -1019,6 +1017,40 @@
     return changed;
   }
 
+  function parseNonNegNumber(val) {
+    if (typeof val === 'number') return Number.isFinite(val) ? val : NaN;
+    if (typeof val === 'string' && val.trim() !== '') {
+      const n = Number(val);
+      return Number.isFinite(n) ? n : NaN;
+    }
+    return NaN;
+  }
+
+  function clampStoppedTurnSeqForRewind(sessionID, payload) {
+    if (!sessionID || !state.stoppedTurnSeqs || !state.stoppedTurnSeqs[sessionID]) return;
+    const parsed = parseJSONPayload(payload);
+    if (!parsed || parsed.reason !== 'rewind_both') return;
+    let newTurns = NaN;
+    if (Object.prototype.hasOwnProperty.call(parsed, 'new_turn_count')) {
+      newTurns = parseNonNegNumber(parsed.new_turn_count);
+    } else if (Object.prototype.hasOwnProperty.call(parsed, 'upto')) {
+      newTurns = parseNonNegNumber(parsed.upto);
+    } else if (Object.prototype.hasOwnProperty.call(parsed, 'turn_seq')) {
+      const ts = parseNonNegNumber(parsed.turn_seq);
+      if (Number.isFinite(ts) && ts >= 1) {
+        newTurns = ts - 1;
+      }
+    }
+    if (!Number.isFinite(newTurns) || newTurns < 0) return;
+    const clampedTurns = Math.floor(newTurns);
+    if (clampedTurns <= 0) {
+      delete state.stoppedTurnSeqs[sessionID];
+      if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sessionID];
+    } else if (Number(state.stoppedTurnSeqs[sessionID]) > clampedTurns) {
+      state.stoppedTurnSeqs[sessionID] = clampedTurns;
+    }
+  }
+
   function handleSessionOrQueueUpdated(kind, sessionID) {
     if (kind === 'session_updated') {
       loadBootstrap(true).catch(() => {});
@@ -1046,24 +1078,8 @@
       return false;
     }
     if (raw.seq === 0 && (kind === 'queue_updated' || kind === 'session_updated')) {
-      if (kind === 'session_updated' && sessionID && state.stoppedTurnSeqs && Object.prototype.hasOwnProperty.call(state.stoppedTurnSeqs, sessionID)) {
-        const parsedUpd = parseJSONPayload(payload);
-        if (parsedUpd && parsedUpd.reason === 'rewind_both') {
-          const rawUpto = (typeof parsedUpd.upto === 'number' && Number.isFinite(parsedUpd.upto))
-            ? parsedUpd.upto
-            : (typeof parsedUpd.turn_seq === 'number' && Number.isFinite(parsedUpd.turn_seq) ? parsedUpd.turn_seq - 1 : NaN);
-          if (Number.isFinite(rawUpto)) {
-            const upto = Math.max(0, Math.floor(rawUpto));
-            const clamped = Math.min(Number(state.stoppedTurnSeqs[sessionID] || 0), upto);
-            if (clamped <= 0) {
-              delete state.stoppedTurnSeqs[sessionID];
-              if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sessionID];
-              if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[sessionID];
-            } else {
-              state.stoppedTurnSeqs[sessionID] = clamped;
-            }
-          }
-        }
+      if (kind === 'session_updated') {
+        clampStoppedTurnSeqForRewind(sessionID, payload);
       }
       if (triggerSideEffects) {
         handleSessionOrQueueUpdated(kind, sessionID);
@@ -1130,20 +1146,19 @@
         if (live) {
           delete state.liveTurns[sessionID];
         }
-        if (evTurnSeq > 0) {
+        if (sessionID && evTurnSeq > 0) {
           if (!state.stoppedTurnSeqs || typeof state.stoppedTurnSeqs !== 'object') {
             state.stoppedTurnSeqs = {};
           }
-          state.stoppedTurnSeqs[sessionID] = Math.max(Number(state.stoppedTurnSeqs[sessionID] || 0), evTurnSeq);
-          state.stopEpoch = Number(state.stopEpoch || 0) + 1;
-          if (!state.stoppedTurnEpoch || typeof state.stoppedTurnEpoch !== 'object') {
-            state.stoppedTurnEpoch = {};
+          const prevStoppedSeq = Number(state.stoppedTurnSeqs[sessionID] || 0);
+          state.stoppedTurnSeqs[sessionID] = Math.max(prevStoppedSeq, evTurnSeq);
+          if (evTurnSeq > prevStoppedSeq || !(state.stoppedTurnEpoch && state.stoppedTurnEpoch[sessionID])) {
+            state.stopEpoch = Number(state.stopEpoch || 0) + 1;
+            if (!state.stoppedTurnEpoch || typeof state.stoppedTurnEpoch !== 'object') {
+              state.stoppedTurnEpoch = {};
+            }
+            state.stoppedTurnEpoch[sessionID] = state.stopEpoch;
           }
-          state.stoppedTurnEpoch[sessionID] = state.stopEpoch;
-          if (!state.stoppedEventEpoch || typeof state.stoppedEventEpoch !== 'object') {
-            state.stoppedEventEpoch = {};
-          }
-          state.stoppedEventEpoch[sessionID] = state.stopEpoch;
         }
         if (state.currentSession && state.currentSession.id === sessionID) {
           state.currentSession.attention_state = 'idle';
@@ -1161,6 +1176,8 @@
           if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
         }
       }
+    } else if (kind === 'session_updated') {
+      clampStoppedTurnSeqForRewind(sessionID, payload);
     }
 
     if (state.currentSessionId && sessionID === state.currentSessionId) {
@@ -1310,17 +1327,16 @@
           if (Number(s.turn_count || 0) > stoppedSeq || (recEpoch > 0 && stopEpochAtStart >= recEpoch)) {
             delete state.stoppedTurnSeqs[s.id];
             if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[s.id];
-            if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[s.id];
           } else {
             s.attention_state = 'idle';
             reconcileStoppedSessionBuckets(s.id);
           }
-        } else {
-          const evEpoch = Number((state.stoppedEventEpoch && state.stoppedEventEpoch[s.id]) || 0);
-          if (recEpoch === 0 || (stopEpochAtStart >= recEpoch && evEpoch === recEpoch)) {
+        } else if (typeof s.turn_count === 'number' && Number.isFinite(s.turn_count) && s.turn_count < stoppedSeq && (recEpoch === 0 || stopEpochAtStart >= recEpoch)) {
+          if (s.turn_count <= 0) {
             delete state.stoppedTurnSeqs[s.id];
             if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[s.id];
-            if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[s.id];
+          } else {
+            state.stoppedTurnSeqs[s.id] = s.turn_count;
           }
         }
       }
@@ -1770,10 +1786,16 @@
         return;
       }
       if (frame.type === 'queue_updated' || frame.type === 'session_updated') {
+        if (frame.type === 'session_updated') {
+          clampStoppedTurnSeqForRewind(frame.session_id || '', frame.payload !== undefined ? frame.payload : frame.payload_json);
+        }
         handleSessionOrQueueUpdated(frame.type, frame.session_id || '');
         return;
       }
       if (frame.type === 'event' && (frame.kind === 'queue_updated' || frame.kind === 'session_updated') && typeof frame.seq !== 'number') {
+        if (frame.kind === 'session_updated') {
+          clampStoppedTurnSeqForRewind(frame.session_id || '', frame.payload !== undefined ? frame.payload : frame.payload_json);
+        }
         handleSessionOrQueueUpdated(frame.kind, frame.session_id || '');
         return;
       }

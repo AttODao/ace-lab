@@ -533,6 +533,17 @@
     if (seq !== state.sessionLoadSeq || state.draft || state.currentSessionId !== sid) return;
 
     state.currentSession = data.session || null;
+    if (state.currentSession && (state.currentSession.attention_state === 'running' || state.currentSession.attention_state === 'waiting_exec')) {
+      const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(sid));
+      const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid]) || 0);
+      const turnCount = Number(state.currentSession.turn_count || 0);
+      if (isStopping || (stoppedSeq > 0 && turnCount <= stoppedSeq)) {
+        state.currentSession.attention_state = 'idle';
+      } else if (stoppedSeq > 0 && turnCount > stoppedSeq) {
+        delete state.stoppedTurnSeqs[sid];
+        if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sid];
+      }
+    }
     const fetchedEvents = Array.isArray(data.events) ? data.events.slice() : [];
     const fetchedSeqs = new Set(fetchedEvents.map((e) => e && e.seq));
     const maxFetchedSeq = fetchedEvents.reduce(
@@ -1025,6 +1036,11 @@
   }
 
   async function handleStopAll() {
+    if (state.stopAllInFlight) return;
+    state.stopAllInFlight = true;
+    if (typeof AceLab.refreshWorkersPopover === 'function') {
+      AceLab.refreshWorkersPopover();
+    }
     const addedStoppingSids = [];
     try {
       if (!state.stopAllToken) {
@@ -1033,9 +1049,6 @@
         if (!state.popover || state.popover.kind !== 'workers' || state.popover !== armPopover) return;
         state.stopAllToken = armed.confirm_token;
         state.stopAllArmedLabel = tr('workers.confirm_stop_all', 'Confirm Stop All ({count})', { count: armed.active_workers });
-        if (typeof AceLab.refreshWorkersPopover === 'function') {
-          AceLab.refreshWorkersPopover();
-        }
         return;
       }
       const stoppingTargets = [];
@@ -1137,10 +1150,12 @@
       if (addedStoppingSids.length > 0 && typeof AceLab.renderComposerActions === 'function') {
         AceLab.renderComposerActions();
       }
+      showToast(err.message, true);
+    } finally {
+      state.stopAllInFlight = false;
       if (typeof AceLab.refreshWorkersPopover === 'function') {
         AceLab.refreshWorkersPopover();
       }
-      showToast(err.message, true);
     }
   }
 

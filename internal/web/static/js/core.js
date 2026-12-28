@@ -1574,6 +1574,7 @@
     defaultRoleModel: null,
     stopAllToken: null,
     stopAllArmedLabel: null,
+    stopAllInFlight: false,
     probeTimer: null,
     probeTarget: null,
     waitingSinceMs: null,
