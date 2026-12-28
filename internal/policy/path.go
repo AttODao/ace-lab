@@ -252,6 +252,21 @@ func (b *Broker) isDaemonProtectedDir(canonPath string, includeKnowledge bool) (
 	return false, ""
 }
 
+func (b *Broker) canonicalSkillsMountDir(sessionCtx SessionContext) (string, bool) {
+	if strings.TrimSpace(sessionCtx.SkillsMountDir) == "" {
+		return "", false
+	}
+	cleaned := filepath.Clean(sessionCtx.SkillsMountDir)
+	if cleaned == "." || cleaned == string(filepath.Separator) {
+		return "", false
+	}
+	canon, err := b.ResolveCanonicalPath("", cleaned)
+	if err != nil || canon == "" || canon == string(filepath.Separator) {
+		return "", false
+	}
+	return canon, true
+}
+
 func (b *Broker) isAllowedReadRoot(sessionCtx SessionContext, canonPath string) bool {
 	if sessionCtx.WorktreePath != "" {
 		if canonWT, err := b.ResolveCanonicalPath("", sessionCtx.WorktreePath); err == nil && isWithinDir(canonPath, canonWT) {
@@ -283,6 +298,9 @@ func (b *Broker) isAllowedReadRoot(sessionCtx SessionContext, canonPath string) 
 		if canonV, err := b.ResolveCanonicalPath("", b.cfg.VendorSkillsDir); err == nil && isWithinDir(canonPath, canonV) {
 			return true
 		}
+	}
+	if canonSkills, ok := b.canonicalSkillsMountDir(sessionCtx); ok && isWithinDir(canonPath, canonSkills) {
+		return true
 	}
 	return false
 }
@@ -330,6 +348,9 @@ func (b *Broker) CheckPathAccess(sessionCtx SessionContext, rawPath string, acce
 		if serr == nil && isWithinDir(canonPath, canonStore) {
 			return fmt.Errorf("%w: path %q is inside readonly store %q", ErrPolicyDenied, canonPath, storePath)
 		}
+	}
+	if canonSkills, ok := b.canonicalSkillsMountDir(sessionCtx); ok && isWithinDir(canonPath, canonSkills) {
+		return fmt.Errorf("%w: path %q is inside read-only skills mount dir %q", ErrPolicyDenied, canonPath, canonSkills)
 	}
 
 	canonWT, werr := b.ResolveCanonicalPath("", sessionCtx.WorktreePath)

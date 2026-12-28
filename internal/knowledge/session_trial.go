@@ -2,9 +2,12 @@ package knowledge
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -91,60 +94,65 @@ func validateTrialSegment(field, val string, allowSlash bool) error {
 	return nil
 }
 
-// RuleDoc represents a Tier 1 rule file optionally gated by paths: globstar patterns.
+// RuleDoc represents a Tier 1 rule file optionally gated by paths: globstar patterns
+// and optionally scoped to a single project via project: frontmatter.
 type RuleDoc struct {
-	Name  string
-	Paths []string
-	Body  string
+	Name      string
+	ItemID    string
+	ProjectID string
+	Paths     []string
+	Body      string
 }
 
 // ParseRuleFrontmatter extracts optional frontmatter "paths:" entries (inline array or YAML list)
-// and returns the remaining markdown body.
+// and optional "project:" scope, returning the remaining markdown body.
 func ParseRuleFrontmatter(name, raw string) RuleDoc {
-	norm := strings.ReplaceAll(raw, "\r\n", "\n")
-	if !strings.HasPrefix(norm, "---\n") {
+	front, body, ok := splitYAMLFrontmatter(raw)
+	if !ok {
 		return RuleDoc{Name: name, Body: raw}
 	}
-	rest := norm[len("---\n"):]
-	endIdx := strings.Index(rest, "\n---\n")
-	if endIdx < 0 {
-		return RuleDoc{Name: name, Body: raw}
-	}
-	front := rest[:endIdx]
-	body := rest[endIdx+len("\n---\n"):]
 	var paths []string
+	var projectID string
 	inPaths := false
 	for _, line := range strings.Split(front, "\n") {
 		trimmed := strings.TrimSpace(line)
 		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
 			continue
 		}
-		if after, ok := strings.CutPrefix(trimmed, "paths:"); ok {
-			val := strings.TrimSpace(after)
-			if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
-				inner := strings.TrimSpace(val[1 : len(val)-1])
-				if inner != "" {
-					for _, part := range strings.Split(inner, ",") {
-						p := strings.Trim(strings.TrimSpace(part), `"'`)
-						if p != "" {
-							paths = append(paths, p)
+		isTopLevel := strings.TrimLeft(line, " \t") == line
+		if isTopLevel {
+			if after, hasPaths := strings.CutPrefix(trimmed, "paths:"); hasPaths {
+				val := strings.TrimSpace(after)
+				if strings.HasPrefix(val, "[") && strings.HasSuffix(val, "]") {
+					inner := strings.TrimSpace(val[1 : len(val)-1])
+					if inner != "" {
+						for _, part := range strings.Split(inner, ",") {
+							p := parseYAMLScalarValue(part)
+							if p != "" {
+								paths = append(paths, p)
+							}
 						}
 					}
+					inPaths = false
+				} else if val != "" {
+					p := parseYAMLScalarValue(val)
+					if p != "" {
+						paths = append(paths, p)
+					}
+					inPaths = false
+				} else {
+					inPaths = true
 				}
-				inPaths = false
-			} else if val != "" {
-				p := strings.Trim(val, `"'`)
-				if p != "" {
-					paths = append(paths, p)
-				}
-				inPaths = false
-			} else {
-				inPaths = true
+				continue
 			}
-			continue
+			if after, hasProj := strings.CutPrefix(trimmed, "project:"); hasProj {
+				projectID = parseYAMLScalarValue(after)
+				inPaths = false
+				continue
+			}
 		}
 		if inPaths && strings.HasPrefix(trimmed, "- ") {
-			p := strings.Trim(strings.TrimSpace(strings.TrimPrefix(trimmed, "- ")), `"'`)
+			p := parseYAMLScalarValue(strings.TrimPrefix(trimmed, "- "))
 			if p != "" {
 				paths = append(paths, p)
 			}
@@ -152,7 +160,45 @@ func ParseRuleFrontmatter(name, raw string) RuleDoc {
 		}
 		inPaths = false
 	}
-	return RuleDoc{Name: name, Paths: paths, Body: body}
+	return RuleDoc{Name: name, ProjectID: projectID, Paths: paths, Body: body}
+}
+
+func parseYAMLScalarValue(raw string) string {
+	val := strings.TrimSpace(raw)
+	if val == "" {
+		return ""
+	}
+	if val[0] == '"' || val[0] == '\'' {
+		quote := val[0]
+		if end := strings.IndexByte(val[1:], quote); end >= 0 {
+			return strings.TrimSpace(val[1 : 1+end])
+		}
+		return strings.TrimSpace(strings.Trim(val, string(quote)))
+	}
+	if idx := strings.Index(val, " #"); idx >= 0 {
+		val = strings.TrimSpace(val[:idx])
+	}
+	if val == "null" || val == "~" {
+		return ""
+	}
+	return val
+}
+
+func parseSkillFrontmatterProject(raw string) string {
+	front, _, ok := splitYAMLFrontmatter(raw)
+	if !ok {
+		return ""
+	}
+	for _, line := range strings.Split(front, "\n") {
+		if strings.TrimLeft(line, " \t") != line {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if after, hasProj := strings.CutPrefix(trimmed, "project:"); hasProj {
+			return parseYAMLScalarValue(after)
+		}
+	}
+	return ""
 }
 
 // SessionKnowledgeTracker enforces once-per-session Tier 1 paths: rule injection
@@ -182,7 +228,11 @@ func (t *SessionKnowledgeTracker) MatchNewRules(touchedPaths []string) ([]RuleDo
 	defer t.mu.Unlock()
 	var newlyFired []RuleDoc
 	for _, r := range t.rules {
-		if t.firedRules[r.Name] || len(r.Paths) == 0 {
+		ruleKey := r.ItemID
+		if ruleKey == "" {
+			ruleKey = r.Name
+		}
+		if t.firedRules[ruleKey] || len(r.Paths) == 0 {
 			continue
 		}
 		matched := false
@@ -202,7 +252,7 @@ func (t *SessionKnowledgeTracker) MatchNewRules(touchedPaths []string) ([]RuleDo
 			}
 		}
 		if matched {
-			t.firedRules[r.Name] = true
+			t.firedRules[ruleKey] = true
 			newlyFired = append(newlyFired, r)
 		}
 	}
@@ -235,5 +285,424 @@ func (t *SessionKnowledgeTracker) ActivateSkill(skillID string) error {
 			ErrKnowledgeBudgetExceeded, skillID, len(t.activeSkills), t.maxActiveSkills)
 	}
 	t.activeSkills[skillID] = true
+	return nil
+}
+
+// SkillMacroSummary describes an active tool macro for synthesis into the
+// staged ace-macros/SKILL.md catalog mounted in a driver's isolated skills directory.
+type SkillMacroSummary struct {
+	Name          string
+	Description   string
+	Runner        string
+	ReadOnly      bool
+	Origin        string
+	ParamsSummary string
+}
+
+type stagedSkillBundle struct {
+	skillMD []byte
+	refs    map[string][]byte
+}
+
+// StageDriverSkillsDir cleanly recreates skillsMountDir with read-only (0444 files, 0555 dirs)
+// valid prose skills collected from vendorSkillsDir and <knowledgeDir>/skills/ matching
+// primaryProjectID (empty project: matches all projects). It copies ONLY regular UTF-8 SKILL.md
+// and optional references/*.md files (rejecting symlinks, NUL bytes, #! shebangs, and secret
+// matches via procutil.ScrubSecrets and secret markers, while ignoring scripts/ and .agents/).
+// When len(macros) > 0, it synthesizes <skillsMountDir>/ace-macros/SKILL.md.
+// Returns the sorted list of staged skill slugs.
+func StageDriverSkillsDir(skillsMountDir, knowledgeDir, vendorSkillsDir, primaryProjectID string, macros []SkillMacroSummary) ([]string, error) {
+	if err := validateTrialSegment("skillsMountDir", skillsMountDir, true); err != nil {
+		return nil, err
+	}
+	absMount, err := filepath.Abs(skillsMountDir)
+	if err != nil {
+		return nil, fmt.Errorf("knowledge: abs skills mount dir: %w", err)
+	}
+	if info, lerr := os.Lstat(absMount); lerr == nil {
+		if info.Mode()&os.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: skills mount dir %s is a symlink", ErrSymlinkRejected, absMount)
+		}
+		if !info.IsDir() {
+			return nil, fmt.Errorf("%w: skills mount path %s is not a directory", ErrInvalidTrialInput, absMount)
+		}
+	} else if !errors.Is(lerr, os.ErrNotExist) {
+		return nil, fmt.Errorf("knowledge: lstat skills mount dir %s: %w", absMount, lerr)
+	}
+
+	proj := strings.TrimSpace(primaryProjectID)
+	candidates := make(map[string]stagedSkillBundle)
+
+	vendorDir := strings.TrimSpace(vendorSkillsDir)
+	knowSkillsDir := ""
+	if kdir := strings.TrimSpace(knowledgeDir); kdir != "" {
+		knowSkillsDir = filepath.Join(kdir, "skills")
+	}
+
+	if vendorDir != "" {
+		if err := collectSkillsForStaging(vendorDir, proj, candidates); err != nil {
+			return nil, err
+		}
+	}
+	if knowSkillsDir != "" && !sameDir(vendorDir, knowSkillsDir) {
+		if err := collectSkillsForStaging(knowSkillsDir, proj, candidates); err != nil {
+			return nil, err
+		}
+	}
+	if len(macros) > 0 {
+		candidates["ace-macros"] = stagedSkillBundle{
+			skillMD: []byte(renderMacroCatalogSkill(macros)),
+		}
+	}
+
+	if err := makeTreeWritableAndRemove(absMount); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(absMount, 0o755); err != nil {
+		return nil, fmt.Errorf("knowledge: mkdir skills mount dir %s: %w", absMount, err)
+	}
+
+	slugs := make([]string, 0, len(candidates))
+	for slug := range candidates {
+		slugs = append(slugs, slug)
+	}
+	sort.Strings(slugs)
+
+	for _, slug := range slugs {
+		bundle := candidates[slug]
+		dstSkillDir := filepath.Join(absMount, slug)
+		if err := os.MkdirAll(dstSkillDir, 0o755); err != nil {
+			return nil, fmt.Errorf("knowledge: mkdir staged skill dir %s: %w", dstSkillDir, err)
+		}
+		dstSkillMD := filepath.Join(dstSkillDir, "SKILL.md")
+		if err := writeReadOnlyStagedFile(dstSkillMD, bundle.skillMD); err != nil {
+			return nil, err
+		}
+		if len(bundle.refs) > 0 {
+			refKeys := make([]string, 0, len(bundle.refs))
+			for rel := range bundle.refs {
+				refKeys = append(refKeys, rel)
+			}
+			sort.Strings(refKeys)
+			for _, rel := range refKeys {
+				dstRef := filepath.Join(dstSkillDir, "references", filepath.FromSlash(rel))
+				if err := os.MkdirAll(filepath.Dir(dstRef), 0o755); err != nil {
+					return nil, fmt.Errorf("knowledge: mkdir staged references dir %s: %w", filepath.Dir(dstRef), err)
+				}
+				if err := writeReadOnlyStagedFile(dstRef, bundle.refs[rel]); err != nil {
+					return nil, err
+				}
+			}
+		}
+	}
+
+	if err := chmodDirsBottomUp(absMount, 0o555); err != nil {
+		return nil, err
+	}
+	return slugs, nil
+}
+
+func collectSkillsForStaging(rootDir, primaryProjectID string, out map[string]stagedSkillBundle) error {
+	rinfo, lerr := os.Lstat(rootDir)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("knowledge: lstat skills dir %s: %w", rootDir, lerr)
+	}
+	if rinfo.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: skills dir %s is a symlink", ErrSymlinkRejected, rootDir)
+	}
+	if !rinfo.IsDir() {
+		return fmt.Errorf("%w: skills path %s is not a directory", ErrInvalidTrialInput, rootDir)
+	}
+
+	entries, err := os.ReadDir(rootDir)
+	if err != nil {
+		return fmt.Errorf("knowledge: read skills dir %s: %w", rootDir, err)
+	}
+	for _, entry := range entries {
+		slug := entry.Name()
+		if slug == "scripts" || slug == ".agents" {
+			continue
+		}
+		skillDir := filepath.Join(rootDir, slug)
+		info, serr := os.Lstat(skillDir)
+		if serr != nil {
+			return fmt.Errorf("knowledge: lstat skill dir %s: %w", skillDir, serr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: skill entry %s is a symlink", ErrSymlinkRejected, skillDir)
+		}
+		if !info.IsDir() || strings.HasPrefix(slug, ".") {
+			continue
+		}
+
+		skillMD := filepath.Join(skillDir, "SKILL.md")
+		mdInfo, merr := os.Lstat(skillMD)
+		if merr != nil {
+			if errors.Is(merr, os.ErrNotExist) {
+				continue
+			}
+			return fmt.Errorf("knowledge: lstat %s: %w", skillMD, merr)
+		}
+		if mdInfo.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, skillMD)
+		}
+		if !mdInfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s must be a regular file", ErrInvalidTrialInput, skillMD)
+		}
+		data, rerr := os.ReadFile(skillMD)
+		if rerr != nil {
+			return fmt.Errorf("knowledge: read %s: %w", skillMD, rerr)
+		}
+		if verr := validateStagedSkillProse(skillMD, data); verr != nil {
+			return verr
+		}
+
+		skillProj := parseSkillFrontmatterProject(string(data))
+		if skillProj != "" && skillProj != primaryProjectID {
+			continue
+		}
+
+		refs, rerr := collectSkillReferences(skillDir)
+		if rerr != nil {
+			return rerr
+		}
+		out[slug] = stagedSkillBundle{
+			skillMD: data,
+			refs:    refs,
+		}
+	}
+	return nil
+}
+
+func collectSkillReferences(skillDir string) (map[string][]byte, error) {
+	refsDir := filepath.Join(skillDir, "references")
+	rinfo, lerr := os.Lstat(refsDir)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("knowledge: lstat %s: %w", refsDir, lerr)
+	}
+	if rinfo.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, refsDir)
+	}
+	if !rinfo.IsDir() {
+		return nil, fmt.Errorf("%w: %s must be a directory", ErrInvalidTrialInput, refsDir)
+	}
+
+	refs := make(map[string][]byte)
+	werr := filepath.WalkDir(refsDir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if path == refsDir {
+			return nil
+		}
+		name := d.Name()
+		if d.IsDir() && (name == "scripts" || name == ".agents") {
+			return filepath.SkipDir
+		}
+		info, serr := os.Lstat(path)
+		if serr != nil {
+			return fmt.Errorf("knowledge: lstat %s: %w", path, serr)
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, path)
+		}
+		if info.IsDir() {
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: %s must be a regular file", ErrInvalidTrialInput, path)
+		}
+		if !strings.HasSuffix(name, ".md") {
+			return nil
+		}
+		data, rerr := os.ReadFile(path)
+		if rerr != nil {
+			return fmt.Errorf("knowledge: read %s: %w", path, rerr)
+		}
+		if verr := validateStagedSkillProse(path, data); verr != nil {
+			return verr
+		}
+		rel, rerr := filepath.Rel(refsDir, path)
+		if rerr != nil {
+			return fmt.Errorf("knowledge: rel %s: %w", path, rerr)
+		}
+		refs[filepath.ToSlash(rel)] = data
+		return nil
+	})
+	if werr != nil {
+		return nil, werr
+	}
+	return refs, nil
+}
+
+func validateStagedSkillProse(path string, data []byte) error {
+	if !utf8.Valid(data) {
+		return fmt.Errorf("%w: %s is not valid UTF-8", ErrInvalidTrialInput, path)
+	}
+	if bytes.IndexByte(data, 0) >= 0 {
+		return fmt.Errorf("%w: %s contains NUL byte", ErrInvalidTrialInput, path)
+	}
+	text := string(data)
+	if strings.HasPrefix(strings.TrimLeft(strings.TrimPrefix(text, "\xef\xbb\xbf"), " \t\r\n"), "#!") {
+		return fmt.Errorf("%w: %s must be prose, not a shebang script", ErrInvalidTrialInput, path)
+	}
+	if procutil.ScrubSecrets(text) != text {
+		return fmt.Errorf("%w: %s matched secret redaction pattern", ErrSecretMarkerFound, path)
+	}
+	var report LintReport
+	scanSecretMarkers(path, text, &report)
+	return report.Err()
+}
+
+func renderMacroCatalogSkill(macros []SkillMacroSummary) string {
+	sorted := append([]SkillMacroSummary(nil), macros...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if sorted[i].Name != sorted[j].Name {
+			return sorted[i].Name < sorted[j].Name
+		}
+		if sorted[i].Runner != sorted[j].Runner {
+			return sorted[i].Runner < sorted[j].Runner
+		}
+		if sorted[i].Origin != sorted[j].Origin {
+			return sorted[i].Origin < sorted[j].Origin
+		}
+		return sorted[i].Description < sorted[j].Description
+	})
+
+	var b strings.Builder
+	b.WriteString("---\n")
+	b.WriteString("name: ace-macros\n")
+	b.WriteString("description: Active reusable tool macros available in this workspace. Trigger when a listed workflow matches the current task.\n")
+	b.WriteString("---\n")
+	b.WriteString("# Active Tool Macros\n\n")
+	for _, m := range sorted {
+		name := sanitizeMacroSingleLine(m.Name)
+		if name == "" {
+			continue
+		}
+		runner := sanitizeMacroSingleLine(m.Runner)
+		origin := sanitizeMacroSingleLine(m.Origin)
+		desc := sanitizeMacroSingleLine(m.Description)
+		params := sanitizeMacroSingleLine(m.ParamsSummary)
+
+		meta := make([]string, 0, 4)
+		if runner != "" {
+			meta = append(meta, "runner="+runner)
+		}
+		meta = append(meta, fmt.Sprintf("read_only=%t", m.ReadOnly))
+		if origin != "" {
+			meta = append(meta, "origin="+origin)
+		}
+		if params != "" {
+			meta = append(meta, "params="+params)
+		}
+		b.WriteString("- `")
+		b.WriteString(name)
+		b.WriteString("` [")
+		b.WriteString(strings.Join(meta, ", "))
+		b.WriteString("]")
+		if desc != "" {
+			b.WriteString(": ")
+			b.WriteString(desc)
+		}
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
+func sanitizeMacroSingleLine(s string) string {
+	s = strings.ReplaceAll(s, "\x00", "")
+	s = strings.ReplaceAll(s, "\r", " ")
+	s = strings.ReplaceAll(s, "\n", " ")
+	s = strings.ReplaceAll(s, "\t", " ")
+	s = strings.Join(strings.Fields(s), " ")
+	return procutil.ScrubSecrets(s)
+}
+
+func writeReadOnlyStagedFile(path string, data []byte) error {
+	if err := os.WriteFile(path, data, 0o444); err != nil {
+		return fmt.Errorf("knowledge: write staged file %s: %w", path, err)
+	}
+	if err := os.Chmod(path, 0o444); err != nil {
+		return fmt.Errorf("knowledge: chmod staged file %s: %w", path, err)
+	}
+	return nil
+}
+
+func makeTreeWritableAndRemove(dir string) error {
+	info, lerr := os.Lstat(dir)
+	if lerr != nil {
+		if errors.Is(lerr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("knowledge: lstat %s: %w", dir, lerr)
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: %s is not a directory", ErrInvalidTrialInput, dir)
+	}
+	if err := filepath.WalkDir(dir, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			if errors.Is(walkErr, os.ErrPermission) {
+				pinfo, lerr := os.Lstat(path)
+				if lerr != nil {
+					return lerr
+				}
+				if pinfo.Mode()&os.ModeSymlink == 0 && pinfo.IsDir() {
+					if cerr := os.Chmod(path, 0o700); cerr != nil {
+						return fmt.Errorf("knowledge: chmod %s writable: %w", path, cerr)
+					}
+				}
+				return nil
+			}
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink == 0 && d.IsDir() {
+			if cerr := os.Chmod(path, 0o700); cerr != nil {
+				return fmt.Errorf("knowledge: chmod %s writable: %w", path, cerr)
+			}
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("knowledge: unlock tree %s: %w", dir, err)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("knowledge: remove tree %s: %w", dir, err)
+	}
+	return nil
+}
+
+func chmodDirsBottomUp(root string, mode os.FileMode) error {
+	var dirs []string
+	if err := filepath.WalkDir(root, func(path string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.Type()&os.ModeSymlink == 0 && d.IsDir() {
+			dirs = append(dirs, path)
+		}
+		return nil
+	}); err != nil {
+		return fmt.Errorf("knowledge: walk staged dirs %s: %w", root, err)
+	}
+	sort.Slice(dirs, func(i, j int) bool {
+		if len(dirs[i]) != len(dirs[j]) {
+			return len(dirs[i]) > len(dirs[j])
+		}
+		return dirs[i] > dirs[j]
+	})
+	for _, d := range dirs {
+		if err := os.Chmod(d, mode); err != nil {
+			return fmt.Errorf("knowledge: chmod dir %s to %04o: %w", d, mode, err)
+		}
+	}
 	return nil
 }

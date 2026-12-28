@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -286,22 +287,24 @@ func (b *Broker) checkMutatingToolFlags(sessionCtx SessionContext, bin string, a
 	return nil
 }
 
-func (b *Broker) checkGitSegment(sessionCtx SessionContext, args []string, blockMutation bool) error {
-	sub := ""
-	subIdx := -1
+func extractGitSubcommand(args []string) (string, int) {
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		if a == "-C" || a == "-c" || a == "--config-env" || a == "--git-dir" || a == "--work-tree" || a == "--exec-path" {
+		if a == "-C" || a == "-c" || a == "--config-env" || a == "--git-dir" ||
+			a == "--work-tree" || a == "--exec-path" || a == "--namespace" || a == "--super-prefix" {
 			i++
 			continue
 		}
 		if strings.HasPrefix(a, "-") {
 			continue
 		}
-		sub = a
-		subIdx = i
-		break
+		return a, i
 	}
+	return "", -1
+}
+
+func (b *Broker) checkGitSegment(sessionCtx SessionContext, args []string, blockMutation bool) error {
+	sub, subIdx := extractGitSubcommand(args)
 	if sub == "" {
 		return nil
 	}
@@ -407,4 +410,679 @@ func hasInlineScriptMutation(args []string) bool {
 		}
 	}
 	return false
+}
+
+// MacroParamSpec declares a typed placeholder parameter accepted by a macro step template.
+type MacroParamSpec struct {
+	Name     string `json:"name"`
+	Kind     string `json:"kind"` // "ident" | "int" | "rel_path" | "pkg_glob"
+	Required bool   `json:"required"`
+	Default  string `json:"default,omitempty"`
+}
+
+var (
+	deniedMacroFlagPrefixes = map[string]bool{
+		"--exec=":         true,
+		"--exec-path=":    true,
+		"--eval=":         true,
+		"--pre=":          true,
+		"--output=":       true,
+		"--out=":          true,
+		"--git-dir=":      true,
+		"--work-tree=":    true,
+		"--config-env=":   true,
+		"--upload-pack=":  true,
+		"--receive-pack=": true,
+	}
+	readOnlyBlockedGitSubcmds = map[string]bool{
+		"commit":      true,
+		"add":         true,
+		"rm":          true,
+		"mv":          true,
+		"tag":         true,
+		"branch":      true,
+		"push":        true,
+		"fetch":       true,
+		"reset":       true,
+		"checkout":    true,
+		"switch":      true,
+		"merge":       true,
+		"rebase":      true,
+		"cherry-pick": true,
+		"revert":      true,
+		"am":          true,
+		"apply":       true,
+		"clean":       true,
+		"stash":       true,
+		"worktree":    true,
+		"submodule":   true,
+		"restore":     true,
+		"pull":        true,
+	}
+)
+
+type rawMacroToken struct {
+	start            int
+	end              int
+	raw              string
+	hasQuoteOrEscape bool
+}
+
+type macroPlaceholderSpan struct {
+	start      int
+	end        int
+	flagPrefix string
+	paramName  string
+}
+
+type parsedMacroTemplate struct {
+	paramMap     map[string]MacroParamSpec
+	placeholders []macroPlaceholderSpan
+}
+
+// ValidateMacroTemplateStep validates a single macro shell step template and its declared parameters:
+// quote-aware placeholder scanning, dangerous --flag= denylisting, and raw shell expansion banning.
+func ValidateMacroTemplateStep(tmpl string, params []MacroParamSpec) error {
+	_, err := parseAndValidateMacroTemplate(tmpl, params)
+	return err
+}
+
+// RenderAndValidateMacroStep validates tmpl/params, validates arguments and path boundaries prior to
+// rendering, applies unconditional POSIX single-quote escaping, and enforces post-render lexing,
+// read-only command hardening, and Policy Broker CheckShellCommand validation.
+func RenderAndValidateMacroStep(
+	broker *Broker,
+	sessionCtx SessionContext,
+	tmpl string,
+	params []MacroParamSpec,
+	args map[string]string,
+	macroReadOnly bool,
+) (string, error) {
+	if broker == nil {
+		return "", fmt.Errorf("%w: nil policy broker", ErrPolicyDenied)
+	}
+	parsed, err := parseAndValidateMacroTemplate(tmpl, params)
+	if err != nil {
+		return "", err
+	}
+
+	sessionReadOnly := sessionCtx.Mode == "ask_plan" || sessionCtx.EditStrategyMode == "read_only"
+	if !macroReadOnly && sessionReadOnly {
+		return "", fmt.Errorf("%w: %w: mode=%q edit_strategy=%q", ErrPolicyDenied, ErrMacroMutatingInReadOnlyMode, sessionCtx.Mode, sessionCtx.EditStrategyMode)
+	}
+	effectiveReadOnly := macroReadOnly || sessionReadOnly
+	effectiveCtx := sessionCtx
+	if effectiveReadOnly {
+		effectiveCtx.BlockShellFileMutation = true
+	}
+
+	resolvedArgs, err := resolveAndValidateMacroArgs(broker, effectiveCtx, parsed, params, args, effectiveReadOnly)
+	if err != nil {
+		return "", err
+	}
+
+	rendered := renderMacroTemplate(tmpl, parsed.placeholders, resolvedArgs)
+
+	tokens, err := LexShell(rendered)
+	if err != nil {
+		return "", err
+	}
+	if len(tokens) == 0 {
+		return "", fmt.Errorf("%w: rendered macro command is empty", ErrPolicyDenied)
+	}
+	for _, tok := range tokens {
+		if tok.Kind == TokExpansion {
+			return "", fmt.Errorf("%w: shell expansion %q forbidden in rendered macro command", ErrPolicyDenied, tok.Value)
+		}
+	}
+	if effectiveReadOnly {
+		if err := checkReadOnlyMacroTokens(tokens); err != nil {
+			return "", err
+		}
+	}
+	if err := broker.CheckShellCommand(effectiveCtx, rendered); err != nil {
+		return "", err
+	}
+	return rendered, nil
+}
+
+func parseAndValidateMacroTemplate(tmpl string, params []MacroParamSpec) (parsedMacroTemplate, error) {
+	paramMap, err := buildMacroParamMap(params)
+	if err != nil {
+		return parsedMacroTemplate{}, err
+	}
+	if strings.TrimSpace(tmpl) == "" {
+		return parsedMacroTemplate{}, fmt.Errorf("%w: %w: empty macro template", ErrPolicyDenied, ErrMacroTemplateInvalid)
+	}
+
+	rawTokens, err := scanMacroTemplateTokens(tmpl)
+	if err != nil {
+		return parsedMacroTemplate{}, err
+	}
+	placeholders, err := extractMacroPlaceholders(rawTokens, paramMap)
+	if err != nil {
+		return parsedMacroTemplate{}, err
+	}
+
+	dummyVals := make(map[string]string, len(paramMap))
+	for name := range paramMap {
+		dummyVals[name] = "dummy"
+	}
+	dummyRendered := renderMacroTemplate(tmpl, placeholders, dummyVals)
+	tokens, err := LexShell(dummyRendered)
+	if err != nil {
+		return parsedMacroTemplate{}, fmt.Errorf("%w: %w: %v", ErrPolicyDenied, ErrMacroTemplateInvalid, err)
+	}
+	if len(tokens) == 0 {
+		return parsedMacroTemplate{}, fmt.Errorf("%w: %w: empty macro template", ErrPolicyDenied, ErrMacroTemplateInvalid)
+	}
+	for _, tok := range tokens {
+		if tok.Kind == TokExpansion {
+			return parsedMacroTemplate{}, fmt.Errorf("%w: %w: shell expansion %q forbidden in macro template", ErrPolicyDenied, ErrMacroTemplateInvalid, tok.Value)
+		}
+	}
+	return parsedMacroTemplate{
+		paramMap:     paramMap,
+		placeholders: placeholders,
+	}, nil
+}
+
+func buildMacroParamMap(params []MacroParamSpec) (map[string]MacroParamSpec, error) {
+	paramMap := make(map[string]MacroParamSpec, len(params))
+	for _, p := range params {
+		if !isValidMacroParamName(p.Name) {
+			return nil, fmt.Errorf("%w: %w: invalid macro parameter name %q", ErrPolicyDenied, ErrMacroTemplateInvalid, p.Name)
+		}
+		if _, exists := paramMap[p.Name]; exists {
+			return nil, fmt.Errorf("%w: %w: duplicate macro parameter %q", ErrPolicyDenied, ErrMacroTemplateInvalid, p.Name)
+		}
+		if !isValidMacroParamKind(p.Kind) {
+			return nil, fmt.Errorf("%w: %w: unknown macro parameter kind %q for %q", ErrPolicyDenied, ErrMacroTemplateInvalid, p.Kind, p.Name)
+		}
+		if p.Default != "" {
+			if strings.ContainsAny(p.Default, "\x00\r\n") {
+				return nil, fmt.Errorf("%w: %w: default for macro parameter %q contains forbidden control character", ErrPolicyDenied, ErrMacroTemplateInvalid, p.Name)
+			}
+			if strings.HasPrefix(p.Default, "-") {
+				return nil, fmt.Errorf("%w: %w: %w: default for macro parameter %q starts with '-'", ErrPolicyDenied, ErrMacroTemplateInvalid, ErrMacroFlagInjection, p.Name)
+			}
+			if err := validateMacroArgKindSyntax(p.Kind, p.Default, p.Name); err != nil {
+				return nil, fmt.Errorf("%w: %w: invalid default for %q: %v", ErrPolicyDenied, ErrMacroTemplateInvalid, p.Name, err)
+			}
+		}
+		paramMap[p.Name] = p
+	}
+	return paramMap, nil
+}
+
+func scanMacroTemplateTokens(tmpl string) ([]rawMacroToken, error) {
+	var out []rawMacroToken
+	state := stateNormal
+	inTok := false
+	tokStart := 0
+	tokHasQuoteOrEscape := false
+
+	flush := func(end int) {
+		if !inTok {
+			return
+		}
+		out = append(out, rawMacroToken{
+			start:            tokStart,
+			end:              end,
+			raw:              tmpl[tokStart:end],
+			hasQuoteOrEscape: tokHasQuoteOrEscape,
+		})
+		inTok = false
+		tokHasQuoteOrEscape = false
+	}
+
+	for i := 0; i < len(tmpl); i++ {
+		b := tmpl[i]
+		switch state {
+		case stateSingleQuote:
+			if b == '\'' {
+				state = stateNormal
+				continue
+			}
+			if (b == '{' || b == '}') && i+1 < len(tmpl) && tmpl[i+1] == b {
+				return nil, fmt.Errorf("%w: %w: placeholder delimiter %q forbidden inside single quotes", ErrPolicyDenied, ErrMacroTemplateInvalid, tmpl[i:i+2])
+			}
+		case stateDoubleQuote:
+			switch b {
+			case '"':
+				state = stateNormal
+			case '\\':
+				state = stateDoubleQuoteEscape
+			default:
+				if (b == '{' || b == '}') && i+1 < len(tmpl) && tmpl[i+1] == b {
+					return nil, fmt.Errorf("%w: %w: placeholder delimiter %q forbidden inside double quotes", ErrPolicyDenied, ErrMacroTemplateInvalid, tmpl[i:i+2])
+				}
+			}
+		case stateEscape:
+			state = stateNormal
+		case stateDoubleQuoteEscape:
+			if (b == '{' || b == '}') && i+1 < len(tmpl) && tmpl[i+1] == b {
+				return nil, fmt.Errorf("%w: %w: placeholder delimiter %q forbidden inside double quotes", ErrPolicyDenied, ErrMacroTemplateInvalid, tmpl[i:i+2])
+			}
+			state = stateDoubleQuote
+		case stateNormal:
+			switch b {
+			case ' ', '\t', '\n':
+				flush(i)
+			case '\'':
+				if !inTok {
+					inTok = true
+					tokStart = i
+				}
+				tokHasQuoteOrEscape = true
+				state = stateSingleQuote
+			case '"':
+				if !inTok {
+					inTok = true
+					tokStart = i
+				}
+				tokHasQuoteOrEscape = true
+				state = stateDoubleQuote
+			case '\\':
+				if !inTok {
+					inTok = true
+					tokStart = i
+				}
+				tokHasQuoteOrEscape = true
+				state = stateEscape
+			default:
+				if !inTok {
+					inTok = true
+					tokStart = i
+				}
+			}
+		}
+	}
+
+	switch state {
+	case stateSingleQuote:
+		return nil, fmt.Errorf("%w: %w: unclosed single quote in macro template", ErrPolicyDenied, ErrMacroTemplateInvalid)
+	case stateDoubleQuote, stateDoubleQuoteEscape:
+		return nil, fmt.Errorf("%w: %w: unclosed double quote in macro template", ErrPolicyDenied, ErrMacroTemplateInvalid)
+	case stateEscape:
+		return nil, fmt.Errorf("%w: %w: trailing unescaped backslash in macro template", ErrPolicyDenied, ErrMacroTemplateInvalid)
+	}
+	flush(len(tmpl))
+	return out, nil
+}
+
+func extractMacroPlaceholders(rawTokens []rawMacroToken, paramMap map[string]MacroParamSpec) ([]macroPlaceholderSpan, error) {
+	var placeholders []macroPlaceholderSpan
+	for _, tok := range rawTokens {
+		if !strings.Contains(tok.raw, "{{") && !strings.Contains(tok.raw, "}}") {
+			continue
+		}
+		if tok.hasQuoteOrEscape {
+			return nil, fmt.Errorf("%w: %w: placeholder token %q cannot mix quotes or escapes", ErrPolicyDenied, ErrMacroTemplateInvalid, tok.raw)
+		}
+		if strings.HasPrefix(tok.raw, "{{") && strings.HasSuffix(tok.raw, "}}") && len(tok.raw) > 4 {
+			name := tok.raw[2 : len(tok.raw)-2]
+			if !isValidMacroParamName(name) {
+				return nil, fmt.Errorf("%w: %w: malformed placeholder %q", ErrPolicyDenied, ErrMacroTemplateInvalid, tok.raw)
+			}
+			if _, ok := paramMap[name]; !ok {
+				return nil, fmt.Errorf("%w: %w: undeclared macro placeholder %q", ErrPolicyDenied, ErrMacroTemplateInvalid, name)
+			}
+			placeholders = append(placeholders, macroPlaceholderSpan{
+				start:     tok.start,
+				end:       tok.end,
+				paramName: name,
+			})
+			continue
+		}
+		openIdx := strings.Index(tok.raw, "{{")
+		if openIdx <= 0 || !strings.HasSuffix(tok.raw, "}}") || len(tok.raw) <= openIdx+4 {
+			return nil, fmt.Errorf("%w: %w: malformed placeholder token %q", ErrPolicyDenied, ErrMacroTemplateInvalid, tok.raw)
+		}
+		flagPrefix := tok.raw[:openIdx]
+		name := tok.raw[openIdx+2 : len(tok.raw)-2]
+		if !isValidMacroParamName(name) {
+			return nil, fmt.Errorf("%w: %w: malformed placeholder %q", ErrPolicyDenied, ErrMacroTemplateInvalid, tok.raw)
+		}
+		if !isValidMacroFlagPrefix(flagPrefix) {
+			return nil, fmt.Errorf("%w: %w: invalid placeholder flag prefix %q", ErrPolicyDenied, ErrMacroTemplateInvalid, flagPrefix)
+		}
+		if deniedMacroFlagPrefixes[flagPrefix] {
+			return nil, fmt.Errorf("%w: %w: dangerous placeholder flag prefix %q denied", ErrPolicyDenied, ErrMacroTemplateInvalid, flagPrefix)
+		}
+		if _, ok := paramMap[name]; !ok {
+			return nil, fmt.Errorf("%w: %w: undeclared macro placeholder %q", ErrPolicyDenied, ErrMacroTemplateInvalid, name)
+		}
+		placeholders = append(placeholders, macroPlaceholderSpan{
+			start:      tok.start,
+			end:        tok.end,
+			flagPrefix: flagPrefix,
+			paramName:  name,
+		})
+	}
+	return placeholders, nil
+}
+
+func resolveAndValidateMacroArgs(
+	broker *Broker,
+	effectiveCtx SessionContext,
+	parsed parsedMacroTemplate,
+	params []MacroParamSpec,
+	args map[string]string,
+	effectiveReadOnly bool,
+) (map[string]string, error) {
+	if len(args) > 0 {
+		keys := make([]string, 0, len(args))
+		for k := range args {
+			keys = append(keys, k)
+		}
+		sort.Strings(keys)
+		for _, k := range keys {
+			if _, ok := parsed.paramMap[k]; !ok {
+				return nil, fmt.Errorf("%w: unknown macro argument %q", ErrPolicyDenied, k)
+			}
+		}
+	}
+
+	pathAccess := AccessWrite
+	if effectiveReadOnly {
+		pathAccess = AccessRead
+	}
+	resolved := make(map[string]string, len(params))
+	for _, p := range params {
+		val, provided := args[p.Name]
+		if !provided {
+			if p.Required {
+				return nil, fmt.Errorf("%w: missing required macro argument %q", ErrPolicyDenied, p.Name)
+			}
+			if p.Default == "" {
+				continue
+			}
+			val = p.Default
+		}
+		if err := validateMacroArgValue(broker, effectiveCtx, p, val, pathAccess); err != nil {
+			return nil, err
+		}
+		resolved[p.Name] = val
+	}
+	for _, span := range parsed.placeholders {
+		if _, ok := resolved[span.paramName]; !ok {
+			return nil, fmt.Errorf("%w: missing value for macro placeholder %q", ErrPolicyDenied, span.paramName)
+		}
+	}
+	return resolved, nil
+}
+
+func validateMacroArgValue(
+	broker *Broker,
+	effectiveCtx SessionContext,
+	spec MacroParamSpec,
+	val string,
+	pathAccess AccessKind,
+) error {
+	if strings.ContainsAny(val, "\x00\r\n") {
+		return fmt.Errorf("%w: macro argument %q contains forbidden control character", ErrPolicyDenied, spec.Name)
+	}
+	if strings.HasPrefix(val, "-") {
+		return fmt.Errorf("%w: %w: macro argument %q starts with '-'", ErrPolicyDenied, ErrMacroFlagInjection, spec.Name)
+	}
+	if err := validateMacroArgKindSyntax(spec.Kind, val, spec.Name); err != nil {
+		return err
+	}
+	switch spec.Kind {
+	case "pkg_glob":
+		baseDir, ok := parseMacroPkgGlobBaseDir(val)
+		if !ok {
+			return fmt.Errorf("%w: invalid pkg_glob macro argument %q", ErrPolicyDenied, spec.Name)
+		}
+		if err := broker.CheckPathAccess(effectiveCtx, baseDir, AccessRead); err != nil {
+			return err
+		}
+	case "rel_path":
+		if val == "" {
+			return fmt.Errorf("%w: empty rel_path macro argument %q", ErrPolicyDenied, spec.Name)
+		}
+		if err := broker.CheckPathAccess(effectiveCtx, val, pathAccess); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func validateMacroArgKindSyntax(kind, val, name string) error {
+	switch kind {
+	case "ident":
+		if !isValidMacroIdent(val) {
+			return fmt.Errorf("%w: invalid ident macro argument %q", ErrPolicyDenied, name)
+		}
+	case "int":
+		if !isValidMacroInt(val) {
+			return fmt.Errorf("%w: invalid int macro argument %q", ErrPolicyDenied, name)
+		}
+	case "pkg_glob":
+		if _, ok := parseMacroPkgGlobBaseDir(val); !ok {
+			return fmt.Errorf("%w: invalid pkg_glob macro argument %q", ErrPolicyDenied, name)
+		}
+	case "rel_path":
+		if val == "" {
+			return fmt.Errorf("%w: empty rel_path macro argument %q", ErrPolicyDenied, name)
+		}
+	default:
+		return fmt.Errorf("%w: %w: unknown macro parameter kind %q", ErrPolicyDenied, ErrMacroTemplateInvalid, kind)
+	}
+	return nil
+}
+
+func renderMacroTemplate(tmpl string, placeholders []macroPlaceholderSpan, vals map[string]string) string {
+	if len(placeholders) == 0 {
+		return tmpl
+	}
+	var b strings.Builder
+	last := 0
+	for _, span := range placeholders {
+		b.WriteString(tmpl[last:span.start])
+		if span.flagPrefix != "" {
+			b.WriteString(span.flagPrefix)
+		}
+		b.WriteString(quotePOSIXSingle(vals[span.paramName]))
+		last = span.end
+	}
+	b.WriteString(tmpl[last:])
+	return b.String()
+}
+
+func quotePOSIXSingle(val string) string {
+	return "'" + strings.ReplaceAll(val, "'", `'\''`) + "'"
+}
+
+func checkReadOnlyMacroTokens(tokens []ShellToken) error {
+	var seg []ShellToken
+	flushSeg := func() error {
+		if len(seg) == 0 {
+			return nil
+		}
+		s := seg
+		seg = nil
+		return checkReadOnlyMacroSegment(s)
+	}
+	for _, tok := range tokens {
+		if tok.Kind == TokOperator || tok.Kind == TokSubshell {
+			if err := flushSeg(); err != nil {
+				return err
+			}
+			continue
+		}
+		if tok.Kind == TokWord || tok.Kind == TokExpansion {
+			seg = append(seg, tok)
+		}
+	}
+	return flushSeg()
+}
+
+func checkReadOnlyMacroSegment(seg []ShellToken) error {
+	idx := 0
+	for idx < len(seg) {
+		end, _ := nextJoinedSpan(seg, idx)
+		if seg[idx].Kind != TokWord || !isEnvAssignment(seg[idx].Value) {
+			break
+		}
+		idx = end
+	}
+	if idx >= len(seg) {
+		return nil
+	}
+	var err error
+	idx, err = peelShellWrappers(seg, idx)
+	if err != nil {
+		return err
+	}
+	if idx >= len(seg) {
+		return nil
+	}
+	cmdEnd, cmdHasExp := nextJoinedSpan(seg, idx)
+	if cmdHasExp {
+		return fmt.Errorf("%w: shell expansion in command position forbidden", ErrPolicyDenied)
+	}
+	bin := filepath.Base(seg[idx].Value)
+	if isReadOnlyBlockedInterpreter(bin) {
+		return fmt.Errorf("%w: %w: interpreter %q forbidden in read-only macro", ErrPolicyDenied, ErrMacroMutatingInReadOnlyMode, bin)
+	}
+	if bin == "git" {
+		sargs := collectShellArgs(seg[cmdEnd:])
+		args := make([]string, len(sargs))
+		for i, sa := range sargs {
+			args[i] = sa.value
+		}
+		sub, _ := extractGitSubcommand(args)
+		if readOnlyBlockedGitSubcmds[sub] {
+			return fmt.Errorf("%w: %w: git %s forbidden in read-only macro", ErrPolicyDenied, ErrMacroMutatingInReadOnlyMode, sub)
+		}
+	}
+	return nil
+}
+
+func isReadOnlyBlockedInterpreter(bin string) bool {
+	if shellInterpreters[bin] || strings.HasPrefix(bin, "python") {
+		return true
+	}
+	switch bin {
+	case "node", "nodejs", "ruby", "perl", "awk", "gawk", "mawk", "nawk", "sed":
+		return true
+	}
+	return false
+}
+
+func isValidMacroParamKind(kind string) bool {
+	switch kind {
+	case "ident", "int", "rel_path", "pkg_glob":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidMacroParamName(name string) bool {
+	if len(name) == 0 || len(name) > 64 {
+		return false
+	}
+	first := name[0]
+	if !isASCIIAlnum(first) && first != '_' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		if !isASCIIAlnum(c) && c != '_' && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidMacroFlagPrefix(s string) bool {
+	if len(s) < 4 || !strings.HasPrefix(s, "--") || !strings.HasSuffix(s, "=") {
+		return false
+	}
+	if !isASCIILowerAlnum(s[2]) {
+		return false
+	}
+	for i := 3; i < len(s)-1; i++ {
+		c := s[i]
+		if !isASCIILowerAlnum(c) && c != '-' {
+			return false
+		}
+	}
+	return true
+}
+
+func isASCIILowerAlnum(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+}
+
+func isValidMacroIdent(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	if !isASCIIAlnum(s[0]) {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if !isASCIIAlnum(c) && c != '_' && c != '.' && c != '/' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return !hasDotDotSegment(s)
+}
+
+func isValidMacroInt(s string) bool {
+	if len(s) == 0 || len(s) > 9 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func parseMacroPkgGlobBaseDir(s string) (string, bool) {
+	if len(s) < 3 || !strings.HasPrefix(s, "./") {
+		return "", false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		if !isASCIIAlnum(c) && c != '.' && c != '_' && c != '/' && c != '-' {
+			return "", false
+		}
+	}
+	if hasDotDotSegment(s) {
+		return "", false
+	}
+	baseDir := s
+	if strings.HasSuffix(baseDir, "/...") {
+		baseDir = strings.TrimSuffix(baseDir, "/...")
+	} else if strings.HasSuffix(baseDir, "...") {
+		baseDir = strings.TrimSuffix(baseDir, "...")
+	}
+	if baseDir == "" || baseDir == "./" {
+		baseDir = "."
+	}
+	if hasDotDotSegment(baseDir) {
+		return "", false
+	}
+	return baseDir, true
+}
+
+func hasDotDotSegment(s string) bool {
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIIAlnum(c byte) bool {
+	return (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
 }

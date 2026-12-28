@@ -1,11 +1,17 @@
 package knowledge
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
+	"unicode/utf8"
+
+	"github.com/AttODao/ace-lab/internal/glob"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 var secretMarkers = []string{
@@ -635,4 +641,329 @@ func extractInlineCodeSpans(line string) []string {
 		i = found
 	}
 	return spans
+}
+
+var autoKnowledgeForbiddenTags = []string{
+	"</system",
+	"<system-state-delta",
+	"</system-state-delta",
+	"<reanchor",
+	"</reanchor",
+	"<autonomous-decision",
+	"</autonomous-decision",
+	"<available_skills",
+	"</available_skills",
+	"<!--",
+}
+
+var (
+	autoDownloadCmdRE  = regexp.MustCompile(`(?i)(?:^|[^a-z0-9_-])(?:curl|wget)[ \t]+`)
+	autoPipeToShellRE  = regexp.MustCompile(`(?i)\|[ \t]*(?:/(?:usr/)?bin/)?(?:ba)?sh(?:\b|$)`)
+	anchorLineSuffixRE = regexp.MustCompile(`:[0-9]+(?:-[0-9]+)?$`)
+	cliFlagAnchorRE    = regexp.MustCompile(`^--[A-Za-z0-9][A-Za-z0-9_-]+$`)
+	pathAnchorRE       = regexp.MustCompile(`^[A-Za-z0-9._/@~+-]+$`)
+	dottedSymbolRE     = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z0-9_-]+)+$`)
+	snakeCaseAnchorRE  = regexp.MustCompile(`^_?[A-Za-z0-9]+(?:_[A-Za-z0-9]+)+_?$`)
+	identOnlyRE        = regexp.MustCompile(`^[A-Za-z][A-Za-z0-9]*$`)
+	errnoCodeRE        = regexp.MustCompile(`^E[A-Z]{3,}$`)
+	signalCodeRE       = regexp.MustCompile(`^SIG[A-Z]{3,}$`)
+	alnumErrorCodeRE   = regexp.MustCompile(`^[A-Z][A-Z0-9_-]*[0-9][A-Z0-9_-]*$`)
+)
+
+// LintAutoKnowledgeContent validates auto-generated knowledge prose before persistence.
+// It rejects non-UTF-8/NUL bytes, secret matches (via procutil.ScrubSecrets and secret markers),
+// prompt-boundary XML/HTML tags, external HTTP(S) URLs, and download/pipe-to-shell commands.
+func LintAutoKnowledgeContent(text string) error {
+	if !utf8.ValidString(text) {
+		return errors.New("knowledge: auto-knowledge content is not valid UTF-8")
+	}
+	if strings.ContainsRune(text, 0) {
+		return errors.New("knowledge: auto-knowledge content contains NUL byte")
+	}
+	if procutil.ScrubSecrets(text) != text {
+		return fmt.Errorf("%w: auto-knowledge content matched secret redaction pattern", ErrSecretMarkerFound)
+	}
+	var report LintReport
+	scanSecretMarkers("auto-knowledge", text, &report)
+	if err := report.Err(); err != nil {
+		return err
+	}
+	lower := strings.ToLower(text)
+	for _, tag := range autoKnowledgeForbiddenTags {
+		if strings.Contains(lower, tag) {
+			return fmt.Errorf("knowledge: auto-knowledge content contains forbidden prompt boundary tag %q", tag)
+		}
+	}
+	if strings.Contains(lower, "http://") || strings.Contains(lower, "https://") {
+		return errors.New("knowledge: auto-knowledge content must not contain external http:// or https:// URLs")
+	}
+	if autoDownloadCmdRE.MatchString(text) {
+		return errors.New("knowledge: auto-knowledge content must not contain curl/wget download commands")
+	}
+	if autoPipeToShellRE.MatchString(text) {
+		return errors.New("knowledge: auto-knowledge content must not contain pipe-to-shell patterns")
+	}
+	return nil
+}
+
+// ValidateAutoRulePathGlobs validates paths: globs for auto-generated rules.
+// The slice must be non-empty, every pattern must pass glob.ValidateGlob,
+// and catch-all patterns (e.g. "*", "**", "**/*", "./**", "*/*") are rejected.
+func ValidateAutoRulePathGlobs(globs []string) error {
+	if len(globs) == 0 {
+		return fmt.Errorf("%w: auto-rule path globs must be non-empty", glob.ErrInvalidGlob)
+	}
+	for _, pat := range globs {
+		trimmed := strings.TrimSpace(pat)
+		if trimmed == "" {
+			return fmt.Errorf("%w: auto-rule path glob must be non-empty", glob.ErrInvalidGlob)
+		}
+		if err := glob.ValidateGlob(pat); err != nil {
+			return fmt.Errorf("knowledge: invalid auto-rule path glob %q: %w", pat, err)
+		}
+		norm := filepath.ToSlash(trimmed)
+		if strings.Trim(norm, "*/.?") == "" {
+			return fmt.Errorf("%w: catch-all path glob %q is forbidden for auto-rules", glob.ErrInvalidGlob, pat)
+		}
+	}
+	return nil
+}
+
+var anchorStopwords = map[string]bool{
+	"about": true, "above": true, "after": true, "again": true, "against": true,
+	"all": true, "also": true, "always": true, "and": true, "any": true,
+	"are": true, "because": true, "been": true, "before": true, "being": true,
+	"below": true, "between": true, "both": true, "but": true, "can": true,
+	"could": true, "did": true, "does": true, "doing": true, "done": true,
+	"down": true, "during": true, "each": true, "either": true, "else": true,
+	"end": true, "err": true, "error": true, "errors": true, "even": true,
+	"ever": true, "every": true, "exit": true, "fail": true, "failed": true,
+	"false": true, "few": true, "file": true, "files": true, "for": true,
+	"from": true, "further": true, "get": true, "had": true, "has": true,
+	"have": true, "having": true, "here": true, "how": true, "if": true,
+	"in": true, "info": true, "into": true, "its": true, "just": true,
+	"keep": true, "make": true, "many": true, "may": true, "might": true,
+	"more": true, "most": true, "must": true, "need": true, "never": true,
+	"new": true, "next": true, "no": true, "none": true, "not": true,
+	"note": true, "now": true, "off": true, "on": true, "once": true,
+	"one": true, "only": true, "onto": true, "or": true, "other": true,
+	"our": true, "out": true, "over": true, "own": true, "pass": true,
+	"path": true, "paths": true, "read": true, "run": true, "same": true,
+	"see": true, "set": true, "she": true, "should": true, "some": true,
+	"still": true, "such": true, "than": true, "that": true, "the": true,
+	"their": true, "them": true, "then": true, "there": true, "these": true,
+	"they": true, "this": true, "those": true, "through": true, "todo": true,
+	"too": true, "true": true, "under": true, "until": true, "use": true,
+	"used": true, "using": true, "very": true, "want": true, "warn": true,
+	"warning": true, "was": true, "way": true, "were": true, "what": true,
+	"when": true, "where": true, "which": true, "while": true, "who": true,
+	"whom": true, "why": true, "will": true, "with": true, "within": true,
+	"without": true, "work": true, "would": true, "write": true, "yes": true,
+	"yet": true, "your": true,
+}
+
+// ExtractAnchorTokens deterministically extracts deduplicated, sorted concrete technical anchors
+// (>= 4 chars) from text: file/dir paths, Go/code identifiers (CamelCase, snake_case, dotted symbols),
+// CLI flags (--foo), and error codes, excluding common English stopwords.
+func ExtractAnchorTokens(text string) []string {
+	if strings.TrimSpace(text) == "" {
+		return []string{}
+	}
+	fields := strings.FieldsFunc(text, func(r rune) bool {
+		switch r {
+		case ' ', '\t', '\n', '\r', '\v', '\f',
+			'(', ')', '[', ']', '{', '}', '<', '>',
+			',', ';', '\'', '"', '`', '=', '|':
+			return true
+		default:
+			return false
+		}
+	})
+	seen := make(map[string]struct{})
+	for _, raw := range fields {
+		tok := cleanAnchorToken(raw)
+		if tok != "" && isConcreteAnchorToken(tok) {
+			seen[tok] = struct{}{}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for tok := range seen {
+		out = append(out, tok)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func cleanAnchorToken(raw string) string {
+	tok := strings.TrimSpace(raw)
+	if tok == "" || strings.Contains(tok, "://") {
+		return ""
+	}
+	if strings.HasPrefix(tok, "*") && strings.HasSuffix(tok, "*") {
+		tok = strings.Trim(tok, "*")
+	}
+	tok = strings.TrimRight(tok, ".,:;!?&^~+")
+	if !strings.Contains(tok, "/") {
+		tok = strings.TrimRight(tok, "*")
+	}
+	for len(tok) > 0 {
+		switch tok[0] {
+		case ':', ';', '!', '?', '&', '^', '~', '+', '*':
+			tok = tok[1:]
+		case '.':
+			if strings.Contains(tok, "/") {
+				goto trimmedLeft
+			}
+			tok = tok[1:]
+		default:
+			goto trimmedLeft
+		}
+	}
+trimmedLeft:
+	if tok == "" {
+		return ""
+	}
+	if strings.Contains(tok, "/") {
+		tok = anchorLineSuffixRE.ReplaceAllString(tok, "")
+		if strings.ContainsAny(tok, "*?[\\") {
+			tok = extractLiteralGlobPrefix(tok)
+		}
+		tok = strings.TrimRight(tok, ".,:;!?")
+	}
+	return tok
+}
+
+func isConcreteAnchorToken(tok string) bool {
+	if len(tok) < 4 || anchorStopwords[strings.ToLower(tok)] {
+		return false
+	}
+	if strings.HasPrefix(tok, "--") {
+		return strings.Trim(tok, "-") != "" && cliFlagAnchorRE.MatchString(tok)
+	}
+	if strings.Contains(tok, "/") {
+		if strings.Contains(tok, "://") || strings.Trim(tok, "/.") == "" ||
+			!pathAnchorRE.MatchString(tok) || !hasASCIILetter(tok) {
+			return false
+		}
+		return !allPathPartsStopwords(tok)
+	}
+	if strings.Contains(tok, ".") {
+		return dottedSymbolRE.MatchString(tok)
+	}
+	if strings.Contains(tok, "_") {
+		return snakeCaseAnchorRE.MatchString(tok) && hasASCIILetter(tok)
+	}
+	if identOnlyRE.MatchString(tok) {
+		return isCamelCaseIdentifier(tok) || errnoCodeRE.MatchString(tok) || signalCodeRE.MatchString(tok)
+	}
+	return alnumErrorCodeRE.MatchString(tok) && hasASCIIUpper(tok) && hasASCIIDigit(tok)
+}
+
+func isCamelCaseIdentifier(s string) bool {
+	for i := 0; i+1 < len(s); i++ {
+		if isASCIILower(s[i]) && isASCIIUpper(s[i+1]) {
+			return true
+		}
+		if i+2 < len(s) && isASCIIUpper(s[i]) && isASCIIUpper(s[i+1]) && isASCIILower(s[i+2]) {
+			return true
+		}
+	}
+	return false
+}
+
+func isASCIILower(b byte) bool { return b >= 'a' && b <= 'z' }
+func isASCIIUpper(b byte) bool { return b >= 'A' && b <= 'Z' }
+
+func hasASCIILetter(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if isASCIILower(s[i]) || isASCIIUpper(s[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasASCIIUpper(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if isASCIIUpper(s[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasASCIIDigit(s string) bool {
+	for i := 0; i < len(s); i++ {
+		if s[i] >= '0' && s[i] <= '9' {
+			return true
+		}
+	}
+	return false
+}
+
+func allPathPartsStopwords(path string) bool {
+	nonEmpty := 0
+	for _, p := range strings.Split(path, "/") {
+		if p == "" || p == "." {
+			continue
+		}
+		nonEmpty++
+		if !anchorStopwords[strings.ToLower(p)] {
+			return false
+		}
+	}
+	return nonEmpty > 0
+}
+
+// CheckFactPathGrounding checks whether at least one concrete literal non-glob path prefix
+// extracted from globs exists on disk under repoRoot. Returns true if repoRoot is empty,
+// globs is empty, or no concrete literal prefix can be extracted; returns false if ALL
+// extracted concrete path prefixes no longer exist.
+func CheckFactPathGrounding(repoRoot string, globs []string) bool {
+	root := strings.TrimSpace(repoRoot)
+	if root == "" || len(globs) == 0 {
+		return true
+	}
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		absRoot = filepath.Clean(root)
+	}
+	extractedAny := false
+	for _, pat := range globs {
+		prefix := extractLiteralGlobPrefix(pat)
+		if prefix == "" {
+			continue
+		}
+		extractedAny = true
+		target := filepath.Join(absRoot, filepath.FromSlash(prefix))
+		if !isContainedPath(absRoot, target) {
+			continue
+		}
+		if _, serr := os.Stat(target); serr == nil {
+			return true
+		}
+	}
+	return !extractedAny
+}
+
+func extractLiteralGlobPrefix(pat string) string {
+	norm := filepath.ToSlash(strings.TrimSpace(pat))
+	if norm == "" || strings.HasPrefix(norm, "/") {
+		return ""
+	}
+	parts := strings.Split(norm, "/")
+	literal := make([]string, 0, len(parts))
+	for _, seg := range parts {
+		if seg == "" || seg == "." {
+			continue
+		}
+		if seg == ".." || strings.ContainsAny(seg, `*?[\`) {
+			break
+		}
+		literal = append(literal, seg)
+	}
+	if len(literal) == 0 {
+		return ""
+	}
+	return strings.Join(literal, "/")
 }

@@ -15,12 +15,15 @@ import (
 
 // Sentinel errors returned by the Policy Broker.
 var (
-	ErrPolicyDenied           = errors.New("policy: denied")
-	ErrEditHardLocked         = errors.New("policy: 3-strike edit hard lock active")
-	ErrReplanRequired         = errors.New("policy: replan required before editing")
-	ErrReadOnlyMode           = errors.New("policy: read-only mode forbids mutation")
-	ErrOutsideScratchBoundary = errors.New("policy: path outside projectless scratch boundary")
-	ErrInvalidUnlockGuidance  = errors.New("policy: unlock guidance must be non-empty")
+	ErrPolicyDenied                = errors.New("policy: denied")
+	ErrEditHardLocked              = errors.New("policy: 3-strike edit hard lock active")
+	ErrReplanRequired              = errors.New("policy: replan required before editing")
+	ErrReadOnlyMode                = errors.New("policy: read-only mode forbids mutation")
+	ErrOutsideScratchBoundary      = errors.New("policy: path outside projectless scratch boundary")
+	ErrInvalidUnlockGuidance       = errors.New("policy: unlock guidance must be non-empty")
+	ErrMacroFlagInjection          = errors.New("policy: macro flag injection denied")
+	ErrMacroTemplateInvalid        = errors.New("policy: invalid macro template")
+	ErrMacroMutatingInReadOnlyMode = errors.New("policy: mutating macro forbidden in read-only mode")
 )
 
 // AccessKind specifies whether a path check is for reading or writing.
@@ -46,6 +49,7 @@ type SessionContext struct {
 	PrimaryProjectID        *string
 	WorktreePath            string
 	LinkedProjectPaths      []string
+	SkillsMountDir          string
 	Mode                    string // "act" | "ask_plan"
 	EditStrategyMode        string
 	BlockShellFileMutation  bool
