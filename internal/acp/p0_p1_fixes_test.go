@@ -1757,3 +1757,265 @@ func TestA8QueueStateDeltaAndSharedDriverIPCRouting(t *testing.T) {
 		t.Fatalf("child attemptSteers = %v, want [\"focus child only\"]", childAttemptSteers)
 	}
 }
+
+type ipcActivityTrackingDriver struct {
+	stubInlineDriver
+	lastAct time.Time
+}
+
+func (d *ipcActivityTrackingDriver) NotifyActivity() {
+	d.mu.Lock()
+	d.notifyCount++
+	if d.clock != nil {
+		d.lastAct = d.clock.Now()
+	}
+	d.mu.Unlock()
+}
+
+func (d *ipcActivityTrackingDriver) snapshotActivity() (lastAct, lastUsed time.Time, touchCount, notifyCount int) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastAct, d.lastUsed, d.touchCount, d.notifyCount
+}
+
+func TestIPCAuthBeforeActivityKeepaliveAndOversizedBody413(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	t0 := time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+	store, bs := openACPStore(t, base, fc)
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker, mcp.WithClock(fc))
+
+	const sid = "s-ipc-auth-413"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+
+	drv := &ipcActivityTrackingDriver{
+		stubInlineDriver: stubInlineDriver{
+			promptResult: SessionPromptResult{Text: "warmed", StopReason: "end_turn"},
+			clock:        fc,
+		},
+	}
+	bus := notify.NewEventBus(4)
+	mwWarn := &funcMiddleware{
+		id: "warn-mw",
+		prePrompt: func(mctxGo context.Context, mctx MiddlewareContext, p string) (string, error) {
+			emitMiddlewareWarning(mctxGo, "warn-mw", "pre_prompt", mctx, errors.New("synthetic middleware warning"))
+			return p, nil
+		},
+	}
+	mwChain := NewMiddlewareChain(mwWarn)
+	prof := defaultProfile()
+	prof.WorkflowPolicy.Middleware = []string{"warn-mw"}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(fc),
+		WithMiddlewareChain(mwChain),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      prof,
+		WorktreePath: worktree,
+		IPCToken:     token,
+		Mode:         "act",
+		PolicyContext: policy.SessionContext{
+			SessionID:    sid,
+			WorktreePath: worktree,
+			Mode:         "act",
+		},
+		RuntimeDir: runtimeDir,
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP: %v", err)
+	}
+
+	// Verify middleware warning uses PublishEphemeral (does not evict a >=75% full subscriber,
+	// while still delivering to a subscriber below 75% occupancy).
+	fullSub := bus.Subscribe(4)
+	defer fullSub.Close()
+	for i := 0; i < 4; i++ {
+		bus.Publish(notify.Event{SessionID: sid, Kind: "filler", Summary: "fill"})
+	}
+	emptySub := bus.Subscribe(4)
+	defer emptySub.Close()
+	if _, err := mwChain.RunPrePrompt(ctx, prof.WorkflowPolicy.Middleware, MiddlewareContext{SessionID: sid, TurnSeq: 1}, "check"); err != nil {
+		t.Fatalf("RunPrePrompt(warn-mw): %v", err)
+	}
+	if fullSub.Evicted() || bus.EvictedCount() != 0 {
+		t.Fatalf("middleware warning evicted full subscriber: evicted=%v count=%d", fullSub.Evicted(), bus.EvictedCount())
+	}
+	select {
+	case ev := <-emptySub.C():
+		if ev.Kind != "warning" || !strings.Contains(ev.Summary, "warn-mw") {
+			t.Fatalf("unexpected middleware warning event: %+v", ev)
+		}
+	default:
+		t.Fatal("expected empty subscriber to receive ephemeral middleware warning")
+	}
+
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "warm"}); err != nil {
+		t.Fatalf("RunTurn(warm): %v", err)
+	}
+
+	// Pin baseline lastAct at t0, then advance FakeClock to t1.
+	mgr.TouchSession(sid)
+	baseAct, baseUsed, baseTouch, baseNotify := drv.snapshotActivity()
+	if !baseAct.Equal(t0) || !baseUsed.Equal(t0) {
+		t.Fatalf("baseline activity = (lastAct=%v, lastUsed=%v), want %v", baseAct, baseUsed, t0)
+	}
+
+	t1 := t0.Add(45 * time.Second)
+	fc.Advance(45 * time.Second)
+
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+
+	decodeErrCode := func(t *testing.T, body []byte) string {
+		t.Helper()
+		var env struct {
+			Error struct {
+				Code    string `json:"code"`
+				Message string `json:"message"`
+			} `json:"error"`
+		}
+		if err := json.Unmarshal(body, &env); err != nil {
+			t.Fatalf("decode error envelope %q: %v", string(body), err)
+		}
+		return env.Error.Code
+	}
+
+	assertUnchangedActivity := func(t *testing.T, label string) {
+		t.Helper()
+		gotAct, gotUsed, gotTouch, gotNotify := drv.snapshotActivity()
+		if !gotAct.Equal(baseAct) || !gotUsed.Equal(baseUsed) || gotTouch != baseTouch || gotNotify != baseNotify {
+			t.Fatalf("%s advanced session activity: got (lastAct=%v, lastUsed=%v, touch=%d, notify=%d), want (%v, %v, %d, %d)",
+				label, gotAct, gotUsed, gotTouch, gotNotify, baseAct, baseUsed, baseTouch, baseNotify)
+		}
+	}
+
+	// (a) Invalid or missing Bearer token to /internal/ipc/mcp and /internal/ipc/pre-tool-use
+	// returns 401/403 and does NOT advance session lastAct.
+	authCases := []struct {
+		name, target, body, authHeader, wantCode string
+		wantStatus                               int
+	}{
+		{"mcp_missing_bearer", "/internal/ipc/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, "", "unauthorized", http.StatusUnauthorized},
+		{"mcp_invalid_bearer", "/internal/ipc/mcp", `{"jsonrpc":"2.0","id":1,"method":"ping"}`, "Bearer wrong-token", "forbidden", http.StatusForbidden},
+		{"pre_tool_use_missing_bearer", PreToolUseIPCPath, `{"tool_name":"ace_read"}`, "", "unauthorized", http.StatusUnauthorized},
+		{"pre_tool_use_invalid_bearer", PreToolUseIPCPath, `{"tool_name":"ace_read"}`, "Bearer wrong-token", "forbidden", http.StatusForbidden},
+	}
+	for _, tc := range authCases {
+		req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Ace-Session-ID", sid)
+		if tc.authHeader != "" {
+			req.Header.Set("Authorization", tc.authHeader)
+		}
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != tc.wantStatus || decodeErrCode(t, rec.Body.Bytes()) != tc.wantCode {
+			t.Fatalf("%s got status=%d body=%s, want %d/%s", tc.name, rec.Code, rec.Body.String(), tc.wantStatus, tc.wantCode)
+		}
+		assertUnchangedActivity(t, tc.name)
+	}
+
+	// (b) Conflicting X-Ace-Session-ID header + ?session= / ?session_id= query returns 403
+	// and does NOT advance lastAct (even with a valid Bearer token for sid).
+	conflictCases := []struct{ name, target, body string }{
+		{"mcp_conflict_session", "/internal/ipc/mcp?session=other-session", `{"jsonrpc":"2.0","id":1,"method":"ping"}`},
+		{"mcp_conflict_session_id", "/internal/ipc/mcp?session_id=other-session", `{"jsonrpc":"2.0","id":1,"method":"ping"}`},
+		{"pre_tool_use_conflict_session", PreToolUseIPCPath + "?session=other-session", `{"tool_name":"ace_read"}`},
+	}
+	for _, tc := range conflictCases {
+		req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Ace-Session-ID", sid)
+		req.Header.Set("Authorization", "Bearer "+token)
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden || decodeErrCode(t, rec.Body.Bytes()) != "forbidden" {
+			t.Fatalf("%s got status=%d body=%s, want 403/forbidden", tc.name, rec.Code, rec.Body.String())
+		}
+		assertUnchangedActivity(t, tc.name)
+	}
+
+	// Verify ExtractIPCSessionID handles matching and query-vs-query conflicting identifiers.
+	reqMatch := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp?session="+sid+"&session_id="+sid, nil)
+	reqMatch.Header.Set("X-Ace-Session-ID", " "+sid+" ")
+	if gotSID, conflict := mcp.ExtractIPCSessionID(reqMatch); conflict || gotSID != sid {
+		t.Fatalf("ExtractIPCSessionID(matching) = (%q, %v), want (%q, false)", gotSID, conflict, sid)
+	}
+	reqQConflict := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp?session=s1&session_id=s2", nil)
+	if gotSID, conflict := mcp.ExtractIPCSessionID(reqQConflict); !conflict || gotSID != "" {
+		t.Fatalf("ExtractIPCSessionID(query conflict) = (%q, %v), want (\"\", true)", gotSID, conflict)
+	}
+
+	// (c) Authenticated /internal/ipc/mcp request exceeding mcp.MaxIPCBodyBytes returns HTTP 413
+	// deterministically and invokes downstream MCP handler 0 times (0 side effects).
+	oversizedPrefix := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"ace_edit","arguments":{"path":"evil.txt","old_text":"","new_text":"`
+	oversizedSuffix := `"}}}`
+	padLen := mcp.MaxIPCBodyBytes - len(oversizedPrefix) - len(oversizedSuffix) + 1
+	oversizedPayload := oversizedPrefix + strings.Repeat("a", padLen) + oversizedSuffix
+
+	var downstreamCalls atomic.Int64
+	wrapped := wrapMCPActivityKeepalive(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		downstreamCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}), mcpSrv, mgr)
+	overReq := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", strings.NewReader(oversizedPayload))
+	overReq.Header.Set("Content-Type", "application/json")
+	overReq.Header.Set("X-Ace-Session-ID", sid)
+	overReq.Header.Set("Authorization", "Bearer "+token)
+	overRec := httptest.NewRecorder()
+	wrapped.ServeHTTP(overRec, overReq)
+	if overRec.Code != http.StatusRequestEntityTooLarge || decodeErrCode(t, overRec.Body.Bytes()) != "request_too_large" {
+		t.Fatalf("oversized wrapped MCP got status=%d body=%s, want 413/request_too_large", overRec.Code, overRec.Body.String())
+	}
+	if downstreamCalls.Load() != 0 {
+		t.Fatalf("oversized wrapped MCP invoked downstream handler %d times, want 0", downstreamCalls.Load())
+	}
+	assertUnchangedActivity(t, "oversized_wrapped_mcp")
+
+	// Also verify mcpSrv.NewIPCHandler() directly returns 413 on *http.MaxBytesError (not 400).
+	directReq := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", strings.NewReader(oversizedPayload))
+	directReq.Header.Set("Content-Type", "application/json")
+	directReq.Header.Set("X-Ace-Session-ID", sid)
+	directReq.Header.Set("Authorization", "Bearer "+token)
+	directRec := httptest.NewRecorder()
+	mcpSrv.NewIPCHandler().ServeHTTP(directRec, directReq)
+	if directRec.Code != http.StatusRequestEntityTooLarge || decodeErrCode(t, directRec.Body.Bytes()) != "request_too_large" {
+		t.Fatalf("oversized direct handleIPCMCP got status=%d body=%s, want 413/request_too_large", directRec.Code, directRec.Body.String())
+	}
+	if _, statErr := os.Stat(filepath.Join(worktree, "evil.txt")); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("oversized ace_edit created evil.txt side effect (statErr=%v)", statErr)
+	}
+
+	// Positive control: valid authenticated request at t1 succeeds and DOES advance lastAct to t1.
+	okReq := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", strings.NewReader(`{"jsonrpc":"2.0","id":2,"method":"ping"}`))
+	okReq.Header.Set("Content-Type", "application/json")
+	okReq.Header.Set("X-Ace-Session-ID", sid)
+	okReq.Header.Set("Authorization", "Bearer "+token)
+	okRec := httptest.NewRecorder()
+	mux.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("valid ping status = %d, want 200 (body=%s)", okRec.Code, okRec.Body.String())
+	}
+	gotAct, gotUsed, gotTouch, gotNotify := drv.snapshotActivity()
+	if !gotAct.Equal(t1) || !gotUsed.Equal(t1) || gotTouch <= baseTouch || gotNotify <= baseNotify {
+		t.Fatalf("valid authenticated ping did not advance activity: got (lastAct=%v, lastUsed=%v, touch=%d, notify=%d), want %v",
+			gotAct, gotUsed, gotTouch, gotNotify, t1)
+	}
+}
