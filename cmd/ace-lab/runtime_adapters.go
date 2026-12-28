@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -101,7 +103,18 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	}, nil
 }
 
-func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBin string) (acp.SessionConfig, bool) {
+var errMissingReviewerBinding = errors.New("daemon: missing reviewer role binding")
+
+func hasDaemonReviewerBinding(bundle config.Bundle) bool {
+	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
+	if !ok || strings.TrimSpace(binding.Engine) == "" {
+		return false
+	}
+	_, ok = bundle.Engines.Engines[binding.Engine]
+	return ok
+}
+
+func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBin string) (acp.SessionConfig, error) {
 	return newDaemonReviewerBaseConfigWithProfile(bundle, configDir, ipcSock, aceBin, nil)
 }
 
@@ -109,14 +122,14 @@ func newDaemonReviewerBaseConfigWithProfile(
 	bundle config.Bundle,
 	configDir, ipcSock, aceBin string,
 	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
-) (acp.SessionConfig, bool) {
+) (acp.SessionConfig, error) {
 	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
 	if !ok || strings.TrimSpace(binding.Engine) == "" {
-		return acp.SessionConfig{}, false
+		return acp.SessionConfig{}, errMissingReviewerBinding
 	}
 	engSpec, ok := bundle.Engines.Engines[binding.Engine]
 	if !ok {
-		return acp.SessionConfig{}, false
+		return acp.SessionConfig{}, errMissingReviewerBinding
 	}
 	prof := bundle.Profiles[binding.BehaviorProfile]
 	if profileProvider != nil {
@@ -140,7 +153,8 @@ func newDaemonReviewerBaseConfigWithProfile(
 	}
 	loaded, lerr := knowledge.LoadSessionKnowledge(bundle.Daemon.KnowledgeDir, configDir, workDir)
 	if lerr != nil {
-		loaded = knowledge.LoadedKnowledge{}
+		log.Printf("daemon: reviewer load session knowledge failed: %v", lerr)
+		return acp.SessionConfig{}, fmt.Errorf("daemon: load reviewer session knowledge: %w", lerr)
 	}
 	return acp.SessionConfig{
 		EngineID:       binding.Engine,
@@ -163,7 +177,7 @@ func newDaemonReviewerBaseConfigWithProfile(
 			EditStrategyMode:       "read_only",
 			BlockShellFileMutation: true,
 		},
-	}, true
+	}, nil
 }
 
 type daemonFlowSelector struct {
@@ -196,9 +210,12 @@ func (s *daemonFlowSelector) Select(ctx context.Context, req gate.SelectionReque
 	s.mu.Lock()
 	profProvider := s.profileProvider
 	s.mu.Unlock()
-	baseCfg, ok := newDaemonReviewerBaseConfigWithProfile(s.bundle, s.configDir, s.ipcSock, s.aceBin, profProvider)
-	if !ok {
-		return gate.SelectionResult{}, errors.New("daemon: missing reviewer role binding for flow selector")
+	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(s.bundle, s.configDir, s.ipcSock, s.aceBin, profProvider)
+	if err != nil {
+		if errors.Is(err, errMissingReviewerBinding) {
+			return gate.SelectionResult{}, errors.New("daemon: missing reviewer role binding for flow selector")
+		}
+		return gate.SelectionResult{}, fmt.Errorf("daemon: flow selector base config: %w", err)
 	}
 	inner := &gate.ACPAnonymousSelector{
 		Manager: s.mgr,
@@ -209,10 +226,7 @@ func (s *daemonFlowSelector) Select(ctx context.Context, req gate.SelectionReque
 }
 
 func newDaemonFlowSelector(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) *daemonFlowSelector {
-	if mgr == nil {
-		return nil
-	}
-	if _, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin); !ok {
+	if mgr == nil || !hasDaemonReviewerBinding(bundle) {
 		return nil
 	}
 	return &daemonFlowSelector{
@@ -255,9 +269,12 @@ func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (
 	r.mu.Lock()
 	profProvider := r.profileProvider
 	r.mu.Unlock()
-	baseCfg, ok := newDaemonReviewerBaseConfigWithProfile(r.bundle, r.configDir, r.ipcSock, r.aceBin, profProvider)
-	if !ok {
-		return gate.ReviewerResponse{}, errors.New("daemon: missing reviewer role binding for reviewer")
+	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(r.bundle, r.configDir, r.ipcSock, r.aceBin, profProvider)
+	if err != nil {
+		if errors.Is(err, errMissingReviewerBinding) {
+			return gate.ReviewerResponse{}, errors.New("daemon: missing reviewer role binding for reviewer")
+		}
+		return gate.ReviewerResponse{}, fmt.Errorf("daemon: reviewer base config: %w", err)
 	}
 	inner := &gate.ACPReviewer{
 		Manager: r.mgr,
@@ -268,10 +285,7 @@ func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (
 }
 
 func newDaemonReviewer(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) *daemonReviewer {
-	if mgr == nil {
-		return nil
-	}
-	if _, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin); !ok {
+	if mgr == nil || !hasDaemonReviewerBinding(bundle) {
 		return nil
 	}
 	return &daemonReviewer{
@@ -439,10 +453,12 @@ func (c *lazyRewindController) RunStage2Handoff(ctx context.Context, sessionID s
 }
 
 type flowBindingSnapshot struct {
-	binding config.RoleBinding
-	engSpec config.EngineSpec
-	prof    config.ModelBehaviorProfile
-	effort  string
+	binding   config.RoleBinding
+	engSpec   config.EngineSpec
+	prof      config.ModelBehaviorProfile
+	effort    string
+	knowledge knowledge.LoadedKnowledge
+	hasKnow   bool
 }
 
 type daemonFlowAgentRunner struct {
@@ -609,9 +625,15 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 		BlockShellFileMutation:  snap.prof.EditStrategy.BlockShellFileMutation,
 		ConsecutiveGateFailures: req.Strikes,
 	}
-	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, req.WorktreePath)
-	if lerr != nil {
-		loaded = knowledge.LoadedKnowledge{}
+	var loaded knowledge.LoadedKnowledge
+	if snap.hasKnow {
+		loaded = snap.knowledge
+	} else {
+		var lerr error
+		loaded, lerr = knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, req.WorktreePath)
+		if lerr != nil {
+			log.Printf("daemon: buildSessionConfig %s load session knowledge failed: %v", req.SessionID, lerr)
+		}
 	}
 	return acp.SessionConfig{
 		SessionID:      req.SessionID,
@@ -639,18 +661,14 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 	if !ok {
 		return flow.AgentNodeResult{}, errors.New("daemon: missing implementer role binding for flow agent node")
 	}
-	d.mu.Lock()
-	if d.activeBindings == nil {
-		d.activeBindings = make(map[string]flowBindingSnapshot)
-	}
-	d.activeBindings[req.SessionID] = snap
-	d.mu.Unlock()
-	defer func() {
-		d.mu.Lock()
-		delete(d.activeBindings, req.SessionID)
-		d.mu.Unlock()
-	}()
 	worktree := strings.TrimSpace(req.WorktreePath)
+	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, worktree)
+	if lerr != nil {
+		log.Printf("daemon: flow agent node %s load session knowledge failed: %v", req.SessionID, lerr)
+		return flow.AgentNodeResult{}, fmt.Errorf("daemon: load flow session knowledge: %w", lerr)
+	}
+	snap.knowledge = loaded
+	snap.hasKnow = true
 	if worktree == "" {
 		dataDir := strings.TrimSpace(d.bundle.Daemon.DataDir)
 		if dataDir == "" {
@@ -666,6 +684,17 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		}
 		req.WorktreePath = worktree
 	}
+	d.mu.Lock()
+	if d.activeBindings == nil {
+		d.activeBindings = make(map[string]flowBindingSnapshot)
+	}
+	d.activeBindings[req.SessionID] = snap
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.activeBindings, req.SessionID)
+		d.mu.Unlock()
+	}()
 	var projPtr *string
 	if strings.TrimSpace(req.ProjectID) != "" {
 		pid := strings.TrimSpace(req.ProjectID)
@@ -851,8 +880,11 @@ func (a *mcpExecAdapter) SubmitOrRun(ctx context.Context, req mcp.ExecRequest) (
 		}
 	}
 	var retErr error
-	if out.Status == "" {
-		retErr = err
+	if err != nil {
+		var exitErr *exec.ExitError
+		if out.Status != gate.ExecStatusFailed || !errors.As(err, &exitErr) {
+			retErr = err
+		}
 	}
 	return mcp.ExecResult{
 		Status:   string(out.Status),

@@ -89,8 +89,8 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		dbOpts = append(dbOpts, db.WithArchiveDBPath(bundle.Daemon.ArchiveDBPath))
 	}
 	ctx := context.Background()
-	coreDBPath := filepath.Join(bundle.Daemon.DataDir, "db", "core.db")
-	store, err := db.Open(ctx, coreDBPath, blobStore, dbOpts...)
+	dbPath := coreDBPath(bundle.Daemon.DataDir)
+	store, err := db.Open(ctx, dbPath, blobStore, dbOpts...)
 	if err != nil {
 		return err
 	}
