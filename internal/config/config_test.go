@@ -1,7 +1,9 @@
 package config
 
 import (
+	"encoding/json"
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -251,6 +253,12 @@ func TestRejectUnknownTOMLKeysViaUndecoded(t *testing.T) {
 			name:    "execution typo",
 			content: "[execution]\nworkers = 4\n",
 			wantKey: "execution.workers",
+			load:    func(p string) error { _, err := LoadDaemonConfig(p); return err },
+		},
+		{
+			name:    "learning typo",
+			content: "[learning]\nauto_adjudication = true\n",
+			wantKey: "learning.auto_adjudication",
 			load:    func(p string) error { _, err := LoadDaemonConfig(p); return err },
 		},
 		{
@@ -1362,7 +1370,10 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.FlowSessionRetentionHours != want.FlowSessionRetentionHours ||
 		got.FlowNodeRetentionHours != want.FlowNodeRetentionHours ||
 		got.FlowNodeAutoDismissHours != want.FlowNodeAutoDismissHours ||
-		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours {
+		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours ||
+		got.AutoAdjudicate != want.AutoAdjudicate ||
+		got.AutoMacroSynthesis != want.AutoMacroSynthesis ||
+		got.PruneIdleEpochs != want.PruneIdleEpochs {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
 	if got.FeatureModels == nil {
@@ -1383,19 +1394,22 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 	t.Run("DefaultUserSettings exact defaults", func(t *testing.T) {
 		got := DefaultUserSettings()
 		want := UserSettings{
-			Theme:             "everforest-dark",
-			UILanguage:        "auto",
-			AgentLanguage:     "default",
-			DefaultMode:       "act",
-			DefaultUnattended: false,
-			SendKey:           "enter",
-			ThinkingDisplay:   "collapse_on_reply",
-			FontScale:         "default",
-			CodeWrap:          false,
-			HideFlowSessions:  true,
-			NotifyBrowser:     false,
-			NotifySound:       false,
-			FeatureModels:     map[string]FeatureModelOverride{},
+			Theme:              "everforest-dark",
+			UILanguage:         "auto",
+			AgentLanguage:      "default",
+			DefaultMode:        "act",
+			DefaultUnattended:  false,
+			SendKey:            "enter",
+			ThinkingDisplay:    "collapse_on_reply",
+			FontScale:          "default",
+			CodeWrap:           false,
+			HideFlowSessions:   true,
+			NotifyBrowser:      false,
+			NotifySound:        false,
+			AutoAdjudicate:     true,
+			AutoMacroSynthesis: true,
+			PruneIdleEpochs:    0,
+			FeatureModels:      map[string]FeatureModelOverride{},
 		}
 		assertUserSettingsEqual(t, got, want)
 		if !got.HideFlowSessions {
@@ -1482,6 +1496,8 @@ func TestUserSettingsDefaultsValidatorsNormalizeAndClone(t *testing.T) {
 		wantInvalid.HideFlowSessions = false
 		wantInvalid.NotifyBrowser = true
 		wantInvalid.NotifySound = true
+		wantInvalid.AutoAdjudicate = false
+		wantInvalid.AutoMacroSynthesis = false
 		assertUserSettingsEqual(t, gotInvalid, wantInvalid)
 
 		rawOverrides := map[string]FeatureModelOverride{
@@ -2689,6 +2705,643 @@ max_wait_s = 7200
 					t.Fatalf("LoadDaemonConfig(%s) err = %q, want substring %q", tc.name, loadErr.Error(), tc.wantSubstr)
 				}
 			})
+		}
+	})
+}
+
+func TestLearningConfigDefaultsPartialAndValidation(t *testing.T) {
+	dir := isolateXDGEnv(t)
+	examplesDir := filepath.Join(repoRootDir(t), "examples")
+	examplesModelsDir := filepath.Join(examplesDir, "models")
+
+	wantDef := LearningConfig{
+		AutoAdjudicate:            true,
+		AutoApproveMinScore:       80,
+		PruneIdleEpochs:           50,
+		GlobalPruneIdleEpochs:     80,
+		AutoMacroSynthesis:        true,
+		MacroMinOccurrences:       3,
+		MaxActiveMacrosPerProject: 15,
+		AdaptiveEffortEscalation:  true,
+		StopVerifyNudgeEnabled:    true,
+	}
+
+	t.Run("default config when learning section omitted or empty", func(t *testing.T) {
+		if got := DefaultLearningConfig(); got != wantDef {
+			t.Fatalf("DefaultLearningConfig() = %+v, want %+v", got, wantDef)
+		}
+
+		cases := []struct {
+			name    string
+			content string
+		}{
+			{name: "empty config omits learning section", content: ""},
+			{name: "other sections only omits learning", content: "[ship]\npolicy = \"local_commit\"\n"},
+			{name: "empty learning header preserves defaults", content: "[learning]\n"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, "learning-def-"+strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+				cfg, err := LoadDaemonConfig(p)
+				if err != nil {
+					t.Fatalf("LoadDaemonConfig(%s): %v", tc.name, err)
+				}
+				if cfg.Learning != wantDef {
+					t.Fatalf("cfg.Learning = %+v, want %+v", cfg.Learning, wantDef)
+				}
+			})
+		}
+
+		bundle, err := LoadConfigBundle(examplesDir)
+		if err != nil {
+			t.Fatalf("LoadConfigBundle(examples): %v", err)
+		}
+		if bundle.Daemon.Learning != wantDef {
+			t.Fatalf("examples bundle Learning = %+v, want %+v", bundle.Daemon.Learning, wantDef)
+		}
+	})
+
+	t.Run("partial learning section preserves omitted defaults", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			mutate  func(*LearningConfig)
+		}{
+			{
+				name:    "only prune_idle_epochs set",
+				content: "[learning]\nprune_idle_epochs = 30\n",
+				mutate:  func(l *LearningConfig) { l.PruneIdleEpochs = 30 },
+			},
+			{
+				name:    "only auto_adjudicate false",
+				content: "[learning]\nauto_adjudicate = false\n",
+				mutate:  func(l *LearningConfig) { l.AutoAdjudicate = false },
+			},
+			{
+				name:    "only auto_macro_synthesis false",
+				content: "[learning]\nauto_macro_synthesis = false\n",
+				mutate:  func(l *LearningConfig) { l.AutoMacroSynthesis = false },
+			},
+			{
+				name:    "only adaptive_effort_escalation false",
+				content: "[learning]\nadaptive_effort_escalation = false\n",
+				mutate:  func(l *LearningConfig) { l.AdaptiveEffortEscalation = false },
+			},
+			{
+				name:    "only stop_verify_nudge_enabled false",
+				content: "[learning]\nstop_verify_nudge_enabled = false\n",
+				mutate:  func(l *LearningConfig) { l.StopVerifyNudgeEnabled = false },
+			},
+			{
+				name:    "only auto_approve_min_score set",
+				content: "[learning]\nauto_approve_min_score = 92\n",
+				mutate:  func(l *LearningConfig) { l.AutoApproveMinScore = 92 },
+			},
+			{
+				name: "all learning fields explicitly overridden",
+				content: `
+[learning]
+auto_adjudicate = false
+auto_approve_min_score = 75
+prune_idle_epochs = 25
+global_prune_idle_epochs = 120
+auto_macro_synthesis = false
+macro_min_occurrences = 5
+max_active_macros_per_project = 32
+adaptive_effort_escalation = false
+stop_verify_nudge_enabled = false
+`,
+				mutate: func(l *LearningConfig) {
+					*l = LearningConfig{
+						AutoAdjudicate:            false,
+						AutoApproveMinScore:       75,
+						PruneIdleEpochs:           25,
+						GlobalPruneIdleEpochs:     120,
+						AutoMacroSynthesis:        false,
+						MacroMinOccurrences:       5,
+						MaxActiveMacrosPerProject: 32,
+						AdaptiveEffortEscalation:  false,
+						StopVerifyNudgeEnabled:    false,
+					}
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, "learning-partial-"+strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+				cfg, err := LoadDaemonConfig(p)
+				if err != nil {
+					t.Fatalf("LoadDaemonConfig(%s): %v", tc.name, err)
+				}
+				want := DefaultLearningConfig()
+				tc.mutate(&want)
+				if cfg.Learning != want {
+					t.Fatalf("cfg.Learning = %+v, want %+v", cfg.Learning, want)
+				}
+			})
+		}
+
+		// Verify partial [learning] also preserves defaults via LoadConfigBundle.
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		writeTempFile(t, cfgDir, "config.toml", "[learning]\nauto_adjudicate = false\nprune_idle_epochs = 30\n")
+		bundle, err := LoadConfigBundle(cfgDir, examplesModelsDir)
+		if err != nil {
+			t.Fatalf("LoadConfigBundle partial learning: %v", err)
+		}
+		wantBundle := DefaultLearningConfig()
+		wantBundle.AutoAdjudicate = false
+		wantBundle.PruneIdleEpochs = 30
+		if bundle.Daemon.Learning != wantBundle {
+			t.Fatalf("bundle.Daemon.Learning = %+v, want %+v", bundle.Daemon.Learning, wantBundle)
+		}
+	})
+
+	t.Run("explicit zero prune thresholds and exact valid bounds accepted", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			want    LearningConfig
+		}{
+			{
+				name:    "prune_idle_epochs zero disables pruning",
+				content: "[learning]\nprune_idle_epochs = 0\n",
+				want: func() LearningConfig {
+					l := DefaultLearningConfig()
+					l.PruneIdleEpochs = 0
+					return l
+				}(),
+			},
+			{
+				name:    "global_prune_idle_epochs zero disables global pruning",
+				content: "[learning]\nglobal_prune_idle_epochs = 0\n",
+				want: func() LearningConfig {
+					l := DefaultLearningConfig()
+					l.GlobalPruneIdleEpochs = 0
+					return l
+				}(),
+			},
+			{
+				name:    "both prune thresholds zero disable pruning",
+				content: "[learning]\nprune_idle_epochs = 0\nglobal_prune_idle_epochs = 0\n",
+				want: func() LearningConfig {
+					l := DefaultLearningConfig()
+					l.PruneIdleEpochs = 0
+					l.GlobalPruneIdleEpochs = 0
+					return l
+				}(),
+			},
+			{
+				name: "exact minimum non-zero bounds",
+				content: `
+[learning]
+auto_approve_min_score = 50
+prune_idle_epochs = 10
+global_prune_idle_epochs = 10
+macro_min_occurrences = 2
+max_active_macros_per_project = 1
+`,
+				want: LearningConfig{
+					AutoAdjudicate:            true,
+					AutoApproveMinScore:       50,
+					PruneIdleEpochs:           10,
+					GlobalPruneIdleEpochs:     10,
+					AutoMacroSynthesis:        true,
+					MacroMinOccurrences:       2,
+					MaxActiveMacrosPerProject: 1,
+					AdaptiveEffortEscalation:  true,
+					StopVerifyNudgeEnabled:    true,
+				},
+			},
+			{
+				name: "exact maximum bounds",
+				content: `
+[learning]
+auto_approve_min_score = 100
+prune_idle_epochs = 1000
+global_prune_idle_epochs = 2000
+macro_min_occurrences = 50
+max_active_macros_per_project = 64
+`,
+				want: LearningConfig{
+					AutoAdjudicate:            true,
+					AutoApproveMinScore:       100,
+					PruneIdleEpochs:           1000,
+					GlobalPruneIdleEpochs:     2000,
+					AutoMacroSynthesis:        true,
+					MacroMinOccurrences:       50,
+					MaxActiveMacrosPerProject: 64,
+					AdaptiveEffortEscalation:  true,
+					StopVerifyNudgeEnabled:    true,
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, "learning-valid-"+strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+				cfg, err := LoadDaemonConfig(p)
+				if err != nil {
+					t.Fatalf("LoadDaemonConfig(%s): %v", tc.name, err)
+				}
+				if cfg.Learning != tc.want {
+					t.Fatalf("cfg.Learning = %+v, want %+v", cfg.Learning, tc.want)
+				}
+				dc, _, _ := minimalValidBundle(t)
+				dc.Learning = tc.want
+				if err := ValidateDaemonConfig(&dc); err != nil {
+					t.Fatalf("ValidateDaemonConfig(%s): %v", tc.name, err)
+				}
+			})
+		}
+	})
+
+	t.Run("unknown key inside learning rejected", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			wantKey string
+		}{
+			{
+				name:    "unknown scalar key",
+				content: "[learning]\nunknown_toggle = true\n",
+				wantKey: "learning.unknown_toggle",
+			},
+			{
+				name:    "typo on auto_adjudicate",
+				content: "[learning]\nauto_adjudication = false\n",
+				wantKey: "learning.auto_adjudication",
+			},
+			{
+				name:    "unknown nested table",
+				content: "[learning.extra]\nfoo = 1\n",
+				wantKey: "learning.extra",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, "learning-unknown-"+strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+				_, err := LoadDaemonConfig(p)
+				if !errors.Is(err, ErrUnknownTOMLKeys) {
+					t.Fatalf("LoadDaemonConfig(%s) err = %v, want ErrUnknownTOMLKeys", tc.name, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantKey) {
+					t.Fatalf("LoadDaemonConfig(%s) err = %q, missing %q", tc.name, err.Error(), tc.wantKey)
+				}
+			})
+		}
+
+		// Verify LoadConfigBundle also rejects unknown keys inside [learning].
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		writeTempFile(t, cfgDir, "config.toml", "[learning]\nprune_epochs = 20\n")
+		_, err := LoadConfigBundle(cfgDir, examplesModelsDir)
+		if !errors.Is(err, ErrUnknownTOMLKeys) {
+			t.Fatalf("LoadConfigBundle unknown learning key err = %v, want ErrUnknownTOMLKeys", err)
+		}
+		if !strings.Contains(err.Error(), "learning.prune_epochs") {
+			t.Fatalf("LoadConfigBundle err = %q, missing learning.prune_epochs", err.Error())
+		}
+	})
+
+	t.Run("invalid learning bounds rejected", func(t *testing.T) {
+		fieldCases := []struct {
+			key        string
+			invalid    []int
+			mutate     func(*LearningConfig, int)
+			wantSubstr string
+		}{
+			{
+				key:        "auto_approve_min_score",
+				invalid:    []int{-10, -1, 0, 49, 101, 1000},
+				mutate:     func(l *LearningConfig, v int) { l.AutoApproveMinScore = v },
+				wantSubstr: "learning.auto_approve_min_score",
+			},
+			{
+				key:        "prune_idle_epochs",
+				invalid:    []int{-10, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 1001, 5000},
+				mutate:     func(l *LearningConfig, v int) { l.PruneIdleEpochs = v },
+				wantSubstr: "learning.prune_idle_epochs",
+			},
+			{
+				key:        "global_prune_idle_epochs",
+				invalid:    []int{-10, -1, 1, 2, 3, 4, 5, 6, 7, 8, 9, 2001, 10000},
+				mutate:     func(l *LearningConfig, v int) { l.GlobalPruneIdleEpochs = v },
+				wantSubstr: "learning.global_prune_idle_epochs",
+			},
+			{
+				key:        "macro_min_occurrences",
+				invalid:    []int{-1, 0, 1, 51, 500},
+				mutate:     func(l *LearningConfig, v int) { l.MacroMinOccurrences = v },
+				wantSubstr: "learning.macro_min_occurrences",
+			},
+			{
+				key:        "max_active_macros_per_project",
+				invalid:    []int{-1, 0, 65, 256},
+				mutate:     func(l *LearningConfig, v int) { l.MaxActiveMacrosPerProject = v },
+				wantSubstr: "learning.max_active_macros_per_project",
+			},
+		}
+
+		for _, fc := range fieldCases {
+			for _, val := range fc.invalid {
+				name := fmt.Sprintf("%s=%d", fc.key, val)
+				t.Run(name, func(t *testing.T) {
+					p := writeTempFile(t, dir, fmt.Sprintf("learning-bad-%s-%d.toml", fc.key, val), fmt.Sprintf("[learning]\n%s = %d\n", fc.key, val))
+					_, loadErr := LoadDaemonConfig(p)
+					if !errors.Is(loadErr, ErrInvalidConfig) {
+						t.Fatalf("LoadDaemonConfig(%s) err = %v, want ErrInvalidConfig", name, loadErr)
+					}
+					if !strings.Contains(loadErr.Error(), fc.wantSubstr) {
+						t.Fatalf("LoadDaemonConfig(%s) err = %q, want substring %q", name, loadErr.Error(), fc.wantSubstr)
+					}
+
+					dc, _, _ := minimalValidBundle(t)
+					dc.Learning = DefaultLearningConfig()
+					fc.mutate(&dc.Learning, val)
+					valErr := ValidateDaemonConfig(&dc)
+					if !errors.Is(valErr, ErrInvalidConfig) {
+						t.Fatalf("ValidateDaemonConfig(%s) err = %v, want ErrInvalidConfig", name, valErr)
+					}
+					if !strings.Contains(valErr.Error(), fc.wantSubstr) {
+						t.Fatalf("ValidateDaemonConfig(%s) err = %q, want substring %q", name, valErr.Error(), fc.wantSubstr)
+					}
+				})
+			}
+		}
+
+		// Explicitly zeroed [learning] table (structurally equal to zero LearningConfig{}) must
+		// still be rejected by both LoadDaemonConfig and LoadConfigBundle.
+		allZeroTOML := `
+[learning]
+auto_adjudicate = false
+auto_approve_min_score = 0
+prune_idle_epochs = 0
+global_prune_idle_epochs = 0
+auto_macro_synthesis = false
+macro_min_occurrences = 0
+max_active_macros_per_project = 0
+adaptive_effort_escalation = false
+stop_verify_nudge_enabled = false
+`
+		pZero := writeTempFile(t, dir, "learning-all-zero.toml", allZeroTOML)
+		if _, err := LoadDaemonConfig(pZero); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("LoadDaemonConfig(all-zero learning) err = %v, want ErrInvalidConfig", err)
+		}
+
+		cfgDirZero := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDirZero)
+		writeTempFile(t, cfgDirZero, "config.toml", allZeroTOML)
+		if _, err := LoadConfigBundle(cfgDirZero, examplesModelsDir); !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("LoadConfigBundle(all-zero learning) err = %v, want ErrInvalidConfig", err)
+		}
+
+		// LoadConfigBundle also rejects single invalid learning bound.
+		cfgDirBad := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDirBad)
+		writeTempFile(t, cfgDirBad, "config.toml", "[learning]\nprune_idle_epochs = 5\n")
+		_, err := LoadConfigBundle(cfgDirBad, examplesModelsDir)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("LoadConfigBundle(prune_idle_epochs=5) err = %v, want ErrInvalidConfig", err)
+		}
+		if !strings.Contains(err.Error(), "learning.prune_idle_epochs") {
+			t.Fatalf("LoadConfigBundle(prune_idle_epochs=5) err = %q, missing learning.prune_idle_epochs", err.Error())
+		}
+	})
+}
+
+func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
+	t.Run("DefaultUserSettings sets learning defaults", func(t *testing.T) {
+		got := DefaultUserSettings()
+		if !got.AutoAdjudicate {
+			t.Fatal("DefaultUserSettings().AutoAdjudicate = false, want true")
+		}
+		if !got.AutoMacroSynthesis {
+			t.Fatal("DefaultUserSettings().AutoMacroSynthesis = false, want true")
+		}
+		if got.PruneIdleEpochs != 0 {
+			t.Fatalf("DefaultUserSettings().PruneIdleEpochs = %d, want 0", got.PruneIdleEpochs)
+		}
+	})
+
+	t.Run("IsValidPruneIdleEpochs exact boundary values", func(t *testing.T) {
+		cases := []struct {
+			in   int
+			want bool
+		}{
+			{-100, false},
+			{-1, false},
+			{0, true},
+			{1, false},
+			{2, false},
+			{5, false},
+			{8, false},
+			{9, false},
+			{10, true},
+			{11, true},
+			{50, true},
+			{999, true},
+			{1000, true},
+			{1001, false},
+			{2000, false},
+			{10000, false},
+		}
+		for _, tc := range cases {
+			if got := IsValidPruneIdleEpochs(tc.in); got != tc.want {
+				t.Fatalf("IsValidPruneIdleEpochs(%d) = %v, want %v", tc.in, got, tc.want)
+			}
+		}
+	})
+
+	t.Run("legacy JSON without learning keys preserves defaults on DefaultUserSettings", func(t *testing.T) {
+		// Empty JSON object preserves all learning defaults.
+		emptyTarget := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(`{}`), &emptyTarget); err != nil {
+			t.Fatalf("json.Unmarshal empty object: %v", err)
+		}
+		assertUserSettingsEqual(t, emptyTarget, DefaultUserSettings())
+
+		// Realistic legacy blob without auto_adjudicate, auto_macro_synthesis, or prune_idle_epochs.
+		legacyBlob := `{
+			"theme": "tokyo-night",
+			"ui_language": "ja",
+			"agent_language": "en",
+			"default_mode": "ask_plan",
+			"default_unattended": true,
+			"send_key": "ctrl_enter",
+			"thinking_display": "always_expanded",
+			"font_scale": "comfortable",
+			"code_wrap": true,
+			"hide_flow_sessions": false,
+			"notify_browser": true,
+			"notify_sound": false,
+			"max_warm_workers": 4,
+			"light_concurrency": 6,
+			"heavy_concurrency": 2,
+			"flow_session_retention_hours": 48,
+			"flow_node_retention_hours": 120,
+			"flow_node_auto_dismiss_hours": 12,
+			"session_auto_archive_hours": 24,
+			"feature_models": {
+				"chat": {"engine": "eng", "model": "m1", "behavior_profile": "base", "effort": "medium"}
+			}
+		}`
+		got := DefaultUserSettings()
+		if err := json.Unmarshal([]byte(legacyBlob), &got); err != nil {
+			t.Fatalf("json.Unmarshal legacy blob: %v", err)
+		}
+		if !got.AutoAdjudicate || !got.AutoMacroSynthesis || got.PruneIdleEpochs != 0 {
+			t.Fatalf("legacy unmarshal clobbered learning defaults: auto_adjudicate=%v auto_macro_synthesis=%v prune_idle_epochs=%d",
+				got.AutoAdjudicate, got.AutoMacroSynthesis, got.PruneIdleEpochs)
+		}
+		want := UserSettings{
+			Theme:                     "tokyo-night",
+			UILanguage:                "ja",
+			AgentLanguage:             "en",
+			DefaultMode:               "ask_plan",
+			DefaultUnattended:         true,
+			SendKey:                   "ctrl_enter",
+			ThinkingDisplay:           "always_expanded",
+			FontScale:                 "comfortable",
+			CodeWrap:                  true,
+			HideFlowSessions:          false,
+			NotifyBrowser:             true,
+			NotifySound:               false,
+			MaxWarmWorkers:            4,
+			LightConcurrency:          6,
+			HeavyConcurrency:          2,
+			FlowSessionRetentionHours: 48,
+			FlowNodeRetentionHours:    120,
+			FlowNodeAutoDismissHours:  12,
+			SessionAutoArchiveHours:   24,
+			AutoAdjudicate:            true,
+			AutoMacroSynthesis:        true,
+			PruneIdleEpochs:           0,
+			FeatureModels: map[string]FeatureModelOverride{
+				FeatureSlotChat: {Engine: "eng", Model: "m1", BehaviorProfile: "base", Effort: "medium"},
+			},
+		}
+		assertUserSettingsEqual(t, got, want)
+		assertUserSettingsEqual(t, NormalizeUserSettings(got), want)
+	})
+
+	t.Run("explicit JSON false and prune_idle_epochs override DefaultUserSettings", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			rawJSON     string
+			wantAdj     bool
+			wantMacro   bool
+			wantPruneEp int
+		}{
+			{
+				name:        "only auto_adjudicate false",
+				rawJSON:     `{"auto_adjudicate":false}`,
+				wantAdj:     false,
+				wantMacro:   true,
+				wantPruneEp: 0,
+			},
+			{
+				name:        "only auto_macro_synthesis false",
+				rawJSON:     `{"auto_macro_synthesis":false}`,
+				wantAdj:     true,
+				wantMacro:   false,
+				wantPruneEp: 0,
+			},
+			{
+				name:        "both false and explicit prune_idle_epochs",
+				rawJSON:     `{"auto_adjudicate":false,"auto_macro_synthesis":false,"prune_idle_epochs":45}`,
+				wantAdj:     false,
+				wantMacro:   false,
+				wantPruneEp: 45,
+			},
+			{
+				name:        "both false and explicit prune_idle_epochs zero",
+				rawJSON:     `{"auto_adjudicate":false,"auto_macro_synthesis":false,"prune_idle_epochs":0}`,
+				wantAdj:     false,
+				wantMacro:   false,
+				wantPruneEp: 0,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got := DefaultUserSettings()
+				if err := json.Unmarshal([]byte(tc.rawJSON), &got); err != nil {
+					t.Fatalf("json.Unmarshal(%s): %v", tc.name, err)
+				}
+				want := DefaultUserSettings()
+				want.AutoAdjudicate = tc.wantAdj
+				want.AutoMacroSynthesis = tc.wantMacro
+				want.PruneIdleEpochs = tc.wantPruneEp
+				assertUserSettingsEqual(t, got, want)
+			})
+		}
+
+		// Marshal -> Unmarshal round-trip preserves exact JSON keys and false/non-zero values.
+		orig := DefaultUserSettings()
+		orig.AutoAdjudicate = false
+		orig.AutoMacroSynthesis = false
+		orig.PruneIdleEpochs = 75
+		encoded, err := json.Marshal(orig)
+		if err != nil {
+			t.Fatalf("json.Marshal: %v", err)
+		}
+		encStr := string(encoded)
+		for _, tok := range []string{`"auto_adjudicate":false`, `"auto_macro_synthesis":false`, `"prune_idle_epochs":75`} {
+			if !strings.Contains(encStr, tok) {
+				t.Fatalf("marshaled JSON %s missing %s", encStr, tok)
+			}
+		}
+		roundTrip := DefaultUserSettings()
+		if err := json.Unmarshal(encoded, &roundTrip); err != nil {
+			t.Fatalf("json.Unmarshal round-trip: %v", err)
+		}
+		assertUserSettingsEqual(t, roundTrip, orig)
+	})
+
+	t.Run("NormalizeUserSettings and CloneUserSettings handle learning fields", func(t *testing.T) {
+		normCases := []struct {
+			name        string
+			inAdj       bool
+			inMacro     bool
+			inPrune     int
+			wantPruneEp int
+		}{
+			{"zero preserved with defaults", true, true, 0, 0},
+			{"exact lower bound 10 preserved with false flags", false, false, 10, 10},
+			{"mid value preserved", false, true, 50, 50},
+			{"exact upper bound 1000 preserved", true, false, 1000, 1000},
+			{"negative reset to zero", false, true, -1, 0},
+			{"gap lower 1 reset to zero", true, false, 1, 0},
+			{"gap upper 9 reset to zero", false, false, 9, 0},
+			{"above max 1001 reset to zero", true, true, 1001, 0},
+		}
+		for _, tc := range normCases {
+			t.Run(tc.name, func(t *testing.T) {
+				in := DefaultUserSettings()
+				in.AutoAdjudicate = tc.inAdj
+				in.AutoMacroSynthesis = tc.inMacro
+				in.PruneIdleEpochs = tc.inPrune
+
+				got := NormalizeUserSettings(in)
+				want := DefaultUserSettings()
+				want.AutoAdjudicate = tc.inAdj
+				want.AutoMacroSynthesis = tc.inMacro
+				want.PruneIdleEpochs = tc.wantPruneEp
+				assertUserSettingsEqual(t, got, want)
+			})
+		}
+
+		orig := DefaultUserSettings()
+		orig.AutoAdjudicate = false
+		orig.AutoMacroSynthesis = false
+		orig.PruneIdleEpochs = 40
+		cloned := CloneUserSettings(orig)
+		assertUserSettingsEqual(t, cloned, orig)
+
+		cloned.AutoAdjudicate = true
+		cloned.AutoMacroSynthesis = true
+		cloned.PruneIdleEpochs = 100
+		if orig.AutoAdjudicate || orig.AutoMacroSynthesis || orig.PruneIdleEpochs != 40 {
+			t.Fatalf("mutating clone affected original learning fields: %+v", orig)
 		}
 	})
 }
