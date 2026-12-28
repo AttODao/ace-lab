@@ -97,7 +97,7 @@ func ValidateRoutingStandalone(cfg *RoutingConfig) error {
 			return fmt.Errorf("%w: %s.behavior_profile is empty", ErrInvalidConfig, scope)
 		}
 		if b.DefaultEffort != "" && !IsValidEffortLevel(b.DefaultEffort) {
-			return fmt.Errorf("%w: %s.default_effort %q invalid", ErrInvalidConfig, scope, b.DefaultEffort)
+			return fmt.Errorf("%w: %s.default_effort %q invalid (must be low|medium|high|xhigh|max)", ErrInvalidConfig, scope, b.DefaultEffort)
 		}
 		for _, pat := range cfg.DisallowModels {
 			matched, err := glob.MatchGlobstar(pat, b.Model)
@@ -140,7 +140,7 @@ func ValidateRoutingStandalone(cfg *RoutingConfig) error {
 		seenEfforts := make(map[string]bool, len(m.Efforts))
 		for _, eff := range m.Efforts {
 			if !IsValidEffortLevel(eff) {
-				return fmt.Errorf("%w: %s.efforts contains invalid effort %q", ErrInvalidConfig, scope, eff)
+				return fmt.Errorf("%w: %s.efforts contains invalid effort %q (must be low|medium|high|xhigh|max)", ErrInvalidConfig, scope, eff)
 			}
 			if seenEfforts[eff] {
 				return fmt.Errorf("%w: %s.efforts contains duplicate effort %q", ErrInvalidConfig, scope, eff)

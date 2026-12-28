@@ -1117,12 +1117,12 @@ func TestModelCatalogValidationNormalizationAndLookup(t *testing.T) {
 		}
 
 		// Verify IsValidEffortLevel bounds.
-		for _, okLevel := range []string{"low", "medium", "high", "xhigh"} {
+		for _, okLevel := range []string{"low", "medium", "high", "xhigh", "max"} {
 			if !IsValidEffortLevel(okLevel) {
 				t.Fatalf("IsValidEffortLevel(%q) = false, want true", okLevel)
 			}
 		}
-		for _, badLevel := range []string{"", "LOW", "max", "ultra"} {
+		for _, badLevel := range []string{"", "LOW", "ultra", "extreme"} {
 			if IsValidEffortLevel(badLevel) {
 				t.Fatalf("IsValidEffortLevel(%q) = true, want false", badLevel)
 			}
@@ -2092,6 +2092,198 @@ func TestResolveFeatureBindingFallbacks(t *testing.T) {
 					t.Fatalf("staleReason = %q, want substring %q", stale, tc.wantSubstr)
 				}
 			})
+		}
+	})
+}
+
+func TestMaxEffortLevelRoutingAndFeatureBinding(t *testing.T) {
+	t.Run("ValidateRoutingStandalone accepts max effort in roles, optional_profiles, and model catalog", func(t *testing.T) {
+		_, _, r := minimalValidBundle(t)
+		r.Roles[RoleArchitect] = RoleBinding{
+			Engine:          "eng",
+			Model:           "m-max",
+			DefaultEffort:   "max",
+			BehaviorProfile: "base",
+		}
+		r.Roles[RoleImplementer] = RoleBinding{
+			Engine:          "eng",
+			Model:           "m-max",
+			DefaultEffort:   "xhigh",
+			BehaviorProfile: "base",
+		}
+		r.OptionalProfiles = map[string]RoleBinding{
+			"deep_think": {
+				Engine:          "eng",
+				Model:           "m-max",
+				DefaultEffort:   "max",
+				BehaviorProfile: "base",
+			},
+		}
+		r.Models = []ModelCatalogEntry{
+			{
+				Model:           "m-max",
+				DisplayName:     "Model Max",
+				Engine:          "eng",
+				BehaviorProfile: "base",
+				Efforts:         []string{"low", "medium", "high", "xhigh", "max"},
+				DefaultEffort:   "max",
+			},
+			{
+				Model:           "m-max-only",
+				DisplayName:     "Model Max Only",
+				Engine:          "eng",
+				BehaviorProfile: "base",
+				Efforts:         []string{"max"},
+			},
+		}
+
+		if err := ValidateRoutingStandalone(&r); err != nil {
+			t.Fatalf("ValidateRoutingStandalone with max effort: %v", err)
+		}
+		if r.Models[0].DefaultEffort != "max" {
+			t.Fatalf("Models[0].DefaultEffort = %q, want max", r.Models[0].DefaultEffort)
+		}
+		wantEfforts := []string{"low", "medium", "high", "xhigh", "max"}
+		if !slices.Equal(r.Models[0].Efforts, wantEfforts) {
+			t.Fatalf("Models[0].Efforts = %v, want %v", r.Models[0].Efforts, wantEfforts)
+		}
+		if r.Models[1].DefaultEffort != "max" {
+			t.Fatalf("Models[1].DefaultEffort = %q, want max normalized from Efforts[0]", r.Models[1].DefaultEffort)
+		}
+	})
+
+	t.Run("ValidateRoutingStandalone rejects unsupported max and lists valid levels on invalid effort", func(t *testing.T) {
+		_, _, rUnsupported := minimalValidBundle(t)
+		rUnsupported.Roles[RoleArchitect] = RoleBinding{
+			Engine:          "eng",
+			Model:           "m-no-max",
+			DefaultEffort:   "max",
+			BehaviorProfile: "base",
+		}
+		rUnsupported.Models = []ModelCatalogEntry{
+			{
+				Model:           "m-no-max",
+				Engine:          "eng",
+				BehaviorProfile: "base",
+				Efforts:         []string{"low", "medium", "high", "xhigh"},
+			},
+		}
+		err := ValidateRoutingStandalone(&rUnsupported)
+		if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "not in catalog efforts") {
+			t.Fatalf("unsupported max role err = %v, want ErrInvalidConfig with not in catalog efforts", err)
+		}
+
+		_, _, rBadRole := minimalValidBundle(t)
+		b := rBadRole.Roles[RoleFast]
+		b.DefaultEffort = "extreme"
+		rBadRole.Roles[RoleFast] = b
+		err = ValidateRoutingStandalone(&rBadRole)
+		if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "low|medium|high|xhigh|max") {
+			t.Fatalf("invalid role default_effort err = %v, want ErrInvalidConfig listing low|medium|high|xhigh|max", err)
+		}
+
+		_, _, rBadCat := minimalValidBundle(t)
+		rBadCat.Models = []ModelCatalogEntry{
+			{
+				Model:           "m-bad",
+				Engine:          "eng",
+				BehaviorProfile: "base",
+				Efforts:         []string{"low", "extreme"},
+			},
+		}
+		err = ValidateRoutingStandalone(&rBadCat)
+		if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "low|medium|high|xhigh|max") {
+			t.Fatalf("invalid catalog effort err = %v, want ErrInvalidConfig listing low|medium|high|xhigh|max", err)
+		}
+	})
+
+	t.Run("ResolveFeatureBinding accepts max effort for catalog and non-catalog overrides", func(t *testing.T) {
+		b := newFeatureBindingTestBundle(t)
+		visionTrue := true
+		b.Routing.Models = append(b.Routing.Models, ModelCatalogEntry{
+			Engine:          "eng-alt",
+			Model:           "m-max",
+			BehaviorProfile: "alt",
+			Efforts:         []string{"low", "medium", "high", "xhigh", "max"},
+			DefaultEffort:   "max",
+			Vision:          &visionTrue,
+		})
+
+		settings := DefaultUserSettings()
+		settings.FeatureModels[FeatureSlotChat] = FeatureModelOverride{
+			Engine:          "eng-alt",
+			Model:           "m-max",
+			BehaviorProfile: "base",
+			Effort:          "max",
+		}
+		eff, base, overridden, stale, ok := ResolveFeatureBinding(b, settings, FeatureSlotChat)
+		wantChat := RoleBinding{
+			Engine:          "eng-alt",
+			Model:           "m-max",
+			DefaultEffort:   "max",
+			BehaviorProfile: "base",
+			Vision:          true,
+		}
+		if !ok || !overridden || stale != "" || eff != wantChat || base != b.Routing.Roles[RoleImplementer] {
+			t.Fatalf("explicit catalog max override = (%+v, %+v, %v, %q, %v), want eff=%+v", eff, base, overridden, stale, ok, wantChat)
+		}
+
+		// Catalog-inferred override inherits DefaultEffort="max".
+		settings.FeatureModels[FeatureSlotFlowAgent] = FeatureModelOverride{Model: "m-max"}
+		eff, base, overridden, stale, ok = ResolveFeatureBinding(b, settings, FeatureSlotFlowAgent)
+		wantFlow := RoleBinding{
+			Engine:          "eng-alt",
+			Model:           "m-max",
+			DefaultEffort:   "max",
+			BehaviorProfile: "alt",
+			Vision:          true,
+		}
+		if !ok || !overridden || stale != "" || eff != wantFlow || base != b.Routing.Roles[RoleImplementer] {
+			t.Fatalf("inferred catalog max override = (%+v, %+v, %v, %q, %v), want eff=%+v", eff, base, overridden, stale, ok, wantFlow)
+		}
+
+		// Non-catalog model accepts explicit Effort="max".
+		settings.FeatureModels[FeatureSlotArchitect] = FeatureModelOverride{
+			Engine:          "eng-alt",
+			Model:           "m-custom-max",
+			BehaviorProfile: "alt",
+			Effort:          "max",
+		}
+		eff, base, overridden, stale, ok = ResolveFeatureBinding(b, settings, FeatureSlotArchitect)
+		wantArch := RoleBinding{
+			Engine:          "eng-alt",
+			Model:           "m-custom-max",
+			DefaultEffort:   "max",
+			BehaviorProfile: "alt",
+			Vision:          false,
+		}
+		if !ok || !overridden || stale != "" || eff != wantArch || base != b.Routing.Roles[RoleArchitect] {
+			t.Fatalf("non-catalog max override = (%+v, %+v, %v, %q, %v), want eff=%+v", eff, base, overridden, stale, ok, wantArch)
+		}
+
+		// Catalog model omitting max rejects Effort="max" cleanly with fallback to baseline.
+		settings.FeatureModels[FeatureSlotChat] = FeatureModelOverride{
+			Engine:          "eng-alt",
+			Model:           "m-cat",
+			BehaviorProfile: "alt",
+			Effort:          "max",
+		}
+		eff, base, overridden, stale, ok = ResolveFeatureBinding(b, settings, FeatureSlotChat)
+		wantBase := b.Routing.Roles[RoleImplementer]
+		if !ok || overridden || eff != wantBase || base != wantBase || !strings.Contains(stale, `effort "max" is not supported`) {
+			t.Fatalf("unsupported catalog max fallback = (%+v, %+v, %v, %q, %v), want baseline fallback", eff, base, overridden, stale, ok)
+		}
+
+		// Invalid effort reports updated valid effort list including max.
+		settings.FeatureModels[FeatureSlotChat] = FeatureModelOverride{
+			Engine:          "eng-alt",
+			Model:           "m-max",
+			BehaviorProfile: "alt",
+			Effort:          "extreme",
+		}
+		eff, base, overridden, stale, ok = ResolveFeatureBinding(b, settings, FeatureSlotChat)
+		if !ok || overridden || eff != wantBase || base != wantBase || !strings.Contains(stale, `effort "extreme" is invalid`) || !strings.Contains(stale, "low|medium|high|xhigh|max") {
+			t.Fatalf("invalid effort fallback = (%+v, %+v, %v, %q, %v), want baseline fallback listing valid efforts", eff, base, overridden, stale, ok)
 		}
 	})
 }

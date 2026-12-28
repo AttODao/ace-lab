@@ -12,15 +12,18 @@ import (
 	"github.com/AttODao/ace-lab/internal/glob"
 )
 
-// ValidEffortLevels enumerates the canonical effort levels supported across engines.
+// ValidEffortLevels enumerates the canonical effort levels supported across engines
+// (low|medium|high|xhigh|max).
 var ValidEffortLevels = map[string]struct{}{
 	"low":    {},
 	"medium": {},
 	"high":   {},
 	"xhigh":  {},
+	"max":    {},
 }
 
-// IsValidEffortLevel reports whether s is one of the canonical effort levels.
+// IsValidEffortLevel reports whether s is one of the canonical effort levels
+// (low|medium|high|xhigh|max).
 func IsValidEffortLevel(s string) bool {
 	_, ok := ValidEffortLevels[s]
 	return ok
@@ -1129,7 +1132,7 @@ func ResolveFeatureBinding(bundle *Bundle, settings UserSettings, slot string) (
 	eff := strings.TrimSpace(ov.Effort)
 	if eff != "" {
 		if !IsValidEffortLevel(eff) {
-			return baseline, baseline, false, fmt.Sprintf("effort %q is invalid", eff), true
+			return baseline, baseline, false, fmt.Sprintf("effort %q is invalid (must be low|medium|high|xhigh|max)", eff), true
 		}
 		if hasCat && !slices.Contains(cat.Efforts, eff) {
 			return baseline, baseline, false, fmt.Sprintf("effort %q is not supported by model %q", eff, model), true
