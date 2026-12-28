@@ -283,7 +283,7 @@ timeout_sec = 45
 1. **プロジェクト識別・`[+ New]`・重複ボタン根絶（実利用ログ駆動の最小限クローム）**:
    - 全画面・全デバイスで `primary_project` を **不透明ティント Monogram ＋ 短縮プロジェクト名（`[UI] shell-ui`）＋ 左端 `3px` アクセントバー** で表示し、横断 `linked_project_ids` は `+1 (OS)` のように折りたたむ（`projects.id` 単一正本・Lazy Session Materialization）。**どのプロジェクトにも属さない汎用チャット（Projectless / General: `primary_project_id IS NULL`）** も第一級として扱い、中立 Monogram **`[GN] General`**（`--ef-tint-neutral`）で表示し、専用隔離スクラッチ領域（`$XDG_DATA_HOME/ace-lab/scratch/<session_id>`・`git_branch = NULL`）で動作させる。会話途中からヘッダー `[GN] General ▾`（`PATCH /api/v1/sessions/:id/project`）で任意プロジェクトへ後から紐付け昇格もできる。
    - サイドバー最上部に **FTS5 検索欄（`⌘K` ヒント内包）＋ `[+ New]`（新規チャット作成：無所属 `General` 即作成／プロジェクト指定作成の両対応）**、直下に 1 コントロールの **`[Project: ALL ▾]`（`ALL`・`General (無所属)`・直近稼働 MRU 上位 5 件＋全件検索・`Alt+1..6`）** を配置し、常時 10 連プロジェクトチップを廃止する。`ACTIVE NOW` と完了済み `RECENT` を分離する。
-   - **同一機能の多重配置を禁止**: Left Rail は `[💬]` `[⎇]` `[⏱]` の 3 アイコンのみ（最下部重複 `●` 廃止、`[⎇]` 上に実行/エラー状態ドット表示）。`.app-top` は `● 2/3 ▾` を常駐し、`offload` 保持・`Quota ≤ 30%`・`KV < 50%` は**状態ゲート表示**（正常時は Workers ポップオーバー内）。`.chat-header` 右端は **`[⋯]` 1 個**（`↺ Rewind`・`コンテキスト整理 (/handoff)`・`🌙 Unattended` を集約）へ統一し、重複 `[⎇ 4/5 ●]`・`[/handoff]`・`[↺]` 常設を廃止する。
+   - **同一機能の多重配置を禁止**: Left Rail は `[💬]` `[⎇]` `[⏱]` の 3 アイコンのみ（最下部重複 `●` 廃止、`[⎇]` 上の `#rail-flow-dot` は未解決失敗ラン（`has_unresolved_failed`）を赤、アクティブな `queued`/`running` ランを紫で区別表示）。`.app-top` は `● 2/3 ▾` を常駐し、`offload` 保持・`Quota ≤ 30%`・`KV < 50%` は**状態ゲート表示**（正常時は Workers ポップオーバー内）。`.chat-header` 右端は **`[⋯]` 1 個**（`↺ Rewind`・`コンテキスト整理 (/handoff)`・`🌙 Unattended` を集約）へ統一し、重複 `[⎇ 4/5 ●]`・`[/handoff]`・`[↺]` 常設を廃止する。
 2. **Phone (`412px`) 省スペース予算（タイムライン ≥ 75%）**:
    - **Phone 下部ナビ（`≤ 640px`）**: **`[Sessions (N)]` / `[Chat]` / `[Flow]` / `[Ops]`** の 4 タブ固定（`N` は要対応件数バッジ）。`chat-header` 左端の **`[UI shell-ui +1 ▾]`** から 1 タップでセッション/プロジェクト切替へ遷移し、`Sessions` 画面最上部にも `[+ New]` を備える。
    - **上部ヘッダー単一 1 段（Phone `42px`）**: 左 `[UI shell-ui +1 ▾]`、右は稼働/警告時のみ `[● 2/3]`（Workers/KV/Quota モーダル）＋ `[⋯]`（Rewind/Handoff/Unattended）のみとし、重複 `[⌘]` を撤去する。
@@ -302,14 +302,18 @@ timeout_sec = 45
    - 全画像モード共通のフッターは高頻度な **`[📷 引用して再修正]`**（CAS `sha256`＋Viewport/ページ番号をコンポーザへ自動添付）1 個に絞る（`Capture as Taste` は Phase 1.5 オプトインまで非表示）。
 2. **`Unattended` 要約カード & `Rewind` 除外明示モーダル**: `⋯` / `[＋]` から `🌙 Unattended` を有効化すると紫ピル `[🌙 Auto ×]` が点灯し、非破壊な曖昧事項を `autonomous_decisions_json` に記録して完了カード冒頭に判断一覧と `[↺ Rewind]` を提示する（Rewind 実行時は必ずモーダルで `skipped_paths_json` を事前表示）。
 
-### 5.3 2 ゾーン分離 Flow DAG キャンバス・状態ゲート Node Inspector・実用 `Ops` ビュー
-1. **`DONE` 左パック ｜ 縦破線 `NOW` アンカー ｜ `RUNNING/FAILED/QUEUED` 右ゾーンの厳格 2 ゾーン分離**:
-   - 完了済み `DONE` ノードと実行中ノードの同一列混在を厳禁する。キャンバス左側に `DONE` 履歴をパック配置し、縦破線 `NOW` アンカーの右側に `RUNNING` / `FAILED` / `BLOCKED` / `QUEUED` ノードのみを整列する。フローティング **`[⌖ NOW]`** ボタンは **`NOW` 破線がビューポート外へスクロールした時のみ表示**（`IntersectionObserver` 制御）し、1 画面に収まる小規模 Run（1〜4 ノード）でのノード被りを根絶する。
+### 5.3 2 ゾーン分離 Flow DAG キャンバス・状態ゲート Node Inspector・実用 `Ops` ビュー・保持期間設定 UI
+1. **Zone 0（終了・失敗・ブロック済み） ｜ 破線 `NOW` アンカー ｜ Zone 1（実行中・待機中）の厳格 2 ゾーン分離**:
+   - **Zone 0**（Desktop は `NOW` 左側／Mobile は `NOW` 上側）には、終了・終端ノード（`done`, `canceled`/`cancelled`, `skipped`, **`failed`**, **`infra_error`** — `resolution_state` を問わない）および上流ブランチが死滅してブロックされた `queued`/`pending` 下流ノードを配置する（`select` ノードのブランチ生存性を維持し、全親が死滅した場合のみ dead 扱いとする）。
+   - **Zone 1**（Desktop は `NOW` 右側／Mobile は `NOW` 下側）には、真にアクティブ／今後実行予定のノード（`running` およびブロックされていない `queued`/`pending`）に加え、Zone 1 からの前方トポロジカル閉包（forward topological closure）を配置し、全エッジが厳密に `s.zone <= d.zone` を満たす（`NOW` を跨ぐ右→左逆転エッジ 0 件）ことを保証する。
+   - Zone 0 に配置された失敗ノード（`failed` / `infra_error`）は、未解決時（`resolution_state == 'unresolved'`）の赤失敗スタイル、Node Inspector の `Retry` / `Skip` / `Ack` 操作、および `Failed` トラックフィルタでの表示を維持する。`Active` トラックフィルタは Zone 1 ノードを持つトラックのみを表示し、`#rail-flow-dot` および `GET /api/v1/bootstrap` の `active_flows` は未解決失敗ラン（`has_unresolved_failed`）とアクティブな `queued`/`running` ランを明確に区別する。
+   - フローティング **`[⌖ NOW]`** ボタンは **`NOW` 破線がビューポート外へスクロールした時のみ表示**（`IntersectionObserver` 制御）し、1 画面に収まる小規模 Run（1〜4 ノード）でのノード被りを根絶する。
    - `.dag-node.queued` に `opacity` 減衰を使うことを禁止し、`opacity: 1; border-style: dashed; border-left: 3.5px solid var(--border-ctrl); background: var(--ef-bg-sub);` でコントラスト劣化ゼロの待機表現を行う。
 2. **厳格状態ゲート付き Node Inspector ポップオーバー（Phone は Bottom Sheet）**:
-   - ノード状態に応じて意味のある操作のみを表示する：① **`DONE`**＝ログ＋`[💬 チャット]`（`agent` 時のみ）、② **`RUNNING` / `REVIEW`**＝ライブ末尾 5 行＋`Steer` 入力＋`[💬 チャット]`、③ **`EXEC`**＝ライブ末尾 5 行＋必要時 `[■ Cancel]`（0-ACP のためチャット遷移なし）、④ **`FAILED`**＝ログ＋**`[↻ Retry]`**＋**`[✓ Ack 消込]`**＋`[⋯ → Skip]`、⑤ **`QUEUED`**＝待機条件＋`[⋯ → Skip/Cancel]`。Chat 側の Inline Flow Card は **`[Canvas ↗]`** のみ常設とし、**失敗ノード存在時のみ `[↻ Retry]` / `[✓ Ack]`** をインライン出現させる（重複 `[⚡ Steer]` は撤去）。
-   - 失敗ノードの `resolution_state` は再試行成功で `superseded`、親 Run 完了/24h で `auto_dismissed`、手動で `acked` へ遷移し、`outbox_notifications` と連動して `NOW`・`NEEDS ATTENTION` から自動消込する。
+   - ノード状態に応じて意味のある操作のみを表示する：① **`DONE`**＝ログ＋`[💬 チャット]`（`agent` 時のみ）、② **`RUNNING` / `REVIEW`**＝ライブ末尾 5 行＋`Steer` 入力＋`[💬 チャット]`、③ **`EXEC`**＝ライブ末尾 5 行＋必要時 `[■ Cancel]`（0-ACP のためチャット遷移なし）、④ **`FAILED`**（Zone 0 含む）＝ログ＋**`[↻ Retry]`**＋**`[✓ Ack 消込]`**＋`[⋯ → Skip]`、⑤ **`QUEUED`**＝待機条件＋`[⋯ → Skip/Cancel]`。Chat 側の Inline Flow Card は **`[Canvas ↗]`** のみ常設とし、**失敗ノード存在時のみ `[↻ Retry]` / `[✓ Ack]`** をインライン出現させる（重複 `[⚡ Steer]` は撤去）。
+   - 失敗・スキップ済みノード（`failed`/`infra_error`/`skipped`）の `resolution_state` は再試行成功で `superseded`、親 Run 完了または `flow_node_auto_dismiss_hours`（既定 `24` 時間、`1..720` 時間で変更可）経過で **`updated_at` を上書きせずに** `auto_dismissed`、手動で `acked` へ遷移し、`outbox_notifications` と連動して未解決失敗ハイライト・`NEEDS ATTENTION`・通知から自動消込する。
 3. **実用 `Ops` ビュー（`[Ops]` タブ）**: 静的説明カードを排し、① 定期ジョブ／Webhook インシデントの直近成否・次回発火・1 タップ手動再実行リスト、② `.ace/facts.md` 自動追記コミットの **7 日間 1 タップ `[Undo]` キュー**（対象存在時のみ表示）、③ 稼働中 `EngineAdapter` Layer A/B 機能フラグと `ModelBehaviorProfile` 実効値インスペクタを提供する。
+4. **設定 UI（`#settings-sec-system`）の保持期間・自動消込・自動アーカイブ設定（`UserSettings`）**: `app_settings` に永続化される 4 つの時間設定（`flow_session_retention_hours`、`flow_node_retention_hours`、`flow_node_auto_dismiss_hours`、`session_auto_archive_hours`）を数値入力（時間単位）・既定値／上書き状態の由来表示・ワンタップ既定リセット（`0` 送信）付きで編集でき、`PATCH /api/v1/settings` および MCP `ace_settings_update` と完全に同一の範囲検証・リアルタイム同期を行う（詳細契約は §8.2）。
 
 ### 5.4 Python 実測検証済み High-Contrast Everforest Dark Hard 単一正本パレット & UI 規約
 半透明 `rgba()` チップ合成によるコントラスト崩落を根絶するため、仕様書と実装 CSS の単一正本として以下の **不透明ティント（`--ef-tint-*`）付き High-Contrast Everforest Dark Hard トークン**（W3C WCAG 2.1 相対輝度式で全ペア実測検証済み）を規定する。
@@ -573,7 +577,7 @@ CREATE TABLE flow_runs (
     title               TEXT NOT NULL,
     current_wave        INTEGER NOT NULL DEFAULT 1,
     total_waves         INTEGER NOT NULL DEFAULT 1,
-    status              TEXT NOT NULL,              -- 'running'|'completed'|'failed'|'cancelled'
+    status              TEXT NOT NULL,              -- 'queued'|'running'|'completed'|'failed'|'cancelled'
     created_at          INTEGER NOT NULL,
     finished_at         INTEGER
 );
@@ -591,7 +595,7 @@ CREATE TABLE flow_nodes (
     title                     TEXT NOT NULL,
     prompt_spec               TEXT NOT NULL DEFAULT '',
     worker_session_id         TEXT REFERENCES sessions(id) ON DELETE SET NULL,
-    status                    TEXT NOT NULL,        -- 'pending'|'running'|'done'|'failed'|'skipped'
+    status                    TEXT NOT NULL,        -- 'pending'|'queued'|'running'|'done'|'failed'|'infra_error'|'skipped'|'canceled'
     resolution_state          TEXT NOT NULL DEFAULT 'unresolved', -- 'unresolved'|'superseded'|'auto_dismissed'|'acked'
     consecutive_gate_failures INTEGER NOT NULL DEFAULT 0,
     review_verdict_json       TEXT,
@@ -629,12 +633,19 @@ CREATE TABLE incident_fingerprints (
     last_alerted_at     INTEGER,
     rolling_session_id  TEXT REFERENCES sessions(id) ON DELETE SET NULL
 );
+
+CREATE TABLE app_settings (
+    key                 TEXT PRIMARY KEY,           -- 'user_settings_v1' (UserSettings JSON) 等
+    value_json          TEXT NOT NULL,
+    updated_at          INTEGER NOT NULL
+);
 ```
 
-### 8.2 トランザクション一貫 `events_fts` 同期・REST/WS API (`/api/v1`)・Quickstart
+### 8.2 トランザクション一貫 `events_fts` 同期・REST/WS API (`/api/v1`)・設定可能リテンション＆定期スイープ・Quickstart
 - **`events_fts` 同期**: ① `INSERT INTO events` と同一トランザクションで `rowid = seq`・`proj:<MONOGRAM>`（無所属チャットは `proj:GENERAL`）3 文字以上トークン・`changed_files_text` を挿入、② `PATCH /api/v1/sessions/:id/project`（無所属 `General` ↔ プロジェクト紐付け昇格を含む）やタイトル変更時に同一トランザクション一括更新、③ チェックポイント確定時同期更新、④ `ace-ctl fts rebuild` ＆日次 `optimize` を保証する。
 - **主要 API エンドポイント**:
-  - `GET /api/v1/bootstrap?after_seq=<n>`（プロジェクト一覧、ワーカー/ロック/クォータ状態、`NEEDS ATTENTION`、`ACTIVE NOW`、Flow `NOW` サマリ、差分イベントを 1 RTT 返却） ／ `GET /api/v1/stream`（単一統合 WS/SSE）。
+  - `GET /api/v1/bootstrap?after_seq=<n>`（プロジェクト一覧、ワーカー/ロック/クォータ状態、`NEEDS ATTENTION`、`ACTIVE NOW`、`active_flows`（`has_unresolved_failed` により未解決失敗ランとアクティブな `queued`/`running` ランを区別）、`settings` / `settings_revision`、差分イベントを 1 RTT 返却） ／ `GET /api/v1/stream`（単一統合 WS/SSE）。
+  - `GET / PATCH / DELETE /api/v1/settings`（`app_settings` に永続化される `UserSettings` の取得・部分更新・既定リセット；MCP `ace_settings_get` / `ace_settings_update` および Settings UI `#settings-sec-system` と同一検証・`system_info` の既定値／実効値返却を共有）。
   - `POST /api/v1/sessions`（`primary_project_id: null` で無所属 `General` チャット作成可；`worktree_path` へ隔離スクラッチ割当・Git 出荷フック非発火） ／ `POST /api/v1/sessions/:id/messages`（Append-Only `mode` 遷移、`unattended_mode`、`queue`|`steer`、CAS 画像・視覚再修正メモ添付）。
   - `POST /api/v1/sessions/:id/handoff-reply`（`{ card_id, reply_id }` または `{ card_id, free_text, run_verify_probe }` を受理。**`handoff_cards` を `pending → answered` へ原子 CAS 更新し重複時は `409 Conflict` 返却**；プローブ実行時は Policy Broker 再検証後に実行し出力を添えて再開）。
   - `POST /api/v1/sessions/:id/stop`（対象セッション限定 ≤ 2.5s 停止） ／ `POST /api/v1/workers/stop-all`（確認トークン必須の全ワーカー緊急停止） ／ `POST /api/v1/sessions/:id/unlock`（3-Strike 人間解除）。
@@ -642,6 +653,13 @@ CREATE TABLE incident_fingerprints (
   - `POST /api/v1/sessions/:id/rewind`（`code_only`|`both`|`context_only`） ／ `POST /api/v1/sessions/:id/handoff`。
   - `GET|POST /api/v1/flows` ／ `POST /api/v1/flows/:run_id/nodes/:node_id/steer` ／ `POST /api/v1/flows/:run_id/nodes/:node_id/ack`。
   - `GET /api/v1/sessions/:id/evidence` ／ `GET /api/v1/blobs/:sha256` ／ `POST /api/v1/incidents/ingest` ／ `POST /api/v1/facts/:sha/undo` ／ `POST /api/v1/skills/trial`。
+- **設定可能リテンション・自動消込・セッション自動アーカイブ（`UserSettings`）およびデーモン定期スイープ**:
+  - `app_settings` に保存し、`PATCH /api/v1/settings`・MCP `ace_settings_update`・Settings UI `#settings-sec-system` からランタイム変更可能な 4 つの整数時間（hours）フィールドを提供する（範囲外は `422` 拒否）：
+    - `flow_session_retention_hours`（`0`＝既定 72h / 3d、`1..2160` 時間）: 親 Flow Run が `queued`/`running` でない非アクティブな Flow 生成セッション（`source='flow'` または非空 `flow_node_id`）を自動削除し、スクラッチ領域・トライアルスキル・チェックポイント ref を清掃して `outbox_notifications` を解決する。
+    - `flow_node_retention_hours`（`0`＝既定 168h / 7d、`1..2160` 時間）: 親 Run が `queued`/`running` でない非アクティブな `flow_nodes` と 0 ノードのゴースト `flow_runs` を自動削除し、孤立した管理 worktree／ブランチを削除して `outbox_notifications` を解決する。
+    - `flow_node_auto_dismiss_hours`（`0`＝既定 24h / 1d、`1..720` 時間）: 未解決の `failed`/`infra_error`/`skipped` フローノードを **`updated_at` を上書きせずに** `auto_dismissed` へ遷移させ、対応する `outbox_notifications` を解決する。
+    - `session_auto_archive_hours`（`0`＝無効、`1..8760` 時間）: 非アクティブな `idle` 非 Flow ユーザーセッションを **`updated_at` を上書きせずに** 自動アーカイブする（未処理 `prompt_queue` 行を持つセッション、および `active_flow_run_id` または `origin_session_id` 経由でアクティブな `queued`/`running` Flow Run に紐づくセッションは除外）し、`outbox_notifications` を解決する。
+  - **デーモン定期スイープ実行サイクル**: デーモン起動時（プロジェクト同期・設定読込完了後）の初回スイープおよび **`15m` 間隔ティッカー**で最新の `UserSettings` を都度読み込み、Flow セッション削除（`sessions.flow_node_id` 参照を保持するためノード削除より先行）→ アイドルセッション自動アーカイブ → フローノード自動消込 → フローノード／ゴースト Run 削除の順に実行する。アーカイブまたはパージが発生した場合は、対象セッションのアイドル中ウォーム ACP ワーカーを停止し、接続中クライアントへ WebSocket リフレッシュイベントをブロードキャストする。
 - **スタンドアロン Quickstart**: `ace-lab init` で `$XDG_CONFIG_HOME/ace-lab/{config.toml,engines.toml,routing.toml,models/*.toml}`（5 汎用テンプレート `gemini.toml`, `deepseek.toml`, `claude.toml`, `gpt-codex.toml`, `local-small.toml`）と `$XDG_DATA_HOME/ace-lab/{db/core.db,blobs/,knowledge/}` を生成し、`ace-lab daemon`（既定 `127.0.0.1:8790`）のみで即座にフル機能が稼働する。
 
 ---
@@ -804,5 +822,5 @@ vlm_max_dimension_px = 1280
 - **定量受入完了基準（Exit Criteria）**:
   1. **汎用性・単一バイナリ・メモリ・データ救出**: Linux/NixOS/macOS で `ace-lab init` 単体稼働 **100%**（Part I の `attos` 固有語・`1600×1068`・世代ピン **0 件**）；Step C 完了後の旧 `hermes-flow` プラグイン稼働 **0**；デーモン RSS **≤ 120 MiB**・`hermes` ゲスト合計ピーク **≤ 4.0 GiB**・現役 `core.db` **< 50 MiB**・`DELETE FROM sessions` FK エラー **0 件**；メタ保持分の `withheld_prompt`/`display_text` 復元率 **100%**（メタ欠損行の無言ドロップ **0 件**）。
   2. **誠実な ACP Layer A/B 境界・キャッシュ効率・堅牢性**: Layer A 凍結 `session/new` + Append-Only 遷移 + `session/fork` による対応エンジン Prefix KV ヒット率 **≥ 80〜90%**；Layer B `engines.toml` パススルー＋`ace-ctl engine-audit` 適合監査による思考署名/`reasoning_content` 起因 HTTP 400 **0 件**；MCP 即時出力切り詰め＋再起動/リプレイ/`/handoff` 時 Stage 1 Pruning によるコンテキスト肥大抑止；`offload` 待ち起因 ACP タイムアウト **0 件**；ネイティブシェル拒否即死 **0 件**；セッション限定 `[■ Stop <MONO>]` 完了 **≤ 2.5 秒**；クォータ `<= 5%` 時の無断モデル劣化 **0 件**。
-  3. **やり直し根絶・Visual Evidence・WCAG 実測保証 UX**: Part I ↔ Part II 間の TOML キー/enum 不一致 **0 件**；`post_apply_probes` 失敗時の偽完了 **0 件（100% 自動ロールバック）**；`trigger_globs` 合致 UI/PDF/3D 変更での `[[visual_checks]]` ＋ `reviewer`（`vision=true`）自己検品実施率 **100%**（`on_infra_error = "block_no_strike"` によるインフラ障害 3-Strike 誤爆 **0 件**）；全 `HandoffCard` で Policy Broker 二重検証・`Probe:`/`reply_text` 明示表示・18 文字以内動的ラベル・`409 Conflict` 単回 CAS・自由記述欄具備 **100%**；Everforest Dark Hard 実測コントラスト **`#f0e6ce`/`#232a2e` = `11.73:1` (AAA)・`#c8d4c4` = `9.48:1` (AAA)・`#a8b6a8`/`#374248` (`bg2`) = `4.87:1` (AA)・全 7 アクセント `bg0` 上 `≥ 7.10:1` / `bg2` 上 `≥ 5.03:1`・UI 境界 `#75857d` `≥ 3.18:1`**・階層タッチ基準（主要 `40–44px`・インライン `30–34px`＋`gap ≥ 6px`）・`412px` 横溢れ **0px**・Flow `NOW` 完了混在および解決済み異常ゴミ残留 **0 件**。
+  3. **やり直し根絶・Visual Evidence・WCAG 実測保証 UX**: Part I ↔ Part II 間の TOML キー/enum 不一致 **0 件**；`post_apply_probes` 失敗時の偽完了 **0 件（100% 自動ロールバック）**；`trigger_globs` 合致 UI/PDF/3D 変更での `[[visual_checks]]` ＋ `reviewer`（`vision=true`）自己検品実施率 **100%**（`on_infra_error = "block_no_strike"` によるインフラ障害 3-Strike 誤爆 **0 件**）；全 `HandoffCard` で Policy Broker 二重検証・`Probe:`/`reply_text` 明示表示・18 文字以内動的ラベル・`409 Conflict` 単回 CAS・自由記述欄具備 **100%**；Everforest Dark Hard 実測コントラスト **`#f0e6ce`/`#232a2e` = `11.73:1` (AAA)・`#c8d4c4` = `9.48:1` (AAA)・`#a8b6a8`/`#374248` (`bg2`) = `4.87:1` (AA)・全 7 アクセント `bg0` 上 `≥ 7.10:1` / `bg2` 上 `≥ 5.03:1`・UI 境界 `#75857d` `≥ 3.18:1`**・階層タッチ基準（主要 `40–44px`・インライン `30–34px`＋`gap ≥ 6px`）・`412px` 横溢れ **0px**・Flow `NOW` での終了・失敗・ブロック済みノードの Zone 1 混在および `NOW` 跨ぎ逆転エッジ **0 件**。
   4. **知識衛生**: 既存 58 スキル＋5 ベンダーメタスキルの欠損 **0 件**（新規/改訂 `SKILL.md ≤ 150 行`）、ワーカー直接書換 **0 件**、Stale-Term Linter 違反 **0 件**。

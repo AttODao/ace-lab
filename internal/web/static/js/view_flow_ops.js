@@ -4291,6 +4291,7 @@
     const active = document.activeElement;
     if (active === host) return null;
     if (typeof host.contains !== 'function' || !host.contains(active)) return null;
+    const retentionField = readSettingsFocusAttr(active, 'data-settings-retention-field', 'settingsRetentionField');
     const spec = {
       id: active.id ? String(active.id) : '',
       action: readSettingsFocusAttr(active, 'data-action', 'action'),
@@ -4301,7 +4302,17 @@
       section: readSettingsFocusAttr(active, 'data-section', 'section'),
       dir: readSettingsFocusAttr(active, 'data-dir', 'dir')
     };
-    if (!spec.id && !spec.action) return null;
+    if (retentionField) {
+      spec.retentionField = retentionField;
+      spec.retentionValue = String(active.value !== undefined && active.value !== null ? active.value : '');
+      if (typeof active.selectionStart === 'number' && Number.isFinite(active.selectionStart)) {
+        spec.selectionStart = active.selectionStart;
+      }
+      if (typeof active.selectionEnd === 'number' && Number.isFinite(active.selectionEnd)) {
+        spec.selectionEnd = active.selectionEnd;
+      }
+    }
+    if (!spec.id && !spec.action && !spec.retentionField) return null;
     return spec;
   }
 
@@ -4317,6 +4328,9 @@
         }
       }
     }
+    if (!nextFocus && spec.retentionField) {
+      nextFocus = host.querySelector(`[data-settings-retention-field="${cssAttrEscape(spec.retentionField)}"]`);
+    }
     if (!nextFocus && spec.action) {
       let sel = `[data-action="${cssAttrEscape(spec.action)}"]`;
       for (const k of ['field', 'val', 'slot', 'theme', 'section', 'dir']) {
@@ -4326,11 +4340,34 @@
       }
       nextFocus = host.querySelector(sel);
     }
-    if (nextFocus && typeof nextFocus.focus === 'function') {
-      try {
-        nextFocus.focus({ preventScroll: true });
-      } catch (_) {
-        nextFocus.focus();
+    if (nextFocus) {
+      const nextRetentionField = readSettingsFocusAttr(nextFocus, 'data-settings-retention-field', 'settingsRetentionField');
+      if (
+        spec.retentionValue !== undefined &&
+        String(nextFocus.tagName || '').toUpperCase() === 'INPUT' &&
+        nextRetentionField &&
+        (!spec.retentionField || nextRetentionField === spec.retentionField)
+      ) {
+        nextFocus.value = spec.retentionValue;
+      }
+      if (typeof nextFocus.focus === 'function') {
+        try {
+          nextFocus.focus({ preventScroll: true });
+        } catch (_) {
+          nextFocus.focus();
+        }
+      }
+      if (
+        spec.retentionValue !== undefined &&
+        typeof nextFocus.setSelectionRange === 'function' &&
+        typeof spec.selectionStart === 'number' &&
+        typeof spec.selectionEnd === 'number'
+      ) {
+        try {
+          nextFocus.setSelectionRange(spec.selectionStart, spec.selectionEnd);
+        } catch (_) {
+          // Ignore InvalidStateError on input[type="number"] in browsers that reject setSelectionRange.
+        }
       }
     }
   }
