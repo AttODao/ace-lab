@@ -3945,3 +3945,204 @@ func TestExtractAnchorTokensAndCheckFactPathGrounding(t *testing.T) {
 		t.Fatal("CheckFactPathGrounding(traversal glob) = false, want true")
 	}
 }
+
+func TestWriteSkillWithOptionsAndDeleteSkillWithOptions(t *testing.T) {
+	const validSkill = "---\nname: scoped-verify\ndescription: Verify scoped options.\n---\n# Scoped Verify\nRun checks cleanly.\n"
+
+	// 1. Unrelated existing skill >150 lines requires opts.GrandfatheredSkills;
+	// LinterOptions{} (and backward-compat WriteSkill/DeleteSkill) rejects it,
+	// whereas WriteSkillWithOptions/DeleteSkillWithOptions with GrandfatheredSkills succeeds.
+	kdir := t.TempDir()
+	legacyDir := filepath.Join(kdir, "skills", "legacy-big")
+	if err := os.MkdirAll(legacyDir, 0o755); err != nil {
+		t.Fatalf("mkdir legacy-big: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(legacyDir, "SKILL.md"), []byte(makeNLines(180)), 0o644); err != nil {
+		t.Fatalf("write legacy-big SKILL.md: %v", err)
+	}
+
+	opts := knowledge.LinterOptions{
+		StaleTerms: []string{"deprecated_legacy_api"},
+		GrandfatheredSkills: map[string]int{
+			"legacy-big": 180,
+		},
+	}
+
+	if p, err := knowledge.WriteSkill(kdir, "scoped-verify", validSkill); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) || p != "" {
+		t.Fatalf("WriteSkill with un-grandfathered legacy skill = (%q, %v), want ErrKnowledgeBudgetExceeded", p, err)
+	}
+	if p, err := knowledge.WriteSkillWithOptions(kdir, "", "scoped-verify", validSkill, knowledge.LinterOptions{}); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) || p != "" {
+		t.Fatalf("WriteSkillWithOptions(empty opts) = (%q, %v), want ErrKnowledgeBudgetExceeded", p, err)
+	}
+	if _, serr := os.Stat(filepath.Join(kdir, "skills", "scoped-verify")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rejected WriteSkillWithOptions created skill dir: stat err=%v", serr)
+	}
+
+	writtenPath, err := knowledge.WriteSkillWithOptions(kdir, "", "scoped-verify", validSkill, opts)
+	if err != nil {
+		t.Fatalf("WriteSkillWithOptions(grandfathered opts) failed: %v", err)
+	}
+	wantPath := filepath.Join(kdir, "skills", "scoped-verify", "SKILL.md")
+	if writtenPath != wantPath {
+		t.Fatalf("WriteSkillWithOptions path = %q, want %q", writtenPath, wantPath)
+	}
+	gotBody, err := os.ReadFile(writtenPath)
+	if err != nil || string(gotBody) != validSkill {
+		t.Fatalf("written SKILL.md = (%q, %v), want exact content", gotBody, err)
+	}
+
+	// 2. WriteSkillWithOptions rejects a new skill violating opts.StaleTerms with 0 files created.
+	staleSkill := "---\nname: stale-skill\ndescription: Mentions stale term.\n---\nAvoid DEPRECATED_LEGACY_API calls.\n"
+	if p, err := knowledge.WriteSkillWithOptions(kdir, "", "stale-skill", staleSkill, opts); !errors.Is(err, knowledge.ErrStaleTermFound) || p != "" {
+		t.Fatalf("WriteSkillWithOptions(stale term) = (%q, %v), want ErrStaleTermFound", p, err)
+	}
+	if _, serr := os.Stat(filepath.Join(kdir, "skills", "stale-skill")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rejected stale skill created dir: stat err=%v", serr)
+	}
+
+	// 3. DeleteSkill / DeleteSkillWithOptions(empty opts) rejects while un-grandfathered legacy skill exists,
+	// leaving target skill untouched; DeleteSkillWithOptions(opts) succeeds and deletes it.
+	if err := knowledge.DeleteSkill(kdir, "scoped-verify"); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("DeleteSkill with un-grandfathered legacy skill = %v, want ErrKnowledgeBudgetExceeded", err)
+	}
+	if err := knowledge.DeleteSkillWithOptions(kdir, "", "scoped-verify", knowledge.LinterOptions{}); !errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("DeleteSkillWithOptions(empty opts) = %v, want ErrKnowledgeBudgetExceeded", err)
+	}
+	if _, serr := os.Stat(writtenPath); serr != nil {
+		t.Fatalf("target skill missing after rejected DeleteSkillWithOptions: %v", serr)
+	}
+	if err := knowledge.DeleteSkillWithOptions(kdir, "", "scoped-verify", opts); err != nil {
+		t.Fatalf("DeleteSkillWithOptions(grandfathered opts) failed: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(kdir, "skills", "scoped-verify")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("deleted skill dir still exists: %v", serr)
+	}
+
+	// 4. DeleteSkillWithOptions detects broken relative markdown link from <configDir>/OWNER_PROFILE.md.
+	knowOwnerDir := t.TempDir()
+	cfgOwnerDir := t.TempDir()
+	if _, err := knowledge.WriteSkillWithOptions(knowOwnerDir, cfgOwnerDir, "cfg-owner-linked", validSkill, knowledge.LinterOptions{}); err != nil {
+		t.Fatalf("WriteSkillWithOptions cfg-owner-linked: %v", err)
+	}
+	cfgOwnerPath := filepath.Join(cfgOwnerDir, "OWNER_PROFILE.md")
+	if err := os.WriteFile(cfgOwnerPath, []byte("# Owner\nRead [guide](skills/cfg-owner-linked/SKILL.md).\n"), 0o644); err != nil {
+		t.Fatalf("write config OWNER_PROFILE.md: %v", err)
+	}
+	if err := knowledge.DeleteSkillWithOptions(knowOwnerDir, cfgOwnerDir, "cfg-owner-linked", knowledge.LinterOptions{}); !errors.Is(err, knowledge.ErrBrokenMarkdownLink) {
+		t.Fatalf("DeleteSkillWithOptions(config OWNER_PROFILE link) = %v, want ErrBrokenMarkdownLink", err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowOwnerDir, "skills", "cfg-owner-linked", "SKILL.md")); serr != nil {
+		t.Fatalf("skill deleted despite broken config OWNER_PROFILE link: %v", serr)
+	}
+	if err := os.WriteFile(cfgOwnerPath, []byte("# Owner\nNo skill links.\n"), 0o644); err != nil {
+		t.Fatalf("update config OWNER_PROFILE.md: %v", err)
+	}
+	if err := knowledge.DeleteSkillWithOptions(knowOwnerDir, cfgOwnerDir, "cfg-owner-linked", knowledge.LinterOptions{}); err != nil {
+		t.Fatalf("DeleteSkillWithOptions after removing OWNER_PROFILE link: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowOwnerDir, "skills", "cfg-owner-linked")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("cfg-owner-linked still exists after delete: %v", serr)
+	}
+
+	// 5. DeleteSkillWithOptions detects broken relative markdown link from <configDir>/rules/*.md.
+	knowRuleDir := t.TempDir()
+	cfgRuleDir := t.TempDir()
+	if _, err := knowledge.WriteSkillWithOptions(knowRuleDir, cfgRuleDir, "cfg-rule-linked", validSkill, knowledge.LinterOptions{}); err != nil {
+		t.Fatalf("WriteSkillWithOptions cfg-rule-linked: %v", err)
+	}
+	cfgRulesSubdir := filepath.Join(cfgRuleDir, "rules")
+	if err := os.MkdirAll(cfgRulesSubdir, 0o755); err != nil {
+		t.Fatalf("mkdir config rules: %v", err)
+	}
+	cfgRulePath := filepath.Join(cfgRulesSubdir, "skill-ref.md")
+	if err := os.WriteFile(cfgRulePath, []byte("Consult [guide](../skills/cfg-rule-linked/SKILL.md).\n"), 0o644); err != nil {
+		t.Fatalf("write config rule: %v", err)
+	}
+	if err := knowledge.DeleteSkillWithOptions(knowRuleDir, cfgRuleDir, "cfg-rule-linked", knowledge.LinterOptions{}); !errors.Is(err, knowledge.ErrBrokenMarkdownLink) {
+		t.Fatalf("DeleteSkillWithOptions(config rule link) = %v, want ErrBrokenMarkdownLink", err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowRuleDir, "skills", "cfg-rule-linked", "SKILL.md")); serr != nil {
+		t.Fatalf("skill deleted despite broken config rule link: %v", serr)
+	}
+	if err := os.Remove(cfgRulePath); err != nil {
+		t.Fatalf("remove config rule: %v", err)
+	}
+	if err := knowledge.DeleteSkillWithOptions(knowRuleDir, cfgRuleDir, "cfg-rule-linked", knowledge.LinterOptions{}); err != nil {
+		t.Fatalf("DeleteSkillWithOptions after removing config rule link: %v", err)
+	}
+	if _, serr := os.Stat(filepath.Join(knowRuleDir, "skills", "cfg-rule-linked")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("cfg-rule-linked still exists after delete: %v", serr)
+	}
+}
+
+func TestIsPathGatedFactCue(t *testing.T) {
+	cases := []struct {
+		name string
+		cue  string
+		want bool
+	}{
+		{"acp_recursive", "internal/acp/**", true},
+		{"cmd_go_files", "cmd/ace-lab/*.go", true},
+		{"trimmed_valid", "  internal/acp/**  ", true},
+		{"exact_file_path", "internal/db/store.go", true},
+		{"catch_all_star", "*", false},
+		{"catch_all_doublestar", "**", false},
+		{"catch_all_doublestar_slash_star", "**/*", false},
+		{"catch_all_dot_slash_doublestar", "./**", false},
+		{"catch_all_star_slash_star", "*/*", false},
+		{"malformed_unclosed_class", "src/[unclosed", false},
+		{"plain_cue", "plain cue", false},
+		{"empty", "", false},
+		{"whitespace", "   ", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := knowledge.IsPathGatedFactCue(tc.cue); got != tc.want {
+				t.Fatalf("IsPathGatedFactCue(%q) = %v, want %v", tc.cue, got, tc.want)
+			}
+		})
+	}
+
+	// ParsePathGatedFacts uses IsPathGatedFactCue: catch-all and malformed cues stay static.
+	raw := strings.Join([]string{
+		"# Repository Facts",
+		"",
+		"- [cue: internal/acp/**] [kind: invariant] Scoped ACP fact.",
+		"- [cue: cmd/ace-lab/*.go] [kind: invariant] Scoped CLI fact.",
+		"- [cue: *] [kind: invariant] Catch-all star stays static.",
+		"- [cue: **] [kind: invariant] Catch-all doublestar stays static.",
+		"- [cue: **/*] [kind: invariant] Catch-all doublestar-star stays static.",
+		"- [cue: ./**] [kind: invariant] Catch-all dot-slash-doublestar stays static.",
+		"- [cue: */*] [kind: invariant] Catch-all star-slash-star stays static.",
+		"- [cue: src/[unclosed] [kind: invariant] Malformed glob stays static.",
+		"- [cue: plain cue] [kind: invariant] Plain cue stays static.",
+		"",
+	}, "\n")
+
+	staticFacts, gated := knowledge.ParsePathGatedFacts(raw)
+	if len(gated) != 2 {
+		t.Fatalf("ParsePathGatedFacts gated len = %d, want 2: %+v", len(gated), gated)
+	}
+	if !slices.Equal(gated[0].Paths, []string{"internal/acp/**"}) {
+		t.Fatalf("gated[0].Paths = %v, want [internal/acp/**]", gated[0].Paths)
+	}
+	if !slices.Equal(gated[1].Paths, []string{"cmd/ace-lab/*.go"}) {
+		t.Fatalf("gated[1].Paths = %v, want [cmd/ace-lab/*.go]", gated[1].Paths)
+	}
+	for _, wantStatic := range []string{
+		"- [cue: *] [kind: invariant] Catch-all star stays static.",
+		"- [cue: **] [kind: invariant] Catch-all doublestar stays static.",
+		"- [cue: **/*] [kind: invariant] Catch-all doublestar-star stays static.",
+		"- [cue: ./**] [kind: invariant] Catch-all dot-slash-doublestar stays static.",
+		"- [cue: */*] [kind: invariant] Catch-all star-slash-star stays static.",
+		"- [cue: src/[unclosed] [kind: invariant] Malformed glob stays static.",
+		"- [cue: plain cue] [kind: invariant] Plain cue stays static.",
+	} {
+		if !strings.Contains(staticFacts, wantStatic) {
+			t.Fatalf("staticFacts missing %q:\n%s", wantStatic, staticFacts)
+		}
+	}
+	if strings.Contains(staticFacts, "Scoped ACP fact.") || strings.Contains(staticFacts, "Scoped CLI fact.") {
+		t.Fatalf("path-gated facts leaked into staticFacts:\n%s", staticFacts)
+	}
+}

@@ -729,6 +729,21 @@ func ValidateAutoRulePathGlobs(globs []string) error {
 	return nil
 }
 
+// IsPathGatedFactCue reports whether cue is a valid, scoped path-glob cue
+// suitable for path-gated fact matching. It trims cue, requires '*' or '/',
+// validates glob syntax via glob.ValidateGlob, and rejects catch-all globs
+// via ValidateAutoRulePathGlobs.
+func IsPathGatedFactCue(cue string) bool {
+	c := strings.TrimSpace(cue)
+	if !strings.ContainsAny(c, "*/") {
+		return false
+	}
+	if glob.ValidateGlob(c) != nil {
+		return false
+	}
+	return ValidateAutoRulePathGlobs([]string{c}) == nil
+}
+
 var anchorStopwords = map[string]bool{
 	"about": true, "above": true, "after": true, "again": true, "against": true,
 	"all": true, "also": true, "always": true, "and": true, "any": true,
