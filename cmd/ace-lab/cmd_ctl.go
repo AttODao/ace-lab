@@ -549,8 +549,8 @@ func ctlConsolidate(args []string, stdout io.Writer) error {
 	if *timeout <= 0 {
 		return errors.New("ctl consolidate: --timeout must be > 0")
 	}
-	if *maxBatches < 0 {
-		return errors.New("ctl consolidate: --max-batches must be >= 0")
+	if *maxBatches < 0 || *maxBatches > 20 {
+		return errors.New("ctl consolidate: --max-batches must be between 0 and 20")
 	}
 	tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
 	if err != nil {

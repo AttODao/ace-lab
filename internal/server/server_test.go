@@ -318,6 +318,7 @@ type envConfig struct {
 	staleTerms            []string
 	grandfatheredSkills   []string
 	learning              *config.LearningConfig
+	onError               func(error)
 	taskRunner            func(ctx context.Context, job config.ScheduledJobConfig) (int, string, error)
 }
 
@@ -605,6 +606,7 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		OnReplaySnapshotTaken: ec.onReplayHook,
 		OnStreamSubscribed:    ec.onStreamSubscribed,
 		OnACPUpdate:           ec.onACPUpdate,
+		OnError:               ec.onError,
 		TaskRunner:            ec.taskRunner,
 		OnProbeExec: func(_ []string) {
 			env.probeRuns.Add(1)
@@ -13778,5 +13780,207 @@ func TestOpsSkillOptionsGrandfatheredAndStaleTerms(t *testing.T) {
 	assertAPIErrorEnvelope(t, raw, "knowledge_lint_failed")
 	if _, serr := os.Stat(filepath.Join(kdir, "rules", "gf-stale.md")); !errors.Is(serr, os.ErrNotExist) {
 		t.Fatalf("rejected stale rule leaked to disk: stat err=%v", serr)
+	}
+}
+
+func TestOpsConsolidateLiveMaxBatchesAndErrorReporting(t *testing.T) {
+	ctx := context.Background()
+	var (
+		errMu        sync.Mutex
+		reportedErrs []error
+	)
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AutoAdjudicate = true
+	lcfg.AutoMacroSynthesis = false
+	env := newTestEnv(t, envConfig{
+		learning: &lcfg,
+		onError: func(err error) {
+			errMu.Lock()
+			reportedErrs = append(reportedErrs, err)
+			errMu.Unlock()
+		},
+	})
+	now := env.clock.Now().Unix()
+
+	shQuote := func(s string) string {
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	writeMockAdjudicatorACP := func(name, replyText, capturePath string) string {
+		t.Helper()
+		escapedReply, err := json.Marshal(replyText)
+		if err != nil {
+			t.Fatalf("marshal mock adjudicator reply: %v", err)
+		}
+		capQuoted := shQuote(capturePath)
+		replyQuoted := shQuote(string(escapedReply))
+		script := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%%s\n' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%%s\n' "$line" >> %s
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"mock-adj-sid","configOptions":[{"id":"thought_level","category":"thought_level","name":"Thought Level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"XHigh"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%%s\n' "$line" >> %s
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%%s\n' "$line" >> %s
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn","text":%%s}}\n' "$id" %s
+      ;;
+  esac
+done
+`, capQuoted, capQuoted, capQuoted, replyQuoted)
+		binPath := filepath.Join(env.tmp, name)
+		if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+			t.Fatalf("write mock adjudicator %s: %v", name, err)
+		}
+		return binPath
+	}
+
+	// Seed 12 pending unadjudicated proposals in real SQLite.
+	decisions := make([]gate.AdjudicationDecision, 0, 12)
+	for i := 0; i < 12; i++ {
+		ins, id, err := env.store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			SourceKind:      "manual_reflect",
+			SourceDedupKey:  fmt.Sprintf("srv-max-batches-prop-%02d", i),
+			Dimension:       "DOM",
+			TargetKind:      "fact",
+			TargetPath:      knowledge.GlobalFactsFileName,
+			Title:           fmt.Sprintf("Server Bounded Batch Proposal %02d", i),
+			Lesson:          fmt.Sprintf("Bounded batch adjudication lesson %02d", i),
+			Confidence:      "medium",
+			ProposedContent: fmt.Sprintf("Bounded batch adjudication lesson %02d", i),
+			LintStatus:      "passed",
+			LintReport:      "ok",
+			CriticVerdict:   "pending",
+			Status:          "pending",
+			CreatedAt:       now + int64(i),
+		})
+		if err != nil || !ins || id == "" {
+			t.Fatalf("InsertKnowledgeProposal %d: ins=%v id=%q err=%v", i, ins, id, err)
+		}
+		decisions = append(decisions, gate.AdjudicationDecision{
+			ProposalID:      id,
+			Verdict:         "reject",
+			ConfidenceScore: 88,
+			Rationale:       "duplicate of existing knowledge",
+		})
+	}
+	payload, err := json.Marshal(map[string]any{"decisions": decisions})
+	if err != nil {
+		t.Fatalf("marshal adjudication decisions: %v", err)
+	}
+
+	// (a) Live consolidation with max_batches=1 returns 200, adjudicates strictly 10 proposals
+	//     in 1 critic call, and leaves 2 proposals unadjudicated.
+	capOK := filepath.Join(env.tmp, "adj-ok-capture.jsonl")
+	adjBinOK := writeMockAdjudicatorACP("mock-adj-ok.sh", "```json\n"+string(payload)+"\n```", capOK)
+	env.server.SetProposalAdjudicator(&gate.ProposalAdjudicator{
+		Manager: env.acpMgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID:     "mock-adj-ok",
+			EngineSpec:   config.EngineSpec{Command: adjBinOK, UnlimitedQuota: true},
+			ModelID:      "model-a",
+			Effort:       "medium",
+			WorktreePath: env.dataDir,
+			RuntimeDir:   env.runDir,
+			SteerDir:     filepath.Join(env.runDir, "steer"),
+		},
+	})
+
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{
+		"dry_run":     false,
+		"max_batches": 1,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/ops/consolidate (max_batches=1) status = %d, want 200; body=%s", st, string(raw))
+	}
+	var respOK consolidateResponse
+	if err := json.Unmarshal(raw, &respOK); err != nil {
+		t.Fatalf("decode live max_batches=1 consolidate response: %v (raw=%s)", err, string(raw))
+	}
+	if respOK.DryRun || respOK.Adjudication.Inspected != gate.DefaultMaxAdjudicateBatch ||
+		respOK.Adjudication.Rejected != gate.DefaultMaxAdjudicateBatch ||
+		respOK.Rejected != gate.DefaultMaxAdjudicateBatch ||
+		respOK.Approved != 0 || respOK.Deferred != 0 {
+		t.Fatalf("live max_batches=1 response = %+v, want dry_run=false inspected=10 rejected=10 approved=0 deferred=0", respOK)
+	}
+	capOKRaw, err := os.ReadFile(capOK)
+	if err != nil {
+		t.Fatalf("read adj-ok capture: %v", err)
+	}
+	if calls := strings.Count(string(capOKRaw), `"method":"session/prompt"`); calls != 1 {
+		t.Fatalf("critic session/prompt calls = %d, want 1", calls)
+	}
+	remaining, err := env.store.ListUnadjudicatedProposals(ctx, "", 50, now)
+	if err != nil || len(remaining) != 2 {
+		t.Fatalf("remaining unadjudicated proposals after max_batches=1 = (len=%d, err=%v), want 2", len(remaining), err)
+	}
+	var rejectedRows, pendingRows int
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_proposals WHERE status = 'rejected' AND adjudicated_at IS NOT NULL;`).Scan(&rejectedRows); err != nil {
+		t.Fatalf("count rejected proposals: %v", err)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM knowledge_proposals WHERE status = 'pending' AND adjudicated_at IS NULL;`).Scan(&pendingRows); err != nil {
+		t.Fatalf("count pending proposals: %v", err)
+	}
+	if rejectedRows != 10 || pendingRows != 2 {
+		t.Fatalf("SQLite proposal counts after max_batches=1 = (rejected=%d, pending=%d), want (10, 2)", rejectedRows, pendingRows)
+	}
+	errMu.Lock()
+	okErrCount := len(reportedErrs)
+	errMu.Unlock()
+	if okErrCount != 0 {
+		t.Fatalf("expected 0 OnError callbacks on successful consolidation, got %d", okErrCount)
+	}
+
+	// (b) When adjudicator returns malformed JSON, POST /api/v1/ops/consolidate returns 500
+	//     with error code "consolidate_error" and invokes Options.OnError containing "ops consolidate:".
+	capBad := filepath.Join(env.tmp, "adj-bad-capture.jsonl")
+	adjBinBad := writeMockAdjudicatorACP("mock-adj-bad.sh", "not valid json at all", capBad)
+	env.server.SetProposalAdjudicator(&gate.ProposalAdjudicator{
+		Manager: env.acpMgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID:     "mock-adj-bad",
+			EngineSpec:   config.EngineSpec{Command: adjBinBad, UnlimitedQuota: true},
+			ModelID:      "model-a",
+			Effort:       "medium",
+			WorktreePath: env.dataDir,
+			RuntimeDir:   env.runDir,
+			SteerDir:     filepath.Join(env.runDir, "steer"),
+		},
+	})
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{
+		"dry_run":     false,
+		"max_batches": 1,
+	})
+	if st != http.StatusInternalServerError {
+		t.Fatalf("POST /api/v1/ops/consolidate (malformed adjudicator) status = %d, want 500; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "consolidate_error")
+	errMu.Lock()
+	gotErrs := append([]error(nil), reportedErrs...)
+	errMu.Unlock()
+	if len(gotErrs) != 1 {
+		t.Fatalf("Options.OnError call count = %d, want 1; errs=%v", len(gotErrs), gotErrs)
+	}
+	if !strings.Contains(gotErrs[0].Error(), "ops consolidate:") || !errors.Is(gotErrs[0], gate.ErrInvalidAdjudicationResponse) {
+		t.Fatalf("Options.OnError err = %q, want substring 'ops consolidate:' wrapping ErrInvalidAdjudicationResponse", gotErrs[0].Error())
+	}
+	capBadRaw, err := os.ReadFile(capBad)
+	if err != nil {
+		t.Fatalf("read adj-bad capture: %v", err)
+	}
+	if calls := strings.Count(string(capBadRaw), `"method":"session/prompt"`); calls != 1 {
+		t.Fatalf("malformed critic session/prompt calls = %d, want 1", calls)
+	}
+	remainingAfterErr, err := env.store.ListUnadjudicatedProposals(ctx, "", 50, now)
+	if err != nil || len(remainingAfterErr) != 2 {
+		t.Fatalf("remaining unadjudicated proposals after failed consolidate = (len=%d, err=%v), want 2", len(remainingAfterErr), err)
 	}
 }

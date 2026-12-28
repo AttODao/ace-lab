@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -3444,5 +3445,205 @@ func TestIdleConsolidationGatesPendingCheckOnAutoAdjudicate(t *testing.T) {
 	})
 	if runner.calls != 1 || stderrBuf.Len() != 0 {
 		t.Fatalf("effective AutoAdjudicate=true should trigger consolidation once, calls=%d stderr=%q", runner.calls, stderrBuf.String())
+	}
+}
+
+func TestCtlConsolidateFlagsAndBoundsTriModal(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := filepath.Join(tmp, "run")
+	for _, d := range []string{homeDir, cfgHome, dataHome, runDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	tokenFile := filepath.Join(tmp, "auth.token")
+	if err := os.WriteFile(tokenFile, []byte("ctl-consolidate-secret\n"), 0o600); err != nil {
+		t.Fatalf("write auth token file: %v", err)
+	}
+
+	type capturedCall struct {
+		method, path, authHeader, contentType string
+		body                                  []byte
+	}
+	var (
+		hits     atomic.Int32
+		mu       sync.Mutex
+		captured []capturedCall
+	)
+	const compactResp = `{"scope":"global","dry_run":false,"epoch":4,"approved":2,"rejected":1}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		rawBody, rerr := io.ReadAll(r.Body)
+		cerr := r.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Errorf("read/close request body: read=%v close=%v", rerr, cerr)
+		}
+		mu.Lock()
+		captured = append(captured, capturedCall{
+			method:      r.Method,
+			path:        r.URL.Path,
+			authHeader:  r.Header.Get("Authorization"),
+			contentType: r.Header.Get("Content-Type"),
+			body:        rawBody,
+		})
+		mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		if _, werr := w.Write([]byte(compactResp)); werr != nil {
+			t.Errorf("write consolidate mock response: %v", werr)
+		}
+	}))
+	defer srv.Close()
+
+	// (a) Default invocation omits max_batches when 0 and pretty-prints JSON response.
+	var out bytes.Buffer
+	if err := ctlConsolidate([]string{"--addr", srv.URL, "--auth-token-file", tokenFile}, &out); err != nil {
+		t.Fatalf("default ctlConsolidate failed: %v", err)
+	}
+	if got := hits.Load(); got != 1 {
+		t.Fatalf("default ctlConsolidate HTTP hits = %d, want 1", got)
+	}
+	mu.Lock()
+	callA := captured[0]
+	mu.Unlock()
+	if callA.method != http.MethodPost || callA.path != "/api/v1/ops/consolidate" || callA.authHeader != "Bearer ctl-consolidate-secret" || callA.contentType != "application/json" {
+		t.Fatalf("default request headers/route mismatch: %+v", callA)
+	}
+	var bodyA map[string]any
+	if err := json.Unmarshal(callA.body, &bodyA); err != nil {
+		t.Fatalf("decode default request body: %v (raw=%s)", err, string(callA.body))
+	}
+	if _, hasMaxBatches := bodyA["max_batches"]; hasMaxBatches {
+		t.Fatalf("default ctlConsolidate must omit max_batches when 0, got body=%s", string(callA.body))
+	}
+	if len(bodyA) != 2 || bodyA["project_id"] != "" || bodyA["dry_run"] != false {
+		t.Fatalf("default request body = %+v, want {project_id:\"\", dry_run:false}", bodyA)
+	}
+	wantPretty := "{\n  \"scope\": \"global\",\n  \"dry_run\": false,\n  \"epoch\": 4,\n  \"approved\": 2,\n  \"rejected\": 1\n}\n"
+	if out.String() != wantPretty {
+		t.Fatalf("default ctlConsolidate stdout =\n%q\nwant pretty-printed JSON:\n%q", out.String(), wantPretty)
+	}
+
+	// (b) Explicit --max-batches 3 --project proj-1 --dry-run (plus upper valid boundary --max-batches 20).
+	out.Reset()
+	if err := ctlConsolidate([]string{"--addr", srv.URL, "--auth-token-file", tokenFile, "--max-batches", "3", "--project", "proj-1", "--dry-run"}, &out); err != nil {
+		t.Fatalf("ctlConsolidate --max-batches 3 failed: %v", err)
+	}
+	if got := hits.Load(); got != 2 {
+		t.Fatalf("HTTP hits after --max-batches 3 = %d, want 2", got)
+	}
+	mu.Lock()
+	callB := captured[1]
+	mu.Unlock()
+	if callB.method != http.MethodPost || callB.path != "/api/v1/ops/consolidate" || callB.authHeader != "Bearer ctl-consolidate-secret" {
+		t.Fatalf("explicit flags request mismatch: %+v", callB)
+	}
+	var bodyB map[string]any
+	if err := json.Unmarshal(callB.body, &bodyB); err != nil {
+		t.Fatalf("decode explicit request body: %v (raw=%s)", err, string(callB.body))
+	}
+	if len(bodyB) != 3 || bodyB["max_batches"] != float64(3) || bodyB["project_id"] != "proj-1" || bodyB["dry_run"] != true {
+		t.Fatalf("explicit request body = %+v, want {max_batches:3, project_id:\"proj-1\", dry_run:true}", bodyB)
+	}
+	if out.String() != wantPretty {
+		t.Fatalf("explicit ctlConsolidate stdout =\n%q\nwant:\n%q", out.String(), wantPretty)
+	}
+
+	out.Reset()
+	if err := ctlConsolidate([]string{"--addr", srv.URL, "--auth-token-file", tokenFile, "--max-batches", "20"}, &out); err != nil {
+		t.Fatalf("ctlConsolidate --max-batches 20 failed: %v", err)
+	}
+	if got := hits.Load(); got != 3 {
+		t.Fatalf("HTTP hits after --max-batches 20 = %d, want 3", got)
+	}
+	mu.Lock()
+	callBound := captured[2]
+	mu.Unlock()
+	var bodyBound map[string]any
+	if err := json.Unmarshal(callBound.body, &bodyBound); err != nil {
+		t.Fatalf("decode boundary request body: %v (raw=%s)", err, string(callBound.body))
+	}
+	if len(bodyBound) != 3 || bodyBound["max_batches"] != float64(20) || bodyBound["project_id"] != "" || bodyBound["dry_run"] != false {
+		t.Fatalf("boundary request body = %+v, want {max_batches:20, project_id:\"\", dry_run:false}", bodyBound)
+	}
+
+	// (c) --timeout 80ms against an httptest handler blocked deterministically on <-r.Context().Done() (zero time.Sleep).
+	var hangHits atomic.Int32
+	hangEntered := make(chan struct{}, 1)
+	hangSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hangHits.Add(1)
+		_, rerr := io.Copy(io.Discard, r.Body)
+		cerr := r.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Errorf("hangSrv drain/close body: read=%v close=%v", rerr, cerr)
+		}
+		select {
+		case hangEntered <- struct{}{}:
+		default:
+		}
+		<-r.Context().Done()
+	}))
+	defer hangSrv.Close()
+
+	out.Reset()
+	timeoutErr := ctlConsolidate([]string{"--addr", hangSrv.URL, "--auth-token-file", tokenFile, "--timeout", "80ms"}, &out)
+	if timeoutErr == nil {
+		t.Fatalf("ctlConsolidate --timeout 80ms unexpectedly succeeded; stdout=%q", out.String())
+	}
+	if !errors.Is(timeoutErr, context.DeadlineExceeded) || !strings.Contains(timeoutErr.Error(), "ctl consolidate:") {
+		t.Fatalf("ctlConsolidate --timeout 80ms err = %v, want wrapped context.DeadlineExceeded", timeoutErr)
+	}
+	if got := hangHits.Load(); got != 1 {
+		t.Fatalf("hangSrv HTTP hits = %d, want 1", got)
+	}
+	select {
+	case <-hangEntered:
+	default:
+		t.Fatalf("expected hangSrv handler to have entered before timeout")
+	}
+	if out.Len() != 0 {
+		t.Fatalf("expected empty stdout on timeout error, got %q", out.String())
+	}
+
+	// (d) Rejection cases fail locally before auth token lookup and with HTTP hits strictly 0 (S9).
+	var rejectHits atomic.Int32
+	rejectSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		rejectHits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer rejectSrv.Close()
+
+	missingTokenFile := filepath.Join(tmp, "must-not-be-read.token")
+	rejectCases := []struct {
+		name    string
+		extra   []string
+		wantErr string
+	}{
+		{"max_batches_negative", []string{"--max-batches", "-1"}, "ctl consolidate: --max-batches must be between 0 and 20"},
+		{"max_batches_over_cap", []string{"--max-batches", "21"}, "ctl consolidate: --max-batches must be between 0 and 20"},
+		{"timeout_zero", []string{"--timeout", "0s"}, "ctl consolidate: --timeout must be > 0"},
+		{"timeout_negative", []string{"--timeout", "-1s"}, "ctl consolidate: --timeout must be > 0"},
+		{"unexpected_positional_arg", []string{"extra"}, "ctl consolidate: unexpected positional arguments: extra"},
+	}
+	for _, tc := range rejectCases {
+		out.Reset()
+		args := append([]string{"--addr", rejectSrv.URL, "--auth-token-file", missingTokenFile}, tc.extra...)
+		err := ctlConsolidate(args, &out)
+		if err == nil || err.Error() != tc.wantErr {
+			t.Fatalf("reject case %s err = %v, want %q", tc.name, err, tc.wantErr)
+		}
+		if out.Len() != 0 {
+			t.Fatalf("reject case %s wrote unexpected stdout=%q", tc.name, out.String())
+		}
+		if got := rejectHits.Load(); got != 0 {
+			t.Fatalf("reject case %s sent %d HTTP requests, want 0", tc.name, got)
+		}
 	}
 }
