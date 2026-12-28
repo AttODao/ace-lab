@@ -1268,7 +1268,11 @@ func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
 		if err := json.Unmarshal(raw, &sess); err != nil {
 			t.Fatalf("decode session: %v", err)
 		}
-		_ = collectBusEvents(sub)
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "session_updated" {
+				t.Fatalf("unexpected pre-action session_updated: %+v", ev)
+			}
+		}
 
 		// Title-only PATCH must NOT emit session_updated.
 		st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sess.ID, map[string]any{
@@ -1321,7 +1325,11 @@ func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
 		if err := json.Unmarshal(raw, &sess); err != nil {
 			t.Fatalf("decode session: %v", err)
 		}
-		_ = collectBusEvents(sub)
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "session_updated" {
+				t.Fatalf("unexpected pre-action session_updated: %+v", ev)
+			}
+		}
 
 		st, raw = env.doJSON(http.MethodDelete, "/api/v1/sessions/"+sess.ID, nil)
 		if st != http.StatusOK {
@@ -1358,7 +1366,11 @@ func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
 		if err := json.Unmarshal(raw, &sess); err != nil {
 			t.Fatalf("decode session: %v", err)
 		}
-		_ = collectBusEvents(sub)
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "session_updated" {
+				t.Fatalf("unexpected pre-action session_updated: %+v", ev)
+			}
+		}
 
 		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/stop", map[string]any{})
 		if st != http.StatusOK {
