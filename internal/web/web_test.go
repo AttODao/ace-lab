@@ -14565,3 +14565,538 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
 		t.Fatalf("Node SPA interleaved prose & active worker status test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestEmbeddedSPALearningLoopEpochsMacrosAndSettings(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+
+	coreJSBytes, err := fs.ReadFile(staticFS, "js/core.js")
+	if err != nil {
+		t.Fatalf("read embedded js/core.js: %v", err)
+	}
+	viewFlowOpsBytes, err := fs.ReadFile(staticFS, "js/view_flow_ops.js")
+	if err != nil {
+		t.Fatalf("read embedded js/view_flow_ops.js: %v", err)
+	}
+	coreJS := string(coreJSBytes)
+	viewFlowOpsJS := string(viewFlowOpsBytes)
+
+	// 1. Static v8 borderless / zero-<select> / REST endpoint / marker invariants on core.js & view_flow_ops.js.
+	if regexp.MustCompile(`(?i)<select\b`).MatchString(viewFlowOpsJS) {
+		t.Fatal("js/view_flow_ops.js must contain zero native <select> tags")
+	}
+	if regexp.MustCompile(`(?i)style="[^"]*\bborder\s*:`).MatchString(viewFlowOpsJS) {
+		t.Fatal("js/view_flow_ops.js must contain zero inline border styles")
+	}
+	if regexp.MustCompile(`(?i)\btransition(?:-property)?\s*:[^;{}]*\ball\b`).MatchString(viewFlowOpsJS) {
+		t.Fatal("js/view_flow_ops.js must contain zero transition: all declarations")
+	}
+	for _, wantEndpoint := range []string{
+		"/api/v1/ops/consolidate",
+		"/api/v1/ops/knowledge-items",
+		"/api/v1/ops/macros",
+		"/pin",
+		"/archive",
+		"/restore",
+	} {
+		if !strings.Contains(viewFlowOpsJS, wantEndpoint) {
+			t.Fatalf("js/view_flow_ops.js missing required REST endpoint reference %q", wantEndpoint)
+		}
+	}
+	for _, wantKey := range []string{
+		"knowledge.epoch.pill",
+		"knowledge.consolidate_now",
+		"knowledge.consolidate_done_toast",
+		"knowledge.adjudication.auto_applied",
+		"knowledge.adjudication.critic_pass",
+		"knowledge.adjudication.deferred_dirty",
+		"knowledge.adjudication.auto_rejected",
+		"knowledge.items.active_title",
+		"knowledge.items.archived_title",
+		"knowledge.items.pin",
+		"knowledge.items.unpin",
+		"knowledge.items.archive",
+		"knowledge.items.restore",
+		"knowledge.tab.macros",
+		"knowledge.macros.active_title",
+		"knowledge.macros.archived_title",
+		"settings.learning.group_title",
+		"settings.learning.auto_adjudicate.label",
+		"settings.learning.auto_macro_synthesis.label",
+		"settings.learning.prune_idle_epochs.label",
+	} {
+		if !strings.Contains(coreJS, "'"+wantKey+"'") {
+			t.Fatalf("js/core.js missing required i18n key %q", wantKey)
+		}
+	}
+
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  return {
+    id, tagName: tag.toUpperCase(), value: '', innerHTML: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollLeft: 0,
+    scrollHeight: 0, scrollWidth: 0, clientHeight: 600, clientWidth: 1200,
+    classList: makeClassList(), className: '',
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {}, focus() {}, select() {}, click() {},
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 10, right: 200, top: 10, bottom: 50, width: 190, height: 40 }; },
+    scrollIntoView() {}
+  };
+}
+const elements = new Map();
+const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const listeners = {};
+const calls = [];
+const cloneObj = (o) => JSON.parse(JSON.stringify(o));
+
+const backend = {
+  epoch: 12,
+  globalEpoch: 12,
+  settingsRevision: 1,
+  settings: {
+    theme: 'everforest-dark', ui_language: 'en', agent_language: 'default', default_mode: 'act',
+    default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply',
+    font_scale: 'default', code_wrap: false, hide_flow_sessions: true, notify_browser: false,
+    notify_sound: false, max_warm_workers: 0, light_concurrency: 0, heavy_concurrency: 0,
+    flow_session_retention_hours: 0, flow_node_retention_hours: 0, flow_node_auto_dismiss_hours: 0,
+    session_auto_archive_hours: 0, auto_adjudicate: true, auto_macro_synthesis: true, prune_idle_epochs: 0,
+    feature_models: {}
+  },
+  proposals: [
+    {
+      id: 'prop-auto-applied', dimension: 'INV', source_kind: 'review_finding', target_kind: 'fact',
+      lint_status: 'passed', critic_verdict: 'pass', status: 'applied', confidence: 'high',
+      adjudicated_by: 'auto_critic',
+      adjudication_json: JSON.stringify({ outcome: 'applied', confidence_score: 94, rationale: 'Verified invariant <script>xss</script>' }),
+      title: 'Auto applied SQLite FK rule', cue: 'internal/db/**', lesson: 'Always enable PRAGMA foreign_keys.'
+    },
+    {
+      id: 'prop-dirty', dimension: 'INV', source_kind: 'gate_recovery', target_kind: 'fact',
+      lint_status: 'passed', critic_verdict: 'pass', status: 'pending', confidence: 'high',
+      adjudicated_by: 'auto_critic',
+      adjudication_json: JSON.stringify({ outcome: 'defer_dirty_worktree', guard_reason: 'dirty_worktree', retry_after_unix: 1700000900, rationale: 'Wait for clean git tree' }),
+      title: 'Deferred dirty repo fact', cue: 'internal/web/**', lesson: 'Check zero select elements.'
+    },
+    {
+      id: 'prop-auto-rej', dimension: 'DOM', source_kind: 'tool_failure', target_kind: 'rule',
+      lint_status: 'passed', critic_verdict: 'fail', status: 'rejected', confidence: 'low',
+      adjudicated_by: 'auto_critic',
+      adjudication_json: JSON.stringify({ outcome: 'reject', rationale: 'Too broad for standing rule' }),
+      title: 'Auto rejected broad rule', cue: '**', lesson: 'Too broad.'
+    }
+  ],
+  items: [
+    {
+      id: 'fact:abc', scope: 'project:proj-alpha', project_id: 'proj-alpha', item_kind: 'path_gated_fact',
+      origin: 'auto_adjudicated', storage_ref: '.ace/facts.md', title: 'Keep SQLite pure Go',
+      content: 'Use driver sqlite without cgo.', pinned: false, status: 'active',
+      created_epoch: 3, last_hit_epoch: 12, opportunity_count: 10, inject_count: 8, hit_count: 7, helpful_count: 5, harmful_count: 1
+    },
+    {
+      id: 'fact:arch', scope: 'global', project_id: null, item_kind: 'always_on_fact',
+      origin: 'human_approved', storage_ref: 'global-facts.md', title: 'Archived idle fact',
+      content: 'Legacy note <img onerror=alert(1)>', pinned: false, status: 'archived',
+      created_epoch: 1, last_hit_epoch: 2, opportunity_count: 20, inject_count: 4, hit_count: 1, helpful_count: 0, harmful_count: 0,
+      archive_reason: 'idle_pruned', archived_at: 1700000500
+    }
+  ],
+  macros: [
+    {
+      id: 'gate:test', scope: 'project:proj-alpha', project_id: 'proj-alpha', name: 'gate:test',
+      description: 'Project verification gate "test" (go test ./...)', runner: 'exec', read_only: false,
+      origin: 'config', steps: ['go test ./...'], status: 'active', pinned: true,
+      created_epoch: 1, last_used_epoch: 12, run_count: 14, success_count: 13, fail_count: 1
+    },
+    {
+      id: 'mac-1', scope: 'project:proj-alpha', project_id: 'proj-alpha', name: 'auto-lint-check',
+      description: 'Mined lint verification sequence', runner: 'shell', read_only: true,
+      origin: 'auto_macro', steps: ['gofmt -l .', 'go vet ./...'], status: 'active', pinned: false,
+      created_epoch: 4, last_used_epoch: 11, run_count: 9, success_count: 8, fail_count: 1
+    }
+  ]
+};
+const makeResp = (status, obj) => ({
+  ok: status >= 200 && status < 300,
+  status,
+  headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+  json: async () => obj,
+  text: async () => JSON.stringify(obj)
+});
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+  WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const rawBody = opts && opts.body;
+    const parsedBody = (typeof rawBody === 'string' && rawBody.trim() !== '') ? JSON.parse(rawBody) : null;
+    calls.push({ method, url, body: parsedBody });
+
+    if (url.startsWith('/api/v1/bootstrap')) {
+      return makeResp(200, {
+        projects: [{ id: 'proj-alpha', monogram: 'ALP', display_name: 'Alpha Repo', accent_token: 'aqua', pinned_rank: 1, session_count: 0, needs_attention_count: 0 }],
+        general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+        workers_summary: { warm: 1, max_warm: 3, running: 0 },
+        quota: [], offload_leases: [], available_models: [],
+        settings: cloneObj(backend.settings), settings_revision: backend.settingsRevision,
+        sessions: { needs_attention: [], active_now: [], recent: [] },
+        active_flows: [], events_delta: [], latest_seq: 1
+      });
+    }
+    if (url === '/api/v1/tasks' && method === 'GET') {
+      return makeResp(200, { scheduled_jobs: [], incidents: [] });
+    }
+    if (url === '/api/v1/ops' && method === 'GET') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], scheduled_jobs: [],
+        knowledge_proposals: cloneObj(backend.proposals),
+        knowledge_flags: { stale_terms: [], grandfathered_skills: [] },
+        engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} }
+      });
+    }
+    if (url === '/api/v1/knowledge' && method === 'GET') {
+      return makeResp(200, {
+        proposals: cloneObj(backend.proposals),
+        global_facts: [], project_facts: [], reversible_facts: [],
+        owner_profile: { exists: false, content: '', estimated_tokens: 0, max_tokens: 800, source: '', editable: true },
+        rules: [], skills: [], lint: { errors: [], warnings: [] }, flags: { stale_terms: [], grandfathered_skills: [] }
+      });
+    }
+    if (url === '/api/v1/ops/consolidate' && method === 'POST') {
+      backend.epoch++;
+      backend.globalEpoch = backend.epoch;
+      return makeResp(200, {
+        epoch: backend.epoch, global_epoch: backend.globalEpoch,
+        proposals_created: 1, approved: 2, rejected: 1, deferred: 1, macros_synthesized: 1, items_archived: 1, revived: 0
+      });
+    }
+    if (url.startsWith('/api/v1/ops/knowledge-items?') && method === 'GET') {
+      const qs = new URLSearchParams(url.split('?')[1] || '');
+      const st = qs.get('status') || '';
+      const pid = qs.get('project_id') || '';
+      const filtered = backend.items.filter((it) => {
+        if (st && it.status !== st) return false;
+        if (pid === 'global') return it.scope === 'global';
+        if (pid) return it.project_id === pid || it.scope === 'project:' + pid;
+        return true;
+      });
+      return makeResp(200, { epoch: backend.epoch, global_epoch: backend.globalEpoch, items: cloneObj(filtered) });
+    }
+    if (url.startsWith('/api/v1/ops/knowledge-items/') && url.endsWith('/pin') && method === 'POST') {
+      const id = decodeURIComponent(url.slice('/api/v1/ops/knowledge-items/'.length, -'/pin'.length));
+      const it = backend.items.find((x) => x.id === id);
+      if (it && parsedBody) it.pinned = Boolean(parsedBody.pinned);
+      return makeResp(200, cloneObj(it || {}));
+    }
+    if (url.startsWith('/api/v1/ops/knowledge-items/') && url.endsWith('/archive') && method === 'POST') {
+      const id = decodeURIComponent(url.slice('/api/v1/ops/knowledge-items/'.length, -'/archive'.length));
+      const it = backend.items.find((x) => x.id === id);
+      if (it) { it.status = 'archived'; it.archive_reason = 'human_archived'; it.archived_at = 1700000999; }
+      return makeResp(200, cloneObj(it || {}));
+    }
+    if (url.startsWith('/api/v1/ops/knowledge-items/') && url.endsWith('/restore') && method === 'POST') {
+      const id = decodeURIComponent(url.slice('/api/v1/ops/knowledge-items/'.length, -'/restore'.length));
+      const it = backend.items.find((x) => x.id === id);
+      if (it) { it.status = 'active'; it.archive_reason = ''; it.archived_at = null; }
+      return makeResp(200, cloneObj(it || {}));
+    }
+    if (url.startsWith('/api/v1/ops/macros?') && method === 'GET') {
+      const qs = new URLSearchParams(url.split('?')[1] || '');
+      const st = qs.get('status') || '';
+      const pid = qs.get('project_id') || '';
+      const filtered = backend.macros.filter((m) => {
+        if (st && m.status !== st) return false;
+        if (pid === 'global') return m.scope === 'global';
+        if (pid) return m.project_id === pid || m.scope === 'project:' + pid;
+        return true;
+      });
+      return makeResp(200, { epoch: backend.epoch, macros: cloneObj(filtered) });
+    }
+    if (url.startsWith('/api/v1/ops/macros/') && url.endsWith('/pin') && method === 'POST') {
+      const id = decodeURIComponent(url.slice('/api/v1/ops/macros/'.length, -'/pin'.length));
+      const m = backend.macros.find((x) => x.id === id);
+      if (m && parsedBody) m.pinned = Boolean(parsedBody.pinned);
+      return makeResp(200, cloneObj(m || {}));
+    }
+    if (url.startsWith('/api/v1/ops/macros/') && url.endsWith('/archive') && method === 'POST') {
+      const id = decodeURIComponent(url.slice('/api/v1/ops/macros/'.length, -'/archive'.length));
+      const m = backend.macros.find((x) => x.id === id);
+      if (m) m.status = 'archived';
+      return makeResp(200, cloneObj(m || {}));
+    }
+    if (url.startsWith('/api/v1/ops/macros/') && url.endsWith('/restore') && method === 'POST') {
+      const id = decodeURIComponent(url.slice('/api/v1/ops/macros/'.length, -'/restore'.length));
+      const m = backend.macros.find((x) => x.id === id);
+      if (m) m.status = 'active';
+      return makeResp(200, cloneObj(m || {}));
+    }
+    if (url === '/api/v1/settings' && method === 'GET') {
+      return makeResp(200, { revision: backend.settingsRevision, settings: cloneObj(backend.settings), feature_slots: [], available_models: [], system_info: { engines_count: 1, projects_count: 1 } });
+    }
+    if (url === '/api/v1/settings' && method === 'PATCH') {
+      Object.assign(backend.settings, parsedBody || {});
+      backend.settingsRevision++;
+      return makeResp(200, { revision: backend.settingsRevision, settings: cloneObj(backend.settings), feature_slots: [], available_models: [], system_info: { engines_count: 1, projects_count: 1 } });
+    }
+    return makeResp(200, {});
+  },
+  document: {
+    readyState: 'complete',
+    documentElement: makeEl('html', 'html'),
+    body: { classList: makeClassList() },
+    getElementById: getEl,
+    querySelectorAll: () => [],
+    addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
+  },
+  window: {
+    innerWidth: 1280, innerHeight: 900,
+    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
+    history: { replaceState() {} },
+    visualViewport: { height: 900, addEventListener() {} },
+    addEventListener() {}
+  }
+};
+vm.createContext(ctx);
+for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), ctx, { filename: sp });
+async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Promise(r => setImmediate(r)); }
+(async () => {
+  await flush(14);
+  const AceLab = ctx.window.AceLab;
+  const clickHandlers = listeners.click || [];
+  const changeHandlers = listeners.change || [];
+  const clickAction = (dataset, extraTarget) => clickHandlers.forEach(fn => fn({
+    target: { closest: (sel) => sel === '[data-action]' ? Object.assign({ dataset }, extraTarget || {}) : null }
+  }));
+
+  // 1. Activate Knowledge view -> fetches active/archived knowledge-items & macros, displays Epoch #12 pill, Consolidate Now, ZERO <select>.
+  AceLab.switchView('knowledge');
+  await flush(16);
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active'), 'fetches active knowledge items');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=archived'), 'fetches archived knowledge items');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active'), 'fetches active macros');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=archived'), 'fetches archived macros');
+
+  let kh = getEl('knowledge-host').innerHTML;
+  assert(kh.includes('id="knowledge-epoch-pill"') && kh.includes('Epoch #12'), 'Knowledge header shows Epoch #12 pill');
+  assert(kh.includes('data-action="ops-consolidate"') && kh.includes('Consolidate Now'), 'Knowledge header shows Consolidate Now button');
+  assert(!/<select\b/i.test(kh), 'Knowledge Proposals view has zero <select> tags');
+
+  // 2. Proposal adjudication badges & XSS-escaped rationale (view All statuses).
+  clickAction({ action: 'filter-proposal-status', status: 'all' });
+  kh = getEl('knowledge-host').innerHTML;
+  assert(kh.includes('data-adj-badge="auto_applied">Auto-Applied</span>'), 'renders Auto-Applied badge');
+  assert(kh.includes('data-adj-badge="critic_pass">Critic Pass</span>'), 'renders Critic Pass badge');
+  assert(kh.includes('data-adj-badge="deferred_dirty">Deferred (Dirty Repo)</span>'), 'renders Deferred (Dirty Repo) badge');
+  assert(kh.includes('data-adj-badge="auto_rejected">Auto-Rejected</span>'), 'renders Auto-Rejected badge');
+  assert(kh.includes('Score 94'), 'renders confidence score badge');
+  assert(kh.includes('Adjudication rationale') && kh.includes('Verified invariant &lt;script&gt;xss&lt;/script&gt;') && !kh.includes('<script>xss</script>'), 'renders XSS-escaped adjudication rationale');
+  assert(kh.includes('dirty_worktree') && kh.includes('Wait for clean git tree'), 'renders deferred guard reason & rationale');
+
+  // 3. Consolidate Now calls POST /api/v1/ops/consolidate {project_id, dry_run:false}, updates Epoch #13, shows toast, refreshes Ops/Knowledge.
+  const opsBeforeConsolidate = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  clickAction({ action: 'ops-consolidate' });
+  await flush(16);
+  const consCalls = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/consolidate');
+  assert.strictEqual(consCalls.length, 1, 'Consolidate Now posts once to /api/v1/ops/consolidate');
+  assert.deepStrictEqual(consCalls[0].body, { project_id: '', dry_run: false }, 'Consolidate Now sends exact {project_id, dry_run} payload');
+  assert(getEl('toast').innerHTML.includes('Epoch #13') && getEl('toast').innerHTML.includes('2 applied'), 'Consolidate toast summarizes epoch and counts');
+  assert(getEl('knowledge-host').innerHTML.includes('Epoch #13'), 'Epoch pill updated to Epoch #13 after consolidate');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsBeforeConsolidate + 1, 'Consolidate refreshes Ops list');
+
+  // 4. Facts subtab: Active Knowledge Items stats + Pin/Unpin/Archive + Archived Knowledge restore drawer.
+  clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
+  kh = getEl('knowledge-host').innerHTML;
+  assert(!/<select\b/i.test(kh), 'Knowledge Facts view has zero <select> tags');
+  assert(kh.includes('id="knowledge-active-items-section"') && kh.includes('Keep SQLite pure Go'), 'renders Active Knowledge Items section');
+  assert(kh.includes('Hits 7/10') && kh.includes('Helpful 5') && kh.includes('Harmful 1'), 'renders item hit/opportunity/helpful/harmful stats');
+  assert(kh.includes('id="knowledge-archived-drawer"') && kh.includes('aria-expanded="false"'), 'Archived Knowledge drawer starts collapsed');
+
+  clickAction({ action: 'pin-knowledge-item', id: 'fact:abc', pinned: '1' });
+  await flush(14);
+  const pinItemCall = calls.find(c => c.method === 'POST' && c.url === '/api/v1/ops/knowledge-items/fact%3Aabc/pin');
+  assert(pinItemCall && pinItemCall.body && pinItemCall.body.pinned === true, 'Pin calls POST /api/v1/ops/knowledge-items/{id}/pin with {pinned:true}');
+  assert(getEl('knowledge-host').innerHTML.includes('data-item-pinned="1"') && getEl('knowledge-host').innerHTML.includes('>Unpin<'), 'Pinned badge and Unpin button shown');
+
+  clickAction({ action: 'archive-knowledge-item', id: 'fact:abc' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/ops/knowledge-items/fact%3Aabc/archive'), 'Archive calls POST /api/v1/ops/knowledge-items/{id}/archive');
+  assert(!getEl('knowledge-host').innerHTML.includes('data-knowledge-item-id="fact:abc" data-knowledge-item-status="active"'), 'Archived item removed from Active list');
+
+  clickAction({ action: 'toggle-archived-knowledge' });
+  await flush(14);
+  kh = getEl('knowledge-host').innerHTML;
+  assert(kh.includes('aria-expanded="true"') && kh.includes('Archived idle fact') && kh.includes('Idle epoch pruned'), 'Expanded Archived Knowledge drawer shows archived items and reason');
+  assert(!kh.includes('<img onerror=alert(1)>') && kh.includes('&lt;img onerror=alert(1)&gt;'), 'Archived item content is XSS-escaped');
+  clickAction({ action: 'restore-knowledge-item', id: 'fact:arch' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/ops/knowledge-items/fact%3Aarch/restore'), 'Restore calls POST /api/v1/ops/knowledge-items/{id}/restore');
+  assert(getEl('knowledge-host').innerHTML.includes('data-knowledge-item-id="fact:arch" data-knowledge-item-status="active"'), 'Restored item reappears in Active Knowledge Items');
+
+  // 5. Macros subtab: gate:* and mined auto-* macros, runner, run count, Pin/Archive/Restore controls.
+  clickAction({ action: 'knowledge-subtab', subtab: 'macros' });
+  kh = getEl('knowledge-host').innerHTML;
+  assert(!/<select\b/i.test(kh), 'Knowledge Macros view has zero <select> tags');
+  assert(kh.includes('id="knowledge-active-macros-section"') && kh.includes('gate:test') && kh.includes('auto-lint-check'), 'renders both gate:* and auto-* active macros');
+  assert(kh.includes('data-macro-kind="gate">Gate</span>') && kh.includes('data-macro-kind="auto">Auto-Mined</span>'), 'renders Gate and Auto-Mined badges');
+  assert(kh.includes('Runner: exec') && kh.includes('Runner: shell') && kh.includes('Runs 9 (8 ok / 1 fail)'), 'renders macro runner and run counts');
+  assert(!kh.includes('data-action="archive-macro" data-id="gate:test"'), 'gate:* config-managed macro omits mutating Archive button');
+
+  clickAction({ action: 'pin-macro', id: 'mac-1', pinned: '1' });
+  await flush(14);
+  const pinMacroCall = calls.find(c => c.method === 'POST' && c.url === '/api/v1/ops/macros/mac-1/pin');
+  assert(pinMacroCall && pinMacroCall.body && pinMacroCall.body.pinned === true, 'Pin macro posts {pinned:true}');
+  clickAction({ action: 'archive-macro', id: 'mac-1' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/ops/macros/mac-1/archive'), 'Archive macro posts to /archive');
+  clickAction({ action: 'toggle-archived-macros' });
+  await flush(14);
+  assert(getEl('knowledge-host').innerHTML.includes('data-action="restore-macro" data-id="mac-1"'), 'Archived Macros drawer renders 1-click Restore button');
+  clickAction({ action: 'restore-macro', id: 'mac-1' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/ops/macros/mac-1/restore'), 'Restore macro posts to /restore');
+  assert(getEl('knowledge-host').innerHTML.includes('data-macro-id="mac-1" data-macro-name="auto-lint-check" data-macro-status="active"'), 'Restored macro returns to Active Macros');
+
+  // 6. Ops / Tasks view also shows Epoch pill and Consolidate Now with zero <select>.
+  AceLab.switchView('tasks');
+  await flush(14);
+  const th = getEl('tasks-host').innerHTML;
+  assert(th.includes('id="ops-epoch-pill"') && th.includes('Epoch #13') && th.includes('data-action="ops-consolidate"'), 'Tasks/Ops view displays Epoch #13 pill and Consolidate Now button');
+  assert(!/<select\b/i.test(th), 'Tasks/Ops view has zero <select> tags');
+
+  // 7. Learning Settings controls wired to PATCH /api/v1/settings (auto_adjudicate, auto_macro_synthesis, prune_idle_epochs).
+  AceLab.switchView('settings');
+  await flush(14);
+  let sh = getEl('settings-host').innerHTML;
+  assert(!/<select\b/i.test(sh), 'Settings view has zero <select> tags');
+  assert(sh.includes('id="settings-learning-group"') && sh.includes('data-field="auto_adjudicate"') && sh.includes('data-field="auto_macro_synthesis"') && sh.includes('id="settings-learning-prune-idle-epochs"'), 'Settings renders all 3 learning controls');
+
+  clickAction({ action: 'settings-toggle-learning', field: 'auto_adjudicate' });
+  await flush(14);
+  let settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { auto_adjudicate: false }, 'auto_adjudicate toggle PATCHes {auto_adjudicate:false}');
+
+  clickAction({ action: 'settings-toggle-learning', field: 'auto_macro_synthesis' });
+  await flush(14);
+  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { auto_macro_synthesis: false }, 'auto_macro_synthesis toggle PATCHes {auto_macro_synthesis:false}');
+
+  clickAction({ action: 'settings-step-prune-epochs', dir: '1', cur: '0' });
+  await flush(14);
+  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 10 }, 'stepper + from 0 PATCHes {prune_idle_epochs:10}');
+
+  // Negative check: invalid prune_idle_epochs=5 fires 0 PATCH requests and shows error toast.
+  const patchCountBeforeInvalid = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  const pruneInputTarget = { dataset: { settingsLearningField: 'prune_idle_epochs' }, value: '5' };
+  changeHandlers.forEach(fn => fn({ target: pruneInputTarget }));
+  await flush(10);
+  assert.strictEqual(calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length, patchCountBeforeInvalid, 'invalid prune_idle_epochs=5 sends 0 PATCH requests');
+  assert(getEl('toast').classList.contains('err'), 'invalid prune_idle_epochs=5 shows error toast');
+  assert.strictEqual(pruneInputTarget.value, '10', 'invalid prune_idle_epochs restores committed value 10');
+
+  // Valid numeric input 75 and Reset to 0.
+  pruneInputTarget.value = '75';
+  changeHandlers.forEach(fn => fn({ target: pruneInputTarget }));
+  await flush(14);
+  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 75 }, 'valid prune_idle_epochs=75 PATCHes {prune_idle_epochs:75}');
+
+  clickAction({ action: 'settings-reset-prune-epochs' });
+  await flush(14);
+  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 0 }, 'reset prune_idle_epochs PATCHes {prune_idle_epochs:0}');
+
+  // 8. Live JA localization across Learning Settings, Knowledge Proposals/Facts/Macros.
+  await AceLab.patchSettings({ ui_language: 'ja' });
+  await flush(14);
+  const jaSettings = getEl('settings-host').innerHTML;
+  assert(jaSettings.includes('ナレッジと自律学習') && jaSettings.includes('提案の自動審査・適用') && jaSettings.includes('ツールマクロの自動合成') && jaSettings.includes('アイドル知識の整理しきい値 (エポック)'), 'Settings learning group translates cleanly to JA');
+
+  AceLab.switchView('knowledge', { subtab: 'proposals' });
+  await flush(14);
+  const jaKnowledgeProp = getEl('knowledge-host').innerHTML;
+  assert(jaKnowledgeProp.includes('エポック #13') && jaKnowledgeProp.includes('今すぐ統合') && jaKnowledgeProp.includes('自動適用') && jaKnowledgeProp.includes('検証通過') && jaKnowledgeProp.includes('保留 (未コミット変更あり)') && jaKnowledgeProp.includes('自動却下'), 'Knowledge header & adjudication badges translate cleanly to JA');
+
+  // Scope picker popover uses borderless menu-item buttons (0 <select>) and scopes consolidate & list fetches.
+  clickAction({ action: 'knowledge-open-scope-picker' });
+  const popHTML = getEl('popover-host').innerHTML;
+  assert(popHTML.includes('data-action="knowledge-set-scope" data-project-id="proj-alpha"') && !/<select\b/i.test(popHTML), 'Scope picker opens borderless popover with project options');
+  clickAction({ action: 'knowledge-set-scope', projectId: 'proj-alpha' });
+  await flush(14);
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=proj-alpha&status=active'), 'Scope selection fetches scoped knowledge items');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=proj-alpha&status=active'), 'Scope selection fetches scoped macros');
+  clickAction({ action: 'ops-consolidate' });
+  await flush(14);
+  const scopedConsCalls = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/consolidate');
+  assert.deepStrictEqual(scopedConsCalls[scopedConsCalls.length - 1].body, { project_id: 'proj-alpha', dry_run: false }, 'Scoped Consolidate Now sends exact {project_id:"proj-alpha", dry_run:false}');
+  clickAction({ action: 'knowledge-set-scope', projectId: '' });
+  await flush(14);
+
+  clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
+  const jaKnowledgeFacts = getEl('knowledge-host').innerHTML;
+  assert(jaKnowledgeFacts.includes('有効なナレッジ項目') && jaKnowledgeFacts.includes('アーカイブ済みナレッジ'), 'Active & Archived Knowledge sections translate cleanly to JA');
+
+  clickAction({ action: 'knowledge-subtab', subtab: 'macros' });
+  const jaKnowledgeMacros = getEl('knowledge-host').innerHTML;
+  assert(jaKnowledgeMacros.includes('有効なマクロ') && jaKnowledgeMacros.includes('ゲート') && jaKnowledgeMacros.includes('自動抽出'), 'Active Macros section translates cleanly to JA');
+
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "learning_loop_ui_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write learning_loop_ui_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA learning loop UI test failed: %v\n%s", cerr, string(out))
+	}
+}
