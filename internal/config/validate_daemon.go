@@ -422,6 +422,21 @@ func validateNotificationsConfig(n NotificationsConfig) error {
 	return nil
 }
 
+func validateLearningIdentifier(field, val string) error {
+	if val == "" {
+		return nil
+	}
+	for _, r := range val {
+		if r == 0 || unicode.IsControl(r) || r == '\u2028' || r == '\u2029' {
+			return fmt.Errorf("%w: %s %q must not contain control characters or newlines", ErrInvalidConfig, field, val)
+		}
+	}
+	if strings.TrimSpace(val) != val {
+		return fmt.Errorf("%w: %s %q must not have leading or trailing whitespace", ErrInvalidConfig, field, val)
+	}
+	return nil
+}
+
 func validateLearningConfig(l LearningConfig) error {
 	if l.AutoApproveMinScore < 50 || l.AutoApproveMinScore > 100 {
 		return fmt.Errorf("%w: learning.auto_approve_min_score must be in 50..100, got %d", ErrInvalidConfig, l.AutoApproveMinScore)
@@ -437,6 +452,24 @@ func validateLearningConfig(l LearningConfig) error {
 	}
 	if l.MaxActiveMacrosPerProject < 1 || l.MaxActiveMacrosPerProject > 64 {
 		return fmt.Errorf("%w: learning.max_active_macros_per_project must be in 1..64, got %d", ErrInvalidConfig, l.MaxActiveMacrosPerProject)
+	}
+	if err := validateLearningIdentifier("learning.adjudicator_engine", l.AdjudicatorEngine); err != nil {
+		return err
+	}
+	if err := validateLearningIdentifier("learning.adjudicator_model", l.AdjudicatorModel); err != nil {
+		return err
+	}
+	if l.AdjudicatorEffort != "" {
+		for _, r := range l.AdjudicatorEffort {
+			if r != '\t' && (r == 0 || unicode.IsControl(r) || r == '\u2028' || r == '\u2029') {
+				return fmt.Errorf("%w: learning.adjudicator_effort %q must not contain control characters or newlines", ErrInvalidConfig, l.AdjudicatorEffort)
+			}
+		}
+		switch strings.ToLower(strings.TrimSpace(l.AdjudicatorEffort)) {
+		case "low", "medium", "high", "xhigh":
+		default:
+			return fmt.Errorf("%w: learning.adjudicator_effort %q must be one of low, medium, high, xhigh", ErrInvalidConfig, l.AdjudicatorEffort)
+		}
 	}
 	return nil
 }

@@ -218,15 +218,18 @@ type WebhookSinkConfig struct {
 // LearningConfig configures automated learning, adjudication, epoch pruning, macro synthesis,
 // adaptive effort escalation, and verification nudges.
 type LearningConfig struct {
-	AutoAdjudicate            bool `toml:"auto_adjudicate"`
-	AutoApproveMinScore       int  `toml:"auto_approve_min_score"`
-	PruneIdleEpochs           int  `toml:"prune_idle_epochs"`
-	GlobalPruneIdleEpochs     int  `toml:"global_prune_idle_epochs"`
-	AutoMacroSynthesis        bool `toml:"auto_macro_synthesis"`
-	MacroMinOccurrences       int  `toml:"macro_min_occurrences"`
-	MaxActiveMacrosPerProject int  `toml:"max_active_macros_per_project"`
-	AdaptiveEffortEscalation  bool `toml:"adaptive_effort_escalation"`
-	StopVerifyNudgeEnabled    bool `toml:"stop_verify_nudge_enabled"`
+	AutoAdjudicate            bool   `toml:"auto_adjudicate"`
+	AutoApproveMinScore       int    `toml:"auto_approve_min_score"`
+	PruneIdleEpochs           int    `toml:"prune_idle_epochs"`
+	GlobalPruneIdleEpochs     int    `toml:"global_prune_idle_epochs"`
+	AutoMacroSynthesis        bool   `toml:"auto_macro_synthesis"`
+	MacroMinOccurrences       int    `toml:"macro_min_occurrences"`
+	MaxActiveMacrosPerProject int    `toml:"max_active_macros_per_project"`
+	AdaptiveEffortEscalation  bool   `toml:"adaptive_effort_escalation"`
+	StopVerifyNudgeEnabled    bool   `toml:"stop_verify_nudge_enabled"`
+	AdjudicatorEngine         string `toml:"adjudicator_engine"`
+	AdjudicatorModel          string `toml:"adjudicator_model"`
+	AdjudicatorEffort         string `toml:"adjudicator_effort"`
 }
 
 // DefaultLearningConfig returns the canonical default LearningConfig.

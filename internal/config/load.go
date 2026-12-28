@@ -6,7 +6,9 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"unicode"
 
+	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/BurntSushi/toml"
 )
 
@@ -230,6 +232,9 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 	if err := validateLearningConfig(daemon.Learning); err != nil {
 		return Bundle{}, fmt.Errorf("%s: %w", cfgPath, err)
 	}
+	if err := validateLearningBundleRefs(daemon.Learning, engines, routing); err != nil {
+		return Bundle{}, fmt.Errorf("%s: %w", cfgPath, err)
+	}
 	return Bundle{
 		Daemon:   daemon,
 		Engines:  engines,
@@ -237,6 +242,26 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 		Profiles: profiles,
 		Plugins:  plugins,
 	}, nil
+}
+
+func validateLearningBundleRefs(l LearningConfig, engines EnginesConfig, routing RoutingConfig) error {
+	if l.AdjudicatorEngine != "" {
+		if _, ok := engines.Engines[l.AdjudicatorEngine]; !ok {
+			return fmt.Errorf("%w: learning.adjudicator_engine references undefined engine %q", ErrInvalidConfig, l.AdjudicatorEngine)
+		}
+	}
+	if l.AdjudicatorModel != "" {
+		for _, pat := range routing.DisallowModels {
+			matched, err := glob.MatchGlobstar(pat, l.AdjudicatorModel)
+			if err != nil {
+				return fmt.Errorf("%w: disallow_models %q: %v", ErrInvalidConfig, pat, err)
+			}
+			if matched {
+				return fmt.Errorf("%w: learning.adjudicator_model %q matches disallow pattern %q", ErrDisallowedModel, l.AdjudicatorModel, pat)
+			}
+		}
+	}
+	return nil
 }
 
 func loadRawProfilesFromDir(absDir string) ([]RawModelBehaviorProfile, error) {
@@ -352,15 +377,18 @@ type rawWebhookSinkConfig struct {
 }
 
 type rawLearningConfig struct {
-	AutoAdjudicate            *bool `toml:"auto_adjudicate"`
-	AutoApproveMinScore       *int  `toml:"auto_approve_min_score"`
-	PruneIdleEpochs           *int  `toml:"prune_idle_epochs"`
-	GlobalPruneIdleEpochs     *int  `toml:"global_prune_idle_epochs"`
-	AutoMacroSynthesis        *bool `toml:"auto_macro_synthesis"`
-	MacroMinOccurrences       *int  `toml:"macro_min_occurrences"`
-	MaxActiveMacrosPerProject *int  `toml:"max_active_macros_per_project"`
-	AdaptiveEffortEscalation  *bool `toml:"adaptive_effort_escalation"`
-	StopVerifyNudgeEnabled    *bool `toml:"stop_verify_nudge_enabled"`
+	AutoAdjudicate            *bool   `toml:"auto_adjudicate"`
+	AutoApproveMinScore       *int    `toml:"auto_approve_min_score"`
+	PruneIdleEpochs           *int    `toml:"prune_idle_epochs"`
+	GlobalPruneIdleEpochs     *int    `toml:"global_prune_idle_epochs"`
+	AutoMacroSynthesis        *bool   `toml:"auto_macro_synthesis"`
+	MacroMinOccurrences       *int    `toml:"macro_min_occurrences"`
+	MaxActiveMacrosPerProject *int    `toml:"max_active_macros_per_project"`
+	AdaptiveEffortEscalation  *bool   `toml:"adaptive_effort_escalation"`
+	StopVerifyNudgeEnabled    *bool   `toml:"stop_verify_nudge_enabled"`
+	AdjudicatorEngine         *string `toml:"adjudicator_engine"`
+	AdjudicatorModel          *string `toml:"adjudicator_model"`
+	AdjudicatorEffort         *string `toml:"adjudicator_effort"`
 }
 
 type rawMiddlewareSpec struct {
@@ -416,6 +444,15 @@ func boolOr(p *bool, def bool) bool {
 		return def
 	}
 	return *p
+}
+
+func trimLearningSpace(s string) string {
+	for _, r := range s {
+		if r != '\t' && (r == 0 || unicode.IsControl(r) || r == '\u2028' || r == '\u2029') {
+			return s
+		}
+	}
+	return strings.TrimSpace(s)
 }
 
 func defaultQuotaGroupMap() map[string]string {
@@ -505,6 +542,15 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		learning.MaxActiveMacrosPerProject = intOr(r.Learning.MaxActiveMacrosPerProject, learning.MaxActiveMacrosPerProject)
 		learning.AdaptiveEffortEscalation = boolOr(r.Learning.AdaptiveEffortEscalation, learning.AdaptiveEffortEscalation)
 		learning.StopVerifyNudgeEnabled = boolOr(r.Learning.StopVerifyNudgeEnabled, learning.StopVerifyNudgeEnabled)
+		if r.Learning.AdjudicatorEngine != nil {
+			learning.AdjudicatorEngine = trimLearningSpace(*r.Learning.AdjudicatorEngine)
+		}
+		if r.Learning.AdjudicatorModel != nil {
+			learning.AdjudicatorModel = trimLearningSpace(*r.Learning.AdjudicatorModel)
+		}
+		if r.Learning.AdjudicatorEffort != nil {
+			learning.AdjudicatorEffort = strings.ToLower(trimLearningSpace(*r.Learning.AdjudicatorEffort))
+		}
 	}
 
 	return DaemonConfig{
