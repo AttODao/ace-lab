@@ -1676,7 +1676,11 @@ func (s *Server) stageSessionSkills(ctx context.Context, row sessionRow) (addDir
 		primaryProjectID = strings.TrimSpace(*row.PrimaryProjectID)
 	}
 	macros := s.collectActiveSkillMacros(ctx, primaryProjectID, row.WorktreePath)
-	if _, err := knowledge.StageDriverSkillsDir(skillsMountDir, s.cfg.KnowledgeDir, s.cfg.VendorSkillsDir, primaryProjectID, macros); err != nil {
+	_, warns, err := knowledge.StageDriverSkillsDirBestEffort(skillsMountDir, s.cfg.KnowledgeDir, s.cfg.VendorSkillsDir, primaryProjectID, macros)
+	for _, w := range warns {
+		s.reportErr(w)
+	}
+	if err != nil {
 		s.reportErr(err)
 		return "", ""
 	}

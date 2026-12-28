@@ -3363,3 +3363,86 @@ func TestDaemonSweepsStopWorkersCleanCheckpointRefsAndPublishBusEvents(t *testin
 		t.Fatalf("direct auto-archive EventBus events = %+v", directArchEvs)
 	}
 }
+
+type stubConsolidationRunner struct {
+	calls int
+}
+
+func (s *stubConsolidationRunner) IsDraining() bool { return false }
+func (s *stubConsolidationRunner) RunConsolidation(_ context.Context, _ gate.ConsolidationRequest) (gate.ConsolidationReport, error) {
+	s.calls++
+	return gate.ConsolidationReport{Scope: "global"}, nil
+}
+
+func TestIdleConsolidationGatesPendingCheckOnAutoAdjudicate(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	nowUnix := int64(1790000000)
+
+	if _, _, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "idle-sweep-gate-test",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      "facts.md",
+		Title:           "Pending proposal",
+		Lesson:          "Check AutoAdjudicate before triggering idle consolidation",
+		Confidence:      "medium",
+		ProposedContent: "Check AutoAdjudicate before triggering idle consolidation",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       nowUnix,
+	}); err != nil {
+		t.Fatalf("InsertKnowledgeProposal: %v", err)
+	}
+
+	runner := &stubConsolidationRunner{}
+	var stderrBuf bytes.Buffer
+	disabledSettings := config.DefaultUserSettings()
+	disabledSettings.AutoAdjudicate = false
+	enabledBundle := &config.Bundle{
+		Daemon: config.DaemonConfig{Learning: config.DefaultLearningConfig()},
+	}
+	maybeRunIdleConsolidation(ctx, store, disabledSettings, nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: enabledBundle,
+	})
+	if runner.calls != 0 || stderrBuf.Len() != 0 {
+		t.Fatalf("settings.AutoAdjudicate=false should skip pending-only consolidation, calls=%d stderr=%q", runner.calls, stderrBuf.String())
+	}
+
+	disabledBundle := &config.Bundle{
+		Daemon: config.DaemonConfig{Learning: config.DefaultLearningConfig()},
+	}
+	disabledBundle.Daemon.Learning.AutoAdjudicate = false
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: disabledBundle,
+	})
+	if runner.calls != 0 || stderrBuf.Len() != 0 {
+		t.Fatalf("bundle.Learning.AutoAdjudicate=false should skip pending-only consolidation, calls=%d stderr=%q", runner.calls, stderrBuf.String())
+	}
+
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: enabledBundle,
+	})
+	if runner.calls != 1 || stderrBuf.Len() != 0 {
+		t.Fatalf("effective AutoAdjudicate=true should trigger consolidation once, calls=%d stderr=%q", runner.calls, stderrBuf.String())
+	}
+}

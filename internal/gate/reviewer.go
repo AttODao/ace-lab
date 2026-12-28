@@ -789,6 +789,7 @@ type AdjudicationReport struct {
 	Rejected           int      `json:"rejected"`
 	DeferredHuman      int      `json:"deferred_human"`
 	DeferredDirty      int      `json:"deferred_dirty"`
+	OmittedByCritic    int      `json:"omitted_by_critic,omitempty"`
 	AppliedProposalIDs []string `json:"applied_proposal_ids,omitempty"`
 }
 
@@ -921,6 +922,25 @@ func (a *ProposalAdjudicator) Adjudicate(ctx context.Context, projectID string) 
 	for _, p := range proposals {
 		d, ok := decisionByID[p.ID]
 		if !ok {
+			guardReason := "missing_critic_decision"
+			rationale := "critic omitted proposal from response; deferred for human review"
+			if len(decisionByID) == 0 {
+				guardReason = "empty_critic_response"
+				rationale = "critic returned no decisions; deferred for human review"
+			}
+			adjJSON, merr := marshalAdjudicationRecord(adjudicationRecord{
+				Outcome:     "defer_human",
+				GuardReason: guardReason,
+				Rationale:   rationale,
+			})
+			if merr != nil {
+				return report, merr
+			}
+			if rerr := a.Store.RecordProposalAdjudication(ctx, p.ID, "pending", "pending", "auto_critic", adjJSON, nowUnix); rerr != nil {
+				return report, fmt.Errorf("gate: record omitted proposal %s: %w", p.ID, rerr)
+			}
+			report.DeferredHuman++
+			report.OmittedByCritic++
 			continue
 		}
 		if err := a.enforceAndApplyDecision(ctx, p, d, archivedItems, revivedIDs, nowUnix, clk, &report); err != nil {

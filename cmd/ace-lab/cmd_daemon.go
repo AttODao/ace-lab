@@ -226,6 +226,15 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}
+	if synced, serr := gate.SyncDiskKnowledgeToLedger(ctx, gate.ConsolidationDeps{
+		Store:        store,
+		KnowledgeDir: bundle.Daemon.KnowledgeDir,
+		ConfigDir:    stack.configDir,
+	}); serr != nil {
+		reportDaemonSweepError(stderr, "startup disk knowledge ledger sync: %v", serr)
+	} else if synced > 0 {
+		log.Printf("daemon: backfilled %d on-disk knowledge item(s) into knowledge_items ledger", synced)
+	}
 	sweepDeps := daemonSweepDeps{
 		bus:        bus,
 		srv:        srv,
@@ -530,6 +539,7 @@ func reportDaemonSweepError(stderr io.Writer, format string, args ...any) {
 func maybeRunIdleConsolidation(
 	ctx context.Context,
 	store *db.Store,
+	settings config.UserSettings,
 	nowUnix int64,
 	stderr io.Writer,
 	d daemonSweepDeps,
@@ -579,14 +589,20 @@ func maybeRunIdleConsolidation(
 	hasNewEpochs := (globalEpoch - state.LastGlobalEpoch) >= minConsolidationEpochDelta
 	hasPending := false
 	if !hasNewEpochs {
-		pending, perr := store.ListUnadjudicatedProposals(ctx, "", 1, nowUnix)
-		if perr != nil {
-			if !errors.Is(perr, context.Canceled) {
-				reportDaemonSweepError(stderr, "sleep-time consolidation proposal check: %v", perr)
-			}
-			return
+		autoAdjEnabled := settings.AutoAdjudicate
+		if d.bundle != nil && d.bundle.Daemon.Learning != (config.LearningConfig{}) {
+			autoAdjEnabled = autoAdjEnabled && d.bundle.Daemon.Learning.AutoAdjudicate
 		}
-		hasPending = len(pending) > 0
+		if autoAdjEnabled {
+			pending, perr := store.ListUnadjudicatedProposals(ctx, "", 1, nowUnix)
+			if perr != nil {
+				if !errors.Is(perr, context.Canceled) {
+					reportDaemonSweepError(stderr, "sleep-time consolidation proposal check: %v", perr)
+				}
+				return
+			}
+			hasPending = len(pending) > 0
+		}
 	}
 	if !hasNewEpochs && !hasPending {
 		return
@@ -722,7 +738,7 @@ func runDaemonFlowSweeps(
 			}
 		}
 	}
-	maybeRunIdleConsolidation(ctx, store, nowUnix, stderr, mergeDaemonSweepDeps(deps))
+	maybeRunIdleConsolidation(ctx, store, settings, nowUnix, stderr, mergeDaemonSweepDeps(deps))
 }
 
 func newDaemonFlowRunTerminalHook(store *db.Store, stderr io.Writer) func(ctx context.Context, rv flow.RunView) {

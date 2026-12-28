@@ -1,0 +1,47 @@
+[policy]
+  max_subsystems_per_wave = 0
+  reproduce_before_fix = false
+  sensitive_globs = ["internal/policy/**", "internal/db/migrations/**"]
+
+[subsystem_globs]
+  acp = ["internal/acp/**"]
+  cmd = ["cmd/**"]
+  config = ["internal/config/**"]
+  db = ["internal/db/**"]
+  flow = ["internal/flow/**"]
+  gate = ["internal/gate/**"]
+  knowledge = ["internal/knowledge/**"]
+  mcp = ["internal/mcp/**"]
+  policy = ["internal/policy/**"]
+  server = ["internal/server/**"]
+  web = ["internal/web/**"]
+
+[[gates]]
+  name = "fmt-check"
+  cmd = "nix shell nixpkgs#go -c gofmt -l . | awk '{print; err=1} END{exit err}'"
+  backend = "default"
+  lock_class = "light"
+
+[[gates]]
+  name = "web-check"
+  cmd = "printf '%s\\n' internal/web/static/app.js internal/web/static/js/core.js internal/web/static/js/view_flow_ops.js internal/web/static/js/view_chat.js internal/web/static/js/stream_sync.js internal/web/static/js/sidebar_sessions.js internal/web/static/js/modals.js internal/web/static/js/menus.js internal/web/static/js/cards_evidence_handoff.js internal/web/static/js/file_viewer.js internal/web/static/js/icons.js internal/web/static/js/markdown.js | nix shell nixpkgs#nodejs -c xargs -n1 node --check"
+  backend = "default"
+  lock_class = "light"
+
+[[gates]]
+  name = "test"
+  cmd = "nix shell nixpkgs#go nixpkgs#gcc -c env CGO_ENABLED=1 go test -race -count=1 -shuffle=on -timeout=240s ./..."
+  backend = "default"
+  lock_class = "heavy"
+
+[[gates]]
+  name = "lint"
+  cmd = "nix shell nixpkgs#go nixpkgs#gcc nixpkgs#golangci-lint -c golangci-lint run ./..."
+  backend = "default"
+  lock_class = "heavy"
+
+[[gates]]
+  name = "build"
+  cmd = "nix shell nixpkgs#go -c env CGO_ENABLED=0 go build ./cmd/..."
+  backend = "default"
+  lock_class = "light"

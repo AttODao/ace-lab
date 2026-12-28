@@ -1055,17 +1055,21 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		addDir, mountDir := acp.SessionSkillsAddDir(rtDir, req.SessionID)
 		if addDir != "" && mountDir != "" {
 			macros := collectFlowSkillMacros(ctx, d.store, projectID, worktree)
-			if _, serr := knowledge.StageDriverSkillsDir(mountDir, d.bundle.Daemon.KnowledgeDir, d.bundle.Daemon.VendorSkillsDir, projectID, macros); serr != nil {
-				log.Printf("daemon: flow agent node %s stage session skills failed: %v", req.SessionID, serr)
-				return flow.AgentNodeResult{}, fmt.Errorf("daemon: stage flow session skills: %w", serr)
+			_, warns, serr := knowledge.StageDriverSkillsDirBestEffort(mountDir, d.bundle.Daemon.KnowledgeDir, d.bundle.Daemon.VendorSkillsDir, projectID, macros)
+			for _, w := range warns {
+				log.Printf("daemon: flow agent node %s skipped invalid skill during staging: %v", req.SessionID, w)
 			}
-			skillsAddDir = addDir
-			skillsMountDir = mountDir
-			defer func() {
-				if cerr := removeReadOnlyDirTree(skillsAddDir); cerr != nil {
-					log.Printf("daemon: cleanup flow session skills dir %s: %v", skillsAddDir, cerr)
-				}
-			}()
+			if serr != nil {
+				log.Printf("daemon: flow agent node %s stage session skills degraded: %v", req.SessionID, serr)
+			} else {
+				skillsAddDir = addDir
+				skillsMountDir = mountDir
+				defer func() {
+					if cerr := removeReadOnlyDirTree(skillsAddDir); cerr != nil {
+						log.Printf("daemon: cleanup flow session skills dir %s: %v", skillsAddDir, cerr)
+					}
+				}()
+			}
 		}
 	}
 	if createScratch {

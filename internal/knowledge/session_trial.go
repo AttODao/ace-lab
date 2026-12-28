@@ -41,18 +41,7 @@ func MountTrialSkill(runtimeDir, sessionID, skillName, srcDir string) (string, e
 	if err != nil {
 		return "", fmt.Errorf("knowledge: read trial SKILL.md: %w", err)
 	}
-	if !utf8.Valid(data) {
-		return "", fmt.Errorf("%w: trial SKILL.md is not valid UTF-8", ErrInvalidTrialInput)
-	}
-	if bytes.IndexByte(data, 0) >= 0 {
-		return "", fmt.Errorf("%w: trial SKILL.md contains NUL byte", ErrInvalidTrialInput)
-	}
-	if strings.HasPrefix(strings.TrimLeft(strings.TrimPrefix(string(data), "\xef\xbb\xbf"), " \t\r\n"), "#!") {
-		return "", fmt.Errorf("%w: trial SKILL.md must be prose, not a shebang script", ErrInvalidTrialInput)
-	}
-	var report LintReport
-	scanSecretMarkers(srcSkillMD, string(data), &report)
-	if err := report.Err(); err != nil {
+	if err := validateStagedSkillProse(srcSkillMD, data); err != nil {
 		return "", err
 	}
 
@@ -307,31 +296,44 @@ type stagedSkillBundle struct {
 // StageDriverSkillsDir cleanly recreates skillsMountDir with read-only (0444 files, 0555 dirs)
 // valid prose skills collected from vendorSkillsDir and <knowledgeDir>/skills/ matching
 // primaryProjectID (empty project: matches all projects). It copies ONLY regular UTF-8 SKILL.md
-// and optional references/*.md files (rejecting symlinks, NUL bytes, #! shebangs, and secret
-// matches via procutil.ScrubSecrets and secret markers, while ignoring scripts/ and .agents/).
-// When len(macros) > 0, it synthesizes <skillsMountDir>/ace-macros/SKILL.md.
+// and optional references/*.md files (rejecting symlinks, NUL bytes, #! shebangs, and likely
+// secret matches via procutil.ContainsProseSecret and secret markers, while ignoring scripts/
+// and .agents/). When len(macros) > 0, it synthesizes <skillsMountDir>/ace-macros/SKILL.md.
 // Returns the sorted list of staged skill slugs.
 func StageDriverSkillsDir(skillsMountDir, knowledgeDir, vendorSkillsDir, primaryProjectID string, macros []SkillMacroSummary) ([]string, error) {
+	slugs, _, err := stageDriverSkillsDirInternal(skillsMountDir, knowledgeDir, vendorSkillsDir, primaryProjectID, macros, false)
+	return slugs, err
+}
+
+// StageDriverSkillsDirBestEffort stages all valid read-only skills and ace-macros/SKILL.md
+// into skillsMountDir, isolating per-skill validation failures as returned warnings so one
+// malformed legacy skill cannot block staging of healthy skills or session startup.
+func StageDriverSkillsDirBestEffort(skillsMountDir, knowledgeDir, vendorSkillsDir, primaryProjectID string, macros []SkillMacroSummary) ([]string, []error, error) {
+	return stageDriverSkillsDirInternal(skillsMountDir, knowledgeDir, vendorSkillsDir, primaryProjectID, macros, true)
+}
+
+func stageDriverSkillsDirInternal(skillsMountDir, knowledgeDir, vendorSkillsDir, primaryProjectID string, macros []SkillMacroSummary, bestEffort bool) ([]string, []error, error) {
 	if err := validateTrialSegment("skillsMountDir", skillsMountDir, true); err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	absMount, err := filepath.Abs(skillsMountDir)
 	if err != nil {
-		return nil, fmt.Errorf("knowledge: abs skills mount dir: %w", err)
+		return nil, nil, fmt.Errorf("knowledge: abs skills mount dir: %w", err)
 	}
 	if info, lerr := os.Lstat(absMount); lerr == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, fmt.Errorf("%w: skills mount dir %s is a symlink", ErrSymlinkRejected, absMount)
+			return nil, nil, fmt.Errorf("%w: skills mount dir %s is a symlink", ErrSymlinkRejected, absMount)
 		}
 		if !info.IsDir() {
-			return nil, fmt.Errorf("%w: skills mount path %s is not a directory", ErrInvalidTrialInput, absMount)
+			return nil, nil, fmt.Errorf("%w: skills mount path %s is not a directory", ErrInvalidTrialInput, absMount)
 		}
 	} else if !errors.Is(lerr, os.ErrNotExist) {
-		return nil, fmt.Errorf("knowledge: lstat skills mount dir %s: %w", absMount, lerr)
+		return nil, nil, fmt.Errorf("knowledge: lstat skills mount dir %s: %w", absMount, lerr)
 	}
 
 	proj := strings.TrimSpace(primaryProjectID)
 	candidates := make(map[string]stagedSkillBundle)
+	var warnings []error
 
 	vendorDir := strings.TrimSpace(vendorSkillsDir)
 	knowSkillsDir := ""
@@ -340,13 +342,23 @@ func StageDriverSkillsDir(skillsMountDir, knowledgeDir, vendorSkillsDir, primary
 	}
 
 	if vendorDir != "" {
-		if err := collectSkillsForStaging(vendorDir, proj, candidates); err != nil {
-			return nil, err
+		w, cerr := collectSkillsForStaging(vendorDir, proj, candidates, bestEffort)
+		warnings = append(warnings, w...)
+		if cerr != nil {
+			if rerr := makeTreeWritableAndRemove(absMount); rerr != nil {
+				cerr = errors.Join(cerr, rerr)
+			}
+			return nil, warnings, cerr
 		}
 	}
 	if knowSkillsDir != "" && !sameDir(vendorDir, knowSkillsDir) {
-		if err := collectSkillsForStaging(knowSkillsDir, proj, candidates); err != nil {
-			return nil, err
+		w, cerr := collectSkillsForStaging(knowSkillsDir, proj, candidates, bestEffort)
+		warnings = append(warnings, w...)
+		if cerr != nil {
+			if rerr := makeTreeWritableAndRemove(absMount); rerr != nil {
+				cerr = errors.Join(cerr, rerr)
+			}
+			return nil, warnings, cerr
 		}
 	}
 	if len(macros) > 0 {
@@ -356,10 +368,10 @@ func StageDriverSkillsDir(skillsMountDir, knowledgeDir, vendorSkillsDir, primary
 	}
 
 	if err := makeTreeWritableAndRemove(absMount); err != nil {
-		return nil, err
+		return nil, warnings, err
 	}
 	if err := os.MkdirAll(absMount, 0o755); err != nil {
-		return nil, fmt.Errorf("knowledge: mkdir skills mount dir %s: %w", absMount, err)
+		return nil, warnings, fmt.Errorf("knowledge: mkdir skills mount dir %s: %w", absMount, err)
 	}
 
 	slugs := make([]string, 0, len(candidates))
@@ -372,11 +384,11 @@ func StageDriverSkillsDir(skillsMountDir, knowledgeDir, vendorSkillsDir, primary
 		bundle := candidates[slug]
 		dstSkillDir := filepath.Join(absMount, slug)
 		if err := os.MkdirAll(dstSkillDir, 0o755); err != nil {
-			return nil, fmt.Errorf("knowledge: mkdir staged skill dir %s: %w", dstSkillDir, err)
+			return nil, warnings, fmt.Errorf("knowledge: mkdir staged skill dir %s: %w", dstSkillDir, err)
 		}
 		dstSkillMD := filepath.Join(dstSkillDir, "SKILL.md")
 		if err := writeReadOnlyStagedFile(dstSkillMD, bundle.skillMD); err != nil {
-			return nil, err
+			return nil, warnings, err
 		}
 		if len(bundle.refs) > 0 {
 			refKeys := make([]string, 0, len(bundle.refs))
@@ -387,39 +399,47 @@ func StageDriverSkillsDir(skillsMountDir, knowledgeDir, vendorSkillsDir, primary
 			for _, rel := range refKeys {
 				dstRef := filepath.Join(dstSkillDir, "references", filepath.FromSlash(rel))
 				if err := os.MkdirAll(filepath.Dir(dstRef), 0o755); err != nil {
-					return nil, fmt.Errorf("knowledge: mkdir staged references dir %s: %w", filepath.Dir(dstRef), err)
+					return nil, warnings, fmt.Errorf("knowledge: mkdir staged references dir %s: %w", filepath.Dir(dstRef), err)
 				}
 				if err := writeReadOnlyStagedFile(dstRef, bundle.refs[rel]); err != nil {
-					return nil, err
+					return nil, warnings, err
 				}
 			}
 		}
 	}
 
 	if err := chmodDirsBottomUp(absMount, 0o555); err != nil {
-		return nil, err
+		return nil, warnings, err
 	}
-	return slugs, nil
+	return slugs, warnings, nil
 }
 
-func collectSkillsForStaging(rootDir, primaryProjectID string, out map[string]stagedSkillBundle) error {
+func collectSkillsForStaging(rootDir, primaryProjectID string, out map[string]stagedSkillBundle, bestEffort bool) ([]error, error) {
 	rinfo, lerr := os.Lstat(rootDir)
 	if lerr != nil {
 		if errors.Is(lerr, os.ErrNotExist) {
-			return nil
+			return nil, nil
 		}
-		return fmt.Errorf("knowledge: lstat skills dir %s: %w", rootDir, lerr)
+		return nil, fmt.Errorf("knowledge: lstat skills dir %s: %w", rootDir, lerr)
 	}
 	if rinfo.Mode()&os.ModeSymlink != 0 {
-		return fmt.Errorf("%w: skills dir %s is a symlink", ErrSymlinkRejected, rootDir)
+		return nil, fmt.Errorf("%w: skills dir %s is a symlink", ErrSymlinkRejected, rootDir)
 	}
 	if !rinfo.IsDir() {
-		return fmt.Errorf("%w: skills path %s is not a directory", ErrInvalidTrialInput, rootDir)
+		return nil, fmt.Errorf("%w: skills path %s is not a directory", ErrInvalidTrialInput, rootDir)
 	}
 
 	entries, err := os.ReadDir(rootDir)
 	if err != nil {
-		return fmt.Errorf("knowledge: read skills dir %s: %w", rootDir, err)
+		return nil, fmt.Errorf("knowledge: read skills dir %s: %w", rootDir, err)
+	}
+	var warnings []error
+	handleSkillErr := func(serr error) error {
+		if bestEffort {
+			warnings = append(warnings, serr)
+			return nil
+		}
+		return serr
 	}
 	for _, entry := range entries {
 		slug := entry.Name()
@@ -429,10 +449,18 @@ func collectSkillsForStaging(rootDir, primaryProjectID string, out map[string]st
 		skillDir := filepath.Join(rootDir, slug)
 		info, serr := os.Lstat(skillDir)
 		if serr != nil {
-			return fmt.Errorf("knowledge: lstat skill dir %s: %w", skillDir, serr)
+			delete(out, slug)
+			if herr := handleSkillErr(fmt.Errorf("knowledge: lstat skill dir %s: %w", skillDir, serr)); herr != nil {
+				return warnings, herr
+			}
+			continue
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: skill entry %s is a symlink", ErrSymlinkRejected, skillDir)
+			delete(out, slug)
+			if herr := handleSkillErr(fmt.Errorf("%w: skill entry %s is a symlink", ErrSymlinkRejected, skillDir)); herr != nil {
+				return warnings, herr
+			}
+			continue
 		}
 		if !info.IsDir() || strings.HasPrefix(slug, ".") {
 			continue
@@ -444,37 +472,62 @@ func collectSkillsForStaging(rootDir, primaryProjectID string, out map[string]st
 			if errors.Is(merr, os.ErrNotExist) {
 				continue
 			}
-			return fmt.Errorf("knowledge: lstat %s: %w", skillMD, merr)
+			delete(out, slug)
+			if herr := handleSkillErr(fmt.Errorf("knowledge: lstat %s: %w", skillMD, merr)); herr != nil {
+				return warnings, herr
+			}
+			continue
 		}
 		if mdInfo.Mode()&os.ModeSymlink != 0 {
-			return fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, skillMD)
+			delete(out, slug)
+			if herr := handleSkillErr(fmt.Errorf("%w: %s is a symlink", ErrSymlinkRejected, skillMD)); herr != nil {
+				return warnings, herr
+			}
+			continue
 		}
 		if !mdInfo.Mode().IsRegular() {
-			return fmt.Errorf("%w: %s must be a regular file", ErrInvalidTrialInput, skillMD)
+			delete(out, slug)
+			if herr := handleSkillErr(fmt.Errorf("%w: %s must be a regular file", ErrInvalidTrialInput, skillMD)); herr != nil {
+				return warnings, herr
+			}
+			continue
 		}
 		data, rerr := os.ReadFile(skillMD)
 		if rerr != nil {
-			return fmt.Errorf("knowledge: read %s: %w", skillMD, rerr)
+			delete(out, slug)
+			if herr := handleSkillErr(fmt.Errorf("knowledge: read %s: %w", skillMD, rerr)); herr != nil {
+				return warnings, herr
+			}
+			continue
 		}
 		if verr := validateStagedSkillProse(skillMD, data); verr != nil {
-			return verr
+			delete(out, slug)
+			if herr := handleSkillErr(verr); herr != nil {
+				return warnings, herr
+			}
+			continue
 		}
 
 		skillProj := parseSkillFrontmatterProject(string(data))
 		if skillProj != "" && skillProj != primaryProjectID {
+			delete(out, slug)
 			continue
 		}
 
 		refs, rerr := collectSkillReferences(skillDir)
 		if rerr != nil {
-			return rerr
+			delete(out, slug)
+			if herr := handleSkillErr(rerr); herr != nil {
+				return warnings, herr
+			}
+			continue
 		}
 		out[slug] = stagedSkillBundle{
 			skillMD: data,
 			refs:    refs,
 		}
 	}
-	return nil
+	return warnings, nil
 }
 
 func collectSkillReferences(skillDir string) (map[string][]byte, error) {
@@ -552,7 +605,7 @@ func validateStagedSkillProse(path string, data []byte) error {
 	if strings.HasPrefix(strings.TrimLeft(strings.TrimPrefix(text, "\xef\xbb\xbf"), " \t\r\n"), "#!") {
 		return fmt.Errorf("%w: %s must be prose, not a shebang script", ErrInvalidTrialInput, path)
 	}
-	if procutil.ScrubSecrets(text) != text {
+	if procutil.ContainsProseSecret(text) {
 		return fmt.Errorf("%w: %s matched secret redaction pattern", ErrSecretMarkerFound, path)
 	}
 	var report LintReport

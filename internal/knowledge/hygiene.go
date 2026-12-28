@@ -671,8 +671,9 @@ var (
 )
 
 // LintAutoKnowledgeContent validates auto-generated knowledge prose before persistence.
-// It rejects non-UTF-8/NUL bytes, secret matches (via procutil.ScrubSecrets and secret markers),
-// prompt-boundary XML/HTML tags, external HTTP(S) URLs, and download/pipe-to-shell commands.
+// It rejects non-UTF-8/NUL bytes, likely credential matches (via procutil.ContainsProseSecret
+// and secret markers), prompt-boundary XML/HTML tags, external HTTP(S) URLs, and
+// download/pipe-to-shell commands.
 func LintAutoKnowledgeContent(text string) error {
 	if !utf8.ValidString(text) {
 		return errors.New("knowledge: auto-knowledge content is not valid UTF-8")
@@ -680,7 +681,7 @@ func LintAutoKnowledgeContent(text string) error {
 	if strings.ContainsRune(text, 0) {
 		return errors.New("knowledge: auto-knowledge content contains NUL byte")
 	}
-	if procutil.ScrubSecrets(text) != text {
+	if procutil.ContainsProseSecret(text) {
 		return fmt.Errorf("%w: auto-knowledge content matched secret redaction pattern", ErrSecretMarkerFound)
 	}
 	var report LintReport

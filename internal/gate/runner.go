@@ -5023,12 +5023,15 @@ type ConsolidationRequest struct {
 	DryRun       bool
 }
 
+const maxConsolidationAdjudicateBatches = 5
+
 // ConsolidationReport summarizes all 4 phases of RunSleepTimeConsolidation.
 type ConsolidationReport struct {
 	DryRun                  bool               `json:"dry_run"`
 	Scope                   string             `json:"scope"`
 	GlobalEpoch             int64              `json:"global_epoch"`
 	ProjectEpoch            int64              `json:"project_epoch,omitempty"`
+	SyncedDiskItems         int                `json:"synced_disk_items,omitempty"`
 	InitialPendingProposals int                `json:"initial_pending_proposals"`
 	InitialActiveItems      int                `json:"initial_active_items"`
 	InitialActiveMacros     int                `json:"initial_active_macros"`
@@ -5051,9 +5054,11 @@ type consolidationScopeTarget struct {
 }
 
 // RunSleepTimeConsolidation executes the 4-phase sleep-time learning consolidation pipeline:
-//   - Phase 1 (Orient): load current epochs and initial pending/active counts.
+//   - Phase 1 (Orient): backfill pre-existing on-disk knowledge into knowledge_items (when !DryRun),
+//     then load current epochs and initial pending/active counts.
 //   - Phase 2 (Gather Signal): run ReflectFromHistory and MineToolMacros.
-//   - Phase 3 (Consolidate): run ProposalAdjudicator when AutoAdjudicate is enabled and !DryRun.
+//   - Phase 3 (Consolidate): drain pending proposals via ProposalAdjudicator in bounded batches
+//     when AutoAdjudicate is enabled and !DryRun.
 //   - Phase 4 (Prune & Index): archive stale/dead-path-grounding/harmful unpinned auto items
 //     and stale unpinned auto tool_macros, then purge expired archived tombstones after 2*idleEpochs.
 //
@@ -5080,6 +5085,25 @@ func RunSleepTimeConsolidation(
 	}
 
 	// Phase 1: Orient.
+	repoRoot := strings.TrimSpace(req.RepoRoot)
+	if repoRoot == "" && projectID != "" {
+		var rerr error
+		repoRoot, rerr = resolveProjectRoot(ctx, ApplyProposalDeps{
+			Store:             deps.Store,
+			ProjectRootLookup: deps.ProjectRootLookup,
+		}, projectID)
+		if rerr != nil {
+			return ConsolidationReport{}, rerr
+		}
+	}
+	var syncedDiskItems int
+	if !req.DryRun {
+		var serr error
+		syncedDiskItems, serr = syncDiskKnowledgeToLedger(ctx, deps, projectID, repoRoot)
+		if serr != nil {
+			return ConsolidationReport{}, fmt.Errorf("gate: sync disk knowledge to ledger: %w", serr)
+		}
+	}
 	globalEpoch, err := deps.Store.GetActivityEpoch(ctx, "global")
 	if err != nil {
 		return ConsolidationReport{}, fmt.Errorf("gate: orient global epoch: %w", err)
@@ -5089,16 +5113,6 @@ func RunSleepTimeConsolidation(
 		projectEpoch, err = deps.Store.GetActivityEpoch(ctx, scope)
 		if err != nil {
 			return ConsolidationReport{}, fmt.Errorf("gate: orient project epoch (%s): %w", scope, err)
-		}
-	}
-	repoRoot := strings.TrimSpace(req.RepoRoot)
-	if repoRoot == "" && projectID != "" {
-		repoRoot, err = resolveProjectRoot(ctx, ApplyProposalDeps{
-			Store:             deps.Store,
-			ProjectRootLookup: deps.ProjectRootLookup,
-		}, projectID)
-		if err != nil {
-			return ConsolidationReport{}, err
 		}
 	}
 
@@ -5120,6 +5134,7 @@ func RunSleepTimeConsolidation(
 		Scope:                   scope,
 		GlobalEpoch:             globalEpoch,
 		ProjectEpoch:            projectEpoch,
+		SyncedDiskItems:         syncedDiskItems,
 		InitialPendingProposals: len(pendingProps),
 		InitialActiveItems:      len(initItems),
 		InitialActiveMacros:     len(initMacros),
@@ -5187,12 +5202,36 @@ func RunSleepTimeConsolidation(
 	}
 
 	// Phase 3: Consolidate (ProposalAdjudicator when AutoAdjudicate enabled && !DryRun).
+	// Drain pre-existing pending backlogs in bounded batches, stopping immediately if a batch
+	// makes zero progress or returns fewer proposals than the batch size.
 	if lcfg.AutoAdjudicate && !req.DryRun && deps.Adjudicator != nil {
-		adjRep, aerr := deps.Adjudicator.Adjudicate(ctx, projectID)
-		if aerr != nil {
-			return report, aerr
+		batchLimit := deps.Adjudicator.MaxAdjudicateBatch
+		if batchLimit <= 0 {
+			batchLimit = DefaultMaxAdjudicateBatch
 		}
-		report.Adjudication = adjRep
+		for batchIdx := 0; batchIdx < maxConsolidationAdjudicateBatches; batchIdx++ {
+			adjRep, aerr := deps.Adjudicator.Adjudicate(ctx, projectID)
+			if aerr != nil {
+				return report, aerr
+			}
+			if adjRep.SessionID != "" {
+				report.Adjudication.SessionID = adjRep.SessionID
+			}
+			report.Adjudication.Inspected += adjRep.Inspected
+			report.Adjudication.Applied += adjRep.Applied
+			report.Adjudication.Revived += adjRep.Revived
+			report.Adjudication.Superseded += adjRep.Superseded
+			report.Adjudication.Rejected += adjRep.Rejected
+			report.Adjudication.DeferredHuman += adjRep.DeferredHuman
+			report.Adjudication.DeferredDirty += adjRep.DeferredDirty
+			report.Adjudication.OmittedByCritic += adjRep.OmittedByCritic
+			report.Adjudication.AppliedProposalIDs = append(report.Adjudication.AppliedProposalIDs, adjRep.AppliedProposalIDs...)
+
+			progress := adjRep.Applied + adjRep.Revived + adjRep.Superseded + adjRep.Rejected + adjRep.DeferredHuman + adjRep.DeferredDirty
+			if adjRep.Inspected == 0 || adjRep.Inspected < batchLimit || progress == 0 || adjRep.OmittedByCritic >= adjRep.Inspected {
+				break
+			}
+		}
 	}
 
 	// Phase 4: Prune & Index.
@@ -5484,4 +5523,672 @@ func countExpiredArchivedKnowledgeItems(ctx context.Context, store *db.Store, sc
 		return 0, fmt.Errorf("gate: count expired archived knowledge_items (%s): %w", scope, err)
 	}
 	return count, nil
+}
+
+var diskFactCommentRE = regexp.MustCompile(`<!--\s*ace-fact:[^>]*-->[ \t]*`)
+
+type ledgerSyncState struct {
+	store             *db.Store
+	nowUnix           int64
+	existingByScope   map[string]map[string]bool
+	epochByScope      map[string]int64
+	registeredProjSet map[string]bool
+}
+
+func (s *ledgerSyncState) hasContentSHA(ctx context.Context, scope, contentSHA string) (bool, error) {
+	shas, loaded := s.existingByScope[scope]
+	if !loaded {
+		shas = make(map[string]bool)
+		rows, err := s.store.Reader().QueryContext(ctx,
+			`SELECT content_sha256 FROM knowledge_items WHERE scope = ?;`, scope,
+		)
+		if err != nil {
+			return false, fmt.Errorf("gate: query knowledge_items sha (%s): %w", scope, err)
+		}
+		for rows.Next() {
+			var h string
+			if serr := rows.Scan(&h); serr != nil {
+				cerr := rows.Close()
+				return false, errors.Join(fmt.Errorf("gate: scan knowledge_items sha: %w", serr), cerr)
+			}
+			if h != "" {
+				shas[h] = true
+			}
+		}
+		if rerr := rows.Err(); rerr != nil {
+			cerr := rows.Close()
+			return false, errors.Join(fmt.Errorf("gate: iterate knowledge_items sha: %w", rerr), cerr)
+		}
+		if cerr := rows.Close(); cerr != nil {
+			return false, fmt.Errorf("gate: close knowledge_items sha rows: %w", cerr)
+		}
+		s.existingByScope[scope] = shas
+	}
+	return shas[contentSHA], nil
+}
+
+func (s *ledgerSyncState) scopeEpoch(ctx context.Context, scope string) (int64, error) {
+	if ep, ok := s.epochByScope[scope]; ok {
+		return ep, nil
+	}
+	ep, err := s.store.GetActivityEpoch(ctx, scope)
+	if err != nil {
+		return 0, fmt.Errorf("gate: get activity epoch (%s): %w", scope, err)
+	}
+	s.epochByScope[scope] = ep
+	return ep, nil
+}
+
+func (s *ledgerSyncState) upsertIfMissing(ctx context.Context, item db.KnowledgeItem, allowActiveRefresh bool) (bool, error) {
+	if existing, err := s.store.GetKnowledgeItem(ctx, item.ID); err == nil {
+		originFlippedConfig := (existing.Origin == "config") != (item.Origin == "config")
+		if allowActiveRefresh && existing.Status == "active" && (existing.ContentSHA256 != item.ContentSHA256 || originFlippedConfig) {
+			item.Status = "active"
+			if item.Origin == "config" {
+				item.Pinned = true
+			} else if !originFlippedConfig {
+				item.Pinned = existing.Pinned
+				item.Origin = existing.Origin
+			}
+			item.SourceProposalID = existing.SourceProposalID
+			item.CreatedEpoch = existing.CreatedEpoch
+			item.CreatedAt = existing.CreatedAt
+			item.UpdatedAt = s.nowUnix
+			if uerr := s.store.UpsertKnowledgeItem(ctx, item); uerr != nil {
+				return false, fmt.Errorf("gate: refresh knowledge_item %s: %w", item.ID, uerr)
+			}
+			if shas, ok := s.existingByScope[item.Scope]; ok {
+				shas[item.ContentSHA256] = true
+			}
+			return true, nil
+		}
+		return false, nil
+	} else if !errors.Is(err, db.ErrKnowledgeItemNotFound) {
+		return false, fmt.Errorf("gate: check knowledge_item %s: %w", item.ID, err)
+	}
+	hasSHA, err := s.hasContentSHA(ctx, item.Scope, item.ContentSHA256)
+	if err != nil {
+		return false, err
+	}
+	if hasSHA {
+		return false, nil
+	}
+	ep, err := s.scopeEpoch(ctx, item.Scope)
+	if err != nil {
+		return false, err
+	}
+	item.Status = "active"
+	item.CreatedEpoch = ep
+	item.CreatedAt = s.nowUnix
+	item.UpdatedAt = s.nowUnix
+	if err := s.store.UpsertKnowledgeItem(ctx, item); err != nil {
+		return false, fmt.Errorf("gate: backfill knowledge_item %s: %w", item.ID, err)
+	}
+	s.existingByScope[item.Scope][item.ContentSHA256] = true
+	return true, nil
+}
+
+// SyncDiskKnowledgeToLedger idempotently backfills pre-existing on-disk knowledge
+// (global facts.md, rules/*.md, skills/*/SKILL.md, and registered projects' .ace/facts.md)
+// into knowledge_items without clobbering existing active counters or archived tombstones.
+func SyncDiskKnowledgeToLedger(ctx context.Context, deps ConsolidationDeps) (int, error) {
+	return syncDiskKnowledgeToLedger(ctx, deps, "", "")
+}
+
+func syncDiskKnowledgeToLedger(ctx context.Context, deps ConsolidationDeps, filterProjectID, repoRootOverride string) (int, error) {
+	if deps.Store == nil {
+		return 0, errors.New("gate: nil db store")
+	}
+	clk := deps.Clock
+	if clk == nil {
+		clk = config.RealClock{}
+	}
+	projs, err := listRegisteredProjects(ctx, deps.Store)
+	if err != nil {
+		return 0, err
+	}
+	regSet := make(map[string]bool, len(projs))
+	for _, p := range projs {
+		regSet[p.id] = true
+	}
+	state := &ledgerSyncState{
+		store:             deps.Store,
+		nowUnix:           clk.Now().Unix(),
+		existingByScope:   make(map[string]map[string]bool),
+		epochByScope:      make(map[string]int64),
+		registeredProjSet: regSet,
+	}
+
+	total := 0
+	filterPID := strings.TrimSpace(filterProjectID)
+	knowDir := strings.TrimSpace(deps.KnowledgeDir)
+	if filterPID == "" && knowDir != "" {
+		if okDir, derr := isNonSymlinkDir(knowDir); derr != nil {
+			return total, derr
+		} else if okDir {
+			data, okFile, ferr := readRegularNonSymlinkFile(filepath.Join(knowDir, knowledge.GlobalFactsFileName))
+			if ferr != nil {
+				return total, ferr
+			}
+			if okFile {
+				n, serr := syncDiskFactsContent(ctx, state, string(data), "global", nil, knowledge.GlobalFactsFileName)
+				if serr != nil {
+					return total, serr
+				}
+				total += n
+			}
+		}
+	}
+
+	nRules, rerr := syncDiskRulesDirs(ctx, state, knowDir, strings.TrimSpace(deps.ConfigDir), filterPID)
+	if rerr != nil {
+		return total, rerr
+	}
+	total += nRules
+
+	nSkills, serr := syncDiskSkillsDir(ctx, state, knowDir, filterPID)
+	if serr != nil {
+		return total, serr
+	}
+	total += nSkills
+
+	applyDeps := ApplyProposalDeps{Store: deps.Store, ProjectRootLookup: deps.ProjectRootLookup}
+	for _, p := range projs {
+		if filterPID != "" && p.id != filterPID {
+			continue
+		}
+		root := strings.TrimSpace(p.rootPath)
+		if filterPID != "" && strings.TrimSpace(repoRootOverride) != "" {
+			root = strings.TrimSpace(repoRootOverride)
+		} else if deps.ProjectRootLookup != nil {
+			if resolved, lerr := resolveProjectRoot(ctx, applyDeps, p.id); lerr != nil {
+				return total, lerr
+			} else if resolved != "" {
+				root = resolved
+			}
+		}
+		if root == "" {
+			continue
+		}
+		rawFacts, okFile, rerr := readProjectFactsFileSafe(root)
+		if rerr != nil {
+			return total, rerr
+		}
+		if !okFile {
+			continue
+		}
+		pid := p.id
+		n, ferr := syncDiskFactsContent(ctx, state, rawFacts, "project:"+pid, &pid, knowledge.FactsFileRelPath)
+		if ferr != nil {
+			return total, ferr
+		}
+		total += n
+	}
+	return total, nil
+}
+
+func isNonSymlinkDir(dir string) (bool, error) {
+	if strings.TrimSpace(dir) == "" {
+		return false, nil
+	}
+	fi, err := os.Lstat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, nil
+		}
+		return false, fmt.Errorf("gate: lstat dir %s: %w", dir, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		return false, nil
+	}
+	return true, nil
+}
+
+func readRegularNonSymlinkFile(path string) ([]byte, bool, error) {
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("gate: lstat file %s: %w", path, err)
+	}
+	if fi.Mode()&os.ModeSymlink != 0 || !fi.Mode().IsRegular() {
+		return nil, false, nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil, false, nil
+		}
+		return nil, false, fmt.Errorf("gate: read file %s: %w", path, err)
+	}
+	return data, true, nil
+}
+
+func readProjectFactsFileSafe(projectRoot string) (content string, ok bool, retErr error) {
+	absRoot, err := filepath.Abs(projectRoot)
+	if err != nil {
+		return "", false, fmt.Errorf("gate: abs project root %s: %w", projectRoot, err)
+	}
+	st, err := os.Stat(absRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("gate: stat project root %s: %w", absRoot, err)
+	}
+	if !st.IsDir() {
+		return "", false, nil
+	}
+	root, err := os.OpenRoot(absRoot)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("gate: open project root %s: %w", absRoot, err)
+	}
+	defer func() {
+		if cerr := root.Close(); cerr != nil {
+			retErr = errors.Join(retErr, fmt.Errorf("gate: close project root %s: %w", absRoot, cerr))
+		}
+	}()
+	aceInfo, err := root.Lstat(".ace")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("gate: lstat %s/.ace: %w", absRoot, err)
+	}
+	if aceInfo.Mode()&os.ModeSymlink != 0 || !aceInfo.IsDir() {
+		return "", false, nil
+	}
+	factsInfo, err := root.Lstat(knowledge.FactsFileRelPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("gate: lstat %s/%s: %w", absRoot, knowledge.FactsFileRelPath, err)
+	}
+	if factsInfo.Mode()&os.ModeSymlink != 0 || !factsInfo.Mode().IsRegular() {
+		return "", false, nil
+	}
+	data, err := root.ReadFile(knowledge.FactsFileRelPath)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return "", false, nil
+		}
+		return "", false, fmt.Errorf("gate: read %s/%s: %w", absRoot, knowledge.FactsFileRelPath, err)
+	}
+	return string(data), true, nil
+}
+
+func sameDiskDir(a, b string) bool {
+	if strings.TrimSpace(a) == "" || strings.TrimSpace(b) == "" {
+		return false
+	}
+	absA, errA := filepath.Abs(a)
+	absB, errB := filepath.Abs(b)
+	if errA != nil || errB != nil {
+		return filepath.Clean(a) == filepath.Clean(b)
+	}
+	return filepath.Clean(absA) == filepath.Clean(absB)
+}
+
+func syncDiskFactsContent(ctx context.Context, state *ledgerSyncState, raw string, scope string, projectID *string, storageRef string) (int, error) {
+	synced := 0
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	for _, line := range strings.Split(norm, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if !strings.HasPrefix(trimmed, "- ") {
+			continue
+		}
+		withoutComment := diskFactCommentRE.ReplaceAllString(trimmed, "")
+		afterBullet, ok := strings.CutPrefix(strings.TrimSpace(withoutComment), "- ")
+		if !ok {
+			continue
+		}
+		body := strings.TrimSpace(afterBullet)
+		if body == "" {
+			continue
+		}
+		canonical := "- " + body
+		contentSHA := sha256HexFull(canonical)
+		itemID := "fact:" + contentSHA[:16]
+
+		text, meta := knowledge.ParseStructuredFactLine(canonical)
+		title := procutil.TruncateUTF8Bytes(strings.TrimSpace(text), 120)
+		if title == "" {
+			title = procutil.TruncateUTF8Bytes(body, 120)
+		}
+		cue := strings.TrimSpace(meta.Cue)
+		itemKind := "always_on_fact"
+		cueJSON := "[]"
+		if cue != "" {
+			if knowledge.IsPathGatedFactCue(cue) {
+				itemKind = "path_gated_fact"
+			}
+			cueBytes, merr := json.Marshal([]string{cue})
+			if merr != nil {
+				return synced, fmt.Errorf("gate: marshal disk fact cue %s: %w", itemID, merr)
+			}
+			cueJSON = string(cueBytes)
+		}
+		anchorSrc := strings.TrimSpace(text)
+		if cue != "" {
+			anchorSrc += " " + cue
+		}
+		anchors := knowledge.ExtractAnchorTokens(anchorSrc)
+		if anchors == nil {
+			anchors = []string{}
+		}
+		anchorBytes, merr := json.Marshal(anchors)
+		if merr != nil {
+			return synced, fmt.Errorf("gate: marshal disk fact anchors %s: %w", itemID, merr)
+		}
+		inserted, uerr := state.upsertIfMissing(ctx, db.KnowledgeItem{
+			ID:               itemID,
+			Scope:            scope,
+			ProjectID:        projectID,
+			ItemKind:         itemKind,
+			Origin:           "manual",
+			StorageRef:       storageRef,
+			ContentSHA256:    contentSHA,
+			Title:            title,
+			Content:          canonical,
+			CueOrPathsJSON:   cueJSON,
+			AnchorTokensJSON: string(anchorBytes),
+			Pinned:           strings.EqualFold(strings.TrimSpace(meta.Kind), "invariant"),
+		}, false)
+		if uerr != nil {
+			return synced, uerr
+		}
+		if inserted {
+			synced++
+		}
+	}
+	return synced, nil
+}
+
+func syncDiskRulesDirs(ctx context.Context, state *ledgerSyncState, knowledgeDir, configDir, filterProjectID string) (int, error) {
+	seen := make(map[string]bool)
+	synced := 0
+	type ruleSource struct {
+		dir      string
+		isConfig bool
+	}
+	sources := []ruleSource{{dir: knowledgeDir, isConfig: false}}
+	if configDir != "" && !sameDiskDir(knowledgeDir, configDir) {
+		sources = append(sources, ruleSource{dir: configDir, isConfig: true})
+	}
+	for _, src := range sources {
+		if src.dir == "" {
+			continue
+		}
+		okBase, berr := isNonSymlinkDir(src.dir)
+		if berr != nil {
+			return synced, berr
+		}
+		if !okBase {
+			continue
+		}
+		rulesDir := filepath.Join(src.dir, "rules")
+		okRulesDir, rerr := isNonSymlinkDir(rulesDir)
+		if rerr != nil {
+			return synced, rerr
+		}
+		if !okRulesDir {
+			continue
+		}
+		entries, err := os.ReadDir(rulesDir)
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+			return synced, fmt.Errorf("gate: read rules dir %s: %w", rulesDir, err)
+		}
+		names := make([]string, 0, len(entries))
+		for _, e := range entries {
+			if e.IsDir() || !strings.HasSuffix(e.Name(), ".md") {
+				continue
+			}
+			names = append(names, e.Name())
+		}
+		sort.Strings(names)
+		for _, name := range names {
+			if seen[name] {
+				continue
+			}
+			fullPath := filepath.Join(rulesDir, name)
+			data, okFile, ferr := readRegularNonSymlinkFile(fullPath)
+			if ferr != nil {
+				return synced, ferr
+			}
+			if !okFile {
+				continue
+			}
+			seen[name] = true
+			raw := string(data)
+			if strings.TrimSpace(raw) == "" {
+				continue
+			}
+			ruleName := strings.TrimSuffix(name, ".md")
+			doc := knowledge.ParseRuleFrontmatter(ruleName, raw)
+			scope := "global"
+			var projPtr *string
+			if doc.ProjectID != "" {
+				if !state.registeredProjSet[doc.ProjectID] {
+					continue
+				}
+				if filterProjectID != "" && doc.ProjectID != filterProjectID {
+					continue
+				}
+				pid := doc.ProjectID
+				scope = "project:" + pid
+				projPtr = &pid
+			} else if filterProjectID != "" {
+				continue
+			}
+			itemKind := "always_on_rule"
+			cueJSON := "[]"
+			if len(doc.Paths) > 0 {
+				itemKind = "path_gated_rule"
+				cueBytes, merr := json.Marshal(doc.Paths)
+				if merr != nil {
+					return synced, fmt.Errorf("gate: marshal disk rule paths %s: %w", name, merr)
+				}
+				cueJSON = string(cueBytes)
+			}
+			origin := "manual"
+			pinned := true
+			if src.isConfig {
+				origin = "config"
+			} else if strings.EqualFold(parseDiskFrontmatterField(raw, "origin"), "auto") {
+				origin = "auto_adjudicated"
+				pinned = false
+			}
+			anchors := knowledge.ExtractAnchorTokens(doc.Body + " " + strings.Join(doc.Paths, " "))
+			if anchors == nil {
+				anchors = []string{}
+			}
+			anchorBytes, merr := json.Marshal(anchors)
+			if merr != nil {
+				return synced, fmt.Errorf("gate: marshal disk rule anchors %s: %w", name, merr)
+			}
+			slashName := filepath.ToSlash(name)
+			inserted, uerr := state.upsertIfMissing(ctx, db.KnowledgeItem{
+				ID:               "rule:" + slashName,
+				Scope:            scope,
+				ProjectID:        projPtr,
+				ItemKind:         itemKind,
+				Origin:           origin,
+				StorageRef:       "rules/" + slashName,
+				ContentSHA256:    sha256HexFull(raw),
+				Title:            procutil.TruncateUTF8Bytes(extractMarkdownHeadingTitle(doc.Body, ruleName), 120),
+				Content:          raw,
+				CueOrPathsJSON:   cueJSON,
+				AnchorTokensJSON: string(anchorBytes),
+				Pinned:           pinned,
+			}, true)
+			if uerr != nil {
+				return synced, uerr
+			}
+			if inserted {
+				synced++
+			}
+		}
+	}
+	return synced, nil
+}
+
+func syncDiskSkillsDir(ctx context.Context, state *ledgerSyncState, knowledgeDir, filterProjectID string) (int, error) {
+	if knowledgeDir == "" {
+		return 0, nil
+	}
+	okKnow, kerr := isNonSymlinkDir(knowledgeDir)
+	if kerr != nil || !okKnow {
+		return 0, kerr
+	}
+	skillsDir := filepath.Join(knowledgeDir, "skills")
+	okSkills, serr := isNonSymlinkDir(skillsDir)
+	if serr != nil || !okSkills {
+		return 0, serr
+	}
+	entries, err := os.ReadDir(skillsDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("gate: read skills dir %s: %w", skillsDir, err)
+	}
+	synced := 0
+	for _, e := range entries {
+		slug := e.Name()
+		if slug == "scripts" || slug == ".agents" || strings.HasPrefix(slug, ".") {
+			continue
+		}
+		skillDir := filepath.Join(skillsDir, slug)
+		okDir, derr := isNonSymlinkDir(skillDir)
+		if derr != nil {
+			return synced, derr
+		}
+		if !okDir {
+			continue
+		}
+		skillPath := filepath.Join(skillDir, "SKILL.md")
+		data, okFile, rerr := readRegularNonSymlinkFile(skillPath)
+		if rerr != nil {
+			return synced, rerr
+		}
+		if !okFile {
+			continue
+		}
+		raw := string(data)
+		if strings.TrimSpace(raw) == "" {
+			continue
+		}
+		doc := knowledge.ParseRuleFrontmatter(slug, raw)
+		scope := "global"
+		var projPtr *string
+		if doc.ProjectID != "" {
+			if !state.registeredProjSet[doc.ProjectID] {
+				continue
+			}
+			if filterProjectID != "" && doc.ProjectID != filterProjectID {
+				continue
+			}
+			pid := doc.ProjectID
+			scope = "project:" + pid
+			projPtr = &pid
+		} else if filterProjectID != "" {
+			continue
+		}
+		title := parseDiskFrontmatterField(raw, "name")
+		if title == "" {
+			title = extractMarkdownHeadingTitle(doc.Body, slug)
+		}
+		anchors := knowledge.ExtractAnchorTokens(slug + " " + doc.Body)
+		if anchors == nil {
+			anchors = []string{}
+		}
+		anchorBytes, merr := json.Marshal(anchors)
+		if merr != nil {
+			return synced, fmt.Errorf("gate: marshal disk skill anchors %s: %w", slug, merr)
+		}
+		inserted, uerr := state.upsertIfMissing(ctx, db.KnowledgeItem{
+			ID:               "skill:" + slug,
+			Scope:            scope,
+			ProjectID:        projPtr,
+			ItemKind:         "skill",
+			Origin:           "manual",
+			StorageRef:       "skills/" + slug + "/SKILL.md",
+			ContentSHA256:    sha256HexFull(raw),
+			Title:            procutil.TruncateUTF8Bytes(title, 120),
+			Content:          raw,
+			CueOrPathsJSON:   "[]",
+			AnchorTokensJSON: string(anchorBytes),
+			Pinned:           true,
+		}, true)
+		if uerr != nil {
+			return synced, uerr
+		}
+		if inserted {
+			synced++
+		}
+	}
+	return synced, nil
+}
+
+func parseDiskFrontmatterField(raw, key string) string {
+	norm := strings.ReplaceAll(raw, "\r\n", "\n")
+	if !strings.HasPrefix(norm, "---\n") {
+		return ""
+	}
+	rest := norm[len("---\n"):]
+	endIdx := strings.Index(rest, "\n---\n")
+	if endIdx < 0 {
+		if strings.HasSuffix(rest, "\n---") {
+			endIdx = len(rest) - len("\n---")
+		} else {
+			return ""
+		}
+	}
+	prefix := strings.ToLower(strings.TrimSpace(key)) + ":"
+	for _, line := range strings.Split(rest[:endIdx], "\n") {
+		if strings.TrimLeft(line, " \t") != line {
+			continue
+		}
+		trimmed := strings.TrimSpace(line)
+		if len(trimmed) < len(prefix) || !strings.EqualFold(trimmed[:len(prefix)], prefix) {
+			continue
+		}
+		val := strings.TrimSpace(trimmed[len(prefix):])
+		if val == "" {
+			return ""
+		}
+		if val[0] == '"' || val[0] == '\'' {
+			q := val[0]
+			if end := strings.IndexByte(val[1:], q); end >= 0 {
+				return strings.TrimSpace(val[1 : 1+end])
+			}
+			return strings.TrimSpace(strings.Trim(val, string(q)))
+		}
+		if idx := strings.Index(val, " #"); idx >= 0 {
+			val = strings.TrimSpace(val[:idx])
+		}
+		return val
+	}
+	return ""
+}
+
+func extractMarkdownHeadingTitle(body, fallback string) string {
+	norm := strings.ReplaceAll(body, "\r\n", "\n")
+	for _, line := range strings.Split(norm, "\n") {
+		trimmed := strings.TrimSpace(line)
+		if strings.HasPrefix(trimmed, "# ") {
+			if title := strings.TrimSpace(strings.TrimPrefix(trimmed, "# ")); title != "" {
+				return title
+			}
+		}
+	}
+	return fallback
 }

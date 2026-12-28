@@ -4146,3 +4146,152 @@ func TestIsPathGatedFactCue(t *testing.T) {
 		t.Fatalf("path-gated facts leaked into staticFacts:\n%s", staticFacts)
 	}
 }
+
+func TestProseSecretAndBestEffortSkillStaging(t *testing.T) {
+	// 1. Benign documentation prose mentioning Bearer / token placeholders must pass LintAutoKnowledgeContent.
+	benignSamples := []string{
+		"Authenticate requests using Bearer or session cookie headers.",
+		"Pass Authorization: Bearer $TOKEN when probing authenticated endpoints.",
+		"Mask Authorization: Bearer *** in operator runbooks.",
+		"Never hardcode --token $API_TOKEN or user:pass@example.invalid in committed configs.",
+	}
+	for _, sample := range benignSamples {
+		if err := knowledge.LintAutoKnowledgeContent(sample); err != nil {
+			t.Fatalf("LintAutoKnowledgeContent(%q) unexpectedly failed: %v", sample, err)
+		}
+	}
+	// Real Bearer token credentials must still be rejected fail-closed.
+	for _, realSecret := range []string{
+		"Use Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signatureval",
+		"Use Authorization: Bearer abcdef1234567890",
+	} {
+		if err := knowledge.LintAutoKnowledgeContent(realSecret); !errors.Is(err, knowledge.ErrSecretMarkerFound) {
+			t.Fatalf("LintAutoKnowledgeContent(%q) = %v, want ErrSecretMarkerFound", realSecret, err)
+		}
+	}
+
+	// 2. StageDriverSkillsDir accepts benign prose skills and rejects real Bearer secrets.
+	knowDir := t.TempDir()
+	writeSkillFile := func(slug, body string) {
+		t.Helper()
+		dir := filepath.Join(knowDir, "skills", slug)
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatalf("mkdir skill %s: %v", slug, err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "SKILL.md"), []byte(body), 0o644); err != nil {
+			t.Fatalf("write skill %s: %v", slug, err)
+		}
+	}
+	writeSkillFile("benign-auth", "---\nname: benign-auth\ndescription: Auth docs\n---\n# Auth\nSupport Bearer or cookie auth; use Bearer $TOKEN and redact as Bearer ***.\n")
+	writeSkillFile("bad-secret", "---\nname: bad-secret\ndescription: Leaked key\n---\n# Bad\nAuthorization: Bearer abcdef1234567890\n")
+	writeSkillFile("bad-shebang", "#!/bin/sh\necho nope\n")
+
+	strictMount := filepath.Join(t.TempDir(), "strict-mount")
+	unlockTreeForCleanup(t, strictMount)
+	if _, err := knowledge.StageDriverSkillsDir(strictMount, knowDir, "", "", nil); err == nil {
+		t.Fatal("StageDriverSkillsDir expected error when malformed sibling skills exist, got nil")
+	}
+
+	// 3. StageDriverSkillsDirBestEffort isolates malformed skills into warnings while staging healthy skills + ace-macros.
+	bestMount := filepath.Join(t.TempDir(), "best-mount")
+	unlockTreeForCleanup(t, bestMount)
+	macros := []knowledge.SkillMacroSummary{{
+		Name:        "gate:fmt-check",
+		Description: "Verify gofmt cleanliness",
+		Runner:      "shell",
+		Origin:      "config",
+	}}
+	staged, warnings, err := knowledge.StageDriverSkillsDirBestEffort(bestMount, knowDir, "", "", macros)
+	if err != nil {
+		t.Fatalf("StageDriverSkillsDirBestEffort unexpected fatal err: %v", err)
+	}
+	if !slices.Equal(staged, []string{"ace-macros", "benign-auth"}) {
+		t.Fatalf("staged slugs = %v, want [ace-macros benign-auth]", staged)
+	}
+	if len(warnings) != 2 {
+		t.Fatalf("warnings len = %d (%v), want 2", len(warnings), warnings)
+	}
+	for _, skippedSlug := range []string{"bad-secret", "bad-shebang"} {
+		if _, serr := os.Stat(filepath.Join(bestMount, skippedSlug)); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("malformed skill %q should not be staged, stat err=%v", skippedSlug, serr)
+		}
+	}
+	benignMD := filepath.Join(bestMount, "benign-auth", "SKILL.md")
+	info, serr := os.Stat(benignMD)
+	if serr != nil {
+		t.Fatalf("stat staged benign-auth SKILL.md: %v", serr)
+	}
+	if info.Mode().Perm() != 0o444 {
+		t.Fatalf("staged benign-auth mode = %04o, want 0444", info.Mode().Perm())
+	}
+	if _, serr := os.Stat(filepath.Join(bestMount, "ace-macros", "SKILL.md")); serr != nil {
+		t.Fatalf("stat staged ace-macros SKILL.md: %v", serr)
+	}
+
+	// 4. Parity: WriteSkillWithOptions and MountTrialSkill use prose-aware ContainsProseSecret.
+	curateKnow := t.TempDir()
+	benignSkillDoc := "---\nname: auth-prose\ndescription: When documenting auth headers.\n---\n# Auth Prose\nUse Bearer or cookie auth; pass Bearer $TOKEN and redact as Bearer ***.\n"
+	if _, err := knowledge.WriteSkillWithOptions(curateKnow, "", "auth-prose", benignSkillDoc, knowledge.LinterOptions{}); err != nil {
+		t.Fatalf("WriteSkillWithOptions(benign Bearer prose) failed: %v", err)
+	}
+	badSkillDoc := "---\nname: bad-curate\ndescription: When leaking a token.\n---\n# Bad\nAuthorization: Bearer abcdef1234567890\n"
+	if _, err := knowledge.WriteSkillWithOptions(curateKnow, "", "bad-curate", badSkillDoc, knowledge.LinterOptions{}); !errors.Is(err, knowledge.ErrSecretMarkerFound) {
+		t.Fatalf("WriteSkillWithOptions(real Bearer) = %v, want ErrSecretMarkerFound", err)
+	}
+
+	trialRt := t.TempDir()
+	trialBenignSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(trialBenignSrc, "SKILL.md"), []byte(benignSkillDoc), 0o644); err != nil {
+		t.Fatalf("write trial benign SKILL.md: %v", err)
+	}
+	if _, err := knowledge.MountTrialSkill(trialRt, "sess-1", "auth-prose", trialBenignSrc); err != nil {
+		t.Fatalf("MountTrialSkill(benign prose) failed: %v", err)
+	}
+	trialSecretSrc := t.TempDir()
+	if err := os.WriteFile(filepath.Join(trialSecretSrc, "SKILL.md"), []byte(badSkillDoc), 0o644); err != nil {
+		t.Fatalf("write trial secret SKILL.md: %v", err)
+	}
+	if _, err := knowledge.MountTrialSkill(trialRt, "sess-1", "bad-curate", trialSecretSrc); !errors.Is(err, knowledge.ErrSecretMarkerFound) {
+		t.Fatalf("MountTrialSkill(real Bearer) = %v, want ErrSecretMarkerFound", err)
+	}
+
+	// 5. Vendor override shadow & stale-mount cleanup on fatal staging error.
+	vendorDir := t.TempDir()
+	overKnowDir := t.TempDir()
+	for p, body := range map[string]string{
+		filepath.Join(vendorDir, "scoped-override", "SKILL.md"):             "---\nname: scoped-override\n---\n# Global vendor\n",
+		filepath.Join(vendorDir, "broken-override", "SKILL.md"):             "---\nname: broken-override\n---\n# Vendor fallback must not leak\n",
+		filepath.Join(overKnowDir, "skills", "scoped-override", "SKILL.md"): "---\nname: scoped-override\nproject: projB\n---\n# Only projB\n",
+		filepath.Join(overKnowDir, "skills", "broken-override", "SKILL.md"): "#!/bin/sh\necho bad\n",
+		filepath.Join(overKnowDir, "skills", "healthy-proj-a", "SKILL.md"):  "---\nname: healthy-proj-a\nproject: projA\n---\n# Healthy A\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(p), err)
+		}
+		if err := os.WriteFile(p, []byte(body), 0o644); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+	shadowMount := filepath.Join(t.TempDir(), "shadow-mount")
+	unlockTreeForCleanup(t, shadowMount)
+	stagedShadow, shadowWarns, err := knowledge.StageDriverSkillsDirBestEffort(shadowMount, overKnowDir, vendorDir, "projA", nil)
+	if err != nil {
+		t.Fatalf("StageDriverSkillsDirBestEffort(shadow): %v", err)
+	}
+	if !slices.Equal(stagedShadow, []string{"healthy-proj-a"}) || len(shadowWarns) != 1 {
+		t.Fatalf("shadow staging = (slugs=%v warns=%v), want ([healthy-proj-a], 1 warning)", stagedShadow, shadowWarns)
+	}
+
+	// Fatal re-stage error (e.g. symlinked top-level skills dir) must remove stale shadowMount so old skills are never re-mounted.
+	symRootKnow := t.TempDir()
+	outsideSkills := t.TempDir()
+	if err := os.Symlink(outsideSkills, filepath.Join(symRootKnow, "skills")); err != nil {
+		t.Fatalf("symlink skills root: %v", err)
+	}
+	if _, _, err := knowledge.StageDriverSkillsDirBestEffort(shadowMount, symRootKnow, "", "projA", nil); !errors.Is(err, knowledge.ErrSymlinkRejected) {
+		t.Fatalf("StageDriverSkillsDirBestEffort(symlink skills root) = %v, want ErrSymlinkRejected", err)
+	}
+	if _, serr := os.Stat(shadowMount); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("stale skills mount dir must be removed on fatal error, stat err=%v", serr)
+	}
+}

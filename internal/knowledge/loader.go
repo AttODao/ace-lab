@@ -1130,7 +1130,7 @@ func WriteSkillWithOptions(knowledgeDir, configDir, slug, content string, opts L
 	if strings.HasPrefix(strings.TrimLeft(strings.TrimPrefix(content, "\xef\xbb\xbf"), " \t\r\n"), "#!") {
 		return "", errors.New("knowledge: skill content must be prose, not a shebang script")
 	}
-	if procutil.ScrubSecrets(content) != content {
+	if procutil.ContainsProseSecret(content) {
 		return "", fmt.Errorf("%w: skill content matched secret redaction pattern", ErrSecretMarkerFound)
 	}
 

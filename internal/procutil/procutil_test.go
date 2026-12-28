@@ -150,6 +150,61 @@ func TestScrubSecrets(t *testing.T) {
 	}
 }
 
+func TestContainsProseSecret(t *testing.T) {
+	benign := []struct {
+		name string
+		in   string
+	}{
+		{"empty", ""},
+		{"bearer_or_prose", "auth via `/run/ace-secrets/auth-token` Bearer or `ace_lab_auth` cookie"},
+		{"bearer_token_prose", "Use Bearer token in Authorization header"},
+		{"bearer_auth_prose", "Bearer auth scheme or Bearer authorization header"},
+		{"bearer_env_var", "read_file redacts tokens like `Bearer $TOKEN` to `Bearer ***`"},
+		{"bearer_redacted", "Authorization: Bearer [REDACTED]"},
+		{"bearer_sentence_punct", "Use Bearer token. Also verify Bearer [REDACTED]."},
+		{"bearer_ordinary_prose_words", "Enable Bearer verification and Bearer middleware on Bearer requests."},
+		{"cli_flag_placeholder", "cmd --token $API_TOKEN --password *** --secret placeholder"},
+		{"cli_flag_punct_and_prose", "Configure --token <your-token>. Never hardcode --secret placeholder. Avoid --token flags or --secret values."},
+		{"cli_flag_braced_env", "Pass --token ${ACE_AUTH_TOKEN} or --secret ${my_secret}."},
+		{"url_creds_placeholder", "https://user:pass@example.com/repo and https://user:$TOKEN@example.com/repo"},
+	}
+	for _, tc := range benign {
+		t.Run("benign_"+tc.name, func(t *testing.T) {
+			if procutil.ContainsProseSecret(tc.in) {
+				t.Fatalf("ContainsProseSecret(%q) = true, want false", tc.in)
+			}
+		})
+	}
+
+	secrets := []struct {
+		name string
+		in   string
+	}{
+		{"bearer_jwt", "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.abc_123"},
+		{"bearer_hex_token", "Authorization: Bearer abcdef1234567890"},
+		{"bearer_pure_hex_lower", "Authorization: Bearer deadbeefcafebabe"},
+		{"bearer_short_symbol_token", "Bearer tok-xyz/+=1"},
+		{"bearer_utf8_token", "Bearer トークン123"},
+		{"bearer_dollar_bcrypt", "Authorization: Bearer $2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW"},
+		{"provider_openai", "openai=sk-proj_1234567890AB"},
+		{"provider_github", "ghp_12345678901234567890"},
+		{"provider_slack", "xoxb-1234567890-abcdef"},
+		{"url_creds_real", "clone https://alice:s3cr3t@git.example.com:8443/org/repo.git"},
+		{"url_creds_dollar_pass", "https://admin:$3cr3tP@ssw0rd@db.internal/prod"},
+		{"cli_flag_eq_real", "cmd --token=tok12345"},
+		{"cli_flag_space_real", `cmd --password "my secret 99"`},
+		{"cli_flag_dollar_bcrypt", "cmd --password '$2b$12$R9h/cIPz0gi.URNNX3kh2OPST9/PgBkqquzi.Ss7KIUgO2t0jWMUW'"},
+		{"cli_flag_dollar_leetspeak", `cmd --secret "$uper_s3cr3t_99"`},
+	}
+	for _, tc := range secrets {
+		t.Run("secret_"+tc.name, func(t *testing.T) {
+			if !procutil.ContainsProseSecret(tc.in) {
+				t.Fatalf("ContainsProseSecret(%q) = false, want true", tc.in)
+			}
+		})
+	}
+}
+
 func TestFormatOutputExcerpt(t *testing.T) {
 	// 1. ANSI CSI and OSC sequences are stripped completely.
 	ansiRaw := "\x1b]0;Window Title\x07\x1b[31;1mERROR\x1b[0m: \x1b]8;;https://example.com\x1b\\link\x1b]8;;\x1b\\ \x1b[?25l日本語🚀"

@@ -5087,3 +5087,378 @@ func TestActivityEpochExactGlobAndSleepTimeConsolidation(t *testing.T) {
 		t.Fatalf("expired tombstone should be hard-purged, got err=%v", gerr)
 	}
 }
+
+func TestSyncDiskKnowledgeToLedgerIdempotentAndNonClobbering(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 6, 9, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	repoDir := filepath.Join(base, "repo-sync")
+	knowledgeDir := filepath.Join(base, "knowledge-sync")
+	configDir := filepath.Join(base, "config-sync")
+	for _, d := range []string{
+		filepath.Join(repoDir, ".ace"),
+		filepath.Join(knowledgeDir, "rules"),
+		filepath.Join(knowledgeDir, "skills", "deploy-check"),
+		filepath.Join(configDir, "rules"),
+	} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	projID := "proj-sync"
+	seedGateProject(t, store, projID, "SY", repoDir, now)
+
+	globalFacts := strings.Join([]string{
+		"# Global Operational Facts",
+		"",
+		"- <!-- ace-fact:id=01MAX000000000000000000001 ts=1770000000 --> [cue: **/*] [kind: invariant] [conf: high] Always update docs/spec.md on behavior changes",
+		"- Keep git commits concise and verified",
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(knowledgeDir, knowledge.GlobalFactsFileName), []byte(globalFacts), 0o600); err != nil {
+		t.Fatalf("write global facts.md: %v", err)
+	}
+
+	archivedFactLine := "- [cue: internal/legacy/**] [kind: hypothesis] [conf: medium] Obsolete archived fact"
+	archivedFactSHA := sha256HexFull(archivedFactLine)
+	archivedAt := now - 100
+	if err := store.UpsertKnowledgeItem(ctx, db.KnowledgeItem{
+		ID: "fact:" + archivedFactSHA[:16], Scope: "project:" + projID, ProjectID: &projID,
+		ItemKind: "path_gated_fact", Origin: "auto_adjudicated", StorageRef: knowledge.FactsFileRelPath,
+		ContentSHA256: archivedFactSHA, Title: "Archived legacy fact", Content: archivedFactLine,
+		CueOrPathsJSON: `["internal/legacy/**"]`, AnchorTokensJSON: `["internal/legacy"]`,
+		Status: "archived", ArchiveReason: "stale_idle_epochs", CreatedEpoch: 0,
+		CreatedAt: archivedAt, UpdatedAt: archivedAt, ArchivedAt: &archivedAt,
+	}); err != nil {
+		t.Fatalf("seed archived tombstone: %v", err)
+	}
+
+	projFacts := strings.Join([]string{
+		"# Repository Facts",
+		"- [cue: internal/db/**] [kind: invariant] [conf: high] Always enable PRAGMA foreign_keys = ON",
+		archivedFactLine,
+		"",
+	}, "\n")
+	if err := os.WriteFile(filepath.Join(repoDir, knowledge.FactsFileRelPath), []byte(projFacts), 0o644); err != nil {
+		t.Fatalf("write project facts.md: %v", err)
+	}
+
+	sharedRule := "# Shared Context\n\nWorktrees only.\n"
+	orphanRule := "---\nproject: unregistered-proj\n---\n# Orphan Project Rule\n\nMust never leak to global.\n"
+	autoRule := "---\nproject: proj-sync\npaths:\n  - \"internal/db/**\"\norigin: auto\n---\n# Auto DB Rule\n\nCheck rows.Err after SQL loops.\n"
+	fallbackRule := "# Fallback Config Rule\n\nLoaded when absent in knowledgeDir.\n"
+	skillMD := "---\nname: deploy-check\ndescription: \"When verifying NixOS host deploys\"\n---\n# Deploy Check\n\nCheck health before switching.\n"
+	for path, body := range map[string]string{
+		filepath.Join(knowledgeDir, "rules", "shared-context.md"):         sharedRule,
+		filepath.Join(knowledgeDir, "rules", "orphan-proj.md"):            orphanRule,
+		filepath.Join(knowledgeDir, "rules", "auto-proj-sync-db.md"):      autoRule,
+		filepath.Join(configDir, "rules", "shared-context.md"):            "# Shadowed\n",
+		filepath.Join(configDir, "rules", "fallback-rule.md"):             fallbackRule,
+		filepath.Join(knowledgeDir, "skills", "deploy-check", "SKILL.md"): skillMD,
+		filepath.Join(knowledgeDir, "skills", "scripts", "SKILL.md"):      "# Must be skipped\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatalf("mkdir %s: %v", filepath.Dir(path), err)
+		}
+		if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", path, err)
+		}
+	}
+
+	// P1-2: Symlinked project .ace/facts.md and symlinked rule MUST be ignored (zero external ingestion).
+	outsideSecret := filepath.Join(base, "outside-secret.md")
+	if err := os.WriteFile(outsideSecret, []byte("- External symlinked line must not sync\n"), 0o600); err != nil {
+		t.Fatalf("write outsideSecret: %v", err)
+	}
+	symRepo := filepath.Join(base, "repo-sym")
+	if err := os.MkdirAll(filepath.Join(symRepo, ".ace"), 0o755); err != nil {
+		t.Fatalf("mkdir symRepo .ace: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join(symRepo, knowledge.FactsFileRelPath)); err != nil {
+		t.Fatalf("symlink project facts.md: %v", err)
+	}
+	if err := os.Symlink(outsideSecret, filepath.Join(knowledgeDir, "rules", "sym-rule.md")); err != nil {
+		t.Fatalf("symlink rule: %v", err)
+	}
+	seedGateProject(t, store, "proj-sym", "SM", symRepo, now)
+
+	deps := ConsolidationDeps{Store: store, KnowledgeDir: knowledgeDir, ConfigDir: configDir, Clock: clock}
+
+	// DryRun consolidation must perform ZERO backfill mutations.
+	dryRep, err := RunSleepTimeConsolidation(ctx, deps, ConsolidationRequest{DryRun: true})
+	if err != nil {
+		t.Fatalf("RunSleepTimeConsolidation(DryRun): %v", err)
+	}
+	if dryRep.SyncedDiskItems != 0 {
+		t.Fatalf("DryRun SyncedDiskItems = %d, want 0", dryRep.SyncedDiskItems)
+	}
+	if globalActive, gerr := store.ListKnowledgeItems(ctx, "global", "active", 100); gerr != nil || len(globalActive) != 0 {
+		t.Fatalf("DryRun unexpectedly mutated global items: len=%d err=%v", len(globalActive), gerr)
+	}
+
+	// 1st live sync: 2 global facts + 1 active project fact + 3 valid rules + 1 valid skill = 7 items.
+	// Orphan project rule, symlinked project facts, symlinked rule, and skills/scripts MUST all be skipped.
+	synced, err := SyncDiskKnowledgeToLedger(ctx, deps)
+	if err != nil {
+		t.Fatalf("SyncDiskKnowledgeToLedger(1): %v", err)
+	}
+	if synced != 7 {
+		t.Fatalf("SyncDiskKnowledgeToLedger(1) = %d, want 7", synced)
+	}
+
+	invCanon := "- [cue: **/*] [kind: invariant] [conf: high] Always update docs/spec.md on behavior changes"
+	invItem, err := store.GetKnowledgeItem(ctx, "fact:"+sha256HexFull(invCanon)[:16])
+	if err != nil || invItem.Origin != "manual" || !invItem.Pinned || invItem.ItemKind != "always_on_fact" || invItem.Content != invCanon {
+		t.Fatalf("unexpected global invariant item: %+v err=%v", invItem, err)
+	}
+	plainCanon := "- Keep git commits concise and verified"
+	plainItem, err := store.GetKnowledgeItem(ctx, "fact:"+sha256HexFull(plainCanon)[:16])
+	if err != nil || plainItem.Origin != "manual" || plainItem.Pinned || plainItem.Scope != "global" {
+		t.Fatalf("unexpected global plain item: %+v err=%v", plainItem, err)
+	}
+	projCanon := "- [cue: internal/db/**] [kind: invariant] [conf: high] Always enable PRAGMA foreign_keys = ON"
+	projItem, err := store.GetKnowledgeItem(ctx, "fact:"+sha256HexFull(projCanon)[:16])
+	if err != nil || projItem.Scope != "project:"+projID || projItem.ItemKind != "path_gated_fact" || !projItem.Pinned || projItem.CueOrPathsJSON != `["internal/db/**"]` {
+		t.Fatalf("unexpected project fact item: %+v err=%v", projItem, err)
+	}
+	sharedItem, err := store.GetKnowledgeItem(ctx, "rule:shared-context.md")
+	if err != nil || sharedItem.Scope != "global" || sharedItem.ProjectID != nil || sharedItem.Origin != "manual" || !sharedItem.Pinned || strings.Contains(sharedItem.Content, "Shadowed") {
+		t.Fatalf("unexpected shared rule item: %+v err=%v", sharedItem, err)
+	}
+	for _, skippedID := range []string{"rule:orphan-proj.md", "rule:sym-rule.md", "skill:scripts"} {
+		if _, err := store.GetKnowledgeItem(ctx, skippedID); !errors.Is(err, db.ErrKnowledgeItemNotFound) {
+			t.Fatalf("expected %s to be skipped, got err=%v", skippedID, err)
+		}
+	}
+	if symItems, err := store.ListKnowledgeItems(ctx, "project:proj-sym", "active", 50); err != nil || len(symItems) != 0 {
+		t.Fatalf("symlinked project facts leaked into ledger: items=%+v err=%v", symItems, err)
+	}
+	autoRuleItem, err := store.GetKnowledgeItem(ctx, "rule:auto-proj-sync-db.md")
+	if err != nil || autoRuleItem.Scope != "project:"+projID || autoRuleItem.Origin != "auto_adjudicated" || autoRuleItem.Pinned || autoRuleItem.ItemKind != "path_gated_rule" {
+		t.Fatalf("unexpected auto rule item: %+v err=%v", autoRuleItem, err)
+	}
+	fallbackItem, err := store.GetKnowledgeItem(ctx, "rule:fallback-rule.md")
+	if err != nil || fallbackItem.Origin != "config" || !fallbackItem.Pinned {
+		t.Fatalf("unexpected fallback config rule item: %+v err=%v", fallbackItem, err)
+	}
+	skillItem, err := store.GetKnowledgeItem(ctx, "skill:deploy-check")
+	if err != nil || skillItem.ItemKind != "skill" || skillItem.Origin != "manual" || !skillItem.Pinned {
+		t.Fatalf("unexpected skill item: %+v err=%v", skillItem, err)
+	}
+
+	// Record usage on existing items, re-run sync, and confirm 0 re-inserts and preserved counters + tombstone.
+	if err := store.RecordKnowledgeItemUsage(ctx, projItem.ID, 3, true, true, true, true, false, now+10); err != nil {
+		t.Fatalf("RecordKnowledgeItemUsage projItem: %v", err)
+	}
+	if err := store.RecordKnowledgeItemUsage(ctx, autoRuleItem.ID, 3, true, true, true, true, false, now+10); err != nil {
+		t.Fatalf("RecordKnowledgeItemUsage autoRule: %v", err)
+	}
+	synced2, err := SyncDiskKnowledgeToLedger(ctx, deps)
+	if err != nil || synced2 != 0 {
+		t.Fatalf("SyncDiskKnowledgeToLedger(2) = (%d, %v), want (0, nil)", synced2, err)
+	}
+	projAfter, err := store.GetKnowledgeItem(ctx, projItem.ID)
+	if err != nil || projAfter.HitCount != 1 || projAfter.OpportunityCount != 1 {
+		t.Fatalf("2nd sync clobbered usage counters: %+v err=%v", projAfter, err)
+	}
+	archAfter, err := store.GetKnowledgeItem(ctx, "fact:"+archivedFactSHA[:16])
+	if err != nil || archAfter.Status != "archived" {
+		t.Fatalf("archived tombstone was clobbered: %+v err=%v", archAfter, err)
+	}
+
+	// P1-4: In-place edit of active rule refreshes content/globs while preserving origin, pin, and usage counters.
+	updatedAutoRule := "---\nproject: proj-sync\npaths:\n  - \"internal/db/**\"\n  - \"internal/gate/**\"\norigin: auto\n---\n# Auto DB Rule v2\n\nCheck rows.Err everywhere.\n"
+	if err := os.WriteFile(filepath.Join(knowledgeDir, "rules", "auto-proj-sync-db.md"), []byte(updatedAutoRule), 0o600); err != nil {
+		t.Fatalf("rewrite auto rule: %v", err)
+	}
+	syncedRefresh, err := SyncDiskKnowledgeToLedger(ctx, deps)
+	if err != nil || syncedRefresh != 1 {
+		t.Fatalf("SyncDiskKnowledgeToLedger(refresh) = (%d, %v), want (1, nil)", syncedRefresh, err)
+	}
+	refreshedRule, err := store.GetKnowledgeItem(ctx, "rule:auto-proj-sync-db.md")
+	if err != nil || refreshedRule.HitCount != 1 || refreshedRule.Origin != "auto_adjudicated" || refreshedRule.Pinned ||
+		!strings.Contains(refreshedRule.CueOrPathsJSON, "internal/gate/**") || !strings.Contains(refreshedRule.Content, "v2") {
+		t.Fatalf("in-place rule refresh unexpected: %+v err=%v", refreshedRule, err)
+	}
+
+	// P1-4: Project-scoped consolidation MUST NOT mutate global ledger.
+	isoRepo := filepath.Join(base, "repo-iso")
+	if err := os.MkdirAll(filepath.Join(isoRepo, ".ace"), 0o755); err != nil {
+		t.Fatalf("mkdir isoRepo .ace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(isoRepo, knowledge.FactsFileRelPath), []byte("- Isolated project fact\n"), 0o644); err != nil {
+		t.Fatalf("write iso facts: %v", err)
+	}
+	seedGateProject(t, store, "proj-iso", "IS", isoRepo, now)
+	unsyncedGlobalFact := "- Unsynced global fact must stay untouched during project consolidation"
+	if err := os.WriteFile(filepath.Join(knowledgeDir, knowledge.GlobalFactsFileName), []byte(globalFacts+unsyncedGlobalFact+"\n"), 0o600); err != nil {
+		t.Fatalf("append global fact: %v", err)
+	}
+	isoRep, err := RunSleepTimeConsolidation(ctx, deps, ConsolidationRequest{ProjectID: "proj-iso", RepoRoot: isoRepo, DryRun: false})
+	if err != nil {
+		t.Fatalf("RunSleepTimeConsolidation(proj-iso): %v", err)
+	}
+	if isoRep.SyncedDiskItems != 1 {
+		t.Fatalf("project-scoped SyncedDiskItems = %d, want 1", isoRep.SyncedDiskItems)
+	}
+	if _, err := store.GetKnowledgeItem(ctx, "fact:"+sha256HexFull(unsyncedGlobalFact)[:16]); !errors.Is(err, db.ErrKnowledgeItemNotFound) {
+		t.Fatalf("project-scoped consolidation leaked global fact into ledger, err=%v", err)
+	}
+}
+
+func TestSleepTimeConsolidationBoundedMultiBatchAdjudication(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 7, 10, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	knowledgeDir := filepath.Join(base, "knowledge-batch")
+	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
+		t.Fatalf("mkdir knowledgeDir: %v", err)
+	}
+	diskFactText := "Never bypass Policy Broker when writing configuration files"
+	if err := os.WriteFile(
+		filepath.Join(knowledgeDir, knowledge.GlobalFactsFileName),
+		[]byte("# Global Operational Facts\n\n- "+diskFactText+"\n"),
+		0o600,
+	); err != nil {
+		t.Fatalf("write global facts.md: %v", err)
+	}
+
+	// Seed 12 pending unadjudicated proposals to force 2 batches (10 + 2).
+	// Omit proposal #5 from critic decisions to verify partial-omission defer_human stamping (P2-1)
+	// without re-sending omitted proposals in batch 2.
+	var decisions []AdjudicationDecision
+	var omittedPropID string
+	for i := 0; i < 12; i++ {
+		ins, id, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			SourceKind:      "manual_reflect",
+			SourceDedupKey:  fmt.Sprintf("batch-prop-%02d", i),
+			Dimension:       "DOM",
+			TargetKind:      "fact",
+			TargetPath:      knowledge.GlobalFactsFileName,
+			Title:           fmt.Sprintf("Pending proposal %02d", i),
+			Lesson:          fmt.Sprintf("Duplicate observation number %02d for drain test", i),
+			Confidence:      "medium",
+			ProposedContent: fmt.Sprintf("Duplicate observation number %02d for drain test", i),
+			LintStatus:      "passed",
+			LintReport:      "ok",
+			CriticVerdict:   "pending",
+			Status:          "pending",
+			CreatedAt:       now + int64(i),
+		})
+		if err != nil || !ins {
+			t.Fatalf("InsertKnowledgeProposal %d: ins=%v err=%v", i, ins, err)
+		}
+		if i == 5 {
+			omittedPropID = id
+			continue
+		}
+		decisions = append(decisions, AdjudicationDecision{
+			ProposalID:      id,
+			Verdict:         "reject",
+			ConfidenceScore: 85,
+			Rationale:       "duplicate of existing knowledge",
+		})
+	}
+	payload, err := json.Marshal(map[string]any{"decisions": decisions})
+	if err != nil {
+		t.Fatalf("marshal decisions: %v", err)
+	}
+
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(4, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	capPath := filepath.Join(base, "batch-capture.jsonl")
+	adjBin := writeMockEffortACP(t, base, "mock-batch-adj.sh", "```json\n"+string(payload)+"\n```", capPath)
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AutoAdjudicate = true
+	lcfg.AutoMacroSynthesis = false
+	adj := &ProposalAdjudicator{
+		Manager: mgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID: "mock-batch-adj", EngineSpec: config.EngineSpec{Command: adjBin}, ModelID: "synth-critic", Effort: "medium",
+			WorktreePath: base, RuntimeDir: filepath.Join(base, "rt-batch"), SteerDir: filepath.Join(base, "steer-batch"),
+		},
+		Store: store, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock,
+	}
+
+	rep, err := RunSleepTimeConsolidation(ctx, ConsolidationDeps{
+		Store: store, Adjudicator: adj, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock,
+	}, ConsolidationRequest{DryRun: false})
+	if err != nil {
+		t.Fatalf("RunSleepTimeConsolidation: %v", err)
+	}
+	if rep.SyncedDiskItems != 1 {
+		t.Fatalf("SyncedDiskItems = %d, want 1", rep.SyncedDiskItems)
+	}
+	if rep.Adjudication.Inspected != 12 || rep.Adjudication.Rejected != 11 || rep.Adjudication.DeferredHuman != 1 || rep.Adjudication.OmittedByCritic != 1 {
+		t.Fatalf("expected 12 inspected, 11 rejected, 1 deferred/omitted across 2 batches, got %+v", rep.Adjudication)
+	}
+	omittedProp, err := store.GetKnowledgeProposal(ctx, omittedPropID)
+	if err != nil || omittedProp.Status != "pending" || omittedProp.AdjudicatedAt == nil || !strings.Contains(omittedProp.AdjudicationJSON, "missing_critic_decision") {
+		t.Fatalf("omitted proposal not stamped defer_human: %+v err=%v", omittedProp, err)
+	}
+	capRaw, err := os.ReadFile(capPath)
+	if err != nil {
+		t.Fatalf("read batch capture: %v", err)
+	}
+	promptCount := 0
+	sawBackfilledFact := false
+	for _, line := range strings.Split(string(capRaw), "\n") {
+		if strings.Contains(line, `"method":"session/prompt"`) {
+			promptCount++
+			if strings.Contains(line, diskFactText) {
+				sawBackfilledFact = true
+			}
+		}
+	}
+	if promptCount != 2 {
+		t.Fatalf("adjudicator promptCount = %d, want 2 (10 + 2)", promptCount)
+	}
+	if !sawBackfilledFact {
+		t.Fatalf("adjudicator prompt did not include Phase 1 backfilled disk fact %q", diskFactText)
+	}
+
+	// Empty-critic-response guard: seed 12 new proposals and return empty decisions -> MUST stop after 1 batch
+	// and stamp all 10 inspected proposals so they do not spin on future idle ticks!
+	for i := 0; i < 12; i++ {
+		if _, _, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			SourceKind: "manual_reflect", SourceDedupKey: fmt.Sprintf("noop-prop-%02d", i),
+			Dimension: "DOM", TargetKind: "fact", TargetPath: knowledge.GlobalFactsFileName,
+			Title: fmt.Sprintf("Noop %02d", i), Lesson: fmt.Sprintf("Noop lesson %02d", i),
+			Confidence: "medium", ProposedContent: fmt.Sprintf("Noop lesson %02d", i),
+			LintStatus: "passed", LintReport: "ok", CriticVerdict: "pending", Status: "pending",
+			CreatedAt: now + 100 + int64(i),
+		}); err != nil {
+			t.Fatalf("InsertKnowledgeProposal noop %d: %v", i, err)
+		}
+	}
+	noopCap := filepath.Join(base, "noop-capture.jsonl")
+	noopBin := writeMockEffortACP(t, base, "mock-noop-adj.sh", "```json\n{\"decisions\":[]}\n```", noopCap)
+	adj.BaseCfg.EngineID = "mock-noop-adj"
+	adj.BaseCfg.EngineSpec.Command = noopBin
+	noopRep, err := RunSleepTimeConsolidation(ctx, ConsolidationDeps{
+		Store: store, Adjudicator: adj, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock,
+	}, ConsolidationRequest{DryRun: false})
+	if err != nil {
+		t.Fatalf("RunSleepTimeConsolidation(noop): %v", err)
+	}
+	if noopRep.Adjudication.Inspected != DefaultMaxAdjudicateBatch || noopRep.Adjudication.OmittedByCritic != DefaultMaxAdjudicateBatch || noopRep.Adjudication.DeferredHuman != DefaultMaxAdjudicateBatch {
+		t.Fatalf("empty-critic consolidation report unexpected: %+v", noopRep.Adjudication)
+	}
+	remainingUnadj, err := store.ListUnadjudicatedProposals(ctx, "", 50, now)
+	if err != nil || len(remainingUnadj) != 2 {
+		t.Fatalf("remaining unadjudicated after empty batch = (len=%d, err=%v), want 2", len(remainingUnadj), err)
+	}
+	noopRaw, err := os.ReadFile(noopCap)
+	if err != nil {
+		t.Fatalf("read noop capture: %v", err)
+	}
+	noopPrompts := strings.Count(string(noopRaw), `"method":"session/prompt"`)
+	if noopPrompts != 1 {
+		t.Fatalf("empty-critic adjudicator calls = %d, want 1", noopPrompts)
+	}
+}
