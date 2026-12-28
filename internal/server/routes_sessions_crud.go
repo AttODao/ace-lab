@@ -138,11 +138,13 @@ func (s *Server) buildPolicyContext(ctx context.Context, row sessionRow) policy.
 			}
 		}
 	}
+	_, skillsMountDir := acp.SessionSkillsAddDir(s.cfg.RuntimeDir, row.ID)
 	pctx := policy.SessionContext{
 		SessionID:               row.ID,
 		PrimaryProjectID:        row.PrimaryProjectID,
 		WorktreePath:            row.WorktreePath,
 		LinkedProjectPaths:      linkedPaths,
+		SkillsMountDir:          skillsMountDir,
 		Mode:                    row.Mode,
 		EditStrategyMode:        "fuzzy_4stage",
 		BlockShellFileMutation:  true,
@@ -1014,9 +1016,25 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 	if err := s.removeSessionScratchDir(id); err != nil {
 		s.reportErr(err)
 	}
-	if s.cfg.RuntimeDir != "" && !strings.ContainsAny(id, `/\`) && id != "." && id != ".." {
-		if err := knowledge.CleanupTrialSkills(s.cfg.RuntimeDir, id); err != nil {
+	if strings.TrimSpace(s.cfg.RuntimeDir) != "" {
+		if addDir, _ := acp.SessionSkillsAddDir(s.cfg.RuntimeDir, id); addDir != "" {
+			if err := removeReadOnlyDirTree(addDir); err != nil {
+				s.reportErr(err)
+			}
+		}
+		var acpRef string
+		if row.ACPSessionRef != nil {
+			acpRef = strings.TrimSpace(*row.ACPSessionRef)
+		}
+		cleanupCtx, cleanupCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		if err := acp.CleanupSessionRuntimeDir(cleanupCtx, s.cfg.RuntimeDir, "", id, acpRef); err != nil {
 			s.reportErr(err)
+		}
+		cleanupCancel()
+		if !strings.ContainsAny(id, `/\`) && id != "." && id != ".." {
+			if err := knowledge.CleanupTrialSkills(s.cfg.RuntimeDir, id); err != nil {
+				s.reportErr(err)
+			}
 		}
 	}
 	if row.PrimaryProjectID != nil && row.WorktreePath != "" {

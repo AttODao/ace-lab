@@ -316,6 +316,7 @@ type envConfig struct {
 	middleware            []config.MiddlewareSpec
 	scheduledJobs         []config.ScheduledJobConfig
 	staleTerms            []string
+	learning              *config.LearningConfig
 	taskRunner            func(ctx context.Context, job config.ScheduledJobConfig) (int, string, error)
 }
 
@@ -450,6 +451,9 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 		Profiles: map[string]config.ModelBehaviorProfile{
 			"default-prof": prof,
 		},
+	}
+	if ec.learning != nil {
+		bundle.Daemon.Learning = *ec.learning
 	}
 	if len(ec.roles) > 0 {
 		bundle.Routing.Roles = make(map[config.RoleID]config.RoleBinding, len(ec.roles))
@@ -12037,5 +12041,1297 @@ func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testin
 	}
 	if n := drainBusEvents(busSub); n != 0 {
 		t.Fatalf("bus events emitted on ErrQuotaProbeFailed rejections = %d, want 0", n)
+	}
+}
+
+func TestIPCStopCheckTriModalAndDisableFlag(t *testing.T) {
+	ctx := context.Background()
+
+	postStopCheck := func(t *testing.T, ipcSock, sessionID, authHeader, body string) (int, []byte) {
+		t.Helper()
+		client := &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(dctx, "unix", ipcSock)
+				},
+			},
+		}
+		defer client.CloseIdleConnections()
+
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://unix"+acp.StopCheckIPCPath, strings.NewReader(body))
+		if err != nil {
+			t.Fatalf("new stop-check request: %v", err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		if sessionID != "" {
+			req.Header.Set("X-Ace-Session-ID", sessionID)
+		}
+		if authHeader != "" {
+			req.Header.Set("Authorization", authHeader)
+		}
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("do stop-check request: %v", err)
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close stop-check resp: read=%v close=%v", rerr, cerr)
+		}
+		return resp.StatusCode, raw
+	}
+
+	t.Run("enabled_oneshot_and_auth", func(t *testing.T) {
+		lcfg := config.DefaultLearningConfig()
+		lcfg.StopVerifyNudgeEnabled = true
+		env := newTestEnv(t, envConfig{bindIPC: true, learning: &lcfg})
+
+		regACP := func(sid, mode, tok string) {
+			t.Helper()
+			if err := env.acpMgr.RegisterSession(acp.SessionConfig{
+				SessionID:    sid,
+				WorktreePath: env.repoPF,
+				IPCSock:      env.ipcSock,
+				IPCToken:     tok,
+				RuntimeDir:   env.runDir,
+				Mode:         mode,
+				PolicyContext: policy.SessionContext{
+					SessionID:        sid,
+					WorktreePath:     env.repoPF,
+					Mode:             mode,
+					EditStrategyMode: "fuzzy_4stage",
+				},
+			}); err != nil {
+				t.Fatalf("RegisterSession(%s): %v", sid, err)
+			}
+		}
+
+		// Session 1: token tracked on Server.ipcTokens, act mode.
+		const sidAct = "s-ipc-stop-act"
+		tokAct, _, err := env.server.getOrCreateIPCToken(sidAct)
+		if err != nil {
+			t.Fatalf("getOrCreateIPCToken(%s): %v", sidAct, err)
+		}
+		regACP(sidAct, "act", tokAct)
+		env.acpMgr.RecordEditedPath(sidAct, "main.go")
+		env.acpMgr.SetLastToolFailed(sidAct, true)
+
+		body := `{"session_id":"` + sidAct + `","termination_reason":"NO_TOOL_CALL","execution_num":0}`
+
+		// Invalid auth: missing -> 401, malformed -> 401, wrong bearer -> 403.
+		if st, raw := postStopCheck(t, env.ipcSock, sidAct, "", body); st != http.StatusUnauthorized {
+			t.Fatalf("stop-check missing auth status = %d, want 401; body=%s", st, string(raw))
+		}
+		if st, raw := postStopCheck(t, env.ipcSock, sidAct, "Basic dXNlcjpwYXNz", body); st != http.StatusUnauthorized {
+			t.Fatalf("stop-check malformed auth status = %d, want 401; body=%s", st, string(raw))
+		}
+		if st, raw := postStopCheck(t, env.ipcSock, sidAct, "Bearer wrong-token", body); st != http.StatusForbidden {
+			t.Fatalf("stop-check wrong token status = %d, want 403; body=%s", st, string(raw))
+		}
+
+		// 1st valid call -> 1-shot "continue" nudge.
+		st, raw := postStopCheck(t, env.ipcSock, sidAct, "Bearer "+tokAct, body)
+		if st != http.StatusOK {
+			t.Fatalf("stop-check 1st call status = %d, want 200; body=%s", st, string(raw))
+		}
+		var firstResp acp.StopCheckResponse
+		if err := json.Unmarshal(raw, &firstResp); err != nil {
+			t.Fatalf("decode 1st stop-check response: %v (raw=%s)", err, string(raw))
+		}
+		if firstResp.Decision != "continue" || strings.TrimSpace(firstResp.Reason) == "" {
+			t.Fatalf("1st stop-check response = %+v, want decision=continue with non-empty reason", firstResp)
+		}
+
+		// 2nd valid call in same turn -> allow (no repeat nudge).
+		st, raw = postStopCheck(t, env.ipcSock, sidAct, "Bearer "+tokAct, body)
+		if st != http.StatusOK {
+			t.Fatalf("stop-check 2nd call status = %d, want 200; body=%s", st, string(raw))
+		}
+		var secondResp acp.StopCheckResponse
+		if err := json.Unmarshal(raw, &secondResp); err != nil {
+			t.Fatalf("decode 2nd stop-check response: %v (raw=%s)", err, string(raw))
+		}
+		if secondResp.Decision != "allow" || secondResp.Reason != "" {
+			t.Fatalf("2nd stop-check response = %+v, want decision=allow with empty reason", secondResp)
+		}
+
+		// Session 2: end-to-end acp.RunStopHook (token registered on mcpSrv) -> 1st emits "continue", 2nd emits "{}".
+		const sidHook = "s-ipc-stop-hook"
+		tokHook, err := mcp.GenerateIPCToken()
+		if err != nil {
+			t.Fatalf("GenerateIPCToken: %v", err)
+		}
+		if err := env.mcpSrv.RegisterSession(sidHook, tokHook, &mcp.SessionState{
+			Policy: policy.SessionContext{SessionID: sidHook, WorktreePath: env.repoPF, Mode: "act", EditStrategyMode: "fuzzy_4stage"},
+		}); err != nil {
+			t.Fatalf("mcp RegisterSession(%s): %v", sidHook, err)
+		}
+		regACP(sidHook, "act", tokHook)
+		env.acpMgr.RecordEditedPath(sidHook, "handler.go")
+		env.acpMgr.SetLastToolFailed(sidHook, true)
+
+		steerDir := filepath.Join(env.runDir, "steer")
+		if err := os.MkdirAll(steerDir, 0o700); err != nil {
+			t.Fatalf("mkdir steerDir: %v", err)
+		}
+		t.Setenv("ACE_LAB_IPC_SOCK", env.ipcSock)
+		t.Setenv("ACE_LAB_IPC_TOKEN", tokHook)
+		t.Setenv("ACE_LAB_SESSION_ID", sidHook)
+
+		hookStdin := `{"conversationId":"` + sidHook + `","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":true,"error":""}`
+		var out1 bytes.Buffer
+		if err := acp.RunStopHook(ctx, strings.NewReader(hookStdin), &out1, steerDir); err != nil {
+			t.Fatalf("RunStopHook 1st call: %v", err)
+		}
+		var hookResp1 acp.StopCheckResponse
+		if err := json.Unmarshal(out1.Bytes(), &hookResp1); err != nil {
+			t.Fatalf("decode RunStopHook 1st output: %v (raw=%q)", err, out1.String())
+		}
+		if hookResp1.Decision != "continue" || strings.TrimSpace(hookResp1.Reason) == "" {
+			t.Fatalf("RunStopHook 1st output = %+v, want decision=continue with reason", hookResp1)
+		}
+		var out2 bytes.Buffer
+		if err := acp.RunStopHook(ctx, strings.NewReader(hookStdin), &out2, steerDir); err != nil {
+			t.Fatalf("RunStopHook 2nd call: %v", err)
+		}
+		if out2.String() != "{}\n" {
+			t.Fatalf("RunStopHook 2nd output = %q, want \"{}\n\"", out2.String())
+		}
+
+		// Session 3: ask_plan mode never nudges even with dirty edits + failed tool.
+		const sidPlan = "s-ipc-stop-plan"
+		tokPlan, _, err := env.server.getOrCreateIPCToken(sidPlan)
+		if err != nil {
+			t.Fatalf("getOrCreateIPCToken(%s): %v", sidPlan, err)
+		}
+		regACP(sidPlan, "ask_plan", tokPlan)
+		env.acpMgr.RecordEditedPath(sidPlan, "plan.md")
+		env.acpMgr.SetLastToolFailed(sidPlan, true)
+
+		st, raw = postStopCheck(t, env.ipcSock, sidPlan, "Bearer "+tokPlan, `{"session_id":"`+sidPlan+`","termination_reason":"NO_TOOL_CALL","execution_num":0}`)
+		if st != http.StatusOK {
+			t.Fatalf("stop-check ask_plan status = %d, want 200; body=%s", st, string(raw))
+		}
+		var planResp acp.StopCheckResponse
+		if err := json.Unmarshal(raw, &planResp); err != nil {
+			t.Fatalf("decode ask_plan stop-check response: %v", err)
+		}
+		if planResp.Decision != "allow" || planResp.Reason != "" {
+			t.Fatalf("ask_plan stop-check = %+v, want allow", planResp)
+		}
+	})
+
+	t.Run("disabled_stop_verify_nudge_flag", func(t *testing.T) {
+		lcfg := config.DefaultLearningConfig()
+		lcfg.StopVerifyNudgeEnabled = false
+		env := newTestEnv(t, envConfig{bindIPC: true, learning: &lcfg})
+
+		const sid = "s-ipc-stop-disabled"
+		tok, _, err := env.server.getOrCreateIPCToken(sid)
+		if err != nil {
+			t.Fatalf("getOrCreateIPCToken: %v", err)
+		}
+		if err := env.acpMgr.RegisterSession(acp.SessionConfig{
+			SessionID:    sid,
+			WorktreePath: env.repoPF,
+			IPCSock:      env.ipcSock,
+			IPCToken:     tok,
+			RuntimeDir:   env.runDir,
+			Mode:         "act",
+			PolicyContext: policy.SessionContext{
+				SessionID:        sid,
+				WorktreePath:     env.repoPF,
+				Mode:             "act",
+				EditStrategyMode: "fuzzy_4stage",
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+		env.acpMgr.RecordEditedPath(sid, "main.go")
+		env.acpMgr.SetLastToolFailed(sid, true)
+
+		st, raw := postStopCheck(t, env.ipcSock, sid, "Bearer "+tok, `{"session_id":"`+sid+`","termination_reason":"NO_TOOL_CALL","execution_num":0}`)
+		if st != http.StatusOK {
+			t.Fatalf("disabled stop-check status = %d, want 200; body=%s", st, string(raw))
+		}
+		var resp acp.StopCheckResponse
+		if err := json.Unmarshal(raw, &resp); err != nil {
+			t.Fatalf("decode disabled stop-check resp: %v", err)
+		}
+		if resp.Decision != "allow" || resp.Reason != "" {
+			t.Fatalf("disabled stop-check resp = %+v, want decision=allow", resp)
+		}
+
+		steerDir := filepath.Join(env.runDir, "steer")
+		if err := os.MkdirAll(steerDir, 0o700); err != nil {
+			t.Fatalf("mkdir steerDir: %v", err)
+		}
+		t.Setenv("ACE_LAB_IPC_SOCK", env.ipcSock)
+		t.Setenv("ACE_LAB_IPC_TOKEN", tok)
+		t.Setenv("ACE_LAB_SESSION_ID", sid)
+		var out bytes.Buffer
+		if err := acp.RunStopHook(ctx, strings.NewReader(`{"conversationId":"`+sid+`","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`), &out, steerDir); err != nil {
+			t.Fatalf("RunStopHook disabled: %v", err)
+		}
+		if out.String() != "{}\n" {
+			t.Fatalf("RunStopHook disabled output = %q, want \"{}\n\"", out.String())
+		}
+	})
+}
+
+func TestOpsConsolidateDryRunAndLiveTriModal(t *testing.T) {
+	ctx := context.Background()
+	lcfg := config.DefaultLearningConfig()
+	lcfg.PruneIdleEpochs = 10
+	lcfg.AutoAdjudicate = false
+	lcfg.AutoMacroSynthesis = true
+	env := newTestEnv(t, envConfig{learning: &lcfg})
+	now := env.clock.Now().Unix()
+	projID := "pf"
+	scope := "project:" + projID
+
+	createSess := func(title string) string {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": projID,
+			"title":              title,
+			"mode":               "act",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session %q status = %d, want 201; body=%s", title, st, string(raw))
+		}
+		var sv sessionView
+		if err := json.Unmarshal(raw, &sv); err != nil {
+			t.Fatalf("decode session %q: %v", title, err)
+		}
+		return sv.ID
+	}
+	sid1 := createSess("Consolidate session 1")
+	sid2 := createSess("Consolidate session 2")
+
+	if ep, err := env.store.AdvanceActivityEpoch(ctx, scope, 15, now); err != nil || ep != 15 {
+		t.Fatalf("AdvanceActivityEpoch(%s) = (%d, %v), want (15, nil)", scope, ep, err)
+	}
+
+	for _, entry := range []struct {
+		sid  string
+		turn int
+		cmd  string
+	}{
+		{sid1, 1, "go test -race -count=1 ./internal/db/..."},
+		{sid1, 2, "go test -race -count=1 ./internal/gate/..."},
+		{sid2, 1, "go test -race -count=1 ./internal/acp/..."},
+	} {
+		if err := env.store.AppendToolCommandLog(ctx, db.ToolCommandLogEntry{
+			SessionID:    entry.sid,
+			ProjectID:    &projID,
+			TurnSeq:      entry.turn,
+			Runner:       "exec",
+			CommandText:  entry.cmd,
+			StructuralFP: sha256Hex16(entry.cmd),
+			IsError:      false,
+			CreatedAt:    now,
+		}); err != nil {
+			t.Fatalf("AppendToolCommandLog(%q): %v", entry.cmd, err)
+		}
+	}
+
+	deadRuleRel := filepath.Join("rules", "auto-pf-dead.md")
+	deadRulePath := filepath.Join(env.server.cfg.KnowledgeDir, deadRuleRel)
+	deadRuleContent := "---\nproject: pf\npaths:\n  - \"internal/nonexistent/**\"\n---\n# Dead Path Rule\n\nNever edit internal/nonexistent/gone.go directly.\n"
+	if err := os.MkdirAll(filepath.Dir(deadRulePath), 0o700); err != nil {
+		t.Fatalf("mkdir rules dir: %v", err)
+	}
+	if err := os.WriteFile(deadRulePath, []byte(deadRuleContent), 0o600); err != nil {
+		t.Fatalf("write dead rule: %v", err)
+	}
+	deadSum := sha256.Sum256([]byte(deadRuleContent))
+	pinSum := sha256.Sum256([]byte("Pinned invariant fact"))
+
+	for _, item := range []db.KnowledgeItem{
+		{
+			ID:               "rule:auto-pf-dead.md",
+			Scope:            scope,
+			ProjectID:        &projID,
+			ItemKind:         "path_gated_rule",
+			Origin:           "auto_adjudicated",
+			StorageRef:       "rules/auto-pf-dead.md",
+			ContentSHA256:    hex.EncodeToString(deadSum[:]),
+			Title:            "Dead Path Rule",
+			Content:          deadRuleContent,
+			CueOrPathsJSON:   `["internal/nonexistent/**"]`,
+			AnchorTokensJSON: `["internal/nonexistent/gone.go"]`,
+			Pinned:           false,
+			Status:           "active",
+			CreatedEpoch:     0,
+			LastHitEpoch:     0,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		},
+		{
+			ID:               "fact:pinned0000000001",
+			Scope:            scope,
+			ProjectID:        &projID,
+			ItemKind:         "always_on_fact",
+			Origin:           "manual",
+			StorageRef:       knowledge.FactsFileRelPath,
+			ContentSHA256:    hex.EncodeToString(pinSum[:]),
+			Title:            "Pinned Invariant",
+			Content:          "- Pinned invariant fact",
+			CueOrPathsJSON:   `[]`,
+			AnchorTokensJSON: `["internal/nonexistent/also-gone.go"]`,
+			Pinned:           true,
+			Status:           "active",
+			CreatedEpoch:     0,
+			LastHitEpoch:     0,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		},
+	} {
+		if err := env.store.UpsertKnowledgeItem(ctx, item); err != nil {
+			t.Fatalf("UpsertKnowledgeItem(%s): %v", item.ID, err)
+		}
+	}
+
+	// 1. Invalid unknown JSON field -> 400 with 0 mutations.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"unknown_field": true})
+	if st != http.StatusBadRequest {
+		t.Fatalf("POST /api/v1/ops/consolidate unknown field status = %d, want 400; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+
+	// 2. Dry-run -> reports planned archivals, executes ZERO DB/disk/macro mutations.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{
+		"project_id": projID,
+		"dry_run":    true,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/ops/consolidate dry_run status = %d, want 200; body=%s", st, string(raw))
+	}
+	var dryResp consolidateResponse
+	if err := json.Unmarshal(raw, &dryResp); err != nil {
+		t.Fatalf("decode dry_run consolidate response: %v (raw=%s)", err, string(raw))
+	}
+	if !dryResp.DryRun || dryResp.Epoch != 15 || dryResp.ItemsArchived != 1 || dryResp.MacrosSynthesized != 0 {
+		t.Fatalf("dry_run consolidate response = %+v, want dry_run=true epoch=15 items_archived=1 macros_synthesized=0", dryResp)
+	}
+	if deadAfterDry, err := env.store.GetKnowledgeItem(ctx, "rule:auto-pf-dead.md"); err != nil || deadAfterDry.Status != "active" {
+		t.Fatalf("dry_run mutated rule:auto-pf-dead.md: %+v err=%v", deadAfterDry, err)
+	}
+	if _, serr := os.Stat(deadRulePath); serr != nil {
+		t.Fatalf("dry_run deleted %s: %v", deadRulePath, serr)
+	}
+	if macrosAfterDry, err := env.store.ListToolMacros(ctx, scope, "active"); err != nil || len(macrosAfterDry) != 0 {
+		t.Fatalf("dry_run synthesized macros: len=%d err=%v", len(macrosAfterDry), err)
+	}
+
+	// 3. Real consolidation run -> synthesizes 1 macro, archives dead-path item on DB & disk, preserves pinned item.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{
+		"project_id": projID,
+		"dry_run":    false,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/ops/consolidate live status = %d, want 200; body=%s", st, string(raw))
+	}
+	var liveResp consolidateResponse
+	if err := json.Unmarshal(raw, &liveResp); err != nil {
+		t.Fatalf("decode live consolidate response: %v (raw=%s)", err, string(raw))
+	}
+	if liveResp.DryRun || liveResp.Epoch != 15 || liveResp.MacrosSynthesized != 1 || liveResp.ItemsArchived != 1 ||
+		liveResp.Approved != 0 || liveResp.Rejected != 0 || liveResp.Deferred != 0 || liveResp.Revived != 0 {
+		t.Fatalf("live consolidate response = %+v, want dry_run=false epoch=15 macros_synthesized=1 items_archived=1", liveResp)
+	}
+	deadAfterLive, err := env.store.GetKnowledgeItem(ctx, "rule:auto-pf-dead.md")
+	if err != nil || deadAfterLive.Status != "archived" || deadAfterLive.ArchiveReason != "dead_path_grounding" {
+		t.Fatalf("dead-path rule not archived after live consolidate: %+v err=%v", deadAfterLive, err)
+	}
+	if _, serr := os.Stat(deadRulePath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("dead-path rule file should be removed on disk, stat err=%v", serr)
+	}
+	pinAfterLive, err := env.store.GetKnowledgeItem(ctx, "fact:pinned0000000001")
+	if err != nil || pinAfterLive.Status != "active" || !pinAfterLive.Pinned {
+		t.Fatalf("pinned item must survive consolidate: %+v err=%v", pinAfterLive, err)
+	}
+	macrosAfterLive, err := env.store.ListToolMacros(ctx, scope, "active")
+	if err != nil || len(macrosAfterLive) != 1 || macrosAfterLive[0].Runner != "exec" || !macrosAfterLive[0].ReadOnly {
+		t.Fatalf("synthesized macros after live consolidate = (%+v, err=%v), want 1 read-only exec macro", macrosAfterLive, err)
+	}
+}
+
+func TestApproveProposalRuleAndSkillDiskWriteLintAndTransition(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{staleTerms: []string{"legacy-forbidden-term"}})
+	now := env.clock.Now().Unix()
+	projID := "pf"
+
+	insertProp := func(p db.KnowledgeProposal) string {
+		t.Helper()
+		p.EvidenceJSON = `{"event_seqs":[1]}`
+		if p.LintStatus == "" {
+			p.LintStatus = "passed"
+			p.LintReport = "ok"
+		}
+		p.CriticVerdict = "pass"
+		p.Status = "pending"
+		p.CreatedAt = now
+		inserted, id, err := env.store.InsertKnowledgeProposal(ctx, p)
+		if err != nil || !inserted || id == "" {
+			t.Fatalf("InsertKnowledgeProposal(%s): inserted=%v id=%q err=%v", p.SourceDedupKey, inserted, id, err)
+		}
+		return id
+	}
+
+	ruleID := insertProp(db.KnowledgeProposal{
+		ProjectID:       &projID,
+		SourceKind:      "review_finding",
+		SourceDedupKey:  "srv-approve:valid-rule",
+		Dimension:       "INV",
+		TargetKind:      "rule",
+		TargetPath:      "rules/db-reader-pool.md",
+		Title:           "Enforce Read-Only Reader Pool",
+		Cue:             "internal/db/**",
+		Lesson:          "Always set PRAGMA query_only = 1 on SQLite reader pools.",
+		Confidence:      "high",
+		ProposedContent: "---\nproject: pf\npaths:\n  - \"internal/db/**\"\n---\n# Enforce Read-Only Reader Pool\n\nAlways set PRAGMA query_only = 1 on SQLite reader pools.\n",
+	})
+	skillID := insertProp(db.KnowledgeProposal{
+		ProjectID:       &projID,
+		SourceKind:      "tool_failure",
+		SourceDedupKey:  "srv-approve:valid-skill",
+		Dimension:       "DOM",
+		TargetKind:      "skill",
+		TargetPath:      "skills/triage-flow/SKILL.md",
+		Title:           "Flow Triage Checklist",
+		Cue:             "internal/flow/**",
+		Lesson:          "Inspect node status transitions and checkpoint digests before retrying a failed flow node.",
+		Confidence:      "high",
+		ProposedContent: "Inspect node status transitions and checkpoint digests before retrying a failed flow node.",
+	})
+	badRuleID := insertProp(db.KnowledgeProposal{
+		ProjectID:       &projID,
+		SourceKind:      "review_finding",
+		SourceDedupKey:  "srv-approve:stale-rule",
+		Dimension:       "INV",
+		TargetKind:      "rule",
+		TargetPath:      "rules/bad-stale-rule.md",
+		Title:           "Stale Term Rule",
+		Cue:             "internal/db/**",
+		Lesson:          "Avoid legacy-forbidden-term references.",
+		Confidence:      "medium",
+		ProposedContent: "---\nproject: pf\npaths:\n  - \"internal/db/**\"\n---\n# Stale Term Rule\n\nMentions legacy-forbidden-term so linter must reject.\n",
+	})
+	badSkillID := insertProp(db.KnowledgeProposal{
+		ProjectID:       &projID,
+		SourceKind:      "tool_failure",
+		SourceDedupKey:  "srv-approve:secret-skill",
+		Dimension:       "DOM",
+		TargetKind:      "skill",
+		TargetPath:      "skills/bad-secret-skill/SKILL.md",
+		Title:           "Leaked Secret Skill",
+		Cue:             "internal/server/**",
+		Lesson:          "Never embed Authorization: Bearer secret-test-token-1234567890 in skill docs.",
+		Confidence:      "medium",
+		ProposedContent: "Never embed Authorization: Bearer secret-test-token-1234567890 in skill docs.",
+	})
+
+	// 1. Approve valid rule proposal -> writes <knowledgeDir>/rules/db-reader-pool.md, lints clean, transitions to applied.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/proposals/"+ruleID+"/approve", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/proposals/%s/approve status = %d, want 200; body=%s", ruleID, st, string(raw))
+	}
+	var approvedRule db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &approvedRule); err != nil {
+		t.Fatalf("decode approved rule proposal: %v", err)
+	}
+	if approvedRule.Status != "applied" || approvedRule.AppliedRef == nil || *approvedRule.AppliedRef != "rules/db-reader-pool.md" {
+		t.Fatalf("approved rule proposal = %+v, want status=applied applied_ref=rules/db-reader-pool.md", approvedRule)
+	}
+	ruleDiskPath := filepath.Join(env.server.cfg.KnowledgeDir, "rules", "db-reader-pool.md")
+	ruleBytes, err := os.ReadFile(ruleDiskPath)
+	if err != nil {
+		t.Fatalf("read written rule file %s: %v", ruleDiskPath, err)
+	}
+	if !strings.Contains(string(ruleBytes), "PRAGMA query_only = 1") {
+		t.Fatalf("written rule file content unexpected: %q", string(ruleBytes))
+	}
+	ruleKI, err := env.store.GetKnowledgeItem(ctx, "rule:db-reader-pool.md")
+	if err != nil || ruleKI.Status != "active" || ruleKI.Origin != "human_approved" || ruleKI.ItemKind != "path_gated_rule" {
+		t.Fatalf("rule knowledge_item = (%+v, err=%v), want active human_approved path_gated_rule", ruleKI, err)
+	}
+	// Repeat approve -> 409 Conflict.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+ruleID+"/approve", map[string]any{})
+	if st != http.StatusConflict {
+		t.Fatalf("repeat approve rule status = %d, want 409; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "proposal_already_resolved")
+
+	// 2. Approve valid skill proposal -> writes <knowledgeDir>/skills/triage-flow/SKILL.md, lints clean, transitions to applied.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+skillID+"/approve", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/proposals/%s/approve status = %d, want 200; body=%s", skillID, st, string(raw))
+	}
+	var approvedSkill db.KnowledgeProposal
+	if err := json.Unmarshal(raw, &approvedSkill); err != nil {
+		t.Fatalf("decode approved skill proposal: %v", err)
+	}
+	if approvedSkill.Status != "applied" || approvedSkill.AppliedRef == nil || *approvedSkill.AppliedRef != "skills/triage-flow/SKILL.md" {
+		t.Fatalf("approved skill proposal = %+v, want status=applied applied_ref=skills/triage-flow/SKILL.md", approvedSkill)
+	}
+	skillDiskPath := filepath.Join(env.server.cfg.KnowledgeDir, "skills", "triage-flow", "SKILL.md")
+	skillBytes, err := os.ReadFile(skillDiskPath)
+	if err != nil {
+		t.Fatalf("read written skill file %s: %v", skillDiskPath, err)
+	}
+	if !strings.Contains(string(skillBytes), "name: triage-flow") || !strings.Contains(string(skillBytes), "checkpoint digests") {
+		t.Fatalf("written skill file content unexpected: %q", string(skillBytes))
+	}
+	skillKI, err := env.store.GetKnowledgeItem(ctx, "skill:triage-flow")
+	if err != nil || skillKI.Status != "active" || skillKI.Origin != "human_approved" || skillKI.ItemKind != "skill" {
+		t.Fatalf("skill knowledge_item = (%+v, err=%v), want active human_approved skill", skillKI, err)
+	}
+	lintRep, err := knowledge.LintKnowledgeDir(env.server.cfg.KnowledgeDir, env.server.knowledgeLinterOptions())
+	if err != nil || len(lintRep.Errors) != 0 {
+		t.Fatalf("LintKnowledgeDir after valid rule+skill approve: rep=%+v err=%v", lintRep, err)
+	}
+	// Repeat approve -> 409 Conflict.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+skillID+"/approve", map[string]any{})
+	if st != http.StatusConflict {
+		t.Fatalf("repeat approve skill status = %d, want 409; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "proposal_already_resolved")
+
+	// 3. Invalid rule proposal (stale term) -> 422 knowledge_lint_failed, status reverted to pending, 0 disk residue.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+badRuleID+"/approve", map[string]any{})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("approve stale rule status = %d, want 422; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "knowledge_lint_failed")
+	if p, gerr := env.store.GetKnowledgeProposal(ctx, badRuleID); gerr != nil || p.Status != "pending" {
+		t.Fatalf("stale rule proposal after rejected approve = (%+v, err=%v), want pending", p, gerr)
+	}
+	if _, serr := os.Stat(filepath.Join(env.server.cfg.KnowledgeDir, "rules", "bad-stale-rule.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rejected stale rule file leaked to disk: stat err=%v", serr)
+	}
+
+	// 4. Invalid skill proposal (secret marker) -> 422 knowledge_lint_failed, status reverted to pending, 0 disk residue.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+badSkillID+"/approve", map[string]any{})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("approve secret skill status = %d, want 422; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "knowledge_lint_failed")
+	if p, gerr := env.store.GetKnowledgeProposal(ctx, badSkillID); gerr != nil || p.Status != "pending" {
+		t.Fatalf("secret skill proposal after rejected approve = (%+v, err=%v), want pending", p, gerr)
+	}
+	if _, serr := os.Stat(filepath.Join(env.server.cfg.KnowledgeDir, "skills", "bad-secret-skill", "SKILL.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rejected secret skill file leaked to disk: stat err=%v", serr)
+	}
+}
+
+func TestOpsKnowledgeItemsCRUDAndDiskSync(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+	now := env.clock.Now().Unix()
+	projID := "pf"
+	scope := "project:" + projID
+
+	rulePath := filepath.Join(env.server.cfg.KnowledgeDir, "rules", "ops-rule.md")
+	ruleContent := "---\nproject: pf\npaths:\n  - \"internal/server/**\"\n---\n# Ops Rule\n\nKeep ops endpoints deterministic.\n"
+	if err := os.MkdirAll(filepath.Dir(rulePath), 0o700); err != nil {
+		t.Fatalf("mkdir rules dir: %v", err)
+	}
+	if err := os.WriteFile(rulePath, []byte(ruleContent), 0o600); err != nil {
+		t.Fatalf("write ops-rule.md: %v", err)
+	}
+	ruleSum := sha256.Sum256([]byte(ruleContent))
+	factSum := sha256.Sum256([]byte("- Global ops fact"))
+
+	for _, it := range []db.KnowledgeItem{
+		{
+			ID:               "rule:ops-rule.md",
+			Scope:            scope,
+			ProjectID:        &projID,
+			ItemKind:         "path_gated_rule",
+			Origin:           "human_approved",
+			StorageRef:       "rules/ops-rule.md",
+			ContentSHA256:    hex.EncodeToString(ruleSum[:]),
+			Title:            "Ops Rule",
+			Content:          ruleContent,
+			CueOrPathsJSON:   `["internal/server/**"]`,
+			AnchorTokensJSON: `[]`,
+			Status:           "active",
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		},
+		{
+			ID:               "fact:opsglobal0000001",
+			Scope:            "global",
+			ItemKind:         "always_on_fact",
+			Origin:           "manual",
+			StorageRef:       knowledge.GlobalFactsFileName,
+			ContentSHA256:    hex.EncodeToString(factSum[:]),
+			Title:            "Global Ops Fact",
+			Content:          "- Global ops fact",
+			CueOrPathsJSON:   `[]`,
+			AnchorTokensJSON: `[]`,
+			Status:           "active",
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		},
+	} {
+		if err := env.store.UpsertKnowledgeItem(ctx, it); err != nil {
+			t.Fatalf("UpsertKnowledgeItem(%s): %v", it.ID, err)
+		}
+	}
+
+	if st, raw := env.doJSON(http.MethodGet, "/api/v1/ops/knowledge-items?status=bogus", nil); st != http.StatusBadRequest {
+		t.Fatalf("list knowledge-items invalid status = %d, want 400; body=%s", st, string(raw))
+	}
+	if st, raw := env.doJSON(http.MethodGet, "/api/v1/ops/knowledge-items?limit=0", nil); st != http.StatusBadRequest {
+		t.Fatalf("list knowledge-items limit=0 status = %d, want 400; body=%s", st, string(raw))
+	}
+
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/ops/knowledge-items?project_id=pf&status=active", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/ops/knowledge-items status = %d, want 200; body=%s", st, string(raw))
+	}
+	var kiList struct {
+		Epoch       int64              `json:"epoch"`
+		GlobalEpoch int64              `json:"global_epoch"`
+		Items       []db.KnowledgeItem `json:"items"`
+	}
+	if err := json.Unmarshal(raw, &kiList); err != nil {
+		t.Fatalf("decode knowledge-items list: %v", err)
+	}
+	if len(kiList.Items) != 1 || kiList.Items[0].ID != "rule:ops-rule.md" {
+		t.Fatalf("knowledge-items active for pf = %+v, want [rule:ops-rule.md]", kiList.Items)
+	}
+
+	for _, ep := range []struct {
+		path string
+		body any
+	}{
+		{"/api/v1/ops/knowledge-items/missing-item/pin", map[string]any{"pinned": true}},
+		{"/api/v1/ops/knowledge-items/missing-item/archive", map[string]any{}},
+		{"/api/v1/ops/knowledge-items/missing-item/restore", map[string]any{}},
+	} {
+		if st, raw := env.doJSON(http.MethodPost, ep.path, ep.body); st != http.StatusNotFound {
+			t.Fatalf("POST %s status = %d, want 404; body=%s", ep.path, st, string(raw))
+		}
+	}
+	if st, raw := env.doJSON(http.MethodPost, "/api/v1/ops/knowledge-items/rule:ops-rule.md/pin", map[string]any{}); st != http.StatusBadRequest {
+		t.Fatalf("pin knowledge-item missing pinned status = %d, want 400; body=%s", st, string(raw))
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/knowledge-items/rule:ops-rule.md/pin", map[string]any{"pinned": true})
+	if st != http.StatusOK {
+		t.Fatalf("pin knowledge-item status = %d, want 200; body=%s", st, string(raw))
+	}
+	var kiResp db.KnowledgeItem
+	if err := json.Unmarshal(raw, &kiResp); err != nil || !kiResp.Pinned {
+		t.Fatalf("pin knowledge-item resp = (%+v, err=%v), want pinned=true", kiResp, err)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/knowledge-items/rule:ops-rule.md/archive", map[string]any{"reason": "obsolete_in_test"})
+	if st != http.StatusOK {
+		t.Fatalf("archive knowledge-item status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &kiResp); err != nil || kiResp.Status != "archived" || kiResp.ArchiveReason != "obsolete_in_test" || kiResp.HarmfulCount != 1 {
+		t.Fatalf("archive knowledge-item resp = (%+v, err=%v), want archived reason=obsolete_in_test harmful=1", kiResp, err)
+	}
+	if _, serr := os.Stat(rulePath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("archive knowledge-item did not remove %s: stat err=%v", rulePath, serr)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/knowledge-items?project_id=pf&status=archived", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET archived knowledge-items status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &kiList); err != nil || len(kiList.Items) != 1 || kiList.Items[0].ID != "rule:ops-rule.md" {
+		t.Fatalf("archived knowledge-items = (%+v, err=%v), want [rule:ops-rule.md]", kiList.Items, err)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/knowledge-items/rule:ops-rule.md/restore", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("restore knowledge-item status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &kiResp); err != nil || kiResp.Status != "active" || kiResp.ArchiveReason != "" || kiResp.ArchivedAt != nil {
+		t.Fatalf("restore knowledge-item resp = (%+v, err=%v), want active", kiResp, err)
+	}
+	if restoredBytes, rerr := os.ReadFile(rulePath); rerr != nil || !strings.Contains(string(restoredBytes), "Keep ops endpoints deterministic.") {
+		t.Fatalf("restore knowledge-item did not rewrite %s: %q err=%v", rulePath, string(restoredBytes), rerr)
+	}
+}
+
+func TestOpsMacrosCRUDAndSeededGateMacros(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+	now := env.clock.Now().Unix()
+	projID := "pf"
+	scope := "project:" + projID
+
+	projTOML := "[policy]\nmax_subsystems_per_wave = 3\nreproduce_before_fix = false\n\n" +
+		"[[gates]]\nname = \"unit\"\ncmd = \"go test ./...\"\nbackend = \"local\"\nlock_class = \"light\"\n\n" +
+		"[[gates]]\nname = \"build\"\ncmd = \"go build ./...\"\nbackend = \"offload\"\nlock_class = \"heavy\"\n"
+	if err := os.MkdirAll(filepath.Join(env.repoPF, ".ace"), 0o755); err != nil {
+		t.Fatalf("mkdir .ace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(env.repoPF, ".ace", "project.toml"), []byte(projTOML), 0o644); err != nil {
+		t.Fatalf("write project.toml: %v", err)
+	}
+
+	macroSum := sha256.Sum256([]byte("test-pkg-macro"))
+	if err := env.store.UpsertToolMacro(ctx, db.ToolMacro{
+		ID:                "tm-ops-1",
+		Scope:             scope,
+		ProjectID:         &projID,
+		Name:              "test-pkg",
+		Description:       "Run package tests",
+		Runner:            "exec",
+		ReadOnly:          true,
+		ParamsSchemaJSON:  `[{"name":"pkg","type":"pkg_glob","required":true}]`,
+		StepsJSON:         `["go test -count=1 {{pkg}}"]`,
+		FingerprintSHA256: hex.EncodeToString(macroSum[:]),
+		Status:            "active",
+		Pinned:            false,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}); err != nil {
+		t.Fatalf("UpsertToolMacro: %v", err)
+	}
+	if err := env.store.UpsertKnowledgeItem(ctx, db.KnowledgeItem{
+		ID:               "macro:tm-ops-1",
+		Scope:            scope,
+		ProjectID:        &projID,
+		ItemKind:         "tool_macro",
+		Origin:           "auto_macro",
+		StorageRef:       "tool_macros/tm-ops-1",
+		ContentSHA256:    hex.EncodeToString(macroSum[:]),
+		Title:            "test-pkg",
+		Content:          "go test -count=1 {{pkg}}",
+		CueOrPathsJSON:   `[]`,
+		AnchorTokensJSON: `[]`,
+		Status:           "active",
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}); err != nil {
+		t.Fatalf("UpsertKnowledgeItem(macro:tm-ops-1): %v", err)
+	}
+
+	if st, raw := env.doJSON(http.MethodGet, "/api/v1/ops/macros?status=bogus", nil); st != http.StatusBadRequest {
+		t.Fatalf("list macros invalid status = %d, want 400; body=%s", st, string(raw))
+	}
+
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/ops/macros?project_id=pf&status=active", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/ops/macros status = %d, want 200; body=%s", st, string(raw))
+	}
+	var macroList struct {
+		Epoch  int64          `json:"epoch"`
+		Macros []opsMacroView `json:"macros"`
+	}
+	if err := json.Unmarshal(raw, &macroList); err != nil {
+		t.Fatalf("decode macros list: %v", err)
+	}
+	byID := make(map[string]opsMacroView, len(macroList.Macros))
+	for _, m := range macroList.Macros {
+		byID[m.ID] = m
+	}
+	if len(byID) != 3 {
+		t.Fatalf("active macros for pf = %+v, want 3 (gate:unit, gate:build, tm-ops-1)", macroList.Macros)
+	}
+	if gu := byID["gate:unit"]; gu.Origin != "config" || !gu.Pinned || gu.Runner != "shell" || gu.Status != "active" {
+		t.Fatalf("gate:unit view unexpected: %+v", gu)
+	}
+	if gb := byID["gate:build"]; gb.Origin != "config" || !gb.Pinned || gb.Runner != "exec" || gb.Status != "active" {
+		t.Fatalf("gate:build view unexpected: %+v", gb)
+	}
+	if tm := byID["tm-ops-1"]; tm.Origin != "auto_macro" || tm.Pinned || tm.Runner != "exec" {
+		t.Fatalf("tm-ops-1 view unexpected: %+v", tm)
+	}
+
+	// Global scope must exclude project gate:<name> macros.
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/macros?project_id=global", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET global macros status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &macroList); err != nil || len(macroList.Macros) != 0 {
+		t.Fatalf("global macros = (%+v, err=%v), want empty", macroList.Macros, err)
+	}
+
+	// Config-managed gate:<name> macros must reject pin/archive/restore with 409 config_managed_macro.
+	for _, ep := range []struct {
+		path string
+		body any
+	}{
+		{"/api/v1/ops/macros/gate:unit/pin", map[string]any{"pinned": false}},
+		{"/api/v1/ops/macros/gate:unit/archive", map[string]any{}},
+		{"/api/v1/ops/macros/gate:unit/restore", map[string]any{}},
+	} {
+		st, raw = env.doJSON(http.MethodPost, ep.path, ep.body)
+		if st != http.StatusConflict {
+			t.Fatalf("POST %s status = %d, want 409; body=%s", ep.path, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "config_managed_macro")
+	}
+
+	for _, ep := range []struct {
+		path string
+		body any
+	}{
+		{"/api/v1/ops/macros/no-such-macro/pin", map[string]any{"pinned": true}},
+		{"/api/v1/ops/macros/no-such-macro/archive", map[string]any{}},
+		{"/api/v1/ops/macros/no-such-macro/restore", map[string]any{}},
+	} {
+		if st, raw := env.doJSON(http.MethodPost, ep.path, ep.body); st != http.StatusNotFound {
+			t.Fatalf("POST %s status = %d, want 404; body=%s", ep.path, st, string(raw))
+		}
+	}
+	if st, raw := env.doJSON(http.MethodPost, "/api/v1/ops/macros/tm-ops-1/pin", map[string]any{}); st != http.StatusBadRequest {
+		t.Fatalf("pin macro missing pinned status = %d, want 400; body=%s", st, string(raw))
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/macros/tm-ops-1/pin", map[string]any{"pinned": true})
+	if st != http.StatusOK {
+		t.Fatalf("pin tm-ops-1 status = %d, want 200; body=%s", st, string(raw))
+	}
+	var mView opsMacroView
+	if err := json.Unmarshal(raw, &mView); err != nil || !mView.Pinned {
+		t.Fatalf("pin tm-ops-1 resp = (%+v, err=%v), want pinned=true", mView, err)
+	}
+	if linkedKI, err := env.store.GetKnowledgeItem(ctx, "macro:tm-ops-1"); err != nil || !linkedKI.Pinned {
+		t.Fatalf("linked knowledge_item macro:tm-ops-1 after pin = (%+v, err=%v), want pinned=true", linkedKI, err)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/macros/tm-ops-1/archive", map[string]any{"reason": "retired"})
+	if st != http.StatusOK {
+		t.Fatalf("archive tm-ops-1 status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &mView); err != nil || mView.Status != "archived" {
+		t.Fatalf("archive tm-ops-1 resp = (%+v, err=%v), want status=archived", mView, err)
+	}
+	if linkedKI, err := env.store.GetKnowledgeItem(ctx, "macro:tm-ops-1"); err != nil || linkedKI.Status != "archived" {
+		t.Fatalf("linked knowledge_item macro:tm-ops-1 after archive = (%+v, err=%v), want archived", linkedKI, err)
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/macros?project_id=pf&status=archived", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET archived macros status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &macroList); err != nil || len(macroList.Macros) != 1 || macroList.Macros[0].ID != "tm-ops-1" {
+		t.Fatalf("archived macros = (%+v, err=%v), want only tm-ops-1 (no gate:* macros)", macroList.Macros, err)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/macros/tm-ops-1/restore", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("restore tm-ops-1 status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &mView); err != nil || mView.Status != "active" {
+		t.Fatalf("restore tm-ops-1 resp = (%+v, err=%v), want status=active", mView, err)
+	}
+	if linkedKI, err := env.store.GetKnowledgeItem(ctx, "macro:tm-ops-1"); err != nil || linkedKI.Status != "active" {
+		t.Fatalf("linked knowledge_item macro:tm-ops-1 after restore = (%+v, err=%v), want active", linkedKI, err)
+	}
+}
+
+func TestSettingsLearningDefaultsRESTAndMCPForwarding(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+	ctrl := env.server.NewWorkspaceAdminController()
+	if err := env.mcpSrv.SetWorkspaceAdminController(ctrl); err != nil {
+		t.Fatalf("SetWorkspaceAdminController: %v", err)
+	}
+	busSub := env.bus.Subscribe(64)
+	defer busSub.Close()
+
+	// 1. Initial GET /api/v1/settings reports true learning defaults and prune_idle_epochs=0.
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/settings status = %d, want 200; body=%s", st, string(raw))
+	}
+	var sr settingsResponse
+	if err := json.Unmarshal(raw, &sr); err != nil {
+		t.Fatalf("decode initial settings: %v", err)
+	}
+	if !sr.Settings.AutoAdjudicate || !sr.Settings.AutoMacroSynthesis || sr.Settings.PruneIdleEpochs != 0 {
+		t.Fatalf("initial learning settings = (%v, %v, %d), want (true, true, 0)",
+			sr.Settings.AutoAdjudicate, sr.Settings.AutoMacroSynthesis, sr.Settings.PruneIdleEpochs)
+	}
+
+	// 2. PATCH /api/v1/settings omitting learning fields preserves true defaults.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"theme": "everforest-light"})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH theme status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &sr); err != nil {
+		t.Fatalf("decode patched settings: %v", err)
+	}
+	if sr.Settings.Theme != "everforest-light" || !sr.Settings.AutoAdjudicate || !sr.Settings.AutoMacroSynthesis || sr.Settings.PruneIdleEpochs != 0 {
+		t.Fatalf("omitted learning fields clobbered: %+v", sr.Settings)
+	}
+	revAfterLight := sr.Revision
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after PATCH theme = %d, want 1", n)
+	}
+
+	// 3. Invalid prune_idle_epochs via REST -> 422 invalid_setting with 0 DB/revision/bus side effects.
+	for _, badEpochs := range []int{-1, 1, 9, 1001} {
+		st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"prune_idle_epochs": badEpochs})
+		if st != http.StatusUnprocessableEntity {
+			t.Fatalf("PATCH prune_idle_epochs=%d status = %d, want 422; body=%s", badEpochs, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "invalid_setting")
+	}
+	curAfterBad, revAfterBad := env.server.CurrentSettings()
+	if revAfterBad != revAfterLight || curAfterBad.PruneIdleEpochs != 0 || !curAfterBad.AutoAdjudicate || !curAfterBad.AutoMacroSynthesis {
+		t.Fatalf("invalid REST prune_idle_epochs mutated state: settings=%+v rev=%d (want %d)", curAfterBad, revAfterBad, revAfterLight)
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected REST prune_idle_epochs = %d, want 0", n)
+	}
+
+	// 4. Valid REST boundaries (10, 1000) and toggles persist cleanly and survive omitted patches.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"auto_adjudicate":      false,
+		"auto_macro_synthesis": false,
+		"prune_idle_epochs":    10,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH valid learning settings status = %d, want 200; body=%s", st, string(raw))
+	}
+	if err := json.Unmarshal(raw, &sr); err != nil {
+		t.Fatalf("decode updated learning settings: %v", err)
+	}
+	if sr.Settings.AutoAdjudicate || sr.Settings.AutoMacroSynthesis || sr.Settings.PruneIdleEpochs != 10 {
+		t.Fatalf("REST updated learning settings = %+v, want (false, false, 10)", sr.Settings)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{"prune_idle_epochs": 1000})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH prune_idle_epochs=1000 status = %d, want 200; body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodDelete, "/api/v1/settings", nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/settings status = %d, want 200; body=%s", st, string(raw))
+	}
+	if n := drainBusEvents(busSub); n != 3 {
+		t.Fatalf("bus events across valid REST settings mutations = %d, want 3", n)
+	}
+
+	// 5. Direct serverWorkspaceAdminController.UpdateSettings preserves omitted true defaults,
+	//    forwards AutoAdjudicate / AutoMacroSynthesis / PruneIdleEpochs, and rejects invalid prune_idle_epochs.
+	darkTheme := "tokyo-night"
+	resAny, err := ctrl.UpdateSettings(ctx, mcp.SettingsPatchRequest{Theme: &darkTheme})
+	if err != nil {
+		t.Fatalf("UpdateSettings(omitted learning): %v", err)
+	}
+	resTyped, ok := resAny.(settingsResponse)
+	if !ok {
+		t.Fatalf("UpdateSettings returned %T, want settingsResponse", resAny)
+	}
+	if !resTyped.Settings.AutoAdjudicate || !resTyped.Settings.AutoMacroSynthesis || resTyped.Settings.PruneIdleEpochs != 0 {
+		t.Fatalf("UpdateSettings omitted learning fields clobbered defaults: %+v", resTyped.Settings)
+	}
+
+	fVal := false
+	epochs60 := 60
+	resAny, err = ctrl.UpdateSettings(ctx, mcp.SettingsPatchRequest{
+		AutoAdjudicate:     &fVal,
+		AutoMacroSynthesis: &fVal,
+		PruneIdleEpochs:    &epochs60,
+	})
+	if err != nil {
+		t.Fatalf("UpdateSettings(learning fields): %v", err)
+	}
+	resTyped, ok = resAny.(settingsResponse)
+	if !ok {
+		t.Fatalf("UpdateSettings returned %T, want settingsResponse", resAny)
+	}
+	if resTyped.Settings.AutoAdjudicate || resTyped.Settings.AutoMacroSynthesis || resTyped.Settings.PruneIdleEpochs != 60 {
+		t.Fatalf("UpdateSettings did not forward learning fields: %+v", resTyped.Settings)
+	}
+	persisted, found, err := env.store.LoadUserSettings(ctx)
+	if err != nil || !found || persisted.AutoAdjudicate || persisted.AutoMacroSynthesis || persisted.PruneIdleEpochs != 60 {
+		t.Fatalf("LoadUserSettings after UpdateSettings = (%+v, found=%v, err=%v), want (false, false, 60)", persisted, found, err)
+	}
+	revBeforeBadCtrl := resTyped.Revision
+	if n := drainBusEvents(busSub); n != 2 {
+		t.Fatalf("bus events across valid UpdateSettings calls = %d, want 2", n)
+	}
+
+	for _, badEpochs := range []int{-1, 9, 1001} {
+		v := badEpochs
+		if _, uerr := ctrl.UpdateSettings(ctx, mcp.SettingsPatchRequest{PruneIdleEpochs: &v}); uerr == nil {
+			t.Fatalf("UpdateSettings(prune_idle_epochs=%d) unexpectedly succeeded", badEpochs)
+		}
+	}
+	curAfterBadCtrl, revAfterBadCtrl := env.server.CurrentSettings()
+	if revAfterBadCtrl != revBeforeBadCtrl || curAfterBadCtrl.PruneIdleEpochs != 60 {
+		t.Fatalf("rejected UpdateSettings mutated state: settings=%+v rev=%d (want %d)", curAfterBadCtrl, revAfterBadCtrl, revBeforeBadCtrl)
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on rejected UpdateSettings = %d, want 0", n)
+	}
+
+	// 6. End-to-end MCP IPC tools/call ace_settings_update.
+	const mcpSID = "s-mcp-settings-learn"
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	if err := env.mcpSrv.RegisterSession(mcpSID, tok, &mcp.SessionState{
+		Policy:      policy.SessionContext{SessionID: mcpSID, WorktreePath: env.repoPF, Mode: "act", EditStrategyMode: "fuzzy_4stage"},
+		Interactive: true,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", mcpSID, err)
+	}
+	callMCPSettings := func(id int, args map[string]any) (string, bool) {
+		t.Helper()
+		rpcPayload, merr := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      id,
+			"method":  "tools/call",
+			"params": map[string]any{
+				"name":      "ace_settings_update",
+				"arguments": args,
+			},
+		})
+		if merr != nil {
+			t.Fatalf("marshal rpc: %v", merr)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", bytes.NewReader(rpcPayload))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-ACE-Session-ID", mcpSID)
+		req.Header.Set("Authorization", "Bearer "+tok)
+		rec := httptest.NewRecorder()
+		env.server.IPCHandler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("MCP ace_settings_update HTTP status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		var rpcResp struct {
+			Result struct {
+				Content []struct {
+					Text string `json:"text"`
+				} `json:"content"`
+				IsError bool `json:"isError"`
+			} `json:"result"`
+		}
+		if uerr := json.Unmarshal(rec.Body.Bytes(), &rpcResp); uerr != nil {
+			t.Fatalf("decode MCP response: %v (raw=%s)", uerr, rec.Body.String())
+		}
+		if len(rpcResp.Result.Content) == 0 {
+			t.Fatalf("empty MCP content: %s", rec.Body.String())
+		}
+		return rpcResp.Result.Content[0].Text, rpcResp.Result.IsError
+	}
+
+	if txt, isErr := callMCPSettings(1, map[string]any{"reset": true}); isErr {
+		t.Fatalf("MCP reset failed: %s", txt)
+	}
+	if txt, isErr := callMCPSettings(2, map[string]any{"theme": "everforest-light"}); isErr {
+		t.Fatalf("MCP omitted learning patch failed: %s", txt)
+	}
+	if cur, _ := env.server.CurrentSettings(); !cur.AutoAdjudicate || !cur.AutoMacroSynthesis || cur.PruneIdleEpochs != 0 {
+		t.Fatalf("MCP omitted learning patch clobbered defaults: %+v", cur)
+	}
+	if txt, isErr := callMCPSettings(3, map[string]any{"auto_adjudicate": false, "auto_macro_synthesis": false, "prune_idle_epochs": 42}); isErr {
+		t.Fatalf("MCP explicit learning patch failed: %s", txt)
+	}
+	if cur, _ := env.server.CurrentSettings(); cur.AutoAdjudicate || cur.AutoMacroSynthesis || cur.PruneIdleEpochs != 42 {
+		t.Fatalf("MCP explicit learning patch did not persist: %+v", cur)
+	}
+	if n := drainBusEvents(busSub); n != 3 {
+		t.Fatalf("bus events across valid MCP ace_settings_update calls = %d, want 3", n)
+	}
+	if txt, isErr := callMCPSettings(4, map[string]any{"prune_idle_epochs": 9}); !isErr {
+		t.Fatalf("MCP invalid prune_idle_epochs=9 unexpectedly succeeded: %s", txt)
+	}
+	if cur, _ := env.server.CurrentSettings(); cur.PruneIdleEpochs != 42 {
+		t.Fatalf("MCP invalid prune_idle_epochs mutated settings: %+v", cur)
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events on MCP invalid prune_idle_epochs = %d, want 0", n)
+	}
+}
+
+func TestPolicyContextSkillsMountPreservationAndDeleteCleanup(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+
+	createSess := func(title string) sessionView {
+		t.Helper()
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": "pf",
+			"title":              title,
+			"mode":               "act",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session %q status = %d, want 201; body=%s", title, st, string(raw))
+		}
+		var sv sessionView
+		if err := json.Unmarshal(raw, &sv); err != nil {
+			t.Fatalf("decode session %q: %v", title, err)
+		}
+		return sv
+	}
+	s1 := createSess("Skills mount session 1")
+	s2 := createSess("Skills mount session 2")
+
+	addDir1, wantMount1 := acp.SessionSkillsAddDir(env.runDir, s1.ID)
+	addDir2, wantMount2 := acp.SessionSkillsAddDir(env.runDir, s2.ID)
+	if addDir1 == "" || wantMount1 == "" || addDir2 == "" || wantMount2 == "" {
+		t.Fatalf("SessionSkillsAddDir returned empty paths: (%q,%q) (%q,%q)", addDir1, wantMount1, addDir2, wantMount2)
+	}
+	t.Cleanup(func() {
+		if err := removeReadOnlyDirTree(addDir2); err != nil {
+			t.Errorf("cleanup sibling addDir2: %v", err)
+		}
+	})
+
+	// Seed a real knowledge skill and stage read-only (0555/0444) skill trees for both sessions.
+	skillSrcDir := filepath.Join(env.server.cfg.KnowledgeDir, "skills", "demo-skill")
+	if err := os.MkdirAll(skillSrcDir, 0o700); err != nil {
+		t.Fatalf("mkdir demo-skill: %v", err)
+	}
+	skillBody := "---\nname: demo-skill\ndescription: Demo staged skill for server tests.\n---\n# Demo Skill\n\nFollow verification steps.\n"
+	if err := os.WriteFile(filepath.Join(skillSrcDir, "SKILL.md"), []byte(skillBody), 0o600); err != nil {
+		t.Fatalf("write demo-skill SKILL.md: %v", err)
+	}
+	if slugs, err := knowledge.StageDriverSkillsDir(wantMount1, env.server.cfg.KnowledgeDir, env.server.cfg.VendorSkillsDir, "pf", nil); err != nil || !slices.Contains(slugs, "demo-skill") {
+		t.Fatalf("StageDriverSkillsDir(s1) = (%v, %v), want demo-skill", slugs, err)
+	}
+	if slugs, err := knowledge.StageDriverSkillsDir(wantMount2, env.server.cfg.KnowledgeDir, env.server.cfg.VendorSkillsDir, "pf", nil); err != nil || !slices.Contains(slugs, "demo-skill") {
+		t.Fatalf("StageDriverSkillsDir(s2) = (%v, %v), want demo-skill", slugs, err)
+	}
+	stagedDirInfo, err := os.Stat(filepath.Join(wantMount1, "demo-skill"))
+	if err != nil || stagedDirInfo.Mode().Perm() != 0o555 {
+		t.Fatalf("staged skill dir perm = %o (err=%v), want 0555", stagedDirInfo.Mode().Perm(), err)
+	}
+	stagedFilePath1 := filepath.Join(wantMount1, "demo-skill", "SKILL.md")
+	stagedFileInfo, err := os.Stat(stagedFilePath1)
+	if err != nil || stagedFileInfo.Mode().Perm() != 0o444 {
+		t.Fatalf("staged skill file perm = %o (err=%v), want 0444", stagedFileInfo.Mode().Perm(), err)
+	}
+
+	// 1. buildPolicyContext populates SkillsMountDir deterministically and preserves it across
+	//    session mode switch, linked project refresh, and refreshMCPSessionState.
+	row1, err := env.server.loadSessionRow(ctx, s1.ID)
+	if err != nil {
+		t.Fatalf("loadSessionRow(s1): %v", err)
+	}
+	initPctx := env.server.buildPolicyContext(ctx, row1)
+	if initPctx.SkillsMountDir != wantMount1 {
+		t.Fatalf("initial buildPolicyContext.SkillsMountDir = %q, want %q", initPctx.SkillsMountDir, wantMount1)
+	}
+
+	tok1, _, err := env.server.getOrCreateIPCToken(s1.ID)
+	if err != nil {
+		t.Fatalf("getOrCreateIPCToken(s1): %v", err)
+	}
+	prof1 := env.server.EffectiveProfile(row1.BehaviorProfileID, row1.EngineID, row1.ModelID)
+	st1 := &mcp.SessionState{Policy: initPctx, Profile: prof1, TurnSeq: 1, Interactive: true}
+	if err := env.mcpSrv.RegisterSession(s1.ID, tok1, st1); err != nil {
+		t.Fatalf("mcp RegisterSession(s1): %v", err)
+	}
+	env.server.setMCPSessionState(s1.ID, st1)
+	if err := env.acpMgr.RegisterSession(acp.SessionConfig{
+		SessionID:     s1.ID,
+		WorktreePath:  row1.WorktreePath,
+		IPCSock:       filepath.Join(env.runDir, "ipc.sock"),
+		IPCToken:      tok1,
+		RuntimeDir:    env.runDir,
+		SkillsAddDir:  addDir1,
+		Mode:          row1.Mode,
+		PolicyContext: initPctx,
+	}); err != nil {
+		t.Fatalf("acp RegisterSession(s1): %v", err)
+	}
+
+	// Mode refresh + linked project refresh + full refreshMCPSessionState(buildPolicyContext).
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/sessions/"+s1.ID, map[string]any{"mode": "ask_plan"}); st != http.StatusOK {
+		t.Fatalf("PATCH mode status = %d, want 200; body=%s", st, string(raw))
+	}
+	if st, raw := env.doJSON(http.MethodPatch, "/api/v1/sessions/"+s1.ID+"/project", map[string]any{"linked_project_ids": []string{"df"}}); st != http.StatusOK {
+		t.Fatalf("PATCH linked projects status = %d, want 200; body=%s", st, string(raw))
+	}
+	env.server.refreshLiveLinkedPolicyForSessions(ctx, []string{s1.ID})
+
+	freshRow1, err := env.server.loadSessionRow(ctx, s1.ID)
+	if err != nil {
+		t.Fatalf("reload session s1: %v", err)
+	}
+	refreshedPctx := env.server.buildPolicyContext(ctx, freshRow1)
+	if refreshedPctx.SkillsMountDir != wantMount1 {
+		t.Fatalf("refreshed buildPolicyContext.SkillsMountDir = %q, want %q", refreshedPctx.SkillsMountDir, wantMount1)
+	}
+	env.server.refreshMCPSessionState(s1.ID, refreshedPctx, prof1)
+
+	var gotMCPPolicy policy.SessionContext
+	env.mcpSrv.UpdateSessionPolicy(s1.ID, func(pc *policy.SessionContext) {
+		gotMCPPolicy = *pc
+	})
+	if gotMCPPolicy.SkillsMountDir != wantMount1 || gotMCPPolicy.Mode != "ask_plan" || !slices.Contains(gotMCPPolicy.LinkedProjectPaths, env.repoDF) {
+		t.Fatalf("MCP session policy after refresh = %+v, want SkillsMountDir=%q Mode=ask_plan LinkedProjectPaths containing %q",
+			gotMCPPolicy, wantMount1, env.repoDF)
+	}
+	acpPol, ok := env.acpMgr.PreToolUsePolicyLookup(s1.ID)
+	if !ok || acpPol.SkillsMountDir != wantMount1 || acpPol.Session.SkillsMountDir != wantMount1 {
+		t.Fatalf("ACP PreToolUsePolicyLookup after refresh = (ok=%v, pol=%+v), want SkillsMountDir=%q", ok, acpPol, wantMount1)
+	}
+	if err := env.broker.CheckPathAccess(gotMCPPolicy, stagedFilePath1, policy.AccessRead); err != nil {
+		t.Fatalf("CheckPathAccess(AccessRead) on staged skill failed after refresh: %v", err)
+	}
+	if err := env.broker.CheckPathAccess(gotMCPPolicy, stagedFilePath1, policy.AccessWrite); !errors.Is(err, policy.ErrPolicyDenied) {
+		t.Fatalf("CheckPathAccess(AccessWrite) on staged skill = %v, want ErrPolicyDenied", err)
+	}
+
+	// 2. handleDeleteSession cleans up <runtimeDir>/add-dirs/<safeSID> (including 0555/0444 staged skills),
+	//    passthrough JSON, and steer queue even when untracked in s.stagedSkillsDirs (post-restart scenario),
+	//    without disturbing sibling session s2.
+	safeS1 := acp.SanitizeSessionID(s1.ID)
+	passthroughPath1 := filepath.Join(env.runDir, "passthrough", safeS1+".json")
+	if err := os.MkdirAll(filepath.Dir(passthroughPath1), 0o700); err != nil {
+		t.Fatalf("mkdir passthrough dir: %v", err)
+	}
+	if err := os.WriteFile(passthroughPath1, []byte(`{"ok":true}`), 0o600); err != nil {
+		t.Fatalf("write passthrough json: %v", err)
+	}
+	const acpRef1 = "acp-ref-del-1"
+	if _, err := env.store.Writer().ExecContext(ctx, `UPDATE sessions SET acp_session_ref = ? WHERE id = ?;`, acpRef1, s1.ID); err != nil {
+		t.Fatalf("set acp_session_ref on s1: %v", err)
+	}
+	steerDir := filepath.Join(env.runDir, "steer")
+	if err := os.MkdirAll(steerDir, 0o700); err != nil {
+		t.Fatalf("mkdir steerDir: %v", err)
+	}
+	if err := acp.EnqueueSteer(ctx, steerDir, acpRef1, "pending steer on deleted session"); err != nil {
+		t.Fatalf("EnqueueSteer(s1): %v", err)
+	}
+	steerQueuePath1 := filepath.Join(steerDir, acp.SanitizeSessionID(acpRef1)+".queue")
+
+	// Clear in-memory stagedSkillsDirs entry to prove handleDeleteSession cleans up deterministically from RuntimeDir.
+	env.server.ipcTokenMu.Lock()
+	delete(env.server.stagedSkillsDirs, s1.ID)
+	env.server.ipcTokenMu.Unlock()
+
+	// Negative check: deleting a missing session returns 404 and leaves s1 and s2 runtime dirs untouched.
+	if st, raw := env.doJSON(http.MethodDelete, "/api/v1/sessions/does-not-exist", nil); st != http.StatusNotFound {
+		t.Fatalf("DELETE missing session status = %d, want 404; body=%s", st, string(raw))
+	}
+	if _, serr := os.Stat(addDir1); serr != nil {
+		t.Fatalf("404 delete removed s1 addDir1: %v", serr)
+	}
+
+	st, raw := env.doJSON(http.MethodDelete, "/api/v1/sessions/"+s1.ID, nil)
+	if st != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/sessions/%s status = %d, want 200; body=%s", s1.ID, st, string(raw))
+	}
+	if _, serr := os.Stat(addDir1); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("DELETE session did not clean up %s: stat err=%v", addDir1, serr)
+	}
+	if _, serr := os.Stat(passthroughPath1); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("DELETE session did not clean up %s: stat err=%v", passthroughPath1, serr)
+	}
+	if _, serr := os.Stat(steerQueuePath1); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("DELETE session did not clean up %s: stat err=%v", steerQueuePath1, serr)
+	}
+	if _, serr := os.Stat(filepath.Join(wantMount2, "demo-skill", "SKILL.md")); serr != nil {
+		t.Fatalf("DELETE s1 disturbed sibling session s2 staged skills: %v", serr)
 	}
 }

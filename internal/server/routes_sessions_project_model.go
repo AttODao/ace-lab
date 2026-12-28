@@ -3140,6 +3140,9 @@ func (c *serverWorkspaceAdminController) UpdateSettings(ctx context.Context, req
 		FlowNodeRetentionHours:    req.FlowNodeRetentionHours,
 		FlowNodeAutoDismissHours:  req.FlowNodeAutoDismissHours,
 		SessionAutoArchiveHours:   req.SessionAutoArchiveHours,
+		AutoAdjudicate:            req.AutoAdjudicate,
+		AutoMacroSynthesis:        req.AutoMacroSynthesis,
+		PruneIdleEpochs:           req.PruneIdleEpochs,
 		FeatureModels:             req.FeatureModels,
 	}
 	resp, _, _, err := c.s.applySettingsPatch(ctx, patch)
