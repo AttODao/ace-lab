@@ -72,7 +72,7 @@ LLM エージェントの手戻り（Rework）と運用疲弊の主因はモデ�
 | **`ShipPolicy`** | ゲート通過後の出荷（コミット・PR・マージ・適用フック） | **`local_commit`**（Worktree コミットで停止）または **`pr_review`**（PR 作成まで）。 | **`auto_merge`** + `merge_command` + `post_ship_hook` + `post_apply_probes[]`（自動マージ＋自動適用＋疎通検証）。 |
 | **`NotificationSink`** | `outbox_notifications` からの要対応プッシュ・Upsert・消込 | **Web Push (VAPID)** ＋ **OS Desktop Notification** ＋ **HMAC `WebhookSink`**。 | 外部監視基盤アダプタ（`external_upsert_key` による状態上書きと解決時自動消込）。 |
 | **`EngineAdapter`** | ACP JSON-RPC 起動・設定パススルー・権限調停・途中介入・ライブ `configOptions` 同期 | PATH 上の標準 ACP CLI 自動検出（`opencode acp`, `goose acp`, `claude`/`codex` ACP, `agy acp`）。 | エンジン固有フック拡張（`.queue` `flock` 読取＋`/internal/ipc/steer-drained` による mid-turn steer、`pre_turn_command` / `health_command` ゲート）。 |
-| **`QuotaGuard`** | ターン開始前および Flow `select` 前の予算・残量検査と枯渇時ハード停止 | **`BudgetRateGuard`**: 日次/月次トークン・コスト上限 + HTTP `429` 回路遮断（ローカルは `unlimited`）。 | `mode = "command"` プロバイダ残量プローブ（バケット別 `<= min_remaining_ratio` で停止、`>1.0` クランプ＆`NaN`/`Inf`/負値拒否）。 |
+| **`QuotaGuard`** | ターン開始前・ミッドターン 429/`resource_exhausted` 時および Flow `select` 前の予算・残量検査と自動回復待機（`wait_on_exhaustion`） | **`BudgetRateGuard`**: 日次/月次トークン・コスト上限（UTC 翌 0:00 / 翌月 1 日 0:00 の `ResetAt` 算出）＋ HTTP `429` クールダウン回路遮断（ローカルは `unlimited`）。 | `mode = "command"` プロバイダ残量プローブ（既定 `min_remaining_ratio = 0.0` で 0% まで全量利用、`<= min_remaining_ratio` で枯渇判定、`reset_time` 解析・`ResetAt` キャッシュ＆`InvalidateCache()`、`>1.0` クランプ＆`NaN`/`Inf`/負値拒否、`WaitUntilAvailable` による 0 ACP ワーカー回復待機）。 |
 
 ### 2.2 Honest ACP Boundary（Layer A/B）・ライブ `TurnTrace`・`PreToolUse` / `steer-drained` IPC
 標準 ACP では外部 ACP サーバー自身が内部ツールループと LLM HTTP Wire ペイロードを所有する。Non-Goal #1 と完全整合させるため、`ace-lab` は責務を以下 2 層に厳格分離し、不可能な Wire 改変や非実在 RPC を一切主張しない。
@@ -162,7 +162,7 @@ LLM エージェントの手戻り（Rework）と運用疲弊の主因はモデ�
    - **`NodeKindExec` (`"exec"`)**: **ACP ワーカー占有数 0** で `ExecutionBackend` キュー上のビルド・テスト・視覚キャプチャを実行する（プロジェクト未指定時は `_scratch/<run_id>-<node_id>` 使用）。自動修復有効時のみ失敗時のエラー抜粋と `consecutive_gate_failures` を引き継ぐ修正 `agent` を起動する。
    - **`NodeKindSelect` (`"select"`) — 候補選抜＆Worktree 選別バリア**:
      - **2 入力以上必須**: DAG 検証で上流依存 `inDeg >= 2` を強制する。`select` に到達する上流ブランチ（`reachesSelect`）で一部が失敗しても Run 全体を即座に失敗させず、中間ノードを自動スキップして `select` まで合流させる。
-     - **0 トークンフィルタ ＆ クォータ保護匿名セレクタ**: 合格候補 `0` 件なら失敗（`ErrNoPassingCandidates`）、合格候補 `1` 件なら **0 トークン即決パス（`ZeroToken = true`）** で即確定、合格候補 `>= 2` 件なら `quotaRemainingFn` で残量 **`>= 0.30`（`DefaultSelectMinQuotaRatio`）** を確認（未満なら `ErrSelectQuotaBelowThreshold` で停止）した上で `gate.Selector`（SHA-256 決定論的シャッフル＋匿名ラベル `A, B, ...`）を呼び出す。
+     - **0 トークンフィルタ ＆ クォータ保護匿名セレクタ**: 合格候補 `0` 件なら失敗（`ErrNoPassingCandidates`）、合格候補 `1` 件なら **0 トークン即決パス（`ZeroToken = true`）** で即確定、合格候補 `>= 2` 件なら `quotaRemainingFn` で残量 **`>= 0.30`（`DefaultSelectMinQuotaRatio`）** を確認（`wait_on_exhaustion = true` 時はクォータ枯渇・429 クールダウン中に自動回復待機し、回復後も基準未満なら `ErrSelectQuotaBelowThreshold` で停止）した上で `gate.Selector`（SHA-256 決定論的シャッフル＋匿名ラベル `A, B, ...`）を呼び出す。
      - **敗者消込 ＆ Worktree 選別バリア**: 選抜結果（`SelectionResult`）を `review_verdict_json` へ永続化し、失敗していた敗者上流を `superseded` 化してアラート消込する。さらに **`resolveExecWorktree` における Worktree 選別バリア**として機能し、下流 `exec` ノードは **勝者ブランチの Worktree と `git_branch` のみ**を継承する。
 2. **動的 DAG 編集・実行中制御・無界 MPSC `doneQueue`**:
    - **`FlowEngine.AddNodes`**: 非キャンセル Run に対し、Kahn 循環・Wave 再検証付きで新規ノード/エッジを原子 SQLite 挿入し、実行中 Run には `pendingAdds` 経由でライブ注入、`completed` や未ブロック `failed` Run は `queued` へ再オープンする。
@@ -197,7 +197,7 @@ Token 0 ────────────────────────
    - **Stage 2（Structured `/handoff`）**: コンテキスト使用率が `handoff_threshold_pct` 超過または手動実行時に、`architect`（または `feature_models.architect` 上書き）が `EvidenceDataBoundaryPrompt` ＋ `<untrusted-history>` 分離（`</untrusted-history>` 無害化付き）の上で構造化要約を生成し、後継セッション（`source = 'handoff'`, `parent_session_id` 紐付）へ引き継ぐ。
 
 ### 3.4 8 大ランタイム防衛線
-1. **`QuotaGuard` ハードストップ**: 残量比率 `> 1.0` は `1.0` クランプ、`NaN`/`Inf`/負値は異常拒否、閾値到達時は新規ターンをハード停止（無断サイレント劣化フォールバック厳禁）。
+1. **`QuotaGuard` 0% 使い切り ＆ 自動回復待機**: 残量比率 `> 1.0` は `1.0` クランプ、`NaN`/`Inf`/負値は異常拒否し、`remaining_ratio <= min_remaining_ratio`（許容範囲 `[0.0, 0.5]`、既定 `0.0` — 0% まで全量利用）で枯渇判定する（無断サイレント劣化フォールバック厳禁）。`wait_on_exhaustion = true`（TOML 既定）時は、`ErrQuotaExhausted` または 429 クールダウン（`ErrRateLimitCooldown`）で即失敗せず `WaitUntilAvailable` が **0 ACP ワーカー占有**のまま自動回復待機する（`ParseQuotaProbeDetails` がネスト JSON の `command.data.groups[].buckets[].reset_time` および Schema 2 の任意 `reset_times` から RFC3339 `ResetAt` を解析〔複数ウィンドウが枯渇した場合はグループ内の最新有効 `ResetAt` を採用〕、`BudgetRateGuard` は日次 UTC 翌 0:00 / 月次翌月 1 日 UTC 0:00 / 429 クールダウン満了時刻を `ResetAt` に設定）。待機中は最大 5 分チャンク上限付きで `ResetAt + 2s`（未取得または既経過時は `wait_poll_interval_s` 既定 `60s`）ごとにスリープし、再プローブ直前に `CommandQuotaGuard.InvalidateCache()` でキャッシュを破棄して早期リセットを検知、`max_wait_s`（既定 `0` = 回復または停止/キャンセルまで無期限待機）および `ctx.Done()`（Stop / Cancel）による即時中断に対応しつつ待機状況を `sessions.attention_summary`・`flow_nodes.last_summary`・Layer-1 ステータスイベントへ通知する。未知エンジン・不正比率・初回プローブ失敗などの非枯渇エラーは引き続き fail-closed で即失敗する。さらにターン実行中のランタイム HTTP `429` / `resource_exhausted` 発生時は、プローブキャッシュ破棄→プローブ遅延時は 429 クールダウン発火→回復待機を経てクリーンに自動リプレイ/リトライ（1 ターン最大 5 回）する。
 2. **`read_only` プロファイルの `act` モード遮断**: `EffectiveProfile` の `edit_strategy.mode == "read_only"` であるプロファイル/モデルに対し、`mode == "act"` でのセッション作成・モデル切替・メッセージ送信・キュー回収を全経路で拒否する（HTTP `422 invalid_profile`）。
 3. **スコープ明示 `[■ Stop <MONO>]`（≤ 2.5 秒）**: `POST /api/v1/sessions/{id}/stop` で ① ACP `session/cancel`、② 対象ワーカー PGID `SIGTERM` → 2s `SIGKILL` ＆ハンドル破棄、③ 紐付く `ExecutionBackend` ジョブキャンセル＆リース解放、④ `prompt_queue` 凍結を 2.5 秒以内に完結（全体停止は `POST /api/v1/workers/stop-all` に分離）。
 4. **活動ベースタイムアウト + `stderr` 常時ドレイン**: 最終 ACP フレーム/30s MCP ハートビートから `activity_timeout_s`（既定 180s、エンジン単位上書き可）無通信でのみ判定し、`stderr` は 64 KiB リングバッファへ非同期ドレインする。
@@ -395,7 +395,7 @@ timeout_sec = 45
   - トップレベル: `listen_addr`（既定 `127.0.0.1:8790`）, `compat_status_listen`, `data_dir`, `archive_db_path`, `knowledge_dir`, `vendor_skills_dir`, `runtime_dir`, `max_warm_workers`（既定 `3`）, `idle_ttl_sec`（既定 `600`）, `grace_seconds`（既定 `30`, `1..300`）, **`auth_token_file`**（設定時は `/api/*` に Bearer または HttpOnly Cookie 認証を強制）, **`allowed_origins`**（CORS/CSWSH 許可オリジン配列）, `forgejo_webhook_secret_file`, `forgejo_repro_command`, `plugins_dirs`, `stale_terms`, `grandfathered_skills`。
   - `[approvals]`: `deny`（既定 `["~/.ssh/**", "/run/secrets/**", "**/*.age", "**/*keystore*"]`）, `readonly_store_paths`, `[[approvals.allow_probe_commands]]`（危険バイナリは拒否）。
   - `[execution]`: `light_concurrency`（既定 `4`）, `heavy_concurrency`（既定 `1`, `1..2`）, `queue_wait_timeout_s`（`60`）, `sync_exec_timeout_s`（`180`）, `activity_timeout_s`（`180`）, `offload_broker_url`, `offload_command`（`"offload run"`）, `offload_lease_ttl_s`（`120`）, `offload_wol_grace_s`（`600`）。
-  - `[quota]`: `mode` (`"budget_rate"`|`"command"`|`"unlimited"`), `min_remaining_ratio` (`0.05`), `warn_remaining_ratio` (`0.30`), `daily_token_limit`, `monthly_token_limit`, `daily_cost_usd_limit`, `monthly_cost_usd_limit`, `circuit_breaker_429_s` (`120`), `probe_command`, `probe_timeout_s` (`10`), `probe_cache_ttl_s` (`30`), `[quota.group_map]`, `[quota.bucket_model_globs]`。
+  - `[quota]`: `mode` (`"budget_rate"`|`"command"`|`"unlimited"`), `min_remaining_ratio`（既定 `0.0`、許容範囲 `[0.0, 0.5]`、`remaining_ratio <= min_remaining_ratio` で枯渇判定）, `warn_remaining_ratio`（既定 `0.30`、`[min_remaining_ratio, 1.0]`）, `daily_token_limit`, `monthly_token_limit`, `daily_cost_usd_limit`, `monthly_cost_usd_limit`, `circuit_breaker_429_s`（既定 `120`）, `probe_command`, `probe_timeout_s`（既定 `10`）, `probe_cache_ttl_s`（既定 `30`）, `wait_on_exhaustion`（bool、TOML 既定 `true`）, `wait_poll_interval_s`（int、既定 `60`、`0..3600`）, `max_wait_s`（int、既定 `0`、`>= 0`、`0` は回復または停止/キャンセルまで無期限待機）, `[quota.group_map]`, `[quota.bucket_model_globs]`。
   - `[ship]`: `policy` (`"local_commit"`|`"pr_review"`|`"auto_merge"`), `pr_command`, `merge_command`, `post_ship_hook`, `self_host_handoff_projects`, `checkpoint_max_turns` (`20`), `checkpoint_retention_days` (`7`)。
   - `[notifications]`: `desktop_enabled`, `desktop_command` (`"notify-send"`), WebPush VAPID 鍵・subject、`[[notifications.webhooks]]`（`name`, `url`, `hmac_secret_file`, `upsert_capable`, `timeout_s`）。
   - `[[middleware]]`: `id`, `kind` (`"http_json"`|`"command_stdio"`), `command`/`endpoint`, `stage` (`"pre_prompt"`|`"post_response"`|`"both"`), `timeout_s` (`15`), `fail_open` (`true`)。
@@ -773,7 +773,7 @@ Part I の Generic Core を 1 行も改造せず、`profiles/attodao/` 配下の
   - `data_dir = "/var/lib/ace-lab"`, `knowledge_dir = "/var/lib/ace-lab/knowledge"`, `vendor_skills_dir = "/var/lib/ace-lab/knowledge/vendor-skills"`, `runtime_dir = "/run/ace-lab"`, `archive_db_path = "/var/lib/ace-lab/db/hermes-archive.db"`（読取専用レガシーアーカイブ）。
   - `auth_token_file = "/run/secrets/ace-lab-auth-token"`, `max_warm_workers = 3`, `idle_ttl_sec = 600`, `grace_seconds = 30`, `stale_terms = ["kanban", "hermes-flow", "/var/lib/hermes", "hermes-agent", "hermes@hermes", "mcp(hermes", "hermes-ops", "guest hermes"]`。
   - `[approvals]`: `deny = ["~/.ssh/**", "/run/secrets/**", "**/*.age", "**/*keystore*"]`, `readonly_store_paths = ["/nix/store"]`。
-  - `[quota]`: `mode = "command"`, `probe_command = ["agy", "usage", "--json"]`, `min_remaining_ratio = 0.05`（`<= 5%` ハード停止）, `warn_remaining_ratio = 0.30`, `group_map`（`"Gemini Models" = "agy:gemini"`, `"Claude and GPT models" = "agy:claude"`）, `bucket_model_globs`（`"*gemini*"` / `"*claude*", "*gpt*"`）。
+  - `[quota]`: `mode = "command"`, `probe_command = ["agy", "usage", "--json"]`, `min_remaining_ratio = 0.0`（`<= 0%` 枯渇判定・0% まで全量利用）, `warn_remaining_ratio = 0.30`, `wait_on_exhaustion = true`, `wait_poll_interval_s = 60`, `max_wait_s = 0`（枯渇・429 クールダウン時は回復まで自動待機）, `group_map`（`"Gemini Models" = "agy:gemini"`, `"Claude and GPT models" = "agy:claude"`）, `bucket_model_globs`（`"*gemini*"` / `"*claude*", "*gpt*"`）。
   - `[ship]`: ベースライン `policy = "local_commit"`, `self_host_handoff_projects = ["ace-lab"]`, `checkpoint_max_turns = 20`, `checkpoint_retention_days = 7`（`forgejo-ops` プラグインで `auto_merge` へ上書き）。
 
 ### 9.2 `engines.toml`・`routing.toml`・独立 1:1 モデルプロファイル（`profiles/attodao/models/*.toml`）
@@ -803,7 +803,7 @@ Part I の Generic Core を 1 行も改造せず、`profiles/attodao/` 配下の
 - **`profiles/attodao/OWNER_PROFILE.md`**: 800 トークン以内の簡潔な行動規律（機械ガード最優先、質問 vs 指示の厳格区別、専用 Worktree 原則、検証済み作業の自動コミット/プッシュ/マージ/非 `ace` ホスト順次適用、`ace` 自身は再構成せず HandoffCard 発行、重負荷の `offload run` 委譲、数式入力の即 `math-sheet`＋`pdf_pages` 解決、フリート構成 `attofort`/`attobox`/`attodesk`/`attolap`/`attopad`）。
 - **コア定期ジョブ 2 本（`config.toml`）**:
   1. `sessions-maint` (`40 4 * * *`, `ace-ctl gc --config-dir /etc/ace-lab --addr http://10.88.0.14:8790`): Checkpoint GC・CAS Blob 14 日 GC・FTS5 最適化・Stale-Term 検査。
-  2. `quota-governor` (`*/15 * * * *`, `trigger = "pre-run"`, `ace-ops-quota-governor`): 残量プローブと `<= 5%` ハード停止監視。
+  2. `quota-governor` (`*/15 * * * *`, `trigger = "pre-run"`, `ace-ops-quota-governor`): 残量プローブと 0% 枯渇監視・自動回復待機。
 
 ---
 
