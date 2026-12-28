@@ -99,13 +99,20 @@
     return Boolean(n && (n.status === 'failed' || n.status === 'infra_error'));
   }
 
-  function isFlowNodeZone0Initial(n) {
+  function isFlowNodeZone0Initial(n, isBlocked) {
     if (!n) return false;
     const st = String(n.status || '').toLowerCase();
-    if (st === 'done' || st === 'canceled' || st === 'cancelled' || st === 'skipped') {
+    if (
+      st === 'done' ||
+      st === 'canceled' ||
+      st === 'cancelled' ||
+      st === 'skipped' ||
+      st === 'failed' ||
+      st === 'infra_error'
+    ) {
       return true;
     }
-    if (isFlowNodeFailed(n) && n.resolution_state !== 'unresolved') {
+    if ((st === 'queued' || st === 'pending') && Boolean(isBlocked)) {
       return true;
     }
     return false;
@@ -217,27 +224,7 @@
       undirectedById.get(to).push(from);
     }
 
-    // Exact 2-zone classification + forward topological closure
-    const zoneById = new Map();
-    const z1Queue = [];
-    for (const [id, n] of nodeById.entries()) {
-      const z = isFlowNodeZone0Initial(n) ? 0 : 1;
-      zoneById.set(id, z);
-      if (z === 1) z1Queue.push(id);
-    }
-    for (let qi = 0; qi < z1Queue.length; qi++) {
-      const u = z1Queue[qi];
-      const kids = childrenById.get(u) || [];
-      for (let i = 0; i < kids.length; i++) {
-        const v = kids[i];
-        if (zoneById.get(v) !== 1) {
-          zoneById.set(v, 1);
-          z1Queue.push(v);
-        }
-      }
-    }
-
-    // Blocked state detection with select-node branch viability
+    // Blocked state detection with select-node branch viability (computed before zone classification)
     const deadMemo = new Map();
     const deadState = new Map();
     const isBranchDead = (id) => {
@@ -280,6 +267,26 @@
         blockedById.set(id, blocked);
       } else {
         blockedById.set(id, false);
+      }
+    }
+
+    // Exact 2-zone classification + forward topological closure
+    const zoneById = new Map();
+    const z1Queue = [];
+    for (const [id, n] of nodeById.entries()) {
+      const z = isFlowNodeZone0Initial(n, Boolean(blockedById.get(id))) ? 0 : 1;
+      zoneById.set(id, z);
+      if (z === 1) z1Queue.push(id);
+    }
+    for (let qi = 0; qi < z1Queue.length; qi++) {
+      const u = z1Queue[qi];
+      const kids = childrenById.get(u) || [];
+      for (let i = 0; i < kids.length; i++) {
+        const v = kids[i];
+        if (zoneById.get(v) !== 1) {
+          zoneById.set(v, 1);
+          z1Queue.push(v);
+        }
       }
     }
 
@@ -4361,6 +4368,55 @@
     </div>`;
   }
 
+  function formatRetentionDuration(hours) {
+    const h = Math.trunc(Number(hours) || 0);
+    if (h <= 0) {
+      return tr('settings.retention.off', 'Off', 'オフ');
+    }
+    if (h < 24) {
+      return tr('settings.retention.duration_hours', '{h}h', '{h}時間', { h });
+    }
+    const d = Math.floor(h / 24);
+    const rem = h % 24;
+    if (rem === 0) {
+      return tr('settings.retention.duration_days', '{h}h ({d}d)', '{h}時間 ({d}日)', { h, d });
+    }
+    return tr('settings.retention.duration_days_hours', '{h}h ({d}d {rem}h)', '{h}時間 ({d}日{rem}時間)', { h, d, rem });
+  }
+
+  function renderRetentionRow(field, title, desc, rawOverride, defaultVal, minVal, maxVal, allowZero) {
+    const rawNum = Number(rawOverride);
+    const rawVal = Number.isFinite(rawNum) && rawNum > 0 ? Math.trunc(rawNum) : 0;
+    const defNum = Number(defaultVal);
+    const defVal = Number.isFinite(defNum) && (allowZero ? defNum >= 0 : defNum > 0)
+      ? Math.trunc(defNum)
+      : (allowZero ? 0 : minVal);
+    const eff = rawVal > 0 ? rawVal : defVal;
+    const overridden = rawVal > 0;
+    const defaultHint = tr('settings.retention.default_hint', 'Default: {val}', '既定: {val}', {
+      val: formatRetentionDuration(defVal)
+    });
+    const provenanceText = overridden
+      ? `${tr('settings.retention.overridden', 'Overridden', '上書き中')}: ${formatRetentionDuration(eff)} · ${defaultHint}`
+      : defaultHint;
+    const unitLabel = tr('settings.retention.unit_hours', 'h', '時間');
+    const resetBtnHTML = overridden
+      ? `<button type="button" class="btn ghost sm" data-action="settings-reset-retention" data-field="${esc(field)}" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
+      : '';
+    return `<div class="setting-row" data-retention-row="${esc(field)}">
+      <div class="setting-meta">
+        <div class="setting-title">${esc(title)}</div>
+        <div class="setting-desc">${esc(desc)}</div>
+        <div class="setting-provenance">${esc(provenanceText)}</div>
+      </div>
+      <div class="setting-ctrl settings-retention-ctrl">
+        <input type="number" id="settings-retention-${esc(field)}" class="field-input tabular settings-hours-input" min="${minVal}" max="${maxVal}" step="1" inputmode="numeric" data-settings-retention-field="${esc(field)}" data-min="${minVal}" data-max="${maxVal}" data-allow-zero="${allowZero ? '1' : '0'}" value="${eff}" aria-label="${esc(title)}" />
+        <span class="settings-unit">${esc(unitLabel)}</span>
+        ${resetBtnHTML}
+      </div>
+    </div>`;
+  }
+
   function renderSegmentedGroup(field, currentVal, options, ariaLabel) {
     const buttons = options.map((opt) => {
       const active = currentVal === opt.value;
@@ -4666,6 +4722,61 @@
       )
     ].join('');
 
+    const defFlowSessionRet = (sys && typeof sys.default_flow_session_retention_hours === 'number' && sys.default_flow_session_retention_hours > 0)
+      ? Math.trunc(sys.default_flow_session_retention_hours)
+      : 72;
+    const defFlowNodeRet = (sys && typeof sys.default_flow_node_retention_hours === 'number' && sys.default_flow_node_retention_hours > 0)
+      ? Math.trunc(sys.default_flow_node_retention_hours)
+      : 168;
+    const defFlowAutoDismiss = (sys && typeof sys.default_flow_node_auto_dismiss_hours === 'number' && sys.default_flow_node_auto_dismiss_hours > 0)
+      ? Math.trunc(sys.default_flow_node_auto_dismiss_hours)
+      : 24;
+    const defSessionAutoArchive = (sys && typeof sys.default_session_auto_archive_hours === 'number' && sys.default_session_auto_archive_hours >= 0)
+      ? Math.trunc(sys.default_session_auto_archive_hours)
+      : 0;
+    const retentionRowsHTML = [
+      renderRetentionRow(
+        'flow_session_retention_hours',
+        tr('settings.retention.flow_session.label', 'Auto-delete flow worker sessions', 'フローワーカーセッションの自動削除'),
+        tr('settings.retention.flow_session.desc', 'Delete finished flow worker sessions older than this duration (1–2160h).', '完了したフローワーカーセッションをこの時間経過後に自動削除します (1〜2160時間)。'),
+        Number(s.flow_session_retention_hours || 0),
+        defFlowSessionRet,
+        1,
+        2160,
+        false
+      ),
+      renderRetentionRow(
+        'flow_node_retention_hours',
+        tr('settings.retention.flow_node.label', 'Auto-delete inactive flow nodes', '非アクティブなフローノードの自動削除'),
+        tr('settings.retention.flow_node.desc', 'Prune inactive completed or failed flow nodes older than this duration (1–2160h).', '非アクティブな完了・失敗フローノードをこの時間経過後に自動削除します (1〜2160時間)。'),
+        Number(s.flow_node_retention_hours || 0),
+        defFlowNodeRet,
+        1,
+        2160,
+        false
+      ),
+      renderRetentionRow(
+        'flow_node_auto_dismiss_hours',
+        tr('settings.retention.flow_auto_dismiss.label', 'Auto-dismiss failed/skipped flow nodes', '失敗・スキップ済みフローノードの自動確認'),
+        tr('settings.retention.flow_auto_dismiss.desc', 'Automatically dismiss unresolved failed or skipped flow nodes after this duration (1–720h).', '未解決の失敗・スキップ済みフローノードをこの時間経過後に自動で確認済みにします (1〜720時間)。'),
+        Number(s.flow_node_auto_dismiss_hours || 0),
+        defFlowAutoDismiss,
+        1,
+        720,
+        false
+      ),
+      renderRetentionRow(
+        'session_auto_archive_hours',
+        tr('settings.retention.session_auto_archive.label', 'Auto-archive idle chat sessions', 'アイドル状態のチャットセッションの自動アーカイブ'),
+        tr('settings.retention.session_auto_archive.desc', 'Archive idle interactive chat sessions after this duration (0 disables, 1–8760h).', '操作のない対話チャットセッションをこの時間経過後に自動アーカイブします (0で無効、1〜8760時間)。'),
+        Number(s.session_auto_archive_hours || 0),
+        defSessionAutoArchive,
+        0,
+        8760,
+        true
+      )
+    ].join('');
+
     const yesLabel = tr('settings.system.enabled', 'Enabled', '有効');
     const noLabel = tr('settings.system.disabled', 'Disabled', '無効');
     const attachedLabel = tr('settings.system.attached', 'Attached', '接続済み');
@@ -4776,6 +4887,8 @@
             </div>
             <div class="setting-desc">${esc(tr('settings.concurrency.group_title', 'Worker & Execution Concurrency', 'ワーカーと実行の同時実行数'))}</div>
             <div class="settings-group">${concurrencyRowsHTML}</div>
+            <div class="setting-desc">${esc(tr('settings.retention.group_title', 'Retention & Auto-Cleanup', '保持期間と自動クリーンアップ'))}</div>
+            <div class="settings-group">${retentionRowsHTML}</div>
             <div class="settings-group">
               <div class="settings-sys-grid">${sysGridHTML}</div>
               <div class="setting-row">
