@@ -386,41 +386,202 @@ func RunPostInvocationHook(ctx context.Context, stdin io.Reader, stdout io.Write
 	return runInvocationSteerHook(ctx, stdin, stdout, steerDir, "post-invocation", "force_continue")
 }
 
-// RunStopHook reads {"conversationId":"<acp_sid>"} from stdin, drains and unlinks
-// <steerDir>/<safe_acp_sid>.queue under <queue>.lock LOCK_EX, and writes
-// {"decision":"continue","reason":"[User mid-turn steer]: ..."} (or "{}" when empty) to stdout.
+const stopCheckIPCTimeout = 1500 * time.Millisecond
+
+type stopHookInput struct {
+	SessionID          string `json:"sessionId"`
+	SessionIDAlt       string `json:"session_id"`
+	ConversationID     string `json:"conversationId"`
+	ConversationIDAlt  string `json:"conversation_id"`
+	TerminationReason  string `json:"terminationReason"`
+	ContinuationActive bool   `json:"continuationActive"`
+	ExecutionNum       int    `json:"executionNum"`
+	FullyIdle          *bool  `json:"fullyIdle"`
+	Error              string `json:"error"`
+	Params             *struct {
+		SessionID         string `json:"sessionId"`
+		SessionIDAlt      string `json:"session_id"`
+		ConversationID    string `json:"conversationId"`
+		ConversationIDAlt string `json:"conversation_id"`
+	} `json:"params"`
+}
+
+func (in stopHookInput) effectiveConversationID() string {
+	for _, cand := range []string{in.ConversationID, in.ConversationIDAlt, in.SessionID, in.SessionIDAlt} {
+		if trimmed := strings.TrimSpace(cand); trimmed != "" {
+			return trimmed
+		}
+	}
+	if in.Params != nil {
+		for _, cand := range []string{in.Params.ConversationID, in.Params.ConversationIDAlt, in.Params.SessionID, in.Params.SessionIDAlt} {
+			if trimmed := strings.TrimSpace(cand); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
+}
+
+// QueryStopVerificationIPC queries POST /internal/ipc/stop-check over ipcSock with a 1.5s
+// timeout and constant-time bearer auth, failing open ("", "", false) on any error.
+func QueryStopVerificationIPC(ipcSock, bearerToken, sessionID, terminationReason string, executionNum int) (decision, reason string, ok bool) {
+	return queryStopVerificationIPC(context.Background(), ipcSock, bearerToken, sessionID, sessionID, terminationReason, executionNum)
+}
+
+func queryStopVerificationIPC(
+	ctx context.Context,
+	ipcSock, bearerToken, headerSessionID, bodySessionID, terminationReason string,
+	executionNum int,
+) (decision, reason string, ok bool) {
+	sock := strings.TrimSpace(ipcSock)
+	if sock == "" {
+		return "", "", false
+	}
+	bodySID := strings.TrimSpace(bodySessionID)
+	headerSID := strings.TrimSpace(headerSessionID)
+	if bodySID == "" {
+		bodySID = headerSID
+	}
+	if headerSID == "" {
+		headerSID = bodySID
+	}
+	payload, err := json.Marshal(StopCheckRequest{
+		SessionID:         bodySID,
+		TerminationReason: strings.TrimSpace(terminationReason),
+		ExecutionNum:      executionNum,
+	})
+	if err != nil {
+		return "", "", false
+	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = ctx
+	}
+	reqCtx, cancel := context.WithTimeout(baseCtx, stopCheckIPCTimeout)
+	defer cancel()
+
+	client := &http.Client{
+		Timeout: stopCheckIPCTimeout,
+		Transport: &http.Transport{
+			DialContext: func(dctx context.Context, _, _ string) (net.Conn, error) {
+				return (&net.Dialer{}).DialContext(dctx, "unix", sock)
+			},
+		},
+	}
+	defer client.CloseIdleConnections()
+
+	hreq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, "http://unix"+StopCheckIPCPath, bytes.NewReader(payload))
+	if err != nil {
+		return "", "", false
+	}
+	hreq.Header.Set("Content-Type", "application/json")
+	hreq.Header.Set("Authorization", "Bearer "+strings.TrimSpace(bearerToken))
+	if headerSID != "" {
+		hreq.Header.Set("X-Ace-Session-ID", headerSID)
+	}
+
+	resp, err := client.Do(hreq)
+	if err != nil {
+		return "", "", false
+	}
+	body, readErr := io.ReadAll(io.LimitReader(resp.Body, maxHookBodyBytes))
+	closeErr := resp.Body.Close()
+	if readErr != nil || closeErr != nil {
+		return "", "", false
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return "", "", false
+	}
+	var out StopCheckResponse
+	if jerr := json.Unmarshal(body, &out); jerr != nil {
+		return "", "", false
+	}
+	dec := strings.TrimSpace(out.Decision)
+	if dec != "allow" && dec != "continue" {
+		return "", "", false
+	}
+	return dec, strings.TrimSpace(out.Reason), true
+}
+
+// RunStopHook parses the Stop hook stdin JSON, first draining any queued mid-turn steers
+// (when terminationReason != "USER_CANCELED") and otherwise querying /internal/ipc/stop-check
+// strictly when idle, un-errored, non-continuation, executionNum == 0, and terminationReason
+// is "" or "NO_TOOL_CALL". Emits {"decision":"continue","reason":"..."} or "{}" (fail-open).
 func RunStopHook(ctx context.Context, stdin io.Reader, stdout io.Writer, steerDir string) error {
 	if strings.TrimSpace(steerDir) == "" {
 		steerDir = os.Getenv("ACE_LAB_STEER_DIR")
 	}
-	convID, err := readSteerHookConversationID(stdin, "stop-hook")
+	raw, err := io.ReadAll(io.LimitReader(stdin, maxHookBodyBytes))
 	if err != nil {
-		return err
+		return fmt.Errorf("acp: read stop-hook stdin: %w", err)
 	}
-	if strings.TrimSpace(steerDir) == "" || convID == "" {
-		_, werr := io.WriteString(stdout, "{}\n")
-		return werr
+	var in stopHookInput
+	if len(bytes.TrimSpace(raw)) > 0 {
+		if jerr := json.Unmarshal(raw, &in); jerr != nil {
+			return fmt.Errorf("acp: decode stop-hook stdin: %w", jerr)
+		}
 	}
 
-	texts, err := DrainSteerQueue(ctx, steerDir, convID)
-	if err != nil {
-		return err
-	}
-	if len(texts) == 0 {
-		_, werr := io.WriteString(stdout, "{}\n")
-		return werr
-	}
-	notifySteerDrainedIPC(ctx, convID, texts)
+	convID := in.effectiveConversationID()
+	termReason := strings.TrimSpace(in.TerminationReason)
 
-	resp := steerStopResponse{
-		Decision: "continue",
-		Reason:   "[User mid-turn steer]: " + strings.Join(texts, "\n"),
+	// Step 1: Unless the user canceled, drain any file-backed mid-turn steers first.
+	if termReason != "USER_CANCELED" && strings.TrimSpace(steerDir) != "" && convID != "" {
+		texts, derr := DrainSteerQueue(ctx, steerDir, convID)
+		if derr != nil {
+			return derr
+		}
+		if len(texts) > 0 {
+			notifySteerDrainedIPC(ctx, convID, texts)
+			resp := steerStopResponse{
+				Decision: "continue",
+				Reason:   "[User mid-turn steer]: " + strings.Join(texts, "\n"),
+			}
+			out, merr := json.Marshal(resp)
+			if merr != nil {
+				return fmt.Errorf("acp: marshal stop-hook response: %w", merr)
+			}
+			out = append(out, '\n')
+			_, werr := stdout.Write(out)
+			return werr
+		}
 	}
-	out, merr := json.Marshal(resp)
-	if merr != nil {
-		return fmt.Errorf("acp: marshal stop-hook response: %w", merr)
+
+	// Step 2: Query StopCheck IPC strictly on clean idle end-of-turn stops (fail-open).
+	ipcSock := strings.TrimSpace(os.Getenv("ACE_LAB_IPC_SOCK"))
+	fullyIdle := in.FullyIdle == nil || *in.FullyIdle
+	if (termReason == "NO_TOOL_CALL" || termReason == "") &&
+		!in.ContinuationActive &&
+		in.ExecutionNum == 0 &&
+		fullyIdle &&
+		strings.TrimSpace(in.Error) == "" &&
+		ipcSock != "" {
+		ipcToken := strings.TrimSpace(os.Getenv("ACE_LAB_IPC_TOKEN"))
+		headerSID := strings.TrimSpace(os.Getenv("ACE_LAB_SESSION_ID"))
+		if headerSID == "" {
+			headerSID = convID
+		}
+		bodySID := convID
+		if bodySID == "" {
+			bodySID = headerSID
+		}
+		if headerSID != "" {
+			if decision, reason, ok := queryStopVerificationIPC(ctx, ipcSock, ipcToken, headerSID, bodySID, termReason, in.ExecutionNum); ok && decision == "continue" && reason != "" {
+				resp := steerStopResponse{
+					Decision: "continue",
+					Reason:   reason,
+				}
+				out, merr := json.Marshal(resp)
+				if merr != nil {
+					return fmt.Errorf("acp: marshal stop-hook response: %w", merr)
+				}
+				out = append(out, '\n')
+				_, werr := stdout.Write(out)
+				return werr
+			}
+		}
 	}
-	out = append(out, '\n')
-	_, werr := stdout.Write(out)
+
+	_, werr := io.WriteString(stdout, "{}\n")
 	return werr
 }
