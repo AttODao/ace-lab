@@ -29,18 +29,24 @@
   let settingsResetTimer = null;
   let lastSettingsOp = null;
 
-  function currentRetentionEffective(field) {
+  function defaultRetentionValue(field) {
     const meta = SETTINGS_RETENTION_META[field];
     if (!meta) return 0;
-    const s = state.settings || {};
-    const raw = Number(s[field] || 0);
-    if (Number.isInteger(raw) && raw > 0) return raw;
     const sys = (state.settingsPayload && state.settingsPayload.system_info) || null;
     if (sys && typeof sys[meta.defaultKey] === 'number' && Number.isFinite(sys[meta.defaultKey])) {
       const defNum = Math.trunc(sys[meta.defaultKey]);
       if (meta.allowZero ? defNum >= 0 : defNum > 0) return defNum;
     }
     return meta.defaultFallback;
+  }
+
+  function currentRetentionEffective(field) {
+    const meta = SETTINGS_RETENTION_META[field];
+    if (!meta) return 0;
+    const s = state.settings || {};
+    const raw = Number(s[field] || 0);
+    if (Number.isInteger(raw) && raw > 0) return raw;
+    return defaultRetentionValue(field);
   }
 
   function ico(name, size) {
@@ -539,6 +545,7 @@
         const field = String(evt.target.dataset.settingsRetentionField || '').trim();
         const meta = SETTINGS_RETENTION_META[field];
         if (!meta) return;
+        const curEff = currentRetentionEffective(field);
         const rawText = String(evt.target.value !== undefined ? evt.target.value : '').trim();
         const validInt = /^\d+$/.test(rawText);
         const parsed = validInt ? Number(rawText) : Number.NaN;
@@ -546,6 +553,7 @@
           (meta.allowZero && parsed === 0) || (parsed >= meta.min && parsed <= meta.max)
         );
         if (!inRange) {
+          evt.target.value = String(curEff);
           const errMsg = typeof AceLab.t === 'function'
             ? AceLab.t('settings.retention.invalid_range', { min: meta.min, max: meta.max })
             : `Enter a whole number between ${meta.min} and ${meta.max} hours.`;
@@ -555,9 +563,10 @@
           }
           return;
         }
-        const curEff = currentRetentionEffective(field);
         if (parsed !== curEff && typeof AceLab.patchSettings === 'function') {
-          Promise.resolve(dispatchSettingsPatch({ [field]: parsed })).catch((err) => showToast((err && err.message) || String(err), true));
+          evt.target.value = String(parsed);
+          const patchVal = (!meta.allowZero && parsed === defaultRetentionValue(field)) ? 0 : parsed;
+          Promise.resolve(dispatchSettingsPatch({ [field]: patchVal })).catch((err) => showToast((err && err.message) || String(err), true));
         }
         return;
       }
