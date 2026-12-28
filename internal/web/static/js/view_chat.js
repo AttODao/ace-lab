@@ -1589,6 +1589,7 @@
       state.sendStopGen = {};
     }
     const stopGenAtStart = Number(state.sendStopGen[targetSid] || 0);
+    const preFlightTurnSeq = Number((state.liveTurns && state.liveTurns[targetSid] && state.liveTurns[targetSid].turnSeq) || 0);
     const controller = typeof AbortController === 'function' ? new AbortController() : null;
     if (controller) {
       if (!state.inFlightSendControllers || typeof state.inFlightSendControllers !== 'object') {
@@ -1638,14 +1639,12 @@
     const stopGenNow = Number((state.sendStopGen && state.sendStopGen[targetSid]) || 0);
     const stoppedDuringFlight = stopGenNow > stopGenAtStart;
     if (stoppedDuringFlight && res && res.delivery === 'send') {
-      const liveNow = state.liveTurns ? state.liveTurns[targetSid] : null;
-      const explicitTurn = Math.max(Number(res.turn_seq || 0), Number((liveNow && liveNow.turnSeq) || 0));
-      const stoppedTurn = explicitTurn > 0
-        ? explicitTurn
-        : Math.max(
-            Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[targetSid]) || 0) + 1,
-            Number((state.currentSession && state.currentSession.id === targetSid && state.currentSession.turn_count) || 0)
-          );
+      const serverTurn = Number((res && res.turn_seq) || 0);
+      const curTurn = Number((state.currentSession && state.currentSession.id === targetSid && state.currentSession.turn_count) || 0);
+      const prevStopped = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[targetSid]) || 0);
+      const stoppedTurn = serverTurn > 0
+        ? serverTurn
+        : Math.max(preFlightTurnSeq, prevStopped > 0 ? prevStopped + 1 : 0, curTurn > 0 ? curTurn + 1 : 1);
       if (state.liveTurns) {
         delete state.liveTurns[targetSid];
       }
@@ -1683,6 +1682,9 @@
         (state.currentSession.attention_state === 'running' || state.currentSession.attention_state === 'waiting_exec')
       ) {
         state.currentSession.attention_state = 'idle';
+      }
+      if (typeof AceLab.clearSessionRunningState === 'function') {
+        AceLab.clearSessionRunningState(targetSid);
       }
       if (typeof AceLab.reconcileStoppedSessionBuckets === 'function') {
         AceLab.reconcileStoppedSessionBuckets(targetSid);

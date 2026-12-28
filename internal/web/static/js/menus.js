@@ -406,8 +406,9 @@
       stopAllLabel = tr('workers.confirm_stop_all', 'Confirm Stop All ({count})', { count: activeCount });
       state.stopAllArmedLabel = stopAllLabel;
     }
+    const stopAllDisabled = Boolean(state.stopAllInFlight) ? ' disabled' : '';
     const stopAllBtn = activeCount > 0
-      ? `<div class="btn-row modal-foot"><button type="button" class="btn soft-red sm" id="stop-all-btn" data-action="stop-all">${esc(stopAllLabel)}</button></div>`
+      ? `<div class="btn-row modal-foot"><button type="button" class="btn soft-red sm" id="stop-all-btn" data-action="stop-all"${stopAllDisabled}>${esc(stopAllLabel)}</button></div>`
       : '';
     return `<div class="popover-card-pad">
       <div class="popover-stat-bar tabular">
