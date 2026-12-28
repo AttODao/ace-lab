@@ -26,7 +26,7 @@ type TurnToolTrace struct {
 	ID            string         `json:"id"`
 	Name          string         `json:"name"`
 	Title         string         `json:"title,omitempty"`
-	Kind          string         `json:"kind"`   // "read"|"search"|"edit"|"execute"|"other"
+	Kind          string         `json:"kind"`   // "read"|"search"|"edit"|"execute"|"think"|"other"
 	Status        string         `json:"status"` // "in_progress"|"completed"|"failed"
 	StartedAtMS   int64          `json:"started_at_ms"`
 	DurationMS    int64          `json:"duration_ms,omitempty"`
@@ -38,6 +38,9 @@ type TurnToolTrace struct {
 	DiffRemoved   int            `json:"diff_removed,omitempty"`
 	DiffPatch     string         `json:"diff_patch,omitempty"`
 }
+
+// TurnUsage aliases SessionPromptUsage for turn-level token usage telemetry (including CachedReadTokens).
+type TurnUsage = SessionPromptUsage
 
 // TurnStepTrace records one interleaved thinking, tool, text, or mid-turn steer step in chronological order.
 type TurnStepTrace struct {
@@ -64,21 +67,23 @@ type TurnTrace struct {
 	Steps       []TurnStepTrace     `json:"steps,omitempty"`
 	Usage       *SessionPromptUsage `json:"usage,omitempty"`
 	ContextPct  int                 `json:"context_pct,omitempty"`
+	ThinkCalls  int                 `json:"think_calls,omitempty"`
 }
 
 // StreamDeltaPayload is the JSON payload serialized into ephemeral stream_delta EventBus events.
 type StreamDeltaPayload struct {
-	UpdateSeq      int64          `json:"update_seq"`
-	DeltaKind      string         `json:"delta_kind"` // "turn_start"|"turn_reset"|"thought_delta"|"text_delta"|"tool_upsert"|"steer_inject"|"usage"
-	Phase          string         `json:"phase"`
-	Text           string         `json:"text,omitempty"`
-	Tool           *TurnToolTrace `json:"tool,omitempty"`
-	ThinkingMS     int64          `json:"thinking_ms,omitempty"`
-	StepID         string         `json:"step_id,omitempty"`
-	StepThinkingMS int64          `json:"step_thinking_ms,omitempty"`
-	TextOffset     int            `json:"text_offset,omitempty"`
-	ContextPct     int            `json:"context_pct,omitempty"`
-	TSMS           int64          `json:"ts_ms"`
+	UpdateSeq        int64          `json:"update_seq"`
+	DeltaKind        string         `json:"delta_kind"` // "turn_start"|"turn_reset"|"thought_delta"|"text_delta"|"tool_upsert"|"steer_inject"|"usage"
+	Phase            string         `json:"phase"`
+	Text             string         `json:"text,omitempty"`
+	Tool             *TurnToolTrace `json:"tool,omitempty"`
+	ThinkingMS       int64          `json:"thinking_ms,omitempty"`
+	StepID           string         `json:"step_id,omitempty"`
+	StepThinkingMS   int64          `json:"step_thinking_ms,omitempty"`
+	TextOffset       int            `json:"text_offset,omitempty"`
+	ContextPct       int            `json:"context_pct,omitempty"`
+	CachedReadTokens int64          `json:"cached_read_tokens,omitempty"`
+	TSMS             int64          `json:"ts_ms"`
 }
 
 func utf16Len(s string) int {
@@ -202,6 +207,8 @@ type liveTurnState struct {
 	activeThoughtStartMS int64
 	usage                *SessionPromptUsage
 	contextPct           int
+	thinkCalls           int
+	thinkToolIDs         map[string]struct{}
 }
 
 func newLiveTurnState(turnSeq int, nowMS int64) *liveTurnState {
@@ -211,6 +218,7 @@ func newLiveTurnState(turnSeq int, nowMS int64) *liveTurnState {
 		phase:            "starting",
 		startedAtMS:      nowMS,
 		toolIndex:        make(map[string]int),
+		thinkToolIDs:     make(map[string]struct{}),
 		activeThoughtIdx: -1,
 	}
 }
@@ -236,6 +244,8 @@ func (s *liveTurnState) reset(nowMS int64) int64 {
 	s.activeThoughtStartMS = 0
 	s.usage = nil
 	s.contextPct = 0
+	s.thinkCalls = 0
+	s.thinkToolIDs = make(map[string]struct{})
 	return s.updateSeq
 }
 
@@ -318,6 +328,7 @@ func (s *liveTurnState) snapshot(nowMS int64, includeText bool) *TurnTrace {
 		Steps:       steps,
 		Usage:       usageCopy,
 		ContextPct:  s.contextPct,
+		ThinkCalls:  s.thinkCalls,
 	}
 }
 
@@ -331,6 +342,8 @@ func normalizeToolKind(kind, name string) string {
 		return "edit"
 	case "execute", "shell", "command", "bash", "terminal":
 		return "execute"
+	case "think":
+		return "think"
 	}
 	ln := strings.ToLower(strings.TrimSpace(name))
 	switch {
@@ -599,6 +612,75 @@ func (s *liveTurnState) rollbackSeparator(sep string) bool {
 	return true
 }
 
+func (s *liveTurnState) recordThinkToolCall(toolID string) {
+	if s.thinkToolIDs == nil {
+		s.thinkToolIDs = make(map[string]struct{})
+	}
+	if _, already := s.thinkToolIDs[toolID]; already {
+		return
+	}
+	s.thinkToolIDs[toolID] = struct{}{}
+	s.thinkCalls++
+}
+
+func extractUsageUpdateCachedReadTokens(raw json.RawMessage) (int64, bool) {
+	root, ok := parsePreToolUseArgsMap(raw)
+	if !ok {
+		return 0, false
+	}
+	extractObj := func(obj map[string]json.RawMessage) (int64, bool) {
+		if len(obj) == 0 {
+			return 0, false
+		}
+		sawZero := false
+		for _, key := range []string{"cachedReadTokens", "cache_read_input_tokens", "cached_read_tokens"} {
+			vRaw, exists := obj[key]
+			if !exists {
+				continue
+			}
+			var n int64
+			if err := json.Unmarshal(vRaw, &n); err == nil && n >= 0 {
+				if n > 0 {
+					return n, true
+				}
+				sawZero = true
+			}
+		}
+		if sawZero {
+			return 0, true
+		}
+		return 0, false
+	}
+
+	candidates := make([]map[string]json.RawMessage, 0, 4)
+	candidates = append(candidates, root)
+	if uObj, ok := parsePreToolUseArgsMap(root["usage"]); ok {
+		candidates = append(candidates, uObj)
+	}
+	if updObj, ok := parsePreToolUseArgsMap(root["update"]); ok {
+		candidates = append(candidates, updObj)
+		if uObj, ok := parsePreToolUseArgsMap(updObj["usage"]); ok {
+			candidates = append(candidates, uObj)
+		}
+	}
+
+	sawZero := false
+	for _, obj := range candidates {
+		val, found := extractObj(obj)
+		if !found {
+			continue
+		}
+		if val > 0 {
+			return val, true
+		}
+		sawZero = true
+	}
+	if sawZero {
+		return 0, true
+	}
+	return 0, false
+}
+
 func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPayload, bool) {
 	switch ev.Kind {
 	case "agent_thought_chunk":
@@ -616,6 +698,7 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 	case "tool_call", "tool_call_update":
 		s.closeThinkingSpan(nowMS)
 		s.phase = "tool"
+		isThinkEvent := strings.EqualFold(strings.TrimSpace(ev.ToolKind), "think")
 		id := strings.TrimSpace(ev.ToolCallID)
 		idx := -1
 		if id != "" {
@@ -655,6 +738,9 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 			s.tools = append(s.tools, tc)
 			s.toolIndex[id] = idx
 			s.steps = append(s.steps, TurnStepTrace{Kind: "tool", ID: tc.ID})
+			if isThinkEvent {
+				s.recordThinkToolCall(tc.ID)
+			}
 		} else {
 			tc := &s.tools[idx]
 			// Preserve original tool name when a tool_call_update only carries a title fallback.
@@ -693,6 +779,9 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 			if len(ev.ToolBlocks) > 0 {
 				applyToolBlocksToTrace(tc, ev.ToolBlocks)
 			}
+			if isThinkEvent {
+				s.recordThinkToolCall(tc.ID)
+			}
 		}
 		s.updateSeq++
 		toolCopy := cloneTurnToolTrace(s.tools[idx])
@@ -706,25 +795,38 @@ func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPay
 		}, true
 
 	case "usage_update":
-		pct := 0
-		if ev.UsageSize > 0 && ev.UsageUsed > 0 {
-			pct = int((ev.UsageUsed*100 + ev.UsageSize/2) / ev.UsageSize)
-			if pct > 100 {
-				pct = 100
+		if ev.UsageSize > 0 {
+			pct := 0
+			if ev.UsageUsed > 0 {
+				pct = int((ev.UsageUsed*100 + ev.UsageSize/2) / ev.UsageSize)
+				if pct > 100 {
+					pct = 100
+				}
+				if pct < 0 {
+					pct = 0
+				}
 			}
-			if pct < 0 {
-				pct = 0
-			}
+			s.contextPct = pct
 		}
-		s.contextPct = pct
+		if cachedRead, ok := extractUsageUpdateCachedReadTokens(ev.Raw); ok && cachedRead > 0 {
+			if s.usage == nil {
+				s.usage = &SessionPromptUsage{}
+			}
+			s.usage.CachedReadTokens = cachedRead
+		}
+		var cachedReadOut int64
+		if s.usage != nil {
+			cachedReadOut = s.usage.CachedReadTokens
+		}
 		s.updateSeq++
 		return StreamDeltaPayload{
-			UpdateSeq:  s.updateSeq,
-			DeltaKind:  "usage",
-			Phase:      s.phase,
-			ThinkingMS: s.currentThinkingMS(nowMS),
-			ContextPct: pct,
-			TSMS:       nowMS,
+			UpdateSeq:        s.updateSeq,
+			DeltaKind:        "usage",
+			Phase:            s.phase,
+			ThinkingMS:       s.currentThinkingMS(nowMS),
+			ContextPct:       s.contextPct,
+			CachedReadTokens: cachedReadOut,
+			TSMS:             nowMS,
 		}, true
 
 	default:
@@ -815,6 +917,9 @@ func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText stri
 	st.phase = "done"
 	if usage != nil {
 		u := *usage
+		if u.CachedReadTokens == 0 && st.usage != nil && st.usage.CachedReadTokens > 0 {
+			u.CachedReadTokens = st.usage.CachedReadTokens
+		}
 		st.usage = &u
 	}
 	isRewritten := len(rewritten) > 0 && rewritten[0]

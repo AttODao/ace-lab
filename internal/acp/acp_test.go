@@ -7320,3 +7320,1190 @@ func TestWarningEventsUsePublishEphemeralWithoutEvictingSlowSubscriber(t *testin
 			slow.Evicted(), bus.EvictedCount(), len(slow.C()))
 	}
 }
+
+func extractAddDirsFromCapture(t *testing.T, capFile string) [][]string {
+	t.Helper()
+	var spawns [][]string
+	for _, entry := range readCaptureEntries(t, capFile) {
+		var kind string
+		if err := json.Unmarshal(entry["kind"], &kind); err != nil {
+			t.Fatalf("unmarshal capture kind: %v", err)
+		}
+		if kind != "process_start" {
+			continue
+		}
+		var argv []string
+		if err := json.Unmarshal(entry["args"], &argv); err != nil {
+			t.Fatalf("unmarshal capture args: %v", err)
+		}
+		var dirs []string
+		for i := 0; i < len(argv)-1; i++ {
+			if argv[i] == "--add-dir" {
+				dirs = append(dirs, argv[i+1])
+				i++
+			}
+		}
+		spawns = append(spawns, dirs)
+	}
+	return spawns
+}
+
+func TestSessionSkillsAddDirRespawnAndSkillReadHits(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	// 1. When <runtimeDir>/add-dirs/<safeSID>/.agents/skills does NOT exist, --add-dir is NOT appended for skills.
+	sidNoSkills := "s-skills-absent"
+	seedSessionRow(t, store, sidNoSkills, worktree, time.Now().Unix())
+	addDirAbsent, mountAbsent := SessionSkillsAddDir(runtimeDir, sidNoSkills)
+	wantAddDirAbsent := filepath.Join(runtimeDir, "add-dirs", SanitizeSessionID(sidNoSkills))
+	if addDirAbsent != wantAddDirAbsent || mountAbsent != filepath.Join(wantAddDirAbsent, ".agents", "skills") {
+		t.Fatalf("SessionSkillsAddDir = (%q, %q), want (%q, %q)", addDirAbsent, mountAbsent, wantAddDirAbsent, filepath.Join(wantAddDirAbsent, ".agents", "skills"))
+	}
+
+	capAbsent := filepath.Join(base, "cap-skills-absent.jsonl")
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	defer mgr.Shutdown(ctx)
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID: sidNoSkills,
+		EngineID:  "fake-acp",
+		EngineSpec: config.EngineSpec{
+			Command:                fakeACPBinPath,
+			SupportsPreToolUseHook: true,
+			Env:                    map[string]string{"ACE_FAKE_CAPTURE_FILE": capAbsent},
+		},
+		ModelID:        "fake-model",
+		RoleID:         config.RoleImplementer,
+		Profile:        defaultProfile(),
+		WorktreePath:   worktree,
+		HookBinary:     fakeACPBinPath,
+		HookArgsPrefix: []string{"--run-hook"},
+		RuntimeDir:     runtimeDir,
+		Mode:           "act",
+	}); err != nil {
+		t.Fatalf("RegisterSession sidNoSkills: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sidNoSkills, TurnSeq: 1, UserPrompt: "no skills dir"}); err != nil {
+		t.Fatalf("RunTurn sidNoSkills: %v", err)
+	}
+	absentSpawns := extractAddDirsFromCapture(t, capAbsent)
+	if len(absentSpawns) != 1 || len(absentSpawns[0]) != 1 ||
+		!strings.HasPrefix(absentSpawns[0][0], filepath.Join(runtimeDir, "drivers")+string(filepath.Separator)) ||
+		absentSpawns[0][0] == addDirAbsent {
+		t.Fatalf("absent skills spawns --add-dir = %v, want 1 spawn with only driver hook add-dir", absentSpawns)
+	}
+
+	sidPlain := "s-skills-absent-nohooks"
+	seedSessionRow(t, store, sidPlain, worktree, time.Now().Unix())
+	capPlain := filepath.Join(base, "cap-skills-plain.jsonl")
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sidPlain,
+		EngineID:     "fake-acp",
+		EngineSpec:   config.EngineSpec{Command: fakeACPBinPath, Env: map[string]string{"ACE_FAKE_CAPTURE_FILE": capPlain}},
+		ModelID:      "fake-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Mode:         "act",
+	}); err != nil {
+		t.Fatalf("RegisterSession sidPlain: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sidPlain, TurnSeq: 1, UserPrompt: "plain"}); err != nil {
+		t.Fatalf("RunTurn sidPlain: %v", err)
+	}
+	if plainSpawns := extractAddDirsFromCapture(t, capPlain); len(plainSpawns) != 1 || len(plainSpawns[0]) != 0 {
+		t.Fatalf("plain spawns --add-dir = %v, want 1 spawn with 0 --add-dir flags", plainSpawns)
+	}
+
+	// 2. When <runtimeDir>/add-dirs/<safeSID>/.agents/skills exists, --add-dir IS appended and survives driver respawn.
+	type skillHit struct{ sessionID, projectID, slug string }
+	var hitMu sync.Mutex
+	var hits []skillHit
+	mgrHits := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithSkillHitHook(func(_ context.Context, sessionID, projectID, skillSlug string) {
+			hitMu.Lock()
+			hits = append(hits, skillHit{sessionID: sessionID, projectID: projectID, slug: skillSlug})
+			hitMu.Unlock()
+		}),
+	)
+	defer mgrHits.Shutdown(ctx)
+
+	sid := "s-skills-live/sub:1"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	addDir, skillsMountDir := SessionSkillsAddDir(runtimeDir, sid)
+	skillMD := filepath.Join(skillsMountDir, "go-verify", "SKILL.md")
+	refMD := filepath.Join(skillsMountDir, "go-verify", "references", "checklist.md")
+	otherTxt := filepath.Join(skillsMountDir, "go-verify", "notes.txt")
+	scriptSh := filepath.Join(skillsMountDir, "scripts", "run.sh")
+	for _, p := range []string{skillMD, refMD, otherTxt, scriptSh} {
+		if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", p, err)
+		}
+		if err := os.WriteFile(p, []byte("content\n"), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	projID := "proj-skills"
+	prof := defaultProfile()
+	prof.EnginePassthrough.DisableNativeTools = false
+	capLive := filepath.Join(base, "cap-skills-live.jsonl")
+	if err := mgrHits.RegisterSession(SessionConfig{
+		SessionID: sid,
+		EngineID:  "fake-acp",
+		EngineSpec: config.EngineSpec{
+			Command:                fakeACPBinPath,
+			SupportsPreToolUseHook: true,
+			Env:                    map[string]string{"ACE_FAKE_CAPTURE_FILE": capLive},
+		},
+		ModelID:        "fake-model",
+		RoleID:         config.RoleImplementer,
+		Profile:        prof,
+		WorktreePath:   worktree,
+		HookBinary:     fakeACPBinPath,
+		HookArgsPrefix: []string{"--run-hook"},
+		RuntimeDir:     runtimeDir,
+		Mode:           "act",
+		PolicyContext:  policy.SessionContext{SessionID: sid, WorktreePath: worktree, Mode: "act", PrimaryProjectID: &projID, SkillsMountDir: skillsMountDir},
+	}); err != nil {
+		t.Fatalf("RegisterSession sid: %v", err)
+	}
+
+	if _, err := mgrHits.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "first spawn"}); err != nil {
+		t.Fatalf("Turn 1: %v", err)
+	}
+	pid1 := mgrHits.WorkerPID(sid)
+	if err := mgrHits.StopSession(ctx, sid); err != nil {
+		t.Fatalf("StopSession: %v", err)
+	}
+	if _, err := os.Stat(skillMD); err != nil {
+		t.Fatalf("skill file %s missing after StopSession: %v", skillMD, err)
+	}
+	if _, err := mgrHits.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "respawned driver"}); err != nil {
+		t.Fatalf("Turn 2 respawn: %v", err)
+	}
+	if pid2 := mgrHits.WorkerPID(sid); pid2 <= 0 || pid2 == pid1 {
+		t.Fatalf("expected respawned driver pid != %d, got %d", pid1, pid2)
+	}
+
+	liveSpawns := extractAddDirsFromCapture(t, capLive)
+	if len(liveSpawns) != 2 || liveSpawns[0][0] == liveSpawns[1][0] {
+		t.Fatalf("expected 2 spawns with distinct driver dirs, got %v", liveSpawns)
+	}
+	for i, dirs := range liveSpawns {
+		if len(dirs) != 2 || !strings.HasPrefix(dirs[0], filepath.Join(runtimeDir, "drivers")+string(filepath.Separator)) || dirs[1] != addDir {
+			t.Fatalf("spawn %d --add-dir = %v, want [driverDir, %q]", i, dirs, addDir)
+		}
+	}
+
+	// 3. RecordSkillReadHit & PreToolUse skill-hit callback fire for SKILL.md and references/*.md.
+	mgrHits.RecordSkillReadHit(ctx, sid, skillMD)
+	mgrHits.RecordSkillReadHit(ctx, sid, refMD)
+	mgrHits.RecordSkillReadHit(ctx, sid, filepath.Join(worktree, "README.md"))
+	mgrHits.RecordSkillReadHit(ctx, sid, scriptSh)
+
+	pol, ok := mgrHits.PreToolUsePolicyLookup(sid)
+	if !ok || pol.SkillsMountDir != skillsMountDir || pol.OnSkillRead == nil {
+		t.Fatalf("PreToolUsePolicyLookup = (ok=%v, mount=%q, onSkillRead=%v)", ok, pol.SkillsMountDir, pol.OnSkillRead != nil)
+	}
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %v: %v", v, err)
+		}
+		return b
+	}
+	for _, tc := range []struct {
+		name string
+		req  PreToolUseRequest
+	}{
+		{"native_skill_md", PreToolUseRequest{Tool: "read_file", Input: mustJSON(map[string]string{"Path": skillMD})}},
+		{"native_ref_md", PreToolUseRequest{Tool: "read_file", Input: mustJSON(map[string]string{"Path": refMD})}},
+		{"mcp_ace_read_skill", PreToolUseRequest{Tool: "ace_read", Input: mustJSON(map[string]string{"path": skillMD})}},
+		{"mcp_wrapper_ref", PreToolUseRequest{Tool: "call_mcp_tool", Input: mustJSON(map[string]any{"ServerName": "ace", "ToolName": "ace_read", "Arguments": map[string]string{"path": refMD}})}},
+		{"non_strict_other_txt", PreToolUseRequest{Tool: "read_file", Input: mustJSON(map[string]string{"Path": otherTxt})}},
+		{"scripts_dir_ignored", PreToolUseRequest{Tool: "read_file", Input: mustJSON(map[string]string{"Path": scriptSh})}},
+		{"worktree_readme_ignored", PreToolUseRequest{Tool: "read_file", Input: mustJSON(map[string]string{"Path": filepath.Join(worktree, "README.md")})}},
+	} {
+		if dec := EvaluatePreToolUseRequestWithPolicy(tc.req, pol); dec.Decision != "allow" {
+			t.Fatalf("%s: EvaluatePreToolUseRequestWithPolicy = %+v, want allow", tc.name, dec)
+		}
+	}
+
+	hitMu.Lock()
+	gotHits := append([]skillHit(nil), hits...)
+	hitMu.Unlock()
+	if len(gotHits) != 6 {
+		t.Fatalf("skill hits = %d (%+v), want 6", len(gotHits), gotHits)
+	}
+	for i, h := range gotHits {
+		if h.sessionID != sid || h.projectID != projID || h.slug != "go-verify" {
+			t.Fatalf("hit[%d] = %+v, want (%q, %q, %q)", i, h, sid, projID, "go-verify")
+		}
+	}
+}
+
+func TestEffortClampingSuffixStrippingAndBaselineRestore(t *testing.T) {
+	t.Run("clampEffortToSession_and_max_suffix_stripping", func(t *testing.T) {
+		for _, tc := range []struct {
+			in, want string
+		}{
+			{"engine-model-max", "engine-model"},
+			{"engine-model-xhigh", "engine-model"},
+			{"engine-model-high", "engine-model"},
+			{"engine-model-medium", "engine-model"},
+			{"engine-model-low", "engine-model"},
+			{"engine-model", "engine-model"},
+		} {
+			if got := stripModelEffortSuffix(tc.in); got != tc.want {
+				t.Fatalf("stripModelEffortSuffix(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+		for _, tc := range []struct {
+			in, want string
+		}{
+			{"low", "medium"},
+			{"medium", "high"},
+			{"high", "xhigh"},
+			{"xhigh", "max"},
+			{"max", "max"},
+			{"", "high"},
+		} {
+			if got := EscalateEffortLevel(tc.in); got != tc.want {
+				t.Fatalf("EscalateEffortLevel(%q) = %q, want %q", tc.in, got, tc.want)
+			}
+		}
+
+		limitedOpts := []SessionConfigOption{{
+			ID:           "thought_level",
+			Category:     "thought_level",
+			CurrentValue: "medium",
+			Options: []SessionConfigOptionValue{
+				{Value: "low"},
+				{Value: "medium"},
+				{Value: "high"},
+			},
+		}}
+		for _, tc := range []struct {
+			target string
+			want   string
+			wantOK bool
+		}{
+			{"xhigh", "high", true},
+			{"max", "high", true},
+			{"high", "high", true},
+			{"medium", "medium", true},
+			{"low", "low", true},
+			{"unlisted", "", false},
+			{"", "", false},
+		} {
+			got, ok := clampEffortToSession(tc.target, limitedOpts, nil, "")
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("clampEffortToSession(opts, %q) = (%q, %v), want (%q, %v)", tc.target, got, ok, tc.want, tc.wantOK)
+			}
+		}
+
+		models := &SessionModelsState{
+			CurrentModelID: "alpha-model-max",
+			AvailableModels: []SessionModelInfo{
+				{ModelID: "alpha-model-low"},
+				{ModelID: "alpha-model-medium"},
+				{ModelID: "alpha-model-high"},
+			},
+		}
+		for _, tc := range []struct {
+			target string
+			want   string
+			wantOK bool
+		}{
+			{"xhigh", "high", true},
+			{"max", "high", true},
+			{"medium", "medium", true},
+			{"low", "low", true},
+			{"unlisted", "", false},
+		} {
+			got, ok := clampEffortToSession(tc.target, nil, models, "alpha-model-max")
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("clampEffortToSession(models, %q) = (%q, %v), want (%q, %v)", tc.target, got, ok, tc.want, tc.wantOK)
+			}
+		}
+
+		highOnly := &SessionModelsState{
+			CurrentModelID:  "alpha-model-high",
+			AvailableModels: []SessionModelInfo{{ModelID: "alpha-model-high"}},
+		}
+		if got, ok := clampEffortToSession("low", nil, highOnly, ""); ok || got != "" {
+			t.Fatalf("clampEffortToSession(highOnly, low) = (%q, %v), want (\"\", false)", got, ok)
+		}
+	})
+
+	t.Run("live_stdio_clamp_and_baseline_restore", func(t *testing.T) {
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		store, bs := openACPStore(t, base, config.RealClock{})
+		ctx := context.Background()
+
+		sid := "s-effort-clamp-restore"
+		seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+		capFile := filepath.Join(base, "cap-effort-clamp.jsonl")
+
+		mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+		defer mgr.Shutdown(ctx)
+
+		// SessionConfig.Effort == "" while fake engine advertises only ["low","medium","high"] with initial "medium".
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID: sid,
+			EngineID:  "fake-acp",
+			EngineSpec: config.EngineSpec{
+				Command:                    fakeACPBinPath,
+				SupportsSystemPromptAppend: true,
+				Env: map[string]string{
+					"ACE_FAKE_CAPTURE_FILE":    capFile,
+					"ACE_FAKE_THOUGHT_LEVELS":  "low,medium,high",
+					"ACE_FAKE_THOUGHT_CURRENT": "medium",
+				},
+			},
+			ModelID:      "fake-model",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			Mode:         "act",
+			Effort:       "",
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+
+		parseConfigCalls := func() []SessionSetConfigOptionParams {
+			var calls []SessionSetConfigOptionParams
+			for _, entry := range readCaptureEntries(t, capFile) {
+				var kind string
+				if err := json.Unmarshal(entry["kind"], &kind); err != nil || kind != "wire_in" {
+					continue
+				}
+				var wm WireMessage
+				if err := json.Unmarshal(entry["msg"], &wm); err != nil {
+					t.Fatalf("unmarshal wire_in: %v", err)
+				}
+				if wm.Method != "session/set_config_option" {
+					continue
+				}
+				var p SessionSetConfigOptionParams
+				if err := json.Unmarshal(wm.Params, &p); err != nil {
+					t.Fatalf("unmarshal set_config_option: %v", err)
+				}
+				calls = append(calls, p)
+			}
+			return calls
+		}
+
+		// Turn 1: EffortOverride="xhigh" must clamp to advertised "high" and capture baseline "medium".
+		if _, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:      sid,
+			TurnSeq:        1,
+			UserPrompt:     "turn 1 escalated",
+			EffortOverride: "xhigh",
+		}); err != nil {
+			t.Fatalf("Turn 1 (EffortOverride=xhigh) failed: %v", err)
+		}
+		pid1 := mgr.WorkerPID(sid)
+		if gotBase := mgr.SessionBaselineEffort(sid); gotBase != "medium" {
+			t.Fatalf("SessionBaselineEffort after Turn 1 = %q, want \"medium\"", gotBase)
+		}
+		if gotCur := mgr.CurrentSessionEffort(sid); gotCur != "high" {
+			t.Fatalf("CurrentSessionEffort after Turn 1 = %q, want \"high\"", gotCur)
+		}
+		calls1 := parseConfigCalls()
+		if len(calls1) != 1 || calls1[0].ConfigID != "thought_level" || calls1[0].Value != "high" {
+			t.Fatalf("Turn 1 set_config_option calls = %+v, want [thought_level->high]", calls1)
+		}
+
+		// Turn 2: empty EffortOverride must lazily restore baseline "medium" on the live warm driver.
+		if _, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:      sid,
+			TurnSeq:        2,
+			UserPrompt:     "turn 2 restore baseline",
+			EffortOverride: "",
+		}); err != nil {
+			t.Fatalf("Turn 2 (empty EffortOverride) failed: %v", err)
+		}
+		if gotPID := mgr.WorkerPID(sid); gotPID != pid1 || mgr.SessionNewCount() != 1 {
+			t.Fatalf("Turn 2 respawned driver: pid=%d (want %d), newCount=%d", gotPID, pid1, mgr.SessionNewCount())
+		}
+		if gotCur := mgr.CurrentSessionEffort(sid); gotCur != "medium" {
+			t.Fatalf("CurrentSessionEffort after Turn 2 = %q, want \"medium\"", gotCur)
+		}
+		calls2 := parseConfigCalls()
+		if len(calls2) != 2 || calls2[1].ConfigID != "thought_level" || calls2[1].Value != "medium" {
+			t.Fatalf("Turn 2 set_config_option calls = %+v, want 2nd call thought_level->medium", calls2)
+		}
+
+		// Turn 3: already at baseline "medium" -> 0 extra RPCs.
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 3, UserPrompt: "turn 3 steady"}); err != nil {
+			t.Fatalf("Turn 3 failed: %v", err)
+		}
+		if calls3 := parseConfigCalls(); len(calls3) != 2 {
+			t.Fatalf("Turn 3 issued extra set_config_option RPC: %+v", calls3)
+		}
+
+		// Turn 4: EffortOverride="max" also clamps cleanly to advertised "high", never emitting unadvertised values.
+		if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 4, UserPrompt: "turn 4 max", EffortOverride: "max"}); err != nil {
+			t.Fatalf("Turn 4 (EffortOverride=max) failed: %v", err)
+		}
+		calls4 := parseConfigCalls()
+		if len(calls4) != 3 || calls4[2].Value != "high" {
+			t.Fatalf("Turn 4 set_config_option calls = %+v, want 3rd call thought_level->high", calls4)
+		}
+		for _, c := range calls4 {
+			if c.Value == "xhigh" || c.Value == "max" {
+				t.Fatalf("unadvertised effort %q was sent over wire: %+v", c.Value, calls4)
+			}
+		}
+	})
+}
+
+func TestDisableAllToolsOmitsMCPServersAndDeniesPreToolUse(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+
+	sid := "s-disable-all-tools"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+
+	// Stage a skill file under the session's skills dir to verify DisableAllTools also suppresses skills add-dir and OnSkillRead.
+	addDir, skillsMountDir := SessionSkillsAddDir(runtimeDir, sid)
+	skillMD := filepath.Join(skillsMountDir, "demo-skill", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(skillMD), 0o700); err != nil {
+		t.Fatalf("mkdir skill dir: %v", err)
+	}
+	if err := os.WriteFile(skillMD, []byte("# demo\n"), 0o600); err != nil {
+		t.Fatalf("write skill file: %v", err)
+	}
+
+	var skillHits atomic.Int32
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker)
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithToolLister(mcpSrv.ListTools),
+		WithSkillHitHook(func(_ context.Context, _, _, _ string) {
+			skillHits.Add(1)
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	sockPath := filepath.Join(runtimeDir, "disable-tools.sock")
+	ln, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+	httpSrv := &http.Server{Handler: mux}
+	serveDone := make(chan error, 1)
+	go func() {
+		serveDone <- httpSrv.Serve(ln)
+	}()
+	t.Cleanup(func() {
+		if cerr := httpSrv.Close(); cerr != nil && !errors.Is(cerr, http.ErrServerClosed) {
+			t.Errorf("close httpSrv: %v", cerr)
+		}
+		if serr := <-serveDone; serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			t.Errorf("httpSrv.Serve: %v", serr)
+		}
+		if lerr := ln.Close(); lerr != nil && !errors.Is(lerr, net.ErrClosed) {
+			t.Errorf("close listener: %v", lerr)
+		}
+	})
+
+	prof := defaultProfile()
+	prof.EnginePassthrough.DisableNativeTools = false
+	capFile := filepath.Join(base, "cap-disable-all.jsonl")
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID: sid,
+		EngineID:  "fake-acp",
+		EngineSpec: config.EngineSpec{
+			Command:                    fakeACPBinPath,
+			SupportsSystemPromptAppend: true,
+			SupportsPreToolUseHook:     true,
+			Env:                        map[string]string{"ACE_FAKE_CAPTURE_FILE": capFile},
+		},
+		ModelID:      "fake-model",
+		RoleID:       config.RoleImplementer,
+		Profile:      prof,
+		WorktreePath: worktree,
+		ExtraMCPServers: []MCPServerSpec{
+			{Name: "alpha", Command: "/bin/alpha"},
+		},
+		HookBinary:      fakeACPBinPath,
+		HookArgsPrefix:  []string{"--run-hook"},
+		IPCSock:         sockPath,
+		IPCToken:        token,
+		RuntimeDir:      runtimeDir,
+		Mode:            "act",
+		DisableAllTools: true,
+		PolicyContext:   policy.SessionContext{SessionID: sid, WorktreePath: worktree, Mode: "act"},
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP: %v", err)
+	}
+
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "isolated critic turn"}); err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+
+	// Verify session/new passed ZERO MCP servers and did NOT append skillsAddDir.
+	sawSessionNew := false
+	for _, entry := range readCaptureEntries(t, capFile) {
+		var kind string
+		if err := json.Unmarshal(entry["kind"], &kind); err != nil {
+			t.Fatalf("unmarshal kind: %v", err)
+		}
+		if kind != "wire_in" {
+			continue
+		}
+		var wm WireMessage
+		if err := json.Unmarshal(entry["msg"], &wm); err != nil {
+			t.Fatalf("unmarshal wire_in: %v", err)
+		}
+		if wm.Method == "session/new" {
+			sawSessionNew = true
+			var p SessionNewParams
+			if err := json.Unmarshal(wm.Params, &p); err != nil {
+				t.Fatalf("unmarshal session/new: %v", err)
+			}
+			if len(p.MCPServers) != 0 {
+				t.Fatalf("session/new MCPServers = %+v, want 0 servers when DisableAllTools=true", p.MCPServers)
+			}
+		}
+	}
+	if !sawSessionNew {
+		t.Fatalf("missing session/new wire frame in %s", capFile)
+	}
+	for _, dirs := range extractAddDirsFromCapture(t, capFile) {
+		for _, d := range dirs {
+			if d == addDir {
+				t.Fatalf("skills addDir %q must not be appended when DisableAllTools=true", addDir)
+			}
+		}
+	}
+
+	// Verify EvaluatePreToolUseRequestWithPolicy denies ALL tool classes when DisableAllTools=true.
+	pol, ok := mgr.PreToolUsePolicyLookup(sid)
+	if !ok || !pol.DisableAllTools {
+		t.Fatalf("PreToolUsePolicyLookup = (ok=%v, DisableAllTools=%v), want (true, true)", ok, pol.DisableAllTools)
+	}
+	mustJSON := func(v any) json.RawMessage {
+		b, err := json.Marshal(v)
+		if err != nil {
+			t.Fatalf("marshal %v: %v", v, err)
+		}
+		return b
+	}
+	for _, tc := range []struct {
+		name string
+		req  PreToolUseRequest
+	}{
+		{"ace_read", PreToolUseRequest{Tool: "ace_read", Input: mustJSON(map[string]string{"path": skillMD})}},
+		{"ace_shell", PreToolUseRequest{Tool: "ace_shell", Input: mustJSON(map[string]string{"cmd": "ls"})}},
+		{"call_mcp_tool", PreToolUseRequest{Tool: "call_mcp_tool", Input: mustJSON(map[string]any{"ServerName": "ace", "ToolName": "ace_read", "Arguments": map[string]string{"path": skillMD}})}},
+		{"extra_mcp_prefix", PreToolUseRequest{Tool: "alpha_query"}},
+		{"native_read_file", PreToolUseRequest{Tool: "read_file", Input: mustJSON(map[string]string{"Path": skillMD})}},
+		{"safe_orchestration", PreToolUseRequest{Tool: "update_steps"}},
+		{"native_shell", PreToolUseRequest{Tool: "bash"}},
+		{"native_write", PreToolUseRequest{Tool: "write_file"}},
+	} {
+		dec := EvaluatePreToolUseRequestWithPolicy(tc.req, pol)
+		if dec.Decision != "deny" || dec.Reason != "tools disabled for isolated critic/adjudicator session" {
+			t.Fatalf("%s: decision = %+v, want deny (tools disabled)", tc.name, dec)
+		}
+	}
+
+	// Also verify over real Unix IPC /internal/ipc/pre-tool-use via RunPreToolUseHook.
+	var hookOut bytes.Buffer
+	if err := RunPreToolUseHook(ctx, strings.NewReader(`{"tool":"ace_read","input":{"path":"README.md"}}`), &hookOut, sockPath, token, sid, true); err != nil {
+		t.Fatalf("RunPreToolUseHook: %v", err)
+	}
+	var ipcDec PreToolUseDecision
+	if err := json.Unmarshal(hookOut.Bytes(), &ipcDec); err != nil {
+		t.Fatalf("unmarshal IPC PreToolUseDecision %q: %v", hookOut.String(), err)
+	}
+	if ipcDec.Decision != "deny" || ipcDec.Reason != "tools disabled for isolated critic/adjudicator session" {
+		t.Fatalf("IPC PreToolUse decision = %+v, want deny (tools disabled)", ipcDec)
+	}
+	if skillHits.Load() != 0 {
+		t.Fatalf("skillHits = %d, want 0 on DisableAllTools deny path", skillHits.Load())
+	}
+}
+
+func TestStopHookContractAndOneShotVerificationNudge(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	steerDir := filepath.Join(runtimeDir, "steer")
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+	defer mgr.Shutdown(ctx)
+
+	const (
+		tokAct     = "tok-stop-act"
+		tokOmitted = "tok-stop-omitted"
+		tokPlan    = "tok-stop-plan"
+		tokRO      = "tok-stop-ro"
+		tokNoTools = "tok-stop-notools"
+		tokSteer   = "tok-stop-steer"
+	)
+	tokens := map[string]string{
+		"s-stop-act":     tokAct,
+		"s-stop-omitted": tokOmitted,
+		"s-stop-plan":    tokPlan,
+		"s-stop-ro":      tokRO,
+		"s-stop-notools": tokNoTools,
+		"s-stop-steer":   tokSteer,
+	}
+	regSess := func(sid, mode, editMode string, disableAll bool) {
+		t.Helper()
+		seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+		prof := defaultProfile()
+		if editMode != "" {
+			prof.EditStrategy.Mode = editMode
+		}
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:       sid,
+			EngineID:        "fake-acp",
+			EngineSpec:      config.EngineSpec{Command: fakeACPBinPath},
+			ModelID:         "fake-model",
+			RoleID:          config.RoleImplementer,
+			Profile:         prof,
+			WorktreePath:    worktree,
+			IPCToken:        tokens[sid],
+			RuntimeDir:      runtimeDir,
+			SteerDir:        steerDir,
+			Mode:            mode,
+			DisableAllTools: disableAll,
+			PolicyContext: policy.SessionContext{
+				SessionID:        sid,
+				WorktreePath:     worktree,
+				Mode:             mode,
+				EditStrategyMode: editMode,
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession %s: %v", sid, err)
+		}
+	}
+	regSess("s-stop-act", "act", "fuzzy_4stage", false)
+	regSess("s-stop-omitted", "act", "fuzzy_4stage", false)
+	regSess("s-stop-plan", "ask_plan", "fuzzy_4stage", false)
+	regSess("s-stop-ro", "act", "read_only", false)
+	regSess("s-stop-notools", "act", "fuzzy_4stage", true)
+	regSess("s-stop-steer", "act", "fuzzy_4stage", false)
+
+	var stopCheckCalls atomic.Int32
+	sockPath := filepath.Join(runtimeDir, "stop-check.sock")
+	ln, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	mux := http.NewServeMux()
+	mux.Handle("POST "+StopCheckIPCPath, NewStopCheckIPCHandler(
+		func(sid string) (string, bool) {
+			tok, ok := tokens[sid]
+			return tok, ok
+		},
+		func(sid string) (bool, string) {
+			stopCheckCalls.Add(1)
+			return mgr.ShouldNudgeStopVerification(sid)
+		},
+	))
+	httpSrv := &http.Server{Handler: mux}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- httpSrv.Serve(ln) }()
+	t.Cleanup(func() {
+		if cerr := httpSrv.Close(); cerr != nil && !errors.Is(cerr, http.ErrServerClosed) {
+			t.Errorf("close stop httpSrv: %v", cerr)
+		}
+		if serr := <-serveDone; serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			t.Errorf("stop httpSrv.Serve: %v", serr)
+		}
+		if lerr := ln.Close(); lerr != nil && !errors.Is(lerr, net.ErrClosed) {
+			t.Errorf("close stop listener: %v", lerr)
+		}
+	})
+
+	runStop := func(sid, tok, stdinJSON string) string {
+		t.Helper()
+		t.Setenv("ACE_LAB_IPC_SOCK", sockPath)
+		t.Setenv("ACE_LAB_IPC_TOKEN", tok)
+		t.Setenv("ACE_LAB_SESSION_ID", sid)
+		var out bytes.Buffer
+		if err := RunStopHook(ctx, strings.NewReader(stdinJSON), &out, steerDir); err != nil {
+			t.Fatalf("RunStopHook(%s): %v", stdinJSON, err)
+		}
+		return out.String()
+	}
+
+	// Arm edits + failure on s-stop-act so stop-check WOULD fire if reached.
+	mgr.RecordEditedPath("s-stop-act", "main.go")
+	mgr.SetLastToolFailed("s-stop-act", true)
+
+	// 1. USER_CANCELED drains ZERO steers and skips /internal/ipc/stop-check.
+	const cancelConv = "acp-stop-cancel"
+	if err := EnqueueSteer(ctx, steerDir, cancelConv, "must remain queued"); err != nil {
+		t.Fatalf("EnqueueSteer: %v", err)
+	}
+	gotCancel := runStop("s-stop-act", tokAct, `{"conversationId":"`+cancelConv+`","terminationReason":"USER_CANCELED","continuationActive":false,"executionNum":0,"fullyIdle":true,"error":""}`)
+	if gotCancel != "{}\n" {
+		t.Fatalf("USER_CANCELED output = %q, want \"{}\n\"", gotCancel)
+	}
+	if stopCheckCalls.Load() != 0 {
+		t.Fatalf("USER_CANCELED invoked stop-check %d times, want 0", stopCheckCalls.Load())
+	}
+	remainingSteers, err := DrainSteerQueue(ctx, steerDir, cancelConv)
+	if err != nil || !reflect.DeepEqual(remainingSteers, []string{"must remain queued"}) {
+		t.Fatalf("USER_CANCELED drained steer unexpectedly: got (%v, %v)", remainingSteers, err)
+	}
+
+	// 2. continuationActive=true, executionNum>0, fullyIdle=false, error!="", or non-NO_TOOL_CALL skip stop-check.
+	for _, tc := range []struct {
+		name, body string
+	}{
+		{"continuation_active", `{"conversationId":"acp-skip","terminationReason":"NO_TOOL_CALL","continuationActive":true,"executionNum":0,"fullyIdle":true,"error":""}`},
+		{"execution_num_gt_0", `{"conversationId":"acp-skip","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":2,"fullyIdle":true,"error":""}`},
+		{"not_fully_idle", `{"conversationId":"acp-skip","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":false,"error":""}`},
+		{"non_empty_error", `{"conversationId":"acp-skip","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":true,"error":"upstream failed"}`},
+		{"other_termination_reason", `{"conversationId":"acp-skip","terminationReason":"MAX_TOKENS","continuationActive":false,"executionNum":0,"fullyIdle":true,"error":""}`},
+	} {
+		if out := runStop("s-stop-act", tokAct, tc.body); out != "{}\n" {
+			t.Fatalf("%s: output = %q, want \"{}\n\"", tc.name, out)
+		}
+		if stopCheckCalls.Load() != 0 {
+			t.Fatalf("%s: stopCheckCalls = %d, want 0", tc.name, stopCheckCalls.Load())
+		}
+	}
+
+	// 3. Invalid bearer token fails open ("{}") with 0 stop-check evaluations.
+	if out := runStop("s-stop-act", "wrong-token", `{"conversationId":"acp-auth","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":true}`); out != "{}\n" {
+		t.Fatalf("bad token output = %q, want \"{}\n\"", out)
+	}
+	if stopCheckCalls.Load() != 0 {
+		t.Fatalf("bad token invoked stop-check %d times, want 0", stopCheckCalls.Load())
+	}
+
+	// 4. Mode/policy/state gates: ask_plan, read_only, DisableAllTools, no edits, no failure -> all return "{}".
+	for _, sid := range []string{"s-stop-plan", "s-stop-ro", "s-stop-notools"} {
+		mgr.RecordEditedPath(sid, "main.go")
+		mgr.SetLastToolFailed(sid, true)
+		before := stopCheckCalls.Load()
+		if out := runStop(sid, tokens[sid], `{"conversationId":"acp-gate","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":true}`); out != "{}\n" {
+			t.Fatalf("%s: output = %q, want \"{}\n\"", sid, out)
+		}
+		if stopCheckCalls.Load() != before+1 {
+			t.Fatalf("%s: expected 1 stop-check IPC call, delta=%d", sid, stopCheckCalls.Load()-before)
+		}
+	}
+	// Missing edits or missing tool failure in act mode -> no nudge.
+	mgr.ClearDirtyEditedPaths("s-stop-act")
+	if out := runStop("s-stop-act", tokAct, `{"conversationId":"acp-noedit","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`); out != "{}\n" {
+		t.Fatalf("no edits output = %q, want \"{}\n\"", out)
+	}
+	mgr.RecordEditedPath("s-stop-act", "main.go")
+	mgr.SetLastToolFailed("s-stop-act", false)
+	if out := runStop("s-stop-act", tokAct, `{"conversationId":"acp-nofail","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`); out != "{}\n" {
+		t.Fatalf("no tool failure output = %q, want \"{}\n\"", out)
+	}
+
+	// 5. NO_TOOL_CALL + fullyIdle:true in act mode with edits + failure -> 1-shot nudge, 2nd call returns "{}".
+	mgr.SetLastToolFailed("s-stop-act", true)
+	out1 := runStop("s-stop-act", tokAct, `{"conversationId":"acp-nudge-1","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":true,"error":""}`)
+	var dec1 StopCheckResponse
+	if err := json.Unmarshal([]byte(out1), &dec1); err != nil {
+		t.Fatalf("unmarshal 1st nudge %q: %v", out1, err)
+	}
+	if dec1.Decision != "continue" || !strings.Contains(dec1.Reason, "Files were edited") {
+		t.Fatalf("1st nudge = %+v, want continue with edit/verification reason", dec1)
+	}
+	if out2 := runStop("s-stop-act", tokAct, `{"conversationId":"acp-nudge-1","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":true,"error":""}`); out2 != "{}\n" {
+		t.Fatalf("2nd call same turn = %q, want \"{}\n\" (1-shot guard)", out2)
+	}
+
+	// 6. NO_TOOL_CALL with omitted fullyIdle (nil *bool) -> same 1-shot nudge then "{}" on 2nd call.
+	mgr.RecordEditedPath("s-stop-omitted", "pkg/worker.go")
+	mgr.SetLastToolFailed("s-stop-omitted", true)
+	outOmit1 := runStop("s-stop-omitted", tokOmitted, `{"conversationId":"acp-nudge-omit","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0}`)
+	var decOmit1 StopCheckResponse
+	if err := json.Unmarshal([]byte(outOmit1), &decOmit1); err != nil {
+		t.Fatalf("unmarshal omitted-fullyIdle nudge %q: %v", outOmit1, err)
+	}
+	if decOmit1.Decision != "continue" || decOmit1.Reason == "" {
+		t.Fatalf("omitted-fullyIdle 1st call = %+v, want continue with non-empty reason", decOmit1)
+	}
+	if outOmit2 := runStop("s-stop-omitted", tokOmitted, `{"conversationId":"acp-nudge-omit","terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0}`); outOmit2 != "{}\n" {
+		t.Fatalf("omitted-fullyIdle 2nd call = %q, want \"{}\n\"", outOmit2)
+	}
+
+	// 7. Queued steer takes priority over stop-check on NO_TOOL_CALL (0 extra stop-check calls).
+	mgr.RecordEditedPath("s-stop-steer", "main.go")
+	mgr.SetLastToolFailed("s-stop-steer", true)
+	if err := EnqueueSteer(ctx, steerDir, "acp-steer-first", "run unit tests"); err != nil {
+		t.Fatalf("EnqueueSteer steer-first: %v", err)
+	}
+	beforeSteer := stopCheckCalls.Load()
+	outSteer := runStop("s-stop-steer", tokSteer, `{"conversationId":"acp-steer-first","terminationReason":"NO_TOOL_CALL","fullyIdle":true}`)
+	if want := `{"decision":"continue","reason":"[User mid-turn steer]: run unit tests"}` + "\n"; outSteer != want {
+		t.Fatalf("steer-precedence output = %q, want %q", outSteer, want)
+	}
+	if stopCheckCalls.Load() != beforeSteer {
+		t.Fatalf("steer-precedence hit stop-check unexpectedly: delta=%d", stopCheckCalls.Load()-beforeSteer)
+	}
+}
+
+func TestFakeACPStopHookSubprocessOneShotOverIPC(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	store, bs := openACPStore(t, base, config.RealClock{})
+	ctx := context.Background()
+	bus := notify.NewEventBus(64)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker)
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+
+	mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithEventBus(bus))
+	defer mgr.Shutdown(ctx)
+
+	sockPath := filepath.Join(runtimeDir, "e2e-stop.sock")
+	ln, err := mcp.ListenUnixIPC(sockPath)
+	if err != nil {
+		t.Fatalf("ListenUnixIPC: %v", err)
+	}
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+	httpSrv := &http.Server{Handler: mux}
+	serveDone := make(chan error, 1)
+	go func() { serveDone <- httpSrv.Serve(ln) }()
+	t.Cleanup(func() {
+		if cerr := httpSrv.Close(); cerr != nil && !errors.Is(cerr, http.ErrServerClosed) {
+			t.Errorf("close e2e stop httpSrv: %v", cerr)
+		}
+		if serr := <-serveDone; serr != nil && !errors.Is(serr, http.ErrServerClosed) {
+			t.Errorf("e2e stop httpSrv.Serve: %v", serr)
+		}
+		if lerr := ln.Close(); lerr != nil && !errors.Is(lerr, net.ErrClosed) {
+			t.Errorf("close e2e stop listener: %v", lerr)
+		}
+	})
+
+	sid := "s-stop-e2e-subproc"
+	seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+	// Also stage a session skills dir so ace-fake-acp receives TWO --add-dir flags (driver hooks + skills)
+	// and proves runHook resolves .agents/hooks.json cleanly across multiple --add-dir entries.
+	_, skillsMountDir := SessionSkillsAddDir(runtimeDir, sid)
+	if err := os.MkdirAll(filepath.Join(skillsMountDir, "verify-skill"), 0o700); err != nil {
+		t.Fatalf("mkdir skillsMountDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillsMountDir, "verify-skill", "SKILL.md"), []byte("# verify\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID: sid,
+		EngineID:  "fake-acp",
+		EngineSpec: config.EngineSpec{
+			Command:                fakeACPBinPath,
+			SupportsMidTurnSteer:   true,
+			SupportsPreToolUseHook: true,
+		},
+		ModelID:        "fake-model",
+		RoleID:         config.RoleImplementer,
+		Profile:        defaultProfile(),
+		WorktreePath:   worktree,
+		HookBinary:     fakeACPBinPath,
+		HookArgsPrefix: []string{"--run-hook"},
+		IPCSock:        sockPath,
+		IPCToken:       token,
+		RuntimeDir:     runtimeDir,
+		Mode:           "act",
+		PolicyContext:  policy.SessionContext{SessionID: sid, WorktreePath: worktree, Mode: "act"},
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP: %v", err)
+	}
+
+	waitReady := func(want string) {
+		t.Helper()
+		timeout := time.After(5 * time.Second)
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.SessionID == sid && ev.Kind == "fake_ready" && ev.Summary == want {
+					return
+				}
+			case <-timeout:
+				t.Fatalf("timed out waiting for fake_ready=%q", want)
+			}
+		}
+	}
+
+	// Turn 1: ace-fake-acp invokes .agents/hooks.json Stop hook twice with full Stop stdin JSON.
+	relFile1 := filepath.Join(base, "release-stop-1")
+	type turnOut struct {
+		res TurnResult
+		err error
+	}
+	done1 := make(chan turnOut, 1)
+	go func() {
+		r, rerr := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: fmt.Sprintf(`[FAKE:WAIT_RELEASE:%s] [FAKE:STOP_HOOK_TWICE:{"terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":true,"error":""}]`, relFile1),
+		})
+		done1 <- turnOut{res: r, err: rerr}
+	}()
+	waitReady("wait_release")
+	mgr.RecordEditedPath(sid, "internal/acp/stream_trace.go")
+	mgr.SetLastToolFailed(sid, true)
+	if err := os.WriteFile(relFile1, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write relFile1: %v", err)
+	}
+	var out1 turnOut
+	select {
+	case out1 = <-done1:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for Turn 1 completion")
+	}
+	if out1.err != nil {
+		t.Fatalf("Turn 1 RunTurn failed: %v", out1.err)
+	}
+	lines := strings.Split(strings.TrimSpace(out1.res.AssistantText), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 Stop hook response lines, got %q", out1.res.AssistantText)
+	}
+	var firstDec StopCheckResponse
+	if err := json.Unmarshal([]byte(lines[0]), &firstDec); err != nil {
+		t.Fatalf("unmarshal 1st Stop hook line %q: %v", lines[0], err)
+	}
+	if firstDec.Decision != "continue" || !strings.Contains(firstDec.Reason, "Files were edited") {
+		t.Fatalf("1st Stop hook decision = %+v, want continue nudge", firstDec)
+	}
+	if lines[1] != "{}" {
+		t.Fatalf("2nd Stop hook line in same turn = %q, want \"{}\"", lines[1])
+	}
+
+	// Turn 2: fullyIdle=false skips stop-check and returns "{}" even when edits + failure occurred.
+	relFile2 := filepath.Join(base, "release-stop-2")
+	done2 := make(chan turnOut, 1)
+	go func() {
+		r, rerr := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    2,
+			UserPrompt: fmt.Sprintf(`[FAKE:WAIT_RELEASE:%s] [FAKE:STOP_HOOK:{"terminationReason":"NO_TOOL_CALL","continuationActive":false,"executionNum":0,"fullyIdle":false,"error":""}]`, relFile2),
+		})
+		done2 <- turnOut{res: r, err: rerr}
+	}()
+	waitReady("wait_release")
+	mgr.RecordEditedPath(sid, "internal/acp/stream_trace.go")
+	mgr.SetLastToolFailed(sid, true)
+	if err := os.WriteFile(relFile2, []byte("go"), 0o600); err != nil {
+		t.Fatalf("write relFile2: %v", err)
+	}
+	var out2 turnOut
+	select {
+	case out2 = <-done2:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for Turn 2 completion")
+	}
+	if out2.err != nil {
+		t.Fatalf("Turn 2 RunTurn failed: %v", out2.err)
+	}
+	if strings.TrimSpace(out2.res.AssistantText) != "{}" {
+		t.Fatalf("Turn 2 fullyIdle=false Stop hook output = %q, want \"{}\"", out2.res.AssistantText)
+	}
+}
+
+func TestTurnTraceThinkCallsAndCachedReadTokensExtraction(t *testing.T) {
+	t.Run("unit_think_calls_and_usage_update_variants", func(t *testing.T) {
+		fc := config.NewFakeClock(time.Date(2026, 12, 28, 15, 0, 0, 0, time.UTC))
+		mgr := NewWorkerManager(WithClock(fc))
+		sid := "s-trace-telemetry-unit"
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "fake-acp",
+			EngineSpec:   config.EngineSpec{Command: fakeACPBinPath},
+			ModelID:      "fake-model",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: t.TempDir(),
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+		ms, err := mgr.getSession(sid)
+		if err != nil {
+			t.Fatalf("getSession: %v", err)
+		}
+
+		decodeEvent := func(raw string) UpdateEvent {
+			t.Helper()
+			var ev UpdateEvent
+			if uerr := json.Unmarshal([]byte(raw), &ev); uerr != nil {
+				t.Fatalf("unmarshal UpdateEvent %s: %v", raw, uerr)
+			}
+			ev.Raw = json.RawMessage(raw)
+			return ev
+		}
+
+		mgr.beginTurnTrace(ms, sid, 1)
+		// 1. tool_call(kind=think) increments ThinkCalls once; tool_call_update for same ID does NOT double-count.
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"t1","kind":"think","title":"Analyze","status":"in_progress"}}`))
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t1","kind":"think","status":"completed"}}`))
+		// 2. tool_call with empty kind promoted to kind=think via tool_call_update increments ThinkCalls once.
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"t2","title":"Step","status":"in_progress"}}`))
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t2","kind":"think","status":"completed"}}`))
+		// 3. Unseen tool_call_update with case-insensitive kind="THINK" increments ThinkCalls once.
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"tool_call_update","toolCallId":"t3","kind":"THINK","title":"Reflect","status":"completed"}}`))
+		// 4. Non-think tool calls do NOT increment ThinkCalls.
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"r1","kind":"read","title":"Read file","status":"completed"}}`))
+
+		// 5. usage_update variants: cachedReadTokens, cache_read_input_tokens, cached_read_tokens, nested usage, and malformed/negative.
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"usage_update","used":40000,"size":200000,"cachedReadTokens":1111}}`))
+		snap, ok := mgr.ActiveTurnSnapshot(sid)
+		if !ok || snap == nil || snap.ThinkCalls != 3 || snap.ContextPct != 20 || snap.Usage == nil || snap.Usage.CachedReadTokens != 1111 {
+			t.Fatalf("after cachedReadTokens snapshot = %+v", snap)
+		}
+		if snap.ToolCalls[0].Kind != "think" || snap.ToolCalls[1].Kind != "think" || snap.ToolCalls[2].Kind != "think" || snap.ToolCalls[3].Kind != "read" {
+			t.Fatalf("unexpected tool kinds: %+v", snap.ToolCalls)
+		}
+
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"usage_update","used":60000,"size":200000,"cache_read_input_tokens":2222}}`))
+		snap, ok = mgr.ActiveTurnSnapshot(sid)
+		if !ok || snap == nil || snap.ContextPct != 30 || snap.Usage == nil || snap.Usage.CachedReadTokens != 2222 {
+			t.Fatalf("after cache_read_input_tokens snapshot = %+v", snap)
+		}
+
+		// Flat payload without size preserves ContextPct=30 while updating CachedReadTokens.
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","kind":"usage_update","cached_read_tokens":3333}`))
+		snap, ok = mgr.ActiveTurnSnapshot(sid)
+		if !ok || snap == nil || snap.ContextPct != 30 || snap.Usage == nil || snap.Usage.CachedReadTokens != 3333 {
+			t.Fatalf("after flat cached_read_tokens snapshot = %+v", snap)
+		}
+
+		// Nested update.usage object extraction.
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"usage_update","usage":{"cache_read_input_tokens":4444}}}`))
+		// Negative / malformed / zero payloads MUST NOT clobber 4444.
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"usage_update","cachedReadTokens":-5}}`))
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"usage_update","cached_read_tokens":0}}`))
+		mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "usage_update", Raw: json.RawMessage(`{invalid`)})
+
+		// finalizeTurnTrace with partial prompt Usage (CachedReadTokens=0) merges streamed CachedReadTokens=4444.
+		final1 := mgr.finalizeTurnTrace(ms, "done 1", &TurnUsage{InputTokens: 9000, OutputTokens: 400, TotalTokens: 9400})
+		if final1 == nil || final1.ThinkCalls != 3 || final1.Usage == nil {
+			t.Fatalf("final1 = %+v", final1)
+		}
+		if final1.Usage.InputTokens != 9000 || final1.Usage.OutputTokens != 400 || final1.Usage.TotalTokens != 9400 || final1.Usage.CachedReadTokens != 4444 {
+			t.Fatalf("final1 merged TurnUsage = %+v, want Input=9000 Output=400 Total=9400 CachedRead=4444", final1.Usage)
+		}
+
+		// finalizeTurnTrace with authoritative positive CachedReadTokens keeps authoritative value, and reset clears ThinkCalls.
+		mgr.beginTurnTrace(ms, sid, 2)
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"pre-reset","kind":"think","status":"completed"}}`))
+		mgr.resetTurnTrace(ms, sid)
+		mgr.handleDriverUpdate(sid, decodeEvent(`{"sessionId":"a1","update":{"sessionUpdate":"usage_update","cachedReadTokens":1200}}`))
+		final2 := mgr.finalizeTurnTrace(ms, "done 2", &TurnUsage{InputTokens: 5000, CachedReadTokens: 7777})
+		if final2 == nil || final2.ThinkCalls != 0 || final2.Usage == nil || final2.Usage.CachedReadTokens != 7777 {
+			t.Fatalf("final2 after reset = %+v, want ThinkCalls=0 CachedReadTokens=7777", final2)
+		}
+		b2, merr := json.Marshal(final2)
+		if merr != nil {
+			t.Fatalf("marshal final2: %v", merr)
+		}
+		if strings.Contains(string(b2), `"think_calls"`) {
+			t.Fatalf("zero ThinkCalls must be omitted in JSON, got %s", string(b2))
+		}
+	})
+
+	t.Run("e2e_stdio_think_calls_and_cached_read_tokens", func(t *testing.T) {
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		store, bs := openACPStore(t, base, config.RealClock{})
+		ctx := context.Background()
+		bus := notify.NewEventBus(64)
+		sub := bus.Subscribe(64)
+		defer sub.Close()
+
+		sid := "s-trace-telemetry-e2e"
+		seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+		mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs), WithEventBus(bus))
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "fake-acp",
+			EngineSpec:   config.EngineSpec{Command: fakeACPBinPath, SupportsSystemPromptAppend: true},
+			ModelID:      "fake-model",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			Mode:         "act",
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+
+		prompt := `[FAKE:EMIT_UPDATES:[` +
+			`{"update":{"sessionUpdate":"tool_call","toolCallId":"tk-1","kind":"think","title":"Plan","status":"in_progress"}},` +
+			`{"update":{"sessionUpdate":"tool_call_update","toolCallId":"tk-1","kind":"think","status":"completed"}},` +
+			`{"update":{"sessionUpdate":"tool_call","toolCallId":"rd-1","kind":"read","title":"Read","status":"completed"}},` +
+			`{"update":{"sessionUpdate":"tool_call","toolCallId":"tk-2","kind":"think","title":"Verify","status":"completed"}},` +
+			`{"update":{"sessionUpdate":"usage_update","used":50000,"size":200000,"cache_read_input_tokens":18432}}` +
+			`]]`
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: prompt})
+		if err != nil {
+			t.Fatalf("RunTurn: %v", err)
+		}
+		if res.Trace == nil {
+			t.Fatalf("expected non-nil TurnTrace")
+		}
+		if res.Trace.ThinkCalls != 2 || res.Trace.ContextPct != 25 || res.Trace.Usage == nil || res.Trace.Usage.CachedReadTokens != 18432 {
+			t.Fatalf("e2e TurnTrace = %+v (usage=%+v), want ThinkCalls=2 ContextPct=25 CachedReadTokens=18432", res.Trace, res.Trace.Usage)
+		}
+		traceJSON, merr := json.Marshal(res.Trace)
+		if merr != nil {
+			t.Fatalf("marshal TurnTrace: %v", merr)
+		}
+		if !strings.Contains(string(traceJSON), `"think_calls":2`) || !strings.Contains(string(traceJSON), `"cachedReadTokens":18432`) {
+			t.Fatalf("TurnTrace JSON = %s, want think_calls=2 and cachedReadTokens=18432", string(traceJSON))
+		}
+
+		var sawUsageDelta bool
+		for draining := true; draining; {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind != "stream_delta" {
+					continue
+				}
+				var dp StreamDeltaPayload
+				if jerr := json.Unmarshal([]byte(ev.Payload), &dp); jerr != nil {
+					t.Fatalf("unmarshal stream_delta: %v", jerr)
+				}
+				if dp.DeltaKind == "usage" && dp.ContextPct == 25 && dp.CachedReadTokens == 18432 {
+					sawUsageDelta = true
+				}
+			default:
+				draining = false
+			}
+		}
+		if !sawUsageDelta {
+			t.Fatalf("missing ephemeral usage stream_delta with ContextPct=25 and CachedReadTokens=18432")
+		}
+	})
+}

@@ -36,21 +36,69 @@ type fakeSession struct {
 }
 
 func defaultFakeConfigOptions() []acp.SessionConfigOption {
+	rawLevels := strings.TrimSpace(os.Getenv("ACE_FAKE_THOUGHT_LEVELS"))
+	if strings.EqualFold(rawLevels, "none") {
+		return nil
+	}
+	levels := []string{"low", "medium", "high", "xhigh"}
+	if rawLevels != "" {
+		var parsed []string
+		for _, part := range strings.Split(rawLevels, ",") {
+			if v := strings.TrimSpace(part); v != "" {
+				parsed = append(parsed, v)
+			}
+		}
+		if len(parsed) > 0 {
+			levels = parsed
+		}
+	}
+	opts := make([]acp.SessionConfigOptionValue, 0, len(levels))
+	curVal := strings.TrimSpace(os.Getenv("ACE_FAKE_THOUGHT_CURRENT"))
+	hasCurrent := false
+	hasHigh := false
+	for _, lv := range levels {
+		label := strings.ToUpper(lv[:1]) + lv[1:]
+		if lv == "xhigh" {
+			label = "XHigh"
+		}
+		opts = append(opts, acp.SessionConfigOptionValue{Value: lv, Name: label})
+		if curVal != "" && lv == curVal {
+			hasCurrent = true
+		}
+		if lv == "high" {
+			hasHigh = true
+		}
+	}
+	if !hasCurrent {
+		if hasHigh {
+			curVal = "high"
+		} else {
+			curVal = levels[0]
+		}
+	}
 	return []acp.SessionConfigOption{
 		{
 			ID:           "thought_level",
 			Name:         "Thought Level",
 			Category:     "thought_level",
 			Type:         "select",
-			CurrentValue: "high",
-			Options: []acp.SessionConfigOptionValue{
-				{Value: "low", Name: "Low"},
-				{Value: "medium", Name: "Medium"},
-				{Value: "high", Name: "High"},
-				{Value: "xhigh", Name: "XHigh"},
-			},
+			CurrentValue: curVal,
+			Options:      opts,
 		},
 	}
+}
+
+type stringSliceFlag []string
+
+func (s *stringSliceFlag) String() string {
+	return strings.Join(*s, ",")
+}
+
+func (s *stringSliceFlag) Set(v string) error {
+	if trimmed := strings.TrimSpace(v); trimmed != "" {
+		*s = append(*s, trimmed)
+	}
+	return nil
 }
 
 func cloneFakeConfigOptions(src []acp.SessionConfigOption) []acp.SessionConfigOption {
@@ -69,7 +117,7 @@ func cloneFakeConfigOptions(src []acp.SessionConfigOption) []acp.SessionConfigOp
 }
 
 type fakeServer struct {
-	addDir      string
+	addDirs     []string
 	captureFile string
 	stateDir    string
 
@@ -127,7 +175,8 @@ func runMain(args []string) error {
 	}
 
 	fs := flag.NewFlagSet("ace-fake-acp", flag.ContinueOnError)
-	addDir := fs.String("add-dir", "", "directory containing .agents/hooks.json")
+	var addDirs stringSliceFlag
+	fs.Var(&addDirs, "add-dir", "directory containing .agents/hooks.json or .agents/skills (repeatable)")
 	runHook := fs.String("run-hook", "", "execute hook helper (pre-invocation-hook, post-invocation-hook, stop-hook, or pre-tool-use-hook)")
 	captureFile := fs.String("capture-file", os.Getenv("ACE_FAKE_CAPTURE_FILE"), "optional JSONL file recording received wire frames")
 	stateDir := fs.String("state-dir", os.Getenv("ACE_FAKE_STATE_DIR"), "optional state directory for *_ONCE directives")
@@ -158,7 +207,7 @@ func runMain(args []string) error {
 	}
 
 	srv := &fakeServer{
-		addDir:      *addDir,
+		addDirs:     append([]string(nil), addDirs...),
 		captureFile: *captureFile,
 		stateDir:    *stateDir,
 		out:         os.Stdout,
@@ -798,7 +847,87 @@ func (s *fakeServer) handlePrompt(id json.RawMessage, params acp.SessionPromptPa
 		if err := waitForFile(releasePath); err != nil {
 			return err
 		}
-		return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "released: " + fullText})
+		if !strings.Contains(fullText, "[FAKE:STOP_HOOK") && !strings.Contains(fullText, "[FAKE:EMIT_UPDATES:") {
+			return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "released: " + fullText})
+		}
+	}
+
+	if rawUpdates, ok := extractDirectiveJSON(fullText, "EMIT_UPDATES", '[', ']'); ok {
+		var items []map[string]any
+		if err := json.Unmarshal([]byte(rawUpdates), &items); err != nil {
+			return s.replyError(id, -32602, "invalid EMIT_UPDATES JSON: "+err.Error())
+		}
+		for _, item := range items {
+			if item == nil {
+				continue
+			}
+			if _, exists := item["sessionId"]; !exists {
+				item["sessionId"] = params.SessionID
+			}
+			rawItem, merr := json.Marshal(item)
+			if merr != nil {
+				return s.replyError(id, -32603, "marshal emitted update: "+merr.Error())
+			}
+			if serr := s.sendJSON(acp.WireMessage{
+				JSONRPC: acp.JSONRPCVersion,
+				Method:  "session/update",
+				Params:  rawItem,
+			}); serr != nil {
+				return serr
+			}
+		}
+		if !strings.Contains(fullText, "[FAKE:STOP_HOOK") {
+			return s.replyResult(id, acp.SessionPromptResult{StopReason: "end_turn", Text: "updates emitted"})
+		}
+	}
+
+	if rawStop, ok := extractDirectiveJSON(fullText, "STOP_HOOK_TWICE", '{', '}'); ok {
+		payload, perr := buildFakeStopHookPayload(params.SessionID, rawStop)
+		if perr != nil {
+			return s.replyError(id, -32602, "invalid STOP_HOOK_TWICE JSON: "+perr.Error())
+		}
+		firstOut, herr1 := s.runHook("Stop", payload)
+		if herr1 != nil {
+			return s.replyError(id, -32603, "Stop hook (1st) failed: "+herr1.Error())
+		}
+		secondOut, herr2 := s.runHook("Stop", payload)
+		if herr2 != nil {
+			return s.replyError(id, -32603, "Stop hook (2nd) failed: "+herr2.Error())
+		}
+		return s.replyResult(id, acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       strings.TrimSpace(string(firstOut)) + "\n" + strings.TrimSpace(string(secondOut)),
+		})
+	}
+
+	if rawStop, ok := extractDirectiveJSON(fullText, "STOP_HOOK", '{', '}'); ok {
+		payload, perr := buildFakeStopHookPayload(params.SessionID, rawStop)
+		if perr != nil {
+			return s.replyError(id, -32602, "invalid STOP_HOOK JSON: "+perr.Error())
+		}
+		out, herr := s.runHook("Stop", payload)
+		if herr != nil {
+			return s.replyError(id, -32603, "Stop hook failed: "+herr.Error())
+		}
+		return s.replyResult(id, acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       strings.TrimSpace(string(out)),
+		})
+	}
+
+	if strings.Contains(fullText, "[FAKE:STOP_HOOK]") {
+		payload, perr := buildFakeStopHookPayload(params.SessionID, "")
+		if perr != nil {
+			return s.replyError(id, -32602, "invalid STOP_HOOK payload: "+perr.Error())
+		}
+		out, herr := s.runHook("Stop", payload)
+		if herr != nil {
+			return s.replyError(id, -32603, "Stop hook failed: "+herr.Error())
+		}
+		return s.replyResult(id, acp.SessionPromptResult{
+			StopReason: "end_turn",
+			Text:       strings.TrimSpace(string(out)),
+		})
 	}
 
 	if strings.Contains(fullText, "[FAKE:HOLD_SIBLING]") {
@@ -1017,13 +1146,25 @@ func waitForFile(path string) error {
 }
 
 func (s *fakeServer) runHook(hookName string, payload any) ([]byte, error) {
-	if s.addDir == "" {
+	if len(s.addDirs) == 0 {
 		return nil, errors.New("--add-dir not set")
 	}
-	hooksPath := filepath.Join(s.addDir, ".agents", "hooks.json")
-	data, err := os.ReadFile(hooksPath)
-	if err != nil {
-		return nil, fmt.Errorf("read %s: %w", hooksPath, err)
+	var hooksPath string
+	var data []byte
+	var lastErr error
+	for _, dir := range s.addDirs {
+		cand := filepath.Join(dir, ".agents", "hooks.json")
+		b, rerr := os.ReadFile(cand)
+		if rerr == nil {
+			hooksPath = cand
+			data = b
+			lastErr = nil
+			break
+		}
+		lastErr = fmt.Errorf("read %s: %w", cand, rerr)
+	}
+	if lastErr != nil {
+		return nil, lastErr
 	}
 	var hf acp.HooksFile
 	if err := json.Unmarshal(data, &hf); err != nil {
@@ -1352,4 +1493,80 @@ func extractDirectiveArg(text, name string) (string, bool) {
 		return "", false
 	}
 	return rest[:end], true
+}
+
+func buildFakeStopHookPayload(acpSID, rawJSON string) (map[string]any, error) {
+	payload := map[string]any{}
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" {
+		payload["terminationReason"] = "NO_TOOL_CALL"
+		payload["continuationActive"] = false
+		payload["executionNum"] = 0
+		payload["fullyIdle"] = true
+		payload["error"] = ""
+	} else {
+		if err := json.Unmarshal([]byte(trimmed), &payload); err != nil {
+			return nil, err
+		}
+		if payload == nil {
+			payload = map[string]any{}
+		}
+	}
+	if _, ok := payload["conversationId"]; !ok {
+		if _, okAlt := payload["conversation_id"]; !okAlt {
+			payload["conversationId"] = acpSID
+		}
+	}
+	if _, ok := payload["sessionId"]; !ok {
+		if _, okAlt := payload["session_id"]; !okAlt {
+			payload["sessionId"] = acpSID
+		}
+	}
+	return payload, nil
+}
+
+func extractDirectiveJSON(text, name string, openByte, closeByte byte) (string, bool) {
+	prefix := "[FAKE:" + name + ":"
+	idx := strings.Index(text, prefix)
+	if idx < 0 {
+		return "", false
+	}
+	rest := text[idx+len(prefix):]
+	if len(rest) == 0 || rest[0] != openByte {
+		return "", false
+	}
+	depth := 0
+	inStr := false
+	escaped := false
+	for i := 0; i < len(rest); i++ {
+		c := rest[i]
+		if inStr {
+			if escaped {
+				escaped = false
+				continue
+			}
+			switch c {
+			case '\\':
+				escaped = true
+			case '"':
+				inStr = false
+			}
+			continue
+		}
+		switch c {
+		case '"':
+			inStr = true
+		case openByte:
+			depth++
+		case closeByte:
+			depth--
+			if depth == 0 {
+				if i+1 < len(rest) && rest[i+1] == ']' {
+					return rest[:i+1], true
+				}
+				return "", false
+			}
+		}
+	}
+	return "", false
 }
