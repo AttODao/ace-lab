@@ -6868,6 +6868,7 @@ async function flush(ticks = 16) {
     await flush(8);
     assert.strictEqual(p11cStopCalls, 1, 'P1-1c(follow-up): initial stopSession fires 1st POST /stop');
 
+    sessionsById['s-1'].turn_count = 3;
     p11cPostDef.resolve(makeResp(202, { delivery: 'send', status: 'accepted', turn_seq: 3, event_seq: 701 }));
     await flush(14);
     assert.strictEqual(p11cStopCalls, 2, 'P1-1c(follow-up): late 202 response after Stop issues follow-up POST /stop');
@@ -12759,12 +12760,13 @@ Object.defineProperty(popoverHost, 'innerHTML', {
     popoverChildren.stopSpecific.clear();
     origPopoverDesc.set.call(popoverHost, raw);
     popoverHost.firstChild = raw.length > 0 ? { nodeType: 1 } : null;
-    const stopAllMatch = raw.match(/<button[^>]*id="stop-all-btn"[^>]*>([\s\S]*?)<\/button>/);
+    const stopAllMatch = raw.match(/<button([^>]*id="stop-all-btn"[^>]*)>([\s\S]*?)<\/button>/);
     if (stopAllMatch) {
       const btn = makeEl('stop-all-btn', 'button');
       btn.dataset = { action: 'stop-all' };
       btn.setAttribute('data-action', 'stop-all');
-      btn.textContent = stopAllMatch[1].replace(/<[^>]+>/g, '');
+      btn.disabled = /\bdisabled\b/.test(stopAllMatch[1]);
+      btn.textContent = stopAllMatch[2].replace(/<[^>]+>/g, '');
       popoverChildren.stopAllBtn = btn;
       elements.set('stop-all-btn', btn);
     } else {
@@ -12871,6 +12873,7 @@ let stopSessionHandler = null;
 let stopAllHandler = null;
 let patchSettingsHandler = null;
 let sessionDetailHandler = null;
+let postMessageHandler = null;
 let settingsRevisionCounter = 42;
 
 const ctx = {
@@ -12930,6 +12933,12 @@ const ctx = {
       const sid = decodeURIComponent(url.slice('/api/v1/sessions/'.length, -'/stop'.length));
       if (stopSessionHandler) return await stopSessionHandler(sid, makeResp);
       return makeResp(200, { stopped: true, session_id: sid });
+    }
+    if (url.startsWith('/api/v1/sessions/') && url.endsWith('/messages') && method === 'POST') {
+      const sid = decodeURIComponent(url.slice('/api/v1/sessions/'.length, -'/messages'.length));
+      const parsed = JSON.parse(body || '{}');
+      if (postMessageHandler) return await postMessageHandler(sid, parsed, makeResp);
+      return makeResp(200, { delivery: parsed.delivery || 'send', status: 'accepted', event_seq: 120 });
     }
     if (url.startsWith('/api/v1/sessions/') && url.includes('?') && method === 'GET') {
       const sid = decodeURIComponent(url.slice('/api/v1/sessions/'.length, url.indexOf('?')));
@@ -13890,13 +13899,27 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   assert.strictEqual(AceLab.state.workersSummary.running, 0, 'trailing bootstrap refresh updates workersSummary.running to 0');
   assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'trailing bootstrap refresh restores #top-workers-dot to green');
 
-  // 10. P1-3: Stale bootstrap containing waiting_exec is overridden while stopped, AND once server reports idle,
-  //     stoppedTurnSeqs is cleared so a subsequent rewind + new turn is NOT wrongly forced back to idle.
+  // 10. R2 P1: Stale waiting_exec bootstrap is overridden while stopped; post-stop idle bootstrap preserves
+  //     stoppedTurnSeqs for C6 late-zombie WS delta protection; cross-tab rewind_both WS session_updated AND
+  //     reduced-turn_count idle bootstrap clamp (or delete on 0) stoppedTurnSeqs; offline rewind+restart
+  //     post-stop running bootstrap clears stoppedTurnSeqs so rewound new turns stream cleanly.
+  const makeTestBootstrap = (activeList, recentList, latestSeq, warmCount = 1) => ({
+    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: activeList.length + recentList.length, needs_attention_count: 0 }],
+    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+    workers_summary: { warm: warmCount, max_warm: 2, running: activeList.length },
+    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+    offload_leases: [],
+    sessions: { needs_attention: [], active_now: activeList, recent: recentList },
+    active_flows: [], events_delta: [], latest_seq: latestSeq
+  });
+
+  // 10a. waiting_exec stop -> stale bootstrap override -> idle bootstrap preserves C6 -> rewind clamping (WS + bootstrap + turn_count=0)
   const sWaitC = {
     id: 's-wait-c', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
     accent_token: 'aqua', title: 'Waiting Exec Session C', mode: 'act', unattended_mode: false,
     role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'waiting_exec', turn_count: 5, updated_at: 3200
   };
+  AceLab.state.draft = null;
   AceLab.state.stoppedTurnSeqs = {};
   AceLab.state.stoppedTurnEpoch = {};
   AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sWaitC)], recent: [Object.assign({}, sOld)] };
@@ -13917,43 +13940,77 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
     payload_json: JSON.stringify({ stopped: true, attention_state: 'idle' }),
     created_at: 3201
   }, false);
-  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 5, 'P1-3: state_delta stop recorded stoppedTurnSeqs[s-wait-c]=5');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 5, 'R2 P1: state_delta stop recorded stoppedTurnSeqs[s-wait-c]=5');
+  assert(Number(AceLab.state.stoppedTurnEpoch['s-wait-c']) > 0, 'R2 P1: state_delta stop recorded stoppedTurnEpoch[s-wait-c]');
 
-  // Stale pre-stop bootstrap returns s-wait-c with attention_state: 'waiting_exec'.
-  staleWaitBsDeferred.resolve({
-    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
-    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
-    workers_summary: { warm: 1, max_warm: 2, running: 1 },
-    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
-    offload_leases: [],
-    sessions: { needs_attention: [], active_now: [Object.assign({}, sWaitC)], recent: [Object.assign({}, sOld)] },
-    active_flows: [], events_delta: [], latest_seq: 98
-  });
+  // Stale pre-stop bootstrap returns s-wait-c with attention_state: 'waiting_exec' (turn_count: 5).
+  staleWaitBsDeferred.resolve(makeTestBootstrap([Object.assign({}, sWaitC)], [Object.assign({}, sOld)], 98));
   await staleWaitBsPromise;
   await flush(6);
-  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'P1-3: stale bootstrap waiting_exec is overridden out of active_now');
-  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].id, 's-wait-c', 'P1-3: overridden waiting_exec session moved to recent');
-  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', 'P1-3: stale waiting_exec overridden to idle');
-  assert.strictEqual(AceLab.state.workersSummary.running, 0, 'P1-3: stale waiting_exec override resets workersSummary.running to 0');
-  assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'P1-3: stale waiting_exec override keeps #top-workers-dot green');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'R2 P1: stale bootstrap waiting_exec is overridden out of active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].id, 's-wait-c', 'R2 P1: overridden waiting_exec session moved to recent');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', 'R2 P1: stale waiting_exec overridden to idle');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, 'R2 P1: stale waiting_exec override resets workersSummary.running to 0');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'R2 P1: stale waiting_exec override keeps #top-workers-dot green');
 
-  // Server now reports idle in a fresh bootstrap -> stoppedTurnSeqs[s-wait-c] MUST be cleared.
-  bootstrapHandler = () => ({
-    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
-    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
-    workers_summary: { warm: 1, max_warm: 2, running: 0 },
-    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
-    offload_leases: [],
-    sessions: { needs_attention: [], active_now: [], recent: [Object.assign({}, sWaitC, { attention_state: 'idle' }), Object.assign({}, sOld)] },
-    active_flows: [], events_delta: [], latest_seq: 99
-  });
+  // Post-stop idle bootstrap with same turn_count: 5 MUST keep stoppedTurnSeqs['s-wait-c'] === 5 (C6 late-zombie protection).
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sWaitC, { attention_state: 'idle', turn_count: 5 }), Object.assign({}, sOld)], 99);
   await AceLab.loadBootstrap(true);
   await flush(6);
-  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], undefined, 'P1-3: once server reports idle, stoppedTurnSeqs[s-wait-c] is cleared');
-  assert.strictEqual(AceLab.state.stoppedTurnEpoch['s-wait-c'], undefined, 'P1-3: once server reports idle, stoppedTurnEpoch[s-wait-c] is cleared');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 5, 'R2 P1 C6: post-stop idle bootstrap with turn_count=5 preserves stoppedTurnSeqs[s-wait-c]=5');
+  assert(Number(AceLab.state.stoppedTurnEpoch['s-wait-c']) > 0, 'R2 P1 C6: post-stop idle bootstrap with turn_count=5 preserves stoppedTurnEpoch[s-wait-c]');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-wait-c', turn_seq: 5,
+    payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+  }), false, 'R2 P1 C6: late-zombie turn_start for stopped turn_seq=5 is rejected after idle bootstrap');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-wait-c', turn_seq: 5,
+    payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'zombie delta' })
+  }), false, 'R2 P1 C6: late-zombie text_delta for stopped turn_seq=5 is rejected after idle bootstrap');
+  assert.strictEqual(AceLab.state.liveTurns['s-wait-c'], undefined, 'R2 P1 C6: rejected zombie deltas create zero liveTurns entry');
 
-  // Subsequent rewind to turn 2 + new turn 3 (turn_count=3 <= prior stoppedTurnSeq=5):
-  // neither syncCurrentSessionState, stream_delta, nor loadBootstrap may wrongly force it back to idle.
+  // Adversarial control: non-rewind session_updated does NOT clamp or delete stoppedTurnSeqs.
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-wait-c') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sWaitC, { attention_state: 'idle', turn_count: 5 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, session_id: 's-wait-c', kind: 'session_updated',
+      payload: JSON.stringify({ reason: 'title_changed', new_turn_count: 0 })
+    })
+  });
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 5, 'R2 P1 adversarial: non-rewind session_updated preserves stoppedTurnSeqs=5');
+  await flush(8);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 5, 'R2 P1 adversarial: non-rewind session_updated post-refresh preserves stoppedTurnSeqs=5');
+
+  // Cross-tab rewind via WS session_updated (reason:"rewind_both", new_turn_count:2) clamps stoppedTurnSeqs synchronously to 2.
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sWaitC, { attention_state: 'idle', turn_count: 2 }), Object.assign({}, sOld)], 100);
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-wait-c') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sWaitC, { attention_state: 'idle', turn_count: 2 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, session_id: 's-wait-c', kind: 'session_updated',
+      payload: JSON.stringify({ reason: 'rewind_both', new_turn_count: 2 })
+    })
+  });
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 2, 'R2 P1: WS session_updated rewind_both clamps stoppedTurnSeqs[s-wait-c] synchronously to 2');
+  await flush(8);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 2, 'R2 P1: clamped stoppedTurnSeqs[s-wait-c]=2 remains 2 after rewound idle bootstrap');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-wait-c', turn_seq: 2,
+    payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+  }), false, 'R2 P1: clamped stoppedTurnSeqs=2 still blocks turn_seq <= 2');
+
+  // New turn 3 (<= prior stoppedTurnSeq 5, > clamped 2) streams cleanly and appears in ACTIVE NOW.
   const sWaitCRewound = Object.assign({}, sWaitC, { attention_state: 'running', turn_count: 3, updated_at: 3250 });
   sessionDetailHandler = (sid, url, makeResp) => {
     if (sid !== 's-wait-c') return null;
@@ -13965,28 +14022,537 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   };
   await AceLab.syncCurrentSessionState('s-wait-c', 'session_updated');
   await flush(6);
-  assert.strictEqual(AceLab.state.currentSession.attention_state, 'running', 'P1-3: post-idle rewind + new turn 3 is NOT wrongly forced to idle by syncCurrentSessionState');
-  assert(AceLab.state.liveTurns['s-wait-c'] && AceLab.state.liveTurns['s-wait-c'].turnSeq === 3, 'P1-3: post-idle rewind + new turn 3 hydrates active_turn cleanly');
+  assert.strictEqual(AceLab.state.currentSession.attention_state, 'running', 'R2 P1: rewound new turn 3 is NOT forced to idle by syncCurrentSessionState');
+  assert(AceLab.state.liveTurns['s-wait-c'] && AceLab.state.liveTurns['s-wait-c'].turnSeq === 3, 'R2 P1: rewound new turn 3 hydrates active_turn cleanly');
   assert.strictEqual(AceLab.ingestStreamDelta({
     type: 'stream_delta', session_id: 's-wait-c', turn_seq: 3,
     payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: ' continued' })
-  }), true, 'P1-3: post-idle rewind + new turn 3 accepts live stream_delta');
+  }), true, 'R2 P1: rewound new turn 3 accepts live stream_delta after WS rewind_both clamp');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], undefined, 'R2 P1: live turn 3 delta clears clamped stoppedTurnSeqs[s-wait-c]');
 
-  bootstrapHandler = () => ({
-    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
-    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
-    workers_summary: { warm: 1, max_warm: 2, running: 1 },
-    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
-    offload_leases: [],
-    sessions: { needs_attention: [], active_now: [Object.assign({}, sWaitCRewound)], recent: [Object.assign({}, sOld)] },
-    active_flows: [], events_delta: [], latest_seq: 100
-  });
+  bootstrapHandler = () => makeTestBootstrap([Object.assign({}, sWaitCRewound)], [Object.assign({}, sOld)], 101);
   await AceLab.loadBootstrap(true);
   await flush(6);
-  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'P1-3: post-idle rewind + new turn 3 remains in active_now');
-  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', 'P1-3: post-idle rewind + new turn 3 stays running after bootstrap');
-  sessionDetailHandler = null;
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'R2 P1: rewound new turn 3 appears in active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', 'R2 P1: rewound new turn 3 stays running after bootstrap');
+  assert(getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'R2 P1: rewound new turn 3 renders ACTIVE NOW in sidebar');
   delete AceLab.state.liveTurns['s-wait-c'];
+
+  // Idle bootstrap with reduced turn_count: 2 < 5 clamps stoppedTurnSeqs to 2 (without WS session_updated),
+  // allowing new turn 3 to stream cleanly; idle bootstrap with turn_count: 0 deletes stoppedTurnSeqs & stoppedTurnEpoch.
+  AceLab.state.stopEpoch = Number(AceLab.state.stopEpoch || 0) + 1;
+  AceLab.state.stoppedTurnSeqs['s-wait-c'] = 5;
+  AceLab.state.stoppedTurnEpoch['s-wait-c'] = AceLab.state.stopEpoch;
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sWaitC, { attention_state: 'idle', turn_count: 2 }), Object.assign({}, sOld)], 102);
+  await AceLab.loadBootstrap(true);
+  await flush(6);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 2, 'R2 P1: idle bootstrap with reduced turn_count=2 < 5 clamps stoppedTurnSeqs[s-wait-c] to 2');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-wait-c', turn_seq: 3,
+    payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+  }), true, 'R2 P1: after idle bootstrap clamp to 2, new turn 3 turn_start streams cleanly');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-wait-c', turn_seq: 3,
+    payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'bootstrap-clamped turn 3' })
+  }), true, 'R2 P1: after idle bootstrap clamp to 2, new turn 3 text_delta streams cleanly');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], undefined, 'R2 P1: new turn 3 delta clears bootstrap-clamped stoppedTurnSeqs');
+  bootstrapHandler = () => makeTestBootstrap([Object.assign({}, sWaitCRewound)], [Object.assign({}, sOld)], 103);
+  await AceLab.loadBootstrap(true);
+  await flush(6);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'R2 P1: bootstrap-clamped new turn 3 appears in active_now');
+  assert(getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'R2 P1: bootstrap-clamped new turn 3 renders ACTIVE NOW in sidebar');
+  delete AceLab.state.liveTurns['s-wait-c'];
+
+  AceLab.state.stopEpoch = Number(AceLab.state.stopEpoch || 0) + 1;
+  AceLab.state.stoppedTurnSeqs['s-wait-c'] = 5;
+  AceLab.state.stoppedTurnEpoch['s-wait-c'] = AceLab.state.stopEpoch;
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sWaitC, { attention_state: 'idle', turn_count: 0 }), Object.assign({}, sOld)], 104);
+  await AceLab.loadBootstrap(true);
+  await flush(6);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], undefined, 'R2 P1: idle bootstrap with turn_count=0 deletes stoppedTurnSeqs[s-wait-c]');
+  assert.strictEqual(AceLab.state.stoppedTurnEpoch['s-wait-c'], undefined, 'R2 P1: idle bootstrap with turn_count=0 deletes stoppedTurnEpoch[s-wait-c]');
+
+  // WS session_updated with rewind_both and new_turn_count: 0 also deletes stoppedTurnSeqs & stoppedTurnEpoch.
+  AceLab.state.stopEpoch = Number(AceLab.state.stopEpoch || 0) + 1;
+  AceLab.state.stoppedTurnSeqs['s-wait-c'] = 5;
+  AceLab.state.stoppedTurnEpoch['s-wait-c'] = AceLab.state.stopEpoch;
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-wait-c') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sWaitC, { attention_state: 'idle', turn_count: 0 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'session_updated', session_id: 's-wait-c',
+      payload: JSON.stringify({ reason: 'rewind_both', new_turn_count: 0 })
+    })
+  });
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], undefined, 'R2 P1: WS session_updated rewind_both new_turn_count=0 deletes stoppedTurnSeqs');
+  assert.strictEqual(AceLab.state.stoppedTurnEpoch['s-wait-c'], undefined, 'R2 P1: WS session_updated rewind_both new_turn_count=0 deletes stoppedTurnEpoch');
+  await flush(8);
+  sessionDetailHandler = null;
+
+  // 10b. HTTP stopSession('s-run-a') (turn_count: 3) -> idle bootstrap (turn_count: 3) ->
+  //      (i) cross-tab rewind_both (new_turn_count: 1) AND
+  //      (ii) offline rewind+restart post-stop running bootstrap (turn_count: 2)
+  //      both clear/clamp stoppedTurnSeqs['s-run-a'] so turn 2 streams cleanly.
+  const sRunAR2 = Object.assign({}, sRunA, { attention_state: 'running', turn_count: 3, updated_at: 3300 });
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.events = [];
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sRunAR2)], recent: [Object.assign({}, sOld)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 1 };
+  AceLab.state.currentSessionId = 's-run-a';
+  AceLab.state.currentSession = Object.assign({}, sRunAR2);
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sRunAR2, { attention_state: 'idle', turn_count: 3 }), Object.assign({}, sOld)], 105);
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-run-a') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sRunAR2, { attention_state: 'idle', turn_count: 3 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  await AceLab.stopSession('s-run-a');
+  await flush(8);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-run-a'], 3, 'R2 P1 10b(i): HTTP stopSession + idle bootstrap(turn_count=3) preserves stoppedTurnSeqs[s-run-a]=3');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-run-a', turn_seq: 3,
+    payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+  }), false, 'R2 P1 10b(i): C6 blocks late-zombie turn_seq=3 after HTTP stopSession');
+
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sRunAR2, { attention_state: 'idle', turn_count: 1 }), Object.assign({}, sOld)], 106);
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-run-a') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sRunAR2, { attention_state: 'idle', turn_count: 1 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'session_updated', session_id: 's-run-a',
+      payload: JSON.stringify({ reason: 'rewind_both', new_turn_count: 1 })
+    })
+  });
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-run-a'], 1, 'R2 P1 10b(i): cross-tab rewind_both(new_turn_count=1) clamps stoppedTurnSeqs[s-run-a] to 1');
+  await flush(8);
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-run-a', turn_seq: 2,
+    payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+  }), true, 'R2 P1 10b(i): turn 2 turn_start streams cleanly after rewind_both clamp to 1');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-run-a', turn_seq: 2,
+    payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: 'Rewound turn 2 prose' })
+  }), true, 'R2 P1 10b(i): turn 2 text_delta streams cleanly after rewind_both clamp to 1');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-run-a'], undefined, 'R2 P1 10b(i): turn 2 streaming clears stoppedTurnSeqs[s-run-a]');
+  assert.strictEqual(AceLab.state.liveTurns['s-run-a'].text, 'Rewound turn 2 prose', 'R2 P1 10b(i): liveTurns[s-run-a] accumulated turn 2 prose');
+  delete AceLab.state.liveTurns['s-run-a'];
+
+  // 10b(ii): Offline rewind+restart (no WS session_updated): HTTP stopSession(turn_count=3) -> idle bootstrap(3) ->
+  //          post-stop running bootstrap(turn_count=2) clears stoppedTurnSeqs['s-run-a'] so turn 2 streams cleanly.
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sRunAR2)], recent: [Object.assign({}, sOld)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 1 };
+  AceLab.state.currentSessionId = 's-run-a';
+  AceLab.state.currentSession = Object.assign({}, sRunAR2);
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sRunAR2, { attention_state: 'idle', turn_count: 3 }), Object.assign({}, sOld)], 107);
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-run-a') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sRunAR2, { attention_state: 'idle', turn_count: 3 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  await AceLab.stopSession('s-run-a');
+  await flush(8);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-run-a'], 3, 'R2 P1 10b(ii): HTTP stopSession + idle bootstrap(turn_count=3) preserves stoppedTurnSeqs[s-run-a]=3');
+  assert(Number(AceLab.state.stoppedTurnEpoch['s-run-a']) > 0, 'R2 P1 10b(ii): stoppedTurnEpoch[s-run-a] recorded');
+
+  const sRunARestarted = Object.assign({}, sRunAR2, { attention_state: 'running', turn_count: 2, updated_at: 3350 });
+  bootstrapHandler = () => makeTestBootstrap([Object.assign({}, sRunARestarted)], [Object.assign({}, sOld)], 108);
+  await AceLab.loadBootstrap(true);
+  await flush(6);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-run-a'], undefined, 'R2 P1 10b(ii): post-stop running bootstrap(turn_count=2) clears stoppedTurnSeqs[s-run-a]');
+  assert.strictEqual(AceLab.state.stoppedTurnEpoch['s-run-a'], undefined, 'R2 P1 10b(ii): post-stop running bootstrap(turn_count=2) clears stoppedTurnEpoch[s-run-a]');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'R2 P1 10b(ii): restarted turn 2 stays in active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', 'R2 P1 10b(ii): restarted turn 2 stays running');
+  assert.strictEqual(AceLab.state.currentSession.attention_state, 'running', 'R2 P1 10b(ii): currentSession updated to running');
+  assert(getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'R2 P1 10b(ii): sidebar renders ACTIVE NOW for restarted turn 2');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot aqua pulse', 'R2 P1 10b(ii): #top-workers-dot shows aqua pulse');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-run-a', turn_seq: 2,
+    payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 1, text: 'Offline restart turn 2' })
+  }), true, 'R2 P1 10b(ii): turn 2 streams cleanly via ingestStreamDelta after offline rewind+restart');
+  assert(AceLab.state.liveTurns['s-run-a'] && AceLab.state.liveTurns['s-run-a'].turnSeq === 2 && AceLab.state.liveTurns['s-run-a'].text === 'Offline restart turn 2', 'R2 P1 10b(ii): liveTurns[s-run-a] records turn 2 text');
+  delete AceLab.state.liveTurns['s-run-a'];
+  sessionDetailHandler = null;
+
+  // 11. R2 P2-1: selectSession(sid) stale-busy override clamps stale running/waiting_exec (turn_count <= stoppedTurnSeqs[sid]) to idle,
+  //     while newer turn_count > stoppedTurnSeqs[sid] stays running and clears stoppedTurnSeqs.
+  const sSelStale = {
+    id: 's-sel-stale', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'SelectSession Stale Busy', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 5, updated_at: 3400
+  };
+  AceLab.state.draft = null;
+  AceLab.state.stoppedTurnSeqs = { 's-sel-stale': 5 };
+  AceLab.state.stoppedTurnEpoch = { 's-sel-stale': Number(AceLab.state.stopEpoch || 1) };
+  delete AceLab.state.liveTurns['s-sel-stale'];
+
+  // 11a: stale running with turn_count === stoppedTurnSeqs[sid] (5 <= 5) -> clamped to idle, stale active_turn ignored.
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-sel-stale') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sSelStale, { attention_state: 'running', turn_count: 5 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null,
+      active_turn: { turn_seq: 5, update_seq: 2, phase: 'streaming', text: 'stale turn 5 snapshot' }
+    });
+  };
+  await AceLab.selectSession('s-sel-stale');
+  await flush(6);
+  assert.strictEqual(AceLab.state.currentSession.id, 's-sel-stale', 'R2 P2-1: selectSession loaded s-sel-stale');
+  assert.strictEqual(AceLab.state.currentSession.attention_state, 'idle', 'R2 P2-1: selectSession clamps stale running (turn_count=5 <= stopped=5) to idle');
+  assert.strictEqual(AceLab.state.liveTurns['s-sel-stale'], undefined, 'R2 P2-1: selectSession ignores stale active_turn for stopped turn 5');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-sel-stale'], 5, 'R2 P2-1: selectSession preserves stoppedTurnSeqs=5 when turn_count <= 5');
+
+  // 11b: stale waiting_exec with turn_count < stoppedTurnSeqs[sid] (4 <= 5) -> clamped to idle.
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-sel-stale') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sSelStale, { attention_state: 'waiting_exec', turn_count: 4 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  await AceLab.selectSession('s-sel-stale');
+  await flush(6);
+  assert.strictEqual(AceLab.state.currentSession.attention_state, 'idle', 'R2 P2-1: selectSession clamps stale waiting_exec (turn_count=4 <= stopped=5) to idle');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-sel-stale'], 5, 'R2 P2-1: selectSession preserves stoppedTurnSeqs=5 for waiting_exec turn_count=4');
+
+  // 11c: positive control — newer turn_count=6 > stopped=5 stays running, clears stoppedTurnSeqs/Epoch, hydrates turn 6.
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-sel-stale') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sSelStale, { attention_state: 'running', turn_count: 6 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null,
+      active_turn: { turn_seq: 6, update_seq: 1, phase: 'streaming', text: 'fresh turn 6' }
+    });
+  };
+  await AceLab.selectSession('s-sel-stale');
+  await flush(6);
+  assert.strictEqual(AceLab.state.currentSession.attention_state, 'running', 'R2 P2-1 positive control: selectSession keeps running when turn_count=6 > stopped=5');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-sel-stale'], undefined, 'R2 P2-1 positive control: selectSession clears stoppedTurnSeqs when turn_count > stopped');
+  assert.strictEqual(AceLab.state.stoppedTurnEpoch['s-sel-stale'], undefined, 'R2 P2-1 positive control: selectSession clears stoppedTurnEpoch when turn_count > stopped');
+  assert(AceLab.state.liveTurns['s-sel-stale'] && AceLab.state.liveTurns['s-sel-stale'].turnSeq === 6, 'R2 P2-1 positive control: selectSession hydrates active_turn for turn 6');
+  delete AceLab.state.liveTurns['s-sel-stale'];
+
+  // 11d: stoppingSessions in-flight guard clamps waiting_exec to idle even without stoppedTurnSeqs.
+  AceLab.state.stoppingSessions.add('s-sel-stale');
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-sel-stale') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sSelStale, { attention_state: 'waiting_exec', turn_count: 7 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  await AceLab.selectSession('s-sel-stale');
+  await flush(6);
+  assert.strictEqual(AceLab.state.currentSession.attention_state, 'idle', 'R2 P2-1: selectSession clamps waiting_exec to idle while session is in stoppingSessions');
+  AceLab.state.stoppingSessions.delete('s-sel-stale');
+  delete AceLab.state.liveTurns['s-sel-stale'];
+  sessionDetailHandler = null;
+
+  // 12. R2 P2-2: postSessionMessage preFlightTurnSeq & running-state cleanup when stopSession runs
+  //     while POST /messages (returning { delivery:'send', status:'accepted', event_seq } with NO turn_seq)
+  //     is in flight and deletes liveTurns[sid].
+  // 12a: Same-session in-flight send + stopSession -> stoppedDuringFlight records next turn_seq (5), sends follow-up /stop, clears running state.
+  const sSendStop = {
+    id: 's-send-stop', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'In-Flight Send Stop Session', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 4, updated_at: 3500
+  };
+  AceLab.state.draft = null;
+  AceLab.state.events = [];
+  AceLab.state.optimisticMessages = [];
+  AceLab.state.sendStopGen = {};
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.currentSessionId = 's-send-stop';
+  AceLab.state.currentSession = Object.assign({}, sSendStop);
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [], recent: [Object.assign({}, sSendStop), Object.assign({}, sOld)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 0 };
+  delete AceLab.state.liveTurns['s-send-stop'];
+
+  const msgDeferred1 = makeDeferred();
+  postMessageHandler = async (sid, parsed, makeResp) => {
+    assert.strictEqual(sid, 's-send-stop', 'R2 P2-2 12a: POST /messages targets s-send-stop');
+    return await msgDeferred1.promise;
+  };
+  const stopCallsBefore12a = calls.filter(c => c.url === '/api/v1/sessions/s-send-stop/stop' && c.method === 'POST').length;
+  const sendPromise12a = AceLab.sendComposerMessage('send', 'Launch turn 5 while stopping');
+  await flush(4);
+  assert(AceLab.state.liveTurns['s-send-stop'] && AceLab.state.liveTurns['s-send-stop'].turnSeq === 5, 'R2 P2-2 12a: sendComposerMessage created optimistic liveTurns with turnSeq=5');
+
+  // stopSession runs while POST /messages is still in flight and deletes liveTurns['s-send-stop'].
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sSendStop, { attention_state: 'idle', turn_count: 4 }), Object.assign({}, sOld)], 109);
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-send-stop') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sSendStop, { attention_state: 'idle', turn_count: 4 }),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null
+    });
+  };
+  await AceLab.stopSession('s-send-stop');
+  await flush(6);
+  assert.strictEqual(AceLab.state.liveTurns['s-send-stop'], undefined, 'R2 P2-2 12a: stopSession deleted liveTurns[s-send-stop] while POST /messages was in flight');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-send-stop'], 4, 'R2 P2-2 12a: stopSession only recorded confirmed turn_count=4 before POST /messages resolved');
+
+  // Simulate session appearing running right before POST /messages resolves so we verify stoppedDuringFlight clears running state cleanly.
+  const sSendStopRunning = Object.assign({}, sSendStop, { attention_state: 'running', turn_count: 4, updated_at: 3505 });
+  AceLab.state.currentSession = Object.assign({}, sSendStopRunning);
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sSendStopRunning)], recent: [Object.assign({}, sOld)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 1 };
+  AceLab.renderSidebar();
+  AceLab.renderTopStatus();
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot aqua pulse', 'R2 P2-2 12a: pre-resolve running state lights #top-workers-dot aqua pulse');
+
+  let checkedPostMsgCleanup12a = false;
+  bootstrapHandler = () => {
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-send-stop'], 5, 'R2 P2-2 12a: stoppedDuringFlight recorded preFlightTurnSeq=5 before post-stop bootstrap');
+    assert.strictEqual(AceLab.state.liveTurns['s-send-stop'], undefined, 'R2 P2-2 12a: stoppedDuringFlight kept liveTurns[s-send-stop] deleted');
+    assert.strictEqual(AceLab.state.currentSession.attention_state, 'idle', 'R2 P2-2 12a: stoppedDuringFlight cleared currentSession.attention_state to idle');
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'R2 P2-2 12a: stoppedDuringFlight removed s-send-stop from active_now');
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].id, 's-send-stop', 'R2 P2-2 12a: stoppedDuringFlight moved s-send-stop to recent');
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', 'R2 P2-2 12a: stoppedDuringFlight set recent entry attention_state to idle');
+    assert.strictEqual(AceLab.state.workersSummary.running, 0, 'R2 P2-2 12a: stoppedDuringFlight reset workersSummary.running to 0');
+    assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'R2 P2-2 12a: stoppedDuringFlight switched #top-workers-dot to green');
+    assert(!getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'R2 P2-2 12a: stoppedDuringFlight removed ACTIVE NOW from sidebar');
+    checkedPostMsgCleanup12a = true;
+    return makeTestBootstrap([], [Object.assign({}, sSendStop, { attention_state: 'idle', turn_count: 5 }), Object.assign({}, sOld)], 110);
+  };
+
+  // Resolve POST /messages with NO turn_seq (matches real server wire contract { delivery:'send', status:'accepted', event_seq }).
+  msgDeferred1.resolve({
+    ok: true, status: 200,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => ({ delivery: 'send', status: 'accepted', event_seq: 120 }),
+    text: async () => JSON.stringify({ delivery: 'send', status: 'accepted', event_seq: 120 })
+  });
+  await sendPromise12a;
+  await flush(8);
+  assert.strictEqual(checkedPostMsgCleanup12a, true, 'R2 P2-2 12a: stoppedDuringFlight triggered post-stop bootstrap check');
+  assert.strictEqual(calls.filter(c => c.url === '/api/v1/sessions/s-send-stop/stop' && c.method === 'POST').length, stopCallsBefore12a + 2, 'R2 P2-2 12a: sent initial stop + follow-up stoppedDuringFlight stop');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-send-stop'], 5, 'R2 P2-2 12a: stoppedTurnSeqs[s-send-stop]=5 persists after post-stop idle bootstrap');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-send-stop', turn_seq: 5,
+    payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 })
+  }), false, 'R2 P2-2 12a: late zombie turn_seq=5 delta is rejected after stoppedDuringFlight');
+
+  // 12b: Explicit preFlightTurnSeq priority proof: preFlightTurnSeq=8 strictly exceeds prevStopped+1 (5) and curTurn fallback (1)
+  //      when user switches away before stopping s-send-bg from Workers popover while POST /messages is in flight.
+  const sSendBg = {
+    id: 's-send-bg', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Background Send Stop Session', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'idle', turn_count: 4, updated_at: 3600
+  };
+  AceLab.state.currentSessionId = 's-send-bg';
+  AceLab.state.currentSession = Object.assign({}, sSendBg);
+  AceLab.state.events = [
+    { seq: 110, session_id: 's-send-bg', turn_seq: 7, layer: 1, kind: 'assistant_message', summary_text: 'Turn 7 complete', created_at: 3590 }
+  ];
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [], recent: [Object.assign({}, sSendBg), Object.assign({}, sessionMain)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 0 };
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  delete AceLab.state.liveTurns['s-send-bg'];
+
+  const msgDeferred2 = makeDeferred();
+  postMessageHandler = async (sid, parsed, makeResp) => {
+    assert.strictEqual(sid, 's-send-bg', 'R2 P2-2 12b: POST /messages targets s-send-bg');
+    return await msgDeferred2.promise;
+  };
+  const sendPromise12b = AceLab.sendComposerMessage('send', 'Launch turn 8 then switch away and stop');
+  await flush(4);
+  assert(AceLab.state.liveTurns['s-send-bg'] && AceLab.state.liveTurns['s-send-bg'].turnSeq === 8, 'R2 P2-2 12b: optimistic liveTurns captured next turnSeq=8 (from events turn_seq=7 + 1)');
+
+  // Switch active view to sessionMain before stopping s-send-bg.
+  AceLab.state.currentSessionId = 's-1';
+  AceLab.state.currentSession = Object.assign({}, sessionMain);
+  AceLab.state.events = [];
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sSendBg, { attention_state: 'idle', turn_count: 4 }), Object.assign({}, sessionMain)], 111);
+  await AceLab.stopSession('s-send-bg');
+  await flush(6);
+  assert.strictEqual(AceLab.state.liveTurns['s-send-bg'], undefined, 'R2 P2-2 12b: stopSession deleted liveTurns[s-send-bg]');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-send-bg'], 4, 'R2 P2-2 12b: stopSession only saw stale turn_count=4 (prevStopped+1=5 < preFlightTurnSeq=8)');
+
+  // Put s-send-bg in active_now as running before POST /messages resolves (no turn_seq).
+  const sSendBgRunning = Object.assign({}, sSendBg, { attention_state: 'running', turn_count: 8, updated_at: 3605 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sSendBgRunning)], recent: [Object.assign({}, sessionMain)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 1 };
+  AceLab.renderSidebar();
+  AceLab.renderTopStatus();
+
+  let checkedPostMsgCleanup12b = false;
+  bootstrapHandler = () => {
+    assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-send-bg'], 8, 'R2 P2-2 12b: stoppedDuringFlight recorded preFlightTurnSeq=8 (> prevStopped+1=5 and curTurn fallback=1)');
+    assert.strictEqual(AceLab.state.liveTurns['s-send-bg'], undefined, 'R2 P2-2 12b: liveTurns[s-send-bg] remains deleted');
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'R2 P2-2 12b: stoppedDuringFlight removed background s-send-bg from active_now');
+    const bgRecent = AceLab.state.sessionsBuckets.recent.find(s => s && s.id === 's-send-bg');
+    assert(bgRecent && bgRecent.attention_state === 'idle', 'R2 P2-2 12b: stoppedDuringFlight set background s-send-bg attention_state to idle in recent');
+    assert.strictEqual(AceLab.state.workersSummary.running, 0, 'R2 P2-2 12b: stoppedDuringFlight reset workersSummary.running to 0');
+    assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'R2 P2-2 12b: stoppedDuringFlight switched #top-workers-dot to green');
+    checkedPostMsgCleanup12b = true;
+    return makeTestBootstrap([], [Object.assign({}, sSendBg, { attention_state: 'idle', turn_count: 8 }), Object.assign({}, sessionMain)], 112);
+  };
+  msgDeferred2.resolve({
+    ok: true, status: 200,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => ({ delivery: 'send', status: 'accepted', event_seq: 125 }),
+    text: async () => JSON.stringify({ delivery: 'send', status: 'accepted', event_seq: 125 })
+  });
+  await sendPromise12b;
+  await flush(8);
+  assert.strictEqual(checkedPostMsgCleanup12b, true, 'R2 P2-2 12b: background stoppedDuringFlight triggered cleanup and bootstrap check');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-send-bg'], 8, 'R2 P2-2 12b: stoppedTurnSeqs[s-send-bg]=8 persists after post-stop idle bootstrap');
+  postMessageHandler = null;
+  sessionDetailHandler = null;
+
+  // 13. R2 P2-3: handleStopAll() double-click guard sends strictly 1 confirm POST while in flight,
+  //     disables #stop-all-btn while state.stopAllInFlight is true, and restores state on completion or error.
+  const sStopGuard = {
+    id: 's-stop-guard', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'StopAll Guard Session', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 2, updated_at: 3700
+  };
+  AceLab.state.stopAllToken = null;
+  AceLab.state.stopAllArmedLabel = null;
+  AceLab.state.stopAllInFlight = false;
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sStopGuard)], recent: [Object.assign({}, sOld)] };
+  AceLab.state.workersSummary = { warm: 2, max_warm: 4, running: 1 };
+  AceLab.state.currentSessionId = 's-1';
+  AceLab.state.currentSession = Object.assign({}, sessionMain);
+  AceLab.renderTopStatus();
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  assert(popoverHost.querySelector('#stop-all-btn') && popoverHost.querySelector('#stop-all-btn').disabled === false, 'R2 P2-3: #stop-all-btn initially enabled');
+
+  // 13a: Concurrent double-click during arm sends strictly 1 arm POST and disables #stop-all-btn while in flight.
+  const armGuardDeferred = makeDeferred();
+  let armGuardReqs = 0;
+  stopAllHandler = async (parsed, makeResp) => {
+    if (parsed.arm) {
+      armGuardReqs++;
+      return await armGuardDeferred.promise;
+    }
+    return makeResp(500, { error: { code: 'unexpected', message: 'unexpected confirm during arm phase' } });
+  };
+  const armPostsBefore = calls.filter(c => c.url === '/api/v1/workers/stop-all' && c.method === 'POST').length;
+  const pArm1 = AceLab.handleStopAll();
+  const pArm2 = AceLab.handleStopAll();
+  await flush(4);
+  assert.strictEqual(AceLab.state.stopAllInFlight, true, 'R2 P2-3 arm: state.stopAllInFlight is true while arm is in flight');
+  assert(popoverHost.querySelector('#stop-all-btn') && popoverHost.querySelector('#stop-all-btn').disabled === true, 'R2 P2-3 arm: #stop-all-btn is disabled while arm is in flight');
+  assert(popoverHost.innerHTML.includes('id="stop-all-btn" data-action="stop-all" disabled'), 'R2 P2-3 arm: rendered #stop-all-btn carries disabled attribute');
+  assert.strictEqual(armGuardReqs, 1, 'R2 P2-3 arm: concurrent handleStopAll() sends strictly 1 arm request');
+  assert.strictEqual(calls.filter(c => c.url === '/api/v1/workers/stop-all' && c.method === 'POST').length, armPostsBefore + 1, 'R2 P2-3 arm: fetch log records strictly 1 POST /workers/stop-all');
+
+  armGuardDeferred.resolve({
+    ok: true, status: 202,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => ({ confirm_token: 'tok-dbl-guard', expires_in_sec: 30, active_workers: 2 }),
+    text: async () => JSON.stringify({ confirm_token: 'tok-dbl-guard', expires_in_sec: 30, active_workers: 2 })
+  });
+  await Promise.all([pArm1, pArm2]);
+  await flush(6);
+  assert.strictEqual(AceLab.state.stopAllInFlight, false, 'R2 P2-3 arm: state.stopAllInFlight resets to false after arm completes');
+  assert.strictEqual(AceLab.state.stopAllToken, 'tok-dbl-guard', 'R2 P2-3 arm: confirm_token armed');
+  assert(popoverHost.querySelector('#stop-all-btn') && popoverHost.querySelector('#stop-all-btn').disabled === false, 'R2 P2-3 arm: #stop-all-btn re-enabled after arm completes');
+  assert.strictEqual(popoverHost.querySelector('#stop-all-btn').textContent, 'Confirm Stop All (2)', 'R2 P2-3 arm: #stop-all-btn shows Confirm Stop All (2)');
+
+  // 13b: Concurrent double-click during confirm sends strictly 1 confirm POST and disables #stop-all-btn while in flight.
+  const confirmGuardDeferred = makeDeferred();
+  let confirmGuardReqs = 0;
+  stopAllHandler = async (parsed, makeResp) => {
+    if (parsed.confirm_token) {
+      confirmGuardReqs++;
+      assert.strictEqual(parsed.confirm_token, 'tok-dbl-guard', 'R2 P2-3 confirm: sends armed confirm_token');
+      return await confirmGuardDeferred.promise;
+    }
+    return makeResp(500, { error: { code: 'unexpected', message: 'unexpected arm during confirm phase' } });
+  };
+  bootstrapHandler = () => makeTestBootstrap([], [Object.assign({}, sStopGuard, { attention_state: 'idle' }), Object.assign({}, sOld)], 113, 0);
+  const confirmPostsBefore = calls.filter(c => c.url === '/api/v1/workers/stop-all' && c.method === 'POST').length;
+  const pConfirm1 = AceLab.handleStopAll();
+  const pConfirm2 = AceLab.handleStopAll();
+  await flush(4);
+  assert.strictEqual(AceLab.state.stopAllInFlight, true, 'R2 P2-3 confirm: state.stopAllInFlight is true while confirm is in flight');
+  assert(popoverHost.querySelector('#stop-all-btn') && popoverHost.querySelector('#stop-all-btn').disabled === true, 'R2 P2-3 confirm: #stop-all-btn is disabled while confirm is in flight');
+  assert(popoverHost.innerHTML.includes('id="stop-all-btn" data-action="stop-all" disabled'), 'R2 P2-3 confirm: rendered #stop-all-btn carries disabled attribute while in flight');
+  assert.strictEqual(confirmGuardReqs, 1, 'R2 P2-3 confirm: concurrent handleStopAll() sends strictly 1 confirm request');
+  assert.strictEqual(calls.filter(c => c.url === '/api/v1/workers/stop-all' && c.method === 'POST').length, confirmPostsBefore + 1, 'R2 P2-3 confirm: fetch log records strictly 1 confirm POST');
+
+  // Even a 3rd call while confirm is still pending must be ignored with 0 extra POSTs.
+  await AceLab.handleStopAll();
+  await flush(2);
+  assert.strictEqual(confirmGuardReqs, 1, 'R2 P2-3 confirm: 3rd call during in-flight confirm still sends 0 extra requests');
+
+  confirmGuardDeferred.resolve({
+    ok: true, status: 200,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => ({ stopped: true, stopped_workers: 2 }),
+    text: async () => JSON.stringify({ stopped: true, stopped_workers: 2 })
+  });
+  await Promise.all([pConfirm1, pConfirm2]);
+  await flush(8);
+  assert.strictEqual(AceLab.state.stopAllInFlight, false, 'R2 P2-3 confirm: state.stopAllInFlight resets to false after confirm completes');
+  assert.strictEqual(AceLab.state.stopAllToken, null, 'R2 P2-3 confirm: stopAllToken cleared');
+  assert.strictEqual(AceLab.state.stopAllArmedLabel, null, 'R2 P2-3 confirm: stopAllArmedLabel cleared');
+  assert.strictEqual(AceLab.state.popover, null, 'R2 P2-3 confirm: workers popover closed');
+  assert.strictEqual(confirmGuardReqs, 1, 'R2 P2-3 confirm: total confirm requests strictly equals 1');
+  assert.strictEqual(calls.filter(c => c.url === '/api/v1/workers/stop-all' && c.method === 'POST').length, confirmPostsBefore + 1, 'R2 P2-3 confirm: total POST /workers/stop-all delta strictly equals 1');
+  assert(getEl('toast').innerHTML.includes('Stopped 2 worker(s)'), 'R2 P2-3 confirm: toast confirms Stopped 2 worker(s)');
+
+  // 13c: S9 error-path cleanup resets state.stopAllInFlight and re-enables #stop-all-btn on HTTP 500.
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sStopGuard)], recent: [Object.assign({}, sOld)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 1 };
+  AceLab.renderTopStatus();
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  const confirmErrDeferred = makeDeferred();
+  let confirmErrReqs = 0;
+  stopAllHandler = async (parsed, makeResp) => {
+    if (parsed.arm) {
+      return makeResp(202, { confirm_token: 'tok-dbl-err', expires_in_sec: 30, active_workers: 1 });
+    }
+    confirmErrReqs++;
+    return await confirmErrDeferred.promise;
+  };
+  await AceLab.handleStopAll();
+  await flush(4);
+  assert.strictEqual(AceLab.state.stopAllToken, 'tok-dbl-err', 'R2 P2-3 error: armed token before confirm error');
+  const pErr1 = AceLab.handleStopAll();
+  const pErr2 = AceLab.handleStopAll();
+  await flush(4);
+  assert.strictEqual(AceLab.state.stopAllInFlight, true, 'R2 P2-3 error: stopAllInFlight=true while confirm is pending');
+  assert(popoverHost.querySelector('#stop-all-btn') && popoverHost.querySelector('#stop-all-btn').disabled === true, 'R2 P2-3 error: #stop-all-btn disabled while confirm is pending');
+  assert.strictEqual(confirmErrReqs, 1, 'R2 P2-3 error: strictly 1 confirm request sent before error');
+  confirmErrDeferred.resolve({
+    ok: false, status: 500,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => ({ error: { code: 'internal_error', message: 'stop-all confirm boom' } }),
+    text: async () => JSON.stringify({ error: { code: 'internal_error', message: 'stop-all confirm boom' } })
+  });
+  await Promise.all([pErr1, pErr2]);
+  await flush(6);
+  stopAllHandler = null;
+  assert.strictEqual(AceLab.state.stopAllInFlight, false, 'R2 P2-3 error: finally resets stopAllInFlight=false on HTTP 500');
+  assert.strictEqual(AceLab.state.stopAllToken, null, 'R2 P2-3 error: stopAllToken cleared on HTTP 500');
+  assert(popoverHost.querySelector('#stop-all-btn') && popoverHost.querySelector('#stop-all-btn').disabled === false, 'R2 P2-3 error: #stop-all-btn re-enabled after HTTP 500');
+  assert.strictEqual(popoverHost.querySelector('#stop-all-btn').textContent, 'Stop All (1)', 'R2 P2-3 error: #stop-all-btn disarmed back to Stop All (1)');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'R2 P2-3 error: active_now preserved intact on HTTP 500');
+  AceLab.closePopover(false);
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
