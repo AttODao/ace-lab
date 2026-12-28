@@ -499,7 +499,7 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
 
 ---
 
-### 2.7 Wave 6: `internal/migrate`, `profiles/attos/`, Nix Flake
+### 2.7 Wave 6: `internal/migrate`, `profiles/attodao/`, Nix Flake
 
 - **`TestMigrateImportHermesRealSchema3TierRescueNonDestructiveKanbanAnd5FieldJSONL`**:
   - Builds synthetic SQLite `state.db`, `runs.db`, and `kanban.db` in `t.TempDir()` using the **exact real production column types**:
@@ -519,7 +519,7 @@ All Wave 3 ACP tests compile and execute the real `cmd/ace-fake-acp` OS binary i
   - **2× Idempotent Rerun Against Frozen `0444` Output**: runs `import-hermes` a **second consecutive time against the same `--out-data-dir`** where `db/hermes-archive.db` is already `0444` and `migration-unrecovered.jsonl` already exists $\rightarrow$ succeeds via atomic temp-file replacement with **zero `EACCES` errors**, `0444` final perms, identical archive row counts, and **zero duplicate lines in `migration-unrecovered.jsonl` (`lineCount == 2`, not `4`)**.
   - **`?include_archive=false` vs `true` Isolation**: mounts generated `0444` `hermes-archive.db` in `server.Handler`; asserts `GET /api/v1/sessions?q=充電上限` (`include_archive` omitted/`false`) returns **`0` rows**, while `GET /api/v1/sessions?include_archive=true&q=充電上限` returns the Tier 2 rescued Japanese session via the `immutable=1` read-only archive pool.
 - **`TestCheckConfigCLIAllValidAndInvalidFixtures`**:
-  - Runs compiled `ace-lab check-config` subprocess against `examples/` (`exit 0`), `profiles/attos/` (`--base-models-dir examples/models`, `exit 0`, plus Stale-Term & Budget Linter on `profiles/attos/OWNER_PROFILE.md` asserting `<= 800` tokens and `0` occurrences of `kanban`, `hermes-flow`, `/var/lib/hermes`), and every `tests/config-invalid/*.toml` (`exitCode == 1` with offending key/reason on stderr).
+  - Runs compiled `ace-lab check-config` subprocess against `examples/` (`exit 0`), `profiles/attodao/` (`--base-models-dir examples/models`, `exit 0`, plus Stale-Term & Budget Linter on `profiles/attodao/OWNER_PROFILE.md` asserting `<= 800` tokens and `0` occurrences of `kanban`, `hermes-flow`, `/var/lib/hermes`), and every `tests/config-invalid/*.toml` (`exitCode == 1` with offending key/reason on stderr).
 - **`TestPartIZeroPartIILeakageASTAndTextScan`**:
   - Walks every non-test production file (`!*_test.go`) under `cmd/` and `internal/` plus every file under `examples/`, scanning case-insensitively for: `attos`, `attopad`, `attodesk`, `attofort`, `attodao`, `pale-flint`, `HyperMonitor`, `/var/lib/hermes`, `hermes`, `1600x1068`, `gemini-4-`, `claude-opus-`.
   - **Strict Whitelist**: `hermes` (legacy table/flag/archive naming) is allowed **solely** inside `internal/migrate/**`, the `import-hermes` CLI registration in `cmd/ace-lab/`, and the `:9119` compatibility JSON field `"can_update_hermes"` in `internal/server/`; all deployment hostnames (`attos*`, `pale-flint`, `HyperMonitor`), `/var/lib/hermes`, `1600x1068`, and model pins (`gemini-4-`, `claude-opus-`) have **zero exceptions anywhere in `cmd/`, `internal/`, or `examples/`**.
