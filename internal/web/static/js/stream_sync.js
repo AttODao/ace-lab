@@ -984,15 +984,15 @@
       state.sessionsBuckets.active_now = nextActive;
     }
     if (moved) {
-      const existingIdx = recentList.findIndex((s) => s && s.id === sid);
+      const nextRecent = recentList.slice();
+      const existingIdx = nextRecent.findIndex((s) => s && s.id === sid);
       if (existingIdx >= 0) {
-        recentList[existingIdx] = Object.assign({}, recentList[existingIdx], moved, { attention_state: 'idle' });
+        nextRecent[existingIdx] = Object.assign({}, nextRecent[existingIdx], moved, { attention_state: 'idle' });
       } else {
-        const nextRecent = recentList.slice();
         nextRecent.push(moved);
-        nextRecent.sort((a, b) => Number((b && b.updated_at) || 0) - Number((a && a.updated_at) || 0));
-        state.sessionsBuckets.recent = nextRecent;
       }
+      nextRecent.sort((a, b) => Number((b && b.updated_at) || 0) - Number((a && a.updated_at) || 0));
+      state.sessionsBuckets.recent = nextRecent;
     } else {
       for (const s of recentList) {
         if (s && s.id === sid && (s.attention_state === 'running' || s.attention_state === 'waiting_exec')) {

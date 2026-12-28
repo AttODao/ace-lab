@@ -11935,3 +11935,701 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 		t.Fatalf("Node SPA Tasks/Knowledge/Profiles overhaul test failed: %v\n%s", cerr, string(out))
 	}
 }
+
+func TestEmbeddedSPAInterleavedProseAndActiveWorkerStatus(t *testing.T) {
+	nodePath, err := exec.LookPath("node")
+	if err != nil {
+		t.Fatalf("node binary missing from PATH: %v", err)
+	}
+	staticFS := StaticFS()
+	tmpDir := t.TempDir()
+	scriptPaths := make([]string, 0, len(ScriptLoadOrder))
+	for _, scriptRel := range ScriptLoadOrder {
+		jsBytes, rerr := fs.ReadFile(staticFS, scriptRel)
+		if rerr != nil {
+			t.Fatalf("read embedded %s: %v", scriptRel, rerr)
+		}
+		dst := filepath.Join(tmpDir, filepath.FromSlash(scriptRel))
+		if merr := os.MkdirAll(filepath.Dir(dst), 0o700); merr != nil {
+			t.Fatalf("mkdir for %s: %v", scriptRel, merr)
+		}
+		if werr := os.WriteFile(dst, jsBytes, 0o600); werr != nil {
+			t.Fatalf("write %s: %v", scriptRel, werr)
+		}
+		scriptPaths = append(scriptPaths, dst)
+	}
+
+	harness := `
+const fs = require('fs');
+const vm = require('vm');
+const assert = require('assert');
+const scriptFiles = process.argv.slice(2);
+
+function makeClassList() {
+  const s = new Set();
+  return {
+    add: (...xs) => xs.forEach(x => s.add(x)),
+    remove: (...xs) => xs.forEach(x => s.delete(x)),
+    toggle: (x, force) => {
+      if (force === undefined) { if (s.has(x)) { s.delete(x); return false; } s.add(x); return true; }
+      if (force) s.add(x); else s.delete(x); return Boolean(force);
+    },
+    contains: (x) => s.has(x)
+  };
+}
+
+function makeEl(id, tag = 'div') {
+  const attrs = new Map();
+  const elListeners = {};
+  let htmlVal = '';
+  let htmlWrites = 0;
+  return {
+    id, tagName: tag.toUpperCase(), value: '', textContent: '', hidden: false,
+    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 400, clientHeight: 400,
+    classList: makeClassList(), className: '',
+    get innerHTML() { return htmlVal; },
+    set innerHTML(v) { htmlVal = String(v); htmlWrites++; },
+    _setMountedHTML(v) { htmlVal = String(v); },
+    get _htmlWrites() { return htmlWrites; },
+    setAttribute(k, v) { attrs.set(k, String(v)); },
+    getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
+    hasAttribute(k) { return attrs.has(k); },
+    addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
+    removeEventListener() {},
+    dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
+    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    contains(other) { return other === this; },
+    closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
+    getBoundingClientRect() { return { left: 0, right: 276, top: 0, bottom: 100, width: 276, height: 100 }; },
+    scrollIntoView() {}
+  };
+}
+
+const elements = new Map();
+const getEl = (id) => {
+  if (!elements.has(id)) elements.set(id, makeEl(id));
+  return elements.get(id);
+};
+
+const liveSlots = {
+  meta: makeEl('slot-meta'),
+  starting: makeEl('slot-starting'),
+  trace: makeEl('slot-trace'),
+  prose: makeEl('slot-prose'),
+  post: makeEl('slot-post')
+};
+const liveNode = getEl('live-turn-node');
+let liveSlotsMounted = false;
+const origLiveDesc = Object.getOwnPropertyDescriptor(liveNode, 'innerHTML');
+Object.defineProperty(liveNode, 'innerHTML', {
+  get() { return origLiveDesc.get.call(liveNode); },
+  set(v) {
+    const raw = String(v);
+    origLiveDesc.set.call(liveNode, raw);
+    liveSlotsMounted = raw.includes('data-live-slot="trace"');
+    if (liveSlotsMounted) {
+      const extractSlot = (name, nextMarker) => {
+        const startTag = 'data-live-slot="' + name + '">';
+        const s = raw.indexOf(startTag);
+        if (s < 0) return '';
+        const from = s + startTag.length;
+        const e = nextMarker ? raw.indexOf(nextMarker, from) : raw.lastIndexOf('</div>');
+        return e < 0 ? '' : raw.slice(from, e).replace(/<\/div>\s*$/, '');
+      };
+      liveSlots.meta._setMountedHTML(extractSlot('meta', '<div class="live-slot" data-live-slot="starting">'));
+      liveSlots.starting._setMountedHTML(extractSlot('starting', '<div class="live-slot" data-live-slot="trace">'));
+      liveSlots.trace._setMountedHTML(extractSlot('trace', '<div class="live-slot" data-live-slot="prose">'));
+      liveSlots.prose._setMountedHTML(extractSlot('prose', '</div><div class="live-slot live-post-slot" data-live-slot="post">'));
+      liveSlots.post._setMountedHTML(extractSlot('post', ''));
+    }
+  }
+});
+liveNode.querySelector = (sel) => {
+  if (!liveSlotsMounted) return null;
+  const m = sel.match(/\[data-live-slot="([^"]+)"\]/);
+  return m ? (liveSlots[m[1]] || null) : null;
+};
+
+const listeners = {};
+const calls = [];
+const wsInstances = [];
+let pendingTimers = [];
+let nextTimer = 1;
+
+const sessionMain = {
+  id: 's-1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+  accent_token: 'aqua', title: 'Main Session', mode: 'act', unattended_mode: false,
+  role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', effort: 'high',
+  attention_state: 'idle', turn_count: 2, updated_at: 1000
+};
+
+let bootstrapHandler = () => ({
+  projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 1, needs_attention_count: 0 }],
+  general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+  workers_summary: { warm: 1, max_warm: 2, running: 0 },
+  quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+  offload_leases: [],
+  sessions: { needs_attention: [], active_now: [], recent: [Object.assign({}, sessionMain)] },
+  active_flows: [{ id: 'f-1', title: 'Build Flow', current_wave: 1, total_waves: 2, status: 'running' }],
+  events_delta: [], latest_seq: 20
+});
+
+let stopAllActiveWorkers = 2;
+
+const ctx = {
+  console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+  localStorage: { getItem: () => null, setItem: () => {} },
+  navigator: { clipboard: { writeText: async () => {} } },
+  WebSocket: class FakeWS {
+    constructor(url) { calls.push({ kind: 'ws', url }); this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+    addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+    emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+    close() { this.readyState = 3; this.emit('close', {}); }
+  },
+  IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+  setTimeout: (fn, ms) => { const id = nextTimer++; pendingTimers.push({ id, fn, ms }); return id; },
+  clearTimeout: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  setInterval: () => 1, clearInterval: () => {},
+  fetch: async (url, opts) => {
+    const method = (opts && opts.method) || 'GET';
+    const body = opts && opts.body;
+    calls.push({ kind: 'fetch', method, url, body });
+    const makeResp = (status, obj) => ({
+      ok: status >= 200 && status < 300, status,
+      headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+      json: async () => obj, text: async () => JSON.stringify(obj)
+    });
+    if (url.startsWith('/api/v1/bootstrap')) return makeResp(200, bootstrapHandler(url));
+    if (url === '/api/v1/ops') {
+      return makeResp(200, {
+        incidents: [], reversible_facts: [], knowledge_flags: {},
+        engine_inspector: {
+          engines: { 'eng-1': { Command: 'fake-1', SupportsMidTurnSteer: true } },
+          routing: { Roles: { implementer: { Engine: 'eng-1', Model: 'model-a', BehaviorProfile: 'prof-a' } } },
+          profiles: { 'prof-a': {} }, audits: {}
+        }
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/s-1?')) return makeResp(200, { session: Object.assign({}, sessionMain), events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null });
+    if (url === '/api/v1/flows?include_graph=true') return makeResp(200, { flows: [{ id: 'f-1', title: 'Build Flow', status: 'running', current_wave: 1, total_waves: 2, nodes: [] }] });
+    if (url === '/api/v1/flows/f-1') return makeResp(200, { run: { id: 'f-1', title: 'Build Flow', status: 'running', current_wave: 1, total_waves: 2, nodes: [] } });
+    if (url.startsWith('/api/v1/sessions/') && url.endsWith('/stop') && method === 'POST') return makeResp(200, { ok: true, stopped: true });
+    if (url === '/api/v1/workers/stop-all' && method === 'POST') {
+      const parsed = JSON.parse(body || '{}');
+      return parsed.arm ? makeResp(200, { confirm_token: 'tok-stop-all-1', active_workers: stopAllActiveWorkers }) : makeResp(200, { ok: true, stopped: stopAllActiveWorkers });
+    }
+    return makeResp(200, { ok: true });
+  },
+  location: { protocol: 'http:', host: '127.0.0.1:8080', pathname: '/', hash: '', origin: 'http://127.0.0.1:8080', search: '' },
+  history: { replaceState() {}, pushState() {} },
+  innerWidth: 1280, innerHeight: 800,
+  addEventListener(ev, fn) { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); },
+  matchMedia: () => ({ matches: false, addEventListener() {} }),
+  requestAnimationFrame: (fn) => { const id = nextTimer++; pendingTimers.push({ id, fn, ms: 0 }); return id; },
+  cancelAnimationFrame: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
+  document: {
+    documentElement: { style: { setProperty() {} }, setAttribute() {}, removeAttribute() {} },
+    body: { classList: makeClassList(), style: {} },
+    getElementById: (id) => getEl(id), querySelector: () => null, querySelectorAll: () => [],
+    createElement: (tag) => makeEl('dyn-' + tag, tag),
+    addEventListener(ev, fn) { listeners['doc:' + ev] = listeners['doc:' + ev] || []; listeners['doc:' + ev].push(fn); }
+  }
+};
+ctx.window = ctx;
+ctx.globalThis = ctx;
+
+vm.createContext(ctx);
+for (const filePath of scriptFiles) {
+  vm.runInContext(fs.readFileSync(filePath, 'utf8'), ctx, { filename: filePath });
+}
+
+async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(); }
+
+(async () => {
+  const AceLab = ctx.window.AceLab;
+  assert(AceLab, 'AceLab namespace loaded');
+  (listeners['doc:DOMContentLoaded'] || []).forEach(fn => fn());
+  await flush(12);
+  await AceLab.selectSession('s-1');
+  await flush(10);
+  const ws = wsInstances[wsInstances.length - 1];
+  assert(ws, 'WebSocket connected');
+
+  function hasLoneSurrogate(str) {
+    for (let i = 0; i < str.length; i++) {
+      const c = str.charCodeAt(i);
+      if (c >= 0xD800 && c <= 0xDBFF) {
+        const next = i + 1 < str.length ? str.charCodeAt(i + 1) : 0;
+        if (next < 0xDC00 || next > 0xDFFF) return true;
+        i++;
+      } else if (c >= 0xDC00 && c <= 0xDFFF) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  // 1. Live interleaved turn: thought -> tool1 -> text1 -> thought2 -> tool2 -> text2
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'thought_delta', update_seq: 2, step_id: 'th-1', text: 'First thought plan' }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 3, tool: { id: 'tc-1', kind: 'execute', name: 'ace_exec', title: 'step1_cmd', status: 'completed' } }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 4, step_id: 'tx-1', text: 'Intermediate prose between tools.' }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'thought_delta', update_seq: 5, step_id: 'th-2', text: 'Second thought plan' }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 6, tool: { id: 'tc-2', kind: 'execute', name: 'ace_exec', title: 'step2_cmd', status: 'completed' } }) });
+  AceLab.patchLiveTurnNode();
+
+  const traceBeforeText2 = liveSlots.trace.innerHTML;
+  const tool1Pos = traceBeforeText2.indexOf('step1_cmd');
+  const text1Pos = traceBeforeText2.indexOf('Intermediate prose between tools.');
+  const tool2Pos = traceBeforeText2.indexOf('step2_cmd');
+  assert(tool1Pos >= 0 && text1Pos >= 0 && tool2Pos >= 0, 'trace slot contains tool1, text1, and tool2');
+  assert(tool1Pos < text1Pos && text1Pos < tool2Pos, 'text1 renders strictly between tool1 and tool2 inside trace slot');
+  assert(traceBeforeText2.includes('class="prose md-body trace-interleaved-prose"'), 'intermediate prose in trace slot carries .prose.md-body.trace-interleaved-prose');
+
+  const traceWritesAfterTool2 = liveSlots.trace._htmlWrites;
+  const proseWritesBeforeText2 = liveSlots.prose._htmlWrites;
+
+  // Very first chunk of trailing prose text2 after tool2: ZERO writes to trace slot.
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 7, step_id: 'tx-2', text: 'Final answer part 1. ' }) });
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(liveSlots.trace._htmlWrites, traceWritesAfterTool2, 'very first text_delta chunk of trailing text2 causes ZERO writes to trace slot');
+  assert.strictEqual(liveSlots.prose._htmlWrites, proseWritesBeforeText2 + 1, 'very first text_delta chunk writes prose slot once');
+
+  // Subsequent chunks appended to text2: still ZERO writes to trace slot.
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 8, step_id: 'tx-2', text: 'Final answer part 2.' }) });
+  AceLab.patchLiveTurnNode();
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 10, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 9, step_id: 'tx-2', text: ' Done!' }) });
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(liveSlots.trace._htmlWrites, traceWritesAfterTool2, 'subsequent text_delta chunks appended to text2 cause ZERO writes to trace slot');
+  assert.strictEqual(liveSlots.prose._htmlWrites, proseWritesBeforeText2 + 3, 'each trailing text_delta chunk updates prose slot');
+  assert(liveSlots.prose.innerHTML.includes('Final answer part 1. Final answer part 2. Done!'), 'prose slot contains complete text2');
+  assert(!liveSlots.trace.innerHTML.includes('Final answer part 1'), 'text2 is NOT duplicated inside trace slot');
+  assert(!liveSlots.prose.innerHTML.includes('Intermediate prose between tools.'), 'text1 is NOT duplicated inside prose slot');
+
+  // 2. Live turn with whitespace-only text chunk ("\n\n") between two consecutive read tools
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.patchLiveTurnNode();
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 11, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 11, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 2, tool: { id: 'rd-1', kind: 'read', name: 'ace_read', title: 'alpha.go', status: 'completed' } }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 11, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 3, text: '\n\n' }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 11, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 4, tool: { id: 'rd-2', kind: 'read', name: 'ace_read', title: 'beta.go', status: 'completed' } }) });
+  AceLab.patchLiveTurnNode();
+
+  const wsReadTrace = liveSlots.trace.innerHTML;
+  assert(wsReadTrace.includes('Explored 2 files'), 'whitespace-only chunk between two read tools keeps them grouped into Explored 2 files');
+  assert(!wsReadTrace.includes('class="prose') && !wsReadTrace.includes('trace-interleaved-prose'), 'whitespace-only text chunk renders ZERO empty .prose divs in trace slot');
+  assert.strictEqual(liveSlots.prose.innerHTML, '', 'whitespace-only text chunk renders empty prose slot');
+
+  const wsTraceWrites = liveSlots.trace._htmlWrites;
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 11, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 5, text: 'Both files checked.' }) });
+  AceLab.patchLiveTurnNode();
+  assert.strictEqual(liveSlots.trace._htmlWrites, wsTraceWrites, 'trailing text after whitespace-bridged read group causes ZERO writes to trace slot');
+  assert(liveSlots.prose.innerHTML.includes('Both files checked.'), 'trailing text renders cleanly in prose slot');
+
+  // 3. Completed assistant_message with interleaved text steps (th-1, tc-1, tx-1, th-2, tc-2, tx-2)
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.patchLiveTurnNode();
+  const tx1Text = 'Completed mid prose.';
+  const tx2Text = 'Completed final prose.';
+  AceLab.state.settings.thinking_display = 'collapse_on_reply';
+  AceLab.state.expandedTraces.clear();
+  if (AceLab.state.collapsedTraces instanceof Set) AceLab.state.collapsedTraces.clear();
+  AceLab.state.events = [
+    {
+      seq: 50, session_id: 's-1', turn_seq: 5, layer: 1, kind: 'assistant_message',
+      summary_text: tx1Text + tx2Text,
+      payload_json: JSON.stringify({
+        v: 1, turn_seq: 5, duration_ms: 1500,
+        steps: [
+          { kind: 'thinking', id: 'th-1', text: 'Thought block one', duration_sec: 1.0 },
+          { kind: 'tool', id: 'tc-1' },
+          { kind: 'text', id: 'tx-1', text_offset: 0, text_len: tx1Text.length },
+          { kind: 'thinking', id: 'th-2', text: 'Thought block two', duration_sec: 2.0 },
+          { kind: 'tool', id: 'tc-2' },
+          { kind: 'text', id: 'tx-2', text_offset: tx1Text.length, text_len: tx2Text.length }
+        ],
+        tool_calls: [
+          { id: 'tc-1', kind: 'execute', name: 'ace_exec', title: 'cmd_one', status: 'completed' },
+          { id: 'tc-2', kind: 'execute', name: 'ace_exec', title: 'cmd_two', status: 'completed' }
+        ]
+      }),
+      created_at: 1200
+    }
+  ];
+  AceLab.renderTimeline();
+  const tlInterleaved = getEl('timeline-host').innerHTML;
+  const cTrace1Pos = tlInterleaved.indexOf('data-trace-key="ev-50"');
+  const cText1Pos = tlInterleaved.indexOf(tx1Text);
+  const cTrace2Pos = tlInterleaved.indexOf('data-trace-key="ev-50-blk-2"');
+  const cText2Pos = tlInterleaved.indexOf(tx2Text);
+  assert(cTrace1Pos >= 0 && cText1Pos >= 0 && cTrace2Pos >= 0 && cText2Pos >= 0, 'completed turn renders trace1, text1, trace2, text2');
+  assert(cTrace1Pos < cText1Pos && cText1Pos < cTrace2Pos && cTrace2Pos < cText2Pos, 'completed turn DOM order inside .turn-ai is trace1 < text1 < trace2 < text2');
+  assert(tlInterleaved.includes('data-trace-key="ev-50" aria-expanded="false"'), 'trace1 starts collapsed under collapse_on_reply');
+  assert(tlInterleaved.includes('data-trace-key="ev-50-blk-2" aria-expanded="false"'), 'trace2 starts collapsed under collapse_on_reply');
+
+  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-50' } });
+  const tlAfterT1 = getEl('timeline-host').innerHTML;
+  assert(tlAfterT1.includes('data-trace-key="ev-50" aria-expanded="true"') && tlAfterT1.includes('cmd_one'), 'clicking toggle-trace expands trace1 and reveals tc-1');
+  assert(tlAfterT1.includes('data-trace-key="ev-50-blk-2" aria-expanded="false"') && !tlAfterT1.includes('cmd_two'), 'expanding trace1 leaves trace2 collapsed');
+
+  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-50-blk-2' } });
+  const tlAfterT2 = getEl('timeline-host').innerHTML;
+  assert(tlAfterT2.includes('data-trace-key="ev-50" aria-expanded="true"') && tlAfterT2.includes('data-trace-key="ev-50-blk-2" aria-expanded="true"'), 'both trace1 and trace2 open independently');
+  assert(tlAfterT2.includes('cmd_one') && tlAfterT2.includes('cmd_two'), 'both tc-1 and tc-2 visible when both traces expanded');
+
+  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-50' } });
+  const tlAfterCloseT1 = getEl('timeline-host').innerHTML;
+  assert(tlAfterCloseT1.includes('data-trace-key="ev-50" aria-expanded="false"'), 'second toggle collapses trace1');
+  assert(tlAfterCloseT1.includes('data-trace-key="ev-50-blk-2" aria-expanded="true"'), 'collapsing trace1 leaves trace2 open');
+
+  AceLab.state.expandedTraces.clear();
+  if (AceLab.state.collapsedTraces instanceof Set) AceLab.state.collapsedTraces.clear();
+  if (AceLab.state.collapsedThinking instanceof Set) AceLab.state.collapsedThinking.clear();
+  AceLab.state.settings.thinking_display = 'always_expanded';
+  AceLab.renderTimeline();
+  const tlAutoExp = getEl('timeline-host').innerHTML;
+  assert(tlAutoExp.includes('data-trace-key="ev-50" aria-expanded="true" data-auto-open="1"'), 'always_expanded auto-expands trace1 for recent turn');
+  assert(tlAutoExp.includes('data-trace-key="ev-50-blk-2" aria-expanded="true" data-auto-open="1"'), 'always_expanded auto-expands trace2 for recent turn');
+  assert(tlAutoExp.includes('Thought block one') && tlAutoExp.includes('Thought block two'), 'always_expanded reveals thinking text in both trace1 and trace2');
+
+  AceLab.actions['toggle-trace']({ dataset: { traceKey: 'ev-50', autoOpen: '1' } });
+  const tlAutoExpCollapse1 = getEl('timeline-host').innerHTML;
+  assert(tlAutoExpCollapse1.includes('data-trace-key="ev-50" aria-expanded="false"'), 'trace1 collapses explicitly under always_expanded');
+  assert(tlAutoExpCollapse1.includes('data-trace-key="ev-50-blk-2" aria-expanded="true"'), 'trace2 remains auto-expanded under always_expanded');
+  AceLab.state.settings.thinking_display = 'collapse_on_reply';
+  // 4. Interleaved text + steer combined in both live and completed turns (with UTF-16 surrogate pair emoji 🚀)
+  const preTextA = 'Alpha 🚀 pre-a. ';
+  const preTextB = 'Pre-b 🚀';
+  const postTextA = 'Post-a 🚀 mid. ';
+  const postTextB = 'Final 🚀 tail.';
+  const midSurrogateSteerOff = preTextA.length + preTextB.length - 1;
+  assert.strictEqual(midSurrogateSteerOff, 23, 'sanity: offset 23 lands inside trailing 🚀 surrogate pair');
+
+  // 4a. Live turn combined text + steer + surrogate pair clamping
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.patchLiveTurnNode();
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 2, tool: { id: 'lt-1', kind: 'execute', name: 'ace_exec', title: 'live_tool_1', status: 'completed' } }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 3, step_id: 'tx-1', text: preTextA }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 4, tool: { id: 'lt-2', kind: 'execute', name: 'ace_exec', title: 'live_tool_2', status: 'completed' } }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 5, step_id: 'tx-2', text: preTextB }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'steer_inject', update_seq: 6, step_id: 'st-1', text: 'Steer with 🚀 now', text_offset: midSurrogateSteerOff }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 7, tool: { id: 'lt-3', kind: 'execute', name: 'ace_exec', title: 'live_tool_3', status: 'completed' } }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 8, step_id: 'tx-3', text: postTextA }) });
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 9, tool: { id: 'lt-4', kind: 'execute', name: 'ace_exec', title: 'live_tool_4', status: 'completed' } }) });
+  AceLab.patchLiveTurnNode();
+  const liveSteerTraceWrites = liveSlots.trace._htmlWrites;
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 12, payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 10, step_id: 'tx-4', text: postTextB }) });
+  AceLab.patchLiveTurnNode();
+
+  assert.strictEqual(liveSlots.trace._htmlWrites, liveSteerTraceWrites, 'post-steer trailing text_delta after tool4 causes ZERO writes to trace slot');
+  const liveCombTrace = liveSlots.trace.innerHTML;
+  const liveCombProse = liveSlots.prose.innerHTML;
+  assert.strictEqual(hasLoneSurrogate(liveCombTrace), false, 'live combined trace HTML has zero lone UTF-16 surrogates');
+  assert.strictEqual(hasLoneSurrogate(liveCombProse), false, 'live combined prose HTML has zero lone UTF-16 surrogates');
+  const liveOrder = [
+    liveCombTrace.indexOf('live_tool_1'),
+    liveCombTrace.indexOf('Alpha 🚀 pre-a.'),
+    liveCombTrace.indexOf('live_tool_2'),
+    liveCombTrace.indexOf('Pre-b 🚀'),
+    liveCombTrace.indexOf('[Steer] Steer with 🚀 now'),
+    liveCombTrace.indexOf('live_tool_3'),
+    liveCombTrace.indexOf('Post-a 🚀 mid.'),
+    liveCombTrace.indexOf('live_tool_4')
+  ];
+  for (let i = 0; i < liveOrder.length; i++) {
+    assert(liveOrder[i] >= 0, 'live combined trace missing item at index ' + i);
+    if (i > 0) assert(liveOrder[i - 1] < liveOrder[i], 'live combined trace out of order between ' + (i - 1) + ' and ' + i);
+  }
+  assert(liveCombProse.includes('Final 🚀 tail.'), 'live combined trailing prose rendered in prose slot');
+  assert(!liveCombTrace.includes('Final 🚀 tail.'), 'live combined trailing prose NOT duplicated in trace slot');
+
+  // 4b. Completed turn combined text + steer + surrogate pair clamping
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.patchLiveTurnNode();
+  const fullCombText = preTextA + preTextB + postTextA + postTextB;
+  const seg2Base = preTextA.length + preTextB.length;
+  AceLab.state.events = [
+    { seq: 60, session_id: 's-1', turn_seq: 6, layer: 1, kind: 'user_steer', summary_text: 'Steer with 🚀 now', created_at: 1300 },
+    {
+      seq: 61, session_id: 's-1', turn_seq: 6, layer: 1, kind: 'assistant_message',
+      summary_text: fullCombText,
+      payload_json: JSON.stringify({
+        v: 1, turn_seq: 6, duration_ms: 2100,
+        steps: [
+          { kind: 'tool', id: 'ct-1' },
+          { kind: 'text', id: 'tx-1', text_offset: 0, text_len: preTextA.length },
+          { kind: 'tool', id: 'ct-2' },
+          { kind: 'text', id: 'tx-2', text_offset: preTextA.length, text_len: preTextB.length - 1 },
+          { kind: 'steer', id: 'st-1', text: 'Steer with 🚀 now', text_offset: midSurrogateSteerOff },
+          { kind: 'tool', id: 'ct-3' },
+          { kind: 'text', id: 'tx-3', text_offset: seg2Base, text_len: postTextA.length },
+          { kind: 'tool', id: 'ct-4' },
+          { kind: 'text', id: 'tx-4', text_offset: seg2Base + postTextA.length, text_len: postTextB.length }
+        ],
+        tool_calls: [
+          { id: 'ct-1', kind: 'execute', name: 'ace_exec', title: 'comp_tool_1', status: 'completed' },
+          { id: 'ct-2', kind: 'execute', name: 'ace_exec', title: 'comp_tool_2', status: 'completed' },
+          { id: 'ct-3', kind: 'execute', name: 'ace_exec', title: 'comp_tool_3', status: 'completed' },
+          { id: 'ct-4', kind: 'execute', name: 'ace_exec', title: 'comp_tool_4', status: 'completed' }
+        ]
+      }),
+      created_at: 1305
+    }
+  ];
+  AceLab.renderTimeline();
+  const compCombHTML = getEl('timeline-host').innerHTML;
+  assert.strictEqual(hasLoneSurrogate(compCombHTML), false, 'completed combined text+steer HTML has zero lone UTF-16 surrogates');
+  const compOrder = [
+    compCombHTML.indexOf('data-trace-key="ev-61"'),
+    compCombHTML.indexOf('Alpha 🚀 pre-a.'),
+    compCombHTML.indexOf('data-trace-key="ev-61-blk-2"'),
+    compCombHTML.indexOf('Pre-b 🚀'),
+    compCombHTML.indexOf('[Steer] Steer with 🚀 now'),
+    compCombHTML.indexOf('data-trace-key="ev-61-seg-1"'),
+    compCombHTML.indexOf('Post-a 🚀 mid.'),
+    compCombHTML.indexOf('data-trace-key="ev-61-seg-1-blk-2"'),
+    compCombHTML.indexOf('Final 🚀 tail.')
+  ];
+  for (let i = 0; i < compOrder.length; i++) {
+    assert(compOrder[i] >= 0, 'completed combined turn missing item at index ' + i);
+    if (i > 0) assert(compOrder[i - 1] < compOrder[i], 'completed combined turn out of order between ' + (i - 1) + ' and ' + i);
+  }
+  assert.strictEqual(compCombHTML.split('[Steer] Steer with 🚀 now').length - 1, 1, 'embedded steer bubble renders exactly once without duplicate standalone user_steer');
+
+  // 5. WS workers_updated updates #top-workers-label & open popover in-place WITHOUT bootstrap, preserving armed Stop All label
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 0 };
+  AceLab.state.sessionsBuckets.active_now = [];
+  AceLab.renderTopStatus();
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  assert(getEl('popover-host').innerHTML.includes('Warm <strong>1/2</strong>'), 'workers popover initially shows Warm 1/2');
+
+  const bootstrapCallsBeforeWorkersWS = calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length;
+  ws.emit('message', {
+    data: JSON.stringify({ type: 'event', seq: 0, kind: 'workers_updated', payload: JSON.stringify({ warm: 2, max_warm: 4 }) })
+  });
+  await flush(6);
+  assert.strictEqual(getEl('top-workers-label').textContent, '2/4', 'workers_updated updates #top-workers-label to 2/4');
+  assert(getEl('popover-host').innerHTML.includes('Warm <strong>2/4</strong>'), 'workers_updated refreshes open workers popover in-place to Warm 2/4');
+  assert(getEl('popover-host').innerHTML.includes('Stop All (2)'), 'workers_updated refreshes Stop All (2) button in-place');
+  assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bootstrapCallsBeforeWorkersWS, 'workers_updated does NOT call /api/v1/bootstrap');
+
+  stopAllActiveWorkers = 2;
+  await AceLab.handleStopAll();
+  await flush(4);
+  assert.strictEqual(AceLab.state.stopAllToken, 'tok-stop-all-1', 'handleStopAll armed token');
+  assert.strictEqual(AceLab.state.stopAllArmedLabel, 'Confirm Stop All (2)', 'handleStopAll stored armed label');
+  ws.emit('message', {
+    data: JSON.stringify({ type: 'event', seq: 0, kind: 'workers_updated', payload: JSON.stringify({ warm: 3, max_warm: 4 }) })
+  });
+  await flush(4);
+  assert.strictEqual(getEl('top-workers-label').textContent, '3/4', 'second workers_updated updates #top-workers-label to 3/4');
+  assert(getEl('popover-host').innerHTML.includes('Warm <strong>3/4</strong>'), 'second workers_updated updates popover Warm to 3/4');
+  assert(getEl('popover-host').innerHTML.includes('Confirm Stop All (2)'), 'workers_updated preserves armed Confirm Stop All (2) label while stopAllToken is set');
+  assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bootstrapCallsBeforeWorkersWS, 'second workers_updated still does NOT call /api/v1/bootstrap');
+  AceLab.closePopover(false);
+
+  // 6. WS settings_updated with BOTH warm_workers: 1 and max_warm_workers: 1 (down from 3/3) -> 1/1 (never 3/1)
+  AceLab.state.workersSummary = { warm: 3, max_warm: 3, running: 0 };
+  AceLab.renderTopStatus();
+  assert.strictEqual(getEl('top-workers-label').textContent, '3/3', 'initial top-workers-label is 3/3');
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, kind: 'settings_updated',
+      payload: JSON.stringify({
+        revision: 42, warm_workers: 1, max_warm_workers: 1,
+        settings: Object.assign({}, AceLab.state.settings, { max_warm_workers: 1 })
+      })
+    })
+  });
+  await flush(6);
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/1', 'settings_updated with warm_workers=1 and max_warm_workers=1 updates #top-workers-label to 1/1 (never 3/1)');
+  assert.strictEqual(AceLab.state.workersSummary.warm, 1, 'workersSummary.warm updated to 1');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 1, 'workersSummary.max_warm updated to 1');
+  assert(getEl('popover-host').innerHTML.includes('Warm <strong>1/1</strong>'), 'open workers popover updated to Warm 1/1');
+  AceLab.closePopover(false);
+  // 7. Stopping a session (stopSession, state_delta stop, and stoppedTurnSeqs bootstrap override)
+  // 7a. stopSession()
+  const sRunA = {
+    id: 's-run-a', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Running Session A', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 3, updated_at: 2000
+  };
+  const sOld = Object.assign({}, sessionMain, { id: 's-old', title: 'Older Session', updated_at: 1000 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [sRunA], recent: [sOld] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 1 };
+  AceLab.renderSidebar();
+  AceLab.renderTopStatus();
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot aqua pulse', 'pre-stop #top-workers-dot is aqua pulse');
+  assert(getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'pre-stop sidebar shows ACTIVE NOW');
+
+  let checkedOptimisticStop = false;
+  bootstrapHandler = () => {
+    // At the exact moment stopSession triggers loadBootstrap(true), optimistic bucket reconciliation must ALREADY have completed!
+    assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'stopSession optimistically removes session from active_now before bootstrap returns');
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 2, 'stopSession optimistically moves session to recent with no duplicates');
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].id, 's-run-a', 'optimistically stopped session sorted first in recent by updated_at DESC');
+    assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', 'optimistically stopped session attention_state is idle');
+    assert.strictEqual(AceLab.state.workersSummary.running, 0, 'stopSession optimistically updates workersSummary.running to 0');
+    assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'stopSession optimistically switches #top-workers-dot to green');
+    assert(!getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'stopSession optimistically removes ACTIVE NOW section from sidebar');
+    checkedOptimisticStop = true;
+    return {
+      projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
+      general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+      workers_summary: { warm: 1, max_warm: 2, running: 0 },
+      quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+      offload_leases: [],
+      sessions: { needs_attention: [], active_now: [], recent: [Object.assign({}, sRunA, { attention_state: 'idle' }), Object.assign({}, sOld)] },
+      active_flows: [], events_delta: [], latest_seq: 79
+    };
+  };
+
+  await AceLab.stopSession('s-run-a');
+  await flush(8);
+  assert.strictEqual(checkedOptimisticStop, true, 'stopSession triggered post-stop bootstrap check');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'stopSession keeps active_now empty after bootstrap');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.length, 2, 'stopSession keeps session in recent with no duplicates');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].id, 's-run-a', 'stopped session sorted first in recent by updated_at DESC');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', 'stopped session attention_state is idle');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, 'stopSession updates workersSummary.running to 0');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'stopSession switches #top-workers-dot to green');
+  assert(!getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'stopSession removes ACTIVE NOW section from sidebar');
+
+  // 7b. state_delta stop (including pre-existing stale duplicate in recent to prove dedupe + updated_at DESC sort)
+  const sRunB = {
+    id: 's-run-b', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Running Session B', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 4, updated_at: 2500
+  };
+  const sRunBStale = Object.assign({}, sRunB, { attention_state: 'idle', updated_at: 900 });
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [sRunB], recent: [sOld, sRunBStale] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 1 };
+  AceLab.renderSidebar();
+  AceLab.renderTopStatus();
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot aqua pulse', 'pre-state_delta #top-workers-dot is aqua pulse');
+  assert(getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'pre-state_delta sidebar shows ACTIVE NOW');
+
+  AceLab.ingestEvent({
+    seq: 80, session_id: 's-run-b', turn_seq: 4, layer: 1, kind: 'state_delta',
+    summary_text: 'Turn stopped by user (prompt_queue preserved)',
+    payload_json: JSON.stringify({ stopped: true, attention_state: 'idle' }),
+    created_at: 2501
+  }, false);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'state_delta stop removes session from active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.filter(s => s.id === 's-run-b').length, 1, 'state_delta stop deduplicates session in recent');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].id, 's-run-b', 'state_delta stop sorts recent by updated_at DESC');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', 'state_delta stop sets attention_state to idle');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, 'state_delta stop updates workersSummary.running to 0');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'state_delta stop switches #top-workers-dot to green');
+  assert(!getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'state_delta stop removes ACTIVE NOW section from sidebar');
+
+  // 7c. stoppedTurnSeqs bootstrap override
+  const sRunC = {
+    id: 's-run-c', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Stale Running Session C', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 5, updated_at: 3000
+  };
+  bootstrapHandler = () => ({
+    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
+    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+    workers_summary: { warm: 1, max_warm: 2, running: 1 },
+    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+    offload_leases: [],
+    sessions: { needs_attention: [], active_now: [Object.assign({}, sRunC)], recent: [Object.assign({}, sOld)] },
+    active_flows: [], events_delta: [], latest_seq: 85
+  });
+  AceLab.state.stoppedTurnSeqs = { 's-run-c': 5 };
+  AceLab.state.stoppedTurnEpoch = {};
+  await AceLab.loadBootstrap(true);
+  await flush(6);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'stoppedTurnSeqs bootstrap override moves stale running session out of active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent.filter(s => s.id === 's-run-c').length, 1, 'stoppedTurnSeqs bootstrap override adds session to recent once');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].id, 's-run-c', 'stoppedTurnSeqs bootstrap override sorts recent by updated_at DESC');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', 'stoppedTurnSeqs bootstrap override sets attention_state to idle');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, 'stoppedTurnSeqs bootstrap override updates workersSummary.running to 0');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'stoppedTurnSeqs bootstrap override switches #top-workers-dot to green');
+  assert(!getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'stoppedTurnSeqs bootstrap override removes ACTIVE NOW section from sidebar');
+
+  // 8. openWorkersPopover Stop All (N) uses Math.max(running.length, ws.warm)
+  const runningOne = Object.assign({}, sRunA, { id: 's-act-1', attention_state: 'running' });
+  const runningTwo = Object.assign({}, sRunB, { id: 's-act-2', attention_state: 'running' });
+  AceLab.state.sessionsBuckets.active_now = [runningOne];
+  AceLab.state.workersSummary = { warm: 3, max_warm: 4, running: 1 };
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  assert(getEl('popover-host').innerHTML.includes('Stop All (3)'), 'running.length=1, ws.warm=3 renders Stop All (3)');
+  AceLab.closePopover(false);
+
+  AceLab.state.sessionsBuckets.active_now = [runningOne, runningTwo];
+  AceLab.state.workersSummary = { warm: 1, max_warm: 4, running: 2 };
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  assert(getEl('popover-host').innerHTML.includes('Stop All (2)'), 'running.length=2, ws.warm=1 renders Stop All (2)');
+  AceLab.closePopover(false);
+
+  AceLab.state.sessionsBuckets.active_now = [];
+  AceLab.state.workersSummary = { warm: 0, max_warm: 4, running: 0 };
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  assert(!getEl('popover-host').innerHTML.includes('id="stop-all-btn"'), 'running.length=0, ws.warm=0 hides Stop All button');
+  AceLab.closePopover(false);
+
+  // 9. WS flow_progress (seq: 0) triggers coalesced loadBootstrap(true) refresh
+  const flowWorkerSess = {
+    id: 's-flow-w1', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Flow Worker 1', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 1, updated_at: 4000
+  };
+  let flowBootstrapSeq = 0;
+  bootstrapHandler = () => {
+    flowBootstrapSeq++;
+    const active = flowBootstrapSeq === 1 ? [Object.assign({}, flowWorkerSess)] : [];
+    return {
+      projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
+      general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+      workers_summary: { warm: 2, max_warm: 4, running: active.length },
+      quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+      offload_leases: [],
+      sessions: { needs_attention: [], active_now: active, recent: [Object.assign({}, sessionMain), Object.assign({}, sOld)] },
+      active_flows: [{ id: 'f-1', title: 'Build Flow', current_wave: 1, total_waves: 2, status: 'running' }],
+      events_delta: [], latest_seq: 90 + flowBootstrapSeq
+    };
+  };
+  AceLab.state.stoppedTurnSeqs = {};
+  pendingTimers = [];
+  const bsCountBeforeFlow = calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length;
+
+  ws.emit('message', {
+    data: JSON.stringify({ type: 'event', seq: 0, session_id: 's-flow-w1', kind: 'flow_progress', summary: 'Node started', payload: 'f-1' })
+  });
+  ws.emit('message', {
+    data: JSON.stringify({ type: 'event', seq: 0, session_id: 's-flow-w1', kind: 'flow_progress', summary: 'Node completed', payload: 'f-1' })
+  });
+  await flush(30);
+
+  assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bsCountBeforeFlow + 1, 'rapid flow_progress frames trigger 1 immediate leading loadBootstrap(true)');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'leading bootstrap refresh updates sessionsBuckets.active_now');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, 'leading bootstrap refresh updates workersSummary.running to 1');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot aqua pulse', 'leading bootstrap refresh lights #top-workers-dot aqua pulse');
+
+  const coalesceTimers = pendingTimers.filter(t => t.ms === 80);
+  assert.strictEqual(coalesceTimers.length, 1, 'exactly one 80ms coalesce timer scheduled');
+  pendingTimers = pendingTimers.filter(t => t.ms !== 80);
+  coalesceTimers[0].fn();
+  await flush(30);
+
+  assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bsCountBeforeFlow + 2, 'coalesce timer triggers trailing loadBootstrap(true)');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'trailing bootstrap refresh clears sessionsBuckets.active_now on completion');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, 'trailing bootstrap refresh updates workersSummary.running to 0');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'trailing bootstrap refresh restores #top-workers-dot to green');
+  process.exit(0);
+})().catch(err => { console.error(err); process.exit(1); });
+`
+	harnessPath := filepath.Join(tmpDir, "interleaved_prose_workers_harness.js")
+	if err := os.WriteFile(harnessPath, []byte(harness), 0o600); err != nil {
+		t.Fatalf("write interleaved_prose_workers_harness.js: %v", err)
+	}
+	cmd := exec.Command(nodePath, append([]string{harnessPath}, scriptPaths...)...)
+	if out, cerr := cmd.CombinedOutput(); cerr != nil {
+		t.Fatalf("Node SPA interleaved prose & active worker status test failed: %v\n%s", cerr, string(out))
+	}
+}
