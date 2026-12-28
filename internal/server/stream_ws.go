@@ -206,6 +206,8 @@ func (s *Server) handleStreamWS(w http.ResponseWriter, r *http.Request) {
 			frameType := "event"
 			if ev.Seq == 0 && ev.Kind == "stream_delta" {
 				frameType = "stream_delta"
+			} else if ev.Seq == 0 && ev.Kind == "warning" {
+				frameType = "warning"
 			}
 			if werr := s.writeWSJSON(ctx, conn, streamEventFrame{
 				Type:      frameType,
