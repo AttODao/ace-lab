@@ -334,6 +334,10 @@
       flowDot.hidden = !hasFailed && !hasActive;
       flowDot.className = 'rail-dot ' + (hasFailed ? 'red' : 'purple');
     }
+
+    if (state.popover && state.popover.kind === 'workers' && typeof AceLab.refreshWorkersPopover === 'function') {
+      AceLab.refreshWorkersPopover();
+    }
   }
 
   function startLazyDraft(projectID, opts) {
@@ -909,6 +913,10 @@
         clearOne(s);
       }
     }
+    if (typeof AceLab.reconcileStoppedSessionBuckets === 'function') {
+      AceLab.reconcileStoppedSessionBuckets(sid);
+    }
+    renderTopStatus();
   }
 
   async function stopSession(sid) {
@@ -1013,7 +1021,8 @@
       if (!state.stopAllToken) {
         const armed = await apiFetch('/api/v1/workers/stop-all', { method: 'POST', json: { arm: true } });
         state.stopAllToken = armed.confirm_token;
-        if (btn) btn.textContent = `Confirm Stop All (${armed.active_workers})`;
+        state.stopAllArmedLabel = `Confirm Stop All (${armed.active_workers})`;
+        if (btn) btn.textContent = state.stopAllArmedLabel;
         return;
       }
       const stoppingTargets = [];
@@ -1050,6 +1059,7 @@
         }
       }
       state.stopAllToken = null;
+      state.stopAllArmedLabel = null;
       state.stopEpoch = Number(state.stopEpoch || 0) + 1;
       if (!state.stoppedTurnEpoch || typeof state.stoppedTurnEpoch !== 'object') {
         state.stoppedTurnEpoch = {};
@@ -1105,6 +1115,7 @@
       }
     } catch (err) {
       state.stopAllToken = null;
+      state.stopAllArmedLabel = null;
       if (addedStoppingSids.length > 0 && typeof AceLab.renderComposerActions === 'function') {
         AceLab.renderComposerActions();
       }

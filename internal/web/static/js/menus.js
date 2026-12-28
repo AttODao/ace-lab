@@ -70,6 +70,7 @@
     }
     state.popover = null;
     state.stopAllToken = null;
+    state.stopAllArmedLabel = null;
     if (host) {
       host.hidden = true;
       host.innerHTML = '';
@@ -364,7 +365,7 @@
     return false;
   }
 
-  function openWorkersPopover(anchorEl) {
+  function buildWorkersPopoverHTML() {
     const ws = state.workersSummary || { warm: 0, max_warm: 0, running: 0 };
     const worstQ = lowestQuota();
     const qPct = worstQ ? Math.round(Math.max(0, Math.min(1, worstQ.remaining_ratio)) * 100) : 100;
@@ -384,11 +385,14 @@
       </div>`;
       }).join('')
       : `<div class="sb-empty">0 active workers running.</div>`;
-    const activeCount = running.length || ws.warm || 0;
+    const activeCount = Math.max(running.length, ws.warm || 0);
+    const stopAllLabel = (state.stopAllToken && state.stopAllArmedLabel)
+      ? state.stopAllArmedLabel
+      : `Stop All (${activeCount})`;
     const stopAllBtn = activeCount > 0
-      ? `<div class="btn-row modal-foot"><button type="button" class="btn soft-red sm" id="stop-all-btn" data-action="stop-all">Stop All (${activeCount})</button></div>`
+      ? `<div class="btn-row modal-foot"><button type="button" class="btn soft-red sm" id="stop-all-btn" data-action="stop-all">${esc(stopAllLabel)}</button></div>`
       : '';
-    const html = `<div class="popover-card-pad">
+    return `<div class="popover-card-pad">
       <div class="popover-stat-bar tabular">
         <span>Warm <strong>${ws.warm || 0}/${ws.max_warm || 0}</strong></span>
         <span>Quota ${qPct}% <span class="quota-mini"><span class="quota-fill ${qFillCls}" style="width:${qPct}%"></span><span class="quota-5pct"></span></span></span>
@@ -397,13 +401,23 @@
       ${rows}
       ${stopAllBtn}
     </div>`;
-    openPopover('workers', html, {
+  }
+
+  function openWorkersPopover(anchorEl) {
+    openPopover('workers', buildWorkersPopoverHTML(), {
       anchorEl: anchorEl || el('top-workers-btn'),
       placement: isPhoneViewport() ? 'bottom-end' : 'bottom-start',
       width: 344,
       role: 'dialog',
       focusFirst: false
     });
+  }
+
+  function refreshWorkersPopover() {
+    if (!state.popover || state.popover.kind !== 'workers') return;
+    const host = el('popover-host');
+    if (!host || host.hidden) return;
+    host.innerHTML = buildWorkersPopoverHTML();
   }
 
   function openFlowRunDropdown(anchorEl) {
@@ -1155,7 +1169,9 @@
     openModelDropdown,
     openEffortDropdown,
     isReadOnlyModelChoice,
+    buildWorkersPopoverHTML,
     openWorkersPopover,
+    refreshWorkersPopover,
     openFlowRunDropdown,
     openFlowQuickProjectDropdown,
     openPhoneComposePopover,

@@ -1,8 +1,8 @@
 # `ace-lab` Go Implementation Architecture (`design.md`)
 
-- **Revision**: v2 (Zero-P0 Final — All Round 1 Architecture Review P0/P1/P2 items 100% resolved)
-- **Authoritative Spec**: `spec.md` (v5, Part I Generic Core + Part II `profiles/attodao/`) & `mock/ace-lab-v7.html`
-- **Toolchain & Targets**: Go `1.27` (`nixpkgs#go` `1.27.4`), `x86_64-linux` (Incus 8 GiB guest, Pure NixOS `no nix-ld`, resident RSS ~35 MiB / peak ≤ 100 MiB), `aarch64-linux`, and macOS (`!linux` portable build tags)
+- **Revision**: v3 (Synchronized with current implementation — modular v8+ SPA, drop-in plugins, 21-tool MCP server, `NodeKindSelect` Flow DAG, migrations v1..v6, NixOS module)
+- **Authoritative Spec**: `docs/spec.md` (Part I Generic Core + Part II `profiles/attodao/`) & `docs/mock/ace-lab-v8.html` (current v8+ borderless reference; legacy `docs/mock/ace-lab-v7.html` preserved)
+- **Toolchain & Targets**: Go `1.27` (`nixpkgs#go`), `x86_64-linux` (Incus guest, Pure NixOS `no nix-ld`, resident RSS ~35 MiB / peak ≤ 100 MiB), `aarch64-linux`, and macOS (`!linux` portable build tags in `internal/procutil/`)
 - **Production Build**: Single static-friendly binary (`CGO_ENABLED=0`, `subPackages = [ "cmd/ace-lab" ]`) embedding the SPA via `//go:embed`; CI/dev race gate runs `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...`
 
 ---
@@ -17,42 +17,62 @@
 2. `github.com/BurntSushi/toml` — TOML v1.0 parser with `MetaData.Undecoded()` & `MetaData.IsDefined()`
 3. `github.com/coder/websocket` — Context-native RFC 6455 WebSocket server/client
 4. `github.com/klauspost/compress/zstd` — Pure-Go zstd encoder/decoder for `> 16 KiB` CAS blobs
-5. `github.com/oklog/ulid/v2` — Monotonic ULIDs for `sessions`, `handoff_cards`, `flow_runs`, `flow_nodes`, `prompt_queue`
+5. `github.com/oklog/ulid/v2` — Monotonic ULIDs for `sessions`, `handoff_cards`, `flow_runs`, `flow_nodes`, `prompt_queue`, `knowledge_proposals`, and global facts
 
 ### 1.2 Repository & Package Tree (`L0` → `L7` Strict Acyclic DAG)
 
 ```text
 ace-lab/
-├── flake.nix
-├── package.nix
+├── flake.nix                  # packages.default, nixosModules.default, devShells.default, checks.{test,vet,fmt,check-config,static}
+├── package.nix                # CGO_ENABLED=0 buildGoModule (subPackages=["cmd/ace-lab"], symlinks ace-ctl & ace-migrate)
+├── nix/
+│   └── module.nix             # NixOS services.ace-lab hardened systemd module (ace-labd)
 ├── go.mod
 ├── go.sum
 ├── cmd/
 │   ├── ace-lab/               # L7: Single production binary (init, daemon, ctl, migrate, check-config, serve --fixture)
-│   │   └── main.go            #     Dispatches by argv[0] basename: "ace-ctl" -> ctl, "ace-migrate" -> migrate
+│   │   ├── main.go            #     Dispatches by argv[0] basename: "ace-ctl" -> ctl, "ace-migrate" -> migrate
+│   │   ├── cli_config.go      #     init, check-config, repeatable --base-models-dir / --plugin-dir flags
+│   │   ├── cmd_daemon.go      #     Leader lock, hourly flow sweeps (3d/24h/7d), 6h GC, 3-phase SIGTERM shutdown
+│   │   ├── cmd_ctl.go         #     status, flow, fts rebuild, gc, reflect, engine-audit, mcp-stdio, hook subcommands
+│   │   ├── cmd_ctl_acp.go     #     ctl acp-run one-shot / archived ACP execution
+│   │   ├── cmd_serve.go       #     serve --fixture dynamic full-stack preview server
+│   │   ├── runtime_adapters.go#     Cross-layer wiring (FlowController, WorkspaceAdminController, VLM/Reviewer/Selector)
+│   │   └── templates.go       #     Starter TOML template generation for `ace-lab init`
 │   └── ace-fake-acp/          # Test-only stdio ACP JSON-RPC 2.0 + .agents/hooks.json harness (never in prod $out/bin)
 │       └── main.go
 ├── internal/
-│   ├── glob/                  # L0: Pure-Go O(P*S) MatchGlobstar (**, *, ?, [...]) & ValidateGlob (0 internal imports)
-│   ├── procutil/              # L0: PGID/reaper, Ring64K/CappedBuffer, UTF-8/secret scrubbing, atomic fs writes (0 internal imports)
-│   ├── gitlock/               # L0: WithWorktreeLock & WithRepoRefLock (<git-common-dir>/ace-refs.lock Flock)
-│   ├── blobs/                 # L0: Bare 64-hex SHA-256 CAS store, >16 KiB zstd compression, atomic RENAME_NOREPLACE
-│   ├── config/                # L0: Complete TOML schemas, Undecoded() check, ModelBehaviorProfile inherits, .ace/project.toml
-│   ├── web/                   # L0: //go:embed static/{index.html,app.css,app.js} (v7 Everforest SPA, zero npm build)
-│   ├── db/                    # L1: modernc.org/sqlite ("sqlite") writer/reader/archive pools, FTS5 safe query, CAS, GC
-│   ├── edit/                  # L1: hashline (line:hash4), fuzzy_4stage, v4a_apply_patch (PathAuthorizer cb), read_only
-│   ├── knowledge/             # L1: Stale-Term & 3-Layer Budget Linter (A <=150L, B refs warn, C 0444), .ace/facts.md Undo
-│   ├── quota/                 # L1: QuotaGuard, BudgetRateGuard, CommandQuotaGuard (nested agy usage --json + flat JSON)
-│   ├── policy/                # L2: Shell lexer, default-deny ValidateReadOnlyProbe allowlist, EvalSymlinks, 3-Strike
-│   ├── notify/                # L2: In-process EventBus + OutboxWorker + NotificationSink (Webhook HMAC, WebPush, Desktop)
-│   ├── migrate/               # L2: import-hermes (real state.db/runs.db/kanban.db RO reader -> 0444 archive.db + FTS5)
-│   ├── mcp/                   # L3: Built-in "ace" MCP tools (ace_edit/exec/fact_append/read/request_handoff/shell)
-│   ├── ship/                  # L3: ACE_SHADOW_INDEX + refs/ace/cp/ checkpoints, 3-mode Rewind, ShipPolicy, scratch import
-│   ├── visual/                # L3: evidence.json v2, trigger_globs, B1 PNG/JPEG diff, B2 typed DOM/WCAG, B3 VLM builder
-│   ├── acp/                   # L4: Real ACP JSON-RPC client, --add-dir hooks.json, .queue.lock steer, Middleware, PGID reaper
-│   ├── gate/                  # L5: LocalExecutor (3-class semaphores), real HttpOffloadBroker + offload CLI, Tier 4 GateRunner
-│   ├── flow/                  # L6: Native FlowEngine DAG waves, agent/exec 0-ACP split, auto-detach, resolution_state sync
-│   └── server/                # L7: net/http /api/v1/* + WS /api/v1/stream + ipc.sock + :9119 compat /api/status + fixture
+│   ├── glob/                  # L0: glob.go — Pure-Go O(P*S) MatchGlobstar (**, *, ?, [...]) & ValidateGlob (0 internal imports)
+│   ├── procutil/              # L0: fs.go, pgid_linux.go, pgid_other.go, reap.go, ring.go, text.go (0 internal imports)
+│   ├── gitlock/               # L0: gitlock.go, git.go — WithWorktreeLock & WithRepoRefLock (ace-refs.lock Flock)
+│   ├── blobs/                 # L0: blobs.go — Bare 64-hex SHA-256 CAS store, >16 KiB zstd, atomic link+unlink
+│   ├── config/                # L0: types.go, load.go, plugins.go, validate_{daemon,profiles,project}.go, clock.go
+│   ├── web/                   # L0: embed.go, static/{index.html,app.css,app.js}, static/js/{core,icons,markdown,menus,
+│   │                          #     file_viewer,stream_sync,sidebar_sessions,view_chat,cards_evidence_handoff,
+│   │                          #     view_flow_ops,modals}.js (v8+ modular SPA, zero npm build)
+│   ├── db/                    # L1: db.go, schema.go (v1..v6), sessions_flow.go, blobs_gc.go, events_fts.go
+│   ├── edit/                  # L1: edit.go (EditStrategy + Registry), hashline.go, fuzzy.go, v4a_patch.go
+│   ├── knowledge/             # L1: linter.go, hygiene.go, facts.go, loader.go, session_trial.go
+│   ├── quota/                 # L1: guard.go, probe.go — QuotaGuard, BudgetRateGuard, CommandQuotaGuard
+│   ├── policy/                # L2: broker.go, lexer.go, path.go, probe.go, probe_allowlist.go, shell.go, shell_wrappers.go
+│   ├── notify/                # L2: bus.go (persistent + ephemeral), outbox.go, sinks.go, webpush.go
+│   ├── migrate/               # L2: migrate.go, sqlite_ro.go, state_reader.go, aux_readers.go, archive_writer.go
+│   ├── mcp/                   # L3: server.go, registry.go, transport.go, tools_fs_exec.go, tools_handoff_facts.go, tools_flow.go
+│   ├── ship/                  # L3: checkpoint.go, shadow_tree.go, rewind.go, shipper.go, promote_fs.go
+│   ├── visual/                # L3: types.go, raster_diff.go, dom_wcag.go, vlm.go, evaluator.go
+│   ├── acp/                   # L4: protocol.go, driver.go, worker.go, worker_rpc.go, manager.go, pool.go, turn.go,
+│   │                          #     stream_trace.go, hooks.go, steer.go, delivery.go, context.go, middleware.go
+│   ├── gate/                  # L5: backend.go, local_exec.go, offload_broker.go, probes.go, reviewer.go, runner.go
+│   ├── flow/                  # L6: dag.go, store.go, executor.go, mutate.go, node_executors.go, recovery.go
+│   └── server/                # L7: server.go, http_helpers.go, session_queries.go, stream_ws.go, fixture.go,
+│                              #     routes_{blobs,flows,ops_incidents,webhooks}.go,
+│                              #     routes_sessions_{crud,files,handoff_probe,project_model,rewind_evidence,turns}.go
+├── docs/
+│   ├── spec.md
+│   ├── design.md
+│   ├── test-plan.md
+│   ├── mock/{ace-lab-v8.html,ace-lab-v7.html}
+│   └── plans/v8-ui-redesign.md
 ├── examples/                  # Generic Part I templates copied by `ace-lab init` (0 host/fleet-specific strings)
 │   ├── config.toml
 │   ├── engines.toml
@@ -65,7 +85,11 @@ ace-lab/
 │       ├── routing.toml
 │       ├── OWNER_PROFILE.md
 │       ├── models/{gemini-4,gemini-4-reviewer,gemini-4-fast,deepseek-v4,claude-sonnet}.toml
-│       └── ext-plugins/{forgejo-ops,hypermonitor,offload-rig,strata}/plugin.toml
+│       └── ext-plugins/
+│           ├── forgejo-ops/plugin.toml
+│           ├── hypermonitor/plugin.toml
+│           ├── offload-rig/plugin.toml
+│           └── strata/{README.md,plugin.toml,models/strata-local.toml,scripts/{ensure-strata.sh,plamo-bridge.sh}}
 └── tests/
     └── config-invalid/        # Negative TOML fixtures verified by `ace-lab check-config` & `nix flake check`
 ```
@@ -83,13 +107,13 @@ ace-lab/
      - `L6`: `flow` $\to \{config, gitlock, procutil, db, notify, ship, acp, gate\}$.
      - `L7`: `server` $\to L0..L6$ (`StaticFS fs.FS` injected from `internal/web`); `cmd/ace-lab` $\to L0..L7$.
 2. **Consumer-Defined Interfaces & Injectable `Clock`**:
-   - `internal/mcp` defines `ExecSubmitter` (implemented by `internal/gate`) and `EventPublisher` (implemented by `internal/notify.EventBus`), enabling Wave 2 compilation and testing with zero dependency on Wave 3/4 packages.
-   - `internal/visual` defines `VLMInspector` (implemented by `internal/gate` via clean-context `reviewer` session in `internal/acp`).
+   - `internal/mcp` defines `ExecSubmitter` (implemented by `internal/gate`), `EventPublisher` (implemented by `internal/notify.EventBus`), `FlowController` (implemented by `cmd/ace-lab/runtime_adapters.go` over `internal/flow`), and `WorkspaceAdminController` (implemented by `internal/server` / `cmd/ace-lab`), keeping `L3` cleanly decoupled from `L5`–`L7`.
+   - `internal/visual` defines `VLMInspector` (implemented by `internal/gate.ACPVLMInspector` via clean-context `reviewer` session in `internal/acp`); `internal/gate` defines `Selector` (implemented by `internal/gate.ACPAnonymousSelector` for `flow` `select` nodes); `internal/acp` defines `EngineDriver` / `DriverFactory` so custom drivers plug in without changing `Manager`.
    - `internal/db.PromoteSessionProjectTx` performs **only** the atomic SQLite + `events_fts` transaction; git worktree creation and symlink-safe `scratch/` import live in `internal/ship` / `internal/server`.
-   - Time-sensitive loops (`acp` reaper/watchdog, `gate` WoL poll & lease heartbeat, `quota` cache/circuit breaker, `flow` 24h sweep, `db` GC) accept an injectable `Clock` (`Now()`, `After(d)`, `NewTicker(d)`) and `PollInterval` (defaulting to real monotonic wall clock) for deterministic zero-`time.Sleep` tests.
-3. **Part I Purity Invariant**:
-   - Across **all** of `cmd/`, `internal/`, and `examples/`, there MUST be **zero** occurrences of Part II deployment hostnames, paths, viewports, project names, or model pins (`attos`, `attopad`, `attodesk`, `attofort`, `attodao`, `/var/lib/hermes`, `1600x1068`, `gemini-4-`, `claude-opus-`, `pale-flint`, `HyperMonitor`).
-   - The legacy importer token `hermes` MUST have **zero** occurrences in `examples/` and across `cmd/` and `internal/` **except** inside `internal/migrate/` (the legacy importer implementation) and `cmd/ace-lab/`'s `import-hermes` CLI subcommand dispatch (plus the legacy JSON field `"can_update_hermes"` on the optional `:9119` compatibility endpoint).
+   - Time-sensitive loops (`acp` reaper/watchdog, `gate` WoL poll & lease heartbeat, `quota` cache/circuit breaker, `flow` 24h/7d sweeps, `db` 3d flow-session purge & 14d blob GC) accept an injectable `Clock` (`Now()`, `After(d)`, `NewTicker(d)`) and `PollInterval` (defaulting to real monotonic wall clock) for deterministic zero-`time.Sleep` tests.
+3. **Part I Purity Invariant (`internal/config/purity_test.go`)**:
+   - `TestPartIZeroPartIILeakageASTAndTextScan` walks **all** of `cmd/`, `internal/`, `examples/`, `nix/`, `docs/mock/`, `flake.nix`, `package.nix`, and `README.md` (via both Go AST string-literal decoding and line-by-line text scanning), enforcing **zero** occurrences of Part II deployment tokens (`attos`, `attopad`, `attodesk`, `attofort`, `attodao`, `attobox`, `attolap`, `attotube`, `erumaru`, `headscale`, `strata`, `plamo`, `forgejo-ops`, `pale-flint`, `hypermonitor`, `/var/lib/hermes`, `1600x1068`, `1600×1068`, `gemini-4-`, `gemini-helium-`, `claude-opus-`, `10.250.0.`, `10.88.0.`).
+   - The legacy importer token `hermes` MUST have **zero** occurrences across all scanned Part I files **except** inside `internal/migrate/` (excluding `/var/lib/hermes`), `cmd/ace-lab/main.go`'s exact `import-hermes` CLI dispatch, and `internal/server/server.go`'s `json:"can_update_hermes"` struct tag on the optional compat status endpoint.
 
 ---
 
@@ -141,28 +165,52 @@ const (
     RoleFast        RoleID = "fast"
 )
 
-type DaemonConfig struct {
-    ListenAddr               string              `toml:"listen_addr"`                 // default "127.0.0.1:8790"
-    CompatStatusListen       string              `toml:"compat_status_listen"`        // optional (e.g. "127.0.0.1:9119")
-    DataDir                  string              `toml:"data_dir"`                    // default "$XDG_DATA_HOME/ace-lab"
-    ArchiveDBPath            string              `toml:"archive_db_path"`             // optional RO frozen archive SQLite path
-    KnowledgeDir             string              `toml:"knowledge_dir"`               // default "<data_dir>/knowledge"
-    VendorSkillsDir          string              `toml:"vendor_skills_dir"`           // default "<knowledge_dir>/vendor-skills"
-    RuntimeDir               string              `toml:"runtime_dir"`                 // default "$XDG_RUNTIME_DIR/ace-lab"
-    MaxWarmWorkers           int                 `toml:"max_warm_workers"`            // default 3 (>= 1)
-    IdleTTLSec               int                 `toml:"idle_ttl_sec"`                // default 600 (>= 10)
-    GraceSeconds             int                 `toml:"grace_seconds"`               // default 30 (1..300)
-    ForgejoWebhookSecretFile string              `toml:"forgejo_webhook_secret_file"` // optional HMAC secret file for /webhooks/forgejo
-    StaleTerms               []string            `toml:"stale_terms"`                 // configurable banned knowledge terms
-    GrandfatheredSkills      []string            `toml:"grandfathered_skills"`        // >150L Layer A skill IDs (0 net growth)
-    Approvals                ApprovalsConfig     `toml:"approvals"`
-    Execution                ExecutionConfig     `toml:"execution"`
-    Quota                    QuotaConfig         `toml:"quota"`
-    Ship                     ShipConfig          `toml:"ship"`
-    Notifications            NotificationsConfig `toml:"notifications"`
-    Middleware               []MiddlewareSpec    `toml:"middleware"`
-    Projects                 []ProjectConfig     `toml:"projects"`
+// Canonical effort levels supported across engines ("low", "medium", "high", "xhigh").
+var ValidEffortLevels = map[string]struct{}{
+    "low": {}, "medium": {}, "high": {}, "xhigh": {},
 }
+
+type DaemonConfig struct {
+    ListenAddr               string               `toml:"listen_addr"`                 // default "127.0.0.1:8790"
+    CompatStatusListen       string               `toml:"compat_status_listen"`        // optional (e.g. "127.0.0.1:9119")
+    DataDir                  string               `toml:"data_dir"`                    // default "$XDG_DATA_HOME/ace-lab"
+    ArchiveDBPath            string               `toml:"archive_db_path"`             // optional RO frozen archive SQLite path
+    KnowledgeDir             string               `toml:"knowledge_dir"`               // default "<data_dir>/knowledge"
+    VendorSkillsDir          string               `toml:"vendor_skills_dir"`           // default "<knowledge_dir>/vendor-skills"
+    RuntimeDir               string               `toml:"runtime_dir"`                 // default "$XDG_RUNTIME_DIR/ace-lab"
+    MaxWarmWorkers           int                  `toml:"max_warm_workers"`            // default 3 (>= 1)
+    IdleTTLSec               int                  `toml:"idle_ttl_sec"`                // default 600 (>= 10)
+    GraceSeconds             int                  `toml:"grace_seconds"`               // default 30 (1..300)
+    AuthTokenFile            string               `toml:"auth_token_file"`             // optional bearer/cookie auth token file
+    AllowedOrigins           []string             `toml:"allowed_origins"`             // optional CSWSH/CSRF allowed origins
+    ForgejoWebhookSecretFile string               `toml:"forgejo_webhook_secret_file"` // optional HMAC secret file for /webhooks/forgejo
+    ForgejoReproCommand      []string             `toml:"forgejo_repro_command"`       // optional CI failure repro command
+    PluginsDirs              []string             `toml:"plugins_dirs"`                // optional extra drop-in plugin directories
+    StaleTerms               []string             `toml:"stale_terms"`                 // configurable banned knowledge terms
+    GrandfatheredSkills      []string             `toml:"grandfathered_skills"`        // >150L Layer A skill IDs (0 net growth)
+    Approvals                ApprovalsConfig      `toml:"approvals"`
+    Execution                ExecutionConfig      `toml:"execution"`
+    Quota                    QuotaConfig          `toml:"quota"`
+    Ship                     ShipConfig           `toml:"ship"`
+    Notifications            NotificationsConfig  `toml:"notifications"`
+    Middleware               []MiddlewareSpec     `toml:"middleware"`
+    Projects                 []ProjectConfig      `toml:"projects"`
+    ScheduledJobs            []ScheduledJobConfig `toml:"scheduled_jobs"`
+}
+
+type ScheduledJobConfig struct {
+    ID          string   `toml:"id"`
+    Kind        string   `toml:"kind"`        // "script" | "agent" | "webhook"
+    Schedule    string   `toml:"schedule"`    // 5-field cron expression (validated via ValidateCronSchedule)
+    Trigger     string   `toml:"trigger"`     // optional event trigger (e.g. webhook event)
+    Role        RoleID   `toml:"role"`        // role for kind=="agent"
+    Command     []string `toml:"command"`     // argv for kind=="script"
+    Description string   `toml:"description"`
+    Enabled     bool     `toml:"enabled"`
+}
+
+// Runtime overrides and execution history for scheduled jobs are persisted in app_settings
+// as ScheduledJobOverride (enabled/schedule/description) and ScheduledJobRunRecord.
 
 type ProjectConfig struct {
     ID             string   `toml:"id"`
@@ -258,11 +306,14 @@ type EnginesConfig struct {
 }
 
 type EngineSpec struct {
+    Kind                       string            `toml:"kind"`                      // default "acp_stdio" (extensible via DriverFactory)
     Command                    string            `toml:"command"`
+    Endpoint                   string            `toml:"endpoint"`                  // optional HTTP endpoint for non-stdio drivers
+    APIKeyFile                 string            `toml:"api_key_file"`              // optional secret path for HTTP drivers
     Args                       []string          `toml:"args"`
     Env                        map[string]string `toml:"env"`
-    QuotaBucket                string            `toml:"quota_bucket"`    // optional explicit quota bucket override
-    UnlimitedQuota             bool              `toml:"unlimited_quota"` // true for local engines
+    QuotaBucket                string            `toml:"quota_bucket"`              // optional explicit quota bucket override
+    UnlimitedQuota             bool              `toml:"unlimited_quota"`           // true for local engines
     RequestPermission          bool              `toml:"request_permission"`
     NativeShellDenyFatal       bool              `toml:"native_shell_deny_fatal"`
     SupportsMidTurnSteer       bool              `toml:"supports_mid_turn_steer"`
@@ -272,21 +323,52 @@ type EngineSpec struct {
     SupportsPreToolUseHook     bool              `toml:"supports_pre_tool_use_hook"`
     SupportsNativeToolDisable  bool              `toml:"supports_native_tool_disable"`
     PassthroughConfigPath      string            `toml:"passthrough_config_path"`
+    PreTurnCommand             []string          `toml:"pre_turn_command"`          // fail-closed hook executed before spawn/prompt
+    PreTurnTimeoutS            int               `toml:"pre_turn_timeout_s"`        // default 30
+    HealthCommand              []string          `toml:"health_command"`            // optional engine health probe command
+    HealthTimeoutS             int               `toml:"health_timeout_s"`          // default 10
+    ActivityTimeoutS           int               `toml:"activity_timeout_s"`        // optional per-engine activity watchdog override
 }
 
 type RoutingConfig struct {
     DisallowModels   []string               `toml:"disallow_models"`
     Roles            map[RoleID]RoleBinding `toml:"roles"`
     OptionalProfiles map[string]RoleBinding `toml:"optional_profiles"`
+    Models           []ModelCatalogEntry    `toml:"models" json:"models,omitempty"` // explicit UI/CLI interactive model catalog
 }
 
 type RoleBinding struct {
     Engine          string `toml:"engine"`
     Model           string `toml:"model"`
+    DefaultEffort   string `toml:"default_effort" json:"default_effort,omitempty"`
     BehaviorProfile string `toml:"behavior_profile"`
     Vision          bool   `toml:"vision"`
 }
+
+type ModelCatalogEntry struct {
+    Model           string   `toml:"model" json:"model"`
+    DisplayName     string   `toml:"display_name,omitempty" json:"display_name,omitempty"`
+    Engine          string   `toml:"engine" json:"engine"`
+    BehaviorProfile string   `toml:"behavior_profile" json:"behavior_profile"`
+    Efforts         []string `toml:"efforts,omitempty" json:"efforts,omitempty"`
+    DefaultEffort   string   `toml:"default_effort,omitempty" json:"default_effort,omitempty"`
+    Vision          *bool    `toml:"vision,omitempty" json:"vision,omitempty"`
+}
 ```
+
+`Bundle.ResolvedModelCatalog()` returns the deterministic interactive model catalog (explicit `Routing.Models` plus non-`read_only` `OptionalProfiles`, or deduplicated fallback across `Roles` + `OptionalProfiles`), and `Bundle.FindModelCatalogEntry(engine, model)` resolves effort bounds and vision flags.
+
+**Drop-In Plugin System (`internal/config/plugins.go`)**:
+- Discovered automatically from `<configDir>/plugins`, `daemon.plugins_dirs`, and repeatable CLI `--plugin-dir <path>` flags (each plugin directory contains `<dir>/plugin.toml`, decoded strictly into `PluginManifest` with `id` matching `^[a-z0-9][a-z0-9._-]*$`).
+- `${PLUGIN_DIR}` placeholders in command argv, env values, and paths expand to the canonicalized plugin directory.
+- Contributes `engines`, `optional_profiles`, `models`, `middleware`, `notifications.webhooks`, `scheduled_jobs`, `allow_probe_commands`, `quota_group_map`, `quota_bucket_model_globs`, and `<pluginDir>/models/*.toml` (supporting both single-profile files and multi-profile `[[profiles]]` files).
+- Supports conflict-checked `execution_override` (`offload_*`), `ship_override` (`policy`, `pr_command`, `merge_command`, `post_ship_hook`), and `server_override` (`compat_status_listen`, `auth_token_file`, `allowed_origins`, `forgejo_webhook_secret_file`, `forgejo_repro_command`); conflicting overrides from two enabled plugins fail validation. Loaded metadata is exposed on `Bundle.Plugins []LoadedPlugin`.
+
+**Persisted `UserSettings` (`app_settings` key `user_settings_v1`)**:
+- Managed via `GET|PATCH|DELETE /api/v1/settings` and MCP `ace_settings_get` / `ace_settings_update`:
+  - `theme` (`everforest-dark` | `everforest-light` | `catppuccin-mocha` | `tokyo-night` | `gruvbox-dark` | `system`), `ui_language` (`auto` | `en` | `ja`), `agent_language` (`default` | `en` | `ja`), `default_mode` (`act` | `ask_plan`), `default_unattended`, `send_key` (`enter` | `ctrl_enter`), `thinking_display` (`collapse_on_reply` | `always_expanded` | `always_collapsed`), `font_scale` (`compact` | `default` | `comfortable`), `code_wrap`, `hide_flow_sessions` (default `true`), `notify_browser`, `notify_sound`.
+  - Live concurrency overrides (`0` = inherit from `config.toml`): `max_warm_workers` (`<= 16`), `light_concurrency` (`<= 16`), `heavy_concurrency` (`<= 4`).
+  - `feature_models` per slot (`chat`, `flow_agent`, `architect`), validated against `Bundle` via `ResolveFeatureBinding` with automatic fallback to baseline roles on stale/disallowed overrides.
 
 ### 2.4 `ModelBehaviorProfile` & Deterministic `inherits` Resolution
 
@@ -408,26 +490,32 @@ type PostApplyProbeSpec struct {
 }
 ```
 
-`ace-lab check-config --config-dir <dir> [--base-models-dir <dir>] [--project-toml <file>...]` validates all TOML files (plus `OWNER_PROFILE.md` budget/stale-term check if present in `<dir>`), printing a summary on stdout (`exit 0`) or exact file/field error diagnostics on stderr (`exit 1`).
+`ace-lab check-config --config-dir <dir> [--base-models-dir <dir>]... [--plugin-dir <dir>]... [--project-toml <file>...]` validates all TOML files (including drop-in `plugin.toml` manifests, single- and multi-profile `[[profiles]]` `models/*.toml`, and `OWNER_PROFILE.md` budget/stale-term check if present in `<dir>`), printing a summary on stdout (`exit 0`) or exact file/field error diagnostics on stderr (`exit 1`).
 
 ---
 
 ## 3. Storage, FTS5 Trigram Safety, Archive Pool & CAS Blobs (`internal/db`, `internal/blobs`)
 
-### 3.1 `modernc.org/sqlite` Driver (`"sqlite"`) & 3-Pool Concurrency Architecture
+### 3.1 `modernc.org/sqlite` Driver (`"sqlite"`), Migrations `v1`..`v6` & 3-Pool Concurrency
 
 `internal/db` imports `_ "modernc.org/sqlite"` and opens SQLite databases using the exact driver name **`"sqlite"`** (`sql.Open("sqlite", dsn)` — never `"sqlite3"`), strictly adhering to `file:` URI syntax:
 
 1. **`writer *sql.DB` (Opened FIRST to establish WAL & run migrations)**:
    - DSN: `"file:" + coreDBPath + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_txlock=immediate"`
    - `writer.SetMaxOpenConns(1)` and `writer.SetMaxIdleConns(1)`: serializes all write transactions in Go before entering SQLite, eliminating `SQLITE_BUSY` lock-upgrade deadlocks under 20+ concurrent goroutines.
-   - Executes `PRAGMA journal_mode;` (asserts `"wal"`), `PRAGMA foreign_keys;` (asserts `1`), and applies `0001_v5_core.sql` (`spec.md` §8.1 verbatim + `schema_migrations`) *before* `reader` opens.
+   - Executes `PRAGMA journal_mode;` (asserts `"wal"`), `PRAGMA foreign_keys;` (asserts `1`), and applies versioned idempotent migrations tracked in `schema_migrations` *before* `reader` opens:
+     - **v1 (`0001_v5_core`)**: 12 core tables (`projects`, `sessions`, `attachments`, `checkpoints`, `handoff_cards`, `events`, `events_fts` trigram virtual table + `events_ad` delete trigger, `prompt_queue`, `flow_runs`, `flow_nodes`, `flow_edges`, `outbox_notifications`, `incident_fingerprints`) and secondary indexes.
+     - **v2 (`0002_sessions_effort`)**: adds `sessions.effort TEXT NOT NULL DEFAULT ''`.
+     - **v3 (`0003_knowledge_proposals`)**: creates `knowledge_proposals` and `idx_knowledge_proposals_status`.
+     - **v4 (`0004_app_settings`)**: creates `app_settings(key TEXT PRIMARY KEY, value_json TEXT NOT NULL, updated_at INTEGER NOT NULL)` (persisting `user_settings_v1`, `deleted_project_ids_v1`, `profile_overrides_v1`, `scheduled_job_overrides_v1`, `scheduled_job_runs_v1`).
+     - **v5 (`0005_knowledge_proposals_sources`)**: rebuilds `knowledge_proposals` supporting all 10 `source_kind` values (`gate_recovery`, `review_finding`, `three_strike`, `manual_reflect`, `tool_failure`, `human_unlock`, `visual_failure`, `handoff_error`, `flow_repair`, `post_apply_rollback`), `dimension` (`INV` | `DOM`), `target_kind` (`gate` | `model_profile` | `rule` | `skill` | `fact`), `lint_status`, `critic_verdict`, and `status` (`pending` | `approved` | `rejected` | `applied`).
+     - **v6 (`0006_projects_default_links`)**: adds `projects.default_linked_project_ids TEXT NOT NULL DEFAULT '[]'`.
 2. **`reader *sql.DB` (Opened SECOND against live WAL DB)**:
    - DSN: `"file:" + coreDBPath + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)&_pragma=query_only(1)"` (no `journal_mode(WAL)` pragma on read-only connections).
    - `reader.SetMaxOpenConns(max(4, runtime.GOMAXPROCS(0)))`; startup self-check asserts `PRAGMA foreign_keys == 1` and `PRAGMA query_only == 1`.
 3. **`archiveReader *sql.DB` (Optional Dedicated Read-Only Archive Pool — NEVER Pool-Level `ATTACH`!)**:
-   - SQLite `ATTACH DATABASE` is connection-scoped and breaks across multi-connection `database/sql` pools. Instead, when `cfg.ArchiveDBPath` is configured and exists on disk (`0444` frozen archive), `Store` opens an independent pool:
-     `"file:" + archivePath + "?mode=ro&immutable=1&_pragma=query_only(1)"` (`SetMaxOpenConns(2)`).
+   - SQLite `ATTACH DATABASE` is connection-scoped and breaks across multi-connection `database/sql` pools. Instead, when `cfg.ArchiveDBPath` is configured and exists on disk (`0444` frozen archive), `OpenReadOnlyArchive` opens an independent pool:
+     `"file:" + archivePath + "?mode=ro&immutable=1&_pragma=foreign_keys(1)&_pragma=query_only(1)"` (`SetMaxOpenConns(2)`) and asserts both `PRAGMA foreign_keys == 1` and `PRAGMA query_only == 1`.
    - When `GET /api/v1/sessions?include_archive=true` runs, `Store` queries `reader` (`core.db`) and `archiveReader` (`archive.db`) independently and merges results in Go sorted by `updated_at DESC`.
 
 ### 3.2 FTS5 `trigram` Safe Query Builder & `< 3` Rune Fallback
@@ -466,6 +554,7 @@ func BuildFTS5MatchQuery(projectMono, userQuery string) (ftsExpr string, shortTe
 - When `ftsExpr != ""` and `len(shortTerms) == 0`: executes `events_fts MATCH ?`.
 - When `ftsExpr != ""` and `len(shortTerms) > 0`: executes `events_fts MATCH ?` joined with `AND instr(lower(s.title || ' ' || e.summary_text || ' ' || e.error_or_cmd_excerpt || ' ' || COALESCE(cp.changed_files_text, '')), lower(?)) > 0` for each `shortTerm`.
 - When `ftsExpr == ""` and `len(shortTerms) > 0` (`project=ALL` with a 1–2 rune query): executes the bounded parameterized `instr(lower(...), lower(?)) > 0` query directly without invoking `MATCH ''`.
+- Whenever a project monogram filter is active, `SearchEvents` additionally applies an exact whitespace-delimited token boundary predicate `instr(' ' || f.project_tokens || ' ', ' proj:' || mono || ' ') > 0` so trigram prefix collisions (e.g. `proj:PF` matching `proj:PFA`) never leak across projects.
 
 ### 3.3 Lazy Session Materialization & Projectless (`[GN] General`) Promotion Safety
 
@@ -491,13 +580,13 @@ func BuildFTS5MatchQuery(projectMono, userQuery string) (ftsExpr string, shortTe
 - **`ConsumeHandoffCard(ctx, sessionID, cardID, nowUnix)`**:
   Executes `UPDATE handoff_cards SET status = 'answered', resolved_at = ? WHERE id = ? AND session_id = ? AND status = 'pending'` on `writer`. If `RowsAffected() == 1`, resolves `outbox_notifications` for `"session:" + sessionID` in the same tx and commits. If `0`, distinguishes `ErrHandoffNotFound` (`404`) from `ErrHandoffAlreadyConsumed` (`409 Conflict`).
 - **Transactional `events` + `events_fts` Sync**: `InsertEventTx` enforces `len(summaryText) <= 16384` (returning **`ErrEventSummaryTooLarge`** on overflow with 0 rows committed), inserts `events`, and inserts `events_fts(rowid, ...)` in one transaction; session title `PATCH` and checkpoint `changed_files_text` updates synchronize `events_fts` in the same transaction; `RebuildFTS` runs `DELETE` + `INSERT ... SELECT` + `optimize`.
-- **Clean Deletion Sweeps**: `DeleteSession` relies on SQLite FK `ON DELETE CASCADE` (`checkpoints`, `handoff_cards`, `events` $\to$ `events_ad` trigger $\to$ `events_fts`, `prompt_queue`) and `ON DELETE SET NULL` (`sessions.parent_session_id`, `flow_runs.origin_session_id`, `flow_nodes.worker_session_id`, `outbox_notifications.session_id`, `incident_fingerprints.rolling_session_id`). `DeleteFlowRun` transactionally clears `sessions.active_flow_run_id = NULL, flow_node_id = NULL` before deleting `flow_runs`.
+- **Clean Deletion Sweeps & Flow Session TTL**: `DeleteSession` relies on SQLite FK `ON DELETE CASCADE` (`checkpoints`, `handoff_cards`, `events` $\to$ `events_ad` trigger $\to$ `events_fts`, `prompt_queue`) and `ON DELETE SET NULL` (`sessions.parent_session_id`, `flow_runs.origin_session_id`, `flow_nodes.worker_session_id`, `outbox_notifications.session_id`, `incident_fingerprints.rolling_session_id`). `DeleteFlowRun` transactionally clears `sessions.active_flow_run_id = NULL, flow_node_id = NULL` before deleting `flow_runs`. `PurgeExpiredFlowSessions` deletes inactive flow-created sessions (`source = 'flow'` or non-empty `flow_node_id`) older than the 3-day TTL (`FlowSessionRetentionSec = 3 * 86400`) and resolves matching outbox notifications.
 
 ### 3.5 Canonical Bare 64-Hex SHA-256 CAS Blobs & 14-Day GC (`internal/blobs`, `internal/db`)
 
 - **Canonical Bare 64-Hex Invariant**: Every SHA-256 persisted in SQLite (`attachments.sha256`, `events.payload_blob_sha256`, `checkpoints.visual_manifest_sha256`, `checkpoints.evidence_blob_hashes_json`, `flow_nodes.visual_manifest_sha256`, `prompt_queue.attachment_hashes`, `sessions.frozen_prefix_sha256`) MUST be **bare 64-character lowercase hex** (`^[0-9a-f]{64}$`). `NormalizeSHA256Hex(raw string)` strips `"sha256:"` / `"cas:sha256:"` prefixes strictly at external JSON/API boundaries (`evidence.json` `before_blob`/`after_blob`/`diff_blob`/`metrics_blob`) before DB storage, guaranteeing `json_each` GC joins never miss live Visual Evidence blobs!
 - **`blobs.Store.Put`**: streams uncompressed `crypto/sha256`; compresses payloads `> 16384` bytes with `zstd` (`compression = "zstd"`, `.zst` suffix) except pre-compressed rasters (`image/png`, `image/jpeg`, `image/webp`); writes `<blobs_dir>/tmp/upload-<ulid>`, `Sync()`, and publishes to `<blobs_dir>/sha256/<hex[:2]>/<hex>.<ext>` via atomic `os.Link` + `os.Remove` (portable `RENAME_NOREPLACE` no-overwrite semantics), followed by `INSERT INTO attachments ... ON CONFLICT(sha256) DO NOTHING`.
-- **`GCUnreferencedBlobs(ctx, nowUnix, graceSec)`**: deletes `attachments` older than `14 days` (`1209600s`) whose bare 64-hex `sha256` is absent from `events.payload_blob_sha256`, `checkpoints.visual_manifest_sha256`, `json_each(checkpoints.evidence_blob_hashes_json)`, `flow_nodes.visual_manifest_sha256`, and `json_each(prompt_queue.attachment_hashes)`, then unlinks the files on disk.
+- **`GCUnreferencedBlobs(ctx, nowUnix, graceSec)`**: deletes `attachments` older than `14 days` (`DefaultBlobGCGraceSec = 14 * 86400 = 1209600s`) whose bare 64-hex `sha256` is absent from `events.payload_blob_sha256`, `json_each(events.payload_json, '$.attachment_hashes')`, `checkpoints.visual_manifest_sha256`, `json_each(checkpoints.evidence_blob_hashes_json)`, `flow_nodes.visual_manifest_sha256`, and `json_each(prompt_queue.attachment_hashes)`, then unlinks the files on disk.
 
 ---
 
@@ -540,7 +629,7 @@ func BuildFTS5MatchQuery(projectMono, userQuery string) (ftsExpr string, shortTe
 
 ### 4.2 Edit Engine (`internal/edit`)
 
-Pure Layer 1 package (zero dependency on `internal/policy`; accepts `type PathAuthorizer func(relOrAbsPath string) error`; sentinel errors `ErrEditExceedsLineLimit`, `ErrInvalidEdit`, `ErrStaleHashline`, `ErrAmbiguousMatch`, `ErrNoFuzzyMatch`, `ErrReadOnlyEditRejected`). Validates `max(deletedLines, insertedLines) <= maxSingleEditLines` (`ErrEditExceedsLineLimit`), preserves trailing newline style and file mode (`0755`), and writes atomically via same-dir temp file + `fsync` + `os.Rename`:
+Pure Layer 1 package (zero dependency on `internal/policy`; accepts `type PathAuthorizer func(relOrAbsPath string) error`; sentinel errors `ErrEditExceedsLineLimit`, `ErrInvalidEdit`, `ErrStaleHashline`, `ErrAmbiguousMatch`, `ErrNoFuzzyMatch`, `ErrReadOnlyEditRejected`). Implements an extensible `EditStrategy` interface and `Registry` (`internal/edit/edit.go`) with built-in strategies below. Validates `max(deletedLines, insertedLines) <= maxSingleEditLines` (`ErrEditExceedsLineLimit`), preserves trailing newline style and file mode (`0755`), and writes atomically via same-dir temp file + `fsync` + `os.Rename`:
 
 1. **`hashline` (16-bit 4-hex `line:hash4`, e.g. `11:a3f4`)**:
    - Aligned 100% with `spec.md` §6.3: `Hash4(line string) string` computes `sum := sha256.Sum256([]byte(strings.TrimSpace(line)))` and returns `fmt.Sprintf("%04x", binary.BigEndian.Uint16(sum[:2]))`.
@@ -559,26 +648,33 @@ Pure Layer 1 package (zero dependency on `internal/policy`; accepts `type PathAu
 - **Transport & Subprocess IPC**:
   - ACP workers spawn the built-in MCP server named **`"ace"`** as stdio command `ace-lab ctl mcp-stdio --session <id>`.
   - Daemon listens on Unix domain socket **`<runtime_dir>/ipc.sock`** created with mode **`0600`** inside `0700` `<runtime_dir>` (verifying `len(sockPath) <= 104` for `SUN_LEN` safety).
-  - `mcp-stdio` authenticates to the daemon over `ipc.sock` (`POST http://unix/internal/ipc/mcp`) using environment variables `ACE_LAB_IPC_SOCK`, `ACE_LAB_IPC_TOKEN` (256-bit `crypto/rand` hex capability token), `ACE_LAB_SESSION_ID`, and `ACE_LAB_STEER_DIR`.
-- **Lexicographically Sorted Tool Schemas**:
-  - `minimal` preset (5 tools): **`ace_edit`**, **`ace_exec`**, **`ace_read`**, **`ace_request_handoff`**, **`ace_shell`** (`ace_edit` omitted when `edit_strategy.mode == "read_only"`).
-  - `standard` preset (6 tools): **`ace_edit`**, **`ace_exec`**, **`ace_fact_append`**, **`ace_read`**, **`ace_request_handoff`**, **`ace_shell`**.
-- **Tool Contracts**:
-  - `ace_read`: `CheckPathAccess(..., AccessRead)` $\to$ returns UTF-8 text (prefixed with `line:hash4| ` when `mode == "hashline"`).
-  - `ace_edit`: checks `require_plan_above_files` and `replanRequired` (`isError: true` guiding `<plan>` output if missing), delegates path authorization via `PathAuthorizer` $\to$ `CheckPathAccess(..., AccessWrite)`, runs `internal/edit`.
-  - `ace_shell`: checks `CheckShellCommand`, runs in `session.WorktreePath` (`Setpgid: true`, 30s timeout).
-  - `ace_exec`: calls `ExecSubmitter.SubmitOrRun` (`cmd`, `backend`, `lock_class`), returning synchronous output or `{status: "detached_queued"|"detached_running", job_id}` on auto-detach.
-  - `ace_request_handoff`: validates `title` ($\le 120$ runes), `reason`, `2 <= len(quick_replies) <= 4`, unique reply `id`, `1 <= runeCount(label) <= 18`, `intent`, `action_mode`, restricts `run_verify_probe: true` strictly to `intent == "confirm" && action_mode == "send"`, auto-computes `commands[i].risk_badge`, runs **Policy Broker Check #1** (`ValidateReadOnlyProbe`) returning non-fatal `isError: true` on violation, inserts `handoff_cards` (`pending`), and publishes via `EventPublisher`.
-  - `ace_fact_append`: rejected on Projectless sessions; runs `knowledge.LintFactEntry`, appends under `## Verified Facts (Auto-Appended)` in `<worktree>/.ace/facts.md`, and commits under `gitlock.WithWorktreeLock` + `gitlock.WithRepoRefLock`.
-- **Immediate Truncation & `> 16 KiB` CAS Spill**: Every MCP tool result `> 16384` bytes spills full UTF-8 to `blobs.Store` (bare 64-hex stored in `events.payload_blob_sha256`) and truncates to `tool_output_max_lines` (`head maxL/2` + `[Truncated <N> lines (<B> bytes); full output stored in cas:sha256:<hex>]` + `tail`).
+  - `mcp-stdio` (`ProxyStdioToUnixIPC`) authenticates to the daemon over `ipc.sock` (`POST http://unix/internal/ipc/mcp`) using environment variables `ACE_LAB_IPC_SOCK`, `ACE_LAB_IPC_TOKEN` (256-bit `crypto/rand` hex capability token), `ACE_LAB_SESSION_ID`, and `ACE_LAB_STEER_DIR`, with bounded concurrent dispatch (`maxProxyConcurrency = 16`).
+  - `WithActivityHook` emits periodic keepalive heartbeats while long-running MCP tool calls execute so the ACP activity watchdog never false-triggers.
+- **Extensible `ToolRegistry` & 21 Lexicographically Sorted Built-in Tools (`registry.go`, `tools_*.go`)**:
+  - **Core 6 tools** (`minimal` preset omits `ace_fact_append`; `read_only` edit mode omits `ace_edit`):
+    - `ace_read`: `CheckPathAccess(..., AccessRead)` $\to$ returns UTF-8 text (prefixed with `line:hash4| ` when `mode == "hashline"`).
+    - `ace_edit`: checks `require_plan_above_files` and `replanRequired` (`isError: true` guiding `<plan>` output if missing), delegates path authorization via `PathAuthorizer` $\to$ `CheckPathAccess(..., AccessWrite)`, runs `internal/edit`.
+    - `ace_shell`: checks `CheckShellCommand`, runs in `session.WorktreePath` (`Setpgid: true`, 30s timeout).
+    - `ace_exec`: calls `ExecSubmitter.SubmitOrRun` (`cmd`, `backend`, `lock_class`), returning synchronous output or `{status: "detached_queued"|"detached_running", job_id}` on auto-detach.
+    - `ace_request_handoff`: validates `title` ($\le 120$ runes), `reason`, `2 <= len(quick_replies) <= 4`, unique reply `id`, `1 <= runeCount(label) <= 18`, `intent`, `action_mode`, restricts `run_verify_probe: true` strictly to `intent == "confirm" && action_mode == "send"`, auto-computes `commands[i].risk_badge`, runs **Policy Broker Check #1** (`ValidateReadOnlyProbe`) returning non-fatal `isError: true` on violation, inserts `handoff_cards` (`pending`), and publishes via `EventPublisher`.
+    - `ace_fact_append` (`standard` preset): supports `scope: "project" | "global"` plus optional structured tags (`cue`, `evidence_ref`, `kind`, `confidence`); project scope is rejected on Projectless sessions, lints via `knowledge.LintFactEntry`, appends under `## Verified Facts (Auto-Appended)` in `<worktree>/.ace/facts.md`, and commits under `gitlock.WithWorktreeLock` + `gitlock.WithRepoRefLock`; global scope appends a ULID-tagged entry to `<knowledge_dir>/facts.md`.
+  - **7 Flow tools** (`standard` preset, registered via `WithFlowController` / `SetFlowController`):
+    - Read: `ace_flow_list`, `ace_flow_get`, `ace_flow_wait` (blocks up to 300s, default 120s, returning updated flow run snapshot).
+    - Mutating (omitted in `read_only`; refused inside `IsFlowWorker`, `ask_plan`/`read_only` mode, or 3-strike hard lock): `ace_flow_create`, `ace_flow_add_nodes`, `ace_flow_node_action` (`steer` | `retry` | `skip` | `cancel` | `ack`), `ace_flow_cancel`.
+  - **8 Workspace Admin tools** (`standard` preset, registered via `WithWorkspaceAdminController` / `SetWorkspaceAdminController`):
+    - Read: `ace_settings_get`, `ace_project_list`, `ace_project_config_get`.
+    - Mutating (omitted in `read_only`; enforced by `checkWorkspaceAdminMutation`: interactive session only — refused for flow workers, `ask_plan`/`read_only`, 3-strike hard lock, or `ReplanRequired`): `ace_settings_update`, `ace_project_upsert`, `ace_project_delete`, `ace_project_config_set`, `ace_session_projects_set` (strictly scoped to the caller's own session).
+- **Tool Outcome Telemetry & Immediate Truncation / `> 16 KiB` CAS Spill**:
+  - `recordToolOutcome` emits `tool_failure` (capped at 5 per category per turn, secret- and path-scrubbed) and `tool_recovery` events to feed `knowledge_proposals` reflection.
+  - Every MCP tool result `> 16384` bytes spills full UTF-8 to `blobs.Store` (bare 64-hex stored in `events.payload_blob_sha256`) and truncates to `tool_output_max_lines` (`head maxL/2` + `[Truncated <N> lines (<B> bytes); full output stored in cas:sha256:<hex>]` + `tail`).
 
 ---
 
-## 5. ACP Wire Protocol, `--add-dir` Hooks, Middleware, PGID Hygiene & QuotaGuard (`internal/acp`, `internal/quota`, `cmd/ace-fake-acp`)
+## 5. ACP Wire Protocol, Drivers, Streaming `TurnTrace`, Hooks & `QuotaGuard` (`internal/acp`, `internal/quota`, `cmd/ace-fake-acp`)
 
-### 5.1 Real ACP JSON-RPC 2.0 Wire Format (`internal/acp`)
+### 5.1 `EngineDriver` Interface & Real ACP JSON-RPC 2.0 Wire Format (`internal/acp`)
 
-`internal/acp.Worker` speaks newline-delimited JSON-RPC 2.0 over subprocess `stdin`/`stdout` matching real `agy acp` / `opencode acp` wire schemas (zero fictional `session/close` RPC):
+`internal/acp.Manager` talks to engines through the extensible `EngineDriver` interface (`driver.go`, with default `acp_stdio` driver and custom registration via `WithDriverFactory`; optional interfaces `EffortUpdater` and `UnattendedSetter`). `internal/acp.Worker` (`acp_stdio`) speaks newline-delimited JSON-RPC 2.0 over subprocess `stdin`/`stdout` matching real `agy acp` / `opencode acp` wire schemas (zero fictional `session/close` RPC):
 
 1. **`initialize` (Request)**:
    - Params: `{"protocolVersion": 1, "clientCapabilities": {}, "clientInfo": {"name": "ace-lab", "version": "0.1.0"}}`.
@@ -607,21 +703,26 @@ Pure Layer 1 package (zero dependency on `internal/policy`; accepts `type PathAu
      }
      ```
    - `session/load` includes `"sessionId": "<acp_session_id>"`. Response `"sessionId"` is saved in `sessions.acp_session_ref`, and `frozen_prefix_sha256` (bare 64-hex SHA-256 of `staticPrefix + "\x00" + canonicalToolAndServerNamesJSON`) is saved in `sessions.frozen_prefix_sha256`.
-3. **`session/fork` (Request)**:
+3. **Model, Mode & Effort Controls (`session/set_model`, `session/set_mode`, `session/set_config_option`)**:
+   - `session/set_model` selects the configured model ID on session setup and live model switch.
+   - `session/set_mode` synchronizes session mode (`ask_plan` / `act`) when supported.
+   - `session/set_config_option` maps canonical effort levels (`low`, `medium`, `high`, `xhigh`) to the engine's declared config option (`thought_level` / `reasoning_effort` / `effort`), falling back to `<base>-<effort>` model variant selection when the engine exposes effort as model IDs.
+4. **`session/fork` (Request)**:
    - Params: `{"sessionId": "<parent_acp_sid>", "cwd": "<worktree>", "mcpServers": [...]}` (both `cwd` and `mcpServers` mandatory). Used for same-model Read-Only subtasks (`edit_strategy = "read_only"` enforced by Policy Broker); `reviewer` sessions NEVER use `session/fork` and always run a fresh `session/new`.
-4. **`session/prompt` (Request)**:
+5. **`session/prompt` (Request)**:
    - Params: `{"sessionId": "<acp_sid>", "prompt": [{"type": "text", "text": "..."}, {"type": "image", "data": "<base64>", "mimeType": "image/png"}]}` (content-block array; `image` blocks also carry downscaled PNG/JPEGs for Stage B3 `VLMInspector`).
-5. **`session/cancel` (JSON-RPC Notification — NO `id` field!)**:
+   - When `engine.PreTurnCommand` is configured, `Manager` executes it fail-closed (with `PreTurnTimeoutS`, default 30s) before spawning/prompting the engine (e.g., to wake or verify a local GPU inference service).
+6. **`session/cancel` (JSON-RPC Notification — NO `id` field!)**:
    - Wire frame: `{"jsonrpc": "2.0", "method": "session/cancel", "params": {"sessionId": "<acp_sid>"}}`.
-6. **Engine $\to$ Client Callbacks**:
-   - `session/update` (Notification): streaming text deltas, tool metadata, reasoning audit metadata.
+7. **Engine $\to$ Client Callbacks & Live `TurnTrace` (`stream_trace.go`)**:
+   - `session/update` (Notification): streaming text/thought deltas, tool calls, and token usage. `stream_trace.go` accumulates a structured `TurnTrace` (`v=1`, `Phase`, `ThinkingMS`, `DurationMS`, `Reasoning`, `Text`, `ToolCalls []TurnToolTrace`, `Steps []TurnStepTrace` interleaving `thinking` | `tool` | `steer` with UTF-16 `TextOffset`, `Usage`, `ContextPct`) persisted on turn completion and broadcast live via `EventBus.PublishEphemeral` as `stream_delta` events (`turn_start` | `turn_reset` | `thought_delta` | `text_delta` | `tool_upsert` | `steer_inject` | `usage`).
    - `session/request_permission` (Request): replies `{"outcome": {"outcome": "selected", "optionId": "<chosen_option_id>"}}`.
    - `session/questions` (Request): replies `{"answers": {"<qid>": "<answer>"}}`.
 
 ### 5.2 Append-Only `<system-state-delta>`, `Unattended` Ledger, `Middleware` & Error-Fingerprint Replan
 
-1. **Append-Only `<system-state-delta>` & `<reanchor>`**:
-   - After `session/new`, system instructions and `mcpServers` never mutate. Mode switches (`ask_plan` $\leftrightarrow$ `act`), newly matched `paths:` Tier 1 rules, Tier 2 skills (capped at `max_active_skills`), 3-Strike unlock guidance, `code_only` rewind notices, and Projectless promotions append `<system-state-delta>...</system-state-delta>` (`events.kind = 'state_delta'`) + expanded `<reanchor>...</reanchor>` to the outgoing `session/prompt` text block.
+1. **Append-Only `<system-state-delta>`, `<reanchor>` & `AgentLanguage`**:
+   - After `session/new`, system instructions and `mcpServers` never mutate. Mode switches (`ask_plan` $\leftrightarrow$ `act`), newly matched `paths:` Tier 1 rules, Tier 2 skills (capped at `max_active_skills`), 3-Strike unlock guidance, `code_only` rewind notices, `UserSettings.AgentLanguage` response-language directives (`en` / `ja`), and Projectless promotions append `<system-state-delta>...</system-state-delta>` (`events.kind = 'state_delta'`) + expanded `<reanchor>...</reanchor>` to the outgoing `session/prompt` text block.
 2. **`Unattended` Mode & `autonomous_decisions_json` Contract**:
    - Enabling `unattended_mode = true` injects `<system-state-delta mode="unattended">`: for reversible, non-destructive ambiguities, proceed without halting and emit `<autonomous-decision>{"topic":"...","decision":"...","rationale":"...","impact":"low|medium"}</autonomous-decision>` (or auto-select safe defaults on `session/questions`); privileged/destructive/2FA boundaries MUST still call `ace_request_handoff`.
    - Turn completion parses and validates all `<autonomous-decision>` blocks into `checkpoints.autonomous_decisions_json` (`[{"topic":...,"decision":...,"rationale":...,"impact":...}]`) and includes them in the completion event payload so the SPA renders the `🌙 Unattended` decision list + `[↺ Rewind]` header.
@@ -638,31 +739,33 @@ Pure Layer 1 package (zero dependency on `internal/policy`; accepts `type PathAu
    - `NormalizeErrorFingerprint(raw string, pathsToStrip ...string) string`: takes first 4 KiB, strips ANSI escapes, normalizes ISO-8601 timestamps $\to$ `<TS>`, hex addresses/hashes (`0x[0-9a-f]+`, `\b[0-9a-f]{12,64}\b`) $\to$ `<HEX>`, `:line(:col)` / `line N` $\to$ `:<LINE>`, and worktree/runtime paths $\to$ `<PATH>`, collapses whitespace, lowercases, and returns `hex.EncodeToString(sha256[:8])` (16 hex chars).
    - When the same fingerprint repeats `>= profile.WorkflowPolicy.MaxSameErrorBeforeReplan` consecutively, Policy Broker sets `replanRequired = true` (pausing `ace_edit` until a new `<plan>` is emitted) and injects `<system-state-delta>Identical error fingerprint <fp> repeated <N> times. Output a revised <plan> with a new root-cause hypothesis before editing.</system-state-delta>`.
 
-### 5.3 `--add-dir` `.agents/hooks.json`, Sidecar-Locked `PreInvocation` Steer & 1-Retry Recovery
+### 5.3 Isolated Driver Dir Hooks (`--add-dir`), Sidecar-Locked `PreInvocation` Steer & 1-Retry Recovery
 
-1. **Zero-Worktree-Pollution `--add-dir` Hooks**:
-   - When `engine.SupportsPreToolUseHook || engine.SupportsMidTurnSteer`, `ace-lab` writes **`<runtime_dir>/add-dirs/<ace_session_id>/.agents/hooks.json`** (`0600`), passes `--add-dir <runtime_dir>/add-dirs/<ace_session_id>` to the ACP subprocess (**zero** files written into the git worktree), AND injects `ACE_LAB_IPC_SOCK`, `ACE_LAB_IPC_TOKEN`, `ACE_LAB_SESSION_ID`, and `ACE_LAB_STEER_DIR` into the **ACP worker subprocess's own `cmd.Env`** (in addition to `mcpServers[0].env`) so hooks launched directly by the ACP engine inherit them:
-     - `PreToolUse` $\to$ `ace-lab ctl pre-tool-use-hook`: queries `<runtime_dir>/ipc.sock` (`/internal/ipc/pre-tool-use`) and outputs `{"decision":"allow"}` or `{"decision":"deny","reason":"Use MCP ace_shell / ace_exec / ace_edit."}` on `stdout`, preventing fatal `native_shell_deny_fatal` aborts.
-     - `PreInvocation` $\to$ `ace-lab ctl pre-invocation-hook`: reads `{"conversationId":"<acp_session_id>"}` from `stdin` for mid-turn steer injection.
+1. **Zero-Worktree-Pollution Isolated Driver Dir (`<runtime_dir>/drivers/<ulid>`)**:
+   - For each worker instance, `ace-lab` creates an isolated directory **`<runtime_dir>/drivers/<ulid>`** (`0700`) containing `.agents/hooks.json` (`0600`) and `passthrough.json` (when `engine_passthrough` options are configured), passes `--add-dir <runtime_dir>/drivers/<ulid>` to the ACP subprocess (**zero** files written into the git worktree), AND injects `ACE_LAB_IPC_SOCK`, `ACE_LAB_IPC_TOKEN`, `ACE_LAB_SESSION_ID`, and `ACE_LAB_STEER_DIR` into the **ACP worker subprocess's own `cmd.Env`** (in addition to `mcpServers[0].env`):
+     - `PreToolUse` $\to$ `ace-lab ctl pre-tool-use-hook`: queries `<runtime_dir>/ipc.sock` (`POST /internal/ipc/pre-tool-use`), unwraps `call_mcp_tool`, default-denies native write/shell tools while permitting safe read-only/orchestration tools unless `disable_native_tools` is active, and outputs `{"decision":"allow"}` or `{"decision":"deny","reason":"..."}` on `stdout`, preventing fatal `native_shell_deny_fatal` aborts.
+     - `PreInvocation` $\to$ `ace-lab ctl pre-invocation-hook`: reads `{"conversationId":"<acp_session_id>"}` from `stdin` for mid-turn steer injection and reports drained steers via `POST /internal/ipc/steer-drained` so live `TurnTrace` records `steer_inject` steps.
+     - `PostInvocation` $\to$ `ace-lab ctl post-invocation-hook` and `Stop` $\to$ `ace-lab ctl stop-hook`: lifecycle hook entrypoints registered in `.agents/hooks.json`.
 2. **Race-Free Mid-Turn Steer Keyed by `acp_session_id` (`.queue` + Separate `.queue.lock`)**:
    - Because `PreInvocation` receives only `conversationId` (`acp_session_id`), steer queues live at **`<runtime_dir>/steer/<safe_acp_sid>.queue`** (`safe_acp_sid` sanitizes non-`[A-Za-z0-9._-]` bytes) and synchronize via `syscall.Flock(lockFd, syscall.LOCK_EX)` on a **separate persistent lockfile `<runtime_dir>/steer/<safe_acp_sid>.queue.lock`** (eliminating the `flock` + `unlink` inode race!).
    - Producer (`delivery == "steer"` while `running` and `acp_session_ref != ""` and `SupportsMidTurnSteer`): acquires `LOCK_EX` on `.queue.lock`, appends `{"text":"..."}\n` to `.queue`, `Sync()`, unlocks. (If `!SupportsMidTurnSteer` or `acp_session_ref == ""`, stores in `prompt_queue` with `mode = "queue"` for automatic next-turn dequeue.)
-   - Consumer (`ace-lab ctl pre-invocation-hook`): acquires `LOCK_EX` on `.queue.lock`, reads all `{"text":"..."}` lines from `.queue`, unlinks `.queue` while holding `.queue.lock`, releases `LOCK_EX`, and writes `{"injectSteps":[{"systemMessage":{"systemMessage":"[User mid-turn steer]: <text>"}}],"terminationBehavior":""}` to `stdout` (or `{}` if no steer queued).
+   - Consumer (`ace-lab ctl pre-invocation-hook`): acquires `LOCK_EX` on `.queue.lock`, reads all `{"text":"..."}` lines from `.queue`, unlinks `.queue` while holding `.queue.lock`, releases `LOCK_EX`, notifies `/internal/ipc/steer-drained`, and writes `{"injectSteps":[{"systemMessage":{"systemMessage":"[User mid-turn steer]: <text>"}}],"terminationBehavior":""}` to `stdout` (or `{}` if no steer queued).
 3. **1-Retry Crash/Empty-`SUCCESS` Recovery**:
    - On JSON-RPC `-32603`, inline upstream API error poison, or empty `SUCCESS` (0 assistant text & 0 tool calls), `ace-lab` reaps the poisoned worker PGID, preserves worktree edits, builds Stage 1 pruned history (`turns < currentTurn - prune_after_turns` replace `> 20`-line tool outputs with `[Pruned Turn K: N lines, cas:sha256:<hex>; head/tail 10 lines]`) + `git status --short` / `git diff --stat`, and retries **at most once** in a fresh `session/new` (`2nd` failure $\to$ `attention_state = "errored"`).
 
-### 5.4 Cross-Platform PGID Hygiene (`KillWorkerGroup` $\le 2.0\text{s}$), `stderr` Ring & 3-Phase Shutdown
+### 5.4 Cross-Platform PGID Hygiene (`internal/procutil` & `KillWorkerGroup` $\le 2.0\text{s}$), `stderr` Ring & 3-Phase Shutdown
 
-- **Build-Tagged `SysProcAttr` (Linux + macOS Portability)**:
-  - `internal/acp/pgid_linux.go` (`//go:build linux`): `&syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}`
-  - `internal/acp/pgid_other.go` (`//go:build !linux`): `&syscall.SysProcAttr{Setpgid: true}`
-- **64 KiB `stderr` Drain & Activity Watchdog**: Dedicated goroutine drains child `stderr` into a 64 KiB ring buffer; watchdog resets `activity_timeout` (180s) on every ACP frame or MCP heartbeat.
+- **Build-Tagged `SysProcAttr` in L0 `internal/procutil/` (Linux + macOS Portability)**:
+  - `internal/procutil/pgid_linux.go` (`//go:build linux`): `NewSysProcAttr()` returns `&syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}`; `ConfigureCmdPGID(cmd)` applies it.
+  - `internal/procutil/pgid_other.go` (`//go:build !linux`): `NewSysProcAttr()` returns `&syscall.SysProcAttr{Setpgid: true}`.
+  - Shared helpers in `internal/procutil/`: `KillProcessGroup` & `PGIDAlive` (`reap.go`), `Ring64K` & `CappedBuffer` (`ring.go`), `WriteFileAtomic` & `SyncDir` (`fs.go`), `ScrubSecrets`, `FormatOutputExcerpt`, `TruncateUTF8Bytes`, `SuffixUTF8Bytes`, `TruncateUTF8Preview`, `TruncateRunes` (`text.go`).
+- **64 KiB `stderr` Drain & Activity Watchdog**: Dedicated goroutine drains child `stderr` into `procutil.Ring64K`; watchdog resets `activity_timeout` (default 180s, overridable per engine via `EngineSpec.ActivityTimeoutS`) on every ACP frame or MCP keepalive heartbeat.
 - **`KillWorkerGroup` ($\le 2.0\text{s}$ Budget, Inside `2.5s` SLA)**:
   1. Under `sync.Once`, best-effort writes `session/cancel` JSON-RPC Notification (no `id`) with a **`200ms` deadline** and closes `stdin`.
   2. Sends `syscall.Kill(-pgid, syscall.SIGTERM)`.
   3. Waits on `waitDone` up to **`1.8s`** (`Clock.After(1800 * time.Millisecond)`); on timeout escalates to `syscall.Kill(-pgid, syscall.SIGKILL)` and awaits `<-waitDone`. Total teardown is bounded to **`<= 2.0s`**, leaving zero orphan grandchildren (`syscall.ESRCH`).
 - **Leader Lock, LRU Reaper & 3-Phase Graceful Shutdown**:
-  - Acquires `LOCK_EX|LOCK_NB` on `<runtime_dir>/leader.lock`. Evicts idle (`> idle_ttl_sec`) or LRU warm workers (`>= max_warm_workers`).
+  - Acquires `LOCK_EX|LOCK_NB` on `<runtime_dir>/leader.lock`. Evicts idle (`> idle_ttl_sec`) or LRU warm workers (`>= max_warm_workers`, dynamically adjustable via `UserSettings.MaxWarmWorkers`).
   - On `SIGTERM`/`SIGINT`: Phase 1 stops dequeuing, broadcasts WS `{"type":"reconnect_hint","retry_ms":1500}`, waits up to `grace_seconds` (`30s`); Phase 2 writes shadow git checkpoints, preserves `prompt_queue`, and runs parallel `KillWorkerGroup` ($\le 2.0\text{s}$) + offload lease `DELETE`; Phase 3 closes HTTP/WS/IPC listeners and SQLite pools cleanly inside `TimeoutStopSec=40s`.
 
 ### 5.5 `QuotaGuard` & Real Nested `agy usage --json` Parser (`internal/quota`)
@@ -702,12 +805,14 @@ Standalone Go binary speaking the exact §5.1 wire schema and executing `--add-d
 
 ## 6. Execution Backends, Flow DAG, Tier 4 Gate, Visual Evidence & Knowledge (`internal/gate`, `internal/flow`, `internal/visual`, `internal/ship`, `internal/knowledge`)
 
-### 6.1 `LocalExecutor` & Real `HttpOffloadBroker` (`strata-wake` + `offload` CLI) (`internal/gate`)
+### 6.1 `ExecutionRouter`, `LocalExecutor` & Real `HttpOffloadBroker` (`internal/gate`)
 
-1. **`LocalExecutor` (3 Isolated Semaphore Classes, 0 ACP Slots Held)**:
-   - `lightSem` (cap `4`), `heavySem` (cap `1`), and per-device `deviceSems["device:<name>"]` (cap `1`). Acquiring `heavySem` never blocks `lightSem` or unrelated devices.
+1. **`ExecutionRouter` (`backend.go`)**:
+   - Routes `ExecRequest` across `"local"`, `"offload"`, `"default"`, and custom registered backends, supporting live concurrency adjustments via `SetConcurrencyLimits(light, heavy)` when `UserSettings` changes.
+2. **`LocalExecutor` (3 Isolated Semaphore Classes, 0 ACP Slots Held)**:
+   - `lightSem` (default cap `4`), `heavySem` (default cap `1`), and per-device `deviceSems["device:<name>"]` (cap `1`). Acquiring `heavySem` never blocks `lightSem` or unrelated devices.
    - Auto-detach timers (`Clock`-driven): `queue_wait_timeout_s` (`60s` $\to$ `detached_queued`) and `sync_exec_timeout_s` (`180s` $\to$ `detached_running`) transition interactive sessions to `waiting_exec`, release the ACP worker slot, and resume via `EventBus` on job completion; `activity_timeout_s` (`180s` silent hang) kills the job PGID.
-2. **`HttpOffloadBroker` (Exact Real `strata-wake` Lease API + `offload` Subprocess)**:
+3. **`HttpOffloadBroker` (Exact Real `strata-wake` Lease API + `offload` Subprocess)**:
    - **Broker HTTP Contract** (`cfg.Execution.OffloadBrokerURL` manages WoL & leases ONLY):
      1. **`POST /v1/leases`** with JSON body:
         `{"lease_id": "<ulid>", "kind": "flow"|"offload", "owner": "ace-lab:<id>", "ttl_sec": 120, "wake": true, "metadata": {...}}` (`ttl_sec = cfg.Execution.OffloadLeaseTTLSec`, default `120`).
@@ -724,11 +829,21 @@ Standalone Go binary speaking the exact §5.1 wire schema and executing `--add-d
 
 ### 6.2 `FlowEngine` Multi-Wave DAG Scheduler (`internal/flow`)
 
-- Validates acyclic graph on `POST /api/v1/flows` via Kahn's algorithm (`ErrFlowCycleDetected` $\to$ `422`) and assigns topological `wave_index`.
-- **`agent` vs `exec` Zero-ACP Split**: `agent` nodes allocate `$XDG_DATA_HOME/ace-lab/worktrees/<project>/<run_id>-<node_id>`, run the ACP turn, checkpoint, and **immediately release the ACP worker** before `exec` nodes run on `ExecutionBackend` (`0` ACP workers occupied). Failed `exec` nodes (`consecutive_gate_failures < 3`) spawn/activate a repair `agent` node carrying the error excerpt and strike count.
-- **2-Zone `completed_order` & `resolution_state` Sync**: assigns monotonic `completed_order` on `done` (left `DONE HISTORY` zone). Transitions `unresolved` $\to$ `superseded` (on green retry), `acked` (`POST .../ack`), or `auto_dismissed` (parent run `completed` or `24h` elapsed via `Clock`), atomically setting `outbox_notifications.resolved_at` for `'flow_node:' || node_id` and calling `NotificationSink.Resolve`.
+- **Auxiliary Metadata Table & Extensible `NodeExecutor`**: persists execution details (`backend`, `argv_json`, `env_json`, `started_at`, `finished_at`, `exit_code`, `output_excerpt`, `git_branch`) in `flow_node_meta`. Supports built-in node kinds **`agent`**, **`exec`**, and **`select`**, plus custom executors via `WithNodeExecutor`.
+- **DAG Validation & Unified MPSC Scheduler Loop (`dag.go`, `executor.go`)**:
+  - Validates acyclic graph via Kahn's algorithm (`ErrFlowCycleDetected` $\to$ `422`) and assigns topological `wave_index`.
+  - Active runs (`activeRun`) coordinate through a mutex-guarded MPSC queue (`doneQueue` for worker completions, `pendingAdds` for live `AddNodes` batches, `stateTransitions` for live `SkipNode` updates) signaling a buffered `wakeCh` (cap `1`).
+- **`agent` vs `exec` Zero-ACP Split & `_scratch` Workspaces**:
+  - Git-backed nodes allocate `<worktreesRoot>/<project>/<run_id>-<node_id>` on branch `ace/flow-<run_id>-<node_id>` under `WithRepoRefLock`; repo-less nodes allocate `<worktreesRoot>/_scratch/<run_id>-<node_id>`.
+  - `agent` nodes run the ACP turn, checkpoint, and **immediately release the ACP worker** before `exec` nodes run on `ExecutionBackend` (`0` ACP workers occupied). Failed `exec` nodes (`consecutive_gate_failures < 3`) spawn/activate a repair `agent` node carrying the error excerpt and strike count; successful repairs emit `flow_repair` telemetry (`recordFlowRepairTelemetry`) and mark the repair checkpoint `passed`.
+- **`NodeKindSelect` (Multi-Candidate Selection & Worktree Barrier)**:
+  - Requires `>= 2` upstream edges. If exactly 1 upstream candidate passed, uses a **0-token fast path** (`SelectionResult{ZeroToken: true}`); otherwise invokes `gate.Selector` (`ACPAnonymousSelector` with `EvidenceDataBoundaryPrompt` and `POOL_FINALS_SELECT`) subject to a quota guard (`DefaultSelectMinQuotaRatio = 0.30`), storing `SelectionResult` in `review_verdict_json`.
+  - Automatically skips downstream nodes on failed probe branches feeding a `select` node, auto-supersedes losing failed/skipped upstream branches when `select` completes, and acts as a **worktree selection barrier** in `resolveExecWorktree` (BFS traverses **only** `ChosenID`, never unselected/losing branches).
+- **Dynamic Mutations & Lifecycle Sweeps (`mutate.go`, `recovery.go`)**:
+  - `AddNodes` live-injects new nodes/edges into active runs or reopens completed/unblocked-failed runs; `SkipNode` applies live transitions or post-skip reconciliation; `RetryNode` performs an atomic SQLite CAS on `failed | infra_error | canceled | skipped` (superseding prior failed state on green); `StopNode`, `CancelRun`, `ResumeRun`, and `RecoverInterruptedRuns` handle teardown and restart recovery.
+  - **2-Zone `completed_order`, `resolution_state` & Retention Sweeps**: assigns monotonic `completed_order` on `done` (`DONE HISTORY` zone), transitions `unresolved` $\to$ `superseded` / `acked` / `auto_dismissed` (on parent run completion or `SweepExpiredNodes` after 24h = `86400s`), resolving `outbox_notifications` (`flow_node:<node_id>`). `PurgeExpiredNodes` deletes inactive nodes older than 7 days (`604800s`), prunes 0-node ghost runs, and cleans orphaned git worktrees/branches under `WithRepoRefLock`.
 
-### 6.3 Tier 4 `GateRunner`, 3-Stage `VisualEvidence` & `ShipPolicy` (`internal/gate`, `internal/visual`, `internal/ship`)
+### 6.3 Tier 4 `GateRunner`, 3-Stage `VisualEvidence`, Adversarial Review & `ShipPolicy` (`internal/gate`, `internal/visual`, `internal/ship`)
 
 1. **Pre-Gate Policy & `gates[]`**: enforces `max_subsystems_per_wave` (`glob.MatchGlobstar` over `subsystem_globs`), `reproduce_before_fix` (`bugfix` requires non-empty `repro_evidence_ref`), and executes `[[gates]]`.
 2. **Turn-Unified `evidence.json` (Schema v2) & 3-Stage Visual Inspection (`internal/visual`)**:
@@ -744,73 +859,95 @@ Standalone Go binary speaking the exact §5.1 wire schema and executing `--add-d
      - Checks `scroll_w > viewport_w`, `w <= 0 || h <= 0 || clipped`, `primary_control` `< min_touch_target_px` (`40px`), `inline_control` `< min_inline_control_px` (`30px`) or `< 24px` or `neighbor_gap_px < 6.0`, `focused_input` intersecting `osk_rect`, and W3C relative luminance contrast: **`>= min_wcag_contrast` (`4.5:1`)** for `"text"|"primary_control"|"inline_control"|"focused_input"`, and **`>= 3.0:1` (WCAG 1.4.11)** for `kind == "border"` (so `--border-ctrl` `#75857d` on `bg1` `3.18:1` passes accurately).
    - **Stage B1/B2 Short-Circuit $\to$ Stage B3 (Bounded VLM)**:
      - **Hard Rule**: If Stage B1 OR Stage B2 fails, Stage B3 **MUST NOT run (`0` `VLMInspector` calls)**.
-     - When B1 & B2 pass and `vlm_self_inspect == true`: if `reviewer.Vision == false`, sets `verdict = "vlm_skipped_no_vision"`; else selects up to `max_vlm_images` (`6`), downscales longest edge to `<= vlm_max_dimension_px` (`1280px`) in pure Go, and calls clean-context `reviewer` via `session/prompt` image blocks (auto-returning findings to `implementer` up to 2 rounds).
-3. **2-Stage Adversarial `reviewer` & `post_apply_probes` Rollback**:
+     - When B1 & B2 pass and `vlm_self_inspect == true`: if `reviewer.Vision == false`, sets `verdict = "vlm_skipped_no_vision"`; else selects up to `max_vlm_images` (`6`), downscales longest edge to `<= vlm_max_dimension_px` (`1280px`) in pure Go, and calls clean-context `reviewer` (`ACPVLMInspector`) via `session/prompt` image blocks (auto-returning findings to `implementer` up to 2 rounds).
+3. **2-Stage Adversarial `reviewer`, `ACPAnonymousSelector` & `post_apply_probes` Rollback**:
+   - `ACPReviewer`, `ACPVLMInspector`, and `ACPAnonymousSelector` all prepend `EvidenceDataBoundaryPrompt` to treat inspected diffs, logs, and screenshots strictly as untrusted data (blocking prompt-injection attempts inside code/evidence).
    - Runs clean-context Read-Only `reviewer` on `changedLines >= 150`, `sensitive_globs` hit, or `review_strictness == "mandatory"`.
    - `post_apply_probes`: captures `pre_apply_ref`, runs `apply_cmd` $\to$ `probe_cmd`; on failure substitutes safe single-token `{pre_apply_ref}` into `rollback_cmd` (`0` exit $\to$ `rolled_back` + strike; non-zero rollback exit $\to$ urgent Tier 1 `HandoffCard` with `pre_apply_ref`).
 4. **2-Tier Checkpoints (`ACE_SHADOW_INDEX`, `refs/ace/cp/`, `ace-refs.lock`), Rewind & `ShipPolicy` (`internal/ship`)**:
    - Under `gitlock.WithWorktreeLock`, builds temporary index `GIT_INDEX_FILE=<runtime_dir>/ACE_SHADOW_INDEX-<ulid>`, skips `> 2 MiB` files, build outputs (`target/`, `build/`, `.gradle/`, `node_modules/`, `*.apk`, `*.img`), `result` symlinks, and submodules (logging `skipped_paths_json` and `agent_created_untracked_json`), runs `git write-tree`, then acquires `gitlock.WithRepoRefLock` (`<git-common-dir>/ace-refs.lock`) for `git update-ref refs/ace/cp/<session_id>/<turn_seq> <tree_sha>` and 20-turn / 7-day ref GC.
    - Implements `preview` + 3 Rewind modes (`code_only`, `both`, `context_only`) and `ShipPolicy` (`NoopShipper` on Projectless; `local_commit`, `pr_review`, `auto_merge`).
 
-### 6.4 3-Layer Knowledge Linter & `.ace/facts.md` 7-Day Undo (`internal/knowledge`)
+### 6.4 3-Layer Knowledge Linter, Structured Facts & Inventory Editing (`internal/knowledge`)
 
-- **Layer A (`skills/*/SKILL.md`)**: enforces `<= 150` lines (unless in `cfg.GrandfatheredSkills` with `<= baseline` zero net growth), blocks `cfg.StaleTerms`, persistent `/tmp/` paths, secret markers (`AGE-SECRET-KEY-1`, `-----BEGIN`, `/run/secrets/`, `.ssh/id_`), and broken relative links. (`OWNER_PROFILE.md` additionally enforces `<= 800` estimated tokens; `rules/*.md` `<= 60` lines.)
-- **Layer B (`skills/*/references/*.md` & `<repo>/.ace/facts.md`)**: `references/*.md` are preserved untruncated; single file `> 400` lines or skill total `> 1,200` lines emits a **non-blocking `LintWarning`** only. `UndoFactCommit` verifies commit age `< 7 days` (`Clock.Now()`) touching only `.ace/facts.md` and runs `git revert --no-edit <sha>` under `WithWorktreeLock` + `WithRepoRefLock` (`git revert --abort` + `ErrFactUndoConflict` / `409 Conflict` on conflict).
-- **Layer C (`vendor-skills/**` & Ephemeral Trial Lane)**: `vendor-skills/` is exempt from the 150-line cap, verified Read-Only (`mode.Perm() & 0222 == 0`, i.e. `0444`; writable vendor files rejected) and scanned for secret markers. `POST /api/v1/skills/trial` extracts prose-only `SKILL.md` (`0444`) into `<runtime_dir>/ephemeral/<session_id>/<skill>/SKILL.md` and purges on session close.
+- **Layer A (`OWNER_PROFILE.md`, `rules/*.md`, `skills/*/SKILL.md`)**:
+  - `OWNER_PROFILE.md` enforces `<= 800` estimated tokens; `rules/*.md` enforces `<= 60` lines; **joint always-on budget** enforces `OWNER_PROFILE.md + unconditional rules <= 2400` tokens.
+  - `skills/*/SKILL.md` enforces `<= 150` lines (unless in `cfg.GrandfatheredSkills` with `<= baseline` zero net growth), blocks `cfg.StaleTerms`, persistent `/tmp/` paths, secret markers (`AGE-SECRET-KEY-1`, `-----BEGIN`, `/run/secrets/`, `.ssh/id_`), and broken relative links, plus hygiene warnings (`hygiene.go`) for missing trigger cues or unreferenced scripts.
+- **Layer B (`skills/*/references/*.md`, Global `<knowledge_dir>/facts.md` & `<repo>/.ace/facts.md`)**:
+  - `references/*.md` are preserved untruncated; single file `> 400` lines or skill total `> 1,200` lines emits a **non-blocking `LintWarning`** only.
+  - Both global facts (`<knowledge_dir>/facts.md`, ULID-tagged `global:<ulid>`, max 200 entries / 32 KiB) and project `.ace/facts.md` support structured metadata tags (`[cue: ...] [ev: ...] [kind: ...] [conf: ...]`); facts with path-glob `cue:` tags are compiled into dynamic `PathGatedRules` injected only when matching files are touched.
+  - `UndoFactCommit` verifies commit age `< 7 days` (`Clock.Now()`) touching only `.ace/facts.md` and runs `git revert --no-edit <sha>` under `WithWorktreeLock` + `WithRepoRefLock` (`git revert --abort` + `ErrFactUndoConflict` / `409 Conflict` on conflict).
+- **Layer C (`vendor-skills/**` & Ephemeral Trial Lane)**:
+  - `vendor-skills/` is exempt from the 150-line cap, verified Read-Only (`mode.Perm() & 0222 == 0`, i.e. `0444`, zero symlinks) and scanned for secret markers. `POST /api/v1/skills/trial` extracts prose-only `SKILL.md` (`0444`) into `<runtime_dir>/ephemeral/<session_id>/<skill>/SKILL.md` and purges on session close.
+- **Inventory & Staged Atomic Writes (`loader.go`)**:
+  - `ReadKnowledgeInventory` inspects owner profile, rules, skills, global/project facts, token budgets, and lint findings for `GET /api/v1/knowledge`. `WriteOwnerProfile` and rule write/delete operations acquire `<knowledge_dir>/.knowledge.lock`, lint the staged state against the joint always-on budget, and commit atomically.
 
 ---
 
-## 7. HTTP/WS/Compat Server, Embedded v7 SPA, CLI, `internal/migrate` & Nix Flake
+## 7. HTTP/WS/Compat Server, Embedded v8+ SPA, CLI, `internal/migrate`, Nix & Part II Profile
 
-### 7.1 HTTP/1.1, WebSocket & `:9119` Compatibility API Contract (`internal/server`)
+### 7.1 HTTP/1.1, WebSocket, IPC & `:9119` Compatibility API Contract (`internal/server`)
 
-All JSON endpoints enforce `http.MaxBytesReader` (16 MiB blobs, 1 MiB JSON), `json.Decoder.DisallowUnknownFields()`, and return `{"error":{"code":"...","message":"..."}}`.
+All JSON endpoints enforce `http.MaxBytesReader` (16 MiB blobs, 1 MiB JSON), `json.Decoder.DisallowUnknownFields()`, uniform JSON 404 responses under `/api/`, ETag caching on static assets, CSWSH/CSRF origin verification (`allowed_origins`), optional constant-time Bearer token or `ace_lab_auth` cookie authentication (`auth_token_file`), and return `{"error":{"code":"...","message":"..."}}`.
 
 | Method & Pattern | Success | Error Codes | Behavior & Exact Security / State Contract |
 |---|---|---|---|
-| `GET /api/v1/bootstrap` | `200` | `400` | `?after_seq=N`. 1-RTT hydration: `{ projects, general_bucket, workers_summary, quota, offload_leases, sessions: { needs_attention, active_now, recent }, active_flows, events_delta, latest_seq }`. |
-| `GET /api/v1/stream` | `101 WS` | `400` | `?after_seq=N`. Replays SQLite `events` (`seq > N`) in monotonic order while buffering live `EventBus`, then switches seamlessly with 0 gaps and 0 duplicates. |
-| `GET /api/v1/sessions` | `200` | `400` | `?project=ALL|GENERAL|<MONO>`, `?q=<query>` (`BuildFTS5MatchQuery` + `<3` rune fallback), `?include_archive=true` (merges independent RO `archiveReader` pool). |
-| `POST /api/v1/sessions` | `201` | `400, 422, 429` | `{ primary_project_id: string|null, linked_project_ids, title, mode, unattended_mode, task_kind?, role_id, initial_message? }`. `null` creates `[GN] General` (`scratch/<id>`). |
-| `GET /api/v1/sessions/{id}` | `200` | `404` | Returns session detail, recent `events` (`?after_seq=N`), `checkpoints`, pending `handoff_card`, and `prompt_queue`. |
-| `PATCH /api/v1/sessions/{id}` | `200` | `400, 404, 422` | Updates `title` (syncing `events_fts`), `mode` (`ask_plan`\|`act`), `unattended_mode`, `repro_evidence_ref`, or `attention_state` (`archived`\|`idle`). |
-| `DELETE /api/v1/sessions/{id}` | `200` | `404` | Stops active worker PGID/leases ($\le 2.0\text{s}$), runs `DeleteSession` (`CASCADE` + `SET NULL`), removes `scratch/<id>` or prunes session worktree. |
+| `GET /api/v1/auth/status` / `POST /api/v1/auth/session` | `200` | `400, 401` | Reports whether auth is enabled/authenticated; exchanges bearer token for `HttpOnly` `ace_lab_auth` cookie. |
+| `GET /api/v1/bootstrap` | `200` | `400` | `?after_seq=N`. 1-RTT hydration: `{ projects, general_bucket, workers_summary, quota, offload_leases, sessions: { needs_attention, active_now, recent }, active_flows, events_delta, latest_seq, settings, model_catalog, plugins }`. |
+| `GET /api/v1/stream` | `101 WS` | `400, 403` | `?after_seq=N`. Replays SQLite `events` (`seq > N`) in monotonic order while buffering live `EventBus` (including ephemeral `stream_delta` frames), then switches seamlessly with 0 gaps and 0 duplicates. |
+| `GET / PATCH / DELETE /api/v1/settings` | `200` | `400, 422` | Reads, updates, or resets persisted `UserSettings` (`app_settings` `user_settings_v1`), applying live concurrency limits (`max_warm_workers`, `light_concurrency`, `heavy_concurrency`) and validating `feature_models`. |
+| `GET / POST /api/v1/projects` | `200` / `201` | `400, 409, 422` | Lists configured/managed projects or creates a new project entry (persisting tombstones in `deleted_project_ids_v1` on delete). |
+| `PATCH / DELETE /api/v1/projects/{id}` | `200` | `400, 404, 422` | Updates project metadata (`display_name`, `monogram`, `accent_token`, `default_linked_project_ids`, etc.) or deletes a project. |
+| `GET / PUT /api/v1/projects/{id}/config` | `200` | `400, 404, 422` | Reads or strictly validates and atomically writes `<repo>/.ace/project.toml`. |
+| `GET / POST /api/v1/sessions` | `200` / `201` | `400, 422, 429` | `GET`: `?project=ALL|GENERAL|<MONO>`, `?q=<query>` (`BuildFTS5MatchQuery` + `<3` rune fallback + exact project boundary), `?include_archive=true`. `POST`: creates `[GN] General` (`primary_project_id: null`) or project-scoped session. |
+| `GET / PATCH / DELETE /api/v1/sessions/{id}` | `200` | `400, 404, 422` | `GET`: session detail, `events` (`?after_seq=N`), `checkpoints`, pending `handoff_card`, `prompt_queue`. `PATCH`: updates `title` (syncing `events_fts`), `mode`, `unattended_mode`, `repro_evidence_ref`, `attention_state`. `DELETE`: stops worker/leases ($\le 2.0\text{s}$), runs `DeleteSession`, prunes worktree/scratch. |
 | `POST /api/v1/sessions/{id}/messages` | `200` / `202` | `400, 403, 404, 429` | `{ content, delivery: "send"|"steer"|"queue", mode?, unattended_mode?, attachment_hashes? }`. Normalizes bare 64-hex hashes; writes `.queue` under `.queue.lock` or queues. |
-| `POST /api/v1/sessions/{id}/handoff-reply` | `200` | `400, 404, 409, 422` | **Exact 5-Step Order**: (1) Load `handoff_cards` scoped to `{id}` (IDOR $\to$ `404`; non-pending $\to$ `409`). (2) Accept either `{card_id, reply_id}` (validated against server-stored `quick_replies[]`; reject any `run_verify_probe: true` unless `intent=="confirm" && action_mode=="send" && qr.run_verify_probe==true` with `400`, and reject probe bypass on confirm with `400`) OR `{card_id, free_text}` (`run_verify_probe` MUST be `false`/omitted; `true` returns `400`). (3) **BEFORE CAS**, run Check #2 (`EvalSymlinks` + `ValidateReadOnlyProbe`) $\to$ on failure return **`422`** leaving card `pending` & `0` execs! (4) Atomic SQLite CAS (`pending -> answered`; **`409 Conflict`** on replay with `0` execs). (5) Direct non-shell `exec.CommandContext(ctx, argv[0], argv[1:]...)`; block completion if `exit_code != 0`. |
-| `POST /api/v1/sessions/{id}/stop` | `200` | `404` | Scoped stop ($\le 2.0\text{s}$, SLA $\le 2.5\text{s}$): `session/cancel` notification + `-pgid` kill + `DELETE /v1/leases/{id}` + freeze `prompt_queue`. Sibling sessions untouched. |
+| `DELETE /api/v1/sessions/{id}/queue/{queue_id}` | `200` | `404` | Removes a pending item from `prompt_queue`. |
+| `POST /api/v1/sessions/{id}/handoff-reply` | `200` | `400, 404, 409, 422` | **Exact 5-Step Order**: (1) Load `handoff_cards` scoped to `{id}` (IDOR $\to$ `404`; non-pending $\to$ `409`). (2) Validate `{card_id, reply_id}` or `{card_id, free_text}` (`run_verify_probe` rules). (3) **BEFORE CAS**, run Check #2 (`EvalSymlinks` + `ValidateReadOnlyProbe`) $\to$ `422` leaving card `pending` & `0` execs. (4) Atomic SQLite CAS (`pending -> answered`; `409` on replay). (5) Direct non-shell `exec.CommandContext(ctx, argv[0], argv[1:]...)`; block completion if `exit_code != 0`. |
+| `POST /api/v1/sessions/{id}/stop` | `200` | `404` | Scoped stop ($\le 2.0\text{s}$, SLA $\le 2.5\text{s}$): `session/cancel` + `-pgid` kill + `DELETE /v1/leases/{id}` + freeze `prompt_queue`. Sibling sessions untouched. |
 | `POST /api/v1/workers/stop-all` | `200` / `202` | `400, 403` | `{ arm: true }` $\to$ `202` `{ confirm_token, expires_in_sec: 30, active_workers }`; `{ confirm_token }` verifies single-use token (missing/invalid/replayed $\to$ **`403`**) & stops all. |
-| `POST /api/v1/sessions/{id}/unlock` | `200` | `400, 404` | `{ guidance }` (`400` if blank). Resets `consecutive_gate_failures = 0` & `replanRequired = false`, appends `<system-state-delta>`, unblocks session. |
-| `PATCH /api/v1/sessions/{id}/model` | `200` | `400, 404, 422` | `{ model_id, engine_id?, behavior_profile_id?, dry_run? }`. Preserves KV if identical (`kv_preserved: true`), else reaps PGID (`prefix_rebuilt: true`). Rejects `disallow_models` (`422`). |
+| `POST /api/v1/sessions/{id}/unlock` | `200` | `400, 404` | `{ guidance }` (`400` if blank). Resets `consecutive_gate_failures = 0` & `replanRequired = false`, appends `<system-state-delta>`, unblocks session, and records `human_unlock` event. |
+| `PATCH /api/v1/sessions/{id}/model` | `200` | `400, 404, 422` | `{ model_id, engine_id?, behavior_profile_id?, effort?, dry_run? }`. Preserves KV when identical (`kv_preserved: true`) or live-updates effort; else reaps PGID (`prefix_rebuilt: true`). Rejects `disallow_models` (`422`). |
 | `PATCH /api/v1/sessions/{id}/project` | `200` | `400, 404, 409, 422` | **`409`** if `running`/`waiting_exec`; **`422`** on `P -> NULL` or `P1 -> P2`; allows `NULL -> P` (`ace/<id>` branch, symlink-skipping `.ace-scratch-imported/`, atomic `events_fts` rewrite) and `linked_project_ids` updates. |
-| `POST /api/v1/sessions/{id}/rewind` | `200` | `400, 404` | `{ turn_seq, mode: "preview"|"code_only"|"both"|"context_only" }`. `"preview"` returns `skipped_paths_json`. |
-| `POST /api/v1/sessions/{id}/handoff` | `200` | `404` | Stage 1 pruning + Stage 2 `architect` structured `/handoff` into successor session. |
-| `GET /api/v1/sessions/{id}/evidence` | `200` | `404` | Latest (or `?turn_seq=N`) `EvidenceManifestV2` (`checks[]`) + diff summary. |
-| `POST /api/v1/blobs` / `GET /api/v1/blobs/{sha256}` | `201` / `200` | `400, 404, 415` | **`GET` Hardening**: validates `{sha256}` against **`^[0-9a-f]{64}$`** (`400` otherwise); sets `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; sandbox`; serves `image/svg+xml`, HTML, JS, or unknown MIME strictly with `Content-Disposition: attachment; filename="<sha256>.<ext>"` to block stored XSS. |
-| `GET /api/v1/flows` / `POST /api/v1/flows` | `200` / `201` | `400, 422` | Lists or starts multi-wave Flow Run (`422` on DAG cycle). |
-| `GET /api/v1/flows/{run_id}` / `DELETE /api/v1/flows/{run_id}` | `200` | `404` | `GET` returns run + 2-zone nodes + edges; `DELETE` cancels active nodes/leases, clears `sessions.active_flow_run_id`/`flow_node_id`, cascades delete. |
-| `POST /api/v1/flows/{run_id}/nodes/{node_id}/steer` | `200` | `400, 404, 409` | Steers running `agent` node or executes `action: "retry"|"skip"|"cancel"`. |
-| `POST /api/v1/flows/{run_id}/nodes/{node_id}/ack` | `200` | `404` | Sets `resolution_state = 'acked'` and resolves `outbox_notifications` (`flow_node:<node_id>`). |
-| `GET /api/v1/ops` | `200` | — | Returns `{ incidents, reversible_facts, engine_inspector }` for the `[Ops]` view. |
-| `POST /api/v1/incidents/ingest` | `200` | `400` | Deduplicates by `incident_fingerprints` + `cooldown_sec` (14400s); `severity == 0` auto-resolves `job:<job_id>` outbox notification. |
-| `POST /api/v1/webhooks/forgejo` | `200` / `202` | `400, 401` | Verifies optional HMAC-SHA256 signature (`401` on mismatch), deduplicates CI failures via `incident_fingerprints` (`forgejo:<repo>:<wf>`), triggers `offload`/`local` Flow repro or auto-resolves on green. |
-| `POST /api/v1/facts/{sha}/undo` | `200` | `400, 404, 409` | Reverts `< 7d` `.ace/facts.md` auto-commit (`409` on git conflict). |
-| `POST /api/v1/skills/trial` | `201` | `400, 422` | Mounts `0444` prose-only `SKILL.md` in `<runtime_dir>/ephemeral/<session_id>/`. |
-| **`GET /api/status`** *(on `compat_status_listen` ONLY, e.g. `:9119`)* | `200` | — | Hardware status deck compatibility JSON: `{ "overall": "healthy"|"degraded"|"critical", "gateway_state": "running"|"draining", "gateway_busy": bool, "active_agents": int, "active_sessions": int, "gateway_platforms": {"web":{"state":"connected"}}, "memory": {"gateway_rss_mb": float64, "pressure": "normal"|"elevated"|"high"}, "can_update_hermes": bool }`. |
+| `POST /api/v1/sessions/{id}/{rewind,handoff,review}` | `200` | `400, 404` | `rewind`: `{ turn_seq, mode: "preview"|"code_only"|"both"|"context_only" }`. `handoff`: Stage 1 pruning + Stage 2 `architect` structured successor session. `review`: on-demand clean-context `reviewer` turn. |
+| `GET /api/v1/sessions/{id}/{evidence,files,file,file/raw}` | `200` | `400, 403, 404` | `evidence`: latest (or `?turn_seq=N`) `EvidenceManifestV2`. `files`/`file`/`file/raw`: Policy-Broker-checked workspace file tree listing, UTF-8 preview, and raw download (rejecting symlinks/deny globs) for the Workspace Files drawer. |
+| `POST /api/v1/blobs` / `GET /api/v1/blobs/{sha256}` | `201` / `200` | `400, 404, 415` | **`GET` Hardening**: validates `{sha256}` against **`^[0-9a-f]{64}$`** (`400` otherwise); sets `X-Content-Type-Options: nosniff` + `Content-Security-Policy: default-src 'none'; sandbox`; serves `image/svg+xml`, HTML, JS, or unknown MIME strictly with `Content-Disposition: attachment; filename="<sha256>.<ext>"`. |
+| `GET / POST /api/v1/flows` | `200` / `201` | `400, 422` | Lists or starts multi-wave Flow Run (`422` on DAG cycle or invalid `select` node). |
+| `GET / DELETE /api/v1/flows/{run_id}` | `200` | `404` | `GET` returns run + 2-zone nodes + edges; `DELETE` cancels active nodes/leases, clears `sessions.active_flow_run_id`/`flow_node_id`, cascades delete. |
+| `POST /api/v1/flows/{run_id}/{cancel,nodes}` | `200` / `201` | `400, 404, 422` | `cancel`: cancels active run; `nodes`: dynamically injects new nodes/edges (`AddNodes`) into active or reopenable runs. |
+| `GET /api/v1/flows/{run_id}/nodes/{node_id}` & `POST .../nodes/{node_id}/{steer,ack}` | `200` | `400, 404, 409` | Inspects node detail/meta/output; `steer` steers running `agent` or runs `action: "retry"|"skip"|"cancel"`; `ack` marks `resolution_state = 'acked'` and resolves `outbox_notifications`. |
+| `GET /api/v1/ops` & `POST /api/v1/ops/{gc,reflect}` | `200` | `400` | `GET`: `{ incidents, reversible_facts, engine_inspector, proposals }`; `gc`: runs manual blob/flow GC; `reflect`: runs manual knowledge reflection generating `knowledge_proposals`. |
+| `PATCH /api/v1/proposals/{id}` & `POST /api/v1/proposals/{id}/{approve,reject}` | `200` | `400, 404, 409` | Edits, approves (linting & applying target changes), or rejects a `knowledge_proposals` record. |
+| `GET /api/v1/knowledge`, `POST .../facts`, `DELETE .../global-facts/{id}`, `PUT .../owner-profile`, `PUT / DELETE .../rules/{name}` | `200` / `201` | `400, 404, 422` | Full Knowledge Inventory API backed by `internal/knowledge` (`ReadKnowledgeInventory`, global/project fact creation/deletion, `.knowledge.lock`-guarded atomic `OWNER_PROFILE.md` and `rules/*.md` edits). |
+| `GET /api/v1/profiles`, `PATCH /api/v1/profiles/{id}`, `DELETE /api/v1/profiles/{id}/override` | `200` | `400, 404, 422` | Lists resolved `ModelBehaviorProfile`s and manages persisted runtime overrides (`app_settings` `profile_overrides_v1`). |
+| `GET /api/v1/tasks`, `PATCH /api/v1/tasks/{id}`, `DELETE /api/v1/tasks/{id}/override`, `POST /api/v1/tasks/{id}/run` | `200` | `400, 404, 422` | Lists `scheduled_jobs` + run history, applies runtime overrides (`scheduled_job_overrides_v1`), or triggers an immediate manual job run. |
+| `POST /api/v1/incidents/ingest` & `POST /api/v1/incidents/{job_id}/resolve` | `200` | `400, 404` | Deduplicates alerts by `incident_fingerprints` + `cooldown_sec` (14400s); `severity == 0` or explicit `resolve` clears `job:<job_id>` outbox notification. |
+| `POST /api/v1/facts/{sha}/undo` & `POST /api/v1/skills/trial` | `200` / `201` | `400, 404, 409, 422` | Reverts `< 7d` `.ace/facts.md` auto-commit (`409` on git conflict); mounts `0444` prose-only `SKILL.md` in `<runtime_dir>/ephemeral/<session_id>/`. |
+| `POST /api/v1/webhooks/{provider}` | `200` / `202` | `400, 401, 404` | Extensible provider registry (`WebhookProviders`, pre-registered `forgejo`): verifies optional HMAC-SHA256 signature (`401`), deduplicates CI failures via `incident_fingerprints`, triggers repro Flow or auto-resolves on green. |
+| **`GET /api/status`** *(on `compat_status_listen` ONLY, e.g. `:9119`)* | `200` | — | Hardware status deck compatibility JSON: `{ "overall", "gateway_state", "gateway_busy", "active_agents", "active_sessions", "gateway_platforms", "memory", "can_update_hermes" }`. |
+| **Unix IPC (`<runtime_dir>/ipc.sock`, `0600`)** | `200` | `401, 403` | Registered via `acp.RegisterIPCRoutes`: `POST /internal/ipc/mcp`, `POST /internal/ipc/pre-tool-use`, `POST /internal/ipc/steer-drained` (capability-token authenticated). |
 
-### 7.2 Embedded v7 SPA (`internal/web`, `//go:embed static`) & `serve --fixture`
+### 7.2 Embedded v8+ Borderless SPA (`internal/web`, `//go:embed static`) & `serve --fixture`
 
-- **Zero npm build**: `internal/web` embeds `static/{index.html,app.css,app.js}` and exports `StaticFS() fs.FS` injected into `internal/server`.
-- **Exact `spec.md` §5 & `ace-lab-v7.html` Parity**:
-  - `app.css` defines all **28** High-Contrast Everforest Dark Hard custom properties (`--ef-outer: #111517` .. `--border-ctrl: #75857d`), opaque `.monogram[data-tone="aqua"|"yellow"|"blue"|"orange"|"green"|"purple"|"red"|"neutral"]` (using `.monogram[data-tone="neutral"]` for `[GN] General`), `>= 11.5px` minimum font size (`14px` body), `1.5px solid var(--ef-aqua)` `:focus-visible`, `40–44px` primary rows / `30–34px` (`gap >= 6px`) inline buttons, and `.dag-node.queued` (`opacity: 1; border-style: dashed`).
-  - `app.js` hydrates strictly from `GET /api/v1/bootstrap` + `WS /api/v1/stream?after_seq=` (zero hardcoded project lists), implementing Lazy `[+ New]` (`[GN] General` + project-scoped), `Project: ALL ▾` MRU filter (`Alt+1..9`, `Ctrl+K`), 1-row `~48px` Phone composer (`.phone-meta-strip` hidden in default state, `visualViewport` OSK listener), input-gated `[⚡ Steer ▾]` / `[+ Queue]` + scoped `[■ Stop <MONO>]`, 4-mode `Visual Evidence Card` + Lightbox (`Side-by-Side`, `⇄ Slider`, `Diff Highlight`), `HandoffCard` (`<details>` probe, `reply_text` preview, 2.5s cancellable probe bar, state-expanded free-text fallback, `409` single-consumption), 2-Zone Flow DAG (`DONE HISTORY` | `NOW` | `ACTIVE · FAILED · QUEUED` + `IntersectionObserver` `[⌖ NOW]` + state-gated Node Inspector), and live `[Ops]` tab (`GET /api/v1/ops`).
+- **Zero npm build, Modular Classic Scripts**: `internal/web` embeds `static/` (`index.html`, `app.css`, `app.js`, and 11 feature modules in `static/js/`) and exports `StaticFS() fs.FS` plus `ScriptLoadOrder`:
+  `js/core.js` $\to$ `js/icons.js` $\to$ `js/markdown.js` $\to$ `js/menus.js` $\to$ `js/file_viewer.js` $\to$ `js/stream_sync.js` $\to$ `js/sidebar_sessions.js` $\to$ `js/view_chat.js` $\to$ `js/cards_evidence_handoff.js` $\to$ `js/view_flow_ops.js` $\to$ `js/modals.js` $\to$ `app.js` (sharing `window.AceLab`, each syntax-checked via `node --check` in `flake.nix` `checks.static`).
+- **v8+ Borderless Design (`docs/mock/ace-lab-v8.html` + `docs/plans/v8-ui-redesign.md`)**:
+  - Default **Everforest Dark Hard** theme plus 5 additional themes (`everforest-light`, `catppuccin-mocha`, `tokyo-night`, `gruvbox-dark`, `system`), `en` / `ja` i18n, 3 font scales (`compact`, `default`, `comfortable`), high-contrast WCAG 2.1 tokens, opaque `.monogram[data-tone="aqua"|"yellow"|"blue"|"orange"|"green"|"purple"|"red"|"neutral"]`, `1.5px solid var(--ef-aqua)` `:focus-visible`, and `visualViewport` OSK adaptation on mobile.
+  - **Navigation & Views**: Left navigation rail (plus mobile Sessions drawer & bottom nav) switching between:
+    1. **Chat**: Lazy `[+ New]` (`[GN] General` + project-scoped), `Project: ALL ▾` MRU filter (`Alt+1..9`, `Ctrl+K`), live streaming reasoning/tool trace (`TurnTrace` + `stream_delta`), inline effort pill (`low`/`medium`/`high`/`xhigh`), interactive model picker, project manager modal, resizable **Workspace Files** drawer (`file_viewer.js`), input-gated `[⚡ Steer ▾]` / `[+ Queue]`, scoped `[■ Stop <MONO>]`, 4-mode `Visual Evidence Card` + Lightbox, and `HandoffCard` (2.5s cancellable probe bar + `409` single-consumption).
+    2. **Flow**: 2-Zone Flow DAG (`DONE HISTORY` | `NOW` | `ACTIVE · FAILED · QUEUED`), quick-launch bar, `IntersectionObserver` `[⌖ NOW]`, and collapsible state-gated Node Inspector (including `select` candidate verdicts and live `AddNodes`/`retry`/`skip`/`ack`/`steer`).
+    3. **Tasks**: Scheduled jobs list with cron/trigger metadata, run history, runtime overrides, immediate manual `Run`, and deduplicated incidents panel.
+    4. **Knowledge**: `knowledge_proposals` review/edit/approve/reject queue, global & project facts browser (with 7-day git-revert undo), and live `OWNER_PROFILE.md` / `rules/*.md` editors with token budget readouts.
+    5. **Profiles**: Resolved `ModelBehaviorProfile` and engine inspector with runtime override editing and reset.
+    6. **Settings** (`Ctrl+,`): Models (per-slot `chat`/`flow_agent`/`architect` overrides), Appearance (theme, font scale, code wrap, thinking display), Behavior (UI/agent language, default mode, send key, hide flow sessions, notifications), and System (live warm-worker and light/heavy concurrency overrides).
 - **`ace-lab serve --fixture`**: boots an isolated temp `core.db` + CAS `blobs/` reading `config.toml` projects dynamically, seeding `[GN] General`, `handoff`, 2-zone Flow DAG, and generated PNG `Visual Evidence` blobs with zero external ACP credentials.
 
 ### 7.3 CLI Subcommands (`cmd/ace-lab`)
 
-- `ace-lab init [--config-dir ...] [--data-dir ...]`: writes `examples/{config,engines,routing}.toml` + 5 `models/*.toml`, initializes `core.db` + `blobs/`.
-- `ace-lab daemon [--config-dir ...]`: acquires `leader.lock`, validates config + 3-layer knowledge linter, recovers interrupted turns, binds `<runtime_dir>/ipc.sock` (`0600`), `:8790` HTTP/WS, and optional `compat_status_listen`.
-- `ace-lab ctl` (symlink `ace-ctl`): `status`, `acp-run --role <role> [--archive]`, `flow run|list|ack|steer`, `fts rebuild`, `engine-audit`, `mcp-stdio --session <id>`, `pre-tool-use-hook`, `pre-invocation-hook`.
-- `ace-lab check-config`: static strict TOML + inheritance + glob + knowledge validator.
+- `ace-lab init [--config-dir ...] [--data-dir ...]`: writes `examples/{config,engines,routing}.toml` + 5 `models/*.toml`, initializes `core.db` + `blobs/` + `knowledge/`.
+- `ace-lab daemon [--config-dir ...] [--data-dir ...] [--runtime-dir ...] [--base-models-dir ...]... [--plugin-dir ...]... [--listen ...] [--compat-listen ...] [--auth-token-file ...]`: acquires `leader.lock`, loads config + plugins + 3-layer knowledge linter, recovers interrupted turns and Flow runs, runs hourly Flow retention sweeps (3d flow-session purge $\to$ 24h node auto-dismiss $\to$ 7d node/worktree purge) and 6h blob/checkpoint GC, and binds `<runtime_dir>/ipc.sock` (`0600`), HTTP/WS listener, and optional `compat_status_listen`.
+- `ace-lab ctl` (symlink `ace-ctl`): `status`, `acp-run --role <role> [--archive]`, `flow list|run|ack|steer`, `fts rebuild`, `gc`, `reflect`, `engine-audit`, `mcp-stdio --session <id>`, `pre-tool-use-hook`, `pre-invocation-hook`, `post-invocation-hook`, `stop-hook`.
+- `ace-lab check-config [--config-dir ...] [--base-models-dir ...]... [--plugin-dir ...]... [--project-toml ...]`: static strict TOML + plugin + inheritance + glob + knowledge validator.
 - `ace-lab serve --fixture`: deterministic full-stack fixture server.
 - `ace-lab migrate import-hermes` (symlink `ace-migrate`).
 
@@ -842,7 +979,7 @@ ace-lab migrate import-hermes \
    - Builds the entire archive into a same-directory temporary SQLite file (`<outArchivePath>.tmp-<ulid>`) containing `archived_sessions(id TEXT PRIMARY KEY, source TEXT, model TEXT, title TEXT, project_tokens TEXT NOT NULL DEFAULT 'proj:GENERAL', started_at REAL, ended_at REAL, end_reason TEXT, message_count INTEGER, updated_at INTEGER NOT NULL)`, `archived_messages(id INTEGER PRIMARY KEY, session_id TEXT NOT NULL REFERENCES archived_sessions(id), role TEXT NOT NULL, content TEXT NOT NULL, tool_calls TEXT, timestamp REAL NOT NULL, active INTEGER NOT NULL, compacted INTEGER NOT NULL, rescued_tier INTEGER NOT NULL DEFAULT 0)`, `CREATE VIRTUAL TABLE archived_events_fts USING fts5(session_id UNINDEXED, project_tokens, title, summary_text, error_or_cmd_excerpt, changed_files_text, tokenize = 'trigram')`, `archived_flow_runs`, `archived_flow_nodes`, `archived_flow_edges`, `archived_flow_events`, and `archived_kanban_tasks` (+ JSON-aggregated comments/runs/links/attachments).
    - Runs `INSERT INTO archived_events_fts(archived_events_fts) VALUES('optimize')`, `VACUUM`, closes the temp DB, `os.Chmod(tmpArchivePath, 0444)`, and atomically replaces `<outArchivePath>` via `os.Rename(tmpArchivePath, outArchivePath)` (POSIX `rename(2)` atomically replaces an existing `0444` file in a writable parent directory without `EACCES`!). Similarly `Sync()`s and atomically `os.Rename`s `migration-unrecovered.jsonl.tmp-<ulid>` to `migration-unrecovered.jsonl`, guaranteeing 2× reruns produce **0 `EACCES` errors** and **0 duplicate JSONL lines**.
 
-### 7.5 Offline-Sandboxed Nix Flake (`package.nix` + `flake.nix`)
+### 7.5 Offline-Sandboxed Nix Flake (`package.nix`, `flake.nix`, `nix/module.nix`)
 
 - **`package.nix`**:
   ```nix
@@ -862,49 +999,46 @@ ace-lab migrate import-hermes \
     '';
   }
   ```
-- **`flake.nix`** (`forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ]`, `pkgs.go` `1.27.4`, zero external flake dependencies):
+- **`nix/module.nix` (`nixosModules.default`)**:
+  - Declares `services.ace-lab` (`enable`, `package`, `user`, `group`, `configDir`, `dataDir`, `runtimeDir`, `baseModelsDirs`, `plugins`, `listenAddr`, `compatListenAddr`, `authTokenFile`, `extraArgs`, etc.).
+  - Runs `ace-lab check-config` in `ExecStartPre`, launches `ace-lab daemon` as hardened `ace-labd` (`KillMode=mixed`, `TimeoutStopSec=40s`, `MemoryHigh=3584M`, `MemoryMax=4096M`, `ProtectSystem=strict`, `RuntimeDirectoryMode=0700`).
+- **`flake.nix`** (`forAllSystems = nixpkgs.lib.genAttrs [ "x86_64-linux" "aarch64-linux" ]`, zero external flake dependencies beyond `nixpkgs`):
+  - `nixosModules.default`: `import ./nix/module.nix`.
   - `packages.default`: `pkgs.callPackage ./package.nix {}`.
-  - `devShells.default`: `go`, `git`, `sqlite`, `nodejs`, `gopls`, `golangci-lint`.
-  - `checks.${system}` (100% networkless Nix sandbox safe by **reusing `aceLab.overrideAttrs` with `buildPhase = "true"` + explicit `checkPhase`** so `buildGoModule` never silently skips tests via `subPackages = [ "." ]` or crashes on `dontBuild`):
-    1. **`test`**:
-       ```nix
-       test = aceLab.overrideAttrs (old: {
-         pname = "ace-lab-check-test";
-         env = (old.env or { }) // { CGO_ENABLED = "1"; ACE_REQUIRE_NODE = "1"; };
-         nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.git pkgs.nodejs ];
-         buildPhase = "true";
-         doCheck = true;
-         checkPhase = ''
-           runHook preCheck
-           export HOME="$(mktemp -d)" GOCACHE="$(mktemp -d)" XDG_CONFIG_HOME="$HOME/cfg" XDG_DATA_HOME="$HOME/data" XDG_RUNTIME_DIR="$HOME/run"
-           mkdir -p "$XDG_RUNTIME_DIR" && chmod 0700 "$XDG_RUNTIME_DIR"
-           git config --global user.email "ci@ace-lab.local"
-           git config --global user.name "ace-lab-ci"
-           export GOFLAGS="${GOFLAGS//-trimpath/}"
-           go test -race -count=1 -shuffle=on -timeout=180s ./...
-           runHook postCheck
-         '';
-         installPhase = "touch $out";
-       });
-       ```
-    2. **`vet`**: `aceLab.overrideAttrs (old: { pname = "ace-lab-check-vet"; buildPhase = "true"; doCheck = true; checkPhase = ''export HOME="$(mktemp -d)" GOCACHE="$(mktemp -d)"; go vet ./...''; installPhase = "touch $out"; })`.
-    3. **`fmt`**: `pkgs.runCommand "ace-lab-check-fmt" { nativeBuildInputs = [ pkgs.go ]; } ''cd ${self} && test -z "$(gofmt -l .)" && touch $out''`.
-    4. **`check-config`**: runs `${aceLab}/bin/ace-lab check-config` on `examples/` (`exit 0`), on `profiles/attodao/` (and its `ext-plugins/`) with `--base-models-dir examples/models` (`exit 0`), and verifies every invalid fixture in `tests/config-invalid/*` exits non-zero (`exit 1`).
-    5. **`static`**: `aceLab.overrideAttrs (old: { pname = "ace-lab-check-static"; env = (old.env or { }) // { ACE_REQUIRE_NODE = "1"; }; nativeCheckInputs = (old.nativeCheckInputs or [ ]) ++ [ pkgs.nodejs ]; buildPhase = "true"; doCheck = true; checkPhase = ''export HOME="$(mktemp -d)" GOCACHE="$(mktemp -d)"; node --check internal/web/static/app.js && go test -count=1 -run 'TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage|TestPartIZeroPartIILeakageASTAndTextScan|TestNoSwallowedErrorsAST' ./internal/web ./internal/config''; installPhase = "touch $out"; })`.
+  - `devShells.default`: `go`, `gcc`, `git`, `sqlite`, `nodejs`, `gopls`, `golangci-lint`.
+  - `checks.${system}` (100% networkless Nix sandbox safe by reusing `aceLab.overrideAttrs` with `buildPhase = "true"` + explicit `checkPhase`):
+    1. **`test`**: `CGO_ENABLED=1`, `ACE_REQUIRE_NODE=1`, `nativeCheckInputs += [ git nodejs python3 curl ]`, runs `go test -race -count=1 -shuffle=on -timeout=180s ./...`.
+    2. **`vet`**: runs `go vet ./...`.
+    3. **`fmt`**: verifies `gofmt -l .` is empty.
+    4. **`check-config`**: validates `examples/` (`exit 0`), every directory under `profiles/*` with `--base-models-dir examples/models` plus its `ext-plugins/` directory and each individual `ext-plugins/*/plugin.toml` (`exit 0`), and asserts every invalid fixture in `tests/config-invalid/*` exits `1` with non-empty stderr.
+    5. **`static`**: verifies `${aceLab}/bin/ace-lab` is executable and statically linked (zero ELF `INTERP` or `NEEDED` entries via `readelf`), confirms `ace-fake-acp` is absent and `ace-ctl`/`ace-migrate` symlinks exist, runs `node --check` on every `internal/web/static/js/*.js` and `internal/web/static/app.js`, and executes `go test -count=1 -run 'TestEmbeddedSPAStaticIntegrityWCAGAndZeroHostLeakage|TestPartIZeroPartIILeakageASTAndTextScan|TestNoSwallowedErrorsAST' ./internal/web ./internal/config`.
+
+### 7.6 Part II Reference Deployment Profile (`profiles/attodao/`)
+
+All deployment-specific configuration lives strictly outside Part I under `profiles/attodao/`:
+- `config.toml`: configures 15 managed projects, `auth_token_file`, `allowed_origins`, `approvals`, `quota`, `notifications`, and 2 core `scheduled_jobs` (`sessions-maint`, `quota-governor`).
+- `engines.toml`: declares `agy-acp` and `opencode-acp`.
+- `routing.toml`: binds all 4 roles (`architect`, `implementer`, `reviewer`, `fast`), `optional_profiles`, and 9 interactive `[[models]]` catalog entries with effort ranges.
+- `OWNER_PROFILE.md` and `models/{gemini-4,gemini-4-reviewer,gemini-4-fast,deepseek-v4,claude-sonnet}.toml`.
+- 4 drop-in `ext-plugins/` manifests validated independently and together in `flake.nix` `checks.check-config`:
+  - `forgejo-ops/plugin.toml`: Forgejo webhook/PR/merge overrides and CI repro integration.
+  - `hypermonitor/plugin.toml`: hardware status deck `compat_status_listen` override and probe rules.
+  - `offload-rig/plugin.toml`: `execution_override` (`offload_broker_url`, `offload_command`, lease/WoL timeouts).
+  - `strata/`: `plugin.toml`, `README.md`, `models/strata-local.toml`, and `scripts/{ensure-strata.sh,plamo-bridge.sh}` (local GPU inference engine with `pre_turn_command` and `plamo-bridge` translation middleware).
 
 ---
 
-## 8. Wave Execution Plan (7 Implementation Waves + Final Static Binary E2E Wave)
+## 8. Implementation Waves & Verification Gates (All Waves Delivered)
 
-Every wave MUST compile cleanly in `< 3s`, introduce zero forward-wave imports, and pass all cumulative gates before advancing. The repository maintains **7 synchronized native Go Fuzz targets**: `FuzzGlobstarMatch` (`./internal/glob`), `FuzzPolicyProbeCommand`, `FuzzCheckShellCommand`, `FuzzResolveCanonicalPath` (`./internal/policy`), `FuzzHashlineEdit`, `FuzzFuzzy4StageEdit`, and `FuzzV4APatch` (`./internal/edit`).
+Every layer compiles cleanly with zero upward or cross-wave imports and passes all cumulative gates. The repository maintains **7 synchronized native Go Fuzz targets**: `FuzzGlobstarMatch` (`./internal/glob`), `FuzzPolicyProbeCommand`, `FuzzCheckShellCommand`, `FuzzResolveCanonicalPath` (`./internal/policy`), `FuzzHashlineEdit`, `FuzzFuzzy4StageEdit`, and `FuzzV4APatch` (`./internal/edit`).
 
 | Wave | Owned Packages & Files | Inter-Wave Contract Delivered | Mandatory Wave Acceptance Commands |
 |---|---|---|---|
-| **Wave 1: Glob, GitLock, Config, DB & CAS Foundation** | `go.mod`, `internal/glob`, `internal/gitlock`, `internal/config`, `internal/blobs`, `internal/db`, `examples/**`, `tests/config-invalid/**` | $O(P \times S)$ `MatchGlobstar`; `WithWorktreeLock` & `WithRepoRefLock` (`ace-refs.lock`); complete strict TOML schemas + `inherits`; `"sqlite"` writer/reader/RO-archive pools; `BuildFTS5MatchQuery` (`project_tokens:"proj:..."` + `<3` rune fallback); DB-only `PromoteSessionProjectTx`; `handoff_cards` CAS; bare 64-hex zstd CAS + 14d GC. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `go test -fuzz=FuzzGlobstarMatch -fuzztime=5s ./internal/glob` |
-| **Wave 2: Policy Broker, Edit Engine, Knowledge & MCP** | `internal/policy`, `internal/edit`, `internal/knowledge`, `internal/mcp` | Shell lexer + default-deny `ValidateReadOnlyProbe` allowlist + bare/flag `EvalSymlinks` + scratch boundary + 3-Strike; `hashline` (`line:hash4`), `fuzzy_4stage`, `v4a_apply_patch` (`PathAuthorizer` cb), `read_only`; 3-layer Knowledge Linter (A `<=150L`, B `references/` warn, C `vendor-skills/` `0444`) + 7d facts Undo; `"ace"` MCP server (`ace_read`..`ace_shell`) with `>16 KiB` CAS spill. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `go test -fuzz=FuzzPolicyProbeCommand -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzCheckShellCommand -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzResolveCanonicalPath -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzHashlineEdit -fuzztime=5s ./internal/edit` && `go test -fuzz=FuzzFuzzy4StageEdit -fuzztime=5s ./internal/edit` && `go test -fuzz=FuzzV4APatch -fuzztime=5s ./internal/edit` |
-| **Wave 3: Notify, Quota, Real ACP Runtime & `ace-fake-acp`** | `internal/notify`, `internal/quota`, `internal/acp` (`pgid_linux.go`, `pgid_other.go`), `cmd/ace-fake-acp` | `EventBus` + `OutboxWorker` + `NotificationSink`; `QuotaGuard` + nested `agy usage --json` `min(5h, weekly)` parser; real ACP JSON-RPC wire client, `--add-dir` `.agents/hooks.json` (`PreToolUse` + `PreInvocation`), `<safe_acp_sid>.queue` + `.queue.lock` steer, `Unattended` decisions, `Middleware` + error-fingerprint replan, `KillWorkerGroup` ($\le 2.0\text{s}$); hook-executing `ace-fake-acp` with `fake_ready` notifications. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-fake-acp` |
-| **Wave 4: Ship, Visual Evidence, Tier 4 Gate & Flow DAG** | `internal/ship`, `internal/visual`, `internal/gate`, `internal/flow` | `ACE_SHADOW_INDEX` + `refs/ace/cp/` + `ace-refs.lock` checkpoints, Rewind, `ShipPolicy`, symlink-safe `.ace-scratch-imported/` worktree prep; `evidence.json` v2 (B1 PNG/JPEG multi-VP diff, B2 typed `kind` + `neighbor_gap_px` WCAG, B1/B2 short-circuiting B3 VLM); `LocalExecutor` + real `HttpOffloadBroker` (`/v1/leases` + `heartbeat` + `DELETE` + `offload` exit `75`/`78`/`255` `block_no_strike`); `FlowEngine` waves + `0`-ACP `exec` + outbox auto-clear. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` |
-| **Wave 5A: HTTP/WS/IPC/Compat Server & `ace-lab` CLI** | `internal/server`, `cmd/ace-lab` | Complete `/api/v1/*` (including 5-step `handoff-reply`, `GET/PATCH/DELETE` sessions/flows, `/ops`, `/webhooks/forgejo`, hardened `/blobs/{sha256}`), gapless WS `/api/v1/stream`, `<runtime_dir>/ipc.sock` (`0600`), `:9119` compat `GET /api/status`, `serve --fixture` backend, and `cmd/ace-lab` (`init`, `daemon`, `ctl`, `check-config`, `serve`). | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-lab` |
-| **Wave 5B: Embedded Everforest v7 SPA & WCAG/Fixture UI** | `internal/web` (`embed.go`, `static/{index.html,app.css,app.js}`), static wiring in `cmd/ace-lab` | Zero-npm `//go:embed` v7 SPA: 28 Everforest tokens, `.monogram[data-tone="neutral"]` `[GN] General`, Phone 1-row `~48px` composer, Lightbox, 2.5s `HandoffCard`, 2-Zone Flow Canvas, `[Ops]` view; `node --check` + Go WCAG 2.1 contrast & zero-host-leakage static suite + fixture DOM integration verification. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `node --check internal/web/static/app.js` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-lab` |
-| **Wave 6: `internal/migrate`, `profiles/attodao/` & Nix Flake** | `internal/migrate`, `profiles/attodao/**`, `package.nix`, `flake.nix` | `import-hermes` over real `state.db`/`runs.db`/`kanban.db` schemas (non-destructive filter, 3-tier withheld rescue + `migration-unrecovered.jsonl`, `0444` `archive.db` + FTS5); complete `profiles/attodao/` TOMLs + `OWNER_PROFILE.md` + `ext-plugins/`; offline-sandboxed `package.nix` (`subPackages = [ "cmd/ace-lab" ]`) & `flake.nix` (all 5 checks). | `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `nix flake check -L` |
-| **Wave 7: Final Static Binary Live E2E & RSS Gate** | Full compiled binary live verification (0 new feature packages) | Boot `nix build` `CGO_ENABLED=0` `ace-lab daemon` wired to `ace-fake-acp`: verify `leader.lock`, full REST + WS + `ipc.sock` MCP + `PreInvocation` steer + Handoff `409`/`422` CAS + Visual Gate + Flow DAG + Projectless promotion + `:9119` `/api/status` + 3-phase `SIGTERM` shutdown, `/proc/<pid>/status` `VmRSS <= 100 MiB`, and `0` leaked child PGIDs. | `nix build -L` && `nix flake check -L` && live E2E binary smoke suite |
+| **Wave 1: Glob, ProcUtil, GitLock, Config, DB & CAS Foundation** | `go.mod`, `internal/glob`, `internal/procutil`, `internal/gitlock`, `internal/config`, `internal/blobs`, `internal/db`, `examples/**`, `tests/config-invalid/**` | $O(P \times S)$ `MatchGlobstar`; cross-platform PGID/reaper/ring/scrubbing in `procutil`; `WithWorktreeLock` & `WithRepoRefLock` (`ace-refs.lock`); strict TOML schemas + drop-in `plugins.go` + `inherits`; `"sqlite"` writer/reader/RO-archive pools with migrations v1..v6; `BuildFTS5MatchQuery` (`project_tokens:"proj:..."` + exact boundary + `<3` rune fallback); `PromoteSessionProjectTx`; `handoff_cards` CAS; 3d flow-session purge + bare 64-hex zstd CAS + 14d GC. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `go test -fuzz=FuzzGlobstarMatch -fuzztime=5s ./internal/glob` |
+| **Wave 2: Policy Broker, Edit Engine, Knowledge & MCP** | `internal/policy`, `internal/edit`, `internal/knowledge`, `internal/mcp` | Shell lexer + default-deny `ValidateReadOnlyProbe` allowlist + bare/flag `EvalSymlinks` + scratch boundary + 3-Strike; `EditStrategy` Registry (`hashline`, `fuzzy_4stage`, `v4a_apply_patch`, `read_only`); 3-layer Knowledge Linter (2400-token always-on budget, A `<=150L`, B `references/` warn + structured global/project facts + 7d Undo, C `vendor-skills/` `0444`, inventory & staged atomic writes); 21-tool `"ace"` MCP server (6 core + 7 flow + 8 workspace admin) with keepalive, telemetry & `>16 KiB` CAS spill. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `go test -fuzz=FuzzPolicyProbeCommand -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzCheckShellCommand -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzResolveCanonicalPath -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzHashlineEdit -fuzztime=5s ./internal/edit` && `go test -fuzz=FuzzFuzzy4StageEdit -fuzztime=5s ./internal/edit` && `go test -fuzz=FuzzV4APatch -fuzztime=5s ./internal/edit` |
+| **Wave 3: Notify, Quota, Real ACP Runtime & `ace-fake-acp`** | `internal/notify`, `internal/quota`, `internal/acp`, `cmd/ace-fake-acp` | `EventBus` (persistent + ephemeral) + `OutboxWorker` + `NotificationSink`; `QuotaGuard` + nested `agy usage --json` `min(5h, weekly)` parser; `EngineDriver` + real ACP JSON-RPC wire client (`set_model`/`set_mode`/`set_config_option` effort), `TurnTrace` + `stream_delta`, `<runtime_dir>/drivers/<ulid>` `.agents/hooks.json` (`PreToolUse`, `PreInvocation`, `PostInvocation`, `Stop`) + `passthrough.json`, `.queue.lock` steer, `PreTurnCommand`, `Unattended` decisions, `Middleware` + error-fingerprint replan, `KillWorkerGroup` ($\le 2.0\text{s}$); hook-executing `ace-fake-acp`. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-fake-acp` |
+| **Wave 4: Ship, Visual Evidence, Tier 4 Gate & Flow DAG** | `internal/ship`, `internal/visual`, `internal/gate`, `internal/flow` | `ACE_SHADOW_INDEX` + `refs/ace/cp/` + `ace-refs.lock` checkpoints, Rewind, `ShipPolicy`, symlink-safe `.ace-scratch-imported/` worktree prep; `evidence.json` v2 (B1 PNG/JPEG multi-VP diff, B2 typed `kind` + `neighbor_gap_px` WCAG, B1/B2 short-circuiting B3 VLM); `ExecutionRouter` + `LocalExecutor` + real `HttpOffloadBroker`; `EvidenceDataBoundaryPrompt` across `ACPReviewer`/`ACPVLMInspector`/`ACPAnonymousSelector`; `FlowEngine` MPSC DAG (`agent`/`exec`/`select` + worktree barrier + `AddNodes`/`SkipNode`/`RetryNode` + `_scratch` + 24h/7d sweeps + `flow_repair` telemetry). | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` |
+| **Wave 5A: HTTP/WS/IPC/Compat Server & `ace-lab` CLI** | `internal/server`, `cmd/ace-lab` | Complete `/api/v1/*` (auth, settings, projects, sessions, workspace files, 5-step `handoff-reply`, flows, ops, proposals, knowledge, profiles, tasks, incidents, webhooks, hardened `/blobs/{sha256}`), gapless WS `/api/v1/stream`, `<runtime_dir>/ipc.sock` (`0600`), compat `GET /api/status`, `serve --fixture`, and `cmd/ace-lab` (`init`, `daemon`, `ctl`, `check-config`, `serve`, `migrate`). | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-lab` |
+| **Wave 5B: Embedded v8+ Borderless SPA & WCAG/Fixture UI** | `internal/web` (`embed.go`, `static/{index.html,app.css,app.js}`, `static/js/*.js`), static wiring in `cmd/ace-lab` | Zero-npm `//go:embed` modular v8+ SPA (`ScriptLoadOrder`): 6 themes, `en`/`ja` i18n, live `TurnTrace` streaming, effort/model controls, Workspace Files drawer, Chat/Flow/Tasks/Knowledge/Profiles/Settings views; `node --check` on all 12 JS files + Go WCAG 2.1 contrast & zero-host-leakage static suite + fixture DOM verification. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `for js in internal/web/static/js/*.js internal/web/static/app.js; do node --check "$js"; done` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-lab` |
+| **Wave 6: `internal/migrate`, `profiles/attodao/`, NixOS Module & Flake** | `internal/migrate`, `profiles/attodao/**`, `nix/module.nix`, `package.nix`, `flake.nix` | `import-hermes` over real `state.db`/`runs.db`/`kanban.db` schemas (non-destructive filter, 3-tier withheld rescue + `migration-unrecovered.jsonl`, `0444` `archive.db` + FTS5); complete `profiles/attodao/` TOMLs + `OWNER_PROFILE.md` + 4 `ext-plugins/`; `nix/module.nix` (`services.ace-lab`); offline-sandboxed `package.nix` & `flake.nix` (all 5 checks). | `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `nix flake check -L` |
+| **Wave 7: Static Binary Live E2E & RSS Gate** | Full compiled binary live verification (0 new feature packages) | Boot `nix build` `CGO_ENABLED=0` `ace-lab daemon` wired to `ace-fake-acp`: verify static ELF, `leader.lock`, full REST + WS + `ipc.sock` MCP + `PreInvocation` steer + Handoff `409`/`422` CAS + Visual Gate + Flow DAG + Projectless promotion + compat `/api/status` + 3-phase `SIGTERM` shutdown, `/proc/<pid>/status` `VmRSS <= 100 MiB`, and `0` leaked child PGIDs. | `nix build -L` && `nix flake check -L` && live E2E binary smoke suite |

@@ -314,7 +314,42 @@
         live.traceVer = (live.traceVer || 0) + 1;
       }
       live.phase = 'streaming';
+      const startOff = live.text.length;
       live.text += chunk;
+      if (chunk.length > 0) {
+        const reqStepID = String(delta.step_id || '').trim();
+        if (reqStepID) {
+          const existingTextStep = live.steps.find((st) => st && st.kind === 'text' && st.id === reqStepID) || null;
+          if (existingTextStep) {
+            const endOff = live.text.length;
+            const prevOff = Number(existingTextStep.text_offset || 0);
+            existingTextStep.text_len = Math.max(
+              Number(existingTextStep.text_len || 0) + chunk.length,
+              Math.max(0, endOff - prevOff)
+            );
+          } else {
+            const hasExplicitOff = delta.text_offset !== undefined && delta.text_offset !== null && delta.text_offset !== '';
+            const parsedOff = hasExplicitOff ? Number(delta.text_offset) : NaN;
+            const stepOff = Number.isFinite(parsedOff) && parsedOff >= 0 ? Math.floor(parsedOff) : startOff;
+            live.steps.push({
+              kind: 'text',
+              id: reqStepID,
+              text_offset: stepOff,
+              text_len: chunk.length
+            });
+          }
+        } else if (live.steps.length > 0 && live.steps[live.steps.length - 1] && live.steps[live.steps.length - 1].kind === 'text') {
+          live.steps[live.steps.length - 1].text_len = Number(live.steps[live.steps.length - 1].text_len || 0) + chunk.length;
+        } else {
+          const txCount = live.steps.filter((st) => st && st.kind === 'text').length;
+          live.steps.push({
+            kind: 'text',
+            id: `tx-${txCount + 1}`,
+            text_offset: startOff,
+            text_len: chunk.length
+          });
+        }
+      }
       live.proseVer = (live.proseVer || 0) + 1;
     } else if (kind === 'tool_upsert' || kind === 'tool_call' || kind === 'tool_call_update') {
       collapseUnpinnedThinkingSteps(live);
@@ -603,6 +638,7 @@
     if (Array.isArray(snap.steps) && snap.steps.length > 0) {
       let thIdx = 0;
       let stIdx = 0;
+      let txIdx = 0;
       for (const rawSt of snap.steps) {
         if (!rawSt || typeof rawSt !== 'object') continue;
         if (rawSt.kind === 'thinking') {
@@ -621,6 +657,14 @@
             id: String(rawSt.id || `st-${stIdx}`),
             text: String(rawSt.text || ''),
             text_offset: Number(rawSt.text_offset || 0)
+          });
+        } else if (rawSt.kind === 'text') {
+          txIdx++;
+          steps.push({
+            kind: 'text',
+            id: String(rawSt.id || `tx-${txIdx}`),
+            text_offset: Number(rawSt.text_offset || 0),
+            text_len: Number(rawSt.text_len || 0)
           });
         }
       }
@@ -751,11 +795,13 @@
     if (!flowRefreshTimer) {
       flowRefreshTrailing = false;
       refreshFlowList().catch(() => {});
+      loadBootstrap(true).catch(() => {});
       flowRefreshTimer = setTimeout(() => {
         flowRefreshTimer = null;
         if (flowRefreshTrailing) {
           flowRefreshTrailing = false;
           refreshFlowList().catch(() => {});
+          loadBootstrap(true).catch(() => {});
         }
       }, FLOW_REFRESH_COALESCE_MS);
       return;
@@ -919,6 +965,55 @@
     return true;
   }
 
+  function reconcileStoppedSessionBuckets(sid) {
+    if (!sid || !state.sessionsBuckets || typeof state.sessionsBuckets !== 'object') return false;
+    const activeList = Array.isArray(state.sessionsBuckets.active_now) ? state.sessionsBuckets.active_now : [];
+    const recentList = Array.isArray(state.sessionsBuckets.recent) ? state.sessionsBuckets.recent : [];
+    let moved = null;
+    const nextActive = [];
+    for (const s of activeList) {
+      if (s && s.id === sid) {
+        s.attention_state = 'idle';
+        if (!moved) moved = s;
+      } else if (s) {
+        nextActive.push(s);
+      }
+    }
+    let changed = nextActive.length !== activeList.length;
+    if (changed) {
+      state.sessionsBuckets.active_now = nextActive;
+    }
+    if (moved) {
+      const existingIdx = recentList.findIndex((s) => s && s.id === sid);
+      if (existingIdx >= 0) {
+        recentList[existingIdx] = Object.assign({}, recentList[existingIdx], moved, { attention_state: 'idle' });
+      } else {
+        const nextRecent = recentList.slice();
+        nextRecent.push(moved);
+        nextRecent.sort((a, b) => Number((b && b.updated_at) || 0) - Number((a && a.updated_at) || 0));
+        state.sessionsBuckets.recent = nextRecent;
+      }
+    } else {
+      for (const s of recentList) {
+        if (s && s.id === sid && (s.attention_state === 'running' || s.attention_state === 'waiting_exec')) {
+          s.attention_state = 'idle';
+          changed = true;
+        }
+      }
+    }
+    const activeLen = Array.isArray(state.sessionsBuckets.active_now) ? state.sessionsBuckets.active_now.length : 0;
+    if (state.workersSummary && typeof state.workersSummary === 'object') {
+      if (state.workersSummary.running !== activeLen) {
+        state.workersSummary = Object.assign({}, state.workersSummary, { running: activeLen });
+        changed = true;
+      }
+    } else {
+      state.workersSummary = { warm: 0, max_warm: 0, running: activeLen };
+      changed = true;
+    }
+    return changed;
+  }
+
   function handleSessionOrQueueUpdated(kind, sessionID) {
     if (kind === 'session_updated') {
       loadBootstrap(true).catch(() => {});
@@ -1025,6 +1120,9 @@
             s.attention_state = 'idle';
           }
         }
+        reconcileStoppedSessionBuckets(sessionID);
+        if (typeof AceLab.renderSidebar === 'function') AceLab.renderSidebar();
+        if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
         if (sessionID === state.currentSessionId) {
           if (typeof AceLab.patchLiveTurnNode === 'function') AceLab.patchLiveTurnNode();
           if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
@@ -1180,6 +1278,7 @@
           if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[s.id];
         } else {
           s.attention_state = 'idle';
+          reconcileStoppedSessionBuckets(s.id);
         }
       }
       if (s.attention_state !== 'running') {
@@ -1636,6 +1735,26 @@
         return;
       }
       if (frame.type === 'event' && typeof frame.seq === 'number') {
+        if (frame.seq === 0 && frame.kind === 'workers_updated') {
+          const rawPayload = frame.payload !== undefined ? frame.payload : frame.payload_json;
+          const parsed = parseJSONPayload(rawPayload);
+          if (parsed) {
+            const cur = state.workersSummary || { warm: 0, max_warm: 0, running: 0 };
+            const next = Object.assign({}, cur);
+            if (typeof parsed.warm === 'number' && Number.isFinite(parsed.warm) && Number.isInteger(parsed.warm) && parsed.warm >= 0) {
+              next.warm = parsed.warm;
+            }
+            if (typeof parsed.max_warm === 'number' && Number.isFinite(parsed.max_warm) && Number.isInteger(parsed.max_warm) && parsed.max_warm > 0) {
+              next.max_warm = parsed.max_warm;
+              if (state.settingsPayload && state.settingsPayload.system_info) {
+                state.settingsPayload.system_info.effective_max_warm_workers = parsed.max_warm;
+              }
+            }
+            state.workersSummary = next;
+            if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
+          }
+          return;
+        }
         if (frame.seq === 0 && frame.kind === 'settings_updated') {
           const rawPayload = frame.payload !== undefined ? frame.payload : frame.payload_json;
           const parsed = parseJSONPayload(rawPayload);
@@ -1644,23 +1763,27 @@
             return;
           }
           const prevThinking = currentThinkingDisplay();
-          const hasMaxWarm = Boolean(parsed && typeof parsed.max_warm_workers === 'number' && parsed.max_warm_workers > 0);
+          const hasMaxWarm = Boolean(parsed && typeof parsed.max_warm_workers === 'number' && Number.isFinite(parsed.max_warm_workers) && Number.isInteger(parsed.max_warm_workers) && parsed.max_warm_workers > 0);
+          const hasWarmWorkers = Boolean(parsed && typeof parsed.warm_workers === 'number' && Number.isFinite(parsed.warm_workers) && Number.isInteger(parsed.warm_workers) && parsed.warm_workers >= 0);
           let applied = true;
           if (parsed && parsed.settings && typeof parsed.settings === 'object' && typeof AceLab.applyResolvedSettings === 'function') {
             applied = AceLab.applyResolvedSettings(
               parsed.settings,
               revNum,
               parsed.default_chat_model || null,
-              { fromServer: true, preserveWorkersSummary: hasMaxWarm }
+              { fromServer: true, preserveWorkersSummary: hasMaxWarm || hasWarmWorkers }
             ) !== false;
           }
-          if (applied && hasMaxWarm) {
+          if (applied && (hasMaxWarm || hasWarmWorkers)) {
+            const patch = {};
+            if (hasMaxWarm) patch.max_warm = parsed.max_warm_workers;
+            if (hasWarmWorkers) patch.warm = parsed.warm_workers;
             state.workersSummary = Object.assign(
               {},
               state.workersSummary || { warm: 0, max_warm: 0, running: 0 },
-              { max_warm: parsed.max_warm_workers }
+              patch
             );
-            if (state.settingsPayload && state.settingsPayload.system_info) {
+            if (hasMaxWarm && state.settingsPayload && state.settingsPayload.system_info) {
               state.settingsPayload.system_info.effective_max_warm_workers = parsed.max_warm_workers;
             }
             if (typeof AceLab.renderTopStatus === 'function') AceLab.renderTopStatus();
@@ -1722,6 +1845,7 @@
     hydrateActiveTurn,
     hydrateLiveTurnFromSnapshot: hydrateActiveTurn,
     reconcileOptimisticUserEvent,
+    reconcileStoppedSessionBuckets,
     extractFlowRunID,
     ingestEvent,
     loadBootstrap,

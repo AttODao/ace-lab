@@ -1515,6 +1515,7 @@
     draftUnattended: false,
     defaultRoleModel: null,
     stopAllToken: null,
+    stopAllArmedLabel: null,
     probeTimer: null,
     probeTarget: null,
     waitingSinceMs: null,
