@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/AttODao/ace-lab/internal/blobs"
 )
@@ -104,9 +105,46 @@ type CheckpointRecord struct {
 	SkippedPathsJSON          string
 	ChangedFilesText          string
 	VerificationStatus        string
+	AutonomousDecisionsJSON   string
 	VisualManifestSHA256      *string
 	EvidenceBlobHashes        []string
 	CreatedAt                 int64
+}
+
+func normalizeAutonomousDecisionsJSON(raw string) (decisionsJSON string, hasDecisions bool, err error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return "[]", false, nil
+	}
+	if !json.Valid([]byte(trimmed)) {
+		return "", false, fmt.Errorf("db: invalid autonomous_decisions_json")
+	}
+	return trimmed, trimmed != "[]", nil
+}
+
+// UpsertCheckpointAutonomousDecisions inserts or updates checkpoints.autonomous_decisions_json
+// for (sessionID, turnSeq), ensuring autonomous decisions are never lost when no checkpoint row existed yet.
+func (s *Store) UpsertCheckpointAutonomousDecisions(
+	ctx context.Context,
+	sessionID string,
+	turnSeq int,
+	userPromptRaw, decisionsJSON string,
+	createdAt int64,
+) error {
+	trimmed := strings.TrimSpace(decisionsJSON)
+	if trimmed == "" || !json.Valid([]byte(trimmed)) {
+		return fmt.Errorf("db: invalid autonomous_decisions_json")
+	}
+	if _, err := s.writer.ExecContext(ctx, `
+		INSERT INTO checkpoints(session_id, turn_seq, user_prompt_raw, autonomous_decisions_json, created_at)
+		VALUES (?, ?, ?, ?, ?)
+		ON CONFLICT(session_id, turn_seq) DO UPDATE SET
+			autonomous_decisions_json = excluded.autonomous_decisions_json;`,
+		sessionID, turnSeq, userPromptRaw, trimmed, createdAt,
+	); err != nil {
+		return fmt.Errorf("db: upsert checkpoint autonomous decisions: %w", err)
+	}
+	return nil
 }
 
 // UpsertCheckpoint inserts or replaces a checkpoint row while normalizing all SHA-256 refs to bare 64-hex
@@ -124,6 +162,10 @@ func (s *Store) UpsertCheckpoint(ctx context.Context, cp CheckpointRecord) (retE
 	if err != nil {
 		return err
 	}
+	decisionsJSON, hasDecisions, err := normalizeAutonomousDecisionsJSON(cp.AutonomousDecisionsJSON)
+	if err != nil {
+		return err
+	}
 	status := cp.VerificationStatus
 	if status == "" {
 		status = "none"
@@ -138,18 +180,20 @@ func (s *Store) UpsertCheckpoint(ctx context.Context, cp CheckpointRecord) (retE
 	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO checkpoints(
 			session_id, turn_seq, user_prompt_raw, pre_tree_sha, post_tree_sha,
-			changed_files_text, verification_status, visual_manifest_sha256,
-			evidence_blob_hashes_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			changed_files_text, verification_status, autonomous_decisions_json,
+			visual_manifest_sha256, evidence_blob_hashes_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_id, turn_seq) DO UPDATE SET
 			pre_tree_sha = excluded.pre_tree_sha,
 			post_tree_sha = excluded.post_tree_sha,
 			changed_files_text = excluded.changed_files_text,
 			verification_status = excluded.verification_status,
+			autonomous_decisions_json = CASE WHEN ? THEN excluded.autonomous_decisions_json ELSE checkpoints.autonomous_decisions_json END,
 			visual_manifest_sha256 = excluded.visual_manifest_sha256,
 			evidence_blob_hashes_json = excluded.evidence_blob_hashes_json;`,
 		cp.SessionID, cp.TurnSeq, cp.UserPromptRaw, cp.PreTreeSHA, cp.PostTreeSHA,
-		cp.ChangedFilesText, status, visualSHA, evidenceJSON, cp.CreatedAt,
+		cp.ChangedFilesText, status, decisionsJSON, visualSHA, evidenceJSON, cp.CreatedAt,
+		hasDecisions,
 	); err != nil {
 		return fmt.Errorf("db: upsert checkpoint: %w", err)
 	}
@@ -186,6 +230,10 @@ func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (
 	if !json.Valid([]byte(skippedJSON)) {
 		return fmt.Errorf("db: invalid skipped_paths_json")
 	}
+	decisionsJSON, hasDecisions, err := normalizeAutonomousDecisionsJSON(cp.AutonomousDecisionsJSON)
+	if err != nil {
+		return err
+	}
 	var visualSHA sql.NullString
 	if cp.VisualManifestSHA256 != nil && *cp.VisualManifestSHA256 != "" {
 		norm, err := blobs.NormalizeSHA256Hex(*cp.VisualManifestSHA256)
@@ -214,8 +262,9 @@ func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (
 		INSERT INTO checkpoints(
 			session_id, turn_seq, user_prompt_raw, pre_tree_sha, post_tree_sha,
 			agent_created_untracked_json, skipped_paths_json, changed_files_text,
-			verification_status, visual_manifest_sha256, evidence_blob_hashes_json, created_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			verification_status, autonomous_decisions_json, visual_manifest_sha256,
+			evidence_blob_hashes_json, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(session_id, turn_seq) DO UPDATE SET
 			user_prompt_raw = excluded.user_prompt_raw,
 			pre_tree_sha = excluded.pre_tree_sha,
@@ -224,12 +273,13 @@ func (s *Store) UpsertTurnCheckpoint(ctx context.Context, cp CheckpointRecord) (
 			skipped_paths_json = excluded.skipped_paths_json,
 			changed_files_text = excluded.changed_files_text,
 			verification_status = excluded.verification_status,
+			autonomous_decisions_json = CASE WHEN ? THEN excluded.autonomous_decisions_json ELSE checkpoints.autonomous_decisions_json END,
 			visual_manifest_sha256 = COALESCE(excluded.visual_manifest_sha256, checkpoints.visual_manifest_sha256),
 			evidence_blob_hashes_json = CASE WHEN ? THEN excluded.evidence_blob_hashes_json ELSE checkpoints.evidence_blob_hashes_json END,
 			created_at = excluded.created_at;`,
 		cp.SessionID, cp.TurnSeq, cp.UserPromptRaw, cp.PreTreeSHA, cp.PostTreeSHA,
-		agentJSON, skippedJSON, cp.ChangedFilesText, status, visualSHA, evidenceJSON, cp.CreatedAt,
-		hasEvidence,
+		agentJSON, skippedJSON, cp.ChangedFilesText, status, decisionsJSON, visualSHA, evidenceJSON, cp.CreatedAt,
+		hasDecisions, hasEvidence,
 	); err != nil {
 		return fmt.Errorf("db: upsert turn checkpoint: %w", err)
 	}

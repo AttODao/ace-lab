@@ -10,9 +10,12 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/klauspost/compress/zstd"
 	"github.com/oklog/ulid/v2"
@@ -21,6 +24,12 @@ import (
 const (
 	// ZstdThresholdBytes is the minimum payload size (strictly greater) before zstd compression applies.
 	ZstdThresholdBytes = 16384
+
+	// DefaultMaxInMemoryBlobBytes caps uncompressed bytes read into memory by Store.Get.
+	DefaultMaxInMemoryBlobBytes int64 = 32 << 20
+
+	// DefaultStaleUploadMaxAge is the age threshold for sweeping stale temp upload files on startup.
+	DefaultStaleUploadMaxAge = time.Hour
 
 	CompressionNone = "none"
 	CompressionZstd = "zstd"
@@ -33,6 +42,8 @@ var (
 	ErrBlobNotFound = errors.New("blobs: not found")
 	// ErrInvalidRelPath is returned when a storage relative path escapes the blob store.
 	ErrInvalidRelPath = errors.New("blobs: invalid storage path")
+	// ErrBlobTooLarge is returned when a blob's uncompressed size exceeds the requested read limit.
+	ErrBlobTooLarge = errors.New("blobs: blob exceeds maximum read size")
 )
 
 // Record describes a stored CAS blob.
@@ -51,7 +62,7 @@ type Store struct {
 	tmpDir string
 }
 
-// NewStore prepares <blobsDir>/sha256 and <blobsDir>/tmp and returns a Store.
+// NewStore prepares <blobsDir>/sha256 and <blobsDir>/tmp, sweeps stale temp uploads, and returns a Store.
 func NewStore(blobsDir string) (*Store, error) {
 	if strings.TrimSpace(blobsDir) == "" {
 		return nil, errors.New("blobs: empty blobs directory")
@@ -67,7 +78,11 @@ func NewStore(blobsDir string) (*Store, error) {
 	if err := os.MkdirAll(tmpDir, 0o700); err != nil {
 		return nil, fmt.Errorf("blobs: mkdir tmp: %w", err)
 	}
-	return &Store{root: absRoot, tmpDir: tmpDir}, nil
+	store := &Store{root: absRoot, tmpDir: tmpDir}
+	if _, err := store.SweepStaleUploads(DefaultStaleUploadMaxAge, time.Now()); err != nil {
+		return nil, err
+	}
+	return store, nil
 }
 
 // Root returns the absolute root directory of the blob store.
@@ -285,6 +300,11 @@ func (s *Store) Put(ctx context.Context, r io.Reader, mimeType string) (rec Reco
 			return Record{}, fmt.Errorf("blobs: link cas file: %w", err)
 		}
 	}
+	if !existed {
+		if err := syncDir(filepath.Dir(dstPath)); err != nil {
+			return Record{}, err
+		}
+	}
 
 	if err := os.Remove(tmpPath); err != nil {
 		return Record{}, fmt.Errorf("blobs: unlink temp file: %w", err)
@@ -299,6 +319,71 @@ func (s *Store) Put(ctx context.Context, r io.Reader, mimeType string) (rec Reco
 		StorageRelPath: relPath,
 		Existed:        existed,
 	}, nil
+}
+
+func syncDir(dirPath string) error {
+	dir, err := os.Open(dirPath)
+	if err != nil {
+		return fmt.Errorf("blobs: open bucket dir: %w", err)
+	}
+	syncErr := dir.Sync()
+	closeErr := dir.Close()
+	if syncErr != nil {
+		syncErr = fmt.Errorf("blobs: sync bucket dir: %w", syncErr)
+	}
+	if closeErr != nil {
+		closeErr = fmt.Errorf("blobs: close bucket dir: %w", closeErr)
+	}
+	return errors.Join(syncErr, closeErr)
+}
+
+// SweepStaleUploads removes regular upload-* files under <root>/tmp whose ModTime is strictly
+// older than now.Add(-maxAge), ignoring concurrent ErrNotExist races.
+func (s *Store) SweepStaleUploads(maxAge time.Duration, now time.Time) (int, error) {
+	if maxAge < 0 {
+		return 0, fmt.Errorf("blobs: invalid maxAge %v", maxAge)
+	}
+	if now.IsZero() {
+		now = time.Now()
+	}
+	cutoff := now.Add(-maxAge)
+	entries, err := os.ReadDir(s.tmpDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return 0, nil
+		}
+		return 0, fmt.Errorf("blobs: read tmp dir: %w", err)
+	}
+	removed := 0
+	var errs []error
+	for _, entry := range entries {
+		name := entry.Name()
+		if !strings.HasPrefix(name, "upload-") {
+			continue
+		}
+		info, ierr := entry.Info()
+		if ierr != nil {
+			if errors.Is(ierr, os.ErrNotExist) {
+				continue
+			}
+			errs = append(errs, fmt.Errorf("blobs: stat tmp %s: %w", name, ierr))
+			continue
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			if rerr := os.Remove(filepath.Join(s.tmpDir, name)); rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					continue
+				}
+				errs = append(errs, fmt.Errorf("blobs: remove stale tmp %s: %w", name, rerr))
+				continue
+			}
+			removed++
+		}
+	}
+	return removed, errors.Join(errs...)
 }
 
 // AbsPath validates relPath stays within the store root and returns its absolute path.
@@ -318,8 +403,36 @@ func (s *Store) AbsPath(relPath string) (string, error) {
 	return absPath, nil
 }
 
-// Get reads and optionally decompresses the blob at relPath.
-func (s *Store) Get(relPath, compression string) (out []byte, retErr error) {
+type blobReadCloser struct {
+	r        io.Reader
+	zr       *zstd.Decoder
+	f        *os.File
+	relPath  string
+	once     sync.Once
+	closeErr error
+}
+
+func (b *blobReadCloser) Read(p []byte) (int, error) {
+	return b.r.Read(p)
+}
+
+func (b *blobReadCloser) Close() error {
+	b.once.Do(func() {
+		if b.zr != nil {
+			b.zr.Close()
+		}
+		if b.f != nil {
+			if cerr := b.f.Close(); cerr != nil {
+				b.closeErr = fmt.Errorf("blobs: close %s: %w", b.relPath, cerr)
+			}
+		}
+	})
+	return b.closeErr
+}
+
+// OpenReader opens a streaming reader for the blob at relPath, transparently decompressing zstd
+// payloads. Close is idempotent and closes both the decoder and underlying file descriptor.
+func (s *Store) OpenReader(relPath, compression string) (io.ReadCloser, error) {
 	absPath, err := s.AbsPath(relPath)
 	if err != nil {
 		return nil, err
@@ -331,33 +444,59 @@ func (s *Store) Get(relPath, compression string) (out []byte, retErr error) {
 		}
 		return nil, fmt.Errorf("blobs: open %s: %w", relPath, err)
 	}
-	defer func() {
-		if cerr := f.Close(); cerr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("blobs: close %s: %w", relPath, cerr))
-		}
-	}()
 
 	switch compression {
 	case CompressionNone, "":
-		data, rerr := io.ReadAll(f)
-		if rerr != nil {
-			return nil, fmt.Errorf("blobs: read %s: %w", relPath, rerr)
-		}
-		return data, nil
+		return &blobReadCloser{r: f, f: f, relPath: relPath}, nil
 	case CompressionZstd:
 		zr, zerr := zstd.NewReader(f)
 		if zerr != nil {
-			return nil, fmt.Errorf("blobs: init zstd reader: %w", zerr)
+			cerr := f.Close()
+			return nil, errors.Join(fmt.Errorf("blobs: init zstd reader: %w", zerr), cerr)
 		}
-		defer zr.Close()
-		data, rerr := io.ReadAll(zr)
-		if rerr != nil {
+		return &blobReadCloser{r: zr, zr: zr, f: f, relPath: relPath}, nil
+	default:
+		cerr := f.Close()
+		return nil, errors.Join(fmt.Errorf("blobs: unsupported compression %q", compression), cerr)
+	}
+}
+
+// GetLimited reads and optionally decompresses the blob at relPath up to maxBytes uncompressed bytes.
+// It returns ErrBlobTooLarge if the uncompressed payload exceeds maxBytes.
+func (s *Store) GetLimited(relPath, compression string, maxBytes int64) (out []byte, retErr error) {
+	if maxBytes <= 0 {
+		return nil, fmt.Errorf("blobs: maxBytes must be positive, got %d", maxBytes)
+	}
+	rc, err := s.OpenReader(relPath, compression)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		if cerr := rc.Close(); cerr != nil {
+			retErr = errors.Join(retErr, cerr)
+		}
+	}()
+
+	limit := maxBytes + 1
+	if maxBytes == math.MaxInt64 {
+		limit = math.MaxInt64
+	}
+	data, rerr := io.ReadAll(io.LimitReader(rc, limit))
+	if rerr != nil {
+		if compression == CompressionZstd {
 			return nil, fmt.Errorf("blobs: decompress %s: %w", relPath, rerr)
 		}
-		return data, nil
-	default:
-		return nil, fmt.Errorf("blobs: unsupported compression %q", compression)
+		return nil, fmt.Errorf("blobs: read %s: %w", relPath, rerr)
 	}
+	if int64(len(data)) > maxBytes {
+		return nil, fmt.Errorf("%w: %s exceeds %d bytes", ErrBlobTooLarge, relPath, maxBytes)
+	}
+	return data, nil
+}
+
+// Get reads and optionally decompresses the blob at relPath up to DefaultMaxInMemoryBlobBytes.
+func (s *Store) Get(relPath, compression string) ([]byte, error) {
+	return s.GetLimited(relPath, compression, DefaultMaxInMemoryBlobBytes)
 }
 
 // Delete removes the blob file at relPath.
