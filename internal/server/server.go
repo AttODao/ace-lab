@@ -405,6 +405,16 @@ func (s *Server) EffectiveConcurrency() (maxWarm, light, heavy int) {
 	return s.effectiveConcurrencyFor(cur)
 }
 
+// EffectiveRetention returns the effective (flowSessionSec, flowNodeSec, flowNodeAutoDismissSec, sessionAutoArchiveSec)
+// retention durations in seconds, applying persisted UserSettings overrides on top of defaults.
+func (s *Server) EffectiveRetention() (flowSessionSec, flowNodeSec, flowNodeAutoDismissSec, sessionAutoArchiveSec int64) {
+	cur, _ := s.CurrentSettings()
+	return config.EffectiveFlowSessionRetentionSec(cur),
+		config.EffectiveFlowNodeRetentionSec(cur),
+		config.EffectiveFlowNodeAutoDismissSec(cur),
+		config.EffectiveSessionAutoArchiveSec(cur)
+}
+
 func applyBackendConcurrency(b gate.ExecutionBackend, light, heavy int) {
 	if b == nil {
 		return
@@ -1127,18 +1137,26 @@ type featureSlotView struct {
 }
 
 type settingsSystemInfoView struct {
-	EnginesCount              int    `json:"engines_count"`
-	ProjectsCount             int    `json:"projects_count"`
-	QuotaMode                 string `json:"quota_mode"`
-	AuthEnabled               bool   `json:"auth_enabled"`
-	ArchiveAttached           bool   `json:"archive_attached"`
-	DisallowModelsCount       int    `json:"disallow_models_count"`
-	DefaultMaxWarmWorkers     int    `json:"default_max_warm_workers"`
-	DefaultLightConcurrency   int    `json:"default_light_concurrency"`
-	DefaultHeavyConcurrency   int    `json:"default_heavy_concurrency"`
-	EffectiveMaxWarmWorkers   int    `json:"effective_max_warm_workers"`
-	EffectiveLightConcurrency int    `json:"effective_light_concurrency"`
-	EffectiveHeavyConcurrency int    `json:"effective_heavy_concurrency"`
+	EnginesCount                       int    `json:"engines_count"`
+	ProjectsCount                      int    `json:"projects_count"`
+	QuotaMode                          string `json:"quota_mode"`
+	AuthEnabled                        bool   `json:"auth_enabled"`
+	ArchiveAttached                    bool   `json:"archive_attached"`
+	DisallowModelsCount                int    `json:"disallow_models_count"`
+	DefaultMaxWarmWorkers              int    `json:"default_max_warm_workers"`
+	DefaultLightConcurrency            int    `json:"default_light_concurrency"`
+	DefaultHeavyConcurrency            int    `json:"default_heavy_concurrency"`
+	EffectiveMaxWarmWorkers            int    `json:"effective_max_warm_workers"`
+	EffectiveLightConcurrency          int    `json:"effective_light_concurrency"`
+	EffectiveHeavyConcurrency          int    `json:"effective_heavy_concurrency"`
+	DefaultFlowSessionRetentionHours   int    `json:"default_flow_session_retention_hours"`
+	DefaultFlowNodeRetentionHours      int    `json:"default_flow_node_retention_hours"`
+	DefaultFlowNodeAutoDismissHours    int    `json:"default_flow_node_auto_dismiss_hours"`
+	DefaultSessionAutoArchiveHours     int    `json:"default_session_auto_archive_hours"`
+	EffectiveFlowSessionRetentionHours int    `json:"effective_flow_session_retention_hours"`
+	EffectiveFlowNodeRetentionHours    int    `json:"effective_flow_node_retention_hours"`
+	EffectiveFlowNodeAutoDismissHours  int    `json:"effective_flow_node_auto_dismiss_hours"`
+	EffectiveSessionAutoArchiveHours   int    `json:"effective_session_auto_archive_hours"`
 }
 
 type settingsResponse struct {
@@ -1255,18 +1273,26 @@ func (s *Server) buildSettingsResponse(cur config.UserSettings, rev int64) setti
 		FeatureSlots:     slots,
 		AvailableModels:  writableModels,
 		SystemInfo: settingsSystemInfoView{
-			EnginesCount:              len(s.bundle.Engines.Engines),
-			ProjectsCount:             projectsCount,
-			QuotaMode:                 quotaMode,
-			AuthEnabled:               s.authToken != "",
-			ArchiveAttached:           s.store != nil && s.store.Archive() != nil,
-			DisallowModelsCount:       len(s.bundle.Routing.DisallowModels),
-			DefaultMaxWarmWorkers:     defWarm,
-			DefaultLightConcurrency:   defLight,
-			DefaultHeavyConcurrency:   defHeavy,
-			EffectiveMaxWarmWorkers:   effWarm,
-			EffectiveLightConcurrency: effLight,
-			EffectiveHeavyConcurrency: effHeavy,
+			EnginesCount:                       len(s.bundle.Engines.Engines),
+			ProjectsCount:                      projectsCount,
+			QuotaMode:                          quotaMode,
+			AuthEnabled:                        s.authToken != "",
+			ArchiveAttached:                    s.store != nil && s.store.Archive() != nil,
+			DisallowModelsCount:                len(s.bundle.Routing.DisallowModels),
+			DefaultMaxWarmWorkers:              defWarm,
+			DefaultLightConcurrency:            defLight,
+			DefaultHeavyConcurrency:            defHeavy,
+			EffectiveMaxWarmWorkers:            effWarm,
+			EffectiveLightConcurrency:          effLight,
+			EffectiveHeavyConcurrency:          effHeavy,
+			DefaultFlowSessionRetentionHours:   config.DefaultFlowSessionRetentionHours,
+			DefaultFlowNodeRetentionHours:      config.DefaultFlowNodeRetentionHours,
+			DefaultFlowNodeAutoDismissHours:    config.DefaultFlowNodeAutoDismissHours,
+			DefaultSessionAutoArchiveHours:     config.DefaultSessionAutoArchiveHours,
+			EffectiveFlowSessionRetentionHours: int(config.EffectiveFlowSessionRetentionSec(cleanCur) / 3600),
+			EffectiveFlowNodeRetentionHours:    int(config.EffectiveFlowNodeRetentionSec(cleanCur) / 3600),
+			EffectiveFlowNodeAutoDismissHours:  int(config.EffectiveFlowNodeAutoDismissSec(cleanCur) / 3600),
+			EffectiveSessionAutoArchiveHours:   int(config.EffectiveSessionAutoArchiveSec(cleanCur) / 3600),
 		},
 	}
 }
@@ -1301,22 +1327,26 @@ func (s *Server) handleGetSettings(w http.ResponseWriter, _ *http.Request) {
 }
 
 type patchSettingsRequest struct {
-	Theme             *string                                 `json:"theme"`
-	UILanguage        *string                                 `json:"ui_language"`
-	AgentLanguage     *string                                 `json:"agent_language"`
-	DefaultMode       *string                                 `json:"default_mode"`
-	DefaultUnattended *bool                                   `json:"default_unattended"`
-	SendKey           *string                                 `json:"send_key"`
-	ThinkingDisplay   *string                                 `json:"thinking_display"`
-	FontScale         *string                                 `json:"font_scale"`
-	CodeWrap          *bool                                   `json:"code_wrap"`
-	HideFlowSessions  *bool                                   `json:"hide_flow_sessions"`
-	NotifyBrowser     *bool                                   `json:"notify_browser"`
-	NotifySound       *bool                                   `json:"notify_sound"`
-	MaxWarmWorkers    *int                                    `json:"max_warm_workers"`
-	LightConcurrency  *int                                    `json:"light_concurrency"`
-	HeavyConcurrency  *int                                    `json:"heavy_concurrency"`
-	FeatureModels     map[string]*config.FeatureModelOverride `json:"feature_models"`
+	Theme                     *string                                 `json:"theme"`
+	UILanguage                *string                                 `json:"ui_language"`
+	AgentLanguage             *string                                 `json:"agent_language"`
+	DefaultMode               *string                                 `json:"default_mode"`
+	DefaultUnattended         *bool                                   `json:"default_unattended"`
+	SendKey                   *string                                 `json:"send_key"`
+	ThinkingDisplay           *string                                 `json:"thinking_display"`
+	FontScale                 *string                                 `json:"font_scale"`
+	CodeWrap                  *bool                                   `json:"code_wrap"`
+	HideFlowSessions          *bool                                   `json:"hide_flow_sessions"`
+	NotifyBrowser             *bool                                   `json:"notify_browser"`
+	NotifySound               *bool                                   `json:"notify_sound"`
+	MaxWarmWorkers            *int                                    `json:"max_warm_workers"`
+	LightConcurrency          *int                                    `json:"light_concurrency"`
+	HeavyConcurrency          *int                                    `json:"heavy_concurrency"`
+	FlowSessionRetentionHours *int                                    `json:"flow_session_retention_hours"`
+	FlowNodeRetentionHours    *int                                    `json:"flow_node_retention_hours"`
+	FlowNodeAutoDismissHours  *int                                    `json:"flow_node_auto_dismiss_hours"`
+	SessionAutoArchiveHours   *int                                    `json:"session_auto_archive_hours"`
+	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models"`
 }
 
 func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsRequest) (settingsResponse, int, string, error) {
@@ -1398,6 +1428,30 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid heavy_concurrency %d (must be 0..%d)", *req.HeavyConcurrency, config.MaxUserHeavyConcurrency)
 		}
 		next.HeavyConcurrency = *req.HeavyConcurrency
+	}
+	if req.FlowSessionRetentionHours != nil {
+		if !config.IsValidFlowSessionRetentionHours(*req.FlowSessionRetentionHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid flow_session_retention_hours %d (must be 0..%d)", *req.FlowSessionRetentionHours, config.MaxUserFlowSessionRetentionHours)
+		}
+		next.FlowSessionRetentionHours = *req.FlowSessionRetentionHours
+	}
+	if req.FlowNodeRetentionHours != nil {
+		if !config.IsValidFlowNodeRetentionHours(*req.FlowNodeRetentionHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid flow_node_retention_hours %d (must be 0..%d)", *req.FlowNodeRetentionHours, config.MaxUserFlowNodeRetentionHours)
+		}
+		next.FlowNodeRetentionHours = *req.FlowNodeRetentionHours
+	}
+	if req.FlowNodeAutoDismissHours != nil {
+		if !config.IsValidFlowNodeAutoDismissHours(*req.FlowNodeAutoDismissHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid flow_node_auto_dismiss_hours %d (must be 0..%d)", *req.FlowNodeAutoDismissHours, config.MaxUserFlowNodeAutoDismissHours)
+		}
+		next.FlowNodeAutoDismissHours = *req.FlowNodeAutoDismissHours
+	}
+	if req.SessionAutoArchiveHours != nil {
+		if !config.IsValidSessionAutoArchiveHours(*req.SessionAutoArchiveHours) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid session_auto_archive_hours %d (must be 0..%d)", *req.SessionAutoArchiveHours, config.MaxUserSessionAutoArchiveHours)
+		}
+		next.SessionAutoArchiveHours = *req.SessionAutoArchiveHours
 	}
 
 	if len(req.FeatureModels) > 0 {

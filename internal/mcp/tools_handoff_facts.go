@@ -396,23 +396,27 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 
 // SettingsPatchRequest carries an ace_settings_update request to WorkspaceAdminController.
 type SettingsPatchRequest struct {
-	Theme             *string                                 `json:"theme,omitempty"`
-	UILanguage        *string                                 `json:"ui_language,omitempty"`
-	AgentLanguage     *string                                 `json:"agent_language,omitempty"`
-	DefaultMode       *string                                 `json:"default_mode,omitempty"`
-	DefaultUnattended *bool                                   `json:"default_unattended,omitempty"`
-	SendKey           *string                                 `json:"send_key,omitempty"`
-	ThinkingDisplay   *string                                 `json:"thinking_display,omitempty"`
-	FontScale         *string                                 `json:"font_scale,omitempty"`
-	CodeWrap          *bool                                   `json:"code_wrap,omitempty"`
-	HideFlowSessions  *bool                                   `json:"hide_flow_sessions,omitempty"`
-	NotifyBrowser     *bool                                   `json:"notify_browser,omitempty"`
-	NotifySound       *bool                                   `json:"notify_sound,omitempty"`
-	MaxWarmWorkers    *int                                    `json:"max_warm_workers,omitempty"`
-	LightConcurrency  *int                                    `json:"light_concurrency,omitempty"`
-	HeavyConcurrency  *int                                    `json:"heavy_concurrency,omitempty"`
-	FeatureModels     map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
-	Reset             bool                                    `json:"reset,omitempty"`
+	Theme                     *string                                 `json:"theme,omitempty"`
+	UILanguage                *string                                 `json:"ui_language,omitempty"`
+	AgentLanguage             *string                                 `json:"agent_language,omitempty"`
+	DefaultMode               *string                                 `json:"default_mode,omitempty"`
+	DefaultUnattended         *bool                                   `json:"default_unattended,omitempty"`
+	SendKey                   *string                                 `json:"send_key,omitempty"`
+	ThinkingDisplay           *string                                 `json:"thinking_display,omitempty"`
+	FontScale                 *string                                 `json:"font_scale,omitempty"`
+	CodeWrap                  *bool                                   `json:"code_wrap,omitempty"`
+	HideFlowSessions          *bool                                   `json:"hide_flow_sessions,omitempty"`
+	NotifyBrowser             *bool                                   `json:"notify_browser,omitempty"`
+	NotifySound               *bool                                   `json:"notify_sound,omitempty"`
+	MaxWarmWorkers            *int                                    `json:"max_warm_workers,omitempty"`
+	LightConcurrency          *int                                    `json:"light_concurrency,omitempty"`
+	HeavyConcurrency          *int                                    `json:"heavy_concurrency,omitempty"`
+	FlowSessionRetentionHours *int                                    `json:"flow_session_retention_hours,omitempty"`
+	FlowNodeRetentionHours    *int                                    `json:"flow_node_retention_hours,omitempty"`
+	FlowNodeAutoDismissHours  *int                                    `json:"flow_node_auto_dismiss_hours,omitempty"`
+	SessionAutoArchiveHours   *int                                    `json:"session_auto_archive_hours,omitempty"`
+	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
+	Reset                     bool                                    `json:"reset,omitempty"`
 }
 
 // ProjectUpsertRequest carries an ace_project_upsert request to WorkspaceAdminController.
@@ -709,25 +713,29 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, max_warm_workers, light_concurrency, heavy_concurrency, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
-							"theme":              map[string]any{"type": "string", "enum": []string{"everforest-dark", "everforest-light", "catppuccin-mocha", "tokyo-night", "gruvbox-dark", "system"}},
-							"ui_language":        map[string]any{"type": "string", "enum": []string{"auto", "en", "ja"}},
-							"agent_language":     map[string]any{"type": "string", "enum": []string{"default", "en", "ja"}},
-							"default_mode":       map[string]any{"type": "string", "enum": []string{"act", "ask_plan"}},
-							"default_unattended": map[string]any{"type": "boolean"},
-							"send_key":           map[string]any{"type": "string", "enum": []string{"enter", "ctrl_enter"}},
-							"thinking_display":   map[string]any{"type": "string", "enum": []string{"collapse_on_reply", "always_expanded", "always_collapsed"}},
-							"font_scale":         map[string]any{"type": "string", "enum": []string{"compact", "default", "comfortable"}},
-							"code_wrap":          map[string]any{"type": "boolean"},
-							"hide_flow_sessions": map[string]any{"type": "boolean"},
-							"notify_browser":     map[string]any{"type": "boolean"},
-							"notify_sound":       map[string]any{"type": "boolean"},
-							"max_warm_workers":   map[string]any{"type": "integer", "minimum": 0},
-							"light_concurrency":  map[string]any{"type": "integer", "minimum": 0},
-							"heavy_concurrency":  map[string]any{"type": "integer", "minimum": 0},
+							"theme":                        map[string]any{"type": "string", "enum": []string{"everforest-dark", "everforest-light", "catppuccin-mocha", "tokyo-night", "gruvbox-dark", "system"}},
+							"ui_language":                  map[string]any{"type": "string", "enum": []string{"auto", "en", "ja"}},
+							"agent_language":               map[string]any{"type": "string", "enum": []string{"default", "en", "ja"}},
+							"default_mode":                 map[string]any{"type": "string", "enum": []string{"act", "ask_plan"}},
+							"default_unattended":           map[string]any{"type": "boolean"},
+							"send_key":                     map[string]any{"type": "string", "enum": []string{"enter", "ctrl_enter"}},
+							"thinking_display":             map[string]any{"type": "string", "enum": []string{"collapse_on_reply", "always_expanded", "always_collapsed"}},
+							"font_scale":                   map[string]any{"type": "string", "enum": []string{"compact", "default", "comfortable"}},
+							"code_wrap":                    map[string]any{"type": "boolean"},
+							"hide_flow_sessions":           map[string]any{"type": "boolean"},
+							"notify_browser":               map[string]any{"type": "boolean"},
+							"notify_sound":                 map[string]any{"type": "boolean"},
+							"max_warm_workers":             map[string]any{"type": "integer", "minimum": 0},
+							"light_concurrency":            map[string]any{"type": "integer", "minimum": 0},
+							"heavy_concurrency":            map[string]any{"type": "integer", "minimum": 0},
+							"flow_session_retention_hours": map[string]any{"type": "integer", "minimum": 0},
+							"flow_node_retention_hours":    map[string]any{"type": "integer", "minimum": 0},
+							"flow_node_auto_dismiss_hours": map[string]any{"type": "integer", "minimum": 0},
+							"session_auto_archive_hours":   map[string]any{"type": "integer", "minimum": 0},
 							"feature_models": map[string]any{
 								"type":        "object",
 								"description": "Per-feature model override map keyed by slot ('chat', 'flow_agent', 'architect'); pass null or empty model to clear a slot.",
