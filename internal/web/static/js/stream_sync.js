@@ -1487,10 +1487,16 @@
   }
 
   async function loadTasks() {
-    const data = await apiFetch('/api/v1/tasks');
+    const [data, consStatus] = await Promise.all([
+      apiFetch('/api/v1/tasks'),
+      apiFetch('/api/v1/ops/consolidate/status').catch(() => null)
+    ]);
     state.tasksData = data || {};
+    if (consStatus && typeof AceLab.applyConsolidationStatus === 'function') {
+      AceLab.applyConsolidationStatus(consStatus, { fromWS: false, skipRender: true });
+    }
     updateNavIndicators();
-    if (state.view === 'tasks' && typeof AceLab.renderTasksView === 'function') {
+    if ((state.view === 'tasks' || state.view === 'ops') && typeof AceLab.renderTasksView === 'function') {
       AceLab.renderTasksView();
     }
     return data;
@@ -1757,6 +1763,21 @@
             AceLab.selectSession(sid).catch(() => {});
           }
         }
+        if (
+          (state.consolidationStatus && state.consolidationStatus.status === 'running') ||
+          state.view === 'knowledge' ||
+          state.view === 'tasks' ||
+          state.view === 'ops'
+        ) {
+          apiFetch('/api/v1/ops/consolidate/status').then((st) => {
+            if (st && typeof AceLab.applyConsolidationStatus === 'function') {
+              const wasRunning = Boolean(state.consolidationStatus && state.consolidationStatus.status === 'running');
+              AceLab.applyConsolidationStatus(st, {
+                fromWS: wasRunning && (st.status === 'completed' || st.status === 'failed')
+              });
+            }
+          }).catch(() => {});
+        }
       }
     });
     ws.addEventListener('message', (evt) => {
@@ -1875,6 +1896,14 @@
                 Promise.resolve(AceLab.loadProfiles()).catch(() => {});
               }
             }
+          }
+          return;
+        }
+        if (frame.seq === 0 && frame.kind === 'consolidation_updated') {
+          const rawPayload = frame.payload !== undefined ? frame.payload : frame.payload_json;
+          const parsed = parseJSONPayload(rawPayload);
+          if (parsed && typeof AceLab.applyConsolidationStatus === 'function') {
+            AceLab.applyConsolidationStatus(parsed, { fromWS: true });
           }
           return;
         }

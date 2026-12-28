@@ -34,6 +34,7 @@
   let flowQuickSubmitting = false;
   let opsReflectRunning = false;
   let opsConsolidateRunning = false;
+  let opsConsolidatePostInFlight = false;
   let tasksGCRunning = false;
   let reflectProjectId = '';
   let learningLoadSeq = 0;
@@ -2492,6 +2493,150 @@
     );
   }
 
+  function isConsolidationRunning() {
+    return Boolean(opsConsolidateRunning || (state.consolidationStatus && state.consolidationStatus.status === 'running'));
+  }
+
+  function formatConsolidateButtonLabel() {
+    const running = isConsolidationRunning();
+    const st = state.consolidationStatus;
+    if (running && st && st.status === 'running' && Number(st.total_batches) > 0 && Number(st.batch) > 0) {
+      return tr(
+        'knowledge.consolidating_batch',
+        'Consolidating ({batch}/{total})…',
+        '統合中 ({batch}/{total})…',
+        { batch: Number(st.batch), total: Number(st.total_batches) }
+      );
+    }
+    if (running) {
+      return tr('knowledge.consolidating', 'Consolidating…', '統合中…');
+    }
+    return tr('knowledge.consolidate_now', 'Consolidate Now', '今すぐ統合');
+  }
+
+  function updateConsolidateButtonsInPlace() {
+    if (typeof document === 'undefined' || !document || typeof document.querySelectorAll !== 'function') return 0;
+    const running = isConsolidationRunning();
+    const label = formatConsolidateButtonLabel();
+    const btns = document.querySelectorAll('.ops-consolidate-btn');
+    let updated = 0;
+    if (btns && typeof btns.length === 'number') {
+      for (let i = 0; i < btns.length; i++) {
+        const btn = btns[i];
+        if (!btn) continue;
+        btn.disabled = running;
+        if (running) {
+          if (typeof btn.setAttribute === 'function') btn.setAttribute('disabled', '');
+        } else if (typeof btn.removeAttribute === 'function') {
+          btn.removeAttribute('disabled');
+        }
+        const span = typeof btn.querySelector === 'function' ? btn.querySelector('span') : null;
+        if (span) {
+          span.textContent = label;
+        } else if ('innerHTML' in btn) {
+          btn.innerHTML = `${ico('sparkles', 13)}<span>${esc(label)}</span>`;
+        } else if ('textContent' in btn) {
+          btn.textContent = label;
+        }
+        updated++;
+      }
+    }
+    return updated;
+  }
+
+  function updateEpochPillsInPlace() {
+    const curEpoch = Number(state.knowledgeEpoch || 0);
+    const epochText = tr('knowledge.epoch.pill', 'Epoch #{n}', 'エポック #{n}', { n: curEpoch });
+    for (const pillId of ['knowledge-epoch-pill', 'ops-epoch-pill']) {
+      const pill = el(pillId);
+      if (pill) {
+        pill.textContent = epochText;
+        if (typeof pill.setAttribute === 'function') {
+          pill.setAttribute('data-epoch', String(curEpoch));
+        }
+      }
+    }
+  }
+
+  function applyConsolidationStatus(status, opts) {
+    if (!status || typeof status !== 'object') return false;
+    const nextStatus = typeof status.status === 'string' ? status.status.trim() : '';
+    if (!nextStatus) return false;
+    const options = (opts && typeof opts === 'object') ? opts : {};
+    const fromWS = Boolean(options.fromWS);
+    const skipRender = Boolean(options.skipRender);
+
+    if (!fromWS && opsConsolidatePostInFlight && nextStatus === 'idle') {
+      return false;
+    }
+
+    const prev = state.consolidationStatus;
+    if (prev && status.job_id && prev.job_id === status.job_id) {
+      const prevUpd = prev.updated_at;
+      const nextUpd = status.updated_at;
+      if (prevUpd !== undefined && prevUpd !== null && nextUpd !== undefined && nextUpd !== null && nextUpd < prevUpd) {
+        return false;
+      }
+      const prevTerminal = prev.status === 'completed' || prev.status === 'failed';
+      if (prevTerminal && nextStatus === 'running') {
+        return false;
+      }
+      if (
+        prev.status === 'running' &&
+        nextStatus === 'running' &&
+        prevUpd !== undefined && prevUpd !== null &&
+        nextUpd === prevUpd &&
+        Number(status.batch || 0) < Number(prev.batch || 0)
+      ) {
+        return false;
+      }
+    }
+
+    state.consolidationStatus = status;
+    opsConsolidateRunning = nextStatus === 'running';
+
+    const editorBusy = hasActiveInlineEditor(state.view);
+    const jobId = status.job_id ? String(status.job_id) : '';
+    const alreadyToasted = Boolean(jobId && jobId === state.lastToastedConsolidationJobId);
+
+    if (fromWS && nextStatus === 'completed' && !alreadyToasted) {
+      state.lastToastedConsolidationJobId = jobId;
+      const res = (status.result && typeof status.result === 'object') ? status.result : status;
+      if (typeof res.epoch === 'number' && Number.isFinite(res.epoch)) {
+        state.knowledgeEpoch = res.epoch;
+        updateEpochPillsInPlace();
+      }
+      if (typeof res.global_epoch === 'number' && Number.isFinite(res.global_epoch)) {
+        state.knowledgeGlobalEpoch = res.global_epoch;
+      }
+      showToast(formatConsolidateToast(res));
+      if (!editorBusy) {
+        const refreshes = [refreshKnowledgeAndOps()];
+        if (state.view === 'tasks' || state.view === 'ops') {
+          if (typeof AceLab.loadTasks === 'function') {
+            refreshes.push(AceLab.loadTasks().catch(() => {}));
+          }
+        }
+        Promise.all(refreshes).catch(() => {});
+      }
+    } else if (fromWS && nextStatus === 'failed' && !alreadyToasted) {
+      state.lastToastedConsolidationJobId = jobId;
+      const errMsg = (typeof status.error === 'string' && status.error.trim())
+        ? status.error.trim()
+        : (status.error && typeof status.error === 'object' && status.error.message
+            ? String(status.error.message)
+            : tr('knowledge.consolidate_failed', 'Consolidation failed', '統合処理に失敗しました'));
+      showToast(errMsg, true);
+    }
+
+    const updatedInPlace = updateConsolidateButtonsInPlace();
+    if (!skipRender && !editorBusy && updatedInPlace === 0) {
+      if (state.view === 'knowledge') renderKnowledgeView();
+      else if (state.view === 'tasks' || state.view === 'ops') renderTasksView();
+    }
+    return true;
+  }
+
   function formatKnowledgeItemKind(kind) {
     const k = String(kind || '').trim().toLowerCase();
     if (!k) return '';
@@ -2559,11 +2704,12 @@
       if (!silent) throw err;
       return null;
     });
-    const [activeItemsResp, archivedItemsResp, activeMacrosResp, archivedMacrosResp] = await Promise.all([
+    const [activeItemsResp, archivedItemsResp, activeMacrosResp, archivedMacrosResp, consolidateStatusResp] = await Promise.all([
       fetchSafe(`/api/v1/ops/knowledge-items?project_id=${qProj}&status=active`),
       fetchSafe(`/api/v1/ops/knowledge-items?project_id=${qProj}&status=archived`),
       fetchSafe(`/api/v1/ops/macros?project_id=${qProj}&status=active`),
-      fetchSafe(`/api/v1/ops/macros?project_id=${qProj}&status=archived`)
+      fetchSafe(`/api/v1/ops/macros?project_id=${qProj}&status=archived`),
+      apiFetch('/api/v1/ops/consolidate/status').catch(() => null)
     ]);
     if (seq !== learningLoadSeq) return null;
 
@@ -2598,6 +2744,9 @@
       if (Array.isArray(archivedMacrosResp.macros)) {
         state.knowledgeMacrosArchived = archivedMacrosResp.macros;
       }
+    }
+    if (consolidateStatusResp && typeof consolidateStatusResp === 'object') {
+      applyConsolidationStatus(consolidateStatusResp, { fromWS: false, skipRender: true });
     }
     state.knowledgeLearningLoaded = true;
 
@@ -2971,6 +3120,7 @@
 
     const curEpoch = Number(state.knowledgeEpoch || 0);
     const epochPillHTML = `<span class="status-pill aqua tabular" id="ops-epoch-pill" data-epoch="${curEpoch}">${esc(tr('knowledge.epoch.pill', 'Epoch #{n}', 'エポック #{n}', { n: curEpoch }))}</span>`;
+    const consolidatingNow = isConsolidationRunning();
 
     host.innerHTML = `
       <div class="page-head">
@@ -2983,7 +3133,7 @@
         </div>
         <div class="page-head-actions">
           <button type="button" class="btn ghost sm" data-action="tasks-refresh">${ico('refresh', 13)}<span>${esc(tr('tasks.refresh', 'Refresh', '更新'))}</span></button>
-          <button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${opsConsolidateRunning ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(opsConsolidateRunning ? tr('knowledge.consolidating', 'Consolidating…', '統合中…') : tr('knowledge.consolidate_now', 'Consolidate Now', '今すぐ統合'))}</span></button>
+          <button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${consolidatingNow ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(formatConsolidateButtonLabel())}</span></button>
           <button type="button" class="btn soft-aqua sm" data-action="tasks-run-gc" title="${esc(tr('tasks.gc_desc', 'Prune unreferenced blobs, clean stale checkpoint refs, and rebuild search index.', '未参照ブロブの削除、古いチェックポイント参照の整理、検索インデックスの再構築を行います。'))}"${tasksGCRunning ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(tasksGCRunning ? tr('tasks.running_gc', 'Running GC…', 'GC 実行中…') : tr('tasks.run_gc', 'Run Maintenance GC', 'メンテナンス GC を実行'))}</span></button>
         </div>
       </div>
@@ -3949,7 +4099,8 @@
         ${ico('chevron-down', 12)}
       </button>`;
 
-    const consolidateBtnHTML = `<button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${opsConsolidateRunning ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(opsConsolidateRunning ? tr('knowledge.consolidating', 'Consolidating…', '統合中…') : tr('knowledge.consolidate_now', 'Consolidate Now', '今すぐ統合'))}</span></button>`;
+    const consolidatingNow = isConsolidationRunning();
+    const consolidateBtnHTML = `<button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${consolidatingNow ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(formatConsolidateButtonLabel())}</span></button>`;
 
     let contextActionsHTML = '';
     if (subtab === 'proposals') {
@@ -6094,34 +6245,71 @@
       if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
     },
     'ops-consolidate': (target) => {
-      if (opsConsolidateRunning || (target && target.disabled)) return;
+      if (isConsolidationRunning() || (target && target.disabled)) return;
       const rawScope = currentKnowledgeScopeProjectId();
       const projectId = rawScope === 'global' ? '' : rawScope;
+      opsConsolidatePostInFlight = true;
       opsConsolidateRunning = true;
-      if (state.view === 'knowledge') renderKnowledgeView();
-      else if (state.view === 'tasks' || state.view === 'ops') renderTasksView();
-      apiFetch('/api/v1/ops/consolidate', {
-        method: 'POST',
-        json: { project_id: projectId, dry_run: false }
-      }).then((res) => {
-        opsConsolidateRunning = false;
-        if (res && typeof res.epoch === 'number' && Number.isFinite(res.epoch)) {
-          state.knowledgeEpoch = res.epoch;
-        }
-        if (res && typeof res.global_epoch === 'number' && Number.isFinite(res.global_epoch)) {
-          state.knowledgeGlobalEpoch = res.global_epoch;
-        }
-        showToast(formatConsolidateToast(res));
-        const refreshes = [refreshKnowledgeAndOps()];
-        if (state.view === 'tasks' || state.view === 'ops') {
-          if (typeof AceLab.loadTasks === 'function') refreshes.push(AceLab.loadTasks().catch(() => {}));
-        }
-        return Promise.all(refreshes);
-      }).catch((err) => {
-        opsConsolidateRunning = false;
-        showToast((err && err.message) ? err.message : tr('knowledge.consolidate_failed', 'Consolidation failed', '統合処理に失敗しました'), true);
+      const editorBusyStart = hasActiveInlineEditor(state.view);
+      const updatedStart = updateConsolidateButtonsInPlace();
+      if (!editorBusyStart && updatedStart === 0) {
         if (state.view === 'knowledge') renderKnowledgeView();
         else if (state.view === 'tasks' || state.view === 'ops') renderTasksView();
+      }
+      apiFetch('/api/v1/ops/consolidate', {
+        method: 'POST',
+        json: { project_id: projectId, dry_run: false, async: true }
+      }).then((res) => {
+        opsConsolidatePostInFlight = false;
+        if (res && res.status === 'running') {
+          const alreadyTerminal = Boolean(
+            state.consolidationStatus &&
+            res.job_id &&
+            state.consolidationStatus.job_id === res.job_id &&
+            (state.consolidationStatus.status === 'completed' || state.consolidationStatus.status === 'failed')
+          );
+          applyConsolidationStatus(res, { fromWS: false });
+          if (!alreadyTerminal) {
+            showToast(
+              res.already_running
+                ? tr('knowledge.consolidate_already_running', 'Consolidation is already running in background', '統合処理はすでにバックグラウンドで実行中です')
+                : tr('knowledge.consolidate_started', 'Consolidation started in background', 'バックグラウンドで統合を開始しました')
+            );
+          }
+          return;
+        }
+        const resultObj = (res && res.result && typeof res.result === 'object') ? res.result : res;
+        opsConsolidateRunning = false;
+        if (res && typeof res.status === 'string' && res.status && res.status !== 'running') {
+          state.consolidationStatus = res;
+          if (res.job_id) state.lastToastedConsolidationJobId = String(res.job_id);
+        }
+        if (resultObj && typeof resultObj.epoch === 'number' && Number.isFinite(resultObj.epoch)) {
+          state.knowledgeEpoch = resultObj.epoch;
+          updateEpochPillsInPlace();
+        }
+        if (resultObj && typeof resultObj.global_epoch === 'number' && Number.isFinite(resultObj.global_epoch)) {
+          state.knowledgeGlobalEpoch = resultObj.global_epoch;
+        }
+        showToast(formatConsolidateToast(resultObj));
+        updateConsolidateButtonsInPlace();
+        if (!hasActiveInlineEditor(state.view)) {
+          const refreshes = [refreshKnowledgeAndOps()];
+          if (state.view === 'tasks' || state.view === 'ops') {
+            if (typeof AceLab.loadTasks === 'function') refreshes.push(AceLab.loadTasks().catch(() => {}));
+          }
+          return Promise.all(refreshes);
+        }
+      }).catch((err) => {
+        opsConsolidatePostInFlight = false;
+        opsConsolidateRunning = false;
+        showToast((err && err.message) ? err.message : tr('knowledge.consolidate_failed', 'Consolidation failed', '統合処理に失敗しました'), true);
+        const editorBusyErr = hasActiveInlineEditor(state.view);
+        const updatedErr = updateConsolidateButtonsInPlace();
+        if (!editorBusyErr && updatedErr === 0) {
+          if (state.view === 'knowledge') renderKnowledgeView();
+          else if (state.view === 'tasks' || state.view === 'ops') renderTasksView();
+        }
       });
     },
     'toggle-archived-knowledge': () => {
@@ -7107,6 +7295,9 @@
     loadKnowledgeLearningData,
     parseProposalAdjudication,
     formatConsolidateToast,
+    isConsolidationRunning,
+    formatConsolidateButtonLabel,
+    applyConsolidationStatus,
     loadSettings,
     renderSettingsView,
     scrollToSettingsSection,
