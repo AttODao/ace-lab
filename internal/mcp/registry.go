@@ -141,7 +141,7 @@ func (r *ToolRegistry) ListTools(profile config.ModelBehaviorProfile) []ToolDefi
 	return tools
 }
 
-// DefaultRegistry returns a fresh ToolRegistry populated with the 6 built-in ace_* tools.
+// DefaultRegistry returns a fresh ToolRegistry populated with the 7 built-in ace_* tools.
 func DefaultRegistry() *ToolRegistry {
 	reg := NewToolRegistry()
 	for _, spec := range builtinToolSpecs() {
@@ -319,6 +319,21 @@ func builtinToolSpecs() []ToolSpec {
 				return s.toolFactAppend(ctx, state, rawArgs)
 			},
 		},
+		func() ToolSpec {
+			spec := MacroToolSpec()
+			baseBuild := spec.BuildDefinition
+			spec.BuildDefinition = func(profile config.ModelBehaviorProfile) (ToolDefinition, bool) {
+				preset := profile.ToolPreset.Preset
+				if preset == "" {
+					preset = "standard"
+				}
+				if preset != "standard" {
+					return ToolDefinition{}, false
+				}
+				return baseBuild(profile)
+			}
+			return spec
+		}(),
 	}
 }
 

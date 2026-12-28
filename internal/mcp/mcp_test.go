@@ -3,6 +3,8 @@ package mcp_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +14,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -27,6 +30,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
 type stubExec struct {
@@ -202,9 +206,9 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 	roStdProf.EditStrategy.Mode = edit.ModeReadOnly
 
 	wantMin := []string{"ace_edit", "ace_exec", "ace_read", "ace_request_handoff", "ace_shell"}
-	wantStd := []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_read", "ace_request_handoff", "ace_shell"}
+	wantStd := []string{"ace_edit", "ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell"}
 	wantROMin := []string{"ace_exec", "ace_read", "ace_request_handoff", "ace_shell"}
-	wantROStd := []string{"ace_exec", "ace_fact_append", "ace_read", "ace_request_handoff", "ace_shell"}
+	wantROStd := []string{"ace_exec", "ace_fact_append", "ace_macro", "ace_read", "ace_request_handoff", "ace_shell"}
 
 	if got := toolNames(minProf); !reflect.DeepEqual(got, wantMin) {
 		t.Fatalf("minimal tools = %v, want %v", got, wantMin)
@@ -219,7 +223,7 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 		t.Fatalf("read_only standard tools = %v, want %v", got, wantROStd)
 	}
 
-	// 1b. Verify complete JSON schemas on ace_request_handoff and strategy-tailored ace_edit.
+	// 1b. Verify complete JSON schemas on ace_request_handoff, ace_macro, and strategy-tailored ace_edit.
 	var v4aProf config.ModelBehaviorProfile
 	v4aProf.ToolPreset.Preset = "minimal"
 	v4aProf.EditStrategy.Mode = edit.ModeV4AApplyPatch
@@ -232,6 +236,22 @@ func TestMCPProtocolAuthToolPresetsPlanGateAndHandoffValidation(t *testing.T) {
 		}
 		t.Fatalf("tool %q missing from %v", name, defs)
 		return mcp.ToolDefinition{}
+	}
+	macroSchema := findTool(mcp.ListTools(stdProf), "ace_macro").InputSchema
+	if macroSchema["type"] != "object" || !reflect.DeepEqual(macroSchema["required"], []string{"action"}) {
+		t.Fatalf("unexpected ace_macro schema root: %+v", macroSchema)
+	}
+	mProps := macroSchema["properties"].(map[string]any)
+	actionProp := mProps["action"].(map[string]any)
+	if actionProp["type"] != "string" || !reflect.DeepEqual(actionProp["enum"], []string{"list", "inspect", "run"}) {
+		t.Fatalf("unexpected ace_macro action schema: %+v", actionProp)
+	}
+	if nameProp := mProps["name"].(map[string]any); nameProp["type"] != "string" {
+		t.Fatalf("unexpected ace_macro name schema: %+v", nameProp)
+	}
+	argsProp := mProps["args"].(map[string]any)
+	if argsProp["type"] != "object" || !reflect.DeepEqual(argsProp["additionalProperties"], map[string]any{"type": "string"}) {
+		t.Fatalf("unexpected ace_macro args schema: %+v", argsProp)
 	}
 	handoffSchema := findTool(mcp.ListTools(minProf), "ace_request_handoff").InputSchema
 	hProps := handoffSchema["properties"].(map[string]any)
@@ -1019,8 +1039,8 @@ func TestToolRegistryCustomToolsAndLexicographicalOrder(t *testing.T) {
 	}
 
 	srvTools := srv.ListTools(prof)
-	if len(srvTools) != 8 {
-		t.Fatalf("expected 8 tools (6 built-in + 2 custom), got %d", len(srvTools))
+	if len(srvTools) != 9 {
+		t.Fatalf("expected 9 tools (7 built-in + 2 custom), got %d", len(srvTools))
 	}
 	for i := 1; i < len(srvTools); i++ {
 		if srvTools[i-1].Name >= srvTools[i].Name {
@@ -1033,8 +1053,8 @@ func TestToolRegistryCustomToolsAndLexicographicalOrder(t *testing.T) {
 
 	// Package-level mcp.ListTools must remain isolated from server-local registrations.
 	pkgTools := mcp.ListTools(prof)
-	if len(pkgTools) != 6 {
-		t.Fatalf("expected package-level ListTools to stay at 6 built-ins, got %d", len(pkgTools))
+	if len(pkgTools) != 7 {
+		t.Fatalf("expected package-level ListTools to stay at 7 built-ins, got %d", len(pkgTools))
 	}
 
 	tok, err := mcp.GenerateIPCToken()
@@ -1087,8 +1107,8 @@ func TestToolRegistryCustomToolsAndLexicographicalOrder(t *testing.T) {
 		t.Fatalf("unexpected tools/list result type: %T", listResp.Result)
 	}
 	rpcTools, ok := listMap["tools"].([]mcp.ToolDefinition)
-	if !ok || len(rpcTools) != 8 {
-		t.Fatalf("expected 8 RPC tools, got %T len=%d", listMap["tools"], len(rpcTools))
+	if !ok || len(rpcTools) != 9 {
+		t.Fatalf("expected 9 RPC tools, got %T len=%d", listMap["tools"], len(rpcTools))
 	}
 }
 
@@ -1994,4 +2014,812 @@ func TestMCPToolFailureAndRecoveryPersistence(t *testing.T) {
 			t.Fatalf("turn 2 burst tool_failure count = %d, want 5", turn2Count)
 		}
 	})
+}
+
+type recordingExecStub struct {
+	mu    sync.Mutex
+	reqs  []mcp.ExecRequest
+	fn    func(mcp.ExecRequest) (mcp.ExecResult, error)
+	calls atomic.Int64
+}
+
+func (r *recordingExecStub) SubmitOrRun(_ context.Context, req mcp.ExecRequest) (mcp.ExecResult, error) {
+	r.calls.Add(1)
+	r.mu.Lock()
+	r.reqs = append(r.reqs, req)
+	fn := r.fn
+	r.mu.Unlock()
+	if fn != nil {
+		return fn(req)
+	}
+	return mcp.ExecResult{Status: "passed", ExitCode: 0, Output: "exec:" + req.Cmd}, nil
+}
+
+func (r *recordingExecStub) lastReq() mcp.ExecRequest {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if len(r.reqs) == 0 {
+		return mcp.ExecRequest{}
+	}
+	return r.reqs[len(r.reqs)-1]
+}
+
+func (r *recordingExecStub) resetCalls() {
+	r.calls.Store(0)
+	r.mu.Lock()
+	r.reqs = nil
+	r.mu.Unlock()
+}
+
+func computeTestFrozenPrefixSHA256(t *testing.T, staticPrefix string, defs []mcp.ToolDefinition) string {
+	t.Helper()
+	names := make([]string, len(defs))
+	for i, d := range defs {
+		names[i] = d.Name
+	}
+	slices.Sort(names)
+	canonJSON, err := json.Marshal(struct {
+		MCPServers []string `json:"mcp_servers"`
+		Tools      []string `json:"tools"`
+	}{
+		MCPServers: []string{"ace"},
+		Tools:      names,
+	})
+	if err != nil {
+		t.Fatalf("marshal canonical prefix metadata: %v", err)
+	}
+	h := sha256.New()
+	h.Write([]byte(staticPrefix))
+	h.Write([]byte{0})
+	h.Write(canonJSON)
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+func TestMCPMacroListInspectRunReadOnlyAdversarialAndPrefixStability(t *testing.T) {
+	ctx := context.Background()
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+
+	execStub := &recordingExecStub{}
+	fakeClock := config.NewFakeClock(time.Unix(1700010000, 0).UTC())
+	srv, store, _, sid, _, wt := setupMCPFixture(t, stdProf, false, execStub, mcp.WithClock(fakeClock))
+	if err := srv.RegisterMacroTool(); err != nil {
+		t.Fatalf("RegisterMacroTool idempotent call failed: %v", err)
+	}
+
+	// Seed .ace/project.toml with both a light shell gate and a heavy offload exec gate.
+	aceDir := filepath.Join(wt, ".ace")
+	if err := os.MkdirAll(aceDir, 0o700); err != nil {
+		t.Fatalf("mkdir .ace: %v", err)
+	}
+	projectTOML := "[[gates]]\nname = \"lint\"\ncmd = \"echo gate-lint-ok\"\nbackend = \"local\"\nlock_class = \"light\"\n\n" +
+		"[[gates]]\nname = \"build\"\ncmd = \"go build ./...\"\nbackend = \"offload\"\nlock_class = \"heavy\"\n"
+	if err := os.WriteFile(filepath.Join(aceDir, "project.toml"), []byte(projectTOML), 0o600); err != nil {
+		t.Fatalf("write project.toml: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(wt, "sample.txt"), []byte("hello-macro\n"), 0o600); err != nil {
+		t.Fatalf("write sample.txt: %v", err)
+	}
+
+	pid := "proj-1"
+	if _, err := store.AdvanceActivityEpoch(ctx, "project:"+pid, 5, fakeClock.Now().Unix()); err != nil {
+		t.Fatalf("AdvanceActivityEpoch: %v", err)
+	}
+
+	// Capture baseline tools/list and frozen_prefix_sha256 BEFORE inserting any SQLite tool_macros.
+	listToolsRPC := func(sessionID string) []mcp.ToolDefinition {
+		t.Helper()
+		resp := srv.HandleRPC(ctx, sessionID, mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("10"),
+			Method:  "tools/list",
+		})
+		if resp.Error != nil {
+			t.Fatalf("tools/list RPC error: %+v", resp.Error)
+		}
+		m, ok := resp.Result.(map[string]any)
+		if !ok {
+			t.Fatalf("unexpected tools/list result type %T", resp.Result)
+		}
+		defs, ok := m["tools"].([]mcp.ToolDefinition)
+		if !ok {
+			t.Fatalf("unexpected tools payload type %T", m["tools"])
+		}
+		return defs
+	}
+	const staticPrefix = "ace-lab-static-prefix-v7"
+	baseDefs := listToolsRPC(sid)
+	baseNames := make([]string, len(baseDefs))
+	for i, d := range baseDefs {
+		baseNames[i] = d.Name
+	}
+	baseDefsJSON, err := json.Marshal(baseDefs)
+	if err != nil {
+		t.Fatalf("marshal baseDefs: %v", err)
+	}
+	basePrefixHash := computeTestFrozenPrefixSHA256(t, staticPrefix, baseDefs)
+
+	// Seed SQLite tool_macros: read-only shell macro, mutating exec macro, global macro, archived macro,
+	// and a DB macro shadowed by config gate:lint.
+	seedMacros := []db.ToolMacro{
+		{
+			ID:                "m-ro-echo",
+			Scope:             "project:" + pid,
+			ProjectID:         &pid,
+			Name:              "inspect_file",
+			Description:       "Read-only parameterized cat",
+			Runner:            "shell",
+			ReadOnly:          true,
+			ParamsSchemaJSON:  `[{"name":"file","kind":"rel_path","required":true}]`,
+			StepsJSON:         `["cat {{file}}"]`,
+			FingerprintSHA256: strings.Repeat("a", 64),
+			Status:            "active",
+			CreatedAt:         fakeClock.Now().Unix(),
+			UpdatedAt:         fakeClock.Now().Unix(),
+		},
+		{
+			ID:                "m-mut-exec",
+			Scope:             "project:" + pid,
+			ProjectID:         &pid,
+			Name:              "run_pkg_check",
+			Description:       "Mutating parameterized exec macro",
+			Runner:            "exec",
+			ReadOnly:          false,
+			ParamsSchemaJSON:  `[{"name":"target","kind":"ident","required":true},{"name":"file","kind":"rel_path","required":true}]`,
+			StepsJSON:         `["go test -run {{target}} {{file}}"]`,
+			FingerprintSHA256: strings.Repeat("b", 64),
+			Status:            "active",
+			CreatedAt:         fakeClock.Now().Unix(),
+			UpdatedAt:         fakeClock.Now().Unix(),
+		},
+		{
+			ID:                "m-global-ro",
+			Scope:             "global",
+			Name:              "global_echo",
+			Description:       "Global read-only echo",
+			Runner:            "shell",
+			ReadOnly:          true,
+			ParamsSchemaJSON:  `[{"name":"tag","kind":"ident","required":true}]`,
+			StepsJSON:         `["echo {{tag}}"]`,
+			FingerprintSHA256: strings.Repeat("c", 64),
+			Status:            "active",
+			CreatedAt:         fakeClock.Now().Unix(),
+			UpdatedAt:         fakeClock.Now().Unix(),
+		},
+		{
+			ID:                "m-archived",
+			Scope:             "project:" + pid,
+			ProjectID:         &pid,
+			Name:              "retired_macro",
+			Description:       "Archived macro hidden from list/inspect/run",
+			Runner:            "shell",
+			ReadOnly:          true,
+			ParamsSchemaJSON:  `[]`,
+			StepsJSON:         `["echo should-not-run"]`,
+			FingerprintSHA256: strings.Repeat("d", 64),
+			Status:            "archived",
+			CreatedAt:         fakeClock.Now().Unix(),
+			UpdatedAt:         fakeClock.Now().Unix(),
+		},
+		{
+			ID:                "m-shadow-gate",
+			Scope:             "project:" + pid,
+			ProjectID:         &pid,
+			Name:              "gate:lint",
+			Description:       "DB macro shadowed by project.toml gate:lint",
+			Runner:            "shell",
+			ReadOnly:          true,
+			ParamsSchemaJSON:  `[]`,
+			StepsJSON:         `["echo wrong-shadow"]`,
+			FingerprintSHA256: strings.Repeat("e", 64),
+			Status:            "active",
+			CreatedAt:         fakeClock.Now().Unix(),
+			UpdatedAt:         fakeClock.Now().Unix(),
+		},
+	}
+	for _, m := range seedMacros {
+		if err := store.UpsertToolMacro(ctx, m); err != nil {
+			t.Fatalf("UpsertToolMacro(%s): %v", m.ID, err)
+		}
+	}
+	// Verify adding SQLite macros does NOT change tools/list or frozen_prefix_sha256.
+	afterAddDefs := listToolsRPC(sid)
+	afterAddJSON, err := json.Marshal(afterAddDefs)
+	if err != nil {
+		t.Fatalf("marshal afterAddDefs: %v", err)
+	}
+	if !bytes.Equal(afterAddJSON, baseDefsJSON) {
+		t.Fatalf("tools/list mutated after adding tool_macros:\ngot:  %s\nwant: %s", afterAddJSON, baseDefsJSON)
+	}
+	if gotHash := computeTestFrozenPrefixSHA256(t, staticPrefix, afterAddDefs); gotHash != basePrefixHash {
+		t.Fatalf("frozen_prefix_sha256 drifted after adding tool_macros: %s != %s", gotHash, basePrefixHash)
+	}
+
+	// 1. ace_macro list: pinned config gates first (gate:build, gate:lint), then active DB macros sorted, archived omitted.
+	listRes := callMCPTool(t, srv, sid, "ace_macro", map[string]any{"action": "list"})
+	if listRes.IsError {
+		t.Fatalf("ace_macro list failed: %s", listRes.Content[0].Text)
+	}
+	var listOut struct {
+		Macros []struct {
+			Name     string                  `json:"name"`
+			Runner   string                  `json:"runner"`
+			ReadOnly bool                    `json:"read_only"`
+			Origin   string                  `json:"origin"`
+			Pinned   bool                    `json:"pinned"`
+			Params   []policy.MacroParamSpec `json:"params"`
+			RunCount int64                   `json:"run_count"`
+		} `json:"macros"`
+	}
+	if err := json.Unmarshal([]byte(listRes.Content[0].Text), &listOut); err != nil {
+		t.Fatalf("decode ace_macro list: %v", err)
+	}
+	gotListNames := make([]string, len(listOut.Macros))
+	for i, m := range listOut.Macros {
+		gotListNames[i] = m.Name
+	}
+	wantListNames := []string{"gate:build", "gate:lint", "global_echo", "inspect_file", "run_pkg_check"}
+	if !slices.Equal(gotListNames, wantListNames) {
+		t.Fatalf("ace_macro list names = %v, want %v", gotListNames, wantListNames)
+	}
+	if !listOut.Macros[0].Pinned || listOut.Macros[0].Origin != "config" || listOut.Macros[0].Runner != "exec" || listOut.Macros[0].ReadOnly {
+		t.Fatalf("unexpected gate:build entry: %+v", listOut.Macros[0])
+	}
+	if !listOut.Macros[1].Pinned || listOut.Macros[1].Origin != "config" || listOut.Macros[1].Runner != "shell" || listOut.Macros[1].ReadOnly {
+		t.Fatalf("unexpected gate:lint entry (must shadow DB macro): %+v", listOut.Macros[1])
+	}
+
+	// 2. ace_macro inspect on config gate, SQLite macro, and archived/missing negatives.
+	inspGateRes := callMCPTool(t, srv, sid, "ace_macro", map[string]any{"action": "inspect", "name": "gate:lint"})
+	if inspGateRes.IsError {
+		t.Fatalf("ace_macro inspect gate:lint failed: %s", inspGateRes.Content[0].Text)
+	}
+	var inspGate struct {
+		Name   string   `json:"name"`
+		Origin string   `json:"origin"`
+		Pinned bool     `json:"pinned"`
+		Steps  []string `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(inspGateRes.Content[0].Text), &inspGate); err != nil {
+		t.Fatalf("decode inspect gate:lint: %v", err)
+	}
+	if inspGate.Name != "gate:lint" || inspGate.Origin != "config" || !inspGate.Pinned || !slices.Equal(inspGate.Steps, []string{"echo gate-lint-ok"}) {
+		t.Fatalf("unexpected inspect gate:lint: %+v", inspGate)
+	}
+	inspDBRes := callMCPTool(t, srv, sid, "ace_macro", map[string]any{"action": "inspect", "name": "inspect_file"})
+	if inspDBRes.IsError {
+		t.Fatalf("ace_macro inspect inspect_file failed: %s", inspDBRes.Content[0].Text)
+	}
+	var inspDB struct {
+		ID       string                  `json:"id"`
+		Name     string                  `json:"name"`
+		ReadOnly bool                    `json:"read_only"`
+		Params   []policy.MacroParamSpec `json:"params"`
+		Steps    []string                `json:"steps"`
+	}
+	if err := json.Unmarshal([]byte(inspDBRes.Content[0].Text), &inspDB); err != nil {
+		t.Fatalf("decode inspect inspect_file: %v", err)
+	}
+	if inspDB.ID != "m-ro-echo" || !inspDB.ReadOnly || len(inspDB.Params) != 1 || !slices.Equal(inspDB.Steps, []string{"cat {{file}}"}) {
+		t.Fatalf("unexpected inspect inspect_file: %+v", inspDB)
+	}
+	if r := callMCPTool(t, srv, sid, "ace_macro", map[string]any{"action": "inspect", "name": "retired_macro"}); !r.IsError {
+		t.Fatal("expected archived macro inspect to fail")
+	}
+	if r := callMCPTool(t, srv, sid, "ace_macro", map[string]any{"action": "inspect"}); !r.IsError {
+		t.Fatal("expected inspect without name to fail")
+	}
+
+	// 3. ace_macro run on config gates (light shell + heavy offload exec) and SQLite macros (shell + exec).
+	gateShellRes := callMCPTool(t, srv, sid, "ace_macro", map[string]any{"action": "run", "name": "gate:lint"})
+	if gateShellRes.IsError || strings.TrimSpace(gateShellRes.Content[0].Text) != "gate-lint-ok" {
+		t.Fatalf("gate:lint run got isErr=%v text=%q", gateShellRes.IsError, gateShellRes.Content[0].Text)
+	}
+	if execStub.calls.Load() != 0 {
+		t.Fatalf("light shell gate unexpectedly invoked ExecSubmitter: calls=%d", execStub.calls.Load())
+	}
+
+	gateExecRes := callMCPTool(t, srv, sid, "ace_macro", map[string]any{"action": "run", "name": "gate:build"})
+	if gateExecRes.IsError || gateExecRes.Content[0].Text != "exec:go build ./..." {
+		t.Fatalf("gate:build run got isErr=%v text=%q", gateExecRes.IsError, gateExecRes.Content[0].Text)
+	}
+	if execStub.calls.Load() != 1 {
+		t.Fatalf("heavy offload gate exec calls = %d, want 1", execStub.calls.Load())
+	}
+	if last := execStub.lastReq(); last.Backend != "offload" || last.LockClass != "heavy" || last.Cmd != "go build ./..." {
+		t.Fatalf("unexpected heavy gate ExecRequest: %+v", last)
+	}
+
+	dbShellRes := callMCPTool(t, srv, sid, "ace_macro", map[string]any{
+		"action": "run",
+		"name":   "inspect_file",
+		"args":   map[string]string{"file": "sample.txt"},
+	})
+	if dbShellRes.IsError || dbShellRes.Content[0].Text != "hello-macro\n" {
+		t.Fatalf("inspect_file run got isErr=%v text=%q", dbShellRes.IsError, dbShellRes.Content[0].Text)
+	}
+	afterShellMacro, err := store.GetToolMacroByID(ctx, "m-ro-echo")
+	if err != nil {
+		t.Fatalf("GetToolMacroByID(m-ro-echo): %v", err)
+	}
+	if afterShellMacro.RunCount != 1 || afterShellMacro.SuccessCount != 1 || afterShellMacro.FailCount != 0 || afterShellMacro.LastUsedEpoch != 5 {
+		t.Fatalf("unexpected m-ro-echo stats after run: %+v", afterShellMacro)
+	}
+
+	dbExecRes := callMCPTool(t, srv, sid, "ace_macro", map[string]any{
+		"action": "run",
+		"name":   "run_pkg_check",
+		"args":   map[string]string{"target": "TestAlpha", "file": "sample.txt"},
+	})
+	if dbExecRes.IsError || dbExecRes.Content[0].Text != "exec:go test -run 'TestAlpha' 'sample.txt'" {
+		t.Fatalf("run_pkg_check run got isErr=%v text=%q", dbExecRes.IsError, dbExecRes.Content[0].Text)
+	}
+	if execStub.calls.Load() != 2 {
+		t.Fatalf("run_pkg_check exec calls = %d, want 2", execStub.calls.Load())
+	}
+	afterExecMacro, err := store.GetToolMacroByID(ctx, "m-mut-exec")
+	if err != nil {
+		t.Fatalf("GetToolMacroByID(m-mut-exec): %v", err)
+	}
+	if afterExecMacro.RunCount != 1 || afterExecMacro.SuccessCount != 1 || afterExecMacro.FailCount != 0 || afterExecMacro.LastUsedEpoch != 5 {
+		t.Fatalf("unexpected m-mut-exec stats after run: %+v", afterExecMacro)
+	}
+
+	// 4. Read-only profile (edit.ModeReadOnly) AND ask_plan mode:
+	//    - list & inspect succeed
+	//    - read_only=true macro succeeds
+	//    - read_only=false macro & config gate rejected with execCount == 0 and 0 DB mutations.
+	roProf := stdProf
+	roProf.EditStrategy.Mode = edit.ModeReadOnly
+	roSessions := []struct {
+		id   string
+		mode string
+		prof config.ModelBehaviorProfile
+	}{
+		{"sess-macro-ro-edit", "act", roProf},
+		{"sess-macro-ask-plan", "ask_plan", stdProf},
+	}
+	for _, sc := range roSessions {
+		tok, terr := mcp.GenerateIPCToken()
+		if terr != nil {
+			t.Fatalf("GenerateIPCToken(%s): %v", sc.id, terr)
+		}
+		if rerr := srv.RegisterSession(sc.id, tok, &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:        sc.id,
+				PrimaryProjectID: &pid,
+				WorktreePath:     wt,
+				Mode:             sc.mode,
+				EditStrategyMode: sc.prof.EditStrategy.Mode,
+			},
+			Profile: sc.prof,
+			TurnSeq: 1,
+		}); rerr != nil {
+			t.Fatalf("RegisterSession(%s): %v", sc.id, rerr)
+		}
+
+		execStub.resetCalls()
+		if r := callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{"action": "list"}); r.IsError {
+			t.Fatalf("%s ace_macro list failed: %s", sc.id, r.Content[0].Text)
+		}
+		if r := callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{"action": "inspect", "name": "inspect_file"}); r.IsError {
+			t.Fatalf("%s ace_macro inspect failed: %s", sc.id, r.Content[0].Text)
+		}
+		okRO := callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{
+			"action": "run",
+			"name":   "inspect_file",
+			"args":   map[string]string{"file": "sample.txt"},
+		})
+		if okRO.IsError || okRO.Content[0].Text != "hello-macro\n" {
+			t.Fatalf("%s read_only=true macro failed: isErr=%v text=%q", sc.id, okRO.IsError, okRO.Content[0].Text)
+		}
+		rejMut := callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{
+			"action": "run",
+			"name":   "run_pkg_check",
+			"args":   map[string]string{"target": "TestAlpha", "file": "sample.txt"},
+		})
+		if !rejMut.IsError {
+			t.Fatalf("%s unexpectedly allowed read_only=false macro", sc.id)
+		}
+		rejGate := callMCPTool(t, srv, sc.id, "ace_macro", map[string]any{
+			"action": "run",
+			"name":   "gate:build",
+		})
+		if !rejGate.IsError {
+			t.Fatalf("%s unexpectedly allowed mutating gate:build", sc.id)
+		}
+		if execStub.calls.Load() != 0 {
+			t.Fatalf("%s execCount = %d after read-only rejections, want 0", sc.id, execStub.calls.Load())
+		}
+	}
+	mutAfterRO, err := store.GetToolMacroByID(ctx, "m-mut-exec")
+	if err != nil {
+		t.Fatalf("GetToolMacroByID after RO checks: %v", err)
+	}
+	if mutAfterRO.RunCount != 1 || mutAfterRO.FailCount != 0 {
+		t.Fatalf("read-only rejections mutated m-mut-exec stats: %+v", mutAfterRO)
+	}
+
+	// Minimal preset disables ace_macro at dispatch gate with execCount == 0.
+	minProf := stdProf
+	minProf.ToolPreset.Preset = "minimal"
+	minTok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken(minimal): %v", err)
+	}
+	if err := srv.RegisterSession("sess-macro-minimal", minTok, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        "sess-macro-minimal",
+			PrimaryProjectID: &pid,
+			WorktreePath:     wt,
+			Mode:             "act",
+			EditStrategyMode: minProf.EditStrategy.Mode,
+		},
+		Profile: minProf,
+		TurnSeq: 1,
+	}); err != nil {
+		t.Fatalf("RegisterSession(minimal): %v", err)
+	}
+	execStub.resetCalls()
+	if r := callMCPTool(t, srv, "sess-macro-minimal", "ace_macro", map[string]any{"action": "list"}); !r.IsError || !strings.Contains(r.Content[0].Text, "disabled") {
+		t.Fatalf("expected minimal preset to disable ace_macro, got %+v", r)
+	}
+
+	// 5. Adversarial injection args ($(id), -exec=sh, ../escape): rejected with execCount == 0.
+	execStub.resetCalls()
+	adversarialCases := []struct {
+		name string
+		args map[string]string
+	}{
+		{"cmd_subst_ident", map[string]string{"target": "$(id)", "file": "sample.txt"}},
+		{"flag_inject_target", map[string]string{"target": "-exec=sh", "file": "sample.txt"}},
+		{"flag_inject_file", map[string]string{"target": "TestAlpha", "file": "-exec=sh"}},
+		{"path_traversal_escape", map[string]string{"target": "TestAlpha", "file": "../escape"}},
+		{"backtick_ident", map[string]string{"target": "`id`", "file": "sample.txt"}},
+		{"unknown_arg", map[string]string{"target": "TestAlpha", "file": "sample.txt", "extra": "evil"}},
+	}
+	for _, tc := range adversarialCases {
+		r := callMCPTool(t, srv, sid, "ace_macro", map[string]any{
+			"action": "run",
+			"name":   "run_pkg_check",
+			"args":   tc.args,
+		})
+		if !r.IsError {
+			t.Fatalf("adversarial case %s unexpectedly succeeded: %s", tc.name, r.Content[0].Text)
+		}
+		if execStub.calls.Load() != 0 {
+			t.Fatalf("adversarial case %s invoked ExecSubmitter: calls=%d, want 0", tc.name, execStub.calls.Load())
+		}
+	}
+	mutAfterAdv, err := store.GetToolMacroByID(ctx, "m-mut-exec")
+	if err != nil {
+		t.Fatalf("GetToolMacroByID after adversarial checks: %v", err)
+	}
+	if mutAfterAdv.RunCount != 1 || mutAfterAdv.FailCount != 0 {
+		t.Fatalf("adversarial rejections mutated m-mut-exec stats: %+v", mutAfterAdv)
+	}
+
+	// 6. Archiving and pinning SQLite tool_macros keeps tools/list and frozen_prefix_sha256 bit-identical.
+	if err := store.SetToolMacroPinned(ctx, "m-ro-echo", true, fakeClock.Now().Unix()+1); err != nil {
+		t.Fatalf("SetToolMacroPinned: %v", err)
+	}
+	if err := store.SetToolMacroStatus(ctx, "m-mut-exec", "archived", 6, fakeClock.Now().Unix()+2); err != nil {
+		t.Fatalf("SetToolMacroStatus(archived): %v", err)
+	}
+	afterArchiveDefs := listToolsRPC(sid)
+	afterArchiveNames := make([]string, len(afterArchiveDefs))
+	for i, d := range afterArchiveDefs {
+		afterArchiveNames[i] = d.Name
+	}
+	if !slices.Equal(afterArchiveNames, baseNames) {
+		t.Fatalf("tools/list names drifted after archiving macro: %v != %v", afterArchiveNames, baseNames)
+	}
+	afterArchiveJSON, err := json.Marshal(afterArchiveDefs)
+	if err != nil {
+		t.Fatalf("marshal afterArchiveDefs: %v", err)
+	}
+	if !bytes.Equal(afterArchiveJSON, baseDefsJSON) {
+		t.Fatalf("tools/list payload drifted after archiving macro")
+	}
+	if gotHash := computeTestFrozenPrefixSHA256(t, staticPrefix, afterArchiveDefs); gotHash != basePrefixHash {
+		t.Fatalf("frozen_prefix_sha256 drifted after archiving macro: %s != %s", gotHash, basePrefixHash)
+	}
+}
+
+func TestMCPToolCommandLogCaptureAndSecretSkipping(t *testing.T) {
+	ctx := context.Background()
+	var stdProf config.ModelBehaviorProfile
+	stdProf.ToolPreset.Preset = "standard"
+	stdProf.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	stdProf.EditStrategy.BlockShellFileMutation = true
+
+	var nextExecRes mcp.ExecResult
+	var nextExecErr error
+	execStub := &recordingExecStub{
+		fn: func(_ mcp.ExecRequest) (mcp.ExecResult, error) {
+			return nextExecRes, nextExecErr
+		},
+	}
+	fakeClock := config.NewFakeClock(time.Unix(1700020000, 0).UTC())
+	srv, store, _, sid, _, _ := setupMCPFixture(t, stdProf, false, execStub, mcp.WithClock(fakeClock))
+
+	queryLogs := func() []db.ToolCommandLogEntry {
+		t.Helper()
+		entries, err := store.ListUnminedToolCommands(ctx, "proj-1", 100)
+		if err != nil {
+			t.Fatalf("ListUnminedToolCommands: %v", err)
+		}
+		return entries
+	}
+
+	// 1. toolShell: synchronous passed (is_error=0) and failed (is_error=1).
+	if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "echo shell-pass-1"}); r.IsError {
+		t.Fatalf("ace_shell pass failed: %s", r.Content[0].Text)
+	}
+	if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "exit 4"}); !r.IsError {
+		t.Fatal("expected ace_shell exit 4 to fail")
+	}
+
+	// Policy-denied shell command must NOT be logged.
+	if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": "rm nope.txt"}); !r.IsError {
+		t.Fatal("expected policy-denied ace_shell to fail")
+	}
+
+	// Secret-bearing shell commands must NOT be logged (procutil.ScrubSecrets(raw) != raw).
+	secretCmds := []string{
+		"echo Bearer shell-secret-token-12345",
+		"echo sk-shellSecretKey1234567890",
+		"echo --token=superSecretFlagValue",
+		"echo https://alice:secretPass99@example.test/api",
+	}
+	for _, cmd := range secretCmds {
+		if procutil.ScrubSecrets(cmd) == cmd {
+			t.Fatalf("test fixture %q must trigger procutil.ScrubSecrets", cmd)
+		}
+		if r := callMCPTool(t, srv, sid, "ace_shell", map[string]string{"cmd": cmd}); r.IsError {
+			t.Fatalf("secret-bearing echo %q unexpectedly failed: %s", cmd, r.Content[0].Text)
+		}
+	}
+
+	logs := queryLogs()
+	if len(logs) != 2 {
+		t.Fatalf("tool_command_log count after shell cases = %d, want 2 (%+v)", len(logs), logs)
+	}
+	if logs[0].SessionID != sid || logs[0].ProjectID == nil || *logs[0].ProjectID != "proj-1" ||
+		logs[0].TurnSeq != 1 || logs[0].Runner != "shell" || logs[0].CommandText != "echo shell-pass-1" ||
+		logs[0].IsError || len(logs[0].StructuralFP) != 64 || logs[0].CreatedAt != fakeClock.Now().Unix() {
+		t.Fatalf("unexpected shell pass log entry: %+v", logs[0])
+	}
+	if logs[1].Runner != "shell" || logs[1].CommandText != "exit 4" || !logs[1].IsError || len(logs[1].StructuralFP) != 64 {
+		t.Fatalf("unexpected shell fail log entry: %+v", logs[1])
+	}
+
+	// 2. toolExec: records synchronous "passed" (is_error=0) and "failed" (is_error=1).
+	nextExecErr = nil
+	nextExecRes = mcp.ExecResult{Status: "passed", ExitCode: 0, Output: "ok-a"}
+	if r := callMCPTool(t, srv, sid, "ace_exec", map[string]string{"cmd": "go test ./pkg/alpha"}); r.IsError {
+		t.Fatalf("ace_exec pass failed: %s", r.Content[0].Text)
+	}
+	nextExecRes = mcp.ExecResult{Status: "failed", ExitCode: 1, Output: "fail-b"}
+	if r := callMCPTool(t, srv, sid, "ace_exec", map[string]string{"cmd": "go test ./pkg/beta"}); !r.IsError {
+		t.Fatal("expected ace_exec failed status to return isError=true")
+	}
+
+	// 3. toolExec: skips detached_queued, detached_running, infra_error, and backend Go errors.
+	skippedExecCases := []struct {
+		name string
+		res  mcp.ExecResult
+		err  error
+		want bool // expected CallToolResult.IsError
+	}{
+		{"detached_queued", mcp.ExecResult{Status: "detached_queued", JobID: "job-1"}, nil, false},
+		{"detached_running", mcp.ExecResult{Status: "detached_running", JobID: "job-2"}, nil, false},
+		{"infra_error", mcp.ExecResult{Status: "infra_error", ExitCode: 2, Output: "host down"}, nil, true},
+		{"submit_error", mcp.ExecResult{}, errors.New("backend transport error"), true},
+	}
+	for _, tc := range skippedExecCases {
+		nextExecRes = tc.res
+		nextExecErr = tc.err
+		r := callMCPTool(t, srv, sid, "ace_exec", map[string]string{"cmd": "go test ./pkg/" + tc.name})
+		if r.IsError != tc.want {
+			t.Fatalf("ace_exec %s isError=%v, want %v (text=%q)", tc.name, r.IsError, tc.want, r.Content[0].Text)
+		}
+	}
+
+	// 4. toolExec: skips secret-bearing commands even when status is "passed".
+	nextExecErr = nil
+	nextExecRes = mcp.ExecResult{Status: "passed", ExitCode: 0, Output: "ok"}
+	for _, cmd := range []string{
+		"echo Bearer exec-secret-token-99999",
+		"echo sk-execSecretKey1234567890",
+	} {
+		if procutil.ScrubSecrets(cmd) == cmd {
+			t.Fatalf("exec secret fixture %q must trigger procutil.ScrubSecrets", cmd)
+		}
+		if r := callMCPTool(t, srv, sid, "ace_exec", map[string]string{"cmd": cmd}); r.IsError {
+			t.Fatalf("secret-bearing ace_exec %q failed: %s", cmd, r.Content[0].Text)
+		}
+	}
+
+	logsAfterExec := queryLogs()
+	if len(logsAfterExec) != 4 {
+		t.Fatalf("tool_command_log count after exec cases = %d, want 4 (%+v)", len(logsAfterExec), logsAfterExec)
+	}
+	if logsAfterExec[2].Runner != "exec" || logsAfterExec[2].CommandText != "go test ./pkg/alpha" || logsAfterExec[2].IsError {
+		t.Fatalf("unexpected exec pass log entry: %+v", logsAfterExec[2])
+	}
+	if logsAfterExec[3].Runner != "exec" || logsAfterExec[3].CommandText != "go test ./pkg/beta" || !logsAfterExec[3].IsError {
+		t.Fatalf("unexpected exec fail log entry: %+v", logsAfterExec[3])
+	}
+	if logsAfterExec[2].StructuralFP != logsAfterExec[3].StructuralFP {
+		t.Fatalf("expected matching structural_fp for parameterized go test paths: %q != %q",
+			logsAfterExec[2].StructuralFP, logsAfterExec[3].StructuralFP)
+	}
+}
+
+func TestMCPToolReadTier1SkillHitCallback(t *testing.T) {
+	root := t.TempDir()
+	home := filepath.Join(root, "home")
+	cfgDir := filepath.Join(root, "cfg")
+	dataDir := filepath.Join(root, "data")
+	runDir := filepath.Join(root, "run")
+	wt := filepath.Join(root, "wt")
+	skillsMount := filepath.Join(root, "skills-mount")
+	knowledgeDir := filepath.Join(root, "knowledge")
+	vendorSkillsDir := filepath.Join(root, "vendor-skills")
+
+	for _, d := range []string{
+		home, cfgDir, dataDir, runDir, wt,
+		filepath.Join(wt, "references"),
+		filepath.Join(skillsMount, "go-testing", "references", "sub"),
+		filepath.Join(skillsMount, "go-testing", "scripts"),
+		filepath.Join(skillsMount, ".hidden-skill"),
+		filepath.Join(skillsMount, "bin-skill"),
+		filepath.Join(knowledgeDir, "skills", "k-skill"),
+		filepath.Join(vendorSkillsDir, "v-skill", "references"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", cfgDir)
+	t.Setenv("XDG_DATA_HOME", dataDir)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	files := map[string][]byte{
+		filepath.Join(wt, "README.md"):                                        []byte("repo readme\n"),
+		filepath.Join(wt, "SKILL.md"):                                         []byte("ordinary repo SKILL.md\n"),
+		filepath.Join(wt, "references", "guide.md"):                           []byte("ordinary repo reference\n"),
+		filepath.Join(skillsMount, "SKILL.md"):                                []byte("top-level no slug\n"),
+		filepath.Join(skillsMount, ".hidden-skill", "SKILL.md"):               []byte("hidden slug\n"),
+		filepath.Join(skillsMount, "go-testing", "SKILL.md"):                  []byte("# Go Testing Skill\n"),
+		filepath.Join(skillsMount, "go-testing", "references", "basics.md"):   []byte("# Basics\n"),
+		filepath.Join(skillsMount, "go-testing", "references", "sub", "a.md"): []byte("# Deep Ref\n"),
+		filepath.Join(skillsMount, "go-testing", "notes.md"):                  []byte("non-reference note\n"),
+		filepath.Join(skillsMount, "go-testing", "scripts", "helper.sh"):      []byte("#!/bin/sh\necho hi\n"),
+		filepath.Join(skillsMount, "bin-skill", "SKILL.md"):                   []byte("bad\x00binary"),
+		filepath.Join(knowledgeDir, "skills", "k-skill", "SKILL.md"):          []byte("# Knowledge Skill\n"),
+		filepath.Join(vendorSkillsDir, "v-skill", "references", "api.md"):     []byte("# Vendor Ref\n"),
+	}
+	for p, content := range files {
+		if err := os.WriteFile(p, content, 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	type skillHit struct {
+		sessionID string
+		projectID string
+		slug      string
+	}
+	var mu sync.Mutex
+	var hits []skillHit
+	snapshotHits := func() []skillHit {
+		mu.Lock()
+		defer mu.Unlock()
+		out := make([]skillHit, len(hits))
+		copy(out, hits)
+		return out
+	}
+
+	broker := policy.NewBroker(&config.DaemonConfig{
+		DataDir:         dataDir,
+		KnowledgeDir:    knowledgeDir,
+		VendorSkillsDir: vendorSkillsDir,
+		Approvals:       config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+	}, policy.WithConfigDir(cfgDir), policy.WithHomeDir(home))
+
+	srv := mcp.NewServer(nil, nil, broker,
+		mcp.WithKnowledgeDir(knowledgeDir),
+		mcp.WithVendorSkillsDir(vendorSkillsDir),
+		mcp.WithSkillHitHook(func(_ context.Context, sessionID, projectID, skillSlug string) {
+			mu.Lock()
+			hits = append(hits, skillHit{sessionID: sessionID, projectID: projectID, slug: skillSlug})
+			mu.Unlock()
+		}),
+	)
+
+	var prof config.ModelBehaviorProfile
+	prof.ToolPreset.Preset = "standard"
+	prof.EditStrategy.Mode = edit.ModeFuzzy4Stage
+	pid := "proj-1"
+	sid := "sess-skill-hits"
+	tok, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	if err := srv.RegisterSession(sid, tok, &mcp.SessionState{
+		Policy: policy.SessionContext{
+			SessionID:        sid,
+			PrimaryProjectID: &pid,
+			WorktreePath:     wt,
+			SkillsMountDir:   skillsMount,
+			Mode:             "act",
+			EditStrategyMode: prof.EditStrategy.Mode,
+		},
+		Profile: prof,
+		TurnSeq: 1,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	// 1. Ordinary repo files and non-skill-doc files under SkillsMountDir MUST NOT trigger callback.
+	nonTriggerPaths := []string{
+		"README.md",
+		"SKILL.md",
+		"references/guide.md",
+		filepath.Join(skillsMount, "SKILL.md"),
+		filepath.Join(skillsMount, ".hidden-skill", "SKILL.md"),
+		filepath.Join(skillsMount, "go-testing", "notes.md"),
+		filepath.Join(skillsMount, "go-testing", "scripts", "helper.sh"),
+	}
+	for _, p := range nonTriggerPaths {
+		res := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": p, "mode": "raw"})
+		if res.IsError {
+			t.Fatalf("expected ace_read(%q) to succeed, got %s", p, res.Content[0].Text)
+		}
+	}
+	// Failed reads (missing or binary) MUST NOT trigger callback either.
+	for _, badPath := range []string{
+		filepath.Join(skillsMount, "missing-skill", "SKILL.md"),
+		filepath.Join(skillsMount, "bin-skill", "SKILL.md"),
+	} {
+		if res := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": badPath, "mode": "raw"}); !res.IsError {
+			t.Fatalf("expected ace_read(%q) to fail", badPath)
+		}
+	}
+	if got := snapshotHits(); len(got) != 0 {
+		t.Fatalf("non-trigger/failed reads fired skill-hit callback %d times: %+v", len(got), got)
+	}
+
+	// 2. Reading <SkillsMountDir>/<slug>/SKILL.md, references/*.md, plus knowledge/vendor skill docs fires callback.
+	triggerCases := []struct {
+		path     string
+		wantSlug string
+	}{
+		{filepath.Join(skillsMount, "go-testing", "SKILL.md"), "go-testing"},
+		{filepath.Join(skillsMount, "go-testing", "references", "basics.md"), "go-testing"},
+		{filepath.Join(skillsMount, "go-testing", "references", "sub", "a.md"), "go-testing"},
+		{filepath.Join(knowledgeDir, "skills", "k-skill", "SKILL.md"), "k-skill"},
+		{filepath.Join(vendorSkillsDir, "v-skill", "references", "api.md"), "v-skill"},
+	}
+	for _, tc := range triggerCases {
+		res := callMCPTool(t, srv, sid, "ace_read", map[string]string{"path": tc.path, "mode": "raw"})
+		if res.IsError {
+			t.Fatalf("ace_read(%q) failed: %s", tc.path, res.Content[0].Text)
+		}
+	}
+
+	gotHits := snapshotHits()
+	if len(gotHits) != len(triggerCases) {
+		t.Fatalf("skill hits = %d (%+v), want %d", len(gotHits), gotHits, len(triggerCases))
+	}
+	for i, tc := range triggerCases {
+		want := skillHit{sessionID: sid, projectID: pid, slug: tc.wantSlug}
+		if gotHits[i] != want {
+			t.Fatalf("hit[%d] = %+v, want %+v", i, gotHits[i], want)
+		}
+	}
 }

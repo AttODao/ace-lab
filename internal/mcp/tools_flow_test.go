@@ -145,7 +145,7 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 		return out
 	}
 
-	// 1. Preset & read_only gating (and package-level ListTools remains isolated at 6 built-ins).
+	// 1. Preset & read_only gating (and package-level ListTools remains isolated at 7 built-ins).
 	minProf := config.ModelBehaviorProfile{
 		ToolPreset:   config.ToolPresetConfig{Preset: "minimal"},
 		EditStrategy: config.EditStrategyConfig{Mode: "fuzzy_4stage"},
@@ -189,8 +189,8 @@ func TestFlowMCPToolsPresetsGuardsAndRoundTrip(t *testing.T) {
 			t.Fatalf("%s nodes.items.required = %v, want [id title]", def.Name, nodeReq)
 		}
 	}
-	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 6 {
-		t.Fatalf("package-level mcp.ListTools must remain 6 built-ins, got %d", pkgCount)
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
+		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
 	}
 
 	// Helper to invoke MCP tool via HandleRPC.
@@ -902,8 +902,59 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 			t.Fatalf("ace_settings_update description missing %q: %q", tc.field, settingsUpdateDef.Description)
 		}
 	}
-	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 6 {
-		t.Fatalf("package-level mcp.ListTools must remain 6 built-ins, got %d", pkgCount)
+	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 7 {
+		t.Fatalf("package-level mcp.ListTools must remain 7 built-ins, got %d", pkgCount)
+	}
+	// Full daemon tool stack (7 core built-ins including ace_macro + 7 flow + 8 workspace admin = 22).
+	fullSrv := mcp.NewServer(nil, nil, broker,
+		mcp.WithFlowController(&stubFlowController{}),
+		mcp.WithWorkspaceAdminController(stub),
+	)
+	fullStdNames := toolNames(fullSrv.ListTools(stdProf))
+	wantFullStd := []string{
+		"ace_edit",
+		"ace_exec",
+		"ace_fact_append",
+		"ace_flow_add_nodes",
+		"ace_flow_cancel",
+		"ace_flow_create",
+		"ace_flow_get",
+		"ace_flow_list",
+		"ace_flow_node_action",
+		"ace_flow_wait",
+		"ace_macro",
+		"ace_project_config_get",
+		"ace_project_config_set",
+		"ace_project_delete",
+		"ace_project_list",
+		"ace_project_upsert",
+		"ace_read",
+		"ace_request_handoff",
+		"ace_session_projects_set",
+		"ace_settings_get",
+		"ace_settings_update",
+		"ace_shell",
+	}
+	if !slices.Equal(fullStdNames, wantFullStd) {
+		t.Fatalf("full daemon standard tools (%d) = %v, want %d (%v)", len(fullStdNames), fullStdNames, len(wantFullStd), wantFullStd)
+	}
+	fullRONames := toolNames(fullSrv.ListTools(roStdProf))
+	wantFullRO := []string{
+		"ace_exec",
+		"ace_fact_append",
+		"ace_flow_get",
+		"ace_flow_list",
+		"ace_flow_wait",
+		"ace_macro",
+		"ace_project_config_get",
+		"ace_project_list",
+		"ace_read",
+		"ace_request_handoff",
+		"ace_settings_get",
+		"ace_shell",
+	}
+	if !slices.Equal(fullRONames, wantFullRO) {
+		t.Fatalf("full daemon read_only standard tools (%d) = %v, want %d (%v)", len(fullRONames), fullRONames, len(wantFullRO), wantFullRO)
 	}
 	minNames := toolNames(srv.ListTools(minProf))
 	for _, name := range allAdminTools {
