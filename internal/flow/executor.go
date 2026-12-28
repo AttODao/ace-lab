@@ -5,11 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"runtime"
 	"slices"
 	"sort"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"weak"
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/procutil"
@@ -89,6 +91,128 @@ func (ar *activeRun) signalWake() {
 	}
 }
 
+type runTerminalHookState struct {
+	mu            sync.Mutex
+	onRunTerminal func(ctx context.Context, rv RunView)
+	firedRuns     map[string]bool
+}
+
+var (
+	runTerminalHooksMu sync.Mutex
+	runTerminalHooks   = make(map[weak.Pointer[FlowEngine]]*runTerminalHookState)
+)
+
+func cleanupRunTerminalHook(wp weak.Pointer[FlowEngine]) {
+	runTerminalHooksMu.Lock()
+	delete(runTerminalHooks, wp)
+	runTerminalHooksMu.Unlock()
+}
+
+func (e *FlowEngine) runTerminalState(create bool) *runTerminalHookState {
+	if e == nil {
+		return nil
+	}
+	wp := weak.Make(e)
+	runTerminalHooksMu.Lock()
+	st, ok := runTerminalHooks[wp]
+	if !ok && create {
+		st = &runTerminalHookState{
+			firedRuns: make(map[string]bool),
+		}
+		runTerminalHooks[wp] = st
+		runtime.AddCleanup(e, cleanupRunTerminalHook, wp)
+	}
+	runTerminalHooksMu.Unlock()
+	runtime.KeepAlive(e)
+	return st
+}
+
+// WithOnRunTerminal attaches an optional callback invoked at most once per flow_run
+// when the run transitions to a terminal state ("completed" or "failed") and has at
+// least one executed node (status in 'done', 'failed', 'infra_error').
+func WithOnRunTerminal(fn func(ctx context.Context, rv RunView)) EngineOption {
+	return func(e *FlowEngine) {
+		e.SetOnRunTerminal(fn)
+	}
+}
+
+// SetOnRunTerminal sets or clears the optional callback invoked at most once per
+// flow_run when the run transitions to a terminal state ("completed" or "failed")
+// with at least one executed node.
+func (e *FlowEngine) SetOnRunTerminal(fn func(ctx context.Context, rv RunView)) {
+	if e == nil {
+		return
+	}
+	st := e.runTerminalState(fn != nil)
+	if st == nil {
+		return
+	}
+	st.mu.Lock()
+	st.onRunTerminal = fn
+	st.mu.Unlock()
+	runtime.KeepAlive(e)
+}
+
+func isTerminalEpochRunStatus(status string) bool {
+	return status == "completed" || status == "failed"
+}
+
+func isPriorTerminalRunStatus(status string) bool {
+	return status == "completed" || status == "failed" || status == "cancelled"
+}
+
+func (e *FlowEngine) maybeNotifyRunTerminal(ctx context.Context, priorStatus string, rv RunView) error {
+	if e == nil || e.store == nil {
+		return nil
+	}
+	if isPriorTerminalRunStatus(priorStatus) || !isTerminalEpochRunStatus(rv.Status) {
+		return nil
+	}
+	st := e.runTerminalState(false)
+	if st == nil {
+		return nil
+	}
+	st.mu.Lock()
+	fn := st.onRunTerminal
+	alreadyFired := st.firedRuns[rv.ID]
+	st.mu.Unlock()
+	if fn == nil || alreadyFired {
+		runtime.KeepAlive(e)
+		return nil
+	}
+
+	cbCtx := context.Background()
+	if ctx != nil {
+		cbCtx = context.WithoutCancel(ctx)
+	}
+	executed, err := e.store.CountExecutedFlowNodes(cbCtx, rv.ID)
+	if err != nil {
+		runtime.KeepAlive(e)
+		return fmt.Errorf("flow: count executed nodes for terminal run %s: %w", rv.ID, err)
+	}
+	if executed < 1 {
+		runtime.KeepAlive(e)
+		return nil
+	}
+
+	st.mu.Lock()
+	if st.firedRuns[rv.ID] || st.onRunTerminal == nil {
+		st.mu.Unlock()
+		runtime.KeepAlive(e)
+		return nil
+	}
+	st.firedRuns[rv.ID] = true
+	fn = st.onRunTerminal
+	st.mu.Unlock()
+	runtime.KeepAlive(e)
+
+	cbRV := rv
+	cbRV.Nodes = slices.Clone(rv.Nodes)
+	cbRV.Edges = slices.Clone(rv.Edges)
+	fn(cbCtx, cbRV)
+	return nil
+}
+
 // ExecuteRun schedules all DAG nodes respecting dependency edges, running independent nodes
 // in the same wave concurrently and keeping ACP worker occupancy at 0 during exec nodes.
 func (e *FlowEngine) ExecuteRun(ctx context.Context, runID string) (RunView, error) {
@@ -139,6 +263,7 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	if err != nil {
 		return RunView{}, err
 	}
+	priorStatus := rv.Status
 
 	for _, nv := range rv.Nodes {
 		e.mu.Lock()
@@ -347,7 +472,14 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 						return RunView{}, derr
 					}
 					e.persistFlowMilestoneEvent(context.Background(), runID, fmt.Sprintf("flow %s completed", runID))
-					return e.GetRun(context.Background(), runID)
+					out, gerr := e.GetRun(context.Background(), runID)
+					if gerr != nil {
+						return RunView{}, gerr
+					}
+					if nerr := e.maybeNotifyRunTerminal(ctx, priorStatus, out); nerr != nil {
+						return out, nerr
+					}
+					return out, nil
 				}
 				return rv, nil
 			}
@@ -820,8 +952,12 @@ func (e *FlowEngine) executeRunInternal(ctx context.Context, runID string, queue
 	if gerr != nil {
 		return RunView{}, gerr
 	}
+	nerr := e.maybeNotifyRunTerminal(ctx, priorStatus, out)
 	if queuedOnly && !launchedFailed && !ar.canceled.Load() && runCtx.Err() == nil {
-		return out, nil
+		return out, nerr
+	}
+	if nerr != nil {
+		firstErr = errors.Join(firstErr, nerr)
 	}
 	return out, firstErr
 }

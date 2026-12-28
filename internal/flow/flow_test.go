@@ -4986,3 +4986,661 @@ func TestSweepAndPurgeQueuedGuardsPreservedUpdatedAtAndEvents(t *testing.T) {
 		}
 	})
 }
+
+func TestFlowOnRunTerminalOncePerRunEpochTriModal(t *testing.T) {
+	ctx := context.Background()
+
+	type terminalCall struct {
+		ctxErr error
+		rv     RunView
+	}
+
+	t.Run("multi_node_completion_fires_exactly_once_and_reentry_does_not_refire", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 12, 20, 0, 0, 0, 0, time.UTC))
+		_, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+		var mu sync.Mutex
+		var calls []terminalCall
+		runner := &barrierAgentRunner{
+			fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "done-" + req.NodeID}, nil
+			},
+		}
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithAgentRunner(runner),
+			WithOnRunTerminal(func(cbCtx context.Context, rv RunView) {
+				mu.Lock()
+				calls = append(calls, terminalCall{ctxErr: cbCtx.Err(), rv: rv})
+				mu.Unlock()
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-term-3-ok",
+			Title: "3-node completion",
+			Nodes: []NodeSpec{
+				{ID: "n-ok-1", Kind: NodeKindAgent, Title: "Step 1"},
+				{ID: "n-ok-2", Kind: NodeKindAgent, Title: "Step 2", DependsOn: []string{"n-ok-1"}},
+				{ID: "n-ok-3", Kind: NodeKindAgent, Title: "Step 3", DependsOn: []string{"n-ok-2"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-term-3-ok")
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if rv.Status != "completed" || rv.FinishedAt == nil {
+			t.Fatalf("ExecuteRun status/finished = (%q, %v), want (completed, non-nil)", rv.Status, rv.FinishedAt)
+		}
+
+		mu.Lock()
+		gotCalls := slices.Clone(calls)
+		mu.Unlock()
+		if len(gotCalls) != 1 {
+			t.Fatalf("OnRunTerminal fire count = %d, want exactly 1 (never per node)", len(gotCalls))
+		}
+		if gotCalls[0].ctxErr != nil {
+			t.Fatalf("OnRunTerminal cbCtx.Err() = %v, want nil", gotCalls[0].ctxErr)
+		}
+		if gotCalls[0].rv.ID != "run-term-3-ok" || gotCalls[0].rv.Status != "completed" || gotCalls[0].rv.FinishedAt == nil || len(gotCalls[0].rv.Nodes) != 3 {
+			t.Fatalf("OnRunTerminal RunView = %+v, want completed 3-node run-term-3-ok", gotCalls[0].rv)
+		}
+		for _, nv := range gotCalls[0].rv.Nodes {
+			if nv.Status != "done" {
+				t.Fatalf("OnRunTerminal node %s status = %q, want done", nv.ID, nv.Status)
+			}
+		}
+
+		// Re-entry via ResumeRun and ExecuteRun on the same engine MUST NOT fire again.
+		if err := eng.ResumeRun(ctx, "run-term-3-ok"); err != nil {
+			t.Fatalf("ResumeRun on completed run: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, "run-term-3-ok"); err != nil {
+			t.Fatalf("ExecuteRun re-entry on completed run: %v", err)
+		}
+		mu.Lock()
+		afterReentry := len(calls)
+		mu.Unlock()
+		if afterReentry != 1 {
+			t.Fatalf("OnRunTerminal fire count after same-engine re-entry = %d, want 1", afterReentry)
+		}
+
+		// Restarted engine instance on the same DB MUST NOT fire on already-completed run.
+		var restartFires atomic.Int32
+		restartedEng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithAgentRunner(runner),
+			WithOnRunTerminal(func(_ context.Context, _ RunView) {
+				restartFires.Add(1)
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine restarted: %v", err)
+		}
+		if err := restartedEng.ResumeRun(ctx, "run-term-3-ok"); err != nil {
+			t.Fatalf("restarted ResumeRun: %v", err)
+		}
+		if _, err := restartedEng.ExecuteRun(ctx, "run-term-3-ok"); err != nil {
+			t.Fatalf("restarted ExecuteRun: %v", err)
+		}
+		if got := restartFires.Load(); got != 0 {
+			t.Fatalf("restarted engine OnRunTerminal count = %d, want 0", got)
+		}
+	})
+
+	t.Run("multi_node_terminal_failure_fires_once_and_reopen_resume_does_not_refire", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 12, 21, 0, 0, 0, 0, time.UTC))
+		_, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+		var mu sync.Mutex
+		var calls []terminalCall
+		nodeFailErr := errors.New("boom on node 2")
+		runner := &barrierAgentRunner{
+			fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				if req.NodeID == "n-fail-2" {
+					return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: nodeFailErr.Error()}, nodeFailErr
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+			},
+		}
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithAgentRunner(runner),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+		eng.SetOnRunTerminal(func(cbCtx context.Context, rv RunView) {
+			mu.Lock()
+			calls = append(calls, terminalCall{ctxErr: cbCtx.Err(), rv: rv})
+			mu.Unlock()
+		})
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-term-3-fail",
+			Title: "3-node terminal failure",
+			Nodes: []NodeSpec{
+				{ID: "n-fail-1", Kind: NodeKindAgent, Title: "Step 1"},
+				{ID: "n-fail-2", Kind: NodeKindAgent, Title: "Step 2", DependsOn: []string{"n-fail-1"}},
+				{ID: "n-fail-3", Kind: NodeKindAgent, Title: "Step 3", DependsOn: []string{"n-fail-2"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, execErr := eng.ExecuteRun(ctx, "run-term-3-fail")
+		if execErr == nil {
+			t.Fatal("ExecuteRun on failing DAG returned nil error, want non-nil")
+		}
+		if rv.Status != "failed" || rv.FinishedAt == nil {
+			t.Fatalf("ExecuteRun status/finished = (%q, %v), want (failed, non-nil)", rv.Status, rv.FinishedAt)
+		}
+		executed, cerr := store.CountExecutedFlowNodes(ctx, "run-term-3-fail")
+		if cerr != nil || executed != 2 {
+			t.Fatalf("CountExecutedFlowNodes = (%d, %v), want (2, nil)", executed, cerr)
+		}
+
+		mu.Lock()
+		gotCalls := slices.Clone(calls)
+		mu.Unlock()
+		if len(gotCalls) != 1 {
+			t.Fatalf("OnRunTerminal fire count on failure = %d, want 1", len(gotCalls))
+		}
+		if gotCalls[0].rv.ID != "run-term-3-fail" || gotCalls[0].rv.Status != "failed" || gotCalls[0].rv.FinishedAt == nil {
+			t.Fatalf("OnRunTerminal RunView = %+v, want failed run-term-3-fail", gotCalls[0].rv)
+		}
+
+		// ResumeRun and ExecuteRun re-entry MUST NOT fire again.
+		if err := eng.ResumeRun(ctx, "run-term-3-fail"); err != nil {
+			t.Fatalf("ResumeRun on failed run: %v", err)
+		}
+		if _, err := eng.ExecuteRun(ctx, "run-term-3-fail"); err == nil {
+			t.Fatal("ExecuteRun re-entry on failed run returned nil error, want non-nil")
+		}
+
+		// Reopening the failed run via AddNodes and resuming MUST NOT fire a second time for the same run_id.
+		if _, _, err := eng.AddNodes(ctx, "run-term-3-fail", []NodeSpec{
+			{ID: "n-fail-extra", Kind: NodeKindAgent, Title: "Independent extra"},
+		}, nil); err != nil {
+			t.Fatalf("AddNodes on failed run: %v", err)
+		}
+		if err := eng.ResumeRun(ctx, "run-term-3-fail"); err != nil {
+			t.Fatalf("ResumeRun after AddNodes: %v", err)
+		}
+
+		mu.Lock()
+		finalCount := len(calls)
+		mu.Unlock()
+		if finalCount != 1 {
+			t.Fatalf("OnRunTerminal fire count after resume/reopen = %d, want 1", finalCount)
+		}
+	})
+
+	t.Run("canceled_and_zero_executed_nodes_never_fire", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 12, 22, 0, 0, 0, 0, time.UTC))
+		_, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+		var fires atomic.Int32
+
+		// Case A: CancelRun while node 1 is blocked (0 executed nodes, status='cancelled').
+		aEntered := make(chan struct{})
+		aRunner := &barrierAgentRunner{
+			fn: func(nctx context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				close(aEntered)
+				<-nctx.Done()
+				return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: nctx.Err().Error()}, nctx.Err()
+			},
+		}
+		engA, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithAgentRunner(aRunner),
+			WithOnRunTerminal(func(_ context.Context, _ RunView) { fires.Add(1) }),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine A: %v", err)
+		}
+		if _, err := engA.CreateRun(ctx, RunSpec{
+			ID:    "run-term-cancel-0",
+			Title: "cancel with 0 executed",
+			Nodes: []NodeSpec{{ID: "n-c0", Kind: NodeKindAgent, Title: "Blocked"}},
+		}); err != nil {
+			t.Fatalf("CreateRun run-term-cancel-0: %v", err)
+		}
+		aDone := make(chan error, 1)
+		go func() {
+			_, rerr := engA.ExecuteRun(ctx, "run-term-cancel-0")
+			aDone <- rerr
+		}()
+		<-aEntered
+		if err := engA.CancelRun(ctx, "run-term-cancel-0"); err != nil {
+			t.Fatalf("CancelRun run-term-cancel-0: %v", err)
+		}
+		if rerr := <-aDone; !errors.Is(rerr, context.Canceled) {
+			t.Fatalf("ExecuteRun canceled err = %v, want context.Canceled", rerr)
+		}
+		if cnt, cerr := store.CountExecutedFlowNodes(ctx, "run-term-cancel-0"); cerr != nil || cnt != 0 {
+			t.Fatalf("CountExecutedFlowNodes(run-term-cancel-0) = (%d, %v), want (0, nil)", cnt, cerr)
+		}
+
+		// Case B: CancelRun after node 1 finished (status='cancelled' != completed/failed -> must NOT fire).
+		bEntered := make(chan struct{})
+		bRunner := &barrierAgentRunner{
+			fn: func(nctx context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				if req.NodeID == "n-c1-b" {
+					close(bEntered)
+					<-nctx.Done()
+					return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: nctx.Err().Error()}, nctx.Err()
+				}
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+			},
+		}
+		engB, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithAgentRunner(bRunner),
+			WithOnRunTerminal(func(_ context.Context, _ RunView) { fires.Add(1) }),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine B: %v", err)
+		}
+		if _, err := engB.CreateRun(ctx, RunSpec{
+			ID:    "run-term-cancel-1",
+			Title: "cancel after 1 executed",
+			Nodes: []NodeSpec{
+				{ID: "n-c1-a", Kind: NodeKindAgent, Title: "Done first"},
+				{ID: "n-c1-b", Kind: NodeKindAgent, Title: "Blocked second", DependsOn: []string{"n-c1-a"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-term-cancel-1: %v", err)
+		}
+		bDone := make(chan error, 1)
+		go func() {
+			_, rerr := engB.ExecuteRun(ctx, "run-term-cancel-1")
+			bDone <- rerr
+		}()
+		<-bEntered
+		if err := engB.CancelRun(ctx, "run-term-cancel-1"); err != nil {
+			t.Fatalf("CancelRun run-term-cancel-1: %v", err)
+		}
+		if rerr := <-bDone; !errors.Is(rerr, context.Canceled) {
+			t.Fatalf("ExecuteRun B canceled err = %v, want context.Canceled", rerr)
+		}
+		if cnt, cerr := store.CountExecutedFlowNodes(ctx, "run-term-cancel-1"); cerr != nil || cnt != 1 {
+			t.Fatalf("CountExecutedFlowNodes(run-term-cancel-1) = (%d, %v), want (1, nil)", cnt, cerr)
+		}
+
+		// Case C: Parent context canceled while sole node is running -> status='failed' but 0 executed nodes -> must NOT fire.
+		cEntered := make(chan struct{})
+		cRunner := &barrierAgentRunner{
+			fn: func(nctx context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				close(cEntered)
+				<-nctx.Done()
+				return AgentNodeResult{SessionID: req.SessionID, Failed: true, Error: nctx.Err().Error()}, nctx.Err()
+			},
+		}
+		engC, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithAgentRunner(cRunner),
+			WithOnRunTerminal(func(_ context.Context, _ RunView) { fires.Add(1) }),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine C: %v", err)
+		}
+		if _, err := engC.CreateRun(ctx, RunSpec{
+			ID:    "run-term-ctxcancel-0",
+			Title: "ctx cancel with 0 executed",
+			Nodes: []NodeSpec{{ID: "n-cc0", Kind: NodeKindAgent, Title: "Blocked"}},
+		}); err != nil {
+			t.Fatalf("CreateRun run-term-ctxcancel-0: %v", err)
+		}
+		runCtx, runCancel := context.WithCancel(ctx)
+		type runResult struct {
+			rv  RunView
+			err error
+		}
+		cDone := make(chan runResult, 1)
+		go func() {
+			rv, rerr := engC.ExecuteRun(runCtx, "run-term-ctxcancel-0")
+			cDone <- runResult{rv: rv, err: rerr}
+		}()
+		<-cEntered
+		runCancel()
+		resC := <-cDone
+		if !errors.Is(resC.err, context.Canceled) {
+			t.Fatalf("run-term-ctxcancel-0 err = %v, want context.Canceled", resC.err)
+		}
+		if resC.rv.Status != "failed" {
+			t.Fatalf("run-term-ctxcancel-0 status = %q, want failed", resC.rv.Status)
+		}
+		if cnt, cerr := store.CountExecutedFlowNodes(ctx, "run-term-ctxcancel-0"); cerr != nil || cnt != 0 {
+			t.Fatalf("CountExecutedFlowNodes(run-term-ctxcancel-0) = (%d, %v), want (0, nil)", cnt, cerr)
+		}
+
+		// Case D: All nodes skipped before execution -> status='completed' with 0 executed nodes -> must NOT fire.
+		if _, err := engA.CreateRun(ctx, RunSpec{
+			ID:    "run-term-all-skip",
+			Title: "all skipped",
+			Nodes: []NodeSpec{
+				{ID: "n-sk-1", Kind: NodeKindAgent, Title: "Skipped 1"},
+				{ID: "n-sk-2", Kind: NodeKindAgent, Title: "Skipped 2", DependsOn: []string{"n-sk-1"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-term-all-skip: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'skipped', completed_order = 1 WHERE run_id = 'run-term-all-skip';`,
+		); err != nil {
+			t.Fatalf("mark nodes skipped: %v", err)
+		}
+		if err := engA.ResumeRun(ctx, "run-term-all-skip"); err != nil {
+			t.Fatalf("ResumeRun all-skipped: %v", err)
+		}
+		rvSkip, err := engA.GetRun(ctx, "run-term-all-skip")
+		if err != nil {
+			t.Fatalf("GetRun run-term-all-skip: %v", err)
+		}
+		if rvSkip.Status != "completed" {
+			t.Fatalf("run-term-all-skip status = %q, want completed", rvSkip.Status)
+		}
+		if cnt, cerr := store.CountExecutedFlowNodes(ctx, "run-term-all-skip"); cerr != nil || cnt != 0 {
+			t.Fatalf("CountExecutedFlowNodes(run-term-all-skip) = (%d, %v), want (0, nil)", cnt, cerr)
+		}
+
+		if got := fires.Load(); got != 0 {
+			t.Fatalf("OnRunTerminal fire count across canceled/0-executed runs = %d, want 0", got)
+		}
+	})
+
+	t.Run("resume_fast_path_fires_once_and_set_nil_disables", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 12, 23, 0, 0, 0, 0, time.UTC))
+		_, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+		var fires atomic.Int32
+		var nilEng *FlowEngine
+		nilEng.SetOnRunTerminal(func(_ context.Context, _ RunView) { fires.Add(1) })
+
+		runner := &barrierAgentRunner{
+			fn: func(_ context.Context, req AgentNodeRequest) (AgentNodeResult, error) {
+				return AgentNodeResult{SessionID: req.SessionID, Summary: "ok"}, nil
+			},
+		}
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithAgentRunner(runner),
+			WithOnRunTerminal(func(_ context.Context, rv RunView) {
+				if rv.Status == "completed" {
+					fires.Add(1)
+				}
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-term-fast",
+			Title: "resume fast path",
+			Nodes: []NodeSpec{
+				{ID: "n-fast-1", Kind: NodeKindAgent, Title: "Done"},
+				{ID: "n-fast-2", Kind: NodeKindAgent, Title: "Skipped", DependsOn: []string{"n-fast-1"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-term-fast: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'done', completed_order = 1 WHERE id = 'n-fast-1';`,
+		); err != nil {
+			t.Fatalf("mark n-fast-1 done: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'skipped', completed_order = 2 WHERE id = 'n-fast-2';`,
+		); err != nil {
+			t.Fatalf("mark n-fast-2 skipped: %v", err)
+		}
+
+		if err := eng.ResumeRun(ctx, "run-term-fast"); err != nil {
+			t.Fatalf("ResumeRun fast path: %v", err)
+		}
+		if err := eng.ResumeRun(ctx, "run-term-fast"); err != nil {
+			t.Fatalf("ResumeRun fast path repeat: %v", err)
+		}
+		if got := fires.Load(); got != 1 {
+			t.Fatalf("fast-path OnRunTerminal fire count = %d, want 1", got)
+		}
+
+		// Clearing callback via SetOnRunTerminal(nil) stops further invocations.
+		eng.SetOnRunTerminal(nil)
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-term-after-clear",
+			Title: "after clear",
+			Nodes: []NodeSpec{{ID: "n-ac-1", Kind: NodeKindAgent, Title: "Single"}},
+		}); err != nil {
+			t.Fatalf("CreateRun run-term-after-clear: %v", err)
+		}
+		rvAfter, err := eng.ExecuteRun(ctx, "run-term-after-clear")
+		if err != nil || rvAfter.Status != "completed" {
+			t.Fatalf("ExecuteRun after clear = (%+v, %v), want completed/nil", rvAfter, err)
+		}
+		if got := fires.Load(); got != 1 {
+			t.Fatalf("OnRunTerminal fire count after SetOnRunTerminal(nil) = %d, want 1", got)
+		}
+	})
+}
+
+func TestACPAgentNodeRunnerEffortOverrideEscalationTriModal(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("initial_attempt_leaves_effort_override_empty", func(t *testing.T) {
+		efforts := []string{"", "   ", "low", "medium", "high", "xhigh", "max"}
+		for _, baseEffort := range efforts {
+			for _, tc := range []struct {
+				name    string
+				attempt int
+				strikes int
+			}{
+				{name: "zero_zero", attempt: 0, strikes: 0},
+				{name: "neg_zero", attempt: -1, strikes: 0},
+			} {
+				var captured acp.TurnRequest
+				fakeMgr := &recordingDeletableManager{
+					runTurnFn: func(_ context.Context, req acp.TurnRequest) (acp.TurnResult, error) {
+						captured = req
+						return acp.TurnResult{SessionID: req.SessionID, AssistantText: "ok"}, nil
+					},
+				}
+				runner := &ACPAgentNodeRunner{
+					acp: fakeMgr,
+					Build: func(req AgentNodeRequest) acp.SessionConfig {
+						return acp.SessionConfig{SessionID: req.SessionID, Effort: baseEffort}
+					},
+				}
+				if _, err := runner.RunAgentNode(ctx, AgentNodeRequest{
+					SessionID: "flow:init:" + tc.name,
+					Prompt:    "initial work",
+					Attempt:   tc.attempt,
+					Strikes:   tc.strikes,
+				}); err != nil {
+					t.Fatalf("RunAgentNode(%q, %s): %v", baseEffort, tc.name, err)
+				}
+				if captured.EffortOverride != "" {
+					t.Fatalf("EffortOverride(%q, %s) = %q, want empty", baseEffort, tc.name, captured.EffortOverride)
+				}
+				if captured.TurnSeq != tc.attempt+1 {
+					t.Fatalf("TurnSeq(%q, %s) = %d, want %d", baseEffort, tc.name, captured.TurnSeq, tc.attempt+1)
+				}
+			}
+		}
+	})
+
+	t.Run("retry_and_repair_turns_escalate_effort_ladder", func(t *testing.T) {
+		ladderCases := []struct {
+			baseEffort string
+			want       string
+		}{
+			{baseEffort: "", want: "high"},
+			{baseEffort: "   ", want: "high"},
+			{baseEffort: "low", want: "medium"},
+			{baseEffort: "medium", want: "high"},
+			{baseEffort: "high", want: "xhigh"},
+			{baseEffort: "xhigh", want: "max"},
+			{baseEffort: "max", want: "max"},
+			{baseEffort: "unknown", want: "high"},
+		}
+		triggers := []struct {
+			name    string
+			attempt int
+			strikes int
+		}{
+			{name: "attempt_only", attempt: 1, strikes: 0},
+			{name: "strikes_only", attempt: 0, strikes: 1},
+			{name: "repair_both", attempt: 2, strikes: 2},
+		}
+		for _, lc := range ladderCases {
+			for _, tr := range triggers {
+				var captured acp.TurnRequest
+				fakeMgr := &recordingDeletableManager{
+					runTurnFn: func(_ context.Context, req acp.TurnRequest) (acp.TurnResult, error) {
+						captured = req
+						return acp.TurnResult{SessionID: req.SessionID, AssistantText: "repaired"}, nil
+					},
+				}
+				runner := &ACPAgentNodeRunner{
+					acp: fakeMgr,
+					Build: func(req AgentNodeRequest) acp.SessionConfig {
+						return acp.SessionConfig{SessionID: req.SessionID, Effort: lc.baseEffort}
+					},
+				}
+				if _, err := runner.RunAgentNode(ctx, AgentNodeRequest{
+					SessionID: "flow:repair:" + tr.name,
+					Prompt:    "repair failure",
+					Attempt:   tr.attempt,
+					Strikes:   tr.strikes,
+				}); err != nil {
+					t.Fatalf("RunAgentNode(base=%q, %s): %v", lc.baseEffort, tr.name, err)
+				}
+				if captured.EffortOverride != lc.want {
+					t.Fatalf("EffortOverride(base=%q, %s) = %q, want %q", lc.baseEffort, tr.name, captured.EffortOverride, lc.want)
+				}
+				if captured.TurnSeq != tr.attempt+1 {
+					t.Fatalf("TurnSeq(base=%q, %s) = %d, want %d", lc.baseEffort, tr.name, captured.TurnSeq, tr.attempt+1)
+				}
+			}
+		}
+	})
+
+	t.Run("exec_auto_repair_flow_escalates_effort_and_fires_on_run_terminal_once", func(t *testing.T) {
+		clock := config.NewFakeClock(time.Date(2026, 12, 24, 0, 0, 0, 0, time.UTC))
+		base, store, bus, ob, _ := setupFlowEnv(t, clock)
+
+		markerPath := filepath.Join(base, "repaired.ok")
+		var turnMu sync.Mutex
+		var capturedTurns []acp.TurnRequest
+		fakeMgr := &recordingDeletableManager{
+			runTurnFn: func(_ context.Context, req acp.TurnRequest) (acp.TurnResult, error) {
+				turnMu.Lock()
+				capturedTurns = append(capturedTurns, req)
+				turnMu.Unlock()
+				if strings.HasSuffix(req.SessionID, "-repair") {
+					if err := os.WriteFile(markerPath, []byte("fixed\n"), 0o600); err != nil {
+						return acp.TurnResult{}, err
+					}
+				}
+				return acp.TurnResult{SessionID: req.SessionID, AssistantText: "ok"}, nil
+			},
+		}
+		acpRunner := &ACPAgentNodeRunner{
+			acp: fakeMgr,
+			Build: func(req AgentNodeRequest) acp.SessionConfig {
+				return acp.SessionConfig{
+					SessionID:    req.SessionID,
+					WorktreePath: req.WorktreePath,
+					Effort:       "medium",
+				}
+			},
+		}
+
+		var terminalFires atomic.Int32
+		localExec := gate.NewLocalExecutor(config.ExecutionConfig{}, gate.WithLocalClock(clock))
+		eng, err := NewFlowEngine(store,
+			WithClock(clock),
+			WithEventBus(bus),
+			WithOutbox(ob),
+			WithBackend(localExec),
+			WithAgentRunner(acpRunner),
+			WithAutoRepair(true),
+			WithOnRunTerminal(func(_ context.Context, rv RunView) {
+				if rv.ID == "run-escalate-flow" && rv.Status == "completed" {
+					terminalFires.Add(1)
+				}
+			}),
+		)
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-escalate-flow",
+			Title: "3-node flow with auto-repair escalation",
+			Nodes: []NodeSpec{
+				{ID: "n-init-ag", Kind: NodeKindAgent, Title: "Initial agent"},
+				{
+					ID:         "n-flaky-ex",
+					Kind:       NodeKindExec,
+					Title:      "Flaky gate",
+					PromptSpec: fmt.Sprintf("test -f %q", markerPath),
+					DependsOn:  []string{"n-init-ag"},
+				},
+				{
+					ID:         "n-final-ex",
+					Kind:       NodeKindExec,
+					Title:      "Final check",
+					PromptSpec: "true",
+					DependsOn:  []string{"n-flaky-ex"},
+				},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun: %v", err)
+		}
+
+		rv, err := eng.ExecuteRun(ctx, "run-escalate-flow")
+		if err != nil {
+			t.Fatalf("ExecuteRun: %v", err)
+		}
+		if rv.Status != "completed" {
+			t.Fatalf("run status = %q, want completed", rv.Status)
+		}
+		if got := terminalFires.Load(); got != 1 {
+			t.Fatalf("OnRunTerminal fire count = %d, want 1", got)
+		}
+
+		turnMu.Lock()
+		gotTurns := slices.Clone(capturedTurns)
+		turnMu.Unlock()
+		if len(gotTurns) != 2 {
+			t.Fatalf("ACP turns = %d, want 2 (1 initial + 1 repair)", len(gotTurns))
+		}
+		if gotTurns[0].SessionID != "flow:run-escalate-flow:n-init-ag" || gotTurns[0].EffortOverride != "" {
+			t.Fatalf("initial turn = (sid=%q effort=%q), want (flow:run-escalate-flow:n-init-ag, empty)", gotTurns[0].SessionID, gotTurns[0].EffortOverride)
+		}
+		if gotTurns[1].SessionID != "flow:run-escalate-flow:n-flaky-ex-repair" || gotTurns[1].EffortOverride != "high" {
+			t.Fatalf("repair turn = (sid=%q effort=%q), want (flow:run-escalate-flow:n-flaky-ex-repair, high)", gotTurns[1].SessionID, gotTurns[1].EffortOverride)
+		}
+	})
+}
