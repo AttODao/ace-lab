@@ -4304,12 +4304,16 @@
     };
     if (retentionField) {
       spec.retentionField = retentionField;
-      spec.retentionValue = String(active.value !== undefined && active.value !== null ? active.value : '');
-      if (typeof active.selectionStart === 'number' && Number.isFinite(active.selectionStart)) {
-        spec.selectionStart = active.selectionStart;
-      }
-      if (typeof active.selectionEnd === 'number' && Number.isFinite(active.selectionEnd)) {
-        spec.selectionEnd = active.selectionEnd;
+      const curVal = String(active.value ?? '');
+      const committedVal = readSettingsFocusAttr(active, 'data-committed-value', 'committedValue');
+      if (committedVal !== '' && curVal !== committedVal) {
+        spec.retentionValue = curVal;
+        if (typeof active.selectionStart === 'number' && Number.isFinite(active.selectionStart)) {
+          spec.selectionStart = active.selectionStart;
+        }
+        if (typeof active.selectionEnd === 'number' && Number.isFinite(active.selectionEnd)) {
+          spec.selectionEnd = active.selectionEnd;
+        }
       }
     }
     if (!spec.id && !spec.action && !spec.retentionField) return null;
@@ -4447,7 +4451,7 @@
         <div class="setting-provenance">${esc(provenanceText)}</div>
       </div>
       <div class="setting-ctrl settings-retention-ctrl">
-        <input type="number" id="settings-retention-${esc(field)}" class="field-input tabular settings-hours-input" min="${minVal}" max="${maxVal}" step="1" inputmode="numeric" data-settings-retention-field="${esc(field)}" data-min="${minVal}" data-max="${maxVal}" data-allow-zero="${allowZero ? '1' : '0'}" value="${eff}" aria-label="${esc(title)}" />
+        <input type="number" id="settings-retention-${esc(field)}" class="field-input tabular settings-hours-input" min="${minVal}" max="${maxVal}" step="1" inputmode="numeric" data-settings-retention-field="${esc(field)}" data-min="${minVal}" data-max="${maxVal}" data-allow-zero="${allowZero ? '1' : '0'}" data-committed-value="${eff}" value="${eff}" aria-label="${esc(title)}" />
         <span class="settings-unit">${esc(unitLabel)}</span>
         ${resetBtnHTML}
       </div>

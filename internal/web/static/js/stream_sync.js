@@ -1080,7 +1080,7 @@
   function computeActiveFlowsSig(flows) {
     if (!Array.isArray(flows) || flows.length === 0) return '';
     return flows
-      .map((f) => (f ? `${f.id || ''}:${f.status || ''}:${f.current_wave || 0}:${f.total_waves || 0}:${f.finished_at || 0}` : ''))
+      .map((f) => (f ? `${f.id || ''}:${f.status || ''}:${f.current_wave || 0}:${f.total_waves || 0}:${f.finished_at || 0}:${f.has_unresolved_failed ? 1 : 0}` : ''))
       .join('|');
   }
 

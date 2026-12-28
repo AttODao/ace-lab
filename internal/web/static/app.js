@@ -563,8 +563,8 @@
           }
           return;
         }
+        evt.target.value = String(parsed);
         if (parsed !== curEff && typeof AceLab.patchSettings === 'function') {
-          evt.target.value = String(parsed);
           const patchVal = (!meta.allowZero && parsed === defaultRetentionValue(field)) ? 0 : parsed;
           Promise.resolve(dispatchSettingsPatch({ [field]: patchVal })).catch((err) => showToast((err && err.message) || String(err), true));
         }
