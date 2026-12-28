@@ -15,6 +15,7 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/coder/websocket"
 )
@@ -809,7 +810,8 @@ func TestMarshalCappedTurnTraceMinimalFallbackPreservesSteerAndTextSteps(t *test
 		t.Fatalf("minimal fallback steps = %+v, want [tx-1, st-1, tx-2]", dec.Steps)
 	}
 
-	// 2. If steer+text steps together exceed maxBytes, minimal fallback falls back to steer-only.
+	// 2. Adjacent text steps before a steer are coalesced in minimal fallback so they fit within maxBytes;
+	// if coalesced steer+text steps still exceed maxBytes, minimal fallback falls back to steer-only.
 	manyTextSteps := make([]acp.TurnStepTrace, 0, 50)
 	for i := 0; i < 40; i++ {
 		manyTextSteps = append(manyTextSteps, acp.TurnStepTrace{
@@ -825,7 +827,7 @@ func TestMarshalCappedTurnTraceMinimalFallbackPreservesSteerAndTextSteps(t *test
 		Text:       "Steer survives text overflow.",
 		TextOffset: 200,
 	})
-	outSteerOnly, err := marshalCappedTurnTrace(&acp.TurnTrace{
+	outCoalesced, err := marshalCappedTurnTrace(&acp.TurnTrace{
 		V:         1,
 		TurnSeq:   8,
 		UpdateSeq: 50,
@@ -833,10 +835,33 @@ func TestMarshalCappedTurnTraceMinimalFallbackPreservesSteerAndTextSteps(t *test
 		Steps:     manyTextSteps,
 	}, 260)
 	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace coalesced steer+text fallback: %v", err)
+	}
+	if outCoalesced == nil || len(*outCoalesced) > 260 {
+		t.Fatalf("coalesced steer+text fallback len=%d, want <= 260", len(*outCoalesced))
+	}
+	var decCoalesced acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outCoalesced), &decCoalesced); err != nil {
+		t.Fatalf("unmarshal coalesced steer+text fallback: %v", err)
+	}
+	if len(decCoalesced.Steps) != 2 ||
+		decCoalesced.Steps[0] != (acp.TurnStepTrace{Kind: "text", ID: "tx-01", TextOffset: 0, TextLen: 200}) ||
+		decCoalesced.Steps[1] != (acp.TurnStepTrace{Kind: "steer", ID: "st-keep", Text: "Steer survives text overflow.", TextOffset: 200}) {
+		t.Fatalf("coalesced steer+text fallback steps = %+v, want [tx-01(0,200), st-keep]", decCoalesced.Steps)
+	}
+
+	outSteerOnly, err := marshalCappedTurnTrace(&acp.TurnTrace{
+		V:         1,
+		TurnSeq:   8,
+		UpdateSeq: 50,
+		Phase:     "done",
+		Steps:     manyTextSteps,
+	}, 195)
+	if err != nil {
 		t.Fatalf("marshalCappedTurnTrace steer-only fallback: %v", err)
 	}
-	if outSteerOnly == nil || len(*outSteerOnly) > 260 {
-		t.Fatalf("steer-only fallback len=%d, want <= 260", len(*outSteerOnly))
+	if outSteerOnly == nil || len(*outSteerOnly) > 195 {
+		t.Fatalf("steer-only fallback len=%d, want <= 195", len(*outSteerOnly))
 	}
 	var decSteerOnly acp.TurnTrace
 	if err := json.Unmarshal([]byte(*outSteerOnly), &decSteerOnly); err != nil {
@@ -845,6 +870,152 @@ func TestMarshalCappedTurnTraceMinimalFallbackPreservesSteerAndTextSteps(t *test
 	if len(decSteerOnly.Steps) != 1 ||
 		decSteerOnly.Steps[0] != (acp.TurnStepTrace{Kind: "steer", ID: "st-keep", Text: "Steer survives text overflow.", TextOffset: 200}) {
 		t.Fatalf("steer-only fallback steps = %+v, want [st-keep]", decSteerOnly.Steps)
+	}
+}
+
+func TestMarshalCappedTurnTraceCoalescesTextAndOmitsMinimalStepsWithoutSteers(t *testing.T) {
+	// 1. Direct unit check: contiguous adjacent text steps merge; non-contiguous or separated do not.
+	gotDirect := coalesceAdjacentTextSteps([]acp.TurnStepTrace{
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 5},
+		{Kind: "text", ID: "tx-2", TextOffset: 5, TextLen: 7},
+		{Kind: "text", ID: "tx-3", TextOffset: 15, TextLen: 4}, // gap at 12..15: must not merge
+		{Kind: "steer", ID: "st-1", Text: "Pivot", TextOffset: 19},
+		{Kind: "text", ID: "tx-4", TextOffset: 19, TextLen: 3},
+		{Kind: "text", ID: "tx-5", TextOffset: 22, TextLen: 8},
+	})
+	wantDirect := []acp.TurnStepTrace{
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 12},
+		{Kind: "text", ID: "tx-3", TextOffset: 15, TextLen: 4},
+		{Kind: "steer", ID: "st-1", Text: "Pivot", TextOffset: 19},
+		{Kind: "text", ID: "tx-4", TextOffset: 19, TextLen: 11},
+	}
+	if len(gotDirect) != len(wantDirect) {
+		t.Fatalf("coalesceAdjacentTextSteps len = %d, want %d (got=%+v)", len(gotDirect), len(wantDirect), gotDirect)
+	}
+	for i := range wantDirect {
+		if gotDirect[i] != wantDirect[i] {
+			t.Fatalf("coalesceAdjacentTextSteps[%d] = %+v, want %+v", i, gotDirect[i], wantDirect[i])
+		}
+	}
+
+	// 2. Pass 3 tool pruning coalesces text steps that become adjacent when trailing tools are dropped.
+	tools := []acp.TurnToolTrace{
+		{ID: "tc-00", Name: "read_file", Title: "Read " + strings.Repeat("a", 80), Kind: "read", Status: "completed"},
+		{ID: "tc-01", Name: "read_file", Title: "Read " + strings.Repeat("b", 80), Kind: "read", Status: "completed"},
+		{ID: "tc-02", Name: "read_file", Title: "Read " + strings.Repeat("c", 80), Kind: "read", Status: "completed"},
+		{ID: "tc-03", Name: "read_file", Title: "Read " + strings.Repeat("d", 80), Kind: "read", Status: "completed"},
+	}
+	steps := []acp.TurnStepTrace{
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 10},
+		{Kind: "tool", ID: "tc-00"},
+		{Kind: "text", ID: "tx-2", TextOffset: 10, TextLen: 12},
+		{Kind: "tool", ID: "tc-01"},
+		{Kind: "text", ID: "tx-3", TextOffset: 22, TextLen: 8},
+		{Kind: "tool", ID: "tc-02"},
+		{Kind: "text", ID: "tx-4", TextOffset: 30, TextLen: 15},
+		{Kind: "tool", ID: "tc-03"},
+		{Kind: "text", ID: "tx-5", TextOffset: 45, TextLen: 5},
+	}
+	tracePass3 := &acp.TurnTrace{
+		V:         1,
+		TurnSeq:   9,
+		UpdateSeq: 12,
+		Phase:     "done",
+		ToolCalls: tools,
+		Steps:     steps,
+	}
+	fullBytes, err := json.Marshal(tracePass3)
+	if err != nil {
+		t.Fatalf("marshal full tracePass3: %v", err)
+	}
+	halfTrace := &acp.TurnTrace{
+		V:         1,
+		TurnSeq:   9,
+		UpdateSeq: 12,
+		Phase:     "done",
+		ToolCalls: tools[:2],
+		Steps: []acp.TurnStepTrace{
+			{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 10},
+			{Kind: "tool", ID: "tc-00"},
+			{Kind: "text", ID: "tx-2", TextOffset: 10, TextLen: 12},
+			{Kind: "tool", ID: "tc-01"},
+			{Kind: "text", ID: "tx-3", TextOffset: 22, TextLen: 28},
+		},
+	}
+	halfBytes, err := json.Marshal(halfTrace)
+	if err != nil {
+		t.Fatalf("marshal half tracePass3: %v", err)
+	}
+	if len(halfBytes) >= len(fullBytes) {
+		t.Fatalf("expected halfBytes (%d) < fullBytes (%d)", len(halfBytes), len(fullBytes))
+	}
+	capBytes := len(halfBytes) + 16
+	if capBytes >= len(fullBytes) {
+		capBytes = len(halfBytes)
+	}
+	outPass3, err := marshalCappedTurnTrace(tracePass3, capBytes)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace Pass 3 coalesce: %v", err)
+	}
+	if outPass3 == nil || len(*outPass3) > capBytes {
+		t.Fatalf("Pass 3 coalesce len=%d, want <= %d", len(*outPass3), capBytes)
+	}
+	var decPass3 acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outPass3), &decPass3); err != nil {
+		t.Fatalf("unmarshal Pass 3 coalesce: %v", err)
+	}
+	if len(decPass3.ToolCalls) != 2 || decPass3.ToolCalls[0].ID != "tc-00" || decPass3.ToolCalls[1].ID != "tc-01" {
+		t.Fatalf("Pass 3 ToolCalls = %+v, want [tc-00, tc-01]", decPass3.ToolCalls)
+	}
+	if len(decPass3.Steps) != len(halfTrace.Steps) {
+		t.Fatalf("Pass 3 coalesced Steps = %+v, want %+v", decPass3.Steps, halfTrace.Steps)
+	}
+	for i := range halfTrace.Steps {
+		if decPass3.Steps[i] != halfTrace.Steps[i] {
+			t.Fatalf("Pass 3 coalesced Steps[%d] = %+v, want %+v", i, decPass3.Steps[i], halfTrace.Steps[i])
+		}
+	}
+
+	// 3. Minimal fallback with 0 steer steps MUST omit Steps even when text steps would fit.
+	noSteerSteps := make([]acp.TurnStepTrace, 0, 70)
+	for i := 0; i < 60; i++ {
+		noSteerSteps = append(noSteerSteps, acp.TurnStepTrace{
+			Kind: "thinking",
+			ID:   fmt.Sprintf("th-ns-%d", i+1),
+			Text: strings.Repeat("thought-", 8),
+		})
+	}
+	noSteerSteps = append(noSteerSteps,
+		acp.TurnStepTrace{Kind: "text", ID: "tx-a", TextOffset: 0, TextLen: 14},
+		acp.TurnStepTrace{Kind: "tool", ID: "tc-only"},
+		acp.TurnStepTrace{Kind: "text", ID: "tx-b", TextOffset: 14, TextLen: 16},
+	)
+	outNoSteer, err := marshalCappedTurnTrace(&acp.TurnTrace{
+		V:          1,
+		TurnSeq:    10,
+		UpdateSeq:  60,
+		Phase:      "done",
+		ContextPct: 44,
+		Reasoning:  strings.Repeat("r", 512),
+		ToolCalls:  []acp.TurnToolTrace{{ID: "tc-only", Name: "bash", Title: "Run", Status: "completed"}},
+		Steps:      noSteerSteps,
+	}, 512)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace minimal no-steer: %v", err)
+	}
+	if outNoSteer == nil || len(*outNoSteer) > 512 {
+		t.Fatalf("minimal no-steer len=%d, want <= 512", len(*outNoSteer))
+	}
+	if strings.Contains(*outNoSteer, `"steps"`) {
+		t.Fatalf("expected minimal fallback with 0 steers to omit steps JSON field, got %s", *outNoSteer)
+	}
+	var decNoSteer acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outNoSteer), &decNoSteer); err != nil {
+		t.Fatalf("unmarshal minimal no-steer: %v", err)
+	}
+	if decNoSteer.Steps != nil || len(decNoSteer.ToolCalls) != 0 || decNoSteer.Reasoning != "" ||
+		decNoSteer.TurnSeq != 10 || decNoSteer.ContextPct != 44 {
+		t.Fatalf("unexpected minimal no-steer trace: %+v", decNoSteer)
 	}
 }
 
@@ -1466,4 +1637,285 @@ func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
 			t.Fatalf("unexpected stop_all session_updated event: %+v", ev)
 		}
 	})
+
+	t.Run("stop_all_raced_idle_session_emits_session_updated", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": nil,
+			"title":              "Raced Idle For StopAll",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		if _, err := env.store.Writer().Exec(
+			`UPDATE sessions SET attention_state = 'running', turn_count = 1 WHERE id = ?;`,
+			sess.ID,
+		); err != nil {
+			t.Fatalf("mark session running: %v", err)
+		}
+
+		// Deterministically race the session to idle during stopSessionResources, before resetStoppedTarget runs.
+		var hookMu sync.Mutex
+		hookCalls := 0
+		env.server.backend = &raceToIdleBackend{
+			onStopSession: func(ctx context.Context, sid string) error {
+				if sid != sess.ID {
+					return nil
+				}
+				hookMu.Lock()
+				hookCalls++
+				hookMu.Unlock()
+				_, err := env.store.Writer().ExecContext(ctx,
+					`UPDATE sessions SET attention_state = 'idle' WHERE id = ?;`,
+					sid,
+				)
+				return err
+			},
+		}
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{
+			"arm": true,
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("arm stop-all status=%d body=%s", st, string(raw))
+		}
+		var armResp struct {
+			ConfirmToken  string `json:"confirm_token"`
+			ActiveWorkers int    `json:"active_workers"`
+		}
+		if err := json.Unmarshal(raw, &armResp); err != nil {
+			t.Fatalf("decode arm response: %v", err)
+		}
+		if armResp.ConfirmToken == "" || armResp.ActiveWorkers != 1 {
+			t.Fatalf("unexpected arm response: %+v", armResp)
+		}
+
+		sub := env.bus.Subscribe(32)
+		defer sub.Close()
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{
+			"confirm_token": armResp.ConfirmToken,
+		})
+		if st != http.StatusOK {
+			t.Fatalf("confirm stop-all status=%d body=%s", st, string(raw))
+		}
+		var confirmResp struct {
+			Stopped        bool `json:"stopped"`
+			StoppedWorkers int  `json:"stopped_workers"`
+		}
+		if err := json.Unmarshal(raw, &confirmResp); err != nil {
+			t.Fatalf("decode confirm response: %v", err)
+		}
+		if !confirmResp.Stopped || confirmResp.StoppedWorkers != 1 {
+			t.Fatalf("unexpected confirm response: %+v", confirmResp)
+		}
+		hookMu.Lock()
+		gotHookCalls := hookCalls
+		hookMu.Unlock()
+		if gotHookCalls != 1 {
+			t.Fatalf("StopSession hook calls = %d, want 1", gotHookCalls)
+		}
+
+		var stateDeltaCount int
+		if err := env.store.Reader().QueryRow(
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'state_delta' AND summary_text = 'Session stopped by Stop All; prompt_queue preserved.';`,
+			sess.ID,
+		).Scan(&stateDeltaCount); err != nil {
+			t.Fatalf("count state_delta events: %v", err)
+		}
+		if stateDeltaCount != 0 {
+			t.Fatalf("stop-all state_delta count for raced idle session = %d, want 0", stateDeltaCount)
+		}
+
+		var matched []notify.Event
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "state_delta" {
+				t.Fatalf("unexpected state_delta on raced idle stop-all: %+v", ev)
+			}
+			if ev.Kind == "session_updated" {
+				matched = append(matched, ev)
+			}
+		}
+		if len(matched) != 1 {
+			t.Fatalf("expected 1 session_updated after raced idle stop-all, got %+v", matched)
+		}
+		ev := matched[0]
+		if ev.Seq != 0 || ev.SessionID != "" || ev.Layer != 1 || decodeSessionUpdatedReason(t, ev.Payload) != "stop_all" {
+			t.Fatalf("unexpected raced stop_all session_updated event: %+v", ev)
+		}
+	})
+
+	t.Run("dispatch_turn_prespawn_error_emits_error_event_and_fallback", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		attachStubWarmACP(t, env)
+
+		// 1. Primary path: unknown engine fails pre-spawn, marks session errored, and records+publishes seq>0 error event.
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": nil,
+			"title":              "PreSpawn Error Primary",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create sess1 status=%d body=%s", st, string(raw))
+		}
+		var sess1 sessionView
+		if err := json.Unmarshal(raw, &sess1); err != nil {
+			t.Fatalf("decode sess1: %v", err)
+		}
+		if _, err := env.store.Writer().Exec(
+			`UPDATE sessions SET engine_id = 'missing-engine' WHERE id = ?;`,
+			sess1.ID,
+		); err != nil {
+			t.Fatalf("corrupt sess1 engine_id: %v", err)
+		}
+
+		sub1 := env.bus.Subscribe(32)
+		defer sub1.Close()
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess1.ID+"/messages", map[string]any{
+			"content":  "trigger pre-spawn error",
+			"delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST /messages sess1 status=%d body=%s", st, string(raw))
+		}
+
+		var state1, summary1 string
+		if err := env.store.Reader().QueryRow(
+			`SELECT attention_state, COALESCE(attention_summary, '') FROM sessions WHERE id = ?;`,
+			sess1.ID,
+		).Scan(&state1, &summary1); err != nil {
+			t.Fatalf("query sess1 state: %v", err)
+		}
+		if state1 != "errored" || !strings.Contains(summary1, `unknown engine "missing-engine"`) {
+			t.Fatalf("sess1 state=(%q, %q), want errored with unknown engine summary", state1, summary1)
+		}
+
+		var dbSeq int64
+		var dbTurn int
+		var dbSummary string
+		if err := env.store.Reader().QueryRow(
+			`SELECT seq, turn_seq, summary_text FROM events WHERE session_id = ? AND kind = 'error';`,
+			sess1.ID,
+		).Scan(&dbSeq, &dbTurn, &dbSummary); err != nil {
+			t.Fatalf("query sess1 error event: %v", err)
+		}
+		if dbSeq <= 0 || dbTurn != 1 || !strings.Contains(dbSummary, `unknown engine "missing-engine"`) {
+			t.Fatalf("sess1 DB error event = (seq=%d, turn=%d, summary=%q)", dbSeq, dbTurn, dbSummary)
+		}
+
+		var errEvents []notify.Event
+		for _, ev := range collectBusEvents(sub1) {
+			if ev.SessionID == sess1.ID && ev.Kind == "session_updated" {
+				t.Fatalf("unexpected fallback session_updated when error event persisted: %+v", ev)
+			}
+			if ev.SessionID == sess1.ID && ev.Kind == "error" {
+				errEvents = append(errEvents, ev)
+			}
+		}
+		if len(errEvents) != 1 {
+			t.Fatalf("expected 1 error event on EventBus for sess1, got %+v", errEvents)
+		}
+		if errEvents[0].Seq != dbSeq || errEvents[0].TurnSeq != 1 || errEvents[0].Layer != 1 || errEvents[0].Summary != dbSummary {
+			t.Fatalf("unexpected EventBus error event for sess1: %+v (want seq=%d summary=%q)", errEvents[0], dbSeq, dbSummary)
+		}
+
+		// 2. Fallback path: when DB insert of the error event fails, emit session_updated with reason="errored".
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": nil,
+			"title":              "PreSpawn Error Fallback",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create sess2 status=%d body=%s", st, string(raw))
+		}
+		var sess2 sessionView
+		if err := json.Unmarshal(raw, &sess2); err != nil {
+			t.Fatalf("decode sess2: %v", err)
+		}
+		if _, err := env.store.Writer().Exec(
+			`UPDATE sessions SET engine_id = 'missing-engine-2' WHERE id = ?;`,
+			sess2.ID,
+		); err != nil {
+			t.Fatalf("corrupt sess2 engine_id: %v", err)
+		}
+		if _, err := env.store.Writer().Exec(`
+			CREATE TRIGGER fail_error_event_insert
+			BEFORE INSERT ON events
+			WHEN NEW.kind = 'error'
+			BEGIN
+				SELECT RAISE(ABORT, 'simulated error event insert failure');
+			END;
+		`); err != nil {
+			t.Fatalf("create fail_error_event_insert trigger: %v", err)
+		}
+
+		sub2 := env.bus.Subscribe(32)
+		defer sub2.Close()
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess2.ID+"/messages", map[string]any{
+			"content":  "trigger pre-spawn error fallback",
+			"delivery": "send",
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("POST /messages sess2 status=%d body=%s", st, string(raw))
+		}
+
+		var state2, summary2 string
+		if err := env.store.Reader().QueryRow(
+			`SELECT attention_state, COALESCE(attention_summary, '') FROM sessions WHERE id = ?;`,
+			sess2.ID,
+		).Scan(&state2, &summary2); err != nil {
+			t.Fatalf("query sess2 state: %v", err)
+		}
+		if state2 != "errored" || !strings.Contains(summary2, `unknown engine "missing-engine-2"`) {
+			t.Fatalf("sess2 state=(%q, %q), want errored with unknown engine summary", state2, summary2)
+		}
+
+		var dbErrCount2 int
+		if err := env.store.Reader().QueryRow(
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'error';`,
+			sess2.ID,
+		).Scan(&dbErrCount2); err != nil {
+			t.Fatalf("count sess2 error events: %v", err)
+		}
+		if dbErrCount2 != 0 {
+			t.Fatalf("sess2 DB error event count = %d, want 0", dbErrCount2)
+		}
+
+		var updatedEvents []notify.Event
+		for _, ev := range collectBusEvents(sub2) {
+			if ev.SessionID == sess2.ID && ev.Kind == "error" {
+				t.Fatalf("unexpected error event when insert failed: %+v", ev)
+			}
+			if ev.SessionID == sess2.ID && ev.Kind == "session_updated" {
+				updatedEvents = append(updatedEvents, ev)
+			}
+		}
+		if len(updatedEvents) != 1 {
+			t.Fatalf("expected 1 fallback session_updated for sess2, got %+v", updatedEvents)
+		}
+		ev2 := updatedEvents[0]
+		if ev2.Seq != 0 || ev2.SessionID != sess2.ID || ev2.Layer != 1 || decodeSessionUpdatedReason(t, ev2.Payload) != "errored" {
+			t.Fatalf("unexpected fallback session_updated for sess2: %+v", ev2)
+		}
+	})
+}
+
+type raceToIdleBackend struct {
+	onStopSession func(ctx context.Context, sessionID string) error
+}
+
+func (b *raceToIdleBackend) SubmitOrRun(_ context.Context, _ gate.ExecRequest) (gate.ExecOutcome, error) {
+	return gate.ExecOutcome{}, nil
+}
+
+func (b *raceToIdleBackend) StopSession(ctx context.Context, sessionID string) error {
+	if b.onStopSession != nil {
+		return b.onStopSession(ctx, sessionID)
+	}
+	return nil
 }
