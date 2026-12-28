@@ -7,6 +7,10 @@
     projectByID, formatTime, isPhoneViewport, findFlowNode
   } = AceLab;
 
+  if (typeof state.pendingConsolidationRefresh !== 'boolean') {
+    state.pendingConsolidationRefresh = false;
+  }
+
   const MAX_NODES_PER_COL = 3;
   const MAX_NODES_PER_ROW_COMPACT = 2;
   const NODE_W = 214;
@@ -2558,6 +2562,19 @@
     }
   }
 
+  function flushPendingConsolidationRefresh() {
+    if (!state.pendingConsolidationRefresh || hasActiveInlineEditor(state.view)) return false;
+    state.pendingConsolidationRefresh = false;
+    const refreshes = [refreshKnowledgeAndOps()];
+    if (state.view === 'tasks' || state.view === 'ops') {
+      if (typeof AceLab.loadTasks === 'function') {
+        refreshes.push(AceLab.loadTasks().catch(() => {}));
+      }
+    }
+    Promise.all(refreshes).catch(() => {});
+    return true;
+  }
+
   function applyConsolidationStatus(status, opts) {
     if (!status || typeof status !== 'object') return false;
     const nextStatus = typeof status.status === 'string' ? status.status.trim() : '';
@@ -2602,15 +2619,33 @@
     if (fromWS && nextStatus === 'completed' && !alreadyToasted) {
       state.lastToastedConsolidationJobId = jobId;
       const res = (status.result && typeof status.result === 'object') ? status.result : status;
-      if (typeof res.epoch === 'number' && Number.isFinite(res.epoch)) {
-        state.knowledgeEpoch = res.epoch;
-        updateEpochPillsInPlace();
-      }
-      if (typeof res.global_epoch === 'number' && Number.isFinite(res.global_epoch)) {
+      const rawScope = currentKnowledgeScopeProjectId();
+      const activeScope = rawScope === 'global' ? '' : String(rawScope || '').trim();
+      const jobProj = String((status && status.project_id) || '').trim();
+      const hasGlobalEpoch = Boolean(res && typeof res.global_epoch === 'number' && Number.isFinite(res.global_epoch));
+      const hasEpoch = Boolean(res && typeof res.epoch === 'number' && Number.isFinite(res.epoch));
+      if (hasGlobalEpoch) {
         state.knowledgeGlobalEpoch = res.global_epoch;
       }
+      if (activeScope === '') {
+        if (hasGlobalEpoch) {
+          state.knowledgeEpoch = res.global_epoch;
+          updateEpochPillsInPlace();
+        } else if (jobProj === '' && hasEpoch) {
+          state.knowledgeEpoch = res.epoch;
+          updateEpochPillsInPlace();
+        }
+      } else if (activeScope === jobProj) {
+        if (hasEpoch) {
+          state.knowledgeEpoch = res.epoch;
+          updateEpochPillsInPlace();
+        }
+      }
       showToast(formatConsolidateToast(res));
-      if (!editorBusy) {
+      if (editorBusy) {
+        state.pendingConsolidationRefresh = true;
+      } else {
+        state.pendingConsolidationRefresh = false;
         const refreshes = [refreshKnowledgeAndOps()];
         if (state.view === 'tasks' || state.view === 'ops') {
           if (typeof AceLab.loadTasks === 'function') {
@@ -3173,6 +3208,9 @@
           ${buildTasksListHTML(jobs, incidents)}
         </div>
       </section>`;
+    if (state.pendingConsolidationRefresh && !hasActiveInlineEditor(state.view)) {
+      flushPendingConsolidationRefresh();
+    }
   }
 
   function renderOpsView() {
@@ -4185,6 +4223,9 @@
 
       <div class="subtab-bar" role="tablist" aria-label="${esc(tr('knowledge.title', 'Knowledge', 'ナレッジ'))}">${tabsHTML}</div>
       <div id="knowledge-panel-${esc(subtab)}" role="tabpanel" aria-labelledby="knowledge-tab-${esc(subtab)}" style="display:flex;flex-direction:column;gap:20px;min-width:0;">${bodyHTML}</div>`;
+    if (state.pendingConsolidationRefresh && !hasActiveInlineEditor(state.view)) {
+      flushPendingConsolidationRefresh();
+    }
   }
 
   /* ===== Model Behavior Profiles & Engines View (#view-profiles) ===== */
@@ -5841,6 +5882,9 @@
   }
 
   function refreshKnowledgeAndOps() {
+    if (!hasActiveInlineEditor(state.view)) {
+      state.pendingConsolidationRefresh = false;
+    }
     const opsP = typeof AceLab.loadOps === 'function' ? AceLab.loadOps().catch(() => {}) : Promise.resolve();
     const kP = typeof AceLab.loadKnowledge === 'function' ? AceLab.loadKnowledge() : Promise.resolve();
     const learnP = loadKnowledgeLearningData({ silent: true }).catch(() => {});
@@ -6082,8 +6126,12 @@
     'toggle-task-config': (target) => {
       const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
       if (!id) return;
-      state.editingTaskId = state.editingTaskId === id ? null : id;
+      const wasEditing = state.editingTaskId === id;
+      state.editingTaskId = wasEditing ? null : id;
       renderTasksView();
+      if (wasEditing) {
+        flushPendingConsolidationRefresh();
+      }
     },
     'save-task-config': (target) => {
       const id = String((target && target.dataset && target.dataset.taskId) || '').trim();
@@ -6284,16 +6332,32 @@
           state.consolidationStatus = res;
           if (res.job_id) state.lastToastedConsolidationJobId = String(res.job_id);
         }
-        if (resultObj && typeof resultObj.epoch === 'number' && Number.isFinite(resultObj.epoch)) {
+        const curRawScope = currentKnowledgeScopeProjectId();
+        const curActiveScope = curRawScope === 'global' ? '' : String(curRawScope || '').trim();
+        const jobProj = String((res && res.project_id !== undefined ? res.project_id : projectId) || '').trim();
+        const hasGlobalEpoch = Boolean(resultObj && typeof resultObj.global_epoch === 'number' && Number.isFinite(resultObj.global_epoch));
+        const hasEpoch = Boolean(resultObj && typeof resultObj.epoch === 'number' && Number.isFinite(resultObj.epoch));
+        if (hasGlobalEpoch) {
+          state.knowledgeGlobalEpoch = resultObj.global_epoch;
+        }
+        if (curActiveScope === '') {
+          if (hasGlobalEpoch) {
+            state.knowledgeEpoch = resultObj.global_epoch;
+            updateEpochPillsInPlace();
+          } else if (jobProj === '' && hasEpoch) {
+            state.knowledgeEpoch = resultObj.epoch;
+            updateEpochPillsInPlace();
+          }
+        } else if (curActiveScope === jobProj && hasEpoch) {
           state.knowledgeEpoch = resultObj.epoch;
           updateEpochPillsInPlace();
         }
-        if (resultObj && typeof resultObj.global_epoch === 'number' && Number.isFinite(resultObj.global_epoch)) {
-          state.knowledgeGlobalEpoch = resultObj.global_epoch;
-        }
         showToast(formatConsolidateToast(resultObj));
         updateConsolidateButtonsInPlace();
-        if (!hasActiveInlineEditor(state.view)) {
+        if (hasActiveInlineEditor(state.view)) {
+          state.pendingConsolidationRefresh = true;
+        } else {
+          state.pendingConsolidationRefresh = false;
           const refreshes = [refreshKnowledgeAndOps()];
           if (state.view === 'tasks' || state.view === 'ops') {
             if (typeof AceLab.loadTasks === 'function') refreshes.push(AceLab.loadTasks().catch(() => {}));
@@ -6479,6 +6543,7 @@
     'cancel-proposal-edit': () => {
       state.editingProposalId = null;
       renderKnowledgeView();
+      flushPendingConsolidationRefresh();
     },
     'save-proposal-edit': (target) => {
       const id = String((target && target.dataset && target.dataset.id) || '').trim();
@@ -6561,6 +6626,9 @@
     'toggle-add-fact': () => {
       state.addingFactOpen = !Boolean(state.addingFactOpen);
       renderKnowledgeView();
+      if (!state.addingFactOpen) {
+        flushPendingConsolidationRefresh();
+      }
     },
     'submit-add-fact': (target) => {
       const opKey = 'add-fact';
@@ -6678,6 +6746,7 @@
     'cancel-owner-profile': () => {
       state.editingOwnerProfile = false;
       renderKnowledgeView();
+      flushPendingConsolidationRefresh();
     },
     'save-owner-profile': (target) => {
       const opKey = 'save-owner-profile';
@@ -6701,6 +6770,9 @@
     'toggle-add-rule': () => {
       state.addingRuleOpen = !Boolean(state.addingRuleOpen);
       renderKnowledgeView();
+      if (!state.addingRuleOpen) {
+        flushPendingConsolidationRefresh();
+      }
     },
     'submit-new-rule': (target) => {
       const opKey = 'new-rule';
@@ -6736,6 +6808,7 @@
     'cancel-rule-edit': () => {
       state.editingRuleName = null;
       renderKnowledgeView();
+      flushPendingConsolidationRefresh();
     },
     'save-rule-edit': (target) => {
       const name = String((target && target.dataset && target.dataset.name) || '').trim();
@@ -6894,6 +6967,7 @@
       state.profileSaveState = 'idle';
       state.profileSaveError = '';
       renderProfilesView({ force: true });
+      flushPendingConsolidationRefresh();
     },
     'profile-save': (target) => {
       if (state.profileSaveState === 'saving' || (target && target.disabled)) return;
@@ -7298,6 +7372,7 @@
     isConsolidationRunning,
     formatConsolidateButtonLabel,
     applyConsolidationStatus,
+    flushPendingConsolidationRefresh,
     loadSettings,
     renderSettingsView,
     scrollToSettingsSection,

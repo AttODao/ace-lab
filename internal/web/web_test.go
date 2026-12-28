@@ -14744,6 +14744,8 @@ const cloneObj = (o) => JSON.parse(JSON.stringify(o));
 const backend = {
   epoch: 12,
   globalEpoch: 12,
+  epochByProject: {},
+  tasks: [],
   consolidationJobSeq: 0,
   consolidationStatus: { status: 'idle' },
   settingsRevision: 1,
@@ -14853,7 +14855,7 @@ const ctx = {
       });
     }
     if (url === '/api/v1/tasks' && method === 'GET') {
-      return makeResp(200, { scheduled_jobs: [], incidents: [] });
+      return makeResp(200, { scheduled_jobs: cloneObj(backend.tasks), incidents: [] });
     }
     if (url === '/api/v1/ops' && method === 'GET') {
       return makeResp(200, {
@@ -14914,7 +14916,10 @@ const ctx = {
         if (pid) return it.project_id === pid || it.scope === 'project:' + pid;
         return true;
       });
-      return makeResp(200, { epoch: backend.epoch, global_epoch: backend.globalEpoch, items: cloneObj(filtered) });
+      const respEpoch = (pid && pid !== 'global' && Object.prototype.hasOwnProperty.call(backend.epochByProject, pid))
+        ? backend.epochByProject[pid]
+        : backend.epoch;
+      return makeResp(200, { epoch: respEpoch, global_epoch: backend.globalEpoch, items: cloneObj(filtered) });
     }
     if (url.startsWith('/api/v1/ops/knowledge-items/') && url.endsWith('/pin') && method === 'POST') {
       const id = decodeURIComponent(url.slice('/api/v1/ops/knowledge-items/'.length, -'/pin'.length));
@@ -14944,7 +14949,10 @@ const ctx = {
         if (pid) return m.project_id === pid || m.scope === 'project:' + pid;
         return true;
       });
-      return makeResp(200, { epoch: backend.epoch, macros: cloneObj(filtered) });
+      const respEpoch = (pid && pid !== 'global' && Object.prototype.hasOwnProperty.call(backend.epochByProject, pid))
+        ? backend.epochByProject[pid]
+        : backend.epoch;
+      return makeResp(200, { epoch: respEpoch, macros: cloneObj(filtered) });
     }
     if (url.startsWith('/api/v1/ops/macros/') && url.endsWith('/pin') && method === 'POST') {
       const id = decodeURIComponent(url.slice('/api/v1/ops/macros/'.length, -'/pin'.length));
@@ -15462,6 +15470,210 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   const reloadTH = reloadTasksBoot.getEl('tasks-host').innerHTML;
   assert(reloadTH.includes('data-action="ops-consolidate" disabled') && reloadTH.includes('<span>Consolidating (1/5)…</span>'), 'Tasks/Ops reload renders disabled running button Consolidating (1/5)…');
   assert.strictEqual(reloadTasksBoot.getEl('toast').innerHTML, '', 'Tasks/Ops reload hydration fires 0 spurious toasts');
+
+  // 11. Scope-safe epoch pill updates & deferred consolidation refresh while inline editors are active.
+  backend.consolidationStatus = { status: 'idle' };
+  await AceLab.patchSettings({ ui_language: 'en' });
+  await flush(14);
+  AceLab.switchView('knowledge', { subtab: 'proposals' });
+  await flush(14);
+
+  // 11a. Cross-scope epoch guard: viewing proj-alpha (Epoch #14) or global scope must NOT overwrite state.knowledgeEpoch or epoch pills with proj-b's epoch (2).
+  backend.epochByProject['proj-alpha'] = 14;
+  clickAction({ action: 'knowledge-set-scope', projectId: 'proj-alpha' });
+  await flush(14);
+  assert.strictEqual(AceLab.state.knowledgeEpoch, 14, 'proj-alpha scope starts at Epoch #14');
+  getEl('knowledge-epoch-pill').textContent = 'Epoch #14';
+  getEl('knowledge-epoch-pill').setAttribute('data-epoch', '14');
+  getEl('ops-epoch-pill').textContent = 'Epoch #14';
+  getEl('ops-epoch-pill').setAttribute('data-epoch', '14');
+
+  backend.globalEpoch = 15;
+  const crossProjJob = {
+    job_id: 'cons-job-cross-proj', status: 'completed', project_id: 'proj-b', scope: 'project:proj-b', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 3, approved: 1, rejected: 0, deferred: 0,
+    started_at: 1700002000, updated_at: 1700002010, finished_at: 1700002010,
+    result: { epoch: 2, global_epoch: 15, approved: 1, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(crossProjJob);
+  emitConsolidationWS(crossProjJob);
+  assert.strictEqual(AceLab.state.knowledgeGlobalEpoch, 15, 'cross-project WS completed still updates state.knowledgeGlobalEpoch to 15');
+  assert.strictEqual(AceLab.state.knowledgeEpoch, 14, 'cross-project WS completed for proj-b does NOT overwrite proj-alpha state.knowledgeEpoch with 2');
+  assert.strictEqual(getEl('knowledge-epoch-pill').textContent, 'Epoch #14', 'cross-project WS completed for proj-b does NOT overwrite #knowledge-epoch-pill with Epoch #2');
+  assert.strictEqual(getEl('knowledge-epoch-pill').getAttribute('data-epoch'), '14', 'cross-project WS completed for proj-b preserves data-epoch="14"');
+  assert.strictEqual(getEl('ops-epoch-pill').textContent, 'Epoch #14', 'cross-project WS completed for proj-b does NOT overwrite #ops-epoch-pill with Epoch #2');
+  await flush(16);
+  assert.strictEqual(AceLab.state.knowledgeEpoch, 14, 'proj-alpha state.knowledgeEpoch remains 14 after post-WS refresh');
+  assert(getEl('knowledge-host').innerHTML.includes('Epoch #14') && !getEl('knowledge-host').innerHTML.includes('Epoch #2'), 'rendered Knowledge header keeps Epoch #14 and never displays proj-b Epoch #2');
+
+  // Matching project scope (proj-alpha) DOES update state.knowledgeEpoch and #knowledge-epoch-pill.
+  backend.epochByProject['proj-alpha'] = 15;
+  const sameProjJob = {
+    job_id: 'cons-job-same-proj', status: 'completed', project_id: 'proj-alpha', scope: 'project:proj-alpha', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 4, approved: 1, rejected: 0, deferred: 0,
+    started_at: 1700002100, updated_at: 1700002110, finished_at: 1700002110,
+    result: { epoch: 15, global_epoch: 15, approved: 1, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(sameProjJob);
+  emitConsolidationWS(sameProjJob);
+  assert.strictEqual(AceLab.state.knowledgeEpoch, 15, 'matching-scope WS completed for proj-alpha updates state.knowledgeEpoch to 15');
+  assert.strictEqual(getEl('knowledge-epoch-pill').textContent, 'Epoch #15', 'matching-scope WS completed updates #knowledge-epoch-pill to Epoch #15');
+  assert.strictEqual(getEl('knowledge-epoch-pill').getAttribute('data-epoch'), '15', 'matching-scope WS completed updates data-epoch to 15');
+  await flush(16);
+
+  // Global/all scope prefers res.global_epoch over proj-b's epoch (2), and never overwrites with proj-b's epoch when global_epoch is absent.
+  backend.epoch = 15;
+  backend.globalEpoch = 15;
+  clickAction({ action: 'knowledge-set-scope', projectId: 'global' });
+  await flush(14);
+  assert.strictEqual(AceLab.state.knowledgeEpoch, 15, 'global scope starts at Epoch #15');
+  getEl('knowledge-epoch-pill').textContent = 'Epoch #15';
+  getEl('knowledge-epoch-pill').setAttribute('data-epoch', '15');
+
+  backend.epoch = 16;
+  backend.globalEpoch = 16;
+  const globalCrossWithGlobalEpoch = {
+    job_id: 'cons-job-cross-global-1', status: 'completed', project_id: 'proj-b', scope: 'project:proj-b', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 2, approved: 0, rejected: 0, deferred: 0,
+    started_at: 1700002200, updated_at: 1700002210, finished_at: 1700002210,
+    result: { epoch: 2, global_epoch: 16, approved: 0, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(globalCrossWithGlobalEpoch);
+  emitConsolidationWS(globalCrossWithGlobalEpoch);
+  assert.strictEqual(AceLab.state.knowledgeEpoch, 16, 'global scope prefers res.global_epoch (16) over proj-b res.epoch (2)');
+  assert.strictEqual(getEl('knowledge-epoch-pill').textContent, 'Epoch #16', 'global scope updates #knowledge-epoch-pill to Epoch #16, not Epoch #2');
+  await flush(16);
+
+  clickAction({ action: 'knowledge-set-scope', projectId: '' });
+  await flush(14);
+  const globalCrossNoGlobalEpoch = {
+    job_id: 'cons-job-cross-global-2', status: 'completed', project_id: 'proj-b', scope: 'project:proj-b', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 2, approved: 0, rejected: 0, deferred: 0,
+    started_at: 1700002300, updated_at: 1700002310, finished_at: 1700002310,
+    result: { epoch: 2, approved: 0, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(globalCrossNoGlobalEpoch);
+  emitConsolidationWS(globalCrossNoGlobalEpoch);
+  assert.strictEqual(AceLab.state.knowledgeEpoch, 16, 'all-projects scope ignores proj-b res.epoch (2) when global_epoch is absent');
+  assert.strictEqual(getEl('knowledge-epoch-pill').textContent, 'Epoch #16', 'all-projects scope preserves #knowledge-epoch-pill Epoch #16 when proj-b lacks global_epoch');
+  assert.strictEqual(getEl('knowledge-epoch-pill').getAttribute('data-epoch'), '16', 'all-projects scope preserves data-epoch="16"');
+  await flush(16);
+
+  // 11b. Inline editor active during WS completed: editor is NOT clobbered, refresh is deferred, and closing/canceling flushes cleanly.
+  clickAction({ action: 'filter-proposal-status', status: 'all' });
+  clickAction({ action: 'edit-proposal', id: 'prop-dirty' });
+  assert.strictEqual(AceLab.hasActiveInlineEditor('knowledge'), true, 'proposal edit opens active inline editor');
+  const propEditorHTML = getEl('knowledge-host').innerHTML;
+  assert(propEditorHTML.includes('id="prop-edit-title"') && propEditorHTML.includes('data-action="cancel-proposal-edit"'), 'proposal inline editor rendered');
+
+  const kCallsBeforePropDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const opsCallsBeforePropDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const itemsCallsBeforePropDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const macrosCallsBeforePropDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+
+  backend.epoch = 17;
+  backend.globalEpoch = 17;
+  backend.proposals.push({
+    id: 'prop-deferred-fresh', dimension: 'INV', source_kind: 'manual_reflect', target_kind: 'fact',
+    lint_status: 'passed', critic_verdict: 'pass', status: 'pending', confidence: 'high',
+    title: 'Post-consolidation deferred proposal', cue: 'internal/web/**', lesson: 'Deferred refresh loaded cleanly.'
+  });
+  const deferredKnowledgeJob = {
+    job_id: 'cons-job-deferred-k', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 5, approved: 1, rejected: 0, deferred: 0,
+    started_at: 1700002400, updated_at: 1700002410, finished_at: 1700002410,
+    result: { epoch: 17, global_epoch: 17, approved: 1, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredKnowledgeJob);
+  emitConsolidationWS(deferredKnowledgeJob);
+  await flush(14);
+
+  assert.strictEqual(AceLab.state.editingProposalId, 'prop-dirty', 'editingProposalId preserved during WS completed');
+  assert.strictEqual(getEl('knowledge-host').innerHTML, propEditorHTML, 'proposal inline editor DOM is NOT clobbered during WS completed');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh set true while proposal editor is active');
+  assert.strictEqual(getEl('knowledge-epoch-pill').textContent, 'Epoch #17', 'epoch pill still updates in-place while editor is open');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforePropDefer, '0 Knowledge GETs while proposal editor is active');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforePropDefer, '0 Ops GETs while proposal editor is active');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforePropDefer, '0 knowledge-items GETs while proposal editor is active');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforePropDefer, '0 macros GETs while proposal editor is active');
+
+  clickAction({ action: 'cancel-proposal-edit' });
+  await flush(16);
+  assert.strictEqual(AceLab.state.editingProposalId, null, 'editingProposalId cleared on cancel-proposal-edit');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'pendingConsolidationRefresh cleared after flush');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforePropDefer + 1, 'cancel-proposal-edit flushes exactly 1 Knowledge GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforePropDefer + 1, 'cancel-proposal-edit flushes exactly 1 Ops GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsCallsBeforePropDefer + 1, 'cancel-proposal-edit flushes exactly 1 knowledge-items GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosCallsBeforePropDefer + 1, 'cancel-proposal-edit flushes exactly 1 macros GET');
+  assert(getEl('knowledge-host').innerHTML.includes('Post-consolidation deferred proposal'), 'deferred refresh renders new proposal after editor cancel');
+  assert(!getEl('knowledge-host').innerHTML.includes('id="prop-edit-title"'), 'proposal editor closed after cancel');
+
+  // Add Fact inline toggle: opening does NOT flush; closing flushes deferred refresh cleanly.
+  clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
+  clickAction({ action: 'toggle-add-fact' });
+  assert.strictEqual(AceLab.hasActiveInlineEditor('knowledge'), true, 'toggle-add-fact opens inline add-fact editor');
+  const addFactHTML = getEl('knowledge-host').innerHTML;
+  assert(addFactHTML.includes('id="knowledge-fact-entry"'), 'add-fact inline editor rendered');
+  const kCallsBeforeFactDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  backend.epoch = 18;
+  backend.globalEpoch = 18;
+  const deferredFactJob = {
+    job_id: 'cons-job-deferred-fact', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 1, approved: 0, rejected: 0, deferred: 0,
+    started_at: 1700002500, updated_at: 1700002510, finished_at: 1700002510,
+    result: { epoch: 18, global_epoch: 18, approved: 0, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredFactJob);
+  emitConsolidationWS(deferredFactJob);
+  await flush(14);
+  assert.strictEqual(getEl('knowledge-host').innerHTML, addFactHTML, 'add-fact inline editor DOM is NOT clobbered during WS completed');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh queued while add-fact form is open');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeFactDefer, '0 Knowledge GETs while add-fact form is open');
+  clickAction({ action: 'toggle-add-fact' });
+  await flush(16);
+  assert.strictEqual(AceLab.state.addingFactOpen, false, 'toggle-add-fact closes form');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'toggle-add-fact close clears pendingConsolidationRefresh');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeFactDefer + 1, 'toggle-add-fact close flushes deferred Knowledge refresh');
+
+  // Tasks view inline config editor: defers refresh while open and flushes both Knowledge/Ops and Tasks on close.
+  backend.tasks.push({
+    id: 'nightly-check', kind: 'cron', schedule: '0 3 * * *', description: 'Nightly health check',
+    enabled: true, runnable: true, command: ['echo', 'ok']
+  });
+  AceLab.switchView('tasks');
+  await flush(14);
+  clickAction({ action: 'toggle-task-config', taskId: 'nightly-check' });
+  assert.strictEqual(AceLab.hasActiveInlineEditor('tasks'), true, 'toggle-task-config opens task inline editor');
+  const taskEditorHTML = getEl('tasks-host').innerHTML;
+  assert(taskEditorHTML.includes('id="task-edit-schedule"'), 'task inline editor rendered');
+
+  const tasksCallsBeforeDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/tasks').length;
+  const kCallsBeforeTaskDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const opsCallsBeforeTaskDefer = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  backend.epoch = 19;
+  backend.globalEpoch = 19;
+  const deferredTaskJob = {
+    job_id: 'cons-job-deferred-task', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 1, total_batches: 1, inspected: 1, approved: 0, rejected: 0, deferred: 0,
+    started_at: 1700002600, updated_at: 1700002610, finished_at: 1700002610,
+    result: { epoch: 19, global_epoch: 19, approved: 0, rejected: 0, deferred: 0, macros_synthesized: 0, items_archived: 0 }
+  };
+  backend.consolidationStatus = cloneObj(deferredTaskJob);
+  emitConsolidationWS(deferredTaskJob);
+  await flush(14);
+  assert.strictEqual(getEl('tasks-host').innerHTML, taskEditorHTML, 'task inline editor DOM is NOT clobbered during WS completed');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, true, 'pendingConsolidationRefresh queued while task config editor is open');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/tasks').length, tasksCallsBeforeDefer, '0 Tasks GETs while task editor is open');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeTaskDefer, '0 Knowledge GETs while task editor is open');
+
+  clickAction({ action: 'toggle-task-config', taskId: 'nightly-check' });
+  await flush(16);
+  assert.strictEqual(AceLab.state.editingTaskId, null, 'toggle-task-config closes task inline editor');
+  assert.strictEqual(AceLab.state.pendingConsolidationRefresh, false, 'toggle-task-config close clears pendingConsolidationRefresh');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/tasks').length, tasksCallsBeforeDefer + 1, 'toggle-task-config close flushes exactly 1 Tasks GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, kCallsBeforeTaskDefer + 1, 'toggle-task-config close flushes exactly 1 Knowledge GET');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsCallsBeforeTaskDefer + 1, 'toggle-task-config close flushes exactly 1 Ops GET');
+  assert(getEl('tasks-host').innerHTML.includes('Epoch #19') && !getEl('tasks-host').innerHTML.includes('id="task-edit-schedule"'), 'tasks view renders refreshed Epoch #19 after closing editor');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
