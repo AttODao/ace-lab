@@ -5835,3 +5835,171 @@ func TestSleepTimeConsolidationMaxAdjudicateBatchesLimit(t *testing.T) {
 		t.Fatalf("consolidation batch log = %q, want substring %q", logBuf.String(), wantLog)
 	}
 }
+
+func TestParseAdjudicationDecisionsOutsideFencesAndMidLineFences(t *testing.T) {
+	t.Run("single_line_prefixed_fences_parse_cleanly", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			raw         string
+			wantID      string
+			wantVerdict string
+			wantScore   int
+			wantReason  string
+		}{
+			{
+				name:        "explicit_json_midline_fence",
+				raw:         "Verdict: ```json " + `{"decisions":[{"proposal_id":"p-mid-1","verdict":"approve","confidence_score":93,"rationale":"verified mid-line"}]}` + " ``` ",
+				wantID:      "p-mid-1",
+				wantVerdict: "approve",
+				wantScore:   93,
+				wantReason:  "verified mid-line",
+			},
+			{
+				name:        "unlabeled_midline_fence",
+				raw:         "Verdict: ``` " + `{"decisions":[{"proposal_id":"p-mid-2","verdict":"reject","confidence_score":84,"rationale":"unlabeled mid-line"}]}` + " ``` ",
+				wantID:      "p-mid-2",
+				wantVerdict: "reject",
+				wantScore:   84,
+				wantReason:  "unlabeled mid-line",
+			},
+			{
+				name:        "unlabeled_array_midline_fence_with_trailing_prose",
+				raw:         "Verdict: ``` " + `[{"proposal_id":"p-mid-3","verdict":"defer_human","confidence_score":75,"rationale":"array mid-line"}]` + " ``` done.",
+				wantID:      "p-mid-3",
+				wantVerdict: "defer_human",
+				wantScore:   75,
+				wantReason:  "array mid-line",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if err != nil {
+					t.Fatalf("%s: unexpected error: %v", tc.name, err)
+				}
+				if len(got) != 1 || got[0].ProposalID != tc.wantID || got[0].Verdict != tc.wantVerdict || got[0].ConfidenceScore != tc.wantScore || got[0].Rationale != tc.wantReason {
+					t.Fatalf("%s: got %+v, want single decision (%s, %s, %d, %q)", tc.name, got, tc.wantID, tc.wantVerdict, tc.wantScore, tc.wantReason)
+				}
+			})
+		}
+	})
+
+	t.Run("fenced_block_with_benign_non_decision_json_in_prose", func(t *testing.T) {
+		raw := strings.Join([]string{
+			`Reviewed metadata {"checked":1} across batch indices [1, 2] and note ` + "```text ok```" + ":",
+			"```json",
+			`{"decisions":[{"proposal_id":"p-benign","verdict":"approve","confidence_score":91,"rationale":"clean"}]}`,
+			"```",
+			`Summary metrics {"checked":1} and [1, 2] recorded.`,
+		}, "\n")
+		got, err := parseAdjudicationDecisions(raw)
+		if err != nil {
+			t.Fatalf("parseAdjudicationDecisions(benign prose JSON): %v", err)
+		}
+		if len(got) != 1 || got[0].ProposalID != "p-benign" || got[0].Verdict != "approve" || got[0].ConfidenceScore != 91 || got[0].Rationale != "clean" {
+			t.Fatalf("unexpected parsed decisions: %+v", got)
+		}
+	})
+
+	t.Run("fail_closed_on_outside_fence_and_midline_ambiguity_or_malformed_json", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			raw        string
+			wantSubstr string
+		}{
+			{
+				name: "quoted_fenced_approve_plus_unfenced_reject_outside",
+				raw: strings.Join([]string{
+					"Quoted proposal snippet:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":99,"rationale":"quoted"}]}`,
+					"```",
+					"Actual verdict:",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"reject","confidence_score":95,"rationale":"real"}]}`,
+				}, "\n"),
+				wantSubstr: "ambiguous multiple JSON decision blocks",
+			},
+			{
+				name: "quoted_fenced_approve_plus_inline_unfenced_reject_outside",
+				raw: strings.Join([]string{
+					"Quoted proposal snippet:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":99,"rationale":"quoted"}]}`,
+					"```",
+					`Actual verdict: {"decisions":[{"proposal_id":"p-1","verdict":"reject","confidence_score":95,"rationale":"real"}]} done.`,
+				}, "\n"),
+				wantSubstr: "ambiguous multiple JSON decision blocks",
+			},
+			{
+				name: "quoted_fenced_approve_plus_single_line_prefixed_fence",
+				raw: strings.Join([]string{
+					"Quoted proposal snippet:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":99,"rationale":"quoted"}]}`,
+					"```",
+					"Final verdict: ```json " + `{"decisions":[{"proposal_id":"p-1","verdict":"reject","confidence_score":95,"rationale":"real"}]}` + " ``` ",
+				}, "\n"),
+				wantSubstr: "ambiguous multiple JSON decision blocks",
+			},
+			{
+				name: "quoted_fenced_approve_plus_truncated_unfenced_outside",
+				raw: strings.Join([]string{
+					"Quoted proposal snippet:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":90,"rationale":"quoted"}]}`,
+					"```",
+					"Follow-up:",
+					`{"decisions":[{"proposal_id":"p-1"`,
+				}, "\n"),
+				wantSubstr: "unclosed or truncated JSON payload",
+			},
+			{
+				name: "quoted_fenced_approve_plus_empty_decision_json_outside",
+				raw: strings.Join([]string{
+					"Quoted proposal snippet:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":90,"rationale":"quoted"}]}`,
+					"```",
+					"Override:",
+					`{"decisions":[]}`,
+				}, "\n"),
+				wantSubstr: "empty decision list",
+			},
+			{
+				name: "quoted_fenced_approve_plus_unknown_field_decision_json_outside",
+				raw: strings.Join([]string{
+					"Quoted proposal snippet:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":90,"rationale":"quoted"}]}`,
+					"```",
+					"Override:",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"reject","bogus_field":true}]}`,
+				}, "\n"),
+				wantSubstr: "unknown field",
+			},
+			{
+				name: "quoted_fenced_approve_plus_unknown_field_single_decision_outside",
+				raw: strings.Join([]string{
+					"Quoted proposal snippet:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":90,"rationale":"quoted"}]}`,
+					"```",
+					"Override:",
+					`{"proposal_id":"p-1","verdict":"reject","bogus_field":true}`,
+				}, "\n"),
+				wantSubstr: "unknown field",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if !errors.Is(err, ErrInvalidAdjudicationResponse) || got != nil {
+					t.Fatalf("%s: got (%+v, %v), want (nil, ErrInvalidAdjudicationResponse)", tc.name, got, err)
+				}
+				if tc.wantSubstr != "" && !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+}

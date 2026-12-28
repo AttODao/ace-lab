@@ -1149,7 +1149,41 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 				ticks := countLeadingBackticks(line[openIdx:])
 				after := line[openIdx+ticks:]
 				closingMarker := strings.Repeat("`", ticks)
-				if !strings.Contains(after, closingMarker) {
+				if closeIdx := strings.Index(after, closingMarker); closeIdx >= 0 {
+					prefix := strings.TrimSpace(line[:openIdx])
+					inner := strings.TrimSpace(after[:closeIdx])
+					rest := strings.TrimSpace(after[closeIdx+ticks:])
+					if len(inner) > 4 && strings.EqualFold(inner[:4], "json") && (inner[4] == ' ' || inner[4] == '\t') {
+						if prefix != "" {
+							outsideBuf = append(outsideBuf, prefix)
+						}
+						if payload := strings.TrimSpace(inner[4:]); payload != "" {
+							blocks = append(blocks, fencedJSONBlock{
+								body:     payload,
+								explicit: true,
+							})
+							hasJSONLikeFence = true
+						}
+						if rest != "" {
+							outsideBuf = append(outsideBuf, rest)
+						}
+						continue
+					}
+					if strings.HasPrefix(inner, "{") || strings.HasPrefix(inner, "[") {
+						if prefix != "" {
+							outsideBuf = append(outsideBuf, prefix)
+						}
+						blocks = append(blocks, fencedJSONBlock{
+							body:     inner,
+							explicit: false,
+						})
+						hasJSONLikeFence = true
+						if rest != "" {
+							outsideBuf = append(outsideBuf, rest)
+						}
+						continue
+					}
+				} else {
 					info := strings.ToLower(strings.TrimSpace(after))
 					if info == "" || info == "json" {
 						outsideBuf = append(outsideBuf, line[:openIdx])
@@ -1521,11 +1555,47 @@ func parseAdjudicationDecisions(raw string) ([]AdjudicationDecision, error) {
 			}
 			validMatches = append(validMatches, decisions)
 		}
-		if len(validMatches) > 1 {
+
+		outsideSpans, outsideTruncated := extractBalancedJSONSpans(outsideFences)
+		if outsideTruncated {
+			return nil, formatErr(errors.New("unclosed or truncated JSON payload"))
+		}
+		var (
+			outsideDecodedValidCount int
+			outsideErr               error
+		)
+		for _, sp := range outsideSpans {
+			isDecisionLike := looksLikeDecisionPayload(sp.text)
+			_, err := decodeAdjudicationCandidate(sp.text, false)
+			if err != nil {
+				if isDecisionLike && outsideErr == nil {
+					outsideErr = err
+				}
+				continue
+			}
+			outsideDecodedValidCount++
+			if sp.sameLineTrailing {
+				if outsideErr == nil {
+					outsideErr = errors.New("unexpected trailing text on same line as JSON block")
+				}
+				continue
+			}
+			if sp.trailingJSONTokens {
+				if outsideErr == nil {
+					outsideErr = errors.New("unexpected trailing json tokens")
+				}
+				continue
+			}
+		}
+
+		if len(validMatches)+outsideDecodedValidCount > 1 {
 			return nil, fmt.Errorf("%w: ambiguous multiple JSON decision blocks (preview=%q)", ErrInvalidAdjudicationResponse, preview)
 		}
 		if firstErr != nil {
 			return nil, formatErr(firstErr)
+		}
+		if outsideErr != nil {
+			return nil, formatErr(outsideErr)
 		}
 		if len(validMatches) == 1 {
 			return validMatches[0], nil
