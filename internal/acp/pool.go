@@ -90,7 +90,7 @@ func (m *WorkerManager) cleanupDetached(ctx context.Context, detached []detached
 	for _, d := range detached {
 		if cerr := CleanupSteerQueueOnly(ctx, d.runtimeDir, d.steerDir, d.acpSessionID); cerr != nil {
 			if m.bus != nil {
-				m.bus.Publish(notify.Event{
+				m.bus.PublishEphemeral(notify.Event{
 					SessionID: d.sessionID,
 					Kind:      "warning",
 					Summary:   cerr.Error(),
@@ -333,7 +333,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			existing.Close()
 		} else if serr := existing.CancelSession(existingSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
 			if m.bus != nil {
-				m.bus.Publish(notify.Event{
+				m.bus.PublishEphemeral(notify.Event{
 					SessionID: cfg.SessionID,
 					Kind:      "warning",
 					Summary:   serr.Error(),
@@ -413,7 +413,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		}()
 		if nerr != nil && ctx.Err() == nil && !errors.Is(nerr, ErrWorkerCrashed) && !errors.Is(nerr, ErrWorkerClosed) {
 			if m.bus != nil {
-				m.bus.Publish(notify.Event{
+				m.bus.PublishEphemeral(notify.Event{
 					SessionID: cfg.SessionID,
 					Kind:      "warning",
 					Summary:   fmt.Sprintf("session/load failed for %s (%v); falling back to session/new", existingSID, nerr),

@@ -394,7 +394,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					cerr := CleanupSteerQueueOnly(context.WithoutCancel(turnCtx), cfg.RuntimeDir, cfg.SteerDir, acpSID)
 					ms.steerMu.Unlock()
 					if cerr != nil && m.bus != nil {
-						m.bus.Publish(notify.Event{
+						m.bus.PublishEphemeral(notify.Event{
 							SessionID: cfg.SessionID,
 							Kind:      "warning",
 							Summary:   cerr.Error(),
@@ -443,7 +443,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
 					}
 					if m.bus != nil {
-						m.bus.Publish(notify.Event{
+						m.bus.PublishEphemeral(notify.Event{
 							SessionID: cfg.SessionID,
 							Kind:      "warning",
 							Summary:   derr.Error(),
@@ -557,7 +557,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				ms.steerMu.Unlock()
 				if derr != nil {
 					if m.bus != nil {
-						m.bus.Publish(notify.Event{
+						m.bus.PublishEphemeral(notify.Event{
 							SessionID: cfg.SessionID,
 							Kind:      "warning",
 							Summary:   derr.Error(),
@@ -606,10 +606,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			if merr != nil {
 				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: marshal autonomous decisions: %w", merr)
 			}
-			if _, uerr := m.store.Writer().ExecContext(turnCtx,
-				`UPDATE checkpoints SET autonomous_decisions_json = ? WHERE session_id = ? AND turn_seq = ?;`,
-				string(decJSON), cfg.SessionID, req.TurnSeq,
-			); uerr != nil {
+			if uerr := m.store.UpsertCheckpointAutonomousDecisions(turnCtx, cfg.SessionID, req.TurnSeq, req.UserPrompt, string(decJSON), m.clock.Now().Unix()); uerr != nil {
 				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: persist autonomous decisions: %w", uerr)
 			}
 		}
@@ -755,7 +752,7 @@ func (m *WorkerManager) preserveSteersForRetry(turnCtx context.Context, ms *mana
 	}
 	ms.steerMu.Unlock()
 	if drainErr != nil && m.bus != nil {
-		m.bus.Publish(notify.Event{
+		m.bus.PublishEphemeral(notify.Event{
 			SessionID: cfg.SessionID,
 			Kind:      "warning",
 			Summary:   drainErr.Error(),

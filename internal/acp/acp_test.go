@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -6893,4 +6895,428 @@ func TestRunTurnMidTurnRuntime429Recovery(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestPruneHistoryStage1IdempotentThreePasses(t *testing.T) {
+	ctx := context.Background()
+
+	buildTurns := func() ([]TurnRecord, []string, []string) {
+		turns := make([]TurnRecord, 0, 8)
+		raws := make([]string, 8)
+		shas := make([]string, 8)
+		for k := 1; k <= 8; k++ {
+			lines := make([]string, 0, 60)
+			for i := 1; i <= 60; i++ {
+				lines = append(lines, fmt.Sprintf("turn-%d-line-%02d payload", k, i))
+			}
+			raw := strings.Join(lines, "\n") + "\n"
+			sum := sha256.Sum256([]byte(raw))
+			raws[k-1] = raw
+			shas[k-1] = hex.EncodeToString(sum[:])
+			turns = append(turns, TurnRecord{
+				TurnSeq:     k,
+				UserPrompt:  fmt.Sprintf("prompt-%d", k),
+				Assistant:   fmt.Sprintf("assistant-%d", k),
+				ToolOutputs: []ToolOutput{{ToolName: "ace_shell", Content: raw}},
+			})
+		}
+		return turns, raws, shas
+	}
+
+	cloneResetPruned := func(in []TurnRecord) []TurnRecord {
+		out := make([]TurnRecord, len(in))
+		for i, tr := range in {
+			cp := TurnRecord{
+				TurnSeq:     tr.TurnSeq,
+				UserPrompt:  tr.UserPrompt,
+				Assistant:   tr.Assistant,
+				ToolOutputs: make([]ToolOutput, len(tr.ToolOutputs)),
+			}
+			for j, to := range tr.ToolOutputs {
+				to.Pruned = false
+				cp.ToolOutputs[j] = to
+			}
+			out[i] = cp
+		}
+		return out
+	}
+
+	assertPrunedSnapshot := func(t *testing.T, label string, got []TurnRecord, raws, shas []string, store *db.Store, bs *blobs.Store) {
+		t.Helper()
+		if len(got) != 8 {
+			t.Fatalf("%s: len(got) = %d, want 8", label, len(got))
+		}
+		for k := 1; k <= 5; k++ {
+			to := got[k-1].ToolOutputs[0]
+			if !to.Pruned {
+				t.Fatalf("%s: turn %d Pruned = false, want true", label, k)
+			}
+			if to.CASSHA256 != shas[k-1] {
+				t.Fatalf("%s: turn %d CASSHA256 = %q, want %q", label, k, to.CASSHA256, shas[k-1])
+			}
+			head := make([]string, 0, 10)
+			for i := 1; i <= 10; i++ {
+				head = append(head, fmt.Sprintf("turn-%d-line-%02d payload", k, i))
+			}
+			tail := make([]string, 0, 10)
+			for i := 51; i <= 60; i++ {
+				tail = append(tail, fmt.Sprintf("turn-%d-line-%02d payload", k, i))
+			}
+			wantContent := fmt.Sprintf(
+				"[Pruned Turn %d: 60 lines, cas:sha256:%s; head/tail 10 lines]\n%s\n...\n%s",
+				k, shas[k-1], strings.Join(head, "\n"), strings.Join(tail, "\n"),
+			)
+			if to.Content != wantContent {
+				t.Fatalf("%s: turn %d Content mismatch:\ngot:\n%s\nwant:\n%s", label, k, to.Content, wantContent)
+			}
+			var relPath, compression string
+			if err := store.Reader().QueryRowContext(ctx,
+				`SELECT storage_rel_path, compression FROM attachments WHERE sha256 = ?;`, to.CASSHA256,
+			).Scan(&relPath, &compression); err != nil {
+				t.Fatalf("%s: turn %d lookup attachment %s: %v", label, k, to.CASSHA256, err)
+			}
+			blobBytes, berr := bs.Get(relPath, compression)
+			if berr != nil {
+				t.Fatalf("%s: turn %d bs.Get(%s): %v", label, k, relPath, berr)
+			}
+			if string(blobBytes) != raws[k-1] {
+				t.Fatalf("%s: turn %d CAS blob content mismatch", label, k)
+			}
+		}
+		for k := 6; k <= 8; k++ {
+			to := got[k-1].ToolOutputs[0]
+			if to.Pruned {
+				t.Fatalf("%s: turn %d Pruned = true, want false", label, k)
+			}
+			if to.CASSHA256 != "" {
+				t.Fatalf("%s: turn %d CASSHA256 = %q, want empty", label, k, to.CASSHA256)
+			}
+			if to.Content != raws[k-1] {
+				t.Fatalf("%s: turn %d verbatim content modified", label, k)
+			}
+		}
+	}
+
+	assertAttachmentCount := func(t *testing.T, label string, store *db.Store, want int) {
+		t.Helper()
+		var got int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments;`).Scan(&got); err != nil {
+			t.Fatalf("%s: count attachments: %v", label, err)
+		}
+		if got != want {
+			t.Fatalf("%s: attachments count = %d, want %d", label, got, want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		resetPruned bool
+	}{
+		{name: "preserving_pruned_flag", resetPruned: false},
+		{name: "resetting_pruned_false_deserialized", resetPruned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, _, _ := newIsolatedEnv(t)
+			fc := config.NewFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+			store, bs := openACPStore(t, base, fc)
+			turns, raws, shas := buildTurns()
+
+			p1, err := PruneHistoryStage1(ctx, turns, 9, 3, bs, store, fc.Now().Unix())
+			if err != nil {
+				t.Fatalf("pass 1 PruneHistoryStage1: %v", err)
+			}
+			assertPrunedSnapshot(t, "pass1", p1, raws, shas, store, bs)
+			assertAttachmentCount(t, "pass1", store, 5)
+
+			in2 := p1
+			if tc.resetPruned {
+				in2 = cloneResetPruned(p1)
+			}
+			fc.Advance(10 * time.Second)
+			p2, err := PruneHistoryStage1(ctx, in2, 9, 3, bs, store, fc.Now().Unix())
+			if err != nil {
+				t.Fatalf("pass 2 PruneHistoryStage1: %v", err)
+			}
+			assertPrunedSnapshot(t, "pass2", p2, raws, shas, store, bs)
+			assertAttachmentCount(t, "pass2", store, 5)
+
+			in3 := p2
+			if tc.resetPruned {
+				in3 = cloneResetPruned(p2)
+			}
+			fc.Advance(10 * time.Second)
+			p3, err := PruneHistoryStage1(ctx, in3, 9, 3, bs, store, fc.Now().Unix())
+			if err != nil {
+				t.Fatalf("pass 3 PruneHistoryStage1: %v", err)
+			}
+			assertPrunedSnapshot(t, "pass3", p3, raws, shas, store, bs)
+			assertAttachmentCount(t, "pass3", store, 5)
+
+			if !reflect.DeepEqual(p1, p2) {
+				t.Fatalf("pass 2 differed from pass 1:\np1=%+v\np2=%+v", p1, p2)
+			}
+			if !reflect.DeepEqual(p2, p3) {
+				t.Fatalf("pass 3 differed from pass 2:\np2=%+v\np3=%+v", p2, p3)
+			}
+		})
+	}
+}
+
+func TestUnattendedAutonomousDecisionsUpsertWithoutPreexistingCheckpoint(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 28, 12, 30, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	ctx := context.Background()
+
+	sid := "s-unattended-upsert-1"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	var preCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM checkpoints WHERE session_id = ?;`, sid).Scan(&preCount); err != nil {
+		t.Fatalf("count checkpoints before RunTurn: %v", err)
+	}
+	if preCount != 0 {
+		t.Fatalf("preexisting checkpoint count = %d, want 0", preCount)
+	}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+	)
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:      sid,
+		EngineID:       "fake-acp",
+		EngineSpec:     config.EngineSpec{Command: fakeACPBinPath, SupportsSystemPromptAppend: true},
+		ModelID:        "m1",
+		RoleID:         config.RoleImplementer,
+		Profile:        defaultProfile(),
+		WorktreePath:   worktree,
+		StaticPrefix:   "STATIC-UNATTENDED",
+		Mode:           "act",
+		UnattendedMode: true,
+		RuntimeDir:     runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	const userPrompt = "[FAKE:AUTONOMOUS_DECISION]"
+	res, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: userPrompt,
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if len(res.AutonomousDecisions) != 1 || res.AutonomousDecisions[0].Topic != "logging" {
+		t.Fatalf("AutonomousDecisions = %+v, want 1 logging decision", res.AutonomousDecisions)
+	}
+	wantBytes, err := json.Marshal(res.AutonomousDecisions)
+	if err != nil {
+		t.Fatalf("marshal expected decisions: %v", err)
+	}
+	wantDecJSON := string(wantBytes)
+
+	var gotPrompt, gotDecJSON string
+	var gotCreatedAt int64
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT user_prompt_raw, autonomous_decisions_json, created_at FROM checkpoints WHERE session_id = ? AND turn_seq = 1;`,
+		sid,
+	).Scan(&gotPrompt, &gotDecJSON, &gotCreatedAt); err != nil {
+		t.Fatalf("query upserted checkpoint after RunTurn: %v", err)
+	}
+	if gotPrompt != userPrompt || gotDecJSON != wantDecJSON || gotCreatedAt != fc.Now().Unix() {
+		t.Fatalf("checkpoint after RunTurn = (prompt=%q, dec=%q, created=%d), want (%q, %q, %d)",
+			gotPrompt, gotDecJSON, gotCreatedAt, userPrompt, wantDecJSON, fc.Now().Unix())
+	}
+
+	// Subsequent UpsertCheckpoint with empty AutonomousDecisionsJSON must preserve autonomous_decisions_json.
+	pre1, post1 := "tree-pre-1", "tree-post-1"
+	fc.Advance(10 * time.Second)
+	if err := store.UpsertCheckpoint(ctx, db.CheckpointRecord{
+		SessionID:          sid,
+		TurnSeq:            1,
+		UserPromptRaw:      userPrompt,
+		PreTreeSHA:         &pre1,
+		PostTreeSHA:        &post1,
+		ChangedFilesText:   "internal/acp/turn.go",
+		VerificationStatus: "passed",
+		CreatedAt:          fc.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("store.UpsertCheckpoint: %v", err)
+	}
+	var gotPost, gotChanged, gotStatus string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT post_tree_sha, changed_files_text, verification_status, autonomous_decisions_json FROM checkpoints WHERE session_id = ? AND turn_seq = 1;`,
+		sid,
+	).Scan(&gotPost, &gotChanged, &gotStatus, &gotDecJSON); err != nil {
+		t.Fatalf("query checkpoint after UpsertCheckpoint: %v", err)
+	}
+	if gotPost != post1 || gotChanged != "internal/acp/turn.go" || gotStatus != "passed" || gotDecJSON != wantDecJSON {
+		t.Fatalf("after UpsertCheckpoint = (post=%q, changed=%q, status=%q, dec=%q), want (%q, %q, %q, %q)",
+			gotPost, gotChanged, gotStatus, gotDecJSON, post1, "internal/acp/turn.go", "passed", wantDecJSON)
+	}
+
+	// Subsequent UpsertTurnCheckpoint with "[]" AutonomousDecisionsJSON must also preserve autonomous_decisions_json.
+	pre2, post2 := "tree-pre-2", "tree-post-2"
+	fc.Advance(10 * time.Second)
+	if err := store.UpsertTurnCheckpoint(ctx, db.CheckpointRecord{
+		SessionID:               sid,
+		TurnSeq:                 1,
+		UserPromptRaw:           userPrompt,
+		PreTreeSHA:              &pre2,
+		PostTreeSHA:             &post2,
+		ChangedFilesText:        "internal/acp/pool.go",
+		VerificationStatus:      "passed",
+		AutonomousDecisionsJSON: "[]",
+		CreatedAt:               fc.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("store.UpsertTurnCheckpoint: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT post_tree_sha, changed_files_text, verification_status, autonomous_decisions_json FROM checkpoints WHERE session_id = ? AND turn_seq = 1;`,
+		sid,
+	).Scan(&gotPost, &gotChanged, &gotStatus, &gotDecJSON); err != nil {
+		t.Fatalf("query checkpoint after UpsertTurnCheckpoint: %v", err)
+	}
+	if gotPost != post2 || gotChanged != "internal/acp/pool.go" || gotStatus != "passed" || gotDecJSON != wantDecJSON {
+		t.Fatalf("after UpsertTurnCheckpoint = (post=%q, changed=%q, status=%q, dec=%q), want (%q, %q, %q, %q)",
+			gotPost, gotChanged, gotStatus, gotDecJSON, post2, "internal/acp/pool.go", "passed", wantDecJSON)
+	}
+}
+
+func TestWarningEventsUsePublishEphemeralWithoutEvictingSlowSubscriber(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC))
+	steerDir := filepath.Join(runtimeDir, "steer")
+	if err := os.MkdirAll(steerDir, 0o700); err != nil {
+		t.Fatalf("mkdir steerDir: %v", err)
+	}
+
+	bus := notify.NewEventBus(64)
+	healthy := bus.Subscribe(64)
+	defer healthy.Close()
+	// Buffer capacity 8 => 75% threshold is (8*3)/4 = 6.
+	slow := bus.Subscribe(8)
+	defer slow.Close()
+
+	// Pre-fill slow subscriber to exact 75% occupancy (6/8) and drain healthy.
+	for i := 1; i <= 6; i++ {
+		bus.Publish(notify.Event{
+			Seq:       int64(i),
+			SessionID: "s-prefill",
+			Kind:      "status",
+			Summary:   fmt.Sprintf("prefill-%d", i),
+			CreatedAt: fc.Now().Unix(),
+		})
+		<-healthy.C()
+	}
+	if len(slow.C()) != 6 || slow.Evicted() || bus.EvictedCount() != 0 {
+		t.Fatalf("prefill state = (slowLen=%d, evicted=%v, evictedCount=%d), want (6, false, 0)",
+			len(slow.C()), slow.Evicted(), bus.EvictedCount())
+	}
+
+	mgr := NewWorkerManager(
+		WithEventBus(bus),
+		WithClock(fc),
+		WithDriverFactory("stub_drain_warn", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return &toolOutcomeStubDriver{
+				onUpdate: cfg.Callbacks.OnUpdate,
+				promptFn: func(_ context.Context, providerSID string, _ func(UpdateEvent)) (SessionPromptResult, error) {
+					qPath := filepath.Join(steerDir, SanitizeSessionID(providerSID)+".queue")
+					if werr := os.WriteFile(qPath, []byte("{malformed-json\n"), 0o600); werr != nil {
+						return SessionPromptResult{}, werr
+					}
+					return SessionPromptResult{StopReason: "end_turn", Text: "done"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	// 1. cleanupDetached warning (internal/acp/pool.go): non-empty directory at .queue triggers os.Remove failure.
+	detachedQueueDir := filepath.Join(steerDir, SanitizeSessionID("acp-detached-warn")+".queue")
+	if err := os.MkdirAll(detachedQueueDir, 0o700); err != nil {
+		t.Fatalf("mkdir detachedQueueDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(detachedQueueDir, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	mgr.cleanupDetached(ctx, []detachedSession{{
+		runtimeDir:   runtimeDir,
+		steerDir:     steerDir,
+		sessionID:    "s-warn-detached",
+		acpSessionID: "acp-detached-warn",
+	}})
+
+	select {
+	case ev := <-healthy.C():
+		if ev.Seq != 0 || ev.Kind != "warning" || ev.SessionID != "s-warn-detached" || !strings.Contains(ev.Summary, "remove steer queue") {
+			t.Fatalf("healthy cleanupDetached warning = %+v, want Seq=0 Kind=warning SessionID=s-warn-detached", ev)
+		}
+	default:
+		t.Fatalf("healthy subscriber did not receive cleanupDetached warning")
+	}
+	if slow.Evicted() || bus.EvictedCount() != 0 || bus.SubscriberCount() != 2 || len(slow.C()) != 6 {
+		t.Fatalf("after cleanupDetached warning: evicted=%v evictedCount=%d subs=%d slowLen=%d, want (false, 0, 2, 6)",
+			slow.Evicted(), bus.EvictedCount(), bus.SubscriberCount(), len(slow.C()))
+	}
+
+	// 2. DrainSteerQueue warning during RunTurn (internal/acp/turn.go): malformed steer queue JSON triggers warning.
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    "s-warn-drain",
+		EngineID:     "eng-drain",
+		EngineSpec:   config.EngineSpec{Kind: "stub_drain_warn", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession s-warn-drain: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  "s-warn-drain",
+		TurnSeq:    1,
+		UserPrompt: "trigger drain warning",
+	}); err != nil {
+		t.Fatalf("RunTurn s-warn-drain: %v", err)
+	}
+
+	sawDrainWarn := false
+	for drainLoop := true; drainLoop; {
+		select {
+		case ev := <-healthy.C():
+			if ev.Kind == "warning" && ev.SessionID == "s-warn-drain" && ev.Seq == 0 && strings.Contains(ev.Summary, "decode steer line") {
+				sawDrainWarn = true
+			}
+		default:
+			drainLoop = false
+		}
+	}
+	if !sawDrainWarn {
+		t.Fatalf("healthy subscriber did not receive DrainSteerQueue warning event")
+	}
+	if slow.Evicted() || bus.EvictedCount() != 0 || bus.SubscriberCount() != 2 || len(slow.C()) != 6 {
+		t.Fatalf("after DrainSteerQueue warning: evicted=%v evictedCount=%d subs=%d slowLen=%d, want (false, 0, 2, 6)",
+			slow.Evicted(), bus.EvictedCount(), bus.SubscriberCount(), len(slow.C()))
+	}
+
+	// 3. Persisted event still lands in slow subscriber's remaining capacity (6 -> 7) without eviction.
+	bus.Publish(notify.Event{
+		Seq:       100,
+		SessionID: "s-warn-drain",
+		Kind:      "assistant_message",
+		Summary:   "persisted-after-warnings",
+		CreatedAt: fc.Now().Unix(),
+	})
+	if slow.Evicted() || bus.EvictedCount() != 0 || len(slow.C()) != 7 {
+		t.Fatalf("after persisted Publish: evicted=%v evictedCount=%d slowLen=%d, want (false, 0, 7)",
+			slow.Evicted(), bus.EvictedCount(), len(slow.C()))
+	}
 }
