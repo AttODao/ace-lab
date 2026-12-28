@@ -116,13 +116,9 @@ func hasDaemonReviewerBinding(bundle config.Bundle) bool {
 	return ok
 }
 
-func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBin string) (acp.SessionConfig, error) {
-	return newDaemonReviewerBaseConfigWithProfile(bundle, configDir, ipcSock, aceBin, nil)
-}
-
 func newDaemonReviewerBaseConfigWithProfile(
 	bundle config.Bundle,
-	configDir, ipcSock, aceBin string,
+	configDir, ipcSock, aceBin, workDir string,
 	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
 ) (acp.SessionConfig, error) {
 	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
@@ -140,7 +136,10 @@ func newDaemonReviewerBaseConfigWithProfile(
 	prof.EditStrategy.Mode = "read_only"
 	prof.EditStrategy.MaxSingleEditLines = 0
 	effort := resolveRoleDefaultEffort(&bundle, binding)
-	workDir := strings.TrimSpace(bundle.Daemon.RuntimeDir)
+	workDir = strings.TrimSpace(workDir)
+	if workDir == "" {
+		workDir = strings.TrimSpace(bundle.Daemon.RuntimeDir)
+	}
 	if workDir == "" {
 		workDir = strings.TrimSpace(bundle.Daemon.DataDir)
 	}
@@ -212,7 +211,7 @@ func (s *daemonFlowSelector) Select(ctx context.Context, req gate.SelectionReque
 	s.mu.Lock()
 	profProvider := s.profileProvider
 	s.mu.Unlock()
-	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(s.bundle, s.configDir, s.ipcSock, s.aceBin, profProvider)
+	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(s.bundle, s.configDir, s.ipcSock, s.aceBin, "", profProvider)
 	if err != nil {
 		if errors.Is(err, errMissingReviewerBinding) {
 			return gate.SelectionResult{}, errors.New("daemon: missing reviewer role binding for flow selector")
@@ -271,7 +270,7 @@ func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (
 	r.mu.Lock()
 	profProvider := r.profileProvider
 	r.mu.Unlock()
-	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(r.bundle, r.configDir, r.ipcSock, r.aceBin, profProvider)
+	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(r.bundle, r.configDir, r.ipcSock, r.aceBin, req.WorktreePath, profProvider)
 	if err != nil {
 		if errors.Is(err, errMissingReviewerBinding) {
 			return gate.ReviewerResponse{}, errors.New("daemon: missing reviewer role binding for reviewer")
@@ -724,13 +723,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		return flow.AgentNodeResult{}, errors.New("daemon: missing implementer role binding for flow agent node")
 	}
 	worktree := strings.TrimSpace(req.WorktreePath)
-	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, worktree)
-	if lerr != nil {
-		log.Printf("daemon: flow agent node %s load session knowledge failed: %v", req.SessionID, lerr)
-		return flow.AgentNodeResult{}, fmt.Errorf("daemon: load flow session knowledge: %w", lerr)
-	}
-	snap.knowledge = loaded
-	snap.hasKnow = true
+	createScratch := false
 	if worktree == "" {
 		dataDir := strings.TrimSpace(d.bundle.Daemon.DataDir)
 		if dataDir == "" {
@@ -741,11 +734,21 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		if !strings.HasPrefix(worktree, scratchRoot+string(filepath.Separator)) {
 			return flow.AgentNodeResult{}, fmt.Errorf("daemon: invalid flow scratch path for session %q", req.SessionID)
 		}
+		createScratch = true
+	}
+	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, worktree)
+	if lerr != nil {
+		log.Printf("daemon: flow agent node %s load session knowledge failed: %v", req.SessionID, lerr)
+		return flow.AgentNodeResult{}, fmt.Errorf("daemon: load flow session knowledge: %w", lerr)
+	}
+	if createScratch {
 		if merr := os.MkdirAll(worktree, 0o700); merr != nil {
 			return flow.AgentNodeResult{}, fmt.Errorf("daemon: mkdir flow scratch %s: %w", worktree, merr)
 		}
-		req.WorktreePath = worktree
 	}
+	req.WorktreePath = worktree
+	snap.knowledge = loaded
+	snap.hasKnow = true
 	d.mu.Lock()
 	if d.activeBindings == nil {
 		d.activeBindings = make(map[string]flowBindingSnapshot)
@@ -931,16 +934,17 @@ func (a *mcpExecAdapter) SubmitOrRun(ctx context.Context, req mcp.ExecRequest) (
 	if out.Stderr != "" {
 		parts = append(parts, out.Stderr)
 	}
-	if out.Status == gate.ExecStatusInfraError && strings.TrimSpace(out.InfraReason) != "" {
+	if strings.TrimSpace(out.InfraReason) != "" {
 		parts = append(parts, out.InfraReason)
 	}
-	combined := strings.Join(parts, "\n")
-	if out.Output != "" && out.Stderr != "" && strings.HasSuffix(out.Output, "\n") {
-		combined = out.Output + out.Stderr
-		if out.Status == gate.ExecStatusInfraError && strings.TrimSpace(out.InfraReason) != "" {
-			combined += "\n" + out.InfraReason
+	var combinedBuf strings.Builder
+	for i, part := range parts {
+		if i > 0 && !strings.HasSuffix(parts[i-1], "\n") {
+			combinedBuf.WriteByte('\n')
 		}
+		combinedBuf.WriteString(part)
 	}
+	combined := combinedBuf.String()
 	var retErr error
 	if err != nil {
 		var exitErr *exec.ExitError
