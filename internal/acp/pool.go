@@ -2,14 +2,30 @@ package acp
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/notify"
 )
+
+type driverHealthChecker interface {
+	Alive() bool
+}
+
+func isDriverAlive(d EngineDriver) bool {
+	if d == nil {
+		return false
+	}
+	if hc, ok := d.(driverHealthChecker); ok {
+		return hc.Alive()
+	}
+	return true
+}
 
 // ActiveWarmWorkers returns the number of unique currently live warm engine drivers.
 func (m *WorkerManager) ActiveWarmWorkers() int {
@@ -18,12 +34,82 @@ func (m *WorkerManager) ActiveWarmWorkers() int {
 	seen := make(map[EngineDriver]struct{}, len(m.sessions))
 	for _, ms := range m.sessions {
 		ms.mu.Lock()
-		if ms.driver != nil {
+		if isDriverAlive(ms.driver) {
 			seen[ms.driver] = struct{}{}
 		}
 		ms.mu.Unlock()
 	}
 	return len(seen)
+}
+
+func (m *WorkerManager) publishWorkersUpdated() {
+	if m == nil || m.bus == nil {
+		return
+	}
+	warm := m.ActiveWarmWorkers()
+	m.mu.Lock()
+	maxWarm := m.maxWarm
+	m.mu.Unlock()
+	if maxWarm < 1 {
+		maxWarm = 3
+	}
+	payload, err := json.Marshal(map[string]int{
+		"warm":     warm,
+		"max_warm": maxWarm,
+	})
+	if err != nil {
+		return
+	}
+	m.bus.Publish(notify.Event{
+		Seq:       0,
+		Layer:     1,
+		Kind:      "workers_updated",
+		Summary:   fmt.Sprintf("Warm workers: %d/%d", warm, maxWarm),
+		Payload:   string(payload),
+		CreatedAt: m.clock.Now().Unix(),
+	})
+}
+
+func (m *WorkerManager) handleDriverExit(drv EngineDriver) {
+	if m == nil || drv == nil {
+		return
+	}
+	var detached []detachedSession
+	stillReferencedRunning := false
+	m.mu.Lock()
+	for _, ms := range m.sessions {
+		if ms == nil {
+			continue
+		}
+		ms.mu.Lock()
+		if ms.driver == drv {
+			if !ms.running {
+				detached = append(detached, detachedSession{
+					runtimeDir:   ms.cfg.RuntimeDir,
+					steerDir:     ms.cfg.SteerDir,
+					sessionID:    ms.cfg.SessionID,
+					acpSessionID: ms.acpSessionID,
+				})
+				ms.driver = nil
+				ms.acpSessionID = ""
+				m.clearReviewerPinLocked(ms)
+			} else {
+				stillReferencedRunning = true
+			}
+		}
+		ms.mu.Unlock()
+	}
+	if len(detached) > 0 {
+		m.syncDriverRefsLocked(drv)
+	}
+	m.mu.Unlock()
+
+	if len(detached) > 0 {
+		m.cleanupDetached(context.Background(), detached)
+	}
+	if len(detached) > 0 || stillReferencedRunning {
+		m.publishWorkersUpdated()
+	}
 }
 
 // driverRefsLocked counts managed sessions referencing d plus active fork pins. Caller must hold m.mu.
@@ -182,7 +268,7 @@ func (m *WorkerManager) evictLRUIfNeeded(excludeID string) {
 	m.evictLRUWithReserve(excludeID, 1)
 }
 
-func (m *WorkerManager) evictLRUWithReserve(excludeID string, reserve int) {
+func (m *WorkerManager) evictLRUWithReserve(excludeID string, reserve int) int {
 	if reserve < 0 {
 		reserve = 0
 	}
@@ -234,6 +320,10 @@ func (m *WorkerManager) evictLRUWithReserve(excludeID string, reserve int) {
 		d.Close()
 	}
 	m.cleanupDetached(context.Background(), detached)
+	if len(toClose) > 0 {
+		m.publishWorkersUpdated()
+	}
+	return len(toClose)
 }
 
 // ReapIdle closes all idle unpinned warm drivers whose LastUsed age is >= idleTTL according to m.clock.
@@ -269,6 +359,9 @@ func (m *WorkerManager) ReapIdle() int {
 		d.Close()
 	}
 	m.cleanupDetached(context.Background(), detached)
+	if len(toClose) > 0 {
+		m.publishWorkersUpdated()
+	}
 	return len(toClose)
 }
 
@@ -304,16 +397,39 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	ms.mu.Unlock()
 
 	if existing != nil && !forceNew {
-		existing.Touch()
-		if us, ok := existing.(UnattendedSetter); ok {
-			us.SetUnattended(cfg.UnattendedMode)
-		}
-		if sd, ok := existing.(*acpStdioDriver); ok && existingSID != "" {
-			if serr := sd.syncSessionModelAndMode(ctx, existingSID, cfg.ModelID, cfg.Mode, cfg.Effort); serr != nil {
-				return nil, "", "", false, serr
+		if isDriverAlive(existing) {
+			existing.Touch()
+			if us, ok := existing.(UnattendedSetter); ok {
+				us.SetUnattended(cfg.UnattendedMode)
 			}
+			if sd, ok := existing.(*acpStdioDriver); ok && existingSID != "" {
+				if serr := sd.syncSessionModelAndMode(ctx, existingSID, cfg.ModelID, cfg.Mode, cfg.Effort); serr != nil {
+					return nil, "", "", false, serr
+				}
+			}
+			return existing, existingSID, existingHash, false, nil
 		}
-		return existing, existingSID, existingHash, false, nil
+		shouldClose := false
+		m.mu.Lock()
+		ms.mu.Lock()
+		m.clearReviewerPinLocked(ms)
+		if ms.driver == existing {
+			ms.driver = nil
+			ms.acpSessionID = ""
+		}
+		ms.mu.Unlock()
+		refs, anyRunning := m.syncDriverRefsLocked(existing)
+		shouldClose = refs == 0 && !anyRunning
+		m.mu.Unlock()
+
+		if shouldClose {
+			existing.Close()
+		}
+		cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, existingSID)
+		m.publishWorkersUpdated()
+		if cerr != nil {
+			return nil, "", "", false, cerr
+		}
 	}
 	if existing != nil && forceNew {
 		shouldClose := false
@@ -331,6 +447,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 
 		if shouldClose {
 			existing.Close()
+			m.publishWorkersUpdated()
 		} else if serr := existing.CancelSession(existingSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
 			if m.bus != nil {
 				m.bus.Publish(notify.Event{
@@ -366,6 +483,24 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	cb.OnUpdate = func(ev UpdateEvent) {
 		m.handleDriverUpdate(sessionIDForUpdates, ev)
 	}
+	origOnExit := cfg.Callbacks.OnExit
+	var exitMu sync.Mutex
+	var boundDrv EngineDriver
+	exitedEarly := false
+	cb.OnExit = func() {
+		if origOnExit != nil {
+			origOnExit()
+		}
+		exitMu.Lock()
+		d := boundDrv
+		if d == nil {
+			exitedEarly = true
+		}
+		exitMu.Unlock()
+		if d != nil {
+			m.handleDriverExit(d)
+		}
+	}
 	driverCfg := cfg
 	driverCfg.Callbacks = cb
 
@@ -381,6 +516,13 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	})
 	if derr != nil {
 		return nil, "", "", false, derr
+	}
+	exitMu.Lock()
+	boundDrv = drv
+	early := exitedEarly
+	exitMu.Unlock()
+	if early {
+		m.handleDriverExit(drv)
 	}
 
 	sessParams := DriverSessionParams{
@@ -465,6 +607,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		us.SetUnattended(liveUnattended)
 	}
 	m.evictLRUWithReserve(cfg.SessionID, 0)
+	m.publishWorkersUpdated()
 
 	if m.store != nil {
 		m.mu.Lock()
@@ -507,6 +650,9 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			m.mu.Unlock()
 			if shouldClose {
 				drv.Close()
+			}
+			if detached {
+				m.publishWorkersUpdated()
 			}
 			cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
 			return nil, "", "", false, errors.Join(persistErr, cerr)

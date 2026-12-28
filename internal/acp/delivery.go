@@ -217,6 +217,7 @@ func (m *WorkerManager) StopSession(ctx context.Context, sessionID string) error
 		} else if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
 			cancelErr = serr
 		}
+		m.publishWorkersUpdated()
 	}
 	var waitErr error
 	if doneCh != nil {
@@ -345,6 +346,9 @@ func (m *WorkerManager) stopAll(ctx context.Context, markShutdown bool) {
 		}(d)
 	}
 	wg.Wait()
+	if !markShutdown && len(drivers) > 0 {
+		m.publishWorkersUpdated()
+	}
 	for _, d := range dones {
 		select {
 		case <-d:
@@ -405,6 +409,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 		m.mu.Unlock()
 		if closeDrv {
 			pd.Close()
+			m.publishWorkersUpdated()
 		}
 	}()
 
@@ -483,6 +488,7 @@ func (m *WorkerManager) SpawnReadOnlySubtask(ctx context.Context, parentSessionI
 	m.mu.Unlock()
 	if closePrev && prevDrv != nil {
 		prevDrv.Close()
+		m.publishWorkersUpdated()
 	}
 
 	if m.store != nil {
