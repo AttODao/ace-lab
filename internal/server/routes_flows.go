@@ -29,21 +29,36 @@ func (s *Server) registerFlowRoutes() {
 }
 
 type flowSummaryView struct {
-	ID               string  `json:"id"`
-	PrimaryProjectID *string `json:"primary_project_id"`
-	OriginSessionID  *string `json:"origin_session_id,omitempty"`
-	Title            string  `json:"title"`
-	CurrentWave      int     `json:"current_wave"`
-	TotalWaves       int     `json:"total_waves"`
-	Status           string  `json:"status"`
-	CreatedAt        int64   `json:"created_at"`
-	FinishedAt       *int64  `json:"finished_at,omitempty"`
+	ID                  string  `json:"id"`
+	PrimaryProjectID    *string `json:"primary_project_id"`
+	OriginSessionID     *string `json:"origin_session_id,omitempty"`
+	Title               string  `json:"title"`
+	CurrentWave         int     `json:"current_wave"`
+	TotalWaves          int     `json:"total_waves"`
+	Status              string  `json:"status"`
+	HasUnresolvedFailed bool    `json:"has_unresolved_failed,omitempty"`
+	CreatedAt           int64   `json:"created_at"`
+	FinishedAt          *int64  `json:"finished_at,omitempty"`
 }
 
 func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flowSummaryView, error) {
-	q := `SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at FROM flow_runs`
+	q := `SELECT id, primary_project_id, origin_session_id, title, current_wave, total_waves, status,
+		EXISTS (
+			SELECT 1 FROM flow_nodes fn
+			WHERE fn.run_id = flow_runs.id
+			  AND fn.status IN ('failed', 'infra_error')
+			  AND fn.resolution_state = 'unresolved'
+		),
+		created_at, finished_at
+	FROM flow_runs`
 	if activeOnly {
-		q += ` WHERE status IN ('queued', 'running', 'failed')`
+		q += ` WHERE status IN ('queued', 'running')
+		   OR (status = 'failed' AND EXISTS (
+		       SELECT 1 FROM flow_nodes fn
+		       WHERE fn.run_id = flow_runs.id
+		         AND fn.status IN ('failed', 'infra_error')
+		         AND fn.resolution_state = 'unresolved'
+		   ))`
 	}
 	q += ` ORDER BY created_at DESC, rowid DESC LIMIT 100;`
 	rows, err := s.store.Reader().QueryContext(ctx, q)
@@ -54,11 +69,13 @@ func (s *Server) listFlowSummaries(ctx context.Context, activeOnly bool) ([]flow
 	for rows.Next() {
 		var fv flowSummaryView
 		var proj, originSID sql.NullString
+		var hasUnresolved int
 		var fin sql.NullInt64
-		if serr := rows.Scan(&fv.ID, &proj, &originSID, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &fv.CreatedAt, &fin); serr != nil {
+		if serr := rows.Scan(&fv.ID, &proj, &originSID, &fv.Title, &fv.CurrentWave, &fv.TotalWaves, &fv.Status, &hasUnresolved, &fv.CreatedAt, &fin); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(serr, cerr)
 		}
+		fv.HasUnresolvedFailed = hasUnresolved != 0
 		fv.PrimaryProjectID = nullStrPtr(proj)
 		fv.OriginSessionID = nullStrPtr(originSID)
 		if fin.Valid {

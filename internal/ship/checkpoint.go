@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -411,6 +412,67 @@ func (m *CheckpointManager) GCRefs(ctx context.Context, worktreePath, sessionID 
 		return gerr
 	})
 	return pruned, err
+}
+
+// DeleteSessionRefs acquires ace-refs.lock on the repository of worktreePath,
+// deletes all git refs under refs/ace/cp/<sanitized_session_id>/, and returns
+// the sorted list of deleted ref names. If worktreePath does not exist or is
+// not a git repository, it returns nil, nil cleanly.
+func (m *CheckpointManager) DeleteSessionRefs(ctx context.Context, worktreePath, sessionID string) ([]string, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	if strings.TrimSpace(worktreePath) == "" || strings.TrimSpace(sessionID) == "" {
+		return nil, nil
+	}
+	info, statErr := os.Stat(worktreePath)
+	if statErr != nil {
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+		return nil, fmt.Errorf("ship: stat worktree %s: %w", worktreePath, statErr)
+	}
+	if !info.IsDir() {
+		return nil, nil
+	}
+	gitCommonDir, err := resolveGitCommonDir(ctx, worktreePath)
+	if err != nil {
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		if errors.Is(err, os.ErrNotExist) || strings.Contains(strings.ToLower(err.Error()), "not a git repository") {
+			return nil, nil
+		}
+		return nil, err
+	}
+
+	safeSID := sanitizeRefSegment(sessionID)
+	prefix := CheckpointRefPrefix + safeSID + "/"
+	var deleted []string
+	err = gitlock.WithRepoRefLock(ctx, gitCommonDir, func() error {
+		out, ferr := runGit(ctx, worktreePath, nil, "for-each-ref", "--format=%(refname)", prefix)
+		if ferr != nil {
+			return ferr
+		}
+		var refs []string
+		for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
+			line = strings.TrimSpace(line)
+			if line == "" || !strings.HasPrefix(line, prefix) {
+				continue
+			}
+			refs = append(refs, line)
+		}
+		sort.Strings(refs)
+		for _, refName := range refs {
+			if _, derr := runGit(ctx, worktreePath, nil, "update-ref", "-d", refName); derr != nil {
+				return derr
+			}
+			deleted = append(deleted, refName)
+		}
+		sort.Strings(deleted)
+		return nil
+	})
+	return deleted, err
 }
 
 func (m *CheckpointManager) gcSessionRefsLocked(ctx context.Context, worktreePath, sessionID, safeSID string, nowUnix int64) ([]string, error) {
