@@ -311,6 +311,9 @@ func ResolveAndValidateAll(
 			return nil, fmt.Errorf("%w: %s (%s/%s) cannot reference read_only behavior_profile %q", ErrInvalidConfig, scope, m.Engine, m.Model, m.BehaviorProfile)
 		}
 	}
+	if err := validateLearningBundleRefs(daemon.Learning, *engines, *routing); err != nil {
+		return nil, err
+	}
 	return resolved, nil
 }
 

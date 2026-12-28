@@ -3518,6 +3518,85 @@ func TestLearningAdjudicatorOverridesAndValidation(t *testing.T) {
 			t.Fatalf("unexpected bundle learning config: %+v", bundle.Daemon.Learning)
 		}
 	})
+
+	t.Run("ResolveAndValidateAll enforces learning adjudicator refs", func(t *testing.T) {
+		t.Run("rejects unknown adjudicator_engine", func(t *testing.T) {
+			d, e, r := minimalValidBundle(t)
+			d.Learning = DefaultLearningConfig()
+			d.Learning.AdjudicatorEngine = "missing-judge-eng"
+			d.Learning.AdjudicatorModel = "allowed-judge-v1"
+			d.Learning.AdjudicatorEffort = "high"
+
+			profiles, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")})
+			if profiles != nil {
+				t.Fatalf("ResolveAndValidateAll(unknown adjudicator_engine) profiles = %+v, want nil", profiles)
+			}
+			if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "learning.adjudicator_engine") || !strings.Contains(err.Error(), "missing-judge-eng") {
+				t.Fatalf("ResolveAndValidateAll(unknown adjudicator_engine) err = %v, want ErrInvalidConfig mentioning learning.adjudicator_engine and missing-judge-eng", err)
+			}
+		})
+
+		t.Run("rejects disallowed adjudicator_model", func(t *testing.T) {
+			cases := []struct {
+				name     string
+				disallow []string
+				engine   string
+				model    string
+			}{
+				{"prefix glob with engine", []string{"restricted-*"}, "eng", "restricted-judge-v1"},
+				{"globstar without engine", []string{"vendor/**/blocked-*"}, "", "vendor/tier2/blocked-large"},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					d, e, r := minimalValidBundle(t)
+					d.Learning = DefaultLearningConfig()
+					d.Learning.AdjudicatorEngine = tc.engine
+					d.Learning.AdjudicatorModel = tc.model
+					d.Learning.AdjudicatorEffort = "xhigh"
+					r.DisallowModels = tc.disallow
+
+					profiles, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")})
+					if profiles != nil {
+						t.Fatalf("ResolveAndValidateAll(%s) profiles = %+v, want nil", tc.name, profiles)
+					}
+					if !errors.Is(err, ErrDisallowedModel) || !strings.Contains(err.Error(), "learning.adjudicator_model") || !strings.Contains(err.Error(), tc.model) {
+						t.Fatalf("ResolveAndValidateAll(%s) err = %v, want ErrDisallowedModel mentioning learning.adjudicator_model and %q", tc.name, err, tc.model)
+					}
+				})
+			}
+		})
+
+		t.Run("accepts valid adjudicator overrides", func(t *testing.T) {
+			cases := []struct {
+				name   string
+				engine string
+				model  string
+				effort string
+			}{
+				{"engine model and effort", "eng", "allowed-judge-v1", "xhigh"},
+				{"model only", "", "allowed-judge-v1", "medium"},
+				{"engine only", "eng", "", "low"},
+			}
+			for _, tc := range cases {
+				t.Run(tc.name, func(t *testing.T) {
+					d, e, r := minimalValidBundle(t)
+					d.Learning = DefaultLearningConfig()
+					d.Learning.AdjudicatorEngine = tc.engine
+					d.Learning.AdjudicatorModel = tc.model
+					d.Learning.AdjudicatorEffort = tc.effort
+					r.DisallowModels = []string{"restricted-*"}
+
+					profiles, err := ResolveAndValidateAll(&d, &e, &r, []RawModelBehaviorProfile{baseRawProfile("base")})
+					if err != nil {
+						t.Fatalf("ResolveAndValidateAll(%s): %v", tc.name, err)
+					}
+					if len(profiles) != 1 || profiles["base"].ProfileID != "base" {
+						t.Fatalf("ResolveAndValidateAll(%s) profiles = %+v, want single base profile", tc.name, profiles)
+					}
+				})
+			}
+		})
+	})
 }
 
 func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
