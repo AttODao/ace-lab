@@ -674,8 +674,10 @@ func (s *Server) IsDraining() bool {
 
 // Shutdown cancels background server tasks (flows, turns) and waits for them to complete.
 func (s *Server) Shutdown(ctx context.Context) error {
+	s.consolidateMu.Lock()
 	s.SetDraining(true)
 	s.bgCancel()
+	s.consolidateMu.Unlock()
 	done := make(chan struct{})
 	go func() {
 		defer close(done)

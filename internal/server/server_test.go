@@ -15209,3 +15209,319 @@ func TestBuildDefaultProposalAdjudicatorGuardsOptionalProfilesAndDirs(t *testing
 		t.Fatalf("expected non-empty WorktreePath falling back to RuntimeDir")
 	}
 }
+
+type shutdownGuardClock struct {
+	config.Clock
+	onNow func()
+}
+
+func (c shutdownGuardClock) Now() time.Time {
+	if c.onNow != nil {
+		c.onNow()
+	}
+	return c.Clock.Now()
+}
+
+func TestServerShutdownConsolidationConcurrencyRace(t *testing.T) {
+	ctx := context.Background()
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AutoAdjudicate = false
+	lcfg.AutoMacroSynthesis = false
+	baseEnv := newTestEnv(t, envConfig{learning: &lcfg})
+
+	newRaceServer := func(t *testing.T, clk config.Clock, onErr func(error)) *Server {
+		t.Helper()
+		srv, err := New(Options{
+			Bundle:      baseEnv.server.bundle,
+			ConfigDir:   baseEnv.configDir,
+			Store:       baseEnv.store,
+			Blobs:       baseEnv.blobStore,
+			Policy:      baseEnv.broker,
+			Bus:         notify.NewEventBus(DefaultStreamBufferSize),
+			Outbox:      baseEnv.outbox,
+			MCP:         baseEnv.mcpSrv,
+			ACP:         baseEnv.acpMgr,
+			Checkpoints: baseEnv.cpMgr,
+			Flow:        baseEnv.flowEng,
+			Clock:       clk,
+			FixtureMode: true,
+			ACEBinary:   testACELabBin,
+			OnError:     onErr,
+		})
+		if err != nil {
+			t.Fatalf("New race server: %v", err)
+		}
+		return srv
+	}
+
+	postConsolidate := func(srv *Server, rawBody string) (int, []byte) {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ops/consolidate", strings.NewReader(rawBody))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		return rec.Code, rec.Body.Bytes()
+	}
+
+	queryStatus := func(t *testing.T, srv *Server) consolidateJobStatus {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/v1/ops/consolidate/status = %d, want 200; body=%s", rec.Code, rec.Body.String())
+		}
+		var st consolidateJobStatus
+		if err := json.Unmarshal(rec.Body.Bytes(), &st); err != nil {
+			t.Fatalf("decode consolidate status: %v (raw=%s)", err, rec.Body.String())
+		}
+		return st
+	}
+
+	assertPostShutdownRejected := func(t *testing.T, srv *Server, wantSnap consolidateJobStatus, postShutClockCalls *atomic.Int32) {
+		t.Helper()
+		if _, err := srv.RunConsolidation(ctx, gate.ConsolidationRequest{}); !errors.Is(err, ErrServerDraining) {
+			t.Fatalf("post-shutdown RunConsolidation err = %v, want ErrServerDraining", err)
+		}
+		for _, bodyJSON := range []string{`{"async":true}`, `{"async":false}`} {
+			st, body := postConsolidate(srv, bodyJSON)
+			if st != http.StatusServiceUnavailable {
+				t.Fatalf("post-shutdown POST %s status = %d, want 503; body=%s", bodyJSON, st, string(body))
+			}
+			assertAPIErrorEnvelope(t, body, "service_unavailable")
+			if !strings.Contains(string(body), "server is draining") {
+				t.Fatalf("post-shutdown POST %s body = %s, want 'server is draining'", bodyJSON, string(body))
+			}
+		}
+		if calls := postShutClockCalls.Load(); calls != 0 {
+			t.Fatalf("post-shutdown consolidation clock calls = %d, want 0", calls)
+		}
+		afterSnap := queryStatus(t, srv)
+		if afterSnap.JobID != wantSnap.JobID || afterSnap.Status != wantSnap.Status || afterSnap.FinishedAt != wantSnap.FinishedAt {
+			t.Fatalf("post-shutdown status mutated: got %+v, want %+v", afterSnap, wantSnap)
+		}
+	}
+
+	assertNoPanicsOrPostShutErrs := func(t *testing.T, label string, postShutClockCalls, postShutErrs *atomic.Int32, errMu *sync.Mutex, reportedErrs *[]error) {
+		t.Helper()
+		if calls := postShutClockCalls.Load(); calls != 0 {
+			t.Fatalf("%s: post-shutdown clock calls = %d, want 0", label, calls)
+		}
+		if n := postShutErrs.Load(); n != 0 {
+			t.Fatalf("%s: post-shutdown OnError calls = %d, want 0", label, n)
+		}
+		errMu.Lock()
+		defer errMu.Unlock()
+		for _, re := range *reportedErrs {
+			if strings.Contains(re.Error(), "consolidation panic:") {
+				t.Fatalf("%s: unexpected consolidation panic reported: %v", label, re)
+			}
+			if !errors.Is(re, context.Canceled) {
+				t.Fatalf("%s: unexpected OnError reported: %v, want context.Canceled", label, re)
+			}
+		}
+	}
+
+	runInitWindowCases := func(t *testing.T, asyncHTTP bool) {
+		const iterations = 24
+		for i := 0; i < iterations; i++ {
+			var (
+				shutdownReturned   atomic.Bool
+				postShutClockCalls atomic.Int32
+				postShutErrs       atomic.Int32
+				errMu              sync.Mutex
+				reportedErrs       []error
+				initOnce           sync.Once
+			)
+			inInitLockedCh := make(chan struct{})
+			shutdownCallingCh := make(chan struct{})
+			clk := shutdownGuardClock{
+				Clock: baseEnv.clock,
+				onNow: func() {
+					if shutdownReturned.Load() {
+						postShutClockCalls.Add(1)
+					}
+					initOnce.Do(func() {
+						close(inInitLockedCh)
+						<-shutdownCallingCh
+					})
+				},
+			}
+			srv := newRaceServer(t, clk, func(err error) {
+				if shutdownReturned.Load() {
+					postShutErrs.Add(1)
+				}
+				errMu.Lock()
+				reportedErrs = append(reportedErrs, err)
+				errMu.Unlock()
+			})
+
+			shutErrCh := make(chan error, 1)
+			go func() {
+				select {
+				case <-inInitLockedCh:
+				case <-time.After(5 * time.Second):
+					shutErrCh <- errors.New("timed out waiting for initConsolidateJobLocked clock hook")
+					return
+				}
+				close(shutdownCallingCh)
+				shutCtx, shutCancel := context.WithTimeout(ctx, 5*time.Second)
+				defer shutCancel()
+				serr := srv.Shutdown(shutCtx)
+				shutdownReturned.Store(true)
+				shutErrCh <- serr
+			}()
+
+			var wantJobID string
+			if asyncHTTP {
+				code, body := postConsolidate(srv, `{"async":true}`)
+				if serr := <-shutErrCh; serr != nil {
+					t.Fatalf("iter %d: Shutdown error = %v", i, serr)
+				}
+				if code != http.StatusAccepted {
+					t.Fatalf("iter %d: async POST status = %d, want 202; body=%s", i, code, string(body))
+				}
+				var initJob consolidateJobStatus
+				if err := json.Unmarshal(body, &initJob); err != nil || !strings.HasPrefix(initJob.JobID, "cons-") || initJob.Status != "running" || initJob.AlreadyRunning {
+					t.Fatalf("iter %d: unexpected 202 initJob = (%+v, err=%v)", i, initJob, err)
+				}
+				wantJobID = initJob.JobID
+			} else {
+				_, runErr := srv.RunConsolidation(ctx, gate.ConsolidationRequest{})
+				if serr := <-shutErrCh; serr != nil {
+					t.Fatalf("iter %d: Shutdown error = %v", i, serr)
+				}
+				if runErr != nil && !errors.Is(runErr, context.Canceled) {
+					t.Fatalf("iter %d: RunConsolidation err = %v, want nil or context.Canceled", i, runErr)
+				}
+			}
+
+			assertNoPanicsOrPostShutErrs(t, fmt.Sprintf("iter %d", i), &postShutClockCalls, &postShutErrs, &errMu, &reportedErrs)
+			snap := queryStatus(t, srv)
+			if !strings.HasPrefix(snap.JobID, "cons-") || (wantJobID != "" && snap.JobID != wantJobID) ||
+				(snap.Status != "completed" && snap.Status != "failed") || snap.FinishedAt == 0 {
+				t.Fatalf("iter %d: post-shutdown status = %+v, want terminal job (wantID=%q) with finished_at>0", i, snap, wantJobID)
+			}
+			assertPostShutdownRejected(t, srv, snap, &postShutClockCalls)
+		}
+	}
+
+	t.Run("deterministic_init_window_sync", func(t *testing.T) { runInitWindowCases(t, false) })
+	t.Run("deterministic_init_window_async_http", func(t *testing.T) { runInitWindowCases(t, true) })
+
+	t.Run("concurrent_storm_sync_async_and_shutdown", func(t *testing.T) {
+		const iterations = 40
+		for i := 0; i < iterations; i++ {
+			var (
+				shutdownReturned   atomic.Bool
+				postShutClockCalls atomic.Int32
+				postShutErrs       atomic.Int32
+				errMu              sync.Mutex
+				reportedErrs       []error
+				workerErrMu        sync.Mutex
+				workerErrs         []error
+			)
+			recordWorkerErr := func(err error) {
+				workerErrMu.Lock()
+				workerErrs = append(workerErrs, err)
+				workerErrMu.Unlock()
+			}
+			clk := shutdownGuardClock{
+				Clock: baseEnv.clock,
+				onNow: func() {
+					if shutdownReturned.Load() {
+						postShutClockCalls.Add(1)
+					}
+				},
+			}
+			srv := newRaceServer(t, clk, func(err error) {
+				if shutdownReturned.Load() {
+					postShutErrs.Add(1)
+				}
+				errMu.Lock()
+				reportedErrs = append(reportedErrs, err)
+				errMu.Unlock()
+			})
+
+			startCh := make(chan struct{})
+			var wg sync.WaitGroup
+			wg.Add(5)
+
+			for g := 0; g < 2; g++ {
+				go func() {
+					defer wg.Done()
+					<-startCh
+					_, rerr := srv.RunConsolidation(ctx, gate.ConsolidationRequest{})
+					if rerr != nil &&
+						!errors.Is(rerr, ErrServerDraining) &&
+						!errors.Is(rerr, gate.ErrConsolidationInProgress) &&
+						!errors.Is(rerr, context.Canceled) {
+						recordWorkerErr(fmt.Errorf("RunConsolidation unexpected err: %w", rerr))
+					}
+				}()
+			}
+
+			for g := 0; g < 2; g++ {
+				go func() {
+					defer wg.Done()
+					<-startCh
+					code, body := postConsolidate(srv, `{"async":true}`)
+					switch code {
+					case http.StatusAccepted:
+						var job consolidateJobStatus
+						if err := json.Unmarshal(body, &job); err != nil {
+							recordWorkerErr(fmt.Errorf("202 decode error: %w (raw=%s)", err, string(body)))
+						} else if !strings.HasPrefix(job.JobID, "cons-") || job.Status != "running" {
+							recordWorkerErr(fmt.Errorf("unexpected 202 consolidateJobStatus: %+v", job))
+						}
+					case http.StatusServiceUnavailable:
+						var env apiErrorEnvelope
+						if err := json.Unmarshal(body, &env); err != nil {
+							recordWorkerErr(fmt.Errorf("503 decode error: %w (raw=%s)", err, string(body)))
+						} else if env.Error.Code != "service_unavailable" || !strings.Contains(env.Error.Message, "server is draining") {
+							recordWorkerErr(fmt.Errorf("unexpected 503 error envelope: %+v", env))
+						}
+					default:
+						recordWorkerErr(fmt.Errorf("unexpected async POST status = %d, body=%s", code, string(body)))
+					}
+				}()
+			}
+
+			go func() {
+				defer wg.Done()
+				<-startCh
+				shutCtx, shutCancel := context.WithTimeout(ctx, 5*time.Second)
+				defer shutCancel()
+				if serr := srv.Shutdown(shutCtx); serr != nil {
+					recordWorkerErr(fmt.Errorf("Shutdown error: %w", serr))
+				}
+				shutdownReturned.Store(true)
+			}()
+
+			close(startCh)
+			wg.Wait()
+
+			workerErrMu.Lock()
+			gotWorkerErrs := append([]error(nil), workerErrs...)
+			workerErrMu.Unlock()
+			if len(gotWorkerErrs) > 0 {
+				t.Fatalf("iter %d: concurrent worker errors: %v", i, gotWorkerErrs)
+			}
+			assertNoPanicsOrPostShutErrs(t, fmt.Sprintf("iter %d", i), &postShutClockCalls, &postShutErrs, &errMu, &reportedErrs)
+
+			snap := queryStatus(t, srv)
+			switch snap.Status {
+			case "idle":
+				if snap.JobID != "" {
+					t.Fatalf("iter %d: idle status has non-empty job_id: %+v", i, snap)
+				}
+			case "completed", "failed":
+				if !strings.HasPrefix(snap.JobID, "cons-") || snap.FinishedAt == 0 {
+					t.Fatalf("iter %d: terminal status missing metadata: %+v", i, snap)
+				}
+			default:
+				t.Fatalf("iter %d: post-shutdown status = %+v, want idle/completed/failed (never running)", i, snap)
+			}
+			assertPostShutdownRejected(t, srv, snap, &postShutClockCalls)
+		}
+	})
+}
