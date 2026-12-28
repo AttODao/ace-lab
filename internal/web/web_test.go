@@ -5640,8 +5640,8 @@ const ctx = {
     }
     if (url === '/api/v1/workers/stop-all' && method === 'POST') {
       const parsed = JSON.parse(body || '{}');
-      if (parsed.arm) return makeResp(200, { confirm_token: 'tok-stop-all-1', active_workers: 2 });
-      return makeResp(200, { stopped_workers: 2 });
+      if (parsed.arm) return makeResp(202, { confirm_token: 'tok-stop-all-1', expires_in_sec: 30, active_workers: 2 });
+      return makeResp(200, { stopped: true, stopped_workers: 2 });
     }
     if (url === '/api/v1/blobs' && method === 'POST') {
       return makeResp(200, { sha256: 'b'.repeat(64) });
@@ -6095,6 +6095,7 @@ async function flush(ticks = 16) {
     const bootBeforeStopAll = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/bootstrap')).length;
     const syncBeforeStopAll = calls.filter(c => c.kind === 'fetch' && c.url.startsWith('/api/v1/sessions/s-1?after_seq=')).length;
 
+    AceLab.openWorkersPopover(getEl('top-workers-btn'));
     await AceLab.handleStopAll();
     assert.strictEqual(AceLab.state.stopAllToken, 'tok-stop-all-1', 'C7a: 1st handleStopAll arms token');
 
@@ -11985,7 +11986,7 @@ function makeEl(id, tag = 'div') {
   let htmlWrites = 0;
   return {
     id, tagName: tag.toUpperCase(), value: '', textContent: '', hidden: false,
-    disabled: false, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 400, clientHeight: 400,
+    disabled: false, isConnected: true, style: { setProperty() {} }, dataset: {}, scrollTop: 0, scrollHeight: 400, clientHeight: 400,
     classList: makeClassList(), className: '',
     get innerHTML() { return htmlVal; },
     set innerHTML(v) { htmlVal = String(v); htmlWrites++; },
@@ -11997,7 +11998,8 @@ function makeEl(id, tag = 'div') {
     addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
     removeEventListener() {},
     dispatch(ev, payload) { (elListeners[ev] || []).forEach(fn => fn(payload || {})); },
-    focus() {}, select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
+    focus() { if (ctx && ctx.document) ctx.document.activeElement = this; },
+    select() {}, click() { (elListeners.click || []).forEach(fn => fn({ currentTarget: this, target: this })); },
     contains(other) { return other === this; },
     closest() { return null; }, querySelector() { return null; }, querySelectorAll() { return []; },
     getBoundingClientRect() { return { left: 0, right: 276, top: 0, bottom: 100, width: 276, height: 100 }; },
@@ -12005,10 +12007,74 @@ function makeEl(id, tag = 'div') {
   };
 }
 
+function makeDeferred() {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+}
+
 const elements = new Map();
 const getEl = (id) => {
   if (!elements.has(id)) elements.set(id, makeEl(id));
   return elements.get(id);
+};
+
+// Track live child button identity and firstChild on #popover-host for P1-1 and P1-4 assertions.
+const popoverHost = getEl('popover-host');
+popoverHost.firstChild = null;
+const popoverChildren = { stopAllBtn: null, stopSpecific: new Map() };
+const origPopoverDesc = Object.getOwnPropertyDescriptor(popoverHost, 'innerHTML');
+Object.defineProperty(popoverHost, 'innerHTML', {
+  get() { return origPopoverDesc.get.call(popoverHost); },
+  set(v) {
+    const raw = String(v);
+    if (popoverChildren.stopAllBtn) popoverChildren.stopAllBtn.isConnected = false;
+    for (const prevBtn of popoverChildren.stopSpecific.values()) prevBtn.isConnected = false;
+    popoverChildren.stopAllBtn = null;
+    popoverChildren.stopSpecific.clear();
+    origPopoverDesc.set.call(popoverHost, raw);
+    popoverHost.firstChild = raw.length > 0 ? { nodeType: 1 } : null;
+    const stopAllMatch = raw.match(/<button[^>]*id="stop-all-btn"[^>]*>([\s\S]*?)<\/button>/);
+    if (stopAllMatch) {
+      const btn = makeEl('stop-all-btn', 'button');
+      btn.dataset = { action: 'stop-all' };
+      btn.setAttribute('data-action', 'stop-all');
+      btn.textContent = stopAllMatch[1].replace(/<[^>]+>/g, '');
+      popoverChildren.stopAllBtn = btn;
+      elements.set('stop-all-btn', btn);
+    } else {
+      elements.delete('stop-all-btn');
+    }
+    const specRe = /<button([^>]*data-action="stop-specific"[^>]*)>([\s\S]*?)<\/button>/g;
+    let m;
+    while ((m = specRe.exec(raw)) !== null) {
+      const attrsStr = m[1];
+      const sidMatch = attrsStr.match(/data-sid="([^"]+)"/);
+      if (!sidMatch) continue;
+      const btn = makeEl('stop-specific-' + sidMatch[1], 'button');
+      btn.dataset = { action: 'stop-specific', sid: sidMatch[1] };
+      btn.setAttribute('data-action', 'stop-specific');
+      btn.setAttribute('data-sid', sidMatch[1]);
+      btn.disabled = /\bdisabled\b/.test(attrsStr);
+      btn.textContent = m[2].replace(/<[^>]+>/g, '');
+      popoverChildren.stopSpecific.set(sidMatch[1], btn);
+    }
+  }
+});
+popoverHost.contains = (other) => {
+  if (!other) return false;
+  if (other === popoverHost) return true;
+  if (other === popoverChildren.stopAllBtn) return true;
+  for (const b of popoverChildren.stopSpecific.values()) {
+    if (b === other) return true;
+  }
+  return false;
+};
+popoverHost.querySelector = (sel) => {
+  if (sel === '#stop-all-btn') return popoverChildren.stopAllBtn;
+  const sm = sel.match(/^\[data-action="stop-specific"\]\[data-sid="([^"]+)"\]$/);
+  if (sm) return popoverChildren.stopSpecific.get(sm[1]) || null;
+  return null;
 };
 
 const liveSlots = {
@@ -12075,6 +12141,12 @@ let bootstrapHandler = () => ({
 });
 
 let stopAllActiveWorkers = 2;
+let stopAllValidToken = 'tok-stop-all-1';
+let stopSessionHandler = null;
+let stopAllHandler = null;
+let patchSettingsHandler = null;
+let sessionDetailHandler = null;
+let settingsRevisionCounter = 42;
 
 const ctx = {
   console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
@@ -12099,7 +12171,10 @@ const ctx = {
       headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
       json: async () => obj, text: async () => JSON.stringify(obj)
     });
-    if (url.startsWith('/api/v1/bootstrap')) return makeResp(200, bootstrapHandler(url));
+    if (url.startsWith('/api/v1/bootstrap')) {
+      const res = await bootstrapHandler(url);
+      return res && typeof res.ok === 'boolean' ? res : makeResp(200, res);
+    }
     if (url === '/api/v1/ops') {
       return makeResp(200, {
         incidents: [], reversible_facts: [], knowledge_flags: {},
@@ -12110,13 +12185,53 @@ const ctx = {
         }
       });
     }
-    if (url.startsWith('/api/v1/sessions/s-1?')) return makeResp(200, { session: Object.assign({}, sessionMain), events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null });
-    if (url === '/api/v1/flows?include_graph=true') return makeResp(200, { flows: [{ id: 'f-1', title: 'Build Flow', status: 'running', current_wave: 1, total_waves: 2, nodes: [] }] });
-    if (url === '/api/v1/flows/f-1') return makeResp(200, { run: { id: 'f-1', title: 'Build Flow', status: 'running', current_wave: 1, total_waves: 2, nodes: [] } });
-    if (url.startsWith('/api/v1/sessions/') && url.endsWith('/stop') && method === 'POST') return makeResp(200, { ok: true, stopped: true });
+    if (url === '/api/v1/settings' && method === 'PATCH') {
+      const parsed = JSON.parse(body || '{}');
+      if (patchSettingsHandler) return await patchSettingsHandler(parsed, makeResp);
+      settingsRevisionCounter++;
+      const merged = Object.assign({}, ctx.window.AceLab.state.settings, parsed);
+      const effMax = Number(merged.max_warm_workers || 3);
+      return makeResp(200, {
+        revision: settingsRevisionCounter,
+        settings: merged,
+        defaults: Object.assign({}, ctx.window.AceLab.state.settings),
+        default_chat_model: { engine_id: 'eng-1', model_id: 'model-a', behavior_profile_id: 'prof-a', effort: 'high' },
+        feature_slots: [],
+        available_models: [],
+        system_info: { effective_max_warm_workers: effMax, default_max_warm_workers: 3 }
+      });
+    }
+    if (url.startsWith('/api/v1/sessions/') && url.endsWith('/stop') && method === 'POST') {
+      const sid = decodeURIComponent(url.slice('/api/v1/sessions/'.length, -'/stop'.length));
+      if (stopSessionHandler) return await stopSessionHandler(sid, makeResp);
+      return makeResp(200, { stopped: true, session_id: sid });
+    }
+    if (url.startsWith('/api/v1/sessions/') && url.includes('?') && method === 'GET') {
+      const sid = decodeURIComponent(url.slice('/api/v1/sessions/'.length, url.indexOf('?')));
+      if (sessionDetailHandler) {
+        const custom = await sessionDetailHandler(sid, url, makeResp);
+        if (custom) return custom;
+      }
+      return makeResp(200, { session: Object.assign({}, sessionMain, { id: sid }), events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null });
+    }
+    if (url === '/api/v1/flows?include_graph=true') {
+      return makeResp(200, { flows: [{ id: 'f-1', primary_project_id: 'proj-a', origin_session_id: null, title: 'Build Flow', status: 'running', current_wave: 1, total_waves: 2, created_at: 1000, nodes: [], edges: [] }] });
+    }
+    // Flat flowRunJSON matching server handleGetFlow -> toFlowRunJSON(rv).
+    if (url === '/api/v1/flows/f-1') {
+      return makeResp(200, { id: 'f-1', primary_project_id: 'proj-a', origin_session_id: null, title: 'Build Flow', status: 'running', current_wave: 1, total_waves: 2, created_at: 1000, nodes: [], edges: [] });
+    }
+    // Wire contract matching server handleStopAllWorkers: HTTP 202 on arm, { stopped: true, stopped_workers: N } on confirm, HTTP 403 on invalid token.
     if (url === '/api/v1/workers/stop-all' && method === 'POST') {
       const parsed = JSON.parse(body || '{}');
-      return parsed.arm ? makeResp(200, { confirm_token: 'tok-stop-all-1', active_workers: stopAllActiveWorkers }) : makeResp(200, { ok: true, stopped: stopAllActiveWorkers });
+      if (stopAllHandler) return await stopAllHandler(parsed, makeResp);
+      if (parsed.arm) {
+        return makeResp(202, { confirm_token: stopAllValidToken, expires_in_sec: 30, active_workers: stopAllActiveWorkers });
+      }
+      if (!parsed.confirm_token || parsed.confirm_token !== stopAllValidToken) {
+        return makeResp(403, { error: { code: 'invalid_confirm_token', message: 'confirm_token invalid, expired, or already used' } });
+      }
+      return makeResp(200, { stopped: true, stopped_workers: stopAllActiveWorkers });
     }
     return makeResp(200, { ok: true });
   },
@@ -12128,6 +12243,7 @@ const ctx = {
   requestAnimationFrame: (fn) => { const id = nextTimer++; pendingTimers.push({ id, fn, ms: 0 }); return id; },
   cancelAnimationFrame: (id) => { pendingTimers = pendingTimers.filter(t => t.id !== id); },
   document: {
+    activeElement: null,
     documentElement: { style: { setProperty() {} }, setAttribute() {}, removeAttribute() {} },
     body: { classList: makeClassList(), style: {} },
     getElementById: (id) => getEl(id), querySelector: () => null, querySelectorAll: () => [],
@@ -12296,6 +12412,59 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   const tlAutoExpCollapse1 = getEl('timeline-host').innerHTML;
   assert(tlAutoExpCollapse1.includes('data-trace-key="ev-50" aria-expanded="false"'), 'trace1 collapses explicitly under always_expanded');
   assert(tlAutoExpCollapse1.includes('data-trace-key="ev-50-blk-2" aria-expanded="true"'), 'trace2 remains auto-expanded under always_expanded');
+
+  // 3b. P1-2: Collapsed tool-only interleaved trace block (thinkCount === 0) under always_expanded opens on FIRST click
+  AceLab.state.expandedTraces.clear();
+  if (AceLab.state.collapsedTraces instanceof Set) AceLab.state.collapsedTraces.clear();
+  if (AceLab.state.collapsedThinking instanceof Set) AceLab.state.collapsedThinking.clear();
+  AceLab.state.settings.thinking_display = 'always_expanded';
+  const p12MidText = 'P1-2 mid prose.';
+  const p12FinalText = 'P1-2 final prose.';
+  AceLab.state.events = [
+    {
+      seq: 55, session_id: 's-1', turn_seq: 5, layer: 1, kind: 'assistant_message',
+      summary_text: p12MidText + p12FinalText,
+      payload_json: JSON.stringify({
+        v: 1, turn_seq: 5, duration_ms: 1200,
+        steps: [
+          { kind: 'thinking', id: 'th-1', text: 'P1-2 thought in block 1', duration_sec: 1.0 },
+          { kind: 'tool', id: 'p12-tc-1' },
+          { kind: 'text', id: 'tx-1', text_offset: 0, text_len: p12MidText.length },
+          { kind: 'tool', id: 'p12-tc-2' },
+          { kind: 'text', id: 'tx-2', text_offset: p12MidText.length, text_len: p12FinalText.length }
+        ],
+        tool_calls: [
+          { id: 'p12-tc-1', kind: 'execute', name: 'ace_exec', title: 'block1_think_cmd', status: 'completed' },
+          { id: 'p12-tc-2', kind: 'execute', name: 'ace_exec', title: 'block2_tool_only_cmd', status: 'completed' }
+        ]
+      }),
+      created_at: 1250
+    }
+  ];
+  AceLab.renderTimeline();
+  const tlP12Init = getEl('timeline-host').innerHTML;
+  assert(tlP12Init.includes('data-trace-key="ev-55" aria-expanded="true" data-auto-open="1"'), 'P1-2: block 1 (thinkCount=1) auto-expands under always_expanded');
+  const p12Blk2BtnMatch = tlP12Init.match(/<button[^>]*data-trace-key="ev-55-blk-2"[^>]*>/);
+  assert(p12Blk2BtnMatch, 'P1-2: tool-only block 2 summary button rendered');
+  assert(p12Blk2BtnMatch[0].includes('aria-expanded="false"'), 'P1-2: tool-only block 2 starts collapsed under always_expanded');
+  const p12AutoOpenAttr = p12Blk2BtnMatch[0].match(/data-auto-open="([^"]*)"/);
+  assert(p12AutoOpenAttr && p12AutoOpenAttr[1] === '0', 'P1-2: tool-only block 2 explicitly renders data-auto-open="0"');
+  assert(!tlP12Init.includes('block2_tool_only_cmd'), 'P1-2: tool-only block 2 body hidden while collapsed');
+
+  // Parse actual rendered attribute (never hardcode) and click ONCE.
+  const p12Dataset = { traceKey: 'ev-55-blk-2' };
+  if (p12AutoOpenAttr) p12Dataset.autoOpen = p12AutoOpenAttr[1];
+  AceLab.actions['toggle-trace']({ dataset: p12Dataset });
+  const tlP12AfterFirstClick = getEl('timeline-host').innerHTML;
+  assert(tlP12AfterFirstClick.includes('data-trace-key="ev-55-blk-2" aria-expanded="true" data-auto-open="0"'), 'P1-2: clicking collapsed tool-only trace block under always_expanded opens it on FIRST click');
+  assert(tlP12AfterFirstClick.includes('block2_tool_only_cmd'), 'P1-2: tool-only block 2 reveals tool body on FIRST click');
+  assert(tlP12AfterFirstClick.includes('data-trace-key="ev-55" aria-expanded="true" data-auto-open="1"'), 'P1-2: opening block 2 preserves block 1 auto-expanded state');
+
+  // Second click collapses it cleanly.
+  AceLab.actions['toggle-trace']({ dataset: p12Dataset });
+  const tlP12AfterSecondClick = getEl('timeline-host').innerHTML;
+  assert(tlP12AfterSecondClick.includes('data-trace-key="ev-55-blk-2" aria-expanded="false" data-auto-open="0"'), 'P1-2: second click collapses tool-only block 2 cleanly');
+  assert(!tlP12AfterSecondClick.includes('block2_tool_only_cmd'), 'P1-2: tool-only block 2 body hidden after second click');
   AceLab.state.settings.thinking_display = 'collapse_on_reply';
   // 4. Interleaved text + steer combined in both live and completed turns (with UTF-16 surrogate pair emoji 🚀)
   const preTextA = 'Alpha 🚀 pre-a. ';
@@ -12397,6 +12566,120 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   }
   assert.strictEqual(compCombHTML.split('[Steer] Steer with 🚀 now').length - 1, 1, 'embedded steer bubble renders exactly once without duplicate standalone user_steer');
 
+  // 4c. hydrateActiveTurn with mid-turn kind:'text' steps + buffered pendingDeltas replay (zero duplication)
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.patchLiveTurnNode();
+  AceLab.state.currentSession.attention_state = 'running';
+  const hydMidText = 'Hydrated mid prose.';
+  const hydTailStart = 'Hydrated tail start. ';
+
+  // Pre-hydration WS deltas arrive before snapshot hydration (mid-stream shell with hydratedBase:false).
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-1', turn_seq: 15,
+    payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 3, step_id: 'tx-1', text: 'DUPLICATE_PRE_SNAP_SKIPPED' })
+  }), true, 'pre-hydration delta update_seq=3 buffered in mid-stream shell');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-1', turn_seq: 15,
+    payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 5, step_id: 'tx-2', text: 'Buffered tail A.' })
+  }), true, 'pre-hydration delta update_seq=5 buffered');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-1', turn_seq: 15,
+    payload: JSON.stringify({ delta_kind: 'tool_upsert', update_seq: 6, tool: { id: 'ht-3', kind: 'execute', name: 'ace_exec', title: 'buffered_tool_3', status: 'completed' } })
+  }), true, 'pre-hydration delta update_seq=6 buffered');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-1', turn_seq: 15,
+    payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 7, step_id: 'tx-3', text: 'Buffered final prose.' })
+  }), true, 'pre-hydration delta update_seq=7 buffered');
+  assert.strictEqual(AceLab.state.liveTurns['s-1'].hydratedBase, false, 'mid-stream shell starts with hydratedBase=false');
+  assert.strictEqual(AceLab.state.liveTurns['s-1'].pendingDeltas.length, 4, 'mid-stream shell buffered all 4 pre-hydration deltas');
+
+  AceLab.hydrateActiveTurn('s-1', {
+    turn_seq: 15,
+    update_seq: 4,
+    phase: 'streaming',
+    started_at_ms: 1700000000000,
+    thinking: 'Hydrated thought block',
+    thinking_duration_sec: 1.2,
+    text: hydMidText + hydTailStart,
+    steps: [
+      { kind: 'thinking', id: 'th-1', text: 'Hydrated thought block', duration_sec: 1.2 },
+      { kind: 'tool', id: 'ht-1' },
+      { kind: 'text', id: 'tx-1', text_offset: 0, text_len: hydMidText.length },
+      { kind: 'tool', id: 'ht-2' },
+      { kind: 'text', id: 'tx-2', text_offset: hydMidText.length, text_len: hydTailStart.length }
+    ],
+    tool_calls: [
+      { id: 'ht-1', kind: 'execute', name: 'ace_exec', title: 'hydrated_tool_1', status: 'completed' },
+      { id: 'ht-2', kind: 'execute', name: 'ace_exec', title: 'hydrated_tool_2', status: 'completed' }
+    ]
+  });
+  AceLab.patchLiveTurnNode();
+
+  const hydLive = AceLab.state.liveTurns['s-1'];
+  assert.strictEqual(hydLive.hydratedBase, true, 'hydrateActiveTurn marks hydratedBase=true');
+  assert.strictEqual(hydLive.lastUpdateSeq, 7, 'hydrateActiveTurn replays buffered deltas up to update_seq=7');
+  assert.strictEqual(hydLive.text, hydMidText + hydTailStart + 'Buffered tail A.Buffered final prose.', 'hydrateActiveTurn replays only update_seq > snap.update_seq without duplicating pre-snap text');
+  const hydTraceHTML = liveSlots.trace.innerHTML;
+  const hydProseHTML = liveSlots.prose.innerHTML;
+  const hydOrder = [
+    hydTraceHTML.indexOf('hydrated_tool_1'),
+    hydTraceHTML.indexOf('Hydrated mid prose.'),
+    hydTraceHTML.indexOf('hydrated_tool_2'),
+    hydTraceHTML.indexOf('Hydrated tail start. Buffered tail A.'),
+    hydTraceHTML.indexOf('buffered_tool_3')
+  ];
+  for (let i = 0; i < hydOrder.length; i++) {
+    assert(hydOrder[i] >= 0, 'hydrated trace missing item at index ' + i);
+    if (i > 0) assert(hydOrder[i - 1] < hydOrder[i], 'hydrated trace out of order between ' + (i - 1) + ' and ' + i);
+  }
+  assert(hydProseHTML.includes('Buffered final prose.'), 'hydrated trailing prose rendered in prose slot');
+  assert(!hydTraceHTML.includes('DUPLICATE_PRE_SNAP_SKIPPED') && !hydProseHTML.includes('DUPLICATE_PRE_SNAP_SKIPPED'), 'stale buffered delta (update_seq <= snap.update_seq) is skipped with zero duplication');
+  assert.strictEqual((hydTraceHTML + hydProseHTML).split('Hydrated mid prose.').length - 1, 1, 'Hydrated mid prose rendered exactly once');
+  assert.strictEqual((hydTraceHTML + hydProseHTML).split('Hydrated tail start. Buffered tail A.').length - 1, 1, 'replayed tx-2 prose rendered exactly once');
+  assert.strictEqual((hydTraceHTML + hydProseHTML).split('Buffered final prose.').length - 1, 1, 'replayed trailing tx-3 prose rendered exactly once');
+  assert(!hydTraceHTML.includes('Buffered final prose.'), 'trailing tx-3 prose not duplicated in trace slot');
+  assert(!hydProseHTML.includes('Hydrated mid prose.') && !hydProseHTML.includes('Buffered tail A.'), 'mid-turn prose not duplicated in trailing prose slot');
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.state.currentSession.attention_state = 'idle';
+  AceLab.patchLiveTurnNode();
+
+  // 4d. Adversarial malformed trace text_offset / text_len (< 0, NaN, reversed, out-of-bounds) -> 0 crash, 0 duplication, 0 state corruption
+  const malSummary = 'Alpha valid. Beta tail.';
+  AceLab.state.events = [
+    {
+      seq: 65, session_id: 's-1', turn_seq: 7, layer: 1, kind: 'assistant_message',
+      summary_text: malSummary,
+      payload_json: JSON.stringify({
+        v: 1, turn_seq: 7, duration_ms: 900,
+        steps: [
+          { kind: 'tool', id: 'mt-1' },
+          { kind: 'text', id: 'bad-neg', text_offset: -10, text_len: -5 },
+          { kind: 'text', id: 'bad-nan', text_offset: 'NaN', text_len: 'not-a-num' },
+          { kind: 'text', id: 'valid-1', text_offset: 0, text_len: 12 },
+          { kind: 'tool', id: 'mt-2' },
+          { kind: 'text', id: 'bad-rev', text_offset: 2, text_len: 5 },
+          { kind: 'text', id: 'bad-oob', text_offset: 99999, text_len: 50000 }
+        ],
+        tool_calls: [
+          { id: 'mt-1', kind: 'execute', name: 'ace_exec', title: 'mal_tool_1', status: 'completed' },
+          { id: 'mt-2', kind: 'execute', name: 'ace_exec', title: 'mal_tool_2', status: 'completed' }
+        ]
+      }),
+      created_at: 1350
+    }
+  ];
+  const prevSettingsSnapshot = JSON.stringify(AceLab.state.settings);
+  const prevWorkersSnapshot = JSON.stringify(AceLab.state.workersSummary);
+  AceLab.renderTimeline();
+  const malHTML = getEl('timeline-host').innerHTML;
+  assert.strictEqual(hasLoneSurrogate(malHTML), false, 'malformed trace offsets produce zero lone surrogates');
+  assert(malHTML.includes('Alpha valid.'), 'malformed trace offsets preserve valid first prose segment');
+  assert(malHTML.includes('Beta tail.'), 'malformed trace offsets preserve trailing prose segment via tail fallback');
+  assert.strictEqual(malHTML.split('Alpha valid.').length - 1, 1, 'reversed text_offset produces zero duplicate prose');
+  assert.strictEqual(malHTML.split('Beta tail.').length - 1, 1, 'out-of-bounds text_offset produces zero duplicate tail prose');
+  assert.strictEqual(JSON.stringify(AceLab.state.settings), prevSettingsSnapshot, 'malformed trace causes zero settings state mutation');
+  assert.strictEqual(JSON.stringify(AceLab.state.workersSummary), prevWorkersSnapshot, 'malformed trace causes zero workersSummary state mutation');
+
   // 5. WS workers_updated updates #top-workers-label & open popover in-place WITHOUT bootstrap, preserving armed Stop All label
   AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 0 };
   AceLab.state.sessionsBuckets.active_now = [];
@@ -12415,9 +12698,10 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bootstrapCallsBeforeWorkersWS, 'workers_updated does NOT call /api/v1/bootstrap');
 
   stopAllActiveWorkers = 2;
+  stopAllValidToken = 'tok-stop-all-1';
   await AceLab.handleStopAll();
   await flush(4);
-  assert.strictEqual(AceLab.state.stopAllToken, 'tok-stop-all-1', 'handleStopAll armed token');
+  assert.strictEqual(AceLab.state.stopAllToken, 'tok-stop-all-1', 'handleStopAll armed token from HTTP 202 response');
   assert.strictEqual(AceLab.state.stopAllArmedLabel, 'Confirm Stop All (2)', 'handleStopAll stored armed label');
   ws.emit('message', {
     data: JSON.stringify({ type: 'event', seq: 0, kind: 'workers_updated', payload: JSON.stringify({ warm: 3, max_warm: 4 }) })
@@ -12425,8 +12709,96 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   await flush(4);
   assert.strictEqual(getEl('top-workers-label').textContent, '3/4', 'second workers_updated updates #top-workers-label to 3/4');
   assert(getEl('popover-host').innerHTML.includes('Warm <strong>3/4</strong>'), 'second workers_updated updates popover Warm to 3/4');
-  assert(getEl('popover-host').innerHTML.includes('Confirm Stop All (2)'), 'workers_updated preserves armed Confirm Stop All (2) label while stopAllToken is set');
+  assert(getEl('popover-host').innerHTML.includes('Confirm Stop All (3)'), 'workers_updated updates armed Confirm Stop All count dynamically to (3) while stopAllToken is set');
+  assert.strictEqual(AceLab.state.stopAllArmedLabel, 'Confirm Stop All (3)', 'state.stopAllArmedLabel reflects updated activeCount (3)');
   assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bootstrapCallsBeforeWorkersWS, 'second workers_updated still does NOT call /api/v1/bootstrap');
+
+  // Confirm Stop All consumes aligned { stopped: true, stopped_workers: N } wire schema.
+  stopAllActiveWorkers = 3;
+  await AceLab.handleStopAll();
+  await flush(8);
+  assert.strictEqual(AceLab.state.stopAllToken, null, 'confirm handleStopAll clears stopAllToken');
+  assert.strictEqual(AceLab.state.stopAllArmedLabel, null, 'confirm handleStopAll clears stopAllArmedLabel');
+  assert.strictEqual(AceLab.state.popover, null, 'confirm handleStopAll closes workers popover');
+  assert(getEl('toast').innerHTML.includes('Stopped 3 worker(s)'), 'confirm handleStopAll toast renders stopped_workers from server contract');
+
+  // 5b. Adversarial invalid workers_updated ({ warm: -1, max_warm: 0 }, floats, strings, malformed JSON) -> 0 mutations, 0 crash
+  AceLab.state.workersSummary = { warm: 2, max_warm: 4, running: 0 };
+  AceLab.state.settingsPayload = { system_info: { effective_max_warm_workers: 4 } };
+  AceLab.renderTopStatus();
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  const invalidPopoverWritesBefore = popoverHost._htmlWrites;
+  for (const badPayload of [
+    JSON.stringify({ warm: -1, max_warm: 0 }),
+    JSON.stringify({ warm: 1.5, max_warm: -3 }),
+    JSON.stringify({ warm: '2', max_warm: null }),
+    '{broken-json'
+  ]) {
+    ws.emit('message', {
+      data: JSON.stringify({ type: 'event', seq: 0, kind: 'workers_updated', payload: badPayload })
+    });
+  }
+  await flush(6);
+  assert.strictEqual(AceLab.state.workersSummary.warm, 2, 'invalid workers_updated causes exact 0 warm mutations');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 4, 'invalid workers_updated causes exact 0 max_warm mutations');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, 'invalid workers_updated causes exact 0 running mutations');
+  assert.strictEqual(getEl('top-workers-label').textContent, '2/4', 'invalid workers_updated leaves #top-workers-label unchanged');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_max_warm_workers, 4, 'invalid workers_updated leaves effective_max_warm_workers unchanged');
+  assert.strictEqual(popoverHost._htmlWrites, invalidPopoverWritesBefore, 'invalid workers_updated performs 0 popover DOM writes');
+
+  // 5c. P1-1: WS workers_updated arriving while handleStopAll(arm:true) is in flight still arms the live #stop-all-btn,
+  //     and activeCount dropping to 0 clears state.stopAllToken and state.stopAllArmedLabel.
+  const armDeferred = makeDeferred();
+  stopAllHandler = async (parsed, makeResp) => {
+    if (parsed.arm) {
+      return await armDeferred.promise;
+    }
+    return makeResp(200, { stopped: true, stopped_workers: 3 });
+  };
+  const staleStopAllBtn = popoverHost.querySelector('#stop-all-btn');
+  assert(staleStopAllBtn && staleStopAllBtn.textContent === 'Stop All (2)', 'P1-1: initial live #stop-all-btn shows Stop All (2)');
+
+  const inFlightArm = AceLab.handleStopAll();
+  await flush(2);
+  assert.strictEqual(AceLab.state.stopAllToken, null, 'P1-1: stopAllToken still null while arm request is in flight');
+
+  // Mid-flight workers_updated replaces #popover-host DOM and detaches staleStopAllBtn.
+  ws.emit('message', {
+    data: JSON.stringify({ type: 'event', seq: 0, kind: 'workers_updated', payload: JSON.stringify({ warm: 3, max_warm: 4 }) })
+  });
+  await flush(4);
+  const midFlightStopAllBtn = popoverHost.querySelector('#stop-all-btn');
+  assert(midFlightStopAllBtn && midFlightStopAllBtn !== staleStopAllBtn, 'P1-1: mid-flight workers_updated replaced #stop-all-btn DOM node');
+  assert.strictEqual(staleStopAllBtn.isConnected, false, 'P1-1: pre-flight #stop-all-btn reference is detached');
+  assert.strictEqual(midFlightStopAllBtn.textContent, 'Stop All (3)', 'P1-1: mid-flight live #stop-all-btn shows Stop All (3)');
+
+  // Resolve HTTP 202 arm response AFTER DOM replacement.
+  armDeferred.resolve({
+    ok: true, status: 202,
+    headers: { get: (k) => k.toLowerCase() === 'content-type' ? 'application/json' : '' },
+    json: async () => ({ confirm_token: 'tok-p1-1-race', expires_in_sec: 30, active_workers: 2 }),
+    text: async () => JSON.stringify({ confirm_token: 'tok-p1-1-race', expires_in_sec: 30, active_workers: 2 })
+  });
+  await inFlightArm;
+  await flush(4);
+  stopAllHandler = null;
+
+  const armedLiveBtn = popoverHost.querySelector('#stop-all-btn');
+  assert.strictEqual(AceLab.state.stopAllToken, 'tok-p1-1-race', 'P1-1: arm response stored confirm_token');
+  assert.strictEqual(AceLab.state.stopAllArmedLabel, 'Confirm Stop All (3)', 'P1-1: armed label reflects live activeCount (3)');
+  assert(armedLiveBtn && armedLiveBtn.isConnected === true, 'P1-1: live #stop-all-btn remains connected in #popover-host');
+  assert.strictEqual(armedLiveBtn.textContent, 'Confirm Stop All (3)', 'P1-1: live #stop-all-btn is armed with Confirm Stop All (3)');
+  assert.strictEqual(staleStopAllBtn.textContent, 'Stop All (2)', 'P1-1: stale detached button was NOT mutated');
+
+  // activeCount dropping to 0 clears stopAllToken and stopAllArmedLabel and removes #stop-all-btn.
+  ws.emit('message', {
+    data: JSON.stringify({ type: 'event', seq: 0, kind: 'workers_updated', payload: JSON.stringify({ warm: 0, max_warm: 4 }) })
+  });
+  await flush(4);
+  assert.strictEqual(AceLab.state.stopAllToken, null, 'P1-1: activeCount dropping to 0 clears state.stopAllToken');
+  assert.strictEqual(AceLab.state.stopAllArmedLabel, null, 'P1-1: activeCount dropping to 0 clears state.stopAllArmedLabel');
+  assert.strictEqual(popoverHost.querySelector('#stop-all-btn'), null, 'P1-1: activeCount dropping to 0 hides #stop-all-btn');
+  assert(popoverHost.innerHTML.includes('Warm <strong>0/4</strong>'), 'P1-1: popover renders Warm 0/4');
   AceLab.closePopover(false);
 
   // 6. WS settings_updated with BOTH warm_workers: 1 and max_warm_workers: 1 (down from 3/3) -> 1/1 (never 3/1)
@@ -12447,7 +12819,94 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   assert.strictEqual(getEl('top-workers-label').textContent, '1/1', 'settings_updated with warm_workers=1 and max_warm_workers=1 updates #top-workers-label to 1/1 (never 3/1)');
   assert.strictEqual(AceLab.state.workersSummary.warm, 1, 'workersSummary.warm updated to 1');
   assert.strictEqual(AceLab.state.workersSummary.max_warm, 1, 'workersSummary.max_warm updated to 1');
+  assert.strictEqual(AceLab.state.settingsRevision, 42, 'settingsRevision advanced to 42');
   assert(getEl('popover-host').innerHTML.includes('Warm <strong>1/1</strong>'), 'open workers popover updated to Warm 1/1');
+
+  // 6b. Adversarial stale settings_updated (revision < state.settingsRevision) -> exact 0 state mutations
+  const staleSettingsBefore = JSON.stringify(AceLab.state.settings);
+  const staleWorkersBefore = JSON.stringify(AceLab.state.workersSummary);
+  const staleFetchCountBefore = calls.filter(c => c.kind === 'fetch').length;
+  const stalePopoverWritesBefore = popoverHost._htmlWrites;
+  ws.emit('message', {
+    data: JSON.stringify({
+      type: 'event', seq: 0, kind: 'settings_updated',
+      payload: JSON.stringify({
+        revision: 41, warm_workers: 0, max_warm_workers: 8,
+        settings: Object.assign({}, AceLab.state.settings, { ui_language: 'ja', thinking_display: 'always_expanded', max_warm_workers: 8 })
+      })
+    })
+  });
+  await flush(6);
+  assert.strictEqual(AceLab.state.settingsRevision, 42, 'stale settings_updated (rev 41 < 42) leaves settingsRevision unchanged');
+  assert.strictEqual(JSON.stringify(AceLab.state.settings), staleSettingsBefore, 'stale settings_updated causes exact 0 settings mutations');
+  assert.strictEqual(JSON.stringify(AceLab.state.workersSummary), staleWorkersBefore, 'stale settings_updated causes exact 0 workersSummary mutations');
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/1', 'stale settings_updated leaves #top-workers-label unchanged');
+  assert.strictEqual(calls.filter(c => c.kind === 'fetch').length, staleFetchCountBefore, 'stale settings_updated triggers 0 fetch calls');
+  assert.strictEqual(popoverHost._htmlWrites, stalePopoverWritesBefore, 'stale settings_updated performs 0 popover DOM writes');
+  AceLab.closePopover(false);
+
+  // 6c. P1-4a: patchSettings({ max_warm_workers: 1 }) HTTP-before-WS clamps warm (never renders 3/1)
+  AceLab.state.workersSummary = { warm: 3, max_warm: 3, running: 0 };
+  AceLab.renderTopStatus();
+  assert.strictEqual(getEl('top-workers-label').textContent, '3/3', 'P1-4a: pre-patch top-workers-label is 3/3');
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  assert(popoverHost.innerHTML.includes('Warm <strong>3/3</strong>'), 'P1-4a: pre-patch popover shows Warm 3/3');
+  await AceLab.patchSettings({ max_warm_workers: 1 });
+  await flush(6);
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 1, 'P1-4a: HTTP-before-WS patchSettings updates max_warm to 1');
+  assert.strictEqual(AceLab.state.workersSummary.warm, 1, 'P1-4a: HTTP-before-WS patchSettings clamps warm down to 1 (never 3)');
+  assert.strictEqual(getEl('top-workers-label').textContent, '1/1', 'P1-4a: #top-workers-label renders 1/1 (never 3/1)');
+  assert(popoverHost.innerHTML.includes('Warm <strong>1/1</strong>'), 'P1-4a: open popover renders Warm 1/1 (never 3/1)');
+
+  // Boundary: warm=3, running=2, max_warm=3 -> max_warm_workers=1 clamps warm to max(running=2, max_warm=1) = 2 (never 3/1).
+  AceLab.state.workersSummary = { warm: 3, max_warm: 3, running: 2 };
+  AceLab.renderTopStatus();
+  await AceLab.patchSettings({ max_warm_workers: 1 });
+  await flush(6);
+  assert.strictEqual(AceLab.state.workersSummary.warm, 2, 'P1-4a boundary: warm clamps to running floor (2) when running > nextMaxWarm');
+  assert.strictEqual(AceLab.state.workersSummary.max_warm, 1, 'P1-4a boundary: max_warm set to 1');
+  assert.strictEqual(getEl('top-workers-label').textContent, '2/1', 'P1-4a boundary: #top-workers-label renders 2/1 (never 3/1)');
+  AceLab.closePopover(false);
+
+  // 6d. P1-4b: refreshWorkersPopover with unchanged HTML performs ZERO DOM replacement (preserving button identity across usage_update ticks)
+  AceLab.state.currentSession = Object.assign({}, sessionMain, { id: 's-1', attention_state: 'running', context_usage_pct: 20 });
+  AceLab.state.currentSessionId = 's-1';
+  AceLab.state.sessionsBuckets.active_now = [AceLab.state.currentSession];
+  AceLab.state.workersSummary = { warm: 2, max_warm: 4, running: 1 };
+  AceLab.renderTopStatus();
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+  const p14BtnBefore = popoverHost.querySelector('#stop-all-btn');
+  assert(p14BtnBefore && p14BtnBefore.textContent === 'Stop All (2)', 'P1-4b: initial #stop-all-btn mounted');
+  p14BtnBefore.focus();
+  assert.strictEqual(ctx.document.activeElement, p14BtnBefore, 'P1-4b: focus placed on #stop-all-btn');
+  const p14WritesBefore = popoverHost._htmlWrites;
+
+  AceLab.ingestStreamDelta({ type: 'stream_delta', session_id: 's-1', turn_seq: 20, payload: JSON.stringify({ delta_kind: 'turn_start', update_seq: 1 }) });
+  for (let u = 0; u < 3; u++) {
+    AceLab.ingestStreamDelta({
+      type: 'stream_delta', session_id: 's-1', turn_seq: 20,
+      payload: JSON.stringify({ delta_kind: 'usage_update', update_seq: 2 + u, context_pct: 40 + u * 15 })
+    });
+  }
+  await flush(6);
+  assert.strictEqual(AceLab.state.currentSession.context_usage_pct, 70, 'P1-4b: usage_update ticks updated context_usage_pct and invoked renderTopStatus');
+  assert(getEl('top-warn-group').innerHTML.includes('Ctx 70%'), 'P1-4b: renderTopStatus rendered Ctx 70% warning');
+  assert.strictEqual(popoverHost._htmlWrites, p14WritesBefore, 'P1-4b: refreshWorkersPopover with unchanged HTML performs ZERO DOM replacement across usage_update ticks');
+  assert.strictEqual(popoverHost.querySelector('#stop-all-btn'), p14BtnBefore, 'P1-4b: #stop-all-btn object identity preserved across usage_update ticks');
+  assert.strictEqual(ctx.document.activeElement, p14BtnBefore, 'P1-4b: #stop-all-btn focus preserved across usage_update ticks');
+
+  // Positive control: when HTML actually changes (warm 2 -> 3), popover updates once and restores focus to new #stop-all-btn.
+  ws.emit('message', {
+    data: JSON.stringify({ type: 'event', seq: 0, kind: 'workers_updated', payload: JSON.stringify({ warm: 3, max_warm: 4 }) })
+  });
+  await flush(4);
+  const p14BtnAfter = popoverHost.querySelector('#stop-all-btn');
+  assert.strictEqual(popoverHost._htmlWrites, p14WritesBefore + 1, 'P1-4b positive control: changed HTML updates popover DOM exactly once');
+  assert(p14BtnAfter && p14BtnAfter !== p14BtnBefore && p14BtnAfter.textContent === 'Stop All (3)', 'P1-4b positive control: new #stop-all-btn rendered with Stop All (3)');
+  assert.strictEqual(ctx.document.activeElement, p14BtnAfter, 'P1-4b positive control: focus restored onto replaced #stop-all-btn');
+  delete AceLab.state.liveTurns['s-1'];
+  AceLab.state.currentSession.attention_state = 'idle';
+  AceLab.state.currentSession.context_usage_pct = 0;
   AceLab.closePopover(false);
   // 7. Stopping a session (stopSession, state_delta stop, and stoppedTurnSeqs bootstrap override)
   // 7a. stopSession()
@@ -12552,6 +13011,88 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'stoppedTurnSeqs bootstrap override switches #top-workers-dot to green');
   assert(!getEl('sidebar-sections').innerHTML.includes('ACTIVE NOW'), 'stoppedTurnSeqs bootstrap override removes ACTIVE NOW section from sidebar');
 
+  // 7d. S9 Zero-side-effect rollback on HTTP 500/403 failure for POST /sessions/{id}/stop and POST /workers/stop-all
+  const sFailStop = {
+    id: 's-fail-stop', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Rollback Running Session', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'running', turn_count: 6, updated_at: 3500
+  };
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sFailStop)], recent: [Object.assign({}, sOld)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 1 };
+  AceLab.state.liveTurns['s-fail-stop'] = AceLab.createLiveTurnState('s-fail-stop', 6, Date.now(), 4, { hydratedBase: true });
+  AceLab.renderSidebar();
+  AceLab.renderTopStatus();
+  AceLab.openWorkersPopover(getEl('top-workers-btn'));
+
+  // 7e-i: POST /sessions/{id}/stop -> HTTP 500
+  stopSessionHandler = async (sid, makeResp) => makeResp(500, { error: { code: 'db_error', message: 'stop backend failed' } });
+  const bsCountBeforeFailStop = calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length;
+  await AceLab.stopSession('s-fail-stop');
+  await flush(6);
+  stopSessionHandler = null;
+  assert.strictEqual(AceLab.state.stoppingSessions.has('s-fail-stop'), false, 'S9 stopSession 500: stoppingSessions lock released');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-fail-stop'], undefined, 'S9 stopSession 500: 0 stoppedTurnSeqs mutation');
+  assert(AceLab.state.liveTurns['s-fail-stop'] && AceLab.state.liveTurns['s-fail-stop'].turnSeq === 6, 'S9 stopSession 500: liveTurn preserved intact');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'S9 stopSession 500: session remains in active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', 'S9 stopSession 500: attention_state stays running');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, 'S9 stopSession 500: workersSummary.running stays 1');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot aqua pulse', 'S9 stopSession 500: #top-workers-dot stays aqua pulse');
+  assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bsCountBeforeFailStop, 'S9 stopSession 500: triggers 0 bootstrap calls');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('stop backend failed'), 'S9 stopSession 500: error toast shown');
+  const stopSpecAfter500 = popoverHost.querySelector('[data-action="stop-specific"][data-sid="s-fail-stop"]');
+  assert(stopSpecAfter500 && stopSpecAfter500.disabled === false && stopSpecAfter500.textContent.includes('Stop ALP'), 'S9 stopSession 500: popover stop button re-enabled cleanly');
+
+  // 7e-ii: POST /workers/stop-all (arm:true) -> HTTP 500
+  stopAllHandler = async (parsed, makeResp) => makeResp(500, { error: { code: 'internal_error', message: 'stop-all arm failed' } });
+  const bsCountBeforeArm500 = calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length;
+  await AceLab.handleStopAll();
+  await flush(6);
+  stopAllHandler = null;
+  assert.strictEqual(AceLab.state.stopAllToken, null, 'S9 stop-all arm 500: stopAllToken stays null');
+  assert.strictEqual(AceLab.state.stopAllArmedLabel, null, 'S9 stop-all arm 500: stopAllArmedLabel stays null');
+  assert.strictEqual(AceLab.state.stoppingSessions.size, 0, 'S9 stop-all arm 500: stoppingSessions remains empty');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'S9 stop-all arm 500: active_now unchanged');
+  assert(AceLab.state.liveTurns['s-fail-stop'] && AceLab.state.liveTurns['s-fail-stop'].turnSeq === 6, 'S9 stop-all arm 500: liveTurn preserved intact');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-fail-stop'], undefined, 'S9 stop-all arm 500: 0 stoppedTurnSeqs mutation');
+  assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bsCountBeforeArm500, 'S9 stop-all arm 500: triggers 0 bootstrap calls');
+  assert(popoverHost.querySelector('#stop-all-btn') && popoverHost.querySelector('#stop-all-btn').textContent === 'Stop All (1)', 'S9 stop-all arm 500: popover stays open and disarmed');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('stop-all arm failed'), 'S9 stop-all arm 500: error toast shown');
+
+  // 7e-iii: POST /workers/stop-all arm succeeds (202), then confirm fails with HTTP 403 (invalid_confirm_token)
+  stopAllHandler = async (parsed, makeResp) => {
+    if (parsed.arm) {
+      return makeResp(202, { confirm_token: 'tok-expired-403', expires_in_sec: 30, active_workers: 1 });
+    }
+    return makeResp(403, { error: { code: 'invalid_confirm_token', message: 'confirm_token invalid, expired, or already used' } });
+  };
+  await AceLab.handleStopAll();
+  await flush(4);
+  assert.strictEqual(AceLab.state.stopAllToken, 'tok-expired-403', 'S9 stop-all confirm 403: armed with HTTP 202 token');
+  assert.strictEqual(popoverHost.querySelector('#stop-all-btn').textContent, 'Confirm Stop All (1)', 'S9 stop-all confirm 403: button armed before confirm');
+
+  const bsCountBeforeConfirm403 = calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length;
+  await AceLab.handleStopAll();
+  await flush(6);
+  stopAllHandler = null;
+  assert.strictEqual(AceLab.state.stopAllToken, null, 'S9 stop-all confirm 403: stopAllToken reset to null');
+  assert.strictEqual(AceLab.state.stopAllArmedLabel, null, 'S9 stop-all confirm 403: stopAllArmedLabel reset to null');
+  assert.strictEqual(AceLab.state.stoppingSessions.size, 0, 'S9 stop-all confirm 403: stoppingSessions rolled back to empty');
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-fail-stop'], undefined, 'S9 stop-all confirm 403: 0 stoppedTurnSeqs mutation');
+  assert(AceLab.state.liveTurns['s-fail-stop'] && AceLab.state.liveTurns['s-fail-stop'].turnSeq === 6, 'S9 stop-all confirm 403: liveTurn preserved intact');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'S9 stop-all confirm 403: session remains in active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', 'S9 stop-all confirm 403: session attention_state remains running');
+  assert.strictEqual(AceLab.state.workersSummary.running, 1, 'S9 stop-all confirm 403: workersSummary.running unchanged');
+  assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bsCountBeforeConfirm403, 'S9 stop-all confirm 403: triggers 0 bootstrap calls');
+  assert(AceLab.state.popover && AceLab.state.popover.kind === 'workers', 'S9 stop-all confirm 403: workers popover stays open for retry');
+  assert.strictEqual(popoverHost.querySelector('#stop-all-btn').textContent, 'Stop All (1)', 'S9 stop-all confirm 403: #stop-all-btn disarmed back to Stop All (1)');
+  const stopSpecAfter403 = popoverHost.querySelector('[data-action="stop-specific"][data-sid="s-fail-stop"]');
+  assert(stopSpecAfter403 && stopSpecAfter403.disabled === false && stopSpecAfter403.textContent.includes('Stop ALP'), 'S9 stop-all confirm 403: per-session stop button re-enabled');
+  assert(getEl('toast').classList.contains('err') && getEl('toast').innerHTML.includes('confirm_token invalid, expired, or already used'), 'S9 stop-all confirm 403: 403 error toast shown');
+  delete AceLab.state.liveTurns['s-fail-stop'];
+  AceLab.closePopover(false);
+
   // 8. openWorkersPopover Stop All (N) uses Math.max(running.length, ws.warm)
   const runningOne = Object.assign({}, sRunA, { id: 's-act-1', attention_state: 'running' });
   const runningTwo = Object.assign({}, sRunB, { id: 's-act-2', attention_state: 'running' });
@@ -12607,6 +13148,8 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   await flush(30);
 
   assert.strictEqual(calls.filter(c => c.url.startsWith('/api/v1/bootstrap')).length, bsCountBeforeFlow + 1, 'rapid flow_progress frames trigger 1 immediate leading loadBootstrap(true)');
+  assert(AceLab.state.flowsByID['f-1'] && AceLab.state.flowsByID['f-1'].id === 'f-1' && AceLab.state.flowsByID['f-1'].title === 'Build Flow', 'flat GET /api/v1/flows/f-1 wire contract hydrates state.flowsByID[f-1]');
+  assert(AceLab.state.currentFlow && AceLab.state.currentFlow.id === 'f-1', 'flat GET /api/v1/flows/f-1 hydrates state.currentFlow');
   assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'leading bootstrap refresh updates sessionsBuckets.active_now');
   assert.strictEqual(AceLab.state.workersSummary.running, 1, 'leading bootstrap refresh updates workersSummary.running to 1');
   assert.strictEqual(getEl('top-workers-dot').className, 'sdot aqua pulse', 'leading bootstrap refresh lights #top-workers-dot aqua pulse');
@@ -12621,6 +13164,104 @@ async function flush(n = 8) { for (let i = 0; i < n; i++) await Promise.resolve(
   assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'trailing bootstrap refresh clears sessionsBuckets.active_now on completion');
   assert.strictEqual(AceLab.state.workersSummary.running, 0, 'trailing bootstrap refresh updates workersSummary.running to 0');
   assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'trailing bootstrap refresh restores #top-workers-dot to green');
+
+  // 10. P1-3: Stale bootstrap containing waiting_exec is overridden while stopped, AND once server reports idle,
+  //     stoppedTurnSeqs is cleared so a subsequent rewind + new turn is NOT wrongly forced back to idle.
+  const sWaitC = {
+    id: 's-wait-c', primary_project_id: 'proj-a', linked_project_ids: [], monogram: 'ALP', display_name: 'alpha',
+    accent_token: 'aqua', title: 'Waiting Exec Session C', mode: 'act', unattended_mode: false,
+    role_id: 'implementer', engine_id: 'eng-1', model_id: 'model-a', attention_state: 'waiting_exec', turn_count: 5, updated_at: 3200
+  };
+  AceLab.state.stoppedTurnSeqs = {};
+  AceLab.state.stoppedTurnEpoch = {};
+  AceLab.state.sessionsBuckets = { needs_attention: [], active_now: [Object.assign({}, sWaitC)], recent: [Object.assign({}, sOld)] };
+  AceLab.state.workersSummary = { warm: 1, max_warm: 2, running: 1 };
+  AceLab.state.currentSessionId = 's-wait-c';
+  AceLab.state.currentSession = Object.assign({}, sWaitC);
+
+  // Start an in-flight bootstrap BEFORE stop so stopEpochAtStart < stoppedTurnEpoch['s-wait-c'].
+  const staleWaitBsDeferred = makeDeferred();
+  bootstrapHandler = async () => await staleWaitBsDeferred.promise;
+  const staleWaitBsPromise = AceLab.loadBootstrap(true);
+  await flush(2);
+
+  // Stop arrives via state_delta while bootstrap is in flight.
+  AceLab.ingestEvent({
+    seq: 98, session_id: 's-wait-c', turn_seq: 5, layer: 1, kind: 'state_delta',
+    summary_text: 'Session stopped by user; prompt_queue preserved.',
+    payload_json: JSON.stringify({ stopped: true, attention_state: 'idle' }),
+    created_at: 3201
+  }, false);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], 5, 'P1-3: state_delta stop recorded stoppedTurnSeqs[s-wait-c]=5');
+
+  // Stale pre-stop bootstrap returns s-wait-c with attention_state: 'waiting_exec'.
+  staleWaitBsDeferred.resolve({
+    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
+    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+    workers_summary: { warm: 1, max_warm: 2, running: 1 },
+    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+    offload_leases: [],
+    sessions: { needs_attention: [], active_now: [Object.assign({}, sWaitC)], recent: [Object.assign({}, sOld)] },
+    active_flows: [], events_delta: [], latest_seq: 98
+  });
+  await staleWaitBsPromise;
+  await flush(6);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 0, 'P1-3: stale bootstrap waiting_exec is overridden out of active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].id, 's-wait-c', 'P1-3: overridden waiting_exec session moved to recent');
+  assert.strictEqual(AceLab.state.sessionsBuckets.recent[0].attention_state, 'idle', 'P1-3: stale waiting_exec overridden to idle');
+  assert.strictEqual(AceLab.state.workersSummary.running, 0, 'P1-3: stale waiting_exec override resets workersSummary.running to 0');
+  assert.strictEqual(getEl('top-workers-dot').className, 'sdot green', 'P1-3: stale waiting_exec override keeps #top-workers-dot green');
+
+  // Server now reports idle in a fresh bootstrap -> stoppedTurnSeqs[s-wait-c] MUST be cleared.
+  bootstrapHandler = () => ({
+    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
+    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+    workers_summary: { warm: 1, max_warm: 2, running: 0 },
+    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+    offload_leases: [],
+    sessions: { needs_attention: [], active_now: [], recent: [Object.assign({}, sWaitC, { attention_state: 'idle' }), Object.assign({}, sOld)] },
+    active_flows: [], events_delta: [], latest_seq: 99
+  });
+  await AceLab.loadBootstrap(true);
+  await flush(6);
+  assert.strictEqual(AceLab.state.stoppedTurnSeqs['s-wait-c'], undefined, 'P1-3: once server reports idle, stoppedTurnSeqs[s-wait-c] is cleared');
+  assert.strictEqual(AceLab.state.stoppedTurnEpoch['s-wait-c'], undefined, 'P1-3: once server reports idle, stoppedTurnEpoch[s-wait-c] is cleared');
+
+  // Subsequent rewind to turn 2 + new turn 3 (turn_count=3 <= prior stoppedTurnSeq=5):
+  // neither syncCurrentSessionState, stream_delta, nor loadBootstrap may wrongly force it back to idle.
+  const sWaitCRewound = Object.assign({}, sWaitC, { attention_state: 'running', turn_count: 3, updated_at: 3250 });
+  sessionDetailHandler = (sid, url, makeResp) => {
+    if (sid !== 's-wait-c') return null;
+    return makeResp(200, {
+      session: Object.assign({}, sWaitCRewound),
+      events: [], has_more: false, oldest_seq: 0, checkpoints: [], prompt_queue: [], handoff_card: null,
+      active_turn: { turn_seq: 3, update_seq: 1, phase: 'streaming', text: 'Rewound new turn 3 prose' }
+    });
+  };
+  await AceLab.syncCurrentSessionState('s-wait-c', 'session_updated');
+  await flush(6);
+  assert.strictEqual(AceLab.state.currentSession.attention_state, 'running', 'P1-3: post-idle rewind + new turn 3 is NOT wrongly forced to idle by syncCurrentSessionState');
+  assert(AceLab.state.liveTurns['s-wait-c'] && AceLab.state.liveTurns['s-wait-c'].turnSeq === 3, 'P1-3: post-idle rewind + new turn 3 hydrates active_turn cleanly');
+  assert.strictEqual(AceLab.ingestStreamDelta({
+    type: 'stream_delta', session_id: 's-wait-c', turn_seq: 3,
+    payload: JSON.stringify({ delta_kind: 'text_delta', update_seq: 2, text: ' continued' })
+  }), true, 'P1-3: post-idle rewind + new turn 3 accepts live stream_delta');
+
+  bootstrapHandler = () => ({
+    projects: [{ id: 'proj-a', monogram: 'ALP', display_name: 'alpha', accent_token: 'aqua', pinned_rank: 1, session_count: 2, needs_attention_count: 0 }],
+    general_bucket: { id: null, monogram: 'GN', display_name: 'General', accent_token: 'neutral', session_count: 0, needs_attention_count: 0 },
+    workers_summary: { warm: 1, max_warm: 2, running: 1 },
+    quota: [{ allowed: true, bucket: 'default', remaining_ratio: 0.9, quota_warning: false }],
+    offload_leases: [],
+    sessions: { needs_attention: [], active_now: [Object.assign({}, sWaitCRewound)], recent: [Object.assign({}, sOld)] },
+    active_flows: [], events_delta: [], latest_seq: 100
+  });
+  await AceLab.loadBootstrap(true);
+  await flush(6);
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now.length, 1, 'P1-3: post-idle rewind + new turn 3 remains in active_now');
+  assert.strictEqual(AceLab.state.sessionsBuckets.active_now[0].attention_state, 'running', 'P1-3: post-idle rewind + new turn 3 stays running after bootstrap');
+  sessionDetailHandler = null;
+  delete AceLab.state.liveTurns['s-wait-c'];
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
 `
