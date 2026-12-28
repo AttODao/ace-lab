@@ -465,6 +465,42 @@ func (d *acpStdioDriver) cacheSessionMeta(providerSessionID string) {
 	d.mu.Unlock()
 }
 
+func isInvalidParamsRPCError(err error) bool {
+	var rpcErr *RPCError
+	return errors.As(err, &rpcErr) && rpcErr.Code == -32602
+}
+
+func findOptionValue(options []SessionConfigOptionValue, target string) (string, bool) {
+	t := strings.TrimSpace(target)
+	for _, v := range options {
+		if strings.EqualFold(strings.TrimSpace(v.Value), t) {
+			return v.Value, true
+		}
+	}
+	return "", false
+}
+
+func (d *acpStdioDriver) recordAppliedEffort(providerSessionID, optID, applied string, res SessionSetConfigOptionResult) {
+	d.mu.Lock()
+	if d.sessConfigs == nil {
+		d.sessConfigs = make(map[string][]SessionConfigOption)
+	}
+	d.effort = applied
+	if len(res.ConfigOptions) > 0 {
+		d.sessConfigs[providerSessionID] = cloneSessionConfigOptions(res.ConfigOptions)
+	} else {
+		cur := d.sessConfigs[providerSessionID]
+		for i := range cur {
+			if cur[i].ID == optID {
+				cur[i].CurrentValue = applied
+				break
+			}
+		}
+		d.sessConfigs[providerSessionID] = cur
+	}
+	d.mu.Unlock()
+}
+
 func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effort string) error {
 	effort = strings.TrimSpace(effort)
 	if effort == "" || strings.TrimSpace(providerSessionID) == "" {
@@ -498,28 +534,70 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 			d.mu.Unlock()
 			return nil
 		}
-		res, err := d.worker.SessionSetConfigOption(ctx, providerSessionID, opt.ID, clamped)
-		if err != nil {
+		if err := ctx.Err(); err != nil {
 			return err
 		}
-		d.mu.Lock()
-		if d.sessConfigs == nil {
-			d.sessConfigs = make(map[string][]SessionConfigOption)
+		res, err := d.worker.SessionSetConfigOption(ctx, providerSessionID, opt.ID, clamped)
+		if err == nil {
+			d.recordAppliedEffort(providerSessionID, opt.ID, clamped, res)
+			return nil
 		}
-		d.effort = clamped
-		if len(res.ConfigOptions) > 0 {
-			d.sessConfigs[providerSessionID] = cloneSessionConfigOptions(res.ConfigOptions)
-		} else {
-			cur := d.sessConfigs[providerSessionID]
-			for i := range cur {
-				if cur[i].ID == opt.ID {
-					cur[i].CurrentValue = clamped
+		clampedIdx := effortLadderIndex(clamped)
+		if !isInvalidParamsRPCError(err) || clampedIdx < 0 {
+			return err
+		}
+
+		rejected := map[string]bool{strings.ToLower(strings.TrimSpace(clamped)): true}
+		for i := clampedIdx - 1; i >= 0; i-- {
+			rung := canonicalEffortLadder[i]
+
+			d.mu.Lock()
+			latestOpts := cloneSessionConfigOptions(d.sessConfigs[providerSessionID])
+			d.mu.Unlock()
+
+			curOpt := opt
+			if latestOpt, latestFound := findThoughtConfigOption(latestOpts); latestFound && len(latestOpt.Options) > 0 {
+				curOpt = latestOpt
+			} else if len(latestOpts) > 0 {
+				return nil
+			}
+
+			stale := false
+			for _, v := range curOpt.Options {
+				if rejected[strings.ToLower(strings.TrimSpace(v.Value))] {
+					stale = true
 					break
 				}
 			}
-			d.sessConfigs[providerSessionID] = cur
+
+			cand, advertised := findOptionValue(curOpt.Options, rung)
+			if !advertised {
+				if !stale {
+					continue
+				}
+				cand = rung
+			}
+
+			if strings.EqualFold(strings.TrimSpace(curOpt.CurrentValue), strings.TrimSpace(cand)) {
+				d.mu.Lock()
+				d.effort = cand
+				d.mu.Unlock()
+				return nil
+			}
+
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			stepRes, stepErr := d.worker.SessionSetConfigOption(ctx, providerSessionID, curOpt.ID, cand)
+			if stepErr == nil {
+				d.recordAppliedEffort(providerSessionID, curOpt.ID, cand, stepRes)
+				return nil
+			}
+			if !isInvalidParamsRPCError(stepErr) {
+				return stepErr
+			}
+			rejected[strings.ToLower(strings.TrimSpace(cand))] = true
 		}
-		d.mu.Unlock()
 		return nil
 	}
 
@@ -574,6 +652,7 @@ func (d *acpStdioDriver) syncSessionModelAndMode(ctx context.Context, acpSID, mo
 			if err := d.worker.SessionSetModel(ctx, acpSID, targetModel); err != nil {
 				return err
 			}
+			d.cacheSessionMeta(acpSID)
 			d.mu.Lock()
 			if d.sessModels[acpSID] != nil {
 				d.sessModels[acpSID].CurrentModelID = targetModel

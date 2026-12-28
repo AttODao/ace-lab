@@ -41,6 +41,9 @@ func TestMain(m *testing.M) {
 	if os.Getenv("ACE_REAL_ACP_WIRE_HELPER") == "1" {
 		os.Exit(runRealACPWireHelperProcess())
 	}
+	if os.Getenv("ACE_STALE_EFFORT_ACP_HELPER") == "1" {
+		os.Exit(runStaleEffortACPHelperProcess())
+	}
 	tmpDir, err := os.MkdirTemp("", "ace-fake-acp-bin-*")
 	if err != nil {
 		if _, werr := fmt.Fprintf(os.Stderr, "mkdtemp: %v\n", err); werr != nil {
@@ -8725,6 +8728,467 @@ func TestMacroRunActionClearsLastToolFailedWhileListInspectPreserveNudge(t *test
 					t.Fatalf("%s nudge reason = %q, want edit verification message", tc.name, reason)
 				}
 			})
+		}
+	})
+}
+
+type staleEffortCaptureRecord struct {
+	Method string          `json:"method"`
+	Params json.RawMessage `json:"params,omitempty"`
+}
+
+func runStaleEffortACPHelperProcess() int {
+	capPath := os.Getenv("ACE_STALE_EFFORT_CAPTURE")
+	scenario := os.Getenv("ACE_STALE_EFFORT_SCENARIO")
+	const sessionID = "stale-effort-sess-1"
+
+	writeFrame := func(v any) error {
+		b, err := json.Marshal(v)
+		if err != nil {
+			return err
+		}
+		b = append(b, '\n')
+		_, err = os.Stdout.Write(b)
+		return err
+	}
+	replyResult := func(id json.RawMessage, result any) error {
+		resBytes, err := json.Marshal(result)
+		if err != nil {
+			return err
+		}
+		return writeFrame(WireMessage{JSONRPC: JSONRPCVersion, ID: id, Result: resBytes})
+	}
+	replyError := func(id json.RawMessage, code int, message string) error {
+		return writeFrame(WireMessage{JSONRPC: JSONRPCVersion, ID: id, Error: &RPCError{Code: code, Message: message}})
+	}
+	sendConfigUpdate := func(curVal string, levels []string) error {
+		optVals := make([]map[string]string, 0, len(levels))
+		for _, lvl := range levels {
+			optVals = append(optVals, map[string]string{"value": lvl, "name": lvl})
+		}
+		paramsBytes, err := json.Marshal(map[string]any{
+			"sessionId": sessionID,
+			"update": map[string]any{
+				"sessionUpdate": "config_option_update",
+				"configOptions": []map[string]any{{
+					"id":           "thought_level",
+					"category":     "thought_level",
+					"currentValue": curVal,
+					"options":      optVals,
+				}},
+			},
+		})
+		if err != nil {
+			return err
+		}
+		return writeFrame(WireMessage{JSONRPC: JSONRPCVersion, Method: "session/update", Params: paramsBytes})
+	}
+	recordCall := func(method string, params json.RawMessage) error {
+		if capPath == "" {
+			return nil
+		}
+		b, err := json.Marshal(staleEffortCaptureRecord{Method: method, Params: params})
+		if err != nil {
+			return err
+		}
+		b = append(b, '\n')
+		f, err := os.OpenFile(capPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+		if err != nil {
+			return err
+		}
+		_, werr := f.Write(b)
+		cerr := f.Close()
+		return errors.Join(werr, cerr)
+	}
+
+	activeModel := "gemini-4-neon"
+	scanner := bufio.NewScanner(os.Stdin)
+	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
+	for scanner.Scan() {
+		trimmed := bytes.TrimSpace(scanner.Bytes())
+		if len(trimmed) == 0 {
+			continue
+		}
+		var msg WireMessage
+		if err := json.Unmarshal(trimmed, &msg); err != nil {
+			return 2
+		}
+		if msg.Method == "" {
+			continue
+		}
+		if err := recordCall(msg.Method, msg.Params); err != nil {
+			return 3
+		}
+		switch msg.Method {
+		case "initialize":
+			if err := replyResult(msg.ID, map[string]any{"protocolVersion": ProtocolVersion, "agentCapabilities": map[string]any{}}); err != nil {
+				return 4
+			}
+		case "session/new":
+			curVal := "medium"
+			switch scenario {
+			case "async_update_on_32602":
+				curVal = "low"
+			case "fixed_effort":
+				curVal = ""
+			}
+			if err := replyResult(msg.ID, map[string]any{
+				"sessionId": sessionID,
+				"models": map[string]any{
+					"currentModelId": activeModel,
+					"availableModels": []map[string]string{
+						{"modelId": "gemini-4-neon", "name": "Gemini Neon"},
+						{"modelId": "gemini-4-carbon", "name": "Gemini Carbon"},
+						{"modelId": "fixed-effort-model", "name": "Fixed Effort"},
+						{"modelId": "error-on-high-model", "name": "Error On High"},
+					},
+				},
+				"modes": map[string]any{
+					"currentModeId":  "default",
+					"availableModes": []map[string]string{{"id": "default"}, {"id": "accept-edits"}, {"id": "plan"}},
+				},
+				"configOptions": []map[string]any{{
+					"id":           "thought_level",
+					"category":     "thought_level",
+					"currentValue": curVal,
+					"options": []map[string]string{
+						{"value": "low", "name": "Low"},
+						{"value": "medium", "name": "Medium"},
+						{"value": "high", "name": "High"},
+						{"value": "xhigh", "name": "XHigh"},
+					},
+				}},
+			}); err != nil {
+				return 5
+			}
+		case "session/set_model":
+			var p SessionSetModelParams
+			if err := json.Unmarshal(msg.Params, &p); err != nil {
+				return 6
+			}
+			activeModel = p.ModelID
+			if scenario == "emit_update_on_set_model" {
+				if err := sendConfigUpdate("medium", []string{"low", "medium", "high"}); err != nil {
+					return 7
+				}
+			}
+			if err := replyResult(msg.ID, map[string]any{}); err != nil {
+				return 8
+			}
+		case "session/set_mode":
+			if err := replyResult(msg.ID, map[string]any{}); err != nil {
+				return 9
+			}
+		case "session/set_config_option":
+			var p SessionSetConfigOptionParams
+			if err := json.Unmarshal(msg.Params, &p); err != nil {
+				return 10
+			}
+			switch scenario {
+			case "stale_carbon", "emit_update_on_set_model":
+				if activeModel == "gemini-4-carbon" && p.Value == "xhigh" {
+					if err := replyError(msg.ID, -32602, `Thinking level "xhigh" is not offered for model "Gemini Carbon"`); err != nil {
+						return 11
+					}
+					continue
+				}
+				if p.Value == "low" || p.Value == "medium" || p.Value == "high" || (activeModel == "gemini-4-neon" && p.Value == "xhigh") {
+					if err := replyResult(msg.ID, map[string]any{}); err != nil {
+						return 12
+					}
+				} else if err := replyError(msg.ID, -32602, fmt.Sprintf("invalid thinking level %q", p.Value)); err != nil {
+					return 13
+				}
+			case "async_update_on_32602":
+				if p.Value == "xhigh" {
+					if err := sendConfigUpdate("low", []string{"low", "medium"}); err != nil {
+						return 14
+					}
+					if err := replyError(msg.ID, -32602, `Thinking level "xhigh" is not offered for model "Gemini Carbon"`); err != nil {
+						return 15
+					}
+					continue
+				}
+				if p.Value == "low" || p.Value == "medium" {
+					if err := replyResult(msg.ID, map[string]any{}); err != nil {
+						return 16
+					}
+				} else if err := replyError(msg.ID, -32602, fmt.Sprintf("Thinking level %q is not offered for model", p.Value)); err != nil {
+					return 17
+				}
+			case "fixed_effort":
+				if err := replyError(msg.ID, -32602, fmt.Sprintf("Thinking level %q is not offered for model", p.Value)); err != nil {
+					return 18
+				}
+			case "internal_err_on_high":
+				switch p.Value {
+				case "xhigh":
+					if err := replyError(msg.ID, -32602, `Thinking level "xhigh" is not offered for model`); err != nil {
+						return 19
+					}
+				case "high":
+					if err := replyError(msg.ID, -32603, "upstream internal error"); err != nil {
+						return 20
+					}
+				default:
+					if err := replyResult(msg.ID, map[string]any{}); err != nil {
+						return 21
+					}
+				}
+			default:
+				if err := replyError(msg.ID, -32602, "unknown test scenario"); err != nil {
+					return 22
+				}
+			}
+		case "session/prompt":
+			if err := replyResult(msg.ID, map[string]any{"stopReason": "end_turn", "text": "ok"}); err != nil {
+				return 23
+			}
+		case "session/cancel":
+		}
+	}
+	if err := scanner.Err(); err != nil {
+		return 24
+	}
+	return 0
+}
+
+func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
+	readCapturedCalls := func(t *testing.T, capFile string) ([]SessionSetModelParams, []SessionSetConfigOptionParams) {
+		t.Helper()
+		data, err := os.ReadFile(capFile)
+		if err != nil {
+			t.Fatalf("read capture %s: %v", capFile, err)
+		}
+		var modelCalls []SessionSetModelParams
+		var cfgCalls []SessionSetConfigOptionParams
+		for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+			if line == "" {
+				continue
+			}
+			var rec staleEffortCaptureRecord
+			if err := json.Unmarshal([]byte(line), &rec); err != nil {
+				t.Fatalf("unmarshal capture record: %v", err)
+			}
+			switch rec.Method {
+			case "session/set_model":
+				var p SessionSetModelParams
+				if err := json.Unmarshal(rec.Params, &p); err != nil {
+					t.Fatalf("unmarshal set_model params: %v", err)
+				}
+				modelCalls = append(modelCalls, p)
+			case "session/set_config_option":
+				var p SessionSetConfigOptionParams
+				if err := json.Unmarshal(rec.Params, &p); err != nil {
+					t.Fatalf("unmarshal set_config_option params: %v", err)
+				}
+				cfgCalls = append(cfgCalls, p)
+			}
+		}
+		return modelCalls, cfgCalls
+	}
+
+	effortValues := func(calls []SessionSetConfigOptionParams) []string {
+		vals := make([]string, len(calls))
+		for i, c := range calls {
+			vals[i] = c.Value
+		}
+		return vals
+	}
+
+	registerHelperSession := func(t *testing.T, scenario, sid, modelID, effort string) (*WorkerManager, string) {
+		t.Helper()
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		store, bs := openACPStore(t, base, config.RealClock{})
+		seedSessionRow(t, store, sid, worktree, time.Now().Unix())
+		capFile := filepath.Join(base, scenario+"-capture.jsonl")
+
+		mgr := NewWorkerManager(WithStore(store), WithBlobStore(bs))
+		t.Cleanup(func() {
+			mgr.Shutdown(context.Background())
+		})
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID: sid,
+			EngineID:  "stale-effort-helper",
+			EngineSpec: config.EngineSpec{
+				Command: os.Args[0],
+				Env: map[string]string{
+					"ACE_STALE_EFFORT_ACP_HELPER": "1",
+					"ACE_STALE_EFFORT_SCENARIO":   scenario,
+					"ACE_STALE_EFFORT_CAPTURE":    capFile,
+				},
+			},
+			ModelID:      modelID,
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			Mode:         "act",
+			Effort:       effort,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+		return mgr, capFile
+	}
+
+	t.Run("stale_config_steps_down_to_high_and_rejects_non_canonical", func(t *testing.T) {
+		ctx := context.Background()
+		sid := "s-stale-effort-carbon"
+		mgr, capFile := registerHelperSession(t, "stale_carbon", sid, "gemini-4-carbon", "xhigh")
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "hello after model switch",
+		})
+		if err != nil {
+			t.Fatalf("RunTurn failed on stale-config model switch: %v", err)
+		}
+		if res.AssistantText != "ok" {
+			t.Fatalf("AssistantText = %q, want %q", res.AssistantText, "ok")
+		}
+		if gotEffort := mgr.CurrentSessionEffort(sid); gotEffort != "high" {
+			t.Fatalf("CurrentSessionEffort = %q, want %q", gotEffort, "high")
+		}
+
+		modelCalls, cfgCalls := readCapturedCalls(t, capFile)
+		if len(modelCalls) != 1 || modelCalls[0].ModelID != "gemini-4-carbon" {
+			t.Fatalf("set_model calls = %+v, want [gemini-4-carbon]", modelCalls)
+		}
+		if gotVals, wantVals := effortValues(cfgCalls), []string{"xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values = %v, want %v", gotVals, wantVals)
+		}
+		for _, c := range cfgCalls {
+			if c.ConfigID != "thought_level" {
+				t.Fatalf("configId = %q, want thought_level", c.ConfigID)
+			}
+		}
+
+		pidBefore := mgr.WorkerPID(sid)
+		if pidBefore <= 0 {
+			t.Fatalf("WorkerPID = %d, want > 0", pidBefore)
+		}
+
+		// Repeat SetEffort("xhigh") when CurrentValue is already "high" steps down and
+		// treats "high" as already satisfied without issuing a redundant "high" RPC.
+		if err := mgr.UpdateSessionEffort(ctx, sid, "xhigh"); err != nil {
+			t.Fatalf("UpdateSessionEffort(xhigh) repeat failed: %v", err)
+		}
+		if gotEffort := mgr.CurrentSessionEffort(sid); gotEffort != "high" {
+			t.Fatalf("CurrentSessionEffort after repeat xhigh = %q, want %q", gotEffort, "high")
+		}
+		_, cfgCallsRepeat := readCapturedCalls(t, capFile)
+		if gotVals, wantRepeat := effortValues(cfgCallsRepeat), []string{"xhigh", "high", "xhigh"}; !reflect.DeepEqual(gotVals, wantRepeat) {
+			t.Fatalf("set_config_option values after repeat xhigh = %v, want %v", gotVals, wantRepeat)
+		}
+
+		// Non-canonical invalid effort value must still fail closed with JSON-RPC -32602.
+		badErr := mgr.UpdateSessionEffort(ctx, sid, "invalid-effort")
+		var rpcErr *RPCError
+		if !errors.As(badErr, &rpcErr) || rpcErr.Code != -32602 {
+			t.Fatalf("UpdateSessionEffort(invalid-effort) err = %v, want RPCError(-32602)", badErr)
+		}
+		if gotPID := mgr.WorkerPID(sid); gotPID != pidBefore {
+			t.Fatalf("WorkerPID changed after invalid-effort rejection: got %d, want %d", gotPID, pidBefore)
+		}
+		_, cfgCallsAfterInvalid := readCapturedCalls(t, capFile)
+		if len(cfgCallsAfterInvalid) != len(cfgCallsRepeat) {
+			t.Fatalf("invalid-effort issued unexpected set_config_option RPC: %+v", cfgCallsAfterInvalid)
+		}
+	})
+
+	t.Run("config_option_update_during_set_model_avoids_32602", func(t *testing.T) {
+		ctx := context.Background()
+		sid := "s-sync-meta-carbon"
+		mgr, capFile := registerHelperSession(t, "emit_update_on_set_model", sid, "gemini-4-carbon", "xhigh")
+
+		if _, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "hello with config_option_update",
+		}); err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+		if gotEffort := mgr.CurrentSessionEffort(sid); gotEffort != "high" {
+			t.Fatalf("CurrentSessionEffort = %q, want %q", gotEffort, "high")
+		}
+		_, cfgCalls := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCalls), []string{"high"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values = %v, want %v (must clamp before wire)", gotVals, wantVals)
+		}
+	})
+
+	t.Run("async_config_option_update_during_stepdown_skips_unadvertised", func(t *testing.T) {
+		ctx := context.Background()
+		sid := "s-async-update-stepdown"
+		mgr, capFile := registerHelperSession(t, "async_update_on_32602", sid, "gemini-4-carbon", "xhigh")
+
+		if _, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "hello with async update",
+		}); err != nil {
+			t.Fatalf("RunTurn failed: %v", err)
+		}
+		if gotEffort := mgr.CurrentSessionEffort(sid); gotEffort != "medium" {
+			t.Fatalf("CurrentSessionEffort = %q, want %q", gotEffort, "medium")
+		}
+		_, cfgCalls := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCalls), []string{"xhigh", "medium"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values = %v, want %v", gotVals, wantVals)
+		}
+	})
+
+	t.Run("fixed_effort_model_all_rungs_32602_stays_usable", func(t *testing.T) {
+		ctx := context.Background()
+		sid := "s-fixed-effort-usable"
+		mgr, capFile := registerHelperSession(t, "fixed_effort", sid, "fixed-effort-model", "xhigh")
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "hello fixed effort",
+		})
+		if err != nil {
+			t.Fatalf("RunTurn failed on fixed-effort model: %v", err)
+		}
+		if res.AssistantText != "ok" {
+			t.Fatalf("AssistantText = %q, want %q", res.AssistantText, "ok")
+		}
+		_, cfgCalls := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCalls), []string{"xhigh", "high", "medium", "low"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values = %v, want %v", gotVals, wantVals)
+		}
+	})
+
+	t.Run("non_32602_error_on_stepdown_returned_immediately", func(t *testing.T) {
+		ctx := context.Background()
+		sid := "s-stepdown-internal-err"
+		mgr, capFile := registerHelperSession(t, "internal_err_on_high", sid, "error-on-high-model", "medium")
+
+		if _, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "warm session at medium",
+		}); err != nil {
+			t.Fatalf("warm RunTurn failed: %v", err)
+		}
+
+		err := mgr.UpdateSessionEffort(ctx, sid, "xhigh")
+		var rpcErr *RPCError
+		if !errors.As(err, &rpcErr) || rpcErr.Code != -32603 {
+			t.Fatalf("UpdateSessionEffort(xhigh) err = %v, want RPCError(-32603)", err)
+		}
+		_, cfgCalls := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCalls), []string{"xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values = %v, want %v (must stop on non--32602)", gotVals, wantVals)
+		}
+
+		canceledCtx, cancel := context.WithCancel(ctx)
+		cancel()
+		if cerr := mgr.UpdateSessionEffort(canceledCtx, sid, "xhigh"); !errors.Is(cerr, context.Canceled) {
+			t.Fatalf("UpdateSessionEffort(canceled) err = %v, want context.Canceled", cerr)
 		}
 	})
 }
