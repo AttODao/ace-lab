@@ -4,11 +4,13 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -892,4 +894,932 @@ func TestDenyGlobsMatchPreSymlinkAndResolvedPaths(t *testing.T) {
 	if err := broker.CheckShellCommand(sctx, "cat ./safe.txt"); err != nil {
 		t.Fatalf("positive CheckShellCommand safe.txt unexpectedly denied: %v", err)
 	}
+}
+
+func TestSkillsMountDirCheckPathAccessTriModal(t *testing.T) {
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+	root := t.TempDir()
+	wt := filepath.Join(root, "wt")
+	scratch := filepath.Join(root, "scratch", "s-general")
+	driverDir := filepath.Join(root, "drivers", "drv-1")
+	skillsMountDir := filepath.Join(driverDir, ".agents", "skills")
+	prefixCollisionDir := filepath.Join(driverDir, ".agents", "skills-evil")
+	realSkillsDir := filepath.Join(driverDir, ".agents", "real-skills")
+	symlinkSkillsMount := filepath.Join(driverDir, ".agents", "skills-link")
+	outsideDir := filepath.Join(root, "outside")
+
+	for _, d := range []string{
+		wt, scratch,
+		filepath.Join(skillsMountDir, "my-skill", "references"),
+		prefixCollisionDir,
+		filepath.Join(realSkillsDir, "my-skill"),
+		outsideDir,
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	for p, body := range map[string]string{
+		filepath.Join(skillsMountDir, "my-skill", "SKILL.md"):               "# Skill\n",
+		filepath.Join(skillsMountDir, "my-skill", "references", "guide.md"): "# Guide\n",
+		filepath.Join(skillsMountDir, "my-skill", "secrets.age"):            "ENCRYPTED\n",
+		filepath.Join(realSkillsDir, "my-skill", "SKILL.md"):                "# Real Skill\n",
+		filepath.Join(driverDir, "passthrough.json"):                        `{"ok":true}`,
+		filepath.Join(driverDir, ".agents", "hooks.json"):                   `{"hooks":[]}`,
+		filepath.Join(prefixCollisionDir, "leak.md"):                        "leak\n",
+		filepath.Join(outsideDir, "secret.txt"):                             "outside\n",
+		filepath.Join(homeDir, ".ssh", "id_ed25519"):                        "PRIVATE\n",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	for _, pair := range [][2]string{
+		{filepath.Join("references", "guide.md"), filepath.Join(skillsMountDir, "my-skill", "internal_guide_link")},
+		{filepath.Join(driverDir, "passthrough.json"), filepath.Join(skillsMountDir, "my-skill", "escape_passthrough")},
+		{filepath.Join("..", "..", "hooks.json"), filepath.Join(skillsMountDir, "my-skill", "escape_rel_hooks")},
+		{filepath.Join(outsideDir, "secret.txt"), filepath.Join(skillsMountDir, "my-skill", "escape_outside_file")},
+		{outsideDir, filepath.Join(skillsMountDir, "my-skill", "escape_outside_dir")},
+		{filepath.Join(homeDir, ".ssh", "id_ed25519"), filepath.Join(skillsMountDir, "my-skill", "escape_ssh_key")},
+		{"cycle_b", filepath.Join(skillsMountDir, "my-skill", "cycle_a")},
+		{"cycle_a", filepath.Join(skillsMountDir, "my-skill", "cycle_b")},
+		{realSkillsDir, symlinkSkillsMount},
+	} {
+		if err := os.Symlink(pair[0], pair[1]); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", pair[1], pair[0], err)
+		}
+	}
+
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir:   dataDir,
+			Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+		},
+		policy.WithConfigDir(cfgDir),
+		policy.WithHomeDir(homeDir),
+	)
+
+	projID := "demo"
+	modes := []struct {
+		name         string
+		sctx         policy.SessionContext
+		writeWantErr error
+		writeSubstr  string
+		projectless  bool
+	}{
+		{
+			name:         "act",
+			sctx:         policy.SessionContext{SessionID: "s-act", PrimaryProjectID: &projID, WorktreePath: wt, SkillsMountDir: skillsMountDir, Mode: "act", EditStrategyMode: "fuzzy_4stage"},
+			writeWantErr: policy.ErrPolicyDenied,
+			writeSubstr:  "read-only skills mount dir",
+		},
+		{
+			name:         "ask_plan",
+			sctx:         policy.SessionContext{SessionID: "s-plan", PrimaryProjectID: &projID, WorktreePath: wt, SkillsMountDir: skillsMountDir, Mode: "ask_plan", EditStrategyMode: "fuzzy_4stage"},
+			writeWantErr: policy.ErrReadOnlyMode,
+		},
+		{
+			name:         "read_only",
+			sctx:         policy.SessionContext{SessionID: "s-ro", PrimaryProjectID: &projID, WorktreePath: wt, SkillsMountDir: skillsMountDir, Mode: "act", EditStrategyMode: "read_only"},
+			writeWantErr: policy.ErrReadOnlyMode,
+		},
+		{
+			name:         "projectless",
+			sctx:         policy.SessionContext{SessionID: "s-gen", PrimaryProjectID: nil, WorktreePath: scratch, SkillsMountDir: skillsMountDir, Mode: "act", EditStrategyMode: "fuzzy_4stage"},
+			writeWantErr: policy.ErrPolicyDenied,
+			writeSubstr:  "read-only skills mount dir",
+			projectless:  true,
+		},
+		{
+			name:         "hard_locked",
+			sctx:         policy.SessionContext{SessionID: "s-lock", PrimaryProjectID: &projID, WorktreePath: wt, SkillsMountDir: skillsMountDir, Mode: "act", EditStrategyMode: "fuzzy_4stage", ConsecutiveGateFailures: 3},
+			writeWantErr: policy.ErrEditHardLocked,
+		},
+	}
+
+	allowedReads := []string{
+		filepath.Join(skillsMountDir, "my-skill", "SKILL.md"),
+		filepath.Join(skillsMountDir, "my-skill", "references", "guide.md"),
+		filepath.Join(skillsMountDir, "my-skill", "internal_guide_link"),
+	}
+	deniedWrites := []string{
+		filepath.Join(skillsMountDir, "my-skill", "SKILL.md"),
+		filepath.Join(skillsMountDir, "my-skill", "references", "guide.md"),
+		filepath.Join(skillsMountDir, "my-skill", "new-file.md"),
+		filepath.Join(skillsMountDir, "my-skill", "internal_guide_link"),
+	}
+	siblingAndTraversalPaths := []string{
+		filepath.Join(driverDir, "passthrough.json"),
+		filepath.Join(driverDir, ".agents", "hooks.json"),
+		skillsMountDir + "/../hooks.json",
+		skillsMountDir + "/../../passthrough.json",
+		skillsMountDir + "/my-skill/../../hooks.json",
+		filepath.Join(prefixCollisionDir, "leak.md"),
+	}
+	symlinkEscapes := []string{
+		filepath.Join(skillsMountDir, "my-skill", "escape_passthrough"),
+		filepath.Join(skillsMountDir, "my-skill", "escape_rel_hooks"),
+		filepath.Join(skillsMountDir, "my-skill", "escape_outside_file"),
+		filepath.Join(skillsMountDir, "my-skill", "escape_outside_dir", "secret.txt"),
+		filepath.Join(skillsMountDir, "my-skill", "escape_outside_dir", "nonexistent.txt"),
+	}
+
+	for _, m := range modes {
+		t.Run("mode_"+m.name, func(t *testing.T) {
+			for _, p := range allowedReads {
+				if err := broker.CheckPathAccess(m.sctx, p, policy.AccessRead); err != nil {
+					t.Fatalf("AccessRead(%q) unexpectedly denied: %v", p, err)
+				}
+			}
+			for _, p := range deniedWrites {
+				err := broker.CheckPathAccess(m.sctx, p, policy.AccessWrite)
+				if !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, m.writeWantErr) {
+					t.Fatalf("AccessWrite(%q) got err=%v, want ErrPolicyDenied + %v", p, err, m.writeWantErr)
+				}
+				if m.writeSubstr != "" && !strings.Contains(err.Error(), m.writeSubstr) {
+					t.Fatalf("AccessWrite(%q) err=%q missing %q", p, err.Error(), m.writeSubstr)
+				}
+			}
+			for _, p := range append(append([]string(nil), siblingAndTraversalPaths...), symlinkEscapes...) {
+				rerr := broker.CheckPathAccess(m.sctx, p, policy.AccessRead)
+				if !errors.Is(rerr, policy.ErrPolicyDenied) {
+					t.Fatalf("AccessRead(%q) got err=%v, want ErrPolicyDenied", p, rerr)
+				}
+				if m.projectless && !errors.Is(rerr, policy.ErrOutsideScratchBoundary) {
+					t.Fatalf("projectless AccessRead(%q) got err=%v, want ErrOutsideScratchBoundary", p, rerr)
+				}
+				if werr := broker.CheckPathAccess(m.sctx, p, policy.AccessWrite); !errors.Is(werr, policy.ErrPolicyDenied) {
+					t.Fatalf("AccessWrite(%q) got err=%v, want ErrPolicyDenied", p, werr)
+				}
+			}
+			for _, p := range []string{
+				filepath.Join(skillsMountDir, "my-skill", "secrets.age"),
+				filepath.Join(skillsMountDir, "my-skill", "escape_ssh_key"),
+			} {
+				for _, kind := range []policy.AccessKind{policy.AccessRead, policy.AccessWrite} {
+					err := broker.CheckPathAccess(m.sctx, p, kind)
+					if !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "deny glob") {
+						t.Fatalf("deny-glob inside skills mount (%q, kind=%v) got err=%v, want ErrPolicyDenied mentioning deny glob", p, kind, err)
+					}
+				}
+			}
+			cyclePath := filepath.Join(skillsMountDir, "my-skill", "cycle_a")
+			for _, kind := range []policy.AccessKind{policy.AccessRead, policy.AccessWrite} {
+				err := broker.CheckPathAccess(m.sctx, cyclePath, kind)
+				if !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "symlink loop") {
+					t.Fatalf("symlink cycle (%q, kind=%v) got err=%v, want ErrPolicyDenied mentioning symlink loop", cyclePath, kind, err)
+				}
+			}
+		})
+	}
+
+	t.Run("degenerate_and_symlinked_skills_mount_dir", func(t *testing.T) {
+		for _, badMount := range []string{"", "   ", ".", "/"} {
+			sctx := policy.SessionContext{SessionID: "s-degen", PrimaryProjectID: &projID, WorktreePath: wt, SkillsMountDir: badMount, Mode: "act"}
+			for _, p := range []string{filepath.Join(outsideDir, "secret.txt"), filepath.Join(driverDir, "passthrough.json")} {
+				if err := broker.CheckPathAccess(sctx, p, policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("SkillsMountDir=%q AccessRead(%q) got err=%v, want ErrPolicyDenied", badMount, p, err)
+				}
+			}
+		}
+		symCtx := policy.SessionContext{SessionID: "s-symmount", PrimaryProjectID: &projID, WorktreePath: wt, SkillsMountDir: symlinkSkillsMount, Mode: "act"}
+		skillFile := filepath.Join(symlinkSkillsMount, "my-skill", "SKILL.md")
+		if err := broker.CheckPathAccess(symCtx, skillFile, policy.AccessRead); err != nil {
+			t.Fatalf("symlinked SkillsMountDir AccessRead(%q) unexpectedly denied: %v", skillFile, err)
+		}
+		if err := broker.CheckPathAccess(symCtx, skillFile, policy.AccessWrite); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("symlinked SkillsMountDir AccessWrite(%q) got err=%v, want ErrPolicyDenied", skillFile, err)
+		}
+		if err := broker.CheckPathAccess(symCtx, symlinkSkillsMount+"/../hooks.json", policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("symlinked SkillsMountDir traversal got err=%v, want ErrPolicyDenied", err)
+		}
+	})
+}
+
+type macroTestFixture struct {
+	homeDir        string
+	dataDir        string
+	cfgDir         string
+	wt             string
+	scratch        string
+	linked         string
+	outsideDir     string
+	skillsMountDir string
+	broker         *policy.Broker
+	sctx           policy.SessionContext
+}
+
+func newMacroTestFixture(t *testing.T) macroTestFixture {
+	t.Helper()
+	homeDir, dataDir, cfgDir := isolateEnv(t)
+	root := t.TempDir()
+	wt := filepath.Join(root, "wt")
+	scratch := filepath.Join(root, "scratch", "s-gen")
+	linked := filepath.Join(root, "linked-repo")
+	outsideDir := filepath.Join(root, "outside")
+	skillsMountDir := filepath.Join(root, "drivers", "d1", ".agents", "skills")
+
+	for _, d := range []string{
+		filepath.Join(wt, "internal", "db"),
+		filepath.Join(wt, "internal", "policy"),
+		filepath.Join(wt, "docs"),
+		filepath.Join(wt, "sub"),
+		filepath.Join(wt, ".git", "hooks"),
+		filepath.Join(scratch, "internal", "db"),
+		filepath.Join(scratch, "internal", "policy"),
+		linked,
+		outsideDir,
+		filepath.Join(skillsMountDir, "my-skill"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	for p, body := range map[string]string{
+		filepath.Join(wt, "internal", "db", "db.go"):          "package db\n",
+		filepath.Join(wt, "internal", "policy", "sample.go"):  "package policy\n",
+		filepath.Join(wt, "docs", "o'reilly.md"):              "# Note\n",
+		filepath.Join(wt, "secrets.age"):                      "AGE\n",
+		filepath.Join(wt, "sub", "prod.keystore"):             "KEYSTORE\n",
+		filepath.Join(wt, ".git", "config"):                   "[core]\n",
+		filepath.Join(wt, ".git", "hooks", "pre-commit"):      "#!/bin/sh\n",
+		filepath.Join(linked, "lib.go"):                       "package linked\n",
+		filepath.Join(skillsMountDir, "my-skill", "SKILL.md"): "# Skill\n",
+		filepath.Join(outsideDir, "secret.txt"):               "OUTSIDE\n",
+		filepath.Join(homeDir, ".ssh", "id_ed25519"):          "PRIVATE\n",
+		filepath.Join(cfgDir, "config.toml"):                  "listen_addr = \"127.0.0.1:8790\"\n",
+		filepath.Join(dataDir, "db", "core.db"):               "sqlite\n",
+	} {
+		if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+			t.Fatalf("write %s: %v", p, err)
+		}
+	}
+
+	for _, pair := range [][2]string{
+		{outsideDir, filepath.Join(wt, "escape_dir")},
+		{filepath.Join(outsideDir, "secret.txt"), filepath.Join(wt, "escape_file")},
+		{filepath.Join(homeDir, ".ssh"), filepath.Join(wt, "ssh_link")},
+		{outsideDir, filepath.Join(wt, "escape_pkg")},
+		{filepath.Join(homeDir, ".ssh"), filepath.Join(wt, "ssh_pkg")},
+	} {
+		if err := os.Symlink(pair[0], pair[1]); err != nil {
+			t.Fatalf("symlink %s -> %s: %v", pair[1], pair[0], err)
+		}
+	}
+
+	broker := policy.NewBroker(
+		&config.DaemonConfig{
+			DataDir:   dataDir,
+			Approvals: config.ApprovalsConfig{DenyGlobs: config.DefaultDenyGlobs},
+		},
+		policy.WithConfigDir(cfgDir),
+		policy.WithHomeDir(homeDir),
+	)
+	projID := "demo"
+	return macroTestFixture{
+		homeDir:        homeDir,
+		dataDir:        dataDir,
+		cfgDir:         cfgDir,
+		wt:             wt,
+		scratch:        scratch,
+		linked:         linked,
+		outsideDir:     outsideDir,
+		skillsMountDir: skillsMountDir,
+		broker:         broker,
+		sctx: policy.SessionContext{
+			SessionID:          "s-macro",
+			PrimaryProjectID:   &projID,
+			WorktreePath:       wt,
+			LinkedProjectPaths: []string{linked},
+			SkillsMountDir:     skillsMountDir,
+			Mode:               "act",
+			EditStrategyMode:   "fuzzy_4stage",
+		},
+	}
+}
+
+func TestMacroTemplateAndRenderValidationPositiveControls(t *testing.T) {
+	f := newMacroTestFixture(t)
+
+	cases := []struct {
+		name          string
+		tmpl          string
+		params        []policy.MacroParamSpec
+		args          map[string]string
+		macroReadOnly bool
+		wantRendered  string
+	}{
+		{
+			name:          "go_test_race_pkg",
+			tmpl:          "go test -race {{pkg}}",
+			params:        []policy.MacroParamSpec{{Name: "pkg", Kind: "pkg_glob", Required: true}},
+			args:          map[string]string{"pkg": "./internal/db/..."},
+			macroReadOnly: true,
+			wantRendered:  "go test -race './internal/db/...'",
+		},
+		{
+			name: "go_test_run_ident_pkg",
+			tmpl: "go test -run {{test_ident}} {{pkg}}",
+			params: []policy.MacroParamSpec{
+				{Name: "test_ident", Kind: "ident", Required: true},
+				{Name: "pkg", Kind: "pkg_glob", Required: true},
+			},
+			args:          map[string]string{"test_ident": "TestSmoke/sub-1", "pkg": "./internal/db/..."},
+			macroReadOnly: true,
+			wantRendered:  "go test -run 'TestSmoke/sub-1' './internal/db/...'",
+		},
+		{
+			name:          "rg_glob_rel_path_pattern",
+			tmpl:          "rg --glob={{rel_path}} foo",
+			params:        []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}},
+			args:          map[string]string{"rel_path": "internal/policy/*.go"},
+			macroReadOnly: true,
+			wantRendered:  "rg --glob='internal/policy/*.go' foo",
+		},
+		{
+			name:          "rg_glob_rel_path_file",
+			tmpl:          "rg --glob={{rel_path}} foo",
+			params:        []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}},
+			args:          map[string]string{"rel_path": "internal/policy/sample.go"},
+			macroReadOnly: true,
+			wantRendered:  "rg --glob='internal/policy/sample.go' foo",
+		},
+		{
+			name:          "nix_flake_check_no_params",
+			tmpl:          "nix flake check",
+			params:        nil,
+			args:          nil,
+			macroReadOnly: true,
+			wantRendered:  "nix flake check",
+		},
+		{
+			name: "defaults_int_and_pkg_glob",
+			tmpl: "go test -count {{count}} {{pkg}}",
+			params: []policy.MacroParamSpec{
+				{Name: "count", Kind: "int", Required: false, Default: "2"},
+				{Name: "pkg", Kind: "pkg_glob", Required: false, Default: "./internal/db/..."},
+			},
+			args:          nil,
+			macroReadOnly: true,
+			wantRendered:  "go test -count '2' './internal/db/...'",
+		},
+		{
+			name:          "read_only_git_log",
+			tmpl:          "git log -n {{n}}",
+			params:        []policy.MacroParamSpec{{Name: "n", Kind: "int", Required: true}},
+			args:          map[string]string{"n": "5"},
+			macroReadOnly: true,
+			wantRendered:  "git log -n '5'",
+		},
+		{
+			name:          "read_only_git_status",
+			tmpl:          "git status --short",
+			params:        nil,
+			args:          nil,
+			macroReadOnly: true,
+			wantRendered:  "git status --short",
+		},
+		{
+			name:          "rel_path_with_embedded_single_quote",
+			tmpl:          "rg --glob={{rel_path}} foo",
+			params:        []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}},
+			args:          map[string]string{"rel_path": "docs/o'reilly.md"},
+			macroReadOnly: true,
+			wantRendered:  `rg --glob='docs/o'\''reilly.md' foo`,
+		},
+	}
+
+	sessionVariants := []struct {
+		name string
+		sctx policy.SessionContext
+	}{
+		{"act", f.sctx},
+		{"ask_plan", func() policy.SessionContext { c := f.sctx; c.Mode = "ask_plan"; return c }()},
+		{"read_only", func() policy.SessionContext { c := f.sctx; c.EditStrategyMode = "read_only"; return c }()},
+		{"projectless", func() policy.SessionContext {
+			c := f.sctx
+			c.PrimaryProjectID = nil
+			c.WorktreePath = f.scratch
+			return c
+		}()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := policy.ValidateMacroTemplateStep(tc.tmpl, tc.params); err != nil {
+				t.Fatalf("ValidateMacroTemplateStep(%q) unexpectedly failed: %v", tc.tmpl, err)
+			}
+			for _, sv := range sessionVariants {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, sv.sctx, tc.tmpl, tc.params, tc.args, tc.macroReadOnly)
+				if err != nil {
+					t.Fatalf("mode=%s RenderAndValidateMacroStep(%q) failed: %v", sv.name, tc.tmpl, err)
+				}
+				if got != tc.wantRendered {
+					t.Fatalf("mode=%s rendered = %q, want %q", sv.name, got, tc.wantRendered)
+				}
+			}
+		})
+	}
+
+	// Verify embedded single-quote rendering lexes back to exact literal words with zero expansions/operators.
+	tokens, err := policy.LexShell(`rg --glob='docs/o'\''reilly.md' foo`)
+	if err != nil {
+		t.Fatalf("LexShell single-quote escaped render failed: %v", err)
+	}
+	wantWords := []string{"rg", "--glob=docs/o'reilly.md", "foo"}
+	if len(tokens) != len(wantWords) {
+		t.Fatalf("lexed %d tokens %+v, want %d words %v", len(tokens), tokens, len(wantWords), wantWords)
+	}
+	for i, w := range wantWords {
+		if tokens[i].Kind != policy.TokWord || tokens[i].Value != w {
+			t.Fatalf("token[%d] = (%v, %q), want (TokWord, %q)", i, tokens[i].Kind, tokens[i].Value, w)
+		}
+	}
+
+	// Mutating macro succeeds in act mode for worktree targets, and denies read-only roots (linked/skills) while read-only macro allows them.
+	mutParams := []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}}
+	gotMut, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "gofmt -w {{rel_path}}", mutParams, map[string]string{"rel_path": "internal/policy/sample.go"}, false)
+	if err != nil {
+		t.Fatalf("mutating macro in act mode unexpectedly denied: %v", err)
+	}
+	if gotMut != "gofmt -w 'internal/policy/sample.go'" {
+		t.Fatalf("mutating rendered = %q, want %q", gotMut, "gofmt -w 'internal/policy/sample.go'")
+	}
+	for _, roPath := range []string{
+		filepath.Join(f.linked, "lib.go"),
+		filepath.Join(f.skillsMountDir, "my-skill", "SKILL.md"),
+	} {
+		if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "cat {{rel_path}}", mutParams, map[string]string{"rel_path": roPath}, true); err != nil {
+			t.Fatalf("read-only macro reading %q unexpectedly denied: %v", roPath, err)
+		}
+		if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "gofmt -w {{rel_path}}", mutParams, map[string]string{"rel_path": roPath}, false); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("mutating macro targeting read-only root %q got err=%v, want ErrPolicyDenied", roPath, err)
+		}
+	}
+}
+
+func TestMacroTemplateAdversarialRejections(t *testing.T) {
+	f := newMacroTestFixture(t)
+	identParam := []policy.MacroParamSpec{{Name: "p", Kind: "ident", Required: true}}
+	validArg := map[string]string{"p": "safeval"}
+
+	t.Run("quoted_and_escaped_placeholders", func(t *testing.T) {
+		templates := []struct {
+			name string
+			tmpl string
+		}{
+			{"single_quoted", "go test -run '{{p}}' ./internal/db/..."},
+			{"double_quoted", `go test -run "{{p}}" ./internal/db/...`},
+			{"flag_single_quoted", "rg --glob='{{p}}' foo"},
+			{"flag_double_quoted", `rg --glob="{{p}}" foo`},
+			{"embedded_in_single_quotes", "rg 'prefix {{p}} suffix' foo"},
+			{"embedded_in_double_quotes", `rg "prefix {{p}} suffix" foo`},
+			{"escaped_inside_double_quotes", `rg "\{{p}}" foo`},
+			{"backslash_prefixed", `rg \{{p}} foo`},
+			{"unclosed_single_quote", "go test '{{p}}"},
+			{"unclosed_double_quote", `go test "{{p}}`},
+			{"trailing_backslash", `go test {{p}} \`},
+		}
+		for _, tc := range templates {
+			t.Run(tc.name, func(t *testing.T) {
+				if err := policy.ValidateMacroTemplateStep(tc.tmpl, identParam); !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrMacroTemplateInvalid) {
+					t.Fatalf("ValidateMacroTemplateStep(%q) got err=%v, want ErrPolicyDenied + ErrMacroTemplateInvalid", tc.tmpl, err)
+				}
+				if got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tc.tmpl, identParam, validArg, true); got != "" || !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrMacroTemplateInvalid) {
+					t.Fatalf("RenderAndValidateMacroStep(%q) got (%q, %v), want empty + ErrPolicyDenied + ErrMacroTemplateInvalid", tc.tmpl, got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("dangerous_flag_prefixes", func(t *testing.T) {
+		dangerousPrefixes := []string{
+			"--exec=",
+			"--exec-path=",
+			"--eval=",
+			"--pre=",
+			"--output=",
+			"--out=",
+			"--git-dir=",
+			"--work-tree=",
+			"--config-env=",
+			"--upload-pack=",
+			"--receive-pack=",
+		}
+		for _, prefix := range dangerousPrefixes {
+			tmpl := "mytool " + prefix + "{{p}}"
+			t.Run(strings.Trim(prefix, "-="), func(t *testing.T) {
+				if err := policy.ValidateMacroTemplateStep(tmpl, identParam); !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrMacroTemplateInvalid) {
+					t.Fatalf("ValidateMacroTemplateStep(%q) got err=%v, want ErrPolicyDenied + ErrMacroTemplateInvalid", tmpl, err)
+				}
+				if got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tmpl, identParam, validArg, true); got != "" || !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrMacroTemplateInvalid) {
+					t.Fatalf("RenderAndValidateMacroStep(%q) got (%q, %v), want empty + ErrPolicyDenied + ErrMacroTemplateInvalid", tmpl, got, err)
+				}
+			})
+		}
+	})
+
+	t.Run("malformed_templates_and_param_specs", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			tmpl    string
+			params  []policy.MacroParamSpec
+			wantErr error
+		}{
+			{"empty_template", "", nil, policy.ErrMacroTemplateInvalid},
+			{"whitespace_template", "   \t  ", nil, policy.ErrMacroTemplateInvalid},
+			{"undeclared_placeholder", "go test {{missing}}", identParam, policy.ErrMacroTemplateInvalid},
+			{"empty_placeholder", "go test {{}}", identParam, policy.ErrMacroTemplateInvalid},
+			{"space_in_placeholder", "go test {{bad name}}", identParam, policy.ErrMacroTemplateInvalid},
+			{"non_flag_prefix", "go test prefix{{p}}", identParam, policy.ErrMacroTemplateInvalid},
+			{"short_flag_prefix", "go test -f={{p}}", identParam, policy.ErrMacroTemplateInvalid},
+			{"uppercase_flag_prefix", "go test --UPPER={{p}}", identParam, policy.ErrMacroTemplateInvalid},
+			{"trailing_suffix_after_placeholder", "go test {{p}}suffix", identParam, policy.ErrMacroTemplateInvalid},
+			{"raw_cmd_sub_in_template", "go test $(id)", nil, policy.ErrMacroTemplateInvalid},
+			{"raw_backtick_in_template", "go test `id`", nil, policy.ErrMacroTemplateInvalid},
+			{"raw_braced_var_in_template", "go test ${IFS}", nil, policy.ErrMacroTemplateInvalid},
+			{"raw_env_var_in_template", "go test $HOME", nil, policy.ErrMacroTemplateInvalid},
+			{"raw_proc_sub_in_template", "cat <(id)", nil, policy.ErrMacroTemplateInvalid},
+			{"invalid_param_name_dash", "go test {{p}}", []policy.MacroParamSpec{{Name: "-bad", Kind: "ident"}}, policy.ErrMacroTemplateInvalid},
+			{"duplicate_param_name", "go test {{p}}", []policy.MacroParamSpec{{Name: "p", Kind: "ident"}, {Name: "p", Kind: "int"}}, policy.ErrMacroTemplateInvalid},
+			{"unknown_param_kind", "go test {{p}}", []policy.MacroParamSpec{{Name: "p", Kind: "string"}}, policy.ErrMacroTemplateInvalid},
+			{"invalid_default_syntax", "go test {{p}}", []policy.MacroParamSpec{{Name: "p", Kind: "int", Default: "abc"}}, policy.ErrMacroTemplateInvalid},
+			{"default_with_newline", "go test {{p}}", []policy.MacroParamSpec{{Name: "p", Kind: "rel_path", Default: "a\nb"}}, policy.ErrMacroTemplateInvalid},
+			{"default_flag_injection", "go test {{p}}", []policy.MacroParamSpec{{Name: "p", Kind: "ident", Default: "--help"}}, policy.ErrMacroFlagInjection},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				err := policy.ValidateMacroTemplateStep(tc.tmpl, tc.params)
+				if !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrMacroTemplateInvalid) || !errors.Is(err, tc.wantErr) {
+					t.Fatalf("ValidateMacroTemplateStep(%q) got err=%v, want ErrPolicyDenied + ErrMacroTemplateInvalid + %v", tc.tmpl, err, tc.wantErr)
+				}
+				if got, rerr := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tc.tmpl, tc.params, nil, true); got != "" || !errors.Is(rerr, policy.ErrPolicyDenied) || !errors.Is(rerr, tc.wantErr) {
+					t.Fatalf("RenderAndValidateMacroStep(%q) got (%q, %v), want empty + ErrPolicyDenied + %v", tc.tmpl, got, rerr, tc.wantErr)
+				}
+			})
+		}
+	})
+}
+
+func TestMacroRenderAdversarialArgInjectionAndPathEscapes(t *testing.T) {
+	f := newMacroTestFixture(t)
+
+	t.Run("flag_injection_all_kinds", func(t *testing.T) {
+		targets := []struct {
+			name string
+			tmpl string
+			kind string
+		}{
+			{"ident", "go test -run {{p}} ./internal/db/...", "ident"},
+			{"int", "go test -count {{p}} ./internal/db/...", "int"},
+			{"pkg_glob", "go test -race {{p}}", "pkg_glob"},
+			{"rel_path", "cat {{p}}", "rel_path"},
+			{"flag_rel_path", "rg --glob={{p}} foo", "rel_path"},
+		}
+		badFlags := []string{"-exec=sh", "--help", "-rf", "--config=/etc/passwd", "-"}
+		for _, tgt := range targets {
+			params := []policy.MacroParamSpec{{Name: "p", Kind: tgt.kind, Required: true}}
+			for _, flagVal := range badFlags {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tgt.tmpl, params, map[string]string{"p": flagVal}, true)
+				if got != "" || !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrMacroFlagInjection) {
+					t.Fatalf("kind=%s arg=%q got (%q, %v), want empty + ErrPolicyDenied + ErrMacroFlagInjection", tgt.name, flagVal, got, err)
+				}
+			}
+		}
+	})
+
+	t.Run("shell_injection_in_args", func(t *testing.T) {
+		basePayloads := []string{
+			"$(id)",
+			"`id`",
+			"${IFS}",
+			"; rm -rf /",
+			"foo\nbar",
+			"foo\rbar",
+			"foo\x00bar",
+		}
+		typedChecks := []struct {
+			name     string
+			tmpl     string
+			kind     string
+			payloads []string
+		}{
+			{
+				name: "ident",
+				tmpl: "go test -run {{p}} ./internal/db/...",
+				kind: "ident",
+				payloads: append(append([]string(nil), basePayloads...),
+					"TestA$(id)", "TestA`id`", "TestA${IFS}", "TestA; rm -rf /", "TestA\nrm -rf /", "TestA\x00id"),
+			},
+			{
+				name:     "int",
+				tmpl:     "go test -count {{p}} ./internal/db/...",
+				kind:     "int",
+				payloads: append(append([]string(nil), basePayloads...), "1$(id)", "1; rm -rf /", "1\n2", "1\x002"),
+			},
+			{
+				name: "pkg_glob",
+				tmpl: "go test -race {{p}}",
+				kind: "pkg_glob",
+				payloads: append(append([]string(nil), basePayloads...),
+					"./internal/$(id)", "./internal/`id`", "./internal/${IFS}", "./internal/; rm -rf /", "./internal/\nid", "./internal/\x00id"),
+			},
+			{
+				name:     "rel_path_control_chars",
+				tmpl:     "rg --glob={{p}} foo",
+				kind:     "rel_path",
+				payloads: []string{"foo\nbar", "foo\rbar", "foo\x00bar", "internal/policy/sample.go\nrm -rf /", "internal/policy/sample.go\x00"},
+			},
+		}
+		for _, tc := range typedChecks {
+			params := []policy.MacroParamSpec{{Name: "p", Kind: tc.kind, Required: true}}
+			for _, payload := range tc.payloads {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tc.tmpl, params, map[string]string{"p": payload}, true)
+				if got != "" || !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("kind=%s payload=%q got (%q, %v), want empty + ErrPolicyDenied", tc.name, payload, got, err)
+				}
+			}
+		}
+	})
+
+	t.Run("rel_path_symlink_escape_and_deny_globs_pre_render", func(t *testing.T) {
+		// Prove CheckShellCommand alone does not reject non-deny-glob parent traversal in --config=...,
+		// demonstrating RenderAndValidateMacroStep enforces CheckPathAccess pre-render.
+		if err := f.broker.CheckShellCommand(f.sctx, "mytool --config='../../etc/passwd'"); err != nil {
+			t.Fatalf("expected baseline CheckShellCommand to allow non-deny-glob flag value: %v", err)
+		}
+
+		params := []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}}
+		templates := []string{"cat {{rel_path}}", "mytool --config={{rel_path}}"}
+
+		denyGlobPaths := []string{
+			"secrets.age",
+			"sub/prod.keystore",
+			"~/.ssh/id_ed25519",
+			"/run/secrets/token",
+			"ssh_link/id_ed25519",
+		}
+		boundaryPaths := []string{
+			"../../etc/passwd",
+			"/etc/passwd",
+			"escape_file",
+			"escape_dir/secret.txt",
+			"escape_dir/nonexistent.txt",
+			".git/config",
+			".git/hooks/pre-commit",
+			filepath.Join(f.dataDir, "db", "core.db"),
+			filepath.Join(f.cfgDir, "config.toml"),
+		}
+		for _, tmpl := range templates {
+			for _, p := range denyGlobPaths {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tmpl, params, map[string]string{"rel_path": p}, true)
+				if got != "" || !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "deny glob") {
+					t.Fatalf("tmpl=%q rel_path=%q got (%q, %v), want empty + ErrPolicyDenied mentioning deny glob", tmpl, p, got, err)
+				}
+			}
+			for _, p := range boundaryPaths {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tmpl, params, map[string]string{"rel_path": p}, true)
+				if got != "" || !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("tmpl=%q rel_path=%q got (%q, %v), want empty + ErrPolicyDenied", tmpl, p, got, err)
+				}
+			}
+		}
+	})
+
+	t.Run("pkg_glob_symlink_escape_and_deny_globs_pre_render", func(t *testing.T) {
+		params := []policy.MacroParamSpec{{Name: "pkg", Kind: "pkg_glob", Required: true}}
+		templates := []string{"go test -race {{pkg}}", "go test --coverpkg={{pkg}} ./internal/db/..."}
+		denyGlobPkgs := []string{
+			"./ssh_pkg/...",
+			"./secrets.age/...",
+			"./sub/prod.keystore/...",
+		}
+		boundaryPkgs := []string{
+			"./escape_pkg/...",
+			"../../etc/passwd",
+			"./../outside/...",
+			"./internal/../../outside/...",
+			"/etc/...",
+			"./.git/hooks/...",
+		}
+		for _, tmpl := range templates {
+			for _, pkg := range denyGlobPkgs {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tmpl, params, map[string]string{"pkg": pkg}, true)
+				if got != "" || !errors.Is(err, policy.ErrPolicyDenied) || !strings.Contains(err.Error(), "deny glob") {
+					t.Fatalf("tmpl=%q pkg=%q got (%q, %v), want empty + ErrPolicyDenied mentioning deny glob", tmpl, pkg, got, err)
+				}
+			}
+			for _, pkg := range boundaryPkgs {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, tmpl, params, map[string]string{"pkg": pkg}, true)
+				if got != "" || !errors.Is(err, policy.ErrPolicyDenied) {
+					t.Fatalf("tmpl=%q pkg=%q got (%q, %v), want empty + ErrPolicyDenied", tmpl, pkg, got, err)
+				}
+			}
+		}
+	})
+
+	t.Run("nil_broker_missing_unknown_and_empty_args", func(t *testing.T) {
+		params := []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}}
+		if _, err := policy.RenderAndValidateMacroStep(nil, f.sctx, "nix flake check", nil, nil, true); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("nil broker got err=%v, want ErrPolicyDenied", err)
+		}
+		if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "cat {{rel_path}}", params, nil, true); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("missing required arg got err=%v, want ErrPolicyDenied", err)
+		}
+		if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "cat {{rel_path}}", params, map[string]string{"rel_path": "internal/policy/sample.go", "extra": "1"}, true); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("unknown extra arg got err=%v, want ErrPolicyDenied", err)
+		}
+		if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "cat {{rel_path}}", params, map[string]string{"rel_path": ""}, true); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("empty rel_path got err=%v, want ErrPolicyDenied", err)
+		}
+		optNoDefault := []policy.MacroParamSpec{{Name: "p", Kind: "ident", Required: false}}
+		if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "go test -run {{p}} ./internal/db/...", optNoDefault, nil, true); !errors.Is(err, policy.ErrPolicyDenied) {
+			t.Fatalf("missing optional arg without default got err=%v, want ErrPolicyDenied", err)
+		}
+	})
+}
+
+func TestMacroRenderReadOnlyEnforcementAndConcurrency(t *testing.T) {
+	f := newMacroTestFixture(t)
+
+	t.Run("mutating_macro_denied_in_read_only_session_modes", func(t *testing.T) {
+		roSessions := []struct {
+			name string
+			sctx policy.SessionContext
+		}{
+			{"ask_plan", func() policy.SessionContext { c := f.sctx; c.Mode = "ask_plan"; return c }()},
+			{"read_only_strategy", func() policy.SessionContext { c := f.sctx; c.EditStrategyMode = "read_only"; return c }()},
+			{"both_read_only", func() policy.SessionContext {
+				c := f.sctx
+				c.Mode = "ask_plan"
+				c.EditStrategyMode = "read_only"
+				return c
+			}()},
+		}
+		macros := []struct {
+			name   string
+			tmpl   string
+			params []policy.MacroParamSpec
+			args   map[string]string
+		}{
+			{
+				name:   "mutating_gofmt",
+				tmpl:   "gofmt -w {{rel_path}}",
+				params: []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}},
+				args:   map[string]string{"rel_path": "internal/policy/sample.go"},
+			},
+			{
+				name:   "benign_cmd_marked_mutating",
+				tmpl:   "go test -race {{pkg}}",
+				params: []policy.MacroParamSpec{{Name: "pkg", Kind: "pkg_glob", Required: true}},
+				args:   map[string]string{"pkg": "./internal/db/..."},
+			},
+		}
+		for _, rs := range roSessions {
+			for _, m := range macros {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, rs.sctx, m.tmpl, m.params, m.args, false)
+				if got != "" || !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrMacroMutatingInReadOnlyMode) {
+					t.Fatalf("session=%s macro=%s got (%q, %v), want empty + ErrPolicyDenied + ErrMacroMutatingInReadOnlyMode", rs.name, m.name, got, err)
+				}
+			}
+		}
+
+		// 3-strike hard lock and replan required block mutating shell commands in mutating macros.
+		relParams := []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}}
+		relArgs := map[string]string{"rel_path": "internal/policy/sample.go"}
+		lockedCtx := f.sctx
+		lockedCtx.ConsecutiveGateFailures = 3
+		if _, err := policy.RenderAndValidateMacroStep(f.broker, lockedCtx, "rm {{rel_path}}", relParams, relArgs, false); !errors.Is(err, policy.ErrEditHardLocked) {
+			t.Fatalf("hard-locked mutating macro got err=%v, want ErrEditHardLocked", err)
+		}
+		replanCtx := f.sctx
+		replanCtx.ReplanRequired = true
+		if _, err := policy.RenderAndValidateMacroStep(f.broker, replanCtx, "rm {{rel_path}}", relParams, relArgs, false); !errors.Is(err, policy.ErrReplanRequired) {
+			t.Fatalf("replan-required mutating macro got err=%v, want ErrReplanRequired", err)
+		}
+	})
+
+	t.Run("read_only_macro_blocks_mutating_git_interpreters_and_redirection", func(t *testing.T) {
+		// Ensure BlockShellFileMutation=false on SessionContext does not bypass macroReadOnly=true.
+		actCtx := f.sctx
+		actCtx.BlockShellFileMutation = false
+		askCtx := actCtx
+		askCtx.Mode = "ask_plan"
+		roStratCtx := actCtx
+		roStratCtx.EditStrategyMode = "read_only"
+
+		strictReadOnlyBlocked := []string{
+			"git commit -m 'bad'",
+			"git commit",
+			"git -C . commit -m 'bypass'",
+			"env git commit -m 'wrap'",
+			"git status && git commit -m 'chain'",
+			"git push",
+			"git push origin main",
+			"git branch -D feature",
+			"git branch new-branch",
+			"git add .",
+			"git tag v1.0.0",
+			"git reset --hard HEAD",
+			"python3 script.py",
+			"python3.12 -c 'print(1)'",
+			"node script.js",
+			"nodejs script.js",
+			"bash -c 'echo hi'",
+			"sh -c 'git status'",
+			"env bash -c 'echo hi'",
+			"ruby script.rb",
+			"perl script.pl",
+			"awk '{print}' internal/policy/sample.go",
+			"sed 's/a/b/' internal/policy/sample.go",
+		}
+		for _, cmd := range strictReadOnlyBlocked {
+			for _, sc := range []policy.SessionContext{actCtx, askCtx, roStratCtx} {
+				got, err := policy.RenderAndValidateMacroStep(f.broker, sc, cmd, nil, nil, true)
+				if got != "" || !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrMacroMutatingInReadOnlyMode) {
+					t.Fatalf("mode=%s/%s read-only macro %q got (%q, %v), want empty + ErrPolicyDenied + ErrMacroMutatingInReadOnlyMode",
+						sc.Mode, sc.EditStrategyMode, cmd, got, err)
+				}
+			}
+		}
+
+		shellMutBlocked := []string{
+			"echo hi > file",
+			"echo hi >> file",
+			"echo hi | tee file",
+			"rm internal/policy/sample.go",
+			"touch newfile.txt",
+			"cp internal/policy/sample.go copy.go",
+		}
+		for _, cmd := range shellMutBlocked {
+			if got, err := policy.RenderAndValidateMacroStep(f.broker, actCtx, cmd, nil, nil, true); got != "" || !errors.Is(err, policy.ErrPolicyDenied) {
+				t.Fatalf("act read-only macro %q got (%q, %v), want empty + ErrPolicyDenied", cmd, got, err)
+			}
+			for _, sc := range []policy.SessionContext{askCtx, roStratCtx} {
+				if got, err := policy.RenderAndValidateMacroStep(f.broker, sc, cmd, nil, nil, true); got != "" || !errors.Is(err, policy.ErrPolicyDenied) || !errors.Is(err, policy.ErrReadOnlyMode) {
+					t.Fatalf("mode=%s/%s read-only macro %q got (%q, %v), want empty + ErrPolicyDenied + ErrReadOnlyMode",
+						sc.Mode, sc.EditStrategyMode, cmd, got, err)
+				}
+			}
+		}
+	})
+
+	t.Run("concurrent_skills_mount_and_macro_validation_race_free", func(t *testing.T) {
+		const workers = 16
+		const iters = 20
+		startCh := make(chan struct{})
+		errCh := make(chan error, workers)
+		pkgParams := []policy.MacroParamSpec{{Name: "pkg", Kind: "pkg_glob", Required: true}}
+		relParams := []policy.MacroParamSpec{{Name: "rel_path", Kind: "rel_path", Required: true}}
+		skillFile := filepath.Join(f.skillsMountDir, "my-skill", "SKILL.md")
+
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-startCh
+				for i := 0; i < iters; i++ {
+					if err := f.broker.CheckPathAccess(f.sctx, skillFile, policy.AccessRead); err != nil {
+						errCh <- fmt.Errorf("skill read: %w", err)
+						return
+					}
+					if err := f.broker.CheckPathAccess(f.sctx, skillFile, policy.AccessWrite); !errors.Is(err, policy.ErrPolicyDenied) {
+						errCh <- fmt.Errorf("skill write got %v, want ErrPolicyDenied", err)
+						return
+					}
+					if err := f.broker.CheckPathAccess(f.sctx, f.skillsMountDir+"/../hooks.json", policy.AccessRead); !errors.Is(err, policy.ErrPolicyDenied) {
+						errCh <- fmt.Errorf("skill traversal got %v, want ErrPolicyDenied", err)
+						return
+					}
+					got, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "go test -race {{pkg}}", pkgParams, map[string]string{"pkg": "./internal/db/..."}, true)
+					if err != nil || got != "go test -race './internal/db/...'" {
+						errCh <- fmt.Errorf("valid macro got (%q, %v)", got, err)
+						return
+					}
+					if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "go test -race {{pkg}}", pkgParams, map[string]string{"pkg": "--help"}, true); !errors.Is(err, policy.ErrMacroFlagInjection) {
+						errCh <- fmt.Errorf("flag injection got %v, want ErrMacroFlagInjection", err)
+						return
+					}
+					if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "mytool --config={{rel_path}}", relParams, map[string]string{"rel_path": "secrets.age"}, true); !errors.Is(err, policy.ErrPolicyDenied) {
+						errCh <- fmt.Errorf("deny glob rel_path got %v, want ErrPolicyDenied", err)
+						return
+					}
+					if _, err := policy.RenderAndValidateMacroStep(f.broker, f.sctx, "git push", nil, nil, true); !errors.Is(err, policy.ErrMacroMutatingInReadOnlyMode) {
+						errCh <- fmt.Errorf("read-only git push got %v, want ErrMacroMutatingInReadOnlyMode", err)
+						return
+					}
+				}
+			}()
+		}
+		close(startCh)
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("concurrent policy check failed: %v", err)
+		}
+	})
 }
