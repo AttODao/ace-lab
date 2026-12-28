@@ -970,6 +970,9 @@ func (s *Server) handlePatchSession(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
+	if req.AttentionState != nil {
+		s.publishSessionUpdated(id, "attention_state", nowUnix)
+	}
 	projMap, _, err := s.loadProjectMap(ctx)
 	if err != nil {
 		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
@@ -1004,6 +1007,7 @@ func (s *Server) handleDeleteSession(w http.ResponseWriter, r *http.Request) {
 		}
 		cleanupCancel()
 	}
+	s.publishSessionUpdated(id, "deleted", s.clock.Now().Unix())
 
 	if err := s.removeSessionScratchDir(id); err != nil {
 		s.reportErr(err)

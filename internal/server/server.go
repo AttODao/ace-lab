@@ -1276,11 +1276,16 @@ func (s *Server) publishSettingsUpdated(cur config.UserSettings, rev int64, nowU
 		return
 	}
 	effWarm, _, _ := s.effectiveConcurrencyFor(cur)
+	warmWorkers := 0
+	if s.acp != nil {
+		warmWorkers = s.acp.ActiveWarmWorkers()
+	}
 	payloadBytes, err := json.Marshal(map[string]any{
 		"revision":           rev,
 		"settings":           cur,
 		"default_chat_model": s.defaultChatModelView(cur),
 		"max_warm_workers":   effWarm,
+		"warm_workers":       warmWorkers,
 	})
 	if err != nil {
 		s.reportErr(fmt.Errorf("server: marshal settings_updated payload: %w", err))
@@ -1290,6 +1295,28 @@ func (s *Server) publishSettingsUpdated(cur config.UserSettings, rev int64, nowU
 		Seq:       0,
 		Kind:      "settings_updated",
 		Summary:   "Settings updated.",
+		Payload:   string(payloadBytes),
+		CreatedAt: nowUnix,
+	})
+}
+
+func (s *Server) publishSessionUpdated(sessionID, reason string, nowUnix int64) {
+	if s.bus == nil {
+		return
+	}
+	payloadBytes, err := json.Marshal(map[string]any{
+		"reason": reason,
+	})
+	if err != nil {
+		s.reportErr(fmt.Errorf("server: marshal session_updated payload: %w", err))
+		return
+	}
+	s.bus.Publish(notify.Event{
+		Seq:       0,
+		SessionID: sessionID,
+		Layer:     1,
+		Kind:      "session_updated",
+		Summary:   "Session updated.",
 		Payload:   string(payloadBytes),
 		CreatedAt: nowUnix,
 	})

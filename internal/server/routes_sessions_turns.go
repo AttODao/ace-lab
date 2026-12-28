@@ -2325,6 +2325,8 @@ func (s *Server) handleStopSession(w http.ResponseWriter, r *http.Request) {
 		}); eerr != nil {
 			s.reportErr(eerr)
 		}
+	} else {
+		s.publishSessionUpdated(id, "stopped", nowUnix)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"stopped":    true,
@@ -2586,6 +2588,9 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+	}
+	if len(activeSessions) == 0 && len(remainingSessions) == 0 && warmWorkers > 0 {
+		s.publishSessionUpdated("", "stop_all", nowUnix)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"stopped":         true,
