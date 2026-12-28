@@ -463,10 +463,16 @@ for (const k of htmlKeys) {
 		".flow-builder-card.kind-exec",
 		".flow-builder-card.kind-select",
 		".flow-builder-row",
+		".settings-retention-ctrl",
+		".settings-hours-input",
+		".settings-unit",
 	} {
 		if !strings.Contains(cleanCSS, fbSel) {
-			t.Fatalf("app.css missing required Flow Composer selector %s", fbSel)
+			t.Fatalf("app.css missing required selector %s", fbSel)
 		}
+	}
+	if len(extractMediaBlocks(cleanCSS, "(max-width: 720px)")) == 0 {
+		t.Fatal("app.css missing responsive @media (max-width: 720px) block for retention controls")
 	}
 	if !strings.Contains(cleanCSS, "body.is-resizing iframe") || !strings.Contains(cleanCSS, "pointer-events: none") {
 		t.Fatal("app.css must disable iframe pointer-events while resizing splitters")
@@ -7458,6 +7464,37 @@ Object.defineProperty(settingsHost, 'innerHTML', {
       settingsShellNode = makeEl('', 'div');
       settingsNavNode = makeEl('', 'nav');
       settingsContentNode = makeEl('', 'div');
+      let settingsContentRawHTML = '';
+      const syncRetentionInputsFromHTML = (html) => {
+        const inpRe = /<input\b[^>]*id="(settings-retention-[^"]+)"[^>]*>/g;
+        let m;
+        while ((m = inpRe.exec(html)) !== null) {
+          const tagStr = m[0];
+          const inpId = m[1];
+          const inp = makeEl(inpId, 'input');
+          const attrVal = (name) => {
+            const am = new RegExp(name + '="([^"]*)"').exec(tagStr);
+            return am ? am[1] : '';
+          };
+          inp.value = attrVal('value');
+          inp.dataset = {
+            settingsRetentionField: attrVal('data-settings-retention-field'),
+            min: attrVal('data-min'),
+            max: attrVal('data-max'),
+            allowZero: attrVal('data-allow-zero')
+          };
+          elements.set(inpId, inp);
+        }
+      };
+      Object.defineProperty(settingsContentNode, 'innerHTML', {
+        configurable: true,
+        enumerable: true,
+        get() { return settingsContentRawHTML; },
+        set(v) {
+          settingsContentRawHTML = String(v || '');
+          syncRetentionInputsFromHTML(settingsContentRawHTML);
+        }
+      });
 
       const navStart = settingsHostRawHTML.indexOf('<nav class="settings-nav"');
       const navEnd = settingsHostRawHTML.indexOf('</nav>');
@@ -7637,6 +7674,10 @@ let fixtureSettings = {
   max_warm_workers: 0,
   light_concurrency: 0,
   heavy_concurrency: 0,
+  flow_session_retention_hours: 0,
+  flow_node_retention_hours: 0,
+  flow_node_auto_dismiss_hours: 0,
+  session_auto_archive_hours: 0,
   feature_models: {}
 };
 let settingsRevision = 3;
@@ -7645,11 +7686,19 @@ let staleSettingsRespOverride = null;
 const defaultWarmWorkers = 3;
 const defaultLightConc = 4;
 const defaultHeavyConc = 1;
+const defaultFlowSessionRet = 72;
+const defaultFlowNodeRet = 168;
+const defaultFlowAutoDismiss = 24;
+const defaultSessionAutoArchive = 0;
 
 function buildSettingsResp() {
   const effWarm = fixtureSettings.max_warm_workers > 0 ? fixtureSettings.max_warm_workers : defaultWarmWorkers;
   const effLight = fixtureSettings.light_concurrency > 0 ? fixtureSettings.light_concurrency : defaultLightConc;
   const effHeavy = fixtureSettings.heavy_concurrency > 0 ? fixtureSettings.heavy_concurrency : defaultHeavyConc;
+  const effFlowSessionRet = fixtureSettings.flow_session_retention_hours > 0 ? fixtureSettings.flow_session_retention_hours : defaultFlowSessionRet;
+  const effFlowNodeRet = fixtureSettings.flow_node_retention_hours > 0 ? fixtureSettings.flow_node_retention_hours : defaultFlowNodeRet;
+  const effFlowAutoDismiss = fixtureSettings.flow_node_auto_dismiss_hours > 0 ? fixtureSettings.flow_node_auto_dismiss_hours : defaultFlowAutoDismiss;
+  const effSessionAutoArchive = fixtureSettings.session_auto_archive_hours > 0 ? fixtureSettings.session_auto_archive_hours : defaultSessionAutoArchive;
   const baseChat = { engine_id: 'eng-1', model_id: 'model-a', display_name: 'Model A', behavior_profile_id: 'prof-a', effort: 'high' };
   return {
     settings: cloneObj(fixtureSettings),
@@ -7675,7 +7724,15 @@ function buildSettingsResp() {
       default_heavy_concurrency: defaultHeavyConc,
       effective_max_warm_workers: effWarm,
       effective_light_concurrency: effLight,
-      effective_heavy_concurrency: effHeavy
+      effective_heavy_concurrency: effHeavy,
+      default_flow_session_retention_hours: defaultFlowSessionRet,
+      default_flow_node_retention_hours: defaultFlowNodeRet,
+      default_flow_node_auto_dismiss_hours: defaultFlowAutoDismiss,
+      default_session_auto_archive_hours: defaultSessionAutoArchive,
+      effective_flow_session_retention_hours: effFlowSessionRet,
+      effective_flow_node_retention_hours: effFlowNodeRet,
+      effective_flow_node_auto_dismiss_hours: effFlowAutoDismiss,
+      effective_session_auto_archive_hours: effSessionAutoArchive
     }
   };
 }
@@ -7882,6 +7939,8 @@ async function flush(ticks = 16) {
   const clickView = (view) => clickHandlers.forEach(fn => fn({
     target: { closest: (sel) => sel === '[data-view]' ? { dataset: { view }, classList: { contains: (c) => c === 'rail-btn' } } : null }
   }));
+  const changeHandlers = listeners.change || [];
+  const fireChange = (target) => changeHandlers.forEach(fn => fn({ target }));
 
   // 1. Thinking trace Japanese wording verification in I18N.ja and rendered Settings view.
   assert.strictEqual(
@@ -8075,6 +8134,130 @@ async function flush(ticks = 16) {
   assert.strictEqual(AceLab.state.workersSummary.max_warm, 3, 'state.workersSummary.max_warm restored to default 3');
   assert.strictEqual(getEl('top-workers-label').textContent, '1/3', '#top-workers-label restored to 1/3');
   assert(!settingsHost.innerHTML.includes('data-action="settings-reset-concurrency" data-field="max_warm_workers"'), 'reset max_warm_workers hides reset button');
+
+  // 4b. Retention & Auto-Cleanup Settings UI:
+  //     - Verify all 4 retention rows render in #settings-sec-system with default provenance hints in EN and JA.
+  //     - Verify 0 reset buttons when all 4 fields are at defaults (0).
+  //     - Verify valid changes dispatch exact PATCH /api/v1/settings payloads, update provenance, and toggle reset button.
+  //     - Verify session_auto_archive_hours supports setting 168 and disabling back to 0.
+  //     - Verify invalid/out-of-range inputs dispatch 0 PATCH requests, show an error toast, and restore valid input value.
+  //     - Verify clicking settings-reset-retention dispatches { [field]: 0 } and hides reset button.
+  const extractSystemSection = (html) => {
+    const start = html.indexOf('id="settings-sec-system"');
+    assert(start >= 0, 'rendered settings HTML must contain #settings-sec-system');
+    const end = html.indexOf('</section>', start);
+    return end > start ? html.slice(start, end) : html.slice(start);
+  };
+  const enSystemHTML = extractSystemSection(settingsHost.innerHTML);
+  for (const field of [
+    'flow_session_retention_hours',
+    'flow_node_retention_hours',
+    'flow_node_auto_dismiss_hours',
+    'session_auto_archive_hours'
+  ]) {
+    assert(enSystemHTML.includes('data-retention-row="' + field + '"'), '#settings-sec-system renders retention row ' + field);
+    assert(enSystemHTML.includes('id="settings-retention-' + field + '"'), '#settings-sec-system renders input for ' + field);
+  }
+  assert(enSystemHTML.includes('Retention &amp; Auto-Cleanup'), 'EN #settings-sec-system includes Retention & Auto-Cleanup group heading');
+  assert(enSystemHTML.includes('Default: 72h (3d)'), 'EN flow_session_retention_hours default provenance shows 72h (3d)');
+  assert(enSystemHTML.includes('Default: 168h (7d)'), 'EN flow_node_retention_hours default provenance shows 168h (7d)');
+  assert(enSystemHTML.includes('Default: 24h (1d)'), 'EN flow_node_auto_dismiss_hours default provenance shows 24h (1d)');
+  assert(enSystemHTML.includes('Default: Off'), 'EN session_auto_archive_hours default provenance shows Off');
+  assert(!enSystemHTML.includes('data-action="settings-reset-retention"'), 'no retention reset buttons shown when all 4 fields are at default 0');
+  assert.strictEqual(getEl('settings-retention-flow_session_retention_hours').value, '72', 'default input value for flow_session_retention_hours is 72');
+  assert.strictEqual(getEl('settings-retention-flow_node_retention_hours').value, '168', 'default input value for flow_node_retention_hours is 168');
+  assert.strictEqual(getEl('settings-retention-flow_node_auto_dismiss_hours').value, '24', 'default input value for flow_node_auto_dismiss_hours is 24');
+  assert.strictEqual(getEl('settings-retention-session_auto_archive_hours').value, '0', 'default input value for session_auto_archive_hours is 0');
+
+  // Verify Japanese (ui_language: 'ja') rendering of all 4 default retention provenance hints.
+  clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'ja' });
+  await flush(16);
+  const jaSystemHTML = extractSystemSection(settingsHost.innerHTML);
+  assert(jaSystemHTML.includes('保持期間と自動クリーンアップ'), 'JA #settings-sec-system includes localized retention group heading');
+  assert(jaSystemHTML.includes('既定: 72時間 (3日)'), 'JA flow_session_retention_hours default provenance shows 72時間 (3日)');
+  assert(jaSystemHTML.includes('既定: 168時間 (7日)'), 'JA flow_node_retention_hours default provenance shows 168時間 (7日)');
+  assert(jaSystemHTML.includes('既定: 24時間 (1日)'), 'JA flow_node_auto_dismiss_hours default provenance shows 24時間 (1日)');
+  assert(jaSystemHTML.includes('既定: オフ'), 'JA session_auto_archive_hours default provenance shows オフ');
+  assert(!jaSystemHTML.includes('data-action="settings-reset-retention"'), 'JA default retention rows render zero reset buttons');
+
+  // Switch back to EN for subsequent exact assertions.
+  clickAction({ action: 'settings-set-field', field: 'ui_language', val: 'en' });
+  await flush(16);
+
+  // Change flow_session_retention_hours to '48' -> 1 PATCH { flow_session_retention_hours: 48 }, shows 48h (2d), renders reset button.
+  const patchesBeforeRetFlowSess = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  const flowSessInp = getEl('settings-retention-flow_session_retention_hours');
+  flowSessInp.value = '48';
+  fireChange(flowSessInp);
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(allPatches.length, patchesBeforeRetFlowSess + 1, 'flow_session_retention_hours change dispatches 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { flow_session_retention_hours: 48 }, 'flow_session_retention_hours PATCH sends { flow_session_retention_hours: 48 }');
+  assert.strictEqual(AceLab.state.settings.flow_session_retention_hours, 48, 'state.settings.flow_session_retention_hours updated to 48');
+  const afterFlowSessHTML = extractSystemSection(settingsHost.innerHTML);
+  assert(afterFlowSessHTML.includes('Overridden: 48h (2d) · Default: 72h (3d)'), 'overridden flow_session_retention_hours displays 48h (2d) provenance');
+  assert(afterFlowSessHTML.includes('data-action="settings-reset-retention" data-field="flow_session_retention_hours"'), 'overridden flow_session_retention_hours renders reset button');
+  assert.strictEqual(getEl('settings-retention-flow_session_retention_hours').value, '48', 're-rendered flow_session_retention_hours input has value 48');
+
+  // Change session_auto_archive_hours to '168', then back to '0' (disabling it).
+  const patchesBeforeArchiveOn = allPatches.length;
+  const archiveInp = getEl('settings-retention-session_auto_archive_hours');
+  archiveInp.value = '168';
+  fireChange(archiveInp);
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(allPatches.length, patchesBeforeArchiveOn + 1, 'session_auto_archive_hours=168 dispatches 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { session_auto_archive_hours: 168 }, 'session_auto_archive_hours PATCH sends { session_auto_archive_hours: 168 }');
+  assert.strictEqual(AceLab.state.settings.session_auto_archive_hours, 168, 'state.settings.session_auto_archive_hours updated to 168');
+  assert(extractSystemSection(settingsHost.innerHTML).includes('Overridden: 168h (7d) · Default: Off'), 'overridden session_auto_archive_hours displays 168h (7d)');
+  assert(extractSystemSection(settingsHost.innerHTML).includes('data-action="settings-reset-retention" data-field="session_auto_archive_hours"'), 'overridden session_auto_archive_hours renders reset button');
+
+  const patchesBeforeArchiveOff = allPatches.length;
+  const archiveInp2 = getEl('settings-retention-session_auto_archive_hours');
+  archiveInp2.value = '0';
+  fireChange(archiveInp2);
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(allPatches.length, patchesBeforeArchiveOff + 1, 'session_auto_archive_hours=0 dispatches 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { session_auto_archive_hours: 0 }, 'session_auto_archive_hours=0 PATCH sends { session_auto_archive_hours: 0 }');
+  assert.strictEqual(AceLab.state.settings.session_auto_archive_hours, 0, 'state.settings.session_auto_archive_hours disabled back to 0');
+  assert(!extractSystemSection(settingsHost.innerHTML).includes('data-action="settings-reset-retention" data-field="session_auto_archive_hours"'), 'disabled session_auto_archive_hours hides reset button');
+
+  // Out-of-range and non-integer inputs on flow_node_retention_hours (min=1, max=2160, current=168):
+  // each must dispatch 0 PATCH requests, show an error toast, and restore valid value '168'.
+  const toastEl = getEl('toast');
+  for (const badVal of ['0', '-5', '99999', 'abc', '']) {
+    const patchesBeforeBad = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+    toastEl.innerHTML = '';
+    toastEl.classList.remove('err', 'show');
+    const nodeRetInp = getEl('settings-retention-flow_node_retention_hours');
+    nodeRetInp.value = badVal;
+    fireChange(nodeRetInp);
+    await flush(10);
+    assert.strictEqual(
+      calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length,
+      patchesBeforeBad,
+      'invalid flow_node_retention_hours value ' + JSON.stringify(badVal) + ' must dispatch 0 PATCH requests'
+    );
+    assert.strictEqual(toastEl.classList.contains('err'), true, 'invalid value ' + JSON.stringify(badVal) + ' sets error toast class .err');
+    assert.strictEqual(toastEl.classList.contains('show'), true, 'invalid value ' + JSON.stringify(badVal) + ' displays toast .show');
+    assert(toastEl.innerHTML.includes('1') && toastEl.innerHTML.includes('2160'), 'error toast reports valid range 1..2160 for ' + JSON.stringify(badVal));
+    assert.strictEqual(getEl('settings-retention-flow_node_retention_hours').value, '168', 'invalid value ' + JSON.stringify(badVal) + ' restores valid input value 168');
+    assert.strictEqual(AceLab.state.settings.flow_node_retention_hours, 0, 'invalid value ' + JSON.stringify(badVal) + ' leaves state.settings.flow_node_retention_hours unchanged');
+  }
+
+  // Click settings-reset-retention on flow_session_retention_hours -> dispatches { flow_session_retention_hours: 0 } and hides reset button.
+  const patchesBeforeRetReset = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  clickAction({ action: 'settings-reset-retention', field: 'flow_session_retention_hours' });
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(allPatches.length, patchesBeforeRetReset + 1, 'settings-reset-retention dispatches 1 PATCH');
+  assert.deepStrictEqual(JSON.parse(allPatches[allPatches.length - 1].body), { flow_session_retention_hours: 0 }, 'settings-reset-retention PATCH sends { flow_session_retention_hours: 0 }');
+  assert.strictEqual(AceLab.state.settings.flow_session_retention_hours, 0, 'state.settings.flow_session_retention_hours reset to 0');
+  const afterRetResetHTML = extractSystemSection(settingsHost.innerHTML);
+  assert(!afterRetResetHTML.includes('data-action="settings-reset-retention"'), 'reset flow_session_retention_hours hides reset button');
+  assert(afterRetResetHTML.includes('Default: 72h (3d)') && !afterRetResetHTML.includes('Overridden:'), 'reset flow_session_retention_hours restores default provenance');
+  assert.strictEqual(getEl('settings-retention-flow_session_retention_hours').value, '72', 'reset flow_session_retention_hours restores input value 72');
 
   // WS settings_updated with max_warm_workers: 6 updates state.workersSummary.max_warm === 6 and #top-workers-label without calling bootstrap.
   clickView('chat');
@@ -8867,14 +9050,14 @@ async function flush(ticks = 12) {
     }
   }
 
-  // 1c. All-Active (only running / queued / unresolved failed / unresolved infra_error).
+  // 1c. All-Active (genuinely active nodes only: running / unblocked queued).
   const allActiveRun = {
     id: 'f-all-active', title: 'All Active', status: 'running', created_at: 30,
     nodes: [
       { id: 'a1', kind: 'agent', wave_index: 1, title: 'RunA', status: 'running', resolution_state: 'unresolved' },
-      { id: 'a2', kind: 'exec', wave_index: 1, title: 'FailUnres', status: 'failed', resolution_state: 'unresolved' },
+      { id: 'a2', kind: 'exec', wave_index: 1, title: 'RunB', status: 'running', resolution_state: 'unresolved' },
       { id: 'a3', kind: 'exec', wave_index: 2, title: 'QueuedB', status: 'queued', resolution_state: 'unresolved' },
-      { id: 'a4', kind: 'agent', wave_index: 2, title: 'InfraUnres', status: 'infra_error', resolution_state: 'unresolved' }
+      { id: 'a4', kind: 'agent', wave_index: 2, title: 'QueuedC', status: 'queued', resolution_state: 'unresolved' }
     ],
     edges: [
       { from: 'a1', to: 'a3' },
@@ -8887,8 +9070,12 @@ async function flush(ticks = 12) {
     assert.strictEqual(l.interEdges.length, 0, 'all-active layout has 0 interEdges');
     assert(l.nowAnchor !== null, 'all-active layout produces non-null nowAnchor');
     assert.strictEqual(l.nodes.length, 4, 'all-active layout places all 4 active nodes');
+    for (const trk of l.tracks) {
+      assert.strictEqual(trk.hasZone1, true, 'all-active track ' + trk.id + ' hasZone1 === true');
+    }
     for (const pn of l.nodes) {
       assert.strictEqual(pn.zone, 1, 'all-active node ' + pn.id + ' must be in Zone 1');
+      assert.strictEqual(pn.isBlocked, false, 'all-active node ' + pn.id + ' is not blocked');
       assert(pn.col >= 0, 'all-active node ' + pn.id + ' col must be >= 0');
       if (!compact) {
         assert(pn.x - l.nowAnchor.x >= 40, 'desktop all-active node ' + pn.id + ' strictly RIGHT of NOW with >= 40px clearance');
@@ -8903,7 +9090,51 @@ async function flush(ticks = 12) {
     }
   }
 
-  // 1d. Mixed (Zone 0 + Zone 1 + forward topological closure: done/skipped/canceled descendants of active nodes forced into Zone 1).
+  // 1c-failed. Unresolved failed, unresolved infra_error, and their blocked queued downstream nodes stay in Zone 0.
+  const failedBlockedRun = {
+    id: 'f-failed-blocked', title: 'Failed & Blocked Zone 0', status: 'failed', created_at: 35,
+    nodes: [
+      { id: 'fb1', kind: 'exec', wave_index: 1, title: 'FailUnres', status: 'failed', resolution_state: 'unresolved' },
+      { id: 'fb2', kind: 'agent', wave_index: 1, title: 'InfraUnres', status: 'infra_error', resolution_state: 'unresolved' },
+      { id: 'fb3', kind: 'agent', wave_index: 2, title: 'BlockedAfterFail', status: 'queued', resolution_state: 'unresolved' },
+      { id: 'fb4', kind: 'exec', wave_index: 2, title: 'BlockedAfterInfra', status: 'queued', resolution_state: 'unresolved' }
+    ],
+    edges: [
+      { from: 'fb1', to: 'fb3' },
+      { from: 'fb2', to: 'fb4' }
+    ]
+  };
+  for (const compact of [false, true]) {
+    const l = AceLab.computeUnifiedFlowLayout([failedBlockedRun], { compact, viewportWidth: compact ? 412 : 1000, viewportHeight: 600 });
+    assert(l.nowAnchor !== null, 'failed/blocked layout produces non-null nowAnchor');
+    assert.strictEqual(l.nodes.length, 4, 'failed/blocked layout places all 4 nodes');
+    assert.strictEqual(l.tracks.length, 2, 'failed/blocked layout decomposes into 2 tracks');
+    for (const trk of l.tracks) {
+      assert.strictEqual(trk.hasZone1, false, 'failed/blocked track ' + trk.id + ' must have hasZone1 === false');
+      assert.strictEqual(trk.hasFailed, true, 'failed/blocked track ' + trk.id + ' must have hasFailed === true');
+    }
+    for (const pn of l.nodes) {
+      assert.strictEqual(pn.zone, 0, 'failed/blocked node ' + pn.id + ' must be in Zone 0 (never lingering in Zone 1)');
+      assert(pn.col <= -1, 'failed/blocked node ' + pn.id + ' col must be <= -1');
+      if (!compact) {
+        assert(l.nowAnchor.x - pn.right >= 40, 'desktop failed/blocked node ' + pn.id + ' strictly LEFT of NOW with >= 40px clearance');
+      } else {
+        assert(l.nowAnchor.y - pn.bottom >= 28, 'mobile failed/blocked node ' + pn.id + ' strictly ABOVE NOW with >= 28px clearance');
+      }
+    }
+    assert.strictEqual(l.nodesByKey['f-failed-blocked:fb3'].isBlocked, true, 'fb3 downstream of failed fb1 is blocked');
+    assert.strictEqual(l.nodesByKey['f-failed-blocked:fb4'].isBlocked, true, 'fb4 downstream of infra_error fb2 is blocked');
+    for (const e of l.intraEdges) {
+      const s = l.nodesByKey[e.runId + ':' + e.from];
+      const d = l.nodesByKey[e.runId + ':' + e.to];
+      assert(s.zone <= d.zone, 'failed/blocked edge ' + e.from + '->' + e.to + ' satisfies s.zone <= d.zone');
+      if (!compact) assert(s.right < d.x, 'desktop failed/blocked edge ' + e.from + '->' + e.to + ' strictly L->R');
+      else assert(s.bottom < d.y, 'mobile failed/blocked edge ' + e.from + '->' + e.to + ' strictly T->B');
+    }
+  }
+
+  // 1d. Mixed (Zone 0 + Zone 1 + forward topological closure: done/skipped descendants of active nodes forced into Zone 1;
+  //     failed/canceled/blocked-queued nodes stay in Zone 0; unblocked queued child of done node sits in Zone 1).
   const mixedClosureRun = {
     id: 'f-mixed', title: 'Mixed Forward Closure', status: 'running', created_at: 40,
     nodes: [
@@ -8913,9 +9144,10 @@ async function flush(ticks = 12) {
       { id: 'm3', kind: 'exec', wave_index: 4, title: 'M3 DoneDesc', status: 'done', resolution_state: 'unresolved' },
       { id: 'm4', kind: 'agent', wave_index: 5, title: 'M4 SkipDesc', status: 'skipped', resolution_state: 'unresolved' },
       { id: 'm5', kind: 'exec', wave_index: 2, title: 'M5 AckFail', status: 'failed', resolution_state: 'acked' },
-      { id: 'm6', kind: 'agent', wave_index: 3, title: 'M6 Queued', status: 'queued', resolution_state: 'unresolved' },
+      { id: 'm6', kind: 'agent', wave_index: 3, title: 'M6 BlockedQueued', status: 'queued', resolution_state: 'unresolved' },
       { id: 'm7', kind: 'exec', wave_index: 3, title: 'M7 UnresFail', status: 'failed', resolution_state: 'unresolved' },
-      { id: 'm8', kind: 'agent', wave_index: 4, title: 'M8 CancelDesc', status: 'canceled', resolution_state: 'unresolved' }
+      { id: 'm8', kind: 'agent', wave_index: 4, title: 'M8 CancelDesc', status: 'canceled', resolution_state: 'unresolved' },
+      { id: 'm9', kind: 'agent', wave_index: 3, title: 'M9 UnblockedQueued', status: 'queued', resolution_state: 'unresolved' }
     ],
     edges: [
       { from: 'm0', to: 'm1' },
@@ -8925,16 +9157,19 @@ async function flush(ticks = 12) {
       { from: 'm0', to: 'm5' },
       { from: 'm5', to: 'm6' },
       { from: 'm1', to: 'm7' },
-      { from: 'm7', to: 'm8' }
+      { from: 'm7', to: 'm8' },
+      { from: 'm1', to: 'm9' }
     ]
   };
-  const expectedZ0 = new Set(['m0', 'm1', 'm5']);
-  const expectedZ1 = new Set(['m2', 'm3', 'm4', 'm6', 'm7', 'm8']);
+  const expectedZ0 = new Set(['m0', 'm1', 'm5', 'm6', 'm7', 'm8']);
+  const expectedZ1 = new Set(['m2', 'm3', 'm4', 'm9']);
   for (const compact of [false, true]) {
     const l = AceLab.computeUnifiedFlowLayout([mixedClosureRun], { compact, viewportWidth: compact ? 412 : 1280, viewportHeight: 600 });
     assert.strictEqual(l.clusters.length, 0, 'mixed layout has 0 clusters');
     assert.strictEqual(l.interEdges.length, 0, 'mixed layout has 0 interEdges');
     assert(l.nowAnchor !== null, 'mixed layout has non-null nowAnchor');
+    assert.strictEqual(l.nodesByKey['f-mixed:m6'].isBlocked, true, 'm6 downstream of acked-failed m5 is blocked into Zone 0');
+    assert.strictEqual(l.nodesByKey['f-mixed:m9'].isBlocked, false, 'm9 downstream of done m1 is unblocked in Zone 1');
     for (const pn of l.nodes) {
       if (expectedZ0.has(pn.id)) {
         assert.strictEqual(pn.zone, 0, pn.id + ' must remain in Zone 0');
@@ -8966,6 +9201,67 @@ async function flush(ticks = 12) {
       } else {
         assert(s.bottom < d.y, 'mobile mixed edge ' + e.from + '->' + e.to + ' strictly T->B');
       }
+    }
+  }
+
+  // 1e. Hybrid select DAG + Retry restoration to Zone 1:
+  //     p1 (failed, unresolved) -> sel (select, queued) & d1 (agent, queued)
+  //     p2 (running) -> sel (select, queued)
+  //     Before retry: p1 & blocked d1 in Zone 0; p2 & unblocked sel in Zone 1; all edges strictly L->R / T->B.
+  //     After retrying p1 (status: 'running'): p1 and unblocked downstream d1 move back into Zone 1!
+  const hybridSelectRun = {
+    id: 'f-hybrid-sel', title: 'Hybrid Select DAG', status: 'running', created_at: 45,
+    nodes: [
+      { id: 'p1', kind: 'exec', wave_index: 1, title: 'BranchFail', status: 'failed', resolution_state: 'unresolved' },
+      { id: 'p2', kind: 'agent', wave_index: 1, title: 'BranchRun', status: 'running', resolution_state: 'unresolved' },
+      { id: 'sel', kind: 'select', wave_index: 2, title: 'SelectJoin', status: 'queued', resolution_state: 'unresolved' },
+      { id: 'd1', kind: 'agent', wave_index: 2, title: 'DownAfterP1', status: 'queued', resolution_state: 'unresolved' }
+    ],
+    edges: [
+      { from: 'p1', to: 'sel' },
+      { from: 'p2', to: 'sel' },
+      { from: 'p1', to: 'd1' }
+    ]
+  };
+  for (const compact of [false, true]) {
+    const l = AceLab.computeUnifiedFlowLayout([hybridSelectRun], { compact, viewportWidth: compact ? 412 : 1280, viewportHeight: 600 });
+    const p1 = l.nodesByKey['f-hybrid-sel:p1'];
+    const p2 = l.nodesByKey['f-hybrid-sel:p2'];
+    const sel = l.nodesByKey['f-hybrid-sel:sel'];
+    const d1 = l.nodesByKey['f-hybrid-sel:d1'];
+    assert.strictEqual(p1.zone, 0, 'hybrid select: failed p1 sits in Zone 0');
+    assert.strictEqual(d1.zone, 0, 'hybrid select: blocked downstream d1 sits in Zone 0');
+    assert.strictEqual(d1.isBlocked, true, 'hybrid select: d1 is marked blocked while p1 is failed');
+    assert.strictEqual(p2.zone, 1, 'hybrid select: running p2 sits in Zone 1');
+    assert.strictEqual(sel.zone, 1, 'hybrid select: select join sel sits in Zone 1');
+    assert.strictEqual(sel.isBlocked, false, 'hybrid select: sel is NOT blocked because p2 is running');
+    for (const e of l.intraEdges) {
+      const s = l.nodesByKey[e.runId + ':' + e.from];
+      const d = l.nodesByKey[e.runId + ':' + e.to];
+      assert(s.zone <= d.zone, 'hybrid select edge ' + e.from + '->' + e.to + ' satisfies s.zone <= d.zone');
+      if (!compact) assert(s.right < d.x, 'desktop hybrid select edge ' + e.from + '->' + e.to + ' strictly L->R');
+      else assert(s.bottom < d.y, 'mobile hybrid select edge ' + e.from + '->' + e.to + ' strictly T->B');
+    }
+  }
+  const retriedHybridRun = {
+    id: 'f-hybrid-sel', title: 'Hybrid Select DAG', status: 'running', created_at: 45,
+    nodes: hybridSelectRun.nodes.map(n => n.id === 'p1' ? Object.assign({}, n, { status: 'running' }) : Object.assign({}, n)),
+    edges: hybridSelectRun.edges.slice()
+  };
+  for (const compact of [false, true]) {
+    const l = AceLab.computeUnifiedFlowLayout([retriedHybridRun], { compact, viewportWidth: compact ? 412 : 1280, viewportHeight: 600 });
+    assert.strictEqual(l.nodesByKey['f-hybrid-sel:p1'].zone, 1, 'retried p1 moves back to Zone 1');
+    assert.strictEqual(l.nodesByKey['f-hybrid-sel:d1'].zone, 1, 'unblocked downstream d1 moves back to Zone 1 after p1 retry');
+    assert.strictEqual(l.nodesByKey['f-hybrid-sel:d1'].isBlocked, false, 'd1 is no longer blocked after p1 retry');
+    assert.strictEqual(l.nodesByKey['f-hybrid-sel:p2'].zone, 1, 'p2 remains in Zone 1');
+    assert.strictEqual(l.nodesByKey['f-hybrid-sel:sel'].zone, 1, 'sel remains in Zone 1');
+    assert.strictEqual(l.nodesByKey['f-hybrid-sel:sel'].isBlocked, false, 'sel remains unblocked');
+    for (const e of l.intraEdges) {
+      const s = l.nodesByKey[e.runId + ':' + e.from];
+      const d = l.nodesByKey[e.runId + ':' + e.to];
+      assert(s.zone <= d.zone, 'retried hybrid select edge ' + e.from + '->' + e.to + ' satisfies s.zone <= d.zone');
+      if (!compact) assert(s.right < d.x, 'desktop retried hybrid select edge ' + e.from + '->' + e.to + ' strictly L->R');
+      else assert(s.bottom < d.y, 'mobile retried hybrid select edge ' + e.from + '->' + e.to + ' strictly T->B');
     }
   }
   // =========================================================================
@@ -9040,10 +9336,13 @@ async function flush(ticks = 12) {
   assert.strictEqual(allFilterLayout.totalTrackCount, 3, '2 runs with 1 split run produce 3 total independent tracks');
   assert.strictEqual(allFilterLayout.visibleTrackCount, 3, 'filter=all shows all 3 tracks');
   assert.strictEqual(allFilterLayout.tracks.filter(t => t.runId === 'f-split').length, 2, 'disconnected components in f-split split into 2 independent tracks');
-  assert.strictEqual(allFilterLayout.tracks[0].hasZone1, true, 'active tracks sort above idle tracks');
-  assert.strictEqual(allFilterLayout.tracks[2].hasZone1, false, 'idle track sorts last');
+  const failTrack = allFilterLayout.tracks.find(t => t.runId === 'f-fail');
+  assert(failTrack && failTrack.hasZone1 === false && failTrack.hasFailed === true, 'failRun track (done -> failed -> queued(blocked)) has hasZone1 === false and hasFailed === true');
+  assert.strictEqual(allFilterLayout.tracks[0].hasZone1, true, 'active track sorts above non-Zone-1 tracks');
+  assert.strictEqual(allFilterLayout.tracks[1].hasZone1, false, 'non-Zone-1 tracks sort after active tracks');
+  assert.strictEqual(allFilterLayout.tracks[2].hasZone1, false, 'idle/failed tracks sort after active tracks');
 
-  // Filter -> active: keeps ENTIRE matching tracks (including done upstream nodes & edges) and hides idle track.
+  // Filter -> active: keeps ONLY genuinely active tracks (hasZone1 === true), hiding failed-only and idle tracks.
   clickAction({ action: 'flow-set-filter', filter: 'active' });
   assert.strictEqual(AceLab.state.flowStatusFilter, 'active', 'flow-set-filter updates state to active');
   assert.strictEqual(filterBtnActive.classList.contains('active'), true, 'active filter button has .active');
@@ -9051,13 +9350,12 @@ async function flush(ticks = 12) {
   assert.strictEqual(filterBtnAll.getAttribute('aria-checked'), 'false', 'all filter button aria-checked=false');
   const activeCanvasHTML = dagCanvas.innerHTML;
   assert(activeCanvasHTML.includes('ActiveUpstreamDone') && activeCanvasHTML.includes('ActiveRunning'), 'active filter retains entire active track including done upstream node');
-  assert(activeCanvasHTML.includes('FailUpstreamDone') && activeCanvasHTML.includes('FailStep') && activeCanvasHTML.includes('FailDownstream'), 'active filter retains entire unresolved-failed track including done upstream node');
   assert(activeCanvasHTML.includes('data-from="act-1" data-to="act-2"'), 'active filter retains intact edges for active track');
-  assert(activeCanvasHTML.includes('data-from="fl-1" data-to="fl-2"'), 'active filter retains intact edges for failed track');
+  assert(!activeCanvasHTML.includes('FailUpstreamDone') && !activeCanvasHTML.includes('FailStep') && !activeCanvasHTML.includes('FailDownstream'), 'active filter hides failed/blocked-only track (Zone 0)');
   assert(!activeCanvasHTML.includes('IdleDone1') && !activeCanvasHTML.includes('IdleDone2'), 'active filter hides pure-idle track completely');
-  assert(getEl('flow-run-meta').textContent.includes('2/3 tracks'), 'meta label displays 2/3 tracks under active filter');
+  assert(getEl('flow-run-meta').textContent.includes('1/3 tracks'), 'meta label displays 1/3 tracks under active filter');
 
-  // Filter -> failed: keeps ONLY the failed track with its done upstream & edges intact.
+  // Filter -> failed: keeps ONLY the failed track with its done upstream & edges intact, red .failed styling, FAILED label, and inspector controls.
   clickAction({ action: 'flow-set-filter', filter: 'failed' });
   assert.strictEqual(AceLab.state.flowStatusFilter, 'failed', 'flow-set-filter updates state to failed');
   assert.strictEqual(filterBtnFailed.getAttribute('aria-checked'), 'true', 'failed filter button aria-checked=true');
@@ -9066,6 +9364,17 @@ async function flush(ticks = 12) {
   assert(failedCanvasHTML.includes('data-from="fl-1" data-to="fl-2"') && failedCanvasHTML.includes('data-from="fl-2" data-to="fl-3"'), 'failed filter preserves edges of matching track');
   assert(!failedCanvasHTML.includes('ActiveRunning') && !failedCanvasHTML.includes('IdleDone1'), 'failed filter hides non-failed tracks');
   assert(getEl('flow-run-meta').textContent.includes('1/3 tracks'), 'meta label displays 1/3 tracks under failed filter');
+  assert(/class="dag-node failed[^"]*"[^>]*data-node-id="fl-2"/.test(failedCanvasHTML), 'FailStep still renders with red .failed class in Zone 0');
+  assert(failedCanvasHTML.includes('<span class="node-st-failed">FAILED</span>'), 'FailStep still renders FAILED status label in Zone 0');
+
+  clickAction({ action: 'inspect-node', runId: 'f-fail', nodeId: 'fl-2' });
+  await flush(8);
+  const failInspHTML = getEl('node-inspector').innerHTML;
+  assert(failInspHTML.includes('FailStep'), 'inspecting Zone 0 FailStep renders its title');
+  assert(failInspHTML.includes('data-action="flow-node-op" data-op="retry" data-run-id="f-fail" data-node-id="fl-2"'), 'FailStep inspector renders retry control');
+  assert(failInspHTML.includes('data-action="flow-node-op" data-op="skip" data-run-id="f-fail" data-node-id="fl-2"'), 'FailStep inspector renders skip control');
+  assert(failInspHTML.includes('data-action="flow-node-ack" data-run-id="f-fail" data-node-id="fl-2"'), 'FailStep inspector renders ack control');
+  clickAction({ action: 'close-inspector' });
 
   // Filter -> failed when only pure-done tracks exist -> empty state + reset filter button + hidden #now-divider.
   const pureDoneRun = {

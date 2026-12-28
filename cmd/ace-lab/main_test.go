@@ -2253,6 +2253,263 @@ func TestSweepExpiredFlowSessionsScratchTrialSkillsAndRepoSafety(t *testing.T) {
 	}
 }
 
+func TestRunDaemonFlowSweepsHonorsCustomRetentionSettings(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	dataDir := filepath.Join(dataHome, "ace-lab")
+	runtimeDir := filepath.Join(tmp, "run")
+	for _, d := range []string{
+		homeDir, cfgHome, dataDir, runtimeDir,
+		filepath.Join(dataDir, "db"), filepath.Join(dataDir, "blobs"),
+		filepath.Join(dataDir, "scratch"), filepath.Join(dataDir, "worktrees"),
+	} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runtimeDir)
+
+	nowUnix := int64(1750000000)
+	clk := config.NewFakeClock(time.Unix(nowUnix, 0).UTC())
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "db", "core.db"), blobStore, db.WithClock(clk))
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	assertStoreForeignKeysEnabled(t, ctx, store)
+
+	sink := &daemonTestResolveSink{}
+	outbox, err := notify.NewOutboxWorker(store, []notify.NotificationSink{sink}, notify.WithClock(clk))
+	if err != nil {
+		t.Fatalf("NewOutboxWorker: %v", err)
+	}
+	flowEngine, err := flow.NewFlowEngine(store,
+		flow.WithWorktreesRoot(filepath.Join(dataDir, "worktrees")),
+		flow.WithClock(clk),
+		flow.WithOutbox(outbox),
+	)
+	if err != nil {
+		t.Fatalf("NewFlowEngine: %v", err)
+	}
+
+	skillSrc := filepath.Join(tmp, "skill-src")
+	if err := os.MkdirAll(skillSrc, 0o700); err != nil {
+		t.Fatalf("mkdir skillSrc: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(skillSrc, "SKILL.md"), []byte("# Trial\nCustom TTL test.\n"), 0o600); err != nil {
+		t.Fatalf("write SKILL.md: %v", err)
+	}
+
+	const (
+		flowSessTTL    = int64(2 * 3600)
+		autoDismissTTL = int64(4 * 3600)
+		flowNodeTTL    = int64(6 * 3600)
+		autoArchiveTTL = int64(12 * 3600)
+	)
+
+	insertFlowSess := func(id string, updatedAt int64) string {
+		t.Helper()
+		scratchDir := filepath.Join(dataDir, "scratch", safeScratchSegment(id))
+		if err := os.MkdirAll(scratchDir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", scratchDir, err)
+		}
+		if err := os.WriteFile(filepath.Join(scratchDir, "f.txt"), []byte(id+"\n"), 0o600); err != nil {
+			t.Fatalf("write scratch %s: %v", id, err)
+		}
+		if _, err := knowledge.MountTrialSkill(runtimeDir, id, "demo-skill", skillSrc); err != nil {
+			t.Fatalf("MountTrialSkill %s: %v", id, err)
+		}
+		if err := store.InsertSession(ctx, db.SessionRecord{
+			ID: id, Title: id, Source: "flow", WorktreePath: scratchDir,
+			EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+			AttentionState: "idle", UpdatedAt: updatedAt,
+		}); err != nil {
+			t.Fatalf("InsertSession %s: %v", id, err)
+		}
+		if _, _, err := outbox.Enqueue(ctx, notify.EnqueueParams{
+			EventDedupKey: "dedup-" + id, ExternalUpsertKey: "session:" + id,
+			Tier: 1, SessionID: &id, PayloadJSON: `{}`,
+		}); err != nil {
+			t.Fatalf("outbox.Enqueue %s: %v", id, err)
+		}
+		return scratchDir
+	}
+	insertWebSess := func(id string, updatedAt int64) {
+		t.Helper()
+		if err := store.InsertSession(ctx, db.SessionRecord{
+			ID: id, Title: id, Source: "web", WorktreePath: "",
+			EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof",
+			AttentionState: "idle", UpdatedAt: updatedAt,
+		}); err != nil {
+			t.Fatalf("InsertSession %s: %v", id, err)
+		}
+		if _, _, err := outbox.Enqueue(ctx, notify.EnqueueParams{
+			EventDedupKey: "dedup-" + id, ExternalUpsertKey: "session:" + id,
+			Tier: 1, SessionID: &id, PayloadJSON: `{}`,
+		}); err != nil {
+			t.Fatalf("outbox.Enqueue %s: %v", id, err)
+		}
+	}
+
+	sessFlowExpired := "flow:run-ttl:expired"
+	sessFlowKeep := "flow:run-ttl:keep"
+	expiredScratch := insertFlowSess(sessFlowExpired, nowUnix-flowSessTTL)
+	keepScratch := insertFlowSess(sessFlowKeep, nowUnix-(flowSessTTL-1))
+
+	runID := "run-custom-ttl"
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_runs(id, title, current_wave, total_waves, status, created_at, finished_at)
+		VALUES (?, 'Custom TTL Run', 1, 1, 'failed', ?, ?);`,
+		runID, nowUnix-24*3600, nowUnix-10*3600,
+	); err != nil {
+		t.Fatalf("insert flow_runs: %v", err)
+	}
+	insertNode := func(id, status, resState string, updatedAt int64) {
+		t.Helper()
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, prompt_spec, status, resolution_state, updated_at)
+			VALUES (?, ?, 1, 'exec', ?, 'true', ?, ?, ?);`,
+			id, runID, id, status, resState, updatedAt,
+		); err != nil {
+			t.Fatalf("insert flow_node %s: %v", id, err)
+		}
+	}
+	nodeDismissExpired, nodeDismissKeep := "node-dismiss-expired", "node-dismiss-keep"
+	nodePurgeExpired, nodePurgeKeep := "node-purge-expired", "node-purge-keep"
+	insertNode(nodeDismissExpired, "failed", flow.ResolutionUnresolved, nowUnix-autoDismissTTL)
+	insertNode(nodeDismissKeep, "failed", flow.ResolutionUnresolved, nowUnix-(autoDismissTTL-1))
+	insertNode(nodePurgeExpired, "done", flow.ResolutionUnresolved, nowUnix-flowNodeTTL)
+	insertNode(nodePurgeKeep, "done", flow.ResolutionUnresolved, nowUnix-(flowNodeTTL-1))
+	for _, nid := range []string{nodeDismissExpired, nodeDismissKeep} {
+		if _, _, err := outbox.Enqueue(ctx, notify.EnqueueParams{
+			EventDedupKey: "dedup-" + nid, ExternalUpsertKey: "flow_node:" + nid,
+			Tier: 1, PayloadJSON: `{}`,
+		}); err != nil {
+			t.Fatalf("outbox.Enqueue %s: %v", nid, err)
+		}
+	}
+	sessArchiveExpired, sessArchiveKeep := "web-archive-expired", "web-archive-keep"
+	sessArchiveExpiredAt := nowUnix - autoArchiveTTL
+	sessArchiveKeepAt := nowUnix - (autoArchiveTTL - 1)
+	insertWebSess(sessArchiveExpired, sessArchiveExpiredAt)
+	insertWebSess(sessArchiveKeep, sessArchiveKeepAt)
+
+	customSettings := config.DefaultUserSettings()
+	customSettings.FlowSessionRetentionHours = 2
+	customSettings.FlowNodeAutoDismissHours = 4
+	customSettings.FlowNodeRetentionHours = 6
+	customSettings.SessionAutoArchiveHours = 12
+
+	var stderrBuf bytes.Buffer
+	runDaemonFlowSweeps(ctx, store, outbox, flowEngine, customSettings, dataDir, runtimeDir, nowUnix, &stderrBuf)
+	if stderrBuf.Len() != 0 {
+		t.Fatalf("unexpected sweep stderr: %s", stderrBuf.String())
+	}
+
+	// Assert flow session 2h boundary.
+	var cnt int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?;`, sessFlowExpired).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("%s count=%d err=%v, want 0", sessFlowExpired, cnt, err)
+	}
+	if _, err := os.Stat(expiredScratch); !os.IsNotExist(err) {
+		t.Fatalf("expected expiredScratch %s removed, stat err=%v", expiredScratch, err)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, "ephemeral", sessFlowExpired)); !os.IsNotExist(err) {
+		t.Fatalf("expected expired trial skill dir removed, stat err=%v", err)
+	}
+	if !sink.has("session:" + sessFlowExpired) {
+		t.Fatalf("expected outbox resolved for session:%s", sessFlowExpired)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions WHERE id = ?;`, sessFlowKeep).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("%s count=%d err=%v, want 1", sessFlowKeep, cnt, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(keepScratch, "f.txt")); err != nil || string(b) != sessFlowKeep+"\n" {
+		t.Fatalf("keepScratch damaged: %q err=%v", string(b), err)
+	}
+	if _, err := os.Stat(filepath.Join(runtimeDir, "ephemeral", sessFlowKeep)); err != nil {
+		t.Fatalf("expected keep trial skill dir intact, stat err=%v", err)
+	}
+	if sink.has("session:" + sessFlowKeep) {
+		t.Fatalf("unexpected outbox resolve for kept session:%s", sessFlowKeep)
+	}
+
+	// Assert flow node 4h auto-dismiss & 6h purge boundaries.
+	var gotResState string
+	if err := store.Reader().QueryRowContext(ctx, `SELECT resolution_state FROM flow_nodes WHERE id = ?;`, nodeDismissExpired).Scan(&gotResState); err != nil || gotResState != flow.ResolutionAutoDismissed {
+		t.Fatalf("%s resolution_state=%q err=%v, want %q", nodeDismissExpired, gotResState, err, flow.ResolutionAutoDismissed)
+	}
+	if !sink.has("flow_node:" + nodeDismissExpired) {
+		t.Fatalf("expected outbox resolved for flow_node:%s", nodeDismissExpired)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT resolution_state FROM flow_nodes WHERE id = ?;`, nodeDismissKeep).Scan(&gotResState); err != nil || gotResState != flow.ResolutionUnresolved {
+		t.Fatalf("%s resolution_state=%q err=%v, want %q", nodeDismissKeep, gotResState, err, flow.ResolutionUnresolved)
+	}
+	if sink.has("flow_node:" + nodeDismissKeep) {
+		t.Fatalf("unexpected outbox resolve for kept flow_node:%s", nodeDismissKeep)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes WHERE id = ?;`, nodePurgeExpired).Scan(&cnt); err != nil || cnt != 0 {
+		t.Fatalf("%s count=%d err=%v, want 0", nodePurgeExpired, cnt, err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes WHERE id = ?;`, nodePurgeKeep).Scan(&cnt); err != nil || cnt != 1 {
+		t.Fatalf("%s count=%d err=%v, want 1", nodePurgeKeep, cnt, err)
+	}
+
+	// Assert idle user session 12h auto-archive boundary (including updated_at preserved & outbox resolved).
+	assertWebSession := func(id, wantState string, wantUpdatedAt int64, wantResolved bool) {
+		t.Helper()
+		var gotState string
+		var gotUpdatedAt int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT attention_state, updated_at FROM sessions WHERE id = ?;`, id).Scan(&gotState, &gotUpdatedAt); err != nil {
+			t.Fatalf("query session %s: %v", id, err)
+		}
+		if gotState != wantState || gotUpdatedAt != wantUpdatedAt {
+			t.Fatalf("%s = (state=%q updated_at=%d), want (%q, %d)", id, gotState, gotUpdatedAt, wantState, wantUpdatedAt)
+		}
+		var resolvedAt *int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT resolved_at FROM outbox_notifications WHERE event_dedup_key = ?;`, "dedup-"+id).Scan(&resolvedAt); err != nil {
+			t.Fatalf("query outbox %s: %v", id, err)
+		}
+		if wantResolved && (resolvedAt == nil || *resolvedAt != nowUnix) {
+			t.Fatalf("outbox resolved_at for %s = %v, want %d", id, resolvedAt, nowUnix)
+		}
+		if !wantResolved && resolvedAt != nil {
+			t.Fatalf("outbox resolved_at for %s = %d, want nil", id, *resolvedAt)
+		}
+		if sink.has("session:"+id) != wantResolved {
+			t.Fatalf("sink.has(session:%s) = %v, want %v", id, sink.has("session:"+id), wantResolved)
+		}
+	}
+	assertWebSession(sessArchiveExpired, "archived", sessArchiveExpiredAt, true)
+	assertWebSession(sessArchiveKeep, "idle", sessArchiveKeepAt, false)
+
+	// With SessionAutoArchiveHours: 0 (disabled), even a 30-day-old idle user session is NOT archived.
+	sessDisabled := "web-archive-disabled-30d"
+	sessDisabledAt := nowUnix - 30*86400
+	insertWebSess(sessDisabled, sessDisabledAt)
+	disabledSettings := config.DefaultUserSettings()
+	disabledSettings.SessionAutoArchiveHours = 0
+	stderrBuf.Reset()
+	runDaemonFlowSweeps(ctx, store, outbox, flowEngine, disabledSettings, dataDir, runtimeDir, nowUnix, &stderrBuf)
+	if stderrBuf.Len() != 0 {
+		t.Fatalf("unexpected disabled sweep stderr: %s", stderrBuf.String())
+	}
+	assertWebSession(sessDisabled, "idle", sessDisabledAt, false)
+}
+
 type statusCapturingResponseWriter struct {
 	http.ResponseWriter
 	status int

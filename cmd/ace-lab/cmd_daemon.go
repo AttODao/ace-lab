@@ -174,7 +174,6 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if _, _, rerr := flowEngine.RecoverInterruptedRuns(ctx); rerr != nil {
 		return fmt.Errorf("daemon: recover interrupted flow runs: %w", rerr)
 	}
-	runDaemonFlowSweeps(ctx, store, outbox, flowEngine, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, stderr)
 
 	srv, err := server.New(server.Options{
 		Bundle:         bundle,
@@ -217,6 +216,8 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}
+	curSettings, _ := srv.CurrentSettings()
+	runDaemonFlowSweeps(ctx, store, outbox, flowEngine, curSettings, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, time.Now().Unix(), stderr)
 
 	ipcLn, err := mcp.ListenUnixIPC(sockPath)
 	if err != nil {
@@ -271,14 +272,15 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}()
 	go func() {
 		defer bgWG.Done()
-		sweepTicker := time.NewTicker(1 * time.Hour)
+		sweepTicker := time.NewTicker(15 * time.Minute)
 		defer sweepTicker.Stop()
 		for {
 			select {
 			case <-bgCtx.Done():
 				return
 			case <-sweepTicker.C:
-				runDaemonFlowSweeps(bgCtx, store, outbox, flowEngine, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, stderr)
+				curSettings, _ := srv.CurrentSettings()
+				runDaemonFlowSweeps(bgCtx, store, outbox, flowEngine, curSettings, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, time.Now().Unix(), stderr)
 			}
 		}
 	}()
@@ -402,25 +404,71 @@ func runDaemonFlowSweeps(
 	store *db.Store,
 	outbox *notify.OutboxWorker,
 	flowEngine *flow.FlowEngine,
+	settings config.UserSettings,
 	dataDir, runtimeDir string,
+	nowUnix int64,
 	stderr io.Writer,
 ) {
-	// Purge 3-day expired flow sessions BEFORE 7-day node purge so sessions.flow_node_id is still intact.
-	if _, serr := sweepExpiredFlowSessions(ctx, store, outbox, dataDir, runtimeDir, time.Now().Unix()); serr != nil && !errors.Is(serr, context.Canceled) {
-		if _, werr := fmt.Fprintf(stderr, "flow session sweep: %v\n", serr); werr != nil {
-			return
+	flowSessionTTL := config.EffectiveFlowSessionRetentionSec(settings)
+	sessionAutoArchiveTTL := config.EffectiveSessionAutoArchiveSec(settings)
+	autoDismissTTL := config.EffectiveFlowNodeAutoDismissSec(settings)
+	flowNodeTTL := config.EffectiveFlowNodeRetentionSec(settings)
+
+	// Purge expired flow sessions BEFORE node purge so sessions.flow_node_id is still intact.
+	if _, serr := sweepExpiredFlowSessionsWithTTL(ctx, store, outbox, dataDir, runtimeDir, nowUnix, flowSessionTTL); serr != nil && !errors.Is(serr, context.Canceled) {
+		if stderr != nil {
+			if _, werr := fmt.Fprintf(stderr, "flow session sweep: %v\n", serr); werr != nil {
+				return
+			}
 		}
 	}
-	if _, serr := flowEngine.SweepExpiredNodes(ctx); serr != nil && !errors.Is(serr, context.Canceled) {
-		if _, werr := fmt.Fprintf(stderr, "flow sweep: %v\n", serr); werr != nil {
-			return
+	if _, serr := sweepAutoArchiveSessions(ctx, store, outbox, nowUnix, sessionAutoArchiveTTL); serr != nil && !errors.Is(serr, context.Canceled) {
+		if stderr != nil {
+			if _, werr := fmt.Fprintf(stderr, "session auto-archive sweep: %v\n", serr); werr != nil {
+				return
+			}
 		}
 	}
-	if _, serr := flowEngine.PurgeExpiredNodes(ctx); serr != nil && !errors.Is(serr, context.Canceled) {
-		if _, werr := fmt.Fprintf(stderr, "flow node purge: %v\n", serr); werr != nil {
-			return
+	if flowEngine != nil {
+		if _, serr := flowEngine.SweepExpiredNodesWithTTL(ctx, autoDismissTTL); serr != nil && !errors.Is(serr, context.Canceled) {
+			if stderr != nil {
+				if _, werr := fmt.Fprintf(stderr, "flow sweep: %v\n", serr); werr != nil {
+					return
+				}
+			}
+		}
+		if _, serr := flowEngine.PurgeExpiredNodesWithTTL(ctx, flowNodeTTL); serr != nil && !errors.Is(serr, context.Canceled) {
+			if stderr != nil {
+				if _, werr := fmt.Fprintf(stderr, "flow node purge: %v\n", serr); werr != nil {
+					return
+				}
+			}
 		}
 	}
+}
+
+func sweepAutoArchiveSessions(
+	ctx context.Context,
+	store *db.Store,
+	outbox *notify.OutboxWorker,
+	nowUnix, retentionSec int64,
+) (int, error) {
+	if store == nil || retentionSec <= 0 {
+		return 0, nil
+	}
+	archived, err := store.AutoArchiveExpiredSessions(ctx, nowUnix, retentionSec)
+	if err != nil {
+		return 0, err
+	}
+	var errs []error
+	if outbox != nil {
+		for _, sid := range archived {
+			if _, rerr := outbox.Resolve(ctx, "session:"+sid); rerr != nil {
+				errs = append(errs, fmt.Errorf("daemon: resolve archived session outbox %s: %w", sid, rerr))
+			}
+		}
+	}
+	return len(archived), errors.Join(errs...)
 }
 
 func sweepExpiredFlowSessions(
@@ -430,10 +478,20 @@ func sweepExpiredFlowSessions(
 	dataDir, runtimeDir string,
 	nowUnix int64,
 ) (int, error) {
+	return sweepExpiredFlowSessionsWithTTL(ctx, store, outbox, dataDir, runtimeDir, nowUnix, db.FlowSessionRetentionSec)
+}
+
+func sweepExpiredFlowSessionsWithTTL(
+	ctx context.Context,
+	store *db.Store,
+	outbox *notify.OutboxWorker,
+	dataDir, runtimeDir string,
+	nowUnix, retentionSec int64,
+) (int, error) {
 	if store == nil {
 		return 0, nil
 	}
-	purged, err := store.PurgeExpiredFlowSessions(ctx, nowUnix, db.FlowSessionRetentionSec)
+	purged, err := store.PurgeExpiredFlowSessions(ctx, nowUnix, retentionSec)
 	if err != nil {
 		return 0, err
 	}
