@@ -3,22 +3,35 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"os/exec"
+	"path/filepath"
+	"sort"
 	"strings"
 	"time"
 	"unicode/utf8"
 
+	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
+const maxToolCommandLogBytes = 2048
+
 func (s *Server) toolRead(state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	return s.toolReadWithContext(context.Background(), state, rawArgs)
+}
+
+func (s *Server) toolReadWithContext(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
 		Path string `json:"path"`
 		Mode string `json:"mode"`
@@ -60,6 +73,15 @@ func (s *Server) toolRead(state *SessionState, rawArgs json.RawMessage) (string,
 	if !utf8.Valid(data) || bytes.IndexByte(data, 0) >= 0 {
 		return fmt.Sprintf("ace_read: binary or invalid UTF-8 file %q rejected", args.Path), true
 	}
+	if hook := s.getSkillHitHook(); hook != nil {
+		if slug, ok := s.detectSkillReadSlug(pctx, canon); ok {
+			projectID := ""
+			if pctx.PrimaryProjectID != nil {
+				projectID = strings.TrimSpace(*pctx.PrimaryProjectID)
+			}
+			hook(ctx, pctx.SessionID, projectID, slug)
+		}
+	}
 	content := string(data)
 	mode := args.Mode
 	if mode == "" && editMode == edit.ModeHashline {
@@ -69,6 +91,67 @@ func (s *Server) toolRead(state *SessionState, rawArgs json.RawMessage) (string,
 		return edit.FormatHashlines(content), false
 	}
 	return content, false
+}
+
+func (s *Server) detectSkillReadSlug(pctx policy.SessionContext, canonPath string) (string, bool) {
+	if s.policy == nil || strings.TrimSpace(canonPath) == "" {
+		return "", false
+	}
+	roots := make([]string, 0, 3)
+	if mount := strings.TrimSpace(pctx.SkillsMountDir); mount != "" {
+		roots = append(roots, mount)
+	}
+	kdir := strings.TrimSpace(s.knowledgeDir)
+	if kdir != "" {
+		roots = append(roots, filepath.Join(kdir, "skills"))
+	}
+	vdir := strings.TrimSpace(s.vendorSkillsDir)
+	if vdir != "" {
+		roots = append(roots, vdir)
+	} else if kdir != "" {
+		roots = append(roots, filepath.Join(kdir, "vendor-skills"))
+	}
+
+	for _, root := range roots {
+		cleaned := filepath.Clean(root)
+		if cleaned == "" || cleaned == "." || cleaned == string(filepath.Separator) {
+			continue
+		}
+		canonRoot, err := s.policy.ResolveCanonicalPath("", cleaned)
+		if err != nil || canonRoot == "" || canonRoot == string(filepath.Separator) {
+			continue
+		}
+		if slug, ok := extractSkillSlugFromRoot(canonPath, canonRoot); ok {
+			return slug, true
+		}
+	}
+	return "", false
+}
+
+func extractSkillSlugFromRoot(canonPath, canonRoot string) (string, bool) {
+	rel, err := filepath.Rel(canonRoot, canonPath)
+	if err != nil {
+		return "", false
+	}
+	relSlash := filepath.ToSlash(rel)
+	if relSlash == "." || relSlash == ".." || strings.HasPrefix(relSlash, "../") || filepath.IsAbs(rel) {
+		return "", false
+	}
+	parts := strings.Split(relSlash, "/")
+	if len(parts) < 2 {
+		return "", false
+	}
+	slug := parts[0]
+	if slug == "" || slug == "." || slug == ".." || slug == "scripts" || strings.HasPrefix(slug, ".") {
+		return "", false
+	}
+	if len(parts) == 2 && parts[1] == "SKILL.md" {
+		return slug, true
+	}
+	if len(parts) >= 3 && parts[1] == "references" && parts[len(parts)-1] != "" {
+		return slug, true
+	}
+	return "", false
 }
 
 func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
@@ -211,6 +294,21 @@ func (s *Server) toolEdit(ctx context.Context, state *SessionState, rawArgs json
 	return res.Summary, false
 }
 
+func (s *Server) runShellCommand(ctx context.Context, worktreePath, cmd string) (string, error) {
+	runCtx, cancel := context.WithTimeout(ctx, s.shellTimeout)
+	defer cancel()
+
+	proc := exec.CommandContext(runCtx, "sh", "-c", cmd)
+	proc.Dir = worktreePath
+	procutil.ConfigureCmdPGID(proc, 500*time.Millisecond)
+
+	var combined bytes.Buffer
+	proc.Stdout = &combined
+	proc.Stderr = &combined
+	runErr := proc.Run()
+	return combined.String(), runErr
+}
+
 func (s *Server) toolShell(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
 	var args struct {
 		Cmd string `json:"cmd"`
@@ -226,18 +324,8 @@ func (s *Server) toolShell(ctx context.Context, state *SessionState, rawArgs jso
 		return err.Error(), true
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, s.shellTimeout)
-	defer cancel()
-
-	proc := exec.CommandContext(runCtx, "sh", "-c", args.Cmd)
-	proc.Dir = pctx.WorktreePath
-	procutil.ConfigureCmdPGID(proc, 500*time.Millisecond)
-
-	var combined bytes.Buffer
-	proc.Stdout = &combined
-	proc.Stderr = &combined
-	runErr := proc.Run()
-	out := combined.String()
+	out, runErr := s.runShellCommand(ctx, pctx.WorktreePath, args.Cmd)
+	s.recordToolCommandLog(ctx, state, "shell", args.Cmd, runErr != nil)
 	if runErr != nil {
 		var exitErr *exec.ExitError
 		if errors.As(runErr, &exitErr) {
@@ -313,6 +401,9 @@ func (s *Server) toolExec(ctx context.Context, state *SessionState, rawArgs json
 		}
 		return fmt.Sprintf("ace_exec: %v", err), true
 	}
+	if res.Status == "passed" || res.Status == "failed" {
+		s.recordToolCommandLog(ctx, state, "exec", args.Cmd, res.Status != "passed")
+	}
 	if res.Status == "detached_queued" || res.Status == "detached_running" {
 		b, merr := json.Marshal(map[string]string{
 			"status": res.Status,
@@ -330,4 +421,735 @@ func (s *Server) toolExec(ctx context.Context, state *SessionState, rawArgs json
 		return res.Output, true
 	}
 	return res.Output, false
+}
+
+func (s *Server) recordToolCommandLog(ctx context.Context, state *SessionState, runner, rawCmd string, isError bool) {
+	if s.db == nil || state == nil || ctx.Err() != nil {
+		return
+	}
+	trimmed := strings.TrimSpace(rawCmd)
+	if trimmed == "" || procutil.ScrubSecrets(rawCmd) != rawCmd {
+		return
+	}
+
+	state.mu.Lock()
+	sessionID := strings.TrimSpace(state.Policy.SessionID)
+	turnSeq := state.TurnSeq
+	var projectID *string
+	if state.Policy.PrimaryProjectID != nil {
+		if pid := strings.TrimSpace(*state.Policy.PrimaryProjectID); pid != "" {
+			projectID = &pid
+		}
+	}
+	state.mu.Unlock()
+
+	if sessionID == "" {
+		return
+	}
+	if turnSeq < 0 {
+		turnSeq = 0
+	}
+
+	safeCmd := trimmed
+	if !utf8.ValidString(safeCmd) {
+		safeCmd = strings.ToValidUTF8(safeCmd, "\uFFFD")
+	}
+	cmdText := procutil.TruncateUTF8Bytes(safeCmd, maxToolCommandLogBytes)
+	if strings.TrimSpace(cmdText) == "" {
+		return
+	}
+	fp := computeStructuralFingerprint(runner, safeCmd)
+	if err := s.db.AppendToolCommandLog(ctx, db.ToolCommandLogEntry{
+		SessionID:    sessionID,
+		ProjectID:    projectID,
+		TurnSeq:      turnSeq,
+		Runner:       runner,
+		CommandText:  cmdText,
+		StructuralFP: fp,
+		IsError:      isError,
+		CreatedAt:    s.clock.Now().Unix(),
+	}); err != nil {
+		if !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("mcp: append tool_command_log for session %s runner %s: %v", sessionID, runner, err)
+		}
+	}
+}
+
+type collapsedShellWord struct {
+	value  string
+	quoted bool
+	hasExp bool
+}
+
+func computeStructuralFingerprint(runner, cmd string) string {
+	var shape []string
+	tokens, err := policy.LexShell(cmd)
+	if err != nil {
+		for i, field := range strings.Fields(cmd) {
+			if i == 0 {
+				shape = append(shape, filepath.Base(field))
+			} else {
+				shape = append(shape, classifyShellArgShape(field, false, i == 1))
+			}
+		}
+	} else {
+		var seg []collapsedShellWord
+		flushSeg := func() {
+			if len(seg) == 0 {
+				return
+			}
+			shape = append(shape, normalizeSegmentShape(seg)...)
+			seg = nil
+		}
+		for _, tok := range tokens {
+			switch tok.Kind {
+			case policy.TokOperator, policy.TokSubshell:
+				flushSeg()
+				shape = append(shape, "OP:"+tok.Value)
+			case policy.TokWord:
+				if tok.JoinedPrev && len(seg) > 0 {
+					last := &seg[len(seg)-1]
+					last.value += tok.Value
+					last.quoted = last.quoted || tok.Quoted
+				} else {
+					seg = append(seg, collapsedShellWord{value: tok.Value, quoted: tok.Quoted})
+				}
+			case policy.TokExpansion:
+				if tok.JoinedPrev && len(seg) > 0 {
+					last := &seg[len(seg)-1]
+					last.hasExp = true
+				} else {
+					seg = append(seg, collapsedShellWord{hasExp: true})
+				}
+			}
+		}
+		flushSeg()
+	}
+	payload := runner + "\x00" + strings.Join(shape, "\x1f")
+	sum := sha256.Sum256([]byte(payload))
+	return hex.EncodeToString(sum[:])
+}
+
+func normalizeSegmentShape(seg []collapsedShellWord) []string {
+	out := make([]string, 0, len(seg))
+	idx := 0
+	for idx < len(seg) {
+		w := seg[idx]
+		if !w.hasExp && !w.quoted {
+			if key, ok := splitEnvAssignmentKey(w.value); ok {
+				out = append(out, "ENV:"+key+"=<v>")
+				idx++
+				continue
+			}
+		}
+		break
+	}
+	if idx >= len(seg) {
+		return out
+	}
+	head := seg[idx]
+	if head.hasExp {
+		out = append(out, "<exp>")
+	} else {
+		out = append(out, filepath.Base(head.value))
+	}
+	for pos, w := range seg[idx+1:] {
+		if w.hasExp {
+			out = append(out, "<exp>")
+			continue
+		}
+		out = append(out, classifyShellArgShape(w.value, w.quoted, pos == 0))
+	}
+	return out
+}
+
+func classifyShellArgShape(val string, quoted, isFirstArg bool) string {
+	if strings.HasPrefix(val, "-") && len(val) > 1 {
+		if eq := strings.IndexByte(val, '='); eq > 1 {
+			return val[:eq] + "=<arg>"
+		}
+		return val
+	}
+	if isFirstArg && !quoted && isLowerSubcommandToken(val) {
+		return val
+	}
+	if strings.Contains(val, "/") || strings.HasPrefix(val, ".") {
+		return "<path>"
+	}
+	if isAllDigits(val) {
+		return "<int>"
+	}
+	return "<arg>"
+}
+
+func splitEnvAssignmentKey(word string) (string, bool) {
+	eq := strings.IndexByte(word, '=')
+	if eq <= 0 {
+		return "", false
+	}
+	key := word[:eq]
+	c0 := key[0]
+	if (c0 < 'A' || c0 > 'Z') && (c0 < 'a' || c0 > 'z') && c0 != '_' {
+		return "", false
+	}
+	for i := 1; i < len(key); i++ {
+		c := key[i]
+		if (c < 'A' || c > 'Z') && (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '_' {
+			return "", false
+		}
+	}
+	return key, true
+}
+
+func isLowerSubcommandToken(s string) bool {
+	if len(s) == 0 || len(s) > 32 {
+		return false
+	}
+	if s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isAllDigits(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// MacroToolSpec returns the ToolSpec for the built-in ace_macro tool.
+func MacroToolSpec() ToolSpec {
+	return ToolSpec{
+		Name: "ace_macro",
+		BuildDefinition: func(_ config.ModelBehaviorProfile) (ToolDefinition, bool) {
+			return ToolDefinition{
+				Name:        "ace_macro",
+				Description: "List, inspect, or execute active curated tool macros and project verification gate shortcuts (gate:<name>).",
+				InputSchema: map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"action": map[string]any{
+							"type":        "string",
+							"enum":        []string{"list", "inspect", "run"},
+							"description": "Operation to perform: list active macros, inspect a macro definition/stats, or run a macro.",
+						},
+						"name": map[string]any{
+							"type":        "string",
+							"description": "Macro name (required for inspect and run).",
+						},
+						"args": map[string]any{
+							"type":                 "object",
+							"additionalProperties": map[string]any{"type": "string"},
+							"description":          "Typed placeholder argument values for run.",
+						},
+					},
+					"required": []string{"action"},
+				},
+			}, true
+		},
+		Handler: func(ctx context.Context, s *Server, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+			return s.toolMacro(ctx, state, rawArgs)
+		},
+	}
+}
+
+type resolvedMacro struct {
+	ID            string
+	Scope         string
+	Name          string
+	Description   string
+	Runner        string
+	ReadOnly      bool
+	Origin        string
+	Pinned        bool
+	Params        []policy.MacroParamSpec
+	Steps         []string
+	RunCount      int64
+	SuccessCount  int64
+	FailCount     int64
+	LastUsedEpoch int64
+	IsConfigGate  bool
+	GateBackend   string
+	GateLockClass string
+	parseErr      error
+}
+
+type macroListItem struct {
+	Name        string                  `json:"name"`
+	Description string                  `json:"description"`
+	Runner      string                  `json:"runner"`
+	ReadOnly    bool                    `json:"read_only"`
+	Origin      string                  `json:"origin"`
+	Pinned      bool                    `json:"pinned"`
+	Params      []policy.MacroParamSpec `json:"params"`
+	RunCount    int64                   `json:"run_count"`
+}
+
+type macroInspectResult struct {
+	ID            string                  `json:"id,omitempty"`
+	Scope         string                  `json:"scope,omitempty"`
+	Name          string                  `json:"name"`
+	Description   string                  `json:"description"`
+	Runner        string                  `json:"runner"`
+	ReadOnly      bool                    `json:"read_only"`
+	Origin        string                  `json:"origin"`
+	Pinned        bool                    `json:"pinned"`
+	Params        []policy.MacroParamSpec `json:"params"`
+	Steps         []string                `json:"steps"`
+	RunCount      int64                   `json:"run_count"`
+	SuccessCount  int64                   `json:"success_count"`
+	FailCount     int64                   `json:"fail_count"`
+	LastUsedEpoch int64                   `json:"last_used_epoch"`
+}
+
+func gateIsHeavyOrExec(g config.GateSpec) bool {
+	lc := strings.TrimSpace(g.LockClass)
+	be := strings.TrimSpace(g.Backend)
+	return lc == "heavy" || strings.HasPrefix(lc, "device:") || be == "offload"
+}
+
+func (s *Server) loadProjectGates(projectID, worktreePath string) []config.GateSpec {
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return nil
+	}
+	if loader := s.getProjectGatesLoader(); loader != nil {
+		return loader(pid)
+	}
+	wt := strings.TrimSpace(worktreePath)
+	if wt == "" {
+		return nil
+	}
+	cfgPath := filepath.Join(wt, ".ace", "project.toml")
+	cfg, err := config.LoadProjectRepoConfig(cfgPath)
+	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			log.Printf("mcp: load project gates from %s: %v", cfgPath, err)
+		}
+		return nil
+	}
+	return cfg.Gates
+}
+
+func parseMacroParamsJSON(raw string) ([]policy.MacroParamSpec, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return []policy.MacroParamSpec{}, nil
+	}
+	var params []policy.MacroParamSpec
+	if err := json.Unmarshal([]byte(trimmed), &params); err != nil {
+		return nil, fmt.Errorf("invalid params_schema_json: %w", err)
+	}
+	if params == nil {
+		params = []policy.MacroParamSpec{}
+	}
+	return params, nil
+}
+
+func parseMacroStepsJSON(raw string) ([]string, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, errors.New("empty steps_json")
+	}
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawElems); err != nil {
+		return nil, fmt.Errorf("invalid steps_json: %w", err)
+	}
+	steps := make([]string, 0, len(rawElems))
+	for i, elem := range rawElems {
+		var s string
+		if err := json.Unmarshal(elem, &s); err == nil {
+			steps = append(steps, s)
+			continue
+		}
+		var obj struct {
+			Cmd string `json:"cmd"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(elem))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&obj); err != nil {
+			return nil, fmt.Errorf("invalid steps_json[%d]: %w", i, err)
+		}
+		steps = append(steps, obj.Cmd)
+	}
+	return steps, nil
+}
+
+func (s *Server) lookupMacroOrigin(ctx context.Context, macroID string) string {
+	if s.db == nil || strings.TrimSpace(macroID) == "" {
+		return "auto_macro"
+	}
+	item, err := s.db.GetKnowledgeItem(ctx, "macro:"+macroID)
+	if err != nil {
+		if !errors.Is(err, db.ErrKnowledgeItemNotFound) && !errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			log.Printf("mcp: lookup knowledge_item origin for macro:%s: %v", macroID, err)
+		}
+		return "auto_macro"
+	}
+	if strings.TrimSpace(item.Origin) != "" {
+		return item.Origin
+	}
+	return "auto_macro"
+}
+
+func (s *Server) resolveActiveMacros(ctx context.Context, pctx policy.SessionContext) ([]resolvedMacro, error) {
+	projectID := ""
+	if pctx.PrimaryProjectID != nil {
+		projectID = strings.TrimSpace(*pctx.PrimaryProjectID)
+	}
+
+	byName := make(map[string]resolvedMacro)
+
+	// 1. Deterministic pinned config gates (gate:<name>) take highest precedence.
+	for _, g := range s.loadProjectGates(projectID, pctx.WorktreePath) {
+		gName := strings.TrimSpace(g.Name)
+		gCmd := strings.TrimSpace(g.Cmd)
+		if gName == "" || gCmd == "" {
+			continue
+		}
+		fullName := "gate:" + gName
+		if _, exists := byName[fullName]; exists {
+			continue
+		}
+		runner := "shell"
+		if gateIsHeavyOrExec(g) {
+			runner = "exec"
+		}
+		backend := strings.TrimSpace(g.Backend)
+		if backend == "" {
+			backend = "default"
+		}
+		lockClass := strings.TrimSpace(g.LockClass)
+		if lockClass == "" {
+			lockClass = "light"
+		}
+		byName[fullName] = resolvedMacro{
+			Scope:         "project:" + projectID,
+			Name:          fullName,
+			Description:   fmt.Sprintf("Project verification gate %q (%s)", gName, gCmd),
+			Runner:        runner,
+			ReadOnly:      false,
+			Origin:        "config",
+			Pinned:        true,
+			Params:        []policy.MacroParamSpec{},
+			Steps:         []string{gCmd},
+			IsConfigGate:  true,
+			GateBackend:   backend,
+			GateLockClass: lockClass,
+		}
+	}
+
+	// 2. Active DB macros: project scope first, then global fallback.
+	if s.db != nil {
+		scopes := make([]string, 0, 2)
+		if projectID != "" {
+			scopes = append(scopes, "project:"+projectID)
+		}
+		scopes = append(scopes, "global")
+		for _, sc := range scopes {
+			rows, err := s.db.ListToolMacros(ctx, sc, "active")
+			if err != nil {
+				return nil, err
+			}
+			for _, m := range rows {
+				if _, exists := byName[m.Name]; exists {
+					continue
+				}
+				params, perr := parseMacroParamsJSON(m.ParamsSchemaJSON)
+				steps, serr := parseMacroStepsJSON(m.StepsJSON)
+				parseErr := errors.Join(perr, serr)
+				if params == nil {
+					params = []policy.MacroParamSpec{}
+				}
+				if steps == nil {
+					steps = []string{}
+				}
+				byName[m.Name] = resolvedMacro{
+					ID:            m.ID,
+					Scope:         m.Scope,
+					Name:          m.Name,
+					Description:   m.Description,
+					Runner:        m.Runner,
+					ReadOnly:      m.ReadOnly,
+					Origin:        s.lookupMacroOrigin(ctx, m.ID),
+					Pinned:        m.Pinned,
+					Params:        params,
+					Steps:         steps,
+					RunCount:      m.RunCount,
+					SuccessCount:  m.SuccessCount,
+					FailCount:     m.FailCount,
+					LastUsedEpoch: m.LastUsedEpoch,
+					parseErr:      parseErr,
+				}
+			}
+		}
+	}
+
+	out := make([]resolvedMacro, 0, len(byName))
+	for _, m := range byName {
+		out = append(out, m)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Pinned != out[j].Pinned {
+			return out[i].Pinned
+		}
+		return out[i].Name < out[j].Name
+	})
+	return out, nil
+}
+
+func (s *Server) recordMacroRunUsage(ctx context.Context, m resolvedMacro, allSucceeded bool) {
+	if m.IsConfigGate || s.db == nil || strings.TrimSpace(m.ID) == "" || ctx.Err() != nil {
+		return
+	}
+	epochScope := strings.TrimSpace(m.Scope)
+	if epochScope == "" {
+		epochScope = "global"
+	}
+	curEpoch, eerr := s.db.GetActivityEpoch(ctx, epochScope)
+	if eerr != nil {
+		if !errors.Is(eerr, context.Canceled) && !errors.Is(eerr, context.DeadlineExceeded) {
+			log.Printf("mcp: get activity epoch for macro %s (%s): %v", m.ID, epochScope, eerr)
+		}
+		curEpoch = 0
+	}
+	nowUnix := s.clock.Now().Unix()
+	if rerr := s.db.RecordToolMacroRun(ctx, m.ID, curEpoch, allSucceeded, nowUnix); rerr != nil {
+		if !errors.Is(rerr, context.Canceled) && !errors.Is(rerr, context.DeadlineExceeded) {
+			log.Printf("mcp: record tool_macro run %s: %v", m.ID, rerr)
+		}
+	}
+	if uerr := s.db.RecordKnowledgeItemUsage(ctx, "macro:"+m.ID, curEpoch, false, false, true, allSucceeded, !allSucceeded, nowUnix); uerr != nil {
+		if !errors.Is(uerr, db.ErrKnowledgeItemNotFound) && !errors.Is(uerr, context.Canceled) && !errors.Is(uerr, context.DeadlineExceeded) {
+			log.Printf("mcp: record knowledge_item usage for macro:%s: %v", m.ID, uerr)
+		}
+	}
+}
+
+func (s *Server) toolMacro(ctx context.Context, state *SessionState, rawArgs json.RawMessage) (string, bool) {
+	var args struct {
+		Action string            `json:"action"`
+		Name   string            `json:"name,omitempty"`
+		Args   map[string]string `json:"args,omitempty"`
+	}
+	if err := decodeStrictArgs(rawArgs, &args); err != nil {
+		return "ace_macro: " + err.Error(), true
+	}
+	action := strings.ToLower(strings.TrimSpace(args.Action))
+	switch action {
+	case "list", "inspect", "run":
+	default:
+		return fmt.Sprintf("ace_macro: invalid action %q (want list, inspect, or run)", args.Action), true
+	}
+
+	state.mu.Lock()
+	pctx := state.Policy
+	state.mu.Unlock()
+
+	macros, err := s.resolveActiveMacros(ctx, pctx)
+	if err != nil {
+		return fmt.Sprintf("ace_macro: load macros: %v", err), true
+	}
+
+	if action == "list" {
+		items := make([]macroListItem, 0, len(macros))
+		for _, m := range macros {
+			params := m.Params
+			if params == nil {
+				params = []policy.MacroParamSpec{}
+			}
+			items = append(items, macroListItem{
+				Name:        m.Name,
+				Description: m.Description,
+				Runner:      m.Runner,
+				ReadOnly:    m.ReadOnly,
+				Origin:      m.Origin,
+				Pinned:      m.Pinned,
+				Params:      params,
+				RunCount:    m.RunCount,
+			})
+		}
+		b, merr := json.Marshal(map[string]any{"macros": items})
+		if merr != nil {
+			return fmt.Sprintf("ace_macro: marshal list: %v", merr), true
+		}
+		return string(b), false
+	}
+
+	name := strings.TrimSpace(args.Name)
+	if name == "" {
+		return fmt.Sprintf("ace_macro: name is required for %s", action), true
+	}
+	var target resolvedMacro
+	found := false
+	for _, m := range macros {
+		if m.Name == name {
+			target = m
+			found = true
+			break
+		}
+	}
+	if !found {
+		return fmt.Sprintf("ace_macro: macro %q not found", name), true
+	}
+	if target.parseErr != nil {
+		return fmt.Sprintf("ace_macro: macro %q has invalid definition: %v", name, target.parseErr), true
+	}
+
+	if action == "inspect" {
+		params := target.Params
+		if params == nil {
+			params = []policy.MacroParamSpec{}
+		}
+		steps := target.Steps
+		if steps == nil {
+			steps = []string{}
+		}
+		b, merr := json.Marshal(macroInspectResult{
+			ID:            target.ID,
+			Scope:         target.Scope,
+			Name:          target.Name,
+			Description:   target.Description,
+			Runner:        target.Runner,
+			ReadOnly:      target.ReadOnly,
+			Origin:        target.Origin,
+			Pinned:        target.Pinned,
+			Params:        params,
+			Steps:         steps,
+			RunCount:      target.RunCount,
+			SuccessCount:  target.SuccessCount,
+			FailCount:     target.FailCount,
+			LastUsedEpoch: target.LastUsedEpoch,
+		})
+		if merr != nil {
+			return fmt.Sprintf("ace_macro: marshal inspect: %v", merr), true
+		}
+		return string(b), false
+	}
+
+	// action == "run"
+	if len(target.Steps) == 0 {
+		return fmt.Sprintf("ace_macro: macro %q has no steps", target.Name), true
+	}
+	switch target.Runner {
+	case "shell":
+	case "exec":
+		if s.exec == nil {
+			return "ace_macro: execution backend unavailable", true
+		}
+	default:
+		return fmt.Sprintf("ace_macro: unsupported runner %q for macro %q", target.Runner, target.Name), true
+	}
+
+	// Validate and render every step BEFORE executing any step (0 executions on any rejection).
+	renderedSteps := make([]string, len(target.Steps))
+	for i, step := range target.Steps {
+		rendered, verr := policy.RenderAndValidateMacroStep(s.policy, pctx, step, target.Params, args.Args, target.ReadOnly)
+		if verr != nil {
+			return fmt.Sprintf("ace_macro: step %d rejected: %v", i, verr), true
+		}
+		renderedSteps[i] = rendered
+	}
+
+	outputs := make([]string, 0, len(renderedSteps))
+	allSucceeded := true
+	recordStats := true
+
+	for i, cmd := range renderedSteps {
+		var stepOut string
+		var stepErr bool
+		switch target.Runner {
+		case "shell":
+			out, runErr := s.runShellCommand(ctx, pctx.WorktreePath, cmd)
+			if runErr != nil {
+				stepErr = true
+				var exitErr *exec.ExitError
+				if errors.As(runErr, &exitErr) {
+					stepOut = fmt.Sprintf("[exit %d]\n%s", exitErr.ExitCode(), out)
+				} else {
+					stepOut = fmt.Sprintf("ace_macro: %v\n%s", runErr, out)
+				}
+			} else {
+				stepOut = out
+			}
+		case "exec":
+			backend := "default"
+			lockClass := "light"
+			if target.IsConfigGate {
+				if target.GateBackend != "" {
+					backend = target.GateBackend
+				}
+				if target.GateLockClass != "" {
+					lockClass = target.GateLockClass
+				}
+			}
+			res, rerr := s.exec.SubmitOrRun(ctx, ExecRequest{
+				SessionID:    pctx.SessionID,
+				WorktreePath: pctx.WorktreePath,
+				Cmd:          cmd,
+				Backend:      backend,
+				LockClass:    lockClass,
+			})
+			if rerr != nil {
+				recordStats = false
+				allSucceeded = false
+				stepErr = true
+				if strings.TrimSpace(res.Output) != "" {
+					stepOut = fmt.Sprintf("ace_macro: %v\n%s", rerr, res.Output)
+				} else {
+					stepOut = fmt.Sprintf("ace_macro: %v", rerr)
+				}
+			} else if res.Status == "detached_queued" || res.Status == "detached_running" {
+				b, merr := json.Marshal(map[string]any{
+					"status": res.Status,
+					"job_id": res.JobID,
+					"macro":  target.Name,
+					"step":   i,
+				})
+				if merr != nil {
+					return fmt.Sprintf("ace_macro: marshal detached result: %v", merr), true
+				}
+				return string(b), false
+			} else if res.Status != "passed" {
+				if res.Status != "failed" {
+					recordStats = false
+				}
+				stepErr = true
+				if res.Output == "" {
+					stepOut = fmt.Sprintf("[status %s exit %d]", res.Status, res.ExitCode)
+				} else {
+					stepOut = res.Output
+				}
+			} else {
+				stepOut = res.Output
+			}
+		}
+
+		if len(renderedSteps) == 1 {
+			outputs = append(outputs, stepOut)
+		} else {
+			outputs = append(outputs, fmt.Sprintf("[step %d/%d]\n%s", i+1, len(renderedSteps), stepOut))
+		}
+		if stepErr {
+			allSucceeded = false
+			break
+		}
+	}
+
+	if recordStats {
+		s.recordMacroRunUsage(ctx, target, allSucceeded)
+	}
+	return strings.Join(outputs, "\n"), !allSucceeded
 }

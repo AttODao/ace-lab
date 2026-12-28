@@ -3,10 +3,13 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"strings"
 	"unicode/utf8"
 
@@ -15,6 +18,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/edit"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -366,6 +370,7 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 		if err != nil {
 			return fmt.Sprintf("ace_fact_append: %v", err), true
 		}
+		s.recordAppendedFactKnowledgeItem(ctx, "global", nil, args.Entry, meta, knowledge.GlobalFactsFileName)
 		b, merr := json.Marshal(map[string]string{
 			"fact_id": id,
 			"scope":   "global",
@@ -384,6 +389,8 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 	if err != nil {
 		return fmt.Sprintf("ace_fact_append: %v", err), true
 	}
+	pid := strings.TrimSpace(*pctx.PrimaryProjectID)
+	s.recordAppendedFactKnowledgeItem(ctx, "project:"+pid, &pid, args.Entry, meta, knowledge.FactsFileRelPath)
 	b, merr := json.Marshal(map[string]string{
 		"commit_sha": sha,
 		"path":       knowledge.FactsFileRelPath,
@@ -392,6 +399,98 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 		return fmt.Sprintf("ace_fact_append: marshal result: %v", merr), true
 	}
 	return string(b), false
+}
+
+func isPathGatedFactCue(cue string) bool {
+	c := strings.TrimSpace(cue)
+	if c == "" || c == "*" || c == "**" || c == "**/*" {
+		return false
+	}
+	return strings.ContainsAny(c, "*/")
+}
+
+func (s *Server) recordAppendedFactKnowledgeItem(
+	ctx context.Context,
+	scope string,
+	projectID *string,
+	entry string,
+	meta knowledge.FactMetadata,
+	storageRef string,
+) {
+	if s.db == nil || ctx.Err() != nil {
+		return
+	}
+	formatted, err := knowledge.FormatStructuredFact(entry, meta)
+	if err != nil {
+		log.Printf("mcp: format fact for knowledge_items tracking (%s): %v", scope, err)
+		return
+	}
+	canonicalLine := "- " + formatted
+	sum := sha256.Sum256([]byte(canonicalLine))
+	contentSHA := hex.EncodeToString(sum[:])
+	itemID := "fact:" + contentSHA[:16]
+
+	cue := strings.TrimSpace(meta.Cue)
+	itemKind := "always_on_fact"
+	cueOrPathsJSON := "[]"
+	if cue != "" {
+		if isPathGatedFactCue(cue) {
+			itemKind = "path_gated_fact"
+		}
+		cueBytes, merr := json.Marshal([]string{cue})
+		if merr != nil {
+			log.Printf("mcp: marshal cue_or_paths_json for %s: %v", itemID, merr)
+			return
+		}
+		cueOrPathsJSON = string(cueBytes)
+	}
+
+	anchorSrc := strings.TrimSpace(entry)
+	if cue != "" {
+		anchorSrc += " " + cue
+	}
+	anchors := knowledge.ExtractAnchorTokens(anchorSrc)
+	if anchors == nil {
+		anchors = []string{}
+	}
+	anchorBytes, merr := json.Marshal(anchors)
+	if merr != nil {
+		log.Printf("mcp: marshal anchor_tokens_json for %s: %v", itemID, merr)
+		return
+	}
+
+	curEpoch, eerr := s.db.GetActivityEpoch(ctx, scope)
+	if eerr != nil {
+		if !errors.Is(eerr, context.Canceled) && !errors.Is(eerr, context.DeadlineExceeded) {
+			log.Printf("mcp: get activity epoch for fact %s (%s): %v", itemID, scope, eerr)
+		}
+		curEpoch = 0
+	}
+
+	nowUnix := s.clock.Now().Unix()
+	item := db.KnowledgeItem{
+		ID:               itemID,
+		Scope:            scope,
+		ProjectID:        projectID,
+		ItemKind:         itemKind,
+		Origin:           "manual",
+		StorageRef:       storageRef,
+		ContentSHA256:    contentSHA,
+		Title:            procutil.TruncateUTF8Bytes(strings.TrimSpace(entry), 120),
+		Content:          canonicalLine,
+		CueOrPathsJSON:   cueOrPathsJSON,
+		AnchorTokensJSON: string(anchorBytes),
+		Pinned:           false,
+		Status:           "active",
+		CreatedEpoch:     curEpoch,
+		CreatedAt:        nowUnix,
+		UpdatedAt:        nowUnix,
+	}
+	if uerr := s.db.UpsertKnowledgeItem(ctx, item); uerr != nil {
+		if !errors.Is(uerr, context.Canceled) && !errors.Is(uerr, context.DeadlineExceeded) {
+			log.Printf("mcp: upsert knowledge_item for fact %s (%s): %v", itemID, scope, uerr)
+		}
+	}
 }
 
 // SettingsPatchRequest carries an ace_settings_update request to WorkspaceAdminController.
@@ -415,6 +514,9 @@ type SettingsPatchRequest struct {
 	FlowNodeRetentionHours    *int                                    `json:"flow_node_retention_hours,omitempty"`
 	FlowNodeAutoDismissHours  *int                                    `json:"flow_node_auto_dismiss_hours,omitempty"`
 	SessionAutoArchiveHours   *int                                    `json:"session_auto_archive_hours,omitempty"`
+	AutoAdjudicate            *bool                                   `json:"auto_adjudicate,omitempty"`
+	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis,omitempty"`
+	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs,omitempty"`
 	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models,omitempty"`
 	Reset                     bool                                    `json:"reset,omitempty"`
 }
@@ -713,7 +815,7 @@ func workspaceAdminToolSpecs() []ToolSpec {
 				}
 				return ToolDefinition{
 					Name:        "ace_settings_update",
-					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, feature_models) or reset all settings with reset=true.",
+					Description: "Update user settings (theme, ui_language, agent_language, default_mode, default_unattended, send_key, thinking_display, font_scale, code_wrap, hide_flow_sessions, notify_browser, notify_sound, max_warm_workers, light_concurrency, heavy_concurrency, flow_session_retention_hours, flow_node_retention_hours, flow_node_auto_dismiss_hours, session_auto_archive_hours, auto_adjudicate, auto_macro_synthesis, prune_idle_epochs, feature_models) or reset all settings with reset=true.",
 					InputSchema: map[string]any{
 						"type": "object",
 						"properties": map[string]any{
@@ -755,6 +857,20 @@ func workspaceAdminToolSpecs() []ToolSpec {
 								"minimum":     0,
 								"maximum":     config.MaxUserSessionAutoArchiveHours,
 								"description": "Hours of inactivity before idle user sessions are auto-archived (0 = disabled).",
+							},
+							"auto_adjudicate": map[string]any{
+								"type":        "boolean",
+								"description": "Enable automatic critic adjudication of pending knowledge proposals.",
+							},
+							"auto_macro_synthesis": map[string]any{
+								"type":        "boolean",
+								"description": "Enable automatic synthesis of reusable tool macros from repeated commands.",
+							},
+							"prune_idle_epochs": map[string]any{
+								"type":        "integer",
+								"minimum":     0,
+								"maximum":     1000,
+								"description": "Idle activity epochs before archiving stale auto-generated knowledge items (0 = inherit config.toml; otherwise 10..1000).",
 							},
 							"feature_models": map[string]any{
 								"type":        "object",
@@ -1005,6 +1121,9 @@ func (s *Server) toolSettingsUpdate(ctx context.Context, state *SessionState, ra
 	var req SettingsPatchRequest
 	if err := decodeStrictArgs(rawArgs, &req); err != nil {
 		return "ace_settings_update: " + err.Error(), true
+	}
+	if req.PruneIdleEpochs != nil && !config.IsValidPruneIdleEpochs(*req.PruneIdleEpochs) {
+		return fmt.Sprintf("ace_settings_update: invalid prune_idle_epochs %d (must be 0 or 10..1000)", *req.PruneIdleEpochs), true
 	}
 	res, err := admin.UpdateSettings(ctx, req)
 	if err != nil {

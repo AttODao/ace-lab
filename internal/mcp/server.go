@@ -76,6 +76,13 @@ type EventPublisher interface {
 	Publish(ev EventNotification)
 }
 
+// SkillHitHook is invoked when ace_read successfully reads a skill document
+// (SKILL.md or references/*) under a configured skills root.
+type SkillHitHook func(ctx context.Context, sessionID, projectID, skillSlug string)
+
+// ProjectGatesLoader optionally resolves .ace/project.toml verification gates for a project ID.
+type ProjectGatesLoader func(projectID string) []config.GateSpec
+
 // SessionState holds mutable per-session MCP runtime state guarded by a mutex.
 // editMu serializes toolEdit plan-gate checks, disk mutations, and EditedFiles updates
 // without holding mu across disk I/O or git locks.
@@ -149,6 +156,28 @@ func WithKnowledgeDir(dir string) Option {
 	return func(s *Server) { s.knowledgeDir = strings.TrimSpace(dir) }
 }
 
+// WithVendorSkillsDir configures the vendor skills directory for skill-hit attribution on ace_read.
+func WithVendorSkillsDir(dir string) Option {
+	return func(s *Server) { s.vendorSkillsDir = strings.TrimSpace(dir) }
+}
+
+// WithSkillHitHook registers a callback invoked when ace_read reads a skill SKILL.md or
+// references/* document under SkillsMountDir, <knowledgeDir>/skills, or vendorSkillsDir.
+func WithSkillHitHook(fn func(ctx context.Context, sessionID, projectID, skillSlug string)) Option {
+	return func(s *Server) {
+		s.skillHitHook = fn
+	}
+}
+
+// WithProjectGatesLoader registers a callback that returns project verification gates for
+// deterministic gate:<name> shortcuts in ace_macro. When unset, ace_macro loads
+// <worktree>/.ace/project.toml via config.LoadProjectRepoConfig.
+func WithProjectGatesLoader(fn func(projectID string) []config.GateSpec) Option {
+	return func(s *Server) {
+		s.projectGatesLoader = fn
+	}
+}
+
 // WithClock configures an injectable Clock for event and card timestamps.
 func WithClock(clock config.Clock) Option {
 	return func(s *Server) {
@@ -197,21 +226,24 @@ func WithActivityHeartbeatInterval(d time.Duration) Option {
 
 // Server implements the built-in "ace" MCP tool server and authenticated IPC endpoint.
 type Server struct {
-	db               *db.Store
-	blobs            *blobs.Store
-	policy           *policy.Broker
-	exec             ExecSubmitter
-	flow             FlowController
-	admin            WorkspaceAdminController
-	events           EventPublisher
-	knowledgeOpts    knowledge.LinterOptions
-	knowledgeDir     string
-	clock            config.Clock
-	shellTimeout     time.Duration
-	activityInterval time.Duration
-	activityHook     func(sessionID string)
-	registry         *ToolRegistry
-	extraToolErrs    []error
+	db                 *db.Store
+	blobs              *blobs.Store
+	policy             *policy.Broker
+	exec               ExecSubmitter
+	flow               FlowController
+	admin              WorkspaceAdminController
+	events             EventPublisher
+	knowledgeOpts      knowledge.LinterOptions
+	knowledgeDir       string
+	vendorSkillsDir    string
+	clock              config.Clock
+	shellTimeout       time.Duration
+	activityInterval   time.Duration
+	activityHook       func(sessionID string)
+	skillHitHook       func(ctx context.Context, sessionID, projectID, skillSlug string)
+	projectGatesLoader func(projectID string) []config.GateSpec
+	registry           *ToolRegistry
+	extraToolErrs      []error
 
 	mu       sync.RWMutex
 	sessions map[string]*registeredSession
@@ -253,6 +285,42 @@ func (s *Server) getActivityHook() (func(sessionID string), time.Duration) {
 		iv = 30 * time.Second
 	}
 	return fn, iv
+}
+
+// SetSkillHitHook attaches or updates the ace_read skill-hit callback after Server construction.
+func (s *Server) SetSkillHitHook(fn func(ctx context.Context, sessionID, projectID, skillSlug string)) {
+	s.mu.Lock()
+	s.skillHitHook = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) getSkillHitHook() func(ctx context.Context, sessionID, projectID, skillSlug string) {
+	s.mu.RLock()
+	fn := s.skillHitHook
+	s.mu.RUnlock()
+	return fn
+}
+
+// SetProjectGatesLoader attaches or updates the project gates loader after Server construction.
+func (s *Server) SetProjectGatesLoader(fn func(projectID string) []config.GateSpec) {
+	s.mu.Lock()
+	s.projectGatesLoader = fn
+	s.mu.Unlock()
+}
+
+func (s *Server) getProjectGatesLoader() func(projectID string) []config.GateSpec {
+	s.mu.RLock()
+	fn := s.projectGatesLoader
+	s.mu.RUnlock()
+	return fn
+}
+
+// RegisterMacroTool registers the built-in ace_macro tool on this Server's registry if not already present.
+func (s *Server) RegisterMacroTool() error {
+	if _, exists := s.registry.Lookup("ace_macro"); exists {
+		return nil
+	}
+	return s.registry.Register(MacroToolSpec())
 }
 
 // RegisterTool registers a tool on this Server's registry (rejecting duplicates).
