@@ -1651,6 +1651,461 @@ func TestPurgeExpiredFlowSessionsExactBoundaryAndGuards(t *testing.T) {
 	}
 }
 
+func TestPurgeExpiredFlowSessionsActiveRunGuards(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p1", "P1")
+
+	baseUnix := clk.Now().Unix()
+	nowUnix := baseUnix + FlowSessionRetentionSec
+	expiredTS := nowUnix - FlowSessionRetentionSec - 100
+
+	type runFixture struct {
+		runID          string
+		tag            string
+		initialStatus  string
+		terminalStatus string
+	}
+	runs := []runFixture{
+		{runID: "run-guard-q1", tag: "q1", initialStatus: "queued", terminalStatus: "completed"},
+		{runID: "run-guard-r1", tag: "r1", initialStatus: "running", terminalStatus: "failed"},
+		{runID: "run-guard-r2", tag: "r2", initialStatus: "running", terminalStatus: "cancelled"},
+	}
+
+	allSessionIDs := make([]string, 0, len(runs)*3)
+	for _, rf := range runs {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, primary_project_id, title, current_wave, total_waves, status, created_at)
+			VALUES (?, 'p1', ?, 1, 1, ?, ?);`,
+			rf.runID, rf.runID, rf.initialStatus, baseUnix,
+		); err != nil {
+			t.Fatalf("seed flow_run %s: %v", rf.runID, err)
+		}
+
+		workerNodeID := "n-" + rf.tag + "-worker"
+		nodeRefID := "n-" + rf.tag + "-node"
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, updated_at)
+			VALUES (?, ?, 1, 'agent', 'p1', 'Worker Ref Node', 'done', ?),
+			       (?, ?, 1, 'agent', 'p1', 'Flow Node Ref', 'done', ?);`,
+			workerNodeID, rf.runID, baseUnix,
+			nodeRefID, rf.runID, baseUnix,
+		); err != nil {
+			t.Fatalf("seed flow_nodes for %s: %v", rf.runID, err)
+		}
+
+		// Exercise all 3 active-run linkage paths in isolation:
+		// 1) sessions.active_flow_run_id only (flow_node_id NULL, no worker_session_id ref)
+		// 2) flow_nodes.worker_session_id only (active_flow_run_id NULL, flow_node_id NULL)
+		// 3) flow_nodes.id = sessions.flow_node_id only (active_flow_run_id NULL, worker_session_id NULL)
+		sActive := "s-" + rf.tag + "-active"
+		sWorker := "s-" + rf.tag + "-worker"
+		sNode := "s-" + rf.tag + "-node"
+
+		for _, rec := range []SessionRecord{
+			{ID: sActive, PrimaryProjectID: strPtr("p1"), ActiveFlowRunID: strPtr(rf.runID), Title: sActive, Source: "flow", WorktreePath: "/tmp/wt-" + sActive, EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof", AttentionState: "idle", UpdatedAt: expiredTS},
+			{ID: sWorker, PrimaryProjectID: strPtr("p1"), Title: sWorker, Source: "flow", WorktreePath: "/tmp/wt-" + sWorker, EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof", AttentionState: "idle", UpdatedAt: expiredTS},
+			{ID: sNode, PrimaryProjectID: strPtr("p1"), FlowNodeID: strPtr(nodeRefID), Title: sNode, Source: "flow", WorktreePath: "/tmp/wt-" + sNode, EngineID: "eng", ModelID: "mod", BehaviorProfileID: "prof", AttentionState: "idle", UpdatedAt: expiredTS},
+		} {
+			if err := store.InsertSession(ctx, rec); err != nil {
+				t.Fatalf("InsertSession %s: %v", rec.ID, err)
+			}
+			if _, err := store.Writer().ExecContext(ctx, `
+				INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, session_id, payload_json)
+				VALUES (?, ?, 1, ?, '{}');`,
+				"ev-"+rec.ID, "session:"+rec.ID, rec.ID,
+			); err != nil {
+				t.Fatalf("seed outbox %s: %v", rec.ID, err)
+			}
+			allSessionIDs = append(allSessionIDs, rec.ID)
+		}
+
+		if _, err := store.Writer().ExecContext(ctx, `
+			UPDATE flow_nodes SET worker_session_id = ? WHERE id = ?;`,
+			sWorker, workerNodeID,
+		); err != nil {
+			t.Fatalf("bind worker_session_id %s -> %s: %v", workerNodeID, sWorker, err)
+		}
+	}
+
+	listSessions := func() []string {
+		t.Helper()
+		rows, err := store.Reader().QueryContext(ctx, `SELECT id FROM sessions ORDER BY id ASC;`)
+		if err != nil {
+			t.Fatalf("query sessions: %v", err)
+		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if serr := rows.Scan(&id); serr != nil {
+				cerr := rows.Close()
+				t.Fatalf("scan session id: %v", errors.Join(serr, cerr))
+			}
+			ids = append(ids, id)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			cerr := rows.Close()
+			t.Fatalf("iterate sessions: %v", errors.Join(rerr, cerr))
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close session rows: %v", cerr)
+		}
+		return ids
+	}
+
+	assertOutboxState := func(sid string, wantResolved bool) {
+		t.Helper()
+		var resAt sql.NullInt64
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT resolved_at FROM outbox_notifications WHERE external_upsert_key = ?;`,
+			"session:"+sid,
+		).Scan(&resAt); err != nil {
+			t.Fatalf("query outbox %s: %v", sid, err)
+		}
+		if wantResolved {
+			if !resAt.Valid || resAt.Int64 != nowUnix {
+				t.Fatalf("outbox(%s).resolved_at = %+v, want %d", sid, resAt, nowUnix)
+			}
+		} else if resAt.Valid {
+			t.Fatalf("outbox(%s).resolved_at = %d, want NULL", sid, resAt.Int64)
+		}
+	}
+
+	// 1. While all 3 runs are queued/running, ZERO expired idle flow worker sessions may be purged.
+	purgedActive, err := store.PurgeExpiredFlowSessions(ctx, nowUnix, FlowSessionRetentionSec)
+	if err != nil {
+		t.Fatalf("PurgeExpiredFlowSessions while active: %v", err)
+	}
+	if len(purgedActive) != 0 {
+		t.Fatalf("purged while runs active = %+v, want empty", purgedActive)
+	}
+	if got := listSessions(); len(got) != len(allSessionIDs) {
+		t.Fatalf("surviving sessions while active = %v (len %d), want %d", got, len(got), len(allSessionIDs))
+	}
+	for _, sid := range allSessionIDs {
+		assertOutboxState(sid, false)
+	}
+
+	// 2. Transition each run sequentially to completed / failed / cancelled and verify exact 3-path purge.
+	remaining := map[string]bool{}
+	for _, sid := range allSessionIDs {
+		remaining[sid] = true
+	}
+	for _, rf := range runs {
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = ?, finished_at = ? WHERE id = ?;`,
+			rf.terminalStatus, baseUnix, rf.runID,
+		); err != nil {
+			t.Fatalf("transition %s -> %s: %v", rf.runID, rf.terminalStatus, err)
+		}
+
+		purged, err := store.PurgeExpiredFlowSessions(ctx, nowUnix, FlowSessionRetentionSec)
+		if err != nil {
+			t.Fatalf("PurgeExpiredFlowSessions after %s=%s: %v", rf.runID, rf.terminalStatus, err)
+		}
+		gotIDs := make([]string, len(purged))
+		for i, p := range purged {
+			gotIDs[i] = p.ID
+		}
+		wantIDs := []string{"s-" + rf.tag + "-active", "s-" + rf.tag + "-node", "s-" + rf.tag + "-worker"}
+		if strings.Join(gotIDs, ",") != strings.Join(wantIDs, ",") {
+			t.Fatalf("purged after %s=%s: got %v, want %v", rf.runID, rf.terminalStatus, gotIDs, wantIDs)
+		}
+
+		for _, sid := range wantIDs {
+			delete(remaining, sid)
+			assertOutboxState(sid, true)
+		}
+		for sid := range remaining {
+			assertOutboxState(sid, false)
+		}
+		if gotSurviving := listSessions(); len(gotSurviving) != len(remaining) {
+			t.Fatalf("surviving sessions after %s=%s: got %v, want %d remaining", rf.runID, rf.terminalStatus, gotSurviving, len(remaining))
+		}
+
+		var wsid sql.NullString
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT worker_session_id FROM flow_nodes WHERE id = ?;`,
+			"n-"+rf.tag+"-worker",
+		).Scan(&wsid); err != nil {
+			t.Fatalf("query worker_session_id for n-%s-worker: %v", rf.tag, err)
+		}
+		if wsid.Valid {
+			t.Fatalf("flow_nodes(n-%s-worker).worker_session_id = %q, want NULL", rf.tag, wsid.String)
+		}
+	}
+
+	if got := listSessions(); len(got) != 0 {
+		t.Fatalf("expected 0 sessions after all runs terminal, got %v", got)
+	}
+}
+
+func TestAutoArchiveExpiredSessionsBoundaryAndGuards(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+
+	seedProject(t, store, "p1", "P1")
+
+	const retentionSec int64 = 48 * 3600 // 172800s
+	baseUnix := clk.Now().Unix()
+	nowUnix := baseUnix + retentionSec
+
+	for _, fr := range []struct{ id, status string }{
+		{"run-queued", "queued"},
+		{"run-running", "running"},
+		{"run-completed", "completed"},
+		{"run-failed", "failed"},
+		{"run-cancelled", "cancelled"},
+	} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, primary_project_id, title, current_wave, total_waves, status, created_at)
+			VALUES (?, 'p1', ?, 1, 1, ?, ?);`, fr.id, fr.id, fr.status, baseUnix,
+		); err != nil {
+			t.Fatalf("seed flow_run %s: %v", fr.id, err)
+		}
+	}
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, project_id, title, status, updated_at)
+		VALUES ('n-1', 'run-completed', 1, 'agent', 'p1', 'Node 1', 'done', ?);`, baseUnix,
+	); err != nil {
+		t.Fatalf("seed flow_node: %v", err)
+	}
+
+	mkSess := func(id, source, state string, runID, nodeID *string, updatedAt int64) SessionRecord {
+		return SessionRecord{
+			ID:                id,
+			PrimaryProjectID:  strPtr("p1"),
+			ActiveFlowRunID:   runID,
+			FlowNodeID:        nodeID,
+			Title:             id,
+			Source:            source,
+			WorktreePath:      "/tmp/wt-" + id,
+			EngineID:          "eng",
+			ModelID:           "mod",
+			BehaviorProfileID: "prof",
+			AttentionState:    state,
+			UpdatedAt:         updatedAt,
+		}
+	}
+
+	oldTS := nowUnix - retentionSec - 500
+	cases := []struct {
+		rec            SessionRecord
+		wantStateAfter string
+	}{
+		// Exact boundary: 1s below retention stays idle; exact retention transitions to archived.
+		{mkSess("s-keep-boundary", "web", "idle", nil, nil, nowUnix-(retentionSec-1)), "idle"},
+		{mkSess("s-arch-boundary", "web", "idle", nil, nil, nowUnix-retentionSec), "archived"},
+		{mkSess("s-arch-blank-node", "interactive", "idle", nil, strPtr("   "), oldTS-10), "archived"},
+		// Guards: source='flow' and non-empty flow_node_id MUST NOT be archived.
+		{mkSess("s-guard-flow-src", "flow", "idle", nil, nil, oldTS), "idle"},
+		{mkSess("s-guard-flow-node", "web", "idle", nil, strPtr("n-1"), oldTS), "idle"},
+		// Guards: non-idle attention states MUST NOT be archived.
+		{mkSess("s-guard-running", "web", "running", nil, nil, oldTS), "running"},
+		{mkSess("s-guard-waiting", "web", "waiting_exec", nil, nil, oldTS), "waiting_exec"},
+		{mkSess("s-guard-blocked", "web", "blocked", nil, nil, oldTS), "blocked"},
+		{mkSess("s-guard-handoff", "web", "handoff", nil, nil, oldTS), "handoff"},
+		{mkSess("s-guard-errored", "web", "errored", nil, nil, oldTS), "errored"},
+		{mkSess("s-guard-archived", "web", "archived", nil, nil, oldTS), "archived"},
+		// Guards: idle sessions pointing to queued/running flow_runs MUST NOT be archived.
+		{mkSess("s-guard-run-queued", "web", "idle", strPtr("run-queued"), nil, oldTS), "idle"},
+		{mkSess("s-guard-run-running", "web", "idle", strPtr("run-running"), nil, oldTS), "idle"},
+		// Guards: pending prompt_queue item and active flow_runs linked via origin_session_id MUST NOT be archived.
+		{mkSess("s-guard-prompt-queue", "web", "idle", nil, nil, oldTS), "idle"},
+		{mkSess("s-guard-origin-queued", "web", "idle", nil, nil, oldTS), "idle"},
+		{mkSess("s-guard-origin-running-finished-ref", "web", "idle", strPtr("run-completed"), nil, oldTS), "idle"},
+		// Terminal flow runs (completed/failed/cancelled, including origin_session_id linkage): idle sessions MUST be archived.
+		{mkSess("s-arch-origin-completed", "web", "idle", nil, nil, oldTS-4), "archived"},
+		{mkSess("s-arch-run-completed", "web", "idle", strPtr("run-completed"), nil, oldTS-1), "archived"},
+		{mkSess("s-arch-run-failed", "web", "idle", strPtr("run-failed"), nil, oldTS-2), "archived"},
+		{mkSess("s-arch-run-cancelled", "web", "idle", strPtr("run-cancelled"), nil, oldTS-3), "archived"},
+	}
+	for _, tc := range cases {
+		if err := store.InsertSession(ctx, tc.rec); err != nil {
+			t.Fatalf("InsertSession %s: %v", tc.rec.ID, err)
+		}
+	}
+
+	if err := store.InsertPromptQueueItem(ctx, PromptQueueRecord{
+		ID:        "pq-guard-1",
+		SessionID: "s-guard-prompt-queue",
+		Mode:      "queue",
+		Content:   "queued user prompt",
+		Position:  1,
+		CreatedAt: baseUnix,
+	}); err != nil {
+		t.Fatalf("InsertPromptQueueItem pq-guard-1: %v", err)
+	}
+	for _, fr := range []struct{ id, originSID, status string }{
+		{"run-origin-queued", "s-guard-origin-queued", "queued"},
+		{"run-origin-running", "s-guard-origin-running-finished-ref", "running"},
+		{"run-origin-completed", "s-arch-origin-completed", "completed"},
+	} {
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, primary_project_id, origin_session_id, title, current_wave, total_waves, status, created_at)
+			VALUES (?, 'p1', ?, ?, 1, 1, ?, ?);`,
+			fr.id, fr.originSID, fr.id, fr.status, baseUnix,
+		); err != nil {
+			t.Fatalf("seed origin flow_run %s: %v", fr.id, err)
+		}
+	}
+
+	preResolvedAt := baseUnix - 77
+	if _, err := store.Writer().ExecContext(ctx, `
+		INSERT INTO outbox_notifications(event_dedup_key, external_upsert_key, tier, session_id, payload_json, resolved_at)
+		VALUES ('aa-open-1', 'session:s-arch-boundary', 1, 's-arch-boundary', '{}', NULL),
+		       ('aa-prev-1', 'session:s-arch-boundary', 1, 's-arch-boundary', '{}', ?),
+		       ('aa-open-2', 'session:s-arch-run-completed', 1, 's-arch-run-completed', '{}', NULL),
+		       ('aa-open-3', 'session:s-arch-origin-completed', 1, 's-arch-origin-completed', '{}', NULL),
+		       ('aa-keep-1', 'session:s-keep-boundary', 1, 's-keep-boundary', '{}', NULL),
+		       ('aa-keep-2', 'session:s-guard-flow-src', 1, 's-guard-flow-src', '{}', NULL),
+		       ('aa-keep-3', 'session:s-guard-handoff', 1, 's-guard-handoff', '{}', NULL),
+		       ('aa-keep-4', 'session:s-guard-archived', 1, 's-guard-archived', '{}', NULL),
+		       ('aa-keep-5', 'session:s-guard-run-running', 1, 's-guard-run-running', '{}', NULL),
+		       ('aa-keep-6', 'session:s-guard-prompt-queue', 1, 's-guard-prompt-queue', '{}', NULL),
+		       ('aa-keep-7', 'session:s-guard-origin-queued', 1, 's-guard-origin-queued', '{}', NULL),
+		       ('aa-keep-8', 'session:s-guard-origin-running-finished-ref', 1, 's-guard-origin-running-finished-ref', '{}', NULL);`,
+		preResolvedAt,
+	); err != nil {
+		t.Fatalf("seed outbox_notifications: %v", err)
+	}
+
+	// 1. retentionSec <= 0 returns (nil, nil) with 0 DB mutations.
+	for _, disabledTTL := range []int64{0, -1, -3600} {
+		got, err := store.AutoArchiveExpiredSessions(ctx, nowUnix, disabledTTL)
+		if err != nil || got != nil {
+			t.Fatalf("AutoArchiveExpiredSessions(ttl=%d) = (%v, %v), want (nil, nil)", disabledTTL, got, err)
+		}
+	}
+	for _, tc := range cases {
+		var st string
+		var upd int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT attention_state, updated_at FROM sessions WHERE id = ?;`, tc.rec.ID).Scan(&st, &upd); err != nil {
+			t.Fatalf("check disabled state %s: %v", tc.rec.ID, err)
+		}
+		if st != tc.rec.AttentionState || upd != tc.rec.UpdatedAt {
+			t.Fatalf("session %s mutated when retentionSec <= 0: got (%q, %d), want (%q, %d)",
+				tc.rec.ID, st, upd, tc.rec.AttentionState, tc.rec.UpdatedAt)
+		}
+	}
+	var unresolvedBefore int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM outbox_notifications WHERE resolved_at IS NULL;`).Scan(&unresolvedBefore); err != nil {
+		t.Fatalf("count unresolved outbox before: %v", err)
+	}
+	if unresolvedBefore != 11 {
+		t.Fatalf("unresolved outbox count before = %d, want 11", unresolvedBefore)
+	}
+
+	// 2. Run auto-archive with positive retentionSec and verify exact archived IDs, preserved updated_at, and outbox resolution.
+	archived, err := store.AutoArchiveExpiredSessions(ctx, nowUnix, retentionSec)
+	if err != nil {
+		t.Fatalf("AutoArchiveExpiredSessions: %v", err)
+	}
+	wantArchived := []string{
+		"s-arch-blank-node",
+		"s-arch-boundary",
+		"s-arch-origin-completed",
+		"s-arch-run-cancelled",
+		"s-arch-run-completed",
+		"s-arch-run-failed",
+	}
+	if strings.Join(archived, ",") != strings.Join(wantArchived, ",") {
+		t.Fatalf("archived = %v, want %v", archived, wantArchived)
+	}
+
+	for _, tc := range cases {
+		var st string
+		var upd int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT attention_state, updated_at FROM sessions WHERE id = ?;`, tc.rec.ID).Scan(&st, &upd); err != nil {
+			t.Fatalf("query session %s after archive: %v", tc.rec.ID, err)
+		}
+		if st != tc.wantStateAfter {
+			t.Fatalf("session %s attention_state = %q, want %q", tc.rec.ID, st, tc.wantStateAfter)
+		}
+		if upd != tc.rec.UpdatedAt {
+			t.Fatalf("session %s updated_at overwritten: got %d, want original %d", tc.rec.ID, upd, tc.rec.UpdatedAt)
+		}
+	}
+
+	for _, dedupKey := range []string{"aa-open-1", "aa-open-2", "aa-open-3"} {
+		var resAt sql.NullInt64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT resolved_at FROM outbox_notifications WHERE event_dedup_key = ?;`, dedupKey).Scan(&resAt); err != nil {
+			t.Fatalf("query outbox %s: %v", dedupKey, err)
+		}
+		if !resAt.Valid || resAt.Int64 != nowUnix {
+			t.Fatalf("outbox(%s).resolved_at = %+v, want %d", dedupKey, resAt, nowUnix)
+		}
+	}
+	var prevRes sql.NullInt64
+	if err := store.Reader().QueryRowContext(ctx, `SELECT resolved_at FROM outbox_notifications WHERE event_dedup_key = 'aa-prev-1';`).Scan(&prevRes); err != nil {
+		t.Fatalf("query aa-prev-1: %v", err)
+	}
+	if !prevRes.Valid || prevRes.Int64 != preResolvedAt {
+		t.Fatalf("already-resolved outbox aa-prev-1 overwritten: got %+v, want %d", prevRes, preResolvedAt)
+	}
+	for _, dedupKey := range []string{"aa-keep-1", "aa-keep-2", "aa-keep-3", "aa-keep-4", "aa-keep-5", "aa-keep-6", "aa-keep-7", "aa-keep-8"} {
+		var resAt sql.NullInt64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT resolved_at FROM outbox_notifications WHERE event_dedup_key = ?;`, dedupKey).Scan(&resAt); err != nil {
+			t.Fatalf("query kept outbox %s: %v", dedupKey, err)
+		}
+		if resAt.Valid {
+			t.Fatalf("kept outbox(%s).resolved_at = %d, want NULL", dedupKey, resAt.Int64)
+		}
+	}
+
+	// 3. Idempotent on second call at the same timestamp.
+	again, err := store.AutoArchiveExpiredSessions(ctx, nowUnix, retentionSec)
+	if err != nil {
+		t.Fatalf("second AutoArchiveExpiredSessions: %v", err)
+	}
+	if len(again) != 0 {
+		t.Fatalf("second AutoArchiveExpiredSessions returned %v, want empty", again)
+	}
+
+	// 4. Once pending prompt_queue items are drained and origin-linked flow_runs finish, those sessions auto-archive cleanly.
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM prompt_queue WHERE id = 'pq-guard-1';`); err != nil {
+		t.Fatalf("delete pq-guard-1: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = 'run-origin-queued';`, baseUnix); err != nil {
+		t.Fatalf("complete run-origin-queued: %v", err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = 'run-origin-running';`, baseUnix); err != nil {
+		t.Fatalf("fail run-origin-running: %v", err)
+	}
+	unblocked, err := store.AutoArchiveExpiredSessions(ctx, nowUnix, retentionSec)
+	if err != nil {
+		t.Fatalf("AutoArchiveExpiredSessions after unblocking: %v", err)
+	}
+	wantUnblocked := []string{
+		"s-guard-origin-queued",
+		"s-guard-origin-running-finished-ref",
+		"s-guard-prompt-queue",
+	}
+	if strings.Join(unblocked, ",") != strings.Join(wantUnblocked, ",") {
+		t.Fatalf("unblocked archived = %v, want %v", unblocked, wantUnblocked)
+	}
+	for _, sid := range wantUnblocked {
+		var st string
+		var upd int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT attention_state, updated_at FROM sessions WHERE id = ?;`, sid).Scan(&st, &upd); err != nil {
+			t.Fatalf("query unblocked session %s: %v", sid, err)
+		}
+		if st != "archived" || upd != oldTS {
+			t.Fatalf("unblocked session %s = (%q, %d), want ('archived', %d)", sid, st, upd, oldTS)
+		}
+	}
+	for _, dedupKey := range []string{"aa-keep-6", "aa-keep-7", "aa-keep-8"} {
+		var resAt sql.NullInt64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT resolved_at FROM outbox_notifications WHERE event_dedup_key = ?;`, dedupKey).Scan(&resAt); err != nil {
+			t.Fatalf("query unblocked outbox %s: %v", dedupKey, err)
+		}
+		if !resAt.Valid || resAt.Int64 != nowUnix {
+			t.Fatalf("unblocked outbox(%s).resolved_at = %+v, want %d", dedupKey, resAt, nowUnix)
+		}
+	}
+}
+
 func validTestProposal(dedupKey string) KnowledgeProposal {
 	return KnowledgeProposal{
 		SourceKind:      "gate_recovery",
@@ -2187,7 +2642,11 @@ func assertDBUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 		got.CodeWrap != want.CodeWrap ||
 		got.HideFlowSessions != want.HideFlowSessions ||
 		got.NotifyBrowser != want.NotifyBrowser ||
-		got.NotifySound != want.NotifySound {
+		got.NotifySound != want.NotifySound ||
+		got.FlowSessionRetentionHours != want.FlowSessionRetentionHours ||
+		got.FlowNodeRetentionHours != want.FlowNodeRetentionHours ||
+		got.FlowNodeAutoDismissHours != want.FlowNodeAutoDismissHours ||
+		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
 	if got.FeatureModels == nil {
@@ -2256,18 +2715,22 @@ func TestAppSettingsMigrationV4AndUserSettingsCRUD(t *testing.T) {
 	// 3. SaveUserSettings -> LoadUserSettings roundtrip preserving HideFlowSessions:false, CodeWrap:true,
 	// custom Theme, and FeatureModels overrides (while stripping unknown slots / empty-model entries).
 	toSave := config.UserSettings{
-		Theme:             "tokyo-night",
-		UILanguage:        "ja",
-		AgentLanguage:     "en",
-		DefaultMode:       "ask_plan",
-		DefaultUnattended: true,
-		SendKey:           "ctrl_enter",
-		ThinkingDisplay:   "always_expanded",
-		FontScale:         "comfortable",
-		CodeWrap:          true,
-		HideFlowSessions:  false,
-		NotifyBrowser:     true,
-		NotifySound:       true,
+		Theme:                     "tokyo-night",
+		UILanguage:                "ja",
+		AgentLanguage:             "en",
+		DefaultMode:               "ask_plan",
+		DefaultUnattended:         true,
+		SendKey:                   "ctrl_enter",
+		ThinkingDisplay:           "always_expanded",
+		FontScale:                 "comfortable",
+		CodeWrap:                  true,
+		HideFlowSessions:          false,
+		NotifyBrowser:             true,
+		NotifySound:               true,
+		FlowSessionRetentionHours: 48,
+		FlowNodeRetentionHours:    240,
+		FlowNodeAutoDismissHours:  12,
+		SessionAutoArchiveHours:   168,
 		FeatureModels: map[string]config.FeatureModelOverride{
 			config.FeatureSlotChat:      {Engine: " eng-main ", Model: " model-chat ", BehaviorProfile: " prof-chat ", Effort: " high "},
 			config.FeatureSlotArchitect: {Model: "model-arch"},
@@ -2291,18 +2754,22 @@ func TestAppSettingsMigrationV4AndUserSettingsCRUD(t *testing.T) {
 		t.Fatalf("LoadUserSettings(saved) = (found=%v, err=%v), want (true, nil)", found, err)
 	}
 	wantSaved := config.UserSettings{
-		Theme:             "tokyo-night",
-		UILanguage:        "ja",
-		AgentLanguage:     "en",
-		DefaultMode:       "ask_plan",
-		DefaultUnattended: true,
-		SendKey:           "ctrl_enter",
-		ThinkingDisplay:   "always_expanded",
-		FontScale:         "comfortable",
-		CodeWrap:          true,
-		HideFlowSessions:  false,
-		NotifyBrowser:     true,
-		NotifySound:       true,
+		Theme:                     "tokyo-night",
+		UILanguage:                "ja",
+		AgentLanguage:             "en",
+		DefaultMode:               "ask_plan",
+		DefaultUnattended:         true,
+		SendKey:                   "ctrl_enter",
+		ThinkingDisplay:           "always_expanded",
+		FontScale:                 "comfortable",
+		CodeWrap:                  true,
+		HideFlowSessions:          false,
+		NotifyBrowser:             true,
+		NotifySound:               true,
+		FlowSessionRetentionHours: 48,
+		FlowNodeRetentionHours:    240,
+		FlowNodeAutoDismissHours:  12,
+		SessionAutoArchiveHours:   168,
 		FeatureModels: map[string]config.FeatureModelOverride{
 			config.FeatureSlotChat:      {Engine: "eng-main", Model: "model-chat", BehaviorProfile: "prof-chat", Effort: "high"},
 			config.FeatureSlotArchitect: {Model: "model-arch"},
@@ -2310,9 +2777,13 @@ func TestAppSettingsMigrationV4AndUserSettingsCRUD(t *testing.T) {
 	}
 	assertDBUserSettingsEqual(t, gotSaved, wantSaved)
 
-	// Upsert with explicit nowUnix updates existing row in place.
+	// Upsert with explicit nowUnix updates existing row in place and normalizes out-of-range retention fields to 0.
 	updatedSettings := wantSaved
 	updatedSettings.Theme = "catppuccin-mocha"
+	updatedSettings.FlowSessionRetentionHours = config.MaxUserFlowSessionRetentionHours
+	updatedSettings.FlowNodeRetentionHours = config.MaxUserFlowNodeRetentionHours + 1
+	updatedSettings.FlowNodeAutoDismissHours = config.MaxUserFlowNodeAutoDismissHours
+	updatedSettings.SessionAutoArchiveHours = 720
 	if err := store.SaveUserSettings(ctx, updatedSettings, clk.Now().Unix()+42); err != nil {
 		t.Fatalf("SaveUserSettings(update): %v", err)
 	}
@@ -2326,7 +2797,9 @@ func TestAppSettingsMigrationV4AndUserSettingsCRUD(t *testing.T) {
 	if err != nil || !found {
 		t.Fatalf("LoadUserSettings(updated) = (found=%v, err=%v), want (true, nil)", found, err)
 	}
-	assertDBUserSettingsEqual(t, gotUpdated, updatedSettings)
+	wantUpdated := updatedSettings
+	wantUpdated.FlowNodeRetentionHours = 0
+	assertDBUserSettingsEqual(t, gotUpdated, wantUpdated)
 
 	// 4. Partial JSON in DB preserves HideFlowSessions:true default and fills omitted fields from defaults.
 	if _, err := store.Writer().ExecContext(ctx,

@@ -4211,3 +4211,778 @@ func TestFlowAutoRepairTelemetryAndCheckpoints(t *testing.T) {
 		}
 	})
 }
+
+func TestSweepExpiredNodesWithTTL(t *testing.T) {
+	ctx := context.Background()
+
+	seedFailedNode := func(t *testing.T, eng *FlowEngine, store *db.Store, ob *notify.OutboxWorker, runID, nodeID string, updatedAt int64) {
+		t.Helper()
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    runID,
+			Title: "sweep ttl " + runID,
+			Nodes: []NodeSpec{
+				{ID: nodeID, Kind: NodeKindExec, Title: nodeID, PromptSpec: "exit 1"},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun %s: %v", runID, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'failed', resolution_state = ?, updated_at = ? WHERE id = ?;`,
+			ResolutionUnresolved, updatedAt, nodeID,
+		); err != nil {
+			t.Fatalf("update node %s: %v", nodeID, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = ?;`,
+			updatedAt, runID,
+		); err != nil {
+			t.Fatalf("update run %s: %v", runID, err)
+		}
+		if _, _, err := ob.Enqueue(ctx, notify.EnqueueParams{
+			EventDedupKey:     "flow_node:" + nodeID + ":1",
+			ExternalUpsertKey: "flow_node:" + nodeID,
+			Tier:              1,
+			PayloadJSON:       fmt.Sprintf(`{"node":%q}`, nodeID),
+		}); err != nil {
+			t.Fatalf("enqueue outbox %s: %v", nodeID, err)
+		}
+	}
+
+	t.Run("custom_shorter_ttl", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 10, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		_, store, bus, ob, sink := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		const customTTL int64 = 2 * 3600 // 7200s
+		seedFailedNode(t, eng, store, ob, "r-short", "n-short", startTime.Unix())
+
+		clock.Advance(time.Duration(customTTL-1) * time.Second)
+		sweptEarly, err := eng.SweepExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("SweepExpiredNodesWithTTL at 7199s: %v", err)
+		}
+		if len(sweptEarly) != 0 {
+			t.Fatalf("sweptEarly at 7199s = %v, want empty", sweptEarly)
+		}
+		assertNodeResolutionDB(t, store, "n-short", ResolutionUnresolved)
+		assertOutboxResolved(t, store, "flow_node:n-short", false)
+		if got := sink.count("flow_node:n-short"); got != 0 {
+			t.Fatalf("sink.count(n-short) at 7199s = %d, want 0", got)
+		}
+
+		clock.Advance(1 * time.Second)
+		sweptExact, err := eng.SweepExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("SweepExpiredNodesWithTTL at 7200s: %v", err)
+		}
+		if !slices.Equal(sweptExact, []string{"n-short"}) {
+			t.Fatalf("sweptExact at 7200s = %v, want [n-short]", sweptExact)
+		}
+		assertNodeResolutionDB(t, store, "n-short", ResolutionAutoDismissed)
+		assertOutboxResolved(t, store, "flow_node:n-short", true)
+		if got := sink.count("flow_node:n-short"); got != 1 {
+			t.Fatalf("sink.count(n-short) at 7200s = %d, want 1", got)
+		}
+
+		// Idempotent on second call.
+		sweptAgain, err := eng.SweepExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("second SweepExpiredNodesWithTTL: %v", err)
+		}
+		if len(sweptAgain) != 0 {
+			t.Fatalf("second sweep = %v, want empty", sweptAgain)
+		}
+		if got := sink.count("flow_node:n-short"); got != 1 {
+			t.Fatalf("sink.count(n-short) after second sweep = %d, want 1", got)
+		}
+	})
+
+	t.Run("custom_longer_ttl", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 11, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		_, store, bus, ob, sink := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		const customTTL int64 = 48 * 3600 // 172800s
+		seedFailedNode(t, eng, store, ob, "r-long", "n-long", startTime.Unix())
+
+		// At default 24h (86400s), node MUST NOT be swept under 48h TTL.
+		clock.Advance(time.Duration(AutoDismissAfterSec) * time.Second)
+		swept24h, err := eng.SweepExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("SweepExpiredNodesWithTTL at 24h: %v", err)
+		}
+		if len(swept24h) != 0 {
+			t.Fatalf("swept at 24h under 48h TTL = %v, want empty", swept24h)
+		}
+		assertNodeResolutionDB(t, store, "n-long", ResolutionUnresolved)
+		assertOutboxResolved(t, store, "flow_node:n-long", false)
+		if got := sink.count("flow_node:n-long"); got != 0 {
+			t.Fatalf("sink.count(n-long) at 24h = %d, want 0", got)
+		}
+
+		// At 48h - 1s (172799s), still not swept.
+		clock.Advance(time.Duration(customTTL-AutoDismissAfterSec-1) * time.Second)
+		sweptBefore, err := eng.SweepExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("SweepExpiredNodesWithTTL at 172799s: %v", err)
+		}
+		if len(sweptBefore) != 0 {
+			t.Fatalf("swept at 172799s = %v, want empty", sweptBefore)
+		}
+		assertNodeResolutionDB(t, store, "n-long", ResolutionUnresolved)
+		assertOutboxResolved(t, store, "flow_node:n-long", false)
+		if got := sink.count("flow_node:n-long"); got != 0 {
+			t.Fatalf("sink.count(n-long) at 172799s = %d, want 0", got)
+		}
+
+		// At exact 48h (172800s), swept and outbox/sink resolved.
+		clock.Advance(1 * time.Second)
+		sweptExact, err := eng.SweepExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("SweepExpiredNodesWithTTL at 172800s: %v", err)
+		}
+		if !slices.Equal(sweptExact, []string{"n-long"}) {
+			t.Fatalf("swept at 172800s = %v, want [n-long]", sweptExact)
+		}
+		assertNodeResolutionDB(t, store, "n-long", ResolutionAutoDismissed)
+		assertOutboxResolved(t, store, "flow_node:n-long", true)
+		if got := sink.count("flow_node:n-long"); got != 1 {
+			t.Fatalf("sink.count(n-long) at 172800s = %d, want 1", got)
+		}
+	})
+
+	t.Run("non_positive_ttl_falls_back_to_default", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 12, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		_, store, bus, ob, sink := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		seedFailedNode(t, eng, store, ob, "r-zero", "n-zero", startTime.Unix())
+		seedFailedNode(t, eng, store, ob, "r-neg", "n-neg", startTime.Unix()+1)
+
+		// At AutoDismissAfterSec - 1 (86399s), neither 0 nor negative TTL sweeps anything.
+		clock.Advance(time.Duration(AutoDismissAfterSec-1) * time.Second)
+		for _, ttl := range []int64{0, -3600} {
+			swept, serr := eng.SweepExpiredNodesWithTTL(ctx, ttl)
+			if serr != nil {
+				t.Fatalf("SweepExpiredNodesWithTTL(%d) at 86399s: %v", ttl, serr)
+			}
+			if len(swept) != 0 {
+				t.Fatalf("SweepExpiredNodesWithTTL(%d) at 86399s = %v, want empty", ttl, swept)
+			}
+		}
+		assertNodeResolutionDB(t, store, "n-zero", ResolutionUnresolved)
+		assertNodeResolutionDB(t, store, "n-neg", ResolutionUnresolved)
+		assertOutboxResolved(t, store, "flow_node:n-zero", false)
+		assertOutboxResolved(t, store, "flow_node:n-neg", false)
+
+		// At exact AutoDismissAfterSec (86400s for n-zero, 86399s for n-neg): ttl=0 sweeps only n-zero.
+		clock.Advance(1 * time.Second)
+		sweptZero, err := eng.SweepExpiredNodesWithTTL(ctx, 0)
+		if err != nil {
+			t.Fatalf("SweepExpiredNodesWithTTL(0) at 86400s: %v", err)
+		}
+		if !slices.Equal(sweptZero, []string{"n-zero"}) {
+			t.Fatalf("SweepExpiredNodesWithTTL(0) at 86400s = %v, want [n-zero]", sweptZero)
+		}
+		assertNodeResolutionDB(t, store, "n-zero", ResolutionAutoDismissed)
+		assertOutboxResolved(t, store, "flow_node:n-zero", true)
+		if got := sink.count("flow_node:n-zero"); got != 1 {
+			t.Fatalf("sink.count(n-zero) = %d, want 1", got)
+		}
+		assertNodeResolutionDB(t, store, "n-neg", ResolutionUnresolved)
+		assertOutboxResolved(t, store, "flow_node:n-neg", false)
+
+		// Advance 1s -> exact AutoDismissAfterSec (86400s) for n-neg: ttl=-3600 sweeps n-neg.
+		clock.Advance(1 * time.Second)
+		sweptNeg, err := eng.SweepExpiredNodesWithTTL(ctx, -3600)
+		if err != nil {
+			t.Fatalf("SweepExpiredNodesWithTTL(-3600) at 86400s: %v", err)
+		}
+		if !slices.Equal(sweptNeg, []string{"n-neg"}) {
+			t.Fatalf("SweepExpiredNodesWithTTL(-3600) at 86400s = %v, want [n-neg]", sweptNeg)
+		}
+		assertNodeResolutionDB(t, store, "n-neg", ResolutionAutoDismissed)
+		assertOutboxResolved(t, store, "flow_node:n-neg", true)
+		if got := sink.count("flow_node:n-neg"); got != 1 {
+			t.Fatalf("sink.count(n-neg) = %d, want 1", got)
+		}
+	})
+}
+
+func TestPurgeExpiredNodesWithTTL(t *testing.T) {
+	ctx := context.Background()
+
+	seedFinishedNode := func(t *testing.T, eng *FlowEngine, store *db.Store, ob *notify.OutboxWorker, runID, nodeID string, updatedAt int64) {
+		t.Helper()
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    runID,
+			Title: "purge ttl " + runID,
+			Nodes: []NodeSpec{
+				{ID: nodeID, Kind: NodeKindExec, Title: nodeID, PromptSpec: "echo ok"},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun %s: %v", runID, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'done', updated_at = ? WHERE id = ?;`,
+			updatedAt, nodeID,
+		); err != nil {
+			t.Fatalf("update node %s: %v", nodeID, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'completed', finished_at = ? WHERE id = ?;`,
+			updatedAt, runID,
+		); err != nil {
+			t.Fatalf("update run %s: %v", runID, err)
+		}
+		if _, _, err := ob.Enqueue(ctx, notify.EnqueueParams{
+			EventDedupKey:     "flow_node:" + nodeID + ":1",
+			ExternalUpsertKey: "flow_node:" + nodeID,
+			Tier:              1,
+			PayloadJSON:       fmt.Sprintf(`{"node":%q}`, nodeID),
+		}); err != nil {
+			t.Fatalf("enqueue outbox %s: %v", nodeID, err)
+		}
+	}
+
+	t.Run("custom_shorter_ttl", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 13, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		_, store, bus, ob, sink := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		const customTTL int64 = 2 * 3600 // 7200s
+		seedFinishedNode(t, eng, store, ob, "r-purge-short", "n-purge-short", startTime.Unix())
+
+		clock.Advance(time.Duration(customTTL-1) * time.Second)
+		purgedEarly, err := eng.PurgeExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL at 7199s: %v", err)
+		}
+		if len(purgedEarly) != 0 {
+			t.Fatalf("purgedEarly at 7199s = %v, want empty", purgedEarly)
+		}
+		if rv, gerr := eng.GetRun(ctx, "r-purge-short"); gerr != nil || len(rv.Nodes) != 1 {
+			t.Fatalf("run unexpectedly altered at 7199s: rv=%+v err=%v", rv, gerr)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-short", false)
+		if got := sink.count("flow_node:n-purge-short"); got != 0 {
+			t.Fatalf("sink.count(n-purge-short) at 7199s = %d, want 0", got)
+		}
+
+		clock.Advance(1 * time.Second)
+		purgedExact, err := eng.PurgeExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL at 7200s: %v", err)
+		}
+		if !slices.Equal(purgedExact, []string{"n-purge-short"}) {
+			t.Fatalf("purgedExact at 7200s = %v, want [n-purge-short]", purgedExact)
+		}
+		if _, gerr := eng.GetRun(ctx, "r-purge-short"); !errors.Is(gerr, ErrFlowRunNotFound) {
+			t.Fatalf("GetRun(r-purge-short) after purge = %v, want ErrFlowRunNotFound", gerr)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-short", true)
+		if got := sink.count("flow_node:n-purge-short"); got != 1 {
+			t.Fatalf("sink.count(n-purge-short) at 7200s = %d, want 1", got)
+		}
+
+		// Idempotent on second call.
+		purgedAgain, err := eng.PurgeExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("second PurgeExpiredNodesWithTTL: %v", err)
+		}
+		if len(purgedAgain) != 0 {
+			t.Fatalf("second purge = %v, want empty", purgedAgain)
+		}
+		if got := sink.count("flow_node:n-purge-short"); got != 1 {
+			t.Fatalf("sink.count(n-purge-short) after second purge = %d, want 1", got)
+		}
+	})
+
+	t.Run("custom_longer_ttl", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 14, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		_, store, bus, ob, sink := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		const customTTL int64 = 10 * 86400 // 864000s (10d)
+		seedFinishedNode(t, eng, store, ob, "r-purge-long", "n-purge-long", startTime.Unix())
+
+		// At default 7d (604800s), node MUST NOT be purged under 10d TTL.
+		clock.Advance(time.Duration(FlowNodeRetentionSec) * time.Second)
+		purged7d, err := eng.PurgeExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL at 7d: %v", err)
+		}
+		if len(purged7d) != 0 {
+			t.Fatalf("purged at 7d under 10d TTL = %v, want empty", purged7d)
+		}
+		if rv, gerr := eng.GetRun(ctx, "r-purge-long"); gerr != nil || len(rv.Nodes) != 1 {
+			t.Fatalf("run unexpectedly altered at 7d: rv=%+v err=%v", rv, gerr)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-long", false)
+		if got := sink.count("flow_node:n-purge-long"); got != 0 {
+			t.Fatalf("sink.count(n-purge-long) at 7d = %d, want 0", got)
+		}
+
+		// At 10d - 1s (863999s), still not purged.
+		clock.Advance(time.Duration(customTTL-FlowNodeRetentionSec-1) * time.Second)
+		purgedBefore, err := eng.PurgeExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL at 863999s: %v", err)
+		}
+		if len(purgedBefore) != 0 {
+			t.Fatalf("purged at 863999s = %v, want empty", purgedBefore)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-long", false)
+		if got := sink.count("flow_node:n-purge-long"); got != 0 {
+			t.Fatalf("sink.count(n-purge-long) at 863999s = %d, want 0", got)
+		}
+
+		// At exact 10d (864000s), purged and outbox/sink resolved.
+		clock.Advance(1 * time.Second)
+		purgedExact, err := eng.PurgeExpiredNodesWithTTL(ctx, customTTL)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL at 864000s: %v", err)
+		}
+		if !slices.Equal(purgedExact, []string{"n-purge-long"}) {
+			t.Fatalf("purged at 864000s = %v, want [n-purge-long]", purgedExact)
+		}
+		if _, gerr := eng.GetRun(ctx, "r-purge-long"); !errors.Is(gerr, ErrFlowRunNotFound) {
+			t.Fatalf("GetRun(r-purge-long) after purge = %v, want ErrFlowRunNotFound", gerr)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-long", true)
+		if got := sink.count("flow_node:n-purge-long"); got != 1 {
+			t.Fatalf("sink.count(n-purge-long) at 864000s = %d, want 1", got)
+		}
+	})
+
+	t.Run("non_positive_ttl_falls_back_to_default", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 15, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		_, store, bus, ob, sink := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		seedFinishedNode(t, eng, store, ob, "r-purge-zero", "n-purge-zero", startTime.Unix())
+		seedFinishedNode(t, eng, store, ob, "r-purge-neg", "n-purge-neg", startTime.Unix()+1)
+
+		// At FlowNodeRetentionSec - 1 (604799s), neither 0 nor negative TTL purges anything.
+		clock.Advance(time.Duration(FlowNodeRetentionSec-1) * time.Second)
+		for _, ttl := range []int64{0, -86400} {
+			purged, perr := eng.PurgeExpiredNodesWithTTL(ctx, ttl)
+			if perr != nil {
+				t.Fatalf("PurgeExpiredNodesWithTTL(%d) at 604799s: %v", ttl, perr)
+			}
+			if len(purged) != 0 {
+				t.Fatalf("PurgeExpiredNodesWithTTL(%d) at 604799s = %v, want empty", ttl, purged)
+			}
+		}
+		if rv, gerr := eng.GetRun(ctx, "r-purge-zero"); gerr != nil || len(rv.Nodes) != 1 {
+			t.Fatalf("r-purge-zero altered early: rv=%+v err=%v", rv, gerr)
+		}
+		if rv, gerr := eng.GetRun(ctx, "r-purge-neg"); gerr != nil || len(rv.Nodes) != 1 {
+			t.Fatalf("r-purge-neg altered early: rv=%+v err=%v", rv, gerr)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-zero", false)
+		assertOutboxResolved(t, store, "flow_node:n-purge-neg", false)
+
+		// At exact FlowNodeRetentionSec (604800s for n-purge-zero, 604799s for n-purge-neg): ttl=0 purges only n-purge-zero.
+		clock.Advance(1 * time.Second)
+		purgedZero, err := eng.PurgeExpiredNodesWithTTL(ctx, 0)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL(0) at 604800s: %v", err)
+		}
+		if !slices.Equal(purgedZero, []string{"n-purge-zero"}) {
+			t.Fatalf("PurgeExpiredNodesWithTTL(0) at 604800s = %v, want [n-purge-zero]", purgedZero)
+		}
+		if _, gerr := eng.GetRun(ctx, "r-purge-zero"); !errors.Is(gerr, ErrFlowRunNotFound) {
+			t.Fatalf("GetRun(r-purge-zero) after purge = %v, want ErrFlowRunNotFound", gerr)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-zero", true)
+		if got := sink.count("flow_node:n-purge-zero"); got != 1 {
+			t.Fatalf("sink.count(n-purge-zero) = %d, want 1", got)
+		}
+		if rv, gerr := eng.GetRun(ctx, "r-purge-neg"); gerr != nil || len(rv.Nodes) != 1 {
+			t.Fatalf("r-purge-neg altered early: rv=%+v err=%v", rv, gerr)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-neg", false)
+
+		// Advance 1s -> exact FlowNodeRetentionSec (604800s) for n-purge-neg: ttl=-86400 purges n-purge-neg.
+		clock.Advance(1 * time.Second)
+		purgedNeg, err := eng.PurgeExpiredNodesWithTTL(ctx, -86400)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL(-86400) at 604800s: %v", err)
+		}
+		if !slices.Equal(purgedNeg, []string{"n-purge-neg"}) {
+			t.Fatalf("PurgeExpiredNodesWithTTL(-86400) at 604800s = %v, want [n-purge-neg]", purgedNeg)
+		}
+		if _, gerr := eng.GetRun(ctx, "r-purge-neg"); !errors.Is(gerr, ErrFlowRunNotFound) {
+			t.Fatalf("GetRun(r-purge-neg) after purge = %v, want ErrFlowRunNotFound", gerr)
+		}
+		assertOutboxResolved(t, store, "flow_node:n-purge-neg", true)
+		if got := sink.count("flow_node:n-purge-neg"); got != 1 {
+			t.Fatalf("sink.count(n-purge-neg) = %d, want 1", got)
+		}
+	})
+}
+
+func TestSweepAndPurgeQueuedGuardsPreservedUpdatedAtAndEvents(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("queued_run_protected_while_failed_run_blocked_queued_node_purged", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 16, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		_, store, bus, ob, _ := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		// 1. Staged queued run with a queued node -> MUST NOT be purged even past retentionSec.
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-staged",
+			Title: "Staged queued run",
+			Nodes: []NodeSpec{
+				{ID: "n-staged-q", Kind: NodeKindExec, Title: "Staged queued node", PromptSpec: "echo staged"},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-staged: %v", err)
+		}
+
+		// 2. Staged 0-node queued run -> MUST NOT be pruned as a ghost run even past retentionSec.
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, title, current_wave, total_waves, status, created_at)
+			VALUES ('run-staged-empty', 'Staged empty run', 1, 0, 'queued', ?);`,
+			startTime.Unix(),
+		); err != nil {
+			t.Fatalf("insert run-staged-empty: %v", err)
+		}
+
+		// 3. Terminal failed run containing a failed root and a blocked downstream queued node -> BOTH MUST be purged.
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-failed-blocked",
+			Title: "Failed run with blocked queued child",
+			Nodes: []NodeSpec{
+				{ID: "n-fail-root", Kind: NodeKindExec, Title: "Failed root", PromptSpec: "exit 1"},
+				{ID: "n-fail-blocked-q", Kind: NodeKindExec, Title: "Blocked queued child", PromptSpec: "echo child", DependsOn: []string{"n-fail-root"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-failed-blocked: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'failed', updated_at = ? WHERE id = 'n-fail-root';`,
+			startTime.Unix(),
+		); err != nil {
+			t.Fatalf("mark n-fail-root failed: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'queued', updated_at = ? WHERE id = 'n-fail-blocked-q';`,
+			startTime.Unix(),
+		); err != nil {
+			t.Fatalf("mark n-fail-blocked-q queued: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = 'run-failed-blocked';`,
+			startTime.Unix(),
+		); err != nil {
+			t.Fatalf("mark run-failed-blocked failed: %v", err)
+		}
+
+		const retentionSec int64 = 24 * 3600
+		clock.Advance(time.Duration(retentionSec+3600) * time.Second)
+
+		purged, err := eng.PurgeExpiredNodesWithTTL(ctx, retentionSec)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL: %v", err)
+		}
+		wantPurged := []string{"n-fail-blocked-q", "n-fail-root"}
+		if !slices.Equal(purged, wantPurged) {
+			t.Fatalf("purged = %v, want %v", purged, wantPurged)
+		}
+
+		if _, err := eng.GetRun(ctx, "run-failed-blocked"); !errors.Is(err, ErrFlowRunNotFound) {
+			t.Fatalf("GetRun(run-failed-blocked) = %v, want ErrFlowRunNotFound", err)
+		}
+
+		rvStaged, err := eng.GetRun(ctx, "run-staged")
+		if err != nil {
+			t.Fatalf("GetRun(run-staged): %v", err)
+		}
+		if rvStaged.Status != "queued" || len(rvStaged.Nodes) != 1 || rvStaged.Nodes[0].ID != "n-staged-q" || rvStaged.Nodes[0].Status != "queued" {
+			t.Fatalf("staged queued run unexpectedly modified: %+v", rvStaged)
+		}
+
+		rvStagedEmpty, err := eng.GetRun(ctx, "run-staged-empty")
+		if err != nil {
+			t.Fatalf("GetRun(run-staged-empty): %v", err)
+		}
+		if rvStagedEmpty.Status != "queued" || len(rvStagedEmpty.Nodes) != 0 {
+			t.Fatalf("staged empty queued run unexpectedly modified: %+v", rvStagedEmpty)
+		}
+	})
+
+	t.Run("sweep_preserves_updated_at_for_clean_full_run_purge", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 17, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		_, store, bus, ob, _ := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:    "run-same-ttl",
+			Title: "Sweep then purge same TTL",
+			Nodes: []NodeSpec{
+				{ID: "n-step1", Kind: NodeKindExec, Title: "Step 1", PromptSpec: "echo 1"},
+				{ID: "n-step2", Kind: NodeKindExec, Title: "Step 2", PromptSpec: "exit 1", DependsOn: []string{"n-step1"}},
+				{ID: "n-step3", Kind: NodeKindExec, Title: "Step 3", PromptSpec: "echo 3", DependsOn: []string{"n-step2"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-same-ttl: %v", err)
+		}
+		origTS := startTime.Unix()
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'done', resolution_state = ?, updated_at = ? WHERE id = 'n-step1';`,
+			ResolutionUnresolved, origTS,
+		); err != nil {
+			t.Fatalf("update n-step1: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'failed', resolution_state = ?, updated_at = ? WHERE id = 'n-step2';`,
+			ResolutionUnresolved, origTS,
+		); err != nil {
+			t.Fatalf("update n-step2: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'queued', resolution_state = ?, updated_at = ? WHERE id = 'n-step3';`,
+			ResolutionUnresolved, origTS,
+		); err != nil {
+			t.Fatalf("update n-step3: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = 'run-same-ttl';`,
+			origTS,
+		); err != nil {
+			t.Fatalf("update run-same-ttl: %v", err)
+		}
+
+		const ttl int64 = 24 * 3600 // 86400s for both auto-dismiss and retention
+		clock.Advance(time.Duration(ttl) * time.Second)
+
+		swept, err := eng.SweepExpiredNodesWithTTL(ctx, ttl)
+		if err != nil {
+			t.Fatalf("SweepExpiredNodesWithTTL: %v", err)
+		}
+		if !slices.Equal(swept, []string{"n-step2"}) {
+			t.Fatalf("swept = %v, want [n-step2]", swept)
+		}
+		assertNodeResolutionDB(t, store, "n-step2", ResolutionAutoDismissed)
+
+		// updated_at MUST remain origTS (NOT clock.Now().Unix()) so sibling nodes expire together.
+		var gotUpdatedAt int64
+		if err := store.Reader().QueryRowContext(ctx,
+			`SELECT updated_at FROM flow_nodes WHERE id = 'n-step2';`,
+		).Scan(&gotUpdatedAt); err != nil {
+			t.Fatalf("query n-step2 updated_at: %v", err)
+		}
+		if gotUpdatedAt != origTS {
+			t.Fatalf("n-step2 updated_at = %d after sweep, want preserved %d (now=%d)", gotUpdatedAt, origTS, clock.Now().Unix())
+		}
+
+		// Immediately running PurgeExpiredNodesWithTTL at the same timestamp purges ALL 3 nodes and prunes the run cleanly.
+		purged, err := eng.PurgeExpiredNodesWithTTL(ctx, ttl)
+		if err != nil {
+			t.Fatalf("PurgeExpiredNodesWithTTL immediately after sweep: %v", err)
+		}
+		wantPurged := []string{"n-step1", "n-step2", "n-step3"}
+		if !slices.Equal(purged, wantPurged) {
+			t.Fatalf("purged = %v, want %v (no partial DAG mutilation)", purged, wantPurged)
+		}
+		if _, err := eng.GetRun(ctx, "run-same-ttl"); !errors.Is(err, ErrFlowRunNotFound) {
+			t.Fatalf("GetRun(run-same-ttl) = %v, want ErrFlowRunNotFound", err)
+		}
+	})
+
+	t.Run("event_bus_flow_progress_emitted_only_on_mutations", func(t *testing.T) {
+		startTime := time.Date(2026, 12, 18, 0, 0, 0, 0, time.UTC)
+		clock := config.NewFakeClock(startTime)
+		base, store, bus, ob, _ := setupFlowEnv(t, clock)
+		eng, err := NewFlowEngine(store, WithClock(clock), WithEventBus(bus), WithOutbox(ob))
+		if err != nil {
+			t.Fatalf("NewFlowEngine: %v", err)
+		}
+
+		const originSID = "sess-origin-ev"
+		if err := store.InsertSession(ctx, db.SessionRecord{
+			ID:                originSID,
+			Title:             "Origin Event Session",
+			Source:            "web",
+			WorktreePath:      base,
+			EngineID:          "eng",
+			ModelID:           "mod",
+			BehaviorProfileID: "prof",
+			AttentionState:    "idle",
+			UpdatedAt:         startTime.Unix(),
+		}); err != nil {
+			t.Fatalf("InsertSession %s: %v", originSID, err)
+		}
+
+		if _, err := eng.CreateRun(ctx, RunSpec{
+			ID:              "run-ev",
+			OriginSessionID: strPtrFlow(originSID),
+			Title:           "Event emission run",
+			Nodes: []NodeSpec{
+				{ID: "n-ev-fail", Kind: NodeKindExec, Title: "Expired failed", PromptSpec: "exit 1"},
+				{ID: "n-ev-fresh", Kind: NodeKindExec, Title: "Fresher done", PromptSpec: "echo ok"},
+			},
+		}); err != nil {
+			t.Fatalf("CreateRun run-ev: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'failed', resolution_state = ?, updated_at = ? WHERE id = 'n-ev-fail';`,
+			ResolutionUnresolved, startTime.Unix(),
+		); err != nil {
+			t.Fatalf("update n-ev-fail: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_nodes SET status = 'done', updated_at = ? WHERE id = 'n-ev-fresh';`,
+			startTime.Unix()+100,
+		); err != nil {
+			t.Fatalf("update n-ev-fresh: %v", err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE flow_runs SET status = 'failed', finished_at = ? WHERE id = 'run-ev';`,
+			startTime.Unix(),
+		); err != nil {
+			t.Fatalf("update run-ev: %v", err)
+		}
+
+		// Pre-existing 0-node expired terminal ghost run to verify ghost-only purge also emits flow_progress.
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, origin_session_id, title, current_wave, total_waves, status, created_at, finished_at)
+			VALUES ('run-ev-ghost', ?, 'Ghost run', 1, 0, 'completed', ?, ?);`,
+			originSID, startTime.Unix(), startTime.Unix(),
+		); err != nil {
+			t.Fatalf("insert run-ev-ghost: %v", err)
+		}
+
+		sub := bus.Subscribe(64)
+		defer sub.Close()
+		drainBus := func() []notify.Event {
+			var evs []notify.Event
+			for {
+				select {
+				case ev := <-sub.C():
+					evs = append(evs, ev)
+				default:
+					return evs
+				}
+			}
+		}
+
+		const ttl int64 = 24 * 3600
+
+		// 1. Before TTL elapses: 0 mutations -> 0 EventBus events.
+		clock.Advance(time.Duration(ttl-1) * time.Second)
+		if swept, err := eng.SweepExpiredNodesWithTTL(ctx, ttl); err != nil || len(swept) != 0 {
+			t.Fatalf("early SweepExpiredNodesWithTTL = (%v, %v), want empty", swept, err)
+		}
+		if evs := drainBus(); len(evs) != 0 {
+			t.Fatalf("early sweep emitted %d events (%+v), want 0", len(evs), evs)
+		}
+		if purged, err := eng.PurgeExpiredNodesWithTTL(ctx, ttl); err != nil || len(purged) != 0 {
+			t.Fatalf("early PurgeExpiredNodesWithTTL = (%v, %v), want empty", purged, err)
+		}
+		if evs := drainBus(); len(evs) != 0 {
+			t.Fatalf("early purge emitted %d events (%+v), want 0", len(evs), evs)
+		}
+
+		// 2. At exact TTL: sweep updates n-ev-fail -> 1 flow_progress event; repeat sweep -> 0 events.
+		clock.Advance(1 * time.Second)
+		swept, err := eng.SweepExpiredNodesWithTTL(ctx, ttl)
+		if err != nil || !slices.Equal(swept, []string{"n-ev-fail"}) {
+			t.Fatalf("SweepExpiredNodesWithTTL at TTL = (%v, %v), want [n-ev-fail]", swept, err)
+		}
+		sweepEvs := drainBus()
+		if len(sweepEvs) != 1 {
+			t.Fatalf("sweep emitted %d events (%+v), want 1", len(sweepEvs), sweepEvs)
+		}
+		if sweepEvs[0].Kind != "flow_progress" || sweepEvs[0].Payload != "run-ev" ||
+			sweepEvs[0].SessionID != originSID || sweepEvs[0].CreatedAt != clock.Now().Unix() ||
+			!strings.Contains(sweepEvs[0].Summary, "auto-dismissed") {
+			t.Fatalf("unexpected sweep flow_progress event: %+v", sweepEvs[0])
+		}
+		if sweptAgain, err := eng.SweepExpiredNodesWithTTL(ctx, ttl); err != nil || len(sweptAgain) != 0 {
+			t.Fatalf("repeat SweepExpiredNodesWithTTL = (%v, %v), want empty", sweptAgain, err)
+		}
+		if evs := drainBus(); len(evs) != 0 {
+			t.Fatalf("no-op repeat sweep emitted %d events (%+v), want 0", len(evs), evs)
+		}
+
+		// 3. Purge deletes n-ev-fail (run-ev survives) and prunes 0-node run-ev-ghost -> 2 sorted flow_progress events; repeat -> 0 events.
+		purged, err := eng.PurgeExpiredNodesWithTTL(ctx, ttl)
+		if err != nil || !slices.Equal(purged, []string{"n-ev-fail"}) {
+			t.Fatalf("PurgeExpiredNodesWithTTL at TTL = (%v, %v), want [n-ev-fail]", purged, err)
+		}
+		purgeEvs := drainBus()
+		if len(purgeEvs) != 2 {
+			t.Fatalf("purge emitted %d events (%+v), want 2", len(purgeEvs), purgeEvs)
+		}
+		if purgeEvs[0].Kind != "flow_progress" || purgeEvs[0].Payload != "run-ev" ||
+			purgeEvs[0].SessionID != originSID || purgeEvs[0].CreatedAt != clock.Now().Unix() ||
+			!strings.Contains(purgeEvs[0].Summary, "purged expired nodes") {
+			t.Fatalf("unexpected purge event[0]: %+v", purgeEvs[0])
+		}
+		if purgeEvs[1].Kind != "flow_progress" || purgeEvs[1].Payload != "run-ev-ghost" ||
+			purgeEvs[1].CreatedAt != clock.Now().Unix() ||
+			!strings.Contains(purgeEvs[1].Summary, "purged expired nodes") {
+			t.Fatalf("unexpected purge event[1] (ghost run): %+v", purgeEvs[1])
+		}
+		if purgedAgain, err := eng.PurgeExpiredNodesWithTTL(ctx, ttl); err != nil || len(purgedAgain) != 0 {
+			t.Fatalf("repeat PurgeExpiredNodesWithTTL = (%v, %v), want empty", purgedAgain, err)
+		}
+		if evs := drainBus(); len(evs) != 0 {
+			t.Fatalf("no-op repeat purge emitted %d events (%+v), want 0", len(evs), evs)
+		}
+
+		// 4. Advance 100s -> n-ev-fresh expires and prunes run-ev -> 1 flow_progress event; repeat -> 0 events.
+		clock.Advance(100 * time.Second)
+		purgedFinal, err := eng.PurgeExpiredNodesWithTTL(ctx, ttl)
+		if err != nil || !slices.Equal(purgedFinal, []string{"n-ev-fresh"}) {
+			t.Fatalf("final PurgeExpiredNodesWithTTL = (%v, %v), want [n-ev-fresh]", purgedFinal, err)
+		}
+		finalEvs := drainBus()
+		if len(finalEvs) != 1 || finalEvs[0].Kind != "flow_progress" || finalEvs[0].Payload != "run-ev" ||
+			finalEvs[0].CreatedAt != clock.Now().Unix() || !strings.Contains(finalEvs[0].Summary, "purged expired nodes") {
+			t.Fatalf("unexpected final purge events: %+v", finalEvs)
+		}
+		if purgedNone, err := eng.PurgeExpiredNodesWithTTL(ctx, ttl); err != nil || len(purgedNone) != 0 {
+			t.Fatalf("post-final PurgeExpiredNodesWithTTL = (%v, %v), want empty", purgedNone, err)
+		}
+		if evs := drainBus(); len(evs) != 0 {
+			t.Fatalf("post-final no-op purge emitted %d events (%+v), want 0", len(evs), evs)
+		}
+	})
+}

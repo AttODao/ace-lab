@@ -32,6 +32,10 @@
   const MAX_USER_WARM_WORKERS = 16;
   const MAX_USER_LIGHT_CONCURRENCY = 16;
   const MAX_USER_HEAVY_CONCURRENCY = 4;
+  const MAX_USER_FLOW_SESSION_RETENTION_HOURS = 2160;
+  const MAX_USER_FLOW_NODE_RETENTION_HOURS = 2160;
+  const MAX_USER_FLOW_NODE_AUTO_DISMISS_HOURS = 720;
+  const MAX_USER_SESSION_AUTO_ARCHIVE_HOURS = 8760;
 
   function normalizeConcurrencyInt(val, maxVal) {
     if (typeof val !== 'number' || !Number.isInteger(val)) return 0;
@@ -55,6 +59,10 @@
     max_warm_workers: 0,
     light_concurrency: 0,
     heavy_concurrency: 0,
+    flow_session_retention_hours: 0,
+    flow_node_retention_hours: 0,
+    flow_node_auto_dismiss_hours: 0,
+    session_auto_archive_hours: 0,
     feature_models: {}
   };
 
@@ -82,6 +90,18 @@
       heavy_concurrency: typeof src.heavy_concurrency === 'number' && Number.isInteger(src.heavy_concurrency)
         ? src.heavy_concurrency
         : DEFAULT_USER_SETTINGS.heavy_concurrency,
+      flow_session_retention_hours: typeof src.flow_session_retention_hours === 'number' && Number.isInteger(src.flow_session_retention_hours)
+        ? src.flow_session_retention_hours
+        : DEFAULT_USER_SETTINGS.flow_session_retention_hours,
+      flow_node_retention_hours: typeof src.flow_node_retention_hours === 'number' && Number.isInteger(src.flow_node_retention_hours)
+        ? src.flow_node_retention_hours
+        : DEFAULT_USER_SETTINGS.flow_node_retention_hours,
+      flow_node_auto_dismiss_hours: typeof src.flow_node_auto_dismiss_hours === 'number' && Number.isInteger(src.flow_node_auto_dismiss_hours)
+        ? src.flow_node_auto_dismiss_hours
+        : DEFAULT_USER_SETTINGS.flow_node_auto_dismiss_hours,
+      session_auto_archive_hours: typeof src.session_auto_archive_hours === 'number' && Number.isInteger(src.session_auto_archive_hours)
+        ? src.session_auto_archive_hours
+        : DEFAULT_USER_SETTINGS.session_auto_archive_hours,
       feature_models: {}
     };
     if (src.feature_models && typeof src.feature_models === 'object' && !Array.isArray(src.feature_models)) {
@@ -125,6 +145,10 @@
       max_warm_workers: normalizeConcurrencyInt(src.max_warm_workers, MAX_USER_WARM_WORKERS),
       light_concurrency: normalizeConcurrencyInt(src.light_concurrency, MAX_USER_LIGHT_CONCURRENCY),
       heavy_concurrency: normalizeConcurrencyInt(src.heavy_concurrency, MAX_USER_HEAVY_CONCURRENCY),
+      flow_session_retention_hours: normalizeConcurrencyInt(src.flow_session_retention_hours, MAX_USER_FLOW_SESSION_RETENTION_HOURS),
+      flow_node_retention_hours: normalizeConcurrencyInt(src.flow_node_retention_hours, MAX_USER_FLOW_NODE_RETENTION_HOURS),
+      flow_node_auto_dismiss_hours: normalizeConcurrencyInt(src.flow_node_auto_dismiss_hours, MAX_USER_FLOW_NODE_AUTO_DISMISS_HOURS),
+      session_auto_archive_hours: normalizeConcurrencyInt(src.session_auto_archive_hours, MAX_USER_SESSION_AUTO_ARCHIVE_HOURS),
       feature_models: {}
     };
 
@@ -390,6 +414,23 @@
       'settings.concurrency.default_hint': 'Default: {val}',
       'settings.concurrency.decrease': 'Decrease',
       'settings.concurrency.increase': 'Increase',
+      'settings.retention.group_title': 'Retention & Auto-Cleanup',
+      'settings.retention.flow_session.label': 'Auto-delete flow worker sessions',
+      'settings.retention.flow_session.desc': 'Delete finished flow worker sessions older than this duration (1–2160h).',
+      'settings.retention.flow_node.label': 'Auto-delete inactive flow nodes',
+      'settings.retention.flow_node.desc': 'Prune inactive completed or failed flow nodes older than this duration (1–2160h).',
+      'settings.retention.flow_auto_dismiss.label': 'Auto-dismiss failed/skipped flow nodes',
+      'settings.retention.flow_auto_dismiss.desc': 'Automatically dismiss unresolved failed or skipped flow nodes after this duration (1–720h).',
+      'settings.retention.session_auto_archive.label': 'Auto-archive idle chat sessions',
+      'settings.retention.session_auto_archive.desc': 'Archive idle interactive chat sessions after this duration (0 disables, 1–8760h).',
+      'settings.retention.off': 'Off',
+      'settings.retention.unit_hours': 'h',
+      'settings.retention.default_hint': 'Default: {val}',
+      'settings.retention.overridden': 'Overridden',
+      'settings.retention.invalid_range': 'Enter a whole number between {min} and {max} hours.',
+      'settings.retention.duration_hours': '{h}h',
+      'settings.retention.duration_days': '{h}h ({d}d)',
+      'settings.retention.duration_days_hours': '{h}h ({d}d {rem}h)',
       'common.cancel': 'Cancel',
       'common.request_failed': 'Request failed',
       'projects.manage': 'Manage projects',
@@ -1013,6 +1054,23 @@
       'settings.concurrency.default_hint': '既定: {val}',
       'settings.concurrency.decrease': '減らす',
       'settings.concurrency.increase': '増やす',
+      'settings.retention.group_title': '保持期間と自動クリーンアップ',
+      'settings.retention.flow_session.label': 'フローワーカーセッションの自動削除',
+      'settings.retention.flow_session.desc': '完了したフローワーカーセッションをこの時間経過後に自動削除します (1〜2160時間)。',
+      'settings.retention.flow_node.label': '非アクティブなフローノードの自動削除',
+      'settings.retention.flow_node.desc': '非アクティブな完了・失敗フローノードをこの時間経過後に自動削除します (1〜2160時間)。',
+      'settings.retention.flow_auto_dismiss.label': '失敗・スキップ済みフローノードの自動確認',
+      'settings.retention.flow_auto_dismiss.desc': '未解決の失敗・スキップ済みフローノードをこの時間経過後に自動で確認済みにします (1〜720時間)。',
+      'settings.retention.session_auto_archive.label': 'アイドル状態のチャットセッションの自動アーカイブ',
+      'settings.retention.session_auto_archive.desc': '操作のない対話チャットセッションをこの時間経過後に自動アーカイブします (0で無効、1〜8760時間)。',
+      'settings.retention.off': 'オフ',
+      'settings.retention.unit_hours': '時間',
+      'settings.retention.default_hint': '既定: {val}',
+      'settings.retention.overridden': '上書き中',
+      'settings.retention.invalid_range': '{min}〜{max}時間の範囲で整数を入力してください。',
+      'settings.retention.duration_hours': '{h}時間',
+      'settings.retention.duration_days': '{h}時間 ({d}日)',
+      'settings.retention.duration_days_hours': '{h}時間 ({d}日{rem}時間)',
       'common.cancel': 'キャンセル',
       'common.request_failed': 'リクエストに失敗しました',
       'projects.manage': 'プロジェクトを管理',
@@ -2934,6 +2992,42 @@
     }
 
     const sysInfo = state.settingsPayload && state.settingsPayload.system_info;
+    if (sysInfo && typeof sysInfo === 'object') {
+      const resolveEffectiveRetention = (rawVal, defaultKey, fallback, allowZero) => {
+        const rawNum = Number(rawVal || 0);
+        if (Number.isInteger(rawNum) && rawNum > 0) return rawNum;
+        const defRaw = sysInfo[defaultKey];
+        if (typeof defRaw === 'number' && Number.isFinite(defRaw)) {
+          const defNum = Math.trunc(defRaw);
+          if (allowZero ? defNum >= 0 : defNum > 0) return defNum;
+        }
+        return fallback;
+      };
+      sysInfo.effective_flow_session_retention_hours = resolveEffectiveRetention(
+        next.flow_session_retention_hours,
+        'default_flow_session_retention_hours',
+        72,
+        false
+      );
+      sysInfo.effective_flow_node_retention_hours = resolveEffectiveRetention(
+        next.flow_node_retention_hours,
+        'default_flow_node_retention_hours',
+        168,
+        false
+      );
+      sysInfo.effective_flow_node_auto_dismiss_hours = resolveEffectiveRetention(
+        next.flow_node_auto_dismiss_hours,
+        'default_flow_node_auto_dismiss_hours',
+        24,
+        false
+      );
+      sysInfo.effective_session_auto_archive_hours = resolveEffectiveRetention(
+        next.session_auto_archive_hours,
+        'default_session_auto_archive_hours',
+        0,
+        true
+      );
+    }
     if (
       !(opts && opts.preserveWorkersSummary) &&
       sysInfo &&

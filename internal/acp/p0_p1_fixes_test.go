@@ -3506,3 +3506,403 @@ func TestP1_4IdleOnExitSupportsSessionLoadPreservesPrefixTrackerAndResumes(t *te
 		t.Fatalf("knowledgeTracker pointer changed after Turn 2")
 	}
 }
+
+type ipcHookTestEnv struct {
+	ctx       context.Context
+	store     *db.Store
+	mcpSrv    *mcp.Server
+	mgr       *WorkerManager
+	mux       *http.ServeMux
+	drv       *ipcActivityTrackingDriver
+	ms        *managedSession
+	fc        *config.FakeClock
+	sid       string
+	token     string
+	t0, t1    time.Time
+	baseTouch int
+	baseNotif int
+}
+
+func newIPCHookTestEnv(t *testing.T, sid string) *ipcHookTestEnv {
+	t.Helper()
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	t0 := time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+	store, bs := openACPStore(t, base, fc)
+	broker := policy.NewBroker(&config.DaemonConfig{})
+	mcpSrv := mcp.NewServer(store, bs, broker, mcp.WithClock(fc))
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+	token, err := mcp.GenerateIPCToken()
+	if err != nil {
+		t.Fatalf("GenerateIPCToken: %v", err)
+	}
+	drv := &ipcActivityTrackingDriver{
+		stubInlineDriver: stubInlineDriver{
+			promptResult: SessionPromptResult{Text: "warmed", StopReason: "end_turn"},
+			clock:        fc,
+		},
+	}
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return drv, nil
+		}),
+	)
+	if err := mgr.BindSessionWithMCP(mcpSrv, SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		IPCToken:     token,
+		Mode:         "act",
+		PolicyContext: policy.SessionContext{
+			SessionID:    sid,
+			WorktreePath: worktree,
+			Mode:         "act",
+		},
+		RuntimeDir: runtimeDir,
+	}); err != nil {
+		t.Fatalf("BindSessionWithMCP: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "warm"}); err != nil {
+		t.Fatalf("RunTurn(warm): %v", err)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession(%s): %v", sid, err)
+	}
+	mgr.beginTurnTrace(ms, sid, 2)
+	mgr.TouchSession(sid)
+	baseAct, baseUsed, baseTouch, baseNotif := drv.snapshotActivity()
+	if !baseAct.Equal(t0) || !baseUsed.Equal(t0) {
+		t.Fatalf("baseline activity = (lastAct=%v, lastUsed=%v), want %v", baseAct, baseUsed, t0)
+	}
+	t1 := t0.Add(30 * time.Second)
+	fc.Advance(30 * time.Second)
+	mux := http.NewServeMux()
+	RegisterIPCRoutes(mux, mcpSrv, mgr)
+	return &ipcHookTestEnv{
+		ctx: ctx, store: store, mcpSrv: mcpSrv, mgr: mgr, mux: mux,
+		drv: drv, ms: ms, fc: fc, sid: sid, token: token,
+		t0: t0, t1: t1, baseTouch: baseTouch, baseNotif: baseNotif,
+	}
+}
+
+func (e *ipcHookTestEnv) countPreToolDenyEvents(t *testing.T) int {
+	t.Helper()
+	var n int
+	if err := e.store.Reader().QueryRowContext(e.ctx,
+		`SELECT COUNT(*) FROM events WHERE session_id = ? AND kind = 'tool_failure';`, e.sid,
+	).Scan(&n); err != nil {
+		t.Fatalf("count tool_failure events: %v", err)
+	}
+	return n
+}
+
+func (e *ipcHookTestEnv) snapshotSteers(t *testing.T) (stepTexts, attemptSteers []string) {
+	t.Helper()
+	snap, ok := e.mgr.ActiveTurnSnapshot(e.sid)
+	if !ok || snap == nil {
+		t.Fatal("expected active turn snapshot")
+	}
+	for _, st := range snap.Steps {
+		if st.Kind == "steer" {
+			stepTexts = append(stepTexts, st.Text)
+		}
+	}
+	e.ms.steerMu.Lock()
+	attemptSteers = append([]string(nil), e.ms.attemptSteers...)
+	e.ms.steerMu.Unlock()
+	return stepTexts, attemptSteers
+}
+
+func (e *ipcHookTestEnv) assertUnchangedActivity(t *testing.T, label string) {
+	t.Helper()
+	gotAct, gotUsed, gotTouch, gotNotif := e.drv.snapshotActivity()
+	if !gotAct.Equal(e.t0) || !gotUsed.Equal(e.t0) || gotTouch != e.baseTouch || gotNotif != e.baseNotif {
+		t.Fatalf("%s advanced session activity: got (lastAct=%v, lastUsed=%v, touch=%d, notify=%d), want (%v, %v, %d, %d)",
+			label, gotAct, gotUsed, gotTouch, gotNotif, e.t0, e.t0, e.baseTouch, e.baseNotif)
+	}
+}
+
+func decodeIPCErrEnvelope(t *testing.T, body []byte) (code, msg string) {
+	t.Helper()
+	var env struct {
+		Error struct {
+			Code    string `json:"code"`
+			Message string `json:"message"`
+		} `json:"error"`
+	}
+	if err := json.Unmarshal(body, &env); err != nil {
+		t.Fatalf("decode error envelope %q: %v", string(body), err)
+	}
+	return env.Error.Code, env.Error.Message
+}
+
+func TestIPCHookRoutesQueryParamAuthAndConflictForbidden(t *testing.T) {
+	env := newIPCHookTestEnv(t, "s-ipc-hook-query-conflict")
+
+	// (b) Conflicting X-Ace-Session-ID + ?session= / ?session_id= returns HTTP 403
+	// with code="forbidden" without advancing lastAct or causing side effects.
+	for _, tc := range []struct{ name, target, body string }{
+		{"pre_conflict_session", PreToolUseIPCPath + "?session=other-session", `{"tool_name":"bash"}`},
+		{"pre_conflict_session_id", PreToolUseIPCPath + "?session_id=other-session", `{"tool_name":"bash"}`},
+		{"steer_conflict_session", SteerDrainedIPCPath + "?session=other-session", `{"texts":["blocked"]}`},
+		{"steer_conflict_session_id", SteerDrainedIPCPath + "?session_id=other-session", `{"texts":["blocked"]}`},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Ace-Session-ID", env.sid)
+		req.Header.Set("Authorization", "Bearer "+env.token)
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, req)
+		code, msg := decodeIPCErrEnvelope(t, rec.Body.Bytes())
+		if rec.Code != http.StatusForbidden || code != "forbidden" || msg != "conflicting session identifiers" {
+			t.Fatalf("%s got status=%d code=%q msg=%q, want 403/forbidden/conflicting session identifiers", tc.name, rec.Code, code, msg)
+		}
+		env.assertUnchangedActivity(t, tc.name)
+	}
+
+	// Direct handlers (without wrapPreToolUseActivity): verify conflict -> 403/forbidden,
+	// missing bearer -> 401/unauthorized, and invalid bearer -> 403/forbidden with 0 side effects.
+	var lookupCalls atomic.Int64
+	directPre := NewPreToolUseIPCHandlerWithPolicyAndResolver(env.mcpSrv, func(sessionID string) (PreToolUsePolicy, bool) {
+		lookupCalls.Add(1)
+		return env.mgr.PreToolUsePolicyLookup(sessionID)
+	}, env.mgr.ResolveACPSessionID)
+	directSteer := NewSteerDrainedIPCHandlerWithResolver(env.mcpSrv, env.mgr, env.mgr.ResolveACPSessionID)
+
+	for _, tc := range []struct {
+		name       string
+		h          http.HandlerFunc
+		target     string
+		headerSID  string
+		auth       string
+		body       string
+		wantStatus int
+		wantCode   string
+	}{
+		{"direct_pre_conflict", directPre, PreToolUseIPCPath + "?session=other", env.sid, "Bearer " + env.token, `{"tool_name":"ace_read"}`, http.StatusForbidden, "forbidden"},
+		{"direct_pre_missing_auth", directPre, PreToolUseIPCPath + "?session=" + env.sid, "", "", `{"tool_name":"ace_read"}`, http.StatusUnauthorized, "unauthorized"},
+		{"direct_pre_wrong_auth", directPre, PreToolUseIPCPath + "?session=" + env.sid, "", "Bearer wrong-token", `{"tool_name":"ace_read"}`, http.StatusForbidden, "forbidden"},
+		{"direct_steer_conflict", directSteer, SteerDrainedIPCPath + "?session=other", env.sid, "Bearer " + env.token, `{"texts":["blocked"]}`, http.StatusForbidden, "forbidden"},
+		{"direct_steer_missing_auth", directSteer, SteerDrainedIPCPath + "?session=" + env.sid, "", "", `{"texts":["blocked"]}`, http.StatusUnauthorized, "unauthorized"},
+		{"direct_steer_wrong_auth", directSteer, SteerDrainedIPCPath + "?session=" + env.sid, "", "Bearer wrong-token", `{"texts":["blocked"]}`, http.StatusForbidden, "forbidden"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.body))
+		req.Header.Set("Content-Type", "application/json")
+		if tc.headerSID != "" {
+			req.Header.Set("X-Ace-Session-ID", tc.headerSID)
+		}
+		if tc.auth != "" {
+			req.Header.Set("Authorization", tc.auth)
+		}
+		rec := httptest.NewRecorder()
+		tc.h(rec, req)
+		code, _ := decodeIPCErrEnvelope(t, rec.Body.Bytes())
+		if rec.Code != tc.wantStatus || code != tc.wantCode {
+			t.Fatalf("%s got %d/%q body=%s, want %d/%s", tc.name, rec.Code, code, rec.Body.String(), tc.wantStatus, tc.wantCode)
+		}
+	}
+	if lookupCalls.Load() != 0 || env.countPreToolDenyEvents(t) != 0 {
+		t.Fatalf("rejected hook requests caused side effects: lookupCalls=%d denyEvents=%d", lookupCalls.Load(), env.countPreToolDenyEvents(t))
+	}
+	if steps, steers := env.snapshotSteers(t); len(steps) != 0 || len(steers) != 0 {
+		t.Fatalf("rejected steer requests mutated state: steps=%v attemptSteers=%v", steps, steers)
+	}
+	env.assertUnchangedActivity(t, "direct_auth_and_conflict")
+
+	// (a) ?session=<sid> and ?session_id=<sid> query-param auth succeeds end-to-end on
+	// /internal/ipc/pre-tool-use and /internal/ipc/steer-drained without X-Ace-Session-ID.
+	for _, qp := range []string{"session", "session_id"} {
+		req := httptest.NewRequest(http.MethodPost, PreToolUseIPCPath+"?"+qp+"="+env.sid, strings.NewReader(`{"tool_name":"ace_read"}`))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+env.token)
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("pre-tool-use ?%s allow status=%d body=%s, want 200", qp, rec.Code, rec.Body.String())
+		}
+		var dec PreToolUseDecision
+		if err := json.NewDecoder(rec.Body).Decode(&dec); err != nil || dec.Decision != "allow" {
+			t.Fatalf("pre-tool-use ?%s allow decode=(%+v, %v), want allow", qp, dec, err)
+		}
+	}
+	denyReq := httptest.NewRequest(http.MethodPost, PreToolUseIPCPath+"?session="+env.sid, strings.NewReader(`{"tool_name":"bash"}`))
+	denyReq.Header.Set("Content-Type", "application/json")
+	denyReq.Header.Set("Authorization", "Bearer "+env.token)
+	denyRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(denyRec, denyReq)
+	if denyRec.Code != http.StatusOK {
+		t.Fatalf("pre-tool-use ?session deny status=%d body=%s, want 200", denyRec.Code, denyRec.Body.String())
+	}
+	var denyDec PreToolUseDecision
+	if err := json.NewDecoder(denyRec.Body).Decode(&denyDec); err != nil || denyDec.Decision != "deny" {
+		t.Fatalf("pre-tool-use ?session deny decode=(%+v, %v), want deny", denyDec, err)
+	}
+	if n := env.countPreToolDenyEvents(t); n != 1 {
+		t.Fatalf("wrapPreToolUseRecorder with ?session recorded %d tool_failure events, want 1", n)
+	}
+
+	for _, tc := range []struct{ qp, text string }{
+		{"session", "steer via session query"},
+		{"session_id", "steer via session_id query"},
+	} {
+		req := httptest.NewRequest(http.MethodPost, SteerDrainedIPCPath+"?"+tc.qp+"="+env.sid, strings.NewReader(fmt.Sprintf(`{"texts":[%q]}`, tc.text)))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Authorization", "Bearer "+env.token)
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("steer-drained ?%s status=%d body=%s, want 200", tc.qp, rec.Code, rec.Body.String())
+		}
+		var okResp struct {
+			OK bool `json:"ok"`
+		}
+		if err := json.NewDecoder(rec.Body).Decode(&okResp); err != nil || !okResp.OK {
+			t.Fatalf("steer-drained ?%s decode=(%+v, %v), want ok:true", tc.qp, okResp, err)
+		}
+	}
+	wantSteers := []string{"steer via session query", "steer via session_id query"}
+	gotSteps, gotAttemptSteers := env.snapshotSteers(t)
+	if !reflect.DeepEqual(gotSteps, wantSteers) || !reflect.DeepEqual(gotAttemptSteers, wantSteers) {
+		t.Fatalf("steer-drained query-auth got (steps=%v, attemptSteers=%v), want %v", gotSteps, gotAttemptSteers, wantSteers)
+	}
+	gotAct, gotUsed, gotTouch, gotNotif := env.drv.snapshotActivity()
+	if !gotAct.Equal(env.t1) || !gotUsed.Equal(env.t1) || gotTouch <= env.baseTouch || gotNotif <= env.baseNotif {
+		t.Fatalf("query-auth hook requests did not advance activity: got (%v, %v, %d, %d), want %v", gotAct, gotUsed, gotTouch, gotNotif, env.t1)
+	}
+}
+
+func TestIPCHookRoutesOversizedBody413(t *testing.T) {
+	env := newIPCHookTestEnv(t, "s-ipc-hook-413")
+
+	makePayloadOfLen := func(prefix, suffix string, total int) string {
+		pad := total - len(prefix) - len(suffix)
+		if pad < 0 {
+			t.Fatalf("invalid target length %d for prefix/suffix %d/%d", total, len(prefix), len(suffix))
+		}
+		return prefix + strings.Repeat("a", pad) + suffix
+	}
+	overPrePayload := makePayloadOfLen(`{"tool_name":"bash","input":{"pad":"`, `"}}`, maxHookBodyBytes+1)
+	overSteerPayload := makePayloadOfLen(`{"texts":["`, `"]}`, maxHookBodyBytes+1)
+
+	// (c) Authenticated requests exceeding 1 MiB to /internal/ipc/pre-tool-use and
+	// /internal/ipc/steer-drained return HTTP 413 (request_too_large) with 0 side effects.
+	for _, tc := range []struct {
+		name      string
+		target    string
+		headerSID string
+		payload   string
+	}{
+		{"mux_pre_413_header", PreToolUseIPCPath, env.sid, overPrePayload},
+		{"mux_pre_413_query", PreToolUseIPCPath + "?session=" + env.sid, "", overPrePayload},
+		{"mux_steer_413_header", SteerDrainedIPCPath, env.sid, overSteerPayload},
+		{"mux_steer_413_query", SteerDrainedIPCPath + "?session=" + env.sid, "", overSteerPayload},
+	} {
+		req := httptest.NewRequest(http.MethodPost, tc.target, strings.NewReader(tc.payload))
+		req.Header.Set("Content-Type", "application/json")
+		if tc.headerSID != "" {
+			req.Header.Set("X-Ace-Session-ID", tc.headerSID)
+		}
+		req.Header.Set("Authorization", "Bearer "+env.token)
+		rec := httptest.NewRecorder()
+		env.mux.ServeHTTP(rec, req)
+		code, _ := decodeIPCErrEnvelope(t, rec.Body.Bytes())
+		if rec.Code != http.StatusRequestEntityTooLarge || code != "request_too_large" {
+			t.Fatalf("%s got %d/%q body=%s, want 413/request_too_large", tc.name, rec.Code, code, rec.Body.String())
+		}
+	}
+
+	// Verify wrapPreToolUseRecorder and wrapSteerDrainedRecorder short-circuit without calling next.
+	var preNextCalls, steerNextCalls atomic.Int64
+	wrappedPre := wrapPreToolUseRecorder(func(w http.ResponseWriter, _ *http.Request) {
+		preNextCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}, env.mgr)
+	wrappedSteer := wrapSteerDrainedRecorder(func(w http.ResponseWriter, _ *http.Request) {
+		steerNextCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}, env.mgr)
+
+	recWrapPre := httptest.NewRecorder()
+	wrappedPre(recWrapPre, httptest.NewRequest(http.MethodPost, PreToolUseIPCPath+"?session="+env.sid, strings.NewReader(overPrePayload)))
+	if code, _ := decodeIPCErrEnvelope(t, recWrapPre.Body.Bytes()); recWrapPre.Code != http.StatusRequestEntityTooLarge || code != "request_too_large" {
+		t.Fatalf("wrapPreToolUseRecorder oversized got %d/%q, want 413/request_too_large", recWrapPre.Code, code)
+	}
+	if preNextCalls.Load() != 0 {
+		t.Fatalf("wrapPreToolUseRecorder called next %d times on oversized body, want 0", preNextCalls.Load())
+	}
+
+	recWrapSteer := httptest.NewRecorder()
+	wrappedSteer(recWrapSteer, httptest.NewRequest(http.MethodPost, SteerDrainedIPCPath+"?session="+env.sid, strings.NewReader(overSteerPayload)))
+	if code, _ := decodeIPCErrEnvelope(t, recWrapSteer.Body.Bytes()); recWrapSteer.Code != http.StatusRequestEntityTooLarge || code != "request_too_large" {
+		t.Fatalf("wrapSteerDrainedRecorder oversized got %d/%q, want 413/request_too_large", recWrapSteer.Code, code)
+	}
+	if steerNextCalls.Load() != 0 {
+		t.Fatalf("wrapSteerDrainedRecorder called next %d times on oversized body, want 0", steerNextCalls.Load())
+	}
+
+	// Verify direct handlers map *http.MaxBytesError to HTTP 413 (not 400) with 0 side effects.
+	var directLookupCalls atomic.Int64
+	directPre := NewPreToolUseIPCHandlerWithPolicyAndResolver(env.mcpSrv, func(sessionID string) (PreToolUsePolicy, bool) {
+		directLookupCalls.Add(1)
+		return env.mgr.PreToolUsePolicyLookup(sessionID)
+	}, env.mgr.ResolveACPSessionID)
+	directSteer := NewSteerDrainedIPCHandlerWithResolver(env.mcpSrv, env.mgr, env.mgr.ResolveACPSessionID)
+
+	directPreReq := httptest.NewRequest(http.MethodPost, PreToolUseIPCPath+"?session="+env.sid, strings.NewReader(overPrePayload))
+	directPreReq.Header.Set("Content-Type", "application/json")
+	directPreReq.Header.Set("Authorization", "Bearer "+env.token)
+	directPreRec := httptest.NewRecorder()
+	directPre(directPreRec, directPreReq)
+	if code, _ := decodeIPCErrEnvelope(t, directPreRec.Body.Bytes()); directPreRec.Code != http.StatusRequestEntityTooLarge || code != "request_too_large" {
+		t.Fatalf("directPre oversized got %d/%q body=%s, want 413/request_too_large", directPreRec.Code, code, directPreRec.Body.String())
+	}
+	if directLookupCalls.Load() != 0 {
+		t.Fatalf("directPre oversized invoked lookup %d times, want 0", directLookupCalls.Load())
+	}
+
+	directSteerReq := httptest.NewRequest(http.MethodPost, SteerDrainedIPCPath+"?session="+env.sid, strings.NewReader(overSteerPayload))
+	directSteerReq.Header.Set("Content-Type", "application/json")
+	directSteerReq.Header.Set("Authorization", "Bearer "+env.token)
+	directSteerRec := httptest.NewRecorder()
+	directSteer(directSteerRec, directSteerReq)
+	if code, _ := decodeIPCErrEnvelope(t, directSteerRec.Body.Bytes()); directSteerRec.Code != http.StatusRequestEntityTooLarge || code != "request_too_large" {
+		t.Fatalf("directSteer oversized got %d/%q body=%s, want 413/request_too_large", directSteerRec.Code, code, directSteerRec.Body.String())
+	}
+
+	if n := env.countPreToolDenyEvents(t); n != 0 {
+		t.Fatalf("oversized pre-tool-use recorded %d tool_failure events, want 0", n)
+	}
+	if steps, steers := env.snapshotSteers(t); len(steps) != 0 || len(steers) != 0 {
+		t.Fatalf("oversized steer-drained mutated steers: steps=%v attemptSteers=%v, want empty", steps, steers)
+	}
+
+	// Exact 1 MiB boundary (maxHookBodyBytes) succeeds with HTTP 200 on both hook routes.
+	exactPrePayload := makePayloadOfLen(`{"tool_name":"ace_read","input":{"pad":"`, `"}}`, maxHookBodyBytes)
+	exactPreReq := httptest.NewRequest(http.MethodPost, PreToolUseIPCPath+"?session="+env.sid, strings.NewReader(exactPrePayload))
+	exactPreReq.Header.Set("Content-Type", "application/json")
+	exactPreReq.Header.Set("Authorization", "Bearer "+env.token)
+	exactPreRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(exactPreRec, exactPreReq)
+	if exactPreRec.Code != http.StatusOK {
+		t.Fatalf("exact 1 MiB pre-tool-use status=%d body=%s, want 200", exactPreRec.Code, exactPreRec.Body.String())
+	}
+
+	exactSteerPayload := makePayloadOfLen(`{"texts":[],"conversationId":"`, `"}`, maxHookBodyBytes)
+	exactSteerReq := httptest.NewRequest(http.MethodPost, SteerDrainedIPCPath+"?session="+env.sid, strings.NewReader(exactSteerPayload))
+	exactSteerReq.Header.Set("Content-Type", "application/json")
+	exactSteerReq.Header.Set("Authorization", "Bearer "+env.token)
+	exactSteerRec := httptest.NewRecorder()
+	env.mux.ServeHTTP(exactSteerRec, exactSteerReq)
+	if exactSteerRec.Code != http.StatusOK {
+		t.Fatalf("exact 1 MiB steer-drained status=%d body=%s, want 200", exactSteerRec.Code, exactSteerRec.Body.String())
+	}
+}

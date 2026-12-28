@@ -126,13 +126,25 @@ func (e *FlowEngine) RecoverInterruptedRuns(ctx context.Context) (recoveredRuns 
 }
 
 // SweepExpiredNodes transitions unresolved failed/infra_error/skipped nodes whose age
-// (clock.Now().Unix() - updated_at) >= 86400s to "auto_dismissed" and resolves matching
+// (clock.Now().Unix() - updated_at) >= AutoDismissAfterSec to "auto_dismissed" and resolves matching
 // outbox_notifications and NotificationSinks.
 func (e *FlowEngine) SweepExpiredNodes(ctx context.Context) ([]string, error) {
+	return e.SweepExpiredNodesWithTTL(ctx, AutoDismissAfterSec)
+}
+
+// SweepExpiredNodesWithTTL transitions unresolved failed/infra_error/skipped nodes whose age
+// (clock.Now().Unix() - updated_at) >= autoDismissSec to "auto_dismissed" (preserving updated_at
+// so sibling nodes share consistent retention expiry), resolves matching outbox_notifications and
+// NotificationSinks, and publishes flow_progress events for affected runs. Values <= 0 fall back
+// to AutoDismissAfterSec.
+func (e *FlowEngine) SweepExpiredNodesWithTTL(ctx context.Context, autoDismissSec int64) ([]string, error) {
+	if autoDismissSec <= 0 {
+		autoDismissSec = AutoDismissAfterSec
+	}
 	nowUnix := e.clock.Now().Unix()
-	cutoff := nowUnix - AutoDismissAfterSec
+	cutoff := nowUnix - autoDismissSec
 	rows, err := e.store.Reader().QueryContext(ctx, `
-		SELECT id FROM flow_nodes
+		SELECT id, run_id FROM flow_nodes
 		WHERE resolution_state = ? AND status IN ('failed', 'infra_error', 'skipped')
 		  AND updated_at <= ?
 		ORDER BY id ASC;`,
@@ -141,14 +153,18 @@ func (e *FlowEngine) SweepExpiredNodes(ctx context.Context) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("flow: query expired unresolved nodes: %w", err)
 	}
-	var ids []string
+	type sweepCandidate struct {
+		id    string
+		runID string
+	}
+	var candidates []sweepCandidate
 	for rows.Next() {
-		var id string
-		if serr := rows.Scan(&id); serr != nil {
+		var c sweepCandidate
+		if serr := rows.Scan(&c.id, &c.runID); serr != nil {
 			cerr := rows.Close()
 			return nil, errors.Join(fmt.Errorf("flow: scan expired node id: %w", serr), cerr)
 		}
-		ids = append(ids, id)
+		candidates = append(candidates, c)
 	}
 	if rerr := rows.Err(); rerr != nil {
 		cerr := rows.Close()
@@ -159,26 +175,38 @@ func (e *FlowEngine) SweepExpiredNodes(ctx context.Context) ([]string, error) {
 	}
 
 	var swept []string
-	for _, id := range ids {
+	affectedRuns := make(map[string]bool)
+	for _, c := range candidates {
 		res, uerr := e.store.Writer().ExecContext(ctx, `
-			UPDATE flow_nodes SET resolution_state = ?, updated_at = ?
+			UPDATE flow_nodes SET resolution_state = ?
 			WHERE id = ? AND resolution_state = ? AND status IN ('failed', 'infra_error', 'skipped') AND updated_at <= ?;`,
-			ResolutionAutoDismissed, nowUnix, id, ResolutionUnresolved, cutoff,
+			ResolutionAutoDismissed, c.id, ResolutionUnresolved, cutoff,
 		)
 		if uerr != nil {
-			return swept, fmt.Errorf("flow: auto-dismiss node %s: %w", id, uerr)
+			return swept, fmt.Errorf("flow: auto-dismiss node %s: %w", c.id, uerr)
 		}
 		n, aerr := res.RowsAffected()
 		if aerr != nil {
-			return swept, fmt.Errorf("flow: auto-dismiss rows affected %s: %w", id, aerr)
+			return swept, fmt.Errorf("flow: auto-dismiss rows affected %s: %w", c.id, aerr)
 		}
 		if n != 1 {
 			continue
 		}
-		if rerr := e.resolveNodeOutbox(ctx, id, nowUnix); rerr != nil {
+		if rerr := e.resolveNodeOutbox(ctx, c.id, nowUnix); rerr != nil {
 			return swept, rerr
 		}
-		swept = append(swept, id)
+		swept = append(swept, c.id)
+		affectedRuns[c.runID] = true
+	}
+	if len(affectedRuns) > 0 {
+		rids := make([]string, 0, len(affectedRuns))
+		for rid := range affectedRuns {
+			rids = append(rids, rid)
+		}
+		sort.Strings(rids)
+		for _, rid := range rids {
+			e.publishFlowProgress(ctx, rid, fmt.Sprintf("flow %s auto-dismissed expired nodes", rid))
+		}
 	}
 	return swept, nil
 }
@@ -235,9 +263,20 @@ func (e *FlowEngine) autoDismissRunNodes(ctx context.Context, runID string, nowU
 // PurgeExpiredNodes deletes inactive flow_nodes whose age (clock.Now().Unix() - updated_at) >= FlowNodeRetentionSec
 // (7 days) when neither the node nor its parent flow_run is running or active in-memory, prunes resulting 0-node
 // ghost flow_runs, resolves outbox notifications, and removes orphaned managed git worktrees and branches.
-func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, retErr error) {
+func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) ([]string, error) {
+	return e.PurgeExpiredNodesWithTTL(ctx, FlowNodeRetentionSec)
+}
+
+// PurgeExpiredNodesWithTTL deletes inactive flow_nodes whose age (clock.Now().Unix() - updated_at) >= retentionSec
+// when neither the node is running nor its parent flow_run is queued/running or active in-memory, prunes resulting
+// 0-node ghost flow_runs, resolves outbox notifications, removes orphaned managed git worktrees and branches, and
+// publishes flow_progress events for affected/pruned runs. Values <= 0 fall back to FlowNodeRetentionSec.
+func (e *FlowEngine) PurgeExpiredNodesWithTTL(ctx context.Context, retentionSec int64) (purged []string, retErr error) {
+	if retentionSec <= 0 {
+		retentionSec = FlowNodeRetentionSec
+	}
 	nowUnix := e.clock.Now().Unix()
-	cutoff := nowUnix - FlowNodeRetentionSec
+	cutoff := nowUnix - retentionSec
 
 	e.mu.Lock()
 	activeSet := make(map[string]bool, len(e.activeRuns))
@@ -263,7 +302,7 @@ func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, re
 		SELECT n.id, n.run_id, COALESCE(n.repo_path, ''), COALESCE(n.worktree_path, '')
 		FROM flow_nodes n
 		JOIN flow_runs r ON r.id = n.run_id
-		WHERE n.updated_at <= ? AND n.status != 'running' AND r.status != 'running'
+		WHERE n.updated_at <= ? AND n.status != 'running' AND r.status NOT IN ('queued', 'running')
 		ORDER BY n.id ASC;`,
 		cutoff,
 	)
@@ -306,7 +345,7 @@ func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, re
 		res, derr := tx.ExecContext(ctx, `
 			DELETE FROM flow_nodes
 			WHERE id = ? AND run_id = ? AND status != 'running' AND updated_at <= ?
-			  AND EXISTS (SELECT 1 FROM flow_runs r WHERE r.id = flow_nodes.run_id AND r.status != 'running');`,
+			  AND EXISTS (SELECT 1 FROM flow_runs r WHERE r.id = flow_nodes.run_id AND r.status NOT IN ('queued', 'running'));`,
 			c.id, c.runID, cutoff,
 		)
 		if derr != nil {
@@ -333,7 +372,7 @@ func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, re
 	grows, err := tx.QueryContext(ctx, `
 		SELECT r.id
 		FROM flow_runs r
-		WHERE r.status != 'running'
+		WHERE r.status NOT IN ('queued', 'running')
 		  AND COALESCE(r.finished_at, r.created_at) <= ?
 		  AND NOT EXISTS (SELECT 1 FROM flow_nodes n WHERE n.run_id = r.id)
 		ORDER BY r.id ASC;`,
@@ -365,6 +404,7 @@ func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, re
 		ghostRuns = append(ghostRuns, rid)
 	}
 	sort.Strings(ghostRuns)
+	var purgedGhosts []string
 	for _, rid := range ghostRuns {
 		var remaining int
 		if qerr := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM flow_nodes WHERE run_id = ?;`, rid).Scan(&remaining); qerr != nil {
@@ -380,19 +420,27 @@ func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, re
 			}
 			return nil, fmt.Errorf("flow: read status for ghost run %s: %w", rid, qerr)
 		}
-		if runStatus == "running" {
+		if runStatus == "running" || runStatus == "queued" {
 			continue
 		}
 		if _, uerr := tx.ExecContext(ctx, `UPDATE sessions SET active_flow_run_id = NULL WHERE active_flow_run_id = ?;`, rid); uerr != nil {
 			return nil, fmt.Errorf("flow: clear sessions.active_flow_run_id for %s: %w", rid, uerr)
 		}
-		if _, derr := tx.ExecContext(ctx, `
+		res, derr := tx.ExecContext(ctx, `
 			DELETE FROM flow_runs
-			WHERE id = ? AND status != 'running'
+			WHERE id = ? AND status NOT IN ('queued', 'running')
 			  AND NOT EXISTS (SELECT 1 FROM flow_nodes n WHERE n.run_id = flow_runs.id);`,
 			rid,
-		); derr != nil {
+		)
+		if derr != nil {
 			return nil, fmt.Errorf("flow: prune ghost flow_run %s: %w", rid, derr)
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return nil, fmt.Errorf("flow: ghost flow_run rows affected %s: %w", rid, aerr)
+		}
+		if n == 1 {
+			purgedGhosts = append(purgedGhosts, rid)
 		}
 	}
 
@@ -430,6 +478,23 @@ func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, re
 			if werr := e.removePurgedNodeWorktree(ctx, d.runID, d.id, d.repoPath, d.worktreePath, removedWT); werr != nil {
 				postErrs = append(postErrs, werr)
 			}
+		}
+	}
+	if len(deleted) > 0 || len(purgedGhosts) > 0 {
+		notifySet := make(map[string]bool, len(affectedRuns)+len(purgedGhosts))
+		for rid := range affectedRuns {
+			notifySet[rid] = true
+		}
+		for _, rid := range purgedGhosts {
+			notifySet[rid] = true
+		}
+		notifyRuns := make([]string, 0, len(notifySet))
+		for rid := range notifySet {
+			notifyRuns = append(notifyRuns, rid)
+		}
+		sort.Strings(notifyRuns)
+		for _, rid := range notifyRuns {
+			e.publishFlowProgress(ctx, rid, fmt.Sprintf("flow %s purged expired nodes", rid))
 		}
 	}
 	return purged, errors.Join(postErrs...)

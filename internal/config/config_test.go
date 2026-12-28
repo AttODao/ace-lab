@@ -1358,7 +1358,11 @@ func assertUserSettingsEqual(t *testing.T, got, want UserSettings) {
 		got.NotifySound != want.NotifySound ||
 		got.MaxWarmWorkers != want.MaxWarmWorkers ||
 		got.LightConcurrency != want.LightConcurrency ||
-		got.HeavyConcurrency != want.HeavyConcurrency {
+		got.HeavyConcurrency != want.HeavyConcurrency ||
+		got.FlowSessionRetentionHours != want.FlowSessionRetentionHours ||
+		got.FlowNodeRetentionHours != want.FlowNodeRetentionHours ||
+		got.FlowNodeAutoDismissHours != want.FlowNodeAutoDismissHours ||
+		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
 	if got.FeatureModels == nil {
@@ -1637,6 +1641,221 @@ func TestUserSettingsConcurrencyValidation(t *testing.T) {
 		orig.LightConcurrency = 8
 		orig.HeavyConcurrency = 2
 		assertUserSettingsEqual(t, CloneUserSettings(orig), orig)
+	})
+}
+
+func TestUserSettingsRetentionValidationAndEffectiveTTL(t *testing.T) {
+	t.Run("DefaultUserSettings retention defaults are zero and constants match spec", func(t *testing.T) {
+		got := DefaultUserSettings()
+		if got.FlowSessionRetentionHours != 0 ||
+			got.FlowNodeRetentionHours != 0 ||
+			got.FlowNodeAutoDismissHours != 0 ||
+			got.SessionAutoArchiveHours != 0 {
+			t.Fatalf("DefaultUserSettings retention = (%d, %d, %d, %d), want (0, 0, 0, 0)",
+				got.FlowSessionRetentionHours, got.FlowNodeRetentionHours,
+				got.FlowNodeAutoDismissHours, got.SessionAutoArchiveHours)
+		}
+		if DefaultFlowSessionRetentionHours != 72 || MaxUserFlowSessionRetentionHours != 2160 ||
+			DefaultFlowNodeRetentionHours != 168 || MaxUserFlowNodeRetentionHours != 2160 ||
+			DefaultFlowNodeAutoDismissHours != 24 || MaxUserFlowNodeAutoDismissHours != 720 ||
+			DefaultSessionAutoArchiveHours != 0 || MaxUserSessionAutoArchiveHours != 8760 {
+			t.Fatalf("retention constants mismatch: flowSess=(%d,%d) flowNode=(%d,%d) autoDismiss=(%d,%d) autoArchive=(%d,%d)",
+				DefaultFlowSessionRetentionHours, MaxUserFlowSessionRetentionHours,
+				DefaultFlowNodeRetentionHours, MaxUserFlowNodeRetentionHours,
+				DefaultFlowNodeAutoDismissHours, MaxUserFlowNodeAutoDismissHours,
+				DefaultSessionAutoArchiveHours, MaxUserSessionAutoArchiveHours)
+		}
+	})
+
+	t.Run("validators exact boundary values", func(t *testing.T) {
+		validators := []struct {
+			name string
+			fn   func(int) bool
+			max  int
+		}{
+			{"IsValidFlowSessionRetentionHours", IsValidFlowSessionRetentionHours, MaxUserFlowSessionRetentionHours},
+			{"IsValidFlowNodeRetentionHours", IsValidFlowNodeRetentionHours, MaxUserFlowNodeRetentionHours},
+			{"IsValidFlowNodeAutoDismissHours", IsValidFlowNodeAutoDismissHours, MaxUserFlowNodeAutoDismissHours},
+			{"IsValidSessionAutoArchiveHours", IsValidSessionAutoArchiveHours, MaxUserSessionAutoArchiveHours},
+		}
+		for _, v := range validators {
+			t.Run(v.name, func(t *testing.T) {
+				cases := []struct {
+					in   int
+					want bool
+				}{
+					{-100, false},
+					{-1, false},
+					{0, true},
+					{1, true},
+					{v.max - 1, true},
+					{v.max, true},
+					{v.max + 1, false},
+					{v.max + 100, false},
+				}
+				for _, tc := range cases {
+					if got := v.fn(tc.in); got != tc.want {
+						t.Fatalf("%s(%d) = %v, want %v", v.name, tc.in, got, tc.want)
+					}
+				}
+			})
+		}
+	})
+
+	t.Run("NormalizeUserSettings resets out-of-range and preserves valid retention values", func(t *testing.T) {
+		cases := []struct {
+			name          string
+			inFlowSess    int
+			inFlowNode    int
+			inAutoDismiss int
+			inAutoArchive int
+			wantFlowSess  int
+			wantFlowNode  int
+			wantDismiss   int
+			wantArchive   int
+		}{
+			{"all zeros", 0, 0, 0, 0, 0, 0, 0, 0},
+			{"all min positive", 1, 1, 1, 1, 1, 1, 1, 1},
+			{
+				"all exact max bounds",
+				MaxUserFlowSessionRetentionHours, MaxUserFlowNodeRetentionHours, MaxUserFlowNodeAutoDismissHours, MaxUserSessionAutoArchiveHours,
+				MaxUserFlowSessionRetentionHours, MaxUserFlowNodeRetentionHours, MaxUserFlowNodeAutoDismissHours, MaxUserSessionAutoArchiveHours,
+			},
+			{"all negative reset to zero", -1, -24, -1, -100, 0, 0, 0, 0},
+			{
+				"all above max reset to zero",
+				MaxUserFlowSessionRetentionHours + 1, MaxUserFlowNodeRetentionHours + 1, MaxUserFlowNodeAutoDismissHours + 1, MaxUserSessionAutoArchiveHours + 1,
+				0, 0, 0, 0,
+			},
+			{
+				"mixed valid and invalid",
+				48, MaxUserFlowNodeRetentionHours + 1, -1, 720,
+				48, 0, 0, 720,
+			},
+			{
+				"mixed invalid and valid",
+				-1, 336, MaxUserFlowNodeAutoDismissHours, MaxUserSessionAutoArchiveHours + 1,
+				0, 336, MaxUserFlowNodeAutoDismissHours, 0,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				in := DefaultUserSettings()
+				in.Theme = "tokyo-night"
+				in.FlowSessionRetentionHours = tc.inFlowSess
+				in.FlowNodeRetentionHours = tc.inFlowNode
+				in.FlowNodeAutoDismissHours = tc.inAutoDismiss
+				in.SessionAutoArchiveHours = tc.inAutoArchive
+
+				got := NormalizeUserSettings(in)
+				want := DefaultUserSettings()
+				want.Theme = "tokyo-night"
+				want.FlowSessionRetentionHours = tc.wantFlowSess
+				want.FlowNodeRetentionHours = tc.wantFlowNode
+				want.FlowNodeAutoDismissHours = tc.wantDismiss
+				want.SessionAutoArchiveHours = tc.wantArchive
+				assertUserSettingsEqual(t, got, want)
+			})
+		}
+	})
+
+	t.Run("CloneUserSettings preserves all 4 retention fields independently", func(t *testing.T) {
+		orig := DefaultUserSettings()
+		orig.FlowSessionRetentionHours = 96
+		orig.FlowNodeRetentionHours = 240
+		orig.FlowNodeAutoDismissHours = 12
+		orig.SessionAutoArchiveHours = 360
+
+		cloned := CloneUserSettings(orig)
+		assertUserSettingsEqual(t, cloned, orig)
+
+		cloned.FlowSessionRetentionHours = 1
+		cloned.FlowNodeRetentionHours = 2
+		cloned.FlowNodeAutoDismissHours = 3
+		cloned.SessionAutoArchiveHours = 4
+		if orig.FlowSessionRetentionHours != 96 ||
+			orig.FlowNodeRetentionHours != 240 ||
+			orig.FlowNodeAutoDismissHours != 12 ||
+			orig.SessionAutoArchiveHours != 360 {
+			t.Fatalf("mutating clone affected original retention fields: %+v", orig)
+		}
+	})
+
+	t.Run("Effective retention TTL helpers", func(t *testing.T) {
+		def := DefaultUserSettings()
+		if got := EffectiveFlowSessionRetentionSec(def); got != 72*3600 {
+			t.Fatalf("EffectiveFlowSessionRetentionSec(default) = %d, want %d", got, 72*3600)
+		}
+		if got := EffectiveFlowNodeRetentionSec(def); got != 168*3600 {
+			t.Fatalf("EffectiveFlowNodeRetentionSec(default) = %d, want %d", got, 168*3600)
+		}
+		if got := EffectiveFlowNodeAutoDismissSec(def); got != 24*3600 {
+			t.Fatalf("EffectiveFlowNodeAutoDismissSec(default) = %d, want %d", got, 24*3600)
+		}
+		if got := EffectiveSessionAutoArchiveSec(def); got != 0 {
+			t.Fatalf("EffectiveSessionAutoArchiveSec(default) = %d, want 0", got)
+		}
+
+		// Negative values also fall back to defaults.
+		neg := UserSettings{
+			FlowSessionRetentionHours: -1,
+			FlowNodeRetentionHours:    -5,
+			FlowNodeAutoDismissHours:  -10,
+			SessionAutoArchiveHours:   -20,
+		}
+		if got := EffectiveFlowSessionRetentionSec(neg); got != 72*3600 {
+			t.Fatalf("EffectiveFlowSessionRetentionSec(-1) = %d, want %d", got, 72*3600)
+		}
+		if got := EffectiveFlowNodeRetentionSec(neg); got != 168*3600 {
+			t.Fatalf("EffectiveFlowNodeRetentionSec(-5) = %d, want %d", got, 168*3600)
+		}
+		if got := EffectiveFlowNodeAutoDismissSec(neg); got != 24*3600 {
+			t.Fatalf("EffectiveFlowNodeAutoDismissSec(-10) = %d, want %d", got, 24*3600)
+		}
+		if got := EffectiveSessionAutoArchiveSec(neg); got != 0 {
+			t.Fatalf("EffectiveSessionAutoArchiveSec(-20) = %d, want 0", got)
+		}
+
+		// Positive values return exact N * 3600.
+		for _, hours := range []int{1, 12, 48, 168, 720} {
+			s := UserSettings{
+				FlowSessionRetentionHours: hours,
+				FlowNodeRetentionHours:    hours,
+				FlowNodeAutoDismissHours:  hours,
+				SessionAutoArchiveHours:   hours,
+			}
+			want := int64(hours) * 3600
+			if got := EffectiveFlowSessionRetentionSec(s); got != want {
+				t.Fatalf("EffectiveFlowSessionRetentionSec(%d) = %d, want %d", hours, got, want)
+			}
+			if got := EffectiveFlowNodeRetentionSec(s); got != want {
+				t.Fatalf("EffectiveFlowNodeRetentionSec(%d) = %d, want %d", hours, got, want)
+			}
+			if got := EffectiveFlowNodeAutoDismissSec(s); got != want {
+				t.Fatalf("EffectiveFlowNodeAutoDismissSec(%d) = %d, want %d", hours, got, want)
+			}
+			if got := EffectiveSessionAutoArchiveSec(s); got != want {
+				t.Fatalf("EffectiveSessionAutoArchiveSec(%d) = %d, want %d", hours, got, want)
+			}
+		}
+		maxSettings := UserSettings{
+			FlowSessionRetentionHours: MaxUserFlowSessionRetentionHours,
+			FlowNodeRetentionHours:    MaxUserFlowNodeRetentionHours,
+			FlowNodeAutoDismissHours:  MaxUserFlowNodeAutoDismissHours,
+			SessionAutoArchiveHours:   MaxUserSessionAutoArchiveHours,
+		}
+		if got := EffectiveFlowSessionRetentionSec(maxSettings); got != int64(MaxUserFlowSessionRetentionHours)*3600 {
+			t.Fatalf("EffectiveFlowSessionRetentionSec(max) = %d, want %d", got, int64(MaxUserFlowSessionRetentionHours)*3600)
+		}
+		if got := EffectiveFlowNodeRetentionSec(maxSettings); got != int64(MaxUserFlowNodeRetentionHours)*3600 {
+			t.Fatalf("EffectiveFlowNodeRetentionSec(max) = %d, want %d", got, int64(MaxUserFlowNodeRetentionHours)*3600)
+		}
+		if got := EffectiveFlowNodeAutoDismissSec(maxSettings); got != int64(MaxUserFlowNodeAutoDismissHours)*3600 {
+			t.Fatalf("EffectiveFlowNodeAutoDismissSec(max) = %d, want %d", got, int64(MaxUserFlowNodeAutoDismissHours)*3600)
+		}
+		if got := EffectiveSessionAutoArchiveSec(maxSettings); got != int64(MaxUserSessionAutoArchiveHours)*3600 {
+			t.Fatalf("EffectiveSessionAutoArchiveSec(max) = %d, want %d", got, int64(MaxUserSessionAutoArchiveHours)*3600)
+		}
 	})
 }
 

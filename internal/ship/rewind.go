@@ -140,8 +140,11 @@ func (m *CheckpointManager) rewindCodeOnly(
 	agentFiles, skippedPaths []string,
 	res RewindResult,
 ) (RewindResult, error) {
-	if !isProjectless(req.PrimaryProjectID) && cp.PreTreeSHA != nil && *cp.PreTreeSHA != "" {
-		deleted, rerr := m.restoreTree(ctx, req.WorktreePath, *cp.PreTreeSHA, agentFiles, skippedPaths)
+	if !isProjectless(req.PrimaryProjectID) {
+		if cp.PreTreeSHA == nil || strings.TrimSpace(*cp.PreTreeSHA) == "" {
+			return RewindResult{}, fmt.Errorf("%w: checkpoint turn %d has no git tree snapshot", ErrCheckpointNotFound, req.TurnSeq)
+		}
+		deleted, rerr := m.restoreTree(ctx, req.WorktreePath, strings.TrimSpace(*cp.PreTreeSHA), agentFiles, skippedPaths)
 		if rerr != nil {
 			return RewindResult{}, rerr
 		}
@@ -172,8 +175,11 @@ func (m *CheckpointManager) rewindBoth(
 	agentFiles, skippedPaths []string,
 	res RewindResult,
 ) (RewindResult, error) {
-	if !isProjectless(req.PrimaryProjectID) && cp.PreTreeSHA != nil && *cp.PreTreeSHA != "" {
-		deleted, rerr := m.restoreTree(ctx, req.WorktreePath, *cp.PreTreeSHA, agentFiles, skippedPaths)
+	if !isProjectless(req.PrimaryProjectID) {
+		if cp.PreTreeSHA == nil || strings.TrimSpace(*cp.PreTreeSHA) == "" {
+			return RewindResult{}, fmt.Errorf("%w: checkpoint turn %d has no git tree snapshot", ErrCheckpointNotFound, req.TurnSeq)
+		}
+		deleted, rerr := m.restoreTree(ctx, req.WorktreePath, strings.TrimSpace(*cp.PreTreeSHA), agentFiles, skippedPaths)
 		if rerr != nil {
 			return RewindResult{}, rerr
 		}

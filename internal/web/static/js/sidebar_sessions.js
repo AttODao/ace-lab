@@ -326,11 +326,12 @@
       const flowsToCheck = [];
       if (Array.isArray(state.allFlows)) flowsToCheck.push(...state.allFlows);
       if (state.currentFlow) flowsToCheck.push(state.currentFlow);
-      const hasFailed = flowsToCheck.some((f) =>
-        f && Array.isArray(f.nodes) && f.nodes.some((n) => AceLab.isFlowNodeFailed(n) && n.resolution_state === 'unresolved')
-      );
-      const hasActive = (state.activeFlows || []).some((f) => f.status === 'queued' || f.status === 'running' || f.status === 'failed') ||
-        (state.allFlows || []).some((f) => f.status === 'queued' || f.status === 'running' || f.status === 'failed');
+      const hasFailed = (state.activeFlows || []).some((f) => Boolean(f && f.has_unresolved_failed)) ||
+        flowsToCheck.some((f) =>
+          f && Array.isArray(f.nodes) && f.nodes.some((n) => AceLab.isFlowNodeFailed(n) && n.resolution_state === 'unresolved')
+        );
+      const hasActive = (state.activeFlows || []).some((f) => f && (f.status === 'queued' || f.status === 'running')) ||
+        (state.allFlows || []).some((f) => f && (f.status === 'queued' || f.status === 'running'));
       flowDot.hidden = !hasFailed && !hasActive;
       flowDot.className = 'rail-dot ' + (hasFailed ? 'red' : 'purple');
     }

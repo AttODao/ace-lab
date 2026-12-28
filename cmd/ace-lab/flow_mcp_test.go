@@ -685,13 +685,21 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		Revision   int64               `json:"revision"`
 		Settings   config.UserSettings `json:"settings"`
 		SystemInfo struct {
-			ProjectsCount             int `json:"projects_count"`
-			DefaultMaxWarmWorkers     int `json:"default_max_warm_workers"`
-			DefaultLightConcurrency   int `json:"default_light_concurrency"`
-			DefaultHeavyConcurrency   int `json:"default_heavy_concurrency"`
-			EffectiveMaxWarmWorkers   int `json:"effective_max_warm_workers"`
-			EffectiveLightConcurrency int `json:"effective_light_concurrency"`
-			EffectiveHeavyConcurrency int `json:"effective_heavy_concurrency"`
+			ProjectsCount                      int `json:"projects_count"`
+			DefaultMaxWarmWorkers              int `json:"default_max_warm_workers"`
+			DefaultLightConcurrency            int `json:"default_light_concurrency"`
+			DefaultHeavyConcurrency            int `json:"default_heavy_concurrency"`
+			EffectiveMaxWarmWorkers            int `json:"effective_max_warm_workers"`
+			EffectiveLightConcurrency          int `json:"effective_light_concurrency"`
+			EffectiveHeavyConcurrency          int `json:"effective_heavy_concurrency"`
+			DefaultFlowSessionRetentionHours   int `json:"default_flow_session_retention_hours"`
+			DefaultFlowNodeRetentionHours      int `json:"default_flow_node_retention_hours"`
+			DefaultFlowNodeAutoDismissHours    int `json:"default_flow_node_auto_dismiss_hours"`
+			DefaultSessionAutoArchiveHours     int `json:"default_session_auto_archive_hours"`
+			EffectiveFlowSessionRetentionHours int `json:"effective_flow_session_retention_hours"`
+			EffectiveFlowNodeRetentionHours    int `json:"effective_flow_node_retention_hours"`
+			EffectiveFlowNodeAutoDismissHours  int `json:"effective_flow_node_auto_dismiss_hours"`
+			EffectiveSessionAutoArchiveHours   int `json:"effective_session_auto_archive_hours"`
 		} `json:"system_info"`
 	}
 	type projectPayload struct {
@@ -761,18 +769,38 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 	if initialSettings.Revision != 0 ||
 		initialSettings.Settings.Theme != "everforest-dark" ||
 		initialSettings.Settings.AgentLanguage != "default" ||
+		initialSettings.Settings.FlowSessionRetentionHours != 0 ||
+		initialSettings.Settings.FlowNodeRetentionHours != 0 ||
+		initialSettings.Settings.FlowNodeAutoDismissHours != 0 ||
+		initialSettings.Settings.SessionAutoArchiveHours != 0 ||
 		initialSettings.SystemInfo.EffectiveMaxWarmWorkers != 3 ||
 		initialSettings.SystemInfo.EffectiveLightConcurrency != 2 ||
-		initialSettings.SystemInfo.EffectiveHeavyConcurrency != 1 {
+		initialSettings.SystemInfo.EffectiveHeavyConcurrency != 1 ||
+		initialSettings.SystemInfo.DefaultFlowSessionRetentionHours != 72 ||
+		initialSettings.SystemInfo.DefaultFlowNodeRetentionHours != 168 ||
+		initialSettings.SystemInfo.DefaultFlowNodeAutoDismissHours != 24 ||
+		initialSettings.SystemInfo.DefaultSessionAutoArchiveHours != 0 ||
+		initialSettings.SystemInfo.EffectiveFlowSessionRetentionHours != 72 ||
+		initialSettings.SystemInfo.EffectiveFlowNodeRetentionHours != 168 ||
+		initialSettings.SystemInfo.EffectiveFlowNodeAutoDismissHours != 24 ||
+		initialSettings.SystemInfo.EffectiveSessionAutoArchiveHours != 0 {
 		t.Fatalf("unexpected initial settings payload: %+v", initialSettings)
+	}
+	if fsSec, fnSec, fnDismissSec, sessArchSec := srv.EffectiveRetention(); fsSec != 72*3600 || fnSec != 168*3600 || fnDismissSec != 24*3600 || sessArchSec != 0 {
+		t.Fatalf("initial srv.EffectiveRetention() = (%d, %d, %d, %d), want (%d, %d, %d, 0)",
+			fsSec, fnSec, fnDismissSec, sessArchSec, 72*3600, 168*3600, 24*3600)
 	}
 
 	updSettingsRes := callTool(activeSID, "ace_settings_update", map[string]any{
-		"theme":             "tokyo-night",
-		"agent_language":    "ja",
-		"max_warm_workers":  5,
-		"light_concurrency": 6,
-		"heavy_concurrency": 2,
+		"theme":                        "tokyo-night",
+		"agent_language":               "ja",
+		"max_warm_workers":             5,
+		"light_concurrency":            6,
+		"heavy_concurrency":            2,
+		"flow_session_retention_hours": 48,
+		"flow_node_retention_hours":    336,
+		"flow_node_auto_dismiss_hours": 12,
+		"session_auto_archive_hours":   720,
 	})
 	if updSettingsRes.IsError {
 		t.Fatalf("ace_settings_update failed: %s", updSettingsRes.Content[0].Text)
@@ -787,9 +815,21 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		updatedSettings.Settings.MaxWarmWorkers != 5 ||
 		updatedSettings.Settings.LightConcurrency != 6 ||
 		updatedSettings.Settings.HeavyConcurrency != 2 ||
+		updatedSettings.Settings.FlowSessionRetentionHours != 48 ||
+		updatedSettings.Settings.FlowNodeRetentionHours != 336 ||
+		updatedSettings.Settings.FlowNodeAutoDismissHours != 12 ||
+		updatedSettings.Settings.SessionAutoArchiveHours != 720 ||
 		updatedSettings.SystemInfo.EffectiveMaxWarmWorkers != 5 ||
 		updatedSettings.SystemInfo.EffectiveLightConcurrency != 6 ||
-		updatedSettings.SystemInfo.EffectiveHeavyConcurrency != 2 {
+		updatedSettings.SystemInfo.EffectiveHeavyConcurrency != 2 ||
+		updatedSettings.SystemInfo.DefaultFlowSessionRetentionHours != 72 ||
+		updatedSettings.SystemInfo.DefaultFlowNodeRetentionHours != 168 ||
+		updatedSettings.SystemInfo.DefaultFlowNodeAutoDismissHours != 24 ||
+		updatedSettings.SystemInfo.DefaultSessionAutoArchiveHours != 0 ||
+		updatedSettings.SystemInfo.EffectiveFlowSessionRetentionHours != 48 ||
+		updatedSettings.SystemInfo.EffectiveFlowNodeRetentionHours != 336 ||
+		updatedSettings.SystemInfo.EffectiveFlowNodeAutoDismissHours != 12 ||
+		updatedSettings.SystemInfo.EffectiveSessionAutoArchiveHours != 720 {
 		t.Fatalf("unexpected updated settings payload: %+v", updatedSettings)
 	}
 	if got := acpMgr.MaxWarmWorkers(); got != 5 {
@@ -798,12 +838,18 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 	if gotLight, gotHeavy := localExec.ConcurrencyLimits(); gotLight != 6 || gotHeavy != 2 {
 		t.Fatalf("localExec.ConcurrencyLimits() = (%d, %d), want (6, 2)", gotLight, gotHeavy)
 	}
+	if fsSec, fnSec, fnDismissSec, sessArchSec := srv.EffectiveRetention(); fsSec != 48*3600 || fnSec != 336*3600 || fnDismissSec != 12*3600 || sessArchSec != 720*3600 {
+		t.Fatalf("updated srv.EffectiveRetention() = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+			fsSec, fnSec, fnDismissSec, sessArchSec, 48*3600, 336*3600, 12*3600, 720*3600)
+	}
 	persistedSettings, foundSettings, err := store.LoadUserSettings(ctx)
 	if err != nil {
 		t.Fatalf("LoadUserSettings: %v", err)
 	}
 	if !foundSettings || persistedSettings.Theme != "tokyo-night" || persistedSettings.AgentLanguage != "ja" ||
-		persistedSettings.MaxWarmWorkers != 5 || persistedSettings.LightConcurrency != 6 || persistedSettings.HeavyConcurrency != 2 {
+		persistedSettings.MaxWarmWorkers != 5 || persistedSettings.LightConcurrency != 6 || persistedSettings.HeavyConcurrency != 2 ||
+		persistedSettings.FlowSessionRetentionHours != 48 || persistedSettings.FlowNodeRetentionHours != 336 ||
+		persistedSettings.FlowNodeAutoDismissHours != 12 || persistedSettings.SessionAutoArchiveHours != 720 {
 		t.Fatalf("unexpected persisted settings in SQLite: found=%v settings=%+v", foundSettings, persistedSettings)
 	}
 
@@ -1038,7 +1084,9 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		t.Helper()
 		curSettings, curRev := srv.CurrentSettings()
 		if curRev != 1 || curSettings.Theme != "tokyo-night" || curSettings.AgentLanguage != "ja" ||
-			curSettings.MaxWarmWorkers != 5 || curSettings.LightConcurrency != 6 || curSettings.HeavyConcurrency != 2 {
+			curSettings.MaxWarmWorkers != 5 || curSettings.LightConcurrency != 6 || curSettings.HeavyConcurrency != 2 ||
+			curSettings.FlowSessionRetentionHours != 48 || curSettings.FlowNodeRetentionHours != 336 ||
+			curSettings.FlowNodeAutoDismissHours != 12 || curSettings.SessionAutoArchiveHours != 720 {
 			t.Fatalf("%s mutated in-memory settings: rev=%d settings=%+v", label, curRev, curSettings)
 		}
 		persisted, found, lerr := store.LoadUserSettings(ctx)
@@ -1046,7 +1094,9 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 			t.Fatalf("%s LoadUserSettings: %v", label, lerr)
 		}
 		if !found || persisted.Theme != "tokyo-night" || persisted.AgentLanguage != "ja" ||
-			persisted.MaxWarmWorkers != 5 || persisted.LightConcurrency != 6 || persisted.HeavyConcurrency != 2 {
+			persisted.MaxWarmWorkers != 5 || persisted.LightConcurrency != 6 || persisted.HeavyConcurrency != 2 ||
+			persisted.FlowSessionRetentionHours != 48 || persisted.FlowNodeRetentionHours != 336 ||
+			persisted.FlowNodeAutoDismissHours != 12 || persisted.SessionAutoArchiveHours != 720 {
 			t.Fatalf("%s mutated persisted SQLite settings: found=%v settings=%+v", label, found, persisted)
 		}
 		if got := acpMgr.MaxWarmWorkers(); got != 5 {
@@ -1267,7 +1317,11 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		if err := json.Unmarshal([]byte(readSettings.Content[0].Text), &gotSettings); err != nil {
 			t.Fatalf("%s decode ace_settings_get: %v", rs.label, err)
 		}
-		if gotSettings.Revision != 1 || gotSettings.Settings.Theme != "tokyo-night" || gotSettings.SystemInfo.EffectiveMaxWarmWorkers != 5 {
+		if gotSettings.Revision != 1 || gotSettings.Settings.Theme != "tokyo-night" || gotSettings.SystemInfo.EffectiveMaxWarmWorkers != 5 ||
+			gotSettings.Settings.FlowSessionRetentionHours != 48 || gotSettings.Settings.FlowNodeRetentionHours != 336 ||
+			gotSettings.Settings.FlowNodeAutoDismissHours != 12 || gotSettings.Settings.SessionAutoArchiveHours != 720 ||
+			gotSettings.SystemInfo.EffectiveFlowSessionRetentionHours != 48 || gotSettings.SystemInfo.EffectiveFlowNodeRetentionHours != 336 ||
+			gotSettings.SystemInfo.EffectiveFlowNodeAutoDismissHours != 12 || gotSettings.SystemInfo.EffectiveSessionAutoArchiveHours != 720 {
 			t.Fatalf("%s unexpected ace_settings_get payload: %+v", rs.label, gotSettings)
 		}
 
@@ -1462,7 +1516,15 @@ func TestWorkspaceAdminMCPEndToEnd(t *testing.T) {
 		t.Fatalf("decode read-only ace_settings_get: %v", err)
 	}
 	if roSettings.Revision != 1 || roSettings.Settings.Theme != "tokyo-night" ||
-		roSettings.SystemInfo.EffectiveMaxWarmWorkers != 5 {
+		roSettings.SystemInfo.EffectiveMaxWarmWorkers != 5 ||
+		roSettings.Settings.FlowSessionRetentionHours != 48 ||
+		roSettings.Settings.FlowNodeRetentionHours != 336 ||
+		roSettings.Settings.FlowNodeAutoDismissHours != 12 ||
+		roSettings.Settings.SessionAutoArchiveHours != 720 ||
+		roSettings.SystemInfo.EffectiveFlowSessionRetentionHours != 48 ||
+		roSettings.SystemInfo.EffectiveFlowNodeRetentionHours != 336 ||
+		roSettings.SystemInfo.EffectiveFlowNodeAutoDismissHours != 12 ||
+		roSettings.SystemInfo.EffectiveSessionAutoArchiveHours != 720 {
 		t.Fatalf("unexpected read-only ace_settings_get payload: %+v", roSettings)
 	}
 

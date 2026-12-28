@@ -399,7 +399,8 @@ type ExpiredFlowSession struct {
 }
 
 // PurgeExpiredFlowSessions deletes inactive flow-created sessions (source='flow' or non-empty flow_node_id)
-// whose updated_at <= nowUnix - retentionSec, resolving their outbox_notifications in the same transaction.
+// whose updated_at <= nowUnix - retentionSec and that do not belong to any active (queued/running) flow_run,
+// resolving their outbox_notifications in the same transaction.
 // Normal user sessions (source != 'flow' and empty/NULL flow_node_id) are never matched, even when
 // active_flow_run_id is populated.
 func (s *Store) PurgeExpiredFlowSessions(ctx context.Context, nowUnix, retentionSec int64) (purged []ExpiredFlowSession, retErr error) {
@@ -420,6 +421,17 @@ func (s *Store) PurgeExpiredFlowSessions(ctx context.Context, nowUnix, retention
 		WHERE (source = 'flow' OR (flow_node_id IS NOT NULL AND trim(flow_node_id) != ''))
 		  AND attention_state NOT IN ('running', 'waiting_exec')
 		  AND updated_at <= ?
+		  AND (active_flow_run_id IS NULL OR NOT EXISTS (
+			SELECT 1 FROM flow_runs r
+			WHERE r.id = sessions.active_flow_run_id
+			  AND r.status IN ('queued', 'running')
+		  ))
+		  AND NOT EXISTS (
+			SELECT 1 FROM flow_nodes fn
+			JOIN flow_runs r ON r.id = fn.run_id
+			WHERE (fn.worker_session_id = sessions.id OR fn.id = sessions.flow_node_id)
+			  AND r.status IN ('queued', 'running')
+		  )
 		ORDER BY id ASC;`,
 		cutoff,
 	)
@@ -454,7 +466,18 @@ func (s *Store) PurgeExpiredFlowSessions(ctx context.Context, nowUnix, retention
 			WHERE id = ?
 			  AND (source = 'flow' OR (flow_node_id IS NOT NULL AND trim(flow_node_id) != ''))
 			  AND attention_state NOT IN ('running', 'waiting_exec')
-			  AND updated_at <= ?;`,
+			  AND updated_at <= ?
+			  AND (active_flow_run_id IS NULL OR NOT EXISTS (
+				SELECT 1 FROM flow_runs r
+				WHERE r.id = sessions.active_flow_run_id
+				  AND r.status IN ('queued', 'running')
+			  ))
+			  AND NOT EXISTS (
+				SELECT 1 FROM flow_nodes fn
+				JOIN flow_runs r ON r.id = fn.run_id
+				WHERE (fn.worker_session_id = sessions.id OR fn.id = sessions.flow_node_id)
+				  AND r.status IN ('queued', 'running')
+			  );`,
 			cand.ID, cutoff,
 		)
 		if derr != nil {
@@ -482,4 +505,107 @@ func (s *Store) PurgeExpiredFlowSessions(ctx context.Context, nowUnix, retention
 		return nil, fmt.Errorf("db: commit PurgeExpiredFlowSessions tx: %w", err)
 	}
 	return purged, nil
+}
+
+// AutoArchiveExpiredSessions transitions non-flow idle sessions whose updated_at <= nowUnix - retentionSec
+// (without pending prompt_queue items and without an active queued/running flow run via active_flow_run_id
+// or origin_session_id) to attention_state='archived' without overwriting updated_at, resolving any open
+// outbox_notifications for each archived session in the same transaction.
+// When retentionSec <= 0, auto-archiving is disabled and it returns (nil, nil) with zero DB mutations.
+func (s *Store) AutoArchiveExpiredSessions(ctx context.Context, nowUnix, retentionSec int64) (archived []string, retErr error) {
+	if retentionSec <= 0 {
+		return nil, nil
+	}
+	cutoff := nowUnix - retentionSec
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return nil, fmt.Errorf("db: begin AutoArchiveExpiredSessions tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	rows, err := tx.QueryContext(ctx, `
+		SELECT id
+		FROM sessions
+		WHERE source != 'flow'
+		  AND (flow_node_id IS NULL OR trim(flow_node_id) = '')
+		  AND attention_state = 'idle'
+		  AND updated_at <= ?
+		  AND NOT EXISTS (
+			SELECT 1 FROM prompt_queue pq
+			WHERE pq.session_id = sessions.id
+		  )
+		  AND NOT EXISTS (
+			SELECT 1 FROM flow_runs r
+			WHERE (r.id = sessions.active_flow_run_id OR r.origin_session_id = sessions.id)
+			  AND r.status IN ('queued', 'running')
+		  )
+		ORDER BY id ASC;`,
+		cutoff,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("db: query expired idle sessions: %w", err)
+	}
+	var candidates []string
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan expired idle session: %w", serr), cerr)
+		}
+		candidates = append(candidates, id)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate expired idle sessions: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close expired idle session rows: %w", cerr)
+	}
+
+	for _, id := range candidates {
+		res, uerr := tx.ExecContext(ctx, `
+			UPDATE sessions
+			SET attention_state = 'archived'
+			WHERE id = ?
+			  AND source != 'flow'
+			  AND (flow_node_id IS NULL OR trim(flow_node_id) = '')
+			  AND attention_state = 'idle'
+			  AND updated_at <= ?
+			  AND NOT EXISTS (
+				SELECT 1 FROM prompt_queue pq
+				WHERE pq.session_id = sessions.id
+			  )
+			  AND NOT EXISTS (
+				SELECT 1 FROM flow_runs r
+				WHERE (r.id = sessions.active_flow_run_id OR r.origin_session_id = sessions.id)
+				  AND r.status IN ('queued', 'running')
+			  );`,
+			id, cutoff,
+		)
+		if uerr != nil {
+			return nil, fmt.Errorf("db: auto-archive session %s: %w", id, uerr)
+		}
+		n, aerr := res.RowsAffected()
+		if aerr != nil {
+			return nil, fmt.Errorf("db: auto-archive session rows affected %s: %w", id, aerr)
+		}
+		if n != 1 {
+			continue
+		}
+		if _, oerr := tx.ExecContext(ctx, `
+			UPDATE outbox_notifications
+			SET resolved_at = ?
+			WHERE external_upsert_key = ? AND resolved_at IS NULL;`,
+			nowUnix, "session:"+id,
+		); oerr != nil {
+			return nil, fmt.Errorf("db: resolve outbox for auto-archived session %s: %w", id, oerr)
+		}
+		archived = append(archived, id)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, fmt.Errorf("db: commit AutoArchiveExpiredSessions tx: %w", err)
+	}
+	return archived, nil
 }

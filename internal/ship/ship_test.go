@@ -125,11 +125,12 @@ func seedProjectAndSession(t *testing.T, store *db.Store, projID, mono, sessID, 
 }
 
 type fakeWorkerCtrl struct {
-	t          *testing.T
-	killCmd    *exec.Cmd
-	killedPID  int
-	killCalls  atomic.Int32
-	replayUpTo atomic.Int32
+	t           *testing.T
+	killCmd     *exec.Cmd
+	killedPID   int
+	killCalls   atomic.Int32
+	replayCalls atomic.Int32
+	replayUpTo  atomic.Int32
 }
 
 func (f *fakeWorkerCtrl) KillWorker(_ context.Context, _ string) error {
@@ -151,6 +152,7 @@ func (f *fakeWorkerCtrl) KillWorker(_ context.Context, _ string) error {
 }
 
 func (f *fakeWorkerCtrl) ReplaySession(_ context.Context, _ string, uptoTurn int) error {
+	f.replayCalls.Add(1)
 	f.replayUpTo.Store(int32(uptoTurn))
 	return nil
 }
@@ -1203,5 +1205,348 @@ func TestShipRewindBothDeletesAbandonedEventsAndCodeOnlyRetainsAll(t *testing.T)
 	}
 	if got := queryEvents(sessID); !slices.Equal(got, wantAfterBoth) {
 		t.Fatalf("events changed after rejected RewindBoth(99): %+v, want %+v", got, wantAfterBoth)
+	}
+}
+
+func TestCheckpointManagerDeleteSessionRefs(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC))
+	store := openTestStore(t, base, clock)
+
+	repoDir := filepath.Join(base, "del-refs-repo")
+	initTestRepo(t, repoDir)
+	runtimeDir := filepath.Join(base, "run", "ace-lab")
+	projID := "proj-del"
+	// Include colons (sanitized to "_") and a shared prefix to prove trailing-slash isolation.
+	sess1 := "flow:run-del:s1"
+	sess2 := "flow:run-del:s1-keep"
+	seedProjectAndSession(t, store, projID, "PDL", sess1, repoDir)
+	seedProjectAndSession(t, store, projID, "PDL", sess2, repoDir)
+
+	cm := NewCheckpointManager(store, runtimeDir, WithClock(clock))
+	for turn := 1; turn <= 3; turn++ {
+		writeFile(t, filepath.Join(repoDir, "app.txt"), fmt.Sprintf("s1 turn %d\n", turn), 0o644)
+		if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+			SessionID:        sess1,
+			PrimaryProjectID: &projID,
+			WorktreePath:     repoDir,
+			TurnSeq:          turn,
+			UserPromptRaw:    fmt.Sprintf("s1 turn %d", turn),
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint(%s, %d): %v", sess1, turn, err)
+		}
+		clock.Advance(time.Second)
+	}
+	for turn := 1; turn <= 2; turn++ {
+		writeFile(t, filepath.Join(repoDir, "app.txt"), fmt.Sprintf("s2 turn %d\n", turn), 0o644)
+		if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+			SessionID:        sess2,
+			PrimaryProjectID: &projID,
+			WorktreePath:     repoDir,
+			TurnSeq:          turn,
+			UserPromptRaw:    fmt.Sprintf("s2 turn %d", turn),
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint(%s, %d): %v", sess2, turn, err)
+		}
+		clock.Advance(time.Second)
+	}
+
+	safe1 := sanitizeRefSegment(sess1)
+	safe2 := sanitizeRefSegment(sess2)
+	wantDeleted1 := []string{
+		CheckpointRefPrefix + safe1 + "/1",
+		CheckpointRefPrefix + safe1 + "/2",
+		CheckpointRefPrefix + safe1 + "/3",
+	}
+	wantKept2 := []string{
+		CheckpointRefPrefix + safe2 + "/1",
+		CheckpointRefPrefix + safe2 + "/2",
+	}
+	sess2SHAs := make(map[string]string, len(wantKept2))
+	for _, ref := range wantKept2 {
+		sess2SHAs[ref] = runTestGit(t, repoDir, "rev-parse", ref)
+	}
+	indexPath := filepath.Join(repoDir, ".git", "index")
+	indexSHA := sha256File(t, indexPath)
+
+	deleted, err := cm.DeleteSessionRefs(ctx, repoDir, sess1)
+	if err != nil {
+		t.Fatalf("DeleteSessionRefs(%s): %v", sess1, err)
+	}
+	if !slices.Equal(deleted, wantDeleted1) {
+		t.Fatalf("DeleteSessionRefs(%s) = %v, want %v", sess1, deleted, wantDeleted1)
+	}
+	if got1 := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+safe1+"/")); len(got1) != 0 {
+		t.Fatalf("expected all %s refs deleted, remaining = %v", sess1, got1)
+	}
+	got2 := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+safe2+"/"))
+	if !slices.Equal(got2, wantKept2) {
+		t.Fatalf("%s refs after deleting %s = %v, want %v", sess2, sess1, got2, wantKept2)
+	}
+	for _, ref := range wantKept2 {
+		if gotSHA := runTestGit(t, repoDir, "rev-parse", ref); gotSHA != sess2SHAs[ref] {
+			t.Fatalf("ref %s SHA changed: got %s want %s", ref, gotSHA, sess2SHAs[ref])
+		}
+	}
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHA {
+		t.Fatalf(".git/index mutated by DeleteSessionRefs: got %s want %s", gotIdx, indexSHA)
+	}
+
+	// Idempotency: deleting already-cleaned session returns nil, nil and leaves sess2 intact.
+	deletedAgain, err := cm.DeleteSessionRefs(ctx, repoDir, sess1)
+	if err != nil || deletedAgain != nil {
+		t.Fatalf("second DeleteSessionRefs(%s) = (%v, %v), want (nil, nil)", sess1, deletedAgain, err)
+	}
+
+	// Linked git worktree path also resolves git common dir and deletes only target session refs.
+	wtDir := filepath.Join(base, "del-wt")
+	runTestGit(t, repoDir, "worktree", "add", "-b", "ace/wt-del", wtDir, "HEAD")
+	sessWT := "sess-wt-del"
+	seedProjectAndSession(t, store, projID, "PDL", sessWT, wtDir)
+	writeFile(t, filepath.Join(wtDir, "app.txt"), "wt turn 1\n", 0o644)
+	if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID:        sessWT,
+		PrimaryProjectID: &projID,
+		WorktreePath:     wtDir,
+		TurnSeq:          1,
+		UserPromptRaw:    "wt turn 1",
+	}); err != nil {
+		t.Fatalf("CaptureCheckpoint(%s): %v", sessWT, err)
+	}
+	wtDeleted, err := cm.DeleteSessionRefs(ctx, wtDir, sessWT)
+	if err != nil || !slices.Equal(wtDeleted, []string{CheckpointRefPrefix + sessWT + "/1"}) {
+		t.Fatalf("DeleteSessionRefs(wtDir, %s) = (%v, %v), want [%s/1], nil", sessWT, wtDeleted, err, CheckpointRefPrefix+sessWT)
+	}
+
+	// Missing, non-git, non-directory, and empty inputs return nil, nil cleanly.
+	nonGitDir := filepath.Join(base, "plain-dir")
+	if err := os.MkdirAll(nonGitDir, 0o700); err != nil {
+		t.Fatalf("mkdir nonGitDir: %v", err)
+	}
+	plainFile := filepath.Join(base, "plain.txt")
+	writeFile(t, plainFile, "not a dir\n", 0o600)
+	for _, tc := range []struct {
+		name string
+		path string
+		sid  string
+	}{
+		{name: "missing_path", path: filepath.Join(base, "does-not-exist"), sid: sess2},
+		{name: "non_git_dir", path: nonGitDir, sid: sess2},
+		{name: "regular_file", path: plainFile, sid: sess2},
+		{name: "empty_path", path: "   ", sid: sess2},
+		{name: "empty_session", path: repoDir, sid: "   "},
+	} {
+		got, derr := cm.DeleteSessionRefs(ctx, tc.path, tc.sid)
+		if derr != nil || got != nil {
+			t.Fatalf("DeleteSessionRefs(%s) = (%v, %v), want (nil, nil)", tc.name, got, derr)
+		}
+	}
+
+	// Canceled context fails closed with context.Canceled and leaves sess2 refs untouched.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, cerr := cm.DeleteSessionRefs(canceledCtx, repoDir, sess2); !errors.Is(cerr, context.Canceled) || got != nil {
+		t.Fatalf("DeleteSessionRefs(canceled) = (%v, %v), want (nil, context.Canceled)", got, cerr)
+	}
+	got2After := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+safe2+"/"))
+	if !slices.Equal(got2After, wantKept2) {
+		t.Fatalf("%s refs altered after edge-case/canceled calls: %v, want %v", sess2, got2After, wantKept2)
+	}
+}
+
+func TestShipRewindRejectsGitlessCheckpointRowAndGuardsAutonomousDecisionsFK(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	t0 := time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC)
+	clock := config.NewFakeClock(t0)
+	store := openTestStore(t, base, clock)
+
+	const decisionsJSON = `[{"topic":"rewind-safety","decision":"keep-db-intact","rationale":"no git snapshot","impact":"low"}]`
+
+	// Missing session must fail with db.ErrSessionNotFound and insert 0 checkpoint rows.
+	if err := store.UpsertCheckpointAutonomousDecisions(ctx, "missing-session-fk", 1, "orphan prompt", decisionsJSON, clock.Now().Unix()); !errors.Is(err, db.ErrSessionNotFound) {
+		t.Fatalf("UpsertCheckpointAutonomousDecisions(missing session) err = %v, want db.ErrSessionNotFound", err)
+	}
+	var orphanCount int
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT COUNT(*) FROM checkpoints WHERE session_id = ?;`, "missing-session-fk",
+	).Scan(&orphanCount); err != nil || orphanCount != 0 {
+		t.Fatalf("orphan checkpoint rows = %d err=%v, want 0", orphanCount, err)
+	}
+
+	repoDir := filepath.Join(base, "gitless-cp-repo")
+	initTestRepo(t, repoDir)
+	runtimeDir := filepath.Join(base, "run", "ace-lab")
+	projID := "proj-gitless"
+	sessID := "sess-gitless"
+	seedProjectAndSession(t, store, projID, "PGL", sessID, repoDir)
+
+	wc := &fakeWorkerCtrl{t: t}
+	hr := &fakeHandoffRunner{}
+	cm := NewCheckpointManager(store, runtimeDir, WithClock(clock), WithWorkerController(wc), WithContextHandoffRunner(hr))
+
+	// Capture a valid Turn 1 git checkpoint so the session has an existing checkpoint ref and DB row.
+	pre1, err := cm.CapturePreTurn(ctx, PreTurnRequest{SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 1})
+	if err != nil {
+		t.Fatalf("CapturePreTurn 1: %v", err)
+	}
+	writeFile(t, filepath.Join(repoDir, "app.txt"), "turn 1 edit\n", 0o644)
+	if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: 1, UserPromptRaw: "turn 1 prompt", PreSnapshot: &pre1,
+	}); err != nil {
+		t.Fatalf("CaptureCheckpoint 1: %v", err)
+	}
+	clock.Advance(time.Second)
+
+	// Dirty worktree on Turn 2 and create a Turn 2 checkpoints row with NULL pre_tree_sha via UpsertCheckpointAutonomousDecisions.
+	writeFile(t, filepath.Join(repoDir, "app.txt"), "turn 2 dirty edit\n", 0o644)
+	writeFile(t, filepath.Join(repoDir, "dirty-untracked.txt"), "keep untouched\n", 0o644)
+	indexPath := filepath.Join(repoDir, ".git", "index")
+	indexSHA := sha256File(t, indexPath)
+
+	if err := store.UpsertCheckpointAutonomousDecisions(ctx, sessID, 2, "turn 2 autonomous prompt", decisionsJSON, clock.Now().Unix()); err != nil {
+		t.Fatalf("UpsertCheckpointAutonomousDecisions(turn 2): %v", err)
+	}
+	clock.Advance(time.Second)
+
+	// Also insert a Turn 3 checkpoints row with whitespace-only pre_tree_sha to verify TrimSpace guard.
+	blankSHA := "   "
+	if err := store.UpsertTurnCheckpoint(ctx, db.CheckpointRecord{
+		SessionID: sessID, TurnSeq: 3, UserPromptRaw: "turn 3 blank sha", PreTreeSHA: &blankSHA, CreatedAt: clock.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("UpsertTurnCheckpoint(turn 3 blank sha): %v", err)
+	}
+	clock.Advance(time.Second)
+
+	type eventRow struct {
+		turnSeq int
+		kind    string
+		summary string
+	}
+	type checkpointRow struct {
+		turnSeq       int
+		preTreeIsNull bool
+		preTreeSHA    string
+		decisionsJSON string
+	}
+
+	initialEvents := []eventRow{
+		{turnSeq: 1, kind: "user_message", summary: "turn 1 user"},
+		{turnSeq: 1, kind: "assistant_message", summary: "turn 1 assistant"},
+		{turnSeq: 2, kind: "user_message", summary: "turn 2 user"},
+		{turnSeq: 2, kind: "assistant_message", summary: "turn 2 assistant"},
+		{turnSeq: 3, kind: "user_message", summary: "turn 3 user"},
+	}
+	for _, ev := range initialEvents {
+		if _, err := store.InsertEvent(ctx, db.EventRecord{
+			SessionID: sessID, TurnSeq: ev.turnSeq, Layer: 1, Kind: ev.kind, SummaryText: ev.summary, CreatedAt: clock.Now().Unix(),
+		}); err != nil {
+			t.Fatalf("InsertEvent(turn=%d, kind=%s): %v", ev.turnSeq, ev.kind, err)
+		}
+		clock.Advance(time.Second)
+	}
+
+	queryEvents := func() []eventRow {
+		t.Helper()
+		rows, qerr := store.Reader().QueryContext(ctx,
+			`SELECT turn_seq, kind, summary_text FROM events WHERE session_id = ? ORDER BY seq ASC;`, sessID)
+		if qerr != nil {
+			t.Fatalf("query events: %v", qerr)
+		}
+		var out []eventRow
+		for rows.Next() {
+			var r eventRow
+			if serr := rows.Scan(&r.turnSeq, &r.kind, &r.summary); serr != nil {
+				t.Fatalf("scan event row: %v (close=%v)", serr, rows.Close())
+			}
+			out = append(out, r)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			t.Fatalf("iterate event rows: %v (close=%v)", rerr, rows.Close())
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close event rows: %v", cerr)
+		}
+		return out
+	}
+
+	queryCheckpoints := func() []checkpointRow {
+		t.Helper()
+		rows, qerr := store.Reader().QueryContext(ctx,
+			`SELECT turn_seq, pre_tree_sha IS NULL, COALESCE(pre_tree_sha, ''), autonomous_decisions_json
+			 FROM checkpoints WHERE session_id = ? ORDER BY turn_seq ASC;`, sessID)
+		if qerr != nil {
+			t.Fatalf("query checkpoints: %v", qerr)
+		}
+		var out []checkpointRow
+		for rows.Next() {
+			var r checkpointRow
+			if serr := rows.Scan(&r.turnSeq, &r.preTreeIsNull, &r.preTreeSHA, &r.decisionsJSON); serr != nil {
+				t.Fatalf("scan checkpoint row: %v (close=%v)", serr, rows.Close())
+			}
+			out = append(out, r)
+		}
+		if rerr := rows.Err(); rerr != nil {
+			t.Fatalf("iterate checkpoint rows: %v (close=%v)", rerr, rows.Close())
+		}
+		if cerr := rows.Close(); cerr != nil {
+			t.Fatalf("close checkpoint rows: %v", cerr)
+		}
+		return out
+	}
+
+	wantCheckpoints := queryCheckpoints()
+	if len(wantCheckpoints) != 3 || !wantCheckpoints[1].preTreeIsNull || wantCheckpoints[1].decisionsJSON != decisionsJSON || wantCheckpoints[2].preTreeSHA != blankSHA {
+		t.Fatalf("unexpected initial checkpoints: %+v", wantCheckpoints)
+	}
+	wantRefs := []string{CheckpointRefPrefix + sessID + "/1"}
+	if gotRefs := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+sessID+"/")); !slices.Equal(gotRefs, wantRefs) {
+		t.Fatalf("initial refs = %v, want %v", gotRefs, wantRefs)
+	}
+
+	cases := []struct {
+		name    string
+		turnSeq int
+		mode    RewindMode
+	}{
+		{name: "null_pre_tree_sha_code_only", turnSeq: 2, mode: RewindCodeOnly},
+		{name: "null_pre_tree_sha_both", turnSeq: 2, mode: RewindBoth},
+		{name: "blank_pre_tree_sha_code_only", turnSeq: 3, mode: RewindCodeOnly},
+		{name: "blank_pre_tree_sha_both", turnSeq: 3, mode: RewindBoth},
+	}
+
+	for _, tc := range cases {
+		res, rerr := cm.Rewind(ctx, RewindRequest{
+			SessionID: sessID, PrimaryProjectID: &projID, WorktreePath: repoDir, TurnSeq: tc.turnSeq, Mode: tc.mode,
+		})
+		if !errors.Is(rerr, ErrCheckpointNotFound) {
+			t.Fatalf("%s: Rewind err = %v, want ErrCheckpointNotFound", tc.name, rerr)
+		}
+		if res.StateDelta != "" || res.RestoredTreeSHA != "" || len(res.DeletedFiles) != 0 {
+			t.Fatalf("%s: expected empty RewindResult on error, got %+v", tc.name, res)
+		}
+		if wc.killCalls.Load() != 0 || wc.replayCalls.Load() != 0 || hr.calls.Load() != 0 {
+			t.Fatalf("%s: side effects kills=%d replays=%d handoffs=%d, want 0", tc.name, wc.killCalls.Load(), wc.replayCalls.Load(), hr.calls.Load())
+		}
+		requireStateDeltaCount(t, store, sessID, 0)
+		if gotEvents := queryEvents(); !slices.Equal(gotEvents, initialEvents) {
+			t.Fatalf("%s: events mutated = %+v, want %+v", tc.name, gotEvents, initialEvents)
+		}
+		if gotCPs := queryCheckpoints(); !slices.Equal(gotCPs, wantCheckpoints) {
+			t.Fatalf("%s: checkpoints mutated = %+v, want %+v", tc.name, gotCPs, wantCheckpoints)
+		}
+		if gotApp, ferr := os.ReadFile(filepath.Join(repoDir, "app.txt")); ferr != nil || string(gotApp) != "turn 2 dirty edit\n" {
+			t.Fatalf("%s: app.txt mutated = %q err=%v", tc.name, string(gotApp), ferr)
+		}
+		if gotUntracked, ferr := os.ReadFile(filepath.Join(repoDir, "dirty-untracked.txt")); ferr != nil || string(gotUntracked) != "keep untouched\n" {
+			t.Fatalf("%s: dirty-untracked.txt mutated = %q err=%v", tc.name, string(gotUntracked), ferr)
+		}
+		if gotIdx := sha256File(t, indexPath); gotIdx != indexSHA {
+			t.Fatalf("%s: .git/index mutated = %s, want %s", tc.name, gotIdx, indexSHA)
+		}
+		if gotRefs := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+sessID+"/")); !slices.Equal(gotRefs, wantRefs) {
+			t.Fatalf("%s: checkpoint refs mutated = %v, want %v", tc.name, gotRefs, wantRefs)
+		}
 	}
 }

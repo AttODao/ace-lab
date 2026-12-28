@@ -855,13 +855,51 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 	}
 
 	// 2. All 8 tools present and lexicographically sorted in standard profile; package-level untouched.
-	stdNames := toolNames(srv.ListTools(stdProf))
+	stdTools := srv.ListTools(stdProf)
+	stdNames := toolNames(stdTools)
 	if !slices.IsSorted(stdNames) {
 		t.Fatalf("srv.ListTools(stdProf) not lexicographically sorted: %v", stdNames)
 	}
 	for _, name := range allAdminTools {
 		if !slices.Contains(stdNames, name) {
 			t.Fatalf("srv.ListTools(stdProf) missing %s: %v", name, stdNames)
+		}
+	}
+	var settingsUpdateDef mcp.ToolDefinition
+	var foundSettingsUpdateDef bool
+	for _, def := range stdTools {
+		if def.Name == "ace_settings_update" {
+			settingsUpdateDef = def
+			foundSettingsUpdateDef = true
+			break
+		}
+	}
+	if !foundSettingsUpdateDef {
+		t.Fatal("ace_settings_update tool definition missing from standard profile")
+	}
+	settingsUpdateProps, _ := settingsUpdateDef.InputSchema["properties"].(map[string]any)
+	for _, tc := range []struct {
+		field   string
+		wantMax int
+	}{
+		{"flow_session_retention_hours", 2160},
+		{"flow_node_retention_hours", 2160},
+		{"flow_node_auto_dismiss_hours", 720},
+		{"session_auto_archive_hours", 8760},
+	} {
+		propSchema, ok := settingsUpdateProps[tc.field].(map[string]any)
+		if !ok {
+			t.Fatalf("ace_settings_update schema missing retention property %q: %+v", tc.field, settingsUpdateProps)
+		}
+		if propSchema["type"] != "integer" || propSchema["minimum"] != 0 || propSchema["maximum"] != tc.wantMax {
+			t.Fatalf("ace_settings_update schema[%q] = %+v, want type=integer minimum=0 maximum=%d", tc.field, propSchema, tc.wantMax)
+		}
+		desc, _ := propSchema["description"].(string)
+		if strings.TrimSpace(desc) == "" {
+			t.Fatalf("ace_settings_update schema[%q] missing non-empty description: %+v", tc.field, propSchema)
+		}
+		if !strings.Contains(settingsUpdateDef.Description, tc.field) {
+			t.Fatalf("ace_settings_update description missing %q: %q", tc.field, settingsUpdateDef.Description)
 		}
 	}
 	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 6 {
@@ -1018,23 +1056,27 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		t.Fatalf("ace_settings_get failed: calls=%d res=%+v", stub.getSettingsCalls.Load(), r)
 	}
 
-	// ace_settings_update: scalar pointers, concurrency ints, feature_models override + explicit null clear, reset.
+	// ace_settings_update: scalar pointers, concurrency ints, retention ints, feature_models override + explicit null clear, reset.
 	updRes := call("s-act", "ace_settings_update", map[string]any{
-		"theme":              "tokyo-night",
-		"ui_language":        "ja",
-		"agent_language":     "en",
-		"default_mode":       "ask_plan",
-		"default_unattended": true,
-		"send_key":           "ctrl_enter",
-		"thinking_display":   "always_expanded",
-		"font_scale":         "comfortable",
-		"code_wrap":          true,
-		"hide_flow_sessions": false,
-		"notify_browser":     true,
-		"notify_sound":       true,
-		"max_warm_workers":   4,
-		"light_concurrency":  6,
-		"heavy_concurrency":  2,
+		"theme":                        "tokyo-night",
+		"ui_language":                  "ja",
+		"agent_language":               "en",
+		"default_mode":                 "ask_plan",
+		"default_unattended":           true,
+		"send_key":                     "ctrl_enter",
+		"thinking_display":             "always_expanded",
+		"font_scale":                   "comfortable",
+		"code_wrap":                    true,
+		"hide_flow_sessions":           false,
+		"notify_browser":               true,
+		"notify_sound":                 true,
+		"max_warm_workers":             4,
+		"light_concurrency":            6,
+		"heavy_concurrency":            2,
+		"flow_session_retention_hours": 48,
+		"flow_node_retention_hours":    336,
+		"flow_node_auto_dismiss_hours": 12,
+		"session_auto_archive_hours":   720,
 		"feature_models": map[string]any{
 			"chat": map[string]any{
 				"engine":           "engine-a",
@@ -1065,6 +1107,10 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		gotPatch.MaxWarmWorkers == nil || *gotPatch.MaxWarmWorkers != 4 ||
 		gotPatch.LightConcurrency == nil || *gotPatch.LightConcurrency != 6 ||
 		gotPatch.HeavyConcurrency == nil || *gotPatch.HeavyConcurrency != 2 ||
+		gotPatch.FlowSessionRetentionHours == nil || *gotPatch.FlowSessionRetentionHours != 48 ||
+		gotPatch.FlowNodeRetentionHours == nil || *gotPatch.FlowNodeRetentionHours != 336 ||
+		gotPatch.FlowNodeAutoDismissHours == nil || *gotPatch.FlowNodeAutoDismissHours != 12 ||
+		gotPatch.SessionAutoArchiveHours == nil || *gotPatch.SessionAutoArchiveHours != 720 ||
 		gotPatch.Reset {
 		t.Fatalf("unexpected SettingsPatchRequest: %+v", gotPatch)
 	}
@@ -1076,7 +1122,21 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 	if !hasArch || archOv != nil {
 		t.Fatalf("expected architect clear key with nil pointer, got has=%v ov=%+v", hasArch, archOv)
 	}
-	if r := call("s-act", "ace_settings_update", map[string]any{"reset": true}); r.IsError || !stub.lastSettingsPatch.Reset {
+	// Partial retention zero-reset distinguishes explicit 0 from omitted (nil) fields.
+	if r := call("s-act", "ace_settings_update", map[string]any{
+		"flow_session_retention_hours": 0,
+		"session_auto_archive_hours":   0,
+	}); r.IsError {
+		t.Fatalf("ace_settings_update partial retention zero failed: %+v", r)
+	}
+	if stub.lastSettingsPatch.FlowSessionRetentionHours == nil || *stub.lastSettingsPatch.FlowSessionRetentionHours != 0 ||
+		stub.lastSettingsPatch.SessionAutoArchiveHours == nil || *stub.lastSettingsPatch.SessionAutoArchiveHours != 0 ||
+		stub.lastSettingsPatch.FlowNodeRetentionHours != nil || stub.lastSettingsPatch.FlowNodeAutoDismissHours != nil {
+		t.Fatalf("unexpected partial retention zero patch: %+v", stub.lastSettingsPatch)
+	}
+	if r := call("s-act", "ace_settings_update", map[string]any{"reset": true}); r.IsError || !stub.lastSettingsPatch.Reset ||
+		stub.lastSettingsPatch.FlowSessionRetentionHours != nil || stub.lastSettingsPatch.FlowNodeRetentionHours != nil ||
+		stub.lastSettingsPatch.FlowNodeAutoDismissHours != nil || stub.lastSettingsPatch.SessionAutoArchiveHours != nil {
 		t.Fatalf("ace_settings_update reset=true failed: patch=%+v res=%+v", stub.lastSettingsPatch, r)
 	}
 

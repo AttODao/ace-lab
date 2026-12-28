@@ -2460,10 +2460,19 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	}
 
 	// 5. Rewind (preview + code_only publishes state_delta), Handoff, Evidence (non-nil blob hashes).
+	treeOut, err := exec.Command("git", "-C", sess.WorktreePath, "rev-parse", "HEAD^{tree}").Output()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD^{tree} in %s: %v", sess.WorktreePath, err)
+	}
+	preTreeSHA := strings.TrimSpace(string(treeOut))
+	if preTreeSHA == "" {
+		t.Fatalf("empty HEAD^{tree} SHA in %s", sess.WorktreePath)
+	}
 	if err := env.store.UpsertCheckpoint(context.Background(), db.CheckpointRecord{
 		SessionID:          sess.ID,
 		TurnSeq:            1,
 		UserPromptRaw:      "turn 1 prompt",
+		PreTreeSHA:         &preTreeSHA,
 		VerificationStatus: "passed",
 		CreatedAt:          env.clock.Now().Unix(),
 	}); err != nil {
@@ -2476,7 +2485,7 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	rwSub := env.bus.Subscribe(8)
 	defer rwSub.Close()
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{"turn_seq": 1, "mode": "code_only"})
-	if st != http.StatusOK {
+	if st != http.StatusOK || !strings.Contains(string(raw), `"restored_tree_sha":"`+preTreeSHA+`"`) {
 		t.Fatalf("rewind code_only status=%d body=%s", st, string(raw))
 	}
 	select {
@@ -5617,7 +5626,11 @@ func assertUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 		got.NotifySound != want.NotifySound ||
 		got.MaxWarmWorkers != want.MaxWarmWorkers ||
 		got.LightConcurrency != want.LightConcurrency ||
-		got.HeavyConcurrency != want.HeavyConcurrency {
+		got.HeavyConcurrency != want.HeavyConcurrency ||
+		got.FlowSessionRetentionHours != want.FlowSessionRetentionHours ||
+		got.FlowNodeRetentionHours != want.FlowNodeRetentionHours ||
+		got.FlowNodeAutoDismissHours != want.FlowNodeAutoDismissHours ||
+		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours {
 		t.Fatalf("UserSettings scalar mismatch:\ngot:  %+v\nwant: %+v", got, want)
 	}
 	if len(got.FeatureModels) != len(want.FeatureModels) {
@@ -5680,18 +5693,26 @@ func assertSanitizedSettingsSystemInfo(t *testing.T, raw []byte, env *testEnv) {
 		t.Fatalf("system_info missing or not an object: %T", rawMap["system_info"])
 	}
 	allowedKeys := map[string]bool{
-		"engines_count":               true,
-		"projects_count":              true,
-		"quota_mode":                  true,
-		"auth_enabled":                true,
-		"archive_attached":            true,
-		"disallow_models_count":       true,
-		"default_max_warm_workers":    true,
-		"default_light_concurrency":   true,
-		"default_heavy_concurrency":   true,
-		"effective_max_warm_workers":  true,
-		"effective_light_concurrency": true,
-		"effective_heavy_concurrency": true,
+		"engines_count":                          true,
+		"projects_count":                         true,
+		"quota_mode":                             true,
+		"auth_enabled":                           true,
+		"archive_attached":                       true,
+		"disallow_models_count":                  true,
+		"default_max_warm_workers":               true,
+		"default_light_concurrency":              true,
+		"default_heavy_concurrency":              true,
+		"effective_max_warm_workers":             true,
+		"effective_light_concurrency":            true,
+		"effective_heavy_concurrency":            true,
+		"default_flow_session_retention_hours":   true,
+		"default_flow_node_retention_hours":      true,
+		"default_flow_node_auto_dismiss_hours":   true,
+		"default_session_auto_archive_hours":     true,
+		"effective_flow_session_retention_hours": true,
+		"effective_flow_node_retention_hours":    true,
+		"effective_flow_node_auto_dismiss_hours": true,
+		"effective_session_auto_archive_hours":   true,
 	}
 	if len(sysInfoMap) != len(allowedKeys) {
 		t.Fatalf("system_info key count = %d, want %d: %+v", len(sysInfoMap), len(allowedKeys), sysInfoMap)
@@ -5886,18 +5907,26 @@ func TestSettingsGETPATCHDELETEAndWSSync(t *testing.T) {
 		}
 	}
 	wantSysInfo := settingsSystemInfoView{
-		EnginesCount:              2,
-		ProjectsCount:             2,
-		QuotaMode:                 "unlimited",
-		AuthEnabled:               false,
-		ArchiveAttached:           true,
-		DisallowModelsCount:       1,
-		DefaultMaxWarmWorkers:     3,
-		DefaultLightConcurrency:   4,
-		DefaultHeavyConcurrency:   1,
-		EffectiveMaxWarmWorkers:   3,
-		EffectiveLightConcurrency: 4,
-		EffectiveHeavyConcurrency: 1,
+		EnginesCount:                       2,
+		ProjectsCount:                      2,
+		QuotaMode:                          "unlimited",
+		AuthEnabled:                        false,
+		ArchiveAttached:                    true,
+		DisallowModelsCount:                1,
+		DefaultMaxWarmWorkers:              3,
+		DefaultLightConcurrency:            4,
+		DefaultHeavyConcurrency:            1,
+		EffectiveMaxWarmWorkers:            3,
+		EffectiveLightConcurrency:          4,
+		EffectiveHeavyConcurrency:          1,
+		DefaultFlowSessionRetentionHours:   72,
+		DefaultFlowNodeRetentionHours:      168,
+		DefaultFlowNodeAutoDismissHours:    24,
+		DefaultSessionAutoArchiveHours:     0,
+		EffectiveFlowSessionRetentionHours: 72,
+		EffectiveFlowNodeRetentionHours:    168,
+		EffectiveFlowNodeAutoDismissHours:  24,
+		EffectiveSessionAutoArchiveHours:   0,
 	}
 	if getResp.SystemInfo != wantSysInfo {
 		t.Fatalf("system_info = %+v, want %+v", getResp.SystemInfo, wantSysInfo)
@@ -6146,6 +6175,14 @@ func TestSettingsPatchRejectionsZeroSideEffects(t *testing.T) {
 		{name: "invalid_send_key", body: `{"send_key":"shift_enter"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
 		{name: "invalid_thinking_display", body: `{"thinking_display":"hidden"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
 		{name: "invalid_font_scale", body: `{"font_scale":"giant"}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_flow_session_retention_negative", body: `{"flow_session_retention_hours":-1}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_flow_session_retention_over_max", body: `{"flow_session_retention_hours":2161}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_flow_node_retention_negative", body: `{"flow_node_retention_hours":-1}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_flow_node_retention_over_max", body: `{"flow_node_retention_hours":2161}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_flow_node_auto_dismiss_negative", body: `{"flow_node_auto_dismiss_hours":-1}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_flow_node_auto_dismiss_over_max", body: `{"flow_node_auto_dismiss_hours":721}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_session_auto_archive_negative", body: `{"session_auto_archive_hours":-1}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
+		{name: "invalid_session_auto_archive_over_max", body: `{"session_auto_archive_hours":8761}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_setting"},
 		{name: "unknown_feature_slot_fast", body: `{"feature_models":{"fast":{"model":"model-a"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "invalid_slot"},
 		{name: "disallowed_model", body: `{"feature_models":{"chat":{"engine":"eng-a","model":"blocked-v1","behavior_profile":"default-prof"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "disallowed_model"},
 		{name: "unknown_engine", body: `{"feature_models":{"chat":{"engine":"eng-missing","model":"model-a","behavior_profile":"default-prof"}}}`, wantStatus: http.StatusUnprocessableEntity, wantCode: "unknown_engine"},
@@ -8014,6 +8051,324 @@ func TestSettingsConcurrencyLiveApplication(t *testing.T) {
 	}
 	if n := drainBusEvents(busSub); n != 1 {
 		t.Fatalf("bus events after DELETE = %d, want 1", n)
+	}
+}
+
+func TestSettingsRetentionOverridesAndReset(t *testing.T) {
+	ctx := context.Background()
+	subscribedCh := make(chan struct{})
+	var subOnce sync.Once
+	env := newTestEnv(t, envConfig{
+		onStreamSubscribed: func() {
+			subOnce.Do(func() { close(subscribedCh) })
+		},
+	})
+
+	assertEffectiveRetention := func(label string, wantSessionH, wantNodeH, wantDismissH, wantArchiveH int) {
+		t.Helper()
+		fsSec, fnSec, fnDismissSec, sessArchSec := env.server.EffectiveRetention()
+		if fsSec != int64(wantSessionH)*3600 ||
+			fnSec != int64(wantNodeH)*3600 ||
+			fnDismissSec != int64(wantDismissH)*3600 ||
+			sessArchSec != int64(wantArchiveH)*3600 {
+			t.Fatalf("%s: EffectiveRetention() = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+				label, fsSec, fnSec, fnDismissSec, sessArchSec,
+				int64(wantSessionH)*3600, int64(wantNodeH)*3600, int64(wantDismissH)*3600, int64(wantArchiveH)*3600)
+		}
+	}
+
+	assertGETRetention := func(label string, wantRev int64, wantSetSession, wantSetNode, wantSetDismiss, wantSetArchive, wantEffSession, wantEffNode, wantEffDismiss, wantEffArchive int) {
+		t.Helper()
+		st, body := env.doJSON(http.MethodGet, "/api/v1/settings", nil)
+		if st != http.StatusOK {
+			t.Fatalf("%s: GET /api/v1/settings status=%d body=%s", label, st, string(body))
+		}
+		assertSanitizedSettingsSystemInfo(t, body, env)
+		var resp settingsResponse
+		if err := json.Unmarshal(body, &resp); err != nil {
+			t.Fatalf("%s: decode GET /api/v1/settings: %v", label, err)
+		}
+		if resp.Revision != wantRev {
+			t.Fatalf("%s: revision = %d, want %d", label, resp.Revision, wantRev)
+		}
+		if resp.Settings.FlowSessionRetentionHours != wantSetSession ||
+			resp.Settings.FlowNodeRetentionHours != wantSetNode ||
+			resp.Settings.FlowNodeAutoDismissHours != wantSetDismiss ||
+			resp.Settings.SessionAutoArchiveHours != wantSetArchive {
+			t.Fatalf("%s: settings retention = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+				label,
+				resp.Settings.FlowSessionRetentionHours, resp.Settings.FlowNodeRetentionHours,
+				resp.Settings.FlowNodeAutoDismissHours, resp.Settings.SessionAutoArchiveHours,
+				wantSetSession, wantSetNode, wantSetDismiss, wantSetArchive)
+		}
+		si := resp.SystemInfo
+		if si.DefaultFlowSessionRetentionHours != 72 ||
+			si.DefaultFlowNodeRetentionHours != 168 ||
+			si.DefaultFlowNodeAutoDismissHours != 24 ||
+			si.DefaultSessionAutoArchiveHours != 0 {
+			t.Fatalf("%s: system_info default retention = (%d, %d, %d, %d), want (72, 168, 24, 0)",
+				label,
+				si.DefaultFlowSessionRetentionHours, si.DefaultFlowNodeRetentionHours,
+				si.DefaultFlowNodeAutoDismissHours, si.DefaultSessionAutoArchiveHours)
+		}
+		if si.EffectiveFlowSessionRetentionHours != wantEffSession ||
+			si.EffectiveFlowNodeRetentionHours != wantEffNode ||
+			si.EffectiveFlowNodeAutoDismissHours != wantEffDismiss ||
+			si.EffectiveSessionAutoArchiveHours != wantEffArchive {
+			t.Fatalf("%s: system_info effective retention = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+				label,
+				si.EffectiveFlowSessionRetentionHours, si.EffectiveFlowNodeRetentionHours,
+				si.EffectiveFlowNodeAutoDismissHours, si.EffectiveSessionAutoArchiveHours,
+				wantEffSession, wantEffNode, wantEffDismiss, wantEffArchive)
+		}
+	}
+
+	// 1. Initial GET returns default retention values (72, 168, 24, 0) and effective values (72, 168, 24, 0).
+	assertGETRetention("initial", 0, 0, 0, 0, 0, 72, 168, 24, 0)
+	assertEffectiveRetention("initial", 72, 168, 24, 0)
+
+	wsCtx, wsCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer wsCancel()
+	wsConn := dialTestStreamWS(t, wsCtx, env.ts.URL, subscribedCh)
+	busSub := env.bus.Subscribe(64)
+	defer busSub.Close()
+
+	// 2. PATCH valid retention overrides: persists in SQLite, updates system_info.effective_*, broadcasts WS, and updates EffectiveRetention().
+	status, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"flow_session_retention_hours": 48,
+		"flow_node_retention_hours":    336,
+		"flow_node_auto_dismiss_hours": 12,
+		"session_auto_archive_hours":   720,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH retention overrides status=%d body=%s", status, string(raw))
+	}
+	var patchResp settingsResponse
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode PATCH retention response: %v", err)
+	}
+	if patchResp.Revision != 1 ||
+		patchResp.Settings.FlowSessionRetentionHours != 48 ||
+		patchResp.Settings.FlowNodeRetentionHours != 336 ||
+		patchResp.Settings.FlowNodeAutoDismissHours != 12 ||
+		patchResp.Settings.SessionAutoArchiveHours != 720 ||
+		patchResp.SystemInfo.DefaultFlowSessionRetentionHours != 72 ||
+		patchResp.SystemInfo.DefaultFlowNodeRetentionHours != 168 ||
+		patchResp.SystemInfo.DefaultFlowNodeAutoDismissHours != 24 ||
+		patchResp.SystemInfo.DefaultSessionAutoArchiveHours != 0 ||
+		patchResp.SystemInfo.EffectiveFlowSessionRetentionHours != 48 ||
+		patchResp.SystemInfo.EffectiveFlowNodeRetentionHours != 336 ||
+		patchResp.SystemInfo.EffectiveFlowNodeAutoDismissHours != 12 ||
+		patchResp.SystemInfo.EffectiveSessionAutoArchiveHours != 720 {
+		t.Fatalf("unexpected PATCH retention response: rev=%d settings=%+v sys=%+v", patchResp.Revision, patchResp.Settings, patchResp.SystemInfo)
+	}
+	assertGETRetention("after_patch", 1, 48, 336, 12, 720, 48, 336, 12, 720)
+	assertEffectiveRetention("after_patch", 48, 336, 12, 720)
+
+	loadedDB, foundDB, err := env.store.LoadUserSettings(ctx)
+	if err != nil || !foundDB ||
+		loadedDB.FlowSessionRetentionHours != 48 ||
+		loadedDB.FlowNodeRetentionHours != 336 ||
+		loadedDB.FlowNodeAutoDismissHours != 12 ||
+		loadedDB.SessionAutoArchiveHours != 720 {
+		t.Fatalf("LoadUserSettings after retention PATCH: found=%v err=%v settings=%+v", foundDB, err, loadedDB)
+	}
+	_, wsPatch := readSettingsWSFrame(t, wsCtx, wsConn)
+	if wsPatch.Revision != 1 ||
+		wsPatch.Settings.FlowSessionRetentionHours != 48 ||
+		wsPatch.Settings.FlowNodeRetentionHours != 336 ||
+		wsPatch.Settings.FlowNodeAutoDismissHours != 12 ||
+		wsPatch.Settings.SessionAutoArchiveHours != 720 {
+		t.Fatalf("ws settings_updated after retention PATCH mismatch: %+v", wsPatch)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after retention PATCH = %d, want 1", n)
+	}
+
+	// Fresh server hydrated from the same SQLite DB reflects persisted retention overrides.
+	reopenedSrv, err := New(Options{
+		Bundle:      env.server.bundle,
+		ConfigDir:   env.configDir,
+		Store:       env.store,
+		Blobs:       env.blobStore,
+		Clock:       env.clock,
+		FixtureMode: true,
+	})
+	if err != nil {
+		t.Fatalf("server.New retention hydration: %v", err)
+	}
+	t.Cleanup(func() {
+		shutCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if serr := reopenedSrv.Shutdown(shutCtx); serr != nil {
+			t.Errorf("shutdown reopened retention server: %v", serr)
+		}
+	})
+	if fsSec, fnSec, fnDismissSec, sessArchSec := reopenedSrv.EffectiveRetention(); fsSec != 48*3600 || fnSec != 336*3600 || fnDismissSec != 12*3600 || sessArchSec != 720*3600 {
+		t.Fatalf("reopened EffectiveRetention() = (%d, %d, %d, %d), want (%d, %d, %d, %d)",
+			fsSec, fnSec, fnDismissSec, sessArchSec, 48*3600, 336*3600, 12*3600, 720*3600)
+	}
+
+	// 3. Resetting a single field with 0 restores its default effective value while preserving other overrides.
+	status, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"flow_session_retention_hours": 0,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH single reset flow_session_retention_hours=0 status=%d body=%s", status, string(raw))
+	}
+	assertGETRetention("after_single_reset_flow_session", 2, 0, 336, 12, 720, 72, 336, 12, 720)
+	assertEffectiveRetention("after_single_reset_flow_session", 72, 336, 12, 720)
+	_, wsResetOne := readSettingsWSFrame(t, wsCtx, wsConn)
+	if wsResetOne.Revision != 2 || wsResetOne.Settings.FlowSessionRetentionHours != 0 || wsResetOne.Settings.FlowNodeRetentionHours != 336 {
+		t.Fatalf("ws settings_updated after single reset mismatch: %+v", wsResetOne)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after single reset = %d, want 1", n)
+	}
+
+	// 4. Exact max boundaries are accepted cleanly before DELETE resets all 4 fields.
+	status, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"flow_session_retention_hours": 2160,
+		"flow_node_retention_hours":    2160,
+		"flow_node_auto_dismiss_hours": 720,
+		"session_auto_archive_hours":   8760,
+	})
+	if status != http.StatusOK {
+		t.Fatalf("PATCH max retention boundaries status=%d body=%s", status, string(raw))
+	}
+	assertGETRetention("after_max_boundaries", 3, 2160, 2160, 720, 8760, 2160, 2160, 720, 8760)
+	assertEffectiveRetention("after_max_boundaries", 2160, 2160, 720, 8760)
+	_, wsMax := readSettingsWSFrame(t, wsCtx, wsConn)
+	if wsMax.Revision != 3 ||
+		wsMax.Settings.FlowSessionRetentionHours != 2160 ||
+		wsMax.Settings.FlowNodeRetentionHours != 2160 ||
+		wsMax.Settings.FlowNodeAutoDismissHours != 720 ||
+		wsMax.Settings.SessionAutoArchiveHours != 8760 {
+		t.Fatalf("ws settings_updated after max boundaries mismatch: %+v", wsMax)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after max boundaries PATCH = %d, want 1", n)
+	}
+
+	// 5. DELETE /api/v1/settings resets all 4 retention fields back to defaults.
+	status, raw = env.doJSON(http.MethodDelete, "/api/v1/settings", nil)
+	if status != http.StatusOK {
+		t.Fatalf("DELETE /api/v1/settings status=%d body=%s", status, string(raw))
+	}
+	var delResp settingsResponse
+	if err := json.Unmarshal(raw, &delResp); err != nil {
+		t.Fatalf("decode DELETE retention response: %v", err)
+	}
+	if delResp.Revision != 4 ||
+		delResp.Settings.FlowSessionRetentionHours != 0 ||
+		delResp.Settings.FlowNodeRetentionHours != 0 ||
+		delResp.Settings.FlowNodeAutoDismissHours != 0 ||
+		delResp.Settings.SessionAutoArchiveHours != 0 ||
+		delResp.SystemInfo.EffectiveFlowSessionRetentionHours != 72 ||
+		delResp.SystemInfo.EffectiveFlowNodeRetentionHours != 168 ||
+		delResp.SystemInfo.EffectiveFlowNodeAutoDismissHours != 24 ||
+		delResp.SystemInfo.EffectiveSessionAutoArchiveHours != 0 {
+		t.Fatalf("unexpected DELETE retention response: rev=%d settings=%+v sys=%+v", delResp.Revision, delResp.Settings, delResp.SystemInfo)
+	}
+	assertGETRetention("after_delete", 4, 0, 0, 0, 0, 72, 168, 24, 0)
+	assertEffectiveRetention("after_delete", 72, 168, 24, 0)
+	if loadedAfterDel, foundAfterDel, derr := env.store.LoadUserSettings(ctx); derr != nil || foundAfterDel {
+		t.Fatalf("LoadUserSettings after DELETE: found=%v err=%v settings=%+v", foundAfterDel, derr, loadedAfterDel)
+	}
+	_, wsDel := readSettingsWSFrame(t, wsCtx, wsConn)
+	if wsDel.Revision != 4 ||
+		wsDel.Settings.FlowSessionRetentionHours != 0 ||
+		wsDel.Settings.FlowNodeRetentionHours != 0 ||
+		wsDel.Settings.FlowNodeAutoDismissHours != 0 ||
+		wsDel.Settings.SessionAutoArchiveHours != 0 {
+		t.Fatalf("ws settings_updated after DELETE mismatch: %+v", wsDel)
+	}
+	if n := drainBusEvents(busSub); n != 1 {
+		t.Fatalf("bus events after DELETE = %d, want 1", n)
+	}
+}
+
+func TestSettingsRetentionRejectionsZeroSideEffects(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	seedStatus, seedRaw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"flow_session_retention_hours": 48,
+		"flow_node_retention_hours":    336,
+		"flow_node_auto_dismiss_hours": 12,
+		"session_auto_archive_hours":   720,
+	})
+	if seedStatus != http.StatusOK {
+		t.Fatalf("seed retention PATCH status=%d body=%s", seedStatus, string(seedRaw))
+	}
+	env.clock.Advance(10 * time.Second)
+
+	type dbSnap struct {
+		rowCount  int
+		valueJSON string
+		updatedAt int64
+	}
+	readDBSnap := func() dbSnap {
+		t.Helper()
+		var snap dbSnap
+		if err := env.store.Reader().QueryRow(`SELECT COUNT(*) FROM app_settings;`).Scan(&snap.rowCount); err != nil {
+			t.Fatalf("count app_settings: %v", err)
+		}
+		if err := env.store.Reader().QueryRow(
+			`SELECT value_json, updated_at FROM app_settings WHERE key = ?;`,
+			db.UserSettingsKey,
+		).Scan(&snap.valueJSON, &snap.updatedAt); err != nil {
+			t.Fatalf("select app_settings: %v", err)
+		}
+		return snap
+	}
+
+	baseSnap := readDBSnap()
+	baseSettings, baseRev := env.server.CurrentSettings()
+	if baseRev != 1 {
+		t.Fatalf("seed revision = %d, want 1", baseRev)
+	}
+	busSub := env.bus.Subscribe(64)
+	defer busSub.Close()
+
+	invalidCases := []struct {
+		name string
+		body string
+	}{
+		{name: "flow_session_negative", body: `{"flow_session_retention_hours":-1}`},
+		{name: "flow_session_over_max", body: `{"flow_session_retention_hours":2161}`},
+		{name: "flow_node_negative", body: `{"flow_node_retention_hours":-1}`},
+		{name: "flow_node_over_max", body: `{"flow_node_retention_hours":2161}`},
+		{name: "flow_node_auto_dismiss_negative", body: `{"flow_node_auto_dismiss_hours":-1}`},
+		{name: "flow_node_auto_dismiss_over_max", body: `{"flow_node_auto_dismiss_hours":721}`},
+		{name: "session_auto_archive_negative", body: `{"session_auto_archive_hours":-1}`},
+		{name: "session_auto_archive_over_max", body: `{"session_auto_archive_hours":8761}`},
+		{name: "partial_failure_atomic", body: `{"flow_session_retention_hours":96,"flow_node_auto_dismiss_hours":721}`},
+	}
+	for _, tc := range invalidCases {
+		t.Run(tc.name, func(t *testing.T) {
+			st, body := env.doRawJSON(http.MethodPatch, "/api/v1/settings", tc.body, nil)
+			if st != http.StatusUnprocessableEntity {
+				t.Fatalf("PATCH %s status=%d want 422 body=%s", tc.body, st, string(body))
+			}
+			assertAPIErrorEnvelope(t, body, "invalid_setting")
+
+			if wsCount := drainBusEvents(busSub); wsCount != 0 {
+				t.Fatalf("bus events on rejected PATCH %s = %d, want 0", tc.name, wsCount)
+			}
+			afterSnap := readDBSnap()
+			if afterSnap != baseSnap {
+				t.Fatalf("DB mutated on rejected PATCH %s: before=%+v after=%+v", tc.name, baseSnap, afterSnap)
+			}
+			curSet, curRev := env.server.CurrentSettings()
+			if curRev != baseRev {
+				t.Fatalf("revision mutated on rejected PATCH %s: got=%d want=%d", tc.name, curRev, baseRev)
+			}
+			assertUserSettingsEqual(t, curSet, baseSettings)
+			if fsSec, fnSec, fnDismissSec, sessArchSec := env.server.EffectiveRetention(); fsSec != 48*3600 || fnSec != 336*3600 || fnDismissSec != 12*3600 || sessArchSec != 720*3600 {
+				t.Fatalf("EffectiveRetention mutated on rejected PATCH %s: got=(%d, %d, %d, %d)",
+					tc.name, fsSec, fnSec, fnDismissSec, sessArchSec)
+			}
+		})
 	}
 }
 
@@ -11232,6 +11587,190 @@ func TestPostMessageReadOnlyEffectiveProfileActModeGuard(t *testing.T) {
 			return attn == "idle" && mode == "ask_plan" && turns == 1
 		})
 	})
+}
+
+func TestHTTPBootstrapActiveFlowsUnresolvedFailedFilter(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+	now := env.clock.Now().Unix()
+
+	seedRun := func(id, status string, createdAt int64, finishedAt *int64) {
+		t.Helper()
+		if _, err := env.store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, title, current_wave, total_waves, status, created_at, finished_at)
+			VALUES (?, ?, 1, 1, ?, ?, ?);`,
+			id, "Run "+id, status, createdAt, finishedAt,
+		); err != nil {
+			t.Fatalf("seed flow_run %s: %v", id, err)
+		}
+	}
+	seedNode := func(nodeID, runID, status, resState string, updatedAt int64) {
+		t.Helper()
+		if _, err := env.store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, prompt_spec, status, resolution_state, updated_at)
+			VALUES (?, ?, 1, 'exec', ?, 'true', ?, ?, ?);`,
+			nodeID, runID, "Node "+nodeID, status, resState, updatedAt,
+		); err != nil {
+			t.Fatalf("seed flow_node %s: %v", nodeID, err)
+		}
+	}
+
+	fin := now - 10
+	seedRun("run-queued", "queued", now-70, nil)
+	seedNode("n-boot-q1", "run-queued", "queued", flow.ResolutionUnresolved, now)
+
+	seedRun("run-running", "running", now-60, nil)
+	seedNode("n-boot-r1", "run-running", "running", flow.ResolutionUnresolved, now)
+
+	seedRun("run-failed-ack", "failed", now-50, &fin)
+	seedNode("n-boot-fa-fail", "run-failed-ack", "failed", flow.ResolutionUnresolved, now)
+	seedNode("n-boot-fa-infra", "run-failed-ack", "infra_error", flow.ResolutionUnresolved, now)
+
+	seedRun("run-failed-autodismiss", "failed", now-40, &fin)
+	seedNode("n-boot-fad-infra", "run-failed-autodismiss", "infra_error", flow.ResolutionUnresolved, now-7200)
+
+	seedRun("run-failed-only-skipped", "failed", now-30, &fin)
+	seedNode("n-boot-fskip", "run-failed-only-skipped", "skipped", flow.ResolutionUnresolved, now)
+
+	seedRun("run-done", "done", now-20, &fin)
+	seedNode("n-boot-done", "run-done", "done", flow.ResolutionUnresolved, now)
+
+	seedRun("run-canceled", "canceled", now-10, &fin)
+	seedNode("n-boot-canc", "run-canceled", "canceled", flow.ResolutionUnresolved, now)
+
+	fetchBootstrapFlows := func() (map[string]flowSummaryView, map[string]map[string]any) {
+		t.Helper()
+		st, body := env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(body))
+		}
+		var parsed struct {
+			ActiveFlows []flowSummaryView `json:"active_flows"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatalf("decode bootstrap active_flows: %v", err)
+		}
+		var raw struct {
+			ActiveFlows []map[string]any `json:"active_flows"`
+		}
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("decode raw bootstrap active_flows: %v", err)
+		}
+		if len(parsed.ActiveFlows) != len(raw.ActiveFlows) {
+			t.Fatalf("parsed/raw active_flows len mismatch: %d vs %d", len(parsed.ActiveFlows), len(raw.ActiveFlows))
+		}
+		byID := make(map[string]flowSummaryView, len(parsed.ActiveFlows))
+		rawByID := make(map[string]map[string]any, len(raw.ActiveFlows))
+		for i, fv := range parsed.ActiveFlows {
+			byID[fv.ID] = fv
+			rawByID[fv.ID] = raw.ActiveFlows[i]
+		}
+		return byID, rawByID
+	}
+
+	assertActiveIDs := func(got map[string]flowSummaryView, wantIDs ...string) {
+		t.Helper()
+		keys := make([]string, 0, len(got))
+		for k := range got {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		want := slices.Clone(wantIDs)
+		slices.Sort(want)
+		if !slices.Equal(keys, want) {
+			t.Fatalf("bootstrap active_flows IDs = %v, want %v", keys, want)
+		}
+	}
+
+	// 1. Initial bootstrap includes queued, running, and failed runs with unresolved failed/infra_error nodes,
+	// while excluding done, canceled, and failed runs that only have skipped nodes.
+	flows, rawFlows := fetchBootstrapFlows()
+	assertActiveIDs(flows, "run-queued", "run-running", "run-failed-ack", "run-failed-autodismiss")
+	for _, activeID := range []string{"run-queued", "run-running"} {
+		if flows[activeID].HasUnresolvedFailed {
+			t.Fatalf("%s has_unresolved_failed = true, want false", activeID)
+		}
+		if _, present := rawFlows[activeID]["has_unresolved_failed"]; present {
+			t.Fatalf("%s JSON unexpectedly included has_unresolved_failed: %+v", activeID, rawFlows[activeID])
+		}
+	}
+	for _, failedID := range []string{"run-failed-ack", "run-failed-autodismiss"} {
+		if flows[failedID].Status != "failed" || !flows[failedID].HasUnresolvedFailed {
+			t.Fatalf("%s summary = %+v, want status=failed has_unresolved_failed=true", failedID, flows[failedID])
+		}
+		if v, ok := rawFlows[failedID]["has_unresolved_failed"].(bool); !ok || !v {
+			t.Fatalf("%s raw JSON has_unresolved_failed = %#v, want true", failedID, rawFlows[failedID]["has_unresolved_failed"])
+		}
+	}
+
+	// 2. Acking only one of two failed nodes keeps run-failed-ack in active_flows with has_unresolved_failed: true.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/flows/run-failed-ack/nodes/n-boot-fa-fail/ack", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("ack n-boot-fa-fail status=%d body=%s", st, string(raw))
+	}
+	flows, rawFlows = fetchBootstrapFlows()
+	assertActiveIDs(flows, "run-queued", "run-running", "run-failed-ack", "run-failed-autodismiss")
+	if !flows["run-failed-ack"].HasUnresolvedFailed || rawFlows["run-failed-ack"]["has_unresolved_failed"] != true {
+		t.Fatalf("run-failed-ack should still have has_unresolved_failed=true while infra_error node is unresolved: %+v", flows["run-failed-ack"])
+	}
+
+	// 3. Acking the remaining infra_error node excludes run-failed-ack from bootstrap active_flows.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/run-failed-ack/nodes/n-boot-fa-infra/ack", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("ack n-boot-fa-infra status=%d body=%s", st, string(raw))
+	}
+	flows, _ = fetchBootstrapFlows()
+	assertActiveIDs(flows, "run-queued", "run-running", "run-failed-autodismiss")
+
+	// GET /api/v1/flows (all summaries) still retains run-failed-ack with has_unresolved_failed omitted.
+	st, body := env.doJSON(http.MethodGet, "/api/v1/flows", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows status=%d body=%s", st, string(body))
+	}
+	var allFlowsRaw struct {
+		Flows []map[string]any `json:"flows"`
+	}
+	if err := json.Unmarshal(body, &allFlowsRaw); err != nil {
+		t.Fatalf("decode GET /api/v1/flows: %v", err)
+	}
+	foundAcked := false
+	for _, f := range allFlowsRaw.Flows {
+		if f["id"] == "run-failed-ack" {
+			foundAcked = true
+			if _, present := f["has_unresolved_failed"]; present {
+				t.Fatalf("GET /api/v1/flows run-failed-ack unexpectedly included has_unresolved_failed: %+v", f)
+			}
+		}
+	}
+	if !foundAcked {
+		t.Fatalf("GET /api/v1/flows missing acked run-failed-ack")
+	}
+
+	// 4. Auto-dismissing the expired infra_error node excludes run-failed-autodismiss from bootstrap active_flows.
+	dismissed, err := env.flowEng.SweepExpiredNodesWithTTL(ctx, 3600)
+	if err != nil {
+		t.Fatalf("SweepExpiredNodesWithTTL: %v", err)
+	}
+	if !slices.Equal(dismissed, []string{"n-boot-fad-infra"}) {
+		t.Fatalf("SweepExpiredNodesWithTTL dismissed = %v, want [n-boot-fad-infra]", dismissed)
+	}
+	var resState string
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT resolution_state FROM flow_nodes WHERE id = ?;`, "n-boot-fad-infra",
+	).Scan(&resState); err != nil || resState != flow.ResolutionAutoDismissed {
+		t.Fatalf("n-boot-fad-infra resolution_state = %q err=%v, want %q", resState, err, flow.ResolutionAutoDismissed)
+	}
+
+	flows, rawFlows = fetchBootstrapFlows()
+	assertActiveIDs(flows, "run-queued", "run-running")
+	for _, activeID := range []string{"run-queued", "run-running"} {
+		if flows[activeID].HasUnresolvedFailed {
+			t.Fatalf("%s has_unresolved_failed = true after sweeps, want false", activeID)
+		}
+		if _, present := rawFlows[activeID]["has_unresolved_failed"]; present {
+			t.Fatalf("%s JSON unexpectedly included has_unresolved_failed after sweeps: %+v", activeID, rawFlows[activeID])
+		}
+	}
 }
 
 type controllableQuotaGuard struct {

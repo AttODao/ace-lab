@@ -20,8 +20,34 @@
   const SETTINGS_CONCURRENCY_FIELDS = new Set([
     'max_warm_workers', 'light_concurrency', 'heavy_concurrency'
   ]);
+  const SETTINGS_RETENTION_META = {
+    flow_session_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_flow_session_retention_hours', defaultFallback: 72 },
+    flow_node_retention_hours: { min: 1, max: 2160, allowZero: false, defaultKey: 'default_flow_node_retention_hours', defaultFallback: 168 },
+    flow_node_auto_dismiss_hours: { min: 1, max: 720, allowZero: false, defaultKey: 'default_flow_node_auto_dismiss_hours', defaultFallback: 24 },
+    session_auto_archive_hours: { min: 0, max: 8760, allowZero: true, defaultKey: 'default_session_auto_archive_hours', defaultFallback: 0 }
+  };
   let settingsResetTimer = null;
   let lastSettingsOp = null;
+
+  function defaultRetentionValue(field) {
+    const meta = SETTINGS_RETENTION_META[field];
+    if (!meta) return 0;
+    const sys = (state.settingsPayload && state.settingsPayload.system_info) || null;
+    if (sys && typeof sys[meta.defaultKey] === 'number' && Number.isFinite(sys[meta.defaultKey])) {
+      const defNum = Math.trunc(sys[meta.defaultKey]);
+      if (meta.allowZero ? defNum >= 0 : defNum > 0) return defNum;
+    }
+    return meta.defaultFallback;
+  }
+
+  function currentRetentionEffective(field) {
+    const meta = SETTINGS_RETENTION_META[field];
+    if (!meta) return 0;
+    const s = state.settings || {};
+    const raw = Number(s[field] || 0);
+    if (Number.isInteger(raw) && raw > 0) return raw;
+    return defaultRetentionValue(field);
+  }
 
   function ico(name, size) {
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size) : '';
@@ -515,6 +541,35 @@
         AceLab.runSessionSearch().catch((err) => showToast(err.message, true));
         return;
       }
+      if (evt.target && evt.target.dataset && evt.target.dataset.settingsRetentionField) {
+        const field = String(evt.target.dataset.settingsRetentionField || '').trim();
+        const meta = SETTINGS_RETENTION_META[field];
+        if (!meta) return;
+        const curEff = currentRetentionEffective(field);
+        const rawText = String(evt.target.value !== undefined ? evt.target.value : '').trim();
+        const validInt = /^\d+$/.test(rawText);
+        const parsed = validInt ? Number(rawText) : Number.NaN;
+        const inRange = validInt && Number.isInteger(parsed) && (
+          (meta.allowZero && parsed === 0) || (parsed >= meta.min && parsed <= meta.max)
+        );
+        if (!inRange) {
+          evt.target.value = String(curEff);
+          const errMsg = typeof AceLab.t === 'function'
+            ? AceLab.t('settings.retention.invalid_range', { min: meta.min, max: meta.max })
+            : `Enter a whole number between ${meta.min} and ${meta.max} hours.`;
+          showToast(errMsg, true);
+          if (typeof AceLab.renderSettingsView === 'function') {
+            AceLab.renderSettingsView();
+          }
+          return;
+        }
+        evt.target.value = String(parsed);
+        if (parsed !== curEff && typeof AceLab.patchSettings === 'function') {
+          const patchVal = (!meta.allowZero && parsed === defaultRetentionValue(field)) ? 0 : parsed;
+          Promise.resolve(dispatchSettingsPatch({ [field]: patchVal })).catch((err) => showToast((err && err.message) || String(err), true));
+        }
+        return;
+      }
     });
 
     const wireStatic = (id, event, fn) => {
@@ -846,6 +901,14 @@
       const ds = (target && target.dataset) || {};
       const field = String(ds.field || '').trim();
       if (!SETTINGS_CONCURRENCY_FIELDS.has(field)) return;
+      if (typeof AceLab.patchSettings === 'function') {
+        Promise.resolve(dispatchSettingsPatch({ [field]: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'settings-reset-retention': (target) => {
+      const ds = (target && target.dataset) || {};
+      const field = String(ds.field || '').trim();
+      if (!Object.prototype.hasOwnProperty.call(SETTINGS_RETENTION_META, field)) return;
       if (typeof AceLab.patchSettings === 'function') {
         Promise.resolve(dispatchSettingsPatch({ [field]: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
       }
