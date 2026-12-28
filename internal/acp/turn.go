@@ -3,6 +3,7 @@ package acp
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -11,10 +12,13 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
+	"weak"
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
@@ -23,6 +27,125 @@ import (
 	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/quota"
 )
+
+const (
+	contextPressureThresholdPct  = 85
+	contextPressureAdvisoryDelta = "<system-state-delta>context_pressure: 85% window used — prefer ace_macro/targeted ace_read and prepare clean checkpoint or /handoff summary</system-state-delta>"
+)
+
+type contextPressureState struct {
+	acpSessionID string
+	notified     bool
+}
+
+var (
+	contextPressureMu     sync.Mutex
+	contextPressureStates = make(map[weak.Pointer[managedSession]]*contextPressureState)
+)
+
+func cleanupContextPressureState(wp weak.Pointer[managedSession]) {
+	contextPressureMu.Lock()
+	delete(contextPressureStates, wp)
+	contextPressureMu.Unlock()
+}
+
+func getOrCreateContextPressureStateLocked(ms *managedSession) *contextPressureState {
+	wp := weak.Make(ms)
+	st, ok := contextPressureStates[wp]
+	if !ok {
+		st = &contextPressureState{}
+		contextPressureStates[wp] = st
+		runtime.AddCleanup(ms, cleanupContextPressureState, wp)
+	}
+	return st
+}
+
+func alreadyHasContextPressureDelta(deltas []string) bool {
+	for _, d := range deltas {
+		if strings.TrimSpace(d) == contextPressureAdvisoryDelta {
+			return true
+		}
+	}
+	return false
+}
+
+func recordTurnContextPressure(ms *managedSession, acpSID string, contextPct int) {
+	if ms == nil {
+		return
+	}
+	sid := strings.TrimSpace(acpSID)
+	shouldQueue := false
+	contextPressureMu.Lock()
+	st := getOrCreateContextPressureStateLocked(ms)
+	if st.acpSessionID != "" && sid != "" && st.acpSessionID != sid {
+		st.notified = false
+	}
+	if sid != "" {
+		st.acpSessionID = sid
+	}
+	if contextPct > 0 && contextPct < contextPressureThresholdPct {
+		st.notified = false
+	} else if contextPct >= contextPressureThresholdPct && !st.notified {
+		st.notified = true
+		shouldQueue = true
+	}
+	contextPressureMu.Unlock()
+
+	if !shouldQueue {
+		return
+	}
+	ms.mu.Lock()
+	if !alreadyHasContextPressureDelta(ms.pendingDeltas) {
+		ms.pendingDeltas = append(ms.pendingDeltas, contextPressureAdvisoryDelta)
+	}
+	ms.mu.Unlock()
+}
+
+func (m *WorkerManager) checkDBContextPressure(ctx context.Context, ms *managedSession, sessionID string) bool {
+	if m == nil || m.store == nil || ms == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	ms.mu.Lock()
+	curACPSID := strings.TrimSpace(ms.acpSessionID)
+	ms.mu.Unlock()
+
+	contextPressureMu.Lock()
+	st := getOrCreateContextPressureStateLocked(ms)
+	if st.acpSessionID != "" && curACPSID != "" && st.acpSessionID != curACPSID {
+		st.notified = false
+	}
+	already := st.notified
+	contextPressureMu.Unlock()
+	if already {
+		return false
+	}
+
+	var pct int
+	if err := m.store.Reader().QueryRowContext(ctx,
+		`SELECT context_usage_pct FROM sessions WHERE id = ?;`, sessionID,
+	).Scan(&pct); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return false
+		}
+		return false
+	}
+	if pct < contextPressureThresholdPct {
+		return false
+	}
+
+	contextPressureMu.Lock()
+	st = getOrCreateContextPressureStateLocked(ms)
+	if st.notified {
+		contextPressureMu.Unlock()
+		return false
+	}
+	st.notified = true
+	if curACPSID != "" {
+		st.acpSessionID = curACPSID
+	}
+	contextPressureMu.Unlock()
+	return true
+}
 
 // WaitTurnDone blocks until any currently running turn for sessionID completes
 // or ctx is canceled. Returns nil immediately if no turn is active.
@@ -59,6 +182,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		return TurnResult{}, err
 	}
 	m.mu.Lock()
+	if m.sessions[req.SessionID] != ms {
+		m.mu.Unlock()
+		return TurnResult{}, fmt.Errorf("%w: %s", ErrSessionNotFound, req.SessionID)
+	}
 	ms.mu.Lock()
 	if ms.running {
 		ms.mu.Unlock()
@@ -73,6 +200,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	ms.turnDone = doneCh
 	ms.preToolDenyTurn = req.TurnSeq
 	ms.preToolDenyCounts = nil
+	ms.lastToolFailed = false
+	ms.dirtyEditedPaths = make(map[string]struct{})
+	ms.stopNudgeFiredTurn = 0
 	m.clearReviewerPinLocked(ms)
 	pendingDeltas := append([]string(nil), ms.pendingDeltas...)
 	ms.pendingDeltas = nil
@@ -170,6 +300,11 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	}
 
 	// Collect append-only state deltas (mode switches, newly matched paths: rules, unattended mode).
+	if !alreadyHasContextPressureDelta(pendingDeltas) && m.store != nil {
+		if m.checkDBContextPressure(turnCtx, ms, cfg.SessionID) {
+			pendingDeltas = append(pendingDeltas, contextPressureAdvisoryDelta)
+		}
+	}
 	var deltaParts []string
 	deltaParts = append(deltaParts, pendingDeltas...)
 	deltaParts = append(deltaParts, req.StateDeltas...)
@@ -285,6 +420,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		var retrySteers []string
 		if iteration > 0 {
 			m.resetTurnTrace(ms, cfg.SessionID)
+			ms.mu.Lock()
+			ms.lastToolFailed = false
+			ms.stopNudgeFiredTurn = 0
+			ms.mu.Unlock()
 			ms.steerMu.Lock()
 			if len(ms.attemptSteers) > 0 {
 				retrySteers = append([]string(nil), ms.attemptSteers...)
@@ -295,7 +434,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}
 		}
 		forceNew := iteration > 0
-		drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew)
+		drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew, req.EffortOverride)
 		if derr != nil {
 			lastErr = derr
 			if turnCtx.Err() != nil {
@@ -649,6 +788,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.replanTracker.Reset()
 		m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
 		trace := m.finalizeTurnTrace(ms, assistantText, res.Usage, rewritten)
+		if trace != nil {
+			recordTurnContextPressure(ms, acpSID, trace.ContextPct)
+		}
 		return TurnResult{
 			SessionID:           cfg.SessionID,
 			ACPSessionID:        acpSID,
@@ -1259,6 +1401,227 @@ func (m *WorkerManager) persistTurnToolOutcomes(ctx context.Context, ms *managed
 					CreatedAt: nowUnix,
 				})
 			}
+		}
+	}
+}
+
+func isMCPToolName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	if low == "" {
+		return false
+	}
+	return strings.HasPrefix(low, "ace_") ||
+		strings.HasPrefix(low, "mcp__ace__") ||
+		low == "call_mcp_tool" ||
+		low == "mcp_tool" ||
+		low == "use_mcp_tool"
+}
+
+func (m *WorkerManager) dispatchDriverUpdate(sessionID string, ev UpdateEvent) {
+	if m != nil && ev.Kind != "fake_ready" {
+		m.recordStreamSkillReadHits(sessionID, ev)
+	}
+	m.handleDriverUpdate(sessionID, ev)
+	if m != nil && ev.Kind != "fake_ready" {
+		m.recordStreamToolState(sessionID, ev)
+	}
+}
+
+func (m *WorkerManager) recordStreamSkillReadHits(sessionID string, ev UpdateEvent) {
+	ms, targetSID := m.resolveSessionForUpdate(sessionID, ev)
+	if ms == nil || strings.TrimSpace(targetSID) == "" {
+		return
+	}
+	if strings.TrimSpace(ev.Status) != "" && normalizeToolStatus(ev.Status) == "failed" {
+		return
+	}
+
+	toolName := firstNonEmpty(ev.ToolName, ev.ToolTitle)
+	toolKind := ""
+	if ev.ToolKind != "" || toolName != "" {
+		toolKind = normalizeToolKind(ev.ToolKind, toolName)
+	}
+
+	var alreadyRecorded map[string]struct{}
+	alreadyHadSameRawInput := false
+	rawInPreview := formatRawJSONPreview(ev.RawInput, MaxToolPreviewBytes)
+
+	ms.mu.Lock()
+	loading := ms.loadingSession
+	if !loading && ms.activeTurn != nil {
+		id := strings.TrimSpace(ev.ToolCallID)
+		idx := -1
+		if id != "" {
+			if existingIdx, ok := ms.activeTurn.toolIndex[id]; ok {
+				idx = existingIdx
+			}
+		} else if ev.Kind == "tool_call_update" && len(ms.activeTurn.tools) > 0 {
+			idx = len(ms.activeTurn.tools) - 1
+		}
+		if idx >= 0 && idx < len(ms.activeTurn.tools) {
+			tc := ms.activeTurn.tools[idx]
+			if toolKind == "" || toolKind == "other" {
+				toolKind = tc.Kind
+				if toolKind == "" || toolKind == "other" {
+					toolKind = normalizeToolKind("", firstNonEmpty(tc.Name, tc.Title))
+				}
+			}
+			if rawInPreview != "" && tc.InputPreview == rawInPreview {
+				alreadyHadSameRawInput = true
+			}
+			if len(tc.Locations) > 0 {
+				alreadyRecorded = make(map[string]struct{}, len(tc.Locations))
+				for _, loc := range tc.Locations {
+					if p := strings.TrimSpace(loc.Path); p != "" {
+						alreadyRecorded[p] = struct{}{}
+					}
+				}
+			}
+		}
+	}
+	ms.mu.Unlock()
+	if loading || toolKind == "edit" {
+		return
+	}
+
+	var readPaths []string
+	seen := make(map[string]struct{})
+	addPath := func(raw string) {
+		p := strings.TrimSpace(raw)
+		if p == "" {
+			return
+		}
+		if _, dup := seen[p]; dup {
+			return
+		}
+		if _, prev := alreadyRecorded[p]; prev {
+			return
+		}
+		seen[p] = struct{}{}
+		readPaths = append(readPaths, p)
+	}
+
+	for _, loc := range ev.Locations {
+		addPath(loc.Path)
+	}
+	if !alreadyHadSameRawInput && (toolKind == "read" || toolKind == "") && len(bytes.TrimSpace(ev.RawInput)) > 0 {
+		if obj, ok := parsePreToolUseArgsMap(ev.RawInput); ok {
+			if p := extractSkillReadPath(obj); p != "" {
+				addPath(p)
+			} else if inner, ok := extractNestedMCPArgs(obj); ok {
+				if p := extractSkillReadPath(inner); p != "" {
+					addPath(p)
+				}
+			}
+		}
+	}
+
+	for _, rawPath := range readPaths {
+		m.RecordSkillReadHit(context.Background(), targetSID, rawPath)
+	}
+}
+
+func (m *WorkerManager) recordStreamToolState(sessionID string, ev UpdateEvent) {
+	isToolEvent := ev.Kind == "tool_call" || ev.Kind == "tool_call_update"
+	hasDiffBlock := false
+	for _, blk := range ev.ToolBlocks {
+		if blk.Type == "diff" && strings.TrimSpace(blk.Path) != "" {
+			hasDiffBlock = true
+			break
+		}
+	}
+	if !isToolEvent && !hasDiffBlock {
+		return
+	}
+
+	ms, targetSID := m.resolveSessionForUpdate(sessionID, ev)
+	if ms == nil || strings.TrimSpace(targetSID) == "" {
+		return
+	}
+
+	toolName := firstNonEmpty(ev.ToolName, ev.ToolTitle)
+	toolKind := normalizeToolKind(ev.ToolKind, toolName)
+	toolStatus := ""
+	explicitStatus := ""
+	if strings.TrimSpace(ev.Status) != "" {
+		explicitStatus = normalizeToolStatus(ev.Status)
+		toolStatus = explicitStatus
+	}
+	diffPath := ""
+	hasMCPTraces := false
+
+	ms.mu.Lock()
+	loading := ms.loadingSession
+	if !loading && ms.activeTurn != nil {
+		id := strings.TrimSpace(ev.ToolCallID)
+		idx := -1
+		if id != "" {
+			if existingIdx, ok := ms.activeTurn.toolIndex[id]; ok {
+				idx = existingIdx
+			}
+		} else if ev.Kind == "tool_call_update" && len(ms.activeTurn.tools) > 0 {
+			idx = len(ms.activeTurn.tools) - 1
+		}
+		if idx >= 0 && idx < len(ms.activeTurn.tools) {
+			tc := ms.activeTurn.tools[idx]
+			if tc.Name != "" || tc.Title != "" {
+				toolName = firstNonEmpty(tc.Name, tc.Title)
+			}
+			if tc.Kind != "" {
+				toolKind = tc.Kind
+			}
+			if tc.Status != "" {
+				toolStatus = tc.Status
+			}
+			diffPath = strings.TrimSpace(tc.DiffPath)
+		}
+		for _, tc := range ms.activeTurn.tools {
+			if strings.HasPrefix(tc.ID, "mcp-") {
+				hasMCPTraces = true
+				break
+			}
+		}
+	}
+	ms.mu.Unlock()
+	if loading {
+		return
+	}
+
+	if toolStatus != "failed" {
+		if diffPath != "" {
+			m.RecordEditedPath(targetSID, diffPath)
+		}
+		for _, blk := range ev.ToolBlocks {
+			if blk.Type == "diff" && strings.TrimSpace(blk.Path) != "" {
+				m.RecordEditedPath(targetSID, blk.Path)
+			}
+		}
+		if toolKind == "edit" {
+			for _, loc := range ev.Locations {
+				if strings.TrimSpace(loc.Path) != "" {
+					m.RecordEditedPath(targetSID, loc.Path)
+				}
+			}
+			if len(bytes.TrimSpace(ev.RawInput)) > 0 {
+				if obj, ok := parsePreToolUseArgsMap(ev.RawInput); ok {
+					if p := extractSkillReadPath(obj); p != "" {
+						m.RecordEditedPath(targetSID, p)
+					} else if inner, ok := extractNestedMCPArgs(obj); ok {
+						if p := extractSkillReadPath(inner); p != "" {
+							m.RecordEditedPath(targetSID, p)
+						}
+					}
+				}
+			}
+		}
+	}
+
+	switch explicitStatus {
+	case "failed":
+		m.SetLastToolFailed(targetSID, true)
+	case "completed":
+		if (toolKind == "execute" || strings.EqualFold(strings.TrimSpace(toolName), "ace_macro")) && (!isMCPToolName(toolName) || !hasMCPTraces) {
+			m.SetLastToolFailed(targetSID, false)
 		}
 	}
 }

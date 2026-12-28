@@ -42,6 +42,27 @@ func (m *WorkerManager) ActiveWarmWorkers() int {
 	return len(seen)
 }
 
+// ActiveTurnCount returns the number of currently active in-flight turns across managed sessions.
+func (m *WorkerManager) ActiveTurnCount() int {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	count := 0
+	for _, ms := range m.sessions {
+		if ms == nil {
+			continue
+		}
+		ms.mu.Lock()
+		if ms.running {
+			count++
+		}
+		ms.mu.Unlock()
+	}
+	return count
+}
+
 func (m *WorkerManager) publishWorkersUpdated() {
 	if m == nil || m.bus == nil {
 		return
@@ -239,10 +260,22 @@ func (m *WorkerManager) getSession(sessionID string) (*managedSession, error) {
 }
 
 func (m *WorkerManager) buildCanonicalMCPServers(cfg SessionConfig) []MCPServerSpec {
+	if cfg.DisableAllTools {
+		return nil
+	}
 	servers := make([]MCPServerSpec, 0, 1+len(cfg.ExtraMCPServers))
 	servers = append(servers, BuildBuiltinMCPServer(cfg.ACECommand, cfg.SessionID, cfg.IPCSock, cfg.IPCToken, cfg.SteerDir))
 	servers = append(servers, cfg.ExtraMCPServers...)
 	return CanonicalizeMCPServers(servers)
+}
+
+func firstNonEmpty(vals ...string) string {
+	for _, v := range vals {
+		if trimmed := strings.TrimSpace(v); trimmed != "" {
+			return trimmed
+		}
+	}
+	return ""
 }
 
 func (m *WorkerManager) toolNamesForProfile(prof config.ModelBehaviorProfile) []string {
@@ -390,12 +423,18 @@ func (m *WorkerManager) StartIdleReaper(ctx context.Context, interval time.Durat
 	}
 }
 
-func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, forceNew bool) (EngineDriver, string, string, bool, error) {
+func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, forceNew bool, effortOverride ...string) (EngineDriver, string, string, bool, error) {
+	override := ""
+	if len(effortOverride) > 0 {
+		override = strings.TrimSpace(effortOverride[0])
+	}
+
 	ms.mu.Lock()
 	cfg := ms.cfg
 	existing := ms.driver
 	existingSID := ms.acpSessionID
 	existingHash := ms.frozenPrefixSHA256
+	baselineEffort := strings.TrimSpace(ms.baselineEffort)
 	ms.mu.Unlock()
 
 	if existing != nil && !forceNew {
@@ -404,8 +443,25 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 			if us, ok := existing.(UnattendedSetter); ok {
 				us.SetUnattended(cfg.UnattendedMode)
 			}
+			if baselineEffort == "" && existingSID != "" {
+				if ei, ok := existing.(EffortInspector); ok {
+					if live := strings.TrimSpace(ei.CurrentEffort(existingSID)); live != "" {
+						baselineEffort = live
+						ms.mu.Lock()
+						if ms.baselineEffort == "" {
+							ms.baselineEffort = live
+						}
+						ms.mu.Unlock()
+					}
+				}
+			}
+			desiredEffort := firstNonEmpty(override, cfg.Effort, baselineEffort)
 			if sd, ok := existing.(*acpStdioDriver); ok && existingSID != "" {
-				if serr := sd.syncSessionModelAndMode(ctx, existingSID, cfg.ModelID, cfg.Mode, cfg.Effort); serr != nil {
+				if serr := sd.syncSessionModelAndMode(ctx, existingSID, cfg.ModelID, cfg.Mode, desiredEffort); serr != nil {
+					return nil, "", "", false, serr
+				}
+			} else if eu, ok := existing.(EffortUpdater); ok && existingSID != "" && desiredEffort != "" {
+				if serr := eu.SetEffort(ctx, existingSID, desiredEffort); serr != nil {
 					return nil, "", "", false, serr
 				}
 			}
@@ -470,7 +526,10 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	m.evictLRUIfNeeded(cfg.SessionID)
 
 	servers := m.buildCanonicalMCPServers(cfg)
-	toolNames := m.toolNamesForProfile(cfg.Profile)
+	var toolNames []string
+	if !cfg.DisableAllTools {
+		toolNames = m.toolNamesForProfile(cfg.Profile)
+	}
 	prefixSHA, err := ComputeFrozenPrefixSHA256(cfg.StaticPrefix, servers, toolNames)
 	if err != nil {
 		return nil, "", "", false, err
@@ -485,7 +544,7 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	cb.Unattended = cfg.UnattendedMode
 	sessionIDForUpdates := cfg.SessionID
 	cb.OnUpdate = func(ev UpdateEvent) {
-		m.handleDriverUpdate(sessionIDForUpdates, ev)
+		m.dispatchDriverUpdate(sessionIDForUpdates, ev)
 	}
 	origOnExit := cfg.Callbacks.OnExit
 	var exitMu sync.Mutex
@@ -507,6 +566,17 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	}
 	driverCfg := cfg
 	driverCfg.Callbacks = cb
+	if cfg.DisableAllTools {
+		driverCfg.SkillsAddDir = ""
+	} else if strings.TrimSpace(driverCfg.SkillsAddDir) == "" {
+		addDir, skillsMountDir := SessionSkillsAddDir(cfg.RuntimeDir, cfg.SessionID)
+		if addDir != "" {
+			driverCfg.SkillsAddDir = addDir
+			if strings.TrimSpace(driverCfg.PolicyContext.SkillsMountDir) == "" {
+				driverCfg.PolicyContext.SkillsMountDir = skillsMountDir
+			}
+		}
+	}
 
 	actTimeout := m.activityTimeout
 	if cfg.EngineSpec.ActivityTimeoutS > 0 {
@@ -585,6 +655,32 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		return nil, "", "", false, errors.Join(nerr, cerr)
 	}
 
+	// Capture the driver's concrete pre-override effort immediately after session/new
+	// or session/load succeeds so ms.baselineEffort holds the provider's default even
+	// when cfg.Effort is empty, before Turn 1's EffortOverride is applied.
+	var detectedBaseline string
+	if ei, ok := drv.(EffortInspector); ok {
+		detectedBaseline = strings.TrimSpace(ei.CurrentEffort(acpSID))
+	}
+	effectiveBaseline := baselineEffort
+	if effectiveBaseline == "" && detectedBaseline != "" {
+		effectiveBaseline = detectedBaseline
+	}
+	desiredEffort := firstNonEmpty(override, cfg.Effort, effectiveBaseline)
+	if desiredEffort != "" && (override != "" || (desiredEffort != detectedBaseline && desiredEffort != strings.TrimSpace(cfg.Effort))) {
+		var eerr error
+		if sd, ok := drv.(*acpStdioDriver); ok {
+			eerr = sd.syncSessionModelAndMode(ctx, acpSID, cfg.ModelID, cfg.Mode, desiredEffort)
+		} else if eu, ok := drv.(EffortUpdater); ok {
+			eerr = eu.SetEffort(ctx, acpSID, desiredEffort)
+		}
+		if eerr != nil {
+			drv.Close()
+			cerr := CleanupSteerQueueOnly(ctx, cfg.RuntimeDir, cfg.SteerDir, acpSID)
+			return nil, "", "", false, errors.Join(eerr, cerr)
+		}
+	}
+
 	m.mu.Lock()
 	stillRegistered := m.sessions[cfg.SessionID] == ms
 	if ctx.Err() != nil || m.shuttingDown || !stillRegistered {
@@ -603,6 +699,9 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 	ms.driver = drv
 	ms.acpSessionID = acpSID
 	ms.frozenPrefixSHA256 = prefixSHA
+	if ms.baselineEffort == "" && detectedBaseline != "" {
+		ms.baselineEffort = detectedBaseline
+	}
 	liveUnattended := ms.cfg.UnattendedMode
 	ms.mu.Unlock()
 	m.syncDriverRefsLocked(drv)
