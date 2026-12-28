@@ -53,7 +53,7 @@ ace-lab/
 │   ├── db/                    # L1: db.go, schema.go (v1..v6), sessions_flow.go, blobs_gc.go, events_fts.go
 │   ├── edit/                  # L1: edit.go (EditStrategy + Registry), hashline.go, fuzzy.go, v4a_patch.go
 │   ├── knowledge/             # L1: linter.go, hygiene.go, facts.go, loader.go, session_trial.go
-│   ├── quota/                 # L1: guard.go, probe.go — QuotaGuard, BudgetRateGuard, CommandQuotaGuard
+│   ├── quota/                 # L1: guard.go, probe.go — QuotaGuard, BudgetRateGuard, CommandQuotaGuard, WaitUntilAvailable
 │   ├── policy/                # L2: broker.go, lexer.go, path.go, probe.go, probe_allowlist.go, shell.go, shell_wrappers.go
 │   ├── notify/                # L2: bus.go (persistent + ephemeral), outbox.go, sinks.go, webpush.go
 │   ├── migrate/               # L2: migrate.go, sqlite_ro.go, state_reader.go, aux_readers.go, archive_writer.go
@@ -249,7 +249,7 @@ type ExecutionConfig struct {
 
 type QuotaConfig struct {
     Mode                string              `toml:"mode"`                  // "budget_rate" (default) | "command" | "unlimited"
-    MinRemainingRatio   float64             `toml:"min_remaining_ratio"`   // default 0.05; inclusive <= stop! (0.0 < r <= 0.5)
+    MinRemainingRatio   float64             `toml:"min_remaining_ratio"`   // default 0.0; inclusive <= exhaustion check (0.0 <= r <= 0.5)
     WarnRemainingRatio  float64             `toml:"warn_remaining_ratio"`  // default 0.30 (min_remaining_ratio <= w <= 1.0)
     DailyTokenLimit     int64               `toml:"daily_token_limit"`     // default 0 (unlimited)
     MonthlyTokenLimit   int64               `toml:"monthly_token_limit"`   // default 0 (unlimited)
@@ -259,6 +259,9 @@ type QuotaConfig struct {
     ProbeCommand        []string            `toml:"probe_command"`         // required when mode=="command", e.g. ["agy","usage","--json"]
     ProbeTimeoutS       int                 `toml:"probe_timeout_s"`       // default 10
     ProbeCacheTTLS      int                 `toml:"probe_cache_ttl_s"`     // default 30
+    WaitOnExhaustion    bool                `toml:"wait_on_exhaustion"`    // TOML default true: auto-wait on ErrQuotaExhausted / ErrRateLimitCooldown
+    WaitPollIntervalS   int                 `toml:"wait_poll_interval_s"`  // default 60 (0..3600): fallback poll interval when ResetAt is absent/elapsed
+    MaxWaitS            int                 `toml:"max_wait_s"`            // default 0 (>= 0): optional recovery wait cap (0 = wait indefinitely)
     GroupMap            map[string]string   `toml:"group_map"`             // default {"Gemini Models":"agy:gemini","Claude and GPT models":"agy:claude"}
     BucketModelGlobs    map[string][]string `toml:"bucket_model_globs"`    // e.g. {"agy:gemini":["*gemini*"],"agy:claude":["*claude*","*gpt*"]}
 }
@@ -425,7 +428,7 @@ type ModelBehaviorProfile struct {
    - `prompt_overlay.static_prefix_addendum` & `dynamic_tail_reanchor`: `nil` keeps parent; `*child == ""` **explicitly clears to `""`**; non-empty `*child` joins as `strings.TrimRight(parent, "\n") + "\n" + *child` (or `*child` if parent is empty).
    - Slices (`match_patterns`, `workflow_policy.middleware`): non-nil child slice (even explicit `[]`) replaces parent slice.
 4. Validate `{var}` placeholders in `prompt_overlay` (reject `{{`, `}}`, or unclosed `{`; every `{var}` MUST belong to `{project_monograms}`, `{worktree_path}`, `{target_paths}`, `{gate_names}`, `{remaining_strikes}` $\to$ `ErrInvalidPromptPlaceholder`).
-5. Validate all enums, `mode == "read_only"` (`MaxSingleEditLines` forced to `0`), all globs via `glob.ValidateGlob`, `routing.toml` (`disallow_models` checked via `glob.MatchGlobstar` against every role and optional profile $\to$ `ErrDisallowedModel`; all 4 roles `architect`, `implementer`, `reviewer`, `fast` present; every referenced `engine` in `EnginesConfig.Engines`, `behavior_profile`, and `middleware` ID in `DaemonConfig.Middleware` exists), `QuotaConfig` (`mode == "command"` requires non-empty `probe_command`), `ApprovalsConfig.AllowProbeCommands` (rejects any Hard-Banned binary from §4.1), and `Projects` (unique `id` and `monogram`; `"GN"` rejected as reserved for Projectless General).
+5. Validate all enums, `mode == "read_only"` (`MaxSingleEditLines` forced to `0`), all globs via `glob.ValidateGlob`, `routing.toml` (`disallow_models` checked via `glob.MatchGlobstar` against every role and optional profile $\to$ `ErrDisallowedModel`; all 4 roles `architect`, `implementer`, `reviewer`, `fast` present; every referenced `engine` in `EnginesConfig.Engines`, `behavior_profile`, and `middleware` ID in `DaemonConfig.Middleware` exists), `QuotaConfig` (`min_remaining_ratio` in `[0.0, 0.5]`, `warn_remaining_ratio` in `[min_remaining_ratio, 1.0]`, `wait_poll_interval_s` in `0..3600`, `max_wait_s >= 0`, and `mode == "command"` requires non-empty `probe_command`), `ApprovalsConfig.AllowProbeCommands` (rejects any Hard-Banned binary from §4.1), and `Projects` (unique `id` and `monogram`; `"GN"` rejected as reserved for Projectless General).
 
 ### 2.5 `.ace/project.toml` Schema (`ProjectRepoConfig`) & `ace-lab check-config`
 
@@ -752,6 +755,8 @@ Pure Layer 1 package (zero dependency on `internal/policy`; accepts `type PathAu
    - Consumer (`ace-lab ctl pre-invocation-hook`): acquires `LOCK_EX` on `.queue.lock`, reads all `{"text":"..."}` lines from `.queue`, unlinks `.queue` while holding `.queue.lock`, releases `LOCK_EX`, notifies `/internal/ipc/steer-drained`, and writes `{"injectSteps":[{"systemMessage":{"systemMessage":"[User mid-turn steer]: <text>"}}],"terminationBehavior":""}` to `stdout` (or `{}` if no steer queued).
 3. **1-Retry Crash/Empty-`SUCCESS` Recovery**:
    - On JSON-RPC `-32603`, inline upstream API error poison, or empty `SUCCESS` (0 assistant text & 0 tool calls), `ace-lab` reaps the poisoned worker PGID, preserves worktree edits, builds Stage 1 pruned history (`turns < currentTurn - prune_after_turns` replace `> 20`-line tool outputs with `[Pruned Turn K: N lines, cas:sha256:<hex>; head/tail 10 lines]`) + `git status --short` / `git diff --stat`, and retries **at most once** in a fresh `session/new` (`2nd` failure $\to$ `attention_state = "errored"`).
+4. **Mid-Turn Runtime `429` / `resource_exhausted` Auto-Recovery Replay**:
+   - When an in-flight turn encounters a runtime HTTP `429` or `resource_exhausted` error while `wait_on_exhaustion = true`, `WorkerManager.RunTurn` invalidates cached quota probes (`InvalidateCache()`), trips the per-bucket 429 cooldown (`Record429`) if the quota probe lags behind the upstream rate limit, releases the worker while waiting for recovery via `WaitUntilAvailable` (see §5.5), and cleanly replays/retries the turn (up to **5 quota-wait retries per turn**) without ever silently downgrading models.
 
 ### 5.4 Cross-Platform PGID Hygiene (`internal/procutil` & `KillWorkerGroup` $\le 2.0\text{s}$), `stderr` Ring & 3-Phase Shutdown
 
@@ -768,30 +773,49 @@ Pure Layer 1 package (zero dependency on `internal/policy`; accepts `type PathAu
   - Acquires `LOCK_EX|LOCK_NB` on `<runtime_dir>/leader.lock`. Evicts idle (`> idle_ttl_sec`) or LRU warm workers (`>= max_warm_workers`, dynamically adjustable via `UserSettings.MaxWarmWorkers`).
   - On `SIGTERM`/`SIGINT`: Phase 1 stops dequeuing, broadcasts WS `{"type":"reconnect_hint","retry_ms":1500}`, waits up to `grace_seconds` (`30s`); Phase 2 writes shadow git checkpoints, preserves `prompt_queue`, and runs parallel `KillWorkerGroup` ($\le 2.0\text{s}$) + offload lease `DELETE`; Phase 3 closes HTTP/WS/IPC listeners and SQLite pools cleanly inside `TimeoutStopSec=40s`.
 
-### 5.5 `QuotaGuard` & Real Nested `agy usage --json` Parser (`internal/quota`)
+### 5.5 `QuotaGuard`, `reset_time` Parsing & Automatic Recovery Waiting (`internal/quota`)
 
 ```go
-type agyUsageResponse struct {
+type nestedUsageEnvelope struct {
     Command *struct {
-        Data struct {
+        Data *struct {
             Groups []struct {
                 Name    string `json:"name"`
                 Buckets []struct {
-                    Window            string  `json:"window"`             // e.g. "5h", "weekly"
-                    RemainingFraction float64 `json:"remaining_fraction"` // 0.0..1.0+
+                    Window            string   `json:"window"`             // e.g. "5h", "weekly"
+                    RemainingFraction *float64 `json:"remaining_fraction"` // 0.0..1.0+
+                    ResetTime         string   `json:"reset_time"`         // optional RFC3339 / RFC3339Nano
                 } `json:"buckets"`
             } `json:"groups"`
         } `json:"data"`
     } `json:"command"`
-    Buckets map[string]float64 `json:"buckets"` // pre-normalized flat test fallback
+    Buckets    map[string]*float64 `json:"buckets"`     // schema 2 pre-normalized ratios
+    ResetTimes map[string]string   `json:"reset_times"` // schema 2 optional RFC3339 reset timestamps
+}
+
+type Status struct {
+    Allowed        bool       `json:"allowed"`
+    Bucket         string     `json:"bucket"`
+    RemainingRatio float64    `json:"remaining_ratio"`
+    QuotaWarning   bool       `json:"quota_warning"`
+    Reason         string     `json:"reason,omitempty"`
+    ResetAt        *time.Time `json:"reset_at,omitempty"`
 }
 ```
 
-- `ValidateAndNormalizeRatio(raw, minRatio float64)`: rejects `NaN`, `±Inf`, or `< 0.0` (`ErrInvalidQuotaRatio`); clamps `> 1.0` to `1.0`; hard-stops on **`raw <= minRatio`** (inclusive `<= 0.05` $\to$ `ErrQuotaExhausted`).
-- `ParseQuotaProbeJSON(data []byte, groupMap map[string]string, minRatio float64)`:
-  - When `command.data.groups` is present: maps group names via `groupMap` (`"Gemini Models"` $\to$ `"agy:gemini"`, `"Claude and GPT models"` $\to$ `"agy:claude"`), validates every window bucket (`5h`, `weekly`, etc.), and computes the **minimum `remaining_fraction` across all buckets in that group** (empty `buckets` $\to$ `ErrInvalidQuotaRatio`). If *either* `5h` or `weekly` is `<= 0.05`, the bucket hard-stops!
-  - Also accepts pre-normalized `{"buckets":{"agy:gemini":0.8}}` or flat `{"agy:gemini":0.8}` JSON for generic/test probes, running every value through `ValidateAndNormalizeRatio`.
-- `CommandQuotaGuard.CheckBeforeTurn(ctx, engineID, modelID)` matches `engineSpec.QuotaBucket` or `cfg.Quota.BucketModelGlobs` (`glob.MatchGlobstar`) and blocks turn start on `ErrQuotaExhausted` / `ErrInvalidQuotaRatio` without ever silently downgrading models.
+- `ValidateAndNormalizeRatio(raw, minRatio float64)`: rejects `NaN`, `±Inf`, or `< 0.0` (`ErrInvalidQuotaRatio`); clamps `> 1.0` to `1.0`; marks exhausted inclusively on **`raw <= minRatio`** (valid `min_remaining_ratio` range `[0.0, 0.5]`, default `0.0` — uses the full quota down to 0% instead of stopping early at 5% $\to$ `ErrQuotaExhausted`).
+- `ParseQuotaProbeDetails(data []byte, groupMap map[string]string, minRatio float64) (map[string]BucketSnapshot, error)` (with `ParseQuotaProbeJSON` as the ratio-only wrapper):
+  - **Schema 1 (`command.data.groups[].buckets[]`)**: maps group names via `groupMap` (`"Gemini Models"` $\to$ `"agy:gemini"`, `"Claude and GPT models"` $\to$ `"agy:claude"`), validates every window bucket (`5h`, `weekly`, etc.; empty `buckets` $\to$ `ErrInvalidQuotaRatio`), computes the **minimum `remaining_fraction`** across all buckets in that group, and parses RFC3339 / RFC3339Nano `reset_time` into UTC `*time.Time` (empty or malformed `reset_time` values are ignored without failing valid ratio parsing). **Multi-window `ResetAt` rule**: when one or more windows in a group are exhausted (`<= minRatio`), selects the **latest** valid `ResetAt` among all exhausted windows in the group; when no window is exhausted, tracks the lowest-remaining window and breaks ties by earliest `ResetAt`.
+  - **Schema 2 (`{"buckets": {...}, "reset_times": {...}}`)**: parses pre-normalized bucket ratios and optional RFC3339 `reset_times` per bucket.
+  - **Schema 3 (flat `{"<bucket>": <ratio>}`)**: generic/test fallback.
+- **`CommandQuotaGuard` & `BudgetRateGuard` (`ResetAt` + `InvalidateCache`)**:
+  - `CommandQuotaGuard.CheckBeforeTurn(ctx, engineID, modelID)` matches `cfg.Quota.BucketModelGlobs` (`glob.MatchGlobstar`) or `engineSpec.QuotaBucket`, caches both ratios and `ResetAt` per bucket for `probe_cache_ttl_s`, populates `Status.ResetAt` on `CheckBeforeTurn` and `Snapshot()`, and implements `CacheInvalidator` (`InvalidateCache()`) to force fresh re-probes within the cache TTL.
+  - `BudgetRateGuard` populates `Status.ResetAt` with next UTC midnight (`00:00:00Z`) for daily token/cost caps, 1st of next UTC month (`00:00:00Z`) for monthly token/cost caps, and the 429 cooldown expiry (`until.UTC()`) for `ErrRateLimitCooldown` (matching `CommandQuotaGuard` cooldown behavior). Neither guard ever silently downgrades models.
+- **`WaitUntilAvailable` & Runtime Recovery Wiring (`WorkerManager.RunTurn`, `internal/server`, `cmd/ace-lab`, `NodeKindSelect`)**:
+  - `WaitUntilAvailable(ctx, guard, engineID, modelID, WaitOptions)` checks quota via `CheckBeforeTurn`. When `wait_on_exhaustion = true` (TOML default) and the error is waitable (`IsWaitableExhaustion`: `ErrQuotaExhausted` or `ErrRateLimitCooldown`), it sleeps in bounded chunks of `min(ResetAt + 2s, 5m)` (falling back to `wait_poll_interval_s`, default `60s`, when `ResetAt` is absent or already elapsed), calls `InvalidateCache()` before each re-probe so early resets are detected promptly, honors `max_wait_s` (`0` = wait indefinitely until recovery or cancellation/stop), tolerates up to 5 consecutive transient `ErrQuotaProbeFailed` errors during recovery polling before failing closed, and interrupts immediately on `ctx.Done()`. Non-exhaustion errors (unknown engine, invalid ratio, initial probe failure) still **fail closed immediately** without waiting.
+  - **Zero-Worker Pre-Turn Wait & Live Status**: `WorkerManager.RunTurn`, `internal/server`, and `cmd/ace-lab` perform pre-turn recovery waiting **before** spawning or acquiring an ACP worker (`0` ACP worker processes held while waiting), interrupt immediately on Stop / Cancel (`ctx.Done()`), and emit wait status updates via `OnWait` to `sessions.attention_summary`, `flow_nodes.last_summary`, and Layer-1 status events.
+  - **Mid-Turn Runtime `429` / `resource_exhausted` Retry**: on mid-turn `429` / `resource_exhausted` errors, invalidates cached probe state, trips per-bucket 429 cooldown if the probe lags behind the upstream error, waits via `WaitUntilAvailable`, and replays/retries cleanly (up to **5 quota-wait retries per turn**).
+  - **`NodeKindSelect` Quota Wait**: `NodeKindSelect`'s pre-selector quota check also waits for recovery when `wait_on_exhaustion = true`.
 
 ### 5.6 `cmd/ace-fake-acp` Real-Protocol & Hook-Executing Test Subprocess
 
@@ -837,7 +861,7 @@ Standalone Go binary speaking the exact §5.1 wire schema and executing `--add-d
   - Git-backed nodes allocate `<worktreesRoot>/<project>/<run_id>-<node_id>` on branch `ace/flow-<run_id>-<node_id>` under `WithRepoRefLock`; repo-less nodes allocate `<worktreesRoot>/_scratch/<run_id>-<node_id>`.
   - `agent` nodes run the ACP turn, checkpoint, and **immediately release the ACP worker** before `exec` nodes run on `ExecutionBackend` (`0` ACP workers occupied). Failed `exec` nodes (`consecutive_gate_failures < 3`) spawn/activate a repair `agent` node carrying the error excerpt and strike count; successful repairs emit `flow_repair` telemetry (`recordFlowRepairTelemetry`) and mark the repair checkpoint `passed`.
 - **`NodeKindSelect` (Multi-Candidate Selection & Worktree Barrier)**:
-  - Requires `>= 2` upstream edges. If exactly 1 upstream candidate passed, uses a **0-token fast path** (`SelectionResult{ZeroToken: true}`); otherwise invokes `gate.Selector` (`ACPAnonymousSelector` with `EvidenceDataBoundaryPrompt` and `POOL_FINALS_SELECT`) subject to a quota guard (`DefaultSelectMinQuotaRatio = 0.30`), storing `SelectionResult` in `review_verdict_json`.
+  - Requires `>= 2` upstream edges. If exactly 1 upstream candidate passed, uses a **0-token fast path** (`SelectionResult{ZeroToken: true}`); otherwise invokes `gate.Selector` (`ACPAnonymousSelector` with `EvidenceDataBoundaryPrompt` and `POOL_FINALS_SELECT`) subject to a quota guard (`DefaultSelectMinQuotaRatio = 0.30`; waits for recovery via `WaitUntilAvailable` when `wait_on_exhaustion = true`), storing `SelectionResult` in `review_verdict_json`.
   - Automatically skips downstream nodes on failed probe branches feeding a `select` node, auto-supersedes losing failed/skipped upstream branches when `select` completes, and acts as a **worktree selection barrier** in `resolveExecWorktree` (BFS traverses **only** `ChosenID`, never unselected/losing branches).
 - **Dynamic Mutations & Lifecycle Sweeps (`mutate.go`, `recovery.go`)**:
   - `AddNodes` live-injects new nodes/edges into active runs or reopens completed/unblocked-failed runs; `SkipNode` applies live transitions or post-skip reconciliation; `RetryNode` performs an atomic SQLite CAS on `failed | infra_error | canceled | skipped` (superseding prior failed state on green); `StopNode`, `CancelRun`, `ResumeRun`, and `RecoverInterruptedRuns` handle teardown and restart recovery.
@@ -1036,7 +1060,7 @@ Every layer compiles cleanly with zero upward or cross-wave imports and passes a
 |---|---|---|---|
 | **Wave 1: Glob, ProcUtil, GitLock, Config, DB & CAS Foundation** | `go.mod`, `internal/glob`, `internal/procutil`, `internal/gitlock`, `internal/config`, `internal/blobs`, `internal/db`, `examples/**`, `tests/config-invalid/**` | $O(P \times S)$ `MatchGlobstar`; cross-platform PGID/reaper/ring/scrubbing in `procutil`; `WithWorktreeLock` & `WithRepoRefLock` (`ace-refs.lock`); strict TOML schemas + drop-in `plugins.go` + `inherits`; `"sqlite"` writer/reader/RO-archive pools with migrations v1..v6; `BuildFTS5MatchQuery` (`project_tokens:"proj:..."` + exact boundary + `<3` rune fallback); `PromoteSessionProjectTx`; `handoff_cards` CAS; 3d flow-session purge + bare 64-hex zstd CAS + 14d GC. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `go test -fuzz=FuzzGlobstarMatch -fuzztime=5s ./internal/glob` |
 | **Wave 2: Policy Broker, Edit Engine, Knowledge & MCP** | `internal/policy`, `internal/edit`, `internal/knowledge`, `internal/mcp` | Shell lexer + default-deny `ValidateReadOnlyProbe` allowlist + bare/flag `EvalSymlinks` + scratch boundary + 3-Strike; `EditStrategy` Registry (`hashline`, `fuzzy_4stage`, `v4a_apply_patch`, `read_only`); 3-layer Knowledge Linter (2400-token always-on budget, A `<=150L`, B `references/` warn + structured global/project facts + 7d Undo, C `vendor-skills/` `0444`, inventory & staged atomic writes); 21-tool `"ace"` MCP server (6 core + 7 flow + 8 workspace admin) with keepalive, telemetry & `>16 KiB` CAS spill. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `go test -fuzz=FuzzPolicyProbeCommand -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzCheckShellCommand -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzResolveCanonicalPath -fuzztime=5s ./internal/policy` && `go test -fuzz=FuzzHashlineEdit -fuzztime=5s ./internal/edit` && `go test -fuzz=FuzzFuzzy4StageEdit -fuzztime=5s ./internal/edit` && `go test -fuzz=FuzzV4APatch -fuzztime=5s ./internal/edit` |
-| **Wave 3: Notify, Quota, Real ACP Runtime & `ace-fake-acp`** | `internal/notify`, `internal/quota`, `internal/acp`, `cmd/ace-fake-acp` | `EventBus` (persistent + ephemeral) + `OutboxWorker` + `NotificationSink`; `QuotaGuard` + nested `agy usage --json` `min(5h, weekly)` parser; `EngineDriver` + real ACP JSON-RPC wire client (`set_model`/`set_mode`/`set_config_option` effort), `TurnTrace` + `stream_delta`, `<runtime_dir>/drivers/<ulid>` `.agents/hooks.json` (`PreToolUse`, `PreInvocation`, `PostInvocation`, `Stop`) + `passthrough.json`, `.queue.lock` steer, `PreTurnCommand`, `Unattended` decisions, `Middleware` + error-fingerprint replan, `KillWorkerGroup` ($\le 2.0\text{s}$); hook-executing `ace-fake-acp`. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-fake-acp` |
+| **Wave 3: Notify, Quota, Real ACP Runtime & `ace-fake-acp`** | `internal/notify`, `internal/quota`, `internal/acp`, `cmd/ace-fake-acp` | `EventBus` (persistent + ephemeral) + `OutboxWorker` + `NotificationSink`; `QuotaGuard` + nested `agy usage --json` `min(5h, weekly)` / `reset_time` parser (`ParseQuotaProbeDetails`) + `WaitUntilAvailable` recovery waiter; `EngineDriver` + real ACP JSON-RPC wire client (`set_model`/`set_mode`/`set_config_option` effort), `TurnTrace` + `stream_delta`, `<runtime_dir>/drivers/<ulid>` `.agents/hooks.json` (`PreToolUse`, `PreInvocation`, `PostInvocation`, `Stop`) + `passthrough.json`, `.queue.lock` steer, `PreTurnCommand`, `Unattended` decisions, `Middleware` + error-fingerprint replan, `KillWorkerGroup` ($\le 2.0\text{s}$); hook-executing `ace-fake-acp`. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-fake-acp` |
 | **Wave 4: Ship, Visual Evidence, Tier 4 Gate & Flow DAG** | `internal/ship`, `internal/visual`, `internal/gate`, `internal/flow` | `ACE_SHADOW_INDEX` + `refs/ace/cp/` + `ace-refs.lock` checkpoints, Rewind, `ShipPolicy`, symlink-safe `.ace-scratch-imported/` worktree prep; `evidence.json` v2 (B1 PNG/JPEG multi-VP diff, B2 typed `kind` + `neighbor_gap_px` WCAG, B1/B2 short-circuiting B3 VLM); `ExecutionRouter` + `LocalExecutor` + real `HttpOffloadBroker`; `EvidenceDataBoundaryPrompt` across `ACPReviewer`/`ACPVLMInspector`/`ACPAnonymousSelector`; `FlowEngine` MPSC DAG (`agent`/`exec`/`select` + worktree barrier + `AddNodes`/`SkipNode`/`RetryNode` + `_scratch` + 24h/7d sweeps + `flow_repair` telemetry). | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` |
 | **Wave 5A: HTTP/WS/IPC/Compat Server & `ace-lab` CLI** | `internal/server`, `cmd/ace-lab` | Complete `/api/v1/*` (auth, settings, projects, sessions, workspace files, 5-step `handoff-reply`, flows, ops, proposals, knowledge, profiles, tasks, incidents, webhooks, hardened `/blobs/{sha256}`), gapless WS `/api/v1/stream`, `<runtime_dir>/ipc.sock` (`0600`), compat `GET /api/status`, `serve --fixture`, and `cmd/ace-lab` (`init`, `daemon`, `ctl`, `check-config`, `serve`, `migrate`). | `test -z "$(gofmt -l .)"` && `go vet ./...` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-lab` |
 | **Wave 5B: Embedded v8+ Borderless SPA & WCAG/Fixture UI** | `internal/web` (`embed.go`, `static/{index.html,app.css,app.js}`, `static/js/*.js`), static wiring in `cmd/ace-lab` | Zero-npm `//go:embed` modular v8+ SPA (`ScriptLoadOrder`): 6 themes, `en`/`ja` i18n, live `TurnTrace` streaming, effort/model controls, Workspace Files drawer, Chat/Flow/Tasks/Knowledge/Profiles/Settings views; `node --check` on all 12 JS files + Go WCAG 2.1 contrast & zero-host-leakage static suite + fixture DOM verification. | `test -z "$(gofmt -l .)"` && `go vet ./...` && `for js in internal/web/static/js/*.js internal/web/static/app.js; do node --check "$js"; done` && `CGO_ENABLED=1 go test -race -count=1 -shuffle=on ./...` && `CGO_ENABLED=0 go build ./cmd/ace-lab` |

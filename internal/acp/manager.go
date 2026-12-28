@@ -162,6 +162,21 @@ func WithQuotaGuard(qg quota.Guard) ManagerOption {
 	return func(m *WorkerManager) { m.quota = qg }
 }
 
+// WithQuotaWaitConfig configures automatic quota recovery waiting on exhaustion and mid-turn 429 errors.
+func WithQuotaWaitConfig(cfg config.QuotaConfig) ManagerOption {
+	return func(m *WorkerManager) { m.quotaWait = cfg }
+}
+
+// WithQuotaWaitCallback registers a callback invoked whenever RunTurn pauses to wait for quota recovery.
+func WithQuotaWaitCallback(fn func(sessionID string, st quota.Status, nextCheck time.Time, attempt int)) ManagerOption {
+	return func(m *WorkerManager) { m.quotaWaitCallback = fn }
+}
+
+// WithQuotaWaitSleep overrides the sleep function used during quota recovery waits.
+func WithQuotaWaitSleep(fn func(ctx context.Context, d time.Duration) error) ManagerOption {
+	return func(m *WorkerManager) { m.quotaWaitSleep = fn }
+}
+
 // WithMiddlewareChain attaches a MiddlewareChain invoked strictly per profile.WorkflowPolicy.Middleware.
 func WithMiddlewareChain(chain *MiddlewareChain) ManagerOption {
 	return func(m *WorkerManager) { m.middleware = chain }
@@ -229,21 +244,24 @@ func WithManagerLimits(maxWarm int, idleTTL, activityTimeout, cancelGrace, sigte
 // WorkerManager owns warm engine drivers, enforces LRU eviction and idle_ttl reaping,
 // isolates quota checks, handles mid-turn steer vs queue fallback, and runs 1-retry recovery.
 type WorkerManager struct {
-	store           *db.Store
-	blobs           *blobs.Store
-	bus             *notify.EventBus
-	quota           quota.Guard
-	middleware      *MiddlewareChain
-	clock           config.Clock
-	toolLister      func(config.ModelBehaviorProfile) []mcp.ToolDefinition
-	driverFactories map[string]DriverFactory
-	maxWarm         int
-	idleTTL         time.Duration
-	activityTimeout time.Duration
-	cancelGrace     time.Duration
-	sigtermGrace    time.Duration
-	onReap          func(reaped int)
-	onReaperArmed   func()
+	store             *db.Store
+	blobs             *blobs.Store
+	bus               *notify.EventBus
+	quota             quota.Guard
+	quotaWait         config.QuotaConfig
+	quotaWaitCallback func(sessionID string, st quota.Status, nextCheck time.Time, attempt int)
+	quotaWaitSleep    func(ctx context.Context, d time.Duration) error
+	middleware        *MiddlewareChain
+	clock             config.Clock
+	toolLister        func(config.ModelBehaviorProfile) []mcp.ToolDefinition
+	driverFactories   map[string]DriverFactory
+	maxWarm           int
+	idleTTL           time.Duration
+	activityTimeout   time.Duration
+	cancelGrace       time.Duration
+	sigtermGrace      time.Duration
+	onReap            func(reaped int)
+	onReaperArmed     func()
 
 	mu           sync.Mutex
 	shuttingDown bool
