@@ -170,12 +170,16 @@ func (r *ACPAgentNodeRunner) RunAgentNode(ctx context.Context, req AgentNodeRequ
 	if strings.TrimSpace(req.ProjectID) != "" {
 		reanchorVars["project_monograms"] = strings.TrimSpace(req.ProjectID)
 	}
-	tr, err := mgr.RunTurn(ctx, acp.TurnRequest{
+	turnReq := acp.TurnRequest{
 		SessionID:    scfg.SessionID,
 		TurnSeq:      req.Attempt + 1,
 		UserPrompt:   req.Prompt,
 		ReanchorVars: reanchorVars,
-	})
+	}
+	if req.Attempt > 0 || req.Strikes > 0 {
+		turnReq.EffortOverride = acp.EscalateEffortLevel(scfg.Effort)
+	}
+	tr, err := mgr.RunTurn(ctx, turnReq)
 	if err != nil {
 		return AgentNodeResult{SessionID: scfg.SessionID, Failed: true, Error: err.Error()}, err
 	}
