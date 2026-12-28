@@ -31,6 +31,9 @@
   }
 
   function currentThinkingDisplay() {
+    if (typeof AceLab.currentThinkingDisplay === 'function') {
+      return AceLab.currentThinkingDisplay();
+    }
     const mode = state.settings && state.settings.thinking_display;
     if (mode === 'always_expanded' || mode === 'always_collapsed') return mode;
     return 'collapse_on_reply';
@@ -463,7 +466,7 @@
       ? `<div class="thinking-body">${AceLab.renderMarkdown(th.text || 'Starting reasoning trace…', { isStreaming: isActive, streamKey: `think:${key}` })}</div>`
       : '';
     return `<div class="thinking-block think-row" data-step-id="${esc(stepId || '')}">
-      <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" data-step-id="${esc(stepId || '')}" data-live="${liveMode ? '1' : '0'}" aria-expanded="${expanded ? 'true' : 'false'}"${autoOpen ? ' data-auto-open="1"' : ''}>
+      <button type="button" class="thinking-toggle${isActive ? ' is-active' : ''}" data-action="toggle-thinking" data-think-key="${esc(key)}" data-step-id="${esc(stepId || '')}" data-live="${liveMode ? '1' : '0'}" aria-expanded="${expanded ? 'true' : 'false'}" data-auto-open="${autoOpen ? '1' : '0'}">
         <span class="thinking-ico">${ico('sparkles', 14)}</span>
         <span>${label}</span>
         ${preview}
@@ -678,7 +681,7 @@
       ? [{ kind: 'thinking', id: 'th-1', text: trace.thinking.text, durationSec: trace.thinking.durationSec || 0 }]
       : steps;
     return `<div class="trace-summary-block${open ? ' is-open' : ''}">
-      <button type="button" class="trace-summary-btn" data-action="toggle-trace" data-trace-key="${esc(turnKey)}" aria-expanded="${open ? 'true' : 'false'}"${autoExpandThinking ? ' data-auto-open="1"' : ''}>
+      <button type="button" class="trace-summary-btn" data-action="toggle-trace" data-trace-key="${esc(turnKey)}" aria-expanded="${open ? 'true' : 'false'}" data-auto-open="${autoExpandThinking ? '1' : '0'}">
         <span class="trace-summary-left">${ico('sparkles', 13)}<span>${summaryLabelHTML}</span></span>
         <span class="trace-summary-right">${ico(open ? 'chevron-down' : 'chevron-right', 13)}</span>
       </button>
@@ -888,7 +891,7 @@
       }
       for (let i = 0; i <= lastIdx; i++) {
         const segBlks = segBlocksList[i];
-        const segGroupBase = split ? `${live.id}-seg-${i}` : live.id;
+        const segGroupBase = (split && i > 0) ? `${live.id}-seg-${i}` : live.id;
         for (let b = 0; b < segBlks.length; b++) {
           const blk = segBlks[b];
           if (!blk) continue;
@@ -1099,7 +1102,12 @@
     }
     for (const ev of state.events) {
       if (ev && ev.kind === 'assistant_message') {
-        const trace = parseTurnTrace(ev.payload_json);
+        const rawPayload = ev.payload_json || '';
+        if (ev._tracePayload !== rawPayload) {
+          ev._tracePayload = rawPayload;
+          ev._trace = parseTurnTrace(rawPayload);
+        }
+        const trace = ev._trace;
         parsedTraceBySeq.set(ev.seq, trace);
         if (trace && Array.isArray(trace.steps)) {
           const steerCount = trace.steps.filter((st) => st && st.kind === 'steer').length;
@@ -1147,6 +1155,25 @@
           <button type="button" class="icon-btn" data-action="open-turn-menu" data-ev-seq="${ev.seq}" data-turn-seq="${ev.turn_seq || 0}" title="More turn actions" aria-label="More turn actions">${ico('more', 15)}</button>
         </span>`;
         const rawSummary = ev.summary_text || '';
+        if (
+          ev._proseCacheSummary !== rawSummary ||
+          ev._proseCachePayload !== rawPayload ||
+          !(ev._proseBlockCache instanceof Map)
+        ) {
+          ev._proseCacheSummary = rawSummary;
+          ev._proseCachePayload = rawPayload;
+          ev._proseBlockCache = new Map();
+        }
+        const renderCachedProseBlock = (cacheKey, text) => {
+          if (ev._proseBlockCache.has(cacheKey)) {
+            return ev._proseBlockCache.get(cacheKey);
+          }
+          const html = typeof AceLab.renderMarkdown === 'function'
+            ? AceLab.renderMarkdown(text)
+            : esc(text);
+          ev._proseBlockCache.set(cacheKey, html);
+          return html;
+        };
         const split = trace ? splitTurnBySteers(trace.steps, rawSummary) : null;
         if (!split) {
           const blocks = trace ? resolveInterleavedBlocks(trace.steps, rawSummary, 0) : [];
@@ -1193,9 +1220,7 @@
                 }, blkTraceKey, { autoExpandThinking });
                 if (blkHTML) bodyParts.push(blkHTML);
               } else if (blk.kind === 'prose' && blk.text) {
-                const renderedBlk = typeof AceLab.renderMarkdown === 'function'
-                  ? AceLab.renderMarkdown(blk.text)
-                  : esc(blk.text);
+                const renderedBlk = renderCachedProseBlock(`blk:${b}`, blk.text);
                 bodyParts.push(`<div class="prose md-body">${renderedBlk}</div>`);
               }
             }
@@ -1252,9 +1277,7 @@
                 }, blkTraceKey, { autoExpandThinking });
                 if (blkHTML) segBodyParts.push(blkHTML);
               } else if (blk.kind === 'prose' && blk.text) {
-                const segRendered = typeof AceLab.renderMarkdown === 'function'
-                  ? AceLab.renderMarkdown(blk.text)
-                  : esc(blk.text);
+                const segRendered = renderCachedProseBlock(`seg:${i}:blk:${b}`, blk.text);
                 segBodyParts.push(`<div class="prose md-body">${segRendered}</div>`);
               }
             }
@@ -1616,7 +1639,13 @@
     const stoppedDuringFlight = stopGenNow > stopGenAtStart;
     if (stoppedDuringFlight && res && res.delivery === 'send') {
       const liveNow = state.liveTurns ? state.liveTurns[targetSid] : null;
-      const stoppedTurn = Math.max(Number(res.turn_seq || 0), Number((liveNow && liveNow.turnSeq) || 0));
+      const explicitTurn = Math.max(Number(res.turn_seq || 0), Number((liveNow && liveNow.turnSeq) || 0));
+      const stoppedTurn = explicitTurn > 0
+        ? explicitTurn
+        : Math.max(
+            Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[targetSid]) || 0) + 1,
+            Number((state.currentSession && state.currentSession.id === targetSid && state.currentSession.turn_count) || 0)
+          );
       if (state.liveTurns) {
         delete state.liveTurns[targetSid];
       }
@@ -1655,9 +1684,18 @@
       ) {
         state.currentSession.attention_state = 'idle';
       }
+      if (typeof AceLab.reconcileStoppedSessionBuckets === 'function') {
+        AceLab.reconcileStoppedSessionBuckets(targetSid);
+      }
       renderTimeline();
       patchLiveTurnNode();
       renderComposerActions();
+      if (typeof AceLab.renderSidebar === 'function') {
+        AceLab.renderSidebar();
+      }
+      if (typeof AceLab.renderTopStatus === 'function') {
+        AceLab.renderTopStatus();
+      }
       AceLab.loadBootstrap(true).catch(() => {});
       return;
     }
@@ -2128,7 +2166,9 @@
       const key = target.dataset.traceKey;
       if (!key) return;
       const collapsed = getCollapsedTracesSet();
-      const autoOpen = target.dataset.autoOpen === '1' || isCompletedTraceAutoExpanded(key);
+      const autoOpen = (target.dataset && target.dataset.autoOpen !== undefined)
+        ? target.dataset.autoOpen === '1'
+        : isCompletedTraceAutoExpanded(key);
       const currentlyOpen = state.expandedTraces.has(key) || (autoOpen && !collapsed.has(key));
       if (currentlyOpen) {
         state.expandedTraces.delete(key);
@@ -2165,7 +2205,9 @@
         }
       }
       const collapsed = getCollapsedThinkingSet();
-      const autoOpen = target.dataset.autoOpen === '1' || isCompletedThinkingAutoExpanded(key);
+      const autoOpen = (target.dataset && target.dataset.autoOpen !== undefined)
+        ? target.dataset.autoOpen === '1'
+        : isCompletedThinkingAutoExpanded(key);
       const currentlyOpen = state.expandedThinking.has(key) || (autoOpen && !collapsed.has(key));
       if (currentlyOpen) {
         state.expandedThinking.delete(key);
