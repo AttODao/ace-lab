@@ -68,6 +68,13 @@ func ctlCommands() []cliCommand {
 			},
 		},
 		{
+			Name:    "consolidate",
+			Summary: "Run sleep-time learning consolidation via POST /api/v1/ops/consolidate",
+			Run: func(args []string, _ io.Reader, stdout, _ io.Writer) error {
+				return ctlConsolidate(args, stdout)
+			},
+		},
+		{
 			Name:    "engine-audit",
 			Summary: "Audit engine passthrough capabilities against behavior profiles",
 			Run: func(args []string, _ io.Reader, stdout, _ io.Writer) error {
@@ -114,12 +121,12 @@ func ctlCommands() []cliCommand {
 
 func cmdCtl(args []string, stdin io.Reader, stdout, stderr io.Writer) error {
 	if len(args) == 0 {
-		return errors.New("ctl requires a subcommand: status, acp-run, flow, fts, gc, reflect, engine-audit, mcp-stdio, pre-tool-use-hook, pre-invocation-hook, post-invocation-hook, stop-hook")
+		return errors.New("ctl requires a subcommand: status, acp-run, flow, fts, gc, reflect, consolidate, engine-audit, mcp-stdio, pre-tool-use-hook, pre-invocation-hook, post-invocation-hook, stop-hook")
 	}
 	sub := args[0]
 	rest := args[1:]
 	if sub == "-h" || sub == "--help" || sub == "help" {
-		if _, err := fmt.Fprintln(stdout, "Usage: ace-ctl <status|acp-run|flow|fts rebuild|gc|reflect|engine-audit|mcp-stdio|pre-tool-use-hook|pre-invocation-hook|post-invocation-hook|stop-hook>"); err != nil {
+		if _, err := fmt.Fprintln(stdout, "Usage: ace-ctl <status|acp-run|flow|fts rebuild|gc|reflect|consolidate|engine-audit|mcp-stdio|pre-tool-use-hook|pre-invocation-hook|post-invocation-hook|stop-hook>"); err != nil {
 			return err
 		}
 		return nil
@@ -511,6 +518,43 @@ func ctlReflect(args []string, stdout io.Writer) error {
 	raw, err := doJSONRequestWithTimeout(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/reflect", payload, tok, 120*time.Second)
 	if err != nil {
 		return fmt.Errorf("ctl reflect: %w", err)
+	}
+	var pretty bytes.Buffer
+	if ierr := json.Indent(&pretty, bytes.TrimSpace(raw), "", "  "); ierr == nil {
+		pretty.WriteByte('\n')
+		_, werr := stdout.Write(pretty.Bytes())
+		return werr
+	}
+	_, werr := stdout.Write(append(bytes.TrimRight(raw, "\n"), '\n'))
+	return werr
+}
+
+func ctlConsolidate(args []string, stdout io.Writer) error {
+	fs := flag.NewFlagSet("ctl consolidate", flag.ContinueOnError)
+	addr := fs.String("addr", "http://127.0.0.1:8790", "ace-lab HTTP base URL")
+	configDir := fs.String("config-dir", defaultConfigDir(), "optional config directory for automatic auth_token_file resolution")
+	authTokenFile := fs.String("auth-token-file", "", "optional path to auth token file")
+	var pluginDirs stringSliceFlag
+	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
+	projectID := fs.String("project", "", "optional project ID filter")
+	dryRun := fs.Bool("dry-run", false, "preview consolidation without disk, DB, or ACP mutations")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if fs.NArg() > 0 {
+		return fmt.Errorf("ctl consolidate: unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
+	if err != nil {
+		return fmt.Errorf("ctl consolidate: %w", err)
+	}
+	payload := map[string]any{
+		"project_id": strings.TrimSpace(*projectID),
+		"dry_run":    *dryRun,
+	}
+	raw, err := doJSONRequestWithTimeout(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/consolidate", payload, tok, 180*time.Second)
+	if err != nil {
+		return fmt.Errorf("ctl consolidate: %w", err)
 	}
 	var pretty bytes.Buffer
 	if ierr := json.Indent(&pretty, bytes.TrimSpace(raw), "", "  "); ierr == nil {

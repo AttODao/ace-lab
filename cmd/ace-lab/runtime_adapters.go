@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"os"
 	"os/exec"
@@ -56,10 +57,16 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		"offload": gate.NewHttpOffloadBroker(bundle.Daemon.Execution),
 	})
 
+	skillHitHook := newDaemonSkillHitHook(store)
+
 	mcpOpts := []mcp.Option{
 		mcp.WithExecSubmitter(&mcpExecAdapter{backend: execRouter, store: store}),
 		mcp.WithKnowledgeOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
 		mcp.WithKnowledgeDir(bundle.Daemon.KnowledgeDir),
+		mcp.WithVendorSkillsDir(bundle.Daemon.VendorSkillsDir),
+	}
+	if skillHitHook != nil {
+		mcpOpts = append(mcpOpts, mcp.WithSkillHitHook(skillHitHook))
 	}
 	if bus != nil {
 		mcpOpts = append(mcpOpts, mcp.WithEventPublisher(&mcpEventAdapter{bus: bus}))
@@ -81,6 +88,7 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		acp.WithQuotaWaitConfig(bundle.Daemon.Quota),
 		acp.WithQuotaWaitCallback(newDaemonQuotaWaitCallback(store)),
 		acp.WithToolLister(mcpSrv.ListTools),
+		acp.WithKnowledgeDirs(bundle.Daemon.KnowledgeDir, bundle.Daemon.VendorSkillsDir),
 		acp.WithMiddlewareChain(acp.NewMiddlewareChain(mws...)),
 		acp.WithManagerLimits(
 			bundle.Daemon.MaxWarmWorkers,
@@ -88,6 +96,9 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 			time.Duration(bundle.Daemon.Execution.ActivityTimeoutS)*time.Second,
 			0, 0,
 		),
+	}
+	if skillHitHook != nil {
+		acpOpts = append(acpOpts, acp.WithSkillHitHook(skillHitHook))
 	}
 	if bus != nil {
 		acpOpts = append(acpOpts, acp.WithEventBus(bus))
@@ -105,6 +116,57 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	}, nil
 }
 
+func newDaemonSkillHitHook(store *db.Store) func(ctx context.Context, sessionID, projectID, skillSlug string) {
+	if store == nil {
+		return nil
+	}
+	return func(ctx context.Context, _ string, projectID, skillSlug string) {
+		slug := strings.TrimSpace(skillSlug)
+		if slug == "" {
+			return
+		}
+		itemID := slug
+		if !strings.HasPrefix(itemID, "skill:") {
+			itemID = "skill:" + slug
+		}
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		hookCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 2*time.Second)
+		defer cancel()
+
+		item, gerr := store.GetKnowledgeItem(hookCtx, itemID)
+		if gerr != nil {
+			if !errors.Is(gerr, db.ErrKnowledgeItemNotFound) && !errors.Is(gerr, context.Canceled) && !errors.Is(gerr, context.DeadlineExceeded) {
+				log.Printf("daemon: lookup skill knowledge_item %s: %v", itemID, gerr)
+			}
+			return
+		}
+		scope := strings.TrimSpace(item.Scope)
+		if scope == "" {
+			if pid := strings.TrimSpace(projectID); pid != "" {
+				scope = "project:" + pid
+			} else {
+				scope = "global"
+			}
+		}
+		curEpoch, eerr := store.GetActivityEpoch(hookCtx, scope)
+		if eerr != nil {
+			if !errors.Is(eerr, context.Canceled) && !errors.Is(eerr, context.DeadlineExceeded) {
+				log.Printf("daemon: get activity epoch for skill %s (%s): %v", itemID, scope, eerr)
+			}
+			curEpoch = 0
+		}
+		nowUnix := time.Now().Unix()
+		if uerr := store.RecordKnowledgeItemUsage(hookCtx, itemID, curEpoch, false, false, true, false, false, nowUnix); uerr != nil {
+			if !errors.Is(uerr, db.ErrKnowledgeItemNotFound) && !errors.Is(uerr, context.Canceled) && !errors.Is(uerr, context.DeadlineExceeded) {
+				log.Printf("daemon: record skill hit usage %s: %v", itemID, uerr)
+			}
+		}
+	}
+}
+
 var errMissingReviewerBinding = errors.New("daemon: missing reviewer role binding")
 
 func hasDaemonReviewerBinding(bundle config.Bundle) bool {
@@ -119,6 +181,14 @@ func hasDaemonReviewerBinding(bundle config.Bundle) bool {
 func newDaemonReviewerBaseConfigWithProfile(
 	bundle config.Bundle,
 	configDir, ipcSock, aceBin, workDir string,
+	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
+) (acp.SessionConfig, error) {
+	return newDaemonReviewerBaseConfigForProject(bundle, configDir, ipcSock, aceBin, workDir, "", profileProvider)
+}
+
+func newDaemonReviewerBaseConfigForProject(
+	bundle config.Bundle,
+	configDir, ipcSock, aceBin, workDir, projectID string,
 	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
 ) (acp.SessionConfig, error) {
 	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
@@ -152,33 +222,110 @@ func newDaemonReviewerBaseConfigWithProfile(
 	if strings.TrimSpace(ipcSock) == "" && strings.TrimSpace(bundle.Daemon.RuntimeDir) != "" {
 		ipcSock = filepath.Join(bundle.Daemon.RuntimeDir, "ipc.sock")
 	}
-	loaded, lerr := knowledge.LoadSessionKnowledge(bundle.Daemon.KnowledgeDir, configDir, workDir)
+	pid := strings.TrimSpace(projectID)
+	loaded, lerr := knowledge.LoadSessionKnowledgeForProject(bundle.Daemon.KnowledgeDir, configDir, workDir, pid)
 	if lerr != nil {
 		log.Printf("daemon: reviewer load session knowledge failed: %v", lerr)
 		return acp.SessionConfig{}, fmt.Errorf("daemon: load reviewer session knowledge: %w", lerr)
 	}
+	pctx := policy.SessionContext{
+		WorktreePath:           workDir,
+		Mode:                   "ask_plan",
+		EditStrategyMode:       "read_only",
+		BlockShellFileMutation: true,
+	}
+	if pid != "" {
+		pctx.PrimaryProjectID = &pid
+	}
 	return acp.SessionConfig{
-		EngineID:       binding.Engine,
-		EngineSpec:     engSpec,
-		ModelID:        binding.Model,
-		Effort:         effort,
-		RoleID:         config.RoleReviewer,
-		Profile:        prof,
-		WorktreePath:   workDir,
-		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
-		KnowledgeRules: loaded.PathGatedRules,
-		ACECommand:     aceBin,
-		HookBinary:     aceBin,
-		IPCSock:        ipcSock,
-		RuntimeDir:     bundle.Daemon.RuntimeDir,
-		Mode:           "ask_plan",
-		PolicyContext: policy.SessionContext{
-			WorktreePath:           workDir,
-			Mode:                   "ask_plan",
-			EditStrategyMode:       "read_only",
-			BlockShellFileMutation: true,
-		},
+		EngineID:        binding.Engine,
+		EngineSpec:      engSpec,
+		ModelID:         binding.Model,
+		Effort:          effort,
+		RoleID:          config.RoleReviewer,
+		Profile:         prof,
+		WorktreePath:    workDir,
+		StaticPrefix:    knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
+		KnowledgeRules:  loaded.PathGatedRules,
+		ACECommand:      aceBin,
+		HookBinary:      aceBin,
+		IPCSock:         ipcSock,
+		RuntimeDir:      bundle.Daemon.RuntimeDir,
+		KnowledgeDir:    bundle.Daemon.KnowledgeDir,
+		VendorSkillsDir: bundle.Daemon.VendorSkillsDir,
+		Mode:            "ask_plan",
+		PolicyContext:   pctx,
 	}, nil
+}
+
+func newDaemonProposalAdjudicator(
+	bundle config.Bundle,
+	store *db.Store,
+	mgr *acp.WorkerManager,
+	configDir, ipcSock, aceBin string,
+	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
+) *gate.ProposalAdjudicator {
+	if mgr == nil || store == nil || !hasDaemonReviewerBinding(bundle) {
+		return nil
+	}
+	binding := bundle.Routing.Roles[config.RoleReviewer]
+	engSpec := bundle.Engines.Engines[binding.Engine]
+	prof := bundle.Profiles[binding.BehaviorProfile]
+	if profileProvider != nil {
+		prof = profileProvider(binding.BehaviorProfile, binding.Engine, binding.Model)
+	}
+	prof.EditStrategy.Mode = "read_only"
+	prof.EditStrategy.MaxSingleEditLines = 0
+	effort := resolveRoleDefaultEffort(&bundle, binding)
+	workDir := strings.TrimSpace(bundle.Daemon.KnowledgeDir)
+	if workDir == "" {
+		workDir = strings.TrimSpace(bundle.Daemon.DataDir)
+	}
+	if workDir == "" {
+		workDir = strings.TrimSpace(bundle.Daemon.RuntimeDir)
+	}
+	if workDir == "" {
+		workDir = defaultRuntimeDir()
+	}
+	if strings.TrimSpace(aceBin) == "" {
+		aceBin = "ace-lab"
+	}
+	if strings.TrimSpace(ipcSock) == "" && strings.TrimSpace(bundle.Daemon.RuntimeDir) != "" {
+		ipcSock = filepath.Join(bundle.Daemon.RuntimeDir, "ipc.sock")
+	}
+	return &gate.ProposalAdjudicator{
+		Manager: mgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID:        binding.Engine,
+			EngineSpec:      engSpec,
+			ModelID:         binding.Model,
+			Effort:          effort,
+			RoleID:          config.RoleReviewer,
+			Profile:         prof,
+			WorktreePath:    workDir,
+			StaticPrefix:    strings.TrimSpace(prof.PromptOverlay.StaticPrefixAddendum),
+			ACECommand:      aceBin,
+			HookBinary:      aceBin,
+			IPCSock:         ipcSock,
+			RuntimeDir:      bundle.Daemon.RuntimeDir,
+			KnowledgeDir:    bundle.Daemon.KnowledgeDir,
+			VendorSkillsDir: bundle.Daemon.VendorSkillsDir,
+			Mode:            "ask_plan",
+			DisableAllTools: true,
+			PolicyContext: policy.SessionContext{
+				WorktreePath:           workDir,
+				Mode:                   "ask_plan",
+				EditStrategyMode:       "read_only",
+				BlockShellFileMutation: true,
+			},
+		},
+		Store:          store,
+		KnowledgeDir:   bundle.Daemon.KnowledgeDir,
+		ConfigDir:      configDir,
+		LinterOptions:  knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil),
+		LearningConfig: bundle.Daemon.Learning,
+		Clock:          config.RealClock{},
+	}
 }
 
 type daemonFlowSelector struct {
@@ -270,7 +417,11 @@ func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (
 	r.mu.Lock()
 	profProvider := r.profileProvider
 	r.mu.Unlock()
-	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(r.bundle, r.configDir, r.ipcSock, r.aceBin, req.WorktreePath, profProvider)
+	var projectID string
+	if req.PrimaryProjectID != nil {
+		projectID = strings.TrimSpace(*req.PrimaryProjectID)
+	}
+	baseCfg, err := newDaemonReviewerBaseConfigForProject(r.bundle, r.configDir, r.ipcSock, r.aceBin, req.WorktreePath, projectID, profProvider)
 	if err != nil {
 		if errors.Is(err, errMissingReviewerBinding) {
 			return gate.ReviewerResponse{}, errors.New("daemon: missing reviewer role binding for reviewer")
@@ -514,12 +665,150 @@ func (c *lazyRewindController) RunStage2Handoff(ctx context.Context, sessionID s
 }
 
 type flowBindingSnapshot struct {
-	binding   config.RoleBinding
-	engSpec   config.EngineSpec
-	prof      config.ModelBehaviorProfile
-	effort    string
-	knowledge knowledge.LoadedKnowledge
-	hasKnow   bool
+	binding        config.RoleBinding
+	engSpec        config.EngineSpec
+	prof           config.ModelBehaviorProfile
+	effort         string
+	knowledge      knowledge.LoadedKnowledge
+	hasKnow        bool
+	skillsAddDir   string
+	skillsMountDir string
+	hasSkills      bool
+}
+
+func removeReadOnlyDirTree(dir string) error {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
+		return nil
+	}
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(cleanDir)
+	}
+	if info.IsDir() {
+		if werr := filepath.WalkDir(cleanDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if d.IsDir() {
+				if cerr := os.Chmod(p, 0o700); cerr != nil && !errors.Is(cerr, os.ErrNotExist) {
+					return cerr
+				}
+			}
+			return nil
+		}); werr != nil {
+			return werr
+		}
+	}
+	return os.RemoveAll(cleanDir)
+}
+
+func formatFlowMacroParamsSummary(rawJSON string) string {
+	trimmed := strings.TrimSpace(rawJSON)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return ""
+	}
+	var params []policy.MacroParamSpec
+	if err := json.Unmarshal([]byte(trimmed), &params); err != nil || len(params) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(params))
+	for _, p := range params {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			continue
+		}
+		if kind := strings.TrimSpace(p.Kind); kind != "" {
+			parts = append(parts, name+":"+kind)
+		} else {
+			parts = append(parts, name)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func collectFlowSkillMacros(ctx context.Context, store *db.Store, primaryProjectID, worktreePath string) []knowledge.SkillMacroSummary {
+	pid := strings.TrimSpace(primaryProjectID)
+	wt := strings.TrimSpace(worktreePath)
+	byName := make(map[string]knowledge.SkillMacroSummary)
+	if pid != "" && wt != "" {
+		cfgPath := filepath.Join(wt, ".ace", "project.toml")
+		repoCfg, err := config.LoadProjectRepoConfig(cfgPath)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				log.Printf("daemon: load project gate macros from %s: %v", cfgPath, err)
+			}
+		} else {
+			for _, g := range repoCfg.Gates {
+				gName := strings.TrimSpace(g.Name)
+				gCmd := strings.TrimSpace(g.Cmd)
+				if gName == "" || gCmd == "" {
+					continue
+				}
+				fullName := "gate:" + gName
+				if _, exists := byName[fullName]; exists {
+					continue
+				}
+				byName[fullName] = knowledge.SkillMacroSummary{
+					Name:        fullName,
+					Description: fmt.Sprintf("Project verification gate %q (%s)", gName, gCmd),
+					Runner:      "exec",
+					ReadOnly:    true,
+					Origin:      "config",
+				}
+			}
+		}
+	}
+	if store != nil {
+		scopes := make([]string, 0, 2)
+		if pid != "" {
+			scopes = append(scopes, "project:"+pid)
+		}
+		scopes = append(scopes, "global")
+		for _, sc := range scopes {
+			rows, err := store.ListToolMacros(ctx, sc, "active")
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					log.Printf("daemon: list active tool macros (%s): %v", sc, err)
+				}
+				continue
+			}
+			for _, m := range rows {
+				if _, exists := byName[m.Name]; exists {
+					continue
+				}
+				origin := "manual"
+				if item, kerr := store.GetKnowledgeItem(ctx, "macro:"+m.ID); kerr == nil && strings.TrimSpace(item.Origin) != "" {
+					origin = strings.TrimSpace(item.Origin)
+				}
+				byName[m.Name] = knowledge.SkillMacroSummary{
+					Name:          m.Name,
+					Description:   m.Description,
+					Runner:        m.Runner,
+					ReadOnly:      m.ReadOnly,
+					Origin:        origin,
+					ParamsSummary: formatFlowMacroParamsSummary(m.ParamsSchemaJSON),
+				}
+			}
+		}
+	}
+	if len(byName) == 0 {
+		return nil
+	}
+	out := make([]knowledge.SkillMacroSummary, 0, len(byName))
+	for _, m := range byName {
+		out = append(out, m)
+	}
+	return out
 }
 
 type daemonFlowAgentRunner struct {
@@ -672,15 +961,22 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 			snap = resolved
 		}
 	}
+	projectID := strings.TrimSpace(req.ProjectID)
 	var projPtr *string
-	if strings.TrimSpace(req.ProjectID) != "" {
-		pid := strings.TrimSpace(req.ProjectID)
+	if projectID != "" {
+		pid := projectID
 		projPtr = &pid
+	}
+	skillsAddDir := snap.skillsAddDir
+	skillsMountDir := snap.skillsMountDir
+	if !snap.hasSkills && strings.TrimSpace(d.bundle.Daemon.RuntimeDir) != "" && strings.TrimSpace(req.SessionID) != "" {
+		skillsAddDir, skillsMountDir = acp.SessionSkillsAddDir(d.bundle.Daemon.RuntimeDir, req.SessionID)
 	}
 	pctx := policy.SessionContext{
 		SessionID:               req.SessionID,
 		PrimaryProjectID:        projPtr,
 		WorktreePath:            req.WorktreePath,
+		SkillsMountDir:          skillsMountDir,
 		Mode:                    "act",
 		EditStrategyMode:        snap.prof.EditStrategy.Mode,
 		BlockShellFileMutation:  snap.prof.EditStrategy.BlockShellFileMutation,
@@ -691,29 +987,32 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 		loaded = snap.knowledge
 	} else {
 		var lerr error
-		loaded, lerr = knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, req.WorktreePath)
+		loaded, lerr = knowledge.LoadSessionKnowledgeForProject(d.bundle.Daemon.KnowledgeDir, d.configDir, req.WorktreePath, projectID)
 		if lerr != nil {
 			log.Printf("daemon: buildSessionConfig %s load session knowledge failed: %v", req.SessionID, lerr)
 		}
 	}
 	return acp.SessionConfig{
-		SessionID:      req.SessionID,
-		EngineID:       snap.binding.Engine,
-		EngineSpec:     snap.engSpec,
-		ModelID:        snap.binding.Model,
-		Effort:         snap.effort,
-		RoleID:         config.RoleImplementer,
-		Profile:        snap.prof,
-		WorktreePath:   req.WorktreePath,
-		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(snap.prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
-		KnowledgeRules: loaded.PathGatedRules,
-		ACECommand:     d.aceBin,
-		HookBinary:     d.aceBin,
-		IPCSock:        d.ipcSock,
-		IPCToken:       tok,
-		RuntimeDir:     d.bundle.Daemon.RuntimeDir,
-		Mode:           "act",
-		PolicyContext:  pctx,
+		SessionID:       req.SessionID,
+		EngineID:        snap.binding.Engine,
+		EngineSpec:      snap.engSpec,
+		ModelID:         snap.binding.Model,
+		Effort:          snap.effort,
+		RoleID:          config.RoleImplementer,
+		Profile:         snap.prof,
+		WorktreePath:    req.WorktreePath,
+		StaticPrefix:    knowledge.BuildKnowledgeStaticPrefix(snap.prof.PromptOverlay.StaticPrefixAddendum, loaded, false),
+		KnowledgeRules:  loaded.PathGatedRules,
+		ACECommand:      d.aceBin,
+		HookBinary:      d.aceBin,
+		IPCSock:         d.ipcSock,
+		IPCToken:        tok,
+		RuntimeDir:      d.bundle.Daemon.RuntimeDir,
+		SkillsAddDir:    skillsAddDir,
+		KnowledgeDir:    d.bundle.Daemon.KnowledgeDir,
+		VendorSkillsDir: d.bundle.Daemon.VendorSkillsDir,
+		Mode:            "act",
+		PolicyContext:   pctx,
 	}
 }
 
@@ -736,10 +1035,29 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		}
 		createScratch = true
 	}
-	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, worktree)
+	projectID := strings.TrimSpace(req.ProjectID)
+	loaded, lerr := knowledge.LoadSessionKnowledgeForProject(d.bundle.Daemon.KnowledgeDir, d.configDir, worktree, projectID)
 	if lerr != nil {
 		log.Printf("daemon: flow agent node %s load session knowledge failed: %v", req.SessionID, lerr)
 		return flow.AgentNodeResult{}, fmt.Errorf("daemon: load flow session knowledge: %w", lerr)
+	}
+	var skillsAddDir, skillsMountDir string
+	if rtDir := strings.TrimSpace(d.bundle.Daemon.RuntimeDir); rtDir != "" && strings.TrimSpace(req.SessionID) != "" {
+		addDir, mountDir := acp.SessionSkillsAddDir(rtDir, req.SessionID)
+		if addDir != "" && mountDir != "" {
+			macros := collectFlowSkillMacros(ctx, d.store, projectID, worktree)
+			if _, serr := knowledge.StageDriverSkillsDir(mountDir, d.bundle.Daemon.KnowledgeDir, d.bundle.Daemon.VendorSkillsDir, projectID, macros); serr != nil {
+				log.Printf("daemon: flow agent node %s stage session skills failed: %v", req.SessionID, serr)
+				return flow.AgentNodeResult{}, fmt.Errorf("daemon: stage flow session skills: %w", serr)
+			}
+			skillsAddDir = addDir
+			skillsMountDir = mountDir
+			defer func() {
+				if cerr := removeReadOnlyDirTree(skillsAddDir); cerr != nil {
+					log.Printf("daemon: cleanup flow session skills dir %s: %v", skillsAddDir, cerr)
+				}
+			}()
+		}
 	}
 	if createScratch {
 		if merr := os.MkdirAll(worktree, 0o700); merr != nil {
@@ -749,6 +1067,9 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 	req.WorktreePath = worktree
 	snap.knowledge = loaded
 	snap.hasKnow = true
+	snap.skillsAddDir = skillsAddDir
+	snap.skillsMountDir = skillsMountDir
+	snap.hasSkills = true
 	d.mu.Lock()
 	if d.activeBindings == nil {
 		d.activeBindings = make(map[string]flowBindingSnapshot)
@@ -761,8 +1082,8 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		d.mu.Unlock()
 	}()
 	var projPtr *string
-	if strings.TrimSpace(req.ProjectID) != "" {
-		pid := strings.TrimSpace(req.ProjectID)
+	if projectID != "" {
+		pid := projectID
 		projPtr = &pid
 	}
 	turnSeq := req.Attempt + 1
@@ -866,6 +1187,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 				SessionID:               req.SessionID,
 				PrimaryProjectID:        projPtr,
 				WorktreePath:            worktree,
+				SkillsMountDir:          skillsMountDir,
 				Mode:                    "act",
 				EditStrategyMode:        snap.prof.EditStrategy.Mode,
 				BlockShellFileMutation:  snap.prof.EditStrategy.BlockShellFileMutation,

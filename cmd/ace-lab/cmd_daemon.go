@@ -7,6 +7,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"net/http"
 	"os"
@@ -26,6 +27,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
+	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/server"
 	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/AttODao/ace-lab/internal/web"
@@ -149,6 +151,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	flowEngine.SetOnRunTerminal(newDaemonFlowRunTerminalHook(store, stderr))
 	daemonReviewer := newDaemonReviewer(bundle, stack.acpMgr, stack.mcpSrv, stack.configDir, sockPath, aceBin)
 	gateOpts := []gate.GateOption{
 		gate.WithGateStore(store),
@@ -158,6 +161,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		gate.WithGateOutbox(outbox),
 		gate.WithGateKnowledgeDir(bundle.Daemon.KnowledgeDir),
 		gate.WithGateLinterOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
+		gate.WithGateLearningConfig(bundle.Daemon.Learning),
 	}
 	if daemonReviewer != nil {
 		gateOpts = append(gateOpts, gate.WithGateReviewer(daemonReviewer))
@@ -176,6 +180,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("daemon: recover interrupted flow runs: %w", rerr)
 	}
 
+	adjudicator := newDaemonProposalAdjudicator(bundle, store, stack.acpMgr, stack.configDir, sockPath, aceBin, nil)
 	srv, err := server.New(server.Options{
 		Bundle:         bundle,
 		ConfigDir:      bf.configDir,
@@ -191,6 +196,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		GateRunner:     gateRunner,
 		Checkpoints:    cpMgr,
 		Flow:           flowEngine,
+		Adjudicator:    adjudicator,
 		StaticFS:       web.StaticFS(),
 		AuthToken:      authToken,
 		AllowedOrigins: bundle.Daemon.AllowedOrigins,
@@ -214,18 +220,29 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	flowAgentRunner.SetProfileProvider(srv.EffectiveProfile)
 	flowSelector.SetProfileProvider(srv.EffectiveProfile)
 	daemonReviewer.SetProfileProvider(srv.EffectiveProfile)
+	if adj := newDaemonProposalAdjudicator(bundle, store, stack.acpMgr, stack.configDir, sockPath, aceBin, srv.EffectiveProfile); adj != nil {
+		srv.SetProposalAdjudicator(adj)
+	}
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}
-	sweepDeps := daemonSweepDeps{bus: bus}
+	sweepDeps := daemonSweepDeps{
+		bus:        bus,
+		srv:        srv,
+		quotaGuard: stack.quotaGuard,
+		bundle:     &bundle,
+	}
 	if stack.acpMgr != nil {
 		sweepDeps.acpMgr = stack.acpMgr
+		sweepDeps.workerPool = stack.acpMgr
 	}
 	if cpMgr != nil {
 		sweepDeps.cpMgr = cpMgr
 	}
+	startupSweepDeps := sweepDeps
+	startupSweepDeps.srv = nil
 	curSettings, _ := srv.CurrentSettings()
-	runDaemonFlowSweeps(ctx, store, outbox, flowEngine, curSettings, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, time.Now().Unix(), stderr, sweepDeps)
+	runDaemonFlowSweeps(ctx, store, outbox, flowEngine, curSettings, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, time.Now().Unix(), stderr, startupSweepDeps)
 
 	ipcLn, err := mcp.ListenUnixIPC(sockPath)
 	if err != nil {
@@ -411,14 +428,29 @@ type workerStopper interface {
 	StopSession(ctx context.Context, sessionID string) error
 }
 
+type workerPoolInspector interface {
+	ActiveTurnCount() int
+	ActiveWarmWorkers() int
+	MaxWarmWorkers() int
+}
+
+type consolidationRunner interface {
+	IsDraining() bool
+	RunConsolidation(ctx context.Context, req gate.ConsolidationRequest) (gate.ConsolidationReport, error)
+}
+
 type cpRefCleaner interface {
 	DeleteSessionRefs(ctx context.Context, worktreePath, sessionID string) ([]string, error)
 }
 
 type daemonSweepDeps struct {
-	acpMgr workerStopper
-	cpMgr  cpRefCleaner
-	bus    *notify.EventBus
+	acpMgr     workerStopper
+	workerPool workerPoolInspector
+	cpMgr      cpRefCleaner
+	bus        *notify.EventBus
+	srv        consolidationRunner
+	quotaGuard quota.Guard
+	bundle     *config.Bundle
 }
 
 func mergeDaemonSweepDeps(deps []daemonSweepDeps) daemonSweepDeps {
@@ -427,14 +459,172 @@ func mergeDaemonSweepDeps(deps []daemonSweepDeps) daemonSweepDeps {
 		if d.acpMgr != nil {
 			out.acpMgr = d.acpMgr
 		}
+		if d.workerPool != nil {
+			out.workerPool = d.workerPool
+		}
 		if d.cpMgr != nil {
 			out.cpMgr = d.cpMgr
 		}
 		if d.bus != nil {
 			out.bus = d.bus
 		}
+		if d.srv != nil {
+			out.srv = d.srv
+		}
+		if d.quotaGuard != nil {
+			out.quotaGuard = d.quotaGuard
+		}
+		if d.bundle != nil {
+			out.bundle = d.bundle
+		}
 	}
 	return out
+}
+
+const (
+	consolidationStateSettingKey = "sleep_time_consolidation_state_v1"
+	minConsolidationEpochDelta   = int64(5)
+)
+
+type sleepTimeConsolidationState struct {
+	LastGlobalEpoch int64 `json:"last_global_epoch"`
+	LastRunAt       int64 `json:"last_run_at"`
+}
+
+func isReviewerQuotaHealthy(ctx context.Context, bundle *config.Bundle, qg quota.Guard) bool {
+	if qg == nil {
+		return true
+	}
+	if bundle != nil {
+		if bundle.Daemon.Quota.Mode == "unlimited" {
+			return true
+		}
+		if binding, ok := bundle.Routing.Roles[config.RoleReviewer]; ok && strings.TrimSpace(binding.Engine) != "" {
+			if engSpec, engOK := bundle.Engines.Engines[binding.Engine]; engOK && engSpec.UnlimitedQuota {
+				return true
+			}
+			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+			defer cancel()
+			st, err := qg.CheckBeforeTurn(qCtx, binding.Engine, binding.Model)
+			return err == nil && st.Allowed
+		}
+	}
+	for _, st := range qg.Snapshot() {
+		if !st.Allowed {
+			return false
+		}
+	}
+	return true
+}
+
+func reportDaemonSweepError(stderr io.Writer, format string, args ...any) {
+	if stderr != nil {
+		if _, werr := fmt.Fprintf(stderr, format+"\n", args...); werr != nil {
+			log.Printf("daemon: write sweep stderr: %v", werr)
+		}
+		return
+	}
+	log.Printf("daemon: "+format, args...)
+}
+
+func maybeRunIdleConsolidation(
+	ctx context.Context,
+	store *db.Store,
+	nowUnix int64,
+	stderr io.Writer,
+	d daemonSweepDeps,
+) {
+	if d.srv == nil || store == nil || ctx.Err() != nil {
+		return
+	}
+	if d.srv.IsDraining() {
+		return
+	}
+	pool := d.workerPool
+	if pool == nil && d.acpMgr != nil {
+		if wp, ok := d.acpMgr.(workerPoolInspector); ok {
+			pool = wp
+		}
+	}
+	if pool != nil {
+		if pool.ActiveTurnCount() != 0 {
+			return
+		}
+		if maxWarm := pool.MaxWarmWorkers(); maxWarm > 0 && pool.ActiveWarmWorkers() >= maxWarm {
+			return
+		}
+	}
+	if !isReviewerQuotaHealthy(ctx, d.bundle, d.quotaGuard) {
+		return
+	}
+
+	globalEpoch, err := store.GetActivityEpoch(ctx, "global")
+	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			reportDaemonSweepError(stderr, "sleep-time consolidation epoch read: %v", err)
+		}
+		return
+	}
+	var state sleepTimeConsolidationState
+	found, lerr := store.LoadAppSettingJSON(ctx, consolidationStateSettingKey, &state)
+	if lerr != nil {
+		if !errors.Is(lerr, context.Canceled) {
+			reportDaemonSweepError(stderr, "sleep-time consolidation state load: %v", lerr)
+		}
+		return
+	}
+	if !found {
+		state.LastGlobalEpoch = 0
+	}
+	hasNewEpochs := (globalEpoch - state.LastGlobalEpoch) >= minConsolidationEpochDelta
+	hasPending := false
+	if !hasNewEpochs {
+		pending, perr := store.ListUnadjudicatedProposals(ctx, "", 1, nowUnix)
+		if perr != nil {
+			if !errors.Is(perr, context.Canceled) {
+				reportDaemonSweepError(stderr, "sleep-time consolidation proposal check: %v", perr)
+			}
+			return
+		}
+		hasPending = len(pending) > 0
+	}
+	if !hasNewEpochs && !hasPending {
+		return
+	}
+
+	rep, cerr := d.srv.RunConsolidation(ctx, gate.ConsolidationRequest{})
+	if cerr != nil {
+		if !errors.Is(cerr, context.Canceled) {
+			reportDaemonSweepError(stderr, "sleep-time consolidation: %v", cerr)
+		}
+		return
+	}
+
+	nextEpoch := globalEpoch
+	if rep.GlobalEpoch > nextEpoch {
+		nextEpoch = rep.GlobalEpoch
+	}
+	saveCtx, saveCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer saveCancel()
+	if serr := store.SaveAppSettingJSON(saveCtx, consolidationStateSettingKey, sleepTimeConsolidationState{
+		LastGlobalEpoch: nextEpoch,
+		LastRunAt:       nowUnix,
+	}); serr != nil && !errors.Is(serr, context.Canceled) {
+		reportDaemonSweepError(stderr, "sleep-time consolidation state save: %v", serr)
+	}
+	log.Printf(
+		"daemon: sleep-time consolidation scope=%s global_epoch=%d proposals=%d applied=%d rejected=%d deferred=%d macros_mined=%d archived_items=%d archived_macros=%d purged_tombstones=%d",
+		rep.Scope,
+		nextEpoch,
+		rep.ReflectSummary.ProposalsInserted,
+		rep.Adjudication.Applied,
+		rep.Adjudication.Rejected,
+		rep.Adjudication.DeferredHuman+rep.Adjudication.DeferredDirty,
+		rep.MacrosMined,
+		len(rep.ArchivedItemIDs),
+		len(rep.ArchivedMacroIDs),
+		rep.PurgedTombstones,
+	)
 }
 
 func isGitRepoDir(dir string) bool {
@@ -530,6 +720,167 @@ func runDaemonFlowSweeps(
 					return
 				}
 			}
+		}
+	}
+	maybeRunIdleConsolidation(ctx, store, nowUnix, stderr, mergeDaemonSweepDeps(deps))
+}
+
+func newDaemonFlowRunTerminalHook(store *db.Store, stderr io.Writer) func(ctx context.Context, rv flow.RunView) {
+	return func(ctx context.Context, rv flow.RunView) {
+		if store == nil {
+			return
+		}
+		if rv.Status != "completed" && rv.Status != "failed" {
+			return
+		}
+		baseCtx := ctx
+		if baseCtx == nil {
+			baseCtx = context.Background()
+		}
+		epochCtx, cancel := context.WithTimeout(context.WithoutCancel(baseCtx), 5*time.Second)
+		defer cancel()
+
+		executed := 0
+		for _, n := range rv.Nodes {
+			if n.Status == "done" || n.Status == "failed" || n.Status == "infra_error" {
+				executed++
+			}
+		}
+		if executed == 0 {
+			cnt, cerr := store.CountExecutedFlowNodes(epochCtx, rv.ID)
+			if cerr != nil {
+				if !errors.Is(cerr, context.Canceled) {
+					reportDaemonSweepError(stderr, "flow run terminal count executed nodes %s: %v", rv.ID, cerr)
+				}
+				return
+			}
+			executed = cnt
+		}
+		if executed < 1 {
+			return
+		}
+
+		var primaryProjectID string
+		if rv.PrimaryProjectID != nil {
+			primaryProjectID = strings.TrimSpace(*rv.PrimaryProjectID)
+		}
+		var (
+			touchedPaths      []string
+			editedPaths       []string
+			executedCmds      []string
+			assistantParts    []string
+			threeStrikeOrRoll bool
+		)
+		workerSessionIDs := make([]string, 0, len(rv.Nodes))
+		seenWorker := make(map[string]bool, len(rv.Nodes))
+		for _, n := range rv.Nodes {
+			if n.ConsecutiveGateFailures >= 3 {
+				threeStrikeOrRoll = true
+			}
+			if n.Kind == flow.NodeKindExec {
+				if len(n.Argv) > 0 {
+					executedCmds = append(executedCmds, strings.Join(n.Argv, " "))
+				} else if ps := strings.TrimSpace(n.PromptSpec); ps != "" {
+					executedCmds = append(executedCmds, ps)
+				}
+			}
+			if ex := strings.TrimSpace(n.OutputExcerpt); ex != "" {
+				assistantParts = append(assistantParts, ex)
+			}
+			if n.WorkerSessionID != nil {
+				wsid := strings.TrimSpace(*n.WorkerSessionID)
+				if wsid != "" && !seenWorker[wsid] {
+					seenWorker[wsid] = true
+					workerSessionIDs = append(workerSessionIDs, wsid)
+				}
+			}
+		}
+
+		for _, wsid := range workerSessionIDs {
+			cmdRows, qerr := store.Reader().QueryContext(epochCtx,
+				`SELECT command_text FROM tool_command_log WHERE session_id = ?;`,
+				wsid,
+			)
+			if qerr != nil {
+				reportDaemonSweepError(stderr, "flow run terminal query commands %s/%s: %v", rv.ID, wsid, qerr)
+			} else {
+				for cmdRows.Next() {
+					var cmdText string
+					if serr := cmdRows.Scan(&cmdText); serr != nil {
+						reportDaemonSweepError(stderr, "flow run terminal scan commands %s/%s: %v", rv.ID, wsid, errors.Join(serr, cmdRows.Close()))
+						cmdRows = nil
+						break
+					}
+					if trimmed := strings.TrimSpace(cmdText); trimmed != "" {
+						executedCmds = append(executedCmds, trimmed)
+					}
+				}
+				if cmdRows != nil {
+					if jerr := errors.Join(cmdRows.Err(), cmdRows.Close()); jerr != nil {
+						reportDaemonSweepError(stderr, "flow run terminal iterate commands %s/%s: %v", rv.ID, wsid, jerr)
+					}
+				}
+			}
+
+			cpRows, cpErr := store.Reader().QueryContext(epochCtx,
+				`SELECT changed_files_text, verification_status FROM checkpoints WHERE session_id = ?;`,
+				wsid,
+			)
+			if cpErr != nil {
+				reportDaemonSweepError(stderr, "flow run terminal query checkpoints %s/%s: %v", rv.ID, wsid, cpErr)
+			} else {
+				for cpRows.Next() {
+					var changedText, verifStatus string
+					if serr := cpRows.Scan(&changedText, &verifStatus); serr != nil {
+						reportDaemonSweepError(stderr, "flow run terminal scan checkpoints %s/%s: %v", rv.ID, wsid, errors.Join(serr, cpRows.Close()))
+						cpRows = nil
+						break
+					}
+					if verifStatus == "rolled_back" {
+						threeStrikeOrRoll = true
+					}
+					for _, ln := range strings.Split(strings.ReplaceAll(changedText, "\r\n", "\n"), "\n") {
+						if f := strings.TrimSpace(ln); f != "" {
+							touchedPaths = append(touchedPaths, f)
+							editedPaths = append(editedPaths, f)
+						}
+					}
+				}
+				if cpRows != nil {
+					if jerr := errors.Join(cpRows.Err(), cpRows.Close()); jerr != nil {
+						reportDaemonSweepError(stderr, "flow run terminal iterate checkpoints %s/%s: %v", rv.ID, wsid, jerr)
+					}
+				}
+			}
+
+			var msgText string
+			if merr := store.Reader().QueryRowContext(epochCtx,
+				`SELECT summary_text FROM events WHERE session_id = ? AND kind = 'assistant_message' ORDER BY seq DESC LIMIT 1;`,
+				wsid,
+			).Scan(&msgText); merr == nil {
+				if trimmed := strings.TrimSpace(msgText); trimmed != "" {
+					assistantParts = append(assistantParts, trimmed)
+				}
+			} else if !errors.Is(merr, sql.ErrNoRows) {
+				reportDaemonSweepError(stderr, "flow run terminal query summary %s/%s: %v", rv.ID, wsid, merr)
+			}
+		}
+
+		nowUnix := time.Now().Unix()
+		if rv.FinishedAt != nil && *rv.FinishedAt > 0 {
+			nowUnix = *rv.FinishedAt
+		}
+		if _, err := gate.AdvanceActivityEpochAndUsage(epochCtx, store, gate.ActivityEpochInput{
+			ProjectID:         primaryProjectID,
+			TouchedPaths:      touchedPaths,
+			EditedPaths:       editedPaths,
+			ExecutedCommands:  executedCmds,
+			AssistantText:     strings.Join(assistantParts, "\n"),
+			Succeeded:         rv.Status == "completed" && !threeStrikeOrRoll,
+			ThreeStrikeOrRoll: threeStrikeOrRoll,
+			NowUnix:           nowUnix,
+		}); err != nil && !errors.Is(err, context.Canceled) {
+			reportDaemonSweepError(stderr, "flow run terminal epoch advance %s: %v", rv.ID, err)
 		}
 	}
 }
@@ -672,6 +1023,11 @@ func sweepExpiredFlowSessionsWithTTL(
 		if strings.TrimSpace(runtimeDir) != "" {
 			if cerr := knowledge.CleanupTrialSkills(runtimeDir, sess.ID); cerr != nil && !errors.Is(cerr, knowledge.ErrInvalidTrialInput) {
 				errs = append(errs, fmt.Errorf("daemon: cleanup trial skills %s: %w", sess.ID, cerr))
+			}
+			if addDir, _ := acp.SessionSkillsAddDir(runtimeDir, sess.ID); addDir != "" {
+				if rerr := removeReadOnlyDirTree(addDir); rerr != nil {
+					errs = append(errs, fmt.Errorf("daemon: cleanup session skills dir %s: %w", sess.ID, rerr))
+				}
 			}
 		}
 
