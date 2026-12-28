@@ -3301,6 +3301,225 @@ stop_verify_nudge_enabled = false
 	})
 }
 
+func TestLearningAdjudicatorOverridesAndValidation(t *testing.T) {
+	dir := isolateXDGEnv(t)
+	examplesDir := filepath.Join(repoRootDir(t), "examples")
+	examplesModelsDir := filepath.Join(examplesDir, "models")
+
+	t.Run("partial merge trimming and case-insensitive effort normalization", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+			mutate  func(*LearningConfig)
+		}{
+			{"only engine trimmed", "[learning]\nadjudicator_engine = \"  opencode-acp \t \"\n", func(l *LearningConfig) { l.AdjudicatorEngine = "opencode-acp" }},
+			{"only model trimmed", "[learning]\nadjudicator_model = \" \t synth-judge-v2  \"\n", func(l *LearningConfig) { l.AdjudicatorModel = "synth-judge-v2" }},
+			{"effort XHIGH normalized", "[learning]\nadjudicator_effort = \"  XHIGH  \"\n", func(l *LearningConfig) { l.AdjudicatorEffort = "xhigh" }},
+			{"effort LoW normalized", "[learning]\nadjudicator_effort = \"\tLoW\t\"\n", func(l *LearningConfig) { l.AdjudicatorEffort = "low" }},
+			{"effort Medium normalized", "[learning]\nadjudicator_effort = \" Medium \"\n", func(l *LearningConfig) { l.AdjudicatorEffort = "medium" }},
+			{"effort HiGh normalized", "[learning]\nadjudicator_effort = \"HiGh\"\n", func(l *LearningConfig) { l.AdjudicatorEffort = "high" }},
+			{"whitespace-only clears to empty", "[learning]\nadjudicator_engine = \"  \t \"\nadjudicator_model = \"   \"\nadjudicator_effort = \"\t \"\n", func(_ *LearningConfig) {}},
+			{
+				"all adjudicator overrides with partial scalar",
+				"[learning]\nauto_approve_min_score = 90\nadjudicator_engine = \" agy-acp \"\nadjudicator_model = \" synth-judge-v3 \"\nadjudicator_effort = \" XHIGH \"\n",
+				func(l *LearningConfig) {
+					l.AutoApproveMinScore = 90
+					l.AdjudicatorEngine = "agy-acp"
+					l.AdjudicatorModel = "synth-judge-v3"
+					l.AdjudicatorEffort = "xhigh"
+				},
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, "adj-partial-"+strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+				cfg, err := LoadDaemonConfig(p)
+				if err != nil {
+					t.Fatalf("LoadDaemonConfig(%s): %v", tc.name, err)
+				}
+				want := DefaultLearningConfig()
+				tc.mutate(&want)
+				if cfg.Learning != want {
+					t.Fatalf("cfg.Learning = %+v, want %+v", cfg.Learning, want)
+				}
+			})
+		}
+
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		writeTempFile(t, cfgDir, "config.toml", "[learning]\nadjudicator_engine = \" opencode-acp \"\nadjudicator_model = \" synth-judge-v1 \"\nadjudicator_effort = \" XHIGH \"\n")
+		bundle, err := LoadConfigBundle(cfgDir, examplesModelsDir)
+		if err != nil {
+			t.Fatalf("LoadConfigBundle valid adjudicator overrides: %v", err)
+		}
+		wantBundle := DefaultLearningConfig()
+		wantBundle.AdjudicatorEngine = "opencode-acp"
+		wantBundle.AdjudicatorModel = "synth-judge-v1"
+		wantBundle.AdjudicatorEffort = "xhigh"
+		if bundle.Daemon.Learning != wantBundle {
+			t.Fatalf("bundle.Daemon.Learning = %+v, want %+v", bundle.Daemon.Learning, wantBundle)
+		}
+		if rev := bundle.Routing.Roles[RoleReviewer]; rev.Engine != "agy-acp" || rev.Model != "gemini-2.5-pro" {
+			t.Fatalf("reviewer binding unexpectedly modified: %+v", rev)
+		}
+	})
+
+	t.Run("invalid adjudicator_effort rejected", func(t *testing.T) {
+		badEfforts := []struct {
+			name    string
+			val     string
+			tomlLit string
+		}{
+			{"ultra", "ultra", `"ultra"`},
+			{"max", "max", `"max"`},
+			{"none", "none", `"none"`},
+			{"x-high", "x-high", `"x-high"`},
+			{"trailing LF", "xhigh\n", `"xhigh\n"`},
+			{"CR", "high\r", `"high\r"`},
+			{"NUL", "low\x00", `"low\u0000"`},
+			{"u2028", "medium\u2028", `"medium\u2028"`},
+			{"u2029", "high\u2029", `"high\u2029"`},
+			{"ESC", "high\x1b", `"high\u001b"`},
+		}
+		for _, tc := range badEfforts {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, "adj-bad-effort-"+strings.ReplaceAll(tc.name, " ", "_")+".toml",
+					fmt.Sprintf("[learning]\nadjudicator_effort = %s\n", tc.tomlLit))
+				if _, err := LoadDaemonConfig(p); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "learning.adjudicator_effort") {
+					t.Fatalf("LoadDaemonConfig(%s) err = %v, want ErrInvalidConfig mentioning learning.adjudicator_effort", tc.name, err)
+				}
+				dc, _, _ := minimalValidBundle(t)
+				dc.Learning = DefaultLearningConfig()
+				dc.Learning.AdjudicatorEffort = tc.val
+				if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "learning.adjudicator_effort") {
+					t.Fatalf("ValidateDaemonConfig(%s) err = %v, want ErrInvalidConfig mentioning learning.adjudicator_effort", tc.name, err)
+				}
+			})
+		}
+
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		writeTempFile(t, cfgDir, "config.toml", "[learning]\nadjudicator_effort = \"ultra\"\n")
+		if _, err := LoadConfigBundle(cfgDir, examplesModelsDir); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "learning.adjudicator_effort") {
+			t.Fatalf("LoadConfigBundle(adjudicator_effort=ultra) err = %v, want ErrInvalidConfig mentioning learning.adjudicator_effort", err)
+		}
+	})
+
+	t.Run("control characters and newlines in adjudicator_engine and adjudicator_model rejected", func(t *testing.T) {
+		badValues := []struct {
+			name    string
+			val     string
+			tomlLit string
+		}{
+			{"LF", "synth\nval", `"synth\nval"`},
+			{"trailing LF", "synth-val\n", `"synth-val\n"`},
+			{"CR", "synth\rval", `"synth\rval"`},
+			{"NUL", "synth\x00val", `"synth\u0000val"`},
+			{"BEL", "synth\x07val", `"synth\u0007val"`},
+			{"ESC", "synth\x1bval", `"synth\u001bval"`},
+			{"embedded tab", "synth\tval", `"synth\tval"`},
+			{"u2028", "synth\u2028val", `"synth\u2028val"`},
+			{"u2029", "synth\u2029val", `"synth\u2029val"`},
+		}
+		fields := []struct {
+			tomlKey    string
+			wantSubstr string
+			set        func(*LearningConfig, string)
+		}{
+			{"adjudicator_engine", "learning.adjudicator_engine", func(l *LearningConfig, v string) { l.AdjudicatorEngine = v }},
+			{"adjudicator_model", "learning.adjudicator_model", func(l *LearningConfig, v string) { l.AdjudicatorModel = v }},
+		}
+		for _, field := range fields {
+			for _, tc := range badValues {
+				name := field.tomlKey + "/" + tc.name
+				t.Run(name, func(t *testing.T) {
+					p := writeTempFile(t, dir, "adj-ctrl-"+field.tomlKey+"-"+strings.ReplaceAll(tc.name, " ", "_")+".toml",
+						fmt.Sprintf("[learning]\n%s = %s\n", field.tomlKey, tc.tomlLit))
+					if _, err := LoadDaemonConfig(p); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), field.wantSubstr) {
+						t.Fatalf("LoadDaemonConfig(%s) err = %v, want ErrInvalidConfig mentioning %s", name, err, field.wantSubstr)
+					}
+					dc, _, _ := minimalValidBundle(t)
+					dc.Learning = DefaultLearningConfig()
+					field.set(&dc.Learning, tc.val)
+					if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), field.wantSubstr) {
+						t.Fatalf("ValidateDaemonConfig(%s) err = %v, want ErrInvalidConfig mentioning %s", name, err, field.wantSubstr)
+					}
+				})
+			}
+			t.Run(field.tomlKey+"/untrimmed whitespace in ValidateDaemonConfig", func(t *testing.T) {
+				dc, _, _ := minimalValidBundle(t)
+				dc.Learning = DefaultLearningConfig()
+				field.set(&dc.Learning, " synth-untrimmed ")
+				if err := ValidateDaemonConfig(&dc); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), field.wantSubstr) {
+					t.Fatalf("ValidateDaemonConfig(%s untrimmed) err = %v, want ErrInvalidConfig mentioning %s", field.tomlKey, err, field.wantSubstr)
+				}
+			})
+		}
+	})
+
+	t.Run("LoadConfigBundle rejects unknown adjudicator_engine", func(t *testing.T) {
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		writeTempFile(t, cfgDir, "config.toml", "[learning]\nadjudicator_engine = \"nonexistent-acp\"\nadjudicator_model = \"synth-judge-v1\"\nadjudicator_effort = \"high\"\n")
+		_, err := LoadConfigBundle(cfgDir, examplesModelsDir)
+		if !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "learning.adjudicator_engine") || !strings.Contains(err.Error(), "nonexistent-acp") {
+			t.Fatalf("LoadConfigBundle(unknown adjudicator_engine) err = %v, want ErrInvalidConfig mentioning learning.adjudicator_engine and nonexistent-acp", err)
+		}
+	})
+
+	t.Run("LoadConfigBundle rejects adjudicator_model matching disallow_models", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			disallow string
+			model    string
+		}{
+			{"prefix glob match", `["restricted-*"]`, "restricted-judge-v1"},
+			{"slash globstar match", `["vendor/**/blocked-*"]`, "vendor/tier2/blocked-large"},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cfgDir := t.TempDir()
+				copyExamplesBundle(t, examplesDir, cfgDir)
+				writeTempFile(t, cfgDir, "config.toml", fmt.Sprintf("[learning]\nadjudicator_engine = \"agy-acp\"\nadjudicator_model = %q\nadjudicator_effort = \"xhigh\"\n", tc.model))
+				routingBytes, err := os.ReadFile(filepath.Join(cfgDir, "routing.toml"))
+				if err != nil {
+					t.Fatalf("read routing.toml: %v", err)
+				}
+				updatedRouting := strings.Replace(string(routingBytes), "disallow_models = []", "disallow_models = "+tc.disallow, 1)
+				if updatedRouting == string(routingBytes) {
+					t.Fatal("failed to replace disallow_models in examples routing.toml")
+				}
+				writeTempFile(t, cfgDir, "routing.toml", updatedRouting)
+				_, err = LoadConfigBundle(cfgDir, examplesModelsDir)
+				if !errors.Is(err, ErrDisallowedModel) || !strings.Contains(err.Error(), "learning.adjudicator_model") || !strings.Contains(err.Error(), tc.model) {
+					t.Fatalf("LoadConfigBundle(%s) err = %v, want ErrDisallowedModel mentioning learning.adjudicator_model and %q", tc.name, err, tc.model)
+				}
+			})
+		}
+
+		// Positive control: non-matching adjudicator_model under disallow_models succeeds.
+		cfgDir := t.TempDir()
+		copyExamplesBundle(t, examplesDir, cfgDir)
+		writeTempFile(t, cfgDir, "config.toml", "[learning]\nadjudicator_engine = \"agy-acp\"\nadjudicator_model = \"allowed-judge-v1\"\nadjudicator_effort = \"xhigh\"\n")
+		routingBytes, err := os.ReadFile(filepath.Join(cfgDir, "routing.toml"))
+		if err != nil {
+			t.Fatalf("read routing.toml: %v", err)
+		}
+		updatedRouting := strings.Replace(string(routingBytes), "disallow_models = []", `disallow_models = ["restricted-*"]`, 1)
+		if updatedRouting == string(routingBytes) {
+			t.Fatal("failed to replace disallow_models in examples routing.toml")
+		}
+		writeTempFile(t, cfgDir, "routing.toml", updatedRouting)
+		bundle, err := LoadConfigBundle(cfgDir, examplesModelsDir)
+		if err != nil {
+			t.Fatalf("LoadConfigBundle(allowed adjudicator_model): %v", err)
+		}
+		if bundle.Daemon.Learning.AdjudicatorModel != "allowed-judge-v1" || bundle.Daemon.Learning.AdjudicatorEffort != "xhigh" {
+			t.Fatalf("unexpected bundle learning config: %+v", bundle.Daemon.Learning)
+		}
+	})
+}
+
 func TestUserSettingsLearningDefaultsAndLegacyJSON(t *testing.T) {
 	t.Run("DefaultUserSettings sets learning defaults", func(t *testing.T) {
 		got := DefaultUserSettings()

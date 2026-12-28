@@ -60,6 +60,11 @@ checkpoint_retention_days = 7
 desktop_enabled = false
 desktop_command = "notify-send"
 
+[learning]
+adjudicator_engine = "agy-acp"
+adjudicator_model = "gemini-4-neon"
+adjudicator_effort = "xhigh"
+
 [[projects]]
 id = "pale-flint"
 monogram = "PF"
