@@ -14627,6 +14627,7 @@ func TestEmbeddedSPALearningLoopEpochsMacrosAndSettings(t *testing.T) {
 	}
 	for _, wantEndpoint := range []string{
 		"/api/v1/ops/consolidate",
+		"/api/v1/ops/consolidate/status",
 		"/api/v1/ops/knowledge-items",
 		"/api/v1/ops/macros",
 		"/pin",
@@ -14640,7 +14641,12 @@ func TestEmbeddedSPALearningLoopEpochsMacrosAndSettings(t *testing.T) {
 	for _, wantKey := range []string{
 		"knowledge.epoch.pill",
 		"knowledge.consolidate_now",
+		"knowledge.consolidating",
+		"knowledge.consolidate_started",
+		"knowledge.consolidate_already_running",
+		"knowledge.consolidating_batch",
 		"knowledge.consolidate_done_toast",
+		"knowledge.consolidate_failed",
 		"knowledge.adjudication.auto_applied",
 		"knowledge.adjudication.critic_pass",
 		"knowledge.adjudication.deferred_dirty",
@@ -14710,6 +14716,7 @@ function makeEl(id, tag = 'div') {
     setAttribute(k, v) { attrs.set(k, String(v)); },
     getAttribute(k) { return attrs.has(k) ? attrs.get(k) : null; },
     hasAttribute(k) { return attrs.has(k); },
+    removeAttribute(k) { attrs.delete(k); },
     addEventListener(ev, fn) { elListeners[ev] = elListeners[ev] || []; elListeners[ev].push(fn); },
     removeEventListener() {}, focus() {}, select() {}, click() {},
     contains(other) { return other === this; },
@@ -14720,8 +14727,16 @@ function makeEl(id, tag = 'div') {
 }
 const elements = new Map();
 const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
+const toastWrites = [];
+let toastHTML = '';
+Object.defineProperty(getEl('toast'), 'innerHTML', {
+  get() { return toastHTML; },
+  set(v) { toastHTML = String(v); toastWrites.push(toastHTML); }
+});
 const listeners = {};
 const calls = [];
+const wsInstances = [];
+let liveConsolidateBtns = [];
 const hashHistory = [];
 const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '' };
 const cloneObj = (o) => JSON.parse(JSON.stringify(o));
@@ -14729,6 +14744,8 @@ const cloneObj = (o) => JSON.parse(JSON.stringify(o));
 const backend = {
   epoch: 12,
   globalEpoch: 12,
+  consolidationJobSeq: 0,
+  consolidationStatus: { status: 'idle' },
   settingsRevision: 1,
   failNextSettingsPatch: false,
   settings: {
@@ -14801,11 +14818,21 @@ const makeResp = (status, obj) => ({
   text: async () => JSON.stringify(obj)
 });
 
+class FakeWS {
+  constructor(url) { this.url = url; this.readyState = 1; this.handlers = {}; wsInstances.push(this); }
+  addEventListener(ev, fn) { this.handlers[ev] = this.handlers[ev] || []; this.handlers[ev].push(fn); }
+  emit(ev, payload) { (this.handlers[ev] || []).forEach(fn => fn(payload)); }
+  close() { this.readyState = 3; }
+}
+FakeWS.CONNECTING = 0;
+FakeWS.OPEN = 1;
+FakeWS.CLOSED = 3;
+
 const ctx = {
   console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
   localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
   navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
-  WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+  WebSocket: FakeWS,
   IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
   setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
   fetch: async (url, opts) => {
@@ -14844,7 +14871,32 @@ const ctx = {
         rules: [], skills: [], lint: { errors: [], warnings: [] }, flags: { stale_terms: [], grandfathered_skills: [] }
       });
     }
+    if (url === '/api/v1/ops/consolidate/status' && method === 'GET') {
+      return makeResp(200, cloneObj(backend.consolidationStatus));
+    }
     if (url === '/api/v1/ops/consolidate' && method === 'POST') {
+      if (parsedBody && parsedBody.async) {
+        if (backend.consolidationStatus && backend.consolidationStatus.status === 'running') {
+          return makeResp(202, Object.assign({}, cloneObj(backend.consolidationStatus), { already_running: true }));
+        }
+        backend.consolidationJobSeq++;
+        const jobId = 'cons-job-' + backend.consolidationJobSeq;
+        const pid = String((parsedBody && parsedBody.project_id) || '');
+        const nowTs = 1700001000 + backend.consolidationJobSeq * 100;
+        backend.consolidationStatus = {
+          job_id: jobId,
+          status: 'running',
+          project_id: pid,
+          scope: pid ? ('project:' + pid) : 'all',
+          dry_run: Boolean(parsedBody && parsedBody.dry_run),
+          phase: 'orient',
+          batch: 0,
+          total_batches: 5,
+          started_at: nowTs,
+          updated_at: nowTs
+        };
+        return makeResp(202, cloneObj(backend.consolidationStatus));
+      }
       backend.epoch++;
       backend.globalEpoch = backend.epoch;
       return makeResp(200, {
@@ -14931,7 +14983,7 @@ const ctx = {
     documentElement: makeEl('html', 'html'),
     body: { classList: makeClassList() },
     getElementById: getEl,
-    querySelectorAll: () => [],
+    querySelectorAll: (sel) => (sel === '.ops-consolidate-btn' ? liveConsolidateBtns : []),
     addEventListener: (ev, fn) => { listeners[ev] = listeners[ev] || []; listeners[ev].push(fn); }
   },
   window: {
@@ -14953,18 +15005,31 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   const clickAction = (dataset, extraTarget) => clickHandlers.forEach(fn => fn({
     target: { closest: (sel) => sel === '[data-action]' ? Object.assign({ dataset }, extraTarget || {}) : null }
   }));
+  const emitConsolidationWS = (statusObj) => {
+    const ws = wsInstances[wsInstances.length - 1];
+    assert(ws, 'active WebSocket instance exists for consolidation_updated');
+    ws.emit('message', {
+      data: JSON.stringify({
+        type: 'event',
+        seq: 0,
+        kind: 'consolidation_updated',
+        payload: JSON.stringify(statusObj)
+      })
+    });
+  };
 
-  // 1. Activate Knowledge view -> fetches active/archived knowledge-items & macros, displays Epoch #12 pill, Consolidate Now, ZERO <select>.
+  // 1. Activate Knowledge view -> fetches active/archived knowledge-items, macros & consolidate status, displays Epoch #12 pill, Consolidate Now, ZERO <select>.
   AceLab.switchView('knowledge');
   await flush(16);
   assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active'), 'fetches active knowledge items');
   assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=archived'), 'fetches archived knowledge items');
   assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active'), 'fetches active macros');
   assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=archived'), 'fetches archived macros');
+  assert(calls.some(c => c.method === 'GET' && c.url === '/api/v1/ops/consolidate/status'), 'fetches consolidation status on view activation');
 
   let kh = getEl('knowledge-host').innerHTML;
   assert(kh.includes('id="knowledge-epoch-pill"') && kh.includes('Epoch #12'), 'Knowledge header shows Epoch #12 pill');
-  assert(kh.includes('data-action="ops-consolidate"') && kh.includes('Consolidate Now'), 'Knowledge header shows Consolidate Now button');
+  assert(kh.includes('data-action="ops-consolidate"') && !kh.includes('data-action="ops-consolidate" disabled') && kh.includes('Consolidate Now'), 'Knowledge header shows enabled Consolidate Now button');
   assert(!/<select\b/i.test(kh), 'Knowledge Proposals view has zero <select> tags');
 
   // 2. Proposal adjudication badges & XSS-escaped rationale (view All statuses).
@@ -14978,16 +15043,134 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert(kh.includes('Adjudication rationale') && kh.includes('Verified invariant &lt;script&gt;xss&lt;/script&gt;') && !kh.includes('<script>xss</script>'), 'renders XSS-escaped adjudication rationale');
   assert(kh.includes('dirty_worktree') && kh.includes('Wait for clean git tree'), 'renders deferred guard reason & rationale');
 
-  // 3. Consolidate Now calls POST /api/v1/ops/consolidate {project_id, dry_run:false}, updates Epoch #13, shows toast, refreshes Ops/Knowledge.
+  // 3. Async Consolidate Now lifecycle: 202 start, WS running batch progress, WS completion + dedup + refresh, stale guard.
+  const toastCountBeforeStart = toastWrites.length;
   const opsBeforeConsolidate = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const knowledgeBeforeConsolidate = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const activeItemsBeforeConsolidate = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const activeMacrosBeforeConsolidate = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+
+  // 3a. Clicking Consolidate Now posts {project_id:'', dry_run:false, async:true}, disables button with running label, and shows started toast.
   clickAction({ action: 'ops-consolidate' });
   await flush(16);
   const consCalls = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/consolidate');
   assert.strictEqual(consCalls.length, 1, 'Consolidate Now posts once to /api/v1/ops/consolidate');
-  assert.deepStrictEqual(consCalls[0].body, { project_id: '', dry_run: false }, 'Consolidate Now sends exact {project_id, dry_run} payload');
-  assert(getEl('toast').innerHTML.includes('Epoch #13') && getEl('toast').innerHTML.includes('2 applied'), 'Consolidate toast summarizes epoch and counts');
-  assert(getEl('knowledge-host').innerHTML.includes('Epoch #13'), 'Epoch pill updated to Epoch #13 after consolidate');
-  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsBeforeConsolidate + 1, 'Consolidate refreshes Ops list');
+  assert.deepStrictEqual(consCalls[0].body, { project_id: '', dry_run: false, async: true }, 'Consolidate Now sends exact {project_id, dry_run, async:true} payload');
+  assert.strictEqual(AceLab.isConsolidationRunning(), true, 'isConsolidationRunning() is true after 202 running response');
+  kh = getEl('knowledge-host').innerHTML;
+  assert(kh.includes('data-action="ops-consolidate" disabled'), 'Consolidate button is disabled while async job is running');
+  assert(kh.includes('<span>Consolidating…</span>'), 'Consolidate button displays running label after 202 start');
+  assert.strictEqual(toastWrites.length, toastCountBeforeStart + 1, '202 async start writes exactly 1 started toast');
+  assert(getEl('toast').innerHTML.includes('Consolidation started in background') && !getEl('toast').classList.contains('err'), '202 async start shows non-error started toast');
+  assert(kh.includes('Epoch #12'), 'Epoch remains #12 until consolidation completes');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsBeforeConsolidate, '202 async start does not prematurely refresh Ops');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeBeforeConsolidate, '202 async start does not prematurely refresh Knowledge');
+
+  // Negative check: clicking Consolidate Now again while running sends 0 duplicate POST requests.
+  clickAction({ action: 'ops-consolidate' });
+  await flush(8);
+  assert.strictEqual(calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/consolidate').length, 1, 'duplicate click while running sends 0 extra POST /api/v1/ops/consolidate requests');
+
+  // 3b. WS consolidation_updated (running, batch 2/5) updates button label to show (2/5) without extra toasts.
+  const toastCountBeforeProgress = toastWrites.length;
+  const runningBatch2 = {
+    job_id: 'cons-job-1', status: 'running', project_id: '', scope: 'all', dry_run: false,
+    phase: 'adjudicate', batch: 2, total_batches: 5, inspected: 10, approved: 1, rejected: 1, deferred: 0,
+    started_at: 1700001100, updated_at: 1700001105
+  };
+  backend.consolidationStatus = cloneObj(runningBatch2);
+  emitConsolidationWS(runningBatch2);
+  await flush(10);
+  assert.strictEqual(AceLab.formatConsolidateButtonLabel(), 'Consolidating (2/5)…', 'formatConsolidateButtonLabel() formats batch progress (2/5)');
+  kh = getEl('knowledge-host').innerHTML;
+  assert(kh.includes('data-action="ops-consolidate" disabled') && kh.includes('<span>Consolidating (2/5)…</span>'), 'WS running batch 2/5 updates rendered button label to Consolidating (2/5)…');
+  assert.strictEqual(toastWrites.length, toastCountBeforeProgress, 'WS running progress emits 0 new toasts');
+
+  // Out-of-order older WS batch frame is ignored and does not regress progress label.
+  emitConsolidationWS({
+    job_id: 'cons-job-1', status: 'running', project_id: '', scope: 'all', dry_run: false,
+    phase: 'adjudicate', batch: 1, total_batches: 5, started_at: 1700001100, updated_at: 1700001102
+  });
+  await flush(6);
+  assert.strictEqual(AceLab.formatConsolidateButtonLabel(), 'Consolidating (2/5)…', 'stale older WS running frame does not regress batch (2/5)');
+
+  // In-place DOM button patch path updates mounted .ops-consolidate-btn button directly.
+  const liveBtnSpan = makeEl('live-cons-span', 'span');
+  const liveBtn = makeEl('live-cons-btn', 'button');
+  liveBtn.querySelector = (sel) => (sel === 'span' ? liveBtnSpan : null);
+  liveConsolidateBtns = [liveBtn];
+  const runningBatch3 = Object.assign({}, runningBatch2, { batch: 3, updated_at: 1700001108 });
+  backend.consolidationStatus = cloneObj(runningBatch3);
+  emitConsolidationWS(runningBatch3);
+  await flush(6);
+  assert.strictEqual(liveBtn.disabled, true, 'in-place WS running update keeps button disabled');
+  assert.strictEqual(liveBtn.hasAttribute('disabled'), true, 'in-place WS running update sets disabled attribute');
+  assert.strictEqual(liveBtnSpan.textContent, 'Consolidating (3/5)…', 'in-place WS running update sets span label to (3/5)');
+
+  // 3c. WS consolidation_updated (completed) updates epoch, re-enables button, shows completion toast, and refreshes knowledge data.
+  const toastCountBeforeComplete = toastWrites.length;
+  backend.epoch = 13;
+  backend.globalEpoch = 13;
+  const completedJob1 = {
+    job_id: 'cons-job-1', status: 'completed', project_id: '', scope: 'all', dry_run: false,
+    phase: 'done', batch: 5, total_batches: 5, inspected: 25, approved: 2, rejected: 1, deferred: 1,
+    started_at: 1700001100, updated_at: 1700001120, finished_at: 1700001120,
+    result: {
+      epoch: 13, global_epoch: 13, proposals_created: 1, approved: 2, rejected: 1, deferred: 1,
+      macros_synthesized: 1, items_archived: 1, revived: 0
+    }
+  };
+  backend.consolidationStatus = cloneObj(completedJob1);
+  emitConsolidationWS(completedJob1);
+  await flush(16);
+  assert.strictEqual(AceLab.isConsolidationRunning(), false, 'isConsolidationRunning() is false after WS completed');
+  assert.strictEqual(AceLab.state.knowledgeEpoch, 13, 'state.knowledgeEpoch updated to 13 on WS completed');
+  assert.strictEqual(getEl('knowledge-epoch-pill').textContent, 'Epoch #13', 'in-place knowledge epoch pill updated to Epoch #13');
+  assert.strictEqual(getEl('knowledge-epoch-pill').getAttribute('data-epoch'), '13', 'in-place knowledge epoch pill data-epoch updated to 13');
+  assert.strictEqual(liveBtn.disabled, false, 'in-place button re-enabled on WS completed');
+  assert.strictEqual(liveBtn.hasAttribute('disabled'), false, 'in-place button disabled attribute removed on WS completed');
+  assert.strictEqual(liveBtnSpan.textContent, 'Consolidate Now', 'in-place button label restored to Consolidate Now');
+  liveConsolidateBtns = [];
+  kh = getEl('knowledge-host').innerHTML;
+  assert(kh.includes('Epoch #13'), 'Knowledge view epoch pill updated to Epoch #13 after WS completion');
+  assert(kh.includes('data-action="ops-consolidate"') && !kh.includes('data-action="ops-consolidate" disabled') && kh.includes('<span>Consolidate Now</span>'), 'Consolidate button re-enabled in rendered HTML after WS completion');
+  assert.strictEqual(toastWrites.length, toastCountBeforeComplete + 1, 'WS completion writes exactly 1 completion toast');
+  assert(
+    getEl('toast').innerHTML.includes('Epoch #13') &&
+    getEl('toast').innerHTML.includes('2 applied') &&
+    getEl('toast').innerHTML.includes('1 rejected') &&
+    getEl('toast').innerHTML.includes('1 deferred') &&
+    getEl('toast').innerHTML.includes('1 macros') &&
+    getEl('toast').innerHTML.includes('1 archived') &&
+    !getEl('toast').classList.contains('err'),
+    'WS completion toast summarizes epoch and exact counts'
+  );
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsBeforeConsolidate + 1, 'WS completion refreshes Ops list');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeBeforeConsolidate + 1, 'WS completion refreshes Knowledge proposals/facts');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, activeItemsBeforeConsolidate + 1, 'WS completion refreshes active knowledge items');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, activeMacrosBeforeConsolidate + 1, 'WS completion refreshes active macros');
+
+  // 3d. Repeated WS completed frame for the same job_id deduplicates completion toast & knowledge refresh; stale running frame is rejected.
+  const toastCountAfterFirstComplete = toastWrites.length;
+  const opsAfterFirstComplete = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length;
+  const knowledgeAfterFirstComplete = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length;
+  const itemsAfterFirstComplete = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length;
+  const macrosAfterFirstComplete = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length;
+  emitConsolidationWS(completedJob1);
+  await flush(14);
+  assert.strictEqual(toastWrites.length, toastCountAfterFirstComplete, 'duplicate WS completed frame for same job_id emits 0 duplicate toasts');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops').length, opsAfterFirstComplete, 'duplicate WS completed frame fires 0 redundant Ops fetches');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/knowledge').length, knowledgeAfterFirstComplete, 'duplicate WS completed frame fires 0 redundant Knowledge fetches');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/knowledge-items?project_id=&status=active').length, itemsAfterFirstComplete, 'duplicate WS completed frame fires 0 redundant knowledge-items fetches');
+  assert.strictEqual(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/macros?project_id=&status=active').length, macrosAfterFirstComplete, 'duplicate WS completed frame fires 0 redundant macros fetches');
+
+  emitConsolidationWS({
+    job_id: 'cons-job-1', status: 'running', project_id: '', scope: 'all', dry_run: false,
+    phase: 'adjudicate', batch: 4, total_batches: 5, started_at: 1700001100, updated_at: 1700001125
+  });
+  await flush(8);
+  assert.strictEqual(AceLab.isConsolidationRunning(), false, 'stale running WS frame after completed same job_id does not re-disable button');
+  assert.strictEqual(AceLab.state.consolidationStatus.status, 'completed', 'terminal completed status is preserved against late running frame');
 
   // 4. Facts subtab: Active Knowledge Items stats + Pin/Unpin/Archive + Archived Knowledge restore drawer.
   clickAction({ action: 'knowledge-subtab', subtab: 'facts' });
@@ -15176,7 +15359,30 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   clickAction({ action: 'ops-consolidate' });
   await flush(14);
   const scopedConsCalls = calls.filter(c => c.method === 'POST' && c.url === '/api/v1/ops/consolidate');
-  assert.deepStrictEqual(scopedConsCalls[scopedConsCalls.length - 1].body, { project_id: 'proj-alpha', dry_run: false }, 'Scoped Consolidate Now sends exact {project_id:"proj-alpha", dry_run:false}');
+  assert.deepStrictEqual(scopedConsCalls[scopedConsCalls.length - 1].body, { project_id: 'proj-alpha', dry_run: false, async: true }, 'Scoped Consolidate Now sends exact {project_id:"proj-alpha", dry_run:false, async:true}');
+  assert(getEl('toast').innerHTML.includes('バックグラウンドで統合を開始しました'), 'Scoped JA Consolidate Now shows JA started toast');
+  assert(getEl('knowledge-host').innerHTML.includes('data-action="ops-consolidate" disabled') && getEl('knowledge-host').innerHTML.includes('<span>統合中…</span>'), 'Scoped JA Consolidate Now disables button with JA running label');
+  emitConsolidationWS({
+    job_id: 'cons-job-2', status: 'running', project_id: 'proj-alpha', scope: 'project:proj-alpha', dry_run: false,
+    phase: 'adjudicate', batch: 2, total_batches: 5, started_at: 1700001200, updated_at: 1700001205
+  });
+  await flush(10);
+  assert(getEl('knowledge-host').innerHTML.includes('<span>統合中 (2/5)…</span>'), 'Scoped JA WS progress renders JA batch label (2/5)');
+  backend.epoch = 14;
+  backend.globalEpoch = 14;
+  const completedJob2 = {
+    job_id: 'cons-job-2', status: 'completed', project_id: 'proj-alpha', scope: 'project:proj-alpha', dry_run: false,
+    phase: 'done', batch: 5, total_batches: 5, started_at: 1700001200, updated_at: 1700001215, finished_at: 1700001215,
+    result: {
+      epoch: 14, global_epoch: 14, proposals_created: 0, approved: 1, rejected: 0, deferred: 0,
+      macros_synthesized: 0, items_archived: 0, revived: 0
+    }
+  };
+  backend.consolidationStatus = cloneObj(completedJob2);
+  emitConsolidationWS(completedJob2);
+  await flush(14);
+  assert(getEl('toast').innerHTML.includes('統合完了 (エポック #14)'), 'Scoped JA WS completion shows JA completion toast');
+  assert(!getEl('knowledge-host').innerHTML.includes('data-action="ops-consolidate" disabled') && getEl('knowledge-host').innerHTML.includes('<span>今すぐ統合</span>'), 'Scoped JA WS completion re-enables button');
   clickAction({ action: 'knowledge-set-scope', projectId: '' });
   await flush(14);
 
@@ -15198,7 +15404,7 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
       console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
       localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
       navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
-      WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+      WebSocket: class FakeBootWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
       IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
       setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
       fetch: ctx.fetch,
@@ -15220,7 +15426,7 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
     };
     vm.createContext(bootCtx);
     for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), bootCtx, { filename: sp });
-    await flush(16);
+    await flush(18);
     return { AceLab: bootCtx.window.AceLab, getEl: bootGetEl, hashHistory: bootHashes };
   }
 
@@ -15232,6 +15438,30 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
 
   const invalidBoot = await bootWithHash('#knowledge/bogus');
   assert.strictEqual(invalidBoot.AceLab.state.view, 'chat', 'invalid hash #knowledge/bogus falls back cleanly to chat');
+
+  // 10. View reload hydration: GET /api/v1/ops/consolidate/status returning running (1/5) restores disabled running button state on Knowledge and Tasks/Ops reloads.
+  backend.settings.ui_language = 'en';
+  backend.consolidationStatus = {
+    job_id: 'cons-job-reload', status: 'running', project_id: '', scope: 'all', dry_run: false,
+    phase: 'adjudicate', batch: 1, total_batches: 5, inspected: 5, approved: 1, rejected: 0, deferred: 0,
+    started_at: 1700001500, updated_at: 1700001505
+  };
+  const statusCallsBeforeKnowledgeReload = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/consolidate/status').length;
+  const reloadKnowledgeBoot = await bootWithHash('#knowledge/proposals');
+  assert(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/consolidate/status').length > statusCallsBeforeKnowledgeReload, 'Knowledge reload fetches GET /api/v1/ops/consolidate/status');
+  assert.strictEqual(reloadKnowledgeBoot.AceLab.isConsolidationRunning(), true, 'Knowledge reload hydrates running consolidation state');
+  assert.strictEqual(reloadKnowledgeBoot.AceLab.formatConsolidateButtonLabel(), 'Consolidating (1/5)…', 'Knowledge reload hydrates (1/5) running label');
+  const reloadKH = reloadKnowledgeBoot.getEl('knowledge-host').innerHTML;
+  assert(reloadKH.includes('data-action="ops-consolidate" disabled') && reloadKH.includes('<span>Consolidating (1/5)…</span>'), 'Knowledge reload renders disabled running button Consolidating (1/5)…');
+  assert.strictEqual(reloadKnowledgeBoot.getEl('toast').innerHTML, '', 'Knowledge reload hydration fires 0 spurious toasts');
+
+  const statusCallsBeforeTasksReload = calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/consolidate/status').length;
+  const reloadTasksBoot = await bootWithHash('#tasks');
+  assert(calls.filter(c => c.method === 'GET' && c.url === '/api/v1/ops/consolidate/status').length > statusCallsBeforeTasksReload, 'Tasks/Ops reload fetches GET /api/v1/ops/consolidate/status');
+  assert.strictEqual(reloadTasksBoot.AceLab.isConsolidationRunning(), true, 'Tasks/Ops reload hydrates running consolidation state');
+  const reloadTH = reloadTasksBoot.getEl('tasks-host').innerHTML;
+  assert(reloadTH.includes('data-action="ops-consolidate" disabled') && reloadTH.includes('<span>Consolidating (1/5)…</span>'), 'Tasks/Ops reload renders disabled running button Consolidating (1/5)…');
+  assert.strictEqual(reloadTasksBoot.getEl('toast').innerHTML, '', 'Tasks/Ops reload hydration fires 0 spurious toasts');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
