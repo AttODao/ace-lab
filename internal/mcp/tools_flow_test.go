@@ -878,21 +878,28 @@ func TestWorkspaceAdminMCPTools(t *testing.T) {
 		t.Fatal("ace_settings_update tool definition missing from standard profile")
 	}
 	settingsUpdateProps, _ := settingsUpdateDef.InputSchema["properties"].(map[string]any)
-	for _, field := range []string{
-		"flow_session_retention_hours",
-		"flow_node_retention_hours",
-		"flow_node_auto_dismiss_hours",
-		"session_auto_archive_hours",
+	for _, tc := range []struct {
+		field   string
+		wantMax int
+	}{
+		{"flow_session_retention_hours", 2160},
+		{"flow_node_retention_hours", 2160},
+		{"flow_node_auto_dismiss_hours", 720},
+		{"session_auto_archive_hours", 8760},
 	} {
-		propSchema, ok := settingsUpdateProps[field].(map[string]any)
+		propSchema, ok := settingsUpdateProps[tc.field].(map[string]any)
 		if !ok {
-			t.Fatalf("ace_settings_update schema missing retention property %q: %+v", field, settingsUpdateProps)
+			t.Fatalf("ace_settings_update schema missing retention property %q: %+v", tc.field, settingsUpdateProps)
 		}
-		if propSchema["type"] != "integer" || propSchema["minimum"] != 0 {
-			t.Fatalf("ace_settings_update schema[%q] = %+v, want type=integer minimum=0", field, propSchema)
+		if propSchema["type"] != "integer" || propSchema["minimum"] != 0 || propSchema["maximum"] != tc.wantMax {
+			t.Fatalf("ace_settings_update schema[%q] = %+v, want type=integer minimum=0 maximum=%d", tc.field, propSchema, tc.wantMax)
 		}
-		if !strings.Contains(settingsUpdateDef.Description, field) {
-			t.Fatalf("ace_settings_update description missing %q: %q", field, settingsUpdateDef.Description)
+		desc, _ := propSchema["description"].(string)
+		if strings.TrimSpace(desc) == "" {
+			t.Fatalf("ace_settings_update schema[%q] missing non-empty description: %+v", tc.field, propSchema)
+		}
+		if !strings.Contains(settingsUpdateDef.Description, tc.field) {
+			t.Fatalf("ace_settings_update description missing %q: %q", tc.field, settingsUpdateDef.Description)
 		}
 	}
 	if pkgCount := len(mcp.ListTools(stdProf)); pkgCount != 6 {
