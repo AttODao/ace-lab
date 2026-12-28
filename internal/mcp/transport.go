@@ -45,16 +45,39 @@ func (s *Server) NewIPCHandler() http.Handler {
 	return mux
 }
 
+// ExtractIPCSessionID extracts the IPC session ID from X-Ace-Session-ID, query "session",
+// and query "session_id" (trimmed). If two or more distinct non-empty values are present,
+// it returns ("", true). Otherwise it returns the single value (or "", false).
+func ExtractIPCSessionID(r *http.Request) (sessionID string, conflict bool) {
+	if r == nil {
+		return "", false
+	}
+	var cands []string
+	cands = append(cands, r.Header.Values("X-Ace-Session-ID")...)
+	if r.URL != nil {
+		q := r.URL.Query()
+		cands = append(cands, q["session"]...)
+		cands = append(cands, q["session_id"]...)
+	}
+	for _, raw := range cands {
+		v := strings.TrimSpace(raw)
+		if v == "" {
+			continue
+		}
+		if sessionID == "" {
+			sessionID = v
+		} else if sessionID != v {
+			return "", true
+		}
+	}
+	return sessionID, false
+}
+
 func (s *Server) handleIPCMCP(w http.ResponseWriter, r *http.Request) {
-	hdrSID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
-	qrySID := strings.TrimSpace(r.URL.Query().Get("session"))
-	if hdrSID != "" && qrySID != "" && hdrSID != qrySID {
+	sessionID, conflict := ExtractIPCSessionID(r)
+	if conflict {
 		writeJSONError(w, http.StatusForbidden, "forbidden", "conflicting session identifiers")
 		return
-	}
-	sessionID := hdrSID
-	if sessionID == "" {
-		sessionID = qrySID
 	}
 	if status := s.Authenticate(sessionID, r.Header.Get("Authorization")); status != 0 {
 		code := "unauthorized"
@@ -72,6 +95,11 @@ func (s *Server) handleIPCMCP(w http.ResponseWriter, r *http.Request) {
 	var req RPCRequest
 	dec := json.NewDecoder(r.Body)
 	if err := dec.Decode(&req); err != nil {
+		var maxErr *http.MaxBytesError
+		if errors.As(err, &maxErr) {
+			writeJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
+			return
+		}
 		writeJSONError(w, http.StatusBadRequest, "bad_request", "invalid JSON-RPC request: "+err.Error())
 		return
 	}

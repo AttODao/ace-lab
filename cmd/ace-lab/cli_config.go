@@ -68,6 +68,10 @@ func defaultRuntimeDir() string {
 	return filepath.Join(os.TempDir(), "ace-lab-run")
 }
 
+func coreDBPath(dataDir string) string {
+	return filepath.Join(dataDir, "db", "core.db")
+}
+
 func applyDaemonDirOverrides(dcfg *config.DaemonConfig, dataDirOverride, runtimeDirOverride, listenOverride, compatOverride string) {
 	if newDataDir := strings.TrimSpace(dataDirOverride); newDataDir != "" {
 		cleanIfSet := func(p string) string {
@@ -212,7 +216,7 @@ func cmdInit(args []string, stdout io.Writer) error {
 		return err
 	}
 	ctx := context.Background()
-	store, err := db.Open(ctx, filepath.Join(*dataDir, "db", "core.db"), blobStore)
+	store, err := db.Open(ctx, coreDBPath(*dataDir), blobStore)
 	if err != nil {
 		return err
 	}

@@ -89,8 +89,8 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		dbOpts = append(dbOpts, db.WithArchiveDBPath(bundle.Daemon.ArchiveDBPath))
 	}
 	ctx := context.Background()
-	coreDBPath := filepath.Join(bundle.Daemon.DataDir, "db", "core.db")
-	store, err := db.Open(ctx, coreDBPath, blobStore, dbOpts...)
+	dbPath := coreDBPath(bundle.Daemon.DataDir)
+	store, err := db.Open(ctx, dbPath, blobStore, dbOpts...)
 	if err != nil {
 		return err
 	}
@@ -391,7 +391,7 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 
 func recoverInterruptedSessions(ctx context.Context, store *db.Store, nowUnix int64) error {
 	_, err := store.Writer().ExecContext(ctx,
-		`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, updated_at = ? WHERE attention_state IN ('running', 'waiting_exec');`,
+		`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, execution_lease_id = NULL, updated_at = ? WHERE attention_state IN ('running', 'waiting_exec');`,
 		nowUnix,
 	)
 	return err

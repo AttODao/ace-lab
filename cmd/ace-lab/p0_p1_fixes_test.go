@@ -1,24 +1,27 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"os"
-	"path/filepath"
-	"sync"
-	"testing"
-	"time"
-
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
 )
 
 func TestRecoverInterruptedSessionsResetsRunningAndWaitingExecAndClearsLease(t *testing.T) {
@@ -459,4 +462,427 @@ func TestDaemonFlowAgentRunnerSessionSyncAndB5Ordering(t *testing.T) {
 			t.Fatalf("final attention_state = %q, want \"errored\"", finalState)
 		}
 	})
+}
+
+func makeTestAdapterBundle(tmpDir, knowledgeDir string) config.Bundle {
+	prof := config.ModelBehaviorProfile{
+		ProfileID: "test-prof",
+	}
+	prof.PromptOverlay.StaticPrefixAddendum = "Base static prefix."
+	prof.EditStrategy.Mode = "fuzzy_4stage"
+	prof.EditStrategy.MaxSingleEditLines = 200
+	return config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:      filepath.Join(tmpDir, "data"),
+			RuntimeDir:   filepath.Join(tmpDir, "run"),
+			KnowledgeDir: knowledgeDir,
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"test-eng": {
+					Kind:    "acp_stdio",
+					Command: "ace-fake-acp",
+				},
+			},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleReviewer: {
+					Engine:          "test-eng",
+					Model:           "test-model",
+					BehaviorProfile: "test-prof",
+				},
+				config.RoleImplementer: {
+					Engine:          "test-eng",
+					Model:           "test-model",
+					BehaviorProfile: "test-prof",
+				},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"test-prof": prof,
+		},
+	}
+}
+
+func TestFailClosedKnowledgeLoadingAcrossAdapters(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("missing_and_valid_knowledge_dir_succeed", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		if err := os.MkdirAll(cfgDir, 0o700); err != nil {
+			t.Fatalf("mkdir cfgDir: %v", err)
+		}
+
+		// Missing KnowledgeDir should succeed cleanly with base static prefix and no rules.
+		missingBundle := makeTestAdapterBundle(tmp, filepath.Join(tmp, "nonexistent-knowledge"))
+		cfg, err := newDaemonReviewerBaseConfigWithProfile(missingBundle, cfgDir, "", "ace-lab", nil)
+		if err != nil {
+			t.Fatalf("newDaemonReviewerBaseConfigWithProfile(missing knowledge dir): %v", err)
+		}
+		if cfg.RoleID != config.RoleReviewer {
+			t.Fatalf("RoleID = %q, want %q", cfg.RoleID, config.RoleReviewer)
+		}
+		if cfg.Profile.EditStrategy.Mode != "read_only" || cfg.Profile.EditStrategy.MaxSingleEditLines != 0 {
+			t.Fatalf("reviewer edit strategy = (%q, %d), want (read_only, 0)", cfg.Profile.EditStrategy.Mode, cfg.Profile.EditStrategy.MaxSingleEditLines)
+		}
+		if !strings.Contains(cfg.StaticPrefix, "Base static prefix.") {
+			t.Fatalf("StaticPrefix missing base addendum: %q", cfg.StaticPrefix)
+		}
+		if len(cfg.KnowledgeRules) != 0 {
+			t.Fatalf("KnowledgeRules len = %d, want 0", len(cfg.KnowledgeRules))
+		}
+
+		// Valid KnowledgeDir with OWNER_PROFILE.md + unconditional & path-gated rules succeeds.
+		validKnowDir := filepath.Join(tmp, "valid-knowledge")
+		rulesDir := filepath.Join(validKnowDir, "rules")
+		if err := os.MkdirAll(rulesDir, 0o700); err != nil {
+			t.Fatalf("mkdir valid rulesDir: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(validKnowDir, "OWNER_PROFILE.md"), []byte("Owner standing guidance."), 0o600); err != nil {
+			t.Fatalf("write OWNER_PROFILE.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesDir, "always.md"), []byte("Always verify outputs."), 0o600); err != nil {
+			t.Fatalf("write always.md: %v", err)
+		}
+		if err := os.WriteFile(filepath.Join(rulesDir, "go-style.md"), []byte("---\npaths:\n  - \"**/*.go\"\n---\nCheck every Go error.\n"), 0o600); err != nil {
+			t.Fatalf("write go-style.md: %v", err)
+		}
+		validBundle := makeTestAdapterBundle(tmp, validKnowDir)
+		cfgValid, err := newDaemonReviewerBaseConfigWithProfile(validBundle, cfgDir, "", "ace-lab", nil)
+		if err != nil {
+			t.Fatalf("newDaemonReviewerBaseConfigWithProfile(valid knowledge dir): %v", err)
+		}
+		if !strings.Contains(cfgValid.StaticPrefix, "Owner standing guidance.") || !strings.Contains(cfgValid.StaticPrefix, "Always verify outputs.") {
+			t.Fatalf("StaticPrefix missing loaded knowledge: %q", cfgValid.StaticPrefix)
+		}
+		if len(cfgValid.KnowledgeRules) != 1 || cfgValid.KnowledgeRules[0].Name != "go-style" {
+			t.Fatalf("KnowledgeRules = %+v, want single go-style rule", cfgValid.KnowledgeRules)
+		}
+		if len(cfgValid.KnowledgeRules[0].Paths) != 1 || cfgValid.KnowledgeRules[0].Paths[0] != "**/*.go" {
+			t.Fatalf("KnowledgeRules[0].Paths = %v, want [**/*.go]", cfgValid.KnowledgeRules[0].Paths)
+		}
+	})
+
+	t.Run("broken_rule_file_fails_closed", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		wtDir := filepath.Join(tmp, "wt")
+		knowDir := filepath.Join(tmp, "knowledge")
+		rulesDir := filepath.Join(knowDir, "rules")
+		for _, dir := range []string{cfgDir, wtDir, rulesDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+		// Dangling symlink at rules/bad.md triggers a deterministic read failure in
+		// knowledge.LoadSessionKnowledge regardless of process UID.
+		if err := os.Symlink(filepath.Join(knowDir, "missing-rule-target.md"), filepath.Join(rulesDir, "bad.md")); err != nil {
+			t.Fatalf("symlink rules/bad.md: %v", err)
+		}
+
+		bundle := makeTestAdapterBundle(tmp, knowDir)
+		mgr := acp.NewWorkerManager()
+		t.Cleanup(func() {
+			mgr.Shutdown(context.Background())
+		})
+
+		store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := store.Close(); cerr != nil {
+				t.Errorf("close store: %v", cerr)
+			}
+		})
+
+		if _, err := newDaemonReviewerBaseConfigWithProfile(bundle, cfgDir, "", "ace-lab", nil); err == nil {
+			t.Fatalf("newDaemonReviewerBaseConfigWithProfile succeeded with broken rules/bad.md, want non-nil error")
+		} else if !strings.Contains(err.Error(), "load reviewer session knowledge") {
+			t.Fatalf("unexpected base config error: %v", err)
+		}
+
+		rev := newDaemonReviewer(bundle, mgr, nil, cfgDir, "", "ace-lab")
+		if rev == nil {
+			t.Fatalf("newDaemonReviewer returned nil for valid reviewer binding")
+		}
+		if _, err := rev.Review(ctx, gate.ReviewerRequest{
+			SessionID:    "s-rev-fail",
+			Stage:        1,
+			Round:        1,
+			WorktreePath: wtDir,
+			Prompt:       "review diff",
+		}); err == nil {
+			t.Fatalf("daemonReviewer.Review succeeded with broken rules/bad.md, want non-nil error")
+		} else if !strings.Contains(err.Error(), "reviewer base config") {
+			t.Fatalf("unexpected reviewer error: %v", err)
+		}
+
+		sel := newDaemonFlowSelector(bundle, mgr, nil, cfgDir, "", "ace-lab")
+		if sel == nil {
+			t.Fatalf("newDaemonFlowSelector returned nil for valid reviewer binding")
+		}
+		if _, err := sel.Select(ctx, gate.SelectionRequest{
+			TaskKey: "sel-fail",
+			Prompt:  "choose candidate",
+		}); err == nil {
+			t.Fatalf("daemonFlowSelector.Select succeeded with broken rules/bad.md, want non-nil error")
+		} else if !strings.Contains(err.Error(), "flow selector base config") {
+			t.Fatalf("unexpected selector error: %v", err)
+		}
+
+		runner := newDaemonFlowAgentRunner(store, nil, mgr, nil, bundle, cfgDir, "", "ace-lab")
+		if _, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+			RunID:        "run-fail",
+			NodeID:       "node-fail",
+			SessionID:    "s-flow-fail",
+			WorktreePath: wtDir,
+			Prompt:       "implement change",
+		}); err == nil {
+			t.Fatalf("daemonFlowAgentRunner.RunAgentNode succeeded with broken rules/bad.md, want non-nil error")
+		} else if !strings.Contains(err.Error(), "load flow session knowledge") {
+			t.Fatalf("unexpected flow agent runner error: %v", err)
+		}
+
+		var sessionCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&sessionCount); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		if sessionCount != 0 {
+			t.Fatalf("sessions row count after fail-closed rejection = %d, want 0", sessionCount)
+		}
+		if got := runner.ActiveWorkerCount(); got != 0 {
+			t.Fatalf("ActiveWorkerCount after fail-closed rejection = %d, want 0", got)
+		}
+	})
+}
+
+type stubExecBackend struct {
+	outcome gate.ExecOutcome
+	err     error
+}
+
+func (s *stubExecBackend) SubmitOrRun(_ context.Context, _ gate.ExecRequest) (gate.ExecOutcome, error) {
+	return s.outcome, s.err
+}
+
+func (s *stubExecBackend) StopSession(_ context.Context, _ string) error {
+	return nil
+}
+
+func TestMCPExecAdapterErrorPropagation(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("canceled_propagates_error", func(t *testing.T) {
+		adapter := &mcpExecAdapter{
+			backend: &stubExecBackend{
+				outcome: gate.ExecOutcome{
+					Status:   gate.ExecStatusCanceled,
+					ExitCode: -1,
+					Output:   "partial output",
+				},
+				err: context.Canceled,
+			},
+		}
+		res, err := adapter.SubmitOrRun(ctx, mcp.ExecRequest{
+			SessionID:    "s-cancel",
+			WorktreePath: t.TempDir(),
+			Cmd:          "go test ./...",
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("SubmitOrRun error = %v, want context.Canceled", err)
+		}
+		if res.Status != string(gate.ExecStatusCanceled) || res.ExitCode != -1 || res.Output != "partial output" {
+			t.Fatalf("SubmitOrRun result = %+v, want status=canceled exit=-1 output=%q", res, "partial output")
+		}
+	})
+
+	t.Run("infra_error_propagates_error", func(t *testing.T) {
+		infraErr := errors.New("offload broker paused")
+		adapter := &mcpExecAdapter{
+			backend: &stubExecBackend{
+				outcome: gate.ExecOutcome{
+					Status:      gate.ExecStatusInfraError,
+					ExitCode:    75,
+					Output:      "broker stdout\n",
+					Stderr:      "broker stderr",
+					InfraReason: "PAUSED_BY_HUMAN",
+				},
+				err: infraErr,
+			},
+		}
+		res, err := adapter.SubmitOrRun(ctx, mcp.ExecRequest{
+			SessionID:    "s-infra",
+			WorktreePath: t.TempDir(),
+			Cmd:          "go test ./...",
+			Backend:      "offload",
+		})
+		if !errors.Is(err, infraErr) {
+			t.Fatalf("SubmitOrRun error = %v, want %v", err, infraErr)
+		}
+		if res.Status != string(gate.ExecStatusInfraError) || res.ExitCode != 75 {
+			t.Fatalf("SubmitOrRun result = %+v, want status=infra_error exit=75", res)
+		}
+		wantOut := "broker stdout\nbroker stderr\nPAUSED_BY_HUMAN"
+		if res.Output != wantOut {
+			t.Fatalf("SubmitOrRun Output = %q, want %q", res.Output, wantOut)
+		}
+	})
+
+	t.Run("nonzero_exit_error_returns_failed_result_with_nil_error", func(t *testing.T) {
+		cmdErr := exec.Command("sh", "-c", "exit 7").Run()
+		var exitErr *exec.ExitError
+		if !errors.As(cmdErr, &exitErr) || exitErr.ExitCode() != 7 {
+			t.Fatalf("expected *exec.ExitError with code 7, got %v", cmdErr)
+		}
+		adapter := &mcpExecAdapter{
+			backend: &stubExecBackend{
+				outcome: gate.ExecOutcome{
+					Status:   gate.ExecStatusFailed,
+					ExitCode: 7,
+					Output:   "FAIL pkg/foo\n",
+					Stderr:   "assertion failed",
+				},
+				err: cmdErr,
+			},
+		}
+		res, err := adapter.SubmitOrRun(ctx, mcp.ExecRequest{
+			SessionID:    "s-fail",
+			WorktreePath: t.TempDir(),
+			Cmd:          "go test ./...",
+		})
+		if err != nil {
+			t.Fatalf("SubmitOrRun returned unexpected error for *exec.ExitError: %v", err)
+		}
+		if res.Status != string(gate.ExecStatusFailed) || res.ExitCode != 7 {
+			t.Fatalf("SubmitOrRun result = %+v, want status=failed exit=7", res)
+		}
+		wantOut := "FAIL pkg/foo\nassertion failed"
+		if res.Output != wantOut {
+			t.Fatalf("SubmitOrRun Output = %q, want %q", res.Output, wantOut)
+		}
+	})
+
+	t.Run("failed_with_non_exit_error_propagates", func(t *testing.T) {
+		synthErr := errors.New("backend transport failure")
+		adapter := &mcpExecAdapter{
+			backend: &stubExecBackend{
+				outcome: gate.ExecOutcome{
+					Status: gate.ExecStatusFailed,
+				},
+				err: synthErr,
+			},
+		}
+		if _, err := adapter.SubmitOrRun(ctx, mcp.ExecRequest{
+			SessionID:    "s-synth",
+			WorktreePath: t.TempDir(),
+			Cmd:          "go test ./...",
+		}); !errors.Is(err, synthErr) {
+			t.Fatalf("SubmitOrRun error = %v, want %v", err, synthErr)
+		}
+	})
+}
+
+func TestStandardModelTemplatesSyncAndStrictDecode(t *testing.T) {
+	tmp := t.TempDir()
+	homeDir := filepath.Join(tmp, "home")
+	cfgHome := filepath.Join(tmp, "xdg-config")
+	dataHome := filepath.Join(tmp, "xdg-data")
+	runDir := filepath.Join(tmp, "xdg-run")
+	for _, dir := range []string{homeDir, cfgHome, dataHome, runDir} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", dir, err)
+		}
+	}
+	t.Setenv("HOME", homeDir)
+	t.Setenv("XDG_CONFIG_HOME", cfgHome)
+	t.Setenv("XDG_DATA_HOME", dataHome)
+	t.Setenv("XDG_RUNTIME_DIR", runDir)
+
+	examplesDir := filepath.Join("..", "..", "examples")
+	modelNames := []string{"gemini", "deepseek", "claude", "gpt-codex", "local-small"}
+
+	for _, name := range modelNames {
+		key := "models/" + name + ".toml"
+		tmpl, ok := defaultTemplates[key]
+		if !ok {
+			t.Fatalf("defaultTemplates missing key %q", key)
+		}
+		diskPath := filepath.Join(examplesDir, "models", name+".toml")
+		diskBytes, err := os.ReadFile(diskPath)
+		if err != nil {
+			t.Fatalf("read %s: %v", diskPath, err)
+		}
+		if !bytes.Equal(diskBytes, []byte(tmpl)) {
+			t.Fatalf("%s differs from defaultTemplates[%q] (disk=%d bytes, template=%d bytes)", diskPath, key, len(diskBytes), len(tmpl))
+		}
+	}
+
+	examplesBundle, err := config.LoadConfigBundle(examplesDir)
+	if err != nil {
+		t.Fatalf("config.LoadConfigBundle(examples): %v", err)
+	}
+	for _, name := range modelNames {
+		if _, ok := examplesBundle.Profiles[name]; !ok {
+			t.Fatalf("examples bundle missing profile %q", name)
+		}
+	}
+	var exOut, exErr bytes.Buffer
+	if err := cmdCheckConfig([]string{"--config-dir", examplesDir}, &exOut, &exErr); err != nil {
+		t.Fatalf("cmdCheckConfig(examples): %v (stderr=%q)", err, exErr.String())
+	}
+	if !strings.Contains(exOut.String(), "OK:") || exErr.Len() != 0 {
+		t.Fatalf("cmdCheckConfig(examples) unexpected output: stdout=%q stderr=%q", exOut.String(), exErr.String())
+	}
+
+	initCfgDir := filepath.Join(tmp, "init-cfg")
+	initDataDir := filepath.Join(tmp, "init-data")
+	var initOut bytes.Buffer
+	if err := cmdInit([]string{"--config-dir", initCfgDir, "--data-dir", initDataDir}, &initOut); err != nil {
+		t.Fatalf("cmdInit: %v", err)
+	}
+	for _, name := range modelNames {
+		key := "models/" + name + ".toml"
+		writtenPath := filepath.Join(initCfgDir, "models", name+".toml")
+		writtenBytes, err := os.ReadFile(writtenPath)
+		if err != nil {
+			t.Fatalf("read initialized %s: %v", writtenPath, err)
+		}
+		if !bytes.Equal(writtenBytes, []byte(defaultTemplates[key])) {
+			t.Fatalf("initialized %s differs from defaultTemplates[%q]", writtenPath, key)
+		}
+	}
+	initBundle, err := config.LoadConfigBundle(initCfgDir)
+	if err != nil {
+		t.Fatalf("config.LoadConfigBundle(initCfgDir): %v", err)
+	}
+	for _, name := range modelNames {
+		if _, ok := initBundle.Profiles[name]; !ok {
+			t.Fatalf("initialized bundle missing profile %q", name)
+		}
+	}
+	var chkOut, chkErr bytes.Buffer
+	if err := cmdCheckConfig([]string{"--config-dir", initCfgDir}, &chkOut, &chkErr); err != nil {
+		t.Fatalf("cmdCheckConfig(initCfgDir): %v (stderr=%q)", err, chkErr.String())
+	}
+	if !strings.Contains(chkOut.String(), "OK:") || chkErr.Len() != 0 {
+		t.Fatalf("cmdCheckConfig(initCfgDir) unexpected output: stdout=%q stderr=%q", chkOut.String(), chkErr.String())
+	}
+}
+
+func TestCoreDBPath(t *testing.T) {
+	cases := []string{
+		t.TempDir(),
+		filepath.Join(string(filepath.Separator), "var", "lib", "ace-lab-test", "data"),
+		"relative-data",
+	}
+	for _, dataDir := range cases {
+		got := coreDBPath(dataDir)
+		want := filepath.Join(dataDir, "db", "core.db")
+		if got != want {
+			t.Fatalf("coreDBPath(%q) = %q, want %q", dataDir, got, want)
+		}
+	}
 }

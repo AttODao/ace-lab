@@ -26,7 +26,7 @@ offload_wol_grace_s = 600
 
 [quota]
 mode = "budget_rate"
-min_remaining_ratio = 0.05
+min_remaining_ratio = 0.0
 warn_remaining_ratio = 0.30
 daily_token_limit = 0
 monthly_token_limit = 0
@@ -35,6 +35,9 @@ monthly_cost_usd_limit = 0.0
 circuit_breaker_429_s = 120
 probe_timeout_s = 10
 probe_cache_ttl_s = 30
+wait_on_exhaustion = true
+wait_poll_interval_s = 60
+max_wait_s = 0
 
 [quota.group_map]
 "Gemini Models" = "agy:gemini"

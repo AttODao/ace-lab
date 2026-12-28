@@ -15,11 +15,12 @@ import (
 
 // Status describes the result of a pre-turn quota check or current bucket snapshot.
 type Status struct {
-	Allowed        bool    `json:"allowed"`
-	Bucket         string  `json:"bucket"`
-	RemainingRatio float64 `json:"remaining_ratio"`
-	QuotaWarning   bool    `json:"quota_warning"`
-	Reason         string  `json:"reason,omitempty"`
+	Allowed        bool       `json:"allowed"`
+	Bucket         string     `json:"bucket"`
+	RemainingRatio float64    `json:"remaining_ratio"`
+	QuotaWarning   bool       `json:"quota_warning"`
+	Reason         string     `json:"reason,omitempty"`
+	ResetAt        *time.Time `json:"reset_at,omitempty"`
 }
 
 // Guard checks quota before spawning a turn and tracks usage/429 events.
@@ -111,13 +112,14 @@ type CommandQuotaGuard struct {
 	runner  ProbeRunner
 	adapter ProbeAdapter
 
-	mu        sync.Mutex
-	cached    map[string]float64
-	cachedAt  time.Time
-	hasCache  bool
-	cooldowns cooldownBreaker
-	tokens    int64
-	costUSD   float64
+	mu            sync.Mutex
+	cached        map[string]float64
+	cachedResetAt map[string]*time.Time
+	cachedAt      time.Time
+	hasCache      bool
+	cooldowns     cooldownBreaker
+	tokens        int64
+	costUSD       float64
 }
 
 // NewCommandQuotaGuard constructs a CommandQuotaGuard.
@@ -177,19 +179,40 @@ func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, model
 	if bucket != "" {
 		if until, cooling := g.cooldowns.active(bucket, now); cooling {
 			g.mu.Unlock()
-			reason := fmt.Sprintf("bucket %s in 429 cooldown until %s", bucket, until.Format(time.RFC3339))
-			return Status{Allowed: false, Bucket: bucket, QuotaWarning: true, Reason: reason}, fmt.Errorf("%w: %w: %s", ErrQuotaExhausted, ErrRateLimitCooldown, reason)
+			u := until.UTC()
+			reason := fmt.Sprintf("bucket %s in 429 cooldown until %s", bucket, u.Format(time.RFC3339))
+			return Status{Allowed: false, Bucket: bucket, QuotaWarning: true, Reason: reason, ResetAt: &u}, fmt.Errorf("%w: %w: %s", ErrQuotaExhausted, ErrRateLimitCooldown, reason)
 		}
 	}
 	useCache := g.hasCache && g.cfg.ProbeCacheTTLS > 0 && now.Sub(g.cachedAt) < time.Duration(g.cfg.ProbeCacheTTLS)*time.Second
 	var buckets map[string]float64
+	var resetAts map[string]*time.Time
 	if useCache {
 		buckets = cloneFloatMap(g.cached)
+		resetAts = cloneTimeMap(g.cachedResetAt)
 	}
 	g.mu.Unlock()
 
 	if !useCache {
-		parsed, ferr := g.adapter.FetchBuckets(ctx)
+		var parsed map[string]float64
+		var parsedResetAts map[string]*time.Time
+		var ferr error
+		if detailed, ok := g.adapter.(DetailedProbeAdapter); ok {
+			var details map[string]BucketSnapshot
+			details, ferr = detailed.FetchBucketDetails(ctx)
+			if ferr == nil {
+				parsed = make(map[string]float64, len(details))
+				parsedResetAts = make(map[string]*time.Time, len(details))
+				for k, snap := range details {
+					parsed[k] = snap.RemainingRatio
+					if snap.ResetAt != nil {
+						parsedResetAts[k] = cloneTimePtr(snap.ResetAt)
+					}
+				}
+			}
+		} else {
+			parsed, ferr = g.adapter.FetchBuckets(ctx)
+		}
 		if ferr != nil {
 			if !errors.Is(ferr, ErrQuotaProbeFailed) &&
 				!errors.Is(ferr, ErrInvalidQuotaRatio) &&
@@ -204,8 +227,10 @@ func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, model
 			return Status{Allowed: false, Bucket: bucket, Reason: nerr.Error()}, nerr
 		}
 		buckets = normalized
+		resetAts = parsedResetAts
 		g.mu.Lock()
 		g.cached = cloneFloatMap(normalized)
+		g.cachedResetAt = cloneTimeMap(parsedResetAts)
 		g.cachedAt = g.clock.Now()
 		g.hasCache = true
 		g.mu.Unlock()
@@ -220,6 +245,7 @@ func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, model
 		return Status{Allowed: false, Bucket: bucket, Reason: "bucket missing from probe output"}, fmt.Errorf("%w: bucket %q absent from probe output", ErrQuotaProbeFailed, bucket)
 	}
 
+	resetAt := resetAts[bucket]
 	norm, verr := ValidateAndNormalizeRatio(ratio, g.cfg.MinRemainingRatio)
 	warn := norm <= g.cfg.WarnRemainingRatio
 	if verr != nil {
@@ -229,6 +255,7 @@ func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, model
 			RemainingRatio: norm,
 			QuotaWarning:   true,
 			Reason:         verr.Error(),
+			ResetAt:        cloneTimePtr(resetAt),
 		}, verr
 	}
 	return Status{
@@ -236,7 +263,15 @@ func (g *CommandQuotaGuard) CheckBeforeTurn(ctx context.Context, engineID, model
 		Bucket:         bucket,
 		RemainingRatio: norm,
 		QuotaWarning:   warn,
+		ResetAt:        cloneTimePtr(resetAt),
 	}, nil
+}
+
+// InvalidateCache clears the cached probe state so the next CheckBeforeTurn re-probes.
+func (g *CommandQuotaGuard) InvalidateCache() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.hasCache = false
 }
 
 // RecordUsage records positive token/cost usage for telemetry (no-op for unlimited buckets).
@@ -282,13 +317,19 @@ func (g *CommandQuotaGuard) Snapshot() []Status {
 	for _, k := range keys {
 		raw := g.cached[k]
 		norm, err := ValidateAndNormalizeRatio(raw, g.cfg.MinRemainingRatio)
-		_, cooling := g.cooldowns.active(k, now)
+		until, cooling := g.cooldowns.active(k, now)
 		allowed := err == nil && !cooling
 		var reason string
+		var resetAt *time.Time
 		if cooling {
 			reason = "429 cooldown"
-		} else if err != nil {
-			reason = err.Error()
+			u := until.UTC()
+			resetAt = &u
+		} else {
+			if err != nil {
+				reason = err.Error()
+			}
+			resetAt = cloneTimePtr(g.cachedResetAt[k])
 		}
 		out = append(out, Status{
 			Allowed:        allowed,
@@ -296,6 +337,7 @@ func (g *CommandQuotaGuard) Snapshot() []Status {
 			RemainingRatio: norm,
 			QuotaWarning:   norm <= g.cfg.WarnRemainingRatio || cooling,
 			Reason:         reason,
+			ResetAt:        resetAt,
 		})
 	}
 	return out
@@ -356,8 +398,9 @@ func (g *BudgetRateGuard) CheckBeforeTurn(_ context.Context, engineID, modelID s
 	defer g.mu.Unlock()
 	now := g.clock.Now().UTC()
 	if until, cooling := g.cooldowns.active(bucket, now); cooling {
-		reason := fmt.Sprintf("bucket %s in 429 cooldown until %s", bucket, until.Format(time.RFC3339))
-		return Status{Allowed: false, Bucket: bucket, QuotaWarning: true, Reason: reason},
+		u := until.UTC()
+		reason := fmt.Sprintf("bucket %s in 429 cooldown until %s", bucket, u.Format(time.RFC3339))
+		return Status{Allowed: false, Bucket: bucket, QuotaWarning: true, Reason: reason, ResetAt: &u},
 			fmt.Errorf("%w: %w: %s", ErrQuotaExhausted, ErrRateLimitCooldown, reason)
 	}
 
@@ -383,19 +426,23 @@ func (g *BudgetRateGuard) CheckBeforeTurn(_ context.Context, engineID, modelID s
 	}
 
 	if g.cfg.DailyTokenLimit > 0 && dTok >= g.cfg.DailyTokenLimit {
-		return Status{Allowed: false, Bucket: bucket, RemainingRatio: 0, QuotaWarning: true, Reason: "daily token limit reached"},
+		resetAt := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+		return Status{Allowed: false, Bucket: bucket, RemainingRatio: 0, QuotaWarning: true, Reason: "daily token limit reached", ResetAt: &resetAt},
 			fmt.Errorf("%w: daily token limit %d reached (%d used)", ErrQuotaExhausted, g.cfg.DailyTokenLimit, dTok)
 	}
 	if g.cfg.MonthlyTokenLimit > 0 && mTok >= g.cfg.MonthlyTokenLimit {
-		return Status{Allowed: false, Bucket: bucket, RemainingRatio: 0, QuotaWarning: true, Reason: "monthly token limit reached"},
+		resetAt := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+		return Status{Allowed: false, Bucket: bucket, RemainingRatio: 0, QuotaWarning: true, Reason: "monthly token limit reached", ResetAt: &resetAt},
 			fmt.Errorf("%w: monthly token limit %d reached (%d used)", ErrQuotaExhausted, g.cfg.MonthlyTokenLimit, mTok)
 	}
 	if g.cfg.DailyCostUSDLimit > 0 && dCost >= g.cfg.DailyCostUSDLimit {
-		return Status{Allowed: false, Bucket: bucket, RemainingRatio: 0, QuotaWarning: true, Reason: "daily cost limit reached"},
+		resetAt := time.Date(now.Year(), now.Month(), now.Day()+1, 0, 0, 0, 0, time.UTC)
+		return Status{Allowed: false, Bucket: bucket, RemainingRatio: 0, QuotaWarning: true, Reason: "daily cost limit reached", ResetAt: &resetAt},
 			fmt.Errorf("%w: daily cost limit %.4f reached (%.4f used)", ErrQuotaExhausted, g.cfg.DailyCostUSDLimit, dCost)
 	}
 	if g.cfg.MonthlyCostUSDLimit > 0 && mCost >= g.cfg.MonthlyCostUSDLimit {
-		return Status{Allowed: false, Bucket: bucket, RemainingRatio: 0, QuotaWarning: true, Reason: "monthly cost limit reached"},
+		resetAt := time.Date(now.Year(), now.Month()+1, 1, 0, 0, 0, 0, time.UTC)
+		return Status{Allowed: false, Bucket: bucket, RemainingRatio: 0, QuotaWarning: true, Reason: "monthly cost limit reached", ResetAt: &resetAt},
 			fmt.Errorf("%w: monthly cost limit %.4f reached (%.4f used)", ErrQuotaExhausted, g.cfg.MonthlyCostUSDLimit, mCost)
 	}
 
@@ -485,12 +532,14 @@ func (g *BudgetRateGuard) Snapshot() []Status {
 	}}
 	for _, k := range g.cooldowns.activeBuckets(now) {
 		if until, ok := g.cooldowns.active(k, now); ok {
+			u := until.UTC()
 			out = append(out, Status{
 				Allowed:        false,
 				Bucket:         k,
 				RemainingRatio: minRem,
 				QuotaWarning:   true,
-				Reason:         "429 cooldown until " + until.Format(time.RFC3339),
+				Reason:         "429 cooldown until " + u.Format(time.RFC3339),
+				ResetAt:        &u,
 			})
 		}
 	}
@@ -544,4 +593,162 @@ func cloneFloatMap(src map[string]float64) map[string]float64 {
 		dst[k] = v
 	}
 	return dst
+}
+
+func cloneTimeMap(src map[string]*time.Time) map[string]*time.Time {
+	if len(src) == 0 {
+		return nil
+	}
+	dst := make(map[string]*time.Time, len(src))
+	for k, v := range src {
+		if v != nil {
+			dst[k] = cloneTimePtr(v)
+		}
+	}
+	return dst
+}
+
+// CacheInvalidator is optionally implemented by guards that cache quota probe responses.
+type CacheInvalidator interface {
+	InvalidateCache()
+}
+
+var _ CacheInvalidator = (*CommandQuotaGuard)(nil)
+
+// WaitOptions configures quota exhaustion waiting behavior in WaitUntilAvailable.
+type WaitOptions struct {
+	WaitOnExhaustion bool
+	PollInterval     time.Duration
+	MaxWait          time.Duration
+	MaxSleepChunk    time.Duration
+	Clock            config.Clock
+	Sleep            func(ctx context.Context, d time.Duration) error
+	OnWait           func(st Status, nextCheck time.Time, attempt int)
+}
+
+// IsWaitableExhaustion reports whether err represents a recoverable quota exhaustion
+// or upstream HTTP 429 cooldown condition.
+func IsWaitableExhaustion(err error) bool {
+	return errors.Is(err, ErrQuotaExhausted) || errors.Is(err, ErrRateLimitCooldown)
+}
+
+func defaultWaitSleep(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// WaitUntilAvailable checks quota via g.CheckBeforeTurn and, when opts.WaitOnExhaustion
+// is enabled and the error is waitable exhaustion or 429 cooldown, sleeps in bounded chunks
+// (preferring st.ResetAt + 2s when available) until quota recovers, MaxWait is exceeded,
+// ctx is cancelled, or an unrecoverable error occurs.
+func WaitUntilAvailable(ctx context.Context, g Guard, engineID, modelID string, opts WaitOptions) (Status, error) {
+	if g == nil {
+		return Status{Allowed: true}, nil
+	}
+	st, err := g.CheckBeforeTurn(ctx, engineID, modelID)
+	if err == nil {
+		return st, nil
+	}
+	if !opts.WaitOnExhaustion || !IsWaitableExhaustion(err) {
+		return st, err
+	}
+
+	clock := opts.Clock
+	if clock == nil {
+		clock = config.RealClock{}
+	}
+	poll := opts.PollInterval
+	if poll <= 0 {
+		poll = 60 * time.Second
+	}
+	maxChunk := opts.MaxSleepChunk
+	if maxChunk <= 0 {
+		maxChunk = 5 * time.Minute
+	}
+	sleepFn := opts.Sleep
+	if sleepFn == nil {
+		sleepFn = defaultWaitSleep
+	}
+
+	start := clock.Now()
+	attempt := 0
+	consecutiveProbeErrs := 0
+
+	for {
+		now := clock.Now()
+		if opts.MaxWait > 0 && now.Sub(start) >= opts.MaxWait {
+			return st, err
+		}
+
+		var d time.Duration
+		if st.ResetAt != nil {
+			untilReset := st.ResetAt.Sub(now)
+			if untilReset > 0 {
+				d = untilReset + 2*time.Second
+				if d > maxChunk {
+					d = maxChunk
+				}
+			} else {
+				d = poll
+			}
+		} else {
+			d = poll
+		}
+
+		if opts.MaxWait > 0 {
+			rem := opts.MaxWait - now.Sub(start)
+			if rem <= 0 {
+				return st, err
+			}
+			if d > rem {
+				d = rem
+			}
+		}
+
+		attempt++
+		if opts.OnWait != nil {
+			opts.OnWait(st, now.Add(d), attempt)
+		}
+
+		if sleepErr := sleepFn(ctx, d); sleepErr != nil {
+			return Status{}, sleepErr
+		}
+
+		if inv, ok := g.(CacheInvalidator); ok {
+			inv.InvalidateCache()
+		}
+
+		st, err = g.CheckBeforeTurn(ctx, engineID, modelID)
+		if err == nil {
+			return st, nil
+		}
+		if IsWaitableExhaustion(err) {
+			consecutiveProbeErrs = 0
+			continue
+		}
+		if errors.Is(err, ErrQuotaProbeFailed) {
+			consecutiveProbeErrs++
+			if consecutiveProbeErrs > 5 {
+				return st, err
+			}
+			continue
+		}
+		return st, err
+	}
 }

@@ -162,6 +162,21 @@ func WithQuotaGuard(qg quota.Guard) ManagerOption {
 	return func(m *WorkerManager) { m.quota = qg }
 }
 
+// WithQuotaWaitConfig configures automatic quota recovery waiting on exhaustion and mid-turn 429 errors.
+func WithQuotaWaitConfig(cfg config.QuotaConfig) ManagerOption {
+	return func(m *WorkerManager) { m.quotaWait = cfg }
+}
+
+// WithQuotaWaitCallback registers a callback invoked whenever RunTurn pauses to wait for quota recovery.
+func WithQuotaWaitCallback(fn func(sessionID string, st quota.Status, nextCheck time.Time, attempt int)) ManagerOption {
+	return func(m *WorkerManager) { m.quotaWaitCallback = fn }
+}
+
+// WithQuotaWaitSleep overrides the sleep function used during quota recovery waits.
+func WithQuotaWaitSleep(fn func(ctx context.Context, d time.Duration) error) ManagerOption {
+	return func(m *WorkerManager) { m.quotaWaitSleep = fn }
+}
+
 // WithMiddlewareChain attaches a MiddlewareChain invoked strictly per profile.WorkflowPolicy.Middleware.
 func WithMiddlewareChain(chain *MiddlewareChain) ManagerOption {
 	return func(m *WorkerManager) { m.middleware = chain }
@@ -229,21 +244,24 @@ func WithManagerLimits(maxWarm int, idleTTL, activityTimeout, cancelGrace, sigte
 // WorkerManager owns warm engine drivers, enforces LRU eviction and idle_ttl reaping,
 // isolates quota checks, handles mid-turn steer vs queue fallback, and runs 1-retry recovery.
 type WorkerManager struct {
-	store           *db.Store
-	blobs           *blobs.Store
-	bus             *notify.EventBus
-	quota           quota.Guard
-	middleware      *MiddlewareChain
-	clock           config.Clock
-	toolLister      func(config.ModelBehaviorProfile) []mcp.ToolDefinition
-	driverFactories map[string]DriverFactory
-	maxWarm         int
-	idleTTL         time.Duration
-	activityTimeout time.Duration
-	cancelGrace     time.Duration
-	sigtermGrace    time.Duration
-	onReap          func(reaped int)
-	onReaperArmed   func()
+	store             *db.Store
+	blobs             *blobs.Store
+	bus               *notify.EventBus
+	quota             quota.Guard
+	quotaWait         config.QuotaConfig
+	quotaWaitCallback func(sessionID string, st quota.Status, nextCheck time.Time, attempt int)
+	quotaWaitSleep    func(ctx context.Context, d time.Duration) error
+	middleware        *MiddlewareChain
+	clock             config.Clock
+	toolLister        func(config.ModelBehaviorProfile) []mcp.ToolDefinition
+	driverFactories   map[string]DriverFactory
+	maxWarm           int
+	idleTTL           time.Duration
+	activityTimeout   time.Duration
+	cancelGrace       time.Duration
+	sigtermGrace      time.Duration
+	onReap            func(reaped int)
+	onReaperArmed     func()
 
 	mu           sync.Mutex
 	shuttingDown bool
@@ -278,7 +296,7 @@ func NewWorkerManager(opts ...ManagerOption) *WorkerManager {
 	if m.middleware != nil && m.bus != nil {
 		m.middleware.setOnWarningIfNil(func(mwID, stage string, mctx MiddlewareContext, err error) {
 			summary := procutil.TruncateUTF8Bytes(fmt.Sprintf("middleware %s (%s) failed open: %v", mwID, stage, err), db.MaxEventSummaryBytes)
-			m.bus.Publish(notify.Event{
+			m.bus.PublishEphemeral(notify.Event{
 				SessionID: mctx.SessionID,
 				TurnSeq:   mctx.TurnSeq,
 				Kind:      "warning",
@@ -420,7 +438,7 @@ func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManage
 		return
 	}
 	if mcpSrv != nil {
-		mux.Handle("POST /internal/ipc/mcp", wrapMCPActivityKeepalive(mcpSrv.NewIPCHandler(), mgr))
+		mux.Handle("POST /internal/ipc/mcp", wrapMCPActivityKeepalive(mcpSrv.NewIPCHandler(), mcpSrv, mgr))
 	}
 	if mgr != nil {
 		mux.HandleFunc("POST "+PreToolUseIPCPath, wrapPreToolUseActivity(
@@ -428,10 +446,12 @@ func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManage
 				NewPreToolUseIPCHandlerWithPolicyAndResolver(mcpSrv, mgr.PreToolUsePolicyLookup, mgr.ResolveACPSessionID),
 				mgr,
 			),
+			mcpSrv,
 			mgr,
 		))
 		mux.HandleFunc("POST "+SteerDrainedIPCPath, wrapPreToolUseActivity(
 			wrapSteerDrainedRecorder(NewSteerDrainedIPCHandlerWithResolver(mcpSrv, mgr, mgr.ResolveACPSessionID), mgr),
+			mcpSrv,
 			mgr,
 		))
 	}
@@ -667,9 +687,22 @@ func (c *mcpResponseCapture) Write(p []byte) (int, error) {
 	return c.ResponseWriter.Write(p)
 }
 
-func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touchedPath string) {
+func writeIPCJSONError(w http.ResponseWriter, status int, code, msg string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	if err := json.NewEncoder(w).Encode(map[string]any{
+		"error": map[string]string{
+			"code":    code,
+			"message": msg,
+		},
+	}); err != nil {
+		return
+	}
+}
+
+func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touchedPath string, tooLarge bool) {
 	if r.Body == nil {
-		return "", "", ""
+		return "", "", "", false
 	}
 	origBody := r.Body
 	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, mcp.MaxIPCBodyBytes+1))
@@ -677,22 +710,25 @@ func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touched
 		Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
 		orig:   origBody,
 	}
-	if err != nil || len(bodyBytes) == 0 || len(bodyBytes) > mcp.MaxIPCBodyBytes {
-		return "", "", ""
+	if len(bodyBytes) > mcp.MaxIPCBodyBytes {
+		return "", "", "", true
+	}
+	if err != nil || len(bodyBytes) == 0 {
+		return "", "", "", false
 	}
 	var rpcReq struct {
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 	}
 	if jerr := json.Unmarshal(bodyBytes, &rpcReq); jerr != nil || rpcReq.Method != "tools/call" {
-		return "", "", ""
+		return "", "", "", false
 	}
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if jerr := json.Unmarshal(rpcReq.Params, &params); jerr != nil || strings.TrimSpace(params.Name) == "" {
-		return "", "", ""
+		return "", "", "", false
 	}
 	name := strings.TrimSpace(params.Name)
 	if name == "ace_read" || name == "ace_edit" {
@@ -703,7 +739,7 @@ func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touched
 			touchedPath = strings.TrimSpace(pathArg.Path)
 		}
 	}
-	return name, formatRawJSONPreview(params.Arguments, MaxToolPreviewBytes), touchedPath
+	return name, formatRawJSONPreview(params.Arguments, MaxToolPreviewBytes), touchedPath, false
 }
 
 func parseMCPToolCallResponse(raw []byte) (outputPreview string, isErr bool) {
@@ -735,20 +771,39 @@ func parseMCPToolCallResponse(raw []byte) (outputPreview string, isErr bool) {
 	return procutil.TruncateUTF8Bytes(strings.Join(parts, "\n"), MaxToolPreviewBytes), rpcResp.Result.IsError
 }
 
-func wrapMCPActivityKeepalive(next http.Handler, mgr *WorkerManager) http.Handler {
-	if mgr == nil {
+func wrapMCPActivityKeepalive(next http.Handler, mcpSrv *mcp.Server, mgr *WorkerManager) http.Handler {
+	if mgr == nil && mcpSrv == nil {
 		return next
 	}
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
-		if sessionID == "" {
-			sessionID = strings.TrimSpace(r.URL.Query().Get("session"))
+		sessionID, conflict := mcp.ExtractIPCSessionID(r)
+		if conflict {
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "conflicting session identifiers")
+			return
+		}
+		if mcpSrv != nil {
+			if status := mcpSrv.Authenticate(sessionID, r.Header.Get("Authorization")); status != 0 {
+				code := "unauthorized"
+				if status == http.StatusForbidden {
+					code = "forbidden"
+				}
+				writeIPCJSONError(w, status, code, "missing or invalid IPC session bearer token")
+				return
+			}
 		}
 		if sessionID == "" {
 			next.ServeHTTP(w, r)
 			return
 		}
-		toolName, inputPreview, touchedPath := inspectMCPToolCallRequest(r)
+		toolName, inputPreview, touchedPath, tooLarge := inspectMCPToolCallRequest(r)
+		if tooLarge {
+			writeIPCJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
+			return
+		}
+		if mgr == nil {
+			next.ServeHTTP(w, r)
+			return
+		}
 		startMS := mgr.clock.Now().UnixMilli()
 
 		mgr.NotifySessionActivity(sessionID)
@@ -798,13 +853,27 @@ func wrapMCPActivityKeepalive(next http.Handler, mgr *WorkerManager) http.Handle
 	})
 }
 
-func wrapPreToolUseActivity(next http.HandlerFunc, mgr *WorkerManager) http.HandlerFunc {
-	if mgr == nil {
+func wrapPreToolUseActivity(next http.HandlerFunc, mcpSrv *mcp.Server, mgr *WorkerManager) http.HandlerFunc {
+	if mgr == nil && mcpSrv == nil {
 		return next
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
-		if sessionID != "" {
+		sessionID, conflict := mcp.ExtractIPCSessionID(r)
+		if conflict {
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "conflicting session identifiers")
+			return
+		}
+		if mcpSrv != nil {
+			if status := mcpSrv.Authenticate(sessionID, r.Header.Get("Authorization")); status != 0 {
+				code := "unauthorized"
+				if status == http.StatusForbidden {
+					code = "forbidden"
+				}
+				writeIPCJSONError(w, status, code, "missing or invalid IPC session bearer token")
+				return
+			}
+		}
+		if mgr != nil && sessionID != "" {
 			mgr.NotifySessionActivity(sessionID)
 			defer mgr.NotifySessionActivity(sessionID)
 		}

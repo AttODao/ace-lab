@@ -44,7 +44,7 @@ func defaultFixtureDaemonConfig() config.DaemonConfig {
 		},
 		Quota: config.QuotaConfig{
 			Mode:               "unlimited",
-			MinRemainingRatio:  0.05,
+			MinRemainingRatio:  0.0,
 			WarnRemainingRatio: 0.30,
 			CircuitBreaker429S: 120,
 			ProbeTimeoutS:      10,
@@ -168,7 +168,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	ctx := context.Background()
-	store, err := db.Open(ctx, filepath.Join(bundle.Daemon.DataDir, "db", "core.db"), blobStore)
+	store, err := db.Open(ctx, coreDBPath(bundle.Daemon.DataDir), blobStore)
 	if err != nil {
 		return err
 	}

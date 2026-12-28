@@ -388,7 +388,8 @@ func ctlFTS(args []string, stdout io.Writer) (retErr error) {
 		return err
 	}
 	ctx := context.Background()
-	store, err := db.Open(ctx, filepath.Join(resolvedData, "db", "core.db"), blobStore)
+	dbPath := coreDBPath(resolvedData)
+	store, err := db.Open(ctx, dbPath, blobStore)
 	if err != nil {
 		return err
 	}
@@ -400,7 +401,7 @@ func ctlFTS(args []string, stdout io.Writer) (retErr error) {
 	if err := store.RebuildFTS(ctx); err != nil {
 		return err
 	}
-	_, err = fmt.Fprintf(stdout, "FTS5 rebuilt at %s\n", filepath.Join(resolvedData, "db", "core.db"))
+	_, err = fmt.Fprintf(stdout, "FTS5 rebuilt at %s\n", dbPath)
 	return err
 }
 
@@ -449,7 +450,7 @@ func ctlGC(args []string, stdout io.Writer) (retErr error) {
 		return err
 	}
 	ctx := context.Background()
-	store, err := db.Open(ctx, filepath.Join(resolvedData, "db", "core.db"), blobStore)
+	store, err := db.Open(ctx, coreDBPath(resolvedData), blobStore)
 	if err != nil {
 		return err
 	}

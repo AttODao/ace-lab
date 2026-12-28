@@ -19,11 +19,13 @@ import (
 	"time"
 
 	"github.com/AttODao/ace-lab/internal/acp"
+	"github.com/AttODao/ace-lab/internal/blobs"
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/quota"
+	"github.com/coder/websocket"
 )
 
 func TestForgejoWebhookFailClosedAndDraining(t *testing.T) {
@@ -1893,5 +1895,282 @@ func TestFlowSteerRetryDrainingAndCleanupCustomGitBranch(t *testing.T) {
 		if check.Run() == nil {
 			t.Fatalf("expected branch %s removed on flow delete", br)
 		}
+	}
+}
+
+func TestStreamWSWarningFrameIsolatedFromPersistedEventStream(t *testing.T) {
+	subReady := make(chan struct{}, 1)
+	env := newTestEnv(t, envConfig{
+		onStreamSubscribed: func() {
+			select {
+			case subReady <- struct{}{}:
+			default:
+			}
+		},
+	})
+	ctx := context.Background()
+	now := env.clock.Now().Unix()
+
+	if err := env.store.InsertSession(ctx, db.SessionRecord{
+		ID:                "s-ws-warn",
+		Title:             "WS Warning Frame Isolation",
+		Source:            "web",
+		TaskKind:          "general",
+		Mode:              "act",
+		WorktreePath:      env.tmp,
+		RoleID:            "implementer",
+		EngineID:          "eng-a",
+		ModelID:           "model-a",
+		BehaviorProfileID: "default-prof",
+		AttentionState:    "idle",
+		UpdatedAt:         now,
+	}); err != nil {
+		t.Fatalf("InsertSession: %v", err)
+	}
+
+	// Persist seq 1 before WS connect so snapshot replay and live tail are both exercised.
+	seq1, err := env.server.recordAndPublishEvent(ctx, db.EventRecord{
+		SessionID:   "s-ws-warn",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "user_message",
+		SummaryText: "persisted-1",
+		CreatedAt:   now,
+	})
+	if err != nil || seq1 != 1 {
+		t.Fatalf("recordAndPublishEvent seq1 = (%d, %v), want (1, nil)", seq1, err)
+	}
+
+	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream?after_seq=0"
+	wsCtx, wsCancel := context.WithTimeout(ctx, 5*time.Second)
+	defer wsCancel()
+	conn, resp, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	if resp != nil && resp.Body != nil {
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Fatalf("close ws upgrade body: %v", cerr)
+		}
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			if cerr := conn.CloseNow(); cerr != nil {
+				t.Logf("ws close cleanup: %v", cerr)
+			}
+		}
+	}()
+
+	select {
+	case <-subReady:
+	case <-wsCtx.Done():
+		t.Fatal("timed out waiting for WS subscription ready")
+	}
+
+	// Publish persisted seq 2, an unnumbered ephemeral warning (seq 0), and persisted seq 3.
+	seq2, err := env.server.recordAndPublishEvent(ctx, db.EventRecord{
+		SessionID:   "s-ws-warn",
+		TurnSeq:     1,
+		Layer:       1,
+		Kind:        "assistant_message",
+		SummaryText: "persisted-2",
+		CreatedAt:   now + 1,
+	})
+	if err != nil || seq2 != 2 {
+		t.Fatalf("recordAndPublishEvent seq2 = (%d, %v), want (2, nil)", seq2, err)
+	}
+
+	env.bus.PublishEphemeral(notify.Event{
+		Seq:       0,
+		SessionID: "s-ws-warn",
+		TurnSeq:   1,
+		Layer:     2,
+		Kind:      "warning",
+		Summary:   "ephemeral runtime warning",
+		Payload:   `{"code":"runtime_warning"}`,
+		CreatedAt: now + 2,
+	})
+
+	seq3, err := env.server.recordAndPublishEvent(ctx, db.EventRecord{
+		SessionID:   "s-ws-warn",
+		TurnSeq:     2,
+		Layer:       1,
+		Kind:        "assistant_message",
+		SummaryText: "persisted-3",
+		CreatedAt:   now + 3,
+	})
+	if err != nil || seq3 != 3 {
+		t.Fatalf("recordAndPublishEvent seq3 = (%d, %v), want (3, nil)", seq3, err)
+	}
+
+	var eventFrames []streamEventFrame
+	var warningFrames []streamEventFrame
+	for len(eventFrames)+len(warningFrames) < 4 {
+		_, data, rerr := conn.Read(wsCtx)
+		if rerr != nil {
+			t.Fatalf("ws read frame %d: %v", len(eventFrames)+len(warningFrames), rerr)
+		}
+		var fr streamEventFrame
+		if jerr := json.Unmarshal(data, &fr); jerr != nil {
+			t.Fatalf("unmarshal ws frame %q: %v", string(data), jerr)
+		}
+		switch fr.Type {
+		case "event":
+			if fr.Seq == 0 {
+				t.Fatalf("received forbidden type=event frame with seq=0: %+v", fr)
+			}
+			eventFrames = append(eventFrames, fr)
+		case "warning":
+			warningFrames = append(warningFrames, fr)
+		default:
+			t.Fatalf("unexpected ws frame type %q: %+v", fr.Type, fr)
+		}
+	}
+
+	closed = true
+	if cerr := conn.Close(websocket.StatusNormalClosure, "done"); cerr != nil {
+		t.Fatalf("ws close: %v", cerr)
+	}
+
+	if len(warningFrames) != 1 {
+		t.Fatalf("warning frame count = %d, want 1 (%+v)", len(warningFrames), warningFrames)
+	}
+	wf := warningFrames[0]
+	if wf.Type != "warning" || wf.Seq != 0 || wf.Kind != "warning" || wf.SessionID != "s-ws-warn" ||
+		wf.Summary != "ephemeral runtime warning" || wf.Payload != `{"code":"runtime_warning"}` {
+		t.Fatalf("unexpected warning frame: %+v", wf)
+	}
+
+	if len(eventFrames) != 3 {
+		t.Fatalf("event frame count = %d, want 3 (%+v)", len(eventFrames), eventFrames)
+	}
+	gotSeqs := []int64{eventFrames[0].Seq, eventFrames[1].Seq, eventFrames[2].Seq}
+	wantSeqs := []int64{1, 2, 3}
+	if !slices.Equal(gotSeqs, wantSeqs) {
+		t.Fatalf("event sequences = %v, want exact gapless %v", gotSeqs, wantSeqs)
+	}
+	wantSummaries := []string{"persisted-1", "persisted-2", "persisted-3"}
+	for i, wantSummary := range wantSummaries {
+		if eventFrames[i].Summary != wantSummary {
+			t.Fatalf("event[%d].Summary = %q, want %q", i, eventFrames[i].Summary, wantSummary)
+		}
+	}
+}
+
+func TestGetBlobStreamsLargeZstdAndSandboxedSVG(t *testing.T) {
+	env := newTestEnv(t, envConfig{})
+
+	type uploadResp struct {
+		SHA256      string `json:"sha256"`
+		MIMEType    string `json:"mime_type"`
+		ByteSize    int64  `json:"byte_size"`
+		Compression string `json:"compression"`
+	}
+
+	uploadBlob := func(contentType string, payload []byte) uploadResp {
+		t.Helper()
+		req, err := http.NewRequest(http.MethodPost, env.ts.URL+"/api/v1/blobs", bytes.NewReader(payload))
+		if err != nil {
+			t.Fatalf("new upload req (%s): %v", contentType, err)
+		}
+		req.Header.Set("Content-Type", contentType)
+		resp, err := env.ts.Client().Do(req)
+		if err != nil {
+			t.Fatalf("do upload req (%s): %v", contentType, err)
+		}
+		raw, rerr := io.ReadAll(resp.Body)
+		cerr := resp.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Fatalf("read/close upload (%s): rerr=%v cerr=%v", contentType, rerr, cerr)
+		}
+		if resp.StatusCode != http.StatusCreated {
+			t.Fatalf("upload (%s) status=%d want 201 body=%s", contentType, resp.StatusCode, string(raw))
+		}
+		var out uploadResp
+		if err := json.Unmarshal(raw, &out); err != nil {
+			t.Fatalf("decode upload (%s): %v body=%s", contentType, err, string(raw))
+		}
+		if !blobs.IsBareSHA256Hex(out.SHA256) {
+			t.Fatalf("upload (%s) invalid sha256 %q", contentType, out.SHA256)
+		}
+		return out
+	}
+
+	// 1. Large (>32 KiB) compressible text blob stored with zstd streams back byte-for-byte accurately.
+	largePayload := bytes.Repeat([]byte("ace-lab-large-zstd-stream-line-0123456789abcdef\n"), 1024)
+	if len(largePayload) <= 32*1024 {
+		t.Fatalf("largePayload len = %d, want > 32768", len(largePayload))
+	}
+	largeUp := uploadBlob("text/plain", largePayload)
+	if largeUp.Compression != blobs.CompressionZstd {
+		t.Fatalf("large blob compression = %q, want %q", largeUp.Compression, blobs.CompressionZstd)
+	}
+	if largeUp.ByteSize != int64(len(largePayload)) || largeUp.MIMEType != "text/plain" {
+		t.Fatalf("large blob upload metadata mismatch: %+v", largeUp)
+	}
+
+	resp, err := env.ts.Client().Get(env.ts.URL + "/api/v1/blobs/" + largeUp.SHA256)
+	if err != nil {
+		t.Fatalf("GET large blob: %v", err)
+	}
+	gotLarge, rerr := io.ReadAll(resp.Body)
+	cerr := resp.Body.Close()
+	if rerr != nil || cerr != nil {
+		t.Fatalf("read/close large blob: rerr=%v cerr=%v", rerr, cerr)
+	}
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("GET large blob status=%d, want 200", resp.StatusCode)
+	}
+	if got := resp.Header.Get("Content-Type"); got != "text/plain" {
+		t.Fatalf("large blob Content-Type = %q, want text/plain", got)
+	}
+	if got := resp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("large blob X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := resp.Header.Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+		t.Fatalf("large blob CSP = %q, want sandbox CSP", got)
+	}
+	if got := resp.Header.Get("Content-Disposition"); got != "" {
+		t.Fatalf("large blob Content-Disposition = %q, want empty", got)
+	}
+	if !bytes.Equal(gotLarge, largePayload) {
+		t.Fatalf("large blob body mismatch: got %d bytes, want %d bytes", len(gotLarge), len(largePayload))
+	}
+
+	// 2. image/svg+xml blob streams byte-for-byte with Content-Disposition: attachment and sandbox CSP.
+	svgPayload := []byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24"><script>alert('xss')</script><rect width="24" height="24"/></svg>`)
+	svgUp := uploadBlob("image/svg+xml", svgPayload)
+	if svgUp.ByteSize != int64(len(svgPayload)) || svgUp.MIMEType != "image/svg+xml" {
+		t.Fatalf("svg upload metadata mismatch: %+v", svgUp)
+	}
+
+	svgResp, err := env.ts.Client().Get(env.ts.URL + "/api/v1/blobs/" + svgUp.SHA256)
+	if err != nil {
+		t.Fatalf("GET svg blob: %v", err)
+	}
+	gotSVG, rerr := io.ReadAll(svgResp.Body)
+	cerr = svgResp.Body.Close()
+	if rerr != nil || cerr != nil {
+		t.Fatalf("read/close svg blob: rerr=%v cerr=%v", rerr, cerr)
+	}
+	if svgResp.StatusCode != http.StatusOK {
+		t.Fatalf("GET svg blob status=%d, want 200", svgResp.StatusCode)
+	}
+	if got := svgResp.Header.Get("Content-Type"); got != "image/svg+xml" {
+		t.Fatalf("svg Content-Type = %q, want image/svg+xml", got)
+	}
+	if got := svgResp.Header.Get("X-Content-Type-Options"); got != "nosniff" {
+		t.Fatalf("svg X-Content-Type-Options = %q, want nosniff", got)
+	}
+	if got := svgResp.Header.Get("Content-Security-Policy"); got != "default-src 'none'; sandbox" {
+		t.Fatalf("svg CSP = %q, want sandbox CSP", got)
+	}
+	wantDisp := fmt.Sprintf(`attachment; filename="%s.svg"`, svgUp.SHA256)
+	if got := svgResp.Header.Get("Content-Disposition"); got != wantDisp {
+		t.Fatalf("svg Content-Disposition = %q, want %q", got, wantDisp)
+	}
+	if !bytes.Equal(gotSVG, svgPayload) {
+		t.Fatalf("svg body mismatch: got=%q want=%q", string(gotSVG), string(svgPayload))
 	}
 }

@@ -6,7 +6,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -76,6 +78,8 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		acp.WithStore(store),
 		acp.WithBlobStore(blobStore),
 		acp.WithQuotaGuard(qg),
+		acp.WithQuotaWaitConfig(bundle.Daemon.Quota),
+		acp.WithQuotaWaitCallback(newDaemonQuotaWaitCallback(store)),
 		acp.WithToolLister(mcpSrv.ListTools),
 		acp.WithMiddlewareChain(acp.NewMiddlewareChain(mws...)),
 		acp.WithManagerLimits(
@@ -101,7 +105,18 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 	}, nil
 }
 
-func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBin string) (acp.SessionConfig, bool) {
+var errMissingReviewerBinding = errors.New("daemon: missing reviewer role binding")
+
+func hasDaemonReviewerBinding(bundle config.Bundle) bool {
+	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
+	if !ok || strings.TrimSpace(binding.Engine) == "" {
+		return false
+	}
+	_, ok = bundle.Engines.Engines[binding.Engine]
+	return ok
+}
+
+func newDaemonReviewerBaseConfig(bundle config.Bundle, configDir, ipcSock, aceBin string) (acp.SessionConfig, error) {
 	return newDaemonReviewerBaseConfigWithProfile(bundle, configDir, ipcSock, aceBin, nil)
 }
 
@@ -109,14 +124,14 @@ func newDaemonReviewerBaseConfigWithProfile(
 	bundle config.Bundle,
 	configDir, ipcSock, aceBin string,
 	profileProvider func(profileID, engineID, modelID string) config.ModelBehaviorProfile,
-) (acp.SessionConfig, bool) {
+) (acp.SessionConfig, error) {
 	binding, ok := bundle.Routing.Roles[config.RoleReviewer]
 	if !ok || strings.TrimSpace(binding.Engine) == "" {
-		return acp.SessionConfig{}, false
+		return acp.SessionConfig{}, errMissingReviewerBinding
 	}
 	engSpec, ok := bundle.Engines.Engines[binding.Engine]
 	if !ok {
-		return acp.SessionConfig{}, false
+		return acp.SessionConfig{}, errMissingReviewerBinding
 	}
 	prof := bundle.Profiles[binding.BehaviorProfile]
 	if profileProvider != nil {
@@ -140,7 +155,8 @@ func newDaemonReviewerBaseConfigWithProfile(
 	}
 	loaded, lerr := knowledge.LoadSessionKnowledge(bundle.Daemon.KnowledgeDir, configDir, workDir)
 	if lerr != nil {
-		loaded = knowledge.LoadedKnowledge{}
+		log.Printf("daemon: reviewer load session knowledge failed: %v", lerr)
+		return acp.SessionConfig{}, fmt.Errorf("daemon: load reviewer session knowledge: %w", lerr)
 	}
 	return acp.SessionConfig{
 		EngineID:       binding.Engine,
@@ -163,7 +179,7 @@ func newDaemonReviewerBaseConfigWithProfile(
 			EditStrategyMode:       "read_only",
 			BlockShellFileMutation: true,
 		},
-	}, true
+	}, nil
 }
 
 type daemonFlowSelector struct {
@@ -196,9 +212,12 @@ func (s *daemonFlowSelector) Select(ctx context.Context, req gate.SelectionReque
 	s.mu.Lock()
 	profProvider := s.profileProvider
 	s.mu.Unlock()
-	baseCfg, ok := newDaemonReviewerBaseConfigWithProfile(s.bundle, s.configDir, s.ipcSock, s.aceBin, profProvider)
-	if !ok {
-		return gate.SelectionResult{}, errors.New("daemon: missing reviewer role binding for flow selector")
+	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(s.bundle, s.configDir, s.ipcSock, s.aceBin, profProvider)
+	if err != nil {
+		if errors.Is(err, errMissingReviewerBinding) {
+			return gate.SelectionResult{}, errors.New("daemon: missing reviewer role binding for flow selector")
+		}
+		return gate.SelectionResult{}, fmt.Errorf("daemon: flow selector base config: %w", err)
 	}
 	inner := &gate.ACPAnonymousSelector{
 		Manager: s.mgr,
@@ -209,10 +228,7 @@ func (s *daemonFlowSelector) Select(ctx context.Context, req gate.SelectionReque
 }
 
 func newDaemonFlowSelector(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) *daemonFlowSelector {
-	if mgr == nil {
-		return nil
-	}
-	if _, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin); !ok {
+	if mgr == nil || !hasDaemonReviewerBinding(bundle) {
 		return nil
 	}
 	return &daemonFlowSelector{
@@ -255,9 +271,12 @@ func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (
 	r.mu.Lock()
 	profProvider := r.profileProvider
 	r.mu.Unlock()
-	baseCfg, ok := newDaemonReviewerBaseConfigWithProfile(r.bundle, r.configDir, r.ipcSock, r.aceBin, profProvider)
-	if !ok {
-		return gate.ReviewerResponse{}, errors.New("daemon: missing reviewer role binding for reviewer")
+	baseCfg, err := newDaemonReviewerBaseConfigWithProfile(r.bundle, r.configDir, r.ipcSock, r.aceBin, profProvider)
+	if err != nil {
+		if errors.Is(err, errMissingReviewerBinding) {
+			return gate.ReviewerResponse{}, errors.New("daemon: missing reviewer role binding for reviewer")
+		}
+		return gate.ReviewerResponse{}, fmt.Errorf("daemon: reviewer base config: %w", err)
 	}
 	inner := &gate.ACPReviewer{
 		Manager: r.mgr,
@@ -268,10 +287,7 @@ func (r *daemonReviewer) Review(ctx context.Context, req gate.ReviewerRequest) (
 }
 
 func newDaemonReviewer(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp.Server, configDir, ipcSock, aceBin string) *daemonReviewer {
-	if mgr == nil {
-		return nil
-	}
-	if _, ok := newDaemonReviewerBaseConfig(bundle, configDir, ipcSock, aceBin); !ok {
+	if mgr == nil || !hasDaemonReviewerBinding(bundle) {
 		return nil
 	}
 	return &daemonReviewer{
@@ -284,6 +300,54 @@ func newDaemonReviewer(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp
 	}
 }
 
+func newDaemonQuotaWaitCallback(store *db.Store) func(sessionID string, st quota.Status, nextCheck time.Time, attempt int) {
+	return func(sessionID string, st quota.Status, nextCheck time.Time, _ int) {
+		if store == nil {
+			return
+		}
+		bucket := strings.TrimSpace(st.Bucket)
+		if bucket == "" {
+			bucket = "quota"
+		}
+		var msg string
+		if st.ResetAt != nil {
+			msg = fmt.Sprintf("Waiting for quota recovery (bucket %s, reset at %s)", bucket, st.ResetAt.UTC().Format(time.RFC3339))
+		} else {
+			msg = fmt.Sprintf("Waiting for quota recovery (bucket %s, next check %s)", bucket, nextCheck.UTC().Format(time.RFC3339))
+		}
+		msg = procutil.TruncateUTF8Bytes(msg, 512)
+		nowUnix := time.Now().Unix()
+
+		uCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		if rest, isFlow := strings.CutPrefix(sessionID, "flow:"); isFlow {
+			if runID, nodeID, ok := strings.Cut(rest, ":"); ok && runID != "" && nodeID != "" {
+				if _, err := store.Writer().ExecContext(uCtx,
+					`UPDATE flow_nodes SET error_summary = ?, updated_at = ? WHERE run_id = ? AND id = ? AND status = 'running';`,
+					msg, nowUnix, runID, nodeID,
+				); err != nil {
+					log.Printf("daemon: update flow_nodes quota wait summary (%s/%s): %v", runID, nodeID, err)
+				}
+			}
+			if _, err := store.Writer().ExecContext(uCtx,
+				`UPDATE sessions SET attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+				msg, nowUnix, sessionID,
+			); err != nil {
+				log.Printf("daemon: update flow session quota wait summary (%s): %v", sessionID, err)
+			}
+			return
+		}
+
+		if _, err := store.Writer().ExecContext(uCtx,
+			`UPDATE sessions SET attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+			msg, nowUnix, sessionID,
+		); err != nil {
+			log.Printf("daemon: update session quota wait summary (%s): %v", sessionID, err)
+		}
+	}
+}
+
 func newDaemonFlowQuotaFn(bundle config.Bundle, qg quota.Guard) func(ctx context.Context) (float64, error) {
 	return func(ctx context.Context) (float64, error) {
 		if qg == nil || bundle.Daemon.Quota.Mode == "unlimited" {
@@ -293,7 +357,19 @@ func newDaemonFlowQuotaFn(bundle config.Bundle, qg quota.Guard) func(ctx context
 			if engSpec, engOK := bundle.Engines.Engines[binding.Engine]; engOK && engSpec.UnlimitedQuota {
 				return 1.0, nil
 			}
-			st, err := qg.CheckBeforeTurn(ctx, binding.Engine, binding.Model)
+			var (
+				st  quota.Status
+				err error
+			)
+			if bundle.Daemon.Quota.WaitOnExhaustion {
+				st, err = quota.WaitUntilAvailable(ctx, qg, binding.Engine, binding.Model, quota.WaitOptions{
+					WaitOnExhaustion: true,
+					PollInterval:     time.Duration(bundle.Daemon.Quota.WaitPollIntervalS) * time.Second,
+					MaxWait:          time.Duration(bundle.Daemon.Quota.MaxWaitS) * time.Second,
+				})
+			} else {
+				st, err = qg.CheckBeforeTurn(ctx, binding.Engine, binding.Model)
+			}
 			if err != nil {
 				return st.RemainingRatio, err
 			}
@@ -439,10 +515,12 @@ func (c *lazyRewindController) RunStage2Handoff(ctx context.Context, sessionID s
 }
 
 type flowBindingSnapshot struct {
-	binding config.RoleBinding
-	engSpec config.EngineSpec
-	prof    config.ModelBehaviorProfile
-	effort  string
+	binding   config.RoleBinding
+	engSpec   config.EngineSpec
+	prof      config.ModelBehaviorProfile
+	effort    string
+	knowledge knowledge.LoadedKnowledge
+	hasKnow   bool
 }
 
 type daemonFlowAgentRunner struct {
@@ -609,9 +687,15 @@ func (d *daemonFlowAgentRunner) buildSessionConfig(req flow.AgentNodeRequest) ac
 		BlockShellFileMutation:  snap.prof.EditStrategy.BlockShellFileMutation,
 		ConsecutiveGateFailures: req.Strikes,
 	}
-	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, req.WorktreePath)
-	if lerr != nil {
-		loaded = knowledge.LoadedKnowledge{}
+	var loaded knowledge.LoadedKnowledge
+	if snap.hasKnow {
+		loaded = snap.knowledge
+	} else {
+		var lerr error
+		loaded, lerr = knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, req.WorktreePath)
+		if lerr != nil {
+			log.Printf("daemon: buildSessionConfig %s load session knowledge failed: %v", req.SessionID, lerr)
+		}
 	}
 	return acp.SessionConfig{
 		SessionID:      req.SessionID,
@@ -639,18 +723,14 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 	if !ok {
 		return flow.AgentNodeResult{}, errors.New("daemon: missing implementer role binding for flow agent node")
 	}
-	d.mu.Lock()
-	if d.activeBindings == nil {
-		d.activeBindings = make(map[string]flowBindingSnapshot)
-	}
-	d.activeBindings[req.SessionID] = snap
-	d.mu.Unlock()
-	defer func() {
-		d.mu.Lock()
-		delete(d.activeBindings, req.SessionID)
-		d.mu.Unlock()
-	}()
 	worktree := strings.TrimSpace(req.WorktreePath)
+	loaded, lerr := knowledge.LoadSessionKnowledge(d.bundle.Daemon.KnowledgeDir, d.configDir, worktree)
+	if lerr != nil {
+		log.Printf("daemon: flow agent node %s load session knowledge failed: %v", req.SessionID, lerr)
+		return flow.AgentNodeResult{}, fmt.Errorf("daemon: load flow session knowledge: %w", lerr)
+	}
+	snap.knowledge = loaded
+	snap.hasKnow = true
 	if worktree == "" {
 		dataDir := strings.TrimSpace(d.bundle.Daemon.DataDir)
 		if dataDir == "" {
@@ -666,13 +746,23 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		}
 		req.WorktreePath = worktree
 	}
+	d.mu.Lock()
+	if d.activeBindings == nil {
+		d.activeBindings = make(map[string]flowBindingSnapshot)
+	}
+	d.activeBindings[req.SessionID] = snap
+	d.mu.Unlock()
+	defer func() {
+		d.mu.Lock()
+		delete(d.activeBindings, req.SessionID)
+		d.mu.Unlock()
+	}()
 	var projPtr *string
 	if strings.TrimSpace(req.ProjectID) != "" {
 		pid := strings.TrimSpace(req.ProjectID)
 		projPtr = &pid
 	}
 	turnSeq := req.Attempt + 1
-	var finalizeFlowSessionIdle func(ts int64, publishEvent bool)
 	if d.store != nil {
 		var runIDPtr, nodeIDPtr *string
 		if rid := strings.TrimSpace(req.RunID); rid != "" {
@@ -685,7 +775,6 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		if runIDPtr != nil || nodeIDPtr != nil {
 			title = "flow:" + req.RunID + ":" + req.NodeID
 		}
-		startedAt := time.Now().Unix()
 		if _, ierr := d.store.Writer().ExecContext(ctx, `
 			INSERT INTO sessions(
 				id, primary_project_id, linked_project_ids, active_flow_run_id, flow_node_id,
@@ -704,51 +793,19 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 				updated_at = excluded.updated_at;`,
 			req.SessionID, projPtr, runIDPtr, nodeIDPtr,
 			title, worktree, string(config.RoleImplementer), snap.binding.Engine, snap.binding.Model, snap.effort, snap.binding.BehaviorProfile,
-			turnSeq, startedAt,
+			turnSeq, time.Now().Unix(),
 		); ierr != nil {
 			return flow.AgentNodeResult{}, fmt.Errorf("daemon: ensure flow session %s: %w", req.SessionID, ierr)
 		}
-		if d.bus != nil {
-			d.bus.Publish(notify.Event{
-				Seq:       0,
-				SessionID: req.SessionID,
-				Layer:     1,
-				Kind:      "session_updated",
-				Summary:   "Flow session started.",
-				Payload:   `{"reason":"flow_running"}`,
-				CreatedAt: startedAt,
-			})
-		}
-		finalizeFlowSessionIdle = func(ts int64, publishEvent bool) {
+		defer func() {
 			uCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			ures, uerr := d.store.Writer().ExecContext(uCtx,
-				`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running';`,
-				ts, req.SessionID,
-			)
-			if uerr != nil {
+			if _, uerr := d.store.Writer().ExecContext(uCtx,
+				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+				time.Now().Unix(), req.SessionID,
+			); uerr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("daemon: finalize flow session %s: %w", req.SessionID, uerr))
-				return
 			}
-			affected, aerr := ures.RowsAffected()
-			if aerr != nil {
-				retErr = errors.Join(retErr, fmt.Errorf("daemon: finalize flow session %s rows affected: %w", req.SessionID, aerr))
-				return
-			}
-			if publishEvent && affected > 0 && d.bus != nil {
-				d.bus.Publish(notify.Event{
-					Seq:       0,
-					SessionID: req.SessionID,
-					Layer:     1,
-					Kind:      "session_updated",
-					Summary:   "Flow session finished.",
-					Payload:   `{"reason":"flow_idle"}`,
-					CreatedAt: ts,
-				})
-			}
-		}
-		defer func() {
-			finalizeFlowSessionIdle(time.Now().Unix(), true)
 		}()
 	}
 	tok, err := mcp.GenerateIPCToken()
@@ -818,24 +875,17 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		}
 	}
 	res, runErr := d.inner.RunAgentNode(ctx, req)
-	retErr = runErr
 	nowUnix := time.Now().Unix()
 	if runErr != nil {
-		if finalizeFlowSessionIdle != nil {
-			finalizeFlowSessionIdle(nowUnix, false)
-		}
 		if eerr := recordFlowEvent(context.Background(), "error", runErr.Error(), nowUnix); eerr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("daemon: record flow error event: %w", eerr))
+			runErr = errors.Join(runErr, fmt.Errorf("daemon: record flow error event: %w", eerr))
 		}
 	} else if strings.TrimSpace(res.Summary) != "" {
-		if finalizeFlowSessionIdle != nil {
-			finalizeFlowSessionIdle(nowUnix, false)
-		}
 		if eerr := recordFlowEvent(context.Background(), "assistant_message", res.Summary, nowUnix); eerr != nil {
-			retErr = errors.Join(retErr, fmt.Errorf("daemon: record flow assistant event: %w", eerr))
+			runErr = errors.Join(runErr, fmt.Errorf("daemon: record flow assistant event: %w", eerr))
 		}
 	}
-	return res, retErr
+	return res, runErr
 }
 
 func (d *daemonFlowAgentRunner) SteerAgentNode(ctx context.Context, sessionID, text string) (acp.DeliveryResult, error) {
@@ -892,8 +942,11 @@ func (a *mcpExecAdapter) SubmitOrRun(ctx context.Context, req mcp.ExecRequest) (
 		}
 	}
 	var retErr error
-	if out.Status == "" {
-		retErr = err
+	if err != nil {
+		var exitErr *exec.ExitError
+		if out.Status != gate.ExecStatusFailed || !errors.As(err, &exitErr) {
+			retErr = err
+		}
 	}
 	return mcp.ExecResult{
 		Status:   string(out.Status),

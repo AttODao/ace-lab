@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 
@@ -538,6 +539,24 @@ func (s *Server) readAttachmentBlob(ctx context.Context, sha string) (mimeType s
 		return "", nil, err
 	}
 	return mimeType, data, nil
+}
+
+func (s *Server) openAttachmentBlob(ctx context.Context, sha string) (mimeType string, rc io.ReadCloser, err error) {
+	if s.blobs == nil {
+		return "", nil, errors.New("blob store not configured")
+	}
+	var compression, relPath string
+	if err := s.store.Reader().QueryRowContext(ctx,
+		`SELECT mime_type, compression, storage_rel_path FROM attachments WHERE sha256 = ?;`,
+		sha,
+	).Scan(&mimeType, &compression, &relPath); err != nil {
+		return "", nil, err
+	}
+	rc, err = s.blobs.OpenReader(relPath, compression)
+	if err != nil {
+		return "", nil, err
+	}
+	return mimeType, rc, nil
 }
 
 func isFlowWorkerSessionRow(r sessionRow) bool {
