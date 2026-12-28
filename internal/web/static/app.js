@@ -8,7 +8,7 @@
   } = AceLab;
 
   const VALID_SETTINGS_SECTIONS = new Set(['models', 'appearance', 'behavior', 'system']);
-  const VALID_KNOWLEDGE_SUBTABS = new Set(['proposals', 'facts', 'rules']);
+  const VALID_KNOWLEDGE_SUBTABS = new Set(['proposals', 'facts', 'macros', 'rules']);
   const VALID_NAV_VIEWS = new Set(['sessions', 'chat', 'flow', 'tasks', 'knowledge', 'profiles', 'settings', 'ops']);
   const VALID_FEATURE_SLOTS = new Set(['chat', 'flow_agent', 'architect']);
   const SETTINGS_ENUM_FIELDS = new Set([
@@ -70,7 +70,7 @@
     } catch (err) {
       rawHash = '';
     }
-    const m = /^#(sessions|chat|flow|ops|tasks|knowledge(?:\/(proposals|facts|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
+    const m = /^#(sessions|chat|flow|ops|tasks|knowledge(?:\/(proposals|facts|macros|rules))?|profiles(?:\/([A-Za-z0-9._-]+))?|settings(?:\/(models|appearance|behavior|system))?)$/.exec(rawHash);
     if (!m) {
       return { view: 'chat', section: null, subtab: null, profileId: null, explicit: false };
     }
@@ -1178,6 +1178,7 @@
   Object.assign(AceLab, {
     switchView,
     syncViewHash,
+    dispatchSettingsPatch,
     handleActionClick,
     wireEvents,
     init
