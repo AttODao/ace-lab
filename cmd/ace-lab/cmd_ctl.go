@@ -538,11 +538,19 @@ func ctlConsolidate(args []string, stdout io.Writer) error {
 	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	projectID := fs.String("project", "", "optional project ID filter")
 	dryRun := fs.Bool("dry-run", false, "preview consolidation without disk, DB, or ACP mutations")
+	timeout := fs.Duration("timeout", 600*time.Second, "HTTP request timeout for consolidation")
+	maxBatches := fs.Int("max-batches", 0, "optional maximum number of adjudication batches (0 uses server default of 5; max 20)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("ctl consolidate: unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if *timeout <= 0 {
+		return errors.New("ctl consolidate: --timeout must be > 0")
+	}
+	if *maxBatches < 0 {
+		return errors.New("ctl consolidate: --max-batches must be >= 0")
 	}
 	tok, err := resolveCtlAuthToken(*authTokenFile, flagWasSet(fs, "auth-token-file"), *configDir, flagWasSet(fs, "config-dir"), pluginDirs)
 	if err != nil {
@@ -552,7 +560,10 @@ func ctlConsolidate(args []string, stdout io.Writer) error {
 		"project_id": strings.TrimSpace(*projectID),
 		"dry_run":    *dryRun,
 	}
-	raw, err := doJSONRequestWithTimeout(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/consolidate", payload, tok, 180*time.Second)
+	if *maxBatches > 0 {
+		payload["max_batches"] = *maxBatches
+	}
+	raw, err := doJSONRequestWithTimeout(http.MethodPost, strings.TrimRight(*addr, "/")+"/api/v1/ops/consolidate", payload, tok, *timeout)
 	if err != nil {
 		return fmt.Errorf("ctl consolidate: %w", err)
 	}

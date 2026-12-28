@@ -12402,6 +12402,24 @@ func TestOpsConsolidateDryRunAndLiveTriModal(t *testing.T) {
 	}
 	assertAPIErrorEnvelope(t, raw, "bad_request")
 
+	// 1b. Out-of-range max_batches (< 0 or > 20) -> 400 bad_request with 0 mutations.
+	for _, badBatches := range []int{-1, 21} {
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"max_batches": badBatches})
+		if st != http.StatusBadRequest {
+			t.Fatalf("POST /api/v1/ops/consolidate max_batches=%d status = %d, want 400; body=%s", badBatches, st, string(raw))
+		}
+		assertAPIErrorEnvelope(t, raw, "bad_request")
+		if deadAfterBad, err := env.store.GetKnowledgeItem(ctx, "rule:auto-pf-dead.md"); err != nil || deadAfterBad.Status != "active" {
+			t.Fatalf("max_batches=%d mutated rule:auto-pf-dead.md: %+v err=%v", badBatches, deadAfterBad, err)
+		}
+		if _, serr := os.Stat(deadRulePath); serr != nil {
+			t.Fatalf("max_batches=%d deleted %s: %v", badBatches, deadRulePath, serr)
+		}
+		if macrosAfterBad, err := env.store.ListToolMacros(ctx, scope, "active"); err != nil || len(macrosAfterBad) != 0 {
+			t.Fatalf("max_batches=%d synthesized macros: len=%d err=%v", badBatches, len(macrosAfterBad), err)
+		}
+	}
+
 	// 2. Dry-run -> reports planned archivals, executes ZERO DB/disk/macro mutations.
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{
 		"project_id": projID,
@@ -12425,6 +12443,32 @@ func TestOpsConsolidateDryRunAndLiveTriModal(t *testing.T) {
 	}
 	if macrosAfterDry, err := env.store.ListToolMacros(ctx, scope, "active"); err != nil || len(macrosAfterDry) != 0 {
 		t.Fatalf("dry_run synthesized macros: len=%d err=%v", len(macrosAfterDry), err)
+	}
+
+	// 2b. Dry-run with explicit max_batches=1 -> 200 OK with 0 mutations.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{
+		"project_id":  projID,
+		"dry_run":     true,
+		"max_batches": 1,
+	})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/ops/consolidate dry_run max_batches=1 status = %d, want 200; body=%s", st, string(raw))
+	}
+	var boundedDryResp consolidateResponse
+	if err := json.Unmarshal(raw, &boundedDryResp); err != nil {
+		t.Fatalf("decode dry_run max_batches=1 consolidate response: %v (raw=%s)", err, string(raw))
+	}
+	if !boundedDryResp.DryRun || boundedDryResp.Epoch != 15 || boundedDryResp.ItemsArchived != 1 || boundedDryResp.MacrosSynthesized != 0 {
+		t.Fatalf("dry_run max_batches=1 consolidate response = %+v, want dry_run=true epoch=15 items_archived=1 macros_synthesized=0", boundedDryResp)
+	}
+	if deadAfterBoundedDry, err := env.store.GetKnowledgeItem(ctx, "rule:auto-pf-dead.md"); err != nil || deadAfterBoundedDry.Status != "active" {
+		t.Fatalf("dry_run max_batches=1 mutated rule:auto-pf-dead.md: %+v err=%v", deadAfterBoundedDry, err)
+	}
+	if _, serr := os.Stat(deadRulePath); serr != nil {
+		t.Fatalf("dry_run max_batches=1 deleted %s: %v", deadRulePath, serr)
+	}
+	if macrosAfterBoundedDry, err := env.store.ListToolMacros(ctx, scope, "active"); err != nil || len(macrosAfterBoundedDry) != 0 {
+		t.Fatalf("dry_run max_batches=1 synthesized macros: len=%d err=%v", len(macrosAfterBoundedDry), err)
 	}
 
 	// 3. Real consolidation run -> synthesizes 1 macro, archives dead-path item on DB & disk, preserves pinned item.

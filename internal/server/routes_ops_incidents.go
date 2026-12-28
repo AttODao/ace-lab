@@ -2807,18 +2807,25 @@ type consolidateResponse struct {
 
 func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
 	var body struct {
-		ProjectID string `json:"project_id"`
-		DryRun    bool   `json:"dry_run"`
+		ProjectID  string `json:"project_id"`
+		DryRun     bool   `json:"dry_run"`
+		MaxBatches int    `json:"max_batches"`
 	}
 	if !decodeStrictJSON(w, r, &body, true) {
 		return
 	}
+	if body.MaxBatches < 0 || body.MaxBatches > 20 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "max_batches must be between 0 and 20")
+		return
+	}
 	projectID := strings.TrimSpace(body.ProjectID)
 	rep, err := s.RunConsolidation(r.Context(), gate.ConsolidationRequest{
-		ProjectID: projectID,
-		DryRun:    body.DryRun,
+		ProjectID:            projectID,
+		MaxAdjudicateBatches: body.MaxBatches,
+		DryRun:               body.DryRun,
 	})
 	if err != nil {
+		s.reportErr(fmt.Errorf("ops consolidate: %w", err))
 		writeJSONError(w, http.StatusInternalServerError, "consolidate_error", err.Error())
 		return
 	}
