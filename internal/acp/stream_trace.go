@@ -529,6 +529,73 @@ func (s *liveTurnState) appendText(text string, nowMS int64) StreamDeltaPayload 
 	}
 }
 
+func (s *liveTurnState) appendSeparator(sep string) (string, int) {
+	if sep == "" {
+		return "", utf16Len(s.text.String())
+	}
+	outStart := utf16Len(s.text.String())
+	s.text.WriteString(sep)
+	outDelta := utf16Len(sep)
+	if len(s.steps) == 0 || s.steps[len(s.steps)-1].Kind != "text" {
+		s.textStepSeq++
+		stepID := fmt.Sprintf("tx-%d", s.textStepSeq)
+		s.steps = append(s.steps, TurnStepTrace{
+			Kind:       "text",
+			ID:         stepID,
+			TextOffset: outStart,
+			TextLen:    outDelta,
+		})
+	} else {
+		s.steps[len(s.steps)-1].TextLen += outDelta
+	}
+	activeStep := s.steps[len(s.steps)-1]
+	return activeStep.ID, activeStep.TextOffset
+}
+
+func (s *liveTurnState) rollbackSeparator(sep string) bool {
+	if sep == "" {
+		return false
+	}
+	cur := s.text.String()
+	if !strings.HasSuffix(cur, sep) {
+		return false
+	}
+	prevLenUTF16 := utf16Len(cur)
+	trimmed := cur[:len(cur)-len(sep)]
+	s.text.Reset()
+	s.text.WriteString(trimmed)
+	newLenUTF16 := utf16Len(trimmed)
+	sepDelta := prevLenUTF16 - newLenUTF16
+	for i := len(s.steps) - 1; i >= 0; i-- {
+		if s.steps[i].Kind != "text" {
+			continue
+		}
+		if s.steps[i].TextOffset+s.steps[i].TextLen > newLenUTF16 {
+			s.steps[i].TextLen -= sepDelta
+			if s.steps[i].TextOffset+s.steps[i].TextLen > newLenUTF16 {
+				s.steps[i].TextLen = newLenUTF16 - s.steps[i].TextOffset
+			}
+			if s.steps[i].TextLen <= 0 {
+				poppedID := s.steps[i].ID
+				s.steps = append(s.steps[:i], s.steps[i+1:]...)
+				if s.activeThoughtIdx > i {
+					s.activeThoughtIdx--
+				}
+				if poppedID == fmt.Sprintf("tx-%d", s.textStepSeq) && s.textStepSeq > 0 {
+					s.textStepSeq--
+				}
+			}
+		}
+		break
+	}
+	for i := range s.steps {
+		if s.steps[i].Kind == "steer" && s.steps[i].TextOffset > newLenUTF16 {
+			s.steps[i].TextOffset = newLenUTF16
+		}
+	}
+	return true
+}
+
 func (s *liveTurnState) applyUpdate(ev UpdateEvent, nowMS int64) (StreamDeltaPayload, bool) {
 	switch ev.Kind {
 	case "agent_thought_chunk":
@@ -719,7 +786,21 @@ func (m *WorkerManager) resetTurnTrace(ms *managedSession, sessionID string) {
 	ms.mu.Unlock()
 }
 
-func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText string, usage *SessionPromptUsage) *TurnTrace {
+func stripTextSteps(steps []TurnStepTrace) []TurnStepTrace {
+	if len(steps) == 0 {
+		return steps
+	}
+	kept := make([]TurnStepTrace, 0, len(steps))
+	for _, step := range steps {
+		if step.Kind == "text" {
+			continue
+		}
+		kept = append(kept, step)
+	}
+	return kept
+}
+
+func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText string, usage *SessionPromptUsage, rewritten ...bool) *TurnTrace {
 	nowMS := m.clock.Now().UnixMilli()
 	ms.mu.Lock()
 	defer ms.mu.Unlock()
@@ -733,25 +814,21 @@ func (m *WorkerManager) finalizeTurnTrace(ms *managedSession, assistantText stri
 		u := *usage
 		st.usage = &u
 	}
+	isRewritten := len(rewritten) > 0 && rewritten[0]
 	rawStreamText := st.rawText.String()
 	snap := st.snapshot(nowMS, true)
-	if assistantText != "" {
+	if isRewritten {
+		// PostResponse middleware rewrote the assistant text: unconditionally update snap.Text
+		// (even when empty or matching rawStreamText) and strip pre-middleware "text" steps
+		// so rewritten text is never sliced at stale offsets.
+		snap.Text = assistantText
+		snap.Steps = stripTextSteps(snap.Steps)
+	} else if assistantText != "" {
 		if snap.Text == "" {
 			snap.Text = assistantText
 		} else if assistantText != snap.Text && assistantText != rawStreamText {
-			// PostResponse middleware rewrote the assistant text completely: update snap.Text
-			// and strip pre-middleware "text" steps so rewritten text is never sliced at stale offsets.
 			snap.Text = assistantText
-			if len(snap.Steps) > 0 {
-				kept := make([]TurnStepTrace, 0, len(snap.Steps))
-				for _, step := range snap.Steps {
-					if step.Kind == "text" {
-						continue
-					}
-					kept = append(kept, step)
-				}
-				snap.Steps = kept
-			}
+			snap.Steps = stripTextSteps(snap.Steps)
 		}
 	}
 	snap.Steps = normalizeStepOffsets(snap.Text, snap.Steps)

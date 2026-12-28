@@ -335,13 +335,9 @@ func (m *WorkerManager) SetMaxWarmWorkers(n int) {
 		return
 	}
 	m.mu.Lock()
-	changed := m.maxWarm != n
 	m.maxWarm = n
 	m.mu.Unlock()
-	evicted := m.evictLRUWithReserve("", 0)
-	if changed && evicted == 0 {
-		m.publishWorkersUpdated()
-	}
+	m.evictLRUWithReserve("", 0)
 }
 
 // RegisterSession registers or updates static configuration for a managed session.
@@ -373,6 +369,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	m.mu.Lock()
 	prev, existed := m.sessions[cfg.SessionID]
 	var prevCfg SessionConfig
+	var prevACPSessionID string
 	var prevTracker *knowledge.SessionKnowledgeTracker
 	var prevReplan *ReplanTracker
 	var prevLastMode string
@@ -383,6 +380,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	if existed {
 		prev.mu.Lock()
 		prevCfg = prev.cfg
+		prevACPSessionID = prev.acpSessionID
 		prevTracker = prev.knowledgeTracker
 		prevReplan = prev.replanTracker
 		prevLastMode = prev.lastMode
@@ -408,6 +406,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 				prev.mu.Lock()
 				if prev.regGen == newRegGen {
 					prev.cfg = prevCfg
+					prev.acpSessionID = prevACPSessionID
 					prev.knowledgeTracker = prevTracker
 					prev.replanTracker = prevReplan
 					prev.lastMode = prevLastMode
@@ -1138,13 +1137,16 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		m.nextRegGen++
 		existing.mu.Lock()
 		existing.regGen = m.nextRegGen
+		if existing.driver == nil && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
+			existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
+		}
 		preservedPrefix := existing.cfg.StaticPrefix
 		hasActiveOrResumable := existing.acpSessionID != ""
 		wasPlaceholder := existing.replanTracker == nil
 		existing.cfg = cfg
 		prevLang := strings.TrimSpace(existing.lastAgentLanguage)
 		nextLang := strings.TrimSpace(cfg.AgentLanguage)
-		if hasActiveOrResumable {
+		if hasActiveOrResumable && !wasPlaceholder {
 			existing.cfg.StaticPrefix = preservedPrefix
 			if (prevLang == "en" || prevLang == "ja") && (nextLang == "" || nextLang == "default") {
 				existing.pendingDeltas = append(existing.pendingDeltas, "Agent response language preference cleared; follow user prompt context.")
@@ -1158,9 +1160,6 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 			existing.lastUnattended = cfg.UnattendedMode
 		}
 		existing.lastAgentLanguage = nextLang
-		if existing.driver == nil && existing.acpSessionID == "" && strings.TrimSpace(cfg.ACPSessionRef) != "" {
-			existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
-		}
 		if existing.pendingTouchedPaths == nil {
 			existing.pendingTouchedPaths = make(map[string]struct{})
 		}
@@ -1269,6 +1268,7 @@ func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effo
 		m.mu.Unlock()
 		if closeDrv {
 			drv.Close()
+			m.publishWorkersUpdated()
 		}
 	}()
 

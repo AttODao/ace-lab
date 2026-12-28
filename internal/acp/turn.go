@@ -419,6 +419,12 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			break
 		}
 
+		ms.mu.Lock()
+		if ms.activeTurn != nil && res.Text != "" && res.Text == ms.activeTurn.rawText.String() && ms.activeTurn.text.Len() > 0 {
+			res.Text = ms.activeTurn.text.String()
+		}
+		ms.mu.Unlock()
+
 		// Post-turn safety net: drain any steer messages that arrived after the last hook
 		// invocation (or on an engine that did not fire PostInvocation/Stop) and deliver them
 		// via an immediate follow-up session/prompt so nothing is stranded on disk.
@@ -475,7 +481,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					if needSep && !strings.HasSuffix(ms.activeTurn.text.String(), "\n\n") {
 						ms.activeTurn.closeThinkingSpan(nowMS)
 						ms.activeTurn.phase = "streaming"
-						ms.activeTurn.text.WriteString("\n\n")
+						stepID, textOffset := ms.activeTurn.appendSeparator("\n\n")
 						ms.activeTurn.updateSeq++
 						pendingSep = true
 						m.publishStreamDelta(cfg.SessionID, ms.activeTurn.turnSeq, StreamDeltaPayload{
@@ -484,6 +490,8 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 							Phase:      ms.activeTurn.phase,
 							Text:       "\n\n",
 							ThinkingMS: ms.activeTurn.currentThinkingMS(nowMS),
+							StepID:     stepID,
+							TextOffset: textOffset,
 							TSMS:       nowMS,
 						})
 					}
@@ -493,8 +501,10 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 
 				ms.mu.Lock()
 				preFollowTextLen := 0
+				preFollowRawLen := 0
 				if ms.activeTurn != nil {
 					preFollowTextLen = ms.activeTurn.text.Len()
+					preFollowRawLen = ms.activeTurn.rawText.Len()
 				}
 				ms.mu.Unlock()
 
@@ -511,16 +521,28 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 					return TurnResult{SessionID: req.SessionID}, errors.Join(ferr, serr)
 				}
 				if strings.TrimSpace(fres.Text) != "" {
-					if needSep {
-						res.Text = res.Text + "\n\n" + fres.Text
-					} else {
-						res.Text = res.Text + fres.Text
-					}
-					pendingSep = false
+					followText := fres.Text
 					ms.mu.Lock()
 					if ms.activeTurn != nil {
+						curText := ms.activeTurn.text.String()
+						curRaw := ms.activeTurn.rawText.String()
+						if preFollowTextLen <= len(curText) && preFollowRawLen <= len(curRaw) {
+							streamedFollowText := curText[preFollowTextLen:]
+							streamedFollowRaw := curRaw[preFollowRawLen:]
+							if streamedFollowText != "" && fres.Text == streamedFollowRaw {
+								followText = streamedFollowText
+							}
+						}
+					}
+					if needSep {
+						res.Text = res.Text + "\n\n" + followText
+					} else {
+						res.Text = res.Text + followText
+					}
+					pendingSep = false
+					if ms.activeTurn != nil {
 						if ms.activeTurn.text.Len() == preFollowTextLen {
-							ms.activeTurn.text.WriteString(fres.Text)
+							ms.activeTurn.text.WriteString(followText)
 						} else if ms.activeTurn.text.String() != res.Text {
 							ms.activeTurn.text.Reset()
 							ms.activeTurn.text.WriteString(res.Text)
@@ -538,13 +560,15 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}
 			if pendingSep {
 				ms.mu.Lock()
-				if ms.activeTurn != nil && ms.activeTurn.text.String() != res.Text {
-					ms.activeTurn.text.Reset()
-					ms.activeTurn.text.WriteString(res.Text)
-					maxOff := utf16Len(res.Text)
-					for si := range ms.activeTurn.steps {
-						if ms.activeTurn.steps[si].Kind == "steer" && ms.activeTurn.steps[si].TextOffset > maxOff {
-							ms.activeTurn.steps[si].TextOffset = maxOff
+				if ms.activeTurn != nil {
+					if !ms.activeTurn.rollbackSeparator("\n\n") && ms.activeTurn.text.String() != res.Text {
+						ms.activeTurn.text.Reset()
+						ms.activeTurn.text.WriteString(res.Text)
+						maxOff := utf16Len(res.Text)
+						for si := range ms.activeTurn.steps {
+							if ms.activeTurn.steps[si].Kind == "steer" && ms.activeTurn.steps[si].TextOffset > maxOff {
+								ms.activeTurn.steps[si].TextOffset = maxOff
+							}
 						}
 					}
 				}
@@ -586,6 +610,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		if unattendedNow {
 			decisions, decErrs = ParseAutonomousDecisions(assistantText)
 		}
+		preMiddlewareText := assistantText
 		if m.middleware != nil {
 			var merr error
 			assistantText, merr = m.middleware.RunPostResponse(turnCtx, cfg.Profile.WorkflowPolicy.Middleware, MiddlewareContext{
@@ -601,6 +626,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				return TurnResult{SessionID: req.SessionID}, merr
 			}
 		}
+		rewritten := assistantText != preMiddlewareText
 		if turnCtx.Err() != nil {
 			return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 		}
@@ -622,7 +648,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		ms.mu.Unlock()
 		ms.replanTracker.Reset()
 		m.persistTurnToolOutcomes(turnCtx, ms, cfg, req.TurnSeq)
-		trace := m.finalizeTurnTrace(ms, assistantText, res.Usage)
+		trace := m.finalizeTurnTrace(ms, assistantText, res.Usage, rewritten)
 		return TurnResult{
 			SessionID:           cfg.SessionID,
 			ACPSessionID:        acpSID,
@@ -768,10 +794,15 @@ func (m *WorkerManager) closePoisonedDriver(turnCtx context.Context, ms *managed
 	// Poisoned/crashed driver: detach all sessions sharing drv and close immediately.
 	var detached []detachedSession
 	var otherSessions []*managedSession
+	hadBound := false
 	m.mu.Lock()
 	for _, other := range m.sessions {
+		if other == nil {
+			continue
+		}
 		other.mu.Lock()
 		if other.driver == drv {
+			hadBound = true
 			if other != ms {
 				otherSessions = append(otherSessions, other)
 				detached = append(detached, detachedSession{
@@ -781,6 +812,7 @@ func (m *WorkerManager) closePoisonedDriver(turnCtx context.Context, ms *managed
 					acpSessionID: other.acpSessionID,
 				})
 			}
+			m.clearReviewerPinLocked(other)
 			other.driver = nil
 			other.acpSessionID = ""
 		}
@@ -794,6 +826,9 @@ func (m *WorkerManager) closePoisonedDriver(turnCtx context.Context, ms *managed
 		other.steerMu.Unlock()
 	}
 	drv.Close()
+	if hadBound {
+		m.publishWorkersUpdated()
+	}
 	m.cleanupDetached(turnCtx, detached)
 }
 
