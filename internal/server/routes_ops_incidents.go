@@ -2708,6 +2708,9 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 		if overrideModel != "" {
 			modelID = overrideModel
 		}
+		matched := false
+		profileMatched := false
+		var matchedBinding *config.RoleBinding
 		for _, entry := range s.bundle.ResolvedModelCatalog() {
 			if entry.Model != modelID {
 				continue
@@ -2718,16 +2721,56 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 			if overrideEngine == "" && strings.TrimSpace(entry.Engine) != "" {
 				engineID = strings.TrimSpace(entry.Engine)
 			}
-			if strings.TrimSpace(entry.BehaviorProfile) != "" {
-				profileID = strings.TrimSpace(entry.BehaviorProfile)
+			if bp := strings.TrimSpace(entry.BehaviorProfile); bp != "" {
+				profileID = bp
+				profileMatched = true
 			}
+			matched = true
 			break
 		}
-		effort = s.resolveDefaultEffort(engineID, modelID, nil)
+		if !matched {
+			optKeys := make([]string, 0, len(s.bundle.Routing.OptionalProfiles))
+			for k := range s.bundle.Routing.OptionalProfiles {
+				optKeys = append(optKeys, k)
+			}
+			slices.Sort(optKeys)
+			for _, k := range optKeys {
+				b := s.bundle.Routing.OptionalProfiles[k]
+				if b.Model != modelID {
+					continue
+				}
+				if overrideEngine != "" && b.Engine != engineID {
+					continue
+				}
+				if overrideEngine == "" && strings.TrimSpace(b.Engine) != "" {
+					engineID = strings.TrimSpace(b.Engine)
+				}
+				if bp := strings.TrimSpace(b.BehaviorProfile); bp != "" {
+					profileID = bp
+					profileMatched = true
+				}
+				bCopy := b
+				bCopy.Engine = strings.TrimSpace(b.Engine)
+				matchedBinding = &bCopy
+				matched = true
+				break
+			}
+		}
+		if (!matched || !profileMatched) && (engineID != revBinding.Engine || modelID != revBinding.Model) {
+			profileID = ""
+		}
+		if matchedBinding == nil && engineID == revBinding.Engine && modelID == revBinding.Model {
+			matchedBinding = &revBinding
+		}
+		effort = s.resolveDefaultEffort(engineID, modelID, matchedBinding)
 	}
 	if overrideEffort := strings.TrimSpace(lcfg.AdjudicatorEffort); overrideEffort != "" {
 		effort = strings.ToLower(overrideEffort)
 		lcfg.AdjudicatorEffort = effort
+	}
+
+	if disallowed, derr := s.isModelDisallowed(modelID); derr != nil || disallowed {
+		return nil
 	}
 
 	engSpec, eok := s.bundle.Engines.Engines[engineID]
@@ -2757,6 +2800,9 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 	if worktreePath == "" {
 		worktreePath = strings.TrimSpace(s.cfg.DataDir)
 	}
+	if worktreePath == "" {
+		worktreePath = strings.TrimSpace(s.cfg.RuntimeDir)
+	}
 	return &gate.ProposalAdjudicator{
 		Manager: s.acp,
 		BaseCfg: acp.SessionConfig{
@@ -2772,6 +2818,8 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 			HookBinary:      aceBin,
 			IPCSock:         filepath.Join(s.cfg.RuntimeDir, "ipc.sock"),
 			RuntimeDir:      s.cfg.RuntimeDir,
+			KnowledgeDir:    s.cfg.KnowledgeDir,
+			VendorSkillsDir: s.cfg.VendorSkillsDir,
 			Mode:            "ask_plan",
 			DisableAllTools: true,
 			PolicyContext: policy.SessionContext{
@@ -2912,10 +2960,16 @@ func (s *Server) executeTrackedConsolidation(ctx context.Context, job *consolida
 			return
 		}
 		if r := recover(); r != nil {
-			s.finalizeConsolidateJob(job, req.ProjectID, gate.ConsolidationReport{}, fmt.Errorf("consolidation panic: %v", r))
-			panic(r)
+			runErr = fmt.Errorf("consolidation panic: %s", procutil.ScrubSecrets(fmt.Sprint(r)))
+			rep = gate.ConsolidationReport{}
+			s.finalizeConsolidateJob(job, req.ProjectID, rep, runErr)
+			return
 		}
-		s.finalizeConsolidateJob(job, req.ProjectID, rep, errors.New("consolidation terminated unexpectedly"))
+		termErr := errors.New("consolidation terminated unexpectedly")
+		s.finalizeConsolidateJob(job, req.ProjectID, rep, termErr)
+		if runErr == nil {
+			runErr = termErr
+		}
 	}()
 
 	lcfg := s.effectiveLearningConfig()
@@ -2939,10 +2993,15 @@ func (s *Server) executeTrackedConsolidation(ctx context.Context, job *consolida
 	return rep, runErr
 }
 
+// ErrServerDraining is returned when a mutating server operation is rejected because
+// the server is draining or shutting down.
+var ErrServerDraining = errors.New("server: draining")
+
 // RunConsolidation executes the 4-phase sleep-time learning consolidation pipeline
 // without holding s.knowledgeMu across reflection or ACP adjudicator calls.
 // Non-dry-run invocations are strictly serialized (single-flight) via s.consolidateMu,
-// returning gate.ErrConsolidationInProgress if another live consolidation is active.
+// returning ErrServerDraining while draining/shutting down or gate.ErrConsolidationInProgress
+// if another live consolidation is active.
 func (s *Server) RunConsolidation(ctx context.Context, req gate.ConsolidationRequest) (gate.ConsolidationReport, error) {
 	if req.DryRun {
 		lcfg := s.effectiveLearningConfig()
@@ -2961,15 +3020,27 @@ func (s *Server) RunConsolidation(ctx context.Context, req gate.ConsolidationReq
 	}
 
 	s.consolidateMu.Lock()
+	if s.IsDraining() || s.bgCtx.Err() != nil {
+		s.consolidateMu.Unlock()
+		return gate.ConsolidationReport{}, ErrServerDraining
+	}
 	if s.consolidateJob != nil && s.consolidateJob.Status == "running" {
 		s.consolidateMu.Unlock()
 		return gate.ConsolidationReport{}, gate.ErrConsolidationInProgress
 	}
 	job, initSnap := s.initConsolidateJobLocked(req)
+	s.bgWG.Add(1)
 	s.consolidateMu.Unlock()
+	defer s.bgWG.Done()
 
 	s.publishConsolidationUpdated(initSnap)
-	return s.executeTrackedConsolidation(ctx, job, req)
+	runCtx, cancel := context.WithCancel(ctx)
+	stopBG := context.AfterFunc(s.bgCtx, cancel)
+	defer func() {
+		stopBG()
+		cancel()
+	}()
+	return s.executeTrackedConsolidation(runCtx, job, req)
 }
 
 type consolidateResponse struct {
@@ -3119,20 +3190,20 @@ func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
 	}
 	if body.Async {
 		if s.IsDraining() || s.bgCtx.Err() != nil {
-			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining; refusing async consolidation")
+			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining")
 			return
 		}
 		s.consolidateMu.Lock()
+		if s.IsDraining() || s.bgCtx.Err() != nil {
+			s.consolidateMu.Unlock()
+			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining")
+			return
+		}
 		if s.consolidateJob != nil && s.consolidateJob.Status == "running" {
 			snap := cloneConsolidateJobStatus(s.consolidateJob)
 			s.consolidateMu.Unlock()
 			snap.AlreadyRunning = true
 			s.writeJSON(w, http.StatusAccepted, snap)
-			return
-		}
-		if s.IsDraining() || s.bgCtx.Err() != nil {
-			s.consolidateMu.Unlock()
-			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining; refusing async consolidation")
 			return
 		}
 		job, initSnap := s.initConsolidateJobLocked(req)
@@ -3152,6 +3223,10 @@ func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
 
 	rep, err := s.RunConsolidation(r.Context(), req)
 	if err != nil {
+		if errors.Is(err, ErrServerDraining) {
+			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining")
+			return
+		}
 		if errors.Is(err, gate.ErrConsolidationInProgress) {
 			writeJSONError(w, http.StatusConflict, "consolidate_in_progress", err.Error())
 			return
