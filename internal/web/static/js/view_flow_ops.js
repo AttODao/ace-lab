@@ -4880,6 +4880,9 @@
         if (inp) inp.value = '';
       }
       showToast(op === 'retry' ? 'Retry & downstream resume started' : `Node ${op} dispatched`);
+      if (op === 'cancel' || op === 'retry') {
+        if (typeof AceLab.loadBootstrap === 'function') AceLab.loadBootstrap(true).catch(() => {});
+      }
       return AceLab.loadFlow(runID).then(() => {
         if (state.selectedRunId === runID && state.selectedNodeId === nodeID) {
           hydrateSelectedFlowNode({ silent: true });
@@ -5079,6 +5082,7 @@
         json: {}
       }).then(() => {
         showToast('Flow cancelled');
+        if (typeof AceLab.loadBootstrap === 'function') AceLab.loadBootstrap(true).catch(() => {});
         return AceLab.loadFlow(rid).then(() => AceLab.refreshFlowList());
       }).catch((err) => showToast(err.message, true));
     },
