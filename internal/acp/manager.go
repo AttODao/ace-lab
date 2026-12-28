@@ -539,19 +539,22 @@ func (m *WorkerManager) QueueStateDelta(sessionID, delta string) {
 	m.mu.Unlock()
 }
 
-func inspectSteerDrainedRequest(r *http.Request) (acpSID string, texts []string) {
+func inspectSteerDrainedRequest(r *http.Request) (acpSID string, texts []string, tooLarge bool) {
 	if r.Body == nil {
-		return "", nil
+		return "", nil, false
 	}
 	origBody := r.Body
-	const maxSteerIPCBody = 1 << 20
-	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, maxSteerIPCBody+1))
+	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, maxHookBodyBytes+1))
 	r.Body = &restoredReadCloser{
 		Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
 		orig:   origBody,
 	}
-	if err != nil || len(bodyBytes) == 0 || len(bodyBytes) > maxSteerIPCBody {
-		return "", nil
+	var maxErr *http.MaxBytesError
+	if len(bodyBytes) > maxHookBodyBytes || errors.As(err, &maxErr) {
+		return "", nil, true
+	}
+	if err != nil || len(bodyBytes) == 0 {
+		return "", nil, false
 	}
 	var req struct {
 		Texts             []string `json:"texts"`
@@ -567,7 +570,7 @@ func inspectSteerDrainedRequest(r *http.Request) (acpSID string, texts []string)
 		} `json:"params,omitempty"`
 	}
 	if jerr := json.Unmarshal(bodyBytes, &req); jerr != nil {
-		return "", nil
+		return "", nil, false
 	}
 	for _, cand := range []string{req.ConversationID, req.ConversationIDAlt, req.SessionID, req.SessionIDAlt} {
 		if trimmed := strings.TrimSpace(cand); trimmed != "" {
@@ -583,7 +586,7 @@ func inspectSteerDrainedRequest(r *http.Request) (acpSID string, texts []string)
 			}
 		}
 	}
-	return acpSID, req.Texts
+	return acpSID, req.Texts, false
 }
 
 func wrapSteerDrainedRecorder(next http.HandlerFunc, mgr *WorkerManager) http.HandlerFunc {
@@ -591,14 +594,18 @@ func wrapSteerDrainedRecorder(next http.HandlerFunc, mgr *WorkerManager) http.Ha
 		return next
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		acpSID, texts := inspectSteerDrainedRequest(r)
+		acpSID, texts, tooLarge := inspectSteerDrainedRequest(r)
+		if tooLarge {
+			writeIPCJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
+			return
+		}
 		capW := &mcpResponseCapture{
 			ResponseWriter: w,
 			limit:          0,
 		}
 		next(capW, r)
 		if capW.status == http.StatusOK && len(texts) > 0 {
-			headerSID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+			headerSID, _ := mcp.ExtractIPCSessionID(r)
 			targetSID := resolveIPCSessionID(headerSID, acpSID, mgr.ResolveACPSessionID)
 			if targetSID != "" {
 				if targetSID != headerSID {
@@ -879,25 +886,28 @@ func wrapPreToolUseActivity(next http.HandlerFunc, mcpSrv *mcp.Server, mgr *Work
 
 const maxPreToolUseDenialsPerToolPerTurn = 3
 
-func inspectPreToolUseRequest(r *http.Request) (acpSID, toolName string) {
+func inspectPreToolUseRequest(r *http.Request) (acpSID, toolName string, tooLarge bool) {
 	if r.Body == nil {
-		return "", ""
+		return "", "", false
 	}
 	origBody := r.Body
-	const maxPreToolUseIPCBody = 1 << 20
-	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, maxPreToolUseIPCBody+1))
+	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, maxHookBodyBytes+1))
 	r.Body = &restoredReadCloser{
 		Reader: io.MultiReader(bytes.NewReader(bodyBytes), origBody),
 		orig:   origBody,
 	}
-	if err != nil || len(bodyBytes) == 0 || len(bodyBytes) > maxPreToolUseIPCBody {
-		return "", ""
+	var maxErr *http.MaxBytesError
+	if len(bodyBytes) > maxHookBodyBytes || errors.As(err, &maxErr) {
+		return "", "", true
+	}
+	if err != nil || len(bodyBytes) == 0 {
+		return "", "", false
 	}
 	var req PreToolUseRequest
 	if jerr := json.Unmarshal(bodyBytes, &req); jerr != nil {
-		return "", ""
+		return "", "", false
 	}
-	return req.effectiveACPSessionID(), req.effectiveToolName()
+	return req.effectiveACPSessionID(), req.effectiveToolName(), false
 }
 
 func wrapPreToolUseRecorder(next http.HandlerFunc, mgr *WorkerManager) http.HandlerFunc {
@@ -905,7 +915,11 @@ func wrapPreToolUseRecorder(next http.HandlerFunc, mgr *WorkerManager) http.Hand
 		return next
 	}
 	return func(w http.ResponseWriter, r *http.Request) {
-		acpSID, toolName := inspectPreToolUseRequest(r)
+		acpSID, toolName, tooLarge := inspectPreToolUseRequest(r)
+		if tooLarge {
+			writeIPCJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
+			return
+		}
 		capW := &mcpResponseCapture{
 			ResponseWriter: w,
 			limit:          64 * 1024,
@@ -918,7 +932,7 @@ func wrapPreToolUseRecorder(next http.HandlerFunc, mgr *WorkerManager) http.Hand
 		if err := json.Unmarshal(capW.buf, &dec); err != nil || dec.Decision != "deny" {
 			return
 		}
-		headerSID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+		headerSID, _ := mcp.ExtractIPCSessionID(r)
 		targetSID := resolveIPCSessionID(headerSID, acpSID, mgr.ResolveACPSessionID)
 		if targetSID == "" {
 			return
