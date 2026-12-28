@@ -3498,6 +3498,9 @@ func buildProposalApplyPlan(
 	case "fact":
 		factKind := deriveProposalFactKind(p)
 		cue := strings.TrimSpace(p.Cue)
+		if cue != "" && strings.ContainsAny(cue, "*/") && glob.ValidateGlob(cue) == nil && !knowledge.IsPathGatedFactCue(cue) {
+			cue = ""
+		}
 		meta := knowledge.FactMetadata{
 			Cue:         cue,
 			EvidenceRef: p.ID,
@@ -3542,7 +3545,7 @@ func buildProposalApplyPlan(
 		plan.itemKind = "always_on_fact"
 		if cue != "" {
 			plan.cueOrPaths = []string{cue}
-			if isPathGatedFactCue(cue) {
+			if knowledge.IsPathGatedFactCue(cue) {
 				plan.itemKind = "path_gated_fact"
 			}
 		}
@@ -3630,7 +3633,7 @@ func buildProposalApplyPlan(
 		plan.itemTitle = procutil.TruncateUTF8Bytes(strings.TrimSpace(p.Title), 120)
 		plan.anchorSrc = p.Lesson + " " + p.Cue + " " + slug
 		plan.applyFn = func(_ context.Context) (string, error) {
-			if _, werr := knowledge.WriteSkill(knowledgeDir, slug, skillContent); werr != nil {
+			if _, werr := knowledge.WriteSkillWithOptions(knowledgeDir, deps.ConfigDir, slug, skillContent, kopts); werr != nil {
 				return "", werr
 			}
 			return plan.storageRef, nil
@@ -3756,18 +3759,6 @@ func parseJSONStringSlice(raw string) []string {
 	return out
 }
 
-func isPathGatedFactCue(cue string) bool {
-	c := strings.TrimSpace(cue)
-	if c == "" || !strings.ContainsAny(c, "*/") {
-		return false
-	}
-	if glob.ValidateGlob(c) != nil {
-		return false
-	}
-	norm := filepath.ToSlash(c)
-	return strings.Trim(norm, "*/.?") != ""
-}
-
 func deriveProposalFactKind(p db.KnowledgeProposal) string {
 	if _, parsedMeta := knowledge.ParseStructuredFactLine(p.ProposedContent); parsedMeta.Kind != "" {
 		return parsedMeta.Kind
@@ -3843,7 +3834,7 @@ func buildProposalRuleContent(p db.KnowledgeProposal) string {
 	var b strings.Builder
 	hasProj := p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != ""
 	cue := strings.TrimSpace(p.Cue)
-	hasCueGlob := isPathGatedFactCue(cue)
+	hasCueGlob := knowledge.IsPathGatedFactCue(cue)
 	if hasProj || hasCueGlob {
 		b.WriteString("---\n")
 		if hasProj {
@@ -4352,37 +4343,165 @@ func parseCommandForMacroMining(runner, rawCmd string) ([]macroLexItem, string, 
 	}
 
 	shape := make([]string, 0, len(items))
-	segWordIdx := 0
-	for _, it := range items {
-		if it.isOp {
-			shape = append(shape, "OP:"+it.text)
-			segWordIdx = 0
-			continue
+	segStart := 0
+	for segStart <= len(items) {
+		segEnd := segStart
+		for segEnd < len(items) && !items[segEnd].isOp {
+			segEnd++
 		}
-		if segWordIdx == 0 {
-			shape = append(shape, "CMD:"+filepath.Base(it.text))
-		} else if strings.HasPrefix(it.text, "--") {
-			lowerFlag := strings.ToLower(it.text)
-			for _, badPref := range disallowedMacroFlagPrefixes {
-				if strings.HasPrefix(lowerFlag, badPref) {
+		seg := items[segStart:segEnd]
+		cmdIdx, prefixShape, ok := peelMacroSegmentEnvPrefix(seg)
+		if !ok || cmdIdx >= len(seg) {
+			return nil, "", false
+		}
+		shape = append(shape, prefixShape...)
+		segWordIdx := 0
+		for _, it := range seg[cmdIdx:] {
+			if segWordIdx == 0 {
+				shape = append(shape, "CMD:"+it.text)
+			} else if strings.HasPrefix(it.text, "--") {
+				if hasDisallowedMacroFlagPrefix(it.text) {
 					return nil, "", false
 				}
-			}
-			if eq := strings.IndexByte(it.text, '='); eq > 2 {
-				shape = append(shape, "FLAG:"+it.text[:eq+1]+"<arg>")
-			} else {
+				if eq := strings.IndexByte(it.text, '='); eq > 2 {
+					shape = append(shape, "FLAG:"+it.text[:eq+1]+"<arg>")
+				} else {
+					shape = append(shape, "FLAG:"+it.text)
+				}
+			} else if strings.HasPrefix(it.text, "-") && len(it.text) > 1 {
 				shape = append(shape, "FLAG:"+it.text)
+			} else if segWordIdx == 1 && !it.quoted && isMacroSubcommandWord(it.text) {
+				shape = append(shape, "SUB:"+it.text)
+			} else {
+				shape = append(shape, "<slot>")
 			}
-		} else if strings.HasPrefix(it.text, "-") && len(it.text) > 1 {
-			shape = append(shape, "FLAG:"+it.text)
-		} else if segWordIdx == 1 && !it.quoted && isMacroSubcommandWord(it.text) {
-			shape = append(shape, "SUB:"+it.text)
-		} else {
-			shape = append(shape, "<slot>")
+			segWordIdx++
 		}
-		segWordIdx++
+		if segEnd >= len(items) {
+			break
+		}
+		shape = append(shape, "OP:"+items[segEnd].text)
+		segStart = segEnd + 1
 	}
 	return items, runner + "\x00" + strings.Join(shape, "\x1f"), true
+}
+
+func hasDisallowedMacroFlagPrefix(tok string) bool {
+	lowerFlag := strings.ToLower(tok)
+	for _, badPref := range disallowedMacroFlagPrefixes {
+		if strings.HasPrefix(lowerFlag, badPref) {
+			return true
+		}
+	}
+	return false
+}
+
+func isMacroEnvAssignment(word string) bool {
+	eq := strings.IndexByte(word, '=')
+	if eq <= 0 {
+		return false
+	}
+	name := word[:eq]
+	if (name[0] < 'A' || name[0] > 'Z') && (name[0] < 'a' || name[0] > 'z') && name[0] != '_' {
+		return false
+	}
+	for i := 1; i < len(name); i++ {
+		c := name[i]
+		isLetter := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || c == '_'
+		isDigit := c >= '0' && c <= '9'
+		if !isLetter && !isDigit {
+			return false
+		}
+	}
+	return true
+}
+
+func hasMacroEnvSplitStringFlag(cur string) bool {
+	if cur == "--split-string" || strings.HasPrefix(cur, "--split-string=") {
+		return true
+	}
+	if strings.HasPrefix(cur, "-") && !strings.HasPrefix(cur, "--") && len(cur) > 1 {
+		for i := 1; i < len(cur); i++ {
+			switch cur[i] {
+			case 'S':
+				return true
+			case 'u', 'C', 'P', 'a':
+				return false
+			}
+		}
+	}
+	return false
+}
+
+func macroEnvFlagConsumesNext(cur string) bool {
+	if strings.HasPrefix(cur, "--") {
+		for _, lf := range []string{"--unset", "--chdir", "--altpath", "--argv0", "--env0-from"} {
+			if cur == lf {
+				return true
+			}
+		}
+		return false
+	}
+	if strings.HasPrefix(cur, "-") && len(cur) > 1 {
+		for i := 1; i < len(cur); i++ {
+			if strings.IndexByte("uCPa", cur[i]) >= 0 {
+				return i == len(cur)-1
+			}
+		}
+	}
+	return false
+}
+
+// peelMacroSegmentEnvPrefix skips leading KEY=VALUE assignments and env wrapper tokens
+// within one operator-delimited segment (matching policy's env-peeling convention),
+// returning the index of the real command token and fixed shape tokens for the peeled prefix.
+func peelMacroSegmentEnvPrefix(seg []macroLexItem) (int, []string, bool) {
+	idx := 0
+	var prefixShape []string
+
+	for idx < len(seg) && !seg[idx].isOp && isMacroEnvAssignment(seg[idx].text) {
+		prefixShape = append(prefixShape, "ENV:"+seg[idx].text)
+		idx++
+	}
+
+	for idx < len(seg) && !seg[idx].isOp && filepath.Base(seg[idx].text) == "env" {
+		prefixShape = append(prefixShape, "ENVWRAP:"+seg[idx].text)
+		idx++
+		for idx < len(seg) && !seg[idx].isOp {
+			cur := seg[idx].text
+			if isMacroEnvAssignment(cur) {
+				prefixShape = append(prefixShape, "ENV:"+cur)
+				idx++
+				continue
+			}
+			if cur == "--" {
+				prefixShape = append(prefixShape, "ENVFLAG:--")
+				idx++
+				break
+			}
+			if hasMacroEnvSplitStringFlag(cur) {
+				return 0, nil, false
+			}
+			if strings.HasPrefix(cur, "-") {
+				if strings.HasPrefix(cur, "--") && hasDisallowedMacroFlagPrefix(cur) {
+					return 0, nil, false
+				}
+				prefixShape = append(prefixShape, "ENVFLAG:"+cur)
+				idx++
+				if macroEnvFlagConsumesNext(cur) {
+					if idx >= len(seg) || seg[idx].isOp {
+						return 0, nil, false
+					}
+					prefixShape = append(prefixShape, "ENVARG:"+seg[idx].text)
+					idx++
+				}
+				continue
+			}
+			break
+		}
+	}
+
+	return idx, prefixShape, true
 }
 
 func isTrivialMacroCommand(items []macroLexItem) bool {
@@ -4401,12 +4520,16 @@ func isTrivialMacroCommand(items []macroLexItem) bool {
 	if hasOp {
 		return false
 	}
-	head := filepath.Base(items[0].text)
+	cmdIdx, _, ok := peelMacroSegmentEnvPrefix(items)
+	if !ok || cmdIdx >= len(items) {
+		return true
+	}
+	head := filepath.Base(items[cmdIdx].text)
 	if trivialMacroBinaries[head] {
 		return true
 	}
-	if head == "git" && len(items) >= 2 && !items[1].isOp {
-		sub := items[1].text
+	if head == "git" && cmdIdx+1 < len(items) && !items[cmdIdx+1].isOp {
+		sub := items[cmdIdx+1].text
 		if sub == "status" || sub == "diff" {
 			return true
 		}
@@ -4647,13 +4770,17 @@ func dryRunValidateMacroCandidate(
 
 func buildSynthesizedMacroName(items []macroLexItem, fp string, existing map[string]bool) string {
 	var baseParts []string
-	if len(items) > 0 && !items[0].isOp {
-		if head := slugifyIdentifier(filepath.Base(items[0].text), 16); head != "" {
+	cmdIdx := 0
+	if peeled, _, ok := peelMacroSegmentEnvPrefix(items); ok && peeled < len(items) {
+		cmdIdx = peeled
+	}
+	if cmdIdx < len(items) && !items[cmdIdx].isOp {
+		if head := slugifyIdentifier(filepath.Base(items[cmdIdx].text), 16); head != "" {
 			baseParts = append(baseParts, head)
 		}
 	}
-	if len(items) > 1 && !items[1].isOp && !strings.HasPrefix(items[1].text, "-") && isMacroSubcommandWord(items[1].text) {
-		if sub := slugifyIdentifier(items[1].text, 16); sub != "" {
+	if cmdIdx+1 < len(items) && !items[cmdIdx+1].isOp && !strings.HasPrefix(items[cmdIdx+1].text, "-") && isMacroSubcommandWord(items[cmdIdx+1].text) {
+		if sub := slugifyIdentifier(items[cmdIdx+1].text, 16); sub != "" {
 			baseParts = append(baseParts, sub)
 		}
 	}

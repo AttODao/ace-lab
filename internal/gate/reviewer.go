@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"database/sql"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
@@ -1216,21 +1217,21 @@ func (a *ProposalAdjudicator) adjudicateFactProposal(
 	}
 
 	cue := strings.TrimSpace(p.Cue)
+	if cue != "" && strings.ContainsAny(cue, "*/") && !knowledge.IsPathGatedFactCue(cue) {
+		cue = ""
+	}
 	if cue == "" {
 		for _, rawGlob := range d.PathGlobs {
 			cand := strings.TrimSpace(rawGlob)
-			if isPathGatedFactCue(cand) {
+			if knowledge.IsPathGatedFactCue(cand) {
 				cue = cand
 				break
 			}
 		}
 	}
-	if cue != "" && strings.ContainsAny(cue, "*/") && glob.ValidateGlob(cue) != nil {
-		cue = ""
-	}
 
 	anchors := mergeValidatedAnchorTokens(curatedLine, cue, d.AnchorTokens)
-	if !isPathGatedFactCue(cue) && len(anchors) < 2 {
+	if !knowledge.IsPathGatedFactCue(cue) && len(anchors) < 2 {
 		return a.recordDeferHuman(ctx, p.ID, d, "fact_insufficient_specificity", anchors, d.PathGlobs, nowUnix, report)
 	}
 
@@ -1416,22 +1417,12 @@ func (a *ProposalAdjudicator) adjudicateRuleProposal(
 	}
 
 	targetPath := "rules/" + ruleName + ".md"
-	if _, uerr := a.Store.UpdatePendingKnowledgeProposal(ctx, p.ID, db.KnowledgeProposalEdit{
-		Title:           p.Title,
-		Cue:             pathGlobs[0],
-		Lesson:          normalizeSingleLine(curated),
-		Confidence:      p.Confidence,
-		ProposedContent: ruleDoc,
-		LintStatus:      "passed",
-		LintReport:      p.LintReport,
-	}); uerr != nil {
-		return fmt.Errorf("gate: update curated rule proposal %s: %w", p.ID, uerr)
-	}
-	if _, terr := a.Store.Writer().ExecContext(ctx,
-		`UPDATE knowledge_proposals SET target_path = ? WHERE id = ? AND status = 'pending';`,
-		targetPath, p.ID,
-	); terr != nil {
-		return fmt.Errorf("gate: update auto-rule target_path for %s: %w", p.ID, terr)
+	if uerr := updatePendingAutoRuleProposal(
+		ctx, a.Store, p.ID,
+		p.Title, pathGlobs[0], normalizeSingleLine(curated),
+		p.Confidence, ruleDoc, "passed", p.LintReport, targetPath,
+	); uerr != nil {
+		return uerr
 	}
 
 	appliedAdjJSON, err := marshalAdjudicationRecord(adjudicationRecord{
@@ -1475,6 +1466,78 @@ func (a *ProposalAdjudicator) adjudicateRuleProposal(
 		if superseded {
 			report.Superseded++
 		}
+	}
+	return nil
+}
+
+func updatePendingAutoRuleProposal(
+	ctx context.Context,
+	store *db.Store,
+	proposalID string,
+	title, cue, lesson, confidence, proposedContent, lintStatus, lintReport, targetPath string,
+) (retErr error) {
+	if store == nil {
+		return errors.New("gate: nil db store")
+	}
+	if strings.TrimSpace(title) == "" {
+		return fmt.Errorf("%w: empty title", db.ErrInvalidProposal)
+	}
+	if strings.TrimSpace(lesson) == "" {
+		return fmt.Errorf("%w: empty lesson", db.ErrInvalidProposal)
+	}
+	switch confidence {
+	case "high", "medium", "low":
+	default:
+		return fmt.Errorf("%w: invalid confidence %q", db.ErrInvalidProposal, confidence)
+	}
+	switch lintStatus {
+	case "pending", "passed", "failed":
+	default:
+		return fmt.Errorf("%w: invalid lint_status %q", db.ErrInvalidProposal, lintStatus)
+	}
+	if strings.TrimSpace(targetPath) == "" {
+		return fmt.Errorf("%w: empty target_path", db.ErrInvalidProposal)
+	}
+
+	tx, err := store.Writer().BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("gate: begin update curated rule proposal %s tx: %w", proposalID, err)
+	}
+	defer func() {
+		if rerr := tx.Rollback(); rerr != nil && !errors.Is(rerr, sql.ErrTxDone) {
+			retErr = errors.Join(retErr, fmt.Errorf("gate: rollback update curated rule proposal %s tx: %w", proposalID, rerr))
+		}
+	}()
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_proposals
+		SET title = ?, cue = ?, lesson = ?, confidence = ?, proposed_content = ?, lint_status = ?, lint_report = ?, target_path = ?
+		WHERE id = ? AND status = 'pending';`,
+		title, cue, lesson, confidence, proposedContent, lintStatus, lintReport, targetPath, proposalID,
+	)
+	if err != nil {
+		return fmt.Errorf("gate: update curated rule proposal %s: %w", proposalID, err)
+	}
+	rowsAffected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("gate: update curated rule proposal %s rows affected: %w", proposalID, err)
+	}
+	if rowsAffected != 1 {
+		var currentStatus string
+		qerr := tx.QueryRowContext(ctx,
+			`SELECT status FROM knowledge_proposals WHERE id = ?;`,
+			proposalID,
+		).Scan(&currentStatus)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", db.ErrProposalNotFound, proposalID)
+		}
+		if qerr != nil {
+			return fmt.Errorf("gate: inspect rule proposal status %s: %w", proposalID, qerr)
+		}
+		return fmt.Errorf("%w: proposal %s status=%s expected=pending", db.ErrProposalAlreadyResolved, proposalID, currentStatus)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("gate: commit update curated rule proposal %s tx: %w", proposalID, err)
 	}
 	return nil
 }

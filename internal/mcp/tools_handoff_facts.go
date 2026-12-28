@@ -366,6 +366,11 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 		if kdir == "" {
 			return "ace_fact_append: global knowledge directory is not configured", true
 		}
+		var nerr error
+		meta, nerr = normalizeFactMetadataForAppend(args.Entry, meta)
+		if nerr != nil {
+			return fmt.Sprintf("ace_fact_append: %v", nerr), true
+		}
 		id, err := knowledge.AppendStructuredGlobalFact(ctx, kdir, args.Entry, meta, kopts)
 		if err != nil {
 			return fmt.Sprintf("ace_fact_append: %v", err), true
@@ -385,6 +390,11 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 	if pctx.PrimaryProjectID == nil || *pctx.PrimaryProjectID == "" {
 		return "ace_fact_append: refused on Projectless General session (no git repository)", true
 	}
+	var nerr error
+	meta, nerr = normalizeFactMetadataForAppend(args.Entry, meta)
+	if nerr != nil {
+		return fmt.Sprintf("ace_fact_append: %v", nerr), true
+	}
 	sha, err := knowledge.AppendStructuredFact(ctx, pctx.WorktreePath, args.Entry, meta, kopts)
 	if err != nil {
 		return fmt.Sprintf("ace_fact_append: %v", err), true
@@ -401,12 +411,15 @@ func (s *Server) toolFactAppend(ctx context.Context, state *SessionState, rawArg
 	return string(b), false
 }
 
-func isPathGatedFactCue(cue string) bool {
-	c := strings.TrimSpace(cue)
-	if c == "" || c == "*" || c == "**" || c == "**/*" {
-		return false
+func normalizeFactMetadataForAppend(entry string, meta knowledge.FactMetadata) (knowledge.FactMetadata, error) {
+	meta.Cue = strings.TrimSpace(meta.Cue)
+	if meta.Cue != "" && strings.ContainsAny(meta.Cue, "*/") && !knowledge.IsPathGatedFactCue(meta.Cue) {
+		if _, err := knowledge.FormatStructuredFact(entry, meta); err != nil {
+			return knowledge.FactMetadata{}, err
+		}
+		meta.Cue = ""
 	}
-	return strings.ContainsAny(c, "*/")
+	return meta, nil
 }
 
 func (s *Server) recordAppendedFactKnowledgeItem(
@@ -420,6 +433,13 @@ func (s *Server) recordAppendedFactKnowledgeItem(
 	if s.db == nil || ctx.Err() != nil {
 		return
 	}
+	cue := strings.TrimSpace(meta.Cue)
+	if cue != "" && strings.ContainsAny(cue, "*/") && !knowledge.IsPathGatedFactCue(cue) {
+		cue = ""
+		meta.Cue = ""
+	} else {
+		meta.Cue = cue
+	}
 	formatted, err := knowledge.FormatStructuredFact(entry, meta)
 	if err != nil {
 		log.Printf("mcp: format fact for knowledge_items tracking (%s): %v", scope, err)
@@ -430,11 +450,10 @@ func (s *Server) recordAppendedFactKnowledgeItem(
 	contentSHA := hex.EncodeToString(sum[:])
 	itemID := "fact:" + contentSHA[:16]
 
-	cue := strings.TrimSpace(meta.Cue)
 	itemKind := "always_on_fact"
 	cueOrPathsJSON := "[]"
 	if cue != "" {
-		if isPathGatedFactCue(cue) {
+		if knowledge.IsPathGatedFactCue(cue) {
 			itemKind = "path_gated_fact"
 		}
 		cueBytes, merr := json.Marshal([]string{cue})
