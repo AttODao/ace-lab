@@ -2,6 +2,8 @@ package knowledge
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -10,6 +12,7 @@ import (
 	"regexp"
 	"sort"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/gitlock"
 	"github.com/AttODao/ace-lab/internal/glob"
@@ -19,6 +22,7 @@ import (
 var (
 	factMetaCommentRE = regexp.MustCompile(`<!-- ace-fact:[^>]*-->[ \t]*`)
 	ruleNameRE        = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`)
+	skillSlugRE       = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 )
 
 const (
@@ -40,6 +44,13 @@ type LoadedKnowledge struct {
 // Tier 1 rules/*.md (split into UnconditionalRules and PathGatedRules), Global Operational Facts,
 // and repository .ace/facts.md. Missing optional files or directories are ignored cleanly.
 func LoadSessionKnowledge(knowledgeDir, configDir, worktreePath string) (LoadedKnowledge, error) {
+	return LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, "")
+}
+
+// LoadSessionKnowledgeForProject loads Tier 0 OWNER_PROFILE.md, Tier 1 rules/*.md scoped to
+// primaryProjectID (skipping rules whose frontmatter project: is non-empty and does not match
+// primaryProjectID), Global Operational Facts, and repository .ace/facts.md.
+func LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, primaryProjectID string) (LoadedKnowledge, error) {
 	var loaded LoadedKnowledge
 
 	owner, err := loadOwnerProfile(knowledgeDir, configDir)
@@ -48,7 +59,7 @@ func LoadSessionKnowledge(knowledgeDir, configDir, worktreePath string) (LoadedK
 	}
 	loaded.OwnerProfile = owner
 
-	uncond, gated, err := loadRules(knowledgeDir, configDir)
+	uncond, gated, err := loadRules(knowledgeDir, configDir, primaryProjectID)
 	if err != nil {
 		return loaded, err
 	}
@@ -100,10 +111,12 @@ func ParsePathGatedFacts(raw string) (staticFacts string, gated []RuleDoc) {
 			_, meta := ParseStructuredFactLine(trimmed)
 			if strings.ContainsAny(meta.Cue, "*/") && glob.ValidateGlob(meta.Cue) == nil {
 				idx++
+				canonical := strings.TrimSpace(stripFactMetadata(trimmed))
 				gated = append(gated, RuleDoc{
-					Name:  fmt.Sprintf("fact:%d", idx),
-					Paths: []string{meta.Cue},
-					Body:  trimmed,
+					Name:   fmt.Sprintf("fact:%d", idx),
+					ItemID: "fact:" + sha256Hex16(canonical),
+					Paths:  []string{meta.Cue},
+					Body:   trimmed,
 				})
 				continue
 			}
@@ -122,6 +135,11 @@ func ParsePathGatedFacts(raw string) (staticFacts string, gated []RuleDoc) {
 		return "", gated
 	}
 	return strings.TrimSpace(strings.Join(staticLines, "\n")), gated
+}
+
+func sha256Hex16(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:8])
 }
 
 // BuildKnowledgeStaticPrefix deterministically joins basePrefix, Tier 0 Owner Profile,
@@ -176,7 +194,8 @@ func loadOwnerProfile(knowledgeDir, configDir string) (string, error) {
 	return "", nil
 }
 
-func loadRules(knowledgeDir, configDir string) (unconditional, pathGated []RuleDoc, err error) {
+func loadRules(knowledgeDir, configDir, primaryProjectID string) (unconditional, pathGated []RuleDoc, err error) {
+	proj := strings.TrimSpace(primaryProjectID)
 	seen := make(map[string]bool)
 	loadDir := func(baseDir string) error {
 		if strings.TrimSpace(baseDir) == "" {
@@ -210,6 +229,10 @@ func loadRules(knowledgeDir, configDir string) (unconditional, pathGated []RuleD
 			}
 			ruleName := strings.TrimSuffix(name, ".md")
 			doc := ParseRuleFrontmatter(ruleName, string(data))
+			doc.ItemID = "rule:" + filepath.ToSlash(name)
+			if doc.ProjectID != "" && doc.ProjectID != proj {
+				continue
+			}
 			if len(doc.Paths) == 0 {
 				unconditional = append(unconditional, doc)
 			} else {
@@ -1070,4 +1093,251 @@ func DeleteRule(knowledgeDir, configDir, name string, opts LinterOptions) (rever
 		return false, err
 	}
 	return hasConfigFallback, nil
+}
+
+func validateSkillSlug(slug string) error {
+	if !skillSlugRE.MatchString(slug) {
+		return fmt.Errorf("knowledge: invalid skill slug %q (must match ^[a-z0-9][a-z0-9_-]{0,63}$)", slug)
+	}
+	return nil
+}
+
+// WriteSkill validates slug and SKILL.md content (UTF-8, no NUL/shebang/secrets, plus full staged
+// LintKnowledgeDir check) and atomically writes <knowledgeDir>/skills/<slug>/SKILL.md under .knowledge.lock.
+func WriteSkill(knowledgeDir, slug, content string) (string, error) {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return "", ErrKnowledgeDirUnset
+	}
+	if err := validateSkillSlug(slug); err != nil {
+		return "", err
+	}
+	if strings.TrimSpace(content) == "" {
+		return "", errors.New("knowledge: skill content must be non-empty")
+	}
+	if !utf8.ValidString(content) {
+		return "", errors.New("knowledge: skill content is not valid UTF-8")
+	}
+	if strings.ContainsRune(content, 0) {
+		return "", errors.New("knowledge: skill content contains NUL byte")
+	}
+	if strings.HasPrefix(strings.TrimLeft(strings.TrimPrefix(content, "\xef\xbb\xbf"), " \t\r\n"), "#!") {
+		return "", errors.New("knowledge: skill content must be prose, not a shebang script")
+	}
+	if procutil.ScrubSecrets(content) != content {
+		return "", fmt.Errorf("%w: skill content matched secret redaction pattern", ErrSecretMarkerFound)
+	}
+
+	absKnow, err := filepath.Abs(knowledgeDir)
+	if err != nil {
+		return "", fmt.Errorf("knowledge: abs knowledge dir: %w", err)
+	}
+	knowExists, evalRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
+	if err != nil {
+		return "", err
+	}
+	if !knowExists {
+		if merr := os.MkdirAll(absKnow, 0o700); merr != nil {
+			return "", fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
+		}
+		_, evalRoot, err = verifyKnowledgeDirNotSymlink(absKnow)
+		if err != nil {
+			return "", err
+		}
+	}
+	lockPath := filepath.Join(absKnow, knowledgeLockFileName)
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, lockPath); lerr != nil {
+		return "", lerr
+	}
+	skillsDir := filepath.Join(absKnow, "skills")
+	skillDir := filepath.Join(skillsDir, slug)
+	skillMDPath := filepath.Join(skillDir, "SKILL.md")
+	skillsExists, derr := verifyChildDirNotSymlink(evalRoot, skillsDir)
+	if derr != nil {
+		return "", derr
+	}
+	if skillsExists {
+		slugExists, serr := verifyChildDirNotSymlink(evalRoot, skillDir)
+		if serr != nil {
+			return "", serr
+		}
+		if slugExists {
+			if _, ferr := verifyChildFileNotSymlink(evalRoot, skillMDPath); ferr != nil {
+				return "", ferr
+			}
+		}
+	}
+
+	if err := gitlock.WithFileLock(context.Background(), lockPath, func() error {
+		lockedExists, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow)
+		if verr != nil {
+			return verr
+		}
+		if lockedExists {
+			sExists, serr := verifyChildDirNotSymlink(lockedRoot, skillsDir)
+			if serr != nil {
+				return serr
+			}
+			if sExists {
+				dExists, derr := verifyChildDirNotSymlink(lockedRoot, skillDir)
+				if derr != nil {
+					return derr
+				}
+				if dExists {
+					if _, ferr := verifyChildFileNotSymlink(lockedRoot, skillMDPath); ferr != nil {
+						return ferr
+					}
+				}
+			}
+		}
+		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, "", LinterOptions{}, func(stageDir string) error {
+			return writeStageFile(filepath.Join(stageDir, "skills", slug, "SKILL.md"), content)
+		}); err != nil {
+			return err
+		}
+		if !lockedExists {
+			if merr := os.MkdirAll(absKnow, 0o700); merr != nil {
+				return fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
+			}
+		}
+		_, lockedRoot, verr = verifyKnowledgeDirNotSymlink(absKnow)
+		if verr != nil {
+			return verr
+		}
+		sExists, serr := verifyChildDirNotSymlink(lockedRoot, skillsDir)
+		if serr != nil {
+			return serr
+		}
+		if !sExists {
+			if merr := os.MkdirAll(skillsDir, 0o755); merr != nil {
+				return fmt.Errorf("knowledge: mkdir skills dir: %w", merr)
+			}
+			if _, verr := verifyChildDirNotSymlink(lockedRoot, skillsDir); verr != nil {
+				return verr
+			}
+		}
+		dExists, derr := verifyChildDirNotSymlink(lockedRoot, skillDir)
+		if derr != nil {
+			return derr
+		}
+		if !dExists {
+			if merr := os.MkdirAll(skillDir, 0o755); merr != nil {
+				return fmt.Errorf("knowledge: mkdir skill dir: %w", merr)
+			}
+			if _, verr := verifyChildDirNotSymlink(lockedRoot, skillDir); verr != nil {
+				return verr
+			}
+		}
+		if _, ferr := verifyChildFileNotSymlink(lockedRoot, skillMDPath); ferr != nil {
+			return ferr
+		}
+		if werr := procutil.WriteFileAtomic(skillMDPath, ".ace-skill-*.tmp", []byte(content), 0o644); werr != nil {
+			return fmt.Errorf("knowledge: %w", werr)
+		}
+		return nil
+	}); err != nil {
+		return "", err
+	}
+	return skillMDPath, nil
+}
+
+// DeleteSkill removes <knowledgeDir>/skills/<slug>/ under .knowledge.lock after verifying symlink
+// safety and running a staged LintKnowledgeDir check (aborting with 0 disk mutations on broken links).
+func DeleteSkill(knowledgeDir, slug string) error {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return ErrKnowledgeDirUnset
+	}
+	if err := validateSkillSlug(slug); err != nil {
+		return err
+	}
+	absKnow, err := filepath.Abs(knowledgeDir)
+	if err != nil {
+		return fmt.Errorf("knowledge: abs knowledge dir: %w", err)
+	}
+	knowExists, evalRoot, err := verifyKnowledgeDirNotSymlink(absKnow)
+	if err != nil {
+		return err
+	}
+	missingErr := func() error {
+		return fmt.Errorf("knowledge: skill %s: %w", slug, os.ErrNotExist)
+	}
+	if !knowExists {
+		return missingErr()
+	}
+	lockPath := filepath.Join(absKnow, knowledgeLockFileName)
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, lockPath); lerr != nil {
+		return lerr
+	}
+	skillsDir := filepath.Join(absKnow, "skills")
+	skillsExists, err := verifyChildDirNotSymlink(evalRoot, skillsDir)
+	if err != nil {
+		return err
+	}
+	if !skillsExists {
+		return missingErr()
+	}
+	skillDir := filepath.Join(skillsDir, slug)
+	slugExists, err := verifyChildDirNotSymlink(evalRoot, skillDir)
+	if err != nil {
+		return err
+	}
+	if !slugExists {
+		return missingErr()
+	}
+	skillMDPath := filepath.Join(skillDir, "SKILL.md")
+	mdExists, err := verifyChildFileNotSymlink(evalRoot, skillMDPath)
+	if err != nil {
+		return err
+	}
+	if !mdExists {
+		return missingErr()
+	}
+
+	return gitlock.WithFileLock(context.Background(), lockPath, func() error {
+		lockedExists, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow)
+		if verr != nil {
+			return verr
+		}
+		if !lockedExists {
+			return missingErr()
+		}
+		sExists, serr := verifyChildDirNotSymlink(lockedRoot, skillsDir)
+		if serr != nil {
+			return serr
+		}
+		if !sExists {
+			return missingErr()
+		}
+		dExists, derr := verifyChildDirNotSymlink(lockedRoot, skillDir)
+		if derr != nil {
+			return derr
+		}
+		if !dExists {
+			return missingErr()
+		}
+		fExists, ferr := verifyChildFileNotSymlink(lockedRoot, skillMDPath)
+		if ferr != nil {
+			return ferr
+		}
+		if !fExists {
+			return missingErr()
+		}
+
+		if err := validateStagedKnowledgeMutation(absKnow, true, "", LinterOptions{}, func(stageDir string) error {
+			return makeTreeWritableAndRemove(filepath.Join(stageDir, "skills", slug))
+		}); err != nil {
+			return err
+		}
+
+		if _, lockedRoot, verr := verifyKnowledgeDirNotSymlink(absKnow); verr != nil {
+			return verr
+		} else if _, serr := verifyChildDirNotSymlink(lockedRoot, skillsDir); serr != nil {
+			return serr
+		} else if _, derr := verifyChildDirNotSymlink(lockedRoot, skillDir); derr != nil {
+			return derr
+		} else if _, ferr := verifyChildFileNotSymlink(lockedRoot, skillMDPath); ferr != nil {
+			return ferr
+		}
+
+		return makeTreeWritableAndRemove(skillDir)
+	})
 }
