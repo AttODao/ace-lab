@@ -5053,7 +5053,7 @@ html[data-theme="everforest-light"] .btn.soft-purple:not(:disabled):hover {
   .field-select {
     min-height: 44px;
   }
-  :is(#view-tasks, #view-knowledge, #view-profiles) :is(.btn, .filter-pill) {
+  :is(#view-tasks, #view-knowledge, #view-profiles, #view-settings) :is(.btn, .filter-pill) {
     min-height: 44px;
   }
   .surface-row {

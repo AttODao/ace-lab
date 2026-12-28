@@ -2985,6 +2985,42 @@
     }
 
     const sysInfo = state.settingsPayload && state.settingsPayload.system_info;
+    if (sysInfo && typeof sysInfo === 'object') {
+      const resolveEffectiveRetention = (rawVal, defaultKey, fallback, allowZero) => {
+        const rawNum = Number(rawVal || 0);
+        if (Number.isInteger(rawNum) && rawNum > 0) return rawNum;
+        const defRaw = sysInfo[defaultKey];
+        if (typeof defRaw === 'number' && Number.isFinite(defRaw)) {
+          const defNum = Math.trunc(defRaw);
+          if (allowZero ? defNum >= 0 : defNum > 0) return defNum;
+        }
+        return fallback;
+      };
+      sysInfo.effective_flow_session_retention_hours = resolveEffectiveRetention(
+        next.flow_session_retention_hours,
+        'default_flow_session_retention_hours',
+        72,
+        false
+      );
+      sysInfo.effective_flow_node_retention_hours = resolveEffectiveRetention(
+        next.flow_node_retention_hours,
+        'default_flow_node_retention_hours',
+        168,
+        false
+      );
+      sysInfo.effective_flow_node_auto_dismiss_hours = resolveEffectiveRetention(
+        next.flow_node_auto_dismiss_hours,
+        'default_flow_node_auto_dismiss_hours',
+        24,
+        false
+      );
+      sysInfo.effective_session_auto_archive_hours = resolveEffectiveRetention(
+        next.session_auto_archive_hours,
+        'default_session_auto_archive_hours',
+        0,
+        true
+      );
+    }
     if (
       !(opts && opts.preserveWorkersSummary) &&
       sysInfo &&

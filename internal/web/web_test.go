@@ -508,6 +508,14 @@ for (const k of htmlKeys) {
 	if len(bbm) < 2 || !regexp.MustCompile(`min-height\s*:\s*44px\s*;`).MatchString(bbm[1]) {
 		t.Fatal("app.css Phone @media (max-width: 640px) .bnav-btn must set min-height: 44px")
 	}
+	// P2-1: Phone @media (max-width: 640px) 44px button touch target selector must include #view-settings.
+	touchBtnRe := regexp.MustCompile(`(?m)^\s*:is\(([^)]*)\)\s*:is\(\s*\.btn\s*,\s*\.filter-pill\s*\)\s*\{([^}]*)\}`)
+	tbm := touchBtnRe.FindStringSubmatch(phoneMediaCSS)
+	if len(tbm) < 3 ||
+		!strings.Contains(tbm[1], "#view-settings") ||
+		!regexp.MustCompile(`min-height\s*:\s*44px\s*;`).MatchString(tbm[2]) {
+		t.Fatal("app.css Phone @media (max-width: 640px) 44px button touch target selector must include #view-settings with min-height: 44px")
+	}
 	if !strings.Contains(cleanCSS, "@media (pointer: coarse) and (min-width: 641px)") {
 		t.Fatal("app.css missing Tablet Touch @media (pointer: coarse) and (min-width: 641px) block")
 	}
@@ -7417,6 +7425,7 @@ let paneScrollTopZeroResets = 0;
 let deferSmoothScrollTo = false;
 const paneScrollToCalls = [];
 const restoreFocusOpts = [];
+const retentionInputNodes = new Map();
 
 const settingsSecSystemNode = {
   id: 'settings-sec-system',
@@ -7466,6 +7475,7 @@ Object.defineProperty(settingsHost, 'innerHTML', {
       settingsContentNode = makeEl('', 'div');
       let settingsContentRawHTML = '';
       const syncRetentionInputsFromHTML = (html) => {
+        retentionInputNodes.clear();
         const inpRe = /<input\b[^>]*id="(settings-retention-[^"]+)"[^>]*>/g;
         let m;
         while ((m = inpRe.exec(html)) !== null) {
@@ -7476,14 +7486,33 @@ Object.defineProperty(settingsHost, 'innerHTML', {
             const am = new RegExp(name + '="([^"]*)"').exec(tagStr);
             return am ? am[1] : '';
           };
+          const retentionField = attrVal('data-settings-retention-field');
+          const minAttr = attrVal('data-min');
+          const maxAttr = attrVal('data-max');
+          const allowZeroAttr = attrVal('data-allow-zero');
           inp.value = attrVal('value');
+          inp.setAttribute('data-settings-retention-field', retentionField);
+          inp.setAttribute('data-min', minAttr);
+          inp.setAttribute('data-max', maxAttr);
+          inp.setAttribute('data-allow-zero', allowZeroAttr);
           inp.dataset = {
-            settingsRetentionField: attrVal('data-settings-retention-field'),
-            min: attrVal('data-min'),
-            max: attrVal('data-max'),
-            allowZero: attrVal('data-allow-zero')
+            settingsRetentionField: retentionField,
+            min: minAttr,
+            max: maxAttr,
+            allowZero: allowZeroAttr
+          };
+          inp.selectionStart = inp.value.length;
+          inp.selectionEnd = inp.value.length;
+          inp.setSelectionRange = (s, e) => {
+            inp.selectionStart = s;
+            inp.selectionEnd = e;
+          };
+          inp.focus = (opts) => {
+            restoreFocusOpts.push(opts || null);
+            ctx.document.activeElement = inp;
           };
           elements.set(inpId, inp);
+          retentionInputNodes.set(inpId, inp);
         }
       };
       Object.defineProperty(settingsContentNode, 'innerHTML', {
@@ -7567,6 +7596,18 @@ settingsHost.querySelector = (sel) => {
       ? codeWrapToggleStub
       : null;
   }
+  const idMatch = /^\[id="([^"]+)"\]$/.exec(sel);
+  if (idMatch && retentionInputNodes.has(idMatch[1])) {
+    return retentionInputNodes.get(idMatch[1]);
+  }
+  const retFieldMatch = /^\[data-settings-retention-field="([^"]+)"\]$/.exec(sel);
+  if (retFieldMatch) {
+    for (const node of retentionInputNodes.values()) {
+      if (node.dataset && node.dataset.settingsRetentionField === retFieldMatch[1]) {
+        return node;
+      }
+    }
+  }
   return null;
 };
 settingsHost.contains = (node) => (
@@ -7575,7 +7616,8 @@ settingsHost.contains = (node) => (
   node === settingsNavNode ||
   node === settingsPaneNode ||
   node === settingsContentNode ||
-  node === codeWrapToggleStub
+  node === codeWrapToggleStub ||
+  Array.from(retentionInputNodes.values()).includes(node)
 );
 
 let modalBoxRawHTML = '';
@@ -8199,6 +8241,91 @@ async function flush(ticks = 16) {
   assert(afterFlowSessHTML.includes('data-action="settings-reset-retention" data-field="flow_session_retention_hours"'), 'overridden flow_session_retention_hours renders reset button');
   assert.strictEqual(getEl('settings-retention-flow_session_retention_hours').value, '48', 're-rendered flow_session_retention_hours input has value 48');
 
+  // P1-4 regression: while flow_session_retention_hours is overridden to 48, typing the default '72'
+  // normalizes the PATCH to { flow_session_retention_hours: 0 }, clears overridden state, and hides the Reset button.
+  const patchesBeforeDefaultNorm = allPatches.length;
+  const flowSessDefaultInp = getEl('settings-retention-flow_session_retention_hours');
+  flowSessDefaultInp.value = '72';
+  fireChange(flowSessDefaultInp);
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(allPatches.length, patchesBeforeDefaultNorm + 1, 'P1-4: typing default 72 dispatches 1 PATCH');
+  assert.deepStrictEqual(
+    JSON.parse(allPatches[allPatches.length - 1].body),
+    { flow_session_retention_hours: 0 },
+    'P1-4: typing default 72 dispatches { flow_session_retention_hours: 0 }'
+  );
+  assert.strictEqual(AceLab.state.settings.flow_session_retention_hours, 0, 'P1-4: state.settings.flow_session_retention_hours normalized to 0');
+  const afterDefaultNormHTML = extractSystemSection(settingsHost.innerHTML);
+  assert(
+    afterDefaultNormHTML.includes('Default: 72h (3d)') && !afterDefaultNormHTML.includes('Overridden:'),
+    'P1-4: typing default 72 clears overridden provenance state'
+  );
+  assert(
+    !afterDefaultNormHTML.includes('data-action="settings-reset-retention" data-field="flow_session_retention_hours"'),
+    'P1-4: typing default 72 hides Reset button for flow_session_retention_hours'
+  );
+  assert.strictEqual(getEl('settings-retention-flow_session_retention_hours').value, '72', 'P1-4: input displays default 72');
+
+  // Re-override flow_session_retention_hours to 48 so the explicit Reset button click test below still runs.
+  const flowSessReOverrideInp = getEl('settings-retention-flow_session_retention_hours');
+  flowSessReOverrideInp.value = '48';
+  fireChange(flowSessReOverrideInp);
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.strictEqual(AceLab.state.settings.flow_session_retention_hours, 48, 're-overridden flow_session_retention_hours is 48');
+
+  // P1-3 regression: typing uncommitted digits into a focused retention <input> survives asynchronous
+  // renderSettingsView() re-renders (e.g. from another setting's PATCH/WS update), while an invalid change
+  // on the focused input still reverts cleanly to the valid effective value with 0 PATCHes.
+  const preFocusNodeRetInp = getEl('settings-retention-flow_node_retention_hours');
+  preFocusNodeRetInp.focus();
+  preFocusNodeRetInp.value = '12';
+  preFocusNodeRetInp.setSelectionRange(2, 2);
+  assert.strictEqual(ctx.document.activeElement, preFocusNodeRetInp, 'P1-3 precondition: retention input is focused');
+  const patchesBeforeUncommitted = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  // Trigger an asynchronous PATCH on an unrelated setting (notify_sound) that re-renders #settings-host twice (saving + saved).
+  clickAction({ action: 'settings-toggle-field', field: 'notify_sound' });
+  await flush(16);
+  const postFocusNodeRetInp = getEl('settings-retention-flow_node_retention_hours');
+  assert.notStrictEqual(postFocusNodeRetInp, preFocusNodeRetInp, 'P1-3: async renderSettingsView() genuinely replaced the retention <input> DOM node');
+  assert.strictEqual(ctx.document.activeElement, postFocusNodeRetInp, 'P1-3: focus restored to recreated retention <input>');
+  assert.strictEqual(postFocusNodeRetInp.value, '12', 'P1-3: uncommitted typed digits survived async renderSettingsView()');
+  assert.strictEqual(postFocusNodeRetInp.selectionStart, 2, 'P1-3: caret selectionStart preserved across renderSettingsView()');
+  assert.strictEqual(postFocusNodeRetInp.selectionEnd, 2, 'P1-3: caret selectionEnd preserved across renderSettingsView()');
+  assert.strictEqual(AceLab.state.settings.flow_node_retention_hours, 0, 'P1-3: uncommitted typing did not mutate flow_node_retention_hours');
+  assert.strictEqual(
+    calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length,
+    patchesBeforeUncommitted + 1,
+    'P1-3: only the unrelated notify_sound PATCH fired (0 retention PATCHes)'
+  );
+  // Also survive a direct WS-triggered renderSettingsView() call while still focused.
+  AceLab.renderSettingsView();
+  const postDirectRenderInp = getEl('settings-retention-flow_node_retention_hours');
+  assert.notStrictEqual(postDirectRenderInp, postFocusNodeRetInp, 'P1-3: direct renderSettingsView() replaced retention <input>');
+  assert.strictEqual(ctx.document.activeElement, postDirectRenderInp, 'P1-3: focus preserved across direct renderSettingsView()');
+  assert.strictEqual(postDirectRenderInp.value, '12', 'P1-3: uncommitted digits preserved across direct renderSettingsView()');
+  // Firing an invalid change on the STILL-focused retention input must revert cleanly to '168' with 0 PATCHes.
+  const patchesBeforeFocusedInvalid = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
+  const focusedToastEl = getEl('toast');
+  focusedToastEl.innerHTML = '';
+  focusedToastEl.classList.remove('err', 'show');
+  postDirectRenderInp.value = '0';
+  fireChange(postDirectRenderInp);
+  await flush(10);
+  assert.strictEqual(
+    calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length,
+    patchesBeforeFocusedInvalid,
+    'P1-3: invalid change on focused retention input dispatches 0 PATCHes'
+  );
+  assert.strictEqual(focusedToastEl.classList.contains('err'), true, 'P1-3: invalid change on focused input shows error toast');
+  assert.strictEqual(getEl('settings-retention-flow_node_retention_hours').value, '168', 'P1-3: invalid change on focused input reverts cleanly to valid value 168');
+  ctx.document.activeElement = null;
+  // Restore notify_sound back to false cleanly.
+  clickAction({ action: 'settings-toggle-field', field: 'notify_sound' });
+  await flush(16);
+  allPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+
   // Change session_auto_archive_hours to '168', then back to '0' (disabling it).
   const patchesBeforeArchiveOn = allPatches.length;
   const archiveInp = getEl('settings-retention-session_auto_archive_hours');
@@ -8331,6 +8458,90 @@ async function flush(ticks = 16) {
   assert.strictEqual(AceLab.state.settings.code_wrap, true, 'stale loadSettings() must not clobber state.settings.code_wrap');
   assert.strictEqual(AceLab.state.workersSummary.max_warm, 6, 'stale loadSettings() must not clobber state.workersSummary.max_warm');
   assert.strictEqual(getEl('top-workers-label').textContent, '1/6', 'stale loadSettings() must not clobber #top-workers-label');
+
+  // P2-2 regression: calling applyResolvedSettings (and WS settings_updated) with updated retention settings
+  // while state.view !== 'settings' recomputes cached state.settingsPayload.system_info.effective_*_hours.
+  assert.strictEqual(AceLab.state.view, 'chat', 'P2-2 precondition: current view is chat (!== settings)');
+  assert(AceLab.state.settingsPayload && AceLab.state.settingsPayload.system_info, 'P2-2 precondition: cached system_info present');
+  const p22BaseRev = AceLab.state.settingsRevision;
+  const p22Applied = AceLab.applyResolvedSettings(
+    Object.assign(cloneObj(AceLab.state.settings), {
+      flow_session_retention_hours: 36,
+      flow_node_retention_hours: 96,
+      flow_node_auto_dismiss_hours: 12,
+      session_auto_archive_hours: 336
+    }),
+    p22BaseRev + 1
+  );
+  assert.strictEqual(p22Applied, true, 'P2-2: applyResolvedSettings applies newer revision outside settings view');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_session_retention_hours, 36, 'P2-2: effective_flow_session_retention_hours updated to 36');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_node_retention_hours, 96, 'P2-2: effective_flow_node_retention_hours updated to 96');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_node_auto_dismiss_hours, 12, 'P2-2: effective_flow_node_auto_dismiss_hours updated to 12');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_session_auto_archive_hours, 336, 'P2-2: effective_session_auto_archive_hours updated to 336');
+
+  // Resetting to 0 via applyResolvedSettings falls back to configured default_*_hours in system_info.
+  AceLab.applyResolvedSettings(
+    Object.assign(cloneObj(AceLab.state.settings), {
+      flow_session_retention_hours: 0,
+      flow_node_retention_hours: 0,
+      flow_node_auto_dismiss_hours: 0,
+      session_auto_archive_hours: 0
+    }),
+    p22BaseRev + 2
+  );
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_session_retention_hours, 72, 'P2-2: zero flow_session_retention_hours falls back to default 72');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_node_retention_hours, 168, 'P2-2: zero flow_node_retention_hours falls back to default 168');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_node_auto_dismiss_hours, 24, 'P2-2: zero flow_node_auto_dismiss_hours falls back to default 24');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_session_auto_archive_hours, 0, 'P2-2: zero session_auto_archive_hours falls back to default 0');
+
+  // Verify hard fallback defaults (72, 168, 24, 0) when default_*_hours are absent from cached system_info.
+  const savedSysInfo = cloneObj(AceLab.state.settingsPayload.system_info);
+  delete AceLab.state.settingsPayload.system_info.default_flow_session_retention_hours;
+  delete AceLab.state.settingsPayload.system_info.default_flow_node_retention_hours;
+  delete AceLab.state.settingsPayload.system_info.default_flow_node_auto_dismiss_hours;
+  delete AceLab.state.settingsPayload.system_info.default_session_auto_archive_hours;
+  AceLab.state.settingsPayload.system_info.effective_flow_session_retention_hours = 11;
+  AceLab.state.settingsPayload.system_info.effective_flow_node_retention_hours = 22;
+  AceLab.state.settingsPayload.system_info.effective_flow_node_auto_dismiss_hours = 3;
+  AceLab.state.settingsPayload.system_info.effective_session_auto_archive_hours = 44;
+  AceLab.applyResolvedSettings(
+    Object.assign(cloneObj(AceLab.state.settings), {
+      flow_session_retention_hours: 0,
+      flow_node_retention_hours: 0,
+      flow_node_auto_dismiss_hours: 0,
+      session_auto_archive_hours: 0
+    }),
+    p22BaseRev + 3
+  );
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_session_retention_hours, 72, 'P2-2: fallback effective_flow_session_retention_hours is 72');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_node_retention_hours, 168, 'P2-2: fallback effective_flow_node_retention_hours is 168');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_node_auto_dismiss_hours, 24, 'P2-2: fallback effective_flow_node_auto_dismiss_hours is 24');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_session_auto_archive_hours, 0, 'P2-2: fallback effective_session_auto_archive_hours is 0');
+  Object.assign(AceLab.state.settingsPayload.system_info, savedSysInfo);
+
+  // Verify WS settings_updated arriving while outside #view-settings updates effective_*_hours without stale cache.
+  const p22WsRev = p22BaseRev + 4;
+  settingsRevision = p22WsRev;
+  fixtureSettings.flow_session_retention_hours = 48;
+  fixtureSettings.flow_node_retention_hours = 120;
+  fixtureSettings.flow_node_auto_dismiss_hours = 6;
+  fixtureSettings.session_auto_archive_hours = 240;
+  ws0.emit('message', {
+    data: JSON.stringify({
+      type: 'event',
+      seq: 0,
+      kind: 'settings_updated',
+      payload: JSON.stringify({
+        revision: p22WsRev,
+        settings: cloneObj(fixtureSettings)
+      })
+    })
+  });
+  await flush(10);
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_session_retention_hours, 48, 'P2-2 WS: effective_flow_session_retention_hours updated to 48');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_node_retention_hours, 120, 'P2-2 WS: effective_flow_node_retention_hours updated to 120');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_flow_node_auto_dismiss_hours, 6, 'P2-2 WS: effective_flow_node_auto_dismiss_hours updated to 6');
+  assert.strictEqual(AceLab.state.settingsPayload.system_info.effective_session_auto_archive_hours, 240, 'P2-2 WS: effective_session_auto_archive_hours updated to 240');
 
   // 5. Sessions screen Manage Projects UI:
   //    - Phone sidebar renders .proj-mgr-btn with data-action="open-projects-modal".
@@ -8835,6 +9046,9 @@ const calls = [];
 const clipboardWrites = [];
 const storageMap = new Map();
 let flowsFixture = [];
+let bootstrapActiveFlows = [{ id: 'f-boot', status: 'failed', has_unresolved_failed: true }];
+let holdBootFlowsFetch = true;
+let releaseBootFlowsFetch = null;
 let createdFlowSeq = 0;
 let nodeDetailHandler = null;
 
@@ -8882,7 +9096,7 @@ const ctx = {
         workers_summary: { warm: 1, max_warm: 3, running: 1 },
         quota: [], offload_leases: [], available_models: [],
         sessions: { needs_attention: [], active_now: [], recent: [] },
-        active_flows: flowsFixture,
+        active_flows: bootstrapActiveFlows !== null ? bootstrapActiveFlows : flowsFixture,
         events_delta: [], latest_seq: 1
       });
     }
@@ -8890,6 +9104,10 @@ const ctx = {
       return makeResp(200, { incidents: [], reversible_facts: [], knowledge_flags: {}, engine_inspector: { engines: {}, routing: { roles: {} }, profiles: {}, audits: {} } });
     }
     if (url === '/api/v1/flows?include_graph=true') {
+      if (holdBootFlowsFetch) {
+        holdBootFlowsFetch = false;
+        await new Promise((resolve) => { releaseBootFlowsFetch = resolve; });
+      }
       return makeResp(200, { flows: flowsFixture });
     }
     if (url === '/api/v1/flows' && method === 'POST') {
@@ -8963,6 +9181,53 @@ async function flush(ticks = 12) {
   await flush(12);
   const AceLab = ctx.window.AceLab;
   assert.strictEqual(AceLab.layoutFlowNodes2D, undefined, 'dead layoutFlowNodes2D helper must not be exported');
+
+  // P1-1 regression:
+  // (a) Boot hydration with active_flows: [{ id: 'f-boot', status: 'failed', has_unresolved_failed: true }]
+  //     before allFlows loads must immediately show a red #rail-flow-dot (never purple).
+  assert.strictEqual(typeof releaseBootFlowsFetch, 'function', 'P1-1 boot precondition: /api/v1/flows?include_graph=true still in-flight');
+  assert.strictEqual(AceLab.state.allFlows.length, 0, 'P1-1 boot precondition: allFlows has not loaded yet');
+  assert.strictEqual(AceLab.state.currentFlow, null, 'P1-1 boot precondition: currentFlow is null');
+  const bootFlowDot = getEl('rail-flow-dot');
+  assert.strictEqual(bootFlowDot.hidden, false, 'P1-1: boot hydration with unresolved failed active_flow shows #rail-flow-dot');
+  assert.strictEqual(bootFlowDot.className.includes('red'), true, 'P1-1: boot hydration highlights #rail-flow-dot red');
+  assert.strictEqual(bootFlowDot.className.includes('purple'), false, 'P1-1: boot hydration must not show purple #rail-flow-dot');
+  releaseBootFlowsFetch();
+  releaseBootFlowsFetch = null;
+  await flush(12);
+
+  // (b) Resolved/acked failed run (status: 'failed', all nodes acked/auto_dismissed) must hide #rail-flow-dot
+  //     (never show a stale purple dot).
+  const resolvedFailedRun = {
+    id: 'f-resolved-fail',
+    title: 'Resolved Failed Run',
+    status: 'failed',
+    has_unresolved_failed: false,
+    created_at: 15,
+    nodes: [
+      { id: 'rf-1', kind: 'agent', wave_index: 1, title: 'Acked Fail', status: 'failed', resolution_state: 'acked' },
+      { id: 'rf-2', kind: 'exec', wave_index: 2, title: 'Auto Dismissed Fail', status: 'infra_error', resolution_state: 'auto_dismissed' }
+    ],
+    edges: [{ from: 'rf-1', to: 'rf-2' }]
+  };
+  AceLab.state.activeFlows = [{ id: 'f-resolved-fail', status: 'failed', has_unresolved_failed: false }];
+  AceLab.state.allFlows = [resolvedFailedRun];
+  AceLab.state.currentFlow = resolvedFailedRun;
+  AceLab.renderTopStatus();
+  assert.strictEqual(bootFlowDot.hidden, true, 'P1-1: resolved/acked failed run hides #rail-flow-dot (no stale purple dot)');
+
+  // Also verify via boot hydration when active_flows only has a resolved failed run (has_unresolved_failed: false).
+  bootstrapActiveFlows = [{ id: 'f-resolved-fail', status: 'failed', has_unresolved_failed: false }];
+  AceLab.state.allFlows = [];
+  AceLab.state.currentFlow = null;
+  await AceLab.loadBootstrap(false);
+  assert.strictEqual(bootFlowDot.hidden, true, 'P1-1: bootstrap with resolved failed run hides #rail-flow-dot');
+
+  // Reset bootstrap override and flow state for geometry tests below.
+  bootstrapActiveFlows = null;
+  AceLab.state.activeFlows = [];
+  AceLab.state.allFlows = [];
+  AceLab.state.currentFlow = null;
   const clickHandlers = listeners.click || [];
   const keydownHandlers = listeners.keydown || [];
   const clickAction = (dataset) => clickHandlers.forEach(fn => fn({
