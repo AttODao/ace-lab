@@ -6003,3 +6003,378 @@ func TestParseAdjudicationDecisionsOutsideFencesAndMidLineFences(t *testing.T) {
 		}
 	})
 }
+
+func TestParseAdjudicationDecisionsFailClosedFences(t *testing.T) {
+	quotedApprove := strings.Join([]string{
+		"Quoted proposal snippet:",
+		"```json",
+		`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":99,"rationale":"quoted"}]}`,
+		"```",
+	}, "\n")
+
+	t.Run("unclosed_fences_fail_closed", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			raw        string
+			wantSubstr string
+		}{
+			{
+				name: "unclosed_sole_json_block",
+				raw: strings.Join([]string{
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":95,"rationale":"unclosed"}]}`,
+				}, "\n"),
+				wantSubstr: "unclosed or truncated fenced block",
+			},
+			{
+				name: "quoted_approve_plus_truncated_unclosed_json_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Actual verdict:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"reject"`,
+				}, "\n"),
+				wantSubstr: "unclosed or truncated fenced block",
+			},
+			{
+				name: "quoted_approve_plus_unclosed_whitespace_only_json_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Actual verdict:",
+					"```json",
+					"   ",
+				}, "\n"),
+				wantSubstr: "unclosed or truncated fenced block",
+			},
+			{
+				name: "quoted_approve_plus_unclosed_diff_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Diff:",
+					"```diff",
+					"- old",
+				}, "\n"),
+				wantSubstr: "unclosed or truncated fenced block",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if !errors.Is(err, ErrInvalidAdjudicationResponse) || got != nil {
+					t.Fatalf("%s: got (%+v, %v), want (nil, ErrInvalidAdjudicationResponse)", tc.name, got, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+
+	t.Run("empty_explicit_json_fences_fail_closed", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			raw        string
+			wantSubstr string
+		}{
+			{
+				name: "quoted_approve_plus_closed_empty_multiline_json_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Actual verdict:",
+					"```json",
+					"```",
+				}, "\n"),
+				wantSubstr: "expected JSON object or array",
+			},
+			{
+				name: "quoted_approve_plus_leading_single_line_empty_json_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"```json ```",
+				}, "\n"),
+				wantSubstr: "expected JSON object or array",
+			},
+			{
+				name: "quoted_approve_plus_midline_single_line_empty_json_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Verdict: ```json ```",
+				}, "\n"),
+				wantSubstr: "expected JSON object or array",
+			},
+			{
+				name:       "sole_closed_empty_multiline_json_fence",
+				raw:        "```json\n```",
+				wantSubstr: "expected JSON object or array",
+			},
+			{
+				name:       "sole_leading_single_line_empty_json_fence",
+				raw:        "```json ```",
+				wantSubstr: "expected JSON object or array",
+			},
+			{
+				name:       "sole_midline_single_line_empty_json_fence",
+				raw:        "Verdict: ```json ```",
+				wantSubstr: "expected JSON object or array",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if !errors.Is(err, ErrInvalidAdjudicationResponse) || got != nil {
+					t.Fatalf("%s: got (%+v, %v), want (nil, ErrInvalidAdjudicationResponse)", tc.name, got, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+
+	t.Run("decision_payloads_in_non_json_or_header_prefixed_fences_fail_closed", func(t *testing.T) {
+		rejectJSON := `{"decisions":[{"proposal_id":"p-1","verdict":"reject","confidence_score":95,"rationale":"real"}]}`
+		cases := []struct {
+			name       string
+			raw        string
+			wantSubstr string
+		}{
+			{
+				name: "quoted_approve_plus_reject_in_jsonc_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Actual verdict:",
+					"```jsonc",
+					"// reject quoted snippet",
+					rejectJSON,
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_reject_in_javascript_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Actual verdict:",
+					"```javascript",
+					"const verdict = " + rejectJSON + ";",
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_reject_in_text_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Actual verdict:",
+					"```text",
+					rejectJSON,
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_reject_in_unlabeled_header_prefixed_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"```",
+					"Final verdict:",
+					rejectJSON,
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+			{
+				name: "sole_reject_in_text_fence_never_accepted",
+				raw: strings.Join([]string{
+					"```text",
+					rejectJSON,
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_malformed_decision_in_text_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"```text",
+					`{"decisions":[{"proposal_id":"p-1","verdict":"reject","bogus_field":true}]}`,
+					"```",
+				}, "\n"),
+				wantSubstr: "malformed or misplaced JSON decision payload inside non-JSON fence",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if !errors.Is(err, ErrInvalidAdjudicationResponse) || got != nil {
+					t.Fatalf("%s: got (%+v, %v), want (nil, ErrInvalidAdjudicationResponse)", tc.name, got, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+
+	t.Run("fence_phase_inversion_truncated_non_json_and_opening_line_payloads_fail_closed", func(t *testing.T) {
+		rejectJSON := `{"decisions":[{"proposal_id":"p-1","verdict":"reject","confidence_score":95,"rationale":"real"}]}`
+		cases := []struct {
+			name       string
+			raw        string
+			wantSubstr string
+		}{
+			{
+				name: "quoted_approve_plus_midline_diff_fence_plus_real_json_reject",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Proposal diff: ```diff",
+					"- a",
+					"+ b",
+					"```",
+					"Actual verdict:",
+					"```json",
+					rejectJSON,
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous multiple JSON decision blocks",
+			},
+			{
+				name: "quoted_approve_plus_non_json_fence_inline_trailing_backticks_swallowing_reject",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Snippet:",
+					"```text",
+					"bad ```",
+					"Actual verdict:",
+					"```json",
+					rejectJSON,
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_truncated_decision_json_in_closed_diff_fence",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Diff:",
+					"```diff",
+					`- {"decisions":[{"proposal_id":"p-1","verdict":"reject"`,
+					"```",
+				}, "\n"),
+				wantSubstr: "unclosed or truncated JSON decision payload inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_leading_multiline_opening_line_decision_payload",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"``` " + rejectJSON,
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_midline_multiline_opening_line_decision_payload",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Verdict: ```" + rejectJSON,
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if !errors.Is(err, ErrInvalidAdjudicationResponse) || got != nil {
+					t.Fatalf("%s: got (%+v, %v), want (nil, ErrInvalidAdjudicationResponse)", tc.name, got, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("%s: err = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+
+	t.Run("benign_closed_non_json_fences_alongside_valid_json_decision_parse_cleanly", func(t *testing.T) {
+		cases := []struct {
+			name        string
+			raw         string
+			wantID      string
+			wantVerdict string
+			wantScore   int
+			wantReason  string
+		}{
+			{
+				name: "closed_diff_and_go_fences_with_single_valid_json_block",
+				raw: strings.Join([]string{
+					"Reviewed patch:",
+					"```diff",
+					"- func old() {",
+					"+ func updated() {",
+					"```",
+					"Helper check:",
+					"```go",
+					"package sample",
+					"",
+					"func ok() map[string]int {",
+					"\treturn map[string]int{\"checked\": 1}",
+					"}",
+					"```",
+					"Final verdict:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-benign-1","verdict":"approve","confidence_score":92,"rationale":"verified diff"}]}`,
+					"```",
+				}, "\n"),
+				wantID:      "p-benign-1",
+				wantVerdict: "approve",
+				wantScore:   92,
+				wantReason:  "verified diff",
+			},
+			{
+				name: "midline_closed_diff_fence_with_single_valid_json_block",
+				raw: strings.Join([]string{
+					"Proposal diff: ```diff",
+					"- a",
+					"+ b",
+					"```",
+					"Final verdict:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-benign-2","verdict":"reject","confidence_score":87,"rationale":"stale patch"}]}`,
+					"```",
+				}, "\n"),
+				wantID:      "p-benign-2",
+				wantVerdict: "reject",
+				wantScore:   87,
+				wantReason:  "stale patch",
+			},
+			{
+				name: "closed_unlabeled_non_json_snippet_with_single_valid_json_block",
+				raw: strings.Join([]string{
+					"Command output:",
+					"```",
+					"ok  github.com/example/pkg  0.012s",
+					"```",
+					"Final verdict:",
+					"```json",
+					`{"decisions":[{"proposal_id":"p-benign-3","verdict":"defer_human","confidence_score":74,"rationale":"needs review"}]}`,
+					"```",
+				}, "\n"),
+				wantID:      "p-benign-3",
+				wantVerdict: "defer_human",
+				wantScore:   74,
+				wantReason:  "needs review",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if err != nil {
+					t.Fatalf("%s: unexpected error: %v", tc.name, err)
+				}
+				if len(got) != 1 || got[0].ProposalID != tc.wantID || got[0].Verdict != tc.wantVerdict || got[0].ConfidenceScore != tc.wantScore || got[0].Rationale != tc.wantReason {
+					t.Fatalf("%s: got %+v, want single decision (%s, %s, %d, %q)", tc.name, got, tc.wantID, tc.wantVerdict, tc.wantScore, tc.wantReason)
+				}
+			})
+		}
+	})
+}

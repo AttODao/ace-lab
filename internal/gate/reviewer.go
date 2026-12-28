@@ -1065,7 +1065,7 @@ type fencedJSONBlock struct {
 	explicit bool
 }
 
-func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside string, hasJSONLikeFence bool, hasNonJSONFence bool) {
+func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside string, discardedFenced []string, hasJSONLikeFence bool, hasNonJSONFence bool, unclosedFence bool) {
 	lines := strings.Split(norm, "\n")
 	var (
 		inFence        bool
@@ -1076,14 +1076,25 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 		outsideBuf     []string
 	)
 	flushBlock := func() {
-		if !fenceIsJSON {
-			fenceBuf = fenceBuf[:0]
-			hasNonJSONFence = true
-			return
-		}
 		body := strings.TrimSpace(strings.Join(fenceBuf, "\n"))
 		fenceBuf = fenceBuf[:0]
+		if !fenceIsJSON {
+			hasNonJSONFence = true
+			if body != "" {
+				discardedFenced = append(discardedFenced, body)
+			}
+			return
+		}
 		if body == "" {
+			if fenceExplicit {
+				blocks = append(blocks, fencedJSONBlock{
+					body:     "",
+					explicit: true,
+				})
+				hasJSONLikeFence = true
+			} else {
+				hasNonJSONFence = true
+			}
 			return
 		}
 		if fenceExplicit || strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
@@ -1094,6 +1105,7 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 			hasJSONLikeFence = true
 		} else {
 			hasNonJSONFence = true
+			discardedFenced = append(discardedFenced, body)
 		}
 	}
 
@@ -1105,16 +1117,25 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 				closingMarker := strings.Repeat("`", ticks)
 				if closeIdx := strings.Index(after, closingMarker); closeIdx >= 0 {
 					inner := strings.TrimSpace(after[:closeIdx])
-					if len(inner) > 4 && strings.EqualFold(inner[:4], "json") && (inner[4] == ' ' || inner[4] == '\t') {
-						payload := strings.TrimSpace(inner[4:])
-						if payload != "" {
-							blocks = append(blocks, fencedJSONBlock{
-								body:     payload,
-								explicit: true,
-							})
-							hasJSONLikeFence = true
+					rest := strings.TrimSpace(after[closeIdx+ticks:])
+					if strings.EqualFold(inner, "json") {
+						blocks = append(blocks, fencedJSONBlock{
+							body:     "",
+							explicit: true,
+						})
+						hasJSONLikeFence = true
+						if rest != "" {
+							outsideBuf = append(outsideBuf, rest)
 						}
-						if rest := strings.TrimSpace(after[closeIdx+ticks:]); rest != "" {
+						continue
+					}
+					if len(inner) > 4 && strings.EqualFold(inner[:4], "json") && (inner[4] == ' ' || inner[4] == '\t') {
+						blocks = append(blocks, fencedJSONBlock{
+							body:     strings.TrimSpace(inner[4:]),
+							explicit: true,
+						})
+						hasJSONLikeFence = true
+						if rest != "" {
 							outsideBuf = append(outsideBuf, rest)
 						}
 						continue
@@ -1125,7 +1146,7 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 							explicit: false,
 						})
 						hasJSONLikeFence = true
-						if rest := strings.TrimSpace(after[closeIdx+ticks:]); rest != "" {
+						if rest != "" {
 							outsideBuf = append(outsideBuf, rest)
 						}
 						continue
@@ -1133,8 +1154,12 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 					outsideBuf = append(outsideBuf, line)
 					continue
 				}
+				rawAfter := strings.TrimSpace(after)
+				if strings.ContainsAny(rawAfter, "{[") {
+					discardedFenced = append(discardedFenced, rawAfter)
+				}
 				lang := ""
-				if fields := strings.Fields(strings.ToLower(strings.TrimSpace(after))); len(fields) > 0 {
+				if fields := strings.Fields(strings.ToLower(rawAfter)); len(fields) > 0 {
 					lang = fields[0]
 				}
 				inFence = true
@@ -1153,17 +1178,29 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 					prefix := strings.TrimSpace(line[:openIdx])
 					inner := strings.TrimSpace(after[:closeIdx])
 					rest := strings.TrimSpace(after[closeIdx+ticks:])
+					if strings.EqualFold(inner, "json") {
+						if prefix != "" {
+							outsideBuf = append(outsideBuf, prefix)
+						}
+						blocks = append(blocks, fencedJSONBlock{
+							body:     "",
+							explicit: true,
+						})
+						hasJSONLikeFence = true
+						if rest != "" {
+							outsideBuf = append(outsideBuf, rest)
+						}
+						continue
+					}
 					if len(inner) > 4 && strings.EqualFold(inner[:4], "json") && (inner[4] == ' ' || inner[4] == '\t') {
 						if prefix != "" {
 							outsideBuf = append(outsideBuf, prefix)
 						}
-						if payload := strings.TrimSpace(inner[4:]); payload != "" {
-							blocks = append(blocks, fencedJSONBlock{
-								body:     payload,
-								explicit: true,
-							})
-							hasJSONLikeFence = true
-						}
+						blocks = append(blocks, fencedJSONBlock{
+							body:     strings.TrimSpace(inner[4:]),
+							explicit: true,
+						})
+						hasJSONLikeFence = true
 						if rest != "" {
 							outsideBuf = append(outsideBuf, rest)
 						}
@@ -1184,13 +1221,26 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 						continue
 					}
 				} else {
-					info := strings.ToLower(strings.TrimSpace(after))
+					rawAfter := strings.TrimSpace(after)
+					info := strings.ToLower(rawAfter)
 					if info == "" || info == "json" {
 						outsideBuf = append(outsideBuf, line[:openIdx])
 						inFence = true
 						fenceTickCount = ticks
 						fenceExplicit = info == "json"
 						fenceIsJSON = true
+						fenceBuf = fenceBuf[:0]
+						continue
+					}
+					if !strings.ContainsAny(info, " \t`") {
+						if strings.ContainsAny(rawAfter, "{[") {
+							discardedFenced = append(discardedFenced, rawAfter)
+						}
+						outsideBuf = append(outsideBuf, line[:openIdx])
+						inFence = true
+						fenceTickCount = ticks
+						fenceExplicit = false
+						fenceIsJSON = false
 						fenceBuf = fenceBuf[:0]
 						continue
 					}
@@ -1219,22 +1269,10 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 		fenceBuf = append(fenceBuf, line)
 	}
 
-	if inFence && len(fenceBuf) > 0 {
-		if fenceExplicit {
-			flushBlock()
-		} else if !fenceIsJSON {
-			fenceBuf = fenceBuf[:0]
-			hasNonJSONFence = true
-		} else {
-			body := strings.TrimSpace(strings.Join(fenceBuf, "\n"))
-			if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
-				flushBlock()
-			} else {
-				outsideBuf = append(outsideBuf, fenceBuf...)
-			}
-		}
+	if inFence {
+		unclosedFence = true
 	}
-	return blocks, strings.Join(outsideBuf, "\n"), hasJSONLikeFence, hasNonJSONFence
+	return blocks, strings.Join(outsideBuf, "\n"), discardedFenced, hasJSONLikeFence, hasNonJSONFence, unclosedFence
 }
 
 func hasTrailingJSONTokens(rem string) bool {
@@ -1508,6 +1546,27 @@ func decodeAdjudicationCandidate(cand string, allowEmpty bool) ([]AdjudicationDe
 	return nil, singleErr
 }
 
+func scanDiscardedFencedBlocks(discarded []string) error {
+	for _, blk := range discarded {
+		spans, truncated := extractBalancedJSONSpans(blk)
+		if truncated {
+			lower := strings.ToLower(blk)
+			if strings.Contains(lower, "decisions") || strings.Contains(lower, "proposal_id") {
+				return errors.New("unclosed or truncated JSON decision payload inside non-JSON fence")
+			}
+		}
+		for _, sp := range spans {
+			if _, err := decodeAdjudicationCandidate(sp.text, false); err == nil {
+				return errors.New("ambiguous or misplaced JSON decision block inside non-JSON fence")
+			}
+			if looksLikeDecisionPayload(sp.text) {
+				return errors.New("malformed or misplaced JSON decision payload inside non-JSON fence")
+			}
+		}
+	}
+	return nil
+}
+
 func parseAdjudicationDecisions(raw string) ([]AdjudicationDecision, error) {
 	norm := strings.ReplaceAll(strings.TrimPrefix(raw, "\uFEFF"), "\r\n", "\n")
 	trimmed := strings.TrimSpace(norm)
@@ -1536,7 +1595,13 @@ func parseAdjudicationDecisions(raw string) ([]AdjudicationDecision, error) {
 
 	// Tier 2: Fenced JSON-like blocks (```json ... ``` or ``` {...}/[...] ```).
 	// Evaluate ALL JSON-like fenced blocks; fail closed on any malformed block or ambiguity.
-	fencedBlocks, outsideFences, hasJSONLikeFence, hasNonJSONFence := extractFencedJSONBlocks(norm)
+	fencedBlocks, outsideFences, discardedFenced, hasJSONLikeFence, hasNonJSONFence, unclosedFence := extractFencedJSONBlocks(norm)
+	if unclosedFence {
+		return nil, formatErr(errors.New("unclosed or truncated fenced block"))
+	}
+	if err := scanDiscardedFencedBlocks(discardedFenced); err != nil {
+		return nil, formatErr(err)
+	}
 	if hasJSONLikeFence {
 		outsideEmpty := strings.TrimSpace(outsideFences) == "" && !hasNonJSONFence
 		allowEmpty := len(fencedBlocks) == 1 && (fencedBlocks[0].explicit || outsideEmpty)
