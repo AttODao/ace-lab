@@ -1240,6 +1240,8 @@ body.is-resizing-row {
 
 /* Interleaved Reasoning & Tool Steps Stack */
 .trace-steps-stack { display: flex; flex-direction: column; gap: 7px; }
+.trace-interleaved-prose,
+.trace-steps-stack .trace-interleaved-prose { margin: 2px 0; }
 
 /* Completed-Turn Collapsed Trace Disclosure */
 .trace-summary-block {
