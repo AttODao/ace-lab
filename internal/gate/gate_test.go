@@ -6732,3 +6732,386 @@ func TestProposalAdjudicatorFractionalConfidenceScoreEndToEnd(t *testing.T) {
 		t.Fatalf("captured prompt missing 0-100 integer instruction or confidence_score:85 example:\n%s", string(capRaw))
 	}
 }
+
+func TestProposalAdjudicatorExplicitEffortOverride(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 10, 12, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	knowledgeDir := filepath.Join(base, "knowledge-effort")
+	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
+		t.Fatalf("mkdir knowledgeDir: %v", err)
+	}
+
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(4, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	readEffortsAndPromptCount := func(t *testing.T, capturePath string) ([]string, int) {
+		t.Helper()
+		raw, err := os.ReadFile(capturePath)
+		if err != nil {
+			t.Fatalf("read capture %s: %v", capturePath, err)
+		}
+		var efforts []string
+		promptCount := 0
+		for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+			if strings.TrimSpace(line) == "" {
+				continue
+			}
+			var wire acp.WireMessage
+			if jerr := json.Unmarshal([]byte(line), &wire); jerr != nil {
+				t.Fatalf("decode wire line: %v", jerr)
+			}
+			switch wire.Method {
+			case "session/set_config_option":
+				var params struct {
+					ConfigID string `json:"configId"`
+					Value    string `json:"value"`
+				}
+				if perr := json.Unmarshal(wire.Params, &params); perr != nil {
+					t.Fatalf("decode set_config_option params: %v", perr)
+				}
+				if params.ConfigID == "thought_level" {
+					efforts = append(efforts, params.Value)
+				}
+			case "session/prompt":
+				promptCount++
+			}
+		}
+		return efforts, promptCount
+	}
+
+	cases := []struct {
+		name              string
+		baseEffort        string
+		adjudicatorEffort string
+		wantEfforts       []string
+	}{
+		{
+			name:              "explicit_medium_stays_medium_from_medium_base",
+			baseEffort:        "medium",
+			adjudicatorEffort: "medium",
+			wantEfforts:       nil,
+		},
+		{
+			name:              "explicit_medium_overrides_high_base_without_escalation",
+			baseEffort:        "high",
+			adjudicatorEffort: "  medium  ",
+			wantEfforts:       []string{"high", "medium"},
+		},
+		{
+			name:              "explicit_xhigh_sent_verbatim_from_low_base",
+			baseEffort:        "low",
+			adjudicatorEffort: "xhigh",
+			wantEfforts:       []string{"low", "xhigh"},
+		},
+		{
+			name:              "empty_adjudicator_effort_escalates_medium_to_high",
+			baseEffort:        "medium",
+			adjudicatorEffort: "",
+			wantEfforts:       []string{"high"},
+		},
+		{
+			name:              "whitespace_adjudicator_effort_escalates_high_to_xhigh",
+			baseEffort:        "high",
+			adjudicatorEffort: "   ",
+			wantEfforts:       []string{"high", "xhigh"},
+		},
+	}
+
+	for idx, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ins, propID, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+				SourceKind:      "manual_reflect",
+				SourceDedupKey:  fmt.Sprintf("effort-case-%02d-%s", idx, tc.name),
+				Dimension:       "DOM",
+				TargetKind:      "fact",
+				TargetPath:      knowledge.GlobalFactsFileName,
+				Title:           "Effort override check " + tc.name,
+				Lesson:          "Verify explicit adjudicator effort behavior for " + tc.name,
+				Confidence:      "medium",
+				ProposedContent: "Verify explicit adjudicator effort behavior for " + tc.name,
+				LintStatus:      "passed",
+				LintReport:      "ok",
+				CriticVerdict:   "pending",
+				Status:          "pending",
+				CreatedAt:       now + int64(idx),
+			})
+			if err != nil || !ins {
+				t.Fatalf("InsertKnowledgeProposal: ins=%v err=%v", ins, err)
+			}
+
+			replyBytes, err := json.Marshal(map[string]any{
+				"decisions": []AdjudicationDecision{{
+					ProposalID:      propID,
+					Verdict:         "reject",
+					ConfidenceScore: 88,
+					Rationale:       "effort verification case",
+				}},
+			})
+			if err != nil {
+				t.Fatalf("marshal decisions: %v", err)
+			}
+
+			capPath := filepath.Join(base, fmt.Sprintf("eff-cap-%02d.jsonl", idx))
+			adjBin := writeMockEffortACP(t, base, fmt.Sprintf("mock-eff-adj-%02d.sh", idx), "```json\n"+string(replyBytes)+"\n```", capPath)
+
+			lcfg := config.DefaultLearningConfig()
+			lcfg.AdjudicatorEffort = tc.adjudicatorEffort
+			adj := &ProposalAdjudicator{
+				Manager: mgr,
+				BaseCfg: acp.SessionConfig{
+					EngineID:     fmt.Sprintf("mock-eff-%02d", idx),
+					EngineSpec:   config.EngineSpec{Command: adjBin},
+					ModelID:      "synth-critic",
+					Effort:       tc.baseEffort,
+					WorktreePath: base,
+					RuntimeDir:   filepath.Join(base, fmt.Sprintf("rt-eff-%02d", idx)),
+					SteerDir:     filepath.Join(base, fmt.Sprintf("steer-eff-%02d", idx)),
+				},
+				Store:          store,
+				KnowledgeDir:   knowledgeDir,
+				LearningConfig: lcfg,
+				Clock:          clock,
+			}
+
+			rep, err := adj.Adjudicate(ctx, "")
+			if err != nil {
+				t.Fatalf("Adjudicate(%s): %v", tc.name, err)
+			}
+			if rep.Inspected != 1 || rep.Rejected != 1 || rep.Applied != 0 || rep.DeferredHuman != 0 || rep.DeferredDirty != 0 || rep.OmittedByCritic != 0 {
+				t.Fatalf("AdjudicationReport(%s) = %+v, want inspected=1 rejected=1", tc.name, rep)
+			}
+
+			gotEfforts, promptCount := readEffortsAndPromptCount(t, capPath)
+			if promptCount != 1 {
+				t.Fatalf("%s: promptCount = %d, want 1", tc.name, promptCount)
+			}
+			if len(gotEfforts) != len(tc.wantEfforts) {
+				t.Fatalf("%s: thought_level set_config_option calls = %v, want %v", tc.name, gotEfforts, tc.wantEfforts)
+			}
+			for i := range gotEfforts {
+				if gotEfforts[i] != tc.wantEfforts[i] {
+					t.Fatalf("%s: thought_level[%d] = %q, want %q (all=%v)", tc.name, i, gotEfforts[i], tc.wantEfforts[i], gotEfforts)
+				}
+			}
+		})
+	}
+}
+
+func TestSleepTimeConsolidationProgressCallbacksAndSentinel(t *testing.T) {
+	if ErrConsolidationInProgress == nil || ErrConsolidationInProgress.Error() != "gate: consolidation already in progress" {
+		t.Fatalf("ErrConsolidationInProgress = %v, want %q", ErrConsolidationInProgress, "gate: consolidation already in progress")
+	}
+	if !errors.Is(fmt.Errorf("busy: %w", ErrConsolidationInProgress), ErrConsolidationInProgress) {
+		t.Fatalf("errors.Is(wrapped, ErrConsolidationInProgress) = false")
+	}
+
+	// Verify JSON tags and omitempty behavior on ConsolidationProgress.
+	orientJSON, err := json.Marshal(ConsolidationProgress{Phase: "orient"})
+	if err != nil || string(orientJSON) != `{"phase":"orient"}` {
+		t.Fatalf("orient ConsolidationProgress JSON = (%s, %v), want %s", string(orientJSON), err, `{"phase":"orient"}`)
+	}
+	fullJSON, err := json.Marshal(ConsolidationProgress{
+		Phase: "adjudicate", Batch: 2, MaxBatches: 4,
+		Inspected: 5, Applied: 1, Rejected: 1, DeferredHuman: 2, DeferredDirty: 1, OmittedByCritic: 1,
+	})
+	wantFullJSON := `{"phase":"adjudicate","batch":2,"max_batches":4,"inspected":5,"applied":1,"rejected":1,"deferred_human":2,"deferred_dirty":1,"omitted_by_critic":1}`
+	if err != nil || string(fullJSON) != wantFullJSON {
+		t.Fatalf("full ConsolidationProgress JSON = (%s, %v), want %s", string(fullJSON), err, wantFullJSON)
+	}
+
+	clock := config.NewFakeClock(time.Date(2026, 7, 11, 10, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	repoClean := filepath.Join(base, "repo-prog-clean")
+	repoDirty := filepath.Join(base, "repo-prog-dirty")
+	knowledgeDir := filepath.Join(base, "knowledge-prog")
+	initGateGitRepo(t, repoClean)
+	initGateGitRepo(t, repoDirty)
+	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
+		t.Fatalf("mkdir knowledgeDir: %v", err)
+	}
+	if err := os.MkdirAll(filepath.Join(repoDirty, ".ace"), 0o755); err != nil {
+		t.Fatalf("mkdir repoDirty .ace: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(repoDirty, ".ace", "facts.md"), []byte("# Uncommitted local edits\n"), 0o644); err != nil {
+		t.Fatalf("write dirty facts.md: %v", err)
+	}
+
+	cleanProjID, dirtyProjID := "proj-prog-clean", "proj-prog-dirty"
+	seedGateProject(t, store, cleanProjID, "PC", repoClean, now)
+	seedGateProject(t, store, dirtyProjID, "PD", repoDirty, now)
+
+	insertProp := func(p db.KnowledgeProposal, ts int64) string {
+		t.Helper()
+		p.LintStatus, p.LintReport, p.CriticVerdict, p.Status, p.CreatedAt = "passed", "ok", "pending", "pending", ts
+		ins, id, ierr := store.InsertKnowledgeProposal(ctx, p)
+		if ierr != nil || !ins {
+			t.Fatalf("InsertKnowledgeProposal %s: ins=%v err=%v", p.SourceDedupKey, ins, ierr)
+		}
+		return id
+	}
+
+	// Seed 5 proposals with MaxAdjudicateBatch=3 so Batch 1 handles [pApply, pDirty, pReject]
+	// and Batch 2 handles [pDefer, pOmit], exercising every cumulative progress counter.
+	pApply := insertProp(db.KnowledgeProposal{
+		ProjectID: &cleanProjID, SourceKind: "review_finding", SourceDedupKey: "prog:apply",
+		Dimension: "INV", TargetKind: "fact", TargetPath: knowledge.FactsFileRelPath,
+		Title: "Clean DB pragma invariant", Cue: "README.md",
+		Lesson: "Always enable PRAGMA foreign_keys = ON on sqlite pools", Confidence: "high",
+		ProposedContent: "[cue: README.md] [kind: invariant] [conf: high] Always enable PRAGMA foreign_keys = ON on sqlite pools",
+	}, now+1)
+	pDirty := insertProp(db.KnowledgeProposal{
+		ProjectID: &dirtyProjID, SourceKind: "review_finding", SourceDedupKey: "prog:dirty",
+		Dimension: "INV", TargetKind: "fact", TargetPath: knowledge.FactsFileRelPath,
+		Title: "Dirty repo check", Cue: "README.md",
+		Lesson: "Always inspect rows.Err after SQLite iteration in internal/gate/runner.go", Confidence: "high",
+		ProposedContent: "[cue: README.md] [kind: invariant] [conf: high] Always inspect rows.Err after SQLite iteration in internal/gate/runner.go",
+	}, now+2)
+	pReject := insertProp(db.KnowledgeProposal{
+		ProjectID: nil, SourceKind: "manual_reflect", SourceDedupKey: "prog:reject",
+		Dimension: "DOM", TargetKind: "fact", TargetPath: knowledge.GlobalFactsFileName,
+		Title: "Duplicate observation", Lesson: "Redundant duplicate observation for progress test",
+		Confidence: "medium", ProposedContent: "Redundant duplicate observation for progress test",
+	}, now+3)
+	pDefer := insertProp(db.KnowledgeProposal{
+		ProjectID: nil, SourceKind: "manual_reflect", SourceDedupKey: "prog:defer",
+		Dimension: "DOM", TargetKind: "fact", TargetPath: knowledge.GlobalFactsFileName,
+		Title: "Ambiguous observation", Lesson: "Needs human verification before promotion in internal/gate/runner.go",
+		Confidence: "medium", ProposedContent: "Needs human verification before promotion in internal/gate/runner.go",
+	}, now+4)
+	pOmit := insertProp(db.KnowledgeProposal{
+		ProjectID: nil, SourceKind: "manual_reflect", SourceDedupKey: "prog:omit",
+		Dimension: "DOM", TargetKind: "fact", TargetPath: knowledge.GlobalFactsFileName,
+		Title: "Omitted observation", Lesson: "Critic omits this item to trigger omitted_by_critic counter",
+		Confidence: "medium", ProposedContent: "Critic omits this item to trigger omitted_by_critic counter",
+	}, now+5)
+
+	decisionsPayload, err := json.Marshal(map[string]any{
+		"decisions": []AdjudicationDecision{
+			{
+				ProposalID: pApply, Verdict: "approve", ConfidenceScore: 95,
+				TargetScope: "project:" + cleanProjID, PathGlobs: []string{"README.md"},
+				AnchorTokens:   []string{"PRAGMA", "foreign_keys"},
+				CuratedContent: "Always enable PRAGMA foreign_keys = ON on sqlite pools", Rationale: "verified sqlite invariant",
+			},
+			{
+				ProposalID: pDirty, Verdict: "approve", ConfidenceScore: 94,
+				TargetScope: "project:" + dirtyProjID, PathGlobs: []string{"README.md"},
+				AnchorTokens:   []string{"rows.Err", "internal/gate/runner.go"},
+				CuratedContent: "Always inspect rows.Err after SQLite iteration in internal/gate/runner.go", Rationale: "dirty worktree",
+			},
+			{ProposalID: pReject, Verdict: "reject", ConfidenceScore: 90, Rationale: "duplicate"},
+			{ProposalID: pDefer, Verdict: "defer_human", ConfidenceScore: 70, Rationale: "needs owner confirmation"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal progress decisions: %v", err)
+	}
+
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(4, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	capPath := filepath.Join(base, "prog-capture.jsonl")
+	adjBin := writeMockEffortACP(t, base, "mock-prog-adj.sh", "```json\n"+string(decisionsPayload)+"\n```", capPath)
+
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AutoAdjudicate = true
+	lcfg.AutoMacroSynthesis = false
+	adj := &ProposalAdjudicator{
+		Manager: mgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID: "mock-prog-adj", EngineSpec: config.EngineSpec{Command: adjBin}, ModelID: "synth-critic", Effort: "medium",
+			WorktreePath: base, RuntimeDir: filepath.Join(base, "rt-prog"), SteerDir: filepath.Join(base, "steer-prog"),
+		},
+		Store: store, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock, MaxAdjudicateBatch: 3,
+	}
+
+	// DryRun with OnProgress: emits orient -> gather -> prune (skips adjudicate) with 0 mutations.
+	var dryEvents []ConsolidationProgress
+	dryRep, err := RunSleepTimeConsolidation(ctx, ConsolidationDeps{
+		Store: store, Adjudicator: adj, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock,
+		OnProgress: func(p ConsolidationProgress) { dryEvents = append(dryEvents, p) },
+	}, ConsolidationRequest{DryRun: true, MaxAdjudicateBatches: 4})
+	if err != nil || dryRep.Adjudication.Inspected != 0 {
+		t.Fatalf("RunSleepTimeConsolidation(DryRun) = (%+v, %v)", dryRep, err)
+	}
+	wantDry := []ConsolidationProgress{{Phase: "orient"}, {Phase: "gather"}, {Phase: "prune"}}
+	if len(dryEvents) != len(wantDry) {
+		t.Fatalf("DryRun OnProgress len = %d (%+v), want %d", len(dryEvents), dryEvents, len(wantDry))
+	}
+	for i := range wantDry {
+		if dryEvents[i] != wantDry[i] {
+			t.Fatalf("DryRun OnProgress[%d] = %+v, want %+v", i, dryEvents[i], wantDry[i])
+		}
+	}
+
+	// Live multi-batch run with OnProgress: orient -> gather -> adjudicate(pre/post x2) -> prune.
+	var events []ConsolidationProgress
+	rep, err := RunSleepTimeConsolidation(ctx, ConsolidationDeps{
+		Store: store, Adjudicator: adj, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock,
+		OnProgress: func(p ConsolidationProgress) { events = append(events, p) },
+	}, ConsolidationRequest{DryRun: false, MaxAdjudicateBatches: 4})
+	if err != nil {
+		t.Fatalf("RunSleepTimeConsolidation(live): %v", err)
+	}
+	if rep.Adjudication.Inspected != 5 || rep.Adjudication.Applied != 1 || rep.Adjudication.Rejected != 1 ||
+		rep.Adjudication.DeferredHuman != 2 || rep.Adjudication.DeferredDirty != 1 || rep.Adjudication.OmittedByCritic != 1 {
+		t.Fatalf("unexpected final AdjudicationReport: %+v", rep.Adjudication)
+	}
+	omittedGot, err := store.GetKnowledgeProposal(ctx, pOmit)
+	if err != nil || omittedGot.Status != "pending" || !strings.Contains(omittedGot.AdjudicationJSON, "missing_critic_decision") {
+		t.Fatalf("omitted proposal %s unexpected: %+v err=%v", pOmit, omittedGot, err)
+	}
+
+	wantEvents := []ConsolidationProgress{
+		{Phase: "orient"},
+		{Phase: "gather"},
+		{Phase: "adjudicate", Batch: 1, MaxBatches: 4},
+		{Phase: "adjudicate", Batch: 1, MaxBatches: 4, Inspected: 3, Applied: 1, Rejected: 1, DeferredHuman: 0, DeferredDirty: 1, OmittedByCritic: 0},
+		{Phase: "adjudicate", Batch: 2, MaxBatches: 4, Inspected: 3, Applied: 1, Rejected: 1, DeferredHuman: 0, DeferredDirty: 1, OmittedByCritic: 0},
+		{Phase: "adjudicate", Batch: 2, MaxBatches: 4, Inspected: 5, Applied: 1, Rejected: 1, DeferredHuman: 2, DeferredDirty: 1, OmittedByCritic: 1},
+		{Phase: "prune", Inspected: 5, Applied: 1, Rejected: 1, DeferredHuman: 2, DeferredDirty: 1, OmittedByCritic: 1},
+	}
+	if len(events) != len(wantEvents) {
+		t.Fatalf("OnProgress count = %d, want %d\ngot:  %+v\nwant: %+v", len(events), len(wantEvents), events, wantEvents)
+	}
+	for i := range wantEvents {
+		if events[i] != wantEvents[i] {
+			t.Fatalf("OnProgress[%d] = %+v, want %+v\nall=%+v", i, events[i], wantEvents[i], events)
+		}
+	}
+
+	// Nil OnProgress must run cleanly without panicking (both live adjudication and dry run).
+	pNil := insertProp(db.KnowledgeProposal{
+		ProjectID: nil, SourceKind: "manual_reflect", SourceDedupKey: "prog:nil-cb",
+		Dimension: "DOM", TargetKind: "fact", TargetPath: knowledge.GlobalFactsFileName,
+		Title: "Nil callback proposal", Lesson: "Ensure nil OnProgress runs cleanly without panic",
+		Confidence: "medium", ProposedContent: "Ensure nil OnProgress runs cleanly without panic",
+	}, now+10)
+	nilPayload, err := json.Marshal(map[string]any{
+		"decisions": []AdjudicationDecision{{ProposalID: pNil, Verdict: "reject", ConfidenceScore: 85, Rationale: "nil callback test"}},
+	})
+	if err != nil {
+		t.Fatalf("marshal nil callback decisions: %v", err)
+	}
+	adj.BaseCfg.EngineID = "mock-prog-nil"
+	adj.BaseCfg.EngineSpec.Command = writeMockEffortACP(t, base, "mock-prog-nil.sh", "```json\n"+string(nilPayload)+"\n```", filepath.Join(base, "prog-nil-capture.jsonl"))
+
+	nilRep, err := RunSleepTimeConsolidation(ctx, ConsolidationDeps{
+		Store: store, Adjudicator: adj, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock, OnProgress: nil,
+	}, ConsolidationRequest{DryRun: false, MaxAdjudicateBatches: 2})
+	if err != nil || nilRep.Adjudication.Inspected != 1 || nilRep.Adjudication.Rejected != 1 {
+		t.Fatalf("RunSleepTimeConsolidation(OnProgress=nil) = (%+v, %v)", nilRep, err)
+	}
+	nilDryRep, err := RunSleepTimeConsolidation(ctx, ConsolidationDeps{
+		Store: store, Adjudicator: adj, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock, OnProgress: nil,
+	}, ConsolidationRequest{DryRun: true})
+	if err != nil || !nilDryRep.DryRun {
+		t.Fatalf("RunSleepTimeConsolidation(DryRun, OnProgress=nil) = (%+v, %v)", nilDryRep, err)
+	}
+}

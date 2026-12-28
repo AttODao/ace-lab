@@ -889,11 +889,15 @@ func (a *ProposalAdjudicator) Adjudicate(ctx context.Context, projectID string) 
 	}()
 
 	prompt := buildAdjudicationPrompt(proposals, activeItems, archivedItems)
+	effortOverride := acp.EscalateEffortLevel(cfg.Effort)
+	if explicitEffort := strings.TrimSpace(a.LearningConfig.AdjudicatorEffort); explicitEffort != "" {
+		effortOverride = explicitEffort
+	}
 	turnRes, err := a.Manager.RunTurn(ctx, acp.TurnRequest{
 		SessionID:      cfg.SessionID,
 		TurnSeq:        1,
 		UserPrompt:     prompt,
-		EffortOverride: acp.EscalateEffortLevel(cfg.Effort),
+		EffortOverride: effortOverride,
 		ReanchorVars: map[string]string{
 			"worktree_path":     cfg.WorktreePath,
 			"gate_names":        "proposal-adjudicator",

@@ -46,6 +46,7 @@ var (
 	ErrVisualCheckBlocked      = errors.New("gate: visual inspection blocked after 2 rounds")
 	ErrProposalLintFailed      = errors.New("gate: cannot apply proposal with failed lint status")
 	ErrProposalApplyNotAllowed = errors.New("gate: proposal target cannot be applied by this actor")
+	ErrConsolidationInProgress = errors.New("gate: consolidation already in progress")
 )
 
 // GateRunRequest defines one Tier 4 GateRunner evaluation pass.
@@ -5001,6 +5002,20 @@ func anyAnchorInCorpus(anchors []string, lowerCorpus string) bool {
 	return false
 }
 
+// ConsolidationProgress reports live phase transitions and cumulative adjudication counts
+// during RunSleepTimeConsolidation.
+type ConsolidationProgress struct {
+	Phase           string `json:"phase"` // "orient" | "gather" | "adjudicate" | "prune"
+	Batch           int    `json:"batch,omitempty"`
+	MaxBatches      int    `json:"max_batches,omitempty"`
+	Inspected       int    `json:"inspected,omitempty"`
+	Applied         int    `json:"applied,omitempty"`
+	Rejected        int    `json:"rejected,omitempty"`
+	DeferredHuman   int    `json:"deferred_human,omitempty"`
+	DeferredDirty   int    `json:"deferred_dirty,omitempty"`
+	OmittedByCritic int    `json:"omitted_by_critic,omitempty"`
+}
+
 // ConsolidationDeps supplies stores, directories, policy broker, and adjudicator dependencies
 // for the 4-phase sleep-time consolidation pipeline.
 type ConsolidationDeps struct {
@@ -5013,6 +5028,7 @@ type ConsolidationDeps struct {
 	LearningConfig    config.LearningConfig
 	Clock             config.Clock
 	ProjectRootLookup func(ctx context.Context, projectID string) (string, error)
+	OnProgress        func(ConsolidationProgress)
 }
 
 // ConsolidationRequest configures one RunSleepTimeConsolidation run.
@@ -5092,6 +5108,11 @@ func RunSleepTimeConsolidation(
 	}
 	nowUnix := clk.Now().Unix()
 	lcfg := normalizeLearningConfig(deps.LearningConfig)
+	emitProgress := func(p ConsolidationProgress) {
+		if deps.OnProgress != nil {
+			deps.OnProgress(p)
+		}
+	}
 
 	projectID := strings.TrimSpace(req.ProjectID)
 	scope := "global"
@@ -5100,6 +5121,7 @@ func RunSleepTimeConsolidation(
 	}
 
 	// Phase 1: Orient.
+	emitProgress(ConsolidationProgress{Phase: "orient"})
 	repoRoot := strings.TrimSpace(req.RepoRoot)
 	if repoRoot == "" && projectID != "" {
 		var rerr error
@@ -5157,6 +5179,7 @@ func RunSleepTimeConsolidation(
 	}
 
 	// Phase 2: Gather Signal (ReflectFromHistory + MineToolMacros).
+	emitProgress(ConsolidationProgress{Phase: "gather"})
 	reflectOpts := ReflectOptions{
 		ProjectID:     projectID,
 		SinceUnix:     req.SinceUnix,
@@ -5226,6 +5249,17 @@ func RunSleepTimeConsolidation(
 		}
 		maxBatches := resolveMaxConsolidationAdjudicateBatches(req.MaxAdjudicateBatches)
 		for batchIdx := 0; batchIdx < maxBatches; batchIdx++ {
+			emitProgress(ConsolidationProgress{
+				Phase:           "adjudicate",
+				Batch:           batchIdx + 1,
+				MaxBatches:      maxBatches,
+				Inspected:       report.Adjudication.Inspected,
+				Applied:         report.Adjudication.Applied,
+				Rejected:        report.Adjudication.Rejected,
+				DeferredHuman:   report.Adjudication.DeferredHuman,
+				DeferredDirty:   report.Adjudication.DeferredDirty,
+				OmittedByCritic: report.Adjudication.OmittedByCritic,
+			})
 			adjRep, aerr := deps.Adjudicator.Adjudicate(ctx, projectID)
 			if aerr != nil {
 				return report, aerr
@@ -5242,6 +5276,17 @@ func RunSleepTimeConsolidation(
 			report.Adjudication.DeferredDirty += adjRep.DeferredDirty
 			report.Adjudication.OmittedByCritic += adjRep.OmittedByCritic
 			report.Adjudication.AppliedProposalIDs = append(report.Adjudication.AppliedProposalIDs, adjRep.AppliedProposalIDs...)
+			emitProgress(ConsolidationProgress{
+				Phase:           "adjudicate",
+				Batch:           batchIdx + 1,
+				MaxBatches:      maxBatches,
+				Inspected:       report.Adjudication.Inspected,
+				Applied:         report.Adjudication.Applied,
+				Rejected:        report.Adjudication.Rejected,
+				DeferredHuman:   report.Adjudication.DeferredHuman,
+				DeferredDirty:   report.Adjudication.DeferredDirty,
+				OmittedByCritic: report.Adjudication.OmittedByCritic,
+			})
 			if adjRep.Inspected > 0 {
 				log.Printf(
 					"gate: consolidation adjudicate batch %d/%d inspected=%d applied=%d rejected=%d deferred_human=%d deferred_dirty=%d omitted=%d",
@@ -5257,6 +5302,15 @@ func RunSleepTimeConsolidation(
 	}
 
 	// Phase 4: Prune & Index.
+	emitProgress(ConsolidationProgress{
+		Phase:           "prune",
+		Inspected:       report.Adjudication.Inspected,
+		Applied:         report.Adjudication.Applied,
+		Rejected:        report.Adjudication.Rejected,
+		DeferredHuman:   report.Adjudication.DeferredHuman,
+		DeferredDirty:   report.Adjudication.DeferredDirty,
+		OmittedByCritic: report.Adjudication.OmittedByCritic,
+	})
 	targets, err := buildConsolidationScopes(ctx, deps, projectID, repoRoot, globalEpoch, projectEpoch, lcfg)
 	if err != nil {
 		return report, err
