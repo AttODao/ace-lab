@@ -1,6 +1,7 @@
 package server
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/hmac"
@@ -13982,5 +13983,690 @@ done
 	remainingAfterErr, err := env.store.ListUnadjudicatedProposals(ctx, "", 50, now)
 	if err != nil || len(remainingAfterErr) != 2 {
 		t.Fatalf("remaining unadjudicated proposals after failed consolidate = (len=%d, err=%v), want 2", len(remainingAfterErr), err)
+	}
+}
+
+func TestBuildDefaultProposalAdjudicatorRouting(t *testing.T) {
+	profRev := config.ModelBehaviorProfile{ProfileID: "prof-rev"}
+	profRev.EditStrategy.Mode = "fuzzy_4stage"
+	profRev.EditStrategy.MaxSingleEditLines = 80
+	profRev.EditStrategy.BlockShellFileMutation = false
+	profRev.PromptOverlay.StaticPrefixAddendum = "reviewer static prefix"
+
+	profJudge := config.ModelBehaviorProfile{ProfileID: "prof-judge"}
+	profJudge.EditStrategy.Mode = "fuzzy_4stage"
+	profJudge.EditStrategy.MaxSingleEditLines = 120
+	profJudge.EditStrategy.BlockShellFileMutation = false
+	profJudge.PromptOverlay.StaticPrefixAddendum = "judge static prefix"
+
+	profJudgeA := config.ModelBehaviorProfile{ProfileID: "prof-judge-a"}
+	profJudgeA.EditStrategy.Mode = "hashline"
+	profJudgeA.EditStrategy.MaxSingleEditLines = 60
+	profJudgeA.EditStrategy.BlockShellFileMutation = false
+	profJudgeA.PromptOverlay.StaticPrefixAddendum = "judge-a static prefix"
+
+	env := newTestEnv(t, envConfig{
+		withFakeACP: true,
+		extraProfiles: map[string]config.ModelBehaviorProfile{
+			"prof-rev":     profRev,
+			"prof-judge":   profJudge,
+			"prof-judge-a": profJudgeA,
+		},
+		roles: map[config.RoleID]config.RoleBinding{
+			config.RoleArchitect:   {Engine: "eng-a", Model: "model-rev", BehaviorProfile: "prof-rev", DefaultEffort: "medium"},
+			config.RoleImplementer: {Engine: "eng-a", Model: "model-rev", BehaviorProfile: "prof-rev", DefaultEffort: "medium"},
+			config.RoleReviewer:    {Engine: "eng-a", Model: "model-rev", BehaviorProfile: "prof-rev", DefaultEffort: "medium", Vision: true},
+			config.RoleFast:        {Engine: "eng-a", Model: "model-fast", BehaviorProfile: "default-prof", DefaultEffort: "low"},
+		},
+		models: []config.ModelCatalogEntry{
+			{
+				Model:           "model-rev",
+				DisplayName:     "Synthetic Reviewer",
+				Engine:          "eng-a",
+				BehaviorProfile: "prof-rev",
+				Efforts:         []string{"low", "medium", "high"},
+				DefaultEffort:   "medium",
+			},
+			{
+				Model:           "model-judge",
+				DisplayName:     "Synthetic Judge B",
+				Engine:          "eng-b",
+				BehaviorProfile: "prof-judge",
+				Efforts:         []string{"medium", "high", "xhigh"},
+				DefaultEffort:   "high",
+			},
+			{
+				Model:           "model-judge",
+				DisplayName:     "Synthetic Judge A",
+				Engine:          "eng-a",
+				BehaviorProfile: "prof-judge-a",
+				Efforts:         []string{"low", "medium", "high", "xhigh"},
+				DefaultEffort:   "low",
+			},
+		},
+	})
+
+	assertReadOnlyToolless := func(t *testing.T, label string, adj *gate.ProposalAdjudicator) {
+		t.Helper()
+		if adj == nil {
+			t.Fatalf("%s: expected non-nil ProposalAdjudicator", label)
+		}
+		if adj.BaseCfg.Mode != "ask_plan" || !adj.BaseCfg.DisableAllTools {
+			t.Fatalf("%s: BaseCfg mode/tools = (%q, disable=%v), want (ask_plan, true)", label, adj.BaseCfg.Mode, adj.BaseCfg.DisableAllTools)
+		}
+		if adj.BaseCfg.Profile.EditStrategy.Mode != "read_only" || adj.BaseCfg.Profile.EditStrategy.MaxSingleEditLines != 0 || !adj.BaseCfg.Profile.EditStrategy.BlockShellFileMutation {
+			t.Fatalf("%s: Profile.EditStrategy = %+v, want read_only / max=0 / block_shell=true", label, adj.BaseCfg.Profile.EditStrategy)
+		}
+		if adj.BaseCfg.PolicyContext.Mode != "ask_plan" || adj.BaseCfg.PolicyContext.EditStrategyMode != "read_only" || !adj.BaseCfg.PolicyContext.BlockShellFileMutation {
+			t.Fatalf("%s: PolicyContext = %+v, want ask_plan / read_only / block_shell=true", label, adj.BaseCfg.PolicyContext)
+		}
+	}
+
+	// 1. Unset [learning] overrides -> falls back to [roles.reviewer].
+	baseCfg := config.DefaultLearningConfig()
+	adjDefault := env.server.buildDefaultProposalAdjudicator(baseCfg)
+	assertReadOnlyToolless(t, "fallback reviewer", adjDefault)
+	if adjDefault.BaseCfg.EngineID != "eng-a" || adjDefault.BaseCfg.ModelID != "model-rev" ||
+		adjDefault.BaseCfg.Profile.ProfileID != "prof-rev" || adjDefault.BaseCfg.Effort != "medium" ||
+		adjDefault.BaseCfg.StaticPrefix != "reviewer static prefix" {
+		t.Fatalf("fallback reviewer routing = (eng=%q model=%q prof=%q effort=%q prefix=%q), want (eng-a, model-rev, prof-rev, medium, reviewer static prefix)",
+			adjDefault.BaseCfg.EngineID, adjDefault.BaseCfg.ModelID, adjDefault.BaseCfg.Profile.ProfileID, adjDefault.BaseCfg.Effort, adjDefault.BaseCfg.StaticPrefix)
+	}
+
+	// 2. adjudicator_model alone resolves catalog engine, catalog behavior_profile, and catalog default effort.
+	modelOnlyCfg := config.DefaultLearningConfig()
+	modelOnlyCfg.AdjudicatorModel = "model-judge"
+	adjModelOnly := env.server.buildDefaultProposalAdjudicator(modelOnlyCfg)
+	assertReadOnlyToolless(t, "model override", adjModelOnly)
+	if adjModelOnly.BaseCfg.EngineID != "eng-b" || adjModelOnly.BaseCfg.ModelID != "model-judge" ||
+		adjModelOnly.BaseCfg.Profile.ProfileID != "prof-judge" || adjModelOnly.BaseCfg.Effort != "high" ||
+		adjModelOnly.BaseCfg.StaticPrefix != "judge static prefix" {
+		t.Fatalf("model-only routing = (eng=%q model=%q prof=%q effort=%q prefix=%q), want (eng-b, model-judge, prof-judge, high, judge static prefix)",
+			adjModelOnly.BaseCfg.EngineID, adjModelOnly.BaseCfg.ModelID, adjModelOnly.BaseCfg.Profile.ProfileID, adjModelOnly.BaseCfg.Effort, adjModelOnly.BaseCfg.StaticPrefix)
+	}
+
+	// 3. Explicit engine + model + mixed-case effort selects matching catalog entry and lowercases effort.
+	fullOverrideCfg := config.DefaultLearningConfig()
+	fullOverrideCfg.AdjudicatorEngine = "eng-a"
+	fullOverrideCfg.AdjudicatorModel = "model-judge"
+	fullOverrideCfg.AdjudicatorEffort = "  XHIGH "
+	adjFull := env.server.buildDefaultProposalAdjudicator(fullOverrideCfg)
+	assertReadOnlyToolless(t, "full override", adjFull)
+	if adjFull.BaseCfg.EngineID != "eng-a" || adjFull.BaseCfg.ModelID != "model-judge" ||
+		adjFull.BaseCfg.Profile.ProfileID != "prof-judge-a" || adjFull.BaseCfg.Effort != "xhigh" ||
+		adjFull.LearningConfig.AdjudicatorEffort != "xhigh" ||
+		adjFull.BaseCfg.StaticPrefix != "judge-a static prefix" {
+		t.Fatalf("full override routing = (eng=%q model=%q prof=%q effort=%q lcfgEffort=%q prefix=%q), want (eng-a, model-judge, prof-judge-a, xhigh, xhigh, judge-a static prefix)",
+			adjFull.BaseCfg.EngineID, adjFull.BaseCfg.ModelID, adjFull.BaseCfg.Profile.ProfileID, adjFull.BaseCfg.Effort, adjFull.LearningConfig.AdjudicatorEffort, adjFull.BaseCfg.StaticPrefix)
+	}
+
+	// 4. Effort-only override preserves reviewer engine/model/profile while applying explicit effort.
+	effortOnlyCfg := config.DefaultLearningConfig()
+	effortOnlyCfg.AdjudicatorEffort = "xhigh"
+	adjEffortOnly := env.server.buildDefaultProposalAdjudicator(effortOnlyCfg)
+	assertReadOnlyToolless(t, "effort-only override", adjEffortOnly)
+	if adjEffortOnly.BaseCfg.EngineID != "eng-a" || adjEffortOnly.BaseCfg.ModelID != "model-rev" ||
+		adjEffortOnly.BaseCfg.Profile.ProfileID != "prof-rev" || adjEffortOnly.BaseCfg.Effort != "xhigh" {
+		t.Fatalf("effort-only routing = (eng=%q model=%q prof=%q effort=%q), want (eng-a, model-rev, prof-rev, xhigh)",
+			adjEffortOnly.BaseCfg.EngineID, adjEffortOnly.BaseCfg.ModelID, adjEffortOnly.BaseCfg.Profile.ProfileID, adjEffortOnly.BaseCfg.Effort)
+	}
+
+	// 5. Unlisted custom model falls back to reviewer behavior profile while keeping overridden engine/model.
+	unlistedCfg := config.DefaultLearningConfig()
+	unlistedCfg.AdjudicatorEngine = "eng-b"
+	unlistedCfg.AdjudicatorModel = "model-unlisted"
+	adjUnlisted := env.server.buildDefaultProposalAdjudicator(unlistedCfg)
+	assertReadOnlyToolless(t, "unlisted model", adjUnlisted)
+	if adjUnlisted.BaseCfg.EngineID != "eng-b" || adjUnlisted.BaseCfg.ModelID != "model-unlisted" ||
+		adjUnlisted.BaseCfg.Profile.ProfileID != "prof-rev" {
+		t.Fatalf("unlisted model routing = (eng=%q model=%q prof=%q), want (eng-b, model-unlisted, prof-rev)",
+			adjUnlisted.BaseCfg.EngineID, adjUnlisted.BaseCfg.ModelID, adjUnlisted.BaseCfg.Profile.ProfileID)
+	}
+
+	// 6. Unknown adjudicator_engine fails closed (returns nil).
+	badEngCfg := config.DefaultLearningConfig()
+	badEngCfg.AdjudicatorEngine = "eng-missing"
+	if adjBad := env.server.buildDefaultProposalAdjudicator(badEngCfg); adjBad != nil {
+		t.Fatalf("expected nil ProposalAdjudicator for undefined engine, got %+v", adjBad)
+	}
+
+	// 7. Fixture mode returns nil.
+	fixEnv := newTestEnv(t, envConfig{withFakeACP: false})
+	if adjFix := fixEnv.server.buildDefaultProposalAdjudicator(fullOverrideCfg); adjFix != nil {
+		t.Fatalf("expected nil ProposalAdjudicator in fixture mode, got %+v", adjFix)
+	}
+}
+
+type blockingMockAdjudicator struct {
+	binPath     string
+	capturePath string
+	enteredCh   <-chan string
+	releaseW    *os.File
+}
+
+func (b *blockingMockAdjudicator) release(t *testing.T) {
+	t.Helper()
+	if _, err := b.releaseW.WriteString("go\n"); err != nil {
+		t.Fatalf("release mock adjudicator: %v", err)
+	}
+}
+
+func setupBlockingMockAdjudicator(t *testing.T, tmpDir, replyText string) *blockingMockAdjudicator {
+	t.Helper()
+	enteredFIFO := filepath.Join(tmpDir, "adj-entered.fifo")
+	releaseFIFO := filepath.Join(tmpDir, "adj-release.fifo")
+	if err := syscall.Mkfifo(enteredFIFO, 0o600); err != nil {
+		t.Fatalf("mkfifo entered: %v", err)
+	}
+	if err := syscall.Mkfifo(releaseFIFO, 0o600); err != nil {
+		t.Fatalf("mkfifo release: %v", err)
+	}
+	enteredR, err := os.OpenFile(enteredFIFO, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open entered fifo: %v", err)
+	}
+	releaseW, err := os.OpenFile(releaseFIFO, os.O_RDWR, 0)
+	if err != nil {
+		t.Fatalf("open release fifo: %v", err)
+	}
+	enteredCh := make(chan string, 16)
+	enteredDone := make(chan struct{})
+	go func() {
+		defer close(enteredDone)
+		sc := bufio.NewScanner(enteredR)
+		for sc.Scan() {
+			line := sc.Text()
+			if line == "eof" {
+				return
+			}
+			enteredCh <- line
+		}
+	}()
+	t.Cleanup(func() {
+		if _, werr := releaseW.WriteString("go\ngo\ngo\ngo\n"); werr != nil {
+			t.Errorf("unblock release fifo: %v", werr)
+		}
+		if _, werr := enteredR.WriteString("eof\n"); werr != nil {
+			t.Errorf("unblock entered fifo: %v", werr)
+		}
+		<-enteredDone
+		if cerr := releaseW.Close(); cerr != nil {
+			t.Errorf("close release fifo: %v", cerr)
+		}
+		if cerr := enteredR.Close(); cerr != nil {
+			t.Errorf("close entered fifo: %v", cerr)
+		}
+	})
+
+	shQuote := func(s string) string {
+		return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
+	}
+	escapedReply, err := json.Marshal(replyText)
+	if err != nil {
+		t.Fatalf("marshal mock adjudicator reply: %v", err)
+	}
+	capturePath := filepath.Join(tmpDir, "async-adj-capture.jsonl")
+	script := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%%s\n' "$line" | sed -n 's/^{"jsonrpc":"2.0","id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%%s\n' "$line" >> %s
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"mock-async-adj","configOptions":[{"id":"thought_level","category":"thought_level","name":"Thought Level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"XHigh"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%%s\n' "$line" >> %s
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%%s\n' "$line" >> %s
+      printf 'entered\n' > %s
+      IFS= read -r _ < %s
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn","text":%%s}}\n' "$id" %s
+      ;;
+  esac
+done
+`, shQuote(capturePath), shQuote(capturePath), shQuote(capturePath), shQuote(enteredFIFO), shQuote(releaseFIFO), shQuote(string(escapedReply)))
+	binPath := filepath.Join(tmpDir, "mock-async-adj.sh")
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write mock async adjudicator: %v", err)
+	}
+	return &blockingMockAdjudicator{
+		binPath:     binPath,
+		capturePath: capturePath,
+		enteredCh:   enteredCh,
+		releaseW:    releaseW,
+	}
+}
+
+func startConsolidationWSCollector(t *testing.T, wsCtx context.Context, wsCancel context.CancelFunc, conn *websocket.Conn) <-chan streamEventFrame {
+	t.Helper()
+	ch := make(chan streamEventFrame, 64)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for {
+			_, data, rerr := conn.Read(wsCtx)
+			if rerr != nil {
+				return
+			}
+			var f streamEventFrame
+			if uerr := json.Unmarshal(data, &f); uerr == nil && f.Kind == "consolidation_updated" {
+				ch <- f
+			}
+		}
+	}()
+	t.Cleanup(func() {
+		wsCancel()
+		<-done
+	})
+	return ch
+}
+
+func TestOpsConsolidateAsyncSingleFlightStatusAndWS(t *testing.T) {
+	ctx := context.Background()
+	var (
+		errMu        sync.Mutex
+		reportedErrs []error
+	)
+	subscribedCh := make(chan struct{})
+	var subOnce sync.Once
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AutoAdjudicate = true
+	lcfg.AutoMacroSynthesis = false
+	env := newTestEnv(t, envConfig{
+		learning: &lcfg,
+		onStreamSubscribed: func() {
+			subOnce.Do(func() { close(subscribedCh) })
+		},
+		onError: func(err error) {
+			errMu.Lock()
+			reportedErrs = append(reportedErrs, err)
+			errMu.Unlock()
+		},
+	})
+	now := env.clock.Now().Unix()
+
+	// 1. Initial GET /api/v1/ops/consolidate/status reports idle and omits already_running.
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	if st != http.StatusOK || strings.Contains(string(raw), `"already_running"`) {
+		t.Fatalf("initial GET /ops/consolidate/status = (%d, %s), want 200 without already_running", st, string(raw))
+	}
+	var idleSt consolidateJobStatus
+	if err := json.Unmarshal(raw, &idleSt); err != nil || idleSt.Status != "idle" || idleSt.JobID != "" {
+		t.Fatalf("initial status = (%+v, err=%v), want idle with empty job_id", idleSt, err)
+	}
+
+	// 2. async=true + dry_run=true returns 400 bad_request and leaves status idle.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"async": true, "dry_run": true})
+	if st != http.StatusBadRequest {
+		t.Fatalf("POST /ops/consolidate (async+dry_run) status = %d, want 400; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "bad_request")
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	if st != http.StatusOK || !strings.Contains(string(raw), `"status":"idle"`) {
+		t.Fatalf("status after rejected async+dry_run = (%d, %s), want idle", st, string(raw))
+	}
+
+	// 3. Seed 12 unadjudicated proposals (1 approve global fact, 1 defer_human, 10 reject) across 2 batches.
+	decisions := make([]gate.AdjudicationDecision, 0, 12)
+	for i := 0; i < 12; i++ {
+		ins, id, err := env.store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			SourceKind:      "manual_reflect",
+			SourceDedupKey:  fmt.Sprintf("async-cons-prop-%02d", i),
+			Dimension:       "DOM",
+			TargetKind:      "fact",
+			TargetPath:      knowledge.GlobalFactsFileName,
+			Title:           fmt.Sprintf("Async Consolidation Proposal %02d", i),
+			Lesson:          fmt.Sprintf("Verify sqlite pool invariant number %02d.", i),
+			Confidence:      "high",
+			ProposedContent: fmt.Sprintf("Verify sqlite pool invariant number %02d.", i),
+			LintStatus:      "passed",
+			LintReport:      "ok",
+			CriticVerdict:   "pending",
+			Status:          "pending",
+			CreatedAt:       now + int64(i),
+		})
+		if err != nil || !ins || id == "" {
+			t.Fatalf("InsertKnowledgeProposal %d: ins=%v id=%q err=%v", i, ins, id, err)
+		}
+		switch i {
+		case 0:
+			decisions = append(decisions, gate.AdjudicationDecision{
+				ProposalID: id, Verdict: "approve", ConfidenceScore: 92, TargetScope: "global",
+				PathGlobs: []string{"internal/db/*.go"}, AnchorTokens: []string{"sqlite", "foreign_keys"},
+				Rationale: "verified durable invariant",
+			})
+		case 1:
+			decisions = append(decisions, gate.AdjudicationDecision{
+				ProposalID: id, Verdict: "defer_human", ConfidenceScore: 60, Rationale: "needs operator review",
+			})
+		default:
+			decisions = append(decisions, gate.AdjudicationDecision{
+				ProposalID: id, Verdict: "reject", ConfidenceScore: 88, Rationale: "duplicate of existing fact",
+			})
+		}
+	}
+	payload, err := json.Marshal(map[string]any{"decisions": decisions})
+	if err != nil {
+		t.Fatalf("marshal adjudication payload: %v", err)
+	}
+	mockAdj := setupBlockingMockAdjudicator(t, env.tmp, "```json\n"+string(payload)+"\n```")
+	env.server.SetProposalAdjudicator(&gate.ProposalAdjudicator{
+		Manager: env.acpMgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID:     "mock-async-adj",
+			EngineSpec:   config.EngineSpec{Command: mockAdj.binPath, UnlimitedQuota: true},
+			ModelID:      "model-a",
+			Effort:       "medium",
+			WorktreePath: env.dataDir,
+			RuntimeDir:   env.runDir,
+			SteerDir:     filepath.Join(env.runDir, "steer"),
+		},
+	})
+
+	wsCtx, wsCancel := context.WithTimeout(ctx, 15*time.Second)
+	wsConn := dialTestStreamWS(t, wsCtx, env.ts.URL, subscribedCh)
+	wsFramesCh := startConsolidationWSCollector(t, wsCtx, wsCancel, wsConn)
+
+	// 4. Launch async consolidation and immediately cancel the HTTP client context after 202.
+	reqCtx, reqCancel := context.WithCancel(ctx)
+	reqBody, err := json.Marshal(map[string]any{"async": true, "max_batches": 2})
+	if err != nil {
+		t.Fatalf("marshal async req: %v", err)
+	}
+	httpReq, err := http.NewRequestWithContext(reqCtx, http.MethodPost, env.ts.URL+"/api/v1/ops/consolidate", bytes.NewReader(reqBody))
+	if err != nil {
+		t.Fatalf("new async request: %v", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpResp, err := env.ts.Client().Do(httpReq)
+	if err != nil {
+		t.Fatalf("POST /ops/consolidate (async): %v", err)
+	}
+	initRaw, rerr := io.ReadAll(httpResp.Body)
+	cerr := httpResp.Body.Close()
+	reqCancel()
+	if rerr != nil || cerr != nil {
+		t.Fatalf("read/close async response: read=%v close=%v", rerr, cerr)
+	}
+	if httpResp.StatusCode != http.StatusAccepted {
+		t.Fatalf("POST /ops/consolidate (async) status = %d, want 202; body=%s", httpResp.StatusCode, string(initRaw))
+	}
+	var initJob consolidateJobStatus
+	if err := json.Unmarshal(initRaw, &initJob); err != nil {
+		t.Fatalf("decode 202 initJob: %v (raw=%s)", err, string(initRaw))
+	}
+	if initJob.Status != "running" || !strings.HasPrefix(initJob.JobID, "cons-") || initJob.AlreadyRunning ||
+		initJob.Scope != "global" || initJob.MaxBatches != 2 || initJob.Phase != "orient" || initJob.StartedAt == 0 {
+		t.Fatalf("unexpected 202 initJob: %+v", initJob)
+	}
+
+	// 5. Background adjudicator reaches batch 1 even after HTTP client context was canceled.
+	select {
+	case <-mockAdj.enteredCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for batch 1 adjudication entry")
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	if st != http.StatusOK || strings.Contains(string(raw), `"already_running"`) {
+		t.Fatalf("GET /ops/consolidate/status (batch 1) = (%d, %s)", st, string(raw))
+	}
+	var b1Status consolidateJobStatus
+	if err := json.Unmarshal(raw, &b1Status); err != nil {
+		t.Fatalf("decode batch 1 status: %v", err)
+	}
+	if b1Status.JobID != initJob.JobID || b1Status.Status != "running" || b1Status.Phase != "adjudicate" ||
+		b1Status.Batch != 1 || b1Status.TotalBatches != 2 {
+		t.Fatalf("batch 1 status = %+v, want job=%s running adjudicate 1/2", b1Status, initJob.JobID)
+	}
+
+	// Duplicate async POST returns 202 with already_running=true and same job_id; sync non-dry-run returns 409; dry_run returns 200.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"async": true, "max_batches": 2})
+	if st != http.StatusAccepted {
+		t.Fatalf("duplicate async POST status = %d, want 202; body=%s", st, string(raw))
+	}
+	var dupJob consolidateJobStatus
+	if err := json.Unmarshal(raw, &dupJob); err != nil || !dupJob.AlreadyRunning || dupJob.JobID != initJob.JobID || dupJob.Status != "running" {
+		t.Fatalf("duplicate async job = (%+v, err=%v), want already_running=true job_id=%s", dupJob, err, initJob.JobID)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"async": false, "dry_run": false})
+	if st != http.StatusConflict {
+		t.Fatalf("sync POST while running status = %d, want 409; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "consolidate_in_progress")
+	if _, rerr := env.server.RunConsolidation(ctx, gate.ConsolidationRequest{}); !errors.Is(rerr, gate.ErrConsolidationInProgress) {
+		t.Fatalf("RunConsolidation while running err = %v, want ErrConsolidationInProgress", rerr)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"async": false, "dry_run": true})
+	if st != http.StatusOK {
+		t.Fatalf("dry_run POST while running status = %d, want 200; body=%s", st, string(raw))
+	}
+	var dryResp consolidateResponse
+	if err := json.Unmarshal(raw, &dryResp); err != nil || !dryResp.DryRun {
+		t.Fatalf("dry_run response = (%+v, err=%v), want dry_run=true", dryResp, err)
+	}
+
+	// 6. Release batch 1 -> verify live batch 2 status -> release batch 2.
+	env.clock.Advance(2 * time.Second)
+	mockAdj.release(t)
+	select {
+	case <-mockAdj.enteredCh:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("timed out waiting for batch 2 adjudication entry")
+	}
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	var b2Status consolidateJobStatus
+	if err := json.Unmarshal(raw, &b2Status); st != http.StatusOK || err != nil ||
+		b2Status.Batch != 2 || b2Status.TotalBatches != 2 || b2Status.Inspected != gate.DefaultMaxAdjudicateBatch ||
+		b2Status.Approved != 1 || b2Status.Deferred != 1 || b2Status.Rejected != 8 {
+		t.Fatalf("batch 2 status = (%d, %+v, err=%v), want 2/2 inspected=10 approved=1 deferred=1 rejected=8", st, b2Status, err)
+	}
+	env.clock.Advance(2 * time.Second)
+	mockAdj.release(t)
+
+	// 7. Verify WS consolidation_updated (seq: 0) lifecycle frames and final status + exact 2 adjudicator calls.
+	var seenStart, seenBatch1, seenBatch2, seenPrune bool
+	var terminalWS *consolidateJobStatus
+	var lastUpdatedAt int64
+	deadline := time.After(10 * time.Second)
+	for terminalWS == nil {
+		select {
+		case frame := <-wsFramesCh:
+			if frame.Type != "event" || frame.Seq != 0 || frame.Kind != "consolidation_updated" {
+				t.Fatalf("unexpected WS frame metadata: %+v", frame)
+			}
+			var snap consolidateJobStatus
+			if err := json.Unmarshal([]byte(frame.Payload), &snap); err != nil {
+				t.Fatalf("decode WS consolidation_updated payload: %v", err)
+			}
+			if snap.JobID != initJob.JobID || snap.AlreadyRunning || snap.UpdatedAt < lastUpdatedAt {
+				t.Fatalf("invalid WS consolidation snapshot: %+v (want job=%s, lastUpdated=%d)", snap, initJob.JobID, lastUpdatedAt)
+			}
+			lastUpdatedAt = snap.UpdatedAt
+			switch {
+			case snap.Status == "running" && snap.Phase == "orient":
+				seenStart = true
+			case snap.Status == "running" && snap.Phase == "adjudicate" && snap.Batch == 1 && snap.TotalBatches == 2:
+				seenBatch1 = true
+			case snap.Status == "running" && snap.Phase == "adjudicate" && snap.Batch == 2 && snap.TotalBatches == 2:
+				seenBatch2 = true
+			case snap.Status == "running" && snap.Phase == "prune":
+				seenPrune = true
+			case snap.Status == "completed":
+				cp := snap
+				terminalWS = &cp
+			case snap.Status == "failed":
+				t.Fatalf("async consolidation unexpectedly failed: %+v", snap)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for completed WS consolidation_updated frame")
+		}
+	}
+	if !seenStart || !seenBatch1 || !seenBatch2 || !seenPrune || terminalWS.FinishedAt == 0 || terminalWS.Result == nil {
+		t.Fatalf("incomplete WS lifecycle: start=%v b1=%v b2=%v prune=%v term=%+v", seenStart, seenBatch1, seenBatch2, seenPrune, terminalWS)
+	}
+	env.server.bgWG.Wait()
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	if st != http.StatusOK || strings.Contains(string(raw), `"already_running"`) {
+		t.Fatalf("final GET /ops/consolidate/status = (%d, %s)", st, string(raw))
+	}
+	var finalSt consolidateJobStatus
+	if err := json.Unmarshal(raw, &finalSt); err != nil || finalSt.JobID != initJob.JobID || finalSt.Status != "completed" ||
+		finalSt.FinishedAt == 0 || finalSt.Error != "" || finalSt.Result == nil ||
+		finalSt.Result.Adjudication.Inspected != 12 || finalSt.Result.Approved != 1 || finalSt.Result.Deferred != 1 || finalSt.Result.Rejected != 10 {
+		t.Fatalf("final status mismatch: (%+v, err=%v)", finalSt, err)
+	}
+	capRaw, err := os.ReadFile(mockAdj.capturePath)
+	if err != nil {
+		t.Fatalf("read capture: %v", err)
+	}
+	if calls := strings.Count(string(capRaw), `"method":"session/prompt"`); calls != 2 {
+		t.Fatalf("adjudicator calls = %d, want exactly 2", calls)
+	}
+	errMu.Lock()
+	errCount := len(reportedErrs)
+	errMu.Unlock()
+	if errCount != 0 {
+		t.Fatalf("expected 0 OnError callbacks, got %d: %v", errCount, reportedErrs)
+	}
+}
+
+func TestOpsConsolidateAsyncFailureScrubAndDraining(t *testing.T) {
+	ctx := context.Background()
+	var (
+		errMu        sync.Mutex
+		reportedErrs []error
+	)
+	subscribedCh := make(chan struct{})
+	var subOnce sync.Once
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AutoAdjudicate = true
+	lcfg.AutoMacroSynthesis = false
+	env := newTestEnv(t, envConfig{
+		learning: &lcfg,
+		onStreamSubscribed: func() {
+			subOnce.Do(func() { close(subscribedCh) })
+		},
+		onError: func(err error) {
+			errMu.Lock()
+			reportedErrs = append(reportedErrs, err)
+			errMu.Unlock()
+		},
+	})
+	now := env.clock.Now().Unix()
+
+	ins, id, err := env.store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "async-fail-scrub-prop-01",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      knowledge.GlobalFactsFileName,
+		Title:           "Failure Scrub Proposal",
+		Lesson:          "Verify scrubbed error reporting on async consolidation failure.",
+		Confidence:      "high",
+		ProposedContent: "Verify scrubbed error reporting on async consolidation failure.",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       now,
+	})
+	if err != nil || !ins || id == "" {
+		t.Fatalf("InsertKnowledgeProposal: ins=%v id=%q err=%v", ins, id, err)
+	}
+
+	const rawSecret = "superSecretTokenValue1234567890"
+	missingBin := filepath.Join(env.tmp, "missing-adj --api-key="+rawSecret)
+	env.server.SetProposalAdjudicator(&gate.ProposalAdjudicator{
+		Manager: env.acpMgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID:     "mock-adj-missing",
+			EngineSpec:   config.EngineSpec{Command: missingBin, UnlimitedQuota: true},
+			ModelID:      "model-a",
+			Effort:       "medium",
+			WorktreePath: env.dataDir,
+			RuntimeDir:   env.runDir,
+			SteerDir:     filepath.Join(env.runDir, "steer"),
+		},
+	})
+
+	wsCtx, wsCancel := context.WithTimeout(ctx, 15*time.Second)
+	wsConn := dialTestStreamWS(t, wsCtx, env.ts.URL, subscribedCh)
+	wsFramesCh := startConsolidationWSCollector(t, wsCtx, wsCancel, wsConn)
+
+	// 1. Trigger async consolidation -> 202 Accepted, then transitions to failed with scrubbed error.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"async": true, "max_batches": 1})
+	if st != http.StatusAccepted {
+		t.Fatalf("POST /ops/consolidate (async fail) status = %d, want 202; body=%s", st, string(raw))
+	}
+	var initJob consolidateJobStatus
+	if err := json.Unmarshal(raw, &initJob); err != nil || initJob.JobID == "" || initJob.Status != "running" {
+		t.Fatalf("unexpected 202 initJob: (%+v, err=%v)", initJob, err)
+	}
+
+	var failedWS *consolidateJobStatus
+	deadline := time.After(10 * time.Second)
+	for failedWS == nil {
+		select {
+		case frame := <-wsFramesCh:
+			if frame.Type != "event" || frame.Seq != 0 || frame.Kind != "consolidation_updated" {
+				t.Fatalf("unexpected WS frame: %+v", frame)
+			}
+			var snap consolidateJobStatus
+			if err := json.Unmarshal([]byte(frame.Payload), &snap); err != nil {
+				t.Fatalf("decode WS payload: %v", err)
+			}
+			switch snap.Status {
+			case "failed":
+				cp := snap
+				failedWS = &cp
+			case "completed":
+				t.Fatalf("expected failed consolidation, got completed: %+v", snap)
+			}
+		case <-deadline:
+			t.Fatalf("timed out waiting for failed WS consolidation_updated frame")
+		}
+	}
+	env.server.bgWG.Wait()
+
+	if failedWS.JobID != initJob.JobID || failedWS.FinishedAt == 0 || failedWS.Result != nil || failedWS.Error == "" {
+		t.Fatalf("failed WS payload mismatch: %+v", failedWS)
+	}
+	if strings.Contains(failedWS.Error, rawSecret) || !strings.Contains(failedWS.Error, "[REDACTED]") {
+		t.Fatalf("failed WS error did not scrub secret: %q", failedWS.Error)
+	}
+
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	if st != http.StatusOK || strings.Contains(string(raw), `"already_running"`) {
+		t.Fatalf("GET /ops/consolidate/status (failed) = (%d, %s)", st, string(raw))
+	}
+	var failedSt consolidateJobStatus
+	if err := json.Unmarshal(raw, &failedSt); err != nil || failedSt.JobID != initJob.JobID || failedSt.Status != "failed" ||
+		failedSt.FinishedAt == 0 || failedSt.Result != nil || strings.Contains(failedSt.Error, rawSecret) || !strings.Contains(failedSt.Error, "[REDACTED]") {
+		t.Fatalf("GET status (failed) mismatch: (%+v, err=%v)", failedSt, err)
+	}
+	errMu.Lock()
+	gotErrs := append([]error(nil), reportedErrs...)
+	errMu.Unlock()
+	if len(gotErrs) == 0 || !strings.Contains(gotErrs[0].Error(), "ops consolidate:") {
+		t.Fatalf("OnError callbacks = %v, want at least 1 containing 'ops consolidate:'", gotErrs)
+	}
+
+	// 2. While draining, POST /api/v1/ops/consolidate (async=true) returns 503 service_unavailable and does not overwrite status.
+	env.server.SetDraining(true)
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"async": true})
+	if st != http.StatusServiceUnavailable {
+		t.Fatalf("POST /ops/consolidate (async while draining) status = %d, want 503; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "service_unavailable")
+	st, raw = env.doJSON(http.MethodGet, "/api/v1/ops/consolidate/status", nil)
+	var afterDrainSt consolidateJobStatus
+	if err := json.Unmarshal(raw, &afterDrainSt); st != http.StatusOK || err != nil || afterDrainSt.JobID != initJob.JobID || afterDrainSt.Status != "failed" {
+		t.Fatalf("status mutated after 503 draining rejection: (%d, %+v, err=%v)", st, afterDrainSt, err)
 	}
 }

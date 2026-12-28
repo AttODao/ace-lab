@@ -190,6 +190,9 @@ type Server struct {
 	adjudicatorMu sync.RWMutex
 	adjudicator   *gate.ProposalAdjudicator
 
+	consolidateMu  sync.Mutex
+	consolidateJob *consolidateJobStatus
+
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
 	bgWG     sync.WaitGroup

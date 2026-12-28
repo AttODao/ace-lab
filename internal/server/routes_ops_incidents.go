@@ -37,6 +37,7 @@ func (s *Server) registerOpsRoutes() {
 	s.mux.HandleFunc("POST /api/v1/ops/gc", s.handleOpsGC)
 	s.mux.HandleFunc("POST /api/v1/ops/reflect", s.handleOpsReflect)
 	s.mux.HandleFunc("POST /api/v1/ops/consolidate", s.handleOpsConsolidate)
+	s.mux.HandleFunc("GET /api/v1/ops/consolidate/status", s.handleOpsConsolidateStatus)
 	s.mux.HandleFunc("GET /api/v1/ops/knowledge-items", s.handleListKnowledgeItems)
 	s.mux.HandleFunc("POST /api/v1/ops/knowledge-items/{id}/pin", s.handlePinKnowledgeItem)
 	s.mux.HandleFunc("POST /api/v1/ops/knowledge-items/{id}/archive", s.handleArchiveKnowledgeItem)
@@ -2693,20 +2694,64 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 	if !ok {
 		return nil
 	}
-	engSpec, eok := s.bundle.Engines.Engines[revBinding.Engine]
+	engineID := revBinding.Engine
+	modelID := revBinding.Model
+	profileID := revBinding.BehaviorProfile
+	effort := s.resolveDefaultEffort(engineID, modelID, &revBinding)
+
+	overrideEngine := strings.TrimSpace(lcfg.AdjudicatorEngine)
+	overrideModel := strings.TrimSpace(lcfg.AdjudicatorModel)
+	if overrideEngine != "" || overrideModel != "" {
+		if overrideEngine != "" {
+			engineID = overrideEngine
+		}
+		if overrideModel != "" {
+			modelID = overrideModel
+		}
+		for _, entry := range s.bundle.ResolvedModelCatalog() {
+			if entry.Model != modelID {
+				continue
+			}
+			if overrideEngine != "" && entry.Engine != engineID {
+				continue
+			}
+			if overrideEngine == "" && strings.TrimSpace(entry.Engine) != "" {
+				engineID = strings.TrimSpace(entry.Engine)
+			}
+			if strings.TrimSpace(entry.BehaviorProfile) != "" {
+				profileID = strings.TrimSpace(entry.BehaviorProfile)
+			}
+			break
+		}
+		effort = s.resolveDefaultEffort(engineID, modelID, nil)
+	}
+	if overrideEffort := strings.TrimSpace(lcfg.AdjudicatorEffort); overrideEffort != "" {
+		effort = strings.ToLower(overrideEffort)
+		lcfg.AdjudicatorEffort = effort
+	}
+
+	engSpec, eok := s.bundle.Engines.Engines[engineID]
 	if !eok {
 		return nil
 	}
-	revProf, pok := s.EffectiveProfileByID(revBinding.BehaviorProfile)
+	revProf, pok := s.EffectiveProfileByID(profileID)
 	if !pok {
-		revProf = s.EffectiveProfile(revBinding.BehaviorProfile, revBinding.Engine, revBinding.Model)
+		revProf = s.EffectiveProfile(profileID, engineID, modelID)
 		pok = revProf.ProfileID != ""
+	}
+	if !pok && revBinding.BehaviorProfile != "" && revBinding.BehaviorProfile != profileID {
+		revProf, pok = s.EffectiveProfileByID(revBinding.BehaviorProfile)
+		if !pok {
+			revProf = s.EffectiveProfile(revBinding.BehaviorProfile, revBinding.Engine, revBinding.Model)
+			pok = revProf.ProfileID != ""
+		}
 	}
 	if !pok {
 		return nil
 	}
 	revProf.EditStrategy.Mode = "read_only"
 	revProf.EditStrategy.MaxSingleEditLines = 0
+	revProf.EditStrategy.BlockShellFileMutation = true
 	aceBin := s.resolveACEBinary()
 	worktreePath := strings.TrimSpace(s.cfg.KnowledgeDir)
 	if worktreePath == "" {
@@ -2715,10 +2760,10 @@ func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *ga
 	return &gate.ProposalAdjudicator{
 		Manager: s.acp,
 		BaseCfg: acp.SessionConfig{
-			EngineID:        revBinding.Engine,
+			EngineID:        engineID,
 			EngineSpec:      engSpec,
-			ModelID:         revBinding.Model,
-			Effort:          s.resolveDefaultEffort(revBinding.Engine, revBinding.Model, &revBinding),
+			ModelID:         modelID,
+			Effort:          effort,
 			RoleID:          config.RoleReviewer,
 			Profile:         revProf,
 			StaticPrefix:    strings.TrimSpace(revProf.PromptOverlay.StaticPrefixAddendum),
@@ -2775,9 +2820,104 @@ func (s *Server) resolveProposalAdjudicator(lcfg config.LearningConfig) *gate.Pr
 	return s.buildDefaultProposalAdjudicator(lcfg)
 }
 
-// RunConsolidation executes the 4-phase sleep-time learning consolidation pipeline
-// without holding s.knowledgeMu across reflection or ACP adjudicator calls.
-func (s *Server) RunConsolidation(ctx context.Context, req gate.ConsolidationRequest) (gate.ConsolidationReport, error) {
+func (s *Server) initConsolidateJobLocked(req gate.ConsolidationRequest) (*consolidateJobStatus, consolidateJobStatus) {
+	projectID := strings.TrimSpace(req.ProjectID)
+	scope := "global"
+	if projectID != "" {
+		scope = "project:" + projectID
+	}
+	now := s.clock.Now().Unix()
+	job := &consolidateJobStatus{
+		JobID:      "cons-" + ulid.Make().String(),
+		Status:     "running",
+		ProjectID:  projectID,
+		Scope:      scope,
+		DryRun:     false,
+		MaxBatches: req.MaxAdjudicateBatches,
+		Phase:      "orient",
+		StartedAt:  now,
+		UpdatedAt:  now,
+	}
+	s.consolidateJob = job
+	return job, cloneConsolidateJobStatus(job)
+}
+
+func (s *Server) updateConsolidateJobProgress(job *consolidateJobStatus, p gate.ConsolidationProgress) {
+	s.consolidateMu.Lock()
+	if s.consolidateJob != job || job.Status != "running" {
+		s.consolidateMu.Unlock()
+		return
+	}
+	now := s.clock.Now().Unix()
+	if now < job.UpdatedAt {
+		now = job.UpdatedAt
+	}
+	if phase := strings.TrimSpace(p.Phase); phase != "" {
+		job.Phase = phase
+	}
+	if p.Batch > 0 {
+		job.Batch = p.Batch
+	}
+	if p.MaxBatches > 0 {
+		job.TotalBatches = p.MaxBatches
+	}
+	job.Inspected = p.Inspected
+	job.Approved = p.Applied
+	job.Rejected = p.Rejected
+	job.Deferred = p.DeferredHuman + p.DeferredDirty
+	job.UpdatedAt = now
+	snap := cloneConsolidateJobStatus(job)
+	s.consolidateMu.Unlock()
+
+	s.publishConsolidationUpdated(snap)
+}
+
+func (s *Server) finalizeConsolidateJob(job *consolidateJobStatus, projectID string, rep gate.ConsolidationReport, err error) {
+	s.consolidateMu.Lock()
+	if s.consolidateJob != job {
+		s.consolidateMu.Unlock()
+		return
+	}
+	now := s.clock.Now().Unix()
+	if now < job.UpdatedAt {
+		now = job.UpdatedAt
+	}
+	if err != nil {
+		job.Status = "failed"
+		job.Error = procutil.ScrubSecrets(err.Error())
+		job.Result = nil
+	} else {
+		resp := buildConsolidateResponse(projectID, rep)
+		job.Status = "completed"
+		job.Phase = "completed"
+		job.Inspected = resp.Adjudication.Inspected
+		job.Approved = resp.Approved
+		job.Rejected = resp.Rejected
+		job.Deferred = resp.Deferred
+		job.Error = ""
+		job.Result = &resp
+	}
+	job.UpdatedAt = now
+	job.FinishedAt = now
+	snap := cloneConsolidateJobStatus(job)
+	s.consolidateMu.Unlock()
+
+	s.publishConsolidationUpdated(snap)
+}
+
+func (s *Server) executeTrackedConsolidation(ctx context.Context, job *consolidateJobStatus, req gate.ConsolidationRequest) (rep gate.ConsolidationReport, runErr error) {
+	finalized := false
+	defer func() {
+		if finalized {
+			return
+		}
+		if r := recover(); r != nil {
+			s.finalizeConsolidateJob(job, req.ProjectID, gate.ConsolidationReport{}, fmt.Errorf("consolidation panic: %v", r))
+			panic(r)
+		}
+		s.finalizeConsolidateJob(job, req.ProjectID, rep, errors.New("consolidation terminated unexpectedly"))
+	}()
+
 	lcfg := s.effectiveLearningConfig()
 	deps := gate.ConsolidationDeps{
 		Store:             s.store,
@@ -2789,8 +2929,47 @@ func (s *Server) RunConsolidation(ctx context.Context, req gate.ConsolidationReq
 		LearningConfig:    lcfg,
 		Clock:             s.clock,
 		ProjectRootLookup: s.resolveProjectRootForGate,
+		OnProgress: func(p gate.ConsolidationProgress) {
+			s.updateConsolidateJobProgress(job, p)
+		},
 	}
-	return gate.RunSleepTimeConsolidation(ctx, deps, req)
+	rep, runErr = gate.RunSleepTimeConsolidation(ctx, deps, req)
+	finalized = true
+	s.finalizeConsolidateJob(job, req.ProjectID, rep, runErr)
+	return rep, runErr
+}
+
+// RunConsolidation executes the 4-phase sleep-time learning consolidation pipeline
+// without holding s.knowledgeMu across reflection or ACP adjudicator calls.
+// Non-dry-run invocations are strictly serialized (single-flight) via s.consolidateMu,
+// returning gate.ErrConsolidationInProgress if another live consolidation is active.
+func (s *Server) RunConsolidation(ctx context.Context, req gate.ConsolidationRequest) (gate.ConsolidationReport, error) {
+	if req.DryRun {
+		lcfg := s.effectiveLearningConfig()
+		deps := gate.ConsolidationDeps{
+			Store:             s.store,
+			Policy:            s.policy,
+			Adjudicator:       s.resolveProposalAdjudicator(lcfg),
+			KnowledgeDir:      s.cfg.KnowledgeDir,
+			ConfigDir:         s.configDir,
+			LinterOptions:     s.knowledgeLinterOptions(),
+			LearningConfig:    lcfg,
+			Clock:             s.clock,
+			ProjectRootLookup: s.resolveProjectRootForGate,
+		}
+		return gate.RunSleepTimeConsolidation(ctx, deps, req)
+	}
+
+	s.consolidateMu.Lock()
+	if s.consolidateJob != nil && s.consolidateJob.Status == "running" {
+		s.consolidateMu.Unlock()
+		return gate.ConsolidationReport{}, gate.ErrConsolidationInProgress
+	}
+	job, initSnap := s.initConsolidateJobLocked(req)
+	s.consolidateMu.Unlock()
+
+	s.publishConsolidationUpdated(initSnap)
+	return s.executeTrackedConsolidation(ctx, job, req)
 }
 
 type consolidateResponse struct {
@@ -2805,35 +2984,34 @@ type consolidateResponse struct {
 	Revived           int   `json:"revived"`
 }
 
-func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
-	var body struct {
-		ProjectID  string `json:"project_id"`
-		DryRun     bool   `json:"dry_run"`
-		MaxBatches int    `json:"max_batches"`
-	}
-	if !decodeStrictJSON(w, r, &body, true) {
-		return
-	}
-	if body.MaxBatches < 0 || body.MaxBatches > 20 {
-		writeJSONError(w, http.StatusBadRequest, "bad_request", "max_batches must be between 0 and 20")
-		return
-	}
-	projectID := strings.TrimSpace(body.ProjectID)
-	rep, err := s.RunConsolidation(r.Context(), gate.ConsolidationRequest{
-		ProjectID:            projectID,
-		MaxAdjudicateBatches: body.MaxBatches,
-		DryRun:               body.DryRun,
-	})
-	if err != nil {
-		s.reportErr(fmt.Errorf("ops consolidate: %w", err))
-		writeJSONError(w, http.StatusInternalServerError, "consolidate_error", err.Error())
-		return
-	}
+type consolidateJobStatus struct {
+	JobID          string               `json:"job_id,omitempty"`
+	Status         string               `json:"status"` // "idle" | "running" | "completed" | "failed"
+	AlreadyRunning bool                 `json:"already_running,omitempty"`
+	ProjectID      string               `json:"project_id,omitempty"`
+	Scope          string               `json:"scope,omitempty"`
+	DryRun         bool                 `json:"dry_run,omitempty"`
+	MaxBatches     int                  `json:"max_batches,omitempty"`
+	Phase          string               `json:"phase,omitempty"`
+	Batch          int                  `json:"batch,omitempty"`
+	TotalBatches   int                  `json:"total_batches,omitempty"`
+	Inspected      int                  `json:"inspected,omitempty"`
+	Approved       int                  `json:"approved,omitempty"`
+	Rejected       int                  `json:"rejected,omitempty"`
+	Deferred       int                  `json:"deferred,omitempty"`
+	StartedAt      int64                `json:"started_at,omitempty"`
+	UpdatedAt      int64                `json:"updated_at,omitempty"`
+	FinishedAt     int64                `json:"finished_at,omitempty"`
+	Error          string               `json:"error,omitempty"`
+	Result         *consolidateResponse `json:"result,omitempty"`
+}
+
+func buildConsolidateResponse(projectID string, rep gate.ConsolidationReport) consolidateResponse {
 	epoch := rep.GlobalEpoch
-	if projectID != "" {
+	if strings.TrimSpace(projectID) != "" {
 		epoch = rep.ProjectEpoch
 	}
-	s.writeJSON(w, http.StatusOK, consolidateResponse{
+	return consolidateResponse{
 		ConsolidationReport: rep,
 		Epoch:               epoch,
 		ProposalsCreated:    rep.ReflectSummary.ProposalsInserted,
@@ -2843,7 +3021,146 @@ func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
 		MacrosSynthesized:   rep.MacrosMined,
 		ItemsArchived:       len(rep.ArchivedItemIDs),
 		Revived:             rep.Adjudication.Revived,
+	}
+}
+
+func cloneConsolidateResponse(src *consolidateResponse) *consolidateResponse {
+	if src == nil {
+		return nil
+	}
+	cp := *src
+	cp.ReflectSummary.InsertedProposalIDs = slices.Clone(src.ReflectSummary.InsertedProposalIDs)
+	cp.Adjudication.AppliedProposalIDs = slices.Clone(src.Adjudication.AppliedProposalIDs)
+	cp.ArchivedItemIDs = slices.Clone(src.ArchivedItemIDs)
+	cp.DeadPathArchivedItemIDs = slices.Clone(src.DeadPathArchivedItemIDs)
+	cp.SkippedDirtyArchivalIDs = slices.Clone(src.SkippedDirtyArchivalIDs)
+	cp.ArchivedMacroIDs = slices.Clone(src.ArchivedMacroIDs)
+	return &cp
+}
+
+func cloneConsolidateJobStatus(src *consolidateJobStatus) consolidateJobStatus {
+	if src == nil {
+		return consolidateJobStatus{Status: "idle"}
+	}
+	cp := *src
+	cp.AlreadyRunning = false
+	cp.Result = cloneConsolidateResponse(src.Result)
+	return cp
+}
+
+func (s *Server) publishConsolidationUpdated(snap consolidateJobStatus) {
+	if s.bus == nil {
+		return
+	}
+	snap.AlreadyRunning = false
+	payloadBytes, err := json.Marshal(snap)
+	if err != nil {
+		s.reportErr(fmt.Errorf("server: marshal consolidation_updated payload: %w", err))
+		return
+	}
+	summary := "Consolidation status updated."
+	switch snap.Status {
+	case "running":
+		if snap.TotalBatches > 0 && snap.Batch > 0 {
+			summary = fmt.Sprintf("Consolidation %s (batch %d/%d).", snap.Phase, snap.Batch, snap.TotalBatches)
+		} else if snap.Phase != "" {
+			summary = fmt.Sprintf("Consolidation %s.", snap.Phase)
+		} else {
+			summary = "Consolidation running."
+		}
+	case "completed":
+		summary = "Consolidation completed."
+	case "failed":
+		summary = "Consolidation failed."
+	}
+	createdAt := snap.UpdatedAt
+	if createdAt <= 0 {
+		createdAt = s.clock.Now().Unix()
+	}
+	s.bus.Publish(notify.Event{
+		Seq:       0,
+		Kind:      "consolidation_updated",
+		Summary:   summary,
+		Payload:   string(payloadBytes),
+		CreatedAt: createdAt,
 	})
+}
+
+func (s *Server) handleOpsConsolidateStatus(w http.ResponseWriter, _ *http.Request) {
+	s.consolidateMu.Lock()
+	snap := cloneConsolidateJobStatus(s.consolidateJob)
+	s.consolidateMu.Unlock()
+	s.writeJSON(w, http.StatusOK, snap)
+}
+
+func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ProjectID  string `json:"project_id"`
+		DryRun     bool   `json:"dry_run"`
+		MaxBatches int    `json:"max_batches"`
+		Async      bool   `json:"async"`
+	}
+	if !decodeStrictJSON(w, r, &body, true) {
+		return
+	}
+	if body.MaxBatches < 0 || body.MaxBatches > 20 {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "max_batches must be between 0 and 20")
+		return
+	}
+	if body.Async && body.DryRun {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "async mode cannot be combined with dry_run")
+		return
+	}
+	projectID := strings.TrimSpace(body.ProjectID)
+	req := gate.ConsolidationRequest{
+		ProjectID:            projectID,
+		MaxAdjudicateBatches: body.MaxBatches,
+		DryRun:               body.DryRun,
+	}
+	if body.Async {
+		if s.IsDraining() || s.bgCtx.Err() != nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining; refusing async consolidation")
+			return
+		}
+		s.consolidateMu.Lock()
+		if s.consolidateJob != nil && s.consolidateJob.Status == "running" {
+			snap := cloneConsolidateJobStatus(s.consolidateJob)
+			s.consolidateMu.Unlock()
+			snap.AlreadyRunning = true
+			s.writeJSON(w, http.StatusAccepted, snap)
+			return
+		}
+		if s.IsDraining() || s.bgCtx.Err() != nil {
+			s.consolidateMu.Unlock()
+			writeJSONError(w, http.StatusServiceUnavailable, "service_unavailable", "server is draining; refusing async consolidation")
+			return
+		}
+		job, initSnap := s.initConsolidateJobLocked(req)
+		s.bgWG.Add(1)
+		s.consolidateMu.Unlock()
+
+		s.publishConsolidationUpdated(initSnap)
+		go func() {
+			defer s.bgWG.Done()
+			if _, err := s.executeTrackedConsolidation(s.bgCtx, job, req); err != nil {
+				s.reportErr(fmt.Errorf("ops consolidate: %w", err))
+			}
+		}()
+		s.writeJSON(w, http.StatusAccepted, initSnap)
+		return
+	}
+
+	rep, err := s.RunConsolidation(r.Context(), req)
+	if err != nil {
+		if errors.Is(err, gate.ErrConsolidationInProgress) {
+			writeJSONError(w, http.StatusConflict, "consolidate_in_progress", err.Error())
+			return
+		}
+		s.reportErr(fmt.Errorf("ops consolidate: %w", err))
+		writeJSONError(w, http.StatusInternalServerError, "consolidate_error", procutil.ScrubSecrets(err.Error()))
+		return
+	}
+	s.writeJSON(w, http.StatusOK, buildConsolidateResponse(projectID, rep))
 }
 
 func sha256Hex16(s string) string {
