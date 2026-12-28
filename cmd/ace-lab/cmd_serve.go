@@ -44,7 +44,7 @@ func defaultFixtureDaemonConfig() config.DaemonConfig {
 		},
 		Quota: config.QuotaConfig{
 			Mode:               "unlimited",
-			MinRemainingRatio:  0.05,
+			MinRemainingRatio:  0.0,
 			WarnRemainingRatio: 0.30,
 			CircuitBreaker429S: 120,
 			ProbeTimeoutS:      10,
