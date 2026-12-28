@@ -23,6 +23,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
 	"github.com/AttODao/ace-lab/internal/flow"
+	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
@@ -125,6 +126,7 @@ func (s *Server) stopSessionResources(ctx context.Context, sessionID string) {
 		s.mcp.UnregisterSession(sessionID)
 	}
 	s.clearIPCToken(sessionID)
+	s.cleanupSessionSkillsDir(sessionID)
 }
 
 var errReadOnlyActMode = errors.New("server: read_only behavior profile cannot be used in act mode")
@@ -1575,7 +1577,114 @@ func shouldApplyAgentLanguage(row sessionRow) bool {
 	return isInteractiveSession(row) || (!isFlowWorkerSession(row) && row.Source == "incident")
 }
 
-func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec, prof config.ModelBehaviorProfile, pctx policy.SessionContext, ipcToken string, interactive bool) acp.SessionConfig {
+func isEphemeralSessionID(sessionID string) bool {
+	sid := strings.TrimSpace(sessionID)
+	for _, pref := range []string{"rev-", "sel-", "adj-", "arch-", "flow:"} {
+		if strings.HasPrefix(sid, pref) {
+			return true
+		}
+	}
+	return false
+}
+
+func formatSkillMacroParamsSummary(params []policy.MacroParamSpec) string {
+	if len(params) == 0 {
+		return ""
+	}
+	parts := make([]string, 0, len(params))
+	for _, p := range params {
+		name := strings.TrimSpace(p.Name)
+		if name == "" {
+			continue
+		}
+		kind := strings.TrimSpace(p.Kind)
+		if kind != "" {
+			parts = append(parts, name+":"+kind)
+		} else {
+			parts = append(parts, name)
+		}
+	}
+	return strings.Join(parts, ", ")
+}
+
+func (s *Server) collectActiveSkillMacros(ctx context.Context, primaryProjectID, worktreePath string) []knowledge.SkillMacroSummary {
+	pid := strings.TrimSpace(primaryProjectID)
+	byName := make(map[string]knowledge.SkillMacroSummary)
+	if pid != "" {
+		for _, gm := range s.loadProjectGateMacros(ctx, pid, worktreePath) {
+			if _, exists := byName[gm.Name]; exists {
+				continue
+			}
+			byName[gm.Name] = knowledge.SkillMacroSummary{
+				Name:        gm.Name,
+				Description: gm.Description,
+				Runner:      gm.Runner,
+				ReadOnly:    gm.ReadOnly,
+				Origin:      gm.Origin,
+			}
+		}
+	}
+	if s.store != nil {
+		scopes := make([]string, 0, 2)
+		if pid != "" {
+			scopes = append(scopes, "project:"+pid)
+		}
+		scopes = append(scopes, "global")
+		for _, sc := range scopes {
+			rows, err := s.store.ListToolMacros(ctx, sc, "active")
+			if err != nil {
+				if !errors.Is(err, context.Canceled) {
+					s.reportErr(err)
+				}
+				continue
+			}
+			for _, m := range rows {
+				if _, exists := byName[m.Name]; exists {
+					continue
+				}
+				byName[m.Name] = knowledge.SkillMacroSummary{
+					Name:          m.Name,
+					Description:   m.Description,
+					Runner:        m.Runner,
+					ReadOnly:      m.ReadOnly,
+					Origin:        s.lookupOpsMacroOrigin(ctx, m.ID),
+					ParamsSummary: formatSkillMacroParamsSummary(parseOpsMacroParams(m.ParamsSchemaJSON)),
+				}
+			}
+		}
+	}
+	if len(byName) == 0 {
+		return nil
+	}
+	out := make([]knowledge.SkillMacroSummary, 0, len(byName))
+	for _, m := range byName {
+		out = append(out, m)
+	}
+	return out
+}
+
+func (s *Server) stageSessionSkills(ctx context.Context, row sessionRow) (addDir, skillsMountDir string) {
+	if strings.TrimSpace(s.cfg.RuntimeDir) == "" || strings.TrimSpace(row.ID) == "" {
+		return "", ""
+	}
+	addDir, skillsMountDir = acp.SessionSkillsAddDir(s.cfg.RuntimeDir, row.ID)
+	if addDir == "" || skillsMountDir == "" {
+		return "", ""
+	}
+	var primaryProjectID string
+	if row.PrimaryProjectID != nil {
+		primaryProjectID = strings.TrimSpace(*row.PrimaryProjectID)
+	}
+	macros := s.collectActiveSkillMacros(ctx, primaryProjectID, row.WorktreePath)
+	if _, err := knowledge.StageDriverSkillsDir(skillsMountDir, s.cfg.KnowledgeDir, s.cfg.VendorSkillsDir, primaryProjectID, macros); err != nil {
+		s.reportErr(err)
+		return "", ""
+	}
+	s.trackStagedSkillsDir(row.ID, addDir)
+	return addDir, skillsMountDir
+}
+
+func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec, prof config.ModelBehaviorProfile, pctx policy.SessionContext, ipcToken, skillsAddDir string, interactive bool) acp.SessionConfig {
 	aceBin := s.resolveACEBinary()
 	ipcSock := filepath.Join(s.cfg.RuntimeDir, "ipc.sock")
 	var callbacks acp.WorkerCallbacks
@@ -1590,7 +1699,11 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 	if row.ACPSessionRef != nil {
 		acpRef = strings.TrimSpace(*row.ACPSessionRef)
 	}
-	loaded, err := knowledge.LoadSessionKnowledge(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath)
+	var primaryProjectID string
+	if row.PrimaryProjectID != nil {
+		primaryProjectID = strings.TrimSpace(*row.PrimaryProjectID)
+	}
+	loaded, err := knowledge.LoadSessionKnowledgeForProject(s.cfg.KnowledgeDir, s.configDir, row.WorktreePath, primaryProjectID)
 	if err != nil {
 		s.reportErr(err)
 		loaded = knowledge.LoadedKnowledge{}
@@ -1601,27 +1714,30 @@ func (s *Server) buildACPSessionConfig(row sessionRow, engSpec config.EngineSpec
 		agentLang = curSettings.AgentLanguage
 	}
 	return acp.SessionConfig{
-		SessionID:      row.ID,
-		EngineID:       row.EngineID,
-		EngineSpec:     engSpec,
-		ModelID:        row.ModelID,
-		Effort:         row.Effort,
-		RoleID:         config.RoleID(row.RoleID),
-		Profile:        prof,
-		WorktreePath:   row.WorktreePath,
-		ACPSessionRef:  acpRef,
-		StaticPrefix:   knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, interactive),
-		KnowledgeRules: loaded.PathGatedRules,
-		AgentLanguage:  agentLang,
-		ACECommand:     aceBin,
-		HookBinary:     aceBin,
-		IPCSock:        ipcSock,
-		IPCToken:       ipcToken,
-		RuntimeDir:     s.cfg.RuntimeDir,
-		Mode:           row.Mode,
-		UnattendedMode: row.UnattendedMode,
-		PolicyContext:  pctx,
-		Callbacks:      callbacks,
+		SessionID:       row.ID,
+		EngineID:        row.EngineID,
+		EngineSpec:      engSpec,
+		ModelID:         row.ModelID,
+		Effort:          row.Effort,
+		RoleID:          config.RoleID(row.RoleID),
+		Profile:         prof,
+		WorktreePath:    row.WorktreePath,
+		ACPSessionRef:   acpRef,
+		StaticPrefix:    knowledge.BuildKnowledgeStaticPrefix(prof.PromptOverlay.StaticPrefixAddendum, loaded, interactive),
+		KnowledgeRules:  loaded.PathGatedRules,
+		AgentLanguage:   agentLang,
+		ACECommand:      aceBin,
+		HookBinary:      aceBin,
+		IPCSock:         ipcSock,
+		IPCToken:        ipcToken,
+		RuntimeDir:      s.cfg.RuntimeDir,
+		SkillsAddDir:    skillsAddDir,
+		KnowledgeDir:    s.cfg.KnowledgeDir,
+		VendorSkillsDir: s.cfg.VendorSkillsDir,
+		Mode:            row.Mode,
+		UnattendedMode:  row.UnattendedMode,
+		PolicyContext:   pctx,
+		Callbacks:       callbacks,
 	}
 }
 
@@ -1821,6 +1937,8 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
 	pctx := s.buildPolicyContext(turnCtx, row)
 	syncPolicyWithEffectiveProfile(&pctx, prof)
+	skillsAddDir, skillsMountDir := s.stageSessionSkills(turnCtx, row)
+	pctx.SkillsMountDir = skillsMountDir
 	ipcToken, created, err := s.getOrCreateIPCToken(row.ID)
 	if err != nil {
 		failPreSpawn(err)
@@ -1875,7 +1993,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		}
 		return
 	}
-	if rerr := s.acp.RegisterSession(s.buildACPSessionConfig(row, engSpec, prof, pctx, ipcToken, interactive)); rerr != nil {
+	if rerr := s.acp.RegisterSession(s.buildACPSessionConfig(row, engSpec, prof, pctx, ipcToken, skillsAddDir, interactive)); rerr != nil {
 		if created {
 			if s.mcp != nil {
 				s.mcp.UnregisterSession(row.ID)
@@ -2043,7 +2161,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}
 				return
 			}
-			res, terr := s.acp.RunTurn(turnCtx, acp.TurnRequest{
+			turnReq := acp.TurnRequest{
 				SessionID:    row.ID,
 				TurnSeq:      curTurn,
 				UserPrompt:   effectivePrompt,
@@ -2051,7 +2169,18 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				StateDeltas:  stateDeltas,
 				ReanchorVars: reanchorVars,
 				History:      replayHistory,
-			})
+			}
+			if s.shouldEscalateTurnEffort(curRow) {
+				effectiveEffort := strings.TrimSpace(curRow.Effort)
+				if effectiveEffort == "" && s.acp != nil {
+					effectiveEffort = strings.TrimSpace(s.acp.SessionBaselineEffort(curRow.ID))
+				}
+				if effectiveEffort == "" {
+					effectiveEffort = s.resolveDefaultEffort(curRow.EngineID, curRow.ModelID, nil)
+				}
+				turnReq.EffortOverride = acp.EscalateEffortLevel(effectiveEffort)
+			}
+			res, terr := s.acp.RunTurn(turnCtx, turnReq)
 			nowUnix := s.clock.Now().Unix()
 			if terr != nil {
 				if turnCtx.Err() == nil && s.bgCtx.Err() == nil && !errors.Is(terr, context.Canceled) {
@@ -2118,6 +2247,10 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				}
 				s.bus.Publish(notifyEventFromRecord(assistantSeq, row.ID, curTurn, 1, "assistant_message", res.AssistantText, payload, nowUnix))
 				assistantSeq = 0
+			}
+
+			if res.ToolCalls > 0 && isInteractiveSession(curRow) && !isEphemeralSessionID(curRow.ID) {
+				s.recordInteractiveTurnActivityEpoch(curRow, curTurn, res, nowUnix)
 			}
 
 			// B2: Re-enqueue any unconsumed steers BEFORE the atomic running->idle check.
@@ -2276,6 +2409,8 @@ func (s *Server) finishOrDequeueNextTurn(
 			nextProf := s.EffectiveProfile(freshRow.BehaviorProfileID, freshRow.EngineID, freshRow.ModelID)
 			nextPctx := s.buildPolicyContext(turnCtx, freshRow)
 			syncPolicyWithEffectiveProfile(&nextPctx, nextProf)
+			_, nextSkillsMountDir := s.stageSessionSkills(turnCtx, freshRow)
+			nextPctx.SkillsMountDir = nextSkillsMountDir
 			if s.mcp != nil && s.mcp.AdvanceTurn(sessionID, candidateTurn) {
 				s.refreshMCPSessionState(sessionID, nextPctx, nextProf)
 			}
@@ -2286,6 +2421,205 @@ func (s *Server) finishOrDequeueNextTurn(
 			}
 			return candidateTurn, peeked.Content, peeked.AttachmentHashes, true
 		}
+	}
+}
+
+func (s *Server) shouldEscalateTurnEffort(curRow sessionRow) bool {
+	if !s.cfg.Learning.AdaptiveEffortEscalation || !isInteractiveSession(curRow) {
+		return false
+	}
+	if curRow.ConsecutiveGateFailures >= 2 {
+		return true
+	}
+	if s.mcp != nil {
+		var mcpTrigger bool
+		s.mcp.UpdateSessionPolicy(curRow.ID, func(pc *policy.SessionContext) {
+			if pc.ReplanRequired || pc.ConsecutiveGateFailures >= 2 {
+				mcpTrigger = true
+			}
+		})
+		if mcpTrigger {
+			return true
+		}
+	}
+	if s.acp != nil {
+		if pol, ok := s.acp.PreToolUsePolicyLookup(curRow.ID); ok {
+			if pol.Session.ReplanRequired || pol.Session.ConsecutiveGateFailures >= 2 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func normalizeTurnRelPath(worktreePath, rawPath string) string {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" || strings.ContainsRune(trimmed, 0) {
+		return ""
+	}
+	var rel string
+	if filepath.IsAbs(trimmed) {
+		wt := strings.TrimSpace(worktreePath)
+		if wt == "" {
+			return ""
+		}
+		r, err := filepath.Rel(filepath.Clean(wt), filepath.Clean(trimmed))
+		if err != nil {
+			return ""
+		}
+		rel = filepath.ToSlash(r)
+	} else {
+		rel = filepath.ToSlash(filepath.Clean(trimmed))
+	}
+	rel = strings.TrimPrefix(rel, "./")
+	if rel == "" || rel == "." || rel == ".." || strings.HasPrefix(rel, "../") || strings.HasPrefix(rel, "/") {
+		return ""
+	}
+	return rel
+}
+
+func (s *Server) recordInteractiveTurnActivityEpoch(curRow sessionRow, turnSeq int, res acp.TurnResult, nowUnix int64) {
+	if s.store == nil {
+		return
+	}
+	epochCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+
+	var primaryProjectID string
+	if curRow.PrimaryProjectID != nil {
+		primaryProjectID = strings.TrimSpace(*curRow.PrimaryProjectID)
+	}
+
+	var touchedPaths []string
+	var editedPaths []string
+	var executedCmds []string
+	addTouched := func(raw string) {
+		if rel := normalizeTurnRelPath(curRow.WorktreePath, raw); rel != "" {
+			touchedPaths = append(touchedPaths, rel)
+		}
+	}
+	addEdited := func(raw string) {
+		if rel := normalizeTurnRelPath(curRow.WorktreePath, raw); rel != "" {
+			touchedPaths = append(touchedPaths, rel)
+			editedPaths = append(editedPaths, rel)
+		}
+	}
+
+	if res.Trace != nil {
+		for _, tc := range res.Trace.ToolCalls {
+			isEdit := tc.Kind == "edit" && tc.Status != "failed"
+			for _, loc := range tc.Locations {
+				if isEdit {
+					addEdited(loc.Path)
+				} else {
+					addTouched(loc.Path)
+				}
+			}
+			if strings.TrimSpace(tc.DiffPath) != "" {
+				addEdited(tc.DiffPath)
+			}
+			if preview := strings.TrimSpace(tc.InputPreview); strings.HasPrefix(preview, "{") {
+				var obj map[string]any
+				if jerr := json.Unmarshal([]byte(preview), &obj); jerr == nil {
+					for _, k := range []string{"path", "file_path", "target"} {
+						if sv, ok := obj[k].(string); ok && strings.TrimSpace(sv) != "" {
+							if isEdit {
+								addEdited(sv)
+							} else {
+								addTouched(sv)
+							}
+						}
+					}
+					for _, k := range []string{"cmd", "command"} {
+						if sv, ok := obj[k].(string); ok && strings.TrimSpace(sv) != "" {
+							executedCmds = append(executedCmds, strings.TrimSpace(sv))
+						}
+					}
+				}
+			}
+			if tc.Kind == "execute" && strings.TrimSpace(tc.Title) != "" {
+				executedCmds = append(executedCmds, strings.TrimSpace(tc.Title))
+			}
+		}
+	}
+
+	cmdRows, qerr := s.store.Reader().QueryContext(epochCtx,
+		`SELECT command_text FROM tool_command_log WHERE session_id = ? AND turn_seq = ?;`,
+		curRow.ID, turnSeq,
+	)
+	if qerr != nil {
+		s.reportErr(qerr)
+	} else {
+		for cmdRows.Next() {
+			var cmdText string
+			if serr := cmdRows.Scan(&cmdText); serr != nil {
+				s.reportErr(errors.Join(serr, cmdRows.Close()))
+				cmdRows = nil
+				break
+			}
+			if trimmed := strings.TrimSpace(cmdText); trimmed != "" {
+				executedCmds = append(executedCmds, trimmed)
+			}
+		}
+		if cmdRows != nil {
+			if rerr := cmdRows.Err(); rerr != nil {
+				s.reportErr(rerr)
+			}
+			if cerr := cmdRows.Close(); cerr != nil {
+				s.reportErr(cerr)
+			}
+		}
+	}
+
+	var changedFilesText string
+	var cpVerifStatus string
+	cpErr := s.store.Reader().QueryRowContext(epochCtx,
+		`SELECT changed_files_text, verification_status FROM checkpoints WHERE session_id = ? AND turn_seq = ?;`,
+		curRow.ID, turnSeq,
+	).Scan(&changedFilesText, &cpVerifStatus)
+	if cpErr == nil {
+		for _, ln := range strings.Split(strings.ReplaceAll(changedFilesText, "\r\n", "\n"), "\n") {
+			if f := strings.TrimSpace(ln); f != "" {
+				addEdited(f)
+			}
+		}
+	} else if !errors.Is(cpErr, sql.ErrNoRows) {
+		s.reportErr(cpErr)
+	}
+
+	threeStrikeOrRoll := curRow.AttentionState == "blocked" || curRow.ConsecutiveGateFailures >= 3 || cpVerifStatus == "rolled_back"
+	if !threeStrikeOrRoll {
+		if postRow, lerr := s.loadSessionRow(epochCtx, curRow.ID); lerr == nil {
+			if postRow.AttentionState == "blocked" || postRow.ConsecutiveGateFailures >= 3 {
+				threeStrikeOrRoll = true
+			}
+		} else if !errors.Is(lerr, db.ErrSessionNotFound) {
+			s.reportErr(lerr)
+		}
+	}
+	if !threeStrikeOrRoll {
+		var rollCount int
+		if rerr := s.store.Reader().QueryRowContext(epochCtx,
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND turn_seq = ? AND kind IN ('rollback', 'checkpoint_rollback');`,
+			curRow.ID, turnSeq,
+		).Scan(&rollCount); rerr != nil {
+			s.reportErr(rerr)
+		} else if rollCount > 0 {
+			threeStrikeOrRoll = true
+		}
+	}
+
+	if _, err := gate.AdvanceActivityEpochAndUsage(epochCtx, s.store, gate.ActivityEpochInput{
+		ProjectID:         primaryProjectID,
+		TouchedPaths:      touchedPaths,
+		EditedPaths:       editedPaths,
+		ExecutedCommands:  executedCmds,
+		AssistantText:     res.AssistantText,
+		Succeeded:         !threeStrikeOrRoll && !res.ReplanTriggered,
+		ThreeStrikeOrRoll: threeStrikeOrRoll,
+		NowUnix:           nowUnix,
+	}); err != nil {
+		s.reportErr(err)
 	}
 }
 

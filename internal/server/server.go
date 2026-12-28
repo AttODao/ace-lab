@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"os"
 	"path"
+	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,6 +79,7 @@ type Options struct {
 	GateRunner  *gate.GateRunner
 	Checkpoints *ship.CheckpointManager
 	Flow        *flow.FlowEngine
+	Adjudicator *gate.ProposalAdjudicator
 	StaticFS    fs.FS
 	Clock       config.Clock
 	FixtureMode bool
@@ -146,9 +148,10 @@ type Server struct {
 	stopTokenMu sync.Mutex
 	stopTokens  map[string]time.Time
 
-	ipcTokenMu sync.Mutex
-	ipcTokens  map[string]string
-	mcpStates  map[string]*mcp.SessionState
+	ipcTokenMu       sync.Mutex
+	ipcTokens        map[string]string
+	mcpStates        map[string]*mcp.SessionState
+	stagedSkillsDirs map[string]string
 
 	dispatchMu       sync.Mutex
 	dispatchGen      uint64
@@ -183,6 +186,9 @@ type Server struct {
 	taskRunner     func(context.Context, config.ScheduledJobConfig) (int, string, error)
 
 	knowledgeMu sync.Mutex
+
+	adjudicatorMu sync.RWMutex
+	adjudicator   *gate.ProposalAdjudicator
 
 	bgCtx    context.Context
 	bgCancel context.CancelFunc
@@ -253,6 +259,7 @@ func New(opts Options) (*Server, error) {
 		gateRunner:            opts.GateRunner,
 		checkpoints:           opts.Checkpoints,
 		flow:                  opts.Flow,
+		adjudicator:           opts.Adjudicator,
 		staticFS:              opts.StaticFS,
 		clock:                 opts.Clock,
 		fixtureMode:           opts.FixtureMode,
@@ -273,6 +280,7 @@ func New(opts Options) (*Server, error) {
 		stopTokens:            make(map[string]time.Time),
 		ipcTokens:             make(map[string]string),
 		mcpStates:             make(map[string]*mcp.SessionState),
+		stagedSkillsDirs:      make(map[string]string),
 		activeDispatches:      make(map[string]*activeDispatch),
 		stoppingSessions:      make(map[string]int),
 		webhookDeliveries:     make(map[string]time.Time),
@@ -615,9 +623,40 @@ func (s *Server) CompatStatusHandler() http.Handler {
 	return s.compatMux
 }
 
-// IPCHandler returns the Unix domain socket handler (/internal/ipc/mcp and /internal/ipc/pre-tool-use).
+// IPCHandler returns the Unix domain socket handler (/internal/ipc/mcp, /internal/ipc/pre-tool-use,
+// /internal/ipc/steer-drained, and /internal/ipc/stop-check).
 func (s *Server) IPCHandler() http.Handler {
 	return s.ipcMux
+}
+
+// SetProposalAdjudicator sets or replaces the optional ProposalAdjudicator used by RunConsolidation.
+func (s *Server) SetProposalAdjudicator(adj *gate.ProposalAdjudicator) {
+	if s == nil {
+		return
+	}
+	s.adjudicatorMu.Lock()
+	s.adjudicator = adj
+	s.adjudicatorMu.Unlock()
+}
+
+func (s *Server) getProposalAdjudicator() *gate.ProposalAdjudicator {
+	if s == nil {
+		return nil
+	}
+	s.adjudicatorMu.RLock()
+	adj := s.adjudicator
+	s.adjudicatorMu.RUnlock()
+	return adj
+}
+
+func (s *Server) lookupSessionIPCToken(sessionID string) (string, bool) {
+	s.ipcTokenMu.Lock()
+	tok, ok := s.ipcTokens[sessionID]
+	s.ipcTokenMu.Unlock()
+	if ok && strings.TrimSpace(tok) != "" {
+		return tok, true
+	}
+	return "", false
 }
 
 // SetDraining switches gateway_state to "draining" for shutdown and /api/status reporting.
@@ -641,9 +680,89 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}()
 	select {
 	case <-done:
+		s.cleanupAllStagedSkillsDirs()
 		return nil
 	case <-ctx.Done():
 		return ctx.Err()
+	}
+}
+
+func removeReadOnlyDirTree(dir string) error {
+	cleanDir := strings.TrimSpace(dir)
+	if cleanDir == "" {
+		return nil
+	}
+	info, err := os.Lstat(cleanDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return os.Remove(cleanDir)
+	}
+	if info.IsDir() {
+		if werr := filepath.WalkDir(cleanDir, func(p string, d fs.DirEntry, err error) error {
+			if err != nil {
+				if errors.Is(err, os.ErrNotExist) {
+					return nil
+				}
+				return err
+			}
+			if d.IsDir() {
+				if cerr := os.Chmod(p, 0o700); cerr != nil && !errors.Is(cerr, os.ErrNotExist) {
+					return cerr
+				}
+			}
+			return nil
+		}); werr != nil {
+			return werr
+		}
+	}
+	return os.RemoveAll(cleanDir)
+}
+
+func (s *Server) trackStagedSkillsDir(sessionID, addDir string) {
+	sid := strings.TrimSpace(sessionID)
+	dir := strings.TrimSpace(addDir)
+	if sid == "" || dir == "" {
+		return
+	}
+	s.ipcTokenMu.Lock()
+	if s.stagedSkillsDirs == nil {
+		s.stagedSkillsDirs = make(map[string]string)
+	}
+	s.stagedSkillsDirs[sid] = dir
+	s.ipcTokenMu.Unlock()
+}
+
+func (s *Server) cleanupSessionSkillsDir(sessionID string) {
+	s.ipcTokenMu.Lock()
+	dir := s.stagedSkillsDirs[sessionID]
+	delete(s.stagedSkillsDirs, sessionID)
+	s.ipcTokenMu.Unlock()
+	if dir != "" {
+		if err := removeReadOnlyDirTree(dir); err != nil {
+			s.reportErr(err)
+		}
+	}
+}
+
+func (s *Server) cleanupAllStagedSkillsDirs() {
+	s.ipcTokenMu.Lock()
+	dirs := make([]string, 0, len(s.stagedSkillsDirs))
+	for k, dir := range s.stagedSkillsDirs {
+		if dir != "" {
+			dirs = append(dirs, dir)
+		}
+		delete(s.stagedSkillsDirs, k)
+	}
+	s.ipcTokenMu.Unlock()
+	for _, dir := range dirs {
+		if err := removeReadOnlyDirTree(dir); err != nil {
+			s.reportErr(err)
+		}
 	}
 }
 
@@ -722,7 +841,11 @@ func (s *Server) registerCompatRoutes() {
 
 func (s *Server) registerIPCRoutes() {
 	if s.mcp != nil && s.acp != nil {
-		acp.RegisterIPCRoutes(s.ipcMux, s.mcp, s.acp)
+		baseMux := http.NewServeMux()
+		acp.RegisterIPCRoutes(baseMux, s.mcp, s.acp)
+		s.ipcMux.Handle("POST /internal/ipc/mcp", baseMux)
+		s.ipcMux.Handle("POST "+acp.PreToolUseIPCPath, baseMux)
+		s.ipcMux.Handle("POST "+acp.SteerDrainedIPCPath, baseMux)
 	} else if s.mcp != nil {
 		s.ipcMux.Handle("POST /internal/ipc/mcp", s.mcp.NewIPCHandler())
 		s.ipcMux.HandleFunc("POST "+acp.PreToolUseIPCPath, acp.NewPreToolUseIPCHandlerWithPolicy(s.mcp, func(string) (acp.PreToolUsePolicy, bool) {
@@ -735,9 +858,49 @@ func (s *Server) registerIPCRoutes() {
 		s.ipcMux.HandleFunc("POST /internal/ipc/mcp", unavailable)
 		s.ipcMux.HandleFunc("POST "+acp.PreToolUseIPCPath, unavailable)
 	}
+	s.ipcMux.HandleFunc("POST "+acp.StopCheckIPCPath, s.handleIPCStopCheck)
 	s.ipcMux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		writeJSONError(w, http.StatusNotFound, "not_found", "IPC endpoint not found")
 	})
+}
+
+func (s *Server) handleIPCStopCheck(w http.ResponseWriter, r *http.Request) {
+	authHeader := r.Header.Get("Authorization")
+	lookupFor := func(sessionID string) (string, bool) {
+		if tok, ok := s.lookupSessionIPCToken(sessionID); ok {
+			return tok, true
+		}
+		if s.mcp != nil && s.mcp.Authenticate(sessionID, authHeader) == 0 {
+			if tok, ok := strings.CutPrefix(authHeader, "Bearer "); ok && strings.TrimSpace(tok) != "" {
+				return tok, true
+			}
+		}
+		return "", false
+	}
+	tokenLookup := func(sessionID string) (string, bool) {
+		if tok, ok := lookupFor(sessionID); ok {
+			return tok, true
+		}
+		if s.acp != nil {
+			if mapped, ok := s.acp.ResolveACPSessionID(sessionID); ok && mapped != "" && mapped != sessionID {
+				return lookupFor(mapped)
+			}
+		}
+		return "", false
+	}
+	checkFn := func(sessionID string) (bool, string) {
+		if s.acp != nil {
+			if mapped, ok := s.acp.ResolveACPSessionID(sessionID); ok && mapped != "" {
+				sessionID = mapped
+			}
+			s.acp.TouchSession(sessionID)
+		}
+		if !s.cfg.Learning.StopVerifyNudgeEnabled || s.acp == nil {
+			return false, ""
+		}
+		return s.acp.ShouldNudgeStopVerification(sessionID)
+	}
+	acp.NewStopCheckIPCHandler(tokenLookup, checkFn).ServeHTTP(w, r)
 }
 
 type cachedStaticAsset struct {
@@ -1373,6 +1536,9 @@ type patchSettingsRequest struct {
 	FlowNodeRetentionHours    *int                                    `json:"flow_node_retention_hours"`
 	FlowNodeAutoDismissHours  *int                                    `json:"flow_node_auto_dismiss_hours"`
 	SessionAutoArchiveHours   *int                                    `json:"session_auto_archive_hours"`
+	AutoAdjudicate            *bool                                   `json:"auto_adjudicate"`
+	AutoMacroSynthesis        *bool                                   `json:"auto_macro_synthesis"`
+	PruneIdleEpochs           *int                                    `json:"prune_idle_epochs"`
 	FeatureModels             map[string]*config.FeatureModelOverride `json:"feature_models"`
 }
 
@@ -1381,6 +1547,11 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 	defer s.settingsWriteMu.Unlock()
 
 	next, _ := s.CurrentSettings()
+	if persisted, found, lerr := s.store.LoadUserSettings(ctx); lerr != nil {
+		return settingsResponse{}, http.StatusInternalServerError, "db_error", fmt.Errorf("failed to load settings: %w", lerr)
+	} else if found {
+		next = config.CloneUserSettings(persisted)
+	}
 	if req.Theme != nil {
 		if !config.IsValidTheme(*req.Theme) {
 			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid theme %q", *req.Theme)
@@ -1479,6 +1650,18 @@ func (s *Server) applySettingsPatch(ctx context.Context, req patchSettingsReques
 			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid session_auto_archive_hours %d (must be 0..%d)", *req.SessionAutoArchiveHours, config.MaxUserSessionAutoArchiveHours)
 		}
 		next.SessionAutoArchiveHours = *req.SessionAutoArchiveHours
+	}
+	if req.AutoAdjudicate != nil {
+		next.AutoAdjudicate = *req.AutoAdjudicate
+	}
+	if req.AutoMacroSynthesis != nil {
+		next.AutoMacroSynthesis = *req.AutoMacroSynthesis
+	}
+	if req.PruneIdleEpochs != nil {
+		if !config.IsValidPruneIdleEpochs(*req.PruneIdleEpochs) {
+			return settingsResponse{}, http.StatusUnprocessableEntity, "invalid_setting", fmt.Errorf("invalid prune_idle_epochs %d (must be 0 or 10..1000)", *req.PruneIdleEpochs)
+		}
+		next.PruneIdleEpochs = *req.PruneIdleEpochs
 	}
 
 	if len(req.FeatureModels) > 0 {

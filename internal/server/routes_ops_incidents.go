@@ -1,8 +1,11 @@
 package server
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -33,6 +36,15 @@ func (s *Server) registerOpsRoutes() {
 	s.mux.HandleFunc("GET /api/v1/ops", s.handleGetOps)
 	s.mux.HandleFunc("POST /api/v1/ops/gc", s.handleOpsGC)
 	s.mux.HandleFunc("POST /api/v1/ops/reflect", s.handleOpsReflect)
+	s.mux.HandleFunc("POST /api/v1/ops/consolidate", s.handleOpsConsolidate)
+	s.mux.HandleFunc("GET /api/v1/ops/knowledge-items", s.handleListKnowledgeItems)
+	s.mux.HandleFunc("POST /api/v1/ops/knowledge-items/{id}/pin", s.handlePinKnowledgeItem)
+	s.mux.HandleFunc("POST /api/v1/ops/knowledge-items/{id}/archive", s.handleArchiveKnowledgeItem)
+	s.mux.HandleFunc("POST /api/v1/ops/knowledge-items/{id}/restore", s.handleRestoreKnowledgeItem)
+	s.mux.HandleFunc("GET /api/v1/ops/macros", s.handleListMacros)
+	s.mux.HandleFunc("POST /api/v1/ops/macros/{id}/pin", s.handlePinMacro)
+	s.mux.HandleFunc("POST /api/v1/ops/macros/{id}/archive", s.handleArchiveMacro)
+	s.mux.HandleFunc("POST /api/v1/ops/macros/{id}/restore", s.handleRestoreMacro)
 	s.mux.HandleFunc("POST /api/v1/sessions/{id}/review", s.handleSessionReview)
 	s.mux.HandleFunc("POST /api/v1/proposals/{id}/approve", s.handleApproveProposal)
 	s.mux.HandleFunc("POST /api/v1/proposals/{id}/reject", s.handleRejectProposal)
@@ -510,136 +522,72 @@ func (s *Server) handleOpsReflect(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+func (s *Server) resolveProjectRootForGate(_ context.Context, projectID string) (string, error) {
+	if pc, ok := s.projectConfigByID(projectID); ok {
+		return strings.TrimSpace(pc.RootPath), nil
+	}
+	return "", nil
+}
+
+func (s *Server) applyProposalDeps() gate.ApplyProposalDeps {
+	return gate.ApplyProposalDeps{
+		Store:             s.store,
+		KnowledgeDir:      s.cfg.KnowledgeDir,
+		ConfigDir:         s.configDir,
+		LinterOptions:     s.knowledgeLinterOptions(),
+		Clock:             s.clock,
+		ProjectRootLookup: s.resolveProjectRootForGate,
+	}
+}
+
 func (s *Server) handleApproveProposal(w http.ResponseWriter, r *http.Request) {
 	var req struct{}
 	if !decodeStrictJSON(w, r, &req, true) {
 		return
 	}
-	s.knowledgeMu.Lock()
-	defer s.knowledgeMu.Unlock()
-
 	ctx := r.Context()
+	if ctx.Err() != nil {
+		writeJSONError(w, http.StatusRequestTimeout, "request_canceled", ctx.Err().Error())
+		return
+	}
 	id := strings.TrimSpace(r.PathValue("id"))
-	p, err := s.store.GetKnowledgeProposal(ctx, id)
+
+	applyCtx, applyCancel := context.WithTimeout(context.WithoutCancel(ctx), 30*time.Second)
+	defer applyCancel()
+
+	s.knowledgeMu.Lock()
+	res, err := gate.ApplyApprovedProposal(applyCtx, s.applyProposalDeps(), id, "human", false)
+	s.knowledgeMu.Unlock()
 	if err != nil {
-		if errors.Is(err, db.ErrProposalNotFound) {
+		switch {
+		case errors.Is(err, db.ErrProposalNotFound):
 			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
-			return
+		case errors.Is(err, db.ErrProposalAlreadyResolved):
+			writeJSONError(w, http.StatusConflict, "proposal_already_resolved", err.Error())
+		case errors.Is(err, gate.ErrProposalLintFailed):
+			writeJSONError(w, http.StatusUnprocessableEntity, "proposal_lint_failed", err.Error())
+		case errors.Is(err, db.ErrInvalidProposal):
+			writeJSONError(w, http.StatusUnprocessableEntity, "invalid_proposal", err.Error())
+		case errors.Is(err, gate.ErrProposalApplyNotAllowed):
+			writeJSONError(w, http.StatusUnprocessableEntity, "proposal_apply_not_allowed", err.Error())
+		case errors.Is(err, knowledge.ErrKnowledgeDirUnset),
+			errors.Is(err, knowledge.ErrInvalidRuleName),
+			errors.Is(err, knowledge.ErrSymlinkRejected),
+			errors.Is(err, knowledge.ErrInvalidFactEntry),
+			errors.Is(err, knowledge.ErrKnowledgeBudgetExceeded),
+			errors.Is(err, knowledge.ErrStaleTermFound),
+			errors.Is(err, knowledge.ErrSecretMarkerFound),
+			errors.Is(err, knowledge.ErrTempPathFound),
+			errors.Is(err, knowledge.ErrBrokenMarkdownLink),
+			errors.Is(err, knowledge.ErrVendorSkillWritable),
+			errors.Is(err, glob.ErrInvalidGlob):
+			writeKnowledgeError(w, err)
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "proposal_apply_error", err.Error())
 		}
-		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
 		return
 	}
-	if p.Status != "pending" {
-		writeJSONError(w, http.StatusConflict, "proposal_already_resolved", fmt.Sprintf("proposal %s is already %s", id, p.Status))
-		return
-	}
-	if p.LintStatus == "failed" {
-		writeJSONError(w, http.StatusUnprocessableEntity, "proposal_lint_failed", "cannot approve proposal with failed lint status")
-		return
-	}
-
-	switch p.TargetKind {
-	case "fact":
-		factKind := "hypothesis"
-		if _, parsedMeta := knowledge.ParseStructuredFactLine(p.ProposedContent); parsedMeta.Kind != "" {
-			factKind = parsedMeta.Kind
-		} else {
-			switch p.SourceKind {
-			case "review_finding":
-				factKind = "review_lesson"
-			case "gate_recovery", "three_strike", "human_unlock", "visual_failure", "post_apply_rollback", "flow_repair":
-				factKind = "invariant"
-			default:
-				if p.Dimension == "INV" {
-					factKind = "invariant"
-				}
-			}
-		}
-		meta := knowledge.FactMetadata{
-			Cue:         p.Cue,
-			EvidenceRef: p.ID,
-			Kind:        factKind,
-			Confidence:  p.Confidence,
-		}
-		kopts := knowledge.LinterOptionsFromConfig(&s.cfg, nil)
-		kopts.Clock = s.clock
-
-		projRoot := ""
-		if p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != "" {
-			if pc, ok := s.projectConfigByID(strings.TrimSpace(*p.ProjectID)); ok && pc.RootPath != "" {
-				if _, stErr := os.Stat(filepath.Join(pc.RootPath, ".git")); stErr == nil {
-					projRoot = pc.RootPath
-				}
-			}
-		}
-		knowledgeDir := strings.TrimSpace(s.cfg.KnowledgeDir)
-		if projRoot == "" && knowledgeDir == "" {
-			writeJSONError(w, http.StatusInternalServerError, "proposal_apply_error", "no project git repository or knowledge_dir configured for fact proposal")
-			return
-		}
-
-		// Atomic CAS pending -> approved before any disk mutation to prevent double-apply.
-		if _, cerr := s.store.TransitionKnowledgeProposalStatus(ctx, id, "pending", "approved", nil); cerr != nil {
-			switch {
-			case errors.Is(cerr, db.ErrProposalNotFound):
-				writeJSONError(w, http.StatusNotFound, "not_found", cerr.Error())
-			case errors.Is(cerr, db.ErrProposalAlreadyResolved):
-				writeJSONError(w, http.StatusConflict, "proposal_already_resolved", cerr.Error())
-			default:
-				writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
-			}
-			return
-		}
-
-		var (
-			appliedRef string
-			applyErr   error
-		)
-		if projRoot != "" {
-			appliedRef, applyErr = knowledge.AppendStructuredFact(ctx, projRoot, p.Lesson, meta, kopts)
-		} else {
-			appliedRef, applyErr = knowledge.AppendStructuredGlobalFact(ctx, knowledgeDir, p.Lesson, meta, kopts)
-		}
-		if applyErr != nil {
-			revCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-			defer cancel()
-			if _, revErr := s.store.TransitionKnowledgeProposalStatus(revCtx, id, "approved", "pending", nil); revErr != nil {
-				applyErr = errors.Join(applyErr, fmt.Errorf("revert proposal status: %w", revErr))
-			}
-			writeJSONError(w, http.StatusInternalServerError, "proposal_apply_error", applyErr.Error())
-			return
-		}
-
-		finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
-		defer finalizeCancel()
-		updated, terr := s.store.TransitionKnowledgeProposalStatus(finalizeCtx, id, "approved", "applied", &appliedRef)
-		if terr != nil {
-			writeJSONError(w, http.StatusInternalServerError, "db_error", terr.Error())
-			return
-		}
-		s.writeJSON(w, http.StatusOK, updated)
-		return
-
-	case "rule", "skill", "gate", "model_profile":
-		updated, cerr := s.store.TransitionKnowledgeProposalStatus(ctx, id, "pending", "approved", nil)
-		if cerr != nil {
-			switch {
-			case errors.Is(cerr, db.ErrProposalNotFound):
-				writeJSONError(w, http.StatusNotFound, "not_found", cerr.Error())
-			case errors.Is(cerr, db.ErrProposalAlreadyResolved):
-				writeJSONError(w, http.StatusConflict, "proposal_already_resolved", cerr.Error())
-			default:
-				writeJSONError(w, http.StatusInternalServerError, "db_error", cerr.Error())
-			}
-			return
-		}
-		s.writeJSON(w, http.StatusOK, updated)
-		return
-
-	default:
-		writeJSONError(w, http.StatusUnprocessableEntity, "invalid_proposal", fmt.Sprintf("unsupported target_kind %q", p.TargetKind))
-		return
-	}
+	s.writeJSON(w, http.StatusOK, res.Proposal)
 }
 
 func (s *Server) handleRejectProposal(w http.ResponseWriter, r *http.Request) {
@@ -1104,7 +1052,9 @@ func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
 	s.knowledgeMu.Lock()
 	defer s.knowledgeMu.Unlock()
 
+	nowUnix := s.clock.Now().Unix()
 	if strings.HasPrefix(sha, "global:") {
+		matchedItemIDs := s.collectMatchingGlobalFactItemIDs(ctx, sha, nowUnix)
 		if err := knowledge.UndoGlobalFact(ctx, s.cfg.KnowledgeDir, sha, s.clock); err != nil {
 			switch {
 			case errors.Is(err, knowledge.ErrFactUndoTooOld), errors.Is(err, knowledge.ErrFactUndoScopeViolation):
@@ -1116,6 +1066,7 @@ func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
 			}
 			return
 		}
+		s.recordHarmfulForKnowledgeItems(ctx, matchedItemIDs, nowUnix)
 		s.writeJSON(w, http.StatusOK, map[string]any{
 			"reverted":   true,
 			"sha":        sha,
@@ -1177,6 +1128,7 @@ func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	matchedItemIDs := s.collectMatchingProjectFactItemIDs(ctx, wt, sha)
 	if err := knowledge.UndoFactCommit(ctx, wt, sha, s.clock); err != nil {
 		switch {
 		case errors.Is(err, knowledge.ErrFactUndoConflict):
@@ -1188,6 +1140,7 @@ func (s *Server) handleUndoFact(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
+	s.recordHarmfulForKnowledgeItems(ctx, matchedItemIDs, nowUnix)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"reverted": true,
 		"sha":      sha,
@@ -2424,13 +2377,17 @@ func (s *Server) handlePostKnowledgeFact(w http.ResponseWriter, r *http.Request)
 
 func (s *Server) handleDeleteGlobalFact(w http.ResponseWriter, r *http.Request) {
 	id := strings.TrimSpace(r.PathValue("id"))
+	ctx := r.Context()
+	nowUnix := s.clock.Now().Unix()
 	s.knowledgeMu.Lock()
-	err := knowledge.DeleteGlobalFact(r.Context(), s.cfg.KnowledgeDir, id)
+	matchedItemIDs := s.collectMatchingGlobalFactItemIDs(ctx, id, nowUnix)
+	err := knowledge.DeleteGlobalFact(ctx, s.cfg.KnowledgeDir, id)
 	s.knowledgeMu.Unlock()
 	if err != nil {
 		writeKnowledgeError(w, err)
 		return
 	}
+	s.recordHarmfulForKnowledgeItems(ctx, matchedItemIDs, nowUnix)
 	s.writeJSON(w, http.StatusOK, map[string]any{
 		"deleted": true,
 		"id":      id,
@@ -2712,4 +2669,1186 @@ func (s *Server) handlePatchProposal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	s.writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) effectiveLearningConfig() config.LearningConfig {
+	base := s.cfg.Learning
+	if base == (config.LearningConfig{}) {
+		base = config.DefaultLearningConfig()
+	}
+	curSettings, _ := s.CurrentSettings()
+	base.AutoAdjudicate = base.AutoAdjudicate && curSettings.AutoAdjudicate
+	base.AutoMacroSynthesis = base.AutoMacroSynthesis && curSettings.AutoMacroSynthesis
+	if curSettings.PruneIdleEpochs > 0 {
+		base.PruneIdleEpochs = curSettings.PruneIdleEpochs
+	}
+	return base
+}
+
+func (s *Server) buildDefaultProposalAdjudicator(lcfg config.LearningConfig) *gate.ProposalAdjudicator {
+	if s.fixtureMode || s.acp == nil {
+		return nil
+	}
+	revBinding, ok := s.bundle.Routing.Roles[config.RoleReviewer]
+	if !ok {
+		return nil
+	}
+	engSpec, eok := s.bundle.Engines.Engines[revBinding.Engine]
+	if !eok {
+		return nil
+	}
+	revProf, pok := s.EffectiveProfileByID(revBinding.BehaviorProfile)
+	if !pok {
+		revProf = s.EffectiveProfile(revBinding.BehaviorProfile, revBinding.Engine, revBinding.Model)
+		pok = revProf.ProfileID != ""
+	}
+	if !pok {
+		return nil
+	}
+	revProf.EditStrategy.Mode = "read_only"
+	revProf.EditStrategy.MaxSingleEditLines = 0
+	aceBin := s.resolveACEBinary()
+	worktreePath := strings.TrimSpace(s.cfg.KnowledgeDir)
+	if worktreePath == "" {
+		worktreePath = strings.TrimSpace(s.cfg.DataDir)
+	}
+	return &gate.ProposalAdjudicator{
+		Manager: s.acp,
+		BaseCfg: acp.SessionConfig{
+			EngineID:        revBinding.Engine,
+			EngineSpec:      engSpec,
+			ModelID:         revBinding.Model,
+			Effort:          s.resolveDefaultEffort(revBinding.Engine, revBinding.Model, &revBinding),
+			RoleID:          config.RoleReviewer,
+			Profile:         revProf,
+			StaticPrefix:    strings.TrimSpace(revProf.PromptOverlay.StaticPrefixAddendum),
+			WorktreePath:    worktreePath,
+			ACECommand:      aceBin,
+			HookBinary:      aceBin,
+			IPCSock:         filepath.Join(s.cfg.RuntimeDir, "ipc.sock"),
+			RuntimeDir:      s.cfg.RuntimeDir,
+			Mode:            "ask_plan",
+			DisableAllTools: true,
+			PolicyContext: policy.SessionContext{
+				WorktreePath:           worktreePath,
+				Mode:                   "ask_plan",
+				EditStrategyMode:       "read_only",
+				BlockShellFileMutation: true,
+			},
+		},
+		Store:             s.store,
+		KnowledgeDir:      s.cfg.KnowledgeDir,
+		ConfigDir:         s.configDir,
+		LinterOptions:     s.knowledgeLinterOptions(),
+		LearningConfig:    lcfg,
+		Clock:             s.clock,
+		ProjectRootLookup: s.resolveProjectRootForGate,
+	}
+}
+
+func (s *Server) resolveProposalAdjudicator(lcfg config.LearningConfig) *gate.ProposalAdjudicator {
+	if ext := s.getProposalAdjudicator(); ext != nil {
+		cp := *ext
+		if cp.Store == nil {
+			cp.Store = s.store
+		}
+		if strings.TrimSpace(cp.KnowledgeDir) == "" {
+			cp.KnowledgeDir = s.cfg.KnowledgeDir
+		}
+		if strings.TrimSpace(cp.ConfigDir) == "" {
+			cp.ConfigDir = s.configDir
+		}
+		if cp.Clock == nil {
+			cp.Clock = s.clock
+		}
+		if cp.ProjectRootLookup == nil {
+			cp.ProjectRootLookup = s.resolveProjectRootForGate
+		}
+		if cp.LinterOptions.Clock == nil {
+			cp.LinterOptions = s.knowledgeLinterOptions()
+		}
+		if cp.LearningConfig == (config.LearningConfig{}) {
+			cp.LearningConfig = lcfg
+		}
+		return &cp
+	}
+	return s.buildDefaultProposalAdjudicator(lcfg)
+}
+
+// RunConsolidation executes the 4-phase sleep-time learning consolidation pipeline
+// without holding s.knowledgeMu across reflection or ACP adjudicator calls.
+func (s *Server) RunConsolidation(ctx context.Context, req gate.ConsolidationRequest) (gate.ConsolidationReport, error) {
+	lcfg := s.effectiveLearningConfig()
+	deps := gate.ConsolidationDeps{
+		Store:             s.store,
+		Policy:            s.policy,
+		Adjudicator:       s.resolveProposalAdjudicator(lcfg),
+		KnowledgeDir:      s.cfg.KnowledgeDir,
+		ConfigDir:         s.configDir,
+		LinterOptions:     s.knowledgeLinterOptions(),
+		LearningConfig:    lcfg,
+		Clock:             s.clock,
+		ProjectRootLookup: s.resolveProjectRootForGate,
+	}
+	return gate.RunSleepTimeConsolidation(ctx, deps, req)
+}
+
+type consolidateResponse struct {
+	gate.ConsolidationReport
+	Epoch             int64 `json:"epoch"`
+	ProposalsCreated  int   `json:"proposals_created"`
+	Approved          int   `json:"approved"`
+	Rejected          int   `json:"rejected"`
+	Deferred          int   `json:"deferred"`
+	MacrosSynthesized int   `json:"macros_synthesized"`
+	ItemsArchived     int   `json:"items_archived"`
+	Revived           int   `json:"revived"`
+}
+
+func (s *Server) handleOpsConsolidate(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		ProjectID string `json:"project_id"`
+		DryRun    bool   `json:"dry_run"`
+	}
+	if !decodeStrictJSON(w, r, &body, true) {
+		return
+	}
+	projectID := strings.TrimSpace(body.ProjectID)
+	rep, err := s.RunConsolidation(r.Context(), gate.ConsolidationRequest{
+		ProjectID: projectID,
+		DryRun:    body.DryRun,
+	})
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "consolidate_error", err.Error())
+		return
+	}
+	epoch := rep.GlobalEpoch
+	if projectID != "" {
+		epoch = rep.ProjectEpoch
+	}
+	s.writeJSON(w, http.StatusOK, consolidateResponse{
+		ConsolidationReport: rep,
+		Epoch:               epoch,
+		ProposalsCreated:    rep.ReflectSummary.ProposalsInserted,
+		Approved:            rep.Adjudication.Applied,
+		Rejected:            rep.Adjudication.Rejected,
+		Deferred:            rep.Adjudication.DeferredHuman + rep.Adjudication.DeferredDirty,
+		MacrosSynthesized:   rep.MacrosMined,
+		ItemsArchived:       len(rep.ArchivedItemIDs),
+		Revived:             rep.Adjudication.Revived,
+	})
+}
+
+func sha256Hex16(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])[:16]
+}
+
+func (s *Server) findKnowledgeItemIDsByProposalID(ctx context.Context, propID string) []string {
+	pid := strings.TrimSpace(propID)
+	if pid == "" || s.store == nil {
+		return nil
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `SELECT id FROM knowledge_items WHERE source_proposal_id = ?;`, pid)
+	if err != nil {
+		s.reportErr(err)
+		return nil
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			s.reportErr(errors.Join(serr, rows.Close()))
+			return ids
+		}
+		ids = append(ids, id)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		s.reportErr(errors.Join(rerr, rows.Close()))
+		return ids
+	}
+	if cerr := rows.Close(); cerr != nil {
+		s.reportErr(cerr)
+	}
+	return ids
+}
+
+func (s *Server) findKnowledgeItemIDsByAppliedRef(ctx context.Context, appliedRef string) []string {
+	ref := strings.TrimSpace(appliedRef)
+	if ref == "" || s.store == nil {
+		return nil
+	}
+	rows, err := s.store.Reader().QueryContext(ctx, `
+		SELECT ki.id
+		FROM knowledge_items ki
+		JOIN knowledge_proposals kp ON kp.id = ki.source_proposal_id
+		WHERE kp.applied_ref = ?;`,
+		ref,
+	)
+	if err != nil {
+		s.reportErr(err)
+		return nil
+	}
+	var ids []string
+	for rows.Next() {
+		var id string
+		if serr := rows.Scan(&id); serr != nil {
+			s.reportErr(errors.Join(serr, rows.Close()))
+			return ids
+		}
+		ids = append(ids, id)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		s.reportErr(errors.Join(rerr, rows.Close()))
+		return ids
+	}
+	if cerr := rows.Close(); cerr != nil {
+		s.reportErr(cerr)
+	}
+	return ids
+}
+
+func (s *Server) collectMatchingGlobalFactItemIDs(ctx context.Context, rawID string, nowUnix int64) []string {
+	normID := strings.TrimSpace(rawID)
+	if normID == "" {
+		return nil
+	}
+	if !strings.HasPrefix(normID, "global:") {
+		normID = "global:" + normID
+	}
+	var ids []string
+	ids = append(ids, s.findKnowledgeItemIDsByAppliedRef(ctx, normID)...)
+	facts, err := knowledge.ListGlobalFacts(s.cfg.KnowledgeDir, nowUnix)
+	if err != nil {
+		return ids
+	}
+	for _, gf := range facts {
+		if gf.ID != normID {
+			continue
+		}
+		if formatted, ferr := knowledge.FormatStructuredFact(gf.Entry, gf.Meta); ferr == nil && formatted != "" {
+			ids = append(ids, "fact:"+sha256Hex16("- "+formatted))
+		}
+		if ev := strings.TrimSpace(gf.Meta.EvidenceRef); ev != "" {
+			ids = append(ids, s.findKnowledgeItemIDsByProposalID(ctx, ev)...)
+		}
+		break
+	}
+	return ids
+}
+
+func (s *Server) collectMatchingProjectFactItemIDs(ctx context.Context, wt, sha string) []string {
+	cleanSHA := strings.TrimSpace(sha)
+	if cleanSHA == "" {
+		return nil
+	}
+	var ids []string
+	ids = append(ids, s.findKnowledgeItemIDsByAppliedRef(ctx, cleanSHA)...)
+	if strings.TrimSpace(wt) != "" {
+		cmd := exec.CommandContext(ctx, "git", "-C", wt, "show", "--format=", "--unified=0", cleanSHA, "--", knowledge.FactsFileRelPath)
+		if out, err := cmd.Output(); err == nil {
+			for _, rawLine := range strings.Split(strings.ReplaceAll(string(out), "\r\n", "\n"), "\n") {
+				if !strings.HasPrefix(rawLine, "+- ") {
+					continue
+				}
+				bullet := strings.TrimSpace(strings.TrimPrefix(rawLine, "+"))
+				if bullet != "" {
+					ids = append(ids, "fact:"+sha256Hex16(bullet))
+					_, meta := knowledge.ParseStructuredFactLine(bullet)
+					if ev := strings.TrimSpace(meta.EvidenceRef); ev != "" {
+						ids = append(ids, s.findKnowledgeItemIDsByProposalID(ctx, ev)...)
+					}
+				}
+			}
+		}
+	}
+	return ids
+}
+
+func (s *Server) recordHarmfulForKnowledgeItems(ctx context.Context, itemIDs []string, nowUnix int64) {
+	if s.store == nil || len(itemIDs) == 0 {
+		return
+	}
+	seen := make(map[string]bool, len(itemIDs))
+	for _, rawID := range itemIDs {
+		id := strings.TrimSpace(rawID)
+		if id == "" || seen[id] {
+			continue
+		}
+		seen[id] = true
+		item, err := s.store.GetKnowledgeItem(ctx, id)
+		if err != nil {
+			if !errors.Is(err, db.ErrKnowledgeItemNotFound) {
+				s.reportErr(err)
+			}
+			continue
+		}
+		scope := strings.TrimSpace(item.Scope)
+		if scope == "" {
+			scope = "global"
+		}
+		curEpoch, eerr := s.store.GetActivityEpoch(ctx, scope)
+		if eerr != nil {
+			s.reportErr(eerr)
+			curEpoch = 0
+		}
+		if uerr := s.store.RecordKnowledgeItemUsage(ctx, item.ID, curEpoch, false, false, false, false, true, nowUnix); uerr != nil && !errors.Is(uerr, db.ErrKnowledgeItemNotFound) {
+			s.reportErr(uerr)
+		}
+	}
+}
+
+func normalizeOpsScope(rawProjectID string) (scope, epochScope, projectID string) {
+	pid := strings.TrimSpace(rawProjectID)
+	if pid == "" {
+		return "", "global", ""
+	}
+	if pid == "global" {
+		return "global", "global", ""
+	}
+	clean := strings.TrimPrefix(pid, "project:")
+	if clean == "" {
+		return "", "global", ""
+	}
+	sc := "project:" + clean
+	return sc, sc, clean
+}
+
+func (s *Server) handleListKnowledgeItems(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	scope, epochScope, _ := normalizeOpsScope(r.URL.Query().Get("project_id"))
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	if status != "" && status != "active" && status != "archived" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "status must be active or archived")
+		return
+	}
+	limit := 500
+	if rawLimit := strings.TrimSpace(r.URL.Query().Get("limit")); rawLimit != "" {
+		n, perr := strconv.Atoi(rawLimit)
+		if perr != nil || n <= 0 {
+			writeJSONError(w, http.StatusBadRequest, "bad_request", "limit must be a positive integer")
+			return
+		}
+		limit = n
+	}
+
+	globalEpoch, err := s.store.GetActivityEpoch(ctx, "global")
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	epoch := globalEpoch
+	if epochScope != "global" {
+		epoch, err = s.store.GetActivityEpoch(ctx, epochScope)
+		if err != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+			return
+		}
+	}
+
+	items, err := s.store.ListKnowledgeItems(ctx, scope, status, limit)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	if items == nil {
+		items = []db.KnowledgeItem{}
+	}
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"epoch":        epoch,
+		"global_epoch": globalEpoch,
+		"items":        items,
+	})
+}
+
+func (s *Server) handlePinKnowledgeItem(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "knowledge item id is required")
+		return
+	}
+	var req struct {
+		Pinned *bool `json:"pinned"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if req.Pinned == nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "pinned boolean is required")
+		return
+	}
+	ctx := r.Context()
+	nowUnix := s.clock.Now().Unix()
+	if err := s.store.SetKnowledgeItemPinned(ctx, id, *req.Pinned, nowUnix); err != nil {
+		switch {
+		case errors.Is(err, db.ErrKnowledgeItemNotFound):
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, db.ErrInvalidKnowledgeItem):
+			writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		}
+		return
+	}
+	if macroID, ok := strings.CutPrefix(id, "macro:"); ok && macroID != "" {
+		if merr := s.store.SetToolMacroPinned(ctx, macroID, *req.Pinned, nowUnix); merr != nil && !errors.Is(merr, db.ErrToolMacroNotFound) {
+			s.reportErr(merr)
+		}
+	}
+	updated, err := s.store.GetKnowledgeItem(ctx, id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleArchiveKnowledgeItem(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "knowledge item id is required")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "human_archived"
+	}
+
+	ctx := r.Context()
+	nowUnix := s.clock.Now().Unix()
+
+	s.knowledgeMu.Lock()
+	defer s.knowledgeMu.Unlock()
+
+	item, err := s.store.GetKnowledgeItem(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrKnowledgeItemNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	scope := strings.TrimSpace(item.Scope)
+	if scope == "" {
+		scope = "global"
+	}
+	curEpoch, eerr := s.store.GetActivityEpoch(ctx, scope)
+	if eerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", eerr.Error())
+		return
+	}
+
+	if rerr := s.removeKnowledgeItemArtifact(ctx, item, reason, curEpoch, nowUnix); rerr != nil {
+		writeKnowledgeError(w, rerr)
+		return
+	}
+	if item.Status != "archived" {
+		if uerr := s.store.RecordKnowledgeItemUsage(ctx, item.ID, curEpoch, false, false, false, false, true, nowUnix); uerr != nil {
+			writeJSONError(w, http.StatusInternalServerError, "db_error", uerr.Error())
+			return
+		}
+	}
+	if aerr := s.store.ArchiveKnowledgeItem(ctx, item.ID, reason, nowUnix); aerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", aerr.Error())
+		return
+	}
+	updated, gerr := s.store.GetKnowledgeItem(ctx, item.ID)
+	if gerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", gerr.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, updated)
+}
+
+func (s *Server) handleRestoreKnowledgeItem(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "knowledge item id is required")
+		return
+	}
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	ctx := r.Context()
+	nowUnix := s.clock.Now().Unix()
+
+	s.knowledgeMu.Lock()
+	defer s.knowledgeMu.Unlock()
+
+	item, err := s.store.GetKnowledgeItem(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrKnowledgeItemNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	scope := strings.TrimSpace(item.Scope)
+	if scope == "" {
+		scope = "global"
+	}
+	curEpoch, eerr := s.store.GetActivityEpoch(ctx, scope)
+	if eerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", eerr.Error())
+		return
+	}
+
+	if merr := s.restoreKnowledgeItemArtifact(ctx, item, curEpoch, nowUnix); merr != nil {
+		writeKnowledgeError(w, merr)
+		return
+	}
+	if rerr := s.store.RestoreKnowledgeItem(ctx, item.ID, curEpoch, nowUnix); rerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", rerr.Error())
+		return
+	}
+	updated, gerr := s.store.GetKnowledgeItem(ctx, item.ID)
+	if gerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", gerr.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, updated)
+}
+
+func ruleNameFromKnowledgeItem(item db.KnowledgeItem) (string, bool) {
+	ref := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(item.StorageRef)), "./")
+	if rest, ok := strings.CutPrefix(ref, "rules/"); ok && rest != "" && !strings.Contains(rest, "/") {
+		if clean, err := knowledge.ValidateRuleName(rest); err == nil {
+			return clean, true
+		}
+	}
+	if rest, ok := strings.CutPrefix(strings.TrimSpace(item.ID), "rule:"); ok && rest != "" && !strings.Contains(rest, "/") {
+		if clean, err := knowledge.ValidateRuleName(rest); err == nil {
+			return clean, true
+		}
+	}
+	return "", false
+}
+
+func skillSlugFromKnowledgeItem(item db.KnowledgeItem) string {
+	if slug, ok := strings.CutPrefix(strings.TrimSpace(item.ID), "skill:"); ok && strings.TrimSpace(slug) != "" {
+		return strings.TrimSpace(slug)
+	}
+	ref := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(item.StorageRef)), "./")
+	if rest, ok := strings.CutPrefix(ref, "skills/"); ok {
+		rest = strings.TrimSuffix(rest, "/SKILL.md")
+		rest = strings.Trim(rest, "/")
+		if rest != "" && !strings.Contains(rest, "/") {
+			return rest
+		}
+	}
+	return ""
+}
+
+func projectFactsContainsBullet(repoRoot, targetBullet string) bool {
+	target := strings.TrimSpace(targetBullet)
+	if target == "" || strings.TrimSpace(repoRoot) == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(repoRoot, knowledge.FactsFileRelPath))
+	if err != nil {
+		return false
+	}
+	for _, rawLine := range strings.Split(strings.ReplaceAll(string(data), "\r\n", "\n"), "\n") {
+		if strings.TrimSpace(rawLine) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func globalFactsContainsBullet(knowledgeDir, targetBullet string, nowUnix int64) bool {
+	target := strings.TrimSpace(targetBullet)
+	if target == "" || strings.TrimSpace(knowledgeDir) == "" {
+		return false
+	}
+	facts, err := knowledge.ListGlobalFacts(knowledgeDir, nowUnix)
+	if err != nil {
+		return false
+	}
+	for _, gf := range facts {
+		if formatted, ferr := knowledge.FormatStructuredFact(gf.Entry, gf.Meta); ferr == nil && "- "+formatted == target {
+			return true
+		}
+		if strings.TrimSpace(gf.RawLine) == target {
+			return true
+		}
+	}
+	return false
+}
+
+func (s *Server) removeKnowledgeItemArtifact(ctx context.Context, item db.KnowledgeItem, reason string, curEpoch, nowUnix int64) error {
+	switch item.ItemKind {
+	case "path_gated_fact", "always_on_fact":
+		if item.ProjectID != nil && strings.TrimSpace(*item.ProjectID) != "" {
+			repoRoot, rerr := s.resolveProjectRootForGate(ctx, strings.TrimSpace(*item.ProjectID))
+			if rerr != nil {
+				return rerr
+			}
+			if repoRoot != "" {
+				if _, stErr := os.Stat(filepath.Join(repoRoot, ".git")); stErr == nil {
+					if _, _, remErr := knowledge.RemoveProjectFactLine(ctx, repoRoot, item.Content, reason, false); remErr != nil {
+						return remErr
+					}
+				}
+			}
+			return nil
+		}
+		if strings.TrimSpace(s.cfg.KnowledgeDir) != "" {
+			if _, remErr := knowledge.RemoveGlobalFactLine(s.cfg.KnowledgeDir, item.Content); remErr != nil && !errors.Is(remErr, os.ErrNotExist) {
+				return remErr
+			}
+		}
+		return nil
+
+	case "path_gated_rule", "always_on_rule":
+		if item.Origin == "config" || strings.TrimSpace(s.cfg.KnowledgeDir) == "" {
+			return nil
+		}
+		ruleName, ok := ruleNameFromKnowledgeItem(item)
+		if !ok {
+			return nil
+		}
+		if _, derr := knowledge.DeleteRule(s.cfg.KnowledgeDir, s.configDir, ruleName, s.knowledgeLinterOptions()); derr != nil {
+			if errors.Is(derr, os.ErrNotExist) || errors.Is(derr, knowledge.ErrConfigManagedRule) {
+				return nil
+			}
+			return derr
+		}
+		return nil
+
+	case "skill":
+		if item.Origin == "config" || strings.TrimSpace(s.cfg.KnowledgeDir) == "" {
+			return nil
+		}
+		slug := skillSlugFromKnowledgeItem(item)
+		if slug == "" {
+			return nil
+		}
+		if derr := knowledge.DeleteSkill(s.cfg.KnowledgeDir, slug); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+			return derr
+		}
+		return nil
+
+	case "tool_macro":
+		if macroID, ok := strings.CutPrefix(item.ID, "macro:"); ok && macroID != "" {
+			if serr := s.store.SetToolMacroStatus(ctx, macroID, "archived", curEpoch, nowUnix); serr != nil && !errors.Is(serr, db.ErrToolMacroNotFound) {
+				return serr
+			}
+		}
+		return nil
+
+	default:
+		return nil
+	}
+}
+
+func (s *Server) restoreKnowledgeItemArtifact(ctx context.Context, item db.KnowledgeItem, curEpoch, nowUnix int64) error {
+	kopts := s.knowledgeLinterOptions()
+	kopts.RequireCleanWorktree = false
+
+	switch item.ItemKind {
+	case "path_gated_fact", "always_on_fact":
+		content := strings.TrimSpace(item.Content)
+		if content == "" {
+			return nil
+		}
+		entry, meta := knowledge.ParseStructuredFactLine(content)
+		if strings.TrimSpace(entry) == "" {
+			return nil
+		}
+		if item.ProjectID != nil && strings.TrimSpace(*item.ProjectID) != "" {
+			repoRoot, rerr := s.resolveProjectRootForGate(ctx, strings.TrimSpace(*item.ProjectID))
+			if rerr != nil {
+				return rerr
+			}
+			if repoRoot != "" {
+				if _, stErr := os.Stat(filepath.Join(repoRoot, ".git")); stErr == nil {
+					if !projectFactsContainsBullet(repoRoot, content) {
+						if _, aerr := knowledge.AppendStructuredFact(ctx, repoRoot, entry, meta, kopts); aerr != nil {
+							return aerr
+						}
+					}
+				}
+			}
+			return nil
+		}
+		if strings.TrimSpace(s.cfg.KnowledgeDir) != "" {
+			if !globalFactsContainsBullet(s.cfg.KnowledgeDir, content, nowUnix) {
+				if _, aerr := knowledge.AppendStructuredGlobalFact(ctx, s.cfg.KnowledgeDir, entry, meta, kopts); aerr != nil {
+					return aerr
+				}
+			}
+		}
+		return nil
+
+	case "path_gated_rule", "always_on_rule":
+		if strings.TrimSpace(s.cfg.KnowledgeDir) == "" || strings.TrimSpace(item.Content) == "" {
+			return nil
+		}
+		ruleName, ok := ruleNameFromKnowledgeItem(item)
+		if !ok {
+			return nil
+		}
+		return knowledge.WriteRule(s.cfg.KnowledgeDir, s.configDir, ruleName, item.Content, kopts)
+
+	case "skill":
+		if strings.TrimSpace(s.cfg.KnowledgeDir) == "" || strings.TrimSpace(item.Content) == "" {
+			return nil
+		}
+		slug := skillSlugFromKnowledgeItem(item)
+		if slug == "" {
+			return nil
+		}
+		if _, werr := knowledge.WriteSkill(s.cfg.KnowledgeDir, slug, item.Content); werr != nil {
+			return werr
+		}
+		return nil
+
+	case "tool_macro":
+		if macroID, ok := strings.CutPrefix(item.ID, "macro:"); ok && macroID != "" {
+			if serr := s.store.SetToolMacroStatus(ctx, macroID, "active", curEpoch, nowUnix); serr != nil && !errors.Is(serr, db.ErrToolMacroNotFound) {
+				return serr
+			}
+		}
+		return nil
+
+	default:
+		return nil
+	}
+}
+
+type opsMacroView struct {
+	ID                string                  `json:"id"`
+	Scope             string                  `json:"scope"`
+	ProjectID         *string                 `json:"project_id"`
+	Name              string                  `json:"name"`
+	Description       string                  `json:"description"`
+	Runner            string                  `json:"runner"`
+	ReadOnly          bool                    `json:"read_only"`
+	Origin            string                  `json:"origin"`
+	ParamsSchemaJSON  string                  `json:"params_schema_json"`
+	StepsJSON         string                  `json:"steps_json"`
+	Params            []policy.MacroParamSpec `json:"params"`
+	Steps             []string                `json:"steps"`
+	FingerprintSHA256 string                  `json:"fingerprint_sha256,omitempty"`
+	Status            string                  `json:"status"`
+	Pinned            bool                    `json:"pinned"`
+	CreatedEpoch      int64                   `json:"created_epoch"`
+	LastUsedEpoch     int64                   `json:"last_used_epoch"`
+	RunCount          int64                   `json:"run_count"`
+	SuccessCount      int64                   `json:"success_count"`
+	FailCount         int64                   `json:"fail_count"`
+	CreatedAt         int64                   `json:"created_at"`
+	UpdatedAt         int64                   `json:"updated_at"`
+}
+
+func gateRunnerForSpec(g config.GateSpec) string {
+	lc := strings.TrimSpace(g.LockClass)
+	be := strings.TrimSpace(g.Backend)
+	if lc == "heavy" || strings.HasPrefix(lc, "device:") || be == "offload" {
+		return "exec"
+	}
+	return "shell"
+}
+
+func parseOpsMacroParams(raw string) []policy.MacroParamSpec {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return []policy.MacroParamSpec{}
+	}
+	var params []policy.MacroParamSpec
+	if err := json.Unmarshal([]byte(trimmed), &params); err != nil || params == nil {
+		return []policy.MacroParamSpec{}
+	}
+	return params
+}
+
+func parseOpsMacroSteps(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "null" {
+		return []string{}
+	}
+	var rawElems []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &rawElems); err != nil {
+		return []string{}
+	}
+	steps := make([]string, 0, len(rawElems))
+	for _, elem := range rawElems {
+		var s string
+		if err := json.Unmarshal(elem, &s); err == nil {
+			steps = append(steps, s)
+			continue
+		}
+		var obj struct {
+			Cmd string `json:"cmd"`
+		}
+		dec := json.NewDecoder(bytes.NewReader(elem))
+		dec.DisallowUnknownFields()
+		if err := dec.Decode(&obj); err == nil && strings.TrimSpace(obj.Cmd) != "" {
+			steps = append(steps, obj.Cmd)
+		}
+	}
+	return steps
+}
+
+func (s *Server) lookupOpsMacroOrigin(ctx context.Context, macroID string) string {
+	if s.store == nil || strings.TrimSpace(macroID) == "" {
+		return "auto_macro"
+	}
+	item, err := s.store.GetKnowledgeItem(ctx, "macro:"+macroID)
+	if err != nil {
+		if !errors.Is(err, db.ErrKnowledgeItemNotFound) {
+			s.reportErr(err)
+		}
+		return "auto_macro"
+	}
+	if orig := strings.TrimSpace(item.Origin); orig != "" {
+		return orig
+	}
+	return "auto_macro"
+}
+
+func (s *Server) buildOpsMacroView(ctx context.Context, m db.ToolMacro) opsMacroView {
+	return opsMacroView{
+		ID:                m.ID,
+		Scope:             m.Scope,
+		ProjectID:         m.ProjectID,
+		Name:              m.Name,
+		Description:       m.Description,
+		Runner:            m.Runner,
+		ReadOnly:          m.ReadOnly,
+		Origin:            s.lookupOpsMacroOrigin(ctx, m.ID),
+		ParamsSchemaJSON:  m.ParamsSchemaJSON,
+		StepsJSON:         m.StepsJSON,
+		Params:            parseOpsMacroParams(m.ParamsSchemaJSON),
+		Steps:             parseOpsMacroSteps(m.StepsJSON),
+		FingerprintSHA256: m.FingerprintSHA256,
+		Status:            m.Status,
+		Pinned:            m.Pinned,
+		CreatedEpoch:      m.CreatedEpoch,
+		LastUsedEpoch:     m.LastUsedEpoch,
+		RunCount:          m.RunCount,
+		SuccessCount:      m.SuccessCount,
+		FailCount:         m.FailCount,
+		CreatedAt:         m.CreatedAt,
+		UpdatedAt:         m.UpdatedAt,
+	}
+}
+
+func (s *Server) loadProjectGateMacros(ctx context.Context, projectID, explicitWorktree string) []opsMacroView {
+	type target struct {
+		id       string
+		rootPath string
+	}
+	var targets []target
+	if pid := strings.TrimSpace(projectID); pid != "" {
+		root := strings.TrimSpace(explicitWorktree)
+		if root == "" {
+			if pc, ok := s.projectConfigByID(pid); ok {
+				root = strings.TrimSpace(pc.RootPath)
+			}
+		}
+		if root != "" {
+			targets = append(targets, target{id: pid, rootPath: root})
+		}
+	} else {
+		_, projList, perr := s.loadProjectMap(ctx)
+		if perr != nil {
+			s.reportErr(perr)
+		}
+		if len(projList) == 0 {
+			deleted, derr := s.store.LoadDeletedProjectIDs(ctx)
+			if derr != nil {
+				s.reportErr(derr)
+			} else {
+				for _, pc := range s.cfg.Projects {
+					if deleted[strings.TrimSpace(pc.ID)] {
+						continue
+					}
+					targets = append(targets, target{id: pc.ID, rootPath: strings.TrimSpace(pc.RootPath)})
+				}
+			}
+		} else {
+			for _, pv := range projList {
+				targets = append(targets, target{id: pv.ID, rootPath: strings.TrimSpace(pv.RootPath)})
+			}
+		}
+	}
+
+	var out []opsMacroView
+	seen := make(map[string]bool)
+	for _, tgt := range targets {
+		if tgt.rootPath == "" {
+			continue
+		}
+		cfgPath := filepath.Join(tgt.rootPath, ".ace", "project.toml")
+		repoCfg, err := config.LoadProjectRepoConfig(cfgPath)
+		if err != nil {
+			if !errors.Is(err, os.ErrNotExist) {
+				s.reportErr(err)
+			}
+			continue
+		}
+		sc := "project:" + tgt.id
+		for _, g := range repoCfg.Gates {
+			gName := strings.TrimSpace(g.Name)
+			gCmd := strings.TrimSpace(g.Cmd)
+			if gName == "" || gCmd == "" {
+				continue
+			}
+			fullName := "gate:" + gName
+			dedupKey := sc + "\x00" + fullName
+			if seen[dedupKey] {
+				continue
+			}
+			seen[dedupKey] = true
+			stepsBytes, merr := json.Marshal([]string{gCmd})
+			if merr != nil {
+				s.reportErr(merr)
+				continue
+			}
+			pidCopy := tgt.id
+			out = append(out, opsMacroView{
+				ID:               fullName,
+				Scope:            sc,
+				ProjectID:        &pidCopy,
+				Name:             fullName,
+				Description:      fmt.Sprintf("Project verification gate %q (%s)", gName, gCmd),
+				Runner:           gateRunnerForSpec(g),
+				ReadOnly:         false,
+				Origin:           "config",
+				ParamsSchemaJSON: "[]",
+				StepsJSON:        string(stepsBytes),
+				Params:           []policy.MacroParamSpec{},
+				Steps:            []string{gCmd},
+				Status:           "active",
+				Pinned:           true,
+			})
+		}
+	}
+	return out
+}
+
+func (s *Server) handleListMacros(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	rawProjectID := strings.TrimSpace(r.URL.Query().Get("project_id"))
+	scope, epochScope, normalizedProjID := normalizeOpsScope(rawProjectID)
+	status := strings.TrimSpace(r.URL.Query().Get("status"))
+	if status != "" && status != "active" && status != "archived" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "status must be active or archived")
+		return
+	}
+
+	epoch, err := s.store.GetActivityEpoch(ctx, epochScope)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+
+	macros := make([]opsMacroView, 0)
+	shadowed := make(map[string]bool)
+	if (status == "" || status == "active") && rawProjectID != "global" {
+		for _, gm := range s.loadProjectGateMacros(ctx, normalizedProjID, "") {
+			shadowed[gm.Scope+"\x00"+gm.Name] = true
+			macros = append(macros, gm)
+		}
+	}
+
+	dbMacros, err := s.store.ListToolMacros(ctx, scope, status)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	for _, m := range dbMacros {
+		if m.Status == "active" && shadowed[m.Scope+"\x00"+m.Name] {
+			continue
+		}
+		macros = append(macros, s.buildOpsMacroView(ctx, m))
+	}
+
+	sort.Slice(macros, func(i, j int) bool {
+		if macros[i].Pinned != macros[j].Pinned {
+			return macros[i].Pinned
+		}
+		iCfg := macros[i].Origin == "config"
+		jCfg := macros[j].Origin == "config"
+		if iCfg != jCfg {
+			return iCfg
+		}
+		if macros[i].Scope != macros[j].Scope {
+			return macros[i].Scope < macros[j].Scope
+		}
+		if macros[i].Name != macros[j].Name {
+			return macros[i].Name < macros[j].Name
+		}
+		return macros[i].ID < macros[j].ID
+	})
+
+	s.writeJSON(w, http.StatusOK, map[string]any{
+		"epoch":  epoch,
+		"macros": macros,
+	})
+}
+
+func (s *Server) handlePinMacro(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "macro id is required")
+		return
+	}
+	if strings.HasPrefix(id, "gate:") {
+		writeJSONError(w, http.StatusConflict, "config_managed_macro", "project.toml gate macros are pinned by configuration")
+		return
+	}
+	var req struct {
+		Pinned *bool `json:"pinned"`
+	}
+	if !decodeStrictJSON(w, r, &req, false) {
+		return
+	}
+	if req.Pinned == nil {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "pinned boolean is required")
+		return
+	}
+	ctx := r.Context()
+	nowUnix := s.clock.Now().Unix()
+	if err := s.store.SetToolMacroPinned(ctx, id, *req.Pinned, nowUnix); err != nil {
+		switch {
+		case errors.Is(err, db.ErrToolMacroNotFound):
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+		case errors.Is(err, db.ErrInvalidToolMacro):
+			writeJSONError(w, http.StatusBadRequest, "bad_request", err.Error())
+		default:
+			writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		}
+		return
+	}
+	if kerr := s.store.SetKnowledgeItemPinned(ctx, "macro:"+id, *req.Pinned, nowUnix); kerr != nil && !errors.Is(kerr, db.ErrKnowledgeItemNotFound) {
+		s.reportErr(kerr)
+	}
+	updated, err := s.store.GetToolMacroByID(ctx, id)
+	if err != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, s.buildOpsMacroView(ctx, updated))
+}
+
+func (s *Server) handleArchiveMacro(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "macro id is required")
+		return
+	}
+	if strings.HasPrefix(id, "gate:") {
+		writeJSONError(w, http.StatusConflict, "config_managed_macro", "project.toml gate macros cannot be archived")
+		return
+	}
+	var req struct {
+		Reason string `json:"reason"`
+	}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	reason := strings.TrimSpace(req.Reason)
+	if reason == "" {
+		reason = "human_archived"
+	}
+
+	ctx := r.Context()
+	nowUnix := s.clock.Now().Unix()
+	m, err := s.store.GetToolMacroByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrToolMacroNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	scope := strings.TrimSpace(m.Scope)
+	if scope == "" {
+		scope = "global"
+	}
+	curEpoch, eerr := s.store.GetActivityEpoch(ctx, scope)
+	if eerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", eerr.Error())
+		return
+	}
+	if serr := s.store.SetToolMacroStatus(ctx, id, "archived", curEpoch, nowUnix); serr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", serr.Error())
+		return
+	}
+	if m.Status != "archived" {
+		if uerr := s.store.RecordKnowledgeItemUsage(ctx, "macro:"+id, curEpoch, false, false, false, false, true, nowUnix); uerr != nil && !errors.Is(uerr, db.ErrKnowledgeItemNotFound) {
+			s.reportErr(uerr)
+		}
+	}
+	if aerr := s.store.ArchiveKnowledgeItem(ctx, "macro:"+id, reason, nowUnix); aerr != nil && !errors.Is(aerr, db.ErrKnowledgeItemNotFound) {
+		s.reportErr(aerr)
+	}
+	updated, gerr := s.store.GetToolMacroByID(ctx, id)
+	if gerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", gerr.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, s.buildOpsMacroView(ctx, updated))
+}
+
+func (s *Server) handleRestoreMacro(w http.ResponseWriter, r *http.Request) {
+	id := strings.TrimSpace(r.PathValue("id"))
+	if id == "" {
+		writeJSONError(w, http.StatusBadRequest, "bad_request", "macro id is required")
+		return
+	}
+	if strings.HasPrefix(id, "gate:") {
+		writeJSONError(w, http.StatusConflict, "config_managed_macro", "project.toml gate macros are always active")
+		return
+	}
+	var req struct{}
+	if !decodeStrictJSON(w, r, &req, true) {
+		return
+	}
+	ctx := r.Context()
+	nowUnix := s.clock.Now().Unix()
+	m, err := s.store.GetToolMacroByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, db.ErrToolMacroNotFound) {
+			writeJSONError(w, http.StatusNotFound, "not_found", err.Error())
+			return
+		}
+		writeJSONError(w, http.StatusInternalServerError, "db_error", err.Error())
+		return
+	}
+	scope := strings.TrimSpace(m.Scope)
+	if scope == "" {
+		scope = "global"
+	}
+	curEpoch, eerr := s.store.GetActivityEpoch(ctx, scope)
+	if eerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", eerr.Error())
+		return
+	}
+	if serr := s.store.SetToolMacroStatus(ctx, id, "active", curEpoch, nowUnix); serr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", serr.Error())
+		return
+	}
+	if rerr := s.store.RestoreKnowledgeItem(ctx, "macro:"+id, curEpoch, nowUnix); rerr != nil && !errors.Is(rerr, db.ErrKnowledgeItemNotFound) {
+		s.reportErr(rerr)
+	}
+	updated, gerr := s.store.GetToolMacroByID(ctx, id)
+	if gerr != nil {
+		writeJSONError(w, http.StatusInternalServerError, "db_error", gerr.Error())
+		return
+	}
+	s.writeJSON(w, http.StatusOK, s.buildOpsMacroView(ctx, updated))
 }
