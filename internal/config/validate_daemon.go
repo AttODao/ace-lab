@@ -183,6 +183,11 @@ func ValidateDaemonConfig(cfg *DaemonConfig) error {
 	if err := validateNotificationsConfig(cfg.Notifications); err != nil {
 		return err
 	}
+	if cfg.Learning != (LearningConfig{}) {
+		if err := validateLearningConfig(cfg.Learning); err != nil {
+			return err
+		}
+	}
 
 	mwSeen := make(map[string]bool, len(cfg.Middleware))
 	for i, mw := range cfg.Middleware {
@@ -413,6 +418,25 @@ func validateNotificationsConfig(n NotificationsConfig) error {
 		if w.TimeoutS < 1 {
 			return fmt.Errorf("%w: notifications.webhooks[%d].timeout_s must be >= 1, got %d", ErrInvalidConfig, i, w.TimeoutS)
 		}
+	}
+	return nil
+}
+
+func validateLearningConfig(l LearningConfig) error {
+	if l.AutoApproveMinScore < 50 || l.AutoApproveMinScore > 100 {
+		return fmt.Errorf("%w: learning.auto_approve_min_score must be in 50..100, got %d", ErrInvalidConfig, l.AutoApproveMinScore)
+	}
+	if l.PruneIdleEpochs != 0 && (l.PruneIdleEpochs < 10 || l.PruneIdleEpochs > 1000) {
+		return fmt.Errorf("%w: learning.prune_idle_epochs must be 0 or in 10..1000, got %d", ErrInvalidConfig, l.PruneIdleEpochs)
+	}
+	if l.GlobalPruneIdleEpochs != 0 && (l.GlobalPruneIdleEpochs < 10 || l.GlobalPruneIdleEpochs > 2000) {
+		return fmt.Errorf("%w: learning.global_prune_idle_epochs must be 0 or in 10..2000, got %d", ErrInvalidConfig, l.GlobalPruneIdleEpochs)
+	}
+	if l.MacroMinOccurrences < 2 || l.MacroMinOccurrences > 50 {
+		return fmt.Errorf("%w: learning.macro_min_occurrences must be in 2..50, got %d", ErrInvalidConfig, l.MacroMinOccurrences)
+	}
+	if l.MaxActiveMacrosPerProject < 1 || l.MaxActiveMacrosPerProject > 64 {
+		return fmt.Errorf("%w: learning.max_active_macros_per_project must be in 1..64, got %d", ErrInvalidConfig, l.MaxActiveMacrosPerProject)
 	}
 	return nil
 }

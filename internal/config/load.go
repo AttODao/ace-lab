@@ -38,6 +38,9 @@ func LoadDaemonConfig(path string) (DaemonConfig, error) {
 	if err := ValidateDaemonConfig(&cfg); err != nil {
 		return DaemonConfig{}, fmt.Errorf("%s: %w", path, err)
 	}
+	if err := validateLearningConfig(cfg.Learning); err != nil {
+		return DaemonConfig{}, fmt.Errorf("%s: %w", path, err)
+	}
 	return cfg, nil
 }
 
@@ -224,6 +227,9 @@ func LoadConfigBundleWithPlugins(configDir string, baseModelsDirs []string, extr
 	if err != nil {
 		return Bundle{}, err
 	}
+	if err := validateLearningConfig(daemon.Learning); err != nil {
+		return Bundle{}, fmt.Errorf("%s: %w", cfgPath, err)
+	}
 	return Bundle{
 		Daemon:   daemon,
 		Engines:  engines,
@@ -281,6 +287,7 @@ type rawDaemonConfig struct {
 	Quota                    rawQuotaConfig       `toml:"quota"`
 	Ship                     rawShipConfig        `toml:"ship"`
 	Notifications            rawNotifConfig       `toml:"notifications"`
+	Learning                 *rawLearningConfig   `toml:"learning"`
 	Middleware               []rawMiddlewareSpec  `toml:"middleware"`
 	Projects                 []ProjectConfig      `toml:"projects"`
 	ScheduledJobs            []ScheduledJobConfig `toml:"scheduled_jobs"`
@@ -342,6 +349,18 @@ type rawWebhookSinkConfig struct {
 	HMACSecretFile string `toml:"hmac_secret_file"`
 	UpsertCapable  *bool  `toml:"upsert_capable"`
 	TimeoutS       *int   `toml:"timeout_s"`
+}
+
+type rawLearningConfig struct {
+	AutoAdjudicate            *bool `toml:"auto_adjudicate"`
+	AutoApproveMinScore       *int  `toml:"auto_approve_min_score"`
+	PruneIdleEpochs           *int  `toml:"prune_idle_epochs"`
+	GlobalPruneIdleEpochs     *int  `toml:"global_prune_idle_epochs"`
+	AutoMacroSynthesis        *bool `toml:"auto_macro_synthesis"`
+	MacroMinOccurrences       *int  `toml:"macro_min_occurrences"`
+	MaxActiveMacrosPerProject *int  `toml:"max_active_macros_per_project"`
+	AdaptiveEffortEscalation  *bool `toml:"adaptive_effort_escalation"`
+	StopVerifyNudgeEnabled    *bool `toml:"stop_verify_nudge_enabled"`
 }
 
 type rawMiddlewareSpec struct {
@@ -475,6 +494,19 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		}
 	}
 
+	learning := DefaultLearningConfig()
+	if r.Learning != nil {
+		learning.AutoAdjudicate = boolOr(r.Learning.AutoAdjudicate, learning.AutoAdjudicate)
+		learning.AutoApproveMinScore = intOr(r.Learning.AutoApproveMinScore, learning.AutoApproveMinScore)
+		learning.PruneIdleEpochs = intOr(r.Learning.PruneIdleEpochs, learning.PruneIdleEpochs)
+		learning.GlobalPruneIdleEpochs = intOr(r.Learning.GlobalPruneIdleEpochs, learning.GlobalPruneIdleEpochs)
+		learning.AutoMacroSynthesis = boolOr(r.Learning.AutoMacroSynthesis, learning.AutoMacroSynthesis)
+		learning.MacroMinOccurrences = intOr(r.Learning.MacroMinOccurrences, learning.MacroMinOccurrences)
+		learning.MaxActiveMacrosPerProject = intOr(r.Learning.MaxActiveMacrosPerProject, learning.MaxActiveMacrosPerProject)
+		learning.AdaptiveEffortEscalation = boolOr(r.Learning.AdaptiveEffortEscalation, learning.AdaptiveEffortEscalation)
+		learning.StopVerifyNudgeEnabled = boolOr(r.Learning.StopVerifyNudgeEnabled, learning.StopVerifyNudgeEnabled)
+	}
+
 	return DaemonConfig{
 		ListenAddr:               listenAddr,
 		CompatStatusListen:       r.CompatStatusListen,
@@ -540,6 +572,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 			WebPushSubject:             r.Notifications.WebPushSubject,
 			Webhooks:                   webhooks,
 		},
+		Learning:      learning,
 		Middleware:    middlewares,
 		Projects:      append([]ProjectConfig(nil), r.Projects...),
 		ScheduledJobs: append([]ScheduledJobConfig(nil), r.ScheduledJobs...),

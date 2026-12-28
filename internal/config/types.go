@@ -87,6 +87,7 @@ type DaemonConfig struct {
 	Quota                    QuotaConfig          `toml:"quota"`
 	Ship                     ShipConfig           `toml:"ship"`
 	Notifications            NotificationsConfig  `toml:"notifications"`
+	Learning                 LearningConfig       `toml:"learning"`
 	Middleware               []MiddlewareSpec     `toml:"middleware"`
 	Projects                 []ProjectConfig      `toml:"projects"`
 	ScheduledJobs            []ScheduledJobConfig `toml:"scheduled_jobs"`
@@ -209,6 +210,35 @@ type WebhookSinkConfig struct {
 	HMACSecretFile string `toml:"hmac_secret_file"`
 	UpsertCapable  bool   `toml:"upsert_capable"`
 	TimeoutS       int    `toml:"timeout_s"`
+}
+
+// LearningConfig configures automated learning, adjudication, epoch pruning, macro synthesis,
+// adaptive effort escalation, and verification nudges.
+type LearningConfig struct {
+	AutoAdjudicate            bool `toml:"auto_adjudicate"`
+	AutoApproveMinScore       int  `toml:"auto_approve_min_score"`
+	PruneIdleEpochs           int  `toml:"prune_idle_epochs"`
+	GlobalPruneIdleEpochs     int  `toml:"global_prune_idle_epochs"`
+	AutoMacroSynthesis        bool `toml:"auto_macro_synthesis"`
+	MacroMinOccurrences       int  `toml:"macro_min_occurrences"`
+	MaxActiveMacrosPerProject int  `toml:"max_active_macros_per_project"`
+	AdaptiveEffortEscalation  bool `toml:"adaptive_effort_escalation"`
+	StopVerifyNudgeEnabled    bool `toml:"stop_verify_nudge_enabled"`
+}
+
+// DefaultLearningConfig returns the canonical default LearningConfig.
+func DefaultLearningConfig() LearningConfig {
+	return LearningConfig{
+		AutoAdjudicate:            true,
+		AutoApproveMinScore:       80,
+		PruneIdleEpochs:           50,
+		GlobalPruneIdleEpochs:     80,
+		AutoMacroSynthesis:        true,
+		MacroMinOccurrences:       3,
+		MaxActiveMacrosPerProject: 15,
+		AdaptiveEffortEscalation:  true,
+		StopVerifyNudgeEnabled:    true,
+	}
 }
 
 // MiddlewareSpec configures a pre/post prompt middleware plugin.
@@ -760,6 +790,9 @@ type UserSettings struct {
 	FlowNodeRetentionHours    int                             `json:"flow_node_retention_hours"`
 	FlowNodeAutoDismissHours  int                             `json:"flow_node_auto_dismiss_hours"`
 	SessionAutoArchiveHours   int                             `json:"session_auto_archive_hours"`
+	AutoAdjudicate            bool                            `json:"auto_adjudicate"`
+	AutoMacroSynthesis        bool                            `json:"auto_macro_synthesis"`
+	PruneIdleEpochs           int                             `json:"prune_idle_epochs"`
 	FeatureModels             map[string]FeatureModelOverride `json:"feature_models"`
 }
 
@@ -785,6 +818,9 @@ func DefaultUserSettings() UserSettings {
 		FlowNodeRetentionHours:    0,
 		FlowNodeAutoDismissHours:  0,
 		SessionAutoArchiveHours:   0,
+		AutoAdjudicate:            true,
+		AutoMacroSynthesis:        true,
+		PruneIdleEpochs:           0,
 		FeatureModels:             map[string]FeatureModelOverride{},
 	}
 }
@@ -907,6 +943,12 @@ func IsValidSessionAutoArchiveHours(n int) bool {
 	return 0 <= n && n <= MaxUserSessionAutoArchiveHours
 }
 
+// IsValidPruneIdleEpochs reports whether n is a valid prune idle epochs override
+// (0 means inherit DaemonConfig.Learning.PruneIdleEpochs; otherwise 10..1000).
+func IsValidPruneIdleEpochs(n int) bool {
+	return n == 0 || (10 <= n && n <= 1000)
+}
+
 // EffectiveFlowSessionRetentionSec returns the effective flow session retention TTL in seconds.
 func EffectiveFlowSessionRetentionSec(s UserSettings) int64 {
 	if s.FlowSessionRetentionHours > 0 {
@@ -998,6 +1040,9 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	}
 	if !IsValidSessionAutoArchiveHours(out.SessionAutoArchiveHours) {
 		out.SessionAutoArchiveHours = 0
+	}
+	if !IsValidPruneIdleEpochs(out.PruneIdleEpochs) {
+		out.PruneIdleEpochs = 0
 	}
 	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
 	for slot, ov := range s.FeatureModels {
