@@ -672,6 +672,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		projPtr = &pid
 	}
 	turnSeq := req.Attempt + 1
+	var finalizeFlowSessionIdle func(ts int64, publishEvent bool)
 	if d.store != nil {
 		var runIDPtr, nodeIDPtr *string
 		if rid := strings.TrimSpace(req.RunID); rid != "" {
@@ -684,6 +685,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		if runIDPtr != nil || nodeIDPtr != nil {
 			title = "flow:" + req.RunID + ":" + req.NodeID
 		}
+		startedAt := time.Now().Unix()
 		if _, ierr := d.store.Writer().ExecContext(ctx, `
 			INSERT INTO sessions(
 				id, primary_project_id, linked_project_ids, active_flow_run_id, flow_node_id,
@@ -702,19 +704,51 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 				updated_at = excluded.updated_at;`,
 			req.SessionID, projPtr, runIDPtr, nodeIDPtr,
 			title, worktree, string(config.RoleImplementer), snap.binding.Engine, snap.binding.Model, snap.effort, snap.binding.BehaviorProfile,
-			turnSeq, time.Now().Unix(),
+			turnSeq, startedAt,
 		); ierr != nil {
 			return flow.AgentNodeResult{}, fmt.Errorf("daemon: ensure flow session %s: %w", req.SessionID, ierr)
 		}
-		defer func() {
+		if d.bus != nil {
+			d.bus.Publish(notify.Event{
+				Seq:       0,
+				SessionID: req.SessionID,
+				Layer:     1,
+				Kind:      "session_updated",
+				Summary:   "Flow session started.",
+				Payload:   `{"reason":"flow_running"}`,
+				CreatedAt: startedAt,
+			})
+		}
+		finalizeFlowSessionIdle = func(ts int64, publishEvent bool) {
 			uCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
-			if _, uerr := d.store.Writer().ExecContext(uCtx,
+			ures, uerr := d.store.Writer().ExecContext(uCtx,
 				`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running';`,
-				time.Now().Unix(), req.SessionID,
-			); uerr != nil {
+				ts, req.SessionID,
+			)
+			if uerr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("daemon: finalize flow session %s: %w", req.SessionID, uerr))
+				return
 			}
+			affected, aerr := ures.RowsAffected()
+			if aerr != nil {
+				retErr = errors.Join(retErr, fmt.Errorf("daemon: finalize flow session %s rows affected: %w", req.SessionID, aerr))
+				return
+			}
+			if publishEvent && affected > 0 && d.bus != nil {
+				d.bus.Publish(notify.Event{
+					Seq:       0,
+					SessionID: req.SessionID,
+					Layer:     1,
+					Kind:      "session_updated",
+					Summary:   "Flow session finished.",
+					Payload:   `{"reason":"flow_idle"}`,
+					CreatedAt: ts,
+				})
+			}
+		}
+		defer func() {
+			finalizeFlowSessionIdle(time.Now().Unix(), true)
 		}()
 	}
 	tok, err := mcp.GenerateIPCToken()
@@ -784,17 +818,24 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 		}
 	}
 	res, runErr := d.inner.RunAgentNode(ctx, req)
+	retErr = runErr
 	nowUnix := time.Now().Unix()
 	if runErr != nil {
+		if finalizeFlowSessionIdle != nil {
+			finalizeFlowSessionIdle(nowUnix, false)
+		}
 		if eerr := recordFlowEvent(context.Background(), "error", runErr.Error(), nowUnix); eerr != nil {
-			runErr = errors.Join(runErr, fmt.Errorf("daemon: record flow error event: %w", eerr))
+			retErr = errors.Join(retErr, fmt.Errorf("daemon: record flow error event: %w", eerr))
 		}
 	} else if strings.TrimSpace(res.Summary) != "" {
+		if finalizeFlowSessionIdle != nil {
+			finalizeFlowSessionIdle(nowUnix, false)
+		}
 		if eerr := recordFlowEvent(context.Background(), "assistant_message", res.Summary, nowUnix); eerr != nil {
-			runErr = errors.Join(runErr, fmt.Errorf("daemon: record flow assistant event: %w", eerr))
+			retErr = errors.Join(retErr, fmt.Errorf("daemon: record flow assistant event: %w", eerr))
 		}
 	}
-	return res, runErr
+	return res, retErr
 }
 
 func (d *daemonFlowAgentRunner) SteerAgentNode(ctx context.Context, sessionID, text string) (acp.DeliveryResult, error) {

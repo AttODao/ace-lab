@@ -15,6 +15,7 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/acp"
 	"github.com/AttODao/ace-lab/internal/config"
+	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/coder/websocket"
 )
 
@@ -327,10 +328,11 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 	if len(getResp.ActiveTurn.ToolCalls) != 1 || getResp.ActiveTurn.ToolCalls[0].Name != "read_file" || getResp.ActiveTurn.ToolCalls[0].Status != "completed" {
 		t.Fatalf("unexpected active_turn tool_calls: %+v", getResp.ActiveTurn.ToolCalls)
 	}
-	if len(getResp.ActiveTurn.Steps) != 3 ||
+	if len(getResp.ActiveTurn.Steps) != 4 ||
 		getResp.ActiveTurn.Steps[0].Kind != "thinking" || getResp.ActiveTurn.Steps[0].ID != "th-1" || getResp.ActiveTurn.Steps[0].Text != "Checking repository files..." ||
 		getResp.ActiveTurn.Steps[1].Kind != "tool" || getResp.ActiveTurn.Steps[1].ID != "tc-read-1" ||
-		getResp.ActiveTurn.Steps[2].Kind != "thinking" || getResp.ActiveTurn.Steps[2].ID != "th-2" || getResp.ActiveTurn.Steps[2].Text != "Synthesizing summary..." {
+		getResp.ActiveTurn.Steps[2].Kind != "thinking" || getResp.ActiveTurn.Steps[2].ID != "th-2" || getResp.ActiveTurn.Steps[2].Text != "Synthesizing summary..." ||
+		getResp.ActiveTurn.Steps[3].Kind != "text" || getResp.ActiveTurn.Steps[3].ID != "tx-1" || getResp.ActiveTurn.Steps[3].TextOffset != 0 || getResp.ActiveTurn.Steps[3].TextLen != len("First ") {
 		t.Fatalf("unexpected active_turn.steps: %+v", getResp.ActiveTurn.Steps)
 	}
 
@@ -407,10 +409,11 @@ func TestStreamDeltaLiveWSPersistedTraceActiveTurnAndClientID(t *testing.T) {
 	if len(persistedTrace.ToolCalls) != 1 || persistedTrace.ToolCalls[0].ID != "tc-read-1" || persistedTrace.ToolCalls[0].Name != "read_file" {
 		t.Fatalf("persistedTrace tool_calls = %+v", persistedTrace.ToolCalls)
 	}
-	if len(persistedTrace.Steps) != 3 ||
+	if len(persistedTrace.Steps) != 4 ||
 		persistedTrace.Steps[0].Kind != "thinking" || persistedTrace.Steps[0].ID != "th-1" || persistedTrace.Steps[0].Text != "Checking repository files..." ||
 		persistedTrace.Steps[1].Kind != "tool" || persistedTrace.Steps[1].ID != "tc-read-1" ||
-		persistedTrace.Steps[2].Kind != "thinking" || persistedTrace.Steps[2].ID != "th-2" || persistedTrace.Steps[2].Text != "Synthesizing summary..." {
+		persistedTrace.Steps[2].Kind != "thinking" || persistedTrace.Steps[2].ID != "th-2" || persistedTrace.Steps[2].Text != "Synthesizing summary..." ||
+		persistedTrace.Steps[3].Kind != "text" || persistedTrace.Steps[3].ID != "tx-1" || persistedTrace.Steps[3].TextOffset != 0 || persistedTrace.Steps[3].TextLen != len("First answer.") {
 		t.Fatalf("persistedTrace.Steps = %+v", persistedTrace.Steps)
 	}
 
@@ -730,6 +733,121 @@ func TestMarshalCappedTurnTracePreservesSteerSteps(t *testing.T) {
 	}
 }
 
+func TestMarshalCappedTurnTraceMinimalFallbackPreservesSteerAndTextSteps(t *testing.T) {
+	// 1. Minimal fallback keeps both kind=="steer" and kind=="text" steps in chronological order
+	// while dropping bulky thinking and tool steps when Passes 1-3 exceed maxBytes.
+	bulkySteps := make([]acp.TurnStepTrace, 0, 90)
+	bulkyTools := make([]acp.TurnToolTrace, 0, 20)
+	for i := 0; i < 60; i++ {
+		bulkySteps = append(bulkySteps, acp.TurnStepTrace{
+			Kind: "thinking",
+			ID:   fmt.Sprintf("th-%d", i+1),
+			Text: strings.Repeat("reasoning-chunk-", 12),
+		})
+	}
+	bulkySteps = append(bulkySteps, acp.TurnStepTrace{
+		Kind:       "text",
+		ID:         "tx-1",
+		TextOffset: 0,
+		TextLen:    12,
+	})
+	for i := 0; i < 20; i++ {
+		id := fmt.Sprintf("tc-%02d", i+1)
+		bulkyTools = append(bulkyTools, acp.TurnToolTrace{
+			ID:            id,
+			Name:          "read_file",
+			Title:         "Read " + id,
+			Kind:          "read",
+			Status:        "completed",
+			InputPreview:  strings.Repeat("i", 128),
+			OutputPreview: strings.Repeat("o", 128),
+		})
+		bulkySteps = append(bulkySteps, acp.TurnStepTrace{Kind: "tool", ID: id})
+	}
+	bulkySteps = append(bulkySteps,
+		acp.TurnStepTrace{
+			Kind:       "steer",
+			ID:         "st-1",
+			Text:       "Use pure Go.",
+			TextOffset: 12,
+		},
+		acp.TurnStepTrace{
+			Kind:       "text",
+			ID:         "tx-2",
+			TextOffset: 12,
+			TextLen:    18,
+		},
+	)
+
+	out, err := marshalCappedTurnTrace(&acp.TurnTrace{
+		V:          1,
+		TurnSeq:    7,
+		UpdateSeq:  42,
+		Phase:      "done",
+		ContextPct: 33,
+		Reasoning:  strings.Repeat("thought-", 200),
+		ToolCalls:  bulkyTools,
+		Steps:      bulkySteps,
+	}, 512)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace minimal fallback steer+text: %v", err)
+	}
+	if out == nil || len(*out) > 512 {
+		t.Fatalf("minimal fallback len=%d, want <= 512", len(*out))
+	}
+	var dec acp.TurnTrace
+	if err := json.Unmarshal([]byte(*out), &dec); err != nil {
+		t.Fatalf("unmarshal minimal fallback: %v", err)
+	}
+	if len(dec.ToolCalls) != 0 || dec.Reasoning != "" {
+		t.Fatalf("minimal fallback must drop ToolCalls and Reasoning, got tools=%d reasoning=%q", len(dec.ToolCalls), dec.Reasoning)
+	}
+	if len(dec.Steps) != 3 ||
+		dec.Steps[0] != (acp.TurnStepTrace{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 12}) ||
+		dec.Steps[1] != (acp.TurnStepTrace{Kind: "steer", ID: "st-1", Text: "Use pure Go.", TextOffset: 12}) ||
+		dec.Steps[2] != (acp.TurnStepTrace{Kind: "text", ID: "tx-2", TextOffset: 12, TextLen: 18}) {
+		t.Fatalf("minimal fallback steps = %+v, want [tx-1, st-1, tx-2]", dec.Steps)
+	}
+
+	// 2. If steer+text steps together exceed maxBytes, minimal fallback falls back to steer-only.
+	manyTextSteps := make([]acp.TurnStepTrace, 0, 50)
+	for i := 0; i < 40; i++ {
+		manyTextSteps = append(manyTextSteps, acp.TurnStepTrace{
+			Kind:       "text",
+			ID:         fmt.Sprintf("tx-%02d", i+1),
+			TextOffset: i * 5,
+			TextLen:    5,
+		})
+	}
+	manyTextSteps = append(manyTextSteps, acp.TurnStepTrace{
+		Kind:       "steer",
+		ID:         "st-keep",
+		Text:       "Steer survives text overflow.",
+		TextOffset: 200,
+	})
+	outSteerOnly, err := marshalCappedTurnTrace(&acp.TurnTrace{
+		V:         1,
+		TurnSeq:   8,
+		UpdateSeq: 50,
+		Phase:     "done",
+		Steps:     manyTextSteps,
+	}, 260)
+	if err != nil {
+		t.Fatalf("marshalCappedTurnTrace steer-only fallback: %v", err)
+	}
+	if outSteerOnly == nil || len(*outSteerOnly) > 260 {
+		t.Fatalf("steer-only fallback len=%d, want <= 260", len(*outSteerOnly))
+	}
+	var decSteerOnly acp.TurnTrace
+	if err := json.Unmarshal([]byte(*outSteerOnly), &decSteerOnly); err != nil {
+		t.Fatalf("unmarshal steer-only fallback: %v", err)
+	}
+	if len(decSteerOnly.Steps) != 1 ||
+		decSteerOnly.Steps[0] != (acp.TurnStepTrace{Kind: "steer", ID: "st-keep", Text: "Steer survives text overflow.", TextOffset: 200}) {
+		t.Fatalf("steer-only fallback steps = %+v, want [st-keep]", decSteerOnly.Steps)
+	}
+}
+
 func TestStopSessionIdempotentStateDelta(t *testing.T) {
 	env := newTestEnv(t, envConfig{})
 	sub := env.bus.Subscribe(32)
@@ -894,4 +1012,446 @@ func TestStopSessionIdempotentStateDelta(t *testing.T) {
 	if got := drainStateDeltaCount(s3.ID); got != 0 {
 		t.Fatalf("waiting_exec second stop EventBus state_delta count = %d, want 0", got)
 	}
+}
+
+type stubWarmSyncDriver struct {
+	mu       sync.Mutex
+	clock    config.Clock
+	lastUsed time.Time
+}
+
+func (d *stubWarmSyncDriver) PID() int { return 0 }
+func (d *stubWarmSyncDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *stubWarmSyncDriver) Touch() {
+	d.mu.Lock()
+	d.lastUsed = d.clock.Now()
+	d.mu.Unlock()
+}
+func (d *stubWarmSyncDriver) NewSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "warm-sync-acp-sess", nil
+}
+func (d *stubWarmSyncDriver) LoadSession(_ context.Context, p acp.DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *stubWarmSyncDriver) ForkSession(_ context.Context, _ acp.DriverSessionParams) (string, error) {
+	return "", acp.ErrForkUnsupported
+}
+func (d *stubWarmSyncDriver) Prompt(_ context.Context, _ string, _ []acp.PromptContentBlock) (acp.SessionPromptResult, error) {
+	return acp.SessionPromptResult{StopReason: "end_turn", Text: "done"}, nil
+}
+func (d *stubWarmSyncDriver) Steer(_ context.Context, _, _ string) (bool, error) { return false, nil }
+func (d *stubWarmSyncDriver) CancelSession(_ string) error                       { return nil }
+func (d *stubWarmSyncDriver) Close()                                             {}
+
+func attachStubWarmACP(t *testing.T, env *testEnv) *acp.WorkerManager {
+	t.Helper()
+	mgr := acp.NewWorkerManager(
+		acp.WithStore(env.store),
+		acp.WithBlobStore(env.blobStore),
+		acp.WithEventBus(env.bus),
+		acp.WithClock(env.clock),
+		acp.WithDriverFactory(acp.DefaultDriverKind, func(_ context.Context, _ acp.SessionConfig, limits acp.DriverLimits) (acp.EngineDriver, error) {
+			return &stubWarmSyncDriver{clock: limits.Clock, lastUsed: limits.Clock.Now()}, nil
+		}),
+	)
+	t.Cleanup(func() {
+		mgr.Shutdown(context.Background())
+	})
+	env.acpMgr = mgr
+	env.server.acp = mgr
+	env.server.fixtureMode = false
+	return mgr
+}
+
+func spawnWarmIdleSession(t *testing.T, env *testEnv, title string) sessionView {
+	t.Helper()
+	sub := env.bus.Subscribe(64)
+	defer sub.Close()
+
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              title,
+		"initial_message":    "warm up",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("create session %q status=%d body=%s", title, st, string(raw))
+	}
+	var sess sessionView
+	if err := json.Unmarshal(raw, &sess); err != nil {
+		t.Fatalf("decode session %q: %v", title, err)
+	}
+	deadline := time.NewTimer(5 * time.Second)
+	defer deadline.Stop()
+	for {
+		select {
+		case ev, ok := <-sub.C():
+			if !ok {
+				t.Fatalf("bus closed while waiting for assistant_message on %s", sess.ID)
+			}
+			if ev.SessionID == sess.ID && ev.Kind == "assistant_message" {
+				return sess
+			}
+		case <-deadline.C:
+			t.Fatalf("timed out waiting for assistant_message on %s", sess.ID)
+		}
+	}
+}
+
+func collectBusEvents(sub *notify.Subscription) []notify.Event {
+	var out []notify.Event
+	for {
+		select {
+		case ev, ok := <-sub.C():
+			if !ok {
+				return out
+			}
+			out = append(out, ev)
+		default:
+			return out
+		}
+	}
+}
+
+func decodeSessionUpdatedReason(t *testing.T, payload string) string {
+	t.Helper()
+	var body struct {
+		Reason string `json:"reason"`
+	}
+	if err := json.Unmarshal([]byte(payload), &body); err != nil {
+		t.Fatalf("unmarshal session_updated payload %q: %v", payload, err)
+	}
+	return body.Reason
+}
+
+func TestActiveSessionsSettingsUpdatedIncludesWarmWorkersOverBusAndWS(t *testing.T) {
+	subReady := make(chan struct{}, 1)
+	env := newTestEnv(t, envConfig{
+		onStreamSubscribed: func() {
+			select {
+			case subReady <- struct{}{}:
+			default:
+			}
+		},
+	})
+	mgr := attachStubWarmACP(t, env)
+
+	spawnWarmIdleSession(t, env, "Warm 1")
+	spawnWarmIdleSession(t, env, "Warm 2")
+	if got := mgr.ActiveWarmWorkers(); got != 2 {
+		t.Fatalf("ActiveWarmWorkers = %d, want 2", got)
+	}
+
+	busSub := env.bus.Subscribe(32)
+	defer busSub.Close()
+
+	wsURL := "ws" + strings.TrimPrefix(env.ts.URL, "http") + "/api/v1/stream?after_seq=0"
+	wsCtx, wsCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer wsCancel()
+	conn, resp, err := websocket.Dial(wsCtx, wsURL, nil)
+	if err != nil {
+		t.Fatalf("ws dial: %v", err)
+	}
+	if resp != nil && resp.Body != nil {
+		if cerr := resp.Body.Close(); cerr != nil {
+			t.Fatalf("close ws upgrade body: %v", cerr)
+		}
+	}
+	defer func() {
+		if cerr := conn.CloseNow(); cerr != nil {
+			t.Logf("ws close: %v", cerr)
+		}
+	}()
+	select {
+	case <-subReady:
+	case <-wsCtx.Done():
+		t.Fatalf("timed out waiting for WS subscription ready")
+	}
+
+	wsSettingsCh := make(chan streamEventFrame, 4)
+	wsReadDone := make(chan struct{})
+	go func() {
+		defer close(wsReadDone)
+		for {
+			_, data, rerr := conn.Read(wsCtx)
+			if rerr != nil {
+				return
+			}
+			var fr streamEventFrame
+			if jerr := json.Unmarshal(data, &fr); jerr != nil {
+				return
+			}
+			if fr.Kind == "settings_updated" {
+				wsSettingsCh <- fr
+			}
+		}
+	}()
+
+	type settingsUpdatedPayload struct {
+		MaxWarmWorkers *int `json:"max_warm_workers"`
+		WarmWorkers    *int `json:"warm_workers"`
+	}
+	assertPayload := func(source, rawPayload string, wantMax, wantWarm int) {
+		t.Helper()
+		var p settingsUpdatedPayload
+		if err := json.Unmarshal([]byte(rawPayload), &p); err != nil {
+			t.Fatalf("%s unmarshal settings_updated payload %q: %v", source, rawPayload, err)
+		}
+		if p.MaxWarmWorkers == nil || p.WarmWorkers == nil {
+			t.Fatalf("%s settings_updated missing fields: %s", source, rawPayload)
+		}
+		if *p.MaxWarmWorkers != wantMax || *p.WarmWorkers != wantWarm {
+			t.Fatalf("%s settings_updated = (max_warm_workers=%d, warm_workers=%d), want (%d, %d)",
+				source, *p.MaxWarmWorkers, *p.WarmWorkers, wantMax, wantWarm)
+		}
+	}
+
+	for _, tc := range []struct {
+		patchMax int
+		wantWarm int
+	}{
+		{patchMax: 4, wantWarm: 2},
+		{patchMax: 1, wantWarm: 1},
+	} {
+		st, raw := env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+			"max_warm_workers": tc.patchMax,
+		})
+		if st != http.StatusOK {
+			t.Fatalf("PATCH /api/v1/settings (%d) status=%d body=%s", tc.patchMax, st, string(raw))
+		}
+		if got := mgr.ActiveWarmWorkers(); got != tc.wantWarm {
+			t.Fatalf("ActiveWarmWorkers after max_warm_workers=%d = %d, want %d", tc.patchMax, got, tc.wantWarm)
+		}
+		var gotBus []notify.Event
+		for _, ev := range collectBusEvents(busSub) {
+			if ev.Kind == "settings_updated" {
+				gotBus = append(gotBus, ev)
+			}
+		}
+		if len(gotBus) != 1 || gotBus[0].Seq != 0 {
+			t.Fatalf("expected 1 ephemeral settings_updated on bus for max=%d, got %+v", tc.patchMax, gotBus)
+		}
+		assertPayload(fmt.Sprintf("EventBus(max=%d)", tc.patchMax), gotBus[0].Payload, tc.patchMax, tc.wantWarm)
+
+		select {
+		case fr := <-wsSettingsCh:
+			if fr.Type != "event" || fr.Seq != 0 || fr.Kind != "settings_updated" {
+				t.Fatalf("unexpected WS settings_updated frame: %+v", fr)
+			}
+			assertPayload(fmt.Sprintf("WS(max=%d)", tc.patchMax), fr.Payload, tc.patchMax, tc.wantWarm)
+		case <-wsCtx.Done():
+			t.Fatalf("timed out waiting for WS settings_updated (max=%d)", tc.patchMax)
+		}
+	}
+
+	wsCancel()
+	<-wsReadDone
+}
+
+func TestActiveSessionsMutationsEmitSessionUpdated(t *testing.T) {
+	t.Run("patch_attention_state_emits_session_updated", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		sub := env.bus.Subscribe(32)
+		defer sub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": nil,
+			"title":              "Archive Sync Test",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		_ = collectBusEvents(sub)
+
+		// Title-only PATCH must NOT emit session_updated.
+		st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sess.ID, map[string]any{
+			"title": "Renamed Only",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("PATCH title status=%d body=%s", st, string(raw))
+		}
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "session_updated" {
+				t.Fatalf("unexpected session_updated on title-only PATCH: %+v", ev)
+			}
+		}
+
+		// attention_state PATCH emits session_updated with reason="attention_state".
+		st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sess.ID, map[string]any{
+			"attention_state": "archived",
+		})
+		if st != http.StatusOK {
+			t.Fatalf("PATCH attention_state=archived status=%d body=%s", st, string(raw))
+		}
+		var matched []notify.Event
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "session_updated" {
+				matched = append(matched, ev)
+			}
+		}
+		if len(matched) != 1 {
+			t.Fatalf("expected 1 session_updated after PATCH attention_state, got %+v", matched)
+		}
+		ev := matched[0]
+		if ev.Seq != 0 || ev.SessionID != sess.ID || ev.Layer != 1 || decodeSessionUpdatedReason(t, ev.Payload) != "attention_state" {
+			t.Fatalf("unexpected session_updated event: %+v", ev)
+		}
+	})
+
+	t.Run("delete_session_emits_session_updated", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		sub := env.bus.Subscribe(32)
+		defer sub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": nil,
+			"title":              "Delete Sync Test",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		_ = collectBusEvents(sub)
+
+		st, raw = env.doJSON(http.MethodDelete, "/api/v1/sessions/"+sess.ID, nil)
+		if st != http.StatusOK {
+			t.Fatalf("DELETE session status=%d body=%s", st, string(raw))
+		}
+		var matched []notify.Event
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "session_updated" {
+				matched = append(matched, ev)
+			}
+		}
+		if len(matched) != 1 {
+			t.Fatalf("expected 1 session_updated after DELETE session, got %+v", matched)
+		}
+		ev := matched[0]
+		if ev.Seq != 0 || ev.SessionID != sess.ID || ev.Layer != 1 || decodeSessionUpdatedReason(t, ev.Payload) != "deleted" {
+			t.Fatalf("unexpected delete session_updated event: %+v", ev)
+		}
+	})
+
+	t.Run("stop_already_idle_session_emits_session_updated", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		sub := env.bus.Subscribe(32)
+		defer sub.Close()
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+			"primary_project_id": nil,
+			"title":              "Idle Stop Sync Test",
+		})
+		if st != http.StatusCreated {
+			t.Fatalf("create session status=%d body=%s", st, string(raw))
+		}
+		var sess sessionView
+		if err := json.Unmarshal(raw, &sess); err != nil {
+			t.Fatalf("decode session: %v", err)
+		}
+		_ = collectBusEvents(sub)
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/stop", map[string]any{})
+		if st != http.StatusOK {
+			t.Fatalf("POST /stop on idle session status=%d body=%s", st, string(raw))
+		}
+		var matched []notify.Event
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "state_delta" {
+				t.Fatalf("unexpected state_delta on idle stop: %+v", ev)
+			}
+			if ev.Kind == "session_updated" {
+				matched = append(matched, ev)
+			}
+		}
+		if len(matched) != 1 {
+			t.Fatalf("expected 1 session_updated after idle stop, got %+v", matched)
+		}
+		ev := matched[0]
+		if ev.Seq != 0 || ev.SessionID != sess.ID || ev.Layer != 1 || decodeSessionUpdatedReason(t, ev.Payload) != "stopped" {
+			t.Fatalf("unexpected idle stop session_updated event: %+v", ev)
+		}
+	})
+
+	t.Run("stop_all_with_warm_workers_and_zero_running_db_sessions_emits_session_updated", func(t *testing.T) {
+		env := newTestEnv(t, envConfig{})
+		mgr := attachStubWarmACP(t, env)
+
+		spawnWarmIdleSession(t, env, "Warm Idle For StopAll")
+		if got := mgr.ActiveWarmWorkers(); got != 1 {
+			t.Fatalf("ActiveWarmWorkers before stop-all = %d, want 1", got)
+		}
+		var runningInDB int
+		if err := env.store.Reader().QueryRow(
+			`SELECT COUNT(*) FROM sessions WHERE attention_state IN ('running', 'waiting_exec');`,
+		).Scan(&runningInDB); err != nil {
+			t.Fatalf("query running sessions: %v", err)
+		}
+		if runningInDB != 0 {
+			t.Fatalf("running sessions in DB before stop-all = %d, want 0", runningInDB)
+		}
+
+		st, raw := env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{
+			"arm": true,
+		})
+		if st != http.StatusAccepted {
+			t.Fatalf("arm stop-all status=%d body=%s", st, string(raw))
+		}
+		var armResp struct {
+			ConfirmToken  string `json:"confirm_token"`
+			ActiveWorkers int    `json:"active_workers"`
+		}
+		if err := json.Unmarshal(raw, &armResp); err != nil {
+			t.Fatalf("decode arm response: %v", err)
+		}
+		if armResp.ConfirmToken == "" || armResp.ActiveWorkers != 1 {
+			t.Fatalf("unexpected arm response: %+v", armResp)
+		}
+
+		sub := env.bus.Subscribe(32)
+		defer sub.Close()
+
+		st, raw = env.doJSON(http.MethodPost, "/api/v1/workers/stop-all", map[string]any{
+			"confirm_token": armResp.ConfirmToken,
+		})
+		if st != http.StatusOK {
+			t.Fatalf("confirm stop-all status=%d body=%s", st, string(raw))
+		}
+		var confirmResp struct {
+			Stopped        bool `json:"stopped"`
+			StoppedWorkers int  `json:"stopped_workers"`
+		}
+		if err := json.Unmarshal(raw, &confirmResp); err != nil {
+			t.Fatalf("decode confirm response: %v", err)
+		}
+		if !confirmResp.Stopped || confirmResp.StoppedWorkers != 1 {
+			t.Fatalf("unexpected confirm response: %+v", confirmResp)
+		}
+		if got := mgr.ActiveWarmWorkers(); got != 0 {
+			t.Fatalf("ActiveWarmWorkers after stop-all = %d, want 0", got)
+		}
+
+		var matched []notify.Event
+		for _, ev := range collectBusEvents(sub) {
+			if ev.Kind == "session_updated" {
+				matched = append(matched, ev)
+			}
+		}
+		if len(matched) != 1 {
+			t.Fatalf("expected 1 session_updated after warm-only stop-all, got %+v", matched)
+		}
+		ev := matched[0]
+		if ev.Seq != 0 || ev.SessionID != "" || ev.Layer != 1 || decodeSessionUpdatedReason(t, ev.Payload) != "stop_all" {
+			t.Fatalf("unexpected stop_all session_updated event: %+v", ev)
+		}
+	})
 }
