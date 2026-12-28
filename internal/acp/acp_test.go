@@ -9122,7 +9122,8 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 			t.Fatalf("set_config_option values after repeat xhigh = %v, want %v", gotVals, wantRepeat)
 		}
 
-		// Non-canonical invalid effort value must still fail closed with JSON-RPC -32602.
+		// Non-canonical invalid effort value must still fail closed with JSON-RPC -32602
+		// without mutating ms.cfg.Effort / ms.baselineEffort or poisoning the warm session.
 		badErr := mgr.UpdateSessionEffort(ctx, sid, "invalid-effort")
 		var rpcErr *RPCError
 		if !errors.As(badErr, &rpcErr) || rpcErr.Code != -32602 {
@@ -9131,9 +9132,55 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		if gotPID := mgr.WorkerPID(sid); gotPID != pidBefore {
 			t.Fatalf("WorkerPID changed after invalid-effort rejection: got %d, want %d", gotPID, pidBefore)
 		}
+		ms, gerr := mgr.getSession(sid)
+		if gerr != nil {
+			t.Fatalf("getSession(%s): %v", sid, gerr)
+		}
+		ms.mu.Lock()
+		gotCfgEffort := ms.cfg.Effort
+		gotBaseEffort := ms.baselineEffort
+		ms.mu.Unlock()
+		if gotCfgEffort != "xhigh" {
+			t.Fatalf("ms.cfg.Effort after invalid-effort rejection = %q, want %q", gotCfgEffort, "xhigh")
+		}
+		if gotBaseEffort != "xhigh" {
+			t.Fatalf("ms.baselineEffort after invalid-effort rejection = %q, want %q", gotBaseEffort, "xhigh")
+		}
+		if gotBase := mgr.SessionBaselineEffort(sid); gotBase != "xhigh" {
+			t.Fatalf("SessionBaselineEffort after invalid-effort rejection = %q, want %q", gotBase, "xhigh")
+		}
+		if gotEffort := mgr.CurrentSessionEffort(sid); gotEffort != "high" {
+			t.Fatalf("CurrentSessionEffort after invalid-effort rejection = %q, want %q", gotEffort, "high")
+		}
 		_, cfgCallsAfterInvalid := readCapturedCalls(t, capFile)
 		if len(cfgCallsAfterInvalid) != len(cfgCallsRepeat) {
 			t.Fatalf("invalid-effort issued unexpected set_config_option RPC: %+v", cfgCallsAfterInvalid)
+		}
+
+		// Subsequent warm RunTurn must succeed cleanly without detaching the warm worker.
+		res3, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    3,
+			UserPrompt: "warm turn after invalid-effort rejection",
+		})
+		if err != nil {
+			t.Fatalf("warm RunTurn after invalid-effort rejection failed: %v", err)
+		}
+		if res3.AssistantText != "ok" {
+			t.Fatalf("warm AssistantText after invalid-effort rejection = %q, want %q", res3.AssistantText, "ok")
+		}
+		if gotPID := mgr.WorkerPID(sid); gotPID != pidBefore {
+			t.Fatalf("WorkerPID changed on warm turn after invalid-effort rejection: got %d, want %d", gotPID, pidBefore)
+		}
+		if mgr.SessionNewCount() != 1 {
+			t.Fatalf("SessionNewCount after invalid-effort rejection = %d, want 1", mgr.SessionNewCount())
+		}
+		if gotEffort := mgr.CurrentSessionEffort(sid); gotEffort != "high" {
+			t.Fatalf("CurrentSessionEffort after Turn 3 = %q, want %q", gotEffort, "high")
+		}
+		_, cfgCallsTurn3 := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCallsTurn3), []string{"xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values after Turn 3 = %v, want %v", gotVals, wantVals)
 		}
 	})
 
@@ -9280,6 +9327,11 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		sid := "s-fixed-effort-usable"
 		mgr, capFile := registerHelperSession(t, "fixed_effort", sid, "fixed-effort-model", "xhigh")
 
+		// Before Turn 1 (no live driver attached), CurrentSessionEffort falls back to configured effort.
+		if gotCold := mgr.CurrentSessionEffort(sid); gotCold != "xhigh" {
+			t.Fatalf("cold CurrentSessionEffort = %q, want %q", gotCold, "xhigh")
+		}
+
 		res, err := mgr.RunTurn(ctx, TurnRequest{
 			SessionID:  sid,
 			TurnSeq:    1,
@@ -9296,8 +9348,8 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 			t.Fatalf("set_config_option values = %v, want %v", gotVals, wantVals)
 		}
 
-		// P2-2: Live driver CurrentEffort and captured baseline must not falsely report
-		// the rejected "xhigh" effort after every canonical rung fails with -32602.
+		// P2-2: Live driver CurrentEffort and WorkerManager.CurrentSessionEffort must not
+		// falsely report the rejected "xhigh" effort after every canonical rung fails with -32602.
 		ms, gerr := mgr.getSession(sid)
 		if gerr != nil {
 			t.Fatalf("getSession(%s): %v", sid, gerr)
@@ -9313,6 +9365,9 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		if gotLive := ei.CurrentEffort(acpSID); gotLive != "" {
 			t.Fatalf("driver.CurrentEffort = %q, want %q", gotLive, "")
 		}
+		if gotCur := mgr.CurrentSessionEffort(sid); gotCur != "" {
+			t.Fatalf("CurrentSessionEffort = %q, want %q", gotCur, "")
+		}
 
 		// Warm Turn 2 must not re-send the pruned failing RPCs.
 		if _, err := mgr.RunTurn(ctx, TurnRequest{
@@ -9321,6 +9376,9 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 			UserPrompt: "warm turn fixed effort",
 		}); err != nil {
 			t.Fatalf("warm RunTurn failed on fixed-effort model: %v", err)
+		}
+		if gotCurWarm := mgr.CurrentSessionEffort(sid); gotCurWarm != "" {
+			t.Fatalf("CurrentSessionEffort after warm turn = %q, want %q", gotCurWarm, "")
 		}
 		_, cfgCallsWarm := readCapturedCalls(t, capFile)
 		if gotVals, wantVals := effortValues(cfgCallsWarm), []string{"xhigh", "high", "medium", "low"}; !reflect.DeepEqual(gotVals, wantVals) {
@@ -9371,12 +9429,44 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		}); err != nil {
 			t.Fatalf("warm RunTurn failed: %v", err)
 		}
+		pidBefore := mgr.WorkerPID(sid)
+		if pidBefore <= 0 {
+			t.Fatalf("WorkerPID = %d, want > 0", pidBefore)
+		}
+		ms, gerr := mgr.getSession(sid)
+		if gerr != nil {
+			t.Fatalf("getSession(%s): %v", sid, gerr)
+		}
+		assertPriorMedium := func(label string) {
+			t.Helper()
+			ms.mu.Lock()
+			gotCfg := ms.cfg.Effort
+			gotBase := ms.baselineEffort
+			ms.mu.Unlock()
+			if gotCfg != "medium" {
+				t.Fatalf("%s: ms.cfg.Effort = %q, want %q", label, gotCfg, "medium")
+			}
+			if gotBase != "medium" {
+				t.Fatalf("%s: ms.baselineEffort = %q, want %q", label, gotBase, "medium")
+			}
+			if gotMgrBase := mgr.SessionBaselineEffort(sid); gotMgrBase != "medium" {
+				t.Fatalf("%s: SessionBaselineEffort = %q, want %q", label, gotMgrBase, "medium")
+			}
+			if gotCur := mgr.CurrentSessionEffort(sid); gotCur != "medium" {
+				t.Fatalf("%s: CurrentSessionEffort = %q, want %q", label, gotCur, "medium")
+			}
+			if gotPID := mgr.WorkerPID(sid); gotPID != pidBefore {
+				t.Fatalf("%s: WorkerPID = %d, want %d", label, gotPID, pidBefore)
+			}
+		}
+		assertPriorMedium("after warm Turn 1")
 
 		err := mgr.UpdateSessionEffort(ctx, sid, "xhigh")
 		var rpcErr *RPCError
 		if !errors.As(err, &rpcErr) || rpcErr.Code != -32603 {
 			t.Fatalf("UpdateSessionEffort(xhigh) err = %v, want RPCError(-32603)", err)
 		}
+		assertPriorMedium("after -32603 failure")
 		_, cfgCalls := readCapturedCalls(t, capFile)
 		if gotVals, wantVals := effortValues(cfgCalls), []string{"medium", "xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
 			t.Fatalf("set_config_option values = %v, want %v (must stop on non--32602)", gotVals, wantVals)
@@ -9386,6 +9476,32 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		cancel()
 		if cerr := mgr.UpdateSessionEffort(canceledCtx, sid, "xhigh"); !errors.Is(cerr, context.Canceled) {
 			t.Fatalf("UpdateSessionEffort(canceled) err = %v, want context.Canceled", cerr)
+		}
+		assertPriorMedium("after context.Canceled failure")
+		_, cfgCallsAfterCancel := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCallsAfterCancel), []string{"medium", "xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values after cancel = %v, want %v", gotVals, wantVals)
+		}
+
+		// Warm Turn 2 continues cleanly at prior valid effort "medium" with 0 extra RPCs.
+		res2, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    2,
+			UserPrompt: "warm turn after failed effort updates",
+		})
+		if err != nil {
+			t.Fatalf("warm RunTurn after failed effort updates failed: %v", err)
+		}
+		if res2.AssistantText != "ok" {
+			t.Fatalf("warm AssistantText = %q, want %q", res2.AssistantText, "ok")
+		}
+		if mgr.SessionNewCount() != 1 {
+			t.Fatalf("SessionNewCount = %d, want 1", mgr.SessionNewCount())
+		}
+		assertPriorMedium("after warm Turn 2")
+		_, cfgCallsWarm := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCallsWarm), []string{"medium", "xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values after warm Turn 2 = %v, want %v", gotVals, wantVals)
 		}
 	})
 }

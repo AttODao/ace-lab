@@ -1483,7 +1483,9 @@ func (m *WorkerManager) SetSessionBaselineEffort(sessionID, effort string) {
 }
 
 // CurrentSessionEffort returns the live reasoning effort reported by the session's active
-// EffortInspector driver, falling back to the configured or baseline effort.
+// EffortInspector driver when an active provider session is attached (authoritative,
+// including "" on fixed-effort models), falling back to the configured or baseline effort
+// only when no active provider session/inspector is attached.
 func (m *WorkerManager) CurrentSessionEffort(sessionID string) string {
 	if m == nil || strings.TrimSpace(sessionID) == "" {
 		return ""
@@ -1498,11 +1500,9 @@ func (m *WorkerManager) CurrentSessionEffort(sessionID string) string {
 	cfgEffort := strings.TrimSpace(ms.cfg.Effort)
 	baseEffort := strings.TrimSpace(ms.baselineEffort)
 	ms.mu.Unlock()
-	if drv != nil {
+	if drv != nil && strings.TrimSpace(acpSID) != "" {
 		if ei, ok := drv.(EffortInspector); ok {
-			if cur := strings.TrimSpace(ei.CurrentEffort(acpSID)); cur != "" {
-				return cur
-			}
+			return strings.TrimSpace(ei.CurrentEffort(acpSID))
 		}
 	}
 	if cfgEffort != "" {
@@ -1709,6 +1709,8 @@ func (m *WorkerManager) PreToolUseSessionLookup(sessionID string) (policy.Sessio
 
 // UpdateSessionEffort updates the configured effort for sessionID and, if an idle warm
 // worker implementing EffortUpdater is active, applies the change live without restarting it.
+// When an idle live EffortUpdater is attached, configured and baseline effort are committed
+// only after SetEffort succeeds.
 func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effort string) error {
 	effort = strings.TrimSpace(effort)
 	m.mu.Lock()
@@ -1718,18 +1720,21 @@ func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effo
 		return nil
 	}
 	ms.mu.Lock()
-	ms.cfg.Effort = effort
-	if effort == "" || effortLadderIndex(effort) >= 0 {
-		ms.baselineEffort = effort
-	}
 	drv := ms.driver
 	providerSID := ms.acpSessionID
 	running := ms.running
-	ms.mu.Unlock()
-	if drv == nil || running || providerSID == "" || effort == "" {
+	regGen := ms.regGen
+	eu, isUpdater := drv.(EffortUpdater)
+	if drv == nil || running || providerSID == "" || effort == "" || !isUpdater {
+		ms.cfg.Effort = effort
+		if effort == "" || effortLadderIndex(effort) >= 0 {
+			ms.baselineEffort = effort
+		}
+		ms.mu.Unlock()
 		m.mu.Unlock()
 		return nil
 	}
+	ms.mu.Unlock()
 	m.driverPins[drv]++
 	m.mu.Unlock()
 
@@ -1752,9 +1757,17 @@ func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effo
 		}
 	}()
 
-	if eu, ok := drv.(EffortUpdater); ok {
-		return eu.SetEffort(ctx, providerSID, effort)
+	if err := eu.SetEffort(ctx, providerSID, effort); err != nil {
+		return err
 	}
+	ms.mu.Lock()
+	if ms.regGen == regGen {
+		ms.cfg.Effort = effort
+		if effort == "" || effortLadderIndex(effort) >= 0 {
+			ms.baselineEffort = effort
+		}
+	}
+	ms.mu.Unlock()
 	return nil
 }
 
