@@ -33,6 +33,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/AttODao/ace-lab/internal/server"
 	"github.com/AttODao/ace-lab/internal/ship"
 	"github.com/AttODao/ace-lab/internal/web"
@@ -3366,13 +3367,233 @@ func TestDaemonSweepsStopWorkersCleanCheckpointRefsAndPublishBusEvents(t *testin
 }
 
 type stubConsolidationRunner struct {
-	calls int
+	calls  int
+	runErr error
 }
 
 func (s *stubConsolidationRunner) IsDraining() bool { return false }
 func (s *stubConsolidationRunner) RunConsolidation(_ context.Context, _ gate.ConsolidationRequest) (gate.ConsolidationReport, error) {
 	s.calls++
+	if s.runErr != nil {
+		return gate.ConsolidationReport{}, s.runErr
+	}
 	return gate.ConsolidationReport{Scope: "global"}, nil
+}
+
+type quotaCheckCall struct {
+	engineID string
+	modelID  string
+}
+
+type recordingQuotaGuard struct {
+	mu      sync.Mutex
+	calls   []quotaCheckCall
+	results map[string]quota.Status
+	errs    map[string]error
+	snaps   []quota.Status
+}
+
+func (g *recordingQuotaGuard) CheckBeforeTurn(_ context.Context, engineID, modelID string) (quota.Status, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.calls = append(g.calls, quotaCheckCall{engineID: engineID, modelID: modelID})
+	key := engineID + "|" + modelID
+	if err, ok := g.errs[key]; ok && err != nil {
+		return quota.Status{Allowed: false}, err
+	}
+	if st, ok := g.results[key]; ok {
+		return st, nil
+	}
+	return quota.Status{Allowed: false}, nil
+}
+
+func (g *recordingQuotaGuard) RecordUsage(string, int64, float64) {}
+func (g *recordingQuotaGuard) Record429(string)                   {}
+func (g *recordingQuotaGuard) Snapshot() []quota.Status {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return slices.Clone(g.snaps)
+}
+
+func (g *recordingQuotaGuard) takeCalls() []quotaCheckCall {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	out := slices.Clone(g.calls)
+	g.calls = nil
+	return out
+}
+
+func TestIdleConsolidationInProgressSkipAndAdjudicatorQuota(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+	nowUnix := int64(1790001000)
+
+	if _, _, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "idle-inprogress-and-quota-test",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      "facts.md",
+		Title:           "Pending proposal for idle consolidation",
+		Lesson:          "Verify quiet skip on ErrConsolidationInProgress and adjudicator quota routing",
+		Confidence:      "medium",
+		ProposedContent: "Verify quiet skip on ErrConsolidationInProgress and adjudicator quota routing",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       nowUnix,
+	}); err != nil {
+		t.Fatalf("InsertKnowledgeProposal: %v", err)
+	}
+
+	makeBundle := func(adjEngine, adjModel string) *config.Bundle {
+		lcfg := config.DefaultLearningConfig()
+		lcfg.AdjudicatorEngine = adjEngine
+		lcfg.AdjudicatorModel = adjModel
+		return &config.Bundle{
+			Daemon: config.DaemonConfig{
+				Quota:    config.QuotaConfig{Mode: "command"},
+				Learning: lcfg,
+			},
+			Engines: config.EnginesConfig{
+				Engines: map[string]config.EngineSpec{
+					"eng-rev":       {},
+					"eng-adj":       {},
+					"eng-cat":       {},
+					"eng-unlimited": {UnlimitedQuota: true},
+				},
+			},
+			Routing: config.RoutingConfig{
+				Roles: map[config.RoleID]config.RoleBinding{
+					config.RoleReviewer: {Engine: "eng-rev", Model: "model-rev"},
+				},
+				Models: []config.ModelCatalogEntry{
+					{Engine: "eng-cat", Model: "model-cat"},
+					{Engine: "eng-unlimited", Model: "model-cat-unlimited"},
+				},
+			},
+		}
+	}
+
+	// (a) Direct and wrapped gate.ErrConsolidationInProgress skip quietly with 0 stderr and no state mutation.
+	runner := &stubConsolidationRunner{runErr: gate.ErrConsolidationInProgress}
+	var stderrBuf bytes.Buffer
+	baseBundle := makeBundle("", "")
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: baseBundle,
+	})
+	if runner.calls != 1 || stderrBuf.Len() != 0 {
+		t.Fatalf("direct ErrConsolidationInProgress: calls=%d stderr=%q, want calls=1 stderr=\"\"", runner.calls, stderrBuf.String())
+	}
+	var savedState sleepTimeConsolidationState
+	found, err := store.LoadAppSettingJSON(ctx, consolidationStateSettingKey, &savedState)
+	if err != nil || found {
+		t.Fatalf("state after ErrConsolidationInProgress = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+
+	runner.runErr = fmt.Errorf("manual run active: %w", gate.ErrConsolidationInProgress)
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: baseBundle,
+	})
+	if runner.calls != 2 || stderrBuf.Len() != 0 {
+		t.Fatalf("wrapped ErrConsolidationInProgress: calls=%d stderr=%q, want calls=2 stderr=\"\"", runner.calls, stderrBuf.String())
+	}
+
+	// Negative control: genuine consolidation errors still log to stderr.
+	runner.runErr = errors.New("synthetic adjudicator error")
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: baseBundle,
+	})
+	if runner.calls != 3 || !strings.Contains(stderrBuf.String(), "sleep-time consolidation: synthetic adjudicator error") {
+		t.Fatalf("genuine error: calls=%d stderr=%q, want calls=3 with error logged", runner.calls, stderrBuf.String())
+	}
+
+	// (b) isAdjudicatorQuotaHealthy probes [learning] adjudicator overrides and falls back cleanly.
+	qg := &recordingQuotaGuard{
+		results: map[string]quota.Status{
+			"eng-rev|model-rev": {Allowed: false},
+			"eng-rev|model-adj": {Allowed: true},
+			"eng-cat|model-cat": {Allowed: true},
+			"eng-adj|model-adj": {Allowed: true},
+			"eng-adj|model-rev": {Allowed: true},
+		},
+	}
+	probeCases := []struct {
+		name      string
+		adjEngine string
+		adjModel  string
+		wantOK    bool
+		wantCalls []quotaCheckCall
+	}{
+		{"default_reviewer", "", "", false, []quotaCheckCall{{engineID: "eng-rev", modelID: "model-rev"}}},
+		{"model_override_reviewer_engine", "", "model-adj", true, []quotaCheckCall{{engineID: "eng-rev", modelID: "model-adj"}}},
+		{"model_override_catalog_engine", "", "model-cat", true, []quotaCheckCall{{engineID: "eng-cat", modelID: "model-cat"}}},
+		{"explicit_engine_and_model", "eng-adj", "model-adj", true, []quotaCheckCall{{engineID: "eng-adj", modelID: "model-adj"}}},
+		{"explicit_engine_reviewer_model", "eng-adj", "", true, []quotaCheckCall{{engineID: "eng-adj", modelID: "model-rev"}}},
+		{"explicit_unlimited_engine", "eng-unlimited", "model-adj", true, nil},
+		{"catalog_unlimited_engine", "", "model-cat-unlimited", true, nil},
+	}
+	for _, tc := range probeCases {
+		if got := isAdjudicatorQuotaHealthy(ctx, makeBundle(tc.adjEngine, tc.adjModel), qg); got != tc.wantOK {
+			t.Fatalf("isAdjudicatorQuotaHealthy(%s) = %v, want %v", tc.name, got, tc.wantOK)
+		}
+		if calls := qg.takeCalls(); !slices.Equal(calls, tc.wantCalls) {
+			t.Fatalf("isAdjudicatorQuotaHealthy(%s) calls = %+v, want %+v", tc.name, calls, tc.wantCalls)
+		}
+	}
+
+	// (c) End-to-end maybeRunIdleConsolidation gates on adjudicator_model quota rather than reviewer model.
+	qgGate := &recordingQuotaGuard{
+		results: map[string]quota.Status{
+			"eng-rev|model-rev": {Allowed: true},
+			"eng-rev|model-adj": {Allowed: false},
+		},
+	}
+	gateRunner := &stubConsolidationRunner{}
+	stderrBuf.Reset()
+	adjBundle := makeBundle("", "model-adj")
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:        gateRunner,
+		quotaGuard: qgGate,
+		bundle:     adjBundle,
+	})
+	if gateRunner.calls != 0 || stderrBuf.Len() != 0 {
+		t.Fatalf("denied adjudicator_model should skip consolidation: calls=%d stderr=%q", gateRunner.calls, stderrBuf.String())
+	}
+	if calls := qgGate.takeCalls(); !slices.Equal(calls, []quotaCheckCall{{engineID: "eng-rev", modelID: "model-adj"}}) {
+		t.Fatalf("idle sweep quota probe calls = %+v, want [(eng-rev, model-adj)]", calls)
+	}
+
+	qgGate.results["eng-rev|model-rev"] = quota.Status{Allowed: false}
+	qgGate.results["eng-rev|model-adj"] = quota.Status{Allowed: true}
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:        gateRunner,
+		quotaGuard: qgGate,
+		bundle:     adjBundle,
+	})
+	if gateRunner.calls != 1 || stderrBuf.Len() != 0 {
+		t.Fatalf("allowed adjudicator_model should run consolidation once: calls=%d stderr=%q", gateRunner.calls, stderrBuf.String())
+	}
+	if calls := qgGate.takeCalls(); !slices.Equal(calls, []quotaCheckCall{{engineID: "eng-rev", modelID: "model-adj"}}) {
+		t.Fatalf("idle sweep allowed quota probe calls = %+v, want [(eng-rev, model-adj)]", calls)
+	}
 }
 
 func TestIdleConsolidationGatesPendingCheckOnAutoAdjudicate(t *testing.T) {
@@ -3574,6 +3795,80 @@ func TestCtlConsolidateFlagsAndBoundsTriModal(t *testing.T) {
 		t.Fatalf("boundary request body = %+v, want {max_batches:20, project_id:\"\", dry_run:false}", bodyBound)
 	}
 
+	// (b2) --async sends "async": true and succeeds on 202 Accepted.
+	var (
+		asyncHits     atomic.Int32
+		asyncMu       sync.Mutex
+		asyncCaptured []capturedCall
+	)
+	const compactAsyncResp = `{"status":"running","job_id":"job-async-1","phase":"orient","project_id":"proj-1"}`
+	asyncSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asyncHits.Add(1)
+		rawBody, rerr := io.ReadAll(r.Body)
+		cerr := r.Body.Close()
+		if rerr != nil || cerr != nil {
+			t.Errorf("read/close async request body: read=%v close=%v", rerr, cerr)
+		}
+		asyncMu.Lock()
+		asyncCaptured = append(asyncCaptured, capturedCall{
+			method:      r.Method,
+			path:        r.URL.Path,
+			authHeader:  r.Header.Get("Authorization"),
+			contentType: r.Header.Get("Content-Type"),
+			body:        rawBody,
+		})
+		asyncMu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusAccepted)
+		if _, werr := w.Write([]byte(compactAsyncResp)); werr != nil {
+			t.Errorf("write async consolidate mock response: %v", werr)
+		}
+	}))
+	defer asyncSrv.Close()
+
+	out.Reset()
+	if err := ctlConsolidate([]string{"--addr", asyncSrv.URL, "--auth-token-file", tokenFile, "--async", "--project", "proj-1", "--max-batches", "4"}, &out); err != nil {
+		t.Fatalf("ctlConsolidate --async failed: %v", err)
+	}
+	if got := asyncHits.Load(); got != 1 {
+		t.Fatalf("asyncSrv HTTP hits = %d, want 1", got)
+	}
+	asyncMu.Lock()
+	callAsync := asyncCaptured[0]
+	asyncMu.Unlock()
+	if callAsync.method != http.MethodPost || callAsync.path != "/api/v1/ops/consolidate" || callAsync.authHeader != "Bearer ctl-consolidate-secret" || callAsync.contentType != "application/json" {
+		t.Fatalf("async request headers/route mismatch: %+v", callAsync)
+	}
+	var bodyAsync map[string]any
+	if err := json.Unmarshal(callAsync.body, &bodyAsync); err != nil {
+		t.Fatalf("decode async request body: %v (raw=%s)", err, string(callAsync.body))
+	}
+	if len(bodyAsync) != 4 || bodyAsync["async"] != true || bodyAsync["project_id"] != "proj-1" || bodyAsync["dry_run"] != false || bodyAsync["max_batches"] != float64(4) {
+		t.Fatalf("async request body = %+v, want {async:true, project_id:\"proj-1\", dry_run:false, max_batches:4}", bodyAsync)
+	}
+	wantAsyncPretty := "{\n  \"status\": \"running\",\n  \"job_id\": \"job-async-1\",\n  \"phase\": \"orient\",\n  \"project_id\": \"proj-1\"\n}\n"
+	if out.String() != wantAsyncPretty {
+		t.Fatalf("ctlConsolidate --async stdout =\n%q\nwant:\n%q", out.String(), wantAsyncPretty)
+	}
+
+	out.Reset()
+	if err := ctlConsolidate([]string{"--addr", asyncSrv.URL, "--auth-token-file", tokenFile, "--async"}, &out); err != nil {
+		t.Fatalf("bare ctlConsolidate --async failed: %v", err)
+	}
+	if got := asyncHits.Load(); got != 2 {
+		t.Fatalf("asyncSrv HTTP hits after bare --async = %d, want 2", got)
+	}
+	asyncMu.Lock()
+	callAsyncBare := asyncCaptured[1]
+	asyncMu.Unlock()
+	var bodyAsyncBare map[string]any
+	if err := json.Unmarshal(callAsyncBare.body, &bodyAsyncBare); err != nil {
+		t.Fatalf("decode bare async request body: %v (raw=%s)", err, string(callAsyncBare.body))
+	}
+	if len(bodyAsyncBare) != 3 || bodyAsyncBare["async"] != true || bodyAsyncBare["project_id"] != "" || bodyAsyncBare["dry_run"] != false {
+		t.Fatalf("bare async request body = %+v, want {async:true, project_id:\"\", dry_run:false}", bodyAsyncBare)
+	}
+
 	// (c) --timeout 80ms against an httptest handler blocked deterministically on <-r.Context().Done() (zero time.Sleep).
 	var hangHits atomic.Int32
 	hangEntered := make(chan struct{}, 1)
@@ -3626,6 +3921,7 @@ func TestCtlConsolidateFlagsAndBoundsTriModal(t *testing.T) {
 		extra   []string
 		wantErr string
 	}{
+		{"async_with_dry_run", []string{"--async", "--dry-run"}, "ctl consolidate: --async cannot be combined with --dry-run"},
 		{"max_batches_negative", []string{"--max-batches", "-1"}, "ctl consolidate: --max-batches must be between 0 and 20"},
 		{"max_batches_over_cap", []string{"--max-batches", "21"}, "ctl consolidate: --max-batches must be between 0 and 20"},
 		{"timeout_zero", []string{"--timeout", "0s"}, "ctl consolidate: --timeout must be > 0"},

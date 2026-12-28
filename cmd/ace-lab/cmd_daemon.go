@@ -500,7 +500,44 @@ type sleepTimeConsolidationState struct {
 	LastRunAt       int64 `json:"last_run_at"`
 }
 
-func isReviewerQuotaHealthy(ctx context.Context, bundle *config.Bundle, qg quota.Guard) bool {
+func resolveAdjudicatorQuotaTarget(bundle *config.Bundle) (engineID, modelID string) {
+	if bundle == nil {
+		return "", ""
+	}
+	adjEngine := strings.TrimSpace(bundle.Daemon.Learning.AdjudicatorEngine)
+	adjModel := strings.TrimSpace(bundle.Daemon.Learning.AdjudicatorModel)
+
+	revBinding, hasReviewer := bundle.Routing.Roles[config.RoleReviewer]
+	revEngine := ""
+	revModel := ""
+	if hasReviewer {
+		revEngine = strings.TrimSpace(revBinding.Engine)
+		revModel = strings.TrimSpace(revBinding.Model)
+	}
+
+	if adjEngine == "" && adjModel == "" {
+		return revEngine, revModel
+	}
+
+	engineID = adjEngine
+	modelID = adjModel
+	if engineID == "" && modelID != "" {
+		if cat, hasCat := bundle.FindModelCatalogEntry("", modelID); hasCat {
+			if catEng := strings.TrimSpace(cat.Engine); catEng != "" {
+				engineID = catEng
+			}
+		}
+	}
+	if engineID == "" {
+		engineID = revEngine
+	}
+	if modelID == "" {
+		modelID = revModel
+	}
+	return engineID, modelID
+}
+
+func isAdjudicatorQuotaHealthy(ctx context.Context, bundle *config.Bundle, qg quota.Guard) bool {
 	if qg == nil {
 		return true
 	}
@@ -508,13 +545,13 @@ func isReviewerQuotaHealthy(ctx context.Context, bundle *config.Bundle, qg quota
 		if bundle.Daemon.Quota.Mode == "unlimited" {
 			return true
 		}
-		if binding, ok := bundle.Routing.Roles[config.RoleReviewer]; ok && strings.TrimSpace(binding.Engine) != "" {
-			if engSpec, engOK := bundle.Engines.Engines[binding.Engine]; engOK && engSpec.UnlimitedQuota {
+		if engineID, modelID := resolveAdjudicatorQuotaTarget(bundle); engineID != "" {
+			if engSpec, engOK := bundle.Engines.Engines[engineID]; engOK && engSpec.UnlimitedQuota {
 				return true
 			}
 			qCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 			defer cancel()
-			st, err := qg.CheckBeforeTurn(qCtx, binding.Engine, binding.Model)
+			st, err := qg.CheckBeforeTurn(qCtx, engineID, modelID)
 			return err == nil && st.Allowed
 		}
 	}
@@ -564,7 +601,7 @@ func maybeRunIdleConsolidation(
 			return
 		}
 	}
-	if !isReviewerQuotaHealthy(ctx, d.bundle, d.quotaGuard) {
+	if !isAdjudicatorQuotaHealthy(ctx, d.bundle, d.quotaGuard) {
 		return
 	}
 
@@ -610,6 +647,9 @@ func maybeRunIdleConsolidation(
 
 	rep, cerr := d.srv.RunConsolidation(ctx, gate.ConsolidationRequest{})
 	if cerr != nil {
+		if errors.Is(cerr, gate.ErrConsolidationInProgress) {
+			return
+		}
 		if !errors.Is(cerr, context.Canceled) {
 			reportDaemonSweepError(stderr, "sleep-time consolidation: %v", cerr)
 		}

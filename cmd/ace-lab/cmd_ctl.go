@@ -538,13 +538,17 @@ func ctlConsolidate(args []string, stdout io.Writer) error {
 	fs.Var(&pluginDirs, "plugin-dir", "external drop-in plugin directory or container directory (repeatable)")
 	projectID := fs.String("project", "", "optional project ID filter")
 	dryRun := fs.Bool("dry-run", false, "preview consolidation without disk, DB, or ACP mutations")
-	timeout := fs.Duration("timeout", 600*time.Second, "HTTP request timeout for consolidation")
+	async := fs.Bool("async", false, "start consolidation asynchronously in daemon background and return immediately")
+	timeout := fs.Duration("timeout", 1800*time.Second, "HTTP request timeout for consolidation")
 	maxBatches := fs.Int("max-batches", 0, "optional maximum number of adjudication batches (0 uses server default of 5; max 20)")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		return fmt.Errorf("ctl consolidate: unexpected positional arguments: %s", strings.Join(fs.Args(), " "))
+	}
+	if *async && *dryRun {
+		return errors.New("ctl consolidate: --async cannot be combined with --dry-run")
 	}
 	if *timeout <= 0 {
 		return errors.New("ctl consolidate: --timeout must be > 0")
@@ -559,6 +563,9 @@ func ctlConsolidate(args []string, stdout io.Writer) error {
 	payload := map[string]any{
 		"project_id": strings.TrimSpace(*projectID),
 		"dry_run":    *dryRun,
+	}
+	if *async {
+		payload["async"] = true
 	}
 	if *maxBatches > 0 {
 		payload["max_batches"] = *maxBatches
