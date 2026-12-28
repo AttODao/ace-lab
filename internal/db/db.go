@@ -49,6 +49,11 @@ var (
 	ErrProposalNotFound         = errors.New("db: knowledge proposal not found")
 	ErrProposalAlreadyResolved  = errors.New("db: knowledge proposal already resolved")
 	ErrInvalidProposal          = errors.New("db: invalid knowledge proposal")
+	ErrKnowledgeItemNotFound    = errors.New("db: knowledge item not found")
+	ErrInvalidKnowledgeItem     = errors.New("db: invalid knowledge item")
+	ErrToolMacroNotFound        = errors.New("db: tool macro not found")
+	ErrInvalidToolMacro         = errors.New("db: invalid tool macro")
+	ErrInvalidToolCommandLog    = errors.New("db: invalid tool command log")
 )
 
 // Option configures Store opening behavior.
@@ -278,17 +283,17 @@ var dbMigrations = []dbMigration{
 	{
 		version: 5,
 		name:    "0005_knowledge_proposals_sources",
-		apply: func(ctx context.Context, tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, schemaV5KnowledgeProposalsSourcesSQL); err != nil {
-				return fmt.Errorf("db: apply migration v5: %w", err)
-			}
-			return nil
-		},
+		apply:   applyMigrationV5KnowledgeProposalsSources,
 	},
 	{
 		version: 6,
 		name:    "0006_projects_default_links",
 		apply:   applyMigrationV6ProjectsDefaultLinks,
+	},
+	{
+		version: 7,
+		name:    "0007_learning_loop",
+		apply:   applyMigrationV7LearningLoop,
 	},
 }
 
@@ -351,6 +356,118 @@ func applyMigrationV6ProjectsDefaultLinks(ctx context.Context, tx *sql.Tx) error
 		if _, err := tx.ExecContext(ctx, schemaV6ProjectsDefaultLinksSQL); err != nil {
 			return fmt.Errorf("db: add projects.default_linked_project_ids column: %w", err)
 		}
+	}
+	return nil
+}
+
+func applyMigrationV5KnowledgeProposalsSources(ctx context.Context, tx *sql.Tx) error {
+	var v7Count int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations WHERE version = 7;`).Scan(&v7Count); err != nil {
+		return fmt.Errorf("db: check v7 marker during v5 migration: %w", err)
+	}
+	type v7AdjRow struct {
+		id               string
+		adjudicatedBy    string
+		adjudicatedAt    sql.NullInt64
+		adjudicationJSON string
+	}
+	var savedAdj []v7AdjRow
+	if v7Count > 0 {
+		hasAdjBy, err := hasTableColumnTx(ctx, tx, "knowledge_proposals", "adjudicated_by")
+		if err != nil {
+			return err
+		}
+		hasAdjAt, err := hasTableColumnTx(ctx, tx, "knowledge_proposals", "adjudicated_at")
+		if err != nil {
+			return err
+		}
+		hasAdjJSON, err := hasTableColumnTx(ctx, tx, "knowledge_proposals", "adjudication_json")
+		if err != nil {
+			return err
+		}
+		if hasAdjBy && hasAdjAt && hasAdjJSON {
+			rows, qerr := tx.QueryContext(ctx, `SELECT id, adjudicated_by, adjudicated_at, adjudication_json FROM knowledge_proposals;`)
+			if qerr != nil {
+				return fmt.Errorf("db: snapshot v7 proposal adjudication during v5: %w", qerr)
+			}
+			for rows.Next() {
+				var r v7AdjRow
+				if serr := rows.Scan(&r.id, &r.adjudicatedBy, &r.adjudicatedAt, &r.adjudicationJSON); serr != nil {
+					cerr := rows.Close()
+					return errors.Join(fmt.Errorf("db: scan v7 proposal adjudication during v5: %w", serr), cerr)
+				}
+				savedAdj = append(savedAdj, r)
+			}
+			if rerr := rows.Err(); rerr != nil {
+				cerr := rows.Close()
+				return errors.Join(fmt.Errorf("db: iterate v7 proposal adjudication during v5: %w", rerr), cerr)
+			}
+			if cerr := rows.Close(); cerr != nil {
+				return fmt.Errorf("db: close v7 proposal adjudication rows during v5: %w", cerr)
+			}
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, schemaV5KnowledgeProposalsSourcesSQL); err != nil {
+		return fmt.Errorf("db: apply migration v5: %w", err)
+	}
+
+	if v7Count > 0 {
+		if err := ensureKnowledgeProposalsV7Columns(ctx, tx); err != nil {
+			return err
+		}
+		for _, r := range savedAdj {
+			if _, err := tx.ExecContext(ctx, `
+				UPDATE knowledge_proposals
+				SET adjudicated_by = ?, adjudicated_at = ?, adjudication_json = ?
+				WHERE id = ?;`,
+				r.adjudicatedBy, r.adjudicatedAt, r.adjudicationJSON, r.id,
+			); err != nil {
+				return fmt.Errorf("db: restore v7 proposal adjudication during v5: %w", err)
+			}
+		}
+	}
+	return nil
+}
+
+func ensureKnowledgeProposalsV7Columns(ctx context.Context, tx *sql.Tx) error {
+	alterCols := []struct {
+		name string
+		ddl  string
+	}{
+		{
+			name: "adjudicated_by",
+			ddl:  `ALTER TABLE knowledge_proposals ADD COLUMN adjudicated_by TEXT NOT NULL DEFAULT '';`,
+		},
+		{
+			name: "adjudicated_at",
+			ddl:  `ALTER TABLE knowledge_proposals ADD COLUMN adjudicated_at INTEGER;`,
+		},
+		{
+			name: "adjudication_json",
+			ddl:  `ALTER TABLE knowledge_proposals ADD COLUMN adjudication_json TEXT NOT NULL DEFAULT '{}';`,
+		},
+	}
+	for _, col := range alterCols {
+		hasCol, err := hasTableColumnTx(ctx, tx, "knowledge_proposals", col.name)
+		if err != nil {
+			return err
+		}
+		if !hasCol {
+			if _, err := tx.ExecContext(ctx, col.ddl); err != nil {
+				return fmt.Errorf("db: add knowledge_proposals.%s column: %w", col.name, err)
+			}
+		}
+	}
+	return nil
+}
+
+func applyMigrationV7LearningLoop(ctx context.Context, tx *sql.Tx) error {
+	if err := ensureKnowledgeProposalsV7Columns(ctx, tx); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, schemaV7LearningLoopSQL); err != nil {
+		return fmt.Errorf("db: apply migration v7 learning loop: %w", err)
 	}
 	return nil
 }
@@ -431,28 +548,31 @@ const (
 
 // KnowledgeProposal represents a Phase 1.5 knowledge_proposals row.
 type KnowledgeProposal struct {
-	ID              string  `json:"id"`
-	ProjectID       *string `json:"project_id"`
-	SessionID       *string `json:"session_id"`
-	SourceKind      string  `json:"source_kind"`
-	SourceDedupKey  string  `json:"source_dedup_key"`
-	Dimension       string  `json:"dimension"`
-	TargetKind      string  `json:"target_kind"`
-	TargetPath      string  `json:"target_path"`
-	Title           string  `json:"title"`
-	Cue             string  `json:"cue"`
-	Lesson          string  `json:"lesson"`
-	EvidenceJSON    string  `json:"evidence_json"`
-	Confidence      string  `json:"confidence"`
-	ProposedContent string  `json:"proposed_content"`
-	LintStatus      string  `json:"lint_status"`
-	LintReport      string  `json:"lint_report"`
-	CriticVerdict   string  `json:"critic_verdict"`
-	CriticNotes     string  `json:"critic_notes"`
-	Status          string  `json:"status"`
-	AppliedRef      *string `json:"applied_ref"`
-	CreatedAt       int64   `json:"created_at"`
-	ResolvedAt      *int64  `json:"resolved_at"`
+	ID               string  `json:"id"`
+	ProjectID        *string `json:"project_id"`
+	SessionID        *string `json:"session_id"`
+	SourceKind       string  `json:"source_kind"`
+	SourceDedupKey   string  `json:"source_dedup_key"`
+	Dimension        string  `json:"dimension"`
+	TargetKind       string  `json:"target_kind"`
+	TargetPath       string  `json:"target_path"`
+	Title            string  `json:"title"`
+	Cue              string  `json:"cue"`
+	Lesson           string  `json:"lesson"`
+	EvidenceJSON     string  `json:"evidence_json"`
+	Confidence       string  `json:"confidence"`
+	ProposedContent  string  `json:"proposed_content"`
+	LintStatus       string  `json:"lint_status"`
+	LintReport       string  `json:"lint_report"`
+	CriticVerdict    string  `json:"critic_verdict"`
+	CriticNotes      string  `json:"critic_notes"`
+	Status           string  `json:"status"`
+	AppliedRef       *string `json:"applied_ref"`
+	CreatedAt        int64   `json:"created_at"`
+	ResolvedAt       *int64  `json:"resolved_at"`
+	AdjudicatedBy    string  `json:"adjudicated_by"`
+	AdjudicatedAt    *int64  `json:"adjudicated_at"`
+	AdjudicationJSON string  `json:"adjudication_json"`
 }
 
 func isValidProposalSourceKind(v string) bool {
@@ -542,16 +662,18 @@ const knowledgeProposalSelectColumns = `
 	dimension, target_kind, target_path, title, cue, lesson,
 	evidence_json, confidence, proposed_content,
 	lint_status, lint_report, critic_verdict, critic_notes,
-	status, applied_ref, created_at, resolved_at
+	status, applied_ref, created_at, resolved_at,
+	adjudicated_by, adjudicated_at, adjudication_json
 `
 
 func scanKnowledgeProposal(sc proposalRowScanner) (KnowledgeProposal, error) {
 	var (
-		p          KnowledgeProposal
-		projectID  sql.NullString
-		sessionID  sql.NullString
-		appliedRef sql.NullString
-		resolvedAt sql.NullInt64
+		p             KnowledgeProposal
+		projectID     sql.NullString
+		sessionID     sql.NullString
+		appliedRef    sql.NullString
+		resolvedAt    sql.NullInt64
+		adjudicatedAt sql.NullInt64
 	)
 	if err := sc.Scan(
 		&p.ID, &projectID, &sessionID, &p.SourceKind, &p.SourceDedupKey,
@@ -559,6 +681,7 @@ func scanKnowledgeProposal(sc proposalRowScanner) (KnowledgeProposal, error) {
 		&p.EvidenceJSON, &p.Confidence, &p.ProposedContent,
 		&p.LintStatus, &p.LintReport, &p.CriticVerdict, &p.CriticNotes,
 		&p.Status, &appliedRef, &p.CreatedAt, &resolvedAt,
+		&p.AdjudicatedBy, &adjudicatedAt, &p.AdjudicationJSON,
 	); err != nil {
 		return KnowledgeProposal{}, err
 	}
@@ -577,6 +700,10 @@ func scanKnowledgeProposal(sc proposalRowScanner) (KnowledgeProposal, error) {
 	if resolvedAt.Valid {
 		v := resolvedAt.Int64
 		p.ResolvedAt = &v
+	}
+	if adjudicatedAt.Valid {
+		v := adjudicatedAt.Int64
+		p.AdjudicatedAt = &v
 	}
 	return p, nil
 }
@@ -614,6 +741,13 @@ func (s *Store) InsertKnowledgeProposal(ctx context.Context, p KnowledgeProposal
 		evidenceJSON = "{}"
 	} else if !json.Valid([]byte(evidenceJSON)) {
 		return false, "", fmt.Errorf("%w: invalid evidence_json", ErrInvalidProposal)
+	}
+
+	adjudicationJSON := p.AdjudicationJSON
+	if strings.TrimSpace(adjudicationJSON) == "" {
+		adjudicationJSON = "{}"
+	} else if !json.Valid([]byte(adjudicationJSON)) {
+		return false, "", fmt.Errorf("%w: invalid adjudication_json", ErrInvalidProposal)
 	}
 
 	confidence := p.Confidence
@@ -670,8 +804,9 @@ func (s *Store) InsertKnowledgeProposal(ctx context.Context, p KnowledgeProposal
 			dimension, target_kind, target_path, title, cue, lesson,
 			evidence_json, confidence, proposed_content,
 			lint_status, lint_report, critic_verdict, critic_notes,
-			status, applied_ref, created_at, resolved_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			status, applied_ref, created_at, resolved_at,
+			adjudicated_by, adjudicated_at, adjudication_json
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(source_dedup_key) DO NOTHING;`,
 		proposalID,
 		nullableTrimmedString(p.ProjectID),
@@ -695,6 +830,9 @@ func (s *Store) InsertKnowledgeProposal(ctx context.Context, p KnowledgeProposal
 		nullableTrimmedString(p.AppliedRef),
 		createdAt,
 		nullableInt64(p.ResolvedAt),
+		p.AdjudicatedBy,
+		nullableInt64(p.AdjudicatedAt),
+		adjudicationJSON,
 	)
 	if err != nil {
 		return false, "", fmt.Errorf("db: insert knowledge_proposal: %w", err)
@@ -1277,4 +1415,1386 @@ func (s *Store) ReadAttachmentBlob(ctx context.Context, sha256Hex string) (mimeT
 		return "", nil, fmt.Errorf("db: get attachment blob %s: %w", norm, err)
 	}
 	return mimeType, data, nil
+}
+
+const (
+	defaultKnowledgeItemListLimit = 200
+	maxKnowledgeItemListLimit     = 1000
+	defaultToolCommandListLimit   = 500
+	maxToolCommandListLimit       = 5000
+	toolCommandChunkSize          = 500
+)
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
+}
+
+// KnowledgeItem represents a row in the v7 knowledge_items table.
+type KnowledgeItem struct {
+	ID                 string  `json:"id"`
+	Scope              string  `json:"scope"`
+	ProjectID          *string `json:"project_id"`
+	ItemKind           string  `json:"item_kind"`
+	Origin             string  `json:"origin"`
+	SourceProposalID   *string `json:"source_proposal_id"`
+	StorageRef         string  `json:"storage_ref"`
+	ContentSHA256      string  `json:"content_sha256"`
+	Title              string  `json:"title"`
+	Content            string  `json:"content"`
+	CueOrPathsJSON     string  `json:"cue_or_paths_json"`
+	AnchorTokensJSON   string  `json:"anchor_tokens_json"`
+	Pinned             bool    `json:"pinned"`
+	Status             string  `json:"status"`
+	CreatedEpoch       int64   `json:"created_epoch"`
+	LastInjectedEpoch  int64   `json:"last_injected_epoch"`
+	LastHitEpoch       int64   `json:"last_hit_epoch"`
+	OpportunityCount   int64   `json:"opportunity_count"`
+	LastHitOpportunity int64   `json:"last_hit_opportunity"`
+	InjectCount        int64   `json:"inject_count"`
+	HitCount           int64   `json:"hit_count"`
+	HelpfulCount       int64   `json:"helpful_count"`
+	HarmfulCount       int64   `json:"harmful_count"`
+	ArchiveReason      string  `json:"archive_reason"`
+	CreatedAt          int64   `json:"created_at"`
+	UpdatedAt          int64   `json:"updated_at"`
+	ArchivedAt         *int64  `json:"archived_at"`
+}
+
+// ToolMacro represents a row in the v7 tool_macros table.
+type ToolMacro struct {
+	ID                string  `json:"id"`
+	Scope             string  `json:"scope"`
+	ProjectID         *string `json:"project_id"`
+	Name              string  `json:"name"`
+	Description       string  `json:"description"`
+	Runner            string  `json:"runner"`
+	ReadOnly          bool    `json:"read_only"`
+	ParamsSchemaJSON  string  `json:"params_schema_json"`
+	StepsJSON         string  `json:"steps_json"`
+	FingerprintSHA256 string  `json:"fingerprint_sha256"`
+	Status            string  `json:"status"`
+	Pinned            bool    `json:"pinned"`
+	CreatedEpoch      int64   `json:"created_epoch"`
+	LastUsedEpoch     int64   `json:"last_used_epoch"`
+	RunCount          int64   `json:"run_count"`
+	SuccessCount      int64   `json:"success_count"`
+	FailCount         int64   `json:"fail_count"`
+	CreatedAt         int64   `json:"created_at"`
+	UpdatedAt         int64   `json:"updated_at"`
+}
+
+// ToolCommandLogEntry represents a row in the v7 tool_command_log table.
+type ToolCommandLogEntry struct {
+	ID           int64   `json:"id"`
+	SessionID    string  `json:"session_id"`
+	ProjectID    *string `json:"project_id"`
+	TurnSeq      int     `json:"turn_seq"`
+	Runner       string  `json:"runner"`
+	CommandText  string  `json:"command_text"`
+	StructuralFP string  `json:"structural_fp"`
+	IsError      bool    `json:"is_error"`
+	MinedAt      *int64  `json:"mined_at"`
+	CreatedAt    int64   `json:"created_at"`
+}
+
+func isValidKnowledgeItemKind(v string) bool {
+	switch v {
+	case "always_on_fact", "path_gated_fact", "always_on_rule", "path_gated_rule", "skill", "tool_macro":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidKnowledgeItemOrigin(v string) bool {
+	switch v {
+	case "manual", "config", "human_approved", "auto_adjudicated", "auto_macro":
+		return true
+	default:
+		return false
+	}
+}
+
+func isValidKnowledgeItemStatus(v string) bool {
+	return v == "active" || v == "archived"
+}
+
+func isValidToolRunner(v string) bool {
+	return v == "shell" || v == "exec"
+}
+
+func isValidToolMacroStatus(v string) bool {
+	return v == "active" || v == "archived"
+}
+
+// AdvanceActivityEpoch atomically increments the activity epoch for scope by delta
+// (creating the row at epoch = delta if missing) and returns the new epoch.
+func (s *Store) AdvanceActivityEpoch(ctx context.Context, scope string, delta int64, nowUnix int64) (epoch int64, retErr error) {
+	sc := strings.TrimSpace(scope)
+	if sc == "" {
+		return 0, errors.New("db: empty activity epoch scope")
+	}
+	if delta < 0 {
+		return 0, fmt.Errorf("db: negative activity epoch delta %d", delta)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("db: begin AdvanceActivityEpoch tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO activity_epochs(scope, epoch, updated_at)
+		VALUES (?, ?, ?)
+		ON CONFLICT(scope) DO UPDATE SET
+			epoch = activity_epochs.epoch + excluded.epoch,
+			updated_at = excluded.updated_at;`,
+		sc, delta, nowUnix,
+	); err != nil {
+		return 0, fmt.Errorf("db: advance activity_epochs %q: %w", sc, err)
+	}
+	if err := tx.QueryRowContext(ctx, `SELECT epoch FROM activity_epochs WHERE scope = ?;`, sc).Scan(&epoch); err != nil {
+		return 0, fmt.Errorf("db: read advanced activity_epochs %q: %w", sc, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("db: commit AdvanceActivityEpoch tx: %w", err)
+	}
+	return epoch, nil
+}
+
+// GetActivityEpoch returns the current activity epoch for scope from the read-only pool,
+// or 0 if no row exists yet.
+func (s *Store) GetActivityEpoch(ctx context.Context, scope string) (int64, error) {
+	sc := strings.TrimSpace(scope)
+	if sc == "" {
+		return 0, errors.New("db: empty activity epoch scope")
+	}
+	var epoch int64
+	err := s.reader.QueryRowContext(ctx, `SELECT epoch FROM activity_epochs WHERE scope = ?;`, sc).Scan(&epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("db: get activity_epochs %q: %w", sc, err)
+	}
+	return epoch, nil
+}
+
+// RecordProposalAdjudication validates status and criticVerdict and performs an atomic
+// CAS update on a pending knowledge_proposals row.
+func (s *Store) RecordProposalAdjudication(ctx context.Context, id, status, criticVerdict, adjudicatedBy, adjudicationJSON string, adjudicatedAt int64) (retErr error) {
+	propID := strings.TrimSpace(id)
+	if propID == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidProposal)
+	}
+	if !isValidProposalStatus(status) {
+		return fmt.Errorf("%w: invalid status %q", ErrInvalidProposal, status)
+	}
+	if !isValidProposalCriticVerdict(criticVerdict) {
+		return fmt.Errorf("%w: invalid critic_verdict %q", ErrInvalidProposal, criticVerdict)
+	}
+	adjJSON := adjudicationJSON
+	if strings.TrimSpace(adjJSON) == "" {
+		adjJSON = "{}"
+	} else if !json.Valid([]byte(adjJSON)) {
+		return fmt.Errorf("%w: invalid adjudication_json", ErrInvalidProposal)
+	}
+	if adjudicatedAt == 0 && s.clock != nil {
+		adjudicatedAt = s.clock.Now().Unix()
+	}
+
+	var resolvedAt sql.NullInt64
+	if status != "pending" {
+		resolvedAt = sql.NullInt64{Int64: adjudicatedAt, Valid: true}
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin RecordProposalAdjudication tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_proposals
+		SET status = ?,
+		    critic_verdict = ?,
+		    adjudicated_by = ?,
+		    adjudicated_at = ?,
+		    adjudication_json = ?,
+		    resolved_at = ?
+		WHERE id = ? AND status = 'pending';`,
+		status, criticVerdict, adjudicatedBy, adjudicatedAt, adjJSON, resolvedAt, propID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: record proposal adjudication %s: %w", propID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: record proposal adjudication rows affected: %w", err)
+	}
+	if n == 0 {
+		var currentStatus string
+		qerr := tx.QueryRowContext(ctx, `SELECT status FROM knowledge_proposals WHERE id = ?;`, propID).Scan(&currentStatus)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrProposalNotFound, propID)
+		}
+		if qerr != nil {
+			return fmt.Errorf("db: inspect knowledge_proposal status %s: %w", propID, qerr)
+		}
+		return fmt.Errorf("%w: status=%s expected=pending", ErrProposalAlreadyResolved, currentStatus)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit RecordProposalAdjudication tx: %w", err)
+	}
+	return nil
+}
+
+// ListUnadjudicatedProposals returns pending knowledge proposals that have never been
+// adjudicated (adjudicated_at IS NULL) or were deferred due to a dirty worktree with
+// critic_verdict = 'pass' and retry_after_unix <= nowUnix.
+func (s *Store) ListUnadjudicatedProposals(ctx context.Context, projectID string, limit int, nowUnix int64) ([]KnowledgeProposal, error) {
+	if limit <= 0 {
+		limit = defaultProposalListLimit
+	} else if limit > maxProposalListLimit {
+		limit = maxProposalListLimit
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	const unadjudicatedWhere = `
+		status = 'pending'
+		AND (
+			adjudicated_at IS NULL
+			OR (
+				critic_verdict = 'pass'
+				AND CASE WHEN json_valid(adjudication_json) THEN json_extract(adjudication_json, '$.outcome') END = 'defer_dirty_worktree'
+				AND CASE WHEN json_valid(adjudication_json) THEN json_type(adjudication_json, '$.retry_after_unix') END IN ('integer', 'real')
+				AND CASE WHEN json_valid(adjudication_json) THEN json_extract(adjudication_json, '$.retry_after_unix') END <= ?
+			)
+		)`
+
+	proj := strings.TrimSpace(projectID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if proj == "" {
+		rows, err = s.reader.QueryContext(ctx,
+			`SELECT `+knowledgeProposalSelectColumns+`
+			 FROM knowledge_proposals
+			 WHERE `+unadjudicatedWhere+`
+			 ORDER BY created_at ASC, id ASC
+			 LIMIT ?;`,
+			nowUnix, limit,
+		)
+	} else {
+		rows, err = s.reader.QueryContext(ctx,
+			`SELECT `+knowledgeProposalSelectColumns+`
+			 FROM knowledge_proposals
+			 WHERE project_id = ? AND `+unadjudicatedWhere+`
+			 ORDER BY created_at ASC, id ASC
+			 LIMIT ?;`,
+			proj, nowUnix, limit,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: list unadjudicated knowledge_proposals: %w", err)
+	}
+
+	out := make([]KnowledgeProposal, 0)
+	for rows.Next() {
+		p, serr := scanKnowledgeProposal(rows)
+		if serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan unadjudicated knowledge_proposals: %w", serr), cerr)
+		}
+		out = append(out, p)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate unadjudicated knowledge_proposals: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close unadjudicated knowledge_proposals rows: %w", cerr)
+	}
+	return out, nil
+}
+
+const knowledgeItemSelectColumns = `
+	id, scope, project_id, item_kind, origin, source_proposal_id,
+	storage_ref, content_sha256, title, content, cue_or_paths_json,
+	anchor_tokens_json, pinned, status, created_epoch, last_injected_epoch,
+	last_hit_epoch, opportunity_count, last_hit_opportunity, inject_count,
+	hit_count, helpful_count, harmful_count, archive_reason,
+	created_at, updated_at, archived_at
+`
+
+func scanKnowledgeItem(sc proposalRowScanner) (KnowledgeItem, error) {
+	var (
+		item             KnowledgeItem
+		projectID        sql.NullString
+		sourceProposalID sql.NullString
+		pinnedInt        int
+		archivedAt       sql.NullInt64
+	)
+	if err := sc.Scan(
+		&item.ID, &item.Scope, &projectID, &item.ItemKind, &item.Origin, &sourceProposalID,
+		&item.StorageRef, &item.ContentSHA256, &item.Title, &item.Content, &item.CueOrPathsJSON,
+		&item.AnchorTokensJSON, &pinnedInt, &item.Status, &item.CreatedEpoch, &item.LastInjectedEpoch,
+		&item.LastHitEpoch, &item.OpportunityCount, &item.LastHitOpportunity, &item.InjectCount,
+		&item.HitCount, &item.HelpfulCount, &item.HarmfulCount, &item.ArchiveReason,
+		&item.CreatedAt, &item.UpdatedAt, &archivedAt,
+	); err != nil {
+		return KnowledgeItem{}, err
+	}
+	item.Pinned = pinnedInt != 0
+	if projectID.Valid {
+		v := projectID.String
+		item.ProjectID = &v
+	}
+	if sourceProposalID.Valid {
+		v := sourceProposalID.String
+		item.SourceProposalID = &v
+	}
+	if archivedAt.Valid {
+		v := archivedAt.Int64
+		item.ArchivedAt = &v
+	}
+	return item, nil
+}
+
+// UpsertKnowledgeItem validates and inserts or updates a knowledge_items row atomically.
+func (s *Store) UpsertKnowledgeItem(ctx context.Context, item KnowledgeItem) (retErr error) {
+	id := strings.TrimSpace(item.ID)
+	if id == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidKnowledgeItem)
+	}
+	scope := strings.TrimSpace(item.Scope)
+	if scope == "" {
+		return fmt.Errorf("%w: empty scope", ErrInvalidKnowledgeItem)
+	}
+	if !isValidKnowledgeItemKind(item.ItemKind) {
+		return fmt.Errorf("%w: invalid item_kind %q", ErrInvalidKnowledgeItem, item.ItemKind)
+	}
+	if !isValidKnowledgeItemOrigin(item.Origin) {
+		return fmt.Errorf("%w: invalid origin %q", ErrInvalidKnowledgeItem, item.Origin)
+	}
+	if strings.TrimSpace(item.ContentSHA256) == "" {
+		return fmt.Errorf("%w: empty content_sha256", ErrInvalidKnowledgeItem)
+	}
+	status := item.Status
+	if status == "" {
+		status = "active"
+	}
+	if !isValidKnowledgeItemStatus(status) {
+		return fmt.Errorf("%w: invalid status %q", ErrInvalidKnowledgeItem, status)
+	}
+	cueOrPathsJSON := item.CueOrPathsJSON
+	if strings.TrimSpace(cueOrPathsJSON) == "" {
+		cueOrPathsJSON = "[]"
+	} else if !json.Valid([]byte(cueOrPathsJSON)) {
+		return fmt.Errorf("%w: invalid cue_or_paths_json", ErrInvalidKnowledgeItem)
+	}
+	anchorTokensJSON := item.AnchorTokensJSON
+	if strings.TrimSpace(anchorTokensJSON) == "" {
+		anchorTokensJSON = "[]"
+	} else if !json.Valid([]byte(anchorTokensJSON)) {
+		return fmt.Errorf("%w: invalid anchor_tokens_json", ErrInvalidKnowledgeItem)
+	}
+
+	var nowUnix int64
+	if s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+	createdAt := item.CreatedAt
+	if createdAt == 0 {
+		createdAt = nowUnix
+	}
+	updatedAt := item.UpdatedAt
+	if updatedAt == 0 {
+		updatedAt = createdAt
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin UpsertKnowledgeItem tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO knowledge_items (
+			id, scope, project_id, item_kind, origin, source_proposal_id,
+			storage_ref, content_sha256, title, content, cue_or_paths_json,
+			anchor_tokens_json, pinned, status, created_epoch, last_injected_epoch,
+			last_hit_epoch, opportunity_count, last_hit_opportunity, inject_count,
+			hit_count, helpful_count, harmful_count, archive_reason,
+			created_at, updated_at, archived_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			scope = excluded.scope,
+			project_id = excluded.project_id,
+			item_kind = excluded.item_kind,
+			origin = excluded.origin,
+			source_proposal_id = excluded.source_proposal_id,
+			storage_ref = excluded.storage_ref,
+			content_sha256 = excluded.content_sha256,
+			title = excluded.title,
+			content = excluded.content,
+			cue_or_paths_json = excluded.cue_or_paths_json,
+			anchor_tokens_json = excluded.anchor_tokens_json,
+			pinned = excluded.pinned,
+			status = excluded.status,
+			created_epoch = CASE WHEN knowledge_items.created_epoch > 0 THEN knowledge_items.created_epoch ELSE excluded.created_epoch END,
+			last_injected_epoch = MAX(knowledge_items.last_injected_epoch, excluded.last_injected_epoch),
+			last_hit_epoch = MAX(knowledge_items.last_hit_epoch, excluded.last_hit_epoch),
+			opportunity_count = MAX(knowledge_items.opportunity_count, excluded.opportunity_count),
+			last_hit_opportunity = MAX(knowledge_items.last_hit_opportunity, excluded.last_hit_opportunity),
+			inject_count = MAX(knowledge_items.inject_count, excluded.inject_count),
+			hit_count = MAX(knowledge_items.hit_count, excluded.hit_count),
+			helpful_count = MAX(knowledge_items.helpful_count, excluded.helpful_count),
+			harmful_count = MAX(knowledge_items.harmful_count, excluded.harmful_count),
+			archive_reason = excluded.archive_reason,
+			updated_at = excluded.updated_at,
+			archived_at = excluded.archived_at;`,
+		id, scope, nullableTrimmedString(item.ProjectID), item.ItemKind, item.Origin,
+		nullableTrimmedString(item.SourceProposalID), item.StorageRef, item.ContentSHA256,
+		item.Title, item.Content, cueOrPathsJSON, anchorTokensJSON,
+		boolToInt(item.Pinned), status, item.CreatedEpoch, item.LastInjectedEpoch,
+		item.LastHitEpoch, item.OpportunityCount, item.LastHitOpportunity, item.InjectCount,
+		item.HitCount, item.HelpfulCount, item.HarmfulCount, item.ArchiveReason,
+		createdAt, updatedAt, nullableInt64(item.ArchivedAt),
+	); err != nil {
+		return fmt.Errorf("db: upsert knowledge_item %s: %w", id, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit UpsertKnowledgeItem tx: %w", err)
+	}
+	return nil
+}
+
+// GetKnowledgeItem fetches a single knowledge_items row by ID from the read-only pool.
+func (s *Store) GetKnowledgeItem(ctx context.Context, id string) (KnowledgeItem, error) {
+	row := s.reader.QueryRowContext(ctx,
+		`SELECT `+knowledgeItemSelectColumns+` FROM knowledge_items WHERE id = ?;`,
+		id,
+	)
+	item, err := scanKnowledgeItem(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return KnowledgeItem{}, fmt.Errorf("%w: %s", ErrKnowledgeItemNotFound, id)
+	}
+	if err != nil {
+		return KnowledgeItem{}, fmt.Errorf("db: get knowledge_item %s: %w", id, err)
+	}
+	return item, nil
+}
+
+// ListKnowledgeItems lists knowledge_items from the read-only pool, optionally filtered by scope and status.
+func (s *Store) ListKnowledgeItems(ctx context.Context, scope, status string, limit int) ([]KnowledgeItem, error) {
+	sc := strings.TrimSpace(scope)
+	st := strings.TrimSpace(status)
+	if st != "" && !isValidKnowledgeItemStatus(st) {
+		return nil, fmt.Errorf("%w: invalid status filter %q", ErrInvalidKnowledgeItem, st)
+	}
+	if limit <= 0 {
+		limit = defaultKnowledgeItemListLimit
+	} else if limit > maxKnowledgeItemListLimit {
+		limit = maxKnowledgeItemListLimit
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+	if sc != "" {
+		clauses = append(clauses, "scope = ?")
+		args = append(args, sc)
+	}
+	if st != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, st)
+	}
+	query := `SELECT ` + knowledgeItemSelectColumns + ` FROM knowledge_items`
+	if len(clauses) > 0 {
+		query += ` WHERE ` + strings.Join(clauses, " AND ")
+	}
+	query += ` ORDER BY pinned DESC, updated_at DESC, id ASC LIMIT ?;`
+	args = append(args, limit)
+
+	rows, err := s.reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("db: list knowledge_items: %w", err)
+	}
+
+	out := make([]KnowledgeItem, 0)
+	for rows.Next() {
+		item, serr := scanKnowledgeItem(rows)
+		if serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan knowledge_items: %w", serr), cerr)
+		}
+		out = append(out, item)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate knowledge_items: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close knowledge_items rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// RecordKnowledgeItemUsage atomically increments usage counters and updates epoch/opportunity
+// high-water marks on a knowledge_items row.
+func (s *Store) RecordKnowledgeItemUsage(ctx context.Context, id string, curEpoch int64, injected, opportunity, hit, helpful, harmful bool, nowUnix int64) (retErr error) {
+	itemID := strings.TrimSpace(id)
+	if itemID == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidKnowledgeItem)
+	}
+	if curEpoch < 0 {
+		return fmt.Errorf("%w: negative curEpoch %d", ErrInvalidKnowledgeItem, curEpoch)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	injInc := boolToInt(injected)
+	oppInc := boolToInt(opportunity)
+	hitInc := boolToInt(hit)
+	helpInc := boolToInt(helpful)
+	harmInc := boolToInt(harmful)
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin RecordKnowledgeItemUsage tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_items
+		SET inject_count = inject_count + ?,
+		    opportunity_count = opportunity_count + ?,
+		    hit_count = hit_count + ?,
+		    helpful_count = helpful_count + ?,
+		    harmful_count = harmful_count + ?,
+		    last_injected_epoch = CASE WHEN ? = 1 THEN MAX(last_injected_epoch, ?) ELSE last_injected_epoch END,
+		    last_hit_epoch = CASE WHEN ? = 1 THEN MAX(last_hit_epoch, ?) ELSE last_hit_epoch END,
+		    last_hit_opportunity = CASE WHEN ? = 1 THEN (opportunity_count + ?) ELSE last_hit_opportunity END,
+		    updated_at = ?
+		WHERE id = ?;`,
+		injInc, oppInc, hitInc, helpInc, harmInc,
+		injInc, curEpoch,
+		hitInc, curEpoch,
+		hitInc, oppInc,
+		nowUnix, itemID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: record knowledge_item usage %s: %w", itemID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: record knowledge_item usage rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrKnowledgeItemNotFound, itemID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit RecordKnowledgeItemUsage tx: %w", err)
+	}
+	return nil
+}
+
+// SetKnowledgeItemPinned updates the pinned flag on a knowledge_items row.
+func (s *Store) SetKnowledgeItemPinned(ctx context.Context, id string, pinned bool, nowUnix int64) (retErr error) {
+	itemID := strings.TrimSpace(id)
+	if itemID == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidKnowledgeItem)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin SetKnowledgeItemPinned tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_items
+		SET pinned = ?, updated_at = ?
+		WHERE id = ?;`,
+		boolToInt(pinned), nowUnix, itemID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: set knowledge_item pinned %s: %w", itemID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: set knowledge_item pinned rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrKnowledgeItemNotFound, itemID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit SetKnowledgeItemPinned tx: %w", err)
+	}
+	return nil
+}
+
+// ArchiveKnowledgeItem transitions a knowledge_items row to archived with reason and archived_at.
+func (s *Store) ArchiveKnowledgeItem(ctx context.Context, id, reason string, nowUnix int64) (retErr error) {
+	itemID := strings.TrimSpace(id)
+	if itemID == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidKnowledgeItem)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin ArchiveKnowledgeItem tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_items
+		SET status = 'archived',
+		    archive_reason = ?,
+		    archived_at = ?,
+		    updated_at = ?
+		WHERE id = ?;`,
+		reason, nowUnix, nowUnix, itemID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: archive knowledge_item %s: %w", itemID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: archive knowledge_item rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrKnowledgeItemNotFound, itemID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit ArchiveKnowledgeItem tx: %w", err)
+	}
+	return nil
+}
+
+// RestoreKnowledgeItem restores an archived knowledge_items row to active and refreshes
+// its activity baseline at curEpoch so it receives a fresh grace window.
+func (s *Store) RestoreKnowledgeItem(ctx context.Context, id string, curEpoch int64, nowUnix int64) (retErr error) {
+	itemID := strings.TrimSpace(id)
+	if itemID == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidKnowledgeItem)
+	}
+	if curEpoch < 0 {
+		return fmt.Errorf("%w: negative curEpoch %d", ErrInvalidKnowledgeItem, curEpoch)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin RestoreKnowledgeItem tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE knowledge_items
+		SET status = 'active',
+		    archive_reason = '',
+		    archived_at = NULL,
+		    last_hit_epoch = MAX(last_hit_epoch, ?),
+		    last_hit_opportunity = opportunity_count,
+		    harmful_count = 0,
+		    updated_at = ?
+		WHERE id = ?;`,
+		curEpoch, nowUnix, itemID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: restore knowledge_item %s: %w", itemID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: restore knowledge_item rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrKnowledgeItemNotFound, itemID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit RestoreKnowledgeItem tx: %w", err)
+	}
+	return nil
+}
+
+// ListStaleKnowledgeItems returns active, unpinned auto-origin knowledge items that are either
+// idle past idleEpochs (opportunity-based for path-gated items, epoch-based for non-path-gated items)
+// or net-harmful (harmful_count >= 3 AND harmful_count > helpful_count).
+func (s *Store) ListStaleKnowledgeItems(ctx context.Context, scope string, curEpoch int64, idleEpochs int) ([]KnowledgeItem, error) {
+	if curEpoch < 0 {
+		return nil, fmt.Errorf("%w: negative curEpoch %d", ErrInvalidKnowledgeItem, curEpoch)
+	}
+	const staleWhere = `
+		status = 'active'
+		AND pinned = 0
+		AND origin IN ('auto_adjudicated', 'auto_macro')
+		AND (
+			(harmful_count >= 3 AND harmful_count > helpful_count)
+			OR (
+				? > 0
+				AND (
+					(item_kind IN ('path_gated_rule', 'path_gated_fact') AND (opportunity_count - last_hit_opportunity) >= ?)
+					OR (
+						item_kind IN ('always_on_fact', 'tool_macro', 'always_on_rule', 'skill')
+						AND (? - CASE WHEN created_epoch >= last_hit_epoch THEN created_epoch ELSE last_hit_epoch END) >= ?
+					)
+				)
+			)
+		)`
+
+	sc := strings.TrimSpace(scope)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if sc == "" {
+		rows, err = s.reader.QueryContext(ctx,
+			`SELECT `+knowledgeItemSelectColumns+`
+			 FROM knowledge_items
+			 WHERE `+staleWhere+`
+			 ORDER BY updated_at ASC, id ASC;`,
+			idleEpochs, idleEpochs, curEpoch, idleEpochs,
+		)
+	} else {
+		rows, err = s.reader.QueryContext(ctx,
+			`SELECT `+knowledgeItemSelectColumns+`
+			 FROM knowledge_items
+			 WHERE scope = ? AND `+staleWhere+`
+			 ORDER BY updated_at ASC, id ASC;`,
+			sc, idleEpochs, idleEpochs, curEpoch, idleEpochs,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: list stale knowledge_items: %w", err)
+	}
+
+	out := make([]KnowledgeItem, 0)
+	for rows.Next() {
+		item, serr := scanKnowledgeItem(rows)
+		if serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan stale knowledge_items: %w", serr), cerr)
+		}
+		out = append(out, item)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate stale knowledge_items: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close stale knowledge_items rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// PurgeExpiredArchivedKnowledgeItems hard-deletes unpinned archived knowledge_items whose
+// elapsed activity epochs since last activity reach or exceed hardGCEpochs.
+func (s *Store) PurgeExpiredArchivedKnowledgeItems(ctx context.Context, scope string, curEpoch int64, hardGCEpochs int) (deleted int64, retErr error) {
+	if curEpoch < 0 {
+		return 0, fmt.Errorf("%w: negative curEpoch %d", ErrInvalidKnowledgeItem, curEpoch)
+	}
+	if hardGCEpochs <= 0 {
+		return 0, nil
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("db: begin PurgeExpiredArchivedKnowledgeItems tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	const gcWhere = `
+		status = 'archived'
+		AND pinned = 0
+		AND (? - MAX(created_epoch, last_injected_epoch, last_hit_epoch)) >= ?`
+
+	sc := strings.TrimSpace(scope)
+	var res sql.Result
+	if sc == "" {
+		res, err = tx.ExecContext(ctx, `DELETE FROM knowledge_items WHERE `+gcWhere+`;`, curEpoch, hardGCEpochs)
+	} else {
+		res, err = tx.ExecContext(ctx, `DELETE FROM knowledge_items WHERE scope = ? AND `+gcWhere+`;`, sc, curEpoch, hardGCEpochs)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("db: purge expired archived knowledge_items: %w", err)
+	}
+	deleted, err = res.RowsAffected()
+	if err != nil {
+		return 0, fmt.Errorf("db: purge expired archived knowledge_items rows affected: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, fmt.Errorf("db: commit PurgeExpiredArchivedKnowledgeItems tx: %w", err)
+	}
+	return deleted, nil
+}
+
+const toolMacroSelectColumns = `
+	id, scope, project_id, name, description, runner, read_only,
+	params_schema_json, steps_json, fingerprint_sha256, status, pinned,
+	created_epoch, last_used_epoch, run_count, success_count, fail_count,
+	created_at, updated_at
+`
+
+func scanToolMacro(sc proposalRowScanner) (ToolMacro, error) {
+	var (
+		m           ToolMacro
+		projectID   sql.NullString
+		readOnlyInt int
+		pinnedInt   int
+	)
+	if err := sc.Scan(
+		&m.ID, &m.Scope, &projectID, &m.Name, &m.Description, &m.Runner, &readOnlyInt,
+		&m.ParamsSchemaJSON, &m.StepsJSON, &m.FingerprintSHA256, &m.Status, &pinnedInt,
+		&m.CreatedEpoch, &m.LastUsedEpoch, &m.RunCount, &m.SuccessCount, &m.FailCount,
+		&m.CreatedAt, &m.UpdatedAt,
+	); err != nil {
+		return ToolMacro{}, err
+	}
+	m.ReadOnly = readOnlyInt != 0
+	m.Pinned = pinnedInt != 0
+	if projectID.Valid {
+		v := projectID.String
+		m.ProjectID = &v
+	}
+	return m, nil
+}
+
+// UpsertToolMacro validates and inserts or updates a tool_macros row atomically
+// (upserting on either primary key id or unique (scope, name)).
+func (s *Store) UpsertToolMacro(ctx context.Context, m ToolMacro) (retErr error) {
+	id := strings.TrimSpace(m.ID)
+	if id == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidToolMacro)
+	}
+	scope := strings.TrimSpace(m.Scope)
+	if scope == "" {
+		return fmt.Errorf("%w: empty scope", ErrInvalidToolMacro)
+	}
+	name := strings.TrimSpace(m.Name)
+	if name == "" {
+		return fmt.Errorf("%w: empty name", ErrInvalidToolMacro)
+	}
+	if !isValidToolRunner(m.Runner) {
+		return fmt.Errorf("%w: invalid runner %q", ErrInvalidToolMacro, m.Runner)
+	}
+	paramsSchemaJSON := m.ParamsSchemaJSON
+	if strings.TrimSpace(paramsSchemaJSON) == "" {
+		paramsSchemaJSON = "[]"
+	} else if !json.Valid([]byte(paramsSchemaJSON)) {
+		return fmt.Errorf("%w: invalid params_schema_json", ErrInvalidToolMacro)
+	}
+	stepsJSON := m.StepsJSON
+	if strings.TrimSpace(stepsJSON) == "" || !json.Valid([]byte(stepsJSON)) {
+		return fmt.Errorf("%w: invalid steps_json", ErrInvalidToolMacro)
+	}
+	if strings.TrimSpace(m.FingerprintSHA256) == "" {
+		return fmt.Errorf("%w: empty fingerprint_sha256", ErrInvalidToolMacro)
+	}
+	status := m.Status
+	if status == "" {
+		status = "active"
+	}
+	if !isValidToolMacroStatus(status) {
+		return fmt.Errorf("%w: invalid status %q", ErrInvalidToolMacro, status)
+	}
+
+	var nowUnix int64
+	if s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+	createdAt := m.CreatedAt
+	if createdAt == 0 {
+		createdAt = nowUnix
+	}
+	updatedAt := m.UpdatedAt
+	if updatedAt == 0 {
+		updatedAt = createdAt
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin UpsertToolMacro tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO tool_macros (
+			id, scope, project_id, name, description, runner, read_only,
+			params_schema_json, steps_json, fingerprint_sha256, status, pinned,
+			created_epoch, last_used_epoch, run_count, success_count, fail_count,
+			created_at, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET
+			scope = excluded.scope,
+			project_id = excluded.project_id,
+			name = excluded.name,
+			description = excluded.description,
+			runner = excluded.runner,
+			read_only = excluded.read_only,
+			params_schema_json = excluded.params_schema_json,
+			steps_json = excluded.steps_json,
+			fingerprint_sha256 = excluded.fingerprint_sha256,
+			status = excluded.status,
+			pinned = excluded.pinned,
+			created_epoch = CASE WHEN tool_macros.created_epoch > 0 THEN tool_macros.created_epoch ELSE excluded.created_epoch END,
+			last_used_epoch = MAX(tool_macros.last_used_epoch, excluded.last_used_epoch),
+			run_count = MAX(tool_macros.run_count, excluded.run_count),
+			success_count = MAX(tool_macros.success_count, excluded.success_count),
+			fail_count = MAX(tool_macros.fail_count, excluded.fail_count),
+			updated_at = excluded.updated_at
+		ON CONFLICT(scope, name) DO UPDATE SET
+			project_id = excluded.project_id,
+			description = excluded.description,
+			runner = excluded.runner,
+			read_only = excluded.read_only,
+			params_schema_json = excluded.params_schema_json,
+			steps_json = excluded.steps_json,
+			fingerprint_sha256 = excluded.fingerprint_sha256,
+			status = excluded.status,
+			pinned = excluded.pinned,
+			created_epoch = CASE WHEN tool_macros.created_epoch > 0 THEN tool_macros.created_epoch ELSE excluded.created_epoch END,
+			last_used_epoch = MAX(tool_macros.last_used_epoch, excluded.last_used_epoch),
+			run_count = MAX(tool_macros.run_count, excluded.run_count),
+			success_count = MAX(tool_macros.success_count, excluded.success_count),
+			fail_count = MAX(tool_macros.fail_count, excluded.fail_count),
+			updated_at = excluded.updated_at;`,
+		id, scope, nullableTrimmedString(m.ProjectID), name, m.Description, m.Runner,
+		boolToInt(m.ReadOnly), paramsSchemaJSON, stepsJSON, m.FingerprintSHA256,
+		status, boolToInt(m.Pinned), m.CreatedEpoch, m.LastUsedEpoch,
+		m.RunCount, m.SuccessCount, m.FailCount, createdAt, updatedAt,
+	); err != nil {
+		return fmt.Errorf("db: upsert tool_macro %s (%s/%s): %w", id, scope, name, err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit UpsertToolMacro tx: %w", err)
+	}
+	return nil
+}
+
+// GetToolMacroByName fetches a tool_macros row by (scope, name) from the read-only pool.
+func (s *Store) GetToolMacroByName(ctx context.Context, scope, name string) (ToolMacro, error) {
+	row := s.reader.QueryRowContext(ctx,
+		`SELECT `+toolMacroSelectColumns+` FROM tool_macros WHERE scope = ? AND name = ?;`,
+		strings.TrimSpace(scope), strings.TrimSpace(name),
+	)
+	m, err := scanToolMacro(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ToolMacro{}, fmt.Errorf("%w: %s/%s", ErrToolMacroNotFound, scope, name)
+	}
+	if err != nil {
+		return ToolMacro{}, fmt.Errorf("db: get tool_macro by name %s/%s: %w", scope, name, err)
+	}
+	return m, nil
+}
+
+// GetToolMacroByID fetches a tool_macros row by ID from the read-only pool.
+func (s *Store) GetToolMacroByID(ctx context.Context, id string) (ToolMacro, error) {
+	row := s.reader.QueryRowContext(ctx,
+		`SELECT `+toolMacroSelectColumns+` FROM tool_macros WHERE id = ?;`,
+		id,
+	)
+	m, err := scanToolMacro(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ToolMacro{}, fmt.Errorf("%w: %s", ErrToolMacroNotFound, id)
+	}
+	if err != nil {
+		return ToolMacro{}, fmt.Errorf("db: get tool_macro by id %s: %w", id, err)
+	}
+	return m, nil
+}
+
+// ListToolMacros lists tool_macros from the read-only pool, optionally filtered by scope and status.
+func (s *Store) ListToolMacros(ctx context.Context, scope, status string) ([]ToolMacro, error) {
+	sc := strings.TrimSpace(scope)
+	st := strings.TrimSpace(status)
+	if st != "" && !isValidToolMacroStatus(st) {
+		return nil, fmt.Errorf("%w: invalid status filter %q", ErrInvalidToolMacro, st)
+	}
+
+	var (
+		clauses []string
+		args    []any
+	)
+	if sc != "" {
+		clauses = append(clauses, "scope = ?")
+		args = append(args, sc)
+	}
+	if st != "" {
+		clauses = append(clauses, "status = ?")
+		args = append(args, st)
+	}
+	query := `SELECT ` + toolMacroSelectColumns + ` FROM tool_macros`
+	if len(clauses) > 0 {
+		query += ` WHERE ` + strings.Join(clauses, " AND ")
+	}
+	query += ` ORDER BY pinned DESC, name ASC, id ASC;`
+
+	rows, err := s.reader.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("db: list tool_macros: %w", err)
+	}
+
+	out := make([]ToolMacro, 0)
+	for rows.Next() {
+		m, serr := scanToolMacro(rows)
+		if serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan tool_macros: %w", serr), cerr)
+		}
+		out = append(out, m)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate tool_macros: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close tool_macros rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// RecordToolMacroRun atomically increments execution counters and updates last_used_epoch on a tool_macros row.
+func (s *Store) RecordToolMacroRun(ctx context.Context, id string, curEpoch int64, succeeded bool, nowUnix int64) (retErr error) {
+	macroID := strings.TrimSpace(id)
+	if macroID == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidToolMacro)
+	}
+	if curEpoch < 0 {
+		return fmt.Errorf("%w: negative curEpoch %d", ErrInvalidToolMacro, curEpoch)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin RecordToolMacroRun tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tool_macros
+		SET run_count = run_count + 1,
+		    success_count = success_count + ?,
+		    fail_count = fail_count + ?,
+		    last_used_epoch = MAX(last_used_epoch, ?),
+		    updated_at = ?
+		WHERE id = ?;`,
+		boolToInt(succeeded), boolToInt(!succeeded), curEpoch, nowUnix, macroID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: record tool_macro run %s: %w", macroID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: record tool_macro run rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrToolMacroNotFound, macroID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit RecordToolMacroRun tx: %w", err)
+	}
+	return nil
+}
+
+// SetToolMacroPinned updates the pinned flag on a tool_macros row.
+func (s *Store) SetToolMacroPinned(ctx context.Context, id string, pinned bool, nowUnix int64) (retErr error) {
+	macroID := strings.TrimSpace(id)
+	if macroID == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidToolMacro)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin SetToolMacroPinned tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tool_macros
+		SET pinned = ?, updated_at = ?
+		WHERE id = ?;`,
+		boolToInt(pinned), nowUnix, macroID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: set tool_macro pinned %s: %w", macroID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: set tool_macro pinned rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrToolMacroNotFound, macroID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit SetToolMacroPinned tx: %w", err)
+	}
+	return nil
+}
+
+// SetToolMacroStatus updates status ('active' or 'archived') on a tool_macros row, refreshing
+// last_used_epoch to curEpoch when restoring to 'active'.
+func (s *Store) SetToolMacroStatus(ctx context.Context, id, status string, curEpoch int64, nowUnix int64) (retErr error) {
+	macroID := strings.TrimSpace(id)
+	if macroID == "" {
+		return fmt.Errorf("%w: empty id", ErrInvalidToolMacro)
+	}
+	if !isValidToolMacroStatus(status) {
+		return fmt.Errorf("%w: invalid status %q", ErrInvalidToolMacro, status)
+	}
+	if curEpoch < 0 {
+		return fmt.Errorf("%w: negative curEpoch %d", ErrInvalidToolMacro, curEpoch)
+	}
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin SetToolMacroStatus tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	res, err := tx.ExecContext(ctx, `
+		UPDATE tool_macros
+		SET status = ?,
+		    last_used_epoch = CASE WHEN ? = 'active' THEN MAX(last_used_epoch, ?) ELSE last_used_epoch END,
+		    updated_at = ?
+		WHERE id = ?;`,
+		status, status, curEpoch, nowUnix, macroID,
+	)
+	if err != nil {
+		return fmt.Errorf("db: set tool_macro status %s: %w", macroID, err)
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("db: set tool_macro status rows affected: %w", err)
+	}
+	if n == 0 {
+		return fmt.Errorf("%w: %s", ErrToolMacroNotFound, macroID)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit SetToolMacroStatus tx: %w", err)
+	}
+	return nil
+}
+
+const toolCommandLogSelectColumns = `
+	id, session_id, project_id, turn_seq, runner, command_text,
+	structural_fp, is_error, mined_at, created_at
+`
+
+func scanToolCommandLogEntry(sc proposalRowScanner) (ToolCommandLogEntry, error) {
+	var (
+		e         ToolCommandLogEntry
+		projectID sql.NullString
+		isErrInt  int
+		minedAt   sql.NullInt64
+	)
+	if err := sc.Scan(
+		&e.ID, &e.SessionID, &projectID, &e.TurnSeq, &e.Runner, &e.CommandText,
+		&e.StructuralFP, &isErrInt, &minedAt, &e.CreatedAt,
+	); err != nil {
+		return ToolCommandLogEntry{}, err
+	}
+	e.IsError = isErrInt != 0
+	if projectID.Valid {
+		v := projectID.String
+		e.ProjectID = &v
+	}
+	if minedAt.Valid {
+		v := minedAt.Int64
+		e.MinedAt = &v
+	}
+	return e, nil
+}
+
+// AppendToolCommandLog validates and appends a tool command telemetry entry into tool_command_log.
+func (s *Store) AppendToolCommandLog(ctx context.Context, e ToolCommandLogEntry) (retErr error) {
+	sessionID := strings.TrimSpace(e.SessionID)
+	if sessionID == "" {
+		return fmt.Errorf("%w: empty session_id", ErrInvalidToolCommandLog)
+	}
+	if !isValidToolRunner(e.Runner) {
+		return fmt.Errorf("%w: invalid runner %q", ErrInvalidToolCommandLog, e.Runner)
+	}
+	if strings.TrimSpace(e.CommandText) == "" {
+		return fmt.Errorf("%w: empty command_text", ErrInvalidToolCommandLog)
+	}
+	if strings.TrimSpace(e.StructuralFP) == "" {
+		return fmt.Errorf("%w: empty structural_fp", ErrInvalidToolCommandLog)
+	}
+	if e.TurnSeq < 0 {
+		return fmt.Errorf("%w: negative turn_seq %d", ErrInvalidToolCommandLog, e.TurnSeq)
+	}
+
+	createdAt := e.CreatedAt
+	if createdAt == 0 && s.clock != nil {
+		createdAt = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin AppendToolCommandLog tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO tool_command_log (
+			session_id, project_id, turn_seq, runner, command_text,
+			structural_fp, is_error, mined_at, created_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?);`,
+		sessionID, nullableTrimmedString(e.ProjectID), e.TurnSeq, e.Runner,
+		e.CommandText, e.StructuralFP, boolToInt(e.IsError),
+		nullableInt64(e.MinedAt), createdAt,
+	); err != nil {
+		return fmt.Errorf("db: append tool_command_log: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit AppendToolCommandLog tx: %w", err)
+	}
+	return nil
+}
+
+// ListUnminedToolCommands returns unmined (mined_at IS NULL) tool_command_log entries in
+// chronological id ASC order from the read-only pool, optionally filtered by projectID.
+func (s *Store) ListUnminedToolCommands(ctx context.Context, projectID string, limit int) ([]ToolCommandLogEntry, error) {
+	if limit <= 0 {
+		limit = defaultToolCommandListLimit
+	} else if limit > maxToolCommandListLimit {
+		limit = maxToolCommandListLimit
+	}
+
+	proj := strings.TrimSpace(projectID)
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if proj == "" {
+		rows, err = s.reader.QueryContext(ctx,
+			`SELECT `+toolCommandLogSelectColumns+`
+			 FROM tool_command_log
+			 WHERE mined_at IS NULL
+			 ORDER BY id ASC
+			 LIMIT ?;`,
+			limit,
+		)
+	} else {
+		rows, err = s.reader.QueryContext(ctx,
+			`SELECT `+toolCommandLogSelectColumns+`
+			 FROM tool_command_log
+			 WHERE project_id = ? AND mined_at IS NULL
+			 ORDER BY id ASC
+			 LIMIT ?;`,
+			proj, limit,
+		)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("db: list unmined tool_command_log: %w", err)
+	}
+
+	out := make([]ToolCommandLogEntry, 0)
+	for rows.Next() {
+		e, serr := scanToolCommandLogEntry(rows)
+		if serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("db: scan tool_command_log: %w", serr), cerr)
+		}
+		out = append(out, e)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("db: iterate tool_command_log: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("db: close tool_command_log rows: %w", cerr)
+	}
+	return out, nil
+}
+
+// MarkToolCommandsMinedAndPrune atomically stamps mined_at on the specified command log IDs
+// and prunes entries exceeding maxAgeSec (when > 0) and/or exceeding maxRows (when > 0).
+func (s *Store) MarkToolCommandsMinedAndPrune(ctx context.Context, ids []int64, nowUnix int64, maxAgeSec int64, maxRows int) (retErr error) {
+	if nowUnix == 0 && s.clock != nil {
+		nowUnix = s.clock.Now().Unix()
+	}
+
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin MarkToolCommandsMinedAndPrune tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	for start := 0; start < len(ids); start += toolCommandChunkSize {
+		end := start + toolCommandChunkSize
+		if end > len(ids) {
+			end = len(ids)
+		}
+		chunk := ids[start:end]
+		placeholders := strings.Repeat("?,", len(chunk)-1) + "?"
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, nowUnix)
+		for _, id := range chunk {
+			args = append(args, id)
+		}
+		if _, err := tx.ExecContext(ctx,
+			`UPDATE tool_command_log SET mined_at = ? WHERE id IN (`+placeholders+`);`,
+			args...,
+		); err != nil {
+			return fmt.Errorf("db: mark tool_command_log mined: %w", err)
+		}
+	}
+
+	if maxAgeSec > 0 {
+		cutoff := nowUnix - maxAgeSec
+		if _, err := tx.ExecContext(ctx, `DELETE FROM tool_command_log WHERE created_at <= ?;`, cutoff); err != nil {
+			return fmt.Errorf("db: prune expired tool_command_log: %w", err)
+		}
+	}
+
+	if maxRows > 0 {
+		if _, err := tx.ExecContext(ctx, `
+			DELETE FROM tool_command_log
+			WHERE id NOT IN (
+				SELECT id FROM tool_command_log
+				ORDER BY id DESC
+				LIMIT ?
+			);`,
+			maxRows,
+		); err != nil {
+			return fmt.Errorf("db: prune excess tool_command_log rows: %w", err)
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit MarkToolCommandsMinedAndPrune tx: %w", err)
+	}
+	return nil
 }

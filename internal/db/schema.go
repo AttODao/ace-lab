@@ -1,5 +1,8 @@
 package db
 
+// CurrentSchemaVersion is the latest SQLite schema migration version.
+const CurrentSchemaVersion = 7
+
 // schemaV1SQL matches docs/spec.md §8.1 verbatim (all 12 core tables, events_fts trigram,
 // events_ad trigger, and all 4 indexes).
 const schemaV1SQL = `
@@ -273,3 +276,81 @@ CREATE INDEX IF NOT EXISTS idx_knowledge_proposals_status ON knowledge_proposals
 
 // schemaV6ProjectsDefaultLinksSQL adds default_linked_project_ids to projects for migration v6.
 const schemaV6ProjectsDefaultLinksSQL = `ALTER TABLE projects ADD COLUMN default_linked_project_ids TEXT NOT NULL DEFAULT '[]';`
+
+// schemaV7LearningLoopSQL creates the v7 learning-loop tables and indexes.
+const schemaV7LearningLoopSQL = `
+CREATE TABLE IF NOT EXISTS activity_epochs (
+    scope      TEXT PRIMARY KEY,
+    epoch      INTEGER NOT NULL DEFAULT 0 CHECK (epoch >= 0),
+    updated_at INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS knowledge_items (
+    id                   TEXT PRIMARY KEY,
+    scope                TEXT NOT NULL,
+    project_id           TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    item_kind            TEXT NOT NULL CHECK (item_kind IN ('always_on_fact','path_gated_fact','always_on_rule','path_gated_rule','skill','tool_macro')),
+    origin               TEXT NOT NULL CHECK (origin IN ('manual','config','human_approved','auto_adjudicated','auto_macro')),
+    source_proposal_id   TEXT REFERENCES knowledge_proposals(id) ON DELETE SET NULL,
+    storage_ref          TEXT NOT NULL DEFAULT '',
+    content_sha256       TEXT NOT NULL,
+    title                TEXT NOT NULL DEFAULT '',
+    content              TEXT NOT NULL,
+    cue_or_paths_json    TEXT NOT NULL DEFAULT '[]',
+    anchor_tokens_json   TEXT NOT NULL DEFAULT '[]',
+    pinned               INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    status               TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived')),
+    created_epoch        INTEGER NOT NULL DEFAULT 0,
+    last_injected_epoch  INTEGER NOT NULL DEFAULT 0,
+    last_hit_epoch       INTEGER NOT NULL DEFAULT 0,
+    opportunity_count    INTEGER NOT NULL DEFAULT 0,
+    last_hit_opportunity INTEGER NOT NULL DEFAULT 0,
+    inject_count         INTEGER NOT NULL DEFAULT 0,
+    hit_count            INTEGER NOT NULL DEFAULT 0,
+    helpful_count        INTEGER NOT NULL DEFAULT 0,
+    harmful_count        INTEGER NOT NULL DEFAULT 0,
+    archive_reason       TEXT NOT NULL DEFAULT '',
+    created_at           INTEGER NOT NULL,
+    updated_at           INTEGER NOT NULL,
+    archived_at          INTEGER
+);
+CREATE INDEX IF NOT EXISTS idx_knowledge_items_scope_status ON knowledge_items(scope, status, item_kind);
+
+CREATE TABLE IF NOT EXISTS tool_macros (
+    id                 TEXT PRIMARY KEY,
+    scope              TEXT NOT NULL,
+    project_id         TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    name               TEXT NOT NULL,
+    description        TEXT NOT NULL,
+    runner             TEXT NOT NULL CHECK (runner IN ('shell','exec')),
+    read_only          INTEGER NOT NULL DEFAULT 1 CHECK (read_only IN (0, 1)),
+    params_schema_json TEXT NOT NULL DEFAULT '[]',
+    steps_json         TEXT NOT NULL,
+    fingerprint_sha256 TEXT NOT NULL,
+    status             TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active','archived')),
+    pinned             INTEGER NOT NULL DEFAULT 0 CHECK (pinned IN (0, 1)),
+    created_epoch      INTEGER NOT NULL DEFAULT 0,
+    last_used_epoch    INTEGER NOT NULL DEFAULT 0,
+    run_count          INTEGER NOT NULL DEFAULT 0,
+    success_count      INTEGER NOT NULL DEFAULT 0,
+    fail_count         INTEGER NOT NULL DEFAULT 0,
+    created_at         INTEGER NOT NULL,
+    updated_at         INTEGER NOT NULL,
+    UNIQUE(scope, name)
+);
+CREATE INDEX IF NOT EXISTS idx_tool_macros_scope_status ON tool_macros(scope, status);
+
+CREATE TABLE IF NOT EXISTS tool_command_log (
+    id            INTEGER PRIMARY KEY AUTOINCREMENT,
+    session_id    TEXT NOT NULL,
+    project_id    TEXT REFERENCES projects(id) ON DELETE CASCADE,
+    turn_seq      INTEGER NOT NULL DEFAULT 0,
+    runner        TEXT NOT NULL CHECK (runner IN ('shell','exec')),
+    command_text  TEXT NOT NULL,
+    structural_fp TEXT NOT NULL,
+    is_error      INTEGER NOT NULL DEFAULT 0 CHECK (is_error IN (0, 1)),
+    mined_at      INTEGER,
+    created_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_tool_command_log_proj_mined ON tool_command_log(project_id, mined_at, id);
+`

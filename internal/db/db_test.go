@@ -2146,11 +2146,12 @@ func TestKnowledgeProposalsCRUDDedupListAndReview(t *testing.T) {
 		got.LintStatus != "pending" || got.LintReport != "" ||
 		got.CriticVerdict != "pending" || got.CriticNotes != "" ||
 		got.Status != "pending" || got.AppliedRef != nil ||
-		got.CreatedAt != baseNow || got.ResolvedAt != nil {
+		got.CreatedAt != baseNow || got.ResolvedAt != nil ||
+		got.AdjudicatedBy != "" || got.AdjudicatedAt != nil || got.AdjudicationJSON != "{}" {
 		t.Fatalf("GetKnowledgeProposal mismatch: %+v", got)
 	}
 
-	// Verify JSON tags match all 22 schema columns verbatim.
+	// Verify JSON tags match all 25 schema columns verbatim.
 	rawJSON, err := json.Marshal(got)
 	if err != nil {
 		t.Fatalf("json.Marshal(KnowledgeProposal): %v", err)
@@ -2165,6 +2166,7 @@ func TestKnowledgeProposalsCRUDDedupListAndReview(t *testing.T) {
 		"evidence_json", "confidence", "proposed_content",
 		"lint_status", "lint_report", "critic_verdict", "critic_notes",
 		"status", "applied_ref", "created_at", "resolved_at",
+		"adjudicated_by", "adjudicated_at", "adjudication_json",
 	}
 	if len(rawMap) != len(wantCols) {
 		t.Fatalf("JSON field count = %d, want %d: %v", len(rawMap), len(wantCols), rawMap)
@@ -2646,7 +2648,10 @@ func assertDBUserSettingsEqual(t *testing.T, got, want config.UserSettings) {
 		got.FlowSessionRetentionHours != want.FlowSessionRetentionHours ||
 		got.FlowNodeRetentionHours != want.FlowNodeRetentionHours ||
 		got.FlowNodeAutoDismissHours != want.FlowNodeAutoDismissHours ||
-		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours {
+		got.SessionAutoArchiveHours != want.SessionAutoArchiveHours ||
+		got.AutoAdjudicate != want.AutoAdjudicate ||
+		got.AutoMacroSynthesis != want.AutoMacroSynthesis ||
+		got.PruneIdleEpochs != want.PruneIdleEpochs {
 		t.Fatalf("UserSettings scalar mismatch:\n got=%+v\nwant=%+v", got, want)
 	}
 	if got.FeatureModels == nil {
@@ -2819,6 +2824,10 @@ func TestAppSettingsMigrationV4AndUserSettingsCRUD(t *testing.T) {
 	assertDBUserSettingsEqual(t, gotPartial, wantPartial)
 	if !gotPartial.HideFlowSessions {
 		t.Fatal("partial JSON LoadUserSettings: HideFlowSessions = false, want true default")
+	}
+	if !gotPartial.AutoAdjudicate || !gotPartial.AutoMacroSynthesis || gotPartial.PruneIdleEpochs != 0 {
+		t.Fatalf("partial JSON LoadUserSettings learning defaults = (auto_adjudicate=%v, auto_macro_synthesis=%v, prune_idle_epochs=%d), want (true, true, 0)",
+			gotPartial.AutoAdjudicate, gotPartial.AutoMacroSynthesis, gotPartial.PruneIdleEpochs)
 	}
 
 	// Malformed JSON in DB fails cleanly with a decode error.
@@ -3606,8 +3615,8 @@ func TestMigrationV6ProjectsDefaultLinksAndTombstones(t *testing.T) {
 		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
 			t.Fatalf("query schema_migrations: %v", err)
 		}
-		if maxVer != 6 || migCount != 6 {
-			t.Fatalf("schema_migrations = (max=%d, count=%d), want (6, 6)", maxVer, migCount)
+		if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (%d, %d)", maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion)
 		}
 		var v6AppliedAt int64
 		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 6;`).Scan(&v6AppliedAt); err != nil {
@@ -3748,9 +3757,9 @@ func TestMigrationV6ProjectsDefaultLinksAndTombstones(t *testing.T) {
 			cerr := store.Close()
 			t.Fatalf("query schema_migrations after v6: %v", errors.Join(err, cerr))
 		}
-		if maxVer != 6 || migCount != 6 {
+		if maxVer != CurrentSchemaVersion || migCount != CurrentSchemaVersion {
 			cerr := store.Close()
-			t.Fatalf("post-v6 schema_migrations = (max=%d, count=%d), want (6, 6) (close err=%v)", maxVer, migCount, cerr)
+			t.Fatalf("post-v6 schema_migrations = (max=%d, count=%d), want (%d, %d) (close err=%v)", maxVer, migCount, CurrentSchemaVersion, CurrentSchemaVersion, cerr)
 		}
 		colInfo, foundPost, err := queryTableColumnInfo(ctx, store.Reader(), "projects", "default_linked_project_ids")
 		if err != nil {
@@ -4221,7 +4230,10 @@ func assertProposalEqual(t *testing.T, label string, got, want KnowledgeProposal
 		got.Status != want.Status ||
 		!ptrStrEq(got.AppliedRef, want.AppliedRef) ||
 		got.CreatedAt != want.CreatedAt ||
-		!ptrIntEq(got.ResolvedAt, want.ResolvedAt) {
+		!ptrIntEq(got.ResolvedAt, want.ResolvedAt) ||
+		got.AdjudicatedBy != want.AdjudicatedBy ||
+		!ptrIntEq(got.AdjudicatedAt, want.AdjudicatedAt) ||
+		got.AdjudicationJSON != want.AdjudicationJSON {
 		t.Fatalf("%s mismatch:\n got=%+v\nwant=%+v", label, got, want)
 	}
 }
@@ -4620,5 +4632,686 @@ func TestConcurrentInsertPromptQueueItemZeroBusy(t *testing.T) {
 		if gotPositions[i] != i+1 {
 			t.Fatalf("positions = %v, want exact gapless 1..%d", gotPositions, workers)
 		}
+	}
+}
+
+func TestMigrationV7LearningLoopSchemaUpgradeAndIdempotency(t *testing.T) {
+	t.Run("fresh_open_v7", func(t *testing.T) {
+		store, _, clk := openTestStore(t)
+		ctx := context.Background()
+
+		if CurrentSchemaVersion != 7 {
+			t.Fatalf("CurrentSchemaVersion = %d, want 7", CurrentSchemaVersion)
+		}
+
+		var maxVer, migCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT MAX(version), COUNT(*) FROM schema_migrations;`).Scan(&maxVer, &migCount); err != nil {
+			t.Fatalf("query schema_migrations: %v", err)
+		}
+		if maxVer != 7 || migCount != 7 {
+			t.Fatalf("schema_migrations = (max=%d, count=%d), want (7, 7)", maxVer, migCount)
+		}
+		var v7AppliedAt int64
+		if err := store.Reader().QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version = 7;`).Scan(&v7AppliedAt); err != nil {
+			t.Fatalf("query v7 applied_at: %v", err)
+		}
+		if v7AppliedAt != clk.Now().Unix() {
+			t.Fatalf("v7 applied_at = %d, want %d", v7AppliedAt, clk.Now().Unix())
+		}
+
+		for _, tbl := range []string{"activity_epochs", "knowledge_items", "tool_macros", "tool_command_log"} {
+			var c int
+			if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?;`, tbl).Scan(&c); err != nil {
+				t.Fatalf("check table %s: %v", tbl, err)
+			}
+			if c != 1 {
+				t.Fatalf("table %s count = %d, want 1", tbl, c)
+			}
+		}
+		for _, idx := range []string{"idx_knowledge_items_scope_status", "idx_tool_macros_scope_status", "idx_tool_command_log_proj_mined"} {
+			var c int
+			if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name = ?;`, idx).Scan(&c); err != nil {
+				t.Fatalf("check index %s: %v", idx, err)
+			}
+			if c != 1 {
+				t.Fatalf("index %s count = %d, want 1", idx, c)
+			}
+		}
+
+		for _, col := range []struct {
+			name    string
+			colType string
+			notNull int
+		}{
+			{"adjudicated_by", "TEXT", 1},
+			{"adjudicated_at", "INTEGER", 0},
+			{"adjudication_json", "TEXT", 1},
+		} {
+			info, found, err := queryTableColumnInfo(ctx, store.Reader(), "knowledge_proposals", col.name)
+			if err != nil {
+				t.Fatalf("queryTableColumnInfo(%s): %v", col.name, err)
+			}
+			if !found || info.colType != col.colType || info.notNull != col.notNull {
+				t.Fatalf("knowledge_proposals.%s = (found=%v, %+v), want type=%s notNull=%d", col.name, found, info, col.colType, col.notNull)
+			}
+		}
+
+		// critic_verdict CHECK must remain strictly ('pending','pass','fail','skipped').
+		if _, err := store.Writer().ExecContext(ctx, `
+			INSERT INTO knowledge_proposals(id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, critic_verdict, created_at)
+			VALUES ('kp-bad-cv','gate_recovery','dedup:v7:badcv','INV','rule','a','t','l','c','deferred',1);`); err == nil {
+			t.Fatal("expected SQLite CHECK constraint to reject invalid critic_verdict 'deferred'")
+		}
+	})
+
+	t.Run("upgrade_v6_to_v7_idempotent", func(t *testing.T) {
+		ctx := context.Background()
+		tmp := isolateTestXDGEnv(t)
+		dbPath := filepath.Join(tmp, "legacy-v6.db")
+
+		rawDB, err := sql.Open(DriverName, sqliteFileURI(dbPath, "_pragma=journal_mode(WAL)&_pragma=foreign_keys(1)"))
+		if err != nil {
+			t.Fatalf("sql.Open v6 fixture: %v", err)
+		}
+		for _, ddl := range []string{
+			`CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);`,
+			schemaV1SQL,
+			schemaV3KnowledgeProposalsSQL,
+			schemaV4AppSettingsSQL,
+			schemaV6ProjectsDefaultLinksSQL,
+			`INSERT INTO schema_migrations(version, applied_at) VALUES (1,1700000000),(2,1700000001),(3,1700000002),(4,1700000003),(5,1700000004),(6,1700000005);`,
+			`INSERT INTO projects(id, monogram, category_glyph, display_name, root_path, accent_token, created_at) VALUES ('p-v6', 'PV6', 'app', 'V6 Proj', '/tmp/v6', 'blue', 1700000000);`,
+			`INSERT INTO knowledge_proposals(id, project_id, source_kind, source_dedup_key, dimension, target_kind, target_path, title, lesson, proposed_content, created_at) VALUES ('kp-v6-1', 'p-v6', 'gate_recovery', 'dedup:v6:1', 'INV', 'rule', '.ace/rules/v6.md', 'V6 Rule', 'V6 lesson', 'V6 content', 1700000010);`,
+		} {
+			if _, execErr := rawDB.ExecContext(ctx, ddl); execErr != nil {
+				cerr := rawDB.Close()
+				t.Fatalf("seed v6 DDL failed: %v", errors.Join(execErr, cerr))
+			}
+		}
+		if err := rawDB.Close(); err != nil {
+			t.Fatalf("close rawDB: %v", err)
+		}
+
+		blobStore, err := blobs.NewStore(filepath.Join(tmp, "blobs"))
+		if err != nil {
+			t.Fatalf("blobs.NewStore: %v", err)
+		}
+		clk1 := config.NewFakeClock(time.Unix(1700007000, 0))
+		store, err := Open(ctx, dbPath, blobStore, WithClock(clk1))
+		if err != nil {
+			t.Fatalf("db.Open (v6 -> v7): %v", err)
+		}
+
+		got, err := store.GetKnowledgeProposal(ctx, "kp-v6-1")
+		if err != nil {
+			cerr := store.Close()
+			t.Fatalf("GetKnowledgeProposal kp-v6-1: %v", errors.Join(err, cerr))
+		}
+		if got.AdjudicatedBy != "" || got.AdjudicatedAt != nil || got.AdjudicationJSON != "{}" {
+			cerr := store.Close()
+			t.Fatalf("migrated v6 proposal defaults = (by=%q, at=%v, json=%q), want ('', nil, '{}') (close err=%v)",
+				got.AdjudicatedBy, got.AdjudicatedAt, got.AdjudicationJSON, cerr)
+		}
+
+		// Record adjudication and activity epoch, then remove v7 marker and reopen to prove idempotency.
+		if err := store.RecordProposalAdjudication(ctx, "kp-v6-1", "approved", "pass", "auto_critic", `{"score":95}`, 1700007010); err != nil {
+			cerr := store.Close()
+			t.Fatalf("RecordProposalAdjudication: %v", errors.Join(err, cerr))
+		}
+		if _, err := store.AdvanceActivityEpoch(ctx, "project:p-v6", 5, 1700007011); err != nil {
+			cerr := store.Close()
+			t.Fatalf("AdvanceActivityEpoch: %v", errors.Join(err, cerr))
+		}
+		if _, err := store.Writer().ExecContext(ctx, `DELETE FROM schema_migrations WHERE version = 7;`); err != nil {
+			cerr := store.Close()
+			t.Fatalf("delete v7 marker: %v", errors.Join(err, cerr))
+		}
+		if err := store.Close(); err != nil {
+			t.Fatalf("close store before v7 idempotent reopen: %v", err)
+		}
+
+		clk2 := config.NewFakeClock(time.Unix(1700007500, 0))
+		reopened, err := Open(ctx, dbPath, blobStore, WithClock(clk2))
+		if err != nil {
+			t.Fatalf("db.Open idempotent v7 reopen: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := reopened.Close(); cerr != nil {
+				t.Errorf("close reopened v7 store: %v", cerr)
+			}
+		})
+
+		gotAfter, err := reopened.GetKnowledgeProposal(ctx, "kp-v6-1")
+		if err != nil {
+			t.Fatalf("GetKnowledgeProposal after v7 idempotent reopen: %v", err)
+		}
+		if gotAfter.Status != "approved" || gotAfter.CriticVerdict != "pass" ||
+			gotAfter.AdjudicatedBy != "auto_critic" || gotAfter.AdjudicatedAt == nil ||
+			*gotAfter.AdjudicatedAt != 1700007010 || gotAfter.AdjudicationJSON != `{"score":95}` {
+			t.Fatalf("proposal adjudication lost across idempotent v7 reopen: %+v", gotAfter)
+		}
+		ep, err := reopened.GetActivityEpoch(ctx, "project:p-v6")
+		if err != nil || ep != 5 {
+			t.Fatalf("GetActivityEpoch after idempotent reopen = (%d, %v), want (5, nil)", ep, err)
+		}
+	})
+}
+
+func TestV7ActivityEpochsAndProposalAdjudicationCAS(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	// 1. Activity epochs: missing -> 0, advance creates & increments, invalid rejected, reader query_only enforced.
+	ep0, err := store.GetActivityEpoch(ctx, "global")
+	if err != nil || ep0 != 0 {
+		t.Fatalf("GetActivityEpoch(missing) = (%d, %v), want (0, nil)", ep0, err)
+	}
+	ep1, err := store.AdvanceActivityEpoch(ctx, "global", 3, now)
+	if err != nil || ep1 != 3 {
+		t.Fatalf("AdvanceActivityEpoch(+3) = (%d, %v), want (3, nil)", ep1, err)
+	}
+	ep2, err := store.AdvanceActivityEpoch(ctx, "global", 5, now+10)
+	if err != nil || ep2 != 8 {
+		t.Fatalf("AdvanceActivityEpoch(+5) = (%d, %v), want (8, nil)", ep2, err)
+	}
+	ep3, err := store.AdvanceActivityEpoch(ctx, "global", 0, now+20)
+	if err != nil || ep3 != 8 {
+		t.Fatalf("AdvanceActivityEpoch(+0) = (%d, %v), want (8, nil)", ep3, err)
+	}
+	if _, err := store.AdvanceActivityEpoch(ctx, "   ", 1, now); err == nil {
+		t.Fatal("expected error for empty scope")
+	}
+	if _, err := store.AdvanceActivityEpoch(ctx, "global", -1, now); err == nil {
+		t.Fatal("expected error for negative delta")
+	}
+	if _, err := store.Reader().ExecContext(ctx, `UPDATE activity_epochs SET epoch = 999 WHERE scope = 'global';`); err == nil {
+		t.Fatal("expected reader pool to reject write on activity_epochs")
+	}
+	gotEp, err := store.GetActivityEpoch(ctx, "global")
+	if err != nil || gotEp != 8 {
+		t.Fatalf("GetActivityEpoch after rejections = (%d, %v), want (8, nil)", gotEp, err)
+	}
+
+	// 2. Proposal adjudication validation, deferral retry window, and 20-goroutine CAS race.
+	seedProject(t, store, "p-adj-1", "PA1")
+	seedProject(t, store, "p-adj-2", "PA2")
+
+	mkProp := func(dedup string, proj *string, createdAt int64) string {
+		t.Helper()
+		p := validTestProposal(dedup)
+		p.ProjectID = proj
+		p.CreatedAt = createdAt
+		ins, id, ierr := store.InsertKnowledgeProposal(ctx, p)
+		if ierr != nil || !ins {
+			t.Fatalf("InsertKnowledgeProposal(%s): ins=%v err=%v", dedup, ins, ierr)
+		}
+		return id
+	}
+
+	idFreshP1 := mkProp("dedup:adj:fresh1", strPtr("p-adj-1"), now+1)
+	idDeferDue := mkProp("dedup:adj:defer-due", strPtr("p-adj-1"), now+2)
+	idDeferFuture := mkProp("dedup:adj:defer-future", strPtr("p-adj-1"), now+3)
+	idDeferFail := mkProp("dedup:adj:defer-fail", strPtr("p-adj-1"), now+4)
+	idDeferHuman := mkProp("dedup:adj:defer-human", strPtr("p-adj-1"), now+5)
+	idFreshP2 := mkProp("dedup:adj:fresh2", strPtr("p-adj-2"), now+6)
+	idFreshGlobal := mkProp("dedup:adj:global", nil, now+7)
+
+	// Validation rejections cause 0 mutations.
+	if err := store.RecordProposalAdjudication(ctx, idFreshP1, "bogus", "pass", "auto", `{}`, now); !errors.Is(err, ErrInvalidProposal) {
+		t.Fatalf("invalid status err = %v, want ErrInvalidProposal", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idFreshP1, "approved", "bogus", "auto", `{}`, now); !errors.Is(err, ErrInvalidProposal) {
+		t.Fatalf("invalid critic_verdict err = %v, want ErrInvalidProposal", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idFreshP1, "approved", "pass", "auto", `{bad`, now); !errors.Is(err, ErrInvalidProposal) {
+		t.Fatalf("invalid adjudication_json err = %v, want ErrInvalidProposal", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, "missing-prop", "approved", "pass", "auto", `{}`, now); !errors.Is(err, ErrProposalNotFound) {
+		t.Fatalf("missing prop err = %v, want ErrProposalNotFound", err)
+	}
+
+	// Record deferrals while keeping status = 'pending'.
+	if err := store.RecordProposalAdjudication(ctx, idDeferDue, "pending", "pass", "auto", fmt.Sprintf(`{"outcome":"defer_dirty_worktree","retry_after_unix":%d}`, now+100), now+10); err != nil {
+		t.Fatalf("defer due: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idDeferFuture, "pending", "pass", "auto", fmt.Sprintf(`{"outcome":"defer_dirty_worktree","retry_after_unix":%d}`, now+101), now+10); err != nil {
+		t.Fatalf("defer future: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idDeferFail, "pending", "fail", "auto", fmt.Sprintf(`{"outcome":"defer_dirty_worktree","retry_after_unix":%d}`, now+50), now+10); err != nil {
+		t.Fatalf("defer fail: %v", err)
+	}
+	if err := store.RecordProposalAdjudication(ctx, idDeferHuman, "pending", "pass", "auto", fmt.Sprintf(`{"outcome":"defer_human","retry_after_unix":%d}`, now+50), now+10); err != nil {
+		t.Fatalf("defer human: %v", err)
+	}
+
+	// Verify deferred pending row keeps resolved_at == nil.
+	gotDeferDue, err := store.GetKnowledgeProposal(ctx, idDeferDue)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(deferDue): %v", err)
+	}
+	if gotDeferDue.Status != "pending" || gotDeferDue.ResolvedAt != nil || gotDeferDue.AdjudicatedAt == nil || *gotDeferDue.AdjudicatedAt != now+10 {
+		t.Fatalf("deferred pending row mismatch: %+v", gotDeferDue)
+	}
+
+	// ListUnadjudicatedProposals for p-adj-1 at now+100 must return [idFreshP1, idDeferDue] only.
+	p1Due, err := store.ListUnadjudicatedProposals(ctx, "p-adj-1", 50, now+100)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposals(p-adj-1): %v", err)
+	}
+	if len(p1Due) != 2 || p1Due[0].ID != idFreshP1 || p1Due[1].ID != idDeferDue {
+		t.Fatalf("p1Due = %+v, want [%s, %s]", p1Due, idFreshP1, idDeferDue)
+	}
+
+	// Unfiltered projectID returns p-adj-1 due + p-adj-2 + global (4 total).
+	allDue, err := store.ListUnadjudicatedProposals(ctx, "", 50, now+100)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposals(all): %v", err)
+	}
+	if len(allDue) != 4 || allDue[0].ID != idFreshP1 || allDue[1].ID != idDeferDue || allDue[2].ID != idFreshP2 || allDue[3].ID != idFreshGlobal {
+		t.Fatalf("allDue len=%d, want 4 ([%s, %s, %s, %s])", len(allDue), idFreshP1, idDeferDue, idFreshP2, idFreshGlobal)
+	}
+
+	// Concurrent 20-goroutine CAS race resolving idDeferDue: exactly 1 succeeds, 19 get ErrProposalAlreadyResolved.
+	const n = 20
+	startCh := make(chan struct{})
+	var wg sync.WaitGroup
+	errs := make([]error, n)
+	for i := range n {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			<-startCh
+			target := "approved"
+			if idx%2 == 1 {
+				target = "rejected"
+			}
+			errs[idx] = store.RecordProposalAdjudication(ctx, idDeferDue, target, "pass", "auto_race", `{"outcome":"resolved"}`, now+200)
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+
+	okCount, alreadyCount := 0, 0
+	for i, cerr := range errs {
+		switch {
+		case cerr == nil:
+			okCount++
+		case errors.Is(cerr, ErrProposalAlreadyResolved):
+			alreadyCount++
+		default:
+			t.Fatalf("goroutine %d unexpected err: %v", i, cerr)
+		}
+	}
+	if okCount != 1 || alreadyCount != n-1 {
+		t.Fatalf("adjudication CAS race = (ok=%d, already=%d), want (1, %d)", okCount, alreadyCount, n-1)
+	}
+	resolved, err := store.GetKnowledgeProposal(ctx, idDeferDue)
+	if err != nil {
+		t.Fatalf("GetKnowledgeProposal(resolved): %v", err)
+	}
+	if resolved.ResolvedAt == nil || *resolved.ResolvedAt != now+200 {
+		t.Fatalf("resolved.ResolvedAt = %v, want %d", resolved.ResolvedAt, now+200)
+	}
+}
+
+func TestV7KnowledgeItemsLifecycleUsageStaleAndPurge(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "p-ki", "PKI")
+	insP, propID, err := store.InsertKnowledgeProposal(ctx, validTestProposal("dedup:ki:src"))
+	if err != nil || !insP {
+		t.Fatalf("InsertKnowledgeProposal: ins=%v err=%v", insP, err)
+	}
+
+	// 1. Upsert, Get, JSON tag completeness (all 27 columns), and invalid rejections.
+	baseItem := KnowledgeItem{
+		ID:               "ki-1",
+		Scope:            "project:p-ki",
+		ProjectID:        strPtr("p-ki"),
+		ItemKind:         "path_gated_rule",
+		Origin:           "auto_adjudicated",
+		SourceProposalID: &propID,
+		StorageRef:       ".ace/rules/db.md",
+		ContentSHA256:    strings.Repeat("a", 64),
+		Title:            "DB Rule",
+		Content:          "Always check rows.Err()",
+		CueOrPathsJSON:   `["internal/db/**"]`,
+		AnchorTokensJSON: `["rows.Err"]`,
+		CreatedEpoch:     10,
+		CreatedAt:        now,
+		UpdatedAt:        now,
+	}
+	if err := store.UpsertKnowledgeItem(ctx, baseItem); err != nil {
+		t.Fatalf("UpsertKnowledgeItem(ki-1): %v", err)
+	}
+	got, err := store.GetKnowledgeItem(ctx, "ki-1")
+	if err != nil {
+		t.Fatalf("GetKnowledgeItem(ki-1): %v", err)
+	}
+	if got.ID != "ki-1" || got.Status != "active" || got.Pinned || got.CreatedEpoch != 10 ||
+		got.SourceProposalID == nil || *got.SourceProposalID != propID {
+		t.Fatalf("GetKnowledgeItem mismatch: %+v", got)
+	}
+	rawJSON, err := json.Marshal(got)
+	if err != nil {
+		t.Fatalf("json.Marshal(KnowledgeItem): %v", err)
+	}
+	var rawMap map[string]any
+	if err := json.Unmarshal(rawJSON, &rawMap); err != nil {
+		t.Fatalf("json.Unmarshal(KnowledgeItem): %v", err)
+	}
+	if len(rawMap) != 27 {
+		t.Fatalf("KnowledgeItem JSON field count = %d, want 27: %v", len(rawMap), rawMap)
+	}
+
+	if err := store.UpsertKnowledgeItem(ctx, KnowledgeItem{ID: "bad", Scope: "s", ItemKind: "bogus", Origin: "manual", ContentSHA256: "x"}); !errors.Is(err, ErrInvalidKnowledgeItem) {
+		t.Fatalf("invalid item_kind err = %v, want ErrInvalidKnowledgeItem", err)
+	}
+	if _, err := store.GetKnowledgeItem(ctx, "no-such-ki"); !errors.Is(err, ErrKnowledgeItemNotFound) {
+		t.Fatalf("missing GetKnowledgeItem err = %v, want ErrKnowledgeItemNotFound", err)
+	}
+
+	// 2. RecordKnowledgeItemUsage atomic updates (including simultaneous opportunity+hit).
+	if err := store.RecordKnowledgeItemUsage(ctx, "ki-1", 12, true, true, false, false, false, now+1); err != nil {
+		t.Fatalf("RecordKnowledgeItemUsage(opp miss): %v", err)
+	}
+	if err := store.RecordKnowledgeItemUsage(ctx, "ki-1", 15, true, true, true, true, false, now+2); err != nil {
+		t.Fatalf("RecordKnowledgeItemUsage(opp+hit): %v", err)
+	}
+	afterUse, err := store.GetKnowledgeItem(ctx, "ki-1")
+	if err != nil {
+		t.Fatalf("GetKnowledgeItem after usage: %v", err)
+	}
+	if afterUse.InjectCount != 2 || afterUse.OpportunityCount != 2 || afterUse.HitCount != 1 ||
+		afterUse.HelpfulCount != 1 || afterUse.HarmfulCount != 0 ||
+		afterUse.LastInjectedEpoch != 15 || afterUse.LastHitEpoch != 15 || afterUse.LastHitOpportunity != 2 {
+		t.Fatalf("usage fields mismatch: %+v", afterUse)
+	}
+
+	// 3. Pin, Archive, Restore lifecycle.
+	if err := store.SetKnowledgeItemPinned(ctx, "ki-1", true, now+3); err != nil {
+		t.Fatalf("SetKnowledgeItemPinned: %v", err)
+	}
+	if err := store.ArchiveKnowledgeItem(ctx, "ki-1", "stale_test", now+4); err != nil {
+		t.Fatalf("ArchiveKnowledgeItem: %v", err)
+	}
+	archived, err := store.GetKnowledgeItem(ctx, "ki-1")
+	if err != nil {
+		t.Fatalf("GetKnowledgeItem archived: %v", err)
+	}
+	if archived.Status != "archived" || archived.ArchiveReason != "stale_test" || archived.ArchivedAt == nil || *archived.ArchivedAt != now+4 || !archived.Pinned {
+		t.Fatalf("archived mismatch: %+v", archived)
+	}
+	if err := store.RestoreKnowledgeItem(ctx, "ki-1", 40, now+5); err != nil {
+		t.Fatalf("RestoreKnowledgeItem: %v", err)
+	}
+	restored, err := store.GetKnowledgeItem(ctx, "ki-1")
+	if err != nil {
+		t.Fatalf("GetKnowledgeItem restored: %v", err)
+	}
+	if restored.Status != "active" || restored.ArchiveReason != "" || restored.ArchivedAt != nil ||
+		restored.LastHitEpoch != 40 || restored.LastHitOpportunity != 2 || restored.HarmfulCount != 0 {
+		t.Fatalf("restored mismatch: %+v", restored)
+	}
+
+	// 4. Stale detection exact boundaries across origins, pinning, path-gated vs always-on, and harmful.
+	seedItem := func(it KnowledgeItem) {
+		t.Helper()
+		it.Scope = "scope:stale"
+		it.ContentSHA256 = strings.Repeat("b", 64)
+		it.Content = "body"
+		it.CreatedAt = now
+		it.UpdatedAt = now
+		if err := store.UpsertKnowledgeItem(ctx, it); err != nil {
+			t.Fatalf("UpsertKnowledgeItem(%s): %v", it.ID, err)
+		}
+	}
+	seedItem(KnowledgeItem{ID: "st-manual", ItemKind: "always_on_fact", Origin: "manual", CreatedEpoch: 1})
+	seedItem(KnowledgeItem{ID: "st-pinned", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Pinned: true, CreatedEpoch: 1})
+	seedItem(KnowledgeItem{ID: "st-arch", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", CreatedEpoch: 1})
+	seedItem(KnowledgeItem{ID: "st-pg-ok", ItemKind: "path_gated_rule", Origin: "auto_adjudicated", OpportunityCount: 19, LastHitOpportunity: 10})
+	seedItem(KnowledgeItem{ID: "st-pg-stale", ItemKind: "path_gated_fact", Origin: "auto_adjudicated", OpportunityCount: 20, LastHitOpportunity: 10})
+	seedItem(KnowledgeItem{ID: "st-ao-ok", ItemKind: "always_on_fact", Origin: "auto_adjudicated", CreatedEpoch: 1, LastHitEpoch: 91})
+	seedItem(KnowledgeItem{ID: "st-ao-stale", ItemKind: "tool_macro", Origin: "auto_macro", CreatedEpoch: 1, LastHitEpoch: 90})
+	seedItem(KnowledgeItem{ID: "st-harm-tie", ItemKind: "skill", Origin: "auto_adjudicated", CreatedEpoch: 99, HarmfulCount: 3, HelpfulCount: 3})
+	seedItem(KnowledgeItem{ID: "st-harm-bad", ItemKind: "always_on_rule", Origin: "auto_adjudicated", CreatedEpoch: 99, HarmfulCount: 3, HelpfulCount: 2})
+
+	stale, err := store.ListStaleKnowledgeItems(ctx, "scope:stale", 100, 10)
+	if err != nil {
+		t.Fatalf("ListStaleKnowledgeItems: %v", err)
+	}
+	gotIDs := make(map[string]bool, len(stale))
+	for _, it := range stale {
+		gotIDs[it.ID] = true
+	}
+	assertBoolSetEqual(t, "stale items (idle=10)", gotIDs, map[string]bool{
+		"st-pg-stale": true,
+		"st-ao-stale": true,
+		"st-harm-bad": true,
+	})
+
+	// idleEpochs == 0 disables idle pruning but still catches net-harmful auto items.
+	harmOnly, err := store.ListStaleKnowledgeItems(ctx, "scope:stale", 100, 0)
+	if err != nil {
+		t.Fatalf("ListStaleKnowledgeItems(idle=0): %v", err)
+	}
+	if len(harmOnly) != 1 || harmOnly[0].ID != "st-harm-bad" {
+		t.Fatalf("harmOnly = %+v, want [st-harm-bad]", harmOnly)
+	}
+
+	// 5. PurgeExpiredArchivedKnowledgeItems deletes only unpinned archived items >= hardGCEpochs.
+	seedItem(KnowledgeItem{ID: "gc-pin", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", Pinned: true, CreatedEpoch: 1})
+	seedItem(KnowledgeItem{ID: "gc-fresh", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", CreatedEpoch: 50, LastInjectedEpoch: 81})
+	seedItem(KnowledgeItem{ID: "gc-due", ItemKind: "always_on_fact", Origin: "auto_adjudicated", Status: "archived", CreatedEpoch: 50, LastHitEpoch: 80})
+
+	purged0, err := store.PurgeExpiredArchivedKnowledgeItems(ctx, "scope:stale", 100, 0)
+	if err != nil || purged0 != 0 {
+		t.Fatalf("PurgeExpiredArchivedKnowledgeItems(disabled) = (%d, %v), want (0, nil)", purged0, err)
+	}
+	purged, err := store.PurgeExpiredArchivedKnowledgeItems(ctx, "scope:stale", 100, 20)
+	if err != nil || purged != 2 { // st-arch (created=1) + gc-due (last_hit=80)
+		t.Fatalf("PurgeExpiredArchivedKnowledgeItems = (%d, %v), want (2, nil)", purged, err)
+	}
+	if _, err := store.GetKnowledgeItem(ctx, "gc-pin"); err != nil {
+		t.Fatalf("pinned archived item should survive purge: %v", err)
+	}
+	if _, err := store.GetKnowledgeItem(ctx, "gc-fresh"); err != nil {
+		t.Fatalf("fresh archived item should survive purge: %v", err)
+	}
+	if _, err := store.GetKnowledgeItem(ctx, "gc-due"); !errors.Is(err, ErrKnowledgeItemNotFound) {
+		t.Fatalf("gc-due should be purged, got err=%v", err)
+	}
+
+	// 6. FK semantics: deleting proposal sets source_proposal_id = NULL; deleting project cascades knowledge_items.
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM knowledge_proposals WHERE id = ?;`, propID); err != nil {
+		t.Fatalf("delete source proposal: %v", err)
+	}
+	afterPropDel, err := store.GetKnowledgeItem(ctx, "ki-1")
+	if err != nil || afterPropDel.SourceProposalID != nil {
+		t.Fatalf("after proposal delete: item=%+v err=%v, want SourceProposalID=nil", afterPropDel, err)
+	}
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM projects WHERE id = 'p-ki';`); err != nil {
+		t.Fatalf("delete project p-ki: %v", err)
+	}
+	if _, err := store.GetKnowledgeItem(ctx, "ki-1"); !errors.Is(err, ErrKnowledgeItemNotFound) {
+		t.Fatalf("ki-1 should cascade delete with project, got err=%v", err)
+	}
+}
+
+func TestV7ToolMacrosAndCommandLogMiningPrune(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedProject(t, store, "p-tm", "PTM")
+	seedSession(t, store, "s-tm", strPtr("p-tm"), "macro session", "idle")
+
+	// 1. ToolMacro upsert, get by ID/name, list, JSON tag count (19), run/pin/status, validation.
+	m1 := ToolMacro{
+		ID:                "tm-1",
+		Scope:             "project:p-tm",
+		ProjectID:         strPtr("p-tm"),
+		Name:              "go_test_db",
+		Description:       "Run DB unit tests",
+		Runner:            "exec",
+		ReadOnly:          true,
+		ParamsSchemaJSON:  `[{"name":"pkg","type":"string"}]`,
+		StepsJSON:         `[{"cmd":"go test ./internal/db"}]`,
+		FingerprintSHA256: strings.Repeat("c", 64),
+		CreatedEpoch:      5,
+		CreatedAt:         now,
+		UpdatedAt:         now,
+	}
+	if err := store.UpsertToolMacro(ctx, m1); err != nil {
+		t.Fatalf("UpsertToolMacro(tm-1): %v", err)
+	}
+	gotByID, err := store.GetToolMacroByID(ctx, "tm-1")
+	if err != nil {
+		t.Fatalf("GetToolMacroByID: %v", err)
+	}
+	gotByName, err := store.GetToolMacroByName(ctx, "project:p-tm", "go_test_db")
+	if err != nil {
+		t.Fatalf("GetToolMacroByName: %v", err)
+	}
+	if gotByID.ID != gotByName.ID || !gotByID.ReadOnly || gotByID.Status != "active" || gotByID.Pinned {
+		t.Fatalf("macro lookup mismatch: byID=%+v byName=%+v", gotByID, gotByName)
+	}
+	rawMacroJSON, err := json.Marshal(gotByID)
+	if err != nil {
+		t.Fatalf("json.Marshal(ToolMacro): %v", err)
+	}
+	var macroMap map[string]any
+	if err := json.Unmarshal(rawMacroJSON, &macroMap); err != nil {
+		t.Fatalf("json.Unmarshal(ToolMacro): %v", err)
+	}
+	if len(macroMap) != 19 {
+		t.Fatalf("ToolMacro JSON field count = %d, want 19: %v", len(macroMap), macroMap)
+	}
+
+	// Upsert conflict on (scope, name) with different ID updates in place and preserves stable id.
+	m1Dup := m1
+	m1Dup.ID = "tm-1-other"
+	m1Dup.Description = "Run DB unit tests v2"
+	m1Dup.UpdatedAt = now + 5
+	if err := store.UpsertToolMacro(ctx, m1Dup); err != nil {
+		t.Fatalf("UpsertToolMacro(conflict scope+name): %v", err)
+	}
+	afterConflict, err := store.GetToolMacroByName(ctx, "project:p-tm", "go_test_db")
+	if err != nil || afterConflict.ID != "tm-1" || afterConflict.Description != "Run DB unit tests v2" {
+		t.Fatalf("after (scope,name) conflict upsert: macro=%+v err=%v", afterConflict, err)
+	}
+
+	// Run counters, pin, status archive & restore.
+	if err := store.RecordToolMacroRun(ctx, "tm-1", 12, true, now+10); err != nil {
+		t.Fatalf("RecordToolMacroRun(ok): %v", err)
+	}
+	if err := store.RecordToolMacroRun(ctx, "tm-1", 14, false, now+11); err != nil {
+		t.Fatalf("RecordToolMacroRun(fail): %v", err)
+	}
+	if err := store.SetToolMacroPinned(ctx, "tm-1", true, now+12); err != nil {
+		t.Fatalf("SetToolMacroPinned: %v", err)
+	}
+	if err := store.SetToolMacroStatus(ctx, "tm-1", "archived", 15, now+13); err != nil {
+		t.Fatalf("SetToolMacroStatus(archived): %v", err)
+	}
+	archM, err := store.GetToolMacroByID(ctx, "tm-1")
+	if err != nil || archM.Status != "archived" || !archM.Pinned || archM.RunCount != 2 || archM.SuccessCount != 1 || archM.FailCount != 1 || archM.LastUsedEpoch != 14 {
+		t.Fatalf("archived macro mismatch: %+v err=%v", archM, err)
+	}
+	if err := store.SetToolMacroStatus(ctx, "tm-1", "active", 30, now+14); err != nil {
+		t.Fatalf("SetToolMacroStatus(active): %v", err)
+	}
+	restoredM, err := store.GetToolMacroByID(ctx, "tm-1")
+	if err != nil || restoredM.Status != "active" || restoredM.LastUsedEpoch != 30 {
+		t.Fatalf("restored macro mismatch: %+v err=%v", restoredM, err)
+	}
+	listedM, err := store.ListToolMacros(ctx, "project:p-tm", "active")
+	if err != nil || len(listedM) != 1 || listedM[0].ID != "tm-1" {
+		t.Fatalf("ListToolMacros = (%+v, %v), want [tm-1]", listedM, err)
+	}
+
+	// Validation & missing errors.
+	if err := store.UpsertToolMacro(ctx, ToolMacro{ID: "bad", Scope: "s", Name: "n", Runner: "bogus", StepsJSON: "[]", FingerprintSHA256: "f"}); !errors.Is(err, ErrInvalidToolMacro) {
+		t.Fatalf("invalid runner err = %v, want ErrInvalidToolMacro", err)
+	}
+	if _, err := store.GetToolMacroByID(ctx, "missing-tm"); !errors.Is(err, ErrToolMacroNotFound) {
+		t.Fatalf("missing macro err = %v, want ErrToolMacroNotFound", err)
+	}
+	if _, err := store.Reader().ExecContext(ctx, `DELETE FROM tool_macros;`); err == nil {
+		t.Fatal("expected reader pool to reject DELETE on tool_macros")
+	}
+
+	// 2. ToolCommandLog: append, survives DeleteSession (no FK to sessions!), list unmined, mark mined & prune.
+	for i := range 5 {
+		entry := ToolCommandLogEntry{
+			SessionID:    "s-tm",
+			ProjectID:    strPtr("p-tm"),
+			TurnSeq:      i + 1,
+			Runner:       "shell",
+			CommandText:  fmt.Sprintf("go test ./pkg/%d", i),
+			StructuralFP: "fp-go-test",
+			IsError:      i == 4,
+			CreatedAt:    now + int64(i*100),
+		}
+		if err := store.AppendToolCommandLog(ctx, entry); err != nil {
+			t.Fatalf("AppendToolCommandLog(%d): %v", i, err)
+		}
+	}
+	if err := store.AppendToolCommandLog(ctx, ToolCommandLogEntry{SessionID: "", Runner: "shell", CommandText: "ls", StructuralFP: "fp"}); !errors.Is(err, ErrInvalidToolCommandLog) {
+		t.Fatalf("empty session_id err = %v, want ErrInvalidToolCommandLog", err)
+	}
+
+	// Delete the session and prove tool_command_log rows survive!
+	if err := store.DeleteSession(ctx, "s-tm"); err != nil {
+		t.Fatalf("DeleteSession(s-tm): %v", err)
+	}
+	unmined, err := store.ListUnminedToolCommands(ctx, "p-tm", 10)
+	if err != nil || len(unmined) != 5 {
+		t.Fatalf("ListUnminedToolCommands after DeleteSession = (len=%d, err=%v), want 5", len(unmined), err)
+	}
+	rawLogJSON, err := json.Marshal(unmined[0])
+	if err != nil {
+		t.Fatalf("json.Marshal(ToolCommandLogEntry): %v", err)
+	}
+	var logMap map[string]any
+	if err := json.Unmarshal(rawLogJSON, &logMap); err != nil {
+		t.Fatalf("json.Unmarshal(ToolCommandLogEntry): %v", err)
+	}
+	if len(logMap) != 10 {
+		t.Fatalf("ToolCommandLogEntry JSON field count = %d, want 10: %v", len(logMap), logMap)
+	}
+
+	// Mark first two mined, prune age <= (now+500 - 450 = now+50 => deletes row 0 at now+0), and cap maxRows=3 (keeps rows 2,3,4).
+	if err := store.MarkToolCommandsMinedAndPrune(ctx, []int64{unmined[0].ID, unmined[1].ID}, now+500, 450, 3); err != nil {
+		t.Fatalf("MarkToolCommandsMinedAndPrune: %v", err)
+	}
+	var totalLogs int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_command_log;`).Scan(&totalLogs); err != nil {
+		t.Fatalf("count tool_command_log: %v", err)
+	}
+	if totalLogs != 3 {
+		t.Fatalf("total tool_command_log after prune = %d, want 3", totalLogs)
+	}
+	remainingUnmined, err := store.ListUnminedToolCommands(ctx, "p-tm", 10)
+	if err != nil || len(remainingUnmined) != 3 || remainingUnmined[0].ID != unmined[2].ID || remainingUnmined[2].ID != unmined[4].ID {
+		t.Fatalf("remainingUnmined = (%+v, %v), want [id=%d..%d]", remainingUnmined, err, unmined[2].ID, unmined[4].ID)
+	}
+
+	// Deleting project cascades tool_macros and tool_command_log.
+	if _, err := store.Writer().ExecContext(ctx, `DELETE FROM projects WHERE id = 'p-tm';`); err != nil {
+		t.Fatalf("delete project p-tm: %v", err)
+	}
+	var remMacros, remCmds int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_macros;`).Scan(&remMacros); err != nil {
+		t.Fatalf("count tool_macros after project delete: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM tool_command_log;`).Scan(&remCmds); err != nil {
+		t.Fatalf("count tool_command_log after project delete: %v", err)
+	}
+	if remMacros != 0 || remCmds != 0 {
+		t.Fatalf("after project delete: tool_macros=%d tool_command_log=%d, want 0, 0", remMacros, remCmds)
 	}
 }
