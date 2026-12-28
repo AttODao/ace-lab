@@ -8,12 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path"
 	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
 	"sync"
+	"time"
 	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/acp"
@@ -24,6 +26,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
+	"github.com/AttODao/ace-lab/internal/procutil"
 	"github.com/AttODao/ace-lab/internal/visual"
 )
 
@@ -34,12 +37,14 @@ const (
 
 // Sentinel errors returned by GateRunner.
 var (
-	ErrTooManySubsystems  = errors.New("gate: diff spans more than max_subsystems_per_wave")
-	ErrMissingReproProof  = errors.New("gate: bugfix missing repro_evidence_ref")
-	ErrUnsafePreApplyRef  = errors.New("gate: unsafe pre_apply_ref rejected before rollback execution")
-	ErrGateFailed         = errors.New("gate: mechanical gate failed")
-	ErrReviewerBlocked    = errors.New("gate: reviewer findings unresolved after 2 rounds")
-	ErrVisualCheckBlocked = errors.New("gate: visual inspection blocked after 2 rounds")
+	ErrTooManySubsystems       = errors.New("gate: diff spans more than max_subsystems_per_wave")
+	ErrMissingReproProof       = errors.New("gate: bugfix missing repro_evidence_ref")
+	ErrUnsafePreApplyRef       = errors.New("gate: unsafe pre_apply_ref rejected before rollback execution")
+	ErrGateFailed              = errors.New("gate: mechanical gate failed")
+	ErrReviewerBlocked         = errors.New("gate: reviewer findings unresolved after 2 rounds")
+	ErrVisualCheckBlocked      = errors.New("gate: visual inspection blocked after 2 rounds")
+	ErrProposalLintFailed      = errors.New("gate: cannot apply proposal with failed lint status")
+	ErrProposalApplyNotAllowed = errors.New("gate: proposal target cannot be applied by this actor")
 )
 
 // GateRunRequest defines one Tier 4 GateRunner evaluation pass.
@@ -138,6 +143,11 @@ func WithGateLinterOptions(opts knowledge.LinterOptions) GateOption {
 	return func(g *GateRunner) { g.linterOpts = opts }
 }
 
+// WithGateLearningConfig configures LearningConfig for Stage 2 adaptive effort escalation.
+func WithGateLearningConfig(cfg config.LearningConfig) GateOption {
+	return func(g *GateRunner) { g.learningCfg = cfg }
+}
+
 type replanEntry struct {
 	maxSame int
 	tracker *acp.ReplanTracker
@@ -157,6 +167,7 @@ type GateRunner struct {
 	clock        config.Clock
 	knowledgeDir string
 	linterOpts   knowledge.LinterOptions
+	learningCfg  config.LearningConfig
 
 	mu      sync.Mutex
 	replans map[string]replanEntry
@@ -3346,4 +3357,2004 @@ func harvestFlowRepairs(ctx context.Context, store *db.Store, opts ReflectOption
 		})
 	}
 	return out, scanned, seen, nil
+}
+
+// ApplyProposalDeps supplies dependencies for shared proposal application.
+type ApplyProposalDeps struct {
+	Store             *db.Store
+	KnowledgeDir      string
+	ConfigDir         string
+	LinterOptions     knowledge.LinterOptions
+	Clock             config.Clock
+	ProjectRootLookup func(ctx context.Context, projectID string) (string, error)
+}
+
+// ApplyProposalResult summarizes an applied or approved knowledge proposal.
+type ApplyProposalResult struct {
+	Proposal        db.KnowledgeProposal `json:"proposal"`
+	AppliedRef      string               `json:"applied_ref,omitempty"`
+	KnowledgeItemID string               `json:"knowledge_item_id,omitempty"`
+	StorageRef      string               `json:"storage_ref,omitempty"`
+	TargetPath      string               `json:"target_path,omitempty"`
+}
+
+type applyProposalOpts struct {
+	ReviveItemID     string
+	ExtraAnchors     []string
+	RuleNameOverride string
+}
+
+type proposalApplyPlan struct {
+	applyFn          func(context.Context) (string, error)
+	itemScope        string
+	itemProjID       *string
+	itemKind         string
+	storageRef       string
+	itemID           string
+	itemBody         string
+	itemTitle        string
+	cueOrPaths       []string
+	anchorSrc        string
+	targetPath       string
+	adjudicationJSON string
+}
+
+// ApplyApprovedProposal atomically transitions a pending proposal through pending -> approved -> applied
+// (reverting approved -> pending on any disk failure), writes the target fact, rule, or skill to disk,
+// and upserts the tracking knowledge_items row with origin "auto_adjudicated" (when actor == "auto_critic")
+// or "human_approved".
+func ApplyApprovedProposal(
+	ctx context.Context,
+	deps ApplyProposalDeps,
+	proposalID, actor string,
+	requireCleanWorktree bool,
+) (ApplyProposalResult, error) {
+	return applyApprovedProposalWithOpts(ctx, deps, proposalID, actor, requireCleanWorktree, applyProposalOpts{})
+}
+
+func applyApprovedProposalWithOpts(
+	ctx context.Context,
+	deps ApplyProposalDeps,
+	proposalID, actor string,
+	requireCleanWorktree bool,
+	opts applyProposalOpts,
+) (ApplyProposalResult, error) {
+	if deps.Store == nil {
+		return ApplyProposalResult{}, errors.New("gate: nil db store")
+	}
+	propID := strings.TrimSpace(proposalID)
+	if propID == "" {
+		return ApplyProposalResult{}, fmt.Errorf("%w: empty proposal id", db.ErrInvalidProposal)
+	}
+	clk := deps.Clock
+	if clk == nil {
+		clk = config.RealClock{}
+	}
+	nowUnix := clk.Now().Unix()
+
+	p, err := deps.Store.GetKnowledgeProposal(ctx, propID)
+	if err != nil {
+		return ApplyProposalResult{}, err
+	}
+	if p.Status != "pending" {
+		return ApplyProposalResult{}, fmt.Errorf("%w: proposal %s is already %s", db.ErrProposalAlreadyResolved, propID, p.Status)
+	}
+	if p.LintStatus == "failed" {
+		return ApplyProposalResult{}, ErrProposalLintFailed
+	}
+
+	origin := "human_approved"
+	isAuto := strings.TrimSpace(actor) == "auto_critic"
+	if isAuto {
+		origin = "auto_adjudicated"
+	}
+
+	switch p.TargetKind {
+	case "gate", "model_profile":
+		if isAuto {
+			return ApplyProposalResult{}, fmt.Errorf("%w: %s cannot be auto-applied", ErrProposalApplyNotAllowed, p.TargetKind)
+		}
+		updated, cerr := deps.Store.TransitionKnowledgeProposalStatus(ctx, propID, "pending", "approved", nil)
+		if cerr != nil {
+			return ApplyProposalResult{}, cerr
+		}
+		return ApplyProposalResult{Proposal: updated, TargetPath: p.TargetPath}, nil
+
+	case "fact", "rule", "skill":
+		if isAuto && p.TargetKind == "skill" {
+			return ApplyProposalResult{}, fmt.Errorf("%w: skill cannot be auto-applied", ErrProposalApplyNotAllowed)
+		}
+	default:
+		return ApplyProposalResult{}, fmt.Errorf("%w: unsupported target_kind %q", db.ErrInvalidProposal, p.TargetKind)
+	}
+
+	plan, err := buildProposalApplyPlan(ctx, deps, p, isAuto, requireCleanWorktree, clk, opts)
+	if err != nil {
+		return ApplyProposalResult{}, err
+	}
+	return commitProposalApply(ctx, deps, propID, origin, nowUnix, opts, plan)
+}
+
+func buildProposalApplyPlan(
+	ctx context.Context,
+	deps ApplyProposalDeps,
+	p db.KnowledgeProposal,
+	isAuto bool,
+	requireCleanWorktree bool,
+	clk config.Clock,
+	opts applyProposalOpts,
+) (proposalApplyPlan, error) {
+	kopts := deps.LinterOptions
+	if kopts.Clock == nil {
+		kopts.Clock = clk
+	}
+	kopts.RequireCleanWorktree = requireCleanWorktree
+	knowledgeDir := strings.TrimSpace(deps.KnowledgeDir)
+
+	var plan proposalApplyPlan
+	plan.adjudicationJSON = p.AdjudicationJSON
+
+	switch p.TargetKind {
+	case "fact":
+		factKind := deriveProposalFactKind(p)
+		cue := strings.TrimSpace(p.Cue)
+		meta := knowledge.FactMetadata{
+			Cue:         cue,
+			EvidenceRef: p.ID,
+			Kind:        factKind,
+			Confidence:  p.Confidence,
+		}
+		projRoot := ""
+		if p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != "" {
+			pid := strings.TrimSpace(*p.ProjectID)
+			resolved, rerr := resolveProjectRoot(ctx, deps, pid)
+			if rerr != nil {
+				return proposalApplyPlan{}, rerr
+			}
+			if resolved != "" {
+				if _, stErr := os.Stat(filepath.Join(resolved, ".git")); stErr == nil {
+					projRoot = resolved
+				}
+			}
+			if isAuto && projRoot == "" {
+				return proposalApplyPlan{}, fmt.Errorf("gate: project %q has no git repository for auto fact apply", pid)
+			}
+		}
+		if projRoot == "" && knowledgeDir == "" {
+			return proposalApplyPlan{}, errors.New("gate: no project git repository or knowledge_dir configured for fact proposal")
+		}
+		entry := strings.TrimSpace(p.Lesson)
+		if projRoot == "" {
+			entry = knowledge.FormatGlobalFactText(p.Dimension, entry)
+		}
+		formatted, ferr := knowledge.FormatStructuredFact(entry, meta)
+		if ferr != nil {
+			return proposalApplyPlan{}, ferr
+		}
+		canonicalBullet := "- " + formatted
+		contentSHA := sha256HexFull(canonicalBullet)
+		plan.itemID = "fact:" + contentSHA[:16]
+		plan.itemBody = canonicalBullet
+		plan.itemTitle = procutil.TruncateUTF8Bytes(strings.TrimSpace(p.Title), 120)
+		if plan.itemTitle == "" {
+			plan.itemTitle = procutil.TruncateUTF8Bytes(entry, 120)
+		}
+		plan.itemKind = "always_on_fact"
+		if cue != "" {
+			plan.cueOrPaths = []string{cue}
+			if isPathGatedFactCue(cue) {
+				plan.itemKind = "path_gated_fact"
+			}
+		}
+		plan.anchorSrc = entry + " " + cue
+		if projRoot != "" {
+			pid := strings.TrimSpace(*p.ProjectID)
+			plan.itemScope = "project:" + pid
+			plan.itemProjID = &pid
+			plan.storageRef = knowledge.FactsFileRelPath
+			plan.targetPath = knowledge.FactsFileRelPath
+			plan.applyFn = func(runCtx context.Context) (string, error) {
+				return knowledge.AppendStructuredFact(runCtx, projRoot, entry, meta, kopts)
+			}
+		} else {
+			plan.itemScope = "global"
+			plan.storageRef = knowledge.GlobalFactsFileName
+			plan.targetPath = knowledge.GlobalFactsFileName
+			plan.applyFn = func(runCtx context.Context) (string, error) {
+				return knowledge.AppendStructuredGlobalFact(runCtx, knowledgeDir, entry, meta, kopts)
+			}
+		}
+
+	case "rule":
+		if knowledgeDir == "" {
+			return proposalApplyPlan{}, knowledge.ErrKnowledgeDirUnset
+		}
+		ruleName, nerr := resolveProposalRuleName(p, opts.RuleNameOverride)
+		if nerr != nil {
+			return proposalApplyPlan{}, nerr
+		}
+		ruleContent := buildProposalRuleContent(p)
+		doc := knowledge.ParseRuleFrontmatter(ruleName, ruleContent)
+		if isAuto {
+			if err := knowledge.LintAutoKnowledgeContent(ruleContent); err != nil {
+				return proposalApplyPlan{}, err
+			}
+			if doc.ProjectID == "" {
+				return proposalApplyPlan{}, errors.New("gate: auto rule requires project frontmatter")
+			}
+			if err := knowledge.ValidateAutoRulePathGlobs(doc.Paths); err != nil {
+				return proposalApplyPlan{}, err
+			}
+		}
+		plan.itemScope = "global"
+		if p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != "" {
+			pid := strings.TrimSpace(*p.ProjectID)
+			plan.itemScope = "project:" + pid
+			plan.itemProjID = &pid
+		}
+		plan.itemKind = "always_on_rule"
+		if len(doc.Paths) > 0 {
+			plan.itemKind = "path_gated_rule"
+			plan.cueOrPaths = doc.Paths
+		}
+		plan.storageRef = "rules/" + ruleName + ".md"
+		plan.targetPath = plan.storageRef
+		plan.itemID = "rule:" + ruleName + ".md"
+		plan.itemBody = ruleContent
+		plan.itemTitle = procutil.TruncateUTF8Bytes(strings.TrimSpace(p.Title), 120)
+		plan.anchorSrc = doc.Body + " " + strings.Join(doc.Paths, " ")
+		plan.applyFn = func(_ context.Context) (string, error) {
+			if werr := knowledge.WriteRule(knowledgeDir, deps.ConfigDir, ruleName, ruleContent, kopts); werr != nil {
+				return "", werr
+			}
+			return plan.storageRef, nil
+		}
+
+	case "skill":
+		if knowledgeDir == "" {
+			return proposalApplyPlan{}, knowledge.ErrKnowledgeDirUnset
+		}
+		slug := resolveProposalSkillSlug(p)
+		skillContent := buildProposalSkillContent(p, slug)
+		plan.itemScope = "global"
+		if p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != "" {
+			pid := strings.TrimSpace(*p.ProjectID)
+			plan.itemScope = "project:" + pid
+			plan.itemProjID = &pid
+		}
+		plan.itemKind = "skill"
+		plan.storageRef = "skills/" + slug + "/SKILL.md"
+		plan.targetPath = plan.storageRef
+		plan.itemID = "skill:" + slug
+		plan.itemBody = skillContent
+		plan.itemTitle = procutil.TruncateUTF8Bytes(strings.TrimSpace(p.Title), 120)
+		plan.anchorSrc = p.Lesson + " " + p.Cue + " " + slug
+		plan.applyFn = func(_ context.Context) (string, error) {
+			if _, werr := knowledge.WriteSkill(knowledgeDir, slug, skillContent); werr != nil {
+				return "", werr
+			}
+			return plan.storageRef, nil
+		}
+	}
+	return plan, nil
+}
+
+func commitProposalApply(
+	ctx context.Context,
+	deps ApplyProposalDeps,
+	propID, origin string,
+	nowUnix int64,
+	opts applyProposalOpts,
+	plan proposalApplyPlan,
+) (ApplyProposalResult, error) {
+	// Atomic CAS pending -> approved before any disk mutation to prevent double-apply.
+	if _, cerr := deps.Store.TransitionKnowledgeProposalStatus(ctx, propID, "pending", "approved", nil); cerr != nil {
+		return ApplyProposalResult{}, cerr
+	}
+
+	appliedRef, applyErr := plan.applyFn(ctx)
+	if applyErr != nil {
+		revCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+		defer cancel()
+		if _, revErr := deps.Store.TransitionKnowledgeProposalStatus(revCtx, propID, "approved", "pending", nil); revErr != nil {
+			return ApplyProposalResult{}, errors.Join(applyErr, fmt.Errorf("gate: revert proposal %s status: %w", propID, revErr))
+		}
+		return ApplyProposalResult{}, applyErr
+	}
+
+	finalizeCtx, finalizeCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer finalizeCancel()
+	updated, terr := deps.Store.TransitionKnowledgeProposalStatus(finalizeCtx, propID, "approved", "applied", &appliedRef)
+	if terr != nil {
+		return ApplyProposalResult{}, terr
+	}
+
+	curEpoch, eerr := deps.Store.GetActivityEpoch(finalizeCtx, plan.itemScope)
+	if eerr != nil {
+		return ApplyProposalResult{}, fmt.Errorf("gate: get activity epoch for %s: %w", plan.itemScope, eerr)
+	}
+
+	finalItemID := plan.itemID
+	if reviveID := strings.TrimSpace(opts.ReviveItemID); reviveID != "" {
+		if rerr := deps.Store.RestoreKnowledgeItem(finalizeCtx, reviveID, curEpoch, nowUnix); rerr != nil {
+			return ApplyProposalResult{}, fmt.Errorf("gate: restore archived knowledge_item %s: %w", reviveID, rerr)
+		}
+		finalItemID = reviveID
+	}
+
+	cueJSON := "[]"
+	if len(plan.cueOrPaths) > 0 {
+		rawCue, merr := json.Marshal(plan.cueOrPaths)
+		if merr != nil {
+			return ApplyProposalResult{}, fmt.Errorf("gate: marshal cue_or_paths_json: %w", merr)
+		}
+		cueJSON = string(rawCue)
+	}
+
+	extraAnchors := append([]string(nil), opts.ExtraAnchors...)
+	if strings.TrimSpace(plan.adjudicationJSON) != "" {
+		var rec struct {
+			AnchorTokens []string `json:"anchor_tokens"`
+		}
+		if jerr := json.Unmarshal([]byte(plan.adjudicationJSON), &rec); jerr == nil && len(rec.AnchorTokens) > 0 {
+			extraAnchors = append(extraAnchors, rec.AnchorTokens...)
+		}
+	}
+	anchors := mergeValidatedAnchorTokens(plan.anchorSrc, "", extraAnchors)
+	anchorBytes, merr := json.Marshal(anchors)
+	if merr != nil {
+		return ApplyProposalResult{}, fmt.Errorf("gate: marshal anchor_tokens_json: %w", merr)
+	}
+
+	propIDCopy := propID
+	item := db.KnowledgeItem{
+		ID:               finalItemID,
+		Scope:            plan.itemScope,
+		ProjectID:        plan.itemProjID,
+		ItemKind:         plan.itemKind,
+		Origin:           origin,
+		SourceProposalID: &propIDCopy,
+		StorageRef:       plan.storageRef,
+		ContentSHA256:    sha256HexFull(plan.itemBody),
+		Title:            plan.itemTitle,
+		Content:          plan.itemBody,
+		CueOrPathsJSON:   cueJSON,
+		AnchorTokensJSON: string(anchorBytes),
+		Pinned:           false,
+		Status:           "active",
+		CreatedEpoch:     curEpoch,
+		CreatedAt:        nowUnix,
+		UpdatedAt:        nowUnix,
+	}
+	if uerr := deps.Store.UpsertKnowledgeItem(finalizeCtx, item); uerr != nil {
+		return ApplyProposalResult{}, fmt.Errorf("gate: upsert knowledge_item %s: %w", finalItemID, uerr)
+	}
+
+	return ApplyProposalResult{
+		Proposal:        updated,
+		AppliedRef:      appliedRef,
+		KnowledgeItemID: finalItemID,
+		StorageRef:      plan.storageRef,
+		TargetPath:      plan.targetPath,
+	}, nil
+}
+
+func sha256HexFull(s string) string {
+	sum := sha256.Sum256([]byte(s))
+	return hex.EncodeToString(sum[:])
+}
+
+func parseJSONStringSlice(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || trimmed == "[]" || trimmed == "null" {
+		return nil
+	}
+	var out []string
+	if err := json.Unmarshal([]byte(trimmed), &out); err != nil {
+		return nil
+	}
+	return out
+}
+
+func isPathGatedFactCue(cue string) bool {
+	c := strings.TrimSpace(cue)
+	if c == "" || !strings.ContainsAny(c, "*/") {
+		return false
+	}
+	if glob.ValidateGlob(c) != nil {
+		return false
+	}
+	norm := filepath.ToSlash(c)
+	return strings.Trim(norm, "*/.?") != ""
+}
+
+func deriveProposalFactKind(p db.KnowledgeProposal) string {
+	if _, parsedMeta := knowledge.ParseStructuredFactLine(p.ProposedContent); parsedMeta.Kind != "" {
+		return parsedMeta.Kind
+	}
+	switch p.SourceKind {
+	case "review_finding":
+		return "review_lesson"
+	case "gate_recovery", "three_strike", "human_unlock", "visual_failure", "post_apply_rollback", "flow_repair":
+		return "invariant"
+	default:
+		if p.Dimension == "INV" {
+			return "invariant"
+		}
+		return "hypothesis"
+	}
+}
+
+func resolveProjectRoot(ctx context.Context, deps ApplyProposalDeps, projectID string) (string, error) {
+	pid := strings.TrimSpace(projectID)
+	if pid == "" {
+		return "", nil
+	}
+	if deps.ProjectRootLookup != nil {
+		root, err := deps.ProjectRootLookup(ctx, pid)
+		if err != nil {
+			return "", fmt.Errorf("gate: resolve project root %s: %w", pid, err)
+		}
+		if strings.TrimSpace(root) != "" {
+			return strings.TrimSpace(root), nil
+		}
+	}
+	if deps.Store == nil {
+		return "", nil
+	}
+	var rootPath string
+	err := deps.Store.Reader().QueryRowContext(ctx, `SELECT root_path FROM projects WHERE id = ?;`, pid).Scan(&rootPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("gate: query project root_path %s: %w", pid, err)
+	}
+	return strings.TrimSpace(rootPath), nil
+}
+
+func resolveProposalRuleName(p db.KnowledgeProposal, override string) (string, error) {
+	if ov := strings.TrimSpace(override); ov != "" {
+		return knowledge.ValidateRuleName(ov)
+	}
+	tp := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p.TargetPath)), "./")
+	tp = strings.TrimPrefix(tp, "rules/")
+	if tp != "" && !strings.Contains(tp, "/") {
+		if clean, err := knowledge.ValidateRuleName(tp); err == nil {
+			return clean, nil
+		}
+	}
+	slug := slugifyIdentifier(p.Title, 32)
+	if slug == "" {
+		slug = "rule"
+	}
+	cand := fmt.Sprintf("rule-%s-%s", slug, sha256Prefix(p.ID)[:6])
+	return knowledge.ValidateRuleName(cand)
+}
+
+func buildProposalRuleContent(p db.KnowledgeProposal) string {
+	norm := strings.ReplaceAll(p.ProposedContent, "\r\n", "\n")
+	if strings.HasPrefix(norm, "---\n") {
+		if !strings.HasSuffix(norm, "\n") {
+			norm += "\n"
+		}
+		return norm
+	}
+	var b strings.Builder
+	hasProj := p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != ""
+	cue := strings.TrimSpace(p.Cue)
+	hasCueGlob := isPathGatedFactCue(cue)
+	if hasProj || hasCueGlob {
+		b.WriteString("---\n")
+		if hasProj {
+			fmt.Fprintf(&b, "project: %s\n", sanitizeYAMLScalarLine(*p.ProjectID))
+		}
+		if hasCueGlob {
+			b.WriteString("paths:\n")
+			fmt.Fprintf(&b, "  - %q\n", sanitizeYAMLScalarLine(cue))
+		}
+		b.WriteString("---\n")
+	}
+	title := normalizeSingleLine(p.Title)
+	if title != "" {
+		fmt.Fprintf(&b, "# %s\n\n", title)
+	}
+	body := strings.TrimSpace(p.Lesson)
+	if body == "" {
+		body = strings.TrimSpace(norm)
+	}
+	b.WriteString(body)
+	b.WriteString("\n")
+	return b.String()
+}
+
+func resolveProposalSkillSlug(p db.KnowledgeProposal) string {
+	tp := strings.TrimPrefix(filepath.ToSlash(strings.TrimSpace(p.TargetPath)), "./")
+	tp = strings.TrimPrefix(tp, "skills/")
+	tp = strings.TrimSuffix(tp, "/SKILL.md")
+	tp = strings.TrimSuffix(tp, "SKILL.md")
+	tp = strings.Trim(tp, "/")
+	if idx := strings.IndexByte(tp, '/'); idx > 0 {
+		tp = tp[:idx]
+	}
+	slug := slugifyIdentifier(tp, 64)
+	if slug == "" {
+		slug = slugifyIdentifier(p.Title, 48)
+	}
+	if slug == "" {
+		slug = "skill-" + sha256Prefix(p.ID)[:8]
+	}
+	return slug
+}
+
+func buildProposalSkillContent(p db.KnowledgeProposal, slug string) string {
+	norm := strings.ReplaceAll(p.ProposedContent, "\r\n", "\n")
+	if strings.HasPrefix(norm, "---\n") || strings.HasPrefix(norm, "# ") {
+		if !strings.HasSuffix(norm, "\n") {
+			norm += "\n"
+		}
+		return norm
+	}
+	desc := normalizeSingleLine(p.Title)
+	if desc == "" {
+		desc = normalizeSingleLine(p.Lesson)
+	}
+	desc = sanitizeYAMLScalarLine(truncateRunes(desc, 120))
+	var b strings.Builder
+	b.WriteString("---\n")
+	fmt.Fprintf(&b, "name: %s\n", slug)
+	fmt.Fprintf(&b, "description: %q\n", desc)
+	if p.ProjectID != nil && strings.TrimSpace(*p.ProjectID) != "" {
+		fmt.Fprintf(&b, "project: %s\n", sanitizeYAMLScalarLine(*p.ProjectID))
+	}
+	b.WriteString("---\n")
+	title := normalizeSingleLine(p.Title)
+	if title == "" {
+		title = slug
+	}
+	fmt.Fprintf(&b, "# %s\n\n## Trigger\n", title)
+	if cue := strings.TrimSpace(p.Cue); cue != "" {
+		fmt.Fprintf(&b, "When working with `%s` or related workflows:\n\n", cue)
+	} else {
+		b.WriteString("When handling this recurring operational workflow:\n\n")
+	}
+	body := strings.TrimSpace(p.Lesson)
+	if body == "" {
+		body = strings.TrimSpace(norm)
+	}
+	b.WriteString(body)
+	b.WriteString("\n")
+	return b.String()
+}
+
+func removeAutoKnowledgeArtifact(
+	ctx context.Context,
+	store *db.Store,
+	knowledgeDir, configDir string,
+	linterOpts knowledge.LinterOptions,
+	repoRoot string,
+	item db.KnowledgeItem,
+	reason string,
+	curEpoch int64,
+	nowUnix int64,
+) (skippedDirty bool, err error) {
+	switch item.ItemKind {
+	case "path_gated_fact", "always_on_fact":
+		if item.ProjectID != nil && strings.TrimSpace(*item.ProjectID) != "" {
+			if strings.TrimSpace(repoRoot) == "" {
+				return false, nil
+			}
+			_, _, rerr := knowledge.RemoveProjectFactLine(ctx, repoRoot, item.Content, reason, true)
+			if rerr != nil {
+				if errors.Is(rerr, knowledge.ErrDirtyWorktreeForAutoFact) {
+					return true, nil
+				}
+				return false, fmt.Errorf("gate: remove project fact line for %s: %w", item.ID, rerr)
+			}
+			return false, nil
+		}
+		if strings.TrimSpace(knowledgeDir) != "" {
+			if _, rerr := knowledge.RemoveGlobalFactLine(knowledgeDir, item.Content); rerr != nil {
+				return false, fmt.Errorf("gate: remove global fact line for %s: %w", item.ID, rerr)
+			}
+		}
+		return false, nil
+
+	case "path_gated_rule", "always_on_rule":
+		ruleName, ok := extractAutoRuleNameFromRef(item.StorageRef)
+		if !ok {
+			if after, hasPref := strings.CutPrefix(item.ID, "rule:"); hasPref {
+				if clean, verr := knowledge.ValidateRuleName(after); verr == nil && strings.HasPrefix(clean, "auto-") {
+					ruleName = clean
+					ok = true
+				}
+			}
+		}
+		if !ok || strings.TrimSpace(knowledgeDir) == "" {
+			return false, nil
+		}
+		if _, derr := knowledge.DeleteRule(knowledgeDir, configDir, ruleName, linterOpts); derr != nil {
+			if errors.Is(derr, os.ErrNotExist) || errors.Is(derr, knowledge.ErrConfigManagedRule) {
+				return false, nil
+			}
+			return false, fmt.Errorf("gate: delete auto rule %s for %s: %w", ruleName, item.ID, derr)
+		}
+		return false, nil
+
+	case "tool_macro":
+		if store != nil {
+			if macroID, ok := strings.CutPrefix(item.ID, "macro:"); ok && macroID != "" {
+				if serr := store.SetToolMacroStatus(ctx, macroID, "archived", curEpoch, nowUnix); serr != nil && !errors.Is(serr, db.ErrToolMacroNotFound) {
+					return false, fmt.Errorf("gate: archive tool_macro %s: %w", macroID, serr)
+				}
+			}
+		}
+		return false, nil
+
+	default:
+		return false, nil
+	}
+}
+
+const (
+	minMacroCommandBytes        = 24
+	defaultMacroMinOccurrences  = 3
+	defaultMaxActiveMacros      = 15
+	defaultToolCommandRetention = 14 * 86400
+	defaultToolCommandMaxRows   = 5000
+)
+
+type macroLexItem struct {
+	isOp   bool
+	text   string
+	quoted bool
+}
+
+type macroCandidateRun struct {
+	entry db.ToolCommandLogEntry
+	items []macroLexItem
+}
+
+type macroCandidateGroup struct {
+	key           string
+	runner        string
+	firstID       int64
+	totalRuns     int
+	successRuns   []macroCandidateRun
+	distinctTurns map[sessionTurnKey]bool
+}
+
+var trivialMacroBinaries = map[string]bool{
+	"ls":    true,
+	"pwd":   true,
+	"echo":  true,
+	"cat":   true,
+	"cd":    true,
+	"true":  true,
+	"false": true,
+}
+
+var disallowedMacroOperators = map[string]bool{
+	"<":   true,
+	">":   true,
+	">>":  true,
+	"<<":  true,
+	"<<<": true,
+	"&":   true,
+	"\n":  true,
+}
+
+var disallowedMacroFlagPrefixes = []string{
+	"--exec=",
+	"--exec-path=",
+	"--eval=",
+	"--pre=",
+	"--output=",
+	"--out=",
+	"--git-dir=",
+	"--work-tree=",
+	"--config-env=",
+	"--upload-pack=",
+	"--receive-pack=",
+}
+
+// MineToolMacros mines unmined tool_command_log entries for structurally recurring successful
+// commands, generalizes variable argument slots into typed unquoted placeholders, dry-runs
+// policy.RenderAndValidateMacroStep over every historical sample, upserts promoted tool_macros
+// and matching knowledge_items rows, and marks processed commands mined with retention pruning.
+func MineToolMacros(
+	ctx context.Context,
+	store *db.Store,
+	broker *policy.Broker,
+	projectID, repoRoot string,
+	curEpoch int64,
+	cfg config.LearningConfig,
+	nowUnix int64,
+) (int, error) {
+	if store == nil {
+		return 0, errors.New("gate: nil db store")
+	}
+	if broker == nil {
+		return 0, errors.New("gate: nil policy broker")
+	}
+
+	minOcc := cfg.MacroMinOccurrences
+	if minOcc <= 0 {
+		minOcc = defaultMacroMinOccurrences
+	}
+	maxActive := cfg.MaxActiveMacrosPerProject
+	if maxActive <= 0 {
+		maxActive = defaultMaxActiveMacros
+	}
+
+	pid := strings.TrimSpace(projectID)
+	scope := "global"
+	var projPtr *string
+	if pid != "" {
+		scope = "project:" + pid
+		pCopy := pid
+		projPtr = &pCopy
+	}
+
+	entries, err := store.ListUnminedToolCommands(ctx, pid, 500)
+	if err != nil {
+		return 0, fmt.Errorf("gate: list unmined tool commands: %w", err)
+	}
+	if len(entries) == 0 {
+		return 0, nil
+	}
+
+	allIDs, groupList := groupCommandsForMacroMining(entries)
+
+	existingActive, err := store.ListToolMacros(ctx, scope, "active")
+	if err != nil {
+		return 0, fmt.Errorf("gate: list active tool_macros (%s): %w", scope, err)
+	}
+	existingByFP := make(map[string]bool, len(existingActive))
+	existingNames := make(map[string]bool, len(existingActive))
+	for _, m := range existingActive {
+		existingByFP[m.FingerprintSHA256] = true
+		existingNames[m.Name] = true
+	}
+	activeCount := len(existingActive)
+
+	sctx := policy.SessionContext{
+		SessionID:        "macro-miner",
+		PrimaryProjectID: projPtr,
+		WorktreePath:     strings.TrimSpace(repoRoot),
+		Mode:             "act",
+		EditStrategyMode: "fuzzy_4stage",
+	}
+
+	promoted := 0
+	for _, grp := range groupList {
+		if activeCount >= maxActive {
+			break
+		}
+		succCount := len(grp.successRuns)
+		if succCount < minOcc || len(grp.distinctTurns) < 2 {
+			continue
+		}
+		if succCount*5 < grp.totalRuns*4 {
+			continue
+		}
+
+		tmpl, params, sampleArgs, ok := synthesizeMacroTemplate(grp.successRuns)
+		if !ok {
+			continue
+		}
+		readOnly, valid := dryRunValidateMacroCandidate(broker, sctx, tmpl, params, sampleArgs)
+		if !valid {
+			continue
+		}
+
+		paramsBytes, merr := json.Marshal(params)
+		if merr != nil {
+			return promoted, fmt.Errorf("gate: marshal macro params schema: %w", merr)
+		}
+		stepsBytes, merr := json.Marshal([]string{tmpl})
+		if merr != nil {
+			return promoted, fmt.Errorf("gate: marshal macro steps: %w", merr)
+		}
+		fp := sha256HexFull(grp.runner + "\x00" + tmpl + "\x00" + string(paramsBytes))
+		if existingByFP[fp] {
+			continue
+		}
+
+		macroID := "tm-" + fp[:16]
+		name := buildSynthesizedMacroName(grp.successRuns[0].items, fp, existingNames)
+		desc := fmt.Sprintf("Auto-mined %s macro (%d/%d runs): %s", grp.runner, succCount, grp.totalRuns, truncateRunes(tmpl, 120))
+		if uerr := persistSynthesizedMacro(ctx, store, macroPersistParams{
+			macroID:     macroID,
+			scope:       scope,
+			projPtr:     projPtr,
+			name:        name,
+			desc:        desc,
+			runner:      grp.runner,
+			readOnly:    readOnly,
+			paramsJSON:  string(paramsBytes),
+			stepsJSON:   string(stepsBytes),
+			fp:          fp,
+			tmpl:        tmpl,
+			curEpoch:    curEpoch,
+			totalRuns:   int64(grp.totalRuns),
+			successRuns: int64(succCount),
+			nowUnix:     nowUnix,
+		}); uerr != nil {
+			return promoted, uerr
+		}
+
+		existingByFP[fp] = true
+		existingNames[name] = true
+		activeCount++
+		promoted++
+	}
+
+	if merr := store.MarkToolCommandsMinedAndPrune(ctx, allIDs, nowUnix, defaultToolCommandRetention, defaultToolCommandMaxRows); merr != nil {
+		return promoted, fmt.Errorf("gate: mark tool commands mined and prune: %w", merr)
+	}
+	return promoted, nil
+}
+
+type macroPersistParams struct {
+	macroID     string
+	scope       string
+	projPtr     *string
+	name        string
+	desc        string
+	runner      string
+	readOnly    bool
+	paramsJSON  string
+	stepsJSON   string
+	fp          string
+	tmpl        string
+	curEpoch    int64
+	totalRuns   int64
+	successRuns int64
+	nowUnix     int64
+}
+
+func persistSynthesizedMacro(ctx context.Context, store *db.Store, in macroPersistParams) error {
+	macro := db.ToolMacro{
+		ID:                in.macroID,
+		Scope:             in.scope,
+		ProjectID:         in.projPtr,
+		Name:              in.name,
+		Description:       in.desc,
+		Runner:            in.runner,
+		ReadOnly:          in.readOnly,
+		ParamsSchemaJSON:  in.paramsJSON,
+		StepsJSON:         in.stepsJSON,
+		FingerprintSHA256: in.fp,
+		Status:            "active",
+		Pinned:            false,
+		CreatedEpoch:      in.curEpoch,
+		LastUsedEpoch:     in.curEpoch,
+		RunCount:          in.totalRuns,
+		SuccessCount:      in.successRuns,
+		FailCount:         in.totalRuns - in.successRuns,
+		CreatedAt:         in.nowUnix,
+		UpdatedAt:         in.nowUnix,
+	}
+	if uerr := store.UpsertToolMacro(ctx, macro); uerr != nil {
+		return fmt.Errorf("gate: upsert synthesized tool_macro %s: %w", in.macroID, uerr)
+	}
+
+	anchors := knowledge.ExtractAnchorTokens(in.tmpl + " " + in.name)
+	anchorBytes, merr := json.Marshal(anchors)
+	if merr != nil {
+		return fmt.Errorf("gate: marshal macro anchor_tokens: %w", merr)
+	}
+	ki := db.KnowledgeItem{
+		ID:               "macro:" + in.macroID,
+		Scope:            in.scope,
+		ProjectID:        in.projPtr,
+		ItemKind:         "tool_macro",
+		Origin:           "auto_macro",
+		StorageRef:       "tool_macros:" + in.macroID,
+		ContentSHA256:    in.fp,
+		Title:            in.name,
+		Content:          in.tmpl,
+		CueOrPathsJSON:   "[]",
+		AnchorTokensJSON: string(anchorBytes),
+		Pinned:           false,
+		Status:           "active",
+		CreatedEpoch:     in.curEpoch,
+		CreatedAt:        in.nowUnix,
+		UpdatedAt:        in.nowUnix,
+	}
+	if uerr := store.UpsertKnowledgeItem(ctx, ki); uerr != nil {
+		return fmt.Errorf("gate: upsert macro knowledge_item %s: %w", ki.ID, uerr)
+	}
+	return nil
+}
+
+func groupCommandsForMacroMining(entries []db.ToolCommandLogEntry) ([]int64, []*macroCandidateGroup) {
+	allIDs := make([]int64, 0, len(entries))
+	groups := make(map[string]*macroCandidateGroup)
+	var groupList []*macroCandidateGroup
+
+	for _, e := range entries {
+		allIDs = append(allIDs, e.ID)
+		items, groupKey, ok := parseCommandForMacroMining(e.Runner, e.CommandText)
+		if !ok {
+			continue
+		}
+		grp, exists := groups[groupKey]
+		if !exists {
+			grp = &macroCandidateGroup{
+				key:           groupKey,
+				runner:        e.Runner,
+				firstID:       e.ID,
+				distinctTurns: make(map[sessionTurnKey]bool),
+			}
+			groups[groupKey] = grp
+			groupList = append(groupList, grp)
+		}
+		grp.totalRuns++
+		if !e.IsError {
+			grp.successRuns = append(grp.successRuns, macroCandidateRun{entry: e, items: items})
+			grp.distinctTurns[sessionTurnKey{sessionID: e.SessionID, turnSeq: e.TurnSeq}] = true
+		}
+	}
+
+	sort.Slice(groupList, func(i, j int) bool {
+		if len(groupList[i].successRuns) != len(groupList[j].successRuns) {
+			return len(groupList[i].successRuns) > len(groupList[j].successRuns)
+		}
+		return groupList[i].firstID < groupList[j].firstID
+	})
+	return allIDs, groupList
+}
+
+func parseCommandForMacroMining(runner, rawCmd string) ([]macroLexItem, string, bool) {
+	cmd := strings.TrimSpace(rawCmd)
+	if len(cmd) < minMacroCommandBytes {
+		return nil, "", false
+	}
+	if procutil.ScrubSecrets(cmd) != cmd {
+		return nil, "", false
+	}
+	if err := knowledge.LintAutoKnowledgeContent(cmd); err != nil {
+		return nil, "", false
+	}
+	if err := knowledge.LintFactEntry(cmd, knowledge.LinterOptions{}); err != nil {
+		return nil, "", false
+	}
+
+	tokens, err := policy.LexShell(cmd)
+	if err != nil || len(tokens) == 0 {
+		return nil, "", false
+	}
+
+	items := make([]macroLexItem, 0, len(tokens))
+	for _, tok := range tokens {
+		switch tok.Kind {
+		case policy.TokExpansion, policy.TokSubshell:
+			return nil, "", false
+		case policy.TokOperator:
+			if disallowedMacroOperators[tok.Value] {
+				return nil, "", false
+			}
+			items = append(items, macroLexItem{isOp: true, text: tok.Value})
+		case policy.TokWord:
+			if tok.JoinedPrev && len(items) > 0 && !items[len(items)-1].isOp {
+				last := &items[len(items)-1]
+				last.text += tok.Value
+				last.quoted = last.quoted || tok.Quoted
+			} else {
+				items = append(items, macroLexItem{text: tok.Value, quoted: tok.Quoted})
+			}
+		}
+	}
+	if len(items) == 0 || isTrivialMacroCommand(items) {
+		return nil, "", false
+	}
+
+	shape := make([]string, 0, len(items))
+	segWordIdx := 0
+	for _, it := range items {
+		if it.isOp {
+			shape = append(shape, "OP:"+it.text)
+			segWordIdx = 0
+			continue
+		}
+		if segWordIdx == 0 {
+			shape = append(shape, "CMD:"+filepath.Base(it.text))
+		} else if strings.HasPrefix(it.text, "--") {
+			lowerFlag := strings.ToLower(it.text)
+			for _, badPref := range disallowedMacroFlagPrefixes {
+				if strings.HasPrefix(lowerFlag, badPref) {
+					return nil, "", false
+				}
+			}
+			if eq := strings.IndexByte(it.text, '='); eq > 2 {
+				shape = append(shape, "FLAG:"+it.text[:eq+1]+"<arg>")
+			} else {
+				shape = append(shape, "FLAG:"+it.text)
+			}
+		} else if strings.HasPrefix(it.text, "-") && len(it.text) > 1 {
+			shape = append(shape, "FLAG:"+it.text)
+		} else if segWordIdx == 1 && !it.quoted && isMacroSubcommandWord(it.text) {
+			shape = append(shape, "SUB:"+it.text)
+		} else {
+			shape = append(shape, "<slot>")
+		}
+		segWordIdx++
+	}
+	return items, runner + "\x00" + strings.Join(shape, "\x1f"), true
+}
+
+func isTrivialMacroCommand(items []macroLexItem) bool {
+	hasOp := false
+	wordCount := 0
+	for _, it := range items {
+		if it.isOp {
+			hasOp = true
+		} else {
+			wordCount++
+		}
+	}
+	if wordCount <= 1 {
+		return true
+	}
+	if hasOp {
+		return false
+	}
+	head := filepath.Base(items[0].text)
+	if trivialMacroBinaries[head] {
+		return true
+	}
+	if head == "git" && len(items) >= 2 && !items[1].isOp {
+		sub := items[1].text
+		if sub == "status" || sub == "diff" {
+			return true
+		}
+	}
+	return false
+}
+
+func isMacroSubcommandWord(s string) bool {
+	if len(s) == 0 || len(s) > 32 || s[0] < 'a' || s[0] > 'z' {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		if (c < 'a' || c > 'z') && (c < '0' || c > '9') && c != '-' && c != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func synthesizeMacroTemplate(runs []macroCandidateRun) (string, []policy.MacroParamSpec, []map[string]string, bool) {
+	if len(runs) == 0 || len(runs[0].items) == 0 {
+		return "", nil, nil, false
+	}
+	nItems := len(runs[0].items)
+	for _, r := range runs[1:] {
+		if len(r.items) != nItems {
+			return "", nil, nil, false
+		}
+	}
+
+	parts := make([]string, 0, nItems)
+	params := make([]policy.MacroParamSpec, 0)
+	usedNames := make(map[string]int)
+	sampleArgs := make([]map[string]string, len(runs))
+	for r := range runs {
+		sampleArgs[r] = make(map[string]string)
+	}
+
+	for i := 0; i < nItems; i++ {
+		first := runs[0].items[i]
+		if first.isOp {
+			parts = append(parts, first.text)
+			continue
+		}
+		allSame := true
+		for r := 1; r < len(runs); r++ {
+			if runs[r].items[i].isOp || runs[r].items[i].text != first.text {
+				allSame = false
+				break
+			}
+		}
+		if allSame {
+			if strings.Contains(first.text, "{{") || strings.Contains(first.text, "}}") {
+				return "", nil, nil, false
+			}
+			parts = append(parts, formatMacroLiteralToken(first.text))
+			continue
+		}
+
+		flagPrefix := ""
+		vals := make([]string, len(runs))
+		if strings.HasPrefix(first.text, "--") {
+			if eq := strings.IndexByte(first.text, '='); eq > 2 {
+				candPrefix := first.text[:eq+1]
+				shared := true
+				for r := 0; r < len(runs); r++ {
+					if !strings.HasPrefix(runs[r].items[i].text, candPrefix) {
+						shared = false
+						break
+					}
+					vals[r] = runs[r].items[i].text[len(candPrefix):]
+				}
+				if shared {
+					flagPrefix = candPrefix
+				}
+			}
+		}
+		if flagPrefix == "" {
+			for r := 0; r < len(runs); r++ {
+				vals[r] = runs[r].items[i].text
+			}
+		}
+		for _, v := range vals {
+			if v == "" || strings.HasPrefix(v, "-") || strings.ContainsAny(v, "\x00\r\n") {
+				return "", nil, nil, false
+			}
+		}
+
+		kind, baseName := inferMacroParamKind(vals)
+		usedNames[baseName]++
+		paramName := baseName
+		if usedNames[baseName] > 1 {
+			paramName = fmt.Sprintf("%s_%d", baseName, usedNames[baseName])
+		}
+		params = append(params, policy.MacroParamSpec{
+			Name:     paramName,
+			Kind:     kind,
+			Required: true,
+		})
+		parts = append(parts, flagPrefix+"{{"+paramName+"}}")
+		for r := range runs {
+			sampleArgs[r][paramName] = vals[r]
+		}
+	}
+
+	return strings.Join(parts, " "), params, sampleArgs, true
+}
+
+func formatMacroLiteralToken(val string) string {
+	if val == "" {
+		return "''"
+	}
+	needsQuote := false
+	for i := 0; i < len(val); i++ {
+		c := val[i]
+		safe := (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+			c == '_' || c == '-' || c == '.' || c == '/' || c == ':' || c == '=' || c == '+' || c == ',' || c == '@'
+		if !safe {
+			needsQuote = true
+			break
+		}
+	}
+	if !needsQuote {
+		return val
+	}
+	return "'" + strings.ReplaceAll(val, "'", `'\''`) + "'"
+}
+
+func inferMacroParamKind(vals []string) (kind string, baseName string) {
+	allInt := true
+	allPkgGlob := true
+	anyPathLike := false
+	allIdentNoSlash := true
+
+	for _, v := range vals {
+		if !isMacroIntVal(v) {
+			allInt = false
+		}
+		if !isMacroPkgGlobVal(v) {
+			allPkgGlob = false
+		}
+		if strings.Contains(v, "/") || strings.HasPrefix(v, ".") {
+			anyPathLike = true
+		}
+		if !isMacroIdentNoSlashVal(v) {
+			allIdentNoSlash = false
+		}
+	}
+	switch {
+	case allInt:
+		return "int", "n"
+	case allPkgGlob:
+		return "pkg_glob", "pkg"
+	case anyPathLike:
+		return "rel_path", "path"
+	case allIdentNoSlash:
+		return "ident", "ident"
+	default:
+		return "rel_path", "path"
+	}
+}
+
+func isMacroIntVal(s string) bool {
+	if len(s) == 0 || len(s) > 9 {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if s[i] < '0' || s[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+func isMacroPkgGlobVal(s string) bool {
+	if len(s) < 3 || !strings.HasPrefix(s, "./") {
+		return false
+	}
+	for i := 2; i < len(s); i++ {
+		c := s[i]
+		isAlnum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlnum && c != '.' && c != '_' && c != '/' && c != '-' {
+			return false
+		}
+	}
+	for _, seg := range strings.Split(s, "/") {
+		if seg == ".." {
+			return false
+		}
+	}
+	return true
+}
+
+func isMacroIdentNoSlashVal(s string) bool {
+	if len(s) == 0 || len(s) > 128 {
+		return false
+	}
+	c0 := s[0]
+	isFirstAlnum := (c0 >= 'A' && c0 <= 'Z') || (c0 >= 'a' && c0 <= 'z') || (c0 >= '0' && c0 <= '9')
+	if !isFirstAlnum {
+		return false
+	}
+	for i := 1; i < len(s); i++ {
+		c := s[i]
+		isAlnum := (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+		if !isAlnum && c != '_' && c != '.' && c != ':' && c != '-' {
+			return false
+		}
+	}
+	return !strings.Contains(s, "..")
+}
+
+func dryRunValidateMacroCandidate(
+	broker *policy.Broker,
+	sctx policy.SessionContext,
+	tmpl string,
+	params []policy.MacroParamSpec,
+	sampleArgs []map[string]string,
+) (readOnly bool, ok bool) {
+	if err := policy.ValidateMacroTemplateStep(tmpl, params); err != nil {
+		return false, false
+	}
+	for _, tryReadOnly := range []bool{true, false} {
+		allPassed := true
+		for _, args := range sampleArgs {
+			if _, err := policy.RenderAndValidateMacroStep(broker, sctx, tmpl, params, args, tryReadOnly); err != nil {
+				allPassed = false
+				break
+			}
+		}
+		if allPassed {
+			return tryReadOnly, true
+		}
+	}
+	return false, false
+}
+
+func buildSynthesizedMacroName(items []macroLexItem, fp string, existing map[string]bool) string {
+	var baseParts []string
+	if len(items) > 0 && !items[0].isOp {
+		if head := slugifyIdentifier(filepath.Base(items[0].text), 16); head != "" {
+			baseParts = append(baseParts, head)
+		}
+	}
+	if len(items) > 1 && !items[1].isOp && !strings.HasPrefix(items[1].text, "-") && isMacroSubcommandWord(items[1].text) {
+		if sub := slugifyIdentifier(items[1].text, 16); sub != "" {
+			baseParts = append(baseParts, sub)
+		}
+	}
+	prefix := strings.Join(baseParts, "-")
+	if prefix == "" {
+		prefix = "macro"
+	}
+	cand := fmt.Sprintf("%s-%s", prefix, fp[:6])
+	if !existing[cand] {
+		return cand
+	}
+	return fmt.Sprintf("%s-%s", prefix, fp[:10])
+}
+
+// ActivityEpochInput supplies turn-level execution evidence for advancing activity epochs
+// and attributing knowledge_items opportunities, hits, helpfulness, and harmfulness.
+type ActivityEpochInput struct {
+	ProjectID         string
+	TouchedPaths      []string
+	EditedPaths       []string
+	ExecutedCommands  []string
+	AssistantText     string
+	Succeeded         bool
+	ThreeStrikeOrRoll bool
+	InjectedItemIDs   []string
+	NowUnix           int64
+}
+
+// ActivityEpochResult summarizes epoch advancement and knowledge_items usage updates.
+type ActivityEpochResult struct {
+	GlobalEpoch    int64    `json:"global_epoch"`
+	ProjectEpoch   int64    `json:"project_epoch,omitempty"`
+	ItemsEvaluated int      `json:"items_evaluated"`
+	Opportunities  int      `json:"opportunities"`
+	Hits           int      `json:"hits"`
+	Helpful        int      `json:"helpful"`
+	Harmful        int      `json:"harmful"`
+	MatchedItemIDs []string `json:"matched_item_ids,omitempty"`
+}
+
+// AdvanceActivityEpochAndUsage advances global (and project, when set) activity epochs by +1
+// and updates active knowledge_items usage counters with exact-glob opportunity tracking.
+func AdvanceActivityEpochAndUsage(ctx context.Context, store *db.Store, in ActivityEpochInput) (ActivityEpochResult, error) {
+	if store == nil {
+		return ActivityEpochResult{}, errors.New("gate: nil db store")
+	}
+
+	globalEpoch, err := store.AdvanceActivityEpoch(ctx, "global", 1, in.NowUnix)
+	if err != nil {
+		return ActivityEpochResult{}, fmt.Errorf("gate: advance global activity epoch: %w", err)
+	}
+	res := ActivityEpochResult{GlobalEpoch: globalEpoch}
+
+	type evalScope struct {
+		scope string
+		epoch int64
+	}
+	scopes := []evalScope{{scope: "global", epoch: globalEpoch}}
+
+	if pid := strings.TrimSpace(in.ProjectID); pid != "" {
+		projScope := "project:" + pid
+		projEpoch, perr := store.AdvanceActivityEpoch(ctx, projScope, 1, in.NowUnix)
+		if perr != nil {
+			return res, fmt.Errorf("gate: advance project activity epoch (%s): %w", projScope, perr)
+		}
+		res.ProjectEpoch = projEpoch
+		scopes = append(scopes, evalScope{scope: projScope, epoch: projEpoch})
+	}
+
+	editedPaths := normalizeRelativePaths(in.EditedPaths)
+	touchedPaths := normalizeRelativePaths(append(append([]string(nil), in.TouchedPaths...), editedPaths...))
+	injectedSet := make(map[string]bool, len(in.InjectedItemIDs))
+	for _, id := range in.InjectedItemIDs {
+		if trimmed := strings.TrimSpace(id); trimmed != "" {
+			injectedSet[trimmed] = true
+		}
+	}
+
+	textAndCmdCorpus := strings.ToLower(in.AssistantText + "\n" + strings.Join(in.ExecutedCommands, "\n"))
+	fullCorpus := strings.ToLower(strings.Join(touchedPaths, "\n") + "\n" + textAndCmdCorpus)
+
+	for _, sc := range scopes {
+		items, lerr := store.ListKnowledgeItems(ctx, sc.scope, "active", 1000)
+		if lerr != nil {
+			return res, fmt.Errorf("gate: list active knowledge_items (%s): %w", sc.scope, lerr)
+		}
+		for _, item := range items {
+			res.ItemsEvaluated++
+			injected := injectedSet[item.ID]
+			anchors := parseJSONStringSlice(item.AnchorTokensJSON)
+
+			switch item.ItemKind {
+			case "path_gated_rule", "path_gated_fact":
+				globs := parseJSONStringSlice(item.CueOrPathsJSON)
+				matchedTouched, merr := matchesAnyGlobstar(globs, touchedPaths)
+				if merr != nil {
+					return res, merr
+				}
+				if !matchedTouched {
+					if injected {
+						if uerr := store.RecordKnowledgeItemUsage(ctx, item.ID, sc.epoch, true, false, false, false, false, in.NowUnix); uerr != nil {
+							return res, fmt.Errorf("gate: record injected usage %s: %w", item.ID, uerr)
+						}
+					}
+					continue
+				}
+				matchedEdited, eerr := matchesAnyGlobstar(globs, editedPaths)
+				if eerr != nil {
+					return res, eerr
+				}
+				anchorHit := anyAnchorInCorpus(anchors, textAndCmdCorpus)
+				hit := false
+				helpful := false
+				harmful := false
+				if in.ThreeStrikeOrRoll {
+					harmful = true
+				} else if (matchedEdited && in.Succeeded) || anchorHit {
+					hit = true
+					helpful = true
+				}
+				if uerr := store.RecordKnowledgeItemUsage(ctx, item.ID, sc.epoch, injected, true, hit, helpful, harmful, in.NowUnix); uerr != nil {
+					return res, fmt.Errorf("gate: record tier2 usage %s: %w", item.ID, uerr)
+				}
+				res.Opportunities++
+				res.MatchedItemIDs = append(res.MatchedItemIDs, item.ID)
+				if hit {
+					res.Hits++
+				}
+				if helpful {
+					res.Helpful++
+				}
+				if harmful {
+					res.Harmful++
+				}
+
+			case "always_on_fact":
+				anchorHit := anyAnchorInCorpus(anchors, fullCorpus)
+				hit := anchorHit
+				helpful := anchorHit
+				if uerr := store.RecordKnowledgeItemUsage(ctx, item.ID, sc.epoch, injected, true, hit, helpful, false, in.NowUnix); uerr != nil {
+					return res, fmt.Errorf("gate: record tier3 usage %s: %w", item.ID, uerr)
+				}
+				res.Opportunities++
+				if hit {
+					res.Hits++
+					res.MatchedItemIDs = append(res.MatchedItemIDs, item.ID)
+				}
+				if helpful {
+					res.Helpful++
+				}
+
+			default:
+				if injected {
+					if uerr := store.RecordKnowledgeItemUsage(ctx, item.ID, sc.epoch, true, false, false, false, false, in.NowUnix); uerr != nil {
+						return res, fmt.Errorf("gate: record injected usage %s: %w", item.ID, uerr)
+					}
+				}
+			}
+		}
+	}
+	return res, nil
+}
+
+func normalizeRelativePaths(paths []string) []string {
+	if len(paths) == 0 {
+		return nil
+	}
+	seen := make(map[string]bool, len(paths))
+	out := make([]string, 0, len(paths))
+	for _, raw := range paths {
+		p := strings.TrimSpace(filepath.ToSlash(raw))
+		p = strings.TrimPrefix(p, "./")
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		out = append(out, p)
+	}
+	return out
+}
+
+func matchesAnyGlobstar(globs []string, paths []string) (bool, error) {
+	if len(globs) == 0 || len(paths) == 0 {
+		return false, nil
+	}
+	for _, pat := range globs {
+		trimmedPat := strings.TrimSpace(pat)
+		if trimmedPat == "" {
+			continue
+		}
+		for _, cand := range paths {
+			ok, err := glob.MatchGlobstar(trimmedPat, cand)
+			if err != nil {
+				return false, fmt.Errorf("gate: invalid knowledge item glob %q: %w", trimmedPat, err)
+			}
+			if ok {
+				return true, nil
+			}
+		}
+	}
+	return false, nil
+}
+
+func anyAnchorInCorpus(anchors []string, lowerCorpus string) bool {
+	if len(anchors) == 0 || lowerCorpus == "" {
+		return false
+	}
+	for _, raw := range anchors {
+		tok := strings.ToLower(strings.TrimSpace(raw))
+		if len(tok) < 2 {
+			continue
+		}
+		if strings.Contains(lowerCorpus, tok) {
+			return true
+		}
+	}
+	return false
+}
+
+// ConsolidationDeps supplies stores, directories, policy broker, and adjudicator dependencies
+// for the 4-phase sleep-time consolidation pipeline.
+type ConsolidationDeps struct {
+	Store             *db.Store
+	Policy            *policy.Broker
+	Adjudicator       *ProposalAdjudicator
+	KnowledgeDir      string
+	ConfigDir         string
+	LinterOptions     knowledge.LinterOptions
+	LearningConfig    config.LearningConfig
+	Clock             config.Clock
+	ProjectRootLookup func(ctx context.Context, projectID string) (string, error)
+}
+
+// ConsolidationRequest configures one RunSleepTimeConsolidation run.
+type ConsolidationRequest struct {
+	ProjectID    string
+	RepoRoot     string
+	SinceUnix    int64
+	MaxProposals int
+	DryRun       bool
+}
+
+// ConsolidationReport summarizes all 4 phases of RunSleepTimeConsolidation.
+type ConsolidationReport struct {
+	DryRun                  bool               `json:"dry_run"`
+	Scope                   string             `json:"scope"`
+	GlobalEpoch             int64              `json:"global_epoch"`
+	ProjectEpoch            int64              `json:"project_epoch,omitempty"`
+	InitialPendingProposals int                `json:"initial_pending_proposals"`
+	InitialActiveItems      int                `json:"initial_active_items"`
+	InitialActiveMacros     int                `json:"initial_active_macros"`
+	ReflectSummary          ReflectSummary     `json:"reflect_summary"`
+	MacrosMined             int                `json:"macros_mined"`
+	Adjudication            AdjudicationReport `json:"adjudication"`
+	ArchivedItemIDs         []string           `json:"archived_item_ids,omitempty"`
+	DeadPathArchivedItemIDs []string           `json:"dead_path_archived_item_ids,omitempty"`
+	SkippedDirtyArchivalIDs []string           `json:"skipped_dirty_archival_ids,omitempty"`
+	ArchivedMacroIDs        []string           `json:"archived_macro_ids,omitempty"`
+	PurgedTombstones        int64              `json:"purged_tombstones"`
+}
+
+type consolidationScopeTarget struct {
+	scope      string
+	projectID  string
+	repoRoot   string
+	curEpoch   int64
+	idleEpochs int
+}
+
+// RunSleepTimeConsolidation executes the 4-phase sleep-time learning consolidation pipeline:
+//   - Phase 1 (Orient): load current epochs and initial pending/active counts.
+//   - Phase 2 (Gather Signal): run ReflectFromHistory and MineToolMacros.
+//   - Phase 3 (Consolidate): run ProposalAdjudicator when AutoAdjudicate is enabled and !DryRun.
+//   - Phase 4 (Prune & Index): archive stale/dead-path-grounding/harmful unpinned auto items
+//     and stale unpinned auto tool_macros, then purge expired archived tombstones after 2*idleEpochs.
+//
+// When req.DryRun is true, ZERO disk, git, DB, or ACP mutations are performed.
+func RunSleepTimeConsolidation(
+	ctx context.Context,
+	deps ConsolidationDeps,
+	req ConsolidationRequest,
+) (ConsolidationReport, error) {
+	if deps.Store == nil {
+		return ConsolidationReport{}, errors.New("gate: nil db store")
+	}
+	clk := deps.Clock
+	if clk == nil {
+		clk = config.RealClock{}
+	}
+	nowUnix := clk.Now().Unix()
+	lcfg := normalizeLearningConfig(deps.LearningConfig)
+
+	projectID := strings.TrimSpace(req.ProjectID)
+	scope := "global"
+	if projectID != "" {
+		scope = "project:" + projectID
+	}
+
+	// Phase 1: Orient.
+	globalEpoch, err := deps.Store.GetActivityEpoch(ctx, "global")
+	if err != nil {
+		return ConsolidationReport{}, fmt.Errorf("gate: orient global epoch: %w", err)
+	}
+	var projectEpoch int64
+	if projectID != "" {
+		projectEpoch, err = deps.Store.GetActivityEpoch(ctx, scope)
+		if err != nil {
+			return ConsolidationReport{}, fmt.Errorf("gate: orient project epoch (%s): %w", scope, err)
+		}
+	}
+	repoRoot := strings.TrimSpace(req.RepoRoot)
+	if repoRoot == "" && projectID != "" {
+		repoRoot, err = resolveProjectRoot(ctx, ApplyProposalDeps{
+			Store:             deps.Store,
+			ProjectRootLookup: deps.ProjectRootLookup,
+		}, projectID)
+		if err != nil {
+			return ConsolidationReport{}, err
+		}
+	}
+
+	pendingProps, err := deps.Store.ListUnadjudicatedProposals(ctx, projectID, 200, nowUnix)
+	if err != nil {
+		return ConsolidationReport{}, fmt.Errorf("gate: orient unadjudicated proposals: %w", err)
+	}
+	initItems, err := deps.Store.ListKnowledgeItems(ctx, scope, "active", 1000)
+	if err != nil {
+		return ConsolidationReport{}, fmt.Errorf("gate: orient active items (%s): %w", scope, err)
+	}
+	initMacros, err := deps.Store.ListToolMacros(ctx, scope, "active")
+	if err != nil {
+		return ConsolidationReport{}, fmt.Errorf("gate: orient active macros (%s): %w", scope, err)
+	}
+
+	report := ConsolidationReport{
+		DryRun:                  req.DryRun,
+		Scope:                   scope,
+		GlobalEpoch:             globalEpoch,
+		ProjectEpoch:            projectEpoch,
+		InitialPendingProposals: len(pendingProps),
+		InitialActiveItems:      len(initItems),
+		InitialActiveMacros:     len(initMacros),
+		ReflectSummary:          ReflectSummary{KeepBase: true},
+	}
+
+	// Phase 2: Gather Signal (ReflectFromHistory + MineToolMacros).
+	reflectOpts := ReflectOptions{
+		ProjectID:     projectID,
+		SinceUnix:     req.SinceUnix,
+		MaxProposals:  req.MaxProposals,
+		KnowledgeDir:  deps.KnowledgeDir,
+		LinterOptions: deps.LinterOptions,
+		Clock:         clk,
+	}
+	if req.DryRun {
+		_, counts, herr := harvestReflectionCandidates(ctx, deps.Store, reflectOpts)
+		if herr != nil {
+			return report, herr
+		}
+		report.ReflectSummary = ReflectSummary{
+			KeepBase:           true,
+			ScannedCheckpoints: counts.scannedCheckpoints,
+			ScannedFlowNodes:   counts.scannedFlowNodes,
+			ReviewFindingsSeen: counts.reviewFindingsSeen,
+			GateRecoveriesSeen: counts.gateRecoveriesSeen,
+			ToolFailuresSeen:   counts.toolFailuresSeen,
+			HumanUnlocksSeen:   counts.humanUnlocksSeen,
+			VisualFailuresSeen: counts.visualFailuresSeen,
+			HandoffErrorsSeen:  counts.handoffErrorsSeen,
+			FlowRepairsSeen:    counts.flowRepairsSeen,
+			RollbacksSeen:      counts.rollbacksSeen,
+		}
+	} else {
+		rsum, rerr := ReflectFromHistory(ctx, deps.Store, reflectOpts)
+		if rerr != nil {
+			return report, rerr
+		}
+		report.ReflectSummary = rsum
+
+		if lcfg.AutoMacroSynthesis && deps.Policy != nil {
+			if projectID != "" {
+				mined, merr := MineToolMacros(ctx, deps.Store, deps.Policy, projectID, repoRoot, projectEpoch, lcfg, nowUnix)
+				if merr != nil {
+					return report, merr
+				}
+				report.MacrosMined += mined
+			} else {
+				targets, terr := buildConsolidationScopes(ctx, deps, "", "", globalEpoch, 0, lcfg)
+				if terr != nil {
+					return report, terr
+				}
+				for _, tgt := range targets {
+					if tgt.projectID == "" {
+						continue
+					}
+					mined, merr := MineToolMacros(ctx, deps.Store, deps.Policy, tgt.projectID, tgt.repoRoot, tgt.curEpoch, lcfg, nowUnix)
+					if merr != nil {
+						return report, merr
+					}
+					report.MacrosMined += mined
+				}
+			}
+		}
+	}
+
+	// Phase 3: Consolidate (ProposalAdjudicator when AutoAdjudicate enabled && !DryRun).
+	if lcfg.AutoAdjudicate && !req.DryRun && deps.Adjudicator != nil {
+		adjRep, aerr := deps.Adjudicator.Adjudicate(ctx, projectID)
+		if aerr != nil {
+			return report, aerr
+		}
+		report.Adjudication = adjRep
+	}
+
+	// Phase 4: Prune & Index.
+	targets, err := buildConsolidationScopes(ctx, deps, projectID, repoRoot, globalEpoch, projectEpoch, lcfg)
+	if err != nil {
+		return report, err
+	}
+	for _, tgt := range targets {
+		if err := pruneConsolidationScope(ctx, deps, tgt, req.DryRun, nowUnix, &report); err != nil {
+			return report, err
+		}
+	}
+	return report, nil
+}
+
+func normalizeLearningConfig(in config.LearningConfig) config.LearningConfig {
+	def := config.DefaultLearningConfig()
+	out := in
+	if out.AutoApproveMinScore <= 0 {
+		out.AutoApproveMinScore = def.AutoApproveMinScore
+	}
+	if out.PruneIdleEpochs <= 0 {
+		out.PruneIdleEpochs = def.PruneIdleEpochs
+	}
+	if out.GlobalPruneIdleEpochs <= 0 {
+		out.GlobalPruneIdleEpochs = def.GlobalPruneIdleEpochs
+	}
+	if out.MacroMinOccurrences <= 0 {
+		out.MacroMinOccurrences = def.MacroMinOccurrences
+	}
+	if out.MaxActiveMacrosPerProject <= 0 {
+		out.MaxActiveMacrosPerProject = def.MaxActiveMacrosPerProject
+	}
+	return out
+}
+
+type registeredProjectInfo struct {
+	id       string
+	rootPath string
+}
+
+func listRegisteredProjects(ctx context.Context, store *db.Store) ([]registeredProjectInfo, error) {
+	rows, err := store.Reader().QueryContext(ctx, `SELECT id, root_path FROM projects ORDER BY id ASC;`)
+	if err != nil {
+		return nil, fmt.Errorf("gate: query registered projects: %w", err)
+	}
+	var out []registeredProjectInfo
+	for rows.Next() {
+		var p registeredProjectInfo
+		if serr := rows.Scan(&p.id, &p.rootPath); serr != nil {
+			cerr := rows.Close()
+			return nil, errors.Join(fmt.Errorf("gate: scan registered project: %w", serr), cerr)
+		}
+		out = append(out, p)
+	}
+	if rerr := rows.Err(); rerr != nil {
+		cerr := rows.Close()
+		return nil, errors.Join(fmt.Errorf("gate: iterate registered projects: %w", rerr), cerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		return nil, fmt.Errorf("gate: close registered project rows: %w", cerr)
+	}
+	return out, nil
+}
+
+func buildConsolidationScopes(
+	ctx context.Context,
+	deps ConsolidationDeps,
+	projectID, repoRoot string,
+	globalEpoch, projectEpoch int64,
+	lcfg config.LearningConfig,
+) ([]consolidationScopeTarget, error) {
+	if projectID != "" {
+		return []consolidationScopeTarget{{
+			scope:      "project:" + projectID,
+			projectID:  projectID,
+			repoRoot:   repoRoot,
+			curEpoch:   projectEpoch,
+			idleEpochs: lcfg.PruneIdleEpochs,
+		}}, nil
+	}
+
+	targets := []consolidationScopeTarget{{
+		scope:      "global",
+		curEpoch:   globalEpoch,
+		idleEpochs: lcfg.GlobalPruneIdleEpochs,
+	}}
+	projs, err := listRegisteredProjects(ctx, deps.Store)
+	if err != nil {
+		return nil, err
+	}
+	applyDeps := ApplyProposalDeps{
+		Store:             deps.Store,
+		ProjectRootLookup: deps.ProjectRootLookup,
+	}
+	for _, p := range projs {
+		sc := "project:" + p.id
+		ep, eerr := deps.Store.GetActivityEpoch(ctx, sc)
+		if eerr != nil {
+			return nil, fmt.Errorf("gate: get project epoch (%s): %w", sc, eerr)
+		}
+		root := strings.TrimSpace(p.rootPath)
+		if deps.ProjectRootLookup != nil {
+			if resolved, rerr := resolveProjectRoot(ctx, applyDeps, p.id); rerr != nil {
+				return nil, rerr
+			} else if resolved != "" {
+				root = resolved
+			}
+		}
+		targets = append(targets, consolidationScopeTarget{
+			scope:      sc,
+			projectID:  p.id,
+			repoRoot:   root,
+			curEpoch:   ep,
+			idleEpochs: lcfg.PruneIdleEpochs,
+		})
+	}
+	return targets, nil
+}
+
+func pruneConsolidationScope(
+	ctx context.Context,
+	deps ConsolidationDeps,
+	tgt consolidationScopeTarget,
+	dryRun bool,
+	nowUnix int64,
+	report *ConsolidationReport,
+) error {
+	// Purge previously archived tombstones BEFORE archiving newly stale/dead-path items so
+	// freshly archived items retain a revival tombstone window and DryRun matches live counts.
+	hardGCEpochs := 2 * tgt.idleEpochs
+	if hardGCEpochs > 0 {
+		if dryRun {
+			cnt, cerr := countExpiredArchivedKnowledgeItems(ctx, deps.Store, tgt.scope, tgt.curEpoch, hardGCEpochs)
+			if cerr != nil {
+				return cerr
+			}
+			report.PurgedTombstones += cnt
+		} else {
+			deleted, perr := deps.Store.PurgeExpiredArchivedKnowledgeItems(ctx, tgt.scope, tgt.curEpoch, hardGCEpochs)
+			if perr != nil {
+				return fmt.Errorf("gate: purge expired archived knowledge_items (%s): %w", tgt.scope, perr)
+			}
+			report.PurgedTombstones += deleted
+		}
+	}
+
+	type archiveCandidate struct {
+		item       db.KnowledgeItem
+		reason     string
+		isDeadPath bool
+	}
+
+	staleItems, err := deps.Store.ListStaleKnowledgeItems(ctx, tgt.scope, tgt.curEpoch, tgt.idleEpochs)
+	if err != nil {
+		return fmt.Errorf("gate: list stale knowledge_items (%s): %w", tgt.scope, err)
+	}
+	candByID := make(map[string]archiveCandidate, len(staleItems))
+	var candOrder []string
+	for _, item := range staleItems {
+		reason := "stale_idle_epochs"
+		if item.HarmfulCount >= 3 && item.HarmfulCount > item.HelpfulCount {
+			reason = "net_harmful"
+		}
+		candByID[item.ID] = archiveCandidate{item: item, reason: reason}
+		candOrder = append(candOrder, item.ID)
+	}
+
+	if tgt.repoRoot != "" {
+		activeItems, aerr := deps.Store.ListKnowledgeItems(ctx, tgt.scope, "active", 1000)
+		if aerr != nil {
+			return fmt.Errorf("gate: list active knowledge_items for grounding (%s): %w", tgt.scope, aerr)
+		}
+		for _, item := range activeItems {
+			if item.Pinned || (item.Origin != "auto_adjudicated" && item.Origin != "auto_macro") {
+				continue
+			}
+			globs := parseJSONStringSlice(item.CueOrPathsJSON)
+			if len(globs) == 0 {
+				continue
+			}
+			if !knowledge.CheckFactPathGrounding(tgt.repoRoot, globs) {
+				if _, exists := candByID[item.ID]; !exists {
+					candOrder = append(candOrder, item.ID)
+				}
+				candByID[item.ID] = archiveCandidate{
+					item:       item,
+					reason:     "dead_path_grounding",
+					isDeadPath: true,
+				}
+			}
+		}
+	}
+
+	archivedMacroSet := make(map[string]bool)
+	for _, id := range candOrder {
+		cand := candByID[id]
+		if dryRun {
+			report.ArchivedItemIDs = append(report.ArchivedItemIDs, cand.item.ID)
+			if cand.isDeadPath {
+				report.DeadPathArchivedItemIDs = append(report.DeadPathArchivedItemIDs, cand.item.ID)
+			}
+			continue
+		}
+		skippedDirty, remErr := removeAutoKnowledgeArtifact(
+			ctx, deps.Store, deps.KnowledgeDir, deps.ConfigDir, deps.LinterOptions,
+			tgt.repoRoot, cand.item, cand.reason, tgt.curEpoch, nowUnix,
+		)
+		if remErr != nil {
+			return remErr
+		}
+		if skippedDirty {
+			report.SkippedDirtyArchivalIDs = append(report.SkippedDirtyArchivalIDs, cand.item.ID)
+			continue
+		}
+		if aerr := deps.Store.ArchiveKnowledgeItem(ctx, cand.item.ID, cand.reason, nowUnix); aerr != nil {
+			return fmt.Errorf("gate: archive knowledge_item %s: %w", cand.item.ID, aerr)
+		}
+		report.ArchivedItemIDs = append(report.ArchivedItemIDs, cand.item.ID)
+		if cand.isDeadPath {
+			report.DeadPathArchivedItemIDs = append(report.DeadPathArchivedItemIDs, cand.item.ID)
+		}
+		if cand.item.ItemKind == "tool_macro" {
+			if mid, ok := strings.CutPrefix(cand.item.ID, "macro:"); ok && mid != "" {
+				archivedMacroSet[mid] = true
+				report.ArchivedMacroIDs = append(report.ArchivedMacroIDs, mid)
+			}
+		}
+	}
+
+	activeMacros, err := deps.Store.ListToolMacros(ctx, tgt.scope, "active")
+	if err != nil {
+		return fmt.Errorf("gate: list active tool_macros for prune (%s): %w", tgt.scope, err)
+	}
+	for _, m := range activeMacros {
+		if m.Pinned || archivedMacroSet[m.ID] {
+			continue
+		}
+		isAutoMacro := true
+		if ki, kerr := deps.Store.GetKnowledgeItem(ctx, "macro:"+m.ID); kerr == nil {
+			if ki.Pinned || (ki.Origin != "auto_macro" && ki.Origin != "auto_adjudicated") {
+				isAutoMacro = false
+			}
+		} else if !errors.Is(kerr, db.ErrKnowledgeItemNotFound) {
+			return fmt.Errorf("gate: lookup macro knowledge_item %s: %w", m.ID, kerr)
+		}
+		if !isAutoMacro {
+			continue
+		}
+		lastActive := m.CreatedEpoch
+		if m.LastUsedEpoch > lastActive {
+			lastActive = m.LastUsedEpoch
+		}
+		isStale := tgt.idleEpochs > 0 && (tgt.curEpoch-lastActive) >= int64(tgt.idleEpochs)
+		isHarmful := m.FailCount >= 3 && m.FailCount > m.SuccessCount
+		if !isStale && !isHarmful {
+			continue
+		}
+		if dryRun {
+			report.ArchivedMacroIDs = append(report.ArchivedMacroIDs, m.ID)
+			continue
+		}
+		reason := "stale_idle_epochs"
+		if isHarmful {
+			reason = "net_harmful"
+		}
+		if serr := deps.Store.SetToolMacroStatus(ctx, m.ID, "archived", tgt.curEpoch, nowUnix); serr != nil {
+			return fmt.Errorf("gate: archive stale tool_macro %s: %w", m.ID, serr)
+		}
+		if aerr := deps.Store.ArchiveKnowledgeItem(ctx, "macro:"+m.ID, reason, nowUnix); aerr != nil && !errors.Is(aerr, db.ErrKnowledgeItemNotFound) {
+			return fmt.Errorf("gate: archive companion knowledge_item for macro %s: %w", m.ID, aerr)
+		}
+		report.ArchivedMacroIDs = append(report.ArchivedMacroIDs, m.ID)
+	}
+	return nil
+}
+
+func countExpiredArchivedKnowledgeItems(ctx context.Context, store *db.Store, scope string, curEpoch int64, hardGCEpochs int) (int64, error) {
+	var count int64
+	if err := store.Reader().QueryRowContext(ctx, `
+		SELECT COUNT(*)
+		FROM knowledge_items
+		WHERE scope = ?
+		  AND status = 'archived'
+		  AND pinned = 0
+		  AND (? - MAX(created_epoch, last_injected_epoch, last_hit_epoch)) >= ?;`,
+		scope, curEpoch, hardGCEpochs,
+	).Scan(&count); err != nil {
+		return 0, fmt.Errorf("gate: count expired archived knowledge_items (%s): %w", scope, err)
+	}
+	return count, nil
 }
