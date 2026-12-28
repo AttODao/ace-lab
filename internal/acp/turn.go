@@ -606,7 +606,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			if merr != nil {
 				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: marshal autonomous decisions: %w", merr)
 			}
-			if uerr := m.store.UpsertCheckpointAutonomousDecisions(turnCtx, cfg.SessionID, req.TurnSeq, req.UserPrompt, string(decJSON), m.clock.Now().Unix()); uerr != nil {
+			if uerr := m.store.UpsertCheckpointAutonomousDecisions(turnCtx, cfg.SessionID, req.TurnSeq, req.UserPrompt, string(decJSON), m.clock.Now().Unix()); uerr != nil && !errors.Is(uerr, db.ErrSessionNotFound) {
 				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: persist autonomous decisions: %w", uerr)
 			}
 		}

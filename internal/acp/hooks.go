@@ -25,6 +25,9 @@ const PreToolUseIPCPath = "/internal/ipc/pre-tool-use"
 // SteerDrainedIPCPath is the Unix socket endpoint notified when mid-turn steer hooks drain queued steers.
 const SteerDrainedIPCPath = "/internal/ipc/steer-drained"
 
+// maxHookBodyBytes caps incoming IPC hook JSON request bodies (1 MiB).
+const maxHookBodyBytes = 1 << 20
+
 func shellQuoteArg(s string) string {
 	if s == "" {
 		return "''"
@@ -597,70 +600,47 @@ func NewPreToolUseIPCHandlerWithPolicy(mcpSrv *mcp.Server, lookup func(sessionID
 
 // NewPreToolUseIPCHandlerWithPolicyAndResolver serves POST /internal/ipc/pre-tool-use using full
 // PreToolUsePolicy flags, resolving the true ace-lab session ID from the hook payload's
-// conversationId/sessionId via resolve before falling back to X-Ace-Session-ID.
+// conversationId/sessionId via resolve before falling back to the IPC request session ID.
 func NewPreToolUseIPCHandlerWithPolicyAndResolver(
 	mcpSrv *mcp.Server,
 	lookup func(sessionID string) (PreToolUsePolicy, bool),
 	resolve func(acpSessionID string) (string, bool),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+		sessionID, conflict := mcp.ExtractIPCSessionID(r)
+		if conflict {
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "conflicting session identifiers")
+			return
+		}
 		if mcpSrv != nil {
 			if status := mcpSrv.Authenticate(sessionID, r.Header.Get("Authorization")); status != 0 {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				if err := json.NewEncoder(w).Encode(map[string]any{
-					"error": map[string]string{
-						"code":    "unauthorized",
-						"message": "missing or invalid IPC session bearer token",
-					},
-				}); err != nil {
-					return
+				code := "unauthorized"
+				if status == http.StatusForbidden {
+					code = "forbidden"
 				}
+				writeIPCJSONError(w, status, code, "missing or invalid IPC session bearer token")
 				return
 			}
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, maxHookBodyBytes)
 		var req PreToolUseRequest
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			if eerr := json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]string{
-					"code":    "bad_request",
-					"message": "invalid pre-tool-use JSON: " + err.Error(),
-				},
-			}); eerr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeIPCJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
 				return
 			}
+			writeIPCJSONError(w, http.StatusBadRequest, "bad_request", "invalid pre-tool-use JSON: "+err.Error())
 			return
 		}
 		targetSessionID := resolveIPCSessionID(sessionID, req.effectiveACPSessionID(), resolve)
 		if lookup == nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			if err := json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]string{
-					"code":    "forbidden",
-					"message": "unknown session",
-				},
-			}); err != nil {
-				return
-			}
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "unknown session")
 			return
 		}
 		pol, ok := lookup(targetSessionID)
 		if !ok {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			if err := json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]string{
-					"code":    "forbidden",
-					"message": "unknown session",
-				},
-			}); err != nil {
-				return
-			}
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "unknown session")
 			return
 		}
 		decision := EvaluatePreToolUseRequestWithPolicy(req, pol)
@@ -678,30 +658,29 @@ func NewSteerDrainedIPCHandler(mcpSrv *mcp.Server, mgr *WorkerManager) http.Hand
 
 // NewSteerDrainedIPCHandlerWithResolver serves POST /internal/ipc/steer-drained with constant-time
 // bearer auth, resolving the true ace-lab session ID from the payload's conversationId/sessionId
-// via resolve before falling back to X-Ace-Session-ID.
+// via resolve before falling back to the IPC request session ID.
 func NewSteerDrainedIPCHandlerWithResolver(
 	mcpSrv *mcp.Server,
 	mgr *WorkerManager,
 	resolve func(acpSessionID string) (string, bool),
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		sessionID := strings.TrimSpace(r.Header.Get("X-Ace-Session-ID"))
+		sessionID, conflict := mcp.ExtractIPCSessionID(r)
+		if conflict {
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "conflicting session identifiers")
+			return
+		}
 		if mcpSrv != nil {
 			if status := mcpSrv.Authenticate(sessionID, r.Header.Get("Authorization")); status != 0 {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(status)
-				if err := json.NewEncoder(w).Encode(map[string]any{
-					"error": map[string]string{
-						"code":    "unauthorized",
-						"message": "missing or invalid IPC session bearer token",
-					},
-				}); err != nil {
-					return
+				code := "unauthorized"
+				if status == http.StatusForbidden {
+					code = "forbidden"
 				}
+				writeIPCJSONError(w, status, code, "missing or invalid IPC session bearer token")
 				return
 			}
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		r.Body = http.MaxBytesReader(w, r.Body, maxHookBodyBytes)
 		var req struct {
 			Texts             []string `json:"texts"`
 			ConversationID    string   `json:"conversationId,omitempty"`
@@ -716,16 +695,12 @@ func NewSteerDrainedIPCHandlerWithResolver(
 			} `json:"params,omitempty"`
 		}
 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusBadRequest)
-			if eerr := json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]string{
-					"code":    "bad_request",
-					"message": "invalid steer-drained JSON: " + err.Error(),
-				},
-			}); eerr != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeIPCJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
 				return
 			}
+			writeIPCJSONError(w, http.StatusBadRequest, "bad_request", "invalid steer-drained JSON: "+err.Error())
 			return
 		}
 		var acpSID string
@@ -745,30 +720,12 @@ func NewSteerDrainedIPCHandlerWithResolver(
 		}
 		targetSessionID := resolveIPCSessionID(sessionID, acpSID, resolve)
 		if targetSessionID == "" {
-			w.Header().Set("Content-Type", "application/json")
-			w.WriteHeader(http.StatusForbidden)
-			if err := json.NewEncoder(w).Encode(map[string]any{
-				"error": map[string]string{
-					"code":    "forbidden",
-					"message": "unknown session",
-				},
-			}); err != nil {
-				return
-			}
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "unknown session")
 			return
 		}
 		if mgr != nil {
 			if _, err := mgr.getSession(targetSessionID); err != nil {
-				w.Header().Set("Content-Type", "application/json")
-				w.WriteHeader(http.StatusForbidden)
-				if eerr := json.NewEncoder(w).Encode(map[string]any{
-					"error": map[string]string{
-						"code":    "forbidden",
-						"message": "unknown session",
-					},
-				}); eerr != nil {
-					return
-				}
+				writeIPCJSONError(w, http.StatusForbidden, "forbidden", "unknown session")
 				return
 			}
 		}

@@ -130,12 +130,25 @@ func (s *Store) UpsertCheckpointAutonomousDecisions(
 	turnSeq int,
 	userPromptRaw, decisionsJSON string,
 	createdAt int64,
-) error {
+) (retErr error) {
 	trimmed := strings.TrimSpace(decisionsJSON)
 	if trimmed == "" || !json.Valid([]byte(trimmed)) {
 		return fmt.Errorf("db: invalid autonomous_decisions_json")
 	}
-	if _, err := s.writer.ExecContext(ctx, `
+	tx, err := s.writer.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("db: begin UpsertCheckpointAutonomousDecisions tx: %w", err)
+	}
+	defer rollbackInto(tx, &retErr)
+
+	var exists int
+	if err := tx.QueryRowContext(ctx, `SELECT 1 FROM sessions WHERE id = ?;`, sessionID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return fmt.Errorf("%w: %s", ErrSessionNotFound, sessionID)
+		}
+		return fmt.Errorf("db: query session for autonomous decisions: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
 		INSERT INTO checkpoints(session_id, turn_seq, user_prompt_raw, autonomous_decisions_json, created_at)
 		VALUES (?, ?, ?, ?, ?)
 		ON CONFLICT(session_id, turn_seq) DO UPDATE SET
@@ -143,6 +156,9 @@ func (s *Store) UpsertCheckpointAutonomousDecisions(
 		sessionID, turnSeq, userPromptRaw, trimmed, createdAt,
 	); err != nil {
 		return fmt.Errorf("db: upsert checkpoint autonomous decisions: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("db: commit UpsertCheckpointAutonomousDecisions tx: %w", err)
 	}
 	return nil
 }

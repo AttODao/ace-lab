@@ -367,10 +367,14 @@ type TurnRecord struct {
 	ToolOutputs []ToolOutput
 }
 
-var prunedToolOutputStubRE = regexp.MustCompile(`^\[Pruned Turn \d+: \d+ lines, cas:sha256:[0-9a-f]{64}; head/tail 10 lines\](?:\n|$)`)
+var prunedToolOutputStubRE = regexp.MustCompile(`^\[Pruned Turn \d+: \d+ lines, cas:sha256:[0-9a-f]{64}; head/tail 10 lines\]$`)
 
 func isPrunedToolOutputStub(content string) bool {
-	return prunedToolOutputStubRE.MatchString(content)
+	lines := splitLinesNoTrailingEmpty(content)
+	if len(lines) != 22 {
+		return false
+	}
+	return prunedToolOutputStubRE.MatchString(lines[0]) && lines[11] == "..."
 }
 
 // PruneHistoryStage1 applies zero-LLM Stage 1 pruning strictly to turns where

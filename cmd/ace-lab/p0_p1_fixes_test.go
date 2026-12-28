@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"os"
 	"os/exec"
@@ -17,6 +18,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/flow"
 	"github.com/AttODao/ace-lab/internal/gate"
 	"github.com/AttODao/ace-lab/internal/mcp"
+	"github.com/AttODao/ace-lab/internal/policy"
 )
 
 func TestRecoverInterruptedSessionsResetsRunningAndWaitingExecAndClearsLease(t *testing.T) {
@@ -135,12 +137,15 @@ func TestFailClosedKnowledgeLoadingAcrossAdapters(t *testing.T) {
 
 		// Missing KnowledgeDir should succeed cleanly with base static prefix and no rules.
 		missingBundle := makeTestAdapterBundle(tmp, filepath.Join(tmp, "nonexistent-knowledge"))
-		cfg, err := newDaemonReviewerBaseConfigWithProfile(missingBundle, cfgDir, "", "ace-lab", nil)
+		cfg, err := newDaemonReviewerBaseConfigWithProfile(missingBundle, cfgDir, "", "ace-lab", "", nil)
 		if err != nil {
 			t.Fatalf("newDaemonReviewerBaseConfigWithProfile(missing knowledge dir): %v", err)
 		}
 		if cfg.RoleID != config.RoleReviewer {
 			t.Fatalf("RoleID = %q, want %q", cfg.RoleID, config.RoleReviewer)
+		}
+		if cfg.WorktreePath != missingBundle.Daemon.RuntimeDir || cfg.PolicyContext.WorktreePath != missingBundle.Daemon.RuntimeDir {
+			t.Fatalf("fallback WorktreePath = (%q, %q), want %q", cfg.WorktreePath, cfg.PolicyContext.WorktreePath, missingBundle.Daemon.RuntimeDir)
 		}
 		if cfg.Profile.EditStrategy.Mode != "read_only" || cfg.Profile.EditStrategy.MaxSingleEditLines != 0 {
 			t.Fatalf("reviewer edit strategy = (%q, %d), want (read_only, 0)", cfg.Profile.EditStrategy.Mode, cfg.Profile.EditStrategy.MaxSingleEditLines)
@@ -152,11 +157,16 @@ func TestFailClosedKnowledgeLoadingAcrossAdapters(t *testing.T) {
 			t.Fatalf("KnowledgeRules len = %d, want 0", len(cfg.KnowledgeRules))
 		}
 
-		// Valid KnowledgeDir with OWNER_PROFILE.md + unconditional & path-gated rules succeeds.
+		// Valid KnowledgeDir with OWNER_PROFILE.md + unconditional & path-gated rules succeeds,
+		// and explicit workDir loads repository .ace/facts.md into StaticPrefix.
 		validKnowDir := filepath.Join(tmp, "valid-knowledge")
 		rulesDir := filepath.Join(validKnowDir, "rules")
+		wtDir := filepath.Join(tmp, "valid-wt")
 		if err := os.MkdirAll(rulesDir, 0o700); err != nil {
 			t.Fatalf("mkdir valid rulesDir: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Join(wtDir, ".ace"), 0o700); err != nil {
+			t.Fatalf("mkdir valid .ace dir: %v", err)
 		}
 		if err := os.WriteFile(filepath.Join(validKnowDir, "OWNER_PROFILE.md"), []byte("Owner standing guidance."), 0o600); err != nil {
 			t.Fatalf("write OWNER_PROFILE.md: %v", err)
@@ -167,12 +177,18 @@ func TestFailClosedKnowledgeLoadingAcrossAdapters(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(rulesDir, "go-style.md"), []byte("---\npaths:\n  - \"**/*.go\"\n---\nCheck every Go error.\n"), 0o600); err != nil {
 			t.Fatalf("write go-style.md: %v", err)
 		}
+		if err := os.WriteFile(filepath.Join(wtDir, ".ace", "facts.md"), []byte("- Repo invariant: run gofmt.\n"), 0o600); err != nil {
+			t.Fatalf("write .ace/facts.md: %v", err)
+		}
 		validBundle := makeTestAdapterBundle(tmp, validKnowDir)
-		cfgValid, err := newDaemonReviewerBaseConfigWithProfile(validBundle, cfgDir, "", "ace-lab", nil)
+		cfgValid, err := newDaemonReviewerBaseConfigWithProfile(validBundle, cfgDir, "", "ace-lab", wtDir, nil)
 		if err != nil {
 			t.Fatalf("newDaemonReviewerBaseConfigWithProfile(valid knowledge dir): %v", err)
 		}
-		if !strings.Contains(cfgValid.StaticPrefix, "Owner standing guidance.") || !strings.Contains(cfgValid.StaticPrefix, "Always verify outputs.") {
+		if cfgValid.WorktreePath != wtDir || cfgValid.PolicyContext.WorktreePath != wtDir {
+			t.Fatalf("explicit WorktreePath = (%q, %q), want %q", cfgValid.WorktreePath, cfgValid.PolicyContext.WorktreePath, wtDir)
+		}
+		if !strings.Contains(cfgValid.StaticPrefix, "Owner standing guidance.") || !strings.Contains(cfgValid.StaticPrefix, "Always verify outputs.") || !strings.Contains(cfgValid.StaticPrefix, "Repo invariant: run gofmt.") {
 			t.Fatalf("StaticPrefix missing loaded knowledge: %q", cfgValid.StaticPrefix)
 		}
 		if len(cfgValid.KnowledgeRules) != 1 || cfgValid.KnowledgeRules[0].Name != "go-style" {
@@ -216,7 +232,7 @@ func TestFailClosedKnowledgeLoadingAcrossAdapters(t *testing.T) {
 			}
 		})
 
-		if _, err := newDaemonReviewerBaseConfigWithProfile(bundle, cfgDir, "", "ace-lab", nil); err == nil {
+		if _, err := newDaemonReviewerBaseConfigWithProfile(bundle, cfgDir, "", "ace-lab", wtDir, nil); err == nil {
 			t.Fatalf("newDaemonReviewerBaseConfigWithProfile succeeded with broken rules/bad.md, want non-nil error")
 		} else if !strings.Contains(err.Error(), "load reviewer session knowledge") {
 			t.Fatalf("unexpected base config error: %v", err)
@@ -264,6 +280,24 @@ func TestFailClosedKnowledgeLoadingAcrossAdapters(t *testing.T) {
 			t.Fatalf("unexpected flow agent runner error: %v", err)
 		}
 
+		// Empty WorktreePath must fail closed BEFORE creating the scratch directory.
+		scratchSessionID := "s-flow-scratch-fail"
+		if _, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+			RunID:        "run-scratch-fail",
+			NodeID:       "node-scratch-fail",
+			SessionID:    scratchSessionID,
+			WorktreePath: "",
+			Prompt:       "implement change",
+		}); err == nil {
+			t.Fatalf("daemonFlowAgentRunner.RunAgentNode(empty worktree) succeeded with broken rules/bad.md, want non-nil error")
+		} else if !strings.Contains(err.Error(), "load flow session knowledge") {
+			t.Fatalf("unexpected flow agent runner error: %v", err)
+		}
+		scratchDir := filepath.Join(bundle.Daemon.DataDir, "scratch", safeScratchSegment(scratchSessionID))
+		if _, serr := os.Stat(scratchDir); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("scratch dir %s stat err = %v, want os.ErrNotExist after fail-closed knowledge load", scratchDir, serr)
+		}
+
 		var sessionCount int
 		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&sessionCount); err != nil {
 			t.Fatalf("count sessions: %v", err)
@@ -273,6 +307,96 @@ func TestFailClosedKnowledgeLoadingAcrossAdapters(t *testing.T) {
 		}
 		if got := runner.ActiveWorkerCount(); got != 0 {
 			t.Fatalf("ActiveWorkerCount after fail-closed rejection = %d, want 0", got)
+		}
+		if got := mgr.SessionNewCount(); got != 0 {
+			t.Fatalf("SessionNewCount after fail-closed rejection = %d, want 0", got)
+		}
+	})
+
+	t.Run("worktree_dangling_facts_fails_closed_even_with_clean_knowledge_dir", func(t *testing.T) {
+		tmp := t.TempDir()
+		cfgDir := filepath.Join(tmp, "cfg")
+		knowDir := filepath.Join(tmp, "clean-knowledge")
+		wtDir := filepath.Join(tmp, "wt-bad-facts")
+		wtAceDir := filepath.Join(wtDir, ".ace")
+		for _, dir := range []string{cfgDir, knowDir, wtAceDir} {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				t.Fatalf("mkdir %s: %v", dir, err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(knowDir, "OWNER_PROFILE.md"), []byte("Clean owner profile."), 0o600); err != nil {
+			t.Fatalf("write clean OWNER_PROFILE.md: %v", err)
+		}
+		// Dangling symlink at <worktree>/.ace/facts.md must fail closed for reviewer
+		// even when KnowledgeDir itself is clean.
+		if err := os.Symlink(filepath.Join(wtDir, "missing-facts-target.md"), filepath.Join(wtAceDir, "facts.md")); err != nil {
+			t.Fatalf("symlink .ace/facts.md: %v", err)
+		}
+
+		bundle := makeTestAdapterBundle(tmp, knowDir)
+		mgr := acp.NewWorkerManager()
+		t.Cleanup(func() {
+			mgr.Shutdown(context.Background())
+		})
+
+		rev := newDaemonReviewer(bundle, mgr, nil, cfgDir, "", "ace-lab")
+		if rev == nil {
+			t.Fatalf("newDaemonReviewer returned nil for valid reviewer binding")
+		}
+		if _, err := rev.Review(ctx, gate.ReviewerRequest{
+			SessionID:    "s-rev-bad-wt-facts",
+			Stage:        1,
+			Round:        1,
+			WorktreePath: wtDir,
+			Prompt:       "review diff",
+		}); err == nil {
+			t.Fatalf("daemonReviewer.Review succeeded with dangling worktree .ace/facts.md, want non-nil error")
+		} else if !strings.Contains(err.Error(), "reviewer base config") || !strings.Contains(err.Error(), "project facts") {
+			t.Fatalf("unexpected reviewer error for dangling worktree .ace/facts.md: %v", err)
+		}
+		if got := mgr.SessionNewCount(); got != 0 {
+			t.Fatalf("SessionNewCount after dangling worktree facts rejection = %d, want 0", got)
+		}
+
+		// Pre-existing scratch dir with dangling .ace/facts.md must also fail closed when req.WorktreePath is empty.
+		store, err := db.Open(ctx, filepath.Join(tmp, "core.db"), nil)
+		if err != nil {
+			t.Fatalf("db.Open: %v", err)
+		}
+		t.Cleanup(func() {
+			if cerr := store.Close(); cerr != nil {
+				t.Errorf("close store: %v", cerr)
+			}
+		})
+		scratchSID := "s-scratch-bad-facts"
+		scratchAceDir := filepath.Join(bundle.Daemon.DataDir, "scratch", safeScratchSegment(scratchSID), ".ace")
+		if err := os.MkdirAll(scratchAceDir, 0o700); err != nil {
+			t.Fatalf("mkdir scratch .ace: %v", err)
+		}
+		if err := os.Symlink(filepath.Join(tmp, "missing-scratch-facts.md"), filepath.Join(scratchAceDir, "facts.md")); err != nil {
+			t.Fatalf("symlink scratch .ace/facts.md: %v", err)
+		}
+		runner := newDaemonFlowAgentRunner(store, nil, mgr, nil, bundle, cfgDir, "", "ace-lab")
+		if _, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+			RunID:        "run-scratch-facts",
+			NodeID:       "node-scratch-facts",
+			SessionID:    scratchSID,
+			WorktreePath: "",
+			Prompt:       "implement change",
+		}); err == nil {
+			t.Fatalf("daemonFlowAgentRunner.RunAgentNode succeeded with dangling scratch .ace/facts.md, want non-nil error")
+		} else if !strings.Contains(err.Error(), "load flow session knowledge") || !strings.Contains(err.Error(), "project facts") {
+			t.Fatalf("unexpected flow runner error for dangling scratch .ace/facts.md: %v", err)
+		}
+		var sessionCount int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&sessionCount); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		if sessionCount != 0 {
+			t.Fatalf("sessions row count after dangling scratch facts rejection = %d, want 0", sessionCount)
+		}
+		if got := mgr.SessionNewCount(); got != 0 {
+			t.Fatalf("SessionNewCount after dangling scratch facts rejection = %d, want 0", got)
 		}
 	})
 }
@@ -385,6 +509,7 @@ func TestMCPExecAdapterErrorPropagation(t *testing.T) {
 
 	t.Run("failed_with_non_exit_error_propagates", func(t *testing.T) {
 		synthErr := errors.New("backend transport failure")
+		wtDir := t.TempDir()
 		adapter := &mcpExecAdapter{
 			backend: &stubExecBackend{
 				outcome: gate.ExecOutcome{
@@ -395,10 +520,101 @@ func TestMCPExecAdapterErrorPropagation(t *testing.T) {
 		}
 		if _, err := adapter.SubmitOrRun(ctx, mcp.ExecRequest{
 			SessionID:    "s-synth",
-			WorktreePath: t.TempDir(),
+			WorktreePath: wtDir,
 			Cmd:          "go test ./...",
 		}); !errors.Is(err, synthErr) {
 			t.Fatalf("SubmitOrRun error = %v, want %v", err, synthErr)
+		}
+
+		// Empty output on non-ExitError reports exact "ace_exec: <err>" through mcp.Server.
+		broker := policy.NewBroker(&config.DaemonConfig{})
+		srv := mcp.NewServer(nil, nil, broker, mcp.WithExecSubmitter(adapter))
+		if err := srv.RegisterSession("s-synth", "tok-synth", &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:    "s-synth",
+				WorktreePath: wtDir,
+				Mode:         "act",
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+		resp := srv.HandleRPC(ctx, "s-synth", mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("1"),
+			Method:  "tools/call",
+			Params:  json.RawMessage(`{"name":"ace_exec","arguments":{"cmd":"go test ./..."}}`),
+		})
+		if resp.Error != nil {
+			t.Fatalf("HandleRPC protocol error: %+v", resp.Error)
+		}
+		callRes, ok := resp.Result.(mcp.CallToolResult)
+		if !ok || !callRes.IsError || len(callRes.Content) != 1 {
+			t.Fatalf("unexpected ace_exec CallToolResult: %#v", resp.Result)
+		}
+		if want := "ace_exec: backend transport failure"; callRes.Content[0].Text != want {
+			t.Fatalf("ace_exec text = %q, want %q", callRes.Content[0].Text, want)
+		}
+	})
+
+	t.Run("activity_timeout_preserves_stdout_stderr_and_error_via_mcp_server", func(t *testing.T) {
+		timeoutErr := errors.New("gate: activity timeout")
+		wtDir := t.TempDir()
+		adapter := &mcpExecAdapter{
+			backend: &stubExecBackend{
+				outcome: gate.ExecOutcome{
+					Status:      gate.ExecStatusFailed,
+					ExitCode:    -1,
+					Output:      "captured stdout before stall\n",
+					Stderr:      "captured stderr before stall",
+					InfraReason: "activity timeout",
+				},
+				err: timeoutErr,
+			},
+		}
+
+		res, err := adapter.SubmitOrRun(ctx, mcp.ExecRequest{
+			SessionID:    "s-timeout",
+			WorktreePath: wtDir,
+			Cmd:          "go test ./...",
+		})
+		if !errors.Is(err, timeoutErr) {
+			t.Fatalf("SubmitOrRun error = %v, want %v", err, timeoutErr)
+		}
+		if res.Status != string(gate.ExecStatusFailed) || res.ExitCode != -1 {
+			t.Fatalf("SubmitOrRun result = %+v, want status=failed exit=-1", res)
+		}
+		wantCombined := "captured stdout before stall\ncaptured stderr before stall\nactivity timeout"
+		if res.Output != wantCombined {
+			t.Fatalf("SubmitOrRun Output = %q, want %q", res.Output, wantCombined)
+		}
+
+		broker := policy.NewBroker(&config.DaemonConfig{})
+		srv := mcp.NewServer(nil, nil, broker, mcp.WithExecSubmitter(adapter))
+		if err := srv.RegisterSession("s-timeout", "tok-timeout", &mcp.SessionState{
+			Policy: policy.SessionContext{
+				SessionID:    "s-timeout",
+				WorktreePath: wtDir,
+				Mode:         "act",
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+		resp := srv.HandleRPC(ctx, "s-timeout", mcp.RPCRequest{
+			JSONRPC: "2.0",
+			ID:      json.RawMessage("2"),
+			Method:  "tools/call",
+			Params:  json.RawMessage(`{"name":"ace_exec","arguments":{"cmd":"go test ./..."}}`),
+		})
+		if resp.Error != nil {
+			t.Fatalf("HandleRPC protocol error: %+v", resp.Error)
+		}
+		callRes, ok := resp.Result.(mcp.CallToolResult)
+		if !ok || !callRes.IsError || len(callRes.Content) != 1 {
+			t.Fatalf("unexpected ace_exec CallToolResult: %#v", resp.Result)
+		}
+		wantText := "ace_exec: gate: activity timeout\n" + wantCombined
+		if callRes.Content[0].Text != wantText {
+			t.Fatalf("ace_exec text = %q, want %q", callRes.Content[0].Text, wantText)
 		}
 	})
 }
