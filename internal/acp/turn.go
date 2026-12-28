@@ -731,6 +731,7 @@ func (m *WorkerManager) detachOrCancelDriver(ms *managedSession, drv EngineDrive
 		} else if serr := drv.CancelSession(acpSID); serr != nil && !errors.Is(serr, ErrWorkerClosed) {
 			errs = append(errs, serr)
 		}
+		m.publishWorkersUpdated()
 	}
 	ms.steerMu.Lock()
 	ms.acceptingSteer = false

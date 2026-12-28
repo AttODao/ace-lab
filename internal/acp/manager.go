@@ -317,9 +317,13 @@ func (m *WorkerManager) SetMaxWarmWorkers(n int) {
 		return
 	}
 	m.mu.Lock()
+	changed := m.maxWarm != n
 	m.maxWarm = n
 	m.mu.Unlock()
-	m.evictLRUWithReserve("", 0)
+	evicted := m.evictLRUWithReserve("", 0)
+	if changed && evicted == 0 {
+		m.publishWorkersUpdated()
+	}
 }
 
 // RegisterSession registers or updates static configuration for a managed session.

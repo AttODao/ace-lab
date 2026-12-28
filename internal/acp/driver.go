@@ -218,11 +218,13 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 }
 
 var _ UnattendedSetter = (*acpStdioDriver)(nil)
+var _ driverHealthChecker = (*acpStdioDriver)(nil)
 
 func (d *acpStdioDriver) PID() int            { return d.worker.PID() }
 func (d *acpStdioDriver) LastUsed() time.Time { return d.worker.LastUsed() }
 func (d *acpStdioDriver) Touch()              { d.worker.Touch() }
 func (d *acpStdioDriver) NotifyActivity()     { d.worker.NotifyActivity() }
+func (d *acpStdioDriver) Alive() bool         { return d != nil && d.worker != nil && !d.worker.isClosed() }
 func (d *acpStdioDriver) SetUnattended(v bool) {
 	if d == nil || d.worker == nil {
 		return
