@@ -2460,10 +2460,19 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	}
 
 	// 5. Rewind (preview + code_only publishes state_delta), Handoff, Evidence (non-nil blob hashes).
+	treeOut, err := exec.Command("git", "-C", sess.WorktreePath, "rev-parse", "HEAD^{tree}").Output()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD^{tree} in %s: %v", sess.WorktreePath, err)
+	}
+	preTreeSHA := strings.TrimSpace(string(treeOut))
+	if preTreeSHA == "" {
+		t.Fatalf("empty HEAD^{tree} SHA in %s", sess.WorktreePath)
+	}
 	if err := env.store.UpsertCheckpoint(context.Background(), db.CheckpointRecord{
 		SessionID:          sess.ID,
 		TurnSeq:            1,
 		UserPromptRaw:      "turn 1 prompt",
+		PreTreeSHA:         &preTreeSHA,
 		VerificationStatus: "passed",
 		CreatedAt:          env.clock.Now().Unix(),
 	}); err != nil {
@@ -2476,7 +2485,7 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	rwSub := env.bus.Subscribe(8)
 	defer rwSub.Close()
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{"turn_seq": 1, "mode": "code_only"})
-	if st != http.StatusOK {
+	if st != http.StatusOK || !strings.Contains(string(raw), `"restored_tree_sha":"`+preTreeSHA+`"`) {
 		t.Fatalf("rewind code_only status=%d body=%s", st, string(raw))
 	}
 	select {
