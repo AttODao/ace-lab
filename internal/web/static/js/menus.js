@@ -3,7 +3,7 @@
 (() => {
   const AceLab = (window.AceLab = window.AceLab || {});
   const {
-    state, el, esc, safeTone, monogramHTML, showToast, apiFetch, copyTextToClipboard,
+    state, el, setHTMLIfChanged, esc, safeTone, monogramHTML, showToast, apiFetch, copyTextToClipboard,
     orderedProjects, projectByID, findSessionByID, activeSessionObj, isSessionBusy,
     activeMode, activeUnattended, activeModelID, activeEngineID, activeEffort,
     formatEffortLabel, findModelChoice, availableModelChoices, deriveDraftTitle,
@@ -24,12 +24,20 @@
     return typeof AceLab.icon === 'function' ? AceLab.icon(name, size, extra) : '';
   }
 
-  function tr(key, fallback) {
+  function tr(key, fallback, vars) {
     if (typeof AceLab.t === 'function') {
-      const val = AceLab.t(key);
+      const val = AceLab.t(key, vars);
       if (val && val !== key) return val;
     }
-    return fallback !== undefined ? String(fallback) : String(key);
+    const base = fallback !== undefined ? String(fallback) : String(key);
+    if (vars && typeof vars === 'object') {
+      return base.replace(/\{([a-zA-Z0-9_.-]+)\}/g, (match, name) => (
+        Object.prototype.hasOwnProperty.call(vars, name) && vars[name] !== undefined && vars[name] !== null
+          ? String(vars[name])
+          : match
+      ));
+    }
+    return base;
   }
 
   function safeSetAttr(node, name, val) {
@@ -74,6 +82,7 @@
     if (host) {
       host.hidden = true;
       host.innerHTML = '';
+      host._renderedHTML = '';
       if (host.style) host.style.zIndex = '';
     }
     if (restoreFocus && prevAnchor && typeof prevAnchor.focus === 'function') {
@@ -130,11 +139,14 @@
     if (!host) return;
     host.style.width = options.width ? `${options.width}px` : '';
     safeSetAttr(host, 'role', options.role || 'menu');
-    host.innerHTML = html;
+    const nextHTML = String(html ?? '');
+    host.innerHTML = nextHTML;
+    host._renderedHTML = nextHTML;
     state.popover = {
       kind,
       anchorEl: options.anchorEl || null,
-      payload: options.payload || null
+      payload: options.payload || null,
+      opts: Object.assign({}, options)
     };
     if (options.anchorEl && safeHasAttr(options.anchorEl, 'aria-expanded')) {
       safeSetAttr(options.anchorEl, 'aria-expanded', 'true');
@@ -386,9 +398,14 @@
       }).join('')
       : `<div class="sb-empty">0 active workers running.</div>`;
     const activeCount = Math.max(running.length, ws.warm || 0);
-    const stopAllLabel = (state.stopAllToken && state.stopAllArmedLabel)
-      ? state.stopAllArmedLabel
-      : `Stop All (${activeCount})`;
+    let stopAllLabel = tr('workers.stop_all', 'Stop All ({count})', { count: activeCount });
+    if (activeCount === 0) {
+      state.stopAllToken = null;
+      state.stopAllArmedLabel = null;
+    } else if (state.stopAllToken) {
+      stopAllLabel = tr('workers.confirm_stop_all', 'Confirm Stop All ({count})', { count: activeCount });
+      state.stopAllArmedLabel = stopAllLabel;
+    }
     const stopAllBtn = activeCount > 0
       ? `<div class="btn-row modal-foot"><button type="button" class="btn soft-red sm" id="stop-all-btn" data-action="stop-all">${esc(stopAllLabel)}</button></div>`
       : '';
@@ -413,11 +430,66 @@
     });
   }
 
+  function capturePopoverFocusTarget(host) {
+    if (!host || typeof document === 'undefined' || !document) return null;
+    const active = document.activeElement;
+    if (!active || active === host) return null;
+    const isInside = typeof host.contains === 'function' ? host.contains(active) : false;
+    if (!isInside) return null;
+    if (active.id === 'stop-all-btn') {
+      return { selector: '#stop-all-btn', id: 'stop-all-btn' };
+    }
+    const action = (active.dataset && active.dataset.action)
+      || (typeof active.getAttribute === 'function' ? active.getAttribute('data-action') : '');
+    const sid = (active.dataset && active.dataset.sid)
+      || (typeof active.getAttribute === 'function' ? active.getAttribute('data-sid') : '');
+    if (action === 'stop-specific' && sid) {
+      const escapedSid = String(sid).replace(/\\/g, '\\\\').replace(/"/g, '\\"');
+      return { selector: `[data-action="stop-specific"][data-sid="${escapedSid}"]` };
+    }
+    if (active.id) {
+      return { id: String(active.id) };
+    }
+    return null;
+  }
+
+  function restorePopoverFocusTarget(host, focusTarget) {
+    if (!host || !focusTarget) return;
+    let next = null;
+    if (focusTarget.selector && typeof host.querySelector === 'function') {
+      try {
+        next = host.querySelector(focusTarget.selector);
+      } catch (err) {
+        next = null;
+      }
+    }
+    if (!next && focusTarget.id) {
+      const byId = el(focusTarget.id);
+      if (byId && (typeof host.contains !== 'function' || host.contains(byId))) {
+        next = byId;
+      }
+    }
+    if (next && !next.disabled && typeof next.focus === 'function') {
+      next.focus();
+    }
+  }
+
   function refreshWorkersPopover() {
     if (!state.popover || state.popover.kind !== 'workers') return;
     const host = el('popover-host');
     if (!host || host.hidden) return;
-    host.innerHTML = buildWorkersPopoverHTML();
+    const html = buildWorkersPopoverHTML();
+    const focusTarget = capturePopoverFocusTarget(host);
+    const changed = typeof setHTMLIfChanged === 'function'
+      ? setHTMLIfChanged(host, html)
+      : (host.innerHTML !== html ? ((host.innerHTML = html), (host._renderedHTML = html), true) : false);
+    if (!changed) return;
+    restorePopoverFocusTarget(host, focusTarget);
+    const anchor = state.popover.anchorEl || state.popover.anchor || (state.popover.opts && state.popover.opts.anchorEl) || null;
+    if (anchor && anchor.isConnected !== false) {
+      const posOpts = Object.assign({}, state.popover.opts || {}, { anchorEl: anchor });
+      positionPopover(host, posOpts);
+    }
   }
 
   function openFlowRunDropdown(anchorEl) {

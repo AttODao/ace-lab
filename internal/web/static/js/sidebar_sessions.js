@@ -643,7 +643,7 @@
       const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[sid]) || 0);
       if (
         (state.stoppingSessions && state.stoppingSessions.has(sid)) ||
-        (data.session.attention_state === 'running' && stoppedSeq > 0 && Number(data.session.turn_count || 0) <= stoppedSeq)
+        ((data.session.attention_state === 'running' || data.session.attention_state === 'waiting_exec') && stoppedSeq > 0 && Number(data.session.turn_count || 0) <= stoppedSeq)
       ) {
         data.session.attention_state = 'idle';
       }
@@ -973,6 +973,9 @@
     if (typeof AceLab.renderComposerActions === 'function') {
       AceLab.renderComposerActions();
     }
+    if (typeof AceLab.refreshWorkersPopover === 'function') {
+      AceLab.refreshWorkersPopover();
+    }
     try {
       await apiFetch(`/api/v1/sessions/${encodeURIComponent(sid)}/stop`, { method: 'POST', json: {} });
       const liveAfter = state.liveTurns ? state.liveTurns[sid] : null;
@@ -999,6 +1002,9 @@
         if (typeof AceLab.renderComposerActions === 'function') AceLab.renderComposerActions();
       }
       renderSidebar();
+      if (typeof AceLab.refreshWorkersPopover === 'function') {
+        AceLab.refreshWorkersPopover();
+      }
       showToast('Session stopped');
       await AceLab.loadBootstrap(true);
       if (state.currentSessionId === sid && !state.draft && typeof AceLab.syncCurrentSessionState === 'function') {
@@ -1011,18 +1017,24 @@
       if (typeof AceLab.renderComposerActions === 'function') {
         AceLab.renderComposerActions();
       }
+      if (typeof AceLab.refreshWorkersPopover === 'function') {
+        AceLab.refreshWorkersPopover();
+      }
     }
   }
 
   async function handleStopAll() {
-    const btn = el('stop-all-btn');
     const addedStoppingSids = [];
     try {
       if (!state.stopAllToken) {
+        const armPopover = state.popover;
         const armed = await apiFetch('/api/v1/workers/stop-all', { method: 'POST', json: { arm: true } });
+        if (!state.popover || state.popover.kind !== 'workers' || state.popover !== armPopover) return;
         state.stopAllToken = armed.confirm_token;
-        state.stopAllArmedLabel = `Confirm Stop All (${armed.active_workers})`;
-        if (btn) btn.textContent = state.stopAllArmedLabel;
+        state.stopAllArmedLabel = tr('workers.confirm_stop_all', 'Confirm Stop All ({count})', { count: armed.active_workers });
+        if (typeof AceLab.refreshWorkersPopover === 'function') {
+          AceLab.refreshWorkersPopover();
+        }
         return;
       }
       const stoppingTargets = [];
@@ -1047,8 +1059,13 @@
           addedStoppingSids.push(s.id);
         }
       }
-      if (addedStoppingSids.length > 0 && typeof AceLab.renderComposerActions === 'function') {
-        AceLab.renderComposerActions();
+      if (addedStoppingSids.length > 0) {
+        if (typeof AceLab.renderComposerActions === 'function') {
+          AceLab.renderComposerActions();
+        }
+        if (typeof AceLab.refreshWorkersPopover === 'function') {
+          AceLab.refreshWorkersPopover();
+        }
       }
       let res;
       try {
@@ -1118,6 +1135,9 @@
       state.stopAllArmedLabel = null;
       if (addedStoppingSids.length > 0 && typeof AceLab.renderComposerActions === 'function') {
         AceLab.renderComposerActions();
+      }
+      if (typeof AceLab.refreshWorkersPopover === 'function') {
+        AceLab.refreshWorkersPopover();
       }
       showToast(err.message, true);
     }
