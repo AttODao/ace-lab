@@ -6281,6 +6281,44 @@ func TestParseAdjudicationDecisionsFailClosedFences(t *testing.T) {
 				}, "\n"),
 				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
 			},
+			{
+				name: "quoted_approve_plus_leading_multiline_opening_brace_decision_payload",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"```{",
+					`  "proposal_id": "p-1",`,
+					`  "verdict": "reject",`,
+					`  "confidence_score": 95,`,
+					`  "rationale": "unsafe"`,
+					"}",
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_leading_multiline_opening_brace_truncated_decision_payload",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"``` {",
+					`  "proposal_id": "p-1",`,
+					`  "verdict": "reject"`,
+					"```",
+				}, "\n"),
+				wantSubstr: "unclosed or truncated JSON decision payload inside non-JSON fence",
+			},
+			{
+				name: "quoted_approve_plus_midline_multiline_opening_brace_decision_payload",
+				raw: strings.Join([]string{
+					quotedApprove,
+					"Actual verdict: ```{",
+					`  "proposal_id": "p-1",`,
+					`  "verdict": "reject",`,
+					`  "confidence_score": 95`,
+					"}",
+					"```",
+				}, "\n"),
+				wantSubstr: "ambiguous or misplaced JSON decision block inside non-JSON fence",
+			},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

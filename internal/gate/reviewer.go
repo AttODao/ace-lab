@@ -1155,9 +1155,6 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 					continue
 				}
 				rawAfter := strings.TrimSpace(after)
-				if strings.ContainsAny(rawAfter, "{[") {
-					discardedFenced = append(discardedFenced, rawAfter)
-				}
 				lang := ""
 				if fields := strings.Fields(strings.ToLower(rawAfter)); len(fields) > 0 {
 					lang = fields[0]
@@ -1167,6 +1164,9 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 				fenceExplicit = lang == "json"
 				fenceIsJSON = lang == "" || lang == "json"
 				fenceBuf = fenceBuf[:0]
+				if strings.ContainsAny(rawAfter, "{[") {
+					fenceBuf = append(fenceBuf, rawAfter)
+				}
 				continue
 			}
 
@@ -1233,15 +1233,15 @@ func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside str
 						continue
 					}
 					if !strings.ContainsAny(info, " \t`") {
-						if strings.ContainsAny(rawAfter, "{[") {
-							discardedFenced = append(discardedFenced, rawAfter)
-						}
 						outsideBuf = append(outsideBuf, line[:openIdx])
 						inFence = true
 						fenceTickCount = ticks
 						fenceExplicit = false
 						fenceIsJSON = false
 						fenceBuf = fenceBuf[:0]
+						if strings.ContainsAny(rawAfter, "{[") {
+							fenceBuf = append(fenceBuf, rawAfter)
+						}
 						continue
 					}
 				}
