@@ -20,11 +20,97 @@ import (
 	"github.com/oklog/ulid/v2"
 )
 
+// ErrDirtyWorktreeForAutoFact is returned when an unattended fact append or archival
+// refuses to mutate a repository whose HEAD, git sequencer, .ace/facts.md, or index is dirty.
+var ErrDirtyWorktreeForAutoFact = errors.New("knowledge: project worktree is not clean for unattended fact mutation")
+
 var (
 	commitSHARE      = regexp.MustCompile(`^[0-9a-fA-F]{7,64}$`)
 	ulidRE           = regexp.MustCompile(`^[0-9A-HJKMNP-TV-Z]{26}$`)
 	globalFactLineRE = regexp.MustCompile(`^- <!-- ace-fact:id=([0-9A-HJKMNP-TV-Z]{26}) ts=([0-9]+) --> (.*)$`)
 )
+
+// CheckCleanRepoForFactCommit verifies that repoRoot is safe for an unattended
+// .ace/facts.md git commit:
+//  1. HEAD is attached to a branch (git symbolic-ref -q HEAD).
+//  2. No git sequencer state exists in <git-dir> (MERGE_HEAD, CHERRY_PICK_HEAD,
+//     REVERT_HEAD, rebase-merge, rebase-apply).
+//  3. .ace/facts.md has no uncommitted or untracked changes (git status --porcelain -- .ace/facts.md).
+//  4. The git index has no staged changes (git diff --cached --quiet).
+func CheckCleanRepoForFactCommit(ctx context.Context, repoRoot string) error {
+	if strings.TrimSpace(repoRoot) == "" {
+		return fmt.Errorf("%w: empty repository root", ErrDirtyWorktreeForAutoFact)
+	}
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	absRoot, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return fmt.Errorf("knowledge: abs repo root: %w", err)
+	}
+
+	symOut, err := gitlock.RunGit(ctx, absRoot, nil, "symbolic-ref", "-q", "HEAD")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("%w: HEAD is detached or not a branch: %v", ErrDirtyWorktreeForAutoFact, err)
+	}
+	if strings.TrimSpace(string(symOut)) == "" {
+		return fmt.Errorf("%w: HEAD symbolic ref is empty", ErrDirtyWorktreeForAutoFact)
+	}
+
+	gitDirOut, err := gitlock.RunGit(ctx, absRoot, nil, "rev-parse", "--git-dir")
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("%w: resolve git dir: %v", ErrDirtyWorktreeForAutoFact, err)
+	}
+	gitDir := strings.TrimSpace(string(gitDirOut))
+	if gitDir == "" {
+		return fmt.Errorf("%w: empty git dir", ErrDirtyWorktreeForAutoFact)
+	}
+	if !filepath.IsAbs(gitDir) {
+		gitDir = filepath.Join(absRoot, gitDir)
+	}
+	gitDir = filepath.Clean(gitDir)
+
+	for _, marker := range []string{
+		"MERGE_HEAD",
+		"CHERRY_PICK_HEAD",
+		"REVERT_HEAD",
+		"rebase-merge",
+		"rebase-apply",
+	} {
+		markerPath := filepath.Join(gitDir, marker)
+		if _, serr := os.Lstat(markerPath); serr == nil {
+			return fmt.Errorf("%w: active git sequencer state %s", ErrDirtyWorktreeForAutoFact, marker)
+		} else if !errors.Is(serr, os.ErrNotExist) {
+			return fmt.Errorf("knowledge: lstat %s: %w", markerPath, serr)
+		}
+	}
+
+	statusOut, err := gitlock.RunGit(ctx, absRoot, nil, "status", "--porcelain", "--", FactsFileRelPath)
+	if err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("%w: inspect %s status: %v", ErrDirtyWorktreeForAutoFact, FactsFileRelPath, err)
+	}
+	if strings.TrimSpace(string(statusOut)) != "" {
+		return fmt.Errorf("%w: %s has uncommitted changes", ErrDirtyWorktreeForAutoFact, FactsFileRelPath)
+	}
+
+	if _, err := gitlock.RunGit(ctx, absRoot, nil, "diff", "--cached", "--quiet"); err != nil {
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			return ctxErr
+		}
+		return fmt.Errorf("%w: staged index changes present", ErrDirtyWorktreeForAutoFact)
+	}
+
+	return nil
+}
 
 // FactMetadata attaches optional structured <experience> tags to a single-line fact entry.
 type FactMetadata struct {
@@ -380,28 +466,34 @@ func AppendStructuredFact(ctx context.Context, worktreePath, entry string, meta 
 			return fmt.Errorf("knowledge: %w", gerr)
 		}
 
-		existing := ""
-		if factsExists {
-			data, rerr := root.ReadFile(FactsFileRelPath)
-			if rerr != nil {
-				if !errors.Is(rerr, os.ErrNotExist) {
-					return fmt.Errorf("knowledge: read facts.md: %w", rerr)
-				}
-			} else {
-				existing = string(data)
-			}
-		}
-
-		updated := appendFactToContent(existing, formatted)
-		if werr := writeProjectFactsAtomically(root, absWT, updated); werr != nil {
-			return werr
-		}
-		rootClosed = true
-		if cerr := root.Close(); cerr != nil {
-			return fmt.Errorf("knowledge: close project root: %w", cerr)
-		}
-
 		return gitlock.WithRepoRefLock(ctx, commonDir, func() error {
+			if opts.RequireCleanWorktree {
+				if cerr := CheckCleanRepoForFactCommit(ctx, absWT); cerr != nil {
+					return cerr
+				}
+			}
+
+			existing := ""
+			if factsExists {
+				data, rerr := root.ReadFile(FactsFileRelPath)
+				if rerr != nil {
+					if !errors.Is(rerr, os.ErrNotExist) {
+						return fmt.Errorf("knowledge: read facts.md: %w", rerr)
+					}
+				} else {
+					existing = string(data)
+				}
+			}
+
+			updated := appendFactToContent(existing, formatted)
+			if werr := writeProjectFactsAtomically(root, absWT, updated); werr != nil {
+				return werr
+			}
+			rootClosed = true
+			if cerr := root.Close(); cerr != nil {
+				return fmt.Errorf("knowledge: close project root: %w", cerr)
+			}
+
 			if _, aerr := gitlock.RunGit(ctx, absWT, nil, "add", "--", FactsFileRelPath); aerr != nil {
 				return fmt.Errorf("knowledge: git add facts.md: %w", aerr)
 			}
@@ -432,6 +524,154 @@ func AppendStructuredFact(ctx context.Context, worktreePath, entry string, meta 
 		return "", err
 	}
 	return commitSHA, nil
+}
+
+// RemoveProjectFactLine removes the exact matching bullet line from <repoRoot>/.ace/facts.md
+// and commits strictly .ace/facts.md ("ace(knowledge): archive stale fact") under
+// WorktreeLock + RepoRefLock. When requireClean is true, CheckCleanRepoForFactCommit is
+// enforced under both locks before any disk or git mutation.
+func RemoveProjectFactLine(ctx context.Context, repoRoot, targetFactLine, commitReason string, requireClean bool) (removed bool, commitSHA string, err error) {
+	if strings.TrimSpace(repoRoot) == "" {
+		return false, "", fmt.Errorf("%w: empty repo root", ErrInvalidFactEntry)
+	}
+	absWT, err := filepath.Abs(repoRoot)
+	if err != nil {
+		return false, "", fmt.Errorf("knowledge: abs repo root: %w", err)
+	}
+
+	target := strings.TrimSpace(strings.TrimSuffix(targetFactLine, "\r"))
+
+	err = gitlock.WithWorktreeLock(ctx, absWT, func() (retErr error) {
+		root, oerr := os.OpenRoot(absWT)
+		if oerr != nil {
+			return fmt.Errorf("knowledge: open project root: %w", oerr)
+		}
+		rootClosed := false
+		defer func() {
+			if !rootClosed {
+				if cerr := root.Close(); cerr != nil {
+					retErr = errors.Join(retErr, fmt.Errorf("knowledge: close project root: %w", cerr))
+				}
+			}
+		}()
+
+		aceExists, aerr := verifyProjectAceDir(root, absWT)
+		if aerr != nil {
+			return aerr
+		}
+		factsExists := false
+		if aceExists {
+			var ferr error
+			factsExists, ferr = verifyProjectFactsFile(root, absWT)
+			if ferr != nil {
+				return ferr
+			}
+		}
+
+		commonDir, gerr := gitlock.ResolveGitCommonDir(ctx, absWT)
+		if gerr != nil {
+			return fmt.Errorf("knowledge: %w", gerr)
+		}
+
+		return gitlock.WithRepoRefLock(ctx, commonDir, func() error {
+			if requireClean {
+				if cerr := CheckCleanRepoForFactCommit(ctx, absWT); cerr != nil {
+					return cerr
+				}
+			}
+			if target == "" || strings.ContainsAny(target, "\r\n") || !strings.HasPrefix(target, "- ") {
+				return nil
+			}
+			if !aceExists || !factsExists {
+				return nil
+			}
+			data, rerr := root.ReadFile(FactsFileRelPath)
+			if rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					return nil
+				}
+				return fmt.Errorf("knowledge: read facts.md: %w", rerr)
+			}
+			updated, matched := removeExactBulletLine(string(data), target, false)
+			if !matched {
+				return nil
+			}
+			if werr := writeProjectFactsAtomically(root, absWT, updated); werr != nil {
+				return werr
+			}
+			rootClosed = true
+			if cerr := root.Close(); cerr != nil {
+				return fmt.Errorf("knowledge: close project root: %w", cerr)
+			}
+
+			if _, aerr := gitlock.RunGit(ctx, absWT, nil, "add", "--", FactsFileRelPath); aerr != nil {
+				return fmt.Errorf("knowledge: git add facts.md: %w", aerr)
+			}
+			commitArgs := []string{"commit", "-m", "ace(knowledge): archive stale fact"}
+			if reason := sanitizeCommitReason(commitReason); reason != "" {
+				commitArgs = append(commitArgs, "-m", reason)
+			}
+			commitArgs = append(commitArgs, "--", FactsFileRelPath)
+			if !hasGitIdentity(ctx, absWT) {
+				commitArgs = append([]string{"-c", "user.name=ace-lab", "-c", "user.email=ace-lab@local"}, commitArgs...)
+			}
+			if _, cerr := gitlock.RunGit(ctx, absWT, nil, commitArgs...); cerr != nil {
+				return fmt.Errorf("knowledge: git commit facts.md: %w", cerr)
+			}
+			shaOut, serr := gitlock.RunGit(ctx, absWT, nil, "rev-parse", "HEAD")
+			if serr != nil {
+				return fmt.Errorf("knowledge: git rev-parse HEAD: %w", serr)
+			}
+			commitSHA = strings.TrimSpace(string(shaOut))
+			removed = true
+			return nil
+		})
+	})
+	if err != nil {
+		return false, "", err
+	}
+	return removed, commitSHA, nil
+}
+
+func sanitizeCommitReason(reason string) string {
+	cleaned := strings.ReplaceAll(reason, "\x00", "")
+	cleaned = strings.ReplaceAll(cleaned, "\r", " ")
+	cleaned = strings.ReplaceAll(cleaned, "\n", " ")
+	return strings.TrimSpace(cleaned)
+}
+
+func removeExactBulletLine(raw, target string, allowStrippedGlobalMatch bool) (string, bool) {
+	if raw == "" || target == "" || strings.ContainsAny(target, "\r\n") || !strings.HasPrefix(target, "- ") {
+		return raw, false
+	}
+	body := strings.TrimSuffix(raw, "\n")
+	lines := strings.Split(body, "\n")
+	targetHasComment := strings.Contains(target, "<!-- ace-fact:")
+	matchIdx := -1
+	for idx, rawLine := range lines {
+		trimmed := strings.TrimSpace(strings.TrimSuffix(rawLine, "\r"))
+		if !strings.HasPrefix(trimmed, "- ") {
+			continue
+		}
+		if trimmed == target {
+			matchIdx = idx
+			break
+		}
+		if allowStrippedGlobalMatch && !targetHasComment && strings.TrimSpace(stripFactMetadata(trimmed)) == target {
+			matchIdx = idx
+			break
+		}
+	}
+	if matchIdx < 0 {
+		return raw, false
+	}
+	remaining := make([]string, 0, len(lines)-1)
+	remaining = append(remaining, lines[:matchIdx]...)
+	remaining = append(remaining, lines[matchIdx+1:]...)
+	if len(remaining) == 0 {
+		return "", true
+	}
+	return strings.Join(remaining, "\n") + "\n", true
 }
 
 func appendFactToContent(existing, entry string) string {
@@ -944,6 +1184,245 @@ func DeleteGlobalFact(ctx context.Context, knowledgeDir, id string) error {
 		}
 		return nil
 	})
+}
+
+// RemoveGlobalFactLine atomically removes the exact matching bullet line from
+// <knowledgeDir>/facts.md under .knowledge.lock (and facts.md.lock), rejecting symlinks
+// on knowledgeDir, lockfiles, and facts.md. Returns (false, nil) when the directory,
+// file, or matching bullet line does not exist.
+func RemoveGlobalFactLine(knowledgeDir, targetFactLine string) (bool, error) {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return false, ErrKnowledgeDirUnset
+	}
+	absDir, err := filepath.Abs(knowledgeDir)
+	if err != nil {
+		return false, fmt.Errorf("knowledge: abs knowledge dir: %w", err)
+	}
+	exists, evalRoot, err := verifyKnowledgeDirNotSymlink(absDir)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, nil
+	}
+	target := strings.TrimSpace(strings.TrimSuffix(targetFactLine, "\r"))
+	if target == "" || strings.ContainsAny(target, "\r\n") || !strings.HasPrefix(target, "- ") {
+		return false, nil
+	}
+	knowLockPath := filepath.Join(absDir, knowledgeLockFileName)
+	factsLockPath := filepath.Join(absDir, GlobalFactsFileName+".lock")
+	factsPath := filepath.Join(absDir, GlobalFactsFileName)
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, knowLockPath); lerr != nil {
+		return false, lerr
+	}
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, factsLockPath); lerr != nil {
+		return false, lerr
+	}
+	factsExists, ferr := verifyChildFileNotSymlink(evalRoot, factsPath)
+	if ferr != nil {
+		return false, ferr
+	}
+	if !factsExists {
+		return false, nil
+	}
+
+	removed := false
+	err = gitlock.WithFileLock(context.Background(), knowLockPath, func() error {
+		return gitlock.WithFileLock(context.Background(), factsLockPath, func() error {
+			dirExists, lockedRoot, derr := verifyKnowledgeDirNotSymlink(absDir)
+			if derr != nil {
+				return derr
+			}
+			if !dirExists {
+				return nil
+			}
+			fExists, verr := verifyChildFileNotSymlink(lockedRoot, factsPath)
+			if verr != nil {
+				return verr
+			}
+			if !fExists {
+				return nil
+			}
+			data, rerr := os.ReadFile(factsPath)
+			if rerr != nil {
+				if errors.Is(rerr, os.ErrNotExist) {
+					return nil
+				}
+				return fmt.Errorf("knowledge: read global facts.md: %w", rerr)
+			}
+			updated, matched := removeExactBulletLine(string(data), target, true)
+			if !matched {
+				return nil
+			}
+			if werr := procutil.WriteFileAtomic(factsPath, ".ace-global-facts-*.tmp", []byte(updated), 0o644); werr != nil {
+				return fmt.Errorf("knowledge: %w", werr)
+			}
+			removed = true
+			return nil
+		})
+	})
+	if err != nil {
+		return false, err
+	}
+	return removed, nil
+}
+
+// FormatGlobalFactText ensures a global operational fact lesson carries the canonical
+// "[GN][<DIM>] " prefix (for dimension "INV" or "DOM") without double-prefixing.
+func FormatGlobalFactText(dimension, lesson string) string {
+	trimmed := strings.TrimSpace(lesson)
+	if trimmed == "" {
+		return ""
+	}
+	dim := strings.ToUpper(strings.TrimSpace(dimension))
+	if dim != "INV" && dim != "DOM" {
+		if strings.HasPrefix(trimmed, "[GN]") {
+			return trimmed
+		}
+		return "[GN] " + trimmed
+	}
+	prefix := "[GN][" + dim + "] "
+	for _, existing := range []string{"[GN][INV]", "[GN][DOM]", "[GN]"} {
+		if rest, ok := strings.CutPrefix(trimmed, existing); ok {
+			if rest == "" {
+				return ""
+			}
+			if rest[0] == ' ' || rest[0] == '\t' {
+				rest = strings.TrimSpace(rest)
+				if rest == "" {
+					return ""
+				}
+				return prefix + rest
+			}
+		}
+	}
+	return prefix + trimmed
+}
+
+// AppendAutoGlobalFact lints an auto-generated global lesson (via LintAutoKnowledgeContent
+// and LintFactEntry), applies the "[GN][INV] " or "[GN][DOM] " prefix via FormatGlobalFactText,
+// and atomically appends a ULID-tagged structured bullet line to <knowledgeDir>/facts.md
+// under .knowledge.lock (and facts.md.lock), enforcing MaxGlobalFactEntries and
+// MaxGlobalFactsBytes strictly before writing. Returns the appended bullet line (without
+// trailing newline) for direct round-trip archival with RemoveGlobalFactLine.
+func AppendAutoGlobalFact(knowledgeDir, dimension, confidence, lesson string) (string, error) {
+	if strings.TrimSpace(knowledgeDir) == "" {
+		return "", ErrKnowledgeDirUnset
+	}
+	dim := strings.ToUpper(strings.TrimSpace(dimension))
+	var factKind string
+	switch dim {
+	case "INV":
+		factKind = "invariant"
+	case "DOM":
+		factKind = "hypothesis"
+	default:
+		return "", fmt.Errorf("%w: invalid global fact dimension %q (must be INV or DOM)", ErrInvalidFactEntry, dimension)
+	}
+	if err := LintFactEntry(lesson, LinterOptions{}); err != nil {
+		return "", err
+	}
+	if err := LintAutoKnowledgeContent(lesson); err != nil {
+		return "", err
+	}
+	prefixed := FormatGlobalFactText(dim, lesson)
+	if prefixed == "" {
+		return "", fmt.Errorf("%w: fact entry must be non-empty", ErrInvalidFactEntry)
+	}
+	if err := LintAutoKnowledgeContent(prefixed); err != nil {
+		return "", err
+	}
+	if err := LintFactEntry(prefixed, LinterOptions{}); err != nil {
+		return "", err
+	}
+	meta := FactMetadata{
+		Kind:       factKind,
+		Confidence: strings.TrimSpace(confidence),
+	}
+	formatted, err := FormatStructuredFact(prefixed, meta)
+	if err != nil {
+		return "", err
+	}
+	if err := LintFactEntry(formatted, LinterOptions{}); err != nil {
+		return "", err
+	}
+
+	absDir, err := filepath.Abs(knowledgeDir)
+	if err != nil {
+		return "", fmt.Errorf("knowledge: abs knowledge dir: %w", err)
+	}
+	exists, evalRoot, err := verifyKnowledgeDirNotSymlink(absDir)
+	if err != nil {
+		return "", err
+	}
+	if !exists {
+		if merr := os.MkdirAll(absDir, 0o700); merr != nil {
+			return "", fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
+		}
+		_, evalRoot, err = verifyKnowledgeDirNotSymlink(absDir)
+		if err != nil {
+			return "", err
+		}
+	}
+	knowLockPath := filepath.Join(absDir, knowledgeLockFileName)
+	factsLockPath := filepath.Join(absDir, GlobalFactsFileName+".lock")
+	factsPath := filepath.Join(absDir, GlobalFactsFileName)
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, knowLockPath); lerr != nil {
+		return "", lerr
+	}
+	if _, lerr := verifyChildFileNotSymlink(evalRoot, factsLockPath); lerr != nil {
+		return "", lerr
+	}
+	if _, ferr := verifyChildFileNotSymlink(evalRoot, factsPath); ferr != nil {
+		return "", ferr
+	}
+
+	var bulletLine string
+	err = gitlock.WithFileLock(context.Background(), knowLockPath, func() error {
+		return gitlock.WithFileLock(context.Background(), factsLockPath, func() error {
+			dirExists, lockedRoot, derr := verifyKnowledgeDirNotSymlink(absDir)
+			if derr != nil {
+				return derr
+			}
+			if !dirExists {
+				if merr := os.MkdirAll(absDir, 0o700); merr != nil {
+					return fmt.Errorf("knowledge: mkdir knowledge dir: %w", merr)
+				}
+				_, lockedRoot, derr = verifyKnowledgeDirNotSymlink(absDir)
+				if derr != nil {
+					return derr
+				}
+			}
+			if _, verr := verifyChildFileNotSymlink(lockedRoot, factsPath); verr != nil {
+				return verr
+			}
+			existing := ""
+			if data, rerr := os.ReadFile(factsPath); rerr == nil {
+				existing = string(data)
+			} else if !errors.Is(rerr, os.ErrNotExist) {
+				return fmt.Errorf("knowledge: read global facts.md: %w", rerr)
+			}
+
+			_, existingCount := parseGlobalFactLines(existing)
+			nowUnix := config.RealClock{}.Now().Unix()
+			id := ulid.Make().String()
+			line := fmt.Sprintf("- <!-- ace-fact:id=%s ts=%d --> %s", id, nowUnix, formatted)
+			updated := appendGlobalFactToContent(existing, line+"\n")
+
+			if existingCount+1 > MaxGlobalFactEntries || len(updated) > MaxGlobalFactsBytes {
+				return fmt.Errorf("%w: global facts.md budget exceeded", ErrKnowledgeBudgetExceeded)
+			}
+			if werr := procutil.WriteFileAtomic(factsPath, ".ace-global-facts-*.tmp", []byte(updated), 0o644); werr != nil {
+				return fmt.Errorf("knowledge: %w", werr)
+			}
+			bulletLine = line
+			return nil
+		})
+	})
+	if err != nil {
+		return "", err
+	}
+	return bulletLine, nil
 }
 
 // ListProjectFacts reads <rootPath>/.ace/facts.md (if present) strictly within os.Root

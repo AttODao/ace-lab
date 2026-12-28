@@ -110,10 +110,11 @@ func (r *LintReport) Err() error {
 
 // LinterOptions configures stale-term detection and grandfathered Layer A skill baselines.
 type LinterOptions struct {
-	StaleTerms          []string
-	GrandfatheredSkills map[string]int // skillID -> baseline line count (0 net growth allowed)
-	VendorSkillsDir     string         // defaults to <knowledgeDir>/vendor-skills when empty
-	Clock               config.Clock   // optional clock for deterministic AppendFact commit timestamps
+	StaleTerms           []string
+	GrandfatheredSkills  map[string]int // skillID -> baseline line count (0 net growth allowed)
+	VendorSkillsDir      string         // defaults to <knowledgeDir>/vendor-skills when empty
+	Clock                config.Clock   // optional clock for deterministic AppendFact commit timestamps
+	RequireCleanWorktree bool           // require clean git repo preflight before unattended fact commits
 }
 
 // LinterOptionsFromConfig builds LinterOptions from DaemonConfig.
