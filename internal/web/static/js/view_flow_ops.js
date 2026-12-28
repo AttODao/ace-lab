@@ -6876,9 +6876,7 @@
       const curVal = state.settings && typeof state.settings[field] === 'boolean'
         ? state.settings[field]
         : true;
-      if (typeof AceLab.patchSettings === 'function') {
-        Promise.resolve(AceLab.patchSettings({ [field]: !curVal })).catch((err) => showToast((err && err.message) || String(err), true));
-      }
+      dispatchLearningSettingsPatch({ [field]: !curVal });
     },
     'settings-step-prune-epochs': (target) => {
       const ds = (target && target.dataset) || {};
@@ -6892,16 +6890,23 @@
       } else {
         next = cur <= 10 ? 0 : Math.max(10, cur - 10);
       }
-      if (next !== cur && typeof AceLab.patchSettings === 'function') {
-        Promise.resolve(AceLab.patchSettings({ prune_idle_epochs: next })).catch((err) => showToast((err && err.message) || String(err), true));
+      if (next !== cur) {
+        dispatchLearningSettingsPatch({ prune_idle_epochs: next });
       }
     },
     'settings-reset-prune-epochs': () => {
-      if (typeof AceLab.patchSettings === 'function') {
-        Promise.resolve(AceLab.patchSettings({ prune_idle_epochs: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
-      }
+      dispatchLearningSettingsPatch({ prune_idle_epochs: 0 });
     }
   });
+
+  function dispatchLearningSettingsPatch(partialPatch) {
+    const patchFn = typeof AceLab.dispatchSettingsPatch === 'function'
+      ? AceLab.dispatchSettingsPatch
+      : (typeof AceLab.patchSettings === 'function' ? AceLab.patchSettings : null);
+    if (patchFn) {
+      Promise.resolve(patchFn(partialPatch)).catch((err) => showToast((err && err.message) || String(err), true));
+    }
+  }
 
   function handleViewFieldChange(evt) {
     const target = evt && evt.target;
@@ -6925,8 +6930,8 @@
         return;
       }
       target.value = String(parsed);
-      if (parsed !== curVal && typeof AceLab.patchSettings === 'function') {
-        Promise.resolve(AceLab.patchSettings({ prune_idle_epochs: parsed })).catch((err) => showToast((err && err.message) || String(err), true));
+      if (parsed !== curVal) {
+        dispatchLearningSettingsPatch({ prune_idle_epochs: parsed });
       }
       return;
     }

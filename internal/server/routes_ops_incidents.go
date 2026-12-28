@@ -3333,7 +3333,7 @@ func (s *Server) removeKnowledgeItemArtifact(ctx context.Context, item db.Knowle
 		if slug == "" {
 			return nil
 		}
-		if derr := knowledge.DeleteSkill(s.cfg.KnowledgeDir, slug); derr != nil && !errors.Is(derr, os.ErrNotExist) {
+		if derr := knowledge.DeleteSkillWithOptions(s.cfg.KnowledgeDir, s.configDir, slug, s.knowledgeLinterOptions()); derr != nil && !errors.Is(derr, os.ErrNotExist) {
 			return derr
 		}
 		return nil
@@ -3408,7 +3408,7 @@ func (s *Server) restoreKnowledgeItemArtifact(ctx context.Context, item db.Knowl
 		if slug == "" {
 			return nil
 		}
-		if _, werr := knowledge.WriteSkill(s.cfg.KnowledgeDir, slug, item.Content); werr != nil {
+		if _, werr := knowledge.WriteSkillWithOptions(s.cfg.KnowledgeDir, s.configDir, slug, item.Content, kopts); werr != nil {
 			return werr
 		}
 		return nil

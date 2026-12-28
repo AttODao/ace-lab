@@ -12029,6 +12029,7 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   for (const tc of [
     { hash: '#ops', wantView: 'tasks', wantSubtab: 'proposals', wantProfile: null },
     { hash: '#knowledge/facts', wantView: 'knowledge', wantSubtab: 'facts', wantProfile: null },
+    { hash: '#knowledge/macros', wantView: 'knowledge', wantSubtab: 'macros', wantProfile: null },
     { hash: '#knowledge/rules', wantView: 'knowledge', wantSubtab: 'rules', wantProfile: null },
     { hash: '#profiles/prof-primary', wantView: 'profiles', wantSubtab: 'proposals', wantProfile: 'prof-primary' }
   ]) {
@@ -14581,10 +14582,40 @@ func TestEmbeddedSPALearningLoopEpochsMacrosAndSettings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read embedded js/view_flow_ops.js: %v", err)
 	}
+	appJSBytes, err := fs.ReadFile(staticFS, "app.js")
+	if err != nil {
+		t.Fatalf("read embedded app.js: %v", err)
+	}
 	coreJS := string(coreJSBytes)
 	viewFlowOpsJS := string(viewFlowOpsBytes)
+	appJS := string(appJSBytes)
 
-	// 1. Static v8 borderless / zero-<select> / REST endpoint / marker invariants on core.js & view_flow_ops.js.
+	// 1. Static v8 borderless / zero-<select> / REST endpoint / marker invariants on app.js, core.js & view_flow_ops.js.
+	if !strings.Contains(appJS, "VALID_KNOWLEDGE_SUBTABS = new Set(['proposals', 'facts', 'macros', 'rules'])") {
+		t.Fatal("app.js VALID_KNOWLEDGE_SUBTABS must include 'macros'")
+	}
+	if !strings.Contains(appJS, `knowledge(?:\/(proposals|facts|macros|rules))?`) {
+		t.Fatal("app.js parseBootViewFromHash regex must accept #knowledge/macros")
+	}
+	if !regexp.MustCompile(`Object\.assign\(AceLab,\s*\{[\s\S]*?\bdispatchSettingsPatch\b[\s\S]*?\}\)`).MatchString(appJS) {
+		t.Fatal("app.js must expose dispatchSettingsPatch on AceLab")
+	}
+	learningMarker := "/* --- Learning Settings Actions --- */"
+	learningStart := strings.Index(viewFlowOpsJS, learningMarker)
+	if learningStart < 0 {
+		t.Fatal("js/view_flow_ops.js missing Learning Settings Actions marker")
+	}
+	learningEndRel := strings.Index(viewFlowOpsJS[learningStart:], "handleViewFieldMutation(evt);")
+	if learningEndRel < 0 {
+		t.Fatal("js/view_flow_ops.js missing handleViewFieldMutation after Learning Settings Actions")
+	}
+	learningSection := viewFlowOpsJS[learningStart : learningStart+learningEndRel]
+	if !strings.Contains(learningSection, "AceLab.dispatchSettingsPatch") {
+		t.Fatal("js/view_flow_ops.js learning settings handlers must route patches through AceLab.dispatchSettingsPatch")
+	}
+	if strings.Contains(learningSection, "AceLab.patchSettings({") {
+		t.Fatal("js/view_flow_ops.js learning settings handlers must not bypass dispatchSettingsPatch by calling AceLab.patchSettings({...}) directly")
+	}
 	if regexp.MustCompile(`(?i)<select\b`).MatchString(viewFlowOpsJS) {
 		t.Fatal("js/view_flow_ops.js must contain zero native <select> tags")
 	}
@@ -14691,12 +14722,15 @@ const elements = new Map();
 const getEl = (id) => { if (!elements.has(id)) elements.set(id, makeEl(id)); return elements.get(id); };
 const listeners = {};
 const calls = [];
+const hashHistory = [];
+const winLocation = { protocol: 'http:', host: '127.0.0.1:8790', hash: '' };
 const cloneObj = (o) => JSON.parse(JSON.stringify(o));
 
 const backend = {
   epoch: 12,
   globalEpoch: 12,
   settingsRevision: 1,
+  failNextSettingsPatch: false,
   settings: {
     theme: 'everforest-dark', ui_language: 'en', agent_language: 'default', default_mode: 'act',
     default_unattended: false, send_key: 'enter', thinking_display: 'collapse_on_reply',
@@ -14882,6 +14916,10 @@ const ctx = {
       return makeResp(200, { revision: backend.settingsRevision, settings: cloneObj(backend.settings), feature_slots: [], available_models: [], system_info: { engines_count: 1, projects_count: 1 } });
     }
     if (url === '/api/v1/settings' && method === 'PATCH') {
+      if (backend.failNextSettingsPatch) {
+        backend.failNextSettingsPatch = false;
+        return makeResp(500, { error: { code: 'internal_error', message: 'injected learning settings patch failure' } });
+      }
       Object.assign(backend.settings, parsedBody || {});
       backend.settingsRevision++;
       return makeResp(200, { revision: backend.settingsRevision, settings: cloneObj(backend.settings), feature_slots: [], available_models: [], system_info: { engines_count: 1, projects_count: 1 } });
@@ -14898,8 +14936,8 @@ const ctx = {
   },
   window: {
     innerWidth: 1280, innerHeight: 900,
-    location: { protocol: 'http:', host: '127.0.0.1:8790', hash: '' },
-    history: { replaceState() {} },
+    location: winLocation,
+    history: { replaceState(_st, _title, nextHash) { hashHistory.push(String(nextHash)); winLocation.hash = String(nextHash); } },
     visualViewport: { height: 900, addEventListener() {} },
     addEventListener() {}
   }
@@ -14980,8 +15018,9 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/ops/knowledge-items/fact%3Aarch/restore'), 'Restore calls POST /api/v1/ops/knowledge-items/{id}/restore');
   assert(getEl('knowledge-host').innerHTML.includes('data-knowledge-item-id="fact:arch" data-knowledge-item-status="active"'), 'Restored item reappears in Active Knowledge Items');
 
-  // 5. Macros subtab: gate:* and mined auto-* macros, runner, run count, Pin/Archive/Restore controls.
+  // 5. Macros subtab: gate:* and mined auto-* macros, runner, run count, Pin/Archive/Restore controls, and #knowledge/macros hash sync.
   clickAction({ action: 'knowledge-subtab', subtab: 'macros' });
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#knowledge/macros', 'clicking macros subtab syncs hash to #knowledge/macros');
   kh = getEl('knowledge-host').innerHTML;
   assert(!/<select\b/i.test(kh), 'Knowledge Macros view has zero <select> tags');
   assert(kh.includes('id="knowledge-active-macros-section"') && kh.includes('gate:test') && kh.includes('auto-lint-check'), 'renders both gate:* and auto-* active macros');
@@ -15004,6 +15043,14 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert(calls.some(c => c.method === 'POST' && c.url === '/api/v1/ops/macros/mac-1/restore'), 'Restore macro posts to /restore');
   assert(getEl('knowledge-host').innerHTML.includes('data-macro-id="mac-1" data-macro-name="auto-lint-check" data-macro-status="active"'), 'Restored macro returns to Active Macros');
 
+  // switchView('knowledge', { subtab: 'macros' }) preserves macros subtab and #knowledge/macros hash.
+  AceLab.switchView('knowledge', { subtab: 'proposals' });
+  await flush(6);
+  AceLab.switchView('knowledge', { subtab: 'macros' });
+  await flush(6);
+  assert.strictEqual(AceLab.state.knowledgeSubtab, 'macros', 'switchView(knowledge, {subtab:"macros"}) sets state.knowledgeSubtab="macros"');
+  assert.strictEqual(hashHistory[hashHistory.length - 1], '#knowledge/macros', 'switchView(knowledge, {subtab:"macros"}) syncs hash to #knowledge/macros');
+
   // 6. Ops / Tasks view also shows Epoch pill and Consolidate Now with zero <select>.
   AceLab.switchView('tasks');
   await flush(14);
@@ -15011,27 +15058,55 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert(th.includes('id="ops-epoch-pill"') && th.includes('Epoch #13') && th.includes('data-action="ops-consolidate"'), 'Tasks/Ops view displays Epoch #13 pill and Consolidate Now button');
   assert(!/<select\b/i.test(th), 'Tasks/Ops view has zero <select> tags');
 
-  // 7. Learning Settings controls wired to PATCH /api/v1/settings (auto_adjudicate, auto_macro_synthesis, prune_idle_epochs).
+  // 7. Learning Settings controls wired through AceLab.dispatchSettingsPatch -> PATCH /api/v1/settings & lastSettingsOp retry state.
+  assert.strictEqual(typeof AceLab.dispatchSettingsPatch, 'function', 'app.js exposes AceLab.dispatchSettingsPatch');
   AceLab.switchView('settings');
   await flush(14);
   let sh = getEl('settings-host').innerHTML;
   assert(!/<select\b/i.test(sh), 'Settings view has zero <select> tags');
   assert(sh.includes('id="settings-learning-group"') && sh.includes('data-field="auto_adjudicate"') && sh.includes('data-field="auto_macro_synthesis"') && sh.includes('id="settings-learning-prune-idle-epochs"'), 'Settings renders all 3 learning controls');
 
+  // 7a. auto_adjudicate toggle: failure populates lastSettingsOp and [Retry] replays exact {auto_adjudicate:false} patch.
+  backend.failNextSettingsPatch = true;
   clickAction({ action: 'settings-toggle-learning', field: 'auto_adjudicate' });
   await flush(14);
   let settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
   assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { auto_adjudicate: false }, 'auto_adjudicate toggle PATCHes {auto_adjudicate:false}');
+  assert.strictEqual(AceLab.state.settingsSaveState, 'error', 'auto_adjudicate failure enters error state');
+  assert.strictEqual(AceLab.state.settings.auto_adjudicate, true, 'auto_adjudicate failure rolls back optimistic value');
+  assert(getEl('settings-host').innerHTML.includes('data-action="settings-retry-save"'), 'settings error state renders [Retry] button');
+  clickAction({ action: 'settings-retry-save' });
+  await flush(14);
+  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { auto_adjudicate: false }, 'settings-retry-save replays {auto_adjudicate:false}');
+  assert.strictEqual(AceLab.state.settingsSaveState, 'saved', 'settings-retry-save saves auto_adjudicate=false');
+  assert.strictEqual(AceLab.state.settings.auto_adjudicate, false, 'auto_adjudicate committed false after retry');
 
+  // 7b. auto_macro_synthesis toggle: failure populates lastSettingsOp and [Retry] replays exact {auto_macro_synthesis:false} patch.
+  backend.failNextSettingsPatch = true;
   clickAction({ action: 'settings-toggle-learning', field: 'auto_macro_synthesis' });
   await flush(14);
-  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
-  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { auto_macro_synthesis: false }, 'auto_macro_synthesis toggle PATCHes {auto_macro_synthesis:false}');
-
-  clickAction({ action: 'settings-step-prune-epochs', dir: '1', cur: '0' });
+  assert.strictEqual(AceLab.state.settingsSaveState, 'error', 'auto_macro_synthesis failure enters error state');
+  assert.strictEqual(AceLab.state.settings.auto_macro_synthesis, true, 'auto_macro_synthesis failure rolls back optimistic value');
+  clickAction({ action: 'settings-retry-save' });
   await flush(14);
   settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
-  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 10 }, 'stepper + from 0 PATCHes {prune_idle_epochs:10}');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { auto_macro_synthesis: false }, 'settings-retry-save replays {auto_macro_synthesis:false}');
+  assert.strictEqual(AceLab.state.settingsSaveState, 'saved', 'settings-retry-save saves auto_macro_synthesis=false');
+  assert.strictEqual(AceLab.state.settings.auto_macro_synthesis, false, 'auto_macro_synthesis committed false after retry');
+
+  // 7c. prune_idle_epochs stepper: failure populates lastSettingsOp and [Retry] replays exact {prune_idle_epochs:10} patch.
+  backend.failNextSettingsPatch = true;
+  clickAction({ action: 'settings-step-prune-epochs', dir: '1', cur: '0' });
+  await flush(14);
+  assert.strictEqual(AceLab.state.settingsSaveState, 'error', 'stepper failure enters error state');
+  assert.strictEqual(AceLab.state.settings.prune_idle_epochs, 0, 'stepper failure rolls back prune_idle_epochs to 0');
+  clickAction({ action: 'settings-retry-save' });
+  await flush(14);
+  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 10 }, 'settings-retry-save replays {prune_idle_epochs:10}');
+  assert.strictEqual(AceLab.state.settingsSaveState, 'saved', 'settings-retry-save saves prune_idle_epochs=10');
+  assert.strictEqual(AceLab.state.settings.prune_idle_epochs, 10, 'prune_idle_epochs committed 10 after retry');
 
   // Negative check: invalid prune_idle_epochs=5 fires 0 PATCH requests and shows error toast.
   const patchCountBeforeInvalid = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings').length;
@@ -15042,17 +15117,42 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   assert(getEl('toast').classList.contains('err'), 'invalid prune_idle_epochs=5 shows error toast');
   assert.strictEqual(pruneInputTarget.value, '10', 'invalid prune_idle_epochs restores committed value 10');
 
-  // Valid numeric input 75 and Reset to 0.
+  // 7d. Valid numeric input 75: failure populates lastSettingsOp and [Retry] replays exact {prune_idle_epochs:75} patch.
+  backend.failNextSettingsPatch = true;
   pruneInputTarget.value = '75';
   changeHandlers.forEach(fn => fn({ target: pruneInputTarget }));
   await flush(14);
-  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
-  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 75 }, 'valid prune_idle_epochs=75 PATCHes {prune_idle_epochs:75}');
-
-  clickAction({ action: 'settings-reset-prune-epochs' });
+  assert.strictEqual(AceLab.state.settingsSaveState, 'error', 'numeric input failure enters error state');
+  assert.strictEqual(AceLab.state.settings.prune_idle_epochs, 10, 'numeric input failure rolls back prune_idle_epochs to 10');
+  clickAction({ action: 'settings-retry-save' });
   await flush(14);
   settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
-  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 0 }, 'reset prune_idle_epochs PATCHes {prune_idle_epochs:0}');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 75 }, 'settings-retry-save replays {prune_idle_epochs:75}');
+  assert.strictEqual(AceLab.state.settingsSaveState, 'saved', 'settings-retry-save saves prune_idle_epochs=75');
+  assert.strictEqual(AceLab.state.settings.prune_idle_epochs, 75, 'prune_idle_epochs committed 75 after retry');
+
+  // 7e. Reset prune_idle_epochs to 0: failure populates lastSettingsOp and [Retry] replays exact {prune_idle_epochs:0} patch.
+  backend.failNextSettingsPatch = true;
+  clickAction({ action: 'settings-reset-prune-epochs' });
+  await flush(14);
+  assert.strictEqual(AceLab.state.settingsSaveState, 'error', 'reset prune_idle_epochs failure enters error state');
+  assert.strictEqual(AceLab.state.settings.prune_idle_epochs, 75, 'reset prune_idle_epochs failure rolls back to 75');
+  clickAction({ action: 'settings-retry-save' });
+  await flush(14);
+  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { prune_idle_epochs: 0 }, 'settings-retry-save replays {prune_idle_epochs:0}');
+  assert.strictEqual(AceLab.state.settingsSaveState, 'saved', 'settings-retry-save saves prune_idle_epochs=0');
+  assert.strictEqual(AceLab.state.settings.prune_idle_epochs, 0, 'prune_idle_epochs committed 0 after retry');
+
+  // 7f. Graceful fallback to AceLab.patchSettings when AceLab.dispatchSettingsPatch is unavailable.
+  const origDispatchSettingsPatch = AceLab.dispatchSettingsPatch;
+  delete AceLab.dispatchSettingsPatch;
+  clickAction({ action: 'settings-toggle-learning', field: 'auto_adjudicate' });
+  await flush(14);
+  settingsPatches = calls.filter(c => c.method === 'PATCH' && c.url === '/api/v1/settings');
+  assert.deepStrictEqual(settingsPatches[settingsPatches.length - 1].body, { auto_adjudicate: true }, 'fallback calls AceLab.patchSettings({auto_adjudicate:true}) when dispatchSettingsPatch is unavailable');
+  assert.strictEqual(AceLab.state.settings.auto_adjudicate, true, 'fallback commits auto_adjudicate=true');
+  AceLab.dispatchSettingsPatch = origDispatchSettingsPatch;
 
   // 8. Live JA localization across Learning Settings, Knowledge Proposals/Facts/Macros.
   await AceLab.patchSettings({ ui_language: 'ja' });
@@ -15087,6 +15187,51 @@ async function flush(ticks = 14) { for (let i = 0; i < ticks; i++) await new Pro
   clickAction({ action: 'knowledge-subtab', subtab: 'macros' });
   const jaKnowledgeMacros = getEl('knowledge-host').innerHTML;
   assert(jaKnowledgeMacros.includes('有効なマクロ') && jaKnowledgeMacros.includes('ゲート') && jaKnowledgeMacros.includes('自動抽出'), 'Active Macros section translates cleanly to JA');
+
+  // 9. Deep-link boot with #knowledge/macros resolves to knowledge/macros (and invalid #knowledge/bogus falls back to chat).
+  async function bootWithHash(initialHash) {
+    const bootEls = new Map();
+    const bootGetEl = (id) => { if (!bootEls.has(id)) bootEls.set(id, makeEl(id)); return bootEls.get(id); };
+    const bootHashes = [];
+    const bootLoc = { protocol: 'http:', host: '127.0.0.1:8790', hash: initialHash };
+    const bootCtx = {
+      console, URLSearchParams, Map, Set, Date, Math, Number, String, Boolean, Array, Object, RegExp, JSON, Error,
+      localStorage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+      navigator: { clipboard: { writeText: async () => {} }, language: 'en-US', languages: ['en-US'] },
+      WebSocket: class FakeWS { constructor(url) { this.url = url; this.readyState = 1; } addEventListener() {} close() {} },
+      IntersectionObserver: class FakeIO { observe() {} disconnect() {} },
+      setTimeout: () => 1, clearTimeout: () => {}, setInterval: () => 1, clearInterval: () => {},
+      fetch: ctx.fetch,
+      document: {
+        readyState: 'complete',
+        documentElement: makeEl('html', 'html'),
+        body: { classList: makeClassList() },
+        getElementById: bootGetEl,
+        querySelectorAll: () => [],
+        addEventListener: () => {}
+      },
+      window: {
+        innerWidth: 1280, innerHeight: 900,
+        location: bootLoc,
+        history: { replaceState(_st, _title, nextHash) { bootHashes.push(String(nextHash)); bootLoc.hash = String(nextHash); } },
+        visualViewport: { height: 900, addEventListener() {} },
+        addEventListener() {}
+      }
+    };
+    vm.createContext(bootCtx);
+    for (const sp of scriptFiles) vm.runInContext(fs.readFileSync(sp, 'utf8'), bootCtx, { filename: sp });
+    await flush(16);
+    return { AceLab: bootCtx.window.AceLab, getEl: bootGetEl, hashHistory: bootHashes };
+  }
+
+  const macrosBoot = await bootWithHash('#knowledge/macros');
+  assert.strictEqual(macrosBoot.AceLab.state.view, 'knowledge', 'boot hash #knowledge/macros activates knowledge view instead of chat');
+  assert.strictEqual(macrosBoot.AceLab.state.knowledgeSubtab, 'macros', 'boot hash #knowledge/macros sets state.knowledgeSubtab="macros"');
+  assert.strictEqual(macrosBoot.hashHistory[macrosBoot.hashHistory.length - 1], '#knowledge/macros', 'boot hash #knowledge/macros preserves #knowledge/macros hash');
+  assert(macrosBoot.getEl('knowledge-host').innerHTML.includes('id="knowledge-active-macros-section"'), 'boot hash #knowledge/macros renders Active Macros section');
+
+  const invalidBoot = await bootWithHash('#knowledge/bogus');
+  assert.strictEqual(invalidBoot.AceLab.state.view, 'chat', 'invalid hash #knowledge/bogus falls back cleanly to chat');
 
   process.exit(0);
 })().catch(err => { console.error(err); process.exit(1); });
