@@ -11443,7 +11443,8 @@ func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testin
 	// 3. Non-waitable quota.ErrQuotaProbeFailed must still return 429 quota_exhausted
 	//    for BOTH POST /api/v1/sessions (with initial_message) and POST /api/v1/sessions/{id}/messages,
 	//    with zero DB or event bus side effects (S9 hygiene).
-	_ = drainBusEvents(busSub)
+	drained := drainBusEvents(busSub)
+	t.Logf("drained %d pre-probe bus events", drained)
 	qg.set(quota.Status{
 		Allowed: false,
 		Bucket:  "primary",
