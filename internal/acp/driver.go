@@ -480,7 +480,35 @@ func findOptionValue(options []SessionConfigOptionValue, target string) (string,
 	return "", false
 }
 
-func (d *acpStdioDriver) recordAppliedEffort(providerSessionID, optID, applied string, res SessionSetConfigOptionResult) {
+func pruneRejectedOptionValues(options []SessionConfigOptionValue, rejected map[string]bool) []SessionConfigOptionValue {
+	if len(options) == 0 || len(rejected) == 0 {
+		return options
+	}
+	filtered := make([]SessionConfigOptionValue, 0, len(options))
+	for _, v := range options {
+		if rejected[strings.ToLower(strings.TrimSpace(v.Value))] {
+			continue
+		}
+		filtered = append(filtered, v)
+	}
+	return filtered
+}
+
+func (d *acpStdioDriver) pruneSessionOptionValuesLocked(providerSessionID, optID string, rejected map[string]bool) {
+	if len(rejected) == 0 {
+		return
+	}
+	cur := d.sessConfigs[providerSessionID]
+	for i := range cur {
+		if cur[i].ID == optID {
+			cur[i].Options = pruneRejectedOptionValues(cur[i].Options, rejected)
+			break
+		}
+	}
+	d.sessConfigs[providerSessionID] = cur
+}
+
+func (d *acpStdioDriver) recordAppliedEffort(providerSessionID, optID, applied string, res SessionSetConfigOptionResult, rejected map[string]bool) {
 	d.mu.Lock()
 	if d.sessConfigs == nil {
 		d.sessConfigs = make(map[string][]SessionConfigOption)
@@ -493,6 +521,7 @@ func (d *acpStdioDriver) recordAppliedEffort(providerSessionID, optID, applied s
 		for i := range cur {
 			if cur[i].ID == optID {
 				cur[i].CurrentValue = applied
+				cur[i].Options = pruneRejectedOptionValues(cur[i].Options, rejected)
 				break
 			}
 		}
@@ -539,7 +568,7 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 		}
 		res, err := d.worker.SessionSetConfigOption(ctx, providerSessionID, opt.ID, clamped)
 		if err == nil {
-			d.recordAppliedEffort(providerSessionID, opt.ID, clamped, res)
+			d.recordAppliedEffort(providerSessionID, opt.ID, clamped, res, nil)
 			return nil
 		}
 		clampedIdx := effortLadderIndex(clamped)
@@ -559,6 +588,9 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 			if latestOpt, latestFound := findThoughtConfigOption(latestOpts); latestFound && len(latestOpt.Options) > 0 {
 				curOpt = latestOpt
 			} else if len(latestOpts) > 0 {
+				d.mu.Lock()
+				d.effort = strings.TrimSpace(latestOpt.CurrentValue)
+				d.mu.Unlock()
 				return nil
 			}
 
@@ -581,6 +613,7 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 			if strings.EqualFold(strings.TrimSpace(curOpt.CurrentValue), strings.TrimSpace(cand)) {
 				d.mu.Lock()
 				d.effort = cand
+				d.pruneSessionOptionValuesLocked(providerSessionID, curOpt.ID, rejected)
 				d.mu.Unlock()
 				return nil
 			}
@@ -590,7 +623,7 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 			}
 			stepRes, stepErr := d.worker.SessionSetConfigOption(ctx, providerSessionID, curOpt.ID, cand)
 			if stepErr == nil {
-				d.recordAppliedEffort(providerSessionID, curOpt.ID, cand, stepRes)
+				d.recordAppliedEffort(providerSessionID, curOpt.ID, cand, stepRes, rejected)
 				return nil
 			}
 			if !isInvalidParamsRPCError(stepErr) {
@@ -598,6 +631,14 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 			}
 			rejected[strings.ToLower(strings.TrimSpace(cand))] = true
 		}
+		d.mu.Lock()
+		finalOpt := opt
+		if latestOpt, latestFound := findThoughtConfigOption(d.sessConfigs[providerSessionID]); latestFound {
+			finalOpt = latestOpt
+		}
+		d.effort = strings.TrimSpace(finalOpt.CurrentValue)
+		d.pruneSessionOptionValuesLocked(providerSessionID, finalOpt.ID, rejected)
+		d.mu.Unlock()
 		return nil
 	}
 

@@ -8801,7 +8801,7 @@ func runStaleEffortACPHelperProcess() int {
 		return errors.Join(werr, cerr)
 	}
 
-	activeModel := "gemini-4-neon"
+	activeModel := "model-full"
 	scanner := bufio.NewScanner(os.Stdin)
 	scanner.Buffer(make([]byte, 0, 64*1024), 1024*1024)
 	for scanner.Scan() {
@@ -8831,14 +8831,16 @@ func runStaleEffortACPHelperProcess() int {
 				curVal = "low"
 			case "fixed_effort":
 				curVal = ""
+			case "stale_init_high_reject_high", "stale_init_high_accept_high":
+				curVal = "high"
 			}
 			if err := replyResult(msg.ID, map[string]any{
 				"sessionId": sessionID,
 				"models": map[string]any{
 					"currentModelId": activeModel,
 					"availableModels": []map[string]string{
-						{"modelId": "gemini-4-neon", "name": "Gemini Neon"},
-						{"modelId": "gemini-4-carbon", "name": "Gemini Carbon"},
+						{"modelId": "model-full", "name": "Model Full"},
+						{"modelId": "model-capped", "name": "Model Capped"},
 						{"modelId": "fixed-effort-model", "name": "Fixed Effort"},
 						{"modelId": "error-on-high-model", "name": "Error On High"},
 					},
@@ -8885,14 +8887,28 @@ func runStaleEffortACPHelperProcess() int {
 				return 10
 			}
 			switch scenario {
-			case "stale_carbon", "emit_update_on_set_model":
-				if activeModel == "gemini-4-carbon" && p.Value == "xhigh" {
-					if err := replyError(msg.ID, -32602, `Thinking level "xhigh" is not offered for model "Gemini Carbon"`); err != nil {
+			case "stale_capped", "emit_update_on_set_model", "stale_init_high_accept_high":
+				if activeModel == "model-capped" && p.Value == "xhigh" {
+					if err := replyError(msg.ID, -32602, `Thinking level "xhigh" is not offered for model "Model Capped"`); err != nil {
 						return 11
 					}
 					continue
 				}
-				if p.Value == "low" || p.Value == "medium" || p.Value == "high" || (activeModel == "gemini-4-neon" && p.Value == "xhigh") {
+				if p.Value == "low" || p.Value == "medium" || p.Value == "high" || (activeModel == "model-full" && p.Value == "xhigh") {
+					if err := replyResult(msg.ID, map[string]any{}); err != nil {
+						return 12
+					}
+				} else if err := replyError(msg.ID, -32602, fmt.Sprintf("invalid thinking level %q", p.Value)); err != nil {
+					return 13
+				}
+			case "stale_init_high_reject_high":
+				if activeModel == "model-capped" && (p.Value == "xhigh" || p.Value == "high") {
+					if err := replyError(msg.ID, -32602, fmt.Sprintf(`Thinking level %q is not offered for model "Model Capped"`, p.Value)); err != nil {
+						return 11
+					}
+					continue
+				}
+				if p.Value == "low" || p.Value == "medium" || (activeModel == "model-full" && (p.Value == "high" || p.Value == "xhigh")) {
 					if err := replyResult(msg.ID, map[string]any{}); err != nil {
 						return 12
 					}
@@ -8904,7 +8920,7 @@ func runStaleEffortACPHelperProcess() int {
 					if err := sendConfigUpdate("low", []string{"low", "medium"}); err != nil {
 						return 14
 					}
-					if err := replyError(msg.ID, -32602, `Thinking level "xhigh" is not offered for model "Gemini Carbon"`); err != nil {
+					if err := replyError(msg.ID, -32602, `Thinking level "xhigh" is not offered for model "Model Capped"`); err != nil {
 						return 15
 					}
 					continue
@@ -9034,8 +9050,8 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 
 	t.Run("stale_config_steps_down_to_high_and_rejects_non_canonical", func(t *testing.T) {
 		ctx := context.Background()
-		sid := "s-stale-effort-carbon"
-		mgr, capFile := registerHelperSession(t, "stale_carbon", sid, "gemini-4-carbon", "xhigh")
+		sid := "s-stale-effort-capped"
+		mgr, capFile := registerHelperSession(t, "stale_capped", sid, "model-capped", "xhigh")
 
 		res, err := mgr.RunTurn(ctx, TurnRequest{
 			SessionID:  sid,
@@ -9053,8 +9069,8 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		}
 
 		modelCalls, cfgCalls := readCapturedCalls(t, capFile)
-		if len(modelCalls) != 1 || modelCalls[0].ModelID != "gemini-4-carbon" {
-			t.Fatalf("set_model calls = %+v, want [gemini-4-carbon]", modelCalls)
+		if len(modelCalls) != 1 || modelCalls[0].ModelID != "model-capped" {
+			t.Fatalf("set_model calls = %+v, want [model-capped]", modelCalls)
 		}
 		if gotVals, wantVals := effortValues(cfgCalls), []string{"xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
 			t.Fatalf("set_config_option values = %v, want %v", gotVals, wantVals)
@@ -9070,8 +9086,31 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 			t.Fatalf("WorkerPID = %d, want > 0", pidBefore)
 		}
 
-		// Repeat SetEffort("xhigh") when CurrentValue is already "high" steps down and
-		// treats "high" as already satisfied without issuing a redundant "high" RPC.
+		// P2-3: A second warm turn on the same session must NOT re-send failing "xhigh"
+		// because the rejected value was pruned from cached session config options.
+		res2, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    2,
+			UserPrompt: "warm turn after step-down",
+		})
+		if err != nil {
+			t.Fatalf("warm RunTurn failed: %v", err)
+		}
+		if res2.AssistantText != "ok" {
+			t.Fatalf("warm AssistantText = %q, want %q", res2.AssistantText, "ok")
+		}
+		if gotPID := mgr.WorkerPID(sid); gotPID != pidBefore {
+			t.Fatalf("WorkerPID changed on warm turn: got %d, want %d", gotPID, pidBefore)
+		}
+		if gotEffort := mgr.CurrentSessionEffort(sid); gotEffort != "high" {
+			t.Fatalf("CurrentSessionEffort after warm turn = %q, want %q", gotEffort, "high")
+		}
+		_, cfgCallsWarm := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCallsWarm), []string{"xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values after warm turn = %v, want %v (must not re-send rejected xhigh)", gotVals, wantVals)
+		}
+
+		// Repeat UpdateSessionEffort("xhigh") also clamps to cached "high" with 0 extra RPCs.
 		if err := mgr.UpdateSessionEffort(ctx, sid, "xhigh"); err != nil {
 			t.Fatalf("UpdateSessionEffort(xhigh) repeat failed: %v", err)
 		}
@@ -9079,7 +9118,7 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 			t.Fatalf("CurrentSessionEffort after repeat xhigh = %q, want %q", gotEffort, "high")
 		}
 		_, cfgCallsRepeat := readCapturedCalls(t, capFile)
-		if gotVals, wantRepeat := effortValues(cfgCallsRepeat), []string{"xhigh", "high", "xhigh"}; !reflect.DeepEqual(gotVals, wantRepeat) {
+		if gotVals, wantRepeat := effortValues(cfgCallsRepeat), []string{"xhigh", "high"}; !reflect.DeepEqual(gotVals, wantRepeat) {
 			t.Fatalf("set_config_option values after repeat xhigh = %v, want %v", gotVals, wantRepeat)
 		}
 
@@ -9098,10 +9137,87 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		}
 	})
 
+	t.Run("model_switch_without_config_update_invalidates_stale_current_value", func(t *testing.T) {
+		ctx := context.Background()
+
+		// session/new starts on model-full with currentValue="high"; set_model switches to
+		// model-capped without emitting config_option_update, and model-capped rejects BOTH
+		// "xhigh" and "high" while accepting "medium". SetEffort("xhigh") must NOT short-circuit
+		// on stale CurrentValue=="high": it must try "high", step down to "medium", and report "medium".
+		sidXHigh := "s-stale-curval-xhigh"
+		mgrXHigh, capXHigh := registerHelperSession(t, "stale_init_high_reject_high", sidXHigh, "model-capped", "xhigh")
+		if _, err := mgrXHigh.RunTurn(ctx, TurnRequest{
+			SessionID:  sidXHigh,
+			TurnSeq:    1,
+			UserPrompt: "step down past stale high",
+		}); err != nil {
+			t.Fatalf("RunTurn(xhigh) failed: %v", err)
+		}
+		if gotEffort := mgrXHigh.CurrentSessionEffort(sidXHigh); gotEffort != "medium" {
+			t.Fatalf("CurrentSessionEffort = %q, want %q", gotEffort, "medium")
+		}
+		modelCalls, cfgCalls := readCapturedCalls(t, capXHigh)
+		if len(modelCalls) != 1 || modelCalls[0].ModelID != "model-capped" {
+			t.Fatalf("set_model calls = %+v, want [model-capped]", modelCalls)
+		}
+		if gotVals, wantVals := effortValues(cfgCalls), []string{"xhigh", "high", "medium"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values = %v, want %v", gotVals, wantVals)
+		}
+		// Warm Turn 2 must not re-send pruned "xhigh" or "high".
+		if _, err := mgrXHigh.RunTurn(ctx, TurnRequest{
+			SessionID:  sidXHigh,
+			TurnSeq:    2,
+			UserPrompt: "warm turn after double step-down",
+		}); err != nil {
+			t.Fatalf("warm RunTurn(xhigh) failed: %v", err)
+		}
+		_, cfgCallsWarm := readCapturedCalls(t, capXHigh)
+		if gotVals, wantVals := effortValues(cfgCallsWarm), []string{"xhigh", "high", "medium"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values after warm turn = %v, want %v", gotVals, wantVals)
+		}
+
+		// SetEffort("high") after model switch without config_option_update must actually
+		// send session/set_config_option("high") rather than short-circuiting on invalidated CurrentValue.
+		sidHighAccept := "s-stale-curval-high-accept"
+		mgrHighAccept, capHighAccept := registerHelperSession(t, "stale_init_high_accept_high", sidHighAccept, "model-capped", "high")
+		if _, err := mgrHighAccept.RunTurn(ctx, TurnRequest{
+			SessionID:  sidHighAccept,
+			TurnSeq:    1,
+			UserPrompt: "set high after invalidated current value",
+		}); err != nil {
+			t.Fatalf("RunTurn(high accept) failed: %v", err)
+		}
+		if gotEffort := mgrHighAccept.CurrentSessionEffort(sidHighAccept); gotEffort != "high" {
+			t.Fatalf("CurrentSessionEffort(high accept) = %q, want %q", gotEffort, "high")
+		}
+		_, cfgHighAccept := readCapturedCalls(t, capHighAccept)
+		if gotVals, wantVals := effortValues(cfgHighAccept), []string{"high"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values (high accept) = %v, want %v", gotVals, wantVals)
+		}
+
+		// When model-capped also rejects "high", SetEffort("high") sends "high" then steps down to "medium".
+		sidHighReject := "s-stale-curval-high-reject"
+		mgrHighReject, capHighReject := registerHelperSession(t, "stale_init_high_reject_high", sidHighReject, "model-capped", "high")
+		if _, err := mgrHighReject.RunTurn(ctx, TurnRequest{
+			SessionID:  sidHighReject,
+			TurnSeq:    1,
+			UserPrompt: "set high rejected after model switch",
+		}); err != nil {
+			t.Fatalf("RunTurn(high reject) failed: %v", err)
+		}
+		if gotEffort := mgrHighReject.CurrentSessionEffort(sidHighReject); gotEffort != "medium" {
+			t.Fatalf("CurrentSessionEffort(high reject) = %q, want %q", gotEffort, "medium")
+		}
+		_, cfgHighReject := readCapturedCalls(t, capHighReject)
+		if gotVals, wantVals := effortValues(cfgHighReject), []string{"high", "medium"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values (high reject) = %v, want %v", gotVals, wantVals)
+		}
+	})
+
 	t.Run("config_option_update_during_set_model_avoids_32602", func(t *testing.T) {
 		ctx := context.Background()
-		sid := "s-sync-meta-carbon"
-		mgr, capFile := registerHelperSession(t, "emit_update_on_set_model", sid, "gemini-4-carbon", "xhigh")
+		sid := "s-sync-meta-capped"
+		mgr, capFile := registerHelperSession(t, "emit_update_on_set_model", sid, "model-capped", "xhigh")
 
 		if _, err := mgr.RunTurn(ctx, TurnRequest{
 			SessionID:  sid,
@@ -9117,12 +9233,31 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		if gotVals, wantVals := effortValues(cfgCalls), []string{"high"}; !reflect.DeepEqual(gotVals, wantVals) {
 			t.Fatalf("set_config_option values = %v, want %v (must clamp before wire)", gotVals, wantVals)
 		}
+
+		// Fresh CurrentValue ("medium") delivered via config_option_update during set_model
+		// must be preserved (not cleared), so requesting "medium" issues 0 set_config_option RPCs.
+		sidMed := "s-sync-meta-capped-med"
+		mgrMed, capMed := registerHelperSession(t, "emit_update_on_set_model", sidMed, "model-capped", "medium")
+		if _, err := mgrMed.RunTurn(ctx, TurnRequest{
+			SessionID:  sidMed,
+			TurnSeq:    1,
+			UserPrompt: "already medium via config_option_update",
+		}); err != nil {
+			t.Fatalf("RunTurn(medium) failed: %v", err)
+		}
+		if gotEffort := mgrMed.CurrentSessionEffort(sidMed); gotEffort != "medium" {
+			t.Fatalf("CurrentSessionEffort(medium) = %q, want %q", gotEffort, "medium")
+		}
+		_, cfgMed := readCapturedCalls(t, capMed)
+		if len(cfgMed) != 0 {
+			t.Fatalf("set_config_option calls = %+v, want 0 when config_option_update already set medium", cfgMed)
+		}
 	})
 
 	t.Run("async_config_option_update_during_stepdown_skips_unadvertised", func(t *testing.T) {
 		ctx := context.Background()
 		sid := "s-async-update-stepdown"
-		mgr, capFile := registerHelperSession(t, "async_update_on_32602", sid, "gemini-4-carbon", "xhigh")
+		mgr, capFile := registerHelperSession(t, "async_update_on_32602", sid, "model-capped", "xhigh")
 
 		if _, err := mgr.RunTurn(ctx, TurnRequest{
 			SessionID:  sid,
@@ -9160,6 +9295,68 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 		if gotVals, wantVals := effortValues(cfgCalls), []string{"xhigh", "high", "medium", "low"}; !reflect.DeepEqual(gotVals, wantVals) {
 			t.Fatalf("set_config_option values = %v, want %v", gotVals, wantVals)
 		}
+
+		// P2-2: Live driver CurrentEffort and captured baseline must not falsely report
+		// the rejected "xhigh" effort after every canonical rung fails with -32602.
+		ms, gerr := mgr.getSession(sid)
+		if gerr != nil {
+			t.Fatalf("getSession(%s): %v", sid, gerr)
+		}
+		ms.mu.Lock()
+		drv := ms.driver
+		acpSID := ms.acpSessionID
+		ms.mu.Unlock()
+		ei, ok := drv.(EffortInspector)
+		if !ok {
+			t.Fatalf("driver does not implement EffortInspector")
+		}
+		if gotLive := ei.CurrentEffort(acpSID); gotLive != "" {
+			t.Fatalf("driver.CurrentEffort = %q, want %q", gotLive, "")
+		}
+
+		// Warm Turn 2 must not re-send the pruned failing RPCs.
+		if _, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    2,
+			UserPrompt: "warm turn fixed effort",
+		}); err != nil {
+			t.Fatalf("warm RunTurn failed on fixed-effort model: %v", err)
+		}
+		_, cfgCallsWarm := readCapturedCalls(t, capFile)
+		if gotVals, wantVals := effortValues(cfgCallsWarm), []string{"xhigh", "high", "medium", "low"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values after warm turn = %v, want %v (must not re-send pruned rungs)", gotVals, wantVals)
+		}
+
+		// With no static SessionConfig.Effort and EffortOverride="xhigh", CurrentSessionEffort
+		// and SessionBaselineEffort both report "" and warm Turn 2 sends zero extra RPCs.
+		sidOverride := "s-fixed-effort-override"
+		mgrOv, capOv := registerHelperSession(t, "fixed_effort", sidOverride, "fixed-effort-model", "")
+		if _, err := mgrOv.RunTurn(ctx, TurnRequest{
+			SessionID:      sidOverride,
+			TurnSeq:        1,
+			UserPrompt:     "fixed effort via override",
+			EffortOverride: "xhigh",
+		}); err != nil {
+			t.Fatalf("RunTurn(override) failed on fixed-effort model: %v", err)
+		}
+		if gotEffort := mgrOv.CurrentSessionEffort(sidOverride); gotEffort != "" {
+			t.Fatalf("CurrentSessionEffort(override) = %q, want %q", gotEffort, "")
+		}
+		if gotBase := mgrOv.SessionBaselineEffort(sidOverride); gotBase != "" {
+			t.Fatalf("SessionBaselineEffort(override) = %q, want %q", gotBase, "")
+		}
+		if _, err := mgrOv.RunTurn(ctx, TurnRequest{
+			SessionID:      sidOverride,
+			TurnSeq:        2,
+			UserPrompt:     "warm turn fixed effort via override",
+			EffortOverride: "xhigh",
+		}); err != nil {
+			t.Fatalf("warm RunTurn(override) failed on fixed-effort model: %v", err)
+		}
+		_, cfgOv := readCapturedCalls(t, capOv)
+		if gotVals, wantVals := effortValues(cfgOv), []string{"xhigh", "high", "medium", "low"}; !reflect.DeepEqual(gotVals, wantVals) {
+			t.Fatalf("set_config_option values (override) = %v, want %v", gotVals, wantVals)
+		}
 	})
 
 	t.Run("non_32602_error_on_stepdown_returned_immediately", func(t *testing.T) {
@@ -9181,7 +9378,7 @@ func TestSetEffortStepDownAfterModelSwitchStaleConfig(t *testing.T) {
 			t.Fatalf("UpdateSessionEffort(xhigh) err = %v, want RPCError(-32603)", err)
 		}
 		_, cfgCalls := readCapturedCalls(t, capFile)
-		if gotVals, wantVals := effortValues(cfgCalls), []string{"xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
+		if gotVals, wantVals := effortValues(cfgCalls), []string{"medium", "xhigh", "high"}; !reflect.DeepEqual(gotVals, wantVals) {
 			t.Fatalf("set_config_option values = %v, want %v (must stop on non--32602)", gotVals, wantVals)
 		}
 

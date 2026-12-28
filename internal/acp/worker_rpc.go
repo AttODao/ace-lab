@@ -386,6 +386,19 @@ func (w *Worker) SessionSetModel(ctx context.Context, acpSessionID, modelID stri
 	if strings.TrimSpace(modelID) == "" {
 		return errors.New("acp: modelID required for session/set_model")
 	}
+	var prevModel string
+	var prevMeta *acpSessionMeta
+	var prevConfigHead *SessionConfigOption
+	w.sessionMetaMu.Lock()
+	if meta, ok := w.sessionMeta[acpSessionID]; ok && meta != nil {
+		prevModel = meta.currentModelID
+		prevMeta = meta
+		if len(meta.configOptions) > 0 {
+			prevConfigHead = &meta.configOptions[0]
+		}
+	}
+	w.sessionMetaMu.Unlock()
+
 	if err := w.Call(ctx, "session/set_model", SessionSetModelParams{
 		SessionID: acpSessionID,
 		ModelID:   modelID,
@@ -404,6 +417,16 @@ func (w *Worker) SessionSetModel(ctx context.Context, acpSessionID, modelID stri
 	meta.currentModelID = modelID
 	if meta.models != nil {
 		meta.models.CurrentModelID = modelID
+	}
+	// If the model switched and no fresh configOptions slice was recorded during the RPC
+	// (recordSessionMeta and recordConfigOptions allocate a new backing array via
+	// cloneSessionConfigOptions while prevConfigHead keeps the old one alive), clear stale
+	// per-option CurrentValue fields so SetEffort does not short-circuit on the prior model's state.
+	if prevModel != modelID && meta == prevMeta && prevConfigHead != nil &&
+		len(meta.configOptions) > 0 && &meta.configOptions[0] == prevConfigHead {
+		for i := range meta.configOptions {
+			meta.configOptions[i].CurrentValue = ""
+		}
 	}
 	w.sessionMetaMu.Unlock()
 	return nil
