@@ -78,6 +78,12 @@ type EffortUpdater interface {
 	SetEffort(ctx context.Context, providerSessionID, effort string) error
 }
 
+// EffortInspector is an optional interface implemented by EngineDrivers that report
+// the live reasoning/thinking effort active on a warm provider session.
+type EffortInspector interface {
+	CurrentEffort(acpSessionID string) string
+}
+
 // UnattendedSetter is an optional interface implemented by EngineDrivers that support
 // propagating live unattended mode changes to warm workers without restarting them.
 type UnattendedSetter interface {
@@ -149,6 +155,13 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 	if addDir != "" {
 		args = append(args, "--add-dir", addDir)
 	}
+	if skillsAddDir := strings.TrimSpace(cfg.SkillsAddDir); skillsAddDir != "" {
+		if addDir == "" || filepath.Clean(skillsAddDir) != filepath.Clean(addDir) {
+			if info, serr := os.Stat(filepath.Join(skillsAddDir, ".agents", "skills")); serr == nil && info.IsDir() {
+				args = append(args, "--add-dir", skillsAddDir)
+			}
+		}
+	}
 
 	defaultPTPath := ""
 	if driverDir != "" {
@@ -217,6 +230,8 @@ func newACPStdioDriver(ctx context.Context, cfg SessionConfig, limits DriverLimi
 	return d, nil
 }
 
+var _ EffortUpdater = (*acpStdioDriver)(nil)
+var _ EffortInspector = (*acpStdioDriver)(nil)
 var _ UnattendedSetter = (*acpStdioDriver)(nil)
 var _ driverHealthChecker = (*acpStdioDriver)(nil)
 
@@ -287,9 +302,34 @@ func findThoughtConfigOption(opts []SessionConfigOption) (SessionConfigOption, b
 	return SessionConfigOption{}, false
 }
 
+var canonicalEffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
+
+func effortLadderIndex(level string) int {
+	norm := strings.ToLower(strings.TrimSpace(level))
+	for i, v := range canonicalEffortLadder {
+		if v == norm {
+			return i
+		}
+	}
+	return -1
+}
+
+// EscalateEffortLevel steps one rung up the canonical effort ladder
+// ("low" -> "medium" -> "high" -> "xhigh" -> "max"), clamped at "max".
+func EscalateEffortLevel(current string) string {
+	idx := effortLadderIndex(current)
+	if idx < 0 {
+		return "high"
+	}
+	if idx+1 >= len(canonicalEffortLadder) {
+		return canonicalEffortLadder[len(canonicalEffortLadder)-1]
+	}
+	return canonicalEffortLadder[idx+1]
+}
+
 func stripModelEffortSuffix(modelID string) string {
 	trimmed := strings.TrimSpace(modelID)
-	for _, suffix := range []string{"-xhigh", "-high", "-medium", "-low"} {
+	for _, suffix := range []string{"-max", "-xhigh", "-high", "-medium", "-low"} {
 		if strings.HasSuffix(trimmed, suffix) {
 			return strings.TrimSuffix(trimmed, suffix)
 		}
@@ -306,10 +346,95 @@ func hasAvailableModel(models []SessionModelInfo, targetID string) bool {
 	return false
 }
 
+// clampEffortToSession maps target onto an effort value actually advertised by the live session.
+// When a thought_level config option with non-empty Options is advertised, it returns target if
+// advertised or else the highest advertised canonical rung <= target. Otherwise, when available
+// models are advertised, it checks <baseModel>-<candidate> stepping down from target. It never
+// returns an unadvertised value.
+func clampEffortToSession(target string, opts []SessionConfigOption, models *SessionModelsState, currentModelID string) (clamped string, ok bool) {
+	t := strings.TrimSpace(target)
+	if t == "" {
+		return "", false
+	}
+	targetIdx := effortLadderIndex(t)
+
+	if opt, found := findThoughtConfigOption(opts); found && len(opt.Options) > 0 {
+		for _, v := range opt.Options {
+			if strings.EqualFold(strings.TrimSpace(v.Value), t) {
+				return v.Value, true
+			}
+		}
+		if targetIdx >= 0 {
+			for i := targetIdx; i >= 0; i-- {
+				cand := canonicalEffortLadder[i]
+				for _, v := range opt.Options {
+					if strings.EqualFold(strings.TrimSpace(v.Value), cand) {
+						return v.Value, true
+					}
+				}
+			}
+		}
+		return "", false
+	}
+
+	if models != nil && len(models.AvailableModels) > 0 {
+		curModel := strings.TrimSpace(currentModelID)
+		if curModel == "" {
+			curModel = strings.TrimSpace(models.CurrentModelID)
+		}
+		baseModel := stripModelEffortSuffix(curModel)
+		if baseModel == "" {
+			return "", false
+		}
+		if hasAvailableModel(models.AvailableModels, baseModel+"-"+t) {
+			return t, true
+		}
+		if targetIdx >= 0 {
+			for i := targetIdx; i >= 0; i-- {
+				cand := canonicalEffortLadder[i]
+				if hasAvailableModel(models.AvailableModels, baseModel+"-"+cand) {
+					return cand, true
+				}
+			}
+		}
+		return "", false
+	}
+
+	return "", false
+}
+
 func (d *acpStdioDriver) currentEffort() string {
 	d.mu.Lock()
 	defer d.mu.Unlock()
 	return d.effort
+}
+
+// CurrentEffort returns the active reasoning/thinking effort reported for acpSessionID
+// from live config options or model suffix, falling back to the driver's tracked effort.
+func (d *acpStdioDriver) CurrentEffort(acpSessionID string) string {
+	if d == nil {
+		return ""
+	}
+	sid := strings.TrimSpace(acpSessionID)
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if sid != "" {
+		if opt, found := findThoughtConfigOption(d.sessConfigs[sid]); found {
+			if cur := strings.TrimSpace(opt.CurrentValue); cur != "" {
+				return cur
+			}
+		}
+		if m := d.sessModels[sid]; m != nil {
+			curModel := strings.TrimSpace(m.CurrentModelID)
+			if curModel != "" {
+				base := stripModelEffortSuffix(curModel)
+				if base != curModel && len(curModel) > len(base)+1 {
+					return strings.TrimPrefix(curModel[len(base):], "-")
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(d.effort)
 }
 
 func (d *acpStdioDriver) cacheSessionMeta(providerSessionID string) {
@@ -351,14 +476,29 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 	models := cloneSessionModelsState(d.sessModels[providerSessionID])
 	d.mu.Unlock()
 
-	if opt, found := findThoughtConfigOption(opts); found {
-		if opt.CurrentValue == effort {
+	curModel := ""
+	if models != nil {
+		curModel = strings.TrimSpace(models.CurrentModelID)
+	}
+
+	if opt, found := findThoughtConfigOption(opts); found && len(opt.Options) > 0 {
+		clamped, ok := clampEffortToSession(effort, opts, models, curModel)
+		if !ok {
+			if effortLadderIndex(effort) < 0 {
+				return &RPCError{
+					Code:    -32602,
+					Message: fmt.Sprintf("invalid effort value %q for config option %q", effort, opt.ID),
+				}
+			}
+			return nil
+		}
+		if opt.CurrentValue == clamped {
 			d.mu.Lock()
-			d.effort = effort
+			d.effort = clamped
 			d.mu.Unlock()
 			return nil
 		}
-		res, err := d.worker.SessionSetConfigOption(ctx, providerSessionID, opt.ID, effort)
+		res, err := d.worker.SessionSetConfigOption(ctx, providerSessionID, opt.ID, clamped)
 		if err != nil {
 			return err
 		}
@@ -366,14 +506,14 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 		if d.sessConfigs == nil {
 			d.sessConfigs = make(map[string][]SessionConfigOption)
 		}
-		d.effort = effort
+		d.effort = clamped
 		if len(res.ConfigOptions) > 0 {
 			d.sessConfigs[providerSessionID] = cloneSessionConfigOptions(res.ConfigOptions)
 		} else {
 			cur := d.sessConfigs[providerSessionID]
 			for i := range cur {
 				if cur[i].ID == opt.ID {
-					cur[i].CurrentValue = effort
+					cur[i].CurrentValue = clamped
 					break
 				}
 			}
@@ -384,10 +524,13 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 	}
 
 	if models != nil && len(models.AvailableModels) > 0 {
-		curModel := strings.TrimSpace(models.CurrentModelID)
+		clamped, ok := clampEffortToSession(effort, nil, models, curModel)
+		if !ok {
+			return nil
+		}
 		baseModel := stripModelEffortSuffix(curModel)
 		if baseModel != "" {
-			variantID := baseModel + "-" + effort
+			variantID := baseModel + "-" + clamped
 			if hasAvailableModel(models.AvailableModels, variantID) {
 				if variantID != curModel {
 					if err := d.worker.SessionSetModel(ctx, providerSessionID, variantID); err != nil {
@@ -395,7 +538,7 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 					}
 				}
 				d.mu.Lock()
-				d.effort = effort
+				d.effort = clamped
 				if d.sessModels[providerSessionID] != nil {
 					d.sessModels[providerSessionID].CurrentModelID = variantID
 				}
@@ -403,11 +546,9 @@ func (d *acpStdioDriver) SetEffort(ctx context.Context, providerSessionID, effor
 				return nil
 			}
 		}
+		return nil
 	}
 
-	d.mu.Lock()
-	d.effort = effort
-	d.mu.Unlock()
 	return nil
 }
 
@@ -420,10 +561,12 @@ func (d *acpStdioDriver) syncSessionModelAndMode(ctx context.Context, acpSID, mo
 	targetModel := strings.TrimSpace(modelID)
 	if meta.hasModels && targetModel != "" {
 		if effort != "" && meta.models != nil {
-			if _, hasThoughtOpt := findThoughtConfigOption(meta.configOptions); !hasThoughtOpt {
-				variantID := stripModelEffortSuffix(targetModel) + "-" + effort
-				if hasAvailableModel(meta.models.AvailableModels, variantID) {
-					targetModel = variantID
+			if opt, hasThoughtOpt := findThoughtConfigOption(meta.configOptions); !hasThoughtOpt || len(opt.Options) == 0 {
+				if clamped, ok := clampEffortToSession(effort, nil, meta.models, targetModel); ok {
+					variantID := stripModelEffortSuffix(targetModel) + "-" + clamped
+					if hasAvailableModel(meta.models.AvailableModels, variantID) {
+						targetModel = variantID
+					}
 				}
 			}
 		}

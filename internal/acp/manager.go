@@ -46,10 +46,14 @@ type SessionConfig struct {
 	IPCToken        string
 	RuntimeDir      string
 	SteerDir        string
+	SkillsAddDir    string
+	KnowledgeDir    string
+	VendorSkillsDir string
 	Mode            string // "act" | "ask_plan"
 	Effort          string
 	AgentLanguage   string // "" | "default" | "en" | "ja"
 	UnattendedMode  bool
+	DisableAllTools bool
 	PolicyContext   policy.SessionContext
 	KnowledgeRules  []knowledge.RuleDoc
 	ExtraEnv        []EnvPair
@@ -58,14 +62,15 @@ type SessionConfig struct {
 
 // TurnRequest defines one turn submitted to WorkerManager.RunTurn.
 type TurnRequest struct {
-	SessionID    string
-	TurnSeq      int
-	UserPrompt   string
-	Images       []PromptContentBlock
-	StateDeltas  []string
-	TouchedPaths []string
-	ReanchorVars map[string]string
-	History      []TurnRecord
+	SessionID      string
+	TurnSeq        int
+	UserPrompt     string
+	Images         []PromptContentBlock
+	StateDeltas    []string
+	TouchedPaths   []string
+	ReanchorVars   map[string]string
+	History        []TurnRecord
+	EffortOverride string
 }
 
 // TurnResult captures the outcome of a completed turn.
@@ -121,6 +126,67 @@ type managedSession struct {
 	history             []TurnRecord
 	preToolDenyTurn     int
 	preToolDenyCounts   map[string]int
+	baselineEffort      string
+	stopNudgeFiredTurn  int64
+	lastToolFailed      bool
+	dirtyEditedPaths    map[string]struct{}
+}
+
+func (ms *managedSession) getBaselineEffort() string {
+	if ms == nil {
+		return ""
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.baselineEffort
+}
+
+func (ms *managedSession) setBaselineEffort(effort string) {
+	if ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	ms.baselineEffort = strings.TrimSpace(effort)
+	ms.mu.Unlock()
+}
+
+func (ms *managedSession) setLastToolFailed(failed bool) {
+	if ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	ms.lastToolFailed = failed
+	ms.mu.Unlock()
+}
+
+func (ms *managedSession) isLastToolFailed() bool {
+	if ms == nil {
+		return false
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	return ms.lastToolFailed
+}
+
+func (ms *managedSession) recordDirtyEditedPath(rel string) {
+	if ms == nil || strings.TrimSpace(rel) == "" {
+		return
+	}
+	ms.mu.Lock()
+	if ms.dirtyEditedPaths == nil {
+		ms.dirtyEditedPaths = make(map[string]struct{})
+	}
+	ms.dirtyEditedPaths[rel] = struct{}{}
+	ms.mu.Unlock()
+}
+
+func (ms *managedSession) clearDirtyEditedPaths() {
+	if ms == nil {
+		return
+	}
+	ms.mu.Lock()
+	ms.dirtyEditedPaths = make(map[string]struct{})
+	ms.mu.Unlock()
 }
 
 type detachedSession struct {
@@ -220,6 +286,24 @@ func WithToolLister(fn func(config.ModelBehaviorProfile) []mcp.ToolDefinition) M
 	}
 }
 
+// SkillHitHook is invoked whenever a session reads a staged or repository skill document.
+type SkillHitHook = func(ctx context.Context, sessionID, projectID, skillSlug string)
+
+// WithSkillHitHook registers a callback invoked when a session reads a skill document under
+// <SkillsMountDir>/<slug>/, <KnowledgeDir>/skills/<slug>/, or <VendorSkillsDir>/<slug>/.
+func WithSkillHitHook(fn SkillHitHook) ManagerOption {
+	return func(m *WorkerManager) { m.skillHitHook = fn }
+}
+
+// WithKnowledgeDirs configures fallback knowledge and vendor-skills directories used for
+// skill-hit detection when a SessionConfig does not specify them directly.
+func WithKnowledgeDirs(knowledgeDir, vendorSkillsDir string) ManagerOption {
+	return func(m *WorkerManager) {
+		m.knowledgeDir = strings.TrimSpace(knowledgeDir)
+		m.vendorSkillsDir = strings.TrimSpace(vendorSkillsDir)
+	}
+}
+
 // WithManagerLimits overrides MaxWarmWorkers, IdleTTL, ActivityTimeout, and teardown graces.
 func WithManagerLimits(maxWarm int, idleTTL, activityTimeout, cancelGrace, sigtermGrace time.Duration) ManagerOption {
 	return func(m *WorkerManager) {
@@ -262,6 +346,9 @@ type WorkerManager struct {
 	sigtermGrace      time.Duration
 	onReap            func(reaped int)
 	onReaperArmed     func()
+	skillHitHook      SkillHitHook
+	knowledgeDir      string
+	vendorSkillsDir   string
 
 	mu           sync.Mutex
 	shuttingDown bool
@@ -376,6 +463,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	var prevLastUnattended bool
 	var prevLastAgentLang string
 	var prevPendingDeltas []string
+	var prevBaselineEffort string
 	var prevRegGen uint64
 	if existed {
 		prev.mu.Lock()
@@ -387,6 +475,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 		prevLastUnattended = prev.lastUnattended
 		prevLastAgentLang = prev.lastAgentLanguage
 		prevPendingDeltas = append([]string(nil), prev.pendingDeltas...)
+		prevBaselineEffort = prev.baselineEffort
 		prevRegGen = prev.regGen
 		prev.mu.Unlock()
 	}
@@ -413,6 +502,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 					prev.lastUnattended = prevLastUnattended
 					prev.lastAgentLanguage = prevLastAgentLang
 					prev.pendingDeltas = prevPendingDeltas
+					prev.baselineEffort = prevBaselineEffort
 					prev.regGen = prevRegGen
 				}
 				prev.mu.Unlock()
@@ -431,7 +521,7 @@ func (m *WorkerManager) BindSessionWithMCP(mcpSrv *mcp.Server, cfg SessionConfig
 	return nil
 }
 
-// RegisterIPCRoutes mounts the built-in MCP, PreToolUse, and steer-drained IPC handlers onto mux.
+// RegisterIPCRoutes mounts the built-in MCP, PreToolUse, steer-drained, and stop-check IPC handlers onto mux.
 func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManager) {
 	if mux == nil {
 		return
@@ -450,6 +540,11 @@ func RegisterIPCRoutes(mux *http.ServeMux, mcpSrv *mcp.Server, mgr *WorkerManage
 		))
 		mux.HandleFunc("POST "+SteerDrainedIPCPath, wrapPreToolUseActivity(
 			wrapSteerDrainedRecorder(NewSteerDrainedIPCHandlerWithResolver(mcpSrv, mgr, mgr.ResolveACPSessionID), mgr),
+			mcpSrv,
+			mgr,
+		))
+		mux.HandleFunc("POST "+StopCheckIPCPath, wrapPreToolUseActivity(
+			newStopCheckIPCHandlerWithResolver(mcpSrv, mgr.sessionIPCToken, mgr.ShouldNudgeStopVerification, mgr.ResolveACPSessionID).ServeHTTP,
 			mcpSrv,
 			mgr,
 		))
@@ -532,6 +627,7 @@ func (m *WorkerManager) QueueStateDelta(sessionID, delta string) {
 		ms = &managedSession{
 			cfg:                 SessionConfig{SessionID: sid},
 			pendingTouchedPaths: make(map[string]struct{}),
+			dirtyEditedPaths:    make(map[string]struct{}),
 			regGen:              m.nextRegGen,
 		}
 		m.sessions[sid] = ms
@@ -854,6 +950,17 @@ func wrapMCPActivityKeepalive(next http.Handler, mcpSrv *mcp.Server, mgr *Worker
 			mgr.RecordMCPToolCall(sessionID, toolName, inputPreview, outPreview, isErr, startMS, durMS)
 			if touchedPath != "" {
 				mgr.RecordTouchedPath(sessionID, touchedPath)
+				if toolName == "ace_read" && !isErr {
+					mgr.RecordSkillReadHit(r.Context(), sessionID, touchedPath)
+				}
+				if toolName == "ace_edit" && !isErr {
+					mgr.RecordEditedPath(sessionID, touchedPath)
+				}
+			}
+			if isErr {
+				mgr.SetLastToolFailed(sessionID, true)
+			} else if toolName == "ace_exec" || toolName == "ace_shell" {
+				mgr.SetLastToolFailed(sessionID, false)
 			}
 		}
 	})
@@ -1081,14 +1188,47 @@ func (m *WorkerManager) populatePersistedACPRef(cfg *SessionConfig) {
 	}
 }
 
+// SessionSkillsAddDir returns the session-scoped --add-dir path and its nested
+// .agents/skills mount directory for runtimeDir and sessionID.
+func SessionSkillsAddDir(runtimeDir, sessionID string) (addDir, skillsMountDir string) {
+	rt := strings.TrimSpace(runtimeDir)
+	sid := strings.TrimSpace(sessionID)
+	if rt == "" || sid == "" {
+		return "", ""
+	}
+	addDir = filepath.Join(rt, "add-dirs", SanitizeSessionID(sid))
+	skillsMountDir = filepath.Join(addDir, ".agents", "skills")
+	return addDir, skillsMountDir
+}
+
+func resolveSessionSkillsMountDir(cfg SessionConfig) string {
+	if mount := strings.TrimSpace(cfg.PolicyContext.SkillsMountDir); mount != "" {
+		return mount
+	}
+	if addDir := strings.TrimSpace(cfg.SkillsAddDir); addDir != "" {
+		return filepath.Join(addDir, ".agents", "skills")
+	}
+	if !cfg.DisableAllTools && strings.TrimSpace(cfg.RuntimeDir) != "" && strings.TrimSpace(cfg.SessionID) != "" {
+		_, mount := SessionSkillsAddDir(cfg.RuntimeDir, cfg.SessionID)
+		return mount
+	}
+	return ""
+}
+
 func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 	if cfg.Mode == "" {
 		cfg.Mode = "act"
 	}
 	cfg.Effort = strings.TrimSpace(cfg.Effort)
 	cfg.AgentLanguage = strings.TrimSpace(cfg.AgentLanguage)
+	cfg.SkillsAddDir = strings.TrimSpace(cfg.SkillsAddDir)
+	cfg.KnowledgeDir = strings.TrimSpace(cfg.KnowledgeDir)
+	cfg.VendorSkillsDir = strings.TrimSpace(cfg.VendorSkillsDir)
 	if cfg.SteerDir == "" && cfg.RuntimeDir != "" {
 		cfg.SteerDir = filepath.Join(cfg.RuntimeDir, "steer")
+	}
+	if !cfg.DisableAllTools && cfg.SkillsAddDir == "" && strings.TrimSpace(cfg.RuntimeDir) != "" && strings.TrimSpace(cfg.SessionID) != "" {
+		cfg.SkillsAddDir, _ = SessionSkillsAddDir(cfg.RuntimeDir, cfg.SessionID)
 	}
 	if cfg.ACECommand == "" {
 		cfg.ACECommand = "ace-lab"
@@ -1097,6 +1237,102 @@ func normalizeSessionConfig(cfg SessionConfig) SessionConfig {
 		cfg.HookBinary = cfg.ACECommand
 	}
 	return cfg
+}
+
+func (m *WorkerManager) getSkillHitHook() SkillHitHook {
+	if m == nil {
+		return nil
+	}
+	m.mu.Lock()
+	hook := m.skillHitHook
+	m.mu.Unlock()
+	return hook
+}
+
+func (m *WorkerManager) sessionIPCToken(sessionID string) (string, bool) {
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return "", false
+	}
+	ms.mu.Lock()
+	tok := strings.TrimSpace(ms.cfg.IPCToken)
+	ms.mu.Unlock()
+	if tok == "" {
+		return "", false
+	}
+	return tok, true
+}
+
+// RecordSkillReadHit extracts <slug> when rawPath falls under <SkillsMountDir>/<slug>/,
+// <KnowledgeDir>/skills/<slug>/, or <VendorSkillsDir>/<slug>/ and invokes SkillHitHook.
+func (m *WorkerManager) RecordSkillReadHit(ctx context.Context, sessionID, rawPath string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(rawPath) == "" {
+		return
+	}
+	hook := m.getSkillHitHook()
+	if hook == nil {
+		return
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return
+	}
+	m.mu.Lock()
+	mgrKnowDir := m.knowledgeDir
+	mgrVendorDir := m.vendorSkillsDir
+	m.mu.Unlock()
+
+	ms.mu.Lock()
+	cfg := ms.cfg
+	ms.mu.Unlock()
+
+	targetPath := strings.TrimSpace(rawPath)
+	if !filepath.IsAbs(targetPath) && strings.TrimSpace(cfg.WorktreePath) != "" {
+		targetPath = filepath.Join(strings.TrimSpace(cfg.WorktreePath), targetPath)
+	}
+
+	skillsMountDir := resolveSessionSkillsMountDir(cfg)
+	knowDir := strings.TrimSpace(cfg.KnowledgeDir)
+	if knowDir == "" {
+		knowDir = strings.TrimSpace(mgrKnowDir)
+	}
+	vendorDir := strings.TrimSpace(cfg.VendorSkillsDir)
+	if vendorDir == "" {
+		vendorDir = strings.TrimSpace(mgrVendorDir)
+	}
+	if vendorDir == "" && knowDir != "" {
+		vendorDir = filepath.Join(knowDir, "vendor-skills")
+	}
+
+	var roots []string
+	if skillsMountDir != "" {
+		roots = append(roots, skillsMountDir)
+	}
+	if knowDir != "" {
+		roots = append(roots, filepath.Join(knowDir, "skills"))
+	}
+	if vendorDir != "" {
+		roots = append(roots, vendorDir)
+	}
+
+	var slug string
+	for _, root := range roots {
+		if s, ok := extractSkillSlugUnderDir(root, targetPath, false); ok {
+			slug = s
+			break
+		}
+	}
+	if slug == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	var projectID string
+	if cfg.PolicyContext.PrimaryProjectID != nil {
+		projectID = strings.TrimSpace(*cfg.PolicyContext.PrimaryProjectID)
+	}
+	hook(ctx, cfg.SessionID, projectID, slug)
 }
 
 func normalizeWorktreeRelPath(worktreePath, rawPath string) (string, bool) {
@@ -1146,6 +1382,194 @@ func (m *WorkerManager) RecordTouchedPath(sessionID, rawPath string) {
 	ms.mu.Unlock()
 }
 
+// RecordEditedPath records rawPath as a dirty modified file on sessionID for stop-verification checks.
+func (m *WorkerManager) RecordEditedPath(sessionID, rawPath string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" || strings.TrimSpace(rawPath) == "" {
+		return
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return
+	}
+	ms.mu.Lock()
+	wt := ms.cfg.WorktreePath
+	ms.mu.Unlock()
+
+	rel, ok := normalizeWorktreeRelPath(wt, rawPath)
+	if !ok && strings.TrimSpace(wt) == "" {
+		cleaned := filepath.ToSlash(filepath.Clean(strings.TrimSpace(rawPath)))
+		if cleaned != "" && cleaned != "." && cleaned != ".." && !strings.HasPrefix(cleaned, "../") {
+			rel = cleaned
+			ok = true
+		}
+	}
+	if ok {
+		ms.recordDirtyEditedPath(rel)
+	}
+}
+
+// ClearDirtyEditedPaths clears tracked dirty modified paths for sessionID.
+func (m *WorkerManager) ClearDirtyEditedPaths(sessionID string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return
+	}
+	ms.clearDirtyEditedPaths()
+}
+
+// SetLastToolFailed updates whether the most recent tool/verification invocation failed on sessionID.
+func (m *WorkerManager) SetLastToolFailed(sessionID string, failed bool) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return
+	}
+	ms.setLastToolFailed(failed)
+}
+
+// LastToolFailed reports whether the last tracked tool/verification invocation failed on sessionID.
+func (m *WorkerManager) LastToolFailed(sessionID string) bool {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return false
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return false
+	}
+	return ms.isLastToolFailed()
+}
+
+// SessionBaselineEffort returns the baseline reasoning effort recorded for sessionID.
+func (m *WorkerManager) SessionBaselineEffort(sessionID string) string {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return ""
+	}
+	return ms.getBaselineEffort()
+}
+
+// SetSessionBaselineEffort updates the baseline reasoning effort recorded for sessionID.
+func (m *WorkerManager) SetSessionBaselineEffort(sessionID, effort string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return
+	}
+	ms.setBaselineEffort(effort)
+}
+
+// CurrentSessionEffort returns the live reasoning effort reported by the session's active
+// EffortInspector driver, falling back to the configured or baseline effort.
+func (m *WorkerManager) CurrentSessionEffort(sessionID string) string {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return ""
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return ""
+	}
+	ms.mu.Lock()
+	drv := ms.driver
+	acpSID := ms.acpSessionID
+	cfgEffort := strings.TrimSpace(ms.cfg.Effort)
+	baseEffort := strings.TrimSpace(ms.baselineEffort)
+	ms.mu.Unlock()
+	if drv != nil {
+		if ei, ok := drv.(EffortInspector); ok {
+			if cur := strings.TrimSpace(ei.CurrentEffort(acpSID)); cur != "" {
+				return cur
+			}
+		}
+	}
+	if cfgEffort != "" {
+		return cfgEffort
+	}
+	return baseEffort
+}
+
+// ShouldNudgeStopVerification reports whether a stop-hook verification nudge should fire
+// for sessionID. It atomically enforces a 1-shot guard per turn so at most one nudge can
+// fire during any given turn.
+func (m *WorkerManager) ShouldNudgeStopVerification(sessionID string) (nudge bool, reason string) {
+	if m == nil || strings.TrimSpace(sessionID) == "" {
+		return false, ""
+	}
+	ms, err := m.getSession(sessionID)
+	if err != nil {
+		return false, ""
+	}
+	ms.steerMu.Lock()
+	steerTurnSeq := ms.turnSeq
+	ms.steerMu.Unlock()
+
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+
+	if ms.cfg.DisableAllTools {
+		return false, ""
+	}
+	if strings.TrimSpace(ms.cfg.Mode) != "act" ||
+		(strings.TrimSpace(ms.cfg.PolicyContext.Mode) != "" && strings.TrimSpace(ms.cfg.PolicyContext.Mode) != "act") {
+		return false, ""
+	}
+	if strings.TrimSpace(ms.cfg.PolicyContext.EditStrategyMode) == "read_only" ||
+		strings.TrimSpace(ms.cfg.Profile.EditStrategy.Mode) == "read_only" {
+		return false, ""
+	}
+
+	hasModified := len(ms.dirtyEditedPaths) > 0
+	if !hasModified && ms.activeTurn != nil {
+		for _, tc := range ms.activeTurn.tools {
+			if (tc.Kind == "edit" && tc.Status != "failed") || strings.TrimSpace(tc.DiffPath) != "" {
+				hasModified = true
+				break
+			}
+		}
+	}
+	if !hasModified {
+		return false, ""
+	}
+
+	lastFailed := ms.lastToolFailed
+	replanReq := ms.cfg.PolicyContext.ReplanRequired
+	if !lastFailed && !replanReq {
+		return false, ""
+	}
+
+	curTurnSeq := int64(0)
+	if ms.activeTurn != nil && ms.activeTurn.turnSeq > 0 {
+		curTurnSeq = int64(ms.activeTurn.turnSeq)
+	} else if steerTurnSeq > 0 {
+		curTurnSeq = int64(steerTurnSeq)
+	}
+	if curTurnSeq <= 0 {
+		curTurnSeq = 1
+	}
+	if ms.stopNudgeFiredTurn == curTurnSeq {
+		return false, ""
+	}
+	ms.stopNudgeFiredTurn = curTurnSeq
+
+	switch {
+	case replanReq && lastFailed:
+		return true, "Files were edited while replan is required and the last verification/tool failed; verify your changes and resolve errors before finishing."
+	case replanReq:
+		return true, "Files were edited while replan is required; output a revised plan and verify your changes before finishing."
+	default:
+		return true, "Files were edited and the last tool/verification failed; run verification to confirm your changes pass before finishing."
+	}
+}
+
 func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession {
 	if existing, ok := m.sessions[cfg.SessionID]; ok {
 		m.nextRegGen++
@@ -1155,6 +1579,7 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 			existing.acpSessionID = strings.TrimSpace(cfg.ACPSessionRef)
 		}
 		preservedPrefix := existing.cfg.StaticPrefix
+		prevEffort := strings.TrimSpace(existing.cfg.Effort)
 		hasActiveOrResumable := existing.acpSessionID != ""
 		wasPlaceholder := existing.replanTracker == nil
 		existing.cfg = cfg
@@ -1172,10 +1597,16 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 			existing.replanTracker = NewReplanTracker(cfg.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan)
 			existing.lastMode = cfg.Mode
 			existing.lastUnattended = cfg.UnattendedMode
+			existing.baselineEffort = cfg.Effort
+		} else if cfg.Effort != "" && (existing.baselineEffort == "" || cfg.Effort != prevEffort) {
+			existing.baselineEffort = cfg.Effort
 		}
 		existing.lastAgentLanguage = nextLang
 		if existing.pendingTouchedPaths == nil {
 			existing.pendingTouchedPaths = make(map[string]struct{})
+		}
+		if existing.dirtyEditedPaths == nil {
+			existing.dirtyEditedPaths = make(map[string]struct{})
 		}
 		existing.mu.Unlock()
 		return existing
@@ -1187,18 +1618,20 @@ func (m *WorkerManager) registerSessionLocked(cfg SessionConfig) *managedSession
 		lastMode:            cfg.Mode,
 		lastUnattended:      cfg.UnattendedMode,
 		lastAgentLanguage:   strings.TrimSpace(cfg.AgentLanguage),
+		baselineEffort:      cfg.Effort,
 		regGen:              m.nextRegGen,
 		knowledgeTracker:    knowledge.NewSessionKnowledgeTracker(cfg.KnowledgeRules, cfg.Profile.ContextPolicy.MaxActiveSkills),
 		replanTracker:       NewReplanTracker(cfg.Profile.WorkflowPolicy.MaxSameErrorBeforeReplan),
 		pendingTouchedPaths: make(map[string]struct{}),
+		dirtyEditedPaths:    make(map[string]struct{}),
 	}
 	m.sessions[cfg.SessionID] = ms
 	return ms
 }
 
 // PreToolUsePolicyLookup returns the effective PreToolUsePolicy for sessionID,
-// combining EngineSpec.NativeShellDenyFatal || Profile.ToolPreset.NativeShellDenyFatal
-// and populating registered MCP tool and server allowlists.
+// combining EngineSpec.NativeShellDenyFatal || Profile.ToolPreset.NativeShellDenyFatal,
+// DisableAllTools, SkillsMountDir/OnSkillRead skill-hit callback, and registered MCP allowlists.
 func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePolicy, bool) {
 	ms, err := m.getSession(sessionID)
 	if err != nil {
@@ -1225,10 +1658,26 @@ func (m *WorkerManager) PreToolUsePolicyLookup(sessionID string) (PreToolUsePoli
 		}
 	}
 
+	skillsMountDir := resolveSessionSkillsMountDir(cfg)
+	var onSkillRead func(string)
+	if hook := m.getSkillHitHook(); hook != nil {
+		sid := cfg.SessionID
+		var projectID string
+		if cfg.PolicyContext.PrimaryProjectID != nil {
+			projectID = strings.TrimSpace(*cfg.PolicyContext.PrimaryProjectID)
+		}
+		onSkillRead = func(slug string) {
+			hook(context.Background(), sid, projectID, slug)
+		}
+	}
+
 	return PreToolUsePolicy{
 		Session:              cfg.PolicyContext,
 		NativeShellDenyFatal: cfg.EngineSpec.NativeShellDenyFatal || cfg.Profile.ToolPreset.NativeShellDenyFatal,
 		DisableNativeTools:   cfg.Profile.EnginePassthrough.DisableNativeTools,
+		DisableAllTools:      cfg.DisableAllTools,
+		SkillsMountDir:       skillsMountDir,
+		OnSkillRead:          onSkillRead,
 		AllowedToolNames:     allowedNames,
 		AllowedToolPrefixes:  prefixes,
 		AllowedMCPServers:    allowedServers,
@@ -1256,6 +1705,9 @@ func (m *WorkerManager) UpdateSessionEffort(ctx context.Context, sessionID, effo
 	}
 	ms.mu.Lock()
 	ms.cfg.Effort = effort
+	if effort == "" || effortLadderIndex(effort) >= 0 {
+		ms.baselineEffort = effort
+	}
 	drv := ms.driver
 	providerSID := ms.acpSessionID
 	running := ms.running
@@ -1381,6 +1833,9 @@ func (m *WorkerManager) ResetSessionForReplay(ctx context.Context, sessionID str
 	ms.cfg.ACPSessionRef = ""
 	ms.acpSessionID = ""
 	ms.frozenPrefixSHA256 = ""
+	ms.lastToolFailed = false
+	ms.stopNudgeFiredTurn = 0
+	ms.dirtyEditedPaths = make(map[string]struct{})
 	ms.mu.Unlock()
 	return nil
 }
