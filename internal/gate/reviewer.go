@@ -11,8 +11,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/AttODao/ace-lab/internal/acp"
@@ -1040,7 +1042,8 @@ func buildAdjudicationPrompt(
 		)
 	}
 
-	b.WriteString("\nReply strictly with JSON {\"decisions\":[{\"proposal_id\":\"...\",\"verdict\":\"approve\"|\"reject\"|\"supersede\"|\"defer_human\",\"confidence_score\":0,\"target_scope\":\"\",\"supersedes_item_id\":\"\",\"path_globs\":[],\"anchor_tokens\":[],\"curated_content\":\"\",\"rationale\":\"\"}]}.")
+	b.WriteString("\nSet confidence_score as an integer from 0 to 100 (e.g. 85 for 85% confidence, never a 0.0-1.0 fraction).")
+	b.WriteString("\nReply strictly with JSON {\"decisions\":[{\"proposal_id\":\"...\",\"verdict\":\"approve\"|\"reject\"|\"supersede\"|\"defer_human\",\"confidence_score\":85,\"target_scope\":\"\",\"supersedes_item_id\":\"\",\"path_globs\":[],\"anchor_tokens\":[],\"curated_content\":\"\",\"rationale\":\"\"}]}.")
 	return b.String()
 }
 
@@ -1479,6 +1482,66 @@ func decodeStrictJSON(data []byte, dst any) error {
 	return nil
 }
 
+type adjudicationConfidenceScore int
+
+func (s *adjudicationConfidenceScore) UnmarshalJSON(data []byte) error {
+	trimmed := bytes.TrimSpace(data)
+	if bytes.Equal(trimmed, []byte("null")) {
+		*s = 0
+		return nil
+	}
+	if len(trimmed) == 0 || (trimmed[0] != '-' && (trimmed[0] < '0' || trimmed[0] > '9')) {
+		return errors.New("confidence_score must be a JSON number")
+	}
+	v, err := strconv.ParseFloat(string(trimmed), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) {
+		return fmt.Errorf("invalid confidence_score %q", procutil.TruncateUTF8Preview(procutil.ScrubSecrets(string(trimmed)), 32))
+	}
+	if v < 0 || v > 100 {
+		return fmt.Errorf("confidence_score %s out of range [0,100]", string(trimmed))
+	}
+	if v > 0 && v < 1 {
+		*s = adjudicationConfidenceScore(int(math.Round(v * 100)))
+		return nil
+	}
+	*s = adjudicationConfidenceScore(int(math.Round(v)))
+	return nil
+}
+
+type adjudicationDecisionWire struct {
+	ProposalID       string                      `json:"proposal_id"`
+	Verdict          string                      `json:"verdict"`
+	ConfidenceScore  adjudicationConfidenceScore `json:"confidence_score"`
+	TargetScope      string                      `json:"target_scope,omitempty"`
+	SupersedesItemID string                      `json:"supersedes_item_id,omitempty"`
+	PathGlobs        []string                    `json:"path_globs,omitempty"`
+	AnchorTokens     []string                    `json:"anchor_tokens,omitempty"`
+	CuratedContent   string                      `json:"curated_content,omitempty"`
+	Rationale        string                      `json:"rationale,omitempty"`
+}
+
+func (w adjudicationDecisionWire) toDecision() AdjudicationDecision {
+	return AdjudicationDecision{
+		ProposalID:       w.ProposalID,
+		Verdict:          w.Verdict,
+		ConfidenceScore:  int(w.ConfidenceScore),
+		TargetScope:      w.TargetScope,
+		SupersedesItemID: w.SupersedesItemID,
+		PathGlobs:        w.PathGlobs,
+		AnchorTokens:     w.AnchorTokens,
+		CuratedContent:   w.CuratedContent,
+		Rationale:        w.Rationale,
+	}
+}
+
+func wireSliceToDecisions(list []adjudicationDecisionWire) []AdjudicationDecision {
+	out := make([]AdjudicationDecision, len(list))
+	for i, w := range list {
+		out[i] = w.toDecision()
+	}
+	return out
+}
+
 func validateDecisionSlice(list []AdjudicationDecision) error {
 	for i, elem := range list {
 		if strings.TrimSpace(elem.ProposalID) == "" {
@@ -1491,7 +1554,7 @@ func validateDecisionSlice(list []AdjudicationDecision) error {
 func decodeAdjudicationCandidate(cand string, allowEmpty bool) ([]AdjudicationDecision, error) {
 	rawBytes := []byte(cand)
 	if strings.HasPrefix(cand, "[") {
-		var list []AdjudicationDecision
+		var list []adjudicationDecisionWire
 		if err := decodeStrictJSON(rawBytes, &list); err != nil {
 			return nil, err
 		}
@@ -1501,10 +1564,11 @@ func decodeAdjudicationCandidate(cand string, allowEmpty bool) ([]AdjudicationDe
 			}
 			return []AdjudicationDecision{}, nil
 		}
-		if err := validateDecisionSlice(list); err != nil {
+		decisions := wireSliceToDecisions(list)
+		if err := validateDecisionSlice(decisions); err != nil {
 			return nil, err
 		}
-		return list, nil
+		return decisions, nil
 	}
 
 	if !strings.HasPrefix(cand, "{") {
@@ -1512,7 +1576,7 @@ func decodeAdjudicationCandidate(cand string, allowEmpty bool) ([]AdjudicationDe
 	}
 
 	var envelope struct {
-		Decisions []AdjudicationDecision `json:"decisions"`
+		Decisions []adjudicationDecisionWire `json:"decisions"`
 	}
 	envErr := decodeStrictJSON(rawBytes, &envelope)
 	if envErr == nil && envelope.Decisions != nil {
@@ -1522,19 +1586,21 @@ func decodeAdjudicationCandidate(cand string, allowEmpty bool) ([]AdjudicationDe
 			}
 			return []AdjudicationDecision{}, nil
 		}
-		if err := validateDecisionSlice(envelope.Decisions); err != nil {
+		decisions := wireSliceToDecisions(envelope.Decisions)
+		if err := validateDecisionSlice(decisions); err != nil {
 			return nil, err
 		}
-		return envelope.Decisions, nil
+		return decisions, nil
 	}
 
-	var single AdjudicationDecision
+	var single adjudicationDecisionWire
 	singleErr := decodeStrictJSON(rawBytes, &single)
 	if singleErr == nil {
-		if strings.TrimSpace(single.ProposalID) == "" {
+		d := single.toDecision()
+		if strings.TrimSpace(d.ProposalID) == "" {
 			return nil, errors.New("decision missing proposal_id")
 		}
-		return []AdjudicationDecision{single}, nil
+		return []AdjudicationDecision{d}, nil
 	}
 
 	if envErr != nil && strings.Contains(envErr.Error(), `"proposal_id"`) {

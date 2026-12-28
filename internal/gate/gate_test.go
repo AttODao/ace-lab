@@ -6416,3 +6416,319 @@ func TestParseAdjudicationDecisionsFailClosedFences(t *testing.T) {
 		}
 	})
 }
+
+func TestAdjudicationPromptAndConfidenceScoreNormalization(t *testing.T) {
+	t.Run("build_prompt_specifies_0_to_100_integer_scale", func(t *testing.T) {
+		projID := "proj-scale"
+		prompt := buildAdjudicationPrompt([]db.KnowledgeProposal{
+			{
+				ID:              "prop-scale-1",
+				ProjectID:       &projID,
+				SourceKind:      "review_finding",
+				Dimension:       "INV",
+				TargetKind:      "fact",
+				TargetPath:      knowledge.FactsFileRelPath,
+				Title:           "Check sqlite pragma",
+				Cue:             "internal/db/**",
+				Lesson:          "Always enable PRAGMA foreign_keys = ON on sqlite pools",
+				Confidence:      "high",
+				ProposedContent: "[cue: internal/db/**] [kind: invariant] [conf: high] Always enable PRAGMA foreign_keys = ON on sqlite pools",
+				LintStatus:      "passed",
+				EvidenceJSON:    `{}`,
+			},
+		}, nil, nil)
+
+		for _, want := range []string{
+			"Set confidence_score as an integer from 0 to 100",
+			"never a 0.0-1.0 fraction",
+			`"confidence_score":85`,
+		} {
+			if !strings.Contains(prompt, want) {
+				t.Fatalf("buildAdjudicationPrompt missing %q:\n%s", want, prompt)
+			}
+		}
+		if strings.Contains(prompt, `"confidence_score":0`) {
+			t.Fatalf("buildAdjudicationPrompt must not use confidence_score:0 example:\n%s", prompt)
+		}
+	})
+
+	t.Run("accepts_and_normalizes_confidence_scores_across_all_shapes", func(t *testing.T) {
+		cases := []struct {
+			name      string
+			rawScore  string
+			wantScore int
+		}{
+			{name: "frac_0_97", rawScore: "0.97", wantScore: 97},
+			{name: "frac_0_85", rawScore: "0.85", wantScore: 85},
+			{name: "frac_0_5", rawScore: "0.5", wantScore: 50},
+			{name: "frac_0_004", rawScore: "0.004", wantScore: 0},
+			{name: "frac_0_996", rawScore: "0.996", wantScore: 100},
+			{name: "zero_int", rawScore: "0", wantScore: 0},
+			{name: "zero_float", rawScore: "0.0", wantScore: 0},
+			{name: "one_int_never_100", rawScore: "1", wantScore: 1},
+			{name: "one_float_never_100", rawScore: "1.0", wantScore: 1},
+			{name: "float_87_5", rawScore: "87.5", wantScore: 88},
+			{name: "float_95_0", rawScore: "95.0", wantScore: 95},
+			{name: "hundred_int", rawScore: "100", wantScore: 100},
+			{name: "hundred_float", rawScore: "100.0", wantScore: 100},
+			{name: "null_defaults_zero", rawScore: "null", wantScore: 0},
+		}
+
+		for _, tc := range cases {
+			obj := fmt.Sprintf(
+				`{"proposal_id":"p-score","verdict":"approve","confidence_score":%s,"target_scope":"project:demo","supersedes_item_id":"item-old","path_globs":["internal/gate/**"],"anchor_tokens":["ProposalAdjudicator"],"curated_content":"Keep strict JSON","rationale":"verified"}`,
+				tc.rawScore,
+			)
+			shapes := []struct {
+				shape string
+				raw   string
+			}{
+				{shape: "envelope", raw: `{"decisions":[` + obj + `]}`},
+				{shape: "array", raw: `[` + obj + `]`},
+				{shape: "single", raw: obj},
+				{shape: "fenced_envelope", raw: "Review summary:\n```json\n{\"decisions\":[" + obj + "]}\n```\nDone."},
+			}
+			for _, sh := range shapes {
+				t.Run(tc.name+"/"+sh.shape, func(t *testing.T) {
+					got, err := parseAdjudicationDecisions(sh.raw)
+					if err != nil {
+						t.Fatalf("parseAdjudicationDecisions(%s/%s): %v", tc.name, sh.shape, err)
+					}
+					if len(got) != 1 {
+						t.Fatalf("len(got) = %d, want 1 (%+v)", len(got), got)
+					}
+					d := got[0]
+					if (tc.rawScore == "1" || tc.rawScore == "1.0") && d.ConfidenceScore == 100 {
+						t.Fatalf("score %s was escalated to 100; must remain 1", tc.rawScore)
+					}
+					if d.ConfidenceScore != tc.wantScore {
+						t.Fatalf("ConfidenceScore = %d, want %d (raw=%s)", d.ConfidenceScore, tc.wantScore, tc.rawScore)
+					}
+					if d.ProposalID != "p-score" || d.Verdict != "approve" || d.TargetScope != "project:demo" ||
+						d.SupersedesItemID != "item-old" || d.CuratedContent != "Keep strict JSON" || d.Rationale != "verified" ||
+						len(d.PathGlobs) != 1 || d.PathGlobs[0] != "internal/gate/**" ||
+						len(d.AnchorTokens) != 1 || d.AnchorTokens[0] != "ProposalAdjudicator" {
+						t.Fatalf("wire conversion altered decision fields: %+v", d)
+					}
+				})
+			}
+		}
+
+		omitted, err := parseAdjudicationDecisions(`{"decisions":[{"proposal_id":"p-omit","verdict":"defer_human"}]}`)
+		if err != nil {
+			t.Fatalf("parseAdjudicationDecisions(omitted score): %v", err)
+		}
+		if len(omitted) != 1 || omitted[0].ConfidenceScore != 0 {
+			t.Fatalf("omitted confidence_score = %+v, want score 0", omitted)
+		}
+	})
+
+	t.Run("rejects_out_of_range_non_numeric_and_unknown_fields", func(t *testing.T) {
+		badScores := []struct {
+			name       string
+			rawScore   string
+			wantSubstr string
+		}{
+			{name: "neg_int", rawScore: "-1", wantSubstr: "out of range [0,100]"},
+			{name: "neg_float", rawScore: "-0.5", wantSubstr: "out of range [0,100]"},
+			{name: "above_100_int", rawScore: "101", wantSubstr: "out of range [0,100]"},
+			{name: "above_100_float", rawScore: "100.1", wantSubstr: "out of range [0,100]"},
+			{name: "string_int", rawScore: `"97"`, wantSubstr: "confidence_score"},
+			{name: "string_frac", rawScore: `"0.97"`, wantSubstr: "confidence_score"},
+			{name: "bool_true", rawScore: "true", wantSubstr: "confidence_score"},
+			{name: "bool_false", rawScore: "false", wantSubstr: "confidence_score"},
+			{name: "object", rawScore: "{}", wantSubstr: "confidence_score"},
+			{name: "array", rawScore: "[]", wantSubstr: "confidence_score"},
+			{name: "overflow_exp", rawScore: "1e309", wantSubstr: "confidence_score"},
+		}
+		for _, tc := range badScores {
+			obj := fmt.Sprintf(`{"proposal_id":"p-bad","verdict":"approve","confidence_score":%s}`, tc.rawScore)
+			for _, sh := range []struct {
+				shape string
+				raw   string
+			}{
+				{shape: "envelope", raw: `{"decisions":[` + obj + `]}`},
+				{shape: "array", raw: `[` + obj + `]`},
+				{shape: "single", raw: obj},
+			} {
+				t.Run(tc.name+"/"+sh.shape, func(t *testing.T) {
+					got, err := parseAdjudicationDecisions(sh.raw)
+					if !errors.Is(err, ErrInvalidAdjudicationResponse) || got != nil {
+						t.Fatalf("got (%+v, %v), want (nil, ErrInvalidAdjudicationResponse)", got, err)
+					}
+					if !strings.Contains(err.Error(), tc.wantSubstr) {
+						t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantSubstr)
+					}
+				})
+			}
+		}
+
+		unknownCases := []struct {
+			name string
+			raw  string
+		}{
+			{name: "envelope_unknown_field_with_frac_score", raw: `{"decisions":[{"proposal_id":"p-unk","verdict":"approve","confidence_score":0.97,"unexpected_field":1}]}`},
+			{name: "array_unknown_field_with_frac_score", raw: `[{"proposal_id":"p-unk","verdict":"approve","confidence_score":0.97,"unexpected_field":1}]`},
+			{name: "single_unknown_field_with_frac_score", raw: `{"proposal_id":"p-unk","verdict":"approve","confidence_score":0.97,"unexpected_field":1}`},
+		}
+		for _, tc := range unknownCases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if !errors.Is(err, ErrInvalidAdjudicationResponse) || got != nil {
+					t.Fatalf("got (%+v, %v), want (nil, ErrInvalidAdjudicationResponse)", got, err)
+				}
+				if !strings.Contains(err.Error(), "unknown field") {
+					t.Fatalf("err = %q, want substring %q", err.Error(), "unknown field")
+				}
+			})
+		}
+
+		// Direct UnmarshalJSON edge cases for whitespace and non-finite literals.
+		var wsScore adjudicationConfidenceScore
+		if err := wsScore.UnmarshalJSON([]byte("  0.97  ")); err != nil || int(wsScore) != 97 {
+			t.Fatalf("UnmarshalJSON whitespace 0.97 = (%d, %v), want (97, nil)", int(wsScore), err)
+		}
+		if err := wsScore.UnmarshalJSON([]byte(" null ")); err != nil || int(wsScore) != 0 {
+			t.Fatalf("UnmarshalJSON whitespace null = (%d, %v), want (0, nil)", int(wsScore), err)
+		}
+		for _, badRaw := range []string{"", "   ", "NaN", "-Inf", "+Inf", "Inf"} {
+			var s adjudicationConfidenceScore
+			if err := s.UnmarshalJSON([]byte(badRaw)); err == nil {
+				t.Fatalf("UnmarshalJSON(%q) unexpectedly succeeded with %d", badRaw, int(s))
+			}
+		}
+	})
+}
+
+func TestProposalAdjudicatorFractionalConfidenceScoreEndToEnd(t *testing.T) {
+	clock := config.NewFakeClock(time.Date(2026, 7, 9, 12, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	repoDir := filepath.Join(base, "repo-frac")
+	knowledgeDir := filepath.Join(base, "knowledge-frac")
+	initGateGitRepo(t, repoDir)
+	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
+		t.Fatalf("mkdir knowledgeDir: %v", err)
+	}
+	projID := "proj-frac"
+	seedGateProject(t, store, projID, "PF", repoDir, now)
+	commitsBefore := gitCommitCount(t, repoDir)
+
+	insertProp := func(dedup, title, lesson string, ts int64) string {
+		t.Helper()
+		ins, id, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			ProjectID:       &projID,
+			SourceKind:      "review_finding",
+			SourceDedupKey:  dedup,
+			Dimension:       "INV",
+			TargetKind:      "fact",
+			TargetPath:      knowledge.FactsFileRelPath,
+			Title:           title,
+			Cue:             "internal/gate/**",
+			Lesson:          lesson,
+			Confidence:      "high",
+			ProposedContent: "[cue: internal/gate/**] [kind: invariant] [conf: high] " + lesson,
+			LintStatus:      "passed",
+			LintReport:      "ok",
+			CriticVerdict:   "pending",
+			Status:          "pending",
+			CreatedAt:       ts,
+		})
+		if err != nil || !ins {
+			t.Fatalf("InsertKnowledgeProposal %s: ins=%v err=%v", dedup, ins, err)
+		}
+		return id
+	}
+
+	pFrac := insertProp(
+		"adj:live-frac-097",
+		"Normalize fractional critic score",
+		"Always validate confidence_score bounds in internal/gate/reviewer.go",
+		now,
+	)
+	pOne := insertProp(
+		"adj:live-one-not-100",
+		"Keep confidence_score 1.0 fail-closed",
+		"Never escalate confidence_score 1.0 to 100 in internal/gate/reviewer.go",
+		now+1,
+	)
+
+	// Match the exact live failure shape: {"decisions":[{"confidence_score":0.97,...}, ...]}
+	rawReply := fmt.Sprintf(
+		"```json\n{\"decisions\":[{\"proposal_id\":%q,\"verdict\":\"approve\",\"confidence_score\":0.97,\"target_scope\":\"project:%s\",\"path_globs\":[\"internal/gate/**\"],\"anchor_tokens\":[\"ProposalAdjudicator\",\"internal/gate/reviewer.go\"],\"curated_content\":\"Always validate confidence_score bounds in internal/gate/reviewer.go\",\"rationale\":\"verified live fractional score\"},{\"proposal_id\":%q,\"verdict\":\"approve\",\"confidence_score\":1.0,\"target_scope\":\"project:%s\",\"path_globs\":[\"internal/gate/**\"],\"anchor_tokens\":[\"internal/gate/reviewer.go\"],\"curated_content\":\"Never escalate confidence_score 1.0 to 100 in internal/gate/reviewer.go\",\"rationale\":\"unit score must remain 1\"}]}\n```",
+		pFrac, projID, pOne, projID,
+	)
+
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(4, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	capPath := filepath.Join(base, "frac-capture.jsonl")
+	adjBin := writeMockEffortACP(t, base, "mock-frac-adj.sh", rawReply, capPath)
+	adj := &ProposalAdjudicator{
+		Manager: mgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID: "mock-frac-adj", EngineSpec: config.EngineSpec{Command: adjBin}, ModelID: "synth-critic", Effort: "medium",
+			WorktreePath: base, RuntimeDir: filepath.Join(base, "rt-frac"), SteerDir: filepath.Join(base, "steer-frac"),
+		},
+		Store: store, KnowledgeDir: knowledgeDir, LearningConfig: config.DefaultLearningConfig(), Clock: clock,
+	}
+
+	rep, err := adj.Adjudicate(ctx, projID)
+	if err != nil {
+		t.Fatalf("Adjudicate(fractional confidence_score): %v", err)
+	}
+	if rep.Inspected != 2 || rep.Applied != 1 || rep.Rejected != 1 || rep.DeferredHuman != 0 || rep.DeferredDirty != 0 || rep.OmittedByCritic != 0 {
+		t.Fatalf("unexpected AdjudicationReport: %+v", rep)
+	}
+	if len(rep.AppliedProposalIDs) != 1 || rep.AppliedProposalIDs[0] != pFrac {
+		t.Fatalf("AppliedProposalIDs = %v, want [%s]", rep.AppliedProposalIDs, pFrac)
+	}
+	if got := gitCommitCount(t, repoDir); got != commitsBefore+1 {
+		t.Fatalf("repoDir commits = %d, want %d", got, commitsBefore+1)
+	}
+
+	factsRaw, err := os.ReadFile(filepath.Join(repoDir, ".ace", "facts.md"))
+	if err != nil {
+		t.Fatalf("read .ace/facts.md: %v", err)
+	}
+	if !strings.Contains(string(factsRaw), "Always validate confidence_score bounds") {
+		t.Fatalf(".ace/facts.md missing applied fractional-score fact:\n%s", string(factsRaw))
+	}
+	if strings.Contains(string(factsRaw), "Never escalate confidence_score 1.0") {
+		t.Fatalf(".ace/facts.md unexpectedly contains rejected 1.0-score fact:\n%s", string(factsRaw))
+	}
+
+	gotFrac, err := store.GetKnowledgeProposal(ctx, pFrac)
+	if err != nil || gotFrac.Status != "applied" || gotFrac.CriticVerdict != "pass" || gotFrac.AdjudicatedBy != "auto_critic" {
+		t.Fatalf("pFrac proposal unexpected: %+v err=%v", gotFrac, err)
+	}
+	var recFrac adjudicationRecord
+	if err := json.Unmarshal([]byte(gotFrac.AdjudicationJSON), &recFrac); err != nil {
+		t.Fatalf("unmarshal pFrac adjudication_json: %v", err)
+	}
+	if recFrac.Outcome != "applied" || recFrac.Verdict != "approve" || recFrac.ConfidenceScore != 97 {
+		t.Fatalf("pFrac adjudication record = %+v, want outcome=applied verdict=approve confidence_score=97", recFrac)
+	}
+
+	gotOne, err := store.GetKnowledgeProposal(ctx, pOne)
+	if err != nil || gotOne.Status != "rejected" || gotOne.CriticVerdict != "fail" || gotOne.AdjudicatedBy != "auto_critic" {
+		t.Fatalf("pOne proposal unexpected: %+v err=%v", gotOne, err)
+	}
+	var recOne adjudicationRecord
+	if err := json.Unmarshal([]byte(gotOne.AdjudicationJSON), &recOne); err != nil {
+		t.Fatalf("unmarshal pOne adjudication_json: %v", err)
+	}
+	if recOne.Outcome != "reject" || recOne.Verdict != "approve" || recOne.ConfidenceScore != 1 || recOne.GuardReason != "fact_low_confidence_score" {
+		t.Fatalf("pOne adjudication record = %+v, want outcome=reject verdict=approve confidence_score=1 guard_reason=fact_low_confidence_score", recOne)
+	}
+
+	capRaw, err := os.ReadFile(capPath)
+	if err != nil {
+		t.Fatalf("read capture file: %v", err)
+	}
+	if !strings.Contains(string(capRaw), "Set confidence_score as an integer from 0 to 100") || !strings.Contains(string(capRaw), `\"confidence_score\":85`) {
+		t.Fatalf("captured prompt missing 0-100 integer instruction or confidence_score:85 example:\n%s", string(capRaw))
+	}
+}
