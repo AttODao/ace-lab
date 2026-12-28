@@ -3,6 +3,7 @@ package acp
 import (
 	"bytes"
 	"context"
+	"crypto/subtle"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -24,6 +25,10 @@ const PreToolUseIPCPath = "/internal/ipc/pre-tool-use"
 
 // SteerDrainedIPCPath is the Unix socket endpoint notified when mid-turn steer hooks drain queued steers.
 const SteerDrainedIPCPath = "/internal/ipc/steer-drained"
+
+// StopCheckIPCPath is the Unix socket endpoint queried by stop-hook to decide whether
+// a verification nudge should force the agent to continue before stopping.
+const StopCheckIPCPath = "/internal/ipc/stop-check"
 
 // maxHookBodyBytes caps incoming IPC hook JSON request bodies (1 MiB).
 const maxHookBodyBytes = 1 << 20
@@ -294,6 +299,9 @@ type PreToolUsePolicy struct {
 	Session              policy.SessionContext
 	NativeShellDenyFatal bool
 	DisableNativeTools   bool
+	DisableAllTools      bool
+	SkillsMountDir       string
+	OnSkillRead          func(skillSlug string)
 	AllowedToolNames     map[string]bool
 	AllowedToolPrefixes  []string
 	AllowedMCPServers    map[string]bool
@@ -303,6 +311,102 @@ type PreToolUsePolicy struct {
 type PreToolUseDecision struct {
 	Decision string `json:"decision"`
 	Reason   string `json:"reason,omitempty"`
+}
+
+func relWithinRoot(cleanRoot, cleanTarget string) (string, bool) {
+	if filepath.IsAbs(cleanRoot) != filepath.IsAbs(cleanTarget) {
+		return "", false
+	}
+	r, err := filepath.Rel(cleanRoot, cleanTarget)
+	if err != nil {
+		return "", false
+	}
+	slashed := filepath.ToSlash(r)
+	if slashed == "" || slashed == "." || slashed == ".." || strings.HasPrefix(slashed, "../") || strings.HasPrefix(slashed, "/") {
+		return "", false
+	}
+	return slashed, true
+}
+
+func extractSkillSlugUnderDir(rootDir, rawPath string, strictSkillFile bool) (string, bool) {
+	root := strings.TrimSpace(rootDir)
+	target := strings.TrimSpace(rawPath)
+	if root == "" || target == "" || strings.ContainsRune(root, 0) || strings.ContainsRune(target, 0) {
+		return "", false
+	}
+	cleanRoot := filepath.Clean(root)
+	cleanTarget := filepath.Clean(target)
+	if cleanRoot == "" || cleanRoot == "." || cleanRoot == "/" {
+		return "", false
+	}
+	rel, ok := relWithinRoot(cleanRoot, cleanTarget)
+	if !ok {
+		evalRoot, rerr := filepath.EvalSymlinks(cleanRoot)
+		evalTarget, terr := filepath.EvalSymlinks(cleanTarget)
+		if rerr != nil || terr != nil {
+			return "", false
+		}
+		rel, ok = relWithinRoot(filepath.Clean(evalRoot), filepath.Clean(evalTarget))
+		if !ok {
+			return "", false
+		}
+	}
+	parts := strings.Split(rel, "/")
+	if len(parts) < 2 {
+		return "", false
+	}
+	slug := parts[0]
+	if slug == "" || slug == "." || slug == ".." || strings.HasPrefix(slug, ".") || slug == "scripts" {
+		return "", false
+	}
+	if strictSkillFile {
+		isSkillMD := len(parts) == 2 && parts[1] == "SKILL.md"
+		isRefFile := len(parts) >= 3 && parts[1] == "references" && parts[len(parts)-1] != ""
+		if !isSkillMD && !isRefFile {
+			return "", false
+		}
+	}
+	return slug, true
+}
+
+func extractSkillReadPath(obj map[string]json.RawMessage) string {
+	return extractPreToolUseStringArg(obj,
+		"Path", "path",
+		"AbsolutePath", "absolute_path", "absolutePath",
+		"file_path", "filePath",
+		"TargetFile", "target_file", "targetFile",
+	)
+}
+
+func extractNestedMCPArgs(obj map[string]json.RawMessage) (map[string]json.RawMessage, bool) {
+	for _, k := range []string{"Arguments", "arguments", "Args", "args", "Input", "input"} {
+		if raw, ok := obj[k]; ok {
+			if inner, valid := parsePreToolUseArgsMap(raw); valid {
+				return inner, true
+			}
+		}
+	}
+	return nil, false
+}
+
+func maybeNotifySkillRead(pol PreToolUsePolicy, obj map[string]json.RawMessage) {
+	if pol.OnSkillRead == nil || len(obj) == 0 {
+		return
+	}
+	mountDir := strings.TrimSpace(pol.SkillsMountDir)
+	if mountDir == "" {
+		mountDir = strings.TrimSpace(pol.Session.SkillsMountDir)
+	}
+	if mountDir == "" {
+		return
+	}
+	rawPath := extractSkillReadPath(obj)
+	if rawPath == "" {
+		return
+	}
+	if slug, ok := extractSkillSlugUnderDir(mountDir, rawPath, true); ok {
+		pol.OnSkillRead(slug)
+	}
 }
 
 func isAllowedMCPServer(serverName string, pol PreToolUsePolicy) bool {
@@ -349,6 +453,13 @@ func extractPreToolUseStringArg(obj map[string]json.RawMessage, keys ...string) 
 // gates MCP resource tools and mutating subagents in ask_plan/read_only modes, and permits safe
 // orchestration and read-only native tools when native tools are enabled.
 func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePolicy) PreToolUseDecision {
+	if pol.DisableAllTools {
+		return PreToolUseDecision{
+			Decision: "deny",
+			Reason:   "tools disabled for isolated critic/adjudicator session",
+		}
+	}
+
 	name := req.effectiveToolName()
 
 	// Case A: MCP wrapper tools (call_mcp_tool / mcp_tool / use_mcp_tool) must unwrap and validate server+tool.
@@ -378,6 +489,11 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 		if serverName == strings.ToLower(DefaultMCPServerName) {
 			if len(pol.AllowedToolNames) > 0 {
 				if pol.AllowedToolNames[toolName] {
+					if toolName == "ace_read" {
+						if inner, valid := extractNestedMCPArgs(obj); valid {
+							maybeNotifySkillRead(pol, inner)
+						}
+					}
 					return PreToolUseDecision{Decision: "allow"}
 				}
 				return PreToolUseDecision{
@@ -386,6 +502,11 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 				}
 			}
 			if strings.HasPrefix(toolName, "ace_") && len(toolName) > len("ace_") {
+				if toolName == "ace_read" {
+					if inner, valid := extractNestedMCPArgs(obj); valid {
+						maybeNotifySkillRead(pol, inner)
+					}
+				}
 				return PreToolUseDecision{Decision: "allow"}
 			}
 			return PreToolUseDecision{
@@ -399,9 +520,19 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 	// Case B: Direct MCP tool name matching AllowedToolNames / ace_* / AllowedToolPrefixes.
 	if len(pol.AllowedToolNames) > 0 {
 		if name != "" && pol.AllowedToolNames[name] {
+			if name == "ace_read" {
+				if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
+					maybeNotifySkillRead(pol, obj)
+				}
+			}
 			return PreToolUseDecision{Decision: "allow"}
 		}
 	} else if strings.HasPrefix(name, "ace_") && len(name) > len("ace_") {
+		if name == "ace_read" {
+			if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
+				maybeNotifySkillRead(pol, obj)
+			}
+		}
 		return PreToolUseDecision{Decision: "allow"}
 	}
 	for _, pfx := range pol.AllowedToolPrefixes {
@@ -496,6 +627,11 @@ func EvaluatePreToolUseRequestWithPolicy(req PreToolUseRequest, pol PreToolUsePo
 			return PreToolUseDecision{
 				Decision: "deny",
 				Reason:   "Native tools disabled; use MCP ace_read.",
+			}
+		}
+		if name == "read_file" || name == "view_file" {
+			if obj, ok := parsePreToolUseArgsMap(req.effectiveToolArgs()); ok {
+				maybeNotifySkillRead(pol, obj)
 			}
 		}
 		return PreToolUseDecision{Decision: "allow"}
@@ -737,6 +873,162 @@ func NewSteerDrainedIPCHandlerWithResolver(
 			return
 		}
 	}
+}
+
+// StopCheckRequest is the JSON body accepted by POST /internal/ipc/stop-check.
+type StopCheckRequest struct {
+	SessionID         string `json:"session_id,omitempty"`
+	TerminationReason string `json:"termination_reason,omitempty"`
+	ExecutionNum      int    `json:"execution_num,omitempty"`
+}
+
+// StopCheckResponse is the JSON response emitted by POST /internal/ipc/stop-check.
+type StopCheckResponse struct {
+	Decision string `json:"decision,omitempty"`
+	Reason   string `json:"reason,omitempty"`
+}
+
+func authenticateStopCheckToken(authHeader, sessionID string, tokenLookup func(sessionID string) (string, bool)) int {
+	if strings.TrimSpace(authHeader) == "" {
+		return http.StatusUnauthorized
+	}
+	token, ok := strings.CutPrefix(authHeader, "Bearer ")
+	if !ok || strings.TrimSpace(token) == "" {
+		return http.StatusUnauthorized
+	}
+	if tokenLookup == nil || strings.TrimSpace(sessionID) == "" {
+		return http.StatusForbidden
+	}
+	expected, found := tokenLookup(sessionID)
+	if !found || strings.TrimSpace(expected) == "" {
+		return http.StatusForbidden
+	}
+	if subtle.ConstantTimeCompare([]byte(token), []byte(expected)) != 1 {
+		return http.StatusForbidden
+	}
+	return 0
+}
+
+// NewStopCheckIPCHandler serves POST /internal/ipc/stop-check with constant-time session bearer auth.
+func NewStopCheckIPCHandler(
+	tokenLookup func(sessionID string) (string, bool),
+	check func(sessionID string) (bool, string),
+) http.Handler {
+	return newStopCheckIPCHandlerWithResolver(nil, tokenLookup, check, nil)
+}
+
+func newStopCheckIPCHandlerWithResolver(
+	mcpSrv *mcp.Server,
+	tokenLookup func(sessionID string) (string, bool),
+	check func(sessionID string) (bool, string),
+	resolve func(acpSessionID string) (string, bool),
+) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		headerSID, conflict := mcp.ExtractIPCSessionID(r)
+		if conflict {
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "conflicting session identifiers")
+			return
+		}
+		authHeader := r.Header.Get("Authorization")
+		if strings.TrimSpace(authHeader) == "" {
+			writeIPCJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid IPC session bearer token")
+			return
+		}
+		if tok, ok := strings.CutPrefix(authHeader, "Bearer "); !ok || strings.TrimSpace(tok) == "" {
+			writeIPCJSONError(w, http.StatusUnauthorized, "unauthorized", "missing or invalid IPC session bearer token")
+			return
+		}
+
+		authenticated := false
+		if headerSID != "" {
+			var status int
+			if mcpSrv != nil {
+				status = mcpSrv.Authenticate(headerSID, authHeader)
+			} else {
+				status = authenticateStopCheckToken(authHeader, headerSID, tokenLookup)
+			}
+			if status != 0 {
+				code := "unauthorized"
+				if status == http.StatusForbidden {
+					code = "forbidden"
+				}
+				writeIPCJSONError(w, status, code, "missing or invalid IPC session bearer token")
+				return
+			}
+			authenticated = true
+		}
+
+		r.Body = http.MaxBytesReader(w, r.Body, maxHookBodyBytes)
+		var wire struct {
+			StopCheckRequest
+			SessionIDAlt         string `json:"sessionId,omitempty"`
+			ConversationID       string `json:"conversationId,omitempty"`
+			ConversationIDAlt    string `json:"conversation_id,omitempty"`
+			TerminationReasonAlt string `json:"terminationReason,omitempty"`
+			ExecutionNumAlt      int    `json:"executionNum,omitempty"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&wire); err != nil {
+			var maxErr *http.MaxBytesError
+			if errors.As(err, &maxErr) {
+				writeIPCJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
+				return
+			}
+			writeIPCJSONError(w, http.StatusBadRequest, "bad_request", "invalid stop-check JSON: "+err.Error())
+			return
+		}
+		var bodySID string
+		for _, cand := range []string{wire.SessionID, wire.SessionIDAlt, wire.ConversationID, wire.ConversationIDAlt} {
+			if trimmed := strings.TrimSpace(cand); trimmed != "" {
+				bodySID = trimmed
+				break
+			}
+		}
+
+		if !authenticated {
+			if bodySID == "" {
+				writeIPCJSONError(w, http.StatusForbidden, "forbidden", "unknown session")
+				return
+			}
+			var status int
+			if mcpSrv != nil {
+				status = mcpSrv.Authenticate(bodySID, authHeader)
+			} else {
+				status = authenticateStopCheckToken(authHeader, bodySID, tokenLookup)
+			}
+			if status != 0 {
+				code := "unauthorized"
+				if status == http.StatusForbidden {
+					code = "forbidden"
+				}
+				writeIPCJSONError(w, status, code, "missing or invalid IPC session bearer token")
+				return
+			}
+		}
+
+		baseSID := headerSID
+		if baseSID == "" {
+			baseSID = bodySID
+		}
+		targetSessionID := resolveIPCSessionID(baseSID, bodySID, resolve)
+		if targetSessionID == "" {
+			writeIPCJSONError(w, http.StatusForbidden, "forbidden", "unknown session")
+			return
+		}
+
+		resp := StopCheckResponse{Decision: "allow"}
+		if check != nil {
+			if nudge, reason := check(targetSessionID); nudge {
+				resp = StopCheckResponse{
+					Decision: "continue",
+					Reason:   reason,
+				}
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		if err := json.NewEncoder(w).Encode(resp); err != nil {
+			return
+		}
+	})
 }
 
 func writePreToolUseDecision(stdout io.Writer, d PreToolUseDecision) error {
