@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -5460,5 +5461,264 @@ func TestSleepTimeConsolidationBoundedMultiBatchAdjudication(t *testing.T) {
 	noopPrompts := strings.Count(string(noopRaw), `"method":"session/prompt"`)
 	if noopPrompts != 1 {
 		t.Fatalf("empty-critic adjudicator calls = %d, want 1", noopPrompts)
+	}
+}
+
+func TestParseAdjudicationDecisionsProseWrappedAndStrictRejection(t *testing.T) {
+	t.Run("preamble_fenced_json_and_epilogue", func(t *testing.T) {
+		raw := strings.Join([]string{
+			"I evaluated the pending proposals against the active knowledge ledger.",
+			"```json",
+			`{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":91,"rationale":"verified invariant"}]}`,
+			"```",
+			"Let me know if you need any additional details.",
+		}, "\n")
+		got, err := parseAdjudicationDecisions(raw)
+		if err != nil {
+			t.Fatalf("parseAdjudicationDecisions(fenced prose): %v", err)
+		}
+		if len(got) != 1 || got[0].ProposalID != "p-1" || got[0].Verdict != "approve" || got[0].ConfidenceScore != 91 || got[0].Rationale != "verified invariant" {
+			t.Fatalf("unexpected parsed decisions: %+v", got)
+		}
+	})
+
+	t.Run("preamble_plain_fence_array_and_epilogue", func(t *testing.T) {
+		raw := "Summary before block:\n```\n[{\"proposal_id\":\"p-arr\",\"verdict\":\"reject\",\"confidence_score\":80,\"rationale\":\"duplicate\"}]\n```\nDone."
+		got, err := parseAdjudicationDecisions(raw)
+		if err != nil {
+			t.Fatalf("parseAdjudicationDecisions(plain fence array): %v", err)
+		}
+		if len(got) != 1 || got[0].ProposalID != "p-arr" || got[0].Verdict != "reject" || got[0].ConfidenceScore != 80 {
+			t.Fatalf("unexpected parsed array decisions: %+v", got)
+		}
+	})
+
+	t.Run("preamble_bare_json_with_escaped_quotes_and_braces", func(t *testing.T) {
+		raw := "Reviewed [1/2] pending entries:\n" +
+			`{"decisions":[{"proposal_id":"p-esc","verdict":"approve","confidence_score":88,"curated_content":"Keep \"balanced } ] \\\"quotes\\\"\" intact","rationale":"escape test \"} ok\""}]}` +
+			"\nAll checks complete."
+		got, err := parseAdjudicationDecisions(raw)
+		if err != nil {
+			t.Fatalf("parseAdjudicationDecisions(bare json with escapes): %v", err)
+		}
+		if len(got) != 1 || got[0].ProposalID != "p-esc" || got[0].Verdict != "approve" || got[0].ConfidenceScore != 88 {
+			t.Fatalf("unexpected parsed bare decisions: %+v", got)
+		}
+		if got[0].CuratedContent != `Keep "balanced } ] \"quotes\"" intact` {
+			t.Fatalf("curated_content mismatch: got %q", got[0].CuratedContent)
+		}
+		if got[0].Rationale != `escape test "} ok"` {
+			t.Fatalf("rationale mismatch: got %q", got[0].Rationale)
+		}
+	})
+
+	t.Run("preamble_single_decision_object", func(t *testing.T) {
+		raw := "Single verdict:\n{\"proposal_id\":\"p-single\",\"verdict\":\"defer_human\",\"confidence_score\":70,\"rationale\":\"needs owner\"}\nEnd."
+		got, err := parseAdjudicationDecisions(raw)
+		if err != nil {
+			t.Fatalf("parseAdjudicationDecisions(single decision): %v", err)
+		}
+		if len(got) != 1 || got[0].ProposalID != "p-single" || got[0].Verdict != "defer_human" {
+			t.Fatalf("unexpected single decision: %+v", got)
+		}
+	})
+
+	t.Run("bare_json_with_newline_epilogue", func(t *testing.T) {
+		raw := "{\"decisions\":[{\"proposal_id\":\"p-epi\",\"verdict\":\"approve\",\"confidence_score\":90,\"rationale\":\"solid\"}]}\n\nSummary: approved 1 proposal."
+		got, err := parseAdjudicationDecisions(raw)
+		if err != nil {
+			t.Fatalf("parseAdjudicationDecisions(bare json with newline epilogue): %v", err)
+		}
+		if len(got) != 1 || got[0].ProposalID != "p-epi" || got[0].Verdict != "approve" {
+			t.Fatalf("unexpected bare+epilogue decisions: %+v", got)
+		}
+	})
+
+	t.Run("strict_rejections_and_sanitized_preview", func(t *testing.T) {
+		secretToken := "sk-supersecret1234567890abcdef"
+		cases := []struct {
+			name string
+			raw  string
+		}{
+			{
+				name: "empty",
+				raw:  "   \n\t  ",
+			},
+			{
+				name: "plain_non_json_prose",
+				raw:  "I reviewed the proposals and found no actionable changes to apply today.",
+			},
+			{
+				name: "unknown_field_bare",
+				raw:  `{"decisions":[{"proposal_id":"p-1","verdict":"approve","confidence_score":90,"unexpected_field":true}]}`,
+			},
+			{
+				name: "unknown_field_in_fenced_prose",
+				raw:  "Here is the output:\n```json\n{\"decisions\":[{\"proposal_id\":\"p-1\",\"verdict\":\"approve\",\"bogus\":1}]}\n```\nThanks.",
+			},
+			{
+				name: "unknown_field_in_bare_prose",
+				raw:  "Here is the output:\n{\"decisions\":[{\"proposal_id\":\"p-1\",\"verdict\":\"approve\",\"bogus\":1}]}\nThanks.",
+			},
+			{
+				name: "unknown_top_level_field",
+				raw:  "Here is the output:\n{\"decisions\":[{\"proposal_id\":\"p-1\",\"verdict\":\"approve\"}],\"extra_top\":1}\nThanks.",
+			},
+			{
+				name: "trailing_garbage_inside_fence",
+				raw:  "Result:\n```json\n{\"decisions\":[{\"proposal_id\":\"p-1\",\"verdict\":\"approve\"}]} trailing_garbage\n```\nDone.",
+			},
+			{
+				name: "trailing_same_line_garbage_after_bare_json",
+				raw:  `{"decisions":[{"proposal_id":"p-1","verdict":"approve"}]} trailing_garbage`,
+			},
+			{
+				name: "trailing_json_object_after_bare_json",
+				raw:  `{"decisions":[{"proposal_id":"p-1","verdict":"approve"}]} {"extra":1}`,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				got, err := parseAdjudicationDecisions(tc.raw)
+				if !errors.Is(err, ErrInvalidAdjudicationResponse) {
+					t.Fatalf("%s: got (%+v, %v), want ErrInvalidAdjudicationResponse", tc.name, got, err)
+				}
+			})
+		}
+
+		longSecretProse := "Unable to produce JSON because Authorization: Bearer " + secretToken + " failed while checking " + strings.Repeat("diagnostics ", 30)
+		got, err := parseAdjudicationDecisions(longSecretProse)
+		if !errors.Is(err, ErrInvalidAdjudicationResponse) {
+			t.Fatalf("secret prose: got (%+v, %v), want ErrInvalidAdjudicationResponse", got, err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, secretToken) {
+			t.Fatalf("error preview leaked secret token: %q", msg)
+		}
+		if !strings.Contains(msg, "[REDACTED]") || !strings.Contains(msg, "...") {
+			t.Fatalf("error preview missing redaction or truncation marker: %q", msg)
+		}
+	})
+}
+
+func TestSleepTimeConsolidationMaxAdjudicateBatchesLimit(t *testing.T) {
+	for _, tc := range []struct {
+		in   int
+		want int
+	}{
+		{in: -5, want: maxConsolidationAdjudicateBatches},
+		{in: 0, want: maxConsolidationAdjudicateBatches},
+		{in: 1, want: 1},
+		{in: 5, want: 5},
+		{in: 12, want: 12},
+		{in: 20, want: maxConsolidationAdjudicateBatchesCap},
+		{in: 99, want: maxConsolidationAdjudicateBatchesCap},
+	} {
+		if got := resolveMaxConsolidationAdjudicateBatches(tc.in); got != tc.want {
+			t.Fatalf("resolveMaxConsolidationAdjudicateBatches(%d) = %d, want %d", tc.in, got, tc.want)
+		}
+	}
+
+	clock := config.NewFakeClock(time.Date(2026, 7, 8, 10, 0, 0, 0, time.UTC))
+	base, store, _, _, _ := setupGateEnv(t, clock)
+	ctx := context.Background()
+	now := clock.Now().Unix()
+
+	knowledgeDir := filepath.Join(base, "knowledge-maxbatch")
+	if err := os.MkdirAll(knowledgeDir, 0o700); err != nil {
+		t.Fatalf("mkdir knowledgeDir: %v", err)
+	}
+
+	var decisions []AdjudicationDecision
+	for i := 0; i < 12; i++ {
+		ins, id, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			SourceKind:      "manual_reflect",
+			SourceDedupKey:  fmt.Sprintf("maxbatch-prop-%02d", i),
+			Dimension:       "DOM",
+			TargetKind:      "fact",
+			TargetPath:      knowledge.GlobalFactsFileName,
+			Title:           fmt.Sprintf("Pending maxbatch proposal %02d", i),
+			Lesson:          fmt.Sprintf("Redundant maxbatch observation %02d", i),
+			Confidence:      "medium",
+			ProposedContent: fmt.Sprintf("Redundant maxbatch observation %02d", i),
+			LintStatus:      "passed",
+			LintReport:      "ok",
+			CriticVerdict:   "pending",
+			Status:          "pending",
+			CreatedAt:       now + int64(i),
+		})
+		if err != nil || !ins {
+			t.Fatalf("InsertKnowledgeProposal %d: ins=%v err=%v", i, ins, err)
+		}
+		decisions = append(decisions, AdjudicationDecision{
+			ProposalID:      id,
+			Verdict:         "reject",
+			ConfidenceScore: 86,
+			Rationale:       "duplicate observation",
+		})
+	}
+	payload, err := json.Marshal(map[string]any{"decisions": decisions})
+	if err != nil {
+		t.Fatalf("marshal decisions: %v", err)
+	}
+
+	mgr := acp.NewWorkerManager(acp.WithStore(store), acp.WithClock(clock), acp.WithManagerLimits(4, 0, 0, 0, 0))
+	t.Cleanup(func() { mgr.Shutdown(context.Background()) })
+
+	capPath := filepath.Join(base, "maxbatch-capture.jsonl")
+	proseWrappedReply := "Reviewed batch of proposals:\n```json\n" + string(payload) + "\n```\nEnd of review."
+	adjBin := writeMockEffortACP(t, base, "mock-maxbatch-adj.sh", proseWrappedReply, capPath)
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AutoAdjudicate = true
+	lcfg.AutoMacroSynthesis = false
+	adj := &ProposalAdjudicator{
+		Manager: mgr,
+		BaseCfg: acp.SessionConfig{
+			EngineID: "mock-maxbatch-adj", EngineSpec: config.EngineSpec{Command: adjBin}, ModelID: "synth-critic", Effort: "medium",
+			WorktreePath: base, RuntimeDir: filepath.Join(base, "rt-maxbatch"), SteerDir: filepath.Join(base, "steer-maxbatch"),
+		},
+		Store: store, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock,
+	}
+
+	var logBuf bytes.Buffer
+	origLogOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origLogOut) })
+
+	rep, err := RunSleepTimeConsolidation(ctx, ConsolidationDeps{
+		Store: store, Adjudicator: adj, KnowledgeDir: knowledgeDir, LearningConfig: lcfg, Clock: clock,
+	}, ConsolidationRequest{
+		DryRun:               false,
+		MaxAdjudicateBatches: 1,
+	})
+	log.SetOutput(origLogOut)
+	if err != nil {
+		t.Fatalf("RunSleepTimeConsolidation(MaxAdjudicateBatches=1): %v", err)
+	}
+
+	if rep.Adjudication.Inspected != DefaultMaxAdjudicateBatch || rep.Adjudication.Rejected != DefaultMaxAdjudicateBatch ||
+		rep.Adjudication.Applied != 0 || rep.Adjudication.DeferredHuman != 0 || rep.Adjudication.DeferredDirty != 0 || rep.Adjudication.OmittedByCritic != 0 {
+		t.Fatalf("unexpected AdjudicationReport for MaxAdjudicateBatches=1: %+v", rep.Adjudication)
+	}
+
+	capRaw, err := os.ReadFile(capPath)
+	if err != nil {
+		t.Fatalf("read maxbatch capture: %v", err)
+	}
+	if promptCount := strings.Count(string(capRaw), `"method":"session/prompt"`); promptCount != 1 {
+		t.Fatalf("adjudicator promptCount = %d, want 1", promptCount)
+	}
+
+	remaining, err := store.ListUnadjudicatedProposals(ctx, "", 50, now)
+	if err != nil {
+		t.Fatalf("ListUnadjudicatedProposals: %v", err)
+	}
+	if len(remaining) != 2 {
+		t.Fatalf("remaining unadjudicated proposals = %d, want 2", len(remaining))
+	}
+
+	wantLog := "gate: consolidation adjudicate batch 1/1 inspected=10 applied=0 rejected=10 deferred_human=0 deferred_dirty=0 omitted=0"
+	if !strings.Contains(logBuf.String(), wantLog) {
+		t.Fatalf("consolidation batch log = %q, want substring %q", logBuf.String(), wantLog)
 	}
 }

@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log"
 	"os"
 	"path"
 	"path/filepath"
@@ -5016,14 +5017,28 @@ type ConsolidationDeps struct {
 
 // ConsolidationRequest configures one RunSleepTimeConsolidation run.
 type ConsolidationRequest struct {
-	ProjectID    string
-	RepoRoot     string
-	SinceUnix    int64
-	MaxProposals int
-	DryRun       bool
+	ProjectID            string
+	RepoRoot             string
+	SinceUnix            int64
+	MaxProposals         int
+	MaxAdjudicateBatches int
+	DryRun               bool
 }
 
-const maxConsolidationAdjudicateBatches = 5
+const (
+	maxConsolidationAdjudicateBatches    = 5
+	maxConsolidationAdjudicateBatchesCap = 20
+)
+
+func resolveMaxConsolidationAdjudicateBatches(requested int) int {
+	if requested <= 0 {
+		return maxConsolidationAdjudicateBatches
+	}
+	if requested > maxConsolidationAdjudicateBatchesCap {
+		return maxConsolidationAdjudicateBatchesCap
+	}
+	return requested
+}
 
 // ConsolidationReport summarizes all 4 phases of RunSleepTimeConsolidation.
 type ConsolidationReport struct {
@@ -5209,7 +5224,8 @@ func RunSleepTimeConsolidation(
 		if batchLimit <= 0 {
 			batchLimit = DefaultMaxAdjudicateBatch
 		}
-		for batchIdx := 0; batchIdx < maxConsolidationAdjudicateBatches; batchIdx++ {
+		maxBatches := resolveMaxConsolidationAdjudicateBatches(req.MaxAdjudicateBatches)
+		for batchIdx := 0; batchIdx < maxBatches; batchIdx++ {
 			adjRep, aerr := deps.Adjudicator.Adjudicate(ctx, projectID)
 			if aerr != nil {
 				return report, aerr
@@ -5226,6 +5242,12 @@ func RunSleepTimeConsolidation(
 			report.Adjudication.DeferredDirty += adjRep.DeferredDirty
 			report.Adjudication.OmittedByCritic += adjRep.OmittedByCritic
 			report.Adjudication.AppliedProposalIDs = append(report.Adjudication.AppliedProposalIDs, adjRep.AppliedProposalIDs...)
+			if adjRep.Inspected > 0 {
+				log.Printf(
+					"gate: consolidation adjudicate batch %d/%d inspected=%d applied=%d rejected=%d deferred_human=%d deferred_dirty=%d omitted=%d",
+					batchIdx+1, maxBatches, adjRep.Inspected, adjRep.Applied, adjRep.Rejected, adjRep.DeferredHuman, adjRep.DeferredDirty, adjRep.OmittedByCritic,
+				)
+			}
 
 			progress := adjRep.Applied + adjRep.Revived + adjRep.Superseded + adjRep.Rejected + adjRep.DeferredHuman + adjRep.DeferredDirty
 			if adjRep.Inspected == 0 || adjRep.Inspected < batchLimit || progress == 0 || adjRep.OmittedByCritic >= adjRep.Inspected {
