@@ -17,6 +17,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/quota"
 )
 
 // handleHandoffReply enforces the exact 5-step security sequence:
@@ -399,27 +400,29 @@ func (s *Server) dispatchHandoffReplyTurn(
 
 	if s.quota != nil {
 		if _, qerr := s.quota.CheckBeforeTurn(ctx, row.EngineID, row.ModelID); qerr != nil {
-			// B5 ordering: persist attention_state='errored' BEFORE publishing the error event.
-			if _, uerr := s.store.Writer().ExecContext(ctx,
-				`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'blocked', 'archived');`,
-				procutil.TruncateUTF8Bytes(qerr.Error(), 512), nowUnix, row.ID,
-			); uerr != nil {
-				s.reportErr(uerr)
+			if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
+				// B5 ordering: persist attention_state='errored' BEFORE publishing the error event.
+				if _, uerr := s.store.Writer().ExecContext(ctx,
+					`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state NOT IN ('running', 'waiting_exec', 'blocked', 'archived');`,
+					procutil.TruncateUTF8Bytes(qerr.Error(), 512), nowUnix, row.ID,
+				); uerr != nil {
+					s.reportErr(uerr)
+				}
+				recordReplyEvents(row.TurnCount)
+				if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
+					SessionID:   row.ID,
+					TurnSeq:     row.TurnCount,
+					Layer:       1,
+					Kind:        "error",
+					SummaryText: qerr.Error(),
+					CreatedAt:   nowUnix,
+				}); eerr != nil {
+					s.reportErr(eerr)
+				}
+				resp["dispatched"] = false
+				resp["dispatch_error"] = qerr.Error()
+				return
 			}
-			recordReplyEvents(row.TurnCount)
-			if _, eerr := s.recordAndPublishEvent(ctx, db.EventRecord{
-				SessionID:   row.ID,
-				TurnSeq:     row.TurnCount,
-				Layer:       1,
-				Kind:        "error",
-				SummaryText: qerr.Error(),
-				CreatedAt:   nowUnix,
-			}); eerr != nil {
-				s.reportErr(eerr)
-			}
-			resp["dispatched"] = false
-			resp["dispatch_error"] = qerr.Error()
-			return
 		}
 	}
 

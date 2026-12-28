@@ -585,8 +585,10 @@ func (s *Server) handleCreateSession(w http.ResponseWriter, r *http.Request) {
 	// Validate quota BEFORE creating any DB rows or scratch directories (S9 hygiene).
 	if hasInitMsg && s.quota != nil {
 		if _, qerr := s.quota.CheckBeforeTurn(ctx, engineID, modelID); qerr != nil {
-			writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
-			return
+			if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
+				writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
+				return
+			}
 		}
 	}
 

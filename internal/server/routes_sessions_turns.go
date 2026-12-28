@@ -28,6 +28,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/policy"
 	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/quota"
 	"github.com/oklog/ulid/v2"
 )
 
@@ -287,8 +288,10 @@ func (s *Server) handlePostMessage(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.quota != nil {
 		if _, qerr := s.quota.CheckBeforeTurn(ctx, row.EngineID, row.ModelID); qerr != nil {
-			writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
-			return
+			if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
+				writeJSONError(w, http.StatusTooManyRequests, "quota_exhausted", qerr.Error())
+				return
+			}
 		}
 	}
 
@@ -991,35 +994,37 @@ func (s *Server) tryDrainPromptQueue(ctx context.Context, sessionID string, quot
 	}
 	if !quotaAlreadyChecked && s.quota != nil {
 		if _, qerr := s.quota.CheckBeforeTurn(ctx, curRow.EngineID, curRow.ModelID); qerr != nil {
-			var remaining int
-			if cerr := s.store.Reader().QueryRowContext(context.Background(),
-				`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sessionID,
-			).Scan(&remaining); cerr != nil {
-				s.reportErr(cerr)
+			if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
+				var remaining int
+				if cerr := s.store.Reader().QueryRowContext(context.Background(),
+					`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sessionID,
+				).Scan(&remaining); cerr != nil {
+					s.reportErr(cerr)
+					return
+				}
+				if remaining == 0 {
+					return
+				}
+				nowUnix := s.clock.Now().Unix()
+				summary := procutil.TruncateUTF8Bytes(qerr.Error(), 512)
+				if _, uerr := s.store.Writer().ExecContext(context.Background(),
+					`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state IN ('idle', 'errored', 'handoff');`,
+					summary, nowUnix, sessionID,
+				); uerr != nil {
+					s.reportErr(uerr)
+				}
+				if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+					SessionID:   sessionID,
+					TurnSeq:     curRow.TurnCount,
+					Layer:       1,
+					Kind:        "error",
+					SummaryText: qerr.Error(),
+					CreatedAt:   nowUnix,
+				}); eerr != nil {
+					s.reportErr(eerr)
+				}
 				return
 			}
-			if remaining == 0 {
-				return
-			}
-			nowUnix := s.clock.Now().Unix()
-			summary := procutil.TruncateUTF8Bytes(qerr.Error(), 512)
-			if _, uerr := s.store.Writer().ExecContext(context.Background(),
-				`UPDATE sessions SET attention_state = 'errored', attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state IN ('idle', 'errored', 'handoff');`,
-				summary, nowUnix, sessionID,
-			); uerr != nil {
-				s.reportErr(uerr)
-			}
-			if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
-				SessionID:   sessionID,
-				TurnSeq:     curRow.TurnCount,
-				Layer:       1,
-				Kind:        "error",
-				SummaryText: qerr.Error(),
-				CreatedAt:   nowUnix,
-			}); eerr != nil {
-				s.reportErr(eerr)
-			}
-			return
 		}
 	}
 
@@ -2219,28 +2224,30 @@ func (s *Server) finishOrDequeueNextTurn(
 				if turnCtx.Err() != nil {
 					return 0, "", nil, false
 				}
-				// B2: Re-verify prompt_queue is still non-empty before marking errored.
-				var remaining int
-				if cerr := s.store.Reader().QueryRowContext(context.Background(),
-					`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sessionID,
-				).Scan(&remaining); cerr != nil {
-					s.reportErr(cerr)
-				} else if remaining == 0 {
-					continue
+				if !s.cfg.Quota.WaitOnExhaustion || !quota.IsWaitableExhaustion(qerr) {
+					// B2: Re-verify prompt_queue is still non-empty before marking errored.
+					var remaining int
+					if cerr := s.store.Reader().QueryRowContext(context.Background(),
+						`SELECT COUNT(*) FROM prompt_queue WHERE session_id = ?;`, sessionID,
+					).Scan(&remaining); cerr != nil {
+						s.reportErr(cerr)
+					} else if remaining == 0 {
+						continue
+					}
+					// B5: Commit errored state BEFORE publishing error event.
+					s.markSessionErrored(sessionID, qerr.Error())
+					if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
+						SessionID:   sessionID,
+						TurnSeq:     curTurn,
+						Layer:       1,
+						Kind:        "error",
+						SummaryText: qerr.Error(),
+						CreatedAt:   s.clock.Now().Unix(),
+					}); eerr != nil {
+						s.reportErr(eerr)
+					}
+					return 0, "", nil, false
 				}
-				// B5: Commit errored state BEFORE publishing error event.
-				s.markSessionErrored(sessionID, qerr.Error())
-				if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
-					SessionID:   sessionID,
-					TurnSeq:     curTurn,
-					Layer:       1,
-					Kind:        "error",
-					SummaryText: qerr.Error(),
-					CreatedAt:   s.clock.Now().Unix(),
-				}); eerr != nil {
-					s.reportErr(eerr)
-				}
-				return 0, "", nil, false
 			}
 		}
 
