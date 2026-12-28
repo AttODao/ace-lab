@@ -449,7 +449,7 @@ func (s *Store) OpenReader(relPath, compression string) (io.ReadCloser, error) {
 	case CompressionNone, "":
 		return &blobReadCloser{r: f, f: f, relPath: relPath}, nil
 	case CompressionZstd:
-		zr, zerr := zstd.NewReader(f)
+		zr, zerr := zstd.NewReader(f, zstd.WithDecoderConcurrency(1))
 		if zerr != nil {
 			cerr := f.Close()
 			return nil, errors.Join(fmt.Errorf("blobs: init zstd reader: %w", zerr), cerr)
