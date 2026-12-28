@@ -41,6 +41,7 @@ type WorkerCallbacks struct {
 	OnQuestions     func(req QuestionsRequest) QuestionsResponse
 	OnWatchdogArmed func()
 	OnWatchdogTick  func(elapsed, remaining time.Duration)
+	OnExit          func()
 	Unattended      bool
 }
 
@@ -119,8 +120,9 @@ type Worker struct {
 	waitDone   chan struct{}
 	cbWG       sync.WaitGroup
 
-	killOnce sync.Once
-	killed   atomic.Bool
+	killOnce         sync.Once
+	killed           atomic.Bool
+	exitNotifiedOnce sync.Once
 
 	exitErrMu sync.Mutex
 	exitErr   error
@@ -379,6 +381,7 @@ func (w *Worker) waitProcess() {
 	w.writeMu.Lock()
 	w.stdinClosed = true
 	w.writeMu.Unlock()
+	w.notifyExitOnce()
 }
 
 // ExitError returns the subprocess exit error once WaitDone is closed.
@@ -417,10 +420,21 @@ func (w *Worker) closeStdinOnce() {
 	}
 }
 
+func (w *Worker) notifyExitOnce() {
+	if w == nil {
+		return
+	}
+	w.exitNotifiedOnce.Do(func() {
+		if w.callbacks.OnExit != nil {
+			w.callbacks.OnExit()
+		}
+	})
+}
+
 func (w *Worker) failAllPending(err error) {
 	w.pendingMu.Lock()
-	defer w.pendingMu.Unlock()
 	if w.closed {
+		w.pendingMu.Unlock()
 		return
 	}
 	w.closed = true
@@ -429,6 +443,8 @@ func (w *Worker) failAllPending(err error) {
 		delete(w.pending, id)
 		close(pc.ch)
 	}
+	w.pendingMu.Unlock()
+	w.notifyExitOnce()
 }
 
 // KillWorkerGroup executes the bounded <= 2.0s teardown sequence:
