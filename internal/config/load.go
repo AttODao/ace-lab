@@ -310,6 +310,9 @@ type rawQuotaConfig struct {
 	ProbeCommand        []string            `toml:"probe_command"`
 	ProbeTimeoutS       *int                `toml:"probe_timeout_s"`
 	ProbeCacheTTLS      *int                `toml:"probe_cache_ttl_s"`
+	WaitOnExhaustion    *bool               `toml:"wait_on_exhaustion"`
+	WaitPollIntervalS   *int                `toml:"wait_poll_interval_s"`
+	MaxWaitS            *int                `toml:"max_wait_s"`
 	GroupMap            map[string]string   `toml:"group_map"`
 	BucketModelGlobs    map[string][]string `toml:"bucket_model_globs"`
 }
@@ -504,7 +507,7 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 		},
 		Quota: QuotaConfig{
 			Mode:                quotaMode,
-			MinRemainingRatio:   floatOr(r.Quota.MinRemainingRatio, 0.05),
+			MinRemainingRatio:   floatOr(r.Quota.MinRemainingRatio, 0.0),
 			WarnRemainingRatio:  floatOr(r.Quota.WarnRemainingRatio, 0.30),
 			DailyTokenLimit:     r.Quota.DailyTokenLimit,
 			MonthlyTokenLimit:   r.Quota.MonthlyTokenLimit,
@@ -514,6 +517,9 @@ func (r *rawDaemonConfig) toDaemonConfig(meta toml.MetaData, applyDefaultGroupMa
 			ProbeCommand:        append([]string(nil), r.Quota.ProbeCommand...),
 			ProbeTimeoutS:       intOr(r.Quota.ProbeTimeoutS, 10),
 			ProbeCacheTTLS:      intOr(r.Quota.ProbeCacheTTLS, 30),
+			WaitOnExhaustion:    boolOr(r.Quota.WaitOnExhaustion, true),
+			WaitPollIntervalS:   intOr(r.Quota.WaitPollIntervalS, 60),
+			MaxWaitS:            intOr(r.Quota.MaxWaitS, 0),
 			GroupMap:            groupMap,
 			BucketModelGlobs:    r.Quota.BucketModelGlobs,
 		},

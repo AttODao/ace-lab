@@ -327,8 +327,8 @@ func validateQuotaConfig(q QuotaConfig) error {
 	default:
 		return fmt.Errorf("%w: quota.mode %q invalid", ErrInvalidConfig, q.Mode)
 	}
-	if math.IsNaN(q.MinRemainingRatio) || math.IsInf(q.MinRemainingRatio, 0) || q.MinRemainingRatio <= 0.0 || q.MinRemainingRatio > 0.5 {
-		return fmt.Errorf("%w: quota.min_remaining_ratio must be in (0.0, 0.5], got %v", ErrInvalidConfig, q.MinRemainingRatio)
+	if math.IsNaN(q.MinRemainingRatio) || math.IsInf(q.MinRemainingRatio, 0) || q.MinRemainingRatio < 0.0 || q.MinRemainingRatio > 0.5 {
+		return fmt.Errorf("%w: quota.min_remaining_ratio must be in [0.0, 0.5], got %v", ErrInvalidConfig, q.MinRemainingRatio)
 	}
 	if math.IsNaN(q.WarnRemainingRatio) || math.IsInf(q.WarnRemainingRatio, 0) || q.WarnRemainingRatio < q.MinRemainingRatio || q.WarnRemainingRatio > 1.0 {
 		return fmt.Errorf("%w: quota.warn_remaining_ratio must be in [min_remaining_ratio, 1.0], got %v", ErrInvalidConfig, q.WarnRemainingRatio)
@@ -348,6 +348,12 @@ func validateQuotaConfig(q QuotaConfig) error {
 	}
 	if q.ProbeCacheTTLS < 0 {
 		return fmt.Errorf("%w: quota.probe_cache_ttl_s must be >= 0, got %d", ErrInvalidConfig, q.ProbeCacheTTLS)
+	}
+	if q.WaitPollIntervalS < 0 || q.WaitPollIntervalS > 3600 {
+		return fmt.Errorf("%w: quota.wait_poll_interval_s must be in 0..3600, got %d", ErrInvalidConfig, q.WaitPollIntervalS)
+	}
+	if q.MaxWaitS < 0 {
+		return fmt.Errorf("%w: quota.max_wait_s must be >= 0, got %d", ErrInvalidConfig, q.MaxWaitS)
 	}
 	if q.Mode == "command" && (len(q.ProbeCommand) == 0 || strings.TrimSpace(q.ProbeCommand[0]) == "") {
 		return fmt.Errorf("%w: quota.probe_command required when quota.mode == \"command\"", ErrInvalidConfig)

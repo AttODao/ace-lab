@@ -284,36 +284,39 @@ func createTestArchiveDB(t *testing.T, path string) {
 }
 
 type envConfig struct {
-	withArchive        bool
-	withWebhookSec     bool
-	emptyWebhookSec    bool
-	quotaGuard         quota.Guard
-	streamBufSize      int
-	streamWriteTO      time.Duration
-	onReplayHook       func()
-	onStreamSubscribed func()
-	onACPUpdate        func(sessionID string, ev acp.UpdateEvent)
-	authToken          string
-	disallowModels     []string
-	supportsSteer      bool
-	supportsPreToolUse bool
-	withFlowBackend    gate.ExecutionBackend
-	reviewer           gate.Reviewer
-	withFakeACP        bool
-	bindIPC            bool
-	nilMCP             bool
-	noProjects         bool
-	staticFS           fs.FS
-	models             []config.ModelCatalogEntry
-	engAEnv            map[string]string
-	extraProfiles      map[string]config.ModelBehaviorProfile
-	replaceProfiles    bool
-	roles              map[config.RoleID]config.RoleBinding
-	optionalProfiles   map[string]config.RoleBinding
-	middleware         []config.MiddlewareSpec
-	scheduledJobs      []config.ScheduledJobConfig
-	staleTerms         []string
-	taskRunner         func(ctx context.Context, job config.ScheduledJobConfig) (int, string, error)
+	withArchive           bool
+	withWebhookSec        bool
+	emptyWebhookSec       bool
+	quotaGuard            quota.Guard
+	quotaWaitOnExhaustion bool
+	quotaWaitSleep        func(ctx context.Context, d time.Duration) error
+	quotaWaitCallback     func(sessionID string, st quota.Status, nextCheck time.Time, attempt int)
+	streamBufSize         int
+	streamWriteTO         time.Duration
+	onReplayHook          func()
+	onStreamSubscribed    func()
+	onACPUpdate           func(sessionID string, ev acp.UpdateEvent)
+	authToken             string
+	disallowModels        []string
+	supportsSteer         bool
+	supportsPreToolUse    bool
+	withFlowBackend       gate.ExecutionBackend
+	reviewer              gate.Reviewer
+	withFakeACP           bool
+	bindIPC               bool
+	nilMCP                bool
+	noProjects            bool
+	staticFS              fs.FS
+	models                []config.ModelCatalogEntry
+	engAEnv               map[string]string
+	extraProfiles         map[string]config.ModelBehaviorProfile
+	replaceProfiles       bool
+	roles                 map[config.RoleID]config.RoleBinding
+	optionalProfiles      map[string]config.RoleBinding
+	middleware            []config.MiddlewareSpec
+	scheduledJobs         []config.ScheduledJobConfig
+	staleTerms            []string
+	taskRunner            func(ctx context.Context, job config.ScheduledJobConfig) (int, string, error)
 }
 
 func newTestEnv(t *testing.T, ec envConfig) *testEnv {
@@ -402,6 +405,9 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 				CircuitBreaker429S: 120,
 				ProbeTimeoutS:      10,
 				ProbeCacheTTLS:     30,
+				WaitOnExhaustion:   ec.quotaWaitOnExhaustion,
+				WaitPollIntervalS:  1,
+				MaxWaitS:           60,
 			},
 			Ship: config.ShipConfig{
 				Policy:                  "local_commit",
@@ -491,13 +497,21 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 			mcp.WithKnowledgeOptions(knowledge.LinterOptionsFromConfig(&bundle.Daemon, nil)),
 		)
 	}
-	acpMgr := acp.NewWorkerManager(
+	acpOpts := []acp.ManagerOption{
 		acp.WithStore(store),
 		acp.WithBlobStore(bs),
 		acp.WithEventBus(bus),
 		acp.WithQuotaGuard(ec.quotaGuard),
+		acp.WithQuotaWaitConfig(bundle.Daemon.Quota),
 		acp.WithClock(clock),
-	)
+	}
+	if ec.quotaWaitSleep != nil {
+		acpOpts = append(acpOpts, acp.WithQuotaWaitSleep(ec.quotaWaitSleep))
+	}
+	if ec.quotaWaitCallback != nil {
+		acpOpts = append(acpOpts, acp.WithQuotaWaitCallback(ec.quotaWaitCallback))
+	}
+	acpMgr := acp.NewWorkerManager(acpOpts...)
 	backend := ec.withFlowBackend
 	if backend == nil {
 		backend = gate.NewLocalExecutor(bundle.Daemon.Execution, gate.WithLocalClock(clock), gate.WithLocalStore(store), gate.WithLocalEventBus(bus))
@@ -2446,10 +2460,19 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	}
 
 	// 5. Rewind (preview + code_only publishes state_delta), Handoff, Evidence (non-nil blob hashes).
+	treeOut, err := exec.Command("git", "-C", sess.WorktreePath, "rev-parse", "HEAD^{tree}").Output()
+	if err != nil {
+		t.Fatalf("git rev-parse HEAD^{tree} in %s: %v", sess.WorktreePath, err)
+	}
+	preTreeSHA := strings.TrimSpace(string(treeOut))
+	if preTreeSHA == "" {
+		t.Fatalf("empty HEAD^{tree} SHA in %s", sess.WorktreePath)
+	}
 	if err := env.store.UpsertCheckpoint(context.Background(), db.CheckpointRecord{
 		SessionID:          sess.ID,
 		TurnSeq:            1,
 		UserPromptRaw:      "turn 1 prompt",
+		PreTreeSHA:         &preTreeSHA,
 		VerificationStatus: "passed",
 		CreatedAt:          env.clock.Now().Unix(),
 	}); err != nil {
@@ -2462,7 +2485,7 @@ func TestHTTPInputHardeningAndCompleteEndpointMatrix(t *testing.T) {
 	rwSub := env.bus.Subscribe(8)
 	defer rwSub.Close()
 	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+sess.ID+"/rewind", map[string]any{"turn_seq": 1, "mode": "code_only"})
-	if st != http.StatusOK {
+	if st != http.StatusOK || !strings.Contains(string(raw), `"restored_tree_sha":"`+preTreeSHA+`"`) {
 		t.Fatalf("rewind code_only status=%d body=%s", st, string(raw))
 	}
 	select {
@@ -11747,5 +11770,272 @@ func TestHTTPBootstrapActiveFlowsUnresolvedFailedFilter(t *testing.T) {
 		if _, present := rawFlows[activeID]["has_unresolved_failed"]; present {
 			t.Fatalf("%s JSON unexpectedly included has_unresolved_failed after sweeps: %+v", activeID, rawFlows[activeID])
 		}
+	}
+}
+
+type controllableQuotaGuard struct {
+	mu     sync.Mutex
+	status quota.Status
+	err    error
+	checks int
+	invals int
+}
+
+func (g *controllableQuotaGuard) set(st quota.Status, err error) {
+	g.mu.Lock()
+	g.status = st
+	g.err = err
+	g.mu.Unlock()
+}
+
+func (g *controllableQuotaGuard) CheckBeforeTurn(_ context.Context, _, _ string) (quota.Status, error) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.checks++
+	return g.status, g.err
+}
+
+func (g *controllableQuotaGuard) RecordUsage(string, int64, float64) {}
+func (g *controllableQuotaGuard) Record429(string)                   {}
+func (g *controllableQuotaGuard) Snapshot() []quota.Status           { return nil }
+func (g *controllableQuotaGuard) InvalidateCache() {
+	g.mu.Lock()
+	g.invals++
+	g.mu.Unlock()
+}
+
+func (g *controllableQuotaGuard) counts() (checks, invals int) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.checks, g.invals
+}
+
+func TestHTTPQuotaWaitOnExhaustionAllowsRecoveryAndRejectsProbeFailure(t *testing.T) {
+	ctx := context.Background()
+	resetAt := time.Unix(1750000060, 0).UTC()
+	qg := &controllableQuotaGuard{
+		status: quota.Status{
+			Allowed:        false,
+			Bucket:         "primary",
+			RemainingRatio: 0.0,
+			QuotaWarning:   true,
+			Reason:         "exhausted",
+			ResetAt:        &resetAt,
+		},
+		err: quota.ErrQuotaExhausted,
+	}
+
+	waitEnteredCh := make(chan struct{}, 4)
+	releaseQuotaCh := make(chan struct{}, 4)
+
+	var cbMu sync.Mutex
+	type waitCall struct {
+		sessionID string
+		bucket    string
+		attempt   int
+	}
+	var cbCalls []waitCall
+
+	env := newTestEnv(t, envConfig{
+		withFakeACP:           true,
+		quotaGuard:            qg,
+		quotaWaitOnExhaustion: true,
+		quotaWaitCallback: func(sessionID string, st quota.Status, _ time.Time, attempt int) {
+			cbMu.Lock()
+			cbCalls = append(cbCalls, waitCall{sessionID: sessionID, bucket: st.Bucket, attempt: attempt})
+			cbMu.Unlock()
+		},
+		quotaWaitSleep: func(sctx context.Context, _ time.Duration) error {
+			select {
+			case waitEnteredCh <- struct{}{}:
+			default:
+			}
+			select {
+			case <-releaseQuotaCh:
+				return nil
+			case <-sctx.Done():
+				return sctx.Err()
+			}
+		},
+	})
+
+	busSub := env.bus.Subscribe(64)
+	defer busSub.Close()
+
+	// 1. POST /api/v1/sessions with initial_message while quota is exhausted and WaitOnExhaustion=true:
+	//    must accept (201 Created, NOT 429 quota_exhausted) and pause in background runner until recovery.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Quota wait session",
+		"mode":               "act",
+		"initial_message":    "first turn during quota exhaustion",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions (exhausted + WaitOnExhaustion) status = %d, want 201; body=%s", st, string(raw))
+	}
+	var created sessionView
+	if err := json.Unmarshal(raw, &created); err != nil {
+		t.Fatalf("decode created session: %v", err)
+	}
+
+	select {
+	case <-waitEnteredCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for turn 1 background runner to enter quota wait")
+	}
+
+	var attn string
+	var turns int
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, created.ID,
+	).Scan(&attn, &turns); err != nil {
+		t.Fatalf("query waiting session: %v", err)
+	}
+	if attn != "running" || turns != 1 {
+		t.Fatalf("waiting session = (state=%q, turns=%d), want (running, 1)", attn, turns)
+	}
+
+	qg.set(quota.Status{Allowed: true, Bucket: "primary", RemainingRatio: 0.85}, nil)
+	releaseQuotaCh <- struct{}{}
+
+	requireEventually(t, 5*time.Second, "turn 1 completion after quota recovery", func() bool {
+		var s string
+		var tc, replyCount int
+		if qerr := env.store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, created.ID,
+		).Scan(&s, &tc); qerr != nil {
+			return false
+		}
+		if s == "errored" {
+			t.Fatalf("turn 1 unexpectedly transitioned to errored")
+		}
+		if qerr := env.store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND turn_seq = 1 AND kind = 'assistant_message';`, created.ID,
+		).Scan(&replyCount); qerr != nil {
+			return false
+		}
+		return s == "idle" && tc == 1 && replyCount == 1
+	})
+
+	// 2. POST /api/v1/sessions/{id}/messages while quota is exhausted again and WaitOnExhaustion=true:
+	//    must accept (202 Accepted, NOT 429 quota_exhausted) and complete once quota recovers.
+	qg.set(quota.Status{
+		Allowed:        false,
+		Bucket:         "primary",
+		RemainingRatio: 0.0,
+		QuotaWarning:   true,
+		Reason:         "exhausted",
+		ResetAt:        &resetAt,
+	}, quota.ErrQuotaExhausted)
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+created.ID+"/messages", map[string]any{
+		"content":  "second turn during quota exhaustion",
+		"delivery": "send",
+	})
+	if st != http.StatusAccepted {
+		t.Fatalf("POST /api/v1/sessions/{id}/messages (exhausted + WaitOnExhaustion) status = %d, want 202; body=%s", st, string(raw))
+	}
+
+	select {
+	case <-waitEnteredCh:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timed out waiting for turn 2 background runner to enter quota wait")
+	}
+
+	qg.set(quota.Status{Allowed: true, Bucket: "primary", RemainingRatio: 0.90}, nil)
+	releaseQuotaCh <- struct{}{}
+
+	requireEventually(t, 5*time.Second, "turn 2 completion after quota recovery", func() bool {
+		var s string
+		var tc, replyCount int
+		if qerr := env.store.Reader().QueryRowContext(ctx,
+			`SELECT attention_state, turn_count FROM sessions WHERE id = ?;`, created.ID,
+		).Scan(&s, &tc); qerr != nil {
+			return false
+		}
+		if s == "errored" {
+			t.Fatalf("turn 2 unexpectedly transitioned to errored")
+		}
+		if qerr := env.store.Reader().QueryRowContext(ctx,
+			`SELECT COUNT(*) FROM events WHERE session_id = ? AND turn_seq = 2 AND kind = 'assistant_message';`, created.ID,
+		).Scan(&replyCount); qerr != nil {
+			return false
+		}
+		return s == "idle" && tc == 2 && replyCount == 1
+	})
+
+	cbMu.Lock()
+	gotCalls := append([]waitCall(nil), cbCalls...)
+	cbMu.Unlock()
+	if len(gotCalls) != 2 {
+		t.Fatalf("quota wait callback count = %d, want 2 (%+v)", len(gotCalls), gotCalls)
+	}
+	for i, c := range gotCalls {
+		if c.sessionID != created.ID || c.bucket != "primary" || c.attempt != 1 {
+			t.Fatalf("callback[%d] = %+v, want sessionID=%q bucket=primary attempt=1", i, c, created.ID)
+		}
+	}
+	if _, invals := qg.counts(); invals < 2 {
+		t.Fatalf("quota cache invalidations = %d, want >= 2", invals)
+	}
+
+	// 3. Non-waitable quota.ErrQuotaProbeFailed must still return 429 quota_exhausted
+	//    for BOTH POST /api/v1/sessions (with initial_message) and POST /api/v1/sessions/{id}/messages,
+	//    with zero DB or event bus side effects (S9 hygiene).
+	drained := drainBusEvents(busSub)
+	t.Logf("drained %d pre-probe bus events", drained)
+	qg.set(quota.Status{
+		Allowed: false,
+		Bucket:  "primary",
+		Reason:  "probe command failed",
+	}, quota.ErrQuotaProbeFailed)
+
+	var sessionsBefore, eventsBefore, queueBefore int
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&sessionsBefore); err != nil {
+		t.Fatalf("count sessions before probe failure: %v", err)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&eventsBefore); err != nil {
+		t.Fatalf("count events before probe failure: %v", err)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM prompt_queue;`).Scan(&queueBefore); err != nil {
+		t.Fatalf("count prompt_queue before probe failure: %v", err)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": "pf",
+		"title":              "Rejected probe fail session",
+		"mode":               "act",
+		"initial_message":    "must be rejected immediately",
+	})
+	if st != http.StatusTooManyRequests {
+		t.Fatalf("POST /api/v1/sessions (ErrQuotaProbeFailed) status = %d, want 429; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "quota_exhausted")
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions/"+created.ID+"/messages", map[string]any{
+		"content":  "must also be rejected immediately",
+		"delivery": "send",
+	})
+	if st != http.StatusTooManyRequests {
+		t.Fatalf("POST /api/v1/sessions/{id}/messages (ErrQuotaProbeFailed) status = %d, want 429; body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "quota_exhausted")
+
+	var sessionsAfter, eventsAfter, queueAfter int
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&sessionsAfter); err != nil {
+		t.Fatalf("count sessions after probe failure: %v", err)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM events;`).Scan(&eventsAfter); err != nil {
+		t.Fatalf("count events after probe failure: %v", err)
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM prompt_queue;`).Scan(&queueAfter); err != nil {
+		t.Fatalf("count prompt_queue after probe failure: %v", err)
+	}
+	if sessionsAfter != sessionsBefore || eventsAfter != eventsBefore || queueAfter != queueBefore {
+		t.Fatalf("side effects on ErrQuotaProbeFailed rejection: sessions %d->%d, events %d->%d, queue %d->%d",
+			sessionsBefore, sessionsAfter, eventsBefore, eventsAfter, queueBefore, queueAfter)
+	}
+	if n := drainBusEvents(busSub); n != 0 {
+		t.Fatalf("bus events emitted on ErrQuotaProbeFailed rejections = %d, want 0", n)
 	}
 }

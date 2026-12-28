@@ -356,6 +356,7 @@ type ToolOutput struct {
 	ToolName  string
 	Content   string
 	CASSHA256 string // optional bare 64-hex digest if already spilled to CAS
+	Pruned    bool   // true once replaced with a Stage 1 pruned stub
 }
 
 // TurnRecord represents a single historical turn used for Stage 1 pruning and replay/handoff prep.
@@ -364,6 +365,16 @@ type TurnRecord struct {
 	UserPrompt  string
 	Assistant   string
 	ToolOutputs []ToolOutput
+}
+
+var prunedToolOutputStubRE = regexp.MustCompile(`^\[Pruned Turn \d+: \d+ lines, cas:sha256:[0-9a-f]{64}; head/tail 10 lines\]$`)
+
+func isPrunedToolOutputStub(content string) bool {
+	lines := splitLinesNoTrailingEmpty(content)
+	if len(lines) != 22 {
+		return false
+	}
+	return prunedToolOutputStubRE.MatchString(lines[0]) && lines[11] == "..."
 }
 
 // PruneHistoryStage1 applies zero-LLM Stage 1 pruning strictly to turns where
@@ -388,6 +399,11 @@ func PruneHistoryStage1(
 			ToolOutputs: make([]ToolOutput, len(tr.ToolOutputs)),
 		}
 		for j, to := range tr.ToolOutputs {
+			if to.Pruned || isPrunedToolOutputStub(to.Content) {
+				to.Pruned = true
+				cp.ToolOutputs[j] = to
+				continue
+			}
 			if tr.TurnSeq >= cutoff {
 				cp.ToolOutputs[j] = to
 				continue
@@ -424,6 +440,7 @@ func PruneHistoryStage1(
 			cp.ToolOutputs[j] = ToolOutput{
 				ToolName:  to.ToolName,
 				CASSHA256: bareSHA,
+				Pruned:    true,
 				Content: fmt.Sprintf(
 					"[Pruned Turn %d: %d lines, cas:sha256:%s; head/tail 10 lines]\n%s\n...\n%s",
 					tr.TurnSeq, len(lines), bareSHA, head, tail,

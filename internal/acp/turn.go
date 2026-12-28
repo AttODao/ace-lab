@@ -21,6 +21,7 @@ import (
 	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/procutil"
+	"github.com/AttODao/ace-lab/internal/quota"
 )
 
 // WaitTurnDone blocks until any currently running turn for sessionID completes
@@ -122,9 +123,9 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 		close(doneCh)
 	}()
 
-	// QuotaGuard hard stop before spawning any engine driver.
+	// QuotaGuard check (with optional recovery wait) before spawning any engine driver.
 	if m.quota != nil {
-		if _, qerr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID); qerr != nil {
+		if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptions(cfg.SessionID, req.TurnSeq)); qerr != nil {
 			if turnCtx.Err() != nil {
 				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 			}
@@ -277,10 +278,12 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 	var lastErr error
 	var replayPrefix string
 	retries := 0
+	nonQuotaRetries := 0
+	quotaWaitRetries := 0
 	m.beginTurnTrace(ms, cfg.SessionID, req.TurnSeq)
-	for attempt := 0; attempt < 2; attempt++ {
+	for iteration := 0; ; iteration++ {
 		var retrySteers []string
-		if attempt > 0 {
+		if iteration > 0 {
 			m.resetTurnTrace(ms, cfg.SessionID)
 			ms.steerMu.Lock()
 			if len(ms.attemptSteers) > 0 {
@@ -291,21 +294,22 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				m.RecordMidTurnSteer(cfg.SessionID, retrySteers...)
 			}
 		}
-		forceNew := attempt > 0
+		forceNew := iteration > 0
 		drv, acpSID, prefixSHA, startedFresh, derr := m.ensureDriver(turnCtx, ms, forceNew)
 		if derr != nil {
 			lastErr = derr
 			if turnCtx.Err() != nil {
 				return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 			}
-			if attempt == 0 && isRetryableTurnErr(derr) {
+			if nonQuotaRetries == 0 && isRetryableTurnErr(derr) {
+				nonQuotaRetries++
 				retries++
 				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 				continue
 			}
 			break
 		}
-		if attempt == 0 && startedFresh && replayPrefix == "" && req.TurnSeq > 1 {
+		if iteration == 0 && startedFresh && replayPrefix == "" && req.TurnSeq > 1 {
 			hasHistory := len(req.History) > 0
 			if !hasHistory {
 				ms.mu.Lock()
@@ -348,63 +352,49 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
 			}
 
-			if isRetryableTurnErr(perr) {
-				if attempt == 0 {
-					var traceSteers []string
-					ms.mu.Lock()
-					if ms.activeTurn != nil {
-						for _, step := range ms.activeTurn.steps {
-							if step.Kind == "steer" {
-								if t := strings.TrimSpace(step.Text); t != "" {
-									traceSteers = append(traceSteers, t)
-								}
-							}
-						}
-					}
-					ms.mu.Unlock()
+			if m.quota != nil && m.quotaWait.WaitOnExhaustion && quotaWaitRetries < 5 && isRuntimeQuotaOr429Err(perr, res.Text) {
+				m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
+				m.closePoisonedDriver(turnCtx, ms, drv)
 
-					ms.steerMu.Lock()
-					ms.acceptingSteer = false
-					if len(traceSteers) > len(ms.attemptSteers) {
-						prefixMatch := true
-						for i := range ms.attemptSteers {
-							if traceSteers[i] != ms.attemptSteers[i] {
-								prefixMatch = false
-								break
-							}
-						}
-						if prefixMatch {
-							ms.attemptSteers = append(ms.attemptSteers, traceSteers[len(ms.attemptSteers):]...)
-						} else if len(ms.attemptSteers) == 0 {
-							ms.attemptSteers = append(ms.attemptSteers, traceSteers...)
-						}
+				if inv, ok := m.quota.(quota.CacheInvalidator); ok {
+					inv.InvalidateCache()
+				}
+				st, checkErr := m.quota.CheckBeforeTurn(turnCtx, cfg.EngineID, cfg.ModelID)
+				if turnCtx.Err() != nil {
+					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+				}
+				if checkErr == nil {
+					bucket := strings.TrimSpace(st.Bucket)
+					if bucket == "" {
+						bucket = cfg.EngineID
 					}
-					var drainErr error
-					if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" {
-						var undrained []string
-						undrained, drainErr = DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
-						for _, item := range undrained {
-							if t := strings.TrimSpace(item); t != "" {
-								ms.attemptSteers = append(ms.attemptSteers, t)
-							}
-						}
+					m.quota.Record429(bucket)
+				}
+				if _, qerr := quota.WaitUntilAvailable(turnCtx, m.quota, cfg.EngineID, cfg.ModelID, m.buildQuotaWaitOptions(cfg.SessionID, req.TurnSeq)); qerr != nil {
+					if turnCtx.Err() != nil {
+						return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
 					}
-					ms.steerMu.Unlock()
-					if drainErr != nil && m.bus != nil {
-						m.bus.Publish(notify.Event{
-							SessionID: cfg.SessionID,
-							Kind:      "warning",
-							Summary:   drainErr.Error(),
-							CreatedAt: m.clock.Now().Unix(),
-						})
-					}
+					return TurnResult{SessionID: req.SessionID}, qerr
+				}
+				if turnCtx.Err() != nil {
+					return TurnResult{SessionID: req.SessionID}, turnCtx.Err()
+				}
+				quotaWaitRetries++
+				retries++
+				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
+				continue
+			}
+
+			if isRetryableTurnErr(perr) {
+				if nonQuotaRetries == 0 {
+					m.preserveSteersForRetry(turnCtx, ms, cfg, acpSID)
 				} else {
 					ms.steerMu.Lock()
 					ms.acceptingSteer = false
 					cerr := CleanupSteerQueueOnly(context.WithoutCancel(turnCtx), cfg.RuntimeDir, cfg.SteerDir, acpSID)
 					ms.steerMu.Unlock()
 					if cerr != nil && m.bus != nil {
-						m.bus.Publish(notify.Event{
+						m.bus.PublishEphemeral(notify.Event{
 							SessionID: cfg.SessionID,
 							Kind:      "warning",
 							Summary:   cerr.Error(),
@@ -412,37 +402,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						})
 					}
 				}
-
-				// Poisoned/crashed driver: detach all sessions sharing drv and close immediately.
-				var detached []detachedSession
-				var otherSessions []*managedSession
-				m.mu.Lock()
-				for _, other := range m.sessions {
-					other.mu.Lock()
-					if other.driver == drv {
-						if other != ms {
-							otherSessions = append(otherSessions, other)
-							detached = append(detached, detachedSession{
-								runtimeDir:   other.cfg.RuntimeDir,
-								steerDir:     other.cfg.SteerDir,
-								sessionID:    other.cfg.SessionID,
-								acpSessionID: other.acpSessionID,
-							})
-						}
-						other.driver = nil
-						other.acpSessionID = ""
-					}
-					other.mu.Unlock()
-				}
-				delete(m.driverRefs, drv)
-				m.mu.Unlock()
-				for _, other := range otherSessions {
-					other.steerMu.Lock()
-					other.acceptingSteer = false
-					other.steerMu.Unlock()
-				}
-				drv.Close()
-				m.cleanupDetached(turnCtx, detached)
+				m.closePoisonedDriver(turnCtx, ms, drv)
 			} else {
 				if serr := m.detachOrCancelDriver(ms, drv, acpSID); serr != nil {
 					perr = errors.Join(perr, serr)
@@ -450,7 +410,8 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			}
 
 			lastErr = perr
-			if attempt == 0 && isRetryableTurnErr(perr) {
+			if nonQuotaRetries == 0 && isRetryableTurnErr(perr) {
+				nonQuotaRetries++
 				retries++
 				replayPrefix = m.prepareReplay(turnCtx, ms, cfg, req)
 				continue
@@ -482,7 +443,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 						return TurnResult{SessionID: req.SessionID}, errors.Join(turnCtx.Err(), serr)
 					}
 					if m.bus != nil {
-						m.bus.Publish(notify.Event{
+						m.bus.PublishEphemeral(notify.Event{
 							SessionID: cfg.SessionID,
 							Kind:      "warning",
 							Summary:   derr.Error(),
@@ -596,7 +557,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 				ms.steerMu.Unlock()
 				if derr != nil {
 					if m.bus != nil {
-						m.bus.Publish(notify.Event{
+						m.bus.PublishEphemeral(notify.Event{
 							SessionID: cfg.SessionID,
 							Kind:      "warning",
 							Summary:   derr.Error(),
@@ -645,10 +606,7 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			if merr != nil {
 				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: marshal autonomous decisions: %w", merr)
 			}
-			if _, uerr := m.store.Writer().ExecContext(turnCtx,
-				`UPDATE checkpoints SET autonomous_decisions_json = ? WHERE session_id = ? AND turn_seq = ?;`,
-				string(decJSON), cfg.SessionID, req.TurnSeq,
-			); uerr != nil {
+			if uerr := m.store.UpsertCheckpointAutonomousDecisions(turnCtx, cfg.SessionID, req.TurnSeq, req.UserPrompt, string(decJSON), m.clock.Now().Unix()); uerr != nil && !errors.Is(uerr, db.ErrSessionNotFound) {
 				return TurnResult{SessionID: req.SessionID}, fmt.Errorf("acp: persist autonomous decisions: %w", uerr)
 			}
 		}
@@ -697,10 +655,169 @@ func (m *WorkerManager) RunTurn(ctx context.Context, req TurnRequest) (TurnResul
 			return TurnResult{SessionID: req.SessionID}, errors.Join(lastErr, fmt.Errorf("acp: mark session errored: %w", uerr))
 		}
 	}
-	if retries > 0 {
+	if nonQuotaRetries > 0 {
 		return TurnResult{SessionID: req.SessionID}, fmt.Errorf("%w: %w", ErrRetryLimitReached, lastErr)
 	}
 	return TurnResult{SessionID: req.SessionID}, lastErr
+}
+
+func (m *WorkerManager) buildQuotaWaitOptions(sessionID string, turnSeq int) quota.WaitOptions {
+	var lastResetKey string
+	return quota.WaitOptions{
+		WaitOnExhaustion: m.quotaWait.WaitOnExhaustion,
+		PollInterval:     time.Duration(m.quotaWait.WaitPollIntervalS) * time.Second,
+		MaxWait:          time.Duration(m.quotaWait.MaxWaitS) * time.Second,
+		Clock:            m.clock,
+		Sleep:            m.quotaWaitSleep,
+		OnWait: func(st quota.Status, nextCheck time.Time, attempt int) {
+			if m.quotaWaitCallback != nil {
+				m.quotaWaitCallback(sessionID, st, nextCheck, attempt)
+			}
+			if m.bus == nil {
+				return
+			}
+			resetKey := ""
+			if st.ResetAt != nil {
+				resetKey = st.ResetAt.UTC().Format(time.RFC3339)
+			}
+			if attempt == 1 || resetKey != lastResetKey {
+				lastResetKey = resetKey
+				bucket := strings.TrimSpace(st.Bucket)
+				if bucket == "" {
+					bucket = "quota"
+				}
+				var summary string
+				if resetKey != "" {
+					summary = fmt.Sprintf("waiting for quota recovery (%s; reset at %s)", bucket, resetKey)
+				} else {
+					summary = fmt.Sprintf("waiting for quota recovery (%s; next check at %s)", bucket, nextCheck.UTC().Format(time.RFC3339))
+				}
+				summary = procutil.TruncateUTF8Bytes(summary, db.MaxEventSummaryBytes)
+				nowUnix := time.Now().Unix()
+				if m.clock != nil {
+					nowUnix = m.clock.Now().Unix()
+				}
+				m.bus.Publish(notify.Event{
+					SessionID: sessionID,
+					TurnSeq:   turnSeq,
+					Layer:     1,
+					Kind:      "status",
+					Summary:   summary,
+					CreatedAt: nowUnix,
+				})
+			}
+		},
+	}
+}
+
+func (m *WorkerManager) preserveSteersForRetry(turnCtx context.Context, ms *managedSession, cfg SessionConfig, acpSID string) {
+	var traceSteers []string
+	ms.mu.Lock()
+	if ms.activeTurn != nil {
+		for _, step := range ms.activeTurn.steps {
+			if step.Kind == "steer" {
+				if t := strings.TrimSpace(step.Text); t != "" {
+					traceSteers = append(traceSteers, t)
+				}
+			}
+		}
+	}
+	ms.mu.Unlock()
+
+	ms.steerMu.Lock()
+	ms.acceptingSteer = false
+	if len(traceSteers) > len(ms.attemptSteers) {
+		prefixMatch := true
+		for i := range ms.attemptSteers {
+			if traceSteers[i] != ms.attemptSteers[i] {
+				prefixMatch = false
+				break
+			}
+		}
+		if prefixMatch {
+			ms.attemptSteers = append(ms.attemptSteers, traceSteers[len(ms.attemptSteers):]...)
+		} else if len(ms.attemptSteers) == 0 {
+			ms.attemptSteers = append(ms.attemptSteers, traceSteers...)
+		}
+	}
+	var drainErr error
+	if cfg.EngineSpec.SupportsMidTurnSteer && cfg.SteerDir != "" && acpSID != "" {
+		var undrained []string
+		undrained, drainErr = DrainSteerQueue(context.WithoutCancel(turnCtx), cfg.SteerDir, acpSID)
+		for _, item := range undrained {
+			if t := strings.TrimSpace(item); t != "" {
+				ms.attemptSteers = append(ms.attemptSteers, t)
+			}
+		}
+	}
+	ms.steerMu.Unlock()
+	if drainErr != nil && m.bus != nil {
+		m.bus.PublishEphemeral(notify.Event{
+			SessionID: cfg.SessionID,
+			Kind:      "warning",
+			Summary:   drainErr.Error(),
+			CreatedAt: m.clock.Now().Unix(),
+		})
+	}
+}
+
+func (m *WorkerManager) closePoisonedDriver(turnCtx context.Context, ms *managedSession, drv EngineDriver) {
+	// Poisoned/crashed driver: detach all sessions sharing drv and close immediately.
+	var detached []detachedSession
+	var otherSessions []*managedSession
+	m.mu.Lock()
+	for _, other := range m.sessions {
+		other.mu.Lock()
+		if other.driver == drv {
+			if other != ms {
+				otherSessions = append(otherSessions, other)
+				detached = append(detached, detachedSession{
+					runtimeDir:   other.cfg.RuntimeDir,
+					steerDir:     other.cfg.SteerDir,
+					sessionID:    other.cfg.SessionID,
+					acpSessionID: other.acpSessionID,
+				})
+			}
+			other.driver = nil
+			other.acpSessionID = ""
+		}
+		other.mu.Unlock()
+	}
+	delete(m.driverRefs, drv)
+	m.mu.Unlock()
+	for _, other := range otherSessions {
+		other.steerMu.Lock()
+		other.acceptingSteer = false
+		other.steerMu.Unlock()
+	}
+	drv.Close()
+	m.cleanupDetached(turnCtx, detached)
+}
+
+func isRuntimeQuotaOr429Err(err error, respText string) bool {
+	needles := []string{
+		"429",
+		"resource_exhausted",
+		"rate_limit_error",
+		"quota exceeded",
+		"quota_exhausted",
+	}
+	matches := func(s string) bool {
+		if s == "" {
+			return false
+		}
+		low := strings.ToLower(s)
+		for _, needle := range needles {
+			if strings.Contains(low, needle) {
+				return true
+			}
+		}
+		return false
+	}
+	if err != nil && matches(err.Error()) {
+		return true
+	}
+	return matches(respText)
 }
 
 func (m *WorkerManager) detachOrCancelDriver(ms *managedSession, drv EngineDriver, acpSID string) error {

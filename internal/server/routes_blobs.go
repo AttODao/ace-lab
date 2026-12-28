@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"mime"
 	"net/http"
 	"strings"
@@ -148,7 +149,7 @@ func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusBadRequest, "invalid_sha256", "blob identifier must match ^[0-9a-f]{64}$")
 		return
 	}
-	mimeType, data, err := s.readAttachmentBlob(r.Context(), sha)
+	mimeType, rc, err := s.openAttachmentBlob(r.Context(), sha)
 	if err != nil {
 		if errors.Is(err, sql.ErrNoRows) {
 			writeJSONError(w, http.StatusNotFound, "not_found", "blob not found")
@@ -161,8 +162,21 @@ func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, http.StatusInternalServerError, "blob_error", err.Error())
 		return
 	}
+	defer func() {
+		if cerr := rc.Close(); cerr != nil {
+			s.reportErr(cerr)
+		}
+	}()
 
-	normMIME, disposition := effectiveBlobMIMEAndDisposition(sha, mimeType, data)
+	headBuf := make([]byte, 512)
+	nHead, readErr := io.ReadFull(rc, headBuf)
+	if readErr != nil && !errors.Is(readErr, io.EOF) && !errors.Is(readErr, io.ErrUnexpectedEOF) {
+		writeJSONError(w, http.StatusInternalServerError, "blob_error", readErr.Error())
+		return
+	}
+	head := headBuf[:nHead]
+
+	normMIME, disposition := effectiveBlobMIMEAndDisposition(sha, mimeType, head)
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.Header().Set("Content-Security-Policy", "default-src 'none'; sandbox")
 	w.Header().Set("Content-Type", normMIME)
@@ -170,7 +184,15 @@ func (s *Server) handleGetBlob(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Disposition", disposition)
 	}
 	w.WriteHeader(http.StatusOK)
-	if _, werr := w.Write(data); werr != nil {
-		s.reportErr(werr)
+	if len(head) > 0 {
+		if _, werr := w.Write(head); werr != nil {
+			s.reportErr(werr)
+			return
+		}
+	}
+	if readErr == nil {
+		if _, cerr := io.Copy(w, rc); cerr != nil {
+			s.reportErr(cerr)
+		}
 	}
 }

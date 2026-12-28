@@ -4426,3 +4426,199 @@ func TestUpdatePendingKnowledgeProposalTriModalAndReaderRejection(t *testing.T) 
 		t.Fatalf("finalRace = (%+v, %v), want status=approved", finalRace, err)
 	}
 }
+
+func TestUpsertCheckpointPreservesAutonomousDecisions(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedSession(t, store, "s-auto", nil, "autonomous checkpoint preservation", "idle")
+
+	queryRow := func(turnSeq int) (promptRaw, changedFiles, verStatus, decisions string) {
+		t.Helper()
+		if err := store.Reader().QueryRowContext(ctx, `
+			SELECT user_prompt_raw, changed_files_text, verification_status, autonomous_decisions_json
+			FROM checkpoints
+			WHERE session_id = 's-auto' AND turn_seq = ?;`,
+			turnSeq,
+		).Scan(&promptRaw, &changedFiles, &verStatus, &decisions); err != nil {
+			t.Fatalf("query checkpoint turn %d: %v", turnSeq, err)
+		}
+		return promptRaw, changedFiles, verStatus, decisions
+	}
+
+	// 1. UpsertCheckpointAutonomousDecisions inserts a new checkpoint row when none existed.
+	firstDecisions := `[{"decision":"keep_wal","reason":"zero sqlite busy"}]`
+	if err := store.UpsertCheckpointAutonomousDecisions(ctx, "s-auto", 1, "initial prompt", firstDecisions, now); err != nil {
+		t.Fatalf("UpsertCheckpointAutonomousDecisions(create): %v", err)
+	}
+	promptRaw, _, _, gotDecisions := queryRow(1)
+	if promptRaw != "initial prompt" || gotDecisions != firstDecisions {
+		t.Fatalf("after create: prompt=%q decisions=%q, want %q and %q", promptRaw, gotDecisions, "initial prompt", firstDecisions)
+	}
+
+	// 2. UpsertCheckpointAutonomousDecisions updates autonomous_decisions_json on conflict.
+	updatedDecisions := `[{"decision":"keep_wal","reason":"zero sqlite busy"},{"decision":"skip_flaky_retry","reason":"deterministic"}]`
+	if err := store.UpsertCheckpointAutonomousDecisions(ctx, "s-auto", 1, "ignored on conflict", updatedDecisions, now+1); err != nil {
+		t.Fatalf("UpsertCheckpointAutonomousDecisions(update): %v", err)
+	}
+	_, _, _, gotDecisions = queryRow(1)
+	if gotDecisions != updatedDecisions {
+		t.Fatalf("after conflict update: decisions=%q, want %q", gotDecisions, updatedDecisions)
+	}
+
+	// Invalid JSON must be rejected with zero mutation to the stored JSON array.
+	if err := store.UpsertCheckpointAutonomousDecisions(ctx, "s-auto", 1, "bad", "{not-json", now+2); err == nil {
+		t.Fatal("expected error for invalid autonomous_decisions_json")
+	}
+	_, _, _, gotDecisions = queryRow(1)
+	if gotDecisions != updatedDecisions {
+		t.Fatalf("after invalid JSON rejection: decisions=%q, want %q", gotDecisions, updatedDecisions)
+	}
+
+	// 3. Subsequent UpsertCheckpoint with empty AutonomousDecisionsJSON preserves stored decisions intact.
+	if err := store.UpsertCheckpoint(ctx, CheckpointRecord{
+		SessionID:               "s-auto",
+		TurnSeq:                 1,
+		UserPromptRaw:           "turn 1 upsert",
+		ChangedFilesText:        "internal/db/blobs_gc.go",
+		VerificationStatus:      "passed",
+		AutonomousDecisionsJSON: "",
+		CreatedAt:               now + 3,
+	}); err != nil {
+		t.Fatalf("UpsertCheckpoint(empty decisions): %v", err)
+	}
+	_, changedFiles, verStatus, gotDecisions := queryRow(1)
+	if gotDecisions != updatedDecisions {
+		t.Fatalf("UpsertCheckpoint reset decisions to %q, want %q", gotDecisions, updatedDecisions)
+	}
+	if changedFiles != "internal/db/blobs_gc.go" || verStatus != "passed" {
+		t.Fatalf("UpsertCheckpoint fields mismatch: changed=%q status=%q", changedFiles, verStatus)
+	}
+
+	// 4. Subsequent UpsertTurnCheckpoint with empty AutonomousDecisionsJSON preserves stored decisions intact.
+	if err := store.UpsertTurnCheckpoint(ctx, CheckpointRecord{
+		SessionID:               "s-auto",
+		TurnSeq:                 1,
+		UserPromptRaw:           "turn 1 full checkpoint",
+		ChangedFilesText:        "internal/db/db_test.go",
+		VerificationStatus:      "passed",
+		AutonomousDecisionsJSON: "",
+		CreatedAt:               now + 4,
+	}); err != nil {
+		t.Fatalf("UpsertTurnCheckpoint(empty decisions): %v", err)
+	}
+	promptRaw, changedFiles, verStatus, gotDecisions = queryRow(1)
+	if gotDecisions != updatedDecisions {
+		t.Fatalf("UpsertTurnCheckpoint reset decisions to %q, want %q", gotDecisions, updatedDecisions)
+	}
+	if promptRaw != "turn 1 full checkpoint" || changedFiles != "internal/db/db_test.go" || verStatus != "passed" {
+		t.Fatalf("UpsertTurnCheckpoint fields mismatch: prompt=%q changed=%q status=%q", promptRaw, changedFiles, verStatus)
+	}
+}
+
+func TestConcurrentInsertPromptQueueItemZeroBusy(t *testing.T) {
+	store, _, clk := openTestStore(t)
+	ctx := context.Background()
+	now := clk.Now().Unix()
+
+	seedSession(t, store, "s-pq-race", nil, "concurrent prompt queue", "idle")
+
+	const workers = 10
+	type wantItem struct {
+		mode    string
+		content string
+	}
+	expected := make(map[string]wantItem, workers)
+	for i := range workers {
+		mode := "queue"
+		if i%2 == 1 {
+			mode = "steer"
+		}
+		id := fmt.Sprintf("pq-race-%02d", i)
+		expected[id] = wantItem{
+			mode:    mode,
+			content: fmt.Sprintf("concurrent prompt payload %02d", i),
+		}
+	}
+
+	startCh := make(chan struct{})
+	errCh := make(chan error, workers)
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			id := fmt.Sprintf("pq-race-%02d", idx)
+			item := expected[id]
+			<-startCh
+			if err := store.InsertPromptQueueItem(ctx, PromptQueueRecord{
+				ID:        id,
+				SessionID: "s-pq-race",
+				Mode:      item.mode,
+				Content:   item.content,
+				CreatedAt: now + int64(idx),
+			}); err != nil {
+				errCh <- fmt.Errorf("worker %d (%s): %w", idx, id, err)
+			}
+		}(i)
+	}
+	close(startCh)
+	wg.Wait()
+	close(errCh)
+
+	for err := range errCh {
+		t.Fatalf("concurrent InsertPromptQueueItem error (must have 0 SQLITE_BUSY): %v", err)
+	}
+
+	rows, err := store.Reader().QueryContext(ctx, `
+		SELECT id, mode, content, position
+		FROM prompt_queue
+		WHERE session_id = 's-pq-race'
+		ORDER BY position ASC;`)
+	if err != nil {
+		t.Fatalf("query prompt_queue: %v", err)
+	}
+	seenIDs := make(map[string]struct{}, workers)
+	var gotPositions []int
+	for rows.Next() {
+		var id, mode, content string
+		var pos int
+		if serr := rows.Scan(&id, &mode, &content, &pos); serr != nil {
+			if cerr := rows.Close(); cerr != nil {
+				t.Errorf("close rows on scan error: %v", cerr)
+			}
+			t.Fatalf("scan prompt_queue row: %v", serr)
+		}
+		gotPositions = append(gotPositions, pos)
+		want, ok := expected[id]
+		if !ok {
+			t.Fatalf("unexpected prompt_queue id %q", id)
+		}
+		if _, dup := seenIDs[id]; dup {
+			t.Fatalf("duplicate prompt_queue id %q", id)
+		}
+		seenIDs[id] = struct{}{}
+		if mode != want.mode || content != want.content {
+			t.Fatalf("row %s = (mode=%q, content=%q), want (mode=%q, content=%q)", id, mode, content, want.mode, want.content)
+		}
+	}
+	if rerr := rows.Err(); rerr != nil {
+		if cerr := rows.Close(); cerr != nil {
+			t.Errorf("close rows on rows.Err: %v", cerr)
+		}
+		t.Fatalf("rows.Err: %v", rerr)
+	}
+	if cerr := rows.Close(); cerr != nil {
+		t.Fatalf("close rows: %v", cerr)
+	}
+
+	if len(gotPositions) != workers || len(seenIDs) != workers {
+		t.Fatalf("row count=%d unique=%d, want %d", len(gotPositions), len(seenIDs), workers)
+	}
+	for i := range workers {
+		if gotPositions[i] != i+1 {
+			t.Fatalf("positions = %v, want exact gapless 1..%d", gotPositions, workers)
+		}
+	}
+}

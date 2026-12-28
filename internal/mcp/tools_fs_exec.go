@@ -308,6 +308,9 @@ func (s *Server) toolExec(ctx context.Context, state *SessionState, rawArgs json
 		LockClass:    lockClass,
 	})
 	if err != nil {
+		if strings.TrimSpace(res.Output) != "" {
+			return fmt.Sprintf("ace_exec: %v\n%s", err, res.Output), true
+		}
 		return fmt.Sprintf("ace_exec: %v", err), true
 	}
 	if res.Status == "detached_queued" || res.Status == "detached_running" {

@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -6213,4 +6215,1108 @@ func TestWorkerManagerSetMaxWarmWorkersLiveEviction(t *testing.T) {
 			t.Fatalf("retained s-run-2 pid %d not alive: %v", pidRun2, err)
 		}
 	})
+}
+
+type stubDetailedQuotaProbe struct {
+	mu      sync.Mutex
+	calls   int
+	details func(call int) (map[string]quota.BucketSnapshot, error)
+}
+
+func (p *stubDetailedQuotaProbe) FetchBuckets(ctx context.Context) (map[string]float64, error) {
+	snaps, err := p.FetchBucketDetails(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make(map[string]float64, len(snaps))
+	for k, s := range snaps {
+		out[k] = s.RemainingRatio
+	}
+	return out, nil
+}
+
+func (p *stubDetailedQuotaProbe) FetchBucketDetails(_ context.Context) (map[string]quota.BucketSnapshot, error) {
+	p.mu.Lock()
+	p.calls++
+	c := p.calls
+	fn := p.details
+	p.mu.Unlock()
+	return fn(c)
+}
+
+type quotaWaitStubDriver struct {
+	mu       sync.Mutex
+	nextSID  int
+	closed   atomic.Bool
+	onClose  func()
+	promptFn func(ctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error)
+}
+
+func (d *quotaWaitStubDriver) PID() int            { return 0 }
+func (d *quotaWaitStubDriver) LastUsed() time.Time { return time.Now() }
+func (d *quotaWaitStubDriver) Touch()              {}
+func (d *quotaWaitStubDriver) Close() {
+	if d.closed.CompareAndSwap(false, true) && d.onClose != nil {
+		d.onClose()
+	}
+}
+func (d *quotaWaitStubDriver) Initialize(context.Context) (AgentCapabilities, error) {
+	return AgentCapabilities{SystemPromptAppend: true}, nil
+}
+func (d *quotaWaitStubDriver) NewSession(context.Context, DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.nextSID++
+	return fmt.Sprintf("qwait-sid-%d", d.nextSID), nil
+}
+func (d *quotaWaitStubDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	return p.ProviderSessionID, nil
+}
+func (d *quotaWaitStubDriver) ForkSession(context.Context, DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *quotaWaitStubDriver) Prompt(ctx context.Context, providerSID string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+	return d.promptFn(ctx, providerSID, blocks)
+}
+func (d *quotaWaitStubDriver) Steer(context.Context, string, string) (bool, error) {
+	return false, nil
+}
+func (d *quotaWaitStubDriver) CancelSession(string) error { return nil }
+
+func TestRunTurnPreTurnQuotaWaitRecoversAndPreservesPendingDeltas(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	t0 := time.Date(2026, 12, 28, 10, 0, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+	store, bs := openACPStore(t, base, fc)
+	bus := notify.NewEventBus(16)
+	sub := bus.Subscribe(16)
+	defer sub.Close()
+
+	sid := "s-preturn-qwait"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	reset1 := t0.Add(12 * time.Minute)
+	reset2 := t0.Add(13 * time.Minute)
+	probe := &stubDetailedQuotaProbe{
+		details: func(call int) (map[string]quota.BucketSnapshot, error) {
+			switch call {
+			case 1, 2:
+				return map[string]quota.BucketSnapshot{
+					"cloud": {RemainingRatio: 0.0, ResetAt: &reset1},
+				}, nil
+			case 3:
+				return map[string]quota.BucketSnapshot{
+					"cloud": {RemainingRatio: 0.0, ResetAt: &reset2},
+				}, nil
+			default:
+				return map[string]quota.BucketSnapshot{
+					"cloud": {RemainingRatio: 0.85},
+				}, nil
+			}
+		},
+	}
+
+	qCfg := config.QuotaConfig{
+		Mode:               "command",
+		MinRemainingRatio:  0.0,
+		WarnRemainingRatio: 0.2,
+		ProbeCacheTTLS:     60,
+		WaitOnExhaustion:   true,
+		WaitPollIntervalS:  30,
+		MaxWaitS:           3600,
+	}
+	engCfg := config.EnginesConfig{
+		Engines: map[string]config.EngineSpec{
+			"stub-eng": {Kind: "stub_qwait", QuotaBucket: "cloud"},
+		},
+	}
+	qg := quota.NewCommandQuotaGuard(qCfg, engCfg, quota.WithCommandClock(fc), quota.WithProbeAdapter(probe))
+
+	var driverSpawns atomic.Int32
+	type waitRecord struct {
+		sessionID string
+		bucket    string
+		resetAt   string
+		attempt   int
+	}
+	var waits []waitRecord
+	var sleepDurations []time.Duration
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(fc),
+		WithQuotaGuard(qg),
+		WithQuotaWaitConfig(qCfg),
+		WithQuotaWaitCallback(func(sessionID string, st quota.Status, _ time.Time, attempt int) {
+			if got := driverSpawns.Load(); got != 0 {
+				t.Errorf("OnWait attempt %d saw %d drivers spawned, want 0", attempt, got)
+			}
+			rs := ""
+			if st.ResetAt != nil {
+				rs = st.ResetAt.UTC().Format(time.RFC3339)
+			}
+			waits = append(waits, waitRecord{
+				sessionID: sessionID,
+				bucket:    st.Bucket,
+				resetAt:   rs,
+				attempt:   attempt,
+			})
+		}),
+		WithQuotaWaitSleep(func(sctx context.Context, d time.Duration) error {
+			if err := sctx.Err(); err != nil {
+				return err
+			}
+			if got := driverSpawns.Load(); got != 0 {
+				t.Errorf("quotaWaitSleep saw %d drivers spawned, want 0", got)
+			}
+			sleepDurations = append(sleepDurations, d)
+			fc.Advance(d)
+			return nil
+		}),
+		WithDriverFactory("stub_qwait", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			driverSpawns.Add(1)
+			return &quotaWaitStubDriver{
+				promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+					return SessionPromptResult{StopReason: "end_turn", Text: "ok after quota wait"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "stub-eng",
+		EngineSpec:   config.EngineSpec{Kind: "stub_qwait", QuotaBucket: "cloud"},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+		t.Fatalf("SetSessionMode: %v", err)
+	}
+
+	res, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "run after quota reset",
+	})
+	if err != nil {
+		t.Fatalf("RunTurn err = %v, want nil", err)
+	}
+	if res.StopReason != "end_turn" || res.AssistantText != "ok after quota wait" {
+		t.Fatalf("RunTurn result = %+v, want end_turn / ok after quota wait", res)
+	}
+	if got := driverSpawns.Load(); got != 1 {
+		t.Fatalf("driver spawns = %d, want 1", got)
+	}
+	if !res.StateDeltaAppended || !strings.Contains(res.PromptSent, "Mode switched to ask_plan.") {
+		t.Fatalf("pending delta lost during pre-turn quota wait: stateDeltaAppended=%v prompt=%q", res.StateDeltaAppended, res.PromptSent)
+	}
+	if len(waits) != 3 {
+		t.Fatalf("wait callback count = %d, want 3; waits=%+v", len(waits), waits)
+	}
+	for i, w := range waits {
+		wantReset := reset1.Format(time.RFC3339)
+		if i == 2 {
+			wantReset = reset2.Format(time.RFC3339)
+		}
+		if w.sessionID != sid || w.bucket != "cloud" || w.resetAt != wantReset || w.attempt != i+1 {
+			t.Fatalf("waits[%d] = %+v, want session=%s bucket=cloud reset=%s attempt=%d", i, w, sid, wantReset, i+1)
+		}
+	}
+	wantSleeps := []time.Duration{5 * time.Minute, 5 * time.Minute, 3*time.Minute + 2*time.Second}
+	if !reflect.DeepEqual(sleepDurations, wantSleeps) {
+		t.Fatalf("sleep durations = %v, want %v", sleepDurations, wantSleeps)
+	}
+
+	var statusEvents []notify.Event
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind == "status" {
+				statusEvents = append(statusEvents, ev)
+			}
+		default:
+			goto doneDrain
+		}
+	}
+doneDrain:
+	if len(statusEvents) != 2 {
+		t.Fatalf("status event count = %d, want 2 (attempt 1 + reset time change, deduped on unchanged poll); events=%+v", len(statusEvents), statusEvents)
+	}
+	if statusEvents[0].Layer != 1 || statusEvents[0].SessionID != sid || statusEvents[0].TurnSeq != 1 ||
+		!strings.Contains(statusEvents[0].Summary, "cloud") || !strings.Contains(statusEvents[0].Summary, reset1.Format(time.RFC3339)) {
+		t.Fatalf("statusEvents[0] = %+v", statusEvents[0])
+	}
+	if statusEvents[1].Layer != 1 || statusEvents[1].SessionID != sid || statusEvents[1].TurnSeq != 1 ||
+		!strings.Contains(statusEvents[1].Summary, "cloud") || !strings.Contains(statusEvents[1].Summary, reset2.Format(time.RFC3339)) {
+		t.Fatalf("statusEvents[1] = %+v", statusEvents[1])
+	}
+}
+
+func TestRunTurnPreTurnQuotaWaitCanceled(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	t0 := time.Date(2026, 12, 28, 11, 0, 0, 0, time.UTC)
+	fc := config.NewFakeClock(t0)
+	store, bs := openACPStore(t, base, fc)
+
+	sid := "s-preturn-qwait-cancel"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	resetAt := t0.Add(30 * time.Minute)
+	var recovered atomic.Bool
+	probe := &stubDetailedQuotaProbe{
+		details: func(_ int) (map[string]quota.BucketSnapshot, error) {
+			if recovered.Load() {
+				return map[string]quota.BucketSnapshot{
+					"cloud": {RemainingRatio: 0.9},
+				}, nil
+			}
+			return map[string]quota.BucketSnapshot{
+				"cloud": {RemainingRatio: 0.0, ResetAt: &resetAt},
+			}, nil
+		},
+	}
+
+	qCfg := config.QuotaConfig{
+		Mode:               "command",
+		MinRemainingRatio:  0.0,
+		WarnRemainingRatio: 0.2,
+		ProbeCacheTTLS:     60,
+		WaitOnExhaustion:   true,
+		WaitPollIntervalS:  30,
+		MaxWaitS:           3600,
+	}
+	engCfg := config.EnginesConfig{
+		Engines: map[string]config.EngineSpec{
+			"stub-eng": {Kind: "stub_qwait_cancel", QuotaBucket: "cloud"},
+		},
+	}
+	qg := quota.NewCommandQuotaGuard(qCfg, engCfg, quota.WithCommandClock(fc), quota.WithProbeAdapter(probe))
+
+	var driverSpawns atomic.Int32
+	sleepEntered := make(chan struct{})
+	var closeOnce sync.Once
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+		WithQuotaGuard(qg),
+		WithQuotaWaitConfig(qCfg),
+		WithQuotaWaitSleep(func(sctx context.Context, _ time.Duration) error {
+			closeOnce.Do(func() { close(sleepEntered) })
+			<-sctx.Done()
+			return sctx.Err()
+		}),
+		WithDriverFactory("stub_qwait_cancel", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			driverSpawns.Add(1)
+			return &quotaWaitStubDriver{
+				promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+					return SessionPromptResult{StopReason: "end_turn", Text: "ok"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "stub-eng",
+		EngineSpec:   config.EngineSpec{Kind: "stub_qwait_cancel", QuotaBucket: "cloud"},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+	if err := mgr.SetSessionMode(sid, "ask_plan"); err != nil {
+		t.Fatalf("SetSessionMode: %v", err)
+	}
+
+	turnCtx, cancelTurn := context.WithCancel(ctx)
+	errCh := make(chan error, 1)
+	go func() {
+		_, rerr := mgr.RunTurn(turnCtx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "cancel while waiting",
+		})
+		errCh <- rerr
+	}()
+
+	<-sleepEntered
+	cancelTurn()
+
+	if err := <-errCh; !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled RunTurn err = %v, want context.Canceled", err)
+	}
+	if got := driverSpawns.Load(); got != 0 {
+		t.Fatalf("S9 violation: driver spawns = %d, want 0 on canceled quota wait", got)
+	}
+	if got := mgr.SessionNewCount(); got != 0 {
+		t.Fatalf("S9 violation: SessionNewCount = %d, want 0 on canceled quota wait", got)
+	}
+
+	// Verify pending delta was restored on cancel and delivered once quota recovers.
+	recovered.Store(true)
+	qg.InvalidateCache()
+	res, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: "after recovery",
+	})
+	if err != nil {
+		t.Fatalf("subsequent RunTurn err = %v", err)
+	}
+	if !res.StateDeltaAppended || !strings.Contains(res.PromptSent, "Mode switched to ask_plan.") {
+		t.Fatalf("pending delta lost after canceled quota wait: %q", res.PromptSent)
+	}
+}
+
+func TestRunTurnMidTurnRuntime429Recovery(t *testing.T) {
+	t.Run("rpc_429_triggers_record429_wait_replay_and_preserves_non_quota_retry_budget", func(t *testing.T) {
+		ctx := context.Background()
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		t0 := time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC)
+		fc := config.NewFakeClock(t0)
+		store, bs := openACPStore(t, base, fc)
+		bus := notify.NewEventBus(16)
+		sub := bus.Subscribe(16)
+		defer sub.Close()
+
+		sid := "s-midturn-429-rpc"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		// Probe always reports healthy 0.90 (simulating probe lag / transient burst 429)
+		// so RunTurn must trigger Record429 on the resolved bucket to activate cooldown waiting.
+		probe := &stubDetailedQuotaProbe{
+			details: func(_ int) (map[string]quota.BucketSnapshot, error) {
+				return map[string]quota.BucketSnapshot{
+					"cloud": {RemainingRatio: 0.90},
+				}, nil
+			},
+		}
+		qCfg := config.QuotaConfig{
+			Mode:               "command",
+			MinRemainingRatio:  0.0,
+			WarnRemainingRatio: 0.2,
+			CircuitBreaker429S: 120,
+			ProbeCacheTTLS:     60,
+			WaitOnExhaustion:   true,
+			WaitPollIntervalS:  30,
+			MaxWaitS:           3600,
+		}
+		engCfg := config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"stub-eng": {Kind: "stub_midturn_429", QuotaBucket: "cloud"},
+			},
+		}
+		qg := quota.NewCommandQuotaGuard(qCfg, engCfg, quota.WithCommandClock(fc), quota.WithProbeAdapter(probe))
+
+		var driverSpawns atomic.Int32
+		var driverCloses atomic.Int32
+		var promptCalls atomic.Int32
+		var promptsMu sync.Mutex
+		var prompts []string
+		var waitBuckets []string
+		var waitResets []time.Time
+		var sleepDurations []time.Duration
+
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithEventBus(bus),
+			WithClock(fc),
+			WithQuotaGuard(qg),
+			WithQuotaWaitConfig(qCfg),
+			WithQuotaWaitCallback(func(sessionID string, st quota.Status, _ time.Time, attempt int) {
+				if sessionID != sid || attempt != 1 {
+					t.Errorf("unexpected OnWait args: sid=%q attempt=%d", sessionID, attempt)
+				}
+				waitBuckets = append(waitBuckets, st.Bucket)
+				if st.ResetAt != nil {
+					waitResets = append(waitResets, *st.ResetAt)
+				}
+			}),
+			WithQuotaWaitSleep(func(sctx context.Context, d time.Duration) error {
+				if err := sctx.Err(); err != nil {
+					return err
+				}
+				sleepDurations = append(sleepDurations, d)
+				fc.Advance(d)
+				return nil
+			}),
+			WithDriverFactory("stub_midturn_429", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				driverSpawns.Add(1)
+				return &quotaWaitStubDriver{
+					onClose: func() { driverCloses.Add(1) },
+					promptFn: func(_ context.Context, _ string, blocks []PromptContentBlock) (SessionPromptResult, error) {
+						call := promptCalls.Add(1)
+						if len(blocks) > 0 {
+							promptsMu.Lock()
+							prompts = append(prompts, blocks[0].Text)
+							promptsMu.Unlock()
+						}
+						switch call {
+						case 1:
+							return SessionPromptResult{}, &RPCError{Code: -32603, Message: "HTTP 429 resource_exhausted"}
+						case 2:
+							// Non-quota retryable ErrEmptySuccess proves the 1-retry budget was NOT consumed by 429 recovery.
+							return SessionPromptResult{StopReason: "end_turn", Text: ""}, nil
+						default:
+							return SessionPromptResult{StopReason: "end_turn", Text: "recovered after 429 and empty"}, nil
+						}
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "stub-eng",
+			EngineSpec:   config.EngineSpec{Kind: "stub_midturn_429", QuotaBucket: "cloud"},
+			ModelID:      "m1",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    2,
+			UserPrompt: "continue work",
+			History: []TurnRecord{
+				{TurnSeq: 1, UserPrompt: "prior user prompt", Assistant: "prior assistant reply"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("RunTurn err = %v, want nil", err)
+		}
+		if res.AssistantText != "recovered after 429 and empty" || res.Retries != 2 {
+			t.Fatalf("RunTurn result = (text=%q, retries=%d), want (recovered after 429 and empty, 2)", res.AssistantText, res.Retries)
+		}
+		if driverSpawns.Load() != 3 || driverCloses.Load() != 2 {
+			t.Fatalf("driver spawns=%d closes=%d, want (3, 2)", driverSpawns.Load(), driverCloses.Load())
+		}
+		if len(waitBuckets) != 1 || waitBuckets[0] != "cloud" {
+			t.Fatalf("waitBuckets = %v, want [cloud]", waitBuckets)
+		}
+		wantCooldownUntil := t0.Add(120 * time.Second)
+		if len(waitResets) != 1 || !waitResets[0].Equal(wantCooldownUntil) {
+			t.Fatalf("waitResets = %v, want [%s]", waitResets, wantCooldownUntil.Format(time.RFC3339))
+		}
+		wantSleeps := []time.Duration{122 * time.Second}
+		if !reflect.DeepEqual(sleepDurations, wantSleeps) {
+			t.Fatalf("sleepDurations = %v, want %v", sleepDurations, wantSleeps)
+		}
+		promptsMu.Lock()
+		gotPrompts := append([]string(nil), prompts...)
+		promptsMu.Unlock()
+		if len(gotPrompts) != 3 || !strings.Contains(gotPrompts[1], "prior user prompt") || !strings.Contains(gotPrompts[1], "prior assistant reply") {
+			t.Fatalf("retry prompt missing replay context: %+v", gotPrompts)
+		}
+
+		var sawStatus bool
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind == "status" && ev.Layer == 1 && ev.SessionID == sid && ev.TurnSeq == 2 &&
+					strings.Contains(ev.Summary, "cloud") && strings.Contains(ev.Summary, wantCooldownUntil.Format(time.RFC3339)) {
+					sawStatus = true
+				}
+			default:
+				goto doneStatusCheck
+			}
+		}
+	doneStatusCheck:
+		if !sawStatus {
+			t.Fatalf("expected Layer-1 status event on EventBus for 429 cooldown wait")
+		}
+	})
+
+	t.Run("inline_resource_exhausted_triggers_quota_wait_and_recovers", func(t *testing.T) {
+		ctx := context.Background()
+		base, runtimeDir, worktree := newIsolatedEnv(t)
+		t0 := time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC)
+		fc := config.NewFakeClock(t0)
+		store, bs := openACPStore(t, base, fc)
+
+		sid := "s-midturn-inline-re"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		resetAt := t0.Add(90 * time.Second)
+		probe := &stubDetailedQuotaProbe{
+			details: func(call int) (map[string]quota.BucketSnapshot, error) {
+				switch call {
+				case 1:
+					// Pre-turn probe passes.
+					return map[string]quota.BucketSnapshot{
+						"cloud": {RemainingRatio: 0.10},
+					}, nil
+				case 2:
+					// Mid-turn re-probe reflects exhausted bucket with ResetAt.
+					return map[string]quota.BucketSnapshot{
+						"cloud": {RemainingRatio: 0.0, ResetAt: &resetAt},
+					}, nil
+				default:
+					return map[string]quota.BucketSnapshot{
+						"cloud": {RemainingRatio: 0.80},
+					}, nil
+				}
+			},
+		}
+		qCfg := config.QuotaConfig{
+			Mode:               "command",
+			MinRemainingRatio:  0.0,
+			WarnRemainingRatio: 0.2,
+			CircuitBreaker429S: 120,
+			ProbeCacheTTLS:     60,
+			WaitOnExhaustion:   true,
+			WaitPollIntervalS:  30,
+			MaxWaitS:           3600,
+		}
+		engCfg := config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"stub-eng": {Kind: "stub_midturn_inline", QuotaBucket: "cloud"},
+			},
+		}
+		qg := quota.NewCommandQuotaGuard(qCfg, engCfg, quota.WithCommandClock(fc), quota.WithProbeAdapter(probe))
+
+		var driverSpawns atomic.Int32
+		var driverCloses atomic.Int32
+		var promptCalls atomic.Int32
+		var waitCalls int
+
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithQuotaGuard(qg),
+			WithQuotaWaitConfig(qCfg),
+			WithQuotaWaitCallback(func(_ string, st quota.Status, _ time.Time, _ int) {
+				waitCalls++
+				if st.ResetAt == nil || !st.ResetAt.Equal(resetAt) {
+					t.Errorf("inline recovery OnWait ResetAt = %v, want %s", st.ResetAt, resetAt.Format(time.RFC3339))
+				}
+			}),
+			WithQuotaWaitSleep(func(sctx context.Context, d time.Duration) error {
+				if err := sctx.Err(); err != nil {
+					return err
+				}
+				fc.Advance(d)
+				return nil
+			}),
+			WithDriverFactory("stub_midturn_inline", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				driverSpawns.Add(1)
+				return &quotaWaitStubDriver{
+					onClose: func() { driverCloses.Add(1) },
+					promptFn: func(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+						if promptCalls.Add(1) == 1 {
+							return SessionPromptResult{
+								StopReason: "end_turn",
+								Text:       `{"error":{"type":"resource_exhausted","message":"quota exceeded"}}`,
+							}, nil
+						}
+						return SessionPromptResult{
+							StopReason: "end_turn",
+							Text:       "recovered after inline resource_exhausted",
+						}, nil
+					},
+				}, nil
+			}),
+		)
+		defer mgr.Shutdown(ctx)
+
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "stub-eng",
+			EngineSpec:   config.EngineSpec{Kind: "stub_midturn_inline", QuotaBucket: "cloud"},
+			ModelID:      "m1",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession: %v", err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{
+			SessionID:  sid,
+			TurnSeq:    1,
+			UserPrompt: "trigger inline quota error",
+		})
+		if err != nil {
+			t.Fatalf("RunTurn err = %v, want nil", err)
+		}
+		if res.AssistantText != "recovered after inline resource_exhausted" || res.Retries != 1 {
+			t.Fatalf("RunTurn = (text=%q, retries=%d), want (recovered after inline resource_exhausted, 1)", res.AssistantText, res.Retries)
+		}
+		if waitCalls != 1 || driverSpawns.Load() != 2 || driverCloses.Load() != 1 {
+			t.Fatalf("waitCalls=%d spawns=%d closes=%d, want (1, 2, 1)", waitCalls, driverSpawns.Load(), driverCloses.Load())
+		}
+	})
+
+	t.Run("isRuntimeQuotaOr429Err_matching", func(t *testing.T) {
+		cases := []struct {
+			name string
+			err  error
+			text string
+			want bool
+		}{
+			{"err_429", errors.New("HTTP 429 Too Many Requests"), "", true},
+			{"err_resource_exhausted", errors.New("RESOURCE_EXHAUSTED"), "", true},
+			{"err_rate_limit_error", errors.New("upstream Rate_Limit_Error"), "", true},
+			{"err_quota_exceeded", errors.New("Quota Exceeded for project"), "", true},
+			{"err_quota_exhausted", errors.New("quota_exhausted"), "", true},
+			{"resp_text_429", errors.New("inline"), "status 429", true},
+			{"resp_text_resource_exhausted", nil, `{"type":"RESOURCE_EXHAUSTED"}`, true},
+			{"normal_error", errors.New("500 internal server error"), "failed", false},
+			{"nil_and_empty", nil, "", false},
+		}
+		for _, tc := range cases {
+			if got := isRuntimeQuotaOr429Err(tc.err, tc.text); got != tc.want {
+				t.Errorf("%s: isRuntimeQuotaOr429Err(%v, %q) = %v, want %v", tc.name, tc.err, tc.text, got, tc.want)
+			}
+		}
+	})
+}
+
+func TestPruneHistoryStage1IdempotentThreePasses(t *testing.T) {
+	ctx := context.Background()
+
+	buildTurns := func() ([]TurnRecord, []string, []string) {
+		turns := make([]TurnRecord, 0, 8)
+		raws := make([]string, 8)
+		shas := make([]string, 8)
+		for k := 1; k <= 8; k++ {
+			lines := make([]string, 0, 60)
+			for i := 1; i <= 60; i++ {
+				lines = append(lines, fmt.Sprintf("turn-%d-line-%02d payload", k, i))
+			}
+			raw := strings.Join(lines, "\n") + "\n"
+			sum := sha256.Sum256([]byte(raw))
+			raws[k-1] = raw
+			shas[k-1] = hex.EncodeToString(sum[:])
+			turns = append(turns, TurnRecord{
+				TurnSeq:     k,
+				UserPrompt:  fmt.Sprintf("prompt-%d", k),
+				Assistant:   fmt.Sprintf("assistant-%d", k),
+				ToolOutputs: []ToolOutput{{ToolName: "ace_shell", Content: raw}},
+			})
+		}
+		return turns, raws, shas
+	}
+
+	cloneResetPruned := func(in []TurnRecord) []TurnRecord {
+		out := make([]TurnRecord, len(in))
+		for i, tr := range in {
+			cp := TurnRecord{
+				TurnSeq:     tr.TurnSeq,
+				UserPrompt:  tr.UserPrompt,
+				Assistant:   tr.Assistant,
+				ToolOutputs: make([]ToolOutput, len(tr.ToolOutputs)),
+			}
+			for j, to := range tr.ToolOutputs {
+				to.Pruned = false
+				cp.ToolOutputs[j] = to
+			}
+			out[i] = cp
+		}
+		return out
+	}
+
+	assertPrunedSnapshot := func(t *testing.T, label string, got []TurnRecord, raws, shas []string, store *db.Store, bs *blobs.Store) {
+		t.Helper()
+		if len(got) != 8 {
+			t.Fatalf("%s: len(got) = %d, want 8", label, len(got))
+		}
+		for k := 1; k <= 5; k++ {
+			to := got[k-1].ToolOutputs[0]
+			if !to.Pruned {
+				t.Fatalf("%s: turn %d Pruned = false, want true", label, k)
+			}
+			if to.CASSHA256 != shas[k-1] {
+				t.Fatalf("%s: turn %d CASSHA256 = %q, want %q", label, k, to.CASSHA256, shas[k-1])
+			}
+			head := make([]string, 0, 10)
+			for i := 1; i <= 10; i++ {
+				head = append(head, fmt.Sprintf("turn-%d-line-%02d payload", k, i))
+			}
+			tail := make([]string, 0, 10)
+			for i := 51; i <= 60; i++ {
+				tail = append(tail, fmt.Sprintf("turn-%d-line-%02d payload", k, i))
+			}
+			wantContent := fmt.Sprintf(
+				"[Pruned Turn %d: 60 lines, cas:sha256:%s; head/tail 10 lines]\n%s\n...\n%s",
+				k, shas[k-1], strings.Join(head, "\n"), strings.Join(tail, "\n"),
+			)
+			if to.Content != wantContent {
+				t.Fatalf("%s: turn %d Content mismatch:\ngot:\n%s\nwant:\n%s", label, k, to.Content, wantContent)
+			}
+			var relPath, compression string
+			if err := store.Reader().QueryRowContext(ctx,
+				`SELECT storage_rel_path, compression FROM attachments WHERE sha256 = ?;`, to.CASSHA256,
+			).Scan(&relPath, &compression); err != nil {
+				t.Fatalf("%s: turn %d lookup attachment %s: %v", label, k, to.CASSHA256, err)
+			}
+			blobBytes, berr := bs.Get(relPath, compression)
+			if berr != nil {
+				t.Fatalf("%s: turn %d bs.Get(%s): %v", label, k, relPath, berr)
+			}
+			if string(blobBytes) != raws[k-1] {
+				t.Fatalf("%s: turn %d CAS blob content mismatch", label, k)
+			}
+		}
+		for k := 6; k <= 8; k++ {
+			to := got[k-1].ToolOutputs[0]
+			if to.Pruned {
+				t.Fatalf("%s: turn %d Pruned = true, want false", label, k)
+			}
+			if to.CASSHA256 != "" {
+				t.Fatalf("%s: turn %d CASSHA256 = %q, want empty", label, k, to.CASSHA256)
+			}
+			if to.Content != raws[k-1] {
+				t.Fatalf("%s: turn %d verbatim content modified", label, k)
+			}
+		}
+	}
+
+	assertAttachmentCount := func(t *testing.T, label string, store *db.Store, want int) {
+		t.Helper()
+		var got int
+		if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM attachments;`).Scan(&got); err != nil {
+			t.Fatalf("%s: count attachments: %v", label, err)
+		}
+		if got != want {
+			t.Fatalf("%s: attachments count = %d, want %d", label, got, want)
+		}
+	}
+
+	for _, tc := range []struct {
+		name        string
+		resetPruned bool
+	}{
+		{name: "preserving_pruned_flag", resetPruned: false},
+		{name: "resetting_pruned_false_deserialized", resetPruned: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, _, _ := newIsolatedEnv(t)
+			fc := config.NewFakeClock(time.Date(2026, 12, 28, 12, 0, 0, 0, time.UTC))
+			store, bs := openACPStore(t, base, fc)
+			turns, raws, shas := buildTurns()
+
+			p1, err := PruneHistoryStage1(ctx, turns, 9, 3, bs, store, fc.Now().Unix())
+			if err != nil {
+				t.Fatalf("pass 1 PruneHistoryStage1: %v", err)
+			}
+			assertPrunedSnapshot(t, "pass1", p1, raws, shas, store, bs)
+			assertAttachmentCount(t, "pass1", store, 5)
+
+			in2 := p1
+			if tc.resetPruned {
+				in2 = cloneResetPruned(p1)
+			}
+			fc.Advance(10 * time.Second)
+			p2, err := PruneHistoryStage1(ctx, in2, 9, 3, bs, store, fc.Now().Unix())
+			if err != nil {
+				t.Fatalf("pass 2 PruneHistoryStage1: %v", err)
+			}
+			assertPrunedSnapshot(t, "pass2", p2, raws, shas, store, bs)
+			assertAttachmentCount(t, "pass2", store, 5)
+
+			in3 := p2
+			if tc.resetPruned {
+				in3 = cloneResetPruned(p2)
+			}
+			fc.Advance(10 * time.Second)
+			p3, err := PruneHistoryStage1(ctx, in3, 9, 3, bs, store, fc.Now().Unix())
+			if err != nil {
+				t.Fatalf("pass 3 PruneHistoryStage1: %v", err)
+			}
+			assertPrunedSnapshot(t, "pass3", p3, raws, shas, store, bs)
+			assertAttachmentCount(t, "pass3", store, 5)
+
+			if !reflect.DeepEqual(p1, p2) {
+				t.Fatalf("pass 2 differed from pass 1:\np1=%+v\np2=%+v", p1, p2)
+			}
+			if !reflect.DeepEqual(p2, p3) {
+				t.Fatalf("pass 3 differed from pass 2:\np2=%+v\np3=%+v", p2, p3)
+			}
+		})
+	}
+}
+
+func TestUnattendedAutonomousDecisionsUpsertWithoutPreexistingCheckpoint(t *testing.T) {
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 28, 12, 30, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	ctx := context.Background()
+
+	sid := "s-unattended-upsert-1"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	var preCount int
+	if err := store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM checkpoints WHERE session_id = ?;`, sid).Scan(&preCount); err != nil {
+		t.Fatalf("count checkpoints before RunTurn: %v", err)
+	}
+	if preCount != 0 {
+		t.Fatalf("preexisting checkpoint count = %d, want 0", preCount)
+	}
+
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithClock(fc),
+	)
+	defer mgr.Shutdown(ctx)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:      sid,
+		EngineID:       "fake-acp",
+		EngineSpec:     config.EngineSpec{Command: fakeACPBinPath, SupportsSystemPromptAppend: true},
+		ModelID:        "m1",
+		RoleID:         config.RoleImplementer,
+		Profile:        defaultProfile(),
+		WorktreePath:   worktree,
+		StaticPrefix:   "STATIC-UNATTENDED",
+		Mode:           "act",
+		UnattendedMode: true,
+		RuntimeDir:     runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession: %v", err)
+	}
+
+	const userPrompt = "[FAKE:AUTONOMOUS_DECISION]"
+	res, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  sid,
+		TurnSeq:    1,
+		UserPrompt: userPrompt,
+	})
+	if err != nil {
+		t.Fatalf("RunTurn: %v", err)
+	}
+	if len(res.AutonomousDecisions) != 1 || res.AutonomousDecisions[0].Topic != "logging" {
+		t.Fatalf("AutonomousDecisions = %+v, want 1 logging decision", res.AutonomousDecisions)
+	}
+	wantBytes, err := json.Marshal(res.AutonomousDecisions)
+	if err != nil {
+		t.Fatalf("marshal expected decisions: %v", err)
+	}
+	wantDecJSON := string(wantBytes)
+
+	var gotPrompt, gotDecJSON string
+	var gotCreatedAt int64
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT user_prompt_raw, autonomous_decisions_json, created_at FROM checkpoints WHERE session_id = ? AND turn_seq = 1;`,
+		sid,
+	).Scan(&gotPrompt, &gotDecJSON, &gotCreatedAt); err != nil {
+		t.Fatalf("query upserted checkpoint after RunTurn: %v", err)
+	}
+	if gotPrompt != userPrompt || gotDecJSON != wantDecJSON || gotCreatedAt != fc.Now().Unix() {
+		t.Fatalf("checkpoint after RunTurn = (prompt=%q, dec=%q, created=%d), want (%q, %q, %d)",
+			gotPrompt, gotDecJSON, gotCreatedAt, userPrompt, wantDecJSON, fc.Now().Unix())
+	}
+
+	// Subsequent UpsertCheckpoint with empty AutonomousDecisionsJSON must preserve autonomous_decisions_json.
+	pre1, post1 := "tree-pre-1", "tree-post-1"
+	fc.Advance(10 * time.Second)
+	if err := store.UpsertCheckpoint(ctx, db.CheckpointRecord{
+		SessionID:          sid,
+		TurnSeq:            1,
+		UserPromptRaw:      userPrompt,
+		PreTreeSHA:         &pre1,
+		PostTreeSHA:        &post1,
+		ChangedFilesText:   "internal/acp/turn.go",
+		VerificationStatus: "passed",
+		CreatedAt:          fc.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("store.UpsertCheckpoint: %v", err)
+	}
+	var gotPost, gotChanged, gotStatus string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT post_tree_sha, changed_files_text, verification_status, autonomous_decisions_json FROM checkpoints WHERE session_id = ? AND turn_seq = 1;`,
+		sid,
+	).Scan(&gotPost, &gotChanged, &gotStatus, &gotDecJSON); err != nil {
+		t.Fatalf("query checkpoint after UpsertCheckpoint: %v", err)
+	}
+	if gotPost != post1 || gotChanged != "internal/acp/turn.go" || gotStatus != "passed" || gotDecJSON != wantDecJSON {
+		t.Fatalf("after UpsertCheckpoint = (post=%q, changed=%q, status=%q, dec=%q), want (%q, %q, %q, %q)",
+			gotPost, gotChanged, gotStatus, gotDecJSON, post1, "internal/acp/turn.go", "passed", wantDecJSON)
+	}
+
+	// Subsequent UpsertTurnCheckpoint with "[]" AutonomousDecisionsJSON must also preserve autonomous_decisions_json.
+	pre2, post2 := "tree-pre-2", "tree-post-2"
+	fc.Advance(10 * time.Second)
+	if err := store.UpsertTurnCheckpoint(ctx, db.CheckpointRecord{
+		SessionID:               sid,
+		TurnSeq:                 1,
+		UserPromptRaw:           userPrompt,
+		PreTreeSHA:              &pre2,
+		PostTreeSHA:             &post2,
+		ChangedFilesText:        "internal/acp/pool.go",
+		VerificationStatus:      "passed",
+		AutonomousDecisionsJSON: "[]",
+		CreatedAt:               fc.Now().Unix(),
+	}); err != nil {
+		t.Fatalf("store.UpsertTurnCheckpoint: %v", err)
+	}
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT post_tree_sha, changed_files_text, verification_status, autonomous_decisions_json FROM checkpoints WHERE session_id = ? AND turn_seq = 1;`,
+		sid,
+	).Scan(&gotPost, &gotChanged, &gotStatus, &gotDecJSON); err != nil {
+		t.Fatalf("query checkpoint after UpsertTurnCheckpoint: %v", err)
+	}
+	if gotPost != post2 || gotChanged != "internal/acp/pool.go" || gotStatus != "passed" || gotDecJSON != wantDecJSON {
+		t.Fatalf("after UpsertTurnCheckpoint = (post=%q, changed=%q, status=%q, dec=%q), want (%q, %q, %q, %q)",
+			gotPost, gotChanged, gotStatus, gotDecJSON, post2, "internal/acp/pool.go", "passed", wantDecJSON)
+	}
+}
+
+func TestWarningEventsUsePublishEphemeralWithoutEvictingSlowSubscriber(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	ctx := context.Background()
+	fc := config.NewFakeClock(time.Date(2026, 12, 28, 13, 0, 0, 0, time.UTC))
+	steerDir := filepath.Join(runtimeDir, "steer")
+	if err := os.MkdirAll(steerDir, 0o700); err != nil {
+		t.Fatalf("mkdir steerDir: %v", err)
+	}
+
+	bus := notify.NewEventBus(64)
+	healthy := bus.Subscribe(64)
+	defer healthy.Close()
+	// Buffer capacity 8 => 75% threshold is (8*3)/4 = 6.
+	slow := bus.Subscribe(8)
+	defer slow.Close()
+
+	// Pre-fill slow subscriber to exact 75% occupancy (6/8) and drain healthy.
+	for i := 1; i <= 6; i++ {
+		bus.Publish(notify.Event{
+			Seq:       int64(i),
+			SessionID: "s-prefill",
+			Kind:      "status",
+			Summary:   fmt.Sprintf("prefill-%d", i),
+			CreatedAt: fc.Now().Unix(),
+		})
+		<-healthy.C()
+	}
+	if len(slow.C()) != 6 || slow.Evicted() || bus.EvictedCount() != 0 {
+		t.Fatalf("prefill state = (slowLen=%d, evicted=%v, evictedCount=%d), want (6, false, 0)",
+			len(slow.C()), slow.Evicted(), bus.EvictedCount())
+	}
+
+	mgr := NewWorkerManager(
+		WithEventBus(bus),
+		WithClock(fc),
+		WithDriverFactory("stub_drain_warn", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			return &toolOutcomeStubDriver{
+				onUpdate: cfg.Callbacks.OnUpdate,
+				promptFn: func(_ context.Context, providerSID string, _ func(UpdateEvent)) (SessionPromptResult, error) {
+					qPath := filepath.Join(steerDir, SanitizeSessionID(providerSID)+".queue")
+					if werr := os.WriteFile(qPath, []byte("{malformed-json\n"), 0o600); werr != nil {
+						return SessionPromptResult{}, werr
+					}
+					return SessionPromptResult{StopReason: "end_turn", Text: "done"}, nil
+				},
+			}, nil
+		}),
+	)
+	defer mgr.Shutdown(ctx)
+
+	// 1. cleanupDetached warning (internal/acp/pool.go): non-empty directory at .queue triggers os.Remove failure.
+	detachedQueueDir := filepath.Join(steerDir, SanitizeSessionID("acp-detached-warn")+".queue")
+	if err := os.MkdirAll(detachedQueueDir, 0o700); err != nil {
+		t.Fatalf("mkdir detachedQueueDir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(detachedQueueDir, "blocker"), []byte("x"), 0o600); err != nil {
+		t.Fatalf("write blocker: %v", err)
+	}
+	mgr.cleanupDetached(ctx, []detachedSession{{
+		runtimeDir:   runtimeDir,
+		steerDir:     steerDir,
+		sessionID:    "s-warn-detached",
+		acpSessionID: "acp-detached-warn",
+	}})
+
+	select {
+	case ev := <-healthy.C():
+		if ev.Seq != 0 || ev.Kind != "warning" || ev.SessionID != "s-warn-detached" || !strings.Contains(ev.Summary, "remove steer queue") {
+			t.Fatalf("healthy cleanupDetached warning = %+v, want Seq=0 Kind=warning SessionID=s-warn-detached", ev)
+		}
+	default:
+		t.Fatalf("healthy subscriber did not receive cleanupDetached warning")
+	}
+	if slow.Evicted() || bus.EvictedCount() != 0 || bus.SubscriberCount() != 2 || len(slow.C()) != 6 {
+		t.Fatalf("after cleanupDetached warning: evicted=%v evictedCount=%d subs=%d slowLen=%d, want (false, 0, 2, 6)",
+			slow.Evicted(), bus.EvictedCount(), bus.SubscriberCount(), len(slow.C()))
+	}
+
+	// 2. DrainSteerQueue warning during RunTurn (internal/acp/turn.go): malformed steer queue JSON triggers warning.
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    "s-warn-drain",
+		EngineID:     "eng-drain",
+		EngineSpec:   config.EngineSpec{Kind: "stub_drain_warn", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		RoleID:       config.RoleImplementer,
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession s-warn-drain: %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:  "s-warn-drain",
+		TurnSeq:    1,
+		UserPrompt: "trigger drain warning",
+	}); err != nil {
+		t.Fatalf("RunTurn s-warn-drain: %v", err)
+	}
+
+	sawDrainWarn := false
+	for drainLoop := true; drainLoop; {
+		select {
+		case ev := <-healthy.C():
+			if ev.Kind == "warning" && ev.SessionID == "s-warn-drain" && ev.Seq == 0 && strings.Contains(ev.Summary, "decode steer line") {
+				sawDrainWarn = true
+			}
+		default:
+			drainLoop = false
+		}
+	}
+	if !sawDrainWarn {
+		t.Fatalf("healthy subscriber did not receive DrainSteerQueue warning event")
+	}
+	if slow.Evicted() || bus.EvictedCount() != 0 || bus.SubscriberCount() != 2 || len(slow.C()) != 6 {
+		t.Fatalf("after DrainSteerQueue warning: evicted=%v evictedCount=%d subs=%d slowLen=%d, want (false, 0, 2, 6)",
+			slow.Evicted(), bus.EvictedCount(), bus.SubscriberCount(), len(slow.C()))
+	}
+
+	// 3. Persisted event still lands in slow subscriber's remaining capacity (6 -> 7) without eviction.
+	bus.Publish(notify.Event{
+		Seq:       100,
+		SessionID: "s-warn-drain",
+		Kind:      "assistant_message",
+		Summary:   "persisted-after-warnings",
+		CreatedAt: fc.Now().Unix(),
+	})
+	if slow.Evicted() || bus.EvictedCount() != 0 || len(slow.C()) != 7 {
+		t.Fatalf("after persisted Publish: evicted=%v evictedCount=%d slowLen=%d, want (false, 0, 7)",
+			slow.Evicted(), bus.EvictedCount(), len(slow.C()))
+	}
 }

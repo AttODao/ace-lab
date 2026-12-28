@@ -2531,3 +2531,164 @@ trigger = "forgejo:push"
 		t.Fatalf("ValidateDaemonConfig webhook whitespace schedule err = %v, want ErrInvalidConfig", wsErr)
 	}
 }
+
+func TestQuotaFloorAndWaitOnExhaustionConfig(t *testing.T) {
+	dir := isolateXDGEnv(t)
+
+	t.Run("TOML defaults when quota fields are omitted", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			content string
+		}{
+			{
+				name:    "empty config omits quota table",
+				content: "",
+			},
+			{
+				name:    "quota table present with fields omitted",
+				content: "[quota]\nmode = \"budget_rate\"\n",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				p := writeTempFile(t, dir, strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.content)
+				cfg, err := LoadDaemonConfig(p)
+				if err != nil {
+					t.Fatalf("LoadDaemonConfig(%s): %v", tc.name, err)
+				}
+				if cfg.Quota.MinRemainingRatio != 0.0 {
+					t.Fatalf("MinRemainingRatio = %v, want 0.0", cfg.Quota.MinRemainingRatio)
+				}
+				if !cfg.Quota.WaitOnExhaustion {
+					t.Fatalf("WaitOnExhaustion = %v, want true", cfg.Quota.WaitOnExhaustion)
+				}
+				if cfg.Quota.WaitPollIntervalS != 60 {
+					t.Fatalf("WaitPollIntervalS = %d, want 60", cfg.Quota.WaitPollIntervalS)
+				}
+				if cfg.Quota.MaxWaitS != 0 {
+					t.Fatalf("MaxWaitS = %d, want 0", cfg.Quota.MaxWaitS)
+				}
+			})
+		}
+	})
+
+	t.Run("explicit wait_on_exhaustion false and valid boundary values in TOML", func(t *testing.T) {
+		p := writeTempFile(t, dir, "quota-explicit-false.toml", `
+[quota]
+mode = "budget_rate"
+min_remaining_ratio = 0.0
+wait_on_exhaustion = false
+wait_poll_interval_s = 0
+max_wait_s = 0
+`)
+		cfg, err := LoadDaemonConfig(p)
+		if err != nil {
+			t.Fatalf("LoadDaemonConfig explicit false: %v", err)
+		}
+		if cfg.Quota.MinRemainingRatio != 0.0 {
+			t.Fatalf("MinRemainingRatio = %v, want 0.0", cfg.Quota.MinRemainingRatio)
+		}
+		if cfg.Quota.WaitOnExhaustion {
+			t.Fatalf("WaitOnExhaustion = true, want false")
+		}
+		if cfg.Quota.WaitPollIntervalS != 0 {
+			t.Fatalf("WaitPollIntervalS = %d, want 0", cfg.Quota.WaitPollIntervalS)
+		}
+		if cfg.Quota.MaxWaitS != 0 {
+			t.Fatalf("MaxWaitS = %d, want 0", cfg.Quota.MaxWaitS)
+		}
+
+		pMax := writeTempFile(t, dir, "quota-max-poll.toml", `
+[quota]
+mode = "budget_rate"
+min_remaining_ratio = 0.0
+wait_on_exhaustion = true
+wait_poll_interval_s = 3600
+max_wait_s = 7200
+`)
+		cfgMax, err := LoadDaemonConfig(pMax)
+		if err != nil {
+			t.Fatalf("LoadDaemonConfig upper poll bound: %v", err)
+		}
+		if cfgMax.Quota.WaitPollIntervalS != 3600 || cfgMax.Quota.MaxWaitS != 7200 || !cfgMax.Quota.WaitOnExhaustion {
+			t.Fatalf("upper bound quota mismatch: %+v", cfgMax.Quota)
+		}
+	})
+
+	t.Run("min_remaining_ratio accepts 0.0 and rejects negative", func(t *testing.T) {
+		dc, _, _ := minimalValidBundle(t)
+		dc.Quota.MinRemainingRatio = 0.0
+		if err := ValidateDaemonConfig(&dc); err != nil {
+			t.Fatalf("ValidateDaemonConfig(min_remaining_ratio=0.0) err = %v, want nil", err)
+		}
+
+		dcNeg, _, _ := minimalValidBundle(t)
+		dcNeg.Quota.MinRemainingRatio = -0.01
+		err := ValidateDaemonConfig(&dcNeg)
+		if !errors.Is(err, ErrInvalidConfig) {
+			t.Fatalf("ValidateDaemonConfig(min_remaining_ratio=-0.01) err = %v, want ErrInvalidConfig", err)
+		}
+		if !strings.Contains(err.Error(), "min_remaining_ratio") {
+			t.Fatalf("err = %q, want mention of min_remaining_ratio", err.Error())
+		}
+
+		pNeg := writeTempFile(t, dir, "quota-neg-ratio.toml", "[quota]\nmin_remaining_ratio = -0.01\n")
+		_, loadErr := LoadDaemonConfig(pNeg)
+		if !errors.Is(loadErr, ErrInvalidConfig) {
+			t.Fatalf("LoadDaemonConfig(min_remaining_ratio=-0.01) err = %v, want ErrInvalidConfig", loadErr)
+		}
+		if !strings.Contains(loadErr.Error(), "min_remaining_ratio") {
+			t.Fatalf("loadErr = %q, want mention of min_remaining_ratio", loadErr.Error())
+		}
+	})
+
+	t.Run("validation rejects out-of-range wait_poll_interval_s and max_wait_s", func(t *testing.T) {
+		cases := []struct {
+			name       string
+			tomlBody   string
+			mutate     func(*DaemonConfig)
+			wantSubstr string
+		}{
+			{
+				name:       "wait_poll_interval_s negative",
+				tomlBody:   "[quota]\nwait_poll_interval_s = -1\n",
+				mutate:     func(d *DaemonConfig) { d.Quota.WaitPollIntervalS = -1 },
+				wantSubstr: "wait_poll_interval_s",
+			},
+			{
+				name:       "wait_poll_interval_s above 3600",
+				tomlBody:   "[quota]\nwait_poll_interval_s = 3601\n",
+				mutate:     func(d *DaemonConfig) { d.Quota.WaitPollIntervalS = 3601 },
+				wantSubstr: "wait_poll_interval_s",
+			},
+			{
+				name:       "max_wait_s negative",
+				tomlBody:   "[quota]\nmax_wait_s = -1\n",
+				mutate:     func(d *DaemonConfig) { d.Quota.MaxWaitS = -1 },
+				wantSubstr: "max_wait_s",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				dc, _, _ := minimalValidBundle(t)
+				tc.mutate(&dc)
+				err := ValidateDaemonConfig(&dc)
+				if !errors.Is(err, ErrInvalidConfig) {
+					t.Fatalf("ValidateDaemonConfig(%s) err = %v, want ErrInvalidConfig", tc.name, err)
+				}
+				if !strings.Contains(err.Error(), tc.wantSubstr) {
+					t.Fatalf("ValidateDaemonConfig(%s) err = %q, want substring %q", tc.name, err.Error(), tc.wantSubstr)
+				}
+
+				p := writeTempFile(t, dir, strings.ReplaceAll(tc.name, " ", "_")+".toml", tc.tomlBody)
+				_, loadErr := LoadDaemonConfig(p)
+				if !errors.Is(loadErr, ErrInvalidConfig) {
+					t.Fatalf("LoadDaemonConfig(%s) err = %v, want ErrInvalidConfig", tc.name, loadErr)
+				}
+				if !strings.Contains(loadErr.Error(), tc.wantSubstr) {
+					t.Fatalf("LoadDaemonConfig(%s) err = %q, want substring %q", tc.name, loadErr.Error(), tc.wantSubstr)
+				}
+			})
+		}
+	})
+}

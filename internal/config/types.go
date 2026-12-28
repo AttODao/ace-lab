@@ -174,6 +174,9 @@ type QuotaConfig struct {
 	ProbeCommand        []string            `toml:"probe_command"`
 	ProbeTimeoutS       int                 `toml:"probe_timeout_s"`
 	ProbeCacheTTLS      int                 `toml:"probe_cache_ttl_s"`
+	WaitOnExhaustion    bool                `toml:"wait_on_exhaustion"`
+	WaitPollIntervalS   int                 `toml:"wait_poll_interval_s"`
+	MaxWaitS            int                 `toml:"max_wait_s"`
 	GroupMap            map[string]string   `toml:"group_map"`
 	BucketModelGlobs    map[string][]string `toml:"bucket_model_globs"`
 }
