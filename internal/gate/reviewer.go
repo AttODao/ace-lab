@@ -1060,7 +1060,12 @@ func countTrailingBackticks(s string) int {
 	return n
 }
 
-func extractFencedJSONBlocks(norm string) (blocks []string, outside string, hasJSONLikeFence bool) {
+type fencedJSONBlock struct {
+	body     string
+	explicit bool
+}
+
+func extractFencedJSONBlocks(norm string) (blocks []fencedJSONBlock, outside string, hasJSONLikeFence bool, hasNonJSONFence bool) {
 	lines := strings.Split(norm, "\n")
 	var (
 		inFence        bool
@@ -1073,6 +1078,7 @@ func extractFencedJSONBlocks(norm string) (blocks []string, outside string, hasJ
 	flushBlock := func() {
 		if !fenceIsJSON {
 			fenceBuf = fenceBuf[:0]
+			hasNonJSONFence = true
 			return
 		}
 		body := strings.TrimSpace(strings.Join(fenceBuf, "\n"))
@@ -1080,9 +1086,14 @@ func extractFencedJSONBlocks(norm string) (blocks []string, outside string, hasJ
 		if body == "" {
 			return
 		}
-		blocks = append(blocks, body)
 		if fenceExplicit || strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
+			blocks = append(blocks, fencedJSONBlock{
+				body:     body,
+				explicit: fenceExplicit,
+			})
 			hasJSONLikeFence = true
+		} else {
+			hasNonJSONFence = true
 		}
 	}
 
@@ -1097,7 +1108,10 @@ func extractFencedJSONBlocks(norm string) (blocks []string, outside string, hasJ
 					if len(inner) > 4 && strings.EqualFold(inner[:4], "json") && (inner[4] == ' ' || inner[4] == '\t') {
 						payload := strings.TrimSpace(inner[4:])
 						if payload != "" {
-							blocks = append(blocks, payload)
+							blocks = append(blocks, fencedJSONBlock{
+								body:     payload,
+								explicit: true,
+							})
 							hasJSONLikeFence = true
 						}
 						if rest := strings.TrimSpace(after[closeIdx+ticks:]); rest != "" {
@@ -1106,7 +1120,10 @@ func extractFencedJSONBlocks(norm string) (blocks []string, outside string, hasJ
 						continue
 					}
 					if strings.HasPrefix(inner, "{") || strings.HasPrefix(inner, "[") {
-						blocks = append(blocks, inner)
+						blocks = append(blocks, fencedJSONBlock{
+							body:     inner,
+							explicit: false,
+						})
 						hasJSONLikeFence = true
 						if rest := strings.TrimSpace(after[closeIdx+ticks:]); rest != "" {
 							outsideBuf = append(outsideBuf, rest)
@@ -1173,11 +1190,17 @@ func extractFencedJSONBlocks(norm string) (blocks []string, outside string, hasJ
 			flushBlock()
 		} else if !fenceIsJSON {
 			fenceBuf = fenceBuf[:0]
+			hasNonJSONFence = true
 		} else {
-			outsideBuf = append(outsideBuf, fenceBuf...)
+			body := strings.TrimSpace(strings.Join(fenceBuf, "\n"))
+			if strings.HasPrefix(body, "{") || strings.HasPrefix(body, "[") {
+				flushBlock()
+			} else {
+				outsideBuf = append(outsideBuf, fenceBuf...)
+			}
 		}
 	}
-	return blocks, strings.Join(outsideBuf, "\n"), hasJSONLikeFence
+	return blocks, strings.Join(outsideBuf, "\n"), hasJSONLikeFence, hasNonJSONFence
 }
 
 func hasTrailingJSONTokens(rem string) bool {
@@ -1197,10 +1220,34 @@ func hasTrailingJSONTokens(rem string) bool {
 	return json.Valid([]byte(rem))
 }
 
-func extractBalancedJSONSpans(s string) []string {
+type balancedJSONSpan struct {
+	text               string
+	sameLineTrailing   bool
+	trailingJSONTokens bool
+}
+
+func looksLikeTruncatedJSONStart(s string) bool {
+	if len(s) < 2 {
+		return false
+	}
+	openCh := s[0]
+	rest := strings.TrimLeft(s[1:], " \t\r\n")
+	if rest == "" {
+		return false
+	}
+	if openCh == '{' {
+		return rest[0] == '"'
+	}
+	if openCh == '[' {
+		return rest[0] == '{'
+	}
+	return false
+}
+
+func extractBalancedJSONSpans(s string) (spans []balancedJSONSpan, truncated bool) {
 	trimmed := strings.TrimSpace(s)
 	if trimmed == "" {
-		return nil
+		return nil, false
 	}
 
 	maxWork := len(trimmed) * 16
@@ -1212,7 +1259,6 @@ func extractBalancedJSONSpans(s string) []string {
 	}
 	work := 0
 
-	var spans []string
 	for i := 0; i < len(trimmed) && work < maxWork; i++ {
 		openCh := trimmed[i]
 		if openCh != '{' && openCh != '[' {
@@ -1268,133 +1314,272 @@ func extractBalancedJSONSpans(s string) []string {
 		}
 
 		if endIdx < 0 {
+			if i == 0 || looksLikeTruncatedJSONStart(trimmed[i:]) {
+				return nil, true
+			}
 			continue
 		}
 		span := trimmed[i : endIdx+1]
 		if !json.Valid([]byte(span)) {
 			continue
 		}
-		if i == 0 && endIdx+1 < len(trimmed) {
+		var sameLineTrailing bool
+		var trailingTokens bool
+		if endIdx+1 < len(trimmed) {
 			after := trimmed[endIdx+1:]
+			sameLine := after
+			if nl := strings.IndexByte(after, '\n'); nl >= 0 {
+				sameLine = after[:nl]
+			}
+			if strings.TrimSpace(sameLine) != "" {
+				sameLineTrailing = true
+			}
 			rem := strings.TrimSpace(after)
-			if rem != "" {
-				leadingWS := after[:len(after)-len(strings.TrimLeft(after, " \t\r\n"))]
-				if !strings.ContainsRune(leadingWS, '\n') || hasTrailingJSONTokens(rem) {
-					return nil
-				}
+			if rem != "" && hasTrailingJSONTokens(rem) {
+				trailingTokens = true
 			}
 		}
-		spans = append(spans, span)
+		spans = append(spans, balancedJSONSpan{
+			text:               span,
+			sameLineTrailing:   sameLineTrailing,
+			trailingJSONTokens: trailingTokens,
+		})
 		i = endIdx
 	}
-	return spans
+	if work >= maxWork {
+		return nil, true
+	}
+	return spans, false
 }
 
-func extractJSONCandidates(raw string) []string {
-	norm := strings.ReplaceAll(strings.TrimPrefix(raw, "\uFEFF"), "\r\n", "\n")
-	if strings.TrimSpace(norm) == "" {
-		return nil
+func looksLikeDecisionPayload(cand string) bool {
+	trimmed := strings.TrimSpace(cand)
+	if trimmed == "" || (trimmed[0] != '{' && trimmed[0] != '[') {
+		return false
 	}
-
-	var out []string
-	seen := make(map[string]bool, 4)
-	add := func(cand string) {
-		c := strings.TrimSpace(cand)
-		if c == "" || seen[c] {
-			return
+	if !json.Valid([]byte(trimmed)) {
+		return false
+	}
+	if trimmed[0] == '{' {
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal([]byte(trimmed), &obj); err != nil {
+			return false
 		}
-		seen[c] = true
-		out = append(out, c)
+		for k := range obj {
+			if strings.EqualFold(k, "decisions") || strings.EqualFold(k, "proposal_id") {
+				return true
+			}
+		}
+		return false
 	}
-
-	// (a) Direct payload or leading fenced code block stripped by stripOptionalJSONFence.
-	add(stripOptionalJSONFence(norm))
-
-	// (b) Embedded fenced markdown code blocks (```json ... ``` or ``` ... ```).
-	fencedBlocks, outsideFences, hasJSONLikeFence := extractFencedJSONBlocks(norm)
-	for _, blk := range fencedBlocks {
-		add(blk)
+	var arr []json.RawMessage
+	if err := json.Unmarshal([]byte(trimmed), &arr); err != nil {
+		return false
 	}
-
-	// (c) Outermost balanced JSON {...} or [...] spans when preamble/epilogue prose surrounds raw JSON.
-	// Skip when a JSON-like fenced block was already present so trailing garbage or unknown fields
-	// inside a fenced block are not bypassed by balanced-span fallback.
-	if !hasJSONLikeFence {
-		for _, span := range extractBalancedJSONSpans(outsideFences) {
-			add(span)
+	for _, elem := range arr {
+		et := bytes.TrimSpace(elem)
+		if len(et) == 0 || et[0] != '{' {
+			continue
+		}
+		var obj map[string]json.RawMessage
+		if err := json.Unmarshal(et, &obj); err != nil {
+			continue
+		}
+		for k := range obj {
+			if strings.EqualFold(k, "proposal_id") {
+				return true
+			}
 		}
 	}
+	return false
+}
 
-	return out
+func decodeStrictJSON(data []byte, dst any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(dst); err != nil {
+		return err
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return errors.New("unexpected trailing json tokens")
+	}
+	return nil
+}
+
+func validateDecisionSlice(list []AdjudicationDecision) error {
+	for i, elem := range list {
+		if strings.TrimSpace(elem.ProposalID) == "" {
+			return fmt.Errorf("decision[%d] missing proposal_id", i)
+		}
+	}
+	return nil
+}
+
+func decodeAdjudicationCandidate(cand string, allowEmpty bool) ([]AdjudicationDecision, error) {
+	rawBytes := []byte(cand)
+	if strings.HasPrefix(cand, "[") {
+		var list []AdjudicationDecision
+		if err := decodeStrictJSON(rawBytes, &list); err != nil {
+			return nil, err
+		}
+		if len(list) == 0 {
+			if !allowEmpty {
+				return nil, errors.New("empty decision list not permitted in embedded prose")
+			}
+			return []AdjudicationDecision{}, nil
+		}
+		if err := validateDecisionSlice(list); err != nil {
+			return nil, err
+		}
+		return list, nil
+	}
+
+	if !strings.HasPrefix(cand, "{") {
+		return nil, errors.New("expected JSON object or array")
+	}
+
+	var envelope struct {
+		Decisions []AdjudicationDecision `json:"decisions"`
+	}
+	envErr := decodeStrictJSON(rawBytes, &envelope)
+	if envErr == nil && envelope.Decisions != nil {
+		if len(envelope.Decisions) == 0 {
+			if !allowEmpty {
+				return nil, errors.New("empty decision list not permitted in embedded prose")
+			}
+			return []AdjudicationDecision{}, nil
+		}
+		if err := validateDecisionSlice(envelope.Decisions); err != nil {
+			return nil, err
+		}
+		return envelope.Decisions, nil
+	}
+
+	var single AdjudicationDecision
+	singleErr := decodeStrictJSON(rawBytes, &single)
+	if singleErr == nil {
+		if strings.TrimSpace(single.ProposalID) == "" {
+			return nil, errors.New("decision missing proposal_id")
+		}
+		return []AdjudicationDecision{single}, nil
+	}
+
+	if envErr != nil && strings.Contains(envErr.Error(), `"proposal_id"`) {
+		return nil, singleErr
+	}
+	if envErr != nil {
+		return nil, envErr
+	}
+	return nil, singleErr
 }
 
 func parseAdjudicationDecisions(raw string) ([]AdjudicationDecision, error) {
-	if strings.TrimSpace(raw) == "" {
+	norm := strings.ReplaceAll(strings.TrimPrefix(raw, "\uFEFF"), "\r\n", "\n")
+	trimmed := strings.TrimSpace(norm)
+	if trimmed == "" {
 		return nil, fmt.Errorf("%w: empty response", ErrInvalidAdjudicationResponse)
 	}
 
-	candidates := extractJSONCandidates(raw)
-	if len(candidates) == 0 {
-		return nil, fmt.Errorf("%w: empty response", ErrInvalidAdjudicationResponse)
+	preview := procutil.TruncateUTF8Preview(procutil.ScrubSecrets(trimmed), 160)
+	formatErr := func(detail error) error {
+		if detail != nil {
+			return fmt.Errorf("%w: expected {\"decisions\":[...]} or [...] (%s; preview=%q)",
+				ErrInvalidAdjudicationResponse, procutil.ScrubSecrets(detail.Error()), preview)
+		}
+		return fmt.Errorf("%w: expected {\"decisions\":[...]} or [...] (preview=%q)", ErrInvalidAdjudicationResponse, preview)
 	}
 
-	decodeStrict := func(data []byte, dst any) error {
-		dec := json.NewDecoder(bytes.NewReader(data))
-		dec.DisallowUnknownFields()
-		if err := dec.Decode(dst); err != nil {
-			return err
+	// Tier 1: Entire trimmed response is a single direct JSON value (no fences).
+	// Empty decision lists ([] or {"decisions":[]}) are permitted here.
+	if !strings.HasPrefix(trimmed, "```") && json.Valid([]byte(trimmed)) {
+		decisions, err := decodeAdjudicationCandidate(trimmed, true)
+		if err != nil {
+			return nil, formatErr(err)
 		}
-		var trailing any
-		if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
-			return errors.New("unexpected trailing json tokens")
-		}
-		return nil
+		return decisions, nil
 	}
 
-	var lastDetailErr error
-	for _, cand := range candidates {
-		rawBytes := []byte(cand)
-		if strings.HasPrefix(cand, "[") {
-			var list []AdjudicationDecision
-			if err := decodeStrict(rawBytes, &list); err == nil {
-				return list, nil
-			} else {
-				lastDetailErr = err
+	// Tier 2: Fenced JSON-like blocks (```json ... ``` or ``` {...}/[...] ```).
+	// Evaluate ALL JSON-like fenced blocks; fail closed on any malformed block or ambiguity.
+	fencedBlocks, outsideFences, hasJSONLikeFence, hasNonJSONFence := extractFencedJSONBlocks(norm)
+	if hasJSONLikeFence {
+		outsideEmpty := strings.TrimSpace(outsideFences) == "" && !hasNonJSONFence
+		allowEmpty := len(fencedBlocks) == 1 && (fencedBlocks[0].explicit || outsideEmpty)
+
+		var (
+			validMatches [][]AdjudicationDecision
+			firstErr     error
+		)
+		for _, blk := range fencedBlocks {
+			decisions, err := decodeAdjudicationCandidate(blk.body, allowEmpty)
+			if err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				continue
+			}
+			validMatches = append(validMatches, decisions)
+		}
+		if len(validMatches) > 1 {
+			return nil, fmt.Errorf("%w: ambiguous multiple JSON decision blocks (preview=%q)", ErrInvalidAdjudicationResponse, preview)
+		}
+		if firstErr != nil {
+			return nil, formatErr(firstErr)
+		}
+		if len(validMatches) == 1 {
+			return validMatches[0], nil
+		}
+		return nil, formatErr(nil)
+	}
+
+	// Tier 3: Outermost balanced JSON {...} or [...] spans extracted from surrounding prose.
+	// Empty decision lists ([] or {"decisions":[]}) are NEVER permitted in embedded prose.
+	spans, truncated := extractBalancedJSONSpans(outsideFences)
+	if truncated {
+		return nil, formatErr(errors.New("unclosed or truncated JSON payload"))
+	}
+
+	var (
+		validMatches      [][]AdjudicationDecision
+		decodedValidCount int
+		malformedErr      error
+	)
+	for _, sp := range spans {
+		isDecisionLike := looksLikeDecisionPayload(sp.text)
+		decisions, err := decodeAdjudicationCandidate(sp.text, false)
+		if err != nil {
+			if isDecisionLike && malformedErr == nil {
+				malformedErr = err
 			}
 			continue
 		}
-
-		var envelope struct {
-			Decisions []AdjudicationDecision `json:"decisions"`
-		}
-		envErr := decodeStrict(rawBytes, &envelope)
-		if envErr == nil && envelope.Decisions != nil {
-			return envelope.Decisions, nil
-		}
-
-		var single AdjudicationDecision
-		singleErr := decodeStrict(rawBytes, &single)
-		if singleErr == nil && strings.TrimSpace(single.ProposalID) != "" {
-			return []AdjudicationDecision{single}, nil
-		}
-
-		if strings.HasPrefix(cand, "{") {
-			if singleErr != nil && envErr != nil && strings.Contains(envErr.Error(), `"proposal_id"`) {
-				lastDetailErr = singleErr
-			} else if envErr != nil {
-				lastDetailErr = envErr
-			} else if singleErr != nil {
-				lastDetailErr = singleErr
+		decodedValidCount++
+		if sp.sameLineTrailing {
+			if malformedErr == nil {
+				malformedErr = errors.New("unexpected trailing text on same line as JSON block")
 			}
+			continue
 		}
+		if sp.trailingJSONTokens {
+			if malformedErr == nil {
+				malformedErr = errors.New("unexpected trailing json tokens")
+			}
+			continue
+		}
+		validMatches = append(validMatches, decisions)
 	}
 
-	preview := procutil.TruncateUTF8Preview(procutil.ScrubSecrets(strings.TrimSpace(raw)), 160)
-	if lastDetailErr != nil {
-		return nil, fmt.Errorf("%w: expected {\"decisions\":[...]} or [...] (%s; preview=%q)",
-			ErrInvalidAdjudicationResponse, procutil.ScrubSecrets(lastDetailErr.Error()), preview)
+	if decodedValidCount > 1 {
+		return nil, fmt.Errorf("%w: ambiguous multiple JSON decision blocks (preview=%q)", ErrInvalidAdjudicationResponse, preview)
 	}
-	return nil, fmt.Errorf("%w: expected {\"decisions\":[...]} or [...] (preview=%q)", ErrInvalidAdjudicationResponse, preview)
+	if malformedErr != nil {
+		return nil, formatErr(malformedErr)
+	}
+	if len(validMatches) == 1 {
+		return validMatches[0], nil
+	}
+	return nil, formatErr(nil)
 }
 
 func (a *ProposalAdjudicator) applyDeps(clk config.Clock) ApplyProposalDeps {
