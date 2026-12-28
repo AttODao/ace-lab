@@ -736,6 +736,15 @@ func formatFlowMacroParamsSummary(rawJSON string) string {
 	return strings.Join(parts, ", ")
 }
 
+func flowGateRunnerForSpec(g config.GateSpec) string {
+	lc := strings.TrimSpace(g.LockClass)
+	be := strings.TrimSpace(g.Backend)
+	if lc == "heavy" || strings.HasPrefix(lc, "device:") || be == "offload" {
+		return "exec"
+	}
+	return "shell"
+}
+
 func collectFlowSkillMacros(ctx context.Context, store *db.Store, primaryProjectID, worktreePath string) []knowledge.SkillMacroSummary {
 	pid := strings.TrimSpace(primaryProjectID)
 	wt := strings.TrimSpace(worktreePath)
@@ -761,8 +770,8 @@ func collectFlowSkillMacros(ctx context.Context, store *db.Store, primaryProject
 				byName[fullName] = knowledge.SkillMacroSummary{
 					Name:        fullName,
 					Description: fmt.Sprintf("Project verification gate %q (%s)", gName, gCmd),
-					Runner:      "exec",
-					ReadOnly:    true,
+					Runner:      flowGateRunnerForSpec(g),
+					ReadOnly:    false,
 					Origin:      "config",
 				}
 			}

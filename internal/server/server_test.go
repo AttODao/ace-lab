@@ -316,6 +316,7 @@ type envConfig struct {
 	middleware            []config.MiddlewareSpec
 	scheduledJobs         []config.ScheduledJobConfig
 	staleTerms            []string
+	grandfatheredSkills   []string
 	learning              *config.LearningConfig
 	taskRunner            func(ctx context.Context, job config.ScheduledJobConfig) (int, string, error)
 }
@@ -415,10 +416,11 @@ func newTestEnv(t *testing.T, ec envConfig) *testEnv {
 				CheckpointMaxTurns:      20,
 				CheckpointRetentionDays: 7,
 			},
-			Middleware:    ec.middleware,
-			Projects:      projects,
-			ScheduledJobs: ec.scheduledJobs,
-			StaleTerms:    ec.staleTerms,
+			Middleware:          ec.middleware,
+			Projects:            projects,
+			ScheduledJobs:       ec.scheduledJobs,
+			StaleTerms:          ec.staleTerms,
+			GrandfatheredSkills: ec.grandfatheredSkills,
 		},
 		Engines: config.EnginesConfig{
 			Engines: map[string]config.EngineSpec{
@@ -13333,5 +13335,404 @@ func TestPolicyContextSkillsMountPreservationAndDeleteCleanup(t *testing.T) {
 	}
 	if _, serr := os.Stat(filepath.Join(wantMount2, "demo-skill", "SKILL.md")); serr != nil {
 		t.Fatalf("DELETE s1 disturbed sibling session s2 staged skills: %v", serr)
+	}
+}
+
+func TestMaxEffortSessionsAndSettings(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{
+		models: []config.ModelCatalogEntry{
+			{
+				Model:           "model-max",
+				DisplayName:     "Model Max",
+				Engine:          "eng-a",
+				BehaviorProfile: "default-prof",
+				Efforts:         []string{"low", "medium", "high", "xhigh", "max"},
+				DefaultEffort:   "high",
+			},
+			{
+				Model:           "model-no-max",
+				DisplayName:     "Model No Max",
+				Engine:          "eng-b",
+				BehaviorProfile: "default-prof",
+				Efforts:         []string{"low", "medium", "high", "xhigh"},
+				DefaultEffort:   "high",
+			},
+		},
+	})
+
+	// 1. Bootstrap advertises "max" on model-max and omits it on model-no-max.
+	st, raw := env.doJSON(http.MethodGet, "/api/v1/bootstrap?after_seq=0", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(raw))
+	}
+	var bootResp struct {
+		AvailableModels []modelCatalogItemView `json:"available_models"`
+	}
+	if err := json.Unmarshal(raw, &bootResp); err != nil {
+		t.Fatalf("decode bootstrap: %v", err)
+	}
+	if len(bootResp.AvailableModels) != 2 || !slices.Contains(bootResp.AvailableModels[0].Efforts, "max") || slices.Contains(bootResp.AvailableModels[1].Efforts, "max") {
+		t.Fatalf("bootstrap available_models unexpected: %+v", bootResp.AvailableModels)
+	}
+
+	countSessions := func() int {
+		t.Helper()
+		var n int
+		if err := env.store.Reader().QueryRowContext(ctx, `SELECT COUNT(*) FROM sessions;`).Scan(&n); err != nil {
+			t.Fatalf("count sessions: %v", err)
+		}
+		return n
+	}
+
+	// 2. POST /api/v1/sessions accepts effort="max" when catalog supports it and persists in DB.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Explicit Max Session",
+		"model_id":           "model-max",
+		"effort":             "max",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions(max) status=%d want 201 body=%s", st, string(raw))
+	}
+	var sMax sessionView
+	if err := json.Unmarshal(raw, &sMax); err != nil {
+		t.Fatalf("decode sMax: %v", err)
+	}
+	if sMax.ModelID != "model-max" || sMax.Effort != "max" {
+		t.Fatalf("sMax = (%q, %q), want (model-max, max)", sMax.ModelID, sMax.Effort)
+	}
+	var dbEffort string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT effort FROM sessions WHERE id = ?;`, sMax.ID).Scan(&dbEffort); err != nil || dbEffort != "max" {
+		t.Fatalf("DB effort for %s = (%q, err=%v), want max", sMax.ID, dbEffort, err)
+	}
+
+	// 3. POST /api/v1/sessions rejects effort="max" on catalog model omitting "max" with 422 & 0 rows inserted.
+	beforeReject := countSessions()
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Unsupported Max Session",
+		"model_id":           "model-no-max",
+		"effort":             "max",
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("POST /api/v1/sessions(unsupported max) status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_effort")
+	if afterReject := countSessions(); afterReject != beforeReject {
+		t.Fatalf("rejected POST /api/v1/sessions mutated sessions count %d -> %d", beforeReject, afterReject)
+	}
+
+	// 4. PATCH /api/v1/settings accepts feature_models.chat.effort="max" and drives default effort on new sessions.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			"chat": map[string]any{"model": "model-max", "effort": "max"},
+		},
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/settings(max) status=%d want 200 body=%s", st, string(raw))
+	}
+	var patchResp settingsResponse
+	if err := json.Unmarshal(raw, &patchResp); err != nil {
+		t.Fatalf("decode settings PATCH: %v", err)
+	}
+	wantChat := chatModelView{EngineID: "eng-a", ModelID: "model-max", DisplayName: "Model Max", BehaviorProfileID: "default-prof", Effort: "max"}
+	if patchResp.DefaultChatModel != wantChat || patchResp.Settings.FeatureModels[config.FeatureSlotChat].Effort != "max" {
+		t.Fatalf("settings PATCH max mismatch: default=%+v feature_models=%+v", patchResp.DefaultChatModel, patchResp.Settings.FeatureModels)
+	}
+	if sl := findFeatureSlot(t, patchResp.FeatureSlots, config.FeatureSlotChat); !sl.Overridden || sl.Effective.Effort != "max" {
+		t.Fatalf("chat feature slot after max PATCH = %+v, want effective effort=max", sl)
+	}
+
+	// New session without explicit model/effort inherits "max" from settings override.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/sessions", map[string]any{
+		"primary_project_id": nil,
+		"title":              "Inherited Max Session",
+	})
+	if st != http.StatusCreated {
+		t.Fatalf("POST /api/v1/sessions(inherited max) status=%d want 201 body=%s", st, string(raw))
+	}
+	var sInherited sessionView
+	if err := json.Unmarshal(raw, &sInherited); err != nil {
+		t.Fatalf("decode sInherited: %v", err)
+	}
+	if sInherited.ModelID != "model-max" || sInherited.Effort != "max" {
+		t.Fatalf("sInherited = (%q, %q), want (model-max, max)", sInherited.ModelID, sInherited.Effort)
+	}
+
+	// 5. PATCH /api/v1/settings rejects effort="max" for model-no-max with 422 and 0 DB/WS mutations.
+	sub := env.bus.Subscribe(16)
+	defer sub.Close()
+	var beforeVal string
+	var beforeUpdated int64
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT value_json, updated_at FROM app_settings WHERE key = ?;`, db.UserSettingsKey).Scan(&beforeVal, &beforeUpdated); err != nil {
+		t.Fatalf("read app_settings before reject: %v", err)
+	}
+	_, revBefore := env.server.CurrentSettings()
+	env.clock.Advance(5 * time.Second)
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/settings", map[string]any{
+		"feature_models": map[string]any{
+			"chat": map[string]any{"model": "model-no-max", "effort": "max"},
+		},
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH /api/v1/settings(unsupported max) status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_effort")
+	var afterVal string
+	var afterUpdated int64
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT value_json, updated_at FROM app_settings WHERE key = ?;`, db.UserSettingsKey).Scan(&afterVal, &afterUpdated); err != nil {
+		t.Fatalf("read app_settings after reject: %v", err)
+	}
+	_, revAfter := env.server.CurrentSettings()
+	wsCount := 0
+	for {
+		select {
+		case <-sub.C():
+			wsCount++
+		default:
+			goto doneWS
+		}
+	}
+doneWS:
+	if afterVal != beforeVal || afterUpdated != beforeUpdated || revAfter != revBefore || wsCount != 0 {
+		t.Fatalf("rejected settings PATCH mutated state: rev %d->%d updated %d->%d ws=%d", revBefore, revAfter, beforeUpdated, afterUpdated, wsCount)
+	}
+
+	// 6. PATCH /api/v1/sessions/{id}/model accepts effort="max" on model-max and rejects it on model-no-max with 0 DB mutations.
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sMax.ID+"/model", map[string]any{
+		"model_id": "model-max",
+		"effort":   "low",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH model to low status=%d want 200 body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sMax.ID+"/model", map[string]any{
+		"model_id": "model-max",
+		"effort":   "max",
+	})
+	if st != http.StatusOK {
+		t.Fatalf("PATCH model to max status=%d want 200 body=%s", st, string(raw))
+	}
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT effort FROM sessions WHERE id = ?;`, sMax.ID).Scan(&dbEffort); err != nil || dbEffort != "max" {
+		t.Fatalf("DB effort after PATCH to max = (%q, err=%v), want max", dbEffort, err)
+	}
+	st, raw = env.doJSON(http.MethodPatch, "/api/v1/sessions/"+sMax.ID+"/model", map[string]any{
+		"model_id": "model-no-max",
+		"effort":   "max",
+	})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("PATCH model to unsupported max status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "invalid_effort")
+	var afterModel, afterEffort string
+	if err := env.store.Reader().QueryRowContext(ctx, `SELECT model_id, effort FROM sessions WHERE id = ?;`, sMax.ID).Scan(&afterModel, &afterEffort); err != nil || afterModel != "model-max" || afterEffort != "max" {
+		t.Fatalf("rejected PATCH model mutated session: (%q, %q, err=%v), want (model-max, max)", afterModel, afterEffort, err)
+	}
+}
+
+func TestOpsSkillOptionsGrandfatheredAndStaleTerms(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{
+		staleTerms:          []string{"legacy-forbidden-term"},
+		grandfatheredSkills: []string{"legacy-huge"},
+	})
+	now := env.clock.Now().Unix()
+	kdir := env.server.cfg.KnowledgeDir
+
+	// 1. Seed an unrelated >150-line legacy skill listed in cfg.GrandfatheredSkills.
+	var hugeBuf strings.Builder
+	hugeBuf.WriteString("---\nname: legacy-huge\nlegacy_grandfathered: 180\n---\n# Legacy Huge Skill\n\n")
+	for i := 0; i < 160; i++ {
+		fmt.Fprintf(&hugeBuf, "- Legacy checklist line %03d.\n", i)
+	}
+	legacyPath := filepath.Join(kdir, "skills", "legacy-huge", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(legacyPath), 0o755); err != nil {
+		t.Fatalf("mkdir legacy-huge dir: %v", err)
+	}
+	if err := os.WriteFile(legacyPath, []byte(hugeBuf.String()), 0o644); err != nil {
+		t.Fatalf("write legacy-huge SKILL.md: %v", err)
+	}
+	// Sanity-check that un-optioned lint fails on legacy-huge while server options pass.
+	emptyLint, err := knowledge.LintKnowledgeDir(kdir, knowledge.LinterOptions{})
+	if err != nil || !errors.Is(emptyLint.Err(), knowledge.ErrKnowledgeBudgetExceeded) {
+		t.Fatalf("expected empty LinterOptions to reject >150-line legacy-huge with ErrKnowledgeBudgetExceeded, got rep=%+v err=%v", emptyLint, err)
+	}
+	cfgLint, err := knowledge.LintKnowledgeDir(kdir, env.server.knowledgeLinterOptions())
+	if err != nil || len(cfgLint.Errors) != 0 {
+		t.Fatalf("expected server knowledgeLinterOptions to accept grandfathered legacy-huge, got rep=%+v err=%v", cfgLint, err)
+	}
+
+	// 2. Seed an active skill on disk + DB and an archived stale-term skill in DB.
+	validSkill := "---\nname: ops-skill\ndescription: Verify sqlite pool invariants\n---\n# Ops Skill\n\nUse when editing internal/db/*.go.\nVerify PRAGMA foreign_keys = ON on all pools.\n"
+	opsSkillPath := filepath.Join(kdir, "skills", "ops-skill", "SKILL.md")
+	if err := os.MkdirAll(filepath.Dir(opsSkillPath), 0o755); err != nil {
+		t.Fatalf("mkdir ops-skill dir: %v", err)
+	}
+	if err := os.WriteFile(opsSkillPath, []byte(validSkill), 0o644); err != nil {
+		t.Fatalf("write ops-skill SKILL.md: %v", err)
+	}
+	staleSkill := "---\nname: stale-skill\ndescription: Mentions stale term\n---\n# Stale Skill\n\nUse when auditing legacy-forbidden-term references.\n"
+	validSum := sha256.Sum256([]byte(validSkill))
+	staleSum := sha256.Sum256([]byte(staleSkill))
+	archivedAt := now - 60
+	for _, it := range []db.KnowledgeItem{
+		{
+			ID:               "skill:ops-skill",
+			Scope:            "global",
+			ItemKind:         "skill",
+			Origin:           "human_approved",
+			StorageRef:       "skills/ops-skill/SKILL.md",
+			ContentSHA256:    hex.EncodeToString(validSum[:]),
+			Title:            "Ops Skill",
+			Content:          validSkill,
+			CueOrPathsJSON:   `[]`,
+			AnchorTokensJSON: `[]`,
+			Status:           "active",
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		},
+		{
+			ID:               "skill:stale-skill",
+			Scope:            "global",
+			ItemKind:         "skill",
+			Origin:           "human_approved",
+			StorageRef:       "skills/stale-skill/SKILL.md",
+			ContentSHA256:    hex.EncodeToString(staleSum[:]),
+			Title:            "Stale Skill",
+			Content:          staleSkill,
+			CueOrPathsJSON:   `[]`,
+			AnchorTokensJSON: `[]`,
+			Status:           "archived",
+			ArchiveReason:    "previously_archived",
+			ArchivedAt:       &archivedAt,
+			CreatedAt:        now,
+			UpdatedAt:        now,
+		},
+	} {
+		if err := env.store.UpsertKnowledgeItem(ctx, it); err != nil {
+			t.Fatalf("UpsertKnowledgeItem(%s): %v", it.ID, err)
+		}
+	}
+
+	// 3. Archive rejects when <configDir>/OWNER_PROFILE.md links to the skill (proves configDir forwarding).
+	ownerProfilePath := filepath.Join(env.configDir, "OWNER_PROFILE.md")
+	if err := os.WriteFile(ownerProfilePath, []byte("# Owner\n\nSee [ops skill](skills/ops-skill/SKILL.md).\n"), 0o600); err != nil {
+		t.Fatalf("write configDir OWNER_PROFILE.md: %v", err)
+	}
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/ops/knowledge-items/skill:ops-skill/archive", map[string]any{"reason": "blocked_by_link"})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("archive skill with configDir link status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "knowledge_lint_failed")
+	if _, serr := os.Stat(opsSkillPath); serr != nil {
+		t.Fatalf("rejected archive removed %s: %v", opsSkillPath, serr)
+	}
+	if ki, gerr := env.store.GetKnowledgeItem(ctx, "skill:ops-skill"); gerr != nil || ki.Status != "active" || ki.HarmfulCount != 0 {
+		t.Fatalf("skill:ops-skill mutated on rejected archive: (%+v, err=%v)", ki, gerr)
+	}
+	if err := os.WriteFile(ownerProfilePath, []byte("# Owner\n\nConcise English code.\n"), 0o600); err != nil {
+		t.Fatalf("clear link in OWNER_PROFILE.md: %v", err)
+	}
+
+	// 4. Archive + restore succeed for ops-skill despite unrelated >150-line grandfathered legacy-huge.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/knowledge-items/skill:ops-skill/archive", map[string]any{"reason": "retired_for_test"})
+	if st != http.StatusOK {
+		t.Fatalf("archive skill with grandfathered legacy-huge status=%d want 200 body=%s", st, string(raw))
+	}
+	if _, serr := os.Stat(opsSkillPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("archive skill did not remove %s: stat err=%v", opsSkillPath, serr)
+	}
+	if ki, gerr := env.store.GetKnowledgeItem(ctx, "skill:ops-skill"); gerr != nil || ki.Status != "archived" || ki.HarmfulCount != 1 {
+		t.Fatalf("skill:ops-skill after archive = (%+v, err=%v), want archived harmful=1", ki, gerr)
+	}
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/knowledge-items/skill:ops-skill/restore", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("restore skill with grandfathered legacy-huge status=%d want 200 body=%s", st, string(raw))
+	}
+	restoredBytes, err := os.ReadFile(opsSkillPath)
+	if err != nil || string(restoredBytes) != validSkill {
+		t.Fatalf("restored skill content = (%q, err=%v), want exact original", string(restoredBytes), err)
+	}
+	if ki, gerr := env.store.GetKnowledgeItem(ctx, "skill:ops-skill"); gerr != nil || ki.Status != "active" {
+		t.Fatalf("skill:ops-skill after restore = (%+v, err=%v), want active", ki, gerr)
+	}
+
+	// 5. Restore rejects stale-skill violating configured stale_terms with 0 files created and DB unchanged.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/knowledge-items/skill:stale-skill/restore", map[string]any{})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("restore stale skill status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "knowledge_lint_failed")
+	staleSkillPath := filepath.Join(kdir, "skills", "stale-skill", "SKILL.md")
+	if _, serr := os.Stat(staleSkillPath); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rejected stale skill restore leaked %s: stat err=%v", staleSkillPath, serr)
+	}
+	if ki, gerr := env.store.GetKnowledgeItem(ctx, "skill:stale-skill"); gerr != nil || ki.Status != "archived" {
+		t.Fatalf("skill:stale-skill mutated on rejected restore: (%+v, err=%v)", ki, gerr)
+	}
+
+	// 6. Verify applyProposalDeps, resolveProposalAdjudicator, and dry-run consolidation propagate ConfigDir + LinterOptions.
+	aDeps := env.server.applyProposalDeps()
+	if aDeps.ConfigDir != env.configDir ||
+		aDeps.LinterOptions.GrandfatheredSkills["legacy-huge"] != knowledge.MaxLayerASkillLines ||
+		!slices.Contains(aDeps.LinterOptions.StaleTerms, "legacy-forbidden-term") {
+		t.Fatalf("applyProposalDeps missing ConfigDir/LinterOptions: %+v", aDeps)
+	}
+	env.server.SetProposalAdjudicator(&gate.ProposalAdjudicator{})
+	resolvedAdj := env.server.resolveProposalAdjudicator(env.server.effectiveLearningConfig())
+	if resolvedAdj == nil || resolvedAdj.ConfigDir != env.configDir ||
+		resolvedAdj.LinterOptions.GrandfatheredSkills["legacy-huge"] != knowledge.MaxLayerASkillLines ||
+		!slices.Contains(resolvedAdj.LinterOptions.StaleTerms, "legacy-forbidden-term") {
+		t.Fatalf("resolveProposalAdjudicator missing ConfigDir/LinterOptions: %+v", resolvedAdj)
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/ops/consolidate", map[string]any{"dry_run": true})
+	if st != http.StatusOK {
+		t.Fatalf("POST /api/v1/ops/consolidate(dry_run) status=%d want 200 body=%s", st, string(raw))
+	}
+
+	// 7. POST /api/v1/proposals/{id}/approve forwards ConfigDir + LinterOptions for rule proposals alongside grandfathered legacy-huge.
+	projID := "pf"
+	insRule := func(dedup, targetPath, body string) string {
+		t.Helper()
+		inserted, id, ierr := env.store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+			ProjectID:       &projID,
+			SourceKind:      "review_finding",
+			SourceDedupKey:  dedup,
+			Dimension:       "INV",
+			TargetKind:      "rule",
+			TargetPath:      targetPath,
+			Title:           "Grandfathered Coexistence Rule",
+			Cue:             "internal/server/**",
+			Lesson:          "Forward LinterOptions on knowledge mutations.",
+			Confidence:      "high",
+			ProposedContent: body,
+			EvidenceJSON:    `{"event_seqs":[1]}`,
+			LintStatus:      "passed",
+			LintReport:      "ok",
+			CriticVerdict:   "pass",
+			Status:          "pending",
+			CreatedAt:       now,
+		})
+		if ierr != nil || !inserted || id == "" {
+			t.Fatalf("InsertKnowledgeProposal(%s): inserted=%v id=%q err=%v", dedup, inserted, id, ierr)
+		}
+		return id
+	}
+	okRuleID := insRule("gf-rule-ok", "rules/gf-coexist.md", "---\nproject: pf\npaths:\n  - \"internal/server/**\"\n---\n# GF Coexist\n\nForward LinterOptions on knowledge mutations.\n")
+	staleRuleID := insRule("gf-rule-stale", "rules/gf-stale.md", "---\nproject: pf\npaths:\n  - \"internal/server/**\"\n---\n# GF Stale\n\nContains legacy-forbidden-term.\n")
+
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+okRuleID+"/approve", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("approve rule with grandfathered legacy-huge status=%d want 200 body=%s", st, string(raw))
+	}
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/proposals/"+staleRuleID+"/approve", map[string]any{})
+	if st != http.StatusUnprocessableEntity {
+		t.Fatalf("approve stale rule status=%d want 422 body=%s", st, string(raw))
+	}
+	assertAPIErrorEnvelope(t, raw, "knowledge_lint_failed")
+	if _, serr := os.Stat(filepath.Join(kdir, "rules", "gf-stale.md")); !errors.Is(serr, os.ErrNotExist) {
+		t.Fatalf("rejected stale rule leaked to disk: stat err=%v", serr)
 	}
 }
