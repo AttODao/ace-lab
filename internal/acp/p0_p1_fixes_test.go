@@ -1402,8 +1402,11 @@ func TestA7TextOffsetExactnessSteerSpacingAndDeliveryTurnSeq(t *testing.T) {
 		t.Fatalf("trace1.Text = %q, want %q (must prevent glued word1word2)", trace1.Text, wantSpaced)
 	}
 	wantSteps1 := []TurnStepTrace{
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: utf16Len("word1")},
 		{Kind: "steer", ID: "st-1", Text: "redirect now", TextOffset: utf16Len("word1")},
+		{Kind: "text", ID: "tx-2", TextOffset: utf16Len("word1"), TextLen: utf16Len("\n\nword2")},
 		{Kind: "steer", ID: "st-2", Text: "second redirect", TextOffset: utf16Len("word1\n\nword2")},
+		{Kind: "text", ID: "tx-3", TextOffset: utf16Len("word1\n\nword2"), TextLen: utf16Len("\n\nword3")},
 	}
 	if !reflect.DeepEqual(trace1.Steps, wantSteps1) {
 		t.Fatalf("trace1.Steps = %+v, want %+v", trace1.Steps, wantSteps1)
@@ -1487,13 +1490,14 @@ func TestA7TextOffsetExactnessSteerSpacingAndDeliveryTurnSeq(t *testing.T) {
 		t.Fatalf("Trace.Text has duplicate blank-line separator: %q", out2.res.Trace.Text)
 	}
 	wantOff := utf16Len("First part 🚀\n\n")
-	if len(out2.res.Trace.Steps) == 0 {
-		t.Fatalf("expected recorded steer steps, got none")
+	wantSteps2 := []TurnStepTrace{
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: wantOff},
+		{Kind: "steer", ID: "st-1", Text: "mid-turn check", TextOffset: wantOff},
+		{Kind: "steer", ID: "st-2", Text: "mid-turn check", TextOffset: wantOff},
+		{Kind: "text", ID: "tx-2", TextOffset: wantOff, TextLen: utf16Len("Second part.")},
 	}
-	for _, st := range out2.res.Trace.Steps {
-		if st.Kind == "steer" && st.TextOffset != wantOff {
-			t.Fatalf("steer step %+v TextOffset = %d, want exact %d", st, st.TextOffset, wantOff)
-		}
+	if !reflect.DeepEqual(out2.res.Trace.Steps, wantSteps2) {
+		t.Fatalf("out2.res.Trace.Steps = %+v, want %+v", out2.res.Trace.Steps, wantSteps2)
 	}
 	afterDeliv, err := mgr2.Steer(ctx, sid2, "after turn queued")
 	if err != nil {
@@ -1553,8 +1557,11 @@ func TestA7TextOffsetExactnessSteerSpacingAndDeliveryTurnSeq(t *testing.T) {
 	if res3.Trace == nil || res3.Trace.Text != "短🚀" {
 		t.Fatalf("res3.Trace after PostResponse = %+v, want Text=%q", res3.Trace, "短🚀")
 	}
-	if len(res3.Trace.Steps) != 1 || res3.Trace.Steps[0].TextOffset != utf16Len("短🚀") {
-		t.Fatalf("res3.Trace.Steps = %+v, want TextOffset clamped to %d", res3.Trace.Steps, utf16Len("短🚀"))
+	wantSteps3 := []TurnStepTrace{
+		{Kind: "steer", ID: "st-1", Text: "steer at 20", TextOffset: utf16Len("短🚀")},
+	}
+	if !reflect.DeepEqual(res3.Trace.Steps, wantSteps3) {
+		t.Fatalf("res3.Trace.Steps = %+v, want %+v", res3.Trace.Steps, wantSteps3)
 	}
 	if got := clampUTF16Offset("短🚀", 0, 2); got != 3 {
 		t.Fatalf("clampUTF16Offset(\"短🚀\", 0, 2) = %d, want 3", got)

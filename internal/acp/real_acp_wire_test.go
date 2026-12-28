@@ -969,13 +969,21 @@ func TestStreamTraceDeltasRetryResetWarmCallbackAndMCPBridge(t *testing.T) {
 		t.Fatalf("mid-turn snapshot = %+v", midSnap)
 	}
 
-	// Verify emitted stream_delta kinds in order.
+	// Verify emitted stream_delta kinds in order (plus the workers_updated broadcast on warm driver start).
 	var deltaKinds []string
 	var lastUpdateSeq int64
+	workersUpdatedCount := 0
 drainLoop:
 	for {
 		select {
 		case ev := <-sub.C():
+			if ev.Kind == "workers_updated" {
+				workersUpdatedCount++
+				if ev.Seq != 0 || ev.Layer != 1 || ev.Payload != `{"max_warm":3,"warm":1}` {
+					t.Fatalf("unexpected workers_updated event: %+v", ev)
+				}
+				continue
+			}
 			if ev.Kind != "stream_delta" || ev.Seq != 0 || ev.SessionID != sid || ev.TurnSeq != 1 {
 				t.Fatalf("unexpected bus event: %+v", ev)
 			}
@@ -991,6 +999,9 @@ drainLoop:
 		default:
 			break drainLoop
 		}
+	}
+	if workersUpdatedCount != 1 {
+		t.Fatalf("workersUpdatedCount = %d, want 1", workersUpdatedCount)
 	}
 	wantKinds := []string{"turn_start", "thought_delta", "tool_upsert", "tool_upsert", "tool_upsert", "text_delta", "text_delta", "usage"}
 	if !reflect.DeepEqual(deltaKinds, wantKinds) {
@@ -1259,6 +1270,7 @@ func TestInterleavedTurnTraceStepsAndThoughtDeltaStepID(t *testing.T) {
 		{Kind: "thinking", ID: "th-2", Text: "Thought 2", ThinkingMS: 120},
 		{Kind: "tool", ID: "mcp-2"},
 		{Kind: "thinking", ID: "th-3", Text: "Thought 3", ThinkingMS: 80},
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: utf16Len("Final answer")},
 	}
 	if !reflect.DeepEqual(trace.Steps, wantSteps) {
 		t.Fatalf("trace.Steps = %+v, want %+v", trace.Steps, wantSteps)
@@ -1481,7 +1493,9 @@ func TestSteerDrainedIPCAndUTF16TextOffsets(t *testing.T) {
 	}
 	wantSteps := []TurnStepTrace{
 		{Kind: "thinking", ID: "th-1", Text: "analyzing", ThinkingMS: 40},
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 6},
 		{Kind: "steer", ID: "st-1", Text: "steer via pre-invocation", TextOffset: 6},
+		{Kind: "text", ID: "tx-2", TextOffset: 6, TextLen: 4},
 		{Kind: "steer", ID: "st-2", Text: "steer via post-invocation", TextOffset: 10},
 		{Kind: "steer", ID: "st-3", Text: "steer via stop-hook", TextOffset: 10},
 	}
