@@ -1764,3 +1764,705 @@ func TestA8QueueStateDeltaAndSharedDriverIPCRouting(t *testing.T) {
 		t.Fatalf("child attemptSteers = %v, want [\"focus child only\"]", childAttemptSteers)
 	}
 }
+
+func TestInterleavedTextStepCoalescingUTF16AndReset(t *testing.T) {
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 9, 0, 0, 0, time.UTC))
+	bus := notify.NewEventBus(64)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	mgr := NewWorkerManager(WithEventBus(bus), WithClock(fc))
+	const sid = "s-interleaved-text-utf16"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession(%s): %v", sid, err)
+	}
+
+	// Verify UTF-16 code unit counts including surrogate pair 🎉 (2 UTF-16 code units).
+	if got := utf16Len("🎉"); got != 2 {
+		t.Fatalf("utf16Len(\"🎉\") = %d, want 2", got)
+	}
+	if got := utf16Len("First part."); got != 11 {
+		t.Fatalf("utf16Len(\"First part.\") = %d, want 11", got)
+	}
+	if got := utf16Len("Second 🎉 part."); got != 15 {
+		t.Fatalf("utf16Len(\"Second 🎉 part.\") = %d, want 15", got)
+	}
+
+	mgr.beginTurnTrace(ms, sid, 1)
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_thought_chunk", Reasoning: "plan"})
+	fc.Advance(50 * time.Millisecond)
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "First "})
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "part."})
+	mgr.handleDriverUpdate(sid, UpdateEvent{
+		Kind:       "tool_call",
+		ToolCallID: "tl-1",
+		ToolName:   "ace_read",
+		ToolKind:   "read",
+		Status:     "completed",
+	})
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "Second 🎉 part."})
+
+	type textDeltaExpect struct {
+		text       string
+		stepID     string
+		textOffset int
+	}
+	var gotTextDeltas []textDeltaExpect
+drainTurn1:
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind != "stream_delta" || ev.SessionID != sid || ev.TurnSeq != 1 {
+				t.Fatalf("unexpected bus event on turn 1: %+v", ev)
+			}
+			var dp StreamDeltaPayload
+			if jerr := json.Unmarshal([]byte(ev.Payload), &dp); jerr != nil {
+				t.Fatalf("unmarshal stream_delta payload %q: %v", ev.Payload, jerr)
+			}
+			if dp.DeltaKind == "text_delta" {
+				if dp.Phase != "streaming" {
+					t.Fatalf("text_delta phase = %q, want streaming", dp.Phase)
+				}
+				gotTextDeltas = append(gotTextDeltas, textDeltaExpect{
+					text:       dp.Text,
+					stepID:     dp.StepID,
+					textOffset: dp.TextOffset,
+				})
+			}
+		default:
+			break drainTurn1
+		}
+	}
+	wantTextDeltas := []textDeltaExpect{
+		{text: "First ", stepID: "tx-1", textOffset: 0},
+		{text: "part.", stepID: "tx-1", textOffset: 0},
+		{text: "Second 🎉 part.", stepID: "tx-2", textOffset: 11},
+	}
+	if !reflect.DeepEqual(gotTextDeltas, wantTextDeltas) {
+		t.Fatalf("emitted text_delta payloads = %+v, want %+v", gotTextDeltas, wantTextDeltas)
+	}
+
+	liveSnap, ok := mgr.ActiveTurnSnapshot(sid)
+	if !ok || liveSnap == nil {
+		t.Fatal("ActiveTurnSnapshot returned none during active turn")
+	}
+	wantSteps := []TurnStepTrace{
+		{Kind: "thinking", ID: "th-1", Text: "plan", ThinkingMS: 50},
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 11},
+		{Kind: "tool", ID: "tl-1"},
+		{Kind: "text", ID: "tx-2", TextOffset: 11, TextLen: 15},
+	}
+	if liveSnap.Text != "First part.Second 🎉 part." {
+		t.Fatalf("liveSnap.Text = %q, want %q", liveSnap.Text, "First part.Second 🎉 part.")
+	}
+	if !reflect.DeepEqual(liveSnap.Steps, wantSteps) {
+		t.Fatalf("liveSnap.Steps = %+v, want %+v", liveSnap.Steps, wantSteps)
+	}
+
+	trace1 := mgr.finalizeTurnTrace(ms, "First part.Second 🎉 part.", nil)
+	if trace1 == nil {
+		t.Fatal("finalizeTurnTrace(turn 1) returned nil")
+	}
+	if trace1.Text != "First part.Second 🎉 part." {
+		t.Fatalf("trace1.Text = %q, want %q", trace1.Text, "First part.Second 🎉 part.")
+	}
+	if !reflect.DeepEqual(trace1.Steps, wantSteps) {
+		t.Fatalf("trace1.Steps = %+v, want %+v", trace1.Steps, wantSteps)
+	}
+
+	// Verify reset() clears textStepSeq back to 0 so the next attempt starts again at tx-1.
+	mgr.beginTurnTrace(ms, sid, 2)
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "Before "})
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "tool_call", ToolCallID: "tl-pre", ToolName: "ace_read", Status: "completed"})
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "reset."})
+drainPreReset:
+	for {
+		select {
+		case <-sub.C():
+		default:
+			break drainPreReset
+		}
+	}
+
+	ms.mu.Lock()
+	preResetSeq := ms.activeTurn.textStepSeq
+	ms.mu.Unlock()
+	if preResetSeq != 2 {
+		t.Fatalf("pre-reset textStepSeq = %d, want 2", preResetSeq)
+	}
+
+	mgr.resetTurnTrace(ms, sid)
+
+	ms.mu.Lock()
+	postResetSeq := ms.activeTurn.textStepSeq
+	postResetSteps := len(ms.activeTurn.steps)
+	ms.mu.Unlock()
+	if postResetSeq != 0 || postResetSteps != 0 {
+		t.Fatalf("after reset(): textStepSeq=%d len(steps)=%d, want 0 and 0", postResetSeq, postResetSteps)
+	}
+
+	mgr.handleDriverUpdate(sid, UpdateEvent{Kind: "agent_message_chunk", Text: "Fresh start"})
+
+	var postResetKinds []string
+	var postResetDeltas []textDeltaExpect
+drainPostReset:
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind != "stream_delta" || ev.SessionID != sid || ev.TurnSeq != 2 {
+				t.Fatalf("unexpected bus event after reset: %+v", ev)
+			}
+			var dp StreamDeltaPayload
+			if jerr := json.Unmarshal([]byte(ev.Payload), &dp); jerr != nil {
+				t.Fatalf("unmarshal post-reset stream_delta %q: %v", ev.Payload, jerr)
+			}
+			postResetKinds = append(postResetKinds, dp.DeltaKind)
+			if dp.DeltaKind == "text_delta" {
+				postResetDeltas = append(postResetDeltas, textDeltaExpect{
+					text:       dp.Text,
+					stepID:     dp.StepID,
+					textOffset: dp.TextOffset,
+				})
+			}
+		default:
+			break drainPostReset
+		}
+	}
+	if !reflect.DeepEqual(postResetKinds, []string{"turn_reset", "text_delta"}) {
+		t.Fatalf("post-reset delta kinds = %v, want [turn_reset text_delta]", postResetKinds)
+	}
+	wantPostResetDeltas := []textDeltaExpect{
+		{text: "Fresh start", stepID: "tx-1", textOffset: 0},
+	}
+	if !reflect.DeepEqual(postResetDeltas, wantPostResetDeltas) {
+		t.Fatalf("post-reset text_delta payloads = %+v, want %+v", postResetDeltas, wantPostResetDeltas)
+	}
+
+	trace2 := mgr.finalizeTurnTrace(ms, "Fresh start", nil)
+	if trace2 == nil {
+		t.Fatal("finalizeTurnTrace(turn 2) returned nil")
+	}
+	wantResetSteps := []TurnStepTrace{
+		{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: 11},
+	}
+	if !reflect.DeepEqual(trace2.Steps, wantResetSteps) {
+		t.Fatalf("trace2.Steps after reset = %+v, want %+v", trace2.Steps, wantResetSteps)
+	}
+}
+
+type healthFakeDriver struct {
+	mu            sync.Mutex
+	clock         config.Clock
+	lastUsed      time.Time
+	alive         atomic.Bool
+	cfgOnExit     func()
+	sessionOnExit func()
+	acpSID        string
+	promptCalls   int
+	closeCalls    int
+	promptErr     error
+	promptResult  SessionPromptResult
+}
+
+var _ driverHealthChecker = (*healthFakeDriver)(nil)
+
+func newHealthFakeDriver(clock config.Clock, cfg SessionConfig, sid string) *healthFakeDriver {
+	d := &healthFakeDriver{
+		clock:        clock,
+		cfgOnExit:    cfg.Callbacks.OnExit,
+		acpSID:       sid,
+		promptResult: SessionPromptResult{Text: "ok", StopReason: "end_turn"},
+	}
+	if clock != nil {
+		d.lastUsed = clock.Now()
+	}
+	d.alive.Store(true)
+	return d
+}
+
+func (d *healthFakeDriver) PID() int    { return 0 }
+func (d *healthFakeDriver) Alive() bool { return d.alive.Load() }
+func (d *healthFakeDriver) LastUsed() time.Time {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	return d.lastUsed
+}
+func (d *healthFakeDriver) Touch() {
+	d.mu.Lock()
+	if d.clock != nil {
+		d.lastUsed = d.clock.Now()
+	}
+	d.mu.Unlock()
+}
+func (d *healthFakeDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	d.sessionOnExit = p.Callbacks.OnExit
+	sid := d.acpSID
+	d.mu.Unlock()
+	return sid, nil
+}
+func (d *healthFakeDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
+	d.mu.Lock()
+	d.sessionOnExit = p.Callbacks.OnExit
+	d.mu.Unlock()
+	return p.ProviderSessionID, nil
+}
+func (d *healthFakeDriver) ForkSession(_ context.Context, _ DriverSessionParams) (string, error) {
+	return "", ErrForkUnsupported
+}
+func (d *healthFakeDriver) Prompt(_ context.Context, _ string, _ []PromptContentBlock) (SessionPromptResult, error) {
+	d.mu.Lock()
+	d.promptCalls++
+	if d.clock != nil {
+		d.lastUsed = d.clock.Now()
+	}
+	res := d.promptResult
+	err := d.promptErr
+	d.mu.Unlock()
+	return res, err
+}
+func (d *healthFakeDriver) Steer(_ context.Context, _, _ string) (bool, error) { return false, nil }
+func (d *healthFakeDriver) CancelSession(_ string) error                       { return nil }
+func (d *healthFakeDriver) Close() {
+	d.alive.Store(false)
+	d.mu.Lock()
+	d.closeCalls++
+	d.mu.Unlock()
+}
+func (d *healthFakeDriver) fireOnExit() {
+	d.mu.Lock()
+	fn := d.sessionOnExit
+	if fn == nil {
+		fn = d.cfgOnExit
+	}
+	d.mu.Unlock()
+	if fn != nil {
+		fn()
+	}
+}
+
+func drainWorkersUpdatedPayloads(t *testing.T, sub *notify.Subscription) []string {
+	t.Helper()
+	var payloads []string
+	for {
+		select {
+		case ev := <-sub.C():
+			if ev.Kind == "stream_delta" {
+				continue
+			}
+			if ev.Kind != "workers_updated" {
+				t.Fatalf("unexpected non-workers_updated event on bus: %+v", ev)
+			}
+			if ev.Seq != 0 || ev.Layer != 1 {
+				t.Fatalf("workers_updated metadata = (seq=%d, layer=%d), want (0, 1)", ev.Seq, ev.Layer)
+			}
+			var decoded struct {
+				Warm    *int `json:"warm"`
+				MaxWarm *int `json:"max_warm"`
+			}
+			if err := json.Unmarshal([]byte(ev.Payload), &decoded); err != nil {
+				t.Fatalf("unmarshal workers_updated payload %q: %v", ev.Payload, err)
+			}
+			if decoded.Warm == nil || decoded.MaxWarm == nil {
+				t.Fatalf("workers_updated payload %q missing warm/max_warm fields", ev.Payload)
+			}
+			wantSummary := fmt.Sprintf("Warm workers: %d/%d", *decoded.Warm, *decoded.MaxWarm)
+			if ev.Summary != wantSummary {
+				t.Fatalf("workers_updated summary = %q, want %q", ev.Summary, wantSummary)
+			}
+			payloads = append(payloads, ev.Payload)
+		default:
+			return payloads
+		}
+	}
+}
+
+func TestActiveWarmWorkersHealthAndOnExitDetach(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 10, 0, 0, 0, time.UTC))
+	bus := notify.NewEventBus(64)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	var spawnedMu sync.Mutex
+	var spawned []*healthFakeDriver
+	mgr := NewWorkerManager(
+		WithEventBus(bus),
+		WithClock(fc),
+		WithManagerLimits(4, 5*time.Minute, 30*time.Second, time.Second, time.Second),
+		WithDriverFactory("stub", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			spawnedMu.Lock()
+			idx := len(spawned) + 1
+			d := newHealthFakeDriver(fc, cfg, fmt.Sprintf("health-acp-%d", idx))
+			spawned = append(spawned, d)
+			spawnedMu.Unlock()
+			return d, nil
+		}),
+	)
+
+	var origExitCalls atomic.Int32
+	const sid = "s-health-onexit"
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub"},
+		ModelID:      "m1",
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		Callbacks: WorkerCallbacks{
+			OnExit: func() {
+				origExitCalls.Add(1)
+			},
+		},
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "turn 1"}); err != nil {
+		t.Fatalf("RunTurn 1: %v", err)
+	}
+	spawnedMu.Lock()
+	if len(spawned) != 1 {
+		spawnedMu.Unlock()
+		t.Fatalf("spawned driver count = %d, want 1", len(spawned))
+	}
+	drv1 := spawned[0]
+	spawnedMu.Unlock()
+
+	drv1.mu.Lock()
+	hasCfgExit := drv1.cfgOnExit != nil
+	hasSessExit := drv1.sessionOnExit != nil
+	drv1.mu.Unlock()
+	if !hasCfgExit || !hasSessExit {
+		t.Fatalf("OnExit capture: cfgOnExit=%v sessionOnExit=%v, want both non-nil", hasCfgExit, hasSessExit)
+	}
+
+	if got := mgr.ActiveWarmWorkers(); got != 1 {
+		t.Fatalf("ActiveWarmWorkers() with live driver = %d, want 1", got)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":1}`}) {
+		t.Fatalf("workers_updated after turn 1 = %v, want [{\"max_warm\":4,\"warm\":1}]", got)
+	}
+
+	// Alive() == false immediately excludes the driver from ActiveWarmWorkers().
+	drv1.alive.Store(false)
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers() after Alive()=false = %d, want 0", got)
+	}
+	drv1.alive.Store(true)
+	if got := mgr.ActiveWarmWorkers(); got != 1 {
+		t.Fatalf("ActiveWarmWorkers() after Alive()=true = %d, want 1", got)
+	}
+
+	// Firing OnExit on an idle worker detaches the dead driver, drops ActiveWarmWorkers() to 0,
+	// and publishes workers_updated with warm=0.
+	drv1.alive.Store(false)
+	drv1.fireOnExit()
+
+	if got := origExitCalls.Load(); got != 1 {
+		t.Fatalf("origExitCalls = %d, want 1", got)
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers() after OnExit = %d, want 0", got)
+	}
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession(%s): %v", sid, err)
+	}
+	ms.mu.Lock()
+	detachedDrv := ms.driver
+	detachedACPSID := ms.acpSessionID
+	ms.mu.Unlock()
+	if detachedDrv != nil || detachedACPSID != "" {
+		t.Fatalf("session state after OnExit = (driver=%v, acpSID=%q), want (nil, \"\")", detachedDrv, detachedACPSID)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":0}`}) {
+		t.Fatalf("workers_updated after OnExit = %v, want [{\"max_warm\":4,\"warm\":0}]", got)
+	}
+
+	// Firing OnExit a second time on an already-detached driver must NOT emit a duplicate workers_updated event.
+	drv1.fireOnExit()
+	if got := origExitCalls.Load(); got != 2 {
+		t.Fatalf("origExitCalls after second OnExit = %d, want 2", got)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("second OnExit on detached driver emitted duplicate workers_updated: %v, want none", got)
+	}
+
+	// Verify ensureDriver detaches a dead cached driver (Alive()==false without OnExit) and spawns a fresh driver.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 2, UserPrompt: "turn 2"}); err != nil {
+		t.Fatalf("RunTurn 2: %v", err)
+	}
+	spawnedMu.Lock()
+	if len(spawned) != 2 {
+		spawnedMu.Unlock()
+		t.Fatalf("spawned count after turn 2 = %d, want 2", len(spawned))
+	}
+	drv2 := spawned[1]
+	spawnedMu.Unlock()
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":1}`}) {
+		t.Fatalf("workers_updated after turn 2 = %v, want [{\"max_warm\":4,\"warm\":1}]", got)
+	}
+
+	// Mark drv2 dead without invoking OnExit; drv2 remains attached until ensureDriver inspects Alive().
+	drv2.alive.Store(false)
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers() with dead cached drv2 = %d, want 0", got)
+	}
+
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 3, UserPrompt: "turn 3"}); err != nil {
+		t.Fatalf("RunTurn 3 after dead cached driver: %v", err)
+	}
+	spawnedMu.Lock()
+	if len(spawned) != 3 {
+		spawnedMu.Unlock()
+		t.Fatalf("spawned count after turn 3 = %d, want 3", len(spawned))
+	}
+	drv3 := spawned[2]
+	spawnedMu.Unlock()
+
+	drv2.mu.Lock()
+	drv2Closed := drv2.closeCalls
+	drv2Prompts := drv2.promptCalls
+	drv2.mu.Unlock()
+	drv3.mu.Lock()
+	drv3Prompts := drv3.promptCalls
+	drv3.mu.Unlock()
+	if drv2Closed != 1 || drv2Prompts != 1 {
+		t.Fatalf("dead drv2 state = (closeCalls=%d, promptCalls=%d), want (1, 1)", drv2Closed, drv2Prompts)
+	}
+	if drv3Prompts != 1 {
+		t.Fatalf("fresh drv3 promptCalls = %d, want 1", drv3Prompts)
+	}
+	ms.mu.Lock()
+	curDrv := ms.driver
+	ms.mu.Unlock()
+	if curDrv != drv3 || mgr.ActiveWarmWorkers() != 1 {
+		t.Fatalf("after dead-driver replacement: curDrv==drv3 is %v, ActiveWarmWorkers=%d, want true and 1", curDrv == drv3, mgr.ActiveWarmWorkers())
+	}
+	wantReplaceEvents := []string{
+		`{"max_warm":4,"warm":0}`,
+		`{"max_warm":4,"warm":1}`,
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, wantReplaceEvents) {
+		t.Fatalf("workers_updated on dead-driver replacement = %v, want %v", got, wantReplaceEvents)
+	}
+}
+
+func TestWorkersUpdatedBroadcastsOnLifecycleTransitions(t *testing.T) {
+	ctx := context.Background()
+	_, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 11, 0, 0, 0, time.UTC))
+	bus := notify.NewEventBus(128)
+	sub := bus.Subscribe(128)
+	defer sub.Close()
+
+	const idleTTL = 60 * time.Second
+	var drvSeq atomic.Int32
+	var errDrvMu sync.Mutex
+	var errDrv *healthFakeDriver
+
+	mgr := NewWorkerManager(
+		WithEventBus(bus),
+		WithClock(fc),
+		WithManagerLimits(3, idleTTL, 30*time.Second, time.Second, time.Second),
+		WithDriverFactory("stub", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			n := drvSeq.Add(1)
+			d := newHealthFakeDriver(fc, cfg, fmt.Sprintf("life-acp-%d", n))
+			if cfg.SessionID == "s-life-err" {
+				d.promptErr = errors.New("fatal non-retryable driver failure")
+				errDrvMu.Lock()
+				errDrv = d
+				errDrvMu.Unlock()
+			}
+			return d, nil
+		}),
+	)
+
+	reg := func(sid string) {
+		t.Helper()
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub"},
+			ModelID:      "m1",
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+	}
+	for _, sid := range []string{"s-life-1", "s-life-2", "s-life-3", "s-life-err"} {
+		reg(sid)
+	}
+
+	// 1. ensureDriver broadcasts on each new warm worker spawn.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-life-1", TurnSeq: 1, UserPrompt: "w1"}); err != nil {
+		t.Fatalf("RunTurn(s-life-1): %v", err)
+	}
+	fc.Advance(5 * time.Second)
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-life-2", TurnSeq: 1, UserPrompt: "w2"}); err != nil {
+		t.Fatalf("RunTurn(s-life-2): %v", err)
+	}
+	fc.Advance(5 * time.Second)
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-life-3", TurnSeq: 1, UserPrompt: "w3"}); err != nil {
+		t.Fatalf("RunTurn(s-life-3): %v", err)
+	}
+	wantSpawn := []string{
+		`{"max_warm":3,"warm":1}`,
+		`{"max_warm":3,"warm":2}`,
+		`{"max_warm":3,"warm":3}`,
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, wantSpawn) {
+		t.Fatalf("ensureDriver workers_updated = %v, want %v", got, wantSpawn)
+	}
+
+	// 2. SetMaxWarmWorkers lowering cap triggers evictLRUWithReserve and broadcasts once.
+	mgr.SetMaxWarmWorkers(2)
+	if got := mgr.ActiveWarmWorkers(); got != 2 {
+		t.Fatalf("ActiveWarmWorkers after SetMaxWarmWorkers(2) = %d, want 2", got)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":2,"warm":2}`}) {
+		t.Fatalf("SetMaxWarmWorkers(2) workers_updated = %v, want [{\"max_warm\":2,\"warm\":2}]", got)
+	}
+
+	// Raising SetMaxWarmWorkers with 0 evictions broadcasts updated max_warm; same value broadcasts nothing.
+	mgr.SetMaxWarmWorkers(4)
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":2}`}) {
+		t.Fatalf("SetMaxWarmWorkers(4) workers_updated = %v, want [{\"max_warm\":4,\"warm\":2}]", got)
+	}
+	mgr.SetMaxWarmWorkers(4)
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("no-op SetMaxWarmWorkers(4) emitted unexpected workers_updated: %v", got)
+	}
+
+	// Direct evictLRUWithReserve evicting 1 idle worker broadcasts exact remaining warm count.
+	if evicted := mgr.evictLRUWithReserve("", 3); evicted != 1 {
+		t.Fatalf("evictLRUWithReserve(\"\", 3) evicted = %d, want 1", evicted)
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 1 {
+		t.Fatalf("ActiveWarmWorkers after evictLRUWithReserve = %d, want 1", got)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":1}`}) {
+		t.Fatalf("evictLRUWithReserve workers_updated = %v, want [{\"max_warm\":4,\"warm\":1}]", got)
+	}
+
+	// 3. ReapIdle does not broadcast before idleTTL and broadcasts when reaping expired workers.
+	fc.Advance(30 * time.Second)
+	if reaped := mgr.ReapIdle(); reaped != 0 {
+		t.Fatalf("ReapIdle before TTL reaped = %d, want 0", reaped)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("ReapIdle before TTL emitted unexpected workers_updated: %v", got)
+	}
+	fc.Advance(35 * time.Second)
+	if reaped := mgr.ReapIdle(); reaped != 1 {
+		t.Fatalf("ReapIdle past TTL reaped = %d, want 1", reaped)
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers after ReapIdle = %d, want 0", got)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":0}`}) {
+		t.Fatalf("ReapIdle workers_updated = %v, want [{\"max_warm\":4,\"warm\":0}]", got)
+	}
+
+	// 4. StopSession broadcasts warm drop once and stays silent when already stopped.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-life-1", TurnSeq: 2, UserPrompt: "warm for stop"}); err != nil {
+		t.Fatalf("RunTurn(s-life-1 turn 2): %v", err)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":1}`}) {
+		t.Fatalf("pre-StopSession workers_updated = %v, want [{\"max_warm\":4,\"warm\":1}]", got)
+	}
+	if err := mgr.StopSession(ctx, "s-life-1"); err != nil {
+		t.Fatalf("StopSession(s-life-1): %v", err)
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers after StopSession = %d, want 0", got)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":0}`}) {
+		t.Fatalf("StopSession workers_updated = %v, want [{\"max_warm\":4,\"warm\":0}]", got)
+	}
+	if err := mgr.StopSession(ctx, "s-life-1"); err != nil {
+		t.Fatalf("repeat StopSession(s-life-1): %v", err)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("repeat StopSession on detached session emitted unexpected workers_updated: %v", got)
+	}
+
+	// 5. StopAll broadcasts a single warm=0 update when closing multiple warm drivers and none when empty.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-life-1", TurnSeq: 3, UserPrompt: "stopall-1"}); err != nil {
+		t.Fatalf("RunTurn(s-life-1 turn 3): %v", err)
+	}
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-life-2", TurnSeq: 2, UserPrompt: "stopall-2"}); err != nil {
+		t.Fatalf("RunTurn(s-life-2 turn 2): %v", err)
+	}
+	wantPreStopAll := []string{
+		`{"max_warm":4,"warm":1}`,
+		`{"max_warm":4,"warm":2}`,
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, wantPreStopAll) {
+		t.Fatalf("pre-StopAll workers_updated = %v, want %v", got, wantPreStopAll)
+	}
+	mgr.StopAll(ctx)
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers after StopAll = %d, want 0", got)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":0}`}) {
+		t.Fatalf("StopAll workers_updated = %v, want [{\"max_warm\":4,\"warm\":0}]", got)
+	}
+	mgr.StopAll(ctx)
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("repeat StopAll with 0 warm drivers emitted unexpected workers_updated: %v", got)
+	}
+
+	// 6. detachOrCancelDriver broadcasts warm=0 on fatal turn failure and stays silent if called again.
+	if _, err := mgr.RunTurn(ctx, TurnRequest{SessionID: "s-life-err", TurnSeq: 1, UserPrompt: "trigger detach"}); err == nil {
+		t.Fatal("RunTurn(s-life-err) succeeded unexpectedly, want non-retryable failure")
+	}
+	wantDetach := []string{
+		`{"max_warm":4,"warm":1}`,
+		`{"max_warm":4,"warm":0}`,
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, wantDetach) {
+		t.Fatalf("detachOrCancelDriver workers_updated = %v, want %v", got, wantDetach)
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers after detachOrCancelDriver = %d, want 0", got)
+	}
+	errDrvMu.Lock()
+	dErr := errDrv
+	errDrvMu.Unlock()
+	if dErr == nil {
+		t.Fatal("expected error driver to be spawned")
+	}
+	dErr.mu.Lock()
+	errCloseCalls := dErr.closeCalls
+	errDrvSID := dErr.acpSID
+	dErr.mu.Unlock()
+	if errCloseCalls != 1 {
+		t.Fatalf("error driver closeCalls = %d, want 1", errCloseCalls)
+	}
+	msErr, err := mgr.getSession("s-life-err")
+	if err != nil {
+		t.Fatalf("getSession(s-life-err): %v", err)
+	}
+	if derr := mgr.detachOrCancelDriver(msErr, dErr, errDrvSID); derr != nil {
+		t.Fatalf("second detachOrCancelDriver: %v", derr)
+	}
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("second detachOrCancelDriver emitted duplicate workers_updated: %v", got)
+	}
+}
