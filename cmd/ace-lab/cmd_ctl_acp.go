@@ -133,8 +133,7 @@ func ctlACPRun(args []string, stdout io.Writer) (retErr error) {
 		if err != nil {
 			return err
 		}
-		coreDBPath := filepath.Join(dataDir, "db", "core.db")
-		store, err = db.Open(context.Background(), coreDBPath, blobStore)
+		store, err = db.Open(context.Background(), coreDBPath(dataDir), blobStore)
 		if err != nil {
 			return err
 		}
