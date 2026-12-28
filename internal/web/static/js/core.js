@@ -2576,6 +2576,12 @@
   }
 
   /* ===== i18n, User Settings, Sync & Notifications ===== */
+  function currentThinkingDisplay() {
+    const mode = state.settings && state.settings.thinking_display;
+    if (mode === 'always_expanded' || mode === 'always_collapsed') return mode;
+    return DEFAULT_USER_SETTINGS.thinking_display;
+  }
+
   function resolveEffectiveLocale(pref) {
     const raw = String(pref || (state.settings && state.settings.ui_language) || 'auto').trim().toLowerCase();
     if (raw === 'ja') return 'ja';
@@ -2934,13 +2940,18 @@
       typeof sysInfo.effective_max_warm_workers === 'number' &&
       sysInfo.effective_max_warm_workers > 0
     ) {
+      const cur = state.workersSummary || { warm: 0, max_warm: 0, running: 0 };
       const nextMaxWarm = sysInfo.effective_max_warm_workers;
-      const prevMaxWarm = state.workersSummary ? Number(state.workersSummary.max_warm || 0) : 0;
-      if (nextMaxWarm !== prevMaxWarm) {
+      const prevMaxWarm = Number(cur.max_warm || 0);
+      const prevWarm = Number(cur.warm || 0);
+      const nextWarm = nextMaxWarm < prevWarm
+        ? Math.min(prevWarm, Math.max(Number(cur.running || 0), nextMaxWarm))
+        : prevWarm;
+      if (nextMaxWarm !== prevMaxWarm || nextWarm !== prevWarm) {
         state.workersSummary = Object.assign(
           {},
-          state.workersSummary || { warm: 0, max_warm: 0, running: 0 },
-          { max_warm: nextMaxWarm }
+          cur,
+          { max_warm: nextMaxWarm, warm: nextWarm }
         );
         if (typeof AceLab.renderTopStatus === 'function') {
           AceLab.renderTopStatus();
@@ -3284,6 +3295,7 @@
     formatTime,
     cloneSettings,
     normalizeUserSettings,
+    currentThinkingDisplay,
     resolveEffectiveLocale,
     resolveEffectiveTheme,
     t,

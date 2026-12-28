@@ -60,7 +60,7 @@ func (m *WorkerManager) publishWorkersUpdated() {
 	if err != nil {
 		return
 	}
-	m.bus.Publish(notify.Event{
+	m.bus.PublishEphemeral(notify.Event{
 		Seq:       0,
 		Layer:     1,
 		Kind:      "workers_updated",
@@ -91,7 +91,9 @@ func (m *WorkerManager) handleDriverExit(drv EngineDriver) {
 					acpSessionID: ms.acpSessionID,
 				})
 				ms.driver = nil
-				ms.acpSessionID = ""
+				if !ms.cfg.EngineSpec.SupportsSessionLoad {
+					ms.acpSessionID = ""
+				}
 				m.clearReviewerPinLocked(ms)
 			} else {
 				stillReferencedRunning = true
@@ -415,7 +417,9 @@ func (m *WorkerManager) ensureDriver(ctx context.Context, ms *managedSession, fo
 		m.clearReviewerPinLocked(ms)
 		if ms.driver == existing {
 			ms.driver = nil
-			ms.acpSessionID = ""
+			if !ms.cfg.EngineSpec.SupportsSessionLoad {
+				ms.acpSessionID = ""
+			}
 		}
 		ms.mu.Unlock()
 		refs, anyRunning := m.syncDriverRefsLocked(existing)

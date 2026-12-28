@@ -402,6 +402,9 @@
   }
 
   function currentThinkingDisplay() {
+    if (typeof AceLab.currentThinkingDisplay === 'function' && AceLab.currentThinkingDisplay !== currentThinkingDisplay) {
+      return AceLab.currentThinkingDisplay();
+    }
     const mode = state.settings && state.settings.thinking_display;
     if (mode === 'always_expanded' || mode === 'always_collapsed') return mode;
     return 'collapse_on_reply';
@@ -1111,6 +1114,11 @@
             state.stoppedTurnSeqs = {};
           }
           state.stoppedTurnSeqs[sessionID] = Math.max(Number(state.stoppedTurnSeqs[sessionID] || 0), evTurnSeq);
+          state.stopEpoch = Number(state.stopEpoch || 0) + 1;
+          if (!state.stoppedTurnEpoch || typeof state.stoppedTurnEpoch !== 'object') {
+            state.stoppedTurnEpoch = {};
+          }
+          state.stoppedTurnEpoch[sessionID] = state.stopEpoch;
         }
         if (state.currentSession && state.currentSession.id === sessionID) {
           state.currentSession.attention_state = 'idle';
@@ -1271,7 +1279,7 @@
       if (!s || !s.id) continue;
       const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[s.id]) || 0);
       const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(s.id));
-      if (s.attention_state === 'running' && !isStopping && stoppedSeq > 0) {
+      if ((s.attention_state === 'running' || s.attention_state === 'waiting_exec') && !isStopping && stoppedSeq > 0) {
         const recEpoch = Number((state.stoppedTurnEpoch && state.stoppedTurnEpoch[s.id]) || 0);
         if (Number(s.turn_count || 0) > stoppedSeq || (recEpoch > 0 && stopEpochAtStart >= recEpoch)) {
           delete state.stoppedTurnSeqs[s.id];

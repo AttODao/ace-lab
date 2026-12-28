@@ -1792,26 +1792,30 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 		return
 	}
 
-	engSpec, ok := s.bundle.Engines.Engines[row.EngineID]
-	if !ok {
-		err := fmt.Errorf("server: unknown engine %q for session %s", row.EngineID, row.ID)
-		s.reportErr(err)
-		s.markSessionErrored(row.ID, err.Error())
-		return
-	}
-	if serr := s.ensureProjectlessScratchDir(row); serr != nil {
-		s.reportErr(serr)
-		s.markSessionErrored(row.ID, serr.Error())
+	failPreSpawn := func(cause error) {
+		s.reportErr(cause)
+		s.markSessionErrored(row.ID, cause.Error())
+		nowUnix := s.clock.Now().Unix()
 		if _, eerr := s.recordAndPublishEvent(context.Background(), db.EventRecord{
 			SessionID:   row.ID,
 			TurnSeq:     row.TurnCount,
 			Layer:       1,
 			Kind:        "error",
-			SummaryText: serr.Error(),
-			CreatedAt:   s.clock.Now().Unix(),
+			SummaryText: cause.Error(),
+			CreatedAt:   nowUnix,
 		}); eerr != nil {
 			s.reportErr(eerr)
+			s.publishSessionUpdated(row.ID, "errored", nowUnix)
 		}
+	}
+
+	engSpec, ok := s.bundle.Engines.Engines[row.EngineID]
+	if !ok {
+		failPreSpawn(fmt.Errorf("server: unknown engine %q for session %s", row.EngineID, row.ID))
+		return
+	}
+	if serr := s.ensureProjectlessScratchDir(row); serr != nil {
+		failPreSpawn(serr)
 		return
 	}
 	prof := s.EffectiveProfile(row.BehaviorProfileID, row.EngineID, row.ModelID)
@@ -1819,8 +1823,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 	syncPolicyWithEffectiveProfile(&pctx, prof)
 	ipcToken, created, err := s.getOrCreateIPCToken(row.ID)
 	if err != nil {
-		s.reportErr(err)
-		s.markSessionErrored(row.ID, err.Error())
+		failPreSpawn(err)
 		return
 	}
 	if turnCtx.Err() != nil {
@@ -1842,8 +1845,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
 				s.clearIPCToken(row.ID)
-				s.reportErr(rerr)
-				s.markSessionErrored(row.ID, rerr.Error())
+				failPreSpawn(rerr)
 				return
 			}
 			s.setMCPSessionState(row.ID, st)
@@ -1856,8 +1858,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 				Interactive:  interactive,
 			}
 			if rerr := s.mcp.RegisterSession(row.ID, ipcToken, st); rerr != nil {
-				s.reportErr(rerr)
-				s.markSessionErrored(row.ID, rerr.Error())
+				failPreSpawn(rerr)
 				return
 			}
 			s.setMCPSessionState(row.ID, st)
@@ -1881,8 +1882,7 @@ func (s *Server) dispatchTurnAsync(row sessionRow, prompt string, attachmentHash
 			}
 			s.clearIPCToken(row.ID)
 		}
-		s.reportErr(rerr)
-		s.markSessionErrored(row.ID, rerr.Error())
+		failPreSpawn(rerr)
 		return
 	}
 
@@ -2507,6 +2507,7 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 	nowUnix := now.Unix()
 	dbCtx, dbCancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer dbCancel()
+	stoppedEventsEmitted := 0
 	resetStoppedTarget := func(tgt activeStopTarget) bool {
 		res, uerr := s.store.Writer().ExecContext(dbCtx,
 			`UPDATE sessions SET attention_state = 'idle', execution_lease_id = NULL, acp_session_ref = NULL, frozen_prefix_sha256 = NULL, updated_at = ? WHERE id = ? AND attention_state IN ('running', 'waiting_exec');`,
@@ -2531,6 +2532,8 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 				CreatedAt:   nowUnix,
 			}); eerr != nil {
 				s.reportErr(eerr)
+			} else {
+				stoppedEventsEmitted++
 			}
 		}
 		return true
@@ -2596,7 +2599,7 @@ func (s *Server) handleStopAllWorkers(w http.ResponseWriter, r *http.Request) {
 			}
 		}
 	}
-	if len(activeSessions) == 0 && len(remainingSessions) == 0 && warmWorkers > 0 {
+	if stoppedEventsEmitted == 0 && (warmWorkers > 0 || len(activeSessions) > 0 || len(remainingSessions) > 0) {
 		s.publishSessionUpdated("", "stop_all", nowUnix)
 	}
 	s.writeJSON(w, http.StatusOK, map[string]any{
@@ -2834,6 +2837,24 @@ func filterStepsToKeptTools(steps []acp.TurnStepTrace, tools []acp.TurnToolTrace
 	return filtered
 }
 
+func coalesceAdjacentTextSteps(steps []acp.TurnStepTrace) []acp.TurnStepTrace {
+	if len(steps) < 2 {
+		return steps
+	}
+	out := make([]acp.TurnStepTrace, 0, len(steps))
+	for _, cur := range steps {
+		if len(out) > 0 {
+			prev := &out[len(out)-1]
+			if prev.Kind == "text" && cur.Kind == "text" && prev.TextOffset+prev.TextLen == cur.TextOffset {
+				prev.TextLen += cur.TextLen
+				continue
+			}
+		}
+		out = append(out, cur)
+	}
+	return out
+}
+
 func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error) {
 	if trace == nil {
 		return nil, nil
@@ -2948,7 +2969,7 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 	// Pass 3: trim trailing tool calls if there are still too many, dropping pruned tool IDs from Steps.
 	for len(cp.ToolCalls) > 0 {
 		cp.ToolCalls = cp.ToolCalls[:len(cp.ToolCalls)/2]
-		cp.Steps = filterStepsToKeptTools(cp.Steps, cp.ToolCalls)
+		cp.Steps = coalesceAdjacentTextSteps(filterStepsToKeptTools(cp.Steps, cp.ToolCalls))
 		b, err = json.Marshal(cp)
 		if err != nil {
 			return nil, err
@@ -2959,8 +2980,9 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 		}
 	}
 
-	// Final minimal fallback: preserve steer and text markers if they still fit within maxBytes,
-	// falling back to steer-only if both don't fit, then minimal.
+	// Final minimal fallback: preserve steer and coalesced text markers when steer steps exist
+	// and fit within maxBytes, falling back to steer-only if both don't fit, then minimal.
+	// When 0 steer steps exist, omit Steps since all thinking and tool steps have been dropped.
 	minimal := acp.TurnTrace{
 		V:           cp.V,
 		TurnSeq:     cp.TurnSeq,
@@ -2982,6 +3004,16 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 			steerSteps = append(steerSteps, st)
 		}
 	}
+	if len(steerSteps) == 0 {
+		minimal.Steps = nil
+		b, err = json.Marshal(minimal)
+		if err != nil {
+			return nil, err
+		}
+		s := string(b)
+		return &s, nil
+	}
+	steerAndTextSteps = coalesceAdjacentTextSteps(steerAndTextSteps)
 	if len(steerAndTextSteps) > 0 {
 		withMarkers := minimal
 		withMarkers.Steps = steerAndTextSteps
@@ -2994,7 +3026,7 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 			return &s, nil
 		}
 	}
-	if len(steerSteps) > 0 && len(steerSteps) < len(steerAndTextSteps) {
+	if len(steerSteps) < len(steerAndTextSteps) {
 		withSteers := minimal
 		withSteers.Steps = steerSteps
 		sb, serr := json.Marshal(withSteers)
@@ -3006,6 +3038,7 @@ func marshalCappedTurnTrace(trace *acp.TurnTrace, maxBytes int) (*string, error)
 			return &s, nil
 		}
 	}
+	minimal.Steps = nil
 	b, err = json.Marshal(minimal)
 	if err != nil {
 		return nil, err
