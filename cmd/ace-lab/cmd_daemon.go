@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"syscall"
@@ -180,10 +181,10 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("daemon: recover interrupted flow runs: %w", rerr)
 	}
 
-	adjudicator := newDaemonProposalAdjudicator(bundle, store, stack.acpMgr, stack.configDir, sockPath, aceBin, nil)
 	srv, err := server.New(server.Options{
 		Bundle:         bundle,
 		ConfigDir:      bf.configDir,
+		ACEBinary:      aceBin,
 		Store:          store,
 		Blobs:          blobStore,
 		Policy:         stack.broker,
@@ -196,7 +197,6 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		GateRunner:     gateRunner,
 		Checkpoints:    cpMgr,
 		Flow:           flowEngine,
-		Adjudicator:    adjudicator,
 		StaticFS:       web.StaticFS(),
 		AuthToken:      authToken,
 		AllowedOrigins: bundle.Daemon.AllowedOrigins,
@@ -220,9 +220,6 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	flowAgentRunner.SetProfileProvider(srv.EffectiveProfile)
 	flowSelector.SetProfileProvider(srv.EffectiveProfile)
 	daemonReviewer.SetProfileProvider(srv.EffectiveProfile)
-	if adj := newDaemonProposalAdjudicator(bundle, store, stack.acpMgr, stack.configDir, sockPath, aceBin, srv.EffectiveProfile); adj != nil {
-		srv.SetProposalAdjudicator(adj)
-	}
 	if err := srv.SyncProjects(ctx); err != nil {
 		return err
 	}
@@ -290,6 +287,8 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 
 	bgCtx, bgCancel := context.WithCancel(context.Background())
 	defer bgCancel()
+	sweepCtx, sweepCancel := context.WithCancel(bgCtx)
+	defer sweepCancel()
 	var bgWG sync.WaitGroup
 	bgWG.Add(4)
 	go func() {
@@ -310,11 +309,11 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		defer sweepTicker.Stop()
 		for {
 			select {
-			case <-bgCtx.Done():
+			case <-sweepCtx.Done():
 				return
 			case <-sweepTicker.C:
 				curSettings, _ := srv.CurrentSettings()
-				runDaemonFlowSweeps(bgCtx, store, outbox, flowEngine, curSettings, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, time.Now().Unix(), stderr, sweepDeps)
+				runDaemonFlowSweeps(sweepCtx, store, outbox, flowEngine, curSettings, bundle.Daemon.DataDir, bundle.Daemon.RuntimeDir, time.Now().Unix(), stderr, sweepDeps)
 			}
 		}
 	}()
@@ -324,15 +323,15 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 		defer gcTicker.Stop()
 		for {
 			select {
-			case <-bgCtx.Done():
+			case <-sweepCtx.Done():
 				return
 			case <-gcTicker.C:
-				if _, gerr := store.GCUnreferencedBlobs(bgCtx, time.Now().Unix(), db.DefaultBlobGCGraceSec); gerr != nil && !errors.Is(gerr, context.Canceled) {
+				if _, gerr := store.GCUnreferencedBlobs(sweepCtx, time.Now().Unix(), db.DefaultBlobGCGraceSec); gerr != nil && !errors.Is(gerr, context.Canceled) {
 					if _, werr := fmt.Fprintf(stderr, "periodic blob gc: %v\n", gerr); werr != nil {
 						return
 					}
 				}
-				pruneDaemonCheckpoints(bgCtx, store, cpMgr, stderr)
+				pruneDaemonCheckpoints(sweepCtx, store, cpMgr, stderr)
 			}
 		}
 	}()
@@ -371,8 +370,9 @@ func cmdDaemon(args []string, stdout, stderr io.Writer) error {
 	}
 
 	// 3-phase graceful shutdown.
-	// Phase 1: enter draining mode, broadcast WS reconnect_hint, stop accepting new HTTP requests.
+	// Phase 1: enter draining mode, cancel periodic sweeps, broadcast WS reconnect_hint, stop accepting new HTTP requests.
 	srv.SetDraining(true)
+	sweepCancel()
 	srv.BroadcastReconnectHint(1500)
 	grace := time.Duration(bundle.Daemon.GraceSeconds) * time.Second
 	if grace <= 0 {
@@ -527,6 +527,23 @@ func resolveAdjudicatorQuotaTarget(bundle *config.Bundle) (engineID, modelID str
 				engineID = catEng
 			}
 		}
+		if engineID == "" && len(bundle.Routing.OptionalProfiles) > 0 {
+			optKeys := make([]string, 0, len(bundle.Routing.OptionalProfiles))
+			for k := range bundle.Routing.OptionalProfiles {
+				optKeys = append(optKeys, k)
+			}
+			slices.Sort(optKeys)
+			for _, k := range optKeys {
+				b := bundle.Routing.OptionalProfiles[k]
+				if strings.TrimSpace(b.Model) != modelID {
+					continue
+				}
+				if optEng := strings.TrimSpace(b.Engine); optEng != "" {
+					engineID = optEng
+					break
+				}
+			}
+		}
 	}
 	if engineID == "" {
 		engineID = revEngine
@@ -647,12 +664,10 @@ func maybeRunIdleConsolidation(
 
 	rep, cerr := d.srv.RunConsolidation(ctx, gate.ConsolidationRequest{})
 	if cerr != nil {
-		if errors.Is(cerr, gate.ErrConsolidationInProgress) {
+		if errors.Is(cerr, gate.ErrConsolidationInProgress) || errors.Is(cerr, server.ErrServerDraining) || errors.Is(cerr, context.Canceled) {
 			return
 		}
-		if !errors.Is(cerr, context.Canceled) {
-			reportDaemonSweepError(stderr, "sleep-time consolidation: %v", cerr)
-		}
+		reportDaemonSweepError(stderr, "sleep-time consolidation: %v", cerr)
 		return
 	}
 

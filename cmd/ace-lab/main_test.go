@@ -3474,7 +3474,18 @@ func TestIdleConsolidationInProgressSkipAndAdjudicatorQuota(t *testing.T) {
 					"eng-rev":       {},
 					"eng-adj":       {},
 					"eng-cat":       {},
+					"eng-ro":        {},
+					"eng-ro-a":      {},
+					"eng-ro-b":      {},
 					"eng-unlimited": {UnlimitedQuota: true},
+				},
+			},
+			Profiles: map[string]config.ModelBehaviorProfile{
+				"prof-ro": {
+					ProfileID: "prof-ro",
+					EditStrategy: config.EditStrategyConfig{
+						Mode: "read_only",
+					},
 				},
 			},
 			Routing: config.RoutingConfig{
@@ -3485,11 +3496,17 @@ func TestIdleConsolidationInProgressSkipAndAdjudicatorQuota(t *testing.T) {
 					{Engine: "eng-cat", Model: "model-cat"},
 					{Engine: "eng-unlimited", Model: "model-cat-unlimited"},
 				},
+				OptionalProfiles: map[string]config.RoleBinding{
+					"opt-ro-only":      {Engine: "eng-ro", Model: "model-ro-only", BehaviorProfile: "prof-ro"},
+					"opt-ro-unlimited": {Engine: "eng-unlimited", Model: "model-ro-unlimited", BehaviorProfile: "prof-ro"},
+					"opt-b-ro":         {Engine: "eng-ro-b", Model: "model-ro-shared", BehaviorProfile: "prof-ro"},
+					"opt-a-ro":         {Engine: "eng-ro-a", Model: "model-ro-shared", BehaviorProfile: "prof-ro"},
+				},
 			},
 		}
 	}
 
-	// (a) Direct and wrapped gate.ErrConsolidationInProgress skip quietly with 0 stderr and no state mutation.
+	// (a) Direct and wrapped gate.ErrConsolidationInProgress and server.ErrServerDraining skip quietly with 0 stderr and no state mutation.
 	runner := &stubConsolidationRunner{runErr: gate.ErrConsolidationInProgress}
 	var stderrBuf bytes.Buffer
 	baseBundle := makeBundle("", "")
@@ -3515,24 +3532,59 @@ func TestIdleConsolidationInProgressSkipAndAdjudicatorQuota(t *testing.T) {
 		t.Fatalf("wrapped ErrConsolidationInProgress: calls=%d stderr=%q, want calls=2 stderr=\"\"", runner.calls, stderrBuf.String())
 	}
 
+	runner.runErr = server.ErrServerDraining
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: baseBundle,
+	})
+	if runner.calls != 3 || stderrBuf.Len() != 0 {
+		t.Fatalf("direct ErrServerDraining: calls=%d stderr=%q, want calls=3 stderr=\"\"", runner.calls, stderrBuf.String())
+	}
+	found, err = store.LoadAppSettingJSON(ctx, consolidationStateSettingKey, &savedState)
+	if err != nil || found {
+		t.Fatalf("state after ErrServerDraining = (found=%v, err=%v), want (false, nil)", found, err)
+	}
+
+	runner.runErr = fmt.Errorf("shutdown race: %w", server.ErrServerDraining)
+	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
+		srv:    runner,
+		bundle: baseBundle,
+	})
+	if runner.calls != 4 || stderrBuf.Len() != 0 {
+		t.Fatalf("wrapped ErrServerDraining: calls=%d stderr=%q, want calls=4 stderr=\"\"", runner.calls, stderrBuf.String())
+	}
+
 	// Negative control: genuine consolidation errors still log to stderr.
 	runner.runErr = errors.New("synthetic adjudicator error")
 	maybeRunIdleConsolidation(ctx, store, config.DefaultUserSettings(), nowUnix, &stderrBuf, daemonSweepDeps{
 		srv:    runner,
 		bundle: baseBundle,
 	})
-	if runner.calls != 3 || !strings.Contains(stderrBuf.String(), "sleep-time consolidation: synthetic adjudicator error") {
-		t.Fatalf("genuine error: calls=%d stderr=%q, want calls=3 with error logged", runner.calls, stderrBuf.String())
+	if runner.calls != 5 || !strings.Contains(stderrBuf.String(), "sleep-time consolidation: synthetic adjudicator error") {
+		t.Fatalf("genuine error: calls=%d stderr=%q, want calls=5 with error logged", runner.calls, stderrBuf.String())
+	}
+
+	// Verify read_only optional_profiles are absent from ResolvedModelCatalog() so resolveAdjudicatorQuotaTarget exercises its optional_profiles fallback.
+	if _, inCat := baseBundle.FindModelCatalogEntry("", "model-ro-only"); inCat {
+		t.Fatalf("expected read_only optional_profile model-ro-only to be absent from ResolvedModelCatalog")
+	}
+	if gotEng, gotMod := resolveAdjudicatorQuotaTarget(makeBundle("", "model-ro-only")); gotEng != "eng-ro" || gotMod != "model-ro-only" {
+		t.Fatalf("resolveAdjudicatorQuotaTarget(read_only optional_profile) = (%q, %q), want (eng-ro, model-ro-only)", gotEng, gotMod)
+	}
+	if gotEng, gotMod := resolveAdjudicatorQuotaTarget(makeBundle("", "model-ro-shared")); gotEng != "eng-ro-a" || gotMod != "model-ro-shared" {
+		t.Fatalf("resolveAdjudicatorQuotaTarget(sorted optional_profiles tie-break) = (%q, %q), want (eng-ro-a, model-ro-shared)", gotEng, gotMod)
 	}
 
 	// (b) isAdjudicatorQuotaHealthy probes [learning] adjudicator overrides and falls back cleanly.
 	qg := &recordingQuotaGuard{
 		results: map[string]quota.Status{
-			"eng-rev|model-rev": {Allowed: false},
-			"eng-rev|model-adj": {Allowed: true},
-			"eng-cat|model-cat": {Allowed: true},
-			"eng-adj|model-adj": {Allowed: true},
-			"eng-adj|model-rev": {Allowed: true},
+			"eng-rev|model-rev":        {Allowed: false},
+			"eng-rev|model-adj":        {Allowed: true},
+			"eng-cat|model-cat":        {Allowed: true},
+			"eng-ro|model-ro-only":     {Allowed: true},
+			"eng-ro-a|model-ro-shared": {Allowed: true},
+			"eng-adj|model-adj":        {Allowed: true},
+			"eng-adj|model-rev":        {Allowed: true},
 		},
 	}
 	probeCases := []struct {
@@ -3545,10 +3597,13 @@ func TestIdleConsolidationInProgressSkipAndAdjudicatorQuota(t *testing.T) {
 		{"default_reviewer", "", "", false, []quotaCheckCall{{engineID: "eng-rev", modelID: "model-rev"}}},
 		{"model_override_reviewer_engine", "", "model-adj", true, []quotaCheckCall{{engineID: "eng-rev", modelID: "model-adj"}}},
 		{"model_override_catalog_engine", "", "model-cat", true, []quotaCheckCall{{engineID: "eng-cat", modelID: "model-cat"}}},
+		{"model_override_readonly_optional_profile", "", "model-ro-only", true, []quotaCheckCall{{engineID: "eng-ro", modelID: "model-ro-only"}}},
+		{"model_override_readonly_optional_sorted", "", "model-ro-shared", true, []quotaCheckCall{{engineID: "eng-ro-a", modelID: "model-ro-shared"}}},
 		{"explicit_engine_and_model", "eng-adj", "model-adj", true, []quotaCheckCall{{engineID: "eng-adj", modelID: "model-adj"}}},
 		{"explicit_engine_reviewer_model", "eng-adj", "", true, []quotaCheckCall{{engineID: "eng-adj", modelID: "model-rev"}}},
 		{"explicit_unlimited_engine", "eng-unlimited", "model-adj", true, nil},
 		{"catalog_unlimited_engine", "", "model-cat-unlimited", true, nil},
+		{"readonly_optional_unlimited_engine", "", "model-ro-unlimited", true, nil},
 	}
 	for _, tc := range probeCases {
 		if got := isAdjudicatorQuotaHealthy(ctx, makeBundle(tc.adjEngine, tc.adjModel), qg); got != tc.wantOK {
@@ -3941,5 +3996,327 @@ func TestCtlConsolidateFlagsAndBoundsTriModal(t *testing.T) {
 		if got := rejectHits.Load(); got != 0 {
 			t.Fatalf("reject case %s sent %d HTTP requests, want 0", tc.name, got)
 		}
+	}
+}
+
+func writeMockAdjudicatorACP(t *testing.T, dir, name, replyText, capturePath string) string {
+	t.Helper()
+	escapedReply, err := json.Marshal(replyText)
+	if err != nil {
+		t.Fatalf("marshal mock adjudicator reply: %v", err)
+	}
+	shReply := "'" + strings.ReplaceAll(string(escapedReply), "'", `'\''`) + "'"
+	script := fmt.Sprintf(`#!/bin/sh
+while IFS= read -r line; do
+  id=$(printf '%%s\n' "$line" | sed -n 's/^{"jsonrpc":"2\.0","id":\([^,}]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":true,"embeddedContext":true},"_meta":{"antigravity":{"systemPrompt":{"append":true}}}}}}\n' "$id"
+      ;;
+    *'"method":"session/new"'*)
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"sessionId":"mock-adj-sid","models":{"currentModelId":"model-init","availableModels":[{"modelId":"model-init","name":"Model Init"},{"modelId":"model-rev","name":"Model Rev"},{"modelId":"model-adj","name":"Model Adj"}]},"configOptions":[{"id":"thought_level","category":"thought_level","name":"Thought Level","currentValue":"medium","options":[{"value":"low","name":"Low"},{"value":"medium","name":"Medium"},{"value":"high","name":"High"},{"value":"xhigh","name":"XHigh"}]}]}}\n' "$id"
+      ;;
+    *'"method":"session/set_model"'*)
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/set_config_option"'*)
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{}}\n' "$id"
+      ;;
+    *'"method":"session/prompt"'*)
+      printf '%%s\n' "$line" >> %q
+      printf '{"jsonrpc":"2.0","id":%%s,"result":{"stopReason":"end_turn","text":%%s}}\n' "$id" %s
+      ;;
+  esac
+done
+`, capturePath, capturePath, capturePath, capturePath, shReply)
+	binPath := filepath.Join(dir, name)
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write mock adjudicator script %s: %v", name, err)
+	}
+	return binPath
+}
+
+func readCapturedAdjudicatorRPCs(t *testing.T, path string) (models []string, efforts []string, prompts int) {
+	t.Helper()
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatalf("read capture %s: %v", path, err)
+	}
+	for _, ln := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		if ln == "" {
+			continue
+		}
+		var msg struct {
+			Method string          `json:"method"`
+			Params json.RawMessage `json:"params"`
+		}
+		if err := json.Unmarshal([]byte(ln), &msg); err != nil {
+			t.Fatalf("unmarshal captured RPC line %q: %v", ln, err)
+		}
+		switch msg.Method {
+		case "session/set_model":
+			var p acp.SessionSetModelParams
+			if err := json.Unmarshal(msg.Params, &p); err != nil {
+				t.Fatalf("unmarshal set_model params: %v", err)
+			}
+			models = append(models, p.ModelID)
+		case "session/set_config_option":
+			var p acp.SessionSetConfigOptionParams
+			if err := json.Unmarshal(msg.Params, &p); err != nil {
+				t.Fatalf("unmarshal set_config_option params: %v", err)
+			}
+			if p.ConfigID == "thought_level" {
+				efforts = append(efforts, p.Value)
+			}
+		case "session/prompt":
+			prompts++
+		}
+	}
+	return models, efforts, prompts
+}
+
+func TestDaemonServerDynamicProposalAdjudicatorResolution(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	dataDir := filepath.Join(tmp, "data")
+	runDir := filepath.Join(tmp, "run")
+	knowDir := filepath.Join(tmp, "knowledge")
+	cfgDir := filepath.Join(tmp, "config")
+	for _, d := range []string{dataDir, runDir, knowDir, cfgDir} {
+		if err := os.MkdirAll(d, 0o700); err != nil {
+			t.Fatalf("mkdir %s: %v", d, err)
+		}
+	}
+
+	blobStore, err := blobs.NewStore(filepath.Join(dataDir, "blobs"))
+	if err != nil {
+		t.Fatalf("blobs.NewStore: %v", err)
+	}
+	store, err := db.Open(ctx, filepath.Join(dataDir, "core.db"), blobStore)
+	if err != nil {
+		t.Fatalf("db.Open: %v", err)
+	}
+	t.Cleanup(func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	})
+
+	clk := config.NewFakeClock(time.Date(2026, 7, 2, 12, 0, 0, 0, time.UTC))
+	nowUnix := clk.Now().Unix()
+
+	inserted, prop1ID, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "dyn-adj-prop-1",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      "facts.md",
+		Title:           "Dynamic adjudicator resolution proposal 1",
+		Lesson:          "Verify daemon server resolves learning adjudicator dynamically",
+		Confidence:      "medium",
+		ProposedContent: "Verify daemon server resolves learning adjudicator dynamically",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       nowUnix,
+	})
+	if err != nil || !inserted || prop1ID == "" {
+		t.Fatalf("InsertKnowledgeProposal(1) = (%v, %q, %v), want inserted", inserted, prop1ID, err)
+	}
+
+	decisionsPayload, err := json.Marshal(map[string]any{
+		"decisions": []map[string]any{
+			{
+				"proposal_id":      prop1ID,
+				"verdict":          "reject",
+				"confidence_score": 95,
+				"rationale":        "synthetic rejection by dynamic adjudicator",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal decisions payload: %v", err)
+	}
+
+	revCapPath := filepath.Join(tmp, "rev-cap.jsonl")
+	adjCapPath := filepath.Join(tmp, "adj-cap.jsonl")
+	revMockBin := writeMockAdjudicatorACP(t, tmp, "mock-rev.sh", "```json\n{\"decisions\":[]}\n```", revCapPath)
+	adjMockBin := writeMockAdjudicatorACP(t, tmp, "mock-adj.sh", "```json\n"+string(decisionsPayload)+"\n```", adjCapPath)
+
+	lcfg := config.DefaultLearningConfig()
+	lcfg.AdjudicatorEngine = "eng-adj"
+	lcfg.AdjudicatorModel = "model-adj"
+	lcfg.AdjudicatorEffort = "xhigh"
+	bundle := config.Bundle{
+		Daemon: config.DaemonConfig{
+			DataDir:      dataDir,
+			RuntimeDir:   runDir,
+			KnowledgeDir: knowDir,
+			Quota:        config.QuotaConfig{Mode: "unlimited"},
+			Learning:     lcfg,
+		},
+		Engines: config.EnginesConfig{
+			Engines: map[string]config.EngineSpec{
+				"eng-rev": {Command: revMockBin, UnlimitedQuota: true},
+				"eng-adj": {Command: adjMockBin, UnlimitedQuota: true},
+			},
+		},
+		Profiles: map[string]config.ModelBehaviorProfile{
+			"prof-rev": {ProfileID: "prof-rev", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+			"prof-adj": {ProfileID: "prof-adj", EditStrategy: config.EditStrategyConfig{Mode: "read_only"}},
+		},
+		Routing: config.RoutingConfig{
+			Roles: map[config.RoleID]config.RoleBinding{
+				config.RoleReviewer: {
+					Engine:          "eng-rev",
+					Model:           "model-rev",
+					BehaviorProfile: "prof-rev",
+					DefaultEffort:   "medium",
+				},
+			},
+			Models: []config.ModelCatalogEntry{
+				{
+					Engine:          "eng-adj",
+					Model:           "model-adj",
+					BehaviorProfile: "prof-adj",
+					DefaultEffort:   "low",
+				},
+			},
+		},
+	}
+
+	bus := notify.NewEventBus(server.DefaultStreamBufferSize)
+	broker := policy.NewBroker(&bundle.Daemon, policy.WithConfigDir(cfgDir))
+	acpMgr := acp.NewWorkerManager(
+		acp.WithStore(store),
+		acp.WithBlobStore(blobStore),
+		acp.WithClock(clk),
+		acp.WithManagerLimits(4, 0, 0, 0, 0),
+	)
+	t.Cleanup(func() { acpMgr.Shutdown(context.Background()) })
+
+	// Match cmdDaemon wiring: ACEBinary set and Adjudicator nil so Server dynamically
+	// invokes buildDefaultProposalAdjudicator with live effectiveLearningConfig().
+	srv, err := server.New(server.Options{
+		Bundle:      bundle,
+		ConfigDir:   cfgDir,
+		ACEBinary:   filepath.Join(tmp, "ace-lab"),
+		Store:       store,
+		Blobs:       blobStore,
+		Policy:      broker,
+		Bus:         bus,
+		ACP:         acpMgr,
+		Clock:       clk,
+		Adjudicator: nil,
+	})
+	if err != nil {
+		t.Fatalf("server.New: %v", err)
+	}
+	t.Cleanup(func() {
+		if serr := srv.Shutdown(context.Background()); serr != nil {
+			t.Errorf("srv.Shutdown: %v", serr)
+		}
+	})
+
+	postConsolidate := func() map[string]any {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/ops/consolidate", strings.NewReader(`{"dry_run":false}`))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		srv.Handler().ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("POST /api/v1/ops/consolidate status=%d body=%s", rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if derr := json.Unmarshal(rec.Body.Bytes(), &out); derr != nil {
+			t.Fatalf("decode consolidate response: %v (raw=%s)", derr, rec.Body.String())
+		}
+		return out
+	}
+
+	resp1 := postConsolidate()
+	if resp1["rejected"] != float64(1) {
+		t.Fatalf("first consolidate rejected = %v, want 1 (resp=%+v)", resp1["rejected"], resp1)
+	}
+
+	// Reviewer engine must NOT be invoked when [learning].adjudicator_engine overrides it (S9).
+	if _, statErr := os.Stat(revCapPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("expected reviewer engine capture %s to not exist, statErr=%v", revCapPath, statErr)
+	}
+	gotModels, gotEfforts, gotPrompts := readCapturedAdjudicatorRPCs(t, adjCapPath)
+	if !slices.Equal(gotModels, []string{"model-adj"}) {
+		t.Fatalf("adjudicator set_model calls = %v, want [model-adj]", gotModels)
+	}
+	if !slices.Equal(gotEfforts, []string{"xhigh"}) {
+		t.Fatalf("adjudicator thought_level calls = %v, want [xhigh]", gotEfforts)
+	}
+	if gotPrompts != 1 {
+		t.Fatalf("adjudicator prompt calls = %d, want 1", gotPrompts)
+	}
+
+	var gotStatus, gotVerdict, gotAdjBy string
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT status, critic_verdict, adjudicated_by FROM knowledge_proposals WHERE id = ?;`,
+		prop1ID,
+	).Scan(&gotStatus, &gotVerdict, &gotAdjBy); err != nil {
+		t.Fatalf("query adjudicated proposal %s: %v", prop1ID, err)
+	}
+	if gotStatus != "rejected" || gotVerdict != "fail" || gotAdjBy != "auto_critic" {
+		t.Fatalf("proposal %s state = (%q, %q, %q), want (rejected, fail, auto_critic)", prop1ID, gotStatus, gotVerdict, gotAdjBy)
+	}
+
+	// Live effectiveLearningConfig() check: disabling auto_adjudicate via PATCH /api/v1/settings
+	// suppresses any new adjudicator invocation on a subsequent proposal.
+	inserted2, prop2ID, err := store.InsertKnowledgeProposal(ctx, db.KnowledgeProposal{
+		SourceKind:      "manual_reflect",
+		SourceDedupKey:  "dyn-adj-prop-2",
+		Dimension:       "DOM",
+		TargetKind:      "fact",
+		TargetPath:      "facts.md",
+		Title:           "Dynamic adjudicator live settings proposal 2",
+		Lesson:          "Verify live AutoAdjudicate=false disables adjudication",
+		Confidence:      "medium",
+		ProposedContent: "Verify live AutoAdjudicate=false disables adjudication",
+		LintStatus:      "passed",
+		LintReport:      "ok",
+		CriticVerdict:   "pending",
+		Status:          "pending",
+		CreatedAt:       nowUnix + 1,
+	})
+	if err != nil || !inserted2 || prop2ID == "" {
+		t.Fatalf("InsertKnowledgeProposal(2) = (%v, %q, %v), want inserted", inserted2, prop2ID, err)
+	}
+
+	patchReq := httptest.NewRequest(http.MethodPatch, "/api/v1/settings", strings.NewReader(`{"auto_adjudicate":false}`))
+	patchReq.Header.Set("Content-Type", "application/json")
+	patchRec := httptest.NewRecorder()
+	srv.Handler().ServeHTTP(patchRec, patchReq)
+	if patchRec.Code != http.StatusOK {
+		t.Fatalf("PATCH /api/v1/settings status=%d body=%s", patchRec.Code, patchRec.Body.String())
+	}
+
+	resp2 := postConsolidate()
+	if resp2["rejected"] != float64(0) {
+		t.Fatalf("second consolidate with auto_adjudicate=false rejected = %v, want 0 (resp=%+v)", resp2["rejected"], resp2)
+	}
+	if _, statErr := os.Stat(revCapPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("reviewer engine unexpectedly invoked on second consolidate: statErr=%v", statErr)
+	}
+	_, _, gotPromptsAfter := readCapturedAdjudicatorRPCs(t, adjCapPath)
+	if gotPromptsAfter != 1 {
+		t.Fatalf("adjudicator prompt calls after auto_adjudicate=false = %d, want still 1", gotPromptsAfter)
+	}
+	if err := store.Reader().QueryRowContext(ctx,
+		`SELECT status, critic_verdict FROM knowledge_proposals WHERE id = ?;`,
+		prop2ID,
+	).Scan(&gotStatus, &gotVerdict); err != nil {
+		t.Fatalf("query second proposal %s: %v", prop2ID, err)
+	}
+	if gotStatus != "pending" || gotVerdict != "pending" {
+		t.Fatalf("second proposal %s state = (%q, %q), want (pending, pending)", prop2ID, gotStatus, gotVerdict)
 	}
 }
