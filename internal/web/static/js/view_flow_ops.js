@@ -33,8 +33,10 @@
   let lastInspectedNodeKey = null;
   let flowQuickSubmitting = false;
   let opsReflectRunning = false;
+  let opsConsolidateRunning = false;
   let tasksGCRunning = false;
   let reflectProjectId = '';
+  let learningLoadSeq = 0;
   let profileDraftOwnerId = null;
   let settingsLoadSeq = 0;
   let pendingSettingsScroll = null;
@@ -42,6 +44,8 @@
   const pendingIncidentOps = new Set();
   const pendingTaskOps = new Set();
   const pendingKnowledgeOps = new Set();
+  const pendingLearningItemOps = new Set();
+  const pendingMacroOps = new Set();
   const pendingProfileOps = new Set();
 
   const FEATURE_SLOT_ORDER = ['chat', 'flow_agent', 'architect'];
@@ -2459,6 +2463,159 @@
     return msg;
   }
 
+  function parseProposalAdjudication(raw) {
+    if (!raw) return null;
+    if (typeof raw === 'object' && !Array.isArray(raw)) return raw;
+    const txt = String(raw).trim();
+    if (!txt || txt === '{}') return null;
+    try {
+      const parsed = JSON.parse(txt);
+      return (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) ? parsed : null;
+    } catch (err) {
+      return null;
+    }
+  }
+
+  function formatConsolidateToast(res) {
+    const r = (res && typeof res === 'object') ? res : {};
+    const epoch = typeof r.epoch === 'number' ? r.epoch : Number(state.knowledgeEpoch || 0);
+    const approved = Number(r.approved || 0);
+    const rejected = Number(r.rejected || 0);
+    const deferred = Number(r.deferred || 0);
+    const macros = Number(r.macros_synthesized || 0);
+    const archived = Number(r.items_archived || 0);
+    return tr(
+      'knowledge.consolidate_done_toast',
+      'Consolidation complete (Epoch #{epoch}): {approved} applied, {rejected} rejected, {deferred} deferred, {macros} macros, {archived} archived',
+      '統合完了 (エポック #{epoch}): 適用 {approved}・却下 {rejected}・保留 {deferred}・マクロ {macros}・アーカイブ {archived}',
+      { epoch, approved, rejected, deferred, macros, archived }
+    );
+  }
+
+  function formatKnowledgeItemKind(kind) {
+    const k = String(kind || '').trim().toLowerCase();
+    if (!k) return '';
+    const key = `knowledge.items.kind.${k}`;
+    const dict = AceLab.I18N && AceLab.I18N.en;
+    if (dict && Object.prototype.hasOwnProperty.call(dict, key)) {
+      return tr(key, dict[key], '');
+    }
+    return String(kind);
+  }
+
+  function formatKnowledgeItemOrigin(origin) {
+    const o = String(origin || '').trim().toLowerCase();
+    if (!o) return '';
+    const key = `knowledge.items.origin.${o}`;
+    const dict = AceLab.I18N && AceLab.I18N.en;
+    if (dict && Object.prototype.hasOwnProperty.call(dict, key)) {
+      return tr(key, dict[key], '');
+    }
+    return String(origin);
+  }
+
+  function formatKnowledgeArchiveReason(reason) {
+    const r = String(reason || '').trim();
+    if (!r) return '';
+    const norm = r.toLowerCase();
+    const key = `knowledge.items.reason.${norm}`;
+    const dict = AceLab.I18N && AceLab.I18N.en;
+    if (dict && Object.prototype.hasOwnProperty.call(dict, key)) {
+      return tr(key, dict[key], '');
+    }
+    return r;
+  }
+
+  function formatScopeBadgeLabel(scope, projectId) {
+    const rawPid = projectId ? String(projectId).trim() : '';
+    const rawScope = scope ? String(scope).trim() : '';
+    const pid = rawPid || (rawScope.startsWith('project:') ? rawScope.slice('project:'.length) : '');
+    if (!pid || pid === 'global' || rawScope === 'global') {
+      return tr('knowledge.fact.scope_global', 'Global', 'グローバル');
+    }
+    const proj = projectByID(pid);
+    if (proj) {
+      return `[${proj.monogram || 'PR'}] ${proj.display_name || proj.id}`;
+    }
+    return pid;
+  }
+
+  function currentKnowledgeScopeProjectId() {
+    const inp = el('knowledge-reflect-project');
+    if (inp && typeof inp.value === 'string' && inp.value.trim() !== '') {
+      return inp.value.trim();
+    }
+    return String(state.knowledgeScopeProjectId || reflectProjectId || '').trim();
+  }
+
+  async function loadKnowledgeLearningData(opts) {
+    const silent = Boolean(opts && opts.silent);
+    const seq = ++learningLoadSeq;
+    const rawScope = (opts && typeof opts.projectId === 'string')
+      ? opts.projectId.trim()
+      : String(state.knowledgeScopeProjectId || reflectProjectId || '').trim();
+    const qProj = encodeURIComponent(rawScope);
+    const fetchSafe = (url) => apiFetch(url).catch((err) => {
+      if (!silent) throw err;
+      return null;
+    });
+    const [activeItemsResp, archivedItemsResp, activeMacrosResp, archivedMacrosResp] = await Promise.all([
+      fetchSafe(`/api/v1/ops/knowledge-items?project_id=${qProj}&status=active`),
+      fetchSafe(`/api/v1/ops/knowledge-items?project_id=${qProj}&status=archived`),
+      fetchSafe(`/api/v1/ops/macros?project_id=${qProj}&status=active`),
+      fetchSafe(`/api/v1/ops/macros?project_id=${qProj}&status=archived`)
+    ]);
+    if (seq !== learningLoadSeq) return null;
+
+    if (activeItemsResp && typeof activeItemsResp === 'object') {
+      if (typeof activeItemsResp.epoch === 'number' && Number.isFinite(activeItemsResp.epoch)) {
+        state.knowledgeEpoch = activeItemsResp.epoch;
+      }
+      if (typeof activeItemsResp.global_epoch === 'number' && Number.isFinite(activeItemsResp.global_epoch)) {
+        state.knowledgeGlobalEpoch = activeItemsResp.global_epoch;
+      }
+      if (Array.isArray(activeItemsResp.items)) {
+        state.knowledgeItemsActive = activeItemsResp.items;
+      }
+    }
+    if (archivedItemsResp && typeof archivedItemsResp === 'object') {
+      if (Array.isArray(archivedItemsResp.items)) {
+        state.knowledgeItemsArchived = archivedItemsResp.items;
+      }
+    }
+    if (activeMacrosResp && typeof activeMacrosResp === 'object') {
+      if (
+        (!activeItemsResp || typeof activeItemsResp.epoch !== 'number') &&
+        typeof activeMacrosResp.epoch === 'number' && Number.isFinite(activeMacrosResp.epoch)
+      ) {
+        state.knowledgeEpoch = activeMacrosResp.epoch;
+      }
+      if (Array.isArray(activeMacrosResp.macros)) {
+        state.knowledgeMacrosActive = activeMacrosResp.macros;
+      }
+    }
+    if (archivedMacrosResp && typeof archivedMacrosResp === 'object') {
+      if (Array.isArray(archivedMacrosResp.macros)) {
+        state.knowledgeMacrosArchived = archivedMacrosResp.macros;
+      }
+    }
+    state.knowledgeLearningLoaded = true;
+
+    if (state.view === 'knowledge' && !hasActiveInlineEditor('knowledge')) {
+      renderKnowledgeView();
+    } else if ((state.view === 'tasks' || state.view === 'ops') && !hasActiveInlineEditor('tasks')) {
+      renderTasksView();
+    }
+    return {
+      epoch: state.knowledgeEpoch,
+      global_epoch: state.knowledgeGlobalEpoch,
+      active_items: state.knowledgeItemsActive,
+      archived_items: state.knowledgeItemsArchived,
+      active_macros: state.knowledgeMacrosActive,
+      archived_macros: state.knowledgeMacrosArchived
+    };
+  }
+
   function formatCronSchedule(raw) {
     const rawStr = String(raw || '');
     const expr = rawStr.trim();
@@ -2812,14 +2969,21 @@
       return `<button type="button" class="filter-pill${active ? ' active' : ''}" data-action="tasks-set-filter" data-filter="${esc(fk)}" aria-pressed="${active ? 'true' : 'false'}">${esc(tr(`tasks.filter.${fk}`, fk, fk))}</button>`;
     }).join('');
 
+    const curEpoch = Number(state.knowledgeEpoch || 0);
+    const epochPillHTML = `<span class="status-pill aqua tabular" id="ops-epoch-pill" data-epoch="${curEpoch}">${esc(tr('knowledge.epoch.pill', 'Epoch #{n}', 'エポック #{n}', { n: curEpoch }))}</span>`;
+
     host.innerHTML = `
       <div class="page-head">
         <div class="page-head-main">
-          <div class="page-title">${esc(tr('tasks.title', 'Scheduled Tasks', '定期タスク'))}</div>
+          <div class="surface-row-title">
+            <span class="page-title">${esc(tr('tasks.title', 'Scheduled Tasks', '定期タスク'))}</span>
+            ${epochPillHTML}
+          </div>
           <div class="page-subtitle">${esc(tr('tasks.subtitle', 'Monitor recurring jobs, run maintenance tasks on demand, and resolve active incidents.', '定期ジョブの監視、手動でのメンテナンス実行、発生中のインシデント対応を行います。'))}</div>
         </div>
         <div class="page-head-actions">
           <button type="button" class="btn ghost sm" data-action="tasks-refresh">${ico('refresh', 13)}<span>${esc(tr('tasks.refresh', 'Refresh', '更新'))}</span></button>
+          <button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${opsConsolidateRunning ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(opsConsolidateRunning ? tr('knowledge.consolidating', 'Consolidating…', '統合中…') : tr('knowledge.consolidate_now', 'Consolidate Now', '今すぐ統合'))}</span></button>
           <button type="button" class="btn soft-aqua sm" data-action="tasks-run-gc" title="${esc(tr('tasks.gc_desc', 'Prune unreferenced blobs, clean stale checkpoint refs, and rebuild search index.', '未参照ブロブの削除、古いチェックポイント参照の整理、検索インデックスの再構築を行います。'))}"${tasksGCRunning ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(tasksGCRunning ? tr('tasks.running_gc', 'Running GC…', 'GC 実行中…') : tr('tasks.run_gc', 'Run Maintenance GC', 'メンテナンス GC を実行'))}</span></button>
         </div>
       </div>
@@ -2891,6 +3055,21 @@
     const isBusy = Boolean(id && pendingProposalOps.has(id));
     const isEditing = Boolean(id && state.editingProposalId === id);
 
+    const adjBy = String(p.adjudicated_by || '').trim().toLowerCase();
+    const criticVerdictLower = criticVerdict.toLowerCase();
+    const statusLower = status.toLowerCase();
+    const adj = parseProposalAdjudication(p.adjudication_json) || null;
+    const adjOutcome = adj && adj.outcome ? String(adj.outcome).trim().toLowerCase() : '';
+    const adjGuard = adj && adj.guard_reason ? String(adj.guard_reason).trim() : '';
+    const adjGuardLower = adjGuard.toLowerCase();
+    const adjRationale = (adj && adj.rationale ? String(adj.rationale).trim() : '') || String(p.critic_notes || '').trim();
+    const adjScore = adj && typeof adj.confidence_score === 'number' && Number.isFinite(adj.confidence_score) && adj.confidence_score > 0
+      ? Math.round(adj.confidence_score)
+      : 0;
+    const adjRetryAfter = adj && typeof adj.retry_after_unix === 'number' && Number.isFinite(adj.retry_after_unix) && adj.retry_after_unix > 0
+      ? Math.trunc(adj.retry_after_unix)
+      : 0;
+
     let pillCls = 'muted';
     let pillLabel = status;
     if (lintFailed) {
@@ -2910,13 +3089,35 @@
       pillLabel = tr('knowledge.filter.approved', 'Approved', '承認済み');
     }
 
+    const adjBadges = [];
+    if (adjBy === 'auto_critic' && (statusLower === 'applied' || statusLower === 'approved' || adjOutcome === 'applied')) {
+      adjBadges.push(`<span class="ops-badge ops-badge-green" data-adj-badge="auto_applied">${esc(tr('knowledge.adjudication.auto_applied', 'Auto-Applied', '自動適用'))}</span>`);
+    }
+    if (adjOutcome === 'defer_dirty_worktree' || adjGuardLower === 'dirty_worktree') {
+      adjBadges.push(`<span class="ops-badge ops-badge-orange" data-adj-badge="deferred_dirty">${esc(tr('knowledge.adjudication.deferred_dirty', 'Deferred (Dirty Repo)', '保留 (未コミット変更あり)'))}</span>`);
+    } else if (adjOutcome === 'defer_human') {
+      adjBadges.push(`<span class="ops-badge ops-badge-yellow" data-adj-badge="deferred_human">${esc(tr('knowledge.adjudication.deferred_human', 'Deferred (Human Review)', '保留 (手動確認)'))}</span>`);
+    }
+    if (adjBy === 'auto_critic' && (statusLower === 'rejected' || adjOutcome === 'reject' || criticVerdictLower === 'fail')) {
+      adjBadges.push(`<span class="ops-badge ops-badge-red" data-adj-badge="auto_rejected">${esc(tr('knowledge.adjudication.auto_rejected', 'Auto-Rejected', '自動却下'))}</span>`);
+    }
+    if (criticVerdictLower === 'pass') {
+      adjBadges.push(`<span class="ops-badge ops-badge-aqua" data-adj-badge="critic_pass">${esc(tr('knowledge.adjudication.critic_pass', 'Critic Pass', '検証通過'))}</span>`);
+    }
+    if (adjScore > 0) {
+      adjBadges.push(`<span class="ops-badge ops-badge-neutral tabular" data-adj-badge="score">${esc(tr('knowledge.adjudication.score', 'Score {score}', 'スコア {score}', { score: adjScore }))}</span>`);
+    }
+    const adjBadgesHTML = adjBadges.length > 0
+      ? `<div class="ops-proposal-badges" data-proposal-adjudication="1">${adjBadges.join('')}</div>`
+      : '';
+
     const lintLabel = lintStatus === 'passed'
       ? tr('knowledge.proposal.lint_passed', 'Lint passed', '検査合格')
       : (lintFailed
         ? tr('knowledge.proposal.lint_failed', 'Lint failed', '検査エラー')
         : tr('knowledge.proposal.lint_pending', 'Lint pending', '検査待ち'));
     const targetKindLabel = tr(`knowledge.target.${targetKind.toLowerCase()}`, targetKind, targetKind);
-    const criticVerdictLabel = tr(`knowledge.critic.${criticVerdict.toLowerCase()}`, criticVerdict, criticVerdict);
+    const criticVerdictLabel = tr(`knowledge.critic.${criticVerdictLower}`, criticVerdict, criticVerdict);
     const metaParts = [
       `<span title="${esc(proposalSourceTitle(sourceKind))}">${esc(proposalSourceLabel(sourceKind))}</span>`,
       `<span class="meta-mono">${esc(dim)}</span>`,
@@ -2927,12 +3128,19 @@
     if (p.confidence) {
       metaParts.push(`${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}: ${esc(tr(`knowledge.proposal.confidence.${conf}`, conf, conf))}`);
     }
+    if (adjBy) {
+      const actorLabel = adjBy === 'auto_critic'
+        ? tr('knowledge.adjudication.actor.auto_critic', 'Auto Critic', '自動批評')
+        : (adjBy === 'human' ? tr('knowledge.adjudication.actor.human', 'Human', '手動') : adjBy);
+      metaParts.push(esc(actorLabel));
+    }
 
     let bodyHTML = '';
     if (isEditing) {
-      const confOpts = ['high', 'medium', 'low'].map((c) =>
-        `<option value="${c}"${conf === c ? ' selected' : ''}>${esc(tr(`knowledge.proposal.confidence.${c}`, c, c))}</option>`
-      ).join('');
+      const confBtns = ['high', 'medium', 'low'].map((c) => {
+        const active = conf === c;
+        return `<button type="button" class="seg-btn${active ? ' active' : ''}" role="radio" aria-checked="${active ? 'true' : 'false'}" data-action="knowledge-form-seg" data-target-id="prop-edit-confidence" data-val="${c}">${esc(tr(`knowledge.proposal.confidence.${c}`, c, c))}</button>`;
+      }).join('');
       bodyHTML = `<div class="task-editor-panel">
         <div class="field-grid">
           <div class="field-group field-span-2">
@@ -2944,8 +3152,9 @@
             <input type="text" class="field-input mono" id="prop-edit-cue" value="${esc(p.cue || '')}" autocomplete="off" />
           </div>
           <div class="field-group">
-            <label class="field-label" for="prop-edit-confidence">${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}</label>
-            <select class="field-select" id="prop-edit-confidence">${confOpts}</select>
+            <div class="field-label">${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}</div>
+            <input type="hidden" id="prop-edit-confidence" value="${esc(conf)}" />
+            <div class="seg-group" role="radiogroup" aria-label="${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}" data-seg-for="prop-edit-confidence">${confBtns}</div>
           </div>
           <div class="field-group field-span-2">
             <label class="field-label" for="prop-edit-lesson">${esc(tr('knowledge.proposal.lesson_label', 'Lesson', '教訓・内容'))}</label>
@@ -2960,6 +3169,19 @@
     } else {
       const cueHTML = p.cue ? `<div class="ops-proposal-cue">${esc(tr('knowledge.proposal.cue_label', 'Trigger cue / path glob', '適用条件・パスパターン'))}: ${esc(p.cue)}</div>` : '';
       const lessonHTML = p.lesson ? `<div class="ops-proposal-lesson">${esc(p.lesson)}</div>` : '';
+      const adjDetailBits = [];
+      if (adjRationale) {
+        adjDetailBits.push(`<span>${esc(tr('knowledge.adjudication.rationale_label', 'Adjudication rationale', '判定理由'))}: ${esc(adjRationale)}</span>`);
+      }
+      if (adjGuard) {
+        adjDetailBits.push(`<span class="meta-mono">${esc(tr('knowledge.adjudication.guard_label', 'Guard', 'ガード'))}: ${esc(adjGuard)}</span>`);
+      }
+      if (adjRetryAfter > 0) {
+        adjDetailBits.push(`<span class="meta-mono">${esc(tr('knowledge.adjudication.retry_after', 'Retry after {time}', '再試行予定: {time}', { time: formatTime(adjRetryAfter) }))}</span>`);
+      }
+      const adjRationaleHTML = adjDetailBits.length > 0
+        ? `<div class="meta-line" data-proposal-rationale="1">${adjDetailBits.join(' · ')}</div>`
+        : '';
       const lintErrHTML = lintFailed && p.lint_report ? `<div class="ops-proposal-lint-err">${esc(p.lint_report)}</div>` : '';
       const actionsHTML = status === 'pending'
         ? `<div class="ops-proposal-actions">
@@ -2968,7 +3190,7 @@
             <button type="button" class="btn soft-red sm" data-action="reject-proposal" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}><span>✕ ${esc(tr('knowledge.reject', 'Reject', '却下'))}</span></button>
           </div>`
         : '';
-      bodyHTML = `${cueHTML}${lessonHTML}${lintErrHTML}${actionsHTML}`;
+      bodyHTML = `${cueHTML}${lessonHTML}${adjRationaleHTML}${lintErrHTML}${actionsHTML}`;
     }
 
     return `<div class="surface-row ops-proposal-item" data-proposal-id="${esc(id)}">
@@ -2976,6 +3198,7 @@
         <div class="ops-proposal-title">${esc(p.title || '(untitled proposal)')}</div>
         <span class="status-pill ${pillCls}">${esc(pillLabel)}</span>
       </div>
+      ${adjBadgesHTML}
       <div class="meta-line">${metaParts.join(' · ')}</div>
       ${bodyHTML}
     </div>`;
@@ -3055,6 +3278,253 @@
     return parts;
   }
 
+  function renderKnowledgeItemRow(item, isArchived) {
+    if (!item || typeof item !== 'object') return '';
+    const id = String(item.id || '');
+    const title = String(item.title || item.storage_ref || id || '(untitled)');
+    const kind = String(item.item_kind || '');
+    const origin = String(item.origin || '');
+    const pinned = Boolean(item.pinned);
+    const isBusy = Boolean(id && pendingLearningItemOps.has(id));
+    const scopeLabel = formatScopeBadgeLabel(item.scope, item.project_id);
+    const kindLabel = formatKnowledgeItemKind(kind);
+    const originLabel = formatKnowledgeItemOrigin(origin);
+
+    const badges = [];
+    if (kindLabel) badges.push(`<span class="ops-badge ops-badge-blue">${esc(kindLabel)}</span>`);
+    if (originLabel) badges.push(`<span class="ops-badge ops-badge-purple">${esc(originLabel)}</span>`);
+    badges.push(`<span class="ops-badge ops-badge-neutral">${esc(scopeLabel)}</span>`);
+    if (pinned) {
+      badges.push(`<span class="status-pill ok" data-item-pinned="1">${esc(tr('knowledge.items.pinned_badge', 'Pinned', '固定中'))}</span>`);
+    }
+
+    const hits = Number(item.hit_count || 0);
+    const opps = Number(item.opportunity_count || 0);
+    const injects = Number(item.inject_count || 0);
+    const helpful = Number(item.helpful_count || 0);
+    const harmful = Number(item.harmful_count || 0);
+    const createdEp = Number(item.created_epoch || 0);
+    const lastHitEp = Number(item.last_hit_epoch || 0);
+
+    const statsParts = [
+      `<span class="meta-mono tabular">${esc(tr('knowledge.items.stats_hits', 'Hits {hits}/{opps}', '一致 {hits}/{opps}', { hits, opps }))}</span>`,
+      `<span class="meta-mono tabular">${esc(tr('knowledge.items.stats_helpful', 'Helpful {n}', '有効 {n}', { n: helpful }))}</span>`,
+      `<span class="meta-mono tabular">${esc(tr('knowledge.items.stats_harmful', 'Harmful {n}', '有害 {n}', { n: harmful }))}</span>`
+    ];
+    if (injects > 0) {
+      statsParts.push(`<span class="meta-mono tabular">${esc(tr('knowledge.items.stats_injects', 'Injects {n}', '注入 {n}', { n: injects }))}</span>`);
+    }
+    if (createdEp > 0) {
+      statsParts.push(`<span class="meta-mono tabular">${esc(tr('knowledge.items.created_epoch', 'Created Epoch #{n}', '作成 エポック #{n}', { n: createdEp }))}</span>`);
+    }
+    if (lastHitEp > 0) {
+      statsParts.push(`<span class="meta-mono tabular">${esc(tr('knowledge.items.last_hit_epoch', 'Last hit Epoch #{n}', '最終一致 エポック #{n}', { n: lastHitEp }))}</span>`);
+    }
+    if (isArchived && item.archive_reason) {
+      statsParts.push(`<span>${esc(tr('knowledge.items.archive_reason_label', 'Archive reason', 'アーカイブ理由'))}: ${esc(formatKnowledgeArchiveReason(item.archive_reason))}</span>`);
+    }
+    if (isArchived && item.archived_at) {
+      statsParts.push(`<span class="meta-mono">${esc(formatTime(item.archived_at))}</span>`);
+    }
+
+    const contentSnippet = item.content ? String(item.content).trim() : '';
+    const descHTML = contentSnippet && contentSnippet !== title
+      ? `<div class="surface-row-desc">${esc(contentSnippet.length > 220 ? `${contentSnippet.slice(0, 219)}…` : contentSnippet)}</div>`
+      : '';
+
+    let actionsHTML = '';
+    if (isArchived) {
+      actionsHTML = `<button type="button" class="btn soft-ok sm" data-action="restore-knowledge-item" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('rewind', 12)}<span>${esc(tr('knowledge.items.restore', 'Restore', '復元'))}</span></button>`;
+    } else {
+      const pinLbl = pinned
+        ? tr('knowledge.items.unpin', 'Unpin', '固定解除')
+        : tr('knowledge.items.pin', 'Pin', '固定');
+      actionsHTML = `
+        <button type="button" class="btn ${pinned ? 'soft-aqua' : 'ghost'} sm" data-action="pin-knowledge-item" data-id="${esc(id)}" data-pinned="${pinned ? '0' : '1'}"${isBusy ? ' disabled' : ''}>${ico('target', 12)}<span>${esc(pinLbl)}</span></button>
+        <button type="button" class="btn ghost sm" data-action="archive-knowledge-item" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('archive', 12)}<span>${esc(tr('knowledge.items.archive', 'Archive', 'アーカイブ'))}</span></button>`;
+    }
+
+    return `<div class="surface-row" data-knowledge-item-id="${esc(id)}" data-knowledge-item-status="${isArchived ? 'archived' : 'active'}">
+      <div class="surface-row-top">
+        <div class="surface-row-title">
+          <span>${esc(title)}</span>
+        </div>
+        <div class="btn-row">${actionsHTML}</div>
+      </div>
+      <div class="ops-proposal-badges">${badges.join('')}</div>
+      ${descHTML}
+      <div class="meta-line">${statsParts.join(' · ')}</div>
+    </div>`;
+  }
+
+  function renderKnowledgeItemsAndArchiveSection(scopeFilter) {
+    const sf = String(scopeFilter || 'all');
+    const matchesScope = (it) => {
+      if (!it || typeof it !== 'object') return false;
+      if (sf === 'all') return true;
+      const pid = it.project_id ? String(it.project_id).trim() : '';
+      const sc = it.scope ? String(it.scope).trim() : '';
+      if (sf === 'global') {
+        return !pid && (!sc || sc === 'global');
+      }
+      return pid === sf || sc === `project:${sf}`;
+    };
+    const activeItems = (Array.isArray(state.knowledgeItemsActive) ? state.knowledgeItemsActive : []).filter(matchesScope);
+    const archivedItems = (Array.isArray(state.knowledgeItemsArchived) ? state.knowledgeItemsArchived : []).filter(matchesScope);
+    const archivedOpen = Boolean(state.knowledgeArchivedOpen);
+
+    const activeRowsHTML = activeItems.length > 0
+      ? activeItems.map((it) => renderKnowledgeItemRow(it, false)).join('')
+      : `<div class="surface-empty">${esc(tr('knowledge.items.active_empty', 'No tracked active knowledge items in this scope yet.', 'このスコープに追跡中の有効なナレッジ項目はまだありません。'))}</div>`;
+
+    const toggleLabel = archivedOpen
+      ? tr('knowledge.items.hide_archived', 'Hide Archived ({count})', 'アーカイブを隠す ({count})', { count: archivedItems.length })
+      : tr('knowledge.items.show_archived', 'Show Archived ({count})', 'アーカイブを表示 ({count})', { count: archivedItems.length });
+
+    const archivedBodyHTML = archivedOpen
+      ? `<div class="surface-list" id="knowledge-archived-list">
+          ${archivedItems.length > 0
+            ? archivedItems.map((it) => renderKnowledgeItemRow(it, true)).join('')
+            : `<div class="surface-empty">${esc(tr('knowledge.items.archived_empty', 'No archived knowledge items in this scope.', 'このスコープにアーカイブ済みのナレッジ項目はありません。'))}</div>`}
+        </div>`
+      : '';
+
+    return `<section class="section-block" id="knowledge-active-items-section" data-section="knowledge-active-items">
+      <div class="section-head">
+        <span class="section-head-left">${ico('layers', 14)}<span>${esc(tr('knowledge.items.active_title', 'Active Knowledge Items', '有効なナレッジ項目'))}</span></span>
+        <span class="section-meta tabular">${activeItems.length}</span>
+      </div>
+      <div class="surface-list">${activeRowsHTML}</div>
+    </section>
+    <section class="section-block" id="knowledge-archived-drawer" data-section="knowledge-archived-drawer">
+      <div class="section-head">
+        <span class="section-head-left">${ico('archive', 14)}<span>${esc(tr('knowledge.items.archived_title', 'Archived Knowledge', 'アーカイブ済みナレッジ'))}</span></span>
+        <button type="button" class="btn ghost sm" id="knowledge-archived-toggle-btn" data-action="toggle-archived-knowledge" aria-expanded="${archivedOpen ? 'true' : 'false'}" aria-controls="knowledge-archived-list">
+          ${ico(archivedOpen ? 'chevron-down' : 'chevron-right', 12)}
+          <span>${esc(toggleLabel)}</span>
+        </button>
+      </div>
+      ${archivedBodyHTML}
+    </section>`;
+  }
+
+  function renderMacroRow(m, isArchived) {
+    if (!m || typeof m !== 'object') return '';
+    const id = String(m.id || '');
+    const name = String(m.name || id || '(macro)');
+    const origin = String(m.origin || '').trim().toLowerCase();
+    const isGate = id.startsWith('gate:') || name.startsWith('gate:') || origin === 'config';
+    const isAuto = !isGate && (name.startsWith('auto-') || origin === 'auto_macro');
+    const runner = String(m.runner || 'shell');
+    const pinned = Boolean(m.pinned);
+    const readOnly = Boolean(m.read_only);
+    const isBusy = Boolean(id && pendingMacroOps.has(id));
+    const scopeLabel = formatScopeBadgeLabel(m.scope, m.project_id);
+
+    const badges = [];
+    if (isGate) {
+      badges.push(`<span class="ops-badge ops-badge-blue" data-macro-kind="gate">${esc(tr('knowledge.macros.badge_gate', 'Gate', 'ゲート'))}</span>`);
+    } else if (isAuto) {
+      badges.push(`<span class="ops-badge ops-badge-purple" data-macro-kind="auto">${esc(tr('knowledge.macros.badge_auto', 'Auto-Mined', '自動抽出'))}</span>`);
+    } else {
+      badges.push(`<span class="ops-badge ops-badge-neutral" data-macro-kind="custom">${esc(tr('knowledge.macros.badge_custom', 'Custom', 'カスタム'))}</span>`);
+    }
+    badges.push(`<span class="ops-badge ops-badge-aqua">${esc(tr('knowledge.macros.runner', 'Runner: {runner}', '実行方式: {runner}', { runner }))}</span>`);
+    badges.push(`<span class="ops-badge ops-badge-neutral">${esc(scopeLabel)}</span>`);
+    if (readOnly) {
+      badges.push(`<span class="ops-badge ops-badge-green">${esc(tr('knowledge.macros.badge_readonly', 'Read-only', '読取専用'))}</span>`);
+    }
+    if (pinned) {
+      badges.push(`<span class="status-pill ok" data-macro-pinned="1">${esc(tr('knowledge.items.pinned_badge', 'Pinned', '固定中'))}</span>`);
+    }
+
+    const runs = Number(m.run_count || 0);
+    const okCount = Number(m.success_count || 0);
+    const failCount = Number(m.fail_count || 0);
+    const lastUsedEpoch = Number(m.last_used_epoch || 0);
+    const metaParts = [
+      `<span class="meta-mono tabular">${esc(tr('knowledge.macros.run_stats', 'Runs {runs} ({ok} ok / {fail} fail)', '実行 {runs}回 (成功 {ok} / 失敗 {fail})', { runs, ok: okCount, fail: failCount }))}</span>`
+    ];
+    if (lastUsedEpoch > 0) {
+      metaParts.push(`<span class="meta-mono tabular">${esc(tr('knowledge.macros.last_used_epoch', 'Last used Epoch #{n}', '最終使用 エポック #{n}', { n: lastUsedEpoch }))}</span>`);
+    }
+
+    const steps = Array.isArray(m.steps) ? m.steps.filter(Boolean) : [];
+    const stepsHTML = steps.length > 0
+      ? `<div class="meta-line"><span class="meta-mono">${esc(steps.join(' && '))}</span></div>`
+      : '';
+    const descHTML = m.description
+      ? `<div class="surface-row-desc">${esc(m.description)}</div>`
+      : '';
+
+    let actionsHTML = '';
+    if (isGate) {
+      actionsHTML = `<span class="status-pill muted">${esc(tr('knowledge.rule_config_managed', 'Config-managed', '設定ファイル管理'))}</span>`;
+    } else if (isArchived) {
+      actionsHTML = `<button type="button" class="btn soft-ok sm" data-action="restore-macro" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('rewind', 12)}<span>${esc(tr('knowledge.items.restore', 'Restore', '復元'))}</span></button>`;
+    } else {
+      const pinLbl = pinned
+        ? tr('knowledge.items.unpin', 'Unpin', '固定解除')
+        : tr('knowledge.items.pin', 'Pin', '固定');
+      actionsHTML = `
+        <button type="button" class="btn ${pinned ? 'soft-aqua' : 'ghost'} sm" data-action="pin-macro" data-id="${esc(id)}" data-pinned="${pinned ? '0' : '1'}"${isBusy ? ' disabled' : ''}>${ico('target', 12)}<span>${esc(pinLbl)}</span></button>
+        <button type="button" class="btn ghost sm" data-action="archive-macro" data-id="${esc(id)}"${isBusy ? ' disabled' : ''}>${ico('archive', 12)}<span>${esc(tr('knowledge.items.archive', 'Archive', 'アーカイブ'))}</span></button>`;
+    }
+
+    return `<div class="surface-row" data-macro-id="${esc(id)}" data-macro-name="${esc(name)}" data-macro-status="${isArchived ? 'archived' : 'active'}">
+      <div class="surface-row-top">
+        <div class="surface-row-title">
+          <span class="meta-mono">${esc(name)}</span>
+        </div>
+        <div class="btn-row">${actionsHTML}</div>
+      </div>
+      <div class="ops-proposal-badges">${badges.join('')}</div>
+      ${descHTML}
+      ${stepsHTML}
+      <div class="meta-line">${metaParts.join(' · ')}</div>
+    </div>`;
+  }
+
+  function renderKnowledgeMacrosTab() {
+    const activeMacros = Array.isArray(state.knowledgeMacrosActive) ? state.knowledgeMacrosActive : [];
+    const archivedMacros = Array.isArray(state.knowledgeMacrosArchived) ? state.knowledgeMacrosArchived : [];
+    const archivedOpen = Boolean(state.knowledgeArchivedMacrosOpen);
+
+    const activeRowsHTML = activeMacros.length > 0
+      ? activeMacros.map((m) => renderMacroRow(m, false)).join('')
+      : `<div class="surface-empty">${esc(tr('knowledge.macros.active_empty', 'No active macros in this scope. Project gate:* macros and mined auto-* macros appear here.', 'このスコープに有効なマクロはありません。プロジェクトの gate:* マクロや自動抽出された auto-* マクロがここに表示されます。'))}</div>`;
+
+    const toggleLabel = archivedOpen
+      ? tr('knowledge.macros.hide_archived', 'Hide Archived Macros ({count})', 'アーカイブ済みマクロを隠す ({count})', { count: archivedMacros.length })
+      : tr('knowledge.macros.show_archived', 'Show Archived Macros ({count})', 'アーカイブ済みマクロを表示 ({count})', { count: archivedMacros.length });
+
+    const archivedBodyHTML = archivedOpen
+      ? `<div class="surface-list" id="knowledge-archived-macros-list">
+          ${archivedMacros.length > 0
+            ? archivedMacros.map((m) => renderMacroRow(m, true)).join('')
+            : `<div class="surface-empty">${esc(tr('knowledge.macros.archived_empty', 'No archived macros in this scope.', 'このスコープにアーカイブ済みのマクロはありません。'))}</div>`}
+        </div>`
+      : '';
+
+    return `<section class="section-block" id="knowledge-active-macros-section" data-section="knowledge-active-macros">
+      <div class="section-head">
+        <span class="section-head-left">${ico('terminal', 14)}<span>${esc(tr('knowledge.macros.active_title', 'Active Macros', '有効なマクロ'))}</span></span>
+        <span class="section-meta tabular">${activeMacros.length}</span>
+      </div>
+      <div class="surface-list">${activeRowsHTML}</div>
+    </section>
+    <section class="section-block" id="knowledge-archived-macros-drawer" data-section="knowledge-archived-macros-drawer">
+      <div class="section-head">
+        <span class="section-head-left">${ico('archive', 14)}<span>${esc(tr('knowledge.macros.archived_title', 'Archived Macros', 'アーカイブ済みマクロ'))}</span></span>
+        <button type="button" class="btn ghost sm" id="knowledge-archived-macros-toggle-btn" data-action="toggle-archived-macros" aria-expanded="${archivedOpen ? 'true' : 'false'}" aria-controls="knowledge-archived-macros-list">
+          ${ico(archivedOpen ? 'chevron-down' : 'chevron-right', 12)}
+          <span>${esc(toggleLabel)}</span>
+        </button>
+      </div>
+      ${archivedBodyHTML}
+    </section>`;
+  }
+
   function renderKnowledgeFactsTab(globalFacts, projectFacts, reversibleFacts) {
     const projects = getOrderedProjects();
     let scopeFilter = String(state.knowledgeFactScope || 'all');
@@ -3063,21 +3533,30 @@
       state.knowledgeFactScope = 'all';
     }
 
+    const firstProj = projects.length > 0 ? projects[0] : null;
+    const defaultProjId = firstProj ? String(firstProj.id || '') : '';
+    const defaultProjLabel = firstProj
+      ? `[${firstProj.monogram || 'PR'}] ${firstProj.display_name || firstProj.id}`
+      : tr('projects.empty', 'No projects registered yet.', '登録されたプロジェクトはまだありません。');
+
     const addFormHTML = state.addingFactOpen
       ? `<div class="inline-form-card">
           <div class="field-grid">
             <div class="field-group">
-              <label class="field-label" for="knowledge-fact-scope">${esc(tr('knowledge.fact.scope_label', 'Scope', 'スコープ'))}</label>
-              <select class="field-select" id="knowledge-fact-scope">
-                <option value="global" selected>${esc(tr('knowledge.fact.scope_global', 'Global', 'グローバル'))}</option>
-                <option value="project"${projects.length === 0 ? ' disabled' : ''}>${esc(tr('knowledge.fact.scope_project', 'Project', 'プロジェクト'))}</option>
-              </select>
+              <div class="field-label">${esc(tr('knowledge.fact.scope_label', 'Scope', 'スコープ'))}</div>
+              <input type="hidden" id="knowledge-fact-scope" value="global" />
+              <div class="seg-group" role="radiogroup" aria-label="${esc(tr('knowledge.fact.scope_label', 'Scope', 'スコープ'))}" data-seg-for="knowledge-fact-scope">
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-action="knowledge-form-seg" data-target-id="knowledge-fact-scope" data-val="global">${esc(tr('knowledge.fact.scope_global', 'Global', 'グローバル'))}</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-action="knowledge-form-seg" data-target-id="knowledge-fact-scope" data-val="project"${projects.length === 0 ? ' disabled' : ''}>${esc(tr('knowledge.fact.scope_project', 'Project', 'プロジェクト'))}</button>
+              </div>
             </div>
             <div class="field-group" id="knowledge-fact-project-wrap" hidden>
-              <label class="field-label" for="knowledge-fact-project">${esc(tr('knowledge.fact.project_label', 'Project', 'プロジェクト'))}</label>
-              <select class="field-select" id="knowledge-fact-project">
-                ${projects.map((p) => `<option value="${esc(p.id)}">[${esc(p.monogram || 'PR')}] ${esc(p.display_name || p.id)}</option>`).join('')}
-              </select>
+              <div class="field-label">${esc(tr('knowledge.fact.project_label', 'Project', 'プロジェクト'))}</div>
+              <input type="hidden" id="knowledge-fact-project" value="${esc(defaultProjId)}" />
+              <button type="button" class="settings-picker-btn" id="knowledge-fact-project-btn" data-action="knowledge-fact-project-picker" aria-haspopup="menu" aria-expanded="false"${projects.length === 0 ? ' disabled' : ''}>
+                <span id="knowledge-fact-project-label">${esc(defaultProjLabel)}</span>
+                ${ico('chevron-down', 12)}
+              </button>
             </div>
             <div class="field-group field-span-2">
               <label class="field-label" for="knowledge-fact-entry">${esc(tr('knowledge.fact.entry_label', 'Fact statement', 'ファクトの内容'))}</label>
@@ -3088,20 +3567,22 @@
               <input type="text" class="field-input mono" id="knowledge-fact-cue" placeholder="${esc(tr('knowledge.fact.cue_placeholder', 'e.g. internal/web/** or migrations', '例: internal/web/** や migrations'))}" autocomplete="off" />
             </div>
             <div class="field-group">
-              <label class="field-label" for="knowledge-fact-kind">${esc(tr('knowledge.fact.kind_label', 'Kind', '種別'))}</label>
-              <select class="field-select" id="knowledge-fact-kind">
-                <option value="invariant">${esc(tr('knowledge.fact.kind.invariant', 'Invariant', '不変条件'))}</option>
-                <option value="review_lesson">${esc(tr('knowledge.fact.kind.review_lesson', 'Review lesson', 'レビュー教訓'))}</option>
-                <option value="hypothesis">${esc(tr('knowledge.fact.kind.hypothesis', 'Observation', '知見・メモ'))}</option>
-              </select>
+              <div class="field-label">${esc(tr('knowledge.fact.kind_label', 'Kind', '種別'))}</div>
+              <input type="hidden" id="knowledge-fact-kind" value="invariant" />
+              <div class="seg-group" role="radiogroup" aria-label="${esc(tr('knowledge.fact.kind_label', 'Kind', '種別'))}" data-seg-for="knowledge-fact-kind">
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-action="knowledge-form-seg" data-target-id="knowledge-fact-kind" data-val="invariant">${esc(tr('knowledge.fact.kind.invariant', 'Invariant', '不変条件'))}</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-action="knowledge-form-seg" data-target-id="knowledge-fact-kind" data-val="review_lesson">${esc(tr('knowledge.fact.kind.review_lesson', 'Review lesson', 'レビュー教訓'))}</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-action="knowledge-form-seg" data-target-id="knowledge-fact-kind" data-val="hypothesis">${esc(tr('knowledge.fact.kind.hypothesis', 'Observation', '知見・メモ'))}</button>
+              </div>
             </div>
             <div class="field-group">
-              <label class="field-label" for="knowledge-fact-confidence">${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}</label>
-              <select class="field-select" id="knowledge-fact-confidence">
-                <option value="high">${esc(tr('knowledge.proposal.confidence.high', 'High', '高'))}</option>
-                <option value="medium" selected>${esc(tr('knowledge.proposal.confidence.medium', 'Medium', '中'))}</option>
-                <option value="low">${esc(tr('knowledge.proposal.confidence.low', 'Low', '低'))}</option>
-              </select>
+              <div class="field-label">${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}</div>
+              <input type="hidden" id="knowledge-fact-confidence" value="medium" />
+              <div class="seg-group" role="radiogroup" aria-label="${esc(tr('knowledge.proposal.confidence_label', 'Confidence', '確信度'))}" data-seg-for="knowledge-fact-confidence">
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-action="knowledge-form-seg" data-target-id="knowledge-fact-confidence" data-val="high">${esc(tr('knowledge.proposal.confidence.high', 'High', '高'))}</button>
+                <button type="button" class="seg-btn active" role="radio" aria-checked="true" data-action="knowledge-form-seg" data-target-id="knowledge-fact-confidence" data-val="medium">${esc(tr('knowledge.proposal.confidence.medium', 'Medium', '中'))}</button>
+                <button type="button" class="seg-btn" role="radio" aria-checked="false" data-action="knowledge-form-seg" data-target-id="knowledge-fact-confidence" data-val="low">${esc(tr('knowledge.proposal.confidence.low', 'Low', '低'))}</button>
+              </div>
             </div>
           </div>
           <div class="btn-row">
@@ -3225,7 +3706,8 @@
       <div class="filter-bar"><div class="filter-pills" role="group">${scopePills.join('')}</div></div>
       ${globalSectionHTML}
       ${projectSectionsHTML}
-      ${reversibleSectionHTML}`;
+      ${reversibleSectionHTML}
+      ${renderKnowledgeItemsAndArchiveSection(scopeFilter)}`;
   }
 
   function renderKnowledgeRulesTab(owner, rules, skills, lint, flags) {
@@ -3420,7 +3902,7 @@
     if (!host) return;
     const kd = state.knowledgeData;
     const od = state.opsData;
-    if (!kd && !od) {
+    if (!kd && !od && !state.knowledgeLearningLoaded) {
       host.innerHTML = `<div class="surface-empty">${esc(tr('knowledge.loading', 'Loading knowledge base…', 'ナレッジベースを読み込み中…'))}</div>`;
       return;
     }
@@ -3446,30 +3928,42 @@
     const pendingCount = proposals.filter((p) => p && p.status === 'pending').length;
     const projectFactsCount = projectFacts.reduce((acc, g) => acc + (g && Array.isArray(g.facts) ? g.facts.length : 0), 0);
     const totalFactsCount = globalFacts.length + projectFactsCount;
+    const activeMacrosCount = Array.isArray(state.knowledgeMacrosActive) ? state.knowledgeMacrosActive.length : 0;
     const lintErrors = Array.isArray(lint.errors) ? lint.errors : [];
     const lintWarnings = Array.isArray(lint.warnings) ? lint.warnings : [];
     const lintIssuesCount = lintErrors.length + lintWarnings.length;
-    const subtab = ['proposals', 'facts', 'rules'].includes(state.knowledgeSubtab) ? state.knowledgeSubtab : 'proposals';
+    const subtab = ['proposals', 'facts', 'macros', 'rules'].includes(state.knowledgeSubtab) ? state.knowledgeSubtab : 'proposals';
+
+    const curScope = String(state.knowledgeScopeProjectId || reflectProjectId || '').trim();
+    let scopeBtnLabel = tr('knowledge.reflect_scope_all', 'All projects', 'すべてのプロジェクト');
+    if (curScope === 'global') {
+      scopeBtnLabel = tr('knowledge.fact.scope_global', 'Global', 'グローバル');
+    } else if (curScope) {
+      const pObj = projectByID(curScope);
+      scopeBtnLabel = pObj ? `[${pObj.monogram || 'PR'}] ${pObj.display_name || pObj.id}` : curScope;
+    }
+
+    const scopePickerHTML = `<input type="hidden" id="knowledge-reflect-project" value="${esc(curScope)}" />
+      <button type="button" class="settings-picker-btn" id="knowledge-scope-btn" data-action="knowledge-open-scope-picker" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('knowledge.reflect_scope', 'Scope', '対象範囲'))}">
+        <span class="settings-picker-btn-label">${esc(scopeBtnLabel)}</span>
+        ${ico('chevron-down', 12)}
+      </button>`;
+
+    const consolidateBtnHTML = `<button type="button" class="btn primary sm ops-consolidate-btn" data-action="ops-consolidate"${opsConsolidateRunning ? ' disabled' : ''}>${ico('sparkles', 13)}<span>${esc(opsConsolidateRunning ? tr('knowledge.consolidating', 'Consolidating…', '統合中…') : tr('knowledge.consolidate_now', 'Consolidate Now', '今すぐ統合'))}</span></button>`;
 
     let contextActionsHTML = '';
     if (subtab === 'proposals') {
-      const projOpts = getOrderedProjects().map((p) =>
-        `<option value="${esc(p.id)}"${reflectProjectId === p.id ? ' selected' : ''}>[${esc(p.monogram || 'PR')}] ${esc(p.display_name || p.id)}</option>`
-      ).join('');
-      contextActionsHTML = `<select class="field-select" id="knowledge-reflect-project" aria-label="${esc(tr('knowledge.reflect_scope', 'Scope', '対象範囲'))}" style="width:auto;min-width:150px;">
-          <option value=""${!reflectProjectId ? ' selected' : ''}>${esc(tr('knowledge.reflect_scope_all', 'All projects', 'すべてのプロジェクト'))}</option>
-          ${projOpts}
-        </select>
-        <button type="button" class="btn soft-aqua sm ops-reflect-btn" data-action="ops-reflect"${opsReflectRunning ? ' disabled' : ''}><span>${esc(opsReflectRunning ? `↻ ${tr('knowledge.reflecting', 'Reflecting…', '抽出中…')}` : `↻ ${tr('knowledge.reflect', 'Reflect', '振り返り抽出')}`)}</span></button>`;
+      contextActionsHTML = `<button type="button" class="btn soft-aqua sm ops-reflect-btn" data-action="ops-reflect"${opsReflectRunning ? ' disabled' : ''}><span>${esc(opsReflectRunning ? `↻ ${tr('knowledge.reflecting', 'Reflecting…', '抽出中…')}` : `↻ ${tr('knowledge.reflect', 'Reflect', '振り返り抽出')}`)}</span></button>`;
     } else if (subtab === 'facts') {
       contextActionsHTML = `<button type="button" class="btn primary sm" data-action="toggle-add-fact">${ico('plus', 13)}<span>${esc(tr('knowledge.add_fact', 'Add Fact', 'ファクトを追加'))}</span></button>`;
-    } else {
+    } else if (subtab === 'rules') {
       contextActionsHTML = `<button type="button" class="btn primary sm" data-action="toggle-add-rule">${ico('plus', 13)}<span>${esc(tr('knowledge.new_rule', 'New Rule', '新規ルール'))}</span></button>`;
     }
 
     const tabs = [
       { id: 'proposals', label: tr('knowledge.tab.proposals', 'Proposals', '提案'), count: pendingCount },
       { id: 'facts', label: tr('knowledge.tab.facts', 'Facts', 'ファクト'), count: totalFactsCount },
+      { id: 'macros', label: tr('knowledge.tab.macros', 'Macros', 'マクロ'), count: activeMacrosCount },
       { id: 'rules', label: tr('knowledge.tab.rules', 'Rules & Hygiene', 'ルールと衛生'), count: rules.length + skills.length }
     ];
     const tabsHTML = tabs.map((tb) => {
@@ -3483,21 +3977,30 @@
     let bodyHTML = '';
     if (subtab === 'facts') {
       bodyHTML = renderKnowledgeFactsTab(globalFacts, projectFacts, reversibleFacts);
+    } else if (subtab === 'macros') {
+      bodyHTML = renderKnowledgeMacrosTab();
     } else if (subtab === 'rules') {
       bodyHTML = renderKnowledgeRulesTab(owner, rules, skills, lint, flags);
     } else {
       bodyHTML = renderKnowledgeProposalsTab(proposals);
     }
 
+    const curEpoch = Number(state.knowledgeEpoch || 0);
+    const epochPillHTML = `<span class="status-pill aqua tabular" id="knowledge-epoch-pill" data-epoch="${curEpoch}">${esc(tr('knowledge.epoch.pill', 'Epoch #{n}', 'エポック #{n}', { n: curEpoch }))}</span>`;
     const lintMetricCls = lintErrors.length > 0 ? ' is-err' : (lintWarnings.length > 0 ? ' is-warn' : ' is-ok');
     host.innerHTML = `
       <div class="page-head">
         <div class="page-head-main">
-          <div class="page-title">${esc(tr('knowledge.title', 'Knowledge', 'ナレッジ'))}</div>
+          <div class="surface-row-title">
+            <span class="page-title">${esc(tr('knowledge.title', 'Knowledge', 'ナレッジ'))}</span>
+            ${epochPillHTML}
+          </div>
           <div class="page-subtitle">${esc(tr('knowledge.subtitle', 'Review learned proposals, manage verified facts, and maintain rules, owner profile, and skill hygiene.', '学習された提案のレビュー、確定済みファクトの管理、ルール・オーナープロファイル・スキルの衛生管理を行います。'))}</div>
         </div>
         <div class="page-head-actions">
+          ${scopePickerHTML}
           <button type="button" class="btn ghost sm" data-action="knowledge-refresh">${ico('refresh', 13)}<span>${esc(tr('knowledge.refresh', 'Refresh', '更新'))}</span></button>
+          ${consolidateBtnHTML}
           ${contextActionsHTML}
         </div>
       </div>
@@ -3514,6 +4017,10 @@
         <div class="metric-item">
           <span class="metric-label">${esc(tr('knowledge.metric.reversible_facts', 'Undoable (7d)', '取消可能 (7日以内)'))}</span>
           <span class="metric-val">${reversibleFacts.length}</span>
+        </div>
+        <div class="metric-item">
+          <span class="metric-label">${esc(tr('knowledge.metric.active_macros', 'Active macros', '有効マクロ'))}</span>
+          <span class="metric-val${activeMacrosCount > 0 ? ' is-info' : ''}">${activeMacrosCount}</span>
         </div>
         <div class="metric-item">
           <span class="metric-label">${esc(tr('knowledge.metric.rules_skills', 'Rules & skills', 'ルール・スキル'))}</span>
@@ -3774,12 +4281,13 @@
       metaParts.push(`${esc(tr('profiles.assigned_roles', 'Assigned roles', '割り当てロール'))}: ${esc(selected.assigned_roles.join(', '))}`);
     }
 
-    const editModeOpts = ['acp_native', 'fuzzy_4stage', 'hashline', 'v4a_apply_patch', 'read_only'].map((m) =>
-      `<option value="${m}"${es.mode === m ? ' selected' : ''}>${esc(tr(`profiles.edit_mode.${m}`, m, m))}</option>`
-    ).join('');
-    const reasoningOpts = ['preserve_all', 'purge_on_user_turn', 'none'].map((m) =>
-      `<option value="${m}"${ep.reasoning_trace_mode === m ? ' selected' : ''}>${esc(tr(`profiles.reasoning.${m}`, m, m))}</option>`
-    ).join('');
+    const curEditMode = es.mode || 'acp_native';
+    const curEditModeLabel = tr(`profiles.edit_mode.${curEditMode}`, curEditMode, curEditMode);
+    const reasoningSeg = renderProfileSegGroup('engine_passthrough.reasoning_trace_mode', ep.reasoning_trace_mode || 'preserve_all', [
+      { value: 'preserve_all', label: tr('profiles.reasoning.preserve_all', 'Keep all traces', 'すべて保持') },
+      { value: 'purge_on_user_turn', label: tr('profiles.reasoning.purge_on_user_turn', 'Clear on new prompt', '新規ユーザー発言で消去') },
+      { value: 'none', label: tr('profiles.reasoning.none', 'Do not pass', '使用しない') }
+    ], tr('profiles.field.reasoning_mode.title', 'Reasoning trace retention', '思考トレースの保持'), isSaving);
 
     const toolPresetSeg = renderProfileSegGroup('tool_preset.preset', tp.preset || 'standard', [
       { value: 'standard', label: tr('profiles.tool_preset.standard', 'Standard', '標準') },
@@ -3837,7 +4345,10 @@
             <div class="setting-desc">${esc(tr('profiles.field.edit_mode.desc', 'Strategy used when applying code changes to workspace files.', 'ワークスペースのファイルへ変更を適用する方式。'))}</div>
           </div>
           <div class="setting-ctrl">
-            <select class="field-select" data-profile-field="edit_strategy.mode" aria-label="${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}"${disAttr}>${editModeOpts}</select>
+            <button type="button" class="settings-picker-btn" data-action="profile-open-edit-mode" aria-haspopup="menu" aria-expanded="false" aria-label="${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}"${disAttr}>
+              <span class="settings-picker-btn-label">${esc(curEditModeLabel)}</span>
+              ${ico('chevron-down', 12)}
+            </button>
           </div>
         </div>
         <div class="profile-field-row">
@@ -3978,9 +4489,7 @@
             <div class="setting-title">${esc(tr('profiles.field.reasoning_mode.title', 'Reasoning trace retention', '思考トレースの保持'))}</div>
             <div class="setting-desc">${esc(tr('profiles.field.reasoning_mode.desc', 'How prior model thinking blocks are passed back on subsequent turns.', '後続ターンで過去の思考ブロックをどのように引き継ぐかを指定します。'))}</div>
           </div>
-          <div class="setting-ctrl">
-            <select class="field-select" data-profile-field="engine_passthrough.reasoning_trace_mode" aria-label="${esc(tr('profiles.field.reasoning_mode.title', 'Reasoning trace retention', '思考トレースの保持'))}"${disAttr}>${reasoningOpts}</select>
-          </div>
+          <div class="setting-ctrl">${reasoningSeg}</div>
         </div>
         <div class="profile-field-row">
           <div class="setting-meta">
@@ -4292,6 +4801,7 @@
     if (active === host) return null;
     if (typeof host.contains !== 'function' || !host.contains(active)) return null;
     const retentionField = readSettingsFocusAttr(active, 'data-settings-retention-field', 'settingsRetentionField');
+    const learningField = readSettingsFocusAttr(active, 'data-settings-learning-field', 'settingsLearningField');
     const spec = {
       id: active.id ? String(active.id) : '',
       action: readSettingsFocusAttr(active, 'data-action', 'action'),
@@ -4302,8 +4812,9 @@
       section: readSettingsFocusAttr(active, 'data-section', 'section'),
       dir: readSettingsFocusAttr(active, 'data-dir', 'dir')
     };
-    if (retentionField) {
-      spec.retentionField = retentionField;
+    if (retentionField || learningField) {
+      if (retentionField) spec.retentionField = retentionField;
+      if (learningField) spec.learningField = learningField;
       const curVal = String(active.value ?? '');
       const committedVal = readSettingsFocusAttr(active, 'data-committed-value', 'committedValue');
       if (committedVal !== '' && curVal !== committedVal) {
@@ -4316,7 +4827,7 @@
         }
       }
     }
-    if (!spec.id && !spec.action && !spec.retentionField) return null;
+    if (!spec.id && !spec.action && !spec.retentionField && !spec.learningField) return null;
     return spec;
   }
 
@@ -4335,6 +4846,9 @@
     if (!nextFocus && spec.retentionField) {
       nextFocus = host.querySelector(`[data-settings-retention-field="${cssAttrEscape(spec.retentionField)}"]`);
     }
+    if (!nextFocus && spec.learningField) {
+      nextFocus = host.querySelector(`[data-settings-learning-field="${cssAttrEscape(spec.learningField)}"]`);
+    }
     if (!nextFocus && spec.action) {
       let sel = `[data-action="${cssAttrEscape(spec.action)}"]`;
       for (const k of ['field', 'val', 'slot', 'theme', 'section', 'dir']) {
@@ -4346,11 +4860,15 @@
     }
     if (nextFocus) {
       const nextRetentionField = readSettingsFocusAttr(nextFocus, 'data-settings-retention-field', 'settingsRetentionField');
+      const nextLearningField = readSettingsFocusAttr(nextFocus, 'data-settings-learning-field', 'settingsLearningField');
+      const matchesNumericField = Boolean(
+        (nextRetentionField && (!spec.retentionField || nextRetentionField === spec.retentionField)) ||
+        (nextLearningField && (!spec.learningField || nextLearningField === spec.learningField))
+      );
       if (
         spec.retentionValue !== undefined &&
         String(nextFocus.tagName || '').toUpperCase() === 'INPUT' &&
-        nextRetentionField &&
-        (!spec.retentionField || nextRetentionField === spec.retentionField)
+        matchesNumericField
       ) {
         nextFocus.value = spec.retentionValue;
       }
@@ -4456,6 +4974,63 @@
         ${resetBtnHTML}
       </div>
     </div>`;
+  }
+
+  function renderSettingsLearningGroup(s) {
+    const autoAdj = typeof s.auto_adjudicate === 'boolean' ? s.auto_adjudicate : true;
+    const autoMacro = typeof s.auto_macro_synthesis === 'boolean' ? s.auto_macro_synthesis : true;
+    const rawPrune = Number(s.prune_idle_epochs || 0);
+    const pruneVal = Number.isInteger(rawPrune) && (rawPrune === 0 || (rawPrune >= 10 && rawPrune <= 1000)) ? rawPrune : 0;
+    const pruneOverridden = pruneVal > 0;
+    const pruneTitle = tr('settings.learning.prune_idle_epochs.label', 'Idle epoch prune threshold', 'アイドル知識の整理しきい値 (エポック)');
+    const pruneDesc = tr('settings.learning.prune_idle_epochs.desc', 'Archive unused unpinned knowledge after this many idle epochs (0 inherits daemon default; 10–1000).', '未使用かつ未固定のナレッジを自動アーカイブするまでのアイドルエポック数（0 でデーモン既定値を継承、10〜1000）。');
+    const pruneProvenance = pruneOverridden
+      ? tr('settings.learning.prune_idle_epochs.overridden', 'Overridden: {val} epochs · 0 = inherit daemon default', '上書き中: {val} エポック · 0 = デーモン既定値を継承', { val: pruneVal })
+      : tr('settings.learning.prune_idle_epochs.inherit', 'Daemon default (inherit)', 'デーモン既定値を継承');
+    const decLabel = `${tr('settings.concurrency.decrease', 'Decrease', '減らす')} ${pruneTitle}`;
+    const incLabel = `${tr('settings.concurrency.increase', 'Increase', '増やす')} ${pruneTitle}`;
+    const unitLabel = tr('settings.learning.prune_idle_epochs.unit', 'epochs', 'エポック');
+    const resetPruneBtnHTML = pruneOverridden
+      ? `<button type="button" class="btn ghost sm" data-action="settings-reset-prune-epochs" title="${esc(tr('settings.slot.reset_slot', 'Reset to default', '既定に戻す'))}">${esc(tr('settings.slot.reset_short', 'Reset', 'リセット'))}</button>`
+      : '';
+
+    return `<div class="setting-desc">${esc(tr('settings.learning.group_title', 'Knowledge & Autonomous Learning', 'ナレッジと自律学習'))}</div>
+      <div class="settings-group" id="settings-learning-group" data-settings-group="learning">
+        <div class="setting-row" data-learning-row="auto_adjudicate">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.learning.auto_adjudicate.label', 'Auto-adjudicate proposals', '提案の自動審査・適用'))}</div>
+            <div class="setting-desc">${esc(tr('settings.learning.auto_adjudicate.desc', 'Let the reviewer critic automatically approve or reject pending knowledge proposals during consolidation.', '統合処理中にレビュー批評モデルが未審査のナレッジ提案を自動で承認・却下できるようにします。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <button type="button" class="switch-btn${autoAdj ? ' is-on' : ''}" role="switch" aria-checked="${autoAdj ? 'true' : 'false'}" aria-label="${esc(tr('settings.learning.auto_adjudicate.label', 'Auto-adjudicate proposals', '提案の自動審査・適用'))}" data-action="settings-toggle-learning" data-field="auto_adjudicate"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+        <div class="setting-row" data-learning-row="auto_macro_synthesis">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(tr('settings.learning.auto_macro_synthesis.label', 'Auto-synthesize tool macros', 'ツールマクロの自動合成'))}</div>
+            <div class="setting-desc">${esc(tr('settings.learning.auto_macro_synthesis.desc', 'Automatically mine recurring command sequences into reusable auto-* tool macros during consolidation.', '統合処理中に繰り返し実行されるコマンド列を抽出し、再利用可能な auto-* マクロを自動合成します。'))}</div>
+          </div>
+          <div class="setting-ctrl">
+            <button type="button" class="switch-btn${autoMacro ? ' is-on' : ''}" role="switch" aria-checked="${autoMacro ? 'true' : 'false'}" aria-label="${esc(tr('settings.learning.auto_macro_synthesis.label', 'Auto-synthesize tool macros', 'ツールマクロの自動合成'))}" data-action="settings-toggle-learning" data-field="auto_macro_synthesis"><span class="switch-thumb"></span></button>
+          </div>
+        </div>
+        <div class="setting-row" data-learning-row="prune_idle_epochs">
+          <div class="setting-meta">
+            <div class="setting-title">${esc(pruneTitle)}</div>
+            <div class="setting-desc">${esc(pruneDesc)}</div>
+            <div class="setting-provenance">${esc(pruneProvenance)}</div>
+          </div>
+          <div class="setting-ctrl settings-retention-ctrl">
+            <div class="num-stepper" role="group" aria-label="${esc(pruneTitle)}">
+              <button type="button" class="num-stepper-btn" data-action="settings-step-prune-epochs" data-dir="-1" data-cur="${pruneVal}" aria-label="${esc(decLabel)}"${pruneVal <= 0 ? ' disabled' : ''}>−</button>
+              <input type="number" id="settings-learning-prune-idle-epochs" class="field-input tabular settings-hours-input" min="0" max="1000" step="1" inputmode="numeric" data-settings-learning-field="prune_idle_epochs" data-committed-value="${pruneVal}" value="${pruneVal}" aria-label="${esc(pruneTitle)}" />
+              <button type="button" class="num-stepper-btn" data-action="settings-step-prune-epochs" data-dir="1" data-cur="${pruneVal}" aria-label="${esc(incLabel)}"${pruneVal >= 1000 ? ' disabled' : ''}>+</button>
+            </div>
+            <span class="settings-unit">${esc(unitLabel)}</span>
+            ${resetPruneBtnHTML}
+          </div>
+        </div>
+      </div>`;
   }
 
   function renderSegmentedGroup(field, currentVal, options, ariaLabel) {
@@ -4930,6 +5505,7 @@
             <div class="settings-group">${concurrencyRowsHTML}</div>
             <div class="setting-desc">${esc(tr('settings.retention.group_title', 'Retention & Auto-Cleanup', '保持期間と自動クリーンアップ'))}</div>
             <div class="settings-group">${retentionRowsHTML}</div>
+            ${renderSettingsLearningGroup(s)}
             <div class="settings-group">
               <div class="settings-sys-grid">${sysGridHTML}</div>
               <div class="setting-row">
@@ -5071,6 +5647,7 @@
     render: renderTasksView,
     onActivate: () => {
       AceLab.loadTasks().catch((err) => showToast(err.message, true));
+      loadKnowledgeLearningData({ silent: true }).catch(() => {});
     }
   });
 
@@ -5078,6 +5655,7 @@
     render: renderTasksView,
     onActivate: () => {
       AceLab.loadTasks().catch((err) => showToast(err.message, true));
+      loadKnowledgeLearningData({ silent: true }).catch(() => {});
     }
   });
 
@@ -5085,6 +5663,7 @@
     render: renderKnowledgeView,
     onActivate: () => {
       AceLab.loadKnowledge().catch((err) => showToast(err.message, true));
+      loadKnowledgeLearningData({ silent: true }).catch(() => {});
     }
   });
 
@@ -5106,13 +5685,15 @@
   function refreshTasksAndOps() {
     const opsP = typeof AceLab.loadOps === 'function' ? AceLab.loadOps().catch(() => {}) : Promise.resolve();
     const tasksP = typeof AceLab.loadTasks === 'function' ? AceLab.loadTasks() : Promise.resolve();
-    return Promise.all([tasksP, opsP]);
+    const learnP = loadKnowledgeLearningData({ silent: true }).catch(() => {});
+    return Promise.all([tasksP, opsP, learnP]);
   }
 
   function refreshKnowledgeAndOps() {
     const opsP = typeof AceLab.loadOps === 'function' ? AceLab.loadOps().catch(() => {}) : Promise.resolve();
     const kP = typeof AceLab.loadKnowledge === 'function' ? AceLab.loadKnowledge() : Promise.resolve();
-    return Promise.all([kP, opsP]);
+    const learnP = loadKnowledgeLearningData({ silent: true }).catch(() => {});
+    return Promise.all([kP, opsP, learnP]);
   }
 
   AceLab.registerActions({
@@ -5421,12 +6002,255 @@
     },
     'knowledge-subtab': (target) => {
       const next = String((target && target.dataset && target.dataset.subtab) || 'proposals').trim();
-      if (!['proposals', 'facts', 'rules'].includes(next)) return;
+      if (!['proposals', 'facts', 'macros', 'rules'].includes(next)) return;
       state.knowledgeSubtab = next;
       if (typeof AceLab.syncViewHash === 'function') {
         AceLab.syncViewHash('knowledge', { subtab: next });
       }
       renderKnowledgeView();
+    },
+    'knowledge-open-scope-picker': (target) => {
+      if (typeof AceLab.openPopover !== 'function') return;
+      const cur = String(state.knowledgeScopeProjectId || reflectProjectId || '').trim();
+      const projects = getOrderedProjects();
+      const rows = [
+        `<button type="button" class="menu-item" data-action="knowledge-set-scope" data-project-id="">
+          <span class="menu-item-left"><span>${esc(tr('knowledge.reflect_scope_all', 'All projects', 'すべてのプロジェクト'))}</span></span>
+          ${cur === '' ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        </button>`,
+        `<button type="button" class="menu-item" data-action="knowledge-set-scope" data-project-id="global">
+          <span class="menu-item-left"><span>${esc(tr('knowledge.fact.scope_global', 'Global', 'グローバル'))}</span></span>
+          ${cur === 'global' ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        </button>`
+      ];
+      if (projects.length > 0) {
+        rows.push('<div class="menu-sep"></div>');
+        for (const p of projects) {
+          const same = cur === p.id;
+          rows.push(`<button type="button" class="menu-item" data-action="knowledge-set-scope" data-project-id="${esc(p.id)}">
+            <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name || p.id)}</span></span>
+            ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+          </button>`);
+        }
+      }
+      const html = `<div class="menu-section-label">${esc(tr('knowledge.reflect_scope', 'Scope', '対象範囲'))}</div>${rows.join('')}`;
+      AceLab.openPopover('knowledge-scope', html, { anchorEl: target || el('knowledge-scope-btn'), placement: 'bottom-end', width: 248 });
+    },
+    'knowledge-set-scope': (target) => {
+      const pid = String((target && target.dataset && target.dataset.projectId) || '').trim();
+      reflectProjectId = pid;
+      state.knowledgeScopeProjectId = pid;
+      const hiddenEl = el('knowledge-reflect-project');
+      if (hiddenEl) hiddenEl.value = pid;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      if (state.view === 'knowledge') renderKnowledgeView();
+      loadKnowledgeLearningData({ projectId: pid, silent: true }).catch(() => {});
+    },
+    'knowledge-form-seg': (target) => {
+      const targetId = String((target && target.dataset && target.dataset.targetId) || '').trim();
+      const val = String((target && target.dataset && target.dataset.val) || '').trim();
+      if (!targetId || !val || (target && target.disabled)) return;
+      const inp = el(targetId);
+      if (inp) inp.value = val;
+      if (targetId === 'knowledge-fact-scope') {
+        const wrap = el('knowledge-fact-project-wrap');
+        if (wrap) wrap.hidden = val !== 'project';
+      }
+      const group = target && typeof target.closest === 'function' ? target.closest('.seg-group') : null;
+      if (group && typeof group.querySelectorAll === 'function') {
+        group.querySelectorAll('.seg-btn').forEach((btn) => {
+          const isMatch = btn && btn.dataset && btn.dataset.val === val;
+          if (btn.classList) btn.classList.toggle('active', Boolean(isMatch));
+          if (typeof btn.setAttribute === 'function') btn.setAttribute('aria-checked', isMatch ? 'true' : 'false');
+        });
+      }
+    },
+    'knowledge-fact-project-picker': (target) => {
+      if (typeof AceLab.openPopover !== 'function') return;
+      const projects = getOrderedProjects();
+      if (projects.length === 0) return;
+      const hiddenEl = el('knowledge-fact-project');
+      const cur = hiddenEl ? String(hiddenEl.value || '').trim() : '';
+      const rows = projects.map((p) => {
+        const same = cur === p.id;
+        return `<button type="button" class="menu-item" data-action="knowledge-fact-project-select" data-project-id="${esc(p.id)}">
+          <span class="menu-item-left">${monogramHTML(p.monogram, p.accent_token)}<span>${esc(p.display_name || p.id)}</span></span>
+          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        </button>`;
+      }).join('');
+      const html = `<div class="menu-section-label">${esc(tr('knowledge.fact.project_label', 'Project', 'プロジェクト'))}</div>${rows}`;
+      AceLab.openPopover('knowledge-fact-project', html, { anchorEl: target || el('knowledge-fact-project-btn'), placement: 'bottom-start', width: 248 });
+    },
+    'knowledge-fact-project-select': (target) => {
+      const pid = String((target && target.dataset && target.dataset.projectId) || '').trim();
+      if (!pid) return;
+      const hiddenEl = el('knowledge-fact-project');
+      if (hiddenEl) hiddenEl.value = pid;
+      const lblEl = el('knowledge-fact-project-label');
+      const p = projectByID(pid);
+      if (lblEl) {
+        lblEl.textContent = p ? `[${p.monogram || 'PR'}] ${p.display_name || p.id}` : pid;
+      }
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+    },
+    'ops-consolidate': (target) => {
+      if (opsConsolidateRunning || (target && target.disabled)) return;
+      const rawScope = currentKnowledgeScopeProjectId();
+      const projectId = rawScope === 'global' ? '' : rawScope;
+      opsConsolidateRunning = true;
+      if (state.view === 'knowledge') renderKnowledgeView();
+      else if (state.view === 'tasks' || state.view === 'ops') renderTasksView();
+      apiFetch('/api/v1/ops/consolidate', {
+        method: 'POST',
+        json: { project_id: projectId, dry_run: false }
+      }).then((res) => {
+        opsConsolidateRunning = false;
+        if (res && typeof res.epoch === 'number' && Number.isFinite(res.epoch)) {
+          state.knowledgeEpoch = res.epoch;
+        }
+        if (res && typeof res.global_epoch === 'number' && Number.isFinite(res.global_epoch)) {
+          state.knowledgeGlobalEpoch = res.global_epoch;
+        }
+        showToast(formatConsolidateToast(res));
+        const refreshes = [refreshKnowledgeAndOps()];
+        if (state.view === 'tasks' || state.view === 'ops') {
+          if (typeof AceLab.loadTasks === 'function') refreshes.push(AceLab.loadTasks().catch(() => {}));
+        }
+        return Promise.all(refreshes);
+      }).catch((err) => {
+        opsConsolidateRunning = false;
+        showToast((err && err.message) ? err.message : tr('knowledge.consolidate_failed', 'Consolidation failed', '統合処理に失敗しました'), true);
+        if (state.view === 'knowledge') renderKnowledgeView();
+        else if (state.view === 'tasks' || state.view === 'ops') renderTasksView();
+      });
+    },
+    'toggle-archived-knowledge': () => {
+      state.knowledgeArchivedOpen = !Boolean(state.knowledgeArchivedOpen);
+      renderKnowledgeView();
+      if (state.knowledgeArchivedOpen) {
+        loadKnowledgeLearningData({ silent: true }).catch(() => {});
+      }
+    },
+    'pin-knowledge-item': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || (target && target.disabled) || pendingLearningItemOps.has(id)) return;
+      const nextPinned = String((target && target.dataset && target.dataset.pinned) || '1') === '1';
+      pendingLearningItemOps.add(id);
+      if (state.view === 'knowledge') renderKnowledgeView();
+      apiFetch(`/api/v1/ops/knowledge-items/${encodeURIComponent(id)}/pin`, {
+        method: 'POST',
+        json: { pinned: nextPinned }
+      }).then(() => {
+        pendingLearningItemOps.delete(id);
+        showToast(nextPinned
+          ? tr('knowledge.items.pinned_toast', 'Knowledge item pinned', 'ナレッジ項目を固定しました')
+          : tr('knowledge.items.unpinned_toast', 'Knowledge item unpinned', 'ナレッジ項目の固定を解除しました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => {
+        pendingLearningItemOps.delete(id);
+        showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true);
+        if (state.view === 'knowledge') renderKnowledgeView();
+      });
+    },
+    'archive-knowledge-item': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || (target && target.disabled) || pendingLearningItemOps.has(id)) return;
+      pendingLearningItemOps.add(id);
+      if (state.view === 'knowledge') renderKnowledgeView();
+      apiFetch(`/api/v1/ops/knowledge-items/${encodeURIComponent(id)}/archive`, {
+        method: 'POST',
+        json: {}
+      }).then(() => {
+        pendingLearningItemOps.delete(id);
+        showToast(tr('knowledge.items.archived_toast', 'Knowledge item archived', 'ナレッジ項目をアーカイブしました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => {
+        pendingLearningItemOps.delete(id);
+        showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true);
+        if (state.view === 'knowledge') renderKnowledgeView();
+      });
+    },
+    'restore-knowledge-item': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || (target && target.disabled) || pendingLearningItemOps.has(id)) return;
+      pendingLearningItemOps.add(id);
+      if (state.view === 'knowledge') renderKnowledgeView();
+      apiFetch(`/api/v1/ops/knowledge-items/${encodeURIComponent(id)}/restore`, {
+        method: 'POST',
+        json: {}
+      }).then(() => {
+        pendingLearningItemOps.delete(id);
+        showToast(tr('knowledge.items.restored_toast', 'Knowledge item restored', 'ナレッジ項目を復元しました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => {
+        pendingLearningItemOps.delete(id);
+        showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true);
+        if (state.view === 'knowledge') renderKnowledgeView();
+      });
+    },
+    'toggle-archived-macros': () => {
+      state.knowledgeArchivedMacrosOpen = !Boolean(state.knowledgeArchivedMacrosOpen);
+      renderKnowledgeView();
+      if (state.knowledgeArchivedMacrosOpen) {
+        loadKnowledgeLearningData({ silent: true }).catch(() => {});
+      }
+    },
+    'pin-macro': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || (target && target.disabled) || pendingMacroOps.has(id)) return;
+      const nextPinned = String((target && target.dataset && target.dataset.pinned) || '1') === '1';
+      pendingMacroOps.add(id);
+      if (state.view === 'knowledge') renderKnowledgeView();
+      apiFetch(`/api/v1/ops/macros/${encodeURIComponent(id)}/pin`, {
+        method: 'POST',
+        json: { pinned: nextPinned }
+      }).then(() => {
+        pendingMacroOps.delete(id);
+        showToast(nextPinned
+          ? tr('knowledge.macros.pinned_toast', 'Macro pinned', 'マクロを固定しました')
+          : tr('knowledge.macros.unpinned_toast', 'Macro unpinned', 'マクロの固定を解除しました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => {
+        pendingMacroOps.delete(id);
+        showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true);
+        if (state.view === 'knowledge') renderKnowledgeView();
+      });
+    },
+    'archive-macro': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || (target && target.disabled) || pendingMacroOps.has(id)) return;
+      pendingMacroOps.add(id);
+      if (state.view === 'knowledge') renderKnowledgeView();
+      apiFetch(`/api/v1/ops/macros/${encodeURIComponent(id)}/archive`, {
+        method: 'POST',
+        json: {}
+      }).then(() => {
+        pendingMacroOps.delete(id);
+        showToast(tr('knowledge.macros.archived_toast', 'Macro archived', 'マクロをアーカイブしました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => {
+        pendingMacroOps.delete(id);
+        showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true);
+        if (state.view === 'knowledge') renderKnowledgeView();
+      });
+    },
+    'restore-macro': (target) => {
+      const id = String((target && target.dataset && target.dataset.id) || '').trim();
+      if (!id || (target && target.disabled) || pendingMacroOps.has(id)) return;
+      pendingMacroOps.add(id);
+      if (state.view === 'knowledge') renderKnowledgeView();
+      apiFetch(`/api/v1/ops/macros/${encodeURIComponent(id)}/restore`, {
+        method: 'POST',
+        json: {}
+      }).then(() => {
+        pendingMacroOps.delete(id);
+        showToast(tr('knowledge.macros.restored_toast', 'Macro restored', 'マクロを復元しました'));
+        return refreshKnowledgeAndOps();
+      }).catch((err) => {
+        pendingMacroOps.delete(id);
+        showToast((err && err.message) ? err.message : tr('common.request_failed', 'Request failed', 'リクエストに失敗しました'), true);
+        if (state.view === 'knowledge') renderKnowledgeView();
+      });
     },
     'filter-proposal-status': (target) => {
       const next = String((target && target.dataset && target.dataset.status) || 'pending').trim() || 'pending';
@@ -5440,9 +6264,9 @@
     },
     'ops-reflect': (target) => {
       if (opsReflectRunning || (target && target.disabled)) return;
-      const selEl = el('knowledge-reflect-project');
-      const pid = selEl ? String(selEl.value || '').trim() : String(reflectProjectId || '').trim();
-      reflectProjectId = pid;
+      const rawPid = currentKnowledgeScopeProjectId();
+      const pid = rawPid === 'global' ? '' : rawPid;
+      reflectProjectId = rawPid;
       opsReflectRunning = true;
       if (state.view === 'knowledge') renderKnowledgeView();
       apiFetch('/api/v1/ops/reflect', {
@@ -6007,8 +6831,108 @@
       }).finally(() => {
         pendingProfileOps.delete(pid);
       });
+    },
+    'profile-open-edit-mode': (target) => {
+      if (typeof AceLab.openPopover !== 'function') return;
+      const sel = findSelectedProfile();
+      if (!sel) return;
+      const draft = state.profileDraft || cloneProfileEffective(sel.effective);
+      const cur = (draft.edit_strategy && draft.edit_strategy.mode) || 'acp_native';
+      const modes = ['acp_native', 'fuzzy_4stage', 'hashline', 'v4a_apply_patch', 'read_only'];
+      const rows = modes.map((m) => {
+        const same = cur === m;
+        return `<button type="button" class="menu-item" data-action="profile-select-edit-mode" data-val="${m}">
+          <span class="menu-item-left"><span>${esc(tr(`profiles.edit_mode.${m}`, m, m))}</span></span>
+          ${same ? `<span class="menu-badge-ok">${ico('check', 13)}</span>` : ''}
+        </button>`;
+      }).join('');
+      const html = `<div class="menu-section-label">${esc(tr('profiles.field.edit_mode.title', 'Edit method', '編集方式'))}</div>${rows}`;
+      AceLab.openPopover('profile-edit-mode', html, { anchorEl: target, placement: 'bottom-end', width: 248 });
+    },
+    'profile-select-edit-mode': (target) => {
+      const val = String((target && target.dataset && target.dataset.val) || '').trim();
+      if (!val) return;
+      if (typeof AceLab.closePopover === 'function') AceLab.closePopover(true);
+      const sel = findSelectedProfile();
+      if (!sel) return;
+      const activePid = state.selectedProfileId || sel.profile_id;
+      if (pendingProfileOps.has(activePid) || pendingProfileOps.has(sel.profile_id)) return;
+      if (!state.profileDraft || profileDraftOwnerId !== sel.profile_id) {
+        state.profileDraft = cloneProfileEffective(sel.effective);
+        profileDraftOwnerId = sel.profile_id;
+      }
+      state.profileDraft.edit_strategy.mode = val;
+      state.profileDirty = true;
+      if (!pendingProfileOps.has(activePid)) {
+        state.profileSaveState = 'idle';
+      }
+      state.profileSaveError = '';
+      renderProfilesView({ force: true });
+    },
+    /* --- Learning Settings Actions --- */
+    'settings-toggle-learning': (target) => {
+      const field = String((target && target.dataset && target.dataset.field) || '').trim();
+      if (field !== 'auto_adjudicate' && field !== 'auto_macro_synthesis') return;
+      const curVal = state.settings && typeof state.settings[field] === 'boolean'
+        ? state.settings[field]
+        : true;
+      if (typeof AceLab.patchSettings === 'function') {
+        Promise.resolve(AceLab.patchSettings({ [field]: !curVal })).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'settings-step-prune-epochs': (target) => {
+      const ds = (target && target.dataset) || {};
+      const dir = Number(ds.dir || 0);
+      if (!Number.isFinite(dir) || dir === 0) return;
+      const curRaw = Number((state.settings && state.settings.prune_idle_epochs) ?? ds.cur ?? 0);
+      const cur = Number.isInteger(curRaw) && (curRaw === 0 || (curRaw >= 10 && curRaw <= 1000)) ? curRaw : 0;
+      let next = cur;
+      if (dir > 0) {
+        next = cur === 0 ? 10 : Math.min(1000, cur + 10);
+      } else {
+        next = cur <= 10 ? 0 : Math.max(10, cur - 10);
+      }
+      if (next !== cur && typeof AceLab.patchSettings === 'function') {
+        Promise.resolve(AceLab.patchSettings({ prune_idle_epochs: next })).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+    },
+    'settings-reset-prune-epochs': () => {
+      if (typeof AceLab.patchSettings === 'function') {
+        Promise.resolve(AceLab.patchSettings({ prune_idle_epochs: 0 })).catch((err) => showToast((err && err.message) || String(err), true));
+      }
     }
   });
+
+  function handleViewFieldChange(evt) {
+    const target = evt && evt.target;
+    if (!target) return;
+
+    if (target.dataset && target.dataset.settingsLearningField === 'prune_idle_epochs') {
+      const curRaw = Number((state.settings && state.settings.prune_idle_epochs) || 0);
+      const curVal = Number.isInteger(curRaw) && (curRaw === 0 || (curRaw >= 10 && curRaw <= 1000)) ? curRaw : 0;
+      const rawText = String(target.value !== undefined ? target.value : '').trim();
+      const validInt = /^\d+$/.test(rawText);
+      const parsed = validInt ? Number(rawText) : Number.NaN;
+      const inRange = validInt && Number.isInteger(parsed) && (parsed === 0 || (parsed >= 10 && parsed <= 1000));
+      if (!inRange) {
+        target.value = String(curVal);
+        showToast(tr(
+          'settings.learning.prune_idle_epochs.invalid',
+          'Enter 0 (inherit daemon default) or an integer between 10 and 1000 epochs.',
+          '0（デーモン既定値を継承）または 10〜1000 の整数を入力してください。'
+        ), true);
+        renderSettingsView();
+        return;
+      }
+      target.value = String(parsed);
+      if (parsed !== curVal && typeof AceLab.patchSettings === 'function') {
+        Promise.resolve(AceLab.patchSettings({ prune_idle_epochs: parsed })).catch((err) => showToast((err && err.message) || String(err), true));
+      }
+      return;
+    }
+
+    handleViewFieldMutation(evt);
+  }
 
   function handleViewFieldMutation(evt) {
     const target = evt && evt.target;
@@ -6144,7 +7068,7 @@
 
   if (typeof document !== 'undefined' && document && typeof document.addEventListener === 'function') {
     document.addEventListener('input', handleViewFieldMutation);
-    document.addEventListener('change', handleViewFieldMutation);
+    document.addEventListener('change', handleViewFieldChange);
   }
 
   Object.assign(AceLab, {
@@ -6175,6 +7099,9 @@
     formatCronSchedule,
     proposalSourceTone,
     proposalSourceTitle,
+    loadKnowledgeLearningData,
+    parseProposalAdjudication,
+    formatConsolidateToast,
     loadSettings,
     renderSettingsView,
     scrollToSettingsSection,
