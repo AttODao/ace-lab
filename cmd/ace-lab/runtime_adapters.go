@@ -78,6 +78,8 @@ func buildExecutionStack(bundle config.Bundle, configDir string, store *db.Store
 		acp.WithStore(store),
 		acp.WithBlobStore(blobStore),
 		acp.WithQuotaGuard(qg),
+		acp.WithQuotaWaitConfig(bundle.Daemon.Quota),
+		acp.WithQuotaWaitCallback(newDaemonQuotaWaitCallback(store)),
 		acp.WithToolLister(mcpSrv.ListTools),
 		acp.WithMiddlewareChain(acp.NewMiddlewareChain(mws...)),
 		acp.WithManagerLimits(
@@ -298,6 +300,54 @@ func newDaemonReviewer(bundle config.Bundle, mgr *acp.WorkerManager, mcpSrv *mcp
 	}
 }
 
+func newDaemonQuotaWaitCallback(store *db.Store) func(sessionID string, st quota.Status, nextCheck time.Time, attempt int) {
+	return func(sessionID string, st quota.Status, nextCheck time.Time, _ int) {
+		if store == nil {
+			return
+		}
+		bucket := strings.TrimSpace(st.Bucket)
+		if bucket == "" {
+			bucket = "quota"
+		}
+		var msg string
+		if st.ResetAt != nil {
+			msg = fmt.Sprintf("Waiting for quota recovery (bucket %s, reset at %s)", bucket, st.ResetAt.UTC().Format(time.RFC3339))
+		} else {
+			msg = fmt.Sprintf("Waiting for quota recovery (bucket %s, next check %s)", bucket, nextCheck.UTC().Format(time.RFC3339))
+		}
+		msg = procutil.TruncateUTF8Bytes(msg, 512)
+		nowUnix := time.Now().Unix()
+
+		uCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+
+		if rest, isFlow := strings.CutPrefix(sessionID, "flow:"); isFlow {
+			if runID, nodeID, ok := strings.Cut(rest, ":"); ok && runID != "" && nodeID != "" {
+				if _, err := store.Writer().ExecContext(uCtx,
+					`UPDATE flow_nodes SET error_summary = ?, updated_at = ? WHERE run_id = ? AND id = ? AND status = 'running';`,
+					msg, nowUnix, runID, nodeID,
+				); err != nil {
+					log.Printf("daemon: update flow_nodes quota wait summary (%s/%s): %v", runID, nodeID, err)
+				}
+			}
+			if _, err := store.Writer().ExecContext(uCtx,
+				`UPDATE sessions SET attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+				msg, nowUnix, sessionID,
+			); err != nil {
+				log.Printf("daemon: update flow session quota wait summary (%s): %v", sessionID, err)
+			}
+			return
+		}
+
+		if _, err := store.Writer().ExecContext(uCtx,
+			`UPDATE sessions SET attention_summary = ?, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+			msg, nowUnix, sessionID,
+		); err != nil {
+			log.Printf("daemon: update session quota wait summary (%s): %v", sessionID, err)
+		}
+	}
+}
+
 func newDaemonFlowQuotaFn(bundle config.Bundle, qg quota.Guard) func(ctx context.Context) (float64, error) {
 	return func(ctx context.Context) (float64, error) {
 		if qg == nil || bundle.Daemon.Quota.Mode == "unlimited" {
@@ -307,7 +357,19 @@ func newDaemonFlowQuotaFn(bundle config.Bundle, qg quota.Guard) func(ctx context
 			if engSpec, engOK := bundle.Engines.Engines[binding.Engine]; engOK && engSpec.UnlimitedQuota {
 				return 1.0, nil
 			}
-			st, err := qg.CheckBeforeTurn(ctx, binding.Engine, binding.Model)
+			var (
+				st  quota.Status
+				err error
+			)
+			if bundle.Daemon.Quota.WaitOnExhaustion {
+				st, err = quota.WaitUntilAvailable(ctx, qg, binding.Engine, binding.Model, quota.WaitOptions{
+					WaitOnExhaustion: true,
+					PollInterval:     time.Duration(bundle.Daemon.Quota.WaitPollIntervalS) * time.Second,
+					MaxWait:          time.Duration(bundle.Daemon.Quota.MaxWaitS) * time.Second,
+				})
+			} else {
+				st, err = qg.CheckBeforeTurn(ctx, binding.Engine, binding.Model)
+			}
 			if err != nil {
 				return st.RemainingRatio, err
 			}
@@ -739,7 +801,7 @@ func (d *daemonFlowAgentRunner) RunAgentNode(ctx context.Context, req flow.Agent
 			uCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 			defer cancel()
 			if _, uerr := d.store.Writer().ExecContext(uCtx,
-				`UPDATE sessions SET attention_state = 'idle', updated_at = ? WHERE id = ? AND attention_state = 'running';`,
+				`UPDATE sessions SET attention_state = 'idle', attention_summary = NULL, updated_at = ? WHERE id = ? AND attention_state = 'running';`,
 				time.Now().Unix(), req.SessionID,
 			); uerr != nil {
 				retErr = errors.Join(retErr, fmt.Errorf("daemon: finalize flow session %s: %w", req.SessionID, uerr))
