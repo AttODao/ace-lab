@@ -535,6 +535,9 @@ func (s *liveTurnState) appendSeparator(sep string) (string, int) {
 	}
 	outStart := utf16Len(s.text.String())
 	s.text.WriteString(sep)
+	if len(s.steps) == 0 && s.textStepSeq == 0 {
+		return "", outStart
+	}
 	outDelta := utf16Len(sep)
 	if len(s.steps) == 0 || s.steps[len(s.steps)-1].Kind != "text" {
 		s.textStepSeq++
