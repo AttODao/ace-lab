@@ -8507,3 +8507,224 @@ func TestTurnTraceThinkCallsAndCachedReadTokensExtraction(t *testing.T) {
 		}
 	})
 }
+
+func TestMacroRunActionClearsLastToolFailedWhileListInspectPreserveNudge(t *testing.T) {
+	newMgr := func(t *testing.T, sid string) (*WorkerManager, *managedSession) {
+		t.Helper()
+		fc := config.NewFakeClock(time.Date(2026, 12, 28, 19, 30, 0, 0, time.UTC))
+		mgr := NewWorkerManager(WithClock(fc))
+		worktree := t.TempDir()
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "fake-acp",
+			EngineSpec:   config.EngineSpec{Command: fakeACPBinPath},
+			ModelID:      "fake-model",
+			RoleID:       config.RoleImplementer,
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			Mode:         "act",
+			PolicyContext: policy.SessionContext{
+				SessionID:        sid,
+				WorktreePath:     worktree,
+				Mode:             "act",
+				EditStrategyMode: "fuzzy_4stage",
+			},
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+		ms, err := mgr.getSession(sid)
+		if err != nil {
+			t.Fatalf("getSession(%s): %v", sid, err)
+		}
+		mgr.beginTurnTrace(ms, sid, 1)
+		return mgr, ms
+	}
+
+	callMCP := func(t *testing.T, mgr *WorkerManager, sid, toolName string, args any, isErr bool) {
+		t.Helper()
+		argsBytes, err := json.Marshal(args)
+		if err != nil {
+			t.Fatalf("marshal %s args: %v", toolName, err)
+		}
+		reqBody, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"method":  "tools/call",
+			"params":  map[string]any{"name": toolName, "arguments": json.RawMessage(argsBytes)},
+		})
+		if err != nil {
+			t.Fatalf("marshal %s RPC req: %v", toolName, err)
+		}
+		respBody, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0",
+			"id":      1,
+			"result":  map[string]any{"isError": isErr, "content": []map[string]string{{"type": "text", "text": "ok"}}},
+		})
+		if err != nil {
+			t.Fatalf("marshal %s RPC resp: %v", toolName, err)
+		}
+		wrapped := wrapMCPActivityKeepalive(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			if _, werr := w.Write(respBody); werr != nil {
+				t.Errorf("write mock MCP response: %v", werr)
+			}
+		}), nil, mgr)
+		req := httptest.NewRequest(http.MethodPost, "/internal/ipc/mcp", bytes.NewReader(reqBody))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Ace-Session-ID", sid)
+		rec := httptest.NewRecorder()
+		wrapped.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("wrapped MCP %s status = %d, want 200 (body=%s)", toolName, rec.Code, rec.Body.String())
+		}
+	}
+
+	for _, tc := range []struct {
+		name string
+		args map[string]any
+	}{
+		{"mcp_macro_list", map[string]any{"action": "list"}},
+		{"mcp_macro_inspect", map[string]any{"action": "inspect", "name": "gate:test"}},
+		{"mcp_macro_inspect_nested_run_arg", map[string]any{"action": "inspect", "name": "gate:test", "args": map[string]string{"action": "run"}}},
+	} {
+		t.Run(tc.name+"_preserves_nudge", func(t *testing.T) {
+			sid := "s-" + tc.name
+			mgr, _ := newMgr(t, sid)
+			callMCP(t, mgr, sid, "ace_edit", map[string]any{"path": "main.go", "old_text": "a", "new_text": "b"}, false)
+			callMCP(t, mgr, sid, "ace_shell", map[string]any{"cmd": "go test ./..."}, true)
+			if !mgr.LastToolFailed(sid) {
+				t.Fatalf("expected LastToolFailed=true after failed ace_shell")
+			}
+			callMCP(t, mgr, sid, "ace_macro", tc.args, false)
+			if !mgr.LastToolFailed(sid) {
+				t.Fatalf("%s cleared LastToolFailed unexpectedly", tc.name)
+			}
+			if nudge, reason := mgr.ShouldNudgeStopVerification(sid); !nudge || !strings.Contains(reason, "Files were edited") {
+				t.Fatalf("%s ShouldNudgeStopVerification = (%v, %q), want (true, non-empty)", tc.name, nudge, reason)
+			}
+		})
+	}
+
+	t.Run("mcp_macro_run_clears_last_tool_failed", func(t *testing.T) {
+		sid := "s-mcp-macro-run"
+		mgr, _ := newMgr(t, sid)
+		callMCP(t, mgr, sid, "ace_edit", map[string]any{"path": "main.go", "old_text": "a", "new_text": "b"}, false)
+		callMCP(t, mgr, sid, "ace_shell", map[string]any{"cmd": "go test ./..."}, true)
+		if !mgr.LastToolFailed(sid) {
+			t.Fatalf("expected LastToolFailed=true after failed ace_shell")
+		}
+		callMCP(t, mgr, sid, "ace_macro", map[string]any{"action": "run", "name": "gate:test"}, false)
+		if mgr.LastToolFailed(sid) {
+			t.Fatalf("ace_macro action=run (isErr=false) did not clear LastToolFailed")
+		}
+		if nudge, reason := mgr.ShouldNudgeStopVerification(sid); nudge || reason != "" {
+			t.Fatalf("ShouldNudgeStopVerification after ace_macro run = (%v, %q), want (false, \"\")", nudge, reason)
+		}
+
+		// Failed ace_macro run sets LastToolFailed=true; large-payload (>MaxToolPreviewBytes) success clears it.
+		callMCP(t, mgr, sid, "ace_macro", map[string]any{"action": "run", "name": "gate:test"}, true)
+		if !mgr.LastToolFailed(sid) {
+			t.Fatalf("failed ace_macro action=run did not set LastToolFailed=true")
+		}
+		callMCP(t, mgr, sid, "ace_macro", map[string]any{
+			"args":   map[string]string{"pad": strings.Repeat("x", MaxToolPreviewBytes+256)},
+			"name":   "gate:test",
+			"action": "run",
+		}, false)
+		if mgr.LastToolFailed(sid) {
+			t.Fatalf("large-payload ace_macro action=run did not clear LastToolFailed")
+		}
+		if nudge, reason := mgr.ShouldNudgeStopVerification(sid); nudge || reason != "" {
+			t.Fatalf("ShouldNudgeStopVerification after large ace_macro run = (%v, %q), want (false, \"\")", nudge, reason)
+		}
+	})
+
+	t.Run("stream_fallback_macro_action_gating", func(t *testing.T) {
+		decodeEvent := func(raw string) UpdateEvent {
+			t.Helper()
+			var ev UpdateEvent
+			if uerr := json.Unmarshal([]byte(raw), &ev); uerr != nil {
+				t.Fatalf("unmarshal UpdateEvent %s: %v", raw, uerr)
+			}
+			ev.Raw = json.RawMessage(raw)
+			return ev
+		}
+
+		for _, tc := range []struct {
+			name        string
+			seedMCP     bool
+			events      []string
+			wantCleared bool
+		}{
+			{
+				name:        "list_with_execute_kind",
+				events:      []string{`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"m-list","name":"ace_macro","kind":"execute","status":"completed","rawInput":{"action":"list"}}}`},
+				wantCleared: false,
+			},
+			{
+				name:        "inspect",
+				events:      []string{`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"m-insp","name":"ace_macro","status":"completed","rawInput":{"action":"inspect","name":"gate:test"}}}`},
+				wantCleared: false,
+			},
+			{
+				name:        "missing_input_fail_closed",
+				events:      []string{`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"m-empty","name":"ace_macro","status":"completed"}}`},
+				wantCleared: false,
+			},
+			{
+				name:        "wrapped_call_mcp_tool_inspect",
+				events:      []string{`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"m-wi","name":"call_mcp_tool","kind":"execute","status":"completed","rawInput":{"ServerName":"ace","ToolName":"ace_macro","Arguments":{"action":"inspect","name":"gate:test"}}}}`},
+				wantCleared: false,
+			},
+			{
+				name:        "single_shot_run",
+				events:      []string{`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"m-r1","name":"ace_macro","status":"completed","rawInput":{"action":"run","name":"gate:test"}}}`},
+				wantCleared: true,
+			},
+			{
+				name: "two_step_tool_call_then_update_run",
+				events: []string{
+					`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"m-r2","name":"ace_macro","status":"in_progress","rawInput":{"action":"run","name":"gate:test"}}}`,
+					`{"sessionId":"a1","update":{"sessionUpdate":"tool_call_update","toolCallId":"m-r2","status":"completed"}}`,
+				},
+				wantCleared: true,
+			},
+			{
+				name:        "wrapped_call_mcp_tool_run",
+				events:      []string{`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"m-wr","name":"call_mcp_tool","status":"completed","rawInput":{"ServerName":"ace","ToolName":"ace_macro","Arguments":{"action":"run","name":"gate:test"}}}}`},
+				wantCleared: true,
+			},
+			{
+				name:        "mcp_traces_suppress_stream_run",
+				seedMCP:     true,
+				events:      []string{`{"sessionId":"a1","update":{"sessionUpdate":"tool_call","toolCallId":"m-sup","name":"ace_macro","status":"completed","rawInput":{"action":"run","name":"gate:test"}}}`},
+				wantCleared: false,
+			},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				sid := "s-stream-" + tc.name
+				mgr, _ := newMgr(t, sid)
+				mgr.RecordEditedPath(sid, "main.go")
+				if tc.seedMCP {
+					mgr.RecordMCPToolCall(sid, "ace_shell", `{"cmd":"go test ./..."}`, "FAIL", true, 1000, 10)
+				}
+				mgr.SetLastToolFailed(sid, true)
+				for _, raw := range tc.events {
+					mgr.dispatchDriverUpdate(sid, decodeEvent(raw))
+				}
+				if gotCleared := !mgr.LastToolFailed(sid); gotCleared != tc.wantCleared {
+					t.Fatalf("%s cleared=%v, want %v", tc.name, gotCleared, tc.wantCleared)
+				}
+				nudge, reason := mgr.ShouldNudgeStopVerification(sid)
+				wantNudge := !tc.wantCleared
+				if nudge != wantNudge {
+					t.Fatalf("%s ShouldNudgeStopVerification = (%v, %q), want nudge=%v", tc.name, nudge, reason, wantNudge)
+				}
+				if wantNudge && !strings.Contains(reason, "Files were edited") {
+					t.Fatalf("%s nudge reason = %q, want edit verification message", tc.name, reason)
+				}
+			})
+		}
+	})
+}

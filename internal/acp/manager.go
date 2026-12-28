@@ -802,9 +802,23 @@ func writeIPCJSONError(w http.ResponseWriter, status int, code, msg string) {
 	}
 }
 
-func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touchedPath string, tooLarge bool) {
+func isMacroRunAction(argsJSON string) bool {
+	trimmed := strings.TrimSpace(argsJSON)
+	if trimmed == "" {
+		return false
+	}
+	var a struct {
+		Action string `json:"action"`
+	}
+	if err := json.Unmarshal([]byte(trimmed), &a); err != nil {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(a.Action), "run")
+}
+
+func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touchedPath, argsJSON string, tooLarge bool) {
 	if r.Body == nil {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	origBody := r.Body
 	bodyBytes, err := io.ReadAll(io.LimitReader(origBody, mcp.MaxIPCBodyBytes+1))
@@ -813,24 +827,24 @@ func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touched
 		orig:   origBody,
 	}
 	if len(bodyBytes) > mcp.MaxIPCBodyBytes {
-		return "", "", "", true
+		return "", "", "", "", true
 	}
 	if err != nil || len(bodyBytes) == 0 {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	var rpcReq struct {
 		Method string          `json:"method"`
 		Params json.RawMessage `json:"params"`
 	}
 	if jerr := json.Unmarshal(bodyBytes, &rpcReq); jerr != nil || rpcReq.Method != "tools/call" {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	var params struct {
 		Name      string          `json:"name"`
 		Arguments json.RawMessage `json:"arguments"`
 	}
 	if jerr := json.Unmarshal(rpcReq.Params, &params); jerr != nil || strings.TrimSpace(params.Name) == "" {
-		return "", "", "", false
+		return "", "", "", "", false
 	}
 	name := strings.TrimSpace(params.Name)
 	if name == "ace_read" || name == "ace_edit" {
@@ -841,7 +855,7 @@ func inspectMCPToolCallRequest(r *http.Request) (toolName, inputPreview, touched
 			touchedPath = strings.TrimSpace(pathArg.Path)
 		}
 	}
-	return name, formatRawJSONPreview(params.Arguments, MaxToolPreviewBytes), touchedPath, false
+	return name, formatRawJSONPreview(params.Arguments, MaxToolPreviewBytes), touchedPath, string(bytes.TrimSpace(params.Arguments)), false
 }
 
 func parseMCPToolCallResponse(raw []byte) (outputPreview string, isErr bool) {
@@ -897,7 +911,7 @@ func wrapMCPActivityKeepalive(next http.Handler, mcpSrv *mcp.Server, mgr *Worker
 			next.ServeHTTP(w, r)
 			return
 		}
-		toolName, inputPreview, touchedPath, tooLarge := inspectMCPToolCallRequest(r)
+		toolName, inputPreview, touchedPath, argsJSON, tooLarge := inspectMCPToolCallRequest(r)
 		if tooLarge {
 			writeIPCJSONError(w, http.StatusRequestEntityTooLarge, "request_too_large", "IPC request body exceeds limit")
 			return
@@ -959,7 +973,7 @@ func wrapMCPActivityKeepalive(next http.Handler, mcpSrv *mcp.Server, mgr *Worker
 			}
 			if isErr {
 				mgr.SetLastToolFailed(sessionID, true)
-			} else if toolName == "ace_exec" || toolName == "ace_shell" {
+			} else if toolName == "ace_exec" || toolName == "ace_shell" || (toolName == "ace_macro" && isMacroRunAction(argsJSON)) {
 				mgr.SetLastToolFailed(sessionID, false)
 			}
 		}

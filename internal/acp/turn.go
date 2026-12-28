@@ -1521,6 +1521,66 @@ func (m *WorkerManager) recordStreamSkillReadHits(sessionID string, ev UpdateEve
 	}
 }
 
+func isMacroToolName(name string) bool {
+	low := strings.ToLower(strings.TrimSpace(name))
+	return low == "ace_macro" || low == "mcp__ace__ace_macro"
+}
+
+func streamToolInputJSON(rawInput json.RawMessage, inputPreview string) string {
+	trimmed := bytes.TrimSpace(rawInput)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if trimmed[0] == '"' {
+			var s string
+			if err := json.Unmarshal(trimmed, &s); err == nil {
+				return strings.TrimSpace(s)
+			}
+		}
+		return string(trimmed)
+	}
+	return strings.TrimSpace(inputPreview)
+}
+
+func isWrappedMCPMacroCall(toolName, argsJSON string) (isMacro bool, isRun bool) {
+	low := strings.ToLower(strings.TrimSpace(toolName))
+	if low != "call_mcp_tool" && low != "mcp_tool" && low != "use_mcp_tool" {
+		return false, false
+	}
+	obj, ok := parsePreToolUseArgsMap(json.RawMessage(argsJSON))
+	if !ok {
+		return false, false
+	}
+	serverName := strings.ToLower(extractPreToolUseStringArg(obj, "ServerName", "serverName", "server_name", "server"))
+	if serverName != "" && serverName != strings.ToLower(DefaultMCPServerName) {
+		return false, false
+	}
+	innerTool := extractPreToolUseStringArg(obj, "ToolName", "toolName", "tool_name", "name")
+	if !isMacroToolName(innerTool) {
+		return false, false
+	}
+	if innerArgs, hasInner := extractNestedMCPArgs(obj); hasInner {
+		return true, strings.EqualFold(extractPreToolUseStringArg(innerArgs, "action", "Action"), "run")
+	}
+	for _, k := range []string{"Arguments", "arguments", "Args", "args", "Input", "input"} {
+		if raw, exists := obj[k]; exists {
+			var rawStr string
+			if err := json.Unmarshal(raw, &rawStr); err == nil {
+				return true, isMacroRunAction(rawStr)
+			}
+		}
+	}
+	return true, false
+}
+
+func shouldClearLastToolFailedOnStreamComplete(toolName, toolKind, argsJSON string, hasMCPTraces bool) bool {
+	if isMacroToolName(toolName) {
+		return !hasMCPTraces && isMacroRunAction(argsJSON)
+	}
+	if isWrappedMacro, isRun := isWrappedMCPMacroCall(toolName, argsJSON); isWrappedMacro {
+		return !hasMCPTraces && isRun
+	}
+	return toolKind == "execute" && (!isMCPToolName(toolName) || !hasMCPTraces)
+}
+
 func (m *WorkerManager) recordStreamToolState(sessionID string, ev UpdateEvent) {
 	isToolEvent := ev.Kind == "tool_call" || ev.Kind == "tool_call_update"
 	hasDiffBlock := false
@@ -1548,6 +1608,7 @@ func (m *WorkerManager) recordStreamToolState(sessionID string, ev UpdateEvent) 
 		toolStatus = explicitStatus
 	}
 	diffPath := ""
+	inputPreview := ""
 	hasMCPTraces := false
 
 	ms.mu.Lock()
@@ -1574,6 +1635,7 @@ func (m *WorkerManager) recordStreamToolState(sessionID string, ev UpdateEvent) 
 				toolStatus = tc.Status
 			}
 			diffPath = strings.TrimSpace(tc.DiffPath)
+			inputPreview = strings.TrimSpace(tc.InputPreview)
 		}
 		for _, tc := range ms.activeTurn.tools {
 			if strings.HasPrefix(tc.ID, "mcp-") {
@@ -1620,7 +1682,8 @@ func (m *WorkerManager) recordStreamToolState(sessionID string, ev UpdateEvent) 
 	case "failed":
 		m.SetLastToolFailed(targetSID, true)
 	case "completed":
-		if (toolKind == "execute" || strings.EqualFold(strings.TrimSpace(toolName), "ace_macro")) && (!isMCPToolName(toolName) || !hasMCPTraces) {
+		argsJSON := streamToolInputJSON(ev.RawInput, inputPreview)
+		if shouldClearLastToolFailedOnStreamComplete(toolName, toolKind, argsJSON, hasMCPTraces) {
 			m.SetLastToolFailed(targetSID, false)
 		}
 	}

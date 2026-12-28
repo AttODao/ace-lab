@@ -15,7 +15,6 @@ import (
 	"unicode/utf8"
 
 	"github.com/AttODao/ace-lab/internal/gitlock"
-	"github.com/AttODao/ace-lab/internal/glob"
 	"github.com/AttODao/ace-lab/internal/procutil"
 )
 
@@ -95,8 +94,9 @@ func LoadSessionKnowledgeForProject(knowledgeDir, configDir, worktreePath, prima
 }
 
 // ParsePathGatedFacts splits markdown fact lines into static facts (headings, plain facts,
-// and non-path cues) and path-gated RuleDocs for bullet lines whose [cue: ...] contains '*' or '/'.
-// If only headings and blank lines remain after extracting path-gated bullets, staticFacts is "".
+// and non-path cues) and path-gated RuleDocs for bullet lines whose [cue: ...] satisfies
+// IsPathGatedFactCue. If only headings and blank lines remain after extracting path-gated
+// bullets, staticFacts is "".
 func ParsePathGatedFacts(raw string) (staticFacts string, gated []RuleDoc) {
 	if strings.TrimSpace(raw) == "" {
 		return "", nil
@@ -109,13 +109,13 @@ func ParsePathGatedFacts(raw string) (staticFacts string, gated []RuleDoc) {
 		trimmed := strings.TrimSpace(line)
 		if strings.HasPrefix(trimmed, "- ") {
 			_, meta := ParseStructuredFactLine(trimmed)
-			if strings.ContainsAny(meta.Cue, "*/") && glob.ValidateGlob(meta.Cue) == nil {
+			if IsPathGatedFactCue(meta.Cue) {
 				idx++
 				canonical := strings.TrimSpace(stripFactMetadata(trimmed))
 				gated = append(gated, RuleDoc{
 					Name:   fmt.Sprintf("fact:%d", idx),
 					ItemID: "fact:" + sha256Hex16(canonical),
-					Paths:  []string{meta.Cue},
+					Paths:  []string{strings.TrimSpace(meta.Cue)},
 					Body:   trimmed,
 				})
 				continue
@@ -1105,6 +1105,13 @@ func validateSkillSlug(slug string) error {
 // WriteSkill validates slug and SKILL.md content (UTF-8, no NUL/shebang/secrets, plus full staged
 // LintKnowledgeDir check) and atomically writes <knowledgeDir>/skills/<slug>/SKILL.md under .knowledge.lock.
 func WriteSkill(knowledgeDir, slug, content string) (string, error) {
+	return WriteSkillWithOptions(knowledgeDir, "", slug, content, LinterOptions{})
+}
+
+// WriteSkillWithOptions validates slug and SKILL.md content (UTF-8, no NUL/shebang/secrets, plus full
+// staged LintKnowledgeDir check with configDir fallbacks and opts) and atomically writes
+// <knowledgeDir>/skills/<slug>/SKILL.md under .knowledge.lock.
+func WriteSkillWithOptions(knowledgeDir, configDir, slug, content string, opts LinterOptions) (string, error) {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return "", ErrKnowledgeDirUnset
 	}
@@ -1189,7 +1196,7 @@ func WriteSkill(knowledgeDir, slug, content string) (string, error) {
 				}
 			}
 		}
-		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, "", LinterOptions{}, func(stageDir string) error {
+		if err := validateStagedKnowledgeMutation(absKnow, lockedExists, configDir, opts, func(stageDir string) error {
 			return writeStageFile(filepath.Join(stageDir, "skills", slug, "SKILL.md"), content)
 		}); err != nil {
 			return err
@@ -1243,6 +1250,13 @@ func WriteSkill(knowledgeDir, slug, content string) (string, error) {
 // DeleteSkill removes <knowledgeDir>/skills/<slug>/ under .knowledge.lock after verifying symlink
 // safety and running a staged LintKnowledgeDir check (aborting with 0 disk mutations on broken links).
 func DeleteSkill(knowledgeDir, slug string) error {
+	return DeleteSkillWithOptions(knowledgeDir, "", slug, LinterOptions{})
+}
+
+// DeleteSkillWithOptions removes <knowledgeDir>/skills/<slug>/ under .knowledge.lock after verifying
+// symlink safety and running a staged LintKnowledgeDir check with configDir fallbacks and opts
+// (aborting with 0 disk mutations on broken links or lint failures).
+func DeleteSkillWithOptions(knowledgeDir, configDir, slug string, opts LinterOptions) error {
 	if strings.TrimSpace(knowledgeDir) == "" {
 		return ErrKnowledgeDirUnset
 	}
@@ -1322,7 +1336,7 @@ func DeleteSkill(knowledgeDir, slug string) error {
 			return missingErr()
 		}
 
-		if err := validateStagedKnowledgeMutation(absKnow, true, "", LinterOptions{}, func(stageDir string) error {
+		if err := validateStagedKnowledgeMutation(absKnow, true, configDir, opts, func(stageDir string) error {
 			return makeTreeWritableAndRemove(filepath.Join(stageDir, "skills", slug))
 		}); err != nil {
 			return err
