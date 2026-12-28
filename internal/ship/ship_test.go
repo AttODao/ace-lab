@@ -1205,3 +1205,150 @@ func TestShipRewindBothDeletesAbandonedEventsAndCodeOnlyRetainsAll(t *testing.T)
 		t.Fatalf("events changed after rejected RewindBoth(99): %+v, want %+v", got, wantAfterBoth)
 	}
 }
+
+func TestCheckpointManagerDeleteSessionRefs(t *testing.T) {
+	base := isolateEnv(t)
+	ctx := context.Background()
+	clock := config.NewFakeClock(time.Date(2026, 9, 1, 10, 0, 0, 0, time.UTC))
+	store := openTestStore(t, base, clock)
+
+	repoDir := filepath.Join(base, "del-refs-repo")
+	initTestRepo(t, repoDir)
+	runtimeDir := filepath.Join(base, "run", "ace-lab")
+	projID := "proj-del"
+	// Include colons (sanitized to "_") and a shared prefix to prove trailing-slash isolation.
+	sess1 := "flow:run-del:s1"
+	sess2 := "flow:run-del:s1-keep"
+	seedProjectAndSession(t, store, projID, "PDL", sess1, repoDir)
+	seedProjectAndSession(t, store, projID, "PDL", sess2, repoDir)
+
+	cm := NewCheckpointManager(store, runtimeDir, WithClock(clock))
+	for turn := 1; turn <= 3; turn++ {
+		writeFile(t, filepath.Join(repoDir, "app.txt"), fmt.Sprintf("s1 turn %d\n", turn), 0o644)
+		if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+			SessionID:        sess1,
+			PrimaryProjectID: &projID,
+			WorktreePath:     repoDir,
+			TurnSeq:          turn,
+			UserPromptRaw:    fmt.Sprintf("s1 turn %d", turn),
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint(%s, %d): %v", sess1, turn, err)
+		}
+		clock.Advance(time.Second)
+	}
+	for turn := 1; turn <= 2; turn++ {
+		writeFile(t, filepath.Join(repoDir, "app.txt"), fmt.Sprintf("s2 turn %d\n", turn), 0o644)
+		if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+			SessionID:        sess2,
+			PrimaryProjectID: &projID,
+			WorktreePath:     repoDir,
+			TurnSeq:          turn,
+			UserPromptRaw:    fmt.Sprintf("s2 turn %d", turn),
+		}); err != nil {
+			t.Fatalf("CaptureCheckpoint(%s, %d): %v", sess2, turn, err)
+		}
+		clock.Advance(time.Second)
+	}
+
+	safe1 := sanitizeRefSegment(sess1)
+	safe2 := sanitizeRefSegment(sess2)
+	wantDeleted1 := []string{
+		CheckpointRefPrefix + safe1 + "/1",
+		CheckpointRefPrefix + safe1 + "/2",
+		CheckpointRefPrefix + safe1 + "/3",
+	}
+	wantKept2 := []string{
+		CheckpointRefPrefix + safe2 + "/1",
+		CheckpointRefPrefix + safe2 + "/2",
+	}
+	sess2SHAs := make(map[string]string, len(wantKept2))
+	for _, ref := range wantKept2 {
+		sess2SHAs[ref] = runTestGit(t, repoDir, "rev-parse", ref)
+	}
+	indexPath := filepath.Join(repoDir, ".git", "index")
+	indexSHA := sha256File(t, indexPath)
+
+	deleted, err := cm.DeleteSessionRefs(ctx, repoDir, sess1)
+	if err != nil {
+		t.Fatalf("DeleteSessionRefs(%s): %v", sess1, err)
+	}
+	if !slices.Equal(deleted, wantDeleted1) {
+		t.Fatalf("DeleteSessionRefs(%s) = %v, want %v", sess1, deleted, wantDeleted1)
+	}
+	if got1 := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+safe1+"/")); len(got1) != 0 {
+		t.Fatalf("expected all %s refs deleted, remaining = %v", sess1, got1)
+	}
+	got2 := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+safe2+"/"))
+	if !slices.Equal(got2, wantKept2) {
+		t.Fatalf("%s refs after deleting %s = %v, want %v", sess2, sess1, got2, wantKept2)
+	}
+	for _, ref := range wantKept2 {
+		if gotSHA := runTestGit(t, repoDir, "rev-parse", ref); gotSHA != sess2SHAs[ref] {
+			t.Fatalf("ref %s SHA changed: got %s want %s", ref, gotSHA, sess2SHAs[ref])
+		}
+	}
+	if gotIdx := sha256File(t, indexPath); gotIdx != indexSHA {
+		t.Fatalf(".git/index mutated by DeleteSessionRefs: got %s want %s", gotIdx, indexSHA)
+	}
+
+	// Idempotency: deleting already-cleaned session returns nil, nil and leaves sess2 intact.
+	deletedAgain, err := cm.DeleteSessionRefs(ctx, repoDir, sess1)
+	if err != nil || deletedAgain != nil {
+		t.Fatalf("second DeleteSessionRefs(%s) = (%v, %v), want (nil, nil)", sess1, deletedAgain, err)
+	}
+
+	// Linked git worktree path also resolves git common dir and deletes only target session refs.
+	wtDir := filepath.Join(base, "del-wt")
+	runTestGit(t, repoDir, "worktree", "add", "-b", "ace/wt-del", wtDir, "HEAD")
+	sessWT := "sess-wt-del"
+	seedProjectAndSession(t, store, projID, "PDL", sessWT, wtDir)
+	writeFile(t, filepath.Join(wtDir, "app.txt"), "wt turn 1\n", 0o644)
+	if _, err := cm.CaptureCheckpoint(ctx, CaptureCheckpointRequest{
+		SessionID:        sessWT,
+		PrimaryProjectID: &projID,
+		WorktreePath:     wtDir,
+		TurnSeq:          1,
+		UserPromptRaw:    "wt turn 1",
+	}); err != nil {
+		t.Fatalf("CaptureCheckpoint(%s): %v", sessWT, err)
+	}
+	wtDeleted, err := cm.DeleteSessionRefs(ctx, wtDir, sessWT)
+	if err != nil || !slices.Equal(wtDeleted, []string{CheckpointRefPrefix + sessWT + "/1"}) {
+		t.Fatalf("DeleteSessionRefs(wtDir, %s) = (%v, %v), want [%s/1], nil", sessWT, wtDeleted, err, CheckpointRefPrefix+sessWT)
+	}
+
+	// Missing, non-git, non-directory, and empty inputs return nil, nil cleanly.
+	nonGitDir := filepath.Join(base, "plain-dir")
+	if err := os.MkdirAll(nonGitDir, 0o700); err != nil {
+		t.Fatalf("mkdir nonGitDir: %v", err)
+	}
+	plainFile := filepath.Join(base, "plain.txt")
+	writeFile(t, plainFile, "not a dir\n", 0o600)
+	for _, tc := range []struct {
+		name string
+		path string
+		sid  string
+	}{
+		{name: "missing_path", path: filepath.Join(base, "does-not-exist"), sid: sess2},
+		{name: "non_git_dir", path: nonGitDir, sid: sess2},
+		{name: "regular_file", path: plainFile, sid: sess2},
+		{name: "empty_path", path: "   ", sid: sess2},
+		{name: "empty_session", path: repoDir, sid: "   "},
+	} {
+		got, derr := cm.DeleteSessionRefs(ctx, tc.path, tc.sid)
+		if derr != nil || got != nil {
+			t.Fatalf("DeleteSessionRefs(%s) = (%v, %v), want (nil, nil)", tc.name, got, derr)
+		}
+	}
+
+	// Canceled context fails closed with context.Canceled and leaves sess2 refs untouched.
+	canceledCtx, cancel := context.WithCancel(ctx)
+	cancel()
+	if got, cerr := cm.DeleteSessionRefs(canceledCtx, repoDir, sess2); !errors.Is(cerr, context.Canceled) || got != nil {
+		t.Fatalf("DeleteSessionRefs(canceled) = (%v, %v), want (nil, context.Canceled)", got, cerr)
+	}
+	got2After := strings.Fields(runTestGit(t, repoDir, "for-each-ref", "--format=%(refname)", CheckpointRefPrefix+safe2+"/"))
+	if !slices.Equal(got2After, wantKept2) {
+		t.Fatalf("%s refs altered after edge-case/canceled calls: %v, want %v", sess2, got2After, wantKept2)
+	}
+}

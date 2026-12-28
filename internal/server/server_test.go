@@ -11565,3 +11565,187 @@ func TestPostMessageReadOnlyEffectiveProfileActModeGuard(t *testing.T) {
 		})
 	})
 }
+
+func TestHTTPBootstrapActiveFlowsUnresolvedFailedFilter(t *testing.T) {
+	ctx := context.Background()
+	env := newTestEnv(t, envConfig{})
+	now := env.clock.Now().Unix()
+
+	seedRun := func(id, status string, createdAt int64, finishedAt *int64) {
+		t.Helper()
+		if _, err := env.store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_runs(id, title, current_wave, total_waves, status, created_at, finished_at)
+			VALUES (?, ?, 1, 1, ?, ?, ?);`,
+			id, "Run "+id, status, createdAt, finishedAt,
+		); err != nil {
+			t.Fatalf("seed flow_run %s: %v", id, err)
+		}
+	}
+	seedNode := func(nodeID, runID, status, resState string, updatedAt int64) {
+		t.Helper()
+		if _, err := env.store.Writer().ExecContext(ctx, `
+			INSERT INTO flow_nodes(id, run_id, wave_index, node_kind, title, prompt_spec, status, resolution_state, updated_at)
+			VALUES (?, ?, 1, 'exec', ?, 'true', ?, ?, ?);`,
+			nodeID, runID, "Node "+nodeID, status, resState, updatedAt,
+		); err != nil {
+			t.Fatalf("seed flow_node %s: %v", nodeID, err)
+		}
+	}
+
+	fin := now - 10
+	seedRun("run-queued", "queued", now-70, nil)
+	seedNode("n-boot-q1", "run-queued", "queued", flow.ResolutionUnresolved, now)
+
+	seedRun("run-running", "running", now-60, nil)
+	seedNode("n-boot-r1", "run-running", "running", flow.ResolutionUnresolved, now)
+
+	seedRun("run-failed-ack", "failed", now-50, &fin)
+	seedNode("n-boot-fa-fail", "run-failed-ack", "failed", flow.ResolutionUnresolved, now)
+	seedNode("n-boot-fa-infra", "run-failed-ack", "infra_error", flow.ResolutionUnresolved, now)
+
+	seedRun("run-failed-autodismiss", "failed", now-40, &fin)
+	seedNode("n-boot-fad-infra", "run-failed-autodismiss", "infra_error", flow.ResolutionUnresolved, now-7200)
+
+	seedRun("run-failed-only-skipped", "failed", now-30, &fin)
+	seedNode("n-boot-fskip", "run-failed-only-skipped", "skipped", flow.ResolutionUnresolved, now)
+
+	seedRun("run-done", "done", now-20, &fin)
+	seedNode("n-boot-done", "run-done", "done", flow.ResolutionUnresolved, now)
+
+	seedRun("run-canceled", "canceled", now-10, &fin)
+	seedNode("n-boot-canc", "run-canceled", "canceled", flow.ResolutionUnresolved, now)
+
+	fetchBootstrapFlows := func() (map[string]flowSummaryView, map[string]map[string]any) {
+		t.Helper()
+		st, body := env.doJSON(http.MethodGet, "/api/v1/bootstrap", nil)
+		if st != http.StatusOK {
+			t.Fatalf("GET /api/v1/bootstrap status=%d body=%s", st, string(body))
+		}
+		var parsed struct {
+			ActiveFlows []flowSummaryView `json:"active_flows"`
+		}
+		if err := json.Unmarshal(body, &parsed); err != nil {
+			t.Fatalf("decode bootstrap active_flows: %v", err)
+		}
+		var raw struct {
+			ActiveFlows []map[string]any `json:"active_flows"`
+		}
+		if err := json.Unmarshal(body, &raw); err != nil {
+			t.Fatalf("decode raw bootstrap active_flows: %v", err)
+		}
+		if len(parsed.ActiveFlows) != len(raw.ActiveFlows) {
+			t.Fatalf("parsed/raw active_flows len mismatch: %d vs %d", len(parsed.ActiveFlows), len(raw.ActiveFlows))
+		}
+		byID := make(map[string]flowSummaryView, len(parsed.ActiveFlows))
+		rawByID := make(map[string]map[string]any, len(raw.ActiveFlows))
+		for i, fv := range parsed.ActiveFlows {
+			byID[fv.ID] = fv
+			rawByID[fv.ID] = raw.ActiveFlows[i]
+		}
+		return byID, rawByID
+	}
+
+	assertActiveIDs := func(got map[string]flowSummaryView, wantIDs ...string) {
+		t.Helper()
+		keys := make([]string, 0, len(got))
+		for k := range got {
+			keys = append(keys, k)
+		}
+		slices.Sort(keys)
+		want := slices.Clone(wantIDs)
+		slices.Sort(want)
+		if !slices.Equal(keys, want) {
+			t.Fatalf("bootstrap active_flows IDs = %v, want %v", keys, want)
+		}
+	}
+
+	// 1. Initial bootstrap includes queued, running, and failed runs with unresolved failed/infra_error nodes,
+	// while excluding done, canceled, and failed runs that only have skipped nodes.
+	flows, rawFlows := fetchBootstrapFlows()
+	assertActiveIDs(flows, "run-queued", "run-running", "run-failed-ack", "run-failed-autodismiss")
+	for _, activeID := range []string{"run-queued", "run-running"} {
+		if flows[activeID].HasUnresolvedFailed {
+			t.Fatalf("%s has_unresolved_failed = true, want false", activeID)
+		}
+		if _, present := rawFlows[activeID]["has_unresolved_failed"]; present {
+			t.Fatalf("%s JSON unexpectedly included has_unresolved_failed: %+v", activeID, rawFlows[activeID])
+		}
+	}
+	for _, failedID := range []string{"run-failed-ack", "run-failed-autodismiss"} {
+		if flows[failedID].Status != "failed" || !flows[failedID].HasUnresolvedFailed {
+			t.Fatalf("%s summary = %+v, want status=failed has_unresolved_failed=true", failedID, flows[failedID])
+		}
+		if v, ok := rawFlows[failedID]["has_unresolved_failed"].(bool); !ok || !v {
+			t.Fatalf("%s raw JSON has_unresolved_failed = %#v, want true", failedID, rawFlows[failedID]["has_unresolved_failed"])
+		}
+	}
+
+	// 2. Acking only one of two failed nodes keeps run-failed-ack in active_flows with has_unresolved_failed: true.
+	st, raw := env.doJSON(http.MethodPost, "/api/v1/flows/run-failed-ack/nodes/n-boot-fa-fail/ack", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("ack n-boot-fa-fail status=%d body=%s", st, string(raw))
+	}
+	flows, rawFlows = fetchBootstrapFlows()
+	assertActiveIDs(flows, "run-queued", "run-running", "run-failed-ack", "run-failed-autodismiss")
+	if !flows["run-failed-ack"].HasUnresolvedFailed || rawFlows["run-failed-ack"]["has_unresolved_failed"] != true {
+		t.Fatalf("run-failed-ack should still have has_unresolved_failed=true while infra_error node is unresolved: %+v", flows["run-failed-ack"])
+	}
+
+	// 3. Acking the remaining infra_error node excludes run-failed-ack from bootstrap active_flows.
+	st, raw = env.doJSON(http.MethodPost, "/api/v1/flows/run-failed-ack/nodes/n-boot-fa-infra/ack", map[string]any{})
+	if st != http.StatusOK {
+		t.Fatalf("ack n-boot-fa-infra status=%d body=%s", st, string(raw))
+	}
+	flows, _ = fetchBootstrapFlows()
+	assertActiveIDs(flows, "run-queued", "run-running", "run-failed-autodismiss")
+
+	// GET /api/v1/flows (all summaries) still retains run-failed-ack with has_unresolved_failed omitted.
+	st, body := env.doJSON(http.MethodGet, "/api/v1/flows", nil)
+	if st != http.StatusOK {
+		t.Fatalf("GET /api/v1/flows status=%d body=%s", st, string(body))
+	}
+	var allFlowsRaw struct {
+		Flows []map[string]any `json:"flows"`
+	}
+	if err := json.Unmarshal(body, &allFlowsRaw); err != nil {
+		t.Fatalf("decode GET /api/v1/flows: %v", err)
+	}
+	foundAcked := false
+	for _, f := range allFlowsRaw.Flows {
+		if f["id"] == "run-failed-ack" {
+			foundAcked = true
+			if _, present := f["has_unresolved_failed"]; present {
+				t.Fatalf("GET /api/v1/flows run-failed-ack unexpectedly included has_unresolved_failed: %+v", f)
+			}
+		}
+	}
+	if !foundAcked {
+		t.Fatalf("GET /api/v1/flows missing acked run-failed-ack")
+	}
+
+	// 4. Auto-dismissing the expired infra_error node excludes run-failed-autodismiss from bootstrap active_flows.
+	dismissed, err := env.flowEng.SweepExpiredNodesWithTTL(ctx, 3600)
+	if err != nil {
+		t.Fatalf("SweepExpiredNodesWithTTL: %v", err)
+	}
+	if !slices.Equal(dismissed, []string{"n-boot-fad-infra"}) {
+		t.Fatalf("SweepExpiredNodesWithTTL dismissed = %v, want [n-boot-fad-infra]", dismissed)
+	}
+	var resState string
+	if err := env.store.Reader().QueryRowContext(ctx,
+		`SELECT resolution_state FROM flow_nodes WHERE id = ?;`, "n-boot-fad-infra",
+	).Scan(&resState); err != nil || resState != flow.ResolutionAutoDismissed {
+		t.Fatalf("n-boot-fad-infra resolution_state = %q err=%v, want %q", resState, err, flow.ResolutionAutoDismissed)
+	}
+
+	flows, rawFlows = fetchBootstrapFlows()
+	assertActiveIDs(flows, "run-queued", "run-running")
+	for _, activeID := range []string{"run-queued", "run-running"} {
+		if flows[activeID].HasUnresolvedFailed {
+			t.Fatalf("%s has_unresolved_failed = true after sweeps, want false", activeID)
+		}
+		if _, present := rawFlows[activeID]["has_unresolved_failed"]; present {
+			t.Fatalf("%s JSON unexpectedly included has_unresolved_failed after sweeps: %+v", activeID, rawFlows[activeID])
+		}
+	}
+}
