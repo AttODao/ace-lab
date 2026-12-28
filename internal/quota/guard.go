@@ -607,3 +607,148 @@ func cloneTimeMap(src map[string]*time.Time) map[string]*time.Time {
 	}
 	return dst
 }
+
+// CacheInvalidator is optionally implemented by guards that cache quota probe responses.
+type CacheInvalidator interface {
+	InvalidateCache()
+}
+
+var _ CacheInvalidator = (*CommandQuotaGuard)(nil)
+
+// WaitOptions configures quota exhaustion waiting behavior in WaitUntilAvailable.
+type WaitOptions struct {
+	WaitOnExhaustion bool
+	PollInterval     time.Duration
+	MaxWait          time.Duration
+	MaxSleepChunk    time.Duration
+	Clock            config.Clock
+	Sleep            func(ctx context.Context, d time.Duration) error
+	OnWait           func(st Status, nextCheck time.Time, attempt int)
+}
+
+// IsWaitableExhaustion reports whether err represents a recoverable quota exhaustion
+// or upstream HTTP 429 cooldown condition.
+func IsWaitableExhaustion(err error) bool {
+	return errors.Is(err, ErrQuotaExhausted) || errors.Is(err, ErrRateLimitCooldown)
+}
+
+func defaultWaitSleep(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	timer := time.NewTimer(d)
+	defer func() {
+		if !timer.Stop() {
+			select {
+			case <-timer.C:
+			default:
+			}
+		}
+	}()
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-timer.C:
+		return nil
+	}
+}
+
+// WaitUntilAvailable checks quota via g.CheckBeforeTurn and, when opts.WaitOnExhaustion
+// is enabled and the error is waitable exhaustion or 429 cooldown, sleeps in bounded chunks
+// (preferring st.ResetAt + 2s when available) until quota recovers, MaxWait is exceeded,
+// ctx is cancelled, or an unrecoverable error occurs.
+func WaitUntilAvailable(ctx context.Context, g Guard, engineID, modelID string, opts WaitOptions) (Status, error) {
+	if g == nil {
+		return Status{Allowed: true}, nil
+	}
+	st, err := g.CheckBeforeTurn(ctx, engineID, modelID)
+	if err == nil {
+		return st, nil
+	}
+	if !opts.WaitOnExhaustion || !IsWaitableExhaustion(err) {
+		return st, err
+	}
+
+	clock := opts.Clock
+	if clock == nil {
+		clock = config.RealClock{}
+	}
+	poll := opts.PollInterval
+	if poll <= 0 {
+		poll = 60 * time.Second
+	}
+	maxChunk := opts.MaxSleepChunk
+	if maxChunk <= 0 {
+		maxChunk = 5 * time.Minute
+	}
+	sleepFn := opts.Sleep
+	if sleepFn == nil {
+		sleepFn = defaultWaitSleep
+	}
+
+	start := clock.Now()
+	attempt := 0
+	consecutiveProbeErrs := 0
+
+	for {
+		now := clock.Now()
+		if opts.MaxWait > 0 && now.Sub(start) >= opts.MaxWait {
+			return st, err
+		}
+
+		var d time.Duration
+		if st.ResetAt != nil {
+			untilReset := st.ResetAt.Sub(now)
+			if untilReset > 0 {
+				d = untilReset + 2*time.Second
+				if d > maxChunk {
+					d = maxChunk
+				}
+			} else {
+				d = poll
+			}
+		} else {
+			d = poll
+		}
+
+		if opts.MaxWait > 0 {
+			rem := opts.MaxWait - now.Sub(start)
+			if rem <= 0 {
+				return st, err
+			}
+			if d > rem {
+				d = rem
+			}
+		}
+
+		attempt++
+		if opts.OnWait != nil {
+			opts.OnWait(st, now.Add(d), attempt)
+		}
+
+		if sleepErr := sleepFn(ctx, d); sleepErr != nil {
+			return Status{}, sleepErr
+		}
+
+		if inv, ok := g.(CacheInvalidator); ok {
+			inv.InvalidateCache()
+		}
+
+		st, err = g.CheckBeforeTurn(ctx, engineID, modelID)
+		if err == nil {
+			return st, nil
+		}
+		if IsWaitableExhaustion(err) {
+			consecutiveProbeErrs = 0
+			continue
+		}
+		if errors.Is(err, ErrQuotaProbeFailed) {
+			consecutiveProbeErrs++
+			if consecutiveProbeErrs > 5 {
+				return st, err
+			}
+			continue
+		}
+		return st, err
+	}
+}
