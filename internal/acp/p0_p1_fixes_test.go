@@ -3,6 +3,7 @@ package acp
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 
 	"github.com/AttODao/ace-lab/internal/config"
 	"github.com/AttODao/ace-lab/internal/db"
+	"github.com/AttODao/ace-lab/internal/knowledge"
 	"github.com/AttODao/ace-lab/internal/mcp"
 	"github.com/AttODao/ace-lab/internal/notify"
 	"github.com/AttODao/ace-lab/internal/policy"
@@ -1963,17 +1965,21 @@ drainPostReset:
 }
 
 type healthFakeDriver struct {
-	mu            sync.Mutex
-	clock         config.Clock
-	lastUsed      time.Time
-	alive         atomic.Bool
-	cfgOnExit     func()
-	sessionOnExit func()
-	acpSID        string
-	promptCalls   int
-	closeCalls    int
-	promptErr     error
-	promptResult  SessionPromptResult
+	mu             sync.Mutex
+	clock          config.Clock
+	lastUsed       time.Time
+	alive          atomic.Bool
+	cfgOnExit      func()
+	sessionOnExit  func()
+	acpSID         string
+	newCalls       int
+	loadCalls      int
+	lastNewParams  DriverSessionParams
+	lastLoadParams DriverSessionParams
+	promptCalls    int
+	closeCalls     int
+	promptErr      error
+	promptResult   SessionPromptResult
 }
 
 var _ driverHealthChecker = (*healthFakeDriver)(nil)
@@ -2008,6 +2014,8 @@ func (d *healthFakeDriver) Touch() {
 }
 func (d *healthFakeDriver) NewSession(_ context.Context, p DriverSessionParams) (string, error) {
 	d.mu.Lock()
+	d.newCalls++
+	d.lastNewParams = p
 	d.sessionOnExit = p.Callbacks.OnExit
 	sid := d.acpSID
 	d.mu.Unlock()
@@ -2015,6 +2023,8 @@ func (d *healthFakeDriver) NewSession(_ context.Context, p DriverSessionParams) 
 }
 func (d *healthFakeDriver) LoadSession(_ context.Context, p DriverSessionParams) (string, error) {
 	d.mu.Lock()
+	d.loadCalls++
+	d.lastLoadParams = p
 	d.sessionOnExit = p.Callbacks.OnExit
 	d.mu.Unlock()
 	return p.ProviderSessionID, nil
@@ -2330,7 +2340,8 @@ func TestWorkersUpdatedBroadcastsOnLifecycleTransitions(t *testing.T) {
 		t.Fatalf("ensureDriver workers_updated = %v, want %v", got, wantSpawn)
 	}
 
-	// 2. SetMaxWarmWorkers lowering cap triggers evictLRUWithReserve and broadcasts once.
+	// 2. SetMaxWarmWorkers lowering cap below active warm count evicts 1 idle worker and emits workers_updated
+	// with the updated warm and max_warm counts.
 	mgr.SetMaxWarmWorkers(2)
 	if got := mgr.ActiveWarmWorkers(); got != 2 {
 		t.Fatalf("ActiveWarmWorkers after SetMaxWarmWorkers(2) = %d, want 2", got)
@@ -2339,14 +2350,29 @@ func TestWorkersUpdatedBroadcastsOnLifecycleTransitions(t *testing.T) {
 		t.Fatalf("SetMaxWarmWorkers(2) workers_updated = %v, want [{\"max_warm\":2,\"warm\":2}]", got)
 	}
 
-	// Raising SetMaxWarmWorkers with 0 evictions broadcasts updated max_warm; same value broadcasts nothing.
+	// Increasing or changing SetMaxWarmWorkers without evicting any worker must NOT emit a redundant
+	// workers_updated event (letting settings_updated carry the cap change).
 	mgr.SetMaxWarmWorkers(4)
-	if got := drainWorkersUpdatedPayloads(t, sub); !reflect.DeepEqual(got, []string{`{"max_warm":4,"warm":2}`}) {
-		t.Fatalf("SetMaxWarmWorkers(4) workers_updated = %v, want [{\"max_warm\":4,\"warm\":2}]", got)
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("increasing SetMaxWarmWorkers(4) without eviction emitted redundant workers_updated: %v", got)
+	}
+	mgr.SetMaxWarmWorkers(3)
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("changing SetMaxWarmWorkers(3) without eviction emitted redundant workers_updated: %v", got)
+	}
+	mgr.SetMaxWarmWorkers(4)
+	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
+		t.Fatalf("increasing SetMaxWarmWorkers(4) without eviction emitted redundant workers_updated: %v", got)
 	}
 	mgr.SetMaxWarmWorkers(4)
 	if got := drainWorkersUpdatedPayloads(t, sub); len(got) != 0 {
 		t.Fatalf("no-op SetMaxWarmWorkers(4) emitted unexpected workers_updated: %v", got)
+	}
+	mgr.mu.Lock()
+	gotMaxWarm := mgr.maxWarm
+	mgr.mu.Unlock()
+	if gotMaxWarm != 4 || mgr.ActiveWarmWorkers() != 2 {
+		t.Fatalf("after non-evicting cap changes: maxWarm=%d warm=%d, want 4 and 2", gotMaxWarm, mgr.ActiveWarmWorkers())
 	}
 
 	// Direct evictLRUWithReserve evicting 1 idle worker broadcasts exact remaining warm count.
@@ -2726,5 +2752,757 @@ func TestIPCAuthBeforeActivityKeepaliveAndOversizedBody413(t *testing.T) {
 	if !gotAct.Equal(t1) || !gotUsed.Equal(t1) || gotTouch <= baseTouch || gotNotify <= baseNotify {
 		t.Fatalf("valid authenticated ping did not advance activity: got (lastAct=%v, lastUsed=%v, touch=%d, notify=%d), want %v",
 			gotAct, gotUsed, gotTouch, gotNotify, t1)
+	}
+}
+
+// P1-1: Mid-turn hook steer between "word1" and "word2" followed by a post-turn safety-net steer
+// follow-up streaming "word3" preserves BOTH "\n\n" separators, maintains exact UTF-16 TextOffset/TextLen
+// across tx-1/st-1/tx-2/st-2/tx-3, and emits a safety-net separator text_delta with a non-empty StepID
+// that does not collide with the follow-up "word3" StepID.
+func TestP1_1MidTurnHookSteerAndSafetyNetFollowUpSeparatorsAndStepIDs(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	steerDir := filepath.Join(runtimeDir, "steer")
+
+	type textDeltaExpect struct {
+		text       string
+		stepID     string
+		textOffset int
+	}
+
+	drainTextDeltas := func(t *testing.T, sub *notify.Subscription) []textDeltaExpect {
+		t.Helper()
+		var got []textDeltaExpect
+		for {
+			select {
+			case ev := <-sub.C():
+				if ev.Kind != "stream_delta" {
+					continue
+				}
+				var dp StreamDeltaPayload
+				if jerr := json.Unmarshal([]byte(ev.Payload), &dp); jerr != nil {
+					t.Fatalf("unmarshal stream_delta %q: %v", ev.Payload, jerr)
+				}
+				if dp.DeltaKind == "text_delta" {
+					got = append(got, textDeltaExpect{
+						text:       dp.Text,
+						stepID:     dp.StepID,
+						textOffset: dp.TextOffset,
+					})
+				}
+			default:
+				return got
+			}
+		}
+	}
+
+	t.Run("hook_steer_between_word1_word2_then_safety_net_word3", func(t *testing.T) {
+		bus := notify.NewEventBus(64)
+		sub := bus.Subscribe(64)
+		defer sub.Close()
+
+		const sid = "s-p1-1-word123"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		var mgr *WorkerManager
+		var drv *funcDriver
+		var followPrompt string
+		drv = &funcDriver{
+			clock: fc,
+			onPrompt: func(pctx context.Context, acpSID string, blocks []PromptContentBlock, call int) (SessionPromptResult, error) {
+				switch call {
+				case 1:
+					drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "word1"})
+					mgr.RecordMidTurnSteer(sid, "hook steer")
+					mgr.RecordSteerDrained(sid, "hook steer")
+					drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "word2"})
+					if err := EnqueueSteer(pctx, steerDir, acpSID, "safety-net steer"); err != nil {
+						return SessionPromptResult{}, err
+					}
+					return SessionPromptResult{Text: "word1word2", StopReason: "end_turn"}, nil
+				case 2:
+					if len(blocks) > 0 {
+						followPrompt = blocks[0].Text
+					}
+					drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "word3"})
+					return SessionPromptResult{Text: "word3", StopReason: "end_turn"}, nil
+				default:
+					return SessionPromptResult{}, fmt.Errorf("unexpected prompt call %d", call)
+				}
+			},
+		}
+
+		mgr = NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithEventBus(bus),
+			WithClock(fc),
+			WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+			ModelID:      "m1",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			SteerDir:     steerDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "start"})
+		if err != nil {
+			t.Fatalf("RunTurn(%s): %v", sid, err)
+		}
+		drv.mu.Lock()
+		calls := drv.promptCalls
+		drv.mu.Unlock()
+		if calls != 2 {
+			t.Fatalf("promptCalls = %d, want 2", calls)
+		}
+		if followPrompt != "[User mid-turn steer]: safety-net steer" {
+			t.Fatalf("follow-up prompt = %q, want %q", followPrompt, "[User mid-turn steer]: safety-net steer")
+		}
+
+		const wantText = "word1\n\nword2\n\nword3"
+		if res.AssistantText != wantText {
+			t.Fatalf("res.AssistantText = %q, want %q", res.AssistantText, wantText)
+		}
+		if res.Trace == nil || res.Trace.Text != wantText {
+			t.Fatalf("res.Trace = %+v, want Text=%q", res.Trace, wantText)
+		}
+
+		wantSteps := []TurnStepTrace{
+			{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: utf16Len("word1")},
+			{Kind: "steer", ID: "st-1", Text: "hook steer", TextOffset: utf16Len("word1")},
+			{Kind: "text", ID: "tx-2", TextOffset: utf16Len("word1"), TextLen: utf16Len("\n\nword2\n\n")},
+			{Kind: "steer", ID: "st-2", Text: "safety-net steer", TextOffset: utf16Len("word1\n\nword2\n\n")},
+			{Kind: "text", ID: "tx-3", TextOffset: utf16Len("word1\n\nword2\n\n"), TextLen: utf16Len("word3")},
+		}
+		if !reflect.DeepEqual(res.Trace.Steps, wantSteps) {
+			t.Fatalf("res.Trace.Steps = %+v, want %+v", res.Trace.Steps, wantSteps)
+		}
+
+		gotTextDeltas := drainTextDeltas(t, sub)
+		wantTextDeltas := []textDeltaExpect{
+			{text: "word1", stepID: "tx-1", textOffset: 0},
+			{text: "\n\nword2", stepID: "tx-2", textOffset: utf16Len("word1")},
+			{text: "\n\n", stepID: "tx-2", textOffset: utf16Len("word1")},
+			{text: "word3", stepID: "tx-3", textOffset: utf16Len("word1\n\nword2\n\n")},
+		}
+		if !reflect.DeepEqual(gotTextDeltas, wantTextDeltas) {
+			t.Fatalf("emitted text_delta payloads = %+v, want %+v", gotTextDeltas, wantTextDeltas)
+		}
+		sepDelta := gotTextDeltas[2]
+		word3Delta := gotTextDeltas[3]
+		if sepDelta.text != "\n\n" || sepDelta.stepID == "" {
+			t.Fatalf("safety-net separator text_delta = %+v, want non-empty StepID", sepDelta)
+		}
+		if word3Delta.text != "word3" || word3Delta.stepID == "" {
+			t.Fatalf("follow-up word3 text_delta = %+v, want non-empty StepID", word3Delta)
+		}
+		if sepDelta.stepID == word3Delta.stepID {
+			t.Fatalf("safety-net separator StepID %q must not collide with follow-up word3 StepID %q", sepDelta.stepID, word3Delta.stepID)
+		}
+
+		qPath, _ := steerPaths(steerDir, res.ACPSessionID)
+		if _, serr := os.Stat(qPath); !errors.Is(serr, os.ErrNotExist) {
+			t.Fatalf("safety-net .queue %s was not removed (stat err=%v)", qPath, serr)
+		}
+	})
+
+	t.Run("tool_before_safety_net_separator_allocates_distinct_step_id_with_utf16_offsets", func(t *testing.T) {
+		bus := notify.NewEventBus(64)
+		sub := bus.Subscribe(64)
+		defer sub.Close()
+
+		const sid = "s-p1-1-tool-sep"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		var drv *funcDriver
+		drv = &funcDriver{
+			clock: fc,
+			onPrompt: func(pctx context.Context, acpSID string, _ []PromptContentBlock, call int) (SessionPromptResult, error) {
+				switch call {
+				case 1:
+					drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "w1🚀"})
+					drv.emitUpdate(UpdateEvent{
+						SessionID:  acpSID,
+						Kind:       "tool_call",
+						ToolCallID: "tl-1",
+						ToolName:   "ace_read",
+						ToolKind:   "read",
+						Status:     "completed",
+					})
+					if err := EnqueueSteer(pctx, steerDir, acpSID, "follow after tool"); err != nil {
+						return SessionPromptResult{}, err
+					}
+					return SessionPromptResult{Text: "w1🚀", ToolCalls: 1, StopReason: "end_turn"}, nil
+				case 2:
+					drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "w3🎉"})
+					return SessionPromptResult{Text: "w3🎉", StopReason: "end_turn"}, nil
+				default:
+					return SessionPromptResult{}, fmt.Errorf("unexpected prompt call %d", call)
+				}
+			},
+		}
+
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithEventBus(bus),
+			WithClock(fc),
+			WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+			ModelID:      "m1",
+			Profile:      defaultProfile(),
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+			SteerDir:     steerDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "start"})
+		if err != nil {
+			t.Fatalf("RunTurn(%s): %v", sid, err)
+		}
+		const wantText = "w1🚀\n\nw3🎉"
+		if res.AssistantText != wantText || res.Trace == nil || res.Trace.Text != wantText {
+			t.Fatalf("result text = (assistant=%q, trace=%+v), want %q", res.AssistantText, res.Trace, wantText)
+		}
+		wantSteps := []TurnStepTrace{
+			{Kind: "text", ID: "tx-1", TextOffset: 0, TextLen: utf16Len("w1🚀")},
+			{Kind: "tool", ID: "tl-1"},
+			{Kind: "text", ID: "tx-2", TextOffset: utf16Len("w1🚀"), TextLen: utf16Len("\n\n")},
+			{Kind: "steer", ID: "st-1", Text: "follow after tool", TextOffset: utf16Len("w1🚀\n\n")},
+			{Kind: "text", ID: "tx-3", TextOffset: utf16Len("w1🚀\n\n"), TextLen: utf16Len("w3🎉")},
+		}
+		if !reflect.DeepEqual(res.Trace.Steps, wantSteps) {
+			t.Fatalf("res.Trace.Steps = %+v, want %+v", res.Trace.Steps, wantSteps)
+		}
+		gotTextDeltas := drainTextDeltas(t, sub)
+		wantTextDeltas := []textDeltaExpect{
+			{text: "w1🚀", stepID: "tx-1", textOffset: 0},
+			{text: "\n\n", stepID: "tx-2", textOffset: 4},
+			{text: "w3🎉", stepID: "tx-3", textOffset: 6},
+		}
+		if !reflect.DeepEqual(gotTextDeltas, wantTextDeltas) {
+			t.Fatalf("emitted text_delta payloads = %+v, want %+v", gotTextDeltas, wantTextDeltas)
+		}
+		if gotTextDeltas[1].stepID == "" || gotTextDeltas[1].stepID == gotTextDeltas[2].stepID {
+			t.Fatalf("safety-net separator StepID %q collided with follow-up StepID %q", gotTextDeltas[1].stepID, gotTextDeltas[2].stepID)
+		}
+	})
+}
+
+// P1-2: PostResponse middleware rewriting non-empty streamed text to "" clears TurnResult.Trace.Text
+// to "" and strips all kind:"text" steps (while preserving non-text steps with clamped offsets).
+func TestP1_2PostResponseRewriteToEmptyClearsTraceTextAndStripsTextSteps(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 13, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+
+	t.Run("mixed_steps_clears_trace_text_and_strips_all_text_steps", func(t *testing.T) {
+		const sid = "s-p1-2-empty-mixed"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		var mgr *WorkerManager
+		var drv *funcDriver
+		drv = &funcDriver{
+			clock: fc,
+			onPrompt: func(_ context.Context, acpSID string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_thought_chunk", Reasoning: "analyzing"})
+				fc.Advance(25 * time.Millisecond)
+				drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "Streamed part one"})
+				drv.emitUpdate(UpdateEvent{
+					SessionID:  acpSID,
+					Kind:       "tool_call",
+					ToolCallID: "tl-1",
+					ToolName:   "ace_read",
+					ToolKind:   "read",
+					Status:     "completed",
+				})
+				mgr.RecordMidTurnSteer(sid, "redirect note")
+				drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "Streamed part two"})
+				return SessionPromptResult{
+					Text:       "Streamed part oneStreamed part two",
+					ToolCalls:  1,
+					StopReason: "end_turn",
+				}, nil
+			},
+		}
+
+		var mwInput string
+		mwClear := &funcMiddleware{
+			id: "clear-postresp",
+			postResponse: func(_ context.Context, _ MiddlewareContext, resp string) (string, error) {
+				mwInput = resp
+				return "", nil
+			},
+		}
+		prof := defaultProfile()
+		prof.WorkflowPolicy.Middleware = []string{"clear-postresp"}
+
+		mgr = NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithMiddlewareChain(NewMiddlewareChain(mwClear)),
+			WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub"},
+			ModelID:      "m1",
+			Profile:      prof,
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "redact response"})
+		if err != nil {
+			t.Fatalf("RunTurn(%s): %v", sid, err)
+		}
+		if mwInput != "Streamed part one\n\nStreamed part two" {
+			t.Fatalf("PostResponse input = %q, want %q", mwInput, "Streamed part one\n\nStreamed part two")
+		}
+		if res.AssistantText != "" || res.Trace == nil || res.Trace.Text != "" {
+			t.Fatalf("empty rewrite result = (assistant=%q, trace=%+v), want empty text", res.AssistantText, res.Trace)
+		}
+		wantSteps := []TurnStepTrace{
+			{Kind: "thinking", ID: "th-1", Text: "analyzing", ThinkingMS: 25},
+			{Kind: "tool", ID: "tl-1"},
+			{Kind: "steer", ID: "st-1", Text: "redirect note", TextOffset: 0},
+		}
+		if !reflect.DeepEqual(res.Trace.Steps, wantSteps) {
+			t.Fatalf("res.Trace.Steps = %+v, want %+v", res.Trace.Steps, wantSteps)
+		}
+		for _, step := range res.Trace.Steps {
+			if step.Kind == "text" {
+				t.Fatalf("found leftover text step after empty PostResponse rewrite: %+v", step)
+			}
+		}
+	})
+
+	t.Run("text_only_clears_trace_text_and_leaves_zero_steps", func(t *testing.T) {
+		const sid = "s-p1-2-empty-text-only"
+		seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+		var drv *funcDriver
+		drv = &funcDriver{
+			clock: fc,
+			onPrompt: func(_ context.Context, acpSID string, _ []PromptContentBlock, _ int) (SessionPromptResult, error) {
+				drv.emitUpdate(UpdateEvent{SessionID: acpSID, Kind: "agent_message_chunk", Text: "Only streamed text"})
+				return SessionPromptResult{Text: "Only streamed text", StopReason: "end_turn"}, nil
+			},
+		}
+		mwClear := &funcMiddleware{
+			id: "clear-postresp-only",
+			postResponse: func(_ context.Context, _ MiddlewareContext, _ string) (string, error) {
+				return "", nil
+			},
+		}
+		prof := defaultProfile()
+		prof.WorkflowPolicy.Middleware = []string{"clear-postresp-only"}
+
+		mgr := NewWorkerManager(
+			WithStore(store),
+			WithBlobStore(bs),
+			WithClock(fc),
+			WithMiddlewareChain(NewMiddlewareChain(mwClear)),
+			WithDriverFactory("stub", func(_ context.Context, _ SessionConfig, _ DriverLimits) (EngineDriver, error) {
+				return drv, nil
+			}),
+		)
+		if err := mgr.RegisterSession(SessionConfig{
+			SessionID:    sid,
+			EngineID:     "eng-stub",
+			EngineSpec:   config.EngineSpec{Kind: "stub"},
+			ModelID:      "m1",
+			Profile:      prof,
+			WorktreePath: worktree,
+			RuntimeDir:   runtimeDir,
+		}); err != nil {
+			t.Fatalf("RegisterSession(%s): %v", sid, err)
+		}
+
+		res, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "redact all"})
+		if err != nil {
+			t.Fatalf("RunTurn(%s): %v", sid, err)
+		}
+		if res.AssistantText != "" || res.Trace == nil || res.Trace.Text != "" {
+			t.Fatalf("empty rewrite result = (assistant=%q, trace=%+v), want empty text", res.AssistantText, res.Trace)
+		}
+		if len(res.Trace.Steps) != 0 {
+			t.Fatalf("res.Trace.Steps = %+v, want 0 steps after stripping all text steps", res.Trace.Steps)
+		}
+	})
+}
+
+// P1-3: 2-strike ErrEmptySuccess exhaustion detaches and closes the poisoned driver and emits
+// workers_updated ending with warm=0.
+func TestP1_3EmptySuccessTwoStrikeExhaustionDetachesClosesAndBroadcastsWarmZero(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 14, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	steerDir := filepath.Join(runtimeDir, "steer")
+	bus := notify.NewEventBus(64)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	const sid = "s-p1-3-empty-exhaust"
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+	if _, err := store.Writer().ExecContext(ctx,
+		`UPDATE sessions SET attention_state = 'running' WHERE id = ?;`, sid,
+	); err != nil {
+		t.Fatalf("mark session running: %v", err)
+	}
+
+	var spawnedMu sync.Mutex
+	var spawned []*healthFakeDriver
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(fc),
+		WithManagerLimits(3, 5*time.Minute, 30*time.Second, time.Second, time.Second),
+		WithDriverFactory("stub", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			spawnedMu.Lock()
+			idx := len(spawned) + 1
+			d := newHealthFakeDriver(fc, cfg, fmt.Sprintf("empty-acp-%d", idx))
+			d.promptResult = SessionPromptResult{Text: "", ToolCalls: 0, StopReason: "end_turn"}
+			spawned = append(spawned, d)
+			spawnedMu.Unlock()
+			return d, nil
+		}),
+	)
+
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:    sid,
+		EngineID:     "eng-stub",
+		EngineSpec:   config.EngineSpec{Kind: "stub", SupportsMidTurnSteer: true},
+		ModelID:      "m1",
+		Profile:      defaultProfile(),
+		WorktreePath: worktree,
+		RuntimeDir:   runtimeDir,
+		SteerDir:     steerDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(%s): %v", sid, err)
+	}
+
+	_, err := mgr.RunTurn(ctx, TurnRequest{SessionID: sid, TurnSeq: 1, UserPrompt: "return empty twice"})
+	if !errors.Is(err, ErrRetryLimitReached) || !errors.Is(err, ErrEmptySuccess) {
+		t.Fatalf("RunTurn err = %v, want wrapping both ErrRetryLimitReached and ErrEmptySuccess", err)
+	}
+
+	spawnedMu.Lock()
+	gotSpawned := append([]*healthFakeDriver(nil), spawned...)
+	spawnedMu.Unlock()
+	if len(gotSpawned) != 2 {
+		t.Fatalf("spawned drivers = %d, want 2 (initial + 1 retry)", len(gotSpawned))
+	}
+	for i, d := range gotSpawned {
+		d.mu.Lock()
+		pCalls, cCalls := d.promptCalls, d.closeCalls
+		d.mu.Unlock()
+		if pCalls != 1 || cCalls != 1 || d.Alive() {
+			t.Fatalf("driver[%d] = (promptCalls=%d, closeCalls=%d, alive=%v), want (1, 1, false)", i, pCalls, cCalls, d.Alive())
+		}
+	}
+
+	ms, merr := mgr.getSession(sid)
+	if merr != nil {
+		t.Fatalf("getSession(%s): %v", sid, merr)
+	}
+	ms.mu.Lock()
+	remDrv := ms.driver
+	remSID := ms.acpSessionID
+	remSHA := ms.frozenPrefixSHA256
+	ms.mu.Unlock()
+	if remDrv != nil || remSID != "" || remSHA != "" {
+		t.Fatalf("managedSession after 2-strike exhaustion = (driver=%v, acpSID=%q, sha=%q), want all cleared", remDrv, remSID, remSHA)
+	}
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers() after 2-strike exhaustion = %d, want 0", got)
+	}
+
+	wantPayloads := []string{
+		`{"max_warm":3,"warm":1}`,
+		`{"max_warm":3,"warm":0}`,
+		`{"max_warm":3,"warm":1}`,
+		`{"max_warm":3,"warm":0}`,
+	}
+	gotPayloads := drainWorkersUpdatedPayloads(t, sub)
+	if !reflect.DeepEqual(gotPayloads, wantPayloads) {
+		t.Fatalf("workers_updated payloads = %v, want %v", gotPayloads, wantPayloads)
+	}
+	var lastPayload struct {
+		Warm    int `json:"warm"`
+		MaxWarm int `json:"max_warm"`
+	}
+	if jerr := json.Unmarshal([]byte(gotPayloads[len(gotPayloads)-1]), &lastPayload); jerr != nil {
+		t.Fatalf("unmarshal final workers_updated payload: %v", jerr)
+	}
+	if lastPayload.Warm != 0 || lastPayload.MaxWarm != 3 {
+		t.Fatalf("final workers_updated = %+v, want {Warm:0 MaxWarm:3}", lastPayload)
+	}
+
+	var dbState string
+	var dbRef, dbSHA sql.NullString
+	if qerr := store.Reader().QueryRowContext(ctx,
+		`SELECT attention_state, acp_session_ref, frozen_prefix_sha256 FROM sessions WHERE id = ?;`, sid,
+	).Scan(&dbState, &dbRef, &dbSHA); qerr != nil {
+		t.Fatalf("query sessions row: %v", qerr)
+	}
+	if dbState != "errored" || dbRef.Valid || dbSHA.Valid {
+		t.Fatalf("DB row after 2-strike exhaustion = (state=%q, refValid=%v, shaValid=%v), want (errored, false, false)", dbState, dbRef.Valid, dbSHA.Valid)
+	}
+}
+
+// P1-4: Idle worker OnExit on a SupportsSessionLoad engine followed by RegisterSession + RunTurn
+// preserves StaticPrefix and knowledgeTracker, and resumes via LoadSession (not NewSession).
+func TestP1_4IdleOnExitSupportsSessionLoadPreservesPrefixTrackerAndResumes(t *testing.T) {
+	ctx := context.Background()
+	base, runtimeDir, worktree := newIsolatedEnv(t)
+	fc := config.NewFakeClock(time.Date(2026, 12, 1, 15, 0, 0, 0, time.UTC))
+	store, bs := openACPStore(t, base, fc)
+	bus := notify.NewEventBus(64)
+	sub := bus.Subscribe(64)
+	defer sub.Close()
+
+	const (
+		sid           = "s-p1-4-load-resume"
+		origPrefix    = "frozen-static-prefix-v1"
+		driftedPrefix = "drifted-static-prefix-v2"
+	)
+	seedSessionRow(t, store, sid, worktree, fc.Now().Unix())
+
+	rules := []knowledge.RuleDoc{
+		{
+			Name:  "go-errors",
+			Paths: []string{"**/*.go"},
+			Body:  "Never discard Go errors.",
+		},
+	}
+
+	var spawnedMu sync.Mutex
+	var spawned []*healthFakeDriver
+	mgr := NewWorkerManager(
+		WithStore(store),
+		WithBlobStore(bs),
+		WithEventBus(bus),
+		WithClock(fc),
+		WithManagerLimits(3, 5*time.Minute, 30*time.Second, time.Second, time.Second),
+		WithDriverFactory("stub", func(_ context.Context, cfg SessionConfig, _ DriverLimits) (EngineDriver, error) {
+			spawnedMu.Lock()
+			idx := len(spawned) + 1
+			d := newHealthFakeDriver(fc, cfg, fmt.Sprintf("load-acp-%d", idx))
+			spawned = append(spawned, d)
+			spawnedMu.Unlock()
+			return d, nil
+		}),
+	)
+
+	drainWorkersOnly := func() ([]string, int) {
+		t.Helper()
+		var workers []string
+		stateDeltas := 0
+		for {
+			select {
+			case ev := <-sub.C():
+				switch ev.Kind {
+				case "stream_delta":
+					continue
+				case "state_delta":
+					stateDeltas++
+				case "workers_updated":
+					workers = append(workers, ev.Payload)
+				default:
+					t.Fatalf("unexpected bus event: %+v", ev)
+				}
+			default:
+				return workers, stateDeltas
+			}
+		}
+	}
+
+	prof := defaultProfile()
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:      sid,
+		EngineID:       "eng-stub",
+		EngineSpec:     config.EngineSpec{Kind: "stub", SupportsSessionLoad: true},
+		ModelID:        "m1",
+		Profile:        prof,
+		WorktreePath:   worktree,
+		StaticPrefix:   origPrefix,
+		KnowledgeRules: rules,
+		RuntimeDir:     runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(initial): %v", err)
+	}
+
+	res1, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:    sid,
+		TurnSeq:      1,
+		UserPrompt:   "first turn",
+		TouchedPaths: []string{"internal/app.go"},
+	})
+	if err != nil {
+		t.Fatalf("RunTurn 1: %v", err)
+	}
+	if res1.ACPSessionID != "load-acp-1" {
+		t.Fatalf("Turn 1 ACPSessionID = %q, want %q", res1.ACPSessionID, "load-acp-1")
+	}
+	if !res1.StateDeltaAppended || !strings.Contains(res1.PromptSent, "Never discard Go errors.") {
+		t.Fatalf("Turn 1 did not fire path-gated knowledge rule: appended=%v prompt=%q", res1.StateDeltaAppended, res1.PromptSent)
+	}
+	w1, sd1 := drainWorkersOnly()
+	if !reflect.DeepEqual(w1, []string{`{"max_warm":3,"warm":1}`}) || sd1 != 1 {
+		t.Fatalf("Turn 1 events = (workers=%v, stateDeltas=%d), want ([{\"max_warm\":3,\"warm\":1}], 1)", w1, sd1)
+	}
+
+	spawnedMu.Lock()
+	if len(spawned) != 1 {
+		spawnedMu.Unlock()
+		t.Fatalf("spawned count after turn 1 = %d, want 1", len(spawned))
+	}
+	drv1 := spawned[0]
+	spawnedMu.Unlock()
+	drv1.mu.Lock()
+	drv1New, drv1Load, drv1Prefix := drv1.newCalls, drv1.loadCalls, drv1.lastNewParams.StaticPrefix
+	drv1.mu.Unlock()
+	if drv1New != 1 || drv1Load != 0 || drv1Prefix != origPrefix {
+		t.Fatalf("drv1 session params = (new=%d, load=%d, prefix=%q), want (1, 0, %q)", drv1New, drv1Load, drv1Prefix, origPrefix)
+	}
+
+	ms, err := mgr.getSession(sid)
+	if err != nil {
+		t.Fatalf("getSession(%s): %v", sid, err)
+	}
+	ms.mu.Lock()
+	origTracker := ms.knowledgeTracker
+	ms.mu.Unlock()
+	if origTracker == nil {
+		t.Fatal("origTracker is nil, want initialized SessionKnowledgeTracker")
+	}
+
+	// Simulate idle worker process exit on a SupportsSessionLoad engine.
+	drv1.alive.Store(false)
+	drv1.fireOnExit()
+
+	if got := mgr.ActiveWarmWorkers(); got != 0 {
+		t.Fatalf("ActiveWarmWorkers() after OnExit = %d, want 0", got)
+	}
+	wExit, sdExit := drainWorkersOnly()
+	if !reflect.DeepEqual(wExit, []string{`{"max_warm":3,"warm":0}`}) || sdExit != 0 {
+		t.Fatalf("OnExit events = (workers=%v, stateDeltas=%d), want ([{\"max_warm\":3,\"warm\":0}], 0)", wExit, sdExit)
+	}
+	ms.mu.Lock()
+	postExitDrv := ms.driver
+	postExitACPSID := ms.acpSessionID
+	ms.mu.Unlock()
+	if postExitDrv != nil || postExitACPSID != "load-acp-1" {
+		t.Fatalf("post-OnExit state = (driver=%v, acpSessionID=%q), want (nil, \"load-acp-1\")", postExitDrv, postExitACPSID)
+	}
+
+	// Re-register session with a drifted StaticPrefix and empty ACPSessionRef; preserved acpSessionID
+	// must keep both the frozen StaticPrefix and the existing knowledgeTracker intact.
+	if err := mgr.RegisterSession(SessionConfig{
+		SessionID:      sid,
+		EngineID:       "eng-stub",
+		EngineSpec:     config.EngineSpec{Kind: "stub", SupportsSessionLoad: true},
+		ModelID:        "m1",
+		Profile:        prof,
+		WorktreePath:   worktree,
+		StaticPrefix:   driftedPrefix,
+		KnowledgeRules: rules,
+		RuntimeDir:     runtimeDir,
+	}); err != nil {
+		t.Fatalf("RegisterSession(post-OnExit): %v", err)
+	}
+
+	ms.mu.Lock()
+	preservedPrefix := ms.cfg.StaticPrefix
+	preservedTracker := ms.knowledgeTracker
+	preservedACPSID := ms.acpSessionID
+	ms.mu.Unlock()
+	if preservedPrefix != origPrefix {
+		t.Fatalf("StaticPrefix after RegisterSession = %q, want preserved %q", preservedPrefix, origPrefix)
+	}
+	if preservedTracker != origTracker {
+		t.Fatalf("knowledgeTracker pointer changed across OnExit + RegisterSession (was reset)")
+	}
+	if preservedACPSID != "load-acp-1" {
+		t.Fatalf("acpSessionID after RegisterSession = %q, want %q", preservedACPSID, "load-acp-1")
+	}
+
+	// Subsequent RunTurn must resume via LoadSession with preserved StaticPrefix and without re-firing rules.
+	res2, err := mgr.RunTurn(ctx, TurnRequest{
+		SessionID:    sid,
+		TurnSeq:      2,
+		UserPrompt:   "second turn",
+		TouchedPaths: []string{"internal/other.go"},
+	})
+	if err != nil {
+		t.Fatalf("RunTurn 2: %v", err)
+	}
+	spawnedMu.Lock()
+	if len(spawned) != 2 {
+		spawnedMu.Unlock()
+		t.Fatalf("spawned count after turn 2 = %d, want 2", len(spawned))
+	}
+	drv2 := spawned[1]
+	spawnedMu.Unlock()
+
+	drv2.mu.Lock()
+	drv2New := drv2.newCalls
+	drv2Load := drv2.loadCalls
+	drv2LoadSID := drv2.lastLoadParams.ProviderSessionID
+	drv2LoadPrefix := drv2.lastLoadParams.StaticPrefix
+	drv2.mu.Unlock()
+	if drv2Load != 1 || drv2New != 0 {
+		t.Fatalf("drv2 session lifecycle = (loadCalls=%d, newCalls=%d), want (1, 0)", drv2Load, drv2New)
+	}
+	if drv2LoadSID != "load-acp-1" || drv2LoadPrefix != origPrefix {
+		t.Fatalf("drv2 LoadSession params = (providerSID=%q, staticPrefix=%q), want (%q, %q)", drv2LoadSID, drv2LoadPrefix, "load-acp-1", origPrefix)
+	}
+	if res2.ACPSessionID != "load-acp-1" {
+		t.Fatalf("Turn 2 ACPSessionID = %q, want %q", res2.ACPSessionID, "load-acp-1")
+	}
+	if res2.FrozenPrefixSHA256 != res1.FrozenPrefixSHA256 {
+		t.Fatalf("Turn 2 FrozenPrefixSHA256 = %q, want unchanged %q", res2.FrozenPrefixSHA256, res1.FrozenPrefixSHA256)
+	}
+	if res2.StateDeltaAppended || strings.Contains(res2.PromptSent, "Never discard Go errors.") {
+		t.Fatalf("Turn 2 unexpectedly re-fired knowledge rule (tracker not preserved): appended=%v prompt=%q", res2.StateDeltaAppended, res2.PromptSent)
+	}
+	w2, sd2 := drainWorkersOnly()
+	if !reflect.DeepEqual(w2, []string{`{"max_warm":3,"warm":1}`}) || sd2 != 0 {
+		t.Fatalf("Turn 2 events = (workers=%v, stateDeltas=%d), want ([{\"max_warm\":3,\"warm\":1}], 0)", w2, sd2)
+	}
+	ms.mu.Lock()
+	afterTurn2Tracker := ms.knowledgeTracker
+	ms.mu.Unlock()
+	if afterTurn2Tracker != origTracker {
+		t.Fatalf("knowledgeTracker pointer changed after Turn 2")
 	}
 }

@@ -225,13 +225,20 @@ func newFlowSessionSyncFixture(t *testing.T, driver *flowSyncStubDriver) (*daemo
 
 func querySessionAttentionState(t *testing.T, store *db.Store, sessionID string) string {
 	t.Helper()
-	var state string
-	if err := store.Reader().QueryRow(
-		`SELECT attention_state FROM sessions WHERE id = ?;`, sessionID,
-	).Scan(&state); err != nil {
-		t.Fatalf("query attention_state for %s: %v", sessionID, err)
-	}
+	state, _ := querySessionAttentionStateAndSummary(t, store, sessionID)
 	return state
+}
+
+func querySessionAttentionStateAndSummary(t *testing.T, store *db.Store, sessionID string) (string, sql.NullString) {
+	t.Helper()
+	var state string
+	var summary sql.NullString
+	if err := store.Reader().QueryRow(
+		`SELECT attention_state, attention_summary FROM sessions WHERE id = ?;`, sessionID,
+	).Scan(&state, &summary); err != nil {
+		t.Fatalf("query attention_state/attention_summary for %s: %v", sessionID, err)
+	}
+	return state, summary
 }
 
 func decodeFlowReason(t *testing.T, payload string) string {
@@ -246,8 +253,9 @@ func decodeFlowReason(t *testing.T, payload string) string {
 }
 
 type observedFlowLifecycleEvent struct {
-	ev      notify.Event
-	dbState string
+	ev        notify.Event
+	dbState   string
+	dbSummary sql.NullString
 }
 
 func startFlowLifecycleObserver(t *testing.T, bus *notify.EventBus, store *db.Store, sid string, proceed chan struct{}) (*notify.Subscription, func() []observedFlowLifecycleEvent) {
@@ -269,13 +277,14 @@ func startFlowLifecycleObserver(t *testing.T, bus *notify.EventBus, store *db.St
 				continue
 			}
 			var state string
+			var summary sql.NullString
 			if qerr := store.Reader().QueryRow(
-				`SELECT attention_state FROM sessions WHERE id = ?;`, sid,
-			).Scan(&state); qerr != nil {
-				t.Errorf("observer query attention_state on %s: %v", ev.Kind, qerr)
+				`SELECT attention_state, attention_summary FROM sessions WHERE id = ?;`, sid,
+			).Scan(&state, &summary); qerr != nil {
+				t.Errorf("observer query attention_state/attention_summary on %s: %v", ev.Kind, qerr)
 			}
 			mu.Lock()
-			observed = append(observed, observedFlowLifecycleEvent{ev: ev, dbState: state})
+			observed = append(observed, observedFlowLifecycleEvent{ev: ev, dbState: state, dbSummary: summary})
 			mu.Unlock()
 			if ev.Kind == "session_updated" && ev.Payload == `{"reason":"flow_running"}` {
 				runningOnce.Do(func() { close(proceed) })
@@ -460,6 +469,145 @@ func TestDaemonFlowAgentRunnerSessionSyncAndB5Ordering(t *testing.T) {
 		}
 		if finalState := querySessionAttentionState(t, store, sid); finalState != "errored" {
 			t.Fatalf("final attention_state = %q, want \"errored\"", finalState)
+		}
+	})
+
+	t.Run("subsequent_success_clears_prior_errored_attention_summary", func(t *testing.T) {
+		ctx := context.Background()
+		proceedFail := make(chan struct{})
+		wantErr := errors.New("simulated flow failure before recovery")
+		driver := &flowSyncStubDriver{
+			promptErr: wantErr,
+			proceed:   proceedFail,
+		}
+		runner, store, bus, worktreeDir := newFlowSessionSyncFixture(t, driver)
+
+		const sid = "flow-sync-recover-errored-1"
+		subFail, finishFail := startFlowLifecycleObserver(t, bus, store, sid, proceedFail)
+		defer subFail.Close()
+
+		if _, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+			SessionID:    sid,
+			WorktreePath: worktreeDir,
+			Attempt:      0,
+			Prompt:       "Initial failing attempt",
+		}); err == nil || !errors.Is(err, wantErr) {
+			t.Fatalf("initial RunAgentNode err = %v, want wrapping %v", err, wantErr)
+		}
+		gotFail := finishFail()
+		if len(gotFail) != 2 || gotFail[1].ev.Kind != "error" || gotFail[1].dbState != "errored" {
+			t.Fatalf("unexpected initial failure lifecycle events: %+v", gotFail)
+		}
+
+		erroredState, erroredSummary := querySessionAttentionStateAndSummary(t, store, sid)
+		if erroredState != "errored" {
+			t.Fatalf("post-failure attention_state = %q, want \"errored\"", erroredState)
+		}
+		if !erroredSummary.Valid || !strings.Contains(erroredSummary.String, wantErr.Error()) {
+			t.Fatalf("post-failure attention_summary = (%v, %q), want non-empty containing %q", erroredSummary.Valid, erroredSummary.String, wantErr.Error())
+		}
+
+		// Subsequent successful RunAgentNode must clear attention_summary to NULL and transition to idle.
+		proceedOK := make(chan struct{})
+		driver.promptErr = nil
+		driver.promptText = "Flow node recovered cleanly."
+		driver.proceed = proceedOK
+
+		subOK, finishOK := startFlowLifecycleObserver(t, bus, store, sid, proceedOK)
+		defer subOK.Close()
+
+		res, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+			SessionID:    sid,
+			WorktreePath: worktreeDir,
+			Attempt:      1,
+			Prompt:       "Retry after prior error",
+		})
+		if err != nil {
+			t.Fatalf("subsequent RunAgentNode: %v", err)
+		}
+		if res.Summary != "Flow node recovered cleanly." {
+			t.Fatalf("subsequent res.Summary = %q, want %q", res.Summary, "Flow node recovered cleanly.")
+		}
+
+		gotOK := finishOK()
+		if len(gotOK) != 2 {
+			t.Fatalf("expected 2 recovery lifecycle events [flow_running, assistant_message], got %+v", gotOK)
+		}
+		if gotOK[0].ev.Kind != "session_updated" || decodeFlowReason(t, gotOK[0].ev.Payload) != "flow_running" ||
+			gotOK[0].dbState != "running" || gotOK[0].dbSummary.Valid {
+			t.Fatalf("flow_running did not clear prior attention_summary to NULL: %+v", gotOK[0])
+		}
+		if gotOK[1].ev.Kind != "assistant_message" || gotOK[1].dbState != "idle" || gotOK[1].dbSummary.Valid {
+			t.Fatalf("assistant_message did not preserve idle + NULL attention_summary: %+v", gotOK[1])
+		}
+
+		finalState, finalSummary := querySessionAttentionStateAndSummary(t, store, sid)
+		if finalState != "idle" || finalSummary.Valid {
+			t.Fatalf("post-recovery DB row = (attention_state=%q, attention_summary.Valid=%v, %q), want (\"idle\", false, \"\")",
+				finalState, finalSummary.Valid, finalSummary.String)
+		}
+
+		// Also verify the empty-summary success path (flow_idle finalization) clears a prior errored attention_summary to NULL.
+		const sidEmpty = "flow-sync-recover-errored-empty-1"
+		if err := store.InsertSession(ctx, db.SessionRecord{
+			ID:                sidEmpty,
+			Title:             sidEmpty,
+			Source:            "flow",
+			TaskKind:          "general",
+			Mode:              "act",
+			WorktreePath:      worktreeDir,
+			RoleID:            string(config.RoleImplementer),
+			EngineID:          "stub",
+			ModelID:           "m1",
+			BehaviorProfileID: "std-prof",
+			AttentionState:    "errored",
+			UpdatedAt:         100,
+		}); err != nil {
+			t.Fatalf("InsertSession(%s): %v", sidEmpty, err)
+		}
+		if _, err := store.Writer().ExecContext(ctx,
+			`UPDATE sessions SET attention_summary = ? WHERE id = ?;`,
+			"prior fatal error summary", sidEmpty,
+		); err != nil {
+			t.Fatalf("seed attention_summary(%s): %v", sidEmpty, err)
+		}
+		preState, preSummary := querySessionAttentionStateAndSummary(t, store, sidEmpty)
+		if preState != "errored" || !preSummary.Valid || preSummary.String != "prior fatal error summary" {
+			t.Fatalf("seeded errored row = (%q, %v, %q), want errored with non-empty summary", preState, preSummary.Valid, preSummary.String)
+		}
+
+		proceedEmpty := make(chan struct{})
+		driver.promptErr = nil
+		driver.promptText = ""
+		driver.toolCalls = 1
+		driver.proceed = proceedEmpty
+
+		subEmpty, finishEmpty := startFlowLifecycleObserver(t, bus, store, sidEmpty, proceedEmpty)
+		defer subEmpty.Close()
+
+		resEmpty, err := runner.RunAgentNode(ctx, flow.AgentNodeRequest{
+			SessionID:    sidEmpty,
+			WorktreePath: worktreeDir,
+			Attempt:      1,
+			Prompt:       "Silent recovery step",
+		})
+		if err != nil {
+			t.Fatalf("empty-summary recovery RunAgentNode: %v", err)
+		}
+		if resEmpty.Summary != "" {
+			t.Fatalf("empty-summary recovery res.Summary = %q, want empty", resEmpty.Summary)
+		}
+		gotEmpty := finishEmpty()
+		if len(gotEmpty) != 2 ||
+			gotEmpty[0].dbState != "running" || gotEmpty[0].dbSummary.Valid ||
+			gotEmpty[1].ev.Kind != "session_updated" || decodeFlowReason(t, gotEmpty[1].ev.Payload) != "flow_idle" ||
+			gotEmpty[1].dbState != "idle" || gotEmpty[1].dbSummary.Valid {
+			t.Fatalf("unexpected empty-summary recovery lifecycle events: %+v", gotEmpty)
+		}
+		finalEmptyState, finalEmptySummary := querySessionAttentionStateAndSummary(t, store, sidEmpty)
+		if finalEmptyState != "idle" || finalEmptySummary.Valid {
+			t.Fatalf("empty-summary recovery DB row = (%q, %v, %q), want (\"idle\", false, \"\")",
+				finalEmptyState, finalEmptySummary.Valid, finalEmptySummary.String)
 		}
 	})
 }
