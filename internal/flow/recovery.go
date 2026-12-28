@@ -126,11 +126,21 @@ func (e *FlowEngine) RecoverInterruptedRuns(ctx context.Context) (recoveredRuns 
 }
 
 // SweepExpiredNodes transitions unresolved failed/infra_error/skipped nodes whose age
-// (clock.Now().Unix() - updated_at) >= 86400s to "auto_dismissed" and resolves matching
+// (clock.Now().Unix() - updated_at) >= AutoDismissAfterSec to "auto_dismissed" and resolves matching
 // outbox_notifications and NotificationSinks.
 func (e *FlowEngine) SweepExpiredNodes(ctx context.Context) ([]string, error) {
+	return e.SweepExpiredNodesWithTTL(ctx, AutoDismissAfterSec)
+}
+
+// SweepExpiredNodesWithTTL transitions unresolved failed/infra_error/skipped nodes whose age
+// (clock.Now().Unix() - updated_at) >= autoDismissSec to "auto_dismissed" and resolves matching
+// outbox_notifications and NotificationSinks. Values <= 0 fall back to AutoDismissAfterSec.
+func (e *FlowEngine) SweepExpiredNodesWithTTL(ctx context.Context, autoDismissSec int64) ([]string, error) {
+	if autoDismissSec <= 0 {
+		autoDismissSec = AutoDismissAfterSec
+	}
 	nowUnix := e.clock.Now().Unix()
-	cutoff := nowUnix - AutoDismissAfterSec
+	cutoff := nowUnix - autoDismissSec
 	rows, err := e.store.Reader().QueryContext(ctx, `
 		SELECT id FROM flow_nodes
 		WHERE resolution_state = ? AND status IN ('failed', 'infra_error', 'skipped')
@@ -235,9 +245,20 @@ func (e *FlowEngine) autoDismissRunNodes(ctx context.Context, runID string, nowU
 // PurgeExpiredNodes deletes inactive flow_nodes whose age (clock.Now().Unix() - updated_at) >= FlowNodeRetentionSec
 // (7 days) when neither the node nor its parent flow_run is running or active in-memory, prunes resulting 0-node
 // ghost flow_runs, resolves outbox notifications, and removes orphaned managed git worktrees and branches.
-func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) (purged []string, retErr error) {
+func (e *FlowEngine) PurgeExpiredNodes(ctx context.Context) ([]string, error) {
+	return e.PurgeExpiredNodesWithTTL(ctx, FlowNodeRetentionSec)
+}
+
+// PurgeExpiredNodesWithTTL deletes inactive flow_nodes whose age (clock.Now().Unix() - updated_at) >= retentionSec
+// when neither the node nor its parent flow_run is running or active in-memory, prunes resulting 0-node
+// ghost flow_runs, resolves outbox notifications, and removes orphaned managed git worktrees and branches.
+// Values <= 0 fall back to FlowNodeRetentionSec.
+func (e *FlowEngine) PurgeExpiredNodesWithTTL(ctx context.Context, retentionSec int64) (purged []string, retErr error) {
+	if retentionSec <= 0 {
+		retentionSec = FlowNodeRetentionSec
+	}
 	nowUnix := e.clock.Now().Unix()
-	cutoff := nowUnix - FlowNodeRetentionSec
+	cutoff := nowUnix - retentionSec
 
 	e.mu.Lock()
 	activeSet := make(map[string]bool, len(e.activeRuns))

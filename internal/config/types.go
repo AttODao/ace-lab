@@ -720,45 +720,69 @@ const (
 	MaxUserHeavyConcurrency = 4
 )
 
+// Defaults and upper bounds (in hours) for optional retention/auto-archive/auto-dismiss
+// overrides in UserSettings (0 means use the default constant).
+const (
+	DefaultFlowSessionRetentionHours = 72
+	MaxUserFlowSessionRetentionHours = 2160
+
+	DefaultFlowNodeRetentionHours = 168
+	MaxUserFlowNodeRetentionHours = 2160
+
+	DefaultFlowNodeAutoDismissHours = 24
+	MaxUserFlowNodeAutoDismissHours = 720
+
+	DefaultSessionAutoArchiveHours = 0
+	MaxUserSessionAutoArchiveHours = 8760
+)
+
 // UserSettings stores persisted user interface and agent preference settings.
 type UserSettings struct {
-	Theme             string                          `json:"theme"`
-	UILanguage        string                          `json:"ui_language"`
-	AgentLanguage     string                          `json:"agent_language"`
-	DefaultMode       string                          `json:"default_mode"`
-	DefaultUnattended bool                            `json:"default_unattended"`
-	SendKey           string                          `json:"send_key"`
-	ThinkingDisplay   string                          `json:"thinking_display"`
-	FontScale         string                          `json:"font_scale"`
-	CodeWrap          bool                            `json:"code_wrap"`
-	HideFlowSessions  bool                            `json:"hide_flow_sessions"`
-	NotifyBrowser     bool                            `json:"notify_browser"`
-	NotifySound       bool                            `json:"notify_sound"`
-	MaxWarmWorkers    int                             `json:"max_warm_workers"`
-	LightConcurrency  int                             `json:"light_concurrency"`
-	HeavyConcurrency  int                             `json:"heavy_concurrency"`
-	FeatureModels     map[string]FeatureModelOverride `json:"feature_models"`
+	Theme                     string                          `json:"theme"`
+	UILanguage                string                          `json:"ui_language"`
+	AgentLanguage             string                          `json:"agent_language"`
+	DefaultMode               string                          `json:"default_mode"`
+	DefaultUnattended         bool                            `json:"default_unattended"`
+	SendKey                   string                          `json:"send_key"`
+	ThinkingDisplay           string                          `json:"thinking_display"`
+	FontScale                 string                          `json:"font_scale"`
+	CodeWrap                  bool                            `json:"code_wrap"`
+	HideFlowSessions          bool                            `json:"hide_flow_sessions"`
+	NotifyBrowser             bool                            `json:"notify_browser"`
+	NotifySound               bool                            `json:"notify_sound"`
+	MaxWarmWorkers            int                             `json:"max_warm_workers"`
+	LightConcurrency          int                             `json:"light_concurrency"`
+	HeavyConcurrency          int                             `json:"heavy_concurrency"`
+	FlowSessionRetentionHours int                             `json:"flow_session_retention_hours"`
+	FlowNodeRetentionHours    int                             `json:"flow_node_retention_hours"`
+	FlowNodeAutoDismissHours  int                             `json:"flow_node_auto_dismiss_hours"`
+	SessionAutoArchiveHours   int                             `json:"session_auto_archive_hours"`
+	FeatureModels             map[string]FeatureModelOverride `json:"feature_models"`
 }
 
 // DefaultUserSettings returns the canonical default UserSettings.
 func DefaultUserSettings() UserSettings {
 	return UserSettings{
-		Theme:             "everforest-dark",
-		UILanguage:        "auto",
-		AgentLanguage:     "default",
-		DefaultMode:       "act",
-		DefaultUnattended: false,
-		SendKey:           "enter",
-		ThinkingDisplay:   "collapse_on_reply",
-		FontScale:         "default",
-		CodeWrap:          false,
-		HideFlowSessions:  true,
-		NotifyBrowser:     false,
-		NotifySound:       false,
-		MaxWarmWorkers:    0,
-		LightConcurrency:  0,
-		HeavyConcurrency:  0,
-		FeatureModels:     map[string]FeatureModelOverride{},
+		Theme:                     "everforest-dark",
+		UILanguage:                "auto",
+		AgentLanguage:             "default",
+		DefaultMode:               "act",
+		DefaultUnattended:         false,
+		SendKey:                   "enter",
+		ThinkingDisplay:           "collapse_on_reply",
+		FontScale:                 "default",
+		CodeWrap:                  false,
+		HideFlowSessions:          true,
+		NotifyBrowser:             false,
+		NotifySound:               false,
+		MaxWarmWorkers:            0,
+		LightConcurrency:          0,
+		HeavyConcurrency:          0,
+		FlowSessionRetentionHours: 0,
+		FlowNodeRetentionHours:    0,
+		FlowNodeAutoDismissHours:  0,
+		SessionAutoArchiveHours:   0,
+		FeatureModels:             map[string]FeatureModelOverride{},
 	}
 }
 
@@ -856,6 +880,63 @@ func IsValidHeavyConcurrency(n int) bool {
 	return 0 <= n && n <= MaxUserHeavyConcurrency
 }
 
+// IsValidFlowSessionRetentionHours reports whether n is a valid flow session retention override
+// in hours (0 means use DefaultFlowSessionRetentionHours).
+func IsValidFlowSessionRetentionHours(n int) bool {
+	return 0 <= n && n <= MaxUserFlowSessionRetentionHours
+}
+
+// IsValidFlowNodeRetentionHours reports whether n is a valid flow node retention override
+// in hours (0 means use DefaultFlowNodeRetentionHours).
+func IsValidFlowNodeRetentionHours(n int) bool {
+	return 0 <= n && n <= MaxUserFlowNodeRetentionHours
+}
+
+// IsValidFlowNodeAutoDismissHours reports whether n is a valid flow node auto-dismiss override
+// in hours (0 means use DefaultFlowNodeAutoDismissHours).
+func IsValidFlowNodeAutoDismissHours(n int) bool {
+	return 0 <= n && n <= MaxUserFlowNodeAutoDismissHours
+}
+
+// IsValidSessionAutoArchiveHours reports whether n is a valid normal session auto-archive override
+// in hours (0 means disabled).
+func IsValidSessionAutoArchiveHours(n int) bool {
+	return 0 <= n && n <= MaxUserSessionAutoArchiveHours
+}
+
+// EffectiveFlowSessionRetentionSec returns the effective flow session retention TTL in seconds.
+func EffectiveFlowSessionRetentionSec(s UserSettings) int64 {
+	if s.FlowSessionRetentionHours > 0 {
+		return int64(s.FlowSessionRetentionHours) * 3600
+	}
+	return int64(DefaultFlowSessionRetentionHours) * 3600
+}
+
+// EffectiveFlowNodeRetentionSec returns the effective flow node retention TTL in seconds.
+func EffectiveFlowNodeRetentionSec(s UserSettings) int64 {
+	if s.FlowNodeRetentionHours > 0 {
+		return int64(s.FlowNodeRetentionHours) * 3600
+	}
+	return int64(DefaultFlowNodeRetentionHours) * 3600
+}
+
+// EffectiveFlowNodeAutoDismissSec returns the effective flow node auto-dismiss TTL in seconds.
+func EffectiveFlowNodeAutoDismissSec(s UserSettings) int64 {
+	if s.FlowNodeAutoDismissHours > 0 {
+		return int64(s.FlowNodeAutoDismissHours) * 3600
+	}
+	return int64(DefaultFlowNodeAutoDismissHours) * 3600
+}
+
+// EffectiveSessionAutoArchiveSec returns the effective normal session auto-archive TTL in seconds
+// (0 means disabled).
+func EffectiveSessionAutoArchiveSec(s UserSettings) int64 {
+	if s.SessionAutoArchiveHours > 0 {
+		return int64(s.SessionAutoArchiveHours) * 3600
+	}
+	return 0
+}
+
 // CloneUserSettings returns a deep copy of s with a guaranteed non-nil FeatureModels map.
 func CloneUserSettings(s UserSettings) UserSettings {
 	out := s
@@ -867,7 +948,7 @@ func CloneUserSettings(s UserSettings) UserSettings {
 }
 
 // NormalizeUserSettings fills invalid or empty enum values from defaults, resets
-// out-of-range concurrency overrides to 0, and prunes unknown slots or empty-model
+// out-of-range concurrency and retention overrides to 0, and prunes unknown slots or empty-model
 // entries from FeatureModels. It always returns a valid UserSettings with a non-nil
 // FeatureModels map.
 func NormalizeUserSettings(s UserSettings) UserSettings {
@@ -902,6 +983,18 @@ func NormalizeUserSettings(s UserSettings) UserSettings {
 	}
 	if !IsValidHeavyConcurrency(out.HeavyConcurrency) {
 		out.HeavyConcurrency = 0
+	}
+	if !IsValidFlowSessionRetentionHours(out.FlowSessionRetentionHours) {
+		out.FlowSessionRetentionHours = 0
+	}
+	if !IsValidFlowNodeRetentionHours(out.FlowNodeRetentionHours) {
+		out.FlowNodeRetentionHours = 0
+	}
+	if !IsValidFlowNodeAutoDismissHours(out.FlowNodeAutoDismissHours) {
+		out.FlowNodeAutoDismissHours = 0
+	}
+	if !IsValidSessionAutoArchiveHours(out.SessionAutoArchiveHours) {
+		out.SessionAutoArchiveHours = 0
 	}
 	out.FeatureModels = make(map[string]FeatureModelOverride, len(s.FeatureModels))
 	for slot, ov := range s.FeatureModels {
