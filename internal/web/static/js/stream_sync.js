@@ -473,6 +473,7 @@
       if (kind === 'turn_start' || turnSeq > stoppedSeq) {
         delete state.stoppedTurnSeqs[sid];
         if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sid];
+        if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[sid];
       }
     }
 
@@ -586,6 +587,7 @@
     if (stoppedSeq > 0 && snapTurnSeq > stoppedSeq && state.stoppedTurnSeqs) {
       delete state.stoppedTurnSeqs[sessionID];
       if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sessionID];
+      if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[sessionID];
     }
     const sameTurn = Boolean(existing && existing.turnSeq === snapTurnSeq);
     if (sameTurn && existing.hydratedBase && existing.lastUpdateSeq >= snapSeq) {
@@ -1044,6 +1046,25 @@
       return false;
     }
     if (raw.seq === 0 && (kind === 'queue_updated' || kind === 'session_updated')) {
+      if (kind === 'session_updated' && sessionID && state.stoppedTurnSeqs && Object.prototype.hasOwnProperty.call(state.stoppedTurnSeqs, sessionID)) {
+        const parsedUpd = parseJSONPayload(payload);
+        if (parsedUpd && parsedUpd.reason === 'rewind_both') {
+          const rawUpto = (typeof parsedUpd.upto === 'number' && Number.isFinite(parsedUpd.upto))
+            ? parsedUpd.upto
+            : (typeof parsedUpd.turn_seq === 'number' && Number.isFinite(parsedUpd.turn_seq) ? parsedUpd.turn_seq - 1 : NaN);
+          if (Number.isFinite(rawUpto)) {
+            const upto = Math.max(0, Math.floor(rawUpto));
+            const clamped = Math.min(Number(state.stoppedTurnSeqs[sessionID] || 0), upto);
+            if (clamped <= 0) {
+              delete state.stoppedTurnSeqs[sessionID];
+              if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[sessionID];
+              if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[sessionID];
+            } else {
+              state.stoppedTurnSeqs[sessionID] = clamped;
+            }
+          }
+        }
+      }
       if (triggerSideEffects) {
         handleSessionOrQueueUpdated(kind, sessionID);
       }
@@ -1119,6 +1140,10 @@
             state.stoppedTurnEpoch = {};
           }
           state.stoppedTurnEpoch[sessionID] = state.stopEpoch;
+          if (!state.stoppedEventEpoch || typeof state.stoppedEventEpoch !== 'object') {
+            state.stoppedEventEpoch = {};
+          }
+          state.stoppedEventEpoch[sessionID] = state.stopEpoch;
         }
         if (state.currentSession && state.currentSession.id === sessionID) {
           state.currentSession.attention_state = 'idle';
@@ -1279,14 +1304,24 @@
       if (!s || !s.id) continue;
       const stoppedSeq = Number((state.stoppedTurnSeqs && state.stoppedTurnSeqs[s.id]) || 0);
       const isStopping = Boolean(state.stoppingSessions && state.stoppingSessions.has(s.id));
-      if ((s.attention_state === 'running' || s.attention_state === 'waiting_exec') && !isStopping && stoppedSeq > 0) {
+      if (!isStopping && stoppedSeq > 0) {
         const recEpoch = Number((state.stoppedTurnEpoch && state.stoppedTurnEpoch[s.id]) || 0);
-        if (Number(s.turn_count || 0) > stoppedSeq || (recEpoch > 0 && stopEpochAtStart >= recEpoch)) {
-          delete state.stoppedTurnSeqs[s.id];
-          if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[s.id];
+        if (s.attention_state === 'running' || s.attention_state === 'waiting_exec') {
+          if (Number(s.turn_count || 0) > stoppedSeq || (recEpoch > 0 && stopEpochAtStart >= recEpoch)) {
+            delete state.stoppedTurnSeqs[s.id];
+            if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[s.id];
+            if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[s.id];
+          } else {
+            s.attention_state = 'idle';
+            reconcileStoppedSessionBuckets(s.id);
+          }
         } else {
-          s.attention_state = 'idle';
-          reconcileStoppedSessionBuckets(s.id);
+          const evEpoch = Number((state.stoppedEventEpoch && state.stoppedEventEpoch[s.id]) || 0);
+          if (recEpoch === 0 || (stopEpochAtStart >= recEpoch && evEpoch === recEpoch)) {
+            delete state.stoppedTurnSeqs[s.id];
+            if (state.stoppedTurnEpoch) delete state.stoppedTurnEpoch[s.id];
+            if (state.stoppedEventEpoch) delete state.stoppedEventEpoch[s.id];
+          }
         }
       }
       if (s.attention_state !== 'running') {
